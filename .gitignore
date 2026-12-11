@@ -1,0 +1,7 @@
+/build/
+/.mygo/
+/mypeless
+*.dmg
+*.app/
+.DS_Store
+/HANDOFF.md

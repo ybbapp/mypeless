@@ -1,0 +1,146 @@
+// Package domain defines Mypeless's shared models and ports using only the Go
+// standard library. The platform, storage, pipeline and UI packages depend on it.
+package domain
+
+import "time"
+
+// Language is the application UI language. Speech and translation languages
+// are BCP 47 tags, with an empty speech language requesting auto-detection.
+type Language string
+
+const (
+	LanguageEnglish Language = "en"
+	LanguageChinese Language = "zh"
+)
+
+type Theme string
+
+const (
+	ThemeSystem Theme = "system"
+	ThemeLight  Theme = "light"
+	ThemeDark   Theme = "dark"
+)
+
+type HotkeyMode string
+
+const (
+	HotkeyPTT       HotkeyMode = "ptt"
+	HotkeyAsk       HotkeyMode = "ask"
+	HotkeyTranslate HotkeyMode = "translate"
+)
+
+type HotkeyModifier string
+
+const (
+	ModifierCommand HotkeyModifier = "command"
+	ModifierControl HotkeyModifier = "control"
+	ModifierOption  HotkeyModifier = "option"
+	ModifierShift   HotkeyModifier = "shift"
+	ModifierFn      HotkeyModifier = "fn"
+)
+
+// HotkeyBinding's Key is a physical key name (e.g. "KeyA" or "Space").
+// An empty Key with modifiers represents a modifier-only shortcut such as Fn.
+type HotkeyBinding struct {
+	Key       string           `json:"key,omitempty"`
+	Modifiers []HotkeyModifier `json:"modifiers,omitempty"`
+	Mode      HotkeyMode       `json:"mode"`
+	Toggle    bool             `json:"toggle"` // false means press to start, release to finish
+}
+
+type HotkeyConfig struct {
+	Bindings []HotkeyBinding `json:"bindings"`
+}
+
+type STTProvider string
+
+const (
+	STTAppleSpeech STTProvider = "apple_speech"
+	STTOpenAI      STTProvider = "openai" // Whisper or a compatible endpoint, including localhost
+	STTDeepgram    STTProvider = "deepgram"
+	STTAssemblyAI  STTProvider = "assemblyai"
+	STTAliyun      STTProvider = "aliyun"
+	STTVolcengine  STTProvider = "volcengine"
+)
+
+type STTConfig struct {
+	Provider        STTProvider `json:"provider"`
+	Model           string      `json:"model,omitempty"`
+	BaseURL         string      `json:"baseUrl,omitempty"`
+	CredentialKey   string      `json:"credentialKey,omitempty"`
+	Language        string      `json:"language,omitempty"`
+	RequireOnDevice bool        `json:"requireOnDevice"`      // Apple Speech must fail if offline recognition is unavailable
+	Region          string      `json:"region,omitempty"`     // e.g. Aliyun Qwen region
+	ResourceID      string      `json:"resourceId,omitempty"` // Volcengine resource ID
+}
+
+// LLMConfig identifies an OpenAI-compatible endpoint and model. CredentialKey
+// names an item in SecretStore and may be empty for a local endpoint.
+type LLMConfig struct {
+	Provider      string `json:"provider"`
+	BaseURL       string `json:"baseUrl"`
+	Model         string `json:"model"`
+	CredentialKey string `json:"credentialKey,omitempty"`
+}
+
+type HistoryRetention struct {
+	Enabled    bool `json:"enabled"`
+	MaxAgeDays int  `json:"maxAgeDays"` // zero means no age limit
+	MaxEntries int  `json:"maxEntries"` // zero means no count limit
+}
+
+type OutputMethod string
+
+const (
+	OutputAuto           OutputMethod = "auto"
+	OutputKeyboard       OutputMethod = "keyboard"
+	OutputClipboardPaste OutputMethod = "clipboard_paste"
+	OutputClipboardOnly  OutputMethod = "clipboard_only"
+)
+
+type Settings struct {
+	Language             Language         `json:"language"`
+	Theme                Theme            `json:"theme"`
+	Hotkeys              HotkeyConfig     `json:"hotkeys"`
+	STT                  STTConfig        `json:"stt"`
+	LLM                  LLMConfig        `json:"llm"`
+	AudioDeviceID        string           `json:"audioDeviceId,omitempty"`
+	MaxRecordingDuration time.Duration    `json:"maxRecordingDuration"` // zero chooses the provider default; JSON nanoseconds
+	AutoPolish           bool             `json:"autoPolish"`
+	AutoInject           bool             `json:"autoInject"`
+	OutputMethod         OutputMethod     `json:"outputMethod"`
+	ProtectClipboard     bool             `json:"protectClipboard"`
+	OpenAtLogin          bool             `json:"openAtLogin"`
+	StartMinimized       bool             `json:"startMinimized"`
+	HideCapsuleWhenIdle  bool             `json:"hideCapsuleWhenIdle"`
+	DefaultSceneID       string           `json:"defaultSceneId,omitempty"`
+	PolishInstructions   string           `json:"polishInstructions,omitempty"`
+	ContextAdaptation    bool             `json:"contextAdaptation"`
+	UseSelectedText      bool             `json:"useSelectedText"`
+	AskEnabled           bool             `json:"askEnabled"`
+	TranslationLanguage  string           `json:"translationLanguage,omitempty"`
+	TranslationTargets   []string         `json:"translationTargets,omitempty"`
+	History              HistoryRetention `json:"history"`
+	OnboardingComplete   bool             `json:"onboardingComplete"`
+}
+
+// DefaultSettings returns independent settings for a new installation.
+// Apple Speech initially requires on-device recognition. Cloud STT and an LLM
+// only run after the user configures them.
+func DefaultSettings() Settings {
+	return Settings{
+		Language: LanguageEnglish,
+		Theme:    ThemeSystem,
+		Hotkeys: HotkeyConfig{Bindings: []HotkeyBinding{
+			{Mode: HotkeyPTT, Modifiers: []HotkeyModifier{ModifierFn}},
+		}},
+		STT:                 STTConfig{Provider: STTAppleSpeech, RequireOnDevice: true},
+		AutoInject:          true,
+		OutputMethod:        OutputAuto,
+		ProtectClipboard:    true,
+		HideCapsuleWhenIdle: true,
+		AskEnabled:          true,
+		DefaultSceneID:      string(ScenePolish),
+		History:             HistoryRetention{Enabled: true, MaxEntries: 1000},
+	}
+}

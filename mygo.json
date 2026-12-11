@@ -1,0 +1,15 @@
+{
+  "name": "Mypeless",
+  "identifier": "dev.ybbapp.mypeless",
+  "slug": "mypeless",
+  "version": "0.1.0",
+  "out": "build",
+  "icon": "icon/app.png",
+  "macos": {
+    "minimumSystemVersion": "13.0",
+    "infoPlist": {
+      "NSMicrophoneUsageDescription": "Mypeless records your voice when you dictate or ask a question.",
+      "NSSpeechRecognitionUsageDescription": "Mypeless uses Apple Speech to turn your recordings into text when you choose it."
+    }
+  }
+}
