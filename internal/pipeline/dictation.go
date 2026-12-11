@@ -78,9 +78,10 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 	if err != nil {
 		log.Printf("audio start failed (mode=%s, device=%q): %v", mode, settings.AudioDeviceID, err)
 		c.mu.Lock()
-		c.setCapsuleErrorLocked(mode, 0, mapAudioErrorKey(err))
+		resetGen := c.setCapsuleErrorLocked(mode, 0, mapAudioErrorKey(err))
 		c.publishLocked()
 		c.mu.Unlock()
+		c.scheduleIdleReset(resetGen, domain.CapsuleError, c.errorResetDelay)
 		return err
 	}
 
@@ -147,9 +148,10 @@ func (c *Controller) StopRecording(ctx context.Context) error {
 		if c.rec == rec {
 			c.rec = nil
 		}
-		c.setCapsuleErrorLocked(rec.mode, 0, mapAudioErrorKey(err))
+		resetGen := c.setCapsuleErrorLocked(rec.mode, 0, mapAudioErrorKey(err))
 		c.publishLocked()
 		c.mu.Unlock()
+		c.scheduleIdleReset(resetGen, domain.CapsuleError, c.errorResetDelay)
 		return err
 	}
 
@@ -211,6 +213,7 @@ func (c *Controller) CancelRecording(_ context.Context) error {
 		c.procCancel = nil
 	}
 	c.resetGen++
+	resetGen := c.resetGen
 	c.snapshot.Capsule = domain.CapsuleState{
 		Phase:   domain.CapsuleCancelled,
 		Mode:    mode,
@@ -218,6 +221,8 @@ func (c *Controller) CancelRecording(_ context.Context) error {
 	}
 	c.publishLocked()
 	c.mu.Unlock()
+
+	c.scheduleIdleReset(resetGen, domain.CapsuleCancelled, c.cancelResetDelay)
 
 	if procCancel != nil {
 		procCancel()
@@ -316,9 +321,10 @@ func (c *Controller) runDictationPipeline(
 		}
 		c.procActive = false
 		c.procCancel = nil
-		c.setCapsuleErrorLocked(mode, buf.Duration, key)
+		resetGen := c.setCapsuleErrorLocked(mode, buf.Duration, key)
 		c.publishLocked()
 		c.mu.Unlock()
+		c.scheduleIdleReset(resetGen, domain.CapsuleError, c.errorResetDelay)
 	}
 
 	isCancelled := func() bool {
@@ -546,14 +552,17 @@ func (c *Controller) runDictationPipeline(
 	c.publishLocked()
 	c.mu.Unlock()
 
-	c.scheduleSuccessReset(resetGen)
+	c.scheduleIdleReset(resetGen, domain.CapsuleSuccess, c.successResetDelay)
 }
 
-func (c *Controller) scheduleSuccessReset(resetGen uint64) {
+func (c *Controller) scheduleIdleReset(resetGen uint64, phase domain.CapsulePhase, delay time.Duration) {
+	if delay <= 0 {
+		return
+	}
 	c.workersWg.Add(1)
 	go func() {
 		defer c.workersWg.Done()
-		timer := time.NewTimer(c.successResetDelay)
+		timer := time.NewTimer(delay)
 		defer timer.Stop()
 
 		select {
@@ -563,7 +572,7 @@ func (c *Controller) scheduleSuccessReset(resetGen uint64) {
 		}
 
 		c.mu.Lock()
-		if c.resetGen == resetGen && c.rec == nil && !c.procActive && c.snapshot.Capsule.Phase == domain.CapsuleSuccess {
+		if c.resetGen == resetGen && c.rec == nil && !c.procActive && c.snapshot.Capsule.Phase == phase {
 			c.snapshot.Capsule = domain.CapsuleState{
 				Phase:   domain.CapsuleIdle,
 				Message: domain.Message{Key: "capsule.idle"},
@@ -584,7 +593,7 @@ func (c *Controller) doneChan() <-chan struct{} {
 	return lifeCtx.Done()
 }
 
-func (c *Controller) setCapsuleErrorLocked(mode domain.HotkeyMode, duration time.Duration, key string) {
+func (c *Controller) setCapsuleErrorLocked(mode domain.HotkeyMode, duration time.Duration, key string) uint64 {
 	c.resetGen++
 	c.snapshot.Capsule = domain.CapsuleState{
 		Phase:    domain.CapsuleError,
@@ -592,6 +601,7 @@ func (c *Controller) setCapsuleErrorLocked(mode domain.HotkeyMode, duration time
 		Duration: duration,
 		Message:  domain.Message{Key: key},
 	}
+	return c.resetGen
 }
 
 func joinInstructions(globalInst, appInst string) string {

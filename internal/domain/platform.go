@@ -6,9 +6,10 @@ import (
 )
 
 type AudioDevice struct {
-	ID      string
-	Name    string
-	Default bool
+	ID         string
+	Name       string
+	Default    bool
+	Continuity bool // true for iPhone/iPad Continuity Camera microphones
 }
 
 type RecordingOptions struct {

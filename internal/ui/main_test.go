@@ -1121,6 +1121,131 @@ func TestSettingsShortcutRecorderAndAppleSpeechLocale(t *testing.T) {
 	assertNoReactiveBugs(t, tt)
 }
 
+type fakeMicMonitor struct {
+	mu      sync.Mutex
+	started int
+	stopped int
+	ch      chan float32
+}
+
+func (f *fakeMicMonitor) Start(_ context.Context, _ string) (<-chan float32, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.started++
+	f.ch = make(chan float32, 8)
+	return f.ch, nil
+}
+
+func (f *fakeMicMonitor) Stop() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ch != nil {
+		close(f.ch)
+		f.ch = nil
+		f.stopped++
+	}
+}
+
+func (f *fakeMicMonitor) push(level float32) {
+	f.mu.Lock()
+	ch := f.ch
+	f.mu.Unlock()
+	if ch != nil {
+		ch <- level
+	}
+}
+
+func TestMicMonitorAndIPhoneContinuityAssistant(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.devices = nil // Simulate Mac mini with no built-in microphone
+	tr := &i18n.Translator{}
+
+	devEvents := make(chan struct{}, 2)
+	mon := &fakeMicMonitor{}
+	soundOpened := 0
+	btOpened := 0
+
+	opts := newTestOptions(ctrl, PageHome, nil)
+	opts.MicMonitor = mon
+	opts.WatchAudioDevices = func(ctx context.Context) <-chan struct{} { return devEvents }
+	opts.OpenSoundSettings = func() error { soundOpened++; return nil }
+	opts.OpenBluetoothSettings = func() error { btOpened++; return nil }
+
+	tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 980, 680)
+
+	// Home should display the no-microphone iPhone Continuity banner.
+	waitFor(t, tt, "no-mic banner on home", func() bool {
+		return tt.HasText("No microphone detected — use your iPhone via Continuity")
+	})
+	_ = os.MkdirAll("/tmp/mypeless-ui-main-screenshots", 0o755)
+	var homeBuf bytes.Buffer
+	_ = png.Encode(&homeBuf, tt.Image())
+	_ = os.WriteFile("/tmp/mypeless-ui-main-screenshots/home-no-mic-light.png", homeBuf.Bytes(), 0o644)
+
+	// Clicking "Set up iPhone Continuity" jumps directly to Settings -> Speech Recognition guide.
+	if err := tt.Click("Set up iPhone Continuity"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "continuity guide visible", func() bool {
+		return tt.HasText("How to use iPhone Continuity Microphone")
+	})
+	var guideBuf bytes.Buffer
+	_ = png.Encode(&guideBuf, tt.Image())
+	_ = os.WriteFile("/tmp/mypeless-ui-main-screenshots/settings-mic-continuity-light.png", guideBuf.Bytes(), 0o644)
+
+	// Sound and Bluetooth shortcut buttons work.
+	if err := tt.Click("Continuity Open Sound Settings"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("Continuity Open Bluetooth Settings"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "sound and bluetooth settings opened", func() bool {
+		return soundOpened == 1 && btOpened == 1
+	})
+
+	// Simulate hot-plugging an iPhone Continuity microphone.
+	ctrl.mu.Lock()
+	ctrl.devices = []domain.AudioDevice{
+		{ID: "iphone-cont-1", Name: "iPhone Microphone", Default: true, Continuity: true},
+	}
+	ctrl.mu.Unlock()
+	devEvents <- struct{}{}
+
+	waitFor(t, tt, "iPhone Continuity mic detected automatically", func() bool {
+		return tt.HasText("iPhone Continuity: iPhone Microphone")
+	})
+
+	// Start live microphone test and push speech-level audio energy.
+	if err := tt.Click("Test Microphone"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "mic monitor started", func() bool {
+		mon.mu.Lock()
+		defer mon.mu.Unlock()
+		return mon.started == 1
+	})
+	mon.push(0.18)
+	waitFor(t, tt, "audio signal detected", func() bool {
+		return tt.HasText("Audio signal detected — microphone is working properly.")
+	})
+	var testBuf bytes.Buffer
+	_ = png.Encode(&testBuf, tt.Image())
+	_ = os.WriteFile("/tmp/mypeless-ui-main-screenshots/settings-mic-live-test-light.png", testBuf.Bytes(), 0o644)
+
+	// Stop live microphone test.
+	if err := tt.Click("Stop Test"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "mic monitor stopped", func() bool {
+		mon.mu.Lock()
+		defer mon.mu.Unlock()
+		return mon.stopped == 1
+	})
+
+	assertNoReactiveBugs(t, tt)
+}
+
 func TestScenesAndAppStyles(t *testing.T) {
 	ctrl := newFakeController(true)
 	tr := &i18n.Translator{}

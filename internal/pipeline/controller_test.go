@@ -801,3 +801,55 @@ func TestSettingsRollbackCredentialsPermissionsAndLibraryRevision(t *testing.T) 
 		t.Fatalf("commit import must bump LibraryRevision, got %d want %d", ctrl.Snapshot().LibraryRevision, revBefore+1)
 	}
 }
+
+func TestCapsuleErrorAndCancelAutoDismissToIdle(t *testing.T) {
+	ctx := context.Background()
+	store, err := storage.NewSQLiteStore(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer store.Close()
+	audio := &fakeAudio{startErr: errors.New("no microphone")}
+
+	ctrl := NewController(Deps{
+		Store:            store,
+		Audio:            audio,
+		ErrorResetDelay:  40 * time.Millisecond,
+		CancelResetDelay: 40 * time.Millisecond,
+	})
+	defer ctrl.Stop(ctx)
+
+	subCtx, subCancel := context.WithCancel(ctx)
+	defer subCancel()
+	sub := ctrl.Subscribe(subCtx)
+	<-sub
+
+	// Audio start error transitions to CapsuleError, then auto-dismisses to CapsuleIdle.
+	if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err == nil {
+		t.Fatal("expected StartRecording error")
+	}
+	waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+		return s.Capsule.Phase == domain.CapsuleError
+	})
+	waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+		return s.Capsule.Phase == domain.CapsuleIdle
+	})
+
+	// CancelRecording transitions to CapsuleCancelled, then auto-dismisses to CapsuleIdle.
+	audio.startErr = nil
+	if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+		t.Fatalf("StartRecording: %v", err)
+	}
+	waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+		return s.Capsule.Phase == domain.CapsuleListening
+	})
+	if err := ctrl.CancelRecording(ctx); err != nil {
+		t.Fatalf("CancelRecording: %v", err)
+	}
+	waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+		return s.Capsule.Phase == domain.CapsuleCancelled
+	})
+	waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+		return s.Capsule.Phase == domain.CapsuleIdle
+	})
+}

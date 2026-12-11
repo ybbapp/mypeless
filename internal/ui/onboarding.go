@@ -234,6 +234,8 @@ func renderOnboardingSTTAndHotkey(
 	mygoui.Text(t(s.tr, lang, "onboarding.steps.speechRecognition")).Style(pageTitleStyle)
 	mygoui.Text(t(s.tr, lang, "onboarding.stt.providerHint")).Style(mutedTextStyle)
 
+	renderMicMonitorPanel(s, lang, func() string { return s.settingsDraft.Peek().AudioDeviceID })
+
 	providers := []domain.STTProvider{
 		domain.STTAppleSpeech,
 		domain.STTOpenAI,

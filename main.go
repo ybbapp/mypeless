@@ -117,9 +117,16 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		}()
 	}
 	navigator := &ui.Navigator{}
+	micMonitor := audio.NewLevelMonitor()
+	app.OnBeforeQuit(func(*mygo.QuitEvent) { micMonitor.Stop() })
 	opts := ui.MainWindowOptions(ctrl, tr, ui.MainViewOptions{
-		Navigator: navigator, OnOpenAsk: openAsk,
-		PermissionService: ui.NewPermissionFlowService(ctrl),
+		Navigator:             navigator,
+		OnOpenAsk:             openAsk,
+		PermissionService:     ui.NewPermissionFlowService(ctrl),
+		MicMonitor:            micMonitor,
+		WatchAudioDevices:     audio.WatchDevices,
+		OpenSoundSettings:     native.OpenSoundSettings,
+		OpenBluetoothSettings: native.OpenBluetoothSettings,
 	})
 	opts.Hidden = true
 	window := mygo.NewWindow(opts)

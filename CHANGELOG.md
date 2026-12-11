@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.4
+
+Real-time microphone monitoring and iPhone Continuity microphone setup assistant. 新增麦克风实时监测能力与无麦克风时的 iPhone 连续互通引导助手。
+
+- Add CoreAudio hardware device hot-plug monitoring (`WatchDevices`), iPhone Continuity microphone detection (`Continuity`), and a lightweight real-time `LevelMonitor` for live mic testing without recording audio. 新增 CoreAudio 设备热插拔实时监听、iPhone 连续互通麦克风自动识别与实时输入电平监测条（试音检测，不产生录音文件）。
+- Show a prominent no-microphone banner on Home and a step-by-step iPhone Continuity setup assistant in Settings and Onboarding with one-click buttons to open macOS Sound Input Settings, Bluetooth Settings, and re-check microphones. 无麦克风时（如 Mac mini）在首页、设置页与引导页展示醒目提示与 4 步 iPhone 连续互通配置引导，支持一键打开系统「声音输入」「蓝牙」设置并自动识别连入的 iPhone 麦克风。
+- Automatically dismiss Capsule error (`3s`) and cancelled (`1.2s`) states back to idle instead of staying permanently on screen. 修复悬浮胶囊在失败或取消状态后常驻不消失的问题，失败提示 3 秒后、取消提示 1.2 秒后自动回落空闲并隐藏。
+
 ## v0.1.3
 
 UX improvements for shortcut recording, Apple Speech language selection, and preset dropdowns. 优化快捷键按键录制、Apple 语音识别语言选择与参数下拉预设。

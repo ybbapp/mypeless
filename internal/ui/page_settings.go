@@ -14,7 +14,7 @@ import (
 )
 
 func renderSettingsPage(s *appState, lang domain.Language) {
-	activeTab := mygoui.NewSignal(0)
+	activeTab := s.settingsTab
 	tabs := []string{
 		t(s.tr, lang, "settings.general"),
 		t(s.tr, lang, "settings.hotkey"),
@@ -393,6 +393,7 @@ func renderSettingsAudioSTT(s *appState, lang domain.Language) {
 			mygoui.Text(t(s.tr, lang, "settings.maxRecordingDuration")).Style(smallLabelStyle)
 			mygoui.Select(durSelected, durLabels).Label(t(s.tr, lang, "settings.maxRecordingDuration"))
 		})
+		renderMicMonitorPanel(s, lang, func() string { return s.settingsDraft.Peek().AudioDeviceID })
 	})
 
 	// STT Provider card

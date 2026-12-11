@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"unsafe"
@@ -22,6 +23,12 @@ const (
 	deviceName   = 0x6c6e616d // 'lnam'
 	deviceUID    = 0x75696420 // 'uid '
 	streamConfig = 0x736c6179 // 'slay'
+	transportSel = 0x7472616e // 'tran'
+
+	transportContinuityWired    = 0x63637764 // 'ccwd'
+	transportContinuityWireless = 0x6363776c // 'ccwl'
+	transportContinuityCapture  = 0x63636170 // 'ccap'
+	transportContinuityLegacy   = 0x636f6e74 // 'cont'
 
 	auScopeGlobal = 0
 	auScopeInput  = 1
@@ -226,11 +233,29 @@ func listDevices(ctx context.Context) ([]domain.AudioDevice, error) {
 		if uid == "" {
 			continue // A device unplugged during enumeration.
 		}
+		name := a.stringProperty(id, deviceName)
+		transport, _ := objectProperty[uint32](a, id, transportSel)
 		devices = append(devices, domain.AudioDevice{
-			ID: uid, Name: a.stringProperty(id, deviceName), Default: id == current,
+			ID:         uid,
+			Name:       name,
+			Default:    id == current,
+			Continuity: isContinuityDevice(transport, uid, name),
 		})
 	}
 	return devices, nil
+}
+
+func isContinuityDevice(transport uint32, uid, name string) bool {
+	switch transport {
+	case transportContinuityWired, transportContinuityWireless, transportContinuityCapture, transportContinuityLegacy:
+		return true
+	}
+	lowerName := strings.ToLower(name)
+	lowerUID := strings.ToLower(uid)
+	return strings.Contains(lowerName, "iphone") ||
+		strings.Contains(lowerName, "continuity") ||
+		strings.Contains(lowerUID, "continuity") ||
+		strings.Contains(lowerUID, "iphone")
 }
 
 func (a *coreAudio) device(ctx context.Context, uid string) (uint32, error) {

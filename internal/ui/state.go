@@ -106,16 +106,27 @@ func (nativeFileDialogs) WriteFile(path string, data []byte) error {
 	return os.WriteFile(path, data, 0o600)
 }
 
+// MicLevelMonitor streams live normalized microphone RMS levels [0, 1] for
+// interactive microphone testing without creating a dictation session.
+type MicLevelMonitor interface {
+	Start(ctx context.Context, deviceID string) (<-chan float32, error)
+	Stop()
+}
+
 // MainViewOptions configures optional dependencies and hooks for NewMainView
 // and MainWindowOptions.
 type MainViewOptions struct {
-	InitialPage       Page
-	Navigator         *Navigator
-	OnOpenAsk         func()
-	PermissionService PermissionService
-	FileDialogs       FileDialogService
-	ClipboardWriter   func(string)
-	Now               func() time.Time
+	InitialPage           Page
+	Navigator             *Navigator
+	OnOpenAsk             func()
+	PermissionService     PermissionService
+	FileDialogs           FileDialogService
+	MicMonitor            MicLevelMonitor
+	WatchAudioDevices     func(ctx context.Context) <-chan struct{}
+	OpenSoundSettings     func() error
+	OpenBluetoothSettings func() error
+	ClipboardWriter       func(string)
+	Now                   func() time.Time
 }
 
 type appState struct {
@@ -130,6 +141,7 @@ type appState struct {
 
 	snap           *mygoui.Signal[domain.AppSnapshot]
 	page           *mygoui.Signal[Page]
+	settingsTab    *mygoui.Signal[int]
 	lang           *mygoui.Memo[domain.Language]
 	theme          *mygoui.Memo[domain.Theme]
 	onboarding     *mygoui.Memo[bool]
@@ -142,11 +154,19 @@ type appState struct {
 	historyTotal  *mygoui.Signal[int]
 	historyQuery  *mygoui.Signal[string]
 
-	dictEntries *mygoui.Signal[[]domain.DictionaryEntry]
-	corrections *mygoui.Signal[[]domain.CorrectionRule]
-	scenes      *mygoui.Signal[[]domain.Scene]
-	appStyles   *mygoui.Signal[[]domain.AppStyleRule]
-	audioDevs   *mygoui.Signal[[]domain.AudioDevice]
+	dictEntries     *mygoui.Signal[[]domain.DictionaryEntry]
+	corrections     *mygoui.Signal[[]domain.CorrectionRule]
+	scenes          *mygoui.Signal[[]domain.Scene]
+	appStyles       *mygoui.Signal[[]domain.AppStyleRule]
+	audioDevs       *mygoui.Signal[[]domain.AudioDevice]
+	audioDevsLoaded *mygoui.Signal[bool]
+
+	micTesting    *mygoui.Signal[bool]
+	micLevel      *mygoui.Signal[float32]
+	micPeak       *mygoui.Signal[float32]
+	micTestErr    *mygoui.Signal[string]
+	micTestMu     sync.Mutex
+	micTestCancel context.CancelFunc
 
 	settingsDraft *mygoui.Signal[domain.Settings]
 	settingsDirty *mygoui.Signal[bool]
@@ -195,22 +215,28 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		uiCtx:          uiCtx,
 		ctx:            ctx,
 		cancel:         cancel,
-		snap:           mygoui.NewSignalFunc(initial, func(a, b domain.AppSnapshot) bool { return false }),
-		page:           mygoui.NewSignal(startPage),
-		onboardingStep: mygoui.NewSignal(0),
-		permStatus:     mygoui.NewSignal(initial.Permissions),
-		stats:          mygoui.NewSignal(domain.HistoryStats{}),
-		recentHistory:  mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
-		historyList:    mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
-		historyTotal:   mygoui.NewSignal(0),
-		historyQuery:   mygoui.NewSignal(""),
-		dictEntries:    mygoui.NewSignalFunc([]domain.DictionaryEntry(nil), nil),
-		corrections:    mygoui.NewSignalFunc([]domain.CorrectionRule(nil), nil),
-		scenes:         mygoui.NewSignalFunc([]domain.Scene(nil), nil),
-		appStyles:      mygoui.NewSignalFunc([]domain.AppStyleRule(nil), nil),
-		audioDevs:      mygoui.NewSignalFunc([]domain.AudioDevice(nil), nil),
-		settingsDraft:  mygoui.NewSignalFunc(initial.Settings, func(a, b domain.Settings) bool { return false }),
-		settingsDirty:  mygoui.NewSignal(false),
+		snap:            mygoui.NewSignalFunc(initial, func(a, b domain.AppSnapshot) bool { return false }),
+		page:            mygoui.NewSignal(startPage),
+		settingsTab:     mygoui.NewSignal(0),
+		onboardingStep:  mygoui.NewSignal(0),
+		permStatus:      mygoui.NewSignal(initial.Permissions),
+		stats:           mygoui.NewSignal(domain.HistoryStats{}),
+		recentHistory:   mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
+		historyList:     mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
+		historyTotal:    mygoui.NewSignal(0),
+		historyQuery:    mygoui.NewSignal(""),
+		dictEntries:     mygoui.NewSignalFunc([]domain.DictionaryEntry(nil), nil),
+		corrections:     mygoui.NewSignalFunc([]domain.CorrectionRule(nil), nil),
+		scenes:          mygoui.NewSignalFunc([]domain.Scene(nil), nil),
+		appStyles:       mygoui.NewSignalFunc([]domain.AppStyleRule(nil), nil),
+		audioDevs:       mygoui.NewSignalFunc([]domain.AudioDevice(nil), nil),
+		audioDevsLoaded: mygoui.NewSignal(false),
+		micTesting:      mygoui.NewSignal(false),
+		micLevel:        mygoui.NewSignal(float32(0)),
+		micPeak:         mygoui.NewSignal(float32(0)),
+		micTestErr:      mygoui.NewSignal(""),
+		settingsDraft:   mygoui.NewSignalFunc(initial.Settings, func(a, b domain.Settings) bool { return false }),
+		settingsDirty:   mygoui.NewSignal(false),
 		lastLibRev:     initial.LibraryRevision,
 		hasLibRev:      true,
 	}
@@ -252,11 +278,29 @@ func (s *appState) mount() {
 	}
 
 	mygoui.OnCleanup(func() {
+		s.stopMicTest()
 		if s.opts.Navigator != nil {
 			s.opts.Navigator.detach()
 		}
 		s.cancel()
 	})
+
+	if s.opts.WatchAudioDevices != nil {
+		devCh := s.opts.WatchAudioDevices(s.ctx)
+		go func() {
+			for {
+				select {
+				case <-s.ctx.Done():
+					return
+				case _, ok := <-devCh:
+					if !ok {
+						return
+					}
+					s.refreshAudioDevices()
+				}
+			}
+		}()
+	}
 
 	if s.ctrl != nil {
 		ch := s.ctrl.Subscribe(s.ctx)
@@ -297,6 +341,9 @@ func (s *appState) applySnapshot(snap domain.AppSnapshot) {
 		snap.Settings.Theme = domain.ThemeSystem
 	}
 	s.snap.Set(snap)
+	if snap.Capsule.Phase == domain.CapsuleListening && s.micTesting.Peek() {
+		s.stopMicTest()
+	}
 	if snap.Permissions != (domain.PermissionStatus{}) {
 		s.permStatus.Set(snap.Permissions)
 	}
@@ -451,17 +498,150 @@ func (s *appState) openPermissionSettings(p domain.Permission) {
 
 func (s *appState) refreshAudioDevices() {
 	if s.ctrl == nil {
+		s.audioDevsLoaded.Set(true)
 		return
 	}
 	s.runAsync(func() {
 		devs, err := s.ctrl.ListAudioDevices(s.ctx)
 		if err != nil {
+			log.Printf("list audio devices: %v", err)
+			s.post(func() { s.audioDevsLoaded.Set(true) })
 			return
 		}
 		s.post(func() {
+			prevCount := len(s.audioDevs.Peek())
+			wasLoaded := s.audioDevsLoaded.Peek()
 			s.audioDevs.Set(devs)
+			s.audioDevsLoaded.Set(true)
+			if wasLoaded && prevCount == 0 && len(devs) > 0 {
+				lang := s.lang.Peek()
+				if devs[0].Continuity {
+					s.toast(trBi(lang, "iPhone Continuity microphone connected: "+devs[0].Name, "已检测到 iPhone 连续互通麦克风："+devs[0].Name))
+				} else {
+					s.toast(trBi(lang, "Microphone detected: "+devs[0].Name, "已检测到麦克风："+devs[0].Name))
+				}
+			}
+			if len(devs) == 0 && s.micTesting.Peek() {
+				s.stopMicTest()
+			}
 		})
 	})
+}
+
+func (s *appState) toggleMicTest(deviceID string) {
+	if s.micTesting.Peek() {
+		s.stopMicTest()
+		return
+	}
+	if s.opts.MicMonitor == nil {
+		s.micTestErr.Set(trBi(s.lang.Peek(), "Microphone monitor is unavailable.", "当前环境不支持麦克风实时监测。"))
+		return
+	}
+	if s.snap.Peek().Capsule.Phase == domain.CapsuleListening {
+		s.micTestErr.Set(trBi(s.lang.Peek(), "Stop active dictation before testing the microphone.", "请先结束当前录音，再进行麦克风检测。"))
+		return
+	}
+
+	s.micTestErr.Set("")
+	s.micLevel.Set(0)
+	s.micPeak.Set(0)
+
+	monCtx, monCancel := context.WithCancel(s.ctx)
+	s.micTestMu.Lock()
+	if s.micTestCancel != nil {
+		s.micTestCancel()
+	}
+	s.micTestCancel = monCancel
+	s.micTestMu.Unlock()
+
+	s.micTesting.Set(true)
+	s.runAsync(func() {
+		ch, err := s.opts.MicMonitor.Start(monCtx, deviceID)
+		if err != nil {
+			log.Printf("start microphone monitor (device=%q): %v", deviceID, err)
+			monCancel()
+			s.post(func() {
+				s.micTesting.Set(false)
+				s.micTestErr.Set(formatConnectionError(trBi(s.lang.Peek(), "Could not start microphone monitor", "无法启动麦克风监测"), err))
+			})
+			return
+		}
+		var peak float32
+		lastPost := time.Time{}
+		for lvl := range ch {
+			if lvl > peak {
+				peak = lvl
+			}
+			now := time.Now()
+			if !lastPost.IsZero() && now.Sub(lastPost) < 40*time.Millisecond {
+				continue
+			}
+			lastPost = now
+			curLvl, curPeak := lvl, peak
+			s.post(func() {
+				if s.micTesting.Peek() {
+					s.micLevel.Set(curLvl)
+					s.micPeak.Set(curPeak)
+				}
+			})
+		}
+		s.post(func() {
+			s.micTesting.Set(false)
+			s.micLevel.Set(0)
+		})
+	})
+}
+
+func (s *appState) stopMicTest() {
+	s.micTestMu.Lock()
+	cancel := s.micTestCancel
+	s.micTestCancel = nil
+	s.micTestMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if s.opts.MicMonitor != nil {
+		s.opts.MicMonitor.Stop()
+	}
+	if s.micTesting != nil && s.micTesting.Peek() {
+		s.micTesting.Set(false)
+	}
+	if s.micLevel != nil && s.micLevel.Peek() != 0 {
+		s.micLevel.Set(0)
+	}
+}
+
+func (s *appState) openSoundSettings() {
+	if s.opts.OpenSoundSettings == nil {
+		return
+	}
+	s.runAsync(func() {
+		if err := s.opts.OpenSoundSettings(); err != nil {
+			log.Printf("open sound settings: %v", err)
+			s.post(func() {
+				s.toastError(trBi(s.lang.Peek(), "Could not open Sound Settings.", "无法打开系统声音设置。"))
+			})
+		}
+	})
+}
+
+func (s *appState) openBluetoothSettings() {
+	if s.opts.OpenBluetoothSettings == nil {
+		return
+	}
+	s.runAsync(func() {
+		if err := s.opts.OpenBluetoothSettings(); err != nil {
+			log.Printf("open bluetooth settings: %v", err)
+			s.post(func() {
+				s.toastError(trBi(s.lang.Peek(), "Could not open Bluetooth Settings.", "无法打开系统蓝牙设置。"))
+			})
+		}
+	})
+}
+
+func (s *appState) openMicSettings() {
+	s.settingsTab.Set(2) // Speech Recognition & Microphone tab
+	s.page.Set(PageSettings)
 }
 
 func (s *appState) setLanguage(lang domain.Language) {

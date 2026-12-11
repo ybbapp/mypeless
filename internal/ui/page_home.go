@@ -12,6 +12,9 @@ import (
 func renderHomePage(s *appState, lang domain.Language) {
 	mygoui.ScrollView().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
 		mygoui.Column().Style(style.Padding(22, 24), style.Gap(16)).Children(func() {
+			// Prominent no-microphone / iPhone Continuity banner when no input device exists
+			renderNoMicHomeBanner(s, lang)
+
 			// Hero Capsule Card
 			renderHomeCapsuleCard(s, lang)
 

@@ -17,6 +17,8 @@ import (
 
 const (
 	defaultSuccessResetDelay = 1500 * time.Millisecond
+	defaultErrorResetDelay   = 3000 * time.Millisecond
+	defaultCancelResetDelay  = 1200 * time.Millisecond
 	maxWaveformLevels        = 40
 	levelPublishInterval     = 50 * time.Millisecond
 )
@@ -35,6 +37,8 @@ type Deps struct {
 	OnOpenAtLoginChanged func(bool) error
 	Clock                func() time.Time
 	SuccessResetDelay    time.Duration
+	ErrorResetDelay      time.Duration
+	CancelResetDelay     time.Duration
 }
 
 type subscriber struct {
@@ -51,6 +55,8 @@ type Controller struct {
 	deps              Deps
 	now               func() time.Time
 	successResetDelay time.Duration
+	errorResetDelay   time.Duration
+	cancelResetDelay  time.Duration
 
 	mu       sync.Mutex
 	snapshot domain.AppSnapshot
@@ -88,6 +94,14 @@ func NewController(deps Deps) *Controller {
 	if resetDelay <= 0 {
 		resetDelay = defaultSuccessResetDelay
 	}
+	errorDelay := deps.ErrorResetDelay
+	if errorDelay <= 0 {
+		errorDelay = defaultErrorResetDelay
+	}
+	cancelDelay := deps.CancelResetDelay
+	if cancelDelay <= 0 {
+		cancelDelay = defaultCancelResetDelay
+	}
 
 	settings := domain.DefaultSettings()
 	if deps.Store != nil {
@@ -110,6 +124,8 @@ func NewController(deps Deps) *Controller {
 		deps:              deps,
 		now:               clock,
 		successResetDelay: resetDelay,
+		errorResetDelay:   errorDelay,
+		cancelResetDelay:  cancelDelay,
 		snapshot: domain.AppSnapshot{
 			Revision: 1,
 			Settings: cloneSettings(settings),
