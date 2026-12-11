@@ -590,7 +590,7 @@ func TestLiveSignalingHandshake(t *testing.T) {
 		t.Fatal("deployed service did not accept the receiver WebSocket")
 	}
 	link, fragment := parseInvite(t, state.Invite)
-	peerURL := url.URL{Scheme: "wss", Host: link.Host, Path: "/api/room/" + fragment.Get("r") + "/ws",
+	peerURL := url.URL{Scheme: "wss", Host: link.Host, Path: "/api/room/" + roomFor(fragment.Get("id")) + "/ws",
 		RawQuery: "role=sender"}
 	ws, _, err := websocket.Dial(ctx, peerURL.String(), &websocket.DialOptions{Subprotocols: []string{signalProtocol, fragment.Get("id")}})
 	if err != nil {
