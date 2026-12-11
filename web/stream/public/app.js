@@ -1,35 +1,169 @@
 import { FRAME_BYTES } from './pcm.js';
-import { pairingCode, roomFor, signalProtocol } from './room.js';
+import { roomFor, signalProtocol } from './room.js';
 import { allowCandidate, lanSDP } from './lan.js';
+import {
+  METER_BARS,
+  activeBarCount,
+  deriveViewModel,
+  frameLevel,
+  parsePairingInput,
+  smoothLevel,
+} from './ui-state.js';
 
 const el = id => document.getElementById(id);
 const media = navigator.mediaDevices;
-const status = text => { el('status').textContent = text; };
-let id;
-let session;
-let wakeLock;
+const meterBars = Array.from(el('meter').children);
+
+let id = null;
+let session = null;
+let wakeLock = null;
 let wakePending = false;
+let wakeStatus = 'idle';
+let phase = 'idle';
+let statusDetail = '正在准备连接…';
+let hasConnectedOnce = false;
+let manualDisconnect = false;
+let meterLevel = 0;
+let lastLitBars = -1;
+let lastFrameAt = 0;
+let meterDecayTimer = null;
 
 function readCode() {
-  const value = new URLSearchParams(location.hash.slice(1)).get('id');
-  return pairingCode.test(value ?? '') ? value : null;
+  return parsePairingInput(location.hash);
 }
 
-function showPage() {
-  id = readCode();
-  el('pair').hidden = Boolean(id);
-  el('send').hidden = !id;
+function updateMeterStateText() {
+  const target = el('meter-state');
+  if (!session || phase === 'idle' || phase === 'disconnected' || phase === 'replaced' || phase === 'gesture') {
+    target.textContent = '未开启';
+  } else if (phase === 'connecting') {
+    target.textContent = '准备中';
+  } else if (session.muted) {
+    target.textContent = '已静音';
+  } else if (session.needsAudioGesture) {
+    target.textContent = '等待轻点开启';
+  } else if (lastLitBars > 0) {
+    target.textContent = '收音中';
+  } else {
+    target.textContent = '安静';
+  }
 }
 
-async function keepAwake() {
+function drawMeter(level) {
+  const lit = activeBarCount(level, METER_BARS);
+  if (lit === lastLitBars) return;
+  lastLitBars = lit;
+  for (let i = 0; i < meterBars.length; i++) {
+    meterBars[i].classList.toggle('is-active', i < lit);
+  }
+  el('meter').setAttribute('aria-valuenow', String(Math.round((lit / METER_BARS) * 100)));
+  updateMeterStateText();
+}
+
+function resetMeter() {
+  clearInterval(meterDecayTimer);
+  meterDecayTimer = null;
+  meterLevel = 0;
+  drawMeter(0);
+}
+
+function ensureDecayTimer() {
+  if (meterDecayTimer) return;
+  meterDecayTimer = setInterval(() => {
+    if (!session || session.muted || performance.now() - lastFrameAt > 120) {
+      meterLevel = smoothLevel(meterLevel, 0);
+      drawMeter(meterLevel);
+      if (meterLevel === 0) {
+        clearInterval(meterDecayTimer);
+        meterDecayTimer = null;
+      }
+    }
+  }, 60);
+}
+
+function updateMeterFromFrame(current, buffer) {
+  if (session !== current || current.muted) {
+    resetMeter();
+    return;
+  }
+  lastFrameAt = performance.now();
+  meterLevel = smoothLevel(meterLevel, frameLevel(buffer));
+  drawMeter(meterLevel);
+  if (meterLevel > 0) ensureDecayTimer();
+}
+
+function render() {
+  const vm = deriveViewModel({
+    phase,
+    muted: Boolean(session?.muted),
+    hasConnectedOnce,
+    needsAudioGesture: Boolean(session?.needsAudioGesture),
+    needsWakeGesture: Boolean(session?.needsWakeGesture),
+    wakeStatus,
+  });
+
+  el('status-card').dataset.tone = vm.tone;
+  el('status-label').textContent = vm.statusLabel;
+  el('status').textContent = statusDetail;
+
+  const connectBtn = el('connect');
+  connectBtn.hidden = !vm.showPrimaryAction;
+  connectBtn.disabled = vm.primaryDisabled;
+  connectBtn.textContent = vm.primaryLabel;
+  connectBtn.dataset.variant = vm.primaryVariant;
+
+  el('live-controls').hidden = !vm.showLiveControls;
+  el('cancel-connect').hidden = !(vm.showDisconnect && !vm.showLiveControls);
+  el('mute-label').textContent = vm.muteLabel;
+  el('mute').setAttribute('aria-pressed', String(Boolean(session?.muted)));
+
+  el('resume-gesture').hidden = !vm.showResumeBanner;
+  el('resume-gesture-label').textContent = vm.resumeBannerLabel;
+
+  const wakeEl = el('wake');
+  wakeEl.textContent = vm.wakeLabel;
+  wakeEl.dataset.wake = wakeStatus;
+
+  updateMeterStateText();
+}
+
+function setStatus(nextPhase, detail) {
+  phase = nextPhase;
+  if (detail !== undefined) statusDetail = detail;
+  render();
+}
+
+function onContextStateChange(current) {
+  if (session !== current) return;
+  const suspended = current.context?.state !== 'running';
+  const needsAudio = suspended || Boolean(current.micEnded);
+  if (current.needsAudioGesture !== needsAudio) {
+    current.needsAudioGesture = needsAudio;
+    if (needsAudio) resetMeter();
+    render();
+  }
+}
+
+async function keepAwake({ fromGesture = false } = {}) {
   const current = session;
-  const wake = el('wake');
   if (!current || document.visibilityState !== 'visible') return;
-  current.context?.resume().catch(() => {});
+  if (current.context && current.context.state !== 'running') {
+    current.context.resume()
+      .then(() => onContextStateChange(current))
+      .catch(() => onContextStateChange(current));
+  }
   if (wakeLock?.released) wakeLock = null;
-  if (wakeLock || wakePending) return;
+  if (wakeLock) {
+    wakeStatus = 'active';
+    current.needsWakeGesture = false;
+    render();
+    return;
+  }
+  if (wakePending) return;
   if (!navigator.wakeLock) {
-    wake.textContent = '防息屏：浏览器不支持，请保持页面在前台';
+    wakeStatus = 'unsupported';
+    current.needsWakeGesture = false;
+    render();
     return;
   }
   wakePending = true;
@@ -40,14 +174,28 @@ async function keepAwake() {
       return;
     }
     wakeLock = lock;
-    wake.textContent = '防息屏：已启用';
+    wakeStatus = 'active';
+    current.needsWakeGesture = false;
+    render();
     lock.addEventListener('release', () => {
       if (wakeLock !== lock) return;
       wakeLock = null;
-      wake.textContent = '防息屏：已暂停，回到前台会重试';
+      if (session) {
+        wakeStatus = 'paused';
+        render();
+      }
     });
-  } catch {
-    if (session === current) wake.textContent = '防息屏：暂不可用，请保持页面在前台';
+  } catch (error) {
+    if (session === current) {
+      if (!fromGesture && error?.name === 'NotAllowedError') {
+        wakeStatus = 'needs-gesture';
+        current.needsWakeGesture = true;
+      } else {
+        wakeStatus = 'unavailable';
+        current.needsWakeGesture = false;
+      }
+      render();
+    }
   } finally {
     wakePending = false;
     if (session && session !== current) void keepAwake();
@@ -55,10 +203,16 @@ async function keepAwake() {
 }
 
 async function listMics() {
+  if (!media?.enumerateDevices) return;
   const select = el('device');
   const previous = select.value;
-  const devices = (await media.enumerateDevices()).filter(device => device.kind === 'audioinput' && device.deviceId && device.deviceId !== 'default');
-  select.replaceChildren(new Option('系统默认', ''), ...devices.map((device, index) => new Option(device.label || `麦克风 ${index + 1}`, device.deviceId)));
+  const devices = (await media.enumerateDevices()).filter(
+    device => device.kind === 'audioinput' && device.deviceId && device.deviceId !== 'default',
+  );
+  select.replaceChildren(
+    new Option('手机自带 / 系统默认', ''),
+    ...devices.map((device, index) => new Option(device.label || `外接麦克风 ${index + 1}`, device.deviceId)),
+  );
   if (devices.some(device => device.deviceId === previous)) select.value = previous;
 }
 
@@ -66,10 +220,14 @@ async function changeMic(current, prepare) {
   const version = ++current.micVersion;
   const device = el('device').value;
   const processed = !el('raw').checked;
-  const stream = await media.getUserMedia({ audio: {
-    ...(device ? { deviceId: { exact: device } } : {}),
-    echoCancellation: processed, noiseSuppression: processed, autoGainControl: processed,
-  } });
+  const stream = await media.getUserMedia({
+    audio: {
+      ...(device ? { deviceId: { exact: device } } : {}),
+      echoCancellation: processed,
+      noiseSuppression: processed,
+      autoGainControl: processed,
+    },
+  });
   try {
     if (session === current && prepare) await prepare();
   } catch (error) {
@@ -85,12 +243,21 @@ async function changeMic(current, prepare) {
   current.stream?.getTracks().forEach(track => track.stop());
   current.source = source;
   current.stream = stream;
+  current.micEnded = false;
   source.connect(current.encoder);
   const [track] = stream.getAudioTracks();
   track.enabled = !current.muted;
   track.onended = () => {
-    if (session === current && current.stream === stream) status('麦克风已断开，请更换来源或点「重连」');
+    if (session !== current || current.stream !== stream) return;
+    current.micEnded = true;
+    resetMeter();
+    if (document.visibilityState === 'visible') {
+      current.needsAudioGesture = true;
+      statusDetail = '当前麦克风已拔出或中断，可点上方按钮重新开启，或切换其他麦克风';
+      render();
+    }
   };
+  onContextStateChange(current);
   void listMics().catch(() => {});
 }
 
@@ -98,12 +265,29 @@ function signal(current, message) {
   if (current.ws?.readyState === WebSocket.OPEN) current.ws.send(JSON.stringify(message));
 }
 
+function liveDetailFor(current) {
+  if (phase === 'connected') {
+    return current.muted
+      ? '已暂停收音，点击下方「恢复收音」继续把声音传给 Mac'
+      : '声音正通过同一 Wi-Fi 局域网实时传给 Mac';
+  }
+  return current.muted
+    ? '已暂停收音，同时正在等待 Mac 端开启「局域网手机麦」'
+    : '手机麦已就绪，请在 Mac 端打开「局域网手机麦」';
+}
+
 function setMuted(current, muted) {
   current.muted = muted;
   for (const track of current.stream?.getAudioTracks() ?? []) track.enabled = !muted;
-  current.encoder.port.postMessage({ enabled: !muted });
-  el('mute').textContent = muted ? '取消静音' : '静音';
-  if (current.peer?.control.readyState === 'open') current.peer.control.send(JSON.stringify({ type: 'mute-state', muted }));
+  current.encoder?.port.postMessage({ enabled: !muted });
+  if (muted) resetMeter();
+  if (current.peer?.control.readyState === 'open') {
+    current.peer.control.send(JSON.stringify({ type: 'mute-state', muted }));
+  }
+  if (phase === 'connected' || phase === 'waiting') {
+    statusDetail = liveDetailFor(current);
+  }
+  render();
 }
 
 function closePeer(current) {
@@ -123,7 +307,7 @@ function retryPeer(current, peer, delay) {
     if (session !== current || current.peer !== peer || healthy(current)) return;
     closePeer(current);
     if (current.ws) current.ws.close();
-    status('正在重试局域网连接，请确认两台设备在同一网络');
+    setStatus('waiting', '正在重试局域网直连，请确认手机和 Mac 连在同一个 Wi-Fi');
   }, delay);
 }
 
@@ -133,7 +317,7 @@ async function startPeer(current) {
   const pcm = pc.createDataChannel('pcm16', { ordered: false, maxRetransmits: 0 });
   const control = pc.createDataChannel('control');
   const peer = current.peer = { pc, pcm, control, pending: [], timer: null };
-  status('正在建立局域网直连…');
+  setStatus('waiting', '已发现 Mac，正在建立局域网直连…');
   retryPeer(current, peer, 12000);
   pc.onicecandidate = ({ candidate }) => {
     if (current.peer === peer && allowCandidate(candidate?.candidate, true)) {
@@ -143,14 +327,30 @@ async function startPeer(current) {
   pc.onconnectionstatechange = () => {
     if (current.peer !== peer) return;
     if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-      status('局域网连接已中断，正在重试…');
+      setStatus('waiting', '局域网直连暂时波动，正在自动重试…');
       retryPeer(current, peer, 4000);
+      return;
     }
-    if (healthy(current)) status('已连接 · 正在发送手机麦克风');
+    if (healthy(current)) {
+      hasConnectedOnce = true;
+      phase = 'connected';
+      statusDetail = liveDetailFor(current);
+      render();
+    }
   };
-  pcm.onopen = () => { if (current.peer === peer) status('已连接 · 正在发送手机麦克风'); };
-  pcm.onclose = () => { if (current.peer === peer) retryPeer(current, peer, 1000); };
-  control.onopen = () => { if (current.peer === peer) setMuted(current, current.muted); };
+  pcm.onopen = () => {
+    if (current.peer !== peer) return;
+    hasConnectedOnce = true;
+    phase = 'connected';
+    statusDetail = liveDetailFor(current);
+    render();
+  };
+  pcm.onclose = () => {
+    if (current.peer === peer) retryPeer(current, peer, 1000);
+  };
+  control.onopen = () => {
+    if (current.peer === peer) setMuted(current, current.muted);
+  };
   control.onmessage = ({ data }) => {
     if (current.peer !== peer) return;
     try {
@@ -164,9 +364,11 @@ async function startPeer(current) {
 
 async function onSignal(current, message) {
   if (message.type === 'ready') return startPeer(current);
-  if (message.type === 'control' && message.action === 'reset' || message.type === 'left' && !healthy(current)) {
+  if ((message.type === 'control' && message.action === 'reset') || (message.type === 'left' && !healthy(current))) {
     closePeer(current);
-    status('等待 Mac 打开手机麦克风…');
+    phase = 'waiting';
+    statusDetail = liveDetailFor(current);
+    render();
     return;
   }
   const peer = current.peer;
@@ -194,13 +396,18 @@ function openSocket(current) {
   ws.onopen = () => {
     clearTimeout(openTimeout);
     if (session !== current) { ws.close(); return; }
+    hasConnectedOnce = true;
     current.retry = 1000;
     lastSignal = Date.now();
     keepalive = setInterval(() => {
       if (Date.now() - lastSignal > 45000) ws.close();
       else signal(current, { type: 'keepalive' });
     }, 15000);
-    if (!resume) status('等待 Mac 打开手机麦克风…');
+    if (!resume) {
+      phase = 'waiting';
+      statusDetail = liveDetailFor(current);
+      render();
+    }
   };
   let messages = Promise.resolve();
   ws.onmessage = ({ data }) => {
@@ -215,17 +422,19 @@ function openSocket(current) {
     if (session !== current || current.ws !== ws) return;
     current.ws = null;
     if (code === 4001) {
-      stop();
-      status('另一个页面已连接。点「重连」可切回本页。');
+      stop({ reset: false });
+      setStatus('replaced', '已有另一个网页连上了你的 Mac，点下方「切回本页连接」可接管');
       return;
     }
-    if (!healthy(current)) status('信令已断开，正在重连…');
+    if (!healthy(current)) {
+      setStatus('waiting', '网络短暂波动，正在自动恢复连接…');
+    }
     current.timer = setTimeout(() => openSocket(current), current.retry);
     current.retry = Math.min(2 * current.retry, 10000);
   };
 }
 
-function stop(reset = false) {
+function stop({ reset = false } = {}) {
   const current = session;
   session = null;
   if (current) {
@@ -239,28 +448,77 @@ function stop(reset = false) {
   const lock = wakeLock;
   wakeLock = null;
   lock?.release().catch(() => {});
-  el('wake').textContent = '防息屏：未启用';
-  el('mute').hidden = el('disconnect').hidden = true;
+  wakeStatus = 'idle';
+  resetMeter();
 }
 
-async function start() {
+function errorMessageFor(error) {
+  switch (error?.name) {
+    case 'NotAllowedError':
+    case 'PermissionDeniedError':
+      return '未获得麦克风权限，请在浏览器设置中允许访问麦克风后重试';
+    case 'NotFoundError':
+    case 'DevicesNotFoundError':
+    case 'OverconstrainedError':
+      return '未找到所选麦克风，请确认设备已插好或切回「手机自带 / 系统默认」';
+    case 'NotReadableError':
+    case 'TrackStartError':
+      return '麦克风正被其他应用占用，请关闭占用应用后再试';
+    default:
+      return '无法打开麦克风，请检查浏览器权限或切换麦克风来源';
+  }
+}
+
+async function start({ auto = false } = {}) {
   if (!id) return;
-  stop(true);
-  const current = session = { id, micVersion: 0, muted: false, retry: 1000 };
-  el('connect').disabled = true;
-  el('disconnect').hidden = false;
-  status('正在打开麦克风…');
+  stop({ reset: true });
+  manualDisconnect = false;
+  const current = session = {
+    id,
+    micVersion: 0,
+    muted: false,
+    retry: 1000,
+    needsAudioGesture: false,
+    needsWakeGesture: false,
+    micEnded: false,
+    auto,
+  };
+  setStatus('connecting', '正在开启手机麦克风…');
+
+  if (!media?.getUserMedia) {
+    stop({ reset: false });
+    setStatus('disconnected', '当前浏览器无法调用麦克风，请使用 HTTPS 链接在 Safari 或 Chrome 中打开');
+    return;
+  }
+
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContextClass) {
+    stop({ reset: false });
+    setStatus('disconnected', '当前浏览器不支持音频采集，请更新浏览器后再试');
+    return;
+  }
+
   try {
-    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
     current.context = new AudioContextClass();
-    void keepAwake();
+    current.context.addEventListener('statechange', () => onContextStateChange(current));
+    if (current.context.state !== 'running') {
+      current.context.resume()
+        .then(() => onContextStateChange(current))
+        .catch(() => onContextStateChange(current));
+    }
+    void keepAwake({ fromGesture: !auto });
     await changeMic(current, async () => {
+      if (!current.context.audioWorklet) throw new Error('AudioWorklet unavailable');
       await current.context.audioWorklet.addModule('/pcm-worklet.js');
       if (session !== current) return;
       current.encoder = new AudioWorkletNode(current.context, 'pcm16');
       current.encoder.port.onmessage = ({ data }) => {
+        if (session !== current) return;
         const pcm = current.peer?.pcm;
-        if (session === current && !current.muted && pcm?.readyState === 'open' && pcm.bufferedAmount < FRAME_BYTES * 8) pcm.send(data);
+        if (!current.muted && pcm?.readyState === 'open' && pcm.bufferedAmount < FRAME_BYTES * 8) {
+          pcm.send(data);
+        }
+        updateMeterFromFrame(current, data);
       };
       const silent = current.context.createGain();
       silent.gain.value = 0;
@@ -269,41 +527,193 @@ async function start() {
     if (session !== current) return;
     current.room = await roomFor(current.id);
     if (session !== current) return;
-    el('mute').hidden = false;
+    if (current.context.state !== 'running') current.needsAudioGesture = true;
     setMuted(current, false);
+    statusDetail = '麦克风已开启，正在连接 Mac…';
+    render();
     openSocket(current);
-  } catch {
+  } catch (error) {
     if (session !== current) return;
-    stop();
-    status('无法打开麦克风，请检查浏览器权限或更换麦克风来源。');
-  } finally {
-    el('connect').disabled = false;
+    stop({ reset: false });
+    if (auto) {
+      setStatus('gesture', '手机浏览器需要你轻点一下，才能启用麦克风并保持屏幕常亮');
+    } else {
+      setStatus('disconnected', errorMessageFor(error));
+    }
+  }
+}
+
+async function resumeFromGesture() {
+  const current = session;
+  if (!current) {
+    void start({ auto: false });
+    return;
+  }
+  const resumePromise = current.context?.state !== 'running'
+    ? current.context.resume().catch(() => {})
+    : Promise.resolve();
+  void keepAwake({ fromGesture: true });
+  const liveTrack = current.stream?.getAudioTracks().some(track => track.readyState === 'live');
+  if (current.micEnded || !liveTrack) {
+    try {
+      await changeMic(current);
+      if (session === current && (phase === 'connected' || phase === 'waiting')) {
+        statusDetail = liveDetailFor(current);
+      }
+    } catch (error) {
+      if (session === current) statusDetail = errorMessageFor(error);
+    }
+  }
+  await resumePromise;
+  if (session !== current) return;
+  onContextStateChange(current);
+  if (current.room && !current.ws) {
+    clearTimeout(current.timer);
+    current.retry = 1000;
+    openSocket(current);
+  }
+  render();
+}
+
+function handleDisconnect() {
+  manualDisconnect = true;
+  stop({ reset: true });
+  setStatus(
+    'disconnected',
+    hasConnectedOnce
+      ? '已断开连接，需要时点下方「重新连接」即可恢复'
+      : '已取消连接，需要时点下方「连接麦克风」即可开始',
+  );
+}
+
+function showPage({ autoConnect = true } = {}) {
+  id = readCode();
+  el('pair').hidden = Boolean(id);
+  el('send').hidden = !id;
+  if (id) {
+    if (autoConnect) {
+      void start({ auto: true });
+    } else {
+      render();
+    }
+  } else {
+    render();
   }
 }
 
 el('pair').addEventListener('submit', event => {
   event.preventDefault();
-  const value = el('code').value.trim().toLowerCase();
-  if (!pairingCode.test(value)) return;
-  history.replaceState(null, '', `#id=${value}`);
-  showPage();
-});
-el('connect').addEventListener('click', start);
-el('disconnect').addEventListener('click', () => { stop(true); status('已断开'); });
-el('mute').addEventListener('click', () => { if (session) setMuted(session, !session.muted); });
-for (const name of ['device', 'raw']) el(name).addEventListener('change', () => {
-  const current = session;
-  if (current?.encoder && !el('connect').disabled) {
-    changeMic(current).catch(() => { if (session === current) status('无法切换麦克风，保留当前来源'); });
+  const parsed = parsePairingInput(el('code').value);
+  const errorEl = el('pair-error');
+  if (!parsed) {
+    errorEl.textContent = '请输入有效的 32 位配对码，或直接粘贴 Mypeless 分享的完整链接';
+    errorEl.hidden = false;
+    el('code').focus();
+    return;
   }
+  errorEl.hidden = true;
+  el('code').value = parsed;
+  hasConnectedOnce = false;
+  manualDisconnect = false;
+  history.replaceState(null, '', `#id=${parsed}`);
+  showPage({ autoConnect: false });
+  void start({ auto: false });
 });
+
+el('code').addEventListener('input', () => {
+  el('pair-error').hidden = true;
+});
+
+el('connect').addEventListener('click', () => void start({ auto: false }));
+el('resume-gesture').addEventListener('click', () => void resumeFromGesture());
+el('disconnect').addEventListener('click', handleDisconnect);
+el('cancel-connect').addEventListener('click', handleDisconnect);
+el('mute').addEventListener('click', () => {
+  if (session) setMuted(session, !session.muted);
+});
+
+el('change-pair').addEventListener('click', () => {
+  manualDisconnect = true;
+  stop({ reset: true });
+  hasConnectedOnce = false;
+  phase = 'idle';
+  history.replaceState(null, '', location.pathname + location.search);
+  el('code').value = '';
+  el('pair-error').hidden = true;
+  showPage({ autoConnect: false });
+  el('code').focus();
+});
+
+for (const name of ['device', 'raw']) {
+  el(name).addEventListener('change', () => {
+    const current = session;
+    if (current?.encoder && phase !== 'connecting') {
+      changeMic(current).catch(() => {
+        if (session === current) {
+          statusDetail = '无法切换麦克风，已保留当前来源';
+          render();
+          void listMics().catch(() => {});
+        }
+      });
+    }
+  });
+}
+
 media?.addEventListener('devicechange', () => listMics().catch(() => {}));
 if (media) void listMics().catch(() => {});
+
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
-  void keepAwake();
-  if (session?.room && !session.ws) openSocket(session);
+  if (session) {
+    const current = session;
+    void keepAwake();
+    if (current.context && current.context.state !== 'running') {
+      current.context.resume()
+        .then(() => onContextStateChange(current))
+        .catch(() => onContextStateChange(current));
+    }
+    const liveTrack = current.stream?.getAudioTracks().some(track => track.readyState === 'live');
+    if (current.micEnded || (current.encoder && !liveTrack)) {
+      changeMic(current)
+        .then(() => {
+          if (session === current && (phase === 'connected' || phase === 'waiting')) {
+            statusDetail = liveDetailFor(current);
+            render();
+          }
+        })
+        .catch(() => {
+          if (session === current) {
+            current.needsAudioGesture = true;
+            render();
+          }
+        });
+    }
+    if (current.room && !current.ws) {
+      clearTimeout(current.timer);
+      current.retry = 1000;
+      openSocket(current);
+    }
+  } else if (id && !manualDisconnect && phase !== 'replaced' && phase !== 'gesture') {
+    void start({ auto: true });
+  }
 });
-window.addEventListener('hashchange', () => { stop(true); showPage(); });
-window.addEventListener('pagehide', () => stop(true));
-showPage();
+
+window.addEventListener('pageshow', event => {
+  if (event.persisted && id && !session && !manualDisconnect && phase !== 'replaced') {
+    void start({ auto: true });
+  }
+});
+
+window.addEventListener('hashchange', () => {
+  stop({ reset: true });
+  hasConnectedOnce = false;
+  manualDisconnect = false;
+  showPage({ autoConnect: true });
+});
+
+window.addEventListener('pagehide', () => {
+  stop({ reset: true });
+  if (phase !== 'replaced') phase = 'disconnected';
+});
+
+showPage({ autoConnect: true });

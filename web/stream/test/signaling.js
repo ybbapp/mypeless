@@ -66,7 +66,7 @@ try {
   for (const path of ['/', '/mic', '/m']) {
     const page = await fetch(new URL(path, base), { redirect: 'manual', signal: AbortSignal.timeout(timeout) });
     assert.equal(page.status, 200, path);
-    assert.match(await page.text(), /在 Mypeless 中扫码，或输入固定配对码连接/, path);
+    assert.match(await page.text(), /在 Mac 上打开 Mypeless → 首页 → 局域网手机麦，扫码即可自动进入/, path);
   }
   assert.equal(await handshakeStatus(endpoint('sender', 'invalid')), 400);
   assert.equal(await handshakeStatus(endpoint('unknown')), 400);

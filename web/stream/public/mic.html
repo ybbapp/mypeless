@@ -2,37 +2,182 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#f3f6f9" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0b0f14" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Mypeless 麦">
   <title>Mypeless · 手机麦克风</title>
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <main>
-    <h1>Mypeless 手机麦克风</h1>
-    <p class="badge">仅局域网直连 · 音频不出内网</p>
-    <form id="pair">
-      <p>让手机和 Mac 连到同一局域网。在 Mypeless 中扫码，或输入固定配对码连接。</p>
-      <label for="code">固定配对码</label>
-      <div class="actions">
-        <input id="code" required minlength="32" maxlength="32" pattern="[A-Fa-f0-9]{32}" autocapitalize="off" autocomplete="off" spellcheck="false">
-        <button type="submit">使用配对码</button>
+  <main class="shell">
+    <header class="page-header">
+      <div class="brand-row">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="9" y="2.5" width="6" height="11" rx="3"/>
+            <path d="M5 10.5a7 7 0 0 0 14 0"/>
+            <line x1="12" y1="17.5" x2="12" y2="21.5"/>
+            <line x1="8.5" y1="21.5" x2="15.5" y2="21.5"/>
+          </svg>
+        </span>
+        <h1>Mypeless 手机麦克风</h1>
       </div>
+      <p class="subtitle">把手机变成 Mac 的无线麦克风 · 声音仅在同一 Wi-Fi 局域网内直传，不会经过公网</p>
+    </header>
+
+    <form id="pair" class="card pair-card" novalidate>
+      <div class="card-section">
+        <h2 class="section-heading">配对你的 Mac</h2>
+        <p class="setting-desc">在 Mac 上打开 Mypeless → 首页 → 局域网手机麦，扫码即可自动进入；也可以直接粘贴 32 位固定配对码。</p>
+      </div>
+      <div class="field-group">
+        <label class="setting-title" for="code">32 位固定配对码</label>
+        <input id="code" class="code-input" type="text" required autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="粘贴 32 位配对码或完整配对链接">
+        <p id="pair-error" class="field-error" role="alert" hidden></p>
+      </div>
+      <button type="submit" class="btn btn-primary btn-block">进入并自动连接</button>
     </form>
-    <section id="send" hidden>
-      <p>可将本页加入书签或主屏幕，下次点「重连」即可。</p>
-      <label for="device">麦克风来源</label>
-      <select id="device"><option value="">系统默认</option></select>
-      <label class="check"><input id="raw" type="checkbox"> 外接麦原声模式</label>
-      <small>关闭回声消除、降噪和自动增益（取决于设备支持）。</small>
-      <div class="actions">
-        <button id="connect">重连</button>
-        <button id="mute" type="button" hidden>静音</button>
-        <button id="disconnect" type="button" hidden>断开</button>
-      </div>
-      <p role="status" id="status">准备就绪</p>
-      <p class="badge" id="wake" role="status">防息屏：未启用</p>
+
+    <section id="send" class="stack" hidden>
+      <section class="card status-card" id="status-card" data-tone="idle">
+        <div class="status-top">
+          <div class="status-pill" id="status-pill">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="status-label">准备就绪</span>
+          </div>
+          <span class="lan-note">局域网直传</span>
+        </div>
+
+        <p class="status-detail" id="status" role="status" aria-live="polite">正在准备连接…</p>
+
+        <button id="resume-gesture" type="button" class="btn btn-attention btn-block gesture-banner" hidden>
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+            <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+            <line x1="12" y1="19" x2="12" y2="22"/>
+          </svg>
+          <span id="resume-gesture-label">轻点一下，开启麦克风并保持常亮</span>
+        </button>
+
+        <div class="meter-box">
+          <div class="meter-header">
+            <span class="meter-title">实时收音音量</span>
+            <span id="meter-state" class="meter-state">未开启</span>
+          </div>
+          <div id="meter" class="meter" role="meter" aria-label="实时收音音量" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <span class="meter-bar" aria-hidden="true"></span>
+            <span class="meter-bar" aria-hidden="true"></span>
+            <span class="meter-bar" aria-hidden="true"></span>
+            <span class="meter-bar" aria-hidden="true"></span>
+            <span class="meter-bar" aria-hidden="true"></span>
+            <span class="meter-bar" aria-hidden="true"></span>
+            <span class="meter-bar" aria-hidden="true"></span>
+            <span class="meter-bar" aria-hidden="true"></span>
+            <span class="meter-bar" aria-hidden="true"></span>
+            <span class="meter-bar" aria-hidden="true"></span>
+            <span class="meter-bar" aria-hidden="true"></span>
+            <span class="meter-bar" aria-hidden="true"></span>
+            <span class="meter-bar" aria-hidden="true"></span>
+            <span class="meter-bar" aria-hidden="true"></span>
+            <span class="meter-bar meter-bar-warm" aria-hidden="true"></span>
+            <span class="meter-bar meter-bar-warm" aria-hidden="true"></span>
+            <span class="meter-bar meter-bar-warm" aria-hidden="true"></span>
+            <span class="meter-bar meter-bar-peak" aria-hidden="true"></span>
+            <span class="meter-bar meter-bar-peak" aria-hidden="true"></span>
+            <span class="meter-bar meter-bar-peak" aria-hidden="true"></span>
+          </div>
+        </div>
+
+        <div class="controls" id="controls">
+          <button id="connect" type="button" class="btn btn-primary btn-block" data-variant="primary">连接麦克风</button>
+          <div class="live-controls" id="live-controls" hidden>
+            <button id="mute" type="button" class="btn btn-mute" aria-pressed="false">
+              <svg class="icon-mic-on" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="2.5" width="6" height="11" rx="3"/>
+                <path d="M5 10.5a7 7 0 0 0 14 0"/>
+                <line x1="12" y1="17.5" x2="12" y2="21.5"/>
+              </svg>
+              <svg class="icon-mic-off" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="2" y1="2" x2="22" y2="22"/>
+                <path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/>
+                <path d="M5 10v2a7 7 0 0 0 12 5"/>
+                <path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/>
+                <path d="M9 9v3a3 3 0 0 0 5.12 2.12"/>
+                <line x1="12" y1="19" x2="12" y2="22"/>
+              </svg>
+              <span id="mute-label">暂停静音</span>
+            </button>
+            <button id="disconnect" type="button" class="btn btn-danger-soft">断开连接</button>
+          </div>
+          <button id="cancel-connect" type="button" class="btn btn-secondary btn-block" hidden>断开连接</button>
+        </div>
+      </section>
+
+      <section class="card settings-card" aria-label="麦克风设置">
+        <div class="setting-block">
+          <label class="setting-title" for="device">选择麦克风</label>
+          <p class="setting-desc">默认使用手机自带麦克风；插上 USB-C、Lightning 或蓝牙外接麦后，可在这里切换</p>
+          <div class="select-wrap">
+            <select id="device">
+              <option value="">手机自带 / 系统默认</option>
+            </select>
+            <svg class="select-chevron" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m6 8 4 4 4-4"/>
+            </svg>
+          </div>
+        </div>
+
+        <hr class="divider">
+
+        <label class="switch-row" for="raw">
+          <span class="switch-copy">
+            <span class="setting-title">外接麦原声模式</span>
+            <span class="setting-desc">插专业外接麦时建议开启，可关闭手机自动降噪和音量压缩，让声音更自然；平时用手机自带麦保持关闭即可</span>
+          </span>
+          <input id="raw" type="checkbox" role="switch" class="switch-input">
+        </label>
+      </section>
+
+      <section class="card info-card" aria-label="使用说明">
+        <div class="info-block">
+          <div class="info-head">
+            <span class="info-title-row">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4"/>
+                <path d="M12 2v2"/>
+                <path d="M12 20v2"/>
+                <path d="m4.93 4.93 1.41 1.41"/>
+                <path d="m17.66 17.66 1.41 1.41"/>
+                <path d="M2 12h2"/>
+                <path d="M20 12h2"/>
+                <path d="m6.34 17.66-1.41 1.41"/>
+                <path d="m19.07 4.93-1.41 1.41"/>
+              </svg>
+              <span class="setting-title">屏幕常亮</span>
+            </span>
+            <span id="wake" class="wake-status" role="status" data-wake="idle">未开启</span>
+          </div>
+          <p class="setting-desc">连麦时会自动保持屏幕常亮，避免自动锁屏中断收音；如切去其他 App 或手动锁屏，系统会暂停收音，切回本页后会自动恢复</p>
+        </div>
+
+        <hr class="divider">
+
+        <div class="tip-row">
+          <svg class="tip-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2Z"/>
+          </svg>
+          <p class="setting-desc tip-text">把当前网页加入书签或主屏幕，下次打开就会自动连接，不用再扫码</p>
+        </div>
+      </section>
+
+      <footer class="page-footer">
+        <button id="change-pair" type="button" class="text-link">更换配对码</button>
+      </footer>
     </section>
   </main>
 </body>
