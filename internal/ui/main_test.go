@@ -46,6 +46,8 @@ type fakeController struct {
 	openedPermSettings []domain.Permission
 	testedSTT          []domain.STTConfig
 	testedLLM          []domain.LLMConfig
+	skipPolishCount    int
+	cycleLangCount     int
 }
 
 func newFakeController(onboardingComplete bool) *fakeController {
@@ -200,8 +202,19 @@ func (f *fakeController) CancelRecording(_ context.Context) error {
 	return nil
 }
 
-func (f *fakeController) SkipPolish(context.Context) error       { return nil }
-func (f *fakeController) CycleSTTLanguage(context.Context) error { return nil }
+func (f *fakeController) SkipPolish(context.Context) error {
+	f.mu.Lock()
+	f.skipPolishCount++
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeController) CycleSTTLanguage(context.Context) error {
+	f.mu.Lock()
+	f.cycleLangCount++
+	f.mu.Unlock()
+	return nil
+}
 
 func (f *fakeController) UpdateSettings(_ context.Context, settings domain.Settings) error {
 	f.mu.Lock()
@@ -1184,5 +1197,418 @@ func TestMainViewsScreenshots(t *testing.T) {
 			}
 			assertNoReactiveBugs(t, tt)
 		})
+	}
+}
+
+type fakePhoneMicService struct {
+	mu           sync.Mutex
+	state        domain.PhoneMicState
+	subs         []chan struct{}
+	connectCalls []string
+	disconnects  int
+	muteCalls    []bool
+}
+
+func newFakePhoneMicService(initial domain.PhoneMicState) *fakePhoneMicService {
+	return &fakePhoneMicService{state: initial}
+}
+
+func (f *fakePhoneMicService) notifyLocked() {
+	for _, ch := range f.subs {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (f *fakePhoneMicService) setState(fn func(*domain.PhoneMicState)) {
+	f.mu.Lock()
+	fn(&f.state)
+	f.notifyLocked()
+	f.mu.Unlock()
+}
+
+func (f *fakePhoneMicService) Connect(deviceID string) error {
+	f.mu.Lock()
+	f.connectCalls = append(f.connectCalls, deviceID)
+	f.state.Waiting = true
+	f.state.Opening = false
+	if f.state.DeviceID == "" {
+		if deviceID != "" {
+			f.state.DeviceID = deviceID
+		} else {
+			f.state.DeviceID = "mp-studio-01"
+		}
+	}
+	f.state.Invite = "http://192.168.1.24:54810/mic?id=" + f.state.DeviceID
+	f.state.QR = sampleTestQRMatrix()
+	f.notifyLocked()
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakePhoneMicService) Disconnect() {
+	f.mu.Lock()
+	f.disconnects++
+	f.state.Connected = false
+	f.state.Waiting = false
+	f.state.Opening = false
+	f.state.Invite = ""
+	f.state.PeerIP = ""
+	f.state.Level = 0
+	f.notifyLocked()
+	f.mu.Unlock()
+}
+
+func (f *fakePhoneMicService) Snapshot() domain.PhoneMicState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.state
+}
+
+func (f *fakePhoneMicService) Watch(ctx context.Context) <-chan struct{} {
+	ch := make(chan struct{}, 4)
+	f.mu.Lock()
+	f.subs = append(f.subs, ch)
+	f.mu.Unlock()
+	go func() {
+		<-ctx.Done()
+		f.mu.Lock()
+		for i, s := range f.subs {
+			if s == ch {
+				f.subs = slices.Delete(f.subs, i, i+1)
+				break
+			}
+		}
+		close(ch)
+		f.mu.Unlock()
+	}()
+	return ch
+}
+
+func (f *fakePhoneMicService) SetMuted(muted bool) error {
+	f.mu.Lock()
+	f.muteCalls = append(f.muteCalls, muted)
+	f.state.Muted = muted
+	f.notifyLocked()
+	f.mu.Unlock()
+	return nil
+}
+
+func sampleTestQRMatrix() [][]bool {
+	const n = 21
+	m := make([][]bool, n)
+	for r := range n {
+		m[r] = make([]bool, n)
+	}
+	drawFinder := func(r0, c0 int) {
+		for dr := range 7 {
+			for dc := range 7 {
+				edge := dr == 0 || dr == 6 || dc == 0 || dc == 6
+				inner := dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4
+				m[r0+dr][c0+dc] = edge || inner
+			}
+		}
+	}
+	drawFinder(1, 1)
+	drawFinder(1, n-8)
+	drawFinder(n-8, 1)
+	for r := 9; r < n-2; r++ {
+		for c := 9; c < n-2; c++ {
+			m[r][c] = (r*3+c*5)%2 == 0
+		}
+	}
+	return m
+}
+
+func TestPhoneMicLANPanelAndTopRightToast(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.PhoneMicID = "mp-mac-09"
+	ctrl.devices = append(ctrl.devices, domain.AudioDevice{
+		ID:     "phone-lan-1",
+		Name:   "LAN Phone Mic",
+		Remote: true,
+	})
+	tr := &i18n.Translator{}
+	phone := newFakePhoneMicService(domain.PhoneMicState{
+		DeviceID: "mp-mac-09",
+	})
+
+	var copied []string
+	opts := newTestOptions(ctrl, PageHome, &copied)
+	opts.PhoneMic = phone
+
+	tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 760)
+	waitFor(t, tt, "phone mic card visible on home", func() bool {
+		return tt.HasText("LAN Phone Microphone") && tt.HasText("Direct LAN · Audio Stays Local") && tt.HasText("mp-mac-09")
+	})
+
+	// Expand and click Enable LAN Pairing -> calls Connect with fixed ID.
+	if err := tt.Click("Show"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "enable LAN pairing visible", func() bool {
+		return tt.HasText("Enable LAN Pairing")
+	})
+	if err := tt.Click("Enable LAN Pairing"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "QR invite and copy link visible", func() bool {
+		return tt.HasText("Copy Link") && tt.HasText("http://192.168.1.24:54810/mic?id=mp-mac-09")
+	})
+	if len(phone.connectCalls) != 1 || phone.connectCalls[0] != "mp-mac-09" {
+		t.Fatalf("unexpected Connect calls: %v", phone.connectCalls)
+	}
+
+	// Ensure no redundant LAN-only toggle or renew QR button exists.
+	if tt.HasText("LAN only") || tt.HasText("New QR") {
+		t.Fatalf("unexpected redundant phone mic controls in texts: %q", tt.Texts())
+	}
+
+	// Copy Link triggers clipboard write AND top-right floating toast.
+	if err := tt.Click("Copy Link"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "top-right floating toast shown", func() bool {
+		return tt.HasText("Copied") && len(copied) == 1 && copied[0] == "http://192.168.1.24:54810/mic?id=mp-mac-09"
+	})
+
+	// Click toast dismisses it cleanly.
+	if err := tt.Click("Copied"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "toast dismissed on click", func() bool {
+		return !tt.HasText("Copied")
+	})
+
+	// Transition PhoneMic to Connected -> shows Peer IP, Mute, Disconnect.
+	phone.setState(func(st *domain.PhoneMicState) {
+		st.Waiting = false
+		st.Connected = true
+		st.Route = "lan"
+		st.PeerIP = "192.168.1.88"
+		st.Rate = 16000
+		st.Packets = 1240
+		st.Level = 0.42
+		st.Control = true
+	})
+	waitFor(t, tt, "phone mic connected details visible", func() bool {
+		return tt.HasText("Connected") && tt.HasText("Peer IP 192.168.1.88") && tt.HasText("Mute")
+	})
+
+	if err := tt.Click("Mute"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "phone mic muted", func() bool {
+		return tt.HasText("Unmute")
+	})
+
+	if err := tt.Click("Disconnect"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "phone mic disconnected", func() bool {
+		return tt.HasText("Offline")
+	})
+
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestSettingsMultilingualCandidatesAndAutoPolish(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	ctrl.snap.Settings.STT.Provider = domain.STTAppleSpeech
+	ctrl.snap.Settings.STT.Language = "zh-CN"
+	ctrl.snap.Settings.STT.Languages = []string{"zh-CN", "en-US"}
+
+	tr := &i18n.Translator{}
+	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 760)
+
+	// Navigate to Speech Recognition tab in Chinese.
+	if err := tt.Click("语音识别"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "quick-switch languages visible", func() bool {
+		return tt.HasText("快捷切换语种列表") && tt.HasText("切换语种")
+	})
+
+	// Toggle ja-JP candidate chip and cycle language.
+	if err := tt.Click("Toggle language ja-JP"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("切换语种"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "cycle language invoked", func() bool {
+		ctrl.mu.Lock()
+		defer ctrl.mu.Unlock()
+		return ctrl.cycleLangCount == 1
+	})
+
+	// Save settings and verify Settings.STT.Languages contains ja-JP.
+	if err := tt.Click("Save Settings"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "multilingual candidates saved", func() bool {
+		langs := ctrl.Snapshot().Settings.STT.Languages
+		return slices.Contains(langs, "zh-CN") && slices.Contains(langs, "en-US") && slices.Contains(langs, "ja-JP")
+	})
+
+	// Verify AI Polish tab shows Space-to-skip callout.
+	if err := tt.Click("AI 润色"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "AI polish Space skip tip visible", func() bool {
+		return tt.HasText("Space") && tt.HasText("跳过润色直接上屏")
+	})
+
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestVisualReviewScreenshots(t *testing.T) {
+	outDir := "/tmp/mypeless-ui-shots"
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	savePNG := func(name string, tt *mygoui.Tester) {
+		t.Helper()
+		img := tt.Image()
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outDir, name), buf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tr := &i18n.Translator{}
+
+	// 1. Home with Connected LAN Phone Mic (Light, Chinese)
+	{
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.Theme = domain.ThemeLight
+		ctrl.snap.Settings.PhoneMicID = "mp-office-01"
+		ctrl.snap.Settings.STT.Languages = []string{"zh-CN", "en-US", "ja-JP"}
+		ctrl.snap.Capsule = domain.CapsuleState{
+			Phase:       domain.CapsuleListening,
+			Mode:        domain.HotkeyPTT,
+			Levels:      []float32{0.2, 0.45, 0.85, 0.65, 0.92, 0.55, 0.35, 0.78},
+			Duration:    12 * time.Second,
+			PartialText: "大家好，正在测试新版 Mypeless 的局域网手机麦和实时流式字幕功能。",
+			Language:    "zh-CN",
+			AudioSource: "lan",
+			STTRoute:    "local",
+		}
+		ctrl.devices = append(ctrl.devices, domain.AudioDevice{ID: "phone-lan-1", Name: "LAN Phone", Remote: true, Default: true})
+		phone := newFakePhoneMicService(domain.PhoneMicState{
+			DeviceID:  "mp-office-01",
+			Connected: true,
+			Route:     "lan",
+			PeerIP:    "192.168.1.42",
+			Rate:      16000,
+			Packets:   2480,
+			Level:     0.58,
+			Control:   true,
+		})
+		opts := newTestOptions(ctrl, PageHome, nil)
+		opts.PhoneMic = phone
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 760)
+		waitFor(t, tt, "home connected lan phone mic", func() bool {
+			return tt.HasText("局域网直连 · 音频不出内网") && tt.HasText("对端 IP 192.168.1.42")
+		})
+		tt.Advance(150 * time.Millisecond)
+		savePNG("main-home-phonemic-connected-light.png", tt)
+		assertNoReactiveBugs(t, tt)
+	}
+
+	// 2. Home with LAN Phone Mic QR Invite (Dark, Chinese)
+	{
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.Theme = domain.ThemeDark
+		ctrl.snap.Settings.PhoneMicID = "mp-desk-07"
+		phone := newFakePhoneMicService(domain.PhoneMicState{
+			DeviceID: "mp-desk-07",
+			Waiting:  true,
+			Invite:   "http://192.168.1.24:54810/mic?id=mp-desk-07",
+			QR:       sampleTestQRMatrix(),
+		})
+		opts := newTestOptions(ctrl, PageHome, nil)
+		opts.PhoneMic = phone
+		tt := mygoui.NewTesterWith(NewMainView(ctrl, tr, opts), 1040, 760, mygoui.TesterOptions{Dark: true})
+		waitFor(t, tt, "home qr dark", func() bool {
+			return tt.HasText("复制链接") && tt.HasText("等待手机扫码…")
+		})
+		tt.Advance(150 * time.Millisecond)
+		savePNG("main-home-phonemic-qr-dark.png", tt)
+		assertNoReactiveBugs(t, tt)
+	}
+
+	// 3. Settings Speech Recognition & Multilingual (Light, Chinese)
+	{
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.Theme = domain.ThemeLight
+		ctrl.snap.Settings.STT.Provider = domain.STTAppleSpeech
+		ctrl.snap.Settings.STT.Language = "zh-CN"
+		ctrl.snap.Settings.STT.Languages = []string{"zh-CN", "en-US", "ja-JP"}
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 760)
+		if err := tt.Click("语音识别"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "settings stt multilingual", func() bool {
+			return tt.HasText("快捷切换语种列表")
+		})
+		tt.Advance(120 * time.Millisecond)
+		savePNG("main-settings-stt-multilingual-light.png", tt)
+		assertNoReactiveBugs(t, tt)
+	}
+
+	// 4. Settings Cloud STT Auto-Multilingual (Dark, Chinese)
+	{
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.Theme = domain.ThemeDark
+		ctrl.snap.Settings.STT.Provider = domain.STTOpenAI
+		ctrl.snap.Settings.STT.Model = "whisper-1"
+		ctrl.snap.Settings.STT.Language = ""
+		ctrl.snap.Settings.STT.Languages = []string{"zh-CN", "en-US"}
+		tt := mygoui.NewTesterWith(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 760, mygoui.TesterOptions{Dark: true})
+		if err := tt.Click("语音识别"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "settings cloud stt auto multilingual", func() bool {
+			return tt.HasText("自动多语言 / 中英混说（推荐）")
+		})
+		tt.Advance(120 * time.Millisecond)
+		savePNG("main-settings-stt-cloud-dark.png", tt)
+		assertNoReactiveBugs(t, tt)
+	}
+
+	// 5. Settings AI Polish + Top-Right Floating Toast (Light, Chinese)
+	{
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.Theme = domain.ThemeLight
+		ctrl.snap.Settings.AutoPolish = true
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 760)
+		if err := tt.Click("AI 润色"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "settings ai polish tab", func() bool {
+			return tt.HasText("跳过润色直接上屏")
+		})
+		if err := tt.Click("Save Settings"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "top right toast visible", func() bool {
+			return tt.HasText("完成")
+		})
+		tt.Advance(120 * time.Millisecond)
+		savePNG("main-settings-aipolish-toast-light.png", tt)
+		assertNoReactiveBugs(t, tt)
 	}
 }

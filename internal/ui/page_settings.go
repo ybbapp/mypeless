@@ -323,7 +323,7 @@ func renderSettingsAudioSTT(s *appState, lang domain.Language) {
 		}
 		for _, d := range s.audioDevs.Peek() {
 			if d.ID == id {
-				return d.Name
+				return audioDeviceName(s, lang, d)
 			}
 		}
 		return id
@@ -332,7 +332,7 @@ func renderSettingsAudioSTT(s *appState, lang domain.Language) {
 		devs := s.audioDevs.Get()
 		out := []string{t(s.tr, lang, "settings.systemDefault")}
 		for _, d := range devs {
-			out = append(out, d.Name)
+			out = append(out, audioDeviceName(s, lang, d))
 		}
 		return out
 	}, nil)
@@ -341,7 +341,7 @@ func renderSettingsAudioSTT(s *appState, lang domain.Language) {
 		id := ""
 		if name != t(s.tr, lang, "settings.systemDefault") {
 			for _, d := range s.audioDevs.Peek() {
-				if d.Name == name {
+				if audioDeviceName(s, lang, d) == name {
 					id = d.ID
 					break
 				}
@@ -394,6 +394,11 @@ func renderSettingsAudioSTT(s *appState, lang domain.Language) {
 		})
 		renderMicMonitorPanel(s, lang, func() string { return s.settingsDraft.Peek().AudioDeviceID })
 	})
+
+	// Fixed-ID Pure LAN Phone Microphone Card (when PhoneMic service is injected)
+	if s.opts.PhoneMic != nil {
+		renderPhoneMicPanel(s, lang, true)
+	}
 
 	// STT Provider card
 	providers := []domain.STTProvider{
@@ -490,8 +495,10 @@ func renderSettingsAudioSTT(s *appState, lang domain.Language) {
 						mygoui.Select(appleLangSel, optionLabels(appleLangs)).Label(t(s.tr, lang, "settings.sttLanguage"))
 					})
 					mygoui.Text(trBi(lang,
-						"Apple Speech recognizes one fixed language at a time. Choose your dictation language here.",
-						"Apple 语音识别不支持自动多语种检测，请直接在此选好常用的识别语言。")).Style(mutedTextStyle)
+						"Apple Speech recognizes one fixed language at a time. Choose your default language and quick-switch candidates below.",
+						"Apple 语音识别单次识别一种语言；在此选择默认语言，并勾选下方常用语种以便在胶囊中一键切换。")).Style(mutedTextStyle)
+					mygoui.Divider()
+					renderSTTQuickLanguagesSection(s, lang)
 					mygoui.Divider()
 					settingSwitchRow(t(s.tr, lang, "settings.onDeviceOnly"), t(s.tr, lang, "settings.onDeviceOnlyHint"), sttOnDeviceSig)
 				})
@@ -512,6 +519,8 @@ func renderSettingsAudioSTT(s *appState, lang domain.Language) {
 					mygoui.Text(t(s.tr, lang, "settings.sttLanguage")).Style(smallLabelStyle)
 					mygoui.Select(cloudLangSel, optionLabels(cloudLangs)).Label(t(s.tr, lang, "settings.sttLanguage"))
 				})
+				mygoui.Divider()
+				renderSTTQuickLanguagesSection(s, lang)
 
 				if modelOpts := sttModelOptions(prov); len(modelOpts) > 0 {
 					curModel := s.settingsDraft.Peek().STT.Model
@@ -861,10 +870,72 @@ func renderSettingsLLMOutput(s *appState, lang domain.Language) {
 		}
 	})
 
-	// LLM Configuration Card
+	// Prominent AI Polish Toggle Hero Card
+	icons := getIcons()
 	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
-		mygoui.Text(t(s.tr, lang, "settings.aiPolish")).Style(sectionTitleStyle)
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10)).Children(func() {
+			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
+				mygoui.Box().Style(
+					style.Width(30),
+					style.Height(30),
+					style.Radius(9),
+					style.Align(style.Center),
+					style.Justify(style.Center),
+					style.NoShrink(true),
+					style.Dynamic(func() style.Attr {
+						tone := toneNeutral
+						if autoPolish.Get() {
+							tone = toneAccent
+						}
+						fg, bg := toneColors(mygoui.Current().Theme().Dark, tone)
+						return style.Of(style.Background(bg), style.TextColor(fg))
+					}),
+				).Children(func() {
+					mygoui.Icon(icons.sparkle).Style(style.Width(16), style.Height(16))
+				})
+				mygoui.Text(t(s.tr, lang, "settings.aiPolish")).Style(sectionTitleStyle)
+				reactiveStatusBadge(func() string {
+					if autoPolish.Get() {
+						return t(s.tr, lang, "home.enabled")
+					}
+					return t(s.tr, lang, "home.disabled")
+				}, func() badgeTone {
+					if autoPolish.Get() {
+						return toneSuccess
+					}
+					return toneNeutral
+				})
+			})
+		})
+
 		settingSwitchRow(t(s.tr, lang, "settings.enableAiPolish"), t(s.tr, lang, "settings.enableAiPolishDesc"), autoPolish)
+
+		// Highlighted Space-to-skip callout strip
+		mygoui.Row().Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Padding(9, 12),
+			style.Radius(8),
+			style.BorderWidth(1),
+			style.Gap(8),
+			style.Dynamic(func() style.Attr {
+				fg, bg := toneColors(mygoui.Current().Theme().Dark, toneAccent)
+				return style.Of(style.Background(bg), style.BorderColor(fg.Alpha(0.24)))
+			}),
+		).Children(func() {
+			mygoui.Box().Style(
+				style.Padding(2, 7),
+				style.Radius(5),
+				style.Background(style.Palette.Surface),
+				style.BorderWidth(1),
+				style.BorderColor(style.Palette.Border),
+				style.NoShrink(true),
+			).Children(func() {
+				mygoui.Text("Space").Style(style.FontSize(11), style.FontWeight(style.Semibold), style.NoWrap(true))
+			})
+			mygoui.Text(t(s.tr, lang, "settings.aiPolishSkipTip")).Style(style.FontSize(12), style.Grow(1), style.Width(0))
+		})
+
 		mygoui.Divider()
 
 		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10)).Children(func() {
@@ -1017,7 +1088,6 @@ func renderSettingsLLMOutput(s *appState, lang domain.Language) {
 		mygoui.Divider()
 		settingSwitchRow(t(s.tr, lang, "settings.selectedTextContext"), t(s.tr, lang, "settings.selectedTextContextDesc"), useSelected)
 		mygoui.Divider()
-		mygoui.Divider()
 
 		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
 			mygoui.Text(t(s.tr, lang, "settings.targetLanguage")).Style(smallLabelStyle)
@@ -1145,5 +1215,68 @@ func settingSwitchRow(title, desc string, sig *mygoui.Signal[bool]) {
 			}
 		})
 		mygoui.Switch(sig, "").Label(title)
+	})
+}
+
+func renderSTTQuickLanguagesSection(s *appState, lang domain.Language) {
+	candidates := sttQuickLanguageOptions(lang)
+	mygoui.Column().Style(style.Gap(8)).Children(func() {
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(8)).Children(func() {
+			mygoui.Column().Style(style.Gap(2), style.Grow(1), style.Width(0)).Children(func() {
+				mygoui.Text(t(s.tr, lang, "settings.sttQuickLanguages")).Style(style.FontSize(12.5), style.FontWeight(style.Semibold))
+				mygoui.Text(t(s.tr, lang, "settings.sttQuickLanguagesHint")).Style(mutedTextStyle)
+			})
+			mygoui.Button(t(s.tr, lang, "settings.cycleLanguage")).
+				Label(t(s.tr, lang, "settings.cycleLanguage")).
+				Style(style.Padding(4, 10), style.NoShrink(true)).
+				OnClick(s.cycleSTTLanguage)
+		})
+
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
+			for _, opt := range candidates {
+				item := opt
+				mygoui.ButtonBase().
+					Label("Toggle language " + item.Value).
+					OnClick(func() {
+						s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+							c.STT.Languages = toggleSTTCandidateLanguage(c.STT.Languages, item.Value)
+							return c
+						})
+						s.settingsDirty.Set(true)
+					}).
+					Style(
+						style.Direction(style.Horizontal),
+						style.Align(style.Center),
+						style.Gap(5),
+						style.Padding(5, 10),
+						style.Radius(999),
+						style.BorderWidth(1),
+						style.Cursor(style.CursorPointer),
+						style.Dynamic(func() style.Attr {
+							tk := TokensFor(mygoui.Current().Theme().Dark)
+							if containsSTTLanguage(s.settingsDraft.Get().STT.Languages, item.Value) {
+								return style.Of(
+									style.Background(tk.AccentSoft),
+									style.BorderColor(tk.Accent),
+									style.TextColor(tk.Accent),
+								)
+							}
+							return style.Of(
+								style.Background(style.Palette.Surface),
+								style.BorderColor(tk.Border),
+								style.TextColor(tk.TextMuted),
+							)
+						}),
+					).
+					Children(func() {
+						mygoui.Text(func() string {
+							if containsSTTLanguage(s.settingsDraft.Get().STT.Languages, item.Value) {
+								return "✓ " + item.Label
+							}
+							return item.Label
+						}).Style(style.FontSize(11.5), style.FontWeight(style.Medium), style.NoWrap(true))
+					})
+			}
+		})
 	})
 }
