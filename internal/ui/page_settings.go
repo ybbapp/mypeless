@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"fmt"
+	"log"
 	"strconv"
 	"strings"
 	"time"
@@ -558,10 +559,13 @@ func renderSettingsAudioSTT(s *appState, lang domain.Language) {
 				sttTestMsg.Set(t(s.tr, lang, "settings.healthChecking"))
 				s.runAsync(func() {
 					err := s.ctrl.TestSTTConnection(context.Background(), cfg)
+					if err != nil {
+						log.Printf("test STT connection (%s): %v", cfg.Provider, err)
+					}
 					s.post(func() {
 						if err != nil {
 							sttTestOk.Set(false)
-							sttTestMsg.Set(t(s.tr, lang, "settings.connectionFailed"))
+							sttTestMsg.Set(formatConnectionError(t(s.tr, lang, "settings.connectionFailed"), err))
 						} else {
 							sttTestOk.Set(true)
 							sttTestMsg.Set(t(s.tr, lang, "settings.connectionSuccess"))
@@ -740,8 +744,14 @@ func renderSettingsLLMOutput(s *appState, lang domain.Language) {
 					return
 				}
 				cfg := s.settingsDraft.Peek().LLM
+				if cfg.CredentialKey == "" && hasLLMKey.Peek() {
+					cfg.CredentialKey = llmCredKey
+				}
 				s.runAsync(func() {
 					models, err := s.ctrl.ListLLMModels(context.Background(), cfg)
+					if err != nil {
+						log.Printf("fetch LLM models (%s): %v", cfg.BaseURL, err)
+					}
 					s.post(func() {
 						if err != nil {
 							s.toastError(err.Error())
@@ -816,13 +826,19 @@ func renderSettingsLLMOutput(s *appState, lang domain.Language) {
 					return
 				}
 				cfg := s.settingsDraft.Peek().LLM
+				if cfg.CredentialKey == "" && hasLLMKey.Peek() {
+					cfg.CredentialKey = llmCredKey
+				}
 				llmTestMsg.Set(t(s.tr, lang, "settings.healthChecking"))
 				s.runAsync(func() {
 					err := s.ctrl.TestLLMConnection(context.Background(), cfg)
+					if err != nil {
+						log.Printf("test LLM connection (%s, model=%s): %v", cfg.BaseURL, cfg.Model, err)
+					}
 					s.post(func() {
 						if err != nil {
 							llmTestOk.Set(false)
-							llmTestMsg.Set(t(s.tr, lang, "settings.connectionFailed"))
+							llmTestMsg.Set(formatConnectionError(t(s.tr, lang, "settings.connectionFailed"), err))
 						} else {
 							llmTestOk.Set(true)
 							llmTestMsg.Set(t(s.tr, lang, "settings.connectionSuccess"))
@@ -964,6 +980,20 @@ func renderPermissionList(s *appState, lang domain.Language) {
 			})
 		}
 	})
+}
+
+func formatConnectionError(prefix string, err error) string {
+	if err == nil {
+		return prefix
+	}
+	detail := strings.TrimSpace(err.Error())
+	if detail == "" {
+		return prefix
+	}
+	if len(detail) > 120 {
+		detail = detail[:120] + "…"
+	}
+	return fmt.Sprintf("%s: %s", prefix, detail)
 }
 
 func settingSwitchRow(title, desc string, sig *mygoui.Signal[bool]) {

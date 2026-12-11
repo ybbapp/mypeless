@@ -24,6 +24,8 @@ import (
 )
 
 func main() {
+	closeLog := setupLogging()
+	defer closeLog()
 	if err := run(mygo.App); err != nil {
 		log.Fatal(err)
 	}

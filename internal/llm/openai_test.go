@@ -115,6 +115,17 @@ func TestOpenAIClientPolishTranslateCompleteModelsAndTestConnection(t *testing.T
 		t.Fatalf("TestConnection: %v", err)
 	}
 
+	// Bare host baseURL without /v1 falls back to /v1 on 404.
+	bareCfg := cfg
+	bareCfg.BaseURL = "https://api.openai.com"
+	if err := client.TestConnection(ctx, bareCfg); err != nil {
+		t.Fatalf("TestConnection bare URL fallback: %v", err)
+	}
+	bareModels, err := client.ListModels(ctx, bareCfg)
+	if err != nil || len(bareModels) != 2 {
+		t.Fatalf("ListModels bare URL fallback: got=%v err=%v", bareModels, err)
+	}
+
 	models, err := client.ListModels(ctx, cfg)
 	if err != nil || len(models) != 2 || models[0] != "gpt-4o-mini" {
 		t.Fatalf("ListModels: got=%v err=%v", models, err)

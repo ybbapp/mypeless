@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -75,6 +76,7 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 		MaxDuration: settings.MaxRecordingDuration,
 	})
 	if err != nil {
+		log.Printf("audio start failed (mode=%s, device=%q): %v", mode, settings.AudioDeviceID, err)
 		c.mu.Lock()
 		c.setCapsuleErrorLocked(mode, 0, mapAudioErrorKey(err))
 		c.publishLocked()
@@ -140,6 +142,7 @@ func (c *Controller) StopRecording(ctx context.Context) error {
 	<-rec.levelsDone
 
 	if err != nil {
+		log.Printf("audio stop failed (mode=%s): %v", rec.mode, err)
 		c.mu.Lock()
 		if c.rec == rec {
 			c.rec = nil
@@ -381,6 +384,7 @@ func (c *Controller) runDictationPipeline(
 		return
 	}
 	if err != nil {
+		log.Printf("stt transcribe failed (provider=%s, duration=%s, samples=%d): %v", settings.STT.Provider, buf.Duration, len(buf.Samples), err)
 		fail(mapSTTErrorKey(err))
 		return
 	}
@@ -421,6 +425,7 @@ func (c *Controller) runDictationPipeline(
 			return
 		}
 		if err != nil {
+			log.Printf("llm translate failed (baseUrl=%s, model=%s): %v", settings.LLM.BaseURL, settings.LLM.Model, err)
 			fail(mapLLMErrorKey(err))
 			return
 		}
@@ -457,6 +462,7 @@ func (c *Controller) runDictationPipeline(
 			return
 		}
 		if err != nil {
+			log.Printf("llm polish failed (baseUrl=%s, model=%s): %v", settings.LLM.BaseURL, settings.LLM.Model, err)
 			fail(mapLLMErrorKey(err))
 			return
 		}

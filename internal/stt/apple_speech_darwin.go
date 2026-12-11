@@ -160,6 +160,7 @@ type speechTask struct {
 	recognizer objc.ID
 	request    objc.ID
 	task       objc.ID
+	handler    objc.Block
 }
 
 func (task speechTask) cancel() {
@@ -172,6 +173,9 @@ func (task speechTask) release() {
 	task.task.Send(appleSelector("release"))
 	task.request.Send(appleSelector("release"))
 	task.recognizer.Send(appleSelector("release"))
+	if task.handler != 0 {
+		task.handler.Release()
+	}
 }
 
 // startTask retains the native objects while the caller waits outside the pool.
@@ -201,7 +205,12 @@ func (classes speechClasses) startTask(ctx context.Context, path string, opts do
 			best := result.Send(appleSelector("bestTranscription"))
 			outcome.transcription, outcome.err = transcription(appleGoString(best.Send(appleSelector("formattedString"))), language)
 		case failure != 0:
-			outcome.err = fmt.Errorf("Apple Speech: recognition failed")
+			desc := strings.TrimSpace(appleGoString(failure.Send(appleSelector("localizedDescription"))))
+			if desc != "" {
+				outcome.err = fmt.Errorf("Apple Speech: %s", desc)
+			} else {
+				outcome.err = fmt.Errorf("Apple Speech: recognition failed")
+			}
 		default:
 			return
 		}
@@ -210,19 +219,21 @@ func (classes speechClasses) startTask(ctx context.Context, path string, opts do
 		default:
 		}
 	})
-	defer handler.Release()
 
 	if err := ctx.Err(); err != nil {
+		handler.Release()
 		return speechTask{}, err
 	}
 	task := recognizer.Send(appleSelector("recognitionTaskWithRequest:resultHandler:"), request, handler)
 	if task == 0 {
+		handler.Release()
 		return speechTask{}, fmt.Errorf("Apple Speech: could not start recognition")
 	}
 	return speechTask{
 		recognizer: recognizer.Send(appleSelector("retain")),
 		request:    request.Send(appleSelector("retain")),
 		task:       task.Send(appleSelector("retain")),
+		handler:    handler,
 	}, nil
 }
 

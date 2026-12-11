@@ -214,17 +214,7 @@ func (c *OpenAIClient) StreamAsk(ctx context.Context, config domain.LLMConfig, r
 		return err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/chat/completions", bytes.NewReader(bodyBytes))
-	if err != nil {
-		return redactErr(err, apiKey)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doWithV1Fallback(ctx, http.MethodPost, baseURL, "/chat/completions", "text/event-stream", apiKey, bodyBytes)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -289,8 +279,8 @@ func (c *OpenAIClient) TestConnection(ctx context.Context, config domain.LLMConf
 		return err
 	}
 	_, err := c.completeChat(ctx, config, []chatMessage{
-		{Role: "user", Content: "ping"},
-	}, 1)
+		{Role: "user", Content: "Reply with OK."},
+	}, 0)
 	return err
 }
 
@@ -304,16 +294,7 @@ func (c *OpenAIClient) ListModels(ctx context.Context, config domain.LLMConfig) 
 	callCtx, cancel := withDefaultTimeout(ctx, defaultNonStreamTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(callCtx, http.MethodGet, baseURL+"/models", nil)
-	if err != nil {
-		return nil, redactErr(err, apiKey)
-	}
-	req.Header.Set("Accept", "application/json")
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doWithV1Fallback(callCtx, http.MethodGet, baseURL, "/models", "application/json", apiKey, nil)
 	if err != nil {
 		return nil, redactErr(err, apiKey)
 	}
@@ -360,17 +341,7 @@ func (c *OpenAIClient) completeChat(ctx context.Context, config domain.LLMConfig
 		return "", err
 	}
 
-	req, err := http.NewRequestWithContext(callCtx, http.MethodPost, baseURL+"/chat/completions", bytes.NewReader(bodyBytes))
-	if err != nil {
-		return "", redactErr(err, apiKey)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
-	}
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.doWithV1Fallback(callCtx, http.MethodPost, baseURL, "/chat/completions", "application/json", apiKey, bodyBytes)
 	if err != nil {
 		return "", redactErr(err, apiKey)
 	}
@@ -391,6 +362,49 @@ func (c *OpenAIClient) completeChat(ctx context.Context, config domain.LLMConfig
 		return "", fmt.Errorf("%w: empty choices in completion response", ErrUpstream)
 	}
 	return strings.TrimSpace(decoded.Choices[0].Message.Content), nil
+}
+
+func (c *OpenAIClient) doWithV1Fallback(ctx context.Context, method, baseURL, endpointPath, accept, apiKey string, bodyBytes []byte) (*http.Response, error) {
+	doOnce := func(targetURL string) (*http.Response, error) {
+		var body io.Reader
+		if bodyBytes != nil {
+			body = bytes.NewReader(bodyBytes)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, targetURL, body)
+		if err != nil {
+			return nil, err
+		}
+		if bodyBytes != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+		if apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+apiKey)
+		}
+		return c.httpClient.Do(req)
+	}
+
+	resp, err := doOnce(baseURL + endpointPath)
+	if err != nil {
+		return nil, err
+	}
+	if (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed) && shouldTryV1Fallback(baseURL) {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorBodyBytes))
+		_ = resp.Body.Close()
+		return doOnce(baseURL + "/v1" + endpointPath)
+	}
+	return resp, nil
+}
+
+func shouldTryV1Fallback(baseURL string) bool {
+	parsed, err := url.Parse(baseURL)
+	if err != nil {
+		return false
+	}
+	p := strings.TrimRight(parsed.Path, "/")
+	return p == "" || (!strings.HasSuffix(p, "/v1") && !strings.Contains(p, "/v1/"))
 }
 
 func (c *OpenAIClient) prepareConfig(ctx context.Context, config domain.LLMConfig, requireModel bool) (baseURL, apiKey string, err error) {

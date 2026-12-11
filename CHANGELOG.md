@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.2
+
+Fixes for OpenAI-compatible LLM gateways, Apple Speech block lifetime, connection test diagnostics, and runtime file logging. 修复 OpenAI 兼容网关连接测试、Apple Speech 回调生命周期与运行时日志。
+
+- Automatically fall back to `/v1/models` and `/v1/chat/completions` when a bare LLM base URL (without `/v1`) returns 404/405, and omit `max_tokens: 1` during LLM connection tests for compatibility with modern/reasoning models. LLM 基础地址未带 `/v1` 返回 404 时自动回退 `/v1` 路径，连接测试不再强传 `max_tokens: 1` 以兼容现代/推理模型。
+- Retain Apple Speech recognition callback block until task completion instead of releasing on `startTask` return, and surface `NSError.localizedDescription`. 修复 Apple Speech 异步识别回调块过早释放的问题，并透出系统详细错误描述。
+- Show concrete failure reasons in STT and LLM connection test badges, and write non-sensitive operational logs to `~/Library/Logs/Mypeless/mypeless.log`. STT/LLM 连接测试失败时展示具体错误原因，并将非敏感运行日志写入 `~/Library/Logs/Mypeless/mypeless.log`。
+
 ## v0.1.1
 
 Bug fixes for settings persistence on macOS. 修复 macOS 设置保存相关问题。
