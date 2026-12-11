@@ -6,7 +6,11 @@ export CGO_ENABLED=0
 
 version=$(plutil -extract version raw mygo.json)
 arch=$(go env GOHOSTARCH)
-go tool mygo build
+if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+    go tool mygo build -sign "$CODESIGN_IDENTITY"
+else
+    go tool mygo build
+fi
 
 package_dir="build/darwin-${arch}"
 app="$package_dir/Mypeless.app"

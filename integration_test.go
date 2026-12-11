@@ -62,6 +62,7 @@ type integrationHotkeys struct {
 func (h *integrationHotkeys) Start(context.Context, domain.HotkeyConfig) error { return h.startErr }
 func (h *integrationHotkeys) Stop(context.Context) error                       { close(h.events); return nil }
 func (h *integrationHotkeys) Events() <-chan domain.HotkeyEvent                { return h.events }
+func (*integrationHotkeys) SetPolishSkipEnabled(bool)                          {}
 
 type integrationDesktop struct {
 	domain.NativeBridge

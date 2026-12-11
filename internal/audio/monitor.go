@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"sync"
+
+	"github.com/ybbapp/mypeless/internal/domain"
 )
 
 // LevelMonitor opens a microphone exclusively to stream normalized live input
@@ -19,6 +21,11 @@ type LevelMonitor struct {
 // NewLevelMonitor creates a real-time microphone level monitor.
 func NewLevelMonitor() *LevelMonitor {
 	return &LevelMonitor{open: openMicrophone}
+}
+
+// ListDevices returns the local inputs that this monitor can open.
+func (m *LevelMonitor) ListDevices(ctx context.Context) ([]domain.AudioDevice, error) {
+	return listDevices(ctx)
 }
 
 // Start begins monitoring deviceID (empty for system default) and returns a

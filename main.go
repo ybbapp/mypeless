@@ -16,6 +16,7 @@ import (
 	"github.com/ybbapp/mypeless/internal/i18n"
 	"github.com/ybbapp/mypeless/internal/llm"
 	"github.com/ybbapp/mypeless/internal/native"
+	"github.com/ybbapp/mypeless/internal/phonemic"
 	"github.com/ybbapp/mypeless/internal/pipeline"
 	"github.com/ybbapp/mypeless/internal/storage"
 	"github.com/ybbapp/mypeless/internal/stt"
@@ -72,17 +73,21 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 
 	ctx, cancel := context.WithCancel(parent)
 	secrets := native.NewKeychainSecretStore(app)
+	phoneMic := phonemic.NewService()
+	localAudio := audio.NewRecorder()
 	ctrl := pipeline.NewController(pipeline.Deps{
 		Store: store, Secrets: secrets,
-		Audio: audio.NewRecorder(), Hotkeys: hotkey.NewManager(),
-		Native: native.NewNativeBridge(),
-		STT:    stt.NewRegistry(secrets), LLM: llm.NewOpenAIClient(secrets),
+		Audio:   phonemic.NewRouterRecorder(localAudio, phoneMic),
+		Hotkeys: hotkey.NewManager(),
+		Native:  native.NewNativeBridge(),
+		STT:     stt.NewRegistry(secrets), LLM: llm.NewOpenAIClient(secrets),
 		OnOpenAtLoginChanged: func(enabled bool) error {
 			return setOpenAtLogin(app, enabled)
 		},
 	})
 	app.OnWillQuit(func(*mygo.QuitEvent) {
 		cancel()
+		phoneMic.Close()
 		shutdown, finish := context.WithTimeout(context.Background(), 5*time.Second)
 		defer finish()
 		if err := errors.Join(ctrl.Stop(shutdown), store.Close()); err != nil {
@@ -103,13 +108,17 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	capsule.Start(ctx)
 
 	navigator := &ui.Navigator{}
-	micMonitor := audio.NewLevelMonitor()
+	localMonitor := audio.NewLevelMonitor()
+	micMonitor := phonemic.NewRouterLevelMonitor(localMonitor, phoneMic)
 	app.OnBeforeQuit(func(*mygo.QuitEvent) { micMonitor.Stop() })
 	opts := ui.MainWindowOptions(ctrl, tr, ui.MainViewOptions{
-		Navigator:             navigator,
-		PermissionService:     ui.NewPermissionFlowService(ctrl),
-		MicMonitor:            micMonitor,
-		WatchAudioDevices:     audio.WatchDevices,
+		Navigator:         navigator,
+		PermissionService: ui.NewPermissionFlowService(ctrl),
+		MicMonitor:        micMonitor,
+		PhoneMic:          phoneMic,
+		WatchAudioDevices: func(watchCtx context.Context) <-chan struct{} {
+			return watchMicrophones(watchCtx, audio.WatchDevices(watchCtx), phoneMic.WatchDevices(watchCtx))
+		},
 		ScanContinuityDevices: scanContinuityForUI,
 		OpenSoundSettings:     native.OpenSoundSettings,
 		OpenBluetoothSettings: native.OpenBluetoothSettings,
@@ -199,4 +208,33 @@ func scanContinuityForUI(ctx context.Context) (ui.ContinuityScanReport, error) {
 		}
 	}
 	return out, nil
+}
+
+// watchMicrophones coalesces notifications from local and LAN phone microphones.
+func watchMicrophones(ctx context.Context, local, phone <-chan struct{}) <-chan struct{} {
+	out := make(chan struct{}, 1)
+	go func() {
+		defer close(out)
+		for local != nil || phone != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case _, ok := <-local:
+				if !ok {
+					local = nil
+					continue
+				}
+			case _, ok := <-phone:
+				if !ok {
+					phone = nil
+					continue
+				}
+			}
+			select {
+			case out <- struct{}{}:
+			default:
+			}
+		}
+	}()
+	return out
 }
