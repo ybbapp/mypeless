@@ -36,39 +36,39 @@ var (
 	darkUITheme  = buildDarkUITheme()
 
 	lightTokens = ThemeTokens{
-		WindowBg:     style.Hex("#F6F7F9"),
-		SidebarBg:    style.Hex("#EFF1F5"),
+		WindowBg:     style.Hex("#F5F7FA"),
+		SidebarBg:    style.Hex("#EEF1F6"),
 		CardBg:       style.Hex("#FFFFFF"),
-		CardSubtleBg: style.Hex("#F8F9FB"),
-		Border:       style.Hex("#E2E5EC"),
-		BorderSubtle: style.Hex("#ECEEF3"),
-		Text:         style.Hex("#14171F"),
-		TextMuted:    style.Hex("#646C7D"),
+		CardSubtleBg: style.Hex("#F8FAFC"),
+		Border:       style.Hex("#E2E6EF"),
+		BorderSubtle: style.Hex("#ECF0F6"),
+		Text:         style.Hex("#0F172A"),
+		TextMuted:    style.Hex("#64748B"),
 		Accent:       style.Hex("#2563EB"),
-		AccentSoft:   style.RGBA(37, 99, 235, 0.11),
-		Success:      style.Hex("#15803D"),
-		SuccessSoft:  style.RGBA(22, 163, 74, 0.12),
+		AccentSoft:   style.RGBA(37, 99, 235, 0.10),
+		Success:      style.Hex("#047857"),
+		SuccessSoft:  style.RGBA(16, 185, 129, 0.12),
 		Warning:      style.Hex("#B45309"),
 		WarningSoft:  style.RGBA(217, 119, 6, 0.13),
 		Danger:       style.Hex("#DC2626"),
 		DangerSoft:   style.RGBA(220, 38, 38, 0.11),
 		Info:         style.Hex("#0369A1"),
-		InfoSoft:     style.RGBA(2, 132, 199, 0.12),
+		InfoSoft:     style.RGBA(2, 132, 199, 0.11),
 	}
 
 	darkTokens = ThemeTokens{
-		WindowBg:     style.Hex("#121418"),
-		SidebarBg:    style.Hex("#171A20"),
-		CardBg:       style.Hex("#1C2027"),
-		CardSubtleBg: style.Hex("#171A21"),
-		Border:       style.Hex("#2B303B"),
-		BorderSubtle: style.Hex("#232730"),
-		Text:         style.Hex("#F3F5F8"),
-		TextMuted:    style.Hex("#9AA2B1"),
+		WindowBg:     style.Hex("#111318"),
+		SidebarBg:    style.Hex("#161920"),
+		CardBg:       style.Hex("#1B1F27"),
+		CardSubtleBg: style.Hex("#161921"),
+		Border:       style.Hex("#2A2F3B"),
+		BorderSubtle: style.Hex("#222630"),
+		Text:         style.Hex("#F8FAFC"),
+		TextMuted:    style.Hex("#94A3B8"),
 		Accent:       style.Hex("#3B82F6"),
 		AccentSoft:   style.RGBA(59, 130, 246, 0.18),
-		Success:      style.Hex("#4ADE80"),
-		SuccessSoft:  style.RGBA(34, 197, 94, 0.16),
+		Success:      style.Hex("#34D399"),
+		SuccessSoft:  style.RGBA(16, 185, 129, 0.16),
 		Warning:      style.Hex("#FBBF24"),
 		WarningSoft:  style.RGBA(245, 158, 11, 0.16),
 		Danger:       style.Hex("#F87171"),
@@ -76,48 +76,59 @@ var (
 		Info:         style.Hex("#38BDF8"),
 		InfoSoft:     style.RGBA(56, 189, 248, 0.16),
 	}
+
+	cardElevationShadows = []style.BoxShadow{
+		{X: 0, Y: 1, Blur: 2, Spread: 0, Color: style.LightDark(style.RGBA(15, 23, 42, 0.04), style.RGBA(0, 0, 0, 0.20))},
+		{X: 0, Y: 4, Blur: 12, Spread: -2, Color: style.LightDark(style.RGBA(15, 23, 42, 0.04), style.RGBA(0, 0, 0, 0.24))},
+	}
+
+	toastFloatingShadows = []style.BoxShadow{
+		{X: 0, Y: 1, Blur: 0, Spread: 0, Color: style.LightDark(style.RGBA(255, 255, 255, 0.90), style.RGBA(255, 255, 255, 0.09)), Inset: true},
+		{X: 0, Y: 4, Blur: 12, Spread: 0, Color: style.LightDark(style.RGBA(15, 23, 42, 0.10), style.RGBA(0, 0, 0, 0.40))},
+		{X: 0, Y: 12, Blur: 28, Spread: -4, Color: style.LightDark(style.RGBA(15, 23, 42, 0.14), style.RGBA(0, 0, 0, 0.55))},
+	}
 )
 
 func buildLightUITheme() *mygoui.Theme {
 	t := mygoui.LightTheme()
-	t.Background = style.Hex("#F6F7F9")
+	t.Background = style.Hex("#F5F7FA")
 	t.Surface = style.Hex("#FFFFFF")
-	t.SurfaceHover = style.Hex("#F0F2F6")
-	t.SurfacePressed = style.Hex("#E5E8EF")
-	t.Border = style.Hex("#DCE0E8")
-	t.BorderStrong = style.Hex("#C5CBD8")
-	t.Text = style.Hex("#14171F")
-	t.TextMuted = style.Hex("#646C7D")
+	t.SurfaceHover = style.Hex("#F0F3F8")
+	t.SurfacePressed = style.Hex("#E4E9F2")
+	t.Border = style.Hex("#DCE1EB")
+	t.BorderStrong = style.Hex("#C5CDD9")
+	t.Text = style.Hex("#0F172A")
+	t.TextMuted = style.Hex("#64748B")
 	t.Accent = style.Hex("#2563EB")
 	t.AccentHover = style.Hex("#1D4ED8")
 	t.AccentPressed = style.Hex("#1E40AF")
 	t.AccentText = style.Hex("#FFFFFF")
-	t.Success = style.Hex("#16A34A")
+	t.Success = style.Hex("#10B981")
 	t.Warning = style.Hex("#D97706")
 	t.Danger = style.Hex("#DC2626")
-	t.Radius = 8
+	t.Radius = 9
 	t.Spacing = 4
 	return t
 }
 
 func buildDarkUITheme() *mygoui.Theme {
 	t := mygoui.DarkTheme()
-	t.Background = style.Hex("#121418")
-	t.Surface = style.Hex("#1C2027")
-	t.SurfaceHover = style.Hex("#252A34")
-	t.SurfacePressed = style.Hex("#2E3440")
-	t.Border = style.Hex("#2B303B")
+	t.Background = style.Hex("#111318")
+	t.Surface = style.Hex("#1B1F27")
+	t.SurfaceHover = style.Hex("#242934")
+	t.SurfacePressed = style.Hex("#2D3341")
+	t.Border = style.Hex("#2A2F3B")
 	t.BorderStrong = style.Hex("#3C4352")
-	t.Text = style.Hex("#F3F5F8")
-	t.TextMuted = style.Hex("#9AA2B1")
+	t.Text = style.Hex("#F8FAFC")
+	t.TextMuted = style.Hex("#94A3B8")
 	t.Accent = style.Hex("#3B82F6")
 	t.AccentHover = style.Hex("#60A5FA")
 	t.AccentPressed = style.Hex("#2563EB")
 	t.AccentText = style.Hex("#FFFFFF")
-	t.Success = style.Hex("#22C55E")
+	t.Success = style.Hex("#34D399")
 	t.Warning = style.Hex("#F59E0B")
 	t.Danger = style.Hex("#EF4444")
-	t.Radius = 8
+	t.Radius = 9
 	t.Spacing = 4
 	return t
 }
@@ -151,20 +162,21 @@ func applyWindowTheme(c *mygoui.Context, pref domain.Theme) {
 // Shared layout & surface styles built with style.Palette and dynamic theme checks.
 var (
 	cardStyle = style.Of(
-		style.Padding(16),
-		style.Radius(10),
+		style.Padding(16, 18),
+		style.Radius(12),
 		style.BorderWidth(1),
 		style.BorderColor(style.Palette.Border),
 		style.Background(style.Palette.Surface),
+		style.Shadow(cardElevationShadows),
 		style.Gap(10),
 	)
 
 	subtleCardStyle = style.Of(
 		style.Padding(12, 14),
-		style.Radius(8),
+		style.Radius(9),
 		style.BorderWidth(1),
-		style.BorderColor(style.Palette.Border),
-		style.Background(style.LightDark(style.Hex("#F8F9FB"), style.Hex("#171A21"))),
+		style.BorderColor(style.LightDark(lightTokens.BorderSubtle, darkTokens.BorderSubtle)),
+		style.Background(style.LightDark(lightTokens.CardSubtleBg, darkTokens.CardSubtleBg)),
 		style.Gap(6),
 	)
 
@@ -215,6 +227,9 @@ type appIcons struct {
 	settings *mygoui.SVG
 	mic      *mygoui.SVG
 	sparkle  *mygoui.SVG
+	phone    *mygoui.SVG
+	shield   *mygoui.SVG
+	globe    *mygoui.SVG
 }
 
 var (
@@ -235,6 +250,9 @@ func getIcons() appIcons {
 			settings: parse(`<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/>`),
 			mic:      parse(`<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 17v4"/><path d="M8 21h8"/>`),
 			sparkle:  parse(`<path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/>`),
+			phone:    parse(`<rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M11 18h2"/>`),
+			shield:   parse(`<path d="M12 3 4.5 6.5v5.2c0 4.6 3.1 8.4 7.5 9.8 4.4-1.4 7.5-5.2 7.5-9.8V6.5L12 3Z"/><path d="m9.2 12.2 1.9 1.9 3.7-3.9"/>`),
+			globe:    parse(`<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a13.5 13.5 0 0 1 0 18"/><path d="M12 3a13.5 13.5 0 0 0 0 18"/>`),
 		}
 	})
 	return iconsSet

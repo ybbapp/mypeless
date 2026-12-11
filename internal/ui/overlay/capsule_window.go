@@ -3,6 +3,7 @@ package overlay
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 
 	"github.com/egoist/mygo"
@@ -12,17 +13,39 @@ import (
 )
 
 const (
-	capsuleWindowWidth        = 320
-	capsuleWindowHeight       = 64
-	capsuleScreenBottomMargin = 20
+	capsuleWindowWidth        = 520
+	capsuleCompactHeight      = 82
+	capsuleWindowHeight       = 168
+	capsuleScreenBottomMargin = 18
 )
+
+// capsuleHasSubtitleArea reports whether the capsule needs vertical space for
+// live streaming subtitles or a polishing draft preview.
+func capsuleHasSubtitleArea(cs domain.CapsuleState) bool {
+	if strings.TrimSpace(cs.PartialText) == "" {
+		return false
+	}
+	switch cs.Phase {
+	case domain.CapsuleListening, domain.CapsuleTranscribing, domain.CapsulePolishing:
+		return true
+	default:
+		return false
+	}
+}
+
+func desiredCapsuleSize(cs domain.CapsuleState) (width, height int) {
+	if capsuleHasSubtitleArea(cs) {
+		return capsuleWindowWidth, capsuleWindowHeight
+	}
+	return capsuleWindowWidth, capsuleCompactHeight
+}
 
 // CapsuleWindowOptions returns the MyGo window configuration for the floating Capsule.
 func CapsuleWindowOptions(ctrl domain.Controller, tr *i18n.Translator) mygo.WindowOptions {
 	return mygo.WindowOptions{
 		Title:             "Mypeless Capsule",
 		Width:             capsuleWindowWidth,
-		Height:            capsuleWindowHeight,
+		Height:            capsuleCompactHeight,
 		Frameless:         true,
 		Transparent:       true,
 		DisableShadow:     true,
@@ -38,7 +61,7 @@ func CapsuleWindowOptions(ctrl domain.Controller, tr *i18n.Translator) mygo.Wind
 	}
 }
 
-// CapsuleWindow manages the native floating Capsule window lifecycle and visibility.
+// CapsuleWindow manages the native floating Capsule window lifecycle, size, and visibility.
 type CapsuleWindow struct {
 	app  *mygo.Application
 	ctrl domain.Controller
@@ -46,6 +69,8 @@ type CapsuleWindow struct {
 
 	mu          sync.Mutex
 	win         *mygo.Window
+	curW        int
+	curH        int
 	cancel      context.CancelFunc
 	offDisplays func()
 	started     bool
@@ -95,10 +120,16 @@ func (cw *CapsuleWindow) ensureWindow() *mygo.Window {
 	opts := CapsuleWindowOptions(cw.ctrl, cw.tr)
 	w := mygo.NewWindow(opts)
 	w.SetVisibleOnAllWorkspaces(true)
-	positionCapsuleBottomCenter(w)
+	positionCapsuleBottomCenter(w, opts.Width, opts.Height)
 
 	offDisplays := mygo.Screen.OnDisplaysChanged(func() {
-		positionCapsuleBottomCenter(w)
+		cw.mu.Lock()
+		rw, rh := cw.curW, cw.curH
+		cw.mu.Unlock()
+		if rw <= 0 || rh <= 0 {
+			rw, rh = opts.Width, opts.Height
+		}
+		positionCapsuleBottomCenter(w, rw, rh)
 	})
 
 	cw.mu.Lock()
@@ -109,6 +140,8 @@ func (cw *CapsuleWindow) ensureWindow() *mygo.Window {
 		return nil
 	}
 	cw.win = w
+	cw.curW = opts.Width
+	cw.curH = opts.Height
 	cw.offDisplays = offDisplays
 	cw.mu.Unlock()
 
@@ -116,7 +149,7 @@ func (cw *CapsuleWindow) ensureWindow() *mygo.Window {
 	return w
 }
 
-func positionCapsuleBottomCenter(w *mygo.Window) {
+func positionCapsuleBottomCenter(w *mygo.Window, width, height int) {
 	if w == nil || w.IsDestroyed() {
 		return
 	}
@@ -124,15 +157,15 @@ func positionCapsuleBottomCenter(w *mygo.Window) {
 	if !ok {
 		return
 	}
-	x := area.X + (area.Width-capsuleWindowWidth)/2
-	y := area.Y + area.Height - capsuleWindowHeight - capsuleScreenBottomMargin
+	x := area.X + (area.Width-width)/2
+	y := area.Y + area.Height - height - capsuleScreenBottomMargin
 	if y < area.Y {
 		y = area.Y
 	}
 	w.SetPosition(x, y)
 }
 
-// Start begins observing controller snapshots to manage Capsule visibility.
+// Start begins observing controller snapshots to manage Capsule visibility and geometry.
 func (cw *CapsuleWindow) Start(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -168,11 +201,26 @@ func (cw *CapsuleWindow) Start(ctx context.Context) {
 
 func (cw *CapsuleWindow) syncVisibility(snap domain.AppSnapshot) {
 	shouldShow := snap.Capsule.Phase != domain.CapsuleIdle || !snap.Settings.HideCapsuleWhenIdle
-	if shouldShow {
-		cw.Show()
-	} else {
+	if !shouldShow {
 		cw.Hide()
+		return
 	}
+	w := cw.window()
+	if w == nil || w.IsDestroyed() {
+		return
+	}
+	wantW, wantH := desiredCapsuleSize(snap.Capsule)
+	cw.mu.Lock()
+	resized := cw.curW != wantW || cw.curH != wantH
+	cw.curW = wantW
+	cw.curH = wantH
+	cw.mu.Unlock()
+
+	if resized {
+		w.SetSize(wantW, wantH)
+	}
+	positionCapsuleBottomCenter(w, wantW, wantH)
+	w.ShowInactive()
 }
 
 // Show displays the Capsule window without stealing keyboard focus.
@@ -181,7 +229,13 @@ func (cw *CapsuleWindow) Show() {
 	if w == nil || w.IsDestroyed() {
 		return
 	}
-	positionCapsuleBottomCenter(w)
+	cw.mu.Lock()
+	rw, rh := cw.curW, cw.curH
+	cw.mu.Unlock()
+	if rw <= 0 || rh <= 0 {
+		rw, rh = capsuleWindowWidth, capsuleCompactHeight
+	}
+	positionCapsuleBottomCenter(w, rw, rh)
 	w.ShowInactive()
 }
 

@@ -154,3 +154,84 @@ func TestCapsuleAllPhasesAndInteractions(t *testing.T) {
 
 	assertCleanReactivity(t, tester)
 }
+
+func TestCapsuleLiveSubtitlesSkipPolishAndCycleLanguage(t *testing.T) {
+	settings := domain.DefaultSettings()
+	settings.Language = domain.LanguageChinese
+	settings.Theme = domain.ThemeDark
+
+	ctrl := newFakeController(domain.AppSnapshot{
+		Settings: settings,
+		Capsule: domain.CapsuleState{
+			Phase:       domain.CapsuleListening,
+			Mode:        domain.HotkeyPTT,
+			Levels:      []float32{0.2, 0.55, 0.85, 0.72, 0.48, 0.90},
+			Duration:    9 * time.Second,
+			PartialText: "大家好，今天我们来评审一下新版语音输入胶囊的实时字幕体验",
+			Language:    "zh-CN",
+			AudioSource: "lan",
+			STTRoute:    "local",
+		},
+	})
+
+	tester := ui.NewTester(NewCapsuleView(ctrl, &i18n.Translator{}), capsuleWindowWidth, capsuleWindowHeight)
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("大家好，今天我们来评审一下新版语音输入胶囊的实时字幕体验") &&
+			tester.HasText("局域网 · 本地识别") &&
+			tester.HasText("中文")
+	})
+
+	// Verify desired window height expands for subtitle and compacts without it.
+	if _, h := desiredCapsuleSize(ctrl.Snapshot().Capsule); h != capsuleWindowHeight {
+		t.Fatalf("expected expanded height %d, got %d", capsuleWindowHeight, h)
+	}
+	if _, h := desiredCapsuleSize(domain.CapsuleState{Phase: domain.CapsuleIdle}); h != capsuleCompactHeight {
+		t.Fatalf("expected compact height %d, got %d", capsuleCompactHeight, h)
+	}
+
+	// Click language switcher -> triggers CycleSTTLanguage.
+	if err := tester.Click("切换识别语言"); err != nil {
+		t.Fatalf("click switch language: %v", err)
+	}
+	waitCond(t, time.Second, func() bool {
+		return ctrl.CycleSTTLanguageCalls() == 1
+	})
+
+	// Transcribing preserves PartialText without flicker.
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Capsule.Phase = domain.CapsuleTranscribing
+	})
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("正在转写…") && tester.HasText("实时字幕体验")
+	})
+
+	// Polishing with CanSkipPolish=true shows Space skip chip and clicking calls SkipPolish.
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Capsule.Phase = domain.CapsulePolishing
+		s.Capsule.CanSkipPolish = true
+		s.Capsule.PartialText = "嗯就是说这个方案我们可以先上线一个版本看看反馈"
+	})
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("正在润色…") &&
+			tester.HasText("Space") &&
+			tester.HasText("跳过润色直接上屏") &&
+			tester.HasText("原稿")
+	})
+
+	if err := tester.Click("按 Space 跳过润色直接上屏"); err != nil {
+		t.Fatalf("click skip polish: %v", err)
+	}
+	waitCond(t, time.Second, func() bool {
+		return ctrl.SkipPolishCalls() == 1
+	})
+
+	// When CanSkipPolish=false, the skip chip is hidden.
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Capsule.CanSkipPolish = false
+	})
+	waitUntil(t, tester, time.Second, func() bool {
+		return !tester.HasText("跳过润色直接上屏")
+	})
+
+	assertCleanReactivity(t, tester)
+}

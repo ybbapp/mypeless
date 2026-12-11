@@ -22,8 +22,12 @@ func optionLabels(opts []selectOption) []string {
 }
 
 func labelForOption(opts []selectOption, value string) string {
+	norm := strings.TrimSpace(value)
+	if strings.EqualFold(norm, "auto") {
+		norm = ""
+	}
 	for _, o := range opts {
-		if strings.EqualFold(o.Value, value) {
+		if strings.EqualFold(o.Value, norm) {
 			return o.Label
 		}
 	}
@@ -99,7 +103,7 @@ func appleSpeechLanguageOptions(uiLang domain.Language) []selectOption {
 
 func cloudSTTLanguageOptions(uiLang domain.Language) []selectOption {
 	return []selectOption{
-		{Label: trBi(uiLang, "Auto-detect", "自动检测"), Value: ""},
+		{Label: trBi(uiLang, "Auto Multilingual / Mixed CN-EN (Recommended)", "自动多语言 / 中英混说（推荐）"), Value: ""},
 		{Label: trBi(uiLang, "Chinese (Simplified)", "简体中文"), Value: "zh"},
 		{Label: trBi(uiLang, "English", "英语"), Value: "en"},
 		{Label: trBi(uiLang, "Japanese", "日语"), Value: "ja"},
@@ -109,6 +113,75 @@ func cloudSTTLanguageOptions(uiLang domain.Language) []selectOption {
 		{Label: trBi(uiLang, "Spanish", "西班牙语"), Value: "es"},
 		{Label: trBi(uiLang, "Chinese (Traditional)", "繁體中文"), Value: "zh-TW"},
 	}
+}
+
+func sttQuickLanguageOptions(uiLang domain.Language) []selectOption {
+	return []selectOption{
+		{Label: trBi(uiLang, "中文 (zh-CN)", "简体中文 (zh-CN)"), Value: "zh-CN"},
+		{Label: trBi(uiLang, "English (en-US)", "英语 (en-US)"), Value: "en-US"},
+		{Label: trBi(uiLang, "日本語 (ja-JP)", "日语 (ja-JP)"), Value: "ja-JP"},
+		{Label: trBi(uiLang, "한국어 (ko-KR)", "韩语 (ko-KR)"), Value: "ko-KR"},
+		{Label: trBi(uiLang, "繁體中文 (zh-TW)", "繁體中文 (zh-TW)"), Value: "zh-TW"},
+		{Label: trBi(uiLang, "粤语 (zh-HK)", "粤语 (zh-HK)"), Value: "zh-HK"},
+		{Label: trBi(uiLang, "Français (fr-FR)", "法语 (fr-FR)"), Value: "fr-FR"},
+		{Label: trBi(uiLang, "Deutsch (de-DE)", "德语 (de-DE)"), Value: "de-DE"},
+		{Label: trBi(uiLang, "Español (es-ES)", "西班牙语 (es-ES)"), Value: "es-ES"},
+	}
+}
+
+func formatSTTLanguageShort(uiLang domain.Language, raw string) string {
+	v := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(raw, "_", "-")))
+	switch v {
+	case "", "auto":
+		return trBi(uiLang, "Auto", "自动多语言")
+	case "zh", "zh-cn", "zh-hans":
+		return trBi(uiLang, "中文", "简体中文")
+	case "zh-tw", "zh-hant":
+		return "繁體中文"
+	case "zh-hk", "yue":
+		return trBi(uiLang, "Cantonese", "粤语")
+	case "en", "en-us", "en-gb":
+		return "English"
+	case "ja", "ja-jp":
+		return "日本語"
+	case "ko", "ko-kr":
+		return "한국어"
+	case "fr", "fr-fr":
+		return "Français"
+	case "de", "de-de":
+		return "Deutsch"
+	case "es", "es-es":
+		return "Español"
+	default:
+		return raw
+	}
+}
+
+func containsSTTLanguage(list []string, code string) bool {
+	for _, item := range list {
+		if strings.EqualFold(strings.TrimSpace(item), code) {
+			return true
+		}
+	}
+	return false
+}
+
+func toggleSTTCandidateLanguage(list []string, code string) []string {
+	out := make([]string, 0, len(list)+1)
+	removed := false
+	for _, item := range list {
+		if strings.EqualFold(strings.TrimSpace(item), code) {
+			removed = true
+			continue
+		}
+		if strings.TrimSpace(item) != "" {
+			out = append(out, item)
+		}
+	}
+	if !removed {
+		out = append(out, code)
+	}
+	return out
 }
 
 func translationLanguageOptions(uiLang domain.Language) []selectOption {

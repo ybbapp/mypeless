@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mygoui "github.com/egoist/mygo/ui"
@@ -111,12 +113,18 @@ type MainViewOptions struct {
 	Navigator             *Navigator
 	PermissionService     PermissionService
 	MicMonitor            MicLevelMonitor
+	PhoneMic              PhoneMicService
 	WatchAudioDevices     func(ctx context.Context) <-chan struct{}
 	ScanContinuityDevices func(ctx context.Context) (ContinuityScanReport, error)
 	OpenSoundSettings     func() error
 	OpenBluetoothSettings func() error
 	ClipboardWriter       func(string)
 	Now                   func() time.Time
+}
+
+type mainToast struct {
+	message string
+	isError bool
 }
 
 type appState struct {
@@ -127,6 +135,9 @@ type appState struct {
 	uiCtx  *mygoui.Context
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	toasts      *mygoui.Signal[[]mainToast]
+	toastTimers map[string]func()
 
 	snap           *mygoui.Signal[domain.AppSnapshot]
 	page           *mygoui.Signal[Page]
@@ -147,6 +158,10 @@ type appState struct {
 	appStyles       *mygoui.Signal[[]domain.AppStyleRule]
 	audioDevs       *mygoui.Signal[[]domain.AudioDevice]
 	audioDevsLoaded *mygoui.Signal[bool]
+	audioQuery      atomic.Uint64
+
+	phoneState *mygoui.Signal[domain.PhoneMicState]
+	phoneBusy  *mygoui.Signal[bool]
 
 	micTesting    *mygoui.Signal[bool]
 	micLevel      *mygoui.Signal[float32]
@@ -194,6 +209,11 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 
 	ctx, cancel := context.WithCancel(context.Background())
 
+	initialPhone := domain.PhoneMicState{}
+	if opts.PhoneMic != nil {
+		initialPhone = opts.PhoneMic.Snapshot()
+	}
+
 	s := &appState{
 		ctrl:                ctrl,
 		tr:                  tr,
@@ -202,6 +222,8 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		uiCtx:               uiCtx,
 		ctx:                 ctx,
 		cancel:              cancel,
+		toasts:              mygoui.NewSignalFunc([]mainToast(nil), nil),
+		toastTimers:         make(map[string]func()),
 		snap:                mygoui.NewSignalFunc(initial, func(a, b domain.AppSnapshot) bool { return false }),
 		page:                mygoui.NewSignal(startPage),
 		settingsTab:         mygoui.NewSignal(0),
@@ -216,6 +238,8 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		appStyles:           mygoui.NewSignalFunc([]domain.AppStyleRule(nil), nil),
 		audioDevs:           mygoui.NewSignalFunc([]domain.AudioDevice(nil), nil),
 		audioDevsLoaded:     mygoui.NewSignal(false),
+		phoneState:          mygoui.NewSignalFunc(initialPhone, nil),
+		phoneBusy:           mygoui.NewSignal(false),
 		micTesting:          mygoui.NewSignal(false),
 		micLevel:            mygoui.NewSignal(float32(0)),
 		micPeak:             mygoui.NewSignal(float32(0)),
@@ -267,12 +291,18 @@ func (s *appState) mount() {
 	}
 
 	mygoui.OnCleanup(func() {
-		s.stopMicTest()
+		for _, cancel := range s.toastTimers {
+			cancel()
+		}
+		clear(s.toastTimers)
+		s.releaseMicTest()
 		if s.opts.Navigator != nil {
 			s.opts.Navigator.detach()
 		}
 		s.cancel()
 	})
+
+	s.watchPhoneMic()
 
 	if s.opts.WatchAudioDevices != nil {
 		devCh := s.opts.WatchAudioDevices(s.ctx)
@@ -363,24 +393,53 @@ func (s *appState) copyText(text string) {
 	} else if s.uiCtx != nil {
 		s.uiCtx.WriteClipboard(text)
 	}
-	if s.uiCtx != nil {
-		s.uiCtx.Toast(s.TPeek("history.copied"))
-	}
+	s.toast(s.TPeek("history.copied"))
 }
 
 func (s *appState) toast(msg string) {
-	if s.uiCtx != nil && msg != "" {
-		s.uiCtx.Toast(msg)
-	}
+	s.showToast(msg, false)
 }
 
 func (s *appState) toastError(msg string) {
-	if s.uiCtx != nil && msg != "" {
-		s.uiCtx.AddToast(mygoui.Toast{
-			Title: msg,
-			Type:  "error",
-		})
+	s.showToast(msg, true)
+}
+
+func (s *appState) showToast(msg string, isError bool) {
+	if s.uiCtx == nil || msg == "" || s.ctx.Err() != nil {
+		return
 	}
+	stack := slices.DeleteFunc(slices.Clone(s.toasts.Peek()), func(toast mainToast) bool {
+		return toast.message == msg
+	})
+	s.cancelToastTimer(msg)
+	if len(stack) >= 3 {
+		for _, old := range stack[2:] {
+			s.cancelToastTimer(old.message)
+		}
+		stack = stack[:2]
+	}
+	s.toasts.Set(append([]mainToast{{message: msg, isError: isError}}, stack...))
+
+	duration := 2600 * time.Millisecond
+	if isError {
+		duration = 4600 * time.Millisecond
+	}
+	s.toastTimers[msg] = s.uiCtx.After(duration, func() { s.dismissToast(msg) })
+}
+
+func (s *appState) cancelToastTimer(msg string) {
+	if cancel := s.toastTimers[msg]; cancel != nil {
+		cancel()
+		delete(s.toastTimers, msg)
+	}
+}
+
+func (s *appState) dismissToast(msg string) {
+	s.cancelToastTimer(msg)
+	stack := slices.Clone(s.toasts.Peek())
+	s.toasts.Set(slices.DeleteFunc(stack, func(toast mainToast) bool {
+		return toast.message == msg
+	}))
 }
 
 func (s *appState) runAsync(fn func()) {
@@ -482,14 +541,22 @@ func (s *appState) refreshAudioDevices() {
 		s.audioDevsLoaded.Set(true)
 		return
 	}
+	revision := s.audioQuery.Add(1)
 	s.runAsync(func() {
 		devs, err := s.ctrl.ListAudioDevices(s.ctx)
 		if err != nil {
 			log.Printf("list audio devices: %v", err)
-			s.post(func() { s.audioDevsLoaded.Set(true) })
+			s.post(func() {
+				if revision == s.audioQuery.Load() {
+					s.audioDevsLoaded.Set(true)
+				}
+			})
 			return
 		}
 		s.post(func() {
+			if revision != s.audioQuery.Load() {
+				return
+			}
 			prevPhys := hasPhysicalMic(s.audioDevs.Peek())
 			wasLoaded := s.audioDevsLoaded.Peek()
 			s.audioDevs.Set(devs)
@@ -501,7 +568,8 @@ func (s *appState) refreshAudioDevices() {
 					if dev.Continuity {
 						s.toast(trBi(lang, "iPhone Continuity microphone connected: "+dev.Name, "已检测到 iPhone 连续互通麦克风："+dev.Name))
 					} else {
-						s.toast(trBi(lang, "Microphone detected: "+dev.Name, "已检测到麦克风："+dev.Name))
+						name := audioDeviceName(s, lang, dev)
+						s.toast(trBi(lang, "Microphone detected: "+name, "已检测到麦克风："+name))
 					}
 				}
 			}
@@ -525,7 +593,6 @@ func (s *appState) scanContinuity(notify bool) {
 	s.continuityScanning.Set(true)
 	s.continuityErr.Set("")
 	s.runAsync(func() {
-		// Also refresh CoreAudio devices in parallel with Continuity probe.
 		var devs []domain.AudioDevice
 		var devsErr error
 		if s.ctrl != nil {
@@ -635,13 +702,14 @@ func (s *appState) toggleMicTest(deviceID string) {
 			})
 		}
 		s.post(func() {
-			s.micTesting.Set(false)
-			s.micLevel.Set(0)
+			if monCtx.Err() == nil {
+				s.stopMicTest()
+			}
 		})
 	})
 }
 
-func (s *appState) stopMicTest() {
+func (s *appState) releaseMicTest() {
 	s.micTestMu.Lock()
 	cancel := s.micTestCancel
 	s.micTestCancel = nil
@@ -652,6 +720,10 @@ func (s *appState) stopMicTest() {
 	if s.opts.MicMonitor != nil {
 		s.opts.MicMonitor.Stop()
 	}
+}
+
+func (s *appState) stopMicTest() {
+	s.releaseMicTest()
 	if s.micTesting != nil && s.micTesting.Peek() {
 		s.micTesting.Set(false)
 	}
@@ -729,6 +801,18 @@ func (s *appState) setTheme(th domain.Theme) {
 		if err := s.ctrl.SetTheme(s.ctx, th); err != nil {
 			log.Printf("set theme: %v", err)
 			s.post(func() { s.toastError(s.saveFailedMessage(err)) })
+		}
+	})
+}
+
+func (s *appState) cycleSTTLanguage() {
+	if s.ctrl == nil {
+		return
+	}
+	s.runAsync(func() {
+		if err := s.ctrl.CycleSTTLanguage(s.ctx); err != nil {
+			log.Printf("cycle STT language: %v", err)
+			s.post(func() { s.toastError(err.Error()) })
 		}
 	})
 }

@@ -18,6 +18,92 @@ func renderMainShell(s *appState) {
 			func() { renderOnboarding(s) },
 			func() { renderWorkspace(s) },
 		)
+		renderMainToasts(s)
+	})
+}
+
+// renderMainToasts displays refined, non-intrusive floating notifications in
+// the top-right corner of the main window.
+func renderMainToasts(s *appState) {
+	mygoui.Show(func() bool { return len(s.toasts.Get()) > 0 }, func() {
+		mygoui.Column().
+			Label("Notifications").
+			Style(
+				style.Position(style.Absolute),
+				style.Top(58),
+				style.Right(20),
+				style.ZIndex(200),
+				style.Align(style.End),
+				style.Gap(8),
+			).
+			Children(func() {
+				mygoui.For(s.toasts, func(toast mainToast) mainToast { return toast }, func(toast mainToast) {
+					tItem := toast
+					mygoui.ButtonBase().
+						Label(tItem.message).
+						OnClick(func() { s.dismissToast(tItem.message) }).
+						Style(
+							style.Direction(style.Horizontal),
+							style.Align(style.Center),
+							style.Padding(9, 13),
+							style.Gap(9),
+							style.MaxWidth(340),
+							style.Radius(11),
+							style.BorderWidth(1),
+							style.Background(style.LightDark(style.RGBA(255, 255, 255, 0.97), style.RGBA(26, 30, 39, 0.96))),
+							style.Shadow(toastFloatingShadows),
+							style.Cursor(style.CursorPointer),
+							style.Hover(style.Background(style.Palette.SurfaceHover)),
+							style.Dynamic(func() style.Attr {
+								tk := TokensFor(mygoui.Current().Theme().Dark)
+								if tItem.isError {
+									return style.BorderColor(tk.Danger.Alpha(0.38))
+								}
+								return style.BorderColor(tk.Border)
+							}),
+						).
+						Children(func() {
+							// Semantic indicator ring + dot.
+							mygoui.Box().Style(
+								style.Width(18),
+								style.Height(18),
+								style.Radius(9),
+								style.Align(style.Center),
+								style.Justify(style.Center),
+								style.NoShrink(true),
+								style.Dynamic(func() style.Attr {
+									tone := toneSuccess
+									if tItem.isError {
+										tone = toneDanger
+									}
+									_, bg := toneColors(mygoui.Current().Theme().Dark, tone)
+									return style.Background(bg)
+								}),
+							).Children(func() {
+								mygoui.Box().Style(
+									style.Width(7),
+									style.Height(7),
+									style.Radius(3.5),
+									style.Dynamic(func() style.Attr {
+										tone := toneSuccess
+										if tItem.isError {
+											tone = toneDanger
+										}
+										fg, _ := toneColors(mygoui.Current().Theme().Dark, tone)
+										return style.Background(fg)
+									}),
+								)
+							})
+
+							mygoui.Text(tItem.message).Style(
+								style.FontSize(12.5),
+								style.FontWeight(style.Medium),
+								style.TextColor(style.Palette.Text),
+								style.MaxLines(3),
+							)
+						})
+				})
+			})
 	})
 }
 
@@ -92,38 +178,47 @@ func renderWorkspace(s *appState) {
 					style.Padding(6, 10),
 				)
 
-				// Sidebar footer: live capsule status
+				// Sidebar footer: live capsule status & transparent route
 				mygoui.Column().Style(
 					style.Padding(12),
 					style.Gap(8),
 					style.BorderWidth(1, 0, 0, 0),
 					style.BorderColor(style.Palette.Border),
 				).Children(func() {
-					mygoui.Row().Style(
-						style.Direction(style.Horizontal),
-						style.Align(style.Center),
-						style.Gap(8),
-						style.Padding(8, 10),
-						style.Radius(8),
+					mygoui.Column().Style(
+						style.Padding(9, 11),
+						style.Radius(10),
 						style.Background(style.Palette.Surface),
 						style.BorderWidth(1),
 						style.BorderColor(style.Palette.Border),
+						style.Gap(4),
 					).Children(func() {
-						mygoui.Box().Style(
-							style.Width(8),
-							style.Height(8),
-							style.Radius(4),
-							style.NoShrink(true),
-							style.Dynamic(func() style.Attr {
-								fg, _ := toneColors(mygoui.Current().Theme().Dark, capsulePhaseTone(s.snap.Get().Capsule.Phase))
-								return style.Background(fg)
-							}),
-						)
-						mygoui.Text(func() string {
-							return capsulePhaseLabel(s.tr, lang, s.snap.Get().Capsule)
-						}).Style(style.FontSize(12), style.FontWeight(style.Medium), style.Grow(1), style.SingleLine(true))
-					})
+						mygoui.Row().Style(
+							style.Direction(style.Horizontal),
+							style.Align(style.Center),
+							style.Gap(8),
+						).Children(func() {
+							mygoui.Box().Style(
+								style.Width(8),
+								style.Height(8),
+								style.Radius(4),
+								style.NoShrink(true),
+								style.Dynamic(func() style.Attr {
+									fg, _ := toneColors(mygoui.Current().Theme().Dark, capsulePhaseTone(s.snap.Get().Capsule.Phase))
+									return style.Background(fg)
+								}),
+							)
+							mygoui.Text(func() string {
+								return capsulePhaseLabel(s.tr, lang, s.snap.Get().Capsule)
+							}).Style(style.FontSize(12), style.FontWeight(style.Semibold), style.Grow(1), style.SingleLine(true))
+						})
 
+						mygoui.Text(func() string {
+							src, _ := audioSourceSummary(s, lang)
+							stt, _ := sttRouteSummary(s, lang)
+							return src + " · " + stt
+						}).Style(style.FontSize(10.5), style.TextColor(style.Palette.TextMuted), style.SingleLine(true))
+					})
 				})
 			})
 

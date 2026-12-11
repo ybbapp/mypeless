@@ -16,9 +16,11 @@ type fakeController struct {
 	subs    map[int]chan domain.AppSnapshot
 	nextSub int
 
-	startCalls  []domain.HotkeyMode
-	stopCalls   int
-	cancelCalls int
+	startCalls     []domain.HotkeyMode
+	stopCalls      int
+	cancelCalls    int
+	skipPolishCall int
+	cycleLangCall  int
 }
 
 func newFakeController(initial domain.AppSnapshot) *fakeController {
@@ -122,8 +124,19 @@ func (f *fakeController) CancelRecording(_ context.Context) error {
 	return nil
 }
 
-func (f *fakeController) SkipPolish(context.Context) error       { return nil }
-func (f *fakeController) CycleSTTLanguage(context.Context) error { return nil }
+func (f *fakeController) SkipPolish(context.Context) error {
+	f.mu.Lock()
+	f.skipPolishCall++
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeController) CycleSTTLanguage(context.Context) error {
+	f.mu.Lock()
+	f.cycleLangCall++
+	f.mu.Unlock()
+	return nil
+}
 
 func (f *fakeController) UpdateSettings(_ context.Context, settings domain.Settings) error {
 	f.Publish(func(s *domain.AppSnapshot) { s.Settings = settings })
@@ -207,6 +220,18 @@ func (f *fakeController) CancelCalls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.cancelCalls
+}
+
+func (f *fakeController) SkipPolishCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.skipPolishCall
+}
+
+func (f *fakeController) CycleSTTLanguageCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cycleLangCall
 }
 
 func waitUntil(t *testing.T, tester *ui.Tester, timeout time.Duration, cond func() bool) {

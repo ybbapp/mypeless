@@ -13,7 +13,7 @@ import (
 	"github.com/ybbapp/mypeless/internal/i18n"
 )
 
-const screenshotOutputDir = "/tmp/mypeless-ui-overlay-screenshots"
+const screenshotOutputDir = "/tmp/mypeless-ui-shots"
 
 func TestOverlayScreenshots(t *testing.T) {
 	if err := os.MkdirAll(screenshotOutputDir, 0o755); err != nil {
@@ -28,7 +28,6 @@ func TestOverlayScreenshots(t *testing.T) {
 			t.Fatalf("%s: empty image bounds %v", name, b)
 		}
 
-		// Assert image is non-blank and has visual variance.
 		first := img.RGBAAt(b.Min.X, b.Min.Y)
 		nonTransparent := 0
 		diffPixels := 0
@@ -60,7 +59,6 @@ func TestOverlayScreenshots(t *testing.T) {
 			t.Fatalf("%s: close png: %v", name, err)
 		}
 
-		// Verify encoded PNG decodes cleanly.
 		rf, err := os.Open(path)
 		if err != nil {
 			t.Fatalf("%s: reopen png: %v", name, err)
@@ -81,47 +79,149 @@ func TestOverlayScreenshots(t *testing.T) {
 		}
 	}
 
-	// 1. Capsule screenshots: listening (dark & light), polishing, error.
-	capSettings := domain.DefaultSettings()
-	capSettings.Language = domain.LanguageEnglish
-	capSettings.Theme = domain.ThemeDark
-	capCtrl := newFakeController(domain.AppSnapshot{
-		Settings: capSettings,
+	renderShot := func(name string, snap domain.AppSnapshot, h int, readyText string) {
+		t.Helper()
+		ctrl := newFakeController(snap)
+		tester := ui.NewTester(NewCapsuleView(ctrl, &i18n.Translator{}), capsuleWindowWidth, float32(h))
+		waitUntil(t, tester, time.Second, func() bool {
+			return tester.HasText(readyText)
+		})
+		tester.Advance(180 * time.Millisecond)
+		saveAndAssertPNG(name, tester)
+		assertCleanReactivity(t, tester)
+	}
+
+	zhDark := domain.DefaultSettings()
+	zhDark.Language = domain.LanguageChinese
+	zhDark.Theme = domain.ThemeDark
+	zhDark.HideCapsuleWhenIdle = false
+
+	zhLight := zhDark
+	zhLight.Theme = domain.ThemeLight
+
+	enDark := domain.DefaultSettings()
+	enDark.Language = domain.LanguageEnglish
+	enDark.Theme = domain.ThemeDark
+	enDark.HideCapsuleWhenIdle = false
+
+	enLight := enDark
+	enLight.Theme = domain.ThemeLight
+
+	waveLevels := []float32{0.18, 0.34, 0.62, 0.88, 0.96, 0.70, 0.45, 0.82, 0.92, 0.64, 0.38, 0.76, 0.52, 0.30}
+
+	// 1. Idle (Dark & Light)
+	renderShot("capsule-idle-dark", domain.AppSnapshot{
+		Settings: zhDark,
+		Capsule:  domain.CapsuleState{Phase: domain.CapsuleIdle},
+	}, capsuleCompactHeight, "准备录音")
+
+	renderShot("capsule-idle-light", domain.AppSnapshot{
+		Settings: enLight,
+		Capsule:  domain.CapsuleState{Phase: domain.CapsuleIdle},
+	}, capsuleCompactHeight, "Ready to record")
+
+	// 2. Listening waveform compact (Dark & Light)
+	renderShot("capsule-listening-dark", domain.AppSnapshot{
+		Settings: zhDark,
 		Capsule: domain.CapsuleState{
-			Phase:    domain.CapsuleListening,
-			Mode:     domain.HotkeyPTT,
-			Levels:   []float32{0.15, 0.35, 0.72, 0.95, 0.62, 0.44, 0.85, 0.52, 0.28, 0.66},
-			Duration: 14 * time.Second,
+			Phase:       domain.CapsuleListening,
+			Mode:        domain.HotkeyPTT,
+			Levels:      waveLevels,
+			Duration:    14 * time.Second,
+			Language:    "zh-CN",
+			AudioSource: "local",
+			STTRoute:    "local",
 		},
-	})
-	capTester := ui.NewTester(NewCapsuleView(capCtrl, &i18n.Translator{}), capsuleWindowWidth, capsuleWindowHeight)
-	capTester.Advance(150 * time.Millisecond)
-	saveAndAssertPNG("capsule-listening-dark", capTester)
+	}, capsuleCompactHeight, "00:14")
 
-	capCtrl.Publish(func(s *domain.AppSnapshot) {
-		s.Settings.Theme = domain.ThemeLight
-		s.Capsule.Mode = domain.HotkeyTranslate
-		s.Capsule.Levels = []float32{0.25, 0.6, 0.9, 0.5, 0.8, 0.35, 0.7, 0.45}
-	})
-	waitUntil(t, capTester, time.Second, func() bool { return capTester.HasExactText("00:14") })
-	capTester.Advance(150 * time.Millisecond)
-	saveAndAssertPNG("capsule-listening-light", capTester)
+	renderShot("capsule-listening-light", domain.AppSnapshot{
+		Settings: zhLight,
+		Capsule: domain.CapsuleState{
+			Phase:       domain.CapsuleListening,
+			Mode:        domain.HotkeyTranslate,
+			Levels:      waveLevels,
+			Duration:    27 * time.Second,
+			Language:    "auto",
+			AudioSource: "lan",
+			STTRoute:    "cloud",
+		},
+	}, capsuleCompactHeight, "00:27")
 
-	capCtrl.Publish(func(s *domain.AppSnapshot) {
-		s.Settings.Theme = domain.ThemeDark
-		s.Capsule = domain.CapsuleState{Phase: domain.CapsulePolishing}
-	})
-	waitUntil(t, capTester, time.Second, func() bool { return capTester.HasText("Polishing…") })
-	capTester.Advance(120 * time.Millisecond)
-	saveAndAssertPNG("capsule-polishing-dark", capTester)
+	// 3. Listening + Live Streaming Subtitles (Dark & Light)
+	renderShot("capsule-listening-subtitle-dark", domain.AppSnapshot{
+		Settings: zhDark,
+		Capsule: domain.CapsuleState{
+			Phase:       domain.CapsuleListening,
+			Mode:        domain.HotkeyPTT,
+			Levels:      waveLevels,
+			Duration:    18 * time.Second,
+			PartialText: "帮我整理一下今天下午的产品评审结论，重点标出 Mypeless 实时流式字幕和局域网手机麦的发布节奏。",
+			Language:    "zh-CN",
+			AudioSource: "lan",
+			STTRoute:    "local",
+		},
+	}, capsuleWindowHeight, "实时流式字幕")
 
-	capCtrl.Publish(func(s *domain.AppSnapshot) {
-		s.Capsule = domain.CapsuleState{
+	renderShot("capsule-listening-subtitle-light", domain.AppSnapshot{
+		Settings: enLight,
+		Capsule: domain.CapsuleState{
+			Phase:       domain.CapsuleListening,
+			Mode:        domain.HotkeyPTT,
+			Levels:      waveLevels,
+			Duration:    22 * time.Second,
+			PartialText: "Let's ship the refreshed Dynamic Island capsule with live streaming subtitles and direct LAN phone microphone support.",
+			Language:    "auto",
+			AudioSource: "local",
+			STTRoute:    "cloud",
+		},
+	}, capsuleWindowHeight, "live streaming subtitles")
+
+	// 4. Transcribing (retaining PartialText)
+	renderShot("capsule-transcribing-dark", domain.AppSnapshot{
+		Settings: zhDark,
+		Capsule: domain.CapsuleState{
+			Phase:       domain.CapsuleTranscribing,
+			PartialText: "请确认所有数据均保留在局域网内，音频不出内网。",
+			AudioSource: "lan",
+			STTRoute:    "local",
+		},
+	}, capsuleWindowHeight, "正在转写…")
+
+	// 5. Polishing + Space skip chip + draft preview (Dark & Light)
+	renderShot("capsule-polishing-skip-dark", domain.AppSnapshot{
+		Settings: zhDark,
+		Capsule: domain.CapsuleState{
+			Phase:         domain.CapsulePolishing,
+			CanSkipPolish: true,
+			PartialText:   "嗯就是说这个方案我们可以先发一版给大家试用看看具体的延迟和准确率",
+		},
+	}, capsuleWindowHeight, "跳过润色直接上屏")
+
+	renderShot("capsule-polishing-skip-light", domain.AppSnapshot{
+		Settings: enLight,
+		Capsule: domain.CapsuleState{
+			Phase:         domain.CapsulePolishing,
+			CanSkipPolish: true,
+			PartialText:   "um yeah let's ship this release today and collect feedback from the design team",
+		},
+	}, capsuleWindowHeight, "Skip polish")
+
+	// 6. Success (Dark & Light) & Error (Dark)
+	renderShot("capsule-success-dark", domain.AppSnapshot{
+		Settings: zhDark,
+		Capsule:  domain.CapsuleState{Phase: domain.CapsuleSuccess},
+	}, capsuleCompactHeight, "已完成")
+
+	renderShot("capsule-success-light", domain.AppSnapshot{
+		Settings: enLight,
+		Capsule:  domain.CapsuleState{Phase: domain.CapsuleSuccess},
+	}, capsuleCompactHeight, "Done")
+
+	renderShot("capsule-error-dark", domain.AppSnapshot{
+		Settings: enDark,
+		Capsule: domain.CapsuleState{
 			Phase:   domain.CapsuleError,
 			Message: domain.Message{Key: "capsule.errors.stt_invalid_key"},
-		}
-	})
-	waitUntil(t, capTester, time.Second, func() bool { return capTester.HasText("Check STT key") })
-	saveAndAssertPNG("capsule-error-dark", capTester)
-
+		},
+	}, capsuleCompactHeight, "Check STT key")
 }
