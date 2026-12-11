@@ -63,15 +63,15 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 			}()
 		}
 
-		// Transparent root canvas anchored at bottom-center with ample shadow room
-		// so expanding into live subtitles grows upward smoothly without jitter.
+		// Transparent root canvas anchored at bottom-center with balanced shadow room
+		// so shadows fade naturally without clipping while keeping the window compact.
 		ui.Column().
 			Style(
 				style.Width(style.Fill),
 				style.Height(style.Fill),
 				style.Align(style.Center),
 				style.Justify(style.End),
-				style.Padding(12, 16, 18, 16),
+				style.Padding(12, 20, 22, 20),
 			).
 			Children(func() {
 				ui.Column().
@@ -96,7 +96,7 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 							style.BorderWidth(1),
 							style.BorderColor(border),
 							style.Shadow(capsuleElevationShadows),
-							style.MaxWidth(484),
+							style.MaxWidth(480),
 							style.NoShrink(true),
 						}
 						if expanded {

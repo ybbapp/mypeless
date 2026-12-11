@@ -235,3 +235,129 @@ func TestCapsuleLiveSubtitlesSkipPolishAndCycleLanguage(t *testing.T) {
 
 	assertCleanReactivity(t, tester)
 }
+
+func TestCapsuleTransparentBackgroundRegression(t *testing.T) {
+	cases := []struct {
+		name  string
+		theme domain.Theme
+		dark  bool
+		phase domain.CapsulePhase
+		text  string
+		h     float32
+	}{
+		{
+			name:  "light-compact-listening",
+			theme: domain.ThemeLight,
+			dark:  false,
+			phase: domain.CapsuleListening,
+			h:     capsuleCompactHeight,
+		},
+		{
+			name:  "dark-compact-listening",
+			theme: domain.ThemeDark,
+			dark:  true,
+			phase: domain.CapsuleListening,
+			h:     capsuleCompactHeight,
+		},
+		{
+			name:  "light-expanded-subtitle",
+			theme: domain.ThemeLight,
+			dark:  false,
+			phase: domain.CapsuleListening,
+			text:  "Testing transparent floating capsule with live streaming subtitles.",
+			h:     capsuleWindowHeight,
+		},
+		{
+			name:  "dark-expanded-subtitle",
+			theme: domain.ThemeDark,
+			dark:  true,
+			phase: domain.CapsulePolishing,
+			text:  "测试深色模式悬浮胶囊背景完全透明且阴影柔和无黑边。",
+			h:     capsuleWindowHeight,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := domain.DefaultSettings()
+			settings.Language = domain.LanguageChinese
+			settings.Theme = tc.theme
+			settings.HideCapsuleWhenIdle = false
+
+			ctrl := newFakeController(domain.AppSnapshot{
+				Settings: settings,
+				Capsule: domain.CapsuleState{
+					Phase:         tc.phase,
+					Mode:          domain.HotkeyPTT,
+					Levels:        []float32{0.2, 0.5, 0.85, 0.6, 0.35},
+					Duration:      12 * time.Second,
+					PartialText:   tc.text,
+					CanSkipPolish: tc.phase == domain.CapsulePolishing,
+					Language:      "zh-CN",
+					AudioSource:   "local",
+					STTRoute:      "local",
+				},
+			})
+
+			tester := ui.NewTesterWith(
+				NewCapsuleView(ctrl, &i18n.Translator{}),
+				capsuleWindowWidth,
+				tc.h,
+				ui.TesterOptions{Dark: tc.dark},
+			)
+			tester.Advance(100 * time.Millisecond)
+
+			img := tester.Image()
+			b := img.Bounds()
+			w, h := b.Dx(), b.Dy()
+			if w <= 0 || h <= 0 {
+				t.Fatalf("empty image bounds: %v", b)
+			}
+
+			// Sample all four outer corners of the transparent window canvas.
+			corners := [][2]int{
+				{b.Min.X + 2, b.Min.Y + 2},
+				{b.Max.X - 3, b.Min.Y + 2},
+				{b.Min.X + 2, b.Max.Y - 3},
+				{b.Max.X - 3, b.Max.Y - 3},
+			}
+			for _, pt := range corners {
+				px := img.RGBAAt(pt[0], pt[1])
+				if px.A != 0 {
+					t.Fatalf("%s: corner pixel (%d,%d) has non-zero alpha %d (rgba=%+v); overlay background must be fully transparent", tc.name, pt[0], pt[1], px.A, px)
+				}
+			}
+
+			// Verify outer 1px perimeter stays virtually transparent so box shadows are never hard-clipped.
+			var maxEdgeA uint8
+			for x := b.Min.X; x < b.Max.X; x++ {
+				if a := img.RGBAAt(x, b.Min.Y).A; a > maxEdgeA {
+					maxEdgeA = a
+				}
+				if a := img.RGBAAt(x, b.Max.Y-1).A; a > maxEdgeA {
+					maxEdgeA = a
+				}
+			}
+			for y := b.Min.Y; y < b.Max.Y; y++ {
+				if a := img.RGBAAt(b.Min.X, y).A; a > maxEdgeA {
+					maxEdgeA = a
+				}
+				if a := img.RGBAAt(b.Max.X-1, y).A; a > maxEdgeA {
+					maxEdgeA = a
+				}
+			}
+			if maxEdgeA > 4 {
+				t.Fatalf("%s: shadow clipped at window perimeter (max edge alpha=%d > 4)", tc.name, maxEdgeA)
+			}
+
+			// Also confirm the pill itself actually rendered opaque pixels near the bottom-center.
+			centerY := b.Max.Y - 40
+			centerPx := img.RGBAAt(b.Min.X+w/2, centerY)
+			if centerPx.A < 200 {
+				t.Fatalf("%s: expected opaque pill at center (%d,%d), got alpha=%d", tc.name, b.Min.X+w/2, centerY, centerPx.A)
+			}
+
+			assertCleanReactivity(t, tester)
+		})
+	}
+}

@@ -18,7 +18,7 @@ import (
 // variables so styles track ThemeLight / ThemeDark / ThemeSystem automatically.
 var (
 	// Frosted glass pill surfaces (porcelain light / obsidian dark).
-	colorPillBg         = style.LightDark(style.RGBA(255, 255, 255, 0.96), style.RGBA(17, 19, 25, 0.95))
+	colorPillBg         = style.LightDark(style.RGBA(255, 255, 255, 0.96), style.RGBA(20, 22, 29, 0.94))
 	colorPillBorder     = style.LightDark(style.RGBA(15, 23, 42, 0.10), style.RGBA(255, 255, 255, 0.14))
 	colorPillListenBdr  = style.LightDark(style.RGBA(239, 68, 68, 0.26), style.RGBA(244, 63, 94, 0.36))
 	colorPillTransBdr   = style.LightDark(style.RGBA(99, 102, 241, 0.28), style.RGBA(129, 140, 248, 0.40))
@@ -83,8 +83,8 @@ var (
 	// Layered elevation + inner specular rim for macOS Dynamic Island craft.
 	capsuleElevationShadows = []style.BoxShadow{
 		{X: 0, Y: 1, Blur: 0, Spread: 0, Color: colorSpecularTopInset, Inset: true},
-		{X: 0, Y: 2, Blur: 6, Spread: 0, Color: style.LightDark(style.RGBA(15, 23, 42, 0.07), style.RGBA(0, 0, 0, 0.36))},
-		{X: 0, Y: 10, Blur: 24, Spread: -2, Color: style.LightDark(style.RGBA(15, 23, 42, 0.13), style.RGBA(0, 0, 0, 0.54))},
+		{X: 0, Y: 1.5, Blur: 4, Spread: 0, Color: style.LightDark(style.RGBA(15, 23, 42, 0.08), style.RGBA(0, 0, 0, 0.24))},
+		{X: 0, Y: 6, Blur: 16, Spread: -2, Color: style.LightDark(style.RGBA(15, 23, 42, 0.14), style.RGBA(0, 0, 0, 0.34))},
 	}
 
 	keycapShadow = style.BoxShadow{
@@ -95,7 +95,8 @@ var (
 
 func overlayLightTheme() *ui.Theme {
 	t := ui.LightTheme()
-	t.Background = style.Hex("#FFFFFF")
+	// Keep the window root completely transparent so only the floating pill and its shadow render.
+	t.Background = style.Transparent
 	t.Surface = style.Hex("#F4F6FA")
 	t.SurfaceHover = style.Hex("#E8ECF4")
 	t.SurfacePressed = style.Hex("#DCE2EE")
@@ -115,7 +116,8 @@ func overlayLightTheme() *ui.Theme {
 
 func overlayDarkTheme() *ui.Theme {
 	t := ui.DarkTheme()
-	t.Background = style.Hex("#111319")
+	// Keep the window root completely transparent so only the floating pill and its shadow render.
+	t.Background = style.Transparent
 	t.Surface = style.Hex("#1A1D26")
 	t.SurfaceHover = style.Hex("#242836")
 	t.SurfacePressed = style.Hex("#2E3445")

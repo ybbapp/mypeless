@@ -1454,12 +1454,46 @@ func TestSettingsMultilingualCandidatesAndAutoPolish(t *testing.T) {
 		return slices.Contains(langs, "zh-CN") && slices.Contains(langs, "en-US") && slices.Contains(langs, "ja-JP")
 	})
 
-	// Verify AI Polish tab shows Space-to-skip callout.
+	// Verify AI Polish tab shows Space-to-skip callout and hides LLM config when toggled off.
 	if err := tt.Click("AI 润色"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "AI polish Space skip tip visible", func() bool {
-		return tt.HasText("Space") && tt.HasText("跳过润色直接上屏")
+		return tt.HasText("Space") && tt.HasText("跳过润色直接上屏") && tt.HasText("默认润色风格 / 场景")
+	})
+
+	// Advanced Output & Context Options should be collapsed by default.
+	if tt.HasText("粘贴后还原原剪贴板") {
+		t.Fatalf("expected advanced output options to be collapsed by default")
+	}
+
+	// Expand Advanced Output & Context Options and verify plain-language controls appear.
+	if err := tt.Click("Toggle Advanced Output Options"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "advanced output options expanded", func() bool {
+		return tt.HasText("自动插入文本") &&
+			tt.HasText("文字写入方式") &&
+			tt.HasText("粘贴后还原原剪贴板") &&
+			tt.HasText("根据当前应用调整写作风格") &&
+			tt.HasText("润色时附带当前选中文本") &&
+			tt.HasText("始终翻译输出")
+	})
+
+	// Toggle AI Polish OFF -> LLM fields collapse and pure-dictation message shows.
+	if err := tt.Click("开启 AI 润色"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "AI polish off hides LLM config", func() bool {
+		return tt.HasText("当前为纯听写模式") && !tt.HasText("获取可用模型")
+	})
+
+	// Verify Hotkeys tab shows hold vs tap mode hint and global Esc / Space controls.
+	if err := tt.Click("快捷键"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "hotkeys tab shows global controls and hold hint", func() bool {
+		return tt.HasText("按住说话") && tt.HasText("Esc") && tt.HasText("Space") && tt.HasText("听写并翻译")
 	})
 
 	assertNoReactiveBugs(t, tt)
@@ -1547,7 +1581,38 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		assertNoReactiveBugs(t, tt)
 	}
 
-	// 3. Settings Speech Recognition & Multilingual (Light, Chinese)
+	// 3. Settings General (Light, Chinese)
+	{
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.Theme = domain.ThemeLight
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 780)
+		waitFor(t, tt, "settings general", func() bool {
+			return tt.HasText("平时隐藏悬浮胶囊") && tt.HasText("听写历史记录")
+		})
+		tt.Advance(120 * time.Millisecond)
+		savePNG("main-settings-general-light.png", tt)
+		assertNoReactiveBugs(t, tt)
+	}
+
+	// 4. Settings Hotkeys (Light, Chinese)
+	{
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.Theme = domain.ThemeLight
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 820)
+		if err := tt.Click("快捷键"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "settings hotkeys", func() bool {
+			return tt.HasText("全局控制键（内置，无需设置）") && tt.HasText("听写并翻译")
+		})
+		tt.Advance(120 * time.Millisecond)
+		savePNG("main-settings-hotkeys-light.png", tt)
+		assertNoReactiveBugs(t, tt)
+	}
+
+	// 5. Settings Speech Recognition & Multilingual (Light, Chinese)
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
@@ -1555,19 +1620,19 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		ctrl.snap.Settings.STT.Provider = domain.STTAppleSpeech
 		ctrl.snap.Settings.STT.Language = "zh-CN"
 		ctrl.snap.Settings.STT.Languages = []string{"zh-CN", "en-US", "ja-JP"}
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 760)
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 820)
 		if err := tt.Click("语音识别"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "settings stt multilingual", func() bool {
-			return tt.HasText("快捷切换语种列表")
+			return tt.HasText("快捷切换语种列表") && tt.HasText("仅本机离线识别")
 		})
 		tt.Advance(120 * time.Millisecond)
 		savePNG("main-settings-stt-multilingual-light.png", tt)
 		assertNoReactiveBugs(t, tt)
 	}
 
-	// 4. Settings Cloud STT Auto-Multilingual (Dark, Chinese)
+	// 6. Settings Cloud STT Auto-Multilingual (Dark, Chinese)
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
@@ -1576,25 +1641,43 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		ctrl.snap.Settings.STT.Model = "whisper-1"
 		ctrl.snap.Settings.STT.Language = ""
 		ctrl.snap.Settings.STT.Languages = []string{"zh-CN", "en-US"}
-		tt := mygoui.NewTesterWith(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 760, mygoui.TesterOptions{Dark: true})
+		tt := mygoui.NewTesterWith(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 820, mygoui.TesterOptions{Dark: true})
 		if err := tt.Click("语音识别"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "settings cloud stt auto multilingual", func() bool {
-			return tt.HasText("自动多语言 / 中英混说（推荐）")
+			return tt.HasText("自动多语言 / 中英混说（推荐）") && tt.HasText("使用自建 / 代理接口地址（高级）")
 		})
 		tt.Advance(120 * time.Millisecond)
 		savePNG("main-settings-stt-cloud-dark.png", tt)
 		assertNoReactiveBugs(t, tt)
 	}
 
-	// 5. Settings AI Polish + Top-Right Floating Toast (Light, Chinese)
+	// 7. Settings AI Polish OFF (Light, Chinese)
+	{
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.Theme = domain.ThemeLight
+		ctrl.snap.Settings.AutoPolish = false
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 760)
+		if err := tt.Click("AI 润色"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "settings ai polish off", func() bool {
+			return tt.HasText("当前为纯听写模式") && tt.HasText("高级输出与上下文选项")
+		})
+		tt.Advance(120 * time.Millisecond)
+		savePNG("main-settings-aipolish-off-light.png", tt)
+		assertNoReactiveBugs(t, tt)
+	}
+
+	// 8. Settings AI Polish ON + Top-Right Floating Toast (Light, Chinese)
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
 		ctrl.snap.Settings.Theme = domain.ThemeLight
 		ctrl.snap.Settings.AutoPolish = true
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 760)
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 780)
 		if err := tt.Click("AI 润色"); err != nil {
 			t.Fatal(err)
 		}
@@ -1609,6 +1692,30 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		})
 		tt.Advance(120 * time.Millisecond)
 		savePNG("main-settings-aipolish-toast-light.png", tt)
+		assertNoReactiveBugs(t, tt)
+	}
+
+	// 9. Settings AI Polish ON + Expanded Advanced Output & Context Options (Light, Chinese)
+	{
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.Theme = domain.ThemeLight
+		ctrl.snap.Settings.AutoPolish = true
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1280)
+		if err := tt.Click("AI 润色"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "settings ai polish ready for advanced expand", func() bool {
+			return tt.HasText("高级输出与上下文选项")
+		})
+		if err := tt.Click("Toggle Advanced Output Options"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "settings ai polish advanced expanded", func() bool {
+			return tt.HasText("自动插入文本") && tt.HasText("始终翻译输出")
+		})
+		tt.Advance(120 * time.Millisecond)
+		savePNG("main-settings-aipolish-advanced-light.png", tt)
 		assertNoReactiveBugs(t, tt)
 	}
 }
