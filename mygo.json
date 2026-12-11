@@ -7,6 +7,7 @@
   "icon": "icon/app.png",
   "macos": {
     "minimumSystemVersion": "13.0",
+    "entitlements": "entitlements.plist",
     "infoPlist": {
       "NSMicrophoneUsageDescription": "Mypeless records your voice when you dictate.",
       "NSSpeechRecognitionUsageDescription": "Mypeless uses Apple Speech to turn your recordings into text when you choose it."

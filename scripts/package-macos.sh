@@ -19,6 +19,10 @@ plist="$app/Contents/Info.plist"
 executable="$app/Contents/MacOS/$(plutil -extract CFBundleExecutable raw "$plist")"
 
 codesign --verify --deep --strict --verbose=2 "$app"
+if ! codesign -d --entitlements - --xml "$app" 2>/dev/null | grep -q "com.apple.security.device.audio-input"; then
+    printf 'Missing com.apple.security.device.audio-input entitlement on %s\n' "$app" >&2
+    exit 1
+fi
 hdiutil verify "$dmg"
 
 for key in CFBundleShortVersionString CFBundleVersion; do
