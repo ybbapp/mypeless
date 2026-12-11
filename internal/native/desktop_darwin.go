@@ -1,0 +1,421 @@
+package native
+
+import (
+	"errors"
+	"fmt"
+	"runtime"
+	"strconv"
+	"sync"
+	"unsafe"
+
+	"github.com/ebitengine/purego"
+	"github.com/ebitengine/purego/objc"
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+type macAPI struct {
+	release      func(uintptr)
+	equal        func(uintptr, uintptr) bool
+	typeID       func(uintptr) uintptr
+	stringTypeID func() uintptr
+
+	axTrusted        func() bool
+	axRequest        func(uintptr) bool
+	axPromptKey      objc.ID
+	axCreateApp      func(int32) uintptr
+	axTimeout        func(uintptr, float32) int32
+	axCopy           func(uintptr, objc.ID, *uintptr) int32
+	axSet            func(uintptr, objc.ID, uintptr) int32
+	axValueTypeID    func() uintptr
+	axValueDecode    func(uintptr, uint32, *axRange) bool
+	axValueCreate    func(uint32, *axRange) uintptr
+	preflightListen  func() bool
+	requestListen    func() bool
+	createKey        func(uintptr, uint16, bool) uintptr
+	setFlags         func(uintptr, uint64)
+	setUnicode       func(uintptr, uintptr, *uint16)
+	postToPID        func(int32, uintptr)
+	postEvent        func(uint32, uintptr)
+	foundationLoaded bool
+	speechLoaded     bool
+}
+
+func loadFramework(name string) (uintptr, error) {
+	return purego.Dlopen("/System/Library/Frameworks/"+name+".framework/"+name, purego.RTLD_LAZY|purego.RTLD_LOCAL)
+}
+
+var loadMacAPI = sync.OnceValues(func() (*macAPI, error) {
+	if _, err := loadFramework("AppKit"); err != nil {
+		return nil, err
+	}
+	cf, err := loadFramework("CoreFoundation")
+	if err != nil {
+		return nil, err
+	}
+	ax, err := loadFramework("ApplicationServices")
+	if err != nil {
+		return nil, err
+	}
+	cg, err := loadFramework("CoreGraphics")
+	if err != nil {
+		return nil, err
+	}
+	promptKey, err := purego.Dlsym(ax, "kAXTrustedCheckOptionPrompt")
+	if err != nil {
+		return nil, err
+	}
+	a := &macAPI{axPromptKey: **(**objc.ID)(unsafe.Pointer(&promptKey))}
+	_, avErr := loadFramework("AVFoundation")
+	_, speechErr := loadFramework("Speech")
+	a.foundationLoaded = avErr == nil
+	a.speechLoaded = speechErr == nil
+
+	purego.RegisterLibFunc(&a.release, cf, "CFRelease")
+	purego.RegisterLibFunc(&a.equal, cf, "CFEqual")
+	purego.RegisterLibFunc(&a.typeID, cf, "CFGetTypeID")
+	purego.RegisterLibFunc(&a.stringTypeID, cf, "CFStringGetTypeID")
+	purego.RegisterLibFunc(&a.axTrusted, ax, "AXIsProcessTrusted")
+	purego.RegisterLibFunc(&a.axRequest, ax, "AXIsProcessTrustedWithOptions")
+	purego.RegisterLibFunc(&a.axCreateApp, ax, "AXUIElementCreateApplication")
+	purego.RegisterLibFunc(&a.axTimeout, ax, "AXUIElementSetMessagingTimeout")
+	purego.RegisterLibFunc(&a.axCopy, ax, "AXUIElementCopyAttributeValue")
+	purego.RegisterLibFunc(&a.axSet, ax, "AXUIElementSetAttributeValue")
+	purego.RegisterLibFunc(&a.axValueTypeID, ax, "AXValueGetTypeID")
+	purego.RegisterLibFunc(&a.axValueDecode, ax, "AXValueGetValue")
+	purego.RegisterLibFunc(&a.axValueCreate, ax, "AXValueCreate")
+	purego.RegisterLibFunc(&a.preflightListen, cg, "CGPreflightListenEventAccess")
+	purego.RegisterLibFunc(&a.requestListen, cg, "CGRequestListenEventAccess")
+	purego.RegisterLibFunc(&a.createKey, cg, "CGEventCreateKeyboardEvent")
+	purego.RegisterLibFunc(&a.setFlags, cg, "CGEventSetFlags")
+	purego.RegisterLibFunc(&a.setUnicode, cg, "CGEventKeyboardSetUnicodeString")
+	purego.RegisterLibFunc(&a.postToPID, cg, "CGEventPostToPid")
+	purego.RegisterLibFunc(&a.postEvent, cg, "CGEventPost")
+	return a, nil
+})
+
+type macDesktop struct {
+	api   *macAPI
+	focus *focusState
+	board sync.Mutex
+}
+
+func newDesktop() (desktop, error) {
+	a, err := loadMacAPI()
+	if err != nil {
+		return nil, err
+	}
+	d := &macDesktop{api: a, focus: &focusState{}}
+	runtime.AddCleanup(d, func(s *focusState) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		a.releaseFocus(s.saved)
+	}, d.focus)
+	return d, nil
+}
+
+func send[T any](object objc.ID, selector string, args ...any) T {
+	return objc.Send[T](object, objc.RegisterName(selector), args...)
+}
+
+func class(name string) objc.ID { return objc.ID(objc.GetClass(name)) }
+
+func autoreleasePool() func() {
+	runtime.LockOSThread()
+	pool := send[objc.ID](class("NSAutoreleasePool"), "new")
+	return func() {
+		send[objc.ID](pool, "drain")
+		runtime.UnlockOSThread()
+	}
+}
+
+func nsString(s string) objc.ID {
+	const nsUTF8 = 4
+	str := send[objc.ID](class("NSString"), "alloc")
+	str = send[objc.ID](str, "initWithBytes:length:encoding:", unsafe.StringData(s), len(s), nsUTF8)
+	runtime.KeepAlive(s)
+	return send[objc.ID](str, "autorelease")
+}
+
+func goString(str objc.ID) string {
+	const nsUTF8 = 4
+	data := send[objc.ID](str, "dataUsingEncoding:", nsUTF8)
+	size := send[int](data, "length")
+	if size == 0 {
+		return ""
+	}
+	return string(unsafe.Slice(send[*byte](data, "bytes"), size))
+}
+
+func workspace() objc.ID {
+	return send[objc.ID](class("NSWorkspace"), "sharedWorkspace")
+}
+
+const (
+	axRangeType       = 4
+	axSelectedRange   = "AXSelectedTextRange"
+	axSelectedText    = "AXSelectedText"
+	axNoValue         = -25212
+	axUnsupportedAttr = -25205
+	axNotImplemented  = -25208
+)
+
+type axRange struct{ location, length int }
+
+type appFocus struct {
+	pid        int
+	window     uintptr
+	element    uintptr
+	selection  axRange
+	knownRange bool
+	token      string
+}
+
+type focusState struct {
+	mu       sync.Mutex
+	saved    appFocus
+	sequence uint64
+}
+
+func (a *macAPI) releaseFocus(f appFocus) {
+	if f.window != 0 {
+		a.release(f.window)
+	}
+	if f.element != 0 {
+		a.release(f.element)
+	}
+}
+
+func (a *macAPI) copyAX(element uintptr, attribute string) (uintptr, int32) {
+	if element == 0 {
+		return 0, axNoValue
+	}
+	var value uintptr
+	status := a.axCopy(element, nsString(attribute), &value)
+	return value, status
+}
+
+func (a *macAPI) axString(element uintptr, attribute string) (string, error) {
+	ref, status := a.copyAX(element, attribute)
+	if status == axNoValue || status == axUnsupportedAttr || status == axNotImplemented {
+		return "", nil
+	}
+	if status != 0 {
+		return "", fmt.Errorf("accessibility %s: AXError %d", attribute, status)
+	}
+	if ref == 0 {
+		return "", nil
+	}
+	defer a.release(ref)
+	if a.typeID(ref) != a.stringTypeID() {
+		return "", nil
+	}
+	return goString(objc.ID(ref)), nil
+}
+
+func (a *macAPI) selectionRange(element uintptr) (axRange, bool) {
+	var r axRange
+	if ref, status := a.copyAX(element, axSelectedRange); status == 0 && ref != 0 {
+		defer a.release(ref)
+		if a.typeID(ref) == a.axValueTypeID() && a.axValueDecode(ref, axRangeType, &r) &&
+			r.location >= 0 && r.length >= 0 && r.location+r.length >= r.location {
+			return r, true
+		}
+	}
+	return axRange{}, false
+}
+
+func (d *macDesktop) frontFocus(describe bool) (domain.ActiveAppContext, appFocus, error) {
+	app := send[objc.ID](workspace(), "frontmostApplication")
+	pid := send[int32](app, "processIdentifier")
+	if app == 0 || pid <= 0 {
+		return domain.ActiveAppContext{}, appFocus{}, domain.ErrNotFound
+	}
+	actual := domain.ActiveAppContext{
+		ProcessID: int(pid),
+		BundleID:  goString(send[objc.ID](app, "bundleIdentifier")),
+		AppName:   goString(send[objc.ID](app, "localizedName")),
+	}
+	f := appFocus{pid: int(pid)}
+	a := d.api
+	if a.axTrusted() {
+		if ref := a.axCreateApp(pid); ref != 0 {
+			defer a.release(ref)
+			a.axTimeout(ref, 0.3)
+			f.element, _ = a.copyAX(ref, "AXFocusedUIElement")
+			f.window, _ = a.copyAX(ref, "AXFocusedWindow")
+			for _, element := range [...]uintptr{f.element, f.window} {
+				if element != 0 {
+					a.axTimeout(element, 0.3)
+				}
+			}
+			if describe {
+				actual.WindowTitle, _ = a.axString(f.window, "AXTitle")
+				f.selection, f.knownRange = a.selectionRange(f.element)
+			}
+		}
+	}
+	return actual, f, nil
+}
+
+func (a *macAPI) sameFocus(left, right appFocus) bool {
+	if left.pid != right.pid || left.element == 0 || right.element == 0 || !a.equal(left.element, right.element) {
+		return false
+	}
+	if left.window == 0 || right.window == 0 {
+		return left.window == right.window
+	}
+	return a.equal(left.window, right.window)
+}
+
+func (d *macDesktop) activeApp(capture bool) (domain.ActiveAppContext, error) {
+	defer autoreleasePool()()
+	defer runtime.KeepAlive(d)
+	actual, f, err := d.frontFocus(capture)
+	if err != nil {
+		return actual, err
+	}
+
+	s := d.focus
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	same := d.api.sameFocus(f, s.saved)
+	if !capture {
+		defer d.api.releaseFocus(f)
+		if same {
+			actual.TargetToken = s.saved.token
+		}
+		return actual, nil
+	}
+
+	if f.element != 0 {
+		if same && f.knownRange == s.saved.knownRange && f.selection == s.saved.selection {
+			f.token = s.saved.token
+		} else {
+			s.sequence++
+			f.token = strconv.FormatUint(s.sequence, 10)
+		}
+		actual.TargetToken = f.token
+	}
+	d.api.releaseFocus(s.saved)
+	s.saved = f
+	return actual, nil
+}
+
+func (d *macDesktop) checkedFocus(target domain.ActiveAppContext) (appFocus, appFocus, error) {
+	actual, f, err := d.frontFocus(false)
+	if err != nil {
+		if hasTarget(target) {
+			err = errors.Join(domain.ErrTargetChanged, err)
+		}
+		return f, appFocus{}, err
+	}
+	s := d.focus
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var captured appFocus
+	if d.api.sameFocus(f, s.saved) {
+		actual.TargetToken = s.saved.token
+		captured = s.saved
+	}
+	return f, captured, validateTarget(target, actual)
+}
+
+func (d *macDesktop) selectedText(target domain.ActiveAppContext) (string, error) {
+	defer autoreleasePool()()
+	defer runtime.KeepAlive(d)
+	f, _, err := d.checkedFocus(target)
+	defer d.api.releaseFocus(f)
+	if err != nil {
+		return "", err
+	}
+	return d.api.axString(f.element, axSelectedText)
+}
+
+func (d *macDesktop) prepare(req domain.InjectionRequest) error {
+	defer autoreleasePool()()
+	defer runtime.KeepAlive(d)
+	a := d.api
+	f, captured, err := d.checkedFocus(req.Target)
+	defer a.releaseFocus(f)
+	if err != nil {
+		return err
+	}
+	r, known := a.selectionRange(f.element)
+	if req.Mode == domain.InjectReplaceSelection {
+		if req.Target.TargetToken != "" && captured.knownRange && (!known || r != captured.selection) {
+			return domain.ErrTargetChanged
+		}
+		if req.Target.SelectedText != "" {
+			selected, err := a.axString(f.element, axSelectedText)
+			if err != nil || selected != req.Target.SelectedText {
+				return domain.ErrTargetChanged
+			}
+		}
+		return nil
+	}
+	if known && r.length == 0 {
+		return nil
+	}
+	if known {
+		caret := axRange{location: r.location + r.length}
+		if value := a.axValueCreate(axRangeType, &caret); value != 0 {
+			defer a.release(value)
+			if a.axSet(f.element, nsString(axSelectedRange), value) == 0 {
+				return nil
+			}
+		}
+	} else {
+		text, err := a.axString(f.element, axSelectedText)
+		if err != nil {
+			return err
+		}
+		if text == "" {
+			return nil
+		}
+	}
+	// Apps that expose the selection but don't let AX set the caret can
+	// collapse the selection with the unmodified Right Arrow.
+	return d.postKey(f.pid, 124, 0, nil)
+}
+
+func (d *macDesktop) typeText(pid int, units []uint16) error {
+	return d.postKey(pid, 0, 0, units)
+}
+
+func (d *macDesktop) paste(pid int) error {
+	const keyV = 9
+	const command = 1 << 20
+	return d.postKey(pid, keyV, command, nil)
+}
+
+func (d *macDesktop) postKey(pid int, key uint16, flags uint64, units []uint16) error {
+	a := d.api
+	if !a.axTrusted() {
+		return domain.ErrPermissionRequired
+	}
+	down := a.createKey(0, key, true)
+	if down == 0 {
+		return errors.New("could not create a keyboard down event")
+	}
+	defer a.release(down)
+	up := a.createKey(0, key, false)
+	if up == 0 {
+		return errors.New("could not create a keyboard up event")
+	}
+	defer a.release(up)
+	a.setFlags(down, flags)
+	a.setFlags(up, flags)
+	if len(units) != 0 {
+		a.setUnicode(down, uintptr(len(units)), &units[0])
+		a.setUnicode(up, uintptr(len(units)), &units[0])
+	}
+	if pid > 0 {
+		a.postToPID(int32(pid), down)
+		a.postToPID(int32(pid), up)
+	} else {
+		const sessionEventTap = 1
+		a.postEvent(sessionEventTap, down)
+		a.postEvent(sessionEventTap, up)
+	}
+	return nil
+}
