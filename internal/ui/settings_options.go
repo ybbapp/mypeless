@@ -319,6 +319,17 @@ func llmProviderPresets(uiLang domain.Language) []llmPreset {
 	}
 }
 
+func detectLLMPresetID(baseURL string, uiLang domain.Language) string {
+	presets := llmProviderPresets(uiLang)
+	norm := strings.TrimRight(strings.ToLower(strings.TrimSpace(baseURL)), "/")
+	for _, p := range presets {
+		if p.BaseURL != "" && strings.TrimRight(strings.ToLower(p.BaseURL), "/") == norm {
+			return p.ID
+		}
+	}
+	return "custom"
+}
+
 func detectLLMPresetLabel(baseURL string, uiLang domain.Language) string {
 	presets := llmProviderPresets(uiLang)
 	norm := strings.TrimRight(strings.ToLower(strings.TrimSpace(baseURL)), "/")
@@ -330,22 +341,34 @@ func detectLLMPresetLabel(baseURL string, uiLang domain.Language) string {
 	return presets[0].Label
 }
 
+func isDefaultLLMModel(model string, uiLang domain.Language) bool {
+	if strings.TrimSpace(model) == "" {
+		return true
+	}
+	for _, p := range llmProviderPresets(uiLang) {
+		if p.Model != "" && strings.EqualFold(p.Model, strings.TrimSpace(model)) {
+			return true
+		}
+	}
+	return false
+}
+
 func historyRetentionDaysOptions(uiLang domain.Language) []selectOption {
 	return []selectOption{
-		{Label: trBi(uiLang, "Forever", "永久保留"), Value: "0"},
-		{Label: trBi(uiLang, "7 days", "7 天"), Value: "7"},
-		{Label: trBi(uiLang, "30 days", "30 天"), Value: "30"},
-		{Label: trBi(uiLang, "90 days", "90 天"), Value: "90"},
-		{Label: trBi(uiLang, "1 year", "1 年"), Value: "365"},
+		{Label: trBi(uiLang, "Keep forever", "永久保留"), Value: "0"},
+		{Label: trBi(uiLang, "7 days", "保留 7 天"), Value: "7"},
+		{Label: trBi(uiLang, "30 days", "保留 30 天"), Value: "30"},
+		{Label: trBi(uiLang, "90 days", "保留 90 天"), Value: "90"},
+		{Label: trBi(uiLang, "1 year", "保留 1 年"), Value: "365"},
 	}
 }
 
 func historyMaxEntriesOptions(uiLang domain.Language) []selectOption {
 	return []selectOption{
-		{Label: trBi(uiLang, "Unlimited", "不限制"), Value: "0"},
-		{Label: trBi(uiLang, "200 entries", "200 条"), Value: "200"},
-		{Label: trBi(uiLang, "1,000 entries", "1,000 条"), Value: "1000"},
-		{Label: trBi(uiLang, "5,000 entries", "5,000 条"), Value: "5000"},
+		{Label: trBi(uiLang, "Unlimited", "不限制条数"), Value: "0"},
+		{Label: trBi(uiLang, "Up to 200 entries", "最多 200 条"), Value: "200"},
+		{Label: trBi(uiLang, "Up to 1,000 entries", "最多 1,000 条"), Value: "1000"},
+		{Label: trBi(uiLang, "Up to 5,000 entries", "最多 5,000 条"), Value: "5000"},
 	}
 }
 

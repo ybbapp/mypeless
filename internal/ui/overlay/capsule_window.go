@@ -14,9 +14,9 @@ import (
 
 const (
 	capsuleWindowWidth        = 520
-	capsuleCompactHeight      = 82
-	capsuleWindowHeight       = 168
-	capsuleScreenBottomMargin = 18
+	capsuleCompactHeight      = 84
+	capsuleWindowHeight       = 172
+	capsuleScreenBottomMargin = 10
 )
 
 // capsuleHasSubtitleArea reports whether the capsule needs vertical space for
