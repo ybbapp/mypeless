@@ -1,0 +1,13 @@
+:root { color-scheme: light dark; font: 16px/1.55 system-ui, sans-serif; }
+body { margin: 0; }
+main { max-width: 32rem; margin: 0 auto; padding: 1.5rem; }
+h1 { font-size: 1.65rem; margin: .5rem 0; }
+label, small { display: block; }
+button, input, select { font: inherit; padding: .45rem; }
+input, select { box-sizing: border-box; max-width: 100%; }
+input#code { flex: 1; min-width: 0; }
+select { width: 100%; }
+.actions { display: flex; gap: .5rem; margin-top: 1rem; }
+.check { margin-top: .8rem; }
+.badge { display: inline-block; border: 1px solid currentColor; padding: .2rem .65rem; border-radius: 1rem; }
+[hidden] { display: none !important; }

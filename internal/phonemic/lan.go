@@ -1,0 +1,165 @@
+package phonemic
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/netip"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/pion/ice/v4"
+	"github.com/pion/mdns/v2"
+	"github.com/pion/sdp/v3"
+	"github.com/pion/webrtc/v4"
+	"golang.org/x/net/ipv4"
+	"golang.org/x/net/ipv6"
+)
+
+var mdnsName = regexp.MustCompile(`(?i)^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.local$`)
+
+func isMDNS(address string) bool { return mdnsName.MatchString(address) }
+
+func lanIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLoopback()
+}
+
+func lanAddress(address string) bool {
+	ip, err := netip.ParseAddr(address)
+	return err == nil && lanIP(ip)
+}
+
+func lanPeerConnection() (*webrtc.PeerConnection, error) {
+	var settings webrtc.SettingEngine
+	filter := func(ip net.IP) bool {
+		address, ok := netip.AddrFromSlice(ip)
+		return ok && lanIP(address)
+	}
+	settings.SetIPFilter(filter)
+	settings.SetRemoteIPFilter(filter)
+	settings.SetIncludeLoopbackCandidate(true)
+	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6})
+	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
+	return webrtc.NewAPI(webrtc.WithSettingEngine(settings)).NewPeerConnection(webrtc.Configuration{})
+}
+
+func candidateAddress(raw string) (string, bool) {
+	candidate, err := ice.UnmarshalCandidate(raw)
+	if err != nil || !candidate.NetworkType().IsUDP() || candidate.Component() != 1 ||
+		candidate.Port() < 1 || candidate.Port() > 65535 {
+		return "", false
+	}
+	address := candidate.Address()
+	switch candidate.Type() {
+	case ice.CandidateTypeHost:
+		return address, lanAddress(address) || isMDNS(address)
+	case ice.CandidateTypePeerReflexive:
+		return address, lanAddress(address)
+	default:
+		return "", false
+	}
+}
+
+func filterOffer(raw string) (string, []webrtc.ICECandidateInit, error) {
+	var offer sdp.SessionDescription
+	if err := offer.UnmarshalString(raw); err != nil {
+		return "", nil, err
+	}
+	if len(offer.MediaDescriptions) != 1 || offer.MediaDescriptions[0].MediaName.Media != "application" {
+		return "", nil, errors.New("expected only a phone microphone data channel")
+	}
+	var candidates []webrtc.ICECandidateInit
+	strip := func(attributes []sdp.Attribute) []sdp.Attribute {
+		filtered := attributes[:0]
+		for _, attribute := range attributes {
+			switch attribute.Key {
+			case "candidate":
+				if _, ok := candidateAddress(attribute.Value); ok && len(candidates) < 256 {
+					candidates = append(candidates, webrtc.ICECandidateInit{Candidate: "candidate:" + attribute.Value})
+				}
+			case "end-of-candidates", "remote-candidates":
+			default:
+				filtered = append(filtered, attribute)
+			}
+		}
+		return filtered
+	}
+	offer.Attributes = strip(offer.Attributes)
+	media := offer.MediaDescriptions[0]
+	media.Attributes = strip(media.Attributes)
+	clean, err := offer.Marshal()
+	return string(clean), candidates, err
+}
+
+func selectedLAN(candidate *webrtc.ICECandidate) bool {
+	return candidate != nil && candidate.Protocol == webrtc.ICEProtocolUDP && lanAddress(candidate.Address) &&
+		(candidate.Typ == webrtc.ICECandidateTypeHost || candidate.Typ == webrtc.ICECandidateTypePrflx)
+}
+
+func selectedPeerIP(pc *webrtc.PeerConnection) string {
+	pair, err := pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
+	if err != nil || pair == nil || !selectedLAN(pair.Local) || !selectedLAN(pair.Remote) {
+		return ""
+	}
+	return pair.Remote.Address
+}
+
+func openMDNS() *mdns.Conn {
+	var packet4 *ipv4.PacketConn
+	var packet6 *ipv6.PacketConn
+	if socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(224, 0, 0, 251), Port: 5353}); err == nil {
+		packet4 = ipv4.NewPacketConn(socket)
+	}
+	if socket, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.ParseIP("ff02::fb"), Port: 5353}); err == nil {
+		packet6 = ipv6.NewPacketConn(socket)
+	}
+	if packet4 == nil && packet6 == nil {
+		return nil
+	}
+	resolver, err := mdns.NewServer(packet4, packet6)
+	if err != nil {
+		if packet4 != nil {
+			_ = packet4.Close()
+		}
+		if packet6 != nil {
+			_ = packet6.Close()
+		}
+		return nil
+	}
+	return resolver
+}
+
+func (p *peer) resolveCandidate(candidate webrtc.ICECandidateInit, name string) {
+	select {
+	case p.resolving <- struct{}{}:
+	default:
+		return
+	}
+	go func() {
+		defer func() { <-p.resolving }()
+		p.resolveOnce.Do(func() {
+			if resolver := openMDNS(); resolver != nil {
+				p.resolver = resolver
+				context.AfterFunc(p.ctx, func() { _ = resolver.Close() })
+			}
+		})
+		if p.resolver == nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(p.ctx, 3*time.Second)
+		defer cancel()
+		_, ip, err := p.resolver.QueryAddr(ctx, strings.ToLower(name))
+		if err != nil || !lanIP(ip) || ctx.Err() != nil {
+			return
+		}
+		fields := strings.Fields(candidate.Candidate)
+		if len(fields) < 8 || fields[4] != name {
+			return
+		}
+		fields[4] = ip.Unmap().String()
+		candidate.Candidate = strings.Join(fields, " ")
+		_ = p.pc.AddICECandidate(candidate)
+	}()
+}

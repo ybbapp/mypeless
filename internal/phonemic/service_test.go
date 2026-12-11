@@ -1,0 +1,615 @@
+package phonemic
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+	"github.com/pion/webrtc/v4"
+
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+const testCode = "0123456789abcdef0123456789abcdef"
+
+func TestPairingCredentials(t *testing.T) {
+	invite, signal, err := pairingURLs(defaultURL, testCode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, fragment := parseInvite(t, invite)
+	ws, err := url.Parse(signal)
+	if err != nil || link.Scheme != "https" || link.Host != "mypeless.ybbapp.com" || link.Path != "/m" ||
+		link.RawQuery != "" || fragment.Get("id") != testCode || ws.Scheme != "wss" || ws.Host != link.Host ||
+		ws.Path != "/api/room/"+roomFor(testCode)+"/ws" || ws.RawQuery != "role=receiver" || strings.Contains(signal, testCode) {
+		t.Fatal("pairing code escaped the fragment or signaling protocol changed")
+	}
+	for _, code := range []string{"", "a1b2c3d4", strings.ToUpper(testCode), strings.Repeat("x", 32)} {
+		if _, _, err := pairingURLs(defaultURL, code); err == nil {
+			t.Fatal("accepted invalid pairing code")
+		}
+	}
+}
+
+func TestPairingBaseURLOverrides(t *testing.T) {
+	t.Setenv("MYPELESS_STREAM_URL", "http://localhost:1234/test")
+	svc := NewService()
+	t.Cleanup(svc.Close)
+	if svc.base != "http://localhost:1234/test" {
+		t.Fatal("environment override was ignored")
+	}
+	override := NewService(WithBaseURL("http://localhost:2345/prefix/"))
+	t.Cleanup(override.Close)
+	invite, signal, err := pairingURLs(override.base, testCode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, fragment := parseInvite(t, invite)
+	ws, err := url.Parse(signal)
+	if err != nil || link.Host != "localhost:2345" || link.Path != "/prefix/m" ||
+		ws.Scheme != "ws" || ws.Path != "/prefix/api/room/"+roomFor(fragment.Get("id"))+"/ws" {
+		t.Fatal("explicit base URL did not override the environment")
+	}
+}
+
+func parseInvite(t *testing.T, invite string) (*url.URL, url.Values) {
+	t.Helper()
+	link, err := url.Parse(invite)
+	if err != nil {
+		t.Fatal("invalid invite")
+	}
+	fragment, err := url.ParseQuery(link.Fragment)
+	if err != nil {
+		t.Fatal("invalid invite fragment")
+	}
+	return link, fragment
+}
+
+func receive[T any](t *testing.T, ctx context.Context, ch <-chan T) T {
+	t.Helper()
+	select {
+	case v, ok := <-ch:
+		if !ok {
+			t.Fatal("channel closed early")
+		}
+		return v
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+		var zero T
+		return zero
+	}
+}
+
+func waitState(t *testing.T, ctx context.Context, s *Service, check func(domain.PhoneMicState) bool) domain.PhoneMicState {
+	t.Helper()
+	events := s.Watch(ctx)
+	for {
+		state := s.Snapshot()
+		if check(state) {
+			return state
+		}
+		select {
+		case <-events:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting on phone state (waiting=%v connected=%v route=%q packets=%d error=%q)",
+				state.Waiting, state.Connected, state.Route, state.Packets, state.ErrorKey)
+		}
+	}
+}
+
+type testSignalSocket struct {
+	conn   *websocket.Conn
+	resume bool
+}
+
+type loopback struct {
+	ctx     context.Context
+	svc     *Service
+	ws      *websocket.Conn
+	sockets <-chan testSignalSocket
+}
+
+func newLoopback(t *testing.T) *loopback {
+	t.Helper()
+	return newLoopbackWithKeepalive(t, 25*time.Second)
+}
+
+func newLoopbackWithKeepalive(t *testing.T, interval time.Duration) *loopback {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	t.Cleanup(cancel)
+	sockets := make(chan testSignalSocket, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		protocol, code, _ := strings.Cut(r.Header.Get("Sec-WebSocket-Protocol"), ",")
+		code = strings.TrimSpace(code)
+		if protocol != signalProtocol || len(code) != 32 || strings.Contains(r.URL.String(), code) || r.URL.Path != "/api/room/"+roomFor(code)+"/ws" ||
+			r.URL.Query().Get("role") != "receiver" || r.Header.Get("Origin") != "" {
+			http.Error(w, "invalid native receiver request", http.StatusBadRequest)
+			return
+		}
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{signalProtocol}})
+		if err == nil {
+			select {
+			case sockets <- testSignalSocket{conn: ws, resume: r.URL.Query().Get("resume") == "1"}:
+			case <-ctx.Done():
+				_ = ws.CloseNow()
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+	svc := NewService(WithBaseURL(server.URL))
+	svc.keepaliveInterval = interval
+	t.Cleanup(svc.Close)
+	if err := svc.Connect(""); err != nil {
+		t.Fatal(err)
+	}
+	ws := receive(t, ctx, sockets).conn
+	t.Cleanup(func() { _ = ws.CloseNow() })
+	waitState(t, ctx, svc, func(s domain.PhoneMicState) bool { return s.Waiting })
+	return &loopback{ctx: ctx, svc: svc, ws: ws, sockets: sockets}
+}
+
+type sender struct {
+	pc         *webrtc.PeerConnection
+	pcm        *webrtc.DataChannel
+	control    *webrtc.DataChannel
+	candidates chan webrtc.ICECandidateInit
+}
+
+func newSender(t *testing.T) *sender {
+	t.Helper()
+	pc, err := lanPeerConnection()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	ordered, retransmits := false, uint16(0)
+	pcm, err := pc.CreateDataChannel("pcm16", &webrtc.DataChannelInit{Ordered: &ordered, MaxRetransmits: &retransmits})
+	if err != nil {
+		t.Fatal(err)
+	}
+	control, err := pc.CreateDataChannel("control", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := &sender{pc: pc, pcm: pcm, control: control, candidates: make(chan webrtc.ICECandidateInit, 64)}
+	pc.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c != nil {
+			out.candidates <- c.ToJSON()
+		}
+	})
+	return out
+}
+
+func (l *loopback) send(t *testing.T, msg signalMessage) {
+	t.Helper()
+	if err := wsjson.Write(l.ctx, l.ws, msg); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (l *loopback) negotiate(t *testing.T, phone *sender) {
+	t.Helper()
+	offer, err := phone.pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gathered := webrtc.GatheringCompletePromise(phone.pc)
+	if err := phone.pc.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-gathered:
+	case <-l.ctx.Done():
+		t.Fatal("sender ICE gathering timed out")
+	}
+	for len(phone.candidates) > 0 {
+		candidate := <-phone.candidates
+		for line := range strings.SplitSeq(offer.SDP, "\n") {
+			if frag, ok := strings.CutPrefix(strings.TrimSuffix(line, "\r"), "a=ice-ufrag:"); ok {
+				candidate.UsernameFragment = &frag
+				break
+			}
+		}
+		// Trickle before the offer to cover buffering.
+		l.send(t, signalMessage{Type: "candidate", Candidate: &candidate})
+	}
+	l.send(t, signalMessage{Type: "offer", SDP: offer.SDP})
+	answered := false
+	for {
+		var msg signalMessage
+		if err := wsjson.Read(l.ctx, l.ws, &msg); err != nil {
+			t.Fatal(err)
+		}
+		if msg.Type == "answer" {
+			answered = true
+			if err := phone.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: msg.SDP}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if answered && msg.Type == "candidate" {
+			if err := phone.pc.AddICECandidate(*msg.Candidate); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+	}
+}
+
+func TestPhoneMicPairingPCMAndControl(t *testing.T) {
+	l := newLoopback(t)
+	phone := newSender(t)
+	control := phone.control
+	control.OnMessage(func(msg webrtc.DataChannelMessage) {
+		switch string(msg.Data) {
+		case `{"type":"mute","muted":true}`:
+			_ = control.SendText(`{"type":"mute-state","muted":true}`)
+		case `{"type":"mute","muted":false}`:
+			_ = control.SendText(`{"type":"mute-state","muted":false}`)
+		}
+	})
+	devices := l.svc.WatchDevices(l.ctx)
+	l.send(t, signalMessage{Type: "ready"})
+	l.negotiate(t, phone)
+	state := waitState(t, l.ctx, l.svc, func(s domain.PhoneMicState) bool { return s.Connected && s.Control })
+	if state.Route != "lan" || !lanAddress(state.PeerIP) {
+		t.Fatal("connected without a verified LAN route")
+	}
+	receive(t, l.ctx, devices)
+
+	local := &fakeLocal{devices: []domain.AudioDevice{{ID: "eqMac", Virtual: true, Default: true}}}
+	router := NewRouterRecorder(local, l.svc)
+	levels, err := NewRouterLevelMonitor(&fakeLocalMonitor{deviceLister: local}, l.svc).Start(l.ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := router.Start(l.ctx, domain.RecordingOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := router.Start(l.ctx, domain.RecordingOptions{}); !errors.Is(err, domain.ErrBusy) {
+		t.Fatalf("second Start error = %v", err)
+	}
+	if err := phone.pcm.Send([]byte{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	frame := make([]byte, 640)
+	expected := make([]float32, 320)
+	for i := range expected {
+		sample := int16(-32768 + 193*i)
+		binary.LittleEndian.PutUint16(frame[2*i:], uint16(sample))
+		expected[i] = float32(sample) / 32768
+	}
+	if err := phone.pcm.Send(frame); err != nil {
+		t.Fatal(err)
+	}
+	chunk := receive(t, l.ctx, router.Samples())
+	if chunk.Format != pcmFormat || chunk.Offset != 0 || !slices.Equal(chunk.Samples, expected) {
+		t.Fatal("incorrect PCM preview")
+	}
+	if rms := receive(t, l.ctx, router.LevelsChannel()); rms < 0.5 || rms > 0.6 {
+		t.Fatalf("incorrect recording RMS %g", rms)
+	}
+	if rms := receive(t, l.ctx, levels); rms < 0.5 || rms > 0.6 {
+		t.Fatalf("incorrect monitor RMS %g", rms)
+	}
+	// Short even-length frames follow the same path as the standard 640 bytes.
+	if err := phone.pcm.Send(frame[:4]); err != nil {
+		t.Fatal(err)
+	}
+	chunk = receive(t, l.ctx, router.Samples())
+	if chunk.Offset != 20*time.Millisecond || !slices.Equal(chunk.Samples, expected[:2]) {
+		t.Fatal("incorrect short frame")
+	}
+	buf, err := router.Stop(l.ctx)
+	if err != nil || buf.Format != pcmFormat || buf.Duration != 322*samplePeriod ||
+		!slices.Equal(buf.Samples, append(expected, expected[:2]...)) {
+		t.Fatalf("incorrect recording: %+v %d samples %v", buf.Format, len(buf.Samples), err)
+	}
+
+	if err := l.svc.SetMuted(true); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, l.ctx, l.svc, func(s domain.PhoneMicState) bool { return s.Muted && s.Level == 0 })
+	if err := l.svc.SetMuted(false); err != nil {
+		t.Fatal(err)
+	}
+	waitState(t, l.ctx, l.svc, func(s domain.PhoneMicState) bool { return !s.Muted })
+
+	if err := router.Start(l.ctx, domain.RecordingOptions{DeviceID: DeviceID, MaxDuration: 100 * time.Millisecond}); err != nil {
+		t.Fatal(err)
+	}
+	chunks := router.Samples()
+	if err := phone.pcm.Send(frame); err != nil {
+		t.Fatal(err)
+	}
+	receive(t, l.ctx, chunks)
+	select {
+	case _, open := <-chunks:
+		if open || router.IsRecording() {
+			t.Fatal("duration limit did not end recording")
+		}
+	case <-l.ctx.Done():
+		t.Fatal("recording exceeded duration limit")
+	}
+	if buf, err := router.Stop(l.ctx); err != nil || len(buf.Samples) != 320 {
+		t.Fatalf("timed recording = %d samples, %v", len(buf.Samples), err)
+	}
+
+	l.send(t, signalMessage{Type: "control", Action: "reset"})
+	waitState(t, l.ctx, l.svc, func(s domain.PhoneMicState) bool { return s.Waiting && !s.Connected })
+	receive(t, l.ctx, devices)
+	for range levels {
+	}
+	// The same WebSocket accepts a new peer after the sender returns.
+	phone = newSender(t)
+	l.send(t, signalMessage{Type: "ready"})
+	l.negotiate(t, phone)
+	waitState(t, l.ctx, l.svc, func(s domain.PhoneMicState) bool { return s.Connected })
+	l.send(t, signalMessage{Type: "control", Action: "reset"})
+	waitState(t, l.ctx, l.svc, func(s domain.PhoneMicState) bool { return s.Waiting && !s.Connected })
+}
+
+func (l *loopback) readSignalType(t *testing.T, typ string) signalMessage {
+	t.Helper()
+	for {
+		var msg signalMessage
+		if err := wsjson.Read(l.ctx, l.ws, &msg); err != nil {
+			t.Fatal(err)
+		}
+		if msg.Type == typ {
+			return msg
+		}
+	}
+}
+
+func TestSignalingReconnectKeepsRecording(t *testing.T) {
+	l := newLoopbackWithKeepalive(t, 100*time.Millisecond)
+	phone := newSender(t)
+	l.send(t, signalMessage{Type: "ready"})
+	l.negotiate(t, phone)
+	waitState(t, l.ctx, l.svc, func(s domain.PhoneMicState) bool { return s.Connected })
+	devices := l.svc.WatchDevices(l.ctx)
+
+	// Send live PCM throughout the signaling outage and reconnection.
+	const level = float32(.25)
+	frame := make([]byte, 640)
+	for i := 0; i < len(frame); i += 2 {
+		binary.LittleEndian.PutUint16(frame[i:], uint16(32768*level))
+	}
+	if err := l.svc.Start(l.ctx, domain.RecordingOptions{DeviceID: DeviceID}); err != nil {
+		t.Fatal(err)
+	}
+	pcmCtx, stopPCM := context.WithCancel(l.ctx)
+	pcmDone := make(chan error, 1)
+	t.Cleanup(stopPCM)
+	go func() {
+		ticker := time.NewTicker(20 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-pcmCtx.Done():
+				pcmDone <- nil
+				return
+			case <-ticker.C:
+				if err := phone.pcm.Send(frame); err != nil {
+					pcmDone <- err
+					return
+				}
+			}
+		}
+	}()
+	before := waitState(t, l.ctx, l.svc, func(s domain.PhoneMicState) bool { return s.Packets >= 3 })
+	l.readSignalType(t, "keepalive")
+	l.send(t, signalMessage{Type: "keepalive"})
+	l.send(t, signalMessage{Type: "left"})
+	l.send(t, signalMessage{Type: "ready"})
+	waitState(t, l.ctx, l.svc, func(s domain.PhoneMicState) bool { return s.Packets >= before.Packets+5 })
+	if err := l.ws.CloseNow(); err != nil {
+		t.Fatal(err)
+	}
+
+	during := waitState(t, l.ctx, l.svc, func(s domain.PhoneMicState) bool { return s.Packets >= before.Packets+10 })
+	if !during.Connected || !l.svc.IsRecording() || during.ErrorKey != "" {
+		t.Fatal("signaling loss interrupted the recording")
+	}
+	select {
+	case <-l.sockets:
+		t.Fatal("signaling retried before the initial backoff elapsed")
+	default:
+	}
+	resumed := receive(t, l.ctx, l.sockets)
+	l.ws = resumed.conn
+	t.Cleanup(func() { _ = resumed.conn.CloseNow() })
+	if !resumed.resume {
+		t.Fatal("reconnect omitted resume=1")
+	}
+	l.readSignalType(t, "keepalive")
+	l.send(t, signalMessage{Type: "keepalive"})
+	after := waitState(t, l.ctx, l.svc, func(s domain.PhoneMicState) bool { return s.Packets >= during.Packets+8 })
+	if !after.Connected || !l.svc.IsRecording() {
+		t.Fatal("reconnecting interrupted the recording")
+	}
+	select {
+	case <-devices:
+		t.Fatal("signaling or a transient left/ready changed device availability")
+	default:
+	}
+
+	stopPCM()
+	if err := receive(t, l.ctx, pcmDone); err != nil {
+		t.Fatal(err)
+	}
+	l.send(t, signalMessage{Type: "control", Action: "reset"})
+	waitState(t, l.ctx, l.svc, func(s domain.PhoneMicState) bool { return s.Waiting && !s.Connected })
+	receive(t, l.ctx, devices)
+	buf, err := l.svc.Stop(l.ctx)
+	if err != nil || buf.Format != pcmFormat || len(buf.Samples) < int(after.Packets)*320 {
+		t.Fatalf("incomplete recording: %d samples, %v", len(buf.Samples), err)
+	}
+	for _, sample := range buf.Samples {
+		if sample != level {
+			t.Fatalf("unexpected PCM sample %v", sample)
+		}
+	}
+
+	// Replacing and explicitly disconnecting a room both notify the old phone.
+	if err := l.svc.Connect(testCode); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.readSignalType(t, "control"); got.Action != "reset" {
+		t.Fatalf("room replacement sent %q", got.Action)
+	}
+	replacement := receive(t, l.ctx, l.sockets)
+	l.ws = replacement.conn
+	t.Cleanup(func() { _ = replacement.conn.CloseNow() })
+	if replacement.resume {
+		t.Fatal("new room was opened in resume mode")
+	}
+	waitState(t, l.ctx, l.svc, func(s domain.PhoneMicState) bool { return s.Waiting })
+	l.svc.Disconnect()
+	if got := l.readSignalType(t, "control"); got.Action != "reset" {
+		t.Fatalf("disconnect sent %q", got.Action)
+	}
+}
+
+func TestSignalingReplacedEndsRoom(t *testing.T) {
+	l := newLoopback(t)
+	l.svc.mu.Lock()
+	room := l.svc.room
+	l.svc.mu.Unlock()
+	if err := l.ws.Close(replacedStatus, "replaced"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-room.done:
+	case <-l.ctx.Done():
+		t.Fatal("replaced signaling room did not shut down")
+	}
+	state := l.svc.Snapshot()
+	if state.ErrorKey != "phoneMic.signalError" || state.Connected || state.Waiting || state.Opening {
+		t.Fatalf("unexpected state after signaling replacement: error=%q", state.ErrorKey)
+	}
+}
+
+type fakeLocalMonitor struct {
+	deviceLister
+	LevelMonitor
+}
+
+type fakeLocal struct {
+	domain.AudioRecorder
+	devices []domain.AudioDevice
+	started bool
+}
+
+func (f *fakeLocal) ListDevices(context.Context) ([]domain.AudioDevice, error) { return f.devices, nil }
+func (f *fakeLocal) Start(context.Context, domain.RecordingOptions) error {
+	f.started = true
+	return nil
+}
+func (f *fakeLocal) Stop(context.Context) (domain.AudioBuffer, error) {
+	return domain.AudioBuffer{}, nil
+}
+func (f *fakeLocal) IsRecording() bool { return f.started }
+
+func TestRouterRecorder(t *testing.T) {
+	for _, tc := range []struct {
+		name                           string
+		devices                        []domain.AudioDevice
+		id                             string
+		connected, phone, phoneDefault bool
+	}{
+		{"ExplicitPhone", []domain.AudioDevice{{ID: "builtin", Default: true}}, DeviceID, true, true, false},
+		{"VirtualOnly", []domain.AudioDevice{{ID: "eqMac", Default: true, Virtual: true}}, "", true, true, true},
+		{"NoLocalDevices", nil, "", true, true, true},
+		{"PhysicalDefault", []domain.AudioDevice{{ID: "builtin", Default: true}}, "", true, false, false},
+		{"ExplicitVirtual", []domain.AudioDevice{{ID: "eqMac", Virtual: true}}, "eqMac", true, false, true},
+		{"NoPhone", nil, "", false, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := NewService()
+			t.Cleanup(svc.Close)
+			svc.setConnectedLocked(tc.connected)
+			local := &fakeLocal{devices: tc.devices}
+			router := NewRouterRecorder(local, svc)
+			got, err := router.ListDevices(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.connected {
+				dev := got[len(got)-1]
+				if dev.ID != DeviceID || !dev.Remote || dev.Default != tc.phoneDefault || dev.Virtual {
+					t.Fatalf("phone device: %+v", dev)
+				}
+				if tc.phoneDefault {
+					for _, local := range got[:len(got)-1] {
+						if local.Default {
+							t.Fatalf("multiple defaults: %+v", got)
+						}
+					}
+				}
+			} else if !slices.Equal(tc.devices, got) {
+				t.Fatalf("unexpected devices: %+v", got)
+			}
+			if err := router.Start(t.Context(), domain.RecordingOptions{DeviceID: tc.id}); err != nil {
+				t.Fatal(err)
+			}
+			if svc.IsRecording() != tc.phone || local.started == tc.phone || !router.IsRecording() {
+				t.Fatalf("incorrect route: phone=%v local=%v", svc.IsRecording(), local.started)
+			}
+			if _, err := router.Stop(t.Context()); err != nil || router.IsRecording() {
+				t.Fatalf("Stop error = %v", err)
+			}
+		})
+	}
+}
+
+func TestLiveSignalingHandshake(t *testing.T) {
+	if os.Getenv("MYPELESS_LIVE_STREAM_TEST") != "1" {
+		t.Skip("set MYPELESS_LIVE_STREAM_TEST=1 to check the deployed signaling service")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
+	defer cancel()
+	svc := NewService(WithBaseURL(defaultURL))
+	defer svc.Close()
+	if err := svc.Connect(""); err != nil {
+		t.Fatal(err)
+	}
+	state := waitState(t, ctx, svc, func(s domain.PhoneMicState) bool { return s.Waiting || s.ErrorKey != "" })
+	if !state.Waiting {
+		t.Fatal("deployed service did not accept the receiver WebSocket")
+	}
+	link, fragment := parseInvite(t, state.Invite)
+	peerURL := url.URL{Scheme: "wss", Host: link.Host, Path: "/api/room/" + fragment.Get("r") + "/ws",
+		RawQuery: "role=sender"}
+	ws, _, err := websocket.Dial(ctx, peerURL.String(), &websocket.DialOptions{Subprotocols: []string{signalProtocol, fragment.Get("id")}})
+	if err != nil {
+		t.Fatal("deployed service did not accept the sender WebSocket")
+	}
+	defer ws.CloseNow()
+	readType := func(want string) {
+		t.Helper()
+		for {
+			var msg signalMessage
+			if err := wsjson.Read(ctx, ws, &msg); err != nil {
+				t.Fatalf("sender did not receive %q (%v)", want, err)
+			}
+			if msg.Type == want {
+				return
+			}
+		}
+	}
+	readType("ready")
+	svc.Disconnect()
+	readType("left")
+}
