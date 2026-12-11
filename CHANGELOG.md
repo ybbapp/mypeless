@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.3
+
+UX improvements for shortcut recording, Apple Speech language selection, and preset dropdowns. 优化快捷键按键录制、Apple 语音识别语言选择与参数下拉预设。
+
+- Replace manual key-name text inputs with native press-to-record `ShortcutRecorder` fields in Settings and Onboarding, plus one-click single-modifier presets (`Fn`, `Right ⌥`, `Right ⌘`) and conflict validation. 设置页与引导页升级为直接按键录制的快捷键组件，并提供 `Fn` / `右 ⌥` / `右 ⌘` 一键选择与冲突校验，无需手动输入键名。
+- Replace raw STT language, translation language, model, region, resource ID, and history retention text fields with curated dropdown selectors and smart provider defaults; automatically select a concrete Apple Speech locale (`zh-CN` / `en-US`) matching the UI language. 语音识别语言、翻译目标语言、模型、区域、资源 ID 与历史保留策略改为下拉选择与自动默认值；选择 Apple 语音识别时自动设置具体语言（`zh-CN` / `en-US`）并避免无效的自动检测选项。
+- Hide optional custom STT endpoint URLs behind an opt-in toggle and add quick LLM provider presets (OpenAI, DeepSeek, Groq, OpenRouter, Ollama, Custom). 可选的自定义 STT 接口地址默认折叠，并新增常用 LLM 预设提供商快捷填充。
+
 ## v0.1.2
 
 Fixes for OpenAI-compatible LLM gateways, Apple Speech block lifetime, connection test diagnostics, and runtime file logging. 修复 OpenAI 兼容网关连接测试、Apple Speech 回调生命周期与运行时日志。

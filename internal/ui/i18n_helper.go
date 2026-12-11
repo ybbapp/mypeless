@@ -275,8 +275,28 @@ func formatHotkeyBinding(b domain.HotkeyBinding) string {
 		}
 	}
 	if b.Key != "" {
-		k := strings.TrimPrefix(b.Key, "Key")
-		parts = append(parts, k)
+		switch b.Key {
+		case "AltLeft":
+			parts = append(parts, "Left ⌥")
+		case "AltRight":
+			parts = append(parts, "Right ⌥")
+		case "MetaLeft":
+			parts = append(parts, "Left ⌘")
+		case "MetaRight":
+			parts = append(parts, "Right ⌘")
+		case "ControlLeft":
+			parts = append(parts, "Left ⌃")
+		case "ControlRight":
+			parts = append(parts, "Right ⌃")
+		case "ShiftLeft":
+			parts = append(parts, "Left ⇧")
+		case "ShiftRight":
+			parts = append(parts, "Right ⇧")
+		default:
+			k := strings.TrimPrefix(b.Key, "Key")
+			k = strings.TrimPrefix(k, "Digit")
+			parts = append(parts, k)
+		}
 	}
 	return strings.Join(parts, " + ")
 }

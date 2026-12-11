@@ -1071,6 +1071,56 @@ func TestSettingsUpdateCredentialsAndModels(t *testing.T) {
 	assertNoReactiveBugs(t, tt)
 }
 
+func TestSettingsShortcutRecorderAndAppleSpeechLocale(t *testing.T) {
+	ctrl := newFakeController(true)
+	tr := &i18n.Translator{}
+	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 980, 680)
+
+	// Switch to Shortcuts tab and record a shortcut by pressing keys directly.
+	if err := tt.Click("Shortcuts"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "shortcuts tab visible", func() bool {
+		return tt.HasText("Start dictation")
+	})
+
+	if err := tt.Click("Start dictation Shortcut"); err != nil {
+		t.Fatal(err)
+	}
+	tt.KeyPress(mygoui.Super|mygoui.Shift, mygoui.KeyA)
+	tt.Advance(100 * time.Millisecond)
+	_ = os.MkdirAll("/tmp/mypeless-ui-main-screenshots", 0o755)
+	var b1 bytes.Buffer
+	_ = png.Encode(&b1, tt.Image())
+	_ = os.WriteFile("/tmp/mypeless-ui-main-screenshots/settings-shortcuts-light.png", b1.Bytes(), 0o644)
+
+	// Also verify switching to Speech Recognition sets a concrete Apple Speech locale automatically.
+	if err := tt.Click("Speech Recognition"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "apple speech concrete locale shown", func() bool {
+		return tt.HasText("English (United States) — en-US")
+	})
+	tt.Advance(100 * time.Millisecond)
+	var b2 bytes.Buffer
+	_ = png.Encode(&b2, tt.Image())
+	_ = os.WriteFile("/tmp/mypeless-ui-main-screenshots/settings-stt-light.png", b2.Bytes(), 0o644)
+
+	if err := tt.Click("Save Settings"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "recorded shortcut and apple locale saved", func() bool {
+		s := ctrl.Snapshot().Settings
+		if s.STT.Language != "en-US" || len(s.Hotkeys.Bindings) != 1 {
+			return false
+		}
+		b := s.Hotkeys.Bindings[0]
+		return b.Mode == domain.HotkeyPTT && b.Key == "KeyA" && len(b.Modifiers) == 2
+	})
+
+	assertNoReactiveBugs(t, tt)
+}
+
 func TestScenesAndAppStyles(t *testing.T) {
 	ctrl := newFakeController(true)
 	tr := &i18n.Translator{}

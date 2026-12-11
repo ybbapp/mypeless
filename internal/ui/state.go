@@ -520,6 +520,15 @@ func (s *appState) saveFailedMessage(err error) string {
 }
 
 func (s *appState) updateSettings(next domain.Settings, onSuccess func()) {
+	if next.STT.Provider == "" || next.STT.Provider == domain.STTAppleSpeech {
+		if strings.TrimSpace(next.STT.Language) == "" {
+			lang := next.Language
+			if lang == "" {
+				lang = s.lang.Peek()
+			}
+			next.STT.Language = defaultAppleSpeechLanguage(lang)
+		}
+	}
 	if s.ctrl == nil {
 		s.snap.Update(func(sn domain.AppSnapshot) domain.AppSnapshot {
 			sn.Settings = next

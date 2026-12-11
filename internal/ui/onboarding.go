@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"strings"
 
 	"github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
@@ -252,10 +253,7 @@ func renderOnboardingSTTAndHotkey(
 		for i, n := range providerNames {
 			if n == name {
 				s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
-					cfg.STT.Provider = providers[i]
-					if cfg.STT.Provider != domain.STTAppleSpeech && cfg.STT.CredentialKey == "" {
-						cfg.STT.CredentialKey = "stt." + string(cfg.STT.Provider)
-					}
+					applySTTProviderDefaults(&cfg.STT, providers[i], lang)
 					return cfg
 				})
 				s.settingsDirty.Set(true)
@@ -274,6 +272,19 @@ func renderOnboardingSTTAndHotkey(
 		return s.settingsDraft.Get().STT.Provider
 	}, func(prov domain.STTProvider) {
 		if prov == domain.STTAppleSpeech || prov == "" {
+			appleLangs := appleSpeechLanguageOptions(lang)
+			curLoc := normalizeAppleSpeechLocale(s.settingsDraft.Peek().STT.Language, lang)
+			appleLangSel := mygoui.NewSignal(labelForOption(appleLangs, curLoc))
+			watchChange(appleLangSel.Get, func(lbl string) {
+				if val, ok := valueForOption(appleLangs, lbl); ok {
+					s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
+						cfg.STT.Language = val
+						return cfg
+					})
+					s.settingsDirty.Set(true)
+				}
+			})
+
 			onDev := mygoui.NewSignal(s.settingsDraft.Peek().STT.RequireOnDevice)
 			watchChange(onDev.Get, func(v bool) {
 				s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
@@ -282,7 +293,11 @@ func renderOnboardingSTTAndHotkey(
 				})
 				s.settingsDirty.Set(true)
 			})
-			mygoui.Column().Style(subtleCardStyle).Children(func() {
+			mygoui.Column().Style(subtleCardStyle, style.Gap(10)).Children(func() {
+				mygoui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
+					mygoui.Text(t(s.tr, lang, "settings.sttLanguage")).Style(smallLabelStyle)
+					mygoui.Select(appleLangSel, optionLabels(appleLangs)).Label(t(s.tr, lang, "settings.sttLanguage"))
+				})
 				mygoui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
 					mygoui.Text(t(s.tr, lang, "settings.onDeviceOnly")).Style(style.FontSize(13), style.FontWeight(style.Medium))
 					mygoui.Switch(onDev, "").Label(t(s.tr, lang, "settings.onDeviceOnly"))
@@ -290,38 +305,27 @@ func renderOnboardingSTTAndHotkey(
 				mygoui.Text(t(s.tr, lang, "onboarding.stt.appleHint")).Style(mutedTextStyle)
 			})
 		} else {
-			baseURL := mygoui.NewSignal(s.settingsDraft.Peek().STT.BaseURL)
-			model := mygoui.NewSignal(s.settingsDraft.Peek().STT.Model)
-			mygoui.Watch(baseURL.Get, func(v, prev string) {
-				if v == prev {
-					return
-				}
-				s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
-					cfg.STT.BaseURL = v
-					return cfg
-				})
-				s.settingsDirty.Set(true)
-			})
-			mygoui.Watch(model.Get, func(v, prev string) {
-				if v == prev {
-					return
-				}
-				s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
-					cfg.STT.Model = v
-					return cfg
-				})
-				s.settingsDirty.Set(true)
-			})
-
 			mygoui.Column().Style(subtleCardStyle, style.Gap(10)).Children(func() {
-				mygoui.Row().Style(style.Align(style.Center), style.Gap(10)).Children(func() {
-					mygoui.Text(t(s.tr, lang, "settings.baseUrl")).Style(smallLabelStyle, style.Width(100))
-					mygoui.TextInput(baseURL).Placeholder("https://api.openai.com/v1").Label(t(s.tr, lang, "settings.baseUrl")).Style(style.Grow(1))
-				})
-				mygoui.Row().Style(style.Align(style.Center), style.Gap(10)).Children(func() {
-					mygoui.Text(t(s.tr, lang, "settings.model")).Style(smallLabelStyle, style.Width(100))
-					mygoui.TextInput(model).Placeholder("whisper-1").Label(t(s.tr, lang, "settings.model")).Style(style.Grow(1))
-				})
+				if modelOpts := sttModelOptions(prov); len(modelOpts) > 0 {
+					curModel := s.settingsDraft.Peek().STT.Model
+					if strings.TrimSpace(curModel) == "" {
+						curModel = sttDefaultModel(prov)
+					}
+					modelSel := mygoui.NewSignal(labelForOption(modelOpts, curModel))
+					watchChange(modelSel.Get, func(lbl string) {
+						if val, ok := valueForOption(modelOpts, lbl); ok {
+							s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
+								cfg.STT.Model = val
+								return cfg
+							})
+							s.settingsDirty.Set(true)
+						}
+					})
+					mygoui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10)).Children(func() {
+						mygoui.Text(t(s.tr, lang, "settings.model")).Style(smallLabelStyle)
+						mygoui.Select(modelSel, optionLabels(modelOpts)).Label(t(s.tr, lang, "settings.model"))
+					})
+				}
 				mygoui.Row().Style(style.Align(style.Center), style.Gap(10)).Children(func() {
 					mygoui.Text(t(s.tr, lang, "onboarding.stt.apiKeyLabel")).Style(smallLabelStyle, style.Width(100))
 					mygoui.TextInput(apiKeyInput).Password(true).Placeholder(t(s.tr, lang, "onboarding.stt.apiKeyPlaceholder")).Label(t(s.tr, lang, "onboarding.stt.apiKeyLabel")).Style(style.Grow(1))
@@ -384,9 +388,26 @@ func renderOnboardingSTTAndHotkey(
 
 	mygoui.Divider()
 
-	// Quick Hotkey mode toggle
+	// Quick Hotkey recorder & toggle
 	pttBinding, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
+	pttRecSig := mygoui.NewSignal(bindingToKeyShortcut(pttBinding))
 	toggleMode := mygoui.NewSignal(pttBinding.Toggle)
+
+	watchChange(pttRecSig.Get, func(ks mygoui.KeyShortcut) {
+		cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
+		if ks.IsZero() && bindingToKeyShortcut(cur).IsZero() {
+			return
+		}
+		next, ok := keyShortcutToBinding(ks, domain.HotkeyPTT, cur.Toggle)
+		if !ok {
+			return
+		}
+		s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
+			cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, next)
+			return cfg
+		})
+		s.settingsDirty.Set(true)
+	})
 	watchChange(toggleMode.Get, func(tog bool) {
 		s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
 			b, _ := findHotkeyBinding(cfg.Hotkeys, domain.HotkeyPTT)
@@ -403,7 +424,41 @@ func renderOnboardingSTTAndHotkey(
 	mygoui.Column().Style(style.Gap(8)).Children(func() {
 		mygoui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
 			mygoui.Text(t(s.tr, lang, "settings.dictationHotkey")).Style(style.FontSize(13), style.FontWeight(style.Medium))
-			statusBadge(formatHotkeyBinding(pttBinding), toneAccent)
+			reactiveStatusBadge(func() string {
+				b, _ := findHotkeyBinding(s.settingsDraft.Get().Hotkeys, domain.HotkeyPTT)
+				return formatHotkeyBinding(b)
+			}, func() badgeTone { return toneAccent })
+		})
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
+			mygoui.ShortcutRecorder(pttRecSig).
+				Label("Onboarding Dictation Shortcut").
+				Style(style.Width(210))
+			mygoui.Button("Fn").Style(style.Padding(5, 10)).OnClick(func() {
+				cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
+				s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
+					cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, domain.HotkeyBinding{
+						Mode:      domain.HotkeyPTT,
+						Modifiers: []domain.HotkeyModifier{domain.ModifierFn},
+						Toggle:    cur.Toggle,
+					})
+					return cfg
+				})
+				pttRecSig.Set(mygoui.KeyShortcut{})
+				s.settingsDirty.Set(true)
+			})
+			mygoui.Button(trBi(lang, "Right ⌥", "右 ⌥")).Style(style.Padding(5, 10)).OnClick(func() {
+				cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
+				s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
+					cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, domain.HotkeyBinding{
+						Mode:   domain.HotkeyPTT,
+						Key:    "AltRight",
+						Toggle: cur.Toggle,
+					})
+					return cfg
+				})
+				pttRecSig.Set(mygoui.KeyShortcut{})
+				s.settingsDirty.Set(true)
+			})
 		})
 		mygoui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
 			mygoui.Text(t(s.tr, lang, "settings.toggleOnOff")).Style(mutedTextStyle)
