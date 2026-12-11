@@ -2,6 +2,7 @@ package hotkey
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
@@ -97,6 +98,54 @@ var keyCodes = map[string]uint16{
 	"ArrowRight": 124, "ArrowDown": 125, "ArrowUp": 126,
 }
 
+var (
+	keyNamesLower = func() map[string]string {
+		m := make(map[string]string, len(keyCodes)+len(modifierKeys)+8)
+		for k := range keyCodes {
+			m[strings.ToLower(k)] = k
+		}
+		for k := range modifierKeys {
+			m[strings.ToLower(k)] = k
+		}
+		m["spacebar"] = "Space"
+		m["return"] = "Enter"
+		m["del"] = "Delete"
+		m["up"] = "ArrowUp"
+		m["down"] = "ArrowDown"
+		m["left"] = "ArrowLeft"
+		m["right"] = "ArrowRight"
+		return m
+	}()
+)
+
+func normalizeKeyName(raw string) string {
+	key := strings.TrimSpace(raw)
+	if key == "" {
+		return ""
+	}
+	if _, ok := keyCodes[key]; ok {
+		return key
+	}
+	if _, ok := modifierKeys[key]; ok {
+		return key
+	}
+	if len(key) == 1 {
+		ch := key[0]
+		switch {
+		case ch >= 'a' && ch <= 'z':
+			return "Key" + string(ch-'a'+'A')
+		case ch >= 'A' && ch <= 'Z':
+			return "Key" + string(ch)
+		case ch >= '0' && ch <= '9':
+			return "Digit" + string(ch)
+		}
+	}
+	if canonical, ok := keyNamesLower[strings.ToLower(key)]; ok {
+		return canonical
+	}
+	return key
+}
+
 func compile(config domain.HotkeyConfig) ([]binding, error) {
 	bindings := make([]binding, 0, len(config.Bindings))
 	for i, config := range config.Bindings {
@@ -113,19 +162,20 @@ func compile(config domain.HotkeyConfig) ([]binding, error) {
 			}
 			ch.mods |= bit
 		}
+		normKey := normalizeKeyName(config.Key)
 		switch {
-		case config.Key == "":
+		case normKey == "":
 			if ch.mods == 0 {
 				return nil, fmt.Errorf("%w: binding %d is empty", domain.ErrInvalidConfig, i+1)
 			}
-		case modifierKeys[config.Key].mod != 0:
-			key := modifierKeys[config.Key]
+		case modifierKeys[normKey].mod != 0:
+			key := modifierKeys[normKey]
 			ch.mods |= key.mod
 			ch.side = key.side
 		default:
-			key, ok := keyCodes[config.Key]
+			key, ok := keyCodes[normKey]
 			if !ok {
-				return nil, fmt.Errorf("%w: binding %d has an unsupported key", domain.ErrInvalidConfig, i+1)
+				return nil, fmt.Errorf("%w: binding %d has an unsupported key %q", domain.ErrInvalidConfig, i+1, config.Key)
 			}
 			ch.key = key
 		}

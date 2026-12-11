@@ -75,7 +75,9 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		Audio: audio.NewRecorder(), Hotkeys: hotkey.NewManager(),
 		Native: native.NewNativeBridge(),
 		STT:    stt.NewRegistry(secrets), LLM: llm.NewOpenAIClient(secrets),
-		OnOpenAtLoginChanged: app.SetOpenAtLogin,
+		OnOpenAtLoginChanged: func(enabled bool) error {
+			return setOpenAtLogin(app, enabled)
+		},
 	})
 	app.OnWillQuit(func(*mygo.QuitEvent) {
 		cancel()

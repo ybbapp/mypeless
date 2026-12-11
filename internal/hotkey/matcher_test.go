@@ -114,6 +114,23 @@ func TestCompileRejectsConflictingShortcuts(t *testing.T) {
 	}
 }
 
+func TestCompileNormalizesFriendlyKeyNames(t *testing.T) {
+	bindings, err := compile(testConfig(
+		domain.HotkeyBinding{Key: "a", Modifiers: []domain.HotkeyModifier{domain.ModifierOption}, Mode: domain.HotkeyPTT},
+		domain.HotkeyBinding{Key: "space", Modifiers: []domain.HotkeyModifier{domain.ModifierCommand}, Mode: domain.HotkeyAsk},
+		domain.HotkeyBinding{Key: "1", Modifiers: []domain.HotkeyModifier{domain.ModifierControl}, Mode: domain.HotkeyTranslate},
+	))
+	if err != nil {
+		t.Fatalf("compile friendly names failed: %v", err)
+	}
+	if len(bindings) != 3 {
+		t.Fatalf("len(bindings) = %d, want 3", len(bindings))
+	}
+	if bindings[0].key != keyCodes["KeyA"] || bindings[1].key != keyCodes["Space"] || bindings[2].key != keyCodes["Digit1"] {
+		t.Fatalf("unexpected key codes: %+v", bindings)
+	}
+}
+
 type fakeTap struct {
 	handle func(keyEvent) bool
 	err    error

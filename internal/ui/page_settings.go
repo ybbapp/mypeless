@@ -419,7 +419,7 @@ func renderSettingsAudioSTT(s *appState, lang domain.Language) {
 				p := providers[i]
 				s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
 					cfg.STT.Provider = p
-					if p != domain.STTAppleSpeech && cfg.STT.CredentialKey == "" {
+					if p != domain.STTAppleSpeech && (cfg.STT.CredentialKey == "" || strings.HasPrefix(cfg.STT.CredentialKey, "stt.")) {
 						cfg.STT.CredentialKey = "stt." + string(p)
 					}
 					return cfg

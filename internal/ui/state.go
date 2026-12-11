@@ -2,7 +2,10 @@ package ui
 
 import (
 	"context"
+	"fmt"
+	"log"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -475,7 +478,8 @@ func (s *appState) setLanguage(lang domain.Language) {
 	}
 	s.runAsync(func() {
 		if err := s.ctrl.SetLanguage(s.ctx, lang); err != nil {
-			s.post(func() { s.toastError(s.TPeek("common.saveFailed")) })
+			log.Printf("set language: %v", err)
+			s.post(func() { s.toastError(s.saveFailedMessage(err)) })
 		}
 	})
 }
@@ -494,9 +498,25 @@ func (s *appState) setTheme(th domain.Theme) {
 	}
 	s.runAsync(func() {
 		if err := s.ctrl.SetTheme(s.ctx, th); err != nil {
-			s.post(func() { s.toastError(s.TPeek("common.saveFailed")) })
+			log.Printf("set theme: %v", err)
+			s.post(func() { s.toastError(s.saveFailedMessage(err)) })
 		}
 	})
+}
+
+func (s *appState) saveFailedMessage(err error) string {
+	base := s.TPeek("common.saveFailed")
+	if err == nil {
+		return base
+	}
+	detail := strings.TrimSpace(err.Error())
+	if detail == "" {
+		return base
+	}
+	if len(detail) > 140 {
+		detail = detail[:140] + "…"
+	}
+	return fmt.Sprintf("%s (%s)", base, detail)
 }
 
 func (s *appState) updateSettings(next domain.Settings, onSuccess func()) {
@@ -514,9 +534,12 @@ func (s *appState) updateSettings(next domain.Settings, onSuccess func()) {
 	}
 	s.runAsync(func() {
 		err := s.ctrl.UpdateSettings(s.ctx, next)
+		if err != nil {
+			log.Printf("update settings: %v", err)
+		}
 		s.post(func() {
 			if err != nil {
-				s.toastError(s.TPeek("common.saveFailed"))
+				s.toastError(s.saveFailedMessage(err))
 				return
 			}
 			s.settingsDraft.Set(next)
