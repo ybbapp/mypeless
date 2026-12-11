@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Mypeless · 手机麦克风</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <main>
+    <h1>Mypeless 手机麦克风</h1>
+    <p class="badge">仅局域网直连 · 音频不出内网</p>
+    <form id="pair">
+      <p>让手机和 Mac 连到同一局域网。在 Mypeless 中扫码，或输入固定配对码连接。</p>
+      <label for="code">固定配对码</label>
+      <div class="actions">
+        <input id="code" required minlength="32" maxlength="32" pattern="[A-Fa-f0-9]{32}" autocapitalize="off" autocomplete="off" spellcheck="false">
+        <button type="submit">使用配对码</button>
+      </div>
+    </form>
+    <section id="send" hidden>
+      <p>可将本页加入书签或主屏幕，下次点「重连」即可。</p>
+      <label for="device">麦克风来源</label>
+      <select id="device"><option value="">系统默认</option></select>
+      <label class="check"><input id="raw" type="checkbox"> 外接麦原声模式</label>
+      <small>关闭回声消除、降噪和自动增益（取决于设备支持）。</small>
+      <div class="actions">
+        <button id="connect">重连</button>
+        <button id="mute" type="button" hidden>静音</button>
+        <button id="disconnect" type="button" hidden>断开</button>
+      </div>
+      <p role="status" id="status">准备就绪</p>
+      <p class="badge" id="wake" role="status">防息屏：未启用</p>
+    </section>
+  </main>
+</body>
+</html>

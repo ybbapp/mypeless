@@ -1,0 +1,9 @@
+{
+  "name": "mypeless-stream",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "test:live": "node test/signaling.js https://mypeless.ybbapp.com"
+  }
+}
