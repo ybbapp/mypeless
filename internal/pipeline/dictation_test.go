@@ -1,0 +1,466 @@
+package pipeline
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/storage"
+)
+
+type fakeStreamEngine struct {
+	*fakeSTTEngine
+	start func(context.Context, domain.TranscribeOptions, func(domain.PartialTranscript)) (domain.StreamingSTTSession, error)
+}
+
+func (f *fakeStreamEngine) StartStream(ctx context.Context, opts domain.TranscribeOptions, partial func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+	return f.start(ctx, opts, partial)
+}
+
+type fakeStreamSession struct {
+	push   func(domain.AudioChunk) error
+	finish func(context.Context) (domain.Transcription, error)
+	cancel func()
+}
+
+func (f *fakeStreamSession) PushAudio(chunk domain.AudioChunk) error { return f.push(chunk) }
+func (f *fakeStreamSession) Finish(ctx context.Context) (domain.Transcription, error) {
+	return f.finish(ctx)
+}
+func (f *fakeStreamSession) Cancel() error { f.cancel(); return nil }
+
+type fakePolishClient struct {
+	domain.LLMClient
+	polish func(context.Context, domain.PolishRequest) (string, error)
+}
+
+func (f *fakePolishClient) Polish(ctx context.Context, _ domain.LLMConfig, req domain.PolishRequest) (string, error) {
+	return f.polish(ctx, req)
+}
+
+type skipHotkeys struct {
+	*fakeHotkeys
+	gates chan bool
+}
+
+func (f *skipHotkeys) SetPolishSkipEnabled(enabled bool) { f.gates <- enabled }
+
+type gatedInjector struct {
+	*fakeNative
+	requests chan domain.InjectionRequest
+	release  chan struct{}
+}
+
+func (f *gatedInjector) InjectText(ctx context.Context, req domain.InjectionRequest) (domain.InjectionResult, error) {
+	f.requests <- req
+	select {
+	case <-ctx.Done():
+		return domain.InjectionResult{}, ctx.Err()
+	case <-f.release:
+		return f.fakeNative.InjectText(ctx, req)
+	}
+}
+
+func dictationFixture(t *testing.T, deps Deps, engine domain.STTEngine, configure func(*domain.Settings)) (*Controller, <-chan domain.AppSnapshot) {
+	t.Helper()
+	store, err := storage.NewSQLiteStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	deps.Store = store
+	deps.STT = &fakeSTTRegistry{engines: map[domain.STTProvider]domain.STTEngine{engine.ID(): engine}}
+	ctrl := NewController(deps)
+	if err := ctrl.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if err := ctrl.Stop(ctx); err != nil {
+			t.Error(err)
+		}
+	})
+	settings := ctrl.Snapshot().Settings
+	settings.STT.Provider = engine.ID()
+	settings.AutoInject = true
+	settings.AutoPolish = false
+	configure(&settings)
+	if err := ctrl.UpdateSettings(context.Background(), settings); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	return ctrl, ctrl.Subscribe(ctx)
+}
+
+func awaitValue[Value any](t *testing.T, ch <-chan Value) Value {
+	t.Helper()
+	select {
+	case value := <-ch:
+		return value
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for signal")
+		var zero Value
+		return zero
+	}
+}
+
+func awaitPhase(t *testing.T, sub <-chan domain.AppSnapshot, phase domain.CapsulePhase) domain.CapsuleState {
+	t.Helper()
+	return waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool { return s.Capsule.Phase == phase }).Capsule
+}
+
+func assertRoute(t *testing.T, capsule domain.CapsuleState, language, source, route string) {
+	t.Helper()
+	if capsule.Language != language || capsule.AudioSource != source || capsule.STTRoute != route {
+		t.Errorf("%s metadata = [%s %s %s], want [%s %s %s]", capsule.Phase, capsule.Language, capsule.AudioSource, capsule.STTRoute, language, source, route)
+	}
+}
+
+func assertDictationHistory(t *testing.T, ctrl *Controller, raw, output, provider string) {
+	t.Helper()
+	page, err := ctrl.SearchHistory(context.Background(), domain.HistoryQuery{})
+	if err != nil || len(page.Entries) != 1 {
+		t.Fatalf("history = %+v, err = %v", page, err)
+	}
+	entry := page.Entries[0]
+	if entry.RawText != raw || entry.ProcessedText != output || entry.LLMProvider != provider || entry.OutputStatus != domain.OutputInserted {
+		t.Fatalf("unexpected history entry: %+v", entry)
+	}
+}
+
+func TestStreamingDictationPublishesPartialsAndUsesFinal(t *testing.T) {
+	ctx := context.Background()
+	audio := &fakeAudio{
+		devices: []domain.AudioDevice{{ID: "builtin", Default: true}, {ID: "phone", Remote: true}},
+		stopBuf: domain.AudioBuffer{Samples: []float32{0.1, 0.2}, Duration: time.Second},
+	}
+	finishStarted := make(chan struct{})
+	finishRelease := make(chan struct{})
+	started := make(chan domain.STTConfig, 1)
+	engine := &fakeStreamEngine{
+		fakeSTTEngine: &fakeSTTEngine{id: domain.STTDeepgram, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+			t.Error("batch transcription called despite successful stream")
+			return domain.Transcription{}, domain.ErrNoSpeech
+		}},
+		start: func(_ context.Context, opts domain.TranscribeOptions, partial func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+			started <- opts.Config
+			return &fakeStreamSession{
+				push: func(chunk domain.AudioChunk) error {
+					if chunk.Samples[0] == 0.1 {
+						partial(domain.PartialTranscript{Text: "你好", Language: "zh"})
+					} else {
+						partial(domain.PartialTranscript{Text: "你好世界"})
+						partial(domain.PartialTranscript{Text: " "})
+					}
+					return nil
+				},
+				finish: func(ctx context.Context) (domain.Transcription, error) {
+					if audio.IsRecording() {
+						t.Error("Finish called before audio stopped")
+					}
+					close(finishStarted)
+					select {
+					case <-ctx.Done():
+						return domain.Transcription{}, ctx.Err()
+					case <-finishRelease:
+						return domain.Transcription{Text: "你好，世界。", Language: "zh-CN"}, nil
+					}
+				},
+				cancel: func() {},
+			}, nil
+		},
+	}
+	native := &gatedInjector{fakeNative: &fakeNative{}, requests: make(chan domain.InjectionRequest, 1), release: make(chan struct{})}
+	ctrl, sub := dictationFixture(t, Deps{Audio: audio, Native: native}, engine, func(settings *domain.Settings) {
+		settings.AudioDeviceID = "phone"
+		settings.STT.Language = ""
+	})
+	if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	assertRoute(t, awaitPhase(t, sub, domain.CapsuleListening), "auto", "lan", "cloud")
+	if config := awaitValue(t, started); config.Provider != domain.STTDeepgram || config.Language != "" {
+		t.Fatalf("stream config = %+v", config)
+	}
+	audio.pushLevel(0.4)
+	for index, text := range []string{"你好", "你好世界"} {
+		audio.samplesCh <- domain.AudioChunk{Samples: audio.stopBuf.Samples[index : index+1]}
+		capsule := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+			return s.Capsule.PartialText == text && len(s.Capsule.Levels) > 0
+		}).Capsule
+		assertRoute(t, capsule, "zh", "lan", "cloud")
+		if capsule.Duration <= 0 || !reflect.DeepEqual(capsule.Levels, []float32{0.4}) {
+			t.Fatalf("lost waveform or duration: %+v", capsule)
+		}
+	}
+	if err := ctrl.StopRecording(ctx); err != nil {
+		t.Fatal(err)
+	}
+	awaitValue(t, finishStarted)
+	transcribing := awaitPhase(t, sub, domain.CapsuleTranscribing)
+	assertRoute(t, transcribing, "zh", "lan", "cloud")
+	if transcribing.Duration != time.Second || transcribing.PartialText != "你好世界" {
+		t.Fatalf("transcribing capsule = %+v", transcribing)
+	}
+	close(finishRelease)
+	if request := awaitValue(t, native.requests); request.Text != "你好，世界。" {
+		t.Fatalf("injected %q", request.Text)
+	}
+	assertRoute(t, awaitPhase(t, sub, domain.CapsuleInjecting), "zh-CN", "lan", "cloud")
+	close(native.release)
+	assertRoute(t, awaitPhase(t, sub, domain.CapsuleSuccess), "zh-CN", "lan", "cloud")
+	assertDictationHistory(t, ctrl, "你好，世界。", "你好，世界。", "")
+}
+
+func TestStreamingDictationFallsBackToFullBuffer(t *testing.T) {
+	streamErr := errors.New("stream unavailable")
+	for _, failure := range []string{"start", "push", "finish", "dropped samples", "stalled push"} {
+		t.Run(failure, func(t *testing.T) {
+			ctx := context.Background()
+			audio := &fakeAudio{stopBuf: domain.AudioBuffer{Samples: []float32{0.2, 0.3}, Duration: time.Second}}
+			calls := make(chan domain.AudioBuffer, 2)
+			cancelled := make(chan struct{}, 2)
+			pushing := make(chan struct{})
+			engine := &fakeStreamEngine{
+				fakeSTTEngine: &fakeSTTEngine{id: domain.STTOpenAI, fn: func(_ context.Context, buf domain.AudioBuffer, _ domain.TranscribeOptions) (domain.Transcription, error) {
+					calls <- buf
+					return domain.Transcription{Text: "full recording"}, nil
+				}},
+				start: func(streamCtx context.Context, _ domain.TranscribeOptions, _ func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+					if failure == "start" {
+						return nil, streamErr
+					}
+					return &fakeStreamSession{
+						push: func(domain.AudioChunk) error {
+							if failure == "stalled push" {
+								close(pushing)
+								<-streamCtx.Done()
+								return streamCtx.Err()
+							}
+							if failure == "push" {
+								return streamErr
+							}
+							return nil
+						},
+						finish: func(context.Context) (domain.Transcription, error) {
+							if failure != "finish" {
+								t.Error("Finish called on an incomplete stream")
+							}
+							return domain.Transcription{}, streamErr
+						},
+						cancel: func() { cancelled <- struct{}{} },
+					}, nil
+				},
+			}
+			ctrl, sub := dictationFixture(t, Deps{Audio: audio, Native: &fakeNative{}}, engine, func(settings *domain.Settings) {
+				settings.STT.BaseURL = "http://[::1]:8080/v1"
+				settings.STT.Language = "en-US"
+			})
+			if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+				t.Fatal(err)
+			}
+			if failure != "dropped samples" {
+				audio.samplesCh <- domain.AudioChunk{Samples: audio.stopBuf.Samples}
+			}
+			if failure == "stalled push" {
+				awaitValue(t, pushing)
+				stopped := make(chan error, 1)
+				go func() { stopped <- ctrl.StopRecording(ctx) }()
+				if err := awaitValue(t, stopped); err != nil || audio.IsRecording() {
+					t.Fatalf("StopRecording did not stop audio: %v", err)
+				}
+			} else if err := ctrl.StopRecording(ctx); err != nil {
+				t.Fatal(err)
+			}
+			assertRoute(t, awaitPhase(t, sub, domain.CapsuleSuccess), "en-US", "local", "local")
+			if buf := awaitValue(t, calls); !reflect.DeepEqual(buf, audio.stopBuf) {
+				t.Fatalf("fallback buffer = %+v, want %+v", buf, audio.stopBuf)
+			}
+			if failure != "start" {
+				awaitValue(t, cancelled)
+			}
+			assertDictationHistory(t, ctrl, "full recording", "full recording", "")
+		})
+	}
+}
+
+func TestCancelStreamingDictationDoesNotFallBack(t *testing.T) {
+	for _, duringFinish := range []bool{false, true} {
+		name := "listening"
+		if duringFinish {
+			name = "finish"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			pushed, finishing, cancelled := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			audio := &fakeAudio{stopBuf: domain.AudioBuffer{Samples: []float32{0.1}}}
+			engine := &fakeStreamEngine{
+				fakeSTTEngine: &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+					t.Error("batch transcription called after cancellation")
+					return domain.Transcription{}, domain.ErrNoSpeech
+				}},
+				start: func(context.Context, domain.TranscribeOptions, func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+					return &fakeStreamSession{
+						push: func(domain.AudioChunk) error { close(pushed); return nil },
+						finish: func(ctx context.Context) (domain.Transcription, error) {
+							close(finishing)
+							<-ctx.Done()
+							return domain.Transcription{}, ctx.Err()
+						},
+						cancel: func() { close(cancelled) },
+					}, nil
+				},
+			}
+			ctrl, sub := dictationFixture(t, Deps{Audio: audio}, engine, func(*domain.Settings) {})
+			if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+				t.Fatal(err)
+			}
+			audio.samplesCh <- domain.AudioChunk{Samples: audio.stopBuf.Samples}
+			awaitValue(t, pushed)
+			if duringFinish {
+				if err := ctrl.StopRecording(ctx); err != nil {
+					t.Fatal(err)
+				}
+				awaitValue(t, finishing)
+			}
+			if err := ctrl.CancelRecording(ctx); err != nil {
+				t.Fatal(err)
+			}
+			awaitValue(t, cancelled)
+			awaitPhase(t, sub, domain.CapsuleCancelled)
+			if audio.IsRecording() {
+				t.Fatal("microphone still active after cancellation")
+			}
+		})
+	}
+}
+
+func TestPolishSkipAndCancellation(t *testing.T) {
+	const raw = "um the original words"
+	for _, action := range []string{"skip command", "skip hotkey", "cancel hotkey"} {
+		t.Run(action, func(t *testing.T) {
+			ctx := context.Background()
+			audio := &fakeAudio{devices: []domain.AudioDevice{{ID: "builtin", Default: true}}}
+			native := &gatedInjector{
+				fakeNative: &fakeNative{activeApp: domain.ActiveAppContext{BundleID: "test.editor"}},
+				requests:   make(chan domain.InjectionRequest, 1),
+				release:    make(chan struct{}),
+			}
+			hotkeys := &skipHotkeys{fakeHotkeys: newFakeHotkeys(), gates: make(chan bool, 4)}
+			engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+				return domain.Transcription{Text: raw, Language: "en-US"}, nil
+			}}
+			invoked := make(chan domain.PolishRequest, 1)
+			requestCancelled, allowReturn := make(chan struct{}), make(chan struct{})
+			client := &fakePolishClient{polish: func(ctx context.Context, req domain.PolishRequest) (string, error) {
+				invoked <- req
+				<-ctx.Done()
+				close(requestCancelled)
+				<-allowReturn
+				return "late AI response", nil
+			}}
+			ctrl, sub := dictationFixture(t, Deps{Audio: audio, Native: native, Hotkeys: hotkeys, LLM: client}, engine, func(settings *domain.Settings) {
+				settings.STT.Language = "auto"
+				settings.AutoPolish = true
+				settings.LLM = domain.LLMConfig{Provider: "test", BaseURL: "http://localhost/v1", Model: "test-model"}
+			})
+			defer close(allowReturn)
+			if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+				t.Fatal(err)
+			}
+			assertRoute(t, awaitPhase(t, sub, domain.CapsuleListening), "auto", "local", "local")
+			if err := ctrl.StopRecording(ctx); err != nil {
+				t.Fatal(err)
+			}
+			capsule := awaitPhase(t, sub, domain.CapsulePolishing)
+			assertRoute(t, capsule, "en-US", "local", "local")
+			if capsule.PartialText != raw || !capsule.CanSkipPolish || !awaitValue(t, hotkeys.gates) {
+				t.Fatalf("polish not skippable: %+v", capsule)
+			}
+			if req := awaitValue(t, invoked); req.Text != raw || req.App.BundleID != "test.editor" {
+				t.Fatalf("polish request = %+v", req)
+			}
+			switch action {
+			case "skip command":
+				if err := ctrl.SkipPolish(ctx); err != nil {
+					t.Fatal(err)
+				}
+			case "skip hotkey":
+				hotkeys.events <- domain.HotkeyEvent{Type: domain.HotkeySkipPolish}
+			case "cancel hotkey":
+				hotkeys.events <- domain.HotkeyEvent{Type: domain.HotkeyCancel}
+			}
+			awaitValue(t, requestCancelled)
+			if awaitValue(t, hotkeys.gates) {
+				t.Fatal("Space hotkey still enabled")
+			}
+			if action == "cancel hotkey" {
+				awaitPhase(t, sub, domain.CapsuleCancelled)
+				if len(native.requests) != 0 {
+					t.Fatal("injection started despite user cancellation")
+				}
+				if page, err := ctrl.SearchHistory(ctx, domain.HistoryQuery{}); err != nil || page.Total != 0 {
+					t.Fatalf("history after cancellation = %+v, err = %v", page, err)
+				}
+				return
+			}
+			request := awaitValue(t, native.requests)
+			if request.Text != raw || request.Target.BundleID != "test.editor" {
+				t.Fatalf("injection = %+v", request)
+			}
+			capsule = awaitPhase(t, sub, domain.CapsuleInjecting)
+			assertRoute(t, capsule, "en-US", "local", "local")
+			if capsule.CanSkipPolish {
+				t.Fatal("skip still visible during injection")
+			}
+			close(native.release)
+			awaitPhase(t, sub, domain.CapsuleSuccess)
+			assertDictationHistory(t, ctrl, raw, raw, "")
+		})
+	}
+}
+
+func TestPolishDisabledOrUnconfiguredInjectsRaw(t *testing.T) {
+	for _, condition := range []string{"disabled", "missing model", "missing base URL"} {
+		t.Run(condition, func(t *testing.T) {
+			ctx := context.Background()
+			hotkeys := &skipHotkeys{fakeHotkeys: newFakeHotkeys(), gates: make(chan bool, 4)}
+			engine := &fakeSTTEngine{id: domain.STTOpenAI, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+				return domain.Transcription{Text: "raw text"}, nil
+			}}
+			client := &fakePolishClient{polish: func(context.Context, domain.PolishRequest) (string, error) {
+				t.Error("unexpected polish request")
+				return "AI output", nil
+			}}
+			audio := &fakeAudio{devices: []domain.AudioDevice{{ID: "phone", Default: true, Remote: true}}}
+			ctrl, sub := dictationFixture(t, Deps{Audio: audio, Native: &fakeNative{}, Hotkeys: hotkeys, LLM: client}, engine, func(settings *domain.Settings) {
+				settings.AudioDeviceID = ""
+				settings.STT.BaseURL = "https://speech.example/v1"
+				settings.STT.Language = "zh-CN"
+				settings.AutoPolish = condition != "disabled"
+				settings.LLM = domain.LLMConfig{Provider: "test", BaseURL: "http://localhost/v1", Model: "test-model"}
+				if condition == "missing model" {
+					settings.LLM.Model = ""
+				} else if condition == "missing base URL" {
+					settings.LLM.BaseURL = ""
+				}
+			})
+			if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+				t.Fatal(err)
+			}
+			if err := ctrl.StopRecording(ctx); err != nil {
+				t.Fatal(err)
+			}
+			assertRoute(t, awaitPhase(t, sub, domain.CapsuleSuccess), "zh-CN", "lan", "cloud")
+			if len(hotkeys.gates) != 0 {
+				t.Fatal("Space hotkey toggled despite skipping the AI stage")
+			}
+			assertDictationHistory(t, ctrl, "raw text", "raw text", "")
+		})
+	}
+}
