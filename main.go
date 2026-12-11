@@ -125,6 +125,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		PermissionService:     ui.NewPermissionFlowService(ctrl),
 		MicMonitor:            micMonitor,
 		WatchAudioDevices:     audio.WatchDevices,
+		ScanContinuityDevices: scanContinuityForUI,
 		OpenSoundSettings:     native.OpenSoundSettings,
 		OpenBluetoothSettings: native.OpenBluetoothSettings,
 	})
@@ -187,4 +188,31 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		showMain()
 	}
 	return nil
+}
+
+func scanContinuityForUI(ctx context.Context) (ui.ContinuityScanReport, error) {
+	raw, err := audio.ScanContinuityDevices(ctx)
+	if err != nil {
+		return ui.ContinuityScanReport{}, err
+	}
+	out := ui.ContinuityScanReport{
+		ScannedAt:        raw.ScannedAt,
+		BluetoothOn:      raw.BluetoothOn,
+		WiFiOn:           raw.WiFiOn,
+		PhysicalMicCount: raw.PhysicalMicCount,
+		VirtualMicCount:  raw.VirtualMicCount,
+		Devices:          make([]ui.ContinuityDevice, len(raw.Devices)),
+	}
+	for i, d := range raw.Devices {
+		out.Devices[i] = ui.ContinuityDevice{
+			ID:        d.ID,
+			Name:      d.Name,
+			Model:     d.Model,
+			Status:    ui.ContinuityDeviceStatus(d.Status),
+			Transport: d.Transport,
+			Connected: d.Connected,
+			Suspended: d.Suspended,
+		}
+	}
+	return out, nil
 }

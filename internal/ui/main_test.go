@@ -1157,37 +1157,70 @@ func (f *fakeMicMonitor) push(level float32) {
 
 func TestMicMonitorAndIPhoneContinuityAssistant(t *testing.T) {
 	ctrl := newFakeController(true)
-	ctrl.devices = nil // Simulate Mac mini with no built-in microphone
+	// Simulate Mac mini with only a virtual audio driver (eqMac Export) and zero physical mics.
+	ctrl.devices = []domain.AudioDevice{
+		{ID: "EQMOutputExport", Name: "eqMac Export ", Default: true, Virtual: true},
+	}
 	tr := &i18n.Translator{}
 
 	devEvents := make(chan struct{}, 2)
 	mon := &fakeMicMonitor{}
 	soundOpened := 0
 	btOpened := 0
+	btOn := true
+	wifiOn := true
+
+	var scanMu sync.Mutex
+	scanCalls := 0
+	scanReport := ContinuityScanReport{
+		ScannedAt:        time.Date(2026, 12, 12, 1, 25, 0, 0, time.UTC),
+		BluetoothOn:      &btOn,
+		WiFiOn:           &wifiOn,
+		PhysicalMicCount: 0,
+		VirtualMicCount:  1,
+		Devices: []ContinuityDevice{
+			{ID: "bt:1", Name: "鱼@iPhone", Model: "iPhone", Status: ContinuityKnownNearby, Transport: "bluetooth"},
+			{ID: "bt:2", Name: "鱼@iPhoneSE", Model: "iPhone", Status: ContinuityKnownNearby, Transport: "bluetooth"},
+		},
+	}
 
 	opts := newTestOptions(ctrl, PageHome, nil)
 	opts.MicMonitor = mon
 	opts.WatchAudioDevices = func(ctx context.Context) <-chan struct{} { return devEvents }
+	opts.ScanContinuityDevices = func(ctx context.Context) (ContinuityScanReport, error) {
+		scanMu.Lock()
+		defer scanMu.Unlock()
+		scanCalls++
+		rep := scanReport
+		rep.ScannedAt = rep.ScannedAt.Add(time.Duration(scanCalls) * time.Second)
+		return rep, nil
+	}
 	opts.OpenSoundSettings = func() error { soundOpened++; return nil }
 	opts.OpenBluetoothSettings = func() error { btOpened++; return nil }
 
 	tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 980, 680)
 
-	// Home should display the no-microphone iPhone Continuity banner.
-	waitFor(t, tt, "no-mic banner on home", func() bool {
-		return tt.HasText("No microphone detected — use your iPhone via Continuity")
+	// Home should show the no-physical-mic banner even though a virtual device exists,
+	// and automatically mention the scanned Apple devices.
+	waitFor(t, tt, "no-mic banner with scanned devices on home", func() bool {
+		return tt.HasText("No physical microphone detected — scan for your iPhone via Continuity") &&
+			tt.HasText("Found 2 Apple device(s) nearby (鱼@iPhone). Open the Continuity scanner to connect.")
 	})
 	_ = os.MkdirAll("/tmp/mypeless-ui-main-screenshots", 0o755)
 	var homeBuf bytes.Buffer
 	_ = png.Encode(&homeBuf, tt.Image())
 	_ = os.WriteFile("/tmp/mypeless-ui-main-screenshots/home-no-mic-light.png", homeBuf.Bytes(), 0o644)
 
-	// Clicking "Set up iPhone Continuity" jumps directly to Settings -> Speech Recognition guide.
+	// Clicking "Set up iPhone Continuity" jumps straight to the Continuity Scanner in Settings.
 	if err := tt.Click("Set up iPhone Continuity"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "continuity guide visible", func() bool {
-		return tt.HasText("How to use iPhone Continuity Microphone")
+	waitFor(t, tt, "continuity scanner and discovered devices visible", func() bool {
+		return tt.HasText("iPhone Continuity Device Scanner") &&
+			tt.HasText("Bluetooth: On") &&
+			tt.HasText("Wi-Fi: On") &&
+			tt.HasText("鱼@iPhone") &&
+			tt.HasText("鱼@iPhoneSE")
 	})
 	var guideBuf bytes.Buffer
 	_ = png.Encode(&guideBuf, tt.Image())
@@ -1204,16 +1237,40 @@ func TestMicMonitorAndIPhoneContinuityAssistant(t *testing.T) {
 		return soundOpened == 1 && btOpened == 1
 	})
 
-	// Simulate hot-plugging an iPhone Continuity microphone.
+	// Simulate iPhoneSE waking up as an active Continuity microphone and user clicking Scan Devices.
 	ctrl.mu.Lock()
 	ctrl.devices = []domain.AudioDevice{
-		{ID: "iphone-cont-1", Name: "iPhone Microphone", Default: true, Continuity: true},
+		{ID: "iphone-cont-1", Name: "iPhoneSE Microphone", Default: true, Continuity: true},
 	}
 	ctrl.mu.Unlock()
-	devEvents <- struct{}{}
+	scanMu.Lock()
+	scanReport.PhysicalMicCount = 1
+	scanReport.VirtualMicCount = 0
+	scanReport.Devices = []ContinuityDevice{
+		{ID: "iphone-cont-1", Name: "iPhoneSE Microphone", Model: "iPhone Mic", Status: ContinuityReady, Transport: "continuity", Connected: true},
+		{ID: "bt:1", Name: "鱼@iPhone", Model: "iPhone", Status: ContinuityKnownNearby, Transport: "bluetooth"},
+	}
+	scanMu.Unlock()
 
-	waitFor(t, tt, "iPhone Continuity mic detected automatically", func() bool {
-		return tt.HasText("iPhone Continuity: iPhone Microphone")
+	if err := tt.Click("Scan Devices"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "iPhone Continuity mic detected as ready", func() bool {
+		return tt.HasText("iPhone Continuity: iPhoneSE Microphone")
+	})
+
+	// Open scanner toggle when mic exists and verify one-click Use Microphone selects device.
+	if err := tt.Click("Scan iPhone Continuity"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "Use Microphone button visible", func() bool {
+		return tt.HasText("Use Microphone")
+	})
+	if err := tt.Click("Use iPhoneSE Microphone"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "AudioDeviceID saved to iPhoneSE", func() bool {
+		return ctrl.Snapshot().Settings.AudioDeviceID == "iphone-cont-1"
 	})
 
 	// Start live microphone test and push speech-level audio energy.

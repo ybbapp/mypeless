@@ -10,6 +10,7 @@ type AudioDevice struct {
 	Name       string
 	Default    bool
 	Continuity bool // true for iPhone/iPad Continuity Camera microphones
+	Virtual    bool // true for virtual/loopback drivers (e.g. eqMac, BlackHole)
 }
 
 type RecordingOptions struct {

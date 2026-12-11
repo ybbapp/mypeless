@@ -29,6 +29,8 @@ const (
 	transportContinuityWireless = 0x6363776c // 'ccwl'
 	transportContinuityCapture  = 0x63636170 // 'ccap'
 	transportContinuityLegacy   = 0x636f6e74 // 'cont'
+	transportVirtual            = 0x76697274 // 'virt'
+	transportAggregate          = 0x67727570 // 'grup'
 
 	auScopeGlobal = 0
 	auScopeInput  = 1
@@ -235,11 +237,13 @@ func listDevices(ctx context.Context) ([]domain.AudioDevice, error) {
 		}
 		name := a.stringProperty(id, deviceName)
 		transport, _ := objectProperty[uint32](a, id, transportSel)
+		cont := isContinuityDevice(transport, uid, name)
 		devices = append(devices, domain.AudioDevice{
 			ID:         uid,
 			Name:       name,
 			Default:    id == current,
-			Continuity: isContinuityDevice(transport, uid, name),
+			Continuity: cont,
+			Virtual:    !cont && isVirtualDevice(transport, uid, name),
 		})
 	}
 	return devices, nil
@@ -256,6 +260,23 @@ func isContinuityDevice(transport uint32, uid, name string) bool {
 		strings.Contains(lowerName, "continuity") ||
 		strings.Contains(lowerUID, "continuity") ||
 		strings.Contains(lowerUID, "iphone")
+}
+
+func isVirtualDevice(transport uint32, uid, name string) bool {
+	if transport == transportVirtual {
+		return true
+	}
+	combined := strings.ToLower(uid + " " + name)
+	for _, token := range []string{
+		"eqmac", "eqmoutput", "blackhole", "soundflower", "loopback",
+		"vb-cable", "vbcable", "obs virtual", "zoomaudiodevice",
+		"microsoft teams audio", "krisp", "virtual", "existentialaudio",
+	} {
+		if strings.Contains(combined, token) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *coreAudio) device(ctx context.Context, uid string) (uint32, error) {

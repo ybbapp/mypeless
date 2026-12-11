@@ -113,6 +113,38 @@ type MicLevelMonitor interface {
 	Stop()
 }
 
+// ContinuityDeviceStatus describes a discovered Apple device's mic readiness.
+type ContinuityDeviceStatus string
+
+const (
+	ContinuityReady        ContinuityDeviceStatus = "ready"
+	ContinuityUSBConnected ContinuityDeviceStatus = "usb_connected"
+	ContinuityCameraOnly   ContinuityDeviceStatus = "camera_only"
+	ContinuityKnownNearby  ContinuityDeviceStatus = "known_nearby"
+)
+
+// ContinuityDevice represents an iPhone/iPad discovered by the local scanner.
+type ContinuityDevice struct {
+	ID        string
+	Name      string
+	Model     string
+	Status    ContinuityDeviceStatus
+	Transport string
+	Connected bool
+	Suspended bool
+}
+
+// ContinuityScanReport holds real-time macOS wireless checks and discovered
+// Continuity / nearby Apple devices.
+type ContinuityScanReport struct {
+	ScannedAt        time.Time
+	BluetoothOn      *bool
+	WiFiOn           *bool
+	PhysicalMicCount int
+	VirtualMicCount  int
+	Devices          []ContinuityDevice
+}
+
 // MainViewOptions configures optional dependencies and hooks for NewMainView
 // and MainWindowOptions.
 type MainViewOptions struct {
@@ -123,6 +155,7 @@ type MainViewOptions struct {
 	FileDialogs           FileDialogService
 	MicMonitor            MicLevelMonitor
 	WatchAudioDevices     func(ctx context.Context) <-chan struct{}
+	ScanContinuityDevices func(ctx context.Context) (ContinuityScanReport, error)
 	OpenSoundSettings     func() error
 	OpenBluetoothSettings func() error
 	ClipboardWriter       func(string)
@@ -167,6 +200,11 @@ type appState struct {
 	micTestErr    *mygoui.Signal[string]
 	micTestMu     sync.Mutex
 	micTestCancel context.CancelFunc
+
+	continuityScanning  *mygoui.Signal[bool]
+	continuityHasReport *mygoui.Signal[bool]
+	continuityReport    *mygoui.Signal[ContinuityScanReport]
+	continuityErr       *mygoui.Signal[string]
 
 	settingsDraft *mygoui.Signal[domain.Settings]
 	settingsDirty *mygoui.Signal[bool]
@@ -231,10 +269,14 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		appStyles:       mygoui.NewSignalFunc([]domain.AppStyleRule(nil), nil),
 		audioDevs:       mygoui.NewSignalFunc([]domain.AudioDevice(nil), nil),
 		audioDevsLoaded: mygoui.NewSignal(false),
-		micTesting:      mygoui.NewSignal(false),
-		micLevel:        mygoui.NewSignal(float32(0)),
-		micPeak:         mygoui.NewSignal(float32(0)),
-		micTestErr:      mygoui.NewSignal(""),
+		micTesting:          mygoui.NewSignal(false),
+		micLevel:            mygoui.NewSignal(float32(0)),
+		micPeak:             mygoui.NewSignal(float32(0)),
+		micTestErr:          mygoui.NewSignal(""),
+		continuityScanning:  mygoui.NewSignal(false),
+		continuityHasReport: mygoui.NewSignal(false),
+		continuityReport:    mygoui.NewSignalFunc(ContinuityScanReport{}, func(a, b ContinuityScanReport) bool { return false }),
+		continuityErr:       mygoui.NewSignal(""),
 		settingsDraft:   mygoui.NewSignalFunc(initial.Settings, func(a, b domain.Settings) bool { return false }),
 		settingsDirty:   mygoui.NewSignal(false),
 		lastLibRev:     initial.LibraryRevision,
@@ -509,22 +551,90 @@ func (s *appState) refreshAudioDevices() {
 			return
 		}
 		s.post(func() {
-			prevCount := len(s.audioDevs.Peek())
+			prevPhys := hasPhysicalMic(s.audioDevs.Peek())
 			wasLoaded := s.audioDevsLoaded.Peek()
 			s.audioDevs.Set(devs)
 			s.audioDevsLoaded.Set(true)
-			if wasLoaded && prevCount == 0 && len(devs) > 0 {
+			nowPhys := hasPhysicalMic(devs)
+			if wasLoaded && !prevPhys && nowPhys {
 				lang := s.lang.Peek()
-				if devs[0].Continuity {
-					s.toast(trBi(lang, "iPhone Continuity microphone connected: "+devs[0].Name, "已检测到 iPhone 连续互通麦克风："+devs[0].Name))
-				} else {
-					s.toast(trBi(lang, "Microphone detected: "+devs[0].Name, "已检测到麦克风："+devs[0].Name))
+				if dev, ok := firstPhysicalMic(devs); ok {
+					if dev.Continuity {
+						s.toast(trBi(lang, "iPhone Continuity microphone connected: "+dev.Name, "已检测到 iPhone 连续互通麦克风："+dev.Name))
+					} else {
+						s.toast(trBi(lang, "Microphone detected: "+dev.Name, "已检测到麦克风："+dev.Name))
+					}
 				}
+			}
+			if !nowPhys && !s.continuityHasReport.Peek() && s.opts.ScanContinuityDevices != nil {
+				s.scanContinuity(false)
 			}
 			if len(devs) == 0 && s.micTesting.Peek() {
 				s.stopMicTest()
 			}
 		})
+	})
+}
+
+func (s *appState) scanContinuity(notify bool) {
+	if s.opts.ScanContinuityDevices == nil {
+		return
+	}
+	if s.continuityScanning.Peek() {
+		return
+	}
+	s.continuityScanning.Set(true)
+	s.continuityErr.Set("")
+	s.runAsync(func() {
+		// Also refresh CoreAudio devices in parallel with Continuity probe.
+		var devs []domain.AudioDevice
+		var devsErr error
+		if s.ctrl != nil {
+			devs, devsErr = s.ctrl.ListAudioDevices(s.ctx)
+		}
+		report, err := s.opts.ScanContinuityDevices(s.ctx)
+		if err != nil {
+			log.Printf("scan continuity devices: %v", err)
+		}
+		s.post(func() {
+			s.continuityScanning.Set(false)
+			if devsErr == nil && s.ctrl != nil {
+				s.audioDevs.Set(devs)
+				s.audioDevsLoaded.Set(true)
+			}
+			if err != nil {
+				s.continuityErr.Set(formatConnectionError(trBi(s.lang.Peek(), "Scan failed", "扫描失败"), err))
+				return
+			}
+			s.continuityReport.Set(report)
+			s.continuityHasReport.Set(true)
+			if notify {
+				lang := s.lang.Peek()
+				readyCount := 0
+				for _, d := range report.Devices {
+					if d.Status == ContinuityReady {
+						readyCount++
+					}
+				}
+				switch {
+				case readyCount > 0:
+					s.toast(trBi(lang, fmt.Sprintf("Found %d ready iPhone Continuity microphone(s)", readyCount), fmt.Sprintf("已发现 %d 个可用的 iPhone 连续互通麦克风", readyCount)))
+				case len(report.Devices) > 0:
+					s.toast(trBi(lang, fmt.Sprintf("Found %d Apple device(s) — wake iPhone Continuity to activate mic", len(report.Devices)), fmt.Sprintf("已扫描到 %d 台 Apple 设备，请唤醒连续互通麦克风", len(report.Devices))))
+				default:
+					s.toast(trBi(lang, "No nearby iPhone Continuity device found yet", "暂未扫描到附近的 iPhone 连续互通设备"))
+				}
+			}
+		})
+	})
+}
+
+func (s *appState) selectAudioDevice(devID, devName string) {
+	next := s.settingsDraft.Peek()
+	next.AudioDeviceID = devID
+	s.updateSettings(next, func() {
+		lang := s.lang.Peek()
+		s.toast(trBi(lang, "Switched microphone to "+devName, "已切换麦克风为："+devName))
 	})
 }
 
