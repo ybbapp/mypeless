@@ -1,30 +1,179 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"log"
+	"os"
+	"path/filepath"
+	"time"
 
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/style"
-	"github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/audio"
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/hotkey"
 	"github.com/ybbapp/mypeless/internal/i18n"
+	"github.com/ybbapp/mypeless/internal/llm"
+	"github.com/ybbapp/mypeless/internal/native"
+	"github.com/ybbapp/mypeless/internal/pipeline"
+	"github.com/ybbapp/mypeless/internal/storage"
+	"github.com/ybbapp/mypeless/internal/stt"
+	"github.com/ybbapp/mypeless/internal/ui"
+	"github.com/ybbapp/mypeless/internal/ui/overlay"
 )
 
 func main() {
-	mygo.App.WhenReady(func() {
-		mygo.NewWindow(mygo.WindowOptions{
-			Title:  "Mypeless",
-			Width:  720,
-			Height: 520,
-			Content: ui.View(func() {
-				ui.Column().Style(style.Of(style.Width(style.Fill), style.Height(style.Fill),
-					style.Align(style.Center), style.Justify(style.Center))).Children(func() {
-					ui.Text(i18n.T(domain.LanguageEnglish, "app.name"))
-				})
-			}),
-		})
-	})
-	if err := mygo.App.Run(); err != nil {
+	if err := run(mygo.App); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func run(app *mygo.Application) error {
+	if !app.RequestSingleInstanceLock() {
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var startupErr error
+	app.WhenReady(func() {
+		startupErr = startDesktop(ctx, app)
+		if startupErr != nil {
+			app.Quit()
+		}
+	})
+	return errors.Join(app.Run(), startupErr)
+}
+
+func databasePath() (string, error) {
+	if path := os.Getenv("MYPELESS_DB_PATH"); path != "" {
+		return path, nil
+	}
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", fmt.Errorf("locate application data directory: %w", err)
+	}
+	return filepath.Join(dir, "Mypeless", "mypeless.db"), nil
+}
+
+func startDesktop(parent context.Context, app *mygo.Application) error {
+	path, err := databasePath()
+	if err != nil {
+		return err
+	}
+	store, err := storage.NewSQLiteStore(path)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithCancel(parent)
+	secrets := native.NewKeychainSecretStore(app)
+	ctrl := pipeline.NewController(pipeline.Deps{
+		Store: store, Secrets: secrets,
+		Audio: audio.NewRecorder(), Hotkeys: hotkey.NewManager(),
+		Native: native.NewNativeBridge(),
+		STT:    stt.NewRegistry(secrets), LLM: llm.NewOpenAIClient(secrets),
+		OnOpenAtLoginChanged: app.SetOpenAtLogin,
+	})
+	app.OnWillQuit(func(*mygo.QuitEvent) {
+		cancel()
+		shutdown, finish := context.WithTimeout(context.Background(), 5*time.Second)
+		defer finish()
+		if err := errors.Join(ctrl.Stop(shutdown), store.Close()); err != nil {
+			log.Printf("shut down Mypeless: %v", err)
+		}
+	})
+
+	quitting := false
+	app.OnBeforeQuit(func(*mygo.QuitEvent) { quitting = true })
+	app.OnQuitCanceled(func() { quitting = false })
+
+	tr := &i18n.Translator{}
+	capsule, err := overlay.NewCapsuleController(app, ctrl, tr)
+	if err != nil {
+		return err
+	}
+	app.OnBeforeQuit(func(*mygo.QuitEvent) { capsule.Close() })
+	capsule.Start(ctx)
+
+	ask, err := overlay.NewAskController(app, ctrl, tr)
+	if err != nil {
+		return err
+	}
+	app.OnBeforeQuit(func(*mygo.QuitEvent) { ask.Close() })
+	ask.Start(ctx)
+
+	openAsk := func() {
+		go func() {
+			if err := ctrl.OpenAsk(ctx); err != nil {
+				log.Printf("open Ask: %v", err)
+			}
+		}()
+	}
+	navigator := &ui.Navigator{}
+	opts := ui.MainWindowOptions(ctrl, tr, ui.MainViewOptions{
+		Navigator: navigator, OnOpenAsk: openAsk,
+		PermissionService: ui.NewPermissionFlowService(ctrl),
+	})
+	opts.Hidden = true
+	window := mygo.NewWindow(opts)
+	window.OnClose(func(event *mygo.CloseEvent) {
+		if !quitting {
+			event.PreventDefault()
+			window.Hide()
+		}
+	})
+
+	showMain := func() {
+		if !quitting {
+			if window.IsMinimized() {
+				window.Restore()
+			}
+			window.Show()
+		}
+	}
+	openPage := func(page ui.Page) func() {
+		return func() {
+			navigator.Navigate(page)
+			showMain()
+		}
+	}
+
+	if _, err := ui.SetupTray(app, ctrl, tr, ui.TrayActions{
+		OnOpenMainWindow: showMain,
+		OnHideMainWindow: window.Hide,
+		OnOpenHistory:    openPage(ui.PageHistory),
+		OnOpenSettings:   openPage(ui.PageSettings),
+		OnOpenAsk:        openAsk,
+		OnQuit:           app.Quit,
+	}); err != nil {
+		return fmt.Errorf("set up menu bar: %w", err)
+	}
+
+	startHotkeys := func() {
+		if quitting {
+			return
+		}
+		err := ctrl.Start(ctx)
+		if err != nil && !errors.Is(err, domain.ErrBusy) && !errors.Is(err, domain.ErrPermissionRequired) {
+			log.Printf("start global hotkeys: %v", err)
+		}
+	}
+	app.OnDidBecomeActive(func() {
+		if quitting {
+			return
+		}
+		startHotkeys()
+		_, _ = ctrl.CheckPermissions(ctx)
+	})
+	app.OnActivate(func(bool) { showMain() })
+	app.OnSecondInstance(func([]string, string) { showMain() })
+
+	startHotkeys()
+	if !ctrl.Snapshot().Settings.StartMinimized {
+		showMain()
+	}
+	return nil
 }

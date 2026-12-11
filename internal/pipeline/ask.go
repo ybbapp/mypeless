@@ -13,10 +13,15 @@ import (
 // creating an ephemeral AskSession and publishing it in AppSnapshot.Ask.
 func (c *Controller) OpenAsk(ctx context.Context) error {
 	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return context.Canceled
+	}
 	settings := cloneSettings(c.snapshot.Settings)
 	prevCancel := c.askCancel
 	c.askCancel = nil
 	c.askGen++
+	gen := c.askGen
 	c.mu.Unlock()
 
 	if prevCancel != nil {
@@ -44,6 +49,10 @@ func (c *Controller) OpenAsk(ctx context.Context) error {
 	}
 
 	c.mu.Lock()
+	if c.stopped || c.askGen != gen || ctx.Err() != nil {
+		c.mu.Unlock()
+		return context.Canceled
+	}
 	c.snapshot.Ask = session
 	c.publishLocked()
 	c.mu.Unlock()
@@ -59,6 +68,10 @@ func (c *Controller) SubmitAsk(_ context.Context, sessionID, question string) er
 	}
 
 	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return context.Canceled
+	}
 	ask := c.snapshot.Ask
 	if ask == nil || ask.ID != sessionID {
 		c.mu.Unlock()
@@ -108,10 +121,9 @@ func (c *Controller) SubmitAsk(_ context.Context, sessionID, question string) er
 		Target:   ask.Target,
 		Messages: reqMessages,
 	}
+	c.workersWg.Add(1)
 	c.publishLocked()
 	c.mu.Unlock()
-
-	c.workersWg.Add(1)
 	go func() {
 		defer c.workersWg.Done()
 		defer askCancel()
@@ -218,6 +230,10 @@ func (c *Controller) CloseAsk(_ context.Context, sessionID string) error {
 // message using the target captured when the Ask session opened.
 func (c *Controller) ExecuteAskAction(ctx context.Context, request domain.AskActionRequest) (domain.InjectionResult, error) {
 	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return domain.InjectionResult{}, context.Canceled
+	}
 	ask := c.snapshot.Ask
 	if ask == nil || ask.ID != request.SessionID {
 		c.mu.Unlock()
@@ -240,7 +256,9 @@ func (c *Controller) ExecuteAskAction(ctx context.Context, request domain.AskAct
 
 	target := ask.Target
 	settings := cloneSettings(c.snapshot.Settings)
+	c.workersWg.Add(1)
 	c.mu.Unlock()
+	defer c.workersWg.Done()
 
 	switch request.Action {
 	case domain.AskCopy:
@@ -273,13 +291,17 @@ func (c *Controller) ExecuteAskAction(ctx context.Context, request domain.AskAct
 		if request.Action == domain.AskReplace {
 			injMode = domain.InjectReplaceSelection
 		}
-		res, err := c.deps.Native.InjectText(ctx, domain.InjectionRequest{
-			Target:           target,
-			Text:             msgText,
-			Mode:             injMode,
-			Method:           settings.OutputMethod,
-			ProtectClipboard: settings.ProtectClipboard,
-		})
+		res := domain.InjectionResult{Status: domain.OutputFailed}
+		err := domain.ErrTargetChanged
+		if target.ProcessID > 0 || target.BundleID != "" || target.TargetToken != "" {
+			res, err = c.deps.Native.InjectText(ctx, domain.InjectionRequest{
+				Target:           target,
+				Text:             msgText,
+				Mode:             injMode,
+				Method:           settings.OutputMethod,
+				ProtectClipboard: settings.ProtectClipboard,
+			})
+		}
 		if errors.Is(err, domain.ErrTargetChanged) {
 			c.mu.Lock()
 			if c.snapshot.Ask != nil && c.snapshot.Ask.ID == request.SessionID {

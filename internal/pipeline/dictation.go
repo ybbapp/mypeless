@@ -32,10 +32,16 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 	}
 
 	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return context.Canceled
+	}
 	if c.rec != nil || c.procActive {
 		c.mu.Unlock()
 		return domain.ErrBusy
 	}
+	c.workersWg.Add(1)
+	defer c.workersWg.Done()
 	settings := cloneSettings(c.snapshot.Settings)
 	c.resetGen++
 	c.mu.Unlock()
@@ -54,6 +60,10 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 
 	// Re-check concurrency after native capture before starting microphone.
 	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return context.Canceled
+	}
 	if c.rec != nil || c.procActive {
 		c.mu.Unlock()
 		return domain.ErrBusy
@@ -82,6 +92,14 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 	}
 
 	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		levelsCancel()
+		cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_, _ = c.deps.Audio.Stop(cleanup)
+		return context.Canceled
+	}
 	c.rec = rec
 	c.resetGen++
 	c.snapshot.Capsule = domain.CapsuleState{
@@ -107,11 +125,13 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 func (c *Controller) StopRecording(ctx context.Context) error {
 	c.mu.Lock()
 	rec := c.rec
-	if rec == nil || rec.stopping {
+	if c.stopped || rec == nil || rec.stopping {
 		c.mu.Unlock()
 		return fmt.Errorf("%w: no active recording", domain.ErrNotFound)
 	}
 	rec.stopping = true
+	c.workersWg.Add(1)
+	defer c.workersWg.Done()
 	settings := cloneSettings(c.snapshot.Settings)
 	c.mu.Unlock()
 

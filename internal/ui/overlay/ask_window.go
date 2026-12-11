@@ -52,7 +52,7 @@ type AskWindow struct {
 	started     bool
 	closing     bool
 	closed      bool
-	wasOpen     bool
+	sessionID   string
 }
 
 // NewAskController creates an AskWindow wired to app, ctrl, and tr.
@@ -186,17 +186,23 @@ func (aw *AskWindow) Start(ctx context.Context) {
 }
 
 func (aw *AskWindow) syncVisibility(snap domain.AppSnapshot) {
-	isOpen := snap.Ask != nil
+	var nextID string
+	if snap.Ask != nil {
+		nextID = snap.Ask.ID
+	}
 
 	aw.mu.Lock()
-	wasOpen := aw.wasOpen
-	aw.wasOpen = isOpen
+	if aw.win == nil || aw.sessionID == nextID {
+		aw.mu.Unlock()
+		return
+	}
+	aw.sessionID = nextID
 	aw.mu.Unlock()
 
-	if isOpen && !wasOpen {
-		aw.Show()
-	} else if !isOpen && wasOpen {
+	if nextID == "" {
 		aw.Hide()
+	} else {
+		aw.Show()
 	}
 }
 

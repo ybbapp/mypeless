@@ -752,7 +752,7 @@ func renderAskTargetChangedBanner(
 						)
 					ui.Text(func() string {
 						if copiedNotice.Get() {
-							return tr.T(lang(), "ask.targetChanged")
+							return tr.T(lang(), "ask.copied")
 						}
 						return tr.T(lang(), "ask.copyAnswer")
 					}).

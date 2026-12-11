@@ -19,6 +19,7 @@ type TrayActions struct {
 	Icon             []byte
 	IconIsTemplate   bool
 	OnOpenMainWindow func()
+	OnHideMainWindow func()
 	OnOpenHistory    func()
 	OnOpenSettings   func()
 	OnOpenAsk        func()
@@ -31,6 +32,7 @@ type traySnapshotView struct {
 	RecordStop   bool
 	RecordEnable bool
 	OpenLabel    string
+	HideLabel    string
 	AskLabel     string
 	AskVisible   bool
 	HistoryLabel string
@@ -62,6 +64,7 @@ func computeTrayView(tr *i18n.Translator, snap domain.AppSnapshot) traySnapshotV
 		RecordStop:   recordStop,
 		RecordEnable: recordEnabled,
 		OpenLabel:    t(tr, lang, "tray.open"),
+		HideLabel:    t(tr, lang, "tray.hideWindow"),
 		AskLabel:     t(tr, lang, "tray.ask"),
 		AskVisible:   snap.Settings.AskEnabled,
 		HistoryLabel: t(tr, lang, "tray.history"),
@@ -100,6 +103,16 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 		Click: func(*mygo.MenuItem, *mygo.Window) {
 			if actions.OnOpenMainWindow != nil {
 				actions.OnOpenMainWindow()
+			}
+		},
+	}
+	hideItem := &mygo.MenuItem{
+		ID:     "hide",
+		Label:  view.HideLabel,
+		Hidden: actions.OnHideMainWindow == nil,
+		Click: func(*mygo.MenuItem, *mygo.Window) {
+			if actions.OnHideMainWindow != nil {
+				actions.OnHideMainWindow()
 			}
 		},
 	}
@@ -176,6 +189,7 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 		statusItem,
 		mygo.Separator(),
 		openItem,
+		hideItem,
 		recordItem,
 		askItem,
 		historyItem,
@@ -221,6 +235,7 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 					next := computeTrayView(tr, snap)
 					statusItem.SetLabel(next.StatusLabel)
 					openItem.SetLabel(next.OpenLabel)
+					hideItem.SetLabel(next.HideLabel)
 					recordItem.SetLabel(next.RecordLabel)
 					recordItem.SetEnabled(next.RecordEnable)
 					askItem.SetLabel(next.AskLabel)

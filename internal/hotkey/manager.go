@@ -93,7 +93,9 @@ func (m *manager) UpdateConfig(ctx context.Context, config domain.HotkeyConfig) 
 	}
 	s := m.session
 	if s == nil {
-		return domain.ErrNotFound
+		// Settings can be saved before macOS grants permission to start the tap.
+		// The next Start receives the persisted bindings from the controller.
+		return nil
 	}
 	// The tap listens for every keyboard transition, so updates can verify
 	// it is still working and exchange the matcher configuration in place.

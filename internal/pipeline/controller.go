@@ -55,6 +55,7 @@ type Controller struct {
 	mu       sync.Mutex
 	snapshot domain.AppSnapshot
 	resetGen uint64
+	stopped  bool
 
 	rec        *recordingSession
 	procActive bool
@@ -70,6 +71,7 @@ type Controller struct {
 
 	lifeMu    sync.Mutex
 	running   bool
+	stopping  bool
 	lifeCtx   context.Context
 	lifeStop  context.CancelFunc
 	hotkeyWg  sync.WaitGroup
@@ -101,7 +103,10 @@ func NewController(deps Deps) *Controller {
 		}
 	}
 
+	lifeCtx, lifeStop := context.WithCancel(context.Background())
 	return &Controller{
+		lifeCtx:           lifeCtx,
+		lifeStop:          lifeStop,
 		deps:              deps,
 		now:               clock,
 		successResetDelay: resetDelay,
@@ -118,10 +123,10 @@ func NewController(deps Deps) *Controller {
 	}
 }
 
-// Start begins listening for global hotkey events until Stop is called or ctx cancels.
+// Start begins listening for global hotkey events until Stop is called. The context covers registration.
 func (c *Controller) Start(ctx context.Context) error {
 	c.lifeMu.Lock()
-	if c.running {
+	if c.running || c.stopping {
 		c.lifeMu.Unlock()
 		return domain.ErrBusy
 	}
@@ -137,12 +142,16 @@ func (c *Controller) Start(ctx context.Context) error {
 		}
 	}
 
-	lifeCtx, lifeCancel := context.WithCancel(context.Background())
-	c.lifeCtx = lifeCtx
-	c.lifeStop = lifeCancel
+	if c.lifeCtx.Err() != nil {
+		c.lifeCtx, c.lifeStop = context.WithCancel(context.Background())
+	}
+	c.mu.Lock()
+	c.stopped = false
+	c.mu.Unlock()
 	c.running = true
 
 	if c.deps.Hotkeys != nil {
+		lifeCtx := c.lifeCtx
 		events := c.deps.Hotkeys.Events()
 		c.hotkeyWg.Add(1)
 		go func() {
@@ -151,8 +160,6 @@ func (c *Controller) Start(ctx context.Context) error {
 		}()
 	}
 
-	// Cancel lifecycle if caller's Start ctx is cancelled? No: Start's ctx covers
-	// registration; Stop(ctx) shuts down the loop.
 	c.lifeMu.Unlock()
 	return nil
 }
@@ -160,17 +167,18 @@ func (c *Controller) Start(ctx context.Context) error {
 // Stop shuts down the hotkey loop and cancels active background interactions.
 func (c *Controller) Stop(ctx context.Context) error {
 	c.lifeMu.Lock()
-	if !c.running {
+	if c.stopping {
 		c.lifeMu.Unlock()
-		return nil
+		return domain.ErrBusy
 	}
-	lifeStop := c.lifeStop
+	wasRunning := c.running
 	c.running = false
+	c.stopping = true
+	c.lifeStop()
+	c.mu.Lock()
+	c.stopped = true
+	c.mu.Unlock()
 	c.lifeMu.Unlock()
-
-	if lifeStop != nil {
-		lifeStop()
-	}
 
 	_ = c.CancelRecording(ctx)
 	c.mu.Lock()
@@ -181,7 +189,7 @@ func (c *Controller) Stop(ctx context.Context) error {
 	c.mu.Unlock()
 
 	var hotkeyErr error
-	if c.deps.Hotkeys != nil {
+	if wasRunning && c.deps.Hotkeys != nil {
 		hotkeyErr = c.deps.Hotkeys.Stop(ctx)
 	}
 
@@ -189,6 +197,9 @@ func (c *Controller) Stop(ctx context.Context) error {
 	go func() {
 		c.hotkeyWg.Wait()
 		c.workersWg.Wait()
+		c.lifeMu.Lock()
+		c.stopping = false
+		c.lifeMu.Unlock()
 		close(done)
 	}()
 
