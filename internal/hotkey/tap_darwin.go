@@ -189,8 +189,14 @@ func (t *macTap) run(ready chan<- error) {
 func (t *macTap) check() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.port == 0 || !t.api.preflight() || !t.api.enabled(t.port) {
+	if t.port == 0 || !t.api.preflight() {
 		return fmt.Errorf("%w: keyboard event tap is unavailable", domain.ErrPermissionRequired)
+	}
+	if !t.api.enabled(t.port) {
+		t.api.enable(t.port, true)
+		if !t.api.enabled(t.port) {
+			return fmt.Errorf("%w: keyboard event tap is unavailable", domain.ErrPermissionRequired)
+		}
 	}
 	return nil
 }

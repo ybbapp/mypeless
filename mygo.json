@@ -2,7 +2,7 @@
   "name": "Mypeless",
   "identifier": "dev.ybbapp.mypeless",
   "slug": "mypeless",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "out": "build",
   "icon": "icon/app.png",
   "macos": {
