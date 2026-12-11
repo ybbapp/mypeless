@@ -1,10 +1,10 @@
 package storage
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -211,78 +211,84 @@ func TestHistoryPruneMaxAgeDays(t *testing.T) {
 	}
 }
 
-func TestDictionaryStoreCRUDImportPreviewAndExport(t *testing.T) {
-	ctx := context.Background()
-	store, err := NewSQLiteStore(":memory:")
+func TestSQLiteStoreReopensLegacyDatabase(t *testing.T) {
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	legacy, err := NewSQLiteStore(dbPath)
 	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	_, err = legacy.db.ExecContext(ctx, `
+		CREATE TABLE dictionary_entries (word TEXT NOT NULL);
+		CREATE TABLE correction_rules (pattern TEXT NOT NULL);
+		INSERT INTO dictionary_entries VALUES ('Legacy word');
+		INSERT INTO correction_rules VALUES ('Legacy pattern');
+		ALTER TABLE scenes ADD COLUMN dictionary_terms TEXT NOT NULL DEFAULT '[]';
+		INSERT INTO scenes (id, kind, name, prompt, dictionary_terms, updated_at)
+		VALUES ('legacy', 'custom', 'Old scene', 'Be brief.', '["Legacy word"]', 1);
+		INSERT INTO history (id, created_at, raw_text, processed_text)
+		VALUES (1, 1, 'original', 'Original.');
+		INSERT INTO app_style_rules (id, bundle_id, scene_id, instructions)
+		VALUES (1, 'com.apple.mail', 'legacy', 'Be polite.');
+		INSERT INTO settings (id, data, updated_at)
+		VALUES (1, '{"language":"zh-CN","askEnabled":true,"hotkeys":{"bindings":[{"mode":"ask","key":"Space"},{"mode":"ptt","modifiers":["fn"]}]}}', 1);
+	`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
 	}
 	defer store.Close()
-
-	word, err := store.CreateDictionaryEntry(ctx, domain.DictionaryEntry{
-		Word:          "Kubernetes",
-		Category:      "infra",
-		Weight:        1.5,
-		Pronunciation: "k8s",
-		Aliases:       []string{"k8s", "kube"},
-	})
-	if err != nil {
-		t.Fatalf("CreateDictionaryEntry: %v", err)
+	settings, err := store.LoadSettings(ctx)
+	if err != nil || settings.Language != "zh-CN" || len(settings.Hotkeys.Bindings) != 1 || settings.Hotkeys.Bindings[0].Mode != domain.HotkeyPTT {
+		t.Fatalf("legacy settings = %+v, err=%v", settings, err)
 	}
-	corr, err := store.CreateCorrection(ctx, domain.CorrectionRule{
-		Pattern:     "k8",
-		Replacement: "Kubernetes",
-		Enabled:     true,
-	})
-	if err != nil {
-		t.Fatalf("CreateCorrection: %v", err)
+	settings.STT.Languages = []string{"auto", "zh-CN"}
+	settings.PhoneMicID = "lan-mic"
+	if err := store.SaveSettings(ctx, settings); err != nil {
+		t.Fatal(err)
 	}
-
-	word.Weight = 2.0
-	if _, err := store.UpdateDictionaryEntry(ctx, word); err != nil {
-		t.Fatalf("UpdateDictionaryEntry: %v", err)
+	if saved, err := store.LoadSettings(ctx); err != nil || saved.PhoneMicID != settings.PhoneMicID || !slices.Equal(saved.STT.Languages, settings.STT.Languages) {
+		t.Fatalf("updated settings = %+v, err=%v", saved, err)
 	}
-	corr.Enabled = false
-	if _, err := store.UpdateCorrection(ctx, corr); err != nil {
-		t.Fatalf("UpdateCorrection: %v", err)
+	history, err := store.GetHistory(ctx, 1)
+	if err != nil || history.RawText != "original" || history.ProcessedText != "Original." {
+		t.Fatalf("legacy history = %+v, err=%v", history, err)
 	}
-
-	payload := `{"version":1,"words":[{"word":"Kubernetes"},{"word":"MyGo"}],"corrections":[{"pattern":"my go","replacement":"MyGo","enabled":true}]}`
-
-	// Preview does not write.
-	previewReport, err := store.ImportDictionary(ctx, domain.DictionaryJSON, strings.NewReader(payload), true)
-	if err != nil {
-		t.Fatalf("ImportDictionary preview: %v", err)
+	history.ProcessedText = "Updated."
+	if _, err := store.UpdateHistory(ctx, history); err != nil {
+		t.Fatal(err)
 	}
-	if previewReport.Accepted != 2 || previewReport.SkippedDuplicates != 1 {
-		t.Fatalf("unexpected preview report: %+v", previewReport)
+	scene, err := store.GetScene(ctx, "legacy")
+	if err != nil || scene.Prompt != "Be brief." {
+		t.Fatalf("legacy scene = %+v, err=%v", scene, err)
 	}
-	words, _ := store.ListDictionary(ctx)
-	if len(words) != 1 {
-		t.Fatalf("preview should not persist words, got %d", len(words))
+	scene.Prompt = "Be concise."
+	if _, err := store.SaveScene(ctx, scene); err != nil {
+		t.Fatal(err)
 	}
-
-	// Commit import.
-	commitReport, err := store.ImportDictionary(ctx, domain.DictionaryJSON, strings.NewReader(payload), false)
-	if err != nil {
-		t.Fatalf("ImportDictionary commit: %v", err)
+	if _, err := store.SaveScene(ctx, domain.Scene{Name: "New scene", Prompt: "Be clear."}); err != nil {
+		t.Fatal(err)
 	}
-	if commitReport.Accepted != 2 || commitReport.SkippedDuplicates != 1 {
-		t.Fatalf("unexpected commit report: %+v", commitReport)
+	rule, err := store.GetAppStyleRule(ctx, 1)
+	if err != nil || rule.SceneID != "legacy" || rule.Instructions != "Be polite." {
+		t.Fatalf("legacy rule = %+v, err=%v", rule, err)
 	}
-
-	words, _ = store.ListDictionary(ctx)
-	corrs, _ := store.ListCorrections(ctx)
-	if len(words) != 2 || len(corrs) != 2 {
-		t.Fatalf("expected 2 words & 2 corrections, got %d & %d", len(words), len(corrs))
+	rule.Instructions = "Be friendly."
+	if _, err := store.SaveAppStyleRule(ctx, rule); err != nil {
+		t.Fatal(err)
 	}
-
-	var csvOut bytes.Buffer
-	if err := store.ExportDictionary(ctx, domain.DictionaryCSV, &csvOut); err != nil {
-		t.Fatalf("ExportDictionary CSV: %v", err)
-	}
-	if !strings.Contains(csvOut.String(), "MyGo") || !strings.Contains(csvOut.String(), "my go") {
-		t.Fatalf("unexpected CSV export: %s", csvOut.String())
+	var word, pattern, terms string
+	if err := store.db.QueryRowContext(ctx, `
+		SELECT word, pattern, dictionary_terms FROM dictionary_entries, correction_rules, scenes WHERE scenes.id = 'legacy'
+	`).Scan(&word, &pattern, &terms); err != nil || word != "Legacy word" || pattern != "Legacy pattern" || terms != `["Legacy word"]` {
+		t.Fatalf("old dictionary data changed: word=%q pattern=%q terms=%q err=%v", word, pattern, terms, err)
 	}
 }
 

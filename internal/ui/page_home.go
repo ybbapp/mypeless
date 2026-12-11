@@ -103,9 +103,6 @@ func renderHomeCapsuleCard(s *appState, lang domain.Language) {
 					return t(s.tr, lang, "home.startRecording")
 				}).OnClick(s.toggleRecording)
 
-				mygoui.Show(func() bool { return s.snap.Get().Settings.AskEnabled }, func() {
-					mygoui.Button(t(s.tr, lang, "nav.ask")).OnClick(s.openAsk)
-				})
 			})
 		})
 
@@ -209,10 +206,6 @@ func renderHomeConfigCard(s *appState, lang domain.Language) {
 				func() string {
 					hk := s.snap.Get().Settings.Hotkeys
 					ptt, _ := findHotkeyBinding(hk, domain.HotkeyPTT)
-					ask, hasAsk := findHotkeyBinding(hk, domain.HotkeyAsk)
-					if hasAsk {
-						return fmt.Sprintf("%s / Ask: %s", formatHotkeyBinding(ptt), formatHotkeyBinding(ask))
-					}
 					return formatHotkeyBinding(ptt)
 				},
 			)

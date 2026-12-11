@@ -62,7 +62,6 @@ func renderScenesMasterDetail(s *appState, lang domain.Language) {
 	editName := mygoui.NewSignal("")
 	editDesc := mygoui.NewSignal("")
 	editPrompt := mygoui.NewSignal("")
-	editTerms := mygoui.NewSignal("")
 	editBuiltin := mygoui.NewSignal(false)
 	editKind := mygoui.NewSignal(domain.SceneCustom)
 
@@ -72,7 +71,6 @@ func renderScenesMasterDetail(s *appState, lang domain.Language) {
 		editName.Set(sceneDisplayName(s.tr, lang, sc))
 		editDesc.Set(sceneDisplayDesc(s.tr, lang, sc))
 		editPrompt.Set(sc.Prompt)
-		editTerms.Set(strings.Join(sc.DictionaryTerms, ", "))
 		editBuiltin.Set(sc.Builtin)
 		editKind.Set(sc.Kind)
 	}
@@ -101,24 +99,17 @@ func renderScenesMasterDetail(s *appState, lang domain.Language) {
 		if name == "" {
 			return
 		}
-		var terms []string
-		for _, part := range strings.Split(editTerms.Peek(), ",") {
-			if trm := strings.TrimSpace(part); trm != "" {
-				terms = append(terms, trm)
-			}
-		}
 		id := selectedSceneID.Peek()
 		if creatingNew.Peek() {
 			id = ""
 		}
 		sc := domain.Scene{
-			ID:              id,
-			Kind:            editKind.Peek(),
-			Name:            name,
-			Description:     strings.TrimSpace(editDesc.Peek()),
-			Prompt:          editPrompt.Peek(),
-			DictionaryTerms: terms,
-			Builtin:         editBuiltin.Peek(),
+			ID:          id,
+			Kind:        editKind.Peek(),
+			Name:        name,
+			Description: strings.TrimSpace(editDesc.Peek()),
+			Prompt:      editPrompt.Peek(),
+			Builtin:     editBuiltin.Peek(),
 		}
 		s.runAsync(func() {
 			saved, err := s.ctrl.SaveScene(s.ctx, sc)
@@ -163,7 +154,6 @@ func renderScenesMasterDetail(s *appState, lang domain.Language) {
 					editName.Set("")
 					editDesc.Set("")
 					editPrompt.Set("")
-					editTerms.Set("")
 					editBuiltin.Set(false)
 					editKind.Set(domain.SceneCustom)
 				})
@@ -245,10 +235,6 @@ func renderScenesMasterDetail(s *appState, lang domain.Language) {
 					mygoui.Column().Style(style.Gap(4)).Children(func() {
 						mygoui.Text(t(s.tr, lang, "scenes.prompt")).Style(smallLabelStyle)
 						mygoui.TextArea(editPrompt).Label(t(s.tr, lang, "scenes.prompt")).Style(style.Height(150))
-					})
-					mygoui.Column().Style(style.Gap(4)).Children(func() {
-						mygoui.Text(t(s.tr, lang, "dictionary.words")).Style(smallLabelStyle)
-						mygoui.TextInput(editTerms).Placeholder(t(s.tr, lang, "dictionary.aliasesHint")).Label(t(s.tr, lang, "dictionary.words"))
 					})
 
 					mygoui.Row().Style(style.Direction(style.Horizontal), style.Justify(style.End), style.Gap(8)).Children(func() {

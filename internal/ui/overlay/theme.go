@@ -1,4 +1,4 @@
-// Package overlay implements Mypeless's native floating Capsule and Ask panel overlays.
+// Package overlay implements Mypeless's native floating Capsule overlay.
 package overlay
 
 import (
@@ -52,7 +52,6 @@ var (
 
 	colorModePTT       = style.LightDark(style.Hex("#EF4444"), style.Hex("#F43F5E"))
 	colorModeTranslate = style.LightDark(style.Hex("#6366F1"), style.Hex("#818CF8"))
-	colorModeAsk       = style.LightDark(style.Hex("#0EA5E9"), style.Hex("#38BDF8"))
 )
 
 func overlayLightTheme() *ui.Theme {
@@ -114,8 +113,6 @@ func modeAccentColor(mode domain.HotkeyMode) style.Color {
 	switch mode {
 	case domain.HotkeyTranslate:
 		return colorModeTranslate
-	case domain.HotkeyAsk:
-		return colorModeAsk
 	default:
 		return colorModePTT
 	}

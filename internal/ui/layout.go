@@ -83,7 +83,6 @@ func renderWorkspace(s *appState) {
 				mygoui.Sidebar(sbSelected, func() {
 					mygoui.SidebarItem(string(PageHome), icons.home, t(s.tr, lang, "nav.home"))
 					mygoui.SidebarItem(string(PageHistory), icons.history, t(s.tr, lang, "nav.history"))
-					mygoui.SidebarItem(string(PageDictionary), icons.dictionary, t(s.tr, lang, "nav.dictionary"))
 					mygoui.SidebarItem(string(PageScenes), icons.scenes, t(s.tr, lang, "nav.scenes"))
 					mygoui.SidebarItem(string(PageSettings), icons.settings, t(s.tr, lang, "nav.settings"))
 				}).Label(t(s.tr, lang, "nav.mainNavigation")).Style(
@@ -93,7 +92,7 @@ func renderWorkspace(s *appState) {
 					style.Padding(6, 10),
 				)
 
-				// Sidebar footer: live capsule status & Ask trigger
+				// Sidebar footer: live capsule status
 				mygoui.Column().Style(
 					style.Padding(12),
 					style.Gap(8),
@@ -125,11 +124,6 @@ func renderWorkspace(s *appState) {
 						}).Style(style.FontSize(12), style.FontWeight(style.Medium), style.Grow(1), style.SingleLine(true))
 					})
 
-					mygoui.Show(func() bool { return s.snap.Get().Settings.AskEnabled }, func() {
-						mygoui.Button(t(s.tr, lang, "nav.ask")).
-							Style(style.Width(style.Fill)).
-							OnClick(s.openAsk)
-					})
 				})
 			})
 
@@ -196,8 +190,6 @@ func renderWorkspace(s *appState) {
 						switch p {
 						case PageHistory:
 							renderHistoryPage(s, lang)
-						case PageDictionary:
-							renderDictionaryPage(s, lang)
 						case PageScenes:
 							renderScenesPage(s, lang)
 						case PageSettings:
@@ -216,8 +208,6 @@ func pageTitleFor(tr *i18n.Translator, lang domain.Language, p Page) string {
 	switch p {
 	case PageHistory:
 		return t(tr, lang, "history.title")
-	case PageDictionary:
-		return t(tr, lang, "dictionary.title")
 	case PageScenes:
 		return t(tr, lang, "scenes.title")
 	case PageSettings:

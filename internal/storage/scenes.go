@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -19,7 +18,7 @@ import (
 // followed by custom scenes.
 func (s *SQLiteStore) ListScenes(ctx context.Context) ([]domain.Scene, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, kind, name, description, prompt, dictionary_terms, builtin, updated_at
+		SELECT id, kind, name, description, prompt, builtin, updated_at
 		FROM scenes
 		ORDER BY updated_at ASC, id ASC
 	`)
@@ -67,7 +66,7 @@ func (s *SQLiteStore) GetScene(ctx context.Context, id string) (domain.Scene, er
 	}
 
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, kind, name, description, prompt, dictionary_terms, builtin, updated_at
+		SELECT id, kind, name, description, prompt, builtin, updated_at
 		FROM scenes
 		WHERE id = ?
 	`, id)
@@ -127,20 +126,14 @@ func (s *SQLiteStore) SaveScene(ctx context.Context, scene domain.Scene) (domain
 		}
 	}
 
-	termsJSON, err := encodeStringSlice(scene.DictionaryTerms)
-	if err != nil {
-		return domain.Scene{}, err
-	}
-
-	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO scenes (id, kind, name, description, prompt, dictionary_terms, builtin, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO scenes (id, kind, name, description, prompt, builtin, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			kind = excluded.kind,
 			name = excluded.name,
 			description = excluded.description,
 			prompt = excluded.prompt,
-			dictionary_terms = excluded.dictionary_terms,
 			builtin = excluded.builtin,
 			updated_at = excluded.updated_at
 	`,
@@ -149,7 +142,6 @@ func (s *SQLiteStore) SaveScene(ctx context.Context, scene domain.Scene) (domain
 		scene.Name,
 		scene.Description,
 		scene.Prompt,
-		termsJSON,
 		boolToInt(scene.Builtin),
 		now.UnixNano(),
 	)
@@ -301,7 +293,7 @@ func (s *SQLiteStore) DeleteAppStyleRule(ctx context.Context, id int64) error {
 
 func scanScene(row rowScanner) (domain.Scene, error) {
 	var sc domain.Scene
-	var kind, termsJSON string
+	var kind string
 	var builtin int
 	var updatedAtNs int64
 
@@ -311,7 +303,6 @@ func scanScene(row rowScanner) (domain.Scene, error) {
 		&sc.Name,
 		&sc.Description,
 		&sc.Prompt,
-		&termsJSON,
 		&builtin,
 		&updatedAtNs,
 	); err != nil {
@@ -320,11 +311,6 @@ func scanScene(row rowScanner) (domain.Scene, error) {
 	sc.Kind = domain.SceneKind(kind)
 	sc.Builtin = builtin != 0
 	sc.UpdatedAt = time.Unix(0, updatedAtNs).UTC()
-	if termsJSON != "" {
-		if err := json.Unmarshal([]byte(termsJSON), &sc.DictionaryTerms); err != nil {
-			return domain.Scene{}, fmt.Errorf("decode scene terms: %w", err)
-		}
-	}
 	return sc, nil
 }
 

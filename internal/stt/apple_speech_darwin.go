@@ -245,13 +245,6 @@ func configureSpeechRequest(request objc.ID, opts domain.TranscribeOptions) erro
 		}
 		request.Send(appleSelector("setRequiresOnDeviceRecognition:"), true)
 	}
-	if terms := vocabulary(opts.Vocabulary); len(terms) > 0 && appleResponds(request, "setContextualStrings:") {
-		array := objc.ID(objc.GetClass("NSMutableArray")).Send(appleSelector("arrayWithCapacity:"), uintptr(len(terms)))
-		for _, term := range terms {
-			array.Send(appleSelector("addObject:"), appleString(term))
-		}
-		request.Send(appleSelector("setContextualStrings:"), array)
-	}
 
 	return nil
 }

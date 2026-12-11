@@ -2,7 +2,6 @@ package overlay
 
 import (
 	"context"
-	"io"
 	"sync"
 	"testing"
 	"time"
@@ -11,26 +10,15 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
-type fakeSubmitCall struct {
-	SessionID string
-	Question  string
-}
-
 type fakeController struct {
-	mu       sync.Mutex
-	snap     domain.AppSnapshot
-	subs     map[int]chan domain.AppSnapshot
-	nextSub  int
-	actionFn func(ctx context.Context, req domain.AskActionRequest) (domain.InjectionResult, error)
+	mu      sync.Mutex
+	snap    domain.AppSnapshot
+	subs    map[int]chan domain.AppSnapshot
+	nextSub int
 
-	startCalls   []domain.HotkeyMode
-	stopCalls    int
-	cancelCalls  int
-	openAskCalls int
-	submitCalls  []fakeSubmitCall
-	cancelAskIDs []string
-	closeAskIDs  []string
-	actionCalls  []domain.AskActionRequest
+	startCalls  []domain.HotkeyMode
+	stopCalls   int
+	cancelCalls int
 }
 
 func newFakeController(initial domain.AppSnapshot) *fakeController {
@@ -110,18 +98,6 @@ func cloneSnapshot(s domain.AppSnapshot) domain.AppSnapshot {
 		copy(lv, s.Capsule.Levels)
 		s.Capsule.Levels = lv
 	}
-	if s.Ask != nil {
-		askCopy := *s.Ask
-		if s.Ask.Messages != nil {
-			askCopy.Messages = make([]domain.AskMessage, len(s.Ask.Messages))
-			copy(askCopy.Messages, s.Ask.Messages)
-		}
-		if s.Ask.Actions != nil {
-			askCopy.Actions = make([]domain.AskAction, len(s.Ask.Actions))
-			copy(askCopy.Actions, s.Ask.Actions)
-		}
-		s.Ask = &askCopy
-	}
 	return s
 }
 
@@ -146,44 +122,8 @@ func (f *fakeController) CancelRecording(_ context.Context) error {
 	return nil
 }
 
-func (f *fakeController) OpenAsk(_ context.Context) error {
-	f.mu.Lock()
-	f.openAskCalls++
-	f.mu.Unlock()
-	return nil
-}
-
-func (f *fakeController) SubmitAsk(_ context.Context, sessionID, question string) error {
-	f.mu.Lock()
-	f.submitCalls = append(f.submitCalls, fakeSubmitCall{SessionID: sessionID, Question: question})
-	f.mu.Unlock()
-	return nil
-}
-
-func (f *fakeController) CancelAsk(_ context.Context, sessionID string) error {
-	f.mu.Lock()
-	f.cancelAskIDs = append(f.cancelAskIDs, sessionID)
-	f.mu.Unlock()
-	return nil
-}
-
-func (f *fakeController) CloseAsk(_ context.Context, sessionID string) error {
-	f.mu.Lock()
-	f.closeAskIDs = append(f.closeAskIDs, sessionID)
-	f.mu.Unlock()
-	return nil
-}
-
-func (f *fakeController) ExecuteAskAction(ctx context.Context, request domain.AskActionRequest) (domain.InjectionResult, error) {
-	f.mu.Lock()
-	f.actionCalls = append(f.actionCalls, request)
-	fn := f.actionFn
-	f.mu.Unlock()
-	if fn != nil {
-		return fn(ctx, request)
-	}
-	return domain.InjectionResult{Status: domain.OutputCopied}, nil
-}
+func (f *fakeController) SkipPolish(context.Context) error       { return nil }
+func (f *fakeController) CycleSTTLanguage(context.Context) error { return nil }
 
 func (f *fakeController) UpdateSettings(_ context.Context, settings domain.Settings) error {
 	f.Publish(func(s *domain.AppSnapshot) { s.Settings = settings })
@@ -205,7 +145,7 @@ func (f *fakeController) ListAudioDevices(context.Context) ([]domain.AudioDevice
 }
 func (f *fakeController) HasCredential(context.Context, string) (bool, error) { return false, nil }
 func (f *fakeController) SetCredential(context.Context, string, []byte) error { return nil }
-func (f *fakeController) DeleteCredential(context.Context, string) error    { return nil }
+func (f *fakeController) DeleteCredential(context.Context, string) error      { return nil }
 func (f *fakeController) TestSTTConnection(context.Context, domain.STTConfig) error {
 	return nil
 }
@@ -243,39 +183,6 @@ func (f *fakeController) HistoryStats(context.Context, domain.HistoryQuery) (dom
 	return domain.HistoryStats{}, nil
 }
 
-func (f *fakeController) ListDictionary(context.Context) ([]domain.DictionaryEntry, error) {
-	return nil, nil
-}
-func (f *fakeController) GetDictionaryEntry(context.Context, int64) (domain.DictionaryEntry, error) {
-	return domain.DictionaryEntry{}, domain.ErrNotFound
-}
-func (f *fakeController) CreateDictionaryEntry(context.Context, domain.DictionaryEntry) (domain.DictionaryEntry, error) {
-	return domain.DictionaryEntry{}, nil
-}
-func (f *fakeController) UpdateDictionaryEntry(context.Context, domain.DictionaryEntry) (domain.DictionaryEntry, error) {
-	return domain.DictionaryEntry{}, nil
-}
-func (f *fakeController) DeleteDictionaryEntry(context.Context, int64) error { return nil }
-func (f *fakeController) ListCorrections(context.Context) ([]domain.CorrectionRule, error) {
-	return nil, nil
-}
-func (f *fakeController) GetCorrection(context.Context, int64) (domain.CorrectionRule, error) {
-	return domain.CorrectionRule{}, domain.ErrNotFound
-}
-func (f *fakeController) CreateCorrection(context.Context, domain.CorrectionRule) (domain.CorrectionRule, error) {
-	return domain.CorrectionRule{}, nil
-}
-func (f *fakeController) UpdateCorrection(context.Context, domain.CorrectionRule) (domain.CorrectionRule, error) {
-	return domain.CorrectionRule{}, nil
-}
-func (f *fakeController) DeleteCorrection(context.Context, int64) error { return nil }
-func (f *fakeController) ImportDictionary(context.Context, domain.DictionaryFormat, io.Reader, bool) (domain.DictionaryImportReport, error) {
-	return domain.DictionaryImportReport{}, nil
-}
-func (f *fakeController) ExportDictionary(context.Context, domain.DictionaryFormat, io.Writer) error {
-	return nil
-}
-
 func (f *fakeController) ListScenes(context.Context) ([]domain.Scene, error) { return nil, nil }
 func (f *fakeController) GetScene(context.Context, string) (domain.Scene, error) {
 	return domain.Scene{}, domain.ErrNotFound
@@ -300,30 +207,6 @@ func (f *fakeController) CancelCalls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.cancelCalls
-}
-
-func (f *fakeController) SubmitCalls() []fakeSubmitCall {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]fakeSubmitCall(nil), f.submitCalls...)
-}
-
-func (f *fakeController) CancelAskCalls() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]string(nil), f.cancelAskIDs...)
-}
-
-func (f *fakeController) CloseAskCalls() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]string(nil), f.closeAskIDs...)
-}
-
-func (f *fakeController) ActionCalls() []domain.AskActionRequest {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]domain.AskActionRequest(nil), f.actionCalls...)
 }
 
 func waitUntil(t *testing.T, tester *ui.Tester, timeout time.Duration, cond func() bool) {

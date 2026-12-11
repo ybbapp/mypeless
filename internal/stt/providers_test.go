@@ -76,7 +76,7 @@ func TestOpenAITranscriptionAndProbe(t *testing.T) {
 		defer r.MultipartForm.RemoveAll()
 		assertField(t, "model", r.FormValue("model"), "gpt-4o-mini-transcribe")
 		assertField(t, "language", r.FormValue("language"), "en")
-		assertField(t, "prompt", r.FormValue("prompt"), "Mypeless, Go Tools")
+		assertField(t, "prompt", r.FormValue("prompt"), "")
 		assertField(t, "format", r.FormValue("response_format"), "json")
 		file, info, err := r.FormFile("file")
 		if err != nil {
@@ -138,7 +138,7 @@ func TestDeepgramTranscriptionAndProbe(t *testing.T) {
 		query := r.URL.Query()
 		assertField(t, "smart format", query.Get("smart_format"), "true")
 		assertField(t, "punctuate", query.Get("punctuate"), "true")
-		model, hint := query.Get("model"), "keyterm"
+		model := query.Get("model")
 		switch model {
 		case "nova-3":
 			assertField(t, "language", query.Get("language"), "en-US")
@@ -146,12 +146,8 @@ func TestDeepgramTranscriptionAndProbe(t *testing.T) {
 		case "nova-2":
 			assertField(t, "language", query.Get("language"), "")
 			assertField(t, "detect language", query.Get("detect_language"), "true")
-			hint = "keywords"
 		default:
 			t.Errorf("unexpected Deepgram model %q", model)
-		}
-		if !slices.Equal(query[hint], []string{"Mypeless", "Go Tools"}) {
-			t.Errorf("vocabulary = %v", query[hint])
 		}
 		fmt.Fprint(w, `{"results":{"channels":[{"detected_language":"en","alternatives":[{"transcript":"Hello Mypeless"}]}]}}`)
 	}))
@@ -172,8 +168,6 @@ type testAssemblyBody struct {
 	SpeechModels      []string `json:"speech_models"`
 	LanguageCode      string   `json:"language_code"`
 	LanguageDetection bool     `json:"language_detection"`
-	WordBoost         []string `json:"word_boost"`
-	KeytermsPrompt    []string `json:"keyterms_prompt"`
 }
 
 func TestAssemblyAITranscriptionAndProbe(t *testing.T) {
@@ -194,16 +188,14 @@ func TestAssemblyAITranscriptionAndProbe(t *testing.T) {
 			job := readJSON[testAssemblyBody](t, r.Body)
 			assertField(t, "audio URL", job.AudioURL, "https://uploads.example.invalid/private.wav")
 			if job.LanguageDetection {
-				if !slices.Equal(job.SpeechModels, []string{"assemblyai-stt-3-7"}) ||
-					!slices.Equal(job.KeytermsPrompt, []string{"Mypeless", "Go Tools"}) || len(job.WordBoost) != 0 {
-					t.Errorf("model = %v, keyterms prompt = %v, word boost = %v", job.SpeechModels, job.KeytermsPrompt, job.WordBoost)
+				if !slices.Equal(job.SpeechModels, []string{"assemblyai-stt-3-7"}) {
+					t.Errorf("unexpected speech models: %v", job.SpeechModels)
 				}
 				assertField(t, "auto language", job.LanguageCode, "")
 				fmt.Fprint(w, `{"id":"job-auto","status":"processing"}`)
 			} else {
-				if !slices.Equal(job.SpeechModels, []string{"universal-2"}) ||
-					!slices.Equal(job.WordBoost, []string{"Mypeless", "Go Tools"}) || len(job.KeytermsPrompt) != 0 {
-					t.Errorf("model = %v, word boost = %v, keyterms prompt = %v", job.SpeechModels, job.WordBoost, job.KeytermsPrompt)
+				if !slices.Equal(job.SpeechModels, []string{"universal-2"}) {
+					t.Errorf("unexpected speech models: %v", job.SpeechModels)
 				}
 				assertField(t, "language", job.LanguageCode, "en_us")
 				fmt.Fprint(w, `{"id":"job-local","status":"queued"}`)
@@ -331,11 +323,8 @@ func TestAliyunTranscriptionAndProbe(t *testing.T) {
 		}
 		assertField(t, "configured model", body.Model, "qwen3-asr-flash-test")
 		assertField(t, "language", body.Parameters.ASROptions.Language, "en")
-		if len(messages) != 2 || len(messages[0].Content) != 1 {
-			t.Error("missing glossary")
-		} else {
-			assertField(t, "glossary role", messages[0].Role, "system")
-			assertField(t, "glossary", messages[0].Content[0].Text, "Glossary: Mypeless, Go Tools")
+		if len(messages) != 1 {
+			t.Error("transcription should contain only recorded audio")
 		}
 		fmt.Fprint(w, `{"output":{"choices":[{"message":{"content":[{"text":"Hello Mypeless"}],"annotations":[{"language":"en"}]}}]}}`)
 	}))
@@ -372,10 +361,7 @@ type testVolcBody struct {
 		Language string `json:"language"`
 	} `json:"audio"`
 	Request struct {
-		Model  string `json:"model_name"`
-		Corpus struct {
-			Context string `json:"context"`
-		} `json:"corpus"`
+		Model string `json:"model_name"`
 	} `json:"request"`
 }
 
@@ -402,19 +388,6 @@ func TestVolcengineTranscriptionAndProbe(t *testing.T) {
 		assertField(t, "UID", body.User.UID, "123")
 		assertField(t, "custom resource ID", r.Header.Get("X-Api-Resource-Id"), "custom-recording-resource")
 		assertField(t, "language", body.Audio.Language, "en-US")
-		var dictionary struct {
-			Hotwords []struct{ Word string } `json:"hotwords"`
-		}
-		if err := json.Unmarshal([]byte(body.Request.Corpus.Context), &dictionary); err != nil {
-			t.Error(err)
-		}
-		var terms []string
-		for _, entry := range dictionary.Hotwords {
-			terms = append(terms, entry.Word)
-		}
-		if !slices.Equal(terms, []string{"Mypeless", "Go Tools"}) {
-			t.Errorf("hotwords = %v", terms)
-		}
 		w.Header().Set("X-Api-Status-Code", "20000000")
 		fmt.Fprint(w, `{"result":{"text":"Hello Mypeless","language":"en-US"}}`)
 	}))

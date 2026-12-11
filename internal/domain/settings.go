@@ -25,7 +25,6 @@ type HotkeyMode string
 
 const (
 	HotkeyPTT       HotkeyMode = "ptt"
-	HotkeyAsk       HotkeyMode = "ask"
 	HotkeyTranslate HotkeyMode = "translate"
 )
 
@@ -69,6 +68,7 @@ type STTConfig struct {
 	BaseURL         string      `json:"baseUrl,omitempty"`
 	CredentialKey   string      `json:"credentialKey,omitempty"`
 	Language        string      `json:"language,omitempty"`
+	Languages       []string    `json:"languages,omitempty"`
 	RequireOnDevice bool        `json:"requireOnDevice"`      // Apple Speech must fail if offline recognition is unavailable
 	Region          string      `json:"region,omitempty"`     // e.g. Aliyun Qwen region
 	ResourceID      string      `json:"resourceId,omitempty"` // Volcengine resource ID
@@ -105,6 +105,7 @@ type Settings struct {
 	STT                  STTConfig        `json:"stt"`
 	LLM                  LLMConfig        `json:"llm"`
 	AudioDeviceID        string           `json:"audioDeviceId,omitempty"`
+	PhoneMicID           string           `json:"phoneMicId,omitempty"`
 	MaxRecordingDuration time.Duration    `json:"maxRecordingDuration"` // zero chooses the provider default; JSON nanoseconds
 	AutoPolish           bool             `json:"autoPolish"`
 	AutoInject           bool             `json:"autoInject"`
@@ -117,7 +118,6 @@ type Settings struct {
 	PolishInstructions   string           `json:"polishInstructions,omitempty"`
 	ContextAdaptation    bool             `json:"contextAdaptation"`
 	UseSelectedText      bool             `json:"useSelectedText"`
-	AskEnabled           bool             `json:"askEnabled"`
 	TranslationLanguage  string           `json:"translationLanguage,omitempty"`
 	TranslationTargets   []string         `json:"translationTargets,omitempty"`
 	History              HistoryRetention `json:"history"`
@@ -139,7 +139,6 @@ func DefaultSettings() Settings {
 		OutputMethod:        OutputAuto,
 		ProtectClipboard:    true,
 		HideCapsuleWhenIdle: true,
-		AskEnabled:          true,
 		DefaultSceneID:      string(ScenePolish),
 		History:             HistoryRetention{Enabled: true, MaxEntries: 1000},
 	}

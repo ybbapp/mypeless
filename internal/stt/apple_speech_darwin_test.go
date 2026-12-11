@@ -45,7 +45,7 @@ func TestAppleSpeechTemporaryAudio(t *testing.T) {
 	}
 }
 
-func TestAppleSpeechRequestSetsOnDeviceAndVocabulary(t *testing.T) {
+func TestAppleSpeechRequestSetsOnDevice(t *testing.T) {
 	classes, err := loadSpeech()
 	if err != nil {
 		t.Fatal(err)
@@ -58,23 +58,12 @@ func TestAppleSpeechRequestSetsOnDeviceAndVocabulary(t *testing.T) {
 	}
 	defer request.Send(appleSelector("release"))
 	opts := domain.TranscribeOptions{
-		Config:     domain.STTConfig{RequireOnDevice: true},
-		Vocabulary: []domain.DictionaryEntry{{Word: "Mypeless"}, {Word: "语音"}},
+		Config: domain.STTConfig{RequireOnDevice: true},
 	}
 	if err := configureSpeechRequest(request, opts); err != nil {
 		t.Fatal(err)
 	}
 	if !objc.Send[bool](request, appleSelector("requiresOnDeviceRecognition")) {
 		t.Error("native request does not require on-device recognition")
-	}
-	array := request.Send(appleSelector("contextualStrings"))
-	if count := objc.Send[int](array, appleSelector("count")); count != 2 {
-		t.Fatalf("contextual strings count = %d", count)
-	}
-	for i, term := range opts.Vocabulary {
-		value := array.Send(appleSelector("objectAtIndex:"), uintptr(i))
-		if got := appleGoString(value); got != term.Word {
-			t.Errorf("contextual string %d = %q, want %q", i, got, term.Word)
-		}
 	}
 }

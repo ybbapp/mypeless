@@ -475,7 +475,6 @@ func renderOnboardingComplete(s *appState, lang domain.Language) {
 
 	tips := []struct{ title, sub string }{
 		{t(s.tr, lang, "onboarding.done.holdPress"), t(s.tr, lang, "onboarding.done.holdPressSub")},
-		{t(s.tr, lang, "onboarding.done.askAnything"), t(s.tr, lang, "onboarding.done.askAnythingSub")},
 		{t(s.tr, lang, "onboarding.done.appWritingModes"), t(s.tr, lang, "onboarding.done.appWritingModesSub")},
 	}
 	mygoui.Column().Style(style.Gap(10)).Children(func() {

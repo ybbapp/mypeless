@@ -57,13 +57,6 @@ func (e *Deepgram) Transcribe(ctx context.Context, audio domain.AudioBuffer, opt
 	} else {
 		query.Set("detect_language", "true")
 	}
-	hint := "keywords"
-	if strings.HasPrefix(model, "nova-3") {
-		hint = "keyterm"
-	}
-	for _, term := range vocabulary(opts.Vocabulary) {
-		query.Add(hint, term)
-	}
 	endpoint.RawQuery = query.Encode()
 
 	resp, err := e.request(ctx, http.MethodPost, endpoint, headers, "audio/wav", bytes.NewReader(wav))

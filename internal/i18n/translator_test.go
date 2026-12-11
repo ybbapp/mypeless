@@ -16,8 +16,8 @@ func TestTranslate(t *testing.T) {
 		args []any
 		want string
 	}{
-		{lang: domain.LanguageEnglish, key: "nav.dictionary", want: "Dictionary"},
-		{lang: "zh-Hans", key: "nav.dictionary", want: "词典"},
+		{lang: domain.LanguageEnglish, key: "nav.history", want: "History"},
+		{lang: "zh-Hans", key: "nav.history", want: "历史记录"},
 		{lang: "ZH_CN", key: "capsule.duration", args: []any{"0:07"}, want: "录音时长：0:07"},
 		{lang: "es", key: "capsule.duration", args: []any{"0:07"}, want: "Recording time: 0:07"},
 		{lang: domain.LanguageChinese, key: "missing.key", want: "missing.key"},

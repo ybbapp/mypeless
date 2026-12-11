@@ -180,3 +180,6 @@ func (s *session) deliver() {
 		}
 	}
 }
+
+// SetPolishSkipEnabled leaves space handling disabled until native support is added.
+func (m *manager) SetPolishSkipEnabled(enabled bool) {}

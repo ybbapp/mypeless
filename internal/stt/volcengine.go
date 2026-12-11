@@ -119,14 +119,6 @@ func (e *Volcengine) recognize(ctx context.Context, wav []byte, opts domain.Tran
 		audio["language"] = language
 	}
 	params := map[string]any{"model_name": configValue(opts.Config.Model, "bigmodel")}
-	if terms := vocabulary(opts.Vocabulary); len(terms) > 0 {
-		hotwords := make([]map[string]string, 0, len(terms))
-		for _, term := range terms {
-			hotwords = append(hotwords, map[string]string{"word": term})
-		}
-		contextJSON, _ := json.Marshal(map[string]any{"hotwords": hotwords})
-		params["corpus"] = map[string]string{"context": string(contextJSON)}
-	}
 	payload, err := json.Marshal(map[string]any{
 		"user":    map[string]string{"uid": uid},
 		"audio":   audio,

@@ -8,7 +8,7 @@
   "macos": {
     "minimumSystemVersion": "13.0",
     "infoPlist": {
-      "NSMicrophoneUsageDescription": "Mypeless records your voice when you dictate or ask a question.",
+      "NSMicrophoneUsageDescription": "Mypeless records your voice when you dictate.",
       "NSSpeechRecognitionUsageDescription": "Mypeless uses Apple Speech to turn your recordings into text when you choose it."
     }
   }

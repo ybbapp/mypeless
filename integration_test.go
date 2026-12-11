@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,10 +25,9 @@ import (
 )
 
 const (
-	editorSelection    = "private draft fragment"
-	rawDictation       = "let us ship my pell ess"
-	correctedDictation = "let us ship Mypeless"
-	polishedDictation  = "Let's ship Mypeless."
+	editorSelection   = "private draft fragment"
+	rawDictation      = "let us ship my pell ess"
+	polishedDictation = "Let's ship Mypeless."
 )
 
 type integrationAudio struct {
@@ -68,9 +66,7 @@ func (h *integrationHotkeys) Events() <-chan domain.HotkeyEvent                {
 type integrationDesktop struct {
 	domain.NativeBridge
 	target     domain.ActiveAppContext
-	changed    atomic.Bool
 	injections chan domain.InjectionRequest
-	clipboard  chan string
 }
 
 func (d *integrationDesktop) ActiveApp(context.Context) (domain.ActiveAppContext, error) {
@@ -89,15 +85,8 @@ func (*integrationDesktop) Permissions(context.Context) (domain.PermissionStatus
 	}, nil
 }
 func (d *integrationDesktop) InjectText(_ context.Context, req domain.InjectionRequest) (domain.InjectionResult, error) {
-	if d.changed.Load() {
-		return domain.InjectionResult{Status: domain.OutputFailed}, domain.ErrTargetChanged
-	}
 	d.injections <- req
 	return domain.InjectionResult{Status: domain.OutputInserted}, nil
-}
-func (d *integrationDesktop) ClipboardWrite(_ context.Context, text string) error {
-	d.clipboard <- text
-	return nil
 }
 
 type integrationTransport func(*http.Request) (*http.Response, error)
@@ -173,7 +162,7 @@ func newIntegrationApp(t *testing.T, transport integrationTransport) integration
 		target: domain.ActiveAppContext{
 			BundleID: "test.editor", AppName: "Test Editor", ProcessID: 42, TargetToken: "editor-focus",
 		},
-		injections: make(chan domain.InjectionRequest, 8), clipboard: make(chan string, 8),
+		injections: make(chan domain.InjectionRequest, 8),
 	}
 	client := &http.Client{Transport: transport}
 	ctrl := pipeline.NewController(pipeline.Deps{
@@ -211,7 +200,7 @@ func TestDictationIntegration(t *testing.T) {
 			}
 			return integrationJSON(`{"text":"` + rawDictation + `","language":"en"}`), nil
 		case "/v1/chat/completions":
-			if err := requireRequestBody(req, correctedDictation); err != nil {
+			if err := requireRequestBody(req, rawDictation); err != nil {
 				return nil, err
 			}
 			return integrationJSON(`{"choices":[{"message":{"content":"` + polishedDictation + `"}}]}`), nil
@@ -219,10 +208,6 @@ func TestDictationIntegration(t *testing.T) {
 			return nil, fmt.Errorf("unexpected provider route %s", req.URL.Path)
 		}
 	})
-	_, err := app.ctrl.CreateCorrection(app.ctx, domain.CorrectionRule{
-		Pattern: "my pell ess", Replacement: "Mypeless", Enabled: true,
-	})
-	mustSucceed(t, err)
 	mustSucceed(t, app.ctrl.Start(app.ctx))
 
 	tr := &i18n.Translator{}
@@ -271,86 +256,6 @@ func TestDictationIntegration(t *testing.T) {
 		row.OutputStatus != domain.OutputInserted || row.BundleID != app.desktop.target.BundleID ||
 		strings.Contains(fmt.Sprint(row), editorSelection) {
 		t.Fatalf("unexpected stored dictation: %+v", row)
-	}
-}
-
-func TestAskIntegration(t *testing.T) {
-	finishAnswer := make(chan struct{})
-	app := newIntegrationApp(t, func(req *http.Request) (*http.Response, error) {
-		if req.URL.Path != "/v1/chat/completions" {
-			return nil, fmt.Errorf("unexpected Ask route %s", req.URL.Path)
-		}
-		if err := requireRequestBody(req, editorSelection, "Rewrite this draft"); err != nil {
-			return nil, err
-		}
-		reader, writer := io.Pipe()
-		go func() {
-			defer writer.Close()
-			_, _ = io.WriteString(writer, "data: {\"choices\":[{\"delta\":{\"content\":\"A clearer\"}}]}\n\n")
-			select {
-			case <-finishAnswer:
-				_, _ = io.WriteString(writer, "data: {\"choices\":[{\"delta\":{\"content\":\" draft.\"}}]}\n\ndata: [DONE]\n\n")
-			case <-req.Context().Done():
-			}
-		}()
-		return integrationResponse("text/event-stream", reader), nil
-	})
-	mustSucceed(t, app.ctrl.Start(app.ctx))
-	view := mygoui.NewTester(overlay.NewAskView(app.ctrl, &i18n.Translator{}), 480, 520)
-	mustSucceed(t, app.ctrl.OpenAsk(app.ctx))
-	session := app.ctrl.Snapshot().Ask
-	wantTarget := app.desktop.target
-	wantTarget.SelectedText = editorSelection
-	if session == nil || session.Target != wantTarget {
-		t.Fatalf("incorrect Ask target: %+v", session)
-	}
-	waitForIntegration(t, "Ask target in the panel", view, func() bool {
-		return view.HasText("Test Editor") && view.HasText("Using selected text")
-	})
-
-	mustSucceed(t, app.ctrl.SubmitAsk(app.ctx, session.ID, "Rewrite this draft"))
-	waitForIntegration(t, "first SSE delta", view, func() bool {
-		return app.ctrl.Snapshot().Ask.Phase == domain.AskStreaming && view.HasText("A clearer")
-	})
-	close(finishAnswer)
-	waitForIntegration(t, "finished answer and action buttons", view, func() bool {
-		return view.HasText("A clearer draft.") && view.HasText("Replace selection")
-	})
-
-	ask := app.ctrl.Snapshot().Ask
-	request := domain.AskActionRequest{
-		SessionID: "stale-session", MessageID: ask.Messages[1].ID, Action: domain.AskReplace,
-	}
-	if _, err := app.ctrl.ExecuteAskAction(app.ctx, request); !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("stale session returned %v, want ErrNotFound", err)
-	}
-	request.SessionID = ask.ID
-	request.MessageID = ask.Messages[0].ID
-	if _, err := app.ctrl.ExecuteAskAction(app.ctx, request); !errors.Is(err, domain.ErrNotFound) {
-		t.Fatalf("user message returned %v, want ErrNotFound", err)
-	}
-
-	mustSucceed(t, view.Click("Replace selection"))
-	replaced := receiveIntegration(t, app.desktop.injections)
-	if replaced.Target != wantTarget || replaced.Text != "A clearer draft." || replaced.Mode != domain.InjectReplaceSelection {
-		t.Fatalf("unexpected replacement: %+v", replaced)
-	}
-
-	app.desktop.changed.Store(true)
-	mustSucceed(t, view.Click("Replace selection"))
-	waitForIntegration(t, "Ask copy fallback", view, func() bool {
-		ask := app.ctrl.Snapshot().Ask
-		return reflect.DeepEqual(ask.Actions, []domain.AskAction{domain.AskCopy}) &&
-			view.HasText("The original app or selection has changed.") && !view.HasText("Replace selection")
-	})
-	mustSucceed(t, view.Click("Copy"))
-	if copied := receiveIntegration(t, app.desktop.clipboard); copied != replaced.Text {
-		t.Fatalf("copied %q, want %q", copied, replaced.Text)
-	}
-	history, err := app.store.SearchHistory(app.ctx, domain.HistoryQuery{})
-	mustSucceed(t, err)
-	if history.Total != 0 {
-		t.Fatalf("Ask leaked into history: %+v", history)
 	}
 }
 

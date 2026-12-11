@@ -4,12 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"os"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/egoist/mygo"
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
@@ -19,11 +17,10 @@ import (
 type Page string
 
 const (
-	PageHome       Page = "home"
-	PageHistory    Page = "history"
-	PageDictionary Page = "dictionary"
-	PageScenes     Page = "scenes"
-	PageSettings   Page = "settings"
+	PageHome     Page = "home"
+	PageHistory  Page = "history"
+	PageScenes   Page = "scenes"
+	PageSettings Page = "settings"
 )
 
 // Navigator allows external callers (such as the system tray) to switch
@@ -66,44 +63,6 @@ func (n *Navigator) detach() {
 	n.mu.Lock()
 	n.onPage = nil
 	n.mu.Unlock()
-}
-
-// FileDialogService abstracts native file open/save dialogs so dictionary
-// import/export can be tested headlessly without OS panels.
-type FileDialogService interface {
-	OpenFile(title string, filters []mygo.FileFilter) (string, error)
-	SaveFile(title, defaultName string, filters []mygo.FileFilter) (string, error)
-	ReadFile(path string) ([]byte, error)
-	WriteFile(path string, data []byte) error
-}
-
-type nativeFileDialogs struct{}
-
-func (nativeFileDialogs) OpenFile(title string, filters []mygo.FileFilter) (string, error) {
-	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-		Title:   title,
-		Filters: filters,
-	})
-	if err != nil || len(paths) == 0 {
-		return "", err
-	}
-	return paths[0], nil
-}
-
-func (nativeFileDialogs) SaveFile(title, defaultName string, filters []mygo.FileFilter) (string, error) {
-	return mygo.Dialog.Save(mygo.SaveDialogOptions{
-		Title:       title,
-		DefaultPath: defaultName,
-		Filters:     filters,
-	})
-}
-
-func (nativeFileDialogs) ReadFile(path string) ([]byte, error) {
-	return os.ReadFile(path)
-}
-
-func (nativeFileDialogs) WriteFile(path string, data []byte) error {
-	return os.WriteFile(path, data, 0o600)
 }
 
 // MicLevelMonitor streams live normalized microphone RMS levels [0, 1] for
@@ -150,9 +109,7 @@ type ContinuityScanReport struct {
 type MainViewOptions struct {
 	InitialPage           Page
 	Navigator             *Navigator
-	OnOpenAsk             func()
 	PermissionService     PermissionService
-	FileDialogs           FileDialogService
 	MicMonitor            MicLevelMonitor
 	WatchAudioDevices     func(ctx context.Context) <-chan struct{}
 	ScanContinuityDevices func(ctx context.Context) (ContinuityScanReport, error)
@@ -167,7 +124,6 @@ type appState struct {
 	tr     *i18n.Translator
 	opts   MainViewOptions
 	perms  PermissionService
-	files  FileDialogService
 	uiCtx  *mygoui.Context
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -187,8 +143,6 @@ type appState struct {
 	historyTotal  *mygoui.Signal[int]
 	historyQuery  *mygoui.Signal[string]
 
-	dictEntries     *mygoui.Signal[[]domain.DictionaryEntry]
-	corrections     *mygoui.Signal[[]domain.CorrectionRule]
 	scenes          *mygoui.Signal[[]domain.Scene]
 	appStyles       *mygoui.Signal[[]domain.AppStyleRule]
 	audioDevs       *mygoui.Signal[[]domain.AudioDevice]
@@ -234,10 +188,6 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 	if perms == nil {
 		perms = NewPermissionFlowService(ctrl)
 	}
-	files := opts.FileDialogs
-	if files == nil {
-		files = nativeFileDialogs{}
-	}
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
@@ -245,30 +195,27 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 	ctx, cancel := context.WithCancel(context.Background())
 
 	s := &appState{
-		ctrl:           ctrl,
-		tr:             tr,
-		opts:           opts,
-		perms:          perms,
-		files:          files,
-		uiCtx:          uiCtx,
-		ctx:            ctx,
-		cancel:         cancel,
-		snap:            mygoui.NewSignalFunc(initial, func(a, b domain.AppSnapshot) bool { return false }),
-		page:            mygoui.NewSignal(startPage),
-		settingsTab:     mygoui.NewSignal(0),
-		onboardingStep:  mygoui.NewSignal(0),
-		permStatus:      mygoui.NewSignal(initial.Permissions),
-		stats:           mygoui.NewSignal(domain.HistoryStats{}),
-		recentHistory:   mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
-		historyList:     mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
-		historyTotal:    mygoui.NewSignal(0),
-		historyQuery:    mygoui.NewSignal(""),
-		dictEntries:     mygoui.NewSignalFunc([]domain.DictionaryEntry(nil), nil),
-		corrections:     mygoui.NewSignalFunc([]domain.CorrectionRule(nil), nil),
-		scenes:          mygoui.NewSignalFunc([]domain.Scene(nil), nil),
-		appStyles:       mygoui.NewSignalFunc([]domain.AppStyleRule(nil), nil),
-		audioDevs:       mygoui.NewSignalFunc([]domain.AudioDevice(nil), nil),
-		audioDevsLoaded: mygoui.NewSignal(false),
+		ctrl:                ctrl,
+		tr:                  tr,
+		opts:                opts,
+		perms:               perms,
+		uiCtx:               uiCtx,
+		ctx:                 ctx,
+		cancel:              cancel,
+		snap:                mygoui.NewSignalFunc(initial, func(a, b domain.AppSnapshot) bool { return false }),
+		page:                mygoui.NewSignal(startPage),
+		settingsTab:         mygoui.NewSignal(0),
+		onboardingStep:      mygoui.NewSignal(0),
+		permStatus:          mygoui.NewSignal(initial.Permissions),
+		stats:               mygoui.NewSignal(domain.HistoryStats{}),
+		recentHistory:       mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
+		historyList:         mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
+		historyTotal:        mygoui.NewSignal(0),
+		historyQuery:        mygoui.NewSignal(""),
+		scenes:              mygoui.NewSignalFunc([]domain.Scene(nil), nil),
+		appStyles:           mygoui.NewSignalFunc([]domain.AppStyleRule(nil), nil),
+		audioDevs:           mygoui.NewSignalFunc([]domain.AudioDevice(nil), nil),
+		audioDevsLoaded:     mygoui.NewSignal(false),
 		micTesting:          mygoui.NewSignal(false),
 		micLevel:            mygoui.NewSignal(float32(0)),
 		micPeak:             mygoui.NewSignal(float32(0)),
@@ -277,10 +224,10 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		continuityHasReport: mygoui.NewSignal(false),
 		continuityReport:    mygoui.NewSignalFunc(ContinuityScanReport{}, func(a, b ContinuityScanReport) bool { return false }),
 		continuityErr:       mygoui.NewSignal(""),
-		settingsDraft:   mygoui.NewSignalFunc(initial.Settings, func(a, b domain.Settings) bool { return false }),
-		settingsDirty:   mygoui.NewSignal(false),
-		lastLibRev:     initial.LibraryRevision,
-		hasLibRev:      true,
+		settingsDraft:       mygoui.NewSignalFunc(initial.Settings, func(a, b domain.Settings) bool { return false }),
+		settingsDirty:       mygoui.NewSignal(false),
+		lastLibRev:          initial.LibraryRevision,
+		hasLibRev:           true,
 	}
 
 	s.lang = mygoui.NewMemo(func() domain.Language {
@@ -449,8 +396,6 @@ func (s *appState) refreshLibrary() {
 		stats, statsErr := s.ctrl.HistoryStats(s.ctx, domain.HistoryQuery{})
 		recent, recentErr := s.ctrl.SearchHistory(s.ctx, domain.HistoryQuery{Limit: 5})
 		hist, histErr := s.ctrl.SearchHistory(s.ctx, domain.HistoryQuery{Search: query, Limit: 200})
-		dict, dictErr := s.ctrl.ListDictionary(s.ctx)
-		corr, corrErr := s.ctrl.ListCorrections(s.ctx)
 		scenes, scenesErr := s.ctrl.ListScenes(s.ctx)
 		styles, stylesErr := s.ctrl.ListAppStyleRules(s.ctx)
 
@@ -464,12 +409,6 @@ func (s *appState) refreshLibrary() {
 			if histErr == nil {
 				s.historyList.Set(hist.Entries)
 				s.historyTotal.Set(hist.Total)
-			}
-			if dictErr == nil {
-				s.dictEntries.Set(dict)
-			}
-			if corrErr == nil {
-				s.corrections.Set(corr)
 			}
 			if scenesErr == nil {
 				s.scenes.Set(scenes)
@@ -887,20 +826,5 @@ func watchChange[T comparable](compute func() T, fn func(v T)) {
 			return
 		}
 		fn(v)
-	})
-}
-
-func (s *appState) openAsk() {
-	if s.opts.OnOpenAsk != nil {
-		s.opts.OnOpenAsk()
-		return
-	}
-	if s.ctrl == nil {
-		return
-	}
-	s.runAsync(func() {
-		if err := s.ctrl.OpenAsk(s.ctx); err != nil {
-			s.post(func() { s.toastError(err.Error()) })
-		}
 	})
 }

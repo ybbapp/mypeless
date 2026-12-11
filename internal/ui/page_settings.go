@@ -184,7 +184,6 @@ func renderSettingsHotkeys(s *appState, lang domain.Language) {
 		hint  string
 	}{
 		{domain.HotkeyPTT, t(s.tr, lang, "settings.dictationHotkey"), trBi(lang, "Click the recorder and press any shortcut, or pick a single modifier key below.", "点击录制框直接按下组合键，或直接选择下方单修饰键（如 Fn / 右 ⌥）。")},
-		{domain.HotkeyAsk, t(s.tr, lang, "settings.askHotkey"), trBi(lang, "Opens Ask with the currently selected text.", "触发 Ask 选区问答悬浮面板。")},
 		{domain.HotkeyTranslate, t(s.tr, lang, "settings.hotkey.translate"), trBi(lang, "Dictates and translates directly into your target language.", "听写后直接翻译为目标语言并注入。")},
 	}
 
@@ -683,7 +682,6 @@ func renderSettingsLLMOutput(s *appState, lang domain.Language) {
 	polishInstr := mygoui.NewSignal(draft.PolishInstructions)
 	ctxAdapt := mygoui.NewSignal(draft.ContextAdaptation)
 	useSelected := mygoui.NewSignal(draft.UseSelectedText)
-	askEnabled := mygoui.NewSignal(draft.AskEnabled)
 	transLang := mygoui.NewSignal(draft.TranslationLanguage)
 
 	autoInject := mygoui.NewSignal(draft.AutoInject)
@@ -725,10 +723,6 @@ func renderSettingsLLMOutput(s *appState, lang domain.Language) {
 	})
 	watchChange(useSelected.Get, func(v bool) {
 		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.UseSelectedText = v; return c })
-		s.settingsDirty.Set(true)
-	})
-	watchChange(askEnabled.Get, func(v bool) {
-		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.AskEnabled = v; return c })
 		s.settingsDirty.Set(true)
 	})
 	watchChange(transLang.Get, func(v string) {
@@ -1023,7 +1017,6 @@ func renderSettingsLLMOutput(s *appState, lang domain.Language) {
 		mygoui.Divider()
 		settingSwitchRow(t(s.tr, lang, "settings.selectedTextContext"), t(s.tr, lang, "settings.selectedTextContextDesc"), useSelected)
 		mygoui.Divider()
-		settingSwitchRow(t(s.tr, lang, "settings.askAnything"), t(s.tr, lang, "settings.askAnythingDesc"), askEnabled)
 		mygoui.Divider()
 
 		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {

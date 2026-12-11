@@ -3,12 +3,8 @@ package ui
 import (
 	"bytes"
 	"context"
-	"encoding/csv"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"image/png"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,37 +14,31 @@ import (
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo"
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 )
 
 type fakeController struct {
-	mu           sync.Mutex
-	snap         domain.AppSnapshot
-	subs         map[int]chan domain.AppSnapshot
-	nextSubID    int
-	history      []domain.HistoryEntry
-	nextHistID   int64
-	dict         []domain.DictionaryEntry
-	nextDictID   int64
-	corrections  []domain.CorrectionRule
-	nextCorrID   int64
-	scenes       []domain.Scene
-	appStyles    []domain.AppStyleRule
-	nextStyleID  int64
-	devices      []domain.AudioDevice
-	secrets      map[string][]byte
-	llmModels    []string
-	sttTestErr   error
-	llmTestErr   error
+	mu          sync.Mutex
+	snap        domain.AppSnapshot
+	subs        map[int]chan domain.AppSnapshot
+	nextSubID   int
+	history     []domain.HistoryEntry
+	nextHistID  int64
+	scenes      []domain.Scene
+	appStyles   []domain.AppStyleRule
+	nextStyleID int64
+	devices     []domain.AudioDevice
+	secrets     map[string][]byte
+	llmModels   []string
+	sttTestErr  error
+	llmTestErr  error
 
 	// Recorded calls for assertions
 	startedModes       []domain.HotkeyMode
 	stoppedCount       int
 	cancelledCount     int
-	openAskCount       int
 	languageCalls      []domain.Language
 	themeCalls         []domain.Theme
 	updateSettingsCall []domain.Settings
@@ -116,15 +106,6 @@ func newFakeController(onboardingComplete bool) *fakeController {
 			},
 		},
 		nextHistID: 3,
-		dict: []domain.DictionaryEntry{
-			{ID: 1, Word: "Mypeless", Category: "Product", Weight: 1.5, Pronunciation: "my-puh-less", Aliases: []string{"mypless"}},
-			{ID: 2, Word: "PureGo", Category: "Tech", Weight: 1.2},
-		},
-		nextDictID: 3,
-		corrections: []domain.CorrectionRule{
-			{ID: 1, Pattern: "my pay less", Replacement: "Mypeless", Enabled: true},
-		},
-		nextCorrID: 2,
 		scenes: []domain.Scene{
 			{ID: string(domain.ScenePolish), Kind: domain.ScenePolish, Name: "Polish", Builtin: true, Prompt: "Clean up fillers and punctuation."},
 			{ID: string(domain.SceneEmail), Kind: domain.SceneEmail, Name: "Email", Builtin: true, Prompt: "Format as a clear email."},
@@ -219,19 +200,8 @@ func (f *fakeController) CancelRecording(_ context.Context) error {
 	return nil
 }
 
-func (f *fakeController) OpenAsk(_ context.Context) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.openAskCount++
-	return nil
-}
-
-func (f *fakeController) SubmitAsk(context.Context, string, string) error { return nil }
-func (f *fakeController) CancelAsk(context.Context, string) error         { return nil }
-func (f *fakeController) CloseAsk(context.Context, string) error          { return nil }
-func (f *fakeController) ExecuteAskAction(context.Context, domain.AskActionRequest) (domain.InjectionResult, error) {
-	return domain.InjectionResult{}, nil
-}
+func (f *fakeController) SkipPolish(context.Context) error       { return nil }
+func (f *fakeController) CycleSTTLanguage(context.Context) error { return nil }
 
 func (f *fakeController) UpdateSettings(_ context.Context, settings domain.Settings) error {
 	f.mu.Lock()
@@ -426,183 +396,6 @@ func (f *fakeController) HistoryStats(_ context.Context, _ domain.HistoryQuery) 
 	return stats, nil
 }
 
-func (f *fakeController) ListDictionary(_ context.Context) ([]domain.DictionaryEntry, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return slices.Clone(f.dict), nil
-}
-
-func (f *fakeController) GetDictionaryEntry(_ context.Context, id int64) (domain.DictionaryEntry, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, d := range f.dict {
-		if d.ID == id {
-			return d, nil
-		}
-	}
-	return domain.DictionaryEntry{}, domain.ErrNotFound
-}
-
-func (f *fakeController) CreateDictionaryEntry(_ context.Context, entry domain.DictionaryEntry) (domain.DictionaryEntry, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	entry.ID = f.nextDictID
-	f.nextDictID++
-	f.dict = append(f.dict, entry)
-	f.publishLocked(true)
-	return entry, nil
-}
-
-func (f *fakeController) UpdateDictionaryEntry(_ context.Context, entry domain.DictionaryEntry) (domain.DictionaryEntry, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for i, d := range f.dict {
-		if d.ID == entry.ID {
-			f.dict[i] = entry
-			f.publishLocked(true)
-			return entry, nil
-		}
-	}
-	return domain.DictionaryEntry{}, domain.ErrNotFound
-}
-
-func (f *fakeController) DeleteDictionaryEntry(_ context.Context, id int64) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for i, d := range f.dict {
-		if d.ID == id {
-			f.dict = slices.Delete(f.dict, i, i+1)
-			f.publishLocked(true)
-			return nil
-		}
-	}
-	return domain.ErrNotFound
-}
-
-func (f *fakeController) ListCorrections(_ context.Context) ([]domain.CorrectionRule, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return slices.Clone(f.corrections), nil
-}
-
-func (f *fakeController) GetCorrection(_ context.Context, id int64) (domain.CorrectionRule, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, c := range f.corrections {
-		if c.ID == id {
-			return c, nil
-		}
-	}
-	return domain.CorrectionRule{}, domain.ErrNotFound
-}
-
-func (f *fakeController) CreateCorrection(_ context.Context, rule domain.CorrectionRule) (domain.CorrectionRule, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	rule.ID = f.nextCorrID
-	f.nextCorrID++
-	f.corrections = append(f.corrections, rule)
-	f.publishLocked(true)
-	return rule, nil
-}
-
-func (f *fakeController) UpdateCorrection(_ context.Context, rule domain.CorrectionRule) (domain.CorrectionRule, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for i, c := range f.corrections {
-		if c.ID == rule.ID {
-			f.corrections[i] = rule
-			f.publishLocked(true)
-			return rule, nil
-		}
-	}
-	return domain.CorrectionRule{}, domain.ErrNotFound
-}
-
-func (f *fakeController) DeleteCorrection(_ context.Context, id int64) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for i, c := range f.corrections {
-		if c.ID == id {
-			f.corrections = slices.Delete(f.corrections, i, i+1)
-			f.publishLocked(true)
-			return nil
-		}
-	}
-	return domain.ErrNotFound
-}
-
-func (f *fakeController) ImportDictionary(_ context.Context, format domain.DictionaryFormat, src io.Reader, preview bool) (domain.DictionaryImportReport, error) {
-	raw, err := io.ReadAll(src)
-	if err != nil {
-		return domain.DictionaryImportReport{}, err
-	}
-	var rep domain.DictionaryImportReport
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	switch format {
-	case domain.DictionaryJSON:
-		var doc domain.DictionaryFile
-		if err := json.Unmarshal(raw, &doc); err != nil {
-			return rep, err
-		}
-		for _, w := range doc.Words {
-			if strings.TrimSpace(w.Word) == "" {
-				rep.SkippedInvalid++
-				continue
-			}
-			rep.Accepted++
-			if !preview {
-				w.ID = f.nextDictID
-				f.nextDictID++
-				f.dict = append(f.dict, w)
-			}
-		}
-	case domain.DictionaryTXT:
-		for _, line := range strings.Split(string(raw), "\n") {
-			w := strings.TrimSpace(line)
-			if w == "" {
-				continue
-			}
-			rep.Accepted++
-			if !preview {
-				f.dict = append(f.dict, domain.DictionaryEntry{ID: f.nextDictID, Word: w})
-				f.nextDictID++
-			}
-		}
-	default:
-		return rep, errors.New("unsupported format")
-	}
-	if !preview && rep.Accepted > 0 {
-		f.publishLocked(true)
-	}
-	return rep, nil
-}
-
-func (f *fakeController) ExportDictionary(_ context.Context, format domain.DictionaryFormat, dst io.Writer) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	switch format {
-	case domain.DictionaryJSON:
-		return json.NewEncoder(dst).Encode(domain.DictionaryFile{
-			Version:     1,
-			Words:       f.dict,
-			Corrections: f.corrections,
-		})
-	case domain.DictionaryCSV:
-		w := csv.NewWriter(dst)
-		_ = w.Write([]string{"type", "word", "category"})
-		for _, e := range f.dict {
-			_ = w.Write([]string{"dictionary", e.Word, e.Category})
-		}
-		w.Flush()
-		return w.Error()
-	default:
-		return errors.New("unsupported export format")
-	}
-}
-
 func (f *fakeController) ListScenes(_ context.Context) ([]domain.Scene, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -704,28 +497,6 @@ func (f *fakeController) DeleteAppStyleRule(_ context.Context, id int64) error {
 	return domain.ErrNotFound
 }
 
-type fakeFileDialogs struct {
-	openPath  string
-	openData  []byte
-	savedPath string
-	written   map[string][]byte
-}
-
-func (d *fakeFileDialogs) OpenFile(string, []mygo.FileFilter) (string, error) {
-	return d.openPath, nil
-}
-func (d *fakeFileDialogs) SaveFile(string, string, []mygo.FileFilter) (string, error) {
-	return d.savedPath, nil
-}
-func (d *fakeFileDialogs) ReadFile(string) ([]byte, error) { return d.openData, nil }
-func (d *fakeFileDialogs) WriteFile(p string, data []byte) error {
-	if d.written == nil {
-		d.written = make(map[string][]byte)
-	}
-	d.written[p] = slices.Clone(data)
-	return nil
-}
-
 func waitFor(t *testing.T, tt *mygoui.Tester, desc string, cond func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
@@ -757,11 +528,6 @@ func newTestOptions(ctrl *fakeController, page Page, clip *[]string) MainViewOpt
 	return MainViewOptions{
 		InitialPage:       page,
 		PermissionService: NewControllerPermissionService(ctrl),
-		FileDialogs: &fakeFileDialogs{
-			openPath:  "import.json",
-			openData:  []byte(`{"version":1,"words":[{"word":"Antigravity","category":"AI"}]}`),
-			savedPath: "export.json",
-		},
 		ClipboardWriter: func(s string) {
 			if clip != nil {
 				*clip = append(*clip, s)
@@ -866,7 +632,6 @@ func TestSidebarNavigationAndLanguageThemeSwitch(t *testing.T) {
 		wantText string
 	}{
 		{"History", "Clear All History"},
-		{"Dictionary", "Words"},
 		{"Scenes", "Built-in Scenes"},
 		{"Settings", "General"},
 		{"Home", "Current Configuration"},
@@ -953,54 +718,6 @@ func TestHistorySearchAndDelete(t *testing.T) {
 	}
 	waitFor(t, tt, "entry 1 deleted", func() bool {
 		return !tt.HasText("Hey team, let's ship the release today.")
-	})
-
-	assertNoReactiveBugs(t, tt)
-}
-
-func TestDictionaryAddAndImportPreview(t *testing.T) {
-	ctrl := newFakeController(true)
-	tr := &i18n.Translator{}
-	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageDictionary, nil)), 980, 680)
-
-	waitFor(t, tt, "dictionary words loaded", func() bool {
-		return tt.HasText("Mypeless") && tt.HasText("PureGo")
-	})
-
-	// Add a word
-	if err := tt.Click("Word"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Type("VoiceKit")
-	if err := tt.Click("Category"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Type("Framework")
-	if err := tt.Click("Add Word"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "VoiceKit word added", func() bool {
-		return tt.HasText("VoiceKit")
-	})
-
-	// Import preview + confirm
-	if err := tt.Click("Import dictionary"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "import dialog open", func() bool {
-		return tt.HasText("Choose dictionary import file")
-	})
-	if err := tt.Click("Choose dictionary import file"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "import preview accepted", func() bool {
-		return tt.HasText("Accepted: 1")
-	})
-	if err := tt.Click("Import"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "imported word visible", func() bool {
-		return tt.HasText("Antigravity")
 	})
 
 	assertNoReactiveBugs(t, tt)
@@ -1411,7 +1128,6 @@ func TestMainViewsScreenshots(t *testing.T) {
 		{name: "home-light.png", onboarding: true, page: PageHome, dark: false, readyText: "Current Configuration"},
 		{name: "home-dark.png", onboarding: true, page: PageHome, dark: true, readyText: "Current Configuration"},
 		{name: "history-light.png", onboarding: true, page: PageHistory, dark: false, readyText: "Hey team, let's ship the release today."},
-		{name: "dictionary-light.png", onboarding: true, page: PageDictionary, dark: false, readyText: "Mypeless"},
 		{name: "scenes-light.png", onboarding: true, page: PageScenes, dark: false, readyText: "Built-in Scenes"},
 		{name: "settings-light.png", onboarding: true, page: PageSettings, dark: false, readyText: "Launch at Startup"},
 		{name: "onboarding-light.png", onboarding: false, page: PageHome, dark: false, readyText: "Welcome to Mypeless"},

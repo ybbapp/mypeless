@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -125,30 +126,12 @@ var migrations = []migration{
 				output_message TEXT NOT NULL DEFAULT ''
 			);`,
 			`CREATE INDEX IF NOT EXISTS idx_history_created_id ON history(created_at DESC, id DESC);`,
-			`CREATE TABLE IF NOT EXISTS dictionary_entries (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
-				word TEXT NOT NULL,
-				category TEXT NOT NULL DEFAULT '',
-				weight REAL NOT NULL DEFAULT 0,
-				pronunciation TEXT NOT NULL DEFAULT '',
-				aliases TEXT NOT NULL DEFAULT '[]',
-				created_at INTEGER NOT NULL
-			);`,
-			`CREATE INDEX IF NOT EXISTS idx_dictionary_entries_word ON dictionary_entries(word);`,
-			`CREATE TABLE IF NOT EXISTS correction_rules (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
-				pattern TEXT NOT NULL,
-				replacement TEXT NOT NULL,
-				enabled INTEGER NOT NULL DEFAULT 1,
-				created_at INTEGER NOT NULL
-			);`,
 			`CREATE TABLE IF NOT EXISTS scenes (
 				id TEXT PRIMARY KEY,
 				kind TEXT NOT NULL,
 				name TEXT NOT NULL,
 				description TEXT NOT NULL DEFAULT '',
 				prompt TEXT NOT NULL,
-				dictionary_terms TEXT NOT NULL DEFAULT '[]',
 				builtin INTEGER NOT NULL DEFAULT 0,
 				updated_at INTEGER NOT NULL
 			);`,
@@ -222,6 +205,9 @@ func (s *SQLiteStore) LoadSettings(ctx context.Context) (domain.Settings, error)
 	if err := json.Unmarshal([]byte(raw), &settings); err != nil {
 		return domain.Settings{}, fmt.Errorf("decode settings: %w", err)
 	}
+	settings.Hotkeys.Bindings = slices.DeleteFunc(settings.Hotkeys.Bindings, func(binding domain.HotkeyBinding) bool {
+		return binding.Mode == "ask"
+	})
 	return settings, nil
 }
 

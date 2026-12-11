@@ -14,9 +14,9 @@ func testConfig(bindings ...domain.HotkeyBinding) domain.HotkeyConfig {
 }
 
 var (
-	fnPTT     = domain.HotkeyBinding{Mode: domain.HotkeyPTT, Modifiers: []domain.HotkeyModifier{domain.ModifierFn}}
-	optionAsk = domain.HotkeyBinding{
-		Key: "Space", Modifiers: []domain.HotkeyModifier{domain.ModifierOption}, Mode: domain.HotkeyAsk, Toggle: true,
+	fnPTT        = domain.HotkeyBinding{Mode: domain.HotkeyPTT, Modifiers: []domain.HotkeyModifier{domain.ModifierFn}}
+	optionToggle = domain.HotkeyBinding{
+		Key: "Space", Modifiers: []domain.HotkeyModifier{domain.ModifierOption}, Mode: domain.HotkeyTranslate, Toggle: true,
 	}
 	translate = domain.HotkeyBinding{
 		Key: "KeyA", Modifiers: []domain.HotkeyModifier{domain.ModifierCommand, domain.ModifierShift}, Mode: domain.HotkeyTranslate,
@@ -24,7 +24,7 @@ var (
 )
 
 func TestMatcherModesAndReleaseOrder(t *testing.T) {
-	bindings, err := compile(testConfig(fnPTT, optionAsk, translate))
+	bindings, err := compile(testConfig(fnPTT, optionToggle, translate))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,10 +40,12 @@ func TestMatcherModesAndReleaseOrder(t *testing.T) {
 		{"Fn repeated", keyEvent{action: flagsChanged, key: functionKey, mods: fn}, "", "", true},
 		{"Fn up", keyEvent{action: flagsChanged, key: functionKey}, domain.HotkeyRelease, domain.HotkeyPTT, true},
 		{"idle Escape", keyEvent{action: keyDown, key: escape}, "", "", false},
-		{"Option+Space", keyEvent{action: keyDown, key: 49, mods: option}, domain.HotkeyPress, domain.HotkeyAsk, true},
+		{"plain Space down", keyEvent{action: keyDown, key: 49}, "", "", false},
+		{"plain Space up", keyEvent{action: keyUp, key: 49}, "", "", false},
+		{"Option+Space", keyEvent{action: keyDown, key: 49, mods: option}, domain.HotkeyPress, domain.HotkeyTranslate, true},
 		{"auto-repeat", keyEvent{action: keyDown, key: 49, mods: option, repeat: true}, "", "", true},
 		{"toggle holds on keyup", keyEvent{action: keyUp, key: 49, mods: option}, "", "", true},
-		{"toggle off", keyEvent{action: keyDown, key: 49, mods: option}, domain.HotkeyRelease, domain.HotkeyAsk, true},
+		{"toggle off", keyEvent{action: keyDown, key: 49, mods: option}, domain.HotkeyRelease, domain.HotkeyTranslate, true},
 		{"toggle key up", keyEvent{action: keyUp, key: 49, mods: option}, "", "", true},
 		{"extra modifier prevents match", keyEvent{action: keyDown, key: 0, mods: command | shift | option}, "", "", false},
 		{"extra modifier key up", keyEvent{action: keyUp, key: 0, mods: command | shift | option}, "", "", false},
@@ -72,7 +74,7 @@ func TestMatcherModesAndReleaseOrder(t *testing.T) {
 func TestLeftAndRightModifierTransitions(t *testing.T) {
 	bindings, err := compile(testConfig(
 		domain.HotkeyBinding{Key: "AltLeft", Mode: domain.HotkeyPTT},
-		domain.HotkeyBinding{Key: "AltRight", Mode: domain.HotkeyAsk},
+		domain.HotkeyBinding{Key: "AltRight", Mode: domain.HotkeyTranslate},
 	))
 	if err != nil {
 		t.Fatal(err)
@@ -93,14 +95,14 @@ func TestLeftAndRightModifierTransitions(t *testing.T) {
 	step(leftOption|rightOption, "", "")
 	step(rightOption, domain.HotkeyRelease, domain.HotkeyPTT)
 	step(0, "", "")
-	step(rightOption, domain.HotkeyPress, domain.HotkeyAsk)
-	step(0, domain.HotkeyRelease, domain.HotkeyAsk)
+	step(rightOption, domain.HotkeyPress, domain.HotkeyTranslate)
+	step(0, domain.HotkeyRelease, domain.HotkeyTranslate)
 }
 
 func TestCompileRejectsConflictingShortcuts(t *testing.T) {
 	for _, config := range []domain.HotkeyConfig{
-		testConfig(fnPTT, domain.HotkeyBinding{Key: "Fn", Mode: domain.HotkeyAsk}),
-		testConfig(fnPTT, domain.HotkeyBinding{Key: "Space", Modifiers: fnPTT.Modifiers, Mode: domain.HotkeyAsk}),
+		testConfig(fnPTT, domain.HotkeyBinding{Key: "Fn", Mode: domain.HotkeyTranslate}),
+		testConfig(fnPTT, domain.HotkeyBinding{Key: "Space", Modifiers: fnPTT.Modifiers, Mode: domain.HotkeyTranslate}),
 		testConfig(translate, domain.HotkeyBinding{Key: "KeyA", Mode: domain.HotkeyPTT, Modifiers: []domain.HotkeyModifier{
 			domain.ModifierShift, domain.ModifierCommand,
 		}}),
@@ -117,7 +119,7 @@ func TestCompileRejectsConflictingShortcuts(t *testing.T) {
 func TestCompileNormalizesFriendlyKeyNames(t *testing.T) {
 	bindings, err := compile(testConfig(
 		domain.HotkeyBinding{Key: "a", Modifiers: []domain.HotkeyModifier{domain.ModifierOption}, Mode: domain.HotkeyPTT},
-		domain.HotkeyBinding{Key: "space", Modifiers: []domain.HotkeyModifier{domain.ModifierCommand}, Mode: domain.HotkeyAsk},
+		domain.HotkeyBinding{Key: "space", Modifiers: []domain.HotkeyModifier{domain.ModifierCommand}, Mode: domain.HotkeyTranslate},
 		domain.HotkeyBinding{Key: "1", Modifiers: []domain.HotkeyModifier{domain.ModifierControl}, Mode: domain.HotkeyTranslate},
 	))
 	if err != nil {
@@ -177,18 +179,18 @@ func TestManagerRollsBackInvalidOrUnavailableUpdate(t *testing.T) {
 	expect(domain.HotkeyRelease, domain.HotkeyPTT)
 
 	tap.err = nil
-	if err := m.UpdateConfig(ctx, testConfig(optionAsk)); err != nil {
+	if err := m.UpdateConfig(ctx, testConfig(optionToggle)); err != nil {
 		t.Fatal(err)
 	}
 	if tap.handle(keyEvent{action: flagsChanged, key: functionKey, mods: fn}) {
 		t.Fatal("removed Fn binding still active")
 	}
 	tap.handle(keyEvent{action: keyDown, key: 49, mods: option})
-	expect(domain.HotkeyPress, domain.HotkeyAsk)
+	expect(domain.HotkeyPress, domain.HotkeyTranslate)
 	if err := m.UpdateConfig(ctx, testConfig(translate)); err != nil {
 		t.Fatal(err)
 	}
-	expect(domain.HotkeyCancel, domain.HotkeyAsk)
+	expect(domain.HotkeyCancel, domain.HotkeyTranslate)
 	if err := m.Stop(ctx); err != nil {
 		t.Fatal(err)
 	}

@@ -12,9 +12,6 @@ import (
 func renderHistoryPage(s *appState, lang domain.Language) {
 	confirmClearOpen := mygoui.NewSignal(false)
 	deletingID := mygoui.NewSignal(int64(0))
-	correctionTarget := mygoui.NewSignal(int64(0))
-	corrWrong := mygoui.NewSignal("")
-	corrRight := mygoui.NewSignal("")
 
 	mygoui.Watch(s.historyQuery.Get, func(q, prev string) {
 		if q != prev {
@@ -72,47 +69,6 @@ func renderHistoryPage(s *appState, lang domain.Language) {
 		},
 	)
 
-	// Create correction dialog
-	mygoui.DialogFor(correctionTarget, func(id int64, panel mygoui.Element) {
-		panel.Style(style.Width(420), style.Gap(12))
-		mygoui.Text(t(s.tr, lang, "history.createCorrection")).Style(sectionTitleStyle)
-		mygoui.Column().Style(style.Gap(4)).Children(func() {
-			mygoui.Text(t(s.tr, lang, "dictionary.wrongPhrase")).Style(smallLabelStyle)
-			mygoui.TextInput(corrWrong).Label(t(s.tr, lang, "dictionary.wrongPhrase"))
-		})
-		mygoui.Column().Style(style.Gap(4)).Children(func() {
-			mygoui.Text(t(s.tr, lang, "dictionary.correctPhrase")).Style(smallLabelStyle)
-			mygoui.TextInput(corrRight).Label(t(s.tr, lang, "dictionary.correctPhrase"))
-		})
-		mygoui.Row().Style(style.Direction(style.Horizontal), style.Justify(style.End), style.Gap(8)).Children(func() {
-			mygoui.Button(t(s.tr, lang, "common.cancel")).OnClick(func() {
-				correctionTarget.Set(0)
-			})
-			mygoui.PrimaryButton(t(s.tr, lang, "history.saveCorrection")).OnClick(func() {
-				wrong := corrWrong.Peek()
-				right := corrRight.Peek()
-				if wrong == "" || right == "" || s.ctrl == nil {
-					return
-				}
-				correctionTarget.Set(0)
-				s.runAsync(func() {
-					_, err := s.ctrl.CreateCorrection(s.ctx, domain.CorrectionRule{
-						Pattern:     wrong,
-						Replacement: right,
-						Enabled:     true,
-					})
-					s.post(func() {
-						if err != nil {
-							s.toastError(t(s.tr, lang, "history.failedToCreateCorrection"))
-						} else {
-							s.toast(t(s.tr, lang, "history.correctionCreated"))
-						}
-					})
-				})
-			})
-		})
-	})
-
 	mygoui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
 		// Search + stats + Clear All toolbar
 		mygoui.Column().Style(
@@ -165,10 +121,6 @@ func renderHistoryPage(s *appState, lang domain.Language) {
 					mygoui.For(s.historyList, func(e domain.HistoryEntry) int64 { return e.ID }, func(entry domain.HistoryEntry) {
 						renderHistoryRow(s, lang, entry, func() {
 							deletingID.Set(entry.ID)
-						}, func() {
-							corrWrong.Set(entry.RawText)
-							corrRight.Set(entry.ProcessedText)
-							correctionTarget.Set(entry.ID)
 						})
 					})
 				})
@@ -182,7 +134,6 @@ func renderHistoryRow(
 	lang domain.Language,
 	entry domain.HistoryEntry,
 	onDelete func(),
-	onCreateCorrection func(),
 ) {
 	mainText := entry.ProcessedText
 	if mainText == "" {
@@ -214,9 +165,6 @@ func renderHistoryRow(
 				mygoui.Button(t(s.tr, lang, "common.copy")).
 					Label(fmt.Sprintf("%s %d", t(s.tr, lang, "common.copy"), entry.ID)).
 					OnClick(func() { s.copyText(mainText) })
-				mygoui.Button(t(s.tr, lang, "history.createCorrection")).
-					Label(fmt.Sprintf("%s %d", t(s.tr, lang, "history.createCorrection"), entry.ID)).
-					OnClick(onCreateCorrection)
 				mygoui.Button(t(s.tr, lang, "common.delete")).
 					Label(fmt.Sprintf("%s %d", t(s.tr, lang, "history.delete"), entry.ID)).
 					Style(dangerButtonStyle).

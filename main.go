@@ -102,26 +102,11 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	app.OnBeforeQuit(func(*mygo.QuitEvent) { capsule.Close() })
 	capsule.Start(ctx)
 
-	ask, err := overlay.NewAskController(app, ctrl, tr)
-	if err != nil {
-		return err
-	}
-	app.OnBeforeQuit(func(*mygo.QuitEvent) { ask.Close() })
-	ask.Start(ctx)
-
-	openAsk := func() {
-		go func() {
-			if err := ctrl.OpenAsk(ctx); err != nil {
-				log.Printf("open Ask: %v", err)
-			}
-		}()
-	}
 	navigator := &ui.Navigator{}
 	micMonitor := audio.NewLevelMonitor()
 	app.OnBeforeQuit(func(*mygo.QuitEvent) { micMonitor.Stop() })
 	opts := ui.MainWindowOptions(ctrl, tr, ui.MainViewOptions{
 		Navigator:             navigator,
-		OnOpenAsk:             openAsk,
 		PermissionService:     ui.NewPermissionFlowService(ctrl),
 		MicMonitor:            micMonitor,
 		WatchAudioDevices:     audio.WatchDevices,
@@ -158,7 +143,6 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		OnHideMainWindow: window.Hide,
 		OnOpenHistory:    openPage(ui.PageHistory),
 		OnOpenSettings:   openPage(ui.PageSettings),
-		OnOpenAsk:        openAsk,
 		OnQuit:           app.Quit,
 	}); err != nil {
 		return fmt.Errorf("set up menu bar: %w", err)

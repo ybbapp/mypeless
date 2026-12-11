@@ -1,8 +1,7 @@
-// Package llm implements an OpenAI-compatible LLM client with SSE streaming.
+// Package llm implements an OpenAI-compatible LLM client for text processing.
 package llm
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -27,7 +26,6 @@ var (
 const (
 	defaultNonStreamTimeout = 45 * time.Second
 	maxErrorBodyBytes       = 16 * 1024
-	maxSSELineBytes         = 1024 * 1024
 )
 
 var _ domain.LLMClient = (*OpenAIClient)(nil)
@@ -78,23 +76,12 @@ type chatMessage struct {
 type chatCompletionRequest struct {
 	Model     string        `json:"model"`
 	Messages  []chatMessage `json:"messages"`
-	Stream    bool          `json:"stream,omitempty"`
 	MaxTokens int           `json:"max_tokens,omitempty"`
 }
 
 type chatCompletionResponse struct {
 	Choices []struct {
 		Message chatMessage `json:"message"`
-	} `json:"choices"`
-	Error *apiErrorPayload `json:"error,omitempty"`
-}
-
-type chatStreamChunk struct {
-	Choices []struct {
-		Delta struct {
-			Content string `json:"content"`
-		} `json:"delta"`
-		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
 	Error *apiErrorPayload `json:"error,omitempty"`
 }
@@ -164,7 +151,7 @@ func (c *OpenAIClient) Complete(ctx context.Context, config domain.LLMConfig, re
 		messages = append(messages, chatMessage{Role: "system", Content: inst})
 	}
 	for _, m := range request.Messages {
-		if m.Role == domain.AskRoleAssistant && strings.TrimSpace(m.Text) == "" {
+		if m.Role == domain.CompletionRoleAssistant && strings.TrimSpace(m.Text) == "" {
 			continue
 		}
 		messages = append(messages, chatMessage{
@@ -176,100 +163,6 @@ func (c *OpenAIClient) Complete(ctx context.Context, config domain.LLMConfig, re
 		return "", fmt.Errorf("%w: at least one message is required", domain.ErrInvalidConfig)
 	}
 	return c.completeChat(ctx, config, messages, 0)
-}
-
-// StreamAsk streams an Ask Anything response via OpenAI-compatible SSE, invoking
-// onDelta serially with each received content chunk.
-func (c *OpenAIClient) StreamAsk(ctx context.Context, config domain.LLMConfig, request domain.AskRequest, onDelta func(string) error) error {
-	if onDelta == nil {
-		return fmt.Errorf("%w: onDelta callback is required", domain.ErrInvalidConfig)
-	}
-	baseURL, apiKey, err := c.prepareConfig(ctx, config, true)
-	if err != nil {
-		return err
-	}
-
-	messages := make([]chatMessage, 0, len(request.Messages)+1)
-	messages = append(messages, chatMessage{
-		Role:    "system",
-		Content: scenes.BuildAskSystemPrompt(request.Target),
-	})
-	for _, m := range request.Messages {
-		if m.Role == domain.AskRoleAssistant && strings.TrimSpace(m.Text) == "" {
-			continue
-		}
-		messages = append(messages, chatMessage{
-			Role:    mapRole(m.Role),
-			Content: m.Text,
-		})
-	}
-
-	payload := chatCompletionRequest{
-		Model:    strings.TrimSpace(config.Model),
-		Messages: messages,
-		Stream:   true,
-	}
-	bodyBytes, err := json.Marshal(payload)
-	if err != nil {
-		return err
-	}
-
-	resp, err := c.doWithV1Fallback(ctx, http.MethodPost, baseURL, "/chat/completions", "text/event-stream", apiKey, bodyBytes)
-	if err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return redactErr(err, apiKey)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return parseHTTPError(resp, apiKey)
-	}
-
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxSSELineBytes)
-
-	for scanner.Scan() {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ":") {
-			continue
-		}
-		if !strings.HasPrefix(line, "data:") {
-			continue
-		}
-		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "" {
-			continue
-		}
-		if data == "[DONE]" {
-			return nil
-		}
-
-		var chunk chatStreamChunk
-		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-			return fmt.Errorf("%w: invalid stream chunk: %s", ErrUpstream, redactSecret(err.Error(), apiKey))
-		}
-		if chunk.Error != nil {
-			return mapAPIError(http.StatusBadGateway, chunk.Error, apiKey)
-		}
-		if len(chunk.Choices) > 0 && chunk.Choices[0].Delta.Content != "" {
-			if err := onDelta(chunk.Choices[0].Delta.Content); err != nil {
-				return err
-			}
-		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return redactErr(err, apiKey)
-	}
-	return ctx.Err()
 }
 
 // TestConnection verifies connectivity and credentials against the configured endpoint.
@@ -465,11 +358,11 @@ func isLocalHost(host string) bool {
 	}
 }
 
-func mapRole(role domain.AskRole) string {
+func mapRole(role domain.CompletionRole) string {
 	switch role {
-	case domain.AskRoleAssistant:
+	case domain.CompletionRoleAssistant:
 		return "assistant"
-	case domain.AskRoleSystem:
+	case domain.CompletionRoleSystem:
 		return "system"
 	default:
 		return "user"

@@ -80,19 +80,11 @@ func (e *AssemblyAI) Transcribe(ctx context.Context, audio domain.AudioBuffer, o
 		SpeechModels      []string `json:"speech_models"`
 		LanguageCode      string   `json:"language_code,omitempty"`
 		LanguageDetection bool     `json:"language_detection,omitempty"`
-		WordBoost         []string `json:"word_boost,omitempty"`
-		KeytermsPrompt    []string `json:"keyterms_prompt,omitempty"`
 	}{
 		AudioURL:          uploadURL,
 		SpeechModels:      []string{configValue(opts.Config.Model, "universal-2")},
 		LanguageCode:      language,
 		LanguageDetection: language == "",
-	}
-	terms := vocabulary(opts.Vocabulary)
-	if job.SpeechModels[0] == "universal-2" {
-		job.WordBoost = terms
-	} else {
-		job.KeytermsPrompt = terms
 	}
 	var result assemblyTranscript
 	if err := e.jsonRequest(ctx, http.MethodPost, assemblyEndpoint(base, "/transcript"), headers, job, &result); err != nil {

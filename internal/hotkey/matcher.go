@@ -150,7 +150,7 @@ func compile(config domain.HotkeyConfig) ([]binding, error) {
 	bindings := make([]binding, 0, len(config.Bindings))
 	for i, config := range config.Bindings {
 		switch config.Mode {
-		case domain.HotkeyPTT, domain.HotkeyAsk, domain.HotkeyTranslate:
+		case domain.HotkeyPTT, domain.HotkeyTranslate:
 		default:
 			return nil, fmt.Errorf("%w: binding %d has an unknown mode", domain.ErrInvalidConfig, i+1)
 		}

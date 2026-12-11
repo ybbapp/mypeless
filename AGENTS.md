@@ -13,9 +13,9 @@ Keep API keys in the system Keychain via `domain.SecretStore`.
 | --- | --- | --- |
 | u1 macOS native | `internal/audio/`, `internal/hotkey/`, `internal/native/` | Capture, global shortcuts, focus, selection, injection, clipboard, and permissions |
 | u2 STT engines | `internal/stt/` | Apple Speech, compatible/cloud speech providers, registry, and WAV encoding |
-| u3 LLM and pipeline | `internal/llm/`, `internal/storage/`, `internal/pipeline/`, `internal/scenes/`, `internal/dictionary/` | AI requests, SQLite, scene resolution, corrections, and controller |
+| u3 LLM and pipeline | `internal/llm/`, `internal/storage/`, `internal/pipeline/`, `internal/scenes/` | AI requests, SQLite, scene resolution, and controller |
 | u4 main UI | `internal/ui/` except `internal/ui/overlay/` | Main window, onboarding, permission flow, and tray |
-| u5 overlays | `internal/ui/overlay/` | Capsule and Ask panel |
+| u5 overlays | `internal/ui/overlay/` | Capsule |
 
 Wave 1 owns `internal/domain/`, `internal/i18n/`, and the root scaffold.
 Coordinate changes to these shared files and the recorded dependency versions
@@ -29,9 +29,6 @@ windows with `mygo.WindowOptions.Content: ui.View(...)`.
 - The controller owns application state. Views render `domain.AppSnapshot` and
   subscribe with a context tied to their lifecycle. Reopen list queries when
   `LibraryRevision` changes. A subscriber may skip intermediate revisions.
-- Capture the target before showing Ask. When acting on an answer, use the
-  captured target and validate the session and message IDs. Report a changed
-  target so the UI can offer copying, and keep selected text out of history.
 - A microphone recorder returns its complete audio from `Stop`. The optional
   preview streams can drop data. Copy their levels into a bounded window
   before publishing a new snapshot.

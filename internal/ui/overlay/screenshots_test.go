@@ -1,7 +1,6 @@
 package overlay
 
 import (
-	"context"
 	"image"
 	"image/png"
 	"os"
@@ -125,64 +124,4 @@ func TestOverlayScreenshots(t *testing.T) {
 	waitUntil(t, capTester, time.Second, func() bool { return capTester.HasText("Check STT key") })
 	saveAndAssertPNG("capsule-error-dark", capTester)
 
-	// 2. Ask screenshots: ready with selection, streaming, complete with actions, target-changed.
-	askSettings := domain.DefaultSettings()
-	askSettings.Language = domain.LanguageEnglish
-	askSettings.Theme = domain.ThemeDark
-	askCtrl := newFakeController(domain.AppSnapshot{
-		Settings: askSettings,
-		Ask: &domain.AskSession{
-			ID:    "shot-1",
-			Phase: domain.AskReady,
-			Target: domain.ActiveAppContext{
-				AppName:      "Xcode",
-				SelectedText: "func renderWaveform(levels []float32) { // smooth interpolation across bars }",
-			},
-		},
-	})
-	askCtrl.actionFn = func(_ context.Context, req domain.AskActionRequest) (domain.InjectionResult, error) {
-		if req.Action == domain.AskReplace {
-			return domain.InjectionResult{Status: domain.OutputFailed}, domain.ErrTargetChanged
-		}
-		return domain.InjectionResult{Status: domain.OutputCopied}, nil
-	}
-
-	askTester := ui.NewTester(NewAskView(askCtrl, &i18n.Translator{}), askWindowWidth, askWindowHeight)
-	askTester.Advance(60 * time.Millisecond)
-	saveAndAssertPNG("ask-ready-selection-dark", askTester)
-
-	askCtrl.Publish(func(s *domain.AppSnapshot) {
-		s.Settings.Theme = domain.ThemeLight
-		s.Ask.Phase = domain.AskStreaming
-		s.Ask.Messages = []domain.AskMessage{
-			{ID: "u1", Role: domain.AskRoleUser, Text: "Explain what this function does concisely."},
-			{ID: "a1", Role: domain.AskRoleAssistant, Text: "This function takes normalized audio energy samples and smoothly interpolates bar heights across the waveform display…"},
-		}
-	})
-	waitUntil(t, askTester, time.Second, func() bool {
-		return askTester.HasText("Answering…")
-	})
-	askTester.Advance(60 * time.Millisecond)
-	saveAndAssertPNG("ask-streaming-light", askTester)
-
-	askCtrl.Publish(func(s *domain.AppSnapshot) {
-		s.Settings.Theme = domain.ThemeDark
-		s.Ask.Phase = domain.AskComplete
-		s.Ask.Actions = []domain.AskAction{domain.AskCopy, domain.AskReplace, domain.AskInsert}
-		s.Ask.Messages[1].Text = "This function renders an audio waveform from normalized energy levels, smoothing transitions across frames for a fluid visual meter."
-	})
-	waitUntil(t, askTester, time.Second, func() bool {
-		return askTester.HasText("Replace selection")
-	})
-	askTester.Advance(60 * time.Millisecond)
-	saveAndAssertPNG("ask-complete-actions-dark", askTester)
-
-	if err := askTester.Click("Replace selection"); err != nil {
-		t.Fatalf("click Replace selection for screenshot: %v", err)
-	}
-	waitUntil(t, askTester, time.Second, func() bool {
-		return askTester.HasText("Target Changed Banner")
-	})
-	askTester.Advance(60 * time.Millisecond)
-	saveAndAssertPNG("ask-target-changed-dark", askTester)
 }

@@ -41,9 +41,6 @@ func testAudio() domain.AudioBuffer {
 func testOptions(baseURL string) domain.TranscribeOptions {
 	return domain.TranscribeOptions{
 		Config: domain.STTConfig{BaseURL: baseURL, CredentialKey: secretID, Language: "en-US"},
-		Vocabulary: []domain.DictionaryEntry{
-			{Word: "Mypeless"}, {Word: "Go Tools"}, {Word: " Mypeless "}, {Word: " "},
-		},
 	}
 }
 

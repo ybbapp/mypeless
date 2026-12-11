@@ -9,6 +9,7 @@ type AudioDevice struct {
 	ID         string
 	Name       string
 	Default    bool
+	Remote     bool
 	Continuity bool // true for iPhone/iPad Continuity Camera microphones
 	Virtual    bool // true for virtual/loopback drivers (e.g. eqMac, BlackHole)
 }
@@ -56,9 +57,10 @@ type AudioRecorder interface {
 type HotkeyEventType string
 
 const (
-	HotkeyPress   HotkeyEventType = "press"
-	HotkeyRelease HotkeyEventType = "release"
-	HotkeyCancel  HotkeyEventType = "cancel"
+	HotkeyPress      HotkeyEventType = "press"
+	HotkeyRelease    HotkeyEventType = "release"
+	HotkeySkipPolish HotkeyEventType = "skip_polish"
+	HotkeyCancel     HotkeyEventType = "cancel"
 )
 
 type HotkeyEvent struct {
@@ -70,10 +72,12 @@ type HotkeyEvent struct {
 // HotkeyManager publishes ordered events without key-repeat press events.
 // Start's context covers registration. Events is available after Start and
 // closes on Stop. UpdateConfig keeps the working config if registration fails.
+// Space-to-skip handling is disabled by default and must not swallow ordinary typing.
 type HotkeyManager interface {
 	Start(ctx context.Context, config HotkeyConfig) error
 	Stop(ctx context.Context) error
 	UpdateConfig(ctx context.Context, config HotkeyConfig) error
+	SetPolishSkipEnabled(enabled bool)
 	Events() <-chan HotkeyEvent
 }
 

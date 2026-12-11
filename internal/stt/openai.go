@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
-	"strings"
 
 	"github.com/ybbapp/mypeless/internal/domain"
 )
@@ -74,9 +73,6 @@ func (e *OpenAI) transcribeWAV(ctx context.Context, endpoint *url.URL, headers h
 	_ = form.WriteField("response_format", "json")
 	if lang := primaryLanguage(opts.Config.Language); lang != "" {
 		_ = form.WriteField("language", lang)
-	}
-	if terms := vocabulary(opts.Vocabulary); len(terms) > 0 {
-		_ = form.WriteField("prompt", strings.Join(terms, ", "))
 	}
 	_ = form.Close()
 

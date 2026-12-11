@@ -5,13 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
 )
@@ -147,7 +145,7 @@ func TestOpenAIClientPolishTranslateCompleteModelsAndTestConnection(t *testing.T
 
 	completed, err := client.Complete(ctx, cfg, domain.CompletionRequest{
 		Instructions: "be concise",
-		Messages:     []domain.AskMessage{{Role: domain.AskRoleUser, Text: "hi"}},
+		Messages:     []domain.CompletionMessage{{Role: domain.CompletionRoleUser, Text: "hi"}},
 	})
 	if err != nil || completed != "done" {
 		t.Fatalf("Complete: got=%q err=%v", completed, err)
@@ -206,94 +204,5 @@ func TestOpenAIClientErrorNeverLeaksSecret(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), secret) {
 		t.Fatalf("error leaked API key: %v", err)
-	}
-}
-
-func TestOpenAIClientStreamAskAndCancellation(t *testing.T) {
-	httpClient := newHandlerClient(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		chunks := []string{
-			`data: {"choices":[{"delta":{"content":"Hello"}}]}`,
-			`data: {"choices":[{"delta":{"content":", "}}]}`,
-			`data: {"choices":[{"delta":{"content":"world!"}}]}`,
-			`data: [DONE]`,
-		}
-		for _, line := range chunks {
-			_, _ = fmt.Fprintf(w, "%s\n\n", line)
-		}
-	})
-
-	client := NewOpenAIClient(&memSecrets{}, WithHTTPClient(httpClient))
-	cfg := domain.LLMConfig{BaseURL: "http://localhost:11434/v1", Model: "local-model"}
-
-	// Happy path SSE stream.
-	var sb strings.Builder
-	err := client.StreamAsk(context.Background(), cfg, domain.AskRequest{
-		Target:   domain.ActiveAppContext{AppName: "Notes", SelectedText: "code"},
-		Messages: []domain.AskMessage{{Role: domain.AskRoleUser, Text: "explain"}},
-	}, func(delta string) error {
-		sb.WriteString(delta)
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("StreamAsk: %v", err)
-	}
-	if sb.String() != "Hello, world!" {
-		t.Fatalf("streamed = %q, want %q", sb.String(), "Hello, world!")
-	}
-
-	// Stop on onDelta error.
-	stopErr := errors.New("stop callback")
-	calls := 0
-	err = client.StreamAsk(context.Background(), cfg, domain.AskRequest{
-		Messages: []domain.AskMessage{{Role: domain.AskRoleUser, Text: "explain"}},
-	}, func(delta string) error {
-		calls++
-		return stopErr
-	})
-	if !errors.Is(err, stopErr) || calls != 1 {
-		t.Fatalf("expected stopErr after 1 call, got err=%v calls=%d", err, calls)
-	}
-}
-
-func TestOpenAIClientStreamAskContextCancel(t *testing.T) {
-	started := make(chan struct{})
-	httpClient := &http.Client{
-		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			pr, pw := io.Pipe()
-			go func() {
-				_, _ = io.WriteString(pw, "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n")
-				close(started)
-				<-r.Context().Done()
-				_ = pw.CloseWithError(r.Context().Err())
-			}()
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-				Body:       pr,
-			}, nil
-		}),
-	}
-
-	client := NewOpenAIClient(&memSecrets{}, WithHTTPClient(httpClient))
-	ctx, cancel := context.WithCancel(context.Background())
-
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- client.StreamAsk(ctx, domain.LLMConfig{BaseURL: "http://localhost:11434/v1", Model: "m"}, domain.AskRequest{
-			Messages: []domain.AskMessage{{Role: domain.AskRoleUser, Text: "hi"}},
-		}, func(string) error { return nil })
-	}()
-
-	<-started
-	cancel()
-
-	select {
-	case err := <-errCh:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected context.Canceled, got %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("StreamAsk did not return promptly on context cancel")
 	}
 }

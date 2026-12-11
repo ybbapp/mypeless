@@ -181,18 +181,6 @@ func primaryLanguage(language string) string {
 	return strings.ToLower(primary)
 }
 
-func vocabulary(entries []domain.DictionaryEntry) []string {
-	var terms []string
-	seen := make(map[string]bool)
-	for _, entry := range entries {
-		if term := strings.TrimSpace(entry.Word); term != "" && !seen[term] {
-			terms = append(terms, term)
-			seen[term] = true
-		}
-	}
-	return terms
-}
-
 func transcription(text, language string) (domain.Transcription, error) {
 	if strings.TrimSpace(text) == "" {
 		return domain.Transcription{}, domain.ErrNoSpeech

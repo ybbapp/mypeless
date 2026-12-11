@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ybbapp/mypeless/internal/dictionary"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/llm"
 	"github.com/ybbapp/mypeless/internal/scenes"
@@ -123,7 +122,7 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 	return nil
 }
 
-// StopRecording stops audio capture and runs transcription, correction,
+// StopRecording stops audio capture and runs transcription,
 // polishing/translation, injection, and history persistence asynchronously.
 func (c *Controller) StopRecording(ctx context.Context) error {
 	c.mu.Lock()
@@ -344,10 +343,11 @@ func (c *Controller) runDictationPipeline(
 			return false
 		}
 		c.snapshot.Capsule = domain.CapsuleState{
-			Phase:    phase,
-			Mode:     mode,
-			Duration: buf.Duration,
-			Message:  domain.Message{Key: msgKey},
+			Phase:         phase,
+			CanSkipPolish: phase == domain.CapsulePolishing,
+			Mode:          mode,
+			Duration:      buf.Duration,
+			Message:       domain.Message{Key: msgKey},
 		}
 		c.publishLocked()
 		return true
@@ -368,23 +368,12 @@ func (c *Controller) runDictationPipeline(
 		return
 	}
 
-	var dictEntries []domain.DictionaryEntry
-	var correctionRules []domain.CorrectionRule
-	if c.deps.Store != nil {
-		if entries, err := c.deps.Store.ListDictionary(procCtx); err == nil {
-			dictEntries = entries
-		}
-		if rules, err := c.deps.Store.ListCorrections(procCtx); err == nil {
-			correctionRules = rules
-		}
-	}
 	if isCancelled() {
 		return
 	}
 
 	trans, err := engine.Transcribe(procCtx, buf, domain.TranscribeOptions{
-		Config:     settings.STT,
-		Vocabulary: dictEntries,
+		Config: settings.STT,
 	})
 	if isCancelled() {
 		return
@@ -399,11 +388,10 @@ func (c *Controller) runDictationPipeline(
 		return
 	}
 
-	// 2. Apply dictionary phrase corrections.
 	rawText := trans.Text
-	processedText := dictionary.ApplyCorrections(rawText, correctionRules)
+	processedText := rawText
 
-	// 3. Optional translation or AI polish.
+	// 2. Optional translation or AI polish.
 	var llmProvider, sceneID, sceneName string
 	llmConfigured := c.deps.LLM != nil && strings.TrimSpace(settings.LLM.BaseURL) != "" && strings.TrimSpace(settings.LLM.Model) != ""
 
@@ -462,7 +450,6 @@ func (c *Controller) runDictationPipeline(
 			Scene:        resolvedScene,
 			App:          target,
 			Instructions: combinedInst,
-			Vocabulary:   dictEntries,
 		})
 		if isCancelled() {
 			return
@@ -478,7 +465,7 @@ func (c *Controller) runDictationPipeline(
 		sceneName = resolvedScene.Name
 	}
 
-	// 4. Text injection.
+	// 3. Text injection.
 	outputStatus := domain.OutputSkipped
 	outputMessage := domain.Message{Key: "history.outputStatus.skipped"}
 	if settings.AutoInject && c.deps.Native != nil {
@@ -503,7 +490,7 @@ func (c *Controller) runDictationPipeline(
 		outputMessage = injRes.Message
 	}
 
-	// 5. Persist history (explicitly omitting target.SelectedText) and prune.
+	// 4. Persist history (explicitly omitting target.SelectedText) and prune.
 	savedHistory := false
 	if c.deps.Store != nil {
 		entry := domain.HistoryEntry{

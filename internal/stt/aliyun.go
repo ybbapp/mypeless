@@ -53,12 +53,6 @@ func (e *Aliyun) recognize(ctx context.Context, wav []byte, opts domain.Transcri
 		return domain.Transcription{}, err
 	}
 	messages := make([]dashScopeMessage, 0, 2)
-	if terms := vocabulary(opts.Vocabulary); len(terms) > 0 {
-		messages = append(messages, dashScopeMessage{
-			Role:    "system",
-			Content: []dashScopeContent{{Text: "Glossary: " + strings.Join(terms, ", ")}},
-		})
-	}
 	messages = append(messages, dashScopeMessage{
 		Role:    "user",
 		Content: []dashScopeContent{{Audio: "data:audio/wav;base64," + base64.StdEncoding.EncodeToString(wav)}},

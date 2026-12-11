@@ -3,12 +3,10 @@ package pipeline
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"reflect"
+	"slices"
 	"sync"
 	"time"
 
@@ -58,18 +56,16 @@ type Controller struct {
 	errorResetDelay   time.Duration
 	cancelResetDelay  time.Duration
 
-	mu       sync.Mutex
-	snapshot domain.AppSnapshot
-	resetGen uint64
-	stopped  bool
+	mu         sync.Mutex
+	snapshot   domain.AppSnapshot
+	resetGen   uint64
+	stopped    bool
+	settingsMu sync.Mutex
 
 	rec        *recordingSession
 	procActive bool
 	procGen    uint64
 	procCancel context.CancelFunc
-
-	askGen    uint64
-	askCancel context.CancelFunc
 
 	subMu     sync.Mutex
 	nextSubID uint64
@@ -197,12 +193,6 @@ func (c *Controller) Stop(ctx context.Context) error {
 	c.lifeMu.Unlock()
 
 	_ = c.CancelRecording(ctx)
-	c.mu.Lock()
-	if c.askCancel != nil {
-		c.askCancel()
-		c.askCancel = nil
-	}
-	c.mu.Unlock()
 
 	var hotkeyErr error
 	if wasRunning && c.deps.Hotkeys != nil {
@@ -253,32 +243,21 @@ func (c *Controller) handleHotkeyEvent(ctx context.Context, ev domain.HotkeyEven
 		switch ev.Mode {
 		case domain.HotkeyPTT, domain.HotkeyTranslate:
 			_ = c.StartRecording(ctx, ev.Mode)
-		case domain.HotkeyAsk:
-			c.mu.Lock()
-			askEnabled := c.snapshot.Settings.AskEnabled
-			c.mu.Unlock()
-			if askEnabled {
-				_ = c.OpenAsk(ctx)
-			}
 		}
 	case domain.HotkeyRelease:
 		switch ev.Mode {
 		case domain.HotkeyPTT, domain.HotkeyTranslate:
 			_ = c.StopRecording(ctx)
 		}
+	case domain.HotkeySkipPolish:
+		_ = c.SkipPolish(ctx)
 	case domain.HotkeyCancel:
 		c.mu.Lock()
 		recActive := c.rec != nil || c.procActive
-		var askID string
-		if c.snapshot.Ask != nil {
-			askID = c.snapshot.Ask.ID
-		}
 		c.mu.Unlock()
 
 		if recActive {
 			_ = c.CancelRecording(ctx)
-		} else if askID != "" {
-			_ = c.CancelAsk(ctx, askID)
 		}
 	}
 }
@@ -353,6 +332,9 @@ func (c *Controller) bumpLibraryRevision() {
 // UpdateSettings persists new settings, updates hotkey registrations and login
 // hook, and publishes the updated snapshot.
 func (c *Controller) UpdateSettings(ctx context.Context, settings domain.Settings) error {
+	c.settingsMu.Lock()
+	defer c.settingsMu.Unlock()
+
 	if c.deps.Store == nil {
 		return fmt.Errorf("%w: store unavailable", domain.ErrInvalidConfig)
 	}
@@ -384,6 +366,40 @@ func (c *Controller) UpdateSettings(ctx context.Context, settings domain.Setting
 
 	c.mu.Lock()
 	c.snapshot.Settings = cloneSettings(settings)
+	c.publishLocked()
+	c.mu.Unlock()
+	return nil
+}
+
+// SkipPolish is reserved for the Wave 2 dictation pipeline.
+func (c *Controller) SkipPolish(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return domain.ErrInvalidConfig
+}
+
+func (c *Controller) CycleSTTLanguage(ctx context.Context) error {
+	c.settingsMu.Lock()
+	defer c.settingsMu.Unlock()
+
+	c.mu.Lock()
+	next := cloneSettings(c.snapshot.Settings)
+	c.mu.Unlock()
+
+	languages := next.STT.Languages
+	if len(languages) == 0 {
+		return nil
+	}
+	if c.deps.Store == nil {
+		return fmt.Errorf("%w: store unavailable", domain.ErrInvalidConfig)
+	}
+	next.STT.Language = languages[(slices.Index(languages, next.STT.Language)+1)%len(languages)]
+	if err := c.deps.Store.SaveSettings(ctx, next); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.snapshot.Settings = next
 	c.publishLocked()
 	c.mu.Unlock()
 	return nil
@@ -600,120 +616,6 @@ func (c *Controller) HistoryStats(ctx context.Context, query domain.HistoryQuery
 	return c.deps.Store.HistoryStats(ctx, query)
 }
 
-// --- DictionaryStore delegation ---
-
-func (c *Controller) ListDictionary(ctx context.Context) ([]domain.DictionaryEntry, error) {
-	if c.deps.Store == nil {
-		return nil, domain.ErrInvalidConfig
-	}
-	return c.deps.Store.ListDictionary(ctx)
-}
-
-func (c *Controller) GetDictionaryEntry(ctx context.Context, id int64) (domain.DictionaryEntry, error) {
-	if c.deps.Store == nil {
-		return domain.DictionaryEntry{}, domain.ErrInvalidConfig
-	}
-	return c.deps.Store.GetDictionaryEntry(ctx, id)
-}
-
-func (c *Controller) CreateDictionaryEntry(ctx context.Context, entry domain.DictionaryEntry) (domain.DictionaryEntry, error) {
-	if c.deps.Store == nil {
-		return domain.DictionaryEntry{}, domain.ErrInvalidConfig
-	}
-	out, err := c.deps.Store.CreateDictionaryEntry(ctx, entry)
-	if err == nil {
-		c.bumpLibraryRevision()
-	}
-	return out, err
-}
-
-func (c *Controller) UpdateDictionaryEntry(ctx context.Context, entry domain.DictionaryEntry) (domain.DictionaryEntry, error) {
-	if c.deps.Store == nil {
-		return domain.DictionaryEntry{}, domain.ErrInvalidConfig
-	}
-	out, err := c.deps.Store.UpdateDictionaryEntry(ctx, entry)
-	if err == nil {
-		c.bumpLibraryRevision()
-	}
-	return out, err
-}
-
-func (c *Controller) DeleteDictionaryEntry(ctx context.Context, id int64) error {
-	if c.deps.Store == nil {
-		return domain.ErrInvalidConfig
-	}
-	err := c.deps.Store.DeleteDictionaryEntry(ctx, id)
-	if err == nil {
-		c.bumpLibraryRevision()
-	}
-	return err
-}
-
-func (c *Controller) ListCorrections(ctx context.Context) ([]domain.CorrectionRule, error) {
-	if c.deps.Store == nil {
-		return nil, domain.ErrInvalidConfig
-	}
-	return c.deps.Store.ListCorrections(ctx)
-}
-
-func (c *Controller) GetCorrection(ctx context.Context, id int64) (domain.CorrectionRule, error) {
-	if c.deps.Store == nil {
-		return domain.CorrectionRule{}, domain.ErrInvalidConfig
-	}
-	return c.deps.Store.GetCorrection(ctx, id)
-}
-
-func (c *Controller) CreateCorrection(ctx context.Context, rule domain.CorrectionRule) (domain.CorrectionRule, error) {
-	if c.deps.Store == nil {
-		return domain.CorrectionRule{}, domain.ErrInvalidConfig
-	}
-	out, err := c.deps.Store.CreateCorrection(ctx, rule)
-	if err == nil {
-		c.bumpLibraryRevision()
-	}
-	return out, err
-}
-
-func (c *Controller) UpdateCorrection(ctx context.Context, rule domain.CorrectionRule) (domain.CorrectionRule, error) {
-	if c.deps.Store == nil {
-		return domain.CorrectionRule{}, domain.ErrInvalidConfig
-	}
-	out, err := c.deps.Store.UpdateCorrection(ctx, rule)
-	if err == nil {
-		c.bumpLibraryRevision()
-	}
-	return out, err
-}
-
-func (c *Controller) DeleteCorrection(ctx context.Context, id int64) error {
-	if c.deps.Store == nil {
-		return domain.ErrInvalidConfig
-	}
-	err := c.deps.Store.DeleteCorrection(ctx, id)
-	if err == nil {
-		c.bumpLibraryRevision()
-	}
-	return err
-}
-
-func (c *Controller) ImportDictionary(ctx context.Context, format domain.DictionaryFormat, src io.Reader, preview bool) (domain.DictionaryImportReport, error) {
-	if c.deps.Store == nil {
-		return domain.DictionaryImportReport{}, domain.ErrInvalidConfig
-	}
-	report, err := c.deps.Store.ImportDictionary(ctx, format, src, preview)
-	if err == nil && !preview && report.Accepted > 0 {
-		c.bumpLibraryRevision()
-	}
-	return report, err
-}
-
-func (c *Controller) ExportDictionary(ctx context.Context, format domain.DictionaryFormat, dst io.Writer) error {
-	if c.deps.Store == nil {
-		return domain.ErrInvalidConfig
-	}
-	return c.deps.Store.ExportDictionary(ctx, format, dst)
-}
-
 // --- SceneStore & AppStyleStore delegation ---
 
 func (c *Controller) ListScenes(ctx context.Context) ([]domain.Scene, error) {
@@ -793,11 +695,11 @@ func (c *Controller) DeleteAppStyleRule(ctx context.Context, id int64) error {
 func cloneSnapshot(s domain.AppSnapshot) domain.AppSnapshot {
 	s.Settings = cloneSettings(s.Settings)
 	s.Capsule = cloneCapsuleState(s.Capsule)
-	s.Ask = cloneAskSession(s.Ask)
 	return s
 }
 
 func cloneSettings(s domain.Settings) domain.Settings {
+	s.STT.Languages = slices.Clone(s.STT.Languages)
 	if s.Hotkeys.Bindings != nil {
 		bindings := make([]domain.HotkeyBinding, len(s.Hotkeys.Bindings))
 		for i, b := range s.Hotkeys.Bindings {
@@ -828,23 +730,6 @@ func cloneCapsuleState(cs domain.CapsuleState) domain.CapsuleState {
 	return cs
 }
 
-func cloneAskSession(ask *domain.AskSession) *domain.AskSession {
-	if ask == nil {
-		return nil
-	}
-	cp := *ask
-	if ask.Messages != nil {
-		cp.Messages = make([]domain.AskMessage, len(ask.Messages))
-		copy(cp.Messages, ask.Messages)
-	}
-	if ask.Actions != nil {
-		cp.Actions = make([]domain.AskAction, len(ask.Actions))
-		copy(cp.Actions, ask.Actions)
-	}
-	cp.Status = cloneMessage(ask.Status)
-	return &cp
-}
-
 func cloneMessage(m domain.Message) domain.Message {
 	if m.Args != nil {
 		args := make([]any, len(m.Args))
@@ -852,12 +737,4 @@ func cloneMessage(m domain.Message) domain.Message {
 		m.Args = args
 	}
 	return m
-}
-
-func newID(prefix string) string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("%s-%d", prefix, time.Now().UTC().UnixNano())
-	}
-	return prefix + "-" + hex.EncodeToString(b[:])
 }

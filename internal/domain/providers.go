@@ -3,8 +3,7 @@ package domain
 import "context"
 
 type TranscribeOptions struct {
-	Config     STTConfig
-	Vocabulary []DictionaryEntry
+	Config STTConfig
 }
 
 type Transcription struct {
@@ -22,6 +21,24 @@ type STTEngine interface {
 	TestConnection(ctx context.Context, config STTConfig) error
 }
 
+type PartialTranscript struct {
+	Text     string
+	Final    bool
+	Language string
+}
+
+type StreamingSTTSession interface {
+	PushAudio(chunk AudioChunk) error
+	Finish(ctx context.Context) (Transcription, error)
+	Cancel() error
+}
+
+// StreamingSTTEngine is an optional extension for engines with live transcription.
+type StreamingSTTEngine interface {
+	STTEngine
+	StartStream(ctx context.Context, opts TranscribeOptions, onPartial func(PartialTranscript)) (StreamingSTTSession, error)
+}
+
 type STTRegistry interface {
 	Engine(provider STTProvider) (STTEngine, error) // ErrNotFound for unregistered IDs
 	Engines() []STTEngine
@@ -33,7 +50,6 @@ type PolishRequest struct {
 	Scene        Scene
 	App          ActiveAppContext
 	Instructions string
-	Vocabulary   []DictionaryEntry
 }
 
 type TranslateRequest struct {
@@ -42,24 +58,29 @@ type TranslateRequest struct {
 	TargetLanguage string
 }
 
-type CompletionRequest struct {
-	Instructions string
-	Messages     []AskMessage
+type CompletionRole string
+
+const (
+	CompletionRoleUser      CompletionRole = "user"
+	CompletionRoleAssistant CompletionRole = "assistant"
+	CompletionRoleSystem    CompletionRole = "system"
+)
+
+type CompletionMessage struct {
+	Role CompletionRole
+	Text string
 }
 
-type AskRequest struct {
-	Target   ActiveAppContext // selected text is contextual data from the captured target
-	Messages []AskMessage     // ordered turns including the latest question
+type CompletionRequest struct {
+	Instructions string
+	Messages     []CompletionMessage
 }
 
 // LLMClient resolves config.CredentialKey through its injected SecretStore.
-// StreamAsk invokes onDelta serially with appended text. It returns nil when
-// the answer is complete and stops on context cancellation or callback error.
 type LLMClient interface {
 	Polish(ctx context.Context, config LLMConfig, request PolishRequest) (string, error)
 	Translate(ctx context.Context, config LLMConfig, request TranslateRequest) (string, error)
 	Complete(ctx context.Context, config LLMConfig, request CompletionRequest) (string, error)
-	StreamAsk(ctx context.Context, config LLMConfig, request AskRequest, onDelta func(string) error) error
 	TestConnection(ctx context.Context, config LLMConfig) error
 	ListModels(ctx context.Context, config LLMConfig) ([]string, error)
 }

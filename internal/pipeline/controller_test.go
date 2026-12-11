@@ -116,6 +116,8 @@ func (f *fakeHotkeys) Stop(_ context.Context) error {
 	return nil
 }
 
+func (f *fakeHotkeys) SetPolishSkipEnabled(bool) {}
+
 func (f *fakeHotkeys) UpdateConfig(_ context.Context, cfg domain.HotkeyConfig) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -203,9 +205,9 @@ type fakeSTTEngine struct {
 	test error
 }
 
-func (e *fakeSTTEngine) ID() domain.STTProvider      { return e.id }
-func (e *fakeSTTEngine) Name() string                { return string(e.id) }
-func (e *fakeSTTEngine) RequiresAPIKey() bool        { return false }
+func (e *fakeSTTEngine) ID() domain.STTProvider       { return e.id }
+func (e *fakeSTTEngine) Name() string                 { return string(e.id) }
+func (e *fakeSTTEngine) RequiresAPIKey() bool         { return false }
 func (e *fakeSTTEngine) SupportedLanguages() []string { return nil }
 func (e *fakeSTTEngine) Transcribe(ctx context.Context, audio domain.AudioBuffer, opts domain.TranscribeOptions) (domain.Transcription, error) {
 	return e.fn(ctx, audio, opts)
@@ -306,13 +308,6 @@ func TestEndToEndPTTPipelineAndAutoReset(t *testing.T) {
 	}
 	defer store.Close()
 
-	// Seed dictionary, correction rule, and app style rule.
-	if _, err := store.CreateDictionaryEntry(ctx, domain.DictionaryEntry{Word: "MyGo"}); err != nil {
-		t.Fatalf("CreateDictionaryEntry: %v", err)
-	}
-	if _, err := store.CreateCorrection(ctx, domain.CorrectionRule{Pattern: "my go", Replacement: "MyGo", Enabled: true}); err != nil {
-		t.Fatalf("CreateCorrection: %v", err)
-	}
 	if _, err := store.SaveAppStyleRule(ctx, domain.AppStyleRule{
 		BundleID:     "com.apple.mail",
 		AppName:      "Mail",
@@ -334,9 +329,6 @@ func TestEndToEndPTTPipelineAndAutoReset(t *testing.T) {
 		domain.STTAppleSpeech: &fakeSTTEngine{
 			id: domain.STTAppleSpeech,
 			fn: func(_ context.Context, _ domain.AudioBuffer, opts domain.TranscribeOptions) (domain.Transcription, error) {
-				if len(opts.Vocabulary) != 1 || opts.Vocabulary[0].Word != "MyGo" {
-					return domain.Transcription{}, fmt.Errorf("expected vocabulary passed to STT")
-				}
 				return domain.Transcription{Text: "um hello my go team", Language: "en"}, nil
 			},
 		},
@@ -547,117 +539,6 @@ func TestTranslateModeAndCancellationDuringProcessing(t *testing.T) {
 	}
 }
 
-func TestAskStreamingActionsAndTargetChanged(t *testing.T) {
-	ctx := context.Background()
-	store, err := storage.NewSQLiteStore(":memory:")
-	if err != nil {
-		t.Fatalf("NewSQLiteStore: %v", err)
-	}
-	defer store.Close()
-
-	native := &fakeNative{
-		activeApp: domain.ActiveAppContext{BundleID: "com.apple.TextEdit", AppName: "TextEdit", ProcessID: 42},
-		selected:  "original selection",
-	}
-
-	llmClient := newTestLLMClient(&fakeSecrets{}, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Streamed \"}}]}\n\n")
-		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"answer.\"}}]}\n\n")
-		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-	})
-
-	ctrl := NewController(Deps{
-		Store:  store,
-		Native: native,
-		LLM:    llmClient,
-	})
-	settings := ctrl.Snapshot().Settings
-	settings.UseSelectedText = true
-	settings.LLM = domain.LLMConfig{Provider: "ollama", BaseURL: "http://localhost:11434/v1", Model: "llama3"}
-	if err := ctrl.UpdateSettings(ctx, settings); err != nil {
-		t.Fatalf("UpdateSettings: %v", err)
-	}
-
-	subCtx, subCancel := context.WithCancel(ctx)
-	defer subCancel()
-	sub := ctrl.Subscribe(subCtx)
-	<-sub
-
-	if err := ctrl.OpenAsk(ctx); err != nil {
-		t.Fatalf("OpenAsk: %v", err)
-	}
-	askSnap := ctrl.Snapshot().Ask
-	if askSnap == nil || askSnap.Target.SelectedText != "original selection" || askSnap.Phase != domain.AskReady {
-		t.Fatalf("unexpected Ask session on open: %+v", askSnap)
-	}
-
-	if err := ctrl.SubmitAsk(ctx, askSnap.ID, "Rewrite this"); err != nil {
-		t.Fatalf("SubmitAsk: %v", err)
-	}
-
-	doneSnap := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
-		return s.Ask != nil && s.Ask.Phase == domain.AskComplete
-	})
-	if len(doneSnap.Ask.Messages) != 2 || doneSnap.Ask.Messages[1].Text != "Streamed answer." {
-		t.Fatalf("unexpected Ask messages: %+v", doneSnap.Ask.Messages)
-	}
-	assistantID := doneSnap.Ask.Messages[1].ID
-
-	// AskReplace passes target and succeeds.
-	res, err := ctrl.ExecuteAskAction(ctx, domain.AskActionRequest{
-		SessionID: askSnap.ID,
-		MessageID: assistantID,
-		Action:    domain.AskReplace,
-	})
-	if err != nil || res.Status != domain.OutputInserted {
-		t.Fatalf("ExecuteAskAction AskReplace: res=%+v err=%v", res, err)
-	}
-	if native.injections[0].Mode != domain.InjectReplaceSelection || native.injections[0].Target.ProcessID != 42 {
-		t.Fatalf("expected captured target used for injection: %+v", native.injections[0])
-	}
-
-	// Simulate target changed -> ErrTargetChanged passed through & UI offered AskCopy.
-	native.mu.Lock()
-	native.injectErr = domain.ErrTargetChanged
-	native.mu.Unlock()
-
-	_, err = ctrl.ExecuteAskAction(ctx, domain.AskActionRequest{
-		SessionID: askSnap.ID,
-		MessageID: assistantID,
-		Action:    domain.AskInsert,
-	})
-	if !errors.Is(err, domain.ErrTargetChanged) {
-		t.Fatalf("expected ErrTargetChanged, got %v", err)
-	}
-	afterTargetErr := ctrl.Snapshot().Ask
-	if afterTargetErr.Status.Key != "ask.targetChanged" || len(afterTargetErr.Actions) != 1 || afterTargetErr.Actions[0] != domain.AskCopy {
-		t.Fatalf("expected AskCopy fallback offered, got %+v", afterTargetErr)
-	}
-
-	// AskCopy writes clipboard.
-	copyRes, err := ctrl.ExecuteAskAction(ctx, domain.AskActionRequest{
-		SessionID: askSnap.ID,
-		MessageID: assistantID,
-		Action:    domain.AskCopy,
-	})
-	if err != nil || copyRes.Status != domain.OutputCopied || native.clipboard != "Streamed answer." {
-		t.Fatalf("AskCopy failed: res=%+v err=%v clip=%q", copyRes, err, native.clipboard)
-	}
-
-	// CloseAsk clears session and leaves history untouched.
-	if err := ctrl.CloseAsk(ctx, askSnap.ID); err != nil {
-		t.Fatalf("CloseAsk: %v", err)
-	}
-	if ctrl.Snapshot().Ask != nil {
-		t.Fatal("expected Snapshot.Ask == nil after CloseAsk")
-	}
-	page, _ := ctrl.SearchHistory(ctx, domain.HistoryQuery{})
-	if page.Total != 0 {
-		t.Fatalf("Ask must not write history, got %d entries", page.Total)
-	}
-}
-
 func TestSlowSubscriberDoesNotBlockAndReceivesLatest(t *testing.T) {
 	ctx := context.Background()
 	store, err := storage.NewSQLiteStore(":memory:")
@@ -674,10 +555,10 @@ func TestSlowSubscriberDoesNotBlockAndReceivesLatest(t *testing.T) {
 	<-slowCh // drain initial only; then stop reading while publisher fires 20 updates.
 
 	for i := 0; i < 20; i++ {
-		if _, err := ctrl.CreateDictionaryEntry(ctx, domain.DictionaryEntry{
-			Word: fmt.Sprintf("word-%d", i),
+		if _, err := ctrl.SaveScene(ctx, domain.Scene{
+			Name: fmt.Sprintf("Scene %d", i), Prompt: "Keep it concise.",
 		}); err != nil {
-			t.Fatalf("CreateDictionaryEntry %d: %v", i, err)
+			t.Fatalf("SaveScene %d: %v", i, err)
 		}
 	}
 
@@ -700,6 +581,51 @@ func TestSlowSubscriberDoesNotBlockAndReceivesLatest(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("subscription channel did not close on context cancel")
+	}
+}
+
+func TestCycleSTTLanguagePersistsAndPublishes(t *testing.T) {
+	ctx := t.Context()
+	store, err := storage.NewSQLiteStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctrl := NewController(Deps{Store: store})
+	initial := ctrl.Snapshot()
+	if err := ctrl.CycleSTTLanguage(ctx); err != nil || ctrl.Snapshot().Revision != initial.Revision {
+		t.Fatalf("empty candidates should not change settings, err=%v", err)
+	}
+	settings := initial.Settings
+	settings.STT.Language = "fr-FR"
+	settings.STT.Languages = []string{"auto", "zh-CN", "en-US"}
+	if err := ctrl.UpdateSettings(ctx, settings); err != nil {
+		t.Fatal(err)
+	}
+	settings.STT.Languages[0] = "de-DE"
+	sub := ctrl.Subscribe(ctx)
+	<-sub
+	for _, want := range []string{"auto", "zh-CN", "en-US", "auto"} {
+		if err := ctrl.CycleSTTLanguage(ctx); err != nil {
+			t.Fatal(err)
+		}
+		snap := waitForSnapshot(t, sub, func(snapshot domain.AppSnapshot) bool {
+			return snapshot.Settings.STT.Language == want
+		})
+		snap.Settings.STT.Languages[1] = "ja-JP"
+		stored, err := store.LoadSettings(ctx)
+		if err != nil || stored.STT.Language != want {
+			t.Fatalf("stored language = %q, want %q, err=%v", stored.STT.Language, want, err)
+		}
+	}
+	before := ctrl.Snapshot()
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := ctrl.CycleSTTLanguage(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled cycle returned %v", err)
+	}
+	if after := ctrl.Snapshot(); after.Revision != before.Revision || after.Settings.STT.Language != before.Settings.STT.Language {
+		t.Fatal("failed cycle published a change")
 	}
 }
 
@@ -786,20 +712,14 @@ func TestSettingsRollbackCredentialsPermissionsAndLibraryRevision(t *testing.T) 
 		t.Fatalf("RequestPermission: state=%s err=%v snap=%+v", state, err, ctrl.Snapshot().Permissions)
 	}
 
-	// ImportDictionary preview=true does NOT bump LibraryRevision; preview=false DOES.
 	revBefore := ctrl.Snapshot().LibraryRevision
-	if _, err := ctrl.ImportDictionary(ctx, domain.DictionaryTXT, strings.NewReader("Alpha\nBeta\n"), true); err != nil {
-		t.Fatalf("ImportDictionary preview: %v", err)
+	if _, err := ctrl.SaveScene(ctx, domain.Scene{Name: "Custom", Prompt: "Keep it concise."}); err != nil {
+		t.Fatalf("SaveScene: %v", err)
 	}
-	if ctrl.Snapshot().LibraryRevision != revBefore {
-		t.Fatal("preview import must not bump LibraryRevision")
+	if got := ctrl.Snapshot().LibraryRevision; got != revBefore+1 {
+		t.Fatalf("library revision = %d, want %d", got, revBefore+1)
 	}
-	if _, err := ctrl.ImportDictionary(ctx, domain.DictionaryTXT, strings.NewReader("Alpha\nBeta\n"), false); err != nil {
-		t.Fatalf("ImportDictionary commit: %v", err)
-	}
-	if ctrl.Snapshot().LibraryRevision != revBefore+1 {
-		t.Fatalf("commit import must bump LibraryRevision, got %d want %d", ctrl.Snapshot().LibraryRevision, revBefore+1)
-	}
+
 }
 
 func TestCapsuleErrorAndCancelAutoDismissToIdle(t *testing.T) {

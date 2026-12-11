@@ -2,7 +2,6 @@ package domain
 
 import (
 	"context"
-	"io"
 	"time"
 )
 
@@ -53,71 +52,6 @@ type HistoryStats struct {
 	TotalDuration   time.Duration
 }
 
-type DictionaryEntry struct {
-	ID            int64    `json:"id,omitempty"`
-	Word          string   `json:"word"`
-	Category      string   `json:"category,omitempty"`
-	Weight        float64  `json:"weight,omitempty"` // zero uses the engine's default weighting
-	Pronunciation string   `json:"pronunciation,omitempty"`
-	Aliases       []string `json:"aliases,omitempty"`
-}
-
-type CorrectionRule struct {
-	ID          int64  `json:"id,omitempty"`
-	Pattern     string `json:"pattern"`
-	Replacement string `json:"replacement"`
-	Enabled     bool   `json:"enabled"`
-}
-
-type DictionaryFormat string
-
-const (
-	DictionaryJSON DictionaryFormat = "json"
-	DictionaryCSV  DictionaryFormat = "csv"
-	DictionaryTXT  DictionaryFormat = "txt" // import only
-)
-
-// DictionaryFile is the JSON exchange model. Storage IDs are omitted on
-// export and ignored on import. CSV rows distinguish words and corrections
-// with the type column, and carry aliases as a JSON string array in one cell.
-type DictionaryFile struct {
-	Version     int               `json:"version"`
-	Words       []DictionaryEntry `json:"words"`
-	Corrections []CorrectionRule  `json:"corrections"`
-}
-
-type DictionaryRowType string
-
-const (
-	DictionaryWordRow       DictionaryRowType = "dictionary"
-	DictionaryCorrectionRow DictionaryRowType = "correction"
-)
-
-// DictionaryCSVRow describes columns in order. Only columns for Type apply.
-type DictionaryCSVRow struct {
-	Type          DictionaryRowType
-	Word          string
-	Pronunciation string
-	WrongPhrase   string
-	CorrectPhrase string
-	Enabled       bool
-	Category      string
-	Weight        float64
-	Aliases       []string
-}
-
-type DictionaryImportRowError struct {
-	Row     int // one-based source row or item
-	Message Message
-}
-
-type DictionaryImportReport struct {
-	Accepted          int
-	SkippedDuplicates int
-	SkippedInvalid    int
-	Errors            []DictionaryImportRowError
-}
-
 type SceneKind string
 
 const (
@@ -131,14 +65,13 @@ const (
 )
 
 type Scene struct {
-	ID              string    `json:"id"`
-	Kind            SceneKind `json:"kind"`
-	Name            string    `json:"name"`
-	Description     string    `json:"description,omitempty"`
-	Prompt          string    `json:"prompt"`
-	DictionaryTerms []string  `json:"dictionaryTerms,omitempty"`
-	Builtin         bool      `json:"builtin"`
-	UpdatedAt       time.Time `json:"updatedAt"`
+	ID          string    `json:"id"`
+	Kind        SceneKind `json:"kind"`
+	Name        string    `json:"name"`
+	Description string    `json:"description,omitempty"`
+	Prompt      string    `json:"prompt"`
+	Builtin     bool      `json:"builtin"`
+	UpdatedAt   time.Time `json:"updatedAt"`
 }
 
 type AppStyleRule struct {
@@ -163,22 +96,6 @@ type HistoryStore interface {
 	HistoryStats(ctx context.Context, query HistoryQuery) (HistoryStats, error) // ignores pagination
 }
 
-type DictionaryStore interface {
-	ListDictionary(ctx context.Context) ([]DictionaryEntry, error)
-	GetDictionaryEntry(ctx context.Context, id int64) (DictionaryEntry, error)
-	CreateDictionaryEntry(ctx context.Context, entry DictionaryEntry) (DictionaryEntry, error)
-	UpdateDictionaryEntry(ctx context.Context, entry DictionaryEntry) (DictionaryEntry, error)
-	DeleteDictionaryEntry(ctx context.Context, id int64) error
-	ListCorrections(ctx context.Context) ([]CorrectionRule, error)
-	GetCorrection(ctx context.Context, id int64) (CorrectionRule, error)
-	CreateCorrection(ctx context.Context, rule CorrectionRule) (CorrectionRule, error)
-	UpdateCorrection(ctx context.Context, rule CorrectionRule) (CorrectionRule, error)
-	DeleteCorrection(ctx context.Context, id int64) error
-	// ImportDictionary with preview=true validates and reports without writing.
-	ImportDictionary(ctx context.Context, format DictionaryFormat, src io.Reader, preview bool) (DictionaryImportReport, error)
-	ExportDictionary(ctx context.Context, format DictionaryFormat, dst io.Writer) error
-}
-
 type SceneStore interface {
 	// ListScenes and GetScene include built-ins. SaveScene creates a custom
 	// scene for an empty ID and updates an existing scene for a known ID.
@@ -197,7 +114,6 @@ type AppStyleStore interface {
 
 type Store interface {
 	HistoryStore
-	DictionaryStore
 	SceneStore
 	AppStyleStore
 	LoadSettings(ctx context.Context) (Settings, error) // returns DefaultSettings on a new installation

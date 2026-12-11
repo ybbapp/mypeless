@@ -12,11 +12,10 @@ Mypeless 是一款适用于 macOS 13 及以上版本的本地优先语音输入�
 | --- | --- |
 | Hold a global push-to-talk shortcut to dictate. The default is Fn, and bindings are configurable. | 按住全局快捷键听写，默认使用 Fn，也可以修改绑定。 |
 | The floating Capsule shows a live waveform and recording, transcription, and output status. | 悬浮胶囊实时显示波形、录音、转写和输出状态。 |
-| Ask can use your current selection as context and stream an answer. Copy the answer, replace the original selection, or insert at the cursor. If the target changes, you can still copy the answer. | Ask 可以结合当前选区流式回答。答案可以复制、替换原选区或插入光标处。目标变化后仍可复制答案。 |
 | Six speech engines: on-device Apple Speech, OpenAI-compatible Whisper, Deepgram, AssemblyAI, Alibaba Cloud, and Volcengine. | 六种语音引擎：Apple Speech 离线识别、OpenAI 兼容 Whisper、Deepgram、AssemblyAI、阿里云和火山引擎。 |
 | An OpenAI-compatible model can polish or translate dictation, with reusable scenes and per-app style rules. | OpenAI 兼容模型可润色和翻译听写内容，支持复用场景和按应用设置风格。 |
-| Keep a local, searchable history. Add vocabulary and correction rules, import JSON, CSV, or text, and export JSON or CSV. | 支持可搜索的本地历史、自定义词汇和短语纠错。可导入 JSON、CSV 或纯文本，并导出 JSON 或 CSV。 |
-| The menu bar opens or hides the main window, controls recording, and opens Ask, history, or settings. Onboarding guides you through the macOS permissions. | 菜单栏可显示或隐藏主窗口、控制录音，以及打开 Ask、历史或设置。首次使用有 macOS 权限引导。 |
+| Keep a local, searchable dictation history. | 支持可搜索的本地听写历史。 |
+| The menu bar opens or hides the main window, controls recording, and opens history, or settings. Onboarding guides you through the macOS permissions. | 菜单栏可显示或隐藏主窗口、控制录音，以及打开历史或设置。首次使用有 macOS 权限引导。 |
 
 ## Setup and privacy / 设置与隐私
 
@@ -24,23 +23,23 @@ Follow the onboarding prompts for Microphone, Accessibility, and Input
 Monitoring. Apple Speech also needs Speech Recognition permission and an
 on-device model for the selected language. If macOS asks you to relaunch after
 granting Input Monitoring, quit Mypeless from the menu bar and open it again.
-Enable selected-text context in Settings if you want Ask to read your selection.
+Enable selected-text context in Settings to use your selection as context for polishing.
 
 按引导授予麦克风、辅助功能和输入监控权限。Apple Speech 另外需要语音识别权限，
 所选语言也需要支持设备端模型。如果 macOS 要求在授权输入监控后重新启动，请从菜单栏
-退出 Mypeless 再打开。如需让 Ask 读取选区，请在设置中开启选中文本上下文。
+退出 Mypeless 再打开。如需将选区用作润色上下文，请在设置中开启选中文本上下文。
 
 Mypeless starts with on-device Apple Speech. If you configure remote providers,
 Mypeless sends audio to the chosen speech provider and sends relevant text to
-the chosen AI provider for polishing, translation, or Ask. This can include
+the chosen AI provider for polishing or translation. Polishing can include
 selected text when that option is enabled. Dictation history stores transcripts
-and processed output. Ask conversations and raw selections are kept out of
-that history. Settings, dictionary, scenes, and dictation history use SQLite. Provider keys stay in the macOS Keychain.
+and processed output, not separate copies of raw selections. Settings, scenes,
+and dictation history use SQLite. Provider keys stay in the macOS Keychain.
 
 Mypeless 默认使用设备端 Apple Speech。配置远程服务后，应用会把音频发送给所选
-语音服务，并把润色、翻译或 Ask 所需的文本发送给所选 AI 服务。开启选中文本上下文后，
-发送内容可能包含选区。Ask 对话与捕获的选区不会作为独立内容写入听写历史。
-设置、词典、场景和听写历史存放在本地 SQLite，服务密钥保存在 macOS 钥匙串。
+语音服务，并把润色或翻译所需的文本发送给所选 AI 服务。开启选中文本上下文后，
+润色请求可能包含选区。捕获的选区不会作为独立内容写入听写历史。
+设置、场景和听写历史存放在本地 SQLite，服务密钥保存在 macOS 钥匙串。
 
 SQLite 默认位置 / Default SQLite path
 
