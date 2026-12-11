@@ -14,12 +14,18 @@ import (
 )
 
 type recordingSession struct {
-	mode       domain.HotkeyMode
-	target     domain.ActiveAppContext
-	startedAt  time.Time
-	stopping   bool
-	levelsStop context.CancelFunc
-	levelsDone chan struct{}
+	mode           domain.HotkeyMode
+	target         domain.ActiveAppContext
+	startedAt      time.Time
+	stopping       bool
+	cancelled      bool
+	cancelResetGen uint64
+	levelsStop     context.CancelFunc
+	levelsDone     chan struct{}
+	settings       domain.Settings
+	engine         domain.STTEngine
+	stream         *dictationStream
+	partial        domain.PartialTranscript
 }
 
 // StartRecording begins audio capture for HotkeyPTT or HotkeyTranslate.
@@ -36,12 +42,18 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 		c.mu.Unlock()
 		return context.Canceled
 	}
-	if c.rec != nil || c.procActive {
+	if c.recStarting || c.rec != nil || c.procActive || c.polish != nil {
 		c.mu.Unlock()
 		return domain.ErrBusy
 	}
+	c.recStarting = true
 	c.workersWg.Add(1)
-	defer c.workersWg.Done()
+	defer func() {
+		c.mu.Lock()
+		c.recStarting = false
+		c.mu.Unlock()
+		c.workersWg.Done()
+	}()
 	settings := cloneSettings(c.snapshot.Settings)
 	c.resetGen++
 	c.mu.Unlock()
@@ -58,15 +70,16 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 		}
 	}
 
-	// Re-check concurrency after native capture before starting microphone.
+	metadata := c.dictationMetadata(ctx, settings)
+	var engine domain.STTEngine
+	if c.deps.STT != nil {
+		engine, _ = c.deps.STT.Engine(settings.STT.Provider)
+	}
+
 	c.mu.Lock()
 	if c.stopped {
 		c.mu.Unlock()
 		return context.Canceled
-	}
-	if c.rec != nil || c.procActive {
-		c.mu.Unlock()
-		return domain.ErrBusy
 	}
 	c.mu.Unlock()
 
@@ -91,7 +104,10 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 		startedAt:  c.now(),
 		levelsStop: levelsCancel,
 		levelsDone: make(chan struct{}),
+		settings:   settings,
+		engine:     engine,
 	}
+	levelsCh := c.deps.Audio.LevelsChannel()
 
 	c.mu.Lock()
 	if c.stopped {
@@ -104,15 +120,18 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 	}
 	c.rec = rec
 	c.resetGen++
-	c.snapshot.Capsule = domain.CapsuleState{
-		Phase:   domain.CapsuleListening,
-		Mode:    mode,
-		Message: domain.Message{Key: "capsule.listening"},
+	metadata.Phase = domain.CapsuleListening
+	metadata.Mode = mode
+	metadata.Message = domain.Message{Key: "capsule.listening"}
+	c.snapshot.Capsule = metadata
+	if streaming, ok := engine.(domain.StreamingSTTEngine); ok {
+		if samples := c.deps.Audio.Samples(); samples != nil {
+			rec.stream = c.startDictationStream(rec, streaming, samples)
+		}
 	}
 	c.publishLocked()
 	c.mu.Unlock()
 
-	levelsCh := c.deps.Audio.LevelsChannel()
 	c.workersWg.Add(1)
 	go func() {
 		defer c.workersWg.Done()
@@ -134,7 +153,6 @@ func (c *Controller) StopRecording(ctx context.Context) error {
 	rec.stopping = true
 	c.workersWg.Add(1)
 	defer c.workersWg.Done()
-	settings := cloneSettings(c.snapshot.Settings)
 	c.mu.Unlock()
 
 	rec.levelsStop()
@@ -142,10 +160,16 @@ func (c *Controller) StopRecording(ctx context.Context) error {
 	<-rec.levelsDone
 
 	if err != nil {
+		rec.stream.cancel()
 		log.Printf("audio stop failed (mode=%s): %v", rec.mode, err)
 		c.mu.Lock()
-		if c.rec == rec {
-			c.rec = nil
+		c.rec = nil
+		if rec.cancelled || c.stopped {
+			c.mu.Unlock()
+			if rec.cancelled {
+				c.scheduleIdleReset(rec.cancelResetGen, domain.CapsuleCancelled, c.cancelResetDelay)
+			}
+			return err
 		}
 		resetGen := c.setCapsuleErrorLocked(rec.mode, 0, mapAudioErrorKey(err))
 		c.publishLocked()
@@ -157,23 +181,28 @@ func (c *Controller) StopRecording(ctx context.Context) error {
 	procCtx, procCancel := context.WithCancel(context.Background())
 
 	c.mu.Lock()
-	if c.rec != rec {
+	c.rec = nil
+	if rec.cancelled || c.stopped {
 		c.mu.Unlock()
 		procCancel()
+		rec.stream.cancel()
+		if rec.cancelled {
+			c.scheduleIdleReset(rec.cancelResetGen, domain.CapsuleCancelled, c.cancelResetDelay)
+		}
 		return nil
 	}
-	c.rec = nil
 	c.procActive = true
 	c.procGen++
 	procGen := c.procGen
-	c.procCancel = procCancel
-	c.resetGen++
-	c.snapshot.Capsule = domain.CapsuleState{
-		Phase:    domain.CapsuleTranscribing,
-		Mode:     rec.mode,
-		Duration: buf.Duration,
-		Message:  domain.Message{Key: "capsule.transcribing"},
+	c.procCancel = func() {
+		procCancel()
+		rec.stream.cancel()
 	}
+	c.resetGen++
+	c.applyPartialLocked(rec)
+	c.snapshot.Capsule.Phase = domain.CapsuleTranscribing
+	c.snapshot.Capsule.Duration = buf.Duration
+	c.snapshot.Capsule.Message = domain.Message{Key: "capsule.transcribing"}
 	c.publishLocked()
 	c.mu.Unlock()
 
@@ -181,7 +210,8 @@ func (c *Controller) StopRecording(ctx context.Context) error {
 	go func() {
 		defer c.workersWg.Done()
 		defer procCancel()
-		c.runDictationPipeline(procCtx, procGen, rec.mode, rec.target, buf, settings)
+		defer rec.stream.cancel()
+		c.runDictationPipeline(procCtx, procGen, rec, buf)
 	}()
 
 	return nil
@@ -194,16 +224,20 @@ func (c *Controller) CancelRecording(_ context.Context) error {
 	procActive := c.procActive
 	procCancel := c.procCancel
 
-	if rec == nil && !procActive {
+	if (rec == nil || rec.cancelled) && !procActive {
 		c.mu.Unlock()
 		return nil
 	}
+	c.workersWg.Add(1)
+	defer c.workersWg.Done()
 
 	var mode domain.HotkeyMode
+	var stopAudio bool
 	if rec != nil {
+		stopAudio = !rec.stopping
 		rec.stopping = true
+		rec.cancelled = true
 		mode = rec.mode
-		c.rec = nil
 	}
 	if procActive {
 		mode = c.snapshot.Capsule.Mode
@@ -213,6 +247,9 @@ func (c *Controller) CancelRecording(_ context.Context) error {
 	}
 	c.resetGen++
 	resetGen := c.resetGen
+	if rec != nil {
+		rec.cancelResetGen = resetGen
+	}
 	c.snapshot.Capsule = domain.CapsuleState{
 		Phase:   domain.CapsuleCancelled,
 		Mode:    mode,
@@ -221,19 +258,24 @@ func (c *Controller) CancelRecording(_ context.Context) error {
 	c.publishLocked()
 	c.mu.Unlock()
 
-	c.scheduleIdleReset(resetGen, domain.CapsuleCancelled, c.cancelResetDelay)
-
 	if procCancel != nil {
 		procCancel()
 	}
 	if rec != nil {
+		rec.stream.cancel()
+	}
+	if stopAudio {
 		rec.levelsStop()
-		if c.deps.Audio != nil {
-			cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_, _ = c.deps.Audio.Stop(cleanupCtx)
-			cancel()
-		}
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, _ = c.deps.Audio.Stop(cleanupCtx)
+		cancel()
 		<-rec.levelsDone
+		c.mu.Lock()
+		c.rec = nil
+		c.mu.Unlock()
+	}
+	if rec == nil || stopAudio {
+		c.scheduleIdleReset(resetGen, domain.CapsuleCancelled, c.cancelResetDelay)
 	}
 	return nil
 }
@@ -260,13 +302,9 @@ func (c *Controller) runLevelsLoop(ctx context.Context, rec *recordingSession, l
 		}
 		copied := make([]float32, len(levels))
 		copy(copied, levels)
-		c.snapshot.Capsule = domain.CapsuleState{
-			Phase:    domain.CapsuleListening,
-			Mode:     rec.mode,
-			Levels:   copied,
-			Duration: dur,
-			Message:  domain.Message{Key: "capsule.listening"},
-		}
+		c.snapshot.Capsule.Levels = copied
+		c.snapshot.Capsule.Duration = dur
+		c.applyPartialLocked(rec)
 		c.publishLocked()
 		c.mu.Unlock()
 		dirty = false
@@ -279,7 +317,8 @@ func (c *Controller) runLevelsLoop(ctx context.Context, rec *recordingSession, l
 			return
 		case lvl, ok := <-levelsCh:
 			if !ok {
-				return
+				levelsCh = nil
+				continue
 			}
 			if lvl < 0 {
 				lvl = 0
@@ -307,11 +346,10 @@ func (c *Controller) runLevelsLoop(ctx context.Context, rec *recordingSession, l
 func (c *Controller) runDictationPipeline(
 	procCtx context.Context,
 	procGen uint64,
-	mode domain.HotkeyMode,
-	target domain.ActiveAppContext,
+	rec *recordingSession,
 	buf domain.AudioBuffer,
-	settings domain.Settings,
 ) {
+	mode, target, settings := rec.mode, rec.target, rec.settings
 	fail := func(key string) {
 		c.mu.Lock()
 		if !c.procActive || c.procGen != procGen {
@@ -342,13 +380,8 @@ func (c *Controller) runDictationPipeline(
 		if procCtx.Err() != nil || !c.procActive || c.procGen != procGen {
 			return false
 		}
-		c.snapshot.Capsule = domain.CapsuleState{
-			Phase:         phase,
-			CanSkipPolish: phase == domain.CapsulePolishing,
-			Mode:          mode,
-			Duration:      buf.Duration,
-			Message:       domain.Message{Key: msgKey},
-		}
+		c.snapshot.Capsule.Phase = phase
+		c.snapshot.Capsule.Message = domain.Message{Key: msgKey}
 		c.publishLocked()
 		return true
 	}
@@ -358,23 +391,16 @@ func (c *Controller) runDictationPipeline(
 	}
 
 	// 1. Speech-to-text transcription.
-	if c.deps.STT == nil {
-		fail("capsule.errors.stt_not_configured")
-		return
-	}
-	engine, err := c.deps.STT.Engine(settings.STT.Provider)
-	if err != nil {
+	if rec.engine == nil {
 		fail("capsule.errors.stt_not_configured")
 		return
 	}
 
-	if isCancelled() {
-		return
+	trans, streamed := rec.stream.finish(procCtx, buf)
+	var err error
+	if !streamed && !isCancelled() {
+		trans, err = rec.engine.Transcribe(procCtx, buf, domain.TranscribeOptions{Config: settings.STT})
 	}
-
-	trans, err := engine.Transcribe(procCtx, buf, domain.TranscribeOptions{
-		Config: settings.STT,
-	})
 	if isCancelled() {
 		return
 	}
@@ -390,6 +416,23 @@ func (c *Controller) runDictationPipeline(
 
 	rawText := trans.Text
 	processedText := rawText
+	c.mu.Lock()
+	if !c.procActive || c.procGen != procGen {
+		c.mu.Unlock()
+		return
+	}
+	if language := strings.TrimSpace(trans.Language); language != "" {
+		c.snapshot.Capsule.Language = language
+	} else {
+		trans.Language = effectiveSTTLanguage(settings.STT)
+		if streamed && rec.partial.Language != "" {
+			trans.Language = rec.partial.Language
+		}
+		c.snapshot.Capsule.Language = trans.Language
+	}
+	c.snapshot.Capsule.PartialText = rawText
+	c.publishLocked()
+	c.mu.Unlock()
 
 	// 2. Optional translation or AI polish.
 	var llmProvider, sceneID, sceneName string
@@ -441,10 +484,7 @@ func (c *Controller) runDictationPipeline(
 		resolvedScene, extraInst := scenes.Resolve(target, settings.DefaultSceneID, sceneList, styleRules)
 		combinedInst := joinInstructions(settings.PolishInstructions, extraInst)
 
-		if !setPhase(domain.CapsulePolishing, "capsule.polishing") {
-			return
-		}
-		polished, err := c.deps.LLM.Polish(procCtx, settings.LLM, domain.PolishRequest{
+		polished, skipped, err := c.polishDictation(procCtx, procGen, settings.LLM, domain.PolishRequest{
 			Text:         processedText,
 			Language:     trans.Language,
 			Scene:        resolvedScene,
@@ -454,15 +494,17 @@ func (c *Controller) runDictationPipeline(
 		if isCancelled() {
 			return
 		}
-		if err != nil {
+		if !skipped && err != nil {
 			log.Printf("llm polish failed (baseUrl=%s, model=%s): %v", settings.LLM.BaseURL, settings.LLM.Model, err)
 			fail(mapLLMErrorKey(err))
 			return
 		}
-		processedText = polished
-		llmProvider = settings.LLM.Provider
-		sceneID = resolvedScene.ID
-		sceneName = resolvedScene.Name
+		if !skipped {
+			processedText = polished
+			llmProvider = settings.LLM.Provider
+			sceneID = resolvedScene.ID
+			sceneName = resolvedScene.Name
+		}
 	}
 
 	// 3. Text injection.
@@ -491,6 +533,9 @@ func (c *Controller) runDictationPipeline(
 	}
 
 	// 4. Persist history (explicitly omitting target.SelectedText) and prune.
+	if isCancelled() {
+		return
+	}
 	savedHistory := false
 	if c.deps.Store != nil {
 		entry := domain.HistoryEntry{
@@ -530,12 +575,8 @@ func (c *Controller) runDictationPipeline(
 	}
 	c.resetGen++
 	resetGen := c.resetGen
-	c.snapshot.Capsule = domain.CapsuleState{
-		Phase:    domain.CapsuleSuccess,
-		Mode:     mode,
-		Duration: buf.Duration,
-		Message:  domain.Message{Key: "capsule.success"},
-	}
+	c.snapshot.Capsule.Phase = domain.CapsuleSuccess
+	c.snapshot.Capsule.Message = domain.Message{Key: "capsule.success"}
 	c.publishLocked()
 	c.mu.Unlock()
 

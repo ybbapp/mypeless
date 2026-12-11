@@ -62,10 +62,12 @@ type Controller struct {
 	stopped    bool
 	settingsMu sync.Mutex
 
-	rec        *recordingSession
-	procActive bool
-	procGen    uint64
-	procCancel context.CancelFunc
+	rec         *recordingSession
+	recStarting bool
+	procActive  bool
+	procGen     uint64
+	procCancel  context.CancelFunc
+	polish      *polishAttempt
 
 	subMu     sync.Mutex
 	nextSubID uint64
@@ -371,12 +373,18 @@ func (c *Controller) UpdateSettings(ctx context.Context, settings domain.Setting
 	return nil
 }
 
-// SkipPolish is reserved for the Wave 2 dictation pipeline.
+// SkipPolish cancels the AI request without cancelling dictation.
 func (c *Controller) SkipPolish(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return domain.ErrInvalidConfig
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.procActive && c.polish != nil && c.snapshot.Capsule.CanSkipPolish {
+		c.polish.skipped = true
+		c.polish.cancel()
+	}
+	return nil
 }
 
 func (c *Controller) CycleSTTLanguage(ctx context.Context) error {
