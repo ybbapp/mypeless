@@ -1,0 +1,979 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/style"
+	mygoui "github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+func renderSettingsPage(s *appState, lang domain.Language) {
+	activeTab := mygoui.NewSignal(0)
+	tabs := []string{
+		t(s.tr, lang, "settings.general"),
+		t(s.tr, lang, "settings.hotkey"),
+		t(s.tr, lang, "settings.speechRecognition"),
+		t(s.tr, lang, "settings.aiPolish"),
+		t(s.tr, lang, "nav.permissions"),
+	}
+
+	mygoui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+		// Tab bar
+		mygoui.Row().Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Padding(8, 24),
+			style.BorderWidth(0, 0, 1, 0),
+			style.BorderColor(style.Palette.Border),
+			style.Background(style.Palette.Surface),
+			style.NoShrink(true),
+		).Children(func() {
+			mygoui.Tabs(activeTab, tabs...)
+		})
+
+		// Active settings tab content
+		mygoui.ScrollView().Style(style.Grow(1), style.Width(style.Fill)).Children(func() {
+			mygoui.Column().Style(style.Padding(20, 24), style.Gap(16)).Children(func() {
+				mygoui.DynamicOn(activeTab.Get, func(tab int) {
+					switch tab {
+					case 1:
+						renderSettingsHotkeys(s, lang)
+					case 2:
+						renderSettingsAudioSTT(s, lang)
+					case 3:
+						renderSettingsLLMOutput(s, lang)
+					case 4:
+						renderSettingsPermissions(s, lang)
+					default:
+						renderSettingsGeneral(s, lang)
+					}
+				})
+			})
+		})
+
+		// Save bar
+		mygoui.Row().Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Justify(style.SpaceBetween),
+			style.Padding(12, 24),
+			style.BorderWidth(1, 0, 0, 0),
+			style.BorderColor(style.Palette.Border),
+			style.Background(style.Palette.Surface),
+			style.NoShrink(true),
+		).Children(func() {
+			mygoui.Show(s.settingsDirty, func() {
+				statusBadge(t(s.tr, lang, "settings.unsavedChanges"), toneWarning)
+			}, func() {
+				mygoui.Text(t(s.tr, lang, "settings.storedLocally")).Style(mutedTextStyle)
+			})
+
+			mygoui.Row().Style(style.Direction(style.Horizontal), style.Gap(8)).Children(func() {
+				mygoui.Button(t(s.tr, lang, "common.reset")).
+					Disabled(func() bool { return !s.settingsDirty.Get() }).
+					OnClick(func() {
+						s.settingsDraft.Set(s.snap.Peek().Settings)
+						s.settingsDirty.Set(false)
+					})
+				mygoui.PrimaryButton(t(s.tr, lang, "common.save")).
+					Label("Save Settings").
+					OnClick(func() {
+						s.updateSettings(s.settingsDraft.Peek(), func() {
+							s.toast(t(s.tr, lang, "common.done"))
+						})
+					})
+			})
+		})
+	})
+}
+
+func renderSettingsGeneral(s *appState, lang domain.Language) {
+	draft := s.settingsDraft.Peek()
+
+	initLangIdx := 0
+	if lang == domain.LanguageChinese {
+		initLangIdx = 1
+	}
+	langIdx := mygoui.NewSignal(initLangIdx)
+	watchChange(langIdx.Get, func(idx int) {
+		if idx == 1 {
+			s.setLanguage(domain.LanguageChinese)
+		} else {
+			s.setLanguage(domain.LanguageEnglish)
+		}
+	})
+
+	initThemeIdx := 0
+	switch draft.Theme {
+	case domain.ThemeLight:
+		initThemeIdx = 1
+	case domain.ThemeDark:
+		initThemeIdx = 2
+	}
+	themeIdx := mygoui.NewSignal(initThemeIdx)
+	watchChange(themeIdx.Get, func(idx int) {
+		switch idx {
+		case 1:
+			s.setTheme(domain.ThemeLight)
+		case 2:
+			s.setTheme(domain.ThemeDark)
+		default:
+			s.setTheme(domain.ThemeSystem)
+		}
+	})
+
+	openLogin := mygoui.NewSignal(draft.OpenAtLogin)
+	startMin := mygoui.NewSignal(draft.StartMinimized)
+	hideIdle := mygoui.NewSignal(draft.HideCapsuleWhenIdle)
+
+	watchChange(openLogin.Get, func(v bool) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.OpenAtLogin = v; return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(startMin.Get, func(v bool) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.StartMinimized = v; return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(hideIdle.Get, func(v bool) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.HideCapsuleWhenIdle = v; return c })
+		s.settingsDirty.Set(true)
+	})
+
+	mygoui.Column().Style(cardStyle, style.Gap(14)).Children(func() {
+		mygoui.Text(t(s.tr, lang, "settings.general")).Style(sectionTitleStyle)
+
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
+			mygoui.Text(t(s.tr, lang, "settings.language")).Style(style.FontSize(13), style.FontWeight(style.Medium))
+			mygoui.Segmented(langIdx, "English", "简体中文").Label(t(s.tr, lang, "settings.language"))
+		})
+
+		mygoui.Divider()
+
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
+			mygoui.Text(t(s.tr, lang, "settings.theme")).Style(style.FontSize(13), style.FontWeight(style.Medium))
+			mygoui.Segmented(
+				themeIdx,
+				t(s.tr, lang, "settings.theme.system"),
+				t(s.tr, lang, "settings.theme.light"),
+				t(s.tr, lang, "settings.theme.dark"),
+			).Label(t(s.tr, lang, "settings.theme"))
+		})
+	})
+
+	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
+		mygoui.Text(t(s.tr, lang, "settings.other")).Style(sectionTitleStyle)
+
+		settingSwitchRow(t(s.tr, lang, "settings.launchAtStartup"), "", openLogin)
+		mygoui.Divider()
+		settingSwitchRow(t(s.tr, lang, "settings.startMinimized"), "", startMin)
+		mygoui.Divider()
+		settingSwitchRow(t(s.tr, lang, "settings.hideCapsuleWhenIdle"), "", hideIdle)
+	})
+}
+
+func renderSettingsHotkeys(s *appState, lang domain.Language) {
+	modes := []struct {
+		mode  domain.HotkeyMode
+		label string
+	}{
+		{domain.HotkeyPTT, t(s.tr, lang, "settings.dictationHotkey")},
+		{domain.HotkeyAsk, t(s.tr, lang, "settings.askHotkey")},
+		{domain.HotkeyTranslate, t(s.tr, lang, "settings.hotkey.translate")},
+	}
+
+	modOptions := []struct {
+		mod   domain.HotkeyModifier
+		label string
+	}{
+		{domain.ModifierFn, "Fn"},
+		{domain.ModifierCommand, "⌘"},
+		{domain.ModifierControl, "⌃"},
+		{domain.ModifierOption, "⌥"},
+		{domain.ModifierShift, "⇧"},
+	}
+
+	mygoui.Column().Style(cardStyle, style.Gap(14)).Children(func() {
+		mygoui.Text(t(s.tr, lang, "settings.hotkey")).Style(sectionTitleStyle)
+
+		for _, item := range modes {
+			m := item
+			binding, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, m.mode)
+			keySig := mygoui.NewSignal(binding.Key)
+			toggleSig := mygoui.NewSignal(binding.Toggle)
+
+			hasMod := func(mods []domain.HotkeyModifier, target domain.HotkeyModifier) bool {
+				for _, x := range mods {
+					if x == target {
+						return true
+					}
+				}
+				return false
+			}
+
+			watchChange(keySig.Get, func(k string) {
+				s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
+					b, _ := findHotkeyBinding(cfg.Hotkeys, m.mode)
+					b.Key = strings.TrimSpace(k)
+					cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, b)
+					return cfg
+				})
+				s.settingsDirty.Set(true)
+			})
+			watchChange(toggleSig.Get, func(tog bool) {
+				s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
+					b, _ := findHotkeyBinding(cfg.Hotkeys, m.mode)
+					b.Toggle = tog
+					cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, b)
+					return cfg
+				})
+				s.settingsDirty.Set(true)
+			})
+
+			mygoui.Column().Style(subtleCardStyle, style.Gap(10)).Children(func() {
+				mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
+					mygoui.Text(m.label).Style(style.FontSize(13), style.FontWeight(style.Semibold))
+					reactiveStatusBadge(func() string {
+						b, _ := findHotkeyBinding(s.settingsDraft.Get().Hotkeys, m.mode)
+						return formatHotkeyBinding(b)
+					}, func() badgeTone { return toneAccent })
+				})
+
+				mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+					for _, mo := range modOptions {
+						modDef := mo
+						mygoui.Button(modDef.label).
+							Label(fmt.Sprintf("%s %s", m.label, modDef.label)).
+							Style(style.Padding(4, 10), style.Dynamic(func() style.Attr {
+								b, _ := findHotkeyBinding(s.settingsDraft.Get().Hotkeys, m.mode)
+								if hasMod(b.Modifiers, modDef.mod) {
+									tk := TokensFor(mygoui.Current().Theme().Dark)
+									return style.Of(style.Background(tk.Accent), style.TextColor(style.RGB(255, 255, 255)), style.BorderColor(tk.Accent))
+								}
+								return style.Attr{}
+							})).
+							OnClick(func() {
+								s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
+									b, _ := findHotkeyBinding(cfg.Hotkeys, m.mode)
+									if hasMod(b.Modifiers, modDef.mod) {
+										var nextMods []domain.HotkeyModifier
+										for _, existing := range b.Modifiers {
+											if existing != modDef.mod {
+												nextMods = append(nextMods, existing)
+											}
+										}
+										b.Modifiers = nextMods
+									} else {
+										b.Modifiers = append(b.Modifiers, modDef.mod)
+									}
+									cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, b)
+									return cfg
+								})
+								s.settingsDirty.Set(true)
+							})
+					}
+
+					mygoui.TextInput(keySig).
+						Placeholder("Key (e.g. Space, KeyA)").
+						Label(m.label + " Key").
+						Style(style.Width(160))
+
+					mygoui.Spacer()
+					mygoui.Switch(toggleSig, t(s.tr, lang, "settings.toggleOnOff")).
+						Label(m.label + " " + t(s.tr, lang, "settings.toggleOnOff"))
+				})
+			})
+		}
+	})
+}
+
+func renderSettingsAudioSTT(s *appState, lang domain.Language) {
+	draft := s.settingsDraft.Peek()
+
+	// Audio device options
+	devNameForID := func(id string) string {
+		if id == "" {
+			return t(s.tr, lang, "settings.systemDefault")
+		}
+		for _, d := range s.audioDevs.Peek() {
+			if d.ID == id {
+				return d.Name
+			}
+		}
+		return id
+	}
+	devOptions := mygoui.NewMemoFunc(func() []string {
+		devs := s.audioDevs.Get()
+		out := []string{t(s.tr, lang, "settings.systemDefault")}
+		for _, d := range devs {
+			out = append(out, d.Name)
+		}
+		return out
+	}, nil)
+	devSelected := mygoui.NewSignal(devNameForID(draft.AudioDeviceID))
+	watchChange(devSelected.Get, func(name string) {
+		id := ""
+		if name != t(s.tr, lang, "settings.systemDefault") {
+			for _, d := range s.audioDevs.Peek() {
+				if d.Name == name {
+					id = d.ID
+					break
+				}
+			}
+		}
+		s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings { cfg.AudioDeviceID = id; return cfg })
+		s.settingsDirty.Set(true)
+	})
+
+	// Max recording duration presets
+	durLabels := []string{
+		t(s.tr, lang, "settings.autoDetect"),
+		t(s.tr, lang, "recordingLimits.durationSeconds", 30),
+		t(s.tr, lang, "recordingLimits.durationMinute", 1),
+		t(s.tr, lang, "recordingLimits.durationMinutes", 2),
+		t(s.tr, lang, "recordingLimits.durationMinutes", 5),
+	}
+	durValues := []time.Duration{0, 30 * time.Second, time.Minute, 2 * time.Minute, 5 * time.Minute}
+	durLabelFor := func(d time.Duration) string {
+		for i, v := range durValues {
+			if v == d {
+				return durLabels[i]
+			}
+		}
+		return durLabels[0]
+	}
+	durSelected := mygoui.NewSignal(durLabelFor(draft.MaxRecordingDuration))
+	watchChange(durSelected.Get, func(lbl string) {
+		for i, l := range durLabels {
+			if l == lbl {
+				s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings { cfg.MaxRecordingDuration = durValues[i]; return cfg })
+				s.settingsDirty.Set(true)
+				break
+			}
+		}
+	})
+
+	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
+			mygoui.Text(t(s.tr, lang, "settings.audioInput")).Style(sectionTitleStyle)
+			mygoui.Button(t(s.tr, lang, "scenes.refresh")).OnClick(s.refreshAudioDevices)
+		})
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
+			mygoui.Text(t(s.tr, lang, "settings.audioInput")).Style(smallLabelStyle)
+			mygoui.Select(devSelected, devOptions).Label(t(s.tr, lang, "settings.audioInput"))
+		})
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
+			mygoui.Text(t(s.tr, lang, "settings.maxRecordingDuration")).Style(smallLabelStyle)
+			mygoui.Select(durSelected, durLabels).Label(t(s.tr, lang, "settings.maxRecordingDuration"))
+		})
+	})
+
+	// STT Provider card
+	providers := []domain.STTProvider{
+		domain.STTAppleSpeech,
+		domain.STTOpenAI,
+		domain.STTDeepgram,
+		domain.STTAssemblyAI,
+		domain.STTAliyun,
+		domain.STTVolcengine,
+	}
+	provNames := make([]string, len(providers))
+	for i, p := range providers {
+		provNames[i] = sttProviderName(s.tr, lang, p)
+	}
+	provSelected := mygoui.NewSignal(sttProviderName(s.tr, lang, draft.STT.Provider))
+	sttLangSig := mygoui.NewSignal(draft.STT.Language)
+	sttBaseURLSig := mygoui.NewSignal(draft.STT.BaseURL)
+	sttModelSig := mygoui.NewSignal(draft.STT.Model)
+	sttRegionSig := mygoui.NewSignal(draft.STT.Region)
+	sttResourceSig := mygoui.NewSignal(draft.STT.ResourceID)
+	sttOnDeviceSig := mygoui.NewSignal(draft.STT.RequireOnDevice)
+
+	sttKeyInput := mygoui.NewSignal("")
+	hasSTTKey := mygoui.NewSignal(false)
+	sttTestMsg := mygoui.NewSignal("")
+	sttTestOk := mygoui.NewSignal(false)
+
+	checkSTTKey := func(prov domain.STTProvider, key string) {
+		if s.ctrl == nil || prov == domain.STTAppleSpeech {
+			hasSTTKey.Set(false)
+			return
+		}
+		if key == "" {
+			key = "stt." + string(prov)
+		}
+		s.runAsync(func() {
+			ok, err := s.ctrl.HasCredential(s.ctx, key)
+			s.post(func() { hasSTTKey.Set(err == nil && ok) })
+		})
+	}
+	checkSTTKey(draft.STT.Provider, draft.STT.CredentialKey)
+
+	watchChange(provSelected.Get, func(name string) {
+		for i, n := range provNames {
+			if n == name {
+				p := providers[i]
+				s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
+					cfg.STT.Provider = p
+					if p != domain.STTAppleSpeech && cfg.STT.CredentialKey == "" {
+						cfg.STT.CredentialKey = "stt." + string(p)
+					}
+					return cfg
+				})
+				s.settingsDirty.Set(true)
+				sttTestMsg.Set("")
+				checkSTTKey(p, s.settingsDraft.Peek().STT.CredentialKey)
+				break
+			}
+		}
+	})
+	watchChange(sttLangSig.Get, func(v string) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.Language = strings.TrimSpace(v); return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(sttBaseURLSig.Get, func(v string) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.BaseURL = strings.TrimSpace(v); return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(sttModelSig.Get, func(v string) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.Model = strings.TrimSpace(v); return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(sttRegionSig.Get, func(v string) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.Region = strings.TrimSpace(v); return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(sttResourceSig.Get, func(v string) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.ResourceID = strings.TrimSpace(v); return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(sttOnDeviceSig.Get, func(v bool) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.RequireOnDevice = v; return c })
+		s.settingsDirty.Set(true)
+	})
+
+	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
+		mygoui.Text(t(s.tr, lang, "settings.speechRecognition")).Style(sectionTitleStyle)
+
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
+			mygoui.Text(t(s.tr, lang, "settings.provider")).Style(smallLabelStyle)
+			mygoui.Select(provSelected, provNames).Label(t(s.tr, lang, "settings.provider"))
+		})
+
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10)).Children(func() {
+			mygoui.Text(t(s.tr, lang, "settings.sttLanguage")).Style(smallLabelStyle)
+			mygoui.TextInput(sttLangSig).Placeholder(t(s.tr, lang, "settings.autoDetect") + " (en, zh, ...)").Label(t(s.tr, lang, "settings.sttLanguage")).Style(style.Width(220))
+		})
+
+		mygoui.DynamicOn(func() domain.STTProvider { return s.settingsDraft.Get().STT.Provider }, func(prov domain.STTProvider) {
+			if prov == domain.STTAppleSpeech || prov == "" {
+				mygoui.Column().Style(subtleCardStyle, style.Gap(6)).Children(func() {
+					settingSwitchRow(t(s.tr, lang, "settings.onDeviceOnly"), t(s.tr, lang, "settings.onDeviceOnlyHint"), sttOnDeviceSig)
+				})
+				return
+			}
+
+			mygoui.Column().Style(subtleCardStyle, style.Gap(10)).Children(func() {
+				mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10)).Children(func() {
+					mygoui.Text(t(s.tr, lang, "settings.baseUrl")).Style(smallLabelStyle, style.Width(110))
+					mygoui.TextInput(sttBaseURLSig).Placeholder("https://api.openai.com/v1").Label("STT " + t(s.tr, lang, "settings.baseUrl")).Style(style.Grow(1))
+				})
+				mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10)).Children(func() {
+					mygoui.Text(t(s.tr, lang, "settings.model")).Style(smallLabelStyle, style.Width(110))
+					mygoui.TextInput(sttModelSig).Placeholder("whisper-1").Label("STT " + t(s.tr, lang, "settings.model")).Style(style.Grow(1))
+				})
+				if prov == domain.STTAliyun {
+					mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10)).Children(func() {
+						mygoui.Text(t(s.tr, lang, "settings.aliyunQwenRegion")).Style(smallLabelStyle, style.Width(110))
+						mygoui.TextInput(sttRegionSig).Placeholder("cn-beijing / ap-southeast-1").Label(t(s.tr, lang, "settings.aliyunQwenRegion")).Style(style.Grow(1))
+					})
+				}
+				if prov == domain.STTVolcengine {
+					mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10)).Children(func() {
+						mygoui.Text(t(s.tr, lang, "settings.volcengineResourceId")).Style(smallLabelStyle, style.Width(110))
+						mygoui.TextInput(sttResourceSig).Placeholder("volc.seedasr.auc").Label(t(s.tr, lang, "settings.volcengineResourceId")).Style(style.Grow(1))
+					})
+					mygoui.Text(t(s.tr, lang, "settings.volcengineSttKeyHint")).Style(mutedTextStyle)
+				}
+
+				// Keychain API Key row
+				mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
+					mygoui.Text(t(s.tr, lang, "settings.apiKey")).Style(smallLabelStyle, style.Width(110))
+					mygoui.TextInput(sttKeyInput).Password(true).Placeholder(t(s.tr, lang, "settings.enterApiKey")).Label("STT " + t(s.tr, lang, "settings.apiKey")).Style(style.Grow(1))
+					mygoui.Button(trBi(lang, "Save Key", "保存密钥")).Label("Save STT Key").OnClick(func() {
+						val := sttKeyInput.Peek()
+						if val == "" || s.ctrl == nil {
+							return
+						}
+						key := s.settingsDraft.Peek().STT.CredentialKey
+						if key == "" {
+							key = "stt." + string(prov)
+						}
+						s.runAsync(func() {
+							err := s.ctrl.SetCredential(s.ctx, key, []byte(val))
+							s.post(func() {
+								if err != nil {
+									s.toastError(t(s.tr, lang, "settings.credentialSaveFailed", err.Error()))
+									return
+								}
+								sttKeyInput.Set("")
+								hasSTTKey.Set(true)
+								s.toast(t(s.tr, lang, "settings.credentialSaved"))
+							})
+						})
+					})
+					mygoui.Show(hasSTTKey, func() {
+						mygoui.Button(t(s.tr, lang, "settings.removeCredential")).Style(dangerButtonStyle).OnClick(func() {
+							if s.ctrl == nil {
+								return
+							}
+							key := s.settingsDraft.Peek().STT.CredentialKey
+							if key == "" {
+								key = "stt." + string(prov)
+							}
+							s.runAsync(func() {
+								if err := s.ctrl.DeleteCredential(s.ctx, key); err == nil {
+									s.post(func() { hasSTTKey.Set(false) })
+								}
+							})
+						})
+					})
+				})
+				mygoui.Show(hasSTTKey, func() {
+					statusBadge(t(s.tr, lang, "settings.credentialSaved"), toneSuccess)
+				})
+			})
+		})
+
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10)).Children(func() {
+			mygoui.Button(t(s.tr, lang, "onboarding.stt.testButton")).OnClick(func() {
+				if s.ctrl == nil {
+					return
+				}
+				cfg := s.settingsDraft.Peek().STT
+				sttTestMsg.Set(t(s.tr, lang, "settings.healthChecking"))
+				s.runAsync(func() {
+					err := s.ctrl.TestSTTConnection(context.Background(), cfg)
+					s.post(func() {
+						if err != nil {
+							sttTestOk.Set(false)
+							sttTestMsg.Set(t(s.tr, lang, "settings.connectionFailed"))
+						} else {
+							sttTestOk.Set(true)
+							sttTestMsg.Set(t(s.tr, lang, "settings.connectionSuccess"))
+						}
+					})
+				})
+			})
+			mygoui.Show(func() bool { return sttTestMsg.Get() != "" }, func() {
+				reactiveStatusBadge(sttTestMsg.Get, func() badgeTone {
+					if sttTestOk.Get() {
+						return toneSuccess
+					}
+					return toneDanger
+				})
+			})
+		})
+	})
+}
+
+func renderSettingsLLMOutput(s *appState, lang domain.Language) {
+	draft := s.settingsDraft.Peek()
+
+	autoPolish := mygoui.NewSignal(draft.AutoPolish)
+	llmBaseURL := mygoui.NewSignal(draft.LLM.BaseURL)
+	llmModel := mygoui.NewSignal(draft.LLM.Model)
+	llmKeyInput := mygoui.NewSignal("")
+	hasLLMKey := mygoui.NewSignal(false)
+	llmTestMsg := mygoui.NewSignal("")
+	llmTestOk := mygoui.NewSignal(false)
+	fetchedModels := mygoui.NewSignalFunc([]string(nil), nil)
+
+	polishInstr := mygoui.NewSignal(draft.PolishInstructions)
+	ctxAdapt := mygoui.NewSignal(draft.ContextAdaptation)
+	useSelected := mygoui.NewSignal(draft.UseSelectedText)
+	askEnabled := mygoui.NewSignal(draft.AskEnabled)
+	transLang := mygoui.NewSignal(draft.TranslationLanguage)
+
+	autoInject := mygoui.NewSignal(draft.AutoInject)
+	protectClip := mygoui.NewSignal(draft.ProtectClipboard)
+	saveHist := mygoui.NewSignal(draft.History.Enabled)
+	histDays := mygoui.NewSignal(strconv.Itoa(draft.History.MaxAgeDays))
+	histEntries := mygoui.NewSignal(strconv.Itoa(draft.History.MaxEntries))
+
+	llmCredKey := draft.LLM.CredentialKey
+	if llmCredKey == "" {
+		llmCredKey = "llm.api_key"
+	}
+	if s.ctrl != nil {
+		s.runAsync(func() {
+			ok, err := s.ctrl.HasCredential(s.ctx, llmCredKey)
+			s.post(func() { hasLLMKey.Set(err == nil && ok) })
+		})
+	}
+
+	watchChange(autoPolish.Get, func(v bool) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.AutoPolish = v; return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(llmBaseURL.Get, func(v string) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.LLM.BaseURL = strings.TrimSpace(v); return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(llmModel.Get, func(v string) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.LLM.Model = strings.TrimSpace(v); return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(polishInstr.Get, func(v string) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.PolishInstructions = v; return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(ctxAdapt.Get, func(v bool) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.ContextAdaptation = v; return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(useSelected.Get, func(v bool) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.UseSelectedText = v; return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(askEnabled.Get, func(v bool) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.AskEnabled = v; return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(transLang.Get, func(v string) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.TranslationLanguage = strings.TrimSpace(v); return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(autoInject.Get, func(v bool) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.AutoInject = v; return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(protectClip.Get, func(v bool) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.ProtectClipboard = v; return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(saveHist.Get, func(v bool) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.History.Enabled = v; return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(histDays.Get, func(v string) {
+		n, _ := strconv.Atoi(strings.TrimSpace(v))
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.History.MaxAgeDays = max(0, n); return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(histEntries.Get, func(v string) {
+		n, _ := strconv.Atoi(strings.TrimSpace(v))
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.History.MaxEntries = max(0, n); return c })
+		s.settingsDirty.Set(true)
+	})
+
+	// Default scene selector
+	sceneOptions := mygoui.NewMemoFunc(func() []string {
+		list := s.scenes.Get()
+		out := make([]string, 0, len(list))
+		for _, sc := range list {
+			out = append(out, sceneDisplayName(s.tr, lang, sc))
+		}
+		return out
+	}, nil)
+	sceneNameForID := func(id string) string {
+		for _, sc := range s.scenes.Peek() {
+			if sc.ID == id {
+				return sceneDisplayName(s.tr, lang, sc)
+			}
+		}
+		return id
+	}
+	sceneSelected := mygoui.NewSignal(sceneNameForID(draft.DefaultSceneID))
+	watchChange(sceneSelected.Get, func(name string) {
+		for _, sc := range s.scenes.Peek() {
+			if sceneDisplayName(s.tr, lang, sc) == name {
+				s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.DefaultSceneID = sc.ID; return c })
+				s.settingsDirty.Set(true)
+				break
+			}
+		}
+	})
+
+	// Output method selector
+	outMethods := []domain.OutputMethod{
+		domain.OutputAuto,
+		domain.OutputKeyboard,
+		domain.OutputClipboardPaste,
+		domain.OutputClipboardOnly,
+	}
+	outLabels := make([]string, len(outMethods))
+	for i, m := range outMethods {
+		outLabels[i] = outputMethodLabel(s.tr, lang, m)
+	}
+	outSelected := mygoui.NewSignal(outputMethodLabel(s.tr, lang, draft.OutputMethod))
+	watchChange(outSelected.Get, func(lbl string) {
+		for i, l := range outLabels {
+			if l == lbl {
+				s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.OutputMethod = outMethods[i]; return c })
+				s.settingsDirty.Set(true)
+				break
+			}
+		}
+	})
+
+	// LLM Configuration Card
+	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
+		mygoui.Text(t(s.tr, lang, "settings.aiPolish")).Style(sectionTitleStyle)
+		settingSwitchRow(t(s.tr, lang, "settings.enableAiPolish"), t(s.tr, lang, "settings.enableAiPolishDesc"), autoPolish)
+		mygoui.Divider()
+
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10)).Children(func() {
+			mygoui.Text(t(s.tr, lang, "settings.baseUrl")).Style(smallLabelStyle, style.Width(110))
+			mygoui.TextInput(llmBaseURL).Placeholder("https://api.openai.com/v1").Label("LLM " + t(s.tr, lang, "settings.baseUrl")).Style(style.Grow(1))
+		})
+
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10)).Children(func() {
+			mygoui.Text(t(s.tr, lang, "settings.model")).Style(smallLabelStyle, style.Width(110))
+			mygoui.TextInput(llmModel).Placeholder(t(s.tr, lang, "settings.llmModelPlaceholder")).Label("LLM " + t(s.tr, lang, "settings.model")).Style(style.Grow(1))
+			mygoui.Button(t(s.tr, lang, "settings.fetchModels")).OnClick(func() {
+				if s.ctrl == nil {
+					return
+				}
+				cfg := s.settingsDraft.Peek().LLM
+				s.runAsync(func() {
+					models, err := s.ctrl.ListLLMModels(context.Background(), cfg)
+					s.post(func() {
+						if err != nil {
+							s.toastError(err.Error())
+							return
+						}
+						fetchedModels.Set(models)
+						s.toast(t(s.tr, lang, "settings.modelsAvailable", len(models)))
+					})
+				})
+			})
+		})
+
+		mygoui.Show(func() bool { return len(fetchedModels.Get()) > 0 }, func() {
+			mygoui.Row().Style(style.Direction(style.Horizontal), style.Wrap(true), style.Gap(6)).Children(func() {
+				mygoui.For(fetchedModels, func(m string) string { return m }, func(m string) {
+					modelName := m
+					mygoui.Button(modelName).Style(style.Padding(3, 10)).OnClick(func() {
+						llmModel.Set(modelName)
+					})
+				})
+			})
+		})
+
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
+			mygoui.Text(t(s.tr, lang, "settings.apiKey")).Style(smallLabelStyle, style.Width(110))
+			mygoui.TextInput(llmKeyInput).Password(true).Placeholder(t(s.tr, lang, "settings.enterApiKey")).Label("LLM " + t(s.tr, lang, "settings.apiKey")).Style(style.Grow(1))
+			mygoui.Button(trBi(lang, "Save Key", "保存密钥")).Label("Save LLM Key").OnClick(func() {
+				val := llmKeyInput.Peek()
+				if val == "" || s.ctrl == nil {
+					return
+				}
+				key := s.settingsDraft.Peek().LLM.CredentialKey
+				if key == "" {
+					key = "llm.api_key"
+					s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.LLM.CredentialKey = key; return c })
+					s.settingsDirty.Set(true)
+				}
+				s.runAsync(func() {
+					err := s.ctrl.SetCredential(s.ctx, key, []byte(val))
+					s.post(func() {
+						if err != nil {
+							s.toastError(t(s.tr, lang, "settings.credentialSaveFailed", err.Error()))
+							return
+						}
+						llmKeyInput.Set("")
+						hasLLMKey.Set(true)
+						s.toast(t(s.tr, lang, "settings.credentialSaved"))
+					})
+				})
+			})
+			mygoui.Show(hasLLMKey, func() {
+				mygoui.Button(t(s.tr, lang, "settings.removeCredential")).Label("Remove LLM Key").Style(dangerButtonStyle).OnClick(func() {
+					if s.ctrl == nil {
+						return
+					}
+					key := s.settingsDraft.Peek().LLM.CredentialKey
+					if key == "" {
+						key = "llm.api_key"
+					}
+					s.runAsync(func() {
+						if err := s.ctrl.DeleteCredential(s.ctx, key); err == nil {
+							s.post(func() { hasLLMKey.Set(false) })
+						}
+					})
+				})
+			})
+		})
+
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10)).Children(func() {
+			mygoui.Button(t(s.tr, lang, "onboarding.llm.testButton")).OnClick(func() {
+				if s.ctrl == nil {
+					return
+				}
+				cfg := s.settingsDraft.Peek().LLM
+				llmTestMsg.Set(t(s.tr, lang, "settings.healthChecking"))
+				s.runAsync(func() {
+					err := s.ctrl.TestLLMConnection(context.Background(), cfg)
+					s.post(func() {
+						if err != nil {
+							llmTestOk.Set(false)
+							llmTestMsg.Set(t(s.tr, lang, "settings.connectionFailed"))
+						} else {
+							llmTestOk.Set(true)
+							llmTestMsg.Set(t(s.tr, lang, "settings.connectionSuccess"))
+						}
+					})
+				})
+			})
+			mygoui.Show(hasLLMKey, func() {
+				statusBadge(t(s.tr, lang, "settings.credentialSaved"), toneSuccess)
+			})
+			mygoui.Show(func() bool { return llmTestMsg.Get() != "" }, func() {
+				reactiveStatusBadge(llmTestMsg.Get, func() badgeTone {
+					if llmTestOk.Get() {
+						return toneSuccess
+					}
+					return toneDanger
+				})
+			})
+		})
+
+		mygoui.Divider()
+
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
+			mygoui.Text(t(s.tr, lang, "settings.defaultScene")).Style(smallLabelStyle)
+			mygoui.Select(sceneSelected, sceneOptions).Label(t(s.tr, lang, "settings.defaultScene"))
+		})
+
+		mygoui.Column().Style(style.Gap(4)).Children(func() {
+			mygoui.Text(t(s.tr, lang, "settings.customPolishInstructions")).Style(smallLabelStyle)
+			mygoui.TextArea(polishInstr).Placeholder(t(s.tr, lang, "settings.customPolishInstructionsPlaceholder")).Label(t(s.tr, lang, "settings.customPolishInstructions")).Style(style.Height(72))
+		})
+
+		mygoui.Divider()
+		settingSwitchRow(t(s.tr, lang, "settings.contextAdaptation"), t(s.tr, lang, "settings.contextAdaptationHint"), ctxAdapt)
+		mygoui.Divider()
+		settingSwitchRow(t(s.tr, lang, "settings.selectedTextContext"), t(s.tr, lang, "settings.selectedTextContextDesc"), useSelected)
+		mygoui.Divider()
+		settingSwitchRow(t(s.tr, lang, "settings.askAnything"), t(s.tr, lang, "settings.askAnythingDesc"), askEnabled)
+		mygoui.Divider()
+
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
+			mygoui.Text(t(s.tr, lang, "settings.targetLanguage")).Style(smallLabelStyle)
+			mygoui.TextInput(transLang).Placeholder("en, zh-Hans, ja...").Label(t(s.tr, lang, "settings.targetLanguage")).Style(style.Width(200))
+		})
+	})
+
+	// Output & History Retention Card
+	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
+		mygoui.Text(t(s.tr, lang, "settings.outputMode")).Style(sectionTitleStyle)
+		settingSwitchRow(t(s.tr, lang, "settings.autoInject"), "", autoInject)
+		mygoui.Divider()
+
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
+			mygoui.Text(t(s.tr, lang, "settings.insertionStrategy")).Style(smallLabelStyle)
+			mygoui.Select(outSelected, outLabels).Label(t(s.tr, lang, "settings.insertionStrategy"))
+		})
+		mygoui.Divider()
+		settingSwitchRow(t(s.tr, lang, "settings.restoreClipboardAfterPaste"), t(s.tr, lang, "settings.restoreClipboardTextOnlyHint"), protectClip)
+		mygoui.Divider()
+
+		mygoui.Text(t(s.tr, lang, "settings.historyPrivacy")).Style(sectionTitleStyle)
+		settingSwitchRow(t(s.tr, lang, "settings.saveHistory"), t(s.tr, lang, "settings.historyPrivacyHint"), saveHist)
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Gap(12)).Children(func() {
+			mygoui.Column().Style(style.Gap(4), style.Grow(1), style.Width(0)).Children(func() {
+				mygoui.Text(t(s.tr, lang, "settings.historyRetentionDays")).Style(smallLabelStyle)
+				mygoui.TextInput(histDays).Label(t(s.tr, lang, "settings.historyRetentionDays"))
+			})
+			mygoui.Column().Style(style.Gap(4), style.Grow(1), style.Width(0)).Children(func() {
+				mygoui.Text(t(s.tr, lang, "settings.historyMaxEntries")).Style(smallLabelStyle)
+				mygoui.TextInput(histEntries).Label(t(s.tr, lang, "settings.historyMaxEntries"))
+			})
+		})
+	})
+}
+
+func renderSettingsPermissions(s *appState, lang domain.Language) {
+	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
+			mygoui.Column().Style(style.Gap(4), style.Grow(1)).Children(func() {
+				mygoui.Text(t(s.tr, lang, "permissions.title")).Style(sectionTitleStyle)
+				mygoui.Text(t(s.tr, lang, "permissions.description")).Style(mutedTextStyle)
+			})
+			mygoui.Button(t(s.tr, lang, "permissions.recheck")).OnClick(s.refreshPermissions)
+		})
+		renderPermissionList(s, lang)
+	})
+}
+
+func renderPermissionList(s *appState, lang domain.Language) {
+	perms := []domain.Permission{
+		domain.PermissionMicrophone,
+		domain.PermissionAccessibility,
+		domain.PermissionInputMonitoring,
+		domain.PermissionSpeechRecognition,
+	}
+
+	mygoui.Column().Style(style.Gap(10)).Children(func() {
+		for _, p := range perms {
+			perm := p
+			title := permissionTitle(s.tr, lang, perm)
+			desc := permissionDesc(s.tr, lang, perm)
+
+			mygoui.Row().Style(
+				subtleCardStyle,
+				style.Direction(style.Horizontal),
+				style.Align(style.Center),
+				style.Justify(style.SpaceBetween),
+				style.Gap(12),
+			).Children(func() {
+				mygoui.Column().Style(style.Gap(4), style.Grow(1), style.Width(0)).Children(func() {
+					mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
+						mygoui.Text(title).Style(style.FontSize(13), style.FontWeight(style.Semibold))
+						reactiveStatusBadge(
+							func() string {
+								lbl, _ := permissionStateLabel(s.tr, lang, permissionStateFromStatus(s.permStatus.Get(), perm))
+								return lbl
+							},
+							func() badgeTone {
+								_, tn := permissionStateLabel(s.tr, lang, permissionStateFromStatus(s.permStatus.Get(), perm))
+								return tn
+							},
+						)
+					})
+					mygoui.Text(desc).Style(mutedTextStyle)
+				})
+
+				mygoui.Row().Style(style.Direction(style.Horizontal), style.Gap(8), style.NoShrink(true)).Children(func() {
+					mygoui.Button(t(s.tr, lang, "permissions.request")).
+						Label(fmt.Sprintf("%s %s", t(s.tr, lang, "permissions.request"), title)).
+						Disabled(func() bool {
+							return permissionStateFromStatus(s.permStatus.Get(), perm) == domain.PermissionGranted
+						}).
+						OnClick(func() { s.requestPermission(perm) })
+
+					mygoui.Button(t(s.tr, lang, "permissions.openSettings")).
+						Label(fmt.Sprintf("%s %s", t(s.tr, lang, "permissions.openSettings"), title)).
+						OnClick(func() { s.openPermissionSettings(perm) })
+				})
+			})
+		}
+	})
+}
+
+func settingSwitchRow(title, desc string, sig *mygoui.Signal[bool]) {
+	mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(12)).Children(func() {
+		mygoui.Column().Style(style.Gap(2), style.Grow(1), style.Width(0)).Children(func() {
+			mygoui.Text(title).Style(style.FontSize(13), style.FontWeight(style.Medium))
+			if desc != "" {
+				mygoui.Text(desc).Style(mutedTextStyle)
+			}
+		})
+		mygoui.Switch(sig, "").Label(title)
+	})
+}

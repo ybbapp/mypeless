@@ -1,0 +1,280 @@
+package ui
+
+import (
+	"fmt"
+	"strconv"
+
+	"github.com/egoist/mygo/style"
+	mygoui "github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+func renderHomePage(s *appState, lang domain.Language) {
+	mygoui.ScrollView().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+		mygoui.Column().Style(style.Padding(22, 24), style.Gap(16)).Children(func() {
+			// Hero Capsule Card
+			renderHomeCapsuleCard(s, lang)
+
+			// 3 Metric Cards
+			mygoui.Row().Style(style.Direction(style.Horizontal), style.Gap(12)).Children(func() {
+				renderMetricCard(
+					t(s.tr, lang, "home.totalRecordings"),
+					func() string { return strconv.Itoa(s.stats.Get().TotalRecordings) },
+				)
+				renderMetricCard(
+					t(s.tr, lang, "home.totalWords"),
+					func() string { return strconv.Itoa(s.stats.Get().TotalWords) },
+				)
+				renderMetricCard(
+					t(s.tr, lang, "home.totalDuration"),
+					func() string { return formatDurationShort(s.stats.Get().TotalDuration) },
+				)
+			})
+
+			// Current Configuration Summary
+			renderHomeConfigCard(s, lang)
+
+			// Recent 5 History Entries
+			renderHomeRecentHistory(s, lang)
+		})
+	})
+}
+
+func renderHomeCapsuleCard(s *appState, lang domain.Language) {
+	icons := getIcons()
+	mygoui.Column().Style(cardStyle, style.Gap(14)).Children(func() {
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(12)).Children(func() {
+			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(12), style.Grow(1)).Children(func() {
+				mygoui.Box().Style(
+					style.Width(42),
+					style.Height(42),
+					style.Radius(12),
+					style.Align(style.Center),
+					style.Justify(style.Center),
+					style.NoShrink(true),
+					style.Dynamic(func() style.Attr {
+						fg, bg := toneColors(mygoui.Current().Theme().Dark, capsulePhaseTone(s.snap.Get().Capsule.Phase))
+						return style.Of(style.Background(bg), style.TextColor(fg))
+					}),
+				).Children(func() {
+					mygoui.Icon(icons.mic).Style(style.Width(20), style.Height(20))
+				})
+
+				mygoui.Column().Style(style.Gap(4), style.Grow(1)).Children(func() {
+					mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
+						mygoui.Text(func() string {
+							return capsulePhaseLabel(s.tr, lang, s.snap.Get().Capsule)
+						}).Style(style.FontSize(16), style.FontWeight(style.Semibold))
+
+						reactiveStatusBadge(
+							func() string {
+								cs := s.snap.Get().Capsule
+								if cs.Duration > 0 {
+									return formatDurationShort(cs.Duration)
+								}
+								return string(cs.Phase)
+							},
+							func() badgeTone { return capsulePhaseTone(s.snap.Get().Capsule.Phase) },
+						)
+					})
+
+					mygoui.Text(func() string {
+						ptt, _ := findHotkeyBinding(s.snap.Get().Settings.Hotkeys, domain.HotkeyPTT)
+						return t(s.tr, lang, "home.description", formatHotkeyBinding(ptt))
+					}).Style(mutedTextStyle)
+				})
+			})
+
+			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.NoShrink(true)).Children(func() {
+				mygoui.Show(func() bool {
+					ph := s.snap.Get().Capsule.Phase
+					return ph == domain.CapsuleListening || ph == domain.CapsuleTranscribing || ph == domain.CapsulePolishing
+				}, func() {
+					mygoui.Button(t(s.tr, lang, "common.cancel")).OnClick(s.cancelRecording)
+				})
+
+				mygoui.PrimaryButton(func() string {
+					if s.snap.Get().Capsule.Phase == domain.CapsuleListening {
+						return t(s.tr, lang, "home.stopRecording")
+					}
+					return t(s.tr, lang, "home.startRecording")
+				}).OnClick(s.toggleRecording)
+
+				mygoui.Show(func() bool { return s.snap.Get().Settings.AskEnabled }, func() {
+					mygoui.Button(t(s.tr, lang, "nav.ask")).OnClick(s.openAsk)
+				})
+			})
+		})
+
+		// Live audio waveform strip
+		waveBox := mygoui.Box().Style(
+			style.Width(style.Fill),
+			style.Height(28),
+			style.Radius(6),
+			style.Background(style.LightDark(lightTokens.CardSubtleBg, darkTokens.CardSubtleBg)),
+			style.BorderWidth(1),
+			style.BorderColor(style.Palette.Border),
+		)
+		mygoui.Effect(func() {
+			_ = s.snap.Get().Capsule.Levels
+			waveBox.Repaint()
+		})
+		waveBox.Draw(func(p *mygoui.Painter, r mygoui.Rect) {
+			levels := mygoui.Untrack(func() []float32 { return s.snap.Peek().Capsule.Levels })
+			th := p.Theme()
+			barCount := 36
+			gap := float32(4)
+			padX := float32(10)
+			availW := max(r.W-2*padX, 0)
+			barW := max((availW-float32(barCount-1)*gap)/float32(barCount), 2)
+			for i := 0; i < barCount; i++ {
+				lvl := float32(0.08)
+				if len(levels) > 0 {
+					idx := i * len(levels) / barCount
+					if idx < len(levels) {
+						lvl = max(0.08, min(1.0, levels[idx]))
+					}
+				}
+				bh := max(3, (r.H-10)*lvl)
+				bx := r.X + padX + float32(i)*(barW+gap)
+				by := r.Y + (r.H-bh)/2
+				col := th.Border
+				if len(levels) > 0 {
+					col = th.Accent
+				}
+				p.Fill(mygoui.Rect{X: bx, Y: by, W: barW, H: bh}, col, barW/2)
+			}
+		})
+	})
+}
+
+func renderMetricCard(label string, valueFn func() string) {
+	mygoui.Column().Style(
+		cardStyle,
+		style.Grow(1),
+		style.Width(0),
+		style.Gap(4),
+		style.Padding(14, 16),
+	).Children(func() {
+		mygoui.Text(label).Style(smallLabelStyle)
+		mygoui.Text(valueFn).Style(style.FontSize(24), style.FontWeight(style.Bold))
+	})
+}
+
+func renderHomeConfigCard(s *appState, lang domain.Language) {
+	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
+			mygoui.Text(t(s.tr, lang, "home.currentConfig")).Style(sectionTitleStyle)
+			mygoui.Button(t(s.tr, lang, "nav.settings")).OnClick(func() {
+				s.page.Set(PageSettings)
+			})
+		})
+
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Stretch), style.Gap(12)).Children(func() {
+			renderConfigSummaryCell(
+				t(s.tr, lang, "home.sttProvider"),
+				func() string {
+					cfg := s.snap.Get().Settings.STT
+					name := sttProviderName(s.tr, lang, cfg.Provider)
+					if cfg.Model != "" {
+						return fmt.Sprintf("%s · %s", name, cfg.Model)
+					}
+					if (cfg.Provider == domain.STTAppleSpeech || cfg.Provider == "") && cfg.RequireOnDevice {
+						return fmt.Sprintf("%s (%s)", name, trBi(lang, "On-device", "离线"))
+					}
+					return name
+				},
+			)
+			renderConfigSummaryCell(
+				t(s.tr, lang, "home.llmProvider"),
+				func() string {
+					cfg := s.snap.Get().Settings
+					if !cfg.AutoPolish {
+						return t(s.tr, lang, "home.dictationOnly")
+					}
+					if cfg.LLM.Model != "" {
+						return cfg.LLM.Model
+					}
+					if cfg.LLM.Provider != "" {
+						return cfg.LLM.Provider
+					}
+					return t(s.tr, lang, "home.enabled")
+				},
+			)
+			renderConfigSummaryCell(
+				t(s.tr, lang, "settings.hotkey"),
+				func() string {
+					hk := s.snap.Get().Settings.Hotkeys
+					ptt, _ := findHotkeyBinding(hk, domain.HotkeyPTT)
+					ask, hasAsk := findHotkeyBinding(hk, domain.HotkeyAsk)
+					if hasAsk {
+						return fmt.Sprintf("%s / Ask: %s", formatHotkeyBinding(ptt), formatHotkeyBinding(ask))
+					}
+					return formatHotkeyBinding(ptt)
+				},
+			)
+			renderConfigSummaryCell(
+				t(s.tr, lang, "home.outputMode"),
+				func() string {
+					return outputMethodLabel(s.tr, lang, s.snap.Get().Settings.OutputMethod)
+				},
+			)
+		})
+	})
+}
+
+func renderConfigSummaryCell(label string, valueFn func() string) {
+	mygoui.Column().Style(subtleCardStyle, style.Grow(1), style.Width(0), style.Gap(4)).Children(func() {
+		mygoui.Text(label).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted))
+		mygoui.Text(valueFn).Style(style.FontSize(13), style.FontWeight(style.Medium), style.MaxLines(2))
+	})
+}
+
+func renderHomeRecentHistory(s *appState, lang domain.Language) {
+	mygoui.Column().Style(cardStyle, style.Gap(10)).Children(func() {
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
+			mygoui.Text(t(s.tr, lang, "history.title")).Style(sectionTitleStyle)
+			mygoui.Button(t(s.tr, lang, "capsule.menu.history")).OnClick(func() {
+				s.page.Set(PageHistory)
+			})
+		})
+
+		mygoui.Show(func() bool { return len(s.recentHistory.Get()) == 0 }, func() {
+			mygoui.Column().Style(subtleCardStyle, style.Align(style.Center), style.Padding(20)).Children(func() {
+				mygoui.Text(t(s.tr, lang, "home.noHistory")).Style(mutedTextStyle)
+			})
+		}, func() {
+			mygoui.Column().Style(style.Gap(8)).Children(func() {
+				mygoui.For(s.recentHistory, func(e domain.HistoryEntry) int64 { return e.ID }, func(entry domain.HistoryEntry) {
+					display := entry.ProcessedText
+					if display == "" {
+						display = entry.RawText
+					}
+					mygoui.Row().Style(
+						subtleCardStyle,
+						style.Direction(style.Horizontal),
+						style.Align(style.Center),
+						style.Justify(style.SpaceBetween),
+						style.Gap(12),
+					).Children(func() {
+						mygoui.Column().Style(style.Gap(4), style.Grow(1), style.Width(0)).Children(func() {
+							mygoui.Text(display).Style(style.FontSize(13), style.MaxLines(2))
+							mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
+								mygoui.Text(formatTimestamp(s.tr, lang, entry.CreatedAt, s.opts.Now())).Style(mutedTextStyle)
+								if entry.AppName != "" {
+									statusBadge(entry.AppName, toneNeutral)
+								}
+								if entry.SceneName != "" {
+									statusBadge(entry.SceneName, toneAccent)
+								}
+							})
+						})
+						mygoui.Button(t(s.tr, lang, "common.copy")).Label(fmt.Sprintf("%s %d", t(s.tr, lang, "common.copy"), entry.ID)).OnClick(func() {
+							s.copyText(display)
+						})
+					})
+				})
+			})
+		})
+	})
+}
