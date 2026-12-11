@@ -1,0 +1,265 @@
+package hotkey
+
+import (
+	"fmt"
+	"time"
+
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+type modifiers uint8
+
+const (
+	command modifiers = 1 << iota
+	control
+	option
+	shift
+	fn
+)
+
+var modifierBits = map[domain.HotkeyModifier]modifiers{
+	domain.ModifierCommand: command, domain.ModifierControl: control,
+	domain.ModifierOption: option, domain.ModifierShift: shift, domain.ModifierFn: fn,
+}
+
+// Side bits match the device-specific portion of the macOS event flags.
+type sides uint16
+
+const (
+	leftControl  sides = 0x0001
+	leftShift    sides = 0x0002
+	rightShift   sides = 0x0004
+	leftCommand  sides = 0x0008
+	rightCommand sides = 0x0010
+	leftOption   sides = 0x0020
+	rightOption  sides = 0x0040
+	rightControl sides = 0x2000
+)
+
+const (
+	modifierOnly = ^uint16(0)
+	escape       = 53
+	functionKey  = 63
+)
+
+type chord struct {
+	key  uint16
+	mods modifiers
+	side sides
+}
+
+type binding struct {
+	chord
+	mode   domain.HotkeyMode
+	toggle bool
+}
+
+type modifierKey struct {
+	mod  modifiers
+	side sides
+}
+
+var modifierKeys = map[string]modifierKey{
+	"Fn":           {fn, 0},
+	"MetaLeft":     {command, leftCommand},
+	"MetaRight":    {command, rightCommand},
+	"ControlLeft":  {control, leftControl},
+	"ControlRight": {control, rightControl},
+	"AltLeft":      {option, leftOption},
+	"AltRight":     {option, rightOption},
+	"ShiftLeft":    {shift, leftShift},
+	"ShiftRight":   {shift, rightShift},
+}
+
+// macOS virtual key codes for the physical keys found on ANSI, ISO and JIS
+// keyboards. The names follow the physical-key names used by HotkeyBinding.
+var keyCodes = map[string]uint16{
+	"KeyA": 0, "KeyS": 1, "KeyD": 2, "KeyF": 3, "KeyH": 4, "KeyG": 5,
+	"KeyZ": 6, "KeyX": 7, "KeyC": 8, "KeyV": 9, "IntlBackslash": 10, "KeyB": 11,
+	"KeyQ": 12, "KeyW": 13, "KeyE": 14, "KeyR": 15, "KeyY": 16, "KeyT": 17,
+	"Digit1": 18, "Digit2": 19, "Digit3": 20, "Digit4": 21, "Digit6": 22,
+	"Digit5": 23, "Equal": 24, "Digit9": 25, "Digit7": 26, "Minus": 27,
+	"Digit8": 28, "Digit0": 29, "BracketRight": 30, "KeyO": 31, "KeyU": 32,
+	"BracketLeft": 33, "KeyI": 34, "KeyP": 35, "Enter": 36, "KeyL": 37,
+	"KeyJ": 38, "Quote": 39, "KeyK": 40, "Semicolon": 41, "Backslash": 42,
+	"Comma": 43, "Slash": 44, "KeyN": 45, "KeyM": 46, "Period": 47,
+	"Tab": 48, "Space": 49, "Backquote": 50, "Backspace": 51,
+	"F17": 64, "NumpadDecimal": 65, "NumpadMultiply": 67, "NumpadAdd": 69,
+	"NumLock": 71, "NumpadDivide": 75, "NumpadEnter": 76, "NumpadSubtract": 78,
+	"F18": 79, "F19": 80, "NumpadEqual": 81, "Numpad0": 82, "Numpad1": 83,
+	"Numpad2": 84, "Numpad3": 85, "Numpad4": 86, "Numpad5": 87, "Numpad6": 88,
+	"Numpad7": 89, "F20": 90, "Numpad8": 91, "Numpad9": 92, "IntlYen": 93,
+	"IntlRo": 94, "NumpadComma": 95, "F5": 96, "F6": 97, "F7": 98, "F3": 99,
+	"F8": 100, "F9": 101, "Lang2": 102, "F11": 103, "Lang1": 104, "F13": 105,
+	"F16": 106, "F14": 107, "F10": 109, "F12": 111, "F15": 113,
+	"Help": 114, "Home": 115, "PageUp": 116, "Delete": 117, "F4": 118,
+	"End": 119, "F2": 120, "PageDown": 121, "F1": 122, "ArrowLeft": 123,
+	"ArrowRight": 124, "ArrowDown": 125, "ArrowUp": 126,
+}
+
+func compile(config domain.HotkeyConfig) ([]binding, error) {
+	bindings := make([]binding, 0, len(config.Bindings))
+	for i, config := range config.Bindings {
+		switch config.Mode {
+		case domain.HotkeyPTT, domain.HotkeyAsk, domain.HotkeyTranslate:
+		default:
+			return nil, fmt.Errorf("%w: binding %d has an unknown mode", domain.ErrInvalidConfig, i+1)
+		}
+		ch := chord{key: modifierOnly}
+		for _, modifier := range config.Modifiers {
+			bit := modifierBits[modifier]
+			if bit == 0 || ch.mods&bit != 0 {
+				return nil, fmt.Errorf("%w: binding %d has an unknown or repeated modifier", domain.ErrInvalidConfig, i+1)
+			}
+			ch.mods |= bit
+		}
+		switch {
+		case config.Key == "":
+			if ch.mods == 0 {
+				return nil, fmt.Errorf("%w: binding %d is empty", domain.ErrInvalidConfig, i+1)
+			}
+		case modifierKeys[config.Key].mod != 0:
+			key := modifierKeys[config.Key]
+			ch.mods |= key.mod
+			ch.side = key.side
+		default:
+			key, ok := keyCodes[config.Key]
+			if !ok {
+				return nil, fmt.Errorf("%w: binding %d has an unsupported key", domain.ErrInvalidConfig, i+1)
+			}
+			ch.key = key
+		}
+		for j, other := range bindings {
+			if conflicts(ch, other.chord) {
+				return nil, fmt.Errorf("%w: bindings %d and %d conflict", domain.ErrInvalidConfig, j+1, i+1)
+			}
+		}
+		bindings = append(bindings, binding{chord: ch, mode: config.Mode, toggle: config.Toggle})
+	}
+	return bindings, nil
+}
+
+func conflicts(a, b chord) bool {
+	if a == b {
+		return true
+	}
+	if a.key != modifierOnly && b.key != modifierOnly {
+		return false
+	}
+	if a.key == modifierOnly && b.key == modifierOnly && a.mods == b.mods && a.side != 0 && b.side != 0 {
+		// Two different sides of the same modifier have distinct down events.
+		for _, pair := range [...]sides{leftControl | rightControl, leftShift | rightShift,
+			leftCommand | rightCommand, leftOption | rightOption} {
+			if a.side|b.side == pair {
+				return false
+			}
+		}
+	}
+	// A modifier-only prefix would fire before the longer binding was
+	// pressed. Reject ambiguous chords at configuration time.
+	return (a.key == modifierOnly && a.mods&b.mods == a.mods) ||
+		(b.key == modifierOnly && b.mods&a.mods == b.mods)
+}
+
+type keyAction uint8
+
+const (
+	keyDown keyAction = iota
+	keyUp
+	flagsChanged
+)
+
+type keyEvent struct {
+	action keyAction
+	key    uint16
+	mods   modifiers
+	sides  sides
+	repeat bool
+	at     time.Time
+}
+
+type matcher struct {
+	bindings  []binding
+	active    *binding
+	mods      modifiers
+	sides     sides
+	swallowed map[uint16]bool
+	swallowFn bool
+}
+
+func newMatcher(bindings []binding) matcher {
+	return matcher{bindings: bindings, swallowed: make(map[uint16]bool)}
+}
+
+func (m *matcher) cancel(at time.Time) domain.HotkeyEvent {
+	if m.active == nil {
+		return domain.HotkeyEvent{}
+	}
+	return m.finish(domain.HotkeyCancel, at)
+}
+
+func (m *matcher) finish(kind domain.HotkeyEventType, at time.Time) domain.HotkeyEvent {
+	event := domain.HotkeyEvent{Type: kind, Mode: m.active.mode, At: at}
+	m.active = nil
+	return event
+}
+
+func (m *matcher) match(input keyEvent) (event domain.HotkeyEvent, swallow bool) {
+	previousMods, previousSides := m.mods, m.sides
+	m.mods, m.sides = input.mods, input.sides
+
+	switch input.action {
+	case keyUp:
+		swallow = m.swallowed[input.key]
+		delete(m.swallowed, input.key)
+	case keyDown:
+		if input.repeat || m.swallowed[input.key] {
+			return event, m.swallowed[input.key]
+		}
+		if input.key == escape && m.active != nil {
+			m.swallowed[input.key] = true
+			return m.cancel(input.at), true
+		}
+	case flagsChanged:
+		if m.swallowFn && input.key == functionKey {
+			swallow = true
+			m.swallowFn = m.mods&fn != 0
+		}
+	}
+
+	if m.active != nil && !m.active.toggle &&
+		((input.action == keyUp && input.key == m.active.key) ||
+			m.mods&m.active.mods != m.active.mods || m.sides&m.active.side != m.active.side) {
+		return m.finish(domain.HotkeyRelease, input.at), swallow
+	}
+
+	for _, b := range m.bindings {
+		if m.mods != b.mods || m.sides&b.side != b.side {
+			continue
+		}
+		if b.key == modifierOnly {
+			newlyPressed := m.mods&^previousMods != 0 || b.side&^previousSides != 0
+			wasMatched := previousMods == b.mods && previousSides&b.side == b.side
+			if input.action != flagsChanged || !newlyPressed || wasMatched {
+				continue
+			}
+		} else if input.action != keyDown || input.key != b.key {
+			continue
+		}
+		if m.active != nil && (!b.toggle || *m.active != b) {
+			continue
+		}
+		if input.action == keyDown {
+			m.swallowed[input.key], swallow = true, true
+		} else if b.mods == fn && input.key == functionKey {
+			// Suppress the Globe key's system action for the standalone Fn shortcut.
+			m.swallowFn, swallow = true, true
+		}
+		if m.active != nil {
+			return m.finish(domain.HotkeyRelease, input.at), swallow
+		}
+		m.active = &b
+		return domain.HotkeyEvent{Type: domain.HotkeyPress, Mode: b.mode, At: input.at}, swallow
+	}
+	return event, swallow
+}

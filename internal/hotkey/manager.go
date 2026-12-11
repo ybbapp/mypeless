@@ -1,0 +1,180 @@
+// Package hotkey manages macOS global shortcuts and their press/release state.
+package hotkey
+
+import (
+	"context"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+type eventTap interface {
+	check() error
+	stop()
+}
+
+type openTap func(context.Context, func(keyEvent) bool, func()) (eventTap, error)
+
+type manager struct {
+	mu      sync.Mutex
+	open    openTap
+	session *session
+}
+
+type session struct {
+	tap    eventTap
+	mu     sync.Mutex
+	state  matcher
+	queue  []domain.HotkeyEvent
+	notify chan struct{}
+	stop   chan struct{}
+	done   chan struct{}
+	events chan domain.HotkeyEvent
+}
+
+// NewManager creates a global hotkey manager. Start registers the event tap.
+func NewManager() domain.HotkeyManager {
+	return &manager{open: openEventTap}
+}
+
+func (m *manager) Start(ctx context.Context, config domain.HotkeyConfig) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if m.session != nil {
+		return domain.ErrBusy
+	}
+	bindings, err := compile(config)
+	if err != nil {
+		return err
+	}
+	s := &session{
+		state: newMatcher(bindings), notify: make(chan struct{}, 1),
+		stop: make(chan struct{}), done: make(chan struct{}), events: make(chan domain.HotkeyEvent),
+	}
+	s.tap, err = m.open(ctx, s.handle, s.reset)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		s.tap.stop()
+		return err
+	}
+	m.session = s
+	go s.deliver()
+	return nil
+}
+
+func (m *manager) Stop(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s := m.session; s != nil {
+		s.tap.stop()
+		close(s.stop)
+		<-s.done
+		m.session = nil
+	}
+	return ctx.Err()
+}
+
+func (m *manager) UpdateConfig(ctx context.Context, config domain.HotkeyConfig) error {
+	bindings, err := compile(config)
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s := m.session
+	if s == nil {
+		return domain.ErrNotFound
+	}
+	// The tap listens for every keyboard transition, so updates can verify
+	// it is still working and exchange the matcher configuration in place.
+	if err := s.tap.check(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.state.active != nil && !slices.Contains(bindings, *s.state.active) {
+		s.enqueue(s.state.cancel(time.Now()))
+	}
+	s.state.bindings = bindings
+	return nil
+}
+
+func (m *manager) Events() <-chan domain.HotkeyEvent {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.session == nil {
+		return nil
+	}
+	return m.session.events
+}
+
+func (s *session) handle(input keyEvent) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	event, swallow := s.state.match(input)
+	s.enqueue(event)
+	return swallow
+}
+
+func (s *session) reset() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.enqueue(s.state.cancel(time.Now()))
+	s.state = newMatcher(s.state.bindings)
+}
+
+func (s *session) enqueue(event domain.HotkeyEvent) {
+	if event.Type == "" {
+		return
+	}
+	s.queue = append(s.queue, event)
+	select {
+	case s.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (s *session) deliver() {
+	defer close(s.done)
+	defer close(s.events)
+	for {
+		s.mu.Lock()
+		var event domain.HotkeyEvent
+		if len(s.queue) != 0 {
+			event = s.queue[0]
+			s.queue[0] = domain.HotkeyEvent{}
+			s.queue = s.queue[1:]
+			if len(s.queue) == 0 {
+				s.queue = nil
+			}
+		}
+		s.mu.Unlock()
+
+		if event.Type == "" {
+			select {
+			case <-s.stop:
+				return
+			case <-s.notify:
+			}
+		} else {
+			select {
+			case <-s.stop:
+				return
+			case s.events <- event:
+			}
+		}
+	}
+}

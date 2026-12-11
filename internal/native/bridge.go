@@ -1,0 +1,326 @@
+// Package native implements the desktop services used by the controller.
+package native
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+	"unicode/utf16"
+	"unicode/utf8"
+
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+type clipboardFlavor struct {
+	kind string
+	data []byte
+}
+
+type clipboardSnapshot struct {
+	change int
+	items  [][]clipboardFlavor
+}
+
+type desktop interface {
+	activeApp(capture bool) (domain.ActiveAppContext, error)
+	selectedText(domain.ActiveAppContext) (string, error)
+	prepare(domain.InjectionRequest) error
+	typeText(pid int, units []uint16) error
+	paste(pid int) error
+
+	clipboardRead() (string, error)
+	clipboardWrite(text string, expected *int) (*int, error)
+	clipboardSnapshot() (clipboardSnapshot, error)
+	clipboardChange() int
+	clipboardRestore(clipboardSnapshot, int) error
+
+	permission(domain.Permission) domain.PermissionState
+	requestPermission(context.Context, domain.Permission) (domain.PermissionState, error)
+	openSettings(domain.Permission) error
+}
+
+type bridge struct {
+	platform   func() (desktop, error)
+	pasteDelay time.Duration
+	inject     sync.Mutex
+}
+
+// NewNativeBridge creates a bridge to foreground apps and macOS services.
+func NewNativeBridge() domain.NativeBridge {
+	return &bridge{platform: sync.OnceValues(newDesktop), pasteDelay: 350 * time.Millisecond}
+}
+
+func (b *bridge) backend(ctx context.Context) (desktop, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return b.platform()
+}
+
+func (b *bridge) ActiveApp(ctx context.Context) (domain.ActiveAppContext, error) {
+	d, err := b.backend(ctx)
+	if err != nil {
+		return domain.ActiveAppContext{}, err
+	}
+	return d.activeApp(true)
+}
+
+func (b *bridge) SelectedText(ctx context.Context, target domain.ActiveAppContext) (string, error) {
+	d, err := b.backend(ctx)
+	if err != nil {
+		return "", err
+	}
+	return d.selectedText(target)
+}
+
+func hasTarget(target domain.ActiveAppContext) bool {
+	return target.ProcessID > 0 || target.BundleID != "" || target.TargetToken != ""
+}
+
+func validateTarget(target, actual domain.ActiveAppContext) error {
+	if (target.ProcessID > 0 && target.ProcessID != actual.ProcessID) ||
+		(target.BundleID != "" && target.BundleID != actual.BundleID) ||
+		(target.TargetToken != "" && target.TargetToken != actual.TargetToken) {
+		return domain.ErrTargetChanged
+	}
+	return nil
+}
+
+func liveTarget(d desktop, target domain.ActiveAppContext) (domain.ActiveAppContext, error) {
+	actual, err := d.activeApp(false)
+	if err != nil {
+		if hasTarget(target) {
+			return actual, errors.Join(domain.ErrTargetChanged, err)
+		}
+		return actual, err
+	}
+	return actual, validateTarget(target, actual)
+}
+
+func outputMethod(method domain.OutputMethod, text string) (domain.OutputMethod, error) {
+	switch method {
+	case "", domain.OutputAuto:
+		if len(text) > 80 {
+			return domain.OutputClipboardPaste, nil
+		}
+		for _, c := range text {
+			if c < ' ' || c > '~' {
+				return domain.OutputClipboardPaste, nil
+			}
+		}
+		return domain.OutputKeyboard, nil
+	case domain.OutputClipboardOnly, domain.OutputClipboardPaste, domain.OutputKeyboard:
+		return method, nil
+	default:
+		return "", domain.ErrInvalidConfig
+	}
+}
+
+func failedOutput(err error, partial bool) (domain.InjectionResult, error) {
+	status := domain.OutputFailed
+	if partial {
+		status = domain.OutputPartial
+	}
+	key := "errors.output_failed"
+	switch {
+	case errors.Is(err, domain.ErrTargetChanged):
+		key = "errors.target_changed"
+	case errors.Is(err, domain.ErrPermissionRequired):
+		key = "errors.permission_required"
+	case errors.Is(err, domain.ErrInvalidConfig):
+		key = "errors.invalid_config"
+	}
+	return domain.InjectionResult{Status: status, Message: domain.Message{Key: key}}, err
+}
+
+func (b *bridge) InjectText(ctx context.Context, req domain.InjectionRequest) (domain.InjectionResult, error) {
+	b.inject.Lock()
+	defer b.inject.Unlock()
+
+	d, err := b.backend(ctx)
+	if err != nil {
+		return failedOutput(err, false)
+	}
+	method, err := outputMethod(req.Method, req.Text)
+	if err != nil {
+		return failedOutput(err, false)
+	}
+	if !utf8.ValidString(req.Text) {
+		return failedOutput(domain.ErrInvalidConfig, false)
+	}
+	if req.Mode == "" {
+		req.Mode = domain.InjectAtCursor
+	}
+	if method != domain.OutputClipboardOnly && req.Mode != domain.InjectAtCursor && req.Mode != domain.InjectReplaceSelection {
+		return failedOutput(domain.ErrInvalidConfig, false)
+	}
+
+	if req.Text == "" {
+		return domain.InjectionResult{Status: domain.OutputSkipped}, nil
+	}
+	if method == domain.OutputClipboardOnly {
+		if hasTarget(req.Target) {
+			if _, err := liveTarget(d, req.Target); err != nil {
+				return failedOutput(err, false)
+			}
+		}
+		if _, err := d.clipboardWrite(req.Text, nil); err != nil {
+			return failedOutput(err, false)
+		}
+		return domain.InjectionResult{Status: domain.OutputCopied}, nil
+	}
+
+	actual, err := liveTarget(d, req.Target)
+	if err != nil {
+		return failedOutput(err, false)
+	}
+	// Even when the caller has no captured identity, keep every part of
+	// this insertion in the app that was frontmost when it began.
+	req.Target.ProcessID = actual.ProcessID
+	if d.permission(domain.PermissionAccessibility) != domain.PermissionGranted {
+		return failedOutput(domain.ErrPermissionRequired, false)
+	}
+	if method == domain.OutputClipboardPaste {
+		return b.pasteText(ctx, d, req)
+	}
+	return typeText(ctx, d, req)
+}
+
+func typeText(ctx context.Context, d desktop, req domain.InjectionRequest) (domain.InjectionResult, error) {
+	const maxUnicodeUnits = 20
+	if err := ctx.Err(); err != nil {
+		return failedOutput(err, false)
+	}
+	if err := d.prepare(req); err != nil {
+		return failedOutput(err, false)
+	}
+	sent := false
+	units := utf16.Encode([]rune(req.Text))
+	for len(units) != 0 {
+		if err := ctx.Err(); err != nil {
+			return failedOutput(err, sent)
+		}
+		if _, err := liveTarget(d, req.Target); err != nil {
+			return failedOutput(err, sent)
+		}
+		n := min(maxUnicodeUnits, len(units))
+		if units[n-1] >= 0xd800 && units[n-1] <= 0xdbff {
+			n--
+		}
+		if err := d.typeText(req.Target.ProcessID, units[:n]); err != nil {
+			return failedOutput(err, sent)
+		}
+		sent, units = true, units[n:]
+	}
+	return domain.InjectionResult{Status: domain.OutputInserted}, nil
+}
+
+func (b *bridge) pasteText(ctx context.Context, d desktop, req domain.InjectionRequest) (result domain.InjectionResult, err error) {
+	var snapshot clipboardSnapshot
+	var expected *int
+	if req.ProtectClipboard {
+		snapshot, err = d.clipboardSnapshot()
+		if err != nil {
+			return failedOutput(err, false)
+		}
+		expected = &snapshot.change
+	}
+	if err := ctx.Err(); err != nil {
+		return failedOutput(err, false)
+	}
+	change, err := d.clipboardWrite(req.Text, expected)
+	if req.ProtectClipboard && change != nil {
+		defer func() {
+			// Restore even if the caller cancelled after the clipboard changed.
+			err = errors.Join(err, d.clipboardRestore(snapshot, *change))
+		}()
+	}
+	if err != nil {
+		return failedOutput(err, false)
+	}
+	if err := ctx.Err(); err != nil {
+		return failedOutput(err, false)
+	}
+	if err := d.prepare(req); err != nil {
+		return failedOutput(err, false)
+	}
+	if _, err := liveTarget(d, req.Target); err != nil {
+		return failedOutput(err, false)
+	}
+	if change == nil || d.clipboardChange() != *change {
+		return failedOutput(errClipboardChanged, false)
+	}
+	if err := ctx.Err(); err != nil {
+		return failedOutput(err, false)
+	}
+	if err := d.paste(req.Target.ProcessID); err != nil {
+		return failedOutput(err, false)
+	}
+	if req.ProtectClipboard {
+		time.Sleep(b.pasteDelay)
+	}
+	return domain.InjectionResult{Status: domain.OutputInserted}, nil
+}
+
+var errClipboardChanged = errors.New("clipboard changed during text output")
+
+func (b *bridge) ClipboardRead(ctx context.Context) (string, error) {
+	d, err := b.backend(ctx)
+	if err != nil {
+		return "", err
+	}
+	return d.clipboardRead()
+}
+
+func (b *bridge) ClipboardWrite(ctx context.Context, text string) error {
+	d, err := b.backend(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = d.clipboardWrite(text, nil)
+	return err
+}
+
+func (b *bridge) Permissions(ctx context.Context) (domain.PermissionStatus, error) {
+	d, err := b.backend(ctx)
+	if err != nil {
+		return domain.PermissionStatus{}, err
+	}
+	return domain.PermissionStatus{
+		Microphone:        d.permission(domain.PermissionMicrophone),
+		Accessibility:     d.permission(domain.PermissionAccessibility),
+		InputMonitoring:   d.permission(domain.PermissionInputMonitoring),
+		SpeechRecognition: d.permission(domain.PermissionSpeechRecognition),
+	}, ctx.Err()
+}
+
+func (b *bridge) RequestPermission(ctx context.Context, p domain.Permission) (domain.PermissionState, error) {
+	d, err := b.backend(ctx)
+	if err != nil {
+		return domain.PermissionUnavailable, err
+	}
+	if _, ok := privacyPanes[p]; !ok {
+		return domain.PermissionUnknown, fmt.Errorf("%w: unknown permission", domain.ErrInvalidConfig)
+	}
+	return d.requestPermission(ctx, p)
+}
+
+var privacyPanes = map[domain.Permission]string{
+	domain.PermissionMicrophone:        "Privacy_Microphone",
+	domain.PermissionAccessibility:     "Privacy_Accessibility",
+	domain.PermissionInputMonitoring:   "Privacy_ListenEvent",
+	domain.PermissionSpeechRecognition: "Privacy_SpeechRecognition",
+}
+
+func (b *bridge) OpenPermissionSettings(ctx context.Context, p domain.Permission) error {
+	d, err := b.backend(ctx)
+	if err != nil {
+		return err
+	}
+	if _, ok := privacyPanes[p]; !ok {
+		return fmt.Errorf("%w: unknown permission", domain.ErrInvalidConfig)
+	}
+	return d.openSettings(p)
+}

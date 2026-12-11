@@ -1,0 +1,265 @@
+package hotkey
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unsafe"
+
+	"github.com/ebitengine/purego"
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+const (
+	cgKeyDown         = 10
+	cgKeyUp           = 11
+	cgFlagsChanged    = 12
+	cgTapTimeout      = 0xfffffffe
+	cgTapUserInput    = 0xffffffff
+	cgAutoRepeat      = 8
+	cgKeyCode         = 9
+	cgSourcePID       = 41
+	cgMaskShift       = 1 << 17
+	cgMaskControl     = 1 << 18
+	cgMaskAlternate   = 1 << 19
+	cgMaskCommand     = 1 << 20
+	cgMaskSecondaryFn = 1 << 23
+)
+
+type tapAPI struct {
+	preflight func() bool
+	create    func(uint32, uint32, uint32, uint64, uintptr, uintptr) uintptr
+	enable    func(uintptr, bool)
+	enabled   func(uintptr) bool
+	flags     func(uintptr) uint64
+	field     func(uintptr, uint32) int64
+
+	source       func(uintptr, uintptr, int) uintptr
+	invalidate   func(uintptr)
+	defaultMode  uintptr
+	release      func(uintptr)
+	current      func() uintptr
+	addSource    func(uintptr, uintptr, uintptr)
+	removeSource func(uintptr, uintptr, uintptr)
+	runInMode    func(uintptr, float64, bool) int32
+	stopLoop     func(uintptr)
+}
+
+var loadTap = sync.OnceValues(func() (*tapAPI, error) {
+	const frameworks = "/System/Library/Frameworks/"
+	cg, err := purego.Dlopen(frameworks+"CoreGraphics.framework/CoreGraphics", purego.RTLD_LAZY|purego.RTLD_LOCAL)
+	if err != nil {
+		return nil, err
+	}
+	cf, err := purego.Dlopen(frameworks+"CoreFoundation.framework/CoreFoundation", purego.RTLD_LAZY|purego.RTLD_LOCAL)
+	if err != nil {
+		return nil, err
+	}
+	mode, err := purego.Dlsym(cf, "kCFRunLoopDefaultMode")
+	if err != nil {
+		return nil, err
+	}
+	a := &tapAPI{defaultMode: **(**uintptr)(unsafe.Pointer(&mode))}
+	purego.RegisterLibFunc(&a.preflight, cg, "CGPreflightListenEventAccess")
+	purego.RegisterLibFunc(&a.create, cg, "CGEventTapCreate")
+	purego.RegisterLibFunc(&a.enable, cg, "CGEventTapEnable")
+	purego.RegisterLibFunc(&a.enabled, cg, "CGEventTapIsEnabled")
+	purego.RegisterLibFunc(&a.flags, cg, "CGEventGetFlags")
+	purego.RegisterLibFunc(&a.field, cg, "CGEventGetIntegerValueField")
+	purego.RegisterLibFunc(&a.source, cf, "CFMachPortCreateRunLoopSource")
+	purego.RegisterLibFunc(&a.invalidate, cf, "CFMachPortInvalidate")
+	purego.RegisterLibFunc(&a.release, cf, "CFRelease")
+	purego.RegisterLibFunc(&a.current, cf, "CFRunLoopGetCurrent")
+	purego.RegisterLibFunc(&a.addSource, cf, "CFRunLoopAddSource")
+	purego.RegisterLibFunc(&a.removeSource, cf, "CFRunLoopRemoveSource")
+	purego.RegisterLibFunc(&a.runInMode, cf, "CFRunLoopRunInMode")
+	purego.RegisterLibFunc(&a.stopLoop, cf, "CFRunLoopStop")
+	return a, nil
+})
+
+type macTap struct {
+	api    *tapAPI
+	handle func(keyEvent) bool
+	reset  func()
+	quit   chan struct{}
+	done   chan struct{}
+
+	mu   sync.Mutex
+	port uintptr
+	loop uintptr
+}
+
+var (
+	taps       sync.Map
+	tapIDs     atomic.Uintptr
+	tapHandler = sync.OnceValue(func() uintptr { return purego.NewCallback(onCGEvent) })
+)
+
+func openEventTap(ctx context.Context, handle func(keyEvent) bool, reset func()) (eventTap, error) {
+	a, err := loadTap()
+	if err != nil {
+		return nil, err
+	}
+	if !a.preflight() {
+		return nil, fmt.Errorf("%w: input monitoring", domain.ErrPermissionRequired)
+	}
+	t := &macTap{api: a, handle: handle, reset: reset, quit: make(chan struct{}), done: make(chan struct{})}
+	ready := make(chan error, 1)
+	go t.run(ready)
+	select {
+	case err := <-ready:
+		if err != nil {
+			<-t.done
+			return nil, err
+		}
+		return t, nil
+	case <-ctx.Done():
+		t.stop()
+		return nil, ctx.Err()
+	}
+}
+
+func (t *macTap) run(ready chan<- error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	defer close(t.done)
+
+	a := t.api
+	id := tapIDs.Add(1)
+	taps.Store(id, t)
+	defer taps.Delete(id)
+
+	const eventMask = 1<<cgKeyDown | 1<<cgKeyUp | 1<<cgFlagsChanged
+	const session = 1
+	port := a.create(session, 0, 0, eventMask, tapHandler(), id)
+	if port == 0 {
+		ready <- fmt.Errorf("%w: could not create the keyboard event tap", domain.ErrPermissionRequired)
+		return
+	}
+	defer a.release(port)
+	defer a.invalidate(port)
+	source := a.source(0, port, 0)
+	if source == 0 {
+		ready <- errors.New("could not create the keyboard run loop source")
+		return
+	}
+	defer a.release(source)
+	mode := a.defaultMode
+
+	loop := a.current()
+	a.addSource(loop, source, mode)
+	defer a.removeSource(loop, source, mode)
+	a.enable(port, true)
+	defer a.enable(port, false)
+	if !a.enabled(port) {
+		ready <- fmt.Errorf("%w: keyboard event tap is disabled", domain.ErrPermissionRequired)
+		return
+	}
+
+	t.mu.Lock()
+	t.port, t.loop = port, loop
+	t.mu.Unlock()
+	defer func() {
+		t.mu.Lock()
+		t.port, t.loop = 0, 0
+		t.mu.Unlock()
+	}()
+
+	ready <- nil
+	for {
+		select {
+		case <-t.quit:
+			return
+		default:
+		}
+		// Bound the wait in case Stop arrives just before entering the loop.
+		const runFinished = 1
+		if a.runInMode(mode, 0.25, false) == runFinished {
+			t.reset()
+			return
+		}
+	}
+}
+
+func (t *macTap) check() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.port == 0 || !t.api.preflight() || !t.api.enabled(t.port) {
+		return fmt.Errorf("%w: keyboard event tap is unavailable", domain.ErrPermissionRequired)
+	}
+	return nil
+}
+
+func (t *macTap) stop() {
+	close(t.quit)
+	t.mu.Lock()
+	if t.loop != 0 {
+		t.api.stopLoop(t.loop)
+	}
+	t.mu.Unlock()
+	<-t.done
+}
+
+var ownPID = int64(os.Getpid())
+
+func onCGEvent(_ uintptr, kind uint32, event, id uintptr) uintptr {
+	value, ok := taps.Load(id)
+	if !ok {
+		return event
+	}
+	t := value.(*macTap)
+	var action keyAction
+	switch kind {
+	case cgTapTimeout, cgTapUserInput:
+		t.reset()
+		t.mu.Lock()
+		if t.port != 0 {
+			t.api.enable(t.port, true)
+		}
+		t.mu.Unlock()
+		return event
+	case cgKeyDown:
+		action = keyDown
+	case cgKeyUp:
+		action = keyUp
+	case cgFlagsChanged:
+		action = flagsChanged
+	default:
+		return event
+	}
+	a := t.api
+	if event == 0 || a.field(event, cgSourcePID) == ownPID {
+		return event
+	}
+	flags := a.flags(event)
+	if t.handle(keyEvent{
+		action: action, key: uint16(a.field(event, cgKeyCode)),
+		mods: macModifiers(flags), sides: sides(flags & 0x207f),
+		repeat: action == keyDown && a.field(event, cgAutoRepeat) != 0,
+		at:     time.Now(),
+	}) {
+		return 0
+	}
+	return event
+}
+
+func macModifiers(flags uint64) modifiers {
+	var mods modifiers
+	for _, entry := range [...]struct {
+		mask uint64
+		mod  modifiers
+	}{
+		{cgMaskCommand, command}, {cgMaskControl, control}, {cgMaskAlternate, option},
+		{cgMaskShift, shift}, {cgMaskSecondaryFn, fn},
+	} {
+		if flags&entry.mask != 0 {
+			mods |= entry.mod
+		}
+	}
+	return mods
+}
