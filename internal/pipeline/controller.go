@@ -1,0 +1,836 @@
+// Package pipeline implements the application state machine and domain.Controller.
+package pipeline
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"reflect"
+	"sync"
+	"time"
+
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+const (
+	defaultSuccessResetDelay = 1500 * time.Millisecond
+	maxWaveformLevels        = 40
+	levelPublishInterval     = 50 * time.Millisecond
+)
+
+var _ domain.Controller = (*Controller)(nil)
+
+// Deps injects external ports and optional runtime hooks into Controller.
+type Deps struct {
+	Store                domain.Store
+	Secrets              domain.SecretStore
+	Audio                domain.AudioRecorder
+	Hotkeys              domain.HotkeyManager
+	Native               domain.NativeBridge
+	STT                  domain.STTRegistry
+	LLM                  domain.LLMClient
+	OnOpenAtLoginChanged func(bool) error
+	Clock                func() time.Time
+	SuccessResetDelay    time.Duration
+}
+
+type subscriber struct {
+	ch chan domain.AppSnapshot
+}
+
+type historyPruner interface {
+	PruneHistory(ctx context.Context, retention domain.HistoryRetention) (int64, error)
+}
+
+// Controller owns application state and coordinates audio, STT, LLM, storage,
+// and native platform adapters.
+type Controller struct {
+	deps              Deps
+	now               func() time.Time
+	successResetDelay time.Duration
+
+	mu       sync.Mutex
+	snapshot domain.AppSnapshot
+	resetGen uint64
+
+	rec        *recordingSession
+	procActive bool
+	procGen    uint64
+	procCancel context.CancelFunc
+
+	askGen    uint64
+	askCancel context.CancelFunc
+
+	subMu     sync.Mutex
+	nextSubID uint64
+	subs      map[uint64]*subscriber
+
+	lifeMu    sync.Mutex
+	running   bool
+	lifeCtx   context.Context
+	lifeStop  context.CancelFunc
+	hotkeyWg  sync.WaitGroup
+	workersWg sync.WaitGroup
+}
+
+// NewController creates a Controller initialized from Store and NativeBridge.
+func NewController(deps Deps) *Controller {
+	clock := deps.Clock
+	if clock == nil {
+		clock = time.Now
+	}
+	resetDelay := deps.SuccessResetDelay
+	if resetDelay <= 0 {
+		resetDelay = defaultSuccessResetDelay
+	}
+
+	settings := domain.DefaultSettings()
+	if deps.Store != nil {
+		if loaded, err := deps.Store.LoadSettings(context.Background()); err == nil {
+			settings = loaded
+		}
+	}
+
+	var perms domain.PermissionStatus
+	if deps.Native != nil {
+		if p, err := deps.Native.Permissions(context.Background()); err == nil {
+			perms = p
+		}
+	}
+
+	return &Controller{
+		deps:              deps,
+		now:               clock,
+		successResetDelay: resetDelay,
+		snapshot: domain.AppSnapshot{
+			Revision: 1,
+			Settings: cloneSettings(settings),
+			Capsule: domain.CapsuleState{
+				Phase:   domain.CapsuleIdle,
+				Message: domain.Message{Key: "capsule.idle"},
+			},
+			Permissions: perms,
+		},
+		subs: make(map[uint64]*subscriber),
+	}
+}
+
+// Start begins listening for global hotkey events until Stop is called or ctx cancels.
+func (c *Controller) Start(ctx context.Context) error {
+	c.lifeMu.Lock()
+	if c.running {
+		c.lifeMu.Unlock()
+		return domain.ErrBusy
+	}
+
+	c.mu.Lock()
+	hotkeyCfg := cloneSettings(c.snapshot.Settings).Hotkeys
+	c.mu.Unlock()
+
+	if c.deps.Hotkeys != nil {
+		if err := c.deps.Hotkeys.Start(ctx, hotkeyCfg); err != nil {
+			c.lifeMu.Unlock()
+			return err
+		}
+	}
+
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
+	c.lifeCtx = lifeCtx
+	c.lifeStop = lifeCancel
+	c.running = true
+
+	if c.deps.Hotkeys != nil {
+		events := c.deps.Hotkeys.Events()
+		c.hotkeyWg.Add(1)
+		go func() {
+			defer c.hotkeyWg.Done()
+			c.runHotkeyLoop(lifeCtx, events)
+		}()
+	}
+
+	// Cancel lifecycle if caller's Start ctx is cancelled? No: Start's ctx covers
+	// registration; Stop(ctx) shuts down the loop.
+	c.lifeMu.Unlock()
+	return nil
+}
+
+// Stop shuts down the hotkey loop and cancels active background interactions.
+func (c *Controller) Stop(ctx context.Context) error {
+	c.lifeMu.Lock()
+	if !c.running {
+		c.lifeMu.Unlock()
+		return nil
+	}
+	lifeStop := c.lifeStop
+	c.running = false
+	c.lifeMu.Unlock()
+
+	if lifeStop != nil {
+		lifeStop()
+	}
+
+	_ = c.CancelRecording(ctx)
+	c.mu.Lock()
+	if c.askCancel != nil {
+		c.askCancel()
+		c.askCancel = nil
+	}
+	c.mu.Unlock()
+
+	var hotkeyErr error
+	if c.deps.Hotkeys != nil {
+		hotkeyErr = c.deps.Hotkeys.Stop(ctx)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		c.hotkeyWg.Wait()
+		c.workersWg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		return hotkeyErr
+	case <-ctx.Done():
+		if hotkeyErr != nil {
+			return hotkeyErr
+		}
+		return ctx.Err()
+	}
+}
+
+func (c *Controller) runHotkeyLoop(ctx context.Context, events <-chan domain.HotkeyEvent) {
+	if events == nil {
+		return
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-events:
+			if !ok {
+				return
+			}
+			c.handleHotkeyEvent(ctx, ev)
+		}
+	}
+}
+
+func (c *Controller) handleHotkeyEvent(ctx context.Context, ev domain.HotkeyEvent) {
+	switch ev.Type {
+	case domain.HotkeyPress:
+		switch ev.Mode {
+		case domain.HotkeyPTT, domain.HotkeyTranslate:
+			_ = c.StartRecording(ctx, ev.Mode)
+		case domain.HotkeyAsk:
+			c.mu.Lock()
+			askEnabled := c.snapshot.Settings.AskEnabled
+			c.mu.Unlock()
+			if askEnabled {
+				_ = c.OpenAsk(ctx)
+			}
+		}
+	case domain.HotkeyRelease:
+		switch ev.Mode {
+		case domain.HotkeyPTT, domain.HotkeyTranslate:
+			_ = c.StopRecording(ctx)
+		}
+	case domain.HotkeyCancel:
+		c.mu.Lock()
+		recActive := c.rec != nil || c.procActive
+		var askID string
+		if c.snapshot.Ask != nil {
+			askID = c.snapshot.Ask.ID
+		}
+		c.mu.Unlock()
+
+		if recActive {
+			_ = c.CancelRecording(ctx)
+		} else if askID != "" {
+			_ = c.CancelAsk(ctx, askID)
+		}
+	}
+}
+
+// Snapshot returns an immutable copy of the current application state.
+func (c *Controller) Snapshot() domain.AppSnapshot {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return cloneSnapshot(c.snapshot)
+}
+
+// Subscribe emits the current snapshot first, coalesces intermediate snapshots
+// for slow readers, and closes the returned channel when ctx is cancelled.
+func (c *Controller) Subscribe(ctx context.Context) <-chan domain.AppSnapshot {
+	ch := make(chan domain.AppSnapshot, 1)
+
+	c.mu.Lock()
+	initial := cloneSnapshot(c.snapshot)
+	c.subMu.Lock()
+	c.nextSubID++
+	id := c.nextSubID
+	sub := &subscriber{ch: ch}
+	c.subs[id] = sub
+	ch <- initial
+	c.subMu.Unlock()
+	c.mu.Unlock()
+
+	go func() {
+		<-ctx.Done()
+		c.subMu.Lock()
+		if _, ok := c.subs[id]; ok {
+			delete(c.subs, id)
+			close(sub.ch)
+		}
+		c.subMu.Unlock()
+	}()
+
+	return ch
+}
+
+// publishLocked increments Revision, clones the snapshot, and broadcasts it
+// without blocking slow subscribers. Caller must hold c.mu.
+func (c *Controller) publishLocked() {
+	c.snapshot.Revision++
+	snap := cloneSnapshot(c.snapshot)
+
+	c.subMu.Lock()
+	for _, sub := range c.subs {
+		select {
+		case sub.ch <- snap:
+		default:
+			select {
+			case <-sub.ch:
+			default:
+			}
+			select {
+			case sub.ch <- snap:
+			default:
+			}
+		}
+	}
+	c.subMu.Unlock()
+}
+
+func (c *Controller) bumpLibraryRevision() {
+	c.mu.Lock()
+	c.snapshot.LibraryRevision++
+	c.publishLocked()
+	c.mu.Unlock()
+}
+
+// UpdateSettings persists new settings, updates hotkey registrations and login
+// hook, and publishes the updated snapshot.
+func (c *Controller) UpdateSettings(ctx context.Context, settings domain.Settings) error {
+	if c.deps.Store == nil {
+		return fmt.Errorf("%w: store unavailable", domain.ErrInvalidConfig)
+	}
+
+	c.mu.Lock()
+	prev := cloneSettings(c.snapshot.Settings)
+	c.mu.Unlock()
+
+	if err := c.deps.Store.SaveSettings(ctx, settings); err != nil {
+		return err
+	}
+
+	if c.deps.Hotkeys != nil && !reflect.DeepEqual(prev.Hotkeys, settings.Hotkeys) {
+		if err := c.deps.Hotkeys.UpdateConfig(ctx, settings.Hotkeys); err != nil {
+			_ = c.deps.Store.SaveSettings(ctx, prev)
+			return err
+		}
+	}
+
+	if c.deps.OnOpenAtLoginChanged != nil && prev.OpenAtLogin != settings.OpenAtLogin {
+		if err := c.deps.OnOpenAtLoginChanged(settings.OpenAtLogin); err != nil {
+			if c.deps.Hotkeys != nil && !reflect.DeepEqual(prev.Hotkeys, settings.Hotkeys) {
+				_ = c.deps.Hotkeys.UpdateConfig(ctx, prev.Hotkeys)
+			}
+			_ = c.deps.Store.SaveSettings(ctx, prev)
+			return err
+		}
+	}
+
+	c.mu.Lock()
+	c.snapshot.Settings = cloneSettings(settings)
+	c.publishLocked()
+	c.mu.Unlock()
+	return nil
+}
+
+// SetLanguage updates and persists the UI language.
+func (c *Controller) SetLanguage(ctx context.Context, language domain.Language) error {
+	c.mu.Lock()
+	next := cloneSettings(c.snapshot.Settings)
+	c.mu.Unlock()
+	next.Language = language
+	return c.UpdateSettings(ctx, next)
+}
+
+// SetTheme updates and persists the UI theme.
+func (c *Controller) SetTheme(ctx context.Context, theme domain.Theme) error {
+	c.mu.Lock()
+	next := cloneSettings(c.snapshot.Settings)
+	c.mu.Unlock()
+	next.Theme = theme
+	return c.UpdateSettings(ctx, next)
+}
+
+// ListAudioDevices returns available audio input devices.
+func (c *Controller) ListAudioDevices(ctx context.Context) ([]domain.AudioDevice, error) {
+	if c.deps.Audio == nil {
+		return nil, fmt.Errorf("%w: audio recorder unavailable", domain.ErrInvalidConfig)
+	}
+	return c.deps.Audio.ListDevices(ctx)
+}
+
+// HasCredential reports whether a credential exists in SecretStore.
+func (c *Controller) HasCredential(ctx context.Context, key string) (bool, error) {
+	if c.deps.Secrets == nil {
+		return false, fmt.Errorf("%w: secret store unavailable", domain.ErrInvalidConfig)
+	}
+	_, err := c.deps.Secrets.Get(ctx, key)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, domain.ErrNotFound) {
+		return false, nil
+	}
+	return false, err
+}
+
+// SetCredential stores a credential in SecretStore.
+func (c *Controller) SetCredential(ctx context.Context, key string, value []byte) error {
+	if c.deps.Secrets == nil {
+		return fmt.Errorf("%w: secret store unavailable", domain.ErrInvalidConfig)
+	}
+	return c.deps.Secrets.Set(ctx, key, value)
+}
+
+// DeleteCredential removes a credential from SecretStore.
+func (c *Controller) DeleteCredential(ctx context.Context, key string) error {
+	if c.deps.Secrets == nil {
+		return fmt.Errorf("%w: secret store unavailable", domain.ErrInvalidConfig)
+	}
+	return c.deps.Secrets.Delete(ctx, key)
+}
+
+// TestSTTConnection tests connectivity for the selected STT provider config.
+func (c *Controller) TestSTTConnection(ctx context.Context, config domain.STTConfig) error {
+	if c.deps.STT == nil {
+		return fmt.Errorf("%w: stt registry unavailable", domain.ErrInvalidConfig)
+	}
+	engine, err := c.deps.STT.Engine(config.Provider)
+	if err != nil {
+		return err
+	}
+	return engine.TestConnection(ctx, config)
+}
+
+// TestLLMConnection tests connectivity for the given LLM config.
+func (c *Controller) TestLLMConnection(ctx context.Context, config domain.LLMConfig) error {
+	if c.deps.LLM == nil {
+		return fmt.Errorf("%w: llm client unavailable", domain.ErrInvalidConfig)
+	}
+	return c.deps.LLM.TestConnection(ctx, config)
+}
+
+// ListLLMModels lists available models for the given LLM config.
+func (c *Controller) ListLLMModels(ctx context.Context, config domain.LLMConfig) ([]string, error) {
+	if c.deps.LLM == nil {
+		return nil, fmt.Errorf("%w: llm client unavailable", domain.ErrInvalidConfig)
+	}
+	return c.deps.LLM.ListModels(ctx, config)
+}
+
+// CheckPermissions queries current OS permissions and publishes updates.
+func (c *Controller) CheckPermissions(ctx context.Context) (domain.PermissionStatus, error) {
+	if c.deps.Native == nil {
+		return domain.PermissionStatus{}, fmt.Errorf("%w: native bridge unavailable", domain.ErrInvalidConfig)
+	}
+	status, err := c.deps.Native.Permissions(ctx)
+	if err != nil {
+		return domain.PermissionStatus{}, err
+	}
+	c.mu.Lock()
+	if c.snapshot.Permissions != status {
+		c.snapshot.Permissions = status
+		c.publishLocked()
+	}
+	c.mu.Unlock()
+	return status, nil
+}
+
+// RequestPermission requests an OS permission and updates the published snapshot.
+func (c *Controller) RequestPermission(ctx context.Context, permission domain.Permission) (domain.PermissionState, error) {
+	if c.deps.Native == nil {
+		return domain.PermissionUnknown, fmt.Errorf("%w: native bridge unavailable", domain.ErrInvalidConfig)
+	}
+	state, err := c.deps.Native.RequestPermission(ctx, permission)
+	if status, pErr := c.deps.Native.Permissions(ctx); pErr == nil {
+		c.mu.Lock()
+		c.snapshot.Permissions = status
+		c.publishLocked()
+		c.mu.Unlock()
+	} else {
+		c.mu.Lock()
+		setPermissionField(&c.snapshot.Permissions, permission, state)
+		c.publishLocked()
+		c.mu.Unlock()
+	}
+	return state, err
+}
+
+// OpenPermissionSettings opens System Settings for the requested permission.
+func (c *Controller) OpenPermissionSettings(ctx context.Context, permission domain.Permission) error {
+	if c.deps.Native == nil {
+		return fmt.Errorf("%w: native bridge unavailable", domain.ErrInvalidConfig)
+	}
+	return c.deps.Native.OpenPermissionSettings(ctx, permission)
+}
+
+func setPermissionField(status *domain.PermissionStatus, perm domain.Permission, state domain.PermissionState) {
+	switch perm {
+	case domain.PermissionMicrophone:
+		status.Microphone = state
+	case domain.PermissionAccessibility:
+		status.Accessibility = state
+	case domain.PermissionInputMonitoring:
+		status.InputMonitoring = state
+	case domain.PermissionSpeechRecognition:
+		status.SpeechRecognition = state
+	}
+}
+
+// --- HistoryStore delegation ---
+
+func (c *Controller) CreateHistory(ctx context.Context, entry domain.HistoryEntry) (domain.HistoryEntry, error) {
+	if c.deps.Store == nil {
+		return domain.HistoryEntry{}, domain.ErrInvalidConfig
+	}
+	out, err := c.deps.Store.CreateHistory(ctx, entry)
+	if err == nil {
+		c.bumpLibraryRevision()
+	}
+	return out, err
+}
+
+func (c *Controller) GetHistory(ctx context.Context, id int64) (domain.HistoryEntry, error) {
+	if c.deps.Store == nil {
+		return domain.HistoryEntry{}, domain.ErrInvalidConfig
+	}
+	return c.deps.Store.GetHistory(ctx, id)
+}
+
+func (c *Controller) UpdateHistory(ctx context.Context, entry domain.HistoryEntry) (domain.HistoryEntry, error) {
+	if c.deps.Store == nil {
+		return domain.HistoryEntry{}, domain.ErrInvalidConfig
+	}
+	out, err := c.deps.Store.UpdateHistory(ctx, entry)
+	if err == nil {
+		c.bumpLibraryRevision()
+	}
+	return out, err
+}
+
+func (c *Controller) DeleteHistory(ctx context.Context, id int64) error {
+	if c.deps.Store == nil {
+		return domain.ErrInvalidConfig
+	}
+	err := c.deps.Store.DeleteHistory(ctx, id)
+	if err == nil {
+		c.bumpLibraryRevision()
+	}
+	return err
+}
+
+func (c *Controller) ClearHistory(ctx context.Context) error {
+	if c.deps.Store == nil {
+		return domain.ErrInvalidConfig
+	}
+	err := c.deps.Store.ClearHistory(ctx)
+	if err == nil {
+		c.bumpLibraryRevision()
+	}
+	return err
+}
+
+func (c *Controller) SearchHistory(ctx context.Context, query domain.HistoryQuery) (domain.HistoryPage, error) {
+	if c.deps.Store == nil {
+		return domain.HistoryPage{}, domain.ErrInvalidConfig
+	}
+	return c.deps.Store.SearchHistory(ctx, query)
+}
+
+func (c *Controller) HistoryStats(ctx context.Context, query domain.HistoryQuery) (domain.HistoryStats, error) {
+	if c.deps.Store == nil {
+		return domain.HistoryStats{}, domain.ErrInvalidConfig
+	}
+	return c.deps.Store.HistoryStats(ctx, query)
+}
+
+// --- DictionaryStore delegation ---
+
+func (c *Controller) ListDictionary(ctx context.Context) ([]domain.DictionaryEntry, error) {
+	if c.deps.Store == nil {
+		return nil, domain.ErrInvalidConfig
+	}
+	return c.deps.Store.ListDictionary(ctx)
+}
+
+func (c *Controller) GetDictionaryEntry(ctx context.Context, id int64) (domain.DictionaryEntry, error) {
+	if c.deps.Store == nil {
+		return domain.DictionaryEntry{}, domain.ErrInvalidConfig
+	}
+	return c.deps.Store.GetDictionaryEntry(ctx, id)
+}
+
+func (c *Controller) CreateDictionaryEntry(ctx context.Context, entry domain.DictionaryEntry) (domain.DictionaryEntry, error) {
+	if c.deps.Store == nil {
+		return domain.DictionaryEntry{}, domain.ErrInvalidConfig
+	}
+	out, err := c.deps.Store.CreateDictionaryEntry(ctx, entry)
+	if err == nil {
+		c.bumpLibraryRevision()
+	}
+	return out, err
+}
+
+func (c *Controller) UpdateDictionaryEntry(ctx context.Context, entry domain.DictionaryEntry) (domain.DictionaryEntry, error) {
+	if c.deps.Store == nil {
+		return domain.DictionaryEntry{}, domain.ErrInvalidConfig
+	}
+	out, err := c.deps.Store.UpdateDictionaryEntry(ctx, entry)
+	if err == nil {
+		c.bumpLibraryRevision()
+	}
+	return out, err
+}
+
+func (c *Controller) DeleteDictionaryEntry(ctx context.Context, id int64) error {
+	if c.deps.Store == nil {
+		return domain.ErrInvalidConfig
+	}
+	err := c.deps.Store.DeleteDictionaryEntry(ctx, id)
+	if err == nil {
+		c.bumpLibraryRevision()
+	}
+	return err
+}
+
+func (c *Controller) ListCorrections(ctx context.Context) ([]domain.CorrectionRule, error) {
+	if c.deps.Store == nil {
+		return nil, domain.ErrInvalidConfig
+	}
+	return c.deps.Store.ListCorrections(ctx)
+}
+
+func (c *Controller) GetCorrection(ctx context.Context, id int64) (domain.CorrectionRule, error) {
+	if c.deps.Store == nil {
+		return domain.CorrectionRule{}, domain.ErrInvalidConfig
+	}
+	return c.deps.Store.GetCorrection(ctx, id)
+}
+
+func (c *Controller) CreateCorrection(ctx context.Context, rule domain.CorrectionRule) (domain.CorrectionRule, error) {
+	if c.deps.Store == nil {
+		return domain.CorrectionRule{}, domain.ErrInvalidConfig
+	}
+	out, err := c.deps.Store.CreateCorrection(ctx, rule)
+	if err == nil {
+		c.bumpLibraryRevision()
+	}
+	return out, err
+}
+
+func (c *Controller) UpdateCorrection(ctx context.Context, rule domain.CorrectionRule) (domain.CorrectionRule, error) {
+	if c.deps.Store == nil {
+		return domain.CorrectionRule{}, domain.ErrInvalidConfig
+	}
+	out, err := c.deps.Store.UpdateCorrection(ctx, rule)
+	if err == nil {
+		c.bumpLibraryRevision()
+	}
+	return out, err
+}
+
+func (c *Controller) DeleteCorrection(ctx context.Context, id int64) error {
+	if c.deps.Store == nil {
+		return domain.ErrInvalidConfig
+	}
+	err := c.deps.Store.DeleteCorrection(ctx, id)
+	if err == nil {
+		c.bumpLibraryRevision()
+	}
+	return err
+}
+
+func (c *Controller) ImportDictionary(ctx context.Context, format domain.DictionaryFormat, src io.Reader, preview bool) (domain.DictionaryImportReport, error) {
+	if c.deps.Store == nil {
+		return domain.DictionaryImportReport{}, domain.ErrInvalidConfig
+	}
+	report, err := c.deps.Store.ImportDictionary(ctx, format, src, preview)
+	if err == nil && !preview && report.Accepted > 0 {
+		c.bumpLibraryRevision()
+	}
+	return report, err
+}
+
+func (c *Controller) ExportDictionary(ctx context.Context, format domain.DictionaryFormat, dst io.Writer) error {
+	if c.deps.Store == nil {
+		return domain.ErrInvalidConfig
+	}
+	return c.deps.Store.ExportDictionary(ctx, format, dst)
+}
+
+// --- SceneStore & AppStyleStore delegation ---
+
+func (c *Controller) ListScenes(ctx context.Context) ([]domain.Scene, error) {
+	if c.deps.Store == nil {
+		return nil, domain.ErrInvalidConfig
+	}
+	return c.deps.Store.ListScenes(ctx)
+}
+
+func (c *Controller) GetScene(ctx context.Context, id string) (domain.Scene, error) {
+	if c.deps.Store == nil {
+		return domain.Scene{}, domain.ErrInvalidConfig
+	}
+	return c.deps.Store.GetScene(ctx, id)
+}
+
+func (c *Controller) SaveScene(ctx context.Context, scene domain.Scene) (domain.Scene, error) {
+	if c.deps.Store == nil {
+		return domain.Scene{}, domain.ErrInvalidConfig
+	}
+	out, err := c.deps.Store.SaveScene(ctx, scene)
+	if err == nil {
+		c.bumpLibraryRevision()
+	}
+	return out, err
+}
+
+func (c *Controller) DeleteScene(ctx context.Context, id string) error {
+	if c.deps.Store == nil {
+		return domain.ErrInvalidConfig
+	}
+	err := c.deps.Store.DeleteScene(ctx, id)
+	if err == nil {
+		c.bumpLibraryRevision()
+	}
+	return err
+}
+
+func (c *Controller) ListAppStyleRules(ctx context.Context) ([]domain.AppStyleRule, error) {
+	if c.deps.Store == nil {
+		return nil, domain.ErrInvalidConfig
+	}
+	return c.deps.Store.ListAppStyleRules(ctx)
+}
+
+func (c *Controller) GetAppStyleRule(ctx context.Context, id int64) (domain.AppStyleRule, error) {
+	if c.deps.Store == nil {
+		return domain.AppStyleRule{}, domain.ErrInvalidConfig
+	}
+	return c.deps.Store.GetAppStyleRule(ctx, id)
+}
+
+func (c *Controller) SaveAppStyleRule(ctx context.Context, rule domain.AppStyleRule) (domain.AppStyleRule, error) {
+	if c.deps.Store == nil {
+		return domain.AppStyleRule{}, domain.ErrInvalidConfig
+	}
+	out, err := c.deps.Store.SaveAppStyleRule(ctx, rule)
+	if err == nil {
+		c.bumpLibraryRevision()
+	}
+	return out, err
+}
+
+func (c *Controller) DeleteAppStyleRule(ctx context.Context, id int64) error {
+	if c.deps.Store == nil {
+		return domain.ErrInvalidConfig
+	}
+	err := c.deps.Store.DeleteAppStyleRule(ctx, id)
+	if err == nil {
+		c.bumpLibraryRevision()
+	}
+	return err
+}
+
+// --- Snapshot deep-copy helpers ---
+
+func cloneSnapshot(s domain.AppSnapshot) domain.AppSnapshot {
+	s.Settings = cloneSettings(s.Settings)
+	s.Capsule = cloneCapsuleState(s.Capsule)
+	s.Ask = cloneAskSession(s.Ask)
+	return s
+}
+
+func cloneSettings(s domain.Settings) domain.Settings {
+	if s.Hotkeys.Bindings != nil {
+		bindings := make([]domain.HotkeyBinding, len(s.Hotkeys.Bindings))
+		for i, b := range s.Hotkeys.Bindings {
+			if b.Modifiers != nil {
+				mods := make([]domain.HotkeyModifier, len(b.Modifiers))
+				copy(mods, b.Modifiers)
+				b.Modifiers = mods
+			}
+			bindings[i] = b
+		}
+		s.Hotkeys.Bindings = bindings
+	}
+	if s.TranslationTargets != nil {
+		targets := make([]string, len(s.TranslationTargets))
+		copy(targets, s.TranslationTargets)
+		s.TranslationTargets = targets
+	}
+	return s
+}
+
+func cloneCapsuleState(cs domain.CapsuleState) domain.CapsuleState {
+	if cs.Levels != nil {
+		levels := make([]float32, len(cs.Levels))
+		copy(levels, cs.Levels)
+		cs.Levels = levels
+	}
+	cs.Message = cloneMessage(cs.Message)
+	return cs
+}
+
+func cloneAskSession(ask *domain.AskSession) *domain.AskSession {
+	if ask == nil {
+		return nil
+	}
+	cp := *ask
+	if ask.Messages != nil {
+		cp.Messages = make([]domain.AskMessage, len(ask.Messages))
+		copy(cp.Messages, ask.Messages)
+	}
+	if ask.Actions != nil {
+		cp.Actions = make([]domain.AskAction, len(ask.Actions))
+		copy(cp.Actions, ask.Actions)
+	}
+	cp.Status = cloneMessage(ask.Status)
+	return &cp
+}
+
+func cloneMessage(m domain.Message) domain.Message {
+	if m.Args != nil {
+		args := make([]any, len(m.Args))
+		copy(args, m.Args)
+		m.Args = args
+	}
+	return m
+}
+
+func newID(prefix string) string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("%s-%d", prefix, time.Now().UTC().UnixNano())
+	}
+	return prefix + "-" + hex.EncodeToString(b[:])
+}
