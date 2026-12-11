@@ -16,6 +16,10 @@ func (*AppleSpeech) TestConnection(ctx context.Context, _ domain.STTConfig) erro
 	return unavailableSpeech(ctx)
 }
 
+func (*AppleSpeech) StartStream(ctx context.Context, _ domain.TranscribeOptions, _ func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+	return nil, unavailableSpeech(ctx)
+}
+
 func unavailableSpeech(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err

@@ -142,6 +142,42 @@ type fakeTap struct {
 func (t *fakeTap) check() error { return t.err }
 func (t *fakeTap) stop()        { t.stops++ }
 
+func TestManagerArmsAndDisarmsPolishSkip(t *testing.T) {
+	tap := &fakeTap{}
+	manager := &manager{open: func(_ context.Context, handle func(keyEvent) bool, _ func()) (eventTap, error) {
+		tap.handle = handle
+		return tap, nil
+	}}
+	if err := manager.Start(t.Context(), testConfig(fnPTT)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = manager.Stop(context.Background()) })
+	now := time.Now()
+	down := keyEvent{action: keyDown, key: space, at: now}
+	up := keyEvent{action: keyUp, key: space}
+	manager.SetPolishSkipEnabled(true)
+	manager.SetPolishSkipEnabled(false)
+	if tap.handle(down) || tap.handle(up) {
+		t.Fatal("disabled skip intercepted Space")
+	}
+	manager.SetPolishSkipEnabled(true)
+	if !tap.handle(down) {
+		t.Fatal("armed skip did not intercept Space")
+	}
+	manager.SetPolishSkipEnabled(false)
+	if !tap.handle(up) || tap.handle(down) {
+		t.Fatal("disarming should swallow the in-flight keyUp, but not the next press")
+	}
+	select {
+	case event := <-manager.Events():
+		if event != (domain.HotkeyEvent{Type: domain.HotkeySkipPolish, At: now}) {
+			t.Fatalf("unexpected event: %+v", event)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing skip event")
+	}
+}
+
 func TestManagerRollsBackInvalidOrUnavailableUpdate(t *testing.T) {
 	tap := &fakeTap{}
 	m := &manager{open: func(_ context.Context, handle func(keyEvent) bool, _ func()) (eventTap, error) {

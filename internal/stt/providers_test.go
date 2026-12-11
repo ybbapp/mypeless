@@ -144,8 +144,8 @@ func TestDeepgramTranscriptionAndProbe(t *testing.T) {
 			assertField(t, "language", query.Get("language"), "en-US")
 			assertField(t, "detect language", query.Get("detect_language"), "")
 		case "nova-2":
-			assertField(t, "language", query.Get("language"), "")
-			assertField(t, "detect language", query.Get("detect_language"), "true")
+			assertField(t, "language", query.Get("language"), "multi")
+			assertField(t, "detect language", query.Get("detect_language"), "")
 		default:
 			t.Errorf("unexpected Deepgram model %q", model)
 		}

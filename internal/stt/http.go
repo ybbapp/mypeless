@@ -176,6 +176,29 @@ func configValue(value, fallback string) string {
 	return fallback
 }
 
+func automaticLanguage(language string) bool {
+	switch strings.ToLower(strings.TrimSpace(language)) {
+	case "", "auto", "multi":
+		return true
+	default:
+		return false
+	}
+}
+
+func cloudLanguage(config domain.STTConfig) string {
+	if len(config.Languages) > 1 {
+		return ""
+	}
+	language := strings.TrimSpace(config.Language)
+	if language == "" && len(config.Languages) == 1 {
+		language = strings.TrimSpace(config.Languages[0])
+	}
+	if automaticLanguage(language) {
+		return ""
+	}
+	return language
+}
+
 func primaryLanguage(language string) string {
 	primary, _, _ := strings.Cut(strings.TrimSpace(language), "-")
 	return strings.ToLower(primary)

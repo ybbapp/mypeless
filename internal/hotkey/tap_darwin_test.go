@@ -1,6 +1,10 @@
 package hotkey
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/ybbapp/mypeless/internal/domain"
+)
 
 func TestEventTapBindingsLoadWithoutRegistering(t *testing.T) {
 	api, err := loadTap()
@@ -9,5 +13,72 @@ func TestEventTapBindingsLoadWithoutRegistering(t *testing.T) {
 	}
 	if api.defaultMode == 0 || tapHandler() == 0 {
 		t.Fatal("missing run loop mode or callback")
+	}
+}
+
+func TestEventTapSwallowsOnlyArmedPlainSpace(t *testing.T) {
+	var flags uint64
+	var code uint16 = space
+	var repeat bool
+	state := newMatcher(nil)
+	var seen []domain.HotkeyEvent
+	tap := &macTap{
+		api: &tapAPI{
+			flags: func(uintptr) uint64 { return flags },
+			field: func(_ uintptr, field uint32) int64 {
+				switch field {
+				case cgKeyCode:
+					return int64(code)
+				case cgAutoRepeat:
+					if repeat {
+						return 1
+					}
+				}
+				return 0
+			},
+		},
+		handle: func(input keyEvent) bool {
+			event, swallowed := state.match(input)
+			if event.Type != "" {
+				seen = append(seen, event)
+			}
+			return swallowed
+		},
+	}
+	id := tapIDs.Add(1)
+	taps.Store(id, tap)
+	defer taps.Delete(id)
+	const event = 1
+	step := func(kind uint32, wanted uintptr) {
+		t.Helper()
+		if got := onCGEvent(0, kind, event, id); got != wanted {
+			t.Fatalf("event type %d flags %#x repeat %t returned %d, want %d", kind, flags, repeat, got, wanted)
+		}
+	}
+	step(cgKeyDown, event)
+	step(cgKeyUp, event)
+	state.polishSkipEnabled = true
+	flags = cgMaskCommand
+	step(cgKeyDown, event)
+	step(cgKeyUp, event)
+	flags = 0
+	step(cgKeyDown, 0)
+	repeat = true
+	step(cgKeyDown, 0)
+	flags = cgMaskShift
+	step(cgKeyUp, 0)
+	flags, repeat = 0, false
+	step(cgKeyDown, event)
+	step(cgKeyUp, event)
+	if len(seen) != 1 || seen[0].Type != domain.HotkeySkipPolish || seen[0].At.IsZero() {
+		t.Fatalf("events = %+v, want one timestamped skip", seen)
+	}
+	state.active = &binding{mode: domain.HotkeyPTT}
+	state.polishSkipEnabled = true
+	code = escape
+	step(cgKeyDown, 0)
+	step(cgKeyUp, 0)
+	if len(seen) != 2 || seen[1].Type != domain.HotkeyCancel {
+		t.Fatalf("Escape did not cancel: %+v", seen)
 	}
 }

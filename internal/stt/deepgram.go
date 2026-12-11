@@ -52,8 +52,11 @@ func (e *Deepgram) Transcribe(ctx context.Context, audio domain.AudioBuffer, opt
 	query.Set("punctuate", "true")
 	query.Del("language")
 	query.Del("detect_language")
-	if language := strings.TrimSpace(opts.Config.Language); language != "" {
+	language := cloudLanguage(opts.Config)
+	if language != "" {
 		query.Set("language", language)
+	} else if normalized := strings.ToLower(model); normalized == "nova-2" || normalized == "nova-3" {
+		query.Set("language", "multi")
 	} else {
 		query.Set("detect_language", "true")
 	}
@@ -81,7 +84,7 @@ func (e *Deepgram) Transcribe(ctx context.Context, audio domain.AudioBuffer, opt
 		return domain.Transcription{}, domain.ErrNoSpeech
 	}
 	channel := result.Results.Channels[0]
-	return transcription(channel.Alternatives[0].Transcript, configValue(channel.DetectedLanguage, opts.Config.Language))
+	return transcription(channel.Alternatives[0].Transcript, configValue(channel.DetectedLanguage, language))
 }
 
 func (e *Deepgram) TestConnection(ctx context.Context, config domain.STTConfig) error {

@@ -74,7 +74,7 @@ func (e *AssemblyAI) Transcribe(ctx context.Context, audio domain.AudioBuffer, o
 	if err != nil {
 		return domain.Transcription{}, err
 	}
-	language := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(opts.Config.Language), "-", "_"))
+	language := cloudLanguage(opts.Config)
 	job := struct {
 		AudioURL          string   `json:"audio_url"`
 		SpeechModels      []string `json:"speech_models"`
@@ -83,7 +83,7 @@ func (e *AssemblyAI) Transcribe(ctx context.Context, audio domain.AudioBuffer, o
 	}{
 		AudioURL:          uploadURL,
 		SpeechModels:      []string{configValue(opts.Config.Model, "universal-2")},
-		LanguageCode:      language,
+		LanguageCode:      strings.ToLower(strings.ReplaceAll(language, "-", "_")),
 		LanguageDetection: language == "",
 	}
 	var result assemblyTranscript
@@ -116,7 +116,7 @@ func (e *AssemblyAI) Transcribe(ctx context.Context, audio domain.AudioBuffer, o
 	if primary, region, found := strings.Cut(detected, "-"); found && len(region) == 2 {
 		detected = primary + "-" + strings.ToUpper(region)
 	}
-	return transcription(result.Text, configValue(detected, opts.Config.Language))
+	return transcription(result.Text, configValue(detected, language))
 }
 
 func (e *AssemblyAI) upload(ctx context.Context, base *url.URL, headers http.Header, wav []byte) (string, error) {

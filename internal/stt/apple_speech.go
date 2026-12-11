@@ -21,6 +21,8 @@ var (
 // AppleSpeech uses the system speech recognizer on macOS.
 type AppleSpeech struct{}
 
+var _ domain.StreamingSTTEngine = (*AppleSpeech)(nil)
+
 // NewAppleSpeech creates an Apple Speech engine without asking for permission.
 func NewAppleSpeech() *AppleSpeech { return &AppleSpeech{} }
 
@@ -53,4 +55,18 @@ var appleDefaultLocales = map[string]string{
 func appleLocale(language string) string {
 	language = strings.TrimSpace(language)
 	return configValue(appleDefaultLocales[strings.ToLower(language)], language)
+}
+
+// SFSpeechRecognizer's macOS 27 SDK headers document one locale per recognizer.
+// contextualStrings biases vocabulary, not languages. SpeechAnalyzer is a Swift
+// actor, not an Objective-C extension to SFSpeechRecognitionRequest.
+func appleRecognitionLocale(config domain.STTConfig) string {
+	language := config.Language
+	if automaticLanguage(language) && len(config.Languages) > 0 {
+		language = config.Languages[0]
+	}
+	if automaticLanguage(language) {
+		return ""
+	}
+	return appleLocale(language)
 }

@@ -18,9 +18,10 @@ type eventTap interface {
 type openTap func(context.Context, func(keyEvent) bool, func()) (eventTap, error)
 
 type manager struct {
-	mu      sync.Mutex
-	open    openTap
-	session *session
+	mu                sync.Mutex
+	open              openTap
+	session           *session
+	polishSkipEnabled bool
 }
 
 type session struct {
@@ -56,6 +57,7 @@ func (m *manager) Start(ctx context.Context, config domain.HotkeyConfig) error {
 		state: newMatcher(bindings), notify: make(chan struct{}, 1),
 		stop: make(chan struct{}), done: make(chan struct{}), events: make(chan domain.HotkeyEvent),
 	}
+	s.state.polishSkipEnabled = m.polishSkipEnabled
 	s.tap, err = m.open(ctx, s.handle, s.reset)
 	if err != nil {
 		return err
@@ -65,6 +67,7 @@ func (m *manager) Start(ctx context.Context, config domain.HotkeyConfig) error {
 		return err
 	}
 	m.session = s
+	m.polishSkipEnabled = false
 	go s.deliver()
 	return nil
 }
@@ -135,7 +138,9 @@ func (s *session) reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.enqueue(s.state.cancel(time.Now()))
-	s.state = newMatcher(s.state.bindings)
+	state := newMatcher(s.state.bindings)
+	state.polishSkipEnabled = s.state.polishSkipEnabled
+	s.state = state
 }
 
 func (s *session) enqueue(event domain.HotkeyEvent) {
@@ -181,5 +186,15 @@ func (s *session) deliver() {
 	}
 }
 
-// SetPolishSkipEnabled leaves space handling disabled until native support is added.
-func (m *manager) SetPolishSkipEnabled(enabled bool) {}
+// SetPolishSkipEnabled arms or disarms the one-shot plain Space shortcut.
+func (m *manager) SetPolishSkipEnabled(enabled bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s := m.session; s != nil {
+		s.mu.Lock()
+		s.state.polishSkipEnabled = enabled
+		s.mu.Unlock()
+	} else {
+		m.polishSkipEnabled = enabled
+	}
+}

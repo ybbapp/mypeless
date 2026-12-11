@@ -58,7 +58,8 @@ func (e *Aliyun) recognize(ctx context.Context, wav []byte, opts domain.Transcri
 		Content: []dashScopeContent{{Audio: "data:audio/wav;base64," + base64.StdEncoding.EncodeToString(wav)}},
 	})
 	asrOptions := map[string]any{"enable_itn": true}
-	if lang := primaryLanguage(opts.Config.Language); lang != "" {
+	language := cloudLanguage(opts.Config)
+	if lang := primaryLanguage(language); lang != "" {
 		asrOptions["language"] = lang
 	}
 	request := map[string]any{
@@ -94,7 +95,6 @@ func (e *Aliyun) recognize(ctx context.Context, wav []byte, opts domain.Transcri
 	for _, part := range message.Content {
 		text.WriteString(part.Text)
 	}
-	language := opts.Config.Language
 	for _, annotation := range message.Annotations {
 		language = configValue(annotation.Language, language)
 	}

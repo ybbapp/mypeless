@@ -40,6 +40,7 @@ const (
 const (
 	modifierOnly = ^uint16(0)
 	escape       = 53
+	space        = 49
 	functionKey  = 63
 )
 
@@ -84,7 +85,7 @@ var keyCodes = map[string]uint16{
 	"BracketLeft": 33, "KeyI": 34, "KeyP": 35, "Enter": 36, "KeyL": 37,
 	"KeyJ": 38, "Quote": 39, "KeyK": 40, "Semicolon": 41, "Backslash": 42,
 	"Comma": 43, "Slash": 44, "KeyN": 45, "KeyM": 46, "Period": 47,
-	"Tab": 48, "Space": 49, "Backquote": 50, "Backspace": 51,
+	"Tab": 48, "Space": space, "Backquote": 50, "Backspace": 51,
 	"F17": 64, "NumpadDecimal": 65, "NumpadMultiply": 67, "NumpadAdd": 69,
 	"NumLock": 71, "NumpadDivide": 75, "NumpadEnter": 76, "NumpadSubtract": 78,
 	"F18": 79, "F19": 80, "NumpadEqual": 81, "Numpad0": 82, "Numpad1": 83,
@@ -229,12 +230,13 @@ type keyEvent struct {
 }
 
 type matcher struct {
-	bindings  []binding
-	active    *binding
-	mods      modifiers
-	sides     sides
-	swallowed map[uint16]bool
-	swallowFn bool
+	bindings          []binding
+	active            *binding
+	mods              modifiers
+	sides             sides
+	swallowed         map[uint16]bool
+	swallowFn         bool
+	polishSkipEnabled bool
 }
 
 func newMatcher(bindings []binding) matcher {
@@ -269,6 +271,11 @@ func (m *matcher) match(input keyEvent) (event domain.HotkeyEvent, swallow bool)
 		if input.key == escape && m.active != nil {
 			m.swallowed[input.key] = true
 			return m.cancel(input.at), true
+		}
+		if input.key == space && input.mods == 0 && m.polishSkipEnabled {
+			m.polishSkipEnabled = false
+			m.swallowed[space] = true
+			return domain.HotkeyEvent{Type: domain.HotkeySkipPolish, At: input.at}, true
 		}
 	case flagsChanged:
 		if m.swallowFn && input.key == functionKey {

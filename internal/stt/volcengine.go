@@ -115,8 +115,9 @@ func (e *Volcengine) recognize(ctx context.Context, wav []byte, opts domain.Tran
 	headers.Set("X-Api-Sequence", "-1")
 
 	audio := map[string]any{"data": wav, "format": "wav", "rate": wavRate, "bits": 16, "channel": 1}
-	if language := volcLanguage(opts.Config.Language); language != "" {
-		audio["language"] = language
+	language := cloudLanguage(opts.Config)
+	if locale := volcLanguage(language); locale != "" {
+		audio["language"] = locale
 	}
 	params := map[string]any{"model_name": configValue(opts.Config.Model, "bigmodel")}
 	payload, err := json.Marshal(map[string]any{
@@ -152,7 +153,7 @@ func (e *Volcengine) recognize(ctx context.Context, wav []byte, opts domain.Tran
 	if response.Result == nil {
 		return domain.Transcription{}, fmt.Errorf("Volcengine: missing recognition result")
 	}
-	return transcription(response.Result.Text, configValue(response.Result.Language, opts.Config.Language))
+	return transcription(response.Result.Text, configValue(response.Result.Language, language))
 }
 
 func (e *Volcengine) Transcribe(ctx context.Context, audio domain.AudioBuffer, opts domain.TranscribeOptions) (domain.Transcription, error) {

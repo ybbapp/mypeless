@@ -2,11 +2,14 @@ package stt
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -17,6 +20,7 @@ import (
 const (
 	nsUTF8Encoding   = 4
 	speechAuthorized = 3
+	speechFinishWait = 15 * time.Second
 )
 
 type speechClasses struct {
@@ -75,7 +79,7 @@ func appleResponds(object objc.ID, selector string) bool {
 // Callers own the returned recognizer and release it within their pool.
 func (classes speechClasses) recognizerFor(config domain.STTConfig) (objc.ID, error) {
 	recognizer := objc.ID(classes.recognizer).Send(appleSelector("alloc"))
-	if language := appleLocale(config.Language); language != "" {
+	if language := appleRecognitionLocale(config); language != "" {
 		locale := objc.ID(objc.GetClass("NSLocale")).Send(appleSelector("localeWithLocaleIdentifier:"), appleString(language))
 		recognizer = recognizer.Send(appleSelector("initWithLocale:"), locale)
 	} else {
@@ -151,6 +155,312 @@ func (*AppleSpeech) Transcribe(ctx context.Context, audio domain.AudioBuffer, op
 	}
 }
 
+func (*AppleSpeech) StartStream(ctx context.Context, opts domain.TranscribeOptions, onPartial func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	classes, err := loadSpeech()
+	if err != nil {
+		return nil, err
+	}
+	if objc.Send[int](objc.ID(classes.recognizer), appleSelector("authorizationStatus")) != speechAuthorized {
+		return nil, domain.ErrPermissionRequired
+	}
+	if _, err := loadSpeechAudio(); err != nil {
+		return nil, err
+	}
+	defer speechPool()()
+	recognizer, err := classes.recognizerFor(opts.Config)
+	if err != nil {
+		return nil, err
+	}
+	defer recognizer.Send(appleSelector("release"))
+	queue := objc.ID(objc.GetClass("NSOperationQueue")).Send(appleSelector("new"))
+	defer queue.Send(appleSelector("release"))
+	queue.Send(appleSelector("setMaxConcurrentOperationCount:"), 1)
+	recognizer.Send(appleSelector("setQueue:"), queue)
+	request := objc.ID(objc.GetClass("SFSpeechAudioBufferRecognitionRequest")).Send(appleSelector("new"))
+	if request == 0 {
+		return nil, fmt.Errorf("Apple Speech: could not create streaming request")
+	}
+	defer request.Send(appleSelector("release"))
+	if err := configureSpeechRequest(request, opts, true); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	stream := &appleSpeechStream{done: make(chan struct{})}
+	if onPartial != nil {
+		stream.partials = make(chan domain.PartialTranscript, 1)
+	}
+	language := speechLanguage(recognizer)
+	handler := objc.NewBlock(func(_ objc.Block, result, failure objc.ID) {
+		stream.receive(result, failure, language)
+	})
+	stream.task, err = startSpeechTask(recognizer, request, handler)
+	if err != nil {
+		return nil, err
+	}
+	stream.nativeMu.Lock()
+	stream.stopContext = context.AfterFunc(ctx, func() { stream.abort(ctx.Err()) })
+	stream.nativeMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		stream.abort(err)
+		return nil, err
+	}
+	if onPartial != nil {
+		go stream.deliverPartials(onPartial)
+	}
+	return stream, nil
+}
+
+type appleSpeechStream struct {
+	nativeMu    sync.Mutex
+	task        speechTask
+	ending      bool
+	stopContext func() bool
+
+	resultMu sync.Mutex
+	last     domain.Transcription
+	outcome  speechResult
+	done     chan struct{}
+	partials chan domain.PartialTranscript
+}
+
+func (stream *appleSpeechStream) PushAudio(chunk domain.AudioChunk) error {
+	stream.nativeMu.Lock()
+	defer stream.nativeMu.Unlock()
+	if stream.ending || stream.task.request == 0 {
+		return fmt.Errorf("Apple Speech: stream no longer accepts audio")
+	}
+	select {
+	case <-stream.done:
+		return fmt.Errorf("Apple Speech: stream no longer accepts audio")
+	default:
+	}
+	defer speechPool()()
+	buffer, err := speechPCMBuffer(chunk)
+	if err != nil || buffer == 0 {
+		return err
+	}
+	defer buffer.Send(appleSelector("release"))
+	stream.task.request.Send(appleSelector("appendAudioPCMBuffer:"), buffer)
+	return nil
+}
+
+func (stream *appleSpeechStream) Finish(ctx context.Context) (domain.Transcription, error) {
+	ctx, cancel := context.WithTimeout(ctx, speechFinishWait)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		stream.abort(err)
+		return domain.Transcription{}, err
+	}
+	stream.endAudio()
+	select {
+	case <-ctx.Done():
+		stream.abort(ctx.Err())
+		return domain.Transcription{}, ctx.Err()
+	case <-stream.done:
+		stream.closeNative(nil)
+		return stream.outcome.transcription, stream.outcome.err
+	}
+}
+
+func (stream *appleSpeechStream) endAudio() {
+	stream.nativeMu.Lock()
+	defer stream.nativeMu.Unlock()
+	select {
+	case <-stream.done:
+		return
+	default:
+	}
+	if !stream.ending {
+		stream.ending = true
+		defer speechPool()()
+		stream.task.request.Send(appleSelector("endAudio"))
+	}
+}
+
+func (stream *appleSpeechStream) Cancel() error {
+	stream.abort(context.Canceled)
+	return nil
+}
+
+func (stream *appleSpeechStream) abort(err error) {
+	stream.closeNative(err)
+}
+
+func (stream *appleSpeechStream) closeNative(cancelErr error) {
+	stream.nativeMu.Lock()
+	defer stream.nativeMu.Unlock()
+	if cancelErr != nil {
+		stream.record(speechResult{err: cancelErr}, true, false)
+	}
+	if stream.stopContext != nil {
+		stream.stopContext()
+		stream.stopContext = nil
+	}
+	if stream.task.task != 0 {
+		if cancelErr != nil {
+			stream.task.cancel()
+		}
+		stream.task.release()
+		stream.task = speechTask{}
+	}
+}
+
+func (stream *appleSpeechStream) receive(result, failure objc.ID, language string) {
+	if result != 0 {
+		best := result.Send(appleSelector("bestTranscription"))
+		text, err := transcription(appleGoString(best.Send(appleSelector("formattedString"))), language)
+		final := objc.Send[bool](result, appleSelector("isFinal"))
+		if !final || err == nil || failure == 0 {
+			stream.record(speechResult{transcription: text, err: err}, final, final && err == domain.ErrNoSpeech)
+			if final {
+				return
+			}
+		}
+	}
+	if failure != 0 {
+		kind := appleGoString(failure.Send(appleSelector("domain")))
+		code := objc.Send[int](failure, appleSelector("code"))
+		err, benign := speechStreamFailure(kind, code, appleGoString(failure.Send(appleSelector("localizedDescription"))))
+		stream.record(speechResult{err: err}, true, benign)
+	}
+}
+
+func speechStreamFailure(kind string, code int, description string) (error, bool) {
+	switch {
+	case kind == "kLSRErrorDomain" && code == 301:
+		return context.Canceled, true
+	case kind == "kAFAssistantErrorDomain" && code == 1110:
+		return domain.ErrNoSpeech, true
+	default:
+		return speechRecognitionError(description), false
+	}
+}
+
+func (stream *appleSpeechStream) record(result speechResult, final, fallback bool) {
+	stream.resultMu.Lock()
+	defer stream.resultMu.Unlock()
+	select {
+	case <-stream.done:
+		return
+	default:
+	}
+	if final {
+		if fallback && stream.last.Text != "" {
+			result = speechResult{transcription: stream.last}
+		}
+		stream.outcome = result
+		close(stream.done)
+		return
+	}
+	if result.err == nil {
+		stream.last = result.transcription
+		if stream.partials != nil {
+			select {
+			case <-stream.partials:
+			default:
+			}
+			stream.partials <- domain.PartialTranscript{Text: stream.last.Text, Language: stream.last.Language}
+		}
+	}
+}
+
+func (stream *appleSpeechStream) deliverPartials(onPartial func(domain.PartialTranscript)) {
+	for {
+		select {
+		case <-stream.done:
+			return
+		case partial := <-stream.partials:
+			select {
+			case <-stream.done:
+				return
+			default:
+				onPartial(partial)
+			}
+		}
+	}
+}
+
+type speechAudioClasses struct {
+	format objc.Class
+	buffer objc.Class
+	layout objc.Class
+}
+
+var loadSpeechAudio = sync.OnceValues(func() (speechAudioClasses, error) {
+	for _, path := range []string{
+		"/System/Library/Frameworks/AVFAudio.framework/AVFAudio",
+		"/System/Library/Frameworks/AVFoundation.framework/AVFoundation",
+	} {
+		if _, err := purego.Dlopen(path, purego.RTLD_LAZY|purego.RTLD_LOCAL); err == nil {
+			classes := speechAudioClasses{
+				format: objc.GetClass("AVAudioFormat"),
+				buffer: objc.GetClass("AVAudioPCMBuffer"),
+				layout: objc.GetClass("AVAudioChannelLayout"),
+			}
+			if classes.format != 0 && classes.buffer != 0 && classes.layout != 0 {
+				return classes, nil
+			}
+		}
+	}
+	return speechAudioClasses{}, fmt.Errorf("Apple Speech: AVAudioPCMBuffer is unavailable")
+})
+
+func speechPCMBuffer(chunk domain.AudioChunk) (objc.ID, error) {
+	if len(chunk.Samples) == 0 {
+		return 0, nil
+	}
+	channels := chunk.Format.Channels
+	if channels < 1 || channels > math.MaxUint16 || chunk.Format.SampleRate < 1 ||
+		len(chunk.Samples)%channels != 0 || uint64(len(chunk.Samples)) > math.MaxUint32/4 {
+		return 0, fmt.Errorf("%w: malformed Apple Speech PCM chunk", domain.ErrInvalidConfig)
+	}
+	classes, err := loadSpeechAudio()
+	if err != nil {
+		return 0, err
+	}
+	const float32PCM = 1
+	var format objc.ID
+	rate := float64(chunk.Format.SampleRate)
+	if channels <= 2 {
+		format = objc.ID(classes.format).Send(appleSelector("alloc")).Send(
+			appleSelector("initWithCommonFormat:sampleRate:channels:interleaved:"), uint(float32PCM), rate, uint32(channels), true)
+	} else {
+		const discreteInOrder = 147 << 16
+		layout := objc.ID(classes.layout).Send(appleSelector("alloc")).Send(
+			appleSelector("initWithLayoutTag:"), uint32(discreteInOrder|channels))
+		if layout == 0 {
+			return 0, fmt.Errorf("Apple Speech: could not create channel layout")
+		}
+		defer layout.Send(appleSelector("release"))
+		format = objc.ID(classes.format).Send(appleSelector("alloc")).Send(
+			appleSelector("initWithCommonFormat:sampleRate:interleaved:channelLayout:"), uint(float32PCM), rate, true, layout)
+	}
+	if format == 0 {
+		return 0, fmt.Errorf("Apple Speech: could not create PCM format")
+	}
+	defer format.Send(appleSelector("release"))
+	frames := uint32(len(chunk.Samples) / channels)
+	buffer := objc.ID(classes.buffer).Send(appleSelector("alloc")).Send(
+		appleSelector("initWithPCMFormat:frameCapacity:"), format, frames)
+	if buffer == 0 {
+		return 0, fmt.Errorf("Apple Speech: could not allocate PCM buffer")
+	}
+	buffer.Send(appleSelector("setFrameLength:"), frames)
+	data := objc.Send[**float32](buffer, appleSelector("floatChannelData"))
+	stride := objc.Send[uint](buffer, appleSelector("stride"))
+	if data == nil || *data == nil || stride != uint(channels) {
+		buffer.Send(appleSelector("release"))
+		return 0, fmt.Errorf("Apple Speech: PCM buffer has an unexpected layout")
+	}
+	copy(unsafe.Slice(*data, len(chunk.Samples)), chunk.Samples)
+	return buffer, nil
+}
+
 type speechResult struct {
 	transcription domain.Transcription
 	err           error
@@ -192,12 +502,11 @@ func (classes speechClasses) startTask(ctx context.Context, path string, opts do
 		return speechTask{}, fmt.Errorf("Apple Speech: could not create recognition request")
 	}
 	defer request.Send(appleSelector("release"))
-	if err := configureSpeechRequest(request, opts); err != nil {
+	if err := configureSpeechRequest(request, opts, false); err != nil {
 		return speechTask{}, err
 	}
 
-	locale := recognizer.Send(appleSelector("locale"))
-	language := strings.ReplaceAll(appleGoString(locale.Send(appleSelector("localeIdentifier"))), "_", "-")
+	language := speechLanguage(recognizer)
 	handler := objc.NewBlock(func(_ objc.Block, result, failure objc.ID) {
 		var outcome speechResult
 		switch {
@@ -205,12 +514,7 @@ func (classes speechClasses) startTask(ctx context.Context, path string, opts do
 			best := result.Send(appleSelector("bestTranscription"))
 			outcome.transcription, outcome.err = transcription(appleGoString(best.Send(appleSelector("formattedString"))), language)
 		case failure != 0:
-			desc := strings.TrimSpace(appleGoString(failure.Send(appleSelector("localizedDescription"))))
-			if desc != "" {
-				outcome.err = fmt.Errorf("Apple Speech: %s", desc)
-			} else {
-				outcome.err = fmt.Errorf("Apple Speech: recognition failed")
-			}
+			outcome.err = speechRecognitionError(appleGoString(failure.Send(appleSelector("localizedDescription"))))
 		default:
 			return
 		}
@@ -224,6 +528,22 @@ func (classes speechClasses) startTask(ctx context.Context, path string, opts do
 		handler.Release()
 		return speechTask{}, err
 	}
+	return startSpeechTask(recognizer, request, handler)
+}
+
+func speechLanguage(recognizer objc.ID) string {
+	locale := recognizer.Send(appleSelector("locale"))
+	return strings.ReplaceAll(appleGoString(locale.Send(appleSelector("localeIdentifier"))), "_", "-")
+}
+
+func speechRecognitionError(description string) error {
+	if description = strings.TrimSpace(description); description != "" {
+		return fmt.Errorf("Apple Speech: %s", description)
+	}
+	return errors.New("Apple Speech: recognition failed")
+}
+
+func startSpeechTask(recognizer, request objc.ID, handler objc.Block) (speechTask, error) {
 	task := recognizer.Send(appleSelector("recognitionTaskWithRequest:resultHandler:"), request, handler)
 	if task == 0 {
 		handler.Release()
@@ -237,8 +557,15 @@ func (classes speechClasses) startTask(ctx context.Context, path string, opts do
 	}, nil
 }
 
-func configureSpeechRequest(request objc.ID, opts domain.TranscribeOptions) error {
-	request.Send(appleSelector("setShouldReportPartialResults:"), false)
+func configureSpeechRequest(request objc.ID, opts domain.TranscribeOptions, streaming bool) error {
+	request.Send(appleSelector("setShouldReportPartialResults:"), streaming)
+	if appleResponds(request, "setAddsPunctuation:") {
+		request.Send(appleSelector("setAddsPunctuation:"), true)
+	}
+	if streaming && appleResponds(request, "setTaskHint:") {
+		const dictation = 1
+		request.Send(appleSelector("setTaskHint:"), dictation)
+	}
 	if opts.Config.RequireOnDevice {
 		if !appleResponds(request, "setRequiresOnDeviceRecognition:") {
 			return ErrOnDeviceUnavailable

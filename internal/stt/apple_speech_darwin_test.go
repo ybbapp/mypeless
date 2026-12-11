@@ -1,9 +1,13 @@
 package stt
 
 import (
+	"context"
 	"errors"
 	"os"
+	"slices"
 	"testing"
+	"time"
+	"unsafe"
 
 	"github.com/ebitengine/purego/objc"
 
@@ -60,10 +64,135 @@ func TestAppleSpeechRequestSetsOnDevice(t *testing.T) {
 	opts := domain.TranscribeOptions{
 		Config: domain.STTConfig{RequireOnDevice: true},
 	}
-	if err := configureSpeechRequest(request, opts); err != nil {
+	if err := configureSpeechRequest(request, opts, false); err != nil {
 		t.Fatal(err)
 	}
 	if !objc.Send[bool](request, appleSelector("requiresOnDeviceRecognition")) {
 		t.Error("native request does not require on-device recognition")
+	}
+	checkPunctuation(t, request)
+}
+
+func checkPunctuation(t *testing.T, request objc.ID) {
+	t.Helper()
+	if appleResponds(request, "addsPunctuation") && !objc.Send[bool](request, appleSelector("addsPunctuation")) {
+		t.Error("request does not add punctuation")
+	}
+}
+
+func TestAppleSpeechStreamingRequest(t *testing.T) {
+	if _, err := loadSpeech(); err != nil {
+		t.Fatal(err)
+	}
+	defer speechPool()()
+	request := objc.ID(objc.GetClass("SFSpeechAudioBufferRecognitionRequest")).Send(appleSelector("new"))
+	if request == 0 {
+		t.Fatal("could not create request")
+	}
+	defer request.Send(appleSelector("release"))
+	if err := configureSpeechRequest(request, domain.TranscribeOptions{}, true); err != nil {
+		t.Fatal(err)
+	}
+	checkPunctuation(t, request)
+	if !objc.Send[bool](request, appleSelector("shouldReportPartialResults")) || objc.Send[int](request, appleSelector("taskHint")) != 1 {
+		t.Fatal("streaming request must report partial results in dictation mode")
+	}
+	stream := &appleSpeechStream{task: speechTask{request: request}, done: make(chan struct{})}
+	chunk := domain.AudioChunk{Format: domain.AudioFormat{SampleRate: 16000, Channels: 1}, Samples: []float32{.125, -.25}}
+	if err := stream.PushAudio(chunk); err != nil {
+		t.Fatal(err)
+	}
+	stream.endAudio()
+	if err := stream.PushAudio(chunk); err == nil {
+		t.Error("audio accepted after endAudio")
+	}
+}
+
+func TestAppleSpeechPCMBufferCopiesInterleavedSamples(t *testing.T) {
+	for _, format := range []domain.AudioFormat{
+		{SampleRate: 16000, Channels: 1}, {SampleRate: 48000, Channels: 2}, {SampleRate: 44100, Channels: 4},
+	} {
+		defer speechPool()()
+		want := []float32{.125, -.25, .375, -.5, .625, -.75, .875, -1}[:2*format.Channels]
+		samples := slices.Clone(want)
+		buffer, err := speechPCMBuffer(domain.AudioChunk{Format: format, Samples: samples})
+		if err != nil || buffer == 0 {
+			t.Fatalf("PCM buffer for %+v: %v", format, err)
+		}
+		defer buffer.Send(appleSelector("release"))
+		clear(samples)
+		nativeFormat := buffer.Send(appleSelector("format"))
+		if rate := objc.Send[float64](nativeFormat, appleSelector("sampleRate")); rate != float64(format.SampleRate) {
+			t.Errorf("sample rate = %v, want %d", rate, format.SampleRate)
+		}
+		if channels := objc.Send[uint32](nativeFormat, appleSelector("channelCount")); channels != uint32(format.Channels) {
+			t.Errorf("channels = %v, want %d", channels, format.Channels)
+		}
+		if frames := objc.Send[uint32](buffer, appleSelector("frameLength")); frames != 2 {
+			t.Errorf("frame length = %d, want 2", frames)
+		}
+		data := objc.Send[**float32](buffer, appleSelector("floatChannelData"))
+		if got := unsafe.Slice(*data, len(want)); !slices.Equal(got, want) {
+			t.Errorf("PCM samples = %v, want %v", got, want)
+		}
+	}
+	for _, format := range []domain.AudioFormat{{}, {Channels: 1}, {SampleRate: 16000, Channels: 2}} {
+		if _, err := speechPCMBuffer(domain.AudioChunk{Format: format, Samples: []float32{.125}}); !errors.Is(err, domain.ErrInvalidConfig) {
+			t.Errorf("malformed PCM format %+v: %v", format, err)
+		}
+	}
+}
+
+func TestAppleSpeechStreamFinish(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		finish   func(*appleSpeechStream)
+		wantText string
+		wantErr  error
+	}{
+		{"final", func(stream *appleSpeechStream) {
+			stream.record(speechResult{transcription: domain.Transcription{Text: "你好, world!", Language: "zh-CN"}}, true, false)
+		}, "你好, world!", nil},
+		{"native cancellation", func(stream *appleSpeechStream) {
+			defer speechPool()()
+			failure := objc.ID(objc.GetClass("NSError")).Send(appleSelector("errorWithDomain:code:userInfo:"), appleString("kLSRErrorDomain"), 301, objc.ID(0))
+			stream.receive(0, failure, "zh-CN")
+		}, "你好 world", nil},
+		{"failure", func(stream *appleSpeechStream) {
+			stream.record(speechResult{err: errSpeechServiceUnavailable}, true, false)
+		}, "", errSpeechServiceUnavailable},
+		{"caller cancellation", func(stream *appleSpeechStream) {
+			_ = stream.Cancel()
+			_ = stream.Cancel()
+		}, "", context.Canceled},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			stream := &appleSpeechStream{done: make(chan struct{}), partials: make(chan domain.PartialTranscript, 1)}
+			updates := make(chan domain.PartialTranscript, 1)
+			go stream.deliverPartials(func(partial domain.PartialTranscript) { updates <- partial })
+			t.Cleanup(func() { _ = stream.Cancel() })
+			stream.record(speechResult{transcription: domain.Transcription{Text: "你好 world", Language: "zh-CN"}}, false, false)
+			select {
+			case got := <-updates:
+				if want := (domain.PartialTranscript{Text: "你好 world", Language: "zh-CN"}); got != want {
+					t.Fatalf("partial = %+v, want %+v", got, want)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("partial result not delivered")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			go test.finish(stream)
+			got, err := stream.Finish(ctx)
+			if got.Text != test.wantText || (got.Text != "" && got.Language != "zh-CN") || !errors.Is(err, test.wantErr) {
+				t.Fatalf("Finish = %+v, %v, want text %q and %v", got, err, test.wantText, test.wantErr)
+			}
+		})
+	}
+	stream := &appleSpeechStream{done: make(chan struct{})}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+	defer cancel()
+	if _, err := stream.Finish(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Finish deadline returned %v", err)
 	}
 }

@@ -71,7 +71,8 @@ func (e *OpenAI) transcribeWAV(ctx context.Context, endpoint *url.URL, headers h
 	_, _ = part.Write(wav)
 	_ = form.WriteField("model", configValue(opts.Config.Model, "whisper-1"))
 	_ = form.WriteField("response_format", "json")
-	if lang := primaryLanguage(opts.Config.Language); lang != "" {
+	language := cloudLanguage(opts.Config)
+	if lang := primaryLanguage(language); lang != "" {
 		_ = form.WriteField("language", lang)
 	}
 	_ = form.Close()
@@ -88,7 +89,7 @@ func (e *OpenAI) transcribeWAV(ctx context.Context, endpoint *url.URL, headers h
 	if err := e.decode(ctx, resp, &result); err != nil {
 		return domain.Transcription{}, err
 	}
-	return transcription(result.Text, configValue(result.Language, opts.Config.Language))
+	return transcription(result.Text, configValue(result.Language, language))
 }
 
 func (e *OpenAI) TestConnection(ctx context.Context, config domain.STTConfig) error {
