@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -177,6 +178,13 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	app.OnSecondInstance(func([]string, string) { showMain() })
 
 	startHotkeys()
+	if savedPhoneID := strings.TrimSpace(ctrl.Snapshot().Settings.PhoneMicID); savedPhoneID != "" {
+		go func() {
+			if err := phoneMic.Connect(savedPhoneID); err != nil {
+				log.Printf("auto-start phone microphone room: %v", err)
+			}
+		}()
+	}
 	if !ctrl.Snapshot().Settings.StartMinimized {
 		showMain()
 	}
