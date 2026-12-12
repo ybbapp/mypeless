@@ -5,11 +5,23 @@ import test from 'node:test';
 import worker from '../worker.js';
 import {
   METER_BARS,
+  OLED_IDLE_MS,
+  OLED_PREF_KEY,
+  OLED_SHIFT_COLS,
+  OLED_SHIFT_INTERVAL_MS,
+  OLED_SHIFT_MAX_X,
+  OLED_SHIFT_MAX_Y,
+  OLED_SHIFT_ROWS,
   activeBarCount,
+  canEnterBlackout,
+  computePixelShift,
+  deriveBlackoutState,
   deriveViewModel,
   frameLevel,
   parsePairingInput,
+  readAutoBlackoutPref,
   smoothLevel,
+  writeAutoBlackoutPref,
 } from '../public/ui-state.js';
 
 test('parsePairingInput accepts raw codes, uppercase hex, hashes, and full invite URLs', () => {
@@ -92,6 +104,118 @@ test('deriveViewModel enforces clear button labels across every connection state
   assert.equal(replaced.statusLabel, '已断开');
   assert.equal(replaced.primaryLabel, '切回本页连接');
   assert.equal(replaced.showLiveControls, false);
+  assert.equal(replaced.showBlackoutButton, false);
+
+  assert.equal(live.showBlackoutButton, true);
+  assert.equal(muted.showBlackoutButton, true);
+  assert.equal(waiting.showBlackoutButton, false);
+  assert.equal(suspendedAudio.showBlackoutButton, false);
+});
+
+test('OLED blackout eligibility only allows connected/muted foreground states without gesture or error blockers', () => {
+  assert.equal(OLED_IDLE_MS, 30_000);
+  assert.ok(OLED_SHIFT_INTERVAL_MS >= 45_000 && OLED_SHIFT_INTERVAL_MS <= 60_000);
+
+  const live = deriveBlackoutState({ phase: 'connected', muted: false, hasPairId: true, visible: true, autoEnabled: true });
+  assert.equal(live.eligible, true);
+  assert.equal(live.shouldAutoArm, true);
+  assert.equal(live.showManualButton, true);
+  assert.equal(live.shouldExit, false);
+  assert.equal(live.tone, 'live');
+  assert.equal(live.statusText, '正在收音 · 局域网直连');
+  assert.equal(live.wakeHintText, '轻点任意位置唤醒');
+
+  const mutedConnected = deriveBlackoutState({ phase: 'connected', muted: true, hasPairId: true, visible: true, autoEnabled: true });
+  assert.equal(mutedConnected.eligible, true);
+  assert.equal(mutedConnected.shouldAutoArm, true);
+  assert.equal(mutedConnected.tone, 'muted');
+  assert.equal(mutedConnected.statusText, '已静音');
+
+  const mutedPhase = deriveBlackoutState({ phase: 'muted', hasPairId: true, visible: true, autoEnabled: true });
+  assert.equal(mutedPhase.eligible, true);
+  assert.equal(mutedPhase.tone, 'muted');
+  assert.equal(mutedPhase.statusText, '已静音');
+
+  const manualOnly = deriveBlackoutState({ phase: 'connected', autoEnabled: false, active: true });
+  assert.equal(manualOnly.eligible, true);
+  assert.equal(manualOnly.shouldAutoArm, false);
+  assert.equal(manualOnly.shouldStayActive, true);
+  assert.equal(manualOnly.shouldExit, false);
+  assert.equal(manualOnly.showManualButton, true);
+
+  for (const blockedPhase of ['idle', 'connecting', 'waiting', 'gesture', 'disconnected', 'replaced', 'error']) {
+    assert.equal(canEnterBlackout({ phase: blockedPhase }), false, `phase=${blockedPhase} should block blackout`);
+    const activeState = deriveBlackoutState({ phase: blockedPhase, active: true });
+    assert.equal(activeState.eligible, false, `phase=${blockedPhase}`);
+    assert.equal(activeState.shouldExit, true, `phase=${blockedPhase} should auto-exit active blackout`);
+  }
+
+  for (const blocker of [
+    { needsGesture: true },
+    { needsAudioGesture: true },
+    { needsWakeGesture: true },
+    { contextSuspended: true },
+    { micEnded: true },
+    { hasError: true },
+    { hasPairId: false },
+    { visible: false },
+  ]) {
+    const label = JSON.stringify(blocker);
+    assert.equal(canEnterBlackout({ phase: 'connected', ...blocker }), false, `${label} should block blackout`);
+    const activeState = deriveBlackoutState({ phase: 'connected', active: true, ...blocker });
+    assert.equal(activeState.shouldExit, true, `${label} should auto-exit active blackout`);
+    assert.equal(activeState.shouldAutoArm, false, `${label} should not arm auto blackout`);
+  }
+});
+
+test('auto-blackout preference defaults to enabled and survives storage errors safely', () => {
+  const store = new Map();
+  const fakeStorage = {
+    getItem: key => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => { store.set(key, String(value)); },
+  };
+  assert.equal(readAutoBlackoutPref(fakeStorage), true);
+  assert.equal(writeAutoBlackoutPref(fakeStorage, false), true);
+  assert.equal(store.get(OLED_PREF_KEY), '0');
+  assert.equal(readAutoBlackoutPref(fakeStorage), false);
+  assert.equal(writeAutoBlackoutPref(fakeStorage, true), true);
+  assert.equal(readAutoBlackoutPref(fakeStorage), true);
+
+  const throwingStorage = {
+    getItem() { throw new Error('SecurityError'); },
+    setItem() { throw new Error('QuotaExceededError'); },
+  };
+  assert.equal(readAutoBlackoutPref(throwingStorage), true);
+  assert.equal(readAutoBlackoutPref(null), true);
+  assert.equal(writeAutoBlackoutPref(throwingStorage, false), false);
+});
+
+test('computePixelShift stays bounded within safe area and shifts position every step', () => {
+  const totalCells = OLED_SHIFT_COLS * OLED_SHIFT_ROWS;
+  const seen = new Set();
+  let previous = null;
+
+  for (let step = 0; step < totalCells; step++) {
+    const shift = computePixelShift(step, { seed: 3 });
+    assert.ok(shift.x >= -OLED_SHIFT_MAX_X && shift.x <= OLED_SHIFT_MAX_X, `x out of bounds: ${shift.x}`);
+    assert.ok(shift.y >= -OLED_SHIFT_MAX_Y && shift.y <= OLED_SHIFT_MAX_Y, `y out of bounds: ${shift.y}`);
+    assert.ok(shift.col >= -Math.floor(OLED_SHIFT_COLS / 2) && shift.col <= Math.floor(OLED_SHIFT_COLS / 2));
+    assert.ok(shift.row >= -Math.floor(OLED_SHIFT_ROWS / 2) && shift.row <= Math.floor(OLED_SHIFT_ROWS / 2));
+    if (previous) {
+      assert.notEqual(`${shift.x},${shift.y}`, `${previous.x},${previous.y}`, `step ${step} must move away from previous pixel position`);
+      assert.notEqual(shift.x, previous.x, `step ${step} should shift horizontally`);
+      assert.notEqual(shift.y, previous.y, `step ${step} should shift vertically`);
+    }
+    seen.add(`${shift.x},${shift.y}`);
+    previous = shift;
+  }
+
+  assert.equal(seen.size, totalCells, 'pixel shift should visit every safe-area slot before repeating');
+  assert.notDeepEqual(computePixelShift(0, { seed: 0 }), computePixelShift(0, { seed: 11 }));
+
+  const fallback = computePixelShift(Number.NaN, { seed: Number.NaN });
+  assert.ok(fallback.x >= -OLED_SHIFT_MAX_X && fallback.x <= OLED_SHIFT_MAX_X);
+  assert.ok(fallback.y >= -OLED_SHIFT_MAX_Y && fallback.y <= OLED_SHIFT_MAX_Y);
 });
 
 test('public assets stay CSP-safe and preserve LAN-only protocol invariants', () => {
@@ -110,6 +234,15 @@ test('public assets stay CSP-safe and preserve LAN-only protocol invariants', ()
   assert.match(html, /在 Mac 上打开 Mypeless → 首页 → 局域网手机麦，扫码即可自动进入/);
   assert.match(html, /把当前网页加入书签或主屏幕，下次打开就会自动连接，不用再扫码/);
   assert.match(signalingTest, /在 Mac 上打开 Mypeless → 首页 → 局域网手机麦，扫码即可自动进入/);
+
+  assert.match(html, /viewport-fit=cover/);
+  assert.match(html, /<meta\s+name="theme-color"/);
+  assert.match(html, /闲置自动黑屏省电（OLED 防烧屏）/);
+  assert.match(html, /立即黑屏/);
+  assert.match(html, /id="oled-overlay"/);
+  assert.match(html, /轻点任意位置唤醒/);
+  assert.match(css, /#000000/);
+  assert.doesNotMatch(app, /\.style\./, 'app.js should avoid inline style mutations for strict CSP compatibility');
 
   assert.match(app, /iceServers:\s*\[\]/);
   assert.match(app, /allowCandidate\(/);

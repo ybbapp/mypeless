@@ -3,16 +3,39 @@ import { roomFor, signalProtocol } from './room.js';
 import { allowCandidate, lanSDP } from './lan.js';
 import {
   METER_BARS,
+  OLED_IDLE_MS,
+  OLED_SHIFT_COLS,
+  OLED_SHIFT_INTERVAL_MS,
+  OLED_SHIFT_ROWS,
   activeBarCount,
+  computePixelShift,
+  deriveBlackoutState,
   deriveViewModel,
   frameLevel,
   parsePairingInput,
+  readAutoBlackoutPref,
   smoothLevel,
+  writeAutoBlackoutPref,
 } from './ui-state.js';
 
 const el = id => document.getElementById(id);
 const media = navigator.mediaDevices;
 const meterBars = Array.from(el('meter').children);
+const oledOverlay = el('oled-overlay');
+const oledHint = el('oled-hint');
+const oledStatus = el('oled-status');
+const oledAutoToggle = el('oled-auto');
+const oledNowBtn = el('oled-now');
+const themeColorMetas = Array.from(document.querySelectorAll('meta[name="theme-color"]'))
+  .map(meta => ({ meta, defaultContent: meta.getAttribute('content') ?? '' }));
+
+function safeLocalStorage() {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
 
 let id = null;
 let session = null;
@@ -27,6 +50,15 @@ let meterLevel = 0;
 let lastLitBars = -1;
 let lastFrameAt = 0;
 let meterDecayTimer = null;
+let autoBlackoutEnabled = readAutoBlackoutPref(safeLocalStorage());
+let oledActive = false;
+let oledIdleTimer = null;
+let oledShiftTimer = null;
+let oledShiftSeed = 0;
+let oledShiftStep = 0;
+let suppressClicksUntil = 0;
+
+oledAutoToggle.checked = autoBlackoutEnabled;
 
 function readCode() {
   return parsePairingInput(location.hash);
@@ -82,6 +114,7 @@ function ensureDecayTimer() {
 }
 
 function updateMeterFromFrame(current, buffer) {
+  if (oledActive) return;
   if (session !== current || current.muted) {
     resetMeter();
     return;
@@ -92,6 +125,127 @@ function updateMeterFromFrame(current, buffer) {
   if (meterLevel > 0) ensureDecayTimer();
 }
 
+function currentBlackoutState() {
+  return deriveBlackoutState({
+    phase,
+    muted: Boolean(session?.muted),
+    hasPairId: Boolean(id),
+    visible: document.visibilityState === 'visible',
+    autoEnabled: autoBlackoutEnabled,
+    active: oledActive,
+    needsAudioGesture: Boolean(session?.needsAudioGesture),
+    needsWakeGesture: Boolean(session?.needsWakeGesture),
+    contextSuspended: Boolean(session?.context && session.context.state !== 'running'),
+    micEnded: Boolean(session?.micEnded),
+  });
+}
+
+function applyThemeColor(blackout) {
+  for (const entry of themeColorMetas) {
+    entry.meta.setAttribute('content', blackout ? '#000000' : entry.defaultContent);
+  }
+}
+
+function applyPixelShift() {
+  const shift = computePixelShift(oledShiftStep, { seed: oledShiftSeed });
+  oledHint.dataset.shiftX = String(shift.col);
+  oledHint.dataset.shiftY = String(shift.row);
+}
+
+function clearIdleTimer() {
+  clearTimeout(oledIdleTimer);
+  oledIdleTimer = null;
+}
+
+function clearShiftTimer() {
+  clearInterval(oledShiftTimer);
+  oledShiftTimer = null;
+}
+
+function armIdleTimer({ reset = false } = {}) {
+  const bs = currentBlackoutState();
+  if (!bs.shouldAutoArm) {
+    clearIdleTimer();
+    return;
+  }
+  if (oledIdleTimer && !reset) return;
+  clearIdleTimer();
+  oledIdleTimer = setTimeout(() => {
+    oledIdleTimer = null;
+    const latest = currentBlackoutState();
+    if (latest.shouldAutoArm) enterBlackout();
+  }, OLED_IDLE_MS);
+}
+
+function enterBlackout() {
+  const bs = currentBlackoutState();
+  if (!bs.eligible || oledActive) return;
+  oledActive = true;
+  clearIdleTimer();
+  resetMeter();
+
+  oledOverlay.dataset.tone = bs.tone;
+  oledStatus.textContent = bs.statusText;
+  oledShiftSeed = Math.floor(Math.random() * (OLED_SHIFT_COLS * OLED_SHIFT_ROWS));
+  oledShiftStep = 0;
+  applyPixelShift();
+  clearShiftTimer();
+  oledShiftTimer = setInterval(() => {
+    if (!oledActive) {
+      clearShiftTimer();
+      return;
+    }
+    oledShiftStep += 1;
+    applyPixelShift();
+  }, OLED_SHIFT_INTERVAL_MS);
+
+  document.documentElement.classList.add('oled-blackout');
+  applyThemeColor(true);
+  oledOverlay.dataset.active = 'true';
+  oledOverlay.setAttribute('aria-hidden', 'false');
+  oledOverlay.tabIndex = 0;
+  if (document.activeElement && document.activeElement !== oledOverlay) {
+    document.activeElement.blur?.();
+  }
+  oledOverlay.focus?.({ preventScroll: true });
+}
+
+function exitBlackout({ resetIdle = false } = {}) {
+  clearShiftTimer();
+  if (oledActive) {
+    oledActive = false;
+    document.documentElement.classList.remove('oled-blackout');
+    applyThemeColor(false);
+    oledOverlay.dataset.active = 'false';
+    oledOverlay.setAttribute('aria-hidden', 'true');
+    oledOverlay.tabIndex = -1;
+    if (document.activeElement === oledOverlay) oledOverlay.blur?.();
+    if (!session || session.muted) {
+      resetMeter();
+    } else {
+      updateMeterStateText();
+    }
+  }
+  if (resetIdle) armIdleTimer({ reset: true });
+  else if (!currentBlackoutState().shouldAutoArm) clearIdleTimer();
+}
+
+function syncBlackoutState() {
+  const bs = currentBlackoutState();
+  oledOverlay.dataset.tone = bs.tone;
+  oledStatus.textContent = bs.statusText;
+  oledNowBtn.hidden = !bs.showManualButton;
+  if (bs.shouldExit) {
+    exitBlackout({ resetIdle: false });
+    return;
+  }
+  if (bs.shouldAutoArm) {
+    armIdleTimer({ reset: false });
+  } else if (!bs.eligible || !autoBlackoutEnabled) {
+    clearIdleTimer();
+  }
+}
+
 function render() {
   const vm = deriveViewModel({
     phase,
@@ -100,6 +254,10 @@ function render() {
     needsAudioGesture: Boolean(session?.needsAudioGesture),
     needsWakeGesture: Boolean(session?.needsWakeGesture),
     wakeStatus,
+    hasPairId: Boolean(id),
+    visible: document.visibilityState === 'visible',
+    contextSuspended: Boolean(session?.context && session.context.state !== 'running'),
+    micEnded: Boolean(session?.micEnded),
   });
 
   el('status-card').dataset.tone = vm.tone;
@@ -114,6 +272,7 @@ function render() {
 
   el('live-controls').hidden = !vm.showLiveControls;
   el('cancel-connect').hidden = !(vm.showDisconnect && !vm.showLiveControls);
+  oledNowBtn.hidden = !vm.showBlackoutButton;
   el('mute-label').textContent = vm.muteLabel;
   el('mute').setAttribute('aria-pressed', String(Boolean(session?.muted)));
 
@@ -125,6 +284,7 @@ function render() {
   wakeEl.dataset.wake = wakeStatus;
 
   updateMeterStateText();
+  syncBlackoutState();
 }
 
 function setStatus(nextPhase, detail) {
@@ -449,6 +609,8 @@ function stop({ reset = false } = {}) {
   wakeLock = null;
   lock?.release().catch(() => {});
   wakeStatus = 'idle';
+  exitBlackout({ resetIdle: false });
+  clearIdleTimer();
   resetMeter();
 }
 
@@ -632,6 +794,56 @@ el('mute').addEventListener('click', () => {
   if (session) setMuted(session, !session.muted);
 });
 
+oledNowBtn.addEventListener('click', () => {
+  enterBlackout();
+});
+
+oledAutoToggle.addEventListener('change', () => {
+  autoBlackoutEnabled = oledAutoToggle.checked;
+  writeAutoBlackoutPref(safeLocalStorage(), autoBlackoutEnabled);
+  if (autoBlackoutEnabled) armIdleTimer({ reset: true });
+  else clearIdleTimer();
+});
+
+function wakeFromBlackout(event) {
+  if (!oledActive) return;
+  event.preventDefault();
+  event.stopPropagation();
+  event.stopImmediatePropagation?.();
+  suppressClicksUntil = performance.now() + 450;
+  exitBlackout({ resetIdle: true });
+}
+
+oledOverlay.addEventListener('pointerdown', wakeFromBlackout);
+oledOverlay.addEventListener('click', wakeFromBlackout);
+oledOverlay.addEventListener('touchstart', wakeFromBlackout, { passive: false });
+
+document.addEventListener('click', event => {
+  if (performance.now() < suppressClicksUntil) {
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
+  }
+}, true);
+
+function noteUserActivity(event) {
+  if (oledActive) return;
+  if (event?.target?.closest?.('#oled-now')) return;
+  armIdleTimer({ reset: true });
+}
+
+for (const type of ['pointerdown', 'click', 'change', 'input']) {
+  document.addEventListener(type, noteUserActivity, { capture: true, passive: true });
+}
+
+document.addEventListener('keydown', event => {
+  if (oledActive) {
+    wakeFromBlackout(event);
+    return;
+  }
+  armIdleTimer({ reset: true });
+}, true);
+
 el('change-pair').addEventListener('click', () => {
   manualDisconnect = true;
   stop({ reset: true });
@@ -663,7 +875,12 @@ media?.addEventListener('devicechange', () => listMics().catch(() => {}));
 if (media) void listMics().catch(() => {});
 
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState !== 'visible') return;
+  if (document.visibilityState !== 'visible') {
+    exitBlackout({ resetIdle: false });
+    clearIdleTimer();
+    return;
+  }
+  armIdleTimer({ reset: true });
   if (session) {
     const current = session;
     void keepAwake();

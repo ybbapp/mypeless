@@ -1,6 +1,15 @@
 import { pairingCode } from './room.js';
 
 export const METER_BARS = 20;
+export const OLED_IDLE_MS = 30_000;
+export const OLED_SHIFT_INTERVAL_MS = 50_000;
+export const OLED_PREF_KEY = 'mypeless.oledAutoBlackout';
+export const OLED_SHIFT_COLS = 7;
+export const OLED_SHIFT_ROWS = 11;
+export const OLED_SHIFT_STEP_X = 12;
+export const OLED_SHIFT_STEP_Y = 20;
+export const OLED_SHIFT_MAX_X = Math.floor(OLED_SHIFT_COLS / 2) * OLED_SHIFT_STEP_X;
+export const OLED_SHIFT_MAX_Y = Math.floor(OLED_SHIFT_ROWS / 2) * OLED_SHIFT_STEP_Y;
 
 export function parsePairingInput(raw) {
   if (typeof raw !== 'string') return null;
@@ -66,6 +75,143 @@ const WAKE_LABELS = {
   unavailable: '暂不可用，请保持页面在前台',
 };
 
+export function readAutoBlackoutPref(storage) {
+  try {
+    const raw = storage?.getItem?.(OLED_PREF_KEY);
+    if (raw === '0' || raw === 'false') return false;
+    if (raw === '1' || raw === 'true') return true;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+export function writeAutoBlackoutPref(storage, enabled) {
+  try {
+    if (!storage?.setItem) return false;
+    storage.setItem(OLED_PREF_KEY, enabled ? '1' : '0');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function canEnterBlackout({
+  phase = 'idle',
+  muted = false,
+  hasPairId = true,
+  visible = true,
+  needsGesture = false,
+  needsAudioGesture = false,
+  needsWakeGesture = false,
+  contextSuspended = false,
+  micEnded = false,
+  hasError = false,
+} = {}) {
+  if (!hasPairId || !visible) return false;
+  const connected = phase === 'connected' || phase === 'muted';
+  if (!connected) return false;
+  if (needsGesture || needsAudioGesture || needsWakeGesture || contextSuspended || micEnded || hasError) {
+    return false;
+  }
+  return typeof muted === 'boolean' || muted == null;
+}
+
+export function deriveBlackoutState({
+  phase = 'idle',
+  muted = false,
+  hasPairId = true,
+  visible = true,
+  autoEnabled = true,
+  active = false,
+  needsGesture = false,
+  needsAudioGesture = false,
+  needsWakeGesture = false,
+  contextSuspended = false,
+  micEnded = false,
+  hasError = false,
+} = {}) {
+  const eligible = canEnterBlackout({
+    phase,
+    muted: Boolean(muted),
+    hasPairId,
+    visible,
+    needsGesture,
+    needsAudioGesture,
+    needsWakeGesture,
+    contextSuspended,
+    micEnded,
+    hasError,
+  });
+  const isMuted = Boolean(muted) || phase === 'muted';
+  return {
+    eligible,
+    shouldAutoArm: eligible && Boolean(autoEnabled) && !active,
+    shouldStayActive: eligible && Boolean(active),
+    shouldExit: Boolean(active) && !eligible,
+    showManualButton: eligible,
+    tone: isMuted ? 'muted' : 'live',
+    statusText: isMuted ? '已静音' : '正在收音 · 局域网直连',
+    wakeHintText: '轻点任意位置唤醒',
+  };
+}
+
+function gcd(a, b) {
+  let x = Math.abs(a);
+  let y = Math.abs(b);
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x;
+}
+
+function chooseStride(total, cols) {
+  if (total <= 1) return 1;
+  if (total === 77 && cols === 7) return 29;
+  const start = Math.max(1, Math.floor(total * 0.37));
+  for (let offset = 0; offset < total; offset++) {
+    const candidate = ((start + offset) % total) || 1;
+    if (gcd(candidate, total) === 1 && (cols <= 1 || candidate % cols !== 0)) {
+      return candidate;
+    }
+  }
+  return 1;
+}
+
+export function computePixelShift(
+  step,
+  {
+    seed = 0,
+    cols = OLED_SHIFT_COLS,
+    rows = OLED_SHIFT_ROWS,
+    stepX = OLED_SHIFT_STEP_X,
+    stepY = OLED_SHIFT_STEP_Y,
+  } = {},
+) {
+  const safeCols = Number.isFinite(cols) ? Math.max(1, Math.trunc(cols)) : OLED_SHIFT_COLS;
+  const safeRows = Number.isFinite(rows) ? Math.max(1, Math.trunc(rows)) : OLED_SHIFT_ROWS;
+  const safeStepX = Number.isFinite(stepX) ? Math.abs(stepX) : OLED_SHIFT_STEP_X;
+  const safeStepY = Number.isFinite(stepY) ? Math.abs(stepY) : OLED_SHIFT_STEP_Y;
+  const total = safeCols * safeRows;
+  const stride = chooseStride(total, safeCols);
+  const safeStep = Number.isFinite(step) ? Math.trunc(step) : 0;
+  const safeSeed = Number.isFinite(seed) ? Math.trunc(seed) : 0;
+  const index = ((safeSeed + safeStep * stride) % total + total) % total;
+  const colIndex = index % safeCols;
+  const rowIndex = Math.floor(index / safeCols);
+  const col = colIndex - Math.floor(safeCols / 2);
+  const row = rowIndex - Math.floor(safeRows / 2);
+  return {
+    x: col * safeStepX,
+    y: row * safeStepY,
+    col,
+    row,
+    index,
+  };
+}
+
 export function deriveViewModel({
   phase = 'idle',
   muted = false,
@@ -73,10 +219,26 @@ export function deriveViewModel({
   needsAudioGesture = false,
   needsWakeGesture = false,
   wakeStatus = 'idle',
+  hasPairId = true,
+  visible = true,
+  contextSuspended = false,
+  micEnded = false,
+  hasError = false,
 } = {}) {
   const wakeLabel = WAKE_LABELS[wakeStatus] ?? WAKE_LABELS.idle;
   const active = phase === 'waiting' || phase === 'connected';
   const showResumeBanner = active && (needsAudioGesture || needsWakeGesture);
+  const showBlackoutButton = canEnterBlackout({
+    phase,
+    muted,
+    hasPairId,
+    visible,
+    needsAudioGesture,
+    needsWakeGesture,
+    contextSuspended,
+    micEnded,
+    hasError,
+  });
   const resumeBannerLabel = needsAudioGesture
     ? '轻点一下，开启麦克风并保持常亮'
     : '轻点一下，开启屏幕常亮';
@@ -90,6 +252,7 @@ export function deriveViewModel({
       primaryDisabled: true,
       primaryVariant: 'primary',
       showLiveControls: false,
+      showBlackoutButton: false,
       muteLabel: '暂停静音',
       showDisconnect: true,
       showResumeBanner: false,
@@ -107,6 +270,7 @@ export function deriveViewModel({
       primaryDisabled: false,
       primaryVariant: 'attention',
       showLiveControls: false,
+      showBlackoutButton: false,
       muteLabel: '暂停静音',
       showDisconnect: false,
       showResumeBanner: false,
@@ -124,6 +288,7 @@ export function deriveViewModel({
       primaryDisabled: false,
       primaryVariant: 'primary',
       showLiveControls: true,
+      showBlackoutButton: false,
       muteLabel: muted ? '恢复收音' : '暂停静音',
       showDisconnect: true,
       showResumeBanner,
@@ -141,6 +306,7 @@ export function deriveViewModel({
       primaryDisabled: false,
       primaryVariant: 'primary',
       showLiveControls: true,
+      showBlackoutButton,
       muteLabel: muted ? '恢复收音' : '暂停静音',
       showDisconnect: true,
       showResumeBanner,
@@ -158,6 +324,7 @@ export function deriveViewModel({
       primaryDisabled: false,
       primaryVariant: 'attention',
       showLiveControls: false,
+      showBlackoutButton: false,
       muteLabel: '暂停静音',
       showDisconnect: false,
       showResumeBanner: false,
@@ -175,6 +342,7 @@ export function deriveViewModel({
       primaryDisabled: false,
       primaryVariant: 'primary',
       showLiveControls: false,
+      showBlackoutButton: false,
       muteLabel: '暂停静音',
       showDisconnect: false,
       showResumeBanner: false,
@@ -191,6 +359,7 @@ export function deriveViewModel({
     primaryDisabled: false,
     primaryVariant: 'primary',
     showLiveControls: false,
+    showBlackoutButton: false,
     muteLabel: '暂停静音',
     showDisconnect: false,
     showResumeBanner: false,
