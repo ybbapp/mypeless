@@ -1,0 +1,452 @@
+import { sanitizeMetaLabel } from './caption.js';
+import { clampSensitivity, DEFAULT_TRACKPAD_SENSITIVITY } from './trackpad.js';
+
+export const NATURAL_SCROLL_KEY = 'mypeless.naturalScroll';
+export const TRACKPAD_SENSITIVITY_KEY = 'mypeless.trackpadSensitivity';
+export const REMOTE_TEXT_MAX_RUNES = 512;
+export const REMOTE_APPS_MAX_ITEMS = 32;
+export const MODIFIER_DOUBLE_TAP_MS = 350;
+
+export const REMOTE_MODIFIERS = Object.freeze(['cmd', 'opt', 'ctrl', 'shift']);
+const MODIFIER_SET = new Set(REMOTE_MODIFIERS);
+
+export const REMOTE_SPECIAL_KEYS = Object.freeze([
+  'enter',
+  'backspace',
+  'delete',
+  'escape',
+  'tab',
+  'space',
+  'up',
+  'down',
+  'left',
+  'right',
+  'home',
+  'end',
+  'pageup',
+  'pagedown',
+]);
+
+export const REMOTE_ANSI_KEYS = Object.freeze([
+  ...'abcdefghijklmnopqrstuvwxyz'.split(''),
+  ...'0123456789'.split(''),
+  '-', '=', '[', ']', '\\', ';', "'", ',', '.', '/', '`',
+]);
+
+const ALLOWED_KEY_SET = new Set([...REMOTE_SPECIAL_KEYS, ...REMOTE_ANSI_KEYS]);
+const DICTATION_ACTIONS = new Set(['start', 'stop', 'cancel', 'skip-polish']);
+const MEDIA_ACTIONS = new Set(['play-pause', 'vol-up', 'vol-down', 'mute']);
+const MOUSE_BUTTONS = new Set(['left', 'right']);
+
+const BROWSER_KEY_MAP = Object.freeze({
+  Enter: 'enter',
+  Backspace: 'backspace',
+  Delete: 'delete',
+  Escape: 'escape',
+  Esc: 'escape',
+  Tab: 'tab',
+  ' ': 'space',
+  Spacebar: 'space',
+  ArrowUp: 'up',
+  ArrowDown: 'down',
+  ArrowLeft: 'left',
+  ArrowRight: 'right',
+  Home: 'home',
+  End: 'end',
+  PageUp: 'pageup',
+  PageDown: 'pagedown',
+});
+
+export function readNaturalScrollPref(storage) {
+  try {
+    const raw = storage?.getItem?.(NATURAL_SCROLL_KEY);
+    if (raw === '0' || raw === 'false') return false;
+    if (raw === '1' || raw === 'true') return true;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+export function writeNaturalScrollPref(storage, enabled) {
+  try {
+    if (!storage?.setItem) return false;
+    storage.setItem(NATURAL_SCROLL_KEY, enabled ? '1' : '0');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function readTrackpadSensitivityPref(storage) {
+  try {
+    const raw = storage?.getItem?.(TRACKPAD_SENSITIVITY_KEY);
+    if (raw === null || raw === undefined || raw === '') return DEFAULT_TRACKPAD_SENSITIVITY;
+    return clampSensitivity(Number(raw));
+  } catch {
+    return DEFAULT_TRACKPAD_SENSITIVITY;
+  }
+}
+
+export function writeTrackpadSensitivityPref(storage, value) {
+  try {
+    if (!storage?.setItem) return false;
+    storage.setItem(TRACKPAD_SENSITIVITY_KEY, String(clampSensitivity(value)));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isValidRemoteKey(key) {
+  return typeof key === 'string' && ALLOWED_KEY_SET.has(key);
+}
+
+export function normalizeKeyName(rawKey) {
+  if (typeof rawKey !== 'string' || rawKey.length === 0) return null;
+  if (Object.hasOwn(BROWSER_KEY_MAP, rawKey)) {
+    return BROWSER_KEY_MAP[rawKey];
+  }
+  const lower = rawKey.toLowerCase();
+  if (ALLOWED_KEY_SET.has(lower)) {
+    return lower;
+  }
+  return null;
+}
+
+export function normalizeModifiers(modifiers) {
+  if (!Array.isArray(modifiers)) return [];
+  const present = new Set();
+  for (const mod of modifiers) {
+    if (typeof mod === 'string' && MODIFIER_SET.has(mod)) {
+      present.add(mod);
+    }
+  }
+  return REMOTE_MODIFIERS.filter(mod => present.has(mod));
+}
+
+export function splitTextIntoRuneChunks(text, maxRunes = REMOTE_TEXT_MAX_RUNES) {
+  if (typeof text !== 'string' || text.length === 0) return [];
+  const cleaned = text.replace(/\u0000/g, '');
+  if (!cleaned) return [];
+  const limit = Number.isFinite(maxRunes) && maxRunes >= 1 ? Math.trunc(maxRunes) : REMOTE_TEXT_MAX_RUNES;
+  const runes = Array.from(cleaned);
+  const chunks = [];
+  for (let i = 0; i < runes.length; i += limit) {
+    chunks.push(runes.slice(i, i + limit).join(''));
+  }
+  return chunks;
+}
+
+export function buildMouseClickMessage(button = 'left', count = 1) {
+  if (!MOUSE_BUTTONS.has(button)) return null;
+  const normalizedCount = count === 2 ? 2 : 1;
+  return { type: 'mouse-click', button, count: normalizedCount };
+}
+
+export function buildMouseButtonMessage(action, button = 'left') {
+  if (action !== 'mouse-down' && action !== 'mouse-up') return null;
+  if (!MOUSE_BUTTONS.has(button)) return null;
+  return { type: action, button };
+}
+
+export function buildKeyMessage(rawKey, modifiers = []) {
+  const key = normalizeKeyName(rawKey);
+  if (!key) return null;
+  return {
+    type: 'key',
+    key,
+    modifiers: normalizeModifiers(modifiers),
+  };
+}
+
+export function buildTextMessages(text) {
+  return splitTextIntoRuneChunks(text, REMOTE_TEXT_MAX_RUNES).map(chunk => ({
+    type: 'text',
+    text: chunk,
+  }));
+}
+
+export function buildDictationMessage(action) {
+  if (!DICTATION_ACTIONS.has(action)) return null;
+  return { type: 'dictation', action };
+}
+
+export function buildActivateAppMessage(pid, bundleId) {
+  if (!Number.isInteger(pid) || pid < 0) return null;
+  if (typeof bundleId !== 'string' || !bundleId.trim()) return null;
+  return { type: 'activate-app', pid, bundleId: bundleId.trim() };
+}
+
+export function buildMediaMessage(action) {
+  if (!MEDIA_ACTIONS.has(action)) return null;
+  return { type: 'media', action };
+}
+
+export function parseRemoteStateMessage(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (raw.type !== 'remote-state') return null;
+  return {
+    type: 'remote-state',
+    enabled: Boolean(raw.enabled),
+    accessibility: Boolean(raw.accessibility),
+  };
+}
+
+export function parseRemoteErrorMessage(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (raw.type !== 'remote-error') return null;
+  if (raw.code !== 'disabled' && raw.code !== 'permission_required') return null;
+  return {
+    type: 'remote-error',
+    code: raw.code,
+  };
+}
+
+export function parseAppsMessage(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (raw.type !== 'apps' || !Array.isArray(raw.items)) return null;
+  const items = [];
+  for (const item of raw.items) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const pid = Number(item.pid);
+    if (!Number.isInteger(pid) || pid < 0) continue;
+    const bundleId = sanitizeMetaLabel(item.bundleId, 200);
+    if (!bundleId) continue;
+    const name = sanitizeMetaLabel(item.name, 64) || bundleId;
+    items.push({
+      pid,
+      bundleId,
+      name,
+      active: Boolean(item.active),
+    });
+    if (items.length >= REMOTE_APPS_MAX_ITEMS) break;
+  }
+  return items;
+}
+
+export function deriveRemoteBanner({
+  enabled = true,
+  accessibility = true,
+  errorCode = null,
+} = {}) {
+  if (!enabled || errorCode === 'disabled') {
+    return {
+      visible: true,
+      tone: 'disabled',
+      text: 'Mac 端已关闭手机遥控',
+    };
+  }
+  if (!accessibility || errorCode === 'permission_required') {
+    return {
+      visible: true,
+      tone: 'permission',
+      text: '请在 Mac 系统设置授予辅助功能权限',
+    };
+  }
+  return {
+    visible: false,
+    tone: 'none',
+    text: '',
+  };
+}
+
+/**
+ * Manages single-tap ('once') and double-tap ('locked') modifier states.
+ */
+export function createModifierController({ doubleTapMs = MODIFIER_DOUBLE_TAP_MS } = {}) {
+  const states = { cmd: 'off', opt: 'off', ctrl: 'off', shift: 'off' };
+  const lastTapAt = { cmd: -Infinity, opt: -Infinity, ctrl: -Infinity, shift: -Infinity };
+
+  return {
+    tap(mod, now = Date.now()) {
+      if (!MODIFIER_SET.has(mod)) return 'off';
+      const current = states[mod];
+      if (current === 'off') {
+        states[mod] = 'once';
+        lastTapAt[mod] = now;
+      } else if (current === 'once') {
+        if (now - lastTapAt[mod] <= doubleTapMs) {
+          states[mod] = 'locked';
+        } else {
+          states[mod] = 'off';
+        }
+      } else {
+        states[mod] = 'off';
+      }
+      return states[mod];
+    },
+
+    getActiveModifiers() {
+      return REMOTE_MODIFIERS.filter(mod => states[mod] !== 'off');
+    },
+
+    hasAnyModifier() {
+      return REMOTE_MODIFIERS.some(mod => states[mod] !== 'off');
+    },
+
+    consumeOnce() {
+      let changed = false;
+      for (const mod of REMOTE_MODIFIERS) {
+        if (states[mod] === 'once') {
+          states[mod] = 'off';
+          changed = true;
+        }
+      }
+      return changed;
+    },
+
+    clearAll() {
+      for (const mod of REMOTE_MODIFIERS) {
+        states[mod] = 'off';
+        lastTapAt[mod] = -Infinity;
+      }
+    },
+
+    getStates() {
+      return { ...states };
+    },
+  };
+}
+
+/**
+ * Handles IME composition, modifier-assisted ANSI key combos, and special keydown mapping
+ * for the fallback virtual keyboard input.
+ */
+export function createVirtualKeyboardController({
+  modifiers = createModifierController(),
+  onSend = () => {},
+} = {}) {
+  let isComposing = false;
+  let lastHandledBackspaceAt = -Infinity;
+
+  function sendKeyWithActiveModifiers(keyName) {
+    const msg = buildKeyMessage(keyName, modifiers.getActiveModifiers());
+    if (!msg) return false;
+    onSend(msg);
+    modifiers.consumeOnce();
+    return true;
+  }
+
+  function sendTextAndConsumeModifiers(text) {
+    const messages = buildTextMessages(text);
+    if (!messages.length) return false;
+    for (const msg of messages) {
+      onSend(msg);
+    }
+    modifiers.consumeOnce();
+    return true;
+  }
+
+  return {
+    isComposing() {
+      return isComposing;
+    },
+
+    handleCompositionStart() {
+      isComposing = true;
+    },
+
+    handleCompositionEnd(data = '') {
+      isComposing = false;
+      const sent = sendTextAndConsumeModifiers(typeof data === 'string' ? data : '');
+      return { clearInput: true, sent };
+    },
+
+    handleInput({ data = '', inputType = '' } = {}, now = Date.now()) {
+      if (isComposing) {
+        return { clearInput: false, sent: false };
+      }
+
+      if (inputType === 'deleteContentBackward') {
+        if (now - lastHandledBackspaceAt > 40) {
+          sendKeyWithActiveModifiers('backspace');
+        }
+        return { clearInput: true, sent: true };
+      }
+
+      if (typeof data !== 'string' || data.length === 0) {
+        return { clearInput: true, sent: false };
+      }
+
+      if (modifiers.hasAnyModifier() && Array.from(data).length === 1) {
+        const normalized = normalizeKeyName(data);
+        if (normalized) {
+          const sent = sendKeyWithActiveModifiers(normalized);
+          return { clearInput: true, sent };
+        }
+      }
+
+      const sent = sendTextAndConsumeModifiers(data);
+      return { clearInput: true, sent };
+    },
+
+    handleKeyDown({ key = '', isComposing: eventComposing = false, keyCode = 0 } = {}, now = Date.now()) {
+      if (isComposing || eventComposing || keyCode === 229) {
+        return { preventDefault: false, clearInput: false, sent: false };
+      }
+
+      if (Object.hasOwn(BROWSER_KEY_MAP, key)) {
+        const mapped = BROWSER_KEY_MAP[key];
+        if (mapped === 'space' && !modifiers.hasAnyModifier()) {
+          // Let plain space flow through normal input/composition unless a modifier is armed.
+          return { preventDefault: false, clearInput: false, sent: false };
+        }
+        if (mapped === 'backspace') {
+          lastHandledBackspaceAt = now;
+        }
+        const sent = sendKeyWithActiveModifiers(mapped);
+        return { preventDefault: true, clearInput: true, sent };
+      }
+
+      return { preventDefault: false, clearInput: false, sent: false };
+    },
+
+    reset() {
+      isComposing = false;
+      lastHandledBackspaceAt = -Infinity;
+      modifiers.clearAll();
+    },
+  };
+}
+
+export function deriveDictationControls({
+  captionPhase = 'idle',
+  canSkipPolish = false,
+} = {}) {
+  const showCaptionSkipPolish = captionPhase === 'polishing' || Boolean(canSkipPolish);
+
+  if (captionPhase === 'listening') {
+    return {
+      primary: { label: '发送', action: 'stop', tone: 'recording', disabled: false },
+      showCancel: true,
+      showCaptionSkipPolish,
+    };
+  }
+  if (captionPhase === 'transcribing') {
+    return {
+      primary: { label: '转写中…', action: null, tone: 'busy', disabled: true },
+      showCancel: true,
+      showCaptionSkipPolish,
+    };
+  }
+  if (captionPhase === 'polishing') {
+    return {
+      primary: { label: '跳过润色', action: 'skip-polish', tone: 'ai', disabled: false },
+      showCancel: true,
+      showCaptionSkipPolish: true,
+    };
+  }
+  if (captionPhase === 'injecting') {
+    return {
+      primary: { label: '输入中…', action: null, tone: 'busy', disabled: true },
+      showCancel: false,
+      showCaptionSkipPolish,
+    };
+  }
+  return {
+    primary: { label: '听写', action: 'start', tone: 'idle', disabled: false },
+    showCancel: false,
+    showCaptionSkipPolish,
+  };
+}

@@ -1,0 +1,331 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import {
+  createCaptionController,
+  parseCaptionMessage,
+} from '../public/caption.js';
+import {
+  MODIFIER_DOUBLE_TAP_MS,
+  NATURAL_SCROLL_KEY,
+  REMOTE_ANSI_KEYS,
+  REMOTE_MODIFIERS,
+  REMOTE_SPECIAL_KEYS,
+  REMOTE_TEXT_MAX_RUNES,
+  TRACKPAD_SENSITIVITY_KEY,
+  buildActivateAppMessage,
+  buildDictationMessage,
+  buildKeyMessage,
+  buildMediaMessage,
+  buildMouseButtonMessage,
+  buildMouseClickMessage,
+  buildTextMessages,
+  createModifierController,
+  createVirtualKeyboardController,
+  deriveDictationControls,
+  deriveRemoteBanner,
+  isValidRemoteKey,
+  normalizeKeyName,
+  parseAppsMessage,
+  parseRemoteErrorMessage,
+  parseRemoteStateMessage,
+  readNaturalScrollPref,
+  readTrackpadSensitivityPref,
+  splitTextIntoRuneChunks,
+  writeNaturalScrollPref,
+  writeTrackpadSensitivityPref,
+} from '../public/remote.js';
+
+test('remote preferences default safely and persist to storage', () => {
+  assert.equal(NATURAL_SCROLL_KEY, 'mypeless.naturalScroll');
+  assert.equal(TRACKPAD_SENSITIVITY_KEY, 'mypeless.trackpadSensitivity');
+
+  const store = new Map();
+  const storage = {
+    getItem: k => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+  };
+
+  assert.equal(readNaturalScrollPref(storage), true);
+  assert.equal(writeNaturalScrollPref(storage, false), true);
+  assert.equal(readNaturalScrollPref(storage), false);
+  assert.equal(writeNaturalScrollPref(storage, true), true);
+  assert.equal(readNaturalScrollPref(storage), true);
+
+  assert.equal(readTrackpadSensitivityPref(storage), 1.0);
+  assert.equal(writeTrackpadSensitivityPref(storage, 1.8), true);
+  assert.equal(readTrackpadSensitivityPref(storage), 1.8);
+  assert.equal(writeTrackpadSensitivityPref(storage, 99), true);
+  assert.equal(readTrackpadSensitivityPref(storage), 2.5);
+
+  const broken = {
+    getItem() { throw new Error('denied'); },
+    setItem() { throw new Error('quota'); },
+  };
+  assert.equal(readNaturalScrollPref(broken), true);
+  assert.equal(readTrackpadSensitivityPref(broken), 1.0);
+  assert.equal(writeNaturalScrollPref(broken, false), false);
+  assert.equal(writeTrackpadSensitivityPref(broken, 1.2), false);
+});
+
+test('remote protocol builders enforce key whitelist, modifiers order, and 512-rune text chunking', () => {
+  for (const key of [...REMOTE_SPECIAL_KEYS, ...REMOTE_ANSI_KEYS]) {
+    assert.equal(isValidRemoteKey(key), true, `whitelist key ${key}`);
+  }
+  assert.equal(normalizeKeyName('Enter'), 'enter');
+  assert.equal(normalizeKeyName('ArrowLeft'), 'left');
+  assert.equal(normalizeKeyName('Escape'), 'escape');
+  assert.equal(normalizeKeyName(' '), 'space');
+  assert.equal(normalizeKeyName('Z'), 'z');
+  assert.equal(normalizeKeyName('F13'), null);
+  assert.equal(normalizeKeyName('你'), null);
+
+  assert.deepEqual(buildKeyMessage('Z', ['shift', 'cmd', 'invalid', 'cmd']), {
+    type: 'key',
+    key: 'z',
+    modifiers: ['cmd', 'shift'],
+  });
+  assert.equal(buildKeyMessage('F12', ['cmd']), null);
+
+  assert.deepEqual(buildMouseClickMessage('left', 1), { type: 'mouse-click', button: 'left', count: 1 });
+  assert.deepEqual(buildMouseClickMessage('right', 1), { type: 'mouse-click', button: 'right', count: 1 });
+  assert.deepEqual(buildMouseClickMessage('left', 2), { type: 'mouse-click', button: 'left', count: 2 });
+  assert.equal(buildMouseClickMessage('middle', 1), null);
+  assert.deepEqual(buildMouseButtonMessage('mouse-down', 'left'), { type: 'mouse-down', button: 'left' });
+  assert.deepEqual(buildMouseButtonMessage('mouse-up', 'left'), { type: 'mouse-up', button: 'left' });
+  assert.equal(buildMouseButtonMessage('other', 'left'), null);
+
+  assert.deepEqual(buildDictationMessage('start'), { type: 'dictation', action: 'start' });
+  assert.deepEqual(buildDictationMessage('stop'), { type: 'dictation', action: 'stop' });
+  assert.deepEqual(buildDictationMessage('cancel'), { type: 'dictation', action: 'cancel' });
+  assert.deepEqual(buildDictationMessage('skip-polish'), { type: 'dictation', action: 'skip-polish' });
+  assert.equal(buildDictationMessage('unknown'), null);
+
+  assert.deepEqual(buildMediaMessage('play-pause'), { type: 'media', action: 'play-pause' });
+  assert.deepEqual(buildMediaMessage('vol-up'), { type: 'media', action: 'vol-up' });
+  assert.deepEqual(buildMediaMessage('vol-down'), { type: 'media', action: 'vol-down' });
+  assert.deepEqual(buildMediaMessage('mute'), { type: 'media', action: 'mute' });
+  assert.equal(buildMediaMessage('next'), null);
+
+  assert.deepEqual(buildActivateAppMessage(1234, 'com.apple.Safari'), {
+    type: 'activate-app',
+    pid: 1234,
+    bundleId: 'com.apple.Safari',
+  });
+  assert.equal(buildActivateAppMessage(-1, 'com.apple.Safari'), null);
+  assert.equal(buildActivateAppMessage(12, '  '), null);
+
+  // Text chunking splits by Unicode code points (never splitting surrogate pairs) up to 512 runes.
+  const emojiText = '😀'.repeat(REMOTE_TEXT_MAX_RUNES + 10);
+  const chunks = splitTextIntoRuneChunks(emojiText);
+  assert.equal(chunks.length, 2);
+  assert.equal(Array.from(chunks[0]).length, REMOTE_TEXT_MAX_RUNES);
+  assert.equal(Array.from(chunks[1]).length, 10);
+  assert.ok(!chunks[0].includes('\uFFFD'));
+  assert.deepEqual(buildTextMessages('你好\u0000世界'), [{ type: 'text', text: '你好世界' }]);
+});
+
+test('Mac->Phone remote-state, remote-error, and apps messages sanitize untrusted values and drive trackpad banner', () => {
+  assert.deepEqual(parseRemoteStateMessage({ type: 'remote-state', enabled: true, accessibility: false }), {
+    type: 'remote-state',
+    enabled: true,
+    accessibility: false,
+  });
+  assert.equal(parseRemoteStateMessage({ type: 'other' }), null);
+
+  assert.deepEqual(parseRemoteErrorMessage({ type: 'remote-error', code: 'permission_required' }), {
+    type: 'remote-error',
+    code: 'permission_required',
+  });
+  assert.equal(parseRemoteErrorMessage({ type: 'remote-error', code: 'unknown' }), null);
+
+  assert.deepEqual(deriveRemoteBanner({ enabled: false, accessibility: true }), {
+    visible: true,
+    tone: 'disabled',
+    text: 'Mac 端已关闭手机遥控',
+  });
+  assert.deepEqual(deriveRemoteBanner({ enabled: true, accessibility: false }), {
+    visible: true,
+    tone: 'permission',
+    text: '请在 Mac 系统设置授予辅助功能权限',
+  });
+  assert.deepEqual(deriveRemoteBanner({ enabled: true, accessibility: true, errorCode: 'disabled' }), {
+    visible: true,
+    tone: 'disabled',
+    text: 'Mac 端已关闭手机遥控',
+  });
+  assert.deepEqual(deriveRemoteBanner({ enabled: true, accessibility: true, errorCode: null }), {
+    visible: false,
+    tone: 'none',
+    text: '',
+  });
+
+  const apps = parseAppsMessage({
+    type: 'apps',
+    items: [
+      { pid: 101, bundleId: 'com.apple.Safari', name: 'Safari\u202e 浏览器', active: true },
+      { pid: 'bad', bundleId: 'x', name: 'Bad' },
+      { pid: 102, bundleId: 'com.apple.Terminal', name: '<script>Terminal</script>', active: false },
+    ],
+  });
+  assert.deepEqual(apps, [
+    { pid: 101, bundleId: 'com.apple.Safari', name: 'Safari 浏览器', active: true },
+    { pid: 102, bundleId: 'com.apple.Terminal', name: '<script>Terminal</script>', active: false },
+  ]);
+});
+
+test('modifier controller supports single-tap once, double-tap lock, and auto-consume', () => {
+  const mods = createModifierController();
+  assert.deepEqual(REMOTE_MODIFIERS, ['cmd', 'opt', 'ctrl', 'shift']);
+
+  // Single tap -> once -> auto-consumed.
+  assert.equal(mods.tap('cmd', 1000), 'once');
+  assert.deepEqual(mods.getActiveModifiers(), ['cmd']);
+  assert.equal(mods.consumeOnce(), true);
+  assert.deepEqual(mods.getActiveModifiers(), []);
+
+  // Slow second tap (> doubleTapMs) -> cancels back to off.
+  assert.equal(mods.tap('opt', 2000), 'once');
+  assert.equal(mods.tap('opt', 2000 + MODIFIER_DOUBLE_TAP_MS + 50), 'off');
+  assert.deepEqual(mods.getActiveModifiers(), []);
+
+  // Double tap within window -> locked -> survives consumeOnce -> third tap clears.
+  assert.equal(mods.tap('shift', 3000), 'once');
+  assert.equal(mods.tap('shift', 3150), 'locked');
+  assert.equal(mods.tap('ctrl', 3200), 'once');
+  assert.deepEqual(mods.getActiveModifiers(), ['ctrl', 'shift']);
+  mods.consumeOnce();
+  assert.deepEqual(mods.getActiveModifiers(), ['shift']);
+  assert.equal(mods.tap('shift', 4000), 'off');
+  assert.deepEqual(mods.getActiveModifiers(), []);
+});
+
+test('virtual keyboard handles IME composition, modifier+ANSI combos, and keydown navigation', () => {
+  const sent = [];
+  const mods = createModifierController();
+  const kbd = createVirtualKeyboardController({
+    modifiers: mods,
+    onSend: msg => sent.push(msg),
+  });
+
+  // IME composition ignores intermediate input events and commits Chinese text on compositionend.
+  kbd.handleCompositionStart();
+  assert.equal(kbd.isComposing(), true);
+  assert.deepEqual(kbd.handleInput({ data: 'n', inputType: 'insertCompositionText' }), {
+    clearInput: false,
+    sent: false,
+  });
+  assert.deepEqual(kbd.handleKeyDown({ key: 'Enter' }), {
+    preventDefault: false,
+    clearInput: false,
+    sent: false,
+  });
+  assert.equal(sent.length, 0);
+
+  kbd.handleCompositionEnd('你好世界');
+  assert.equal(kbd.isComposing(), false);
+  assert.deepEqual(sent, [{ type: 'text', text: '你好世界' }]);
+
+  // Armed modifier + single ANSI char turns into key+modifiers and consumes once-modifier.
+  sent.length = 0;
+  mods.tap('cmd', 100);
+  kbd.handleInput({ data: 'c', inputType: 'insertText' });
+  assert.deepEqual(sent, [{ type: 'key', key: 'c', modifiers: ['cmd'] }]);
+  assert.deepEqual(mods.getActiveModifiers(), []);
+
+  // Without modifier, plain text goes as text.
+  sent.length = 0;
+  kbd.handleInput({ data: 'A', inputType: 'insertText' });
+  assert.deepEqual(sent, [{ type: 'text', text: 'A' }]);
+
+  // Locked modifier persists across keydown and regular input.
+  sent.length = 0;
+  mods.tap('shift', 200);
+  mods.tap('shift', 300);
+  const kd = kbd.handleKeyDown({ key: 'Tab' }, 350);
+  assert.equal(kd.preventDefault, true);
+  kbd.handleInput({ data: 'k', inputType: 'insertText' }, 400);
+  assert.deepEqual(sent, [
+    { type: 'key', key: 'tab', modifiers: ['shift'] },
+    { type: 'key', key: 'k', modifiers: ['shift'] },
+  ]);
+  assert.deepEqual(mods.getActiveModifiers(), ['shift']);
+
+  // Backspace via keydown followed immediately by synthetic beforeinput/input does not double-fire.
+  sent.length = 0;
+  mods.clearAll();
+  kbd.handleKeyDown({ key: 'Backspace' }, 500);
+  kbd.handleInput({ inputType: 'deleteContentBackward' }, 505);
+  assert.deepEqual(sent, [{ type: 'key', key: 'backspace', modifiers: [] }]);
+
+  // Android soft keyboard deleteContentBackward without keydown still sends backspace.
+  sent.length = 0;
+  kbd.handleInput({ inputType: 'deleteContentBackward' }, 700);
+  assert.deepEqual(sent, [{ type: 'key', key: 'backspace', modifiers: [] }]);
+});
+
+test('dictation controls and caption canSkipPolish integrate across phases', () => {
+  assert.deepEqual(deriveDictationControls({ captionPhase: 'idle', canSkipPolish: false }), {
+    primary: { label: '听写', action: 'start', tone: 'idle', disabled: false },
+    showCancel: false,
+    showCaptionSkipPolish: false,
+  });
+  assert.deepEqual(deriveDictationControls({ captionPhase: 'listening', canSkipPolish: false }), {
+    primary: { label: '发送', action: 'stop', tone: 'recording', disabled: false },
+    showCancel: true,
+    showCaptionSkipPolish: false,
+  });
+  assert.deepEqual(deriveDictationControls({ captionPhase: 'transcribing', canSkipPolish: false }), {
+    primary: { label: '转写中…', action: null, tone: 'busy', disabled: true },
+    showCancel: true,
+    showCaptionSkipPolish: false,
+  });
+  assert.deepEqual(deriveDictationControls({ captionPhase: 'polishing', canSkipPolish: false }), {
+    primary: { label: '跳过润色', action: 'skip-polish', tone: 'ai', disabled: false },
+    showCancel: true,
+    showCaptionSkipPolish: true,
+  });
+  assert.deepEqual(deriveDictationControls({ captionPhase: 'transcribing', canSkipPolish: true }), {
+    primary: { label: '转写中…', action: null, tone: 'busy', disabled: true },
+    showCancel: true,
+    showCaptionSkipPolish: true,
+  });
+
+  const parsed = parseCaptionMessage({
+    type: 'caption',
+    phase: 'transcribing',
+    partialText: '测试',
+    canSkipPolish: true,
+  });
+  assert.equal(parsed.canSkipPolish, true);
+
+  const ctrl = createCaptionController();
+  const vm = ctrl.applyMessage(
+    { type: 'caption', phase: 'transcribing', partialText: '测试', canSkipPolish: true },
+    { now: 1000, connected: true, pageVisible: true, oledActive: false },
+  );
+  assert.equal(vm.canSkipPolish, true);
+});
+
+test('remote modules and app wiring preserve CSP safety and WebRTC input channel contract', () => {
+  const app = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  const trackpadSrc = readFileSync(new URL('../public/trackpad.js', import.meta.url), 'utf8');
+  const remoteSrc = readFileSync(new URL('../public/remote.js', import.meta.url), 'utf8');
+  const html = readFileSync(new URL('../public/mic.html', import.meta.url), 'utf8');
+  const css = readFileSync(new URL('../public/style.css', import.meta.url), 'utf8');
+
+  for (const [name, src] of [['app.js', app], ['trackpad.js', trackpadSrc], ['remote.js', remoteSrc]]) {
+    assert.doesNotMatch(src, /\.style\./, `${name} must not mutate .style.`);
+    assert.doesNotMatch(src, /\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/, `${name} must never inject HTML strings`);
+  }
+
+  assert.match(app, /pc\.createDataChannel\('input',\s*\{\s*ordered:\s*false,\s*maxRetransmits:\s*0\s*\}\)/);
+  assert.match(app, /noteRemoteActivity/);
+  assert.match(app, /forceReleaseDrag/);
+  assert.match(css, /touch-action:\s*none/);
+  assert.match(css, /100dvh/);
+  assert.match(css, /overscroll-behavior:\s*none/);
+  assert.match(html, /id="trackpad"/);
+  assert.match(html, /id="settings-drawer"/);
+  assert.match(html, /id="kbd-dock"/);
+});
