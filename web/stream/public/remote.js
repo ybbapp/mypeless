@@ -6,6 +6,7 @@ export const TRACKPAD_SENSITIVITY_KEY = 'mypeless.trackpadSensitivity';
 export const REMOTE_TEXT_MAX_RUNES = 512;
 export const REMOTE_APPS_MAX_ITEMS = 32;
 export const MODIFIER_DOUBLE_TAP_MS = 350;
+export const COMPOSITION_DEDUP_MS = 80;
 
 export const REMOTE_MODIFIERS = Object.freeze(['cmd', 'opt', 'ctrl', 'shift']);
 const MODIFIER_SET = new Set(REMOTE_MODIFIERS);
@@ -173,7 +174,7 @@ export function buildDictationMessage(action) {
 }
 
 export function buildActivateAppMessage(pid, bundleId) {
-  if (!Number.isInteger(pid) || pid < 0) return null;
+  if (!Number.isInteger(pid) || pid < 1) return null;
   if (typeof bundleId !== 'string' || !bundleId.trim()) return null;
   return { type: 'activate-app', pid, bundleId: bundleId.trim() };
 }
@@ -209,8 +210,8 @@ export function parseAppsMessage(raw) {
   const items = [];
   for (const item of raw.items) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const pid = Number(item.pid);
-    if (!Number.isInteger(pid) || pid < 0) continue;
+    const pid = typeof item.pid === 'boolean' ? Number.NaN : Number(item.pid);
+    if (!Number.isInteger(pid) || pid < 1) continue;
     const bundleId = sanitizeMetaLabel(item.bundleId, 200);
     if (!bundleId) continue;
     const name = sanitizeMetaLabel(item.name, 64) || bundleId;
@@ -316,9 +317,17 @@ export function createModifierController({ doubleTapMs = MODIFIER_DOUBLE_TAP_MS 
 export function createVirtualKeyboardController({
   modifiers = createModifierController(),
   onSend = () => {},
+  compositionDedupMs = COMPOSITION_DEDUP_MS,
 } = {}) {
   let isComposing = false;
   let lastHandledBackspaceAt = -Infinity;
+  let lastCompositionText = '';
+  let lastCompositionAt = -Infinity;
+
+  function clearCompositionDedup() {
+    lastCompositionText = '';
+    lastCompositionAt = -Infinity;
+  }
 
   function sendKeyWithActiveModifiers(keyName) {
     const msg = buildKeyMessage(keyName, modifiers.getActiveModifiers());
@@ -345,20 +354,33 @@ export function createVirtualKeyboardController({
 
     handleCompositionStart() {
       isComposing = true;
+      clearCompositionDedup();
     },
 
-    handleCompositionEnd(data = '') {
+    handleCompositionEnd(data = '', now = Date.now()) {
       isComposing = false;
-      const sent = sendTextAndConsumeModifiers(typeof data === 'string' ? data : '');
+      const text = typeof data === 'string' ? data : '';
+      const sent = sendTextAndConsumeModifiers(text);
+      if (sent) {
+        lastCompositionText = text;
+        lastCompositionAt = now;
+      } else {
+        clearCompositionDedup();
+      }
       return { clearInput: true, sent };
     },
 
-    handleInput({ data = '', inputType = '' } = {}, now = Date.now()) {
-      if (isComposing) {
+    handleInput({ data = '', inputType = '', isComposing: eventComposing = false } = {}, now = Date.now()) {
+      if (isComposing || eventComposing) {
         return { clearInput: false, sent: false };
       }
 
+      if (inputType === 'insertFromComposition') {
+        return { clearInput: true, sent: false };
+      }
+
       if (inputType === 'deleteContentBackward') {
+        clearCompositionDedup();
         if (now - lastHandledBackspaceAt > 40) {
           sendKeyWithActiveModifiers('backspace');
         }
@@ -368,6 +390,16 @@ export function createVirtualKeyboardController({
       if (typeof data !== 'string' || data.length === 0) {
         return { clearInput: true, sent: false };
       }
+
+      if (
+        lastCompositionText
+        && data === lastCompositionText
+        && now - lastCompositionAt <= compositionDedupMs
+      ) {
+        clearCompositionDedup();
+        return { clearInput: true, sent: false };
+      }
+      clearCompositionDedup();
 
       if (modifiers.hasAnyModifier() && Array.from(data).length === 1) {
         const normalized = normalizeKeyName(data);
@@ -392,6 +424,7 @@ export function createVirtualKeyboardController({
           // Let plain space flow through normal input/composition unless a modifier is armed.
           return { preventDefault: false, clearInput: false, sent: false };
         }
+        clearCompositionDedup();
         if (mapped === 'backspace') {
           lastHandledBackspaceAt = now;
         }
@@ -405,6 +438,7 @@ export function createVirtualKeyboardController({
     reset() {
       isComposing = false;
       lastHandledBackspaceAt = -Infinity;
+      clearCompositionDedup();
       modifiers.clearAll();
     },
   };
@@ -412,9 +446,10 @@ export function createVirtualKeyboardController({
 
 export function deriveDictationControls({
   captionPhase = 'idle',
-  canSkipPolish = false,
+  canSkipPolish,
 } = {}) {
-  const showCaptionSkipPolish = captionPhase === 'polishing' || Boolean(canSkipPolish);
+  const showCaptionSkipPolish = canSkipPolish === true
+    || (captionPhase === 'polishing' && canSkipPolish !== false);
 
   if (captionPhase === 'listening') {
     return {
@@ -431,6 +466,13 @@ export function deriveDictationControls({
     };
   }
   if (captionPhase === 'polishing') {
+    if (!showCaptionSkipPolish) {
+      return {
+        primary: { label: '润色中…', action: null, tone: 'busy', disabled: true },
+        showCancel: true,
+        showCaptionSkipPolish: false,
+      };
+    }
     return {
       primary: { label: '跳过润色', action: 'skip-polish', tone: 'ai', disabled: false },
       showCancel: true,
@@ -449,4 +491,48 @@ export function deriveDictationControls({
     showCancel: false,
     showCaptionSkipPolish,
   };
+}
+
+export function evaluateDictationClick({
+  action = '',
+  remoteEnabled = true,
+  remoteErrorCode = null,
+  controlReady = false,
+  muted = false,
+} = {}) {
+  const message = buildDictationMessage(action);
+  if (!message) {
+    return { allowed: false, shouldUnmute: false, message: null, notice: '' };
+  }
+  if (!remoteEnabled || remoteErrorCode === 'disabled') {
+    return {
+      allowed: false,
+      shouldUnmute: false,
+      message: null,
+      notice: 'Mac 端已关闭手机遥控',
+    };
+  }
+  if (!controlReady) {
+    return {
+      allowed: false,
+      shouldUnmute: false,
+      message: null,
+      notice: '控制通道未就绪，请稍候重试',
+    };
+  }
+  return {
+    allowed: true,
+    shouldUnmute: action === 'start' && Boolean(muted),
+    message,
+    notice: '',
+  };
+}
+
+export function isPeerHealthy(peer) {
+  if (!peer) return false;
+  if (peer.pcm?.readyState !== 'open') return false;
+  if (peer.inputBroken || peer.input?.readyState === 'closed' || peer.input?.readyState === 'closing') {
+    return false;
+  }
+  return peer.pc?.connectionState === 'connected';
 }

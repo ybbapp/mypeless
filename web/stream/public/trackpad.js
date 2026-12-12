@@ -229,6 +229,7 @@ export function createTrackpadController({
   let twoFingerLastMidX = 0;
   let twoFingerLastMidY = 0;
   let twoFingerMoved = false;
+  let twoFingerTapEligible = false;
   let rightClickEmitted = false;
 
   function clearPendingTap() {
@@ -322,7 +323,7 @@ export function createTrackpadController({
     if (mode === 'two-finger') {
       const withinTapTime = (time - twoFingerStartTime) <= twoFingerTapMaxMs;
       pointers.delete(id);
-      if (!cancelled && !twoFingerMoved && !rightClickEmitted && withinTapTime) {
+      if (!cancelled && twoFingerTapEligible && !twoFingerMoved && !rightClickEmitted && withinTapTime) {
         rightClickEmitted = true;
         onClick('right', 1);
       }
@@ -422,12 +423,18 @@ export function createTrackpadController({
       pointers.set(id, { id, x, y });
 
       if (pointers.size === 2 && mode !== 'cooldown') {
+        const firstMovedDist = activePointerId !== null ? Math.hypot(lastX - startX, lastY - startY) : 0;
+        const preMoved = mode === 'move'
+          || mode === 'edge-volume'
+          || mode === 'dragging'
+          || firstMovedDist >= tapMoveThresholdPx;
         clearDragHoldTimer();
         flushPendingTap();
         mode = 'two-finger';
         activePointerId = null;
         twoFingerStartTime = time;
         twoFingerMoved = false;
+        twoFingerTapEligible = !preMoved;
         rightClickEmitted = false;
         const mid = getTwoFingerMidpoint();
         if (mid) {
@@ -572,6 +579,7 @@ export function createTrackpadController({
       clearPendingTap();
       pointers.clear();
       activePointerId = null;
+      twoFingerTapEligible = false;
       const released = releaseDragIfActive();
       if (!released) mode = 'idle';
       emitState();
@@ -583,6 +591,7 @@ export function createTrackpadController({
       clearPendingTap();
       pointers.clear();
       activePointerId = null;
+      twoFingerTapEligible = false;
       const released = releaseDragIfActive();
       mode = 'idle';
       emitState();

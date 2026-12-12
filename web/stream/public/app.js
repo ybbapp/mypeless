@@ -49,6 +49,8 @@ import {
   createVirtualKeyboardController,
   deriveDictationControls,
   deriveRemoteBanner,
+  evaluateDictationClick,
+  isPeerHealthy,
   parseAppsMessage,
   parseRemoteErrorMessage,
   parseRemoteStateMessage,
@@ -316,7 +318,7 @@ function renderAppsBar() {
 function syncDictationAndCaptionSkip(vm = lastCaptionVm) {
   const dc = deriveDictationControls({
     captionPhase: vm?.phase ?? 'idle',
-    canSkipPolish: Boolean(vm?.canSkipPolish),
+    canSkipPolish: vm?.canSkipPolish,
   });
   dictationBtn.dataset.tone = dc.primary.tone;
   dictationBtn.disabled = dc.primary.disabled;
@@ -1186,7 +1188,7 @@ function closePeer(current) {
 }
 
 function healthy(current) {
-  return current.peer?.pcm.readyState === 'open' && current.peer.pc.connectionState === 'connected';
+  return isPeerHealthy(current.peer);
 }
 
 function retryPeer(current, peer, delay) {
@@ -1205,7 +1207,7 @@ async function startPeer(current) {
   const pcm = pc.createDataChannel('pcm16', { ordered: false, maxRetransmits: 0 });
   const control = pc.createDataChannel('control');
   const input = pc.createDataChannel('input', { ordered: false, maxRetransmits: 0 });
-  const peer = current.peer = { pc, pcm, control, input, pending: [], timer: null };
+  const peer = current.peer = { pc, pcm, control, input, pending: [], timer: null, inputBroken: false };
   setStatus('waiting', '已发现 Mac，正在建立局域网直连…');
   retryPeer(current, peer, 12000);
   pc.onicecandidate = ({ candidate }) => {
@@ -1230,6 +1232,10 @@ async function startPeer(current) {
   };
   pcm.onopen = () => {
     if (current.peer !== peer) return;
+    if (peer.inputBroken) {
+      retryPeer(current, peer, 1000);
+      return;
+    }
     hasConnectedOnce = true;
     phase = 'connected';
     statusDetail = liveDetailFor(current);
@@ -1245,9 +1251,12 @@ async function startPeer(current) {
     retryPeer(current, peer, 1000);
   };
   input.onclose = () => {
-    if (current.peer === peer) {
-      inputCoalescer.clear();
-      trackpad.forceReleaseDrag();
+    if (current.peer !== peer) return;
+    peer.inputBroken = true;
+    inputCoalescer.clear();
+    trackpad.forceReleaseDrag();
+    if (pcm.readyState === 'open') {
+      retryPeer(current, peer, 1000);
     }
   };
   control.onopen = () => {
@@ -1679,12 +1688,24 @@ remoteWorkspaceEl.addEventListener('click', event => {
 });
 
 dictationBtn.addEventListener('click', () => {
-  const action = dictationBtn.dataset.action;
-  if (!action) return;
-  if (action === 'start' && session?.muted) {
+  const decision = evaluateDictationClick({
+    action: dictationBtn.dataset.action ?? '',
+    remoteEnabled: remoteState.enabled,
+    remoteErrorCode,
+    controlReady: session?.peer?.control?.readyState === 'open',
+    muted: Boolean(session?.muted),
+  });
+  if (!decision.allowed) {
+    if (decision.notice) {
+      renderRemoteBanner();
+      showTrackpadHud(decision.notice);
+    }
+    return;
+  }
+  if (decision.shouldUnmute && session) {
     setMuted(session, false);
   }
-  sendControl(buildDictationMessage(action));
+  sendControl(decision.message);
 });
 
 dictationCancelBtn.addEventListener('click', () => {
@@ -1731,6 +1752,7 @@ kbdInput.addEventListener('input', event => {
   const res = virtualKeyboard.handleInput({
     data: event.data ?? kbdInput.value,
     inputType: event.inputType ?? '',
+    isComposing: Boolean(event.isComposing),
   });
   if (res.clearInput) kbdInput.value = '';
   renderModifiers();
