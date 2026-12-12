@@ -39,9 +39,14 @@ func WithBaseURL(base string) Option {
 	return func(s *Service) { s.base = base }
 }
 
+func WithMachineID(fn func() (string, error)) Option {
+	return func(s *Service) { s.machineID = fn }
+}
+
 type Service struct {
 	base              string
-	deviceID          string
+	machineID         func() (string, error)
+	secrets           domain.SecretStore
 	keepaliveInterval time.Duration
 	hostInfo          func() (string, []string)
 
@@ -74,6 +79,7 @@ func NewService(opts ...Option) *Service {
 	}
 	s := &Service{
 		base:              base,
+		machineID:         readMachineID,
 		keepaliveInterval: 25 * time.Second,
 		hostInfo:          localHostInfo,
 		closing:           make(chan struct{}),
@@ -84,6 +90,7 @@ func NewService(opts ...Option) *Service {
 	for _, opt := range opts {
 		opt(s)
 	}
+	s.state.HostName, s.state.LocalIPs = s.hostInfo()
 	return s
 }
 
@@ -92,18 +99,18 @@ func roomFor(token string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-func pairingURLs(base, id string) (invite, signal string, err error) {
+func pairingURLs(base, token string) (invite, signal string, err error) {
 	u, err := url.Parse(strings.TrimSpace(base))
 	if err != nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") ||
 		u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
 		(u.Scheme == "http" && u.Hostname() != "localhost" && u.Hostname() != "127.0.0.1" && u.Hostname() != "::1") {
 		return "", "", errors.New("invalid phone microphone service URL")
 	}
-	if _, err := hex.DecodeString(id); len(id) != 32 || err != nil || id != strings.ToLower(id) {
+	if _, err := hex.DecodeString(token); len(token) != 32 || err != nil || token != strings.ToLower(token) {
 		return "", "", errors.New("invalid phone microphone pairing code")
 	}
-	invite = u.JoinPath("m").String() + "#id=" + id
-	ws := u.JoinPath("api", "room", roomFor(id), "ws")
+	invite = u.JoinPath("m").String() + "#" + token
+	ws := u.JoinPath("api", "room", roomFor(token), "ws")
 	ws.Scheme = "wss"
 	if u.Scheme == "http" {
 		ws.Scheme = "ws"
@@ -112,8 +119,7 @@ func pairingURLs(base, id string) (invite, signal string, err error) {
 	return invite, ws.String(), nil
 }
 
-// Connect starts signaling for a fixed pairing code. Persist Snapshot().DeviceID
-// and pass it back after a restart to keep existing phone bookmarks working.
+// Connect starts signaling using a machine-derived or explicitly supplied code.
 func (s *Service) Connect(deviceID string) error {
 	s.lifecycle.Lock()
 	defer s.lifecycle.Unlock()
@@ -121,8 +127,9 @@ func (s *Service) Connect(deviceID string) error {
 		return context.Canceled
 	}
 	if deviceID == "" {
-		deviceID = s.deviceID
-		if deviceID == "" {
+		var err error
+		deviceID, err = s.machineToken()
+		if err != nil {
 			var random [16]byte
 			if _, err := rand.Read(random[:]); err != nil {
 				return err
@@ -130,8 +137,12 @@ func (s *Service) Connect(deviceID string) error {
 			deviceID = hex.EncodeToString(random[:])
 		}
 	}
+	return s.connect(deviceID)
+}
+
+func (s *Service) connect(deviceID string) error {
 	s.mu.Lock()
-	active := s.room != nil && s.room.ctx.Err() == nil && s.deviceID == deviceID
+	active := s.room != nil && s.room.ctx.Err() == nil && s.state.DeviceID == deviceID
 	s.mu.Unlock()
 	if active {
 		return nil
@@ -145,16 +156,14 @@ func (s *Service) Connect(deviceID string) error {
 		return errors.New("could not create phone microphone QR code")
 	}
 	s.disconnect()
-	s.deviceID = deviceID
-	hostName, localIPs := s.hostInfo()
 	ctx, cancel := context.WithCancel(context.Background())
 	room := &pairing{ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	s.mu.Lock()
 	s.room = room
-	s.state = domain.PhoneMicState{
-		Opening: true, DeviceID: deviceID, Invite: invite, QR: qr.Bitmap(),
-		HostName: hostName, LocalIPs: localIPs,
-	}
+	s.state.Opening = true
+	s.state.DeviceID = deviceID
+	s.state.Invite = invite
+	s.state.QR = qr.Bitmap()
 	s.notifyLocked()
 	s.mu.Unlock()
 	go s.run(room, signal, deviceID)
@@ -187,11 +196,12 @@ func (s *Service) Close() {
 }
 
 func (s *Service) disconnect() {
+	hostName, localIPs := s.hostInfo()
 	s.mu.Lock()
 	room := s.room
 	s.room = nil
 	s.setConnectedLocked(false)
-	s.state = domain.PhoneMicState{DeviceID: s.deviceID}
+	s.state = domain.PhoneMicState{HostName: hostName, LocalIPs: localIPs}
 	s.notifyLocked()
 	s.mu.Unlock()
 	if room != nil {

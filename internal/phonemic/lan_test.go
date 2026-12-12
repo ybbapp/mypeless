@@ -1,6 +1,8 @@
 package phonemic
 
 import (
+	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -141,7 +143,104 @@ func TestGatheringUsesNoSTUNOrTURNServer(t *testing.T) {
 	}
 }
 
-func TestFixedCodeReopensSameRoom(t *testing.T) {
+const testUUID = "12345678-1234-abcd-abcd-123456789abc"
+
+func testMachineID() (string, error) { return " " + testUUID + "\n", nil }
+
+type testSecretStore map[string][]byte
+
+func (store testSecretStore) Get(_ context.Context, key string) ([]byte, error) {
+	if value, ok := store[key]; ok {
+		return slices.Clone(value), nil
+	}
+	return nil, domain.ErrNotFound
+}
+
+func (store testSecretStore) Set(_ context.Context, key string, value []byte) error {
+	store[key] = slices.Clone(value)
+	return nil
+}
+
+func (store testSecretStore) Delete(_ context.Context, key string) error {
+	delete(store, key)
+	return nil
+}
+
+func TestMachineToken(t *testing.T) {
+	derive := func(store testSecretStore, machineID func() (string, error)) string {
+		t.Helper()
+		svc := NewService(WithMachineID(machineID), WithSecretStore(store))
+		t.Cleanup(svc.Close)
+		token, err := svc.machineToken()
+		if _, decodeErr := hex.DecodeString(token); err != nil || decodeErr != nil || len(token) != 32 ||
+			token != strings.ToLower(token) || strings.Contains(token, strings.ReplaceAll(testUUID, "-", "")) {
+			t.Fatal("invalid derived machine token")
+		}
+		return token
+	}
+	store := testSecretStore{}
+	token := derive(store, testMachineID)
+	if secret, err := hex.DecodeString(string(store[machineSecretKey])); err != nil || len(secret) != 32 {
+		t.Fatal("first use did not save a 256-bit secret")
+	}
+	if derive(store, func() (string, error) { return strings.ToUpper(testUUID), nil }) != token {
+		t.Fatal("same normalized UUID and persisted secret should restore the token")
+	}
+	if derive(testSecretStore{}, testMachineID) == token {
+		t.Fatal("changing the secret should change the token")
+	}
+	if derive(store, func() (string, error) { return "22345678-1234-ABCD-ABCD-123456789ABC", nil }) == token {
+		t.Fatal("changing the UUID should change the token")
+	}
+}
+
+func TestRotateReplacesRoom(t *testing.T) {
+	store := testSecretStore{}
+	fixture := newLoopbackWithKeepalive(t, 25*time.Second, WithSecretStore(store))
+	oldRoom, oldState := fixture.svc.room, fixture.svc.Snapshot()
+	oldSecret := string(store[machineSecretKey])
+	if err := fixture.svc.Rotate(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-oldRoom.done:
+	default:
+		t.Fatal("rotation returned before the old receiver shut down")
+	}
+	conn := receive(t, fixture.ctx, fixture.sockets).conn
+	t.Cleanup(func() { _ = conn.CloseNow() })
+	state := waitState(t, fixture.ctx, fixture.svc, func(state domain.PhoneMicState) bool { return state.Waiting })
+	if state.Invite == oldState.Invite || state.DeviceID == oldState.DeviceID || string(store[machineSecretKey]) == oldSecret {
+		t.Fatal("rotation did not replace the secret and invite")
+	}
+	restarted := NewService(WithMachineID(testMachineID), WithSecretStore(store))
+	t.Cleanup(restarted.Close)
+	if token, err := restarted.machineToken(); err != nil || token != state.DeviceID {
+		t.Fatal("a fresh service did not restore the rotated token")
+	}
+}
+
+func TestIdleHostInfo(t *testing.T) {
+	hostName, ips := "initial.local", []string{"192.168.1.10"}
+	svc := NewService(func(svc *Service) {
+		svc.hostInfo = func() (string, []string) { return hostName, ips }
+	})
+	t.Cleanup(svc.Close)
+	check := func() {
+		t.Helper()
+		state := svc.Snapshot()
+		if state.HostName != hostName || !slices.Equal(state.LocalIPs, ips) ||
+			state.DeviceID != "" || state.Invite != "" || len(state.QR) != 0 {
+			t.Fatal("idle state should retain only the current host information")
+		}
+	}
+	check()
+	hostName, ips = "updated.local", []string{"10.0.0.2"}
+	svc.Disconnect()
+	check()
+}
+
+func TestStatelessCodeReopensSameRoom(t *testing.T) {
 	fixture := newLoopback(t)
 	saved := fixture.svc.Snapshot()
 	if len(saved.DeviceID) != 32 || saved.Invite == "" || len(saved.QR) == 0 {
@@ -152,8 +251,9 @@ func TestFixedCodeReopensSameRoom(t *testing.T) {
 		t.Fatal("reusing the current code replaced an active room")
 	}
 	fixture.svc.Disconnect()
-	if fixture.svc.Snapshot().DeviceID != saved.DeviceID {
-		t.Fatal("disconnect forgot pairing code")
+	if state := fixture.svc.Snapshot(); state.DeviceID != "" || state.Invite != "" || len(state.QR) != 0 ||
+		state.HostName != saved.HostName || !slices.Equal(state.LocalIPs, saved.LocalIPs) {
+		t.Fatal("disconnect did not clear pairing information while retaining host information")
 	}
 	if err := fixture.svc.Connect(""); err != nil {
 		t.Fatal(err)
@@ -164,14 +264,14 @@ func TestFixedCodeReopensSameRoom(t *testing.T) {
 		t.Fatal("reconnect changed bookmarked invite")
 	}
 	fixture.svc.Close()
-	restarted := NewService(WithBaseURL(fixture.svc.base))
+	restarted := NewService(WithBaseURL(fixture.svc.base), WithMachineID(testMachineID))
 	t.Cleanup(restarted.Close)
-	if err := restarted.Connect(saved.DeviceID); err != nil {
+	if err := restarted.Connect(""); err != nil {
 		t.Fatal(err)
 	}
 	conn = receive(t, fixture.ctx, fixture.sockets).conn
 	t.Cleanup(func() { _ = conn.CloseNow() })
 	if reopened := waitState(t, fixture.ctx, restarted, func(state domain.PhoneMicState) bool { return state.Waiting }); reopened.Invite != saved.Invite {
-		t.Fatal("restoring the saved code changed bookmarked invite")
+		t.Fatal("a new service changed the machine-derived invite")
 	}
 }

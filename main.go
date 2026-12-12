@@ -7,7 +7,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -74,7 +73,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 
 	ctx, cancel := context.WithCancel(parent)
 	secrets := native.NewKeychainSecretStore(app)
-	phoneMic := phonemic.NewService()
+	phoneMic := phonemic.NewService(phonemic.WithSecretStore(secrets))
 	localAudio := audio.NewRecorder()
 	ctrl := pipeline.NewController(pipeline.Deps{
 		Store: store, Secrets: secrets,
@@ -178,13 +177,11 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	app.OnSecondInstance(func([]string, string) { showMain() })
 
 	startHotkeys()
-	if savedPhoneID := strings.TrimSpace(ctrl.Snapshot().Settings.PhoneMicID); savedPhoneID != "" {
-		go func() {
-			if err := phoneMic.Connect(savedPhoneID); err != nil {
-				log.Printf("auto-start phone microphone room: %v", err)
-			}
-		}()
-	}
+	go func() {
+		if err := phoneMic.Connect(""); err != nil {
+			log.Printf("auto-start phone microphone room: %v", err)
+		}
+	}()
 	if !ctrl.Snapshot().Settings.StartMinimized {
 		showMain()
 	}

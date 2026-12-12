@@ -31,7 +31,7 @@ func TestPairingCredentials(t *testing.T) {
 	link, fragment := parseInvite(t, invite)
 	ws, err := url.Parse(signal)
 	if err != nil || link.Scheme != "https" || link.Host != "mypeless.ybbapp.com" || link.Path != "/m" ||
-		link.RawQuery != "" || fragment.Get("id") != testCode || ws.Scheme != "wss" || ws.Host != link.Host ||
+		link.RawQuery != "" || link.Fragment != testCode || fragment != testCode || ws.Scheme != "wss" || ws.Host != link.Host ||
 		ws.Path != "/api/room/"+roomFor(testCode)+"/ws" || ws.RawQuery != "role=receiver" || strings.Contains(signal, testCode) {
 		t.Fatal("pairing code escaped the fragment or signaling protocol changed")
 	}
@@ -58,22 +58,18 @@ func TestPairingBaseURLOverrides(t *testing.T) {
 	link, fragment := parseInvite(t, invite)
 	ws, err := url.Parse(signal)
 	if err != nil || link.Host != "localhost:2345" || link.Path != "/prefix/m" ||
-		ws.Scheme != "ws" || ws.Path != "/prefix/api/room/"+roomFor(fragment.Get("id"))+"/ws" {
+		ws.Scheme != "ws" || ws.Path != "/prefix/api/room/"+roomFor(fragment)+"/ws" {
 		t.Fatal("explicit base URL did not override the environment")
 	}
 }
 
-func parseInvite(t *testing.T, invite string) (*url.URL, url.Values) {
+func parseInvite(t *testing.T, invite string) (*url.URL, string) {
 	t.Helper()
 	link, err := url.Parse(invite)
 	if err != nil {
 		t.Fatal("invalid invite")
 	}
-	fragment, err := url.ParseQuery(link.Fragment)
-	if err != nil {
-		t.Fatal("invalid invite fragment")
-	}
-	return link, fragment
+	return link, strings.TrimPrefix(link.Fragment, "id=")
 }
 
 func receive[T any](t *testing.T, ctx context.Context, ch <-chan T) T {
@@ -125,7 +121,7 @@ func newLoopback(t *testing.T) *loopback {
 	return newLoopbackWithKeepalive(t, 25*time.Second)
 }
 
-func newLoopbackWithKeepalive(t *testing.T, interval time.Duration) *loopback {
+func newLoopbackWithKeepalive(t *testing.T, interval time.Duration, opts ...Option) *loopback {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	t.Cleanup(cancel)
@@ -148,7 +144,7 @@ func newLoopbackWithKeepalive(t *testing.T, interval time.Duration) *loopback {
 		}
 	}))
 	t.Cleanup(server.Close)
-	svc := NewService(WithBaseURL(server.URL))
+	svc := NewService(append([]Option{WithBaseURL(server.URL), WithMachineID(testMachineID)}, opts...)...)
 	svc.keepaliveInterval = interval
 	svc.hostInfo = func() (string, []string) { return "elm.local", []string{"10.1.2.3", "192.168.1.10"} }
 	t.Cleanup(svc.Close)
@@ -610,9 +606,9 @@ func TestLiveSignalingHandshake(t *testing.T) {
 		t.Fatal("deployed service did not accept the receiver WebSocket")
 	}
 	link, fragment := parseInvite(t, state.Invite)
-	peerURL := url.URL{Scheme: "wss", Host: link.Host, Path: "/api/room/" + roomFor(fragment.Get("id")) + "/ws",
+	peerURL := url.URL{Scheme: "wss", Host: link.Host, Path: "/api/room/" + roomFor(fragment) + "/ws",
 		RawQuery: "role=sender"}
-	ws, _, err := websocket.Dial(ctx, peerURL.String(), &websocket.DialOptions{Subprotocols: []string{signalProtocol, fragment.Get("id")}})
+	ws, _, err := websocket.Dial(ctx, peerURL.String(), &websocket.DialOptions{Subprotocols: []string{signalProtocol, fragment}})
 	if err != nil {
 		t.Fatal("deployed service did not accept the sender WebSocket")
 	}
