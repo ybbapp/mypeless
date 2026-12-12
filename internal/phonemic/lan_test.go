@@ -1,7 +1,10 @@
 package phonemic
 
 import (
+	"errors"
 	"fmt"
+	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +13,46 @@ import (
 
 	"github.com/ybbapp/mypeless/internal/domain"
 )
+
+func TestLocalHostInfo(t *testing.T) {
+	hostname := func() (string, error) { return " \telm.local\n", nil }
+	interfaces := func() ([]net.Interface, error) {
+		return []net.Interface{
+			{Name: "wifi", Flags: net.FlagUp},
+			{Name: "ethernet", Flags: net.FlagUp},
+			{Name: "inactive"},
+			{Name: "loopback", Flags: net.FlagUp | net.FlagLoopback},
+			{Name: "unavailable", Flags: net.FlagUp},
+		}, nil
+	}
+	addrs := func(iface *net.Interface) ([]net.Addr, error) {
+		var addresses []string
+		switch iface.Name {
+		case "wifi":
+			addresses = []string{"192.168.1.10/24", "10.1.2.3/8", "8.8.8.8/24", "127.0.0.2/8", "fd00::1/64"}
+		case "ethernet":
+			addresses = []string{"172.31.0.2/24", "192.168.1.10/24", "169.254.1.2/16", "100.64.0.1/24"}
+		case "unavailable":
+			return nil, errors.New("no addresses")
+		default:
+			t.Fatalf("queried addresses on excluded interface %s", iface.Name)
+		}
+		result := make([]net.Addr, 0, len(addresses))
+		for _, address := range addresses {
+			ip, network, err := net.ParseCIDR(address)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result = append(result, &net.IPNet{IP: ip, Mask: network.Mask})
+		}
+		return result, nil
+	}
+	name, ips := readHostInfo(hostname, interfaces, addrs)
+	want := []string{"10.1.2.3", "169.254.1.2", "172.31.0.2", "192.168.1.10"}
+	if name != "elm.local" || !slices.Equal(ips, want) {
+		t.Fatalf("host info = %q %v, want elm.local %v", name, ips, want)
+	}
+}
 
 func TestLANCandidates(t *testing.T) {
 	for _, address := range []string{"10.1.2.3", "172.16.0.1", "172.31.0.1", "192.168.0.1", "169.254.1.2", "127.0.0.1", "::1", "fe80::1", "fc00::1", "fd00::1", "::ffff:10.1.2.3", "phone-01.local"} {

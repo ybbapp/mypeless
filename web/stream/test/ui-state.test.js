@@ -21,6 +21,7 @@ import {
   deriveBlackoutState,
   deriveViewModel,
   exitFullscreenSafe,
+  formatHostInfo,
   frameLevel,
   fullscreenTipText,
   getFullscreenElement,
@@ -29,10 +30,46 @@ import {
   isStandaloneDisplayMode,
   parsePairingInput,
   readAutoBlackoutPref,
+  renderConnectedHost,
   requestFullscreenSafe,
   smoothLevel,
   writeAutoBlackoutPref,
 } from '../public/ui-state.js';
+
+test('host-info formats the hostname and the first valid LAN IPv4 address', () => {
+  assert.equal(formatHostInfo({
+    type: 'host-info', hostName: ' 小明的 Mac.local ', localIPs: ['8.8.8.8', '192.168.1.10', '10.1.2.3'],
+  }), '已连接 Mac：小明的 Mac.local · 192.168.1.10');
+  assert.equal(formatHostInfo({ type: 'host-info', hostName: 'elm.local', localIPs: [] }), '已连接 Mac：elm.local');
+  for (const ip of ['10.1.2.3', '172.16.0.1', '172.31.0.1', '169.254.1.2']) {
+    assert.equal(formatHostInfo({ type: 'host-info', hostName: '', localIPs: [ip] }), `已连接 Mac：${ip}`);
+  }
+});
+
+test('host-info ignores invalid strings, markup, non-LAN IPs and unrelated messages', () => {
+  const localIPs = [null, 123, '127.0.0.1', '8.8.8.8', '100.64.0.1', '10.0.0.256', '010.0.0.1',
+    '10.0.0.1\n', '::1', 'fd00::1', '192.168.1.10<img>'];
+  for (const hostName of [null, {}, '<img src=x onerror=alert(1)>', 'elm\u202elocal', 'a'.repeat(254)]) {
+    assert.equal(formatHostInfo({ type: 'host-info', hostName, localIPs }), '');
+  }
+  assert.equal(formatHostInfo({ type: 'host-info', localIPs: '192.168.1.10' }), '');
+  assert.equal(formatHostInfo({ type: 'mute', hostName: 'elm.local' }), '');
+  assert.equal(formatHostInfo(null), '');
+});
+
+test('status card and OLED show host info as text only while connected', () => {
+  const statusCard = Object.seal({ textContent: '', hidden: true });
+  const oledHint = Object.seal({ textContent: '', hidden: true });
+  const text = formatHostInfo({ type: 'host-info', hostName: 'elm.local', localIPs: ['192.168.1.10'] });
+  renderConnectedHost('connected', text, statusCard, oledHint);
+  for (const target of [statusCard, oledHint]) {
+    assert.deepEqual(target, { textContent: '已连接 Mac：elm.local · 192.168.1.10', hidden: false });
+  }
+  for (const [phase, hostText] of [['waiting', text], ['disconnected', text], ['connected', undefined]]) {
+    renderConnectedHost(phase, hostText, statusCard, oledHint);
+    for (const target of [statusCard, oledHint]) assert.deepEqual(target, { textContent: '', hidden: true });
+  }
+});
 
 test('parsePairingInput accepts raw codes, uppercase hex, hashes, and full invite URLs', () => {
   const code = '0123456789abcdef0123456789abcdef';

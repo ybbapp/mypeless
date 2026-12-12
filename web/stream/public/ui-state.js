@@ -1,3 +1,4 @@
+import { lanAddress } from './lan.js';
 import { pairingCode } from './room.js';
 
 export const METER_BARS = 20;
@@ -399,6 +400,26 @@ export function computePixelShift(
     row,
     index,
   };
+}
+
+export function formatHostInfo(info) {
+  if (info?.type !== 'host-info') return '';
+  const name = typeof info.hostName === 'string' ? info.hostName.trim() : '';
+  const host = name.length <= 253 && /^[\p{L}\p{N}][\p{L}\p{N}\p{M}_. -]*$/u.test(name) ? name : '';
+  const ip = Array.isArray(info.localIPs) ? info.localIPs.find(value =>
+    typeof value === 'string' && value === value.trim() &&
+    /^(?:(?:0|[1-9]\d{0,2})\.){3}(?:0|[1-9]\d{0,2})$/.test(value) &&
+    !value.startsWith('127.') && lanAddress(value)) : '';
+  const details = [host, ip].filter(Boolean).join(' · ');
+  return details ? `已连接 Mac：${details}` : '';
+}
+
+export function renderConnectedHost(phase, hostText, ...targets) {
+  const text = phase === 'connected' ? hostText ?? '' : '';
+  for (const target of targets) {
+    target.textContent = text;
+    target.hidden = !text;
+  }
 }
 
 export function deriveViewModel({

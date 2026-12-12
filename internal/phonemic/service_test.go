@@ -3,6 +3,7 @@ package phonemic
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -149,6 +150,7 @@ func newLoopbackWithKeepalive(t *testing.T, interval time.Duration) *loopback {
 	t.Cleanup(server.Close)
 	svc := NewService(WithBaseURL(server.URL))
 	svc.keepaliveInterval = interval
+	svc.hostInfo = func() (string, []string) { return "elm.local", []string{"10.1.2.3", "192.168.1.10"} }
 	t.Cleanup(svc.Close)
 	if err := svc.Connect(""); err != nil {
 		t.Fatal(err)
@@ -250,18 +252,36 @@ func TestPhoneMicPairingPCMAndControl(t *testing.T) {
 	l := newLoopback(t)
 	phone := newSender(t)
 	control := phone.control
+	hostMessages := make(chan hostInfoMessage, 1)
 	control.OnMessage(func(msg webrtc.DataChannelMessage) {
 		switch string(msg.Data) {
 		case `{"type":"mute","muted":true}`:
 			_ = control.SendText(`{"type":"mute-state","muted":true}`)
 		case `{"type":"mute","muted":false}`:
 			_ = control.SendText(`{"type":"mute-state","muted":false}`)
+		default:
+			var info hostInfoMessage
+			if msg.IsString && json.Unmarshal(msg.Data, &info) == nil && info.Type == "host-info" {
+				hostMessages <- info
+			}
 		}
 	})
+	wantIPs := []string{"10.1.2.3", "192.168.1.10"}
+	waiting := l.svc.Snapshot()
+	if waiting.HostName != "elm.local" || !slices.Equal(waiting.LocalIPs, wantIPs) {
+		t.Fatalf("waiting host info: %q %v", waiting.HostName, waiting.LocalIPs)
+	}
+	waiting.LocalIPs[0] = "8.8.8.8"
 	devices := l.svc.WatchDevices(l.ctx)
 	l.send(t, signalMessage{Type: "ready"})
 	l.negotiate(t, phone)
 	state := waitState(t, l.ctx, l.svc, func(s domain.PhoneMicState) bool { return s.Connected && s.Control })
+	if state.HostName != "elm.local" || !slices.Equal(state.LocalIPs, wantIPs) {
+		t.Fatalf("connected host info: %q %v", state.HostName, state.LocalIPs)
+	}
+	if info := receive(t, l.ctx, hostMessages); info.HostName != state.HostName || !slices.Equal(info.LocalIPs, state.LocalIPs) {
+		t.Fatalf("control host info: %+v", info)
+	}
 	if state.Route != "lan" || !lanAddress(state.PeerIP) {
 		t.Fatal("connected without a verified LAN route")
 	}

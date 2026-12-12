@@ -438,6 +438,12 @@ type controlMessage struct {
 	Muted *bool  `json:"muted,omitempty"`
 }
 
+type hostInfoMessage struct {
+	Type     string   `json:"type"`
+	HostName string   `json:"hostName"`
+	LocalIPs []string `json:"localIPs"`
+}
+
 func (s *Service) SetMuted(muted bool) error {
 	return s.sendControl(controlMessage{Type: "mute", Muted: &muted})
 }
@@ -489,19 +495,28 @@ func (s *Service) attachChannel(room *pairing, p *peer, dc *webrtc.DataChannel) 
 		return
 	}
 	*slot = dc
+	hostInfo := hostInfoMessage{Type: "host-info", HostName: s.state.HostName, LocalIPs: s.state.LocalIPs}
 	s.mu.Unlock()
 
-	update := func() {
+	update := func() bool {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if s.room == room && room.peer == p {
-			if s.updateMediaStateLocked(p) {
-				s.notifyLocked()
+		if s.room != room || room.peer != p {
+			return false
+		}
+		if s.updateMediaStateLocked(p) {
+			s.notifyLocked()
+		}
+		return true
+	}
+	dc.OnClose(func() { update() })
+	dc.OnOpen(func() {
+		if update() && dc.Label() == "control" {
+			if data, err := json.Marshal(hostInfo); err == nil {
+				_ = dc.SendText(string(data))
 			}
 		}
-	}
-	dc.OnClose(update)
-	dc.OnOpen(update)
+	})
 	update()
 }
 

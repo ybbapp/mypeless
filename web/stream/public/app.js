@@ -12,11 +12,13 @@ import {
   createBlackoutFullscreenController,
   deriveBlackoutState,
   deriveViewModel,
+  formatHostInfo,
   frameLevel,
   fullscreenTipText,
   isStandaloneDisplayMode,
   parsePairingInput,
   readAutoBlackoutPref,
+  renderConnectedHost,
   smoothLevel,
   writeAutoBlackoutPref,
 } from './ui-state.js';
@@ -273,6 +275,10 @@ function syncBlackoutState() {
   }
 }
 
+function renderHostInfo() {
+  renderConnectedHost(phase, session?.peer?.hostText, el('mac-host'), el('oled-host'));
+}
+
 function render() {
   const vm = deriveViewModel({
     phase,
@@ -290,6 +296,7 @@ function render() {
   el('status-card').dataset.tone = vm.tone;
   el('status-label').textContent = vm.statusLabel;
   el('status').textContent = statusDetail;
+  renderHostInfo();
 
   const connectBtn = el('connect');
   connectBtn.hidden = !vm.showPrimaryAction;
@@ -533,7 +540,10 @@ async function startPeer(current) {
     render();
   };
   pcm.onclose = () => {
-    if (current.peer === peer) retryPeer(current, peer, 1000);
+    if (current.peer !== peer) return;
+    peer.hostText = '';
+    renderHostInfo();
+    retryPeer(current, peer, 1000);
   };
   control.onopen = () => {
     if (current.peer === peer) setMuted(current, current.muted);
@@ -543,6 +553,10 @@ async function startPeer(current) {
     try {
       const message = JSON.parse(data);
       if (message.type === 'mute' && typeof message.muted === 'boolean') setMuted(current, message.muted);
+      if (message.type === 'host-info' && (pcm.readyState === 'connecting' || pcm.readyState === 'open')) {
+        peer.hostText = formatHostInfo(message);
+        renderHostInfo();
+      }
     } catch { /* Ignore malformed control messages. */ }
   };
   await pc.setLocalDescription(await pc.createOffer());
@@ -624,6 +638,7 @@ function openSocket(current) {
 function stop({ reset = false } = {}) {
   const current = session;
   session = null;
+  renderHostInfo();
   if (current) {
     if (reset) signal(current, { type: 'control', action: 'reset' });
     clearTimeout(current.timer);

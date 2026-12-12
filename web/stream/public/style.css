@@ -327,6 +327,17 @@ h1 {
   line-height: 1.5;
 }
 
+.mac-host,
+.oled-host {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.mac-host {
+  font-size: var(--text-sm);
+  color: var(--text);
+}
+
 /* Audio Level Meter */
 .meter-box {
   background: var(--surface-subtle);
@@ -877,6 +888,12 @@ html.oled-blackout .status-dot {
   margin: 0;
   font-size: var(--text-xs);
   color: rgba(255, 255, 255, 0.18);
+}
+
+.oled-host {
+  max-width: min(24rem, 65vw);
+  font-size: var(--text-xs);
+  color: rgba(255, 255, 255, 0.28);
 }
 
 @media (prefers-reduced-motion: reduce) {

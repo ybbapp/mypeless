@@ -5,7 +5,9 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,6 +20,45 @@ import (
 )
 
 var mdnsName = regexp.MustCompile(`(?i)^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.local$`)
+
+func localHostInfo() (hostName string, ips []string) {
+	return readHostInfo(os.Hostname, net.Interfaces, (*net.Interface).Addrs)
+}
+
+func readHostInfo(hostname func() (string, error), interfaces func() ([]net.Interface, error), addrs func(*net.Interface) ([]net.Addr, error)) (string, []string) {
+	name, err := hostname()
+	if err != nil {
+		name = ""
+	}
+	ips := []string{}
+	seen := make(map[netip.Addr]struct{})
+	ifaces, err := interfaces()
+	if err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			addresses, err := addrs(&iface)
+			if err != nil {
+				continue
+			}
+			for _, address := range addresses {
+				text, _, _ := strings.Cut(address.String(), "/")
+				ip, err := netip.ParseAddr(text)
+				ip = ip.Unmap()
+				if err != nil || !ip.Is4() || !(ip.IsPrivate() || ip.IsLinkLocalUnicast()) {
+					continue
+				}
+				if _, exists := seen[ip]; !exists {
+					seen[ip] = struct{}{}
+					ips = append(ips, ip.String())
+				}
+			}
+		}
+	}
+	slices.Sort(ips)
+	return strings.TrimSpace(name), ips
+}
 
 func isMDNS(address string) bool { return mdnsName.MatchString(address) }
 

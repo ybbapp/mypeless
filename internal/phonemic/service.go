@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -42,6 +43,7 @@ type Service struct {
 	base              string
 	deviceID          string
 	keepaliveInterval time.Duration
+	hostInfo          func() (string, []string)
 
 	lifecycle        sync.Mutex // serializes room replacement and shutdown
 	closed           bool
@@ -73,6 +75,7 @@ func NewService(opts ...Option) *Service {
 	s := &Service{
 		base:              base,
 		keepaliveInterval: 25 * time.Second,
+		hostInfo:          localHostInfo,
 		closing:           make(chan struct{}),
 		changes:           make(map[chan struct{}]struct{}),
 		devices:           make(map[chan struct{}]struct{}),
@@ -143,11 +146,15 @@ func (s *Service) Connect(deviceID string) error {
 	}
 	s.disconnect()
 	s.deviceID = deviceID
+	hostName, localIPs := s.hostInfo()
 	ctx, cancel := context.WithCancel(context.Background())
 	room := &pairing{ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	s.mu.Lock()
 	s.room = room
-	s.state = domain.PhoneMicState{Opening: true, DeviceID: deviceID, Invite: invite, QR: qr.Bitmap()}
+	s.state = domain.PhoneMicState{
+		Opening: true, DeviceID: deviceID, Invite: invite, QR: qr.Bitmap(),
+		HostName: hostName, LocalIPs: localIPs,
+	}
 	s.notifyLocked()
 	s.mu.Unlock()
 	go s.run(room, signal, deviceID)
@@ -197,7 +204,9 @@ func (s *Service) disconnect() {
 func (s *Service) Snapshot() domain.PhoneMicState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.state
+	state := s.state
+	state.LocalIPs = slices.Clone(state.LocalIPs)
+	return state
 }
 
 // Watch signals that Snapshot has changed. Slow subscribers may skip updates.
