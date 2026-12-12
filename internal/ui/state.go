@@ -834,6 +834,10 @@ func (s *appState) saveFailedMessage(err error) string {
 }
 
 func (s *appState) updateSettings(next domain.Settings, onSuccess func()) {
+	s.updateSettingsWithError(next, onSuccess, nil)
+}
+
+func (s *appState) updateSettingsWithError(next domain.Settings, onSuccess, onError func()) {
 	if next.STT.Provider == "" || next.STT.Provider == domain.STTAppleSpeech {
 		if strings.TrimSpace(next.STT.Language) == "" {
 			lang := next.Language
@@ -863,6 +867,9 @@ func (s *appState) updateSettings(next domain.Settings, onSuccess func()) {
 		s.post(func() {
 			if err != nil {
 				s.toastError(s.saveFailedMessage(err))
+				if onError != nil {
+					onError()
+				}
 				return
 			}
 			s.settingsDraft.Set(next)
@@ -870,6 +877,46 @@ func (s *appState) updateSettings(next domain.Settings, onSuccess func()) {
 			if onSuccess != nil {
 				onSuccess()
 			}
+		})
+	})
+}
+
+func (s *appState) setPhoneRemoteEnabled(enabled bool, onError func()) {
+	next := s.snap.Peek().Settings
+	next.DisablePhoneRemote = !enabled
+	if !s.settingsDirty.Peek() {
+		s.updateSettingsWithError(next, nil, onError)
+		return
+	}
+	// Preserve any unsaved settingsDraft edits and dirty flag while persisting DisablePhoneRemote immediately.
+	if s.ctrl == nil {
+		s.snap.Update(func(sn domain.AppSnapshot) domain.AppSnapshot {
+			sn.Settings.DisablePhoneRemote = !enabled
+			return sn
+		})
+		s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
+			cfg.DisablePhoneRemote = !enabled
+			return cfg
+		})
+		return
+	}
+	s.runAsync(func() {
+		err := s.ctrl.UpdateSettings(s.ctx, next)
+		if err != nil {
+			log.Printf("update phone remote setting: %v", err)
+		}
+		s.post(func() {
+			if err != nil {
+				s.toastError(s.saveFailedMessage(err))
+				if onError != nil {
+					onError()
+				}
+				return
+			}
+			s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
+				cfg.DisablePhoneRemote = !enabled
+				return cfg
+			})
 		})
 	})
 }

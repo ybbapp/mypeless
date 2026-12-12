@@ -150,6 +150,14 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 		return false
 	})
 	expanded := mygoui.NewSignal(alwaysExpanded)
+	remoteAllowed := mygoui.NewSignal(!s.snap.Peek().Settings.DisablePhoneRemote)
+	mygoui.Watch(func() bool {
+		return !s.snap.Get().Settings.DisablePhoneRemote
+	}, func(enabled, _ bool) {
+		if remoteAllowed.Peek() != enabled {
+			remoteAllowed.Set(enabled)
+		}
+	})
 
 	shouldShowBody := func() bool {
 		if alwaysExpanded || expanded.Get() || !hasLocalMic.Get() {
@@ -244,6 +252,20 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 					}
 				})
 
+				mygoui.Show(func() bool { return s.phoneState.Get().Connected }, func() {
+					reactiveStatusBadge(func() string {
+						if !s.snap.Get().Settings.DisablePhoneRemote {
+							return msg("remoteOn")
+						}
+						return msg("remotePaused")
+					}, func() badgeTone {
+						if !s.snap.Get().Settings.DisablePhoneRemote {
+							return toneSuccess
+						}
+						return toneWarning
+					})
+				})
+
 				if !alwaysExpanded {
 					mygoui.Show(func() bool {
 						return hasLocalMic.Get() && !s.phoneState.Get().Connected
@@ -277,6 +299,8 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 				})
 			})
 
+			renderPhoneMicRemoteSection(s, msg, remoteAllowed)
+
 			mygoui.Show(func() bool { return s.phoneState.Get().ErrorKey != "" }, func() {
 				mygoui.Row().Style(
 					style.Padding(8, 12),
@@ -295,6 +319,67 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 						style.TextColor(style.LightDark(lightTokens.Danger, darkTokens.Danger)),
 					)
 				})
+			})
+		})
+	})
+}
+
+func renderPhoneMicRemoteSection(
+	s *appState,
+	msg func(string, ...any) string,
+	remoteAllowed *mygoui.Signal[bool],
+) {
+	mygoui.Column().Style(style.Gap(8)).Children(func() {
+		mygoui.Row().Style(
+			subtleCardStyle,
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Justify(style.SpaceBetween),
+			style.Gap(12),
+		).Children(func() {
+			mygoui.Column().Style(style.Gap(2), style.Grow(1), style.Width(0)).Children(func() {
+				mygoui.Text(msg("remoteTitle")).Style(style.FontSize(13), style.FontWeight(style.Medium))
+				mygoui.Text(msg("remoteDesc")).Style(mutedTextStyle)
+			})
+			mygoui.Switch(remoteAllowed, "").
+				Label(msg("remoteTitle")).
+				OnChange(func() {
+					s.setPhoneRemoteEnabled(remoteAllowed.Peek(), func() {
+						remoteAllowed.Set(!s.snap.Peek().Settings.DisablePhoneRemote)
+					})
+				})
+		})
+
+		mygoui.Show(func() bool {
+			return !s.snap.Get().Settings.DisablePhoneRemote &&
+				s.permStatus.Get().Accessibility != domain.PermissionGranted
+		}, func() {
+			mygoui.Row().Style(
+				style.Direction(style.Horizontal),
+				style.Align(style.Center),
+				style.Justify(style.SpaceBetween),
+				style.Padding(10, 12),
+				style.Radius(9),
+				style.BorderWidth(1),
+				style.Gap(10),
+				style.Wrap(true),
+				style.Dynamic(func() style.Attr {
+					fg, bg := toneColors(mygoui.Current().Theme().Dark, toneWarning)
+					return style.Of(style.Background(bg), style.BorderColor(fg.Alpha(0.35)))
+				}),
+			).Children(func() {
+				mygoui.Column().Style(style.Gap(2), style.Grow(1), style.Width(0)).Children(func() {
+					mygoui.Text(msg("remoteAccessibilityTitle")).Style(
+						style.FontSize(12.5),
+						style.FontWeight(style.Semibold),
+						style.TextColor(style.LightDark(lightTokens.Warning, darkTokens.Warning)),
+					)
+					mygoui.Text(msg("remoteAccessibilityHint")).Style(mutedTextStyle)
+				})
+				mygoui.Button(msg("remoteOpenSettings")).
+					Label(msg("remoteOpenSettings")).
+					Style(style.Padding(5, 10), style.NoShrink(true)).
+					OnClick(func() { s.openPermissionSettings(domain.PermissionAccessibility) })
 			})
 		})
 	})
