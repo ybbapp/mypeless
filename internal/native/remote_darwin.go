@@ -99,14 +99,22 @@ func (api *mouseAPI) constrain(pos point) (point, error) {
 	if api.displays(uint32(len(ids)), &ids[0], &count) != 0 || count == 0 {
 		return point{}, errEvent
 	}
-	low := point{math.Inf(1), math.Inf(1)}
-	high := point{math.Inf(-1), math.Inf(-1)}
+	var nearest point
+	best := math.Inf(1)
 	for _, id := range ids[:count] {
 		rect := api.bounds(id)
-		low = point{min(low.X, rect.X), min(low.Y, rect.Y)}
-		high = point{max(high.X, rect.X+rect.Width-1), max(high.Y, rect.Y+rect.Height-1)}
+		candidate := point{
+			max(rect.X, min(pos.X, rect.X+rect.Width-1)),
+			max(rect.Y, min(pos.Y, rect.Y+rect.Height-1)),
+		}
+		if candidate == pos {
+			return pos, nil
+		}
+		if distance := math.Hypot(candidate.X-pos.X, candidate.Y-pos.Y); distance < best {
+			nearest, best = candidate, distance
+		}
 	}
-	return point{max(low.X, min(pos.X, high.X)), max(low.Y, min(pos.Y, high.Y))}, nil
+	return nearest, nil
 }
 
 func (desk *macDesktop) postMouse(api *mouseAPI, kind, button uint32, click int64, delta point) error {

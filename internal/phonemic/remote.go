@@ -23,6 +23,7 @@ type remoteSession struct {
 	input                  bool
 	enabled, accessibility bool
 	apps                   []domain.RemoteAppInfo
+	appRevision            uint64
 }
 
 func (s *Service) SetRemote(desktop domain.RemoteDesktop, dictate func(context.Context, domain.RemoteDictationAction) error) {
@@ -59,6 +60,7 @@ func (remote *remoteSession) release() {
 }
 
 func (remote *remoteSession) reset() {
+	remote.appRevision++
 	remote.release()
 	remote.control = nil
 	remote.apps = nil
@@ -123,13 +125,17 @@ func (s *Service) RefreshRemoteApps() {
 }
 
 func (remote *remoteSession) refreshApps(ctx context.Context) {
-	var items []domain.RemoteAppInfo
+	remote.appRevision++
+	items := []domain.RemoteAppInfo{}
 	if remote.enabled {
-		var err error
-		items, err = remote.desktop.ListRunningApps(ctx)
-		if err != nil {
+		desk, revision := remote.desktop, remote.appRevision
+		remote.mu.Unlock()
+		apps, err := desk.ListRunningApps(ctx)
+		remote.mu.Lock()
+		if err != nil || revision != remote.appRevision {
 			return
 		}
+		items = apps
 	}
 	if remote.apps != nil && slices.Equal(remote.apps, items) {
 		return
@@ -144,11 +150,11 @@ type inputLimit struct {
 	count int
 }
 
-func (limit *inputLimit) allow(now time.Time) bool {
+func (limit *inputLimit) allow(now time.Time, maximum int) bool {
 	if now.Sub(limit.start) >= time.Second {
 		limit.start, limit.count = now, 0
 	}
-	if limit.count >= 150 {
+	if limit.count >= maximum {
 		return false
 	}
 	limit.count++
@@ -239,7 +245,7 @@ func validKey(key string) bool {
 
 func (s *Service) receiveInput(room *pairing, sender *peer, dc *webrtc.DataChannel, data []byte) {
 	s.mu.Lock()
-	allowed := s.room == room && room.peer == sender && sender.input == dc && sender.limit.allow(time.Now())
+	allowed := s.room == room && room.peer == sender && sender.input == dc && sender.limit.allow(time.Now(), 150)
 	s.mu.Unlock()
 	if !allowed {
 		return
@@ -271,27 +277,34 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 		remote.send(map[string]string{"type": "remote-error", "code": "disabled"})
 		return
 	}
-	if errors.Is(remote.execute(sender.ctx, msg), domain.ErrPermissionRequired) {
+	control := remote.control
+	err := remote.execute(sender.ctx, msg)
+	if remote.control != control || !remote.enabled || sender.ctx.Err() != nil {
+		return
+	}
+	if errors.Is(err, domain.ErrPermissionRequired) {
 		remote.send(map[string]string{"type": "remote-error", "code": "permission_required"})
+	} else if err == nil && msg.Type == "activate-app" {
+		remote.refreshApps(sender.ctx)
 	}
 }
 
 func (remote *remoteSession) execute(ctx context.Context, msg remoteCommand) error {
-	desk := remote.desktop
+	desk, dictate, accessibility := remote.desktop, remote.dictate, remote.accessibility
+	if msg.Type != "mouse-down" {
+		remote.mu.Unlock()
+		defer remote.mu.Lock()
+	}
 	switch msg.Type {
 	case "dictation":
-		if remote.dictate != nil {
-			return remote.dictate(ctx, domain.RemoteDictationAction(msg.Action))
+		if dictate != nil {
+			return dictate(ctx, domain.RemoteDictationAction(msg.Action))
 		}
 		return nil
 	case "activate-app":
-		if err := desk.ActivateApp(ctx, msg.PID, msg.BundleID); err != nil {
-			return err
-		}
-		remote.refreshApps(ctx)
-		return nil
+		return desk.ActivateApp(ctx, msg.PID, msg.BundleID)
 	}
-	if !remote.accessibility {
+	if !accessibility {
 		return domain.ErrPermissionRequired
 	}
 	switch msg.Type {

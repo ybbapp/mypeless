@@ -15,6 +15,7 @@ import (
 type fakeRemote struct {
 	calls  chan string
 	active bool
+	resume chan struct{}
 }
 
 func (desk *fakeRemote) MoveMouse(_ context.Context, dx, dy float64) error {
@@ -47,6 +48,9 @@ func (desk *fakeRemote) PressKey(_ context.Context, key string, mods []domain.Re
 }
 func (desk *fakeRemote) TypeRemoteText(_ context.Context, text string) error {
 	desk.calls <- text
+	if text == "slow" {
+		<-desk.resume
+	}
 	return nil
 }
 func (desk *fakeRemote) SendMediaKey(_ context.Context, action domain.RemoteMediaAction) error {
@@ -65,7 +69,8 @@ func (desk *fakeRemote) ActivateApp(_ context.Context, pid int, bundle string) e
 func TestRemoteLoopback(t *testing.T) {
 	loop := newLoopback(t)
 	service := loop.svc
-	desk := &fakeRemote{calls: make(chan string, 32)}
+	desk := &fakeRemote{calls: make(chan string, 32), resume: make(chan struct{})}
+	defer close(desk.resume)
 	service.SetRemote(desk, func(_ context.Context, action domain.RemoteDictationAction) error {
 		desk.calls <- string(action)
 		return nil
@@ -150,13 +155,56 @@ func TestRemoteLoopback(t *testing.T) {
 			called(action)
 		}
 	}
-	service.SetRemoteState(false, true)
+	service.mu.Lock()
+	room := service.room
+	sender := room.peer
+	hostControl := sender.control
+	sender.controlRate = inputLimit{start: time.Now(), count: 59}
+	service.mu.Unlock()
+	for _, data := range []string{
+		`{"type":"mouse-down","button":"left"}`,
+		`{"type":"text","text":"over limit"}`,
+		`{"type":"mute-state","muted":true}`,
+		`{"type":"mouse-up","button":"left"}`,
+	} {
+		service.receiveControl(room, sender, hostControl, []byte(data))
+	}
+	called("down left")
+	called("up left")
+	if !service.Snapshot().Muted {
+		t.Fatal("mute-state was rate limited")
+	}
+	service.mu.Lock()
+	sender.controlRate = inputLimit{}
+	service.mu.Unlock()
+	send(control, `{"type":"mouse-down","button":"left"}`)
+	called("down left")
+	send(control, `{"type":"text","text":"slow"}`)
+	called("slow")
+	disabled := make(chan struct{})
+	go func() {
+		service.SetRemoteState(false, true)
+		close(disabled)
+	}()
+	select {
+	case <-disabled:
+	case <-time.After(time.Second):
+		t.Fatal("disable waited for text entry")
+	}
 	called("release")
-	if expect("remote-state").Enabled || len(expect("apps").Items) != 0 {
+	if expect("remote-state").Enabled {
 		t.Fatal("disabled state")
 	}
-	send(control, `{"type":"mute-state","muted":true}`)
-	waitState(t, loop.ctx, service, func(state domain.PhoneMicState) bool { return state.Muted })
+	if items := expect("apps").Items; items == nil || len(items) != 0 {
+		t.Fatal("expected empty apps array")
+	}
+	send(input, `{"t":"m","dx":2,"dy":1}`)
+	if expect("remote-error").Code != "disabled" {
+		t.Fatal("input not rejected during slow command")
+	}
+	desk.resume <- struct{}{}
+	send(control, `{"type":"mute-state","muted":false}`)
+	waitState(t, loop.ctx, service, func(state domain.PhoneMicState) bool { return !state.Muted })
 	send(control, `{"type":"dictation","action":"start"}`)
 	send(input, `{"t":"m","dx":2,"dy":1}`)
 	for range 2 {
@@ -175,8 +223,11 @@ func TestRemoteLoopback(t *testing.T) {
 	expect("remote-state")
 	send(control, `{"type":"mouse-down","button":"right"}`)
 	called("down right")
+	send(control, `{"type":"text","text":"slow"}`)
+	called("slow")
 	loop.send(t, signalMessage{Type: "control", Action: "reset"})
 	called("release")
+	desk.resume <- struct{}{}
 	control, _ = connect()
 	send(control, `{"type":"mouse-down","button":"left"}`)
 	called("down left")
@@ -199,11 +250,11 @@ func TestRemoteValidation(t *testing.T) {
 	var limit inputLimit
 	now := time.Now()
 	for range 150 {
-		if !limit.allow(now) {
+		if !limit.allow(now, 150) {
 			t.Fatal("rejected early")
 		}
 	}
-	if limit.allow(now) || !limit.allow(now.Add(time.Second)) {
+	if limit.allow(now, 150) || !limit.allow(now.Add(time.Second), 150) {
 		t.Fatal("bad input rate limit")
 	}
 }

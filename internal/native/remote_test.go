@@ -17,6 +17,27 @@ func TestMouseBindings(t *testing.T) {
 	}
 }
 
+func TestConstrainOffsetDisplays(t *testing.T) {
+	displays := []displayRect{{-100, 0, 100, 100}, {0, 50, 100, 50}}
+	api := mouseAPI{
+		displays: func(_ uint32, first, count *uint32) int32 {
+			*first, *count = 1, 2
+			return 0
+		},
+		bounds: func(id uint32) displayRect { return displays[id] },
+	}
+	for pos, want := range map[point]point{
+		{2, 10}:   {-1, 10},
+		{40, 48}:  {40, 50},
+		{20, 60}:  {20, 60},
+		{110, 20}: {99, 50},
+	} {
+		if got, err := api.constrain(pos); err != nil || got != want {
+			t.Fatalf("constrain(%v) = %v, %v; want %v", pos, got, err, want)
+		}
+	}
+}
+
 func TestRemoteEvents(t *testing.T) {
 	ctx := t.Context()
 	var events []uint32

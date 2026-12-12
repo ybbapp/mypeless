@@ -28,6 +28,7 @@ type peer struct {
 	control     *webrtc.DataChannel
 	input       *webrtc.DataChannel
 	limit       inputLimit
+	controlRate inputLimit
 	pcmOpen     bool
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -576,6 +577,12 @@ func (s *Service) receiveControl(room *pairing, p *peer, dc *webrtc.DataChannel,
 		return
 	}
 	if msg.Type != "mute-state" {
+		s.mu.Lock()
+		allowed := msg.Type == "mouse-up" || p.controlRate.allow(time.Now(), 60)
+		s.mu.Unlock()
+		if !allowed {
+			return
+		}
 		s.dispatchRemote(room, p, dc, msg)
 		return
 	}
