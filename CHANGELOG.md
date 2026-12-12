@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.1.5
+
+Major dictation, UI, and pure-LAN phone microphone release. 语音输入体验、极简界面重构与纯局域网手机麦克风重磅更新。
+
+- **macOS Dictation-aligned Shortcuts & Auto-send on Silence**: Added double-press continuous dictation presets matching macOS System Settings (`Control`, `Fn`, `Right ⌘`, `Left ⌘`, `Either ⌘`, plus `Custom…` with `Double-press` / `Hold` / `Double-tap & hold` / `Tap toggle`), automatic end-of-speech finish after a ~1.6s pause (toggleable in Settings), instant `Space` to skip AI polish mid-flight, and `Esc` to cancel. 对齐 macOS 系统听写快捷键预设（连按两下 Control / Fn / 右 ⌘ / 左 ⌘ / 任一 ⌘ 及自定义），新增「说完停顿自动发送」开关（停顿约 1.6 秒自动上屏，无需再按键），支持 AI 润色中按 `Space` 立即跳过润色直接上屏、`Esc` 取消。
+- **Live Streaming STT, Streaming AI Polish & Local Fast-path**: Added live Apple Speech streaming (`SFSpeechAudioBufferRecognitionRequest`) with 600ms tail-settle fast finish, multilingual cloud STT (`language=multi` / auto-detect) with quick language cycling, streaming AI polish with model discovery/badges, zero-latency local fast-path for clean short utterances, async clipboard restore for faster paste, and target-change recovery (always save history + persistent copy/re-insert Capsule popover). 新增 Apple Speech 实时流式识别与尾音快速收口、云端自动多语言/中英混说与语种快切、AI 润色流式输出与本地零延迟快速通道、剪贴板异步还原提速，以及切桌面导致插入失败时的历史保底与浮窗一键复制/补插。
+- **Redesigned Transparent Glass Capsule & Minimalist UI**: Rebuilt the floating Capsule with true transparent background (zero border), 3-line rolling live subtitles, waveform animation, and fast-path/polish-skipped pills; streamlined navigation to 3 items (`Home`, `History`, `Settings`) and 3 minimal Settings tabs (`Speech Recognition`, `AI Polish`, `Basics & Permissions`), added a dynamic menu bar icon toggle, and removed legacy Ask Q&A, custom Dictionary/Corrections, and Scenes pages while keeping SQLite schemas backwards-compatible. 重构透明毛玻璃悬浮胶囊（彻底消除黑边，支持 3 行实时滚动字幕与快通提示）；侧边栏精简为 3 项、设置页精简为 3 个极简标签并新增菜单栏图标显隐开关；移除冗余的选区问答、自建词典与场景页（旧数据库平滑兼容）。
+- **Pure-LAN WebRTC Phone Microphone (`mypeless.ybbapp.com`)**: Replaced public STUN/relay paths with LAN-only WebRTC (private IP candidate filtering, zero audio through public servers) and Keychain 256-bit secret + `IOPlatformUUID` HMAC-SHA256 signaling tokens (zero pairing-code UI, one-click QR refresh, Worker constant-time auth & 429 rate-limiting). Mobile web page supports auto-connect, Wake Lock, OLED `#000000` pure-black anti-burn-in mode with pixel shifting, fullscreen/iOS PWA standalone mode, Mac hostname/LAN IP display, and live popping captions. 新增纯局域网直连手机麦克风，采用 macOS 钥匙串 256-bit 私钥 + `IOPlatformUUID` 的 HMAC-SHA256 防撞库信令（无配对码界面、支持一键刷新二维码、Worker 恒定时间校验与 429 限流）；手机端支持进页自动连麦、屏幕常亮、OLED 纯黑防烧屏省电与像素微移、全屏/iOS PWA、主机名与内网 IP 展示及实时弹出字幕。
+- **Signed Hardened Runtime Entitlements**: Added `entitlements.plist` (`com.apple.security.device.audio-input`) and optional `CODESIGN_IDENTITY` support in `scripts/package-macos.sh`. 新增 `entitlements.plist` 麦克风权限声明与可选个人证书签名支持，修复签名后 Hardened Runtime 麦克风权限问题。
+
 ## v0.1.4
 
 Real-time microphone monitoring and iPhone Continuity microphone setup assistant. 新增麦克风实时监测能力与无麦克风时的 iPhone 连续互通引导助手。

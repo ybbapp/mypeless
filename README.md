@@ -10,12 +10,12 @@ Mypeless 是一款适用于 macOS 13 及以上版本的本地优先语音输入�
 
 | English | 简体中文 |
 | --- | --- |
-| Hold a global push-to-talk shortcut to dictate. The default is Fn, and bindings are configurable. | 按住全局快捷键听写，默认使用 Fn，也可以修改绑定。 |
-| The floating Capsule shows a live waveform and recording, transcription, and output status. | 悬浮胶囊实时显示波形、录音、转写和输出状态。 |
-| Six speech engines: on-device Apple Speech, OpenAI-compatible Whisper, Deepgram, AssemblyAI, Alibaba Cloud, and Volcengine. | 六种语音引擎：Apple Speech 离线识别、OpenAI 兼容 Whisper、Deepgram、AssemblyAI、阿里云和火山引擎。 |
-| An OpenAI-compatible model can polish or translate dictation, with reusable scenes and per-app style rules. | OpenAI 兼容模型可润色和翻译听写内容，支持复用场景和按应用设置风格。 |
-| Keep a local, searchable dictation history. | 支持可搜索的本地听写历史。 |
-| The menu bar opens or hides the main window, controls recording, and opens history, or settings. Onboarding guides you through the macOS permissions. | 菜单栏可显示或隐藏主窗口、控制录音，以及打开历史或设置。首次使用有 macOS 权限引导。 |
+| macOS Dictation-aligned global shortcuts (double-press `Control` / `Fn` / `⌘`, or custom hold/toggle) with optional auto-send after a short silence pause. | 对齐 macOS 系统听写的全局快捷键（连按两下 `Control` / `Fn` / `⌘` 或自定义按住/点按），支持说完停顿自动发送上屏。 |
+| Transparent floating Capsule shows live 3-line rolling subtitles, waveform, AI streaming polish, `Space` to skip polish, and manual copy/re-insert recovery if focus changes. | 透明毛玻璃悬浮胶囊实时显示 3 行滚动字幕、波形与 AI 流式润色状态，支持 `Space` 跳过润色，焦点切换导致写入失败时可一键复制或补插。 |
+| Six speech engines: live streaming on-device Apple Speech, plus multilingual OpenAI-compatible Whisper, Deepgram, AssemblyAI, Alibaba Cloud, and Volcengine. | 六种语音引擎：Apple Speech 实时流式离线识别，以及支持自动多语言/中英混说的 OpenAI 兼容 Whisper、Deepgram、AssemblyAI、阿里云和火山引擎。 |
+| Optional OpenAI-compatible AI polishing with zero-latency local fast-path for clean short phrases. | 可选 OpenAI 兼容模型润色，干净短句自动走零延迟本地快速通道直出。 |
+| Pure-LAN WebRTC phone microphone: scan QR on the same Wi-Fi (audio never leaves your LAN), with auto-connect, OLED pure-black anti-burn-in mode, fullscreen/PWA, and live captions. | 纯局域网 WebRTC 手机麦克风：同一 Wi-Fi 扫码即连（音频绝不出内网），支持自动连麦、OLED 纯黑防烧屏省电、全屏/PWA 与手机端实时字幕。 |
+| Local, searchable dictation history, minimalist 3-tab settings, dynamic menu bar icon toggle, and macOS permission onboarding. | 本地可搜索听写历史、3 标签极简设置、菜单栏图标显隐开关与 macOS 权限引导。 |
 
 ## Setup and privacy / 设置与隐私
 
@@ -64,13 +64,14 @@ CGO_ENABLED=0 go tool mygo build
 
 MyGo produces an ad-hoc-signed `Mypeless.app` and a disk image under
 `build/darwin-<arch>/`. Open the DMG and drag the app to Applications.
-For a local build that also verifies the signature, disk image, bundle
-metadata, and binary linkage, run `./scripts/package-macos.sh`.
+For a local build that also verifies the signature, entitlements, disk image,
+bundle metadata, and binary linkage, run `./scripts/package-macos.sh`
+(optionally with `CODESIGN_IDENTITY="<your Apple Development identity>"`).
 
 MyGo 将使用临时签名（ad-hoc signing）的 `Mypeless.app` 和磁盘映像写入
 `build/darwin-<arch>/`。打开 DMG 后可将应用拖入「应用程序」。
-执行 `./scripts/package-macos.sh` 可在本机打包后一起检查签名、磁盘映像、
-应用元数据和二进制链接。
+执行 `./scripts/package-macos.sh` 可在本机打包后一起检查签名、权限声明、磁盘映像、
+应用元数据和二进制链接（也可通过 `CODESIGN_IDENTITY` 指定个人签名证书）。
 
 See [AGENTS.md](AGENTS.md) for contributor guidance and
 [CHANGELOG.md](CHANGELOG.md) for release notes. Mypeless adapts English and
