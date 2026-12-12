@@ -106,9 +106,10 @@ type Settings struct {
 	LLM                  LLMConfig        `json:"llm"`
 	AudioDeviceID        string           `json:"audioDeviceId,omitempty"`
 	PhoneMicID           string           `json:"phoneMicId,omitempty"`
-	MaxRecordingDuration time.Duration    `json:"maxRecordingDuration"` // zero chooses the provider default; JSON nanoseconds
-	AutoPolish           bool             `json:"autoPolish"`
-	AutoInject           bool             `json:"autoInject"`
+	MaxRecordingDuration  time.Duration    `json:"maxRecordingDuration"` // zero chooses the provider default; JSON nanoseconds
+	AutoPolish            bool             `json:"autoPolish"`
+	DisablePolishFastPath bool             `json:"disablePolishFastPath,omitempty"` // false enables zero-latency local fast-path when raw dictation needs no polish
+	AutoInject            bool             `json:"autoInject"`
 	OutputMethod         OutputMethod     `json:"outputMethod"`
 	ProtectClipboard     bool             `json:"protectClipboard"`
 	OpenAtLogin          bool             `json:"openAtLogin"`
