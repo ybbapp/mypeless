@@ -515,6 +515,7 @@ func (s *Service) attachChannel(room *pairing, p *peer, dc *webrtc.DataChannel) 
 			if data, err := json.Marshal(hostInfo); err == nil {
 				_ = dc.SendText(string(data))
 			}
+			s.replayCaption(dc)
 		}
 	})
 	update()

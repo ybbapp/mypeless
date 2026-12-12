@@ -336,6 +336,10 @@ func TestEndToEndPTTPipelineAndAutoReset(t *testing.T) {
 
 	var seenSystemPrompt string
 	llmClient := newTestLLMClient(secrets, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`{"data":[]}`))
+			return
+		}
 		var body struct {
 			Messages []struct {
 				Role    string `json:"role"`

@@ -41,6 +41,10 @@ func (f *fakePolishClient) Polish(ctx context.Context, _ domain.LLMConfig, req d
 	return f.polish(ctx, req)
 }
 
+func (f *fakePolishClient) ListModels(context.Context, domain.LLMConfig) ([]string, error) {
+	return nil, nil
+}
+
 type skipHotkeys struct {
 	*fakeHotkeys
 	gates chan bool

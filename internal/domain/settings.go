@@ -81,6 +81,7 @@ type LLMConfig struct {
 	Provider      string `json:"provider"`
 	BaseURL       string `json:"baseUrl"`
 	Model         string `json:"model"`
+	CachedModel   string `json:"cachedModel,omitempty"`
 	CredentialKey string `json:"credentialKey,omitempty"`
 }
 

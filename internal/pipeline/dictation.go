@@ -122,6 +122,17 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 		return context.Canceled
 	}
 	c.rec = rec
+	if modelEndpoint(settings.LLM) == modelEndpoint(c.snapshot.Settings.LLM) {
+		settings.LLM.CachedModel = c.snapshot.Settings.LLM.CachedModel
+		rec.settings.LLM.CachedModel = settings.LLM.CachedModel
+		if strings.TrimSpace(settings.LLM.BaseURL) != "" {
+			metadata.AIModel = effectiveLLMModel(settings.LLM)
+		}
+	}
+	c.capsuleLLM = settings.LLM
+	if engine != nil && metadata.STTModel == "" {
+		metadata.STTModel = engine.Name()
+	}
 	c.resetGen++
 	metadata.Phase = domain.CapsuleListening
 	metadata.Mode = mode
@@ -134,6 +145,7 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 	}
 	c.publishLocked()
 	c.mu.Unlock()
+	c.refreshModels(settings.LLM)
 
 	c.workersWg.Add(1)
 	go func() {
@@ -444,10 +456,10 @@ func (c *Controller) runDictationPipeline(
 	// 2. Optional translation or AI polish.
 	var llmProvider, sceneID, sceneName string
 	var polishSuccessKey string
-	llmConfigured := c.deps.LLM != nil && strings.TrimSpace(settings.LLM.BaseURL) != "" && strings.TrimSpace(settings.LLM.Model) != ""
+	llmAvailable := c.deps.LLM != nil && strings.TrimSpace(settings.LLM.BaseURL) != ""
 
 	if mode == domain.HotkeyTranslate {
-		if !llmConfigured {
+		if !llmAvailable {
 			fail("capsule.errors.llm_failed")
 			return
 		}
@@ -458,15 +470,22 @@ func (c *Controller) runDictationPipeline(
 		if targetLang == "" {
 			targetLang = "en"
 		}
-		if !setPhase(domain.CapsulePolishing, "capsule.polishing") {
-			return
-		}
-		translated, err := c.deps.LLM.Translate(procCtx, settings.LLM, domain.TranslateRequest{
+		req := domain.TranslateRequest{
 			Text:           processedText,
 			SourceLanguage: trans.Language,
 			TargetLanguage: targetLang,
+		}
+		translated, _, err := c.runDictationAI(procCtx, procGen, settings.LLM, false, func(ctx context.Context, config domain.LLMConfig, onDelta func(string)) (string, error) {
+			if streaming, ok := c.deps.LLM.(domain.StreamingLLMClient); ok {
+				return streaming.TranslateStream(ctx, config, req, onDelta)
+			}
+			return c.deps.LLM.Translate(ctx, config, req)
 		})
 		if isCancelled() {
+			return
+		}
+		if err == errNoDictationModel {
+			fail("capsule.errors.llm_failed")
 			return
 		}
 		if err != nil {
@@ -478,7 +497,7 @@ func (c *Controller) runDictationPipeline(
 		llmProvider = settings.LLM.Provider
 		sceneID = string(domain.SceneTranslation)
 		sceneName = "Translation"
-	} else if settings.AutoPolish && llmConfigured {
+	} else if settings.AutoPolish && llmAvailable {
 		var sceneList []domain.Scene
 		var styleRules []domain.AppStyleRule
 		if c.deps.Store != nil {
@@ -507,11 +526,11 @@ func (c *Controller) runDictationPipeline(
 			}
 			if skipped {
 				polishSuccessKey = "capsule.polishSkipped"
-			} else if err != nil {
+			} else if err != nil && err != errNoDictationModel {
 				log.Printf("llm polish failed (baseUrl=%s, model=%s): %v", settings.LLM.BaseURL, settings.LLM.Model, err)
 				fail(mapLLMErrorKey(err))
 				return
-			} else {
+			} else if err == nil {
 				processedText = polished
 				llmProvider = settings.LLM.Provider
 				sceneID = resolvedScene.ID

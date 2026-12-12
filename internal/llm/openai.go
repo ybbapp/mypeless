@@ -2,12 +2,14 @@
 package llm
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"net/url"
 	"strings"
@@ -28,7 +30,7 @@ const (
 	maxErrorBodyBytes       = 16 * 1024
 )
 
-var _ domain.LLMClient = (*OpenAIClient)(nil)
+var _ domain.StreamingLLMClient = (*OpenAIClient)(nil)
 
 // Option configures an OpenAIClient.
 type Option func(*OpenAIClient)
@@ -77,11 +79,19 @@ type chatCompletionRequest struct {
 	Model     string        `json:"model"`
 	Messages  []chatMessage `json:"messages"`
 	MaxTokens int           `json:"max_tokens,omitempty"`
+	Stream    bool          `json:"stream,omitempty"`
 }
 
 type chatCompletionResponse struct {
 	Choices []struct {
 		Message chatMessage `json:"message"`
+	} `json:"choices"`
+	Error *apiErrorPayload `json:"error,omitempty"`
+}
+
+type chatCompletionEvent struct {
+	Choices []struct {
+		Delta chatMessage `json:"delta"`
 	} `json:"choices"`
 	Error *apiErrorPayload `json:"error,omitempty"`
 }
@@ -105,16 +115,32 @@ type apiErrorPayload struct {
 
 // Polish cleans up transcribed text using the resolved scene and context.
 func (c *OpenAIClient) Polish(ctx context.Context, config domain.LLMConfig, request domain.PolishRequest) (string, error) {
+	return c.polish(ctx, config, request, false, nil)
+}
+
+func (c *OpenAIClient) PolishStream(ctx context.Context, config domain.LLMConfig, request domain.PolishRequest, onDelta func(string)) (string, error) {
+	return c.polish(ctx, config, request, true, onDelta)
+}
+
+func (c *OpenAIClient) polish(ctx context.Context, config domain.LLMConfig, request domain.PolishRequest, stream bool, onDelta func(string)) (string, error) {
 	sysPrompt, userPrompt := scenes.BuildPolishPrompt(request)
 	messages := []chatMessage{
 		{Role: "system", Content: sysPrompt},
 		{Role: "user", Content: userPrompt},
 	}
-	return c.completeChat(ctx, config, messages, 0)
+	return c.requestChat(ctx, config, messages, 0, stream, onDelta)
 }
 
 // Translate translates text into request.TargetLanguage.
 func (c *OpenAIClient) Translate(ctx context.Context, config domain.LLMConfig, request domain.TranslateRequest) (string, error) {
+	return c.translate(ctx, config, request, false, nil)
+}
+
+func (c *OpenAIClient) TranslateStream(ctx context.Context, config domain.LLMConfig, request domain.TranslateRequest, onDelta func(string)) (string, error) {
+	return c.translate(ctx, config, request, true, onDelta)
+}
+
+func (c *OpenAIClient) translate(ctx context.Context, config domain.LLMConfig, request domain.TranslateRequest, stream bool, onDelta func(string)) (string, error) {
 	targetLang := strings.TrimSpace(request.TargetLanguage)
 	if targetLang == "" {
 		return "", fmt.Errorf("%w: target language is required", domain.ErrInvalidConfig)
@@ -141,7 +167,7 @@ func (c *OpenAIClient) Translate(ctx context.Context, config domain.LLMConfig, r
 		{Role: "system", Content: sys.String()},
 		{Role: "user", Content: usr},
 	}
-	return c.completeChat(ctx, config, messages, 0)
+	return c.requestChat(ctx, config, messages, 0, stream, onDelta)
 }
 
 // Complete runs a general non-streaming chat completion.
@@ -216,6 +242,13 @@ func (c *OpenAIClient) ListModels(ctx context.Context, config domain.LLMConfig) 
 }
 
 func (c *OpenAIClient) completeChat(ctx context.Context, config domain.LLMConfig, messages []chatMessage, maxTokens int) (string, error) {
+	return c.requestChat(ctx, config, messages, maxTokens, false, nil)
+}
+
+func (c *OpenAIClient) requestChat(ctx context.Context, config domain.LLMConfig, messages []chatMessage, maxTokens int, stream bool, onDelta func(string)) (string, error) {
+	if strings.TrimSpace(config.Model) == "" {
+		config.Model = config.CachedModel
+	}
 	baseURL, apiKey, err := c.prepareConfig(ctx, config, true)
 	if err != nil {
 		return "", err
@@ -228,13 +261,18 @@ func (c *OpenAIClient) completeChat(ctx context.Context, config domain.LLMConfig
 		Model:     strings.TrimSpace(config.Model),
 		Messages:  messages,
 		MaxTokens: maxTokens,
+		Stream:    stream,
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
 		return "", err
 	}
 
-	resp, err := c.doWithV1Fallback(callCtx, http.MethodPost, baseURL, "/chat/completions", "application/json", apiKey, bodyBytes)
+	accept := "application/json"
+	if stream {
+		accept = "text/event-stream"
+	}
+	resp, err := c.doWithV1Fallback(callCtx, http.MethodPost, baseURL, "/chat/completions", accept, apiKey, bodyBytes)
 	if err != nil {
 		return "", redactErr(err, apiKey)
 	}
@@ -244,8 +282,15 @@ func (c *OpenAIClient) completeChat(ctx context.Context, config domain.LLMConfig
 		return "", parseHTTPError(resp, apiKey)
 	}
 
+	contentType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if stream && contentType != "application/json" {
+		return readChatStream(callCtx, resp, apiKey, onDelta)
+	}
 	var decoded chatCompletionResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&decoded); err != nil {
+		if callCtx.Err() != nil {
+			return "", callCtx.Err()
+		}
 		return "", fmt.Errorf("%w: decode completion response: %s", ErrUpstream, redactSecret(err.Error(), apiKey))
 	}
 	if decoded.Error != nil {
@@ -254,7 +299,58 @@ func (c *OpenAIClient) completeChat(ctx context.Context, config domain.LLMConfig
 	if len(decoded.Choices) == 0 {
 		return "", fmt.Errorf("%w: empty choices in completion response", ErrUpstream)
 	}
-	return strings.TrimSpace(decoded.Choices[0].Message.Content), nil
+	text := strings.TrimSpace(decoded.Choices[0].Message.Content)
+	if onDelta != nil && text != "" {
+		onDelta(text)
+	}
+	return text, nil
+}
+
+func readChatStream(ctx context.Context, resp *http.Response, apiKey string, onDelta func(string)) (string, error) {
+	reader := bufio.NewReader(resp.Body)
+	var event, text strings.Builder
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		line, readErr := reader.ReadString('\n')
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if data, ok := strings.CutPrefix(line, "data:"); ok {
+			if event.Len() > 0 {
+				event.WriteByte('\n')
+			}
+			event.WriteString(strings.TrimPrefix(data, " "))
+		}
+		if (line == "" || readErr != nil) && event.Len() > 0 {
+			data := strings.TrimSpace(event.String())
+			event.Reset()
+			if data == "[DONE]" {
+				return strings.TrimSpace(text.String()), nil
+			}
+			if data != "" {
+				var chunk chatCompletionEvent
+				if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+					return "", fmt.Errorf("%w: decode completion event: %s", ErrUpstream, redactSecret(err.Error(), apiKey))
+				}
+				if chunk.Error != nil {
+					return "", mapAPIError(resp.StatusCode, chunk.Error, apiKey)
+				}
+				if len(chunk.Choices) > 0 && chunk.Choices[0].Delta.Content != "" {
+					delta := chunk.Choices[0].Delta.Content
+					text.WriteString(delta)
+					if onDelta != nil {
+						onDelta(delta)
+					}
+				}
+			}
+		}
+		if readErr != nil {
+			return "", fmt.Errorf("%w: incomplete completion stream: %s", ErrUpstream, redactSecret(readErr.Error(), apiKey))
+		}
+	}
 }
 
 func (c *OpenAIClient) doWithV1Fallback(ctx context.Context, method, baseURL, endpointPath, accept, apiKey string, bodyBytes []byte) (*http.Response, error) {

@@ -14,6 +14,16 @@ func (c *Controller) dictationMetadata(ctx context.Context, settings domain.Sett
 		Language:    effectiveSTTLanguage(settings.STT),
 		AudioSource: "local",
 		STTRoute:    "cloud",
+		STTModel:    strings.TrimSpace(settings.STT.Model),
+		AIModel:     effectiveLLMModel(settings.LLM),
+		AIProvider:  strings.TrimSpace(settings.LLM.Provider),
+	}
+	if strings.TrimSpace(settings.LLM.BaseURL) == "" {
+		state.AIModel, state.AIProvider = "", ""
+	} else if state.AIProvider == "" {
+		if endpoint, err := url.Parse(strings.TrimSpace(settings.LLM.BaseURL)); err == nil {
+			state.AIProvider = endpoint.Hostname()
+		}
 	}
 	if devices, err := c.deps.Audio.ListDevices(ctx); err == nil {
 		for _, device := range devices {
@@ -29,7 +39,11 @@ func (c *Controller) dictationMetadata(ctx context.Context, settings domain.Sett
 	switch settings.STT.Provider {
 	case domain.STTAppleSpeech:
 		state.STTRoute = "local"
+		state.STTModel = "Apple Speech"
 	case domain.STTOpenAI:
+		if state.STTModel == "" {
+			state.STTModel = "whisper-1"
+		}
 		if endpoint, err := url.Parse(strings.TrimSpace(settings.STT.BaseURL)); err == nil {
 			host := endpoint.Hostname()
 			if strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback() {

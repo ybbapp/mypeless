@@ -61,6 +61,8 @@ type Controller struct {
 	resetGen   uint64
 	stopped    bool
 	settingsMu sync.Mutex
+	models     modelCache
+	capsuleLLM domain.LLMConfig
 
 	rec                *recordingSession
 	recStarting        bool
@@ -345,6 +347,12 @@ func (c *Controller) UpdateSettings(ctx context.Context, settings domain.Setting
 	c.mu.Lock()
 	prev := cloneSettings(c.snapshot.Settings)
 	c.mu.Unlock()
+	endpointChanged := modelEndpoint(prev.LLM) != modelEndpoint(settings.LLM)
+	if !endpointChanged {
+		settings.LLM.CachedModel = prev.LLM.CachedModel
+	} else if settings.LLM.CachedModel == prev.LLM.CachedModel {
+		settings.LLM.CachedModel = ""
+	}
 
 	if err := c.deps.Store.SaveSettings(ctx, settings); err != nil {
 		return err
@@ -368,6 +376,9 @@ func (c *Controller) UpdateSettings(ctx context.Context, settings domain.Setting
 	}
 
 	c.mu.Lock()
+	if endpointChanged {
+		c.models = modelCache{generation: c.models.generation + 1}
+	}
 	c.snapshot.Settings = cloneSettings(settings)
 	c.publishLocked()
 	c.mu.Unlock()
@@ -558,7 +569,14 @@ func (c *Controller) ListLLMModels(ctx context.Context, config domain.LLMConfig)
 	if c.deps.LLM == nil {
 		return nil, fmt.Errorf("%w: llm client unavailable", domain.ErrInvalidConfig)
 	}
-	return c.deps.LLM.ListModels(ctx, config)
+	c.mu.Lock()
+	generation := c.models.generation
+	c.mu.Unlock()
+	models, err := c.deps.LLM.ListModels(ctx, config)
+	if err == nil {
+		c.cacheFirstModel(ctx, config, generation, nil, models)
+	}
+	return models, err
 }
 
 // CheckPermissions queries current OS permissions and publishes updates.

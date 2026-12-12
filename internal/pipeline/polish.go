@@ -2,9 +2,11 @@ package pipeline
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -107,9 +109,27 @@ func isPolishCJK(char rune) bool {
 type polishAttempt struct {
 	cancel  context.CancelFunc
 	skipped bool
+	text    strings.Builder
+	timer   *time.Timer
+	last    time.Time
 }
 
-func (c *Controller) polishDictation(ctx context.Context, procGen uint64, config domain.LLMConfig, req domain.PolishRequest) (text string, skipped bool, err error) {
+var errNoDictationModel = errors.New("no dictation AI model available")
+
+func (c *Controller) polishDictation(ctx context.Context, procGen uint64, config domain.LLMConfig, req domain.PolishRequest) (string, bool, error) {
+	return c.runDictationAI(ctx, procGen, config, true, func(ctx context.Context, config domain.LLMConfig, onDelta func(string)) (string, error) {
+		if streaming, ok := c.deps.LLM.(domain.StreamingLLMClient); ok {
+			return streaming.PolishStream(ctx, config, req, onDelta)
+		}
+		return c.deps.LLM.Polish(ctx, config, req)
+	})
+}
+
+func (c *Controller) runDictationAI(ctx context.Context, procGen uint64, config domain.LLMConfig, skippable bool, request func(context.Context, domain.LLMConfig, func(string)) (string, error)) (text string, skipped bool, err error) {
+	config = c.resolveLLM(ctx, config)
+	if config.Model == "" {
+		return "", false, errNoDictationModel
+	}
 	polishCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	attempt := &polishAttempt{cancel: cancel}
@@ -119,7 +139,7 @@ func (c *Controller) polishDictation(ctx context.Context, procGen uint64, config
 		c.mu.Unlock()
 		return "", false, context.Canceled
 	}
-	if c.deps.Hotkeys != nil {
+	if skippable && c.deps.Hotkeys != nil {
 		c.deps.Hotkeys.SetPolishSkipEnabled(true)
 	}
 	defer func() {
@@ -127,18 +147,27 @@ func (c *Controller) polishDictation(ctx context.Context, procGen uint64, config
 		defer c.mu.Unlock()
 		skipped = attempt.skipped
 		c.polish = nil
-		if c.deps.Hotkeys != nil {
+		if attempt.timer != nil {
+			attempt.timer.Stop()
+		}
+		if skippable && c.deps.Hotkeys != nil {
 			c.deps.Hotkeys.SetPolishSkipEnabled(false)
 		}
 		if c.procActive && c.procGen == procGen {
 			c.snapshot.Capsule.CanSkipPolish = false
+			if skipped || err != nil {
+				c.snapshot.Capsule.PolishedText = ""
+			} else {
+				c.snapshot.Capsule.PolishedText = text
+			}
 			c.publishLocked()
 		}
 	}()
 	c.polish = attempt
 	c.snapshot.Capsule.Phase = domain.CapsulePolishing
 	c.snapshot.Capsule.Message = domain.Message{Key: "capsule.polishing"}
-	c.snapshot.Capsule.CanSkipPolish = true
+	c.snapshot.Capsule.CanSkipPolish = skippable
+	c.snapshot.Capsule.AIModel = config.Model
 	c.publishLocked()
 	c.mu.Unlock()
 
@@ -150,7 +179,9 @@ func (c *Controller) polishDictation(ctx context.Context, procGen uint64, config
 	c.workersWg.Add(1)
 	go func() {
 		defer c.workersWg.Done()
-		text, err := c.deps.LLM.Polish(polishCtx, config, req)
+		text, err := request(polishCtx, config, func(delta string) {
+			c.publishAIDelta(polishCtx, procGen, attempt, delta)
+		})
 		resultCh <- result{text: text, err: err}
 	}()
 	select {
@@ -158,5 +189,38 @@ func (c *Controller) polishDictation(ctx context.Context, procGen uint64, config
 		return result.text, false, result.err
 	case <-polishCtx.Done():
 		return "", false, polishCtx.Err()
+	}
+}
+
+func (c *Controller) publishAIDelta(ctx context.Context, procGen uint64, attempt *polishAttempt, delta string) {
+	const interval = 35 * time.Millisecond
+	active := func() bool {
+		return ctx.Err() == nil && c.polish == attempt && c.procActive && c.procGen == procGen
+	}
+	publish := func() {
+		attempt.last = time.Now()
+		c.snapshot.Capsule.PolishedText = attempt.text.String()
+		c.publishLocked()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if delta == "" || !active() {
+		return
+	}
+	attempt.text.WriteString(delta)
+	if attempt.timer != nil {
+		return
+	}
+	if delay := interval - time.Since(attempt.last); delay > 0 {
+		attempt.timer = time.AfterFunc(delay, func() {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			attempt.timer = nil
+			if active() {
+				publish()
+			}
+		})
+	} else {
+		publish()
 	}
 }
