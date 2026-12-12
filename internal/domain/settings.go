@@ -110,8 +110,9 @@ type Settings struct {
 	AudioDeviceID         string           `json:"audioDeviceId,omitempty"`
 	PhoneMicID            string           `json:"phoneMicId,omitempty"`
 	MaxRecordingDuration  time.Duration    `json:"maxRecordingDuration"` // zero chooses the provider default; JSON nanoseconds
-	AutoPolish            bool             `json:"autoPolish"`
-	DisablePolishFastPath bool             `json:"disablePolishFastPath,omitempty"` // false enables zero-latency local fast-path when raw dictation needs no polish
+	AutoPolish               bool             `json:"autoPolish"`
+	DisablePolishFastPath    bool             `json:"disablePolishFastPath,omitempty"`    // false enables zero-latency local fast-path when raw dictation needs no polish
+	DisableAutoStopOnSilence bool             `json:"disableAutoStopOnSilence,omitempty"` // false enables automatic end-of-speech finish in double-tap/toggle modes
 	AutoInject            bool             `json:"autoInject"`
 	OutputMethod          OutputMethod     `json:"outputMethod"`
 	ProtectClipboard      bool             `json:"protectClipboard"`

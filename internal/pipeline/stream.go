@@ -32,7 +32,11 @@ func (c *Controller) startDictationStream(rec *recordingSession, engine domain.S
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			if c.rec == rec && !rec.cancelled && ctx.Err() == nil {
-				rec.partial.Text = partial.Text
+				if partial.Text != rec.partial.Text {
+					rec.partial.Text = partial.Text
+					rec.speechDetected = true
+					rec.lastSpeechAt = c.now()
+				}
 				if language := strings.TrimSpace(partial.Language); language != "" {
 					rec.partial.Language = language
 				}

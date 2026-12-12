@@ -901,6 +901,15 @@ func renderSettingsPrimaryHotkeyCard(s *appState, lang domain.Language) {
 	isCustom := mygoui.NewSignal(initPresetID == "custom")
 	recSig := mygoui.NewSignal(bindingToKeyShortcut(binding))
 	triggerModeIdx := mygoui.NewSignal(hotkeyTriggerModeIndex(binding))
+	autoStopOnSilence := mygoui.NewSignal(!s.settingsDraft.Peek().DisableAutoStopOnSilence)
+
+	watchChange(autoStopOnSilence.Get, func(enabled bool) {
+		s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
+			cfg.DisableAutoStopOnSilence = !enabled
+			return cfg
+		})
+		s.settingsDirty.Set(true)
+	})
 
 	watchChange(presetSel.Get, func(lbl string) {
 		val, ok := valueForOption(presetOpts, lbl)
@@ -995,10 +1004,6 @@ func renderSettingsPrimaryHotkeyCard(s *appState, lang domain.Language) {
 		).Children(func() {
 			mygoui.Text(t(s.tr, lang, "settings.hotkey")).Style(style.FontSize(13), style.FontWeight(style.Medium))
 			mygoui.Select(presetSel, optionLabels(presetOpts)).Label(pttLabel + " Preset")
-		})
-
-		mygoui.Show(func() bool { return !isCustom.Get() }, func() {
-			mygoui.Text(t(s.tr, lang, "settings.hotkeyDoubleTapHint")).Style(mutedTextStyle)
 		})
 
 		// Expandable Custom shortcut panel (only shown when "Custom…" is selected)
@@ -1103,6 +1108,29 @@ func renderSettingsPrimaryHotkeyCard(s *appState, lang domain.Language) {
 						}
 					}).Style(mutedTextStyle)
 				})
+			})
+		})
+
+		mygoui.Show(func() bool {
+			b, _ := findHotkeyBinding(s.settingsDraft.Get().Hotkeys, domain.HotkeyPTT)
+			return b.DoubleTap || b.Toggle
+		}, func() {
+			mygoui.Row().Style(
+				style.Direction(style.Horizontal),
+				style.Align(style.Center),
+				style.Justify(style.SpaceBetween),
+				style.Gap(12),
+			).Children(func() {
+				mygoui.Column().Style(style.Gap(2), style.Grow(1), style.Width(0)).Children(func() {
+					mygoui.Text(t(s.tr, lang, "settings.autoStopOnSilence")).Style(style.FontSize(13), style.FontWeight(style.Medium))
+					mygoui.Text(func() string {
+						if autoStopOnSilence.Get() {
+							return t(s.tr, lang, "settings.autoStopOnSilenceDescOn")
+						}
+						return t(s.tr, lang, "settings.autoStopOnSilenceDescOff")
+					}).Style(mutedTextStyle)
+				})
+				mygoui.Switch(autoStopOnSilence, "").Label(t(s.tr, lang, "settings.autoStopOnSilence"))
 			})
 		})
 

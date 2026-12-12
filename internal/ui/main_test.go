@@ -1630,25 +1630,31 @@ func TestSettingsHotkeyDoubleTapHoldAndTrayIconToggle(t *testing.T) {
 	waitFor(t, tt, "basics tab macOS dictation preset and tray toggle visible", func() bool {
 		return tt.HasText("连按两下 Fn (Function) 键") &&
 			tt.HasText("2× Fn") &&
+			tt.HasText("说完停顿自动发送") &&
 			tt.HasText("显示菜单栏图标")
 	})
 
-	// Select macOS preset "连按两下 Control 键" -> saves DoubleTap: true with ModifierControl.
+	// Select macOS preset "连按两下 Control 键" and toggle OFF "说完停顿自动发送".
 	if err := tt.Click("开始听写 Preset"); err != nil {
 		t.Fatal(err)
 	}
 	if err := tt.Click("连按两下 Control 键"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "Control double-tap badge shown", func() bool {
-		return tt.HasText("2× ⌃") && tt.HasText("你有未保存的更改")
+	if err := tt.Click("说完停顿自动发送"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "Control double-tap badge and manual stop desc shown", func() bool {
+		return tt.HasText("2× ⌃") &&
+			tt.HasText("直到再次按下快捷键才结束上屏") &&
+			tt.HasText("你有未保存的更改")
 	})
 	if err := tt.Click("Save Settings"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "Control DoubleTap persisted", func() bool {
+	waitFor(t, tt, "Control DoubleTap and DisableAutoStopOnSilence persisted", func() bool {
 		s := ctrl.Snapshot().Settings
-		if len(s.Hotkeys.Bindings) == 0 || tt.HasText("你有未保存的更改") {
+		if !s.DisableAutoStopOnSilence || len(s.Hotkeys.Bindings) == 0 || tt.HasText("你有未保存的更改") {
 			return false
 		}
 		b := s.Hotkeys.Bindings[0]

@@ -14,11 +14,13 @@ import (
 )
 
 const (
-	defaultSuccessResetDelay = 1500 * time.Millisecond
-	defaultErrorResetDelay   = 3000 * time.Millisecond
-	defaultCancelResetDelay  = 1200 * time.Millisecond
-	maxWaveformLevels        = 40
-	levelPublishInterval     = 50 * time.Millisecond
+	defaultSuccessResetDelay    = 1500 * time.Millisecond
+	defaultErrorResetDelay      = 3000 * time.Millisecond
+	defaultCancelResetDelay     = 1200 * time.Millisecond
+	defaultSilenceAutoStopDelay = 1600 * time.Millisecond
+	defaultSilenceKeyGuardDelay = 350 * time.Millisecond
+	maxWaveformLevels           = 40
+	levelPublishInterval        = 50 * time.Millisecond
 )
 
 var _ domain.Controller = (*Controller)(nil)
@@ -37,6 +39,8 @@ type Deps struct {
 	SuccessResetDelay    time.Duration
 	ErrorResetDelay      time.Duration
 	CancelResetDelay     time.Duration
+	SilenceAutoStopDelay time.Duration
+	SilenceKeyGuardDelay time.Duration
 }
 
 type subscriber struct {
@@ -50,11 +54,13 @@ type historyPruner interface {
 // Controller owns application state and coordinates audio, STT, LLM, storage,
 // and native platform adapters.
 type Controller struct {
-	deps              Deps
-	now               func() time.Time
-	successResetDelay time.Duration
-	errorResetDelay   time.Duration
-	cancelResetDelay  time.Duration
+	deps                 Deps
+	now                  func() time.Time
+	successResetDelay    time.Duration
+	errorResetDelay      time.Duration
+	cancelResetDelay     time.Duration
+	silenceAutoStopDelay time.Duration
+	silenceKeyGuardDelay time.Duration
 
 	mu         sync.Mutex
 	snapshot   domain.AppSnapshot
@@ -103,6 +109,16 @@ func NewController(deps Deps) *Controller {
 	if cancelDelay <= 0 {
 		cancelDelay = defaultCancelResetDelay
 	}
+	silenceDelay := deps.SilenceAutoStopDelay
+	if silenceDelay <= 0 {
+		silenceDelay = defaultSilenceAutoStopDelay
+	}
+	keyGuardDelay := deps.SilenceKeyGuardDelay
+	if keyGuardDelay < 0 {
+		keyGuardDelay = 0
+	} else if keyGuardDelay == 0 && deps.SilenceAutoStopDelay <= 0 {
+		keyGuardDelay = defaultSilenceKeyGuardDelay
+	}
 
 	settings := domain.DefaultSettings()
 	if deps.Store != nil {
@@ -120,13 +136,15 @@ func NewController(deps Deps) *Controller {
 
 	lifeCtx, lifeStop := context.WithCancel(context.Background())
 	return &Controller{
-		lifeCtx:           lifeCtx,
-		lifeStop:          lifeStop,
-		deps:              deps,
-		now:               clock,
-		successResetDelay: resetDelay,
-		errorResetDelay:   errorDelay,
-		cancelResetDelay:  cancelDelay,
+		lifeCtx:              lifeCtx,
+		lifeStop:             lifeStop,
+		deps:                 deps,
+		now:                  clock,
+		successResetDelay:    resetDelay,
+		errorResetDelay:      errorDelay,
+		cancelResetDelay:     cancelDelay,
+		silenceAutoStopDelay: silenceDelay,
+		silenceKeyGuardDelay: keyGuardDelay,
 		snapshot: domain.AppSnapshot{
 			Revision: 1,
 			Settings: cloneSettings(settings),

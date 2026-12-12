@@ -567,3 +567,66 @@ func TestManagerRollsBackInvalidOrUnavailableUpdate(t *testing.T) {
 		t.Fatalf("Stop: channel open = %v, tap stops = %d", open, tap.stops)
 	}
 }
+
+func TestManagerResetActiveReArmsDoubleTap(t *testing.T) {
+	tap := &fakeTap{}
+	m := &manager{open: func(_ context.Context, handle func(keyEvent) bool, _ func()) (eventTap, error) {
+		tap.handle = handle
+		return tap, nil
+	}}
+	ctx := t.Context()
+	ctrlDouble := domain.HotkeyBinding{
+		Mode:      domain.HotkeyPTT,
+		Modifiers: []domain.HotkeyModifier{domain.ModifierControl},
+		DoubleTap: true,
+	}
+	if err := m.Start(ctx, testConfig(ctrlDouble)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Stop(context.Background()) })
+	events := m.Events()
+
+	base := time.Unix(2000, 0)
+	down := func(ms int64) keyEvent {
+		return keyEvent{action: flagsChanged, key: 59, mods: control, sides: leftControl, at: base.Add(time.Duration(ms) * time.Millisecond)}
+	}
+	up := func(ms int64) keyEvent {
+		return keyEvent{action: flagsChanged, key: 59, at: base.Add(time.Duration(ms) * time.Millisecond)}
+	}
+
+	// Double-tap Control starts recording.
+	tap.handle(down(0))
+	tap.handle(up(80))
+	tap.handle(down(200))
+	tap.handle(up(260))
+	select {
+	case ev := <-events:
+		if ev.Type != domain.HotkeyPress || ev.Mode != domain.HotkeyPTT {
+			t.Fatalf("first double-tap event = %+v, want press/ptt", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing first double-tap press")
+	}
+
+	// Simulate silence auto-stop calling ResetActive(): must NOT emit Cancel.
+	m.ResetActive()
+	select {
+	case ev := <-events:
+		t.Fatalf("ResetActive unexpectedly emitted %+v", ev)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Next double-tap immediately starts a brand-new recording.
+	tap.handle(down(1000))
+	tap.handle(up(1070))
+	tap.handle(down(1180))
+	tap.handle(up(1240))
+	select {
+	case ev := <-events:
+		if ev.Type != domain.HotkeyPress || ev.Mode != domain.HotkeyPTT {
+			t.Fatalf("second double-tap event = %+v, want press/ptt", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing second double-tap press after ResetActive")
+	}
+}

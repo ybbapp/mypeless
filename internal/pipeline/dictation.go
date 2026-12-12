@@ -14,18 +14,43 @@ import (
 )
 
 type recordingSession struct {
-	mode           domain.HotkeyMode
-	target         domain.ActiveAppContext
-	startedAt      time.Time
-	stopping       bool
-	cancelled      bool
-	cancelResetGen uint64
-	levelsStop     context.CancelFunc
-	levelsDone     chan struct{}
-	settings       domain.Settings
-	engine         domain.STTEngine
-	stream         *dictationStream
-	partial        domain.PartialTranscript
+	mode              domain.HotkeyMode
+	target            domain.ActiveAppContext
+	startedAt         time.Time
+	stopping          bool
+	cancelled         bool
+	cancelResetGen    uint64
+	levelsStop        context.CancelFunc
+	levelsDone        chan struct{}
+	settings          domain.Settings
+	engine            domain.STTEngine
+	stream            *dictationStream
+	partial           domain.PartialTranscript
+	autoStopOnSilence bool
+	speechDetected    bool
+	lastSpeechAt      time.Time
+}
+
+type hotkeyActiveResetter interface {
+	ResetActive()
+}
+
+func (c *Controller) resetHotkeyActive() {
+	if resetter, ok := c.deps.Hotkeys.(hotkeyActiveResetter); ok {
+		resetter.ResetActive()
+	}
+}
+
+func shouldAutoStopOnSilence(settings domain.Settings, mode domain.HotkeyMode) bool {
+	if settings.DisableAutoStopOnSilence {
+		return false
+	}
+	for _, b := range settings.Hotkeys.Bindings {
+		if b.Mode == mode {
+			return b.DoubleTap || b.Toggle
+		}
+	}
+	return false
 }
 
 // StartRecording begins audio capture for HotkeyPTT or HotkeyTranslate.
@@ -92,6 +117,7 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 	})
 	if err != nil {
 		log.Printf("audio start failed (mode=%s, device=%q): %v", mode, settings.AudioDeviceID, err)
+		c.resetHotkeyActive()
 		c.mu.Lock()
 		resetGen := c.setCapsuleErrorLocked(mode, 0, mapAudioErrorKey(err))
 		c.publishLocked()
@@ -102,13 +128,14 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 
 	levelsCtx, levelsCancel := context.WithCancel(context.Background())
 	rec := &recordingSession{
-		mode:       mode,
-		target:     target,
-		startedAt:  c.now(),
-		levelsStop: levelsCancel,
-		levelsDone: make(chan struct{}),
-		settings:   settings,
-		engine:     engine,
+		mode:              mode,
+		target:            target,
+		startedAt:         c.now(),
+		levelsStop:        levelsCancel,
+		levelsDone:        make(chan struct{}),
+		settings:          settings,
+		engine:            engine,
+		autoStopOnSilence: shouldAutoStopOnSilence(settings, mode),
 	}
 	levelsCh := c.deps.Audio.LevelsChannel()
 
@@ -170,6 +197,7 @@ func (c *Controller) StopRecording(ctx context.Context) error {
 	defer c.workersWg.Done()
 	c.mu.Unlock()
 
+	c.resetHotkeyActive()
 	rec.levelsStop()
 	buf, err := c.deps.Audio.Stop(ctx)
 	<-rec.levelsDone
@@ -281,6 +309,7 @@ func (c *Controller) CancelRecording(_ context.Context) error {
 		procCancel()
 	}
 	if rec != nil {
+		c.resetHotkeyActive()
 		rec.stream.cancel()
 	}
 	if stopAudio {
@@ -308,6 +337,29 @@ func (c *Controller) runLevelsLoop(ctx context.Context, rec *recordingSession, l
 
 	dirty := false
 	lastPublish := time.Time{}
+	noiseFloor := float32(0.012)
+	consecutiveSpeech := 0
+	autoStopped := false
+
+	maybeAutoStop := func(now time.Time) {
+		if !rec.autoStopOnSilence || autoStopped {
+			return
+		}
+		c.mu.Lock()
+		active := c.rec == rec && !rec.stopping && !rec.cancelled
+		armed := rec.speechDetected
+		lastSpeech := rec.lastSpeechAt
+		c.mu.Unlock()
+		if !active || !armed || lastSpeech.IsZero() || now.Sub(lastSpeech) < c.silenceAutoStopDelay {
+			return
+		}
+		autoStopped = true
+		c.workersWg.Add(1)
+		go func() {
+			defer c.workersWg.Done()
+			_ = c.StopRecording(context.Background())
+		}()
+	}
 
 	publish := func() {
 		c.mu.Lock()
@@ -344,6 +396,35 @@ func (c *Controller) runLevelsLoop(ctx context.Context, rec *recordingSession, l
 			} else if lvl > 1 {
 				lvl = 1
 			}
+			now := c.now()
+			if rec.autoStopOnSilence {
+				speechThresh := max(float32(0.045), noiseFloor*3.0)
+				activeThresh := max(float32(0.028), noiseFloor*2.2)
+				if lvl < activeThresh {
+					noiseFloor = noiseFloor*0.95 + lvl*0.05
+					if noiseFloor < 0.005 {
+						noiseFloor = 0.005
+					} else if noiseFloor > 0.04 {
+						noiseFloor = 0.04
+					}
+					consecutiveSpeech = 0
+				} else {
+					c.mu.Lock()
+					if c.rec == rec && !rec.stopping && !rec.cancelled {
+						if rec.speechDetected {
+							rec.lastSpeechAt = now
+						} else if now.Sub(rec.startedAt) >= c.silenceKeyGuardDelay && lvl >= speechThresh {
+							consecutiveSpeech++
+							if consecutiveSpeech >= 2 {
+								rec.speechDetected = true
+								rec.lastSpeechAt = now
+							}
+						}
+					}
+					c.mu.Unlock()
+				}
+				maybeAutoStop(now)
+			}
 			if len(levels) >= maxWaveformLevels {
 				copy(levels, levels[1:])
 				levels[len(levels)-1] = lvl
@@ -351,11 +432,13 @@ func (c *Controller) runLevelsLoop(ctx context.Context, rec *recordingSession, l
 				levels = append(levels, lvl)
 			}
 			dirty = true
-			if lastPublish.IsZero() || c.now().Sub(lastPublish) >= levelPublishInterval {
+			if lastPublish.IsZero() || now.Sub(lastPublish) >= levelPublishInterval {
 				publish()
 			}
 		case <-ticker.C:
-			if dirty || c.now().Sub(lastPublish) >= 2*levelPublishInterval {
+			now := c.now()
+			maybeAutoStop(now)
+			if dirty || now.Sub(lastPublish) >= 2*levelPublishInterval {
 				publish()
 			}
 		}

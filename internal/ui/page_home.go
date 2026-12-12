@@ -196,8 +196,12 @@ func renderHomeCapsuleCard(s *appState, lang domain.Language) {
 					})
 
 					mygoui.Text(func() string {
-						ptt, _ := findHotkeyBinding(s.snap.Get().Settings.Hotkeys, domain.HotkeyPTT)
+						snap := s.snap.Get()
+						ptt, _ := findHotkeyBinding(snap.Settings.Hotkeys, domain.HotkeyPTT)
 						if ptt.DoubleTap {
+							if !snap.Settings.DisableAutoStopOnSilence {
+								return t(s.tr, lang, "home.descriptionDoubleTapAuto", formatHotkeyKeyOnly(ptt))
+							}
 							return t(s.tr, lang, "home.descriptionDoubleTap", formatHotkeyKeyOnly(ptt))
 						}
 						return t(s.tr, lang, "home.description", formatHotkeyBinding(ptt))

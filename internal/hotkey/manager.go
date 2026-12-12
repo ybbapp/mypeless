@@ -201,3 +201,20 @@ func (m *manager) SetPolishSkipEnabled(enabled bool) {
 		m.polishSkipEnabled = enabled
 	}
 }
+
+// ResetActive clears any latched hotkey recording state (such as double-tap
+// or toggle) without emitting a cancel event. Call when recording ends outside
+// of a keyboard event (e.g. silence auto-stop, UI button, or audio start error).
+func (m *manager) ResetActive() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s := m.session; s != nil {
+		s.mu.Lock()
+		s.state.active = nil
+		s.state.tap = nil
+		s.state.stopTap = false
+		s.state.doubleTapStarting = false
+		s.state.swallowFn = false
+		s.mu.Unlock()
+	}
+}
