@@ -31,6 +31,11 @@ var (
 	colorPillSuccBdr    = style.LightDark(style.RGBA(34, 197, 94, 0.28), style.RGBA(74, 222, 128, 0.34))
 	colorPillSuccText   = style.LightDark(style.Hex("#15803D"), style.Hex("#86EFAC"))
 	colorPillSuccIconBg = style.LightDark(style.RGBA(34, 197, 94, 0.14), style.RGBA(74, 222, 128, 0.18))
+	colorPillFastBg     = style.LightDark(style.RGBA(239, 252, 251, 0.97), style.RGBA(12, 34, 38, 0.95))
+	colorPillFastBdr    = style.LightDark(style.RGBA(20, 184, 166, 0.30), style.RGBA(45, 212, 191, 0.36))
+	colorPillFastText   = style.LightDark(style.Hex("#0F766E"), style.Hex("#5EEAD4"))
+	colorPillFastIconBg = style.LightDark(style.RGBA(20, 184, 166, 0.14), style.RGBA(45, 212, 191, 0.20))
+	colorPillFastIconFg = style.LightDark(style.Hex("#0D9488"), style.Hex("#2DD4BF"))
 	colorPillCancelBg   = style.LightDark(style.RGBA(248, 249, 251, 0.96), style.RGBA(26, 29, 37, 0.94))
 	colorPillCancelBdr  = style.LightDark(style.RGBA(15, 23, 42, 0.10), style.RGBA(255, 255, 255, 0.12))
 

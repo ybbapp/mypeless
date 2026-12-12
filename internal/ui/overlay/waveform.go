@@ -302,6 +302,8 @@ const (
 	iconGlobe
 	iconShield
 	iconArrowRight
+	iconBolt
+	iconFastForward
 )
 
 func drawIcon(kind iconKind, size float32, c style.Color) ui.Element {
@@ -383,6 +385,27 @@ func drawIcon(kind iconKind, size float32, c style.Color) ui.Element {
 			path.MoveTo(x+w*0.22, y+h*0.50).LineTo(x+w*0.76, y+h*0.50)
 			path.MoveTo(x+w*0.54, y+h*0.28).LineTo(x+w*0.78, y+h*0.50).LineTo(x+w*0.54, y+h*0.72)
 			p.StrokePath(&path, strokeW, col)
+
+		case iconBolt:
+			path.MoveTo(x+w*0.58, y+h*0.08).
+				LineTo(x+w*0.18, y+h*0.56).
+				LineTo(x+w*0.48, y+h*0.56).
+				LineTo(x+w*0.40, y+h*0.92).
+				LineTo(x+w*0.82, y+h*0.42).
+				LineTo(x+w*0.52, y+h*0.42).
+				Close()
+			p.FillPath(&path, col)
+
+		case iconFastForward:
+			path.MoveTo(x+w*0.14, y+h*0.24).
+				LineTo(x+w*0.50, y+h*0.50).
+				LineTo(x+w*0.14, y+h*0.76).
+				Close()
+			path.MoveTo(x+w*0.52, y+h*0.24).
+				LineTo(x+w*0.88, y+h*0.50).
+				LineTo(x+w*0.52, y+h*0.76).
+				Close()
+			p.FillPath(&path, col)
 		}
 	})
 

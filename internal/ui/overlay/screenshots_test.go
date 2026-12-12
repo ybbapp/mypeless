@@ -217,6 +217,31 @@ func TestOverlayScreenshots(t *testing.T) {
 		Capsule:  domain.CapsuleState{Phase: domain.CapsuleSuccess},
 	}, capsuleCompactHeight, "Done")
 
+	// 7. Fast-path & Polish-skipped Success (Dark & Light)
+	renderShot("capsule-fastpath-dark", domain.AppSnapshot{
+		Settings: zhDark,
+		Capsule: domain.CapsuleState{
+			Phase:   domain.CapsuleSuccess,
+			Message: domain.Message{Key: "capsule.fastPathSuccess"},
+		},
+	}, capsuleCompactHeight, "快速直出 · 无需润色")
+
+	renderShot("capsule-fastpath-light", domain.AppSnapshot{
+		Settings: enLight,
+		Capsule: domain.CapsuleState{
+			Phase:   domain.CapsuleSuccess,
+			Message: domain.Message{Key: "capsule.fastPathSuccess"},
+		},
+	}, capsuleCompactHeight, "Fast path · No polish needed")
+
+	renderShot("capsule-polish-skipped-dark", domain.AppSnapshot{
+		Settings: zhDark,
+		Capsule: domain.CapsuleState{
+			Phase:   domain.CapsuleSuccess,
+			Message: domain.Message{Key: "capsule.polishSkipped"},
+		},
+	}, capsuleCompactHeight, "已跳过润色 · 原文上屏")
+
 	renderShot("capsule-error-dark", domain.AppSnapshot{
 		Settings: enDark,
 		Capsule: domain.CapsuleState{

@@ -1499,6 +1499,72 @@ func TestSettingsMultilingualCandidatesAndAutoPolish(t *testing.T) {
 	assertNoReactiveBugs(t, tt)
 }
 
+func TestSettingsPolishFastPathToggle(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	ctrl.snap.Settings.AutoPolish = true
+	ctrl.snap.Settings.DisablePolishFastPath = false
+
+	tr := &i18n.Translator{}
+	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 780)
+
+	// Open AI Polish tab.
+	if err := tt.Click("AI 润色"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "fast path switch visible in AI Polish settings", func() bool {
+		return tt.HasText("自动快速通道") &&
+			tt.HasText("短句或已经很清晰的口述直接零延迟上屏，不再等待 AI 润色。")
+	})
+
+	// Default is DisablePolishFastPath == false (toggle ON), settings should be clean.
+	if ctrl.Snapshot().Settings.DisablePolishFastPath {
+		t.Fatalf("expected DisablePolishFastPath to default to false")
+	}
+	if tt.HasText("你有未保存的更改") {
+		t.Fatalf("expected settings to start clean before toggling fast path")
+	}
+
+	// Toggle "自动快速通道" OFF -> marks dirty and saves DisablePolishFastPath: true.
+	if err := tt.Click("自动快速通道"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "settings marked dirty after toggling fast path", func() bool {
+		return tt.HasText("你有未保存的更改")
+	})
+
+	if err := tt.Click("Save Settings"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "DisablePolishFastPath saved as true", func() bool {
+		return ctrl.Snapshot().Settings.DisablePolishFastPath && !tt.HasText("你有未保存的更改")
+	})
+
+	// Toggle back ON -> marks dirty and saves DisablePolishFastPath: false.
+	if err := tt.Click("自动快速通道"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "settings marked dirty after re-enabling fast path", func() bool {
+		return tt.HasText("你有未保存的更改")
+	})
+	if err := tt.Click("Save Settings"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "DisablePolishFastPath saved as false again", func() bool {
+		return !ctrl.Snapshot().Settings.DisablePolishFastPath && !tt.HasText("你有未保存的更改")
+	})
+
+	// Turn AI Polish OFF -> fast path switch hides cleanly.
+	if err := tt.Click("开启 AI 润色"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "fast path switch hidden when AI polish is off", func() bool {
+		return !tt.HasText("自动快速通道") && tt.HasText("当前为纯听写模式")
+	})
+
+	assertNoReactiveBugs(t, tt)
+}
+
 func TestVisualReviewScreenshots(t *testing.T) {
 	outDir := "/tmp/mypeless-ui-shots"
 	if err := os.MkdirAll(outDir, 0o755); err != nil {

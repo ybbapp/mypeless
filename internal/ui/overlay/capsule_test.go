@@ -238,12 +238,13 @@ func TestCapsuleLiveSubtitlesSkipPolishAndCycleLanguage(t *testing.T) {
 
 func TestCapsuleTransparentBackgroundRegression(t *testing.T) {
 	cases := []struct {
-		name  string
-		theme domain.Theme
-		dark  bool
-		phase domain.CapsulePhase
-		text  string
-		h     float32
+		name   string
+		theme  domain.Theme
+		dark   bool
+		phase  domain.CapsulePhase
+		text   string
+		msgKey string
+		h      float32
 	}{
 		{
 			name:  "light-compact-listening",
@@ -275,6 +276,30 @@ func TestCapsuleTransparentBackgroundRegression(t *testing.T) {
 			text:  "测试深色模式悬浮胶囊背景完全透明且阴影柔和无黑边。",
 			h:     capsuleWindowHeight,
 		},
+		{
+			name:    "light-fastpath-success",
+			theme:   domain.ThemeLight,
+			dark:    false,
+			phase:   domain.CapsuleSuccess,
+			msgKey:  "capsule.fastPathSuccess",
+			h:       capsuleCompactHeight,
+		},
+		{
+			name:    "dark-fastpath-success",
+			theme:   domain.ThemeDark,
+			dark:    true,
+			phase:   domain.CapsuleSuccess,
+			msgKey:  "capsule.fastPathSuccess",
+			h:       capsuleCompactHeight,
+		},
+		{
+			name:    "dark-polish-skipped-success",
+			theme:   domain.ThemeDark,
+			dark:    true,
+			phase:   domain.CapsuleSuccess,
+			msgKey:  "capsule.polishSkipped",
+			h:       capsuleCompactHeight,
+		},
 	}
 
 	for _, tc := range cases {
@@ -296,6 +321,7 @@ func TestCapsuleTransparentBackgroundRegression(t *testing.T) {
 					Language:      "zh-CN",
 					AudioSource:   "local",
 					STTRoute:      "local",
+					Message:       domain.Message{Key: tc.msgKey},
 				},
 			})
 
@@ -360,4 +386,74 @@ func TestCapsuleTransparentBackgroundRegression(t *testing.T) {
 			assertCleanReactivity(t, tester)
 		})
 	}
+}
+
+func TestCapsuleFastPathAndPolishSkippedSuccess(t *testing.T) {
+	settings := domain.DefaultSettings()
+	settings.Language = domain.LanguageChinese
+	settings.Theme = domain.ThemeDark
+
+	ctrl := newFakeController(domain.AppSnapshot{
+		Settings: settings,
+		Capsule: domain.CapsuleState{
+			Phase:   domain.CapsuleSuccess,
+			Message: domain.Message{Key: "capsule.fastPathSuccess"},
+		},
+	})
+
+	tester := ui.NewTesterWith(
+		NewCapsuleView(ctrl, &i18n.Translator{}),
+		capsuleWindowWidth,
+		capsuleCompactHeight,
+		ui.TesterOptions{Dark: true},
+	)
+
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasExactText("快速直出 · 无需润色")
+	})
+	tester.Advance(100 * time.Millisecond)
+
+	// Verify transparent corners on fast-path success pill.
+	img := tester.Image()
+	b := img.Bounds()
+	if px := img.RGBAAt(b.Min.X+2, b.Min.Y+2); px.A != 0 {
+		t.Fatalf("expected transparent top-left corner for fast-path capsule, got %+v", px)
+	}
+	if px := img.RGBAAt(b.Min.X+b.Dx()/2, b.Max.Y-40); px.A < 200 {
+		t.Fatalf("expected opaque fast-path capsule pill, got alpha=%d", px.A)
+	}
+
+	// Switch to English fast-path message while remaining in CapsuleSuccess.
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Settings.Language = domain.LanguageEnglish
+		s.Settings.Theme = domain.ThemeLight
+	})
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasExactText("Fast path · No polish needed")
+	})
+
+	// Switch to polishSkipped in Chinese and English and confirm full untruncated copy.
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Settings.Language = domain.LanguageChinese
+		s.Capsule.Message = domain.Message{Key: "capsule.polishSkipped"}
+	})
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasExactText("已跳过润色 · 原文上屏")
+	})
+
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Settings.Language = domain.LanguageEnglish
+	})
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasExactText("Polish skipped · Inserted raw")
+	})
+
+	// Verify transparent corners remain intact for polishSkipped as well.
+	imgSkipped := tester.Image()
+	bs := imgSkipped.Bounds()
+	if px := imgSkipped.RGBAAt(bs.Max.X-3, bs.Min.Y+2); px.A != 0 {
+		t.Fatalf("expected transparent top-right corner for polishSkipped capsule, got %+v", px)
+	}
+
+	assertCleanReactivity(t, tester)
 }

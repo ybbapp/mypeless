@@ -788,6 +788,7 @@ func renderSettingsLLMOutput(s *appState, lang domain.Language) {
 	draft := s.settingsDraft.Peek()
 
 	autoPolish := mygoui.NewSignal(draft.AutoPolish)
+	fastPathEnabled := mygoui.NewSignal(!draft.DisablePolishFastPath)
 	llmBaseURL := mygoui.NewSignal(draft.LLM.BaseURL)
 	llmModel := mygoui.NewSignal(draft.LLM.Model)
 	llmKeyInput := mygoui.NewSignal("")
@@ -822,6 +823,10 @@ func renderSettingsLLMOutput(s *appState, lang domain.Language) {
 
 	watchChange(autoPolish.Get, func(v bool) {
 		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.AutoPolish = v; return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(fastPathEnabled.Get, func(v bool) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.DisablePolishFastPath = !v; return c })
 		s.settingsDirty.Set(true)
 	})
 	watchChange(llmBaseURL.Get, func(v string) {
@@ -1031,6 +1036,12 @@ func renderSettingsLLMOutput(s *appState, lang domain.Language) {
 				settingsKeycapBadge("Space")
 				mygoui.Text(t(s.tr, lang, "settings.aiPolishSkipTip")).Style(style.FontSize(12), style.Grow(1), style.Width(0))
 			})
+
+			settingSwitchRow(
+				t(s.tr, lang, "settings.polishFastPath"),
+				t(s.tr, lang, "settings.polishFastPathDesc"),
+				fastPathEnabled,
+			)
 
 			mygoui.Divider()
 
