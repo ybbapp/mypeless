@@ -18,6 +18,7 @@ import {
   activeBarCount,
   computePixelShift,
   createBlackoutFullscreenController,
+  decideWakeReleaseRetry,
   deriveBlackoutState,
   deriveViewModel,
   formatHostInfo,
@@ -26,9 +27,11 @@ import {
   isStandaloneDisplayMode,
   parsePairingInput,
   readAutoBlackoutPref,
+  readKeepAwakePref,
   renderConnectedHost,
   smoothLevel,
   writeAutoBlackoutPref,
+  writeKeepAwakePref,
 } from './ui-state.js';
 
 const el = id => document.getElementById(id);
@@ -39,6 +42,8 @@ const oledHint = el('oled-hint');
 const oledStatus = el('oled-status');
 const oledAutoToggle = el('oled-auto');
 const oledNowBtn = el('oled-now');
+const wakeAutoToggle = el('wake-auto');
+const wakeDisabledNote = el('wake-disabled-note');
 const fullscreenTip = el('fullscreen-tip');
 const captionSlot = el('caption-slot');
 const captionCard = el('caption-card');
@@ -68,9 +73,13 @@ function safeLocalStorage() {
 
 let id = null;
 let session = null;
+let keepAwakeEnabled = readKeepAwakePref(safeLocalStorage());
 let wakeLock = null;
 let wakePending = false;
-let wakeStatus = 'idle';
+let wakeStatus = keepAwakeEnabled ? 'idle' : 'disabled';
+let wakeAcquiredAt = 0;
+let wakeRetryCount = 0;
+let wakeRetryTimer = null;
 let phase = 'idle';
 let statusDetail = '正在准备连接…';
 let hasConnectedOnce = false;
@@ -99,6 +108,7 @@ let captionSettledGraphemes = [];
 let captionTailEntries = [];
 
 oledAutoToggle.checked = autoBlackoutEnabled;
+wakeAutoToggle.checked = keepAwakeEnabled;
 
 try {
   reducedMotionQuery?.addEventListener?.('change', event => {
@@ -518,7 +528,7 @@ function currentBlackoutState() {
     active: oledActive,
     captionActive: captionController.isPausingAutoBlackout(),
     needsAudioGesture: Boolean(session?.needsAudioGesture),
-    needsWakeGesture: Boolean(session?.needsWakeGesture),
+    needsWakeGesture: Boolean(keepAwakeEnabled && session?.needsWakeGesture),
     contextSuspended: Boolean(session?.context && session.context.state !== 'running'),
     micEnded: Boolean(session?.micEnded),
   });
@@ -650,6 +660,7 @@ function render() {
     hasConnectedOnce,
     needsAudioGesture: Boolean(session?.needsAudioGesture),
     needsWakeGesture: Boolean(session?.needsWakeGesture),
+    keepAwakeEnabled,
     wakeStatus,
     hasPairId: Boolean(id),
     visible: document.visibilityState === 'visible',
@@ -679,7 +690,10 @@ function render() {
 
   const wakeEl = el('wake');
   wakeEl.textContent = vm.wakeLabel;
-  wakeEl.dataset.wake = wakeStatus;
+  wakeEl.dataset.wake = vm.wakeStatus;
+  wakeAutoToggle.checked = keepAwakeEnabled;
+  wakeDisabledNote.textContent = vm.wakeDisabledNotice;
+  wakeDisabledNote.hidden = !vm.showWakeDisabledNotice;
 
   updateMeterStateText();
   syncBlackoutState();
@@ -702,7 +716,23 @@ function onContextStateChange(current) {
   }
 }
 
-async function keepAwake({ fromGesture = false } = {}) {
+function clearWakeRetryTimer() {
+  clearTimeout(wakeRetryTimer);
+  wakeRetryTimer = null;
+}
+
+function releaseWakeLock({ nextStatus } = {}) {
+  clearWakeRetryTimer();
+  wakeRetryCount = 0;
+  wakeAcquiredAt = 0;
+  const lock = wakeLock;
+  wakeLock = null;
+  lock?.release().catch(() => {});
+  if (session) session.needsWakeGesture = false;
+  wakeStatus = nextStatus ?? (keepAwakeEnabled ? 'idle' : 'disabled');
+}
+
+async function keepAwake({ fromGesture = false, resetRetries = false } = {}) {
   const current = session;
   if (!current || document.visibilityState !== 'visible') return;
   if (current.context && current.context.state !== 'running') {
@@ -710,6 +740,15 @@ async function keepAwake({ fromGesture = false } = {}) {
       .then(() => onContextStateChange(current))
       .catch(() => onContextStateChange(current));
   }
+  if (!keepAwakeEnabled) {
+    releaseWakeLock({ nextStatus: 'disabled' });
+    render();
+    return;
+  }
+  if (resetRetries || fromGesture) {
+    wakeRetryCount = 0;
+  }
+  clearWakeRetryTimer();
   if (wakeLock?.released) wakeLock = null;
   if (wakeLock) {
     wakeStatus = 'active';
@@ -727,25 +766,51 @@ async function keepAwake({ fromGesture = false } = {}) {
   wakePending = true;
   try {
     const lock = await navigator.wakeLock.request('screen');
-    if (session !== current || document.visibilityState !== 'visible') {
-      await lock.release();
+    if (!keepAwakeEnabled || session !== current || document.visibilityState !== 'visible') {
+      await lock.release().catch(() => {});
+      if (!keepAwakeEnabled) {
+        wakeStatus = 'disabled';
+        if (session) session.needsWakeGesture = false;
+        render();
+      }
       return;
     }
     wakeLock = lock;
+    wakeAcquiredAt = Date.now();
     wakeStatus = 'active';
     current.needsWakeGesture = false;
     render();
     lock.addEventListener('release', () => {
       if (wakeLock !== lock) return;
+      const heldMs = wakeAcquiredAt ? Math.max(0, Date.now() - wakeAcquiredAt) : 0;
       wakeLock = null;
-      if (session) {
-        wakeStatus = 'paused';
-        render();
+      wakeAcquiredAt = 0;
+      const decision = decideWakeReleaseRetry({
+        keepAwakeEnabled,
+        hasSession: session === current,
+        visible: document.visibilityState === 'visible',
+        retryCount: wakeRetryCount,
+        heldMs,
+      });
+      wakeRetryCount = decision.nextRetryCount;
+      wakeStatus = decision.fallbackStatus;
+      if (session === current) render();
+      if (decision.shouldRetry) {
+        clearWakeRetryTimer();
+        wakeRetryTimer = setTimeout(() => {
+          wakeRetryTimer = null;
+          if (session === current && keepAwakeEnabled && document.visibilityState === 'visible') {
+            void keepAwake({ fromGesture: false });
+          }
+        }, decision.delayMs);
       }
     });
   } catch (error) {
     if (session === current) {
-      if (!fromGesture && error?.name === 'NotAllowedError') {
+      if (!keepAwakeEnabled) {
+        wakeStatus = 'disabled';
+        current.needsWakeGesture = false;
+      } else if (!fromGesture && error?.name === 'NotAllowedError') {
         wakeStatus = 'needs-gesture';
         current.needsWakeGesture = true;
       } else {
@@ -756,7 +821,9 @@ async function keepAwake({ fromGesture = false } = {}) {
     }
   } finally {
     wakePending = false;
-    if (session && session !== current) void keepAwake();
+    if (session && session !== current && keepAwakeEnabled && document.visibilityState === 'visible') {
+      void keepAwake();
+    }
   }
 }
 
@@ -897,6 +964,7 @@ async function startPeer(current) {
       phase = 'connected';
       statusDetail = liveDetailFor(current);
       render();
+      if (keepAwakeEnabled) void keepAwake();
     }
   };
   pcm.onopen = () => {
@@ -905,6 +973,7 @@ async function startPeer(current) {
     phase = 'connected';
     statusDetail = liveDetailFor(current);
     render();
+    if (keepAwakeEnabled) void keepAwake();
   };
   pcm.onclose = () => {
     if (current.peer !== peer) return;
@@ -1018,10 +1087,7 @@ function stop({ reset = false } = {}) {
     current.stream?.getTracks().forEach(track => track.stop());
     current.context?.close().catch(() => {});
   }
-  const lock = wakeLock;
-  wakeLock = null;
-  lock?.release().catch(() => {});
-  wakeStatus = 'idle';
+  releaseWakeLock();
   exitBlackout({ resetIdle: false });
   clearIdleTimer();
   resetCaptionState();
@@ -1082,7 +1148,7 @@ async function start({ auto = false } = {}) {
         .then(() => onContextStateChange(current))
         .catch(() => onContextStateChange(current));
     }
-    void keepAwake({ fromGesture: !auto });
+    void keepAwake({ fromGesture: !auto, resetRetries: true });
     await changeMic(current, async () => {
       if (!current.context.audioWorklet) throw new Error('AudioWorklet unavailable');
       await current.context.audioWorklet.addModule('/pcm-worklet.js');
@@ -1112,7 +1178,12 @@ async function start({ auto = false } = {}) {
     if (session !== current) return;
     stop({ reset: false });
     if (auto) {
-      setStatus('gesture', '手机浏览器需要你轻点一下，才能启用麦克风并保持屏幕常亮');
+      setStatus(
+        'gesture',
+        keepAwakeEnabled
+          ? '手机浏览器需要你轻点一下，才能启用麦克风并保持屏幕常亮'
+          : '手机浏览器需要你轻点一下，才能启用麦克风',
+      );
     } else {
       setStatus('disconnected', errorMessageFor(error));
     }
@@ -1128,7 +1199,7 @@ async function resumeFromGesture() {
   const resumePromise = current.context?.state !== 'running'
     ? current.context.resume().catch(() => {})
     : Promise.resolve();
-  void keepAwake({ fromGesture: true });
+  void keepAwake({ fromGesture: true, resetRetries: true });
   const liveTrack = current.stream?.getAudioTracks().some(track => track.readyState === 'live');
   if (current.micEnded || !liveTrack) {
     try {
@@ -1222,6 +1293,44 @@ oledAutoToggle.addEventListener('change', () => {
   else clearIdleTimer();
 });
 
+wakeAutoToggle.addEventListener('change', () => {
+  keepAwakeEnabled = wakeAutoToggle.checked;
+  writeKeepAwakePref(safeLocalStorage(), keepAwakeEnabled);
+  if (!keepAwakeEnabled) {
+    releaseWakeLock({ nextStatus: 'disabled' });
+    render();
+    return;
+  }
+  wakeRetryCount = 0;
+  if (session) {
+    wakeStatus = 'idle';
+    render();
+    void keepAwake({ fromGesture: true, resetRetries: true });
+  } else {
+    wakeStatus = 'idle';
+    render();
+  }
+});
+
+function maybeRetryWakeFromGesture(event) {
+  const current = session;
+  if (!current || !keepAwakeEnabled || document.visibilityState !== 'visible') return;
+  const needsRetry = current.needsWakeGesture
+    || wakeStatus === 'needs-gesture'
+    || (event.type === 'click' && wakeStatus === 'paused' && !wakeLock && !wakeRetryTimer);
+  if (!needsRetry || wakePending) return;
+  const target = event?.target;
+  if (target?.closest?.('[data-wake-toggle], #wake-auto, #resume-gesture, #disconnect, #cancel-connect')) {
+    return;
+  }
+  // On pointerdown, pass fromGesture=false so browsers (e.g. iOS Safari) that only
+  // grant user activation on click preserve needs-gesture for the subsequent click.
+  void keepAwake({ fromGesture: event.type === 'click', resetRetries: true });
+}
+
+document.addEventListener('pointerdown', maybeRetryWakeFromGesture, { capture: true, passive: true });
+document.addEventListener('click', maybeRetryWakeFromGesture, { capture: true, passive: true });
+
 function wakeFromBlackout(event) {
   if (!oledActive) return;
   event.preventDefault();
@@ -1293,6 +1402,7 @@ if (media) void listMics().catch(() => {});
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') {
+    clearWakeRetryTimer();
     exitBlackout({ resetIdle: false });
     clearIdleTimer();
     syncCaptionEnvironment({ clearDomWhenHidden: true });
@@ -1302,7 +1412,7 @@ document.addEventListener('visibilitychange', () => {
   armIdleTimer({ reset: true });
   if (session) {
     const current = session;
-    void keepAwake();
+    void keepAwake({ resetRetries: true });
     if (current.context && current.context.state !== 'running') {
       current.context.resume()
         .then(() => onContextStateChange(current))
@@ -1331,6 +1441,12 @@ document.addEventListener('visibilitychange', () => {
     }
   } else if (id && !manualDisconnect && phase !== 'replaced' && phase !== 'gesture') {
     void start({ auto: true });
+  }
+});
+
+window.addEventListener('focus', () => {
+  if (session && keepAwakeEnabled && document.visibilityState === 'visible') {
+    void keepAwake({ resetRetries: true });
   }
 });
 

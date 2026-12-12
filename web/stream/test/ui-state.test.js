@@ -14,10 +14,15 @@ import {
   OLED_SHIFT_MAX_X,
   OLED_SHIFT_MAX_Y,
   OLED_SHIFT_ROWS,
+  WAKE_DISABLED_NOTICE,
+  WAKE_PREF_KEY,
+  WAKE_RETRY_DELAYS_MS,
+  WAKE_STABLE_HOLD_MS,
   activeBarCount,
   canEnterBlackout,
   computePixelShift,
   createBlackoutFullscreenController,
+  decideWakeReleaseRetry,
   deriveBlackoutState,
   deriveViewModel,
   exitFullscreenSafe,
@@ -30,10 +35,12 @@ import {
   isStandaloneDisplayMode,
   parsePairingInput,
   readAutoBlackoutPref,
+  readKeepAwakePref,
   renderConnectedHost,
   requestFullscreenSafe,
   smoothLevel,
   writeAutoBlackoutPref,
+  writeKeepAwakePref,
 } from '../public/ui-state.js';
 
 test('host-info formats the hostname and the first valid LAN IPv4 address', () => {
@@ -273,6 +280,182 @@ test('auto-blackout preference defaults to enabled and survives storage errors s
   assert.equal(writeAutoBlackoutPref(throwingStorage, false), false);
 });
 
+test('keep-awake preference defaults to enabled, uses its own key, and survives storage errors safely', () => {
+  assert.equal(WAKE_PREF_KEY, 'mypeless.keepAwake');
+  assert.notEqual(WAKE_PREF_KEY, OLED_PREF_KEY);
+
+  const store = new Map();
+  const fakeStorage = {
+    getItem: key => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => { store.set(key, String(value)); },
+  };
+  assert.equal(readKeepAwakePref(fakeStorage), true);
+  assert.equal(writeKeepAwakePref(fakeStorage, false), true);
+  assert.equal(store.get(WAKE_PREF_KEY), '0');
+  assert.equal(readKeepAwakePref(fakeStorage), false);
+  // Disabling keep-awake does not touch OLED auto-blackout preference.
+  assert.equal(readAutoBlackoutPref(fakeStorage), true);
+
+  assert.equal(writeKeepAwakePref(fakeStorage, true), true);
+  assert.equal(store.get(WAKE_PREF_KEY), '1');
+  assert.equal(readKeepAwakePref(fakeStorage), true);
+
+  store.set(WAKE_PREF_KEY, 'false');
+  assert.equal(readKeepAwakePref(fakeStorage), false);
+  store.set(WAKE_PREF_KEY, 'true');
+  assert.equal(readKeepAwakePref(fakeStorage), true);
+  store.set(WAKE_PREF_KEY, 'unexpected');
+  assert.equal(readKeepAwakePref(fakeStorage), true);
+
+  const throwingStorage = {
+    getItem() { throw new Error('SecurityError'); },
+    setItem() { throw new Error('QuotaExceededError'); },
+  };
+  assert.equal(readKeepAwakePref(throwingStorage), true);
+  assert.equal(readKeepAwakePref(null), true);
+  assert.equal(writeKeepAwakePref(throwingStorage, false), false);
+});
+
+test('deriveViewModel handles keepAwakeEnabled, wakeStatus labels, and decouples from OLED blackout', () => {
+  const wakeActive = deriveViewModel({
+    phase: 'connected',
+    keepAwakeEnabled: true,
+    wakeStatus: 'active',
+  });
+  assert.equal(wakeActive.wakeStatus, 'active');
+  assert.equal(wakeActive.wakeLabel, '已开启常亮');
+  assert.equal(wakeActive.showWakeDisabledNotice, false);
+  assert.equal(wakeActive.showResumeBanner, false);
+  assert.equal(wakeActive.showBlackoutButton, true);
+
+  const wakeGesture = deriveViewModel({
+    phase: 'connected',
+    keepAwakeEnabled: true,
+    needsWakeGesture: true,
+    wakeStatus: 'needs-gesture',
+  });
+  assert.equal(wakeGesture.wakeStatus, 'needs-gesture');
+  assert.equal(wakeGesture.showResumeBanner, true);
+  assert.equal(wakeGesture.resumeBannerLabel, '轻点一下，启用防锁屏常亮');
+
+  const wakeDisabled = deriveViewModel({
+    phase: 'connected',
+    keepAwakeEnabled: false,
+    needsWakeGesture: true,
+    wakeStatus: 'active',
+  });
+  assert.equal(wakeDisabled.wakeStatus, 'disabled');
+  assert.equal(wakeDisabled.wakeLabel, '已关闭');
+  assert.equal(wakeDisabled.showWakeDisabledNotice, true);
+  assert.equal(wakeDisabled.wakeDisabledNotice, WAKE_DISABLED_NOTICE);
+  assert.equal(wakeDisabled.showResumeBanner, false);
+  // Disabling keep-awake must not block OLED blackout availability.
+  assert.equal(wakeDisabled.showBlackoutButton, true);
+
+  const wakeDisabledAudioGesture = deriveViewModel({
+    phase: 'connected',
+    keepAwakeEnabled: false,
+    needsAudioGesture: true,
+    needsWakeGesture: true,
+    wakeStatus: 'disabled',
+  });
+  assert.equal(wakeDisabledAudioGesture.showResumeBanner, true);
+  assert.equal(wakeDisabledAudioGesture.resumeBannerLabel, '轻点一下，开启麦克风');
+
+  const wakeDisabledInitialGesture = deriveViewModel({
+    phase: 'gesture',
+    keepAwakeEnabled: false,
+  });
+  assert.equal(wakeDisabledInitialGesture.primaryLabel, '轻点一下，开启麦克风');
+  assert.equal(wakeDisabledInitialGesture.wakeStatus, 'disabled');
+  assert.equal(wakeDisabledInitialGesture.showWakeDisabledNotice, true);
+
+  for (const status of ['idle', 'active', 'disabled', 'paused', 'needs-gesture', 'unsupported', 'unavailable']) {
+    const vm = deriveViewModel({ phase: 'connected', keepAwakeEnabled: status !== 'disabled', wakeStatus: status });
+    assert.equal(vm.wakeStatus, status);
+    assert.ok(vm.wakeLabel.length > 0, `expected non-empty label for wakeStatus=${status}`);
+  }
+
+  // OLED blackout state stays completely independent from keep-awake disabled state, and vice versa.
+  const blackoutWhileWakeDisabled = deriveBlackoutState({
+    phase: 'connected',
+    hasPairId: true,
+    visible: true,
+    autoEnabled: true,
+    needsWakeGesture: false,
+  });
+  assert.equal(blackoutWhileWakeDisabled.eligible, true);
+  assert.equal(blackoutWhileWakeDisabled.shouldAutoArm, true);
+  assert.equal(blackoutWhileWakeDisabled.showManualButton, true);
+
+  const blackoutDisabled = deriveBlackoutState({
+    phase: 'connected',
+    hasPairId: true,
+    visible: true,
+    autoEnabled: false,
+  });
+  assert.equal(blackoutDisabled.shouldAutoArm, false);
+  assert.equal(wakeActive.wakeStatus, 'active');
+});
+
+test('decideWakeReleaseRetry retries foreground releases with backoff and guards against infinite loops', () => {
+  assert.ok(WAKE_RETRY_DELAYS_MS.length >= 1);
+  assert.ok(WAKE_STABLE_HOLD_MS > 0);
+
+  // Foreground rapid releases retry with backoff up to WAKE_RETRY_DELAYS_MS.length, then stop.
+  let retries = 0;
+  for (let i = 0; i < WAKE_RETRY_DELAYS_MS.length; i++) {
+    const step = decideWakeReleaseRetry({
+      keepAwakeEnabled: true,
+      hasSession: true,
+      visible: true,
+      retryCount: retries,
+      heldMs: 200,
+    });
+    assert.equal(step.shouldRetry, true, `attempt ${i + 1} should retry`);
+    assert.equal(step.delayMs, WAKE_RETRY_DELAYS_MS[i]);
+    assert.equal(step.nextRetryCount, i + 1);
+    assert.equal(step.fallbackStatus, 'paused');
+    retries = step.nextRetryCount;
+  }
+
+  const exhausted = decideWakeReleaseRetry({
+    keepAwakeEnabled: true,
+    hasSession: true,
+    visible: true,
+    retryCount: retries,
+    heldMs: 200,
+  });
+  assert.equal(exhausted.shouldRetry, false);
+  assert.equal(exhausted.fallbackStatus, 'paused');
+
+  // After a stable hold, sporadic release resets retry budget and retries again.
+  const afterStable = decideWakeReleaseRetry({
+    keepAwakeEnabled: true,
+    hasSession: true,
+    visible: true,
+    retryCount: retries,
+    heldMs: WAKE_STABLE_HOLD_MS,
+  });
+  assert.equal(afterStable.shouldRetry, true);
+  assert.equal(afterStable.nextRetryCount, 1);
+  assert.equal(afterStable.delayMs, WAKE_RETRY_DELAYS_MS[0]);
+
+  // Background, disabled, or ended session never schedules a retry.
+  assert.deepEqual(
+    decideWakeReleaseRetry({ keepAwakeEnabled: true, hasSession: true, visible: false, retryCount: 0 }),
+    { shouldRetry: false, nextRetryCount: 0, delayMs: 0, fallbackStatus: 'paused' },
+  );
+  assert.deepEqual(
+    decideWakeReleaseRetry({ keepAwakeEnabled: false, hasSession: true, visible: true, retryCount: 0 }),
+    { shouldRetry: false, nextRetryCount: 0, delayMs: 0, fallbackStatus: 'disabled' },
+  );
+  assert.deepEqual(
+    decideWakeReleaseRetry({ keepAwakeEnabled: true, hasSession: false, visible: true, retryCount: 0 }),
+    { shouldRetry: false, nextRetryCount: 0, delayMs: 0, fallbackStatus: 'idle' },
+  );
+});
+
 test('computePixelShift stays bounded within safe area and shifts position every step', () => {
   const totalCells = OLED_SHIFT_COLS * OLED_SHIFT_ROWS;
   const seen = new Set();
@@ -338,6 +521,14 @@ test('public assets stay CSP-safe and preserve LAN-only protocol invariants', ()
   assert.match(html, /<meta\s+name="apple-mobile-web-app-title"\s+content="Mypeless 麦">/);
   assert.match(html, /<meta\s+name="apple-mobile-web-app-status-bar-style"\s+content="black-translucent">/);
   assert.match(html, /支持全屏的浏览器进入黑屏会自动全屏；iPhone 建议将本页“添加到主屏幕”，打开即真全屏无地址栏，配合纯黑屏更省电/);
+  assert.match(html, /保持屏幕常亮（防锁屏断麦）/);
+  assert.match(html, /id="wake-auto"[^>]*type="checkbox"[^>]*role="switch"[^>]*checked/);
+  assert.match(html, /id="wake"[^>]*data-wake="idle"/);
+  assert.match(html, /id="wake-disabled-note"/);
+  assert.equal((html.match(/id="wake"/g) ?? []).length, 1, 'wake status badge must appear only once');
+  const infoCardMatch = html.match(/<section class="card info-card"[\s\S]*?<\/section>/);
+  assert.ok(infoCardMatch, 'info-card section must exist');
+  assert.doesNotMatch(infoCardMatch[0], /屏幕常亮/, 'info-card should not duplicate wake-lock section');
   assert.match(html, /闲置自动黑屏省电（OLED 防烧屏）/);
   assert.match(html, /立即黑屏/);
   assert.match(html, /id="oled-overlay"/);
@@ -349,6 +540,8 @@ test('public assets stay CSP-safe and preserve LAN-only protocol invariants', ()
   assert.doesNotMatch(captionMod, /\.style\.|\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/, 'caption.js must stay pure and CSP/XSS-safe');
   assert.match(app, /fullscreenchange/);
   assert.match(app, /webkitfullscreenchange/);
+  assert.match(app, /window\.addEventListener\('focus'/);
+  assert.match(app, /maybeRetryWakeFromGesture/);
 
   assert.match(app, /iceServers:\s*\[\]/);
   assert.match(app, /allowCandidate\(/);
