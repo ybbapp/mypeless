@@ -21,6 +21,7 @@ const (
 	nsUTF8Encoding   = 4
 	speechAuthorized = 3
 	speechFinishWait = 15 * time.Second
+	speechTailSettle = 600 * time.Millisecond
 )
 
 type speechClasses struct {
@@ -221,11 +222,13 @@ type appleSpeechStream struct {
 	ending      bool
 	stopContext func() bool
 
-	resultMu sync.Mutex
-	last     domain.Transcription
-	outcome  speechResult
-	done     chan struct{}
-	partials chan domain.PartialTranscript
+	resultMu    sync.Mutex
+	last        domain.Transcription
+	lastChanged time.Time
+	tailUpdates chan struct{}
+	outcome     speechResult
+	done        chan struct{}
+	partials    chan domain.PartialTranscript
 }
 
 func (stream *appleSpeechStream) PushAudio(chunk domain.AudioChunk) error {
@@ -257,14 +260,61 @@ func (stream *appleSpeechStream) Finish(ctx context.Context) (domain.Transcripti
 		return domain.Transcription{}, err
 	}
 	stream.endAudio()
-	select {
-	case <-ctx.Done():
-		stream.abort(ctx.Err())
-		return domain.Transcription{}, ctx.Err()
-	case <-stream.done:
-		stream.closeNative(nil)
-		return stream.outcome.transcription, stream.outcome.err
+	endedAt := time.Now()
+	stream.resultMu.Lock()
+	if stream.tailUpdates == nil {
+		stream.tailUpdates = make(chan struct{}, 1)
 	}
+	updates := stream.tailUpdates
+	stream.resultMu.Unlock()
+	timer := time.NewTimer(speechTailSettle)
+	timer.Stop()
+	defer timer.Stop()
+	for {
+		wait, settled := stream.tailWait(endedAt)
+		if settled {
+			stream.closeNative(context.Canceled)
+			return stream.outcome.transcription, stream.outcome.err
+		}
+		var deadline <-chan time.Time
+		if wait > 0 {
+			timer.Reset(wait)
+			deadline = timer.C
+		}
+		select {
+		case <-ctx.Done():
+			stream.abort(ctx.Err())
+			return domain.Transcription{}, ctx.Err()
+		case <-stream.done:
+			stream.closeNative(nil)
+			return stream.outcome.transcription, stream.outcome.err
+		case <-updates:
+		case <-deadline:
+		}
+	}
+}
+
+func (stream *appleSpeechStream) tailWait(endedAt time.Time) (time.Duration, bool) {
+	stream.resultMu.Lock()
+	defer stream.resultMu.Unlock()
+	select {
+	case <-stream.done:
+		return 0, false
+	default:
+	}
+	if stream.last.Text == "" {
+		return 0, false
+	}
+	stableSince := endedAt
+	if stream.lastChanged.After(stableSince) {
+		stableSince = stream.lastChanged
+	}
+	if wait := time.Until(stableSince.Add(speechTailSettle)); wait > 0 {
+		return wait, false
+	}
+	stream.outcome = speechResult{transcription: stream.last}
+	close(stream.done)
+	return 0, true
 }
 
 func (stream *appleSpeechStream) endAudio() {
@@ -277,8 +327,10 @@ func (stream *appleSpeechStream) endAudio() {
 	}
 	if !stream.ending {
 		stream.ending = true
-		defer speechPool()()
-		stream.task.request.Send(appleSelector("endAudio"))
+		if stream.task.request != 0 {
+			defer speechPool()()
+			stream.task.request.Send(appleSelector("endAudio"))
+		}
 	}
 }
 
@@ -358,6 +410,13 @@ func (stream *appleSpeechStream) record(result speechResult, final, fallback boo
 		return
 	}
 	if result.err == nil {
+		if result.transcription.Text != stream.last.Text {
+			stream.lastChanged = time.Now()
+			select {
+			case stream.tailUpdates <- struct{}{}:
+			default:
+			}
+		}
 		stream.last = result.transcription
 		if stream.partials != nil {
 			select {

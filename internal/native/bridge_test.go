@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 	"unicode/utf16"
 
 	"github.com/ybbapp/mypeless/internal/domain"
@@ -21,7 +23,6 @@ type fakeDesktop struct {
 	failTypeAt   int
 	pastes       int
 	pasteErr     error
-	onPaste      func()
 	beforeWrite  func()
 	afterWrite   func()
 	clip         string
@@ -57,9 +58,6 @@ func (f *fakeDesktop) paste(pid int) error {
 		return domain.ErrTargetChanged
 	}
 	f.pastes++
-	if f.onPaste != nil {
-		f.onPaste()
-	}
 	return f.pasteErr
 }
 
@@ -169,29 +167,68 @@ func TestExplicitKeyboardKeepsSurrogatePairsAndReportsPartial(t *testing.T) {
 }
 
 func TestProtectedPasteRestoresAllFlavors(t *testing.T) {
-	b, f := testBridge()
-	original := f.board.items
-	res, err := b.InjectText(t.Context(), domain.InjectionRequest{
-		Target: f.app, Method: domain.OutputClipboardPaste, Text: "中文", ProtectClipboard: true,
+	synctest.Test(t, func(t *testing.T) {
+		b, f := testBridge()
+		b.pasteDelay = 250 * time.Millisecond
+		original := f.board.items
+		start := time.Now()
+		res, err := b.InjectText(t.Context(), domain.InjectionRequest{
+			Target: f.app, Method: domain.OutputClipboardPaste, Text: "中文", ProtectClipboard: true,
+		})
+		if err != nil || res.Status != domain.OutputInserted || f.pastes != 1 || f.restoreCalls != 0 || time.Since(start) != 0 {
+			t.Fatalf("paste did not return before restore: result = %+v, error = %v, restores = %d, elapsed = %v", res, err, f.restoreCalls, time.Since(start))
+		}
+		time.Sleep(b.pasteDelay)
+		synctest.Wait()
+		if f.restoreCalls != 1 || !reflect.DeepEqual(f.board.items, original) {
+			t.Fatalf("restores = %d, clipboard = %+v", f.restoreCalls, f.board)
+		}
 	})
-	if err != nil || res.Status != domain.OutputInserted || f.pastes != 1 || f.restoreCalls != 1 ||
-		!reflect.DeepEqual(f.board.items, original) {
-		t.Fatalf("result = %+v, error = %v, clipboard = %+v", res, err, f.board)
-	}
 }
 
 func TestProtectedPasteLeavesLaterClipboardWriteAlone(t *testing.T) {
-	b, f := testBridge()
-	f.onPaste = func() {
-		// The user can copy the very same text. The version still changes.
-		_, _ = f.clipboardWrite("中文", nil)
-	}
-	res, err := b.InjectText(t.Context(), domain.InjectionRequest{
-		Target: f.app, Method: domain.OutputClipboardPaste, Text: "中文", ProtectClipboard: true,
+	synctest.Test(t, func(t *testing.T) {
+		b, f := testBridge()
+		b.pasteDelay = 250 * time.Millisecond
+		res, err := b.InjectText(t.Context(), domain.InjectionRequest{
+			Target: f.app, Method: domain.OutputClipboardPaste, Text: "中文", ProtectClipboard: true,
+		})
+		if err := b.ClipboardWrite(t.Context(), "中文"); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(b.pasteDelay)
+		synctest.Wait()
+		if err != nil || res.Status != domain.OutputInserted || f.restoreCalls != 0 || f.writes != 2 {
+			t.Fatalf("result = %+v, error = %v, restore calls = %d, writes = %d", res, err, f.restoreCalls, f.writes)
+		}
 	})
-	if err != nil || res.Status != domain.OutputInserted || f.restoreCalls != 0 || f.writes != 2 {
-		t.Fatalf("result = %+v, error = %v, restore calls = %d, writes = %d", res, err, f.restoreCalls, f.writes)
-	}
+}
+
+func TestRapidProtectedPastesRestoreOriginalAfterLastPaste(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b, f := testBridge()
+		b.pasteDelay = 250 * time.Millisecond
+		original := f.board.items
+		req := domain.InjectionRequest{Target: f.app, Method: domain.OutputClipboardPaste, Text: "first", ProtectClipboard: true}
+		if _, err := b.InjectText(t.Context(), req); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(b.pasteDelay / 2)
+		req.Text = "second"
+		if _, err := b.InjectText(t.Context(), req); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(b.pasteDelay / 2)
+		synctest.Wait()
+		if f.restoreCalls != 0 || string(f.board.items[0][0].data) != req.Text {
+			t.Fatalf("first timer touched second paste: restores = %d, clipboard = %+v", f.restoreCalls, f.board)
+		}
+		time.Sleep(b.pasteDelay / 2)
+		synctest.Wait()
+		if f.pastes != 2 || f.restoreCalls != 1 || !reflect.DeepEqual(f.board.items, original) {
+			t.Fatalf("pastes = %d, restores = %d, clipboard = %+v", f.pastes, f.restoreCalls, f.board)
+		}
+	})
 }
 
 func TestClipboardChangeWhilePreparingPasteIsNotOverwritten(t *testing.T) {

@@ -6,6 +6,7 @@ import (
 	"os"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -194,5 +195,62 @@ func TestAppleSpeechStreamFinish(t *testing.T) {
 	defer cancel()
 	if _, err := stream.Finish(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Finish deadline returned %v", err)
+	}
+}
+
+func TestAppleSpeechStreamTailSettle(t *testing.T) {
+	type update struct {
+		after time.Duration
+		text  string
+		final bool
+	}
+	for _, test := range []struct {
+		name     string
+		initial  string
+		updates  []update
+		wantText string
+		wantTime time.Duration
+	}{
+		{name: "existing partial settles", initial: "partial", wantText: "partial", wantTime: 600 * time.Millisecond},
+		{
+			name: "final wins immediately", initial: "partial", wantText: "final", wantTime: 100 * time.Millisecond,
+			updates: []update{{100 * time.Millisecond, "final", true}},
+		},
+		{
+			name: "changes extend settle but duplicates do not", initial: "first", wantText: "third", wantTime: 1500 * time.Millisecond,
+			updates: []update{
+				{450 * time.Millisecond, "second", false},
+				{450 * time.Millisecond, "third", false},
+				{450 * time.Millisecond, "third", false},
+			},
+		},
+		{
+			name: "no initial partial waits for text", wantText: "late", wantTime: 1400 * time.Millisecond,
+			updates: []update{{800 * time.Millisecond, "late", false}},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				stream := &appleSpeechStream{done: make(chan struct{})}
+				feed := func(text string, final bool) {
+					stream.record(speechResult{transcription: domain.Transcription{Text: text, Language: "zh-CN"}}, final, false)
+				}
+				if test.initial != "" {
+					feed(test.initial, false)
+					time.Sleep(time.Second)
+				}
+				start := time.Now()
+				go func() {
+					for _, update := range test.updates {
+						time.Sleep(update.after)
+						feed(update.text, update.final)
+					}
+				}()
+				got, err := stream.Finish(t.Context())
+				if elapsed := time.Since(start); err != nil || got.Text != test.wantText || got.Language != "zh-CN" || elapsed != test.wantTime {
+					t.Fatalf("Finish = %+v, %v at %v, want %q at %v", got, err, elapsed, test.wantText, test.wantTime)
+				}
+			})
+		})
 	}
 }

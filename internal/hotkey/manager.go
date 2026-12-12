@@ -113,6 +113,9 @@ func (m *manager) UpdateConfig(ctx context.Context, config domain.HotkeyConfig) 
 	if s.state.active != nil && !slices.Contains(bindings, *s.state.active) {
 		s.enqueue(s.state.cancel(time.Now()))
 	}
+	if s.state.tap != nil && !slices.Contains(bindings, s.state.tap.binding) {
+		s.state.tap = nil
+	}
 	s.state.bindings = bindings
 	return nil
 }

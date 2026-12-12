@@ -41,10 +41,11 @@ const (
 // HotkeyBinding's Key is a physical key name (e.g. "KeyA" or "Space").
 // An empty Key with modifiers represents a modifier-only shortcut such as Fn.
 type HotkeyBinding struct {
-	Key       string           `json:"key,omitempty"`
-	Modifiers []HotkeyModifier `json:"modifiers,omitempty"`
-	Mode      HotkeyMode       `json:"mode"`
-	Toggle    bool             `json:"toggle"` // false means press to start, release to finish
+	Key           string           `json:"key,omitempty"`
+	Modifiers     []HotkeyModifier `json:"modifiers,omitempty"`
+	Mode          HotkeyMode       `json:"mode"`
+	Toggle        bool             `json:"toggle"` // false means press to start, release to finish
+	DoubleTapHold bool             `json:"doubleTapHold,omitempty"`
 }
 
 type HotkeyConfig struct {
@@ -99,30 +100,31 @@ const (
 )
 
 type Settings struct {
-	Language             Language         `json:"language"`
-	Theme                Theme            `json:"theme"`
-	Hotkeys              HotkeyConfig     `json:"hotkeys"`
-	STT                  STTConfig        `json:"stt"`
-	LLM                  LLMConfig        `json:"llm"`
-	AudioDeviceID        string           `json:"audioDeviceId,omitempty"`
-	PhoneMicID           string           `json:"phoneMicId,omitempty"`
+	Language              Language         `json:"language"`
+	Theme                 Theme            `json:"theme"`
+	Hotkeys               HotkeyConfig     `json:"hotkeys"`
+	STT                   STTConfig        `json:"stt"`
+	LLM                   LLMConfig        `json:"llm"`
+	AudioDeviceID         string           `json:"audioDeviceId,omitempty"`
+	PhoneMicID            string           `json:"phoneMicId,omitempty"`
 	MaxRecordingDuration  time.Duration    `json:"maxRecordingDuration"` // zero chooses the provider default; JSON nanoseconds
 	AutoPolish            bool             `json:"autoPolish"`
 	DisablePolishFastPath bool             `json:"disablePolishFastPath,omitempty"` // false enables zero-latency local fast-path when raw dictation needs no polish
 	AutoInject            bool             `json:"autoInject"`
-	OutputMethod         OutputMethod     `json:"outputMethod"`
-	ProtectClipboard     bool             `json:"protectClipboard"`
-	OpenAtLogin          bool             `json:"openAtLogin"`
-	StartMinimized       bool             `json:"startMinimized"`
-	HideCapsuleWhenIdle  bool             `json:"hideCapsuleWhenIdle"`
-	DefaultSceneID       string           `json:"defaultSceneId,omitempty"`
-	PolishInstructions   string           `json:"polishInstructions,omitempty"`
-	ContextAdaptation    bool             `json:"contextAdaptation"`
-	UseSelectedText      bool             `json:"useSelectedText"`
-	TranslationLanguage  string           `json:"translationLanguage,omitempty"`
-	TranslationTargets   []string         `json:"translationTargets,omitempty"`
-	History              HistoryRetention `json:"history"`
-	OnboardingComplete   bool             `json:"onboardingComplete"`
+	OutputMethod          OutputMethod     `json:"outputMethod"`
+	ProtectClipboard      bool             `json:"protectClipboard"`
+	OpenAtLogin           bool             `json:"openAtLogin"`
+	StartMinimized        bool             `json:"startMinimized"`
+	HideCapsuleWhenIdle   bool             `json:"hideCapsuleWhenIdle"`
+	HideTrayIcon          bool             `json:"hideTrayIcon,omitempty"`
+	DefaultSceneID        string           `json:"defaultSceneId,omitempty"`
+	PolishInstructions    string           `json:"polishInstructions,omitempty"`
+	ContextAdaptation     bool             `json:"contextAdaptation"`
+	UseSelectedText       bool             `json:"useSelectedText"`
+	TranslationLanguage   string           `json:"translationLanguage,omitempty"`
+	TranslationTargets    []string         `json:"translationTargets,omitempty"`
+	History               HistoryRetention `json:"history"`
+	OnboardingComplete    bool             `json:"onboardingComplete"`
 }
 
 // DefaultSettings returns independent settings for a new installation.

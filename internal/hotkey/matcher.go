@@ -42,6 +42,8 @@ const (
 	escape       = 53
 	space        = 49
 	functionKey  = 63
+	firstTapMax  = 350 * time.Millisecond
+	doubleTapGap = 400 * time.Millisecond
 )
 
 type chord struct {
@@ -52,8 +54,9 @@ type chord struct {
 
 type binding struct {
 	chord
-	mode   domain.HotkeyMode
-	toggle bool
+	mode          domain.HotkeyMode
+	toggle        bool
+	doubleTapHold bool
 }
 
 type modifierKey struct {
@@ -185,7 +188,10 @@ func compile(config domain.HotkeyConfig) ([]binding, error) {
 				return nil, fmt.Errorf("%w: bindings %d and %d conflict", domain.ErrInvalidConfig, j+1, i+1)
 			}
 		}
-		bindings = append(bindings, binding{chord: ch, mode: config.Mode, toggle: config.Toggle})
+		bindings = append(bindings, binding{
+			chord: ch, mode: config.Mode, toggle: config.Toggle && !config.DoubleTapHold,
+			doubleTapHold: config.DoubleTapHold,
+		})
 	}
 	return bindings, nil
 }
@@ -237,6 +243,14 @@ type matcher struct {
 	swallowed         map[uint16]bool
 	swallowFn         bool
 	polishSkipEnabled bool
+	tap               *firstTap
+}
+
+type firstTap struct {
+	binding    binding
+	down       keyEvent
+	releasedAt time.Time
+	released   bool
 }
 
 func newMatcher(bindings []binding) matcher {
@@ -244,6 +258,7 @@ func newMatcher(bindings []binding) matcher {
 }
 
 func (m *matcher) cancel(at time.Time) domain.HotkeyEvent {
+	m.tap = nil
 	if m.active == nil {
 		return domain.HotkeyEvent{}
 	}
@@ -259,6 +274,7 @@ func (m *matcher) finish(kind domain.HotkeyEventType, at time.Time) domain.Hotke
 func (m *matcher) match(input keyEvent) (event domain.HotkeyEvent, swallow bool) {
 	previousMods, previousSides := m.mods, m.sides
 	m.mods, m.sides = input.mods, input.sides
+	secondTap := m.advanceTap(input, previousMods, previousSides)
 
 	switch input.action {
 	case keyUp:
@@ -286,7 +302,8 @@ func (m *matcher) match(input keyEvent) (event domain.HotkeyEvent, swallow bool)
 
 	if m.active != nil && !m.active.toggle &&
 		((input.action == keyUp && input.key == m.active.key) ||
-			m.mods&m.active.mods != m.active.mods || m.sides&m.active.side != m.active.side) {
+			((!m.active.doubleTapHold || m.active.key == modifierOnly) &&
+				(m.mods&m.active.mods != m.active.mods || m.sides&m.active.side != m.active.side))) {
 		return m.finish(domain.HotkeyRelease, input.at), swallow
 	}
 
@@ -306,6 +323,11 @@ func (m *matcher) match(input keyEvent) (event domain.HotkeyEvent, swallow bool)
 		if m.active != nil && (!b.toggle || *m.active != b) {
 			continue
 		}
+		if b.doubleTapHold && (secondTap == nil || secondTap.binding != b) {
+			m.tap = &firstTap{binding: b, down: input}
+			continue
+		}
+		m.tap = nil
 		if input.action == keyDown {
 			m.swallowed[input.key], swallow = true, true
 		} else if b.mods == fn && input.key == functionKey {
@@ -319,4 +341,42 @@ func (m *matcher) match(input keyEvent) (event domain.HotkeyEvent, swallow bool)
 		return domain.HotkeyEvent{Type: domain.HotkeyPress, Mode: b.mode, At: input.at}, swallow
 	}
 	return event, swallow
+}
+
+func (m *matcher) advanceTap(input keyEvent, previousMods modifiers, previousSides sides) *firstTap {
+	tap := m.tap
+	if tap == nil || input.repeat {
+		return nil
+	}
+	sameKey := input.key == tap.down.key
+	flagsChangedNow := input.mods != previousMods || input.sides != previousSides
+	if tap.released {
+		if input.at.Sub(tap.releasedAt) > doubleTapGap {
+			m.tap = nil
+		} else if input.action == keyDown || (input.action == flagsChanged && (flagsChangedNow || !sameKey)) {
+			m.tap = nil
+			if sameKey && input.action == tap.down.action {
+				return tap
+			}
+		}
+		return nil
+	}
+	if input.at.Sub(tap.down.at) > firstTapMax {
+		m.tap = nil
+		return nil
+	}
+	if tap.binding.key == modifierOnly {
+		if sameKey && input.action == flagsChanged &&
+			(input.mods&tap.binding.mods != tap.binding.mods || input.sides&tap.binding.side != tap.binding.side) {
+			tap.released, tap.releasedAt = true, input.at
+			return nil
+		}
+	} else if sameKey && input.action == keyUp && !flagsChangedNow {
+		tap.released, tap.releasedAt = true, input.at
+		return nil
+	}
+	if flagsChangedNow || (input.action == flagsChanged && !sameKey) || (input.action == keyDown && !sameKey) {
+		m.tap = nil
+	}
+	return nil
 }

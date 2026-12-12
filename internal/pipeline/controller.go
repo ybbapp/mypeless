@@ -387,6 +387,10 @@ func (c *Controller) SkipPolish(ctx context.Context) error {
 	return nil
 }
 
+func (c *Controller) CopyCapsuleResult(context.Context) error { return domain.ErrNotFound }
+
+func (c *Controller) InsertCapsuleResultHere(context.Context) error { return domain.ErrNotFound }
+
 func (c *Controller) CycleSTTLanguage(ctx context.Context) error {
 	c.settingsMu.Lock()
 	defer c.settingsMu.Unlock()

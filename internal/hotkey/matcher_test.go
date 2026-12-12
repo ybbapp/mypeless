@@ -71,6 +71,114 @@ func TestMatcherModesAndReleaseOrder(t *testing.T) {
 	}
 }
 
+type timedKeyStep struct {
+	ms      int
+	input   keyEvent
+	want    domain.HotkeyEventType
+	mode    domain.HotkeyMode
+	swallow bool
+}
+
+func assertKeySteps(t *testing.T, config domain.HotkeyConfig, steps []timedKeyStep) {
+	t.Helper()
+	bindings, err := compile(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := newMatcher(bindings)
+	for _, step := range steps {
+		step.input.at = time.Unix(0, 0).Add(time.Duration(step.ms) * time.Millisecond)
+		got, swallow := m.match(step.input)
+		if got.Type != step.want || got.Mode != step.mode || (step.want != "" && got.At != step.input.at) || swallow != step.swallow {
+			t.Fatalf("%dms %+v: got %+v, swallow %v; want %q %q, swallow %v", step.ms, step.input, got, swallow, step.want, step.mode, step.swallow)
+		}
+	}
+}
+
+func TestDoubleTapHoldModifierAndOrdinaryKeys(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		down, up      keyEvent
+		swallowSecond bool
+	}{
+		{"Fn", keyEvent{action: flagsChanged, key: functionKey, mods: fn}, keyEvent{action: flagsChanged, key: functionKey}, true},
+		{"AltRight", keyEvent{action: flagsChanged, key: 61, mods: option, sides: rightOption}, keyEvent{action: flagsChanged, key: 61}, false},
+		{"MetaRight", keyEvent{action: flagsChanged, key: 54, mods: command, sides: rightCommand}, keyEvent{action: flagsChanged, key: 54}, false},
+		{"KeyA", keyEvent{action: keyDown, key: keyCodes["KeyA"]}, keyEvent{action: keyUp, key: keyCodes["KeyA"]}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			repeat := test.down
+			repeat.repeat = test.down.action == keyDown
+			assertKeySteps(t, testConfig(domain.HotkeyBinding{Key: test.name, Mode: domain.HotkeyPTT, DoubleTapHold: true, Toggle: true}), []timedKeyStep{
+				{0, test.down, "", "", false},
+				{350, test.up, "", "", false},
+				{750, test.down, domain.HotkeyPress, domain.HotkeyPTT, test.swallowSecond},
+				{1600, repeat, "", "", test.swallowSecond},
+				{3000, test.up, domain.HotkeyRelease, domain.HotkeyPTT, test.swallowSecond},
+				{3100, test.down, "", "", false},
+				{3200, test.up, "", "", false},
+			})
+		})
+	}
+}
+
+func TestDoubleTapHoldCancelsInvalidFirstTap(t *testing.T) {
+	down := keyEvent{action: flagsChanged, key: functionKey, mods: fn}
+	up := keyEvent{action: flagsChanged, key: functionKey}
+	for _, test := range []struct {
+		name   string
+		inputs []timedKeyStep
+	}{
+		{"single tap", []timedKeyStep{{0, down, "", "", false}, {100, up, "", "", false}}},
+		{"long first hold", []timedKeyStep{{0, down, "", "", false}, {351, up, "", "", false}, {500, down, "", "", false}, {600, up, "", "", false}}},
+		{"expired gap", []timedKeyStep{{0, down, "", "", false}, {100, up, "", "", false}, {501, down, "", "", false}, {600, up, "", "", false}}},
+		{"other key during first press", []timedKeyStep{
+			{0, down, "", "", false},
+			{20, keyEvent{action: keyDown, key: keyCodes["KeyC"], mods: fn}, "", "", false},
+			{40, keyEvent{action: keyUp, key: keyCodes["KeyC"], mods: fn}, "", "", false},
+			{100, up, "", "", false}, {250, down, "", "", false}, {300, up, "", "", false},
+		}},
+		{"Cmd+C between taps", []timedKeyStep{
+			{0, down, "", "", false}, {100, up, "", "", false},
+			{120, keyEvent{action: flagsChanged, key: 55, mods: command, sides: leftCommand}, "", "", false},
+			{140, keyEvent{action: keyDown, key: keyCodes["KeyC"], mods: command, sides: leftCommand}, "", "", false},
+			{160, keyEvent{action: keyUp, key: keyCodes["KeyC"], mods: command, sides: leftCommand}, "", "", false},
+			{180, keyEvent{action: flagsChanged, key: 55}, "", "", false},
+			{250, down, "", "", false}, {300, up, "", "", false},
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			config := fnPTT
+			config.DoubleTapHold = true
+			assertKeySteps(t, testConfig(config), test.inputs)
+		})
+	}
+}
+
+func TestDoubleTapHoldCoexistsWithHoldAndToggle(t *testing.T) {
+	doubleTap := fnPTT
+	doubleTap.DoubleTapHold = true
+	down := keyEvent{action: flagsChanged, key: functionKey, mods: fn}
+	up := keyEvent{action: flagsChanged, key: functionKey}
+	holdDown := keyEvent{action: keyDown, key: keyCodes["KeyA"], mods: command | shift}
+	holdUp := keyEvent{action: keyUp, key: keyCodes["KeyA"], mods: command | shift}
+	toggleDown := keyEvent{action: keyDown, key: space, mods: option}
+	toggleUp := keyEvent{action: keyUp, key: space, mods: option}
+	assertKeySteps(t, testConfig(doubleTap, translate, optionToggle), []timedKeyStep{
+		{0, down, "", "", false}, {50, up, "", "", false},
+		{100, holdDown, domain.HotkeyPress, domain.HotkeyTranslate, true},
+		{150, holdUp, domain.HotkeyRelease, domain.HotkeyTranslate, true},
+		{200, down, "", "", false}, {250, up, "", "", false},
+		{300, toggleDown, domain.HotkeyPress, domain.HotkeyTranslate, true},
+		{350, toggleUp, "", "", true},
+		{400, toggleDown, domain.HotkeyRelease, domain.HotkeyTranslate, true},
+		{450, toggleUp, "", "", true},
+		{500, down, "", "", false}, {550, up, "", "", false},
+		{600, down, domain.HotkeyPress, domain.HotkeyPTT, true},
+		{650, up, domain.HotkeyRelease, domain.HotkeyPTT, true},
+	})
+}
+
 func TestLeftAndRightModifierTransitions(t *testing.T) {
 	bindings, err := compile(testConfig(
 		domain.HotkeyBinding{Key: "AltLeft", Mode: domain.HotkeyPTT},

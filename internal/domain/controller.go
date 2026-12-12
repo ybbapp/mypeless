@@ -36,16 +36,18 @@ const (
 )
 
 type CapsuleState struct {
-	Phase         CapsulePhase
-	Mode          HotkeyMode
-	Levels        []float32 // chronological normalized energies, oldest first
-	Message       Message
-	Duration      time.Duration
-	PartialText   string // live transcript, when supported by STT
-	CanSkipPolish bool   // true during CapsulePolishing
-	Language      string // effective recognition language (e.g. "auto", "zh-CN", "en-US")
-	AudioSource   string // "local" or "lan"
-	STTRoute      string // "local" or "cloud"
+	Phase           CapsulePhase
+	Mode            HotkeyMode
+	Levels          []float32 // chronological normalized energies, oldest first
+	Message         Message
+	Duration        time.Duration
+	PartialText     string // live transcript, when supported by STT
+	ResultText      string
+	NeedsManualCopy bool
+	CanSkipPolish   bool   // true during CapsulePolishing
+	Language        string // effective recognition language (e.g. "auto", "zh-CN", "en-US")
+	AudioSource     string // "local" or "lan"
+	STTRoute        string // "local" or "cloud"
 }
 
 // AppSnapshot is a read-only point-in-time view safe to share with both windows.
@@ -77,6 +79,8 @@ type Controller interface {
 
 	SkipPolish(ctx context.Context) error
 	CycleSTTLanguage(ctx context.Context) error
+	CopyCapsuleResult(ctx context.Context) error
+	InsertCapsuleResultHere(ctx context.Context) error
 
 	UpdateSettings(ctx context.Context, settings Settings) error
 	SetLanguage(ctx context.Context, language Language) error

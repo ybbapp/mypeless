@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 	"unicode/utf16"
@@ -45,11 +46,18 @@ type bridge struct {
 	platform   func() (desktop, error)
 	pasteDelay time.Duration
 	inject     sync.Mutex
+	restore    *pendingClipboardRestore
+}
+
+type pendingClipboardRestore struct {
+	snapshot clipboardSnapshot
+	change   int
+	timer    *time.Timer
 }
 
 // NewNativeBridge creates a bridge to foreground apps and macOS services.
 func NewNativeBridge() domain.NativeBridge {
-	return &bridge{platform: sync.OnceValues(newDesktop), pasteDelay: 350 * time.Millisecond}
+	return &bridge{platform: sync.OnceValues(newDesktop), pasteDelay: 250 * time.Millisecond}
 }
 
 func (b *bridge) backend(ctx context.Context) (desktop, error) {
@@ -226,15 +234,25 @@ func (b *bridge) pasteText(ctx context.Context, d desktop, req domain.InjectionR
 			return failedOutput(err, false)
 		}
 		expected = &snapshot.change
+		if previous := b.restore; previous != nil && snapshot.change == previous.change {
+			snapshot.items = previous.snapshot.items
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return failedOutput(err, false)
 	}
 	change, err := d.clipboardWrite(req.Text, expected)
+	if change != nil && b.restore != nil {
+		b.restore.timer.Stop()
+		b.restore = nil
+	}
 	if req.ProtectClipboard && change != nil {
 		defer func() {
-			// Restore even if the caller cancelled after the clipboard changed.
-			err = errors.Join(err, d.clipboardRestore(snapshot, *change))
+			if err != nil {
+				err = errors.Join(err, d.clipboardRestore(snapshot, *change))
+			} else {
+				b.scheduleClipboardRestore(d, snapshot, *change)
+			}
 		}()
 	}
 	if err != nil {
@@ -258,10 +276,23 @@ func (b *bridge) pasteText(ctx context.Context, d desktop, req domain.InjectionR
 	if err := d.paste(req.Target.ProcessID); err != nil {
 		return failedOutput(err, false)
 	}
-	if req.ProtectClipboard {
-		time.Sleep(b.pasteDelay)
-	}
 	return domain.InjectionResult{Status: domain.OutputInserted}, nil
+}
+
+func (b *bridge) scheduleClipboardRestore(d desktop, snapshot clipboardSnapshot, change int) {
+	pending := &pendingClipboardRestore{snapshot: snapshot, change: change}
+	b.restore = pending
+	pending.timer = time.AfterFunc(b.pasteDelay, func() {
+		b.inject.Lock()
+		defer b.inject.Unlock()
+		if b.restore != pending {
+			return
+		}
+		b.restore = nil
+		if err := d.clipboardRestore(pending.snapshot, pending.change); err != nil {
+			slog.Warn("could not restore clipboard after paste", "error", err)
+		}
+	})
 }
 
 var errClipboardChanged = errors.New("clipboard changed during text output")
@@ -275,6 +306,9 @@ func (b *bridge) ClipboardRead(ctx context.Context) (string, error) {
 }
 
 func (b *bridge) ClipboardWrite(ctx context.Context, text string) error {
+	b.inject.Lock()
+	defer b.inject.Unlock()
+
 	d, err := b.backend(ctx)
 	if err != nil {
 		return err
