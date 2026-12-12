@@ -146,6 +146,9 @@ func capsuleSurfaceColors(cs domain.CapsuleState) (bg, border style.Color) {
 	case domain.CapsuleError:
 		return colorPillErrorBg, colorPillErrorBdr
 	case domain.CapsuleSuccess:
+		if classifyCapsuleSuccess(cs.Message) == capsuleSuccessFastPath {
+			return colorPillFastBg, colorPillFastBdr
+		}
 		return colorPillSuccBg, colorPillSuccBdr
 	case domain.CapsuleCancelled:
 		return colorPillCancelBg, colorPillCancelBdr
@@ -560,11 +563,34 @@ func renderCapsuleInjecting(tr *i18n.Translator, lang func() domain.Language) {
 	})
 }
 
+type capsuleSuccessStyle uint8
+
+const (
+	capsuleSuccessDefault capsuleSuccessStyle = iota
+	capsuleSuccessFastPath
+	capsuleSuccessSkipped
+)
+
+func classifyCapsuleSuccess(msg domain.Message) capsuleSuccessStyle {
+	switch msg.Key {
+	case "capsule.fastPathSuccess":
+		return capsuleSuccessFastPath
+	case "capsule.polishSkipped":
+		return capsuleSuccessSkipped
+	default:
+		return capsuleSuccessDefault
+	}
+}
+
 func renderCapsuleSuccess(
 	tr *i18n.Translator,
 	snapSig *ui.Signal[domain.AppSnapshot],
 	lang func() domain.Language,
 ) {
+	kindFn := func() capsuleSuccessStyle {
+		return classifyCapsuleSuccess(snapSig.Get().Capsule.Message)
+	}
+
 	ui.Row().Style(
 		style.Direction(style.Horizontal),
 		style.Align(style.Center),
@@ -579,10 +605,24 @@ func renderCapsuleSuccess(
 			style.Radius(11),
 			style.Align(style.Center),
 			style.Justify(style.Center),
-			style.Background(colorPillSuccIconBg),
 			style.NoShrink(true),
+			style.Dynamic(func() style.Attr {
+				if kindFn() == capsuleSuccessFastPath {
+					return style.Background(colorPillFastIconBg)
+				}
+				return style.Background(colorPillSuccIconBg)
+			}),
 		).Children(func() {
-			drawIcon(iconCheck, 12, colorPillSuccText)
+			ui.DynamicOn(kindFn, func(k capsuleSuccessStyle) {
+				switch k {
+				case capsuleSuccessFastPath:
+					drawIcon(iconBolt, 13, colorPillFastIconFg)
+				case capsuleSuccessSkipped:
+					drawIcon(iconFastForward, 11.5, colorPillSuccText)
+				default:
+					drawIcon(iconCheck, 12, colorPillSuccText)
+				}
+			})
 		})
 		ui.Text(func() string {
 			s := snapSig.Get()
@@ -591,9 +631,14 @@ func renderCapsuleSuccess(
 			Style(
 				style.FontSize(13),
 				style.FontWeight(style.Semibold),
-				style.TextColor(colorPillSuccText),
 				style.NoWrap(true),
 				style.MaxLines(1),
+				style.Dynamic(func() style.Attr {
+					if kindFn() == capsuleSuccessFastPath {
+						return style.TextColor(colorPillFastText)
+					}
+					return style.TextColor(colorPillSuccText)
+				}),
 			)
 	})
 }
