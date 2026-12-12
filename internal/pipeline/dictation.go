@@ -56,6 +56,9 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 	}()
 	settings := cloneSettings(c.snapshot.Settings)
 	c.resetGen++
+	if c.snapshot.Capsule.NeedsManualCopy {
+		c.setCapsuleIdleLocked()
+	}
 	c.mu.Unlock()
 
 	var target domain.ActiveAppContext
@@ -217,7 +220,7 @@ func (c *Controller) StopRecording(ctx context.Context) error {
 	return nil
 }
 
-// CancelRecording aborts an active recording or in-flight transcription/polish.
+// CancelRecording aborts active dictation or dismisses a recoverable result.
 func (c *Controller) CancelRecording(_ context.Context) error {
 	c.mu.Lock()
 	rec := c.rec
@@ -225,6 +228,10 @@ func (c *Controller) CancelRecording(_ context.Context) error {
 	procCancel := c.procCancel
 
 	if (rec == nil || rec.cancelled) && !procActive {
+		if c.snapshot.Capsule.NeedsManualCopy {
+			c.resetGen++
+			c.setCapsuleIdleLocked()
+		}
 		c.mu.Unlock()
 		return nil
 	}
@@ -516,34 +523,29 @@ func (c *Controller) runDictationPipeline(
 	// 3. Text injection.
 	outputStatus := domain.OutputSkipped
 	outputMessage := domain.Message{Key: "history.outputStatus.skipped"}
-	if settings.AutoInject && c.deps.Native != nil {
+	var outputErr error
+	if isCancelled() {
+		return
+	}
+	if settings.AutoInject {
 		if !setPhase(domain.CapsuleInjecting, "capsule.injecting") {
 			return
 		}
-		injRes, err := c.deps.Native.InjectText(procCtx, domain.InjectionRequest{
+		result, err := c.injectCapsuleText(procCtx, domain.InjectionRequest{
 			Target:           target,
 			Text:             processedText,
 			Mode:             domain.InjectAtCursor,
 			Method:           settings.OutputMethod,
 			ProtectClipboard: settings.ProtectClipboard,
 		})
-		if isCancelled() {
-			return
-		}
-		if err != nil {
-			fail(mapOutputErrorKey(err))
-			return
-		}
-		outputStatus = injRes.Status
-		outputMessage = injRes.Message
+		outputStatus, outputMessage, outputErr = result.Status, result.Message, err
 	}
 
 	// 4. Persist history (explicitly omitting target.SelectedText) and prune.
-	if isCancelled() {
-		return
-	}
 	savedHistory := false
 	if c.deps.Store != nil {
+		historyCtx, cancel := context.WithTimeout(context.WithoutCancel(procCtx), 3*time.Second)
+		defer cancel()
 		entry := domain.HistoryEntry{
 			CreatedAt:     c.now(),
 			RawText:       rawText,
@@ -560,24 +562,40 @@ func (c *Controller) runDictationPipeline(
 			OutputStatus:  outputStatus,
 			OutputMessage: outputMessage,
 		}
-		if _, err := c.deps.Store.CreateHistory(procCtx, entry); err == nil {
+		if _, err := c.deps.Store.CreateHistory(historyCtx, entry); err == nil {
 			savedHistory = true
 			if pruner, ok := c.deps.Store.(historyPruner); ok && settings.History.Enabled {
-				_, _ = pruner.PruneHistory(procCtx, settings.History)
+				_, _ = pruner.PruneHistory(historyCtx, settings.History)
 			}
+		} else {
+			log.Printf("dictation history save failed: %v", err)
 		}
 	}
 
-	// 6. Publish CapsuleSuccess and schedule automatic return to CapsuleIdle.
 	c.mu.Lock()
+	if savedHistory {
+		c.snapshot.LibraryRevision++
+	}
 	if !c.procActive || c.procGen != procGen {
+		if savedHistory {
+			c.publishLocked()
+		}
 		c.mu.Unlock()
 		return
 	}
 	c.procActive = false
 	c.procCancel = nil
-	if savedHistory {
-		c.snapshot.LibraryRevision++
+	if outputErr != nil {
+		resetGen := c.setCapsuleErrorLocked(mode, buf.Duration, mapOutputErrorKey(outputErr))
+		c.snapshot.Capsule.ResultText = processedText
+		c.snapshot.Capsule.NeedsManualCopy = strings.TrimSpace(processedText) != ""
+		needsManualCopy := c.snapshot.Capsule.NeedsManualCopy
+		c.publishLocked()
+		c.mu.Unlock()
+		if !needsManualCopy {
+			c.scheduleIdleReset(resetGen, domain.CapsuleError, c.errorResetDelay)
+		}
+		return
 	}
 	c.resetGen++
 	resetGen := c.resetGen
@@ -610,14 +628,18 @@ func (c *Controller) scheduleIdleReset(resetGen uint64, phase domain.CapsulePhas
 
 		c.mu.Lock()
 		if c.resetGen == resetGen && c.rec == nil && !c.procActive && c.snapshot.Capsule.Phase == phase {
-			c.snapshot.Capsule = domain.CapsuleState{
-				Phase:   domain.CapsuleIdle,
-				Message: domain.Message{Key: "capsule.idle"},
-			}
-			c.publishLocked()
+			c.setCapsuleIdleLocked()
 		}
 		c.mu.Unlock()
 	}()
+}
+
+func (c *Controller) setCapsuleIdleLocked() {
+	c.snapshot.Capsule = domain.CapsuleState{
+		Phase:   domain.CapsuleIdle,
+		Message: domain.Message{Key: "capsule.idle"},
+	}
+	c.publishLocked()
 }
 
 func (c *Controller) doneChan() <-chan struct{} {
@@ -681,6 +703,28 @@ func mapLLMErrorKey(err error) string {
 	default:
 		return "capsule.errors.llm_failed"
 	}
+}
+
+func (c *Controller) injectCapsuleText(ctx context.Context, req domain.InjectionRequest) (domain.InjectionResult, error) {
+	var result domain.InjectionResult
+	var err error
+	if c.deps.Native == nil {
+		err = domain.ErrInvalidConfig
+	} else {
+		result, err = c.deps.Native.InjectText(ctx, req)
+	}
+	if err == nil && (result.Status == domain.OutputFailed || result.Status == domain.OutputPartial) {
+		err = errors.New("text output failed")
+	}
+	if err != nil {
+		if result.Status != domain.OutputPartial {
+			result.Status = domain.OutputFailed
+		}
+		if result.Message.Key == "" {
+			result.Message = domain.Message{Key: mapOutputErrorKey(err)}
+		}
+	}
+	return result, err
 }
 
 func mapOutputErrorKey(err error) string {
