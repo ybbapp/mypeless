@@ -74,18 +74,22 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	ctx, cancel := context.WithCancel(parent)
 	secrets := native.NewKeychainSecretStore(app)
 	phoneMic := phonemic.NewService(phonemic.WithSecretStore(secrets))
+	bridge := native.NewNativeBridge()
 	localAudio := audio.NewRecorder()
 	ctrl := pipeline.NewController(pipeline.Deps{
 		Store: store, Secrets: secrets,
 		Audio:   phonemic.NewRouterRecorder(localAudio, phoneMic),
 		Hotkeys: hotkey.NewManager(),
-		Native:  native.NewNativeBridge(),
+		Native:  bridge,
 		STT:     stt.NewRegistry(secrets), LLM: llm.NewOpenAIClient(secrets),
 		OnOpenAtLoginChanged: func(enabled bool) error {
 			return setOpenAtLogin(app, enabled)
 		},
 	})
+	phoneMic.SetRemote(bridge.(domain.RemoteDesktop), phoneDictation(ctrl))
+	syncPhoneRemote(ctrl.Snapshot(), phoneMic)
 	go streamPhoneCaptions(ctrl.Subscribe(ctx), phoneMic)
+	go pollPhoneRemote(ctx, ctrl, phoneMic)
 	app.OnWillQuit(func(*mygo.QuitEvent) {
 		cancel()
 		phoneMic.Close()
@@ -189,19 +193,58 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	return nil
 }
 
+func phoneDictation(ctrl domain.Controller) func(context.Context, domain.RemoteDictationAction) error {
+	return func(ctx context.Context, action domain.RemoteDictationAction) error {
+		switch action {
+		case domain.RemoteStart:
+			return ctrl.StartRecording(ctx, domain.HotkeyPTT)
+		case domain.RemoteStop:
+			return ctrl.StopRecording(ctx)
+		case domain.RemoteCancel:
+			return ctrl.CancelRecording(ctx)
+		case domain.RemoteSkipPolish:
+			return ctrl.SkipPolish(ctx)
+		default:
+			return domain.ErrInvalidConfig
+		}
+	}
+}
+
+func pollPhoneRemote(ctx context.Context, ctrl domain.Controller, phoneMic *phonemic.Service) {
+	ticker := time.NewTicker(1500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if phoneMic.Snapshot().Control {
+				_, _ = ctrl.CheckPermissions(ctx)
+				phoneMic.RefreshRemoteApps()
+			}
+		}
+	}
+}
+
+func syncPhoneRemote(snapshot domain.AppSnapshot, phoneMic *phonemic.Service) {
+	phoneMic.SetRemoteState(!snapshot.Settings.DisablePhoneRemote, snapshot.Permissions.Accessibility == domain.PermissionGranted)
+}
+
 func streamPhoneCaptions(snapshots <-chan domain.AppSnapshot, phoneMic *phonemic.Service) {
 	var previous phonemic.CaptionUpdate
 	for snapshot := range snapshots {
+		syncPhoneRemote(snapshot, phoneMic)
 		state := snapshot.Capsule
 		update := phonemic.CaptionUpdate{
-			Phase:        string(state.Phase),
-			Mode:         string(state.Mode),
-			PartialText:  state.PartialText,
-			PolishedText: state.PolishedText,
-			AIModel:      state.AIModel,
-			AIProvider:   state.AIProvider,
-			STTModel:     state.STTModel,
-			AutoPolish:   snapshot.Settings.AutoPolish,
+			Phase:         string(state.Phase),
+			Mode:          string(state.Mode),
+			PartialText:   state.PartialText,
+			PolishedText:  state.PolishedText,
+			AIModel:       state.AIModel,
+			AIProvider:    state.AIProvider,
+			STTModel:      state.STTModel,
+			AutoPolish:    snapshot.Settings.AutoPolish,
+			CanSkipPolish: state.CanSkipPolish,
 		}
 		if update != previous {
 			_ = phoneMic.SendCaption(update)

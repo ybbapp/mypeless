@@ -1,0 +1,57 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+
+	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/phonemic"
+)
+
+type phoneController struct {
+	domain.Controller
+	command string
+}
+
+func (ctrl *phoneController) StartRecording(_ context.Context, mode domain.HotkeyMode) error {
+	ctrl.command = string(mode)
+	return nil
+}
+func (ctrl *phoneController) StopRecording(context.Context) error { ctrl.command = "stop"; return nil }
+func (ctrl *phoneController) CancelRecording(context.Context) error {
+	ctrl.command = "cancel"
+	return nil
+}
+func (ctrl *phoneController) SkipPolish(context.Context) error { ctrl.command = "skip"; return nil }
+
+func TestPhoneDictation(t *testing.T) {
+	ctrl := new(phoneController)
+	run := phoneDictation(ctrl)
+	for action, want := range map[domain.RemoteDictationAction]string{"start": "ptt", "stop": "stop", "cancel": "cancel", "skip-polish": "skip"} {
+		if err := run(t.Context(), action); err != nil || ctrl.command != want {
+			t.Fatal(action, ctrl.command, err)
+		}
+	}
+	if run(t.Context(), "unknown") != domain.ErrInvalidConfig {
+		t.Fatal("unexpected action")
+	}
+}
+
+func TestPhoneRemoteSettings(t *testing.T) {
+	service := phonemic.NewService()
+	defer service.Close()
+	for _, encoded := range []string{`{}`, `{"disablePhoneRemote":true}`, `{"disablePhoneRemote":false}`} {
+		var snapshot domain.AppSnapshot
+		if err := json.Unmarshal([]byte(encoded), &snapshot.Settings); err != nil {
+			t.Fatal(err)
+		}
+		updates := make(chan domain.AppSnapshot, 1)
+		updates <- snapshot
+		close(updates)
+		streamPhoneCaptions(updates, service)
+		if service.Snapshot().RemoteEnabled == (encoded == `{"disablePhoneRemote":true}`) {
+			t.Fatal(encoded)
+		}
+	}
+}
