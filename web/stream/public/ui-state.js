@@ -5,6 +5,10 @@ export const METER_BARS = 20;
 export const OLED_IDLE_MS = 30_000;
 export const OLED_SHIFT_INTERVAL_MS = 50_000;
 export const OLED_PREF_KEY = 'mypeless.oledAutoBlackout';
+export const WAKE_PREF_KEY = 'mypeless.keepAwake';
+export const WAKE_RETRY_DELAYS_MS = [400, 1500];
+export const WAKE_STABLE_HOLD_MS = 5_000;
+export const WAKE_DISABLED_NOTICE = '已手动关闭：自动锁屏后，系统可能会暂停收音';
 export const OLED_SHIFT_COLS = 7;
 export const OLED_SHIFT_ROWS = 11;
 export const OLED_SHIFT_STEP_X = 12;
@@ -76,13 +80,74 @@ export function activeBarCount(level, bars = METER_BARS) {
 }
 
 const WAKE_LABELS = {
-  idle: '未开启',
+  idle: '连麦自动开启',
   active: '已开启常亮',
+  disabled: '已关闭',
   paused: '后台已暂停，切回自动恢复',
-  'needs-gesture': '轻点上方按钮开启常亮',
-  unsupported: '当前浏览器不支持，请保持页面在前台',
-  unavailable: '暂不可用，请保持页面在前台',
+  'needs-gesture': '等待轻点开启',
+  unsupported: '当前浏览器不支持',
+  unavailable: '暂不可用，请保持前台',
 };
+
+export function readKeepAwakePref(storage) {
+  try {
+    const raw = storage?.getItem?.(WAKE_PREF_KEY);
+    if (raw === '0' || raw === 'false') return false;
+    if (raw === '1' || raw === 'true') return true;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+export function writeKeepAwakePref(storage, enabled) {
+  try {
+    if (!storage?.setItem) return false;
+    storage.setItem(WAKE_PREF_KEY, enabled ? '1' : '0');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function decideWakeReleaseRetry({
+  keepAwakeEnabled = true,
+  hasSession = false,
+  visible = true,
+  retryCount = 0,
+  heldMs = 0,
+  maxRetries = WAKE_RETRY_DELAYS_MS.length,
+  stableHoldMs = WAKE_STABLE_HOLD_MS,
+} = {}) {
+  if (!keepAwakeEnabled) {
+    return { shouldRetry: false, nextRetryCount: 0, delayMs: 0, fallbackStatus: 'disabled' };
+  }
+  if (!hasSession) {
+    return { shouldRetry: false, nextRetryCount: 0, delayMs: 0, fallbackStatus: 'idle' };
+  }
+  if (!visible) {
+    return { shouldRetry: false, nextRetryCount: 0, delayMs: 0, fallbackStatus: 'paused' };
+  }
+  const safeMax = Number.isFinite(maxRetries) ? Math.max(0, Math.trunc(maxRetries)) : WAKE_RETRY_DELAYS_MS.length;
+  const safeStable = Number.isFinite(stableHoldMs) ? Math.max(0, stableHoldMs) : WAKE_STABLE_HOLD_MS;
+  const safeHeld = Number.isFinite(heldMs) ? Math.max(0, heldMs) : 0;
+  const effectiveCount = safeHeld >= safeStable ? 0 : Math.max(0, Math.trunc(Number.isFinite(retryCount) ? retryCount : 0));
+  if (effectiveCount < safeMax) {
+    const delayMs = WAKE_RETRY_DELAYS_MS[Math.min(effectiveCount, WAKE_RETRY_DELAYS_MS.length - 1)] ?? 400;
+    return {
+      shouldRetry: true,
+      nextRetryCount: effectiveCount + 1,
+      delayMs,
+      fallbackStatus: 'paused',
+    };
+  }
+  return {
+    shouldRetry: false,
+    nextRetryCount: effectiveCount,
+    delayMs: 0,
+    fallbackStatus: 'paused',
+  };
+}
 
 export function readAutoBlackoutPref(storage) {
   try {
@@ -434,6 +499,7 @@ export function deriveViewModel({
   hasConnectedOnce = false,
   needsAudioGesture = false,
   needsWakeGesture = false,
+  keepAwakeEnabled = true,
   wakeStatus = 'idle',
   hasPairId = true,
   visible = true,
@@ -441,23 +507,31 @@ export function deriveViewModel({
   micEnded = false,
   hasError = false,
 } = {}) {
-  const wakeLabel = WAKE_LABELS[wakeStatus] ?? WAKE_LABELS.idle;
+  const wakeEnabled = Boolean(keepAwakeEnabled);
+  const effectiveWakeStatus = wakeEnabled ? wakeStatus : 'disabled';
+  const effectiveNeedsWakeGesture = wakeEnabled && Boolean(needsWakeGesture);
+  const wakeLabel = WAKE_LABELS[effectiveWakeStatus] ?? WAKE_LABELS.idle;
+  const showWakeDisabledNotice = !wakeEnabled;
+  const wakeDisabledNotice = showWakeDisabledNotice ? WAKE_DISABLED_NOTICE : '';
   const active = phase === 'waiting' || phase === 'connected';
-  const showResumeBanner = active && (needsAudioGesture || needsWakeGesture);
+  const showResumeBanner = active && (Boolean(needsAudioGesture) || effectiveNeedsWakeGesture);
   const showBlackoutButton = canEnterBlackout({
     phase,
     muted,
     hasPairId,
     visible,
     needsAudioGesture,
-    needsWakeGesture,
+    needsWakeGesture: effectiveNeedsWakeGesture,
     contextSuspended,
     micEnded,
     hasError,
   });
   const resumeBannerLabel = needsAudioGesture
+    ? (wakeEnabled ? '轻点一下，开启麦克风并保持常亮' : '轻点一下，开启麦克风')
+    : '轻点一下，启用防锁屏常亮';
+  const gesturePrimaryLabel = wakeEnabled
     ? '轻点一下，开启麦克风并保持常亮'
-    : '轻点一下，开启屏幕常亮';
+    : '轻点一下，开启麦克风';
 
   if (phase === 'connecting') {
     return {
@@ -473,7 +547,10 @@ export function deriveViewModel({
       showDisconnect: true,
       showResumeBanner: false,
       resumeBannerLabel,
+      wakeStatus: effectiveWakeStatus,
       wakeLabel,
+      showWakeDisabledNotice,
+      wakeDisabledNotice,
     };
   }
 
@@ -482,7 +559,7 @@ export function deriveViewModel({
       tone: 'warn',
       statusLabel: '等待轻点开启',
       showPrimaryAction: true,
-      primaryLabel: '轻点一下，开启麦克风并保持常亮',
+      primaryLabel: gesturePrimaryLabel,
       primaryDisabled: false,
       primaryVariant: 'attention',
       showLiveControls: false,
@@ -491,7 +568,10 @@ export function deriveViewModel({
       showDisconnect: false,
       showResumeBanner: false,
       resumeBannerLabel,
+      wakeStatus: effectiveWakeStatus,
       wakeLabel,
+      showWakeDisabledNotice,
+      wakeDisabledNotice,
     };
   }
 
@@ -509,7 +589,10 @@ export function deriveViewModel({
       showDisconnect: true,
       showResumeBanner,
       resumeBannerLabel,
+      wakeStatus: effectiveWakeStatus,
       wakeLabel,
+      showWakeDisabledNotice,
+      wakeDisabledNotice,
     };
   }
 
@@ -527,7 +610,10 @@ export function deriveViewModel({
       showDisconnect: true,
       showResumeBanner,
       resumeBannerLabel,
+      wakeStatus: effectiveWakeStatus,
       wakeLabel,
+      showWakeDisabledNotice,
+      wakeDisabledNotice,
     };
   }
 
@@ -545,7 +631,10 @@ export function deriveViewModel({
       showDisconnect: false,
       showResumeBanner: false,
       resumeBannerLabel,
+      wakeStatus: effectiveWakeStatus,
       wakeLabel,
+      showWakeDisabledNotice,
+      wakeDisabledNotice,
     };
   }
 
@@ -563,7 +652,10 @@ export function deriveViewModel({
       showDisconnect: false,
       showResumeBanner: false,
       resumeBannerLabel,
+      wakeStatus: effectiveWakeStatus,
       wakeLabel,
+      showWakeDisabledNotice,
+      wakeDisabledNotice,
     };
   }
 
@@ -580,6 +672,9 @@ export function deriveViewModel({
     showDisconnect: false,
     showResumeBanner: false,
     resumeBannerLabel,
+    wakeStatus: effectiveWakeStatus,
     wakeLabel,
+    showWakeDisabledNotice,
+    wakeDisabledNotice,
   };
 }

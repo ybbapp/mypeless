@@ -4,7 +4,7 @@ Connect the phone and Mac to the same LAN. Open **Mypeless → 首页 → 局域
 
 The HTTPS site serves the phone sender and exchanges signaling messages. Audio goes directly from the phone to the Mac over encrypted WebRTC, with no public STUN server, relay, Opus stream or browser playback. Both devices need internet access to start a session and a working local path for the audio. A signaling outage alone does not stop an active recording. Guest networks with client isolation or blocked multicast can prevent connection.
 
-The microphone selector lists inputs exposed by the browser. **外接麦原声模式** disables echo cancellation, noise suppression and automatic gain control where supported. The page requests a screen wake lock while active. iOS may still suspend capture when the phone is locked or the page is in the background; returning to the page retries the wake lock and resumes Web Audio. Tap the prompt or reconnect button if capture stays paused.
+The microphone selector lists inputs exposed by the browser. **外接麦原声模式** disables echo cancellation, noise suppression and automatic gain control where supported. **保持屏幕常亮（防锁屏断麦）** is enabled by default while connected (persisted in `localStorage`, can be turned off manually) and is independent from **闲置自动黑屏省电（OLED 防烧屏）**. iOS may still suspend capture when the phone is locked or the page is in the background; returning to the page retries the wake lock and resumes Web Audio. Tap anywhere on the page, the prompt, or the reconnect button if wake lock or capture needs a user gesture.
 
 ## Signaling
 
