@@ -774,6 +774,16 @@ func renderSettingsBasicsAndPermissions(s *appState, lang domain.Language) {
 	renderSettingsPermissions(s, lang)
 }
 
+func hotkeyTriggerModeIndex(b domain.HotkeyBinding) int {
+	if b.DoubleTapHold {
+		return 1
+	}
+	if b.Toggle {
+		return 2
+	}
+	return 0
+}
+
 func renderSettingsPrimaryHotkeyCard(s *appState, lang domain.Language) {
 	singleKeyPresets := []struct {
 		label string
@@ -788,7 +798,7 @@ func renderSettingsPrimaryHotkeyCard(s *appState, lang domain.Language) {
 	pttLabel := t(s.tr, lang, "settings.dictationHotkey")
 	binding, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
 	recSig := mygoui.NewSignal(bindingToKeyShortcut(binding))
-	toggleSig := mygoui.NewSignal(binding.Toggle)
+	triggerModeIdx := mygoui.NewSignal(hotkeyTriggerModeIndex(binding))
 
 	watchChange(recSig.Get, func(ks mygoui.KeyShortcut) {
 		cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
@@ -799,16 +809,27 @@ func renderSettingsPrimaryHotkeyCard(s *appState, lang domain.Language) {
 		if !ok {
 			return
 		}
+		next.DoubleTapHold = cur.DoubleTapHold
 		s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
 			cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, next)
 			return cfg
 		})
 		s.settingsDirty.Set(true)
 	})
-	watchChange(toggleSig.Get, func(tog bool) {
+	watchChange(triggerModeIdx.Get, func(idx int) {
 		s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
 			b, _ := findHotkeyBinding(cfg.Hotkeys, domain.HotkeyPTT)
-			b.Toggle = tog
+			switch idx {
+			case 1:
+				b.Toggle = false
+				b.DoubleTapHold = true
+			case 2:
+				b.Toggle = true
+				b.DoubleTapHold = false
+			default:
+				b.Toggle = false
+				b.DoubleTapHold = false
+			}
 			cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, b)
 			return cfg
 		})
@@ -854,7 +875,11 @@ func renderSettingsPrimaryHotkeyCard(s *appState, lang domain.Language) {
 					})).
 					OnClick(func() {
 						cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
-						next := domain.HotkeyBinding{Mode: domain.HotkeyPTT, Toggle: cur.Toggle}
+						next := domain.HotkeyBinding{
+							Mode:          domain.HotkeyPTT,
+							Toggle:        cur.Toggle,
+							DoubleTapHold: cur.DoubleTapHold,
+						}
 						if pr.key != "" {
 							next.Key = pr.key
 						} else {
@@ -888,18 +913,33 @@ func renderSettingsPrimaryHotkeyCard(s *appState, lang domain.Language) {
 
 		mygoui.Divider()
 
-		// Hold-to-talk vs Tap mode switch
-		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(12)).Children(func() {
-			mygoui.Column().Style(style.Gap(2), style.Grow(1), style.Width(0)).Children(func() {
-				mygoui.Text(t(s.tr, lang, "settings.toggleOnOff")).Style(style.FontSize(13), style.FontWeight(style.Medium))
-				mygoui.Text(func() string {
-					if toggleSig.Get() {
-						return t(s.tr, lang, "settings.hotkeyTapModeHint")
-					}
-					return t(s.tr, lang, "settings.hotkeyHoldModeHint")
-				}).Style(mutedTextStyle)
+		// 3-mode dictation trigger selector: Hold / Double-Tap & Hold / Tap Toggle
+		mygoui.Column().Style(style.Gap(6)).Children(func() {
+			mygoui.Row().Style(
+				style.Direction(style.Horizontal),
+				style.Align(style.Center),
+				style.Justify(style.SpaceBetween),
+				style.Gap(12),
+				style.Wrap(true),
+			).Children(func() {
+				mygoui.Text(t(s.tr, lang, "settings.dictationMode")).Style(style.FontSize(13), style.FontWeight(style.Medium))
+				mygoui.Segmented(
+					triggerModeIdx,
+					t(s.tr, lang, "settings.hotkeyModeHold"),
+					t(s.tr, lang, "settings.hotkeyModeDoubleTapHold"),
+					t(s.tr, lang, "settings.hotkeyModeToggle"),
+				).Label(t(s.tr, lang, "settings.dictationMode"))
 			})
-			mygoui.Switch(toggleSig, "").Label(pttLabel + " " + t(s.tr, lang, "settings.toggleOnOff"))
+			mygoui.Text(func() string {
+				switch triggerModeIdx.Get() {
+				case 1:
+					return t(s.tr, lang, "settings.hotkeyDoubleTapHoldHint")
+				case 2:
+					return t(s.tr, lang, "settings.hotkeyTapModeHint")
+				default:
+					return t(s.tr, lang, "settings.hotkeyHoldModeHint")
+				}
+			}).Style(mutedTextStyle)
 		})
 
 		// Single-line built-in controls explanation: Esc to cancel, Space to skip polish
@@ -964,6 +1004,12 @@ func renderSettingsAppearanceCard(s *appState, lang domain.Language) {
 		s.settingsDirty.Set(true)
 	})
 
+	showTrayIcon := mygoui.NewSignal(!draft.HideTrayIcon)
+	watchChange(showTrayIcon.Get, func(v bool) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.HideTrayIcon = !v; return c })
+		s.settingsDirty.Set(true)
+	})
+
 	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
 		mygoui.Text(t(s.tr, lang, "settings.appearanceAndStartup")).Style(sectionTitleStyle)
 
@@ -990,6 +1036,14 @@ func renderSettingsAppearanceCard(s *appState, lang domain.Language) {
 			t(s.tr, lang, "settings.launchAtStartup"),
 			t(s.tr, lang, "settings.launchAtStartupDesc"),
 			openLogin,
+		)
+
+		mygoui.Divider()
+
+		settingSwitchRow(
+			t(s.tr, lang, "settings.showTrayIcon"),
+			t(s.tr, lang, "settings.showTrayIconDesc"),
+			showTrayIcon,
 		)
 	})
 }

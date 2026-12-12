@@ -304,6 +304,8 @@ const (
 	iconArrowRight
 	iconBolt
 	iconFastForward
+	iconCopy
+	iconInsert
 )
 
 func drawIcon(kind iconKind, size float32, c style.Color) ui.Element {
@@ -406,6 +408,28 @@ func drawIcon(kind iconKind, size float32, c style.Color) ui.Element {
 				LineTo(x+w*0.52, y+h*0.76).
 				Close()
 			p.FillPath(&path, col)
+
+		case iconCopy:
+			p.Border(ui.Rect{X: x + w*0.36, Y: y + h*0.34, W: w * 0.50, H: h * 0.54}, col, strokeW*0.90, w*0.12)
+			path.MoveTo(x+w*0.26, y+h*0.66).
+				LineTo(x+w*0.18, y+h*0.66).
+				QuadTo(x+w*0.12, y+h*0.66, x+w*0.12, y+h*0.58).
+				LineTo(x+w*0.12, y+h*0.20).
+				QuadTo(x+w*0.12, y+h*0.12, x+w*0.20, y+h*0.12).
+				LineTo(x+w*0.58, y+h*0.12).
+				QuadTo(x+w*0.66, y+h*0.12, x+w*0.66, y+h*0.18).
+				LineTo(x+w*0.66, y+h*0.24)
+			p.StrokePath(&path, strokeW*0.90, col)
+
+		case iconInsert:
+			path.MoveTo(x+w*0.76, y+h*0.20).
+				LineTo(x+w*0.76, y+h*0.50).
+				QuadTo(x+w*0.76, y+h*0.60, x+w*0.64, y+h*0.60).
+				LineTo(x+w*0.24, y+h*0.60)
+			path.MoveTo(x+w*0.42, y+h*0.42).
+				LineTo(x+w*0.22, y+h*0.60).
+				LineTo(x+w*0.42, y+h*0.78)
+			p.StrokePath(&path, strokeW*0.95, col)
 		}
 	})
 

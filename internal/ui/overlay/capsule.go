@@ -10,6 +10,11 @@ import (
 	"github.com/ybbapp/mypeless/internal/i18n"
 )
 
+type capsuleRenderKey struct {
+	phase      domain.CapsulePhase
+	manualCopy bool
+}
+
 // NewCapsuleView builds the reactive MyGo UI view for the floating Capsule.
 func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 	tr = translatorOrDefault(tr)
@@ -36,7 +41,7 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 
 		isHidden := func() bool {
 			s := snapSig.Get()
-			return s.Capsule.Phase == domain.CapsuleIdle && s.Settings.HideCapsuleWhenIdle
+			return s.Capsule.Phase == domain.CapsuleIdle && s.Settings.HideCapsuleWhenIdle && !capsuleNeedsManualCopy(s.Capsule)
 		}
 
 		cancelRecording := func() {
@@ -63,6 +68,18 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 			}()
 		}
 
+		copyResult := func() {
+			go func() {
+				_ = ctrl.CopyCapsuleResult(context.Background())
+			}()
+		}
+
+		insertResultHere := func() {
+			go func() {
+				_ = ctrl.InsertCapsuleResultHere(context.Background())
+			}()
+		}
+
 		// Transparent root canvas anchored at bottom-center with balanced shadow room
 		// so shadows fade naturally without clipping while keeping the window compact.
 		ui.Column().
@@ -80,10 +97,13 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 					Style(style.Dynamic(func() style.Attr {
 						cs := snapSig.Get().Capsule
 						bg, border := capsuleSurfaceColors(cs)
+						manualCopy := capsuleNeedsManualCopy(cs)
 						expanded := capsuleHasSubtitleArea(cs)
 
 						radius := float32(23)
-						if cs.Phase == domain.CapsuleIdle {
+						if manualCopy {
+							radius = 18
+						} else if cs.Phase == domain.CapsuleIdle {
 							radius = 19
 						} else if expanded {
 							radius = 20
@@ -99,16 +119,26 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 							style.MaxWidth(480),
 							style.NoShrink(true),
 						}
-						if expanded {
+						if manualCopy {
+							attrs = append(attrs, style.MinWidth(440))
+						} else if expanded {
 							attrs = append(attrs, style.MinWidth(420))
 						}
 						return style.Of(attrs...)
 					})).
 					Children(func() {
-						ui.DynamicOn(func() domain.CapsulePhase {
-							return snapSig.Get().Capsule.Phase
-						}, func(phase domain.CapsulePhase) {
-							switch phase {
+						ui.DynamicOn(func() capsuleRenderKey {
+							cs := snapSig.Get().Capsule
+							return capsuleRenderKey{
+								phase:      cs.Phase,
+								manualCopy: capsuleNeedsManualCopy(cs),
+							}
+						}, func(key capsuleRenderKey) {
+							if key.manualCopy {
+								renderCapsuleManualCopy(tr, snapSig, lang, copyResult, insertResultHere, cancelRecording)
+								return
+							}
+							switch key.phase {
 							case domain.CapsuleIdle:
 								renderCapsuleIdle(tr, snapSig, lang, startRecording)
 							case domain.CapsuleListening:
@@ -135,6 +165,9 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 }
 
 func capsuleSurfaceColors(cs domain.CapsuleState) (bg, border style.Color) {
+	if capsuleNeedsManualCopy(cs) {
+		return colorPillManualBg, colorPillManualBdr
+	}
 	switch cs.Phase {
 	case domain.CapsuleListening:
 		if cs.Mode == domain.HotkeyTranslate {
@@ -701,6 +734,165 @@ func renderCapsuleCancelled(tr *i18n.Translator, lang func() domain.Language) {
 				style.NoWrap(true),
 				style.MaxLines(1),
 			)
+	})
+}
+
+func formatManualCopyPreview(raw string) string {
+	return strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
+}
+
+func renderCapsuleManualCopy(
+	tr *i18n.Translator,
+	snapSig *ui.Signal[domain.AppSnapshot],
+	lang func() domain.Language,
+	onCopy func(),
+	onInsert func(),
+	onClose func(),
+) {
+	// Top row: gentle reminder emblem + short title + close button.
+	ui.Row().Style(
+		style.Direction(style.Horizontal),
+		style.Align(style.Center),
+		style.Justify(style.SpaceBetween),
+		style.Padding(8, 10, 6, 13),
+		style.Gap(8),
+	).Children(func() {
+		ui.Row().Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Gap(8),
+			style.Grow(1),
+			style.Width(0),
+		).Children(func() {
+			ui.Box().Style(
+				style.Width(22),
+				style.Height(22),
+				style.Radius(11),
+				style.Align(style.Center),
+				style.Justify(style.Center),
+				style.Background(colorManualIconBg),
+				style.NoShrink(true),
+			).Children(func() {
+				drawIcon(iconAlert, 12.5, colorManualIconFg)
+			})
+
+			ui.Text(func() string {
+				s := snapSig.Get()
+				return translateMessage(tr, s.Settings.Language, s.Capsule.Message, "capsule.targetChangedTitle")
+			}).Style(
+				style.FontSize(12.5),
+				style.FontWeight(style.Semibold),
+				style.TextColor(style.Palette.Text),
+				style.Grow(1),
+				style.Width(0),
+				style.NoWrap(true),
+				style.MaxLines(1),
+				style.Ellipsis("…"),
+			)
+		})
+
+		capsuleCancelButton(func() string { return tr.T(lang(), "common.close") }, onClose)
+	})
+
+	// Subtle internal hairline divider.
+	ui.Box().Style(
+		style.Height(1),
+		style.Margin(0, 13),
+		style.Background(colorDivider),
+	)
+
+	// Middle: full text preview (up to 3 crisp wrapped lines with trailing ellipsis).
+	ui.Box().Style(
+		style.Padding(7, 13, 7, 13),
+		style.Align(style.Stretch),
+	).Children(func() {
+		ui.Box().Style(
+			style.Padding(6, 10),
+			style.Radius(10),
+			style.Background(colorManualPreviewBg),
+			style.BorderWidth(1),
+			style.BorderColor(colorManualPreviewBdr),
+			style.Align(style.Stretch),
+		).Children(func() {
+			ui.Text(func() string {
+				return formatManualCopyPreview(snapSig.Get().Capsule.ResultText)
+			}).Style(
+				style.FontSize(12.5),
+				style.LineHeight(1.36),
+				style.TextColor(style.Palette.Text),
+				style.MaxLines(3),
+				style.Ellipsis("…"),
+			)
+		})
+	})
+
+	// Bottom action row: primary "Copy text" + secondary "Insert here".
+	ui.Row().Style(
+		style.Direction(style.Horizontal),
+		style.Align(style.Center),
+		style.Justify(style.End),
+		style.Padding(0, 13, 9, 13),
+		style.Gap(8),
+	).Children(func() {
+		ui.ButtonBase().
+			Label(func() string { return tr.T(lang(), "capsule.copyResult") }).
+			OnClick(onCopy).
+			Style(
+				style.Direction(style.Horizontal),
+				style.Align(style.Center),
+				style.Justify(style.Center),
+				style.Height(29),
+				style.Padding(0, 13),
+				style.Gap(6),
+				style.Radius(9),
+				style.Background(colorPrimaryBtnBg),
+				style.Cursor(style.CursorPointer),
+				style.Hover(style.Background(colorPrimaryBtnHover)),
+				style.Pressed(style.Background(colorPrimaryBtnPressed)),
+				style.NoShrink(true),
+			).
+			Children(func() {
+				drawIcon(iconCopy, 12.5, colorPrimaryBtnText)
+				ui.Text(func() string { return tr.T(lang(), "capsule.copyResult") }).
+					Style(
+						style.FontSize(12),
+						style.FontWeight(style.Semibold),
+						style.TextColor(colorPrimaryBtnText),
+						style.NoWrap(true),
+						style.MaxLines(1),
+					)
+			})
+
+		ui.ButtonBase().
+			Label(func() string { return tr.T(lang(), "capsule.insertHere") }).
+			OnClick(onInsert).
+			Style(
+				style.Direction(style.Horizontal),
+				style.Align(style.Center),
+				style.Justify(style.Center),
+				style.Height(29),
+				style.Padding(0, 12),
+				style.Gap(6),
+				style.Radius(9),
+				style.Background(colorChipBg),
+				style.BorderWidth(1),
+				style.BorderColor(colorChipBorder),
+				style.Cursor(style.CursorPointer),
+				style.Hover(style.Background(colorChipHover)),
+				style.Pressed(style.Background(colorChipPressed)),
+				style.NoShrink(true),
+			).
+			Children(func() {
+				drawIcon(iconInsert, 12.5, style.Palette.Text)
+				ui.Text(func() string { return tr.T(lang(), "capsule.insertHere") }).
+					Style(
+						style.FontSize(12),
+						style.FontWeight(style.Medium),
+						style.TextColor(style.Palette.Text),
+						style.NoWrap(true),
+						style.MaxLines(1),
+					)
+			})
 	})
 }
 

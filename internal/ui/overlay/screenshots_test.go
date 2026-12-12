@@ -249,4 +249,23 @@ func TestOverlayScreenshots(t *testing.T) {
 			Message: domain.Message{Key: "capsule.errors.stt_invalid_key"},
 		},
 	}, capsuleCompactHeight, "Check STT key")
+
+	// 8. Manual-copy floating popover when target window switched (Dark & Light)
+	renderShot("capsule-manual-copy-dark", domain.AppSnapshot{
+		Settings: zhDark,
+		Capsule: domain.CapsuleState{
+			Phase:           domain.CapsuleSuccess,
+			NeedsManualCopy: true,
+			ResultText:      "刚才讨论的新版语音输入发布节奏已经整理好了，今天先把灵动岛浮窗、双击按住热键和局域网手机麦稳定版合并上线，明天再统一回归测试。",
+		},
+	}, capsuleManualCopyHeight, "窗口已切换 · 已存入历史")
+
+	renderShot("capsule-manual-copy-light", domain.AppSnapshot{
+		Settings: zhLight,
+		Capsule: domain.CapsuleState{
+			Phase:           domain.CapsuleSuccess,
+			NeedsManualCopy: true,
+			ResultText:      "刚才讨论的新版语音输入发布节奏已经整理好了，今天先把灵动岛浮窗、双击按住热键和局域网手机麦稳定版合并上线，明天再统一回归测试。",
+		},
+	}, capsuleManualCopyHeight, "窗口已切换 · 已存入历史")
 }

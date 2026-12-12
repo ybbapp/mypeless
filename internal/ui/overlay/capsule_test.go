@@ -238,13 +238,15 @@ func TestCapsuleLiveSubtitlesSkipPolishAndCycleLanguage(t *testing.T) {
 
 func TestCapsuleTransparentBackgroundRegression(t *testing.T) {
 	cases := []struct {
-		name   string
-		theme  domain.Theme
-		dark   bool
-		phase  domain.CapsulePhase
-		text   string
-		msgKey string
-		h      float32
+		name       string
+		theme      domain.Theme
+		dark       bool
+		phase      domain.CapsulePhase
+		text       string
+		resultText string
+		manualCopy bool
+		msgKey     string
+		h          float32
 	}{
 		{
 			name:  "light-compact-listening",
@@ -300,6 +302,24 @@ func TestCapsuleTransparentBackgroundRegression(t *testing.T) {
 			msgKey:  "capsule.polishSkipped",
 			h:       capsuleCompactHeight,
 		},
+		{
+			name:       "light-manual-copy",
+			theme:      domain.ThemeLight,
+			dark:       false,
+			phase:      domain.CapsuleSuccess,
+			resultText: "刚才在评审会上确认的三个关键上线节点已经整理好了，由于切换了桌面空间，请直接复制或插入当前光标处，确保不会丢失任何内容。",
+			manualCopy: true,
+			h:          capsuleManualCopyHeight,
+		},
+		{
+			name:       "dark-manual-copy",
+			theme:      domain.ThemeDark,
+			dark:       true,
+			phase:      domain.CapsuleSuccess,
+			resultText: "刚才在评审会上确认的三个关键上线节点已经整理好了，由于切换了桌面空间，请直接复制或插入当前光标处，确保不会丢失任何内容。",
+			manualCopy: true,
+			h:          capsuleManualCopyHeight,
+		},
 	}
 
 	for _, tc := range cases {
@@ -312,16 +332,18 @@ func TestCapsuleTransparentBackgroundRegression(t *testing.T) {
 			ctrl := newFakeController(domain.AppSnapshot{
 				Settings: settings,
 				Capsule: domain.CapsuleState{
-					Phase:         tc.phase,
-					Mode:          domain.HotkeyPTT,
-					Levels:        []float32{0.2, 0.5, 0.85, 0.6, 0.35},
-					Duration:      12 * time.Second,
-					PartialText:   tc.text,
-					CanSkipPolish: tc.phase == domain.CapsulePolishing,
-					Language:      "zh-CN",
-					AudioSource:   "local",
-					STTRoute:      "local",
-					Message:       domain.Message{Key: tc.msgKey},
+					Phase:           tc.phase,
+					Mode:            domain.HotkeyPTT,
+					Levels:          []float32{0.2, 0.5, 0.85, 0.6, 0.35},
+					Duration:        12 * time.Second,
+					PartialText:     tc.text,
+					ResultText:      tc.resultText,
+					NeedsManualCopy: tc.manualCopy,
+					CanSkipPolish:   tc.phase == domain.CapsulePolishing,
+					Language:        "zh-CN",
+					AudioSource:     "local",
+					STTRoute:        "local",
+					Message:         domain.Message{Key: tc.msgKey},
 				},
 			})
 
@@ -454,6 +476,80 @@ func TestCapsuleFastPathAndPolishSkippedSuccess(t *testing.T) {
 	if px := imgSkipped.RGBAAt(bs.Max.X-3, bs.Min.Y+2); px.A != 0 {
 		t.Fatalf("expected transparent top-right corner for polishSkipped capsule, got %+v", px)
 	}
+
+	assertCleanReactivity(t, tester)
+}
+
+func TestCapsuleManualCopyPopoverInteractions(t *testing.T) {
+	settings := domain.DefaultSettings()
+	settings.Language = domain.LanguageChinese
+	settings.Theme = domain.ThemeDark
+	settings.HideCapsuleWhenIdle = true
+
+	sampleText := "刚才讨论的发布计划已经同步到文档里，下午三点前我们再确认一遍灰度名单和回滚预案。"
+	ctrl := newFakeController(domain.AppSnapshot{
+		Settings: settings,
+		Capsule: domain.CapsuleState{
+			Phase:           domain.CapsuleIdle,
+			NeedsManualCopy: true,
+			ResultText:      sampleText,
+		},
+	})
+
+	if w, h := desiredCapsuleSize(ctrl.Snapshot().Capsule); w != capsuleWindowWidth || h != capsuleManualCopyHeight {
+		t.Fatalf("expected manual copy size %dx%d, got %dx%d", capsuleWindowWidth, capsuleManualCopyHeight, w, h)
+	}
+
+	tester := ui.NewTesterWith(
+		NewCapsuleView(ctrl, &i18n.Translator{}),
+		capsuleWindowWidth,
+		capsuleManualCopyHeight,
+		ui.TesterOptions{Dark: true},
+	)
+
+	// Even with Phase=CapsuleIdle & HideCapsuleWhenIdle=true, manual-copy popover stays visible.
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("窗口已切换 · 已存入历史") &&
+			tester.HasText(sampleText) &&
+			tester.HasText("复制文本") &&
+			tester.HasText("插入当前窗口")
+	})
+
+	// Click "复制文本" -> calls CopyCapsuleResult.
+	if err := tester.Click("复制文本"); err != nil {
+		t.Fatalf("click copy result: %v", err)
+	}
+	waitCond(t, time.Second, func() bool {
+		return ctrl.CopyResultCalls() == 1
+	})
+
+	// Click "插入当前窗口" -> calls InsertCapsuleResultHere.
+	if err := tester.Click("插入当前窗口"); err != nil {
+		t.Fatalf("click insert here: %v", err)
+	}
+	waitCond(t, time.Second, func() bool {
+		return ctrl.InsertHereCalls() == 1
+	})
+
+	// Click close button -> calls CancelRecording.
+	if err := tester.Click("关闭"); err != nil {
+		t.Fatalf("click close manual copy: %v", err)
+	}
+	waitCond(t, time.Second, func() bool {
+		return ctrl.CancelCalls() == 1
+	})
+
+	// Transition to English + copied confirmation pill.
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Settings.Language = domain.LanguageEnglish
+		s.Capsule = domain.CapsuleState{
+			Phase:   domain.CapsuleSuccess,
+			Message: domain.Message{Key: "capsule.copied"},
+		}
+	})
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasExactText("Copied to clipboard")
+	})
 
 	assertCleanReactivity(t, tester)
 }

@@ -21,6 +21,8 @@ type fakeController struct {
 	cancelCalls    int
 	skipPolishCall int
 	cycleLangCall  int
+	copyResultCall int
+	insertHereCall int
 }
 
 func newFakeController(initial domain.AppSnapshot) *fakeController {
@@ -131,9 +133,19 @@ func (f *fakeController) SkipPolish(context.Context) error {
 	return nil
 }
 
-func (f *fakeController) CopyCapsuleResult(context.Context) error { return domain.ErrNotFound }
+func (f *fakeController) CopyCapsuleResult(context.Context) error {
+	f.mu.Lock()
+	f.copyResultCall++
+	f.mu.Unlock()
+	return nil
+}
 
-func (f *fakeController) InsertCapsuleResultHere(context.Context) error { return domain.ErrNotFound }
+func (f *fakeController) InsertCapsuleResultHere(context.Context) error {
+	f.mu.Lock()
+	f.insertHereCall++
+	f.mu.Unlock()
+	return nil
+}
 
 func (f *fakeController) CycleSTTLanguage(context.Context) error {
 	f.mu.Lock()
@@ -236,6 +248,18 @@ func (f *fakeController) CycleSTTLanguageCalls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.cycleLangCall
+}
+
+func (f *fakeController) CopyResultCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.copyResultCall
+}
+
+func (f *fakeController) InsertHereCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.insertHereCall
 }
 
 func waitUntil(t *testing.T, tester *ui.Tester, timeout time.Duration, cond func() bool) {
