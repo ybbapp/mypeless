@@ -16,8 +16,15 @@ const (
 	capsuleWindowWidth        = 520
 	capsuleCompactHeight      = 84
 	capsuleWindowHeight       = 172
+	capsuleManualCopyHeight   = 200
 	capsuleScreenBottomMargin = 10
 )
+
+// capsuleNeedsManualCopy reports whether the capsule should present the
+// interactive manual-copy popover after target window focus changed.
+func capsuleNeedsManualCopy(cs domain.CapsuleState) bool {
+	return cs.NeedsManualCopy && strings.TrimSpace(cs.ResultText) != ""
+}
 
 // capsuleHasSubtitleArea reports whether the capsule needs vertical space for
 // live streaming subtitles or a polishing draft preview.
@@ -34,6 +41,9 @@ func capsuleHasSubtitleArea(cs domain.CapsuleState) bool {
 }
 
 func desiredCapsuleSize(cs domain.CapsuleState) (width, height int) {
+	if capsuleNeedsManualCopy(cs) {
+		return capsuleWindowWidth, capsuleManualCopyHeight
+	}
 	if capsuleHasSubtitleArea(cs) {
 		return capsuleWindowWidth, capsuleWindowHeight
 	}
@@ -200,7 +210,7 @@ func (cw *CapsuleWindow) Start(ctx context.Context) {
 }
 
 func (cw *CapsuleWindow) syncVisibility(snap domain.AppSnapshot) {
-	shouldShow := snap.Capsule.Phase != domain.CapsuleIdle || !snap.Settings.HideCapsuleWhenIdle
+	shouldShow := snap.Capsule.Phase != domain.CapsuleIdle || !snap.Settings.HideCapsuleWhenIdle || capsuleNeedsManualCopy(snap.Capsule)
 	if !shouldShow {
 		cw.Hide()
 		return

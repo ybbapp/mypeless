@@ -404,6 +404,7 @@ func renderOnboardingSTTAndHotkey(
 		if !ok {
 			return
 		}
+		next.DoubleTapHold = cur.DoubleTapHold
 		s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
 			cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, next)
 			return cfg
@@ -439,9 +440,10 @@ func renderOnboardingSTTAndHotkey(
 				cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
 				s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
 					cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, domain.HotkeyBinding{
-						Mode:      domain.HotkeyPTT,
-						Modifiers: []domain.HotkeyModifier{domain.ModifierFn},
-						Toggle:    cur.Toggle,
+						Mode:          domain.HotkeyPTT,
+						Modifiers:     []domain.HotkeyModifier{domain.ModifierFn},
+						Toggle:        cur.Toggle,
+						DoubleTapHold: cur.DoubleTapHold,
 					})
 					return cfg
 				})
@@ -452,9 +454,10 @@ func renderOnboardingSTTAndHotkey(
 				cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
 				s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
 					cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, domain.HotkeyBinding{
-						Mode:   domain.HotkeyPTT,
-						Key:    "AltRight",
-						Toggle: cur.Toggle,
+						Mode:          domain.HotkeyPTT,
+						Key:           "AltRight",
+						Toggle:        cur.Toggle,
+						DoubleTapHold: cur.DoubleTapHold,
 					})
 					return cfg
 				})

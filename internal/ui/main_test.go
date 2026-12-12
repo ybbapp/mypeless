@@ -1040,8 +1040,9 @@ func TestTrayViewStateTransitions(t *testing.T) {
 
 	snap.Capsule.Phase = domain.CapsulePolishing
 	snap.Settings.Language = domain.LanguageChinese
+	snap.Settings.HideTrayIcon = true
 	vPolish := computeTrayView(tr, snap)
-	if vPolish.RecordEnable || vPolish.StatusLabel != "正在润色…" || vPolish.QuitLabel != "退出 Mypeless" {
+	if vPolish.RecordEnable || vPolish.StatusLabel != "正在润色…" || vPolish.QuitLabel != "退出 Mypeless" || !vPolish.Hidden {
 		t.Fatalf("unexpected polishing zh tray view: %+v", vPolish)
 	}
 
@@ -1166,12 +1167,10 @@ func (f *fakePhoneMicService) Connect(deviceID string) error {
 	f.connectCalls = append(f.connectCalls, deviceID)
 	f.state.Waiting = true
 	f.state.Opening = false
-	if f.state.DeviceID == "" {
-		if deviceID != "" {
-			f.state.DeviceID = deviceID
-		} else {
-			f.state.DeviceID = "mp-studio-01"
-		}
+	if deviceID != "" {
+		f.state.DeviceID = deviceID
+	} else if f.state.DeviceID == "" {
+		f.state.DeviceID = "a1b2c3d4e5f67890fedcba9876543210"
 	}
 	f.state.Invite = "http://192.168.1.24:54810/mic?id=" + f.state.DeviceID
 	f.state.QR = sampleTestQRMatrix()
@@ -1556,6 +1555,130 @@ func TestSettingsPolishFastPathToggle(t *testing.T) {
 	assertNoReactiveBugs(t, tt)
 }
 
+func TestSettingsHotkeyDoubleTapHoldAndTrayIconToggle(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	ctrl.snap.Settings.Theme = domain.ThemeLight
+
+	tr := &i18n.Translator{}
+	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1080)
+
+	if err := tt.Click("基础与权限"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "basics tab 3-mode hotkey and tray toggle visible", func() bool {
+		return tt.HasText("按住说话") &&
+			tt.HasText("双击并按住") &&
+			tt.HasText("点按开关") &&
+			tt.HasText("显示菜单栏图标")
+	})
+
+	// Select "双击并按住" -> updates hint and saves DoubleTapHold: true, Toggle: false.
+	if err := tt.Click("双击并按住"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "double-tap-hold hint shown", func() bool {
+		return tt.HasText("快速连按两下并在第二下按住说话")
+	})
+
+	// Turn OFF "显示菜单栏图标" -> saves HideTrayIcon: true.
+	if err := tt.Click("显示菜单栏图标"); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := tt.Click("Save Settings"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "DoubleTapHold and HideTrayIcon persisted", func() bool {
+		s := ctrl.Snapshot().Settings
+		if !s.HideTrayIcon || len(s.Hotkeys.Bindings) == 0 || tt.HasText("你有未保存的更改") {
+			return false
+		}
+		b := s.Hotkeys.Bindings[0]
+		return b.DoubleTapHold && !b.Toggle
+	})
+
+	// Switch to "点按开关" -> saves Toggle: true, DoubleTapHold: false.
+	if err := tt.Click("点按开关"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "tap toggle hint shown", func() bool {
+		return tt.HasText("按一下开始录音，再按一下结束并上屏") && tt.HasText("你有未保存的更改")
+	})
+	if err := tt.Click("Save Settings"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "Toggle saved and DoubleTapHold cleared", func() bool {
+		s := ctrl.Snapshot().Settings
+		if len(s.Hotkeys.Bindings) == 0 || tt.HasText("你有未保存的更改") {
+			return false
+		}
+		b := s.Hotkeys.Bindings[0]
+		return b.Toggle && !b.DoubleTapHold
+	})
+
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestPhoneMicAutoPersistHostInfoAndCodeActions(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	ctrl.snap.Settings.PhoneMicID = ""
+	tr := &i18n.Translator{}
+
+	phone := newFakePhoneMicService(domain.PhoneMicState{
+		HostName: "elm.local",
+		LocalIPs: []string{"192.168.1.10"},
+	})
+
+	var copied []string
+	opts := newTestOptions(ctrl, PageHome, &copied)
+	opts.PhoneMic = phone
+
+	tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 820)
+	waitFor(t, tt, "host info visible in phone mic card", func() bool {
+		return tt.HasText("局域网手机麦") && tt.HasText("本机：elm.local · 192.168.1.10")
+	})
+
+	// Expand and start LAN pairing when Settings.PhoneMicID is empty.
+	if err := tt.Click("展开"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "connect button visible", func() bool {
+		return tt.HasText("开启局域网配对")
+	})
+	if err := tt.Click("开启局域网配对"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Connect succeeds and auto-persists generated 32-char DeviceID into Settings.PhoneMicID.
+	const initialGeneratedID = "a1b2c3d4e5f67890fedcba9876543210"
+	waitFor(t, tt, "PhoneMicID auto-persisted after Connect", func() bool {
+		return ctrl.Snapshot().Settings.PhoneMicID == initialGeneratedID &&
+			tt.HasText("复制配对码") &&
+			tt.HasText("更换配对码")
+	})
+
+	// Click "复制配对码" -> copies 32-char DeviceID to clipboard.
+	if err := tt.Click("复制配对码"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "pairing code copied", func() bool {
+		return len(copied) == 1 && copied[0] == initialGeneratedID
+	})
+
+	// Click "更换配对码" -> generates a fresh 32-char hex ID and auto-persists it.
+	if err := tt.Click("更换配对码"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "new pairing code persisted", func() bool {
+		id := ctrl.Snapshot().Settings.PhoneMicID
+		return len(id) == 32 && id != initialGeneratedID && id == strings.ToLower(id)
+	})
+
+	assertNoReactiveBugs(t, tt)
+}
+
 func TestVisualReviewScreenshots(t *testing.T) {
 	outDir := "/tmp/mypeless-ui-shots"
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
@@ -1655,15 +1778,53 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
 		ctrl.snap.Settings.Theme = domain.ThemeLight
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1040)
+		ctrl.snap.Settings.Hotkeys.Bindings[0].DoubleTapHold = true
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1100)
 		if err := tt.Click("基础与权限"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "settings basic minimal", func() bool {
-			return tt.HasText("开始听写") && tt.HasText("外观与启动") && tt.HasText("系统权限")
+			return tt.HasText("开始听写") &&
+				tt.HasText("双击并按住") &&
+				tt.HasText("显示菜单栏图标") &&
+				tt.HasText("外观与启动") &&
+				tt.HasText("系统权限")
 		})
 		tt.Advance(120 * time.Millisecond)
 		savePNG("main-settings-basic-minimal-light.png", tt)
+		assertNoReactiveBugs(t, tt)
+	}
+
+	// 4b. Home with Connected LAN Phone Mic + HostName & LocalIPs (Light, Chinese)
+	{
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.Theme = domain.ThemeLight
+		ctrl.snap.Settings.PhoneMicID = "a1b2c3d4e5f67890fedcba9876543210"
+		ctrl.devices = append(ctrl.devices, domain.AudioDevice{ID: "phone-lan-1", Name: "LAN Phone", Remote: true, Default: true})
+		phone := newFakePhoneMicService(domain.PhoneMicState{
+			DeviceID:  "a1b2c3d4e5f67890fedcba9876543210",
+			HostName:  "elm.local",
+			LocalIPs:  []string{"192.168.1.10"},
+			Connected: true,
+			Route:     "lan",
+			PeerIP:    "192.168.1.42",
+			Rate:      16000,
+			Packets:   3240,
+			Level:     0.64,
+			Control:   true,
+		})
+		opts := newTestOptions(ctrl, PageHome, nil)
+		opts.PhoneMic = phone
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 820)
+		waitFor(t, tt, "home phonemic connected light", func() bool {
+			return tt.HasText("本机：elm.local · 192.168.1.10") &&
+				tt.HasText("对端 IP 192.168.1.42") &&
+				tt.HasText("复制配对码") &&
+				tt.HasText("更换配对码")
+		})
+		tt.Advance(150 * time.Millisecond)
+		savePNG("main-home-phonemic-connected-light.png", tt)
 		assertNoReactiveBugs(t, tt)
 	}
 

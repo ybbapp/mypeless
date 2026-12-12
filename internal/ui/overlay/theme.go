@@ -39,6 +39,18 @@ var (
 	colorPillCancelBg   = style.LightDark(style.RGBA(248, 249, 251, 0.96), style.RGBA(26, 29, 37, 0.94))
 	colorPillCancelBdr  = style.LightDark(style.RGBA(15, 23, 42, 0.10), style.RGBA(255, 255, 255, 0.12))
 
+	// Manual-copy floating popover (warm amber reminder on frosted glass).
+	colorPillManualBg      = style.LightDark(style.RGBA(255, 255, 255, 0.97), style.RGBA(22, 24, 32, 0.95))
+	colorPillManualBdr     = style.LightDark(style.RGBA(217, 119, 6, 0.28), style.RGBA(251, 191, 36, 0.34))
+	colorManualIconBg      = style.LightDark(style.RGBA(245, 158, 11, 0.14), style.RGBA(251, 191, 36, 0.18))
+	colorManualIconFg      = style.LightDark(style.Hex("#D97706"), style.Hex("#FBBF24"))
+	colorManualPreviewBg   = style.LightDark(style.RGBA(15, 23, 42, 0.035), style.RGBA(255, 255, 255, 0.055))
+	colorManualPreviewBdr  = style.LightDark(style.RGBA(15, 23, 42, 0.07), style.RGBA(255, 255, 255, 0.09))
+	colorPrimaryBtnBg      = style.LightDark(style.Hex("#2563EB"), style.Hex("#3B82F6"))
+	colorPrimaryBtnHover   = style.LightDark(style.Hex("#1D4ED8"), style.Hex("#60A5FA"))
+	colorPrimaryBtnPressed = style.LightDark(style.Hex("#1E40AF"), style.Hex("#2563EB"))
+	colorPrimaryBtnText    = style.Hex("#FFFFFF")
+
 	// Internal hairlines, keycaps, and subtle translucent pills.
 	colorDivider      = style.LightDark(style.RGBA(15, 23, 42, 0.08), style.RGBA(255, 255, 255, 0.09))
 	colorIdleMicBg    = style.LightDark(style.RGBA(37, 99, 235, 0.10), style.RGBA(96, 165, 250, 0.16))

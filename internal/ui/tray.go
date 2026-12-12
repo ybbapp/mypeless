@@ -7,6 +7,7 @@ import (
 	"image/color"
 	"image/draw"
 	"image/png"
+	"log"
 	"sync"
 
 	"github.com/egoist/mygo"
@@ -36,6 +37,7 @@ type traySnapshotView struct {
 	PrefLabel    string
 	QuitLabel    string
 	Tooltip      string
+	Hidden       bool
 }
 
 func computeTrayView(tr *i18n.Translator, snap domain.AppSnapshot) traySnapshotView {
@@ -66,6 +68,7 @@ func computeTrayView(tr *i18n.Translator, snap domain.AppSnapshot) traySnapshotV
 		PrefLabel:    t(tr, lang, "tray.settings"),
 		QuitLabel:    t(tr, lang, "tray.quit"),
 		Tooltip:      t(tr, lang, "app.name") + " — " + status,
+		Hidden:       snap.Settings.HideTrayIcon,
 	}
 }
 
@@ -83,8 +86,10 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 	view := computeTrayView(tr, initial)
 
 	var (
-		mu      sync.Mutex
-		current = initial
+		mu       sync.Mutex
+		current  = initial
+		tray     *mygo.Tray
+		quitting bool
 	)
 
 	statusItem := &mygo.MenuItem{
@@ -185,15 +190,22 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 		iconTemplate = true
 	}
 
-	tray, err := mygo.NewTray(mygo.TrayOptions{
-		ID:             "mypeless-tray",
-		Icon:           icon,
-		IconIsTemplate: iconTemplate,
-		ToolTip:        view.Tooltip,
-		Menu:           menu,
-	})
-	if err != nil {
-		return nil, err
+	createTray := func(tip string) (*mygo.Tray, error) {
+		return mygo.NewTray(mygo.TrayOptions{
+			ID:             "mypeless-tray",
+			Icon:           icon,
+			IconIsTemplate: iconTemplate,
+			ToolTip:        tip,
+			Menu:           menu,
+		})
+	}
+
+	if !view.Hidden {
+		t, err := createTray(view.Tooltip)
+		if err != nil {
+			return nil, err
+		}
+		tray = t
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -210,7 +222,11 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 					}
 					mu.Lock()
 					current = snap
+					isQuitting := quitting
 					mu.Unlock()
+					if isQuitting {
+						return
+					}
 
 					next := computeTrayView(tr, snap)
 					statusItem.SetLabel(next.StatusLabel)
@@ -221,7 +237,42 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 					historyItem.SetLabel(next.HistoryLabel)
 					settingsItem.SetLabel(next.PrefLabel)
 					quitItem.SetLabel(next.QuitLabel)
-					tray.SetToolTip(next.Tooltip)
+
+					if next.Hidden {
+						mu.Lock()
+						old := tray
+						tray = nil
+						mu.Unlock()
+						if old != nil {
+							old.Destroy()
+						}
+						continue
+					}
+
+					mu.Lock()
+					active := tray
+					isQuitting = quitting
+					mu.Unlock()
+					if isQuitting {
+						return
+					}
+					if active == nil {
+						created, err := createTray(next.Tooltip)
+						if err != nil {
+							log.Printf("recreate menu bar tray: %v", err)
+							continue
+						}
+						mu.Lock()
+						if quitting {
+							mu.Unlock()
+							created.Destroy()
+							return
+						}
+						tray = created
+						active = created
+						mu.Unlock()
+					}
+					active.SetToolTip(next.Tooltip)
 				}
 			}
 		}()
@@ -229,10 +280,20 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 
 	app.OnWillQuit(func(*mygo.QuitEvent) {
 		cancel()
-		tray.Destroy()
+		mu.Lock()
+		quitting = true
+		old := tray
+		tray = nil
+		mu.Unlock()
+		if old != nil {
+			old.Destroy()
+		}
 	})
 
-	return tray, nil
+	mu.Lock()
+	initialTray := tray
+	mu.Unlock()
+	return initialTray, nil
 }
 
 // defaultTrayIconPNG draws a crisp 32x32 monochrome template microphone icon
