@@ -56,6 +56,7 @@ type binding struct {
 	chord
 	mode          domain.HotkeyMode
 	toggle        bool
+	doubleTap     bool
 	doubleTapHold bool
 }
 
@@ -74,6 +75,14 @@ var modifierKeys = map[string]modifierKey{
 	"AltRight":     {option, rightOption},
 	"ShiftLeft":    {shift, leftShift},
 	"ShiftRight":   {shift, rightShift},
+}
+
+var modifierKeyCodes = map[uint16]modifierKey{
+	54: {command, rightCommand}, 55: {command, leftCommand},
+	56: {shift, leftShift}, 60: {shift, rightShift},
+	58: {option, leftOption}, 61: {option, rightOption},
+	59: {control, leftControl}, 62: {control, rightControl},
+	functionKey: {fn, 0},
 }
 
 // macOS virtual key codes for the physical keys found on ANSI, ISO and JIS
@@ -189,8 +198,8 @@ func compile(config domain.HotkeyConfig) ([]binding, error) {
 			}
 		}
 		bindings = append(bindings, binding{
-			chord: ch, mode: config.Mode, toggle: config.Toggle && !config.DoubleTapHold,
-			doubleTapHold: config.DoubleTapHold,
+			chord: ch, mode: config.Mode, toggle: config.Toggle && !config.DoubleTapHold && !config.DoubleTap,
+			doubleTap: config.DoubleTap, doubleTapHold: config.DoubleTapHold && !config.DoubleTap,
 		})
 	}
 	return bindings, nil
@@ -244,6 +253,9 @@ type matcher struct {
 	swallowFn         bool
 	polishSkipEnabled bool
 	tap               *firstTap
+	doubleTapStarting bool
+	doubleTapKey      uint16
+	stopTap           bool
 }
 
 type firstTap struct {
@@ -259,6 +271,8 @@ func newMatcher(bindings []binding) matcher {
 
 func (m *matcher) cancel(at time.Time) domain.HotkeyEvent {
 	m.tap = nil
+	m.stopTap = false
+	m.doubleTapStarting = false
 	if m.active == nil {
 		return domain.HotkeyEvent{}
 	}
@@ -290,6 +304,7 @@ func (m *matcher) match(input keyEvent) (event domain.HotkeyEvent, swallow bool)
 		}
 		if input.key == space && input.mods == 0 && m.polishSkipEnabled {
 			m.polishSkipEnabled = false
+			m.stopTap = false
 			m.swallowed[space] = true
 			return domain.HotkeyEvent{Type: domain.HotkeySkipPolish, At: input.at}, true
 		}
@@ -298,6 +313,10 @@ func (m *matcher) match(input keyEvent) (event domain.HotkeyEvent, swallow bool)
 			swallow = true
 			m.swallowFn = m.mods&fn != 0
 		}
+	}
+
+	if m.active != nil && m.active.doubleTap {
+		return m.matchActiveDoubleTap(input, previousMods, previousSides, swallow)
 	}
 
 	if m.active != nil && !m.active.toggle &&
@@ -311,7 +330,11 @@ func (m *matcher) match(input keyEvent) (event domain.HotkeyEvent, swallow bool)
 		if m.mods != b.mods || m.sides&b.side != b.side {
 			continue
 		}
-		if b.key == modifierOnly {
+		if b.doubleTap {
+			if !b.doubleTapDown(input, previousMods) {
+				continue
+			}
+		} else if b.key == modifierOnly {
 			newlyPressed := m.mods&^previousMods != 0 || b.side&^previousSides != 0
 			wasMatched := previousMods == b.mods && previousSides&b.side == b.side
 			if input.action != flagsChanged || !newlyPressed || wasMatched {
@@ -323,30 +346,110 @@ func (m *matcher) match(input keyEvent) (event domain.HotkeyEvent, swallow bool)
 		if m.active != nil && (!b.toggle || *m.active != b) {
 			continue
 		}
-		if b.doubleTapHold && (secondTap == nil || secondTap.binding != b) {
+		if (b.doubleTap || b.doubleTapHold) && (secondTap == nil || secondTap.binding != b) {
 			m.tap = &firstTap{binding: b, down: input}
 			continue
 		}
 		m.tap = nil
-		if input.action == keyDown {
-			m.swallowed[input.key], swallow = true, true
-		} else if b.mods == fn && input.key == functionKey {
-			// Suppress the Globe key's system action for the standalone Fn shortcut.
-			m.swallowFn, swallow = true, true
-		}
+		swallow = m.swallowDown(b, input) || swallow
 		if m.active != nil {
 			return m.finish(domain.HotkeyRelease, input.at), swallow
 		}
 		m.active = &b
+		if b.doubleTap {
+			m.doubleTapStarting = true
+			m.doubleTapKey = input.key
+		}
 		return domain.HotkeyEvent{Type: domain.HotkeyPress, Mode: b.mode, At: input.at}, swallow
 	}
 	return event, swallow
+}
+
+func (m *matcher) swallowDown(b binding, input keyEvent) bool {
+	if input.action == keyDown {
+		m.swallowed[input.key] = true
+		return true
+	}
+	if b.mods == fn && input.key == functionKey {
+		// Suppress the Globe key's system action for the standalone Fn shortcut.
+		m.swallowFn = true
+		return true
+	}
+	return false
+}
+
+func (m *matcher) matchActiveDoubleTap(input keyEvent, previousMods modifiers, previousSides sides, swallow bool) (domain.HotkeyEvent, bool) {
+	b := *m.active
+	if m.doubleTapStarting {
+		if input.key == m.doubleTapKey && b.doubleTapUp(input, previousMods, previousSides) {
+			m.doubleTapStarting = false
+		}
+		return domain.HotkeyEvent{}, swallow
+	}
+	if m.stopTap {
+		if input.key == m.doubleTapKey && b.cleanTapUp(input, previousMods, previousSides) {
+			m.tap, m.stopTap = nil, false
+			return m.finish(domain.HotkeyRelease, input.at), swallow
+		}
+		if tapInterrupted(input, m.doubleTapKey, previousMods, previousSides) {
+			m.stopTap = false
+		}
+		return domain.HotkeyEvent{}, swallow
+	}
+	if b.doubleTapDown(input, previousMods) {
+		m.stopTap = true
+		m.doubleTapKey = input.key
+		swallow = m.swallowDown(b, input) || swallow
+	}
+	return domain.HotkeyEvent{}, swallow
+}
+
+func (key modifierKey) pressed(mods modifiers, flags sides) bool {
+	if key.side != 0 && flags != 0 {
+		return flags&key.side != 0
+	}
+	return mods&key.mod != 0
+}
+
+func (b binding) doubleTapDown(input keyEvent, previousMods modifiers) bool {
+	if input.mods != b.mods || input.sides&b.side != b.side {
+		return false
+	}
+	if b.key != modifierOnly {
+		return input.action == keyDown && input.key == b.key
+	}
+	key := modifierKeyCodes[input.key]
+	return input.action == flagsChanged && key.mod&b.mods != 0 &&
+		(b.side == 0 || b.side == key.side) && key.pressed(input.mods, input.sides) &&
+		previousMods&key.mod == 0
+}
+
+func (b binding) doubleTapUp(input keyEvent, previousMods modifiers, previousSides sides) bool {
+	if b.key != modifierOnly {
+		return input.action == keyUp
+	}
+	key := modifierKeyCodes[input.key]
+	return input.action == flagsChanged && key.pressed(previousMods, previousSides) &&
+		!key.pressed(input.mods, input.sides)
+}
+
+func (b binding) cleanTapUp(input keyEvent, previousMods modifiers, previousSides sides) bool {
+	return b.doubleTapUp(input, previousMods, previousSides) &&
+		(b.key == modifierOnly || (input.mods == previousMods && input.sides == previousSides))
+}
+
+func tapInterrupted(input keyEvent, key uint16, previousMods modifiers, previousSides sides) bool {
+	return input.mods != previousMods || input.sides != previousSides ||
+		(input.key != key && (input.action == keyDown || input.action == flagsChanged))
 }
 
 func (m *matcher) advanceTap(input keyEvent, previousMods modifiers, previousSides sides) *firstTap {
 	tap := m.tap
 	if tap == nil || input.repeat {
 		return nil
+	}
+	if tap.binding.doubleTap {
+		return m.advanceDoubleTap(tap, input, previousMods, previousSides)
 	}
 	sameKey := input.key == tap.down.key
 	flagsChangedNow := input.mods != previousMods || input.sides != previousSides
@@ -376,6 +479,32 @@ func (m *matcher) advanceTap(input keyEvent, previousMods modifiers, previousSid
 		return nil
 	}
 	if flagsChangedNow || (input.action == flagsChanged && !sameKey) || (input.action == keyDown && !sameKey) {
+		m.tap = nil
+	}
+	return nil
+}
+
+func (m *matcher) advanceDoubleTap(tap *firstTap, input keyEvent, previousMods modifiers, previousSides sides) *firstTap {
+	sameKey := input.key == tap.down.key
+	if tap.released {
+		if input.at.Sub(tap.releasedAt) > doubleTapGap {
+			m.tap = nil
+			return nil
+		}
+		sameTrigger := sameKey || (tap.binding.key == modifierOnly && tap.binding.side == 0 &&
+			modifierKeyCodes[input.key].mod == modifierKeyCodes[tap.down.key].mod)
+		if sameTrigger && tap.binding.doubleTapDown(input, previousMods) {
+			m.tap = nil
+			return tap
+		}
+	} else if input.at.Sub(tap.down.at) > firstTapMax {
+		m.tap = nil
+		return nil
+	} else if sameKey && tap.binding.cleanTapUp(input, previousMods, previousSides) {
+		tap.released, tap.releasedAt = true, input.at
+		return nil
+	}
+	if tapInterrupted(input, tap.down.key, previousMods, previousSides) {
 		m.tap = nil
 	}
 	return nil

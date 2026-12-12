@@ -44,7 +44,8 @@ type HotkeyBinding struct {
 	Key           string           `json:"key,omitempty"`
 	Modifiers     []HotkeyModifier `json:"modifiers,omitempty"`
 	Mode          HotkeyMode       `json:"mode"`
-	Toggle        bool             `json:"toggle"` // false means press to start, release to finish
+	Toggle        bool             `json:"toggle"`              // false means press to start, release to finish
+	DoubleTap     bool             `json:"doubleTap,omitempty"` // double-tap to start, tap again to finish
 	DoubleTapHold bool             `json:"doubleTapHold,omitempty"`
 }
 
@@ -136,7 +137,7 @@ func DefaultSettings() Settings {
 		Language: LanguageEnglish,
 		Theme:    ThemeSystem,
 		Hotkeys: HotkeyConfig{Bindings: []HotkeyBinding{
-			{Mode: HotkeyPTT, Modifiers: []HotkeyModifier{ModifierFn}},
+			{Mode: HotkeyPTT, Modifiers: []HotkeyModifier{ModifierFn}, DoubleTap: true},
 		}},
 		STT:                 STTConfig{Provider: STTAppleSpeech, RequireOnDevice: true},
 		AutoInject:          true,

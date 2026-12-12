@@ -86,12 +86,237 @@ func assertKeySteps(t *testing.T, config domain.HotkeyConfig, steps []timedKeySt
 		t.Fatal(err)
 	}
 	m := newMatcher(bindings)
+	runKeySteps(t, &m, steps)
+}
+
+func runKeySteps(t *testing.T, m *matcher, steps []timedKeyStep) {
+	t.Helper()
 	for _, step := range steps {
 		step.input.at = time.Unix(0, 0).Add(time.Duration(step.ms) * time.Millisecond)
 		got, swallow := m.match(step.input)
 		if got.Type != step.want || got.Mode != step.mode || (step.want != "" && got.At != step.input.at) || swallow != step.swallow {
 			t.Fatalf("%dms %+v: got %+v, swallow %v; want %q %q, swallow %v", step.ms, step.input, got, swallow, step.want, step.mode, step.swallow)
 		}
+	}
+}
+
+type tapKeys struct {
+	down, up keyEvent
+}
+
+func modifierTapKeys(key uint16, mod modifiers, side sides) tapKeys {
+	return tapKeys{
+		down: keyEvent{action: flagsChanged, key: key, mods: mod, sides: side},
+		up:   keyEvent{action: flagsChanged, key: key},
+	}
+}
+
+func TestDoubleTapMacOSPresets(t *testing.T) {
+	ctrlLeft := modifierTapKeys(59, control, leftControl)
+	ctrlRight := modifierTapKeys(62, control, rightControl)
+	cmdLeft := modifierTapKeys(55, command, leftCommand)
+	cmdRight := modifierTapKeys(54, command, rightCommand)
+	globe := modifierTapKeys(functionKey, fn, 0)
+	for _, test := range []struct {
+		name, key          string
+		mod                domain.HotkeyModifier
+		first, second, end tapKeys
+		wrong              tapKeys
+		swallow            bool
+	}{
+		{name: "Control left", mod: domain.ModifierControl, first: ctrlLeft, second: ctrlLeft, end: ctrlRight},
+		{name: "Control right", mod: domain.ModifierControl, first: ctrlRight, second: ctrlRight, end: ctrlLeft},
+		{name: "Control mixed", mod: domain.ModifierControl, first: ctrlLeft, second: ctrlRight, end: ctrlLeft},
+		{name: "Fn", mod: domain.ModifierFn, first: globe, second: globe, end: globe, swallow: true},
+		{name: "Right Command", key: "MetaRight", first: cmdRight, second: cmdRight, end: cmdRight, wrong: cmdLeft},
+		{name: "Left Command", key: "MetaLeft", first: cmdLeft, second: cmdLeft, end: cmdLeft, wrong: cmdRight},
+		{name: "Either Command left", mod: domain.ModifierCommand, first: cmdLeft, second: cmdLeft, end: cmdRight},
+		{name: "Either Command right", mod: domain.ModifierCommand, first: cmdRight, second: cmdRight, end: cmdLeft},
+		{name: "Either Command mixed", mod: domain.ModifierCommand, first: cmdRight, second: cmdLeft, end: cmdRight},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			config := domain.HotkeyBinding{Key: test.key, Mode: domain.HotkeyPTT, DoubleTap: true, DoubleTapHold: true, Toggle: true}
+			if test.mod != "" {
+				config.Modifiers = []domain.HotkeyModifier{test.mod}
+			}
+			var steps []timedKeyStep
+			if test.wrong.down.action == flagsChanged {
+				steps = append(steps, []timedKeyStep{
+					{0, test.wrong.down, "", "", false}, {25, test.wrong.up, "", "", false},
+					{50, test.wrong.down, "", "", false}, {75, test.wrong.up, "", "", false},
+				}...)
+			}
+			steps = append(steps, []timedKeyStep{
+				{100, test.first.down, "", "", false}, {450, test.first.up, "", "", false},
+				{850, test.second.down, domain.HotkeyPress, domain.HotkeyPTT, test.swallow},
+				{900, test.second.up, "", "", test.swallow},
+			}...)
+			if test.wrong.down.action == flagsChanged {
+				steps = append(steps, []timedKeyStep{
+					{950, test.wrong.down, "", "", false}, {975, test.wrong.up, "", "", false},
+				}...)
+			}
+			steps = append(steps, []timedKeyStep{
+				{1000, test.end.down, "", "", test.swallow},
+				{1050, test.end.up, domain.HotkeyRelease, domain.HotkeyPTT, test.swallow},
+				{1200, test.end.down, "", "", false}, {1250, test.end.up, "", "", false},
+				{1651, test.end.down, "", "", false}, {1700, test.end.up, "", "", false},
+			}...)
+			assertKeySteps(t, testConfig(config), steps)
+		})
+	}
+}
+
+func TestDoubleTapIgnoresModifierShortcuts(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		mod         domain.HotkeyModifier
+		trigger     tapKeys
+		start, stop string
+	}{
+		{"Control", domain.ModifierControl, modifierTapKeys(59, control, leftControl), "KeyC", "KeyA"},
+		{"Command", domain.ModifierCommand, modifierTapKeys(55, command, leftCommand), "KeyV", "KeyC"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			keys := test.trigger
+			shortcut := func(action keyAction, name string) keyEvent {
+				return keyEvent{action: action, key: keyCodes[name], mods: keys.down.mods, sides: keys.down.sides}
+			}
+			assertKeySteps(t, testConfig(domain.HotkeyBinding{Mode: domain.HotkeyPTT, Modifiers: []domain.HotkeyModifier{test.mod}, DoubleTap: true}), []timedKeyStep{
+				{0, keys.down, "", "", false}, {10, shortcut(keyDown, test.start), "", "", false},
+				{20, shortcut(keyUp, test.start), "", "", false}, {30, keys.up, "", "", false},
+				{80, keys.down, "", "", false}, {90, shortcut(keyDown, test.start), "", "", false},
+				{100, shortcut(keyUp, test.start), "", "", false}, {110, keys.up, "", "", false},
+				{150, keys.down, "", "", false}, {200, keys.up, "", "", false},
+				{250, keys.down, domain.HotkeyPress, domain.HotkeyPTT, false},
+				{300, keys.up, "", "", false},
+				{350, keys.down, "", "", false}, {360, shortcut(keyDown, test.stop), "", "", false},
+				{370, shortcut(keyUp, test.stop), "", "", false}, {380, keys.up, "", "", false},
+				{450, keys.down, "", "", false}, {460, shortcut(keyDown, "Tab"), "", "", false},
+				{470, keys.up, "", "", false}, {480, keyEvent{action: keyUp, key: keyCodes["Tab"]}, "", "", false},
+				{500, keys.down, "", "", false}, {550, keys.up, domain.HotkeyRelease, domain.HotkeyPTT, false},
+			})
+		})
+	}
+}
+
+func TestDoubleTapFirstTapInvalidation(t *testing.T) {
+	globe := modifierTapKeys(functionKey, fn, 0)
+	cmd := modifierTapKeys(55, command, leftCommand)
+	for _, test := range []struct {
+		name  string
+		steps []timedKeyStep
+	}{
+		{"long first press", []timedKeyStep{{0, globe.down, "", "", false}, {351, globe.up, "", "", false}}},
+		{"expired gap", []timedKeyStep{{0, globe.down, "", "", false}, {99, globe.up, "", "", false}}},
+		{"regular key between taps", []timedKeyStep{
+			{200, globe.down, "", "", false}, {250, globe.up, "", "", false},
+			{300, keyEvent{action: keyDown, key: keyCodes["KeyC"]}, "", "", false},
+			{350, keyEvent{action: keyUp, key: keyCodes["KeyC"]}, "", "", false},
+		}},
+		{"modifier between taps", []timedKeyStep{
+			{200, globe.down, "", "", false}, {250, globe.up, "", "", false},
+			{300, cmd.down, "", "", false}, {350, cmd.up, "", "", false},
+		}},
+		{"modifier during first press", []timedKeyStep{
+			{200, globe.down, "", "", false},
+			{250, keyEvent{action: flagsChanged, key: 55, mods: fn | command, sides: leftCommand}, "", "", false},
+			{300, keyEvent{action: flagsChanged, key: 55, mods: fn}, "", "", false},
+			{350, globe.up, "", "", false},
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			assertKeySteps(t, domain.DefaultSettings().Hotkeys, append(test.steps, []timedKeyStep{
+				{500, globe.down, "", "", false}, {550, globe.up, "", "", false},
+				{600, globe.down, domain.HotkeyPress, domain.HotkeyPTT, true},
+			}...))
+		})
+	}
+}
+
+func TestDoubleTapOrdinaryKeys(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		mod   modifiers
+		sides sides
+	}{
+		{name: "KeyF"},
+		{name: "Space", mod: option, sides: leftOption},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			config := domain.HotkeyBinding{Key: test.name, Mode: domain.HotkeyPTT, DoubleTap: true}
+			if test.mod != 0 {
+				config.Modifiers = []domain.HotkeyModifier{domain.ModifierOption}
+			}
+			down := keyEvent{action: keyDown, key: keyCodes[test.name], mods: test.mod, sides: test.sides}
+			up, repeat := down, down
+			up.action, repeat.repeat = keyUp, true
+			optionKey := modifierTapKeys(58, option, leftOption)
+			var steps []timedKeyStep
+			if test.mod != 0 {
+				steps = append(steps, timedKeyStep{0, optionKey.down, "", "", false})
+			}
+			steps = append(steps, []timedKeyStep{
+				{10, down, "", "", false}, {50, up, "", "", false},
+				{100, down, domain.HotkeyPress, domain.HotkeyPTT, true},
+				{400, repeat, "", "", true}, {500, up, "", "", true},
+			}...)
+			if test.mod != 0 {
+				steps = append(steps, timedKeyStep{510, optionKey.up, "", "", false}, timedKeyStep{550, optionKey.down, "", "", false})
+			}
+			other := down
+			other.key = keyCodes["KeyA"]
+			steps = append(steps, []timedKeyStep{
+				{600, down, "", "", true}, {625, other, "", "", false}, {650, up, "", "", true},
+				{700, down, "", "", true}, {750, up, domain.HotkeyRelease, domain.HotkeyPTT, true},
+				{900, down, "", "", false}, {950, up, "", "", false},
+			}...)
+			assertKeySteps(t, testConfig(config), steps)
+		})
+	}
+}
+
+func TestDoubleTapCancelClearsPendingPress(t *testing.T) {
+	for _, phase := range []string{"starting", "listening", "stopping", "reset while stopping"} {
+		t.Run(phase, func(t *testing.T) {
+			bindings, err := compile(domain.DefaultSettings().Hotkeys)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := newMatcher(bindings)
+			globe := modifierTapKeys(functionKey, fn, 0)
+			runKeySteps(t, &m, []timedKeyStep{
+				{0, globe.down, "", "", false}, {50, globe.up, "", "", false},
+				{100, globe.down, domain.HotkeyPress, domain.HotkeyPTT, true},
+			})
+			if phase != "starting" {
+				runKeySteps(t, &m, []timedKeyStep{{150, globe.up, "", "", true}})
+			}
+			if phase == "stopping" || phase == "reset while stopping" {
+				runKeySteps(t, &m, []timedKeyStep{{200, globe.down, "", "", true}})
+			}
+			if phase == "reset while stopping" {
+				if got := m.cancel(time.UnixMilli(250)); got.Type != domain.HotkeyCancel || got.Mode != domain.HotkeyPTT {
+					t.Fatalf("cancel = %+v", got)
+				}
+			} else {
+				runKeySteps(t, &m, []timedKeyStep{
+					{250, keyEvent{action: keyDown, key: escape, mods: m.mods}, domain.HotkeyCancel, domain.HotkeyPTT, true},
+					{260, keyEvent{action: keyUp, key: escape, mods: m.mods}, "", "", true},
+				})
+			}
+			if m.active != nil || m.tap != nil || m.stopTap || m.doubleTapStarting {
+				t.Fatal("cancellation left a pending DoubleTap state")
+			}
+			if phase != "listening" {
+				runKeySteps(t, &m, []timedKeyStep{{300, globe.up, "", "", true}})
+			}
+			runKeySteps(t, &m, []timedKeyStep{
+				{350, globe.down, "", "", false}, {400, globe.up, "", "", false},
+				{450, globe.down, domain.HotkeyPress, domain.HotkeyPTT, true}, {500, globe.up, "", "", true},
+				{550, globe.down, "", "", true}, {600, globe.up, domain.HotkeyRelease, domain.HotkeyPTT, true},
+			})
+		})
 	}
 }
 
