@@ -639,14 +639,18 @@ func TestSidebarNavigationAndLanguageThemeSwitch(t *testing.T) {
 		return tt.HasText("Current Configuration") && tt.HasText("Hey team, let's ship the release today.")
 	})
 
-	// Navigate via sidebar labels
+	// Sidebar has exactly 3 destinations (Home, History, Settings) — Scenes is removed.
+	if tt.HasText("Scenes") {
+		t.Fatalf("expected Scenes navigation item to be removed from sidebar; texts: %q", tt.Texts())
+	}
+
+	// Navigate via 3-item sidebar labels; Settings defaults straight to Speech Recognition.
 	for _, tc := range []struct {
 		navLabel string
 		wantText string
 	}{
 		{"History", "Clear All History"},
-		{"Scenes", "Built-in Scenes"},
-		{"Settings", "General"},
+		{"Settings", "On-device offline only"},
 		{"Home", "Current Configuration"},
 	} {
 		if err := tt.Click(tc.navLabel); err != nil {
@@ -655,7 +659,27 @@ func TestSidebarNavigationAndLanguageThemeSwitch(t *testing.T) {
 		waitFor(t, tt, tc.wantText, func() bool { return tt.HasText(tc.wantText) })
 	}
 
-	// External Navigator switch
+	// Clicking Home's Current Configuration summary cells jumps straight to the matching Settings tab.
+	if err := tt.Click("AI Polish"); err != nil {
+		t.Fatalf("click Home AI Polish summary cell: %v", err)
+	}
+	waitFor(t, tt, "jumped to AI Polish tab", func() bool {
+		return tt.HasText("Enable AI Polish") && tt.HasText("Smart fast path")
+	})
+
+	if err := tt.Click("Home"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "back on home", func() bool { return tt.HasText("Current Configuration") })
+
+	if err := tt.Click("Shortcuts"); err != nil {
+		t.Fatalf("click Home Shortcuts summary cell: %v", err)
+	}
+	waitFor(t, tt, "jumped to Basics & Permissions tab", func() bool {
+		return tt.HasText("Start dictation") && tt.HasText("Launch at Startup")
+	})
+
+	// External Navigator switch to Settings keeps Basics & Permissions accessible.
 	nav.Navigate(PageSettings)
 	waitFor(t, tt, "settings via navigator", func() bool { return tt.HasText("Launch at Startup") })
 
@@ -672,10 +696,14 @@ func TestSidebarNavigationAndLanguageThemeSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "chinese UI labels", func() bool {
-		return ctrl.Snapshot().Settings.Language == domain.LanguageChinese && tt.HasText("历史记录") && tt.HasText("通用")
+		return ctrl.Snapshot().Settings.Language == domain.LanguageChinese &&
+			tt.HasText("历史记录") &&
+			tt.HasText("语音识别") &&
+			tt.HasText("AI 润色") &&
+			tt.HasText("基础与权限")
 	})
 
-	// Switch back to English via header quick toggle ("语言" is the accessible label in zh)
+	// Switch back to English via header quick toggle
 	if err := tt.Click("EN"); err != nil {
 		t.Fatal(err)
 	}
@@ -738,25 +766,42 @@ func TestHistorySearchAndDelete(t *testing.T) {
 
 func TestSettingsUpdateCredentialsAndModels(t *testing.T) {
 	ctrl := newFakeController(true)
-	tr := &i18n.Translator{}
-	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 980, 680)
+	// Seed non-UI legacy fields to verify they pass through untouched on Save.
+	ctrl.snap.Settings.DefaultSceneID = string(domain.SceneEmail)
+	ctrl.snap.Settings.OutputMethod = domain.OutputClipboardPaste
+	ctrl.snap.Settings.ProtectClipboard = true
+	ctrl.snap.Settings.ContextAdaptation = true
 
-	waitFor(t, tt, "settings general tab", func() bool {
-		return tt.HasText("Launch at Startup")
+	tr := &i18n.Translator{}
+	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 980, 740)
+
+	// Settings defaults straight to Speech Recognition tab (Tab 0).
+	waitFor(t, tt, "settings default speech recognition tab", func() bool {
+		return tt.HasText("On-device offline only") && tt.HasText("Basics & Permissions")
 	})
 
-	// Toggle OpenAtLogin
+	// Switch to Basics & Permissions tab and toggle OpenAtLogin.
+	if err := tt.Click("Basics & Permissions"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "basics and permissions tab", func() bool {
+		return tt.HasText("Launch at Startup") && tt.HasText("System Permissions")
+	})
 	if err := tt.Click("Launch at Startup"); err != nil {
 		t.Fatal(err)
 	}
 
-	// Switch to AI Polish tab
+	// Switch to AI Polish tab.
 	if err := tt.Click("AI Polish"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "AI Polish tab visible", func() bool {
-		return tt.HasText("Fetch available models")
+		return tt.HasText("Fetch available models") && tt.HasText("Extra polish preference")
 	})
+	// Mainstream OpenAI preset hides Base URL to reduce visual noise.
+	if tt.HasText("Endpoint URL (Base URL)") {
+		t.Fatalf("expected Base URL input to be hidden for OpenAI preset")
+	}
 
 	// Save LLM API key
 	if err := tt.Click("LLM API Key"); err != nil {
@@ -771,7 +816,7 @@ func TestSettingsUpdateCredentialsAndModels(t *testing.T) {
 		return ok && tt.HasText("API key saved in Keychain")
 	})
 
-	// Fetch models & Test LLM Connection
+	// Fetch models & select gpt-4.1
 	if err := tt.Click("Fetch available models"); err != nil {
 		t.Fatal(err)
 	}
@@ -782,6 +827,12 @@ func TestSettingsUpdateCredentialsAndModels(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Add optional extra polish preference
+	if err := tt.Click("Extra polish preference"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("Keep technical terms concise")
+
 	if err := tt.Click("Test Connection"); err != nil {
 		t.Fatal(err)
 	}
@@ -789,13 +840,19 @@ func TestSettingsUpdateCredentialsAndModels(t *testing.T) {
 		return tt.HasText("Connection successful")
 	})
 
-	// Save Settings
+	// Save Settings and verify both updated fields and untouched legacy fields persist cleanly.
 	if err := tt.Click("Save Settings"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "settings persisted", func() bool {
 		s := ctrl.Snapshot().Settings
-		return s.OpenAtLogin && s.LLM.Model == "gpt-4.1"
+		return s.OpenAtLogin &&
+			s.LLM.Model == "gpt-4.1" &&
+			s.PolishInstructions == "Keep technical terms concise" &&
+			s.DefaultSceneID == string(domain.SceneEmail) &&
+			s.OutputMethod == domain.OutputClipboardPaste &&
+			s.ProtectClipboard &&
+			s.ContextAdaptation
 	})
 
 	assertNoReactiveBugs(t, tt)
@@ -804,37 +861,29 @@ func TestSettingsUpdateCredentialsAndModels(t *testing.T) {
 func TestSettingsShortcutRecorderAndAppleSpeechLocale(t *testing.T) {
 	ctrl := newFakeController(true)
 	tr := &i18n.Translator{}
-	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 980, 680)
+	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 980, 740)
 
-	// Switch to Shortcuts tab and record a shortcut by pressing keys directly.
-	if err := tt.Click("Shortcuts"); err != nil {
+	// Default tab is Speech Recognition and shows concrete Apple Speech locale immediately.
+	waitFor(t, tt, "apple speech concrete locale shown on default tab", func() bool {
+		return tt.HasText("English (United States) — en-US")
+	})
+
+	// Switch to Basics & Permissions tab and record a shortcut by pressing keys directly.
+	if err := tt.Click("Basics & Permissions"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "shortcuts tab visible", func() bool {
-		return tt.HasText("Start dictation")
+	waitFor(t, tt, "basics tab primary hotkey visible", func() bool {
+		return tt.HasText("Start dictation") && tt.HasText("Esc") && tt.HasText("Space")
 	})
+	if tt.HasText("Dictate & translate") {
+		t.Fatalf("expected secondary translate shortcut block to be removed")
+	}
 
 	if err := tt.Click("Start dictation Shortcut"); err != nil {
 		t.Fatal(err)
 	}
 	tt.KeyPress(mygoui.Super|mygoui.Shift, mygoui.KeyA)
 	tt.Advance(100 * time.Millisecond)
-	_ = os.MkdirAll("/tmp/mypeless-ui-main-screenshots", 0o755)
-	var b1 bytes.Buffer
-	_ = png.Encode(&b1, tt.Image())
-	_ = os.WriteFile("/tmp/mypeless-ui-main-screenshots/settings-shortcuts-light.png", b1.Bytes(), 0o644)
-
-	// Also verify switching to Speech Recognition sets a concrete Apple Speech locale automatically.
-	if err := tt.Click("Speech Recognition"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "apple speech concrete locale shown", func() bool {
-		return tt.HasText("English (United States) — en-US")
-	})
-	tt.Advance(100 * time.Millisecond)
-	var b2 bytes.Buffer
-	_ = png.Encode(&b2, tt.Image())
-	_ = os.WriteFile("/tmp/mypeless-ui-main-screenshots/settings-stt-light.png", b2.Bytes(), 0o644)
 
 	if err := tt.Click("Save Settings"); err != nil {
 		t.Fatal(err)
@@ -885,7 +934,7 @@ func (f *fakeMicMonitor) push(level float32) {
 	}
 }
 
-func TestMicMonitorAndIPhoneContinuityAssistant(t *testing.T) {
+func TestMicMonitorAndNoMicPhoneGuide(t *testing.T) {
 	ctrl := newFakeController(true)
 	// Simulate Mac mini with only a virtual audio driver (eqMac Export) and zero physical mics.
 	ctrl.devices = []domain.AudioDevice{
@@ -895,112 +944,49 @@ func TestMicMonitorAndIPhoneContinuityAssistant(t *testing.T) {
 
 	devEvents := make(chan struct{}, 2)
 	mon := &fakeMicMonitor{}
-	soundOpened := 0
-	btOpened := 0
-	btOn := true
-	wifiOn := true
+	phone := newFakePhoneMicService(domain.PhoneMicState{DeviceID: "mp-mini-01"})
 
-	var scanMu sync.Mutex
-	scanCalls := 0
-	scanReport := ContinuityScanReport{
-		ScannedAt:        time.Date(2026, 12, 12, 1, 25, 0, 0, time.UTC),
-		BluetoothOn:      &btOn,
-		WiFiOn:           &wifiOn,
-		PhysicalMicCount: 0,
-		VirtualMicCount:  1,
-		Devices: []ContinuityDevice{
-			{ID: "bt:1", Name: "鱼@iPhone", Model: "iPhone", Status: ContinuityKnownNearby, Transport: "bluetooth"},
-			{ID: "bt:2", Name: "鱼@iPhoneSE", Model: "iPhone", Status: ContinuityKnownNearby, Transport: "bluetooth"},
-		},
-	}
-
-	opts := newTestOptions(ctrl, PageHome, nil)
+	opts := newTestOptions(ctrl, PageSettings, nil)
 	opts.MicMonitor = mon
+	opts.PhoneMic = phone
 	opts.WatchAudioDevices = func(ctx context.Context) <-chan struct{} { return devEvents }
-	opts.ScanContinuityDevices = func(ctx context.Context) (ContinuityScanReport, error) {
-		scanMu.Lock()
-		defer scanMu.Unlock()
-		scanCalls++
-		rep := scanReport
-		rep.ScannedAt = rep.ScannedAt.Add(time.Duration(scanCalls) * time.Second)
-		return rep, nil
-	}
-	opts.OpenSoundSettings = func() error { soundOpened++; return nil }
-	opts.OpenBluetoothSettings = func() error { btOpened++; return nil }
 
-	tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 980, 680)
+	tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 980, 740)
 
-	// Home should show the no-physical-mic banner even though a virtual device exists,
-	// and automatically mention the scanned Apple devices.
-	waitFor(t, tt, "no-mic banner with scanned devices on home", func() bool {
-		return tt.HasText("No physical microphone detected — scan for your iPhone via Continuity") &&
-			tt.HasText("Found 2 Apple device(s) nearby (鱼@iPhone). Open the Continuity scanner to connect.")
+	// Speech Recognition tab (default) shows compact phone-mic pairing guide when no physical mic & phone not connected.
+	waitFor(t, tt, "no-mic phone pairing guide visible in settings", func() bool {
+		return tt.HasText("Pair Phone Mic on Home")
 	})
-	_ = os.MkdirAll("/tmp/mypeless-ui-main-screenshots", 0o755)
-	var homeBuf bytes.Buffer
-	_ = png.Encode(&homeBuf, tt.Image())
-	_ = os.WriteFile("/tmp/mypeless-ui-main-screenshots/home-no-mic-light.png", homeBuf.Bytes(), 0o644)
+	if tt.HasText("Max recording length") || tt.HasText("Scan iPhone Continuity") {
+		t.Fatalf("expected removed mic controls not to appear; texts: %q", tt.Texts())
+	}
 
-	// Clicking "Set up iPhone Continuity" jumps straight to the Continuity Scanner in Settings.
-	if err := tt.Click("Set up iPhone Continuity"); err != nil {
+	// Clicking the guide jumps back to Home where LAN phone pairing lives.
+	if err := tt.Click("Pair Phone Mic on Home"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "continuity scanner and discovered devices visible", func() bool {
-		return tt.HasText("iPhone Continuity Device Scanner") &&
-			tt.HasText("Bluetooth: On") &&
-			tt.HasText("Wi-Fi: On") &&
-			tt.HasText("鱼@iPhone") &&
-			tt.HasText("鱼@iPhoneSE")
-	})
-	var guideBuf bytes.Buffer
-	_ = png.Encode(&guideBuf, tt.Image())
-	_ = os.WriteFile("/tmp/mypeless-ui-main-screenshots/settings-mic-continuity-light.png", guideBuf.Bytes(), 0o644)
-
-	// Sound and Bluetooth shortcut buttons work.
-	if err := tt.Click("Continuity Open Sound Settings"); err != nil {
-		t.Fatal(err)
-	}
-	if err := tt.Click("Continuity Open Bluetooth Settings"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "sound and bluetooth settings opened", func() bool {
-		return soundOpened == 1 && btOpened == 1
+	waitFor(t, tt, "navigated to home from no-mic guide", func() bool {
+		return tt.HasText("No physical microphone detected") && tt.HasText("LAN Phone Microphone")
 	})
 
-	// Simulate iPhoneSE waking up as an active Continuity microphone and user clicking Scan Devices.
+	// Return to Settings and connect a physical microphone -> guide disappears.
+	if err := tt.Click("Settings"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "back on settings speech tab", func() bool {
+		return tt.HasText("Pair Phone Mic on Home")
+	})
+
 	ctrl.mu.Lock()
 	ctrl.devices = []domain.AudioDevice{
-		{ID: "iphone-cont-1", Name: "iPhoneSE Microphone", Default: true, Continuity: true},
+		{ID: "usb-mic-1", Name: "USB Studio Mic", Default: true},
 	}
 	ctrl.mu.Unlock()
-	scanMu.Lock()
-	scanReport.PhysicalMicCount = 1
-	scanReport.VirtualMicCount = 0
-	scanReport.Devices = []ContinuityDevice{
-		{ID: "iphone-cont-1", Name: "iPhoneSE Microphone", Model: "iPhone Mic", Status: ContinuityReady, Transport: "continuity", Connected: true},
-		{ID: "bt:1", Name: "鱼@iPhone", Model: "iPhone", Status: ContinuityKnownNearby, Transport: "bluetooth"},
-	}
-	scanMu.Unlock()
-
-	if err := tt.Click("Scan Devices"); err != nil {
+	if err := tt.Click("Refresh"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "iPhone Continuity mic detected as ready", func() bool {
-		return tt.HasText("iPhone Continuity: iPhoneSE Microphone")
-	})
-
-	// Open scanner toggle when mic exists and verify one-click Use Microphone selects device.
-	if err := tt.Click("Scan iPhone Continuity"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "Use Microphone button visible", func() bool {
-		return tt.HasText("Use Microphone")
-	})
-	if err := tt.Click("Use iPhoneSE Microphone"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "AudioDeviceID saved to iPhoneSE", func() bool {
-		return ctrl.Snapshot().Settings.AudioDeviceID == "iphone-cont-1"
+	waitFor(t, tt, "no-mic guide hidden once physical mic present", func() bool {
+		return !tt.HasText("Pair Phone Mic on Home")
 	})
 
 	// Start live microphone test and push speech-level audio energy.
@@ -1016,9 +1002,6 @@ func TestMicMonitorAndIPhoneContinuityAssistant(t *testing.T) {
 	waitFor(t, tt, "audio signal detected", func() bool {
 		return tt.HasText("Audio signal detected — microphone is working properly.")
 	})
-	var testBuf bytes.Buffer
-	_ = png.Encode(&testBuf, tt.Image())
-	_ = os.WriteFile("/tmp/mypeless-ui-main-screenshots/settings-mic-live-test-light.png", testBuf.Bytes(), 0o644)
 
 	// Stop live microphone test.
 	if err := tt.Click("Stop Test"); err != nil {
@@ -1028,60 +1011,6 @@ func TestMicMonitorAndIPhoneContinuityAssistant(t *testing.T) {
 		mon.mu.Lock()
 		defer mon.mu.Unlock()
 		return mon.stopped == 1
-	})
-
-	assertNoReactiveBugs(t, tt)
-}
-
-func TestScenesAndAppStyles(t *testing.T) {
-	ctrl := newFakeController(true)
-	tr := &i18n.Translator{}
-	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageScenes, nil)), 980, 680)
-
-	waitFor(t, tt, "scenes loaded", func() bool {
-		return tt.HasText("Built-in Scenes") && tt.HasText("Clean up speech while keeping its meaning.")
-	})
-
-	// Create custom scene
-	if err := tt.Click("New scene"); err != nil {
-		t.Fatal(err)
-	}
-	if err := tt.Click("Scene name"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Type("Standup")
-	if err := tt.Click("Instructions"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Type("Summarize yesterday, today, blockers.")
-	if err := tt.Click("Save and activate"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "custom scene saved & activated", func() bool {
-		return tt.HasText("Standup") && strings.HasPrefix(ctrl.Snapshot().Settings.DefaultSceneID, "custom-")
-	})
-
-	// Switch to App Styles tab
-	if err := tt.Click("App Styles"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "app styles loaded", func() bool {
-		return tt.HasText("com.tinyspeck.slackmacgap")
-	})
-
-	if err := tt.Click("App name"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Type("Linear")
-	if err := tt.Click("Bundle ID"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Type("com.linear")
-	if err := tt.Click("Save"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "new app style saved", func() bool {
-		return tt.HasText("Linear") && tt.HasText("com.linear")
 	})
 
 	assertNoReactiveBugs(t, tt)
@@ -1141,8 +1070,7 @@ func TestMainViewsScreenshots(t *testing.T) {
 		{name: "home-light.png", onboarding: true, page: PageHome, dark: false, readyText: "Current Configuration"},
 		{name: "home-dark.png", onboarding: true, page: PageHome, dark: true, readyText: "Current Configuration"},
 		{name: "history-light.png", onboarding: true, page: PageHistory, dark: false, readyText: "Hey team, let's ship the release today."},
-		{name: "scenes-light.png", onboarding: true, page: PageScenes, dark: false, readyText: "Built-in Scenes"},
-		{name: "settings-light.png", onboarding: true, page: PageSettings, dark: false, readyText: "Launch at Startup"},
+		{name: "settings-light.png", onboarding: true, page: PageSettings, dark: false, readyText: "On-device offline only"},
 		{name: "onboarding-light.png", onboarding: false, page: PageHome, dark: false, readyText: "Welcome to Mypeless"},
 	}
 
@@ -1414,7 +1342,7 @@ func TestPhoneMicLANPanelAndTopRightToast(t *testing.T) {
 	assertNoReactiveBugs(t, tt)
 }
 
-func TestSettingsMultilingualCandidatesAndAutoPolish(t *testing.T) {
+func TestSettingsMultilingualCandidatesAndMinimalTabs(t *testing.T) {
 	ctrl := newFakeController(true)
 	ctrl.snap.Settings.Language = domain.LanguageChinese
 	ctrl.snap.Settings.STT.Provider = domain.STTAppleSpeech
@@ -1422,15 +1350,15 @@ func TestSettingsMultilingualCandidatesAndAutoPolish(t *testing.T) {
 	ctrl.snap.Settings.STT.Languages = []string{"zh-CN", "en-US"}
 
 	tr := &i18n.Translator{}
-	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 760)
+	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 820)
 
-	// Navigate to Speech Recognition tab in Chinese.
-	if err := tt.Click("语音识别"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "quick-switch languages visible", func() bool {
-		return tt.HasText("快捷切换语种列表") && tt.HasText("切换语种")
+	// Opening Settings lands directly on Tab 0: Speech Recognition.
+	waitFor(t, tt, "quick-switch languages visible on default tab", func() bool {
+		return tt.HasText("快捷切换语种列表") && tt.HasText("切换语种") && tt.HasText("仅本机离线识别")
 	})
+	if tt.HasText("单次最长录音") || tt.HasText("扫描 iPhone 连续互通设备") || tt.HasText("场景") {
+		t.Fatalf("unexpected removed settings or sidebar controls on Speech tab: %q", tt.Texts())
+	}
 
 	// Toggle ja-JP candidate chip and cycle language.
 	if err := tt.Click("Toggle language ja-JP"); err != nil {
@@ -1454,49 +1382,108 @@ func TestSettingsMultilingualCandidatesAndAutoPolish(t *testing.T) {
 		return slices.Contains(langs, "zh-CN") && slices.Contains(langs, "en-US") && slices.Contains(langs, "ja-JP")
 	})
 
-	// Verify AI Polish tab shows Space-to-skip callout and hides LLM config when toggled off.
+	// Verify Tab 1 (AI 润色) is ultra-clean and omits all removed advanced/output/scene controls.
 	if err := tt.Click("AI 润色"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "AI polish Space skip tip visible", func() bool {
-		return tt.HasText("Space") && tt.HasText("跳过润色直接上屏") && tt.HasText("默认润色风格 / 场景")
+	waitFor(t, tt, "AI polish minimal controls visible", func() bool {
+		return tt.HasText("自动快速通道") && tt.HasText("Space") && tt.HasText("跳过润色直接上屏") && tt.HasText("额外润色偏好")
 	})
 
-	// Advanced Output & Context Options should be collapsed by default.
-	if tt.HasText("粘贴后还原原剪贴板") {
-		t.Fatalf("expected advanced output options to be collapsed by default")
+	for _, forbidden := range []string{
+		"高级输出与上下文选项",
+		"默认润色风格 / 场景",
+		"自动插入文本",
+		"文字写入方式",
+		"粘贴后还原原剪贴板",
+		"根据当前应用调整写作风格",
+		"润色时附带当前选中文本",
+		"始终翻译输出",
+		"翻译目标语言",
+		"接口地址（Base URL）",
+	} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("expected %q to be absent on minimal AI Polish tab", forbidden)
+		}
 	}
 
-	// Expand Advanced Output & Context Options and verify plain-language controls appear.
-	if err := tt.Click("Toggle Advanced Output Options"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "advanced output options expanded", func() bool {
-		return tt.HasText("自动插入文本") &&
-			tt.HasText("文字写入方式") &&
-			tt.HasText("粘贴后还原原剪贴板") &&
-			tt.HasText("根据当前应用调整写作风格") &&
-			tt.HasText("润色时附带当前选中文本") &&
-			tt.HasText("始终翻译输出")
-	})
-
-	// Toggle AI Polish OFF -> LLM fields collapse and pure-dictation message shows.
+	// Toggle AI Polish OFF -> all LLM fields collapse to a single pure-dictation line.
 	if err := tt.Click("开启 AI 润色"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "AI polish off hides LLM config", func() bool {
-		return tt.HasText("当前为纯听写模式") && !tt.HasText("获取可用模型")
+		return tt.HasText("当前为纯听写模式，说完直接上屏。") && !tt.HasText("获取可用模型") && !tt.HasText("额外润色偏好")
 	})
 
-	// Verify Hotkeys tab shows hold vs tap mode hint and global Esc / Space controls.
-	if err := tt.Click("快捷键"); err != nil {
+	// Verify Tab 2 (基础与权限) contains primary hotkey, appearance/startup, and macOS permissions,
+	// with zero secondary translate shortcut or low-frequency clutter.
+	if err := tt.Click("基础与权限"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "hotkeys tab shows global controls and hold hint", func() bool {
-		return tt.HasText("按住说话") && tt.HasText("Esc") && tt.HasText("Space") && tt.HasText("听写并翻译")
+	waitFor(t, tt, "basics and permissions tab shows core cards", func() bool {
+		return tt.HasText("开始听写") &&
+			tt.HasText("Esc") &&
+			tt.HasText("Space") &&
+			tt.HasText("外观与启动") &&
+			tt.HasText("开机自启") &&
+			tt.HasText("系统权限")
 	})
+	for _, forbidden := range []string{
+		"听写并翻译",
+		"启动时最小化到菜单栏",
+		"平时隐藏悬浮胶囊",
+		"听写历史记录",
+	} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("expected %q to be absent on Basics & Permissions tab", forbidden)
+		}
+	}
 
 	assertNoReactiveBugs(t, tt)
+}
+
+func TestSettingsCloudSTTAndLLMOllamaURLVisibility(t *testing.T) {
+	// Cloud STT (OpenAI) shows single optional Endpoint URL without extra toggle switch.
+	{
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.STT.Provider = domain.STTOpenAI
+		ctrl.snap.Settings.STT.Model = "whisper-1"
+		ctrl.snap.Settings.STT.Language = ""
+
+		tr := &i18n.Translator{}
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 820)
+		waitFor(t, tt, "openai cloud stt shows optional endpoint row", func() bool {
+			return tt.HasText("自动多语言 / 中英混说（推荐）") &&
+				tt.HasText("接口地址（可选）") &&
+				tt.HasText("测试连接")
+		})
+		if tt.HasText("使用自建 / 代理接口地址（高级）") {
+			t.Fatalf("expected redundant custom-endpoint switch to be removed")
+		}
+		assertNoReactiveBugs(t, tt)
+	}
+
+	// LLM Ollama preset reveals Base URL & local hint.
+	{
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.AutoPolish = true
+		ctrl.snap.Settings.LLM = domain.LLMConfig{
+			Provider: "ollama",
+			BaseURL:  "http://127.0.0.1:11434/v1",
+			Model:    "llama3.2",
+		}
+		tr := &i18n.Translator{}
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 820)
+		if err := tt.Click("AI 润色"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "ollama shows base url and local key hint", func() bool {
+			return tt.HasText("接口地址（Base URL）") && tt.HasText("本地 Ollama 通常无需填写 API 密钥")
+		})
+		assertNoReactiveBugs(t, tt)
+	}
 }
 
 func TestSettingsPolishFastPathToggle(t *testing.T) {
@@ -1585,7 +1572,7 @@ func TestVisualReviewScreenshots(t *testing.T) {
 
 	tr := &i18n.Translator{}
 
-	// 1. Home with Connected LAN Phone Mic (Light, Chinese)
+	// 1. Minimal Home with 3-item Sidebar & 4-cell Current Configuration Card (Light, Chinese)
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
@@ -1597,7 +1584,7 @@ func TestVisualReviewScreenshots(t *testing.T) {
 			Mode:        domain.HotkeyPTT,
 			Levels:      []float32{0.2, 0.45, 0.85, 0.65, 0.92, 0.55, 0.35, 0.78},
 			Duration:    12 * time.Second,
-			PartialText: "大家好，正在测试新版 Mypeless 的局域网手机麦和实时流式字幕功能。",
+			PartialText: "大家好，正在测试极简版 Mypeless 的三栏导航与语音输入体验。",
 			Language:    "zh-CN",
 			AudioSource: "lan",
 			STTRoute:    "local",
@@ -1615,16 +1602,68 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		})
 		opts := newTestOptions(ctrl, PageHome, nil)
 		opts.PhoneMic = phone
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 760)
-		waitFor(t, tt, "home connected lan phone mic", func() bool {
-			return tt.HasText("局域网直连 · 音频不出内网") && tt.HasText("对端 IP 192.168.1.42")
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 820)
+		waitFor(t, tt, "home minimal light", func() bool {
+			return tt.HasText("当前配置") && tt.HasText("局域网直连 · 音频不出内网") && !tt.HasText("场景")
 		})
 		tt.Advance(150 * time.Millisecond)
-		savePNG("main-home-phonemic-connected-light.png", tt)
+		savePNG("main-home-minimal-light.png", tt)
 		assertNoReactiveBugs(t, tt)
 	}
 
-	// 2. Home with LAN Phone Mic QR Invite (Dark, Chinese)
+	// 2. Minimal Settings Tab 1: Speech Recognition (Default Tab, Light, Chinese)
+	{
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.Theme = domain.ThemeLight
+		ctrl.snap.Settings.STT.Provider = domain.STTAppleSpeech
+		ctrl.snap.Settings.STT.Language = "zh-CN"
+		ctrl.snap.Settings.STT.Languages = []string{"zh-CN", "en-US", "ja-JP"}
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 760)
+		waitFor(t, tt, "settings stt minimal", func() bool {
+			return tt.HasText("快捷切换语种列表") && tt.HasText("仅本机离线识别") && tt.HasText("试音")
+		})
+		tt.Advance(120 * time.Millisecond)
+		savePNG("main-settings-stt-minimal-light.png", tt)
+		assertNoReactiveBugs(t, tt)
+	}
+
+	// 3. Minimal Settings Tab 2: AI Polish (Light, Chinese)
+	{
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.Theme = domain.ThemeLight
+		ctrl.snap.Settings.AutoPolish = true
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 760)
+		if err := tt.Click("AI 润色"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "settings ai minimal", func() bool {
+			return tt.HasText("自动快速通道") && tt.HasText("跳过润色直接上屏") && tt.HasText("额外润色偏好")
+		})
+		tt.Advance(120 * time.Millisecond)
+		savePNG("main-settings-ai-minimal-light.png", tt)
+		assertNoReactiveBugs(t, tt)
+	}
+
+	// 4. Minimal Settings Tab 3: Basics & Permissions (Light, Chinese)
+	{
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.Theme = domain.ThemeLight
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1040)
+		if err := tt.Click("基础与权限"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "settings basic minimal", func() bool {
+			return tt.HasText("开始听写") && tt.HasText("外观与启动") && tt.HasText("系统权限")
+		})
+		tt.Advance(120 * time.Millisecond)
+		savePNG("main-settings-basic-minimal-light.png", tt)
+		assertNoReactiveBugs(t, tt)
+	}
+
+	// 5. Home with LAN Phone Mic QR Invite (Dark, Chinese)
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
@@ -1647,57 +1686,6 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		assertNoReactiveBugs(t, tt)
 	}
 
-	// 3. Settings General (Light, Chinese)
-	{
-		ctrl := newFakeController(true)
-		ctrl.snap.Settings.Language = domain.LanguageChinese
-		ctrl.snap.Settings.Theme = domain.ThemeLight
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 780)
-		waitFor(t, tt, "settings general", func() bool {
-			return tt.HasText("平时隐藏悬浮胶囊") && tt.HasText("听写历史记录")
-		})
-		tt.Advance(120 * time.Millisecond)
-		savePNG("main-settings-general-light.png", tt)
-		assertNoReactiveBugs(t, tt)
-	}
-
-	// 4. Settings Hotkeys (Light, Chinese)
-	{
-		ctrl := newFakeController(true)
-		ctrl.snap.Settings.Language = domain.LanguageChinese
-		ctrl.snap.Settings.Theme = domain.ThemeLight
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 820)
-		if err := tt.Click("快捷键"); err != nil {
-			t.Fatal(err)
-		}
-		waitFor(t, tt, "settings hotkeys", func() bool {
-			return tt.HasText("全局控制键（内置，无需设置）") && tt.HasText("听写并翻译")
-		})
-		tt.Advance(120 * time.Millisecond)
-		savePNG("main-settings-hotkeys-light.png", tt)
-		assertNoReactiveBugs(t, tt)
-	}
-
-	// 5. Settings Speech Recognition & Multilingual (Light, Chinese)
-	{
-		ctrl := newFakeController(true)
-		ctrl.snap.Settings.Language = domain.LanguageChinese
-		ctrl.snap.Settings.Theme = domain.ThemeLight
-		ctrl.snap.Settings.STT.Provider = domain.STTAppleSpeech
-		ctrl.snap.Settings.STT.Language = "zh-CN"
-		ctrl.snap.Settings.STT.Languages = []string{"zh-CN", "en-US", "ja-JP"}
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 820)
-		if err := tt.Click("语音识别"); err != nil {
-			t.Fatal(err)
-		}
-		waitFor(t, tt, "settings stt multilingual", func() bool {
-			return tt.HasText("快捷切换语种列表") && tt.HasText("仅本机离线识别")
-		})
-		tt.Advance(120 * time.Millisecond)
-		savePNG("main-settings-stt-multilingual-light.png", tt)
-		assertNoReactiveBugs(t, tt)
-	}
-
 	// 6. Settings Cloud STT Auto-Multilingual (Dark, Chinese)
 	{
 		ctrl := newFakeController(true)
@@ -1706,13 +1694,9 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		ctrl.snap.Settings.STT.Provider = domain.STTOpenAI
 		ctrl.snap.Settings.STT.Model = "whisper-1"
 		ctrl.snap.Settings.STT.Language = ""
-		ctrl.snap.Settings.STT.Languages = []string{"zh-CN", "en-US"}
-		tt := mygoui.NewTesterWith(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 820, mygoui.TesterOptions{Dark: true})
-		if err := tt.Click("语音识别"); err != nil {
-			t.Fatal(err)
-		}
+		tt := mygoui.NewTesterWith(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 760, mygoui.TesterOptions{Dark: true})
 		waitFor(t, tt, "settings cloud stt auto multilingual", func() bool {
-			return tt.HasText("自动多语言 / 中英混说（推荐）") && tt.HasText("使用自建 / 代理接口地址（高级）")
+			return tt.HasText("自动多语言 / 中英混说（推荐）") && tt.HasText("接口地址（可选）")
 		})
 		tt.Advance(120 * time.Millisecond)
 		savePNG("main-settings-stt-cloud-dark.png", tt)
@@ -1725,63 +1709,15 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		ctrl.snap.Settings.Language = domain.LanguageChinese
 		ctrl.snap.Settings.Theme = domain.ThemeLight
 		ctrl.snap.Settings.AutoPolish = false
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 760)
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 680)
 		if err := tt.Click("AI 润色"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "settings ai polish off", func() bool {
-			return tt.HasText("当前为纯听写模式") && tt.HasText("高级输出与上下文选项")
+			return tt.HasText("当前为纯听写模式，说完直接上屏。")
 		})
 		tt.Advance(120 * time.Millisecond)
 		savePNG("main-settings-aipolish-off-light.png", tt)
-		assertNoReactiveBugs(t, tt)
-	}
-
-	// 8. Settings AI Polish ON + Top-Right Floating Toast (Light, Chinese)
-	{
-		ctrl := newFakeController(true)
-		ctrl.snap.Settings.Language = domain.LanguageChinese
-		ctrl.snap.Settings.Theme = domain.ThemeLight
-		ctrl.snap.Settings.AutoPolish = true
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 780)
-		if err := tt.Click("AI 润色"); err != nil {
-			t.Fatal(err)
-		}
-		waitFor(t, tt, "settings ai polish tab", func() bool {
-			return tt.HasText("跳过润色直接上屏")
-		})
-		if err := tt.Click("Save Settings"); err != nil {
-			t.Fatal(err)
-		}
-		waitFor(t, tt, "top right toast visible", func() bool {
-			return tt.HasText("完成")
-		})
-		tt.Advance(120 * time.Millisecond)
-		savePNG("main-settings-aipolish-toast-light.png", tt)
-		assertNoReactiveBugs(t, tt)
-	}
-
-	// 9. Settings AI Polish ON + Expanded Advanced Output & Context Options (Light, Chinese)
-	{
-		ctrl := newFakeController(true)
-		ctrl.snap.Settings.Language = domain.LanguageChinese
-		ctrl.snap.Settings.Theme = domain.ThemeLight
-		ctrl.snap.Settings.AutoPolish = true
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1280)
-		if err := tt.Click("AI 润色"); err != nil {
-			t.Fatal(err)
-		}
-		waitFor(t, tt, "settings ai polish ready for advanced expand", func() bool {
-			return tt.HasText("高级输出与上下文选项")
-		})
-		if err := tt.Click("Toggle Advanced Output Options"); err != nil {
-			t.Fatal(err)
-		}
-		waitFor(t, tt, "settings ai polish advanced expanded", func() bool {
-			return tt.HasText("自动插入文本") && tt.HasText("始终翻译输出")
-		})
-		tt.Advance(120 * time.Millisecond)
-		savePNG("main-settings-aipolish-advanced-light.png", tt)
 		assertNoReactiveBugs(t, tt)
 	}
 }

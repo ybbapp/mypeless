@@ -310,13 +310,17 @@ type llmPreset struct {
 
 func llmProviderPresets(uiLang domain.Language) []llmPreset {
 	return []llmPreset{
-		{ID: "custom", Label: trBi(uiLang, "Custom OpenAI-Compatible", "自定义 OpenAI 兼容接口"), BaseURL: "", Model: ""},
 		{ID: "openai", Label: "OpenAI", BaseURL: "https://api.openai.com/v1", Model: "gpt-4o-mini"},
 		{ID: "deepseek", Label: "DeepSeek", BaseURL: "https://api.deepseek.com/v1", Model: "deepseek-chat"},
 		{ID: "groq", Label: "Groq", BaseURL: "https://api.groq.com/openai/v1", Model: "llama-3.3-70b-versatile"},
 		{ID: "openrouter", Label: "OpenRouter", BaseURL: "https://openrouter.ai/api/v1", Model: "openai/gpt-4o-mini"},
 		{ID: "ollama", Label: trBi(uiLang, "Ollama (Local)", "Ollama（本地免密钥）"), BaseURL: "http://127.0.0.1:11434/v1", Model: "llama3.2"},
+		{ID: "custom", Label: trBi(uiLang, "Custom OpenAI-Compatible", "自定义 OpenAI 兼容接口"), BaseURL: "", Model: ""},
 	}
+}
+
+func llmPresetNeedsBaseURL(presetID string) bool {
+	return presetID == "custom" || presetID == "ollama"
 }
 
 func detectLLMPresetID(baseURL string, uiLang domain.Language) string {
@@ -338,7 +342,12 @@ func detectLLMPresetLabel(baseURL string, uiLang domain.Language) string {
 			return p.Label
 		}
 	}
-	return presets[0].Label
+	for _, p := range presets {
+		if p.ID == "custom" {
+			return p.Label
+		}
+	}
+	return presets[len(presets)-1].Label
 }
 
 func isDefaultLLMModel(model string, uiLang domain.Language) bool {

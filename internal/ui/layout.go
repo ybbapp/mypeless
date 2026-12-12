@@ -169,7 +169,6 @@ func renderWorkspace(s *appState) {
 				mygoui.Sidebar(sbSelected, func() {
 					mygoui.SidebarItem(string(PageHome), icons.home, t(s.tr, lang, "nav.home"))
 					mygoui.SidebarItem(string(PageHistory), icons.history, t(s.tr, lang, "nav.history"))
-					mygoui.SidebarItem(string(PageScenes), icons.scenes, t(s.tr, lang, "nav.scenes"))
 					mygoui.SidebarItem(string(PageSettings), icons.settings, t(s.tr, lang, "nav.settings"))
 				}).Label(t(s.tr, lang, "nav.mainNavigation")).Style(
 					style.Grow(1),
@@ -285,8 +284,6 @@ func renderWorkspace(s *appState) {
 						switch p {
 						case PageHistory:
 							renderHistoryPage(s, lang)
-						case PageScenes:
-							renderScenesPage(s, lang)
 						case PageSettings:
 							renderSettingsPage(s, lang)
 						default:
@@ -303,8 +300,6 @@ func pageTitleFor(tr *i18n.Translator, lang domain.Language, p Page) string {
 	switch p {
 	case PageHistory:
 		return t(tr, lang, "history.title")
-	case PageScenes:
-		return t(tr, lang, "scenes.title")
 	case PageSettings:
 		return t(tr, lang, "settings.title")
 	default:
