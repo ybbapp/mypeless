@@ -62,12 +62,13 @@ type Controller struct {
 	stopped    bool
 	settingsMu sync.Mutex
 
-	rec         *recordingSession
-	recStarting bool
-	procActive  bool
-	procGen     uint64
-	procCancel  context.CancelFunc
-	polish      *polishAttempt
+	rec                *recordingSession
+	recStarting        bool
+	procActive         bool
+	procGen            uint64
+	procCancel         context.CancelFunc
+	polish             *polishAttempt
+	resultActionActive bool
 
 	subMu     sync.Mutex
 	nextSubID uint64
@@ -387,9 +388,67 @@ func (c *Controller) SkipPolish(ctx context.Context) error {
 	return nil
 }
 
-func (c *Controller) CopyCapsuleResult(context.Context) error { return domain.ErrNotFound }
+func (c *Controller) CopyCapsuleResult(ctx context.Context) error {
+	return c.useCapsuleResult("capsule.copied", func(req domain.InjectionRequest) error {
+		return c.deps.Native.ClipboardWrite(ctx, req.Text)
+	})
+}
 
-func (c *Controller) InsertCapsuleResultHere(context.Context) error { return domain.ErrNotFound }
+func (c *Controller) InsertCapsuleResultHere(ctx context.Context) error {
+	return c.useCapsuleResult("capsule.success", func(req domain.InjectionRequest) error {
+		_, err := c.injectCapsuleText(ctx, req)
+		return err
+	})
+}
+
+func (c *Controller) useCapsuleResult(successKey string, action func(domain.InjectionRequest) error) error {
+	c.mu.Lock()
+	if c.snapshot.Capsule.ResultText == "" {
+		c.mu.Unlock()
+		return domain.ErrNotFound
+	}
+	if c.stopped {
+		c.mu.Unlock()
+		return context.Canceled
+	}
+	if c.resultActionActive {
+		c.mu.Unlock()
+		return domain.ErrBusy
+	}
+	if c.deps.Native == nil {
+		c.mu.Unlock()
+		return domain.ErrInvalidConfig
+	}
+	req := domain.InjectionRequest{
+		Text:             c.snapshot.Capsule.ResultText,
+		Mode:             domain.InjectAtCursor,
+		Method:           c.snapshot.Settings.OutputMethod,
+		ProtectClipboard: c.snapshot.Settings.ProtectClipboard,
+	}
+	gen := c.resetGen
+	c.resultActionActive = true
+	c.workersWg.Add(1)
+	defer c.workersWg.Done()
+	c.mu.Unlock()
+
+	err := action(req)
+	c.mu.Lock()
+	c.resultActionActive = false
+	if err != nil || c.resetGen != gen || c.stopped {
+		c.mu.Unlock()
+		return err
+	}
+	c.resetGen++
+	gen = c.resetGen
+	c.snapshot.Capsule.ResultText = ""
+	c.snapshot.Capsule.NeedsManualCopy = false
+	c.snapshot.Capsule.Phase = domain.CapsuleSuccess
+	c.snapshot.Capsule.Message = domain.Message{Key: successKey}
+	c.publishLocked()
+	c.mu.Unlock()
+	c.scheduleIdleReset(gen, domain.CapsuleSuccess, c.successResetDelay)
+	return nil
+}
 
 func (c *Controller) CycleSTTLanguage(ctx context.Context) error {
 	c.settingsMu.Lock()

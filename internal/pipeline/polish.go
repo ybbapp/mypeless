@@ -21,6 +21,8 @@ const polishCJK = `\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}`
 const polishWordPart = `(?:[^\P{L}` + polishCJK + `]|[\p{N}\p{M}_])+`
 
 var polishWords = regexp.MustCompile(`[` + polishCJK + `]|` + polishWordPart + `(?:['’]` + polishWordPart + `)*`)
+var pausedChineseFiller = regexp.MustCompile(`(?:那个|不是|啊)[\s\p{Z}\p{P}]+[\p{L}\p{N}]`)
+var initialChineseFiller = regexp.MustCompile(`^(?:啊|不是|那个(?:$|[我你您他她咱]))`)
 
 func shouldFastPathPolish(rawText string, mode domain.HotkeyMode, scene domain.Scene, instructions string, settings domain.Settings, target domain.ActiveAppContext) bool {
 	if settings.DisablePolishFastPath || mode == domain.HotkeyTranslate || scene.Kind != domain.ScenePolish ||
@@ -28,18 +30,38 @@ func shouldFastPathPolish(rawText string, mode domain.HotkeyMode, scene domain.S
 		strings.ContainsAny(rawText, "\r\n\v\f\u0085\u2028\u2029") {
 		return false
 	}
-	text := strings.TrimFunc(rawText, func(char rune) bool { return unicode.IsSpace(char) || unicode.IsPunct(char) })
-	chars := []rune(text)
-	if len(chars) == 0 || len(chars) > 48 {
+	text := strings.TrimSpace(rawText)
+	if utf8.RuneCountInString(text) > 64 {
 		return false
 	}
-	for _, marker := range []string{"嗯", "呃", "啊", "那个", "就是说", "怎么说呢", "然后呢", "不对", "不是", "重来", "等等", "我的意思是"} {
+	if last, size := utf8.DecodeLastRuneInString(text); strings.ContainsRune("。！？.!?", last) {
+		text = text[:len(text)-size]
+	}
+	chars := []rune(text)
+	if len(chars) == 0 {
+		return false
+	}
+	for _, marker := range []string{"嗯", "呃", "就是说", "怎么说呢", "然后呢", "不对", "重来", "我的意思是", "等等", "啊啊"} {
 		if strings.Contains(text, marker) {
 			return false
 		}
 	}
+	if initialChineseFiller.MatchString(strings.TrimLeftFunc(text, unicode.IsPunct)) || pausedChineseFiller.MatchString(text) {
+		return false
+	}
 	cjkCount := 0
+	commaCount := 0
 	for index, char := range chars {
+		switch char {
+		case '。', '！', '？', '!', '?', '；', ';', '…':
+			return false
+		case '.':
+			if index == 0 || index+1 == len(chars) || !unicode.IsDigit(chars[index-1]) || !unicode.IsDigit(chars[index+1]) {
+				return false
+			}
+		case ',', '，':
+			commaCount++
+		}
 		if !isPolishCJK(char) {
 			continue
 		}
@@ -72,10 +94,10 @@ func shouldFastPathPolish(rawText string, mode domain.HotkeyMode, scene domain.S
 	if !strings.ContainsFunc(text, func(char rune) bool { return unicode.IsLetter(char) || unicode.IsNumber(char) }) {
 		return false
 	}
-	if wordCount <= 3 && len(chars) <= 24 && cjkCount <= 6 {
+	if wordCount <= 3 && len(chars) <= 24 && cjkCount <= 8 && commaCount <= 2 {
 		return true
 	}
-	return cjkCount <= 18 && wordCount <= 12 && !strings.ContainsAny(text, "。！？!?；;") && !strings.Contains(text, ". ")
+	return cjkCount <= 28 && wordCount <= 16 && commaCount <= 1
 }
 
 func isPolishCJK(char rune) bool {

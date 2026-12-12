@@ -133,6 +133,150 @@ func assertDictationHistory(t *testing.T, ctrl *Controller, raw, output, provide
 	}
 }
 
+func TestRecoverFailedDictationOutput(t *testing.T) {
+	const rawText, polishedText = "嗯，保留这段话", "保留这段话。"
+	const resetDelay = 30 * time.Millisecond
+	for _, action := range []string{"copy", "retry", "close", "record again"} {
+		t.Run(action, func(t *testing.T) {
+			ctx := context.Background()
+			outputErr, outputKey := domain.ErrTargetChanged, "errors.target_changed"
+			if action == "retry" {
+				outputErr, outputKey = errors.New("keyboard unavailable"), "capsule.errors.output_failed"
+			}
+			native := &fakeNative{
+				activeApp: domain.ActiveAppContext{BundleID: "test.editor", TargetToken: "original window"},
+				injectErr: outputErr,
+			}
+			engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+				return domain.Transcription{Text: rawText}, nil
+			}}
+			client := &fakePolishClient{polish: func(context.Context, domain.PolishRequest) (string, error) {
+				return polishedText, nil
+			}}
+			ctrl, sub := dictationFixture(t, Deps{
+				Audio: &fakeAudio{}, Native: native, LLM: client,
+				ErrorResetDelay: resetDelay, SuccessResetDelay: 150 * time.Millisecond,
+			}, engine, func(settings *domain.Settings) {
+				settings.AutoPolish = true
+				settings.LLM = domain.LLMConfig{Provider: "test", BaseURL: "http://localhost/v1", Model: "test-model"}
+				settings.OutputMethod = domain.OutputClipboardPaste
+				settings.ProtectClipboard = true
+			})
+			before := ctrl.Snapshot().LibraryRevision
+			if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+				t.Fatal(err)
+			}
+			if err := ctrl.StopRecording(ctx); err != nil {
+				t.Fatal(err)
+			}
+			snapshot := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool { return s.Capsule.Phase == domain.CapsuleError })
+			capsule := snapshot.Capsule
+			if capsule.Message.Key != outputKey || capsule.ResultText != polishedText || !capsule.NeedsManualCopy || capsule.CanSkipPolish {
+				t.Fatalf("recoverable capsule = %+v", capsule)
+			}
+			if snapshot.LibraryRevision != before+1 {
+				t.Fatalf("library revision = %d, want %d", snapshot.LibraryRevision, before+1)
+			}
+			page, err := ctrl.SearchHistory(ctx, domain.HistoryQuery{})
+			if err != nil || len(page.Entries) != 1 {
+				t.Fatalf("history = %+v, err = %v", page, err)
+			}
+			entry := page.Entries[0]
+			if entry.RawText != rawText || entry.ProcessedText != polishedText || entry.OutputStatus != domain.OutputFailed || entry.OutputMessage.Key != outputKey {
+				t.Fatalf("failed output history = %+v", entry)
+			}
+			if action == "copy" {
+				select {
+				case update := <-sub:
+					t.Fatalf("recoverable result dismissed without user action: %+v", update.Capsule)
+				case <-time.After(4 * resetDelay):
+				}
+			}
+
+			wantPhase, wantKey := domain.CapsuleSuccess, "capsule.success"
+			switch action {
+			case "copy":
+				wantKey = "capsule.copied"
+				if err := ctrl.CopyCapsuleResult(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if text, err := native.ClipboardRead(ctx); err != nil || text != polishedText {
+					t.Fatalf("clipboard = %q, err = %v", text, err)
+				}
+			case "retry":
+				if err := ctrl.InsertCapsuleResultHere(ctx); !errors.Is(err, outputErr) {
+					t.Fatalf("retry error = %v", err)
+				}
+				if got := ctrl.Snapshot().Capsule; got.ResultText != polishedText || !got.NeedsManualCopy {
+					t.Fatalf("retry discarded result: %+v", got)
+				}
+				native.injectErr = nil
+				if err := ctrl.InsertCapsuleResultHere(ctx); err != nil {
+					t.Fatal(err)
+				}
+				want := domain.InjectionRequest{Text: polishedText, Mode: domain.InjectAtCursor, Method: domain.OutputClipboardPaste, ProtectClipboard: true}
+				if len(native.injections) != 3 || !reflect.DeepEqual(native.injections[1:], []domain.InjectionRequest{want, want}) {
+					t.Fatalf("manual injection requests = %+v, want empty target with %+v", native.injections, want)
+				}
+			case "close":
+				wantPhase, wantKey = domain.CapsuleIdle, "capsule.idle"
+				if err := ctrl.CancelRecording(ctx); err != nil {
+					t.Fatal(err)
+				}
+			case "record again":
+				wantPhase, wantKey = domain.CapsuleListening, "capsule.listening"
+				if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := awaitPhase(t, sub, wantPhase); got.Message.Key != wantKey || got.ResultText != "" || got.NeedsManualCopy {
+				t.Fatalf("capsule after %s = %+v", action, got)
+			}
+			if wantPhase == domain.CapsuleSuccess {
+				awaitPhase(t, sub, domain.CapsuleIdle)
+			}
+			if err := ctrl.CopyCapsuleResult(ctx); !errors.Is(err, domain.ErrNotFound) {
+				t.Fatalf("copy without result = %v", err)
+			}
+			if err := ctrl.InsertCapsuleResultHere(ctx); !errors.Is(err, domain.ErrNotFound) {
+				t.Fatalf("insert without result = %v", err)
+			}
+		})
+	}
+}
+
+func TestCancelDuringInjectionKeepsHistoryWithoutReopeningCapsule(t *testing.T) {
+	ctx := context.Background()
+	native := &gatedInjector{
+		fakeNative: &fakeNative{},
+		requests:   make(chan domain.InjectionRequest, 1),
+		release:    make(chan struct{}),
+	}
+	engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+		return domain.Transcription{Text: "keep this text"}, nil
+	}}
+	ctrl, sub := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: native}, engine, func(*domain.Settings) {})
+	before := ctrl.Snapshot().LibraryRevision
+	if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.StopRecording(ctx); err != nil {
+		t.Fatal(err)
+	}
+	awaitValue(t, native.requests)
+	if err := ctrl.CancelRecording(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool { return s.LibraryRevision > before })
+	if snapshot.Capsule.NeedsManualCopy || snapshot.Capsule.ResultText != "" || snapshot.Capsule.Phase == domain.CapsuleError {
+		t.Fatalf("cancellation reopened the result: %+v", snapshot.Capsule)
+	}
+	page, err := ctrl.SearchHistory(ctx, domain.HistoryQuery{})
+	if err != nil || len(page.Entries) != 1 || page.Entries[0].ProcessedText != "keep this text" || page.Entries[0].OutputStatus != domain.OutputFailed {
+		t.Fatalf("history after canceled injection = %+v, err = %v", page, err)
+	}
+}
+
 func TestStreamingDictationPublishesPartialsAndUsesFinal(t *testing.T) {
 	ctx := context.Background()
 	audio := &fakeAudio{
