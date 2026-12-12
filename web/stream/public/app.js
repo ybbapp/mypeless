@@ -33,10 +33,35 @@ import {
   writeAutoBlackoutPref,
   writeKeepAwakePref,
 } from './ui-state.js';
+import {
+  clampSensitivity,
+  createInputFrameCoalescer,
+  createTrackpadController,
+} from './trackpad.js';
+import {
+  buildActivateAppMessage,
+  buildDictationMessage,
+  buildKeyMessage,
+  buildMediaMessage,
+  buildMouseButtonMessage,
+  buildMouseClickMessage,
+  createModifierController,
+  createVirtualKeyboardController,
+  deriveDictationControls,
+  deriveRemoteBanner,
+  parseAppsMessage,
+  parseRemoteErrorMessage,
+  parseRemoteStateMessage,
+  readNaturalScrollPref,
+  readTrackpadSensitivityPref,
+  writeNaturalScrollPref,
+  writeTrackpadSensitivityPref,
+} from './remote.js';
 
 const el = id => document.getElementById(id);
 const media = navigator.mediaDevices;
 const meterBars = Array.from(el('meter').children);
+const miniMeterBars = Array.from(el('topbar-meter').children);
 const oledOverlay = el('oled-overlay');
 const oledHint = el('oled-hint');
 const oledStatus = el('oled-status');
@@ -49,10 +74,44 @@ const captionSlot = el('caption-slot');
 const captionCard = el('caption-card');
 const captionBadgeLabel = el('caption-badge-label');
 const captionModel = el('caption-model');
+const captionSkipPolishBtn = el('caption-skip-polish');
 const captionStage = el('caption-stage');
 const captionViewport = el('caption-viewport');
 const captionMeasure = el('caption-measure');
 const captionText = el('caption-text');
+const preConnectEl = el('pre-connect');
+const remoteWorkspaceEl = el('remote-workspace');
+const remoteTopbarEl = el('remote-topbar');
+const topbarHostEl = el('topbar-host');
+const topbarMuteBtn = el('topbar-mute');
+const topbarMuteLabel = el('topbar-mute-label');
+const remoteResumeBanner = el('remote-resume-banner');
+const remoteResumeLabel = el('remote-resume-label');
+const trackpadEl = el('trackpad');
+const trackpadDragBadge = el('trackpad-drag-badge');
+const trackpadScrollBadge = el('trackpad-scroll-badge');
+const trackpadHud = el('trackpad-hud');
+const trackpadBanner = el('trackpad-banner');
+const trackpadBannerText = el('trackpad-banner-text');
+const appsListEl = el('apps-list');
+const appsEmptyEl = el('apps-empty');
+const dictationBtn = el('dictation-btn');
+const dictationLabel = el('dictation-label');
+const dictationCancelBtn = el('dictation-cancel-btn');
+const kbdToggleBtn = el('kbd-toggle');
+const kbdCloseBtn = el('kbd-close');
+const kbdDock = el('kbd-dock');
+const kbdInput = el('kbd-input');
+const kbdModButtons = Array.from(document.querySelectorAll('.kbd-mod-btn'));
+const settingsDrawer = el('settings-drawer');
+const settingsBackdrop = el('settings-backdrop');
+const settingsOpenBtn = el('settings-open');
+const preSettingsOpenBtn = el('pre-settings-open');
+const settingsCloseBtn = el('settings-close');
+const drawerDisconnectBtn = el('drawer-disconnect');
+const naturalScrollToggle = el('natural-scroll');
+const sensitivitySlider = el('trackpad-sensitivity');
+const sensitivityValEl = el('trackpad-sensitivity-val');
 const reducedMotionQuery = typeof window.matchMedia === 'function'
   ? window.matchMedia('(prefers-reduced-motion: reduce)')
   : null;
@@ -89,6 +148,8 @@ let lastLitBars = -1;
 let lastFrameAt = 0;
 let meterDecayTimer = null;
 let autoBlackoutEnabled = readAutoBlackoutPref(safeLocalStorage());
+let naturalScrollEnabled = readNaturalScrollPref(safeLocalStorage());
+let trackpadSensitivity = readTrackpadSensitivityPref(safeLocalStorage());
 let oledActive = false;
 let oledIdleTimer = null;
 let oledShiftTimer = null;
@@ -96,6 +157,10 @@ let oledShiftSeed = 0;
 let oledShiftStep = 0;
 let suppressClicksUntil = 0;
 let prefersReducedMotion = Boolean(reducedMotionQuery?.matches);
+let remoteState = { enabled: true, accessibility: true };
+let remoteErrorCode = null;
+let remoteApps = [];
+let trackpadHudTimer = null;
 const captionController = createCaptionController();
 const captionPopQueue = createCaptionPopQueue({ reducedMotion: prefersReducedMotion });
 let captionPopTimer = null;
@@ -106,9 +171,174 @@ let captionWasPausingBlackout = false;
 let captionSettledNode = null;
 let captionSettledGraphemes = [];
 let captionTailEntries = [];
+let lastCaptionVm = { phase: 'idle', canSkipPolish: false };
 
 oledAutoToggle.checked = autoBlackoutEnabled;
 wakeAutoToggle.checked = keepAwakeEnabled;
+naturalScrollToggle.checked = naturalScrollEnabled;
+sensitivitySlider.value = String(trackpadSensitivity);
+sensitivityValEl.textContent = `${trackpadSensitivity.toFixed(1)}×`;
+
+function noteRemoteActivity() {
+  if (!oledActive) armIdleTimer({ reset: true });
+}
+
+function sendControl(message) {
+  if (!message) return false;
+  noteRemoteActivity();
+  const control = session?.peer?.control;
+  if (!control || control.readyState !== 'open') return false;
+  control.send(JSON.stringify(message));
+  return true;
+}
+
+function showTrackpadHud(label) {
+  if (!label) return;
+  trackpadHud.textContent = label;
+  trackpadHud.dataset.visible = 'true';
+  clearTimeout(trackpadHudTimer);
+  trackpadHudTimer = setTimeout(() => {
+    trackpadHudTimer = null;
+    trackpadHud.dataset.visible = 'false';
+  }, 900);
+}
+
+const inputCoalescer = createInputFrameCoalescer({
+  getChannel: () => session?.peer?.input ?? null,
+});
+
+const trackpad = createTrackpadController({
+  sensitivity: trackpadSensitivity,
+  naturalScroll: naturalScrollEnabled,
+  onMove: (dx, dy) => {
+    if (!remoteState.enabled) return;
+    inputCoalescer.queueMove(dx, dy);
+  },
+  onScroll: (dx, dy) => {
+    if (!remoteState.enabled) return;
+    inputCoalescer.queueScroll(dx, dy);
+  },
+  onClick: (button, count) => {
+    if (!remoteState.enabled) return;
+    sendControl(buildMouseClickMessage(button, count));
+  },
+  onMouseDown: button => {
+    if (!remoteState.enabled) return;
+    sendControl(buildMouseButtonMessage('mouse-down', button));
+  },
+  onMouseUp: button => {
+    sendControl(buildMouseButtonMessage('mouse-up', button));
+  },
+  onVolumeStep: (action, meta) => {
+    if (!remoteState.enabled) return;
+    sendControl(buildMediaMessage(action));
+    showTrackpadHud(meta?.label ?? '');
+  },
+  onStateChange: state => {
+    trackpadEl.dataset.touching = String(Boolean(state.touching));
+    trackpadEl.dataset.dragging = String(Boolean(state.dragging));
+    trackpadEl.dataset.scrolling = String(Boolean(state.scrolling));
+    trackpadEl.dataset.edgeVolume = String(Boolean(state.edgeVolume));
+    trackpadDragBadge.hidden = !state.dragging;
+    trackpadScrollBadge.hidden = !state.scrolling;
+  },
+  onActivity: noteRemoteActivity,
+});
+
+const modifierController = createModifierController();
+const virtualKeyboard = createVirtualKeyboardController({
+  modifiers: modifierController,
+  onSend: msg => sendControl(msg),
+});
+
+function renderModifiers() {
+  const states = modifierController.getStates();
+  for (const btn of kbdModButtons) {
+    const mod = btn.dataset.mod;
+    const state = states[mod] ?? 'off';
+    btn.dataset.state = state;
+    btn.setAttribute('aria-pressed', String(state !== 'off'));
+  }
+}
+
+function setKeyboardOpen(open) {
+  const next = Boolean(open) && phase === 'connected';
+  kbdDock.hidden = !next;
+  kbdToggleBtn.setAttribute('aria-expanded', String(next));
+  if (next) {
+    kbdInput.focus?.({ preventScroll: true });
+  } else {
+    kbdInput.blur?.();
+    kbdInput.value = '';
+    virtualKeyboard.reset();
+    renderModifiers();
+  }
+}
+
+function setSettingsOpen(open) {
+  const next = Boolean(open);
+  settingsDrawer.hidden = !next;
+  settingsOpenBtn.setAttribute('aria-expanded', String(next));
+  preSettingsOpenBtn.setAttribute('aria-expanded', String(next));
+  if (next) {
+    settingsCloseBtn.focus?.({ preventScroll: true });
+  }
+}
+
+function renderRemoteBanner() {
+  const banner = deriveRemoteBanner({
+    enabled: remoteState.enabled,
+    accessibility: remoteState.accessibility,
+    errorCode: remoteErrorCode,
+  });
+  trackpadBanner.dataset.tone = banner.tone;
+  trackpadBannerText.textContent = banner.text;
+  trackpadBanner.hidden = !banner.visible;
+}
+
+function renderAppsBar() {
+  appsListEl.replaceChildren();
+  appsEmptyEl.hidden = remoteApps.length > 0;
+  for (const item of remoteApps) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'app-chip';
+    btn.dataset.pid = String(item.pid);
+    btn.dataset.bundleId = item.bundleId;
+    btn.dataset.active = String(Boolean(item.active));
+    btn.setAttribute('role', 'listitem');
+    btn.setAttribute('aria-pressed', String(Boolean(item.active)));
+    btn.textContent = item.name;
+    appsListEl.appendChild(btn);
+  }
+}
+
+function syncDictationAndCaptionSkip(vm = lastCaptionVm) {
+  const dc = deriveDictationControls({
+    captionPhase: vm?.phase ?? 'idle',
+    canSkipPolish: Boolean(vm?.canSkipPolish),
+  });
+  dictationBtn.dataset.tone = dc.primary.tone;
+  dictationBtn.disabled = dc.primary.disabled;
+  dictationBtn.dataset.action = dc.primary.action ?? '';
+  dictationLabel.textContent = dc.primary.label;
+  dictationCancelBtn.hidden = !dc.showCancel;
+  captionSkipPolishBtn.hidden = !(captionSlot.dataset.visible === 'true' && dc.showCaptionSkipPolish);
+}
+
+function resetRemoteUiState() {
+  inputCoalescer.clear();
+  trackpad.forceReleaseDrag();
+  remoteState = { enabled: true, accessibility: true };
+  remoteErrorCode = null;
+  remoteApps = [];
+  clearTimeout(trackpadHudTimer);
+  trackpadHudTimer = null;
+  trackpadHud.dataset.visible = 'false';
+  renderRemoteBanner();
+  renderAppsBar();
+  syncDictationAndCaptionSkip({ phase: 'idle', canSkipPolish: false });
+}
 
 try {
   reducedMotionQuery?.addEventListener?.('change', event => {
@@ -163,6 +393,10 @@ function drawMeter(level) {
   lastLitBars = lit;
   for (let i = 0; i < meterBars.length; i++) {
     meterBars[i].classList.toggle('is-active', i < lit);
+  }
+  const miniLit = activeBarCount(level, miniMeterBars.length);
+  for (let i = 0; i < miniMeterBars.length; i++) {
+    miniMeterBars[i].classList.toggle('is-active', i < miniLit);
   }
   el('meter').setAttribute('aria-valuenow', String(Math.round((lit / METER_BARS) * 100)));
   updateMeterStateText();
@@ -394,6 +628,7 @@ function scheduleCaptionHold(delayMs) {
 }
 
 function applyCaptionViewModel(vm, { clearDomWhenHidden = false } = {}) {
+  lastCaptionVm = vm;
   const prevPausing = captionWasPausingBlackout;
   captionWasPausingBlackout = Boolean(vm.pauseAutoBlackout);
 
@@ -412,6 +647,7 @@ function applyCaptionViewModel(vm, { clearDomWhenHidden = false } = {}) {
     if (clearDomWhenHidden) {
       clearCaptionDom();
     }
+    syncDictationAndCaptionSkip(vm);
     if (prevPausing !== captionWasPausingBlackout) {
       syncBlackoutState({ resetIdleOnResume: prevPausing && !captionWasPausingBlackout });
     }
@@ -474,6 +710,7 @@ function applyCaptionViewModel(vm, { clearDomWhenHidden = false } = {}) {
   }
 
   scheduleCaptionHold(vm.holdRemainingMs);
+  syncDictationAndCaptionSkip(vm);
 
   if (prevPausing !== captionWasPausingBlackout) {
     syncBlackoutState({ resetIdleOnResume: prevPausing && !captionWasPausingBlackout });
@@ -595,6 +832,9 @@ function enterBlackout() {
   }, OLED_SHIFT_INTERVAL_MS);
 
   document.documentElement.classList.add('oled-blackout');
+  setSettingsOpen(false);
+  setKeyboardOpen(false);
+  trackpad.forceReleaseDrag();
   applyThemeColor(true);
   oledOverlay.dataset.active = 'true';
   oledOverlay.setAttribute('aria-hidden', 'false');
@@ -650,7 +890,11 @@ function syncBlackoutState({ resetIdleOnResume = false } = {}) {
 }
 
 function renderHostInfo() {
-  renderConnectedHost(phase, session?.peer?.hostText, el('mac-host'), el('oled-host'));
+  const hostText = session?.peer?.hostText;
+  renderConnectedHost(phase, hostText, el('mac-host'), el('oled-host'));
+  topbarHostEl.textContent = (phase === 'connected' && hostText)
+    ? hostText.replace(/^已连接 Mac：/, '')
+    : '已连接 Mac';
 }
 
 function render() {
@@ -667,6 +911,15 @@ function render() {
     contextSuspended: Boolean(session?.context && session.context.state !== 'running'),
     micEnded: Boolean(session?.micEnded),
   });
+
+  const isRemoteActive = Boolean(id) && phase === 'connected';
+  document.documentElement.classList.toggle('remote-active', isRemoteActive);
+  preConnectEl.hidden = isRemoteActive;
+  remoteWorkspaceEl.hidden = !isRemoteActive;
+  if (!isRemoteActive) {
+    setKeyboardOpen(false);
+    trackpad.forceReleaseDrag();
+  }
 
   el('status-card').dataset.tone = vm.tone;
   el('status-label').textContent = vm.statusLabel;
@@ -685,8 +938,14 @@ function render() {
   el('mute-label').textContent = vm.muteLabel;
   el('mute').setAttribute('aria-pressed', String(Boolean(session?.muted)));
 
+  remoteTopbarEl.dataset.tone = session?.muted ? 'muted' : 'live';
+  topbarMuteBtn.setAttribute('aria-pressed', String(Boolean(session?.muted)));
+  topbarMuteLabel.textContent = session?.muted ? '已静音' : '静音';
+
   el('resume-gesture').hidden = !vm.showResumeBanner;
   el('resume-gesture-label').textContent = vm.resumeBannerLabel;
+  remoteResumeBanner.hidden = !vm.showResumeBanner;
+  remoteResumeLabel.textContent = vm.resumeBannerLabel;
 
   const wakeEl = el('wake');
   wakeEl.textContent = vm.wakeLabel;
@@ -921,6 +1180,7 @@ function closePeer(current) {
   clearTimeout(peer?.timer);
   peer?.pc.close();
   if (session === current || !session) {
+    resetRemoteUiState();
     resetCaptionState();
   }
 }
@@ -944,7 +1204,8 @@ async function startPeer(current) {
   const pc = new RTCPeerConnection({ iceServers: [] });
   const pcm = pc.createDataChannel('pcm16', { ordered: false, maxRetransmits: 0 });
   const control = pc.createDataChannel('control');
-  const peer = current.peer = { pc, pcm, control, pending: [], timer: null };
+  const input = pc.createDataChannel('input', { ordered: false, maxRetransmits: 0 });
+  const peer = current.peer = { pc, pcm, control, input, pending: [], timer: null };
   setStatus('waiting', '已发现 Mac，正在建立局域网直连…');
   retryPeer(current, peer, 12000);
   pc.onicecandidate = ({ candidate }) => {
@@ -979,8 +1240,15 @@ async function startPeer(current) {
     if (current.peer !== peer) return;
     peer.hostText = '';
     renderHostInfo();
+    resetRemoteUiState();
     resetCaptionState();
     retryPeer(current, peer, 1000);
+  };
+  input.onclose = () => {
+    if (current.peer === peer) {
+      inputCoalescer.clear();
+      trackpad.forceReleaseDrag();
+    }
   };
   control.onopen = () => {
     if (current.peer === peer) setMuted(current, current.muted);
@@ -996,6 +1264,29 @@ async function startPeer(current) {
       }
       if (message.type === 'caption' && (pcm.readyState === 'connecting' || pcm.readyState === 'open')) {
         handleCaptionMessage(message);
+      }
+      const nextRemoteState = parseRemoteStateMessage(message);
+      if (nextRemoteState) {
+        remoteState = {
+          enabled: nextRemoteState.enabled,
+          accessibility: nextRemoteState.accessibility,
+        };
+        remoteErrorCode = null;
+        if (!remoteState.enabled || !remoteState.accessibility) {
+          trackpad.forceReleaseDrag();
+        }
+        renderRemoteBanner();
+      }
+      const remoteError = parseRemoteErrorMessage(message);
+      if (remoteError) {
+        remoteErrorCode = remoteError.code;
+        trackpad.forceReleaseDrag();
+        renderRemoteBanner();
+      }
+      const nextApps = parseAppsMessage(message);
+      if (nextApps) {
+        remoteApps = nextApps;
+        renderAppsBar();
       }
     } catch { /* Ignore malformed control messages. */ }
   };
@@ -1090,6 +1381,9 @@ function stop({ reset = false } = {}) {
   releaseWakeLock();
   exitBlackout({ resetIdle: false });
   clearIdleTimer();
+  setSettingsOpen(false);
+  setKeyboardOpen(false);
+  resetRemoteUiState();
   resetCaptionState();
   resetMeter();
 }
@@ -1276,10 +1570,183 @@ el('code').addEventListener('input', () => {
 
 el('connect').addEventListener('click', () => void start({ auto: false }));
 el('resume-gesture').addEventListener('click', () => void resumeFromGesture());
+remoteResumeBanner.addEventListener('click', () => void resumeFromGesture());
 el('disconnect').addEventListener('click', handleDisconnect);
 el('cancel-connect').addEventListener('click', handleDisconnect);
+drawerDisconnectBtn.addEventListener('click', () => {
+  setSettingsOpen(false);
+  handleDisconnect();
+});
 el('mute').addEventListener('click', () => {
   if (session) setMuted(session, !session.muted);
+});
+topbarMuteBtn.addEventListener('click', () => {
+  if (session) setMuted(session, !session.muted);
+});
+
+settingsOpenBtn.addEventListener('click', () => setSettingsOpen(true));
+preSettingsOpenBtn.addEventListener('click', () => setSettingsOpen(true));
+settingsCloseBtn.addEventListener('click', () => setSettingsOpen(false));
+settingsBackdrop.addEventListener('click', () => setSettingsOpen(false));
+
+naturalScrollToggle.addEventListener('change', () => {
+  naturalScrollEnabled = naturalScrollToggle.checked;
+  writeNaturalScrollPref(safeLocalStorage(), naturalScrollEnabled);
+  trackpad.setNaturalScroll(naturalScrollEnabled);
+});
+
+sensitivitySlider.addEventListener('input', () => {
+  trackpadSensitivity = clampSensitivity(sensitivitySlider.value);
+  sensitivityValEl.textContent = `${trackpadSensitivity.toFixed(1)}×`;
+  trackpad.setSensitivity(trackpadSensitivity);
+  writeTrackpadSensitivityPref(safeLocalStorage(), trackpadSensitivity);
+});
+
+trackpadEl.addEventListener('pointerdown', event => {
+  if (event.button !== undefined && event.button !== 0 && event.pointerType === 'mouse') return;
+  event.preventDefault();
+  try {
+    trackpadEl.setPointerCapture?.(event.pointerId);
+  } catch {
+    // Ignore pointer capture errors on synthetic events.
+  }
+  trackpad.pointerDown({
+    id: event.pointerId,
+    x: event.clientX,
+    y: event.clientY,
+    time: event.timeStamp,
+    bounds: trackpadEl.getBoundingClientRect(),
+  });
+});
+
+trackpadEl.addEventListener('pointermove', event => {
+  trackpad.pointerMove({
+    id: event.pointerId,
+    x: event.clientX,
+    y: event.clientY,
+    time: event.timeStamp,
+  });
+});
+
+trackpadEl.addEventListener('pointerup', event => {
+  trackpad.pointerUp({
+    id: event.pointerId,
+    x: event.clientX,
+    y: event.clientY,
+    time: event.timeStamp,
+  });
+});
+
+trackpadEl.addEventListener('pointercancel', event => {
+  trackpad.pointerCancel({
+    id: event.pointerId,
+    x: event.clientX,
+    y: event.clientY,
+    time: event.timeStamp,
+  });
+});
+
+appsListEl.addEventListener('click', event => {
+  const chip = event.target.closest('.app-chip');
+  if (!chip) return;
+  const pid = Number(chip.dataset.pid);
+  const bundleId = chip.dataset.bundleId ?? '';
+  sendControl(buildActivateAppMessage(pid, bundleId));
+});
+
+remoteWorkspaceEl.addEventListener('click', event => {
+  const keyBtn = event.target.closest('[data-remote-key]');
+  if (keyBtn) {
+    const key = keyBtn.dataset.remoteKey;
+    const modsAttr = keyBtn.dataset.remoteMods ?? '';
+    const presetMods = modsAttr ? modsAttr.split(',').filter(Boolean) : [];
+    const inKbdDock = Boolean(keyBtn.closest('#kbd-dock'));
+    const mods = inKbdDock
+      ? [...presetMods, ...modifierController.getActiveModifiers()]
+      : presetMods;
+    sendControl(buildKeyMessage(key, mods));
+    if (inKbdDock) {
+      modifierController.consumeOnce();
+      renderModifiers();
+    }
+    return;
+  }
+
+  const mediaBtn = event.target.closest('[data-remote-media]');
+  if (mediaBtn) {
+    sendControl(buildMediaMessage(mediaBtn.dataset.remoteMedia));
+  }
+});
+
+dictationBtn.addEventListener('click', () => {
+  const action = dictationBtn.dataset.action;
+  if (!action) return;
+  if (action === 'start' && session?.muted) {
+    setMuted(session, false);
+  }
+  sendControl(buildDictationMessage(action));
+});
+
+dictationCancelBtn.addEventListener('click', () => {
+  sendControl(buildDictationMessage('cancel'));
+});
+
+captionSkipPolishBtn.addEventListener('click', () => {
+  sendControl(buildDictationMessage('skip-polish'));
+});
+
+kbdToggleBtn.addEventListener('click', () => {
+  setKeyboardOpen(kbdDock.hidden);
+});
+
+kbdCloseBtn.addEventListener('click', () => {
+  setKeyboardOpen(false);
+});
+
+for (const modBtn of kbdModButtons) {
+  modBtn.addEventListener('click', () => {
+    const mod = modBtn.dataset.mod;
+    modifierController.tap(mod, Date.now());
+    renderModifiers();
+    noteRemoteActivity();
+    if (!kbdDock.hidden) {
+      kbdInput.focus?.({ preventScroll: true });
+    }
+  });
+}
+
+kbdInput.addEventListener('compositionstart', () => {
+  virtualKeyboard.handleCompositionStart();
+  noteRemoteActivity();
+});
+
+kbdInput.addEventListener('compositionend', event => {
+  const res = virtualKeyboard.handleCompositionEnd(event.data ?? kbdInput.value);
+  if (res.clearInput) kbdInput.value = '';
+  renderModifiers();
+  noteRemoteActivity();
+});
+
+kbdInput.addEventListener('input', event => {
+  const res = virtualKeyboard.handleInput({
+    data: event.data ?? kbdInput.value,
+    inputType: event.inputType ?? '',
+  });
+  if (res.clearInput) kbdInput.value = '';
+  renderModifiers();
+  noteRemoteActivity();
+});
+
+kbdInput.addEventListener('keydown', event => {
+  const res = virtualKeyboard.handleKeyDown({
+    key: event.key,
+    isComposing: event.isComposing,
+    keyCode: event.keyCode,
+  });
+  if (res.preventDefault) event.preventDefault();
+  if (res.clearInput) kbdInput.value = '';
+  renderModifiers();
+  noteRemoteActivity();
 });
 
 oledNowBtn.addEventListener('click', () => {
@@ -1379,6 +1846,10 @@ document.addEventListener('keydown', event => {
     wakeFromBlackout(event);
     return;
   }
+  if (event.key === 'Escape' && !settingsDrawer.hidden) {
+    setSettingsOpen(false);
+    return;
+  }
   armIdleTimer({ reset: true });
 }, true);
 
@@ -1403,6 +1874,8 @@ if (media) void listMics().catch(() => {});
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') {
     clearWakeRetryTimer();
+    trackpad.forceReleaseDrag();
+    inputCoalescer.clear();
     exitBlackout({ resetIdle: false });
     clearIdleTimer();
     syncCaptionEnvironment({ clearDomWhenHidden: true });

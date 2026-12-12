@@ -98,7 +98,7 @@ export function parseCaptionMessage(raw) {
   if (raw.type !== 'caption') return null;
   if (typeof raw.phase !== 'string' || !PHASE_SET.has(raw.phase)) return null;
   const mode = raw.mode === 'translate' ? 'translate' : 'ptt';
-  return {
+  const parsed = {
     type: 'caption',
     phase: raw.phase,
     mode,
@@ -109,6 +109,10 @@ export function parseCaptionMessage(raw) {
     sttModel: sanitizeMetaLabel(raw.sttModel, CAPTION_MAX_STT_MODEL_LEN),
     autoPolish: Boolean(raw.autoPolish),
   };
+  if (typeof raw.canSkipPolish === 'boolean') {
+    parsed.canSkipPolish = raw.canSkipPolish;
+  }
+  return parsed;
 }
 
 export function isCaptionStreamingPhase(phase) {
@@ -367,11 +371,13 @@ function emptyCaptionPayload() {
     aiProvider: '',
     sttModel: '',
     autoPolish: false,
+    canSkipPolish: false,
   };
 }
 
 function buildActiveView(payload, { sessionSeq, immediate = false }) {
   const { phase, mode, partialText, polishedText } = payload;
+  const canSkipPolish = phase === 'polishing' || Boolean(payload.canSkipPolish);
   const isTranslate = mode === 'translate';
   const modelBadge = formatCaptionModelBadge(payload);
 
@@ -382,6 +388,7 @@ function buildActiveView(payload, { sessionSeq, immediate = false }) {
         tone: 'listening',
         phase,
         mode,
+        canSkipPolish,
         badgeLabel: isTranslate ? '实时翻译 · 聆听中' : '正在聆听',
         badgeIcon: 'dot',
         showThinkingDots: false,
@@ -398,6 +405,7 @@ function buildActiveView(payload, { sessionSeq, immediate = false }) {
       tone: 'listening',
       phase,
       mode,
+      canSkipPolish,
       badgeLabel: isTranslate ? '实时翻译' : '实时转写',
       badgeIcon: 'dot',
       showThinkingDots: false,
@@ -417,6 +425,7 @@ function buildActiveView(payload, { sessionSeq, immediate = false }) {
         tone: 'listening',
         phase,
         mode,
+        canSkipPolish,
         badgeLabel: '语音识别中',
         badgeIcon: 'dot',
         showThinkingDots: true,
@@ -433,6 +442,7 @@ function buildActiveView(payload, { sessionSeq, immediate = false }) {
       tone: 'listening',
       phase,
       mode,
+      canSkipPolish,
       badgeLabel: '语音识别中',
       badgeIcon: 'dot',
       showThinkingDots: false,
@@ -452,6 +462,7 @@ function buildActiveView(payload, { sessionSeq, immediate = false }) {
         tone: 'thinking',
         phase,
         mode,
+        canSkipPolish: true,
         badgeLabel: isTranslate ? 'AI 翻译思考中' : 'AI 润色思考中',
         badgeIcon: 'spark',
         showThinkingDots: true,
@@ -468,6 +479,7 @@ function buildActiveView(payload, { sessionSeq, immediate = false }) {
       tone: 'polishing',
       phase,
       mode,
+      canSkipPolish: true,
       badgeLabel: isTranslate ? 'AI 翻译中' : 'AI 润色中',
       badgeIcon: 'spark',
       showThinkingDots: false,
@@ -488,6 +500,7 @@ function buildActiveView(payload, { sessionSeq, immediate = false }) {
       tone: hasPolished ? 'polishing' : 'listening',
       phase,
       mode,
+      canSkipPolish,
       badgeLabel: '正在输入',
       badgeIcon: hasPolished ? 'spark' : 'dot',
       showThinkingDots: false,
@@ -513,6 +526,7 @@ function buildActiveView(payload, { sessionSeq, immediate = false }) {
       tone: 'success',
       phase,
       mode,
+      canSkipPolish: false,
       badgeLabel,
       badgeIcon: 'check',
       showThinkingDots: false,
@@ -531,6 +545,7 @@ function buildActiveView(payload, { sessionSeq, immediate = false }) {
       tone: 'cancelled',
       phase,
       mode,
+      canSkipPolish: false,
       badgeLabel: '已取消',
       badgeIcon: 'none',
       showThinkingDots: false,
@@ -549,6 +564,7 @@ function buildActiveView(payload, { sessionSeq, immediate = false }) {
       tone: 'error',
       phase,
       mode,
+      canSkipPolish: false,
       badgeLabel: '处理失败',
       badgeIcon: 'none',
       showThinkingDots: false,
@@ -570,6 +586,7 @@ function hiddenViewModel(phase = 'idle', mode = 'ptt') {
     tone: 'idle',
     phase,
     mode,
+    canSkipPolish: false,
     badgeLabel: '',
     badgeIcon: 'none',
     showThinkingDots: false,
