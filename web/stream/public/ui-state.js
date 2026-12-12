@@ -10,6 +10,9 @@ export const OLED_SHIFT_STEP_X = 12;
 export const OLED_SHIFT_STEP_Y = 20;
 export const OLED_SHIFT_MAX_X = Math.floor(OLED_SHIFT_COLS / 2) * OLED_SHIFT_STEP_X;
 export const OLED_SHIFT_MAX_Y = Math.floor(OLED_SHIFT_ROWS / 2) * OLED_SHIFT_STEP_Y;
+export const FULLSCREEN_TIP_DEFAULT =
+  '支持全屏的浏览器进入黑屏会自动全屏；iPhone 建议将本页“添加到主屏幕”，打开即真全屏无地址栏，配合纯黑屏更省电';
+export const FULLSCREEN_TIP_STANDALONE = '当前已处于全屏独立模式';
 
 export function parsePairingInput(raw) {
   if (typeof raw !== 'string') return null;
@@ -94,6 +97,192 @@ export function writeAutoBlackoutPref(storage, enabled) {
   } catch {
     return false;
   }
+}
+
+export function isStandaloneDisplayMode(win = globalThis.window, nav = globalThis.navigator) {
+  try {
+    if (nav?.standalone === true) return true;
+    if (typeof win?.matchMedia === 'function') {
+      if (win.matchMedia('(display-mode: standalone)')?.matches) return true;
+      if (win.matchMedia('(display-mode: fullscreen)')?.matches) return true;
+    }
+  } catch {
+    // Ignore environments without matchMedia support.
+  }
+  return false;
+}
+
+export function fullscreenTipText({ standalone = false } = {}) {
+  return standalone ? FULLSCREEN_TIP_STANDALONE : FULLSCREEN_TIP_DEFAULT;
+}
+
+export function getFullscreenElement(doc = globalThis.document) {
+  return doc?.fullscreenElement ?? doc?.webkitFullscreenElement ?? null;
+}
+
+export function isFullscreenActive(doc = globalThis.document) {
+  return Boolean(getFullscreenElement(doc));
+}
+
+export function isFullscreenSupported(doc = globalThis.document, target = doc?.documentElement) {
+  if (!target) return false;
+  if (typeof target.requestFullscreen === 'function' && doc?.fullscreenEnabled !== false) {
+    return true;
+  }
+  if (typeof target.webkitRequestFullscreen === 'function' && doc?.webkitFullscreenEnabled !== false) {
+    return true;
+  }
+  return false;
+}
+
+export function requestFullscreenSafe(target = globalThis.document?.documentElement, doc = globalThis.document) {
+  if (isFullscreenActive(doc)) {
+    return Promise.resolve({ attempted: false, entered: false, alreadyFullscreen: true });
+  }
+  const el = target ?? doc?.documentElement;
+  if (!el) {
+    return Promise.resolve({ attempted: false, entered: false, alreadyFullscreen: false });
+  }
+  let requestFn = null;
+  if (typeof el.requestFullscreen === 'function' && doc?.fullscreenEnabled !== false) {
+    requestFn = el.requestFullscreen;
+  } else if (typeof el.webkitRequestFullscreen === 'function' && doc?.webkitFullscreenEnabled !== false) {
+    requestFn = el.webkitRequestFullscreen;
+  }
+  if (!requestFn) {
+    return Promise.resolve({ attempted: false, entered: false, alreadyFullscreen: false });
+  }
+  try {
+    const result = requestFn.call(el);
+    if (result && typeof result.then === 'function') {
+      return result.then(
+        () => ({ attempted: true, entered: true, alreadyFullscreen: false }),
+        () => ({ attempted: true, entered: false, alreadyFullscreen: false }),
+      );
+    }
+    return Promise.resolve({ attempted: true, entered: true, alreadyFullscreen: false });
+  } catch {
+    return Promise.resolve({ attempted: true, entered: false, alreadyFullscreen: false });
+  }
+}
+
+export function exitFullscreenSafe(doc = globalThis.document) {
+  if (!isFullscreenActive(doc)) {
+    return Promise.resolve(false);
+  }
+  const exitFn = typeof doc?.exitFullscreen === 'function'
+    ? doc.exitFullscreen
+    : typeof doc?.webkitExitFullscreen === 'function'
+      ? doc.webkitExitFullscreen
+      : null;
+  if (!exitFn) {
+    return Promise.resolve(false);
+  }
+  try {
+    const result = exitFn.call(doc);
+    if (result && typeof result.then === 'function') {
+      return result.then(() => true, () => false);
+    }
+    return Promise.resolve(true);
+  } catch {
+    return Promise.resolve(false);
+  }
+}
+
+export function createBlackoutFullscreenController({
+  doc = globalThis.document,
+  target = doc?.documentElement,
+} = {}) {
+  let blackoutEnteredFullscreen = false;
+  let sawFullscreen = false;
+  let requestPending = false;
+  let requestToken = 0;
+
+  return {
+    get blackoutEnteredFullscreen() {
+      return blackoutEnteredFullscreen;
+    },
+
+    isFullscreen() {
+      return isFullscreenActive(doc);
+    },
+
+    isSupported() {
+      return isFullscreenSupported(doc, target ?? doc?.documentElement);
+    },
+
+    requestOnEnter() {
+      const token = ++requestToken;
+      if (isFullscreenActive(doc)) {
+        blackoutEnteredFullscreen = false;
+        sawFullscreen = true;
+        requestPending = false;
+        return Promise.resolve({ attempted: false, entered: false, alreadyFullscreen: true });
+      }
+      sawFullscreen = false;
+      const el = target ?? doc?.documentElement;
+      if (!isFullscreenSupported(doc, el)) {
+        blackoutEnteredFullscreen = false;
+        requestPending = false;
+        return Promise.resolve({ attempted: false, entered: false, alreadyFullscreen: false });
+      }
+
+      blackoutEnteredFullscreen = true;
+      requestPending = true;
+      const promise = requestFullscreenSafe(el, doc);
+      return promise.then(result => {
+        if (token !== requestToken) {
+          if (result.entered && isFullscreenActive(doc)) {
+            void exitFullscreenSafe(doc);
+          }
+          return { ...result, stale: true };
+        }
+        requestPending = false;
+        if (result.entered) {
+          blackoutEnteredFullscreen = true;
+          if (isFullscreenActive(doc)) sawFullscreen = true;
+        } else {
+          blackoutEnteredFullscreen = false;
+          sawFullscreen = isFullscreenActive(doc);
+        }
+        return result;
+      });
+    },
+
+    releaseOnExit() {
+      requestToken += 1;
+      const shouldExitFullscreen = blackoutEnteredFullscreen;
+      blackoutEnteredFullscreen = false;
+      sawFullscreen = false;
+      requestPending = false;
+      if (!shouldExitFullscreen) {
+        return Promise.resolve(false);
+      }
+      return exitFullscreenSafe(doc);
+    },
+
+    handleFullscreenChange({ blackoutActive = false } = {}) {
+      if (isFullscreenActive(doc)) {
+        if (blackoutActive) {
+          sawFullscreen = true;
+          requestPending = false;
+        }
+        return { shouldExitBlackout: false };
+      }
+      const hadFullscreen = sawFullscreen || (blackoutEnteredFullscreen && !requestPending);
+      if (!requestPending) {
+        blackoutEnteredFullscreen = false;
+      }
+      sawFullscreen = false;
+      if (blackoutActive && hadFullscreen) {
+        requestToken += 1;
+        blackoutEnteredFullscreen = false;
+        requestPending = false;
+        return { shouldExitBlackout: true };
+      }
+      return { shouldExitBlackout: false };
+    },
+  };
 }
 
 export function canEnterBlackout({

@@ -1,0 +1,9 @@
+{
+  "name": "Mypeless 手机麦",
+  "short_name": "Mypeless 麦",
+  "start_url": "/mic",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#000000",
+  "theme_color": "#000000"
+}

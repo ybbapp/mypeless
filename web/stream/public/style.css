@@ -705,8 +705,24 @@ h1 {
   margin-top: 0.18rem;
 }
 
+.tip-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
 .tip-text {
   color: var(--text-secondary);
+}
+
+.tip-subtext {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+}
+
+.tip-subtext[data-standalone="true"] {
+  color: var(--live);
+  font-weight: 500;
 }
 
 .page-footer {
@@ -744,6 +760,15 @@ html.oled-blackout body {
   color-scheme: dark;
   overflow: hidden;
   overscroll-behavior: none;
+}
+
+html.oled-blackout:fullscreen,
+html.oled-blackout:-webkit-full-screen {
+  background: #000000;
+}
+
+html.oled-blackout::backdrop {
+  background: #000000;
 }
 
 html.oled-blackout .status-dot {
