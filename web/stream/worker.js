@@ -2,7 +2,130 @@ import { pairingCode, roomFor, signalProtocol } from './public/room.js';
 
 const roles = ['receiver', 'sender'];
 const other = role => role === 'receiver' ? 'sender' : 'receiver';
-const response = (body, status) => new Response(body, { status, headers: { 'Cache-Control': 'no-store' } });
+const textEncoder = new TextEncoder();
+
+export const AUTH_RATE_LIMIT_WINDOW_MS = 60_000;
+export const AUTH_RATE_LIMIT_MAX_FAILURES = 15;
+export const AUTH_RATE_LIMIT_MAX_ENTRIES = 2048;
+
+const response = (body, status, extraHeaders) => new Response(body, {
+  status,
+  headers: { 'Cache-Control': 'no-store', ...extraHeaders },
+});
+
+const tooManyRequestsResponse = () => response('Too Many Requests', 429, {
+  'Retry-After': String(Math.ceil(AUTH_RATE_LIMIT_WINDOW_MS / 1000)),
+});
+
+export function timingSafeEqualBytes(a, b, subtle = crypto?.subtle) {
+  if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array)) return false;
+  if (a.byteLength !== b.byteLength) return false;
+  if (a.byteLength === 0) return true;
+  if (typeof subtle?.timingSafeEqual === 'function') {
+    return subtle.timingSafeEqual(a, b);
+  }
+  let diff = 0;
+  for (let i = 0; i < a.byteLength; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+export function timingSafeEqualStrings(a, b, subtle = crypto?.subtle) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bytesA = textEncoder.encode(a);
+  const bytesB = textEncoder.encode(b);
+  if (bytesA.byteLength !== bytesB.byteLength) {
+    timingSafeEqualBytes(bytesB, bytesB, subtle);
+    return false;
+  }
+  return timingSafeEqualBytes(bytesA, bytesB, subtle);
+}
+
+export function createAuthRateLimiter({
+  windowMs = AUTH_RATE_LIMIT_WINDOW_MS,
+  maxFailures = AUTH_RATE_LIMIT_MAX_FAILURES,
+  maxEntries = AUTH_RATE_LIMIT_MAX_ENTRIES,
+} = {}) {
+  const entries = new Map();
+
+  function pruneTimestamps(timestamps, now) {
+    const cutoff = now - windowMs;
+    let firstValid = 0;
+    while (firstValid < timestamps.length && timestamps[firstValid] <= cutoff) {
+      firstValid += 1;
+    }
+    if (firstValid > 0) timestamps.splice(0, firstValid);
+    return timestamps;
+  }
+
+  function evictStaleAndOverflow(now) {
+    for (const [key, timestamps] of entries) {
+      pruneTimestamps(timestamps, now);
+      if (timestamps.length === 0) {
+        entries.delete(key);
+      } else {
+        break;
+      }
+    }
+    while (entries.size > maxEntries) {
+      const oldestKey = entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      entries.delete(oldestKey);
+    }
+  }
+
+  return {
+    isLimited(ip, now = Date.now()) {
+      const timestamps = entries.get(ip);
+      if (!timestamps) return false;
+      pruneTimestamps(timestamps, now);
+      if (timestamps.length === 0) {
+        entries.delete(ip);
+        return false;
+      }
+      return timestamps.length >= maxFailures;
+    },
+
+    recordFailure(ip, now = Date.now()) {
+      let timestamps = entries.get(ip);
+      if (timestamps) {
+        entries.delete(ip);
+        pruneTimestamps(timestamps, now);
+      } else {
+        timestamps = [];
+      }
+      timestamps.push(now);
+      if (timestamps.length > maxFailures) {
+        timestamps.splice(0, timestamps.length - maxFailures);
+      }
+      entries.set(ip, timestamps);
+      if (entries.size > maxEntries) {
+        evictStaleAndOverflow(now);
+      }
+      return timestamps.length;
+    },
+
+    reset() {
+      entries.clear();
+    },
+
+    get size() {
+      return entries.size;
+    },
+  };
+}
+
+const authRateLimiter = createAuthRateLimiter();
+
+export function resetAuthRateLimit() {
+  authRateLimiter.reset();
+}
+
+function clientIPFrom(request) {
+  const ip = request.headers.get('CF-Connecting-IP')?.trim();
+  return ip || 'unknown';
+}
 
 export default {
   async fetch(request, env) {
@@ -16,16 +139,30 @@ export default {
     if (request.method !== 'GET') return response('Method not allowed', 405);
     const room = match[1];
     const [role] = url.searchParams.getAll('role');
-    const [protocol, id, ...extra] = (request.headers.get('Sec-WebSocket-Protocol') ?? '').split(',').map(value => value.trim());
     if (!pairingCode.test(room) || !roles.includes(role) || url.searchParams.getAll('role').length !== 1) {
       return response('Invalid room or role', 400);
     }
-    if (protocol !== signalProtocol || !pairingCode.test(id ?? '') || extra.length) {
+    const clientIP = clientIPFrom(request);
+    const now = Date.now();
+    if (authRateLimiter.isLimited(clientIP, now)) {
+      return tooManyRequestsResponse();
+    }
+    const [protocol, id, ...extra] = (request.headers.get('Sec-WebSocket-Protocol') ?? '').split(',').map(value => value.trim());
+    const protocolValid = timingSafeEqualStrings(protocol ?? '', signalProtocol);
+    if (!protocolValid || !pairingCode.test(id ?? '') || extra.length) {
+      authRateLimiter.recordFailure(clientIP, now);
       return response('Invalid credential', 401);
     }
-    if (await roomFor(id) !== room) return response('Invalid credential', 403);
+    const expectedRoom = await roomFor(id);
+    if (!timingSafeEqualStrings(expectedRoom, room)) {
+      authRateLimiter.recordFailure(clientIP, now);
+      return response('Invalid credential', 403);
+    }
     const origin = request.headers.get('Origin');
-    if (origin && origin !== url.origin) return response('Invalid origin', 403);
+    if (origin && origin !== url.origin) {
+      authRateLimiter.recordFailure(clientIP, now);
+      return response('Invalid origin', 403);
+    }
     if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') return response('WebSocket required', 426);
 
     const target = new URL('/' + role, url);

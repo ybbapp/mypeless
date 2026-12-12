@@ -71,15 +71,25 @@ test('status card and OLED show host info as text only while connected', () => {
   }
 });
 
-test('parsePairingInput accepts raw codes, uppercase hex, hashes, and full invite URLs', () => {
+test('parsePairingInput accepts clean #<hex> fragments, full /m#<hex> URLs, and legacy #id=<hex> bookmarks', () => {
   const code = '0123456789abcdef0123456789abcdef';
-  assert.equal(parsePairingInput(code), code);
-  assert.equal(parsePairingInput(`  ${code.toUpperCase()}  `), code);
+  assert.equal(parsePairingInput(`#${code}`), code);
+  assert.equal(parsePairingInput(`  #${code.toUpperCase()}  `), code);
+  assert.equal(parsePairingInput(`https://mypeless.ybbapp.com/m#${code}`), code);
+  assert.equal(parsePairingInput(`https://mypeless.ybbapp.com/m#${code.toUpperCase()}`), code);
+  assert.equal(parsePairingInput(`/m#${code}`), code);
   assert.equal(parsePairingInput(`#id=${code}`), code);
   assert.equal(parsePairingInput(`https://mypeless.ybbapp.com/m#id=${code.toUpperCase()}`), code);
+  assert.equal(parsePairingInput(code), code);
+  assert.equal(parsePairingInput(`  ${code.toUpperCase()}  `), code);
   assert.equal(parsePairingInput('not-a-code'), null);
+  assert.equal(parsePairingInput('#not-a-code'), null);
+  assert.equal(parsePairingInput(`https://mypeless.ybbapp.com/m#${code}extra`), null);
+  assert.equal(parsePairingInput(`https://mypeless.ybbapp.com/m#${code.slice(0, 31)}`), null);
+  assert.equal(parsePairingInput('#id=invalid'), null);
   assert.equal(parsePairingInput(code.slice(0, 31)), null);
   assert.equal(parsePairingInput(''), null);
+  assert.equal(parsePairingInput(null), null);
 });
 
 test('frameLevel and meter smoothing map silence, speech, and peaks cleanly', () => {
@@ -278,9 +288,21 @@ test('public assets stay CSP-safe and preserve LAN-only protocol invariants', ()
   assert.doesNotMatch(css, /https?:\/\//i, 'style.css must not load external fonts or assets');
 
   assert.match(html, /把手机变成 Mac 的无线麦克风 · 声音仅在同一 Wi-Fi 局域网内直传，不会经过公网/);
-  assert.match(html, /在 Mac 上打开 Mypeless → 首页 → 局域网手机麦，扫码即可自动进入/);
+  assert.match(html, /扫码连接 Mac/);
+  assert.match(html, /在 Mac 上打开 Mypeless → 首页 → 局域网手机麦/);
+  assert.match(html, /用手机相机扫码，即可自动连接/);
+  assert.match(html, /或者粘贴从 Mac 复制的连接链接/);
   assert.match(html, /把当前网页加入书签或主屏幕，下次打开就会自动连接，不用再扫码/);
-  assert.match(signalingTest, /在 Mac 上打开 Mypeless → 首页 → 局域网手机麦，扫码即可自动进入/);
+  assert.match(signalingTest, /在 Mac 上打开 Mypeless → 首页 → 局域网手机麦/);
+
+  assert.doesNotMatch(html, /配对码/, 'mic.html must not mention 配对码');
+  assert.doesNotMatch(html, /32\s*位/, 'mic.html must not mention 32 位');
+  assert.doesNotMatch(html, /change-pair/, 'mic.html must not contain change-pair');
+  assert.doesNotMatch(app, /配对码/, 'app.js must not mention 配对码');
+  assert.doesNotMatch(app, /32\s*位/, 'app.js must not mention 32 位');
+  assert.doesNotMatch(app, /change-pair/, 'app.js must not reference change-pair');
+  assert.doesNotMatch(app, /#id=/, 'app.js must normalize fragments to #<token> instead of #id=');
+  assert.match(app, /history\.replaceState\(null,\s*'',\s*`#\$\{/);
 
   assert.match(html, /viewport-fit=cover/);
   assert.match(html, /<meta\s+name="theme-color"/);
@@ -545,7 +567,8 @@ test('worker routes /, /m, and /mic to mic.html and all referenced public assets
     const res = await worker.fetch(new Request(`https://mypeless.ybbapp.com${path}`), env);
     assert.equal(res.status, 200, path);
     const body = await res.text();
-    assert.match(body, /在 Mac 上打开 Mypeless → 首页 → 局域网手机麦，扫码即可自动进入/, path);
+    assert.match(body, /扫码连接 Mac/, path);
+    assert.match(body, /在 Mac 上打开 Mypeless → 首页 → 局域网手机麦/, path);
   }
 
   for (const asset of [

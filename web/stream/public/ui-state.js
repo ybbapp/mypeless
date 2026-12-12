@@ -24,7 +24,12 @@ export function parsePairingInput(raw) {
 
   const hashIndex = trimmed.indexOf('#');
   const queryCandidates = [];
-  if (hashIndex !== -1) queryCandidates.push(trimmed.slice(hashIndex + 1));
+  if (hashIndex !== -1) {
+    const fragment = trimmed.slice(hashIndex + 1).trim();
+    const directFragment = fragment.toLowerCase();
+    if (pairingCode.test(directFragment)) return directFragment;
+    queryCandidates.push(fragment);
+  }
   const queryIndex = trimmed.indexOf('?');
   if (queryIndex !== -1) {
     const end = hashIndex > queryIndex ? hashIndex : trimmed.length;
