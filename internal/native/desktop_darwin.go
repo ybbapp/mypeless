@@ -94,6 +94,7 @@ var loadMacAPI = sync.OnceValues(func() (*macAPI, error) {
 })
 
 type macDesktop struct {
+	mouse mouseState
 	api   *macAPI
 	focus *focusState
 	board sync.Mutex
