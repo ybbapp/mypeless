@@ -9,7 +9,9 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Mypeless 麦">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>Mypeless · 手机麦克风</title>
+  <link rel="manifest" href="/manifest.webmanifest">
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/app.js"></script>
 </head>
@@ -187,7 +189,10 @@
           <svg class="tip-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2Z"/>
           </svg>
-          <p class="setting-desc tip-text">把当前网页加入书签或主屏幕，下次打开就会自动连接，不用再扫码</p>
+          <div class="tip-copy">
+            <p class="setting-desc tip-text">把当前网页加入书签或主屏幕，下次打开就会自动连接，不用再扫码</p>
+            <p id="fullscreen-tip" class="setting-desc tip-text tip-subtext">支持全屏的浏览器进入黑屏会自动全屏；iPhone 建议将本页“添加到主屏幕”，打开即真全屏无地址栏，配合纯黑屏更省电</p>
+          </div>
         </div>
       </section>
 

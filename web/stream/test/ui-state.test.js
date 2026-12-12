@@ -4,6 +4,8 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import worker from '../worker.js';
 import {
+  FULLSCREEN_TIP_DEFAULT,
+  FULLSCREEN_TIP_STANDALONE,
   METER_BARS,
   OLED_IDLE_MS,
   OLED_PREF_KEY,
@@ -15,11 +17,19 @@ import {
   activeBarCount,
   canEnterBlackout,
   computePixelShift,
+  createBlackoutFullscreenController,
   deriveBlackoutState,
   deriveViewModel,
+  exitFullscreenSafe,
   frameLevel,
+  fullscreenTipText,
+  getFullscreenElement,
+  isFullscreenActive,
+  isFullscreenSupported,
+  isStandaloneDisplayMode,
   parsePairingInput,
   readAutoBlackoutPref,
+  requestFullscreenSafe,
   smoothLevel,
   writeAutoBlackoutPref,
 } from '../public/ui-state.js';
@@ -237,18 +247,243 @@ test('public assets stay CSP-safe and preserve LAN-only protocol invariants', ()
 
   assert.match(html, /viewport-fit=cover/);
   assert.match(html, /<meta\s+name="theme-color"/);
+  assert.match(html, /<link\s+rel="manifest"\s+href="\/manifest\.webmanifest">/);
+  assert.match(html, /<meta\s+name="apple-mobile-web-app-capable"\s+content="yes">/);
+  assert.match(html, /<meta\s+name="mobile-web-app-capable"\s+content="yes">/);
+  assert.match(html, /<meta\s+name="apple-mobile-web-app-title"\s+content="Mypeless 麦">/);
+  assert.match(html, /<meta\s+name="apple-mobile-web-app-status-bar-style"\s+content="black-translucent">/);
+  assert.match(html, /支持全屏的浏览器进入黑屏会自动全屏；iPhone 建议将本页“添加到主屏幕”，打开即真全屏无地址栏，配合纯黑屏更省电/);
   assert.match(html, /闲置自动黑屏省电（OLED 防烧屏）/);
   assert.match(html, /立即黑屏/);
   assert.match(html, /id="oled-overlay"/);
   assert.match(html, /轻点任意位置唤醒/);
   assert.match(css, /#000000/);
   assert.doesNotMatch(app, /\.style\./, 'app.js should avoid inline style mutations for strict CSP compatibility');
+  assert.match(app, /fullscreenchange/);
+  assert.match(app, /webkitfullscreenchange/);
 
   assert.match(app, /iceServers:\s*\[\]/);
   assert.match(app, /allowCandidate\(/);
   assert.match(app, /lanSDP\(/);
   assert.match(app, /new WebSocket\(url, \[signalProtocol, current\.id\]\)/);
   assert.match(app, /code === 4001/);
+});
+
+test('manifest.webmanifest exists, is valid JSON, and configures standalone pure-black PWA', () => {
+  const manifestUrl = new URL('../public/manifest.webmanifest', import.meta.url);
+  assert.equal(existsSync(fileURLToPath(manifestUrl)), true, 'manifest.webmanifest must exist');
+  const raw = readFileSync(manifestUrl, 'utf8');
+  assert.doesNotMatch(raw, /https?:\/\//i, 'manifest.webmanifest must not reference external URLs');
+  const manifest = JSON.parse(raw);
+  assert.equal(manifest.name, 'Mypeless 手机麦');
+  assert.equal(manifest.short_name, 'Mypeless 麦');
+  assert.equal(manifest.start_url, '/mic');
+  assert.equal(manifest.display, 'standalone');
+  assert.equal(manifest.background_color, '#000000');
+  assert.equal(manifest.theme_color, '#000000');
+});
+
+test('fullscreen helpers support standard and webkit APIs and degrade silently on unsupported or rejected calls', async () => {
+  const unsupportedDoc = { documentElement: {} };
+  assert.equal(getFullscreenElement(unsupportedDoc), null);
+  assert.equal(isFullscreenActive(unsupportedDoc), false);
+  assert.equal(isFullscreenSupported(unsupportedDoc), false);
+  assert.deepEqual(await requestFullscreenSafe(unsupportedDoc.documentElement, unsupportedDoc), {
+    attempted: false,
+    entered: false,
+    alreadyFullscreen: false,
+  });
+  assert.equal(await exitFullscreenSafe(unsupportedDoc), false);
+
+  const disabledDoc = {
+    fullscreenEnabled: false,
+    documentElement: { requestFullscreen: () => Promise.resolve() },
+  };
+  assert.equal(isFullscreenSupported(disabledDoc), false);
+
+  // Non-gesture rejection (e.g. 30s idle auto-blackout) degrades silently without throwing.
+  let rejectedCalls = 0;
+  const rejectedDoc = {
+    fullscreenEnabled: true,
+    fullscreenElement: null,
+    documentElement: {
+      requestFullscreen() {
+        rejectedCalls += 1;
+        return Promise.reject(new DOMException('Permissions check failed', 'NotAllowedError'));
+      },
+    },
+    exitFullscreen() {
+      throw new Error('should not exit when not fullscreen');
+    },
+  };
+  const rejectedCtrl = createBlackoutFullscreenController({ doc: rejectedDoc });
+  const rejectedRes = await rejectedCtrl.requestOnEnter();
+  assert.equal(rejectedCalls, 1);
+  assert.deepEqual(rejectedRes, { attempted: true, entered: false, alreadyFullscreen: false });
+  assert.equal(rejectedCtrl.blackoutEnteredFullscreen, false);
+  assert.deepEqual(rejectedCtrl.handleFullscreenChange({ blackoutActive: true }), { shouldExitBlackout: false });
+  assert.equal(await rejectedCtrl.releaseOnExit(), false);
+
+  // Synchronous throw degrades silently.
+  const throwingDoc = {
+    fullscreenEnabled: true,
+    fullscreenElement: null,
+    documentElement: {
+      requestFullscreen() {
+        throw new TypeError('User gesture required');
+      },
+    },
+  };
+  const throwingCtrl = createBlackoutFullscreenController({ doc: throwingDoc });
+  const throwingRes = await throwingCtrl.requestOnEnter();
+  assert.deepEqual(throwingRes, { attempted: true, entered: false, alreadyFullscreen: false });
+  assert.equal(throwingCtrl.blackoutEnteredFullscreen, false);
+
+  // Safari webkitRequestFullscreen / webkitExitFullscreen (non-Promise legacy path).
+  let webkitReq = 0;
+  let webkitExit = 0;
+  const webkitTarget = {
+    webkitRequestFullscreen() {
+      webkitReq += 1;
+      webkitDoc.webkitFullscreenElement = webkitTarget;
+    },
+  };
+  const webkitDoc = {
+    webkitFullscreenEnabled: true,
+    webkitFullscreenElement: null,
+    documentElement: webkitTarget,
+    webkitExitFullscreen() {
+      webkitExit += 1;
+      webkitDoc.webkitFullscreenElement = null;
+    },
+  };
+  assert.equal(isFullscreenSupported(webkitDoc), true);
+  const webkitCtrl = createBlackoutFullscreenController({ doc: webkitDoc });
+  const webkitRes = await webkitCtrl.requestOnEnter();
+  assert.equal(webkitReq, 1);
+  assert.equal(webkitRes.entered, true);
+  assert.equal(webkitCtrl.blackoutEnteredFullscreen, true);
+  assert.equal(isFullscreenActive(webkitDoc), true);
+  assert.equal(await webkitCtrl.releaseOnExit(), true);
+  assert.equal(webkitExit, 1);
+  assert.equal(webkitCtrl.blackoutEnteredFullscreen, false);
+  assert.equal(isFullscreenActive(webkitDoc), false);
+});
+
+test('blackout fullscreen controller tracks ownership, preserves pre-existing fullscreen, and exits blackout on fullscreenchange', async () => {
+  // 1. Blackout enters fullscreen -> wake exits fullscreen and resets flag.
+  let reqCount = 0;
+  let exitCount = 0;
+  const target = {
+    requestFullscreen() {
+      reqCount += 1;
+      doc.fullscreenElement = target;
+      return Promise.resolve();
+    },
+  };
+  const doc = {
+    fullscreenEnabled: true,
+    fullscreenElement: null,
+    documentElement: target,
+    exitFullscreen() {
+      exitCount += 1;
+      doc.fullscreenElement = null;
+      return Promise.resolve();
+    },
+  };
+  const ctrl = createBlackoutFullscreenController({ doc });
+  const enterRes = await ctrl.requestOnEnter();
+  assert.equal(reqCount, 1);
+  assert.equal(enterRes.entered, true);
+  assert.equal(ctrl.blackoutEnteredFullscreen, true);
+  assert.deepEqual(ctrl.handleFullscreenChange({ blackoutActive: true }), { shouldExitBlackout: false });
+
+  assert.equal(await ctrl.releaseOnExit(), true);
+  assert.equal(exitCount, 1);
+  assert.equal(ctrl.blackoutEnteredFullscreen, false);
+  // Repeated exit is a safe no-op.
+  assert.equal(await ctrl.releaseOnExit(), false);
+  assert.equal(exitCount, 1);
+
+  // 2. User exits fullscreen via Esc / Android Back while in blackout -> triggers blackout exit.
+  await ctrl.requestOnEnter();
+  assert.equal(ctrl.blackoutEnteredFullscreen, true);
+  doc.fullscreenElement = null;
+  assert.deepEqual(ctrl.handleFullscreenChange({ blackoutActive: true }), { shouldExitBlackout: true });
+  assert.equal(ctrl.blackoutEnteredFullscreen, false);
+  // Subsequent releaseOnExit does not call exitFullscreen again.
+  assert.equal(await ctrl.releaseOnExit(), false);
+  assert.equal(exitCount, 1);
+
+  // 3. Pre-existing fullscreen is NOT exited when blackout wakes, but exiting fullscreen via Esc still exits blackout.
+  doc.fullscreenElement = target;
+  const preRes = await ctrl.requestOnEnter();
+  assert.deepEqual(preRes, { attempted: false, entered: false, alreadyFullscreen: true });
+  assert.equal(reqCount, 2, 'should not re-request fullscreen when already fullscreen');
+  assert.equal(ctrl.blackoutEnteredFullscreen, false);
+  assert.equal(await ctrl.releaseOnExit(), false);
+  assert.equal(exitCount, 1, 'must not exit user pre-existing fullscreen on wake');
+  assert.equal(doc.fullscreenElement, target);
+
+  // Re-enter blackout while already fullscreen, then user presses Esc.
+  await ctrl.requestOnEnter();
+  doc.fullscreenElement = null;
+  assert.deepEqual(ctrl.handleFullscreenChange({ blackoutActive: true }), { shouldExitBlackout: true });
+
+  // 4. Stale requestFullscreen resolving after blackout already exited cleans up fullscreen.
+  let resolveSlow;
+  const slowTarget = {
+    requestFullscreen() {
+      return new Promise(resolve => {
+        resolveSlow = () => {
+          slowDoc.fullscreenElement = slowTarget;
+          resolve();
+        };
+      });
+    },
+  };
+  let slowExitCount = 0;
+  const slowDoc = {
+    fullscreenEnabled: true,
+    fullscreenElement: null,
+    documentElement: slowTarget,
+    exitFullscreen() {
+      slowExitCount += 1;
+      slowDoc.fullscreenElement = null;
+      return Promise.resolve();
+    },
+  };
+  const slowCtrl = createBlackoutFullscreenController({ doc: slowDoc });
+  const pendingPromise = slowCtrl.requestOnEnter();
+  assert.equal(slowCtrl.blackoutEnteredFullscreen, true);
+  // User wakes up before requestFullscreen resolves.
+  await slowCtrl.releaseOnExit();
+  assert.equal(slowCtrl.blackoutEnteredFullscreen, false);
+  resolveSlow();
+  const staleRes = await pendingPromise;
+  assert.equal(staleRes.stale, true);
+  assert.equal(slowExitCount, 1);
+  assert.equal(slowDoc.fullscreenElement, null);
+});
+
+test('standalone display mode detection and fullscreen tip copy adapt for PWA standalone vs browser', () => {
+  assert.equal(isStandaloneDisplayMode({}, {}), false);
+  assert.equal(isStandaloneDisplayMode({}, { standalone: true }), true);
+  assert.equal(
+    isStandaloneDisplayMode({ matchMedia: query => ({ matches: query === '(display-mode: standalone)' }) }, {}),
+    true,
+  );
+  assert.equal(
+    isStandaloneDisplayMode({ matchMedia: query => ({ matches: query === '(display-mode: fullscreen)' }) }, {}),
+    true,
+  );
+  assert.equal(
+    isStandaloneDisplayMode({ matchMedia: () => ({ matches: false }) }, { standalone: false }),
+    false,
+  );
+  assert.equal(fullscreenTipText({ standalone: false }), FULLSCREEN_TIP_DEFAULT);
+  assert.equal(fullscreenTipText({ standalone: true }), FULLSCREEN_TIP_STANDALONE);
+  assert.equal(FULLSCREEN_TIP_STANDALONE, '当前已处于全屏独立模式');
 });
 
 test('worker routes /, /m, and /mic to mic.html and all referenced public assets exist', async () => {
@@ -276,12 +511,22 @@ test('worker routes /, /m, and /mic to mic.html and all referenced public assets
     assert.match(body, /在 Mac 上打开 Mypeless → 首页 → 局域网手机麦，扫码即可自动进入/, path);
   }
 
-  for (const asset of ['/style.css', '/app.js', '/ui-state.js', '/pcm.js', '/pcm-worklet.js', '/room.js', '/lan.js']) {
+  for (const asset of [
+    '/manifest.webmanifest',
+    '/style.css',
+    '/app.js',
+    '/ui-state.js',
+    '/pcm.js',
+    '/pcm-worklet.js',
+    '/room.js',
+    '/lan.js',
+  ]) {
     const res = await worker.fetch(new Request(`https://mypeless.ybbapp.com${asset}`), env);
     assert.equal(res.status, 200, asset);
   }
 
   const headers = readFileSync(new URL('../public/_headers', import.meta.url), 'utf8');
   assert.match(headers, /Referrer-Policy:\s*no-referrer/);
-  assert.match(headers, /Permissions-Policy:.*microphone=\(self\).*screen-wake-lock=\(self\)/);
+  assert.match(headers, /Permissions-Policy:.*microphone=\(self\).*screen-wake-lock=\(self\).*fullscreen=\(self\)/);
+  assert.match(headers, /\/manifest\.webmanifest\s*\n\s*Content-Type:\s*application\/manifest\+json/i);
 });

@@ -9,9 +9,12 @@ import {
   OLED_SHIFT_ROWS,
   activeBarCount,
   computePixelShift,
+  createBlackoutFullscreenController,
   deriveBlackoutState,
   deriveViewModel,
   frameLevel,
+  fullscreenTipText,
+  isStandaloneDisplayMode,
   parsePairingInput,
   readAutoBlackoutPref,
   smoothLevel,
@@ -26,6 +29,11 @@ const oledHint = el('oled-hint');
 const oledStatus = el('oled-status');
 const oledAutoToggle = el('oled-auto');
 const oledNowBtn = el('oled-now');
+const fullscreenTip = el('fullscreen-tip');
+const blackoutFullscreen = createBlackoutFullscreenController({
+  doc: document,
+  target: document.documentElement,
+});
 const themeColorMetas = Array.from(document.querySelectorAll('meta[name="theme-color"]'))
   .map(meta => ({ meta, defaultContent: meta.getAttribute('content') ?? '' }));
 
@@ -59,6 +67,20 @@ let oledShiftStep = 0;
 let suppressClicksUntil = 0;
 
 oledAutoToggle.checked = autoBlackoutEnabled;
+
+function syncFullscreenTip() {
+  if (!fullscreenTip) return;
+  const standalone = isStandaloneDisplayMode(window, navigator);
+  fullscreenTip.textContent = fullscreenTipText({ standalone });
+  fullscreenTip.dataset.standalone = String(standalone);
+}
+
+syncFullscreenTip();
+try {
+  window.matchMedia?.('(display-mode: standalone)')?.addEventListener?.('change', syncFullscreenTip);
+} catch {
+  // Ignore browsers without matchMedia change listeners.
+}
 
 function readCode() {
   return parsePairingInput(location.hash);
@@ -181,6 +203,7 @@ function enterBlackout() {
   const bs = currentBlackoutState();
   if (!bs.eligible || oledActive) return;
   oledActive = true;
+  void blackoutFullscreen.requestOnEnter();
   clearIdleTimer();
   resetMeter();
 
@@ -212,6 +235,7 @@ function enterBlackout() {
 
 function exitBlackout({ resetIdle = false } = {}) {
   clearShiftTimer();
+  const wasActive = oledActive;
   if (oledActive) {
     oledActive = false;
     document.documentElement.classList.remove('oled-blackout');
@@ -225,6 +249,9 @@ function exitBlackout({ resetIdle = false } = {}) {
     } else {
       updateMeterStateText();
     }
+  }
+  if (wasActive || blackoutFullscreen.blackoutEnteredFullscreen) {
+    void blackoutFullscreen.releaseOnExit();
   }
   if (resetIdle) armIdleTimer({ reset: true });
   else if (!currentBlackoutState().shouldAutoArm) clearIdleTimer();
@@ -817,6 +844,18 @@ function wakeFromBlackout(event) {
 oledOverlay.addEventListener('pointerdown', wakeFromBlackout);
 oledOverlay.addEventListener('click', wakeFromBlackout);
 oledOverlay.addEventListener('touchstart', wakeFromBlackout, { passive: false });
+
+function handleFullscreenChange() {
+  const { shouldExitBlackout } = blackoutFullscreen.handleFullscreenChange({
+    blackoutActive: oledActive,
+  });
+  if (shouldExitBlackout && oledActive) {
+    exitBlackout({ resetIdle: true });
+  }
+}
+
+document.addEventListener('fullscreenchange', handleFullscreenChange);
+document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
 
 document.addEventListener('click', event => {
   if (performance.now() < suppressClicksUntil) {
