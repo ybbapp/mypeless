@@ -15,7 +15,7 @@ import (
 const (
 	capsuleWindowWidth        = 520
 	capsuleCompactHeight      = 84
-	capsuleWindowHeight       = 172
+	capsuleWindowHeight       = 200
 	capsuleManualCopyHeight   = 200
 	capsuleScreenBottomMargin = 10
 )
@@ -27,14 +27,13 @@ func capsuleNeedsManualCopy(cs domain.CapsuleState) bool {
 }
 
 // capsuleHasSubtitleArea reports whether the capsule needs vertical space for
-// live streaming subtitles or a polishing draft preview.
+// live streaming subtitles, a polishing draft preview, or streaming AI output.
 func capsuleHasSubtitleArea(cs domain.CapsuleState) bool {
-	if strings.TrimSpace(cs.PartialText) == "" {
-		return false
-	}
 	switch cs.Phase {
-	case domain.CapsuleListening, domain.CapsuleTranscribing, domain.CapsulePolishing:
-		return true
+	case domain.CapsuleListening, domain.CapsuleTranscribing:
+		return strings.TrimSpace(cs.PartialText) != ""
+	case domain.CapsulePolishing:
+		return strings.TrimSpace(cs.PolishedText) != "" || strings.TrimSpace(cs.PartialText) != ""
 	default:
 		return false
 	}

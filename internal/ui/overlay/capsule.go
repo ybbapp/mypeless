@@ -2,6 +2,7 @@ package overlay
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"github.com/egoist/mygo/style"
@@ -122,7 +123,7 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 						if manualCopy {
 							attrs = append(attrs, style.MinWidth(440))
 						} else if expanded {
-							attrs = append(attrs, style.MinWidth(420))
+							attrs = append(attrs, style.MinWidth(460))
 						}
 						return style.Of(attrs...)
 					})).
@@ -175,6 +176,9 @@ func capsuleSurfaceColors(cs domain.CapsuleState) (bg, border style.Color) {
 		}
 		return colorPillBg, colorPillListenBdr
 	case domain.CapsulePolishing:
+		if cs.Mode == domain.HotkeyTranslate {
+			return colorPillBg, colorPillTransBdr
+		}
 		return colorPillBg, colorPillPolishBdr
 	case domain.CapsuleError:
 		return colorPillErrorBg, colorPillErrorBdr
@@ -341,16 +345,18 @@ func renderCapsuleListening(
 		})
 	})
 
-	// Smooth live streaming subtitle area when STT emits partial transcripts.
+	// Smooth 3-line rolling live subtitle area when STT emits partial transcripts.
 	ui.Show(hasPartial, func() {
-		renderCapsuleTranscriptPane(
-			func() string { return tr.T(lang(), "capsule.liveTranscript") },
-			colorLiveTagBg,
-			colorLiveTagText,
-			func() string { return formatTrailingTranscript(snapSig.Get().Capsule.PartialText, 165) },
-			style.Palette.Text,
-			3,
-		)
+		renderCapsuleTranscriptPane(transcriptPaneSpec{
+			tagText: func() string { return tr.T(lang(), "capsule.liveTranscript") },
+			tagBg:   func() style.Color { return colorLiveTagBg },
+			tagBdr:  func() style.Color { return style.Transparent },
+			tagFg:   func() style.Color { return colorLiveTagText },
+			modelFn: func() (string, bool) { return resolveCapsuleModelBadge(snapSig.Get()) },
+			textFn:  func() string { return snapSig.Get().Capsule.PartialText },
+			textCol: func() style.Color { return style.Palette.Text },
+			oldCol:  func() style.Color { return colorTranscriptOld },
+		})
 	})
 }
 
@@ -402,14 +408,16 @@ func renderCapsuleTranscribing(
 
 	// Preserve any live transcript while finalizing transcription to avoid flicker.
 	ui.Show(hasPartial, func() {
-		renderCapsuleTranscriptPane(
-			func() string { return tr.T(lang(), "capsule.liveTranscript") },
-			colorChipBg,
-			style.Palette.TextMuted,
-			func() string { return formatTrailingTranscript(snapSig.Get().Capsule.PartialText, 165) },
-			colorTextSoft,
-			2,
-		)
+		renderCapsuleTranscriptPane(transcriptPaneSpec{
+			tagText: func() string { return tr.T(lang(), "capsule.liveTranscript") },
+			tagBg:   func() style.Color { return colorChipBg },
+			tagBdr:  func() style.Color { return colorChipBorder },
+			tagFg:   func() style.Color { return style.Palette.TextMuted },
+			modelFn: func() (string, bool) { return resolveCapsuleModelBadge(snapSig.Get()) },
+			textFn:  func() string { return snapSig.Get().Capsule.PartialText },
+			textCol: func() style.Color { return colorTextSoft },
+			oldCol:  func() style.Color { return colorTranscriptSoftOld },
+		})
 	})
 }
 
@@ -423,8 +431,15 @@ func renderCapsulePolishing(
 	canSkip := func() bool {
 		return snapSig.Get().Capsule.CanSkipPolish
 	}
-	hasDraft := func() bool {
-		return strings.TrimSpace(snapSig.Get().Capsule.PartialText) != ""
+	isTranslate := func() bool {
+		return snapSig.Get().Capsule.Mode == domain.HotkeyTranslate
+	}
+	isStreaming := func() bool {
+		return strings.TrimSpace(snapSig.Get().Capsule.PolishedText) != ""
+	}
+	hasBody := func() bool {
+		cs := snapSig.Get().Capsule
+		return strings.TrimSpace(cs.PolishedText) != "" || strings.TrimSpace(cs.PartialText) != ""
 	}
 
 	ui.Row().Style(
@@ -443,7 +458,12 @@ func renderCapsulePolishing(
 			style.NoShrink(true),
 		).Children(func() {
 			SparklePulse()
-			ui.Text(func() string { return tr.T(lang(), "capsule.polishing") }).
+			ui.Text(func() string {
+				if isTranslate() {
+					return tr.T(lang(), "capsule.translating")
+				}
+				return tr.T(lang(), "capsule.polishing")
+			}).
 				Style(
 					style.FontSize(13),
 					style.FontWeight(style.Semibold),
@@ -513,26 +533,99 @@ func renderCapsulePolishing(
 		})
 	})
 
-	// Raw draft preview while AI polishes so user can decide to skip with Space.
-	ui.Show(hasDraft, func() {
-		renderCapsuleTranscriptPane(
-			func() string { return tr.T(lang(), "capsule.polishDraft") },
-			colorDraftTagBg,
-			colorDraftTagText,
-			func() string { return formatTrailingTranscript(snapSig.Get().Capsule.PartialText, 165) },
-			colorTextSoft,
-			2,
-		)
+	// Show raw draft before the first AI token arrives, then switch smoothly to
+	// streaming polished/translated text with a breathing caret.
+	ui.Show(hasBody, func() {
+		renderCapsuleTranscriptPane(transcriptPaneSpec{
+			tagText: func() string {
+				if isStreaming() {
+					if isTranslate() {
+						return tr.T(lang(), "capsule.aiTranslateTag")
+					}
+					return tr.T(lang(), "capsule.aiPolishTag")
+				}
+				return tr.T(lang(), "capsule.polishDraft")
+			},
+			tagBg: func() style.Color {
+				if isStreaming() {
+					if isTranslate() {
+						return colorTranslateTagBg
+					}
+					return colorAIStreamTagBg
+				}
+				return colorDraftTagBg
+			},
+			tagBdr: func() style.Color {
+				if isStreaming() {
+					if isTranslate() {
+						return colorTranslateTagBdr
+					}
+					return colorAIStreamTagBdr
+				}
+				return colorDraftTagBdr
+			},
+			tagFg: func() style.Color {
+				if isStreaming() {
+					if isTranslate() {
+						return colorTranslateTagFg
+					}
+					return colorAIStreamTagFg
+				}
+				return colorDraftTagText
+			},
+			tagSparkle: isStreaming,
+			modelFn:    func() (string, bool) { return resolveCapsuleModelBadge(snapSig.Get()) },
+			textFn: func() string {
+				cs := snapSig.Get().Capsule
+				if strings.TrimSpace(cs.PolishedText) != "" {
+					return cs.PolishedText
+				}
+				return cs.PartialText
+			},
+			textCol: func() style.Color {
+				if isStreaming() {
+					return style.Palette.Text
+				}
+				return colorTextSoft
+			},
+			oldCol: func() style.Color {
+				if isStreaming() {
+					return colorTranscriptOld
+				}
+				return colorTranscriptSoftOld
+			},
+			showCursor: isStreaming,
+			cursorCol: func() style.Color {
+				if isTranslate() {
+					return colorTranslateTagFg
+				}
+				return colorPolishAccent
+			},
+		})
 	})
 }
 
-func renderCapsuleTranscriptPane(
-	tagText func() string,
-	tagBg, tagFg style.Color,
-	textFn func() string,
-	textColor style.Color,
-	maxLines int,
-) {
+type transcriptPaneSpec struct {
+	tagText    func() string
+	tagBg      func() style.Color
+	tagBdr     func() style.Color
+	tagFg      func() style.Color
+	tagSparkle func() bool
+	modelFn    func() (label string, isAI bool)
+	textFn     func() string
+	textCol    func() style.Color
+	oldCol     func() style.Color
+	showCursor func() bool
+	cursorCol  func() style.Color
+}
+
+func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
+	winMemo := ui.NewMemoFunc(func() transcriptWindow {
+		return wrapTranscriptWindow(spec.textFn(), capsuleTranscriptMaxCols, capsuleTranscriptMaxLines)
+	}, func(a, b transcriptWindow) bool {
+		return a.Scrolled == b.Scrolled && slices.Equal(a.Lines, b.Lines)
+	})
+
 	// Subtle internal hairline divider.
 	ui.Box().Style(
 		style.Height(1),
@@ -540,39 +633,175 @@ func renderCapsuleTranscriptPane(
 		style.Background(colorDivider),
 	)
 
-	ui.Row().Style(
-		style.Direction(style.Horizontal),
-		style.Align(style.Start),
-		style.Padding(8, 14, 11, 14),
-		style.Gap(8),
+	ui.Column().Style(
+		style.Align(style.Stretch),
+		style.Padding(7, 14, 11, 14),
+		style.Gap(6),
 	).Children(func() {
-		ui.Box().Style(
-			style.Padding(2, 6),
-			style.MarginTop(2),
-			style.Radius(5),
-			style.Background(tagBg),
-			style.NoShrink(true),
+		// Top metadata row: left phase/stream badge + right compact model info badge.
+		ui.Row().Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Justify(style.SpaceBetween),
+			style.Gap(8),
 		).Children(func() {
-			ui.Text(tagText).Style(
-				style.FontSize(10),
-				style.FontWeight(style.Semibold),
-				style.TextColor(tagFg),
-				style.NoWrap(true),
-				style.MaxLines(1),
-			)
+			// Left status badge.
+			ui.Row().Style(
+				style.Direction(style.Horizontal),
+				style.Align(style.Center),
+				style.Gap(4),
+				style.Padding(2, 7),
+				style.Radius(6),
+				style.BorderWidth(1),
+				style.NoShrink(true),
+				style.Dynamic(func() style.Attr {
+					return style.Of(
+						style.Background(spec.tagBg()),
+						style.BorderColor(spec.tagBdr()),
+					)
+				}),
+			).Children(func() {
+				if spec.tagSparkle != nil {
+					ui.Show(spec.tagSparkle, func() {
+						ui.DynamicOn(spec.tagFg, func(fg style.Color) {
+							drawIcon(iconSparkle, 9.5, fg)
+						})
+					})
+				}
+				ui.Text(spec.tagText).Style(
+					style.FontSize(10),
+					style.FontWeight(style.Semibold),
+					style.NoWrap(true),
+					style.MaxLines(1),
+					style.Dynamic(func() style.Attr {
+						return style.TextColor(spec.tagFg())
+					}),
+				)
+			})
+
+			// Right compact model info badge (AI model preferred, STT model fallback).
+			if spec.modelFn != nil {
+				hasModel := func() bool {
+					lbl, _ := spec.modelFn()
+					return lbl != ""
+				}
+				ui.Show(hasModel, func() {
+					capsuleModelBadge(spec.modelFn)
+				})
+			}
 		})
 
-		ui.Text(textFn).
-			Style(
-				style.FontSize(13.5),
-				style.LineHeight(1.42),
-				style.TextColor(textColor),
-				style.Grow(1),
-				style.Width(0),
-				style.MaxLines(maxLines),
-				style.Ellipsis("…"),
-			)
+		// Rolling 3-line subtitle viewport: each line is an independent MaxLines(1)
+		// row so text never reflows unexpectedly across lines; when scrolled, line 0
+		// gently softens so eyes naturally track the active bottom line.
+		ui.Column().Style(
+			style.Align(style.Stretch),
+			style.Gap(2),
+		).Children(func() {
+			for idx := range capsuleTranscriptMaxLines {
+				lineIdx := idx
+				ui.Show(func() bool {
+					return lineIdx < len(winMemo.Get().Lines)
+				}, func() {
+					ui.Row().Style(
+						style.Direction(style.Horizontal),
+						style.Align(style.Center),
+						style.Gap(2),
+					).Children(func() {
+						ui.Text(func() string {
+							lines := winMemo.Get().Lines
+							if lineIdx < len(lines) {
+								return lines[lineIdx]
+							}
+							return ""
+						}).Style(
+							style.FontSize(13.5),
+							style.LineHeight(1.38),
+							style.SingleLine(true),
+							style.MaxLines(1),
+							style.Ellipsis("…"),
+							style.Shrink(1),
+							style.Dynamic(func() style.Attr {
+								if lineIdx == 0 && winMemo.Get().Scrolled {
+									return style.TextColor(spec.oldCol())
+								}
+								return style.TextColor(spec.textCol())
+							}),
+						)
+
+						if spec.showCursor != nil {
+							ui.Show(func() bool {
+								if !spec.showCursor() {
+									return false
+								}
+								lines := winMemo.Get().Lines
+								return len(lines) > 0 && lineIdx == len(lines)-1
+							}, func() {
+								StreamingCursor(spec.cursorCol)
+							})
+						}
+					})
+				})
+			}
+		})
 	})
+}
+
+func capsuleModelBadge(modelFn func() (label string, isAI bool)) {
+	ui.Row().
+		Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Gap(4),
+			style.Padding(2, 7),
+			style.Radius(999),
+			style.BorderWidth(1),
+			style.NoShrink(true),
+			style.Dynamic(func() style.Attr {
+				_, isAI := modelFn()
+				if isAI {
+					return style.Of(
+						style.Background(colorModelAIBg),
+						style.BorderColor(colorModelAIBdr),
+					)
+				}
+				return style.Of(
+					style.Background(colorChipBg),
+					style.BorderColor(colorChipBorder),
+				)
+			}),
+		).
+		Children(func() {
+			ui.DynamicOn(func() bool {
+				_, isAI := modelFn()
+				return isAI
+			}, func(isAI bool) {
+				if isAI {
+					drawIcon(iconSparkle, 9.5, colorModelAIFg)
+				} else {
+					drawIcon(iconMic, 9.5, style.Palette.TextMuted)
+				}
+			})
+
+			ui.Text(func() string {
+				lbl, _ := modelFn()
+				return lbl
+			}).Style(
+				style.FontSize(10.5),
+				style.FontWeight(style.Medium),
+				style.SingleLine(true),
+				style.MaxLines(1),
+				style.MaxWidth(220),
+				style.Ellipsis("…"),
+				style.Dynamic(func() style.Attr {
+					_, isAI := modelFn()
+					if isAI {
+						return style.TextColor(colorModelAIFg)
+					}
+					return style.TextColor(style.Palette.TextMuted)
+				}),
+			)
+		})
 }
 
 func renderCapsuleInjecting(tr *i18n.Translator, lang func() domain.Language) {

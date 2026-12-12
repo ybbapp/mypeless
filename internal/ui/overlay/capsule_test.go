@@ -553,3 +553,240 @@ func TestCapsuleManualCopyPopoverInteractions(t *testing.T) {
 
 	assertCleanReactivity(t, tester)
 }
+
+func TestWrapTranscriptWindowRollingAndMixedLanguages(t *testing.T) {
+	// 1. <= 3 lines stays un-scrolled.
+	short := wrapTranscriptWindow("你好世界，今天天气不错", 20, 3)
+	if short.Scrolled {
+		t.Fatalf("expected short text not scrolled, got %+v", short)
+	}
+	if len(short.Lines) != 2 || short.Lines[0] != "你好世界，今天天气不" || short.Lines[1] != "错" {
+		t.Fatalf("unexpected short wrap: %+v", short.Lines)
+	}
+
+	// 2. Growing past 3 lines scrolls out only whole line 1 while keeping lines 2-3 stable.
+	base := "The quick brown fox jumps over the lazy dog"
+	w3 := wrapTranscriptWindow(base, 15, 3)
+	if w3.Scrolled {
+		t.Fatalf("expected 3 lines not scrolled, got %+v", w3)
+	}
+	want3 := []string{"The quick brown", "fox jumps over", "the lazy dog"}
+	if len(w3.Lines) != 3 || w3.Lines[0] != want3[0] || w3.Lines[1] != want3[1] || w3.Lines[2] != want3[2] {
+		t.Fatalf("got %q, want %q", w3.Lines, want3)
+	}
+
+	w4 := wrapTranscriptWindow(base+" and runs away", 15, 3)
+	if !w4.Scrolled {
+		t.Fatalf("expected 4 lines to set Scrolled=true, got %+v", w4)
+	}
+	want4 := []string{"fox jumps over", "the lazy dog", "and runs away"}
+	if len(w4.Lines) != 3 || w4.Lines[0] != want4[0] || w4.Lines[1] != want4[1] || w4.Lines[2] != want4[2] {
+		t.Fatalf("expected whole-line scroll keeping prior lines stable: got %q, want %q", w4.Lines, want4)
+	}
+
+	// 3. Mixed CJK + English avoids splitting English words mid-word.
+	mixed := wrapTranscriptWindow("请帮我把 Mypeless 的 streaming 功能上线", 16, 3)
+	if !mixed.Scrolled {
+		t.Fatalf("expected mixed text to scroll to latest 3 lines, got %+v", mixed)
+	}
+	wantMixed := []string{"Mypeless 的", "streaming 功能上", "线"}
+	if len(mixed.Lines) != 3 || mixed.Lines[0] != wantMixed[0] || mixed.Lines[1] != wantMixed[1] || mixed.Lines[2] != wantMixed[2] {
+		t.Fatalf("mixed wrap split word unexpectedly: got %q, want %q", mixed.Lines, wantMixed)
+	}
+
+	// 4. Respects explicit \n and \r\n newlines and skips empty lines.
+	multi := wrapTranscriptWindow("第一点：接口对齐\r\n\r\n第二点：灰度发布\n第三点：观察延迟\n第四点：全量上线\n", 56, 3)
+	if !multi.Scrolled {
+		t.Fatalf("expected 4 newline-separated items to scroll, got %+v", multi)
+	}
+	wantMulti := []string{"第二点：灰度发布", "第三点：观察延迟", "第四点：全量上线"}
+	if len(multi.Lines) != 3 || multi.Lines[0] != wantMulti[0] || multi.Lines[1] != wantMulti[1] || multi.Lines[2] != wantMulti[2] {
+		t.Fatalf("newline wrap got %q, want %q", multi.Lines, wantMulti)
+	}
+
+	// 5. Oversized contiguous ASCII token wraps cleanly without overflowing maxCols.
+	longTok := wrapTranscriptWindow("abcdefghijklmnopqrstuvwxyz", 10, 3)
+	if longTok.Scrolled || len(longTok.Lines) != 3 || longTok.Lines[0] != "abcdefghij" || longTok.Lines[1] != "klmnopqrst" || longTok.Lines[2] != "uvwxyz" {
+		t.Fatalf("oversized token wrap got %+v", longTok)
+	}
+}
+
+func TestCapsulePolishingStreamingTranslateAndSkip(t *testing.T) {
+	settings := domain.DefaultSettings()
+	settings.Language = domain.LanguageChinese
+	settings.Theme = domain.ThemeDark
+	settings.AutoPolish = true
+
+	ctrl := newFakeController(domain.AppSnapshot{
+		Settings: settings,
+		Capsule: domain.CapsuleState{
+			Phase:         domain.CapsulePolishing,
+			Mode:          domain.HotkeyPTT,
+			CanSkipPolish: true,
+			PartialText:   "嗯就是说这个版本我们可以先灰度发布然后观察一下延迟指标",
+			AIProvider:    "deepseek",
+			AIModel:       "deepseek-chat",
+			STTModel:      "Apple Speech",
+		},
+	})
+
+	tester := ui.NewTesterWith(
+		NewCapsuleView(ctrl, &i18n.Translator{}),
+		capsuleWindowWidth,
+		capsuleWindowHeight,
+		ui.TesterOptions{Dark: true},
+	)
+
+	// 1. Before first AI token arrives: shows Draft badge, raw draft text, AI model badge, no streaming cursor.
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("正在润色…") &&
+			tester.HasText("原稿") &&
+			tester.HasText("DeepSeek · deepseek-chat") &&
+			tester.HasText("嗯就是说这个版本") &&
+			!tester.HasText("AI 润色") &&
+			!tester.HasText("Streaming cursor")
+	})
+
+	// 2. First AI token streams in: switches smoothly to AI Polish badge + PolishedText + breathing cursor.
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Capsule.PolishedText = "这个版本可以先进行灰度发布，\n随后重点观察首字延迟和整体耗时，\n确认稳定后再推进全量上线，\n并同步更新发布记录。"
+	})
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("AI 润色") &&
+			!tester.HasText("原稿") &&
+			tester.HasText("Streaming cursor") &&
+			tester.HasText("随后重点观察首字延迟和整体耗时，") &&
+			tester.HasText("确认稳定后再推进全量上线，") &&
+			tester.HasText("并同步更新发布记录。") &&
+			!tester.HasText("这个版本可以先进行灰度发布，")
+	})
+	tester.Advance(140 * time.Millisecond)
+
+	// Space skip button remains interactive during streaming.
+	if err := tester.Click("按 Space 跳过润色直接上屏"); err != nil {
+		t.Fatalf("click skip polish during streaming: %v", err)
+	}
+	waitCond(t, time.Second, func() bool {
+		return ctrl.SkipPolishCalls() == 1
+	})
+
+	// 3. Translate mode shows translating header & AI Translate badge.
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Capsule.Mode = domain.HotkeyTranslate
+		s.Capsule.PolishedText = "Let's roll out this release gradually and monitor latency."
+	})
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("正在翻译…") &&
+			tester.HasText("AI 翻译") &&
+			tester.HasText("Let's roll out this release gradually")
+	})
+
+	// 4. capsuleHasSubtitleArea expands when only PolishedText is present.
+	onlyPolished := domain.CapsuleState{
+		Phase:        domain.CapsulePolishing,
+		PolishedText: "Polished output",
+	}
+	if !capsuleHasSubtitleArea(onlyPolished) {
+		t.Fatal("expected capsuleHasSubtitleArea=true when PolishedText is non-empty")
+	}
+	if _, h := desiredCapsuleSize(onlyPolished); h != capsuleWindowHeight {
+		t.Fatalf("expected expanded height %d for PolishedText, got %d", capsuleWindowHeight, h)
+	}
+
+	assertCleanReactivity(t, tester)
+}
+
+func TestCapsuleModelBadgesAndLongNameTruncation(t *testing.T) {
+	// 1. Unit checks for resolveCapsuleModelBadge priority & formatting.
+	if lbl, isAI := resolveCapsuleModelBadge(domain.AppSnapshot{
+		Settings: domain.Settings{AutoPolish: true},
+		Capsule: domain.CapsuleState{
+			Phase:      domain.CapsuleListening,
+			AIProvider: "openai",
+			AIModel:    "gpt-4o-mini",
+			STTModel:   "Apple Speech",
+		},
+	}); lbl != "OpenAI · gpt-4o-mini" || !isAI {
+		t.Fatalf("expected OpenAI · gpt-4o-mini (AI), got %q isAI=%v", lbl, isAI)
+	}
+
+	if lbl, isAI := resolveCapsuleModelBadge(domain.AppSnapshot{
+		Settings: domain.Settings{AutoPolish: false},
+		Capsule: domain.CapsuleState{
+			Phase:    domain.CapsuleListening,
+			Mode:     domain.HotkeyPTT,
+			AIModel:  "gpt-4o-mini",
+			STTModel: "Apple Speech",
+		},
+	}); lbl != "Apple Speech" || isAI {
+		t.Fatalf("expected STT fallback Apple Speech when AutoPolish=false, got %q isAI=%v", lbl, isAI)
+	}
+
+	if lbl, isAI := resolveCapsuleModelBadge(domain.AppSnapshot{
+		Settings: domain.Settings{AutoPolish: false},
+		Capsule: domain.CapsuleState{
+			Phase:      domain.CapsuleListening,
+			Mode:       domain.HotkeyTranslate,
+			AIProvider: "custom",
+			AIModel:    "qwen2.5-72b",
+			STTModel:   "whisper-1",
+		},
+	}); lbl != "qwen2.5-72b" || !isAI {
+		t.Fatalf("expected custom AI model qwen2.5-72b in translate mode, got %q isAI=%v", lbl, isAI)
+	}
+
+	// 2. Render Listening -> Transcribing -> Polishing with model badge transitions and overlong model name.
+	settings := domain.DefaultSettings()
+	settings.Language = domain.LanguageEnglish
+	settings.Theme = domain.ThemeLight
+	settings.AutoPolish = false
+
+	ctrl := newFakeController(domain.AppSnapshot{
+		Settings: settings,
+		Capsule: domain.CapsuleState{
+			Phase:       domain.CapsuleListening,
+			Mode:        domain.HotkeyPTT,
+			Levels:      []float32{0.3, 0.7, 0.5},
+			Duration:    5 * time.Second,
+			PartialText: "Testing pure dictation model badge",
+			STTModel:    "whisper-1",
+		},
+	})
+
+	tester := ui.NewTesterWith(
+		NewCapsuleView(ctrl, &i18n.Translator{}),
+		capsuleWindowWidth,
+		capsuleWindowHeight,
+		ui.TesterOptions{Dark: false},
+	)
+
+	// Pure dictation shows STT model badge.
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("whisper-1")
+	})
+
+	// Enable AutoPolish with a very long model name in Transcribing -> renders without clipping window perimeter.
+	longModel := "anthropic/claude-3.7-sonnet-20250219-extended-thinking-preview-super-long-name"
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Settings.AutoPolish = true
+		s.Capsule.Phase = domain.CapsuleTranscribing
+		s.Capsule.AIProvider = "openrouter"
+		s.Capsule.AIModel = longModel
+	})
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("OpenRouter · " + longModel)
+	})
+	tester.Advance(100 * time.Millisecond)
+
+	// Confirm the capsule stays cleanly within transparent bounds despite the overlong model name.
+	img := tester.Image()
+	b := img.Bounds()
+	if px := img.RGBAAt(b.Max.X-2, b.Min.Y+2); px.A != 0 {
+		t.Fatalf("overlong model name broke transparent corner alpha=%d", px.A)
+	}
+	if px := img.RGBAAt(b.Max.X-1, b.Min.Y+b.Dy()/2); px.A > 4 {
+		t.Fatalf("overlong model name overflowed right window edge alpha=%d", px.A)
+	}
+
+	assertCleanReactivity(t, tester)
+}
