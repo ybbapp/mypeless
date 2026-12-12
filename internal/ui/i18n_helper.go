@@ -260,7 +260,7 @@ func formatTimestamp(tr *i18n.Translator, lang domain.Language, at, now time.Tim
 	return at.Format("2006-01-02 15:04")
 }
 
-func formatHotkeyBinding(b domain.HotkeyBinding) string {
+func formatHotkeyKeyOnly(b domain.HotkeyBinding) string {
 	if b.Key == "" && len(b.Modifiers) == 0 {
 		return "—"
 	}
@@ -306,6 +306,17 @@ func formatHotkeyBinding(b domain.HotkeyBinding) string {
 		}
 	}
 	return strings.Join(parts, " + ")
+}
+
+func formatHotkeyBinding(b domain.HotkeyBinding) string {
+	key := formatHotkeyKeyOnly(b)
+	if key == "—" {
+		return key
+	}
+	if b.DoubleTap {
+		return "2× " + key
+	}
+	return key
 }
 
 func findHotkeyBinding(cfg domain.HotkeyConfig, mode domain.HotkeyMode) (domain.HotkeyBinding, bool) {

@@ -263,6 +263,14 @@ func formatPrimaryHotkey(hotkeys domain.HotkeyConfig) string {
 			parts = append(parts, "L⌘")
 		case "MetaRight":
 			parts = append(parts, "R⌘")
+		case "ControlLeft":
+			parts = append(parts, "L⌃")
+		case "ControlRight":
+			parts = append(parts, "R⌃")
+		case "ShiftLeft":
+			parts = append(parts, "L⇧")
+		case "ShiftRight":
+			parts = append(parts, "R⇧")
 		default:
 			key := strings.TrimPrefix(binding.Key, "Key")
 			key = strings.TrimPrefix(key, "Digit")
@@ -272,7 +280,11 @@ func formatPrimaryHotkey(hotkeys domain.HotkeyConfig) string {
 	if len(parts) == 0 {
 		return "Fn"
 	}
-	return strings.Join(parts, "")
+	label := strings.Join(parts, "")
+	if binding.DoubleTap {
+		return "2× " + label
+	}
+	return label
 }
 
 func formatCapsuleLangBadge(tr *i18n.Translator, uiLang domain.Language, raw string) string {

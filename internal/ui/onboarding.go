@@ -404,6 +404,7 @@ func renderOnboardingSTTAndHotkey(
 		if !ok {
 			return
 		}
+		next.DoubleTap = cur.DoubleTap
 		next.DoubleTapHold = cur.DoubleTapHold
 		s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
 			cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, next)
@@ -418,6 +419,10 @@ func renderOnboardingSTTAndHotkey(
 				b.Modifiers = []domain.HotkeyModifier{domain.ModifierFn}
 			}
 			b.Toggle = tog
+			if tog {
+				b.DoubleTap = false
+				b.DoubleTapHold = false
+			}
 			cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, b)
 			return cfg
 		})
@@ -443,6 +448,22 @@ func renderOnboardingSTTAndHotkey(
 						Mode:          domain.HotkeyPTT,
 						Modifiers:     []domain.HotkeyModifier{domain.ModifierFn},
 						Toggle:        cur.Toggle,
+						DoubleTap:     cur.DoubleTap,
+						DoubleTapHold: cur.DoubleTapHold,
+					})
+					return cfg
+				})
+				pttRecSig.Set(mygoui.KeyShortcut{})
+				s.settingsDirty.Set(true)
+			})
+			mygoui.Button("Control").Style(style.Padding(5, 10)).OnClick(func() {
+				cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
+				s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
+					cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, domain.HotkeyBinding{
+						Mode:          domain.HotkeyPTT,
+						Modifiers:     []domain.HotkeyModifier{domain.ModifierControl},
+						Toggle:        cur.Toggle,
+						DoubleTap:     cur.DoubleTap,
 						DoubleTapHold: cur.DoubleTapHold,
 					})
 					return cfg
@@ -457,6 +478,7 @@ func renderOnboardingSTTAndHotkey(
 						Mode:          domain.HotkeyPTT,
 						Key:           "AltRight",
 						Toggle:        cur.Toggle,
+						DoubleTap:     cur.DoubleTap,
 						DoubleTapHold: cur.DoubleTapHold,
 					})
 					return cfg

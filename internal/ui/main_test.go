@@ -872,16 +872,27 @@ func TestSettingsShortcutRecorderAndAppleSpeechLocale(t *testing.T) {
 		return tt.HasText("English (United States) — en-US")
 	})
 
-	// Switch to Basics & Permissions tab and record a shortcut by pressing keys directly.
+	// Switch to Basics & Permissions tab: starts on macOS-style "Double-press Fn (Function)" preset.
 	if err := tt.Click("Basics & Permissions"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "basics tab primary hotkey visible", func() bool {
-		return tt.HasText("Start dictation") && tt.HasText("Esc") && tt.HasText("Space")
+		return tt.HasText("Start dictation") && tt.HasText("Double-press Fn (Function)") && tt.HasText("Esc") && tt.HasText("Space")
 	})
 	if tt.HasText("Dictate & translate") {
 		t.Fatalf("expected secondary translate shortcut block to be removed")
 	}
+
+	// Switch to Custom… to reveal the shortcut recorder and record ⌘⇧A.
+	if err := tt.Click("Start dictation Preset"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("Custom…"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "custom shortcut recorder visible", func() bool {
+		return tt.HasText("Double-press") && tt.HasText("Hold to talk")
+	})
 
 	if err := tt.Click("Start dictation Shortcut"); err != nil {
 		t.Fatal(err)
@@ -1616,14 +1627,50 @@ func TestSettingsHotkeyDoubleTapHoldAndTrayIconToggle(t *testing.T) {
 	if err := tt.Click("基础与权限"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "basics tab 3-mode hotkey and tray toggle visible", func() bool {
-		return tt.HasText("按住说话") &&
-			tt.HasText("双击并按住") &&
-			tt.HasText("点按开关") &&
+	waitFor(t, tt, "basics tab macOS dictation preset and tray toggle visible", func() bool {
+		return tt.HasText("连按两下 Fn (Function) 键") &&
+			tt.HasText("2× Fn") &&
 			tt.HasText("显示菜单栏图标")
 	})
 
-	// Select "双击并按住" -> updates hint and saves DoubleTapHold: true, Toggle: false.
+	// Select macOS preset "连按两下 Control 键" -> saves DoubleTap: true with ModifierControl.
+	if err := tt.Click("开始听写 Preset"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("连按两下 Control 键"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "Control double-tap badge shown", func() bool {
+		return tt.HasText("2× ⌃") && tt.HasText("你有未保存的更改")
+	})
+	if err := tt.Click("Save Settings"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "Control DoubleTap persisted", func() bool {
+		s := ctrl.Snapshot().Settings
+		if len(s.Hotkeys.Bindings) == 0 || tt.HasText("你有未保存的更改") {
+			return false
+		}
+		b := s.Hotkeys.Bindings[0]
+		return b.DoubleTap && !b.DoubleTapHold && !b.Toggle && b.Key == "" &&
+			len(b.Modifiers) == 1 && b.Modifiers[0] == domain.ModifierControl
+	})
+
+	// Switch preset to "自定义…" -> reveals 4-mode trigger selector.
+	if err := tt.Click("开始听写 Preset"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("自定义…"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "custom 4-mode hotkey selector visible", func() bool {
+		return tt.HasText("连按两下") &&
+			tt.HasText("按住说话") &&
+			tt.HasText("双击并按住") &&
+			tt.HasText("点按开关")
+	})
+
+	// Select "双击并按住" -> updates hint and saves DoubleTapHold: true, DoubleTap: false, Toggle: false.
 	if err := tt.Click("双击并按住"); err != nil {
 		t.Fatal(err)
 	}
@@ -1645,10 +1692,10 @@ func TestSettingsHotkeyDoubleTapHoldAndTrayIconToggle(t *testing.T) {
 			return false
 		}
 		b := s.Hotkeys.Bindings[0]
-		return b.DoubleTapHold && !b.Toggle
+		return b.DoubleTapHold && !b.DoubleTap && !b.Toggle
 	})
 
-	// Switch to "点按开关" -> saves Toggle: true, DoubleTapHold: false.
+	// Switch to "点按开关" -> saves Toggle: true, DoubleTap: false, DoubleTapHold: false.
 	if err := tt.Click("点按开关"); err != nil {
 		t.Fatal(err)
 	}
@@ -1658,13 +1705,13 @@ func TestSettingsHotkeyDoubleTapHoldAndTrayIconToggle(t *testing.T) {
 	if err := tt.Click("Save Settings"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "Toggle saved and DoubleTapHold cleared", func() bool {
+	waitFor(t, tt, "Toggle saved and DoubleTap/DoubleTapHold cleared", func() bool {
 		s := ctrl.Snapshot().Settings
 		if len(s.Hotkeys.Bindings) == 0 || tt.HasText("你有未保存的更改") {
 			return false
 		}
 		b := s.Hotkeys.Bindings[0]
-		return b.Toggle && !b.DoubleTapHold
+		return b.Toggle && !b.DoubleTap && !b.DoubleTapHold
 	})
 
 	assertNoReactiveBugs(t, tt)
@@ -1915,25 +1962,55 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		assertNoReactiveBugs(t, tt)
 	}
 
-	// 4. Minimal Settings Tab 3: Basics & Permissions (Light, Chinese)
+	// 4. Minimal Settings Tab 3: Basics & Permissions — macOS Dictation Preset (Light, Chinese)
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
 		ctrl.snap.Settings.Theme = domain.ThemeLight
-		ctrl.snap.Settings.Hotkeys.Bindings[0].DoubleTapHold = true
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1100)
+		ctrl.snap.Settings.Hotkeys.Bindings[0] = domain.HotkeyBinding{
+			Mode:      domain.HotkeyPTT,
+			Modifiers: []domain.HotkeyModifier{domain.ModifierControl},
+			DoubleTap: true,
+		}
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1020)
 		if err := tt.Click("基础与权限"); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, tt, "settings basic minimal", func() bool {
+		waitFor(t, tt, "settings basic macOS preset", func() bool {
 			return tt.HasText("开始听写") &&
-				tt.HasText("双击并按住") &&
+				tt.HasText("连按两下 Control 键") &&
+				tt.HasText("2× ⌃") &&
 				tt.HasText("显示菜单栏图标") &&
 				tt.HasText("外观与启动") &&
 				tt.HasText("系统权限")
 		})
 		tt.Advance(120 * time.Millisecond)
 		savePNG("main-settings-basic-minimal-light.png", tt)
+		assertNoReactiveBugs(t, tt)
+	}
+
+	// 4a. Minimal Settings Tab 3: Basics & Permissions — Custom Hotkey Expanded (Light, Chinese)
+	{
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.Theme = domain.ThemeLight
+		ctrl.snap.Settings.Hotkeys.Bindings[0] = domain.HotkeyBinding{
+			Mode:          domain.HotkeyPTT,
+			Modifiers:     []domain.HotkeyModifier{domain.ModifierFn},
+			DoubleTapHold: true,
+		}
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1140)
+		if err := tt.Click("基础与权限"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "settings basic custom expanded", func() bool {
+			return tt.HasText("开始听写") &&
+				tt.HasText("自定义…") &&
+				tt.HasText("双击并按住") &&
+				tt.HasText("显示菜单栏图标")
+		})
+		tt.Advance(120 * time.Millisecond)
+		savePNG("main-settings-hotkey-custom-light.png", tt)
 		assertNoReactiveBugs(t, tt)
 	}
 

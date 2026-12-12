@@ -802,13 +802,76 @@ func renderSettingsBasicsAndPermissions(s *appState, lang domain.Language) {
 }
 
 func hotkeyTriggerModeIndex(b domain.HotkeyBinding) int {
-	if b.DoubleTapHold {
-		return 1
+	if b.DoubleTap {
+		return 0
 	}
-	if b.Toggle {
+	if b.DoubleTapHold {
 		return 2
 	}
-	return 0
+	if b.Toggle {
+		return 3
+	}
+	return 1
+}
+
+type macOSHotkeyPreset struct {
+	id      string
+	label   string
+	binding domain.HotkeyBinding
+}
+
+func macOSHotkeyPresets(tr *i18n.Translator, lang domain.Language) []macOSHotkeyPreset {
+	return []macOSHotkeyPreset{
+		{
+			id:      "control_double",
+			label:   t(tr, lang, "settings.hotkeyPresetControlDouble"),
+			binding: domain.HotkeyBinding{Mode: domain.HotkeyPTT, Modifiers: []domain.HotkeyModifier{domain.ModifierControl}, DoubleTap: true},
+		},
+		{
+			id:      "fn_double",
+			label:   t(tr, lang, "settings.hotkeyPresetFnDouble"),
+			binding: domain.HotkeyBinding{Mode: domain.HotkeyPTT, Modifiers: []domain.HotkeyModifier{domain.ModifierFn}, DoubleTap: true},
+		},
+		{
+			id:      "right_cmd_double",
+			label:   t(tr, lang, "settings.hotkeyPresetRightCmdDouble"),
+			binding: domain.HotkeyBinding{Mode: domain.HotkeyPTT, Key: "MetaRight", DoubleTap: true},
+		},
+		{
+			id:      "left_cmd_double",
+			label:   t(tr, lang, "settings.hotkeyPresetLeftCmdDouble"),
+			binding: domain.HotkeyBinding{Mode: domain.HotkeyPTT, Key: "MetaLeft", DoubleTap: true},
+		},
+		{
+			id:      "any_cmd_double",
+			label:   t(tr, lang, "settings.hotkeyPresetAnyCmdDouble"),
+			binding: domain.HotkeyBinding{Mode: domain.HotkeyPTT, Modifiers: []domain.HotkeyModifier{domain.ModifierCommand}, DoubleTap: true},
+		},
+		{
+			id:    "custom",
+			label: t(tr, lang, "settings.hotkeyPresetCustom"),
+		},
+	}
+}
+
+func matchMacOSHotkeyPresetID(b domain.HotkeyBinding) string {
+	if !b.DoubleTap || b.DoubleTapHold || b.Toggle {
+		return "custom"
+	}
+	switch {
+	case b.Key == "" && len(b.Modifiers) == 1 && b.Modifiers[0] == domain.ModifierControl:
+		return "control_double"
+	case b.Key == "" && len(b.Modifiers) == 1 && b.Modifiers[0] == domain.ModifierFn:
+		return "fn_double"
+	case b.Key == "MetaRight" && len(b.Modifiers) == 0:
+		return "right_cmd_double"
+	case b.Key == "MetaLeft" && len(b.Modifiers) == 0:
+		return "left_cmd_double"
+	case b.Key == "" && len(b.Modifiers) == 1 && b.Modifiers[0] == domain.ModifierCommand:
+		return "any_cmd_double"
+	default:
+		return "custom"
+	}
 }
 
 func renderSettingsPrimaryHotkeyCard(s *appState, lang domain.Language) {
@@ -818,14 +881,53 @@ func renderSettingsPrimaryHotkeyCard(s *appState, lang domain.Language) {
 		mod   domain.HotkeyModifier
 	}{
 		{label: "Fn", mod: domain.ModifierFn},
-		{label: trBi(lang, "Right ⌥", "右 ⌥"), key: "AltRight"},
+		{label: "Control", mod: domain.ModifierControl},
+		{label: trBi(lang, "Left ⌘", "左 ⌘"), key: "MetaLeft"},
 		{label: trBi(lang, "Right ⌘", "右 ⌘"), key: "MetaRight"},
+		{label: trBi(lang, "Right ⌥", "右 ⌥"), key: "AltRight"},
 	}
 
 	pttLabel := t(s.tr, lang, "settings.dictationHotkey")
 	binding, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
+	presets := macOSHotkeyPresets(s.tr, lang)
+	presetOpts := make([]selectOption, len(presets))
+	presetByID := make(map[string]macOSHotkeyPreset, len(presets))
+	for i, p := range presets {
+		presetOpts[i] = selectOption{Value: p.id, Label: p.label}
+		presetByID[p.id] = p
+	}
+	initPresetID := matchMacOSHotkeyPresetID(binding)
+	presetSel := mygoui.NewSignal(labelForOption(presetOpts, initPresetID))
+	isCustom := mygoui.NewSignal(initPresetID == "custom")
 	recSig := mygoui.NewSignal(bindingToKeyShortcut(binding))
 	triggerModeIdx := mygoui.NewSignal(hotkeyTriggerModeIndex(binding))
+
+	watchChange(presetSel.Get, func(lbl string) {
+		val, ok := valueForOption(presetOpts, lbl)
+		if !ok {
+			return
+		}
+		if val == "custom" {
+			isCustom.Set(true)
+			return
+		}
+		pr, exists := presetByID[val]
+		if !exists {
+			return
+		}
+		if err := validateShortcutForMode(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT, pr.binding, lang); err != nil {
+			s.toastError(err.Error())
+			return
+		}
+		isCustom.Set(false)
+		s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
+			cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, pr.binding)
+			return cfg
+		})
+		recSig.Set(mygoui.KeyShortcut{})
+		triggerModeIdx.Set(hotkeyTriggerModeIndex(pr.binding))
+		s.settingsDirty.Set(true)
+	})
 
 	watchChange(recSig.Get, func(ks mygoui.KeyShortcut) {
 		cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
@@ -836,6 +938,7 @@ func renderSettingsPrimaryHotkeyCard(s *appState, lang domain.Language) {
 		if !ok {
 			return
 		}
+		next.DoubleTap = cur.DoubleTap
 		next.DoubleTapHold = cur.DoubleTapHold
 		s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
 			cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, next)
@@ -847,15 +950,22 @@ func renderSettingsPrimaryHotkeyCard(s *appState, lang domain.Language) {
 		s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
 			b, _ := findHotkeyBinding(cfg.Hotkeys, domain.HotkeyPTT)
 			switch idx {
-			case 1:
+			case 0:
+				b.DoubleTap = true
+				b.DoubleTapHold = false
 				b.Toggle = false
-				b.DoubleTapHold = true
 			case 2:
-				b.Toggle = true
-				b.DoubleTapHold = false
-			default:
+				b.DoubleTap = false
+				b.DoubleTapHold = true
 				b.Toggle = false
+			case 3:
+				b.DoubleTap = false
 				b.DoubleTapHold = false
+				b.Toggle = true
+			default:
+				b.DoubleTap = false
+				b.DoubleTapHold = false
+				b.Toggle = false
 			}
 			cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, b)
 			return cfg
@@ -875,98 +985,125 @@ func renderSettingsPrimaryHotkeyCard(s *appState, lang domain.Language) {
 			}, func() badgeTone { return toneAccent })
 		})
 
-		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
-			mygoui.ShortcutRecorder(recSig).
-				Label(pttLabel + " Shortcut").
-				Validate(func(ks mygoui.KeyShortcut) error {
-					cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
-					cand, ok := keyShortcutToBinding(ks, domain.HotkeyPTT, cur.Toggle)
-					if !ok {
-						return fmt.Errorf("%s", trBi(lang, "Unsupported key", "不支持该按键"))
-					}
-					return validateShortcutForMode(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT, cand, lang)
-				}).
-				Style(style.Width(210))
-
-			for _, preset := range singleKeyPresets {
-				pr := preset
-				mygoui.Button(pr.label).
-					Label(fmt.Sprintf("%s %s", pttLabel, pr.label)).
-					Style(style.Padding(5, 10), style.Dynamic(func() style.Attr {
-						b, _ := findHotkeyBinding(s.settingsDraft.Get().Hotkeys, domain.HotkeyPTT)
-						if isModifierOnlyPreset(b, pr.key, pr.mod) {
-							tk := TokensFor(mygoui.Current().Theme().Dark)
-							return style.Of(style.Background(tk.Accent), style.TextColor(style.RGB(255, 255, 255)), style.BorderColor(tk.Accent))
-						}
-						return style.Attr{}
-					})).
-					OnClick(func() {
-						cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
-						next := domain.HotkeyBinding{
-							Mode:          domain.HotkeyPTT,
-							Toggle:        cur.Toggle,
-							DoubleTapHold: cur.DoubleTapHold,
-						}
-						if pr.key != "" {
-							next.Key = pr.key
-						} else {
-							next.Modifiers = []domain.HotkeyModifier{pr.mod}
-						}
-						if err := validateShortcutForMode(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT, next, lang); err != nil {
-							s.toastError(err.Error())
-							return
-						}
-						s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
-							cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, next)
-							return cfg
-						})
-						recSig.Set(mygoui.KeyShortcut{})
-						s.settingsDirty.Set(true)
-					})
-			}
-
-			mygoui.Button(trBi(lang, "Clear", "清除")).
-				Label(pttLabel + " Clear").
-				Style(style.Padding(5, 10)).
-				OnClick(func() {
-					s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
-						cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, domain.HotkeyBinding{Mode: domain.HotkeyPTT})
-						return cfg
-					})
-					recSig.Set(mygoui.KeyShortcut{})
-					s.settingsDirty.Set(true)
-				})
+		// Primary macOS System Dictation-aligned shortcut selector
+		mygoui.Row().Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Justify(style.SpaceBetween),
+			style.Gap(12),
+			style.Wrap(true),
+		).Children(func() {
+			mygoui.Text(t(s.tr, lang, "settings.hotkey")).Style(style.FontSize(13), style.FontWeight(style.Medium))
+			mygoui.Select(presetSel, optionLabels(presetOpts)).Label(pttLabel + " Preset")
 		})
 
-		mygoui.Divider()
+		mygoui.Show(func() bool { return !isCustom.Get() }, func() {
+			mygoui.Text(t(s.tr, lang, "settings.hotkeyDoubleTapHint")).Style(mutedTextStyle)
+		})
 
-		// 3-mode dictation trigger selector: Hold / Double-Tap & Hold / Tap Toggle
-		mygoui.Column().Style(style.Gap(6)).Children(func() {
-			mygoui.Row().Style(
-				style.Direction(style.Horizontal),
-				style.Align(style.Center),
-				style.Justify(style.SpaceBetween),
-				style.Gap(12),
-				style.Wrap(true),
-			).Children(func() {
-				mygoui.Text(t(s.tr, lang, "settings.dictationMode")).Style(style.FontSize(13), style.FontWeight(style.Medium))
-				mygoui.Segmented(
-					triggerModeIdx,
-					t(s.tr, lang, "settings.hotkeyModeHold"),
-					t(s.tr, lang, "settings.hotkeyModeDoubleTapHold"),
-					t(s.tr, lang, "settings.hotkeyModeToggle"),
-				).Label(t(s.tr, lang, "settings.dictationMode"))
+		// Expandable Custom shortcut panel (only shown when "Custom…" is selected)
+		mygoui.Show(isCustom.Get, func() {
+			mygoui.Column().Style(subtleCardStyle, style.Gap(12), style.Padding(12, 14)).Children(func() {
+				mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+					mygoui.ShortcutRecorder(recSig).
+						Label(pttLabel + " Shortcut").
+						Validate(func(ks mygoui.KeyShortcut) error {
+							cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
+							cand, ok := keyShortcutToBinding(ks, domain.HotkeyPTT, cur.Toggle)
+							if !ok {
+								return fmt.Errorf("%s", trBi(lang, "Unsupported key", "不支持该按键"))
+							}
+							cand.DoubleTap = cur.DoubleTap
+							cand.DoubleTapHold = cur.DoubleTapHold
+							return validateShortcutForMode(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT, cand, lang)
+						}).
+						Style(style.Width(210))
+
+					for _, preset := range singleKeyPresets {
+						pr := preset
+						mygoui.Button(pr.label).
+							Label(fmt.Sprintf("%s %s", pttLabel, pr.label)).
+							Style(style.Padding(5, 10), style.Dynamic(func() style.Attr {
+								b, _ := findHotkeyBinding(s.settingsDraft.Get().Hotkeys, domain.HotkeyPTT)
+								if isModifierOnlyPreset(b, pr.key, pr.mod) {
+									tk := TokensFor(mygoui.Current().Theme().Dark)
+									return style.Of(style.Background(tk.Accent), style.TextColor(style.RGB(255, 255, 255)), style.BorderColor(tk.Accent))
+								}
+								return style.Attr{}
+							})).
+							OnClick(func() {
+								cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
+								next := domain.HotkeyBinding{
+									Mode:          domain.HotkeyPTT,
+									Toggle:        cur.Toggle,
+									DoubleTap:     cur.DoubleTap,
+									DoubleTapHold: cur.DoubleTapHold,
+								}
+								if pr.key != "" {
+									next.Key = pr.key
+								} else {
+									next.Modifiers = []domain.HotkeyModifier{pr.mod}
+								}
+								if err := validateShortcutForMode(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT, next, lang); err != nil {
+									s.toastError(err.Error())
+									return
+								}
+								s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
+									cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, next)
+									return cfg
+								})
+								recSig.Set(mygoui.KeyShortcut{})
+								s.settingsDirty.Set(true)
+							})
+					}
+
+					mygoui.Button(trBi(lang, "Clear", "清除")).
+						Label(pttLabel + " Clear").
+						Style(style.Padding(5, 10)).
+						OnClick(func() {
+							s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
+								cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, domain.HotkeyBinding{Mode: domain.HotkeyPTT})
+								return cfg
+							})
+							recSig.Set(mygoui.KeyShortcut{})
+							s.settingsDirty.Set(true)
+						})
+				})
+
+				mygoui.Divider()
+
+				// Custom trigger mode selector: Double-press / Hold / Double-Tap & Hold / Tap Toggle
+				mygoui.Column().Style(style.Gap(6)).Children(func() {
+					mygoui.Row().Style(
+						style.Direction(style.Horizontal),
+						style.Align(style.Center),
+						style.Justify(style.SpaceBetween),
+						style.Gap(12),
+						style.Wrap(true),
+					).Children(func() {
+						mygoui.Text(t(s.tr, lang, "settings.dictationMode")).Style(style.FontSize(13), style.FontWeight(style.Medium))
+						mygoui.Segmented(
+							triggerModeIdx,
+							t(s.tr, lang, "settings.hotkeyModeDoubleTap"),
+							t(s.tr, lang, "settings.hotkeyModeHold"),
+							t(s.tr, lang, "settings.hotkeyModeDoubleTapHold"),
+							t(s.tr, lang, "settings.hotkeyModeToggle"),
+						).Label(t(s.tr, lang, "settings.dictationMode"))
+					})
+					mygoui.Text(func() string {
+						switch triggerModeIdx.Get() {
+						case 0:
+							return t(s.tr, lang, "settings.hotkeyDoubleTapHint")
+						case 2:
+							return t(s.tr, lang, "settings.hotkeyDoubleTapHoldHint")
+						case 3:
+							return t(s.tr, lang, "settings.hotkeyTapModeHint")
+						default:
+							return t(s.tr, lang, "settings.hotkeyHoldModeHint")
+						}
+					}).Style(mutedTextStyle)
+				})
 			})
-			mygoui.Text(func() string {
-				switch triggerModeIdx.Get() {
-				case 1:
-					return t(s.tr, lang, "settings.hotkeyDoubleTapHoldHint")
-				case 2:
-					return t(s.tr, lang, "settings.hotkeyTapModeHint")
-				default:
-					return t(s.tr, lang, "settings.hotkeyHoldModeHint")
-				}
-			}).Style(mutedTextStyle)
 		})
 
 		// Single-line built-in controls explanation: Esc to cancel, Space to skip polish
