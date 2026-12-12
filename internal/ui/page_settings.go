@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/i18n"
 )
 
 func renderSettingsPage(s *appState, lang domain.Language) {
@@ -462,6 +463,27 @@ func renderSettingsSpeech(s *appState, lang domain.Language) {
 }
 
 // Tab 2 (index 1): AI Polish (minimal, plain-language core controls only)
+func llmModelInputPlaceholderFor(tr *i18n.Translator, lang domain.Language, draftLLM, snapLLM domain.LLMConfig) string {
+	sameEndpoint := strings.TrimSpace(draftLLM.BaseURL) == strings.TrimSpace(snapLLM.BaseURL)
+	cached := ""
+	if sameEndpoint {
+		cached = strings.TrimSpace(snapLLM.CachedModel)
+		if cached == "" {
+			cached = strings.TrimSpace(draftLLM.CachedModel)
+		}
+	} else if c := strings.TrimSpace(draftLLM.CachedModel); c != "" && c != strings.TrimSpace(snapLLM.CachedModel) {
+		cached = c
+	}
+	if cached != "" {
+		return t(tr, lang, "settings.llmCachedModelPlaceholder", cached)
+	}
+	return t(tr, lang, "settings.llmModelPlaceholder")
+}
+
+func llmModelInputPlaceholder(s *appState, lang domain.Language) string {
+	return llmModelInputPlaceholderFor(s.tr, lang, s.settingsDraft.Get().LLM, s.snap.Get().Settings.LLM)
+}
+
 func renderSettingsAIPolish(s *appState, lang domain.Language) {
 	draft := s.settingsDraft.Peek()
 
@@ -621,7 +643,12 @@ func renderSettingsAIPolish(s *appState, lang domain.Language) {
 			// Model + Fetch Models
 			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10)).Children(func() {
 				mygoui.Text(t(s.tr, lang, "settings.model")).Style(style.FontSize(13), style.FontWeight(style.Medium), style.Width(116))
-				mygoui.TextInput(llmModel).Placeholder(t(s.tr, lang, "settings.llmModelPlaceholder")).Label("LLM " + t(s.tr, lang, "settings.model")).Style(style.Grow(1))
+				mygoui.TextInput(llmModel).
+					Placeholder(func() string {
+						return llmModelInputPlaceholder(s, lang)
+					}).
+					Label("LLM " + t(s.tr, lang, "settings.model")).
+					Style(style.Grow(1))
 				mygoui.Button(t(s.tr, lang, "settings.fetchModels")).OnClick(func() {
 					if s.ctrl == nil {
 						return

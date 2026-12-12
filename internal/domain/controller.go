@@ -43,6 +43,10 @@ type CapsuleState struct {
 	Duration        time.Duration
 	PartialText     string // live transcript, when supported by STT
 	ResultText      string
+	PolishedText    string
+	AIModel         string
+	AIProvider      string
+	STTModel        string
 	NeedsManualCopy bool
 	CanSkipPolish   bool   // true during CapsulePolishing
 	Language        string // effective recognition language (e.g. "auto", "zh-CN", "en-US")

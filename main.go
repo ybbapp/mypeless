@@ -85,6 +85,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 			return setOpenAtLogin(app, enabled)
 		},
 	})
+	go streamPhoneCaptions(ctrl.Subscribe(ctx), phoneMic)
 	app.OnWillQuit(func(*mygo.QuitEvent) {
 		cancel()
 		phoneMic.Close()
@@ -186,6 +187,27 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		showMain()
 	}
 	return nil
+}
+
+func streamPhoneCaptions(snapshots <-chan domain.AppSnapshot, phoneMic *phonemic.Service) {
+	var previous phonemic.CaptionUpdate
+	for snapshot := range snapshots {
+		state := snapshot.Capsule
+		update := phonemic.CaptionUpdate{
+			Phase:        string(state.Phase),
+			Mode:         string(state.Mode),
+			PartialText:  state.PartialText,
+			PolishedText: state.PolishedText,
+			AIModel:      state.AIModel,
+			AIProvider:   state.AIProvider,
+			STTModel:     state.STTModel,
+			AutoPolish:   snapshot.Settings.AutoPolish,
+		}
+		if update != previous {
+			_ = phoneMic.SendCaption(update)
+			previous = update
+		}
+	}
 }
 
 func scanContinuityForUI(ctx context.Context) (ui.ContinuityScanReport, error) {

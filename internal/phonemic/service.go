@@ -62,6 +62,8 @@ type Service struct {
 	recording        *recording
 	lastPCM          time.Time
 	publishedPackets uint64
+	captionMu        sync.Mutex
+	caption          CaptionUpdate
 }
 
 type pairing struct {

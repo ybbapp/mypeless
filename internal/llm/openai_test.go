@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
 )
@@ -204,5 +206,96 @@ func TestOpenAIClientErrorNeverLeaksSecret(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), secret) {
 		t.Fatalf("error leaked API key: %v", err)
+	}
+}
+
+func TestOpenAIStreamAndJSONFallback(t *testing.T) {
+	long := strings.Repeat("字", 24000)
+	for _, fallback := range []bool{false, true} {
+		client := NewOpenAIClient(nil, WithHTTPClient(newHandlerClient(func(w http.ResponseWriter, r *http.Request) {
+			var body chatCompletionRequest
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || !body.Stream || body.Model != "cached" || r.Header.Get("Accept") != "text/event-stream" {
+				t.Errorf("stream request: %+v, Accept=%q, err=%v", body, r.Header.Get("Accept"), err)
+			}
+			if fallback {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				fmt.Fprint(w, `{"choices":[{"message":{"content":" 你好 "}}]}`)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, ": keepalive\r\n\r\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\r\n\r\n")
+			fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n", long)
+			fmt.Fprint(w, "data: {\"choices\":[\ndata: {\"delta\":{\"content\":\"好\"}}]}\n\ndata: [DONE]\n\ndata: ignored\n\n")
+		})))
+		var deltas []string
+		config := domain.LLMConfig{BaseURL: "http://localhost/v1", CachedModel: "cached"}
+		onDelta := func(delta string) { deltas = append(deltas, delta) }
+		if fallback {
+			text, err := client.TranslateStream(t.Context(), config, domain.TranslateRequest{Text: "hello", TargetLanguage: "zh"}, onDelta)
+			if err != nil || text != "你好" || !slices.Equal(deltas, []string{"你好"}) {
+				t.Fatalf("JSON fallback: %q, %v, %v", text, deltas, err)
+			}
+		} else {
+			text, err := client.PolishStream(t.Context(), config, domain.PolishRequest{Text: "hi"}, onDelta)
+			if err != nil || text != long+"好" || !slices.Equal(deltas, []string{long, "好"}) {
+				t.Fatalf("SSE: text length %d, %d deltas, err=%v", len(text), len(deltas), err)
+			}
+		}
+	}
+}
+
+func TestOpenAIStreamCancellation(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n")
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	result := make(chan error, 1)
+	first := make(chan string, 1)
+	go func() {
+		client := NewOpenAIClient(nil, WithHTTPClient(server.Client()))
+		_, err := client.PolishStream(ctx, domain.LLMConfig{BaseURL: server.URL, Model: "test"}, domain.PolishRequest{}, func(delta string) { first <- delta })
+		result <- err
+	}()
+	select {
+	case delta := <-first:
+		if delta != "first" {
+			t.Fatalf("first delta = %q", delta)
+		}
+	case <-ctx.Done():
+		t.Fatal("no streaming delta before response completed")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected cancellation, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancel did not unblock stream")
+	}
+}
+
+func TestOpenAIStreamErrors(t *testing.T) {
+	const secret = "stream-test-secret"
+	for _, suffix := range []string{"", `data: {"error":{"message":"rejected ` + secret + `"}}` + "\n\n"} {
+		secrets := &memSecrets{data: map[string][]byte{"k": []byte(secret)}}
+		client := NewOpenAIClient(secrets, WithHTTPClient(newHandlerClient(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n"+suffix)
+		})))
+		config := domain.LLMConfig{BaseURL: "https://api.example.com/v1", Model: "test", CredentialKey: "k"}
+		var deltas []string
+		text, err := client.PolishStream(t.Context(), config, domain.PolishRequest{}, func(delta string) { deltas = append(deltas, delta) })
+		if !errors.Is(err, ErrUpstream) || strings.Contains(err.Error(), secret) || text != "" || !slices.Equal(deltas, []string{"first"}) {
+			t.Fatalf("SSE failure: %q, %v, %v", text, deltas, err)
+		}
+		if suffix != "" && !strings.Contains(err.Error(), "rejected [REDACTED]") {
+			t.Fatalf("expected redacted upstream message: %v", err)
+		}
 	}
 }

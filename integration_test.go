@@ -93,8 +93,11 @@ func (d *integrationDesktop) InjectText(_ context.Context, req domain.InjectionR
 type integrationTransport func(*http.Request) (*http.Response, error)
 
 func (f integrationTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	defer req.Body.Close()
-	if req.Method != http.MethodPost || req.URL.Host != "providers.example" || req.Header.Get("Authorization") != "Bearer test-key" {
+	if req.Body != nil {
+		defer req.Body.Close()
+	}
+	validMethod := req.Method == http.MethodPost || (req.Method == http.MethodGet && req.URL.Path == "/v1/models")
+	if !validMethod || req.URL.Host != "providers.example" || req.Header.Get("Authorization") != "Bearer test-key" {
 		return nil, fmt.Errorf("unexpected provider request: %s %s", req.Method, req.URL)
 	}
 	return f(req)
@@ -183,6 +186,8 @@ func newIntegrationApp(t *testing.T, transport integrationTransport) integration
 func TestDictationIntegration(t *testing.T) {
 	app := newIntegrationApp(t, func(req *http.Request) (*http.Response, error) {
 		switch req.URL.Path {
+		case "/v1/models":
+			return integrationJSON(`{"data":[{"id":"default-model"}]}`), nil
 		case "/v1/audio/transcriptions":
 			form, err := req.MultipartReader()
 			if err != nil {

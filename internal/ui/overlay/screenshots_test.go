@@ -159,8 +159,9 @@ func TestOverlayScreenshots(t *testing.T) {
 			Language:    "zh-CN",
 			AudioSource: "lan",
 			STTRoute:    "local",
+			STTModel:    "Apple Speech",
 		},
-	}, capsuleWindowHeight, "实时流式字幕")
+	}, capsuleWindowHeight, "局域网手机麦")
 
 	renderShot("capsule-listening-subtitle-light", domain.AppSnapshot{
 		Settings: enLight,
@@ -173,8 +174,51 @@ func TestOverlayScreenshots(t *testing.T) {
 			Language:    "auto",
 			AudioSource: "local",
 			STTRoute:    "cloud",
+			STTModel:    "whisper-1",
 		},
-	}, capsuleWindowHeight, "live streaming subtitles")
+	}, capsuleWindowHeight, "streaming subtitles")
+
+	// 3b. Listening + 3-Line Scrolled Subtitles + AI Model Badge (Dark & Light)
+	zhDarkAI := zhDark
+	zhDarkAI.AutoPolish = true
+	zhLightAI := zhLight
+	zhLightAI.AutoPolish = true
+	enLightAI := enLight
+	enLightAI.AutoPolish = true
+
+	renderShot("capsule-listening-3line-scrolled-dark", domain.AppSnapshot{
+		Settings: zhDarkAI,
+		Capsule: domain.CapsuleState{
+			Phase:       domain.CapsuleListening,
+			Mode:        domain.HotkeyPTT,
+			Levels:      waveLevels,
+			Duration:    34 * time.Second,
+			PartialText: "首先感谢大家参加今天的评审会，我们先同步一下上个迭代的语音识别延迟表现，接下来重点讨论新版 Mac 胶囊的三行按行滚动字幕体验，确保超长口述时前两行稳如磐石、只有新起一行时才整行向上滚动，并且右上角清晰展示当前正在使用的 AI 模型。",
+			Language:    "zh-CN",
+			AudioSource: "local",
+			STTRoute:    "local",
+			AIProvider:  "openai",
+			AIModel:     "gpt-4o-mini",
+			STTModel:    "Apple Speech",
+		},
+	}, capsuleWindowHeight, "OpenAI · gpt-4o-mini")
+
+	renderShot("capsule-listening-3line-scrolled-light", domain.AppSnapshot{
+		Settings: enLightAI,
+		Capsule: domain.CapsuleState{
+			Phase:       domain.CapsuleListening,
+			Mode:        domain.HotkeyPTT,
+			Levels:      waveLevels,
+			Duration:    41 * time.Second,
+			PartialText: "Thanks everyone for joining the design review today. We replaced character-by-character trimming with deterministic three-line scrolling so earlier lines stay rock solid while new words flow in smoothly at the bottom line.",
+			Language:    "auto",
+			AudioSource: "local",
+			STTRoute:    "cloud",
+			AIProvider:  "deepseek",
+			AIModel:     "deepseek-chat",
+			STTModel:    "whisper-1",
+		},
+	}, capsuleWindowHeight, "DeepSeek · deepseek-chat")
 
 	// 4. Transcribing (retaining PartialText)
 	renderShot("capsule-transcribing-dark", domain.AppSnapshot{
@@ -189,22 +233,80 @@ func TestOverlayScreenshots(t *testing.T) {
 
 	// 5. Polishing + Space skip chip + draft preview (Dark & Light)
 	renderShot("capsule-polishing-skip-dark", domain.AppSnapshot{
-		Settings: zhDark,
+		Settings: zhDarkAI,
 		Capsule: domain.CapsuleState{
 			Phase:         domain.CapsulePolishing,
 			CanSkipPolish: true,
 			PartialText:   "嗯就是说这个方案我们可以先发一版给大家试用看看具体的延迟和准确率",
+			AIProvider:    "openai",
+			AIModel:       "gpt-4o-mini",
 		},
 	}, capsuleWindowHeight, "跳过润色直接上屏")
 
 	renderShot("capsule-polishing-skip-light", domain.AppSnapshot{
-		Settings: enLight,
+		Settings: enLightAI,
 		Capsule: domain.CapsuleState{
 			Phase:         domain.CapsulePolishing,
 			CanSkipPolish: true,
 			PartialText:   "um yeah let's ship this release today and collect feedback from the design team",
+			AIProvider:    "openai",
+			AIModel:       "gpt-4o-mini",
 		},
 	}, capsuleWindowHeight, "Skip polish")
+
+	// 5b. Polishing AI Streaming Output + 3-line rolling + Model Badge + Cursor (Dark & Light)
+	renderShot("capsule-polishing-stream-dark", domain.AppSnapshot{
+		Settings: zhDarkAI,
+		Capsule: domain.CapsuleState{
+			Phase:         domain.CapsulePolishing,
+			Mode:          domain.HotkeyPTT,
+			CanSkipPolish: true,
+			PartialText:   "嗯就是说这个方案我们可以先灰度发布然后重点观察首字延迟和准确率没问题的话明天全量上线",
+			PolishedText:  "本次发布安排如下：\n1. 今天下午先进行小范围灰度发布，重点观察首字延迟与识别准确率；\n2. 收集内部团队反馈并完成回归核查；\n3. 确认各项指标稳定后，明天上午推进全量上线",
+			AIProvider:    "deepseek",
+			AIModel:       "deepseek-chat",
+		},
+	}, capsuleWindowHeight, "AI 润色")
+
+	renderShot("capsule-polishing-stream-light", domain.AppSnapshot{
+		Settings: zhLightAI,
+		Capsule: domain.CapsuleState{
+			Phase:         domain.CapsulePolishing,
+			Mode:          domain.HotkeyPTT,
+			CanSkipPolish: true,
+			PartialText:   "嗯就是说这个方案我们可以先灰度发布然后重点观察首字延迟和准确率没问题的话明天全量上线",
+			PolishedText:  "本次发布安排如下：\n1. 今天下午先进行小范围灰度发布，重点观察首字延迟与识别准确率；\n2. 收集内部团队反馈并完成回归核查；\n3. 确认各项指标稳定后，明天上午推进全量上线",
+			AIProvider:    "deepseek",
+			AIModel:       "deepseek-chat",
+		},
+	}, capsuleWindowHeight, "AI 润色")
+
+	// 5c. Translating AI Streaming Output + Long Model Name Ellipsis (Dark & Light)
+	renderShot("capsule-translating-stream-dark", domain.AppSnapshot{
+		Settings: zhDarkAI,
+		Capsule: domain.CapsuleState{
+			Phase:         domain.CapsulePolishing,
+			Mode:          domain.HotkeyTranslate,
+			CanSkipPolish: true,
+			PartialText:   "这个方案我们可以今天先发灰度版本，收集大家对延迟和准确率的反馈。",
+			PolishedText:  "We can roll out a staged release today to gather team feedback on latency, streaming polish responsiveness, and recognition accuracy.",
+			AIProvider:    "openrouter",
+			AIModel:       "anthropic/claude-3.7-sonnet-20250219-extended-thinking",
+		},
+	}, capsuleWindowHeight, "AI 翻译")
+
+	renderShot("capsule-translating-stream-light", domain.AppSnapshot{
+		Settings: enLightAI,
+		Capsule: domain.CapsuleState{
+			Phase:         domain.CapsulePolishing,
+			Mode:          domain.HotkeyTranslate,
+			CanSkipPolish: true,
+			PartialText:   "We can roll out a staged release today.",
+			PolishedText:  "We can roll out a staged release today and collect feedback on latency and accuracy.",
+			AIProvider:    "openai",
+			AIModel:       "gpt-4o-mini",
+		},
+	}, capsuleWindowHeight, "AI Translate")
 
 	// 6. Success (Dark & Light) & Error (Dark)
 	renderShot("capsule-success-dark", domain.AppSnapshot{

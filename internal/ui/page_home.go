@@ -92,6 +92,48 @@ func effectiveRecognitionLangLabel(s *appState, lang domain.Language) string {
 	return formatSTTLanguageShort(lang, code)
 }
 
+func formatHomeAIProviderName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	switch strings.ToLower(trimmed) {
+	case "custom":
+		return ""
+	case "openai", "api.openai.com":
+		return "OpenAI"
+	case "deepseek", "api.deepseek.com":
+		return "DeepSeek"
+	case "groq", "api.groq.com":
+		return "Groq"
+	case "openrouter", "openrouter.ai":
+		return "OpenRouter"
+	case "ollama":
+		return "Ollama"
+	case "anthropic", "api.anthropic.com":
+		return "Anthropic"
+	default:
+		return trimmed
+	}
+}
+
+func resolveHomeModelBadge(snap domain.AppSnapshot) (label string, isAI bool) {
+	cs := snap.Capsule
+	aiActive := snap.Settings.AutoPolish || cs.Mode == domain.HotkeyTranslate || cs.Phase == domain.CapsulePolishing
+	if aiActive {
+		if m := strings.TrimSpace(cs.AIModel); m != "" {
+			if p := formatHomeAIProviderName(cs.AIProvider); p != "" && !strings.EqualFold(p, m) {
+				return p + " · " + m, true
+			}
+			return m, true
+		}
+	}
+	if stt := strings.TrimSpace(cs.STTModel); stt != "" {
+		return stt, false
+	}
+	return "", false
+}
+
 func renderHomeCapsuleCard(s *appState, lang domain.Language) {
 	icons := getIcons()
 	mygoui.Column().Style(cardStyle, style.Gap(14)).Children(func() {
@@ -201,22 +243,97 @@ func renderHomeCapsuleCard(s *appState, lang domain.Language) {
 			})
 		})
 
-		// Live streaming transcript preview when active
+		// Live streaming transcript / AI polish preview when active
 		mygoui.Show(func() bool {
 			cs := s.snap.Get().Capsule
-			return strings.TrimSpace(cs.PartialText) != "" &&
+			hasText := strings.TrimSpace(cs.PartialText) != "" ||
+				(cs.Phase == domain.CapsulePolishing && strings.TrimSpace(cs.PolishedText) != "")
+			return hasText &&
 				(cs.Phase == domain.CapsuleListening || cs.Phase == domain.CapsuleTranscribing || cs.Phase == domain.CapsulePolishing)
 		}, func() {
-			mygoui.Row().Style(
+			mygoui.Column().Style(
 				subtleCardStyle,
-				style.Direction(style.Horizontal),
-				style.Align(style.Start),
-				style.Gap(8),
+				style.Gap(6),
 			).Children(func() {
-				statusBadge(t(s.tr, lang, "capsule.liveTranscript"), toneAccent)
+				mygoui.Row().Style(
+					style.Direction(style.Horizontal),
+					style.Align(style.Center),
+					style.Justify(style.SpaceBetween),
+					style.Gap(8),
+				).Children(func() {
+					reactiveStatusBadge(func() string {
+						cs := s.snap.Get().Capsule
+						if cs.Phase == domain.CapsulePolishing {
+							if strings.TrimSpace(cs.PolishedText) != "" {
+								if cs.Mode == domain.HotkeyTranslate {
+									return t(s.tr, lang, "capsule.aiTranslateTag")
+								}
+								return t(s.tr, lang, "capsule.aiPolishTag")
+							}
+							return t(s.tr, lang, "capsule.polishDraft")
+						}
+						return t(s.tr, lang, "capsule.liveTranscript")
+					}, func() badgeTone {
+						cs := s.snap.Get().Capsule
+						if cs.Phase == domain.CapsulePolishing && strings.TrimSpace(cs.PolishedText) == "" {
+							return toneInfo
+						}
+						return toneAccent
+					})
+
+					mygoui.Show(func() bool {
+						lbl, _ := resolveHomeModelBadge(s.snap.Get())
+						return lbl != ""
+					}, func() {
+						mygoui.Row().Style(
+							pillBadgeBaseStyle,
+							style.BorderWidth(1),
+							style.Dynamic(func() style.Attr {
+								_, isAI := resolveHomeModelBadge(s.snap.Get())
+								tone := toneNeutral
+								if isAI {
+									tone = toneAccent
+								}
+								fg, bg := toneColors(mygoui.Current().Theme().Dark, tone)
+								return style.Of(
+									style.Background(bg),
+									style.BorderColor(fg.Alpha(0.24)),
+									style.TextColor(fg),
+								)
+							}),
+						).Children(func() {
+							mygoui.DynamicOn(func() bool {
+								_, isAI := resolveHomeModelBadge(s.snap.Get())
+								return isAI
+							}, func(isAI bool) {
+								if isAI {
+									mygoui.Icon(icons.sparkle).Style(style.Width(11), style.Height(11), style.NoShrink(true))
+								} else {
+									mygoui.Icon(icons.mic).Style(style.Width(11), style.Height(11), style.NoShrink(true))
+								}
+							})
+							mygoui.Text(func() string {
+								lbl, _ := resolveHomeModelBadge(s.snap.Get())
+								return lbl
+							}).Style(
+								style.FontSize(11),
+								style.FontWeight(style.Medium),
+								style.SingleLine(true),
+								style.MaxLines(1),
+								style.MaxWidth(260),
+								style.Ellipsis("…"),
+							)
+						})
+					})
+				})
+
 				mygoui.Text(func() string {
-					return strings.TrimSpace(s.snap.Get().Capsule.PartialText)
-				}).Style(style.FontSize(13), style.LineHeight(1.4), style.Grow(1), style.Width(0), style.MaxLines(3))
+					cs := s.snap.Get().Capsule
+					if cs.Phase == domain.CapsulePolishing && strings.TrimSpace(cs.PolishedText) != "" {
+						return strings.TrimSpace(cs.PolishedText)
+					}
+					return strings.TrimSpace(cs.PartialText)
+				}).Style(style.FontSize(13), style.LineHeight(1.4), style.MaxLines(3), style.Ellipsis("…"))
 			})
 		})
 
@@ -352,8 +469,11 @@ func renderHomeConfigCard(s *appState, lang domain.Language) {
 					if !cfg.AutoPolish {
 						return t(s.tr, lang, "home.dictationOnly")
 					}
-					if cfg.LLM.Model != "" {
-						return cfg.LLM.Model
+					if model := strings.TrimSpace(cfg.LLM.Model); model != "" {
+						return model
+					}
+					if cached := strings.TrimSpace(cfg.LLM.CachedModel); cached != "" {
+						return cached
 					}
 					if cfg.LLM.Provider != "" {
 						return cfg.LLM.Provider

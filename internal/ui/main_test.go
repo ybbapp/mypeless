@@ -2073,3 +2073,126 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		assertNoReactiveBugs(t, tt)
 	}
 }
+
+func TestHomeStreamingPreviewAndCachedModelFallback(t *testing.T) {
+	tr := &i18n.Translator{}
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	ctrl.snap.Settings.AutoPolish = true
+	ctrl.snap.Settings.LLM = domain.LLMConfig{
+		Provider:    "deepseek",
+		BaseURL:     "https://api.deepseek.com/v1",
+		Model:       "",
+		CachedModel: "deepseek-chat",
+	}
+	ctrl.snap.Capsule = domain.CapsuleState{
+		Phase:       domain.CapsulePolishing,
+		Mode:        domain.HotkeyPTT,
+		PartialText: "嗯那个明天我们把流式润色合并上线",
+		AIProvider:  "deepseek",
+		AIModel:     "deepseek-chat",
+	}
+
+	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageHome, nil)), 1040, 820)
+
+	// 1. Config summary falls back to LLM.CachedModel when LLM.Model is empty;
+	// live preview shows Draft before PolishedText starts streaming + model badge.
+	waitFor(t, tt, "home cached model and draft preview", func() bool {
+		return tt.HasExactText("deepseek-chat") &&
+			tt.HasText("DeepSeek · deepseek-chat") &&
+			tt.HasText("原稿") &&
+			tt.HasText("嗯那个明天我们把流式润色合并上线")
+	})
+
+	// 2. Once PolishedText streams in, Home switches to AI Polish tag and streaming text.
+	ctrl.mu.Lock()
+	ctrl.snap.Capsule.PolishedText = "明天我们把流式润色功能合并上线。"
+	ctrl.publishLocked(false)
+	ctrl.mu.Unlock()
+
+	waitFor(t, tt, "home streaming polished text", func() bool {
+		return tt.HasText("AI 润色") &&
+			tt.HasText("明天我们把流式润色功能合并上线。") &&
+			!tt.HasText("嗯那个明天我们把流式润色合并上线")
+	})
+
+	// 3. Explicit LLM.Model takes precedence over CachedModel in config summary.
+	ctrl.mu.Lock()
+	ctrl.snap.Settings.LLM.Model = "deepseek-reasoner"
+	ctrl.publishLocked(false)
+	ctrl.mu.Unlock()
+
+	waitFor(t, tt, "home explicit model overrides cached", func() bool {
+		return tt.HasExactText("deepseek-reasoner")
+	})
+
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestSettingsCachedModelPlaceholder(t *testing.T) {
+	tr := &i18n.Translator{}
+
+	// 1. Direct placeholder resolution tests (Chinese, English, endpoint change, empty fallback).
+	cachedCfg := domain.LLMConfig{
+		Provider:    "openai",
+		BaseURL:     "https://api.openai.com/v1",
+		Model:       "",
+		CachedModel: "gpt-4o-mini",
+	}
+	if got := llmModelInputPlaceholderFor(tr, domain.LanguageChinese, cachedCfg, cachedCfg); got != "默认：gpt-4o-mini（已缓存）" {
+		t.Fatalf("zh cached placeholder = %q, want %q", got, "默认：gpt-4o-mini（已缓存）")
+	}
+	if got := llmModelInputPlaceholderFor(tr, domain.LanguageEnglish, cachedCfg, cachedCfg); got != "Default: gpt-4o-mini (cached)" {
+		t.Fatalf("en cached placeholder = %q, want %q", got, "Default: gpt-4o-mini (cached)")
+	}
+	// Changing BaseURL in draft ignores stale CachedModel from the previous endpoint.
+	changedURL := cachedCfg
+	changedURL.BaseURL = "https://api.deepseek.com/v1"
+	if got := llmModelInputPlaceholderFor(tr, domain.LanguageEnglish, changedURL, cachedCfg); got != "e.g. gpt-4o-mini" {
+		t.Fatalf("changed endpoint placeholder = %q, want %q", got, "e.g. gpt-4o-mini")
+	}
+	// Empty CachedModel falls back to default example placeholder.
+	emptyCfg := domain.LLMConfig{Provider: "openai", BaseURL: "https://api.openai.com/v1"}
+	if got := llmModelInputPlaceholderFor(tr, domain.LanguageChinese, emptyCfg, emptyCfg); got != "例如 gpt-4o-mini" {
+		t.Fatalf("empty cached placeholder = %q, want %q", got, "例如 gpt-4o-mini")
+	}
+
+	// 2. Render Settings AI Polish tab with empty Model + CachedModel and confirm clean rendering
+	// and visual placeholder difference compared to empty CachedModel.
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	ctrl.snap.Settings.AutoPolish = true
+	ctrl.snap.Settings.LLM = cachedCfg
+
+	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 760)
+	if err := tt.Click("AI 润色"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "settings ai polish tab ready", func() bool {
+		return tt.HasText("LLM 模型") && tt.HasText("获取可用模型")
+	})
+	tt.Advance(100 * time.Millisecond)
+	imgWithCached := tt.Image()
+
+	ctrlEmpty := newFakeController(true)
+	ctrlEmpty.snap.Settings.Language = domain.LanguageChinese
+	ctrlEmpty.snap.Settings.AutoPolish = true
+	ctrlEmpty.snap.Settings.LLM = emptyCfg
+
+	ttEmpty := mygoui.NewTester(NewMainView(ctrlEmpty, tr, newTestOptions(ctrlEmpty, PageSettings, nil)), 1040, 760)
+	if err := ttEmpty.Click("AI 润色"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, ttEmpty, "settings ai polish tab empty ready", func() bool {
+		return ttEmpty.HasText("LLM 模型") && ttEmpty.HasText("获取可用模型")
+	})
+	ttEmpty.Advance(100 * time.Millisecond)
+	imgWithoutCached := ttEmpty.Image()
+
+	if bytes.Equal(imgWithCached.Pix, imgWithoutCached.Pix) {
+		t.Fatal("expected Settings model input placeholder render to reflect CachedModel")
+	}
+
+	assertNoReactiveBugs(t, tt)
+	assertNoReactiveBugs(t, ttEmpty)
+}

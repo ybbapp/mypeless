@@ -35,6 +35,10 @@ func formatMessage(tr *i18n.Translator, lang domain.Language, msg domain.Message
 }
 
 func capsulePhaseLabel(tr *i18n.Translator, lang domain.Language, cs domain.CapsuleState) string {
+	if cs.Phase == domain.CapsulePolishing && cs.Mode == domain.HotkeyTranslate &&
+		(cs.Message.Key == "" || cs.Message.Key == "capsule.polishing") {
+		return t(tr, lang, "capsule.translating")
+	}
 	if cs.Message.Key != "" {
 		return formatMessage(tr, lang, cs.Message)
 	}

@@ -244,6 +244,41 @@ func (l *loopback) negotiate(t *testing.T, phone *sender) {
 	}
 }
 
+func TestSendCaption(t *testing.T) {
+	loop := newLoopback(t)
+	tail := strings.Repeat("字", captionRunes-1) + "📝"
+	initial := CaptionUpdate{Type: "ignored", Phase: "listening", Mode: "ptt", PartialText: "discarded" + tail, AIModel: "chat", AIProvider: "local", STTModel: "Apple Speech", AutoPolish: true}
+	if err := loop.svc.SendCaption(initial); err != nil {
+		t.Fatalf("send without an open control channel: %v", err)
+	}
+	phone := newSender(t)
+	messages := make(chan string, 4)
+	phone.control.OnMessage(func(msg webrtc.DataChannelMessage) {
+		if msg.IsString && strings.HasPrefix(string(msg.Data), `{"type":"caption"`) {
+			messages <- string(msg.Data)
+		}
+	})
+	loop.send(t, signalMessage{Type: "ready"})
+	loop.negotiate(t, phone)
+	want := `{"type":"caption","phase":"listening","mode":"ptt","partialText":"` + tail + `","aiModel":"chat","aiProvider":"local","sttModel":"Apple Speech","autoPolish":true}`
+	if msg := receive(t, loop.ctx, messages); msg != want {
+		t.Fatalf("incorrect caption replay (length %d)", len(msg))
+	}
+	if err := loop.svc.SendCaption(CaptionUpdate{Phase: "polishing", PartialText: "raw", PolishedText: "discarded" + tail}); err != nil {
+		t.Fatal(err)
+	}
+	want = `{"type":"caption","phase":"polishing","partialText":"raw","polishedText":"` + tail + `"}`
+	if msg := receive(t, loop.ctx, messages); msg != want {
+		t.Fatalf("incorrect streamed caption (length %d)", len(msg))
+	}
+	if err := loop.svc.SendCaption(CaptionUpdate{Phase: "idle"}); err != nil {
+		t.Fatal(err)
+	}
+	if msg := receive(t, loop.ctx, messages); msg != `{"type":"caption","phase":"idle"}` {
+		t.Fatalf("incorrect idle caption: %s", msg)
+	}
+}
+
 func TestPhoneMicPairingPCMAndControl(t *testing.T) {
 	l := newLoopback(t)
 	phone := newSender(t)

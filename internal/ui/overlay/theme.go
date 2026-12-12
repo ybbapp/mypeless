@@ -70,17 +70,29 @@ var (
 	colorRouteCloudBdr = style.LightDark(style.RGBA(59, 130, 246, 0.20), style.RGBA(96, 165, 250, 0.26))
 	colorRouteCloudFg  = style.LightDark(style.Hex("#1D4ED8"), style.Hex("#93C5FD"))
 
-	// Polishing skip chip & live transcript badges.
-	colorSkipBg       = style.LightDark(style.RGBA(79, 70, 229, 0.09), style.RGBA(129, 140, 248, 0.16))
-	colorSkipHover    = style.LightDark(style.RGBA(79, 70, 229, 0.15), style.RGBA(129, 140, 248, 0.24))
-	colorSkipPressed  = style.LightDark(style.RGBA(79, 70, 229, 0.21), style.RGBA(129, 140, 248, 0.30))
-	colorSkipBorder   = style.LightDark(style.RGBA(79, 70, 229, 0.22), style.RGBA(129, 140, 248, 0.32))
-	colorSkipText     = style.LightDark(style.Hex("#4338CA"), style.Hex("#C7D2FE"))
-	colorLiveTagBg    = style.LightDark(style.RGBA(239, 68, 68, 0.10), style.RGBA(244, 63, 94, 0.18))
-	colorLiveTagText  = style.LightDark(style.Hex("#DC2626"), style.Hex("#FDA4AF"))
-	colorDraftTagBg   = style.LightDark(style.RGBA(99, 102, 241, 0.10), style.RGBA(129, 140, 248, 0.18))
-	colorDraftTagText = style.LightDark(style.Hex("#4338CA"), style.Hex("#C7D2FE"))
-	colorTextSoft     = style.LightDark(style.Hex("#334155"), style.Hex("#CBD5E1"))
+	// Polishing skip chip, live transcript badges, AI streaming & model badges.
+	colorSkipBg            = style.LightDark(style.RGBA(79, 70, 229, 0.09), style.RGBA(129, 140, 248, 0.16))
+	colorSkipHover         = style.LightDark(style.RGBA(79, 70, 229, 0.15), style.RGBA(129, 140, 248, 0.24))
+	colorSkipPressed       = style.LightDark(style.RGBA(79, 70, 229, 0.21), style.RGBA(129, 140, 248, 0.30))
+	colorSkipBorder        = style.LightDark(style.RGBA(79, 70, 229, 0.22), style.RGBA(129, 140, 248, 0.32))
+	colorSkipText          = style.LightDark(style.Hex("#4338CA"), style.Hex("#C7D2FE"))
+	colorLiveTagBg         = style.LightDark(style.RGBA(239, 68, 68, 0.10), style.RGBA(244, 63, 94, 0.18))
+	colorLiveTagText       = style.LightDark(style.Hex("#DC2626"), style.Hex("#FDA4AF"))
+	colorDraftTagBg        = style.LightDark(style.RGBA(15, 23, 42, 0.055), style.RGBA(255, 255, 255, 0.085))
+	colorDraftTagBdr       = style.LightDark(style.RGBA(15, 23, 42, 0.10), style.RGBA(255, 255, 255, 0.14))
+	colorDraftTagText      = style.LightDark(style.Hex("#475569"), style.Hex("#CBD5E1"))
+	colorAIStreamTagBg     = style.LightDark(style.RGBA(79, 70, 229, 0.12), style.RGBA(129, 140, 248, 0.22))
+	colorAIStreamTagBdr    = style.LightDark(style.RGBA(79, 70, 229, 0.26), style.RGBA(129, 140, 248, 0.36))
+	colorAIStreamTagFg     = style.LightDark(style.Hex("#4338CA"), style.Hex("#C7D2FE"))
+	colorTranslateTagBg    = style.LightDark(style.RGBA(14, 165, 233, 0.12), style.RGBA(56, 189, 248, 0.20))
+	colorTranslateTagBdr   = style.LightDark(style.RGBA(14, 165, 233, 0.26), style.RGBA(56, 189, 248, 0.34))
+	colorTranslateTagFg    = style.LightDark(style.Hex("#0369A1"), style.Hex("#7DD3FC"))
+	colorModelAIBg         = style.LightDark(style.RGBA(79, 70, 229, 0.075), style.RGBA(129, 140, 248, 0.14))
+	colorModelAIBdr        = style.LightDark(style.RGBA(79, 70, 229, 0.18), style.RGBA(129, 140, 248, 0.25))
+	colorModelAIFg         = style.LightDark(style.Hex("#4338CA"), style.Hex("#C7D2FE"))
+	colorTextSoft          = style.LightDark(style.Hex("#334155"), style.Hex("#CBD5E1"))
+	colorTranscriptOld     = style.LightDark(style.RGBA(15, 23, 42, 0.44), style.RGBA(248, 250, 252, 0.46))
+	colorTranscriptSoftOld = style.LightDark(style.RGBA(51, 65, 85, 0.48), style.RGBA(203, 213, 225, 0.44))
 
 	// Recording mode accents and waveform gradients.
 	colorModePTT          = style.LightDark(style.Hex("#EF4444"), style.Hex("#FB7185"))
@@ -328,49 +340,225 @@ func formatRouteBadge(tr *i18n.Translator, uiLang domain.Language, snap domain.A
 	return micLabel + " · " + sttLabel, localOnly
 }
 
-// formatTrailingTranscript normalizes live speech text and preserves the latest
-// trailing portion using visual column units (wide CJK runes = 2, ASCII = 1)
-// so 2-3 wrapped lines always show the most recently spoken words.
-func formatTrailingTranscript(raw string, maxCols int) string {
-	clean := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
-	if clean == "" {
+const (
+	capsuleTranscriptMaxLines = 3
+	capsuleTranscriptMaxCols  = 60
+)
+
+// transcriptWindow holds the deterministic visible lines for the rolling
+// subtitle viewport and reports whether older lines have scrolled off the top.
+type transcriptWindow struct {
+	Lines    []string
+	Scrolled bool
+}
+
+func visualRuneWidth(r rune) int {
+	switch {
+	case r <= 0x7F:
+		return 1
+	case r >= 0x0080 && r <= 0x024F:
+		return 1
+	case r == '‘' || r == '’' || r == '“' || r == '”' || r == '·' || r == '–':
+		return 1
+	default:
+		return 2
+	}
+}
+
+// wrapTranscriptWindow wraps raw transcript or streaming AI text from the
+// beginning using visual column widths (wide/CJK = 2, ASCII/Latin = 1),
+// preserves explicit newlines, avoids breaking ASCII words mid-word, and
+// returns at most the latest maxLines lines so older lines scroll out cleanly
+// one whole line at a time.
+func wrapTranscriptWindow(raw string, maxCols, maxLines int) transcriptWindow {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+
+	var allLines []string
+	for _, para := range strings.Split(normalized, "\n") {
+		trimmed := strings.Trim(para, " \t")
+		if trimmed == "" {
+			continue
+		}
+		allLines = append(allLines, wrapTranscriptParagraph(trimmed, maxCols)...)
+	}
+
+	if len(allLines) == 0 {
+		return transcriptWindow{}
+	}
+	if maxLines > 0 && len(allLines) > maxLines {
+		return transcriptWindow{
+			Lines:    allLines[len(allLines)-maxLines:],
+			Scrolled: true,
+		}
+	}
+	return transcriptWindow{
+		Lines:    allLines,
+		Scrolled: false,
+	}
+}
+
+func wrapTranscriptParagraph(para string, maxCols int) []string {
+	runes := []rune(para)
+	var lines []string
+	var cur []rune
+	curCols := 0
+	pendingSpace := false
+
+	flush := func() {
+		if len(cur) > 0 {
+			lines = append(lines, string(cur))
+			cur = nil
+		}
+		curCols = 0
+		pendingSpace = false
+	}
+
+	for i := 0; i < len(runes); {
+		r := runes[i]
+		if r == ' ' || r == '\t' {
+			for i < len(runes) && (runes[i] == ' ' || runes[i] == '\t') {
+				i++
+			}
+			if curCols > 0 {
+				pendingSpace = true
+			}
+			continue
+		}
+
+		w := visualRuneWidth(r)
+		if w > 1 {
+			i++
+			need := w
+			if pendingSpace {
+				need++
+			}
+			if maxCols > 0 && curCols > 0 && curCols+need > maxCols {
+				flush()
+			}
+			if pendingSpace {
+				cur = append(cur, ' ')
+				curCols++
+				pendingSpace = false
+			}
+			cur = append(cur, r)
+			curCols += w
+			continue
+		}
+
+		// Collect a contiguous narrow non-space word/token so English words
+		// stay intact unless the token itself exceeds maxCols.
+		start := i
+		for i < len(runes) && runes[i] != ' ' && runes[i] != '\t' && visualRuneWidth(runes[i]) == 1 {
+			i++
+		}
+		token := runes[start:i]
+		tokenW := len(token)
+
+		if maxCols <= 0 {
+			if pendingSpace {
+				cur = append(cur, ' ')
+				curCols++
+				pendingSpace = false
+			}
+			cur = append(cur, token...)
+			curCols += tokenW
+			continue
+		}
+
+		if tokenW <= maxCols {
+			spaceW := 0
+			if pendingSpace {
+				spaceW = 1
+			}
+			if curCols > 0 && curCols+spaceW+tokenW > maxCols {
+				flush()
+			}
+			if pendingSpace {
+				cur = append(cur, ' ')
+				curCols++
+				pendingSpace = false
+			}
+			cur = append(cur, token...)
+			curCols += tokenW
+			continue
+		}
+
+		// Oversized narrow token (e.g. long URL/identifier): start fresh if
+		// needed and split deterministically at maxCols boundaries.
+		if curCols > 0 {
+			flush()
+		}
+		for k := 0; k < len(token); k += maxCols {
+			end := min(k+maxCols, len(token))
+			if end < len(token) {
+				lines = append(lines, string(token[k:end]))
+			} else {
+				cur = append(cur[:0], token[k:end]...)
+				curCols = end - k
+			}
+		}
+	}
+
+	if len(cur) > 0 {
+		lines = append(lines, string(cur))
+	}
+	return lines
+}
+
+func formatAIProviderName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
 		return ""
 	}
-	if maxCols <= 0 {
-		return clean
+	switch strings.ToLower(trimmed) {
+	case "custom":
+		return ""
+	case "openai", "api.openai.com":
+		return "OpenAI"
+	case "deepseek", "api.deepseek.com":
+		return "DeepSeek"
+	case "groq", "api.groq.com":
+		return "Groq"
+	case "openrouter", "openrouter.ai":
+		return "OpenRouter"
+	case "ollama":
+		return "Ollama"
+	case "anthropic", "api.anthropic.com":
+		return "Anthropic"
+	default:
+		return trimmed
 	}
-	runes := []rune(clean)
-	runeWidth := func(r rune) int {
-		if r > 0x7F {
-			return 2
+}
+
+func formatAIModelBadge(provider, model string) string {
+	m := strings.TrimSpace(model)
+	if m == "" {
+		return ""
+	}
+	p := formatAIProviderName(provider)
+	if p == "" || strings.EqualFold(p, m) {
+		return m
+	}
+	return p + " · " + m
+}
+
+// resolveCapsuleModelBadge returns the concise model badge label to show in
+// the capsule subtitle metadata row. When AI polish or translate mode is active
+// and AIModel is available, the AI model takes priority; otherwise STTModel is
+// shown when present.
+func resolveCapsuleModelBadge(snap domain.AppSnapshot) (label string, isAI bool) {
+	cs := snap.Capsule
+	aiActive := snap.Settings.AutoPolish || cs.Mode == domain.HotkeyTranslate || cs.Phase == domain.CapsulePolishing
+	if aiActive {
+		if m := strings.TrimSpace(cs.AIModel); m != "" {
+			return formatAIModelBadge(cs.AIProvider, m), true
 		}
-		return 1
 	}
-	total := 0
-	for _, r := range runes {
-		total += runeWidth(r)
+	if stt := strings.TrimSpace(cs.STTModel); stt != "" {
+		return stt, false
 	}
-	if total <= maxCols {
-		return clean
-	}
-	cols := 0
-	start := len(runes)
-	for i := len(runes) - 1; i >= 0; i-- {
-		w := runeWidth(runes[i])
-		if cols+w > maxCols {
-			break
-		}
-		cols += w
-		start = i
-	}
-	// Avoid cutting an ASCII word in half when possible.
-	for i := start; i < start+12 && i < len(runes); i++ {
-		if runes[i] == ' ' {
-			start = i + 1
-			break
-		}
-	}
-	return "…" + strings.TrimSpace(string(runes[start:]))
+	return "", false
 }
 
 // subscribeSnapshots connects a view lifecycle to Controller.Subscribe and

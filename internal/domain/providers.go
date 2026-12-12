@@ -85,6 +85,12 @@ type LLMClient interface {
 	ListModels(ctx context.Context, config LLMConfig) ([]string, error)
 }
 
+type StreamingLLMClient interface {
+	LLMClient
+	PolishStream(ctx context.Context, config LLMConfig, request PolishRequest, onDelta func(delta string)) (string, error)
+	TranslateStream(ctx context.Context, config LLMConfig, request TranslateRequest, onDelta func(delta string)) (string, error)
+}
+
 // SecretStore keeps credential values out of Settings, history and UI snapshots.
 // Get returns ErrNotFound for a missing key. Delete is safe to repeat.
 type SecretStore interface {

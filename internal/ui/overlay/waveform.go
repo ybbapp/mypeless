@@ -290,6 +290,37 @@ func ActivityDots(c style.Color) ui.Element {
 	return el
 }
 
+// StreamingCursor draws a softly breathing vertical caret appended to the active
+// line during AI streaming output, respecting ReduceMotion.
+func StreamingCursor(color func() style.Color) ui.Element {
+	el := ui.Box().
+		Label("Streaming cursor").
+		Style(style.Width(2.5), style.Height(14), style.NoShrink(true))
+
+	cursorColor := colorPolishAccent
+
+	el.Draw(func(p *ui.Painter, r ui.Rect) {
+		col := p.Theme().Resolve(cursorColor)
+		alpha := float32(0.82)
+		if !p.ReduceMotion() {
+			p.AnimationFrame()
+			phase := float64(p.Now().UnixMilli()%960) / 960.0
+			wave := float32(0.5 - 0.5*math.Cos(phase*2*math.Pi))
+			alpha = 0.22 + 0.78*wave
+		}
+		p.Fill(r, col.Alpha(alpha), r.W/2)
+	})
+
+	ui.Effect(func() {
+		if color != nil {
+			cursorColor = color()
+		}
+		el.Repaint()
+	})
+
+	return el
+}
+
 type iconKind uint8
 
 const (
