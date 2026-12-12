@@ -2,6 +2,14 @@ import { FRAME_BYTES } from './pcm.js';
 import { roomFor, signalProtocol } from './room.js';
 import { allowCandidate, lanSDP } from './lan.js';
 import {
+  CAPTION_MAX_LINES,
+  computeCaptionLineMetrics,
+  createCaptionController,
+  createCaptionPopQueue,
+  isLatinWordGrapheme,
+  splitGraphemes,
+} from './caption.js';
+import {
   METER_BARS,
   OLED_IDLE_MS,
   OLED_SHIFT_COLS,
@@ -32,6 +40,17 @@ const oledStatus = el('oled-status');
 const oledAutoToggle = el('oled-auto');
 const oledNowBtn = el('oled-now');
 const fullscreenTip = el('fullscreen-tip');
+const captionSlot = el('caption-slot');
+const captionCard = el('caption-card');
+const captionBadgeLabel = el('caption-badge-label');
+const captionModel = el('caption-model');
+const captionStage = el('caption-stage');
+const captionViewport = el('caption-viewport');
+const captionMeasure = el('caption-measure');
+const captionText = el('caption-text');
+const reducedMotionQuery = typeof window.matchMedia === 'function'
+  ? window.matchMedia('(prefers-reduced-motion: reduce)')
+  : null;
 const blackoutFullscreen = createBlackoutFullscreenController({
   doc: document,
   target: document.documentElement,
@@ -67,8 +86,31 @@ let oledShiftTimer = null;
 let oledShiftSeed = 0;
 let oledShiftStep = 0;
 let suppressClicksUntil = 0;
+let prefersReducedMotion = Boolean(reducedMotionQuery?.matches);
+const captionController = createCaptionController();
+const captionPopQueue = createCaptionPopQueue({ reducedMotion: prefersReducedMotion });
+let captionPopTimer = null;
+let captionHoldTimer = null;
+let captionActiveStreamKey = '';
+let captionLastScrollTop = 0;
+let captionWasPausingBlackout = false;
+let captionSettledNode = null;
+let captionSettledGraphemes = [];
+let captionTailEntries = [];
 
 oledAutoToggle.checked = autoBlackoutEnabled;
+
+try {
+  reducedMotionQuery?.addEventListener?.('change', event => {
+    prefersReducedMotion = Boolean(event.matches);
+    captionPopQueue.setReducedMotion(prefersReducedMotion);
+    if (prefersReducedMotion) {
+      flushCaptionPopQueue();
+    }
+  });
+} catch {
+  // Ignore browsers without matchMedia change listeners.
+}
 
 function syncFullscreenTip() {
   if (!fullscreenTip) return;
@@ -149,6 +191,323 @@ function updateMeterFromFrame(current, buffer) {
   if (meterLevel > 0) ensureDecayTimer();
 }
 
+function isCaptionConnected() {
+  return Boolean(session && (phase === 'connected' || session.peer?.pcm?.readyState === 'open'));
+}
+
+function clearCaptionPopTimer() {
+  clearTimeout(captionPopTimer);
+  captionPopTimer = null;
+}
+
+function clearCaptionHoldTimer() {
+  clearTimeout(captionHoldTimer);
+  captionHoldTimer = null;
+}
+
+function resetCaptionScroll() {
+  captionLastScrollTop = 0;
+  captionStage.dataset.scrolled = 'false';
+  captionViewport.scrollTop = 0;
+}
+
+function clearCaptionDom() {
+  captionText.replaceChildren();
+  captionSettledNode = null;
+  captionSettledGraphemes = [];
+  captionTailEntries = [];
+  resetCaptionScroll();
+}
+
+function syncCaptionScroll({ instant = false } = {}) {
+  if (captionSlot.dataset.visible !== 'true') return;
+  const computed = typeof getComputedStyle === 'function' ? getComputedStyle(captionMeasure) : null;
+  const lineHeight = Number.parseFloat(computed?.lineHeight ?? '') || 28;
+  const rectHeight = captionMeasure.getBoundingClientRect?.().height ?? 0;
+  const contentHeight = rectHeight > 0 ? rectHeight : captionMeasure.scrollHeight;
+  const metrics = computeCaptionLineMetrics({
+    contentHeight,
+    lineHeight,
+    maxVisibleLines: CAPTION_MAX_LINES,
+  });
+  captionStage.dataset.scrolled = String(metrics.hasScrolled);
+  if (metrics.scrollTop !== captionLastScrollTop || instant) {
+    captionLastScrollTop = metrics.scrollTop;
+    const behavior = instant || prefersReducedMotion ? 'auto' : 'smooth';
+    if (typeof captionViewport.scrollTo === 'function') {
+      captionViewport.scrollTo({ top: metrics.scrollTop, behavior });
+    } else {
+      captionViewport.scrollTop = metrics.scrollTop;
+    }
+  }
+}
+
+function setCaptionSettledText(text, graphemes = splitGraphemes(text)) {
+  captionText.replaceChildren();
+  captionTailEntries = [];
+  captionSettledGraphemes = graphemes.slice();
+  if (text) {
+    captionSettledNode = document.createTextNode(text);
+    captionText.appendChild(captionSettledNode);
+  } else {
+    captionSettledNode = null;
+  }
+}
+
+function truncateCaptionDom(prefixLength) {
+  if (prefixLength < captionSettledGraphemes.length) {
+    for (let i = captionTailEntries.length - 1; i >= 0; i--) {
+      const entry = captionTailEntries[i];
+      entry.node.remove();
+      if (entry.wordWrap && entry.wordWrap.childNodes.length === 0) {
+        entry.wordWrap.remove();
+      }
+    }
+    captionTailEntries = [];
+    captionSettledGraphemes = captionSettledGraphemes.slice(0, prefixLength);
+    if (captionSettledNode) {
+      if (prefixLength === 0) {
+        captionSettledNode.remove();
+        captionSettledNode = null;
+      } else {
+        captionSettledNode.data = captionSettledGraphemes.join('');
+      }
+    }
+    return;
+  }
+
+  const keepTail = prefixLength - captionSettledGraphemes.length;
+  while (captionTailEntries.length > keepTail) {
+    const removed = captionTailEntries.pop();
+    removed.node.remove();
+    if (removed.wordWrap && removed.wordWrap.childNodes.length === 0) {
+      removed.wordWrap.remove();
+    }
+  }
+}
+
+function compactCaptionDomIfNeeded() {
+  if (captionTailEntries.length <= 160) return;
+  let foldCount = 0;
+  for (let i = 60; i < captionTailEntries.length - 40; i++) {
+    if (!captionTailEntries[i].wordWrap) {
+      foldCount = i + 1;
+      break;
+    }
+  }
+  if (foldCount === 0) return;
+  const folded = captionTailEntries.splice(0, foldCount);
+  const foldedGraphemes = [];
+  for (const entry of folded) {
+    foldedGraphemes.push(entry.grapheme);
+    entry.node.remove();
+    if (entry.wordWrap && entry.wordWrap.childNodes.length === 0) {
+      entry.wordWrap.remove();
+    }
+  }
+  captionSettledGraphemes.push(...foldedGraphemes);
+  const merged = captionSettledGraphemes.join('');
+  if (captionSettledNode) {
+    captionSettledNode.data = merged;
+  } else {
+    captionSettledNode = document.createTextNode(merged);
+    captionText.prepend(captionSettledNode);
+  }
+}
+
+function appendPoppedGraphemes(graphemes) {
+  if (!graphemes.length) return;
+  for (const grapheme of graphemes) {
+    if (grapheme === ' ' || grapheme === '\n') {
+      const node = document.createTextNode(grapheme);
+      captionText.appendChild(node);
+      captionTailEntries.push({ grapheme, node, wordWrap: null });
+      continue;
+    }
+    if (isLatinWordGrapheme(grapheme)) {
+      const prev = captionTailEntries[captionTailEntries.length - 1];
+      let wordWrap = prev?.wordWrap && prev.wordWrap.childNodes.length < 24 ? prev.wordWrap : null;
+      if (!wordWrap) {
+        wordWrap = document.createElement('span');
+        wordWrap.className = 'caption-word';
+        captionText.appendChild(wordWrap);
+      }
+      const span = document.createElement('span');
+      span.className = 'caption-char';
+      span.textContent = grapheme;
+      wordWrap.appendChild(span);
+      captionTailEntries.push({ grapheme, node: span, wordWrap });
+      continue;
+    }
+    const span = document.createElement('span');
+    span.className = 'caption-char';
+    span.textContent = grapheme;
+    captionText.appendChild(span);
+    captionTailEntries.push({ grapheme, node: span, wordWrap: null });
+  }
+  compactCaptionDomIfNeeded();
+}
+
+function flushCaptionPopQueue() {
+  clearCaptionPopTimer();
+  const result = captionPopQueue.flush();
+  if (result.newlyPopped.length > 0) {
+    const snap = captionPopQueue.snapshot();
+    setCaptionSettledText(snap.displayedText, snap.displayed);
+    syncCaptionScroll({ instant: true });
+  }
+}
+
+function runCaptionPopStep() {
+  captionPopTimer = null;
+  if (oledActive || document.visibilityState !== 'visible' || captionSlot.dataset.visible !== 'true') {
+    return;
+  }
+  const step = captionPopQueue.step();
+  if (step.newlyPopped.length > 0) {
+    appendPoppedGraphemes(step.newlyPopped);
+    syncCaptionScroll();
+  }
+  if (!step.done) {
+    captionPopTimer = setTimeout(runCaptionPopStep, step.nextDelayMs);
+  }
+}
+
+function scheduleCaptionHold(delayMs) {
+  clearCaptionHoldTimer();
+  if (delayMs <= 0) return;
+  captionHoldTimer = setTimeout(() => {
+    captionHoldTimer = null;
+    const vm = captionController.expireHold(Date.now());
+    applyCaptionViewModel(vm);
+  }, delayMs);
+}
+
+function applyCaptionViewModel(vm, { clearDomWhenHidden = false } = {}) {
+  const prevPausing = captionWasPausingBlackout;
+  captionWasPausingBlackout = Boolean(vm.pauseAutoBlackout);
+
+  if (!vm.visible) {
+    clearCaptionPopTimer();
+    clearCaptionHoldTimer();
+    captionPopQueue.clear();
+    captionActiveStreamKey = '';
+    captionSlot.dataset.visible = 'false';
+    captionSlot.setAttribute('aria-hidden', 'true');
+    captionCard.dataset.tone = 'idle';
+    captionCard.dataset.icon = 'none';
+    captionCard.dataset.thinking = 'false';
+    captionCard.dataset.cursor = 'none';
+    captionCard.dataset.textMode = 'empty';
+    if (clearDomWhenHidden) {
+      clearCaptionDom();
+    }
+    if (prevPausing !== captionWasPausingBlackout) {
+      syncBlackoutState({ resetIdleOnResume: prevPausing && !captionWasPausingBlackout });
+    }
+    return;
+  }
+
+  captionSlot.dataset.visible = 'true';
+  captionSlot.setAttribute('aria-hidden', 'false');
+  captionCard.dataset.tone = vm.tone;
+  captionCard.dataset.icon = vm.badgeIcon;
+  captionCard.dataset.thinking = String(Boolean(vm.showThinkingDots));
+  captionCard.dataset.cursor = vm.cursorStyle;
+  captionCard.dataset.textMode = vm.textMode;
+  captionBadgeLabel.textContent = vm.badgeLabel;
+
+  const badge = vm.modelBadge;
+  captionModel.dataset.kind = badge.kind;
+  captionModel.textContent = badge.text;
+  captionModel.hidden = badge.kind === 'none' || !badge.text;
+  if (badge.ariaLabel) {
+    captionModel.setAttribute('aria-label', badge.ariaLabel);
+    captionModel.title = badge.text;
+  } else {
+    captionModel.removeAttribute('aria-label');
+    captionModel.removeAttribute('title');
+  }
+
+  const streamChanged = vm.streamKey !== captionActiveStreamKey;
+  captionActiveStreamKey = vm.streamKey;
+
+  if (vm.textMode === 'placeholder' || vm.textMode === 'preview' || vm.textMode === 'feedback') {
+    clearCaptionPopTimer();
+    captionPopQueue.clear();
+    setCaptionSettledText(vm.text);
+    syncCaptionScroll({ instant: streamChanged });
+  } else if (vm.textMode === 'stream') {
+    const immediate = Boolean(vm.immediate || prefersReducedMotion);
+    const diff = captionPopQueue.setTarget(vm.text, { reset: streamChanged, immediate });
+    if (immediate) {
+      clearCaptionPopTimer();
+      const snap = captionPopQueue.snapshot();
+      setCaptionSettledText(snap.displayedText, snap.displayed);
+      syncCaptionScroll({ instant: true });
+    } else {
+      if (streamChanged) {
+        clearCaptionPopTimer();
+        clearCaptionDom();
+      } else if (diff.truncated) {
+        truncateCaptionDom(diff.prefixLength);
+        syncCaptionScroll();
+      }
+      if (diff.pendingCount > 0 && !captionPopTimer) {
+        runCaptionPopStep();
+      }
+    }
+  } else {
+    clearCaptionPopTimer();
+    captionPopQueue.clear();
+    clearCaptionDom();
+  }
+
+  scheduleCaptionHold(vm.holdRemainingMs);
+
+  if (prevPausing !== captionWasPausingBlackout) {
+    syncBlackoutState({ resetIdleOnResume: prevPausing && !captionWasPausingBlackout });
+  }
+}
+
+function handleCaptionMessage(message) {
+  const vm = captionController.applyMessage(message, {
+    now: Date.now(),
+    connected: isCaptionConnected(),
+    pageVisible: document.visibilityState === 'visible',
+    oledActive,
+  });
+  if (!vm) return;
+  applyCaptionViewModel(vm, { clearDomWhenHidden: oledActive || document.visibilityState !== 'visible' });
+}
+
+function syncCaptionEnvironment({ clearDomWhenHidden = false } = {}) {
+  const vm = captionController.setEnvironment({
+    connected: isCaptionConnected(),
+    pageVisible: document.visibilityState === 'visible',
+    oledActive,
+    now: Date.now(),
+  });
+  applyCaptionViewModel(vm, { clearDomWhenHidden });
+}
+
+function resetCaptionState() {
+  clearCaptionPopTimer();
+  clearCaptionHoldTimer();
+  captionPopQueue.clear();
+  const vm = captionController.reset();
+  applyCaptionViewModel(vm, { clearDomWhenHidden: true });
+}
+
+if (typeof ResizeObserver === 'function') {
+  const captionResizeObserver = new ResizeObserver(() => {
+    syncCaptionScroll({ instant: true });
+  });
+  captionResizeObserver.observe(captionViewport);
+} else {
+  window.addEventListener('resize', () => syncCaptionScroll({ instant: true }));
+}
+
 function currentBlackoutState() {
   return deriveBlackoutState({
     phase,
@@ -157,6 +516,7 @@ function currentBlackoutState() {
     visible: document.visibilityState === 'visible',
     autoEnabled: autoBlackoutEnabled,
     active: oledActive,
+    captionActive: captionController.isPausingAutoBlackout(),
     needsAudioGesture: Boolean(session?.needsAudioGesture),
     needsWakeGesture: Boolean(session?.needsWakeGesture),
     contextSuspended: Boolean(session?.context && session.context.state !== 'running'),
@@ -233,6 +593,7 @@ function enterBlackout() {
     document.activeElement.blur?.();
   }
   oledOverlay.focus?.({ preventScroll: true });
+  syncCaptionEnvironment({ clearDomWhenHidden: true });
 }
 
 function exitBlackout({ resetIdle = false } = {}) {
@@ -255,11 +616,14 @@ function exitBlackout({ resetIdle = false } = {}) {
   if (wasActive || blackoutFullscreen.blackoutEnteredFullscreen) {
     void blackoutFullscreen.releaseOnExit();
   }
+  if (wasActive) {
+    syncCaptionEnvironment();
+  }
   if (resetIdle) armIdleTimer({ reset: true });
   else if (!currentBlackoutState().shouldAutoArm) clearIdleTimer();
 }
 
-function syncBlackoutState() {
+function syncBlackoutState({ resetIdleOnResume = false } = {}) {
   const bs = currentBlackoutState();
   oledOverlay.dataset.tone = bs.tone;
   oledStatus.textContent = bs.statusText;
@@ -269,8 +633,8 @@ function syncBlackoutState() {
     return;
   }
   if (bs.shouldAutoArm) {
-    armIdleTimer({ reset: false });
-  } else if (!bs.eligible || !autoBlackoutEnabled) {
+    armIdleTimer({ reset: resetIdleOnResume });
+  } else {
     clearIdleTimer();
   }
 }
@@ -489,6 +853,9 @@ function closePeer(current) {
   current.peer = null;
   clearTimeout(peer?.timer);
   peer?.pc.close();
+  if (session === current || !session) {
+    resetCaptionState();
+  }
 }
 
 function healthy(current) {
@@ -543,6 +910,7 @@ async function startPeer(current) {
     if (current.peer !== peer) return;
     peer.hostText = '';
     renderHostInfo();
+    resetCaptionState();
     retryPeer(current, peer, 1000);
   };
   control.onopen = () => {
@@ -556,6 +924,9 @@ async function startPeer(current) {
       if (message.type === 'host-info' && (pcm.readyState === 'connecting' || pcm.readyState === 'open')) {
         peer.hostText = formatHostInfo(message);
         renderHostInfo();
+      }
+      if (message.type === 'caption' && (pcm.readyState === 'connecting' || pcm.readyState === 'open')) {
+        handleCaptionMessage(message);
       }
     } catch { /* Ignore malformed control messages. */ }
   };
@@ -653,6 +1024,7 @@ function stop({ reset = false } = {}) {
   wakeStatus = 'idle';
   exitBlackout({ resetIdle: false });
   clearIdleTimer();
+  resetCaptionState();
   resetMeter();
 }
 
@@ -932,8 +1304,10 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') {
     exitBlackout({ resetIdle: false });
     clearIdleTimer();
+    syncCaptionEnvironment({ clearDomWhenHidden: true });
     return;
   }
+  syncCaptionEnvironment();
   armIdleTimer({ reset: true });
   if (session) {
     const current = session;

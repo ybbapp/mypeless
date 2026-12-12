@@ -190,6 +190,32 @@ test('OLED blackout eligibility only allows connected/muted foreground states wi
   assert.equal(manualOnly.shouldExit, false);
   assert.equal(manualOnly.showManualButton, true);
 
+  // Active streaming captions pause 30s auto-blackout while lit, but never wake an active OLED blackout.
+  const captionLit = deriveBlackoutState({
+    phase: 'connected',
+    hasPairId: true,
+    visible: true,
+    autoEnabled: true,
+    active: false,
+    captionActive: true,
+  });
+  assert.equal(captionLit.eligible, true);
+  assert.equal(captionLit.shouldAutoArm, false);
+  assert.equal(captionLit.showManualButton, true);
+  assert.equal(captionLit.shouldExit, false);
+
+  const captionWhileBlackout = deriveBlackoutState({
+    phase: 'connected',
+    hasPairId: true,
+    visible: true,
+    autoEnabled: true,
+    active: true,
+    captionActive: true,
+  });
+  assert.equal(captionWhileBlackout.eligible, true);
+  assert.equal(captionWhileBlackout.shouldStayActive, true);
+  assert.equal(captionWhileBlackout.shouldExit, false);
+
   for (const blockedPhase of ['idle', 'connecting', 'waiting', 'gesture', 'disconnected', 'replaced', 'error']) {
     assert.equal(canEnterBlackout({ phase: blockedPhase }), false, `phase=${blockedPhase} should block blackout`);
     const activeState = deriveBlackoutState({ phase: blockedPhase, active: true });
@@ -296,6 +322,9 @@ test('public assets stay CSP-safe and preserve LAN-only protocol invariants', ()
   assert.match(html, /轻点任意位置唤醒/);
   assert.match(css, /#000000/);
   assert.doesNotMatch(app, /\.style\./, 'app.js should avoid inline style mutations for strict CSP compatibility');
+  assert.doesNotMatch(app, /\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/, 'app.js must never inject HTML strings');
+  const captionMod = readFileSync(new URL('../public/caption.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(captionMod, /\.style\.|\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/, 'caption.js must stay pure and CSP/XSS-safe');
   assert.match(app, /fullscreenchange/);
   assert.match(app, /webkitfullscreenchange/);
 
@@ -552,6 +581,7 @@ test('worker routes /, /m, and /mic to mic.html and all referenced public assets
     '/manifest.webmanifest',
     '/style.css',
     '/app.js',
+    '/caption.js',
     '/ui-state.js',
     '/pcm.js',
     '/pcm-worklet.js',
