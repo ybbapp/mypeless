@@ -6,6 +6,7 @@ import {
   parseCaptionMessage,
 } from '../public/caption.js';
 import {
+  COMPOSITION_DEDUP_MS,
   MODIFIER_DOUBLE_TAP_MS,
   NATURAL_SCROLL_KEY,
   REMOTE_ANSI_KEYS,
@@ -24,6 +25,8 @@ import {
   createVirtualKeyboardController,
   deriveDictationControls,
   deriveRemoteBanner,
+  evaluateDictationClick,
+  isPeerHealthy,
   isValidRemoteKey,
   normalizeKeyName,
   parseAppsMessage,
@@ -107,11 +110,17 @@ test('remote protocol builders enforce key whitelist, modifiers order, and 512-r
   assert.deepEqual(buildMediaMessage('mute'), { type: 'media', action: 'mute' });
   assert.equal(buildMediaMessage('next'), null);
 
+  assert.deepEqual(buildActivateAppMessage(1, 'com.apple.Finder'), {
+    type: 'activate-app',
+    pid: 1,
+    bundleId: 'com.apple.Finder',
+  });
   assert.deepEqual(buildActivateAppMessage(1234, 'com.apple.Safari'), {
     type: 'activate-app',
     pid: 1234,
     bundleId: 'com.apple.Safari',
   });
+  assert.equal(buildActivateAppMessage(0, 'com.apple.Safari'), null);
   assert.equal(buildActivateAppMessage(-1, 'com.apple.Safari'), null);
   assert.equal(buildActivateAppMessage(12, '  '), null);
 
@@ -163,12 +172,17 @@ test('Mac->Phone remote-state, remote-error, and apps messages sanitize untruste
   const apps = parseAppsMessage({
     type: 'apps',
     items: [
+      { pid: 0, bundleId: 'com.apple.kernel', name: 'ZeroPid' },
+      { pid: -5, bundleId: 'com.apple.negative', name: 'NegPid' },
+      { pid: true, bundleId: 'com.apple.bool', name: 'BoolPid' },
+      { pid: 1, bundleId: 'com.apple.Finder', name: 'Finder', active: false },
       { pid: 101, bundleId: 'com.apple.Safari', name: 'Safari\u202e 浏览器', active: true },
       { pid: 'bad', bundleId: 'x', name: 'Bad' },
       { pid: 102, bundleId: 'com.apple.Terminal', name: '<script>Terminal</script>', active: false },
     ],
   });
   assert.deepEqual(apps, [
+    { pid: 1, bundleId: 'com.apple.Finder', name: 'Finder', active: false },
     { pid: 101, bundleId: 'com.apple.Safari', name: 'Safari 浏览器', active: true },
     { pid: 102, bundleId: 'com.apple.Terminal', name: '<script>Terminal</script>', active: false },
   ]);
@@ -264,6 +278,54 @@ test('virtual keyboard handles IME composition, modifier+ANSI combos, and keydow
   assert.deepEqual(sent, [{ type: 'key', key: 'backspace', modifiers: [] }]);
 });
 
+test('virtual keyboard deduplicates post-compositionend insertFromComposition and insertText events', () => {
+  const sent = [];
+  const kbd = createVirtualKeyboardController({
+    onSend: msg => sent.push(msg),
+  });
+
+  // 1. iOS Safari/Chrome: compositionend('中文') followed by input(insertFromComposition).
+  kbd.handleCompositionStart();
+  assert.deepEqual(kbd.handleInput({ data: 'zhongwen', inputType: 'insertCompositionText' }, 1000), {
+    clearInput: false,
+    sent: false,
+  });
+  assert.deepEqual(kbd.handleCompositionEnd('中文', 1020), { clearInput: true, sent: true });
+  assert.deepEqual(kbd.handleInput({ data: '中文', inputType: 'insertFromComposition' }, 1025), {
+    clearInput: true,
+    sent: false,
+  });
+  assert.deepEqual(sent, [{ type: 'text', text: '中文' }]);
+
+  // 2. compositionend('你好') followed immediately by insertText('你好') within dedup window.
+  sent.length = 0;
+  kbd.handleCompositionStart();
+  assert.deepEqual(kbd.handleCompositionEnd('你好', 2000), { clearInput: true, sent: true });
+  assert.deepEqual(kbd.handleInput({ data: '你好', inputType: 'insertText' }, 2040), {
+    clearInput: true,
+    sent: false,
+  });
+  assert.deepEqual(sent, [{ type: 'text', text: '你好' }]);
+
+  // 3. Same text via insertText after dedup window (> 80ms) is sent normally.
+  sent.length = 0;
+  assert.deepEqual(
+    kbd.handleInput({ data: '你好', inputType: 'insertText' }, 2000 + COMPOSITION_DEDUP_MS + 10),
+    { clearInput: true, sent: true },
+  );
+  assert.deepEqual(sent, [{ type: 'text', text: '你好' }]);
+
+  // 4. Different text immediately after compositionend is not suppressed.
+  sent.length = 0;
+  kbd.handleCompositionStart();
+  kbd.handleCompositionEnd('你好', 3000);
+  kbd.handleInput({ data: '世界', inputType: 'insertText' }, 3010);
+  assert.deepEqual(sent, [
+    { type: 'text', text: '你好' },
+    { type: 'text', text: '世界' },
+  ]);
+});
+
 test('dictation controls and caption canSkipPolish integrate across phases', () => {
   assert.deepEqual(deriveDictationControls({ captionPhase: 'idle', canSkipPolish: false }), {
     primary: { label: '听写', action: 'start', tone: 'idle', disabled: false },
@@ -281,6 +343,16 @@ test('dictation controls and caption canSkipPolish integrate across phases', () 
     showCaptionSkipPolish: false,
   });
   assert.deepEqual(deriveDictationControls({ captionPhase: 'polishing', canSkipPolish: false }), {
+    primary: { label: '润色中…', action: null, tone: 'busy', disabled: true },
+    showCancel: true,
+    showCaptionSkipPolish: false,
+  });
+  assert.deepEqual(deriveDictationControls({ captionPhase: 'polishing' }), {
+    primary: { label: '跳过润色', action: 'skip-polish', tone: 'ai', disabled: false },
+    showCancel: true,
+    showCaptionSkipPolish: true,
+  });
+  assert.deepEqual(deriveDictationControls({ captionPhase: 'polishing', canSkipPolish: true }), {
     primary: { label: '跳过润色', action: 'skip-polish', tone: 'ai', disabled: false },
     showCancel: true,
     showCaptionSkipPolish: true,
@@ -305,6 +377,82 @@ test('dictation controls and caption canSkipPolish integrate across phases', () 
     { now: 1000, connected: true, pageVisible: true, oledActive: false },
   );
   assert.equal(vm.canSkipPolish, true);
+
+  const vmBlocked = ctrl.applyMessage(
+    { type: 'caption', phase: 'polishing', partialText: '测试', canSkipPolish: false },
+    { now: 1200, connected: true, pageVisible: true, oledActive: false },
+  );
+  assert.equal(vmBlocked.canSkipPolish, false);
+});
+
+test('dictation click guard blocks unmute when remote is disabled or control channel is not open', () => {
+  const disabled = evaluateDictationClick({
+    action: 'start',
+    remoteEnabled: false,
+    controlReady: true,
+    muted: true,
+  });
+  assert.equal(disabled.allowed, false);
+  assert.equal(disabled.shouldUnmute, false);
+  assert.equal(disabled.message, null);
+  assert.ok(disabled.notice.length > 0);
+
+  const errDisabled = evaluateDictationClick({
+    action: 'start',
+    remoteEnabled: true,
+    remoteErrorCode: 'disabled',
+    controlReady: true,
+    muted: true,
+  });
+  assert.equal(errDisabled.allowed, false);
+  assert.equal(errDisabled.shouldUnmute, false);
+  assert.equal(errDisabled.message, null);
+
+  const notReady = evaluateDictationClick({
+    action: 'start',
+    remoteEnabled: true,
+    controlReady: false,
+    muted: true,
+  });
+  assert.equal(notReady.allowed, false);
+  assert.equal(notReady.shouldUnmute, false);
+  assert.equal(notReady.message, null);
+  assert.ok(notReady.notice.length > 0);
+
+  const ready = evaluateDictationClick({
+    action: 'start',
+    remoteEnabled: true,
+    controlReady: true,
+    muted: true,
+  });
+  assert.deepEqual(ready, {
+    allowed: true,
+    shouldUnmute: true,
+    message: { type: 'dictation', action: 'start' },
+    notice: '',
+  });
+});
+
+test('isPeerHealthy flags closed or broken input channel even while pcm remains open', () => {
+  assert.equal(isPeerHealthy(null), false);
+  assert.equal(isPeerHealthy({
+    pc: { connectionState: 'connected' },
+    pcm: { readyState: 'open' },
+    input: { readyState: 'open' },
+    inputBroken: false,
+  }), true);
+  assert.equal(isPeerHealthy({
+    pc: { connectionState: 'connected' },
+    pcm: { readyState: 'open' },
+    input: { readyState: 'closed' },
+    inputBroken: false,
+  }), false);
+  assert.equal(isPeerHealthy({
+    pc: { connectionState: 'connected' },
+    pcm: { readyState: 'open' },
+    input: { readyState: 'open' },
+    inputBroken: true,
+  }), false);
 });
 
 test('remote modules and app wiring preserve CSP safety and WebRTC input channel contract', () => {
@@ -322,6 +470,9 @@ test('remote modules and app wiring preserve CSP safety and WebRTC input channel
   assert.match(app, /pc\.createDataChannel\('input',\s*\{\s*ordered:\s*false,\s*maxRetransmits:\s*0\s*\}\)/);
   assert.match(app, /noteRemoteActivity/);
   assert.match(app, /forceReleaseDrag/);
+  assert.match(app, /evaluateDictationClick/);
+  assert.match(app, /input\.onclose[\s\S]*?retryPeer/);
+  assert.match(app, /isComposing:\s*Boolean\(event\.isComposing\)/);
   assert.match(css, /touch-action:\s*none/);
   assert.match(css, /100dvh/);
   assert.match(css, /overscroll-behavior:\s*none/);

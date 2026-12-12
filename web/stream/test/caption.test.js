@@ -600,3 +600,45 @@ test('caption controller coordinates streaming, AI thinking/polish transition, s
   assert.equal(vmDisconnect.visible, false);
   assert.equal(ctrl.getPhase(), 'idle');
 });
+
+test('caption controller respects explicit canSkipPolish: false in polishing phase and keeps legacy fallback', () => {
+  const ctrl = createCaptionController();
+  let t = 1000;
+
+  // Explicit false in polishing (before and after polishedText arrives) hides skip button.
+  const vmThinkingBlocked = ctrl.applyMessage(
+    { type: 'caption', phase: 'polishing', partialText: '原文', canSkipPolish: false },
+    { now: t, connected: true, pageVisible: true, oledActive: false },
+  );
+  assert.equal(vmThinkingBlocked.canSkipPolish, false);
+
+  t += 100;
+  const vmStreamingBlocked = ctrl.applyMessage(
+    { type: 'caption', phase: 'polishing', partialText: '原文', polishedText: '润色', canSkipPolish: false },
+    { now: t },
+  );
+  assert.equal(vmStreamingBlocked.canSkipPolish, false);
+
+  // Explicit true enables skip button.
+  t += 100;
+  const vmExplicitTrue = ctrl.applyMessage(
+    { type: 'caption', phase: 'polishing', partialText: '原文', polishedText: '润色中', canSkipPolish: true },
+    { now: t },
+  );
+  assert.equal(vmExplicitTrue.canSkipPolish, true);
+
+  // Legacy payload omitting canSkipPolish during polishing still defaults to true.
+  t += 100;
+  const vmLegacyThinking = ctrl.applyMessage(
+    { type: 'caption', phase: 'polishing', partialText: '旧版服务端' },
+    { now: t },
+  );
+  assert.equal(vmLegacyThinking.canSkipPolish, true);
+
+  t += 100;
+  const vmLegacyStreaming = ctrl.applyMessage(
+    { type: 'caption', phase: 'polishing', partialText: '旧版服务端', polishedText: '旧版润色' },
+    { now: t },
+  );
+  assert.equal(vmLegacyStreaming.canSkipPolish, true);
+});

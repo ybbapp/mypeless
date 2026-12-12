@@ -377,7 +377,7 @@ function emptyCaptionPayload() {
 
 function buildActiveView(payload, { sessionSeq, immediate = false }) {
   const { phase, mode, partialText, polishedText } = payload;
-  const canSkipPolish = phase === 'polishing' || Boolean(payload.canSkipPolish);
+  const canSkipPolish = payload.canSkipPolish === true || (phase === 'polishing' && payload.canSkipPolish !== false);
   const isTranslate = mode === 'translate';
   const modelBadge = formatCaptionModelBadge(payload);
 
@@ -462,7 +462,7 @@ function buildActiveView(payload, { sessionSeq, immediate = false }) {
         tone: 'thinking',
         phase,
         mode,
-        canSkipPolish: true,
+        canSkipPolish,
         badgeLabel: isTranslate ? 'AI 翻译思考中' : 'AI 润色思考中',
         badgeIcon: 'spark',
         showThinkingDots: true,
@@ -479,7 +479,7 @@ function buildActiveView(payload, { sessionSeq, immediate = false }) {
       tone: 'polishing',
       phase,
       mode,
-      canSkipPolish: true,
+      canSkipPolish,
       badgeLabel: isTranslate ? 'AI 翻译中' : 'AI 润色中',
       badgeIcon: 'spark',
       showThinkingDots: false,

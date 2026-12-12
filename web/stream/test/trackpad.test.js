@@ -215,6 +215,42 @@ test('two-finger tap emits single right click and two-finger slide scrolls with 
   assert.ok(scrolls.every(s => s.dy < 0), 'traditional scroll down must invert to dy < 0');
 });
 
+test('second finger brief tap after single-finger move or edge slide does not trigger right click', () => {
+  const clicks = [];
+  const moves = [];
+  const volumes = [];
+  const ctrl = createTrackpadController({
+    onClick: (button, count) => clicks.push({ button, count }),
+    onMove: (dx, dy) => moves.push({ dx, dy }),
+    onVolumeStep: (action, meta) => volumes.push({ action, label: meta.label }),
+  });
+
+  // 1. Single finger slides past tap threshold (entering 'move'), then second finger taps and lifts.
+  ctrl.pointerDown({ id: 1, x: 100, y: 200, time: 0, bounds: BOUNDS });
+  ctrl.pointerMove({ id: 1, x: 130, y: 200, time: 20 });
+  assert.equal(moves.length, 1);
+  ctrl.pointerDown({ id: 2, x: 180, y: 210, time: 40, bounds: BOUNDS });
+  ctrl.pointerUp({ id: 2, x: 180, y: 210, time: 90 });
+  ctrl.pointerUp({ id: 1, x: 130, y: 200, time: 110 });
+  assert.deepEqual(clicks, [], 'must not emit mouse-click(right) after single-finger slide');
+
+  // 2. Right-edge volume slide followed by stray second finger tap also suppresses right click.
+  ctrl.pointerDown({ id: 3, x: 345, y: 240, time: 300, bounds: BOUNDS });
+  ctrl.pointerMove({ id: 3, x: 345, y: 210, time: 320 });
+  assert.equal(volumes.length, 1);
+  ctrl.pointerDown({ id: 4, x: 150, y: 210, time: 340, bounds: BOUNDS });
+  ctrl.pointerUp({ id: 4, x: 150, y: 210, time: 380 });
+  ctrl.pointerUp({ id: 3, x: 345, y: 210, time: 400 });
+  assert.deepEqual(clicks, [], 'must not emit mouse-click(right) after edge-volume slide');
+
+  // 3. Subsequent clean two-finger tap without prior single-finger slide still emits right click.
+  ctrl.pointerDown({ id: 5, x: 120, y: 200, time: 600, bounds: BOUNDS });
+  ctrl.pointerDown({ id: 6, x: 170, y: 200, time: 615, bounds: BOUNDS });
+  ctrl.pointerUp({ id: 5, x: 120, y: 200, time: 680 });
+  ctrl.pointerUp({ id: 6, x: 170, y: 200, time: 695 });
+  assert.deepEqual(clicks, [{ button: 'right', count: 1 }]);
+});
+
 test('right-edge 28px strip triggers media vol-up/vol-down steps without moving pointer', () => {
   const volumes = [];
   const moves = [];
