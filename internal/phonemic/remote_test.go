@@ -1,0 +1,209 @@
+package phonemic
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/pion/webrtc/v4"
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+type fakeRemote struct {
+	calls  chan string
+	active bool
+}
+
+func (desk *fakeRemote) MoveMouse(_ context.Context, dx, dy float64) error {
+	desk.calls <- fmt.Sprint("move ", dx, dy)
+	return nil
+}
+func (desk *fakeRemote) ScrollWheel(_ context.Context, dx, dy float64) error {
+	desk.calls <- fmt.Sprint("scroll ", dx, dy)
+	return nil
+}
+func (desk *fakeRemote) MouseClick(_ context.Context, button domain.RemoteMouseButton, count int) error {
+	desk.calls <- fmt.Sprintf("click %s %d", button, count)
+	return nil
+}
+func (desk *fakeRemote) MouseDown(_ context.Context, button domain.RemoteMouseButton) error {
+	desk.calls <- "down " + string(button)
+	return nil
+}
+func (desk *fakeRemote) MouseUp(_ context.Context, button domain.RemoteMouseButton) error {
+	desk.calls <- "up " + string(button)
+	return nil
+}
+func (desk *fakeRemote) ReleaseMouseButtons(context.Context) error {
+	desk.calls <- "release"
+	return nil
+}
+func (desk *fakeRemote) PressKey(_ context.Context, key string, mods []domain.RemoteModifier) error {
+	desk.calls <- fmt.Sprint(key, mods)
+	return nil
+}
+func (desk *fakeRemote) TypeRemoteText(_ context.Context, text string) error {
+	desk.calls <- text
+	return nil
+}
+func (desk *fakeRemote) SendMediaKey(_ context.Context, action domain.RemoteMediaAction) error {
+	desk.calls <- string(action)
+	return nil
+}
+func (desk *fakeRemote) ListRunningApps(context.Context) ([]domain.RemoteAppInfo, error) {
+	return []domain.RemoteAppInfo{{PID: 42, BundleID: "app", Name: "App", Active: desk.active}}, nil
+}
+func (desk *fakeRemote) ActivateApp(_ context.Context, pid int, bundle string) error {
+	desk.active = true
+	desk.calls <- fmt.Sprintf("activate %d %s", pid, bundle)
+	return nil
+}
+
+func TestRemoteLoopback(t *testing.T) {
+	loop := newLoopback(t)
+	service := loop.svc
+	desk := &fakeRemote{calls: make(chan string, 32)}
+	service.SetRemote(desk, func(_ context.Context, action domain.RemoteDictationAction) error {
+		desk.calls <- string(action)
+		return nil
+	})
+	service.SetRemoteState(true, true)
+	type packet struct {
+		Type, Code             string
+		Enabled, Accessibility bool
+		Items                  []domain.RemoteAppInfo
+	}
+	packets := make(chan packet, 32)
+	expect := func(kind string) packet {
+		t.Helper()
+		msg := receive(t, loop.ctx, packets)
+		if msg.Type != kind {
+			t.Fatalf("want %s got %+v", kind, msg)
+		}
+		return msg
+	}
+	connect := func() (*webrtc.DataChannel, *webrtc.DataChannel) {
+		t.Helper()
+		phone := newSender(t)
+		input, err := phone.pc.CreateDataChannel("input", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		phone.control.OnMessage(func(data webrtc.DataChannelMessage) {
+			var msg packet
+			if json.Unmarshal(data.Data, &msg) == nil && msg.Type != "host-info" {
+				packets <- msg
+			}
+		})
+		loop.send(t, signalMessage{Type: "ready"})
+		loop.negotiate(t, phone)
+		waitState(t, loop.ctx, service, func(state domain.PhoneMicState) bool {
+			return state.Control && state.InputChannel && state.RemoteEnabled
+		})
+		if state := expect("remote-state"); !state.Enabled || !state.Accessibility {
+			t.Fatal(state)
+		}
+		if apps := expect("apps"); len(apps.Items) != 1 || apps.Items[0].PID != 42 {
+			t.Fatal(apps)
+		}
+		return phone.control, input
+	}
+	control, input := connect()
+	send := func(channel *webrtc.DataChannel, message string) {
+		t.Helper()
+		if err := channel.SendText(message); err != nil {
+			t.Fatal(err)
+		}
+	}
+	called := func(want string) {
+		t.Helper()
+		if got := receive(t, loop.ctx, desk.calls); got != want {
+			t.Fatalf("got %q want %q", got, want)
+		}
+	}
+	service.RefreshRemoteApps()
+	for _, command := range []struct {
+		channel    *webrtc.DataChannel
+		data, want string
+	}{
+		{input, `{"t":"m","dx":12.5,"dy":-4}`, "move 12.5 -4"},
+		{input, `{"t":"s","dx":0,"dy":-18}`, "scroll 0 -18"},
+		{control, `{"type":"mouse-click","button":"right","count":2}`, "click right 2"},
+		{control, `{"type":"mouse-down","button":"left"}`, "down left"},
+		{control, `{"type":"mouse-up","button":"left"}`, "up left"},
+		{control, `{"type":"key","key":"z","modifiers":["cmd","shift"]}`, "z[cmd shift]"},
+		{control, `{"type":"text","text":"` + strings.Repeat("字", 512) + `"}`, strings.Repeat("字", 512)},
+		{control, `{"type":"activate-app","pid":42,"bundleId":"app"}`, "activate 42 app"},
+	} {
+		send(command.channel, command.data)
+		called(command.want)
+	}
+	if apps := expect("apps"); !apps.Items[0].Active {
+		t.Fatal(apps)
+	}
+	for kind, actions := range map[string][]string{"dictation": {"start", "stop", "cancel", "skip-polish"}, "media": {"play-pause", "vol-up", "vol-down", "mute"}} {
+		for _, action := range actions {
+			send(control, fmt.Sprintf(`{"type":%q,"action":%q}`, kind, action))
+			called(action)
+		}
+	}
+	service.SetRemoteState(false, true)
+	called("release")
+	if expect("remote-state").Enabled || len(expect("apps").Items) != 0 {
+		t.Fatal("disabled state")
+	}
+	send(control, `{"type":"mute-state","muted":true}`)
+	waitState(t, loop.ctx, service, func(state domain.PhoneMicState) bool { return state.Muted })
+	send(control, `{"type":"dictation","action":"start"}`)
+	send(input, `{"t":"m","dx":2,"dy":1}`)
+	for range 2 {
+		if expect("remote-error").Code != "disabled" {
+			t.Fatal("missing disabled error")
+		}
+	}
+	service.SetRemoteState(true, false)
+	expect("remote-state")
+	expect("apps")
+	send(control, `{"type":"text","text":"no"}`)
+	if expect("remote-error").Code != "permission_required" {
+		t.Fatal("missing permission error")
+	}
+	service.SetRemoteState(true, true)
+	expect("remote-state")
+	send(control, `{"type":"mouse-down","button":"right"}`)
+	called("down right")
+	loop.send(t, signalMessage{Type: "control", Action: "reset"})
+	called("release")
+	control, _ = connect()
+	send(control, `{"type":"mouse-down","button":"left"}`)
+	called("down left")
+	service.Close()
+	called("release")
+}
+
+func TestRemoteValidation(t *testing.T) {
+	for _, data := range []string{
+		`{"type":"mouse-down","button":"middle"}`, `{"type":"mouse-click","button":"left","count":3}`,
+		`{"type":"key","key":"F1"}`, `{"type":"key","key":"a","modifiers":["cmd","cmd"]}`, `{"type":"key","key":"a","modifiers":["option"]}`,
+		`{"type":"text","text":"\u0000"}`, `{"type":"text","text":"\ud800"}`, `{"type":"text","text":"` + strings.Repeat("字", 513) + `"}`,
+		`{"type":"activate-app","pid":-1}`, `{"type":"media","action":"power"}`, `{"type":"dictation","action":"bad"}`,
+		`{"type":"mute-state","muted":null}`, `{"type":"text","text":"a","pid":1}`, `{"type":"text","text":"a","text":"b"}`, `{"type":"text","text":"a"} {}`,
+	} {
+		if _, ok := parseControl([]byte(data)); ok {
+			t.Errorf("accepted %s", data)
+		}
+	}
+	var limit inputLimit
+	now := time.Now()
+	for range 150 {
+		if !limit.allow(now) {
+			t.Fatal("rejected early")
+		}
+	}
+	if limit.allow(now) || !limit.allow(now.Add(time.Second)) {
+		t.Fatal("bad input rate limit")
+	}
+}

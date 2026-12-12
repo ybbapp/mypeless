@@ -64,6 +64,7 @@ type Service struct {
 	publishedPackets uint64
 	captionMu        sync.Mutex
 	caption          CaptionUpdate
+	remote           remoteSession
 }
 
 type pairing struct {
@@ -203,11 +204,12 @@ func (s *Service) disconnect() {
 	room := s.room
 	s.room = nil
 	s.setConnectedLocked(false)
-	s.state = domain.PhoneMicState{HostName: hostName, LocalIPs: localIPs}
+	s.state = domain.PhoneMicState{HostName: hostName, LocalIPs: localIPs, RemoteEnabled: s.state.RemoteEnabled}
 	s.notifyLocked()
 	s.mu.Unlock()
 	if room != nil {
 		room.cancel()
+		s.syncRemote()
 		<-room.done
 	}
 }

@@ -26,6 +26,8 @@ type peer struct {
 	pending     []webrtc.ICECandidateInit // signaling loop only
 	pcm         *webrtc.DataChannel       // remaining fields guarded by Service.mu
 	control     *webrtc.DataChannel
+	input       *webrtc.DataChannel
+	limit       inputLimit
 	pcmOpen     bool
 	ctx         context.Context
 	cancel      context.CancelFunc
@@ -288,6 +290,7 @@ func (s *Service) resetPeer(room *pairing, waiting bool) {
 		s.setConnectedLocked(false)
 		s.state.Waiting = waiting
 		s.state.Control = false
+		s.state.InputChannel = false
 		s.state.Route = ""
 		s.state.PeerIP = ""
 		s.state.Packets = 0
@@ -303,6 +306,7 @@ func (s *Service) resetPeer(room *pairing, waiting bool) {
 	s.mu.Unlock()
 	if old != nil {
 		old.cancel()
+		s.syncRemote()
 		if pcmWasOpen {
 			log.Printf("phonemic: pcm16 closed with peer")
 		}
@@ -328,6 +332,7 @@ func (s *Service) newPeer(room *pairing, candidates chan<- localCandidate) (*pee
 		}
 	})
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		defer s.syncRemote()
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.room == room && room.peer == p {
@@ -416,6 +421,7 @@ func (p *peer) addCandidate(candidate webrtc.ICECandidateInit) {
 }
 
 func (s *Service) refreshMedia(room *pairing, now time.Time) {
+	defer s.syncRemote()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	p := room.peer
@@ -474,8 +480,14 @@ func (s *Service) attachChannel(room *pairing, p *peer, dc *webrtc.DataChannel) 
 		})
 	case "control":
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
-			if msg.IsString && len(msg.Data) <= 1024 {
+			if msg.IsString && len(msg.Data) <= 4096 {
 				s.receiveControl(room, p, dc, msg.Data)
+			}
+		})
+	case "input":
+		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+			if msg.IsString && len(msg.Data) <= 256 {
+				s.receiveInput(room, p, dc, msg.Data)
 			}
 		})
 	default:
@@ -489,6 +501,8 @@ func (s *Service) attachChannel(room *pairing, p *peer, dc *webrtc.DataChannel) 
 	slot := &p.pcm
 	if dc.Label() == "control" {
 		slot = &p.control
+	} else if dc.Label() == "input" {
+		slot = &p.input
 	}
 	if *slot != nil {
 		s.mu.Unlock()
@@ -499,6 +513,7 @@ func (s *Service) attachChannel(room *pairing, p *peer, dc *webrtc.DataChannel) 
 	s.mu.Unlock()
 
 	update := func() bool {
+		defer s.syncRemote()
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if s.room != room || room.peer != p {
@@ -522,6 +537,7 @@ func (s *Service) attachChannel(room *pairing, p *peer, dc *webrtc.DataChannel) 
 }
 
 func (s *Service) updateMediaStateLocked(p *peer) bool {
+	beforeInput := s.state.InputChannel
 	beforeConnected, beforeControl, beforeIP, beforeKey := s.state.Connected, s.state.Control, s.state.PeerIP, s.state.ErrorKey
 	state := p.pc.ConnectionState()
 	pcmOpen := p.pcm != nil && p.pcm.ReadyState() == webrtc.DataChannelStateOpen
@@ -540,6 +556,7 @@ func (s *Service) updateMediaStateLocked(p *peer) bool {
 	s.setConnectedLocked(connected)
 	s.state.Waiting = !connected
 	s.state.Control = connected && p.control != nil && p.control.ReadyState() == webrtc.DataChannelStateOpen
+	s.state.InputChannel = connected && p.input != nil && p.input.ReadyState() == webrtc.DataChannelStateOpen
 	if connected {
 		s.state.Route, s.state.PeerIP = "lan", ip
 		s.state.ErrorKey = ""
@@ -550,12 +567,16 @@ func (s *Service) updateMediaStateLocked(p *peer) bool {
 			s.state.ErrorKey = "phoneMic.peerError"
 		}
 	}
-	return beforeConnected != s.state.Connected || beforeControl != s.state.Control || beforeIP != s.state.PeerIP || beforeKey != s.state.ErrorKey
+	return beforeInput != s.state.InputChannel || beforeConnected != s.state.Connected || beforeControl != s.state.Control || beforeIP != s.state.PeerIP || beforeKey != s.state.ErrorKey
 }
 
 func (s *Service) receiveControl(room *pairing, p *peer, dc *webrtc.DataChannel, data []byte) {
-	var msg controlMessage
-	if json.Unmarshal(data, &msg) != nil {
+	msg, ok := parseControl(data)
+	if !ok {
+		return
+	}
+	if msg.Type != "mute-state" {
+		s.dispatchRemote(room, p, dc, msg)
 		return
 	}
 	s.mu.Lock()
@@ -563,14 +584,9 @@ func (s *Service) receiveControl(room *pairing, p *peer, dc *webrtc.DataChannel,
 	if s.room != room || room.peer != p || p.control != dc {
 		return
 	}
-	switch {
-	case msg.Type == "mute-state" && msg.Muted != nil:
-		s.state.Muted = *msg.Muted
-		if s.state.Muted {
-			s.silenceLocked()
-		}
-	default:
-		return
+	s.state.Muted = msg.Muted
+	if s.state.Muted {
+		s.silenceLocked()
 	}
 	s.notifyLocked()
 }

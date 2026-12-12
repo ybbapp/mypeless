@@ -1,0 +1,316 @@
+package phonemic
+
+import (
+	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
+	"math"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/pion/webrtc/v4"
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+type remoteSession struct {
+	mu                     sync.Mutex
+	desktop                domain.RemoteDesktop
+	dictate                func(context.Context, domain.RemoteDictationAction) error
+	control                *webrtc.DataChannel
+	input                  bool
+	enabled, accessibility bool
+	apps                   []domain.RemoteAppInfo
+}
+
+func (s *Service) SetRemote(desktop domain.RemoteDesktop, dictate func(context.Context, domain.RemoteDictationAction) error) {
+	remote := &s.remote
+	remote.mu.Lock()
+	defer remote.mu.Unlock()
+	remote.reset()
+	remote.desktop, remote.dictate = desktop, dictate
+	s.syncRemoteLocked(true)
+}
+
+func (s *Service) SetRemoteState(enabled, accessibility bool) {
+	remote := &s.remote
+	remote.mu.Lock()
+	defer remote.mu.Unlock()
+	if remote.enabled == enabled && remote.accessibility == accessibility {
+		return
+	}
+	if remote.enabled && (!enabled || remote.accessibility && !accessibility) {
+		remote.release()
+	}
+	remote.enabled, remote.accessibility = enabled, accessibility
+	s.mu.Lock()
+	s.state.RemoteEnabled = enabled
+	s.notifyLocked()
+	s.mu.Unlock()
+	s.syncRemoteLocked(true)
+}
+
+func (remote *remoteSession) release() {
+	if remote.desktop != nil && remote.control != nil {
+		_ = remote.desktop.ReleaseMouseButtons(context.Background())
+	}
+}
+
+func (remote *remoteSession) reset() {
+	remote.release()
+	remote.control = nil
+	remote.apps = nil
+	remote.input = false
+}
+
+func (s *Service) syncRemote() {
+	s.remote.mu.Lock()
+	defer s.remote.mu.Unlock()
+	s.syncRemoteLocked(false)
+}
+
+func (s *Service) remotePeerLocked() *peer {
+	if !s.state.Control || s.room == nil || s.room.peer == nil {
+		return nil
+	}
+	current := s.room.peer
+	if current.ctx.Err() != nil || current.pc.ConnectionState() != webrtc.PeerConnectionStateConnected || current.control.ReadyState() != webrtc.DataChannelStateOpen {
+		return nil
+	}
+	return current
+}
+
+func (s *Service) syncRemoteLocked(changed bool) {
+	remote := &s.remote
+	s.mu.Lock()
+	current, input := s.remotePeerLocked(), s.state.InputChannel
+	s.mu.Unlock()
+	if current == nil || remote.desktop == nil {
+		remote.reset()
+		return
+	}
+	if remote.control != current.control {
+		remote.reset()
+		remote.control = current.control
+		changed = true
+	}
+	if remote.input && !input {
+		remote.release()
+	}
+	remote.input = input
+	if changed {
+		remote.send(map[string]any{"type": "remote-state", "enabled": remote.enabled, "accessibility": remote.accessibility})
+		remote.refreshApps(current.ctx)
+	}
+}
+
+func (remote *remoteSession) send(message any) bool {
+	data, err := json.Marshal(message)
+	return err == nil && remote.control.SendText(string(data)) == nil
+}
+
+func (s *Service) RefreshRemoteApps() {
+	s.remote.mu.Lock()
+	defer s.remote.mu.Unlock()
+	s.mu.Lock()
+	current := s.remotePeerLocked()
+	s.mu.Unlock()
+	if current != nil && current.control == s.remote.control && s.remote.enabled {
+		s.remote.refreshApps(current.ctx)
+	}
+}
+
+func (remote *remoteSession) refreshApps(ctx context.Context) {
+	var items []domain.RemoteAppInfo
+	if remote.enabled {
+		var err error
+		items, err = remote.desktop.ListRunningApps(ctx)
+		if err != nil {
+			return
+		}
+	}
+	if remote.apps != nil && slices.Equal(remote.apps, items) {
+		return
+	}
+	if remote.send(map[string]any{"type": "apps", "items": items}) {
+		remote.apps = append([]domain.RemoteAppInfo{}, items...)
+	}
+}
+
+type inputLimit struct {
+	start time.Time
+	count int
+}
+
+func (limit *inputLimit) allow(now time.Time) bool {
+	if now.Sub(limit.start) >= time.Second {
+		limit.start, limit.count = now, 0
+	}
+	if limit.count >= 150 {
+		return false
+	}
+	limit.count++
+	return true
+}
+
+type remoteCommand struct {
+	Type                        string
+	Muted                       bool
+	Button                      domain.RemoteMouseButton
+	Count                       int
+	Key, Text, Action, BundleID string
+	Modifiers                   []domain.RemoteModifier
+	PID                         int
+	DX, DY                      float64
+}
+
+type fields map[string]jsontext.Value
+
+func (values fields) take(name string, target any) bool {
+	value := values[name]
+	delete(values, name)
+	return len(value) > 0 && value.Kind() != 'n' && json.Unmarshal(value, target) == nil
+}
+
+func parseControl(data []byte) (remoteCommand, bool) {
+	var values fields
+	var msg remoteCommand
+	if len(data) > 4096 || json.Unmarshal(data, &values) != nil || !values.take("type", &msg.Type) {
+		return msg, false
+	}
+	valid := false
+	switch msg.Type {
+	case "mute-state":
+		valid = values.take("muted", &msg.Muted)
+	case "mouse-down", "mouse-up", "mouse-click":
+		valid = values.take("button", &msg.Button) && (msg.Button == domain.RemoteLeft || msg.Button == domain.RemoteRight)
+		if msg.Type == "mouse-click" {
+			valid = valid && values.take("count", &msg.Count) && (msg.Count == 1 || msg.Count == 2)
+		}
+	case "key":
+		valid = values.take("key", &msg.Key) && validKey(msg.Key)
+		if _, exists := values["modifiers"]; exists {
+			valid = valid && values.take("modifiers", &msg.Modifiers) && len(msg.Modifiers) <= 4
+		}
+		for index, mod := range msg.Modifiers {
+			switch mod {
+			case domain.RemoteCmd, domain.RemoteOpt, domain.RemoteCtrl, domain.RemoteShift:
+			default:
+				return msg, false
+			}
+			if slices.Contains(msg.Modifiers[:index], mod) {
+				return msg, false
+			}
+		}
+	case "text":
+		valid = values.take("text", &msg.Text) && domain.ValidRemoteText(msg.Text)
+	case "dictation":
+		if values.take("action", &msg.Action) {
+			switch domain.RemoteDictationAction(msg.Action) {
+			case domain.RemoteStart, domain.RemoteStop, domain.RemoteCancel, domain.RemoteSkipPolish:
+				valid = true
+			}
+		}
+	case "media":
+		if values.take("action", &msg.Action) {
+			switch domain.RemoteMediaAction(msg.Action) {
+			case domain.RemotePlayPause, domain.RemoteVolumeUp, domain.RemoteVolumeDown, domain.RemoteMute:
+				valid = true
+			}
+		}
+	case "activate-app":
+		valid = values.take("pid", &msg.PID) && msg.PID > 0 && msg.PID <= math.MaxInt32
+		if _, exists := values["bundleId"]; exists {
+			valid = valid && values.take("bundleId", &msg.BundleID) && !strings.ContainsRune(msg.BundleID, 0)
+		}
+	}
+	return msg, valid && len(values) == 0
+}
+
+func validKey(key string) bool {
+	switch key {
+	case "enter", "backspace", "delete", "escape", "tab", "space", "up", "down", "left", "right", "home", "end", "pageup", "pagedown":
+		return true
+	}
+	return len(key) == 1 && strings.Contains("abcdefghijklmnopqrstuvwxyz0123456789-=[]\\;',./`", key)
+}
+
+func (s *Service) receiveInput(room *pairing, sender *peer, dc *webrtc.DataChannel, data []byte) {
+	s.mu.Lock()
+	allowed := s.room == room && room.peer == sender && sender.input == dc && sender.limit.allow(time.Now())
+	s.mu.Unlock()
+	if !allowed {
+		return
+	}
+	var values fields
+	var msg remoteCommand
+	if json.Unmarshal(data, &values) != nil || len(values) != 3 || !values.take("t", &msg.Type) || (msg.Type != "m" && msg.Type != "s") || !values.take("dx", &msg.DX) || !values.take("dy", &msg.DY) {
+		return
+	}
+	s.dispatchRemote(room, sender, dc, msg)
+}
+
+func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataChannel, msg remoteCommand) {
+	remote := &s.remote
+	remote.mu.Lock()
+	defer remote.mu.Unlock()
+	s.mu.Lock()
+	valid := s.room == room && s.remotePeerLocked() == sender && remote.control == sender.control
+	if msg.Type == "m" || msg.Type == "s" {
+		valid = valid && s.state.InputChannel && dc == sender.input
+	} else {
+		valid = valid && dc == sender.control
+	}
+	s.mu.Unlock()
+	if !valid {
+		return
+	}
+	if !remote.enabled {
+		remote.send(map[string]string{"type": "remote-error", "code": "disabled"})
+		return
+	}
+	if errors.Is(remote.execute(sender.ctx, msg), domain.ErrPermissionRequired) {
+		remote.send(map[string]string{"type": "remote-error", "code": "permission_required"})
+	}
+}
+
+func (remote *remoteSession) execute(ctx context.Context, msg remoteCommand) error {
+	desk := remote.desktop
+	switch msg.Type {
+	case "dictation":
+		if remote.dictate != nil {
+			return remote.dictate(ctx, domain.RemoteDictationAction(msg.Action))
+		}
+		return nil
+	case "activate-app":
+		if err := desk.ActivateApp(ctx, msg.PID, msg.BundleID); err != nil {
+			return err
+		}
+		remote.refreshApps(ctx)
+		return nil
+	}
+	if !remote.accessibility {
+		return domain.ErrPermissionRequired
+	}
+	switch msg.Type {
+	case "m":
+		return desk.MoveMouse(ctx, msg.DX, msg.DY)
+	case "s":
+		return desk.ScrollWheel(ctx, msg.DX, msg.DY)
+	case "mouse-down":
+		return desk.MouseDown(ctx, msg.Button)
+	case "mouse-up":
+		return desk.MouseUp(ctx, msg.Button)
+	case "mouse-click":
+		return desk.MouseClick(ctx, msg.Button, msg.Count)
+	case "key":
+		return desk.PressKey(ctx, msg.Key, msg.Modifiers)
+	case "text":
+		return desk.TypeRemoteText(ctx, msg.Text)
+	case "media":
+		return desk.SendMediaKey(ctx, domain.RemoteMediaAction(msg.Action))
+	}
+	return domain.ErrInvalidConfig
+}
