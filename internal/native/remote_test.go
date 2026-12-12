@@ -11,6 +11,12 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
+func TestMouseBindings(t *testing.T) {
+	if _, err := loadMouse(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRemoteEvents(t *testing.T) {
 	ctx := t.Context()
 	var events []uint32
@@ -19,7 +25,13 @@ func TestRemoteEvents(t *testing.T) {
 	var wheels [3]int32
 	var flags uint64
 	var key uint16
-	desk := &macDesktop{api: &macAPI{axTrusted: func() bool { return true }, release: func(uintptr) {}, postEvent: func(uint32, uintptr) {}, createKey: func(_ uintptr, code uint16, _ bool) uintptr { key = code; return 1 }, setFlags: func(_ uintptr, mask uint64) { flags = mask }}}
+	desk := &macDesktop{api: &macAPI{
+		axTrusted: func() bool { return true },
+		release:   func(uintptr) {},
+		postEvent: func(uint32, uintptr) {},
+		createKey: func(_ uintptr, code uint16, _ bool) uintptr { key = code; return 1 },
+		setFlags:  func(_ uintptr, mask uint64) { flags = mask },
+	}}
 	desk.mouse.api = &mouseAPI{
 		create: func(uintptr) uintptr { return 1 }, location: func(uintptr) point { return point{50, 50} },
 		displays: func(_ uint32, _ *uint32, count *uint32) int32 { *count = 1; return 0 }, bounds: func(uint32) displayRect { return displayRect{-100, 0, 200, 100} },
@@ -42,20 +54,41 @@ func TestRemoteEvents(t *testing.T) {
 		},
 	}
 	bridge := &bridge{platform: func() (desktop, error) { return desk, nil }}
-	for _, err := range []error{bridge.MouseClick(ctx, "left", 2), bridge.MouseDown(ctx, "right"), bridge.MoveMouse(ctx, 1, 2), bridge.MouseDown(ctx, "left"), bridge.MoveMouse(ctx, 5, 10), bridge.ReleaseMouseButtons(ctx), bridge.ReleaseMouseButtons(ctx), bridge.MoveMouse(ctx, -999, 999), bridge.ScrollWheel(ctx, -2.5, 500), bridge.PressKey(ctx, "left", []domain.RemoteModifier{"cmd", "ctrl"})} {
+	for _, err := range []error{
+		bridge.MouseClick(ctx, "left", 2),
+		bridge.MouseDown(ctx, "right"), bridge.MoveMouse(ctx, 1, 2),
+		bridge.MouseDown(ctx, "left"), bridge.MoveMouse(ctx, 5, 10),
+		bridge.ReleaseMouseButtons(ctx), bridge.ReleaseMouseButtons(ctx),
+		bridge.MoveMouse(ctx, -999, 999), bridge.ScrollWheel(ctx, -2.5, 500),
+		bridge.PressKey(ctx, "left", []domain.RemoteModifier{"cmd", "ctrl"}),
+	} {
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	if !slices.Equal(events, []uint32{1, 2, 1, 2, 3, 7, 1, 6, 2, 4, 5}) || !slices.Equal(clicks, []int64{1, 1, 2, 2, 1, 1, 1, 1}) || position != (point{-100, 99}) || wheels != ([3]int32{300, -3, 0}) || flags != 1<<20|1<<18 || key != 123 {
+	if !slices.Equal(events, []uint32{1, 2, 1, 2, 3, 7, 1, 6, 2, 4, 5}) ||
+		!slices.Equal(clicks, []int64{1, 1, 2, 2, 1, 1, 1, 1}) || position != (point{-100, 99}) ||
+		wheels != ([3]int32{300, -3, 0}) || flags != 1<<20|1<<18 || key != 123 {
 		t.Fatal(events, clicks, position, wheels, flags, key)
 	}
-	for _, err := range []error{bridge.MouseClick(ctx, "left", 3), bridge.MouseDown(ctx, "middle"), bridge.MoveMouse(ctx, 0, math.NaN()), bridge.ScrollWheel(ctx, math.Inf(1), 0), bridge.PressKey(ctx, "F1", nil), bridge.PressKey(ctx, "z", []domain.RemoteModifier{"bad"}), bridge.SendMediaKey(ctx, "bad"), bridge.TypeRemoteText(ctx, "\xff"), bridge.TypeRemoteText(ctx, "a\x00"), bridge.TypeRemoteText(ctx, strings.Repeat("字", 513))} {
+	for _, err := range []error{
+		bridge.MouseClick(ctx, "left", 3), bridge.MouseDown(ctx, "middle"),
+		bridge.MoveMouse(ctx, 0, math.NaN()), bridge.ScrollWheel(ctx, math.Inf(1), 0),
+		bridge.PressKey(ctx, "F1", nil), bridge.PressKey(ctx, "z", []domain.RemoteModifier{"bad"}),
+		bridge.SendMediaKey(ctx, "bad"), bridge.TypeRemoteText(ctx, "\xff"),
+		bridge.TypeRemoteText(ctx, "a\x00"), bridge.TypeRemoteText(ctx, strings.Repeat("字", 513)),
+	} {
 		if err == nil {
 			t.Fatal("accepted invalid input")
 		}
 	}
+	if err := bridge.MouseDown(ctx, "right"); err != nil {
+		t.Fatal(err)
+	}
 	desk.api.axTrusted = func() bool { return false }
+	if bridge.ReleaseMouseButtons(ctx) != domain.ErrPermissionRequired || desk.mouse.rightDown {
+		t.Fatal("drag survived AX revocation")
+	}
 	if bridge.MouseDown(ctx, "left") != domain.ErrPermissionRequired {
 		t.Fatal("missing AX guard")
 	}

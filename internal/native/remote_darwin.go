@@ -62,6 +62,9 @@ func (b *bridge) remote(ctx context.Context) (*macDesktop, error) {
 		return nil, errors.ErrUnsupported
 	}
 	if !desk.api.axTrusted() {
+		desk.mouse.mu.Lock()
+		desk.mouse.leftDown, desk.mouse.rightDown = false, false
+		desk.mouse.mu.Unlock()
 		return nil, domain.ErrPermissionRequired
 	}
 	return desk, nil
@@ -208,9 +211,11 @@ func (b *bridge) MouseClick(ctx context.Context, button domain.RemoteMouseButton
 func (b *bridge) MouseDown(ctx context.Context, button domain.RemoteMouseButton) error {
 	return b.withMouse(ctx, func(desk *macDesktop, api *mouseAPI) error { return desk.setButton(api, button, true, 1) })
 }
+
 func (b *bridge) MouseUp(ctx context.Context, button domain.RemoteMouseButton) error {
 	return b.withMouse(ctx, func(desk *macDesktop, api *mouseAPI) error { return desk.setButton(api, button, false, 1) })
 }
+
 func (b *bridge) ReleaseMouseButtons(ctx context.Context) error {
 	return b.withMouse(ctx, func(desk *macDesktop, api *mouseAPI) error {
 		err := errors.Join(desk.setButton(api, domain.RemoteLeft, false, 1), desk.setButton(api, domain.RemoteRight, false, 1))
@@ -271,7 +276,9 @@ func (b *bridge) SendMediaKey(ctx context.Context, action domain.RemoteMediaActi
 	}
 	defer autoreleasePool()()
 	for _, flags := range []int{0xa00, 0xb00} {
-		event := send[objc.ID](class("NSEvent"), "otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:", 14, point{}, flags, float64(0), 0, 0, int16(8), code<<16|flags, -1)
+		event := send[objc.ID](class("NSEvent"),
+			"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:",
+			14, point{}, flags, float64(0), 0, 0, int16(8), code<<16|flags, -1)
 		cg := send[uintptr](event, "CGEvent")
 		if cg == 0 {
 			return errEvent
@@ -295,7 +302,12 @@ func runningApps() ([]domain.RemoteAppInfo, map[int]objc.ID) {
 			continue
 		}
 		objects[pid] = app
-		items = append(items, domain.RemoteAppInfo{PID: pid, BundleID: goString(send[objc.ID](app, "bundleIdentifier")), Name: goString(send[objc.ID](app, "localizedName")), Active: send[bool](app, "isActive")})
+		items = append(items, domain.RemoteAppInfo{
+			PID:      pid,
+			BundleID: goString(send[objc.ID](app, "bundleIdentifier")),
+			Name:     goString(send[objc.ID](app, "localizedName")),
+			Active:   send[bool](app, "isActive"),
+		})
 	}
 	slices.SortFunc(items, func(first, second domain.RemoteAppInfo) int {
 		if diff := strings.Compare(strings.ToLower(first.Name), strings.ToLower(second.Name)); diff != 0 {
