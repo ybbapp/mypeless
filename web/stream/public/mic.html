@@ -106,7 +106,8 @@
     </section>
 
     <section id="send" class="stack" hidden>
-      <section class="card status-card" id="status-card" data-tone="idle">
+      <div class="live-group">
+        <section class="card status-card" id="status-card" data-tone="idle">
         <div class="status-top">
           <div class="status-pill" id="status-pill">
             <span class="status-dot" aria-hidden="true"></span>
@@ -185,7 +186,32 @@
           </button>
           <button id="cancel-connect" type="button" class="btn btn-secondary btn-block" hidden>断开连接</button>
         </div>
-      </section>
+        </section>
+
+        <div id="caption-slot" class="caption-slot" data-visible="false" aria-hidden="true">
+          <div class="caption-slot-inner">
+            <section class="card caption-card" id="caption-card" data-tone="idle" data-icon="none" data-thinking="false" data-cursor="none" data-text-mode="empty" aria-label="实时字幕">
+              <div class="caption-header">
+                <div class="caption-badge" id="caption-badge">
+                  <span class="caption-badge-dot" aria-hidden="true"></span>
+                  <span class="caption-badge-spark" aria-hidden="true">✦</span>
+                  <span class="caption-badge-check" aria-hidden="true">✓</span>
+                  <span id="caption-badge-label"></span>
+                  <span class="caption-thinking-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                </div>
+                <span class="caption-model" id="caption-model" data-kind="none" hidden></span>
+              </div>
+              <div class="caption-stage" id="caption-stage" data-scrolled="false">
+                <div class="caption-viewport" id="caption-viewport">
+                  <div class="caption-track" id="caption-track">
+                    <div class="caption-measure" id="caption-measure" role="status" aria-live="polite"><span class="caption-text" id="caption-text"></span><span class="caption-cursor" id="caption-cursor" aria-hidden="true"></span></div>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
 
       <section class="card settings-card" aria-label="麦克风设置">
         <div class="setting-block">
