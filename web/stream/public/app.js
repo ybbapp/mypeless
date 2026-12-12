@@ -795,6 +795,9 @@ function showPage({ autoConnect = true } = {}) {
   el('pair').hidden = Boolean(id);
   el('send').hidden = !id;
   if (id) {
+    if (location.hash !== `#${id}`) {
+      history.replaceState(null, '', `#${id}`);
+    }
     if (autoConnect) {
       void start({ auto: true });
     } else {
@@ -805,21 +808,21 @@ function showPage({ autoConnect = true } = {}) {
   }
 }
 
-el('pair').addEventListener('submit', event => {
+el('pair-form').addEventListener('submit', event => {
   event.preventDefault();
   const parsed = parsePairingInput(el('code').value);
   const errorEl = el('pair-error');
   if (!parsed) {
-    errorEl.textContent = '请输入有效的 32 位配对码，或直接粘贴 Mypeless 分享的完整链接';
+    errorEl.textContent = '连接链接无效，请从 Mac 的 Mypeless 重新复制完整链接或直接扫码';
     errorEl.hidden = false;
     el('code').focus();
     return;
   }
   errorEl.hidden = true;
-  el('code').value = parsed;
+  el('code').value = '';
   hasConnectedOnce = false;
   manualDisconnect = false;
-  history.replaceState(null, '', `#id=${parsed}`);
+  history.replaceState(null, '', `#${parsed}`);
   showPage({ autoConnect: false });
   void start({ auto: false });
 });
@@ -897,18 +900,6 @@ document.addEventListener('keydown', event => {
   }
   armIdleTimer({ reset: true });
 }, true);
-
-el('change-pair').addEventListener('click', () => {
-  manualDisconnect = true;
-  stop({ reset: true });
-  hasConnectedOnce = false;
-  phase = 'idle';
-  history.replaceState(null, '', location.pathname + location.search);
-  el('code').value = '';
-  el('pair-error').hidden = true;
-  showPage({ autoConnect: false });
-  el('code').focus();
-});
 
 for (const name of ['device', 'raw']) {
   el(name).addEventListener('change', () => {
