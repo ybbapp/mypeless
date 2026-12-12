@@ -19,7 +19,7 @@ func renderHomePage(s *appState, lang domain.Language) {
 			// Hero Capsule Card (with enterprise transparency badges & live transcript preview)
 			renderHomeCapsuleCard(s, lang)
 
-			// Fixed-ID Pure LAN Phone Microphone Card (gracefully hidden when PhoneMic == nil)
+			// Direct LAN Phone Microphone Card (gracefully hidden when PhoneMic == nil)
 			if s.opts.PhoneMic != nil {
 				renderPhoneMicPanel(s, lang, false)
 			}

@@ -1134,12 +1134,13 @@ func TestMainViewsScreenshots(t *testing.T) {
 }
 
 type fakePhoneMicService struct {
-	mu           sync.Mutex
-	state        domain.PhoneMicState
-	subs         []chan struct{}
-	connectCalls []string
-	disconnects  int
-	muteCalls    []bool
+	mu             sync.Mutex
+	state          domain.PhoneMicState
+	subs           []chan struct{}
+	connectCalls   []string
+	disconnects    int
+	muteCalls      []bool
+	lastSnapInvite string
 }
 
 func newFakePhoneMicService(initial domain.PhoneMicState) *fakePhoneMicService {
@@ -1167,12 +1168,7 @@ func (f *fakePhoneMicService) Connect(deviceID string) error {
 	f.connectCalls = append(f.connectCalls, deviceID)
 	f.state.Waiting = true
 	f.state.Opening = false
-	if deviceID != "" {
-		f.state.DeviceID = deviceID
-	} else if f.state.DeviceID == "" {
-		f.state.DeviceID = "a1b2c3d4e5f67890fedcba9876543210"
-	}
-	f.state.Invite = "http://192.168.1.24:54810/mic?id=" + f.state.DeviceID
+	f.state.Invite = "http://192.168.1.24:54810/mic?t=initial-token"
 	f.state.QR = sampleTestQRMatrix()
 	f.notifyLocked()
 	f.mu.Unlock()
@@ -1195,6 +1191,7 @@ func (f *fakePhoneMicService) Disconnect() {
 func (f *fakePhoneMicService) Snapshot() domain.PhoneMicState {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.lastSnapInvite = f.state.Invite
 	return f.state
 }
 
@@ -1253,6 +1250,47 @@ func sampleTestQRMatrix() [][]bool {
 	return m
 }
 
+type fakeRotatingPhoneMicService struct {
+	*fakePhoneMicService
+	rotateCalls int
+}
+
+func newFakeRotatingPhoneMicService(initial domain.PhoneMicState) *fakeRotatingPhoneMicService {
+	return &fakeRotatingPhoneMicService{fakePhoneMicService: newFakePhoneMicService(initial)}
+}
+
+func (f *fakeRotatingPhoneMicService) Rotate() error {
+	f.mu.Lock()
+	f.rotateCalls++
+	f.state.Waiting = true
+	f.state.Opening = false
+	f.state.Invite = fmt.Sprintf("http://192.168.1.24:54810/mic?t=rotated-%d", f.rotateCalls)
+	f.state.QR = sampleTestQRMatrix()
+	f.notifyLocked()
+	f.mu.Unlock()
+	return nil
+}
+
+func assertNoPhoneMicIDOrCodeText(t *testing.T, tt *mygoui.Tester, forbiddenExtra ...string) {
+	t.Helper()
+	forbidden := []string{
+		"固定设备 ID",
+		"配对码",
+		"Device ID",
+		"Pairing Code",
+		"ID ·",
+	}
+	forbidden = append(forbidden, forbiddenExtra...)
+	texts := tt.Texts()
+	for _, txt := range texts {
+		for _, bad := range forbidden {
+			if bad != "" && strings.Contains(txt, bad) {
+				t.Fatalf("unexpected legacy phone mic text %q matched %q; all texts: %q", txt, bad, texts)
+			}
+		}
+	}
+}
+
 func TestPhoneMicLANPanelAndTopRightToast(t *testing.T) {
 	ctrl := newFakeController(true)
 	ctrl.snap.Settings.PhoneMicID = "mp-mac-09"
@@ -1264,6 +1302,8 @@ func TestPhoneMicLANPanelAndTopRightToast(t *testing.T) {
 	tr := &i18n.Translator{}
 	phone := newFakePhoneMicService(domain.PhoneMicState{
 		DeviceID: "mp-mac-09",
+		HostName: "elm.local",
+		LocalIPs: []string{"192.168.1.10"},
 	})
 
 	var copied []string
@@ -1272,29 +1312,37 @@ func TestPhoneMicLANPanelAndTopRightToast(t *testing.T) {
 
 	tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 760)
 	waitFor(t, tt, "phone mic card visible on home", func() bool {
-		return tt.HasText("LAN Phone Microphone") && tt.HasText("Direct LAN · Audio Stays Local") && tt.HasText("mp-mac-09")
+		return tt.HasText("LAN Phone Microphone") &&
+			tt.HasText("Direct LAN · Audio Stays Local") &&
+			tt.HasText("This Mac: elm.local · 192.168.1.10") &&
+			tt.HasText("Offline") &&
+			tt.HasText("Show QR")
 	})
+	assertNoPhoneMicIDOrCodeText(t, tt, "mp-mac-09")
 
-	// Expand and click Enable LAN Pairing -> calls Connect with fixed ID.
-	if err := tt.Click("Show"); err != nil {
+	// Expand and click Start Phone Mic -> calls Connect("").
+	if err := tt.Click("Show QR"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "enable LAN pairing visible", func() bool {
-		return tt.HasText("Enable LAN Pairing")
+	waitFor(t, tt, "start phone mic visible", func() bool {
+		return tt.HasText("Start Phone Mic") && tt.HasText("Hide")
 	})
-	if err := tt.Click("Enable LAN Pairing"); err != nil {
+	assertNoPhoneMicIDOrCodeText(t, tt, "mp-mac-09")
+
+	if err := tt.Click("Start Phone Mic"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "QR invite and copy link visible", func() bool {
-		return tt.HasText("Copy Link") && tt.HasText("http://192.168.1.24:54810/mic?id=mp-mac-09")
+		return tt.HasText("Ready to scan") && tt.HasText("Copy Link") && tt.HasText("Stop Listening")
 	})
-	if len(phone.connectCalls) != 1 || phone.connectCalls[0] != "mp-mac-09" {
-		t.Fatalf("unexpected Connect calls: %v", phone.connectCalls)
+	if len(phone.connectCalls) != 1 || phone.connectCalls[0] != "" {
+		t.Fatalf("expected Connect(\"\"), got: %v", phone.connectCalls)
 	}
+	assertNoPhoneMicIDOrCodeText(t, tt, "mp-mac-09", "http://192.168.1.24:54810/mic?t=initial-token")
 
-	// Ensure no redundant LAN-only toggle or renew QR button exists.
-	if tt.HasText("LAN only") || tt.HasText("New QR") {
-		t.Fatalf("unexpected redundant phone mic controls in texts: %q", tt.Texts())
+	// Non-rotating service does not render Refresh QR, and no legacy buttons exist.
+	if tt.HasText("Refresh QR") || tt.HasText("LAN only") || tt.HasText("New QR") {
+		t.Fatalf("unexpected phone mic controls in texts: %q", tt.Texts())
 	}
 
 	// Copy Link triggers clipboard write AND top-right floating toast.
@@ -1302,7 +1350,7 @@ func TestPhoneMicLANPanelAndTopRightToast(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "top-right floating toast shown", func() bool {
-		return tt.HasText("Copied") && len(copied) == 1 && copied[0] == "http://192.168.1.24:54810/mic?id=mp-mac-09"
+		return tt.HasText("Copied") && len(copied) == 1 && copied[0] == "http://192.168.1.24:54810/mic?t=initial-token"
 	})
 
 	// Click toast dismisses it cleanly.
@@ -1325,8 +1373,9 @@ func TestPhoneMicLANPanelAndTopRightToast(t *testing.T) {
 		st.Control = true
 	})
 	waitFor(t, tt, "phone mic connected details visible", func() bool {
-		return tt.HasText("Connected") && tt.HasText("Peer IP 192.168.1.88") && tt.HasText("Mute")
+		return tt.HasText("Connected") && tt.HasText("Peer IP 192.168.1.88") && tt.HasText("Mute") && tt.HasText("Disconnect")
 	})
+	assertNoPhoneMicIDOrCodeText(t, tt, "mp-mac-09")
 
 	if err := tt.Click("Mute"); err != nil {
 		t.Fatal(err)
@@ -1341,6 +1390,7 @@ func TestPhoneMicLANPanelAndTopRightToast(t *testing.T) {
 	waitFor(t, tt, "phone mic disconnected", func() bool {
 		return tt.HasText("Offline")
 	})
+	assertNoPhoneMicIDOrCodeText(t, tt, "mp-mac-09")
 
 	assertNoReactiveBugs(t, tt)
 }
@@ -1620,63 +1670,155 @@ func TestSettingsHotkeyDoubleTapHoldAndTrayIconToggle(t *testing.T) {
 	assertNoReactiveBugs(t, tt)
 }
 
-func TestPhoneMicAutoPersistHostInfoAndCodeActions(t *testing.T) {
-	ctrl := newFakeController(true)
-	ctrl.snap.Settings.Language = domain.LanguageChinese
-	ctrl.snap.Settings.PhoneMicID = ""
-	tr := &i18n.Translator{}
+func TestPhoneMicSmartCollapseRotateAndNoID(t *testing.T) {
+	t.Run("local mic waiting defaults collapsed, supports rotate, auto expands on connect", func(t *testing.T) {
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.PhoneMicID = "legacy-id-should-not-render"
+		tr := &i18n.Translator{}
 
-	phone := newFakePhoneMicService(domain.PhoneMicState{
-		HostName: "elm.local",
-		LocalIPs: []string{"192.168.1.10"},
+		phone := newFakeRotatingPhoneMicService(domain.PhoneMicState{
+			DeviceID: "legacy-id-should-not-render",
+			HostName: "elm.local",
+			LocalIPs: []string{"192.168.1.10"},
+			Waiting:  true,
+			Invite:   "http://192.168.1.10:54810/mic?t=auto-listen",
+			QR:       sampleTestQRMatrix(),
+		})
+
+		var copied []string
+		opts := newTestOptions(ctrl, PageHome, &copied)
+		opts.PhoneMic = phone
+
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 820)
+		// With local mic present and phone Waiting (not yet Connected), card defaults to collapsed single-row.
+		waitFor(t, tt, "collapsed waiting card visible", func() bool {
+			return tt.HasText("局域网手机麦") &&
+				tt.HasText("局域网直连 · 音频不出内网") &&
+				tt.HasText("本机：elm.local · 192.168.1.10") &&
+				tt.HasText("等待扫码") &&
+				tt.HasText("展开二维码")
+		})
+		if tt.HasText("复制链接") || tt.HasText("刷新二维码") || tt.HasText("停止监听") {
+			t.Fatalf("expected QR body collapsed when local mic exists and phone is waiting; texts: %q", tt.Texts())
+		}
+		assertNoPhoneMicIDOrCodeText(t, tt, "legacy-id-should-not-render", "http://192.168.1.10:54810/mic?t=auto-listen")
+
+		// Expand QR section -> shows scan hint, Copy Link, Refresh QR, Stop Listening, and Hide button.
+		if err := tt.Click("展开二维码"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "QR invite expanded", func() bool {
+			return tt.HasText("收起") &&
+				tt.HasText("复制链接") &&
+				tt.HasText("刷新二维码") &&
+				tt.HasText("停止监听") &&
+				tt.HasText("同一 Wi-Fi 下手机扫码即连，添加到主屏幕后下次打开自动直连。")
+		})
+		assertNoPhoneMicIDOrCodeText(t, tt, "legacy-id-should-not-render", "http://192.168.1.10:54810/mic?t=auto-listen")
+
+		// Click "刷新二维码" -> calls Rotate() and updates Invite URL.
+		if err := tt.Click("刷新二维码"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "rotate applied to UI state", func() bool {
+			phone.mu.Lock()
+			defer phone.mu.Unlock()
+			return phone.rotateCalls == 1 && phone.lastSnapInvite == "http://192.168.1.24:54810/mic?t=rotated-1"
+		})
+		if err := tt.Click("复制链接"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "rotated invite copied", func() bool {
+			return len(copied) == 1 && copied[0] == "http://192.168.1.24:54810/mic?t=rotated-1"
+		})
+
+		// Collapse back before phone connects.
+		if err := tt.Click("收起"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "QR collapsed again", func() bool {
+			return tt.HasText("展开二维码") && !tt.HasText("复制链接")
+		})
+
+		// Phone connects -> automatically expands even while user had it collapsed.
+		phone.setState(func(st *domain.PhoneMicState) {
+			st.Waiting = false
+			st.Connected = true
+			st.Route = "lan"
+			st.PeerIP = "192.168.1.42"
+			st.Rate = 16000
+			st.Packets = 1200
+			st.Level = 0.55
+			st.Control = true
+		})
+		waitFor(t, tt, "auto expanded on connected", func() bool {
+			return tt.HasText("已连接") &&
+				tt.HasText("对端 IP 192.168.1.42") &&
+				tt.HasText("静音") &&
+				tt.HasText("断开连接") &&
+				!tt.HasText("展开二维码") &&
+				!tt.HasText("收起")
+		})
+		assertNoPhoneMicIDOrCodeText(t, tt, "legacy-id-should-not-render")
+
+		// Disconnect -> returns to collapsed (since expanded was false); expand to check disconnected state & Connect("").
+		if err := tt.Click("断开连接"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "disconnected collapsed", func() bool {
+			return tt.HasText("未连接") && tt.HasText("展开二维码")
+		})
+		if err := tt.Click("展开二维码"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "start phone mic visible in disconnected state", func() bool {
+			return tt.HasText("开启手机麦")
+		})
+		assertNoPhoneMicIDOrCodeText(t, tt, "legacy-id-should-not-render")
+
+		if err := tt.Click("开启手机麦"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "connect called with empty device id", func() bool {
+			phone.mu.Lock()
+			defer phone.mu.Unlock()
+			return len(phone.connectCalls) == 1 && phone.connectCalls[0] == "" && tt.HasText("等待扫码")
+		})
+		if got := ctrl.Snapshot().Settings.PhoneMicID; got != "legacy-id-should-not-render" {
+			t.Fatalf("expected Settings.PhoneMicID untouched, got %q", got)
+		}
+		assertNoReactiveBugs(t, tt)
 	})
 
-	var copied []string
-	opts := newTestOptions(ctrl, PageHome, &copied)
-	opts.PhoneMic = phone
+	t.Run("no local mic auto expands waiting", func(t *testing.T) {
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.devices = []domain.AudioDevice{
+			{ID: "virtual-only", Name: "Virtual Bus", Default: true, Virtual: true},
+		}
+		tr := &i18n.Translator{}
+		phone := newFakeRotatingPhoneMicService(domain.PhoneMicState{
+			HostName: "mac-mini.local",
+			LocalIPs: []string{"192.168.1.20"},
+			Waiting:  true,
+			Invite:   "http://192.168.1.20:54810/mic?t=mini",
+			QR:       sampleTestQRMatrix(),
+		})
+		opts := newTestOptions(ctrl, PageHome, nil)
+		opts.PhoneMic = phone
 
-	tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 820)
-	waitFor(t, tt, "host info visible in phone mic card", func() bool {
-		return tt.HasText("局域网手机麦") && tt.HasText("本机：elm.local · 192.168.1.10")
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 820)
+		waitFor(t, tt, "waiting QR auto-expanded without local mic", func() bool {
+			return tt.HasText("复制链接") &&
+				tt.HasText("刷新二维码") &&
+				tt.HasText("停止监听") &&
+				!tt.HasText("展开二维码") &&
+				!tt.HasText("收起")
+		})
+		assertNoPhoneMicIDOrCodeText(t, tt)
+		assertNoReactiveBugs(t, tt)
 	})
-
-	// Expand and start LAN pairing when Settings.PhoneMicID is empty.
-	if err := tt.Click("展开"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "connect button visible", func() bool {
-		return tt.HasText("开启局域网配对")
-	})
-	if err := tt.Click("开启局域网配对"); err != nil {
-		t.Fatal(err)
-	}
-
-	// Connect succeeds and auto-persists generated 32-char DeviceID into Settings.PhoneMicID.
-	const initialGeneratedID = "a1b2c3d4e5f67890fedcba9876543210"
-	waitFor(t, tt, "PhoneMicID auto-persisted after Connect", func() bool {
-		return ctrl.Snapshot().Settings.PhoneMicID == initialGeneratedID &&
-			tt.HasText("复制配对码") &&
-			tt.HasText("更换配对码")
-	})
-
-	// Click "复制配对码" -> copies 32-char DeviceID to clipboard.
-	if err := tt.Click("复制配对码"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "pairing code copied", func() bool {
-		return len(copied) == 1 && copied[0] == initialGeneratedID
-	})
-
-	// Click "更换配对码" -> generates a fresh 32-char hex ID and auto-persists it.
-	if err := tt.Click("更换配对码"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "new pairing code persisted", func() bool {
-		id := ctrl.Snapshot().Settings.PhoneMicID
-		return len(id) == 32 && id != initialGeneratedID && id == strings.ToLower(id)
-	})
-
-	assertNoReactiveBugs(t, tt)
 }
 
 func TestVisualReviewScreenshots(t *testing.T) {
@@ -1800,10 +1942,8 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
 		ctrl.snap.Settings.Theme = domain.ThemeLight
-		ctrl.snap.Settings.PhoneMicID = "a1b2c3d4e5f67890fedcba9876543210"
 		ctrl.devices = append(ctrl.devices, domain.AudioDevice{ID: "phone-lan-1", Name: "LAN Phone", Remote: true, Default: true})
-		phone := newFakePhoneMicService(domain.PhoneMicState{
-			DeviceID:  "a1b2c3d4e5f67890fedcba9876543210",
+		phone := newFakeRotatingPhoneMicService(domain.PhoneMicState{
 			HostName:  "elm.local",
 			LocalIPs:  []string{"192.168.1.10"},
 			Connected: true,
@@ -1820,11 +1960,51 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		waitFor(t, tt, "home phonemic connected light", func() bool {
 			return tt.HasText("本机：elm.local · 192.168.1.10") &&
 				tt.HasText("对端 IP 192.168.1.42") &&
-				tt.HasText("复制配对码") &&
-				tt.HasText("更换配对码")
+				tt.HasText("当前输入设备") &&
+				tt.HasText("静音") &&
+				tt.HasText("断开连接")
 		})
+		assertNoPhoneMicIDOrCodeText(t, tt)
 		tt.Advance(150 * time.Millisecond)
 		savePNG("main-home-phonemic-connected-light.png", tt)
+		assertNoReactiveBugs(t, tt)
+	}
+
+	// 4c. Home with Collapsed LAN Phone Mic (Local Mic Present + Waiting, Light, Chinese)
+	{
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.Theme = domain.ThemeLight
+		phone := newFakeRotatingPhoneMicService(domain.PhoneMicState{
+			HostName: "elm.local",
+			LocalIPs: []string{"192.168.1.10"},
+			Waiting:  true,
+			Invite:   "http://192.168.1.10:54810/mic?t=shot-collapsed",
+			QR:       sampleTestQRMatrix(),
+		})
+		opts := newTestOptions(ctrl, PageHome, nil)
+		opts.PhoneMic = phone
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 760)
+		waitFor(t, tt, "home phonemic collapsed light", func() bool {
+			return tt.HasText("本机：elm.local · 192.168.1.10") &&
+				tt.HasText("等待扫码") &&
+				tt.HasText("展开二维码") &&
+				!tt.HasText("复制链接")
+		})
+		assertNoPhoneMicIDOrCodeText(t, tt)
+		tt.Advance(150 * time.Millisecond)
+		savePNG("main-home-phonemic-collapsed-light.png", tt)
+
+		// 4d. Expand QR Invite (Light, Chinese)
+		if err := tt.Click("展开二维码"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "home phonemic qr light", func() bool {
+			return tt.HasText("复制链接") && tt.HasText("刷新二维码") && tt.HasText("停止监听") && tt.HasText("收起")
+		})
+		assertNoPhoneMicIDOrCodeText(t, tt)
+		tt.Advance(150 * time.Millisecond)
+		savePNG("main-home-phonemic-qr-light.png", tt)
 		assertNoReactiveBugs(t, tt)
 	}
 
@@ -1833,19 +2013,26 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
 		ctrl.snap.Settings.Theme = domain.ThemeDark
-		ctrl.snap.Settings.PhoneMicID = "mp-desk-07"
-		phone := newFakePhoneMicService(domain.PhoneMicState{
-			DeviceID: "mp-desk-07",
+		phone := newFakeRotatingPhoneMicService(domain.PhoneMicState{
+			HostName: "elm.local",
+			LocalIPs: []string{"192.168.1.10"},
 			Waiting:  true,
-			Invite:   "http://192.168.1.24:54810/mic?id=mp-desk-07",
+			Invite:   "http://192.168.1.10:54810/mic?t=shot-dark",
 			QR:       sampleTestQRMatrix(),
 		})
 		opts := newTestOptions(ctrl, PageHome, nil)
 		opts.PhoneMic = phone
 		tt := mygoui.NewTesterWith(NewMainView(ctrl, tr, opts), 1040, 760, mygoui.TesterOptions{Dark: true})
-		waitFor(t, tt, "home qr dark", func() bool {
-			return tt.HasText("复制链接") && tt.HasText("等待手机扫码…")
+		waitFor(t, tt, "home qr dark collapsed", func() bool {
+			return tt.HasText("等待扫码") && tt.HasText("展开二维码")
 		})
+		if err := tt.Click("展开二维码"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "home qr dark expanded", func() bool {
+			return tt.HasText("复制链接") && tt.HasText("刷新二维码") && tt.HasText("停止监听")
+		})
+		assertNoPhoneMicIDOrCodeText(t, tt)
 		tt.Advance(150 * time.Millisecond)
 		savePNG("main-home-phonemic-qr-dark.png", tt)
 		assertNoReactiveBugs(t, tt)

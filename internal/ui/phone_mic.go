@@ -2,9 +2,6 @@ package ui
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
-	"log"
 	"math"
 	"strings"
 
@@ -21,6 +18,10 @@ type PhoneMicService interface {
 	Snapshot() domain.PhoneMicState
 	Watch(context.Context) <-chan struct{}
 	SetMuted(bool) error
+}
+
+type phoneMicRotator interface {
+	Rotate() error
 }
 
 func (s *appState) watchPhoneMic() {
@@ -68,14 +69,6 @@ func (s *appState) phoneAction(errorKey string, run func() error) {
 	})
 }
 
-func generatePhoneMicID() (string, error) {
-	var raw [16]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(raw[:]), nil
-}
-
 func formatPhoneMicHostInfo(st domain.PhoneMicState) string {
 	host := strings.TrimSpace(st.HostName)
 	var ips []string
@@ -94,71 +87,28 @@ func formatPhoneMicHostInfo(st domain.PhoneMicState) string {
 	return strings.Join(parts, " · ")
 }
 
-func (s *appState) persistPhoneMicID(deviceID string) {
-	deviceID = strings.TrimSpace(deviceID)
-	if deviceID == "" {
-		return
-	}
-	cur := s.snap.Peek()
-	if strings.TrimSpace(cur.Settings.PhoneMicID) == deviceID {
-		return
-	}
-	s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
-		cfg.PhoneMicID = deviceID
-		return cfg
-	})
-	if s.ctrl == nil {
-		s.snap.Update(func(sn domain.AppSnapshot) domain.AppSnapshot {
-			sn.Settings.PhoneMicID = deviceID
-			return sn
-		})
-		return
-	}
-	next := cur.Settings
-	next.PhoneMicID = deviceID
-	s.runAsync(func() {
-		if err := s.ctrl.UpdateSettings(s.ctx, next); err != nil {
-			log.Printf("persist phone mic id: %v", err)
-		}
-	})
-}
-
-func (s *appState) connectPhoneMicWithID(deviceID string) {
-	if s.opts.PhoneMic == nil || s.phoneBusy.Peek() {
-		return
-	}
-	s.phoneBusy.Set(true)
-	s.runAsync(func() {
-		err := s.opts.PhoneMic.Connect(deviceID)
-		st := s.opts.PhoneMic.Snapshot()
-		s.post(func() {
-			s.phoneState.Set(st)
-			s.phoneBusy.Set(false)
-			if err != nil {
-				s.toastError(s.TPeek("phoneMic.connectError"))
-				return
-			}
-			s.persistPhoneMicID(st.DeviceID)
-		})
-	})
-}
-
 func (s *appState) connectPhoneMic() {
-	deviceID := strings.TrimSpace(s.phoneState.Peek().DeviceID)
-	if deviceID == "" {
-		deviceID = strings.TrimSpace(s.snap.Peek().Settings.PhoneMicID)
-	}
-	s.connectPhoneMicWithID(deviceID)
+	s.phoneAction("phoneMic.connectError", func() error {
+		return s.opts.PhoneMic.Connect("")
+	})
 }
 
-func (s *appState) rotatePhoneMicID() {
-	newID, err := generatePhoneMicID()
-	if err != nil {
-		log.Printf("generate phone mic id: %v", err)
-		s.toastError(s.TPeek("phoneMic.connectError"))
+func (s *appState) phoneMicRotator() (phoneMicRotator, bool) {
+	if s.opts.PhoneMic == nil {
+		return nil, false
+	}
+	rotator, ok := s.opts.PhoneMic.(phoneMicRotator)
+	return rotator, ok
+}
+
+func (s *appState) rotatePhoneMic() {
+	rotator, ok := s.phoneMicRotator()
+	if !ok {
 		return
 	}
-	s.connectPhoneMicWithID(newID)
+	s.phoneAction("phoneMic.connectError", func() error {
+		return rotator.Rotate()
+	})
 }
 
 func (s *appState) disconnectPhoneMic() {
@@ -181,8 +131,9 @@ func audioDeviceName(s *appState, lang domain.Language, device domain.AudioDevic
 	return device.Name
 }
 
-// renderPhoneMicPanel renders the enterprise-clean, fixed-ID direct LAN phone
-// microphone card for Home (collapsible when idle with a local mic) and Settings.
+// renderPhoneMicPanel renders the direct LAN phone microphone card for Home
+// (smartly collapsed when a local mic is present and no phone is connected)
+// and Settings.
 func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool) {
 	if s.opts.PhoneMic == nil {
 		return
@@ -204,25 +155,11 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 		if alwaysExpanded || expanded.Get() || !hasLocalMic.Get() {
 			return true
 		}
-		st := s.phoneState.Get()
-		return st.Connected || st.Opening || st.Waiting || st.Invite != ""
-	}
-
-	effectiveDeviceID := func() string {
-		if id := strings.TrimSpace(s.phoneState.Get().DeviceID); id != "" {
-			return id
-		}
-		return strings.TrimSpace(s.snap.Get().Settings.PhoneMicID)
-	}
-	peekDeviceID := func() string {
-		if id := strings.TrimSpace(s.phoneState.Peek().DeviceID); id != "" {
-			return id
-		}
-		return strings.TrimSpace(s.snap.Peek().Settings.PhoneMicID)
+		return s.phoneState.Get().Connected
 	}
 
 	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
-		// Card header: Icon + Title + Enterprise LAN Security Badge + Status + Optional Collapse Toggle
+		// Card header: Icon + Title + LAN Security Badge + Local Host Info + Status + Optional Collapse Toggle
 		mygoui.Row().Style(
 			style.Direction(style.Horizontal),
 			style.Align(style.Center),
@@ -260,7 +197,7 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 					mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
 						mygoui.Text(msg("title")).Style(style.FontSize(14), style.FontWeight(style.Semibold))
 
-						// Enterprise LAN-only security badge
+						// Direct LAN security badge
 						mygoui.Row().Style(
 							pillBadgeBaseStyle,
 							style.Dynamic(func() style.Attr {
@@ -277,13 +214,6 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 					mygoui.Show(func() bool { return formatPhoneMicHostInfo(s.phoneState.Get()) != "" }, func() {
 						mygoui.Text(func() string {
 							return msg("localHost", formatPhoneMicHostInfo(s.phoneState.Get()))
-						}).Style(style.FontSize(11.5), style.FontFeatures("tnum"), style.TextColor(style.Palette.TextMuted))
-					})
-
-					// Fixed Device ID subtitle chip
-					mygoui.Show(func() bool { return effectiveDeviceID() != "" }, func() {
-						mygoui.Text(func() string {
-							return msg("deviceId") + ": " + effectiveDeviceID()
 						}).Style(style.FontSize(11.5), style.FontFeatures("tnum"), style.TextColor(style.Palette.TextMuted))
 					})
 				})
@@ -316,10 +246,14 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 
 				if !alwaysExpanded {
 					mygoui.Show(func() bool {
-						st := s.phoneState.Get()
-						return hasLocalMic.Get() && !st.Connected && !st.Opening && !st.Waiting && st.Invite == ""
+						return hasLocalMic.Get() && !s.phoneState.Get().Connected
 					}, func() {
 						mygoui.Button(func() string {
+							if expanded.Get() {
+								return msg("hide")
+							}
+							return msg("show")
+						}).Label(func() string {
 							if expanded.Get() {
 								return msg("hide")
 							}
@@ -334,12 +268,12 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 
 		mygoui.Show(shouldShowBody, func() {
 			mygoui.Show(func() bool { return s.phoneState.Get().Connected }, func() {
-				renderPhoneMicConnected(s, lang, msg, effectiveDeviceID, peekDeviceID)
+				renderPhoneMicConnected(s, lang, msg)
 			}, func() {
 				mygoui.Show(func() bool { return s.phoneState.Get().Invite != "" }, func() {
-					renderPhoneMicInvite(s, msg, effectiveDeviceID, peekDeviceID)
+					renderPhoneMicInvite(s, msg)
 				}, func() {
-					renderPhoneMicDisconnected(s, msg, effectiveDeviceID, peekDeviceID)
+					renderPhoneMicDisconnected(s, msg)
 				})
 			})
 
@@ -366,7 +300,7 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 	})
 }
 
-func renderPhoneMicDisconnected(s *appState, msg func(string, ...any) string, effectiveDeviceID, peekDeviceID func() string) {
+func renderPhoneMicDisconnected(s *appState, msg func(string, ...any) string) {
 	mygoui.Row().Style(
 		subtleCardStyle,
 		style.Direction(style.Horizontal),
@@ -376,27 +310,17 @@ func renderPhoneMicDisconnected(s *appState, msg func(string, ...any) string, ef
 		style.Wrap(true),
 	).Children(func() {
 		mygoui.Text(msg("disconnectedHint")).Style(mutedTextStyle, style.Grow(1), style.Width(0))
-		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.NoShrink(true)).Children(func() {
-			mygoui.Show(func() bool { return effectiveDeviceID() != "" }, func() {
-				mygoui.Button(msg("copyCode")).
-					Label(msg("copyCode")).
-					Style(style.Padding(5, 10)).
-					OnClick(func() { s.copyText(peekDeviceID()) })
-				mygoui.Button(msg("resetCode")).
-					Label(msg("resetCode")).
-					Style(style.Padding(5, 10)).
-					Disabled(s.phoneBusy.Get).
-					OnClick(s.rotatePhoneMicID)
-			})
-			mygoui.PrimaryButton(msg("connect")).
-				Label(msg("connect")).
-				Disabled(s.phoneBusy.Get).
-				OnClick(s.connectPhoneMic)
-		})
+		mygoui.PrimaryButton(msg("connect")).
+			Label(msg("connect")).
+			Style(style.NoShrink(true)).
+			Disabled(s.phoneBusy.Get).
+			OnClick(s.connectPhoneMic)
 	})
 }
 
-func renderPhoneMicInvite(s *appState, msg func(string, ...any) string, effectiveDeviceID, peekDeviceID func() string) {
+func renderPhoneMicInvite(s *appState, msg func(string, ...any) string) {
+	_, canRotate := s.phoneMicRotator()
+
 	mygoui.Row().Style(
 		subtleCardStyle,
 		style.Direction(style.Horizontal),
@@ -404,9 +328,9 @@ func renderPhoneMicInvite(s *appState, msg func(string, ...any) string, effectiv
 		style.Padding(14, 16),
 		style.Gap(18),
 	).Children(func() {
-		// Crisp white rounded card frame around QR code
+		// High-contrast white rounded card frame around QR code
 		mygoui.Box().Style(
-			style.Padding(8),
+			style.Padding(10),
 			style.Radius(12),
 			style.Background(style.Hex("#FFFFFF")),
 			style.BorderWidth(1),
@@ -416,59 +340,23 @@ func renderPhoneMicInvite(s *appState, msg func(string, ...any) string, effectiv
 			renderPhoneQR(s, msg("qr"))
 		})
 
-		mygoui.Column().Style(style.Grow(1), style.Width(0), style.Gap(10), style.Align(style.Start)).Children(func() {
-			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
-				mygoui.Show(func() bool { return effectiveDeviceID() != "" }, func() {
-					reactiveStatusBadge(func() string {
-						return "ID · " + effectiveDeviceID()
-					}, func() badgeTone { return toneNeutral })
-				})
-				mygoui.Show(func() bool { return strings.TrimSpace(s.phoneState.Get().PeerIP) != "" }, func() {
-					reactiveStatusBadge(func() string {
-						return msg("peerIp", s.phoneState.Get().PeerIP)
-					}, func() badgeTone { return toneInfo })
-				})
-			})
-
-			mygoui.Text(msg("scanHint")).Style(mutedTextStyle)
-
-			// Compact read-only LAN URL preview
-			mygoui.Box().Style(
-				style.Width(style.Fill),
-				style.Padding(7, 10),
-				style.Radius(7),
-				style.Background(style.Palette.Surface),
-				style.BorderWidth(1),
-				style.BorderColor(style.Palette.Border),
-			).Children(func() {
-				mygoui.Text(func() string {
-					return s.phoneState.Get().Invite
-				}).Style(
-					style.FontSize(11.5),
-					style.FontFeatures("tnum"),
-					style.TextColor(style.Palette.TextMuted),
-					style.SingleLine(true),
-					style.Ellipsis("…"),
-				)
-			})
+		mygoui.Column().Style(style.Grow(1), style.Width(0), style.Gap(12), style.Align(style.Start), style.Justify(style.Center)).Children(func() {
+			mygoui.Text(msg("scanHint")).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted))
 
 			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
 				mygoui.PrimaryButton(msg("copy")).
 					Label(msg("copy")).
 					OnClick(func() { s.copyText(s.phoneState.Peek().Invite) })
-				mygoui.Show(func() bool { return effectiveDeviceID() != "" }, func() {
-					mygoui.Button(msg("copyCode")).
-						Label(msg("copyCode")).
+				if canRotate {
+					mygoui.Button(msg("refreshQR")).
+						Label(msg("refreshQR")).
 						Style(style.Padding(5, 10)).
-						OnClick(func() { s.copyText(peekDeviceID()) })
-				})
-				mygoui.Button(msg("resetCode")).
-					Label(msg("resetCode")).
-					Style(style.Padding(5, 10)).
-					Disabled(s.phoneBusy.Get).
-					OnClick(s.rotatePhoneMicID)
+						Disabled(s.phoneBusy.Get).
+						OnClick(s.rotatePhoneMic)
+				}
 				mygoui.Button(msg("stop")).
 					Label(msg("stop")).
+					Style(style.Padding(5, 10)).
 					Disabled(s.phoneBusy.Get).
 					OnClick(s.disconnectPhoneMic)
 			})
@@ -479,7 +367,9 @@ func renderPhoneMicInvite(s *appState, msg func(string, ...any) string, effectiv
 func renderPhoneQR(s *appState, label string) {
 	box := mygoui.Box().Label(label).Style(style.Width(136), style.Height(136), style.NoShrink(true))
 	mygoui.Effect(func() {
-		_ = s.phoneState.Get().Invite
+		st := s.phoneState.Get()
+		_ = st.Invite
+		_ = len(st.QR)
 		box.Repaint()
 	})
 	box.Draw(func(p *mygoui.Painter, rect mygoui.Rect) {
@@ -510,8 +400,6 @@ func renderPhoneMicConnected(
 	s *appState,
 	lang domain.Language,
 	msg func(string, ...any) string,
-	effectiveDeviceID func() string,
-	peekDeviceID func() string,
 ) {
 	selected := mygoui.NewMemo(func() bool {
 		devices := s.audioDevs.Get()
@@ -525,7 +413,7 @@ func renderPhoneMicConnected(
 	})
 
 	mygoui.Column().Style(subtleCardStyle, style.Padding(12, 14), style.Gap(10)).Children(func() {
-		// Peer LAN IP + Device ID + Stats row
+		// Peer LAN IP + Stats row
 		mygoui.Row().Style(
 			style.Direction(style.Horizontal),
 			style.Align(style.Center),
@@ -533,17 +421,10 @@ func renderPhoneMicConnected(
 			style.Gap(8),
 			style.Wrap(true),
 		).Children(func() {
-			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6), style.Wrap(true)).Children(func() {
-				mygoui.Show(func() bool { return strings.TrimSpace(s.phoneState.Get().PeerIP) != "" }, func() {
-					reactiveStatusBadge(func() string {
-						return msg("peerIp", s.phoneState.Get().PeerIP)
-					}, func() badgeTone { return toneInfo })
-				})
-				mygoui.Show(func() bool { return effectiveDeviceID() != "" }, func() {
-					reactiveStatusBadge(func() string {
-						return "ID · " + effectiveDeviceID()
-					}, func() badgeTone { return toneNeutral })
-				})
+			mygoui.Show(func() bool { return strings.TrimSpace(s.phoneState.Get().PeerIP) != "" }, func() {
+				reactiveStatusBadge(func() string {
+					return msg("peerIp", s.phoneState.Get().PeerIP)
+				}, func() badgeTone { return toneInfo })
 			})
 
 			mygoui.Text(func() string {
@@ -552,7 +433,7 @@ func renderPhoneMicConnected(
 			}).Style(style.FontSize(11.5), style.FontFeatures("tnum"), style.TextColor(style.Palette.TextMuted))
 		})
 
-		// Real-time segmented input level bar
+		// Real-time 28-segment input level bar
 		meterBox := mygoui.Box().
 			Label(msg("inputLevel")).
 			Style(
@@ -620,17 +501,6 @@ func renderPhoneMicConnected(
 			})
 
 			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
-				mygoui.Show(func() bool { return effectiveDeviceID() != "" }, func() {
-					mygoui.Button(msg("copyCode")).
-						Label(msg("copyCode")).
-						Style(style.Padding(5, 10)).
-						OnClick(func() { s.copyText(peekDeviceID()) })
-				})
-				mygoui.Button(msg("resetCode")).
-					Label(msg("resetCode")).
-					Style(style.Padding(5, 10)).
-					Disabled(s.phoneBusy.Get).
-					OnClick(s.rotatePhoneMicID)
 				mygoui.Button(func() string {
 					if s.phoneState.Get().Muted {
 						return msg("unmute")
