@@ -436,6 +436,7 @@ func (c *Controller) runDictationPipeline(
 
 	// 2. Optional translation or AI polish.
 	var llmProvider, sceneID, sceneName string
+	var polishSuccessKey string
 	llmConfigured := c.deps.LLM != nil && strings.TrimSpace(settings.LLM.BaseURL) != "" && strings.TrimSpace(settings.LLM.Model) != ""
 
 	if mode == domain.HotkeyTranslate {
@@ -484,26 +485,31 @@ func (c *Controller) runDictationPipeline(
 		resolvedScene, extraInst := scenes.Resolve(target, settings.DefaultSceneID, sceneList, styleRules)
 		combinedInst := joinInstructions(settings.PolishInstructions, extraInst)
 
-		polished, skipped, err := c.polishDictation(procCtx, procGen, settings.LLM, domain.PolishRequest{
-			Text:         processedText,
-			Language:     trans.Language,
-			Scene:        resolvedScene,
-			App:          target,
-			Instructions: combinedInst,
-		})
-		if isCancelled() {
-			return
-		}
-		if !skipped && err != nil {
-			log.Printf("llm polish failed (baseUrl=%s, model=%s): %v", settings.LLM.BaseURL, settings.LLM.Model, err)
-			fail(mapLLMErrorKey(err))
-			return
-		}
-		if !skipped {
-			processedText = polished
-			llmProvider = settings.LLM.Provider
-			sceneID = resolvedScene.ID
-			sceneName = resolvedScene.Name
+		if shouldFastPathPolish(rawText, mode, resolvedScene, combinedInst, settings, target) {
+			polishSuccessKey = "capsule.fastPathSuccess"
+		} else {
+			polished, skipped, err := c.polishDictation(procCtx, procGen, settings.LLM, domain.PolishRequest{
+				Text:         processedText,
+				Language:     trans.Language,
+				Scene:        resolvedScene,
+				App:          target,
+				Instructions: combinedInst,
+			})
+			if isCancelled() {
+				return
+			}
+			if skipped {
+				polishSuccessKey = "capsule.polishSkipped"
+			} else if err != nil {
+				log.Printf("llm polish failed (baseUrl=%s, model=%s): %v", settings.LLM.BaseURL, settings.LLM.Model, err)
+				fail(mapLLMErrorKey(err))
+				return
+			} else {
+				processedText = polished
+				llmProvider = settings.LLM.Provider
+				sceneID = resolvedScene.ID
+				sceneName = resolvedScene.Name
+			}
 		}
 	}
 
@@ -577,6 +583,9 @@ func (c *Controller) runDictationPipeline(
 	resetGen := c.resetGen
 	c.snapshot.Capsule.Phase = domain.CapsuleSuccess
 	c.snapshot.Capsule.Message = domain.Message{Key: "capsule.success"}
+	if polishSuccessKey != "" && (outputStatus == domain.OutputInserted || outputStatus == domain.OutputCopied) {
+		c.snapshot.Capsule.Message.Key = polishSuccessKey
+	}
 	c.publishLocked()
 	c.mu.Unlock()
 

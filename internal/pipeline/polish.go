@@ -2,9 +2,85 @@ package pipeline
 
 import (
 	"context"
+	"regexp"
+	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ybbapp/mypeless/internal/domain"
 )
+
+var polishEnglishDisfluencies = [][]string{
+	{"um"}, {"uh"}, {"er"}, {"erm"}, {"hmm"},
+	{"you", "know"}, {"i", "mean"}, {"wait", "no"}, {"actually", "no"},
+	{"sorry", "no"}, {"never", "mind"},
+}
+
+const polishCJK = `\p{Han}\p{Hiragana}\p{Katakana}\p{Hangul}`
+const polishWordPart = `(?:[^\P{L}` + polishCJK + `]|[\p{N}\p{M}_])+`
+
+var polishWords = regexp.MustCompile(`[` + polishCJK + `]|` + polishWordPart + `(?:['’]` + polishWordPart + `)*`)
+
+func shouldFastPathPolish(rawText string, mode domain.HotkeyMode, scene domain.Scene, instructions string, settings domain.Settings, target domain.ActiveAppContext) bool {
+	if settings.DisablePolishFastPath || mode == domain.HotkeyTranslate || scene.Kind != domain.ScenePolish ||
+		strings.TrimSpace(instructions) != "" || (settings.UseSelectedText && strings.TrimSpace(target.SelectedText) != "") ||
+		strings.ContainsAny(rawText, "\r\n\v\f\u0085\u2028\u2029") {
+		return false
+	}
+	text := strings.TrimFunc(rawText, func(char rune) bool { return unicode.IsSpace(char) || unicode.IsPunct(char) })
+	chars := []rune(text)
+	if len(chars) == 0 || len(chars) > 48 {
+		return false
+	}
+	for _, marker := range []string{"嗯", "呃", "啊", "那个", "就是说", "怎么说呢", "然后呢", "不对", "不是", "重来", "等等", "我的意思是"} {
+		if strings.Contains(text, marker) {
+			return false
+		}
+	}
+	cjkCount := 0
+	for index, char := range chars {
+		if !isPolishCJK(char) {
+			continue
+		}
+		cjkCount++
+		for size := 2; size <= 4 && index+2*size <= len(chars); size++ {
+			phrase := chars[index : index+size]
+			if !slices.ContainsFunc(phrase, func(char rune) bool { return !isPolishCJK(char) }) &&
+				slices.Equal(phrase, chars[index+size:index+2*size]) {
+				return false
+			}
+		}
+	}
+	words := polishWords.FindAllString(strings.ToLower(text), -1)
+	wordCount := 0
+	for index, word := range words {
+		first, _ := utf8.DecodeRuneInString(word)
+		if isPolishCJK(first) || !strings.ContainsFunc(word, unicode.IsLetter) {
+			continue
+		}
+		wordCount++
+		if index > 0 && word == words[index-1] {
+			return false
+		}
+		for _, marker := range polishEnglishDisfluencies {
+			if index+len(marker) <= len(words) && slices.Equal(marker, words[index:index+len(marker)]) {
+				return false
+			}
+		}
+	}
+	if !strings.ContainsFunc(text, func(char rune) bool { return unicode.IsLetter(char) || unicode.IsNumber(char) }) {
+		return false
+	}
+	if wordCount <= 3 && len(chars) <= 24 && cjkCount <= 6 {
+		return true
+	}
+	return cjkCount <= 18 && wordCount <= 12 && !strings.ContainsAny(text, "。！？!?；;") && !strings.Contains(text, ". ")
+}
+
+func isPolishCJK(char rune) bool {
+	return unicode.In(char, unicode.Han, unicode.Hiragana, unicode.Katakana, unicode.Hangul)
+}
 
 type polishAttempt struct {
 	cancel  context.CancelFunc

@@ -419,7 +419,9 @@ func TestPolishSkipAndCancellation(t *testing.T) {
 				t.Fatal("skip still visible during injection")
 			}
 			close(native.release)
-			awaitPhase(t, sub, domain.CapsuleSuccess)
+			if capsule := awaitPhase(t, sub, domain.CapsuleSuccess); capsule.Message.Key != "capsule.polishSkipped" {
+				t.Fatalf("success message = %q", capsule.Message.Key)
+			}
 			assertDictationHistory(t, ctrl, raw, raw, "")
 		})
 	}
