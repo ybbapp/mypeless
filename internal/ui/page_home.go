@@ -306,13 +306,32 @@ func renderHomeConfigCard(s *appState, lang domain.Language) {
 		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
 			mygoui.Text(t(s.tr, lang, "home.currentConfig")).Style(sectionTitleStyle)
 			mygoui.Button(t(s.tr, lang, "nav.settings")).OnClick(func() {
-				s.page.Set(PageSettings)
+				s.openSettingsTab(0)
 			})
 		})
 
 		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Stretch), style.Gap(12)).Children(func() {
 			renderConfigSummaryCell(
-				t(s.tr, lang, "home.sttProvider"),
+				t(s.tr, lang, "settings.audioInput"),
+				func() string {
+					selID := s.snap.Get().Settings.AudioDeviceID
+					devs := s.audioDevs.Get()
+					if s.opts.PhoneMic != nil && s.phoneState.Get().Connected {
+						for _, d := range devs {
+							if d.Remote && (d.ID == selID || (selID == "" && (d.Default || !hasPhysicalMic(devs)))) {
+								return t(s.tr, lang, "phoneMic.title")
+							}
+						}
+					}
+					if dev, ok := activeAudioDevice(devs, selID); ok {
+						return audioDeviceName(s, lang, dev)
+					}
+					return t(s.tr, lang, "settings.systemDefault")
+				},
+				func() { s.openSettingsTab(0) },
+			)
+			renderConfigSummaryCell(
+				t(s.tr, lang, "settings.speechRecognition"),
 				func() string {
 					cfg := s.snap.Get().Settings.STT
 					name := sttProviderName(s.tr, lang, cfg.Provider)
@@ -324,9 +343,10 @@ func renderHomeConfigCard(s *appState, lang domain.Language) {
 					}
 					return name
 				},
+				func() { s.openSettingsTab(0) },
 			)
 			renderConfigSummaryCell(
-				t(s.tr, lang, "home.llmProvider"),
+				t(s.tr, lang, "settings.aiPolish"),
 				func() string {
 					cfg := s.snap.Get().Settings
 					if !cfg.AutoPolish {
@@ -340,6 +360,7 @@ func renderHomeConfigCard(s *appState, lang domain.Language) {
 					}
 					return t(s.tr, lang, "home.enabled")
 				},
+				func() { s.openSettingsTab(1) },
 			)
 			renderConfigSummaryCell(
 				t(s.tr, lang, "settings.hotkey"),
@@ -348,22 +369,31 @@ func renderHomeConfigCard(s *appState, lang domain.Language) {
 					ptt, _ := findHotkeyBinding(hk, domain.HotkeyPTT)
 					return formatHotkeyBinding(ptt)
 				},
-			)
-			renderConfigSummaryCell(
-				t(s.tr, lang, "home.outputMode"),
-				func() string {
-					return outputMethodLabel(s.tr, lang, s.snap.Get().Settings.OutputMethod)
-				},
+				func() { s.openSettingsTab(2) },
 			)
 		})
 	})
 }
 
-func renderConfigSummaryCell(label string, valueFn func() string) {
-	mygoui.Column().Style(subtleCardStyle, style.Grow(1), style.Width(0), style.Gap(4)).Children(func() {
-		mygoui.Text(label).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted))
-		mygoui.Text(valueFn).Style(style.FontSize(13), style.FontWeight(style.Medium), style.MaxLines(2))
-	})
+func renderConfigSummaryCell(label string, valueFn func() string, onClick func()) {
+	mygoui.ButtonBase().
+		Label(label).
+		OnClick(onClick).
+		Style(
+			subtleCardStyle,
+			style.Direction(style.Vertical),
+			style.Align(style.Start),
+			style.Justify(style.Start),
+			style.Grow(1),
+			style.Width(0),
+			style.Gap(4),
+			style.Cursor(style.CursorPointer),
+			style.Hover(style.Background(style.Palette.SurfaceHover)),
+		).
+		Children(func() {
+			mygoui.Text(label).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted))
+			mygoui.Text(valueFn).Style(style.FontSize(13), style.FontWeight(style.Medium), style.MaxLines(2))
+		})
 }
 
 func renderHomeRecentHistory(s *appState, lang domain.Language) {

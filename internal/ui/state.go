@@ -573,9 +573,6 @@ func (s *appState) refreshAudioDevices() {
 					}
 				}
 			}
-			if !nowPhys && !s.continuityHasReport.Peek() && s.opts.ScanContinuityDevices != nil {
-				s.scanContinuity(false)
-			}
 			if len(devs) == 0 && s.micTesting.Peek() {
 				s.stopMicTest()
 			}
@@ -760,9 +757,13 @@ func (s *appState) openBluetoothSettings() {
 	})
 }
 
-func (s *appState) openMicSettings() {
-	s.settingsTab.Set(2) // Speech Recognition & Microphone tab
+func (s *appState) openSettingsTab(tab int) {
+	s.settingsTab.Set(tab)
 	s.page.Set(PageSettings)
+}
+
+func (s *appState) openMicSettings() {
+	s.openSettingsTab(0) // Speech Recognition & Microphone tab
 }
 
 func (s *appState) setLanguage(lang domain.Language) {
