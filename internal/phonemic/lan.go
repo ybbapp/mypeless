@@ -8,6 +8,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -70,6 +71,19 @@ func lanIP(ip netip.Addr) bool {
 func lanAddress(address string) bool {
 	ip, err := netip.ParseAddr(address)
 	return err == nil && lanIP(ip)
+}
+
+func h264Level(fmtp string) int {
+	for field := range strings.SplitSeq(fmtp, ";") {
+		key, value, ok := strings.Cut(field, "=")
+		value = strings.TrimSpace(value)
+		if ok && strings.EqualFold(strings.TrimSpace(key), "profile-level-id") && len(value) == 6 {
+			if profile, err := strconv.ParseUint(value, 16, 24); err == nil {
+				return int(profile & 0xff)
+			}
+		}
+	}
+	return 31
 }
 
 func lanPeerConnection() (*webrtc.PeerConnection, error) {

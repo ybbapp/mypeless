@@ -196,7 +196,7 @@ func parseControl(data []byte) (remoteCommand, bool) {
 		valid = values.take("action", &msg.Action) && (msg.Action == "start" || msg.Action == "stop" || msg.Action == "keyframe")
 	case "screen-stats":
 		stats := &msg.Stats
-		valid = values.take("fps", &stats.FPS) && stats.FPS >= 0 && stats.FPS <= 240 &&
+		valid = values.take("fps", &stats.FPS) && (stats.FPS == -1 || stats.FPS >= 0 && stats.FPS <= 240) &&
 			values.take("dropped", &stats.Dropped) && stats.Dropped >= 0 && stats.Dropped <= 100000 &&
 			values.take("rttMs", &stats.RTTMs) && stats.RTTMs >= 0 && stats.RTTMs <= 60000 &&
 			values.take("width", &stats.Width) && stats.Width >= 0 && stats.Width <= 16384 &&

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"time"
 
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
@@ -14,9 +15,17 @@ import (
 type screenTrack struct {
 	track *webrtc.TrackLocalStaticSample
 	codec domain.ScreenCodec
+	level int
+}
+
+type levelStreamer interface {
+	StartWithLevel(context.Context, domain.ScreenCodec, int, func(domain.ScreenSample), func(domain.ScreenStreamStatus)) error
 }
 
 func (s *Service) reserveScreen(p *peer) error {
+	s.remote.mu.Lock()
+	probe, _ := s.remote.screen.streamer.(interface{ SupportsCodec(domain.ScreenCodec) bool })
+	s.remote.mu.Unlock()
 	for _, transceiver := range p.pc.GetTransceivers() {
 		if transceiver.Kind() != webrtc.RTPCodecTypeVideo || transceiver.Receiver() == nil {
 			continue
@@ -25,6 +34,9 @@ func (s *Service) reserveScreen(p *peer) error {
 		for _, mime := range []string{webrtc.MimeTypeH265, webrtc.MimeTypeH264} {
 			for _, codec := range offered {
 				if !strings.EqualFold(codec.MimeType, mime) {
+					continue
+				}
+				if mime == webrtc.MimeTypeH265 && (probe == nil || !probe.SupportsCodec(domain.ScreenCodecHEVC)) {
 					continue
 				}
 				if err := transceiver.SetCodecPreferences([]webrtc.RTPCodecParameters{codec}); err != nil {
@@ -41,6 +53,7 @@ func (s *Service) reserveScreen(p *peer) error {
 				video := screenTrack{track: track, codec: domain.ScreenCodecHEVC}
 				if mime == webrtc.MimeTypeH264 {
 					video.codec = domain.ScreenCodecH264
+					video.level = h264Level(codec.SDPFmtpLine)
 				}
 				s.remote.mu.Lock()
 				p.video = video
@@ -166,9 +179,15 @@ func (s *Service) StopScreenShare() {
 }
 
 func (s *Service) stopScreenLocked() {
+	if s.clearScreenLocked() {
+		s.remote.screen.sendState()
+	}
+}
+
+func (s *Service) clearScreenLocked() bool {
 	screen := &s.remote.screen
 	if screen.cancel == nil {
-		return
+		return false
 	}
 	screen.cancel()
 	screen.cancel = nil
@@ -176,7 +195,7 @@ func (s *Service) stopScreenLocked() {
 	<-screen.started
 	screen.started = nil
 	_ = screen.streamer.Stop()
-	screen.sendState()
+	return true
 }
 
 func screenError(dc *webrtc.DataChannel, code string) {
@@ -237,11 +256,12 @@ func (s *Service) startScreenLocked(p *peer) {
 
 func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.ScreenStreamer, started chan struct{}) {
 	video := p.video
-	err := streamer.Start(ctx, video.codec, func(sample domain.ScreenSample) {
+	onSample := func(sample domain.ScreenSample) {
 		if ctx.Err() == nil {
-			_ = video.track.WriteSample(media.Sample{Data: sample.Data, Duration: sample.Duration})
+			_ = video.track.WriteSample(media.Sample{Data: sample.Data, Duration: min(sample.Duration, 200*time.Millisecond)})
 		}
-	}, func(status domain.ScreenStreamStatus) {
+	}
+	onStatus := func(status domain.ScreenStreamStatus) {
 		if ctx.Err() != nil {
 			return
 		}
@@ -251,7 +271,7 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 				defer s.remote.mu.Unlock()
 				if ctx.Err() == nil {
 					screenError(p.control, "screen_unavailable")
-					s.stopScreenLocked()
+					s.clearScreenLocked()
 				}
 			}()
 			return
@@ -260,7 +280,13 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 		if ctx.Err() == nil {
 			sendScreenState(p, true, true, status)
 		}
-	})
+	}
+	var err error
+	if limited, ok := streamer.(levelStreamer); ok && video.codec == domain.ScreenCodecH264 {
+		err = limited.StartWithLevel(ctx, video.codec, video.level, onSample, onStatus)
+	} else {
+		err = streamer.Start(ctx, video.codec, onSample, onStatus)
+	}
 	close(started)
 	if err != nil {
 		s.remote.mu.Lock()
@@ -269,6 +295,6 @@ func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.Scre
 			return
 		}
 		screenError(p.control, "screen_unavailable")
-		s.stopScreenLocked()
+		s.clearScreenLocked()
 	}
 }

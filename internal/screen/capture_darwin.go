@@ -3,7 +3,9 @@ package screen
 import (
 	"context"
 	"errors"
+	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ebitengine/purego"
@@ -33,6 +35,9 @@ var captureAPI struct {
 	attachments           func(uintptr, bool) objc.ID
 	ready                 func(uintptr) bool
 	width, height         func(uintptr) int
+	createPixel           func(uintptr, int, int, uint32, uintptr, *uintptr) int32
+	createTransfer        func(uintptr, *uintptr) int32
+	transfer              func(uintptr, uintptr, uintptr) int32
 	frameStatus, delegate objc.ID
 }
 var outputs sync.Map
@@ -55,6 +60,9 @@ var loadCapture = sync.OnceValue(func() error {
 	purego.RegisterLibFunc(&captureAPI.ready, purego.RTLD_DEFAULT, "CMSampleBufferDataIsReady")
 	purego.RegisterLibFunc(&captureAPI.width, purego.RTLD_DEFAULT, "CVPixelBufferGetWidth")
 	purego.RegisterLibFunc(&captureAPI.height, purego.RTLD_DEFAULT, "CVPixelBufferGetHeight")
+	purego.RegisterLibFunc(&captureAPI.createPixel, purego.RTLD_DEFAULT, "CVPixelBufferCreate")
+	purego.RegisterLibFunc(&captureAPI.createTransfer, purego.RTLD_DEFAULT, "VTPixelTransferSessionCreate")
+	purego.RegisterLibFunc(&captureAPI.transfer, purego.RTLD_DEFAULT, "VTPixelTransferSessionTransferImage")
 	delegate, err := objc.RegisterClass("MypelessScreenOutput", objc.GetClass("NSObject"), []*objc.Protocol{objc.GetProtocol("SCStreamOutput"), objc.GetProtocol("SCStreamDelegate")}, nil, []objc.MethodDef{
 		{Cmd: objc.RegisterName("stream:didOutputSampleBuffer:ofType:"), Fn: screenFrame},
 		{Cmd: objc.RegisterName("stream:didStopWithError:"), Fn: func(self objc.ID, _ objc.SEL, stream, failure objc.ID) {
@@ -84,6 +92,8 @@ type capture struct {
 	policy           adaptive
 	status           domain.ScreenStreamStatus
 	encoder          *encoder
+	pixel            uintptr
+	pending          atomic.Bool
 	onSample         func(domain.ScreenSample)
 	onStatus         func(domain.ScreenStreamStatus)
 	cancel           func() bool
@@ -163,6 +173,10 @@ func (run *capture) command(ctx context.Context, selector string, args ...any) e
 }
 
 func (service *streamer) Start(ctx context.Context, codec domain.ScreenCodec, onSample func(domain.ScreenSample), onStatus func(domain.ScreenStreamStatus)) error {
+	return service.StartWithLevel(ctx, codec, 40, onSample, onStatus)
+}
+
+func (service *streamer) StartWithLevel(ctx context.Context, codec domain.ScreenCodec, level int, onSample func(domain.ScreenSample), onStatus func(domain.ScreenStreamStatus)) error {
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	if service.current != nil {
@@ -186,11 +200,19 @@ func (service *streamer) Start(ctx context.Context, codec domain.ScreenCodec, on
 	}
 	defer release(display)
 	run := &capture{owner: service, width: send[int](display, "width"), height: send[int](display, "height"), policy: newAdaptive(), onSample: onSample, onStatus: onStatus}
+	if codec == domain.ScreenCodecH264 {
+		run.policy.limitH264(level)
+	}
+	run.onSample = func(sample domain.ScreenSample) {
+		onSample(sample)
+		run.policy.sent.record(time.Now())
+	}
 	run.status = run.policy.status(codec, run.width, run.height)
-	run.encoder, err = newEncoder(run.status, onSample, run.fail)
+	run.encoder, err = newEncoder(run.status, run.onSample, run.fail)
 	if err != nil {
 		return err
 	}
+	run.encoder.idle = run.encoderIdle
 	defer func() {
 		if service.current != run {
 			_ = run.close()
@@ -241,7 +263,61 @@ func screenFrame(self objc.ID, _ objc.SEL, stream objc.ID, buffer uintptr, kind 
 	if pixel == 0 || captureAPI.width(pixel) != run.status.Width || captureAPI.height(pixel) != run.status.Height {
 		return
 	}
-	run.encoder.submit(pixel, time.Now(), run.status.FPS)
+	run.cache(pixel)
+	run.submit()
+}
+
+func (run *capture) cache(pixel uintptr) {
+	if pixel != 0 {
+		vt.retain(pixel)
+	}
+	if run.pixel != 0 {
+		vt.release(run.pixel)
+	}
+	run.pixel = pixel
+}
+
+func (run *capture) resizeCache(next domain.ScreenStreamStatus) {
+	if run.pixel == 0 {
+		return
+	}
+	var transfer, scaled uintptr
+	if captureAPI.createTransfer(0, &transfer) == 0 {
+		defer vt.release(transfer)
+		if captureAPI.createPixel(0, next.Width, next.Height, 0x34323076, 0, &scaled) == 0 {
+			defer vt.release(scaled)
+			if captureAPI.transfer(transfer, run.pixel, scaled) == 0 {
+				run.cache(scaled)
+				return
+			}
+		}
+	}
+	run.cache(0)
+}
+
+func (run *capture) submit() {
+	if run.pixel == 0 || run.encoder.busy.Load() {
+		return
+	}
+	if run.pending.Swap(false) {
+		run.encoder.force.Store(true)
+	}
+	run.encoder.submit(run.pixel, time.Now(), run.status.FPS)
+}
+
+func (run *capture) encoderIdle() {
+	if run.pending.Load() {
+		go run.flushKeyframe()
+	}
+}
+
+func (run *capture) flushKeyframe() {
+	run.frames.Lock()
+	defer run.frames.Unlock()
+	if !run.closed && run.pending.Load() {
+		defer autoreleasePool()()
+		run.submit()
+	}
 }
 
 func (run *capture) close() error {
@@ -252,10 +328,14 @@ func (run *capture) close() error {
 	outputs.Delete(run.delegate)
 	run.frames.Lock()
 	run.closed = true
+	run.cache(0)
 	run.frames.Unlock()
 	var err error
 	if run.started {
 		err = run.command(context.Background(), "stopCaptureWithCompletionHandler:")
+		if err != nil {
+			log.Printf("screen: stopCapture: %v", err)
+		}
 		send[bool](run.stream, "removeStreamOutput:type:error:", run.delegate, 0, uintptr(0))
 	}
 	release(run.stream)
@@ -295,9 +375,11 @@ func (service *streamer) RequestKeyframe() {
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	if run := service.current; run != nil {
-		run.encoder.force.Store(true)
 		if run.policy.loss(time.Now()) {
 			run.adjust()
+		} else {
+			run.pending.Store(true)
+			run.flushKeyframe()
 		}
 	}
 }
@@ -329,10 +411,14 @@ func (run *capture) adjust() {
 		}
 		run.encoder.close()
 		run.encoder = replacement
+		run.encoder.idle = run.encoderIdle
+		run.resizeCache(next)
 	} else if err := run.encoder.configure(next); err != nil {
 		run.fail(err)
 		return
 	}
 	run.status = next
+	run.pending.Store(true)
+	run.submit()
 	run.onStatus(next)
 }

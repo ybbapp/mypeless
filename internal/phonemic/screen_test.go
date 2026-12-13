@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
@@ -13,17 +14,24 @@ import (
 )
 
 type fakeScreen struct {
-	permission    atomic.Bool
-	starts, stops atomic.Int32
-	status        domain.ScreenStreamStatus
-	notify        func(domain.ScreenStreamStatus)
-	keys          chan bool
+	noHEVC, failOnce bool
+	permission       atomic.Bool
+	starts, stops    atomic.Int32
+	status           domain.ScreenStreamStatus
+	notify           func(domain.ScreenStreamStatus)
+	keys             chan bool
+}
+
+func (fake *fakeScreen) SupportsCodec(codec domain.ScreenCodec) bool {
+	return codec != domain.ScreenCodecHEVC || !fake.noHEVC
 }
 
 func (fake *fakeScreen) HasPermission() bool { return fake.permission.Load() }
 func (*fakeScreen) RequestPermission() bool  { panic("unexpected permission prompt") }
 func (fake *fakeScreen) Start(ctx context.Context, codec domain.ScreenCodec, sample func(domain.ScreenSample), notify func(domain.ScreenStreamStatus)) error {
-	fake.starts.Add(1)
+	if fake.starts.Add(1) == 1 && fake.failOnce {
+		return domain.ErrBusy
+	}
 	fake.status = domain.ScreenStreamStatus{Active: true, Codec: codec, Width: 1280, Height: 800, FPS: 24, Tier: 2}
 	fake.notify = notify
 	notify(fake.status)
@@ -31,13 +39,17 @@ func (fake *fakeScreen) Start(ctx context.Context, codec domain.ScreenCodec, sam
 	if codec == domain.ScreenCodecHEVC {
 		data[4] = 38
 	}
-	sample(domain.ScreenSample{Data: data, Duration: 40000000, Keyframe: true})
+	for _, duration := range []time.Duration{40 * time.Millisecond, 10 * time.Second, 40 * time.Millisecond} {
+		sample(domain.ScreenSample{Data: data, Duration: duration, Keyframe: true})
+	}
 	return nil
 }
 func (fake *fakeScreen) Stop() error {
 	fake.stops.Add(1)
 	fake.status = domain.ScreenStreamStatus{}
-	fake.notify(fake.status)
+	if fake.notify != nil {
+		fake.notify(fake.status)
+	}
 	return nil
 }
 func (fake *fakeScreen) Status() domain.ScreenStreamStatus { return fake.status }
@@ -50,12 +62,28 @@ func (fake *fakeScreen) UpdateStats(stats domain.ScreenClientStats) {
 	}
 }
 
+type negotiatedScreen struct {
+	*fakeScreen
+	level atomic.Int32
+}
+
+func (fake *negotiatedScreen) StartWithLevel(ctx context.Context, codec domain.ScreenCodec, level int, sample func(domain.ScreenSample), notify func(domain.ScreenStreamStatus)) error {
+	fake.level.Store(int32(level))
+	return fake.Start(ctx, codec, sample, notify)
+}
+
 func TestScreenLoopback(t *testing.T) {
-	for _, codec := range []string{"hevc", "h264", "legacy"} {
-		t.Run(codec, func(t *testing.T) {
+	for _, scenario := range []string{"hevc", "h264", "legacy", "fallback"} {
+		t.Run(scenario, func(t *testing.T) {
+			codec := scenario
+			if scenario == "fallback" {
+				codec = "h264"
+			}
 			loop := newLoopback(t)
-			fake := &fakeScreen{keys: make(chan bool, 10)}
-			loop.svc.SetScreenStreamer(fake)
+			fake := &fakeScreen{keys: make(chan bool, 10), noHEVC: scenario == "fallback", failOnce: scenario == "fallback"}
+			negotiated := &negotiatedScreen{fakeScreen: fake}
+			loop.svc.SetScreenStreamer(negotiated)
+			var wantLevel int32
 			phone := newSender(t)
 			tracks := make(chan *webrtc.TrackRemote, 1)
 			phone.pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) { tracks <- track })
@@ -69,7 +97,13 @@ func TestScreenLoopback(t *testing.T) {
 					t.Fatal(offered)
 				}
 				preferences := []webrtc.RTPCodecParameters{offered[1]}
-				if codec == "hevc" {
+				if scenario == "h264" {
+					preferences[0].SDPFmtpLine = strings.Replace(preferences[0].SDPFmtpLine, "42e01f", "42e028", 1)
+					wantLevel = 40
+				} else if scenario == "fallback" {
+					wantLevel = 31
+				}
+				if codec == "hevc" || scenario == "fallback" {
 					preferences = append(preferences, offered[0])
 				}
 				if err := transceiver.SetCodecPreferences(preferences); err != nil {
@@ -130,8 +164,33 @@ func TestScreenLoopback(t *testing.T) {
 					t.Fatal(msg)
 				}
 			}
+			var failedStops int32
+			if fake.failOnce {
+				send("start")
+				if msg := next(); msg.Code != "screen_unavailable" {
+					t.Fatal(msg)
+				}
+				failedStops++
+			}
 			start()
+			if got := negotiated.level.Load(); got != wantLevel {
+				t.Fatalf("negotiated level %d, want %d", got, wantLevel)
+			}
 			track := receive(t, loop.ctx, tracks)
+			if err := track.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			var previous uint32
+			for _, ticks := range []uint32{0, 3600, 18000} {
+				packet, _, err := track.ReadRTP()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ticks != 0 && packet.Timestamp-previous != ticks {
+					t.Fatalf("RTP gap %d, want %d", packet.Timestamp-previous, ticks)
+				}
+				previous = packet.Timestamp
+			}
 			if track.ID() != "screen" || track.StreamID() != "mypeless-screen" || (track.Codec().MimeType == webrtc.MimeTypeH265) != (codec == "hevc") {
 				t.Fatal(track.Codec())
 			}
@@ -152,14 +211,14 @@ func TestScreenLoopback(t *testing.T) {
 					start()
 				}
 				stop()
-				if msg := next(); msg.Active || loop.svc.Snapshot().ScreenSharing || fake.stops.Load() != int32(index+1) {
+				if msg := next(); msg.Active || loop.svc.Snapshot().ScreenSharing || fake.stops.Load() != failedStops+int32(index+1) {
 					t.Fatal(msg)
 				}
 			}
 			loop.svc.SetRemoteState(true, false)
 			start()
 			loop.svc.Close()
-			if fake.stops.Load() != 4 || loop.svc.Snapshot().ScreenSharing {
+			if fake.stops.Load() != failedStops+4 || loop.svc.Snapshot().ScreenSharing {
 				t.Fatal("capture survived close")
 			}
 		})
@@ -206,7 +265,13 @@ func TestDisableDuringScreenStartup(t *testing.T) {
 }
 
 func TestScreenValidation(t *testing.T) {
-	for _, data := range []string{`{"type":"screen","action":"open"}`, `{"type":"screen","action":"start","x":0}`, `{"type":"screen-stats","fps":-1,"dropped":0,"width":1,"height":1,"rttMs":0}`, `{"type":"screen-stats","fps":1,"dropped":0,"width":1,"height":1,"rttMs":999999}`} {
+	if h264Level("packetization-mode=1; profile-level-id=42e01f") != 31 || h264Level("PROFILE-LEVEL-ID=42E028") != 40 || h264Level("") != 31 {
+		t.Fatal("profile level")
+	}
+	if msg, ok := parseControl([]byte(`{"type":"screen-stats","fps":-1,"dropped":0,"width":1,"height":1,"rttMs":0}`)); !ok || msg.Stats.FPS != -1 {
+		t.Fatal("unknown FPS")
+	}
+	for _, data := range []string{`{"type":"screen","action":"open"}`, `{"type":"screen","action":"start","x":0}`, `{"type":"screen-stats","fps":-2,"dropped":0,"width":1,"height":1,"rttMs":0}`, `{"type":"screen-stats","fps":1,"dropped":0,"width":1,"height":1,"rttMs":999999}`} {
 		if _, ok := parseControl([]byte(data)); ok {
 			t.Fatal(data)
 		}
