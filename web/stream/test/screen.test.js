@@ -2,12 +2,19 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
+  PEER_VIDEO_FALLBACK_MS,
+  SCREEN_CONNECT_TIMEOUT_MS,
+  SCREEN_CONNECT_TIMEOUT_TEXT,
   SCREEN_PERMISSION_HELP_TEXT,
+  SCREEN_PIP_TRANSITION_MS,
+  SCREEN_REMOTE_DISABLED_TEXT,
   SCREEN_UNAVAILABLE_TEXT,
   applyVideoCodecPreferences,
   buildScreenMessage,
   buildScreenStatsMessage,
   createScreenController,
+  createScreenStatsSampler,
+  createVideoOfferFallbackGuard,
   deriveScreenViewModel,
   detectPipCapabilities,
   exitPipSafe,
@@ -64,6 +71,10 @@ test('screen protocol builders and parsers validate payloads and sanitize untrus
   assert.deepEqual(buildScreenMessage('keyframe'), { type: 'screen', action: 'keyframe' });
   assert.equal(buildScreenMessage('restart'), null);
 
+  assert.deepEqual(
+    buildScreenStatsMessage({ fps: -1, dropped: 0, rttMs: 10, width: 1280, height: 800 }),
+    { type: 'screen-stats', fps: -1, dropped: 0, rttMs: 10, width: 1280, height: 800 },
+  );
   assert.deepEqual(
     buildScreenStatsMessage({ fps: 23.7, dropped: -2, rttMs: 12.4, width: 1280.9, height: 800 }),
     { type: 'screen-stats', fps: 24, dropped: 0, rttMs: 12, width: 1280, height: 800 },
@@ -131,7 +142,7 @@ test('extractScreenStatsFromReport computes video FPS, dropped frames, dimension
   const first = extractScreenStatsFromReport(report1, null);
   assert.deepEqual(first.stats, {
     type: 'screen-stats',
-    fps: 0,
+    fps: -1,
     dropped: 1,
     rttMs: 12,
     width: 1280,
@@ -156,7 +167,7 @@ test('extractScreenStatsFromReport computes video FPS, dropped frames, dimension
   assert.deepEqual(second.stats, {
     type: 'screen-stats',
     fps: 24,
-    dropped: 1,
+    dropped: 0,
     rttMs: 8,
     width: 1280,
     height: 800,
@@ -410,15 +421,372 @@ test('screen.js and app wiring maintain strict CSP safety and WebRTC video trans
     assert.doesNotMatch(src, /\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/, `${name} must never inject HTML strings`);
   }
 
+  assert.match(appSrc, /async function startPeer\(current,\s*\{\s*includeVideo = true\s*\}\s*=\s*\{\}\)/);
+  assert.match(appSrc, /current\.includeVideo\s*=\s*false/);
+  assert.match(appSrc, /startPeer\(current,\s*\{\s*includeVideo:\s*false\s*\}\)/);
   assert.match(appSrc, /pc\.addTransceiver\('video',\s*\{\s*direction:\s*'recvonly'\s*\}\)/);
   assert.match(appSrc, /applyVideoCodecPreferences\(videoTx\)/);
   assert.match(appSrc, /pc\.ontrack\s*=/);
   assert.match(appSrc, /enterpictureinpicture/);
   assert.match(appSrc, /leavepictureinpicture/);
   assert.match(appSrc, /webkitpresentationmodechanged/);
+  assert.match(appSrc, /beginPipTransition\(\)/);
+  assert.match(appSrc, /setRemoteEnabled\(nextRemoteState\.enabled\)/);
+  assert.match(appSrc, /showTrackpadHud\(/);
   assert.match(html, /<video id="screen-video"[^>]*autoplay[^>]*playsinline[^>]*muted/);
   assert.match(html, /id="topbar-screen"/);
   assert.match(html, /id="screen-pip-btn"/);
   assert.match(html, /id="screen-fullscreen-btn"/);
   assert.match(html, /id="screen-close-btn"/);
+});
+
+test('createScreenStatsSampler computes incremental dropped frames across cumulative 1,1,1 reports, uses -1 for unknown FPS, and resets cleanly', () => {
+  const sampler = createScreenStatsSampler();
+  const makeReport = ({ framesDropped, framesDecoded, framesPerSecond, timestamp }) => new Map([
+    ['video-in', {
+      type: 'inbound-rtp',
+      kind: 'video',
+      framesDropped,
+      framesDecoded,
+      framesPerSecond,
+      frameWidth: 1280,
+      frameHeight: 800,
+      timestamp,
+    }],
+  ]);
+
+  const s1 = sampler.collect(makeReport({ framesDropped: 1, timestamp: 1000 }));
+  assert.equal(s1.dropped, 1);
+  assert.equal(s1.fps, -1);
+
+  const s2 = sampler.collect(makeReport({ framesDropped: 1, timestamp: 3000 }));
+  assert.equal(s2.dropped, 0);
+  assert.equal(s2.fps, -1);
+
+  const s3 = sampler.collect(makeReport({ framesDropped: 1, framesPerSecond: 24, timestamp: 5000 }));
+  assert.equal(s3.dropped, 0);
+  assert.equal(s3.fps, 24);
+
+  const s4 = sampler.collect(makeReport({ framesDropped: 4, framesPerSecond: 24, timestamp: 7000 }));
+  assert.equal(s4.dropped, 3);
+
+  sampler.reset();
+  assert.equal(sampler.getSample(), null);
+  const afterReset = sampler.collect(makeReport({ framesDropped: 0, timestamp: 9000 }));
+  assert.equal(afterReset.dropped, 0);
+  assert.equal(afterReset.fps, -1);
+});
+
+test('createVideoOfferFallbackGuard falls back to data-only after 2.5s without answer or on early failed/closed', () => {
+  const timers = new Map();
+  let nextTimerId = 1;
+  const setTimer = (fn, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, ms });
+    return id;
+  };
+  const clearTimer = id => {
+    timers.delete(id);
+  };
+
+  // 1. Timeout after 2.5s without answer triggers single fallback
+  let fallbacks = 0;
+  const timeoutGuard = createVideoOfferFallbackGuard({
+    includeVideo: true,
+    onFallback: () => {
+      fallbacks += 1;
+    },
+    setTimer,
+    clearTimer,
+  });
+  assert.equal(timeoutGuard.armOfferTimeout(), true);
+  assert.equal(timers.size, 1);
+  const [{ fn: fireTimeout, ms }] = Array.from(timers.values());
+  assert.equal(ms, PEER_VIDEO_FALLBACK_MS);
+  assert.equal(PEER_VIDEO_FALLBACK_MS, 2500);
+  timers.clear();
+  fireTimeout();
+  assert.equal(fallbacks, 1);
+  assert.equal(timeoutGuard.handleConnectionState('failed'), false);
+  assert.equal(fallbacks, 1);
+
+  // 2. Receiving answer cancels offer timeout; failed before pcm.onopen still falls back
+  let answerGuardFallbacks = 0;
+  const answerGuard = createVideoOfferFallbackGuard({
+    includeVideo: true,
+    onFallback: () => {
+      answerGuardFallbacks += 1;
+    },
+    setTimer,
+    clearTimer,
+  });
+  answerGuard.armOfferTimeout();
+  assert.equal(timers.size, 1);
+  answerGuard.markAnswerReceived();
+  assert.equal(timers.size, 0);
+  assert.equal(answerGuard.handleConnectionState('closed'), true);
+  assert.equal(answerGuardFallbacks, 1);
+
+  // 3. Once pcm opens, failed/closed does NOT trigger video fallback
+  let openedGuardFallbacks = 0;
+  const openedGuard = createVideoOfferFallbackGuard({
+    includeVideo: true,
+    onFallback: () => {
+      openedGuardFallbacks += 1;
+    },
+    setTimer,
+    clearTimer,
+  });
+  openedGuard.armOfferTimeout();
+  openedGuard.markPcmOpened();
+  assert.equal(timers.size, 0);
+  assert.equal(openedGuard.handleConnectionState('failed'), false);
+  assert.equal(openedGuardFallbacks, 0);
+
+  // 4. Data-only guard (includeVideo: false) never arms or triggers fallback
+  const dataOnlyGuard = createVideoOfferFallbackGuard({
+    includeVideo: false,
+    onFallback: () => {
+      throw new Error('should not fall back when includeVideo is false');
+    },
+    setTimer,
+    clearTimer,
+  });
+  assert.equal(dataOnlyGuard.armOfferTimeout(), false);
+  assert.equal(dataOnlyGuard.handleConnectionState('failed'), false);
+});
+
+test('screen controller preserves error across idle screen-state, arms connect timeout on every watch, and clears live state when remote is disabled', () => {
+  const timers = new Map();
+  let nextTimerId = 1;
+  let lastVm = null;
+  const sent = [];
+  let pipExits = 0;
+
+  const ctrl = createScreenController({
+    onSend: msg => sent.push(msg),
+    onStateChange: vm => {
+      lastVm = vm;
+    },
+    onExitPip: () => {
+      pipExits += 1;
+    },
+    connectTimeoutMs: SCREEN_CONNECT_TIMEOUT_MS,
+    setTimer: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimer: id => {
+      timers.delete(id);
+    },
+  });
+
+  ctrl.setConnected(true);
+  // Pre-existing idle screen-state from Mac before clicking watch
+  ctrl.handleScreenState({
+    type: 'screen-state',
+    active: false,
+    available: true,
+    permission: true,
+    codec: '',
+    width: 0,
+    height: 0,
+    fps: 0,
+    tier: 0,
+  });
+
+  // 1. Clicking watch still arms independent connect timeout even when idle screen-state was received
+  assert.equal(ctrl.toggleWatch().started, true);
+  assert.equal(timers.size, 1);
+
+  // In-flight idle screen-state(active: false) must NOT clear connect timer
+  ctrl.handleScreenState({
+    type: 'screen-state',
+    active: false,
+    available: true,
+    permission: true,
+    codec: '',
+    width: 0,
+    height: 0,
+    fps: 0,
+    tier: 0,
+  });
+  assert.equal(timers.size, 1);
+
+  // Fire timeout -> shows retryable connect_timeout notice
+  const [{ fn: fireConnectTimeout }] = Array.from(timers.values());
+  timers.clear();
+  fireConnectTimeout();
+  assert.equal(lastVm.pillState, 'error');
+  assert.equal(lastVm.showNotice, true);
+  assert.equal(lastVm.noticeText, SCREEN_CONNECT_TIMEOUT_TEXT);
+  assert.equal(lastVm.showRetry, true);
+
+  // 2. Retry clears error and arms fresh connect timeout; subsequent screen_unavailable is NOT wiped by trailing screen-state(active: false)
+  assert.equal(ctrl.retry(), true);
+  assert.equal(timers.size, 1);
+  assert.equal(lastVm.showNotice, false);
+
+  for (const [code, expectedNotice] of [
+    ['screen_unavailable', SCREEN_UNAVAILABLE_TEXT],
+    ['screen_permission_required', SCREEN_PERMISSION_HELP_TEXT],
+    ['disabled', SCREEN_REMOTE_DISABLED_TEXT],
+  ]) {
+    ctrl.handleRemoteError({ type: 'remote-error', code });
+    assert.equal(timers.size, 0);
+    assert.equal(lastVm.showNotice, true);
+    assert.equal(lastVm.noticeText, expectedNotice);
+    assert.equal(lastVm.showRetry, true);
+
+    ctrl.handleScreenState({
+      type: 'screen-state',
+      active: false,
+      available: true,
+      permission: true,
+      codec: '',
+      width: 0,
+      height: 0,
+      fps: 0,
+      tier: 0,
+    });
+    assert.equal(lastVm.pillState, 'error');
+    assert.equal(lastVm.showNotice, true);
+    assert.equal(lastVm.noticeText, expectedNotice);
+    assert.equal(lastVm.showRetry, true);
+    assert.equal(ctrl.retry(), true);
+  }
+
+  // 3. Active stream becomes live; disabling remote immediately collapses desktop & unblocks OLED blackout
+  ctrl.handleVideoFrameReady();
+  ctrl.handleScreenState({
+    type: 'screen-state',
+    active: true,
+    available: true,
+    permission: true,
+    codec: 'hevc',
+    width: 1280,
+    height: 800,
+    fps: 24,
+    tier: 1,
+  });
+  assert.equal(timers.size, 0);
+  assert.equal(lastVm.pillState, 'live');
+  assert.equal(lastVm.pauseAutoBlackout, true);
+  ctrl.handlePipChange(true);
+
+  ctrl.setRemoteEnabled(false);
+  assert.equal(pipExits, 1);
+  assert.equal(ctrl.isWatching(), false);
+  assert.equal(lastVm.topbarActive, false);
+  assert.equal(lastVm.cardVisible, false);
+  assert.equal(lastVm.pauseAutoBlackout, false);
+  assert.equal(ctrl.getState().hasVideoFrame, false);
+  assert.equal(ctrl.getState().active, false);
+
+  // Delayed video frame after remote disabled must not resurrect live state
+  ctrl.handleVideoFrameReady();
+  assert.equal(ctrl.getState().hasVideoFrame, false);
+
+  const blackoutAfterDisable = deriveBlackoutState({
+    phase: 'connected',
+    muted: false,
+    hasPairId: true,
+    visible: true,
+    autoEnabled: true,
+    active: false,
+    captionActive: false,
+    screenActive: ctrl.isPausingAutoBlackout(),
+  });
+  assert.equal(blackoutAfterDisable.shouldAutoArm, true);
+
+  // Clicking watch while remote is disabled returns clear notice without starting
+  const blocked = ctrl.toggleWatch();
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.notice, SCREEN_REMOTE_DISABLED_TEXT);
+  assert.equal(sent.at(-1)?.action, 'start');
+});
+
+test('requestPipSafe falls back from rejected standard requestPictureInPicture to webkitSetPresentationMode and PiP transition guards background stop', async () => {
+  // 1. Standard requestPictureInPicture rejects -> falls back to webkitSetPresentationMode
+  const doc = { pictureInPictureEnabled: true, pictureInPictureElement: null };
+  const dualVideo = {
+    readyState: 2,
+    webkitPresentationMode: 'inline',
+    requestPictureInPicture() {
+      return Promise.reject(new Error('NotAllowedError'));
+    },
+    webkitSetPresentationMode(mode) {
+      dualVideo.webkitPresentationMode = mode;
+    },
+  };
+  const fallbackRes = await requestPipSafe(dualVideo, doc);
+  assert.deepEqual(fallbackRes, { attempted: true, entered: true, mode: 'webkit' });
+
+  // 2. Both standard and webkit fail -> returns entered: false cleanly without throwing
+  const failingVideo = {
+    readyState: 2,
+    webkitPresentationMode: 'inline',
+    requestPictureInPicture() {
+      return Promise.reject(new Error('NotAllowedError'));
+    },
+    webkitSetPresentationMode() {
+      throw new Error('InvalidStateError');
+    },
+  };
+  const failedRes = await requestPipSafe(failingVideo, doc);
+  assert.deepEqual(failedRes, { attempted: true, entered: false, mode: 'webkit' });
+
+  // 3. Background visibilitychange within ~600ms PiP transition does not send screen: stop
+  let nowMs = 1000;
+  const timers = new Map();
+  let nextTimerId = 1;
+  const sent = [];
+  const ctrl = createScreenController({
+    onSend: msg => sent.push(msg),
+    connectTimeoutMs: 0,
+    pipTransitionMs: SCREEN_PIP_TRANSITION_MS,
+    now: () => nowMs,
+    setTimer: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimer: id => {
+      timers.delete(id);
+    },
+  });
+  ctrl.setConnected(true);
+  ctrl.toggleWatch();
+  sent.length = 0;
+
+  assert.equal(ctrl.beginPipTransition(), true);
+  nowMs += 150;
+  ctrl.handleVisibilityChange(false, { inPip: false });
+  assert.equal(sent.length, 0);
+  assert.equal(ctrl.isWatching(), true);
+  assert.equal(timers.size, 1);
+
+  // PiP completes within the transition window -> cancels stop timer and stays watching in PiP
+  nowMs += 100;
+  ctrl.handlePipChange(true);
+  assert.equal(timers.size, 0);
+  assert.equal(sent.length, 0);
+  assert.equal(ctrl.isInPip(), true);
+
+  // If PiP actually failed and page stays hidden after the 600ms window, stopWatch cleans up
+  ctrl.handlePipChange(false, { pageVisible: true });
+  sent.length = 0;
+  ctrl.beginPipTransition();
+  nowMs += 200;
+  ctrl.handleVisibilityChange(false, { inPip: false });
+  assert.equal(sent.length, 0);
+  assert.equal(timers.size, 1);
+  const [{ fn: fireTransitionCheck, ms }] = Array.from(timers.values());
+  assert.equal(ms, SCREEN_PIP_TRANSITION_MS - 200);
+  timers.clear();
+  nowMs += ms;
+  fireTransitionCheck();
+  assert.deepEqual(sent.pop(), { type: 'screen', action: 'stop' });
+  assert.equal(ctrl.isWatching(), false);
 });

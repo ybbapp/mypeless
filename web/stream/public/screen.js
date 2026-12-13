@@ -1,10 +1,16 @@
 export const SCREEN_ACTIONS = Object.freeze(['start', 'stop', 'keyframe']);
 export const SCREEN_STATS_INTERVAL_MS = 2000;
-export const SCREEN_CONNECT_TIMEOUT_MS = 4500;
+export const SCREEN_CONNECT_TIMEOUT_MS = 5000;
+export const SCREEN_PIP_TRANSITION_MS = 600;
+export const PEER_VIDEO_FALLBACK_MS = 2500;
 export const SCREEN_PERMISSION_HELP_TEXT =
   '请在 Mac「系统设置 → 隐私与安全性 → 录屏与系统录音」中允许 Mypeless，然后点重试';
 export const SCREEN_UNAVAILABLE_TEXT =
   '当前 Mac 暂不支持桌面画面，请确认 Mac 端已开启并更新至支持版本';
+export const SCREEN_CONNECT_TIMEOUT_TEXT =
+  '桌面画面连接超时，请检查局域网连接后重试';
+export const SCREEN_REMOTE_DISABLED_TEXT =
+  'Mac 端已关闭手机远控，开启后可点击重试';
 
 const SCREEN_ACTION_SET = new Set(SCREEN_ACTIONS);
 
@@ -19,6 +25,14 @@ function nonNegRound(value) {
   if (typeof value === 'boolean') return 0;
   const num = Number(value);
   if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.round(num);
+}
+
+function normalizeStatsFps(value) {
+  if (typeof value === 'boolean') return 0;
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0;
+  if (num < 0) return -1;
   return Math.round(num);
 }
 
@@ -78,6 +92,73 @@ export function applyVideoCodecPreferences(
   }
 }
 
+export function createVideoOfferFallbackGuard({
+  includeVideo = true,
+  timeoutMs = PEER_VIDEO_FALLBACK_MS,
+  onFallback = () => {},
+  setTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = id => clearTimeout(id),
+} = {}) {
+  let timer = null;
+  let answerReceived = false;
+  let pcmOpened = false;
+  let triggered = false;
+  let disposed = false;
+
+  function clear() {
+    if (timer !== null) {
+      clearTimer(timer);
+      timer = null;
+    }
+  }
+
+  function trigger() {
+    if (disposed || triggered || !includeVideo || pcmOpened) return false;
+    triggered = true;
+    clear();
+    onFallback();
+    return true;
+  }
+
+  return {
+    armOfferTimeout() {
+      if (disposed || triggered || !includeVideo || answerReceived || pcmOpened || timeoutMs <= 0) {
+        return false;
+      }
+      clear();
+      timer = setTimer(() => {
+        timer = null;
+        if (!answerReceived && !pcmOpened) {
+          trigger();
+        }
+      }, timeoutMs);
+      return true;
+    },
+
+    markAnswerReceived() {
+      answerReceived = true;
+      clear();
+    },
+
+    markPcmOpened() {
+      pcmOpened = true;
+      clear();
+    },
+
+    handleConnectionState(connectionState) {
+      if (connectionState === 'failed' || connectionState === 'closed') {
+        return trigger();
+      }
+      return false;
+    },
+
+    dispose() {
+      disposed = true;
+      clear();
+    },
+  };
+}
+
 export function buildScreenMessage(action) {
   if (!SCREEN_ACTION_SET.has(action)) return null;
   return { type: 'screen', action };
@@ -92,7 +173,7 @@ export function buildScreenStatsMessage({
 } = {}) {
   return {
     type: 'screen-stats',
-    fps: nonNegRound(fps),
+    fps: normalizeStatsFps(fps),
     dropped: nonNegInt(dropped),
     rttMs: nonNegRound(rttMs),
     width: nonNegInt(width),
@@ -189,13 +270,15 @@ export function extractScreenStatsFromReport(
     }
   }
 
-  let fps = 0;
+  let fps = -1;
   if (Number.isFinite(videoStat.framesPerSecond) && videoStat.framesPerSecond >= 0) {
     fps = Math.round(videoStat.framesPerSecond);
   } else if (
     prevSample
     && Number.isFinite(videoStat.framesDecoded)
+    && Number.isFinite(prevSample.framesDecoded)
     && Number.isFinite(videoStat.timestamp)
+    && Number.isFinite(prevSample.timestamp)
     && videoStat.timestamp > prevSample.timestamp
     && videoStat.framesDecoded >= prevSample.framesDecoded
   ) {
@@ -203,7 +286,11 @@ export function extractScreenStatsFromReport(
     fps = Math.round(((videoStat.framesDecoded - prevSample.framesDecoded) * 1000) / dtMs);
   }
 
-  const dropped = nonNegInt(videoStat.framesDropped);
+  const currDropped = nonNegInt(videoStat.framesDropped);
+  const prevDropped = prevSample && Number.isFinite(prevSample.framesDropped)
+    ? nonNegInt(prevSample.framesDropped)
+    : 0;
+  const dropped = Math.max(0, currDropped - prevDropped);
   const width = nonNegInt(videoStat.frameWidth) || nonNegInt(fallbackDimensions?.width);
   const height = nonNegInt(videoStat.frameHeight) || nonNegInt(fallbackDimensions?.height);
   const rttMs = (
@@ -215,8 +302,26 @@ export function extractScreenStatsFromReport(
   return {
     stats: buildScreenStatsMessage({ fps, dropped, rttMs, width, height }),
     sample: {
-      framesDecoded: nonNegInt(videoStat.framesDecoded),
-      timestamp: Number.isFinite(videoStat.timestamp) ? videoStat.timestamp : 0,
+      framesDecoded: Number.isFinite(videoStat.framesDecoded) ? nonNegInt(videoStat.framesDecoded) : null,
+      framesDropped: currDropped,
+      timestamp: Number.isFinite(videoStat.timestamp) ? videoStat.timestamp : null,
+    },
+  };
+}
+
+export function createScreenStatsSampler() {
+  let prevSample = null;
+  return {
+    collect(report, fallbackDimensions = {}) {
+      const { stats, sample } = extractScreenStatsFromReport(report, prevSample, fallbackDimensions);
+      prevSample = sample;
+      return stats;
+    },
+    reset() {
+      prevSample = null;
+    },
+    getSample() {
+      return prevSample ? { ...prevSample } : null;
     },
   };
 }
@@ -261,6 +366,22 @@ export function isVideoInPip(video, doc = globalThis.document) {
   return video?.webkitPresentationMode === 'picture-in-picture';
 }
 
+function tryWebkitPip(video) {
+  if (typeof video?.webkitSetPresentationMode !== 'function') {
+    return { attempted: false, entered: false, mode: 'none' };
+  }
+  try {
+    video.webkitSetPresentationMode('picture-in-picture');
+    return {
+      attempted: true,
+      entered: video.webkitPresentationMode === 'picture-in-picture',
+      mode: 'webkit',
+    };
+  } catch {
+    return { attempted: true, entered: false, mode: 'webkit' };
+  }
+}
+
 export function requestPipSafe(video, doc = globalThis.document) {
   if (!video) {
     return Promise.resolve({ attempted: false, entered: false, mode: 'none' });
@@ -273,29 +394,25 @@ export function requestPipSafe(video, doc = globalThis.document) {
     return Promise.resolve({ attempted: false, entered: false, mode: 'none' });
   }
   if (cap.mode === 'standard') {
+    const fallbackOrFail = () => {
+      const fallback = tryWebkitPip(video);
+      if (fallback.attempted) return fallback;
+      return { attempted: true, entered: false, mode: 'standard' };
+    };
     try {
       const res = video.requestPictureInPicture();
       if (res && typeof res.then === 'function') {
         return res.then(
           () => ({ attempted: true, entered: true, mode: 'standard' }),
-          () => ({ attempted: true, entered: false, mode: 'standard' }),
+          fallbackOrFail,
         );
       }
       return Promise.resolve({ attempted: true, entered: true, mode: 'standard' });
     } catch {
-      return Promise.resolve({ attempted: true, entered: false, mode: 'standard' });
+      return Promise.resolve(fallbackOrFail());
     }
   }
-  try {
-    video.webkitSetPresentationMode('picture-in-picture');
-    return Promise.resolve({
-      attempted: true,
-      entered: video.webkitPresentationMode === 'picture-in-picture',
-      mode: 'webkit',
-    });
-  } catch {
-    return Promise.resolve({ attempted: true, entered: false, mode: 'webkit' });
-  }
+  return Promise.resolve(tryWebkitPip(video));
 }
 
 export function exitPipSafe(video, doc = globalThis.document) {
@@ -446,23 +563,36 @@ export function deriveScreenViewModel({
     errorCode === 'screen_permission_required'
     || (hasScreenState && !permission)
   );
-  const showUnavailablePrompt = isWatching && !showPermissionPrompt && (
+  const showDisabledPrompt = isWatching && !showPermissionPrompt && errorCode === 'disabled';
+  const showTimeoutPrompt = isWatching && !showPermissionPrompt && !showDisabledPrompt && errorCode === 'connect_timeout';
+  const showUnavailablePrompt = isWatching && !showPermissionPrompt && !showDisabledPrompt && !showTimeoutPrompt && (
     errorCode === 'screen_unavailable'
     || errorCode === 'unsupported_timeout'
     || (hasScreenState && !available)
   );
-  const hasNotice = showPermissionPrompt || showUnavailablePrompt;
+  const hasNotice = showPermissionPrompt || showDisabledPrompt || showTimeoutPrompt || showUnavailablePrompt;
   const cardVisible = isWatching && !inPip;
   const live = !hasNotice && (Boolean(hasVideoFrame) || Boolean(active));
 
   let pillState = 'connecting';
   let badgeText = formatScreenBadge({ codec, fps, hasVideoFrame, active });
+  let noticeText = '';
   if (showPermissionPrompt) {
     pillState = 'error';
     badgeText = '需要录屏权限';
+    noticeText = SCREEN_PERMISSION_HELP_TEXT;
+  } else if (showDisabledPrompt) {
+    pillState = 'error';
+    badgeText = '远控已关闭';
+    noticeText = SCREEN_REMOTE_DISABLED_TEXT;
+  } else if (showTimeoutPrompt) {
+    pillState = 'error';
+    badgeText = '连接超时';
+    noticeText = SCREEN_CONNECT_TIMEOUT_TEXT;
   } else if (showUnavailablePrompt) {
     pillState = 'error';
     badgeText = '暂不可用';
+    noticeText = SCREEN_UNAVAILABLE_TEXT;
   } else if (live) {
     pillState = 'live';
   }
@@ -471,11 +601,7 @@ export function deriveScreenViewModel({
     topbarActive: isWatching,
     cardVisible,
     showNotice: hasNotice,
-    noticeText: showPermissionPrompt
-      ? SCREEN_PERMISSION_HELP_TEXT
-      : showUnavailablePrompt
-        ? SCREEN_UNAVAILABLE_TEXT
-        : '',
+    noticeText,
     showRetry: hasNotice,
     pillState,
     badgeText,
@@ -492,12 +618,16 @@ export function createScreenController({
   onSend = () => true,
   onStateChange = () => {},
   onExitPip = () => {},
+  isPipActive = () => false,
   connectTimeoutMs = SCREEN_CONNECT_TIMEOUT_MS,
+  pipTransitionMs = SCREEN_PIP_TRANSITION_MS,
+  now = () => Date.now(),
   setTimer = (fn, ms) => setTimeout(fn, ms),
   clearTimer = id => clearTimeout(id),
 } = {}) {
   const state = {
     connected: false,
+    remoteEnabled: true,
     watching: false,
     pipActive: false,
     pipSupported: false,
@@ -516,6 +646,9 @@ export function createScreenController({
     errorCode: null,
   };
   let connectTimer = null;
+  let pipTransitionTimer = null;
+  let pipTransitionUntil = 0;
+  let pageVisibleState = true;
 
   function stopConnectTimer() {
     if (connectTimer !== null) {
@@ -524,13 +657,25 @@ export function createScreenController({
     }
   }
 
+  function stopPipTransitionTimer() {
+    if (pipTransitionTimer !== null) {
+      clearTimer(pipTransitionTimer);
+      pipTransitionTimer = null;
+    }
+  }
+
+  function clearPipTransition() {
+    pipTransitionUntil = 0;
+    stopPipTransitionTimer();
+  }
+
   function armConnectTimer() {
     stopConnectTimer();
-    if (state.hasScreenState || state.hasVideoFrame || connectTimeoutMs <= 0) return;
+    if (connectTimeoutMs <= 0) return;
     connectTimer = setTimer(() => {
       connectTimer = null;
-      if (state.watching && !state.hasScreenState && !state.hasVideoFrame) {
-        state.errorCode = 'unsupported_timeout';
+      if (state.watching && !state.active && !state.hasVideoFrame && !state.errorCode) {
+        state.errorCode = state.hasScreenState ? 'connect_timeout' : 'unsupported_timeout';
         notify();
       }
     }, connectTimeoutMs);
@@ -542,7 +687,8 @@ export function createScreenController({
 
   function stopWatch({ sendStop = true, exitPip = true } = {}) {
     stopConnectTimer();
-    const wasActive = state.watching || state.pipActive;
+    clearPipTransition();
+    const wasActive = state.watching || state.pipActive || state.active || state.hasVideoFrame;
     if (!wasActive && !state.errorCode) return false;
     const wasPip = state.pipActive;
     state.watching = false;
@@ -604,7 +750,9 @@ export function createScreenController({
       state.connected = next;
       if (!next) {
         stopConnectTimer();
+        clearPipTransition();
         const wasPip = state.pipActive;
+        state.remoteEnabled = true;
         state.watching = false;
         state.pipActive = false;
         state.hasVideoFrame = false;
@@ -623,6 +771,36 @@ export function createScreenController({
       notify();
     },
 
+    setRemoteEnabled(enabled) {
+      const next = Boolean(enabled);
+      if (
+        state.remoteEnabled === next
+        && (next || (!state.watching && !state.pipActive && !state.active && !state.hasVideoFrame && !state.errorCode))
+      ) {
+        return;
+      }
+      state.remoteEnabled = next;
+      if (!next) {
+        stopConnectTimer();
+        clearPipTransition();
+        const wasPip = state.pipActive;
+        const changed = state.watching || state.pipActive || state.active || state.hasVideoFrame || Boolean(state.errorCode);
+        state.watching = false;
+        state.pipActive = false;
+        state.active = false;
+        state.hasVideoFrame = false;
+        state.errorCode = null;
+        if (wasPip) {
+          onExitPip();
+        }
+        if (changed) {
+          notify();
+        }
+        return;
+      }
+      notify();
+    },
+
     toggleWatch() {
       if (state.watching) {
         stopWatch({ sendStop: true, exitPip: true });
@@ -631,11 +809,16 @@ export function createScreenController({
       if (!state.connected) {
         return { ok: false, started: false, reason: 'disconnected', notice: '控制通道未就绪，请稍候重试' };
       }
+      if (!state.remoteEnabled) {
+        return { ok: false, started: false, reason: 'disabled', notice: SCREEN_REMOTE_DISABLED_TEXT };
+      }
       if ((state.hasScreenState && !state.available) || state.errorCode === 'screen_unavailable') {
         return { ok: false, started: false, reason: 'unavailable', notice: SCREEN_UNAVAILABLE_TEXT };
       }
       state.watching = true;
       state.pipActive = false;
+      state.active = false;
+      state.hasVideoFrame = false;
       state.permission = true;
       state.errorCode = null;
       onSend(buildScreenMessage('start'));
@@ -647,8 +830,10 @@ export function createScreenController({
     stopWatch,
 
     retry() {
-      if (!state.connected) return false;
+      if (!state.connected || !state.remoteEnabled) return false;
       state.watching = true;
+      state.active = false;
+      state.hasVideoFrame = false;
       state.permission = true;
       state.errorCode = null;
       onSend(buildScreenMessage('start'));
@@ -662,10 +847,17 @@ export function createScreenController({
       return Boolean(onSend(buildScreenMessage('keyframe')));
     },
 
+    beginPipTransition() {
+      if (!state.watching) return false;
+      stopPipTransitionTimer();
+      const duration = Number.isFinite(pipTransitionMs) && pipTransitionMs > 0 ? pipTransitionMs : 0;
+      pipTransitionUntil = duration > 0 ? now() + duration : 0;
+      return duration > 0;
+    },
+
     handleScreenState(raw) {
       const parsed = parseScreenStateMessage(raw);
       if (!parsed) return false;
-      stopConnectTimer();
       state.hasScreenState = true;
       state.available = parsed.available;
       state.permission = parsed.permission;
@@ -676,30 +868,54 @@ export function createScreenController({
       state.fps = parsed.fps;
       state.tier = parsed.tier;
 
-      if (state.watching) {
-        if (!parsed.permission) {
+      if (!parsed.permission) {
+        stopConnectTimer();
+        if (state.watching) {
           state.errorCode = 'screen_permission_required';
-        } else if (!parsed.available) {
+          state.hasVideoFrame = false;
+        }
+      } else if (!parsed.available) {
+        stopConnectTimer();
+        if (state.watching) {
           state.errorCode = 'screen_unavailable';
-        } else if (
+          state.hasVideoFrame = false;
+        }
+      } else if (parsed.active) {
+        stopConnectTimer();
+        if (
           state.errorCode === 'screen_permission_required'
           || state.errorCode === 'screen_unavailable'
+          || state.errorCode === 'disabled'
           || state.errorCode === 'unsupported_timeout'
+          || state.errorCode === 'connect_timeout'
         ) {
           state.errorCode = null;
         }
+      } else if (state.watching && !state.errorCode) {
+        state.hasVideoFrame = false;
       }
       notify();
       return true;
     },
 
     handleRemoteError(raw) {
+      if (raw && typeof raw === 'object' && !Array.isArray(raw) && raw.type === 'remote-error' && raw.code === 'disabled') {
+        if (!state.watching) return null;
+        stopConnectTimer();
+        state.active = false;
+        state.hasVideoFrame = false;
+        state.errorCode = 'disabled';
+        notify();
+        return { code: 'disabled', notice: SCREEN_REMOTE_DISABLED_TEXT };
+      }
       const parsed = parseScreenErrorMessage(raw);
       if (!parsed) return null;
       stopConnectTimer();
       if (parsed.code === 'screen_permission_required') {
         state.permission = false;
         if (state.watching) {
+          state.active = false;
+          state.hasVideoFrame = false;
           state.errorCode = 'screen_permission_required';
           notify();
         }
@@ -708,6 +924,8 @@ export function createScreenController({
       if (parsed.code === 'screen_unavailable') {
         state.available = false;
         if (state.watching) {
+          state.active = false;
+          state.hasVideoFrame = false;
           state.errorCode = 'screen_unavailable';
           notify();
         }
@@ -717,10 +935,11 @@ export function createScreenController({
     },
 
     handleVideoFrameReady() {
+      if (!state.watching || !state.remoteEnabled) return;
       stopConnectTimer();
-      if (!state.hasVideoFrame) {
+      if (!state.hasVideoFrame || state.errorCode === 'unsupported_timeout' || state.errorCode === 'connect_timeout') {
         state.hasVideoFrame = true;
-        if (state.errorCode === 'unsupported_timeout') {
+        if (state.errorCode === 'unsupported_timeout' || state.errorCode === 'connect_timeout') {
           state.errorCode = null;
         }
         notify();
@@ -730,6 +949,7 @@ export function createScreenController({
     handlePipChange(inPip, { pageVisible = true } = {}) {
       const next = Boolean(inPip);
       if (!state.watching) {
+        clearPipTransition();
         if (state.pipActive) {
           state.pipActive = false;
           notify();
@@ -737,6 +957,7 @@ export function createScreenController({
         return;
       }
       if (next) {
+        clearPipTransition();
         if (!state.pipActive) {
           state.pipActive = true;
           notify();
@@ -754,15 +975,40 @@ export function createScreenController({
     },
 
     handleVisibilityChange(visible, { inPip = null } = {}) {
+      pageVisibleState = Boolean(visible);
+      const inPipTransition = !state.pipActive && pipTransitionUntil > 0 && now() < pipTransitionUntil;
       if (inPip !== null && inPip !== undefined) {
-        state.pipActive = Boolean(inPip);
+        if (Boolean(inPip)) {
+          clearPipTransition();
+          state.pipActive = true;
+        } else if (!inPipTransition) {
+          state.pipActive = false;
+        }
       }
-      if (!visible) {
+      if (!pageVisibleState) {
         if (state.watching && !state.pipActive) {
+          if (inPipTransition) {
+            const remaining = Math.max(1, pipTransitionUntil - now());
+            stopPipTransitionTimer();
+            pipTransitionTimer = setTimer(() => {
+              pipTransitionTimer = null;
+              pipTransitionUntil = 0;
+              if (!pageVisibleState && state.watching && !state.pipActive) {
+                if (isPipActive()) {
+                  state.pipActive = true;
+                  notify();
+                  return;
+                }
+                stopWatch({ sendStop: true, exitPip: false });
+              }
+            }, remaining);
+            return;
+          }
           stopWatch({ sendStop: true, exitPip: false });
         }
         return;
       }
+      stopPipTransitionTimer();
       if (state.watching && !state.pipActive) {
         onSend(buildScreenMessage('keyframe'));
       }
@@ -771,8 +1017,10 @@ export function createScreenController({
 
     reset() {
       stopConnectTimer();
+      clearPipTransition();
       const wasPip = state.pipActive;
       state.connected = false;
+      state.remoteEnabled = true;
       state.watching = false;
       state.pipActive = false;
       state.hasVideoFrame = false;
