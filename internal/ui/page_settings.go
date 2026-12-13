@@ -1249,18 +1249,30 @@ func renderSettingsPermissions(s *appState, lang domain.Language) {
 			})
 			mygoui.Button(t(s.tr, lang, "permissions.recheck")).OnClick(s.refreshPermissions)
 		})
-		renderPermissionList(s, lang)
+		renderPermissionItems(
+			s,
+			lang,
+			domain.PermissionMicrophone,
+			domain.PermissionAccessibility,
+			domain.PermissionInputMonitoring,
+			domain.PermissionSpeechRecognition,
+			domain.PermissionScreenRecording,
+		)
 	})
 }
 
 func renderPermissionList(s *appState, lang domain.Language) {
-	perms := []domain.Permission{
+	renderPermissionItems(
+		s,
+		lang,
 		domain.PermissionMicrophone,
 		domain.PermissionAccessibility,
 		domain.PermissionInputMonitoring,
 		domain.PermissionSpeechRecognition,
-	}
+	)
+}
 
+func renderPermissionItems(s *appState, lang domain.Language, perms ...domain.Permission) {
 	mygoui.Column().Style(style.Gap(10)).Children(func() {
 		for _, p := range perms {
 			perm := p
@@ -1277,6 +1289,9 @@ func renderPermissionList(s *appState, lang domain.Language) {
 				mygoui.Column().Style(style.Gap(4), style.Grow(1), style.Width(0)).Children(func() {
 					mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
 						mygoui.Text(title).Style(style.FontSize(13), style.FontWeight(style.Semibold))
+						if perm == domain.PermissionScreenRecording {
+							statusBadge(t(s.tr, lang, "permissions.optional"), toneNeutral)
+						}
 						reactiveStatusBadge(
 							func() string {
 								lbl, _ := permissionStateLabel(s.tr, lang, permissionStateFromStatus(s.permStatus.Get(), perm))

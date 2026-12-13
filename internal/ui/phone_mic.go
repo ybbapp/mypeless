@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"strings"
 
@@ -22,6 +23,10 @@ type PhoneMicService interface {
 
 type phoneMicRotator interface {
 	Rotate() error
+}
+
+type phoneScreenStopper interface {
+	StopScreenShare()
 }
 
 func (s *appState) watchPhoneMic() {
@@ -87,6 +92,31 @@ func formatPhoneMicHostInfo(st domain.PhoneMicState) string {
 	return strings.Join(parts, " · ")
 }
 
+func formatPhoneScreenCodec(codec string) string {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case string(domain.ScreenCodecHEVC):
+		return "HEVC"
+	case string(domain.ScreenCodecH264):
+		return "H.264"
+	default:
+		return strings.ToUpper(strings.TrimSpace(codec))
+	}
+}
+
+func formatPhoneScreenInfo(st domain.PhoneMicState) string {
+	var parts []string
+	if codec := formatPhoneScreenCodec(st.ScreenCodec); codec != "" {
+		parts = append(parts, codec)
+	}
+	if st.ScreenWidth > 0 && st.ScreenHeight > 0 {
+		parts = append(parts, fmt.Sprintf("%d×%d", st.ScreenWidth, st.ScreenHeight))
+	}
+	if st.ScreenFPS > 0 {
+		parts = append(parts, fmt.Sprintf("%dfps", st.ScreenFPS))
+	}
+	return strings.Join(parts, " · ")
+}
+
 func (s *appState) connectPhoneMic() {
 	s.phoneAction("phoneMic.connectError", func() error {
 		return s.opts.PhoneMic.Connect("")
@@ -108,6 +138,25 @@ func (s *appState) rotatePhoneMic() {
 	}
 	s.phoneAction("phoneMic.connectError", func() error {
 		return rotator.Rotate()
+	})
+}
+
+func (s *appState) phoneScreenStopper() (phoneScreenStopper, bool) {
+	if s.opts.PhoneMic == nil {
+		return nil, false
+	}
+	stopper, ok := s.opts.PhoneMic.(phoneScreenStopper)
+	return stopper, ok
+}
+
+func (s *appState) stopPhoneScreenShare() {
+	stopper, ok := s.phoneScreenStopper()
+	if !ok {
+		return
+	}
+	s.phoneAction("", func() error {
+		stopper.StopScreenShare()
+		return nil
 	})
 }
 
@@ -191,7 +240,8 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 		if alwaysExpanded || expanded.Get() || !hasLocalMic.Get() {
 			return true
 		}
-		return s.phoneState.Get().Connected
+		st := s.phoneState.Get()
+		return st.Connected || st.ScreenSharing
 	}
 
 	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
@@ -317,6 +367,10 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 		})
 
 		mygoui.Show(shouldShowBody, func() {
+			mygoui.Show(func() bool { return s.phoneState.Get().ScreenSharing }, func() {
+				renderPhoneScreenSharingBanner(s, msg)
+			})
+
 			mygoui.Show(func() bool { return s.phoneState.Get().Connected }, func() {
 				renderPhoneMicConnected(s, lang, msg)
 			}, func() {
@@ -353,6 +407,71 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 				})
 			})
 		})
+	})
+}
+
+func renderPhoneScreenSharingBanner(s *appState, msg func(string, ...any) string) {
+	_, canStop := s.phoneScreenStopper()
+	icons := getIcons()
+
+	mygoui.Row().Style(
+		style.Direction(style.Horizontal),
+		style.Align(style.Center),
+		style.Justify(style.SpaceBetween),
+		style.Padding(10, 12),
+		style.Radius(9),
+		style.BorderWidth(1),
+		style.Gap(10),
+		style.Wrap(true),
+		style.Dynamic(func() style.Attr {
+			fg, bg := toneColors(mygoui.Current().Theme().Dark, toneAccent)
+			return style.Of(style.Background(bg), style.BorderColor(fg.Alpha(0.35)))
+		}),
+	).Children(func() {
+		mygoui.Row().Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Gap(10),
+			style.Grow(1),
+			style.Width(0),
+		).Children(func() {
+			mygoui.Box().Style(
+				style.Width(28),
+				style.Height(28),
+				style.Radius(8),
+				style.Align(style.Center),
+				style.Justify(style.Center),
+				style.NoShrink(true),
+				style.Dynamic(func() style.Attr {
+					fg, bg := toneColors(mygoui.Current().Theme().Dark, toneAccent)
+					return style.Of(style.Background(bg), style.TextColor(fg))
+				}),
+			).Children(func() {
+				mygoui.Icon(icons.screen).Style(style.Width(15), style.Height(15))
+			})
+
+			mygoui.Column().Style(style.Gap(2), style.Grow(1), style.Width(0)).Children(func() {
+				mygoui.Text(msg("screenSharingTitle")).Style(
+					style.FontSize(12.5),
+					style.FontWeight(style.Semibold),
+					style.TextColor(style.LightDark(lightTokens.Accent, darkTokens.Accent)),
+				)
+				mygoui.Text(func() string {
+					if info := formatPhoneScreenInfo(s.phoneState.Get()); info != "" {
+						return msg("screenSharingDetail", info)
+					}
+					return msg("screenSharingFallback")
+				}).Style(style.FontSize(11.5), style.FontFeatures("tnum"), style.TextColor(style.Palette.TextMuted))
+			})
+		})
+
+		if canStop {
+			mygoui.Button(msg("screenSharingStop")).
+				Label(msg("screenSharingStop")).
+				Style(dangerButtonStyle, style.Padding(5, 10), style.NoShrink(true)).
+				Disabled(s.phoneBusy.Get).
+				OnClick(s.stopPhoneScreenShare)
+		}
 	})
 }
 

@@ -313,6 +313,8 @@ func (f *fakeController) RequestPermission(_ context.Context, p domain.Permissio
 		f.snap.Permissions.InputMonitoring = domain.PermissionGranted
 	case domain.PermissionSpeechRecognition:
 		f.snap.Permissions.SpeechRecognition = domain.PermissionGranted
+	case domain.PermissionScreenRecording:
+		f.snap.Permissions.ScreenRecording = domain.PermissionGranted
 	}
 	f.publishLocked(false)
 	return domain.PermissionGranted, nil

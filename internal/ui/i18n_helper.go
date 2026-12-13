@@ -142,6 +142,8 @@ func permissionTitle(tr *i18n.Translator, lang domain.Language, p domain.Permiss
 		return t(tr, lang, "permissions.input_monitoring")
 	case domain.PermissionSpeechRecognition:
 		return t(tr, lang, "permissions.speech_recognition")
+	case domain.PermissionScreenRecording:
+		return t(tr, lang, "permissions.screenRecording")
 	default:
 		return string(p)
 	}
@@ -157,6 +159,8 @@ func permissionDesc(tr *i18n.Translator, lang domain.Language, p domain.Permissi
 		return t(tr, lang, "permissions.input_monitoring.description")
 	case domain.PermissionSpeechRecognition:
 		return t(tr, lang, "permissions.speech_recognition.description")
+	case domain.PermissionScreenRecording:
+		return t(tr, lang, "permissions.screenRecording.description")
 	default:
 		return ""
 	}

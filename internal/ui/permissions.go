@@ -175,6 +175,8 @@ func permissionStateFromStatus(st domain.PermissionStatus, p domain.Permission) 
 		return st.InputMonitoring
 	case domain.PermissionSpeechRecognition:
 		return st.SpeechRecognition
+	case domain.PermissionScreenRecording:
+		return st.ScreenRecording
 	default:
 		return domain.PermissionUnknown
 	}
