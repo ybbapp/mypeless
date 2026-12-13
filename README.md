@@ -14,7 +14,7 @@ Mypeless 是一款适用于 macOS 13 及以上版本的本地优先语音输入�
 | Transparent floating Capsule shows live 3-line rolling subtitles, waveform, AI streaming polish, `Space` to skip polish, and manual copy/re-insert recovery if focus changes. | 透明毛玻璃悬浮胶囊实时显示 3 行滚动字幕、波形与 AI 流式润色状态，支持 `Space` 跳过润色，焦点切换导致写入失败时可一键复制或补插。 |
 | Six speech engines: live streaming on-device Apple Speech, plus multilingual OpenAI-compatible Whisper, Deepgram, AssemblyAI, Alibaba Cloud, and Volcengine. | 六种语音引擎：Apple Speech 实时流式离线识别，以及支持自动多语言/中英混说的 OpenAI 兼容 Whisper、Deepgram、AssemblyAI、阿里云和火山引擎。 |
 | Optional OpenAI-compatible AI polishing with zero-latency local fast-path for clean short phrases. | 可选 OpenAI 兼容模型润色，干净短句自动走零延迟本地快速通道直出。 |
-| Pure-LAN WebRTC phone microphone: scan QR on the same Wi-Fi (audio never leaves your LAN), with auto-connect, OLED pure-black anti-burn-in mode, fullscreen/PWA, and live captions. | 纯局域网 WebRTC 手机麦克风：同一 Wi-Fi 扫码即连（音频绝不出内网），支持自动连麦、OLED 纯黑防烧屏省电、全屏/PWA 与手机端实时字幕。 |
+| Pure-LAN WebRTC phone microphone & Mac remote: scan QR on the same Wi-Fi (audio and input never leave your LAN) for wireless trackpad, dictation control, live app switcher, media/volume keys, fallback native virtual keyboard, OLED pure-black mode, and live captions. | 纯局域网 WebRTC 手机麦与 Mac 遥控器：同一 Wi-Fi 扫码即连（音频与操控指令绝不出内网），集成无线触控板、语音听写控制、快捷切 App、媒体/音量键、兜底原生虚拟键盘、OLED 纯黑省电与实时字幕。 |
 | Local, searchable dictation history, minimalist 3-tab settings, dynamic menu bar icon toggle, and macOS permission onboarding. | 本地可搜索听写历史、3 标签极简设置、菜单栏图标显隐开关与 macOS 权限引导。 |
 
 ## Setup and privacy / 设置与隐私

@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.6
+
+Pure-LAN Mac remote control (wireless trackpad, dictation controls, app switcher, media/volume keys, and fallback virtual keyboard) built on top of the existing LAN WebRTC phone microphone. 基于纯局域网 WebRTC 手机麦新增「局域网 Mac 遥控器」（无线触控板、手机端语音听写控制、快捷切 App、媒体/音量键与兜底虚拟键盘）。
+
+- **Wireless Trackpad & Gesture Engine (`web/stream/`, `internal/native/`)**: Added an unordered, zero-retransmit `input` DataChannel (60Hz frame coalescing) driving speed-adaptive relative cursor movement with multi-display nearest-point clamping, single-tap left click, double-tap, tap-and-drag with automatic button release on disconnect/disable, two-finger right click, smooth pixel scrolling (`CGEventCreateScrollWheelEvent2`, natural scroll toggleable), and a right-edge volume strip. 新增无序零重传 `input` 通道（60Hz 合并帧），支持速度自适应光标移动与多屏防空洞裁剪、单击/双击、轻点按住拖拽（断连或关闭开关自动松键防卡死）、双指右键、像素级平滑滚动（可切换自然滚动）及触控板右侧边缘滑动调音量。
+- **High-Frequency Remote Controls & Live App Switcher**: Added a compact one-screen mobile remote workspace (`100dvh`) with live dictation controls (`start` / `stop` / `cancel` / `skip-polish` synced with `canSkipPolish` and live captions), quick blind-tap keys (`Enter`, `Backspace`, `Esc`, `⌘Z`), Spaces/Mission Control (`⌃←`/`⌃↑`/`⌃→`), pure-`purego` macOS media/volume keys (`play-pause`, `vol-up`, `vol-down`, `mute`), and a live horizontal switcher for running foreground GUI apps. 重构手机端一屏盲操遥控界面，集成语音听写主键与字幕「跳过润色」联动、高频编辑/返回键、桌面与 Mission Control 切换、纯 `purego` 系统媒体/音量键以及 Mac 当前运行中的常规 App 横向快捷切换条。
+- **Fallback Native Virtual Keyboard & Sticky Modifiers**: Added a one-tap native mobile IME keyboard bar with single-shot/double-tap-locked `⌘` / `⌥` / `⌃` / `⇧` modifiers, `Tab` / `Esc` / arrow keys, Chinese IME deduplication, and clipboard-protected text injection for passwords, URLs, and symbols. 新增一键呼出手机原生输入法键盘栏，搭配单次/双击锁定修饰键与方向功能键、中文 IME 防重复上屏及剪贴板保护注入。
+- **Mac Remote Guardrails & Controls (`internal/ui/`, `internal/phonemic/`)**: Added an immediate-effect "Allow LAN Phone Remote" toggle (`Settings.DisablePhoneRemote`, default enabled), connected remote status badge, Accessibility permission callout with one-click Settings link, strict command whitelists, and rate limiting (`150/s` on `input`, `60/s` on `control` with `mute-state`/`mouse-up` exempt). 在 Mac 端「局域网手机麦」卡片新增即时生效的「允许局域网手机遥控」开关、遥控状态徽标与辅助功能权限快捷提示；后端实施严格白名单、双向通道限流与非阻塞即时关停。
+
 ## v0.1.5
 
 Major dictation, UI, and pure-LAN phone microphone release. 语音输入体验、极简界面重构与纯局域网手机麦克风重磅更新。
