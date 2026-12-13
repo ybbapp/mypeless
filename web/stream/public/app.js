@@ -64,10 +64,11 @@ import {
   applyVideoCodecPreferences,
   buildScreenStatsMessage,
   createScreenController,
+  createScreenStatsSampler,
+  createVideoOfferFallbackGuard,
   detectPipCapabilities,
   exitPipSafe,
   exitVideoFullscreenSafe,
-  extractScreenStatsFromReport,
   isVideoFullscreenSupported,
   isVideoInPip,
   requestPipSafe,
@@ -201,7 +202,8 @@ let captionSettledGraphemes = [];
 let captionTailEntries = [];
 let lastCaptionVm = { phase: 'idle', canSkipPolish: false };
 let screenStatsTimer = null;
-let screenStatsPrevSample = null;
+let screenStatsRunId = 0;
+const screenStatsSampler = createScreenStatsSampler();
 let screenWasPausingBlackout = false;
 
 oledAutoToggle.checked = autoBlackoutEnabled;
@@ -350,26 +352,29 @@ function renderAppsBar() {
 }
 
 function stopScreenStatsTimer() {
+  screenStatsRunId += 1;
   clearInterval(screenStatsTimer);
   screenStatsTimer = null;
-  screenStatsPrevSample = null;
+  screenStatsSampler.reset();
 }
 
-async function collectAndSendScreenStats() {
+async function collectAndSendScreenStats({ send = true } = {}) {
   const peer = session?.peer;
+  const runId = screenStatsRunId;
   if (!peer || peer.control?.readyState !== 'open' || typeof peer.pc?.getStats !== 'function') {
     return;
   }
   if (!screenController.getViewModel().shouldCollectStats) return;
   try {
     const report = await peer.pc.getStats();
-    if (session?.peer !== peer || !screenController.getViewModel().shouldCollectStats) return;
-    const { stats, sample } = extractScreenStatsFromReport(report, screenStatsPrevSample, {
+    if (runId !== screenStatsRunId || session?.peer !== peer || !screenController.getViewModel().shouldCollectStats) {
+      return;
+    }
+    const stats = screenStatsSampler.collect(report, {
       width: screenVideo.videoWidth,
       height: screenVideo.videoHeight,
     });
-    screenStatsPrevSample = sample;
-    if (stats) {
+    if (send && stats) {
       sendControlRaw(buildScreenStatsMessage(stats));
     }
   } catch {
@@ -380,9 +385,11 @@ async function collectAndSendScreenStats() {
 function syncScreenStatsTimer(shouldCollect) {
   if (shouldCollect) {
     if (!screenStatsTimer) {
-      screenStatsPrevSample = null;
+      screenStatsRunId += 1;
+      screenStatsSampler.reset();
+      void collectAndSendScreenStats({ send: false });
       screenStatsTimer = setInterval(() => {
-        void collectAndSendScreenStats();
+        void collectAndSendScreenStats({ send: true });
       }, SCREEN_STATS_INTERVAL_MS);
     }
   } else {
@@ -406,6 +413,7 @@ function applyScreenViewModel(vm) {
 
   syncScreenStatsTimer(Boolean(vm.shouldCollectStats));
   if (!vm.topbarActive) {
+    screenVideo.pause?.();
     void exitVideoFullscreenSafe(screenVideo, document);
   }
 
@@ -422,6 +430,7 @@ const screenController = createScreenController({
   onExitPip: () => {
     void exitPipSafe(screenVideo, document);
   },
+  isPipActive: () => isVideoInPip(screenVideo, document),
 });
 
 function syncScreenCapabilities() {
@@ -437,6 +446,7 @@ function syncScreenCapabilities() {
 function bindScreenStream(stream) {
   if (!stream) return;
   if (screenVideo.srcObject !== stream) {
+    screenStatsSampler.reset();
     screenVideo.srcObject = stream;
   }
   syncScreenCapabilities();
@@ -1325,6 +1335,7 @@ function closePeer(current) {
   const peer = current.peer;
   current.peer = null;
   clearTimeout(peer?.timer);
+  peer?.videoFallback?.dispose();
   peer?.pc.close();
   if (session === current || !session) {
     resetRemoteUiState();
@@ -1346,15 +1357,37 @@ function retryPeer(current, peer, delay) {
   }, delay);
 }
 
-async function startPeer(current) {
+async function startPeer(current, { includeVideo = true } = {}) {
   closePeer(current);
+  const withVideo = Boolean(includeVideo) && current.includeVideo !== false;
   const pc = new RTCPeerConnection({ iceServers: [] });
-  const videoTx = pc.addTransceiver('video', { direction: 'recvonly' });
-  applyVideoCodecPreferences(videoTx);
+  if (withVideo) {
+    const videoTx = pc.addTransceiver('video', { direction: 'recvonly' });
+    applyVideoCodecPreferences(videoTx);
+  }
   const pcm = pc.createDataChannel('pcm16', { ordered: false, maxRetransmits: 0 });
   const control = pc.createDataChannel('control');
   const input = pc.createDataChannel('input', { ordered: false, maxRetransmits: 0 });
-  const peer = current.peer = { pc, pcm, control, input, pending: [], timer: null, inputBroken: false, videoStream: null };
+  const peer = current.peer = {
+    pc,
+    pcm,
+    control,
+    input,
+    pending: [],
+    timer: null,
+    inputBroken: false,
+    videoStream: null,
+    includeVideo: withVideo,
+    videoFallback: null,
+  };
+  peer.videoFallback = createVideoOfferFallbackGuard({
+    includeVideo: withVideo,
+    onFallback: () => {
+      if (session !== current || current.peer !== peer) return;
+      current.includeVideo = false;
+      void startPeer(current, { includeVideo: false });
+    },
+  });
   setStatus('waiting', '已发现 Mac，正在建立局域网直连…');
   retryPeer(current, peer, 12000);
   pc.ontrack = event => {
@@ -1377,7 +1410,15 @@ async function startPeer(current) {
   };
   pc.onconnectionstatechange = () => {
     if (current.peer !== peer) return;
-    if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+    if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+      if (peer.videoFallback?.handleConnectionState(pc.connectionState)) {
+        return;
+      }
+      setStatus('waiting', '局域网直连暂时波动，正在自动重试…');
+      retryPeer(current, peer, 4000);
+      return;
+    }
+    if (pc.connectionState === 'disconnected') {
       setStatus('waiting', '局域网直连暂时波动，正在自动重试…');
       retryPeer(current, peer, 4000);
       return;
@@ -1392,6 +1433,7 @@ async function startPeer(current) {
   };
   pcm.onopen = () => {
     if (current.peer !== peer) return;
+    peer.videoFallback?.markPcmOpened();
     if (peer.inputBroken) {
       retryPeer(current, peer, 1000);
       return;
@@ -1453,6 +1495,17 @@ async function startPeer(current) {
         if (!remoteState.enabled || !remoteState.accessibility) {
           trackpad.forceReleaseDrag();
         }
+        screenController.setRemoteEnabled(nextRemoteState.enabled);
+        if (!nextRemoteState.enabled) {
+          stopScreenStatsTimer();
+          screenVideo.pause?.();
+          if (screenVideo.srcObject) {
+            screenVideo.srcObject = null;
+          }
+          void exitPipSafe(screenVideo, document);
+          void exitVideoFullscreenSafe(screenVideo, document);
+          syncScreenCapabilities();
+        }
         renderRemoteBanner();
       }
       const remoteError = parseRemoteErrorMessage(message);
@@ -1469,11 +1522,14 @@ async function startPeer(current) {
     } catch { /* Ignore malformed control messages. */ }
   };
   await pc.setLocalDescription(await pc.createOffer());
-  if (current.peer === peer) signal(current, { type: 'offer', sdp: lanSDP(pc.localDescription.sdp, true) });
+  if (current.peer === peer) {
+    signal(current, { type: 'offer', sdp: lanSDP(pc.localDescription.sdp, true) });
+    peer.videoFallback.armOfferTimeout();
+  }
 }
 
 async function onSignal(current, message) {
-  if (message.type === 'ready') return startPeer(current);
+  if (message.type === 'ready') return startPeer(current, { includeVideo: current.includeVideo !== false });
   if ((message.type === 'control' && message.action === 'reset') || (message.type === 'left' && !healthy(current))) {
     closePeer(current);
     phase = 'waiting';
@@ -1484,6 +1540,7 @@ async function onSignal(current, message) {
   const peer = current.peer;
   if (!peer) return;
   if (message.type === 'answer' && peer.pc.signalingState === 'have-local-offer') {
+    peer.videoFallback?.markAnswerReceived();
     await peer.pc.setRemoteDescription({ type: 'answer', sdp: lanSDP(message.sdp) });
     for (const candidate of peer.pending.splice(0)) await peer.pc.addIceCandidate(candidate).catch(() => {});
   } else if (message.type === 'candidate' && allowCandidate(message.candidate?.candidate)) {
@@ -1599,6 +1656,7 @@ async function start({ auto = false } = {}) {
     needsWakeGesture: false,
     micEnded: false,
     auto,
+    includeVideo: true,
   };
   setStatus('connecting', '正在开启手机麦克风…');
 
@@ -1772,6 +1830,7 @@ topbarScreenBtn.addEventListener('click', () => {
     return;
   }
   if (result.started) {
+    screenStatsSampler.reset();
     const stream = session?.peer?.videoStream;
     if (stream) bindScreenStream(stream);
     void screenVideo.play?.().catch(() => {});
@@ -1779,10 +1838,14 @@ topbarScreenBtn.addEventListener('click', () => {
 });
 
 screenPipBtn.addEventListener('click', () => {
+  if (!screenController.isWatching()) return;
+  screenController.beginPipTransition();
   void requestPipSafe(screenVideo, document).then(res => {
-    if (res.entered) {
+    if (res.entered || isVideoInPip(screenVideo, document)) {
       screenController.handlePipChange(true);
+      return;
     }
+    showTrackpadHud('当前暂不支持画中画，可尝试全屏观看');
   });
 });
 
@@ -1796,6 +1859,7 @@ screenCloseBtn.addEventListener('click', () => {
 
 screenRetryBtn.addEventListener('click', () => {
   if (screenController.retry()) {
+    screenStatsSampler.reset();
     const stream = session?.peer?.videoStream;
     if (stream) bindScreenStream(stream);
     void screenVideo.play?.().catch(() => {});
