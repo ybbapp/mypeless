@@ -5,6 +5,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
+	"log"
 	"math"
 	"slices"
 	"strings"
@@ -279,12 +280,20 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 	}
 	control := remote.control
 	err := remote.execute(sender.ctx, msg)
+	if msg.Type == "activate-app" && err != nil {
+		log.Printf("phonemic: activate app pid=%d: %v", msg.PID, err)
+	}
 	if remote.control != control || !remote.enabled || sender.ctx.Err() != nil {
 		return
 	}
 	if errors.Is(err, domain.ErrPermissionRequired) {
 		remote.send(map[string]string{"type": "remote-error", "code": "permission_required"})
 	} else if err == nil && msg.Type == "activate-app" {
+		time.AfterFunc(200*time.Millisecond, func() {
+			if sender.ctx.Err() == nil {
+				s.RefreshRemoteApps()
+			}
+		})
 		remote.refreshApps(sender.ctx)
 	}
 }

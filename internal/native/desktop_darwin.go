@@ -26,6 +26,8 @@ type macAPI struct {
 	axTimeout        func(uintptr, float32) int32
 	axCopy           func(uintptr, objc.ID, *uintptr) int32
 	axSet            func(uintptr, objc.ID, uintptr) int32
+	axPerform        func(uintptr, objc.ID) int32
+	cfTrue           uintptr
 	axValueTypeID    func() uintptr
 	axValueDecode    func(uintptr, uint32, *axRange) bool
 	axValueCreate    func(uint32, *axRange) uintptr
@@ -64,7 +66,11 @@ var loadMacAPI = sync.OnceValues(func() (*macAPI, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &macAPI{axPromptKey: **(**objc.ID)(unsafe.Pointer(&promptKey))}
+	trueValue, err := purego.Dlsym(cf, "kCFBooleanTrue")
+	if err != nil {
+		return nil, err
+	}
+	a := &macAPI{axPromptKey: **(**objc.ID)(unsafe.Pointer(&promptKey)), cfTrue: **(**uintptr)(unsafe.Pointer(&trueValue))}
 	_, avErr := loadFramework("AVFoundation")
 	_, speechErr := loadFramework("Speech")
 	a.foundationLoaded = avErr == nil
@@ -80,6 +86,7 @@ var loadMacAPI = sync.OnceValues(func() (*macAPI, error) {
 	purego.RegisterLibFunc(&a.axTimeout, ax, "AXUIElementSetMessagingTimeout")
 	purego.RegisterLibFunc(&a.axCopy, ax, "AXUIElementCopyAttributeValue")
 	purego.RegisterLibFunc(&a.axSet, ax, "AXUIElementSetAttributeValue")
+	purego.RegisterLibFunc(&a.axPerform, ax, "AXUIElementPerformAction")
 	purego.RegisterLibFunc(&a.axValueTypeID, ax, "AXValueGetTypeID")
 	purego.RegisterLibFunc(&a.axValueDecode, ax, "AXValueGetValue")
 	purego.RegisterLibFunc(&a.axValueCreate, ax, "AXValueCreate")

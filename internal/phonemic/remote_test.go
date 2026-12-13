@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,9 +14,10 @@ import (
 )
 
 type fakeRemote struct {
-	calls  chan string
-	active bool
-	resume chan struct{}
+	calls   chan string
+	pending atomic.Bool
+	active  atomic.Bool
+	resume  chan struct{}
 }
 
 func (desk *fakeRemote) MoveMouse(_ context.Context, dx, dy float64) error {
@@ -58,10 +60,14 @@ func (desk *fakeRemote) SendMediaKey(_ context.Context, action domain.RemoteMedi
 	return nil
 }
 func (desk *fakeRemote) ListRunningApps(context.Context) ([]domain.RemoteAppInfo, error) {
-	return []domain.RemoteAppInfo{{PID: 42, BundleID: "app", Name: "App", Active: desk.active}}, nil
+	active := desk.active.Load()
+	if desk.pending.Swap(false) {
+		desk.active.Store(true)
+	}
+	return []domain.RemoteAppInfo{{PID: 42, BundleID: "app", Name: "App", Active: active}}, nil
 }
 func (desk *fakeRemote) ActivateApp(_ context.Context, pid int, bundle string) error {
-	desk.active = true
+	desk.pending.Store(true)
 	desk.calls <- fmt.Sprintf("activate %d %s", pid, bundle)
 	return nil
 }

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ebitengine/purego/objc"
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
@@ -119,5 +120,62 @@ func TestRemoteAppPID(t *testing.T) {
 	items := []domain.RemoteAppInfo{{PID: 4, BundleID: "a"}, {PID: 5, BundleID: "b"}}
 	if appPID(items, 4, "b") != 0 || appPID(items, 6, "b") != 5 || appPID(items, 4, "") != 4 {
 		t.Fatal("unsafe PID selection")
+	}
+}
+
+func TestActivationConfig(t *testing.T) {
+	if _, err := loadMacAPI(); err != nil {
+		t.Fatal(err)
+	}
+	defer autoreleasePool()()
+	config := activationConfig()
+	if !send[bool](config, "activates") {
+		t.Fatal("activation disabled")
+	}
+	for _, key := range []string{"createsNewApplicationInstance", "hidesOthers", "allowsRunningApplicationSubstitution", "promptsUserIfNeeded"} {
+		if send[bool](config, key) {
+			t.Fatalf("unexpected %s", key)
+		}
+	}
+}
+
+func TestActivateAX(t *testing.T) {
+	bindings, err := loadMacAPI()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer autoreleasePool()()
+	api := &macAPI{axTrusted: func() bool { return false }}
+	if api.activateAX(42) {
+		t.Fatal("activated without permission")
+	}
+	var calls []string
+	var released []uintptr
+	api.axTrusted = func() bool { return true }
+	api.axCreateApp = func(pid int32) uintptr { return uintptr(pid) }
+	api.axTimeout = func(uintptr, float32) int32 { return 0 }
+	api.release = func(ref uintptr) { released = append(released, ref) }
+	api.cfTrue = bindings.cfTrue
+	api.axSet = func(app uintptr, key objc.ID, value uintptr) int32 {
+		if app != 42 || value == 0 || value != bindings.cfTrue {
+			t.Fatal(app, value)
+		}
+		calls = append(calls, goString(key))
+		return 0
+	}
+	api.axCopy = func(app uintptr, key objc.ID, window *uintptr) int32 {
+		calls = append(calls, goString(key))
+		*window = 43
+		return 0
+	}
+	api.axPerform = func(window uintptr, action objc.ID) int32 {
+		if window != 43 {
+			t.Fatal(window)
+		}
+		calls = append(calls, goString(action))
+		return 0
+	}
+	if !api.activateAX(42) || !slices.Equal(calls, []string{"AXFrontmost", "AXMainWindow", "AXRaise"}) || !slices.Equal(released, []uintptr{43, 42}) {
+		t.Fatal(calls, released)
 	}
 }

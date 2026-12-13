@@ -355,20 +355,74 @@ func appPID(items []domain.RemoteAppInfo, pid int, bundle string) int {
 }
 
 func (b *bridge) ActivateApp(ctx context.Context, pid int, bundle string) error {
-	if _, err := b.backend(ctx); err != nil {
+	backend, err := b.backend(ctx)
+	if err != nil {
 		return err
+	}
+	desk, ok := backend.(*macDesktop)
+	if !ok {
+		return errors.ErrUnsupported
 	}
 	defer autoreleasePool()()
 	items, objects := runningApps()
-	app := objects[appPID(items, pid, bundle)]
+	pid = appPID(items, pid, bundle)
+	app := objects[pid]
 	if app == 0 {
 		return domain.ErrNotFound
 	}
 	if send[bool](app, "isHidden") {
 		send[bool](app, "unhide")
 	}
-	if !send[bool](app, "activateWithOptions:", 1<<1) {
+	if url := uniqueBundleURL(app, objects); url != 0 {
+		send[objc.ID](workspace(), "openApplicationAtURL:configuration:completionHandler:", url, activationConfig(), objc.ID(0))
+		return nil
+	}
+	if !desk.api.activateAX(int32(pid)) && !send[bool](app, "activateWithOptions:", 1<<0|1<<1) {
 		return domain.ErrTargetChanged
 	}
 	return nil
+}
+
+func activationConfig() objc.ID {
+	config := send[objc.ID](class("NSWorkspaceOpenConfiguration"), "configuration")
+	send[objc.ID](config, "setActivates:", true)
+	send[objc.ID](config, "setCreatesNewApplicationInstance:", false)
+	send[objc.ID](config, "setHidesOthers:", false)
+	send[objc.ID](config, "setAllowsRunningApplicationSubstitution:", false)
+	send[objc.ID](config, "setPromptsUserIfNeeded:", false)
+	return config
+}
+
+func uniqueBundleURL(app objc.ID, objects map[int]objc.ID) objc.ID {
+	url := send[objc.ID](app, "bundleURL")
+	if url == 0 {
+		return 0
+	}
+	for _, other := range objects {
+		if other != app && send[bool](url, "isEqual:", send[objc.ID](other, "bundleURL")) {
+			return 0
+		}
+	}
+	return url
+}
+
+func (api *macAPI) activateAX(pid int32) bool {
+	if !api.axTrusted() {
+		return false
+	}
+	app := api.axCreateApp(pid)
+	if app == 0 {
+		return false
+	}
+	defer api.release(app)
+	api.axTimeout(app, 0.3)
+	if api.axSet(app, nsString("AXFrontmost"), api.cfTrue) != 0 {
+		return false
+	}
+	if window, status := api.copyAX(app, "AXMainWindow"); status == 0 && window != 0 {
+		defer api.release(window)
+		api.axTimeout(window, 0.3)
+		api.axPerform(window, nsString("AXRaise"))
+	}
+	return true
 }
