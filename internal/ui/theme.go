@@ -230,6 +230,7 @@ type appIcons struct {
 	phone    *mygoui.SVG
 	shield   *mygoui.SVG
 	globe    *mygoui.SVG
+	close    *mygoui.SVG
 }
 
 var (
@@ -253,6 +254,7 @@ func getIcons() appIcons {
 			phone:    parse(`<rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M11 18h2"/>`),
 			shield:   parse(`<path d="M12 3 4.5 6.5v5.2c0 4.6 3.1 8.4 7.5 9.8 4.4-1.4 7.5-5.2 7.5-9.8V6.5L12 3Z"/><path d="m9.2 12.2 1.9 1.9 3.7-3.9"/>`),
 			globe:    parse(`<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a13.5 13.5 0 0 1 0 18"/><path d="M12 3a13.5 13.5 0 0 0 0 18"/>`),
+			close:    parse(`<path d="M18 6 6 18"/><path d="m6 6 12 12"/>`),
 		}
 	})
 	return iconsSet
