@@ -208,6 +208,14 @@
             </span>
           </div>
           <div class="topbar-actions">
+            <button id="topbar-screen" type="button" class="topbar-btn topbar-screen" aria-pressed="false" aria-label="看桌面">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="2" y="3" width="20" height="14" rx="2"/>
+                <line x1="8" y1="21" x2="16" y2="21"/>
+                <line x1="12" y1="17" x2="12" y2="21"/>
+              </svg>
+              <span>桌面</span>
+            </button>
             <button id="topbar-mute" type="button" class="topbar-btn topbar-mute" aria-pressed="false" aria-label="暂停静音">
               <svg class="icon-mic-on" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="9" y="2.5" width="6" height="11" rx="3"/>
@@ -224,11 +232,11 @@
               </svg>
               <span id="topbar-mute-label">静音</span>
             </button>
-            <button id="oled-now" type="button" class="topbar-btn topbar-oled" aria-label="立即黑屏" hidden>
+            <button id="oled-now" type="button" class="topbar-btn topbar-oled" aria-label="立即黑屏" title="立即黑屏" hidden>
               <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
               </svg>
-              <span>立即黑屏</span>
+              <span class="topbar-oled-label">立即黑屏</span>
             </button>
             <button id="settings-open" type="button" class="icon-btn" aria-label="打开设置" aria-expanded="false" aria-controls="settings-drawer">
               <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -265,6 +273,49 @@
                   <div class="caption-track" id="caption-track">
                     <div class="caption-measure" id="caption-measure" role="status" aria-live="polite"><span class="caption-text" id="caption-text"></span><span class="caption-cursor" id="caption-cursor" aria-hidden="true"></span></div>
                   </div>
+                </div>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        <!-- Compact Mac Screen Preview (auto-collapses in system PiP) -->
+        <div id="screen-slot" class="screen-slot" data-visible="false" aria-hidden="true">
+          <div class="screen-slot-inner">
+            <section class="screen-card" id="screen-card" aria-label="Mac 桌面预览">
+              <div class="screen-stage" id="screen-stage">
+                <video id="screen-video" class="screen-video" autoplay playsinline muted></video>
+                <div class="screen-overlay-top">
+                  <div class="screen-pill" id="screen-pill" data-state="connecting">
+                    <span class="screen-pill-dot" aria-hidden="true"></span>
+                    <span id="screen-pill-text">连接画面中…</span>
+                  </div>
+                  <div class="screen-actions">
+                    <button id="screen-pip-btn" type="button" class="screen-action-btn" aria-label="系统画中画" title="画中画" disabled>
+                      <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect x="2" y="4" width="20" height="16" rx="2"/>
+                        <rect x="11" y="11" width="9" height="7" rx="1.2" fill="currentColor" fill-opacity="0.22"/>
+                      </svg>
+                    </button>
+                    <button id="screen-fullscreen-btn" type="button" class="screen-action-btn" aria-label="全屏观看" title="全屏" disabled>
+                      <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M8 3H5a2 2 0 0 0-2 2v3"/>
+                        <path d="M21 8V5a2 2 0 0 0-2-2h-3"/>
+                        <path d="M3 16v3a2 2 0 0 0 2 2h3"/>
+                        <path d="M16 21h3a2 2 0 0 0 2-2v-3"/>
+                      </svg>
+                    </button>
+                    <button id="screen-close-btn" type="button" class="screen-action-btn screen-close-btn" aria-label="关闭桌面预览" title="关闭">
+                      <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <line x1="18" y1="6" x2="6" y2="18"/>
+                        <line x1="6" y1="6" x2="18" y2="18"/>
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+                <div id="screen-notice" class="screen-notice" hidden>
+                  <p id="screen-notice-text" class="screen-notice-text"></p>
+                  <button id="screen-retry-btn" type="button" class="btn btn-primary screen-retry-btn">重试</button>
                 </div>
               </div>
             </section>

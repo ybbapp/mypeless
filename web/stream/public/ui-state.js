@@ -385,6 +385,7 @@ export function deriveBlackoutState({
   autoEnabled = true,
   active = false,
   captionActive = false,
+  screenActive = false,
   needsGesture = false,
   needsAudioGesture = false,
   needsWakeGesture = false,
@@ -407,7 +408,7 @@ export function deriveBlackoutState({
   const isMuted = Boolean(muted) || phase === 'muted';
   return {
     eligible,
-    shouldAutoArm: eligible && Boolean(autoEnabled) && !active && !captionActive,
+    shouldAutoArm: eligible && Boolean(autoEnabled) && !active && !captionActive && !screenActive,
     shouldStayActive: eligible && Boolean(active),
     shouldExit: Boolean(active) && !eligible,
     showManualButton: eligible,

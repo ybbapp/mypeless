@@ -59,6 +59,20 @@ import {
   writeNaturalScrollPref,
   writeTrackpadSensitivityPref,
 } from './remote.js';
+import {
+  SCREEN_STATS_INTERVAL_MS,
+  applyVideoCodecPreferences,
+  buildScreenStatsMessage,
+  createScreenController,
+  detectPipCapabilities,
+  exitPipSafe,
+  exitVideoFullscreenSafe,
+  extractScreenStatsFromReport,
+  isVideoFullscreenSupported,
+  isVideoInPip,
+  requestPipSafe,
+  requestVideoFullscreenSafe,
+} from './screen.js';
 
 const el = id => document.getElementById(id);
 const media = navigator.mediaDevices;
@@ -85,10 +99,22 @@ const preConnectEl = el('pre-connect');
 const remoteWorkspaceEl = el('remote-workspace');
 const remoteTopbarEl = el('remote-topbar');
 const topbarHostEl = el('topbar-host');
+const topbarScreenBtn = el('topbar-screen');
 const topbarMuteBtn = el('topbar-mute');
 const topbarMuteLabel = el('topbar-mute-label');
 const remoteResumeBanner = el('remote-resume-banner');
 const remoteResumeLabel = el('remote-resume-label');
+const screenSlot = el('screen-slot');
+const screenStage = el('screen-stage');
+const screenVideo = el('screen-video');
+const screenPill = el('screen-pill');
+const screenPillText = el('screen-pill-text');
+const screenPipBtn = el('screen-pip-btn');
+const screenFullscreenBtn = el('screen-fullscreen-btn');
+const screenCloseBtn = el('screen-close-btn');
+const screenNotice = el('screen-notice');
+const screenNoticeText = el('screen-notice-text');
+const screenRetryBtn = el('screen-retry-btn');
 const trackpadEl = el('trackpad');
 const trackpadDragBadge = el('trackpad-drag-badge');
 const trackpadScrollBadge = el('trackpad-scroll-badge');
@@ -174,6 +200,9 @@ let captionSettledNode = null;
 let captionSettledGraphemes = [];
 let captionTailEntries = [];
 let lastCaptionVm = { phase: 'idle', canSkipPolish: false };
+let screenStatsTimer = null;
+let screenStatsPrevSample = null;
+let screenWasPausingBlackout = false;
 
 oledAutoToggle.checked = autoBlackoutEnabled;
 wakeAutoToggle.checked = keepAwakeEnabled;
@@ -185,13 +214,18 @@ function noteRemoteActivity() {
   if (!oledActive) armIdleTimer({ reset: true });
 }
 
-function sendControl(message) {
+function sendControlRaw(message) {
   if (!message) return false;
-  noteRemoteActivity();
   const control = session?.peer?.control;
   if (!control || control.readyState !== 'open') return false;
   control.send(JSON.stringify(message));
   return true;
+}
+
+function sendControl(message) {
+  if (!message) return false;
+  noteRemoteActivity();
+  return sendControlRaw(message);
 }
 
 function showTrackpadHud(label) {
@@ -315,6 +349,113 @@ function renderAppsBar() {
   }
 }
 
+function stopScreenStatsTimer() {
+  clearInterval(screenStatsTimer);
+  screenStatsTimer = null;
+  screenStatsPrevSample = null;
+}
+
+async function collectAndSendScreenStats() {
+  const peer = session?.peer;
+  if (!peer || peer.control?.readyState !== 'open' || typeof peer.pc?.getStats !== 'function') {
+    return;
+  }
+  if (!screenController.getViewModel().shouldCollectStats) return;
+  try {
+    const report = await peer.pc.getStats();
+    if (session?.peer !== peer || !screenController.getViewModel().shouldCollectStats) return;
+    const { stats, sample } = extractScreenStatsFromReport(report, screenStatsPrevSample, {
+      width: screenVideo.videoWidth,
+      height: screenVideo.videoHeight,
+    });
+    screenStatsPrevSample = sample;
+    if (stats) {
+      sendControlRaw(buildScreenStatsMessage(stats));
+    }
+  } catch {
+    // Ignore transient getStats failures.
+  }
+}
+
+function syncScreenStatsTimer(shouldCollect) {
+  if (shouldCollect) {
+    if (!screenStatsTimer) {
+      screenStatsPrevSample = null;
+      screenStatsTimer = setInterval(() => {
+        void collectAndSendScreenStats();
+      }, SCREEN_STATS_INTERVAL_MS);
+    }
+  } else {
+    stopScreenStatsTimer();
+  }
+}
+
+function applyScreenViewModel(vm) {
+  topbarScreenBtn.setAttribute('aria-pressed', String(Boolean(vm.topbarActive)));
+  screenSlot.dataset.visible = String(Boolean(vm.cardVisible));
+  screenSlot.setAttribute('aria-hidden', String(!vm.cardVisible));
+  screenPill.dataset.state = vm.pillState;
+  screenPillText.textContent = vm.badgeText;
+  screenPipBtn.hidden = !vm.showPipButton;
+  screenPipBtn.disabled = Boolean(vm.pipButtonDisabled);
+  screenFullscreenBtn.hidden = !vm.showFullscreenButton;
+  screenFullscreenBtn.disabled = Boolean(vm.fullscreenButtonDisabled);
+  screenNotice.hidden = !vm.showNotice;
+  screenNoticeText.textContent = vm.noticeText;
+  screenRetryBtn.hidden = !vm.showRetry;
+
+  syncScreenStatsTimer(Boolean(vm.shouldCollectStats));
+  if (!vm.topbarActive) {
+    void exitVideoFullscreenSafe(screenVideo, document);
+  }
+
+  const prevPausing = screenWasPausingBlackout;
+  screenWasPausingBlackout = Boolean(vm.pauseAutoBlackout);
+  if (prevPausing !== screenWasPausingBlackout) {
+    syncBlackoutState({ resetIdleOnResume: prevPausing && !screenWasPausingBlackout });
+  }
+}
+
+const screenController = createScreenController({
+  onSend: msg => sendControl(msg),
+  onStateChange: applyScreenViewModel,
+  onExitPip: () => {
+    void exitPipSafe(screenVideo, document);
+  },
+});
+
+function syncScreenCapabilities() {
+  const pipCap = detectPipCapabilities(screenVideo, document);
+  const fsSupported = isVideoFullscreenSupported(screenStage, screenVideo, document);
+  screenController.setMediaCapabilities({
+    pipSupported: pipCap.supported,
+    pipReady: pipCap.ready,
+    fullscreenSupported: fsSupported,
+  });
+}
+
+function bindScreenStream(stream) {
+  if (!stream) return;
+  if (screenVideo.srcObject !== stream) {
+    screenVideo.srcObject = stream;
+  }
+  syncScreenCapabilities();
+  if (screenController.isWatching()) {
+    void screenVideo.play?.().catch(() => {});
+  }
+}
+
+function resetScreenState() {
+  stopScreenStatsTimer();
+  screenController.reset();
+  if (screenVideo.srcObject) {
+    screenVideo.srcObject = null;
+  }
+  void exitPipSafe(screenVideo, document);
+  void exitVideoFullscreenSafe(screenVideo, document);
+  syncScreenCapabilities();
+}
+
 function syncDictationAndCaptionSkip(vm = lastCaptionVm) {
   const dc = deriveDictationControls({
     captionPhase: vm?.phase ?? 'idle',
@@ -337,6 +478,7 @@ function resetRemoteUiState() {
   clearTimeout(trackpadHudTimer);
   trackpadHudTimer = null;
   trackpadHud.dataset.visible = 'false';
+  resetScreenState();
   renderRemoteBanner();
   renderAppsBar();
   syncDictationAndCaptionSkip({ phase: 'idle', canSkipPolish: false });
@@ -766,6 +908,7 @@ function currentBlackoutState() {
     autoEnabled: autoBlackoutEnabled,
     active: oledActive,
     captionActive: captionController.isPausingAutoBlackout(),
+    screenActive: screenController.isPausingAutoBlackout(),
     needsAudioGesture: Boolean(session?.needsAudioGesture),
     needsWakeGesture: Boolean(keepAwakeEnabled && session?.needsWakeGesture),
     contextSuspended: Boolean(session?.context && session.context.state !== 'running'),
@@ -813,6 +956,7 @@ function armIdleTimer({ reset = false } = {}) {
 function enterBlackout() {
   const bs = currentBlackoutState();
   if (!bs.eligible || oledActive) return;
+  screenController.stopWatch({ sendStop: true, exitPip: true });
   oledActive = true;
   void blackoutFullscreen.requestOnEnter();
   clearIdleTimer();
@@ -918,6 +1062,7 @@ function render() {
   document.documentElement.classList.toggle('remote-active', isRemoteActive);
   preConnectEl.hidden = isRemoteActive;
   remoteWorkspaceEl.hidden = !isRemoteActive;
+  screenController.setConnected(isRemoteActive && session?.peer?.control?.readyState === 'open');
   if (!isRemoteActive) {
     setKeyboardOpen(false);
     trackpad.forceReleaseDrag();
@@ -1204,12 +1349,27 @@ function retryPeer(current, peer, delay) {
 async function startPeer(current) {
   closePeer(current);
   const pc = new RTCPeerConnection({ iceServers: [] });
+  const videoTx = pc.addTransceiver('video', { direction: 'recvonly' });
+  applyVideoCodecPreferences(videoTx);
   const pcm = pc.createDataChannel('pcm16', { ordered: false, maxRetransmits: 0 });
   const control = pc.createDataChannel('control');
   const input = pc.createDataChannel('input', { ordered: false, maxRetransmits: 0 });
-  const peer = current.peer = { pc, pcm, control, input, pending: [], timer: null, inputBroken: false };
+  const peer = current.peer = { pc, pcm, control, input, pending: [], timer: null, inputBroken: false, videoStream: null };
   setStatus('waiting', '已发现 Mac，正在建立局域网直连…');
   retryPeer(current, peer, 12000);
+  pc.ontrack = event => {
+    if (current.peer !== peer || event.track?.kind !== 'video') return;
+    const stream = event.streams?.[0] || new MediaStream([event.track]);
+    peer.videoStream = stream;
+    bindScreenStream(stream);
+    event.track.onunmute = () => {
+      if (session?.peer !== peer) return;
+      syncScreenCapabilities();
+      if (screenController.isWatching()) {
+        void screenVideo.play?.().catch(() => {});
+      }
+    };
+  };
   pc.onicecandidate = ({ candidate }) => {
     if (current.peer === peer && allowCandidate(candidate?.candidate, true)) {
       signal(current, { type: 'candidate', candidate: candidate.toJSON() });
@@ -1260,7 +1420,9 @@ async function startPeer(current) {
     }
   };
   control.onopen = () => {
-    if (current.peer === peer) setMuted(current, current.muted);
+    if (current.peer !== peer) return;
+    setMuted(current, current.muted);
+    screenController.setConnected(Boolean(id && phase === 'connected'));
   };
   control.onmessage = ({ data }) => {
     if (current.peer !== peer) return;
@@ -1273,6 +1435,13 @@ async function startPeer(current) {
       }
       if (message.type === 'caption' && (pcm.readyState === 'connecting' || pcm.readyState === 'open')) {
         handleCaptionMessage(message);
+      }
+      if (pcm.readyState === 'connecting' || pcm.readyState === 'open') {
+        screenController.handleScreenState(message);
+        const screenErr = screenController.handleRemoteError(message);
+        if (screenErr && !screenController.isWatching() && screenErr.notice) {
+          showTrackpadHud(screenErr.notice);
+        }
       }
       const nextRemoteState = parseRemoteStateMessage(message);
       if (nextRemoteState) {
@@ -1377,6 +1546,9 @@ function openSocket(current) {
 
 function stop({ reset = false } = {}) {
   const current = session;
+  if (current && screenController.isWatching()) {
+    screenController.stopWatch({ sendStop: true, exitPip: true });
+  }
   session = null;
   renderHostInfo();
   if (current) {
@@ -1592,6 +1764,81 @@ el('mute').addEventListener('click', () => {
 topbarMuteBtn.addEventListener('click', () => {
   if (session) setMuted(session, !session.muted);
 });
+
+topbarScreenBtn.addEventListener('click', () => {
+  const result = screenController.toggleWatch();
+  if (!result.ok) {
+    if (result.notice) showTrackpadHud(result.notice);
+    return;
+  }
+  if (result.started) {
+    const stream = session?.peer?.videoStream;
+    if (stream) bindScreenStream(stream);
+    void screenVideo.play?.().catch(() => {});
+  }
+});
+
+screenPipBtn.addEventListener('click', () => {
+  void requestPipSafe(screenVideo, document).then(res => {
+    if (res.entered) {
+      screenController.handlePipChange(true);
+    }
+  });
+});
+
+screenFullscreenBtn.addEventListener('click', () => {
+  void requestVideoFullscreenSafe(screenStage, screenVideo, document);
+});
+
+screenCloseBtn.addEventListener('click', () => {
+  screenController.stopWatch({ sendStop: true, exitPip: true });
+});
+
+screenRetryBtn.addEventListener('click', () => {
+  if (screenController.retry()) {
+    const stream = session?.peer?.videoStream;
+    if (stream) bindScreenStream(stream);
+    void screenVideo.play?.().catch(() => {});
+  }
+});
+
+for (const evName of ['loadedmetadata', 'loadeddata', 'playing', 'resize']) {
+  screenVideo.addEventListener(evName, () => {
+    syncScreenCapabilities();
+    if (screenVideo.readyState >= 2 || screenVideo.videoWidth > 0) {
+      screenController.handleVideoFrameReady();
+    }
+  });
+}
+
+screenVideo.addEventListener('enterpictureinpicture', () => {
+  screenController.handlePipChange(true);
+});
+
+screenVideo.addEventListener('leavepictureinpicture', () => {
+  const visible = document.visibilityState === 'visible';
+  screenController.handlePipChange(false, { pageVisible: visible });
+  if (visible && screenController.isWatching()) {
+    void screenVideo.play?.().catch(() => {});
+  }
+});
+
+screenVideo.addEventListener('webkitpresentationmodechanged', () => {
+  const inPip = isVideoInPip(screenVideo, document);
+  const visible = document.visibilityState === 'visible';
+  screenController.handlePipChange(inPip, { pageVisible: visible });
+  if (!inPip && visible && screenController.isWatching()) {
+    void screenVideo.play?.().catch(() => {});
+  }
+});
+
+screenVideo.addEventListener('webkitendfullscreen', () => {
+  if (screenController.isWatching() && document.visibilityState === 'visible') {
+    screenController.requestKeyframe();
+  }
+});
+
+syncScreenCapabilities();
 
 settingsOpenBtn.addEventListener('click', () => setSettingsOpen(true));
 preSettingsOpenBtn.addEventListener('click', () => setSettingsOpen(true));
@@ -1901,9 +2148,14 @@ document.addEventListener('visibilitychange', () => {
     exitBlackout({ resetIdle: false });
     clearIdleTimer();
     syncCaptionEnvironment({ clearDomWhenHidden: true });
+    screenController.handleVisibilityChange(false, { inPip: isVideoInPip(screenVideo, document) });
     return;
   }
   syncCaptionEnvironment();
+  screenController.handleVisibilityChange(true, { inPip: isVideoInPip(screenVideo, document) });
+  if (screenController.isWatching() && !screenController.isInPip()) {
+    void screenVideo.play?.().catch(() => {});
+  }
   armIdleTimer({ reset: true });
   if (session) {
     const current = session;
