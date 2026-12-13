@@ -28,6 +28,9 @@ func TestHardwareEncoder(t *testing.T) {
 	purego.RegisterLibFunc(&stride, video, "CVPixelBufferGetBytesPerRow")
 	for _, codec := range []domain.ScreenCodec{domain.ScreenCodecH264, domain.ScreenCodecHEVC} {
 		t.Run(string(codec), func(t *testing.T) {
+			if !(&streamer{}).SupportsCodec(codec) {
+				t.Skip("hardware encoder unavailable")
+			}
 			policy := newAdaptive()
 			status := policy.status(codec, 640, 360)
 			samples := make(chan domain.ScreenSample, 1)
@@ -66,13 +69,20 @@ func TestHardwareEncoder(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				enc.submit(pixel, enc.started.Add(time.Duration(frame)*100*time.Millisecond), status.FPS)
+				stamp := enc.started.Add(time.Duration(frame) * 100 * time.Millisecond)
+				if frame >= 2 {
+					stamp = stamp.Add(10 * time.Second)
+				}
+				enc.submit(pixel, stamp, status.FPS)
 				select {
 				case err := <-fail:
 					t.Fatal(err)
 				case <-time.After(5 * time.Second):
 					t.Fatal("missing hardware frame")
 				case sample := <-samples:
+					if sample.Duration != time.Second/time.Duration(status.FPS) {
+						t.Fatal("unexpected duration after idle", sample.Duration)
+					}
 					if frame == 0 || frame == 3 {
 						types := map[int]bool{}
 						for _, nal := range bytes.Split(sample.Data, []byte{0, 0, 0, 1})[1:] {
@@ -100,4 +110,51 @@ func TestHardwareEncoder(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCachedKeyframe(t *testing.T) {
+	if err := loadCapture(); err != nil {
+		t.Fatal(err)
+	}
+	defer autoreleasePool()()
+	policy := newAdaptive()
+	status := policy.status(domain.ScreenCodecH264, 640, 360)
+	samples := make(chan domain.ScreenSample, 3)
+	failures := make(chan error, 1)
+	enc, err := newEncoder(status, func(sample domain.ScreenSample) { samples <- sample }, func(err error) { failures <- err })
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := &capture{encoder: enc, policy: policy, status: status, onStatus: func(domain.ScreenStreamStatus) {}}
+	service := &streamer{current: run}
+	defer service.Stop()
+	enc.idle = run.encoderIdle
+	var pixel uintptr
+	if code := captureAPI.createPixel(0, 1280, 720, 0x34323076, 0, &pixel); code != 0 {
+		t.Fatal(code)
+	}
+	run.cache(pixel)
+	vt.release(pixel)
+	run.resizeCache(status)
+	if run.pixel == 0 || captureAPI.width(run.pixel) != status.Width || captureAPI.height(run.pixel) != status.Height {
+		t.Fatal("cached frame was not resized")
+	}
+	run.submit()
+	service.RequestKeyframe()
+	for range 2 {
+		select {
+		case sample := <-samples:
+			if !sample.Keyframe {
+				t.Fatal("expected IDR")
+			}
+		case err := <-failures:
+			t.Fatal(err)
+		case <-time.After(3 * time.Second):
+			t.Fatal("missing cached keyframe")
+		}
+	}
+	if err := service.Stop(); err != nil || run.pixel != 0 {
+		t.Fatal("cache survived stop", err)
+	}
+	service.RequestKeyframe()
 }

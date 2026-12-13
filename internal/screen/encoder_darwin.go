@@ -27,6 +27,7 @@ var vt struct {
 	encode              func(uintptr, uintptr, cmTime, cmTime, objc.ID, uintptr, *uint32) int32
 	set                 func(uintptr, objc.ID, objc.ID) int32
 	invalidate, release func(uintptr)
+	retain              func(uintptr) uintptr
 	data, format, image func(uintptr) uintptr
 	length              func(uintptr) int
 	copyData            func(uintptr, int, int, *byte) int32
@@ -77,6 +78,7 @@ var loadVideo = sync.OnceValue(func() error {
 	purego.RegisterLibFunc(&vt.set, video, "VTSessionSetProperty")
 	purego.RegisterLibFunc(&vt.invalidate, video, "VTCompressionSessionInvalidate")
 	purego.RegisterLibFunc(&vt.release, purego.RTLD_DEFAULT, "CFRelease")
+	purego.RegisterLibFunc(&vt.retain, purego.RTLD_DEFAULT, "CFRetain")
 	purego.RegisterLibFunc(&vt.data, media, "CMSampleBufferGetDataBuffer")
 	purego.RegisterLibFunc(&vt.image, media, "CMSampleBufferGetImageBuffer")
 	purego.RegisterLibFunc(&vt.format, media, "CMSampleBufferGetFormatDescription")
@@ -102,6 +104,20 @@ var loadVideo = sync.OnceValue(func() error {
 var encoders sync.Map
 var nextEncoder atomic.Uint64
 
+var supportsHEVC = sync.OnceValue(func() bool {
+	policy := newAdaptive()
+	enc, err := newEncoder(policy.status(domain.ScreenCodecHEVC, 1280, 720), nil, nil)
+	if err != nil {
+		return false
+	}
+	enc.close()
+	return true
+})
+
+func (*streamer) SupportsCodec(codec domain.ScreenCodec) bool {
+	return codec == domain.ScreenCodecH264 || codec == domain.ScreenCodecHEVC && supportsHEVC()
+}
+
 type encoder struct {
 	session, id   uintptr
 	codec         domain.ScreenCodec
@@ -109,6 +125,7 @@ type encoder struct {
 	started, last time.Time
 	output        func(domain.ScreenSample)
 	failed        func(error)
+	idle          func()
 }
 
 func boolean(value bool) objc.ID { return send[objc.ID](class("NSNumber"), "numberWithBool:", value) }
@@ -163,7 +180,7 @@ func (enc *encoder) close() {
 }
 
 func (enc *encoder) submit(pixel uintptr, now time.Time, fps int) {
-	if skipFrame(enc.last, now, fps, enc.busy.Load()) {
+	if enc.busy.Load() || (!enc.force.Load() && skipFrame(enc.last, now, fps, false)) {
 		return
 	}
 	enc.busy.Store(true)
@@ -171,10 +188,7 @@ func (enc *encoder) submit(pixel uintptr, now time.Time, fps int) {
 	if enc.force.Swap(false) {
 		options = option("kVTEncodeFrameOptionKey_ForceKeyFrame")
 	}
-	elapsed := now.Sub(enc.last)
-	if enc.last.IsZero() {
-		elapsed = time.Second / time.Duration(fps)
-	}
+	elapsed := time.Second / time.Duration(fps)
 	enc.last = now
 	pts := cmTime{Value: now.Sub(enc.started).Nanoseconds(), Scale: 1000000000, Flags: 1}
 	duration := cmTime{Value: 1, Scale: int32(fps), Flags: 1}
@@ -194,7 +208,12 @@ func encodedFrame(id, elapsed uintptr, code int32, flags uint32, buffer uintptr)
 		return
 	}
 	enc := value.(*encoder)
-	defer enc.busy.Store(false)
+	defer func() {
+		enc.busy.Store(false)
+		if enc.idle != nil {
+			enc.idle()
+		}
+	}()
 	if code != 0 {
 		enc.failed(fmt.Errorf("VT output: %d", code))
 		return

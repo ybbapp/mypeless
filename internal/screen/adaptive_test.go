@@ -44,6 +44,9 @@ func TestAdaptive(t *testing.T) {
 	good := domain.ScreenClientStats{FPS: 24, RTTMs: 20}
 	update(0, domain.ScreenClientStats{FPS: 24, Dropped: 1}, true)
 	update(1, domain.ScreenClientStats{FPS: 24, RTTMs: 81}, false)
+	for frame := range 36 {
+		policy.sent.record(now.Add(3*time.Second - time.Duration(frame)*time.Second/18))
+	}
 	update(3, domain.ScreenClientStats{FPS: 11}, true)
 	update(6, domain.ScreenClientStats{FPS: 0}, false)
 	update(7, good, false)
@@ -63,5 +66,49 @@ func TestAdaptive(t *testing.T) {
 	}
 	if policy.tier != 2 || policy.loss(now.Add(46*time.Second)) {
 		t.Fatal(policy)
+	}
+}
+
+func TestStaticScreenAndPacing(t *testing.T) {
+	now := time.Now()
+	policy := newAdaptive()
+	for frame := range 8 {
+		if policy.update(now, domain.ScreenClientStats{}) {
+			t.Fatal("low source FPS caused downgrade", frame)
+		}
+		policy.sent.record(now)
+	}
+	for _, fps := range []float64{-1, 2.6, 4} {
+		if policy.update(now, domain.ScreenClientStats{FPS: fps}) {
+			t.Fatal(fps)
+		}
+	}
+	if !policy.update(now, domain.ScreenClientStats{FPS: 2.5}) || policy.sent.fps(now.Add(2*time.Second)) != 0 {
+		t.Fatal("bad congestion threshold or window")
+	}
+	if policy.update(now.Add(5*time.Second), domain.ScreenClientStats{}) || !policy.update(now.Add(6*time.Second), domain.ScreenClientStats{FPS: -1, RTTMs: 81}) {
+		t.Fatal("static screen RTT")
+	}
+	if skipFrame(now, now.Add(38*time.Millisecond), 24, false) || !skipFrame(now, now.Add(30*time.Millisecond), 24, false) {
+		t.Fatal("SCK jitter tolerance")
+	}
+}
+
+func TestH264Limits(t *testing.T) {
+	for _, test := range []struct{ level, tier, blocks int }{{30, 1, 1620}, {31, 2, 3600}, {32, 2, 5120}, {40, 3, 8192}} {
+		policy := newAdaptive()
+		policy.limitH264(test.level)
+		now := time.Now()
+		for second := range 20 {
+			policy.update(now.Add(time.Duration(second)*time.Second), domain.ScreenClientStats{FPS: 30})
+		}
+		status := policy.status(domain.ScreenCodecH264, 2560, 1600)
+		if status.Tier != test.tier || ((status.Width+15)/16)*((status.Height+15)/16) > test.blocks {
+			t.Fatal(test, status)
+		}
+		wide := policy.status(domain.ScreenCodecH264, 1920, 1080)
+		if test.level == 31 && wide.Width != 1280 || test.level == 40 && wide.Width != 1600 {
+			t.Fatal(wide)
+		}
 	}
 }

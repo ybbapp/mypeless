@@ -11,6 +11,8 @@ import (
 
 type unsupported struct{}
 
+func (unsupported) SupportsCodec(domain.ScreenCodec) bool { return false }
+
 func NewStreamer() domain.ScreenStreamer    { return unsupported{} }
 func (unsupported) HasPermission() bool     { return false }
 func (unsupported) RequestPermission() bool { return false }
