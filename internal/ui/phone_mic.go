@@ -131,6 +131,22 @@ func audioDeviceName(s *appState, lang domain.Language, device domain.AudioDevic
 	return device.Name
 }
 
+var (
+	qrCardShadows = []style.BoxShadow{
+		{X: 0, Y: 1, Blur: 3, Spread: 0, Color: style.LightDark(style.RGBA(15, 23, 42, 0.06), style.RGBA(0, 0, 0, 0.25))},
+	}
+
+	qrCardHoverShadows = []style.BoxShadow{
+		{X: 0, Y: 4, Blur: 14, Spread: -1, Color: style.LightDark(style.RGBA(37, 99, 235, 0.16), style.RGBA(59, 130, 246, 0.28))},
+		{X: 0, Y: 2, Blur: 6, Spread: 0, Color: style.LightDark(style.RGBA(15, 23, 42, 0.08), style.RGBA(0, 0, 0, 0.35))},
+	}
+
+	qrDialogShadows = []style.BoxShadow{
+		{X: 0, Y: 1, Blur: 0, Spread: 0, Color: style.LightDark(style.RGBA(255, 255, 255, 0.90), style.RGBA(255, 255, 255, 0.08)), Inset: true},
+		{X: 0, Y: 18, Blur: 48, Spread: -8, Color: style.LightDark(style.RGBA(15, 23, 42, 0.22), style.RGBA(0, 0, 0, 0.60))},
+	}
+)
+
 // renderPhoneMicPanel renders the direct LAN phone microphone card for Home
 // (smartly collapsed when a local mic is present and no phone is connected)
 // and Settings.
@@ -140,6 +156,7 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 	}
 	icons := getIcons()
 	msg := func(key string, args ...any) string { return t(s.tr, lang, "phoneMic."+key, args...) }
+	_, canRotate := s.phoneMicRotator()
 
 	hasLocalMic := mygoui.NewMemo(func() bool {
 		for _, device := range s.audioDevs.Get() {
@@ -150,6 +167,7 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 		return false
 	})
 	expanded := mygoui.NewSignal(alwaysExpanded)
+	qrExpanded := mygoui.NewSignal(false)
 	remoteAllowed := mygoui.NewSignal(!s.snap.Peek().Settings.DisablePhoneRemote)
 	mygoui.Watch(func() bool {
 		return !s.snap.Get().Settings.DisablePhoneRemote
@@ -158,6 +176,16 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 			remoteAllowed.Set(enabled)
 		}
 	})
+	mygoui.Watch(func() bool {
+		st := s.phoneState.Get()
+		return st.Connected || st.Invite == ""
+	}, func(shouldClose, _ bool) {
+		if shouldClose && qrExpanded.Peek() {
+			qrExpanded.Set(false)
+		}
+	})
+
+	renderPhoneMicQRDialog(s, msg, qrExpanded, canRotate)
 
 	shouldShowBody := func() bool {
 		if alwaysExpanded || expanded.Get() || !hasLocalMic.Get() {
@@ -293,7 +321,11 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 				renderPhoneMicConnected(s, lang, msg)
 			}, func() {
 				mygoui.Show(func() bool { return s.phoneState.Get().Invite != "" }, func() {
-					renderPhoneMicInvite(s, msg)
+					renderPhoneMicInvite(s, msg, func() {
+						if st := s.phoneState.Peek(); !st.Connected && st.Invite != "" {
+							qrExpanded.Set(true)
+						}
+					})
 				}, func() {
 					renderPhoneMicDisconnected(s, msg)
 				})
@@ -403,7 +435,7 @@ func renderPhoneMicDisconnected(s *appState, msg func(string, ...any) string) {
 	})
 }
 
-func renderPhoneMicInvite(s *appState, msg func(string, ...any) string) {
+func renderPhoneMicInvite(s *appState, msg func(string, ...any) string, onEnlarge func()) {
 	_, canRotate := s.phoneMicRotator()
 
 	mygoui.Row().Style(
@@ -413,16 +445,43 @@ func renderPhoneMicInvite(s *appState, msg func(string, ...any) string) {
 		style.Padding(14, 16),
 		style.Gap(18),
 	).Children(func() {
-		// High-contrast white rounded card frame around QR code
-		mygoui.Box().Style(
-			style.Padding(10),
-			style.Radius(12),
-			style.Background(style.Hex("#FFFFFF")),
-			style.BorderWidth(1),
-			style.BorderColor(style.LightDark(style.RGBA(15, 23, 42, 0.08), style.RGBA(255, 255, 255, 0.14))),
-			style.NoShrink(true),
-		).Children(func() {
-			renderPhoneQR(s, msg("qr"))
+		// Clickable high-contrast white rounded QR card with enlarge hint below
+		mygoui.Column().Style(style.Align(style.Center), style.Gap(6), style.NoShrink(true)).Children(func() {
+			mygoui.ButtonBase().
+				Label(msg("qr")).
+				OnClick(onEnlarge).
+				Style(
+					style.Padding(10),
+					style.Radius(12),
+					style.Background(style.Hex("#FFFFFF")),
+					style.BorderWidth(1),
+					style.BorderColor(style.LightDark(style.RGBA(15, 23, 42, 0.08), style.RGBA(255, 255, 255, 0.14))),
+					style.Shadow(qrCardShadows),
+					style.Cursor(style.CursorPointer),
+					mygoui.Animate(&mygoui.Transition{
+						Animation: mygoui.Snappy,
+						Colors:    true,
+						Shadow:    true,
+						Pose:      true,
+					}),
+					style.Hover(
+						style.BorderColor(style.Palette.Accent.Alpha(0.60)),
+						style.Shadow(qrCardHoverShadows),
+						style.Scale(1.02),
+					),
+					style.Pressed(
+						style.Scale(0.98),
+					),
+				).
+				Children(func() {
+					renderPhoneQR(s, "", 136)
+				})
+
+			mygoui.Text(msg("clickToEnlarge")).Style(
+				style.FontSize(11),
+				style.FontWeight(style.Medium),
+				style.TextColor(style.Palette.TextMuted),
+			)
 		})
 
 		mygoui.Column().Style(style.Grow(1), style.Width(0), style.Gap(12), style.Align(style.Start), style.Justify(style.Center)).Children(func() {
@@ -449,8 +508,135 @@ func renderPhoneMicInvite(s *appState, msg func(string, ...any) string) {
 	})
 }
 
-func renderPhoneQR(s *appState, label string) {
-	box := mygoui.Box().Label(label).Style(style.Width(136), style.Height(136), style.NoShrink(true))
+func renderPhoneMicQRDialog(
+	s *appState,
+	msg func(string, ...any) string,
+	qrExpanded *mygoui.Signal[bool],
+	canRotate bool,
+) {
+	icons := getIcons()
+
+	mygoui.DialogBase(qrExpanded, func(backdrop, panel mygoui.Element) {
+		backdrop.Style(
+			style.Padding(24),
+			style.Background(style.RGBA(0, 0, 0, 0.54)),
+		)
+		panel.Label(msg("zoomTitle")).Style(
+			style.Width(406),
+			style.MaxWidth(style.Fill),
+			style.Padding(20, 24),
+			style.Gap(16),
+			style.Radius(18),
+			style.BorderWidth(1),
+			style.BorderColor(style.Palette.Border),
+			style.Background(style.Palette.Surface),
+			style.Shadow(qrDialogShadows),
+			style.Align(style.Center),
+			mygoui.Animate(&mygoui.Transition{
+				Animation: mygoui.Snappy,
+				Opacity:   true,
+				Pose:      true,
+			}),
+			style.Enter(style.Scale(0.92), style.Opacity(0)),
+			style.Exit(style.Scale(0.95), style.Opacity(0)),
+		)
+
+		// Top header: title + optional local host info + close button
+		mygoui.Row().Style(
+			style.Width(style.Fill),
+			style.Direction(style.Horizontal),
+			style.Align(style.Start),
+			style.Justify(style.SpaceBetween),
+			style.Gap(12),
+		).Children(func() {
+			mygoui.Column().Style(style.Gap(3), style.Grow(1), style.Width(0)).Children(func() {
+				mygoui.Text(msg("zoomTitle")).Style(
+					style.FontSize(16),
+					style.FontWeight(style.Semibold),
+					style.TextColor(style.Palette.Text),
+				)
+				mygoui.Show(func() bool { return formatPhoneMicHostInfo(s.phoneState.Get()) != "" }, func() {
+					mygoui.Text(func() string {
+						return msg("localHost", formatPhoneMicHostInfo(s.phoneState.Get()))
+					}).Style(
+						style.FontSize(12),
+						style.FontFeatures("tnum"),
+						style.TextColor(style.Palette.TextMuted),
+					)
+				})
+			})
+
+			mygoui.ButtonBase().
+				Label(msg("closeQR")).
+				OnClick(func() { qrExpanded.Set(false) }).
+				Style(
+					style.Width(30),
+					style.Height(30),
+					style.Radius(15),
+					style.Align(style.Center),
+					style.Justify(style.Center),
+					style.NoShrink(true),
+					style.Background(style.LightDark(style.RGBA(15, 23, 42, 0.05), style.RGBA(255, 255, 255, 0.08))),
+					style.TextColor(style.Palette.TextMuted),
+					style.Cursor(style.CursorPointer),
+					style.Hover(
+						style.Background(style.LightDark(style.RGBA(15, 23, 42, 0.10), style.RGBA(255, 255, 255, 0.14))),
+						style.TextColor(style.Palette.Text),
+					),
+					style.Pressed(style.Scale(0.94)),
+				).
+				Children(func() {
+					mygoui.Icon(icons.close).Style(style.Width(14), style.Height(14))
+				})
+		})
+
+		// Middle: pure white rounded quiet-zone frame around 320x320 QR code
+		mygoui.Box().Style(
+			style.Padding(18),
+			style.Radius(16),
+			style.Background(style.Hex("#FFFFFF")),
+			style.BorderWidth(1),
+			style.BorderColor(style.LightDark(style.RGBA(15, 23, 42, 0.08), style.RGBA(255, 255, 255, 0.14))),
+			style.NoShrink(true),
+		).Children(func() {
+			renderPhoneQR(s, "", 320)
+		})
+
+		// Bottom: compact action row + subtle dismiss hint
+		mygoui.Column().Style(style.Width(style.Fill), style.Align(style.Center), style.Gap(10)).Children(func() {
+			mygoui.Row().Style(
+				style.Direction(style.Horizontal),
+				style.Align(style.Center),
+				style.Justify(style.Center),
+				style.Gap(10),
+				style.Wrap(true),
+			).Children(func() {
+				mygoui.PrimaryButton(msg("copy")).
+					Label(msg("copy")).
+					OnClick(func() { s.copyText(s.phoneState.Peek().Invite) })
+				if canRotate {
+					mygoui.Button(msg("refreshQR")).
+						Label(msg("refreshQR")).
+						Style(style.Padding(6, 12)).
+						Disabled(s.phoneBusy.Get).
+						OnClick(s.rotatePhoneMic)
+				}
+			})
+
+			mygoui.Text(msg("zoomHint")).Style(
+				style.FontSize(11.5),
+				style.TextColor(style.Palette.TextMuted),
+				style.TextAlign(style.Center),
+			)
+		})
+	})
+}
+
+func renderPhoneQR(s *appState, label string, size float32) {
+	box := mygoui.Box().Style(style.Width(size), style.Height(size), style.NoShrink(true))
+	if label != "" {
+		box.Label(label)
+	}
 	mygoui.Effect(func() {
 		st := s.phoneState.Get()
 		_ = st.Invite
@@ -467,9 +653,9 @@ func renderPhoneQR(s *appState, label string) {
 		if cell < 1 {
 			cell = 1
 		}
-		size := cell * float32(len(matrix))
-		x := float32(math.Floor(float64(rect.X + (rect.W-size)/2)))
-		y := float32(math.Floor(float64(rect.Y + (rect.H-size)/2)))
+		qrSize := cell * float32(len(matrix))
+		x := float32(math.Floor(float64(rect.X + (rect.W-qrSize)/2)))
+		y := float32(math.Floor(float64(rect.Y + (rect.H-qrSize)/2)))
 		ink := style.Hex("#0F172A")
 		for row, modules := range matrix {
 			for col, dark := range modules {
