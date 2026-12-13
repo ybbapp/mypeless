@@ -1,0 +1,239 @@
+package screen
+
+import (
+	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+	"unsafe"
+
+	"github.com/ebitengine/purego"
+	"github.com/ebitengine/purego/objc"
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+type cmTime struct {
+	Value int64
+	Scale int32
+	Flags uint32
+	Epoch int64
+}
+
+type parameterFunc func(uintptr, int, **byte, *int, *int, *int32) int32
+
+var vt struct {
+	create              func(uintptr, int32, int32, uint32, objc.ID, uintptr, uintptr, uintptr, uintptr, *uintptr) int32
+	encode              func(uintptr, uintptr, cmTime, cmTime, objc.ID, uintptr, *uint32) int32
+	set                 func(uintptr, objc.ID, objc.ID) int32
+	invalidate, release func(uintptr)
+	data, format, image func(uintptr) uintptr
+	length              func(uintptr) int
+	copyData            func(uintptr, int, int, *byte) int32
+	h264, hevc          parameterFunc
+	callback            uintptr
+	keys                map[string]objc.ID
+}
+
+func framework(name string) (uintptr, error) {
+	return purego.Dlopen("/System/Library/Frameworks/"+name+".framework/"+name, purego.RTLD_NOW|purego.RTLD_GLOBAL)
+}
+
+func send[Result any](object objc.ID, selector string, args ...any) Result {
+	return objc.Send[Result](object, objc.RegisterName(selector), args...)
+}
+
+func class(name string) objc.ID { return objc.ID(objc.GetClass(name)) }
+
+func autoreleasePool() func() {
+	runtime.LockOSThread()
+	pool := send[objc.ID](class("NSAutoreleasePool"), "new")
+	return func() { send[objc.ID](pool, "drain"); runtime.UnlockOSThread() }
+}
+
+func constant(handle uintptr, name string) (objc.ID, error) {
+	address, err := purego.Dlsym(handle, name)
+	if err != nil {
+		return 0, err
+	}
+	var read func(*objc.ID, uintptr, uintptr) uintptr
+	purego.RegisterLibFunc(&read, purego.RTLD_DEFAULT, "memcpy")
+	var value objc.ID
+	read(&value, address, unsafe.Sizeof(value))
+	return value, nil
+}
+
+var loadVideo = sync.OnceValue(func() error {
+	video, err := framework("VideoToolbox")
+	if err != nil {
+		return err
+	}
+	media, err := framework("CoreMedia")
+	if err != nil {
+		return err
+	}
+	purego.RegisterLibFunc(&vt.create, video, "VTCompressionSessionCreate")
+	purego.RegisterLibFunc(&vt.encode, video, "VTCompressionSessionEncodeFrame")
+	purego.RegisterLibFunc(&vt.set, video, "VTSessionSetProperty")
+	purego.RegisterLibFunc(&vt.invalidate, video, "VTCompressionSessionInvalidate")
+	purego.RegisterLibFunc(&vt.release, purego.RTLD_DEFAULT, "CFRelease")
+	purego.RegisterLibFunc(&vt.data, media, "CMSampleBufferGetDataBuffer")
+	purego.RegisterLibFunc(&vt.image, media, "CMSampleBufferGetImageBuffer")
+	purego.RegisterLibFunc(&vt.format, media, "CMSampleBufferGetFormatDescription")
+	purego.RegisterLibFunc(&vt.length, media, "CMBlockBufferGetDataLength")
+	purego.RegisterLibFunc(&vt.copyData, media, "CMBlockBufferCopyDataBytes")
+	purego.RegisterLibFunc(&vt.h264, media, "CMVideoFormatDescriptionGetH264ParameterSetAtIndex")
+	purego.RegisterLibFunc(&vt.hevc, media, "CMVideoFormatDescriptionGetHEVCParameterSetAtIndex")
+	vt.keys = make(map[string]objc.ID)
+	for _, key := range []string{"RealTime", "AllowFrameReordering", "ProfileLevel", "MaxKeyFrameInterval", "MaxKeyFrameIntervalDuration", "AverageBitRate", "ExpectedFrameRate", "kVTProfileLevel_H264_Baseline_AutoLevel", "kVTProfileLevel_HEVC_Main_AutoLevel", "kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder", "kVTEncodeFrameOptionKey_ForceKeyFrame"} {
+		symbol := key
+		if key[0] != 'k' {
+			symbol = "kVTCompressionPropertyKey_" + key
+		}
+		vt.keys[key], err = constant(video, symbol)
+		if err != nil {
+			return err
+		}
+	}
+	vt.callback = purego.NewCallback(encodedFrame)
+	return nil
+})
+
+var encoders sync.Map
+var nextEncoder atomic.Uint64
+
+type encoder struct {
+	session, id   uintptr
+	codec         domain.ScreenCodec
+	busy, force   atomic.Bool
+	started, last time.Time
+	output        func(domain.ScreenSample)
+	failed        func(error)
+}
+
+func boolean(value bool) objc.ID { return send[objc.ID](class("NSNumber"), "numberWithBool:", value) }
+func option(key string) objc.ID {
+	return send[objc.ID](class("NSDictionary"), "dictionaryWithObject:forKey:", boolean(true), vt.keys[key])
+}
+
+func newEncoder(status domain.ScreenStreamStatus, output func(domain.ScreenSample), failed func(error)) (*encoder, error) {
+	if err := loadVideo(); err != nil {
+		return nil, err
+	}
+	defer autoreleasePool()()
+	codec, profile := uint32(0x61766331), "kVTProfileLevel_H264_Baseline_AutoLevel"
+	if status.Codec == domain.ScreenCodecHEVC {
+		codec, profile = 0x68766331, "kVTProfileLevel_HEVC_Main_AutoLevel"
+	}
+	enc := &encoder{id: uintptr(nextEncoder.Add(1)), codec: status.Codec, started: time.Now(), output: output, failed: failed}
+	spec := option("kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder")
+	if code := vt.create(0, int32(status.Width), int32(status.Height), codec, spec, 0, 0, vt.callback, enc.id, &enc.session); code != 0 {
+		return nil, fmt.Errorf("VTCompressionSessionCreate: %d", code)
+	}
+	for key, value := range map[string]objc.ID{"RealTime": boolean(true), "AllowFrameReordering": boolean(false), "ProfileLevel": vt.keys[profile], "MaxKeyFrameIntervalDuration": send[objc.ID](class("NSNumber"), "numberWithDouble:", 2.0)} {
+		if code := vt.set(enc.session, vt.keys[key], value); code != 0 {
+			enc.close()
+			return nil, fmt.Errorf("VT %s: %d", key, code)
+		}
+	}
+	if err := enc.configure(status); err != nil {
+		enc.close()
+		return nil, err
+	}
+	enc.force.Store(true)
+	encoders.Store(enc.id, enc)
+	return enc, nil
+}
+
+func (enc *encoder) configure(status domain.ScreenStreamStatus) error {
+	defer autoreleasePool()()
+	for key, value := range map[string]int{"AverageBitRate": bitrate(status), "ExpectedFrameRate": status.FPS, "MaxKeyFrameInterval": status.FPS * 2} {
+		number := send[objc.ID](class("NSNumber"), "numberWithInt:", int32(value))
+		if code := vt.set(enc.session, vt.keys[key], number); code != 0 {
+			return fmt.Errorf("VT %s: %d", key, code)
+		}
+	}
+	return nil
+}
+
+func (enc *encoder) close() {
+	encoders.Delete(enc.id)
+	vt.invalidate(enc.session)
+	vt.release(enc.session)
+}
+
+func (enc *encoder) submit(pixel uintptr, now time.Time, fps int) {
+	if skipFrame(enc.last, now, fps, enc.busy.Load()) {
+		return
+	}
+	enc.busy.Store(true)
+	var options objc.ID
+	if enc.force.Swap(false) {
+		options = option("kVTEncodeFrameOptionKey_ForceKeyFrame")
+	}
+	elapsed := now.Sub(enc.last)
+	if enc.last.IsZero() {
+		elapsed = time.Second / time.Duration(fps)
+	}
+	enc.last = now
+	pts := cmTime{Value: now.Sub(enc.started).Nanoseconds(), Scale: 1000000000, Flags: 1}
+	duration := cmTime{Value: 1, Scale: int32(fps), Flags: 1}
+	var flags uint32
+	if code := vt.encode(enc.session, pixel, pts, duration, options, uintptr(elapsed), &flags); code != 0 {
+		enc.busy.Store(false)
+		enc.failed(fmt.Errorf("VT encode: %d", code))
+	} else if flags&2 != 0 {
+		enc.force.Store(true)
+		enc.busy.Store(false)
+	}
+}
+
+func encodedFrame(id, elapsed uintptr, code int32, flags uint32, buffer uintptr) {
+	value, ok := encoders.Load(id)
+	if !ok {
+		return
+	}
+	enc := value.(*encoder)
+	defer enc.busy.Store(false)
+	if code != 0 {
+		enc.failed(fmt.Errorf("VT output: %d", code))
+		return
+	}
+	if flags&2 != 0 || buffer == 0 {
+		enc.force.Store(true)
+		return
+	}
+	sample, err := enc.unpack(buffer)
+	if err != nil {
+		enc.failed(err)
+		return
+	}
+	sample.Duration = time.Duration(elapsed)
+	enc.output(sample)
+}
+
+func (enc *encoder) unpack(buffer uintptr) (domain.ScreenSample, error) {
+	block, format := vt.data(buffer), vt.format(buffer)
+	if block == 0 || format == 0 {
+		return domain.ScreenSample{}, invalidNAL
+	}
+	data := make([]byte, vt.length(block))
+	if len(data) == 0 || vt.copyData(block, 0, len(data), &data[0]) != 0 {
+		return domain.ScreenSample{}, invalidNAL
+	}
+	get, count := vt.h264, 2
+	if enc.codec == domain.ScreenCodecHEVC {
+		get, count = vt.hevc, 3
+	}
+	var parameters [][]byte
+	for index := range count {
+		var pointer *byte
+		var size int
+		var length int32
+		if get(format, index, &pointer, &size, nil, &length) != 0 || pointer == nil || length != 4 {
+			return domain.ScreenSample{}, invalidNAL
+		}
+		parameters = append(parameters, unsafe.Slice(pointer, size))
+	}
+	return annexB(enc.codec, data, parameters)
+}

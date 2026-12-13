@@ -1,0 +1,274 @@
+package phonemic
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+
+	"github.com/pion/rtcp"
+	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v4/pkg/media"
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+type screenTrack struct {
+	track *webrtc.TrackLocalStaticSample
+	codec domain.ScreenCodec
+}
+
+func (s *Service) reserveScreen(p *peer) error {
+	for _, transceiver := range p.pc.GetTransceivers() {
+		if transceiver.Kind() != webrtc.RTPCodecTypeVideo || transceiver.Receiver() == nil {
+			continue
+		}
+		offered := transceiver.Receiver().GetParameters().Codecs
+		for _, mime := range []string{webrtc.MimeTypeH265, webrtc.MimeTypeH264} {
+			for _, codec := range offered {
+				if !strings.EqualFold(codec.MimeType, mime) {
+					continue
+				}
+				if err := transceiver.SetCodecPreferences([]webrtc.RTPCodecParameters{codec}); err != nil {
+					return err
+				}
+				track, err := webrtc.NewTrackLocalStaticSample(codec.RTPCodecCapability, "screen", "mypeless-screen")
+				if err != nil {
+					return err
+				}
+				sender, err := p.pc.AddTrack(track)
+				if err != nil {
+					return err
+				}
+				video := screenTrack{track: track, codec: domain.ScreenCodecHEVC}
+				if mime == webrtc.MimeTypeH264 {
+					video.codec = domain.ScreenCodecH264
+				}
+				s.remote.mu.Lock()
+				p.video = video
+				s.remote.mu.Unlock()
+				go s.readScreenFeedback(p, sender)
+				return nil
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Service) readScreenFeedback(p *peer, sender *webrtc.RTPSender) {
+	for {
+		packets, _, err := sender.ReadRTCP()
+		if err != nil {
+			return
+		}
+		for _, packet := range packets {
+			switch packet.(type) {
+			case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+				s.remote.mu.Lock()
+				screen := &s.remote.screen
+				if screen.peer == p && screen.running() && p.ctx.Err() == nil {
+					screen.streamer.RequestKeyframe()
+				}
+				s.remote.mu.Unlock()
+			}
+		}
+	}
+}
+
+type screenSession struct {
+	streamer   domain.ScreenStreamer
+	peer       *peer
+	permission bool
+	cancel     context.CancelFunc
+	started    chan struct{}
+}
+
+func (screen *screenSession) running() bool {
+	select {
+	case <-screen.started:
+		return screen.cancel != nil
+	default:
+		return false
+	}
+}
+
+func (s *Service) SetScreenStreamer(streamer domain.ScreenStreamer) {
+	s.remote.mu.Lock()
+	defer s.remote.mu.Unlock()
+	s.stopScreenLocked()
+	s.remote.screen = screenSession{streamer: streamer}
+	s.mu.Lock()
+	current := s.remotePeerLocked()
+	s.mu.Unlock()
+	s.syncScreenLocked(current)
+}
+
+func (s *Service) SetScreenPermission(granted bool) {
+	s.remote.mu.Lock()
+	defer s.remote.mu.Unlock()
+	screen := &s.remote.screen
+	if screen.permission == granted {
+		return
+	}
+	screen.permission = granted
+	if !granted && screen.cancel != nil {
+		s.stopScreenLocked()
+		return
+	}
+	screen.sendState()
+}
+
+func (s *Service) syncScreenLocked(current *peer) {
+	screen := &s.remote.screen
+	if screen.peer != current {
+		s.stopScreenLocked()
+		screen.peer = current
+		if current != nil && screen.streamer != nil {
+			screen.permission = screen.streamer.HasPermission()
+		}
+		screen.sendState()
+	}
+	if !s.remote.enabled {
+		s.stopScreenLocked()
+	}
+}
+
+func sendScreenState(p *peer, available, permission bool, status domain.ScreenStreamStatus) {
+	data, _ := json.Marshal(map[string]any{"type": "screen-state", "active": status.Active, "available": available, "permission": permission, "codec": status.Codec, "width": status.Width, "height": status.Height, "fps": status.FPS, "tier": status.Tier})
+	_ = p.control.SendText(string(data))
+}
+
+func (screen *screenSession) sendState() {
+	if screen.peer == nil || screen.streamer == nil {
+		return
+	}
+	var status domain.ScreenStreamStatus
+	if screen.running() {
+		status = screen.streamer.Status()
+	}
+	sendScreenState(screen.peer, screen.peer.video.track != nil, screen.permission, status)
+}
+
+func (s *Service) updateScreen(ctx context.Context, status domain.ScreenStreamStatus) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	s.state.ScreenSharing = status.Active
+	s.state.ScreenCodec = string(status.Codec)
+	s.state.ScreenWidth, s.state.ScreenHeight, s.state.ScreenFPS = status.Width, status.Height, status.FPS
+	s.notifyLocked()
+}
+
+func (s *Service) StopScreenShare() {
+	s.remote.mu.Lock()
+	defer s.remote.mu.Unlock()
+	s.stopScreenLocked()
+}
+
+func (s *Service) stopScreenLocked() {
+	screen := &s.remote.screen
+	if screen.cancel == nil {
+		return
+	}
+	screen.cancel()
+	screen.cancel = nil
+	s.updateScreen(context.Background(), domain.ScreenStreamStatus{})
+	<-screen.started
+	screen.started = nil
+	_ = screen.streamer.Stop()
+	screen.sendState()
+}
+
+func screenError(dc *webrtc.DataChannel, code string) {
+	data, _ := json.Marshal(map[string]string{"type": "remote-error", "code": code})
+	_ = dc.SendText(string(data))
+}
+
+func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel, msg remoteCommand) {
+	s.remote.mu.Lock()
+	defer s.remote.mu.Unlock()
+	s.mu.Lock()
+	valid := s.room == room && s.remotePeerLocked() == p && p.control == dc
+	s.mu.Unlock()
+	if !valid {
+		return
+	}
+	s.syncScreenLocked(p)
+	screen := &s.remote.screen
+	switch {
+	case msg.Action == "stop":
+		s.stopScreenLocked()
+	case screen.cancel != nil && !screen.running():
+		return
+	case msg.Type == "screen-stats":
+		if screen.cancel != nil {
+			screen.streamer.UpdateStats(msg.Stats)
+		}
+	case msg.Action == "keyframe":
+		if screen.cancel != nil {
+			screen.streamer.RequestKeyframe()
+		}
+	case !s.remote.enabled:
+		screenError(dc, "disabled")
+	case screen.streamer == nil || p.video.track == nil:
+		screenError(dc, "screen_unavailable")
+	case !screen.streamer.HasPermission():
+		screen.permission = false
+		screenError(dc, "screen_permission_required")
+		if screen.cancel != nil {
+			s.stopScreenLocked()
+		} else {
+			screen.sendState()
+		}
+	case screen.cancel != nil:
+		screen.sendState()
+	default:
+		s.startScreenLocked(p)
+	}
+}
+
+func (s *Service) startScreenLocked(p *peer) {
+	screen := &s.remote.screen
+	ctx, cancel := context.WithCancel(p.ctx)
+	screen.cancel, screen.permission = cancel, true
+	screen.started = make(chan struct{})
+	go s.startScreen(ctx, p, screen.streamer, screen.started)
+}
+
+func (s *Service) startScreen(ctx context.Context, p *peer, streamer domain.ScreenStreamer, started chan struct{}) {
+	video := p.video
+	err := streamer.Start(ctx, video.codec, func(sample domain.ScreenSample) {
+		if ctx.Err() == nil {
+			_ = video.track.WriteSample(media.Sample{Data: sample.Data, Duration: sample.Duration})
+		}
+	}, func(status domain.ScreenStreamStatus) {
+		if ctx.Err() != nil {
+			return
+		}
+		if !status.Active {
+			go func() {
+				s.remote.mu.Lock()
+				defer s.remote.mu.Unlock()
+				if ctx.Err() == nil {
+					screenError(p.control, "screen_unavailable")
+					s.stopScreenLocked()
+				}
+			}()
+			return
+		}
+		s.updateScreen(ctx, status)
+		if ctx.Err() == nil {
+			sendScreenState(p, true, true, status)
+		}
+	})
+	close(started)
+	if err != nil {
+		s.remote.mu.Lock()
+		defer s.remote.mu.Unlock()
+		if ctx.Err() != nil {
+			return
+		}
+		screenError(p.control, "screen_unavailable")
+		s.stopScreenLocked()
+	}
+}

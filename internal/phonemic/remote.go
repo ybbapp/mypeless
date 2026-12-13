@@ -17,6 +17,7 @@ import (
 )
 
 type remoteSession struct {
+	screen                 screenSession
 	mu                     sync.Mutex
 	desktop                domain.RemoteDesktop
 	dictate                func(context.Context, domain.RemoteDictationAction) error
@@ -90,6 +91,7 @@ func (s *Service) syncRemoteLocked(changed bool) {
 	s.mu.Lock()
 	current, input := s.remotePeerLocked(), s.state.InputChannel
 	s.mu.Unlock()
+	s.syncScreenLocked(current)
 	if current == nil || remote.desktop == nil {
 		remote.reset()
 		return
@@ -163,6 +165,7 @@ func (limit *inputLimit) allow(now time.Time, maximum int) bool {
 }
 
 type remoteCommand struct {
+	Stats                       domain.ScreenClientStats
 	Type                        string
 	Muted                       bool
 	Button                      domain.RemoteMouseButton
@@ -189,6 +192,15 @@ func parseControl(data []byte) (remoteCommand, bool) {
 	}
 	valid := false
 	switch msg.Type {
+	case "screen":
+		valid = values.take("action", &msg.Action) && (msg.Action == "start" || msg.Action == "stop" || msg.Action == "keyframe")
+	case "screen-stats":
+		stats := &msg.Stats
+		valid = values.take("fps", &stats.FPS) && stats.FPS >= 0 && stats.FPS <= 240 &&
+			values.take("dropped", &stats.Dropped) && stats.Dropped >= 0 && stats.Dropped <= 100000 &&
+			values.take("rttMs", &stats.RTTMs) && stats.RTTMs >= 0 && stats.RTTMs <= 60000 &&
+			values.take("width", &stats.Width) && stats.Width >= 0 && stats.Width <= 16384 &&
+			values.take("height", &stats.Height) && stats.Height >= 0 && stats.Height <= 16384
 	case "mute-state":
 		valid = values.take("muted", &msg.Muted)
 	case "mouse-down", "mouse-up", "mouse-click":

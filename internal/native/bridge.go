@@ -327,6 +327,7 @@ func (b *bridge) Permissions(ctx context.Context) (domain.PermissionStatus, erro
 		Accessibility:     d.permission(domain.PermissionAccessibility),
 		InputMonitoring:   d.permission(domain.PermissionInputMonitoring),
 		SpeechRecognition: d.permission(domain.PermissionSpeechRecognition),
+		ScreenRecording:   d.permission(domain.PermissionScreenRecording),
 	}, ctx.Err()
 }
 
@@ -346,6 +347,7 @@ var privacyPanes = map[domain.Permission]string{
 	domain.PermissionAccessibility:     "Privacy_Accessibility",
 	domain.PermissionInputMonitoring:   "Privacy_ListenEvent",
 	domain.PermissionSpeechRecognition: "Privacy_SpeechRecognition",
+	domain.PermissionScreenRecording:   "Privacy_ScreenCapture",
 }
 
 func (b *bridge) OpenPermissionSettings(ctx context.Context, p domain.Permission) error {

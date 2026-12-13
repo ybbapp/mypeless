@@ -83,7 +83,17 @@ func lanPeerConnection() (*webrtc.PeerConnection, error) {
 	settings.SetIncludeLoopbackCandidate(true)
 	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6})
 	settings.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
-	return webrtc.NewAPI(webrtc.WithSettingEngine(settings)).NewPeerConnection(webrtc.Configuration{})
+	engine := &webrtc.MediaEngine{}
+	feedback := []webrtc.RTCPFeedback{{Type: "nack"}, {Type: "nack", Parameter: "pli"}, {Type: "ccm", Parameter: "fir"}}
+	for _, codec := range []webrtc.RTPCodecParameters{
+		{PayloadType: 116, RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH265, ClockRate: 90000, RTCPFeedback: feedback}},
+		{PayloadType: 106, RTPCodecCapability: webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000, SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f", RTCPFeedback: feedback}},
+	} {
+		if err := engine.RegisterCodec(codec, webrtc.RTPCodecTypeVideo); err != nil {
+			return nil, err
+		}
+	}
+	return webrtc.NewAPI(webrtc.WithSettingEngine(settings), webrtc.WithMediaEngine(engine)).NewPeerConnection(webrtc.Configuration{})
 }
 
 func candidateAddress(raw string) (string, bool) {
@@ -108,8 +118,31 @@ func filterOffer(raw string) (string, []webrtc.ICECandidateInit, error) {
 	if err := offer.UnmarshalString(raw); err != nil {
 		return "", nil, err
 	}
-	if len(offer.MediaDescriptions) != 1 || offer.MediaDescriptions[0].MediaName.Media != "application" {
-		return "", nil, errors.New("expected only a phone microphone data channel")
+	var applications, videos int
+	for _, media := range offer.MediaDescriptions {
+		switch media.MediaName.Media {
+		case "application":
+			applications++
+		case "video":
+			videos++
+			directions := 0
+			for _, attribute := range media.Attributes {
+				switch attribute.Key {
+				case "recvonly":
+					directions++
+				case "sendrecv", "sendonly", "inactive":
+					return "", nil, errors.New("expected receive-only video")
+				}
+			}
+			if directions != 1 {
+				return "", nil, errors.New("expected receive-only video")
+			}
+		default:
+			return "", nil, errors.New("unexpected phone media")
+		}
+	}
+	if applications != 1 || videos > 1 {
+		return "", nil, errors.New("unexpected phone media count")
 	}
 	var candidates []webrtc.ICECandidateInit
 	strip := func(attributes []sdp.Attribute) []sdp.Attribute {
@@ -128,8 +161,9 @@ func filterOffer(raw string) (string, []webrtc.ICECandidateInit, error) {
 		return filtered
 	}
 	offer.Attributes = strip(offer.Attributes)
-	media := offer.MediaDescriptions[0]
-	media.Attributes = strip(media.Attributes)
+	for _, media := range offer.MediaDescriptions {
+		media.Attributes = strip(media.Attributes)
+	}
 	clean, err := offer.Marshal()
 	return string(clean), candidates, err
 }

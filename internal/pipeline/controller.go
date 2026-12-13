@@ -653,6 +653,8 @@ func setPermissionField(status *domain.PermissionStatus, perm domain.Permission,
 		status.InputMonitoring = state
 	case domain.PermissionSpeechRecognition:
 		status.SpeechRecognition = state
+	case domain.PermissionScreenRecording:
+		status.ScreenRecording = state
 	}
 }
 
