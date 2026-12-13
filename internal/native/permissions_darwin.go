@@ -42,6 +42,8 @@ func permissionGranted(granted bool) domain.PermissionState {
 func (d *macDesktop) permission(p domain.Permission) domain.PermissionState {
 	a := d.api
 	switch p {
+	case domain.PermissionScreenRecording:
+		return permissionGranted(a.preflightScreen())
 	case domain.PermissionAccessibility:
 		return permissionGranted(a.axTrusted())
 	case domain.PermissionInputMonitoring:
@@ -70,6 +72,8 @@ func (d *macDesktop) requestPermission(ctx context.Context, p domain.Permission)
 		return state, nil
 	}
 	switch p {
+	case domain.PermissionScreenRecording:
+		return permissionGranted(d.api.requestScreen()), ctx.Err()
 	case domain.PermissionAccessibility:
 		defer autoreleasePool()()
 		yes := send[objc.ID](class("NSNumber"), "numberWithBool:", true)

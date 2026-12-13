@@ -22,6 +22,7 @@ type signalMessage struct {
 }
 
 type peer struct {
+	video       screenTrack
 	pc          *webrtc.PeerConnection
 	pending     []webrtc.ICECandidateInit // signaling loop only
 	pcm         *webrtc.DataChannel       // remaining fields guarded by Service.mu
@@ -376,6 +377,9 @@ func (s *Service) answer(p *peer, sdp string) (string, error) {
 	if err := p.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: sdp}); err != nil {
 		return "", err
 	}
+	if err := s.reserveScreen(p); err != nil {
+		return "", err
+	}
 	pending := p.pending
 	p.pending = nil
 	for _, candidate := range pending {
@@ -578,9 +582,13 @@ func (s *Service) receiveControl(room *pairing, p *peer, dc *webrtc.DataChannel,
 	}
 	if msg.Type != "mute-state" {
 		s.mu.Lock()
-		allowed := msg.Type == "mouse-up" || p.controlRate.allow(time.Now(), 60)
+		allowed := msg.Type == "mouse-up" || msg.Type == "screen" && msg.Action == "stop" || p.controlRate.allow(time.Now(), 60)
 		s.mu.Unlock()
 		if !allowed {
+			return
+		}
+		if msg.Type == "screen" || msg.Type == "screen-stats" {
+			s.dispatchScreen(room, p, dc, msg)
 			return
 		}
 		s.dispatchRemote(room, p, dc, msg)

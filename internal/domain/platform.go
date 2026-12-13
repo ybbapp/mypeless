@@ -117,6 +117,7 @@ const (
 	PermissionAccessibility     Permission = "accessibility"
 	PermissionInputMonitoring   Permission = "input_monitoring"
 	PermissionSpeechRecognition Permission = "speech_recognition"
+	PermissionScreenRecording   Permission = "screen_recording"
 )
 
 type PermissionState string
@@ -135,6 +136,7 @@ type PermissionStatus struct {
 	Accessibility     PermissionState
 	InputMonitoring   PermissionState
 	SpeechRecognition PermissionState
+	ScreenRecording   PermissionState
 }
 
 // NativeBridge mediates native desktop services. SelectedText returns an empty

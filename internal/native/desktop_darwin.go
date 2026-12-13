@@ -32,6 +32,8 @@ type macAPI struct {
 	axValueDecode    func(uintptr, uint32, *axRange) bool
 	axValueCreate    func(uint32, *axRange) uintptr
 	preflightListen  func() bool
+	preflightScreen  func() bool
+	requestScreen    func() bool
 	requestListen    func() bool
 	createKey        func(uintptr, uint16, bool) uintptr
 	setFlags         func(uintptr, uint64)
@@ -91,6 +93,8 @@ var loadMacAPI = sync.OnceValues(func() (*macAPI, error) {
 	purego.RegisterLibFunc(&a.axValueDecode, ax, "AXValueGetValue")
 	purego.RegisterLibFunc(&a.axValueCreate, ax, "AXValueCreate")
 	purego.RegisterLibFunc(&a.preflightListen, cg, "CGPreflightListenEventAccess")
+	purego.RegisterLibFunc(&a.preflightScreen, cg, "CGPreflightScreenCaptureAccess")
+	purego.RegisterLibFunc(&a.requestScreen, cg, "CGRequestScreenCaptureAccess")
 	purego.RegisterLibFunc(&a.requestListen, cg, "CGRequestListenEventAccess")
 	purego.RegisterLibFunc(&a.createKey, cg, "CGEventCreateKeyboardEvent")
 	purego.RegisterLibFunc(&a.setFlags, cg, "CGEventSetFlags")

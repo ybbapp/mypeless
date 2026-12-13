@@ -2,6 +2,11 @@ package domain
 
 // PhoneMicState describes a direct, LAN-only phone microphone connection.
 type PhoneMicState struct {
+	ScreenSharing bool
+	ScreenCodec   string
+	ScreenFPS     int
+	ScreenWidth   int
+	ScreenHeight  int
 	RemoteEnabled bool
 	InputChannel  bool
 	DeviceID      string

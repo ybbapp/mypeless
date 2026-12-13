@@ -1,0 +1,229 @@
+package phonemic
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/pion/rtcp"
+	"github.com/pion/webrtc/v4"
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+type fakeScreen struct {
+	permission    atomic.Bool
+	starts, stops atomic.Int32
+	status        domain.ScreenStreamStatus
+	notify        func(domain.ScreenStreamStatus)
+	keys          chan bool
+}
+
+func (fake *fakeScreen) HasPermission() bool { return fake.permission.Load() }
+func (*fakeScreen) RequestPermission() bool  { panic("unexpected permission prompt") }
+func (fake *fakeScreen) Start(ctx context.Context, codec domain.ScreenCodec, sample func(domain.ScreenSample), notify func(domain.ScreenStreamStatus)) error {
+	fake.starts.Add(1)
+	fake.status = domain.ScreenStreamStatus{Active: true, Codec: codec, Width: 1280, Height: 800, FPS: 24, Tier: 2}
+	fake.notify = notify
+	notify(fake.status)
+	data := []byte{0, 0, 0, 1, 0x65, 1, 2, 3}
+	if codec == domain.ScreenCodecHEVC {
+		data[4] = 38
+	}
+	sample(domain.ScreenSample{Data: data, Duration: 40000000, Keyframe: true})
+	return nil
+}
+func (fake *fakeScreen) Stop() error {
+	fake.stops.Add(1)
+	fake.status = domain.ScreenStreamStatus{}
+	fake.notify(fake.status)
+	return nil
+}
+func (fake *fakeScreen) Status() domain.ScreenStreamStatus { return fake.status }
+func (fake *fakeScreen) RequestKeyframe()                  { fake.keys <- true }
+func (fake *fakeScreen) UpdateStats(stats domain.ScreenClientStats) {
+	if stats == (domain.ScreenClientStats{FPS: 12, Dropped: 1, RTTMs: 91, Width: 1280, Height: 800}) {
+		fake.status.Tier = 1
+		fake.status.FPS = 18
+		fake.notify(fake.status)
+	}
+}
+
+func TestScreenLoopback(t *testing.T) {
+	for _, codec := range []string{"hevc", "h264", "legacy"} {
+		t.Run(codec, func(t *testing.T) {
+			loop := newLoopback(t)
+			fake := &fakeScreen{keys: make(chan bool, 10)}
+			loop.svc.SetScreenStreamer(fake)
+			phone := newSender(t)
+			tracks := make(chan *webrtc.TrackRemote, 1)
+			phone.pc.OnTrack(func(track *webrtc.TrackRemote, _ *webrtc.RTPReceiver) { tracks <- track })
+			if codec != "legacy" {
+				transceiver, err := phone.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
+				if err != nil {
+					t.Fatal(err)
+				}
+				offered := transceiver.Receiver().GetParameters().Codecs
+				if len(offered) != 2 {
+					t.Fatal(offered)
+				}
+				preferences := []webrtc.RTPCodecParameters{offered[1]}
+				if codec == "hevc" {
+					preferences = append(preferences, offered[0])
+				}
+				if err := transceiver.SetCodecPreferences(preferences); err != nil {
+					t.Fatal(err)
+				}
+			}
+			type packet struct {
+				Type, Code, Codec             string
+				Active, Permission, Available bool
+				Width, Height, FPS, Tier      int
+			}
+			messages := make(chan packet, 32)
+			phone.control.OnMessage(func(data webrtc.DataChannelMessage) {
+				var msg packet
+				if json.Unmarshal(data.Data, &msg) == nil && (msg.Type == "screen-state" || msg.Type == "remote-error") {
+					messages <- msg
+				}
+			})
+			send := func(action string) {
+				t.Helper()
+				if err := phone.control.SendText(`{"type":"screen","action":"` + action + `"}`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			next := func() packet { t.Helper(); return receive(t, loop.ctx, messages) }
+			loop.send(t, signalMessage{Type: "ready"})
+			loop.negotiate(t, phone)
+			if msg := next(); msg.Type != "screen-state" || msg.Active || msg.Available != (codec != "legacy") || fake.starts.Load() != 0 {
+				t.Fatal(msg)
+			}
+			send("start")
+			if msg := next(); msg.Code != "disabled" {
+				t.Fatal(msg)
+			}
+			loop.svc.SetRemoteState(true, false)
+			send("start")
+			if codec == "legacy" {
+				if msg := next(); msg.Code != "screen_unavailable" {
+					t.Fatal(msg)
+				}
+				return
+			}
+			if msg := next(); msg.Code != "screen_permission_required" {
+				t.Fatal(msg)
+			}
+			if msg := next(); msg.Permission || fake.starts.Load() != 0 {
+				t.Fatal(msg)
+			}
+			fake.permission.Store(true)
+			loop.svc.SetScreenPermission(true)
+			if msg := next(); !msg.Permission || msg.Active {
+				t.Fatal(msg)
+			}
+			start := func() {
+				t.Helper()
+				send("start")
+				if msg := next(); !msg.Active || msg.Codec != codec || msg.Tier != 2 || msg.Width != 1280 || msg.Height != 800 || msg.FPS != 24 || !loop.svc.Snapshot().ScreenSharing {
+					t.Fatal(msg)
+				}
+			}
+			start()
+			track := receive(t, loop.ctx, tracks)
+			if track.ID() != "screen" || track.StreamID() != "mypeless-screen" || (track.Codec().MimeType == webrtc.MimeTypeH265) != (codec == "hevc") {
+				t.Fatal(track.Codec())
+			}
+			if err := phone.pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(track.SSRC())}}); err != nil {
+				t.Fatal(err)
+			}
+			receive(t, loop.ctx, fake.keys)
+			send("keyframe")
+			receive(t, loop.ctx, fake.keys)
+			if err := phone.control.SendText(`{"type":"screen-stats","fps":12,"dropped":1,"rttMs":91,"width":1280,"height":800}`); err != nil {
+				t.Fatal(err)
+			}
+			if msg := next(); msg.Tier != 1 || loop.svc.Snapshot().ScreenFPS != 18 {
+				t.Fatal(msg)
+			}
+			for index, stop := range []func(){func() { send("stop") }, loop.svc.StopScreenShare, func() { loop.svc.SetRemoteState(false, false) }} {
+				if index > 0 {
+					start()
+				}
+				stop()
+				if msg := next(); msg.Active || loop.svc.Snapshot().ScreenSharing || fake.stops.Load() != int32(index+1) {
+					t.Fatal(msg)
+				}
+			}
+			loop.svc.SetRemoteState(true, false)
+			start()
+			loop.svc.Close()
+			if fake.stops.Load() != 4 || loop.svc.Snapshot().ScreenSharing {
+				t.Fatal("capture survived close")
+			}
+		})
+	}
+}
+
+type delayedScreen struct {
+	fakeScreen
+	starting chan struct{}
+}
+
+func (fake *delayedScreen) Start(ctx context.Context, _ domain.ScreenCodec, _ func(domain.ScreenSample), _ func(domain.ScreenStreamStatus)) error {
+	fake.starting <- struct{}{}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (fake *delayedScreen) Stop() error {
+	fake.stops.Add(1)
+	return nil
+}
+
+func TestDisableDuringScreenStartup(t *testing.T) {
+	loop := newLoopback(t)
+	fake := &delayedScreen{starting: make(chan struct{}, 1)}
+	fake.permission.Store(true)
+	loop.svc.SetScreenStreamer(fake)
+	loop.svc.SetRemoteState(true, true)
+	phone := newSender(t)
+	if _, err := phone.pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
+		t.Fatal(err)
+	}
+	loop.send(t, signalMessage{Type: "ready"})
+	loop.negotiate(t, phone)
+	waitState(t, loop.ctx, loop.svc, func(state domain.PhoneMicState) bool { return state.Control })
+	if err := phone.control.SendText(`{"type":"screen","action":"start"}`); err != nil {
+		t.Fatal(err)
+	}
+	receive(t, loop.ctx, fake.starting)
+	loop.svc.SetRemoteState(false, true)
+	if fake.stops.Load() != 1 || loop.svc.Snapshot().ScreenSharing {
+		t.Fatal("startup was not canceled")
+	}
+}
+
+func TestScreenValidation(t *testing.T) {
+	for _, data := range []string{`{"type":"screen","action":"open"}`, `{"type":"screen","action":"start","x":0}`, `{"type":"screen-stats","fps":-1,"dropped":0,"width":1,"height":1,"rttMs":0}`, `{"type":"screen-stats","fps":1,"dropped":0,"width":1,"height":1,"rttMs":999999}`} {
+		if _, ok := parseControl([]byte(data)); ok {
+			t.Fatal(data)
+		}
+	}
+	phone := newSender(t)
+	offer, err := phone.pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	video := "m=video 9 UDP/TLS/RTP/SAVPF 116\r\na=recvonly\r\n"
+	for _, extra := range []string{video + video, strings.Replace(video, "video", "audio", 1), strings.Replace(video, "recvonly", "sendrecv", 1), video + "a=sendonly\r\n"} {
+		if _, _, err := filterOffer(offer.SDP + extra); err == nil {
+			t.Fatal(extra)
+		}
+	}
+	clean, candidates, err := filterOffer(offer.SDP + video + "a=candidate:" + candidateLine("8.8.8.8", "host") + "\r\na=candidate:" + candidateLine("10.0.0.2", "host") + "\r\n")
+	if err != nil || len(candidates) != 1 || strings.Contains(clean, "candidate:") || !strings.Contains(candidates[0].Candidate, "10.0.0.2") {
+		t.Fatal(err, candidates)
+	}
+}

@@ -1,0 +1,103 @@
+package screen
+
+import (
+	"bytes"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/ebitengine/purego"
+	"github.com/pion/rtp"
+	"github.com/pion/rtp/codecs"
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+func TestHardwareEncoder(t *testing.T) {
+	video, err := framework("CoreVideo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var create func(uintptr, int, int, uint32, uintptr, *uintptr) int32
+	var lock, unlock func(uintptr, uintptr) int32
+	var base func(uintptr) *byte
+	var stride func(uintptr) int
+	purego.RegisterLibFunc(&create, video, "CVPixelBufferCreate")
+	purego.RegisterLibFunc(&lock, video, "CVPixelBufferLockBaseAddress")
+	purego.RegisterLibFunc(&unlock, video, "CVPixelBufferUnlockBaseAddress")
+	purego.RegisterLibFunc(&base, video, "CVPixelBufferGetBaseAddress")
+	purego.RegisterLibFunc(&stride, video, "CVPixelBufferGetBytesPerRow")
+	for _, codec := range []domain.ScreenCodec{domain.ScreenCodecH264, domain.ScreenCodecHEVC} {
+		t.Run(string(codec), func(t *testing.T) {
+			policy := newAdaptive()
+			status := policy.status(codec, 640, 360)
+			samples := make(chan domain.ScreenSample, 1)
+			fail := make(chan error, 1)
+			enc, err := newEncoder(status, func(sample domain.ScreenSample) { samples <- sample }, func(err error) { fail <- err })
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer enc.close()
+			defer autoreleasePool()()
+			var packetizer rtp.Payloader = &codecs.H264Payloader{}
+			if codec == domain.ScreenCodecHEVC {
+				packetizer = &codecs.H265Payloader{}
+			}
+			for frame := range 5 {
+				var pixel uintptr
+				if code := create(0, status.Width, status.Height, 0x42475241, 0, &pixel); code != 0 {
+					t.Fatal(code)
+				}
+				defer vt.release(pixel)
+				if lock(pixel, 0) != 0 {
+					t.Fatal("lock")
+				}
+				pixels := unsafe.Slice(base(pixel), stride(pixel)*status.Height)
+				for index := range pixels {
+					pixels[index] = byte(index/17 + frame*8)
+				}
+				if unlock(pixel, 0) != 0 {
+					t.Fatal("unlock")
+				}
+				if frame == 3 {
+					enc.force.Store(true)
+					status.FPS = 18
+					status.Tier = 1
+					if err := enc.configure(status); err != nil {
+						t.Fatal(err)
+					}
+				}
+				enc.submit(pixel, enc.started.Add(time.Duration(frame)*100*time.Millisecond), status.FPS)
+				select {
+				case err := <-fail:
+					t.Fatal(err)
+				case <-time.After(5 * time.Second):
+					t.Fatal("missing hardware frame")
+				case sample := <-samples:
+					if frame == 0 || frame == 3 {
+						types := map[int]bool{}
+						for _, nal := range bytes.Split(sample.Data, []byte{0, 0, 0, 1})[1:] {
+							types[nalType(codec, nal)] = true
+						}
+						if !sample.Keyframe || codec == domain.ScreenCodecHEVC && !(types[32] && types[33] && types[34] && (types[19] || types[20])) || codec == domain.ScreenCodecH264 && !(types[7] && types[8] && types[5]) {
+							t.Fatalf("missing parameter sets/IDR: %v", types)
+						}
+					}
+					packets := packetizer.Payload(1200, sample.Data)
+					if len(packets) == 0 || sample.Keyframe && len(packets) < 2 {
+						t.Fatal("missing RTP fragments")
+					}
+					for _, packet := range packets {
+						if len(packet) == 0 || len(packet) > 1200 {
+							t.Fatal(len(packet))
+						}
+					}
+					t.Logf("frame %d: key=%t bytes=%d RTP fragments=%d", frame, sample.Keyframe, len(sample.Data), len(packets))
+				}
+				deadline := time.Now().Add(time.Second)
+				for enc.busy.Load() && time.Now().Before(deadline) {
+					time.Sleep(time.Millisecond)
+				}
+			}
+		})
+	}
+}

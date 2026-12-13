@@ -18,6 +18,7 @@ import (
 	"github.com/ybbapp/mypeless/internal/native"
 	"github.com/ybbapp/mypeless/internal/phonemic"
 	"github.com/ybbapp/mypeless/internal/pipeline"
+	"github.com/ybbapp/mypeless/internal/screen"
 	"github.com/ybbapp/mypeless/internal/storage"
 	"github.com/ybbapp/mypeless/internal/stt"
 	"github.com/ybbapp/mypeless/internal/ui"
@@ -74,6 +75,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	ctx, cancel := context.WithCancel(parent)
 	secrets := native.NewKeychainSecretStore(app)
 	phoneMic := phonemic.NewService(phonemic.WithSecretStore(secrets))
+	phoneMic.SetScreenStreamer(screen.NewStreamer())
 	bridge := native.NewNativeBridge()
 	localAudio := audio.NewRecorder()
 	ctrl := pipeline.NewController(pipeline.Deps{
@@ -228,6 +230,7 @@ func pollPhoneRemote(ctx context.Context, ctrl domain.Controller, phoneMic *phon
 
 func syncPhoneRemote(snapshot domain.AppSnapshot, phoneMic *phonemic.Service) {
 	phoneMic.SetRemoteState(!snapshot.Settings.DisablePhoneRemote, snapshot.Permissions.Accessibility == domain.PermissionGranted)
+	phoneMic.SetScreenPermission(snapshot.Permissions.ScreenRecording == domain.PermissionGranted)
 }
 
 func streamPhoneCaptions(snapshots <-chan domain.AppSnapshot, phoneMic *phonemic.Service) {
