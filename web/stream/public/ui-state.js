@@ -428,6 +428,75 @@ export function toggleTheme(current, systemPrefersLight = false) {
   return systemPrefersLight ? 'light' : 'auto';
 }
 
+export const CONTROL_NOTICE = '当前无控制权，请点击「请求控制」';
+
+export function initialControlState() {
+  return {
+    isController: true, isRequester: false, controllerDeviceId: '', controllerName: '',
+    connectedCount: 1, devices: [], pendingRequest: null,
+  };
+}
+
+export function handleControlMessage(state, message, now) {
+  if (message?.type === 'remote-error' && message.code === 'not_controller') {
+    return { state: { ...state, isController: false }, notice: CONTROL_NOTICE };
+  }
+  if (message?.type !== 'control-state' || typeof message.isController !== 'boolean') return null;
+  const text = value => typeof value === 'string' ? value.trim() : '';
+  const devices = (Array.isArray(message.devices) ? message.devices : [])
+    .filter(device => text(device?.deviceId))
+    .map(device => ({
+      deviceId: text(device.deviceId), deviceName: text(device.deviceName),
+      isController: device.isController === true,
+    }));
+  const controllerDeviceId = text(message.controllerDeviceId) || devices.find(device => device.isController)?.deviceId || '';
+  const deviceName = id => devices.find(device => device.deviceId === id)?.deviceName || '其他设备';
+  const pending = message.pendingRequest;
+  let pendingRequest = null;
+  if (text(pending?.deviceId) && Number.isFinite(pending.remainingMs)) {
+    const totalMs = Number.isFinite(pending.totalMs) && pending.totalMs > 0 ? pending.totalMs : 3000;
+    const remainingMs = Math.max(0, Math.min(totalMs, pending.remainingMs));
+    const deviceId = text(pending.deviceId);
+    pendingRequest = {
+      deviceId, deviceName: text(pending.deviceName) || deviceName(deviceId),
+      totalMs, remainingMs, expiresAt: now + remainingMs,
+    };
+  }
+  return {
+    state: {
+      isController: message.isController,
+      isRequester: !message.isController && message.isRequester === true && Boolean(pendingRequest),
+      controllerDeviceId, controllerName: text(message.controllerName) || deviceName(controllerDeviceId),
+      connectedCount: Math.max(1, devices.length, Number.isSafeInteger(message.connectedCount) ? message.connectedCount : 0),
+      devices, pendingRequest,
+    },
+    notice: !state.isController && message.isController ? '已接管控制权' : '',
+  };
+}
+
+export function deriveControlBanner(state, now) {
+  const { isController, isRequester, controllerName, connectedCount, pendingRequest } = state;
+  if (isController && !pendingRequest) return null;
+  const remaining = pendingRequest ? Math.max(0, pendingRequest.expiresAt - now) : 0;
+  const seconds = Math.ceil(remaining / 1000);
+  const nextTick = remaining ? remaining - (seconds - 1) * 1000 : 0;
+  const owner = controllerName ? `当前由 ${controllerName} 控制（共 ${connectedCount} 台设备在线）` : CONTROL_NOTICE;
+  if (isController) {
+    const countdown = seconds ? `${seconds} 秒后自动切换` : '正在切换…';
+    return {
+      text: `${pendingRequest.deviceName} 正在请求控制，${countdown}`,
+      label: '立即让出', command: { type: 'yield-control' }, nextTick,
+    };
+  }
+  if (isRequester) {
+    return {
+      text: owner, label: seconds ? `${seconds} 秒后切换控制…（取消）` : '正在切换…（取消）',
+      command: { type: 'cancel-control-request' }, nextTick,
+    };
+  }
+  return { text: owner, label: '请求控制', command: { type: 'request-control' }, nextTick: 0 };
+}
+
 export function themeColorForState({ theme = DEFAULT_THEME, blackout = false, systemPrefersLight = false } = {}) {
   if (blackout) return THEME_COLOR_BLACKOUT;
   return resolveEffectiveTheme(theme, systemPrefersLight) === 'light' ? THEME_COLOR_LIGHT : THEME_COLOR_DARK;
@@ -1477,7 +1546,7 @@ export function deriveViewModel({
   if (phase === 'room-busy') {
     return {
       tone: 'warn',
-      statusLabel: '已有其他手机连接',
+      statusLabel: '连接数已达上限',
       showPrimaryAction: true,
       primaryLabel: '重新连接',
       primaryDisabled: false,
