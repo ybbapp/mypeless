@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
@@ -148,6 +149,7 @@ type OMLXManager struct {
 	configMu      sync.Mutex
 	processMu     sync.Mutex
 	child         *os.Process
+	childPID      atomic.Int64
 	exited        chan struct{}
 	lifetime      context.Context
 	cancel        context.CancelFunc

@@ -499,6 +499,19 @@ func TestOMLXConnectionErrors(t *testing.T) {
 	}
 }
 
+func TestMatchesManagedOMLXCommand(t *testing.T) {
+	base := "/Users/test/Library/Application Support/Mypeless/omlx"
+	if !matchesManagedOMLXCommand("/bin/python3 -m omlx.cli serve --headless --base-path "+base+" --model-dir /Users/test/.omlx/models --port 18765", base) {
+		t.Fatal("expected full CLI command to match")
+	}
+	if !matchesManagedOMLXCommand("omlx-server\n", base) {
+		t.Fatal("expected setproctitle omlx-server to match")
+	}
+	if matchesManagedOMLXCommand("/Applications/Safari.app/Contents/MacOS/Safari", base) {
+		t.Fatal("unrelated process must not match")
+	}
+}
+
 func TestSelectOMLXDMGAsset(t *testing.T) {
 	assets := []githubReleaseAsset{
 		{Name: "omlx-0.8.6-universal2.whl", BrowserDownloadURL: "https://example.invalid/whl"},

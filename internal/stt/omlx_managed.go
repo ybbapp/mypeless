@@ -213,7 +213,23 @@ func defaultDetectOMLXInstall(home string) string {
 
 func (m *OMLXManager) pidPath() string { return filepath.Join(managedDir(m.home()), "server.pid") }
 
+func matchesManagedOMLXCommand(cmdLine, basePath string) bool {
+	trimmed := strings.TrimSpace(cmdLine)
+	if trimmed == "" {
+		return false
+	}
+	marker := " serve --headless --base-path " + basePath + " --model-dir "
+	if strings.Contains(trimmed, marker) {
+		return true
+	}
+	// Real oMLX invokes setproctitle("omlx-server") right after startup, replacing argv in ps output.
+	return trimmed == "omlx-server" || strings.HasPrefix(trimmed, "omlx-server ")
+}
+
 func (m *OMLXManager) managedPID() int {
+	if pid := int(m.childPID.Load()); pid > 0 {
+		return pid
+	}
 	if checkManagedDir(m.home()) != nil {
 		return 0
 	}
@@ -226,8 +242,7 @@ func (m *OMLXManager) managedPID() int {
 		return 0
 	}
 	output, err := exec.Command("/bin/ps", "-ww", "-p", strconv.Itoa(pid), "-o", "command=").Output()
-	marker := " serve --headless --base-path " + managedDir(m.home()) + " --model-dir "
-	if err != nil || !strings.Contains(string(output), marker) {
+	if err != nil || !matchesManagedOMLXCommand(string(output), managedDir(m.home())) {
 		return 0
 	}
 	return pid
@@ -334,9 +349,12 @@ func (m *OMLXManager) start(parent context.Context) (OMLXManagedConfig, error) {
 	}
 	exited := make(chan struct{})
 	m.child = cmd.Process
+	m.childPID.Store(int64(cmd.Process.Pid))
 	m.exited = exited
+	startedPID := int64(cmd.Process.Pid)
 	go func() {
 		_ = cmd.Wait()
+		m.childPID.CompareAndSwap(startedPID, 0)
 		close(exited)
 	}()
 	if err = writePrivateJSON(m.pidPath(), cmd.Process.Pid); err != nil {
@@ -403,6 +421,7 @@ func (m *OMLXManager) stop(ctx context.Context) error {
 		}
 	}
 	m.child = nil
+	m.childPID.Store(0)
 	m.exited = nil
 	if err := checkManagedDir(m.home()); err != nil {
 		return err
