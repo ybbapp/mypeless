@@ -684,6 +684,7 @@ func (c *Controller) runDictationPipeline(
 			AudioPath:     audioPath,
 		}
 		if _, err := c.deps.Store.CreateHistory(historyCtx, entry); err == nil {
+			c.wakeSync()
 			savedHistory = true
 			if pruner, ok := c.deps.Store.(historyPruner); ok && settings.History.Enabled {
 				_, _ = pruner.PruneHistory(historyCtx, settings.History)

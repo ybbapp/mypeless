@@ -27,13 +27,20 @@ func (s *SQLiteStore) CreateHistory(ctx context.Context, entry domain.HistoryEnt
 		return domain.HistoryEntry{}, err
 	}
 
-	res, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.HistoryEntry{}, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `
 		INSERT INTO history (
+			sync_id,origin_device_id,updated_at,
 			created_at, raw_text, processed_text, language, duration_ns,
 			mode, provider, llm_provider, bundle_id, app_name,
 			scene_id, scene_name, output_status, output_message, audio_path
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, (SELECT device_id FROM sync_state), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
+		newID(), time.Now().UnixNano(),
 		entry.CreatedAt.UTC().UnixNano(),
 		entry.RawText,
 		entry.ProcessedText,
@@ -58,7 +65,7 @@ func (s *SQLiteStore) CreateHistory(ctx context.Context, entry domain.HistoryEnt
 		return domain.HistoryEntry{}, err
 	}
 	entry.ID = id
-	return entry, nil
+	return entry, commitRow(tx, "history", id, false)
 }
 
 // GetHistory returns a history entry by ID or domain.ErrNotFound.
@@ -88,8 +95,14 @@ func (s *SQLiteStore) UpdateHistory(ctx context.Context, entry domain.HistoryEnt
 		return domain.HistoryEntry{}, err
 	}
 
-	res, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.HistoryEntry{}, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `
 		UPDATE history SET
+			updated_at = ?,
 			created_at = ?,
 			raw_text = ?,
 			processed_text = ?,
@@ -107,6 +120,7 @@ func (s *SQLiteStore) UpdateHistory(ctx context.Context, entry domain.HistoryEnt
 			audio_path = ?
 		WHERE id = ?
 	`,
+		time.Now().UnixNano(),
 		entry.CreatedAt.UTC().UnixNano(),
 		entry.RawText,
 		entry.ProcessedText,
@@ -134,7 +148,7 @@ func (s *SQLiteStore) UpdateHistory(ctx context.Context, entry domain.HistoryEnt
 	if affected == 0 {
 		return domain.HistoryEntry{}, domain.ErrNotFound
 	}
-	return entry, nil
+	return entry, commitRow(tx, "history", entry.ID, false)
 }
 
 // DeleteHistory deletes a history entry by ID or returns domain.ErrNotFound.
@@ -152,6 +166,10 @@ func (s *SQLiteStore) DeleteHistory(ctx context.Context, id int64) error {
 	if err != nil {
 		_ = tx.Rollback()
 		return fmt.Errorf("lookup history audio: %w", err)
+	}
+	if err = recordRow(tx, "history", id, true, false); err != nil {
+		tx.Rollback()
+		return err
 	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM history WHERE id = ?`, id)
 	if err != nil {
@@ -185,6 +203,10 @@ func (s *SQLiteStore) ClearHistory(ctx context.Context) error {
 		_ = tx.Rollback()
 		return fmt.Errorf("lookup clear history audio: %w", err)
 	}
+	if err = enqueue(tx, Event{Kind: "history_clear_all", Key: newID()}, nil); err != nil {
+		tx.Rollback()
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM history`); err != nil {
 		_ = tx.Rollback()
 		return fmt.Errorf("clear history: %w", err)
@@ -192,7 +214,11 @@ func (s *SQLiteStore) ClearHistory(ctx context.Context) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	s.removeAudioFiles(paths...)
+	if info, err := s.SyncInfo(ctx); err == nil && info.Vault != "" && len(paths) > 0 {
+		go s.removeAudioFiles(paths...)
+	} else {
+		s.removeAudioFiles(paths...)
+	}
 	return nil
 }
 

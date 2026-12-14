@@ -20,6 +20,7 @@ import (
 )
 
 type fakeController struct {
+	domain.SyncCommands
 	mu          sync.Mutex
 	snap        domain.AppSnapshot
 	subs        map[int]chan domain.AppSnapshot
@@ -453,6 +454,9 @@ func (f *fakeController) SaveScene(_ context.Context, scene domain.Scene) (domai
 	return domain.Scene{}, domain.ErrNotFound
 }
 
+func (f *fakeController) ResetScene(ctx context.Context, id string) error {
+	return f.DeleteScene(ctx, id)
+}
 func (f *fakeController) DeleteScene(_ context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

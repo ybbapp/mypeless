@@ -103,7 +103,10 @@ func (s *SQLiteStore) configureAndMigrate(ctx context.Context) error {
 		}
 	}
 
-	return s.migrate(ctx)
+	if err := s.migrate(ctx); err != nil {
+		return err
+	}
+	return s.write(ctx, backfillSync)
 }
 
 type migration struct {
@@ -164,6 +167,7 @@ var migrations = []migration{
 			`ALTER TABLE history ADD COLUMN audio_path TEXT NOT NULL DEFAULT '';`,
 		},
 	},
+	{version: 3, stmts: syncSchema},
 }
 
 func (s *SQLiteStore) migrate(ctx context.Context) error {
@@ -196,6 +200,12 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 				return fmt.Errorf("apply migration %d: %w", m.version, err)
 			}
 		}
+		if m.version == 3 {
+			if err := initializeSync(tx); err != nil {
+				tx.Rollback()
+				return err
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`, m.version, time.Now().UTC().UnixNano()); err != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("record migration %d: %w", m.version, err)
@@ -210,8 +220,14 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 // LoadSettings returns stored application settings, or domain.DefaultSettings()
 // on a new installation.
 func (s *SQLiteStore) LoadSettings(ctx context.Context) (domain.Settings, error) {
+	return loadSettings(ctx, s.db)
+}
+
+func loadSettings(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (domain.Settings, error) {
 	var raw string
-	err := s.db.QueryRowContext(ctx, `SELECT data FROM settings WHERE id = 1`).Scan(&raw)
+	err := db.QueryRowContext(ctx, `SELECT data FROM settings WHERE id = 1`).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.DefaultSettings(), nil
 	}
@@ -231,24 +247,32 @@ func (s *SQLiteStore) LoadSettings(ctx context.Context) (domain.Settings, error)
 
 // SaveSettings atomically persists application settings.
 func (s *SQLiteStore) SaveSettings(ctx context.Context, settings domain.Settings) error {
+	return s.write(ctx, func(tx *sql.Tx) error {
+		prev, err := loadSettings(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if err = recordSettings(tx, prev, settings, false); err != nil {
+			return err
+		}
+		return saveSettings(ctx, tx, settings)
+	})
+}
+
+func saveSettings(ctx context.Context, tx *sql.Tx, settings domain.Settings) error {
 	encoded, err := json.Marshal(settings)
 	if err != nil {
 		return fmt.Errorf("encode settings: %w", err)
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO settings (id, data, updated_at)
 		VALUES (1, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at
 	`, string(encoded), time.Now().UTC().UnixNano()); err != nil {
-		_ = tx.Rollback()
 		return fmt.Errorf("save settings: %w", err)
 	}
-	return tx.Commit()
+	return nil
 }
 
 func boolToInt(b bool) int {

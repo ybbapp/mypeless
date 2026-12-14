@@ -2,7 +2,10 @@
 // standard library. The platform, storage, pipeline and UI packages depend on it.
 package domain
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 // Language is the application UI language. Speech and translation languages
 // are BCP 47 tags, with an empty speech language requesting auto-detection.
@@ -108,6 +111,7 @@ const (
 )
 
 type Settings struct {
+	Sync                     SyncSettings     `json:"sync"`
 	DisablePhoneRemote       bool             `json:"disablePhoneRemote,omitempty"`
 	Language                 Language         `json:"language"`
 	Theme                    Theme            `json:"theme"`
@@ -137,11 +141,23 @@ type Settings struct {
 	OnboardingComplete       bool             `json:"onboardingComplete"`
 }
 
+func (settings *Settings) UnmarshalJSON(data []byte) error {
+	type stored Settings
+	next := stored(*settings)
+	next.Sync.Enabled = true
+	if err := json.Unmarshal(data, &next); err != nil {
+		return err
+	}
+	*settings = Settings(next)
+	return nil
+}
+
 // DefaultSettings returns independent settings for a new installation.
 // Apple Speech initially requires on-device recognition. Cloud STT and an LLM
 // only run after the user configures them.
 func DefaultSettings() Settings {
 	return Settings{
+		Sync:     SyncSettings{Enabled: true},
 		Language: LanguageEnglish,
 		Theme:    ThemeSystem,
 		Hotkeys: HotkeyConfig{Bindings: []HotkeyBinding{

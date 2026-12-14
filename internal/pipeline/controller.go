@@ -55,6 +55,7 @@ type historyPruner interface {
 // Controller owns application state and coordinates audio, STT, LLM, storage,
 // and native platform adapters.
 type Controller struct {
+	syncEngine           SyncEngine
 	deps                 Deps
 	now                  func() time.Time
 	successResetDelay    time.Duration
@@ -93,7 +94,7 @@ type Controller struct {
 }
 
 // NewController creates a Controller initialized from Store and NativeBridge.
-func NewController(deps Deps) *Controller {
+func NewController(deps Deps, options ...Option) *Controller {
 	clock := deps.Clock
 	if clock == nil {
 		clock = time.Now
@@ -136,7 +137,7 @@ func NewController(deps Deps) *Controller {
 	}
 
 	lifeCtx, lifeStop := context.WithCancel(context.Background())
-	return &Controller{
+	controller := &Controller{
 		lifeCtx:              lifeCtx,
 		lifeStop:             lifeStop,
 		deps:                 deps,
@@ -157,6 +158,10 @@ func NewController(deps Deps) *Controller {
 		},
 		subs: make(map[uint64]*subscriber),
 	}
+	for _, option := range options {
+		option(controller)
+	}
+	return controller
 }
 
 // Start begins listening for global hotkey events until Stop is called. The context covers registration.
@@ -185,6 +190,11 @@ func (c *Controller) Start(ctx context.Context) error {
 	c.stopped = false
 	c.mu.Unlock()
 	c.running = true
+	if c.syncEngine != nil {
+		lifeCtx := c.lifeCtx
+		c.workersWg.Add(1)
+		go func() { defer c.workersWg.Done(); c.syncEngine.Run(lifeCtx) }()
+	}
 
 	if c.deps.Hotkeys != nil {
 		lifeCtx := c.lifeCtx
@@ -347,6 +357,7 @@ func (c *Controller) publishLocked() {
 }
 
 func (c *Controller) bumpLibraryRevision() {
+	c.wakeSync()
 	c.mu.Lock()
 	c.snapshot.LibraryRevision++
 	c.publishLocked()
@@ -399,6 +410,13 @@ func (c *Controller) UpdateSettings(ctx context.Context, settings domain.Setting
 		c.models = modelCache{generation: c.models.generation + 1}
 	}
 	c.snapshot.Settings = cloneSettings(settings)
+	if c.syncEngine != nil {
+		c.snapshot.Sync.Enabled = settings.Sync.Enabled
+		if !settings.Sync.Enabled {
+			c.snapshot.Sync.State = domain.SyncDisabled
+		}
+	}
+	c.wakeSync()
 	c.publishLocked()
 	c.mu.Unlock()
 	return nil
@@ -501,6 +519,7 @@ func (c *Controller) CycleSTTLanguage(ctx context.Context) error {
 	}
 	c.mu.Lock()
 	c.snapshot.Settings = next
+	c.wakeSync()
 	c.publishLocked()
 	c.mu.Unlock()
 	return nil
@@ -552,7 +571,7 @@ func (c *Controller) SetCredential(ctx context.Context, key string, value []byte
 	if c.deps.Secrets == nil {
 		return fmt.Errorf("%w: secret store unavailable", domain.ErrInvalidConfig)
 	}
-	return c.deps.Secrets.Set(ctx, key, value)
+	return c.changeCredential(ctx, key, func() error { return c.deps.Secrets.Set(ctx, key, value) })
 }
 
 // DeleteCredential removes a credential from SecretStore.
@@ -560,7 +579,7 @@ func (c *Controller) DeleteCredential(ctx context.Context, key string) error {
 	if c.deps.Secrets == nil {
 		return fmt.Errorf("%w: secret store unavailable", domain.ErrInvalidConfig)
 	}
-	return c.deps.Secrets.Delete(ctx, key)
+	return c.changeCredential(ctx, key, func() error { return c.deps.Secrets.Delete(ctx, key) })
 }
 
 // TestSTTConnection tests connectivity for the selected STT provider config.
@@ -764,6 +783,17 @@ func (c *Controller) DeleteScene(ctx context.Context, id string) error {
 	return err
 }
 
+func (c *Controller) ResetScene(ctx context.Context, id string) error {
+	scene, err := c.GetScene(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !scene.Builtin {
+		return domain.ErrInvalidConfig
+	}
+	return c.DeleteScene(ctx, id)
+}
+
 func (c *Controller) ListAppStyleRules(ctx context.Context) ([]domain.AppStyleRule, error) {
 	if c.deps.Store == nil {
 		return nil, domain.ErrInvalidConfig
@@ -803,6 +833,7 @@ func (c *Controller) DeleteAppStyleRule(ctx context.Context, id int64) error {
 // --- Snapshot deep-copy helpers ---
 
 func cloneSnapshot(s domain.AppSnapshot) domain.AppSnapshot {
+	s.Sync.LastErrorArgs = slices.Clone(s.Sync.LastErrorArgs)
 	s.Settings = cloneSettings(s.Settings)
 	s.Capsule = cloneCapsuleState(s.Capsule)
 	return s
