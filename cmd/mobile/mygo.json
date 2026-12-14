@@ -8,6 +8,7 @@
   "ios": {
     "distribution": "development",
     "buildNumber": "201",
+    "backgroundModes": ["audio"],
     "orientations": ["portrait"],
     "infoPlist": {
       "NSCameraUsageDescription": "扫描电脑上的 Mypeless 配对二维码。",
@@ -19,6 +20,10 @@
   "android": {
     "versionCode": 201,
     "minSdk": 26,
-    "permissions": ["INTERNET", "ACCESS_NETWORK_STATE", "CAMERA", "RECORD_AUDIO", "VIBRATE"]
+    "permissions": [
+      "INTERNET", "ACCESS_NETWORK_STATE", "CHANGE_NETWORK_STATE", "CAMERA", "RECORD_AUDIO", "VIBRATE",
+      "FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MICROPHONE", "FOREGROUND_SERVICE_CONNECTED_DEVICE",
+      "WAKE_LOCK", "POST_NOTIFICATIONS"
+    ]
   }
 }

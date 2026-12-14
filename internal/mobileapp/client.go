@@ -51,6 +51,7 @@ func (room pairing) endpoint() string {
 }
 
 type command struct {
+	Muted     *bool    `json:"muted,omitempty"`
 	Type      string   `json:"type"`
 	Button    string   `json:"button,omitempty"`
 	Count     int      `json:"count,omitempty"`
@@ -83,16 +84,30 @@ type application struct {
 	BundleID, Name string
 	Active         bool
 }
+type connectedDevice struct {
+	DeviceID, DeviceName      string
+	IsController, IsRequester bool
+}
+type controlRequest struct {
+	DeviceID, DeviceName string
+	RemainingMS, TotalMS int
+}
 type event struct {
-	Type, HostName, ConnectedIP                      string
-	LocalIPs                                         []string
-	ScreenWidth, ScreenHeight                        float64
-	ProtocolVersion                                  json.Number
-	AppVersion, UpdateReadyVersion                   string
-	Enabled                                          bool
-	ActiveHostID, FromHostID, ToHostID, Edge, Reason string
-	Hosts                                            []host
-	Items                                            []application
+	IsController, IsRequester, Muted, CanSkipPolish, OK bool
+	ControllerDeviceID, ControllerName, Code, ID, Error string
+	ConnectedCount                                      int
+	Devices                                             []connectedDevice
+	PendingRequest                                      *controlRequest
+	Phase, PartialText, PolishedText, AIModel, STTModel string
+	Type, HostName, ConnectedIP                         string
+	LocalIPs                                            []string
+	ScreenWidth, ScreenHeight                           float64
+	ProtocolVersion                                     json.Number
+	AppVersion, UpdateReadyVersion                      string
+	Enabled                                             bool
+	ActiveHostID, FromHostID, ToHostID, Edge, Reason    string
+	Hosts                                               []host
+	Items                                               []application
 }
 
 type signal struct {
@@ -129,7 +144,10 @@ func signedOffer(key ed25519.PrivateKey, challenge, sdp string) signal {
 	return msg
 }
 
-type client struct{ control, input, audio *webrtc.DataChannel }
+type client struct{ control, input, audio, file *webrtc.DataChannel }
+
+var errPending = errors.New("请在电脑端批准此设备，然后重新连接")
+var errDenied = errors.New("电脑端已拒绝或结束连接")
 
 func (peer *client) send(msg command) {
 	channel, data := msg.encode()
@@ -186,9 +204,22 @@ func connect(parent context.Context, room pairing, notify func(event), opened fu
 	if peer.audio, err = connection.CreateDataChannel("pcm16", unreliable); err != nil {
 		return err
 	}
+	if peer.file, err = connection.CreateDataChannel("file", nil); err != nil {
+		return err
+	}
+	peer.file.OnMessage(func(data webrtc.DataChannelMessage) {
+		var message event
+		if data.IsString && json.Unmarshal(data.Data, &message) == nil && message.Type == "file-result" {
+			notify(message)
+		}
+	})
 	var once sync.Once
+	var closing sync.Once
+	awaitAccess := func() {
+		closing.Do(func() { time.AfterFunc(400*time.Millisecond, cancel) })
+	}
 	for _, channel := range []*webrtc.DataChannel{peer.control, peer.input, peer.audio} {
-		channel.OnClose(cancel)
+		channel.OnClose(awaitAccess)
 		channel.OnOpen(func() {
 			if peer.control.ReadyState() == webrtc.DataChannelStateOpen && peer.input.ReadyState() == webrtc.DataChannelStateOpen && peer.audio.ReadyState() == webrtc.DataChannelStateOpen {
 				once.Do(func() { timeout.Stop(); opened(peer) })
@@ -202,8 +233,8 @@ func connect(parent context.Context, room pairing, notify func(event), opened fu
 		}
 	})
 	connection.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
-		if state == webrtc.PeerConnectionStateFailed {
-			cancel()
+		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateDisconnected {
+			awaitAccess()
 		}
 	})
 	go func() {
@@ -215,6 +246,7 @@ func connect(parent context.Context, room pairing, notify func(event), opened fu
 				return
 			case <-ticker.C:
 				if wsjson.Write(ctx, socket, signal{Type: "keepalive"}) != nil {
+					cancel()
 					return
 				}
 			}
@@ -223,10 +255,10 @@ func connect(parent context.Context, room pairing, notify func(event), opened fu
 	var pending []webrtc.ICECandidateInit
 	for {
 		var message signal
-		if err = wsjson.Read(ctx, socket, &message); err != nil {
-			if peer.control.ReadyState() == webrtc.DataChannelStateOpen {
-				<-ctx.Done()
-			}
+		readCtx, stopRead := context.WithTimeout(ctx, 45*time.Second)
+		err = wsjson.Read(readCtx, socket, &message)
+		stopRead()
+		if err != nil {
 			return errors.New("连接已断开，请确认同一局域网后重试")
 		}
 		switch message.Type {
@@ -266,10 +298,13 @@ func connect(parent context.Context, room pairing, notify func(event), opened fu
 				pending = append(pending, *message.Candidate)
 			}
 		case "access":
-			if message.Action == "pending" {
-				return errors.New("请在电脑端批准此设备，然后重新连接")
+			if message.Action == "busy" {
+				return errors.New("电脑端正忙")
 			}
-			return errors.New("电脑端已拒绝或结束连接")
+			if message.Action == "pending" {
+				return errPending
+			}
+			return errDenied
 		case "left":
 			if peer.control.ReadyState() != webrtc.DataChannelStateOpen {
 				return errors.New("电脑端已离线")

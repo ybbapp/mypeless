@@ -2,6 +2,9 @@
   "mobile": {
     "id": "remoteinput",
     "ios": {"sources": ["ios/*.swift"], "class": "RemoteInput", "frameworks": ["AVFoundation"]},
-    "android": {"sources": ["android/*.kt"], "class": "RemoteInput"}
+    "android": {
+      "sources": ["android/*.kt"], "class": "RemoteInput",
+      "application": ["<service android:name=\"dev.mygo.KeepAliveService\" android:exported=\"false\" android:stopWithTask=\"true\" android:foregroundServiceType=\"connectedDevice|microphone\" />"]
+    }
   }
 }

@@ -1,0 +1,175 @@
+package mobileapp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"math"
+	"time"
+
+	"github.com/egoist/mygo"
+)
+
+type preferences struct {
+	Theme            string `json:"theme"`
+	KeepAlive        bool   `json:"keepAlive"`
+	KeepScreenOn     bool   `json:"keepScreenOn"`
+	HapticsEnabled   bool   `json:"hapticsEnabled"`
+	OLEDAutoBlackout bool   `json:"oledAutoBlackout"`
+}
+
+func decodePreferences(data []byte) preferences {
+	defaults := preferences{Theme: "auto", KeepAlive: true, KeepScreenOn: true, HapticsEnabled: true}
+	prefs := defaults
+	if json.Unmarshal(data, &prefs) != nil {
+		return defaults
+	}
+	if prefs.Theme != "dark" && prefs.Theme != "light" {
+		prefs.Theme = "auto"
+	}
+	return prefs
+}
+
+type silentHaptics struct{}
+
+func (silentHaptics) Light()     {}
+func (silentHaptics) Medium()    {}
+func (silentHaptics) Success()   {}
+func (silentHaptics) Selection() {}
+
+func (remote *app) applyHaptics() {
+	remote.pad.haptic = remote.driver
+	if !remote.prefs.HapticsEnabled {
+		remote.pad.haptic = silentHaptics{}
+	}
+}
+
+func (remote *app) savePreferences() {
+	remote.applyHaptics()
+	if remote.window != nil {
+		data, _ := json.Marshal(remote.prefs)
+		if mygo.Secrets.Set("mobile-prefs", data) != nil {
+			remote.status = "设置未能保存"
+		}
+		remote.syncPower()
+	}
+	remote.refresh()
+}
+
+type powerState struct{ alive, screen bool }
+
+func (remote *app) syncPower() {
+	if remote.power == nil {
+		return
+	}
+	active := remote.connected || remote.connecting
+	select {
+	case <-remote.power:
+	default:
+	}
+	remote.power <- powerState{active && remote.prefs.KeepAlive, active && remote.prefs.KeepScreenOn}
+}
+
+func (remote *app) managePower(states <-chan powerState) {
+	plugin := mygo.Native("remoteinput")
+	for state := range states {
+		err := plugin.Call(context.Background(), "keepAlive", map[string]bool{"enabled": state.alive}, nil)
+		remote.window.Update(func() { remote.powerFailed = state.alive && err != nil; remote.refresh() })
+		_ = plugin.Call(context.Background(), "keepScreenOn", map[string]bool{"enabled": state.screen}, nil)
+	}
+}
+
+func (remote *app) hide() {
+	if !remote.prefs.KeepAlive {
+		remote.stopVoice("cancel")
+	}
+	remote.pad.release(time.Now(), true)
+	remote.pad.velocity = point{}
+	remote.pad.released = time.Time{}
+	remote.lock()
+	remote.closeCamera()
+	remote.refresh()
+}
+
+func (remote *app) failed(err error) {
+	if errors.Is(err, errPending) || errors.Is(err, errDenied) {
+		remote.disconnect()
+		remote.status = err.Error()
+		return
+	}
+	remote.generation++
+	remote.resetPeer()
+	remote.reconnecting = true
+	remote.status = ""
+	remote.backoff = min(15*time.Second, max(time.Second, remote.backoff*2))
+	generation := remote.generation
+	if remote.window != nil {
+		remote.retry = time.AfterFunc(remote.backoff, func() {
+			remote.window.Update(func() {
+				if generation == remote.generation {
+					remote.dial()
+				}
+			})
+		})
+	}
+}
+
+func (remote *app) hasControl() bool { return remote.control.Type == "" || remote.control.IsController }
+
+func (remote *app) updateControl(message event, now time.Time) {
+	hadControl := remote.hasControl()
+	remote.control = message
+	if request := message.PendingRequest; request != nil {
+		remote.deadline = now.Add(time.Duration(request.RemainingMS) * time.Millisecond)
+	}
+	if !remote.hasControl() {
+		remote.caption.Set(nil)
+		remote.pad.release(now, true)
+		remote.pad.released = time.Time{}
+		remote.pad.velocity = point{}
+		remote.lock()
+		remote.stopVoice("cancel")
+		remote.finishTransfer("")
+	} else if !hadControl {
+		remote.status = ""
+		remote.pad.haptic.Success()
+		remote.setMuted(remote.muted)
+	}
+}
+
+func (remote *app) remaining(now time.Time) int {
+	return max(0, int(math.Ceil(remote.deadline.Sub(now).Seconds())))
+}
+
+func (remote *app) requestControl(now time.Time) {
+	if remote.control.IsRequester {
+		remote.control.IsRequester = false
+		remote.control.PendingRequest = nil
+		remote.pad.send(command{Type: "cancel-control-request"})
+	} else {
+		remote.control.IsRequester = true
+		remote.control.PendingRequest = &controlRequest{RemainingMS: 3000, TotalMS: 3000}
+		remote.deadline = now.Add(3 * time.Second)
+		remote.pad.send(command{Type: "request-control"})
+	}
+	remote.refresh()
+}
+
+func (remote *app) setMuted(muted bool) {
+	remote.muted = muted
+	remote.pad.send(command{Type: "mute-state", Muted: &muted})
+	remote.refresh()
+}
+
+func (remote *app) twoFingers(now time.Time, delta point, tap bool) {
+	if !remote.connected || remote.reconnecting || remote.settings || remote.blackout || !remote.hasControl() {
+		return
+	}
+	remote.lastActivity = now
+	remote.suppressUntil = now.Add(180 * time.Millisecond)
+	remote.pad.release(now, true)
+	remote.pad.twoFingers(delta, tap)
+	if remote.paint != nil {
+		remote.paint()
+	}
+}

@@ -16,52 +16,76 @@ import (
 )
 
 type app struct {
-	window                *mygo.Window
-	link, text            *ui.Signal[string]
-	revision              *ui.Signal[int]
-	pad                   pad
-	motion                pointing
-	stopSensors           func()
-	info, cluster         event
-	versions              requirements
-	transition            time.Time
-	impact                bool
-	edge                  string
-	status, tools         string
-	dark, settings        bool
-	connected, connecting bool
-	recording, starting   bool
-	recent                []string
-	scanner               *camera.Camera
-	scanPending           bool
-	cancel                context.CancelFunc
-	peer                  *client
-	generation            int
-	micLock               sync.Mutex
-	micCancel             context.CancelFunc
-	paint                 func()
-	lastCancel            time.Time
+	window                                *mygo.Window
+	link, text                            *ui.Signal[string]
+	revision                              *ui.Signal[int]
+	pad                                   pad
+	motion                                pointing
+	stopSensors                           func()
+	info, cluster                         event
+	versions                              requirements
+	transition                            time.Time
+	impact                                bool
+	edge                                  string
+	status, tools                         string
+	dark, settings                        bool
+	connected, connecting                 bool
+	recording, starting                   bool
+	recent                                []string
+	scanner                               *camera.Camera
+	scanPending                           bool
+	cancel                                context.CancelFunc
+	peer                                  *client
+	generation                            int
+	micLock                               sync.Mutex
+	micCancel                             context.CancelFunc
+	paint                                 func()
+	suppressUntil, deadline, lastActivity time.Time
+	control                               event
+	caption                               *ui.Signal[*event]
+	prefs                                 preferences
+	room                                  pairing
+	retry                                 *time.Timer
+	backoff                               time.Duration
+	reconnecting, muted, blackout         bool
+	transferID                            string
+	stopTransfer                          context.CancelFunc
+	power                                 chan powerState
+	powerFailed                           bool
+	now                                   func() time.Time
+	driver                                HapticDriver
 }
 
 func newApp(haptic HapticDriver, send func(command)) *app {
-	return &app{link: ui.NewSignal(""), text: ui.NewSignal(""), revision: ui.NewSignal(0), pad: pad{haptic: haptic, send: send, screen: point{1920, 1080}}}
+	return &app{
+		now: time.Now, prefs: decodePreferences(nil), driver: haptic,
+		link: ui.NewSignal(""), text: ui.NewSignal(""), revision: ui.NewSignal(0),
+		caption: ui.NewSignal[*event](nil),
+		pad:     pad{haptic: haptic, send: send, screen: point{1920, 1080}},
+	}
 }
 
 func Open() {
 	remote := newApp(mygo.Haptics, nil)
 	remote.pad.send = func(message command) {
-		if remote.peer != nil {
+		if remote.peer != nil && (remote.hasControl() || message.Type == "request-control" || message.Type == "cancel-control-request") {
 			remote.peer.send(message)
 		}
 	}
+	data, _ := mygo.Secrets.Get("mobile-prefs")
+	remote.prefs = decodePreferences(data)
+	remote.applyHaptics()
+	remote.power = make(chan powerState, 1)
 	if data, err := mygo.Secrets.Get("mobile-recent"); err == nil {
 		_ = json.Unmarshal(data, &remote.recent)
 	}
 	remote.window = mygo.NewWindow(mygo.WindowOptions{Title: "Mypeless Remote", Content: ui.View(remote.view)})
 	plugin := mygo.Native("remoteinput")
+	go remote.managePower(remote.power)
+	offPower := plugin.On("powerError", func([]byte) { remote.powerFailed = true; remote.refresh() })
 	offAudio := plugin.On("pcm", func(raw []byte) {
 		var frame struct{ Data []byte }
-		if remote.recording && remote.peer != nil && json.Unmarshal(raw, &frame) == nil {
+		if remote.recording && !remote.muted && remote.peer != nil && json.Unmarshal(raw, &frame) == nil {
 			remote.peer.pcm(frame.Data)
 		}
 	})
@@ -70,24 +94,28 @@ func Open() {
 			DX, DY float64
 			Tap    bool
 		}
-		if remote.connected && !remote.settings && time.Since(remote.lastCancel) < time.Second && json.Unmarshal(raw, &gesture) == nil {
-			remote.lastCancel = time.Now()
-			remote.pad.twoFingers(point{gesture.DX, gesture.DY}, gesture.Tap)
+		if json.Unmarshal(raw, &gesture) == nil {
+			remote.twoFingers(remote.now(), point{gesture.DX, gesture.DY}, gesture.Tap)
 		}
 	})
-	remote.window.OnHide(func() { remote.stopVoice("cancel"); remote.lock(); remote.closeCamera(); remote.refresh() })
-	mygo.App.OnDidResignActive(func() {
-		if remote.recording {
-			remote.stopVoice("cancel")
+	remote.window.OnHide(remote.hide)
+	mygo.App.OnDidResignActive(remote.hide)
+	mygo.App.OnDidBecomeActive(func() {
+		remote.syncPower()
+		if remote.reconnecting {
+			remote.backoff = 0
+			remote.resetPeer()
+			remote.dial()
 		}
-		remote.pad.release(time.Now(), true)
-		remote.pad.velocity = point{}
-		remote.pad.released = time.Time{}
-		remote.lock()
-		remote.closeCamera()
-		remote.refresh()
 	})
-	mygo.App.OnQuit(func() { offAudio(); offTwo(); remote.disconnect() })
+	mygo.App.OnQuit(func() {
+		offAudio()
+		offTwo()
+		offPower()
+		remote.disconnect()
+		close(remote.power)
+		remote.power = nil
+	})
 }
 
 func (remote *app) refresh() { remote.revision.Set(remote.revision.Peek() + 1) }
@@ -101,6 +129,24 @@ func (remote *app) remember(link string) {
 
 func (remote *app) disconnect() {
 	remote.generation++
+	if remote.retry != nil {
+		remote.retry.Stop()
+		remote.retry = nil
+	}
+	remote.backoff = 0
+	remote.reconnecting, remote.blackout, remote.muted = false, false, false
+	remote.resetPeer()
+	remote.connected, remote.connecting, remote.settings = false, false, false
+	remote.syncPower()
+	remote.status, remote.tools = "", ""
+	remote.text.Set("")
+	remote.refresh()
+}
+
+func (remote *app) resetPeer() {
+	remote.finishTransfer("")
+	remote.control = event{}
+	remote.caption.Set(nil)
 	remote.pad.release(time.Now(), true)
 	remote.pad.velocity = point{}
 	remote.pad.released = time.Time{}
@@ -112,14 +158,10 @@ func (remote *app) disconnect() {
 		remote.cancel()
 		remote.cancel = nil
 	}
-	remote.connected, remote.connecting, remote.settings = false, false, false
 	remote.info, remote.cluster, remote.peer = event{}, event{}, nil
-	remote.status, remote.tools = "", ""
 	remote.edge = ""
 	remote.pad.residual = point{}
 	remote.pad.screen = point{1920, 1080}
-	remote.text.Set("")
-	remote.refresh()
 }
 
 func (remote *app) pair() {
@@ -131,7 +173,19 @@ func (remote *app) pair() {
 	}
 	remote.disconnect()
 	remote.versions = requirements{}
+	remote.room = room
 	remote.connecting = true
+	remote.syncPower()
+	remote.dial()
+}
+
+func (remote *app) dial() {
+	if remote.retry != nil {
+		remote.retry.Stop()
+		remote.retry = nil
+	}
+	remote.generation++
+	room := remote.room
 	remote.refresh()
 	ctx, cancel := context.WithCancel(context.Background())
 	remote.cancel = cancel
@@ -140,33 +194,58 @@ func (remote *app) pair() {
 		remote.window.Update(func() {
 			if generation == remote.generation {
 				change()
-				remote.refresh()
 			}
 		})
 	}
-	go func() {
-		versions := checkVersions(ctx, http.DefaultClient, room.origin)
-		post(func() { remote.versions = versions })
-	}()
+	if !remote.reconnecting {
+		go func() {
+			versions := checkVersions(ctx, http.DefaultClient, room.origin)
+			post(func() { remote.versions = versions; remote.refresh() })
+		}()
+	}
 	go func() {
 		err := connect(ctx, room, func(message event) {
 			switch message.Type {
-			case "host-info", "cluster-state", "cluster-switch", "apps", "remote-error":
-				post(func() { remote.receive(message) })
+			case "host-info", "cluster-state", "cluster-switch", "apps", "remote-error", "control-state", "caption", "mute", "file-result":
+				post(func() {
+					remote.receive(message)
+					if message.Type != "caption" {
+						remote.refresh()
+					}
+				})
 			}
 		}, func(peer *client) {
 			post(func() {
+				if !remote.connected {
+					remote.remember(room.origin + "/m#" + room.code)
+				}
 				remote.peer, remote.connected, remote.connecting = peer, true, false
-				remote.remember(room.origin + "/m#" + room.code)
+				remote.backoff, remote.reconnecting, remote.status = 0, false, ""
+				remote.lastActivity = remote.now()
+				remote.setMuted(remote.muted)
 				go mygo.Native("remoteinput").Call(ctx, "observe", nil, nil)
 			})
 		})
-		post(func() { remote.disconnect(); remote.status = err.Error() })
+		post(func() { remote.failed(err); remote.refresh() })
 	}()
 }
 
 func (remote *app) receive(message event) {
 	switch message.Type {
+	case "control-state":
+		remote.updateControl(message, remote.now())
+	case "caption":
+		remote.caption.Set(&message)
+	case "mute":
+		remote.setMuted(message.Muted)
+	case "file-result":
+		if message.ID != "" && message.ID == remote.transferID {
+			if message.OK {
+				remote.finishTransfer("已发送到电脑")
+			} else {
+				remote.finishTransfer("发送失败，请检查电脑端远控权限")
+			}
+		}
 	case "host-info":
 		remote.info = message
 	case "cluster-state":
@@ -205,6 +284,12 @@ func (remote *app) receive(message event) {
 		}
 	case "remote-error":
 		remote.status = "电脑端未执行，请检查远控权限"
+		if message.Code == "not_controller" {
+			remote.control.Type = "control-state"
+			remote.control.IsController = false
+			remote.updateControl(remote.control, remote.now())
+			remote.status = "当前未持有控制权，请点击请求控制"
+		}
 	}
 	size := point{remote.info.ScreenWidth, remote.info.ScreenHeight}
 	for _, item := range remote.cluster.Hosts {
