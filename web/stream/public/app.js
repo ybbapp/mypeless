@@ -38,6 +38,7 @@ import {
   formatPageTitle,
   frameLevel,
   fullscreenTipText,
+  hasWebUpdate,
   isNonAutoReconnectPhase,
   isStandaloneDisplayMode,
   parsePairingInput,
@@ -164,7 +165,29 @@ const settingsBackdrop = el('settings-backdrop');
 const settingsOpenBtn = el('settings-open');
 const preSettingsOpenBtn = el('pre-settings-open');
 const settingsCloseBtn = el('settings-close');
+const drawerReloadBtn = el('drawer-reload');
 const drawerDisconnectBtn = el('drawer-disconnect');
+const loadedWebVersion = document.querySelector('meta[name="mypeless-web-version"]')?.getAttribute('content')?.trim() ?? '';
+let lastUpdateCheckAt = 0;
+let webUpdateAvailable = false;
+
+async function checkWebUpdate({ force = false } = {}) {
+  if (!loadedWebVersion || webUpdateAvailable || typeof fetch !== 'function') return;
+  const now = Date.now();
+  if (!force && lastUpdateCheckAt && now - lastUpdateCheckAt < 30_000) return;
+  lastUpdateCheckAt = now;
+  try {
+    const res = await fetch('/api/health', { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (hasWebUpdate(loadedWebVersion, data?.version)) {
+      webUpdateAvailable = true;
+      if (drawerReloadBtn) drawerReloadBtn.hidden = false;
+    }
+  } catch {
+    // Offline or transient network error; stay quiet.
+  }
+}
 const naturalScrollToggle = el('natural-scroll');
 const sensitivitySlider = el('trackpad-sensitivity');
 const sensitivityValEl = el('trackpad-sensitivity-val');
@@ -2025,6 +2048,11 @@ el('resume-gesture').addEventListener('click', () => void resumeFromGesture());
 remoteResumeBanner.addEventListener('click', () => void resumeFromGesture());
 el('disconnect').addEventListener('click', handleDisconnect);
 el('cancel-connect').addEventListener('click', handleDisconnect);
+if (drawerReloadBtn) {
+  drawerReloadBtn.addEventListener('click', () => {
+    window.location.reload();
+  });
+}
 drawerDisconnectBtn.addEventListener('click', () => {
   setSettingsOpen(false);
   handleDisconnect();
@@ -2418,6 +2446,7 @@ document.addEventListener('visibilitychange', () => {
     return;
   }
   syncCaptionEnvironment();
+  void checkWebUpdate();
   screenController.handleVisibilityChange(true, { inPip: isVideoInPip(screenVideo, document) });
   if (screenController.isWatching() && !screenController.isInPip()) {
     void screenVideo.play?.().catch(() => {});
@@ -2458,10 +2487,12 @@ document.addEventListener('visibilitychange', () => {
 });
 
 window.addEventListener('focus', () => {
+  void checkWebUpdate();
   if (session && wakeLockController.enabled && document.visibilityState === 'visible') {
     void keepAwake({ resetRetries: true });
   }
 });
+void checkWebUpdate({ force: true });
 
 window.addEventListener('pageshow', event => {
   if (event.persisted && id && !session && !manualDisconnect && !isNonAutoReconnectPhase(phase)) {

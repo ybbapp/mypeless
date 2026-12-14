@@ -9,12 +9,13 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Mypeless">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="mypeless-web-version" content="20261214.1">
   <title>Mypeless · 局域网遥控与手机麦</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
   <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="stylesheet" href="/style.css">
-  <script type="module" src="/app.js"></script>
+  <link rel="stylesheet" href="/style.css?v=20261214.1">
+  <script type="module" src="/app.js?v=20261214.1"></script>
 </head>
 <body>
   <main class="shell">
@@ -594,6 +595,7 @@
           </label>
         </section>
 
+        <button id="drawer-reload" type="button" class="btn btn-secondary btn-block" hidden>发现新版网页 · 点击刷新</button>
         <button id="drawer-disconnect" type="button" class="btn btn-danger-soft btn-block">断开当前连接</button>
 
         <section class="card info-card" aria-label="使用说明">

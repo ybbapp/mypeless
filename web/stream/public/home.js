@@ -42,7 +42,7 @@ const copy = {
     'lan.row1Title': '无线手机麦',
     'lan.row1Val': '外接麦原声 · 实时字幕 · 常亮防断',
     'lan.row2Title': '一屏 Mac 遥控',
-    'lan.row2Val': '触控板 · 切 App · 媒体音量 · 虚拟键盘',
+    'lan.row2Val': '触控板 · 右缘滚动 · 切 App · 虚拟键盘',
     'lan.row3Title': '远程看桌面',
     'lan.row3Val': 'HEVC 硬件编码 · 自适应画质 · iPhone PiP',
     'lan.openMic': '打开局域网手机麦',
@@ -74,7 +74,7 @@ const copy = {
         amp: 0.4,
       },
       lan: {
-        html: '手机连上同一 Wi-Fi 后直接收音，顺手在触控板上切窗口、调音量。<span class="editor-caret" aria-hidden="true"></span>',
+        html: '手机连上同一 Wi-Fi 后直接收音，顺手在触控板上滚动页面、切窗口。<span class="editor-caret" aria-hidden="true"></span>',
         line: 'iPhone 手机麦 · 纯内网直连',
         keys: '零公网中转 · 支持 OLED 纯黑与 PiP',
         lan: true,

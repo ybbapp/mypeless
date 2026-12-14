@@ -28,6 +28,12 @@ export const MAX_SAVED_HOSTS = 8;
 export const DEFAULT_PAGE_TITLE = 'Mypeless · 局域网遥控与手机麦';
 export const DEFAULT_HOME_TITLE = 'Mypeless';
 
+export function hasWebUpdate(currentVersion, remoteVersion) {
+  const cur = typeof currentVersion === 'string' ? currentVersion.trim() : '';
+  const rem = typeof remoteVersion === 'string' ? remoteVersion.trim() : '';
+  return Boolean(cur && rem && cur !== rem);
+}
+
 export function parsePairingInput(raw) {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();

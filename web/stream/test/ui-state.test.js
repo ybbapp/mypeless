@@ -43,6 +43,7 @@ import {
   formatHostInfo,
   formatPageTitle,
   frameLevel,
+  hasWebUpdate,
   fullscreenTipText,
   getFullscreenElement,
   isFullscreenActive,
@@ -1320,7 +1321,13 @@ test('worker routes / to index.html, /m and /mic to mic.html, and all referenced
 
   const health = await worker.fetch(new Request('https://mypeless.ybbapp.com/api/health'), env);
   assert.equal(health.status, 200);
-  assert.deepEqual(await health.json(), { ok: true, service: 'mypeless-stream' });
+  const healthData = await health.json();
+  assert.equal(healthData.ok, true);
+  assert.equal(healthData.service, 'mypeless-stream');
+  assert.match(healthData.version, /^\d{8}\.\d+$/);
+  assert.equal(hasWebUpdate(healthData.version, healthData.version), false);
+  assert.equal(hasWebUpdate('20261213.1', healthData.version), true);
+  assert.equal(hasWebUpdate('', healthData.version), false);
 
   const home = await worker.fetch(new Request('https://mypeless.ybbapp.com/'), env);
   assert.equal(home.status, 200, '/');
@@ -1332,9 +1339,12 @@ test('worker routes / to index.html, /m and /mic to mic.html, and all referenced
   for (const path of ['/m', '/mic']) {
     const res = await worker.fetch(new Request(`https://mypeless.ybbapp.com${path}`), env);
     assert.equal(res.status, 200, path);
+    assert.match(res.headers.get('Cache-Control') ?? '', /no-store/, `${path} must return no-store`);
     const body = await res.text();
     assert.match(body, /扫码连接 Mac/, path);
     assert.match(body, /在 Mac 上打开 Mypeless → 首页 → 局域网手机麦/, path);
+    assert.match(body, new RegExp(`meta name="mypeless-web-version" content="${healthData.version.replace('.', '\\.')}"`), path);
+    assert.match(body, /id="drawer-reload"[^>]*hidden/, `${path} reload button must stay hidden until update detected`);
   }
 
   for (const asset of [

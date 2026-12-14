@@ -12,6 +12,18 @@ import {
 const roles = ['receiver', 'sender'];
 const other = role => role === 'receiver' ? 'sender' : 'receiver';
 const DOWNLOAD_PATHS = new Set(['/download', '/download/', '/download/macos', '/download/latest']);
+export const WEB_APP_VERSION = '20261214.1';
+
+function withNoStoreHTML(res) {
+  const headers = new Headers(res.headers);
+  headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+  headers.set('Pragma', 'no-cache');
+  return new Response(res.body, {
+    status: res.status,
+    statusText: res.statusText,
+    headers,
+  });
+}
 
 const response = (body, status, extraHeaders) => new Response(body, {
   status,
@@ -80,7 +92,10 @@ export default {
     const url = new URL(request.url);
     const fetchFn = env?.FETCH ?? fetch;
     if (url.pathname === '/api/health' && request.method === 'GET') {
-      return Response.json({ ok: true, service: 'mypeless-stream' }, { headers: { 'Cache-Control': 'no-store' } });
+      return Response.json(
+        { ok: true, service: 'mypeless-stream', version: WEB_APP_VERSION },
+        { headers: { 'Cache-Control': 'no-store' } },
+      );
     }
     if (url.pathname === '/api/release') {
       if (request.method !== 'GET' && request.method !== 'HEAD') {
@@ -94,7 +109,10 @@ export default {
     if (DOWNLOAD_PATHS.has(url.pathname)) {
       return handleDownload(request, url, fetchFn);
     }
-    if (url.pathname === '/m') return env.ASSETS.fetch(new Request(new URL('/mic', url), request));
+    if (url.pathname === '/m' || url.pathname === '/mic' || url.pathname === '/mic.html') {
+      const target = url.pathname === '/m' ? new Request(new URL('/mic', url), request) : request;
+      return withNoStoreHTML(await env.ASSETS.fetch(target));
+    }
     const match = /^\/api\/room\/([^/]+)\/ws$/.exec(url.pathname);
     if (!match) return url.pathname.startsWith('/api/') ? response('Not found', 404) : env.ASSETS.fetch(request);
     if (request.method !== 'GET') return response('Method not allowed', 405);
