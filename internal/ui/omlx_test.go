@@ -211,3 +211,71 @@ func TestSettingsOMLXRunningRecommendedAndOtherModels(t *testing.T) {
 	})
 	assertNoReactiveBugs(t, tt)
 }
+
+func TestSettingsOMLXPortConflictAndLiveDownloadProgress(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	ctrl.snap.Settings.STT = domain.STTConfig{
+		Provider: domain.STTOMLX,
+		Model:    "Qwen3-ASR-1.7B-4bit",
+	}
+
+	// 1. Port conflict (non-oMLX app on port 8000) shows conflict warning AND keeps installer visible.
+	omlx := &fakeOMLXService{
+		status: stt.OMLXStatus{
+			SupportedPlatform: true,
+			Installed:         false,
+			Running:           false,
+			PortConflict:      true,
+			BaseURL:           "http://127.0.0.1:8000/v1",
+		},
+	}
+	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts.OMLX = omlx
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 1200)
+
+	waitFor(t, tt, "port conflict banner and installer button", func() bool {
+		return tt.HasText("8000 端口被其他服务占用") && tt.HasText("下载官方包并自动安装配置")
+	})
+
+	// 2. When oMLX is running and download progress advances, UI re-renders live percentage & MB/s.
+	eta := 22.0
+	omlx.mu.Lock()
+	omlx.status = stt.OMLXStatus{
+		SupportedPlatform: true,
+		Installed:         true,
+		Running:           true,
+		BaseURL:           "http://127.0.0.1:8001/v1",
+		Downloads: []stt.OMLXDownloadTask{{
+			TaskID:         "t1",
+			RepoID:         "mlx-community/Qwen3-ASR-1.7B-4bit",
+			Status:         "downloading",
+			Progress:       48.6,
+			DownloadedSize: 750 * 1024 * 1024,
+			TotalSize:      1540 * 1024 * 1024,
+			SpeedBPS:       60 * 1024 * 1024,
+			ETASeconds:     &eta,
+		}},
+	}
+	omlx.mu.Unlock()
+
+	if err := tt.Click("重新检测"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "live download progress 49%", func() bool {
+		return tt.HasText("下载中 49%") && tt.HasText("60.0 MB/s")
+	})
+
+	// Advance progress on same task count (len==1) and verify UI updates to 82%.
+	omlx.mu.Lock()
+	omlx.status.Downloads[0].Progress = 82.0
+	omlx.status.Downloads[0].DownloadedSize = 1260 * 1024 * 1024
+	omlx.mu.Unlock()
+	if err := tt.Click("重新检测"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "live download progress 82%", func() bool {
+		return tt.HasText("下载中 82%")
+	})
+	assertNoReactiveBugs(t, tt)
+}

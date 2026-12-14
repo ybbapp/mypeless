@@ -23,7 +23,7 @@ const DOWNLOAD_ASSET_ROUTES = new Map([
 const DOWNLOAD_PAGE_PATHS = new Set(['/dl', '/dl/', '/downloads', '/downloads/', '/downloads.html']);
 export const WEB_APP_VERSION = '20261215.2';
 export const MIN_APP_VERSION = '0.1.9';
-export const LATEST_APP_VERSION = '0.2.2';
+export const LATEST_APP_VERSION = '0.2.3';
 export const MIN_HOST_PROTOCOL = 1;
 
 function withNoStoreHTML(res) {

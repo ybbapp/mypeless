@@ -175,6 +175,30 @@ func TestOMLXManagerDetectAndDownload(t *testing.T) {
 	}
 }
 
+func TestOMLXDetectRejectsNonOMLXHTMLServer(t *testing.T) {
+	// Simulates another app (e.g. Casdoor SPA) occupying port 8000 and returning HTML 200 OK.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Casdoor</title></head><body></body></html>`))
+	}))
+	defer server.Close()
+
+	mgr := NewOMLXManager(nil, WithHTTPClient(server.Client()))
+	mgr.homeDir = func() (string, error) { return t.TempDir(), nil }
+	mgr.detectInstall = func(string) string { return "" }
+
+	st := mgr.Detect(context.Background(), server.URL+"/v1", "")
+	if st.Running || st.Installed {
+		t.Fatalf("HTML server must not be detected as running/installed oMLX: %+v", st)
+	}
+	if !st.PortConflict {
+		t.Fatalf("expected PortConflict=true when another service answers on port: %+v", st)
+	}
+	if err := mgr.DownloadModel(context.Background(), server.URL+"/v1", "", "mlx-community/Qwen3-ASR-1.7B-4bit"); err == nil {
+		t.Fatalf("expected DownloadModel to reject HTML 200 response from non-oMLX server")
+	}
+}
+
 func TestSelectOMLXDMGAsset(t *testing.T) {
 	assets := []githubReleaseAsset{
 		{Name: "omlx-0.8.6-universal2.whl", BrowserDownloadURL: "https://example.invalid/whl"},

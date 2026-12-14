@@ -54,6 +54,43 @@ func hasAnyActiveOMLXDownload(status stt.OMLXStatus) bool {
 	return false
 }
 
+func omlxDownloadsFingerprint(status stt.OMLXStatus) string {
+	if len(status.Downloads) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, task := range status.Downloads {
+		fmt.Fprintf(&b, "%s:%s:%.1f:%d:%s;", task.RepoID, task.Status, task.Progress, task.DownloadedSize, task.Error)
+	}
+	return b.String()
+}
+
+func formatOMLXDownloadDetail(lang domain.Language, task stt.OMLXDownloadTask) string {
+	status := strings.ToLower(strings.TrimSpace(task.Status))
+	if status == "pending" || status == "queued" {
+		return trBi(lang, "Queued for download...", "排队等待下载中...")
+	}
+	var parts []string
+	parts = append(parts, fmt.Sprintf("%.0f%%", task.Progress))
+	if task.TotalSize > 0 {
+		doneMB := float64(task.DownloadedSize) / (1024 * 1024)
+		totalMB := float64(task.TotalSize) / (1024 * 1024)
+		parts = append(parts, fmt.Sprintf("%.0f / %.0f MB", doneMB, totalMB))
+	}
+	if task.SpeedBPS > 1024 {
+		parts = append(parts, fmt.Sprintf("%.1f MB/s", task.SpeedBPS/(1024*1024)))
+	}
+	if task.ETASeconds != nil && *task.ETASeconds > 0 {
+		secs := int(*task.ETASeconds)
+		if secs >= 60 {
+			parts = append(parts, fmt.Sprintf("~%dm%ds", secs/60, secs%60))
+		} else {
+			parts = append(parts, fmt.Sprintf("~%ds", secs))
+		}
+	}
+	return strings.Join(parts, " · ")
+}
+
 func repoForOMLXModel(modelID string) string {
 	for _, rec := range stt.OMLXRecommendedModels() {
 		if strings.EqualFold(rec.ID, strings.TrimSpace(modelID)) {
@@ -143,6 +180,8 @@ func renderOMLXPanel(
 	checkingSig := mygoui.NewSignal(s.opts.OMLX != nil)
 	busySig := mygoui.NewSignal(false)
 	progressTextSig := mygoui.NewSignal("")
+	progressPctSig := mygoui.NewSignal(-1.0)
+	pendingRepoSig := mygoui.NewSignal("")
 	actionErrSig := mygoui.NewSignal("")
 	pollingSig := mygoui.NewSignal(false)
 
@@ -191,6 +230,11 @@ func renderOMLXPanel(
 			s.post(func() {
 				setStatus(st)
 				checkingSig.Set(false)
+				if pending := pendingRepoSig.Peek(); pending != "" {
+					if _, ok := omlxDownloadForRepo(st, pending); ok || !st.Running {
+						pendingRepoSig.Set("")
+					}
+				}
 				if st.Running && hasAnyActiveOMLXDownload(st) {
 					startPollDownloads()
 				}
@@ -213,7 +257,7 @@ func renderOMLXPanel(
 		pollingSig.Set(true)
 		s.runAsync(func() {
 			defer s.post(func() { pollingSig.Set(false) })
-			ticker := time.NewTicker(2 * time.Second)
+			ticker := time.NewTicker(1 * time.Second)
 			defer ticker.Stop()
 			for {
 				select {
@@ -229,8 +273,15 @@ func renderOMLXPanel(
 						credKey = "stt.omlx"
 					}
 					st := s.opts.OMLX.Detect(s.ctx, cfg.BaseURL, credKey)
-					s.post(func() { setStatus(st) })
-					if !st.Running || !hasAnyActiveOMLXDownload(st) {
+					s.post(func() {
+						setStatus(st)
+						if pending := pendingRepoSig.Peek(); pending != "" {
+							if _, ok := omlxDownloadForRepo(st, pending); ok {
+								pendingRepoSig.Set("")
+							}
+						}
+					})
+					if !st.Running || (!hasAnyActiveOMLXDownload(st) && pendingRepoSig.Peek() == "") {
 						return
 					}
 				}
@@ -248,6 +299,7 @@ func renderOMLXPanel(
 			return
 		}
 		actionErrSig.Set("")
+		pendingRepoSig.Set(rec.RepoID)
 		cfg := s.settingsDraft.Peek().STT
 		credKey := cfg.CredentialKey
 		if credKey == "" {
@@ -257,12 +309,13 @@ func renderOMLXPanel(
 			err := s.opts.OMLX.DownloadModel(s.ctx, cfg.BaseURL, credKey, rec.RepoID)
 			s.post(func() {
 				if err != nil {
+					pendingRepoSig.Set("")
 					actionErrSig.Set(err.Error())
 					s.toastError(err.Error())
 					return
 				}
 				s.toast(t(s.tr, lang, "settings.omlx.downloadStarted", rec.Name))
-				refreshStatus()
+				fetchStatus()
 				startPollDownloads()
 			})
 		})
@@ -306,8 +359,8 @@ func renderOMLXPanel(
 		// Auto-detection & setup status block
 		mygoui.DynamicOn(func() string {
 			st := getStatus()
-			return fmt.Sprintf("%v|%v|%v|%v|%v|%v|%d|%d",
-				checkingSig.Get(), busySig.Get(), st.Installed, st.Running, st.NeedsAPIKey, st.BaseURL, len(st.STTModels), len(st.Downloads))
+			return fmt.Sprintf("%v|%v|%v|%v|%v|%v|%v|%d",
+				checkingSig.Get(), busySig.Get(), st.Installed, st.Running, st.PortConflict, st.NeedsAPIKey, st.BaseURL, len(st.STTModels))
 		}, func(_ string) {
 			st := peekStatus()
 			checking := checkingSig.Peek()
@@ -326,6 +379,8 @@ func renderOMLXPanel(
 							}
 						case st.Running && st.NeedsAPIKey:
 							statusBadge(t(s.tr, lang, "settings.omlx.statusNeedsKey"), toneWarning)
+						case st.PortConflict && !st.Installed:
+							statusBadge(t(s.tr, lang, "settings.omlx.statusPortConflict"), toneWarning)
 						case st.Installed:
 							statusBadge(t(s.tr, lang, "settings.omlx.statusInstalledStopped"), toneWarning)
 						default:
@@ -337,6 +392,10 @@ func renderOMLXPanel(
 						mygoui.Button(t(s.tr, lang, "settings.omlx.redetect")).Label(t(s.tr, lang, "settings.omlx.redetect")).OnClick(refreshStatus)
 					})
 				})
+
+				if st.PortConflict {
+					mygoui.Text(t(s.tr, lang, "settings.omlx.portConflictHint", st.BaseURL)).Style(mutedTextStyle)
+				}
 
 				// Not installed -> launch built-in official installer & setup flow + AI prompt hint
 				if !st.Installed && !st.Running {
@@ -361,6 +420,7 @@ func renderOMLXPanel(
 								}
 								busySig.Set(true)
 								actionErrSig.Set("")
+								progressPctSig.Set(2)
 								progressTextSig.Set(t(s.tr, lang, "settings.omlx.installing"))
 								cfg := s.settingsDraft.Peek().STT
 								credKey := cfg.CredentialKey
@@ -374,6 +434,9 @@ func renderOMLXPanel(
 											if p.Detail != "" {
 												progressTextSig.Set(p.Detail)
 											}
+											if p.Percent >= 0 {
+												progressPctSig.Set(p.Percent)
+											}
 										})
 									})
 									s.post(func() {
@@ -381,12 +444,14 @@ func renderOMLXPanel(
 										if err != nil {
 											actionErrSig.Set(err.Error())
 											progressTextSig.Set("")
+											progressPctSig.Set(-1)
 											s.toastError(t(s.tr, lang, "settings.omlx.installFailed", err.Error()))
 											return
 										}
 										progressTextSig.Set("")
+										progressPctSig.Set(-1)
 										s.toast(t(s.tr, lang, "settings.omlx.installSuccess"))
-										refreshStatus()
+										fetchStatus()
 										startPollDownloads()
 									})
 								})
@@ -407,6 +472,7 @@ func renderOMLXPanel(
 							}
 							busySig.Set(true)
 							actionErrSig.Set("")
+							progressPctSig.Set(30)
 							progressTextSig.Set(t(s.tr, lang, "settings.omlx.startingServer"))
 							cfg := s.settingsDraft.Peek().STT
 							credKey := cfg.CredentialKey
@@ -418,13 +484,14 @@ func renderOMLXPanel(
 								s.post(func() {
 									busySig.Set(false)
 									progressTextSig.Set("")
+									progressPctSig.Set(-1)
 									if err != nil {
 										actionErrSig.Set(err.Error())
 										s.toastError(err.Error())
 										return
 									}
 									s.toast(t(s.tr, lang, "settings.omlx.serverStarted"))
-									refreshStatus()
+									fetchStatus()
 								})
 							})
 						})
@@ -434,8 +501,24 @@ func renderOMLXPanel(
 			})
 		})
 
+		// Live installation / startup progress bar
 		mygoui.Show(func() bool { return progressTextSig.Get() != "" }, func() {
-			reactiveStatusBadge(progressTextSig.Get, func() badgeTone { return toneInfo })
+			mygoui.Column().Style(
+				style.Padding(10, 12),
+				style.Radius(8),
+				style.Dynamic(func() style.Attr {
+					tk := TokensFor(mygoui.Current().Theme().Dark)
+					return style.Of(style.Background(tk.InfoSoft))
+				}),
+				style.Gap(6),
+			).Children(func() {
+				mygoui.Text(progressTextSig.Get).Style(style.FontSize(12.5), style.FontWeight(style.Medium))
+				mygoui.DynamicOn(func() int { return int(progressPctSig.Get()) }, func(pct int) {
+					if pct >= 0 {
+						mygoui.ProgressBar(float64(min(100, pct)) / 100.0)
+					}
+				})
+			})
 		})
 		mygoui.Show(func() bool { return actionErrSig.Get() != "" }, func() {
 			reactiveStatusBadge(actionErrSig.Get, func() badgeTone { return toneDanger })
@@ -443,17 +526,19 @@ func renderOMLXPanel(
 
 		mygoui.Divider()
 
-		// Recommended 3 benchmarked models
+		// Recommended 3 benchmarked models with live download progress bars
 		mygoui.Text(t(s.tr, lang, "settings.omlx.recommendedModels")).Style(smallLabelStyle)
 		mygoui.DynamicOn(func() string {
 			st := getStatus()
-			return fmt.Sprintf("%s|%v|%d|%d", s.settingsDraft.Get().STT.Model, st.Running, len(st.AllModels), len(st.Downloads))
+			return fmt.Sprintf("%s|%v|%d|%s|%s",
+				s.settingsDraft.Get().STT.Model, st.Running, len(st.AllModels), omlxDownloadsFingerprint(st), pendingRepoSig.Get())
 		}, func(_ string) {
 			st := peekStatus()
 			activeModel := strings.TrimSpace(s.settingsDraft.Peek().STT.Model)
 			if activeModel == "" {
 				activeModel = sttDefaultModel(domain.STTOMLX)
 			}
+			pendingRepo := pendingRepoSig.Peek()
 			mygoui.Column().Style(style.Gap(8)).Children(func() {
 				for _, rec := range stt.OMLXRecommendedModels() {
 					item := rec
@@ -461,6 +546,8 @@ func renderOMLXPanel(
 					installed := st.Running && omlxModelInstalled(st, item.ID)
 					dlTask, hasDl := omlxDownloadForRepo(st, item.RepoID)
 					downloading := hasDl && isActiveOMLXDownload(dlTask.Status)
+					dlFailed := hasDl && strings.EqualFold(strings.TrimSpace(dlTask.Status), "failed") && !installed
+					requesting := !downloading && !installed && strings.EqualFold(pendingRepo, item.RepoID)
 
 					badgeTxt := trBi(lang, item.BadgeEN, item.BadgeZH)
 					benchTxt := trBi(lang, item.BenchSummaryEN, item.BenchSummaryZH)
@@ -477,7 +564,7 @@ func renderOMLXPanel(
 							}
 							return style.Of(style.Background(tk.CardBg), style.BorderColor(tk.Border))
 						}),
-						style.Gap(4),
+						style.Gap(5),
 					).Children(func() {
 						mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(8)).Children(func() {
 							mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6)).Children(func() {
@@ -492,6 +579,8 @@ func renderOMLXPanel(
 							})
 							mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6)).Children(func() {
 								switch {
+								case requesting:
+									statusBadge(t(s.tr, lang, "settings.omlx.startingDownload"), toneInfo)
 								case downloading:
 									statusBadge(t(s.tr, lang, "settings.omlx.downloadingPct", fmt.Sprintf("%.0f", dlTask.Progress)), toneInfo)
 								case installed && isSelected:
@@ -501,7 +590,11 @@ func renderOMLXPanel(
 										selectModel(item.ID)
 									})
 								case st.Running:
-									mygoui.Button(t(s.tr, lang, "settings.omlx.downloadAndUse")).Label("Download " + item.ID).OnClick(func() {
+									label := t(s.tr, lang, "settings.omlx.downloadAndUse")
+									if dlFailed {
+										label = t(s.tr, lang, "settings.omlx.retryDownload")
+									}
+									mygoui.Button(label).Label("Download " + item.ID).OnClick(func() {
 										triggerDownload(item)
 									})
 								case isSelected:
@@ -513,6 +606,16 @@ func renderOMLXPanel(
 								}
 							})
 						})
+						if requesting {
+							mygoui.ProgressBar(0.02)
+						} else if downloading {
+							mygoui.Column().Style(style.Gap(4)).Children(func() {
+								mygoui.ProgressBar(max(0.02, min(1.0, dlTask.Progress/100.0)))
+								mygoui.Text(formatOMLXDownloadDetail(lang, dlTask)).Style(mutedTextStyle)
+							})
+						} else if dlFailed && strings.TrimSpace(dlTask.Error) != "" {
+							statusBadge(dlTask.Error, toneDanger)
+						}
 						mygoui.Text(benchTxt).Style(mutedTextStyle)
 						if !compact {
 							mygoui.Text(noteTxt).Style(mutedTextStyle)
@@ -534,7 +637,6 @@ func renderOMLXPanel(
 			if cur == "" {
 				cur = sttDefaultModel(domain.STTOMLX)
 			}
-			// Build list of installed oMLX STT models (plus currently selected model if custom)
 			opts := make([]selectOption, 0, len(st.STTModels)+1)
 			seen := map[string]bool{}
 			for _, m := range st.STTModels {

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.3
+
+Fixed local oMLX port-conflict false positives and added live installation and model-download progress bars in Settings. 修复本机 8000 端口被其他服务占用时误判为 oMLX 已运行、点击下载无进度反馈的问题，并补齐安装与模型下载的实时进度条。
+
+- **Strict oMLX Detection & Automatic Free-Port Assignment (`internal/stt/omlx_setup.go`, `scripts/install-omlx.sh`)**: Verified `/v1/models` JSON payloads and oMLX admin/model markers so non-oMLX services listening on port `8000` (for example local web servers returning HTML `200 OK`) are reported as a port conflict instead of a running oMLX server. Rejected non-JSON responses in `DownloadModel`, and automatically assigned a free local port (`8001+`) in `~/.omlx/settings.json` during one-click installation when port `8000` is occupied.
+- **Live Installer & Model Download Progress Bars (`internal/ui/omlx_panel.go`, `internal/i18n/locales/`)**: Added visual progress bars (`ProgressBar`) for both the 5-step one-click oMLX installer and recommended model downloads, fixed reactive re-rendering on download progress updates, added immediate optimistic "Requesting download..." feedback with 1s polling (showing percentage, downloaded/total MB, speed MB/s, and ETA), and surfaced retry buttons with error messages when downloads fail.
+
 ## 0.2.2
 
 Built-in local **oMLX** open-source speech recognition with automatic detection, official macOS installer & model downloader, multi-device remote control handoff, improved dictation polishing, and Windows/Android release packaging. 内置本机 **oMLX** 开源语音识别（自动检测、官方包一键安装配置与实测推荐模型）、多端遥控无缝接管、听写润色与词库学习优化，以及 Windows/Android 完整发布包。
