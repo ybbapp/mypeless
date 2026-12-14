@@ -34,6 +34,288 @@ export function hasWebUpdate(currentVersion, remoteVersion) {
   return Boolean(cur && rem && cur !== rem);
 }
 
+export function deriveWebUpdateBanner({
+  currentVersion = '',
+  remoteVersion = '',
+  dismissedVersion = '',
+} = {}) {
+  const available = hasWebUpdate(currentVersion, remoteVersion);
+  const rem = typeof remoteVersion === 'string' ? remoteVersion.trim() : '';
+  const dismissed = Boolean(available && dismissedVersion && dismissedVersion === rem);
+  return {
+    available,
+    showBanner: available && !dismissed,
+    showDrawerReload: available,
+    remoteVersion: available ? rem : '',
+    label: '发现新版网页 · 点击刷新',
+  };
+}
+
+const SEMVER_RE = /^[vV]?(\d+)\.(\d+)(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+const CONTROL_AND_BIDI_RE = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g;
+const CLUSTER_EDGES = new Set(['left', 'right', 'top', 'bottom', '']);
+const CLUSTER_REASONS = new Set(['edge', 'manual', 'sensor', '']);
+
+function sanitizeSafeLabel(raw, maxLen = 64) {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.replace(CONTROL_AND_BIDI_RE, '').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
+}
+
+function sanitizeSafeId(raw, maxLen = 64) {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.replace(CONTROL_AND_BIDI_RE, '').trim();
+  if (!cleaned || cleaned.length > maxLen || /\s/.test(cleaned)) return '';
+  return cleaned;
+}
+
+function normalizePositiveInt(value, max = 1_000_000) {
+  if (typeof value === 'boolean' || value === null || value === undefined || value === '') return 0;
+  const num = Number(value);
+  if (!Number.isInteger(num) || num < 1 || num > max) return 0;
+  return num;
+}
+
+function normalizeScreenDimension(value, min, max) {
+  if (typeof value === 'boolean' || value === null || value === undefined || value === '') return 0;
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < min || num > max) return 0;
+  return Math.round(num);
+}
+
+export function parseSemver(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 64) return null;
+  const match = SEMVER_RE.exec(trimmed);
+  if (!match) return null;
+  const major = Number.parseInt(match[1], 10);
+  const minor = Number.parseInt(match[2], 10);
+  const patch = match[3] !== undefined ? Number.parseInt(match[3], 10) : 0;
+  if (!Number.isSafeInteger(major) || !Number.isSafeInteger(minor) || !Number.isSafeInteger(patch)) {
+    return null;
+  }
+  const prerelease = match[4] ? match[4].split('.').filter(Boolean) : [];
+  const normalized = `${major}.${minor}.${patch}${prerelease.length ? `-${prerelease.join('.')}` : ''}`;
+  return { major, minor, patch, prerelease, normalized };
+}
+
+export function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return null;
+  if (pa.major !== pb.major) return pa.major < pb.major ? -1 : 1;
+  if (pa.minor !== pb.minor) return pa.minor < pb.minor ? -1 : 1;
+  if (pa.patch !== pb.patch) return pa.patch < pb.patch ? -1 : 1;
+
+  const aPre = pa.prerelease;
+  const bPre = pb.prerelease;
+  if (aPre.length === 0 && bPre.length === 0) return 0;
+  if (aPre.length === 0) return 1;
+  if (bPre.length === 0) return -1;
+
+  const len = Math.max(aPre.length, bPre.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= aPre.length) return -1;
+    if (i >= bPre.length) return 1;
+    const ai = aPre[i];
+    const bi = bPre[i];
+    if (ai === bi) continue;
+    const aNum = /^\d+$/.test(ai);
+    const bNum = /^\d+$/.test(bi);
+    if (aNum && bNum) {
+      const av = Number.parseInt(ai, 10);
+      const bv = Number.parseInt(bi, 10);
+      if (av !== bv) return av < bv ? -1 : 1;
+    } else if (aNum !== bNum) {
+      return aNum ? -1 : 1;
+    } else {
+      return ai < bi ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+export function parseHealthPayload(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { version: '', minAppVersion: '', minHostProtocol: 0 };
+  }
+  const version = typeof raw.version === 'string' ? raw.version.trim() : '';
+  const minAppParsed = parseSemver(raw.minAppVersion);
+  const minHostProtocol = normalizePositiveInt(raw.minHostProtocol, 10_000);
+  return {
+    version,
+    minAppVersion: minAppParsed ? minAppParsed.normalized : '',
+    minHostProtocol,
+  };
+}
+
+export function extractHostScreen(info) {
+  if (info?.type !== 'host-info') return null;
+  const width = normalizeScreenDimension(info.screenWidth, 320, 15360);
+  const height = normalizeScreenDimension(info.screenHeight, 240, 8640);
+  if (!width || !height) return null;
+  return { width, height };
+}
+
+export function extractHostVersionInfo(info) {
+  if (info?.type !== 'host-info') {
+    return { appVersion: '', protocolVersion: 0, updateReadyVersion: '' };
+  }
+  const appParsed = parseSemver(info.appVersion);
+  const readyParsed = parseSemver(info.updateReadyVersion);
+  const protocolVersion = normalizePositiveInt(info.protocolVersion, 10_000);
+  return {
+    appVersion: appParsed ? appParsed.normalized : '',
+    protocolVersion,
+    updateReadyVersion: readyParsed ? readyParsed.normalized : '',
+  };
+}
+
+export function deriveHostCompatNotice({
+  connected = false,
+  hostInfo = null,
+  health = null,
+} = {}) {
+  if (!connected || hostInfo?.type !== 'host-info') {
+    return { visible: false, kind: 'none', tone: 'none', text: '', key: '' };
+  }
+  const hostVer = extractHostVersionInfo(hostInfo);
+  const healthInfo = parseHealthPayload(health);
+
+  const protocolOutdated = healthInfo.minHostProtocol > 0
+    && hostVer.protocolVersion < healthInfo.minHostProtocol;
+  const appVersionOutdated = Boolean(
+    healthInfo.minAppVersion
+    && hostVer.appVersion
+    && compareSemver(hostVer.appVersion, healthInfo.minAppVersion) === -1,
+  );
+
+  if (protocolOutdated || appVersionOutdated) {
+    return {
+      visible: true,
+      kind: 'outdated',
+      tone: 'warn',
+      text: '电脑端 Mypeless 版本过旧，部分功能或连接可能不可用，请在电脑端更新 App',
+      key: `outdated:${hostVer.appVersion || 'none'}:${hostVer.protocolVersion}:${healthInfo.minAppVersion}:${healthInfo.minHostProtocol}`,
+    };
+  }
+
+  if (hostVer.updateReadyVersion) {
+    return {
+      visible: true,
+      kind: 'update-ready',
+      tone: 'info',
+      text: `电脑端新版本 v${hostVer.updateReadyVersion} 已后台下载完成，请在电脑上重启更新`,
+      key: `ready:${hostVer.updateReadyVersion}`,
+    };
+  }
+
+  return { visible: false, kind: 'none', tone: 'none', text: '', key: '' };
+}
+
+function normalizeClusterOS(raw) {
+  if (typeof raw !== 'string') return 'unknown';
+  const v = raw.trim().toLowerCase();
+  if (v === 'macos' || v === 'darwin' || v === 'mac') return 'macos';
+  if (v === 'windows' || v === 'win32' || v === 'win') return 'windows';
+  if (v === 'linux') return 'linux';
+  return 'unknown';
+}
+
+export function parseClusterStateMessage(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (raw.type !== 'cluster-state') return null;
+  const hosts = [];
+  const seen = new Set();
+  if (Array.isArray(raw.hosts)) {
+    for (const item of raw.hosts) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const id = sanitizeSafeId(item.id);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      const name = sanitizeSafeLabel(item.name, 48) || id;
+      const width = normalizeScreenDimension(item.width, 320, 15360);
+      const height = normalizeScreenDimension(item.height, 240, 8640);
+      const x = typeof item.x === 'number' && Number.isFinite(item.x) ? Math.round(item.x) : 0;
+      const y = typeof item.y === 'number' && Number.isFinite(item.y) ? Math.round(item.y) : 0;
+      const azimuthDeg = typeof item.azimuthDeg === 'number' && Number.isFinite(item.azimuthDeg)
+        ? Math.round(item.azimuthDeg * 10) / 10
+        : null;
+      hosts.push({
+        id,
+        name,
+        os: normalizeClusterOS(item.os),
+        online: Boolean(item.online),
+        width,
+        height,
+        x,
+        y,
+        azimuthDeg,
+      });
+      if (hosts.length >= 16) break;
+    }
+  }
+  const activeHostId = sanitizeSafeId(raw.activeHostId);
+  return {
+    type: 'cluster-state',
+    enabled: Boolean(raw.enabled),
+    activeHostId,
+    hosts,
+  };
+}
+
+export function parseClusterSwitchMessage(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (raw.type !== 'cluster-switch') return null;
+  const toHostId = sanitizeSafeId(raw.toHostId);
+  if (!toHostId) return null;
+  const fromHostId = sanitizeSafeId(raw.fromHostId);
+  const edgeRaw = typeof raw.edge === 'string' ? raw.edge.trim().toLowerCase() : '';
+  const edge = CLUSTER_EDGES.has(edgeRaw) ? edgeRaw : '';
+  const reasonRaw = typeof raw.reason === 'string' ? raw.reason.trim().toLowerCase() : '';
+  const reason = CLUSTER_REASONS.has(reasonRaw) ? reasonRaw : '';
+  return {
+    type: 'cluster-switch',
+    fromHostId,
+    toHostId,
+    edge,
+    reason,
+  };
+}
+
+export function buildSwitchHostMessage(hostId, reason = 'manual') {
+  const safeId = sanitizeSafeId(hostId);
+  if (!safeId) return null;
+  const safeReason = CLUSTER_REASONS.has(reason) && reason ? reason : 'manual';
+  return {
+    type: 'switch-host',
+    hostId: safeId,
+    reason: safeReason,
+  };
+}
+
+export function getActiveClusterHost(clusterState) {
+  if (!clusterState || !Array.isArray(clusterState.hosts) || clusterState.hosts.length === 0) {
+    return null;
+  }
+  if (clusterState.activeHostId) {
+    const matched = clusterState.hosts.find(host => host.id === clusterState.activeHostId);
+    if (matched) return matched;
+  }
+  return null;
+}
+
+export function shouldShowClusterBar(clusterState) {
+  return Boolean(
+    clusterState
+    && clusterState.enabled
+    && Array.isArray(clusterState.hosts)
+    && clusterState.hosts.length > 1,
+  );
+}
+
 export function parsePairingInput(raw) {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();

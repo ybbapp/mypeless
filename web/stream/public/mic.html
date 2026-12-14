@@ -54,6 +54,26 @@
       <p class="subtitle">把手机变成 Mac 的无线麦克风 · 声音仅在同一 Wi-Fi 局域网内直传，不会经过公网</p>
     </header>
 
+    <div id="web-update-banner" class="top-notice top-notice-update" role="status" aria-live="polite" hidden>
+      <button id="web-update-reload" type="button" class="top-notice-action">
+        <span class="top-notice-dot" aria-hidden="true"></span>
+        <span class="top-notice-text">发现新版网页 · 点击刷新</span>
+      </button>
+      <button id="web-update-dismiss" type="button" class="top-notice-dismiss" aria-label="暂时关闭网页更新提示" title="暂时关闭">×</button>
+    </div>
+
+    <div id="host-compat-banner" class="top-notice top-notice-compat" data-tone="warn" role="alert" aria-live="polite" hidden>
+      <span class="top-notice-icon" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/>
+          <line x1="12" y1="9" x2="12" y2="13"/>
+          <line x1="12" y1="17" x2="12.01" y2="17"/>
+        </svg>
+      </span>
+      <span id="host-compat-text" class="top-notice-text"></span>
+      <button id="host-compat-dismiss" type="button" class="top-notice-dismiss" aria-label="暂时关闭版本提示" title="暂时关闭">×</button>
+    </div>
+
     <section id="pair" class="card pair-card" aria-labelledby="pair-heading">
       <div class="pair-hero">
         <span class="pair-badge" aria-hidden="true">
@@ -293,6 +313,10 @@
           </div>
         </header>
 
+        <div id="cluster-bar" class="cluster-bar" role="region" aria-label="多机集群主机切换" data-visible="false" hidden>
+          <div id="cluster-hosts-list" class="cluster-hosts-list" role="tablist" aria-label="可用主机"></div>
+        </div>
+
         <button id="remote-resume-banner" type="button" class="btn btn-attention btn-block remote-resume-banner" hidden>
           <span id="remote-resume-label">轻点一下，开启麦克风并激活屏幕常亮</span>
         </button>
@@ -371,8 +395,10 @@
 
         <!-- Layer 1: Large Immersive Wireless Trackpad -->
         <section class="trackpad-section" aria-label="无线触控板区">
-          <div id="trackpad" class="trackpad" role="application" aria-label="无线触控板，中间滑动移鼠标，四向点按方向键，长按左右滑动切换应用，右侧边缘单指垂直滚动" data-touching="false" data-dragging="false" data-scrolling="false" data-edge-scroll="false" data-app-switching="false" data-active-dir="" data-flash-dir="">
+          <div id="trackpad" class="trackpad" role="application" aria-label="无线触控板，中间滑动移鼠标，四向点按方向键，长按左右滑动切换应用，右侧边缘单指垂直滚动" data-touching="false" data-dragging="false" data-scrolling="false" data-edge-scroll="false" data-app-switching="false" data-coasting="false" data-coasting-kind="" data-haptic-cue="" data-haptic-pulse="a" data-host-enter="" data-active-dir="" data-flash-dir="">
             <div class="trackpad-grid" aria-hidden="true"></div>
+            <div class="trackpad-fx" aria-hidden="true"></div>
+            <div class="trackpad-host-sweep" aria-hidden="true"></div>
 
             <div class="trackpad-dpad" aria-hidden="true">
               <span class="trackpad-dpad-ring"></span>
@@ -619,14 +645,13 @@
 
           <hr class="divider">
 
-          <div class="setting-block">
-            <div class="setting-title-row range-title-row">
-              <label class="setting-title" for="trackpad-sensitivity">触控板灵敏度</label>
-              <span id="trackpad-sensitivity-val" class="wake-status">1.0×</span>
-            </div>
-            <p class="setting-desc">调节指针移动倍率（0.4× 精细控制 ～ 2.5× 快速跨屏）</p>
-            <input id="trackpad-sensitivity" class="range-input" type="range" min="0.4" max="2.5" step="0.1" value="1.0">
-          </div>
+          <label class="switch-row" for="haptics-enabled">
+            <span class="switch-copy">
+              <span class="setting-title">触觉反馈</span>
+              <span class="setting-desc">开启后点击、方向键、拖拽、切应用、跨机切换与语音操作均提供震动与细腻光晕反馈；自适应速度曲线与惯性滑行已默认开启</span>
+            </span>
+            <input id="haptics-enabled" type="checkbox" role="switch" class="switch-input" checked>
+          </label>
         </section>
 
         <section class="card settings-card" aria-label="麦克风设置">

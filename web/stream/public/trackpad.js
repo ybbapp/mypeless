@@ -13,6 +13,31 @@ export const DEFAULT_APP_SWITCH_STEP_PX = 46;
 export const DEFAULT_MOVE_DEADZONE_PX = 0.25;
 export const DEFAULT_INPUT_MAX_BUFFERED_BYTES = 16 * 1024;
 
+export const DEFAULT_HOST_SCREEN = Object.freeze({ width: 1920, height: 1080 });
+export const DEFAULT_PAD_SIZE = Object.freeze({ width: 320, height: 320 });
+export const SLOW_SPEED_THRESHOLD_PX_S = 65;
+export const FAST_SPEED_THRESHOLD_PX_S = 420;
+export const MAX_EVENT_DELTA_PX = 360;
+export const MAX_COALESCED_DELTA_PX = 380;
+
+export const VELOCITY_EWMA_TAU_MS = 50;
+export const VELOCITY_STALE_MS = 55;
+export const MOVE_COAST_MIN_SPEED_PX_S = 620;
+export const MOVE_COAST_STOP_DELTA_PX = 1.2;
+export const MOVE_COAST_TAU_MS = 65;
+export const MOVE_COAST_MAX_DURATION_MS = 280;
+export const MOVE_COAST_TRANSFER = 0.48;
+export const MOVE_COAST_MAX_INITIAL_STEP_PX = 96;
+
+export const SCROLL_COAST_MIN_SPEED_PX_S = 280;
+export const SCROLL_COAST_STOP_DELTA_PX = 0.8;
+export const SCROLL_COAST_TAU_MS = 105;
+export const SCROLL_COAST_MAX_DURATION_MS = 380;
+export const SCROLL_COAST_TRANSFER = 0.72;
+export const SCROLL_COAST_MAX_INITIAL_STEP_PX = 64;
+
+const NOMINAL_FRAME_MS = 16.6667;
+
 /**
  * Detects whether a touch point lies inside one of the 4 Apple TV-style cardinal
  * directional focus zones (up/down/left/right) within the usable trackpad area
@@ -53,22 +78,111 @@ export function roundDelta(value) {
   return Object.is(rounded, -0) ? 0 : rounded;
 }
 
-/**
- * Computes speed-adaptive pointer acceleration factor from CSS pixel speed (px/s).
- */
-export function computePointerAcceleration(speedPxPerSec) {
-  if (!Number.isFinite(speedPxPerSec) || speedPxPerSec <= 0) return 0.7;
-  if (speedPxPerSec < 80) {
-    return 0.7 + (speedPxPerSec / 80) * 0.3;
-  }
-  if (speedPxPerSec < 500) {
-    return 1.0 + ((speedPxPerSec - 80) / 420) * 1.1;
-  }
-  return 2.1 + Math.min(1.4, ((speedPxPerSec - 500) / 900) * 1.4);
+export function normalizeHostScreen(screen) {
+  const rawW = Number(screen?.width);
+  const rawH = Number(screen?.height);
+  return {
+    width: Number.isFinite(rawW) && rawW >= 320
+      ? Math.min(15360, Math.round(rawW))
+      : DEFAULT_HOST_SCREEN.width,
+    height: Number.isFinite(rawH) && rawH >= 240
+      ? Math.min(8640, Math.round(rawH))
+      : DEFAULT_HOST_SCREEN.height,
+  };
+}
+
+function clampVectorMagnitude(dx, dy, maxMagnitude) {
+  if (!Number.isFinite(maxMagnitude) || maxMagnitude <= 0) return { dx, dy };
+  const mag = Math.hypot(dx, dy);
+  if (mag <= maxMagnitude || mag === 0) return { dx, dy };
+  const scale = maxMagnitude / mag;
+  return { dx: dx * scale, dy: dy * scale };
 }
 
 /**
- * Applies small-displacement deadzone debounce, acceleration curve, and sensitivity scaling.
+ * Preserves fractional sub-pixel movement remainders across frames so slow,
+ * high-precision slides never lose displacement to integer rounding.
+ */
+export function createSubPixelAccumulator() {
+  let remX = 0;
+  let remY = 0;
+
+  return {
+    consume(dx, dy) {
+      if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
+        return { dx: 0, dy: 0 };
+      }
+      const totalX = remX + dx;
+      const totalY = remY + dy;
+      const emitX = Math.trunc(totalX);
+      const emitY = Math.trunc(totalY);
+      remX = totalX - emitX;
+      remY = totalY - emitY;
+      return {
+        dx: Object.is(emitX, -0) ? 0 : emitX,
+        dy: Object.is(emitY, -0) ? 0 : emitY,
+      };
+    },
+
+    getResidual() {
+      return { x: remX, y: remY };
+    },
+
+    reset() {
+      remX = 0;
+      remY = 0;
+    },
+  };
+}
+
+/**
+ * Three-segment macOS IOHID-inspired nonlinear pointer acceleration curve.
+ * - Slow (< 65 px/s): 0.45~0.75 precision gain for pixel-accurate targeting.
+ * - Mid (65~420 px/s): smooth power ramp with responsive linear tracking feel.
+ * - Fast (> 420 px/s): screen-adaptive ballistic scaling by (hostScreenWidth / padWidth)
+ *   so a single quick swipe across a compact phone pad covers 2K/4K/cluster displays.
+ */
+export function computePointerAcceleration(
+  speedPxPerSec,
+  {
+    hostScreenWidth = DEFAULT_HOST_SCREEN.width,
+    padWidth = DEFAULT_PAD_SIZE.width,
+  } = {},
+) {
+  if (!Number.isFinite(speedPxPerSec) || speedPxPerSec <= 0) return 0.45;
+
+  if (speedPxPerSec < SLOW_SPEED_THRESHOLD_PX_S) {
+    const t = speedPxPerSec / SLOW_SPEED_THRESHOLD_PX_S;
+    return 0.45 + 0.30 * Math.pow(t, 1.2);
+  }
+
+  const safeHostW = Number.isFinite(hostScreenWidth) && hostScreenWidth >= 320
+    ? Math.min(15360, hostScreenWidth)
+    : DEFAULT_HOST_SCREEN.width;
+  const safePadW = Number.isFinite(padWidth) && padWidth >= 100
+    ? Math.min(2000, padWidth)
+    : DEFAULT_PAD_SIZE.width;
+
+  const screenRatio = Math.max(3.0, Math.min(28.0, safeHostW / safePadW));
+  const screenNorm = Math.max(0.75, Math.min(4.0, screenRatio / 6.0));
+  const midScreenFactor = Math.pow(screenNorm, 0.45);
+  const midTop = 2.65 * midScreenFactor;
+
+  if (speedPxPerSec <= FAST_SPEED_THRESHOLD_PX_S) {
+    const u = (speedPxPerSec - SLOW_SPEED_THRESHOLD_PX_S)
+      / (FAST_SPEED_THRESHOLD_PX_S - SLOW_SPEED_THRESHOLD_PX_S);
+    return 0.75 + (midTop - 0.75) * Math.pow(u, 1.38);
+  }
+
+  const fastMax = Math.max(7.5, Math.min(28.0, screenRatio * 1.95));
+  const excess = speedPxPerSec - FAST_SPEED_THRESHOLD_PX_S;
+  const ramp = Math.tanh(excess / 760);
+  return midTop + (fastMax - midTop) * ramp;
+}
+
+/**
+ * Applies small-displacement deadzone debounce, adaptive acceleration curve,
+ * optional legacy sensitivity multiplier, and single-event safety clamping.
  */
 export function computePointerDelta(
   rawDx,
@@ -76,6 +190,7 @@ export function computePointerDelta(
   dtMs = 16,
   sensitivity = DEFAULT_TRACKPAD_SENSITIVITY,
   deadzonePx = DEFAULT_MOVE_DEADZONE_PX,
+  options = {},
 ) {
   if (!Number.isFinite(rawDx) || !Number.isFinite(rawDy)) {
     return { dx: 0, dy: 0, suppressed: true };
@@ -86,10 +201,14 @@ export function computePointerDelta(
   }
   const safeDtMs = Number.isFinite(dtMs) && dtMs > 0 ? Math.max(4, Math.min(64, dtMs)) : 16;
   const speed = dist / (safeDtMs / 1000);
-  const gain = computePointerAcceleration(speed) * clampSensitivity(sensitivity);
+  const gain = computePointerAcceleration(speed, options) * clampSensitivity(sensitivity);
+  const maxDelta = Number.isFinite(options?.maxDeltaPx) && options.maxDeltaPx > 0
+    ? options.maxDeltaPx
+    : MAX_EVENT_DELTA_PX;
+  const clamped = clampVectorMagnitude(rawDx * gain, rawDy * gain, maxDelta);
   return {
-    dx: roundDelta(rawDx * gain),
-    dy: roundDelta(rawDy * gain),
+    dx: roundDelta(clamped.dx),
+    dy: roundDelta(clamped.dy),
     suppressed: false,
   };
 }
@@ -100,6 +219,7 @@ export function computePointerDelta(
 export function createInputFrameCoalescer({
   getChannel,
   maxBufferedBytes = DEFAULT_INPUT_MAX_BUFFERED_BYTES,
+  maxFrameDeltaPx = MAX_COALESCED_DELTA_PX,
   requestFrame = globalThis.requestAnimationFrame?.bind(globalThis),
   cancelFrame = globalThis.cancelAnimationFrame?.bind(globalThis),
   fallbackDelayMs = 16,
@@ -144,8 +264,9 @@ export function createInputFrameCoalescer({
   function flush() {
     frameHandle = null;
     frameUsesRaf = false;
-    const moveX = roundDelta(pendingMoveX);
-    const moveY = roundDelta(pendingMoveY);
+    const clampedMove = clampVectorMagnitude(pendingMoveX, pendingMoveY, maxFrameDeltaPx);
+    const moveX = roundDelta(clampedMove.dx);
+    const moveY = roundDelta(clampedMove.dy);
     const sendMove = hasMove && (moveX !== 0 || moveY !== 0);
     const scrollX = roundDelta(pendingScrollX);
     const scrollY = roundDelta(pendingScrollY);
@@ -207,9 +328,10 @@ export function createInputFrameCoalescer({
 }
 
 /**
- * Pure gesture state machine for Apple TV-style cardinal arrow taps,
- * single-finger move/tap/double-tap/tap-and-drag, long-press horizontal app switch,
- * two-finger tap/scroll (with natural scroll option), and right-edge single-finger vertical scroll.
+ * Pure gesture state machine with macOS-grade adaptive acceleration, sub-pixel
+ * residual accumulation, ballistic coasting (pointer & scroll) with Touch-to-Stop,
+ * Apple TV-style cardinal arrow taps, tap/double-tap/tap-and-drag, long-press
+ * horizontal app switch, two-finger tap/scroll, and right-edge single-finger scroll.
  */
 export function createTrackpadController({
   onMove = () => {},
@@ -225,6 +347,8 @@ export function createTrackpadController({
   onActivity = () => {},
   sensitivity = DEFAULT_TRACKPAD_SENSITIVITY,
   naturalScroll = true,
+  hostScreen = DEFAULT_HOST_SCREEN,
+  padSize = DEFAULT_PAD_SIZE,
   edgeWidthPx = DEFAULT_EDGE_WIDTH_PX,
   tapMoveThresholdPx = DEFAULT_TAP_MOVE_THRESHOLD_PX,
   tapMaxDurationMs = DEFAULT_TAP_MAX_DURATION_MS,
@@ -235,12 +359,39 @@ export function createTrackpadController({
   appSwitchHoldMs = DEFAULT_APP_SWITCH_HOLD_MS,
   appSwitchStepPx = DEFAULT_APP_SWITCH_STEP_PX,
   moveDeadzonePx = DEFAULT_MOVE_DEADZONE_PX,
-  scheduleTimer = (fn, ms) => setTimeout(fn, ms),
-  clearTimer = id => clearTimeout(id),
+  scheduleTimer,
+  clearTimer,
+  requestFrame,
+  cancelFrame,
+  now = () => (typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now()),
 } = {}) {
+  const hasCustomTimer = typeof scheduleTimer === 'function';
+  const scheduleFn = hasCustomTimer ? scheduleTimer : (fn, ms) => setTimeout(fn, ms);
+  const clearFn = typeof clearTimer === 'function' ? clearTimer : id => clearTimeout(id);
+  const rafFn = typeof requestFrame === 'function'
+    ? requestFrame
+    : (!hasCustomTimer && typeof globalThis.requestAnimationFrame === 'function'
+      ? globalThis.requestAnimationFrame.bind(globalThis)
+      : null);
+  const cancelRafFn = typeof cancelFrame === 'function'
+    ? cancelFrame
+    : (!hasCustomTimer && typeof globalThis.cancelAnimationFrame === 'function'
+      ? globalThis.cancelAnimationFrame.bind(globalThis)
+      : null);
+
   let currentSensitivity = clampSensitivity(sensitivity);
   let currentNaturalScroll = Boolean(naturalScroll);
+  let currentHostScreen = normalizeHostScreen(hostScreen);
+  let currentPadSize = {
+    width: Number.isFinite(padSize?.width) && padSize.width >= 100 ? padSize.width : DEFAULT_PAD_SIZE.width,
+    height: Number.isFinite(padSize?.height) && padSize.height >= 100 ? padSize.height : DEFAULT_PAD_SIZE.height,
+  };
+
   const pointers = new Map();
+  const moveSubPixel = createSubPixelAccumulator();
+  const scrollSubPixel = createSubPixelAccumulator();
 
   let mode = 'idle'; // 'idle' | 'tap-candidate' | 'second-tap-candidate' | 'move' | 'dragging' | 'edge-scroll' | 'app-switch' | 'two-finger' | 'cooldown'
   let activePointerId = null;
@@ -265,13 +416,239 @@ export function createTrackpadController({
   let twoFingerStartMidY = 0;
   let twoFingerLastMidX = 0;
   let twoFingerLastMidY = 0;
+  let twoFingerLastMoveTime = 0;
   let twoFingerMoved = false;
   let twoFingerTapEligible = false;
   let rightClickEmitted = false;
 
+  // EWMA velocity vectors (CSS px/s) for ballistic coasting
+  let moveVx = 0;
+  let moveVy = 0;
+  let moveVelTime = 0;
+  let scrollVx = 0;
+  let scrollVy = 0;
+  let scrollVelTime = 0;
+
+  // Active ballistic coasting state
+  let coastKind = null; // null | 'move' | 'scroll'
+  let coastHandle = null;
+  let coastUsesRaf = false;
+  let coastStepX = 0;
+  let coastStepY = 0;
+  let coastLastTickAt = 0;
+  let coastElapsedMs = 0;
+
+  function resetMoveVelocity() {
+    moveVx = 0;
+    moveVy = 0;
+    moveVelTime = 0;
+  }
+
+  function resetScrollVelocity() {
+    scrollVx = 0;
+    scrollVy = 0;
+    scrollVelTime = 0;
+  }
+
+  function updateMoveVelocity(dx, dy, dtMs, time) {
+    const safeDt = Number.isFinite(dtMs) && dtMs > 0 ? Math.max(4, Math.min(64, dtMs)) : 16;
+    const instVx = dx / (safeDt / 1000);
+    const instVy = dy / (safeDt / 1000);
+    if (moveVelTime === 0 || (time - moveVelTime) > VELOCITY_STALE_MS) {
+      moveVx = instVx;
+      moveVy = instVy;
+    } else {
+      const alpha = 1 - Math.exp(-safeDt / VELOCITY_EWMA_TAU_MS);
+      moveVx += (instVx - moveVx) * alpha;
+      moveVy += (instVy - moveVy) * alpha;
+    }
+    moveVelTime = time;
+  }
+
+  function updateScrollVelocity(dx, dy, dtMs, time) {
+    const safeDt = Number.isFinite(dtMs) && dtMs > 0 ? Math.max(4, Math.min(64, dtMs)) : 16;
+    const instVx = dx / (safeDt / 1000);
+    const instVy = dy / (safeDt / 1000);
+    if (scrollVelTime === 0 || (time - scrollVelTime) > VELOCITY_STALE_MS) {
+      scrollVx = instVx;
+      scrollVy = instVy;
+    } else {
+      const alpha = 1 - Math.exp(-safeDt / VELOCITY_EWMA_TAU_MS);
+      scrollVx += (instVx - scrollVx) * alpha;
+      scrollVy += (instVy - scrollVy) * alpha;
+    }
+    scrollVelTime = time;
+  }
+
+  function clearCoastScheduled() {
+    if (coastHandle === null) return;
+    if (coastUsesRaf && typeof cancelRafFn === 'function') {
+      cancelRafFn(coastHandle);
+    } else {
+      clearFn(coastHandle);
+    }
+    coastHandle = null;
+    coastUsesRaf = false;
+  }
+
+  function stopCoasting({ emit = false } = {}) {
+    const wasCoasting = coastKind !== null || coastHandle !== null;
+    clearCoastScheduled();
+    coastKind = null;
+    coastStepX = 0;
+    coastStepY = 0;
+    coastLastTickAt = 0;
+    coastElapsedMs = 0;
+    if (wasCoasting && emit) {
+      emitState();
+    }
+    return wasCoasting;
+  }
+
+  function scheduleCoastTick() {
+    if (coastKind === null || coastHandle !== null) return;
+    if (typeof rafFn === 'function') {
+      coastUsesRaf = true;
+      coastHandle = rafFn(() => runCoastTick());
+    } else {
+      coastUsesRaf = false;
+      coastHandle = scheduleFn(() => runCoastTick(), 16);
+    }
+  }
+
+  function runCoastTick() {
+    coastHandle = null;
+    coastUsesRaf = false;
+    if (coastKind === null) return;
+
+    const currentTime = now();
+    const rawDt = coastLastTickAt > 0 ? currentTime - coastLastTickAt : NOMINAL_FRAME_MS;
+    const dtMs = Number.isFinite(rawDt) && rawDt > 0
+      ? Math.max(4, Math.min(48, rawDt))
+      : NOMINAL_FRAME_MS;
+    coastLastTickAt = currentTime;
+    coastElapsedMs += dtMs;
+
+    const isMove = coastKind === 'move';
+    const tauMs = isMove ? MOVE_COAST_TAU_MS : SCROLL_COAST_TAU_MS;
+    const stopThreshold = isMove ? MOVE_COAST_STOP_DELTA_PX : SCROLL_COAST_STOP_DELTA_PX;
+    const maxDuration = isMove ? MOVE_COAST_MAX_DURATION_MS : SCROLL_COAST_MAX_DURATION_MS;
+
+    const dtScale = dtMs / NOMINAL_FRAME_MS;
+    const stepDx = coastStepX * dtScale;
+    const stepDy = coastStepY * dtScale;
+    const decay = Math.exp(-dtMs / tauMs);
+    coastStepX *= decay;
+    coastStepY *= decay;
+
+    if (isMove) {
+      const clamped = clampVectorMagnitude(stepDx, stepDy, MAX_EVENT_DELTA_PX);
+      const emitted = moveSubPixel.consume(clamped.dx, clamped.dy);
+      if (emitted.dx !== 0 || emitted.dy !== 0) {
+        onMove(emitted.dx, emitted.dy);
+      }
+    } else {
+      const emitted = scrollSubPixel.consume(stepDx, stepDy);
+      if (emitted.dx !== 0 || emitted.dy !== 0) {
+        onScroll(emitted.dx, emitted.dy);
+      }
+    }
+
+    if (Math.hypot(coastStepX, coastStepY) < stopThreshold || coastElapsedMs >= maxDuration) {
+      stopCoasting({ emit: true });
+      return;
+    }
+
+    scheduleCoastTick();
+  }
+
+  function maybeStartMoveCoasting(releaseTime) {
+    if (moveVelTime === 0 || (releaseTime - moveVelTime) > VELOCITY_STALE_MS) return false;
+    const speed = Math.hypot(moveVx, moveVy);
+    if (!Number.isFinite(speed) || speed < MOVE_COAST_MIN_SPEED_PX_S) return false;
+
+    const gain = computePointerAcceleration(speed, getAccelOptions()) * currentSensitivity;
+    const frameScale = (NOMINAL_FRAME_MS / 1000) * gain * MOVE_COAST_TRANSFER;
+    const screenBoost = Math.max(0.85, Math.min(2.2, (currentHostScreen.width / currentPadSize.width) / 6.0));
+    const maxInit = Math.min(MAX_EVENT_DELTA_PX * 0.5, MOVE_COAST_MAX_INITIAL_STEP_PX * screenBoost);
+    const initial = clampVectorMagnitude(moveVx * frameScale, moveVy * frameScale, maxInit);
+    if (Math.hypot(initial.dx, initial.dy) < MOVE_COAST_STOP_DELTA_PX) return false;
+
+    stopCoasting({ emit: false });
+    coastKind = 'move';
+    coastStepX = initial.dx;
+    coastStepY = initial.dy;
+    coastLastTickAt = now();
+    coastElapsedMs = 0;
+    scheduleCoastTick();
+    return true;
+  }
+
+  function maybeStartScrollCoasting(releaseTime) {
+    if (scrollVelTime === 0 || (releaseTime - scrollVelTime) > VELOCITY_STALE_MS) return false;
+    const speed = Math.hypot(scrollVx, scrollVy);
+    if (!Number.isFinite(speed) || speed < SCROLL_COAST_MIN_SPEED_PX_S) return false;
+
+    const sign = currentNaturalScroll ? 1 : -1;
+    const frameScale = (NOMINAL_FRAME_MS / 1000) * SCROLL_COAST_TRANSFER;
+    const initial = clampVectorMagnitude(
+      scrollVx * sign * frameScale,
+      scrollVy * sign * frameScale,
+      SCROLL_COAST_MAX_INITIAL_STEP_PX,
+    );
+    if (Math.hypot(initial.dx, initial.dy) < SCROLL_COAST_STOP_DELTA_PX) return false;
+
+    stopCoasting({ emit: false });
+    scrollSubPixel.reset();
+    coastKind = 'scroll';
+    coastStepX = initial.dx;
+    coastStepY = initial.dy;
+    coastLastTickAt = now();
+    coastElapsedMs = 0;
+    scheduleCoastTick();
+    return true;
+  }
+
+  function getAccelOptions() {
+    return {
+      hostScreenWidth: currentHostScreen.width,
+      hostScreenHeight: currentHostScreen.height,
+      padWidth: currentPadSize.width,
+      padHeight: currentPadSize.height,
+      maxDeltaPx: MAX_EVENT_DELTA_PX,
+    };
+  }
+
+  function updatePadSizeFromBounds(bounds) {
+    if (!bounds || !Number.isFinite(bounds.width) || !Number.isFinite(bounds.height)) return;
+    const hasEdge = bounds.width >= edgeWidthPx * 2.5;
+    const usableW = hasEdge ? bounds.width - edgeWidthPx : bounds.width;
+    if (usableW >= 100 && bounds.height >= 100) {
+      currentPadSize = { width: usableW, height: bounds.height };
+    }
+  }
+
+  function emitPointerDelta(rawDx, rawDy, dtMs) {
+    const delta = computePointerDelta(
+      rawDx,
+      rawDy,
+      dtMs,
+      currentSensitivity,
+      moveDeadzonePx,
+      getAccelOptions(),
+    );
+    if (delta.suppressed) return false;
+    const emitted = moveSubPixel.consume(delta.dx, delta.dy);
+    if (emitted.dx !== 0 || emitted.dy !== 0) {
+      onMove(emitted.dx, emitted.dy);
+      return true;
+    }
+    return false;
+  }
+
   function clearPendingTap() {
     if (pendingTapTimer !== null) {
-      clearTimer(pendingTapTimer);
+      clearFn(pendingTapTimer);
       pendingTapTimer = null;
     }
     pendingTap = null;
@@ -279,14 +656,14 @@ export function createTrackpadController({
 
   function clearDragHoldTimer() {
     if (dragHoldTimer !== null) {
-      clearTimer(dragHoldTimer);
+      clearFn(dragHoldTimer);
       dragHoldTimer = null;
     }
   }
 
   function clearAppSwitchTimer() {
     if (appSwitchTimer !== null) {
-      clearTimer(appSwitchTimer);
+      clearFn(appSwitchTimer);
       appSwitchTimer = null;
     }
   }
@@ -316,6 +693,8 @@ export function createTrackpadController({
       scrolling: (mode === 'two-finger' && twoFingerMoved) || mode === 'edge-scroll',
       edgeScroll: mode === 'edge-scroll',
       appSwitching: mode === 'app-switch',
+      coasting: coastKind !== null,
+      coastingKind: coastKind,
       activeDir: mode === 'tap-candidate' ? activeDir : null,
       pointerCount: pointers.size,
       mode,
@@ -343,6 +722,7 @@ export function createTrackpadController({
     clearDragHoldTimer();
     if (mode !== 'second-tap-candidate' || pointers.size !== 1) return;
     mode = 'dragging';
+    resetMoveVelocity();
     onMouseDown('left');
     emitState();
   }
@@ -354,6 +734,7 @@ export function createTrackpadController({
     activeDir = null;
     appSwitchAnchorX = lastX;
     appSwitchSteps = 0;
+    resetMoveVelocity();
     onAppSwitchStart();
     emitState();
   }
@@ -390,7 +771,10 @@ export function createTrackpadController({
       if (!cancelled && twoFingerTapEligible && !twoFingerMoved && !rightClickEmitted && withinTapTime) {
         rightClickEmitted = true;
         onClick('right', 1);
+      } else if (!cancelled && twoFingerMoved) {
+        maybeStartScrollCoasting(time);
       }
+      resetScrollVelocity();
       if (pointers.size === 0) {
         mode = 'idle';
       } else {
@@ -422,6 +806,7 @@ export function createTrackpadController({
 
     if (mode === 'dragging') {
       mode = 'idle';
+      resetMoveVelocity();
       onMouseUp('left');
       emitState();
       return;
@@ -431,6 +816,7 @@ export function createTrackpadController({
       const totalSteps = appSwitchSteps;
       appSwitchSteps = 0;
       mode = 'idle';
+      resetMoveVelocity();
       onAppSwitchEnd({ cancelled, steps: totalSteps });
       emitState();
       return;
@@ -440,12 +826,13 @@ export function createTrackpadController({
       const dist = Math.hypot(ptr.x - startX, ptr.y - startY);
       const elapsed = time - downTime;
       mode = 'idle';
+      resetMoveVelocity();
       if (!cancelled && dist < tapMoveThresholdPx && elapsed <= tapMaxDurationMs) {
         if (releasedDir) {
           onArrowKey(releasedDir);
         } else {
           pendingTap = { x: ptr.x, y: ptr.y, time };
-          pendingTapTimer = scheduleTimer(() => {
+          pendingTapTimer = scheduleFn(() => {
             pendingTapTimer = null;
             flushPendingTap();
           }, doubleTapWindowMs);
@@ -459,6 +846,7 @@ export function createTrackpadController({
       const dist = Math.hypot(ptr.x - startX, ptr.y - startY);
       const elapsed = time - downTime;
       mode = 'idle';
+      resetMoveVelocity();
       if (!cancelled && dist < tapMoveThresholdPx && elapsed <= tapMaxDurationMs) {
         onClick('left', 2);
       }
@@ -466,7 +854,29 @@ export function createTrackpadController({
       return;
     }
 
+    if (mode === 'edge-scroll') {
+      mode = 'idle';
+      if (!cancelled) {
+        maybeStartScrollCoasting(time);
+      }
+      resetScrollVelocity();
+      emitState();
+      return;
+    }
+
+    if (mode === 'move') {
+      mode = 'idle';
+      if (!cancelled) {
+        maybeStartMoveCoasting(time);
+      }
+      resetMoveVelocity();
+      emitState();
+      return;
+    }
+
     mode = 'idle';
+    resetMoveVelocity();
+    resetScrollVelocity();
     emitState();
   }
 
@@ -477,6 +887,15 @@ export function createTrackpadController({
 
     getSensitivity() {
       return currentSensitivity;
+    },
+
+    setHostScreen(next) {
+      currentHostScreen = normalizeHostScreen(next);
+      return { ...currentHostScreen };
+    },
+
+    getHostScreen() {
+      return { ...currentHostScreen };
     },
 
     setNaturalScroll(next) {
@@ -491,9 +910,21 @@ export function createTrackpadController({
       return mode === 'dragging';
     },
 
+    isCoasting() {
+      return coastKind !== null;
+    },
+
+    stopCoasting() {
+      return stopCoasting({ emit: true });
+    },
+
     pointerDown({ id, x, y, time = Date.now(), bounds = null }) {
       if (id === undefined || id === null || !Number.isFinite(x) || !Number.isFinite(y)) return;
       onActivity();
+      updatePadSizeFromBounds(bounds);
+
+      // Touch-to-Stop: any fresh contact immediately brakes active coasting.
+      stopCoasting({ emit: false });
 
       if (mode === 'dragging') {
         // Keep primary drag uninterrupted by stray touches.
@@ -514,9 +945,12 @@ export function createTrackpadController({
         activeDir = null;
         cancelAppSwitchIfActive();
         flushPendingTap();
+        resetMoveVelocity();
+        resetScrollVelocity();
         mode = 'two-finger';
         activePointerId = null;
         twoFingerStartTime = time;
+        twoFingerLastMoveTime = time;
         twoFingerMoved = false;
         twoFingerTapEligible = !preMoved;
         rightClickEmitted = false;
@@ -536,6 +970,8 @@ export function createTrackpadController({
         clearAppSwitchTimer();
         activeDir = null;
         cancelAppSwitchIfActive();
+        resetMoveVelocity();
+        resetScrollVelocity();
         mode = 'cooldown';
         emitState();
         return;
@@ -549,6 +985,10 @@ export function createTrackpadController({
       lastY = y;
       downTime = time;
       lastMoveTime = time;
+      moveSubPixel.reset();
+      scrollSubPixel.reset();
+      resetMoveVelocity();
+      resetScrollVelocity();
 
       if (pendingTap) {
         const dtSinceTap = time - pendingTap.time;
@@ -560,7 +1000,7 @@ export function createTrackpadController({
           mode = 'second-tap-candidate';
           clearDragHoldTimer();
           clearAppSwitchTimer();
-          dragHoldTimer = scheduleTimer(() => promoteToDrag(), dragHoldMs);
+          dragHoldTimer = scheduleFn(() => promoteToDrag(), dragHoldMs);
           emitState();
           return;
         }
@@ -572,7 +1012,7 @@ export function createTrackpadController({
       mode = 'tap-candidate';
       clearAppSwitchTimer();
       if (!startedInEdge && Number.isFinite(appSwitchHoldMs) && appSwitchHoldMs > 0) {
-        appSwitchTimer = scheduleTimer(() => promoteToAppSwitch(), appSwitchHoldMs);
+        appSwitchTimer = scheduleFn(() => promoteToAppSwitch(), appSwitchHoldMs);
       }
       emitState();
     },
@@ -590,8 +1030,10 @@ export function createTrackpadController({
         if (!mid) return;
         const rawDx = mid.x - twoFingerLastMidX;
         const rawDy = mid.y - twoFingerLastMidY;
+        const dtMs = time - twoFingerLastMoveTime;
         twoFingerLastMidX = mid.x;
         twoFingerLastMidY = mid.y;
+        twoFingerLastMoveTime = time;
 
         if (!twoFingerMoved) {
           const totalMidDist = Math.hypot(mid.x - twoFingerStartMidX, mid.y - twoFingerStartMidY);
@@ -600,6 +1042,7 @@ export function createTrackpadController({
           emitState();
         }
 
+        updateScrollVelocity(rawDx, rawDy, dtMs, time);
         const scrollDx = roundDelta(currentNaturalScroll ? rawDx : -rawDx);
         const scrollDy = roundDelta(currentNaturalScroll ? rawDy : -rawDy);
         if (scrollDx !== 0 || scrollDy !== 0) {
@@ -629,14 +1072,15 @@ export function createTrackpadController({
         if (startedInEdge && Math.abs(totalDy) >= Math.abs(totalDx)) {
           mode = 'edge-scroll';
           emitState();
+          updateScrollVelocity(0, totalDy, dtMs, time);
           emitEdgeScroll(totalDy);
           return;
         }
 
         mode = 'move';
         emitState();
-        const delta = computePointerDelta(totalDx, totalDy, dtMs, currentSensitivity, moveDeadzonePx);
-        if (!delta.suppressed) onMove(delta.dx, delta.dy);
+        updateMoveVelocity(totalDx, totalDy, dtMs, time);
+        emitPointerDelta(totalDx, totalDy, dtMs);
         return;
       }
 
@@ -656,19 +1100,24 @@ export function createTrackpadController({
         const totalDy = y - startY;
         if (Math.hypot(totalDx, totalDy) < tapMoveThresholdPx) return;
         promoteToDrag();
-        const delta = computePointerDelta(totalDx, totalDy, dtMs, currentSensitivity, moveDeadzonePx);
-        if (!delta.suppressed) onMove(delta.dx, delta.dy);
+        emitPointerDelta(totalDx, totalDy, dtMs);
         return;
       }
 
       if (mode === 'edge-scroll') {
+        updateScrollVelocity(0, rawDy, dtMs, time);
         emitEdgeScroll(rawDy);
         return;
       }
 
-      if (mode === 'move' || mode === 'dragging') {
-        const delta = computePointerDelta(rawDx, rawDy, dtMs, currentSensitivity, moveDeadzonePx);
-        if (!delta.suppressed) onMove(delta.dx, delta.dy);
+      if (mode === 'move') {
+        updateMoveVelocity(rawDx, rawDy, dtMs, time);
+        emitPointerDelta(rawDx, rawDy, dtMs);
+        return;
+      }
+
+      if (mode === 'dragging') {
+        emitPointerDelta(rawDx, rawDy, dtMs);
       }
     },
 
@@ -677,13 +1126,19 @@ export function createTrackpadController({
     },
 
     pointerCancel({ id, x, y, time = Date.now() }) {
+      stopCoasting({ emit: false });
       finishPointerUp(id, x, y, time, true);
     },
 
     forceReleaseDrag() {
+      stopCoasting({ emit: false });
       clearDragHoldTimer();
       clearAppSwitchTimer();
       clearPendingTap();
+      moveSubPixel.reset();
+      scrollSubPixel.reset();
+      resetMoveVelocity();
+      resetScrollVelocity();
       activeDir = null;
       pointers.clear();
       activePointerId = null;
@@ -696,9 +1151,14 @@ export function createTrackpadController({
     },
 
     reset() {
+      stopCoasting({ emit: false });
       clearDragHoldTimer();
       clearAppSwitchTimer();
       clearPendingTap();
+      moveSubPixel.reset();
+      scrollSubPixel.reset();
+      resetMoveVelocity();
+      resetScrollVelocity();
       activeDir = null;
       pointers.clear();
       activePointerId = null;

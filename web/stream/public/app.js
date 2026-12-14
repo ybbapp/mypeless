@@ -33,22 +33,30 @@ import {
   OLED_SHIFT_INTERVAL_MS,
   OLED_SHIFT_ROWS,
   activeBarCount,
+  buildSwitchHostMessage,
   computePixelShift,
   createBlackoutFullscreenController,
   createWakeLockController,
   deriveBlackoutState,
+  deriveHostCompatNotice,
   deriveThemeToggleMeta,
   deriveViewModel,
+  deriveWebUpdateBanner,
   extractDeviceName,
+  extractHostScreen,
   extractSelectedRemoteLanIP,
   formatHomeScreenTitle,
   formatHostInfo,
   formatPageTitle,
   frameLevel,
   fullscreenTipText,
+  getActiveClusterHost,
   hasWebUpdate,
   isNonAutoReconnectPhase,
   isStandaloneDisplayMode,
+  parseClusterStateMessage,
+  parseClusterSwitchMessage,
+  parseHealthPayload,
   parsePairingInput,
   readAutoBlackoutPref,
   readKeepAwakePref,
@@ -57,6 +65,7 @@ import {
   removeSavedHost,
   renderConnectedHost,
   resolveConnectedHostIP,
+  shouldShowClusterBar,
   smoothLevel,
   themeColorForState,
   toggleTheme,
@@ -66,10 +75,14 @@ import {
   writeThemePref,
 } from './ui-state.js';
 import {
-  clampSensitivity,
+  DEFAULT_HOST_SCREEN,
   createInputFrameCoalescer,
   createTrackpadController,
 } from './trackpad.js';
+import {
+  createHapticsController,
+  readHapticsPref,
+} from './haptics.js';
 import {
   buildActivateAppMessage,
   buildDictationMessage,
@@ -87,9 +100,7 @@ import {
   parseRemoteErrorMessage,
   parseRemoteStateMessage,
   readNaturalScrollPref,
-  readTrackpadSensitivityPref,
   writeNaturalScrollPref,
-  writeTrackpadSensitivityPref,
 } from './remote.js';
 import {
   SCREEN_STATS_INTERVAL_MS,
@@ -197,12 +208,56 @@ const preSettingsOpenBtn = el('pre-settings-open');
 const settingsCloseBtn = el('settings-close');
 const drawerReloadBtn = el('drawer-reload');
 const drawerDisconnectBtn = el('drawer-disconnect');
+const webUpdateBanner = el('web-update-banner');
+const webUpdateReloadBtn = el('web-update-reload');
+const webUpdateDismissBtn = el('web-update-dismiss');
+const hostCompatBanner = el('host-compat-banner');
+const hostCompatText = el('host-compat-text');
+const hostCompatDismissBtn = el('host-compat-dismiss');
+const clusterBarEl = el('cluster-bar');
+const clusterHostsListEl = el('cluster-hosts-list');
 const loadedWebVersion = document.querySelector('meta[name="mypeless-web-version"]')?.getAttribute('content')?.trim() ?? '';
+const WEB_UPDATE_POLL_MS = 5 * 60 * 1000;
 let lastUpdateCheckAt = 0;
-let webUpdateAvailable = false;
+let webUpdateDismissedVersion = '';
+let remoteHealth = { version: '', minAppVersion: '', minHostProtocol: 0 };
+let dismissedHostCompatKey = '';
+
+function renderWebUpdateBanner() {
+  const vm = deriveWebUpdateBanner({
+    currentVersion: loadedWebVersion,
+    remoteVersion: remoteHealth.version,
+    dismissedVersion: webUpdateDismissedVersion,
+  });
+  if (drawerReloadBtn) {
+    drawerReloadBtn.hidden = !vm.showDrawerReload;
+  }
+  if (webUpdateBanner) {
+    webUpdateBanner.hidden = !vm.showBanner;
+  }
+}
+
+function renderHostCompatBanner() {
+  if (!hostCompatBanner || !hostCompatText) return;
+  const notice = deriveHostCompatNotice({
+    connected: phase === 'connected',
+    hostInfo: session?.peer?.hostInfo ?? null,
+    health: remoteHealth,
+  });
+  if (!notice.visible || (dismissedHostCompatKey && notice.key === dismissedHostCompatKey)) {
+    hostCompatBanner.hidden = true;
+    hostCompatBanner.dataset.tone = 'none';
+    hostCompatText.textContent = '';
+    return;
+  }
+  hostCompatBanner.dataset.tone = notice.tone;
+  hostCompatBanner.dataset.key = notice.key;
+  hostCompatText.textContent = notice.text;
+  hostCompatBanner.hidden = false;
+}
 
 async function checkWebUpdate({ force = false } = {}) {
-  if (!loadedWebVersion || webUpdateAvailable || typeof fetch !== 'function') return;
+  if (!loadedWebVersion || typeof fetch !== 'function') return;
   const now = Date.now();
   if (!force && lastUpdateCheckAt && now - lastUpdateCheckAt < 30_000) return;
   lastUpdateCheckAt = now;
@@ -210,17 +265,18 @@ async function checkWebUpdate({ force = false } = {}) {
     const res = await fetch('/api/health', { cache: 'no-store' });
     if (!res.ok) return;
     const data = await res.json();
-    if (hasWebUpdate(loadedWebVersion, data?.version)) {
-      webUpdateAvailable = true;
-      if (drawerReloadBtn) drawerReloadBtn.hidden = false;
+    const health = parseHealthPayload(data);
+    remoteHealth = health;
+    if (hasWebUpdate(loadedWebVersion, health.version)) {
+      renderWebUpdateBanner();
     }
+    renderHostCompatBanner();
   } catch {
     // Offline or transient network error; stay quiet.
   }
 }
 const naturalScrollToggle = el('natural-scroll');
-const sensitivitySlider = el('trackpad-sensitivity');
-const sensitivityValEl = el('trackpad-sensitivity-val');
+const hapticsToggle = el('haptics-enabled');
 const reducedMotionQuery = typeof window.matchMedia === 'function'
   ? window.matchMedia('(prefers-reduced-motion: reduce)')
   : null;
@@ -253,7 +309,6 @@ let lastFrameAt = 0;
 let meterDecayTimer = null;
 let autoBlackoutEnabled = readAutoBlackoutPref(safeLocalStorage());
 let naturalScrollEnabled = readNaturalScrollPref(safeLocalStorage());
-let trackpadSensitivity = readTrackpadSensitivityPref(safeLocalStorage());
 let oledActive = false;
 let oledIdleTimer = null;
 let oledShiftTimer = null;
@@ -264,8 +319,11 @@ let prefersReducedMotion = Boolean(reducedMotionQuery?.matches);
 let remoteState = { enabled: true, accessibility: true };
 let remoteErrorCode = null;
 let remoteApps = [];
+let clusterState = { enabled: false, activeHostId: '', hosts: [] };
 let trackpadHudTimer = null;
 let trackpadDirFlashTimer = null;
+let trackpadVisualCueTimer = null;
+let trackpadHostEnterTimer = null;
 let appSwitchActive = false;
 let appSwitchSnapshot = [];
 let appSwitchIndex = 0;
@@ -299,8 +357,6 @@ const wakeLockController = createWakeLockController({
 oledAutoToggle.checked = autoBlackoutEnabled;
 wakeAutoToggle.checked = wakeLockController.enabled;
 naturalScrollToggle.checked = naturalScrollEnabled;
-sensitivitySlider.value = String(trackpadSensitivity);
-sensitivityValEl.textContent = `${trackpadSensitivity.toFixed(1)}×`;
 
 function applyThemeColor(blackout = oledActive) {
   const color = themeColorForState({ theme: currentTheme, blackout });
@@ -373,11 +429,87 @@ function flashTrackpadDirection(dir) {
   }, 180);
 }
 
-function pulseHaptic(ms = 12) {
-  try {
-    navigator.vibrate?.(ms);
-  } catch {
-    // Ignore unsupported vibration APIs.
+function triggerTrackpadVisualCue(info) {
+  if (!info?.cue || oledActive) return;
+  trackpadEl.dataset.hapticCue = info.cue;
+  trackpadEl.dataset.hapticPulse = trackpadEl.dataset.hapticPulse === 'a' ? 'b' : 'a';
+  clearTimeout(trackpadVisualCueTimer);
+  trackpadVisualCueTimer = setTimeout(() => {
+    trackpadVisualCueTimer = null;
+    trackpadEl.dataset.hapticCue = '';
+  }, info.durationMs || 200);
+}
+
+const HOST_ENTER_ARROWS = {
+  left: '← ',
+  right: '→ ',
+  top: '↑ ',
+  bottom: '↓ ',
+  '': '',
+};
+
+function flashTrackpadHostEnter(edge = '') {
+  const dir = edge === 'left' || edge === 'right' || edge === 'top' || edge === 'bottom'
+    ? edge
+    : 'center';
+  trackpadEl.dataset.hostEnter = '';
+  void trackpadEl.offsetWidth;
+  trackpadEl.dataset.hostEnter = dir;
+  clearTimeout(trackpadHostEnterTimer);
+  trackpadHostEnterTimer = setTimeout(() => {
+    trackpadHostEnterTimer = null;
+    trackpadEl.dataset.hostEnter = '';
+  }, 520);
+}
+
+const haptics = createHapticsController({
+  enabled: readHapticsPref(safeLocalStorage()),
+  storage: safeLocalStorage(),
+  onVisualCue: triggerTrackpadVisualCue,
+});
+if (hapticsToggle) {
+  hapticsToggle.checked = haptics.isEnabled();
+}
+
+function renderClusterBar() {
+  if (!clusterBarEl || !clusterHostsListEl) return;
+  const visible = shouldShowClusterBar(clusterState);
+  clusterBarEl.hidden = !visible;
+  clusterBarEl.dataset.visible = String(visible);
+  clusterHostsListEl.replaceChildren();
+  if (!visible) return;
+  for (const host of clusterState.hosts) {
+    const active = host.id === clusterState.activeHostId;
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'cluster-host-pill';
+    btn.dataset.hostId = host.id;
+    btn.dataset.os = host.os;
+    btn.dataset.active = String(active);
+    btn.dataset.online = String(host.online);
+    btn.setAttribute('role', 'tab');
+    btn.setAttribute('aria-selected', String(active));
+    btn.setAttribute('aria-disabled', String(!host.online));
+
+    const dot = document.createElement('span');
+    dot.className = 'cluster-host-dot';
+    dot.setAttribute('aria-hidden', 'true');
+
+    const name = document.createElement('span');
+    name.className = 'cluster-host-name';
+    name.textContent = host.name;
+
+    btn.append(dot, name);
+    clusterHostsListEl.appendChild(btn);
+    if (active) {
+      btn.scrollIntoView?.({ block: 'nearest', inline: 'center', behavior: 'smooth' });
+    }
+  }
+}
+
+function applyClusterHostScreen(host) {
+  if (host && host.width > 0 && host.height > 0) {
+    trackpad.setHostScreen({ width: host.width, height: host.height });
   }
 }
 
@@ -424,7 +556,6 @@ const inputCoalescer = createInputFrameCoalescer({
 });
 
 const trackpad = createTrackpadController({
-  sensitivity: trackpadSensitivity,
   naturalScroll: naturalScrollEnabled,
   onMove: (dx, dy) => {
     if (!remoteState.enabled) return;
@@ -436,14 +567,19 @@ const trackpad = createTrackpadController({
   },
   onClick: (button, count) => {
     if (!remoteState.enabled) return;
-    sendControl(buildMouseClickMessage(button, count));
+    if (!sendControl(buildMouseClickMessage(button, count))) return;
+    if (button === 'left' && count === 1) {
+      haptics.tapLight();
+    } else {
+      haptics.impactMedium();
+    }
   },
   onArrowKey: dir => {
     if (!remoteState.enabled) return;
     if (!sendControl(buildKeyMessage(dir, []))) return;
     flashTrackpadDirection(dir);
     showTrackpadHud(ARROW_HUD_LABELS[dir] ?? dir);
-    pulseHaptic(10);
+    haptics.selectionTick();
   },
   onAppSwitchStart: () => {
     if (!remoteState.enabled) return;
@@ -451,7 +587,7 @@ const trackpad = createTrackpadController({
     appSwitchSnapshot = remoteApps.slice();
     appSwitchIndex = 0;
     renderAppSwitchOverlay();
-    pulseHaptic(16);
+    haptics.appSwitchStart();
   },
   onAppSwitchStep: delta => {
     if (!appSwitchActive || appSwitchSnapshot.length === 0) return;
@@ -459,7 +595,9 @@ const trackpad = createTrackpadController({
     if (nextIdx !== appSwitchIndex) {
       appSwitchIndex = nextIdx;
       renderAppSwitchOverlay();
-      pulseHaptic(10);
+      haptics.appSwitchStep();
+    } else if (delta !== 0) {
+      haptics.edgeBump();
     }
   },
   onAppSwitchEnd: ({ cancelled }) => {
@@ -474,13 +612,18 @@ const trackpad = createTrackpadController({
     if (pickedIndex === 0 && target.active) return;
     sendControl(buildActivateAppMessage(target.pid, target.bundleId));
     showTrackpadHud(`切换至 ${target.name}`);
+    haptics.impactMedium();
   },
   onMouseDown: button => {
     if (!remoteState.enabled) return;
-    sendControl(buildMouseButtonMessage('mouse-down', button));
+    if (sendControl(buildMouseButtonMessage('mouse-down', button))) {
+      haptics.dragStart();
+    }
   },
   onMouseUp: button => {
-    sendControl(buildMouseButtonMessage('mouse-up', button));
+    if (sendControl(buildMouseButtonMessage('mouse-up', button))) {
+      haptics.tapLight();
+    }
   },
   onStateChange: state => {
     trackpadEl.dataset.touching = String(Boolean(state.touching));
@@ -488,6 +631,8 @@ const trackpad = createTrackpadController({
     trackpadEl.dataset.scrolling = String(Boolean(state.scrolling));
     trackpadEl.dataset.edgeScroll = String(Boolean(state.edgeScroll));
     trackpadEl.dataset.appSwitching = String(Boolean(state.appSwitching));
+    trackpadEl.dataset.coasting = String(Boolean(state.coasting));
+    trackpadEl.dataset.coastingKind = state.coastingKind ?? '';
     trackpadEl.dataset.activeDir = state.activeDir ?? '';
     trackpadDragBadge.hidden = !state.dragging;
     trackpadScrollBadge.textContent = state.edgeScroll ? '右缘滚动' : '双指滚动';
@@ -714,19 +859,32 @@ function syncDictationAndCaptionSkip(vm = lastCaptionVm) {
 function resetRemoteUiState() {
   inputCoalescer.clear();
   trackpad.forceReleaseDrag();
+  trackpad.setHostScreen(DEFAULT_HOST_SCREEN);
   remoteState = { enabled: true, accessibility: true };
   remoteErrorCode = null;
   remoteApps = [];
+  clusterState = { enabled: false, activeHostId: '', hosts: [] };
+  dismissedHostCompatKey = '';
   clearTimeout(trackpadHudTimer);
   trackpadHudTimer = null;
   trackpadHud.dataset.visible = 'false';
   clearTimeout(trackpadDirFlashTimer);
   trackpadDirFlashTimer = null;
   trackpadEl.dataset.flashDir = '';
+  clearTimeout(trackpadVisualCueTimer);
+  trackpadVisualCueTimer = null;
+  trackpadEl.dataset.hapticCue = '';
+  clearTimeout(trackpadHostEnterTimer);
+  trackpadHostEnterTimer = null;
+  trackpadEl.dataset.hostEnter = '';
+  trackpadEl.dataset.coasting = 'false';
+  trackpadEl.dataset.coastingKind = '';
   appSwitchActive = false;
   appSwitchSnapshot = [];
   appSwitchIndex = 0;
   renderAppSwitchOverlay();
+  renderClusterBar();
+  renderHostCompatBanner();
   setMicroPanel('none');
   resetScreenState();
   renderRemoteBanner();
@@ -1334,9 +1492,17 @@ function renderSavedHosts() {
 function renderHostInfo() {
   const hostText = session?.peer?.hostText;
   renderConnectedHost(phase, hostText, el('mac-host'), el('oled-host'));
-  topbarHostEl.textContent = (phase === 'connected' && hostText)
-    ? hostText.replace(/^已连接 Mac：/, '')
-    : '已连接 Mac';
+  const activeClusterHost = phase === 'connected' && shouldShowClusterBar(clusterState)
+    ? getActiveClusterHost(clusterState)
+    : null;
+  if (activeClusterHost?.name) {
+    topbarHostEl.textContent = activeClusterHost.name;
+  } else {
+    topbarHostEl.textContent = (phase === 'connected' && hostText)
+      ? hostText.replace(/^已连接 Mac：/, '')
+      : '已连接 Mac';
+  }
+  renderHostCompatBanner();
 }
 
 function render() {
@@ -1741,6 +1907,7 @@ async function startPeer(current, { includeVideo = true } = {}) {
     phase = 'connected';
     statusDetail = liveDetailFor(current);
     render();
+    void checkWebUpdate();
     if (wakeLockController.enabled) void keepAwake({ resetRetries: true });
     void probeSelectedRemoteIP(current, peer);
   };
@@ -1776,8 +1943,35 @@ async function startPeer(current, { includeVideo = true } = {}) {
       if (message.type === 'mute' && typeof message.muted === 'boolean') setMuted(current, message.muted);
       if (message.type === 'host-info' && (pcm.readyState === 'connecting' || pcm.readyState === 'open')) {
         peer.hostInfo = message;
+        const hostScreen = extractHostScreen(message);
+        if (hostScreen) {
+          trackpad.setHostScreen(hostScreen);
+        }
         refreshPeerHostInfo(current, peer);
+        renderHostCompatBanner();
         void probeSelectedRemoteIP(current, peer);
+      }
+      const nextClusterState = parseClusterStateMessage(message);
+      if (nextClusterState) {
+        clusterState = nextClusterState;
+        renderClusterBar();
+        applyClusterHostScreen(getActiveClusterHost(clusterState));
+        renderHostInfo();
+      }
+      const clusterSwitch = parseClusterSwitchMessage(message);
+      if (clusterSwitch) {
+        clusterState = {
+          ...clusterState,
+          activeHostId: clusterSwitch.toHostId,
+        };
+        renderClusterBar();
+        const targetHost = getActiveClusterHost(clusterState);
+        applyClusterHostScreen(targetHost);
+        haptics.hostSwitch();
+        flashTrackpadHostEnter(clusterSwitch.edge);
+        const arrow = HOST_ENTER_ARROWS[clusterSwitch.edge] ?? '';
+        showTrackpadHud(`${arrow}已切至 ${targetHost?.name || clusterSwitch.toHostId}`);
+        renderHostInfo();
       }
       if (message.type === 'caption' && (pcm.readyState === 'connecting' || pcm.readyState === 'open')) {
         handleCaptionMessage(message);
@@ -2033,6 +2227,7 @@ function errorMessageFor(error) {
 async function start({ auto = false } = {}) {
   if (!id) return;
   stop({ reset: true });
+  void checkWebUpdate();
   manualDisconnect = false;
   const current = session = {
     id,
@@ -2230,6 +2425,24 @@ if (drawerReloadBtn) {
     window.location.reload();
   });
 }
+if (webUpdateReloadBtn) {
+  webUpdateReloadBtn.addEventListener('click', () => {
+    haptics.selectionTick();
+    window.location.reload();
+  });
+}
+if (webUpdateDismissBtn) {
+  webUpdateDismissBtn.addEventListener('click', () => {
+    webUpdateDismissedVersion = remoteHealth.version;
+    renderWebUpdateBanner();
+  });
+}
+if (hostCompatDismissBtn) {
+  hostCompatDismissBtn.addEventListener('click', () => {
+    dismissedHostCompatKey = hostCompatBanner?.dataset.key ?? '';
+    renderHostCompatBanner();
+  });
+}
 drawerDisconnectBtn.addEventListener('click', () => {
   setSettingsOpen(false);
   handleDisconnect();
@@ -2333,12 +2546,34 @@ naturalScrollToggle.addEventListener('change', () => {
   trackpad.setNaturalScroll(naturalScrollEnabled);
 });
 
-sensitivitySlider.addEventListener('input', () => {
-  trackpadSensitivity = clampSensitivity(sensitivitySlider.value);
-  sensitivityValEl.textContent = `${trackpadSensitivity.toFixed(1)}×`;
-  trackpad.setSensitivity(trackpadSensitivity);
-  writeTrackpadSensitivityPref(safeLocalStorage(), trackpadSensitivity);
-});
+if (hapticsToggle) {
+  hapticsToggle.addEventListener('change', () => {
+    const enabled = haptics.setEnabled(hapticsToggle.checked);
+    if (enabled) haptics.selectionTick();
+  });
+}
+
+if (clusterHostsListEl) {
+  clusterHostsListEl.addEventListener('click', event => {
+    const pill = event.target.closest('.cluster-host-pill');
+    if (!pill) return;
+    const targetId = pill.dataset.hostId ?? '';
+    if (!targetId) return;
+    const host = clusterState.hosts.find(item => item.id === targetId);
+    if (!host || !host.online) {
+      haptics.edgeBump();
+      showTrackpadHud('目标主机当前离线');
+      return;
+    }
+    if (host.id === clusterState.activeHostId) {
+      haptics.selectionTick();
+      return;
+    }
+    if (sendControl(buildSwitchHostMessage(host.id, 'manual'))) {
+      haptics.selectionTick();
+    }
+  });
+}
 
 trackpadEl.addEventListener('pointerdown', event => {
   if (event.button !== undefined && event.button !== 0 && event.pointerType === 'mouse') return;
@@ -2392,7 +2627,9 @@ appsListEl.addEventListener('click', event => {
   if (!chip) return;
   const pid = Number(chip.dataset.pid);
   const bundleId = chip.dataset.bundleId ?? '';
-  sendControl(buildActivateAppMessage(pid, bundleId));
+  if (sendControl(buildActivateAppMessage(pid, bundleId))) {
+    haptics.selectionTick();
+  }
 });
 
 remoteWorkspaceEl.addEventListener('click', event => {
@@ -2400,12 +2637,14 @@ remoteWorkspaceEl.addEventListener('click', event => {
   if (toggleBtn) {
     const target = toggleBtn.dataset.microToggle;
     setMicroPanel(microStripEl.dataset.expanded === target ? 'none' : target);
+    haptics.selectionTick();
     noteRemoteActivity();
     return;
   }
 
   if (event.target.closest('[data-micro-close]')) {
     setMicroPanel('none');
+    haptics.selectionTick();
     noteRemoteActivity();
     return;
   }
@@ -2419,7 +2658,13 @@ remoteWorkspaceEl.addEventListener('click', event => {
     const mods = inKbdDock
       ? [...presetMods, ...modifierController.getActiveModifiers()]
       : presetMods;
-    sendControl(buildKeyMessage(key, mods));
+    if (sendControl(buildKeyMessage(key, mods))) {
+      if (key === 'enter') {
+        haptics.impactMedium();
+      } else {
+        haptics.selectionTick();
+      }
+    }
     if (inKbdDock) {
       modifierController.consumeOnce();
       renderModifiers();
@@ -2429,13 +2674,16 @@ remoteWorkspaceEl.addEventListener('click', event => {
 
   const mediaBtn = event.target.closest('[data-remote-media]');
   if (mediaBtn) {
-    sendControl(buildMediaMessage(mediaBtn.dataset.remoteMedia));
+    if (sendControl(buildMediaMessage(mediaBtn.dataset.remoteMedia))) {
+      haptics.selectionTick();
+    }
   }
 });
 
 dictationBtn.addEventListener('click', () => {
+  const action = dictationBtn.dataset.action ?? '';
   const decision = evaluateDictationClick({
-    action: dictationBtn.dataset.action ?? '',
+    action,
     remoteEnabled: remoteState.enabled,
     remoteErrorCode,
     controlReady: session?.peer?.control?.readyState === 'open',
@@ -2446,34 +2694,49 @@ dictationBtn.addEventListener('click', () => {
       renderRemoteBanner();
       showTrackpadHud(decision.notice);
     }
+    haptics.edgeBump();
     return;
   }
   if (decision.shouldUnmute && session) {
     setMuted(session, false);
   }
-  sendControl(decision.message);
+  if (sendControl(decision.message)) {
+    if (action === 'start') {
+      haptics.voiceStart();
+    } else if (action === 'stop' || action === 'skip-polish') {
+      haptics.voiceCommit();
+    }
+  }
 });
 
 dictationCancelBtn.addEventListener('click', () => {
-  sendControl(buildDictationMessage('cancel'));
+  if (sendControl(buildDictationMessage('cancel'))) {
+    haptics.tapLight();
+  }
 });
 
 function triggerQuickCommit() {
-  sendControl(buildDictationMessage('quick-commit'));
+  if (sendControl(buildDictationMessage('quick-commit'))) {
+    haptics.voiceCommit();
+  }
 }
 
 dictationQuickCommitBtn.addEventListener('click', triggerQuickCommit);
 captionQuickCommitBtn.addEventListener('click', triggerQuickCommit);
 
 captionSkipPolishBtn.addEventListener('click', () => {
-  sendControl(buildDictationMessage('skip-polish'));
+  if (sendControl(buildDictationMessage('skip-polish'))) {
+    haptics.voiceCommit();
+  }
 });
 
 kbdToggleBtn.addEventListener('click', () => {
+  haptics.selectionTick();
   setKeyboardOpen(kbdDock.hidden);
 });
 
 kbdCloseBtn.addEventListener('click', () => {
+  haptics.selectionTick();
   setKeyboardOpen(false);
 });
 
@@ -2481,6 +2744,7 @@ for (const modBtn of kbdModButtons) {
   modBtn.addEventListener('click', () => {
     const mod = modBtn.dataset.mod;
     modifierController.tap(mod, Date.now());
+    haptics.selectionTick();
     renderModifiers();
     noteRemoteActivity();
     if (!kbdDock.hidden) {
@@ -2694,6 +2958,11 @@ window.addEventListener('focus', () => {
   }
 });
 void checkWebUpdate({ force: true });
+setInterval(() => {
+  if (document.visibilityState === 'visible') {
+    void checkWebUpdate();
+  }
+}, WEB_UPDATE_POLL_MS);
 
 window.addEventListener('pageshow', event => {
   if (event.persisted && id && !session && !manualDisconnect && !isNonAutoReconnectPhase(phase)) {
