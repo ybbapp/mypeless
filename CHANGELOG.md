@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.9
+
+Redesigned Mypeless brand identity across the macOS app icon, menu bar status icon, in-app sidebar/onboarding badges, and LAN companion web page. 全新重绘 Mypeless 品牌视觉图标，覆盖 macOS 应用主图标、顶部菜单栏图标、应用内徽标与局域网手机麦页面。
+
+- **1024×1024 macOS App Icon (`icon/app.png`)**: Replaced the generic 512×512 equalizer icon with a crisp 1024×1024 obsidian anodized macOS squircle featuring a folded platinum/titanium "M" emblem, an interlaced glacier-mint harmonic sine wave, and a sculpted `!` capsule/dot mark aligned to the wave's natural upward release. 全新绘制 1024×1024 深曜石质感 macOS 规范圆角图标，融合折面双色几何「M」、交织冰青绿正弦声波与顺势衔接波形的极简「!」麦囊光标标志。
+- **Anti-Aliased Retina Menu Bar Icon (`internal/ui/tray.go`)**: Replaced the blocky pixel-drawn tray microphone with a 4×4 supersampled SDF anti-aliased 32×32 monochrome template `M!` emblem for macOS Light and Dark menu bars. 菜单栏模板图标升级为 4×4 超采样抗锯齿 32×32 单色 `M!` 标志，深浅色菜单栏下皆清晰利落。
+- **Unified In-App & Web Brand Marks (`internal/ui/`, `web/stream/public/mic.html`)**: Updated the sidebar header, onboarding badges (with a shared obsidian `brandBadge` rendered in full multi-tone vector colors via `ui.Image`), and mobile web `.brand-mark` SVG to match the new `M!` wave mark. 统一更新主界面侧边栏、引导页品牌徽标（采用原色矢量渲染适配浅深双色主题）与局域网手机麦页面品牌图标。
+
 ## v0.1.8
 
 Reliability fixes for Apple Speech continuous dictation across pauses, iPhone bookmark/Home Screen pairing URLs with dynamic Mac device titles, and automatic signaling proxy fallback. 修复 Apple Speech 长听写停顿后前文被清空、iPhone 收藏/主屏幕书签丢失房间 ID 与设备标题，以及代理失效导致局域网信令连不上的问题。
