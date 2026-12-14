@@ -355,6 +355,8 @@ func formatRouteBadge(tr *i18n.Translator, uiLang domain.Language, snap domain.A
 const (
 	capsuleTranscriptMaxLines = 3
 	capsuleTranscriptMaxCols  = 60
+	capsuleTranscriptLineH    = 20
+	capsuleTranscriptLineGap  = 2
 )
 
 // transcriptWindow holds the deterministic visible lines for the rolling
@@ -377,12 +379,10 @@ func visualRuneWidth(r rune) int {
 	}
 }
 
-// wrapTranscriptWindow wraps raw transcript or streaming AI text from the
+// wrapTranscriptLines wraps raw transcript or streaming AI text from the
 // beginning using visual column widths (wide/CJK = 2, ASCII/Latin = 1),
-// preserves explicit newlines, avoids breaking ASCII words mid-word, and
-// returns at most the latest maxLines lines so older lines scroll out cleanly
-// one whole line at a time.
-func wrapTranscriptWindow(raw string, maxCols, maxLines int) transcriptWindow {
+// preserves explicit newlines, and avoids breaking ASCII words mid-word.
+func wrapTranscriptLines(raw string, maxCols int) []string {
 	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
 	normalized = strings.ReplaceAll(normalized, "\r", "\n")
 
@@ -394,7 +394,13 @@ func wrapTranscriptWindow(raw string, maxCols, maxLines int) transcriptWindow {
 		}
 		allLines = append(allLines, wrapTranscriptParagraph(trimmed, maxCols)...)
 	}
+	return allLines
+}
 
+// wrapTranscriptWindow wraps raw transcript or streaming AI text and returns
+// at most the latest maxLines lines along with whether earlier lines scrolled.
+func wrapTranscriptWindow(raw string, maxCols, maxLines int) transcriptWindow {
+	allLines := wrapTranscriptLines(raw, maxCols)
 	if len(allLines) == 0 {
 		return transcriptWindow{}
 	}

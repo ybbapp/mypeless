@@ -41,6 +41,7 @@ func TestSpeechStitcherBoundaries(t *testing.T) {
 		{"growth", segment("今天", 1, 4), segment("今天下雨", 2, 4), 0, "今天下雨"},
 		{"short segment", segment("我", 1, 1.1), segment("我们", 1, 2), 0, "我们"},
 		{"stable timestamps", segment("测试结果", 1, 3), segment("更正", 1, 3), 2 * time.Second, "更正"},
+		{"backward clock", segment("前三行内容很长", 1.5, 4), segment("第四行新内容", 0.2, 1.0), 0, "前三行内容很长第四行新内容"},
 		{"reset clock", segment("测试结果", 1, 3), segment("然后", 0, 1), 0, "测试结果然后"},
 		{"invalid clock", segment("测试结果", 1, 3), segment("然后", 1, 0), 0, "测试结果然后"},
 		{"shrink", speechObservation{Text: "四个汉字"}, speechObservation{Text: "四季"}, 0, "四个汉字四季"},

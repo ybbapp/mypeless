@@ -48,6 +48,9 @@ func (stitch *speechStitcher) startsSegment(obs speechObservation, now time.Time
 		return false
 	}
 	if obs.HasSegments && stitch.currentHasSegs && obs.FirstTimestamp > 0 {
+		if obs.FirstTimestamp+0.15 < stitch.currentFirstTS {
+			return true
+		}
 		return obs.FirstTimestamp > stitch.currentFirstTS+0.8
 	}
 	previous := utf8.RuneCountInString(stitch.current)

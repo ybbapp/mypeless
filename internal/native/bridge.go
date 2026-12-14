@@ -289,9 +289,13 @@ func (b *bridge) pasteText(ctx context.Context, d desktop, req domain.InjectionR
 }
 
 func (b *bridge) scheduleClipboardRestore(d desktop, snapshot clipboardSnapshot, change int) {
+	b.scheduleClipboardRestoreAfter(d, snapshot, change, b.pasteDelay)
+}
+
+func (b *bridge) scheduleClipboardRestoreAfter(d desktop, snapshot clipboardSnapshot, change int, delay time.Duration) {
 	pending := &pendingClipboardRestore{snapshot: snapshot, change: change}
 	b.restore = pending
-	pending.timer = time.AfterFunc(b.pasteDelay, func() {
+	pending.timer = time.AfterFunc(delay, func() {
 		b.inject.Lock()
 		defer b.inject.Unlock()
 		if b.restore != pending {

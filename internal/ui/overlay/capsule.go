@@ -620,11 +620,26 @@ type transcriptPaneSpec struct {
 }
 
 func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
-	winMemo := ui.NewMemoFunc(func() transcriptWindow {
-		return wrapTranscriptWindow(spec.textFn(), capsuleTranscriptMaxCols, capsuleTranscriptMaxLines)
-	}, func(a, b transcriptWindow) bool {
-		return a.Scrolled == b.Scrolled && slices.Equal(a.Lines, b.Lines)
-	})
+	linesMemo := ui.NewMemoFunc(func() []string {
+		return wrapTranscriptLines(spec.textFn(), capsuleTranscriptMaxCols)
+	}, slices.Equal[[]string])
+
+	lineIndices := ui.NewMemoFunc(func() []int {
+		n := len(linesMemo.Get())
+		out := make([]int, n)
+		for i := range n {
+			out[i] = i
+		}
+		return out
+	}, slices.Equal[[]int])
+
+	scrollY := ui.AnimateTo(func() float32 {
+		n := len(linesMemo.Get())
+		if n <= capsuleTranscriptMaxLines {
+			return 0
+		}
+		return float32(n-capsuleTranscriptMaxLines) * (capsuleTranscriptLineH + capsuleTranscriptLineGap)
+	}, ui.Smooth)
 
 	// Subtle internal hairline divider.
 	ui.Box().Style(
@@ -691,27 +706,39 @@ func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
 			}
 		})
 
-		// Rolling 3-line subtitle viewport: each line is an independent MaxLines(1)
-		// row so text never reflows unexpectedly across lines; when scrolled, line 0
-		// gently softens so eyes naturally track the active bottom line.
-		ui.Column().Style(
+		// Smoothly scrolling 3-line subtitle viewport: all wrapped lines stay
+		// mounted in monotonic order inside an Overflow(Hidden) container and
+		// glide upward one line at a time via TranslateY as new lines arrive.
+		ui.Box().Style(
+			style.Overflow(style.Clip),
 			style.Align(style.Stretch),
-			style.Gap(2),
+			style.Dynamic(func() style.Attr {
+				n := min(len(linesMemo.Get()), capsuleTranscriptMaxLines)
+				if n <= 0 {
+					return style.Height(0)
+				}
+				return style.Height(float32(n)*capsuleTranscriptLineH + float32(n-1)*capsuleTranscriptLineGap)
+			}),
 		).Children(func() {
-			for idx := range capsuleTranscriptMaxLines {
-				lineIdx := idx
-				ui.Show(func() bool {
-					return lineIdx < len(winMemo.Get().Lines)
-				}, func() {
+			ui.Column().Style(
+				style.Align(style.Stretch),
+				style.Gap(capsuleTranscriptLineGap),
+				style.Dynamic(func() style.Attr {
+					return style.Translate(0, -scrollY.Get())
+				}),
+			).Children(func() {
+				ui.For(lineIndices, func(idx int) int { return idx }, func(idx int) {
 					ui.Row().Style(
 						style.Direction(style.Horizontal),
 						style.Align(style.Center),
+						style.Height(capsuleTranscriptLineH),
+						style.NoShrink(true),
 						style.Gap(2),
 					).Children(func() {
 						ui.Text(func() string {
-							lines := winMemo.Get().Lines
-							if lineIdx < len(lines) {
-								return lines[lineIdx]
+							lines := linesMemo.Get()
+							if idx < len(lines) {
+								return lines[idx]
 							}
 							return ""
 						}).Style(
@@ -722,7 +749,8 @@ func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
 							style.Ellipsis("…"),
 							style.Shrink(1),
 							style.Dynamic(func() style.Attr {
-								if lineIdx == 0 && winMemo.Get().Scrolled {
+								lines := linesMemo.Get()
+								if len(lines) > capsuleTranscriptMaxLines && idx <= len(lines)-capsuleTranscriptMaxLines {
 									return style.TextColor(spec.oldCol())
 								}
 								return style.TextColor(spec.textCol())
@@ -734,15 +762,15 @@ func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
 								if !spec.showCursor() {
 									return false
 								}
-								lines := winMemo.Get().Lines
-								return len(lines) > 0 && lineIdx == len(lines)-1
+								lines := linesMemo.Get()
+								return len(lines) > 0 && idx == len(lines)-1
 							}, func() {
 								StreamingCursor(spec.cursorCol)
 							})
 						}
 					})
 				})
-			}
+			})
 		})
 	})
 }

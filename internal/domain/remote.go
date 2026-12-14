@@ -48,6 +48,7 @@ type RemoteDesktop interface {
 	ReleaseMouseButtons(context.Context) error
 	PressKey(context.Context, string, []RemoteModifier) error
 	TypeRemoteText(context.Context, string) error
+	PasteFile(context.Context, string, string) error
 	SendMediaKey(context.Context, RemoteMediaAction) error
 	ListRunningApps(context.Context) ([]RemoteAppInfo, error)
 	ActivateApp(context.Context, int, string) error

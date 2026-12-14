@@ -657,10 +657,25 @@ func TestCapsulePolishingStreamingTranslateAndSkip(t *testing.T) {
 			tester.HasText("Streaming cursor") &&
 			tester.HasText("随后重点观察首字延迟和整体耗时，") &&
 			tester.HasText("确认稳定后再推进全量上线，") &&
-			tester.HasText("并同步更新发布记录。") &&
-			!tester.HasText("这个版本可以先进行灰度发布，")
+			tester.HasText("并同步更新发布记录。")
 	})
-	tester.Advance(140 * time.Millisecond)
+	tester.Advance(500 * time.Millisecond)
+
+	// Verify true monotonic scrolling: line 1 scrolls above the viewport while lines 2, 3, 4 occupy rows 1..3.
+	r1, ok1 := tester.Find("这个版本可以先进行灰度发布，")
+	r2, ok2 := tester.Find("随后重点观察首字延迟和整体耗时，")
+	r3, ok3 := tester.Find("确认稳定后再推进全量上线，")
+	r4, ok4 := tester.Find("并同步更新发布记录。")
+	if !ok1 || !ok2 || !ok3 || !ok4 {
+		t.Fatalf("expected all 4 transcript line rects, got ok=(%v,%v,%v,%v)", ok1, ok2, ok3, ok4)
+	}
+	if !(r1.Y < r2.Y && r2.Y < r3.Y && r3.Y < r4.Y) {
+		t.Fatalf("expected monotonic top-to-bottom scroll order, got y=(%.1f, %.1f, %.1f, %.1f)", r1.Y, r2.Y, r3.Y, r4.Y)
+	}
+	// Check line 2 moved up to the viewport's top visible slot (line 1 scrolled out by ~22px).
+	if dy := r2.Y - r1.Y; dy < 18 || dy > 26 {
+		t.Fatalf("expected single-line scroll pitch ~22px, got %.1f", dy)
+	}
 
 	// Space skip button remains interactive during streaming.
 	if err := tester.Click("按 Space 跳过润色直接上屏"); err != nil {

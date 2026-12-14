@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
@@ -269,6 +272,60 @@ func (b *bridge) TypeRemoteText(ctx context.Context, text string) error {
 	}
 	_, err := b.InjectText(ctx, domain.InjectionRequest{Text: text, Mode: domain.InjectAtCursor, Method: domain.OutputAuto, ProtectClipboard: true})
 	return err
+}
+
+func (b *bridge) PasteFile(ctx context.Context, path, mime string) (err error) {
+	if path == "" || strings.ContainsRune(path, 0) || !filepath.IsAbs(path) {
+		return errRemote
+	}
+	cleaned := filepath.Clean(path)
+	info, statErr := os.Stat(cleaned)
+	if statErr != nil || !info.Mode().IsRegular() {
+		return errRemote
+	}
+
+	b.inject.Lock()
+	defer b.inject.Unlock()
+
+	desk, err := b.remote(ctx)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	snapshot, err := desk.clipboardSnapshot()
+	if err != nil {
+		return err
+	}
+	expected := &snapshot.change
+	if previous := b.restore; previous != nil && snapshot.change == previous.change {
+		snapshot.items = previous.snapshot.items
+	}
+
+	change, err := desk.clipboardWriteFile(cleaned, mime, expected)
+	if change != nil && b.restore != nil {
+		b.restore.timer.Stop()
+		b.restore = nil
+	}
+	if change != nil {
+		defer func() {
+			if err != nil {
+				err = errors.Join(err, desk.clipboardRestore(snapshot, *change))
+			} else {
+				delay := max(b.pasteDelay, 600*time.Millisecond)
+				b.scheduleClipboardRestoreAfter(desk, snapshot, *change, delay)
+			}
+		}()
+	}
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return desk.paste(0)
 }
 
 var mediaCodes = map[domain.RemoteMediaAction]int{"play-pause": 16, "vol-up": 0, "vol-down": 1, "mute": 7}

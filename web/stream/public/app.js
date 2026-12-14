@@ -19,6 +19,13 @@ import {
   splitGraphemes,
 } from './caption.js';
 import {
+  extractDroppedFiles,
+  formatFileDropError,
+  hasFileDragPayload,
+  normalizeDroppedFile,
+  sendFileOverChannel,
+} from './file-drop.js';
+import {
   METER_BARS,
   OLED_IDLE_MS,
   OLED_SHIFT_COLS,
@@ -159,6 +166,13 @@ const kbdToggleBtn = el('kbd-toggle');
 const kbdCloseBtn = el('kbd-close');
 const kbdDock = el('kbd-dock');
 const kbdInput = el('kbd-input');
+const kbdAttachBtn = el('kbd-attach-btn');
+const filePickerInput = el('file-picker');
+const dropOverlay = el('drop-overlay');
+const dropTitle = el('drop-title');
+const dropSubtitle = el('drop-subtitle');
+const dropToast = el('drop-toast');
+const dropToastText = el('drop-toast-text');
 const kbdModButtons = Array.from(document.querySelectorAll('.kbd-mod-btn'));
 const settingsDrawer = el('settings-drawer');
 const settingsBackdrop = el('settings-backdrop');
@@ -1488,11 +1502,13 @@ async function startPeer(current, { includeVideo = true } = {}) {
   const pcm = pc.createDataChannel('pcm16', { ordered: false, maxRetransmits: 0 });
   const control = pc.createDataChannel('control');
   const input = pc.createDataChannel('input', { ordered: false, maxRetransmits: 0 });
+  const file = pc.createDataChannel('file');
   const peer = current.peer = {
     pc,
     pcm,
     control,
     input,
+    file,
     pending: [],
     timer: null,
     inputBroken: false,
@@ -2513,3 +2529,170 @@ window.addEventListener('pagehide', () => {
 });
 
 showPage({ autoConnect: true });
+
+// Drag-and-drop / paste / picker LAN file & screenshot transfer to Mac target input
+let dropDragDepth = 0;
+let dropToastTimer = null;
+let dropQueue = [];
+let dropSending = false;
+
+function showDropToast(text, tone = 'info', autoHideMs = 0) {
+  if (!dropToast || !dropToastText) return;
+  clearTimeout(dropToastTimer);
+  dropToastTimer = null;
+  dropToastText.textContent = text;
+  dropToast.dataset.tone = tone;
+  dropToast.dataset.visible = 'true';
+  if (autoHideMs > 0) {
+    dropToastTimer = setTimeout(() => {
+      dropToast.dataset.visible = 'false';
+      dropToastTimer = null;
+    }, autoHideMs);
+  }
+}
+
+function getFileDropReadiness() {
+  if (!session || phase !== 'connected') {
+    return { ready: false, error: 'disconnected' };
+  }
+  if (!remoteState.enabled) {
+    return { ready: false, error: 'remote_disabled' };
+  }
+  if (!remoteState.accessibility) {
+    return { ready: false, error: 'accessibility_required' };
+  }
+  if (!session.peer?.file || session.peer.file.readyState !== 'open') {
+    return { ready: false, error: 'channel_unavailable' };
+  }
+  return { ready: true, error: '' };
+}
+
+function setDropOverlayVisible(active) {
+  if (!dropOverlay) return;
+  if (!active) {
+    dropOverlay.dataset.active = 'false';
+    dropOverlay.setAttribute('aria-hidden', 'true');
+    return;
+  }
+  const state = getFileDropReadiness();
+  dropOverlay.dataset.ready = String(state.ready);
+  if (dropTitle && dropSubtitle) {
+    if (state.ready) {
+      dropTitle.textContent = '松手发送到 Mac 输入框';
+      dropSubtitle.textContent = '支持 iOS 截图悬浮窗、相册图片与文件（局域网直传，单文件最大 25 MB）';
+    } else {
+      dropTitle.textContent = formatFileDropError(state.error);
+      dropSubtitle.textContent = '请先连接 Mac 并开启遥控权限';
+    }
+  }
+  dropOverlay.dataset.active = 'true';
+  dropOverlay.setAttribute('aria-hidden', 'false');
+}
+
+async function flushFileDropQueue() {
+  if (dropSending) return;
+  dropSending = true;
+  try {
+    while (dropQueue.length > 0) {
+      const entry = dropQueue.shift();
+      const readiness = getFileDropReadiness();
+      if (!readiness.ready) {
+        showDropToast(formatFileDropError(readiness.error), 'error', 3600);
+        dropQueue = [];
+        break;
+      }
+      const ch = session.peer.file;
+      showDropToast(`正在发送 ${entry.name}…`, 'info', 0);
+      const res = await sendFileOverChannel(ch, entry, {
+        onProgress: ratio => {
+          const pct = Math.min(99, Math.max(1, Math.round(ratio * 100)));
+          showDropToast(`正在发送 ${entry.name} · ${pct}%`, 'info', 0);
+        },
+      });
+      if (res.ok) {
+        showDropToast(`已发送到 Mac 输入框：${res.name || entry.name}`, 'success', 2800);
+      } else {
+        showDropToast(formatFileDropError(res.error), 'error', 3800);
+      }
+    }
+  } finally {
+    dropSending = false;
+  }
+}
+
+function enqueueDroppedFiles(entries) {
+  if (!entries || entries.length === 0) return;
+  if (oledActive) exitBlackout({ resetIdle: true });
+  armIdleTimer({ reset: true });
+  dropQueue.push(...entries);
+  void flushFileDropQueue();
+}
+
+window.addEventListener('dragenter', event => {
+  if (!hasFileDragPayload(event.dataTransfer)) return;
+  event.preventDefault();
+  dropDragDepth += 1;
+  setDropOverlayVisible(true);
+});
+
+window.addEventListener('dragover', event => {
+  if (!hasFileDragPayload(event.dataTransfer)) return;
+  event.preventDefault();
+  try {
+    event.dataTransfer.dropEffect = getFileDropReadiness().ready ? 'copy' : 'none';
+  } catch {}
+  if (dropDragDepth <= 0) dropDragDepth = 1;
+  setDropOverlayVisible(true);
+});
+
+window.addEventListener('dragleave', event => {
+  if (dropDragDepth <= 0) return;
+  dropDragDepth -= 1;
+  if (dropDragDepth <= 0 || event.relatedTarget === null) {
+    dropDragDepth = 0;
+    setDropOverlayVisible(false);
+  }
+});
+
+window.addEventListener('drop', event => {
+  const isFileDrop = hasFileDragPayload(event.dataTransfer);
+  dropDragDepth = 0;
+  setDropOverlayVisible(false);
+  if (!isFileDrop) return;
+  event.preventDefault();
+  const files = extractDroppedFiles(event.dataTransfer);
+  if (files.length === 0) {
+    showDropToast('未检测到可发送的图片或文件', 'error', 2800);
+    return;
+  }
+  enqueueDroppedFiles(files);
+});
+
+window.addEventListener('paste', event => {
+  if (event.target === el('code')) return;
+  const files = extractDroppedFiles(event.clipboardData);
+  if (files.length === 0) return;
+  event.preventDefault();
+  enqueueDroppedFiles(files);
+});
+
+if (kbdAttachBtn && filePickerInput) {
+  kbdAttachBtn.addEventListener('click', () => {
+    const readiness = getFileDropReadiness();
+    if (!readiness.ready) {
+      showDropToast(formatFileDropError(readiness.error), 'error', 3200);
+      return;
+    }
+    filePickerInput.value = '';
+    filePickerInput.click();
+  });
+  filePickerInput.addEventListener('change', () => {
+    const picked = [];
+    for (const file of Array.from(filePickerInput.files ?? [])) {
+      const normalized = normalizeDroppedFile(file);
+      if (normalized) picked.push(normalized);
+    }
+    filePickerInput.value = '';
+    enqueueDroppedFiles(picked);
+  });
+}

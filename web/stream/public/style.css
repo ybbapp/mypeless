@@ -2468,6 +2468,141 @@ html.remote-active .page-header {
 
 .kbd-input-row {
   display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.kbd-attach-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.5rem;
+  height: 2.5rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+  color: var(--text-secondary);
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.kbd-attach-btn:hover,
+.kbd-attach-btn:active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 65;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+  background: rgba(9, 13, 20, 0.72);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms ease;
+}
+
+html[data-theme="light"] .drop-overlay {
+  background: rgba(15, 23, 42, 0.42);
+}
+
+.drop-overlay[data-active="true"] {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.drop-card {
+  width: min(22rem, 100%);
+  padding: 1.75rem 1.5rem;
+  border-radius: var(--radius-lg);
+  border: 2px dashed var(--accent);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 0.6rem;
+}
+
+.drop-overlay[data-ready="false"] .drop-card {
+  border-color: var(--warn);
+}
+
+.drop-icon {
+  color: var(--accent);
+}
+
+.drop-overlay[data-ready="false"] .drop-icon {
+  color: var(--warn);
+}
+
+.drop-title {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.drop-subtitle {
+  margin: 0;
+  font-size: 0.82rem;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.drop-toast {
+  position: fixed;
+  left: 50%;
+  bottom: max(1.1rem, calc(env(safe-area-inset-bottom) + 0.75rem));
+  z-index: 70;
+  max-width: min(22rem, calc(100vw - 2rem));
+  padding: 0.62rem 1rem;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface-elevated);
+  color: var(--text);
+  box-shadow: var(--shadow);
+  font-size: 0.85rem;
+  font-weight: 550;
+  transform: translate(-50%, 10px);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms ease, transform 160ms ease;
+}
+
+.drop-toast[data-visible="true"] {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+.drop-toast[data-tone="success"] {
+  border-color: var(--live-border);
+  background: var(--surface-elevated);
+  color: var(--live);
+}
+
+.drop-toast[data-tone="error"] {
+  border-color: var(--danger-border);
+  background: var(--surface-elevated);
+  color: var(--danger);
+}
+
+.drop-toast-text {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .kbd-input {

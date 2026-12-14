@@ -55,6 +55,10 @@ func (desk *fakeRemote) TypeRemoteText(_ context.Context, text string) error {
 	}
 	return nil
 }
+func (desk *fakeRemote) PasteFile(_ context.Context, path, mime string) error {
+	desk.calls <- fmt.Sprintf("paste-file %s %s", path, mime)
+	return nil
+}
 func (desk *fakeRemote) SendMediaKey(_ context.Context, action domain.RemoteMediaAction) error {
 	desk.calls <- string(action)
 	return nil

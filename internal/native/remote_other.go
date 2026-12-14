@@ -25,6 +25,9 @@ func (*bridge) PressKey(context.Context, string, []domain.RemoteModifier) error 
 	return errors.ErrUnsupported
 }
 func (*bridge) TypeRemoteText(context.Context, string) error { return errors.ErrUnsupported }
+func (*bridge) PasteFile(context.Context, string, string) error {
+	return errors.ErrUnsupported
+}
 func (*bridge) SendMediaKey(context.Context, domain.RemoteMediaAction) error {
 	return errors.ErrUnsupported
 }

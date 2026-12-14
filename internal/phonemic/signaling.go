@@ -40,6 +40,8 @@ type peer struct {
 	pcm         *webrtc.DataChannel       // remaining fields guarded by Service.mu
 	control     *webrtc.DataChannel
 	input       *webrtc.DataChannel
+	file        *webrtc.DataChannel
+	fileRx      *fileReceiver
 	limit       inputLimit
 	controlRate inputLimit
 	pcmOpen     bool
@@ -394,6 +396,7 @@ func (s *Service) detachPeerLocked(room *pairing, waiting bool) *peer {
 func (s *Service) closePeer(old *peer) {
 	if old != nil {
 		old.cancel()
+		old.fileRx.close()
 		s.syncRemote()
 		if old.pcmOpen {
 			log.Printf("phonemic: pcm16 closed with peer")
@@ -409,7 +412,7 @@ func (s *Service) newPeer(room *pairing, candidates chan<- localCandidate) (*pee
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(room.ctx)
-	p := &peer{pc: pc, ctx: ctx, cancel: cancel, resolving: make(chan struct{}, 16)}
+	p := &peer{pc: pc, ctx: ctx, cancel: cancel, fileRx: &fileReceiver{}, resolving: make(chan struct{}, 16)}
 	pc.OnICECandidate(func(candidate *webrtc.ICECandidate) {
 		if candidate == nil || !selectedLAN(candidate) {
 			return
@@ -601,6 +604,10 @@ func (s *Service) attachChannel(room *pairing, p *peer, dc *webrtc.DataChannel) 
 				s.receiveInput(room, p, dc, msg.Data)
 			}
 		})
+	case "file":
+		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+			s.receiveFileMessage(room, p, dc, msg)
+		})
 	default:
 		return
 	}
@@ -614,6 +621,8 @@ func (s *Service) attachChannel(room *pairing, p *peer, dc *webrtc.DataChannel) 
 		slot = &p.control
 	} else if dc.Label() == "input" {
 		slot = &p.input
+	} else if dc.Label() == "file" {
+		slot = &p.file
 	}
 	if *slot != nil {
 		s.mu.Unlock()
@@ -621,6 +630,10 @@ func (s *Service) attachChannel(room *pairing, p *peer, dc *webrtc.DataChannel) 
 	}
 	*slot = dc
 	s.mu.Unlock()
+	if dc.Label() == "file" {
+		dc.OnClose(func() { p.fileRx.close() })
+		return
+	}
 
 	update := func() bool {
 		defer s.syncRemote()

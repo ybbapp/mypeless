@@ -9,13 +9,13 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Mypeless">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <meta name="mypeless-web-version" content="20261214.1">
+  <meta name="mypeless-web-version" content="20261214.2">
   <title>Mypeless · 局域网遥控与手机麦</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
   <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="stylesheet" href="/style.css?v=20261214.1">
-  <script type="module" src="/app.js?v=20261214.1"></script>
+  <link rel="stylesheet" href="/style.css?v=20261214.2">
+  <script type="module" src="/app.js?v=20261214.2"></script>
 </head>
 <body>
   <main class="shell">
@@ -501,6 +501,12 @@
           <div class="kbd-input-row">
             <label class="sr-only" for="kbd-input">向 Mac 输入文字或快捷键</label>
             <input id="kbd-input" class="kbd-input" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" placeholder="点此使用系统输入法打字，或配合上方 ⌘⌥⌃⇧ 发送快捷键">
+            <button id="kbd-attach-btn" type="button" class="kbd-attach-btn" aria-label="发送图片或文件到 Mac 输入框" title="发送图片或文件">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
+              </svg>
+            </button>
+            <input id="file-picker" class="sr-only" type="file" multiple tabindex="-1" aria-hidden="true">
           </div>
         </section>
       </div>
@@ -611,6 +617,22 @@
         </section>
       </div>
     </div>
+  </div>
+
+  <div id="drop-overlay" class="drop-overlay" aria-hidden="true" data-active="false" data-ready="true">
+    <div class="drop-card">
+      <svg class="drop-icon" viewBox="0 0 24 24" width="38" height="38" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+        <polyline points="17 8 12 3 7 8"/>
+        <line x1="12" y1="3" x2="12" y2="15"/>
+      </svg>
+      <p id="drop-title" class="drop-title">松手发送到 Mac 输入框</p>
+      <p id="drop-subtitle" class="drop-subtitle">支持 iOS 截图悬浮窗、相册图片与文件（局域网直传，单文件最大 25 MB）</p>
+    </div>
+  </div>
+
+  <div id="drop-toast" class="drop-toast" role="status" aria-live="polite" data-visible="false" data-tone="info">
+    <span id="drop-toast-text" class="drop-toast-text"></span>
   </div>
 
   <div id="oled-overlay" class="oled-overlay" role="button" tabindex="-1" aria-hidden="true" aria-label="纯黑省电模式，轻点任意位置唤醒" data-active="false" data-tone="live">

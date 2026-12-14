@@ -44,6 +44,7 @@ func WithMachineID(fn func() (string, error)) Option {
 
 type Service struct {
 	base              string
+	dropDir           string
 	machineID         func() (string, error)
 	secrets           domain.SecretStore
 	access            deviceStore
