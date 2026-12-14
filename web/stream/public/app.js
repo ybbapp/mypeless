@@ -380,17 +380,31 @@ oledAutoToggle.checked = autoBlackoutEnabled;
 wakeAutoToggle.checked = wakeLockController.enabled;
 naturalScrollToggle.checked = naturalScrollEnabled;
 
+const systemLightMedia = typeof window.matchMedia === 'function'
+  ? window.matchMedia('(prefers-color-scheme: light)')
+  : null;
+
+function systemPrefersLight() {
+  return Boolean(systemLightMedia?.matches);
+}
+
 function applyThemeColor(blackout = oledActive) {
-  const color = themeColorForState({ theme: currentTheme, blackout });
+  const color = themeColorForState({
+    theme: currentTheme,
+    blackout,
+    systemPrefersLight: systemPrefersLight(),
+  });
   for (const meta of themeColorMetas) {
     meta.setAttribute('content', color);
   }
 }
 
 function applyTheme(nextTheme, { persist = false } = {}) {
-  const meta = deriveThemeToggleMeta(nextTheme);
-  currentTheme = meta.theme;
-  document.documentElement.dataset.theme = currentTheme;
+  const sysLight = systemPrefersLight();
+  const meta = deriveThemeToggleMeta(nextTheme, sysLight);
+  currentTheme = meta.mode;
+  document.documentElement.dataset.theme = meta.theme;
+  document.documentElement.dataset.themeMode = meta.mode;
   for (const btn of themeToggleButtons) {
     btn.setAttribute('aria-label', meta.ariaLabel);
     btn.setAttribute('title', meta.title);
@@ -404,6 +418,17 @@ function applyTheme(nextTheme, { persist = false } = {}) {
 }
 
 applyTheme(currentTheme);
+
+if (systemLightMedia) {
+  const onSystemThemeChange = () => {
+    if (currentTheme === 'auto') applyTheme('auto');
+  };
+  if (typeof systemLightMedia.addEventListener === 'function') {
+    systemLightMedia.addEventListener('change', onSystemThemeChange);
+  } else if (typeof systemLightMedia.addListener === 'function') {
+    systemLightMedia.addListener(onSystemThemeChange);
+  }
+}
 
 function noteRemoteActivity() {
   if (!oledActive) armIdleTimer({ reset: true });
@@ -2812,7 +2837,7 @@ kbdInput.addEventListener('keydown', event => {
 
 for (const btn of themeToggleButtons) {
   btn.addEventListener('click', () => {
-    applyTheme(toggleTheme(currentTheme), { persist: true });
+    applyTheme(toggleTheme(currentTheme, systemPrefersLight()), { persist: true });
   });
 }
 

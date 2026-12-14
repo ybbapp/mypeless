@@ -7,7 +7,7 @@ export const OLED_SHIFT_INTERVAL_MS = 50_000;
 export const OLED_PREF_KEY = 'mypeless.oledAutoBlackout';
 export const WAKE_PREF_KEY = 'mypeless.keepAwake';
 export const THEME_PREF_KEY = 'mypeless.theme';
-export const DEFAULT_THEME = 'dark';
+export const DEFAULT_THEME = 'auto';
 export const THEME_COLOR_DARK = '#0b0f14';
 export const THEME_COLOR_LIGHT = '#f3f6f9';
 export const THEME_COLOR_BLACKOUT = '#000000';
@@ -387,13 +387,20 @@ const WAKE_LABELS = {
 };
 
 export function normalizeTheme(value) {
-  return value === 'light' ? 'light' : DEFAULT_THEME;
+  if (value === 'light' || value === 'dark' || value === 'auto') return value;
+  return DEFAULT_THEME;
+}
+
+export function resolveEffectiveTheme(pref = DEFAULT_THEME, systemPrefersLight = false) {
+  const mode = normalizeTheme(pref);
+  if (mode === 'light' || mode === 'dark') return mode;
+  return systemPrefersLight ? 'light' : 'dark';
 }
 
 export function readThemePref(storage) {
   try {
     const raw = storage?.getItem?.(THEME_PREF_KEY);
-    if (raw === 'light' || raw === 'dark') return raw;
+    if (raw === 'light' || raw === 'dark' || raw === 'auto') return raw;
     return DEFAULT_THEME;
   } catch {
     return DEFAULT_THEME;
@@ -410,33 +417,36 @@ export function writeThemePref(storage, theme) {
   }
 }
 
-export function toggleTheme(current) {
-  return normalizeTheme(current) === 'light' ? 'dark' : 'light';
-}
-
-export function themeColorForState({ theme = DEFAULT_THEME, blackout = false } = {}) {
-  if (blackout) return THEME_COLOR_BLACKOUT;
-  return normalizeTheme(theme) === 'light' ? THEME_COLOR_LIGHT : THEME_COLOR_DARK;
-}
-
-export function deriveThemeToggleMeta(theme = DEFAULT_THEME) {
-  const current = normalizeTheme(theme);
-  const nextTheme = toggleTheme(current);
-  if (current === 'light') {
-    return {
-      theme: 'light',
-      nextTheme,
-      shortLabel: '深色',
-      ariaLabel: '切换到深色主题',
-      title: '切换到深色主题',
-    };
+export function toggleTheme(current, systemPrefersLight = false) {
+  const mode = normalizeTheme(current);
+  if (mode === 'auto') {
+    return systemPrefersLight ? 'dark' : 'light';
   }
+  if (mode === 'light') {
+    return systemPrefersLight ? 'auto' : 'dark';
+  }
+  return systemPrefersLight ? 'light' : 'auto';
+}
+
+export function themeColorForState({ theme = DEFAULT_THEME, blackout = false, systemPrefersLight = false } = {}) {
+  if (blackout) return THEME_COLOR_BLACKOUT;
+  return resolveEffectiveTheme(theme, systemPrefersLight) === 'light' ? THEME_COLOR_LIGHT : THEME_COLOR_DARK;
+}
+
+export function deriveThemeToggleMeta(theme = DEFAULT_THEME, systemPrefersLight = false) {
+  const mode = normalizeTheme(theme);
+  const effective = resolveEffectiveTheme(mode, systemPrefersLight);
+  const nextTheme = toggleTheme(mode, systemPrefersLight);
+  const labels = { auto: '自动', light: '浅色', dark: '深色' };
+  const nextLabel = labels[nextTheme];
+  const ariaLabel = `当前主题：${labels[mode]}，切换到${nextLabel}`;
   return {
-    theme: 'dark',
+    mode,
+    theme: effective,
     nextTheme,
-    shortLabel: '浅色',
-    ariaLabel: '切换到浅色主题',
-    title: '切换到浅色主题',
+    shortLabel: labels[mode],
+    ariaLabel,
+    title: ariaLabel,
   };
 }
 

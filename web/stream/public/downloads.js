@@ -1,4 +1,5 @@
 import { renderQRCanvas } from './qr.js';
+import { initSiteTheme } from './theme.js';
 import {
   FALLBACK_WEB_RELEASE,
   PLATFORM_ORDER,
@@ -10,7 +11,7 @@ const i18n = {
   zh: {
     pageTitle: '下载 Mypeless',
     'nav.home': '首页',
-    'nav.openMic': '手机麦',
+    'nav.openMic': 'Try it',
     'dl.heading': '下载 Mypeless',
     'dl.subcopy': '已匹配当前系统，也可切换平台',
     'dl.allPlatforms': '全部平台',
@@ -31,7 +32,7 @@ const i18n = {
   en: {
     pageTitle: 'Download Mypeless',
     'nav.home': 'Home',
-    'nav.openMic': 'Phone Mic',
+    'nav.openMic': 'Try it',
     'dl.heading': 'Download Mypeless',
     'dl.subcopy': 'Matched to your OS. Switch anytime.',
     'dl.allPlatforms': 'All Platforms',
@@ -66,6 +67,7 @@ const detectedOS = detectClientOS({ queryOS: '' });
 let selectedOS = detectClientOS({ queryOS });
 let currentLang = detectInitialLang();
 let latestRelease = FALLBACK_WEB_RELEASE;
+let siteTheme = null;
 
 function downloadPortalUrl() {
   return `${window.location.origin}/dl`;
@@ -198,6 +200,7 @@ function applyLanguage(lang) {
     btn.setAttribute('aria-pressed', String(btn.dataset.lang === currentLang));
   });
   renderPlatformDetails();
+  siteTheme?.syncLabels();
 }
 
 function initQRModal() {
@@ -310,6 +313,7 @@ function initInteractions() {
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+  siteTheme = initSiteTheme({ getLang: () => currentLang });
   initInteractions();
   applyLanguage(currentLang);
   hydrateRelease();

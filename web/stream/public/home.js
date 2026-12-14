@@ -1,4 +1,4 @@
-import { renderQRCanvas } from './qr.js';
+import { initSiteTheme } from './theme.js';
 import {
   FALLBACK_WEB_RELEASE,
   detectClientOS,
@@ -10,7 +10,7 @@ const copy = {
   zh: {
     pageTitle: 'Mypeless · macOS 原生语音输入与 AI 助手',
     'nav.download': '下载',
-    'nav.openMic': '手机麦',
+    'nav.openMic': 'Try it',
     'hero.title': '开口即输入',
     'hero.subcopy': 'macOS 原生语音输入与 AI 润色。纯 Go，零 WebView。',
     'hero.cta': '下载 macOS 版',
@@ -100,7 +100,7 @@ const copy = {
   en: {
     pageTitle: 'Mypeless · Native voice input & AI assistant for macOS',
     'nav.download': 'Download',
-    'nav.openMic': 'Phone Mic',
+    'nav.openMic': 'Try it',
     'hero.title': 'Speak. Done.',
     'hero.subcopy': 'Native macOS voice input & AI polish. Pure Go, zero WebView.',
     'hero.cta': 'Download for macOS',
@@ -201,6 +201,7 @@ let currentShortcut = 'control';
 let currentPhoneMode = 'remote';
 let selectedDownloadOS = detectClientOS();
 let latestRelease = FALLBACK_WEB_RELEASE;
+let siteTheme = null;
 
 function detectInitialLang() {
   try {
@@ -210,10 +211,6 @@ function detectInitialLang() {
     // ignore
   }
   return (navigator.language || 'zh').toLowerCase().startsWith('zh') ? 'zh' : 'en';
-}
-
-function downloadPortalUrl() {
-  return `${window.location.origin}/dl`;
 }
 
 function renderReleaseInfo() {
@@ -229,44 +226,6 @@ function renderReleaseInfo() {
 
   const heroNotes = document.getElementById('hero-release-notes');
   if (heroNotes && isTrustedGitHubLink(latestRelease.releaseUrl)) heroNotes.href = latestRelease.releaseUrl;
-
-  document.querySelectorAll('.os-tab').forEach(tab => {
-    tab.setAttribute('aria-selected', String(tab.dataset.os === selectedDownloadOS));
-  });
-
-  const titleEl = document.getElementById('release-title');
-  if (titleEl) titleEl.textContent = info.title;
-
-  const specsEl = document.getElementById('release-specs');
-  if (specsEl) specsEl.textContent = info.specs;
-
-  const secBtn = document.getElementById('section-download-btn');
-  if (secBtn) secBtn.setAttribute('href', info.href);
-  const secLabel = document.getElementById('section-download-label');
-  if (secLabel) secLabel.textContent = info.cta;
-
-  info.steps.forEach((stepText, idx) => {
-    const el = document.getElementById(`download-step-${idx + 1}`);
-    if (el) el.textContent = stepText;
-  });
-
-  const verifyEl = document.getElementById('verify-cmd');
-  if (verifyEl) verifyEl.textContent = info.command;
-
-  const linksEl = document.getElementById('download-links');
-  if (linksEl) {
-    linksEl.replaceChildren();
-    for (const item of info.extraLinks) {
-      const a = document.createElement('a');
-      a.href = item.href;
-      a.textContent = item.label;
-      if (item.external) {
-        a.target = '_blank';
-        a.rel = 'noopener noreferrer';
-      }
-      linksEl.appendChild(a);
-    }
-  }
 }
 
 function renderScene() {
@@ -330,6 +289,7 @@ function applyLanguage(lang) {
   renderShortcut();
   renderPhoneMode();
   renderReleaseInfo();
+  siteTheme?.syncLabels();
 }
 
 function initWaveform() {
@@ -433,83 +393,10 @@ function initInteractions() {
       renderPhoneMode();
     });
   });
-
-  document.querySelectorAll('.os-tab').forEach(tab => {
-    tab.addEventListener('click', () => {
-      if (!tab.dataset.os) return;
-      selectedDownloadOS = tab.dataset.os;
-      renderReleaseInfo();
-    });
-  });
-
-  const portalUrl = downloadPortalUrl();
-  const dlQr = document.getElementById('download-qr-canvas');
-  const largeQr = document.getElementById('qr-large-canvas');
-  if (dlQr) renderQRCanvas(dlQr, portalUrl, { quietZone: 2 });
-  if (largeQr) renderQRCanvas(largeQr, portalUrl, { quietZone: 4 });
-
-  const qrUrlEl = document.getElementById('qr-modal-url');
-  if (qrUrlEl) qrUrlEl.textContent = portalUrl;
-
-  const qrModal = document.getElementById('qr-modal');
-  const qrClose = document.getElementById('qr-modal-close');
-  const dlTrigger = document.getElementById('download-qr-trigger');
-  const openQR = () => {
-    if (!qrModal) return;
-    qrModal.hidden = false;
-    qrClose?.focus();
-  };
-  const closeQR = () => {
-    if (!qrModal) return;
-    qrModal.hidden = true;
-    dlTrigger?.focus();
-  };
-  dlTrigger?.addEventListener('click', openQR);
-  qrClose?.addEventListener('click', closeQR);
-  qrModal?.addEventListener('click', e => {
-    if (e.target === qrModal) closeQR();
-  });
-  document.addEventListener('keydown', e => {
-    if (e.key === 'Escape' && qrModal && !qrModal.hidden) closeQR();
-  });
-
-  const copyUrlBtn = document.getElementById('qr-copy-url-btn');
-  if (copyUrlBtn) {
-    let urlTimer = 0;
-    copyUrlBtn.addEventListener('click', async () => {
-      try {
-        await navigator.clipboard.writeText(portalUrl);
-        copyUrlBtn.textContent = copy[currentLang]['qr.copiedUrl'];
-        clearTimeout(urlTimer);
-        urlTimer = window.setTimeout(() => {
-          copyUrlBtn.textContent = copy[currentLang]['qr.copyUrl'];
-        }, 1600);
-      } catch {
-        // ignore
-      }
-    });
-  }
-
-  const copyBtn = document.getElementById('copy-verify-btn');
-  const cmdEl = document.getElementById('verify-cmd');
-  if (copyBtn && cmdEl) {
-    let timer = 0;
-    copyBtn.addEventListener('click', async () => {
-      try {
-        await navigator.clipboard.writeText(cmdEl.textContent || '');
-        copyBtn.textContent = copy[currentLang]['download.copied'];
-        clearTimeout(timer);
-        timer = window.setTimeout(() => {
-          copyBtn.textContent = copy[currentLang]['download.copy'];
-        }, 1600);
-      } catch {
-        // ignore
-      }
-    });
-  }
 }
 
 document.addEventListener('DOMContentLoaded', () => {
+  siteTheme = initSiteTheme({ getLang: () => currentLang });
   initInteractions();
   applyLanguage(currentLang);
   initWaveform();

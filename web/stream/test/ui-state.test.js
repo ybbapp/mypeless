@@ -725,57 +725,76 @@ test('createWakeLockController queues gesture retries during wakePending, avoids
   assert.equal(ctrlUnsupported.handleGesture('click'), false);
 });
 
-test('theme preference defaults to dark, toggles cleanly, persists safely, and keeps OLED blackout pure black', () => {
+test('theme preference defaults to auto, cycles cleanly, persists safely, and keeps OLED blackout pure black', () => {
   assert.equal(THEME_PREF_KEY, 'mypeless.theme');
-  assert.equal(DEFAULT_THEME, 'dark');
+  assert.equal(DEFAULT_THEME, 'auto');
   assert.equal(THEME_COLOR_BLACKOUT, '#000000');
 
+  assert.equal(normalizeTheme('auto'), 'auto');
   assert.equal(normalizeTheme('light'), 'light');
   assert.equal(normalizeTheme('dark'), 'dark');
-  assert.equal(normalizeTheme('system'), 'dark');
-  assert.equal(normalizeTheme(null), 'dark');
+  assert.equal(normalizeTheme('system'), 'auto');
+  assert.equal(normalizeTheme(null), 'auto');
 
-  assert.equal(toggleTheme('dark'), 'light');
-  assert.equal(toggleTheme('light'), 'dark');
-  assert.equal(toggleTheme('unexpected'), 'light');
+  // On dark system: auto -> light -> dark -> auto
+  assert.equal(toggleTheme('auto', false), 'light');
+  assert.equal(toggleTheme('light', false), 'dark');
+  assert.equal(toggleTheme('dark', false), 'auto');
+  // On light system: auto -> dark -> light -> auto
+  assert.equal(toggleTheme('auto', true), 'dark');
+  assert.equal(toggleTheme('dark', true), 'light');
+  assert.equal(toggleTheme('light', true), 'auto');
 
   const store = new Map();
   const fakeStorage = {
     getItem: key => (store.has(key) ? store.get(key) : null),
     setItem: (key, value) => { store.set(key, String(value)); },
   };
-  assert.equal(readThemePref(fakeStorage), 'dark');
+  assert.equal(readThemePref(fakeStorage), 'auto');
   assert.equal(writeThemePref(fakeStorage, 'light'), true);
   assert.equal(store.get(THEME_PREF_KEY), 'light');
   assert.equal(readThemePref(fakeStorage), 'light');
   assert.equal(writeThemePref(fakeStorage, 'dark'), true);
   assert.equal(readThemePref(fakeStorage), 'dark');
+  assert.equal(writeThemePref(fakeStorage, 'auto'), true);
+  assert.equal(readThemePref(fakeStorage), 'auto');
 
   const broken = {
     getItem() { throw new Error('SecurityError'); },
     setItem() { throw new Error('QuotaExceededError'); },
   };
-  assert.equal(readThemePref(broken), 'dark');
-  assert.equal(readThemePref(null), 'dark');
+  assert.equal(readThemePref(broken), 'auto');
+  assert.equal(readThemePref(null), 'auto');
   assert.equal(writeThemePref(broken, 'light'), false);
 
+  assert.equal(themeColorForState({ theme: 'auto', blackout: false, systemPrefersLight: false }), THEME_COLOR_DARK);
+  assert.equal(themeColorForState({ theme: 'auto', blackout: false, systemPrefersLight: true }), THEME_COLOR_LIGHT);
   assert.equal(themeColorForState({ theme: 'dark', blackout: false }), THEME_COLOR_DARK);
   assert.equal(themeColorForState({ theme: 'light', blackout: false }), THEME_COLOR_LIGHT);
   // Critical invariant: OLED blackout ALWAYS uses #000000 in both light and dark themes.
   assert.equal(themeColorForState({ theme: 'light', blackout: true }), '#000000');
   assert.equal(themeColorForState({ theme: 'dark', blackout: true }), '#000000');
+  assert.equal(themeColorForState({ theme: 'auto', blackout: true, systemPrefersLight: true }), '#000000');
 
-  const darkMeta = deriveThemeToggleMeta('dark');
-  assert.equal(darkMeta.theme, 'dark');
-  assert.equal(darkMeta.nextTheme, 'light');
-  assert.equal(darkMeta.shortLabel, '浅色');
-  assert.match(darkMeta.ariaLabel, /浅色/);
+  const autoDarkMeta = deriveThemeToggleMeta('auto', false);
+  assert.equal(autoDarkMeta.mode, 'auto');
+  assert.equal(autoDarkMeta.theme, 'dark');
+  assert.equal(autoDarkMeta.nextTheme, 'light');
+  assert.equal(autoDarkMeta.shortLabel, '自动');
 
-  const lightMeta = deriveThemeToggleMeta('light');
+  const lightMeta = deriveThemeToggleMeta('light', false);
+  assert.equal(lightMeta.mode, 'light');
   assert.equal(lightMeta.theme, 'light');
   assert.equal(lightMeta.nextTheme, 'dark');
-  assert.equal(lightMeta.shortLabel, '深色');
+  assert.equal(lightMeta.shortLabel, '浅色');
   assert.match(lightMeta.ariaLabel, /深色/);
+
+  const darkMeta = deriveThemeToggleMeta('dark', false);
+  assert.equal(darkMeta.mode, 'dark');
+  assert.equal(darkMeta.theme, 'dark');
+  assert.equal(darkMeta.nextTheme, 'auto');
+  assert.equal(darkMeta.shortLabel, '深色');
+  assert.match(darkMeta.ariaLabel, /自动/);
 });
 
 test('decideWakeReleaseRetry retries foreground releases with backoff and guards against infinite loops', () => {

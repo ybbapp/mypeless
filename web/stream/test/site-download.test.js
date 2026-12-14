@@ -17,6 +17,11 @@ import {
   getPlatformDownloadInfo,
   normalizeOS,
 } from '../public/download-data.js';
+import {
+  cycleThemeMode,
+  deriveThemeButtonCopy,
+  resolveEffectiveTheme,
+} from '../public/theme.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(__dirname, '..', 'public');
@@ -319,16 +324,37 @@ test('encodeQR produces valid ISO/IEC 18004 matrices with intact finder and timi
   assert.throws(() => encodeQR('x'.repeat(200)), /too long/i);
 });
 
-test('new download portal and QR modules stay CSP-safe (zero innerHTML, .style., inline style=)', () => {
-  for (const file of ['qr.js', 'download-data.js', 'downloads.js']) {
+test('new download portal, theme, and QR modules stay CSP-safe (zero innerHTML, .style., inline style=)', () => {
+  for (const file of ['qr.js', 'download-data.js', 'downloads.js', 'theme.js']) {
     const src = fs.readFileSync(path.join(publicDir, file), 'utf8');
     assert.doesNotMatch(src, /\.style\./, `${file} must not mutate .style.`);
     assert.doesNotMatch(src, /\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/, `${file} must not use innerHTML`);
   }
   const dlHtml = fs.readFileSync(path.join(publicDir, 'downloads.html'), 'utf8');
   assert.doesNotMatch(dlHtml, /\sstyle=/i, 'downloads.html must not contain inline style attributes');
+  assert.match(dlHtml, /id="dl-qr-trigger"/);
+  assert.match(dlHtml, /id="qr-modal"/);
+  assert.match(dlHtml, /id="site-theme-toggle"/);
+  assert.match(dlHtml, />Try it<\/span>/);
+
   const homeHtml = fs.readFileSync(path.join(publicDir, 'index.html'), 'utf8');
+  assert.doesNotMatch(homeHtml, /href="#/, 'homepage should not use #xxx anchor links');
+  assert.doesNotMatch(homeHtml, /id="download"/, 'download details belong on /dl');
   assert.doesNotMatch(homeHtml, /id="hero-qr-trigger"/);
-  assert.match(homeHtml, /id="download-qr-trigger"/);
-  assert.match(homeHtml, /id="qr-modal"/);
+  assert.doesNotMatch(homeHtml, /id="download-qr-trigger"/);
+  assert.match(homeHtml, /href="\/dl"/);
+  assert.match(homeHtml, /id="site-theme-toggle"/);
+  assert.match(homeHtml, />Try it<\/span>/);
+
+  // Verify shared theme.js auto + smart cycle logic
+  assert.equal(resolveEffectiveTheme('auto', true), 'light');
+  assert.equal(resolveEffectiveTheme('auto', false), 'dark');
+  assert.equal(cycleThemeMode('auto', false), 'light');
+  assert.equal(cycleThemeMode('light', false), 'dark');
+  assert.equal(cycleThemeMode('dark', false), 'auto');
+  assert.equal(cycleThemeMode('auto', true), 'dark');
+  assert.equal(cycleThemeMode('dark', true), 'light');
+  assert.equal(cycleThemeMode('light', true), 'auto');
+  assert.equal(deriveThemeButtonCopy('auto', false, 'zh').shortLabel, '自动');
+  assert.equal(deriveThemeButtonCopy('light', false, 'en').shortLabel, 'Light');
 });
