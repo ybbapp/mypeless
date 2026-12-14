@@ -105,20 +105,20 @@ export function getPlatformDownloadInfo(release, osKey, lang = 'zh') {
         label: 'Windows',
         title: `Mypeless ${tag} · Windows`,
         specs: isEn
-          ? `${name} · ${size} · Windows 10/11 (x64) · Auto-update`
-          : `${name} · ${size} · Windows 10/11 (64 位) · 支持自动更新`,
+          ? `${name} · ${size} · Win 10/11 (x64)`
+          : `${name} · ${size} · Win 10/11 (x64)`,
         heroCta: isEn ? 'Download for Windows' : '下载 Windows 版',
-        cta: isEn ? 'Download Setup (.exe)' : '下载 Windows 安装包',
+        cta: isEn ? 'Download Setup' : '下载安装包',
         href: '/download/windows',
         directHref: '/download/windows?direct=1',
         steps: isEn
-          ? ['Run the Setup installer', 'Open from tray & scan QR on phone', 'Enable remote control & voice input']
-          : ['运行 Setup 安装向导', '托盘打开配对二维码', '手机扫码即可远控与语音上屏'],
+          ? ['Run Setup installer', 'Open QR from tray', 'Scan on phone']
+          : ['运行 Setup 安装', '托盘打开二维码', '手机扫码连接'],
         command: psCmd,
-        commandLabel: isEn ? 'PowerShell one-liner' : 'PowerShell 一键安装',
+        commandLabel: 'PowerShell',
         extraLinks: [
           {
-            label: isEn ? `Portable .exe (${portableSize})` : `绿色免安装版 (${portableSize})`,
+            label: isEn ? `Portable (${portableSize})` : `绿色版 (${portableSize})`,
             href: '/download/windows/portable',
             external: false,
           },
@@ -128,7 +128,7 @@ export function getPlatformDownloadInfo(release, osKey, lang = 'zh') {
             external: false,
           },
           {
-            label: isEn ? 'All releases' : '历史版本',
+            label: isEn ? 'Releases' : '历史版本',
             href: releaseUrl,
             external: true,
           },
@@ -144,20 +144,20 @@ export function getPlatformDownloadInfo(release, osKey, lang = 'zh') {
         label: 'Android',
         title: `Mypeless Remote ${tag} · Android`,
         specs: isEn
-          ? `${name} · ${size} · Android 8.0+ (arm64 / arm / x64)`
-          : `${name} · ${size} · Android 8.0+ · 原生触控板与语音直连`,
+          ? `${name} · ${size} · Android 8.0+`
+          : `${name} · ${size} · Android 8.0+`,
         heroCta: isEn ? 'Download for Android' : '下载 Android 版',
-        cta: isEn ? 'Download APK' : '下载 Android APK',
+        cta: isEn ? 'Download APK' : '下载 APK',
         href: '/download/android',
         directHref: '/download/android?direct=1',
         steps: isEn
-          ? ['Download and open the APK', 'Allow installing from this browser', 'Scan desktop QR on the same Wi-Fi']
-          : ['下载并点击打开 APK', '允许浏览器安装应用', '同 Wi-Fi 下扫码连接电脑'],
+          ? ['Download & open APK', 'Allow install', 'Scan desktop QR']
+          : ['下载并打开 APK', '允许安装应用', '同网扫码连接'],
         command: `adb install -r ${name}`,
         commandLabel: 'ADB',
         extraLinks: [
           {
-            label: isEn ? 'Or use Browser Phone Mic' : '免安装：打开浏览器版手机麦',
+            label: isEn ? 'Browser Phone Mic' : '浏览器版手机麦',
             href: '/mic',
             external: false,
           },
@@ -167,7 +167,7 @@ export function getPlatformDownloadInfo(release, osKey, lang = 'zh') {
             external: false,
           },
           {
-            label: isEn ? 'All releases' : '历史版本',
+            label: isEn ? 'Releases' : '历史版本',
             href: releaseUrl,
             external: true,
           },
@@ -181,20 +181,20 @@ export function getPlatformDownloadInfo(release, osKey, lang = 'zh') {
         label: 'iOS',
         title: `Mypeless Remote ${tag} · iOS`,
         specs: isEn
-          ? 'Safari PWA (Zero install) · Native iOS local Xcode build'
-          : 'Safari 浏览器即开即用（可添加到主屏幕）· 原生版支持本机 Xcode 安装',
-        heroCta: isEn ? 'Open iOS Web Remote' : '打开 iOS 手机麦',
-        cta: isEn ? 'Open Browser Phone Mic' : '立即打开手机麦 / 遥控器',
+          ? 'Safari PWA · Local Xcode install'
+          : 'Safari 即开即用 · 本机 Xcode 可装原生版',
+        heroCta: isEn ? 'Open Phone Mic' : '打开手机麦',
+        cta: isEn ? 'Open Phone Mic' : '打开手机麦',
         href: '/mic',
         directHref: '/mic',
         steps: isEn
-          ? ['Open /mic in Safari on iPhone', 'Tap Share → Add to Home Screen', 'Scan desktop QR on the same Wi-Fi']
-          : ['在 iPhone Safari 打开手机麦页面', '点底部分享 →「添加到主屏幕」', '同局域网扫码直连电脑'],
+          ? ['Open /mic in Safari', 'Add to Home Screen', 'Scan desktop QR']
+          : ['Safari 打开手机麦', '添加到主屏幕', '同网扫码连接'],
         command: './scripts/install-ios.sh',
-        commandLabel: isEn ? 'Native iOS local build' : '原生 iOS 测试机本地安装',
+        commandLabel: 'Xcode',
         extraLinks: [
           {
-            label: isEn ? 'All GitHub Releases' : '查看所有平台版本',
+            label: isEn ? 'Releases' : '历史版本',
             href: releaseUrl,
             external: true,
           },

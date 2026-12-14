@@ -38,9 +38,9 @@
   <main class="dl-page-main">
     <section class="dl-hero">
       <div class="container">
-        <p class="dl-detected-pill" id="dl-detected-pill">已自动识别当前系统</p>
+        <p class="dl-detected-pill" id="dl-detected-pill">当前系统</p>
         <h1 class="dl-page-title" data-i18n="dl.heading">下载 Mypeless</h1>
-        <p class="dl-page-sub" data-i18n="dl.subcopy">已为你优先匹配当前设备系统，也可以随时切换到其他平台下载。</p>
+        <p class="dl-page-sub" data-i18n="dl.subcopy">已匹配当前系统，也可切换平台</p>
 
         <div class="os-tabs" role="tablist" aria-label="选择操作系统">
           <button type="button" class="os-tab" role="tab" data-os="macos" aria-selected="false">macOS</button>
@@ -69,11 +69,10 @@
                 <span id="dl-primary-btn-label">下载</span>
               </a>
 
-              <button type="button" class="qr-card-btn" id="dl-qr-trigger" aria-label="点击放大下载二维码">
+              <button type="button" class="qr-card-btn" id="dl-qr-trigger" aria-label="扫码下载，点击放大">
                 <canvas class="qr-mini-canvas" id="dl-qr-canvas" width="96" height="96" aria-hidden="true"></canvas>
                 <span class="qr-card-copy">
-                  <strong data-i18n="qr.shareTitle">分享二维码</strong>
-                  <span data-i18n="qr.zoomHint">点击放大</span>
+                  <strong data-i18n="qr.shareTitle">二维码</strong>
                 </span>
               </button>
             </div>
@@ -106,13 +105,13 @@
   <div class="qr-modal-backdrop" id="qr-modal" role="dialog" aria-modal="true" aria-labelledby="qr-modal-title" hidden>
     <div class="qr-modal-panel">
       <div class="qr-modal-head">
-        <h2 class="qr-modal-title" id="qr-modal-title" data-i18n="qr.modalTitle">扫码下载 Mypeless</h2>
+        <h2 class="qr-modal-title" id="qr-modal-title" data-i18n="qr.modalTitle">扫码下载</h2>
         <button type="button" class="qr-modal-close" id="qr-modal-close" aria-label="关闭">×</button>
       </div>
       <div class="qr-modal-stage">
-        <canvas class="qr-large-canvas" id="qr-large-canvas" width="280" height="280" aria-label="下载页面二维码"></canvas>
+        <canvas class="qr-large-canvas" id="qr-large-canvas" width="280" height="280" aria-label="下载二维码"></canvas>
       </div>
-      <p class="qr-modal-desc" data-i18n="qr.modalDesc">扫码后自动识别系统进入对应下载，也可手动切换 macOS / Windows / Android / iOS。</p>
+      <p class="qr-modal-desc" data-i18n="qr.modalDesc">自动匹配系统，也可手动切换</p>
       <p class="qr-modal-url" id="qr-modal-url"></p>
       <div class="qr-modal-actions">
         <button type="button" class="copy-cmd-btn" id="qr-copy-url-btn" data-i18n="qr.copyUrl">复制链接</button>

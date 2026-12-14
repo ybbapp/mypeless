@@ -328,7 +328,7 @@ test('new download portal and QR modules stay CSP-safe (zero innerHTML, .style.,
   const dlHtml = fs.readFileSync(path.join(publicDir, 'downloads.html'), 'utf8');
   assert.doesNotMatch(dlHtml, /\sstyle=/i, 'downloads.html must not contain inline style attributes');
   const homeHtml = fs.readFileSync(path.join(publicDir, 'index.html'), 'utf8');
-  assert.match(homeHtml, /id="hero-qr-trigger"/);
+  assert.doesNotMatch(homeHtml, /id="hero-qr-trigger"/);
   assert.match(homeHtml, /id="download-qr-trigger"/);
   assert.match(homeHtml, /id="qr-modal"/);
 });

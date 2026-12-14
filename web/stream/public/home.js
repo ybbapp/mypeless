@@ -16,14 +16,12 @@ const copy = {
     'hero.cta': '下载 macOS 版',
     'hero.allPlatforms': '所有系统',
     'hero.releases': 'Releases',
-    'qr.scanEntry': '扫码下载',
     'qr.scanTitle': '扫码下载',
-    'qr.zoomHint': '点击放大',
-    'qr.modalTitle': '扫码下载 Mypeless',
-    'qr.modalDesc': '扫码后自动识别系统进入对应下载，也可手动切换 macOS / Windows / Android / iOS。',
+    'qr.modalTitle': '扫码下载',
+    'qr.modalDesc': '自动匹配系统，也可手动切换',
     'qr.openPortal': '打开下载页',
     'qr.copyUrl': '复制链接',
-    'qr.copiedUrl': '已复制链接',
+    'qr.copiedUrl': '已复制',
     'stage.app': '备忘录',
     'stage.dictate': '听写',
     'stage.polish': 'AI 润色',
@@ -108,14 +106,12 @@ const copy = {
     'hero.cta': 'Download for macOS',
     'hero.allPlatforms': 'All platforms',
     'hero.releases': 'Releases',
-    'qr.scanEntry': 'Scan QR',
-    'qr.scanTitle': 'Scan QR',
-    'qr.zoomHint': 'Click to zoom',
-    'qr.modalTitle': 'Scan to Download Mypeless',
-    'qr.modalDesc': 'Automatically detects your device OS on scan, or switch manually between macOS, Windows, Android, and iOS.',
-    'qr.openPortal': 'Open downloads',
+    'qr.scanTitle': 'QR',
+    'qr.modalTitle': 'Scan to download',
+    'qr.modalDesc': 'Auto-detects OS · Switchable',
+    'qr.openPortal': 'Open page',
     'qr.copyUrl': 'Copy link',
-    'qr.copiedUrl': 'Link copied',
+    'qr.copiedUrl': 'Copied',
     'stage.app': 'Notes',
     'stage.dictate': 'Dictate',
     'stage.polish': 'AI Polish',
@@ -447,10 +443,8 @@ function initInteractions() {
   });
 
   const portalUrl = downloadPortalUrl();
-  const heroQr = document.getElementById('hero-qr-canvas');
   const dlQr = document.getElementById('download-qr-canvas');
   const largeQr = document.getElementById('qr-large-canvas');
-  if (heroQr) renderQRCanvas(heroQr, portalUrl, { quietZone: 2 });
   if (dlQr) renderQRCanvas(dlQr, portalUrl, { quietZone: 2 });
   if (largeQr) renderQRCanvas(largeQr, portalUrl, { quietZone: 4 });
 
@@ -459,22 +453,18 @@ function initInteractions() {
 
   const qrModal = document.getElementById('qr-modal');
   const qrClose = document.getElementById('qr-modal-close');
-  let lastTrigger = null;
-  const openQR = trigger => {
+  const dlTrigger = document.getElementById('download-qr-trigger');
+  const openQR = () => {
     if (!qrModal) return;
-    lastTrigger = trigger;
     qrModal.hidden = false;
     qrClose?.focus();
   };
   const closeQR = () => {
     if (!qrModal) return;
     qrModal.hidden = true;
-    lastTrigger?.focus();
+    dlTrigger?.focus();
   };
-  ['hero-qr-trigger', 'download-qr-trigger'].forEach(id => {
-    const btn = document.getElementById(id);
-    btn?.addEventListener('click', () => openQR(btn));
-  });
+  dlTrigger?.addEventListener('click', openQR);
   qrClose?.addEventListener('click', closeQR);
   qrModal?.addEventListener('click', e => {
     if (e.target === qrModal) closeQR();
