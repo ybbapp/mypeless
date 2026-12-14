@@ -780,5 +780,22 @@
   "tray.settings": "设置",
   "tray.showCapsule": "显示胶囊",
   "tray.start": "开始听写",
-  "tray.stop": "停止录音"
+  "tray.stop": "停止录音",
+  "cluster.off": "关闭",
+  "cluster.hub": "设为主控",
+  "cluster.spoke": "加入集群",
+  "cluster.address": "主控地址（ws:// 或 wss://）",
+  "cluster.token": "配对码",
+  "cluster.online": "在线",
+  "cluster.offline": "离线",
+  "cluster.target": "控制 %[1]v",
+  "cluster.anchor": "相对于 %[1]v 排列",
+  "cluster.left": "左侧",
+  "cluster.right": "右侧",
+  "cluster.top": "上方",
+  "cluster.bottom": "下方",
+  "cluster.offset": "偏移 %[1]v 像素",
+  "cluster.angle": "方位角 %[1]v°",
+  "cluster.sync": "切换时同步剪贴板文本",
+  "cluster.apply": "应用集群设置"
 }
