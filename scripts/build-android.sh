@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+unset CGO_ENABLED
+
+install_after=0
+platform="${ANDROID_PLATFORM:-android}"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --install) install_after=1; shift ;;
+        --arm64) platform="android/arm64"; shift ;;
+        --platform) platform="$2"; shift 2 ;;
+        *) echo "Usage: $0 [--arm64] [--platform android|android/arm64] [--install]" >&2; exit 2 ;;
+    esac
+done
+
+version=$(awk -F'"' '/"version"[[:space:]]*:/ { print $4; exit }' mygo.json)
+if [[ -z "$version" ]]; then
+    echo "Error: failed to read version from mygo.json" >&2
+    exit 1
+fi
+
+if [[ -z "${JAVA_HOME:-}" ]]; then
+    for candidate in \
+        "/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home" \
+        "/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home" \
+        "/opt/homebrew/opt/openjdk/libexec/openjdk.jdk/Contents/Home"; do
+        if [[ -d "$candidate" ]]; then
+            JAVA_HOME="$candidate"
+            break
+        fi
+    done
+    if [[ -z "${JAVA_HOME:-}" ]] && command -v /usr/libexec/java_home >/dev/null 2>&1; then
+        JAVA_HOME=$(/usr/libexec/java_home -v 17+ 2>/dev/null || true)
+    fi
+fi
+if [[ -n "${JAVA_HOME:-}" ]]; then
+    export JAVA_HOME
+    export PATH="$JAVA_HOME/bin:$PATH"
+fi
+
+if [[ -z "${ANDROID_HOME:-}" && -d "$HOME/Library/Android/sdk" ]]; then
+    export ANDROID_HOME="$HOME/Library/Android/sdk"
+fi
+if [[ -z "${ANDROID_HOME:-}" || ! -d "${ANDROID_HOME}" ]]; then
+    echo "Error: ANDROID_HOME not found (expected ~/Library/Android/sdk)." >&2
+    exit 1
+fi
+export PATH="$ANDROID_HOME/platform-tools:$PATH"
+
+if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
+    latest_ndk=$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)
+    if [[ -n "$latest_ndk" ]]; then
+        export ANDROID_NDK_HOME="$latest_ndk"
+    fi
+fi
+
+go tool mygo build -platform "$platform" -version "$version" ./cmd/mobile
+
+android_dir="build/android"
+apk="$android_dir/mypeless-remote-${version}.apk"
+aab="$android_dir/mypeless-remote-${version}.aab"
+if [[ ! -f "$apk" ]]; then
+    apk=$(ls "$android_dir"/*.apk 2>/dev/null | head -n 1 || true)
+fi
+if [[ -z "$apk" || ! -f "$apk" ]]; then
+    echo "Error: missing Android APK in $android_dir" >&2
+    exit 1
+fi
+
+# Optionally re-sign with persistent local release keystore (never committed to git).
+signing_dir="${XDG_CONFIG_HOME:-$HOME/.config}/mypeless/android"
+signing_env="$signing_dir/signing.env"
+if [[ -f "$signing_env" ]]; then
+    # shellcheck disable=SC1090
+    source "$signing_env"
+fi
+if [[ -n "${MYGO_ANDROID_KEYSTORE_PATH:-}" && -f "${MYGO_ANDROID_KEYSTORE_PATH}" && -n "${MYGO_ANDROID_KEYSTORE_PASSWORD:-}" ]]; then
+    apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+    if [[ -n "$apksigner" && -x "$apksigner" ]]; then
+        key_alias="${MYGO_ANDROID_KEY_ALIAS:-mypeless}"
+        key_pass="${MYGO_ANDROID_KEY_PASSWORD:-$MYGO_ANDROID_KEYSTORE_PASSWORD}"
+        "$apksigner" sign \
+            --ks "$MYGO_ANDROID_KEYSTORE_PATH" \
+            --ks-key-alias "$key_alias" \
+            --ks-pass "pass:${MYGO_ANDROID_KEYSTORE_PASSWORD}" \
+            --key-pass "pass:${key_pass}" \
+            "$apk"
+        "$apksigner" verify --print-certs "$apk"
+    fi
+fi
+
+ls -lh "$apk" "$aab" 2>/dev/null || ls -lh "$apk"
+
+if [[ "$install_after" == "1" ]]; then
+    adb install -r "$apk"
+fi

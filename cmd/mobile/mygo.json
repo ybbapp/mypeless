@@ -1,11 +1,13 @@
 {
   "name": "Mypeless Remote",
   "slug": "mypeless-remote",
-  "identifier": "dev.ybbapp.mypeless.remote",
-  "version": "0.1.9",
+  "identifier": "com.ybbapp.mypeless.remote",
+  "version": "0.2.1",
+  "out": "../../build",
   "icon": "../../icon/app.png",
   "ios": {
-    "buildNumber": "1",
+    "distribution": "development",
+    "buildNumber": "201",
     "orientations": ["portrait"],
     "infoPlist": {
       "NSCameraUsageDescription": "扫描电脑上的 Mypeless 配对二维码。",
@@ -15,7 +17,7 @@
     }
   },
   "android": {
-    "versionCode": 109,
+    "versionCode": 201,
     "minSdk": 26,
     "permissions": ["INTERNET", "ACCESS_NETWORK_STATE", "CAMERA", "RECORD_AUDIO", "VIBRATE"]
   }

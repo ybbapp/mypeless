@@ -19,6 +19,12 @@ tag="v${version}"
 ./scripts/package-macos.sh
 REQUIRE_WIN_INSTALLER=1 ./scripts/build-windows.sh
 
+android_apk=""
+if [[ -d "${ANDROID_HOME:-$HOME/Library/Android/sdk}" ]]; then
+    ./scripts/build-android.sh
+    android_apk="build/android/mypeless-remote-${version}.apk"
+fi
+
 package_dir="build/darwin-${arch}"
 dmg="$package_dir/mypeless-${version}-${arch}.dmg"
 archive="$package_dir/mypeless-${version}-darwin-${arch}.tar.gz"
@@ -54,6 +60,9 @@ binary_assets=(
     "$win_install_ps1"
     "$win_exe"
 )
+if [[ -n "$android_apk" && -f "$android_apk" ]]; then
+    binary_assets+=("$android_apk")
+fi
 shopt -s nullglob
 for delta in "$win_dir"/*.delta; do
     binary_assets+=("$delta")

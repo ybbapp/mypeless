@@ -124,7 +124,7 @@ func (remote *app) pairingPage() {
 				}
 				row(func() { button(room.origin+" · "+room.code[26:], func() { remote.link.Set(link); remote.pair() }) })
 			}
-			ui.Text("Mypeless Mobile v" + mobileVersion).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			ui.Text("Mypeless Mobile v" + currentMobileVersion()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 		})
 	})
 }
@@ -133,7 +133,7 @@ func (remote *app) preferences() {
 	ui.Text(remote.info.HostName).Style(s.FontSize(24), s.FontWeight(s.Bold))
 	ui.Text("当前连接  " + remote.info.ConnectedIP)
 	ui.Text("局域网  " + strings.Join(remote.info.LocalIPs, " · "))
-	ui.Text("手机端 " + mobileVersion + "   电脑端 " + remote.info.AppVersion)
+	ui.Text("手机端 v" + currentMobileVersion() + "   电脑端 " + remote.info.AppVersion)
 	ui.Text("双指滚动或轻击右键 · 双击按住拖拽 · 长按左右滑动切换应用")
 	row(func() { button("断开连接", remote.disconnect) })
 }

@@ -8,9 +8,20 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/egoist/mygo"
 )
 
-const mobileVersion = "0.1.9"
+const mobileVersion = "0.2.1"
+
+func currentMobileVersion() string {
+	if mygo.App != nil {
+		if v := strings.TrimSpace(mygo.App.Version()); v != "" {
+			return v
+		}
+	}
+	return mobileVersion
+}
 
 type requirements struct {
 	MinMobileVersion, LatestMobileVersion, MinAppVersion string
@@ -65,9 +76,10 @@ func older(current, required string) bool {
 
 func (versions requirements) banners(info event) []string {
 	var messages []string
-	if older(mobileVersion, versions.MinMobileVersion) {
+	ver := currentMobileVersion()
+	if older(ver, versions.MinMobileVersion) {
 		messages = append(messages, "手机端版本过旧，请更新 Mypeless App")
-	} else if older(mobileVersion, versions.LatestMobileVersion) {
+	} else if older(ver, versions.LatestMobileVersion) {
 		messages = append(messages, "手机端有新版本 "+versions.LatestMobileVersion+"，请更新")
 	}
 	if info.UpdateReadyVersion != "" {
