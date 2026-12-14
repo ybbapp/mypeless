@@ -2,6 +2,15 @@ import { FRAME_BYTES } from './pcm.js';
 import { roomFor, signalProtocol } from './room.js';
 import { allowCandidate, lanSDP } from './lan.js';
 import {
+  CHALLENGE_TIMEOUT_MS,
+  accessStateFor,
+  buildOfferMessage,
+  classifySocketClose,
+  loadOrCreateDeviceIdentity,
+  parseAccessMessage,
+  parseChallengeMessage,
+} from './device-auth.js';
+import {
   CAPTION_MAX_LINES,
   computeCaptionLineMetrics,
   createCaptionController,
@@ -23,11 +32,13 @@ import {
   deriveThemeToggleMeta,
   deriveViewModel,
   extractDeviceName,
+  extractSelectedRemoteLanIP,
   formatHomeScreenTitle,
   formatHostInfo,
   formatPageTitle,
   frameLevel,
   fullscreenTipText,
+  isNonAutoReconnectPhase,
   isStandaloneDisplayMode,
   parsePairingInput,
   readAutoBlackoutPref,
@@ -36,6 +47,7 @@ import {
   readThemePref,
   removeSavedHost,
   renderConnectedHost,
+  resolveConnectedHostIP,
   smoothLevel,
   themeColorForState,
   toggleTheme,
@@ -176,6 +188,7 @@ function safeLocalStorage() {
 
 let id = null;
 let session = null;
+let deviceIdentityPromise = null;
 let currentTheme = readThemePref(safeLocalStorage());
 let phase = 'idle';
 let statusDetail = '正在准备连接…';
@@ -567,7 +580,7 @@ function readCode() {
 
 function updateMeterStateText() {
   const target = el('meter-state');
-  if (!session || phase === 'idle' || phase === 'disconnected' || phase === 'replaced' || phase === 'gesture') {
+  if (!session || phase === 'idle' || phase === 'disconnected' || isNonAutoReconnectPhase(phase)) {
     target.textContent = '未开启';
   } else if (phase === 'connecting') {
     target.textContent = '准备中';
@@ -1324,7 +1337,98 @@ function setMuted(current, muted) {
   render();
 }
 
+function getDeviceIdentity() {
+  if (!deviceIdentityPromise) {
+    deviceIdentityPromise = loadOrCreateDeviceIdentity({
+      storage: safeLocalStorage(),
+      cryptoObj: globalThis.crypto,
+      userAgent: navigator.userAgent,
+    });
+  }
+  return deviceIdentityPromise;
+}
+
+function clearChallengeWaiter(current) {
+  if (!current?.challengeWaiter) return;
+  const waiter = current.challengeWaiter;
+  current.challengeWaiter = null;
+  clearTimeout(waiter.timer);
+  waiter.resolve('');
+}
+
+function requestChallenge(current, peer, timeoutMs = CHALLENGE_TIMEOUT_MS) {
+  clearChallengeWaiter(current);
+  if (session !== current || current.peer !== peer || current.ws?.readyState !== WebSocket.OPEN) {
+    return Promise.resolve('');
+  }
+  return new Promise(resolve => {
+    const waiter = {
+      peer,
+      resolve,
+      timer: setTimeout(() => {
+        if (current.challengeWaiter === waiter) {
+          current.challengeWaiter = null;
+          resolve('');
+        }
+      }, timeoutMs),
+    };
+    current.challengeWaiter = waiter;
+    signal(current, { type: 'hello' });
+  });
+}
+
+function refreshPeerHostInfo(current, peer) {
+  if (session !== current || current.peer !== peer || !peer.hostInfo) return;
+  const info = peer.hostInfo;
+  const remoteIP = peer.selectedRemoteIP;
+  peer.hostText = formatHostInfo(info, { remoteIP });
+  const deviceName = extractDeviceName(info, { remoteIP });
+  const resolvedIP = resolveConnectedHostIP(info, { remoteIP });
+  if (deviceName) {
+    applyDeviceTitle(deviceName);
+    if (id) {
+      upsertSavedHost(safeLocalStorage(), {
+        id,
+        hostName: info.hostName,
+        ip: resolvedIP,
+        localIPs: info.localIPs,
+        deviceName,
+        updatedAt: Date.now(),
+      });
+    }
+  }
+  renderHostInfo();
+}
+
+function attachIceRouteListener(current, peer) {
+  const iceTransport = peer.pc?.sctp?.transport?.iceTransport;
+  if (!iceTransport || peer.iceTransportBound === iceTransport || typeof iceTransport.addEventListener !== 'function') {
+    return;
+  }
+  peer.iceTransportBound = iceTransport;
+  iceTransport.addEventListener('selectedcandidatepairchange', () => {
+    void probeSelectedRemoteIP(current, peer);
+  });
+}
+
+async function probeSelectedRemoteIP(current, peer) {
+  if (session !== current || current.peer !== peer || typeof peer.pc?.getStats !== 'function') return;
+  attachIceRouteListener(current, peer);
+  try {
+    const report = await peer.pc.getStats();
+    if (session !== current || current.peer !== peer) return;
+    const nextIP = extractSelectedRemoteLanIP(report);
+    if (nextIP !== peer.selectedRemoteIP) {
+      peer.selectedRemoteIP = nextIP;
+      refreshPeerHostInfo(current, peer);
+    }
+  } catch {
+    // Ignore transient getStats failures.
+  }
+}
+
 function closePeer(current) {
+  clearChallengeWaiter(current);
   const peer = current.peer;
   current.peer = null;
   clearTimeout(peer?.timer);
@@ -1372,6 +1476,10 @@ async function startPeer(current, { includeVideo = true } = {}) {
     videoStream: null,
     includeVideo: withVideo,
     videoFallback: null,
+    hostInfo: null,
+    hostText: '',
+    selectedRemoteIP: '',
+    iceTransportBound: null,
   };
   peer.videoFallback = createVideoOfferFallbackGuard({
     includeVideo: withVideo,
@@ -1422,6 +1530,13 @@ async function startPeer(current, { includeVideo = true } = {}) {
       statusDetail = liveDetailFor(current);
       render();
       if (wakeLockController.enabled) void keepAwake({ resetRetries: true });
+      void probeSelectedRemoteIP(current, peer);
+    }
+  };
+  pc.oniceconnectionstatechange = () => {
+    if (current.peer !== peer) return;
+    if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+      void probeSelectedRemoteIP(current, peer);
     }
   };
   pcm.onopen = () => {
@@ -1436,10 +1551,13 @@ async function startPeer(current, { includeVideo = true } = {}) {
     statusDetail = liveDetailFor(current);
     render();
     if (wakeLockController.enabled) void keepAwake({ resetRetries: true });
+    void probeSelectedRemoteIP(current, peer);
   };
   pcm.onclose = () => {
     if (current.peer !== peer) return;
+    peer.hostInfo = null;
     peer.hostText = '';
+    peer.selectedRemoteIP = '';
     renderHostInfo();
     resetRemoteUiState();
     resetCaptionState();
@@ -1458,6 +1576,7 @@ async function startPeer(current, { includeVideo = true } = {}) {
     if (current.peer !== peer) return;
     setMuted(current, current.muted);
     screenController.setConnected(Boolean(id && phase === 'connected'));
+    void probeSelectedRemoteIP(current, peer);
   };
   control.onmessage = ({ data }) => {
     if (current.peer !== peer) return;
@@ -1465,21 +1584,9 @@ async function startPeer(current, { includeVideo = true } = {}) {
       const message = JSON.parse(data);
       if (message.type === 'mute' && typeof message.muted === 'boolean') setMuted(current, message.muted);
       if (message.type === 'host-info' && (pcm.readyState === 'connecting' || pcm.readyState === 'open')) {
-        peer.hostText = formatHostInfo(message);
-        const deviceName = extractDeviceName(message);
-        if (deviceName) {
-          applyDeviceTitle(deviceName);
-          if (id) {
-            upsertSavedHost(safeLocalStorage(), {
-              id,
-              hostName: message.hostName,
-              localIPs: message.localIPs,
-              deviceName,
-              updatedAt: Date.now(),
-            });
-          }
-        }
-        renderHostInfo();
+        peer.hostInfo = message;
+        refreshPeerHostInfo(current, peer);
+        void probeSelectedRemoteIP(current, peer);
       }
       if (message.type === 'caption' && (pcm.readyState === 'connecting' || pcm.readyState === 'open')) {
         handleCaptionMessage(message);
@@ -1528,10 +1635,16 @@ async function startPeer(current, { includeVideo = true } = {}) {
     } catch { /* Ignore malformed control messages. */ }
   };
   await pc.setLocalDescription(await pc.createOffer());
-  if (current.peer === peer) {
-    signal(current, { type: 'offer', sdp: lanSDP(pc.localDescription.sdp, true) });
-    peer.videoFallback.armOfferTimeout();
-  }
+  if (session !== current || current.peer !== peer) return;
+  const filteredSdp = lanSDP(pc.localDescription.sdp, true);
+  const identity = await getDeviceIdentity();
+  if (session !== current || current.peer !== peer) return;
+  const challenge = identity.supportsSigning ? await requestChallenge(current, peer) : '';
+  if (session !== current || current.peer !== peer) return;
+  const offerMessage = await buildOfferMessage({ sdp: filteredSdp, identity, challenge });
+  if (session !== current || current.peer !== peer) return;
+  signal(current, offerMessage);
+  peer.videoFallback.armOfferTimeout();
 }
 
 async function onSignal(current, message) {
@@ -1566,9 +1679,13 @@ function openSocket(current) {
   const openTimeout = setTimeout(() => ws.close(), 10000);
   let keepalive;
   let lastSignal;
+  let wsOpened = false;
   ws.onopen = () => {
     clearTimeout(openTimeout);
     if (session !== current) { ws.close(); return; }
+    wsOpened = true;
+    current.preOpenFailures = 0;
+    current.accessAction = '';
     hasConnectedOnce = true;
     current.retry = 1000;
     lastSignal = Date.now();
@@ -1588,19 +1705,81 @@ function openSocket(current) {
   let messages = Promise.resolve();
   ws.onmessage = ({ data }) => {
     lastSignal = Date.now();
+    let parsed;
+    try {
+      parsed = JSON.parse(data);
+    } catch {
+      return;
+    }
+    if (session !== current || current.ws !== ws) return;
+    const accessMsg = parseAccessMessage(parsed);
+    if (accessMsg) {
+      current.accessAction = accessMsg.action;
+      const stopState = accessStateFor(accessMsg.action);
+      stop({ reset: false });
+      setStatus(stopState.phase, stopState.detail);
+      return;
+    }
+    const challenge = parseChallengeMessage(parsed);
+    if (challenge) {
+      const waiter = current.challengeWaiter;
+      if (waiter) {
+        current.challengeWaiter = null;
+        clearTimeout(waiter.timer);
+        waiter.resolve(challenge);
+      }
+      return;
+    }
     messages = messages.then(() => {
-      if (session === current && current.ws === ws) return onSignal(current, JSON.parse(data));
+      if (session === current && current.ws === ws) return onSignal(current, parsed);
     }).catch(() => {});
   };
-  ws.onclose = ({ code }) => {
+  ws.onclose = ({ code, reason }) => {
     clearTimeout(openTimeout);
     clearInterval(keepalive);
+    clearChallengeWaiter(current);
     if (session !== current || current.ws !== ws) return;
     current.ws = null;
-    if (code === 4001) {
+    const immediate = classifySocketClose({
+      code,
+      reason,
+      opened: wsOpened,
+      accessAction: current.accessAction,
+    });
+    if (immediate.stop) {
       stop({ reset: false });
-      setStatus('replaced', '已有另一个网页连上了你的 Mac，点下方「切回本页连接」可接管');
+      setStatus(immediate.phase, immediate.detail);
       return;
+    }
+    if (!wsOpened) {
+      current.preOpenFailures = (current.preOpenFailures ?? 0) + 1;
+      if (current.preOpenFailures >= 2 && typeof fetch === 'function') {
+        void fetch('/api/health', { cache: 'no-store' })
+          .then(res => res.ok)
+          .catch(() => false)
+          .then(healthOk => {
+            if (session !== current || current.ws) return;
+            const decision = classifySocketClose({
+              code,
+              reason,
+              opened: false,
+              accessAction: current.accessAction,
+              consecutivePreOpenFailures: current.preOpenFailures,
+              healthOk,
+            });
+            if (decision.stop) {
+              stop({ reset: false });
+              setStatus(decision.phase, decision.detail);
+              return;
+            }
+            if (!healthy(current)) {
+              setStatus('waiting', '网络短暂波动，正在自动恢复连接…');
+            }
+            current.timer = setTimeout(() => openSocket(current), current.retry);
+            current.retry = Math.min(2 * current.retry, 10000);
+          });
+        return;
+      }
     }
     if (!healthy(current)) {
       setStatus('waiting', '网络短暂波动，正在自动恢复连接…');
@@ -1666,6 +1845,9 @@ async function start({ auto = false } = {}) {
     micEnded: false,
     auto,
     includeVideo: true,
+    preOpenFailures: 0,
+    accessAction: '',
+    challengeWaiter: null,
   };
   setStatus('connecting', '正在开启手机麦克风…');
 
@@ -2270,7 +2452,7 @@ document.addEventListener('visibilitychange', () => {
       current.retry = 1000;
       openSocket(current);
     }
-  } else if (id && !manualDisconnect && phase !== 'replaced' && phase !== 'gesture') {
+  } else if (id && !manualDisconnect && !isNonAutoReconnectPhase(phase)) {
     void start({ auto: true });
   }
 });
@@ -2282,7 +2464,7 @@ window.addEventListener('focus', () => {
 });
 
 window.addEventListener('pageshow', event => {
-  if (event.persisted && id && !session && !manualDisconnect && phase !== 'replaced') {
+  if (event.persisted && id && !session && !manualDisconnect && !isNonAutoReconnectPhase(phase)) {
     void start({ auto: true });
   }
 });
@@ -2296,7 +2478,7 @@ window.addEventListener('hashchange', () => {
 
 window.addEventListener('pagehide', () => {
   stop({ reset: true });
-  if (phase !== 'replaced') phase = 'disconnected';
+  if (!isNonAutoReconnectPhase(phase)) phase = 'disconnected';
 });
 
 showPage({ autoConnect: true });

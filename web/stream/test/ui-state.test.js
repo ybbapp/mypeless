@@ -38,6 +38,7 @@ import {
   deriveViewModel,
   exitFullscreenSafe,
   extractDeviceName,
+  extractSelectedRemoteLanIP,
   formatHomeScreenTitle,
   formatHostInfo,
   formatPageTitle,
@@ -46,6 +47,7 @@ import {
   getFullscreenElement,
   isFullscreenActive,
   isFullscreenSupported,
+  isNonAutoReconnectPhase,
   isStandaloneDisplayMode,
   normalizeTheme,
   parsePairingInput,
@@ -56,6 +58,8 @@ import {
   removeSavedHost,
   renderConnectedHost,
   requestFullscreenSafe,
+  resolveConnectedHostIP,
+  sanitizeLanIP,
   smoothLevel,
   themeColorForState,
   toggleTheme,
@@ -84,6 +88,132 @@ test('host-info ignores invalid strings, markup, non-LAN IPs and unrelated messa
   assert.equal(formatHostInfo({ type: 'host-info', localIPs: '192.168.1.10' }), '');
   assert.equal(formatHostInfo({ type: 'mute', hostName: 'elm.local' }), '');
   assert.equal(formatHostInfo(null), '');
+});
+
+test('host-info prioritizes connectedIP over getStats remoteCandidate.address over localIPs[0] and ignores mDNS/non-LAN', () => {
+  // 1. Mac-reported connectedIP wins over both Web getStats remoteIP and localIPs[0].
+  assert.equal(
+    formatHostInfo(
+      {
+        type: 'host-info',
+        hostName: 'studio.local',
+        localIPs: ['10.99.0.1', '192.168.1.10'],
+        connectedIP: '192.168.1.55',
+      },
+      { remoteIP: '192.168.1.88' },
+    ),
+    '已连接 Mac：studio.local · 192.168.1.55',
+  );
+
+  // 2. When connectedIP is absent or invalid, Web getStats remoteCandidate.address wins over localIPs[0].
+  assert.equal(
+    formatHostInfo(
+      {
+        type: 'host-info',
+        hostName: 'studio.local',
+        localIPs: ['10.99.0.1', '192.168.1.10'],
+        connectedIP: '8.8.8.8',
+      },
+      { remoteIP: '192.168.1.88' },
+    ),
+    '已连接 Mac：studio.local · 192.168.1.88',
+  );
+
+  // 3. When both connectedIP and remoteIP are missing/invalid (e.g. mDNS), falls back to first valid LAN IP or hostname-only.
+  assert.equal(
+    formatHostInfo(
+      {
+        type: 'host-info',
+        hostName: 'studio.local',
+        localIPs: ['100.64.0.1', '192.168.1.10'],
+      },
+      { remoteIP: 'abcd-1234.local' },
+    ),
+    '已连接 Mac：studio.local · 192.168.1.10',
+  );
+  assert.equal(
+    formatHostInfo(
+      {
+        type: 'host-info',
+        hostName: 'studio.local',
+        localIPs: ['8.8.8.8'],
+        connectedIP: '127.0.0.1',
+      },
+      { remoteIP: 'uuid.local' },
+    ),
+    '已连接 Mac：studio.local',
+  );
+
+  // 4. extractSelectedRemoteLanIP reads selectedCandidatePair -> remoteCandidate.address (and legacy .ip), rejecting mDNS/non-LAN.
+  const reportByTransport = new Map([
+    ['t1', { id: 't1', type: 'transport', selectedCandidatePairId: 'pair-2' }],
+    ['pair-1', { id: 'pair-1', type: 'candidate-pair', state: 'succeeded', nominated: true, remoteCandidateId: 'rc-1' }],
+    ['pair-2', { id: 'pair-2', type: 'candidate-pair', state: 'succeeded', nominated: true, remoteCandidateId: 'rc-2' }],
+    ['rc-1', { id: 'rc-1', type: 'remote-candidate', address: '10.0.0.5' }],
+    ['rc-2', { id: 'rc-2', type: 'remote-candidate', address: '192.168.50.12' }],
+  ]);
+  assert.equal(extractSelectedRemoteLanIP(reportByTransport), '192.168.50.12');
+
+  const reportByNominatedFallback = [
+    { id: 'pair-1', type: 'candidate-pair', state: 'succeeded', nominated: true, remoteCandidateId: 'rc-legacy' },
+    { id: 'rc-legacy', type: 'remote-candidate', ip: '172.16.8.9' },
+  ];
+  assert.equal(extractSelectedRemoteLanIP(reportByNominatedFallback), '172.16.8.9');
+
+  const reportMdns = [
+    { id: 't1', type: 'transport', selectedCandidatePairId: 'pair-1' },
+    { id: 'pair-1', type: 'candidate-pair', state: 'succeeded', remoteCandidateId: 'rc-mdns' },
+    { id: 'rc-mdns', type: 'remote-candidate', address: '12345678-abcd.local' },
+  ];
+  assert.equal(extractSelectedRemoteLanIP(reportMdns), '');
+
+  assert.equal(sanitizeLanIP('192.168.1.20'), '192.168.1.20');
+  assert.equal(sanitizeLanIP('127.0.0.1'), '');
+  assert.equal(sanitizeLanIP('abc.local'), '');
+  assert.equal(
+    resolveConnectedHostIP({ type: 'host-info', localIPs: ['10.0.0.1'], connectedIP: '192.168.2.9' }),
+    '192.168.2.9',
+  );
+  assert.equal(
+    extractDeviceName({ type: 'host-info', hostName: '', localIPs: ['10.0.0.1'], connectedIP: '192.168.2.9' }),
+    '192.168.2.9',
+  );
+
+  // 5. Live route update refreshes both status card and OLED host text.
+  const statusCard = Object.seal({ textContent: '', hidden: true });
+  const oledHint = Object.seal({ textContent: '', hidden: true });
+  renderConnectedHost(
+    'connected',
+    formatHostInfo({ type: 'host-info', hostName: 'elm.local', localIPs: ['10.0.0.1'], connectedIP: '192.168.1.40' }),
+    statusCard,
+    oledHint,
+  );
+  assert.equal(statusCard.textContent, '已连接 Mac：elm.local · 192.168.1.40');
+  assert.equal(oledHint.textContent, '已连接 Mac：elm.local · 192.168.1.40');
+  renderConnectedHost(
+    'connected',
+    formatHostInfo({ type: 'host-info', hostName: 'elm.local', localIPs: ['10.0.0.1'], connectedIP: '192.168.1.77' }),
+    statusCard,
+    oledHint,
+  );
+  assert.equal(statusCard.textContent, '已连接 Mac：elm.local · 192.168.1.77');
+  assert.equal(oledHint.textContent, '已连接 Mac：elm.local · 192.168.1.77');
+});
+
+test('deriveViewModel supports access-pending, access-denied, access-kicked, and room-busy terminal phases', () => {
+  for (const phase of ['access-pending', 'access-denied', 'access-kicked', 'room-busy']) {
+    assert.equal(isNonAutoReconnectPhase(phase), true, `phase=${phase} must stop auto-reconnect`);
+    const vm = deriveViewModel({ phase, hasConnectedOnce: true });
+    assert.equal(vm.showPrimaryAction, true, `phase=${phase} must allow manual reconnect`);
+    assert.equal(vm.primaryDisabled, false);
+    assert.equal(vm.primaryLabel, '重新连接');
+    assert.equal(vm.showLiveControls, false);
+    assert.equal(vm.showBlackoutButton, false);
+    assert.equal(canEnterBlackout({ phase }), false, `phase=${phase} must block OLED blackout`);
+  }
+  assert.equal(isNonAutoReconnectPhase('connected'), false);
+  assert.equal(isNonAutoReconnectPhase('waiting'), false);
+  assert.equal(isNonAutoReconnectPhase('disconnected'), false);
 });
 
 test('status card and OLED show host info as text only while connected', () => {
@@ -804,7 +934,14 @@ test('public assets stay CSP-safe and preserve LAN-only protocol invariants', ()
   assert.match(app, /allowCandidate\(/);
   assert.match(app, /lanSDP\(/);
   assert.match(app, /new WebSocket\(url, \[signalProtocol, current\.id\]\)/);
-  assert.match(app, /code === 4001/);
+  assert.match(app, /classifySocketClose\(/);
+  assert.match(app, /parseAccessMessage\(/);
+  assert.match(app, /parseChallengeMessage\(/);
+  assert.match(app, /buildOfferMessage\(/);
+  assert.match(app, /extractSelectedRemoteLanIP\(/);
+  const deviceAuthMod = readFileSync(new URL('../public/device-auth.js', import.meta.url), 'utf8');
+  assert.match(deviceAuthMod, /code === 4001/);
+  assert.doesNotMatch(deviceAuthMod, /\.style\.|\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/);
 });
 
 test('manifest.webmanifest exists, is valid JSON, and configures standalone pure-black PWA without start_url or hardcoded titles', () => {
@@ -1210,6 +1347,7 @@ test('worker routes / to index.html, /m and /mic to mic.html, and all referenced
     '/home.js',
     '/style.css',
     '/app.js',
+    '/device-auth.js',
     '/caption.js',
     '/ui-state.js',
     '/pcm.js',

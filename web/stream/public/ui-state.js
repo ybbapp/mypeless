@@ -792,7 +792,7 @@ function sanitizeHostName(raw) {
   return name.length > 0 && name.length <= 253 && HOST_NAME_RE.test(name) ? name : '';
 }
 
-function sanitizeLanIP(raw) {
+export function sanitizeLanIP(raw) {
   return typeof raw === 'string' && raw === raw.trim() &&
     IPV4_RE.test(raw) && !raw.startsWith('127.') && lanAddress(raw)
     ? raw
@@ -804,17 +804,65 @@ function extractFirstLanIP(localIPs) {
   return localIPs.find(value => Boolean(sanitizeLanIP(value))) ?? '';
 }
 
+export function extractSelectedRemoteLanIP(report) {
+  if (!report) return '';
+  const entries = typeof report.values === 'function'
+    ? Array.from(report.values())
+    : Array.isArray(report)
+      ? report
+      : [];
+  if (!entries.length) return '';
+
+  const byId = new Map();
+  let selectedPairId = '';
+  for (const stat of entries) {
+    if (!stat || typeof stat !== 'object') continue;
+    if (typeof stat.id === 'string' && stat.id) {
+      byId.set(stat.id, stat);
+    }
+    if (stat.type === 'transport' && typeof stat.selectedCandidatePairId === 'string' && stat.selectedCandidatePairId) {
+      selectedPairId = stat.selectedCandidatePairId;
+    }
+  }
+
+  let pair = selectedPairId ? byId.get(selectedPairId) : null;
+  if (!pair) {
+    pair = entries.find(
+      stat => stat?.type === 'candidate-pair'
+        && stat.state === 'succeeded'
+        && (stat.selected === true || stat.nominated === true),
+    ) ?? null;
+  }
+  if (!pair || typeof pair.remoteCandidateId !== 'string') return '';
+
+  const remoteCandidate = byId.get(pair.remoteCandidateId);
+  if (!remoteCandidate) return '';
+  const rawAddress = typeof remoteCandidate.address === 'string' && remoteCandidate.address
+    ? remoteCandidate.address
+    : typeof remoteCandidate.ip === 'string'
+      ? remoteCandidate.ip
+      : '';
+  return sanitizeLanIP(rawAddress);
+}
+
+export function resolveConnectedHostIP(info, { remoteIP = '' } = {}) {
+  if (info?.type !== 'host-info') return '';
+  return sanitizeLanIP(info.connectedIP)
+    || sanitizeLanIP(remoteIP)
+    || extractFirstLanIP(info.localIPs);
+}
+
 function stripLocalSuffix(host) {
   if (!host) return '';
   const stripped = host.replace(/\.local\.?$/i, '').trim();
   return stripped.length > 0 && stripped.length <= 253 && HOST_NAME_RE.test(stripped) ? stripped : '';
 }
 
-export function extractDeviceName(info) {
+export function extractDeviceName(info, { remoteIP = '' } = {}) {
   if (info?.type !== 'host-info') return '';
   const shortHost = stripLocalSuffix(sanitizeHostName(info.hostName));
   if (shortHost) return shortHost;
-  return extractFirstLanIP(info.localIPs);
+  return resolveConnectedHostIP(info, { remoteIP });
 }
 
 export function formatPageTitle(deviceName) {
@@ -898,12 +946,25 @@ export function removeSavedHost(storage, id) {
   return next;
 }
 
-export function formatHostInfo(info) {
+export function formatHostInfo(info, { remoteIP = '' } = {}) {
   if (info?.type !== 'host-info') return '';
   const host = sanitizeHostName(info.hostName);
-  const ip = extractFirstLanIP(info.localIPs);
+  const ip = resolveConnectedHostIP(info, { remoteIP });
   const details = [host, ip].filter(Boolean).join(' · ');
   return details ? `已连接 Mac：${details}` : '';
+}
+
+const NON_AUTO_RECONNECT_PHASES = new Set([
+  'replaced',
+  'access-pending',
+  'access-denied',
+  'access-kicked',
+  'room-busy',
+  'gesture',
+]);
+
+export function isNonAutoReconnectPhase(phase) {
+  return NON_AUTO_RECONNECT_PHASES.has(phase);
 }
 
 export function renderConnectedHost(phase, hostText, ...targets) {
@@ -1049,6 +1110,78 @@ export function deriveViewModel({
       statusLabel: '已断开',
       showPrimaryAction: true,
       primaryLabel: '切回本页连接',
+      primaryDisabled: false,
+      primaryVariant: 'attention',
+      showLiveControls: false,
+      showBlackoutButton: false,
+      muteLabel: '暂停静音',
+      showDisconnect: false,
+      showResumeBanner: false,
+      resumeBannerLabel,
+      ...wakeMeta,
+    };
+  }
+
+  if (phase === 'access-pending') {
+    return {
+      tone: 'warn',
+      statusLabel: '等待 Mac 批准',
+      showPrimaryAction: true,
+      primaryLabel: '重新连接',
+      primaryDisabled: false,
+      primaryVariant: 'attention',
+      showLiveControls: false,
+      showBlackoutButton: false,
+      muteLabel: '暂停静音',
+      showDisconnect: false,
+      showResumeBanner: false,
+      resumeBannerLabel,
+      ...wakeMeta,
+    };
+  }
+
+  if (phase === 'access-denied') {
+    return {
+      tone: 'muted',
+      statusLabel: '连接被拒绝',
+      showPrimaryAction: true,
+      primaryLabel: '重新连接',
+      primaryDisabled: false,
+      primaryVariant: 'primary',
+      showLiveControls: false,
+      showBlackoutButton: false,
+      muteLabel: '暂停静音',
+      showDisconnect: false,
+      showResumeBanner: false,
+      resumeBannerLabel,
+      ...wakeMeta,
+    };
+  }
+
+  if (phase === 'access-kicked') {
+    return {
+      tone: 'warn',
+      statusLabel: '已被 Mac 断开',
+      showPrimaryAction: true,
+      primaryLabel: '重新连接',
+      primaryDisabled: false,
+      primaryVariant: 'attention',
+      showLiveControls: false,
+      showBlackoutButton: false,
+      muteLabel: '暂停静音',
+      showDisconnect: false,
+      showResumeBanner: false,
+      resumeBannerLabel,
+      ...wakeMeta,
+    };
+  }
+
+  if (phase === 'room-busy') {
+    return {
+      tone: 'warn',
+      statusLabel: '已有其他手机连接',
+      showPrimaryAction: true,
+      primaryLabel: '重新连接',
       primaryDisabled: false,
       primaryVariant: 'attention',
       showLiveControls: false,
