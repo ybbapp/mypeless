@@ -1,12 +1,10 @@
 package stt
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -15,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
@@ -43,6 +42,9 @@ type OMLXRecommendedModel struct {
 
 // OMLXModelInfo represents a model currently available on the local oMLX server.
 type OMLXModelInfo struct {
+	Loaded    bool   `json:"loaded"`
+	SizeBytes int64  `json:"size_bytes"`
+	Path      string `json:"path"`
 	ID        string `json:"id"`
 	ModelType string `json:"model_type"`
 	OwnedBy   string `json:"owned_by"`
@@ -63,18 +65,28 @@ type OMLXDownloadTask struct {
 
 // OMLXStatus summarizes local oMLX installation, running state, models, and downloads.
 type OMLXStatus struct {
-	SupportedPlatform bool
-	Installed         bool
-	InstallPath       string
-	Running           bool
-	PortConflict      bool
-	BaseURL           string
-	HasLocalAPIKey    bool
-	NeedsAPIKey       bool
-	STTModels         []OMLXModelInfo
-	AllModels         []OMLXModelInfo
-	Downloads         []OMLXDownloadTask
-	Error             string
+	CLIPath                string
+	ManagedRunning         bool
+	ManagedPID             int
+	ManagedBaseURL         string
+	ManagedConfig          OMLXManagedConfig
+	ManagedLogPath         string
+	SystemOMLXDetected     bool
+	SystemOMLXBaseURL      string
+	SystemOMLXHasKey       bool
+	SystemOMLXPortConflict bool
+	SupportedPlatform      bool
+	Installed              bool
+	InstallPath            string
+	Running                bool
+	PortConflict           bool
+	BaseURL                string
+	HasLocalAPIKey         bool
+	NeedsAPIKey            bool
+	STTModels              []OMLXModelInfo
+	AllModels              []OMLXModelInfo
+	Downloads              []OMLXDownloadTask
+	Error                  string
 }
 
 // OMLXProgress reports step-by-step progress during automated installation & setup.
@@ -133,12 +145,19 @@ func OMLXRecommendedModels() []OMLXRecommendedModel {
 
 // OMLXManager detects, launches, installs, and manages models on local oMLX.
 type OMLXManager struct {
+	configMu      sync.Mutex
+	processMu     sync.Mutex
+	child         *os.Process
+	exited        chan struct{}
+	lifetime      context.Context
+	cancel        context.CancelFunc
 	secrets       domain.SecretStore
 	client        *http.Client
 	homeDir       func() (string, error)
 	releasesAPI   string
 	macOSMajorFn  func() int
 	detectInstall func(home string) string
+	systemApp     string
 }
 
 // NewOMLXManager constructs a local oMLX manager.
@@ -148,13 +167,16 @@ func NewOMLXManager(secrets domain.SecretStore, opts ...Option) *OMLXManager {
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
+	lifetime, cancel := context.WithCancel(context.Background())
 	return &OMLXManager{
+		lifetime: lifetime, cancel: cancel,
 		secrets:       secrets,
 		client:        client,
 		homeDir:       os.UserHomeDir,
 		releasesAPI:   omlxReleasesAPI,
 		macOSMajorFn:  detectMacOSMajor,
 		detectInstall: defaultDetectOMLXInstall,
+		systemApp:     "/Applications/oMLX.app",
 	}
 }
 
@@ -165,275 +187,6 @@ func (m *OMLXManager) home() string {
 	}
 	dir, _ := fn()
 	return dir
-}
-
-func (m *OMLXManager) resolveEndpointAndKey(ctx context.Context, baseURL, credKey string) (*url.URL, string, bool, error) {
-	omlxDir := ""
-	if h := m.home(); h != "" {
-		omlxDir = filepath.Join(h, ".omlx")
-	}
-	fallback := fmt.Sprintf("http://127.0.0.1:%d/v1", readOMLXPort(omlxDir))
-	base, err := parseEndpoint(baseURL, fallback)
-	if err != nil {
-		return nil, "", false, err
-	}
-	localKey := ""
-	if isLoopback(base) {
-		localKey = readLocalOMLXAPIKey(omlxDir)
-	}
-	key := ""
-	if m.secrets != nil && strings.TrimSpace(credKey) != "" {
-		if raw, err := m.secrets.Get(ctx, credKey); err == nil {
-			key = strings.TrimSpace(string(raw))
-		}
-	}
-	if key == "" {
-		key = localKey
-	}
-	return base, key, localKey != "", nil
-}
-
-func defaultDetectOMLXInstall(home string) string {
-	candidates := []string{"/Applications/oMLX.app"}
-	if home != "" {
-		candidates = append(candidates,
-			filepath.Join(home, "Applications", "oMLX.app"),
-			filepath.Join(home, ".omlx", "bin", "omlx"),
-		)
-	}
-	for _, p := range candidates {
-		if _, err := os.Stat(p); err == nil {
-			return p
-		}
-	}
-	if bin, err := exec.LookPath("omlx"); err == nil {
-		return bin
-	}
-	return ""
-}
-
-func looksLikeOMLXAuthJSON(body []byte) bool {
-	var env struct {
-		Error *struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-		} `json:"error"`
-	}
-	return json.Unmarshal(body, &env) == nil && env.Error != nil && (env.Error.Message != "" || env.Error.Type != "")
-}
-
-// Detect probes whether oMLX is installed, running, authenticated, and what STT models are ready.
-func (m *OMLXManager) Detect(ctx context.Context, baseURL, credKey string) OMLXStatus {
-	status := OMLXStatus{
-		SupportedPlatform: runtime.GOOS == "darwin" && runtime.GOARCH == "arm64",
-	}
-	home := m.home()
-	if detect := m.detectInstall; detect != nil {
-		status.InstallPath = detect(home)
-		status.Installed = status.InstallPath != ""
-	}
-	base, key, hasLocalKey, err := m.resolveEndpointAndKey(ctx, baseURL, credKey)
-	if err != nil {
-		status.Error = err.Error()
-		return status
-	}
-	status.BaseURL = strings.TrimRight(base.String(), "/")
-	status.HasLocalAPIKey = hasLocalKey
-
-	probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	defer cancel()
-
-	modelsURL := endpointAt(base, "/v1", openAIRoute, "/models")
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, modelsURL.String(), nil)
-	if err != nil {
-		status.Error = err.Error()
-		return status
-	}
-	if key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
-	}
-	resp, err := m.client.Do(req)
-	if err != nil {
-		return status
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return status
-	}
-
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		if looksLikeOMLXAuthJSON(body) {
-			status.Running = true
-			status.NeedsAPIKey = true
-		} else {
-			// Another non-oMLX service is listening on this port.
-			status.PortConflict = true
-		}
-		return status
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		// Unrelated service returning 404/500 on /v1/models.
-		status.PortConflict = true
-		return status
-	}
-
-	var decoded struct {
-		Object string          `json:"object"`
-		Data   []OMLXModelInfo `json:"data"`
-	}
-	if err := json.Unmarshal(body, &decoded); err != nil || decoded.Data == nil {
-		// e.g. Casdoor or another web app returning HTML 200 OK on port 8000.
-		status.PortConflict = true
-		return status
-	}
-	// Confirm oMLX identity via either object=="list"/owned_by=="omlx" or valid oMLX admin tasks/status JSON.
-	tasks, tasksOK := m.fetchDownloads(probeCtx, base, key)
-	isOMLX := tasksOK || strings.EqualFold(decoded.Object, "list")
-	if !isOMLX {
-		for _, item := range decoded.Data {
-			if strings.EqualFold(item.OwnedBy, "omlx") {
-				isOMLX = true
-				break
-			}
-		}
-	}
-	if !isOMLX {
-		status.PortConflict = true
-		return status
-	}
-
-	status.Running = true
-	status.AllModels = decoded.Data
-	for _, item := range decoded.Data {
-		if strings.EqualFold(strings.TrimSpace(item.ModelType), "audio_stt") {
-			status.STTModels = append(status.STTModels, item)
-		}
-	}
-	status.Downloads = tasks
-	return status
-}
-
-func (m *OMLXManager) fetchDownloads(ctx context.Context, base *url.URL, key string) ([]OMLXDownloadTask, bool) {
-	tasksURL := *base
-	tasksURL.Path = "/admin/api/hf/tasks"
-	tasksURL.RawPath = ""
-	tasksURL.RawQuery = ""
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tasksURL.String(), nil)
-	if err != nil {
-		return nil, false
-	}
-	if key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
-	}
-	resp, err := m.client.Do(req)
-	if err != nil {
-		return nil, false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, false
-	}
-	var payload struct {
-		Tasks []OMLXDownloadTask `json:"tasks"`
-	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&payload) != nil || payload.Tasks == nil {
-		return nil, false
-	}
-	return payload.Tasks, true
-}
-
-// StartServer launches an already-installed oMLX app or CLI and waits until the local server responds.
-func (m *OMLXManager) StartServer(ctx context.Context, baseURL, credKey string) error {
-	if runtime.GOOS != "darwin" {
-		return fmt.Errorf("oMLX auto-start is only supported on macOS Apple Silicon")
-	}
-	installPath := ""
-	if m.detectInstall != nil {
-		installPath = m.detectInstall(m.home())
-	}
-	if installPath == "" {
-		return fmt.Errorf("oMLX is not installed")
-	}
-	var cmd *exec.Cmd
-	if strings.HasSuffix(installPath, ".app") {
-		cmd = exec.CommandContext(ctx, "open", "-g", "-a", installPath)
-	} else {
-		cmd = exec.CommandContext(ctx, installPath, "start")
-	}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("start oMLX: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	return m.waitForServer(ctx, baseURL, credKey, 25*time.Second)
-}
-
-func (m *OMLXManager) waitForServer(ctx context.Context, baseURL, credKey string, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if st := m.Detect(ctx, baseURL, credKey); st.Running {
-			return nil
-		}
-		timer := time.NewTimer(600 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
-	}
-	return fmt.Errorf("timed out waiting for oMLX server to start")
-}
-
-// DownloadModel triggers a HuggingFace model download inside oMLX and verifies a JSON acknowledgement.
-func (m *OMLXManager) DownloadModel(ctx context.Context, baseURL, credKey, repoID string) error {
-	repoID = strings.TrimSpace(repoID)
-	if repoID == "" {
-		return fmt.Errorf("%w: empty model repository ID", domain.ErrInvalidConfig)
-	}
-	base, key, _, err := m.resolveEndpointAndKey(ctx, baseURL, credKey)
-	if err != nil {
-		return err
-	}
-	target := *base
-	target.Path = "/admin/api/hf/download"
-	target.RawPath = ""
-	target.RawQuery = ""
-	body, _ := json.Marshal(map[string]string{"repo_id": repoID})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
-	}
-	resp, err := m.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("oMLX download request failed: %w", err)
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("oMLX rejected download (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
-	}
-	var ack struct {
-		Success bool `json:"success"`
-		Task    *struct {
-			TaskID string `json:"task_id"`
-		} `json:"task"`
-		Error string `json:"error"`
-	}
-	if err := json.Unmarshal(raw, &ack); err != nil || (!ack.Success && (ack.Task == nil || ack.Task.TaskID == "")) {
-		if ack.Error != "" {
-			return fmt.Errorf("oMLX download error: %s", ack.Error)
-		}
-		return fmt.Errorf("endpoint %s did not return an oMLX download response (another service may be using this port)", base.Host)
-	}
-	return nil
 }
 
 type githubReleaseAsset struct {
@@ -482,47 +235,15 @@ func detectMacOSMajor() int {
 	return n
 }
 
-func findFreeLocalPort(startPort int) int {
-	for port := startPort; port < startPort+100; port++ {
-		ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-		if err == nil {
-			_ = ln.Close()
-			return port
-		}
-	}
-	return startPort
-}
-
-func ensureOMLXPortSetting(omlxDir string, port int) error {
-	if omlxDir == "" {
+func (m *OMLXManager) InstallSystemOMLX(ctx context.Context, onProgress func(OMLXProgress)) error {
+	if m.detectInstall(m.home()) != "" {
 		return nil
 	}
-	if err := os.MkdirAll(omlxDir, 0o700); err != nil {
-		return err
+	for _, path := range []string{m.systemApp, filepath.Join(m.home(), "Applications/oMLX.app")} {
+		if _, err := os.Lstat(path); err == nil {
+			return fmt.Errorf("oMLX already installed at %s; update it manually", path)
+		}
 	}
-	path := filepath.Join(omlxDir, "settings.json")
-	cfg := map[string]any{}
-	if raw, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(raw, &cfg)
-	}
-	srv, ok := cfg["server"].(map[string]any)
-	if !ok || srv == nil {
-		srv = map[string]any{}
-	}
-	srv["port"] = port
-	cfg["server"] = srv
-	out, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, out, 0o600)
-}
-
-// InstallAndConfigure downloads the official oMLX macOS DMG from GitHub Releases,
-// installs oMLX.app into /Applications (or ~/Applications), avoids port conflicts
-// automatically if port 8000 is occupied by another service, launches oMLX, waits
-// for the server to come up, and optionally starts downloading defaultRepoID.
-func (m *OMLXManager) InstallAndConfigure(ctx context.Context, baseURL, credKey, defaultRepoID string, onProgress func(OMLXProgress)) error {
 	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
 		return fmt.Errorf("oMLX requires macOS on Apple Silicon")
 	}
@@ -532,20 +253,8 @@ func (m *OMLXManager) InstallAndConfigure(ctx context.Context, baseURL, credKey,
 		}
 	}
 
-	// If default port 8000 is occupied by another non-oMLX service (e.g. Casdoor),
-	// pre-configure oMLX to a free local port so launch succeeds immediately.
-	if strings.TrimSpace(baseURL) == "" {
-		if cur := m.Detect(ctx, baseURL, credKey); cur.PortConflict {
-			freePort := findFreeLocalPort(8001)
-			omlxDir := filepath.Join(m.home(), ".omlx")
-			if err := ensureOMLXPortSetting(omlxDir, freePort); err == nil {
-				emit("port", fmt.Sprintf("Port 8000 is in use by another app; configured oMLX to port %d", freePort), 2)
-			}
-		}
-	}
-
 	// Step 1: Query latest official GitHub release
-	emit("release", "1/5 Fetching latest official oMLX release...", 5)
+	emit("release", "Fetching latest official oMLX release...", 5)
 	apiURL := m.releasesAPI
 	if apiURL == "" {
 		apiURL = omlxReleasesAPI
@@ -556,7 +265,7 @@ func (m *OMLXManager) InstallAndConfigure(ctx context.Context, baseURL, credKey,
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "Mypeless-oMLX-Installer")
-	dlClient := &http.Client{Timeout: 0} // bounded by ctx
+	dlClient := &http.Client{Transport: m.client.Transport}
 	resp, err := dlClient.Do(req)
 	if err != nil {
 		return fmt.Errorf("fetch oMLX release info: %w", err)
@@ -588,14 +297,17 @@ func (m *OMLXManager) InstallAndConfigure(ctx context.Context, baseURL, credKey,
 	}
 	defer os.RemoveAll(tmpDir)
 	dmgPath := filepath.Join(tmpDir, filepath.Base(asset.Name))
-	emit("download", fmt.Sprintf("2/5 Downloading %s...", asset.Name), 6)
+	started := time.Now()
+	emit("download", fmt.Sprintf("Downloading %s...", asset.Name), 5)
 	if err := downloadFileWithProgress(ctx, dlClient, asset.BrowserDownloadURL, dmgPath, asset.Size, func(done, total int64) {
-		pct := 10.0
-		detail := fmt.Sprintf("2/5 %s (%.1f MB)", asset.Name, float64(done)/(1024*1024))
+		pct := -1.0
+		mb := float64(done) / (1024 * 1024)
+		speed := mb / time.Since(started).Seconds()
+		detail := fmt.Sprintf("%s (%.1f MB · %.1f MB/s)", asset.Name, mb, speed)
 		if total > 0 {
 			ratio := float64(done) / float64(total)
 			pct = 5.0 + ratio*75.0
-			detail = fmt.Sprintf("2/5 %s (%.0f / %.0f MB · %.0f%%)", asset.Name, float64(done)/(1024*1024), float64(total)/(1024*1024), ratio*100)
+			detail = fmt.Sprintf("%s (%.1f / %.1f MB · %.1f MB/s · %.0f%%)", asset.Name, mb, float64(total)/(1024*1024), speed, ratio*100)
 		}
 		emit("download", detail, pct)
 	}); err != nil {
@@ -603,7 +315,7 @@ func (m *OMLXManager) InstallAndConfigure(ctx context.Context, baseURL, credKey,
 	}
 
 	// Step 3: Mount DMG, copy oMLX.app to /Applications (or ~/Applications), unmount
-	emit("install", "3/5 Mounting installer and copying oMLX.app...", 84)
+	emit("install", "Mounting installer and copying oMLX.app...", 84)
 	mountDir := filepath.Join(tmpDir, "mnt")
 	if err := os.MkdirAll(mountDir, 0o700); err != nil {
 		return err
@@ -620,7 +332,7 @@ func (m *OMLXManager) InstallAndConfigure(ctx context.Context, baseURL, credKey,
 	if _, err := os.Stat(srcApp); err != nil {
 		return fmt.Errorf("oMLX.app not found inside DMG")
 	}
-	destApp := "/Applications/oMLX.app"
+	destApp := m.systemApp
 	if err := copyAppBundle(ctx, srcApp, destApp); err != nil {
 		homeApps := filepath.Join(m.home(), "Applications")
 		_ = os.MkdirAll(homeApps, 0o755)
@@ -630,33 +342,56 @@ func (m *OMLXManager) InstallAndConfigure(ctx context.Context, baseURL, credKey,
 		}
 	}
 
-	// Step 4: Launch oMLX and wait for local server
-	emit("start", "4/5 Launching oMLX local server...", 92)
-	if out, err := exec.CommandContext(ctx, "open", "-g", "-a", destApp).CombinedOutput(); err != nil {
-		return fmt.Errorf("launch oMLX.app: %w (%s)", err, strings.TrimSpace(string(out)))
-	}
-	if err := m.waitForServer(ctx, baseURL, credKey, 35*time.Second); err != nil {
+	emit("done", "oMLX is installed.", 100)
+	return nil
+}
+
+func (m *OMLXManager) InstallAndConfigure(ctx context.Context, baseURL, credKey, defaultRepoID string, onProgress func(OMLXProgress)) error {
+	err := m.InstallSystemOMLX(ctx, func(progress OMLXProgress) {
+		if onProgress != nil && progress.Stage != "done" {
+			onProgress(progress)
+		}
+	})
+	if err != nil {
 		return err
 	}
-
-	// Step 5: Kick off recommended STT model download if requested
+	if onProgress != nil {
+		onProgress(OMLXProgress{"start", "Starting managed oMLX...", 92})
+	}
+	cfg, err := m.StartManagedServer(ctx)
+	if err != nil {
+		return err
+	}
 	if strings.TrimSpace(defaultRepoID) != "" {
-		emit("model", fmt.Sprintf("5/5 Starting model download (%s)...", defaultRepoID), 97)
-		if err := m.DownloadModel(ctx, baseURL, credKey, defaultRepoID); err != nil {
-			return fmt.Errorf("oMLX installed, but model download failed: %w", err)
+		if onProgress != nil {
+			onProgress(OMLXProgress{"model", "Starting model download...", 97})
+		}
+		base, _ := url.Parse(omlxURL(cfg.Port))
+		if err = m.engine().adminAction(ctx, base, bearer(cfg.APIKey), http.MethodPost, "hf/download", defaultRepoID); err != nil {
+			return err
 		}
 	}
-	emit("done", "oMLX is installed and running.", 100)
+	if onProgress != nil {
+		onProgress(OMLXProgress{"done", "oMLX is installed and running.", 100})
+	}
 	return nil
 }
 
 func copyAppBundle(ctx context.Context, src, dst string) error {
-	_ = os.RemoveAll(dst)
-	cmd := exec.CommandContext(ctx, "ditto", src, dst)
+	stage, err := os.MkdirTemp(filepath.Dir(dst), ".mypeless-install-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+	app := filepath.Join(stage, "oMLX.app")
+	cmd := exec.CommandContext(ctx, "ditto", src, app)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("ditto %s -> %s: %w (%s)", src, dst, err, strings.TrimSpace(string(out)))
 	}
-	return nil
+	if _, err = os.Lstat(dst); !os.IsNotExist(err) {
+		return fmt.Errorf("cannot replace existing %s", dst)
+	}
+	return os.Rename(app, dst)
 }
 
 func downloadFileWithProgress(ctx context.Context, client *http.Client, rawURL, dstPath string, expectedSize int64, onChunk func(done, total int64)) error {
@@ -705,6 +440,9 @@ func downloadFileWithProgress(ctx context.Context, client *http.Client, rawURL, 
 			return readErr
 		}
 	}
+	if onChunk != nil {
+		onChunk(written, total)
+	}
 	return file.Close()
 }
 
@@ -722,15 +460,15 @@ func OMLXAISetupPrompt(lang domain.Language, modelID, repoID string) string {
 
 1. 检查是否已安装 oMLX（/Applications/oMLX.app 或 ~/.omlx/bin/omlx）：
    - 如果未安装，请从官方 GitHub Releases（%s）按当前 macOS 版本下载对应的 .dmg 安装包（macOS 26/27 选 *macos26*.dmg，macOS 15 选 *macos15*.dmg），挂载后安装 oMLX.app 到 /Applications/。
-2. 检查默认 8000 端口是否被其他服务占用：如果被占用，请在 ~/.omlx/settings.json 中把 server.port 改为空闲端口（如 8001）。然后启动 oMLX（open -a oMLX 或 omlx start），确认本地服务已在 http://127.0.0.1:<port>/v1 正常运行，并确认 ~/.omlx/.api_key 已生成。
-3. 使用 ~/.omlx/.api_key 作为 Bearer Token，通过 POST /admin/api/hf/download 下载开源 STT 模型：%s（备选：mlx-community/Qwen3-ASR-0.6B-8bit 或 mlx-community/SenseVoiceSmall），轮询 GET /admin/api/hf/tasks 直到完成。
+2. 从 Mypeless 启动托管服务，使用独立配置和共享模型目录 ~/.omlx/models，不修改 ~/.omlx/settings.json。
+3. 使用托管服务的 Bearer Token，通过 POST /admin/api/hf/download 下载开源 STT 模型：%s（备选：mlx-community/Qwen3-ASR-0.6B-8bit 或 mlx-community/SenseVoiceSmall），轮询 GET /admin/api/hf/tasks 直到完成。
 4. 用 GET /v1/models 确认模型 ID %q 已就绪（model_type 为 audio_stt），并做一次简短的 POST /v1/audio/transcriptions 验证可正常返回 JSON，最后卸载测试模型释放显存并告诉我端口号和结果。`, omlxReleasesURL, repoID, modelID)
 	}
 	return fmt.Sprintf(`Please install and configure the local open-source oMLX speech recognition server on this Apple Silicon Mac for Mypeless:
 
 1. Check if oMLX is already installed (/Applications/oMLX.app or ~/.omlx/bin/omlx):
    - If not installed, download the matching official macOS .dmg from %s (*macos26*.dmg for macOS 26/27, *macos15*.dmg for macOS 15), mount it, and copy oMLX.app to /Applications/.
-2. Check if port 8000 is occupied by another service; if so, set server.port in ~/.omlx/settings.json to a free port (e.g. 8001). Launch oMLX (open -a oMLX or omlx start), verify http://127.0.0.1:<port>/v1/models returns JSON, and confirm ~/.omlx/.api_key exists.
-3. Using ~/.omlx/.api_key as Bearer token, download the open-source STT model %s via POST /admin/api/hf/download (alternatives: mlx-community/Qwen3-ASR-0.6B-8bit or mlx-community/SenseVoiceSmall) and wait until GET /admin/api/hf/tasks completes.
+2. Start the managed server in Mypeless using private settings and shared ~/.omlx/models. Do not modify ~/.omlx/settings.json.
+3. Using the managed Bearer token, download the open-source STT model %s via POST /admin/api/hf/download (alternatives: mlx-community/Qwen3-ASR-0.6B-8bit or mlx-community/SenseVoiceSmall) and wait until GET /admin/api/hf/tasks completes.
 4. Verify model ID %q appears in GET /v1/models with model_type "audio_stt", run a quick smoke test against POST /v1/audio/transcriptions, unload the model afterward, and report the port and result.`, omlxReleasesURL, repoID, modelID)
 }

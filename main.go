@@ -183,7 +183,9 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	localMonitor := audio.NewLevelMonitor()
 	micMonitor := phonemic.NewRouterLevelMonitor(localMonitor, phoneMic)
 	historyPlayer := audio.NewPlayer()
+	omlxMgr := stt.NewOMLXManager(secrets)
 	app.OnBeforeQuit(func(*mygo.QuitEvent) {
+		omlxMgr.Close()
 		micMonitor.Stop()
 		historyPlayer.Stop()
 	})
@@ -193,7 +195,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		MicMonitor:         micMonitor,
 		HistoryAudioPlayer: historyPlayer,
 		PhoneMic:           phoneMic,
-		OMLX:               stt.NewOMLXManager(secrets),
+		OMLX:               omlxMgr,
 		WatchAudioDevices: func(watchCtx context.Context) <-chan struct{} {
 			return watchMicrophones(watchCtx, audio.WatchDevices(watchCtx), phoneMic.WatchDevices(watchCtx))
 		},
@@ -268,6 +270,19 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	}()
 	if !ctrl.Snapshot().Settings.StartMinimized {
 		showMain()
+	}
+	if speech := ctrl.Snapshot().Settings.STT; speech.Provider == domain.STTOMLX && speech.OMLXMode == "managed" {
+		go func() {
+			if !omlxMgr.ManagedConfig().AutoStart {
+				return
+			}
+			status := omlxMgr.Detect(ctx, "", speech.CredentialKey)
+			if status.CLIPath != "" && !status.ManagedRunning {
+				if _, err := omlxMgr.StartManagedServer(ctx); err != nil {
+					log.Printf("auto-start managed oMLX: %v", err)
+				}
+			}
+		}()
 	}
 	return nil
 }

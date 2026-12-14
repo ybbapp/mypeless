@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
 )
@@ -37,6 +41,7 @@ func TestOMLXTranscribeAndAutoKey(t *testing.T) {
 		_, _ = w.Write([]byte(`{"text":"测试 update progress 入库","language":"zh"}`))
 	}))
 	defer server.Close()
+	writeSystemPort(t, home, server)
 
 	engine := NewOMLX(nil, WithHTTPClient(server.Client()))
 	engine.homeDir = func() (string, error) { return home, nil }
@@ -88,6 +93,18 @@ func TestOMLXTranscribeAndAutoKey(t *testing.T) {
 	}
 	if gotLang != "zh" {
 		t.Errorf("language = %q, want zh", gotLang)
+	}
+}
+
+func writeSystemPort(t *testing.T, home string, server *httptest.Server) {
+	t.Helper()
+	dir := filepath.Join(home, ".omlx")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	data := fmt.Sprintf(`{"server":{"port":%d}}`, server.Listener.Addr().(*net.TCPAddr).Port)
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(data), 0600); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -154,7 +171,9 @@ func TestOMLXManagerDetectAndDownload(t *testing.T) {
 	defer server.Close()
 
 	mgr := NewOMLXManager(nil, WithHTTPClient(server.Client()))
-	mgr.homeDir = func() (string, error) { return t.TempDir(), nil }
+	home := t.TempDir()
+	writeSystemPort(t, home, server)
+	mgr.homeDir = func() (string, error) { return home, nil }
 	mgr.detectInstall = func(string) string { return "/Applications/oMLX.app" }
 
 	st := mgr.Detect(context.Background(), server.URL+"/v1", "")
@@ -184,18 +203,280 @@ func TestOMLXDetectRejectsNonOMLXHTMLServer(t *testing.T) {
 	defer server.Close()
 
 	mgr := NewOMLXManager(nil, WithHTTPClient(server.Client()))
-	mgr.homeDir = func() (string, error) { return t.TempDir(), nil }
+	home := t.TempDir()
+	writeSystemPort(t, home, server)
+	mgr.homeDir = func() (string, error) { return home, nil }
 	mgr.detectInstall = func(string) string { return "" }
 
 	st := mgr.Detect(context.Background(), server.URL+"/v1", "")
 	if st.Running || st.Installed {
 		t.Fatalf("HTML server must not be detected as running/installed oMLX: %+v", st)
 	}
-	if !st.PortConflict {
+	if !st.PortConflict || !st.SystemOMLXPortConflict {
 		t.Fatalf("expected PortConflict=true when another service answers on port: %+v", st)
 	}
 	if err := mgr.DownloadModel(context.Background(), server.URL+"/v1", "", "mlx-community/Qwen3-ASR-1.7B-4bit"); err == nil {
 		t.Fatalf("expected DownloadModel to reject HTML 200 response from non-oMLX server")
+	}
+}
+
+func TestOMLXFakeCLI(t *testing.T) {
+	if os.Getenv("MYPELESS_TEST_CLI") != "yes" {
+		return
+	}
+	args := os.Args[3:]
+	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "args"), []byte(strings.Join(args, "\n")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	flags := map[string]string{}
+	for index := 2; index+1 < len(args); index += 2 {
+		flags[args[index]] = args[index+1]
+	}
+	t.Fatal(http.ListenAndServe("127.0.0.1:"+flags["--port"], http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		if req.Header.Get("Authorization") != "Bearer "+flags["--api-key"] {
+			writer.WriteHeader(401)
+			return
+		}
+		fmt.Fprint(writer, `{"data":[{"id":"speech","model_type":"audio_stt"}]}`)
+	})))
+}
+
+func TestOMLXManaged(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("MYPELESS_TEST_CLI", "yes")
+	t.Setenv("TEST_BINARY", os.Args[0])
+	cli := filepath.Join(home, "omlx-cli")
+	if err := os.WriteFile(cli, []byte("#!/bin/sh\nexec \"$TEST_BINARY\" -test.run=^TestOMLXFakeCLI$ -- \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewOMLXManager(nil)
+	mgr.detectInstall = func(string) string { return cli }
+	defer mgr.Close()
+	cfg := mgr.ManagedConfig()
+	if cfg.Port < 18765 || len(cfg.APIKey) != 32 || cfg.ModelDir != filepath.Join(home, ".omlx/models") || !cfg.AutoStart || cfg.IdleTimeoutSeconds != 60 {
+		t.Fatal("bad defaults")
+	}
+	busy := httptest.NewServer(http.NotFoundHandler())
+	defer busy.Close()
+	cfg.Port = busy.Listener.Addr().(*net.TCPAddr).Port
+	cfg.HTTPProxy = "http://localhost:8080"
+	cfg.HFEndpoint = "https://mirror.invalid"
+	cfg.IdleTimeoutSeconds = 17
+	if _, err := mgr.SaveManagedConfig(cfg); err != nil || mgr.ManagedConfig() != cfg {
+		t.Fatal("save", err)
+	}
+	next, err := mgr.RegenerateManagedAPIKey()
+	if err != nil || next.APIKey == cfg.APIKey {
+		t.Fatal("rotate", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	started, err := mgr.StartManagedServer(ctx)
+	if err != nil || started.Port == cfg.Port {
+		t.Fatal("start", err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(home, "args"))
+	base := filepath.Join(home, "Library/Application Support/Mypeless/omlx")
+	for _, pair := range []string{"serve\n--headless", "--base-path\n" + base, "--model-dir\n" + cfg.ModelDir, "--api-key\n" + next.APIKey, "--port\n" + fmt.Sprint(started.Port), "--hf-endpoint\n" + cfg.HFEndpoint, "--http-proxy\n" + cfg.HTTPProxy, "--https-proxy\n" + cfg.HTTPProxy} {
+		if !strings.Contains(string(raw), pair) {
+			t.Fatal("missing CLI argument", strings.Split(pair, "\n")[0])
+		}
+	}
+	settings, _ := os.ReadFile(filepath.Join(base, "settings.json"))
+	if !strings.Contains(string(settings), `"idle_timeout_seconds": 17`) {
+		t.Fatal("idle timeout")
+	}
+	pid := mgr.managedPID()
+	if pid <= 1 {
+		t.Fatal("missing managed PID")
+	}
+	other := NewOMLXManager(nil)
+	other.detectInstall = mgr.detectInstall
+	if reused, err := other.StartManagedServer(ctx); err != nil || reused != started || other.managedPID() != pid {
+		t.Fatal("reuse failed", err)
+	}
+	if _, err = mgr.RestartManagedServer(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if mgr.managedPID() == pid {
+		t.Fatal("restart reused original PID")
+	}
+	if err = mgr.StopManagedServer(ctx); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", started.Port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener.Close()
+	if _, err = os.Stat(mgr.pidPath()); !os.IsNotExist(err) {
+		t.Fatal("stale PID file")
+	}
+	if err = writePrivateJSON(mgr.pidPath(), os.Getpid()); err != nil {
+		t.Fatal(err)
+	}
+	if mgr.managedPID() != 0 {
+		t.Fatal("unrelated process accepted")
+	}
+	if _, err = os.Stat(filepath.Join(home, ".omlx/settings.json")); !os.IsNotExist(err) {
+		t.Fatal("system settings touched")
+	}
+}
+
+func TestOMLXRefusesAliasedSystemDirectory(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	mgr := NewOMLXManager(nil)
+	private := managedDir(home)
+	system := filepath.Join(home, ".omlx")
+	for _, dir := range []string{system, filepath.Dir(private)} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(system, private); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.RegenerateManagedAPIKey(); err == nil {
+		t.Fatal("accepted aliased directory")
+	}
+	mgr.Close()
+	if files, err := os.ReadDir(system); err != nil || len(files) != 0 {
+		t.Fatal("system directory changed", err)
+	}
+}
+
+func TestOMLXAdminAndImport(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	system := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		if req.Header.Get("Authorization") != "Bearer external" {
+			t.Error("wrong external key")
+		}
+		fmt.Fprint(writer, `{"data":[{"id":"other","owned_by":"omlx"}]}`)
+	}))
+	defer system.Close()
+	writeSystemPort(t, home, system)
+	if err := os.WriteFile(filepath.Join(home, ".omlx/.api_key"), []byte("external"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewOMLXManager(nil)
+	ctx := t.Context()
+	base, key, err := mgr.ImportSystemOMLX(ctx)
+	if err != nil || base != system.URL+"/v1" || key != "external" {
+		t.Fatal("import", err)
+	}
+	cfg := mgr.ManagedConfig()
+	target := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		if req.Header.Get("Authorization") != "Bearer "+cfg.APIKey {
+			t.Error("wrong managed key")
+		}
+		switch req.Method + " " + req.URL.Path {
+		case "GET /v1/models":
+			fmt.Fprint(writer, `{"data":[{"id":"speech","model_type":"audio_stt"}]}`)
+		case "GET /admin/api/models":
+			fmt.Fprint(writer, `{"models":[{"id":"speech","loaded":true}]}`)
+		case "GET /admin/api/hf/models":
+			fmt.Fprint(writer, `{"models":[{"name":"speech","size_bytes":123,"path":"/models/speech"}]}`)
+		case "POST /admin/api/hf/download", "POST /admin/api/hf/cancel/job", "POST /admin/api/hf/retry/job", "DELETE /admin/api/hf/models/job", "POST /admin/api/models/job/unload":
+			fmt.Fprint(writer, `{"success":true}`)
+		case "POST /v1/audio/transcriptions":
+			fmt.Fprint(writer, `{"text":""}`)
+		default:
+			writer.WriteHeader(403)
+		}
+	}))
+	defer target.Close()
+	cfg.Port = target.Listener.Addr().(*net.TCPAddr).Port
+	if _, err = mgr.SaveManagedConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	status := mgr.Detect(ctx, target.URL, "")
+	if !status.ManagedRunning || !status.SystemOMLXDetected || !status.SystemOMLXHasKey || len(status.STTModels) != 1 || !status.STTModels[0].Loaded || status.STTModels[0].SizeBytes != 123 || status.STTModels[0].Path == "" {
+		t.Fatal("bad detection")
+	}
+	for _, action := range []func(context.Context, string, string, string) error{mgr.DownloadModel, mgr.CancelDownload, mgr.RetryDownload, mgr.DeleteModel, mgr.UnloadModel} {
+		if err = action(ctx, target.URL, "", "job"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = NewOMLX(nil).TestConnection(ctx, domain.STTConfig{OMLXMode: "managed", Model: "speech"}); err != nil {
+		t.Fatal(err)
+	}
+	_, headers, err := NewOMLX(testSecrets{"stt.omlx": "stored"}).connection(ctx, domain.STTConfig{OMLXMode: "managed"})
+	if err != nil || headers.Get("Authorization") != "Bearer stored" {
+		t.Fatal("default keychain priority")
+	}
+	for _, endpoint := range []string{"http://localhost:1/v1", fmt.Sprintf("https://other.invalid:%d/v1", cfg.Port)} {
+		_, headers, err = NewOMLX(nil).connection(ctx, domain.STTConfig{BaseURL: endpoint})
+		if err != nil || headers.Get("Authorization") != "" {
+			t.Fatal("local key leaked")
+		}
+	}
+}
+
+func TestOMLXInstallSystem(t *testing.T) {
+	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
+		t.Skip("macOS installer")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", home)
+	for name, script := range map[string]string{"hdiutil": `if [ "$1" = attach ]; then /bin/mkdir "$6/oMLX.app"; fi`, "ditto": `/bin/cp -R "$1" "$2"`} {
+		if err := os.WriteFile(filepath.Join(home, name), []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/release" {
+			fmt.Fprintf(writer, `{"assets":[{"name":"test.dmg","browser_download_url":"http://%s/file"}]}`, req.Host)
+			return
+		}
+		fmt.Fprint(writer, "installer")
+	}))
+	defer server.Close()
+	mgr := NewOMLXManager(nil, WithHTTPClient(server.Client()))
+	mgr.releasesAPI = server.URL + "/release"
+	mgr.macOSMajorFn = func() int { return 26 }
+	mgr.detectInstall = func(string) string { return "" }
+	mgr.systemApp = filepath.Join(home, "missing/oMLX.app")
+	progress := false
+	if err := mgr.InstallSystemOMLX(t.Context(), func(event OMLXProgress) {
+		if strings.Contains(event.Detail, "MB/s") && strings.Contains(event.Detail, "100%") {
+			progress = true
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(home, "Applications/oMLX.app")); err != nil || !progress {
+		t.Fatal("installation or progress missing", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".omlx")); !os.IsNotExist(err) {
+		t.Fatal("installer touched user data")
+	}
+}
+
+func TestOMLXConnectionErrors(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, tc := range []struct {
+		code       int
+		body, want string
+	}{{200, "<html>", "not oMLX"}, {200, `{"object":"list","data":[{"id":"other","owned_by":"openai"}]}`, "not oMLX"}, {401, "{}", "API Key"}, {200, `{"data":[{"id":"speech","model_type":"audio_stt"}]}`, "HTTP 200, Content-Type: text/html"}} {
+		server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+			if req.Method == "POST" {
+				writer.Header().Set("Content-Type", "text/html")
+				fmt.Fprint(writer, "<html>")
+				return
+			}
+			writer.WriteHeader(tc.code)
+			fmt.Fprint(writer, tc.body)
+		}))
+		err := NewOMLX(nil).TestConnection(t.Context(), domain.STTConfig{BaseURL: server.URL, Model: "speech"})
+		server.Close()
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("want %s, got %v", tc.want, err)
+		}
 	}
 }
 

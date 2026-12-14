@@ -69,6 +69,7 @@ const (
 )
 
 type STTConfig struct {
+	OMLXMode        string      `json:"omlxMode,omitempty"`
 	Provider        STTProvider `json:"provider"`
 	Model           string      `json:"model,omitempty"`
 	BaseURL         string      `json:"baseUrl,omitempty"`
