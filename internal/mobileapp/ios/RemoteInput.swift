@@ -3,6 +3,7 @@ import UIKit
 
 final class RemoteInput: NSObject, MyGoPlugin {
     private var engine: AVAudioEngine?
+    private var sessionCategory: AVAudioSession.Category?
     private var keepAlive = false
     private var recording = false
     private var tapped = false
@@ -95,6 +96,7 @@ final class RemoteInput: NSObject, MyGoPlugin {
         removeTap()
         engine?.stop()
         engine = nil
+        sessionCategory = nil
     }
 
     private func updateAudio() throws {
@@ -106,9 +108,15 @@ final class RemoteInput: NSObject, MyGoPlugin {
             return
         }
         guard !interrupted else { return }
-        if engine == nil {
-            try session.setCategory(.playAndRecord, mode: .default,
-                options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP, .mixWithOthers])
+        let desiredCategory: AVAudioSession.Category = recording ? .playAndRecord : .playback
+        if engine == nil || sessionCategory != desiredCategory {
+            releaseEngine()
+            if recording {
+                try session.setCategory(.playAndRecord, mode: .default,
+                    options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP, .mixWithOthers])
+            } else {
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            }
             try session.setActive(true)
             let audio = AVAudioEngine()
             let silence = AVAudioSourceNode { silent, _, _, buffers in
@@ -121,6 +129,7 @@ final class RemoteInput: NSObject, MyGoPlugin {
             audio.attach(silence)
             audio.connect(silence, to: audio.mainMixerNode, format: nil)
             engine = audio
+            sessionCategory = desiredCategory
         }
         guard let audio = engine else { return }
         if !recording { removeTap() }
