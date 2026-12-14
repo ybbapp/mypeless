@@ -231,7 +231,7 @@ func phoneDictation(ctrl domain.Controller) func(context.Context, domain.RemoteD
 }
 
 func pollPhoneRemote(ctx context.Context, ctrl domain.Controller, phoneMic *phonemic.Service) {
-	ticker := time.NewTicker(1500 * time.Millisecond)
+	ticker := time.NewTicker(1000 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {

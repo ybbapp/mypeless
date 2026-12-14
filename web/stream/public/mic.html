@@ -9,13 +9,13 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Mypeless">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <meta name="mypeless-web-version" content="20261214.2">
+  <meta name="mypeless-web-version" content="20261214.3">
   <title>Mypeless · 局域网遥控与手机麦</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
   <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="stylesheet" href="/style.css?v=20261214.2">
-  <script type="module" src="/app.js?v=20261214.2"></script>
+  <link rel="stylesheet" href="/style.css?v=20261214.3">
+  <script type="module" src="/app.js?v=20261214.3"></script>
 </head>
 <body>
   <main class="shell">
@@ -370,8 +370,24 @@
 
         <!-- Layer 1: Large Immersive Wireless Trackpad -->
         <section class="trackpad-section" aria-label="无线触控板区">
-          <div id="trackpad" class="trackpad" role="application" aria-label="无线触控板，右侧边缘可单指垂直滚动" data-touching="false" data-dragging="false" data-scrolling="false" data-edge-scroll="false">
+          <div id="trackpad" class="trackpad" role="application" aria-label="无线触控板，中间滑动移鼠标，四向点按方向键，长按左右滑动切换应用，右侧边缘单指垂直滚动" data-touching="false" data-dragging="false" data-scrolling="false" data-edge-scroll="false" data-app-switching="false" data-active-dir="" data-flash-dir="">
             <div class="trackpad-grid" aria-hidden="true"></div>
+
+            <div class="trackpad-dpad" aria-hidden="true">
+              <span class="trackpad-dpad-ring"></span>
+              <span class="trackpad-dpad-dot" data-dir="up">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg>
+              </span>
+              <span class="trackpad-dpad-dot" data-dir="down">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+              </span>
+              <span class="trackpad-dpad-dot" data-dir="left">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+              </span>
+              <span class="trackpad-dpad-dot" data-dir="right">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+              </span>
+            </div>
 
             <div class="trackpad-edge" id="trackpad-edge" aria-label="右侧单指垂直滚动区">
               <span class="trackpad-edge-icon" aria-hidden="true">
@@ -388,6 +404,19 @@
               <span id="trackpad-scroll-badge" class="trackpad-pill trackpad-pill-scroll" hidden>双指滚动</span>
             </div>
 
+            <div id="trackpad-app-switcher" class="trackpad-app-switcher" data-visible="false" aria-hidden="true">
+              <div class="appswitch-head">
+                <span class="appswitch-title">切换应用</span>
+                <span id="appswitch-counter" class="appswitch-counter"></span>
+              </div>
+              <div class="appswitch-strip">
+                <span id="appswitch-prev" class="appswitch-slot appswitch-slot-side"></span>
+                <span id="appswitch-current" class="appswitch-slot appswitch-slot-active"></span>
+                <span id="appswitch-next" class="appswitch-slot appswitch-slot-side"></span>
+              </div>
+              <span id="appswitch-hint" class="appswitch-hint">左右滑动选择 · 松手切换</span>
+            </div>
+
             <div id="trackpad-hud" class="trackpad-hud" data-visible="false" role="status" aria-live="polite"></div>
 
             <div id="trackpad-banner" class="trackpad-banner" data-tone="none" role="status" hidden>
@@ -395,7 +424,7 @@
             </div>
 
             <div class="trackpad-hint" aria-hidden="true">
-              <span>单指移动轻点 · 轻点按住拖拽 · 双指滚动右键 · 右缘单指滚动</span>
+              <span>中间滑动移鼠标 · 四向方向键 · 长按左右滑切 App · 右缘单指滚动</span>
             </div>
           </div>
         </section>

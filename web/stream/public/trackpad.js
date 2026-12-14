@@ -8,8 +8,38 @@ export const DEFAULT_DOUBLE_TAP_WINDOW_MS = 220;
 export const DEFAULT_DOUBLE_TAP_RADIUS_PX = 36;
 export const DEFAULT_DRAG_HOLD_MS = 160;
 export const DEFAULT_TWO_FINGER_TAP_MAX_MS = 280;
+export const DEFAULT_APP_SWITCH_HOLD_MS = 360;
+export const DEFAULT_APP_SWITCH_STEP_PX = 46;
 export const DEFAULT_MOVE_DEADZONE_PX = 0.25;
 export const DEFAULT_INPUT_MAX_BUFFERED_BYTES = 16 * 1024;
+
+/**
+ * Detects whether a touch point lies inside one of the 4 Apple TV-style cardinal
+ * directional focus zones (up/down/left/right) within the usable trackpad area
+ * (excluding the right-edge scroll strip). Center and corner points return null.
+ */
+export function detectCardinalDirection(x, y, bounds, edgeWidthPx = DEFAULT_EDGE_WIDTH_PX) {
+  if (!bounds || !Number.isFinite(bounds.left) || !Number.isFinite(bounds.top)
+    || !Number.isFinite(bounds.width) || !Number.isFinite(bounds.height)) {
+    return null;
+  }
+  const hasEdge = bounds.width >= edgeWidthPx * 2.5;
+  const padWidth = hasEdge ? bounds.width - edgeWidthPx : bounds.width;
+  const padHeight = bounds.height;
+  if (padWidth < 80 || padHeight < 80) return null;
+
+  const u = (x - bounds.left) / padWidth;
+  const v = (y - bounds.top) / padHeight;
+  if (u < 0 || u > 1 || v < 0 || v > 1) return null;
+
+  const du = u - 0.5;
+  const dv = v - 0.5;
+  if (v <= 0.22 && Math.abs(du) <= 0.26) return 'up';
+  if (v >= 0.78 && Math.abs(du) <= 0.26) return 'down';
+  if (u <= 0.22 && Math.abs(dv) <= 0.28) return 'left';
+  if (u >= 0.78 && Math.abs(dv) <= 0.28) return 'right';
+  return null;
+}
 
 export function clampSensitivity(value) {
   const num = Number(value);
@@ -177,13 +207,18 @@ export function createInputFrameCoalescer({
 }
 
 /**
- * Pure gesture state machine for single-finger move/tap/double-tap/tap-and-drag,
+ * Pure gesture state machine for Apple TV-style cardinal arrow taps,
+ * single-finger move/tap/double-tap/tap-and-drag, long-press horizontal app switch,
  * two-finger tap/scroll (with natural scroll option), and right-edge single-finger vertical scroll.
  */
 export function createTrackpadController({
   onMove = () => {},
   onScroll = () => {},
   onClick = () => {},
+  onArrowKey = () => {},
+  onAppSwitchStart = () => {},
+  onAppSwitchStep = () => {},
+  onAppSwitchEnd = () => {},
   onMouseDown = () => {},
   onMouseUp = () => {},
   onStateChange = () => {},
@@ -197,6 +232,8 @@ export function createTrackpadController({
   doubleTapRadiusPx = DEFAULT_DOUBLE_TAP_RADIUS_PX,
   dragHoldMs = DEFAULT_DRAG_HOLD_MS,
   twoFingerTapMaxMs = DEFAULT_TWO_FINGER_TAP_MAX_MS,
+  appSwitchHoldMs = DEFAULT_APP_SWITCH_HOLD_MS,
+  appSwitchStepPx = DEFAULT_APP_SWITCH_STEP_PX,
   moveDeadzonePx = DEFAULT_MOVE_DEADZONE_PX,
   scheduleTimer = (fn, ms) => setTimeout(fn, ms),
   clearTimer = id => clearTimeout(id),
@@ -205,7 +242,7 @@ export function createTrackpadController({
   let currentNaturalScroll = Boolean(naturalScroll);
   const pointers = new Map();
 
-  let mode = 'idle'; // 'idle' | 'tap-candidate' | 'second-tap-candidate' | 'move' | 'dragging' | 'edge-scroll' | 'two-finger' | 'cooldown'
+  let mode = 'idle'; // 'idle' | 'tap-candidate' | 'second-tap-candidate' | 'move' | 'dragging' | 'edge-scroll' | 'app-switch' | 'two-finger' | 'cooldown'
   let activePointerId = null;
   let startX = 0;
   let startY = 0;
@@ -214,10 +251,14 @@ export function createTrackpadController({
   let downTime = 0;
   let lastMoveTime = 0;
   let startedInEdge = false;
+  let activeDir = null;
 
   let pendingTap = null; // { x, y, time }
   let pendingTapTimer = null;
   let dragHoldTimer = null;
+  let appSwitchTimer = null;
+  let appSwitchAnchorX = 0;
+  let appSwitchSteps = 0;
 
   let twoFingerStartTime = 0;
   let twoFingerStartMidX = 0;
@@ -243,6 +284,24 @@ export function createTrackpadController({
     }
   }
 
+  function clearAppSwitchTimer() {
+    if (appSwitchTimer !== null) {
+      clearTimer(appSwitchTimer);
+      appSwitchTimer = null;
+    }
+  }
+
+  function cancelAppSwitchIfActive() {
+    if (mode === 'app-switch') {
+      const steps = appSwitchSteps;
+      appSwitchSteps = 0;
+      mode = 'idle';
+      onAppSwitchEnd({ cancelled: true, steps });
+      return true;
+    }
+    return false;
+  }
+
   function flushPendingTap() {
     if (!pendingTap) return false;
     clearPendingTap();
@@ -256,6 +315,8 @@ export function createTrackpadController({
       dragging: mode === 'dragging',
       scrolling: (mode === 'two-finger' && twoFingerMoved) || mode === 'edge-scroll',
       edgeScroll: mode === 'edge-scroll',
+      appSwitching: mode === 'app-switch',
+      activeDir: mode === 'tap-candidate' ? activeDir : null,
       pointerCount: pointers.size,
       mode,
     });
@@ -283,6 +344,17 @@ export function createTrackpadController({
     if (mode !== 'second-tap-candidate' || pointers.size !== 1) return;
     mode = 'dragging';
     onMouseDown('left');
+    emitState();
+  }
+
+  function promoteToAppSwitch() {
+    clearAppSwitchTimer();
+    if (mode !== 'tap-candidate' || pointers.size !== 1 || startedInEdge) return;
+    mode = 'app-switch';
+    activeDir = null;
+    appSwitchAnchorX = lastX;
+    appSwitchSteps = 0;
+    onAppSwitchStart();
     emitState();
   }
 
@@ -343,6 +415,9 @@ export function createTrackpadController({
     }
 
     clearDragHoldTimer();
+    clearAppSwitchTimer();
+    const releasedDir = activeDir;
+    activeDir = null;
     activePointerId = null;
 
     if (mode === 'dragging') {
@@ -352,16 +427,29 @@ export function createTrackpadController({
       return;
     }
 
+    if (mode === 'app-switch') {
+      const totalSteps = appSwitchSteps;
+      appSwitchSteps = 0;
+      mode = 'idle';
+      onAppSwitchEnd({ cancelled, steps: totalSteps });
+      emitState();
+      return;
+    }
+
     if (mode === 'tap-candidate') {
       const dist = Math.hypot(ptr.x - startX, ptr.y - startY);
       const elapsed = time - downTime;
       mode = 'idle';
       if (!cancelled && dist < tapMoveThresholdPx && elapsed <= tapMaxDurationMs) {
-        pendingTap = { x: ptr.x, y: ptr.y, time };
-        pendingTapTimer = scheduleTimer(() => {
-          pendingTapTimer = null;
-          flushPendingTap();
-        }, doubleTapWindowMs);
+        if (releasedDir) {
+          onArrowKey(releasedDir);
+        } else {
+          pendingTap = { x: ptr.x, y: ptr.y, time };
+          pendingTapTimer = scheduleTimer(() => {
+            pendingTapTimer = null;
+            flushPendingTap();
+          }, doubleTapWindowMs);
+        }
       }
       emitState();
       return;
@@ -419,8 +507,12 @@ export function createTrackpadController({
         const preMoved = mode === 'move'
           || mode === 'edge-scroll'
           || mode === 'dragging'
+          || mode === 'app-switch'
           || firstMovedDist >= tapMoveThresholdPx;
         clearDragHoldTimer();
+        clearAppSwitchTimer();
+        activeDir = null;
+        cancelAppSwitchIfActive();
         flushPendingTap();
         mode = 'two-finger';
         activePointerId = null;
@@ -441,6 +533,9 @@ export function createTrackpadController({
 
       if (pointers.size > 2) {
         clearDragHoldTimer();
+        clearAppSwitchTimer();
+        activeDir = null;
+        cancelAppSwitchIfActive();
         mode = 'cooldown';
         emitState();
         return;
@@ -461,8 +556,10 @@ export function createTrackpadController({
         if (dtSinceTap <= doubleTapWindowMs && distFromTap <= doubleTapRadiusPx) {
           clearPendingTap();
           startedInEdge = false;
+          activeDir = null;
           mode = 'second-tap-candidate';
           clearDragHoldTimer();
+          clearAppSwitchTimer();
           dragHoldTimer = scheduleTimer(() => promoteToDrag(), dragHoldMs);
           emitState();
           return;
@@ -471,7 +568,12 @@ export function createTrackpadController({
       }
 
       startedInEdge = isInRightEdge(x, bounds);
+      activeDir = startedInEdge ? null : detectCardinalDirection(x, y, bounds, edgeWidthPx);
       mode = 'tap-candidate';
+      clearAppSwitchTimer();
+      if (!startedInEdge && Number.isFinite(appSwitchHoldMs) && appSwitchHoldMs > 0) {
+        appSwitchTimer = scheduleTimer(() => promoteToAppSwitch(), appSwitchHoldMs);
+      }
       emitState();
     },
 
@@ -521,6 +623,9 @@ export function createTrackpadController({
         const totalDist = Math.hypot(totalDx, totalDy);
         if (totalDist < tapMoveThresholdPx) return;
 
+        clearAppSwitchTimer();
+        activeDir = null;
+
         if (startedInEdge && Math.abs(totalDy) >= Math.abs(totalDx)) {
           mode = 'edge-scroll';
           emitState();
@@ -532,6 +637,17 @@ export function createTrackpadController({
         emitState();
         const delta = computePointerDelta(totalDx, totalDy, dtMs, currentSensitivity, moveDeadzonePx);
         if (!delta.suppressed) onMove(delta.dx, delta.dy);
+        return;
+      }
+
+      if (mode === 'app-switch') {
+        const stepPx = Math.max(12, appSwitchStepPx);
+        const stepDelta = Math.trunc((x - appSwitchAnchorX) / stepPx);
+        if (stepDelta !== 0) {
+          appSwitchAnchorX += stepDelta * stepPx;
+          appSwitchSteps += stepDelta;
+          onAppSwitchStep(stepDelta, appSwitchSteps);
+        }
         return;
       }
 
@@ -566,10 +682,13 @@ export function createTrackpadController({
 
     forceReleaseDrag() {
       clearDragHoldTimer();
+      clearAppSwitchTimer();
       clearPendingTap();
+      activeDir = null;
       pointers.clear();
       activePointerId = null;
       twoFingerTapEligible = false;
+      cancelAppSwitchIfActive();
       const released = releaseDragIfActive();
       if (!released) mode = 'idle';
       emitState();
@@ -578,10 +697,13 @@ export function createTrackpadController({
 
     reset() {
       clearDragHoldTimer();
+      clearAppSwitchTimer();
       clearPendingTap();
+      activeDir = null;
       pointers.clear();
       activePointerId = null;
       twoFingerTapEligible = false;
+      cancelAppSwitchIfActive();
       const released = releaseDragIfActive();
       mode = 'idle';
       emitState();

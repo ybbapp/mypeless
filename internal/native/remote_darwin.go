@@ -353,6 +353,166 @@ func (b *bridge) SendMediaKey(ctx context.Context, action domain.RemoteMediaActi
 	return nil
 }
 
+type windowOrderAPI struct {
+	copyList func(uint32, uint32) uintptr
+	release  func(uintptr)
+}
+
+var loadWindowOrder = sync.OnceValues(func() (*windowOrderAPI, error) {
+	cg, err := loadFramework("CoreGraphics")
+	if err != nil {
+		return nil, err
+	}
+	cf, err := loadFramework("CoreFoundation")
+	if err != nil {
+		return nil, err
+	}
+	api := new(windowOrderAPI)
+	purego.RegisterLibFunc(&api.copyList, cg, "CGWindowListCopyWindowInfo")
+	purego.RegisterLibFunc(&api.release, cf, "CFRelease")
+	return api, nil
+})
+
+type appOrderTracker struct {
+	mu      sync.Mutex
+	seq     uint64
+	lastPID int
+	mru     map[int]uint64
+}
+
+func (t *appOrderTracker) touch(pid int) {
+	if pid <= 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.mru == nil {
+		t.mru = make(map[int]uint64)
+	}
+	if t.lastPID == pid && t.mru[pid] > 0 {
+		return
+	}
+	t.seq++
+	t.mru[pid] = t.seq
+	t.lastPID = pid
+}
+
+func (t *appOrderTracker) snapshotAndPrune(items []domain.RemoteAppInfo) map[int]uint64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.mru == nil {
+		t.mru = make(map[int]uint64)
+	}
+	alive := make(map[int]struct{}, len(items))
+	activePID := 0
+	for _, item := range items {
+		alive[item.PID] = struct{}{}
+		if item.Active {
+			activePID = item.PID
+		}
+	}
+	if activePID > 0 && (t.lastPID != activePID || t.mru[activePID] == 0) {
+		t.seq++
+		t.mru[activePID] = t.seq
+		t.lastPID = activePID
+	}
+	for pid := range t.mru {
+		if _, ok := alive[pid]; !ok {
+			delete(t.mru, pid)
+			if t.lastPID == pid {
+				t.lastPID = 0
+			}
+		}
+	}
+	out := make(map[int]uint64, len(t.mru))
+	for pid, seq := range t.mru {
+		out[pid] = seq
+	}
+	return out
+}
+
+var macAppOrder appOrderTracker
+
+func windowZOrderPIDs() map[int]int {
+	api, err := loadWindowOrder()
+	if err != nil {
+		return nil
+	}
+	// kCGWindowListOptionOnScreenOnly (1) | kCGWindowListExcludeDesktopElements (16)
+	const opts = uint32(1 | 16)
+	arr := api.copyList(opts, 0)
+	if arr == 0 {
+		return nil
+	}
+	defer api.release(arr)
+
+	list := objc.ID(arr)
+	count := send[int](list, "count")
+	order := make(map[int]int, min(count, 32))
+	layerKey := nsString("kCGWindowLayer")
+	pidKey := nsString("kCGWindowOwnerPID")
+	rank := 0
+	for i := range count {
+		dict := send[objc.ID](list, "objectAtIndex:", i)
+		if dict == 0 {
+			continue
+		}
+		layerNum := send[objc.ID](dict, "objectForKey:", layerKey)
+		if layerNum != 0 && send[int](layerNum, "intValue") != 0 {
+			continue
+		}
+		pidNum := send[objc.ID](dict, "objectForKey:", pidKey)
+		if pidNum == 0 {
+			continue
+		}
+		pid := send[int](pidNum, "intValue")
+		if pid <= 0 {
+			continue
+		}
+		if _, exists := order[pid]; !exists {
+			order[pid] = rank
+			rank++
+		}
+	}
+	return order
+}
+
+func sortRunningApps(items []domain.RemoteAppInfo, mru map[int]uint64, zOrder map[int]int) {
+	slices.SortFunc(items, func(first, second domain.RemoteAppInfo) int {
+		if first.Active != second.Active {
+			if first.Active {
+				return -1
+			}
+			return 1
+		}
+		firstMRU, secondMRU := mru[first.PID], mru[second.PID]
+		if firstMRU != secondMRU {
+			if firstMRU > secondMRU {
+				return -1
+			}
+			return 1
+		}
+		firstZ, hasFirstZ := zOrder[first.PID]
+		secondZ, hasSecondZ := zOrder[second.PID]
+		if hasFirstZ != hasSecondZ {
+			if hasFirstZ {
+				return -1
+			}
+			return 1
+		}
+		if hasFirstZ && firstZ != secondZ {
+			return firstZ - secondZ
+		}
+		if diff := strings.Compare(strings.ToLower(first.Name), strings.ToLower(second.Name)); diff != 0 {
+			return diff
+		}
+		if diff := strings.Compare(first.BundleID, second.BundleID); diff != 0 {
+			return diff
+		}
+		return first.PID - second.PID
+	})
+}
+
 func runningApps() ([]domain.RemoteAppInfo, map[int]objc.ID) {
 	apps := send[objc.ID](workspace(), "runningApplications")
 	items := []domain.RemoteAppInfo{}
@@ -374,15 +534,9 @@ func runningApps() ([]domain.RemoteAppInfo, map[int]objc.ID) {
 			Active:   send[bool](app, "isActive"),
 		})
 	}
-	slices.SortFunc(items, func(first, second domain.RemoteAppInfo) int {
-		if diff := strings.Compare(strings.ToLower(first.Name), strings.ToLower(second.Name)); diff != 0 {
-			return diff
-		}
-		if diff := strings.Compare(first.BundleID, second.BundleID); diff != 0 {
-			return diff
-		}
-		return first.PID - second.PID
-	})
+	mru := macAppOrder.snapshotAndPrune(items)
+	zOrder := windowZOrderPIDs()
+	sortRunningApps(items, mru, zOrder)
 	return items, objects
 }
 
@@ -432,11 +586,13 @@ func (b *bridge) ActivateApp(ctx context.Context, pid int, bundle string) error 
 	}
 	if url := uniqueBundleURL(app, objects); url != 0 {
 		send[objc.ID](workspace(), "openApplicationAtURL:configuration:completionHandler:", url, activationConfig(), objc.ID(0))
+		macAppOrder.touch(pid)
 		return nil
 	}
 	if !desk.api.activateAX(int32(pid)) && !send[bool](app, "activateWithOptions:", 1<<0|1<<1) {
 		return domain.ErrTargetChanged
 	}
+	macAppOrder.touch(pid)
 	return nil
 }
 

@@ -154,6 +154,12 @@ const screenRetryBtn = el('screen-retry-btn');
 const trackpadEl = el('trackpad');
 const trackpadDragBadge = el('trackpad-drag-badge');
 const trackpadScrollBadge = el('trackpad-scroll-badge');
+const trackpadAppSwitcher = el('trackpad-app-switcher');
+const appSwitchCounterEl = el('appswitch-counter');
+const appSwitchPrevEl = el('appswitch-prev');
+const appSwitchCurrentEl = el('appswitch-current');
+const appSwitchNextEl = el('appswitch-next');
+const appSwitchHintEl = el('appswitch-hint');
 const trackpadHud = el('trackpad-hud');
 const trackpadBanner = el('trackpad-banner');
 const trackpadBannerText = el('trackpad-banner-text');
@@ -249,6 +255,10 @@ let remoteState = { enabled: true, accessibility: true };
 let remoteErrorCode = null;
 let remoteApps = [];
 let trackpadHudTimer = null;
+let trackpadDirFlashTimer = null;
+let appSwitchActive = false;
+let appSwitchSnapshot = [];
+let appSwitchIndex = 0;
 const captionController = createCaptionController();
 const captionPopQueue = createCaptionPopQueue({ reducedMotion: prefersReducedMotion });
 let captionPopTimer = null;
@@ -336,6 +346,69 @@ function showTrackpadHud(label) {
   }, 900);
 }
 
+const ARROW_HUD_LABELS = {
+  up: '↑',
+  down: '↓',
+  left: '←',
+  right: '→',
+};
+
+function flashTrackpadDirection(dir) {
+  if (!dir) return;
+  trackpadEl.dataset.flashDir = dir;
+  clearTimeout(trackpadDirFlashTimer);
+  trackpadDirFlashTimer = setTimeout(() => {
+    trackpadDirFlashTimer = null;
+    trackpadEl.dataset.flashDir = '';
+  }, 180);
+}
+
+function pulseHaptic(ms = 12) {
+  try {
+    navigator.vibrate?.(ms);
+  } catch {
+    // Ignore unsupported vibration APIs.
+  }
+}
+
+function syncAppBarSwitchHighlight() {
+  const target = appSwitchActive ? appSwitchSnapshot[appSwitchIndex] ?? null : null;
+  for (const chip of appsListEl.children) {
+    const matched = Boolean(target && Number(chip.dataset.pid) === target.pid && chip.dataset.bundleId === target.bundleId);
+    chip.dataset.switching = String(matched);
+    if (matched) {
+      chip.scrollIntoView?.({ block: 'nearest', inline: 'center', behavior: 'smooth' });
+    }
+  }
+}
+
+function renderAppSwitchOverlay() {
+  trackpadAppSwitcher.dataset.visible = String(appSwitchActive);
+  trackpadAppSwitcher.setAttribute('aria-hidden', String(!appSwitchActive));
+  if (!appSwitchActive) {
+    syncAppBarSwitchHighlight();
+    return;
+  }
+  const total = appSwitchSnapshot.length;
+  if (total === 0) {
+    appSwitchCounterEl.textContent = '0 / 0';
+    appSwitchPrevEl.textContent = '';
+    appSwitchCurrentEl.textContent = '暂无运行中的应用';
+    appSwitchNextEl.textContent = '';
+    appSwitchHintEl.textContent = '等待 Mac 同步应用…';
+    syncAppBarSwitchHighlight();
+    return;
+  }
+  const idx = Math.max(0, Math.min(total - 1, appSwitchIndex));
+  appSwitchIndex = idx;
+  appSwitchCounterEl.textContent = `${idx + 1} / ${total}`;
+  appSwitchPrevEl.textContent = idx > 0 ? appSwitchSnapshot[idx - 1].name : '';
+  appSwitchCurrentEl.textContent = appSwitchSnapshot[idx].name;
+  appSwitchNextEl.textContent = idx + 1 < total ? appSwitchSnapshot[idx + 1].name : '';
+  appSwitchHintEl.textContent = idx === 0 ? '向右滑动切换上一个 App · 松手确认' : '左右滑动选择 · 松手切换到此 App';
+  syncAppBarSwitchHighlight();
+}
+
 const inputCoalescer = createInputFrameCoalescer({
   getChannel: () => session?.peer?.input ?? null,
 });
@@ -355,6 +428,43 @@ const trackpad = createTrackpadController({
     if (!remoteState.enabled) return;
     sendControl(buildMouseClickMessage(button, count));
   },
+  onArrowKey: dir => {
+    if (!remoteState.enabled) return;
+    if (!sendControl(buildKeyMessage(dir, []))) return;
+    flashTrackpadDirection(dir);
+    showTrackpadHud(ARROW_HUD_LABELS[dir] ?? dir);
+    pulseHaptic(10);
+  },
+  onAppSwitchStart: () => {
+    if (!remoteState.enabled) return;
+    appSwitchActive = true;
+    appSwitchSnapshot = remoteApps.slice();
+    appSwitchIndex = 0;
+    renderAppSwitchOverlay();
+    pulseHaptic(16);
+  },
+  onAppSwitchStep: delta => {
+    if (!appSwitchActive || appSwitchSnapshot.length === 0) return;
+    const nextIdx = Math.max(0, Math.min(appSwitchSnapshot.length - 1, appSwitchIndex + delta));
+    if (nextIdx !== appSwitchIndex) {
+      appSwitchIndex = nextIdx;
+      renderAppSwitchOverlay();
+      pulseHaptic(10);
+    }
+  },
+  onAppSwitchEnd: ({ cancelled }) => {
+    const wasActive = appSwitchActive;
+    const target = wasActive ? appSwitchSnapshot[appSwitchIndex] ?? null : null;
+    const pickedIndex = appSwitchIndex;
+    appSwitchActive = false;
+    appSwitchSnapshot = [];
+    appSwitchIndex = 0;
+    renderAppSwitchOverlay();
+    if (!wasActive || cancelled || !remoteState.enabled || !target) return;
+    if (pickedIndex === 0 && target.active) return;
+    sendControl(buildActivateAppMessage(target.pid, target.bundleId));
+    showTrackpadHud(`切换至 ${target.name}`);
+  },
   onMouseDown: button => {
     if (!remoteState.enabled) return;
     sendControl(buildMouseButtonMessage('mouse-down', button));
@@ -367,6 +477,8 @@ const trackpad = createTrackpadController({
     trackpadEl.dataset.dragging = String(Boolean(state.dragging));
     trackpadEl.dataset.scrolling = String(Boolean(state.scrolling));
     trackpadEl.dataset.edgeScroll = String(Boolean(state.edgeScroll));
+    trackpadEl.dataset.appSwitching = String(Boolean(state.appSwitching));
+    trackpadEl.dataset.activeDir = state.activeDir ?? '';
     trackpadDragBadge.hidden = !state.dragging;
     trackpadScrollBadge.textContent = state.edgeScroll ? '右缘滚动' : '双指滚动';
     trackpadScrollBadge.hidden = !state.scrolling;
@@ -435,10 +547,14 @@ function renderAppsBar() {
     btn.dataset.pid = String(item.pid);
     btn.dataset.bundleId = item.bundleId;
     btn.dataset.active = String(Boolean(item.active));
+    btn.dataset.switching = 'false';
     btn.setAttribute('role', 'listitem');
     btn.setAttribute('aria-pressed', String(Boolean(item.active)));
     btn.textContent = item.name;
     appsListEl.appendChild(btn);
+  }
+  if (appSwitchActive) {
+    syncAppBarSwitchHighlight();
   }
 }
 
@@ -579,6 +695,13 @@ function resetRemoteUiState() {
   clearTimeout(trackpadHudTimer);
   trackpadHudTimer = null;
   trackpadHud.dataset.visible = 'false';
+  clearTimeout(trackpadDirFlashTimer);
+  trackpadDirFlashTimer = null;
+  trackpadEl.dataset.flashDir = '';
+  appSwitchActive = false;
+  appSwitchSnapshot = [];
+  appSwitchIndex = 0;
+  renderAppSwitchOverlay();
   resetScreenState();
   renderRemoteBanner();
   renderAppsBar();

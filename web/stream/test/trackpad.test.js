@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DEFAULT_APP_SWITCH_HOLD_MS,
+  DEFAULT_APP_SWITCH_STEP_PX,
   DEFAULT_DOUBLE_TAP_WINDOW_MS,
   DEFAULT_DRAG_HOLD_MS,
   DEFAULT_INPUT_MAX_BUFFERED_BYTES,
@@ -12,6 +14,7 @@ import {
   computePointerDelta,
   createInputFrameCoalescer,
   createTrackpadController,
+  detectCardinalDirection,
 } from '../public/trackpad.js';
 
 function createFakeScheduler() {
@@ -354,4 +357,130 @@ test('input frame coalescer merges deltas at 60Hz and drops when closed or backp
   coalescer.queueMove(5, 5);
   rafCallback();
   assert.equal(sent.length, 0);
+});
+
+test('Apple TV 4-direction cardinal taps emit arrow keys immediately while slides move cursor', () => {
+  const sched = createFakeScheduler();
+  const arrows = [];
+  const clicks = [];
+  const moves = [];
+  const states = [];
+  const ctrl = createTrackpadController({
+    onArrowKey: dir => arrows.push(dir),
+    onClick: (button, count) => clicks.push({ button, count }),
+    onMove: (dx, dy) => moves.push({ dx, dy }),
+    onStateChange: s => states.push(s),
+    scheduleTimer: sched.scheduleTimer,
+    clearTimer: sched.clearTimer,
+  });
+
+  // Usable pad area for BOUNDS (width 360, height 420, edge 28) is 332 x 420.
+  assert.equal(detectCardinalDirection(166, 30, BOUNDS), 'up');
+  assert.equal(detectCardinalDirection(166, 390, BOUNDS), 'down');
+  assert.equal(detectCardinalDirection(30, 210, BOUNDS), 'left');
+  assert.equal(detectCardinalDirection(300, 210, BOUNDS), 'right');
+  assert.equal(detectCardinalDirection(166, 210, BOUNDS), null); // center
+  assert.equal(detectCardinalDirection(20, 20, BOUNDS), null); // top-left corner
+
+  // Tap each of the 4 cardinal focus points -> arrow key fires immediately without waiting for doubleTapWindow.
+  const points = [
+    ['up', 166, 30],
+    ['down', 166, 390],
+    ['left', 30, 210],
+    ['right', 300, 210],
+  ];
+  let t = 0;
+  for (const [dir, x, y] of points) {
+    ctrl.pointerDown({ id: 1, x, y, time: t, bounds: BOUNDS });
+    assert.equal(states.at(-1).activeDir, dir);
+    ctrl.pointerUp({ id: 1, x, y, time: t + 50 });
+    assert.equal(states.at(-1).activeDir, null);
+    t += 120;
+  }
+  assert.deepEqual(arrows, ['up', 'down', 'left', 'right']);
+  assert.equal(clicks.length, 0);
+  assert.equal(sched.pendingCount(), 0, 'cardinal arrow taps must not arm pendingTap timer');
+
+  // Starting in a cardinal zone and sliding transitions smoothly into cursor move without firing arrow key.
+  arrows.length = 0;
+  ctrl.pointerDown({ id: 2, x: 166, y: 30, time: 1000, bounds: BOUNDS });
+  assert.equal(states.at(-1).activeDir, 'up');
+  ctrl.pointerMove({ id: 2, x: 190, y: 50, time: 1016 });
+  assert.equal(states.at(-1).activeDir, null);
+  assert.equal(states.at(-1).mode, 'move');
+  ctrl.pointerUp({ id: 2, x: 190, y: 50, time: 1040 });
+  assert.equal(arrows.length, 0);
+  assert.equal(moves.length, 1);
+});
+
+test('single-finger long-press enters app-switch mode and horizontal swipe steps without moving cursor', () => {
+  const sched = createFakeScheduler();
+  const events = [];
+  const moves = [];
+  const clicks = [];
+  const states = [];
+  const ctrl = createTrackpadController({
+    onMove: (dx, dy) => moves.push({ dx, dy }),
+    onClick: (button, count) => clicks.push({ button, count }),
+    onAppSwitchStart: () => events.push(['start']),
+    onAppSwitchStep: (delta, total) => events.push(['step', delta, total]),
+    onAppSwitchEnd: info => events.push(['end', info]),
+    onStateChange: s => states.push(s),
+    scheduleTimer: sched.scheduleTimer,
+    clearTimer: sched.clearTimer,
+  });
+
+  assert.ok(DEFAULT_APP_SWITCH_HOLD_MS > 0);
+  assert.ok(DEFAULT_APP_SWITCH_STEP_PX > 0);
+
+  // Hold still in center until long-press timer triggers app-switch mode.
+  ctrl.pointerDown({ id: 1, x: 160, y: 200, time: 0, bounds: BOUNDS });
+  // Micro jitter within tap threshold does not cancel long-press.
+  ctrl.pointerMove({ id: 1, x: 162, y: 201, time: 100 });
+  assert.equal(sched.pendingCount(), 1, 'app-switch hold timer should be armed');
+  sched.flushAll();
+
+  assert.equal(states.at(-1).appSwitching, true);
+  assert.equal(states.at(-1).mode, 'app-switch');
+  assert.deepEqual(events, [['start']]);
+
+  // Horizontal swipe right 2 steps, then back left 1 step.
+  const step = DEFAULT_APP_SWITCH_STEP_PX;
+  ctrl.pointerMove({ id: 1, x: 162 + step + 2, y: 202, time: 420 });
+  ctrl.pointerMove({ id: 1, x: 162 + step * 2 + 4, y: 204, time: 450 });
+  // Small reversal less than stepPx does not jitter back.
+  ctrl.pointerMove({ id: 1, x: 162 + step * 2 - 12, y: 204, time: 470 });
+  // Full reversal step left.
+  ctrl.pointerMove({ id: 1, x: 162 + step - 2, y: 204, time: 500 });
+  ctrl.pointerUp({ id: 1, x: 162 + step - 2, y: 204, time: 540 });
+
+  assert.equal(moves.length, 0, 'app-switch swipe must never move cursor');
+  assert.equal(clicks.length, 0);
+  assert.equal(states.at(-1).appSwitching, false);
+  assert.deepEqual(events, [
+    ['start'],
+    ['step', 1, 1],
+    ['step', 1, 2],
+    ['step', -1, 1],
+    ['end', { cancelled: false, steps: 1 }],
+  ]);
+
+  // Right-edge hold does NOT enter app-switch mode.
+  events.length = 0;
+  ctrl.pointerDown({ id: 2, x: 348, y: 200, time: 1000, bounds: BOUNDS });
+  assert.equal(sched.pendingCount(), 0, 'right-edge touch must not arm app-switch timer');
+  ctrl.pointerUp({ id: 2, x: 348, y: 200, time: 1040 });
+  sched.flushAll();
+  assert.deepEqual(events, []);
+
+  // Cancelling or forceReleaseDrag during app-switch cleanly reports cancelled:true.
+  ctrl.pointerDown({ id: 3, x: 160, y: 200, time: 1500, bounds: BOUNDS });
+  sched.flushAll();
+  assert.equal(states.at(-1).appSwitching, true);
+  ctrl.forceReleaseDrag();
+  assert.equal(states.at(-1).appSwitching, false);
+  assert.deepEqual(events, [
+    ['start'],
+    ['end', { cancelled: true, steps: 0 }],
+  ]);
 });

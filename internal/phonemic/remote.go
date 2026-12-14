@@ -301,11 +301,13 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 	if errors.Is(err, domain.ErrPermissionRequired) {
 		remote.send(map[string]string{"type": "remote-error", "code": "permission_required"})
 	} else if err == nil && msg.Type == "activate-app" {
-		time.AfterFunc(200*time.Millisecond, func() {
-			if sender.ctx.Err() == nil {
-				s.RefreshRemoteApps()
-			}
-		})
+		for _, delay := range []time.Duration{180 * time.Millisecond, 500 * time.Millisecond} {
+			time.AfterFunc(delay, func() {
+				if sender.ctx.Err() == nil {
+					s.RefreshRemoteApps()
+				}
+			})
+		}
 		remote.refreshApps(sender.ctx)
 	}
 }

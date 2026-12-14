@@ -179,3 +179,85 @@ func TestActivateAX(t *testing.T) {
 		t.Fatal(calls, released)
 	}
 }
+
+func TestAppOrderTrackerAndSorting(t *testing.T) {
+	var tracker appOrderTracker
+	// Initial snapshot with Finder active.
+	apps := []domain.RemoteAppInfo{
+		{PID: 10, Name: "Safari", BundleID: "com.apple.Safari"},
+		{PID: 20, Name: "Finder", BundleID: "com.apple.finder", Active: true},
+		{PID: 30, Name: "Code", BundleID: "com.microsoft.VSCode"},
+		{PID: 40, Name: "Alacritty", BundleID: "org.alacritty"},
+	}
+	mru := tracker.snapshotAndPrune(apps)
+	if mru[20] == 0 {
+		t.Fatalf("expected active Finder to be recorded in MRU: %v", mru)
+	}
+
+	// Switch to Safari, then Code -> MRU order should be Code > Safari > Finder.
+	tracker.touch(10)
+	tracker.touch(30)
+	// Repeated touch on same PID should be a no-op.
+	seqBefore := tracker.seq
+	tracker.touch(30)
+	if tracker.seq != seqBefore {
+		t.Fatalf("repeated touch incremented seq: %d -> %d", seqBefore, tracker.seq)
+	}
+
+	// Now Code is active, Alacritty has z-order ahead of a new Notes app.
+	apps = []domain.RemoteAppInfo{
+		{PID: 10, Name: "Safari", BundleID: "com.apple.Safari"},
+		{PID: 20, Name: "Finder", BundleID: "com.apple.finder"},
+		{PID: 30, Name: "Code", BundleID: "com.microsoft.VSCode", Active: true},
+		{PID: 40, Name: "Alacritty", BundleID: "org.alacritty"},
+		{PID: 50, Name: "Notes", BundleID: "com.apple.Notes"},
+		{PID: 60, Name: "Calendar", BundleID: "com.apple.iCal"},
+	}
+	mru = tracker.snapshotAndPrune(apps)
+	zOrder := map[int]int{
+		30: 0,
+		40: 1,
+		50: 2,
+	}
+	sortRunningApps(apps, mru, zOrder)
+	gotPIDs := make([]int, len(apps))
+	for i, a := range apps {
+		gotPIDs[i] = a.PID
+	}
+	// Expected:
+	// 1. Code (Active + highest MRU)
+	// 2. Safari (2nd highest MRU)
+	// 3. Finder (3rd highest MRU)
+	// 4. Alacritty (no MRU, zOrder 1)
+	// 5. Notes (no MRU, zOrder 2)
+	// 6. Calendar (no MRU, no zOrder -> alphabetical fallback)
+	wantPIDs := []int{30, 10, 20, 40, 50, 60}
+	if !slices.Equal(gotPIDs, wantPIDs) {
+		t.Fatalf("sortRunningApps order = %v, want %v", gotPIDs, wantPIDs)
+	}
+
+	// Prune terminated PID 10 (Safari) and verify it is removed from tracker.
+	remaining := []domain.RemoteAppInfo{
+		{PID: 20, Name: "Finder", BundleID: "com.apple.finder", Active: true},
+	}
+	pruned := tracker.snapshotAndPrune(remaining)
+	if _, exists := pruned[10]; exists {
+		t.Fatalf("expected terminated PID 10 to be pruned: %v", pruned)
+	}
+	if pruned[20] <= mru[30] {
+		t.Fatalf("expected newly active Finder MRU (%d) > old Code MRU (%d)", pruned[20], mru[30])
+	}
+}
+
+func TestWindowZOrderBindings(t *testing.T) {
+	if _, err := loadWindowOrder(); err != nil {
+		t.Fatal(err)
+	}
+	defer autoreleasePool()()
+	order := windowZOrderPIDs()
+	for pid, rank := range order {
+		if pid <= 0 || rank < 0 {
+			t.Fatalf("invalid window z-order entry: pid=%d rank=%d", pid, rank)
+		}
+	}
+}

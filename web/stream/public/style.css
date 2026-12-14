@@ -2024,6 +2024,13 @@ html.remote-active .page-header {
     0 0 0 3px var(--live-soft);
 }
 
+.trackpad[data-app-switching="true"] {
+  border-color: var(--accent);
+  box-shadow:
+    inset 0 0 0 1.5px var(--accent),
+    0 0 0 3px var(--accent-soft);
+}
+
 .trackpad-grid {
   position: absolute;
   inset: 0;
@@ -2031,6 +2038,184 @@ html.remote-active .page-header {
   background-size: 18px 18px;
   pointer-events: none;
   opacity: 0.9;
+}
+
+/* Apple TV Siri Remote-inspired 4-way cardinal focus overlay */
+.trackpad-dpad {
+  position: absolute;
+  inset: 0 28px 0 0;
+  pointer-events: none;
+  transition: opacity 160ms ease-out;
+}
+
+.trackpad[data-app-switching="true"] .trackpad-dpad {
+  opacity: 0.14;
+}
+
+.trackpad-dpad-ring {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: min(52%, 148px);
+  aspect-ratio: 1;
+  max-height: 54%;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  border: 1px solid var(--trackpad-border);
+  opacity: 0.55;
+  transition: border-color 140ms ease-out, opacity 140ms ease-out;
+}
+
+.trackpad[data-touching="true"] .trackpad-dpad-ring {
+  opacity: 0.85;
+  border-color: var(--trackpad-glow);
+}
+
+.trackpad-dpad-dot {
+  position: absolute;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  background: transparent;
+  opacity: 0.45;
+  transition: opacity 110ms ease-out, color 110ms ease-out, background-color 110ms ease-out, transform 110ms ease-out, box-shadow 110ms ease-out;
+}
+
+.trackpad-dpad-dot[data-dir="up"] {
+  top: 0.55rem;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.trackpad-dpad-dot[data-dir="down"] {
+  bottom: 1.85rem;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.trackpad-dpad-dot[data-dir="left"] {
+  left: 0.55rem;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.trackpad-dpad-dot[data-dir="right"] {
+  right: 0.55rem;
+  top: 50%;
+  transform: translateY(-50%);
+}
+
+.trackpad[data-active-dir="up"] .trackpad-dpad-dot[data-dir="up"],
+.trackpad[data-flash-dir="up"] .trackpad-dpad-dot[data-dir="up"],
+.trackpad[data-active-dir="down"] .trackpad-dpad-dot[data-dir="down"],
+.trackpad[data-flash-dir="down"] .trackpad-dpad-dot[data-dir="down"] {
+  opacity: 1;
+  color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  transform: translateX(-50%) scale(1.14);
+}
+
+.trackpad[data-active-dir="left"] .trackpad-dpad-dot[data-dir="left"],
+.trackpad[data-flash-dir="left"] .trackpad-dpad-dot[data-dir="left"],
+.trackpad[data-active-dir="right"] .trackpad-dpad-dot[data-dir="right"],
+.trackpad[data-flash-dir="right"] .trackpad-dpad-dot[data-dir="right"] {
+  opacity: 1;
+  color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  transform: translateY(-50%) scale(1.14);
+}
+
+/* Long-press horizontal App Switcher HUD */
+.trackpad-app-switcher {
+  position: absolute;
+  top: 50%;
+  left: calc((100% - 28px) / 2);
+  width: min(calc(100% - 48px), 308px);
+  transform: translate(-50%, -50%) scale(0.94);
+  padding: 0.7rem 0.8rem 0.65rem;
+  border-radius: 16px;
+  background: var(--surface);
+  border: 1px solid var(--accent);
+  box-shadow:
+    0 12px 28px rgba(0, 0, 0, 0.28),
+    0 0 0 3px var(--accent-soft);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5rem;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  z-index: 4;
+  transition: opacity 140ms ease-out, transform 140ms ease-out, visibility 140ms ease-out;
+}
+
+.trackpad-app-switcher[data-visible="true"] {
+  opacity: 1;
+  visibility: visible;
+  transform: translate(-50%, -50%) scale(1);
+}
+
+.appswitch-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.appswitch-title {
+  color: var(--accent);
+}
+
+.appswitch-counter {
+  font-variant-numeric: tabular-nums;
+}
+
+.appswitch-strip {
+  width: 100%;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.65fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.appswitch-slot {
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-radius: 10px;
+}
+
+.appswitch-slot-side {
+  font-size: 0.74rem;
+  font-weight: 500;
+  color: var(--text-muted);
+  padding: 0.32rem 0.35rem;
+  opacity: 0.78;
+}
+
+.appswitch-slot-active {
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--accent-text);
+  background: var(--accent);
+  padding: 0.42rem 0.65rem;
+  box-shadow: 0 3px 10px var(--accent-soft);
+}
+
+.appswitch-hint {
+  font-size: 0.7rem;
+  color: var(--text-muted);
 }
 
 .trackpad-edge {
@@ -2236,6 +2421,14 @@ html.remote-active .page-header {
   background: var(--accent-soft);
   border-color: var(--accent);
   color: var(--accent);
+}
+
+.app-chip[data-switching="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+  transform: scale(1.04);
+  box-shadow: 0 2px 10px var(--accent-soft);
 }
 
 .app-chip:active {
