@@ -56,6 +56,9 @@ if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
     fi
 fi
 
+# pion/ice -> github.com/wlynxg/anet uses go:linkname net.zoneCache on Android.
+export MYGO_LDFLAGS="${MYGO_LDFLAGS:+$MYGO_LDFLAGS }-checklinkname=0"
+
 go tool mygo build -platform "$platform" -version "$version" ./cmd/mobile
 
 android_dir="build/android"
