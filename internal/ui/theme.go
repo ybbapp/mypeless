@@ -247,13 +247,13 @@ func getIcons() appIcons {
 		iconsSet = appIcons{
 			brand: mygoui.MustParseSVG([]byte(
 				`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none">` +
-					`<path d="M6.6 7.8 10.2 15.6" stroke="#7E8BA0" stroke-width="2.2" stroke-linecap="round"/>` +
-					`<path d="M13.8 7.8 16.8 16.0" stroke="#748297" stroke-width="2.2" stroke-linecap="round"/>` +
-					`<path d="M4.6 13.0 C6.6 9.3 8.8 9.4 11.4 13.0 C14.0 16.6 16.2 16.8 18.4 14.6" stroke="#5EEAD4" stroke-width="1.55" stroke-linecap="round"/>` +
-					`<path d="M3.4 16.2 6.6 7.8" stroke="#F8FAFC" stroke-width="2.2" stroke-linecap="round"/>` +
-					`<path d="M10.2 15.6 13.8 7.8" stroke="#F8FAFC" stroke-width="2.2" stroke-linecap="round"/>` +
-					`<rect x="19.5" y="7.0" width="2.2" height="5.4" rx="1.1" fill="#6EE7B7"/>` +
-					`<circle cx="20.6" cy="14.9" r="1.15" fill="#34D399"/>` +
+					`<path d="M6.5 7.8 10.1 15.4" stroke="#7E8BA0" stroke-width="2.15" stroke-linecap="round"/>` +
+					`<path d="M13.7 7.8 16.7 15.8" stroke="#748297" stroke-width="2.15" stroke-linecap="round"/>` +
+					`<path d="M4.6 12.6 C6.6 9.3 8.9 9.4 11.4 12.8 C13.8 16.1 15.8 15.6 18.2 13.7" stroke="#5EEAD4" stroke-width="1.5" stroke-linecap="round"/>` +
+					`<path d="M3.4 16.0 6.5 7.8" stroke="#F8FAFC" stroke-width="2.15" stroke-linecap="round"/>` +
+					`<path d="M10.1 15.4 13.7 7.8" stroke="#F8FAFC" stroke-width="2.15" stroke-linecap="round"/>` +
+					`<path d="M19.75 8.35 C19.75 7.55 21.45 7.55 21.45 8.35 L21.15 11.2 C21.1 11.7 20.1 11.7 20.05 11.2 Z" fill="#6EE7B7"/>` +
+					`<circle cx="20.6" cy="13.3" r="0.98" fill="#4ADEBD"/>` +
 					`</svg>`,
 			)),
 			home:     parse(`<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5"/>`),

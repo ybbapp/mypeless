@@ -327,11 +327,29 @@ func defaultTrayIconPNG() []byte {
 	p4 := pt{22.0, 22.4}
 	mRadius := 1.65
 
-	exTop := pt{27.6, 9.8}
-	exBot := pt{27.6, 16.0}
-	exRadius := 1.65
-	dotCenter := pt{27.6, 21.6}
-	dotRadius := 1.80
+	exTop := pt{27.6, 10.2}
+	exBot := pt{27.6, 14.8}
+	exTopR := 1.45
+	exBotR := 1.10
+	dotCenter := pt{27.6, 18.6}
+	dotRadius := 1.38
+
+	distTapered := func(px, py float64, a, b pt, ra, rb float64) float64 {
+		vx, vy := b.x-a.x, b.y-a.y
+		wx, wy := px-a.x, py-a.y
+		l2 := vx*vx + vy*vy
+		t := 0.0
+		if l2 > 0 {
+			t = (wx*vx + wy*vy) / l2
+			if t < 0 {
+				t = 0
+			} else if t > 1 {
+				t = 1
+			}
+		}
+		r := ra + (rb-ra)*t
+		return math.Hypot(px-(a.x+t*vx), py-(a.y+t*vy)) - r
+	}
 
 	sdf := func(px, py float64) float64 {
 		d := distSeg(px, py, p0, p1) - mRadius
@@ -344,7 +362,7 @@ func defaultTrayIconPNG() []byte {
 		if v := distSeg(px, py, p3, p4) - mRadius; v < d {
 			d = v
 		}
-		if v := distSeg(px, py, exTop, exBot) - exRadius; v < d {
+		if v := distTapered(px, py, exTop, exBot, exTopR, exBotR); v < d {
 			d = v
 		}
 		if v := math.Hypot(px-dotCenter.x, py-dotCenter.y) - dotRadius; v < d {
