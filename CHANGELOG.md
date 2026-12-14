@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.8
+
+Reliability fixes for Apple Speech continuous dictation across pauses, iPhone bookmark/Home Screen pairing URLs with dynamic Mac device titles, and automatic signaling proxy fallback. 修复 Apple Speech 长听写停顿后前文被清空、iPhone 收藏/主屏幕书签丢失房间 ID 与设备标题，以及代理失效导致局域网信令连不上的问题。
+
+- **Apple Speech Pause-Safe Streaming & Auto-Rollover (`internal/stt/`)**: Added segment-timestamp stitching (`SFTranscription.segments`) and transparent `SFSpeechAudioBufferRecognitionRequest` rollover so pausing mid-dictation no longer wipes previously recognized text when Apple Speech starts a new segment, emits an empty callback, or ends early with `isFinal` / error `1110`. 新增基于 `SFTranscription.segments` 时间戳的流式分段拼接与静默自动续接，听写中途停顿后再继续说不再被 Apple Speech 清空前文。
+- **Mobile Bookmark / Home Screen URL Preservation & Dynamic Mac Titles (`web/stream/`)**: Removed hardcoded `start_url: "/mic"` and static app names from `manifest.webmanifest`, canonicalized active pairing URLs to `/m#<id>`, and dynamically updated `document.title` and `apple-mobile-web-app-title` to `Mypeless · <Mac Name>` upon receiving `host-info` (cached per Mac in `localStorage` with a quick-reconnect "Saved Macs" list on the pairing view). 移除 `manifest.webmanifest` 中写死的 `/mic` 与固定标题，规范化链接为 `/m#<id>` 并按连上的 Mac 设备名动态更新页面与主屏幕标题（`Mypeless · <设备名>`），未配对页同时新增「已连接过的 Mac」快捷重连列表。
+- **Automatic Direct Signaling Fallback (`internal/phonemic/signaling.go`)**: When dialing the signaling WebSocket fails while an environment proxy is configured, automatically retry once with a direct (no-proxy) transport so stale or broken local proxy env vars no longer block QR pairing. 当环境代理配置失效导致信令 WebSocket 建连失败时，自动直连重试一次，避免异常代理环境变量阻塞扫码配对。
+
 ## v0.1.7
 
 Pure-LAN remote Mac desktop viewer with HEVC/H.264 auto-negotiation, automatic adaptive quality/frame-rate, and iPhone Picture-in-Picture (PiP), plus click-to-enlarge QR lightbox and macOS 14+ app-switching fix. 新增纯局域网远程播放 Mac 桌面（HEVC 优先自动回退 H.264、全自动自适应画质与跳帧、iPhone 画中画 PiP），同时新增二维码点击放大浮层并修复 macOS 14+ 后台切 App。
