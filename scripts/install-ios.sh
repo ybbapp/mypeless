@@ -136,7 +136,19 @@ refresh_provisioning_profile() {
     local tmpdir
     tmpdir=$(mktemp -d)
     trap 'rm -rf "$tmpdir"' RETURN
-    mkdir -p "$tmpdir/App.xcodeproj" "$tmpdir/Sources"
+    mkdir -p "$tmpdir/App.xcodeproj/xcshareddata/xcschemes" "$tmpdir/Sources"
+    cat > "$tmpdir/App.xcodeproj/xcshareddata/xcschemes/ProvisionBootstrap.xcscheme" <<'SCHEME'
+<?xml version="1.0" encoding="UTF-8"?>
+<Scheme LastUpgradeVersion = "1600" version = "1.7">
+   <BuildAction parallelizeBuildables = "YES" buildImplicitDependencies = "YES">
+      <BuildActionEntries>
+         <BuildActionEntry buildForTesting = "NO" buildForRunning = "YES" buildForProfiling = "NO" buildForArchiving = "NO" buildForAnalyzing = "NO">
+            <BuildableReference BuildableIdentifier = "primary" BlueprintIdentifier = "1010" BuildableName = "ProvisionBootstrap.app" BlueprintName = "ProvisionBootstrap" ReferencedContainer = "container:App.xcodeproj"/>
+         </BuildActionEntry>
+      </BuildActionEntries>
+   </BuildAction>
+</Scheme>
+SCHEME
     cat > "$tmpdir/Sources/App.swift" <<'SWIFT'
 import UIKit
 @main
@@ -218,9 +230,9 @@ PBX
     if [[ -n "$want_udid" ]]; then
         dest="platform=iOS,id=${want_udid}"
     fi
-    xcodebuild \
+    if ! xcodebuild \
         -project "$tmpdir/App.xcodeproj" \
-        -target ProvisionBootstrap \
+        -scheme ProvisionBootstrap \
         -configuration Debug \
         -destination "$dest" \
         -allowProvisioningUpdates \
@@ -228,7 +240,11 @@ PBX
         CODE_SIGN_STYLE=Automatic \
         DEVELOPMENT_TEAM="$team_id" \
         PRODUCT_BUNDLE_IDENTIFIER="$want_id" \
-        build >/dev/null
+        build; then
+        echo "" >&2
+        echo "Hint: If Xcode reported missing/expired Apple ID credentials, open Xcode on this Mac -> Settings -> Accounts -> sign in to your Apple ID (Team $team_id), then re-run this script." >&2
+        return 1
+    fi
 }
 
 if ! profile_path=$(has_valid_profile "$bundle_id" "$device_udid"); then
