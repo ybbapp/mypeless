@@ -47,17 +47,28 @@
         <p class="hero-subcopy" data-i18n="hero.subcopy">macOS 原生语音输入与 AI 润色。纯 Go，零 WebView。</p>
 
         <div class="hero-action">
-          <a class="btn-primary" href="/download">
-            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M10 3v10"/>
-              <path d="m6 9 4 4 4-4"/>
-              <path d="M4 16h12"/>
-            </svg>
-            <span data-i18n="hero.cta">下载 macOS 版</span>
-          </a>
+          <div class="hero-cta-row">
+            <a class="btn-primary" id="hero-download-btn" href="/download">
+              <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10 3v10"/>
+                <path d="m6 9 4 4 4-4"/>
+                <path d="M4 16h12"/>
+              </svg>
+              <span id="hero-download-label" data-i18n="hero.cta">下载 macOS 版</span>
+            </a>
+
+            <button type="button" class="qr-pill-btn" id="hero-qr-trigger" aria-label="扫码下载，点击放大二维码">
+              <canvas class="qr-thumb-canvas" id="hero-qr-canvas" width="64" height="64" aria-hidden="true"></canvas>
+              <span class="qr-pill-copy">
+                <strong data-i18n="qr.scanEntry">扫码下载</strong>
+                <span data-i18n="qr.zoomHint">点击放大</span>
+              </span>
+            </button>
+          </div>
 
           <p class="hero-meta">
-            <span id="hero-release-meta">v0.1.9 · 8.2 MB · Apple Silicon · macOS 13+</span>
+            <span id="hero-release-meta">v0.2.1 · 10.7 MB · Apple Silicon · macOS 13+</span>
+            <a class="meta-link" href="/dl" data-i18n="hero.allPlatforms">所有系统</a>
             <a class="meta-link" id="hero-release-notes" href="https://github.com/ybbapp/mypeless/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="hero.releases">Releases</a>
           </p>
         </div>
@@ -293,43 +304,60 @@
 
     <section class="section" id="download">
       <div class="container">
-        <h2 class="section-heading" data-i18n="download.heading">下载 Mypeless</h2>
+        <div class="download-header-row">
+          <h2 class="section-heading" data-i18n="download.heading">下载 Mypeless</h2>
+          <div class="os-tabs" role="tablist" aria-label="选择操作系统">
+            <button type="button" class="os-tab" role="tab" data-os="macos" aria-selected="true">macOS</button>
+            <button type="button" class="os-tab" role="tab" data-os="windows" aria-selected="false">Windows</button>
+            <button type="button" class="os-tab" role="tab" data-os="android" aria-selected="false">Android</button>
+            <button type="button" class="os-tab" role="tab" data-os="ios" aria-selected="false">iOS</button>
+          </div>
+        </div>
 
         <div class="download-shell">
           <div class="download-top">
             <div class="release-identity">
               <img class="release-app-icon" src="/icon-192.png" alt="Mypeless" width="58" height="58">
               <div>
-                <p class="release-title" id="release-title">Mypeless v0.1.9</p>
-                <p class="release-specs" id="release-specs">mypeless-0.1.9-arm64.dmg · 8.2 MB · Apple Silicon · macOS 13+</p>
+                <p class="release-title" id="release-title">Mypeless v0.2.1 · macOS</p>
+                <p class="release-specs" id="release-specs">mypeless-0.2.1-arm64.dmg · 10.7 MB · Apple Silicon · macOS 13+</p>
               </div>
             </div>
 
-            <a class="btn-primary" href="/download">
-              <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M10 3v10"/>
-                <path d="m6 9 4 4 4-4"/>
-                <path d="M4 16h12"/>
-              </svg>
-              <span data-i18n="download.cta">下载 DMG</span>
-            </a>
+            <div class="download-top-actions">
+              <a class="btn-primary" id="section-download-btn" href="/download/macos">
+                <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M10 3v10"/>
+                  <path d="m6 9 4 4 4-4"/>
+                  <path d="M4 16h12"/>
+                </svg>
+                <span id="section-download-label" data-i18n="download.cta">下载 macOS DMG</span>
+              </a>
+
+              <button type="button" class="qr-card-btn" id="download-qr-trigger" aria-label="手机扫码下载，点击放大二维码">
+                <canvas class="qr-mini-canvas" id="download-qr-canvas" width="96" height="96" aria-hidden="true"></canvas>
+                <span class="qr-card-copy">
+                  <strong data-i18n="qr.scanTitle">扫码下载</strong>
+                  <span data-i18n="qr.zoomHint">点击放大</span>
+                </span>
+              </button>
+            </div>
           </div>
 
           <ol class="steps-strip">
-            <li class="step-item" data-i18n="download.step1">拖入「应用程序」</li>
-            <li class="step-item" data-i18n="download.step2">授予麦克风与辅助权限</li>
-            <li class="step-item" data-i18n="download.step3">连按 Control 开说</li>
+            <li class="step-item" id="download-step-1" data-i18n="download.step1">拖入「应用程序」</li>
+            <li class="step-item" id="download-step-2" data-i18n="download.step2">授予麦克风与辅助权限</li>
+            <li class="step-item" id="download-step-3" data-i18n="download.step3">连按 Control 开说</li>
           </ol>
 
           <div class="download-bottom">
             <div class="code-row">
-              <code id="verify-cmd">shasum -a 256 ~/Downloads/mypeless-0.1.9-arm64.dmg</code>
+              <code id="verify-cmd">shasum -a 256 ~/Downloads/mypeless-0.2.1-arm64.dmg</code>
               <button type="button" class="copy-cmd-btn" id="copy-verify-btn" data-i18n="download.copy">复制</button>
             </div>
 
-            <div class="download-links">
-              <a href="/download?direct=1" data-i18n="download.direct">GitHub 源站</a>
-              <a id="checksums-link" href="https://github.com/ybbapp/mypeless/releases/download/v0.1.9/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">SHA256SUMS.txt</a>
+            <div class="download-links" id="download-links">
+              <a href="/download/macos?direct=1" data-i18n="download.direct">GitHub 源站</a>
               <a href="https://github.com/ybbapp/mypeless/releases" target="_blank" rel="noopener noreferrer" data-i18n="download.history">历史版本</a>
               <a href="https://github.com/ybbapp/mypeless/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a>
             </div>
@@ -339,15 +367,33 @@
     </section>
   </main>
 
+  <div class="qr-modal-backdrop" id="qr-modal" role="dialog" aria-modal="true" aria-labelledby="qr-modal-title" hidden>
+    <div class="qr-modal-panel">
+      <div class="qr-modal-head">
+        <h2 class="qr-modal-title" id="qr-modal-title" data-i18n="qr.modalTitle">扫码下载 Mypeless</h2>
+        <button type="button" class="qr-modal-close" id="qr-modal-close" aria-label="关闭">×</button>
+      </div>
+      <div class="qr-modal-stage">
+        <canvas class="qr-large-canvas" id="qr-large-canvas" width="280" height="280" aria-label="下载页面二维码"></canvas>
+      </div>
+      <p class="qr-modal-desc" data-i18n="qr.modalDesc">扫码后自动识别系统进入对应下载，也可手动切换 macOS / Windows / Android / iOS。</p>
+      <p class="qr-modal-url" id="qr-modal-url"></p>
+      <div class="qr-modal-actions">
+        <a class="copy-cmd-btn" href="/dl" data-i18n="qr.openPortal">打开下载页</a>
+        <button type="button" class="copy-cmd-btn" id="qr-copy-url-btn" data-i18n="qr.copyUrl">复制链接</button>
+      </div>
+    </div>
+  </div>
+
   <footer class="site-footer">
     <div class="container footer-inner">
       <div class="footer-brand">
-        <img src="/icon-192.png" alt="" width="20" height="20" style="border-radius:5px">
+        <img class="footer-icon" src="/icon-192.png" alt="" width="20" height="20">
         <span>Mypeless · MIT</span>
       </div>
 
       <div class="footer-links">
-        <a href="/download" data-i18n="footer.download">下载</a>
+        <a href="/dl" data-i18n="footer.download">下载</a>
         <a href="/mic" data-i18n="footer.phoneMic">手机麦</a>
         <a href="https://github.com/ybbapp/mypeless" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a href="https://github.com/ybbapp/mypeless/releases" target="_blank" rel="noopener noreferrer">Releases</a>

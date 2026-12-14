@@ -9,16 +9,43 @@ export const GITHUB_LATEST_RELEASE_API = `https://api.github.com/repos/${GITHUB_
 export const RELEASE_CACHE_TTL_MS = 300_000;
 
 export const FALLBACK_RELEASE = Object.freeze({
-  tag: 'v0.1.9',
-  version: '0.1.9',
-  publishedAt: '2026-12-14T07:17:51Z',
-  releaseUrl: `https://github.com/${GITHUB_REPO}/releases/tag/v0.1.9`,
+  tag: 'v0.2.1',
+  version: '0.2.1',
+  publishedAt: '2026-12-14T18:36:00Z',
+  releaseUrl: `https://github.com/${GITHUB_REPO}/releases/tag/v0.2.1`,
   dmg: Object.freeze({
-    name: 'mypeless-0.1.9-arm64.dmg',
-    size: 8636416,
-    url: `https://github.com/${GITHUB_REPO}/releases/download/v0.1.9/mypeless-0.1.9-arm64.dmg`,
+    name: 'mypeless-0.2.1-arm64.dmg',
+    size: 11220000,
+    url: `https://github.com/${GITHUB_REPO}/releases/download/v0.2.1/mypeless-0.2.1-arm64.dmg`,
   }),
-  checksumsUrl: `https://github.com/${GITHUB_REPO}/releases/download/v0.1.9/SHA256SUMS.txt`,
+  platforms: Object.freeze({
+    macos: Object.freeze({
+      name: 'mypeless-0.2.1-arm64.dmg',
+      size: 11220000,
+      url: `https://github.com/${GITHUB_REPO}/releases/download/v0.2.1/mypeless-0.2.1-arm64.dmg`,
+    }),
+    windows: Object.freeze({
+      name: 'mypeless-setup-0.2.1-amd64.exe',
+      size: 5767168,
+      url: `https://github.com/${GITHUB_REPO}/releases/download/v0.2.1/mypeless-setup-0.2.1-amd64.exe`,
+      portable: Object.freeze({
+        name: 'mypeless-win.exe',
+        size: 18350080,
+        url: `https://github.com/${GITHUB_REPO}/releases/download/v0.2.1/mypeless-win.exe`,
+      }),
+      installScript: Object.freeze({
+        name: 'install.ps1',
+        size: 6963,
+        url: `https://github.com/${GITHUB_REPO}/releases/download/v0.2.1/install.ps1`,
+      }),
+    }),
+    android: Object.freeze({
+      name: 'mypeless-remote-0.2.1.apk',
+      size: 57776537,
+      url: `https://github.com/${GITHUB_REPO}/releases/download/v0.2.1/mypeless-remote-0.2.1.apk`,
+    }),
+  }),
+  checksumsUrl: '',
   source: 'fallback',
 });
 
@@ -42,10 +69,20 @@ export function isTrustedGitHubUrl(raw) {
   }
 }
 
-export function safeFileName(name, fallback = 'mypeless-macos.dmg') {
+export function safeFileName(name, fallback = 'mypeless-macos.dmg', ext = '.dmg') {
   if (typeof name !== 'string') return fallback;
   const cleaned = name.replace(/[^a-zA-Z0-9._-]/g, '');
-  return cleaned.endsWith('.dmg') ? cleaned : fallback;
+  if (!cleaned || cleaned.startsWith('.')) return fallback;
+  return ext && !cleaned.toLowerCase().endsWith(ext.toLowerCase()) ? fallback : cleaned;
+}
+
+function toAsset(asset, fallbackName, ext) {
+  if (!asset || !isTrustedGitHubUrl(asset.browser_download_url)) return null;
+  return {
+    name: safeFileName(asset.name, fallbackName, ext),
+    size: Number.isFinite(asset.size) ? asset.size : 0,
+    url: asset.browser_download_url,
+  };
 }
 
 export function normalizeReleasePayload(payload) {
@@ -55,27 +92,46 @@ export function normalizeReleasePayload(payload) {
   const tag = payload.tag_name.trim();
   if (!tag) return null;
   const assets = Array.isArray(payload.assets) ? payload.assets : [];
+  const trusted = assets.filter(asset => typeof asset?.name === 'string' && isTrustedGitHubUrl(asset.browser_download_url));
+
   const dmgAsset =
-    assets.find(asset => typeof asset?.name === 'string' && /arm64\.dmg$/i.test(asset.name) && isTrustedGitHubUrl(asset.browser_download_url)) ||
-    assets.find(asset => typeof asset?.name === 'string' && /\.dmg$/i.test(asset.name) && isTrustedGitHubUrl(asset.browser_download_url));
+    trusted.find(asset => /arm64\.dmg$/i.test(asset.name)) ||
+    trusted.find(asset => /\.dmg$/i.test(asset.name));
   if (!dmgAsset) return null;
 
-  const checksumsAsset = assets.find(
-    asset => typeof asset?.name === 'string' && /sha256/i.test(asset.name) && isTrustedGitHubUrl(asset.browser_download_url),
-  );
+  const winSetupAsset =
+    trusted.find(asset => /setup.*\.exe$/i.test(asset.name)) ||
+    trusted.find(asset => /\.exe$/i.test(asset.name));
+  const winPortableAsset = trusted.find(asset => /^mypeless-win\.exe$/i.test(asset.name));
+  const winInstallScriptAsset = trusted.find(asset => /^install\.ps1$/i.test(asset.name));
+  const androidAsset = trusted.find(asset => /\.apk$/i.test(asset.name));
+
+  const checksumsAsset = trusted.find(asset => /sha256/i.test(asset.name));
   const releaseUrl = isTrustedGitHubUrl(payload.html_url)
     ? payload.html_url
     : `https://github.com/${GITHUB_REPO}/releases/tag/${encodeURIComponent(tag)}`;
+
+  const macos = toAsset(dmgAsset, 'mypeless-macos.dmg', '.dmg');
+  const windowsBase = toAsset(winSetupAsset, 'mypeless-setup.exe', '.exe');
+  const windows = windowsBase
+    ? {
+        ...windowsBase,
+        portable: toAsset(winPortableAsset, 'mypeless-win.exe', '.exe'),
+        installScript: toAsset(winInstallScriptAsset, 'install.ps1', '.ps1'),
+      }
+    : null;
+  const android = toAsset(androidAsset, 'mypeless-remote.apk', '.apk');
 
   return {
     tag,
     version: tag.replace(/^v/i, ''),
     publishedAt: typeof payload.published_at === 'string' ? payload.published_at : '',
     releaseUrl,
-    dmg: {
-      name: safeFileName(dmgAsset.name),
-      size: Number.isFinite(dmgAsset.size) ? dmgAsset.size : 0,
-      url: dmgAsset.browser_download_url,
+    dmg: macos,
+    platforms: {
+      macos,
+      windows,
+      android,
     },
     checksumsUrl: checksumsAsset?.browser_download_url ?? '',
     source: 'github',

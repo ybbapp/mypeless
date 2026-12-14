@@ -11,7 +11,16 @@ import {
 
 const roles = ['receiver', 'sender'];
 const other = role => role === 'receiver' ? 'sender' : 'receiver';
-const DOWNLOAD_PATHS = new Set(['/download', '/download/', '/download/macos', '/download/latest']);
+const DOWNLOAD_ASSET_ROUTES = new Map([
+  ['/download', 'macos'],
+  ['/download/', 'macos'],
+  ['/download/macos', 'macos'],
+  ['/download/latest', 'macos'],
+  ['/download/windows', 'windows'],
+  ['/download/windows/portable', 'windows-portable'],
+  ['/download/android', 'android'],
+]);
+const DOWNLOAD_PAGE_PATHS = new Set(['/dl', '/dl/', '/downloads', '/downloads/', '/downloads.html']);
 export const WEB_APP_VERSION = '20261214.7';
 export const MIN_APP_VERSION = '0.1.9';
 export const LATEST_APP_VERSION = '0.2.1';
@@ -42,12 +51,58 @@ function clientIPFrom(request) {
   return ip || 'unknown';
 }
 
-async function handleDownload(request, url, fetchFn = fetch) {
+function selectDownloadAsset(release, target) {
+  switch (target) {
+    case 'windows': {
+      const asset = release?.platforms?.windows;
+      if (!asset) return null;
+      return {
+        asset,
+        contentType: 'application/vnd.microsoft.portable-executable',
+        fallbackName: 'mypeless-setup.exe',
+        ext: '.exe',
+      };
+    }
+    case 'windows-portable': {
+      const asset = release?.platforms?.windows?.portable || release?.platforms?.windows;
+      if (!asset) return null;
+      return {
+        asset,
+        contentType: 'application/vnd.microsoft.portable-executable',
+        fallbackName: 'mypeless-win.exe',
+        ext: '.exe',
+      };
+    }
+    case 'android': {
+      const asset = release?.platforms?.android;
+      if (!asset) return null;
+      return {
+        asset,
+        contentType: 'application/vnd.android.package-archive',
+        fallbackName: 'mypeless-remote.apk',
+        ext: '.apk',
+      };
+    }
+    default: {
+      const asset = release?.platforms?.macos || release?.dmg;
+      if (!asset) return null;
+      return {
+        asset,
+        contentType: 'application/x-apple-diskimage',
+        fallbackName: 'mypeless-macos.dmg',
+        ext: '.dmg',
+      };
+    }
+  }
+}
+
+async function handleDownload(request, url, target, fetchFn = fetch) {
   if (request.method !== 'GET' && request.method !== 'HEAD') {
     return response('Method not allowed', 405);
   }
   const release = await getLatestRelease({ fetchFn });
-  const targetUrl = release?.dmg?.url;
+  const selected = selectDownloadAsset(release, target);
+  const targetUrl = selected?.asset?.url;
   if (!isTrustedGitHubUrl(targetUrl)) {
     return Response.redirect(`https://github.com/${GITHUB_REPO}/releases/latest`, 302);
   }
@@ -72,8 +127,11 @@ async function handleDownload(request, url, fetchFn = fetch) {
       return Response.redirect(targetUrl, 302);
     }
     const headers = new Headers();
-    headers.set('Content-Type', 'application/x-apple-diskimage');
-    headers.set('Content-Disposition', `attachment; filename="${safeFileName(release.dmg.name)}"`);
+    headers.set('Content-Type', selected.contentType);
+    headers.set(
+      'Content-Disposition',
+      `attachment; filename="${safeFileName(selected.asset.name, selected.fallbackName, selected.ext)}"`,
+    );
     headers.set('Cache-Control', 'public, max-age=3600');
     headers.set('X-Content-Type-Options', 'nosniff');
     headers.set('X-Mypeless-Version', release.tag);
@@ -116,8 +174,12 @@ export default {
         headers: { 'Cache-Control': 'public, max-age=300, stale-while-revalidate=3600' },
       });
     }
-    if (DOWNLOAD_PATHS.has(url.pathname)) {
-      return handleDownload(request, url, fetchFn);
+    if (DOWNLOAD_PAGE_PATHS.has(url.pathname)) {
+      const target = new Request(new URL('/downloads.html', url), request);
+      return withNoStoreHTML(await env.ASSETS.fetch(target));
+    }
+    if (DOWNLOAD_ASSET_ROUTES.has(url.pathname)) {
+      return handleDownload(request, url, DOWNLOAD_ASSET_ROUTES.get(url.pathname), fetchFn);
     }
     if (url.pathname === '/m' || url.pathname === '/mic' || url.pathname === '/mic.html') {
       const target = url.pathname === '/m' ? new Request(new URL('/mic', url), request) : request;

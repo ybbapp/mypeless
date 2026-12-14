@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import worker from '../worker.js';
 import {
@@ -8,38 +11,94 @@ import {
   normalizeReleasePayload,
   resetReleaseCache,
 } from '../lib.js';
+import { encodeQR } from '../public/qr.js';
+import {
+  detectClientOS,
+  getPlatformDownloadInfo,
+  normalizeOS,
+} from '../public/download-data.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const publicDir = path.join(__dirname, '..', 'public');
 
 const sampleGitHubRelease = {
-  tag_name: 'v0.2.0',
+  tag_name: 'v0.2.1',
   published_at: '2026-12-20T08:00:00Z',
-  html_url: 'https://github.com/ybbapp/mypeless/releases/tag/v0.2.0',
+  html_url: 'https://github.com/ybbapp/mypeless/releases/tag/v0.2.1',
   assets: [
     {
       name: 'SHA256SUMS.txt',
       size: 91,
-      browser_download_url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.0/SHA256SUMS.txt',
+      browser_download_url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.1/SHA256SUMS.txt',
     },
     {
-      name: 'mypeless-0.2.0-arm64.dmg',
+      name: 'mypeless-0.2.1-arm64.dmg',
       size: 9123456,
-      browser_download_url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.0/mypeless-0.2.0-arm64.dmg',
+      browser_download_url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.1/mypeless-0.2.1-arm64.dmg',
+    },
+    {
+      name: 'mypeless-setup-0.2.1-amd64.exe',
+      size: 5767168,
+      browser_download_url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.1/mypeless-setup-0.2.1-amd64.exe',
+    },
+    {
+      name: 'mypeless-win.exe',
+      size: 18350080,
+      browser_download_url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.1/mypeless-win.exe',
+    },
+    {
+      name: 'install.ps1',
+      size: 6963,
+      browser_download_url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.1/install.ps1',
+    },
+    {
+      name: 'mypeless-remote-0.2.1.apk',
+      size: 57776537,
+      browser_download_url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.1/mypeless-remote-0.2.1.apk',
     },
   ],
 };
 
-test('normalizeReleasePayload extracts trusted DMG and checksums assets and rejects untrusted hosts', () => {
+test('normalizeReleasePayload extracts trusted multi-platform assets and rejects untrusted hosts', () => {
   const normalized = normalizeReleasePayload(sampleGitHubRelease);
   assert.deepEqual(normalized, {
-    tag: 'v0.2.0',
-    version: '0.2.0',
+    tag: 'v0.2.1',
+    version: '0.2.1',
     publishedAt: '2026-12-20T08:00:00Z',
-    releaseUrl: 'https://github.com/ybbapp/mypeless/releases/tag/v0.2.0',
+    releaseUrl: 'https://github.com/ybbapp/mypeless/releases/tag/v0.2.1',
     dmg: {
-      name: 'mypeless-0.2.0-arm64.dmg',
+      name: 'mypeless-0.2.1-arm64.dmg',
       size: 9123456,
-      url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.0/mypeless-0.2.0-arm64.dmg',
+      url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.1/mypeless-0.2.1-arm64.dmg',
     },
-    checksumsUrl: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.0/SHA256SUMS.txt',
+    platforms: {
+      macos: {
+        name: 'mypeless-0.2.1-arm64.dmg',
+        size: 9123456,
+        url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.1/mypeless-0.2.1-arm64.dmg',
+      },
+      windows: {
+        name: 'mypeless-setup-0.2.1-amd64.exe',
+        size: 5767168,
+        url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.1/mypeless-setup-0.2.1-amd64.exe',
+        portable: {
+          name: 'mypeless-win.exe',
+          size: 18350080,
+          url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.1/mypeless-win.exe',
+        },
+        installScript: {
+          name: 'install.ps1',
+          size: 6963,
+          url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.1/install.ps1',
+        },
+      },
+      android: {
+        name: 'mypeless-remote-0.2.1.apk',
+        size: 57776537,
+        url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.1/mypeless-remote-0.2.1.apk',
+      },
+    },
+    checksumsUrl: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.1/SHA256SUMS.txt',
     source: 'github',
   });
 
@@ -47,9 +106,9 @@ test('normalizeReleasePayload extracts trusted DMG and checksums assets and reje
     ...sampleGitHubRelease,
     assets: [
       {
-        name: 'mypeless-0.2.0-arm64.dmg',
+        name: 'mypeless-0.2.1-arm64.dmg',
         size: 123,
-        browser_download_url: 'https://evil.example/mypeless-0.2.0-arm64.dmg',
+        browser_download_url: 'https://evil.example/mypeless-0.2.1-arm64.dmg',
       },
     ],
   });
@@ -74,8 +133,10 @@ test('GET /api/release returns normalized GitHub release and caches subsequent c
   assert.equal(first.status, 200);
   assert.match(first.headers.get('Cache-Control') || '', /max-age=300/);
   const body = await first.json();
-  assert.equal(body.tag, 'v0.2.0');
-  assert.equal(body.dmg.name, 'mypeless-0.2.0-arm64.dmg');
+  assert.equal(body.tag, 'v0.2.1');
+  assert.equal(body.dmg.name, 'mypeless-0.2.1-arm64.dmg');
+  assert.equal(body.platforms.windows.name, 'mypeless-setup-0.2.1-amd64.exe');
+  assert.equal(body.platforms.android.name, 'mypeless-remote-0.2.1.apk');
 
   const second = await worker.fetch(new Request('https://mypeless.ybbapp.com/api/release'), env);
   assert.equal(second.status, 200);
@@ -96,43 +157,53 @@ test('GET /api/release falls back to built-in release metadata when GitHub fails
   const body = await res.json();
   assert.equal(body.tag, FALLBACK_RELEASE.tag);
   assert.equal(body.dmg.name, FALLBACK_RELEASE.dmg.name);
+  assert.equal(body.platforms.windows.name, FALLBACK_RELEASE.platforms.windows.name);
+  assert.equal(body.platforms.android.name, FALLBACK_RELEASE.platforms.android.name);
   assert.equal(body.source, 'fallback');
 });
 
-test('/download streams DMG with attachment headers, supports HEAD and ?direct=1, and falls back to 302 on upstream failure', async () => {
+test('/download routes stream macOS, Windows, and Android binaries with proper headers', async () => {
   resetReleaseCache();
-  const dmgBytes = new Uint8Array([0x64, 0x6d, 0x67, 0x21]);
+  const payloadBytes = new Uint8Array([0x4d, 0x59, 0x50, 0x21]);
   const env = {
     FETCH: async (url, init) => {
       if (url === GITHUB_LATEST_RELEASE_API) {
         return new Response(JSON.stringify(sampleGitHubRelease), { status: 200 });
       }
-      assert.equal(url, sampleGitHubRelease.assets[1].browser_download_url);
-      return new Response(init?.method === 'HEAD' ? null : dmgBytes, {
+      return new Response(init?.method === 'HEAD' ? null : payloadBytes, {
         status: 200,
-        headers: { 'Content-Length': String(dmgBytes.byteLength), ETag: '"abc123"' },
+        headers: { 'Content-Length': String(payloadBytes.byteLength), ETag: '"abc123"' },
       });
     },
   };
 
-  for (const path of ['/download', '/download/macos', '/download/latest']) {
-    const res = await worker.fetch(new Request(`https://mypeless.ybbapp.com${path}`), env);
-    assert.equal(res.status, 200, path);
-    assert.equal(res.headers.get('Content-Type'), 'application/x-apple-diskimage');
-    assert.equal(res.headers.get('Content-Disposition'), 'attachment; filename="mypeless-0.2.0-arm64.dmg"');
-    assert.equal(res.headers.get('X-Mypeless-Version'), 'v0.2.0');
-    assert.equal(res.headers.get('X-Content-Type-Options'), 'nosniff');
-    assert.deepEqual(new Uint8Array(await res.arrayBuffer()), dmgBytes);
+  const cases = [
+    ['/download', 'application/x-apple-diskimage', 'mypeless-0.2.1-arm64.dmg'],
+    ['/download/macos', 'application/x-apple-diskimage', 'mypeless-0.2.1-arm64.dmg'],
+    ['/download/latest', 'application/x-apple-diskimage', 'mypeless-0.2.1-arm64.dmg'],
+    ['/download/windows', 'application/vnd.microsoft.portable-executable', 'mypeless-setup-0.2.1-amd64.exe'],
+    ['/download/windows/portable', 'application/vnd.microsoft.portable-executable', 'mypeless-win.exe'],
+    ['/download/android', 'application/vnd.android.package-archive', 'mypeless-remote-0.2.1.apk'],
+  ];
+
+  for (const [route, expectedType, expectedName] of cases) {
+    const res = await worker.fetch(new Request(`https://mypeless.ybbapp.com${route}`), env);
+    assert.equal(res.status, 200, route);
+    assert.equal(res.headers.get('Content-Type'), expectedType, route);
+    assert.equal(res.headers.get('Content-Disposition'), `attachment; filename="${expectedName}"`, route);
+    assert.equal(res.headers.get('X-Mypeless-Version'), 'v0.2.1', route);
+    assert.equal(res.headers.get('X-Content-Type-Options'), 'nosniff', route);
+    assert.deepEqual(new Uint8Array(await res.arrayBuffer()), payloadBytes, route);
   }
 
   const head = await worker.fetch(new Request('https://mypeless.ybbapp.com/download', { method: 'HEAD' }), env);
   assert.equal(head.status, 200);
-  assert.equal(head.headers.get('Content-Length'), String(dmgBytes.byteLength));
+  assert.equal(head.headers.get('Content-Length'), String(payloadBytes.byteLength));
   assert.equal((await head.arrayBuffer()).byteLength, 0);
 
-  const direct = await worker.fetch(new Request('https://mypeless.ybbapp.com/download?direct=1'), env);
+  const direct = await worker.fetch(new Request('https://mypeless.ybbapp.com/download/android?direct=1'), env);
   assert.equal(direct.status, 302);
-  assert.equal(direct.headers.get('Location'), sampleGitHubRelease.assets[1].browser_download_url);
+  assert.equal(direct.headers.get('Location'), sampleGitHubRelease.assets[5].browser_download_url);
 
   const failingEnv = {
     FETCH: async url => {
@@ -142,10 +213,122 @@ test('/download streams DMG with attachment headers, supports HEAD and ?direct=1
       return new Response('upstream error', { status: 502 });
     },
   };
-  const fallbackRedirect = await worker.fetch(new Request('https://mypeless.ybbapp.com/download'), failingEnv);
+  const fallbackRedirect = await worker.fetch(new Request('https://mypeless.ybbapp.com/download/windows'), failingEnv);
   assert.equal(fallbackRedirect.status, 302);
-  assert.equal(fallbackRedirect.headers.get('Location'), sampleGitHubRelease.assets[1].browser_download_url);
+  assert.equal(fallbackRedirect.headers.get('Location'), sampleGitHubRelease.assets[2].browser_download_url);
 
   const postRes = await worker.fetch(new Request('https://mypeless.ybbapp.com/download', { method: 'POST' }), env);
   assert.equal(postRes.status, 405);
+});
+
+test('/dl and /downloads serve downloads.html with no-store Cache-Control', async () => {
+  const seen = [];
+  const env = {
+    ASSETS: {
+      fetch: async req => {
+        seen.push(new URL(req.url).pathname);
+        return new Response('<!doctype html><title>Downloads</title>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        });
+      },
+    },
+  };
+
+  for (const route of ['/dl', '/dl/', '/downloads', '/downloads/']) {
+    const res = await worker.fetch(new Request(`https://mypeless.ybbapp.com${route}`), env);
+    assert.equal(res.status, 200, route);
+    assert.equal(res.headers.get('Cache-Control'), 'no-cache, no-store, must-revalidate', route);
+    assert.equal(res.headers.get('Pragma'), 'no-cache', route);
+  }
+  assert.deepEqual(seen, ['/downloads.html', '/downloads.html', '/downloads.html', '/downloads.html']);
+});
+
+test('detectClientOS identifies Android, iOS, iPadOS, Windows, macOS, and query overrides', () => {
+  assert.equal(
+    detectClientOS({ userAgent: 'Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36' }),
+    'android',
+  );
+  assert.equal(
+    detectClientOS({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X)' }),
+    'ios',
+  );
+  assert.equal(
+    detectClientOS({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', platform: 'MacIntel', maxTouchPoints: 5 }),
+    'ios',
+  );
+  assert.equal(
+    detectClientOS({ userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' }),
+    'windows',
+  );
+  assert.equal(
+    detectClientOS({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', platform: 'MacIntel', maxTouchPoints: 0 }),
+    'macos',
+  );
+  assert.equal(
+    detectClientOS({ userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)', queryOS: 'android' }),
+    'android',
+  );
+  assert.equal(normalizeOS('win64'), 'windows');
+  assert.equal(normalizeOS('iphone'), 'ios');
+});
+
+test('getPlatformDownloadInfo provides valid routes and metadata for all platforms in zh and en', () => {
+  const normalized = normalizeReleasePayload(sampleGitHubRelease);
+  for (const lang of ['zh', 'en']) {
+    const mac = getPlatformDownloadInfo(normalized, 'macos', lang);
+    assert.equal(mac.href, '/download/macos');
+    assert.match(mac.specs, /mypeless-0\.2\.1-arm64\.dmg/);
+
+    const win = getPlatformDownloadInfo(normalized, 'windows', lang);
+    assert.equal(win.href, '/download/windows');
+    assert.match(win.specs, /mypeless-setup-0\.2\.1-amd64\.exe/);
+    assert.ok(win.extraLinks.some(l => l.href === '/download/windows/portable'));
+
+    const android = getPlatformDownloadInfo(normalized, 'android', lang);
+    assert.equal(android.href, '/download/android');
+    assert.match(android.specs, /mypeless-remote-0\.2\.1\.apk/);
+
+    const ios = getPlatformDownloadInfo(normalized, 'ios', lang);
+    assert.equal(ios.href, '/mic');
+  }
+});
+
+test('encodeQR produces valid ISO/IEC 18004 matrices with intact finder and timing patterns', () => {
+  const qr = encodeQR('https://mypeless.ybbapp.com/dl');
+  assert.equal(qr.version, 3);
+  assert.equal(qr.size, 29);
+  assert.equal(qr.modules.length, 29);
+  assert.ok(qr.modules.every(row => row.length === 29));
+
+  // Verify 7x7 finder border rings at top-left, top-right, bottom-left
+  for (const [top, left] of [[0, 0], [0, qr.size - 7], [qr.size - 7, 0]]) {
+    for (let i = 0; i < 7; i++) {
+      assert.equal(qr.modules[top][left + i], true);
+      assert.equal(qr.modules[top + 6][left + i], true);
+      assert.equal(qr.modules[top + i][left], true);
+      assert.equal(qr.modules[top + i][left + 6], true);
+    }
+    assert.equal(qr.modules[top + 3][left + 3], true);
+  }
+  // Verify alternating timing patterns
+  for (let i = 8; i < qr.size - 8; i++) {
+    assert.equal(qr.modules[6][i], i % 2 === 0);
+    assert.equal(qr.modules[i][6], i % 2 === 0);
+  }
+  assert.throws(() => encodeQR('x'.repeat(200)), /too long/i);
+});
+
+test('new download portal and QR modules stay CSP-safe (zero innerHTML, .style., inline style=)', () => {
+  for (const file of ['qr.js', 'download-data.js', 'downloads.js']) {
+    const src = fs.readFileSync(path.join(publicDir, file), 'utf8');
+    assert.doesNotMatch(src, /\.style\./, `${file} must not mutate .style.`);
+    assert.doesNotMatch(src, /\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/, `${file} must not use innerHTML`);
+  }
+  const dlHtml = fs.readFileSync(path.join(publicDir, 'downloads.html'), 'utf8');
+  assert.doesNotMatch(dlHtml, /\sstyle=/i, 'downloads.html must not contain inline style attributes');
+  const homeHtml = fs.readFileSync(path.join(publicDir, 'index.html'), 'utf8');
+  assert.match(homeHtml, /id="hero-qr-trigger"/);
+  assert.match(homeHtml, /id="download-qr-trigger"/);
+  assert.match(homeHtml, /id="qr-modal"/);
 });
