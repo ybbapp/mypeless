@@ -3,13 +3,67 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/storage"
+	"github.com/ybbapp/mypeless/internal/stt"
 )
+
+func TestPersonalVocabularyDictation(t *testing.T) {
+	const raw, corrected = "打开剪切吧", "打开剪贴板"
+	for _, mode := range []string{"fast", "offline", "polish"} {
+		vocab, err := stt.OpenVocabulary(filepath.Join(t.TempDir(), "vocab.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for range 3 {
+			if err := vocab.Learn(raw, corrected); err != nil {
+				t.Fatal(err)
+			}
+		}
+		requests := make(chan domain.PolishRequest, 1)
+		client := &fakePolishClient{polish: func(_ context.Context, req domain.PolishRequest) (string, error) {
+			requests <- req
+			return corrected, nil
+		}}
+		engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+			return domain.Transcription{Text: raw}, nil
+		}}
+		native := &fakeNative{}
+		ctrl, sub := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: native, LLM: client, Vocabulary: vocab}, engine, func(settings *domain.Settings) {
+			settings.AutoPolish = mode != "offline"
+			settings.PolishInstructions = "保留格式"
+			settings.DisablePolishFastPath = mode == "polish"
+			settings.LLM = domain.LLMConfig{Provider: "test", BaseURL: "http://localhost/v1", Model: "test-model"}
+		})
+		if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+			t.Fatal(err)
+		}
+		if err := ctrl.StopRecording(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		awaitPhase(t, sub, domain.CapsuleSuccess)
+		if len(native.injections) != 1 || native.injections[0].Text != corrected {
+			t.Fatal(native.injections)
+		}
+		if mode != "polish" {
+			if len(requests) != 0 {
+				t.Fatal("unexpected polish")
+			}
+			assertDictationHistory(t, ctrl, raw, corrected, "")
+		} else {
+			req := awaitValue(t, requests)
+			if req.Text != raw || !strings.Contains(req.Instructions, "保留格式") || !strings.Contains(req.Instructions, "剪切吧→剪贴板") {
+				t.Fatal(req)
+			}
+		}
+	}
+}
 
 type fakeStreamEngine struct {
 	*fakeSTTEngine
