@@ -277,6 +277,7 @@ func renderSettingsSpeech(s *appState, lang domain.Language) {
 	watchChange(sttBaseURLSig.Get, func(v string) {
 		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.BaseURL = strings.TrimSpace(v); return c })
 		s.settingsDirty.Set(true)
+		sttTestMsg.Set("")
 	})
 	watchChange(sttOnDeviceSig.Get, func(v bool) {
 		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.RequireOnDevice = v; return c })

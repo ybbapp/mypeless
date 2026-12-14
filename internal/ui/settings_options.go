@@ -301,6 +301,9 @@ func applySTTProviderDefaults(cfg *domain.STTConfig, next domain.STTProvider, ui
 		// Clear BaseURL when switching away from another provider's default URL.
 		cfg.BaseURL = ""
 	}
+	if next == domain.STTOMLX && strings.TrimSpace(cfg.OMLXMode) == "" {
+		cfg.OMLXMode = "managed"
+	}
 	if next == domain.STTAliyun && strings.TrimSpace(cfg.Region) == "" {
 		cfg.Region = "cn-beijing"
 	}

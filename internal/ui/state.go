@@ -183,12 +183,22 @@ type ContinuityScanReport struct {
 	Devices          []ContinuityDevice
 }
 
-// OMLXService manages local oMLX detection, setup, launching, and model downloads.
+// OMLXService manages local oMLX detection, managed server lifecycle, system install/import, and model operations.
 type OMLXService interface {
 	Detect(ctx context.Context, baseURL, credKey string) stt.OMLXStatus
-	StartServer(ctx context.Context, baseURL, credKey string) error
-	InstallAndConfigure(ctx context.Context, baseURL, credKey, defaultRepoID string, onProgress func(stt.OMLXProgress)) error
+	ManagedConfig() stt.OMLXManagedConfig
+	SaveManagedConfig(cfg stt.OMLXManagedConfig) (stt.OMLXManagedConfig, error)
+	RegenerateManagedAPIKey() (stt.OMLXManagedConfig, error)
+	StartManagedServer(ctx context.Context) (stt.OMLXManagedConfig, error)
+	StopManagedServer(ctx context.Context) error
+	RestartManagedServer(ctx context.Context) (stt.OMLXManagedConfig, error)
+	InstallSystemOMLX(ctx context.Context, onProgress func(stt.OMLXProgress)) error
+	ImportSystemOMLX(ctx context.Context) (baseURL, apiKey string, err error)
 	DownloadModel(ctx context.Context, baseURL, credKey, repoID string) error
+	CancelDownload(ctx context.Context, baseURL, credKey, taskID string) error
+	RetryDownload(ctx context.Context, baseURL, credKey, taskID string) error
+	DeleteModel(ctx context.Context, baseURL, credKey, modelName string) error
+	UnloadModel(ctx context.Context, baseURL, credKey, modelID string) error
 }
 
 // MainViewOptions configures optional dependencies and hooks for NewMainView
