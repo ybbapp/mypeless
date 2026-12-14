@@ -1,11 +1,10 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
-  <meta name="theme-color" content="#f3f6f9" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#0b0f14" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#0b0f14">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Mypeless">
@@ -33,6 +32,23 @@
           </svg>
         </span>
         <h1>Mypeless 手机麦克风</h1>
+        <button id="header-theme" type="button" class="theme-toggle-btn theme-toggle-pill" data-theme-toggle aria-label="切换到浅色主题" title="切换到浅色主题">
+          <svg class="icon-theme-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2"/>
+            <path d="M12 20v2"/>
+            <path d="m4.93 4.93 1.41 1.41"/>
+            <path d="m17.66 17.66 1.41 1.41"/>
+            <path d="M2 12h2"/>
+            <path d="M20 12h2"/>
+            <path d="m6.34 17.66-1.41 1.41"/>
+            <path d="m19.07 4.93-1.41 1.41"/>
+          </svg>
+          <svg class="icon-theme-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+          </svg>
+          <span class="theme-toggle-label">浅色</span>
+        </button>
       </div>
       <p class="subtitle">把手机变成 Mac 的无线麦克风 · 声音仅在同一 Wi-Fi 局域网内直传，不会经过公网</p>
     </header>
@@ -146,7 +162,7 @@
               <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
               <line x1="12" y1="19" x2="12" y2="22"/>
             </svg>
-            <span id="resume-gesture-label">轻点一下，开启麦克风并保持常亮</span>
+            <span id="resume-gesture-label">轻点一下，开启麦克风并激活屏幕常亮</span>
           </button>
 
           <div class="meter-box">
@@ -250,6 +266,23 @@
               </svg>
               <span class="topbar-oled-label">立即黑屏</span>
             </button>
+            <button id="topbar-theme" type="button" class="topbar-btn topbar-theme theme-toggle-btn" data-theme-toggle aria-label="切换到浅色主题" title="切换到浅色主题">
+              <svg class="icon-theme-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4"/>
+                <path d="M12 2v2"/>
+                <path d="M12 20v2"/>
+                <path d="m4.93 4.93 1.41 1.41"/>
+                <path d="m17.66 17.66 1.41 1.41"/>
+                <path d="M2 12h2"/>
+                <path d="M20 12h2"/>
+                <path d="m6.34 17.66-1.41 1.41"/>
+                <path d="m19.07 4.93-1.41 1.41"/>
+              </svg>
+              <svg class="icon-theme-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+              </svg>
+              <span class="topbar-theme-label theme-toggle-label">浅色</span>
+            </button>
             <button id="settings-open" type="button" class="icon-btn" aria-label="打开设置" aria-expanded="false" aria-controls="settings-drawer">
               <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="3"/>
@@ -260,7 +293,7 @@
         </header>
 
         <button id="remote-resume-banner" type="button" class="btn btn-attention btn-block remote-resume-banner" hidden>
-          <span id="remote-resume-label">轻点一下，开启麦克风并保持常亮</span>
+          <span id="remote-resume-label">轻点一下，开启麦克风并激活屏幕常亮</span>
         </button>
 
         <!-- Compact Real-time Caption Slot -->
@@ -336,17 +369,17 @@
 
         <!-- Layer 1: Large Immersive Wireless Trackpad -->
         <section class="trackpad-section" aria-label="无线触控板区">
-          <div id="trackpad" class="trackpad" role="application" aria-label="无线触控板" data-touching="false" data-dragging="false" data-scrolling="false" data-edge-volume="false">
+          <div id="trackpad" class="trackpad" role="application" aria-label="无线触控板，右侧边缘可单指垂直滚动" data-touching="false" data-dragging="false" data-scrolling="false" data-edge-scroll="false">
             <div class="trackpad-grid" aria-hidden="true"></div>
 
-            <div class="trackpad-edge" id="trackpad-edge" aria-hidden="true">
-              <span class="trackpad-edge-icon">
-                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
-                  <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+            <div class="trackpad-edge" id="trackpad-edge" aria-label="右侧单指垂直滚动区">
+              <span class="trackpad-edge-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="m8 9 4-4 4 4"/>
+                  <path d="m8 15 4 4 4-4"/>
                 </svg>
               </span>
-              <span class="trackpad-edge-line"></span>
+              <span class="trackpad-edge-line" aria-hidden="true"></span>
             </div>
 
             <div class="trackpad-state-badges" aria-hidden="true">
@@ -361,7 +394,7 @@
             </div>
 
             <div class="trackpad-hint" aria-hidden="true">
-              <span>单指移动轻点 · 轻点按住拖拽 · 双指滚动右键 · 右缘调音量</span>
+              <span>单指移动轻点 · 轻点按住拖拽 · 双指滚动右键 · 右缘单指滚动</span>
             </div>
           </div>
         </section>
@@ -492,7 +525,7 @@
           <label class="switch-row" for="natural-scroll">
             <span class="switch-copy">
               <span class="setting-title">自然滚动</span>
-              <span class="setting-desc">开启后双指滑动方向与手机屏幕一致（手指向下滑向下滚）；关闭则反转</span>
+              <span class="setting-desc">开启后双指与右缘滚动方向与手机屏幕一致（手指向下滑向下滚）；关闭则反转</span>
             </span>
             <input id="natural-scroll" type="checkbox" role="switch" class="switch-input" checked>
           </label>
@@ -546,6 +579,7 @@
               </span>
               <input id="wake-auto" type="checkbox" role="switch" class="switch-input" checked>
             </label>
+            <button id="wake-retry" type="button" class="btn btn-secondary wake-retry-btn" hidden>重新尝试开启屏幕常亮</button>
             <p id="wake-disabled-note" class="wake-notice" role="status" hidden>已手动关闭：自动锁屏后，系统可能会暂停收音</p>
           </div>
 

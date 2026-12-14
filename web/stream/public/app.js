@@ -2,6 +2,15 @@ import { FRAME_BYTES } from './pcm.js';
 import { roomFor, signalProtocol } from './room.js';
 import { allowCandidate, lanSDP } from './lan.js';
 import {
+  CHALLENGE_TIMEOUT_MS,
+  accessStateFor,
+  buildOfferMessage,
+  classifySocketClose,
+  loadOrCreateDeviceIdentity,
+  parseAccessMessage,
+  parseChallengeMessage,
+} from './device-auth.js';
+import {
   CAPTION_MAX_LINES,
   computeCaptionLineMetrics,
   createCaptionController,
@@ -18,26 +27,34 @@ import {
   activeBarCount,
   computePixelShift,
   createBlackoutFullscreenController,
-  decideWakeReleaseRetry,
+  createWakeLockController,
   deriveBlackoutState,
+  deriveThemeToggleMeta,
   deriveViewModel,
   extractDeviceName,
+  extractSelectedRemoteLanIP,
   formatHomeScreenTitle,
   formatHostInfo,
   formatPageTitle,
   frameLevel,
   fullscreenTipText,
+  isNonAutoReconnectPhase,
   isStandaloneDisplayMode,
   parsePairingInput,
   readAutoBlackoutPref,
   readKeepAwakePref,
   readSavedHosts,
+  readThemePref,
   removeSavedHost,
   renderConnectedHost,
+  resolveConnectedHostIP,
   smoothLevel,
+  themeColorForState,
+  toggleTheme,
   upsertSavedHost,
   writeAutoBlackoutPref,
   writeKeepAwakePref,
+  writeThemePref,
 } from './ui-state.js';
 import {
   clampSensitivity,
@@ -91,7 +108,9 @@ const oledStatus = el('oled-status');
 const oledAutoToggle = el('oled-auto');
 const oledNowBtn = el('oled-now');
 const wakeAutoToggle = el('wake-auto');
+const wakeRetryBtn = el('wake-retry');
 const wakeDisabledNote = el('wake-disabled-note');
+const themeToggleButtons = Array.from(document.querySelectorAll('[data-theme-toggle]'));
 const fullscreenTip = el('fullscreen-tip');
 const captionSlot = el('caption-slot');
 const captionCard = el('caption-card');
@@ -156,8 +175,7 @@ const blackoutFullscreen = createBlackoutFullscreenController({
   doc: document,
   target: document.documentElement,
 });
-const themeColorMetas = Array.from(document.querySelectorAll('meta[name="theme-color"]'))
-  .map(meta => ({ meta, defaultContent: meta.getAttribute('content') ?? '' }));
+const themeColorMetas = Array.from(document.querySelectorAll('meta[name="theme-color"]'));
 const appleTitleMeta = document.querySelector('meta[name="apple-mobile-web-app-title"]');
 
 function safeLocalStorage() {
@@ -170,13 +188,8 @@ function safeLocalStorage() {
 
 let id = null;
 let session = null;
-let keepAwakeEnabled = readKeepAwakePref(safeLocalStorage());
-let wakeLock = null;
-let wakePending = false;
-let wakeStatus = keepAwakeEnabled ? 'idle' : 'disabled';
-let wakeAcquiredAt = 0;
-let wakeRetryCount = 0;
-let wakeRetryTimer = null;
+let deviceIdentityPromise = null;
+let currentTheme = readThemePref(safeLocalStorage());
 let phase = 'idle';
 let statusDetail = '正在准备连接…';
 let hasConnectedOnce = false;
@@ -215,11 +228,47 @@ let screenStatsRunId = 0;
 const screenStatsSampler = createScreenStatsSampler();
 let screenWasPausingBlackout = false;
 
+const wakeLockController = createWakeLockController({
+  enabled: readKeepAwakePref(safeLocalStorage()),
+  getSession: () => session,
+  isVisible: () => document.visibilityState === 'visible',
+  hasWakeLockApi: () => Boolean(navigator.wakeLock?.request),
+  requestWakeLock: () => navigator.wakeLock.request('screen'),
+  onStateChange: () => {
+    render();
+  },
+});
+
 oledAutoToggle.checked = autoBlackoutEnabled;
-wakeAutoToggle.checked = keepAwakeEnabled;
+wakeAutoToggle.checked = wakeLockController.enabled;
 naturalScrollToggle.checked = naturalScrollEnabled;
 sensitivitySlider.value = String(trackpadSensitivity);
 sensitivityValEl.textContent = `${trackpadSensitivity.toFixed(1)}×`;
+
+function applyThemeColor(blackout = oledActive) {
+  const color = themeColorForState({ theme: currentTheme, blackout });
+  for (const meta of themeColorMetas) {
+    meta.setAttribute('content', color);
+  }
+}
+
+function applyTheme(nextTheme, { persist = false } = {}) {
+  const meta = deriveThemeToggleMeta(nextTheme);
+  currentTheme = meta.theme;
+  document.documentElement.dataset.theme = currentTheme;
+  for (const btn of themeToggleButtons) {
+    btn.setAttribute('aria-label', meta.ariaLabel);
+    btn.setAttribute('title', meta.title);
+    const label = btn.querySelector('.theme-toggle-label');
+    if (label) label.textContent = meta.shortLabel;
+  }
+  if (persist) {
+    writeThemePref(safeLocalStorage(), currentTheme);
+  }
+  applyThemeColor(oledActive);
+}
+
+applyTheme(currentTheme);
 
 function noteRemoteActivity() {
   if (!oledActive) armIdleTimer({ reset: true });
@@ -276,17 +325,13 @@ const trackpad = createTrackpadController({
   onMouseUp: button => {
     sendControl(buildMouseButtonMessage('mouse-up', button));
   },
-  onVolumeStep: (action, meta) => {
-    if (!remoteState.enabled) return;
-    sendControl(buildMediaMessage(action));
-    showTrackpadHud(meta?.label ?? '');
-  },
   onStateChange: state => {
     trackpadEl.dataset.touching = String(Boolean(state.touching));
     trackpadEl.dataset.dragging = String(Boolean(state.dragging));
     trackpadEl.dataset.scrolling = String(Boolean(state.scrolling));
-    trackpadEl.dataset.edgeVolume = String(Boolean(state.edgeVolume));
+    trackpadEl.dataset.edgeScroll = String(Boolean(state.edgeScroll));
     trackpadDragBadge.hidden = !state.dragging;
+    trackpadScrollBadge.textContent = state.edgeScroll ? '右缘滚动' : '双指滚动';
     trackpadScrollBadge.hidden = !state.scrolling;
   },
   onActivity: noteRemoteActivity,
@@ -535,7 +580,7 @@ function readCode() {
 
 function updateMeterStateText() {
   const target = el('meter-state');
-  if (!session || phase === 'idle' || phase === 'disconnected' || phase === 'replaced' || phase === 'gesture') {
+  if (!session || phase === 'idle' || phase === 'disconnected' || isNonAutoReconnectPhase(phase)) {
     target.textContent = '未开启';
   } else if (phase === 'connecting') {
     target.textContent = '准备中';
@@ -929,16 +974,10 @@ function currentBlackoutState() {
     captionActive: captionController.isPausingAutoBlackout(),
     screenActive: screenController.isPausingAutoBlackout(),
     needsAudioGesture: Boolean(session?.needsAudioGesture),
-    needsWakeGesture: Boolean(keepAwakeEnabled && session?.needsWakeGesture),
+    needsWakeGesture: Boolean(wakeLockController.enabled && session?.needsWakeGesture),
     contextSuspended: Boolean(session?.context && session.context.state !== 'running'),
     micEnded: Boolean(session?.micEnded),
   });
-}
-
-function applyThemeColor(blackout) {
-  for (const entry of themeColorMetas) {
-    entry.meta.setAttribute('content', blackout ? '#000000' : entry.defaultContent);
-  }
 }
 
 function applyPixelShift() {
@@ -1121,8 +1160,8 @@ function render() {
     hasConnectedOnce,
     needsAudioGesture: Boolean(session?.needsAudioGesture),
     needsWakeGesture: Boolean(session?.needsWakeGesture),
-    keepAwakeEnabled,
-    wakeStatus,
+    keepAwakeEnabled: wakeLockController.enabled,
+    wakeStatus: wakeLockController.status,
     hasPairId: Boolean(id),
     visible: document.visibilityState === 'visible',
     contextSuspended: Boolean(session?.context && session.context.state !== 'running'),
@@ -1168,7 +1207,9 @@ function render() {
   const wakeEl = el('wake');
   wakeEl.textContent = vm.wakeLabel;
   wakeEl.dataset.wake = vm.wakeStatus;
-  wakeAutoToggle.checked = keepAwakeEnabled;
+  wakeAutoToggle.checked = wakeLockController.enabled;
+  wakeRetryBtn.hidden = !vm.showWakeRetryButton;
+  wakeRetryBtn.textContent = vm.wakeRetryLabel;
   wakeDisabledNote.textContent = vm.wakeDisabledNotice;
   wakeDisabledNote.hidden = !vm.showWakeDisabledNotice;
 
@@ -1193,20 +1234,8 @@ function onContextStateChange(current) {
   }
 }
 
-function clearWakeRetryTimer() {
-  clearTimeout(wakeRetryTimer);
-  wakeRetryTimer = null;
-}
-
 function releaseWakeLock({ nextStatus } = {}) {
-  clearWakeRetryTimer();
-  wakeRetryCount = 0;
-  wakeAcquiredAt = 0;
-  const lock = wakeLock;
-  wakeLock = null;
-  lock?.release().catch(() => {});
-  if (session) session.needsWakeGesture = false;
-  wakeStatus = nextStatus ?? (keepAwakeEnabled ? 'idle' : 'disabled');
+  wakeLockController.release({ nextStatus });
 }
 
 async function keepAwake({ fromGesture = false, resetRetries = false } = {}) {
@@ -1217,91 +1246,7 @@ async function keepAwake({ fromGesture = false, resetRetries = false } = {}) {
       .then(() => onContextStateChange(current))
       .catch(() => onContextStateChange(current));
   }
-  if (!keepAwakeEnabled) {
-    releaseWakeLock({ nextStatus: 'disabled' });
-    render();
-    return;
-  }
-  if (resetRetries || fromGesture) {
-    wakeRetryCount = 0;
-  }
-  clearWakeRetryTimer();
-  if (wakeLock?.released) wakeLock = null;
-  if (wakeLock) {
-    wakeStatus = 'active';
-    current.needsWakeGesture = false;
-    render();
-    return;
-  }
-  if (wakePending) return;
-  if (!navigator.wakeLock) {
-    wakeStatus = 'unsupported';
-    current.needsWakeGesture = false;
-    render();
-    return;
-  }
-  wakePending = true;
-  try {
-    const lock = await navigator.wakeLock.request('screen');
-    if (!keepAwakeEnabled || session !== current || document.visibilityState !== 'visible') {
-      await lock.release().catch(() => {});
-      if (!keepAwakeEnabled) {
-        wakeStatus = 'disabled';
-        if (session) session.needsWakeGesture = false;
-        render();
-      }
-      return;
-    }
-    wakeLock = lock;
-    wakeAcquiredAt = Date.now();
-    wakeStatus = 'active';
-    current.needsWakeGesture = false;
-    render();
-    lock.addEventListener('release', () => {
-      if (wakeLock !== lock) return;
-      const heldMs = wakeAcquiredAt ? Math.max(0, Date.now() - wakeAcquiredAt) : 0;
-      wakeLock = null;
-      wakeAcquiredAt = 0;
-      const decision = decideWakeReleaseRetry({
-        keepAwakeEnabled,
-        hasSession: session === current,
-        visible: document.visibilityState === 'visible',
-        retryCount: wakeRetryCount,
-        heldMs,
-      });
-      wakeRetryCount = decision.nextRetryCount;
-      wakeStatus = decision.fallbackStatus;
-      if (session === current) render();
-      if (decision.shouldRetry) {
-        clearWakeRetryTimer();
-        wakeRetryTimer = setTimeout(() => {
-          wakeRetryTimer = null;
-          if (session === current && keepAwakeEnabled && document.visibilityState === 'visible') {
-            void keepAwake({ fromGesture: false });
-          }
-        }, decision.delayMs);
-      }
-    });
-  } catch (error) {
-    if (session === current) {
-      if (!keepAwakeEnabled) {
-        wakeStatus = 'disabled';
-        current.needsWakeGesture = false;
-      } else if (!fromGesture && error?.name === 'NotAllowedError') {
-        wakeStatus = 'needs-gesture';
-        current.needsWakeGesture = true;
-      } else {
-        wakeStatus = 'unavailable';
-        current.needsWakeGesture = false;
-      }
-      render();
-    }
-  } finally {
-    wakePending = false;
-    if (session && session !== current && keepAwakeEnabled && document.visibilityState === 'visible') {
-      void keepAwake();
-    }
-  }
+  await wakeLockController.request({ fromGesture, resetRetries });
 }
 
 async function listMics() {
@@ -1392,7 +1337,98 @@ function setMuted(current, muted) {
   render();
 }
 
+function getDeviceIdentity() {
+  if (!deviceIdentityPromise) {
+    deviceIdentityPromise = loadOrCreateDeviceIdentity({
+      storage: safeLocalStorage(),
+      cryptoObj: globalThis.crypto,
+      userAgent: navigator.userAgent,
+    });
+  }
+  return deviceIdentityPromise;
+}
+
+function clearChallengeWaiter(current) {
+  if (!current?.challengeWaiter) return;
+  const waiter = current.challengeWaiter;
+  current.challengeWaiter = null;
+  clearTimeout(waiter.timer);
+  waiter.resolve('');
+}
+
+function requestChallenge(current, peer, timeoutMs = CHALLENGE_TIMEOUT_MS) {
+  clearChallengeWaiter(current);
+  if (session !== current || current.peer !== peer || current.ws?.readyState !== WebSocket.OPEN) {
+    return Promise.resolve('');
+  }
+  return new Promise(resolve => {
+    const waiter = {
+      peer,
+      resolve,
+      timer: setTimeout(() => {
+        if (current.challengeWaiter === waiter) {
+          current.challengeWaiter = null;
+          resolve('');
+        }
+      }, timeoutMs),
+    };
+    current.challengeWaiter = waiter;
+    signal(current, { type: 'hello' });
+  });
+}
+
+function refreshPeerHostInfo(current, peer) {
+  if (session !== current || current.peer !== peer || !peer.hostInfo) return;
+  const info = peer.hostInfo;
+  const remoteIP = peer.selectedRemoteIP;
+  peer.hostText = formatHostInfo(info, { remoteIP });
+  const deviceName = extractDeviceName(info, { remoteIP });
+  const resolvedIP = resolveConnectedHostIP(info, { remoteIP });
+  if (deviceName) {
+    applyDeviceTitle(deviceName);
+    if (id) {
+      upsertSavedHost(safeLocalStorage(), {
+        id,
+        hostName: info.hostName,
+        ip: resolvedIP,
+        localIPs: info.localIPs,
+        deviceName,
+        updatedAt: Date.now(),
+      });
+    }
+  }
+  renderHostInfo();
+}
+
+function attachIceRouteListener(current, peer) {
+  const iceTransport = peer.pc?.sctp?.transport?.iceTransport;
+  if (!iceTransport || peer.iceTransportBound === iceTransport || typeof iceTransport.addEventListener !== 'function') {
+    return;
+  }
+  peer.iceTransportBound = iceTransport;
+  iceTransport.addEventListener('selectedcandidatepairchange', () => {
+    void probeSelectedRemoteIP(current, peer);
+  });
+}
+
+async function probeSelectedRemoteIP(current, peer) {
+  if (session !== current || current.peer !== peer || typeof peer.pc?.getStats !== 'function') return;
+  attachIceRouteListener(current, peer);
+  try {
+    const report = await peer.pc.getStats();
+    if (session !== current || current.peer !== peer) return;
+    const nextIP = extractSelectedRemoteLanIP(report);
+    if (nextIP !== peer.selectedRemoteIP) {
+      peer.selectedRemoteIP = nextIP;
+      refreshPeerHostInfo(current, peer);
+    }
+  } catch {
+    // Ignore transient getStats failures.
+  }
+}
+
 function closePeer(current) {
+  clearChallengeWaiter(current);
   const peer = current.peer;
   current.peer = null;
   clearTimeout(peer?.timer);
@@ -1440,6 +1476,10 @@ async function startPeer(current, { includeVideo = true } = {}) {
     videoStream: null,
     includeVideo: withVideo,
     videoFallback: null,
+    hostInfo: null,
+    hostText: '',
+    selectedRemoteIP: '',
+    iceTransportBound: null,
   };
   peer.videoFallback = createVideoOfferFallbackGuard({
     includeVideo: withVideo,
@@ -1489,7 +1529,14 @@ async function startPeer(current, { includeVideo = true } = {}) {
       phase = 'connected';
       statusDetail = liveDetailFor(current);
       render();
-      if (keepAwakeEnabled) void keepAwake();
+      if (wakeLockController.enabled) void keepAwake({ resetRetries: true });
+      void probeSelectedRemoteIP(current, peer);
+    }
+  };
+  pc.oniceconnectionstatechange = () => {
+    if (current.peer !== peer) return;
+    if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+      void probeSelectedRemoteIP(current, peer);
     }
   };
   pcm.onopen = () => {
@@ -1503,11 +1550,14 @@ async function startPeer(current, { includeVideo = true } = {}) {
     phase = 'connected';
     statusDetail = liveDetailFor(current);
     render();
-    if (keepAwakeEnabled) void keepAwake();
+    if (wakeLockController.enabled) void keepAwake({ resetRetries: true });
+    void probeSelectedRemoteIP(current, peer);
   };
   pcm.onclose = () => {
     if (current.peer !== peer) return;
+    peer.hostInfo = null;
     peer.hostText = '';
+    peer.selectedRemoteIP = '';
     renderHostInfo();
     resetRemoteUiState();
     resetCaptionState();
@@ -1526,6 +1576,7 @@ async function startPeer(current, { includeVideo = true } = {}) {
     if (current.peer !== peer) return;
     setMuted(current, current.muted);
     screenController.setConnected(Boolean(id && phase === 'connected'));
+    void probeSelectedRemoteIP(current, peer);
   };
   control.onmessage = ({ data }) => {
     if (current.peer !== peer) return;
@@ -1533,21 +1584,9 @@ async function startPeer(current, { includeVideo = true } = {}) {
       const message = JSON.parse(data);
       if (message.type === 'mute' && typeof message.muted === 'boolean') setMuted(current, message.muted);
       if (message.type === 'host-info' && (pcm.readyState === 'connecting' || pcm.readyState === 'open')) {
-        peer.hostText = formatHostInfo(message);
-        const deviceName = extractDeviceName(message);
-        if (deviceName) {
-          applyDeviceTitle(deviceName);
-          if (id) {
-            upsertSavedHost(safeLocalStorage(), {
-              id,
-              hostName: message.hostName,
-              localIPs: message.localIPs,
-              deviceName,
-              updatedAt: Date.now(),
-            });
-          }
-        }
-        renderHostInfo();
+        peer.hostInfo = message;
+        refreshPeerHostInfo(current, peer);
+        void probeSelectedRemoteIP(current, peer);
       }
       if (message.type === 'caption' && (pcm.readyState === 'connecting' || pcm.readyState === 'open')) {
         handleCaptionMessage(message);
@@ -1596,10 +1635,16 @@ async function startPeer(current, { includeVideo = true } = {}) {
     } catch { /* Ignore malformed control messages. */ }
   };
   await pc.setLocalDescription(await pc.createOffer());
-  if (current.peer === peer) {
-    signal(current, { type: 'offer', sdp: lanSDP(pc.localDescription.sdp, true) });
-    peer.videoFallback.armOfferTimeout();
-  }
+  if (session !== current || current.peer !== peer) return;
+  const filteredSdp = lanSDP(pc.localDescription.sdp, true);
+  const identity = await getDeviceIdentity();
+  if (session !== current || current.peer !== peer) return;
+  const challenge = identity.supportsSigning ? await requestChallenge(current, peer) : '';
+  if (session !== current || current.peer !== peer) return;
+  const offerMessage = await buildOfferMessage({ sdp: filteredSdp, identity, challenge });
+  if (session !== current || current.peer !== peer) return;
+  signal(current, offerMessage);
+  peer.videoFallback.armOfferTimeout();
 }
 
 async function onSignal(current, message) {
@@ -1634,9 +1679,13 @@ function openSocket(current) {
   const openTimeout = setTimeout(() => ws.close(), 10000);
   let keepalive;
   let lastSignal;
+  let wsOpened = false;
   ws.onopen = () => {
     clearTimeout(openTimeout);
     if (session !== current) { ws.close(); return; }
+    wsOpened = true;
+    current.preOpenFailures = 0;
+    current.accessAction = '';
     hasConnectedOnce = true;
     current.retry = 1000;
     lastSignal = Date.now();
@@ -1649,23 +1698,88 @@ function openSocket(current) {
       statusDetail = liveDetailFor(current);
       render();
     }
+    if (wakeLockController.enabled && !wakeLockController.active) {
+      void keepAwake({ resetRetries: true });
+    }
   };
   let messages = Promise.resolve();
   ws.onmessage = ({ data }) => {
     lastSignal = Date.now();
+    let parsed;
+    try {
+      parsed = JSON.parse(data);
+    } catch {
+      return;
+    }
+    if (session !== current || current.ws !== ws) return;
+    const accessMsg = parseAccessMessage(parsed);
+    if (accessMsg) {
+      current.accessAction = accessMsg.action;
+      const stopState = accessStateFor(accessMsg.action);
+      stop({ reset: false });
+      setStatus(stopState.phase, stopState.detail);
+      return;
+    }
+    const challenge = parseChallengeMessage(parsed);
+    if (challenge) {
+      const waiter = current.challengeWaiter;
+      if (waiter) {
+        current.challengeWaiter = null;
+        clearTimeout(waiter.timer);
+        waiter.resolve(challenge);
+      }
+      return;
+    }
     messages = messages.then(() => {
-      if (session === current && current.ws === ws) return onSignal(current, JSON.parse(data));
+      if (session === current && current.ws === ws) return onSignal(current, parsed);
     }).catch(() => {});
   };
-  ws.onclose = ({ code }) => {
+  ws.onclose = ({ code, reason }) => {
     clearTimeout(openTimeout);
     clearInterval(keepalive);
+    clearChallengeWaiter(current);
     if (session !== current || current.ws !== ws) return;
     current.ws = null;
-    if (code === 4001) {
+    const immediate = classifySocketClose({
+      code,
+      reason,
+      opened: wsOpened,
+      accessAction: current.accessAction,
+    });
+    if (immediate.stop) {
       stop({ reset: false });
-      setStatus('replaced', '已有另一个网页连上了你的 Mac，点下方「切回本页连接」可接管');
+      setStatus(immediate.phase, immediate.detail);
       return;
+    }
+    if (!wsOpened) {
+      current.preOpenFailures = (current.preOpenFailures ?? 0) + 1;
+      if (current.preOpenFailures >= 2 && typeof fetch === 'function') {
+        void fetch('/api/health', { cache: 'no-store' })
+          .then(res => res.ok)
+          .catch(() => false)
+          .then(healthOk => {
+            if (session !== current || current.ws) return;
+            const decision = classifySocketClose({
+              code,
+              reason,
+              opened: false,
+              accessAction: current.accessAction,
+              consecutivePreOpenFailures: current.preOpenFailures,
+              healthOk,
+            });
+            if (decision.stop) {
+              stop({ reset: false });
+              setStatus(decision.phase, decision.detail);
+              return;
+            }
+            if (!healthy(current)) {
+              setStatus('waiting', '网络短暂波动，正在自动恢复连接…');
+            }
+            current.timer = setTimeout(() => openSocket(current), current.retry);
+            current.retry = Math.min(2 * current.retry, 10000);
+          });
+        return;
+      }
     }
     if (!healthy(current)) {
       setStatus('waiting', '网络短暂波动，正在自动恢复连接…');
@@ -1731,6 +1845,9 @@ async function start({ auto = false } = {}) {
     micEnded: false,
     auto,
     includeVideo: true,
+    preOpenFailures: 0,
+    accessAction: '',
+    challengeWaiter: null,
   };
   setStatus('connecting', '正在开启手机麦克风…');
 
@@ -1787,8 +1904,8 @@ async function start({ auto = false } = {}) {
     if (auto) {
       setStatus(
         'gesture',
-        keepAwakeEnabled
-          ? '手机浏览器需要你轻点一下，才能启用麦克风并保持屏幕常亮'
+        wakeLockController.enabled
+          ? '手机浏览器需要你轻点一下，才能启用麦克风并激活屏幕常亮'
           : '手机浏览器需要你轻点一下，才能启用麦克风',
       );
     } else {
@@ -2178,6 +2295,12 @@ kbdInput.addEventListener('keydown', event => {
   noteRemoteActivity();
 });
 
+for (const btn of themeToggleButtons) {
+  btn.addEventListener('click', () => {
+    applyTheme(toggleTheme(currentTheme), { persist: true });
+  });
+}
+
 oledNowBtn.addEventListener('click', () => {
   enterBlackout();
 });
@@ -2190,38 +2313,21 @@ oledAutoToggle.addEventListener('change', () => {
 });
 
 wakeAutoToggle.addEventListener('change', () => {
-  keepAwakeEnabled = wakeAutoToggle.checked;
-  writeKeepAwakePref(safeLocalStorage(), keepAwakeEnabled);
-  if (!keepAwakeEnabled) {
-    releaseWakeLock({ nextStatus: 'disabled' });
-    render();
-    return;
-  }
-  wakeRetryCount = 0;
-  if (session) {
-    wakeStatus = 'idle';
-    render();
-    void keepAwake({ fromGesture: true, resetRetries: true });
-  } else {
-    wakeStatus = 'idle';
-    render();
-  }
+  const nextEnabled = wakeAutoToggle.checked;
+  writeKeepAwakePref(safeLocalStorage(), nextEnabled);
+  wakeLockController.setEnabled(nextEnabled, { fromGesture: true });
+});
+
+wakeRetryBtn.addEventListener('click', () => {
+  void keepAwake({ fromGesture: true, resetRetries: true });
 });
 
 function maybeRetryWakeFromGesture(event) {
-  const current = session;
-  if (!current || !keepAwakeEnabled || document.visibilityState !== 'visible') return;
-  const needsRetry = current.needsWakeGesture
-    || wakeStatus === 'needs-gesture'
-    || (event.type === 'click' && wakeStatus === 'paused' && !wakeLock && !wakeRetryTimer);
-  if (!needsRetry || wakePending) return;
   const target = event?.target;
-  if (target?.closest?.('[data-wake-toggle], #wake-auto, #resume-gesture, #disconnect, #cancel-connect')) {
+  if (target?.closest?.('[data-wake-toggle], #wake-auto, #wake-retry, #resume-gesture, #remote-resume-banner, #disconnect, #cancel-connect')) {
     return;
   }
-  // On pointerdown, pass fromGesture=false so browsers (e.g. iOS Safari) that only
-  // grant user activation on click preserve needs-gesture for the subsequent click.
-  void keepAwake({ fromGesture: event.type === 'click', resetRetries: true });
+  wakeLockController.handleGesture(event.type);
 }
 
 document.addEventListener('pointerdown', maybeRetryWakeFromGesture, { capture: true, passive: true });
@@ -2302,7 +2408,7 @@ if (media) void listMics().catch(() => {});
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') {
-    clearWakeRetryTimer();
+    wakeLockController.handleVisibilityChange(false);
     trackpad.forceReleaseDrag();
     inputCoalescer.clear();
     exitBlackout({ resetIdle: false });
@@ -2346,19 +2452,19 @@ document.addEventListener('visibilitychange', () => {
       current.retry = 1000;
       openSocket(current);
     }
-  } else if (id && !manualDisconnect && phase !== 'replaced' && phase !== 'gesture') {
+  } else if (id && !manualDisconnect && !isNonAutoReconnectPhase(phase)) {
     void start({ auto: true });
   }
 });
 
 window.addEventListener('focus', () => {
-  if (session && keepAwakeEnabled && document.visibilityState === 'visible') {
+  if (session && wakeLockController.enabled && document.visibilityState === 'visible') {
     void keepAwake({ resetRetries: true });
   }
 });
 
 window.addEventListener('pageshow', event => {
-  if (event.persisted && id && !session && !manualDisconnect && phase !== 'replaced') {
+  if (event.persisted && id && !session && !manualDisconnect && !isNonAutoReconnectPhase(phase)) {
     void start({ auto: true });
   }
 });
@@ -2372,7 +2478,7 @@ window.addEventListener('hashchange', () => {
 
 window.addEventListener('pagehide', () => {
   stop({ reset: true });
-  if (phase !== 'replaced') phase = 'disconnected';
+  if (!isNonAutoReconnectPhase(phase)) phase = 'disconnected';
 });
 
 showPage({ autoConnect: true });
