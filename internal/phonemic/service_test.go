@@ -248,6 +248,10 @@ func (l *loopback) send(t *testing.T, msg signalMessage) {
 }
 
 func (l *loopback) negotiate(t *testing.T, phone *sender) {
+	l.negotiateAs(t, phone, signalMessage{})
+}
+
+func (l *loopback) negotiateAs(t *testing.T, phone *sender, identity signalMessage) {
 	t.Helper()
 	offer, err := phone.pc.CreateOffer(nil)
 	if err != nil {
@@ -273,7 +277,8 @@ func (l *loopback) negotiate(t *testing.T, phone *sender) {
 		// Trickle before the offer to cover buffering.
 		l.send(t, signalMessage{Type: "candidate", Candidate: &candidate})
 	}
-	l.send(t, signalMessage{Type: "offer", SDP: offer.SDP})
+	identity.Type, identity.SDP = "offer", offer.SDP
+	l.send(t, identity)
 	answered := false
 	for {
 		var msg signalMessage
@@ -361,8 +366,18 @@ func TestPhoneMicPairingPCMAndControl(t *testing.T) {
 	if state.HostName != "elm.local" || !slices.Equal(state.LocalIPs, wantIPs) {
 		t.Fatalf("connected host info: %q %v", state.HostName, state.LocalIPs)
 	}
-	if info := receive(t, l.ctx, hostMessages); info.HostName != state.HostName || !slices.Equal(info.LocalIPs, state.LocalIPs) {
+	l.svc.mu.Lock()
+	current := l.svc.room.peer
+	l.svc.mu.Unlock()
+	localIP, _ := selectedIPs(current.pc)
+	if info := receive(t, l.ctx, hostMessages); info.HostName != state.HostName || !slices.Equal(info.LocalIPs, state.LocalIPs) || info.ConnectedIP != localIP || localIP == "" {
 		t.Fatalf("control host info: %+v", info)
+	}
+	current.hostMu.Lock()
+	current.lastHostIP = "192.0.2.1"
+	current.hostMu.Unlock()
+	if update := receive(t, l.ctx, hostMessages); update.ConnectedIP != localIP || !slices.Equal(update.LocalIPs, wantIPs) {
+		t.Fatalf("route refresh: %+v", update)
 	}
 	if state.Route != "lan" || !lanAddress(state.PeerIP) {
 		t.Fatal("connected without a verified LAN route")

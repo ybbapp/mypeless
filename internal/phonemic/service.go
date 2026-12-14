@@ -3,7 +3,6 @@ package phonemic
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -47,6 +46,7 @@ type Service struct {
 	base              string
 	machineID         func() (string, error)
 	secrets           domain.SecretStore
+	access            deviceStore
 	keepaliveInterval time.Duration
 	hostInfo          func() (string, []string)
 
@@ -72,6 +72,7 @@ type pairing struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 	peer   *peer // guarded by Service.mu
+	kicks  chan *peer
 }
 
 // NewService creates an idle phone microphone receiver.
@@ -129,18 +130,25 @@ func (s *Service) Connect(deviceID string) error {
 	if s.closed {
 		return context.Canceled
 	}
+	if s.access.loadErr != nil {
+		return s.connectionError("phoneMic.deviceError", s.access.loadErr)
+	}
 	if deviceID == "" {
 		var err error
 		deviceID, err = s.machineToken()
 		if err != nil {
-			var random [16]byte
-			if _, err := rand.Read(random[:]); err != nil {
-				return err
-			}
-			deviceID = hex.EncodeToString(random[:])
+			return s.connectionError("phoneMic.secretError", err)
 		}
 	}
 	return s.connect(deviceID)
+}
+
+func (s *Service) connectionError(key string, err error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.state.ErrorKey = key
+	s.notifyLocked()
+	return err
 }
 
 func (s *Service) connect(deviceID string) error {
@@ -160,7 +168,7 @@ func (s *Service) connect(deviceID string) error {
 	}
 	s.disconnect()
 	ctx, cancel := context.WithCancel(context.Background())
-	room := &pairing{ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	room := &pairing{ctx: ctx, cancel: cancel, done: make(chan struct{}), kicks: make(chan *peer, 1)}
 	s.mu.Lock()
 	s.room = room
 	s.state.Opening = true

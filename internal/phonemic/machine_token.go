@@ -91,9 +91,12 @@ func (s *Service) Rotate() error {
 	if s.closed {
 		return context.Canceled
 	}
+	if s.access.loadErr != nil {
+		return s.connectionError("phoneMic.deviceError", s.access.loadErr)
+	}
 	token, err := s.deriveMachineToken(true)
 	if err != nil {
-		return err
+		return s.connectionError("phoneMic.secretError", err)
 	}
 	return s.connect(token)
 }

@@ -2,6 +2,7 @@ package phonemic
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -16,13 +17,23 @@ import (
 )
 
 type signalMessage struct {
-	Type      string                   `json:"type"`
-	SDP       string                   `json:"sdp,omitempty"`
-	Candidate *webrtc.ICECandidateInit `json:"candidate,omitempty"`
-	Action    string                   `json:"action,omitempty"`
+	Type       string                   `json:"type"`
+	SDP        string                   `json:"sdp,omitempty"`
+	Candidate  *webrtc.ICECandidateInit `json:"candidate,omitempty"`
+	Action     string                   `json:"action,omitempty"`
+	DeviceID   string                   `json:"deviceId,omitempty"`
+	DeviceName string                   `json:"deviceName,omitempty"`
+	PublicKey  string                   `json:"publicKey,omitempty"`
+	Signature  string                   `json:"signature,omitempty"`
+	Challenge  string                   `json:"challenge,omitempty"`
 }
 
 type peer struct {
+	deviceID    string
+	connectedIP string
+	hostSent    bool
+	lastHostIP  string
+	hostMu      sync.Mutex
 	video       screenTrack
 	pc          *webrtc.PeerConnection
 	pending     []webrtc.ICECandidateInit // signaling loop only
@@ -190,8 +201,19 @@ func (s *Service) serveSignals(room *pairing, ws *websocket.Conn, initial *peer,
 	idleLimit := max(3*s.keepaliveInterval, 5*time.Second)
 	idle := time.NewTimer(idleLimit)
 	defer idle.Stop()
+	challenge := ""
+	reject := func(reason string) error {
+		return writeSignal(room.ctx, ws, signalMessage{Type: "access", Action: reason})
+	}
 	for {
 		select {
+		case kicked := <-room.kicks:
+			if kicked == current {
+				current = nil
+				if err := reject("kicked"); err != nil {
+					return nil, err
+				}
+			}
 		case <-room.ctx.Done():
 			return current, room.ctx.Err()
 		case <-readDone:
@@ -202,14 +224,30 @@ func (s *Service) serveSignals(room *pairing, ws *websocket.Conn, initial *peer,
 			idle.Reset(idleLimit)
 			p := current
 			switch {
-			case msg.Type == "ready" && !s.healthyPeer(room, p):
-				current = s.replacePeer(room, candidates)
+			case msg.Type == "ready":
+				challenge = ""
+				if !s.healthyPeer(room, p) {
+					current = s.replacePeer(room, candidates)
+				}
+			case msg.Type == "hello":
+				challenge = rand.Text()
+				if err := writeSignal(room.ctx, ws, signalMessage{Type: "challenge", Challenge: challenge}); err != nil {
+					return current, err
+				}
 			case (msg.Type == "left" && !s.healthyPeer(room, p)) ||
 				(msg.Type == "control" && msg.Action == "reset"):
 				s.resetPeer(room, true)
 				current = nil
 			case msg.Type == "offer":
+				device, valid := msg.identity(challenge)
+				challenge = ""
 				sdp, embedded, err := filterOffer(msg.SDP)
+				if !valid || s.healthyPeer(room, p) && p.needsReplacement(sdp) {
+					if err := reject("denied"); err != nil {
+						return current, err
+					}
+					continue
+				}
 				if err != nil {
 					s.peerError(room)
 					continue
@@ -223,6 +261,12 @@ func (s *Service) serveSignals(room *pairing, ws *websocket.Conn, initial *peer,
 					current = p
 				}
 				if p == nil {
+					continue
+				}
+				if status := s.admit(room, p, device); status != Approved {
+					if err := reject(status); err != nil {
+						return current, err
+					}
 					continue
 				}
 				answer, err := s.answer(p, sdp)
@@ -308,6 +352,12 @@ func (s *Service) peerError(room *pairing) {
 
 func (s *Service) resetPeer(room *pairing, waiting bool) {
 	s.mu.Lock()
+	old := s.detachPeerLocked(room, waiting)
+	s.mu.Unlock()
+	s.closePeer(old)
+}
+
+func (s *Service) detachPeerLocked(room *pairing, waiting bool) *peer {
 	old := room.peer
 	room.peer = nil
 	if s.room == room {
@@ -326,12 +376,14 @@ func (s *Service) resetPeer(room *pairing, waiting bool) {
 		}
 		s.notifyLocked()
 	}
-	pcmWasOpen := old != nil && old.pcmOpen
-	s.mu.Unlock()
+	return old
+}
+
+func (s *Service) closePeer(old *peer) {
 	if old != nil {
 		old.cancel()
 		s.syncRemote()
-		if pcmWasOpen {
+		if old.pcmOpen {
 			log.Printf("phonemic: pcm16 closed with peer")
 		}
 		log.Printf("phonemic: closing peer")
@@ -450,9 +502,9 @@ func (p *peer) addCandidate(candidate webrtc.ICECandidateInit) {
 func (s *Service) refreshMedia(room *pairing, now time.Time) {
 	defer s.syncRemote()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	p := room.peer
 	if s.room != room || p == nil {
+		s.mu.Unlock()
 		return
 	}
 	changed := s.updateMediaStateLocked(p) || s.state.Packets != s.publishedPackets
@@ -464,6 +516,8 @@ func (s *Service) refreshMedia(room *pairing, now time.Time) {
 	if changed {
 		s.notifyLocked()
 	}
+	s.mu.Unlock()
+	s.sendHostInfo(room, p)
 }
 
 type controlMessage struct {
@@ -472,9 +526,27 @@ type controlMessage struct {
 }
 
 type hostInfoMessage struct {
-	Type     string   `json:"type"`
-	HostName string   `json:"hostName"`
-	LocalIPs []string `json:"localIPs"`
+	Type        string   `json:"type"`
+	HostName    string   `json:"hostName"`
+	LocalIPs    []string `json:"localIPs"`
+	ConnectedIP string   `json:"connectedIP,omitempty"`
+}
+
+func (s *Service) sendHostInfo(room *pairing, current *peer) {
+	current.hostMu.Lock()
+	defer current.hostMu.Unlock()
+	s.mu.Lock()
+	control := current.control
+	if s.room != room || room.peer != current || control == nil || control.ReadyState() != webrtc.DataChannelStateOpen ||
+		current.hostSent && current.lastHostIP == current.connectedIP {
+		s.mu.Unlock()
+		return
+	}
+	info := hostInfoMessage{Type: "host-info", HostName: s.state.HostName, LocalIPs: s.state.LocalIPs, ConnectedIP: current.connectedIP}
+	s.mu.Unlock()
+	if data, err := json.Marshal(info); err == nil && control.SendText(string(data)) == nil {
+		current.hostSent, current.lastHostIP = true, info.ConnectedIP
+	}
 }
 
 func (s *Service) SetMuted(muted bool) error {
@@ -536,7 +608,6 @@ func (s *Service) attachChannel(room *pairing, p *peer, dc *webrtc.DataChannel) 
 		return
 	}
 	*slot = dc
-	hostInfo := hostInfoMessage{Type: "host-info", HostName: s.state.HostName, LocalIPs: s.state.LocalIPs}
 	s.mu.Unlock()
 
 	update := func() bool {
@@ -554,9 +625,7 @@ func (s *Service) attachChannel(room *pairing, p *peer, dc *webrtc.DataChannel) 
 	dc.OnClose(func() { update() })
 	dc.OnOpen(func() {
 		if update() && dc.Label() == "control" {
-			if data, err := json.Marshal(hostInfo); err == nil {
-				_ = dc.SendText(string(data))
-			}
+			s.sendHostInfo(room, p)
 			s.replayCaption(dc)
 		}
 	})
@@ -577,7 +646,8 @@ func (s *Service) updateMediaStateLocked(p *peer) bool {
 		p.pcmOpen = pcmOpen
 	}
 	// An ICE disconnect may recover while SCTP remains open.
-	ip := selectedPeerIP(p.pc)
+	localIP, ip := selectedIPs(p.pc)
+	p.connectedIP = localIP
 	connected := ip != "" && pcmOpen && (state == webrtc.PeerConnectionStateConnected ||
 		(state == webrtc.PeerConnectionStateDisconnected && s.state.Connected))
 	s.setConnectedLocked(connected)
@@ -586,7 +656,16 @@ func (s *Service) updateMediaStateLocked(p *peer) bool {
 	s.state.InputChannel = connected && p.input != nil && p.input.ReadyState() == webrtc.DataChannelStateOpen
 	if connected {
 		s.state.Route, s.state.PeerIP = "lan", ip
-		s.state.ErrorKey = ""
+		if !beforeConnected || beforeIP != ip {
+			s.state.ErrorKey = ""
+			if device := s.access.find(p.deviceID); device != nil {
+				next := *device
+				next.IP, next.LastConnected = ip, time.Now().UTC()
+				if s.access.save(next) != nil {
+					s.state.ErrorKey = "phoneMic.deviceError"
+				}
+			}
+		}
 	} else {
 		s.state.Route, s.state.PeerIP = "", ""
 		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed ||

@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/phonemic"
 )
 
 // PhoneMicService is the direct, LAN-only phone microphone control surface
@@ -25,6 +26,21 @@ type phoneMicRotator interface {
 	Rotate() error
 }
 
+type phoneAccess interface {
+	PhoneDevices() []phonemic.Device
+	ApproveDevice(string) error
+	KickDevice(string) error
+	BlockDevice(string) error
+	UnblockDevice(string) error
+}
+
+func (s *appState) refreshPhoneState() {
+	s.phoneState.Set(s.opts.PhoneMic.Snapshot())
+	if access, ok := s.opts.PhoneMic.(phoneAccess); ok {
+		s.phoneDevices.Set(access.PhoneDevices())
+	}
+}
+
 type phoneScreenStopper interface {
 	StopScreenShare()
 }
@@ -34,7 +50,7 @@ func (s *appState) watchPhoneMic() {
 		return
 	}
 	events := s.opts.PhoneMic.Watch(s.ctx)
-	s.post(func() { s.phoneState.Set(s.opts.PhoneMic.Snapshot()) })
+	s.post(s.refreshPhoneState)
 	if events == nil {
 		return
 	}
@@ -49,7 +65,7 @@ func (s *appState) watchPhoneMic() {
 				}
 				s.post(func() {
 					if !s.phoneBusy.Peek() {
-						s.phoneState.Set(s.opts.PhoneMic.Snapshot())
+						s.refreshPhoneState()
 					}
 				})
 			}
@@ -65,7 +81,7 @@ func (s *appState) phoneAction(errorKey string, run func() error) {
 	s.runAsync(func() {
 		err := run()
 		s.post(func() {
-			s.phoneState.Set(s.opts.PhoneMic.Snapshot())
+			s.refreshPhoneState()
 			s.phoneBusy.Set(false)
 			if err != nil && errorKey != "" {
 				s.toastError(s.TPeek(errorKey))
@@ -234,14 +250,26 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 		}
 	})
 
-	renderPhoneMicQRDialog(s, msg, qrExpanded, canRotate)
+	renderPhoneMicQRDialog(s, msg, qrExpanded)
+	advanced := mygoui.NewSignal(false)
+	confirm := mygoui.NewSignal(false)
+	if canRotate {
+		mygoui.AlertDialog(confirm, msg("refreshQR"), msg("resetWarning"),
+			mygoui.AlertButton{Label: t(s.tr, lang, "common.cancel")},
+			mygoui.AlertButton{Label: msg("confirmReset"), Destructive: true, OnClick: s.rotatePhoneMic})
+	}
 
 	shouldShowBody := func() bool {
 		if alwaysExpanded || expanded.Get() || !hasLocalMic.Get() {
 			return true
 		}
 		st := s.phoneState.Get()
-		return st.Connected || st.ScreenSharing
+		for _, device := range s.phoneDevices.Get() {
+			if device.Status == phonemic.Pending {
+				return true
+			}
+		}
+		return st.Connected || st.ScreenSharing || st.ErrorKey != ""
 	}
 
 	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
@@ -385,6 +413,17 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 				})
 			})
 
+			if access, ok := s.opts.PhoneMic.(phoneAccess); ok {
+				renderPhoneDevices(s, msg, access)
+			}
+			if canRotate {
+				mygoui.Show(func() bool { return s.phoneState.Get().Invite != "" }, func() {
+					mygoui.Button(msg("advanced")).Label(msg("advanced")).OnClick(func() { advanced.Set(!advanced.Peek()) })
+					mygoui.Show(advanced.Get, func() {
+						mygoui.Button(msg("refreshQR")).Label(msg("refreshQR")).Disabled(s.phoneBusy.Get).OnClick(func() { confirm.Set(true) })
+					})
+				})
+			}
 			renderPhoneMicRemoteSection(s, msg, remoteAllowed)
 
 			mygoui.Show(func() bool { return s.phoneState.Get().ErrorKey != "" }, func() {
@@ -554,8 +593,49 @@ func renderPhoneMicDisconnected(s *appState, msg func(string, ...any) string) {
 	})
 }
 
+func renderPhoneDevices(s *appState, msg func(string, ...any) string, access phoneAccess) {
+	mygoui.Show(func() bool { return len(s.phoneDevices.Get()) > 0 }, func() {
+		mygoui.Text(msg("devices")).Style(style.FontWeight(style.Semibold))
+		mygoui.For(s.phoneDevices, func(device phonemic.Device) phonemic.Device { return device }, func(device phonemic.Device) {
+			mygoui.Row().Style(style.Align(style.Center), style.Wrap(true), style.Gap(8)).Children(func() {
+				name := device.DeviceName
+				if device.DeviceID == phonemic.LegacyID {
+					name = msg("legacy")
+				} else if name == "" {
+					name = device.DeviceID
+				} else {
+					name += " · " + device.DeviceID
+				}
+				status := device.Status
+				if device.Connected {
+					status = "connected"
+				}
+				if device.IP != "" {
+					name += " · " + device.IP
+				}
+				mygoui.Text(name+" · "+msg(status)).Style(mutedTextStyle, style.Grow(1), style.Width(0))
+				button := func(key string, action func(string) error) {
+					mygoui.Button(msg(key)).Label(msg(key)).Disabled(s.phoneBusy.Get).OnClick(func() {
+						s.phoneAction("phoneMic.deviceError", func() error { return action(device.DeviceID) })
+					})
+				}
+				if device.Status == phonemic.Blocked {
+					button("unblock", access.UnblockDevice)
+					return
+				}
+				if device.Status == phonemic.Pending {
+					button("approve", access.ApproveDevice)
+				}
+				if device.Connected {
+					button("kick", access.KickDevice)
+				}
+				button("block", access.BlockDevice)
+			})
+		})
+	})
+}
+
 func renderPhoneMicInvite(s *appState, msg func(string, ...any) string, onEnlarge func()) {
-	_, canRotate := s.phoneMicRotator()
 
 	mygoui.Row().Style(
 		subtleCardStyle,
@@ -610,13 +690,6 @@ func renderPhoneMicInvite(s *appState, msg func(string, ...any) string, onEnlarg
 				mygoui.PrimaryButton(msg("copy")).
 					Label(msg("copy")).
 					OnClick(func() { s.copyText(s.phoneState.Peek().Invite) })
-				if canRotate {
-					mygoui.Button(msg("refreshQR")).
-						Label(msg("refreshQR")).
-						Style(style.Padding(5, 10)).
-						Disabled(s.phoneBusy.Get).
-						OnClick(s.rotatePhoneMic)
-				}
 				mygoui.Button(msg("stop")).
 					Label(msg("stop")).
 					Style(style.Padding(5, 10)).
@@ -631,7 +704,6 @@ func renderPhoneMicQRDialog(
 	s *appState,
 	msg func(string, ...any) string,
 	qrExpanded *mygoui.Signal[bool],
-	canRotate bool,
 ) {
 	icons := getIcons()
 
@@ -733,13 +805,6 @@ func renderPhoneMicQRDialog(
 				mygoui.PrimaryButton(msg("copy")).
 					Label(msg("copy")).
 					OnClick(func() { s.copyText(s.phoneState.Peek().Invite) })
-				if canRotate {
-					mygoui.Button(msg("refreshQR")).
-						Label(msg("refreshQR")).
-						Style(style.Padding(6, 12)).
-						Disabled(s.phoneBusy.Get).
-						OnClick(s.rotatePhoneMic)
-				}
 			})
 
 			mygoui.Text(msg("zoomHint")).Style(
