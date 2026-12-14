@@ -10,12 +10,12 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
-//go:embed locales/en.json locales/zh.json
+//go:embed locales/en.json locales/zh-CN.json
 var localeFiles embed.FS
 
 var catalogs = map[domain.Language]map[string]string{
 	domain.LanguageEnglish: loadCatalog("en"),
-	domain.LanguageChinese: loadCatalog("zh"),
+	domain.LanguageChinese: loadCatalog("zh-CN"),
 }
 
 func loadCatalog(lang string) map[string]string {

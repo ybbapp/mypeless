@@ -21,6 +21,7 @@ import (
 	"github.com/ybbapp/mypeless/internal/screen"
 	"github.com/ybbapp/mypeless/internal/storage"
 	"github.com/ybbapp/mypeless/internal/stt"
+	cloudsync "github.com/ybbapp/mypeless/internal/sync"
 	"github.com/ybbapp/mypeless/internal/ui"
 	"github.com/ybbapp/mypeless/internal/ui/overlay"
 )
@@ -79,6 +80,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	bridge := native.NewNativeBridge()
 	localAudio := audio.NewRecorder()
 	historyAudio := audio.NewArchiveStore(store.AudioDir())
+	engine := cloudsync.NewEngine(store, cloudsync.NewFS(""), secrets)
 	ctrl := pipeline.NewController(pipeline.Deps{
 		Store: store, Secrets: secrets,
 		Audio:            phonemic.NewRouterRecorder(localAudio, phoneMic),
@@ -90,7 +92,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		OnOpenAtLoginChanged: func(enabled bool) error {
 			return setOpenAtLogin(app, enabled)
 		},
-	})
+	}, pipeline.WithSyncEngine(engine))
 	phoneMic.SetRemote(bridge.(domain.RemoteDesktop), phoneDictation(ctrl))
 	syncPhoneRemote(ctrl.Snapshot(), phoneMic)
 	go streamPhoneCaptions(ctrl.Subscribe(ctx), phoneMic)
@@ -98,9 +100,8 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	app.OnWillQuit(func(*mygo.QuitEvent) {
 		cancel()
 		phoneMic.Close()
-		shutdown, finish := context.WithTimeout(context.Background(), 5*time.Second)
-		defer finish()
-		if err := errors.Join(ctrl.Stop(shutdown), store.Close()); err != nil {
+		stopErr := ctrl.Stop(context.Background())
+		if err := errors.Join(stopErr, store.Close()); err != nil {
 			log.Printf("shut down Mypeless: %v", err)
 		}
 	})

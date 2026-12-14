@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"github.com/ybbapp/mypeless/internal/pipeline"
 	"github.com/ybbapp/mypeless/internal/storage"
 	"github.com/ybbapp/mypeless/internal/stt"
+	cloudsync "github.com/ybbapp/mypeless/internal/sync"
 	"github.com/ybbapp/mypeless/internal/ui"
 	"github.com/ybbapp/mypeless/internal/ui/overlay"
 )
@@ -181,6 +183,94 @@ func newIntegrationApp(t *testing.T, transport integrationTransport) integration
 		mustSucceed(t, ctrl.Stop(shutdown))
 	})
 	return integrationApp{ctx: ctx, store: store, ctrl: ctrl, audio: audio, hotkeys: hotkeys, desktop: desktop}
+}
+
+func TestICloudSyncIntegration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	type mac struct {
+		*pipeline.Controller
+		store   *storage.SQLiteStore
+		secrets domain.SecretStore
+	}
+	start := func() mac {
+		store, err := storage.NewSQLiteStore(filepath.Join(t.TempDir(), "local.db"))
+		mustSucceed(t, err)
+		t.Cleanup(func() { mustSucceed(t, store.Close()) })
+		secrets := native.NewMemorySecretStore()
+		engine := cloudsync.NewEngine(store, cloudsync.NewFS(root), secrets)
+		ctrl := pipeline.NewController(pipeline.Deps{Store: store, Secrets: secrets}, pipeline.WithSyncEngine(engine))
+		t.Cleanup(func() { mustSucceed(t, ctrl.Stop(context.Background())) })
+		updates := ctrl.Subscribe(ctx)
+		mustSucceed(t, ctrl.Start(ctx))
+		for {
+			select {
+			case snap, ok := <-updates:
+				if !ok {
+					t.Fatal("subscription ended before initial sync")
+				}
+				if snap.Sync.State == domain.SyncIdle {
+					return mac{ctrl, store, secrets}
+				}
+			case <-ctx.Done():
+				t.Fatalf("initial sync timed out: %s", ctrl.Snapshot().Sync.State)
+			}
+		}
+	}
+	record := func(device mac, text string) {
+		_, err := device.store.CreateHistory(ctx, domain.HistoryEntry{RawText: text, AudioPath: "local.m4a"})
+		mustSucceed(t, err)
+	}
+	history := func(device mac) []domain.HistoryEntry {
+		page, err := device.SearchHistory(ctx, domain.HistoryQuery{})
+		mustSucceed(t, err)
+		return page.Entries
+	}
+	sender := start()
+	mustSucceed(t, sender.SetTheme(ctx, domain.ThemeDark))
+	record(sender, "first")
+	pass := cloudsync.RecoveryCode()
+	mustSucceed(t, sender.SetSyncPassphrase(ctx, pass))
+	mustSucceed(t, sender.SetCredential(ctx, "stt.openai", []byte("integration-key")))
+	mustSucceed(t, sender.TriggerSyncNow(ctx))
+
+	receiver := start()
+	snap := receiver.Snapshot()
+	if snap.Settings.Theme != domain.ThemeDark || snap.Sync.CredentialState != domain.CredentialSyncNeedsUnlock {
+		t.Fatal("missing synced settings or locked credentials")
+	}
+	if entries := history(receiver); len(entries) != 1 || entries[0].RawText != "first" || entries[0].AudioPath != "" {
+		t.Fatalf("unexpected synced history: %+v", entries)
+	}
+	if _, err := receiver.secrets.Get(ctx, "stt.openai"); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatal("expected key to be absent before unlock")
+	}
+	mustSucceed(t, receiver.UnlockSyncSecrets(ctx, pass))
+	key, err := receiver.secrets.Get(ctx, "stt.openai")
+	mustSucceed(t, err)
+	if string(key) != "integration-key" {
+		t.Fatal("decrypted credential mismatch")
+	}
+	mustSucceed(t, receiver.SetSyncEnabled(ctx, false))
+	mustSucceed(t, receiver.TriggerSyncNow(ctx))
+	mustSucceed(t, sender.ClearHistory(ctx))
+	mustSucceed(t, sender.TriggerSyncNow(ctx))
+	record(receiver, "offline")
+	if len(history(receiver)) != 2 {
+		t.Fatal("expected two records in the old offline epoch")
+	}
+	mustSucceed(t, receiver.SetSyncEnabled(ctx, true))
+	mustSucceed(t, receiver.TriggerSyncNow(ctx))
+	if len(history(receiver)) != 0 {
+		t.Fatal("old epoch survived clear")
+	}
+	record(receiver, "new")
+	mustSucceed(t, receiver.TriggerSyncNow(ctx))
+	mustSucceed(t, sender.TriggerSyncNow(ctx))
+	if entries := history(sender); len(entries) != 1 || entries[0].RawText != "new" || entries[0].AudioPath != "" {
+		t.Fatalf("unexpected history after clear: %+v", entries)
+	}
 }
 
 func TestDictationIntegration(t *testing.T) {
