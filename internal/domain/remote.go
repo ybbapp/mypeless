@@ -22,10 +22,11 @@ const (
 	RemoteVolumeUp   RemoteMediaAction     = "vol-up"
 	RemoteVolumeDown RemoteMediaAction     = "vol-down"
 	RemoteMute       RemoteMediaAction     = "mute"
-	RemoteStart      RemoteDictationAction = "start"
-	RemoteStop       RemoteDictationAction = "stop"
-	RemoteCancel     RemoteDictationAction = "cancel"
-	RemoteSkipPolish RemoteDictationAction = "skip-polish"
+	RemoteStart       RemoteDictationAction = "start"
+	RemoteStop        RemoteDictationAction = "stop"
+	RemoteCancel      RemoteDictationAction = "cancel"
+	RemoteSkipPolish  RemoteDictationAction = "skip-polish"
+	RemoteQuickCommit RemoteDictationAction = "quick-commit"
 )
 
 type RemoteAppInfo struct {

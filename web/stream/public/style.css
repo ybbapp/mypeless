@@ -1771,6 +1771,27 @@ html.remote-active .page-header {
   min-width: 0;
 }
 
+.caption-quick-btn {
+  appearance: none;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-radius: var(--radius-pill);
+  padding: 0.22rem 0.58rem;
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  line-height: 1.25;
+  cursor: pointer;
+  white-space: nowrap;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.caption-quick-btn:active {
+  transform: scale(0.95);
+}
+
 .caption-skip-btn {
   appearance: none;
   border: 1px solid var(--ai-border);
@@ -2436,17 +2457,36 @@ html.remote-active .page-header {
 }
 
 .micro-strip {
+  width: 100%;
+}
+
+.micro-row {
   display: grid;
-  grid-template-columns: repeat(3, 1fr) auto repeat(4, 1fr);
   align-items: center;
-  gap: 0.3rem;
+  gap: 0.28rem;
+}
+
+.micro-row[hidden] {
+  display: none;
+}
+
+.micro-row-main {
+  grid-template-columns: 1.28fr 1.28fr auto repeat(4, 1fr);
+}
+
+.micro-row-media {
+  grid-template-columns: 1.35fr repeat(4, 1fr);
+}
+
+.micro-row-spaces {
+  grid-template-columns: 1.35fr repeat(3, 1fr);
 }
 
 .micro-sep {
   width: 1px;
-  height: 1.35rem;
+  height: 1.25rem;
   background: var(--border-strong);
-  margin-inline: 0.1rem;
+  margin-inline: 0.08rem;
 }
 
 .micro-btn {
@@ -2455,18 +2495,30 @@ html.remote-active .page-header {
   background: var(--surface);
   color: var(--text);
   border-radius: 11px;
-  min-height: 2.75rem;
-  padding: 0.25rem;
+  min-height: 2.45rem;
+  padding: 0.22rem 0.28rem;
   font: inherit;
-  font-size: 0.875rem;
+  font-size: 0.76rem;
   font-weight: 600;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 0.22rem;
+  white-space: nowrap;
   cursor: pointer;
   touch-action: manipulation;
   -webkit-tap-highlight-color: transparent;
-  transition: background-color 110ms ease-out, transform 90ms ease-out;
+  transition: background-color 110ms ease-out, border-color 110ms ease-out, color 110ms ease-out, transform 90ms ease-out;
+}
+
+.micro-group-btn {
+  color: var(--text-secondary);
+}
+
+.micro-back-btn {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .micro-btn:active {
@@ -2477,15 +2529,17 @@ html.remote-active .page-header {
 .core-actions {
   display: flex;
   align-items: stretch;
-  gap: 0.28rem;
+  justify-content: center;
+  gap: 0.55rem;
+  width: 100%;
+  max-width: 24rem;
+  margin-inline: auto;
+  padding-top: 0.1rem;
 }
 
-.dictation-group {
-  display: flex;
-  align-items: stretch;
-  gap: 0.25rem;
-  flex: 1 0 auto;
-  min-width: 0;
+.core-actions[data-dictating="true"] {
+  max-width: 100%;
+  gap: 0.35rem;
 }
 
 .action-btn {
@@ -2493,16 +2547,16 @@ html.remote-active .page-header {
   border: 1px solid var(--key-border);
   background: var(--surface);
   color: var(--text);
-  border-radius: 14px;
-  min-height: 3.125rem;
-  padding: 0.4rem 0.3rem;
+  border-radius: 16px;
+  min-height: 3.5rem;
+  padding: 0.45rem 0.75rem;
   font: inherit;
-  font-size: 0.78rem;
-  font-weight: 600;
+  font-size: 0.94rem;
+  font-weight: 700;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 0.28rem;
+  gap: 0.38rem;
   cursor: pointer;
   white-space: nowrap;
   touch-action: manipulation;
@@ -2511,18 +2565,12 @@ html.remote-active .page-header {
 }
 
 .action-btn:active:not(:disabled) {
-  transform: scale(0.95);
+  transform: scale(0.96);
 }
 
 .action-btn:disabled {
   opacity: 0.65;
   cursor: not-allowed;
-}
-
-.key-btn,
-.kbd-toggle-btn {
-  flex: 1 1 2.35rem;
-  min-width: 2.35rem;
 }
 
 .kbd-toggle-btn[aria-expanded="true"] {
@@ -2532,21 +2580,26 @@ html.remote-active .page-header {
 }
 
 .dictation-btn {
-  flex: 1 0 auto;
+  flex: 1.35 1 0;
+  min-width: 0;
   background: var(--accent);
   border-color: transparent;
   color: var(--accent-text);
-  padding-inline: 0.55rem;
+  box-shadow: 0 3px 12px var(--accent-soft);
 }
 
 .dictation-btn[data-tone="recording"] {
+  flex: 1 1 0;
   background: var(--live-btn-bg);
   color: var(--live-btn-text);
+  box-shadow: 0 3px 12px var(--live-soft);
 }
 
 .dictation-btn[data-tone="ai"] {
+  flex: 1.25 1 0;
   background: var(--ai);
   color: #ffffff;
+  box-shadow: none;
 }
 
 .dictation-btn[data-tone="ai"] .dictation-icon-mic,
@@ -2555,17 +2608,51 @@ html.remote-active .page-header {
 }
 
 .dictation-btn[data-tone="busy"] {
+  flex: 1.2 1 0;
   background: var(--surface-subtle);
   color: var(--text-secondary);
   border-color: var(--border-strong);
+  box-shadow: none;
+}
+
+.dictation-quick-commit-btn {
+  flex: 1.2 1 0;
+  min-width: 0;
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--accent-text);
+  padding-inline: 0.55rem;
+  font-size: 0.88rem;
+  box-shadow: 0 3px 12px var(--accent-soft);
 }
 
 .dictation-cancel-btn {
   background: var(--danger-soft);
   border-color: var(--danger-border);
   color: var(--danger);
-  padding-inline: 0.5rem;
-  flex: 0 0 auto;
+  padding-inline: 0;
+  flex: 0 0 3rem;
+}
+
+.enter-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  background: var(--surface);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.enter-btn:active {
+  background: var(--key-bg-active);
+}
+
+.core-actions[data-quick-commit="true"] .enter-btn {
+  flex: 0 0 3.4rem;
+  padding-inline: 0;
+}
+
+.core-actions[data-quick-commit="true"] .enter-label {
+  display: none;
 }
 
 /* Layer 3: Fallback Virtual Keyboard & Modifier Bar */

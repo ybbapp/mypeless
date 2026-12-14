@@ -165,9 +165,18 @@ const trackpadBanner = el('trackpad-banner');
 const trackpadBannerText = el('trackpad-banner-text');
 const appsListEl = el('apps-list');
 const appsEmptyEl = el('apps-empty');
+const microStripEl = el('micro-strip');
+const microMainEl = el('micro-main');
+const microMediaEl = el('micro-media');
+const microSpacesEl = el('micro-spaces');
+const mediaToggleBtn = el('media-toggle');
+const spacesToggleBtn = el('spaces-toggle');
+const coreActionsEl = el('core-actions');
 const dictationBtn = el('dictation-btn');
 const dictationLabel = el('dictation-label');
 const dictationCancelBtn = el('dictation-cancel-btn');
+const dictationQuickCommitBtn = el('dictation-quick-commit-btn');
+const captionQuickCommitBtn = el('caption-quick-commit');
 const kbdToggleBtn = el('kbd-toggle');
 const kbdCloseBtn = el('kbd-close');
 const kbdDock = el('kbd-dock');
@@ -673,16 +682,31 @@ function resetScreenState() {
   syncScreenCapabilities();
 }
 
+function setMicroPanel(panel = 'none') {
+  const next = panel === 'media' || panel === 'spaces' ? panel : 'none';
+  microStripEl.dataset.expanded = next;
+  microMainEl.hidden = next !== 'none';
+  microMediaEl.hidden = next !== 'media';
+  microSpacesEl.hidden = next !== 'spaces';
+  mediaToggleBtn.setAttribute('aria-expanded', String(next === 'media'));
+  spacesToggleBtn.setAttribute('aria-expanded', String(next === 'spaces'));
+}
+
 function syncDictationAndCaptionSkip(vm = lastCaptionVm) {
   const dc = deriveDictationControls({
     captionPhase: vm?.phase ?? 'idle',
     canSkipPolish: vm?.canSkipPolish,
   });
+  const isDictating = Boolean(dc.showCancel || dc.showQuickCommit);
+  coreActionsEl.dataset.dictating = String(isDictating);
+  coreActionsEl.dataset.quickCommit = String(Boolean(dc.showQuickCommit));
   dictationBtn.dataset.tone = dc.primary.tone;
   dictationBtn.disabled = dc.primary.disabled;
   dictationBtn.dataset.action = dc.primary.action ?? '';
   dictationLabel.textContent = dc.primary.label;
   dictationCancelBtn.hidden = !dc.showCancel;
+  dictationQuickCommitBtn.hidden = !dc.showQuickCommit;
+  captionQuickCommitBtn.hidden = !(captionSlot.dataset.visible === 'true' && dc.showQuickCommit);
   captionSkipPolishBtn.hidden = !(captionSlot.dataset.visible === 'true' && dc.showCaptionSkipPolish);
 }
 
@@ -702,6 +726,7 @@ function resetRemoteUiState() {
   appSwitchSnapshot = [];
   appSwitchIndex = 0;
   renderAppSwitchOverlay();
+  setMicroPanel('none');
   resetScreenState();
   renderRemoteBanner();
   renderAppsBar();
@@ -2304,6 +2329,9 @@ sensitivitySlider.addEventListener('input', () => {
 
 trackpadEl.addEventListener('pointerdown', event => {
   if (event.button !== undefined && event.button !== 0 && event.pointerType === 'mouse') return;
+  if (microStripEl.dataset.expanded !== 'none') {
+    setMicroPanel('none');
+  }
   event.preventDefault();
   try {
     trackpadEl.setPointerCapture?.(event.pointerId);
@@ -2355,6 +2383,20 @@ appsListEl.addEventListener('click', event => {
 });
 
 remoteWorkspaceEl.addEventListener('click', event => {
+  const toggleBtn = event.target.closest('[data-micro-toggle]');
+  if (toggleBtn) {
+    const target = toggleBtn.dataset.microToggle;
+    setMicroPanel(microStripEl.dataset.expanded === target ? 'none' : target);
+    noteRemoteActivity();
+    return;
+  }
+
+  if (event.target.closest('[data-micro-close]')) {
+    setMicroPanel('none');
+    noteRemoteActivity();
+    return;
+  }
+
   const keyBtn = event.target.closest('[data-remote-key]');
   if (keyBtn) {
     const key = keyBtn.dataset.remoteKey;
@@ -2402,6 +2444,13 @@ dictationBtn.addEventListener('click', () => {
 dictationCancelBtn.addEventListener('click', () => {
   sendControl(buildDictationMessage('cancel'));
 });
+
+function triggerQuickCommit() {
+  sendControl(buildDictationMessage('quick-commit'));
+}
+
+dictationQuickCommitBtn.addEventListener('click', triggerQuickCommit);
+captionQuickCommitBtn.addEventListener('click', triggerQuickCommit);
 
 captionSkipPolishBtn.addEventListener('click', () => {
   sendControl(buildDictationMessage('skip-polish'));

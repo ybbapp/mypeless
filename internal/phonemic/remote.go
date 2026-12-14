@@ -228,7 +228,7 @@ func parseControl(data []byte) (remoteCommand, bool) {
 	case "dictation":
 		if values.take("action", &msg.Action) {
 			switch domain.RemoteDictationAction(msg.Action) {
-			case domain.RemoteStart, domain.RemoteStop, domain.RemoteCancel, domain.RemoteSkipPolish:
+			case domain.RemoteStart, domain.RemoteStop, domain.RemoteCancel, domain.RemoteSkipPolish, domain.RemoteQuickCommit:
 				valid = true
 			}
 		}

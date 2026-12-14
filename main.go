@@ -224,6 +224,8 @@ func phoneDictation(ctrl domain.Controller) func(context.Context, domain.RemoteD
 			return ctrl.CancelRecording(ctx)
 		case domain.RemoteSkipPolish:
 			return ctrl.SkipPolish(ctx)
+		case domain.RemoteQuickCommit:
+			return ctrl.QuickCommit(ctx)
 		default:
 			return domain.ErrInvalidConfig
 		}

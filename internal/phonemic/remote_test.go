@@ -159,7 +159,7 @@ func TestRemoteLoopback(t *testing.T) {
 	if apps := expect("apps"); !apps.Items[0].Active {
 		t.Fatal(apps)
 	}
-	for kind, actions := range map[string][]string{"dictation": {"start", "stop", "cancel", "skip-polish"}, "media": {"play-pause", "vol-up", "vol-down", "mute"}} {
+	for kind, actions := range map[string][]string{"dictation": {"start", "stop", "cancel", "skip-polish", "quick-commit"}, "media": {"play-pause", "vol-up", "vol-down", "mute"}} {
 		for _, action := range actions {
 			send(control, fmt.Sprintf(`{"type":%q,"action":%q}`, kind, action))
 			called(action)

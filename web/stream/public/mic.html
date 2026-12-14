@@ -9,13 +9,13 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Mypeless">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <meta name="mypeless-web-version" content="20261214.3">
+  <meta name="mypeless-web-version" content="20261214.4">
   <title>Mypeless · 局域网遥控与手机麦</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
   <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="stylesheet" href="/style.css?v=20261214.3">
-  <script type="module" src="/app.js?v=20261214.3"></script>
+  <link rel="stylesheet" href="/style.css?v=20261214.4">
+  <script type="module" src="/app.js?v=20261214.4"></script>
 </head>
 <body>
   <main class="shell">
@@ -311,6 +311,7 @@
                 </div>
                 <div class="caption-header-right">
                   <span class="caption-model" id="caption-model" data-kind="none" hidden></span>
+                  <button id="caption-quick-commit" type="button" class="caption-quick-btn" hidden>立即上屏</button>
                   <button id="caption-skip-polish" type="button" class="caption-skip-btn" hidden>跳过润色</button>
                 </div>
               </div>
@@ -436,74 +437,124 @@
             <span id="apps-empty" class="apps-empty">等待 Mac 同步常用应用…</span>
           </div>
 
-          <div class="micro-strip" id="micro-strip" aria-label="桌面切换与媒体控制">
-            <button type="button" class="micro-btn" data-remote-key="left" data-remote-mods="ctrl" aria-label="向左切换桌面">⌃←</button>
-            <button type="button" class="micro-btn" data-remote-key="up" data-remote-mods="ctrl" aria-label="调度中心">⌃↑</button>
-            <button type="button" class="micro-btn" data-remote-key="right" data-remote-mods="ctrl" aria-label="向右切换桌面">⌃→</button>
-            <span class="micro-sep" aria-hidden="true"></span>
-            <button type="button" class="micro-btn" data-remote-media="play-pause" aria-label="播放或暂停">
-              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polygon points="5 4 14 12 5 20 5 4"/>
-                <line x1="17" y1="5" x2="17" y2="19"/>
-                <line x1="20" y1="5" x2="20" y2="19"/>
-              </svg>
-            </button>
-            <button type="button" class="micro-btn" data-remote-media="vol-down" aria-label="降低音量">
-              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
-                <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
-              </svg>
-            </button>
-            <button type="button" class="micro-btn" data-remote-media="vol-up" aria-label="提高音量">
-              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
-                <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
-                <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
-              </svg>
-            </button>
-            <button type="button" class="micro-btn" data-remote-media="mute" aria-label="系统静音">
-              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
-                <line x1="22" y1="9" x2="16" y2="15"/>
-                <line x1="16" y1="9" x2="22" y2="15"/>
-              </svg>
-            </button>
-          </div>
-
-          <div class="core-actions" id="core-actions" aria-label="高频操作">
-            <div class="dictation-group">
-              <button id="dictation-btn" type="button" class="action-btn dictation-btn" data-tone="idle">
-                <svg class="dictation-icon-mic" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <rect x="9" y="2.5" width="6" height="11" rx="3"/>
-                  <path d="M5 10.5a7 7 0 0 0 14 0"/>
-                  <line x1="12" y1="17.5" x2="12" y2="21.5"/>
+          <div class="micro-strip" id="micro-strip" data-expanded="none" aria-label="快捷工具与折叠控制">
+            <div class="micro-row micro-row-main" id="micro-main">
+              <button id="spaces-toggle" type="button" class="micro-btn micro-group-btn" data-micro-toggle="spaces" aria-expanded="false" aria-controls="micro-spaces" aria-label="展开桌面切换快捷键" title="桌面切换">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="4" width="7.5" height="7" rx="1.5"/>
+                  <rect x="13.5" y="4" width="7.5" height="7" rx="1.5"/>
+                  <rect x="3" y="13.5" width="18" height="6.5" rx="1.5"/>
                 </svg>
-                <span id="dictation-label">听写</span>
+                <span>桌面</span>
               </button>
-              <button id="dictation-cancel-btn" type="button" class="action-btn dictation-cancel-btn" aria-label="取消听写" hidden>取消</button>
+              <button id="media-toggle" type="button" class="micro-btn micro-group-btn" data-micro-toggle="media" aria-expanded="false" aria-controls="micro-media" aria-label="展开音量与媒体控制" title="音量与媒体">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                  <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                  <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+                </svg>
+                <span>音量</span>
+              </button>
+              <span class="micro-sep" aria-hidden="true"></span>
+              <button id="key-backspace" type="button" class="micro-btn" data-remote-key="backspace" aria-label="退格" title="退格">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 4H8l-7 8 7 8h13a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z"/>
+                  <line x1="18" y1="9" x2="12" y2="15"/>
+                  <line x1="12" y1="9" x2="18" y2="15"/>
+                </svg>
+              </button>
+              <button id="key-escape" type="button" class="micro-btn" data-remote-key="escape" aria-label="Esc 返回" title="Esc">Esc</button>
+              <button id="key-undo" type="button" class="micro-btn" data-remote-key="z" data-remote-mods="cmd" aria-label="撤销" title="撤销">⌘Z</button>
+              <button id="kbd-toggle" type="button" class="micro-btn kbd-toggle-btn" aria-expanded="false" aria-controls="kbd-dock" aria-label="呼出虚拟键盘" title="虚拟键盘">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="2" y="5" width="20" height="14" rx="2"/>
+                  <line x1="6" y1="9" x2="6.01" y2="9"/>
+                  <line x1="10" y1="9" x2="10.01" y2="9"/>
+                  <line x1="14" y1="9" x2="14.01" y2="9"/>
+                  <line x1="18" y1="9" x2="18.01" y2="9"/>
+                  <line x1="6" y1="13" x2="6.01" y2="13"/>
+                  <line x1="18" y1="13" x2="18.01" y2="13"/>
+                  <line x1="9" y1="15" x2="15" y2="15"/>
+                </svg>
+              </button>
             </div>
 
-            <button id="key-enter" type="button" class="action-btn key-btn" data-remote-key="enter" aria-label="回车发送">Enter</button>
-            <button id="key-backspace" type="button" class="action-btn key-btn" data-remote-key="backspace" aria-label="退格">
-              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M21 4H8l-7 8 7 8h13a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z"/>
-                <line x1="18" y1="9" x2="12" y2="15"/>
-                <line x1="12" y1="9" x2="18" y2="15"/>
+            <div class="micro-row micro-row-media" id="micro-media" role="group" aria-label="音量与媒体控制" hidden>
+              <button type="button" class="micro-btn micro-back-btn" data-micro-close aria-label="收起音量控制" title="收起">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m15 18-6-6 6-6"/>
+                </svg>
+                <span>音量</span>
+              </button>
+              <button type="button" class="micro-btn" data-remote-media="play-pause" aria-label="播放或暂停">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polygon points="5 4 14 12 5 20 5 4"/>
+                  <line x1="17" y1="5" x2="17" y2="19"/>
+                  <line x1="20" y1="5" x2="20" y2="19"/>
+                </svg>
+              </button>
+              <button type="button" class="micro-btn" data-remote-media="vol-down" aria-label="降低音量">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                  <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                </svg>
+              </button>
+              <button type="button" class="micro-btn" data-remote-media="vol-up" aria-label="提高音量">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                  <path d="M15.54 8.46a5 5 0 0 1 0 7.07"/>
+                  <path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>
+                </svg>
+              </button>
+              <button type="button" class="micro-btn" data-remote-media="mute" aria-label="系统静音">
+                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/>
+                  <line x1="22" y1="9" x2="16" y2="15"/>
+                  <line x1="16" y1="9" x2="22" y2="15"/>
+                </svg>
+              </button>
+            </div>
+
+            <div class="micro-row micro-row-spaces" id="micro-spaces" role="group" aria-label="桌面切换控制" hidden>
+              <button type="button" class="micro-btn micro-back-btn" data-micro-close aria-label="收起桌面切换" title="收起">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m15 18-6-6 6-6"/>
+                </svg>
+                <span>桌面</span>
+              </button>
+              <button type="button" class="micro-btn" data-remote-key="left" data-remote-mods="ctrl" aria-label="向左切换桌面">⌃←</button>
+              <button type="button" class="micro-btn" data-remote-key="up" data-remote-mods="ctrl" aria-label="调度中心">⌃↑</button>
+              <button type="button" class="micro-btn" data-remote-key="right" data-remote-mods="ctrl" aria-label="向右切换桌面">⌃→</button>
+            </div>
+          </div>
+
+          <div class="core-actions" id="core-actions" data-dictating="false" aria-label="核心操作">
+            <button id="dictation-cancel-btn" type="button" class="action-btn dictation-cancel-btn" aria-label="取消听写" hidden>
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="18" y1="6" x2="6" y2="18"/>
+                <line x1="6" y1="6" x2="18" y2="18"/>
               </svg>
             </button>
-            <button id="key-escape" type="button" class="action-btn key-btn" data-remote-key="escape" aria-label="Esc 返回">Esc</button>
-            <button id="key-undo" type="button" class="action-btn key-btn" data-remote-key="z" data-remote-mods="cmd" aria-label="撤销">⌘Z</button>
-            <button id="kbd-toggle" type="button" class="action-btn kbd-toggle-btn" aria-expanded="false" aria-controls="kbd-dock" aria-label="呼出虚拟键盘">
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="2" y="5" width="20" height="14" rx="2"/>
-                <line x1="6" y1="9" x2="6.01" y2="9"/>
-                <line x1="10" y1="9" x2="10.01" y2="9"/>
-                <line x1="14" y1="9" x2="14.01" y2="9"/>
-                <line x1="18" y1="9" x2="18.01" y2="9"/>
-                <line x1="6" y1="13" x2="6.01" y2="13"/>
-                <line x1="18" y1="13" x2="18.01" y2="13"/>
-                <line x1="9" y1="15" x2="15" y2="15"/>
+            <button id="dictation-btn" type="button" class="action-btn dictation-btn" data-tone="idle">
+              <svg class="dictation-icon-mic" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="2.5" width="6" height="11" rx="3"/>
+                <path d="M5 10.5a7 7 0 0 0 14 0"/>
+                <line x1="12" y1="17.5" x2="12" y2="21.5"/>
               </svg>
+              <span id="dictation-label">语音输入</span>
+            </button>
+            <button id="dictation-quick-commit-btn" type="button" class="action-btn dictation-quick-commit-btn" aria-label="立即上屏" hidden>
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+              </svg>
+              <span>立即上屏</span>
+            </button>
+            <button id="key-enter" type="button" class="action-btn enter-btn" data-remote-key="enter" aria-label="回车发送">
+              <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="9 10 4 15 9 20"/>
+                <path d="M20 4v7a4 4 0 0 1-4 4H4"/>
+              </svg>
+              <span class="enter-label">Enter</span>
             </button>
           </div>
         </section>

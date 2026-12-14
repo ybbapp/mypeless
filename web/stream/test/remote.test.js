@@ -102,6 +102,7 @@ test('remote protocol builders enforce key whitelist, modifiers order, and 512-r
   assert.deepEqual(buildDictationMessage('stop'), { type: 'dictation', action: 'stop' });
   assert.deepEqual(buildDictationMessage('cancel'), { type: 'dictation', action: 'cancel' });
   assert.deepEqual(buildDictationMessage('skip-polish'), { type: 'dictation', action: 'skip-polish' });
+  assert.deepEqual(buildDictationMessage('quick-commit'), { type: 'dictation', action: 'quick-commit' });
   assert.equal(buildDictationMessage('unknown'), null);
 
   assert.deepEqual(buildMediaMessage('play-pause'), { type: 'media', action: 'play-pause' });
@@ -328,38 +329,45 @@ test('virtual keyboard deduplicates post-compositionend insertFromComposition an
 
 test('dictation controls and caption canSkipPolish integrate across phases', () => {
   assert.deepEqual(deriveDictationControls({ captionPhase: 'idle', canSkipPolish: false }), {
-    primary: { label: '听写', action: 'start', tone: 'idle', disabled: false },
+    primary: { label: '语音输入', action: 'start', tone: 'idle', disabled: false },
     showCancel: false,
+    showQuickCommit: false,
     showCaptionSkipPolish: false,
   });
   assert.deepEqual(deriveDictationControls({ captionPhase: 'listening', canSkipPolish: false }), {
-    primary: { label: '发送', action: 'stop', tone: 'recording', disabled: false },
+    primary: { label: '停止', action: 'stop', tone: 'recording', disabled: false },
     showCancel: true,
+    showQuickCommit: true,
     showCaptionSkipPolish: false,
   });
   assert.deepEqual(deriveDictationControls({ captionPhase: 'transcribing', canSkipPolish: false }), {
     primary: { label: '转写中…', action: null, tone: 'busy', disabled: true },
     showCancel: true,
+    showQuickCommit: false,
     showCaptionSkipPolish: false,
   });
   assert.deepEqual(deriveDictationControls({ captionPhase: 'polishing', canSkipPolish: false }), {
     primary: { label: '润色中…', action: null, tone: 'busy', disabled: true },
     showCancel: true,
+    showQuickCommit: false,
     showCaptionSkipPolish: false,
   });
   assert.deepEqual(deriveDictationControls({ captionPhase: 'polishing' }), {
     primary: { label: '跳过润色', action: 'skip-polish', tone: 'ai', disabled: false },
     showCancel: true,
+    showQuickCommit: false,
     showCaptionSkipPolish: true,
   });
   assert.deepEqual(deriveDictationControls({ captionPhase: 'polishing', canSkipPolish: true }), {
     primary: { label: '跳过润色', action: 'skip-polish', tone: 'ai', disabled: false },
     showCancel: true,
+    showQuickCommit: false,
     showCaptionSkipPolish: true,
   });
   assert.deepEqual(deriveDictationControls({ captionPhase: 'transcribing', canSkipPolish: true }), {
     primary: { label: '转写中…', action: null, tone: 'busy', disabled: true },
     showCancel: true,
+    showQuickCommit: false,
     showCaptionSkipPolish: true,
   });
 
