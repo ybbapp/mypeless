@@ -241,7 +241,7 @@ test('/dl and /downloads serve downloads.html with no-store Cache-Control', asyn
     assert.equal(res.headers.get('Cache-Control'), 'no-cache, no-store, must-revalidate', route);
     assert.equal(res.headers.get('Pragma'), 'no-cache', route);
   }
-  assert.deepEqual(seen, ['/downloads.html', '/downloads.html', '/downloads.html', '/downloads.html']);
+  assert.deepEqual(seen, ['/downloads', '/downloads', '/downloads', '/downloads']);
 });
 
 test('detectClientOS identifies Android, iOS, iPadOS, Windows, macOS, and query overrides', () => {

@@ -175,7 +175,7 @@ export default {
       });
     }
     if (DOWNLOAD_PAGE_PATHS.has(url.pathname)) {
-      const target = new Request(new URL('/downloads.html', url), request);
+      const target = new Request(new URL('/downloads', url), request);
       return withNoStoreHTML(await env.ASSETS.fetch(target));
     }
     if (DOWNLOAD_ASSET_ROUTES.has(url.pathname)) {
