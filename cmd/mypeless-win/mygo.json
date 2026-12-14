@@ -1,0 +1,17 @@
+{
+  "name": "Mypeless",
+  "identifier": "dev.ybbapp.mypeless",
+  "slug": "mypeless",
+  "version": "0.2.1",
+  "out": "../../build",
+  "icon": "../../icon/app.png",
+  "updates": {
+    "publicKey": "wSivWIB5lospTsFAV8lV0DR+8ccZ+IS63P+ZPanQv0E=",
+    "github": "ybbapp/mypeless",
+    "changelog": "../../CHANGELOG.md"
+  },
+  "windows": {
+    "displayName": "Mypeless",
+    "installDirName": "Mypeless"
+  }
+}

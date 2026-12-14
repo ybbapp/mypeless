@@ -22,17 +22,27 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/native"
 	"github.com/ybbapp/mypeless/internal/phonemic"
+	appUI "github.com/ybbapp/mypeless/internal/ui"
+	"github.com/ybbapp/mypeless/internal/updater"
 )
 
 const (
-	appVersion = "0.2.1"
-	title      = "Mypeless · Windows v" + appVersion
+	appVersion      = "0.2.1"
+	hostProtocolVer = 2
 )
 
+func currentVersion() string {
+	if v := strings.TrimSpace(mygo.App.Version()); v != "" {
+		return v
+	}
+	return appVersion
+}
+
 func main() {
+	ver := currentVersion()
 	for _, arg := range os.Args[1:] {
 		if arg == "-v" || arg == "--version" || arg == "version" {
-			fmt.Printf("Mypeless Windows v%s\n", appVersion)
+			fmt.Printf("Mypeless Windows v%s\n", ver)
 			return
 		}
 	}
@@ -48,20 +58,82 @@ func main() {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		log.Fatal(err)
 	}
-	app.WhenReady(func() { start(app, dir) })
+	if logFile, err := os.OpenFile(filepath.Join(dir, "mypeless.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+		log.SetOutput(logFile)
+		log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
+		defer logFile.Close()
+	}
+	log.Printf("Mypeless Windows v%s starting (pid=%d)", ver, os.Getpid())
+	app.WhenReady(func() { start(app, dir, ver) })
 	if err := app.Run(); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func start(app *mygo.Application, dir string) {
+func start(app *mygo.Application, dir, ver string) {
 	native.InstallSystemProxy()
-	service := phonemic.NewService(phonemic.WithSecretStore(native.NewKeychainSecretStore(app)), phonemic.WithDeviceStore(filepath.Join(dir, "phone-devices.json")))
-	service.SetHostVersion("0.2.0", 2)
-	desktop := native.NewNativeBridge().(domain.RemoteDesktop)
+	windowTitle := "Mypeless · Windows v" + ver
+	service := phonemic.NewService(
+		phonemic.WithSecretStore(native.NewKeychainSecretStore(app)),
+		phonemic.WithDeviceStore(filepath.Join(dir, "phone-devices.json")),
+	)
+	service.SetHostVersion(ver, hostProtocolVer)
+	bridge := native.NewNativeBridge()
+	desktop := bridge.(domain.RemoteDesktop)
 	service.SetRemote(desktop, nil)
 	service.SetRemoteState(false, true)
 	ctx, cancel := context.WithCancel(context.Background())
+
+	updateFeed := appUI.NewUpdateFeed()
+	streamBaseURL := os.Getenv("MYPELESS_STREAM_URL")
+	if streamBaseURL == "" {
+		streamBaseURL = "https://mypeless.ybbapp.com"
+	}
+
+	var updateItem *mygo.MenuItem
+	var updateMgr *updater.Manager
+	updateMgr = updater.NewManager(updater.Options{
+		CurrentVersion:  ver,
+		CurrentProtocol: hostProtocolVer,
+		BaseURL:         streamBaseURL,
+		OnChange: func(snap updater.UpdateSnapshot) {
+			updateFeed.Publish(snap)
+			if updateItem != nil {
+				updateItem.SetLabel(appUI.TrayUpdateLabel(snap, "zh"))
+			}
+			if snap.Phase == updater.PhaseReadyToRestart && snap.TargetVersion != "" {
+				service.SetUpdateReadyVersion(snap.TargetVersion)
+			}
+		},
+		OnReady: func(snap updater.UpdateSnapshot) {
+			log.Printf("updater: version %s downloaded and ready to restart", snap.TargetVersion)
+		},
+	})
+
+	window := mygo.NewWindow(mygo.WindowOptions{
+		Title:          windowTitle,
+		Width:          480,
+		Height:         680,
+		MinWidth:       400,
+		MinHeight:      460,
+		UseContentSize: true,
+		Content:        ui.View(func() { hostView(service, updateMgr, updateFeed, ver) }),
+	})
+
+	updateItem = &mygo.MenuItem{
+		ID:    "update",
+		Label: appUI.TrayUpdateLabel(updateFeed.Snapshot(), "zh"),
+		Click: func(*mygo.MenuItem, *mygo.Window) {
+			if updateMgr.Snapshot().Phase == updater.PhaseReadyToRestart {
+				updateMgr.RestartToApply()
+				return
+			}
+			updateMgr.CheckNow()
+		},
+	}
+
+	updateMgr.Start(ctx)
+	go refreshHostScreen(ctx, bridge, service)
 	go func() {
 		if err := service.Connect(""); err != nil {
 			log.Print(err)
@@ -77,7 +149,7 @@ func start(app *mygo.Application, dir string) {
 			}
 		}
 	}()
-	window := mygo.NewWindow(mygo.WindowOptions{Title: title, Width: 480, Height: 660, MinWidth: 400, MinHeight: 450, UseContentSize: true, Content: ui.View(func() { hostView(service) })})
+
 	menu := mygo.NewMenu([]*mygo.MenuItem{
 		{Label: "打开主机 / Open", Click: func(*mygo.MenuItem, *mygo.Window) {
 			if window.IsMinimized() {
@@ -86,10 +158,11 @@ func start(app *mygo.Application, dir string) {
 			window.Show()
 		}},
 		{Label: "关闭远控 / Disable control", Click: func(*mygo.MenuItem, *mygo.Window) { service.SetRemoteState(false, true) }},
+		updateItem,
 		mygo.Separator(),
 		{Label: "退出 / Quit", Click: func(*mygo.MenuItem, *mygo.Window) { app.Quit() }},
 	})
-	tray, err := mygo.NewTray(mygo.TrayOptions{ID: "mypeless-windows", ToolTip: title, Icon: trayIcon(), Menu: menu})
+	tray, err := mygo.NewTray(mygo.TrayOptions{ID: "mypeless-windows", ToolTip: windowTitle, Icon: trayIcon(), Menu: menu})
 	if err != nil {
 		log.Print(err)
 	}
@@ -113,7 +186,55 @@ func start(app *mygo.Application, dir string) {
 		}
 		window.Hide()
 	})
+	app.OnSecondInstance(func([]string, string) {
+		if window.IsMinimized() {
+			window.Restore()
+		}
+		window.Show()
+	})
 	window.Show()
+}
+
+func refreshHostScreen(ctx context.Context, bridge domain.NativeBridge, service *phonemic.Service) {
+	geom, ok := bridge.(interface {
+		DisplayRects(context.Context) ([]native.ScreenRect, error)
+	})
+	if !ok {
+		return
+	}
+	update := func() {
+		rects, err := geom.DisplayRects(ctx)
+		if err != nil || len(rects) == 0 {
+			return
+		}
+		var maxW, maxH float64
+		for _, r := range rects {
+			if r.Primary {
+				maxW, maxH = r.Width, r.Height
+				break
+			}
+			if r.Width > maxW {
+				maxW = r.Width
+			}
+			if r.Height > maxH {
+				maxH = r.Height
+			}
+		}
+		if maxW > 0 && maxH > 0 {
+			service.SetHostScreen(int(maxW), int(maxH))
+		}
+	}
+	update()
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			update()
+		}
+	}
 }
 
 func trayIcon() []byte {
@@ -145,18 +266,31 @@ func status(state domain.PhoneMicState) string {
 	}
 }
 
-func hostView(service *phonemic.Service) {
+func hostView(service *phonemic.Service, updateMgr *updater.Manager, updateFeed *appUI.UpdateFeed, ver string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	ui.OnCleanup(cancel)
 	view := ui.Current()
 	events := service.Watch(ctx)
 	state := ui.NewSignalFunc(service.Snapshot(), nil)
+	updateSnap := ui.NewSignalFunc(updateFeed.Snapshot(), nil)
+	dismissedVersion := ui.NewSignal("")
 	actionError := ui.NewSignal("")
 	go func() {
 		for range events {
 			view.Post(func() {
 				if ctx.Err() == nil {
 					state.Set(service.Snapshot())
+				}
+			})
+		}
+	}()
+	updateEvents := updateFeed.Subscribe(ctx)
+	go func() {
+		for snap := range updateEvents {
+			s := snap
+			view.Post(func() {
+				if ctx.Err() == nil {
+					updateSnap.Set(s)
 				}
 			})
 		}
@@ -173,49 +307,88 @@ func hostView(service *phonemic.Service) {
 			}
 		}()
 	}
-	ui.ScrollView().Style(style.Grow(1), style.Width(style.Fill)).Children(func() {
-		ui.Column().Style(style.Padding(24), style.Gap(12), style.Align(style.Center)).Children(func() {
-			ui.Text(func() string { return state.Get().HostName }).Style(style.FontSize(22), style.FontWeight(style.Bold))
-			ui.Text(func() string { return status(state.Get()) })
-			ui.Text(func() string { return "LAN · " + strings.Join(state.Get().LocalIPs, " · ") }).Style(style.MaxLines(2))
-			ui.DynamicOn(func() string { return state.Get().DeviceID }, func(code string) {
-				if code == "" {
-					return
-				}
-				drawQR(state.Peek().QR)
-				ui.Text("配对码 / Pairing code")
-				ui.Text(code).Style(style.FontSize(14))
-			})
-			ui.DynamicOn(func() bool { return state.Get().RemoteEnabled }, func(enabled bool) {
-				label := "远控已关闭 · Enable control"
-				if enabled {
-					label = "远控已开启 · Disable control"
-				}
-				ui.Button(label).OnClick(func() { service.SetRemoteState(!enabled, true) })
-			})
-			ui.Row().Style(style.Gap(10)).Children(func() {
-				ui.Button("重连 / Retry").OnClick(func() { run(func() error { service.Disconnect(); return service.Connect("") }) })
-				ui.Button("换码 / New code").OnClick(func() { run(service.Rotate) })
-			})
-			ui.Text(func() string { return actionError.Get() })
-			ui.Text("集群角色：未配置 / Cluster: unconfigured")
-			ui.DynamicOn(func() phonemic.Device {
-				_ = state.Get()
-				for _, device := range service.PhoneDevices() {
-					if device.Status == phonemic.Pending {
-						return device
+	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+		ui.DynamicOn(func() string {
+			s := updateSnap.Get()
+			return fmt.Sprintf("%d|%s|%d|%t|%s", s.Phase, s.TargetVersion, s.Percent, s.Incompatible, dismissedVersion.Get())
+		}, func(string) {
+			s := updateSnap.Peek()
+			if s.Phase == updater.PhaseReadyToRestart && s.TargetVersion != "" && dismissedVersion.Peek() == s.TargetVersion {
+				return
+			}
+			appUI.UpdateBanner(
+				appUI.UpdateBannerState{UpdateSnapshot: s, Lang: "zh"},
+				func() { updateMgr.RestartToApply() },
+				func() {
+					dismissedVersion.Set("")
+					updateMgr.CheckNow()
+				},
+				func() { dismissedVersion.Set(s.TargetVersion) },
+			)
+		})
+		ui.ScrollView().Style(style.Grow(1), style.Width(style.Fill)).Children(func() {
+			ui.Column().Style(style.Padding(24), style.Gap(12), style.Align(style.Center)).Children(func() {
+				ui.Text(func() string { return state.Get().HostName }).Style(style.FontSize(22), style.FontWeight(style.Bold))
+				ui.Text(func() string { return status(state.Get()) })
+				ui.Text(func() string { return "LAN · " + strings.Join(state.Get().LocalIPs, " · ") }).Style(style.MaxLines(2))
+				ui.DynamicOn(func() string { return state.Get().DeviceID }, func(code string) {
+					if code == "" {
+						return
 					}
-				}
-				return phonemic.Device{}
-			}, func(device phonemic.Device) {
-				if device.DeviceID == "" {
-					return
-				}
-				ui.Text("等待授权 / Pending · " + device.DeviceName + " · " + device.IP)
-				ui.Button("允许 / Allow").OnClick(func() { run(func() error { return service.ApproveDevice(device.DeviceID) }) })
-				ui.Button("阻止 / Block").OnClick(func() { run(func() error { return service.BlockDevice(device.DeviceID) }) })
+					drawQR(state.Peek().QR)
+					ui.Text("配对码 / Pairing code")
+					ui.Text(code).Style(style.FontSize(14))
+				})
+				ui.DynamicOn(func() bool { return state.Get().RemoteEnabled }, func(enabled bool) {
+					label := "远控已关闭 · Enable control"
+					if enabled {
+						label = "远控已开启 · Disable control"
+					}
+					ui.Button(label).OnClick(func() { service.SetRemoteState(!enabled, true) })
+				})
+				ui.Row().Style(style.Gap(10)).Children(func() {
+					ui.Button("重连 / Retry").OnClick(func() { run(func() error { service.Disconnect(); return service.Connect("") }) })
+					ui.Button("换码 / New code").OnClick(func() { run(service.Rotate) })
+				})
+				ui.Text(func() string { return actionError.Get() })
+				ui.Text("集群角色：未配置 / Cluster: unconfigured")
+				ui.DynamicOn(func() phonemic.Device {
+					_ = state.Get()
+					for _, device := range service.PhoneDevices() {
+						if device.Status == phonemic.Pending {
+							return device
+						}
+					}
+					return phonemic.Device{}
+				}, func(device phonemic.Device) {
+					if device.DeviceID == "" {
+						return
+					}
+					ui.Text("等待授权 / Pending · " + device.DeviceName + " · " + device.IP)
+					ui.Button("允许 / Allow").OnClick(func() { run(func() error { return service.ApproveDevice(device.DeviceID) }) })
+					ui.Button("阻止 / Block").OnClick(func() { run(func() error { return service.BlockDevice(device.DeviceID) }) })
+				})
+				ui.Row().Style(style.Gap(10), style.Align(style.Center)).Children(func() {
+					ui.Text("v" + ver).Style(style.FontSize(12))
+					ui.DynamicOn(func() updater.UpdatePhase { return updateSnap.Get().Phase }, func(phase updater.UpdatePhase) {
+						if phase == updater.PhaseReadyToRestart {
+							ui.PrimaryButton("立即重启更新").OnClick(func() { updateMgr.RestartToApply() })
+							return
+						}
+						label := "检查更新 / Check updates"
+						if phase == updater.PhaseChecking {
+							label = "正在检查…"
+						} else if phase == updater.PhaseDownloading {
+							label = "正在下载…"
+						}
+						ui.Button(label).OnClick(func() {
+							dismissedVersion.Set("")
+							updateMgr.CheckNow()
+						})
+					})
+					ui.Button("退出 / Quit").OnClick(func() { mygo.App.Quit() })
+				})
 			})
-			ui.Button("退出 / Quit").OnClick(func() { mygo.App.Quit() })
 		})
 	})
 }

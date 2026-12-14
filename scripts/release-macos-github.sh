@@ -1,9 +1,10 @@
 #!/bin/bash
 set -euo pipefail
 
-# Build macOS (signed) + Windows artifacts and publish them to GitHub Releases.
-# Uploads archives/installers first and update-darwin-<arch>.json LAST so live
-# clients never read a manifest whose archive URL is not yet available.
+# Build macOS (signed) + Windows (NSIS Setup + signed auto-update) artifacts and
+# publish them to GitHub Releases. Uploads binaries/installers/archives/deltas
+# first and update-<target>.json manifests LAST so live clients never read a
+# manifest whose archive URL is not yet available.
 cd "$(dirname "$0")/.."
 
 if ! command -v gh >/dev/null 2>&1; then
@@ -16,15 +17,21 @@ arch=$(go env GOHOSTARCH)
 tag="v${version}"
 
 ./scripts/package-macos.sh
-./scripts/build-windows.sh
+REQUIRE_WIN_INSTALLER=1 ./scripts/build-windows.sh
 
 package_dir="build/darwin-${arch}"
 dmg="$package_dir/mypeless-${version}-${arch}.dmg"
 archive="$package_dir/mypeless-${version}-darwin-${arch}.tar.gz"
 manifest="$package_dir/update-darwin-${arch}.json"
+
+win_dir="build/windows-amd64"
+win_setup="$win_dir/mypeless-setup-${version}-amd64.exe"
+win_archive="$win_dir/mypeless-${version}-windows-amd64.tar.gz"
+win_manifest="$win_dir/update-windows-amd64.json"
+win_install_ps1="$win_dir/install.ps1"
 win_exe="build/mypeless-win.exe"
 
-for required in "$dmg" "$archive" "$manifest" "$win_exe"; do
+for required in "$dmg" "$archive" "$manifest" "$win_setup" "$win_archive" "$win_manifest" "$win_install_ps1" "$win_exe"; do
     if [[ ! -f "$required" ]]; then
         echo "Error: missing release artifact: $required" >&2
         exit 1
@@ -39,6 +46,25 @@ if [[ -f "$package_dir/Mypeless.app/Contents/Helpers/mypeless-speech-helper" ]];
     fi
 fi
 
+binary_assets=(
+    "$dmg"
+    "$archive"
+    "$win_setup"
+    "$win_archive"
+    "$win_install_ps1"
+    "$win_exe"
+)
+shopt -s nullglob
+for delta in "$win_dir"/*.delta; do
+    binary_assets+=("$delta")
+done
+shopt -u nullglob
+
+manifest_assets=(
+    "$manifest"
+    "$win_manifest"
+)
+
 notes_file=$(mktemp)
 trap 'rm -f "$notes_file"' EXIT
 awk -v ver="$version" '
@@ -51,16 +77,16 @@ if [[ ! -s "$notes_file" ]]; then
 fi
 
 if gh release view "$tag" >/dev/null 2>&1; then
-    echo "Updating existing release $tag (uploading binaries first, manifest last)..."
-    gh release upload "$tag" "$dmg" "$archive" "$win_exe" --clobber
-    gh release upload "$tag" "$manifest" --clobber
+    echo "Updating existing release $tag (uploading binaries first, manifests last)..."
+    gh release upload "$tag" "${binary_assets[@]}" --clobber
+    gh release upload "$tag" "${manifest_assets[@]}" --clobber
 else
-    echo "Creating draft release $tag (uploading binaries first, manifest last)..."
-    gh release create "$tag" "$dmg" "$archive" "$win_exe" \
+    echo "Creating draft release $tag (uploading binaries first, manifests last)..."
+    gh release create "$tag" "${binary_assets[@]}" \
         --title "Mypeless ${tag}" \
         --notes-file "$notes_file" \
         --draft
-    gh release upload "$tag" "$manifest" --clobber
+    gh release upload "$tag" "${manifest_assets[@]}" --clobber
     gh release edit "$tag" --draft=false --latest
 fi
 
