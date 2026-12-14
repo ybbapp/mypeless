@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.2
+
+Built-in local **oMLX** open-source speech recognition with automatic detection, official macOS installer & model downloader, multi-device remote control handoff, improved dictation polishing, and Windows/Android release packaging. 内置本机 **oMLX** 开源语音识别（自动检测、官方包一键安装配置与实测推荐模型）、多端遥控无缝接管、听写润色与词库学习优化，以及 Windows/Android 完整发布包。
+
+- **Local oMLX Open-Source STT & Guided Setup (`internal/stt/omlx*.go`, `internal/ui/omlx_panel.go`, `scripts/install-omlx.sh`)**: Added `oMLX` as a first-class local speech provider (keeping Apple Speech as zero-dependency default while recommending oMLX for privacy, local Apple Silicon speed, and ~78% lower benchmarked CN-EN error rate). Auto-detects existing local oMLX servers, launches stopped installs, runs an official macOS DMG download/install/start/model-download flow when absent, provides a one-click AI assistant setup prompt, showcases three benchmark-verified models (`Qwen3-ASR 1.7B (4bit + 词库)`, `Qwen3-ASR 0.6B (8bit)`, `SenseVoiceSmall`), and lets users choose any other installed or custom oMLX STT model.
+- **Multi-Device Remote Control Handoff & Mobile Keep-Alive (`internal/phonemic/`, `internal/mobileapp/`, `web/stream/`)**: Added host-controlled multi-sender routing with 3-second exclusive control handoff, iOS idle background keep-alive, mobile captions and file transfer, and standby input guards.
+- **Dictation Polish & Vocabulary Guardrails (`internal/pipeline/`, `internal/stt/`)**: Improved app-context and revision adaptation during AI polish and hardened automatic vocabulary learning.
+- **Windows NSIS Installer, Android APK & Download Portal (`scripts/build-windows.sh`, `scripts/build-android.sh`, `web/stream/`)**: Added signed Windows NSIS setup installer with auto-update manifests, Android APK build pipeline, dark/light web theme toggle, and a scannable QR download portal (`/dl`).
+
 ## 0.2.1
 
 Automated GitHub Releases packaging & signed update pipeline, complete update archives including `mypeless-speech-helper`, and visible version displays across CLI, desktop, web, and mobile.

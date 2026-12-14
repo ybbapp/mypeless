@@ -33,11 +33,12 @@ type Registry struct {
 
 var _ domain.STTRegistry = (*Registry)(nil)
 
-// NewRegistry registers the six built-in engines.
+// NewRegistry registers the built-in speech engines in display order.
 func NewRegistry(secrets domain.SecretStore, opts ...Option) *Registry {
 	config := resolveOptions(opts)
 	return &Registry{engines: []domain.STTEngine{
 		NewAppleSpeech(),
+		newOMLX(secrets, config),
 		newOpenAI(secrets, config),
 		newDeepgram(secrets, config),
 		newAssemblyAI(secrets, config),

@@ -40,6 +40,17 @@ func (c *Controller) dictationMetadata(ctx context.Context, settings domain.Sett
 	case domain.STTAppleSpeech:
 		state.STTRoute = "local"
 		state.STTModel = "Apple Speech"
+	case domain.STTOMLX:
+		state.STTRoute = "local"
+		if state.STTModel == "" {
+			state.STTModel = "Qwen3-ASR-1.7B-4bit"
+		}
+		if endpoint, err := url.Parse(strings.TrimSpace(settings.STT.BaseURL)); err == nil && endpoint.Hostname() != "" {
+			host := endpoint.Hostname()
+			if !strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback() {
+				state.STTRoute = "cloud"
+			}
+		}
 	case domain.STTOpenAI:
 		if state.STTModel == "" {
 			state.STTModel = "whisper-1"

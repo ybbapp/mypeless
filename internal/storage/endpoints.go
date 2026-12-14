@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"net"
 	"net/url"
 	"strings"
 
@@ -58,6 +59,7 @@ func (s *SQLiteStore) ApproveEndpoints(ctx context.Context, reviewed domain.Sett
 }
 
 var officialEndpoints = map[string]string{
+	"stt.omlx":       "http://127.0.0.1:8000/v1",
 	"stt.openai":     "https://api.openai.com/v1",
 	"stt.deepgram":   "https://api.deepgram.com",
 	"stt.assemblyai": "https://api.assemblyai.com",
@@ -71,8 +73,11 @@ var officialEndpoints = map[string]string{
 
 func (s *SQLiteStore) CheckEndpoints(ctx context.Context, settings domain.Settings) error {
 	for _, item := range endpoints(settings) {
-		if parsed, err := url.Parse(item.address); err == nil && parsed.Hostname() == "localhost" {
-			continue
+		if parsed, err := url.Parse(item.address); err == nil {
+			host := strings.TrimSuffix(parsed.Hostname(), ".")
+			if strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback() {
+				continue
+			}
 		}
 		provider := item.kind + "." + item.provider
 		if item.address == "" || item.address == officialEndpoints[provider] || provider == "stt.aliyun" && item.address == "https://dashscope-intl.aliyuncs.com" {

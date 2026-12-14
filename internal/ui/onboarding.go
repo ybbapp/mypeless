@@ -218,6 +218,7 @@ func renderOnboardingSTTAndHotkey(
 
 	providers := []domain.STTProvider{
 		domain.STTAppleSpeech,
+		domain.STTOMLX,
 		domain.STTOpenAI,
 		domain.STTDeepgram,
 		domain.STTAssemblyAI,
@@ -285,7 +286,18 @@ func renderOnboardingSTTAndHotkey(
 					mygoui.Switch(onDev, "").Label(t(s.tr, lang, "settings.onDeviceOnly"))
 				})
 				mygoui.Text(t(s.tr, lang, "onboarding.stt.appleHint")).Style(mutedTextStyle)
+				mygoui.Divider()
+				renderOMLXRecommendationCallout(s, lang, func() {
+					selectedName.Set(sttProviderName(s.tr, lang, domain.STTOMLX))
+				})
 			})
+		} else if prov == domain.STTOMLX {
+			baseURLSig := mygoui.NewSignal(s.settingsDraft.Peek().STT.BaseURL)
+			watchChange(baseURLSig.Get, func(v string) {
+				s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.BaseURL = strings.TrimSpace(v); return c })
+				s.settingsDirty.Set(true)
+			})
+			renderOMLXPanel(s, lang, baseURLSig, nil, nil, nil, nil, nil, true)
 		} else {
 			mygoui.Column().Style(subtleCardStyle, style.Gap(10)).Children(func() {
 				if modelOpts := sttModelOptions(prov); len(modelOpts) > 0 {

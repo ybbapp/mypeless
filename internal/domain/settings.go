@@ -60,6 +60,7 @@ type STTProvider string
 
 const (
 	STTAppleSpeech STTProvider = "apple_speech"
+	STTOMLX        STTProvider = "omlx"   // local open-source MLX speech models via oMLX
 	STTOpenAI      STTProvider = "openai" // Whisper or a compatible endpoint, including localhost
 	STTDeepgram    STTProvider = "deepgram"
 	STTAssemblyAI  STTProvider = "assemblyai"

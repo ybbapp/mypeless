@@ -199,6 +199,8 @@ func translationLanguageOptions(uiLang domain.Language) []selectOption {
 
 func sttDefaultModel(p domain.STTProvider) string {
 	switch p {
+	case domain.STTOMLX:
+		return "Qwen3-ASR-1.7B-4bit"
 	case domain.STTOpenAI:
 		return "whisper-1"
 	case domain.STTDeepgram:
@@ -256,12 +258,18 @@ func volcengineResourceOptions(uiLang domain.Language) []selectOption {
 }
 
 func isDefaultSTTModel(model string) bool {
-	if strings.TrimSpace(model) == "" {
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" {
 		return true
+	}
+	for _, rec := range []string{"Qwen3-ASR-1.7B-4bit", "Qwen3-ASR-0.6B-8bit", "SenseVoiceSmall"} {
+		if strings.EqualFold(rec, trimmed) {
+			return true
+		}
 	}
 	for _, p := range []domain.STTProvider{domain.STTOpenAI, domain.STTDeepgram, domain.STTAssemblyAI, domain.STTAliyun} {
 		for _, opt := range sttModelOptions(p) {
-			if strings.EqualFold(opt.Value, model) {
+			if strings.EqualFold(opt.Value, trimmed) {
 				return true
 			}
 		}

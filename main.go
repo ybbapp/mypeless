@@ -28,7 +28,7 @@ import (
 )
 
 const (
-	appVersion      = "0.2.1"
+	appVersion      = "0.2.2"
 	hostProtocolVer = 2
 )
 
@@ -193,6 +193,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		MicMonitor:         micMonitor,
 		HistoryAudioPlayer: historyPlayer,
 		PhoneMic:           phoneMic,
+		OMLX:               stt.NewOMLXManager(secrets),
 		WatchAudioDevices: func(watchCtx context.Context) <-chan struct{} {
 			return watchMicrophones(watchCtx, audio.WatchDevices(watchCtx), phoneMic.WatchDevices(watchCtx))
 		},

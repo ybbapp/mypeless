@@ -86,6 +86,8 @@ func sttProviderName(tr *i18n.Translator, lang domain.Language, p domain.STTProv
 	switch p {
 	case domain.STTAppleSpeech:
 		return t(tr, lang, "providers.stt.apple_speech")
+	case domain.STTOMLX:
+		return t(tr, lang, "providers.stt.omlx")
 	case domain.STTOpenAI:
 		return t(tr, lang, "providers.stt.openai")
 	case domain.STTDeepgram:

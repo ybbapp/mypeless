@@ -15,6 +15,7 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 	"github.com/ybbapp/mypeless/internal/phonemic"
+	"github.com/ybbapp/mypeless/internal/stt"
 	"github.com/ybbapp/mypeless/internal/updater"
 )
 
@@ -182,6 +183,14 @@ type ContinuityScanReport struct {
 	Devices          []ContinuityDevice
 }
 
+// OMLXService manages local oMLX detection, setup, launching, and model downloads.
+type OMLXService interface {
+	Detect(ctx context.Context, baseURL, credKey string) stt.OMLXStatus
+	StartServer(ctx context.Context, baseURL, credKey string) error
+	InstallAndConfigure(ctx context.Context, baseURL, credKey, defaultRepoID string, onProgress func(stt.OMLXProgress)) error
+	DownloadModel(ctx context.Context, baseURL, credKey, repoID string) error
+}
+
 // MainViewOptions configures optional dependencies and hooks for NewMainView
 // and MainWindowOptions.
 type MainViewOptions struct {
@@ -191,6 +200,7 @@ type MainViewOptions struct {
 	MicMonitor            MicLevelMonitor
 	HistoryAudioPlayer    HistoryAudioPlayer
 	PhoneMic              PhoneMicService
+	OMLX                  OMLXService
 	WatchAudioDevices     func(ctx context.Context) <-chan struct{}
 	ScanContinuityDevices func(ctx context.Context) (ContinuityScanReport, error)
 	OpenSoundSettings     func() error

@@ -12,14 +12,15 @@ import (
 
 func TestRegistry(t *testing.T) {
 	registry := NewRegistry(nil)
-	want := []domain.STTProvider{domain.STTAppleSpeech, domain.STTOpenAI, domain.STTDeepgram, domain.STTAssemblyAI, domain.STTAliyun, domain.STTVolcengine}
+	want := []domain.STTProvider{domain.STTAppleSpeech, domain.STTOMLX, domain.STTOpenAI, domain.STTDeepgram, domain.STTAssemblyAI, domain.STTAliyun, domain.STTVolcengine}
 	engines := registry.Engines()
 	var got []domain.STTProvider
 	for _, engine := range engines {
 		id := engine.ID()
 		got = append(got, id)
 		found, err := registry.Engine(id)
-		if err != nil || found != engine || engine.Name() == "" || engine.RequiresAPIKey() != (id != domain.STTAppleSpeech) {
+		wantAPIKey := id != domain.STTAppleSpeech && id != domain.STTOMLX
+		if err != nil || found != engine || engine.Name() == "" || engine.RequiresAPIKey() != wantAPIKey {
 			t.Errorf("invalid registration for %s: %v, %v", id, found, err)
 		}
 	}

@@ -217,6 +217,7 @@ func renderSettingsSpeech(s *appState, lang domain.Language) {
 	// Card 2: Speech Recognition Engine Card
 	providers := []domain.STTProvider{
 		domain.STTAppleSpeech,
+		domain.STTOMLX,
 		domain.STTOpenAI,
 		domain.STTDeepgram,
 		domain.STTAssemblyAI,
@@ -314,7 +315,16 @@ func renderSettingsSpeech(s *appState, lang domain.Language) {
 					renderSTTQuickLanguagesSection(s, lang)
 					mygoui.Divider()
 					settingSwitchRow(t(s.tr, lang, "settings.onDeviceOnly"), t(s.tr, lang, "settings.onDeviceOnlyHint"), sttOnDeviceSig)
+					mygoui.Divider()
+					renderOMLXRecommendationCallout(s, lang, func() {
+						provSelected.Set(sttProviderName(s.tr, lang, domain.STTOMLX))
+					})
 				})
+				return
+			}
+
+			if prov == domain.STTOMLX {
+				renderOMLXPanel(s, lang, sttBaseURLSig, sttKeyInput, hasSTTKey, sttTestMsg, sttTestOk, checkSTTKey, false)
 				return
 			}
 
