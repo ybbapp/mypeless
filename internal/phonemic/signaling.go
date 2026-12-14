@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +46,29 @@ type localCandidate struct {
 
 const replacedStatus websocket.StatusCode = 4001
 
+func dialSignaling(ctx context.Context, target, id string) (*websocket.Conn, error) {
+	options := websocket.DialOptions{Subprotocols: []string{signalProtocol, id}}
+	conn, _, err := websocket.Dial(ctx, target, &options)
+	if err == nil || ctx.Err() != nil {
+		return conn, err
+	}
+	request, parseErr := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if parseErr != nil {
+		return nil, err
+	}
+	request.URL.Scheme = "http" + strings.TrimPrefix(request.URL.Scheme, "ws")
+	proxy, proxyErr := http.ProxyFromEnvironment(request)
+	transport, ok := http.DefaultTransport.(*http.Transport)
+	if proxyErr != nil || proxy == nil || !ok {
+		return nil, err
+	}
+	direct := transport.Clone()
+	direct.Proxy = nil
+	options.HTTPClient = &http.Client{Transport: direct}
+	conn, _, err = websocket.Dial(ctx, target, &options)
+	return conn, err
+}
+
 func (s *Service) run(room *pairing, endpoint, id string) {
 	defer close(room.done)
 	mediaDone := make(chan struct{})
@@ -81,9 +105,7 @@ func (s *Service) run(room *pairing, endpoint, id string) {
 			target += "&resume=1"
 		}
 		dialCtx, cancel := context.WithTimeout(room.ctx, 15*time.Second)
-		ws, _, err := websocket.Dial(dialCtx, target, &websocket.DialOptions{
-			Subprotocols: []string{signalProtocol, id},
-		})
+		ws, err := dialSignaling(dialCtx, target, id)
 		cancel()
 		if err == nil && ws.Subprotocol() != signalProtocol {
 			_ = ws.CloseNow()
