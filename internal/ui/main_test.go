@@ -193,6 +193,10 @@ func (f *fakeController) StopRecording(_ context.Context) error {
 	return nil
 }
 
+func (f *fakeController) QuickCommit(ctx context.Context) error {
+	return f.StopRecording(ctx)
+}
+
 func (f *fakeController) CancelRecording(_ context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -1487,7 +1491,8 @@ func TestSettingsMultilingualCandidatesAndMinimalTabs(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "AI polish minimal controls visible", func() bool {
-		return tt.HasText("自动快速通道") && tt.HasText("Space") && tt.HasText("跳过润色直接上屏") && tt.HasText("额外润色偏好")
+		return tt.HasText("自动快速通道") && tt.HasText("短文本跳过润色字数") && tt.HasText("少于 20 字跳过") &&
+			tt.HasText("Space") && tt.HasText("跳过润色直接上屏") && tt.HasText("额外润色偏好")
 	})
 
 	for _, forbidden := range []string{
@@ -1601,7 +1606,9 @@ func TestSettingsPolishFastPathToggle(t *testing.T) {
 	}
 	waitFor(t, tt, "fast path switch visible in AI Polish settings", func() bool {
 		return tt.HasText("自动快速通道") &&
-			tt.HasText("短句或已经很清晰的口述直接零延迟上屏，不再等待 AI 润色。")
+			tt.HasText("短文本直接零延迟上屏，不再等待 AI 润色。") &&
+			tt.HasText("短文本跳过润色字数") &&
+			tt.HasText("少于 20 字跳过")
 	})
 
 	// Default is DisablePolishFastPath == false (toggle ON), settings should be clean.
@@ -1670,7 +1677,7 @@ func TestSettingsHotkeyDoubleTapHoldAndTrayIconToggle(t *testing.T) {
 			tt.HasText("显示菜单栏图标")
 	})
 
-	// Select macOS preset "连按两下 Control 键" and toggle OFF "说完停顿自动发送".
+	// Select macOS preset "连按两下 Control 键" and toggle ON "说完停顿自动发送" (default OFF).
 	if err := tt.Click("开始听写 Preset"); err != nil {
 		t.Fatal(err)
 	}
@@ -1680,17 +1687,18 @@ func TestSettingsHotkeyDoubleTapHoldAndTrayIconToggle(t *testing.T) {
 	if err := tt.Click("说完停顿自动发送"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "Control double-tap badge and manual stop desc shown", func() bool {
+	waitFor(t, tt, "Control double-tap badge and auto-stop desc shown", func() bool {
 		return tt.HasText("2× ⌃") &&
-			tt.HasText("直到再次按下快捷键才结束上屏") &&
+			tt.HasText("2× Space") &&
+			tt.HasText("已开启：说完停顿约 1.6 秒自动结束并上屏") &&
 			tt.HasText("你有未保存的更改")
 	})
 	if err := tt.Click("Save Settings"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "Control DoubleTap and DisableAutoStopOnSilence persisted", func() bool {
+	waitFor(t, tt, "Control DoubleTap and AutoStopOnSilence persisted", func() bool {
 		s := ctrl.Snapshot().Settings
-		if !s.DisableAutoStopOnSilence || len(s.Hotkeys.Bindings) == 0 || tt.HasText("你有未保存的更改") {
+		if !s.AutoStopOnSilence || len(s.Hotkeys.Bindings) == 0 || tt.HasText("你有未保存的更改") {
 			return false
 		}
 		b := s.Hotkeys.Bindings[0]

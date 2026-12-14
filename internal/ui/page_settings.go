@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math"
 	"strings"
 
 	"github.com/egoist/mygo/style"
@@ -543,6 +544,7 @@ func renderSettingsAIPolish(s *appState, lang domain.Language) {
 
 	autoPolish := mygoui.NewSignal(draft.AutoPolish)
 	fastPathEnabled := mygoui.NewSignal(!draft.DisablePolishFastPath)
+	minCharsSig := mygoui.NewSignal(float64(draft.EffectivePolishMinChars()))
 	llmBaseURL := mygoui.NewSignal(draft.LLM.BaseURL)
 	llmModel := mygoui.NewSignal(draft.LLM.Model)
 	polishInstr := mygoui.NewSignal(draft.PolishInstructions)
@@ -572,6 +574,14 @@ func renderSettingsAIPolish(s *appState, lang domain.Language) {
 	})
 	watchChange(fastPathEnabled.Get, func(v bool) {
 		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.DisablePolishFastPath = !v; return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(minCharsSig.Get, func(v float64) {
+		n := int(math.Round(v))
+		if n <= 0 {
+			n = -1
+		}
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.PolishMinChars = n; return c })
 		s.settingsDirty.Set(true)
 	})
 	watchChange(llmBaseURL.Get, func(v string) {
@@ -654,12 +664,49 @@ func renderSettingsAIPolish(s *appState, lang domain.Language) {
 		settingSwitchRow(t(s.tr, lang, "settings.enableAiPolish"), t(s.tr, lang, "settings.enableAiPolishDesc"), autoPolish)
 
 		mygoui.Show(autoPolish, func() {
-			// Smart fast path switch (ON by default)
+			// Smart fast path switch (ON by default) + configurable min-char threshold slider
 			settingSwitchRow(
 				t(s.tr, lang, "settings.polishFastPath"),
 				t(s.tr, lang, "settings.polishFastPathDesc"),
 				fastPathEnabled,
 			)
+
+			mygoui.Show(fastPathEnabled, func() {
+				mygoui.Column().Style(subtleCardStyle, style.Padding(8, 12), style.Gap(5)).Children(func() {
+					mygoui.Row().Style(
+						style.Direction(style.Horizontal),
+						style.Align(style.Center),
+						style.Justify(style.SpaceBetween),
+						style.Gap(10),
+					).Children(func() {
+						mygoui.Text(t(s.tr, lang, "settings.polishMinChars")).Style(style.FontSize(12.5), style.FontWeight(style.Medium))
+						reactiveStatusBadge(func() string {
+							n := int(math.Round(minCharsSig.Get()))
+							if n <= 0 {
+								return t(s.tr, lang, "settings.polishMinCharsOff")
+							}
+							return t(s.tr, lang, "settings.polishMinCharsValue", n)
+						}, func() badgeTone {
+							if int(math.Round(minCharsSig.Get())) <= 0 {
+								return toneNeutral
+							}
+							return toneAccent
+						})
+					})
+					mygoui.StepSlider(minCharsSig, 0, 100, 5).
+						Label(t(s.tr, lang, "settings.polishMinChars")).
+						Style(style.Width(style.Fill))
+					mygoui.Row().Style(
+						style.Direction(style.Horizontal),
+						style.Align(style.Center),
+						style.Justify(style.SpaceBetween),
+					).Children(func() {
+						mygoui.Text(t(s.tr, lang, "settings.polishMinCharsScaleMin")).Style(style.FontSize(10.5), style.TextColor(style.Palette.TextMuted))
+						mygoui.Text(t(s.tr, lang, "settings.polishMinCharsScaleDefault", domain.DefaultPolishMinChars)).Style(style.FontSize(10.5), style.TextColor(style.Palette.TextMuted))
+						mygoui.Text(t(s.tr, lang, "settings.polishMinCharsScaleMax")).Style(style.FontSize(10.5), style.TextColor(style.Palette.TextMuted))
+					})
+				})
+			})
 
 			// Lightweight Space-to-skip callout strip
 			mygoui.Row().Style(
@@ -955,11 +1002,11 @@ func renderSettingsPrimaryHotkeyCard(s *appState, lang domain.Language) {
 	isCustom := mygoui.NewSignal(initPresetID == "custom")
 	recSig := mygoui.NewSignal(bindingToKeyShortcut(binding))
 	triggerModeIdx := mygoui.NewSignal(hotkeyTriggerModeIndex(binding))
-	autoStopOnSilence := mygoui.NewSignal(!s.settingsDraft.Peek().DisableAutoStopOnSilence)
+	autoStopOnSilence := mygoui.NewSignal(s.settingsDraft.Peek().AutoStopOnSilence)
 
 	watchChange(autoStopOnSilence.Get, func(enabled bool) {
 		s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
-			cfg.DisableAutoStopOnSilence = !enabled
+			cfg.AutoStopOnSilence = enabled
 			return cfg
 		})
 		s.settingsDirty.Set(true)
@@ -1200,6 +1247,10 @@ func renderSettingsPrimaryHotkeyCard(s *appState, lang domain.Language) {
 			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6)).Children(func() {
 				settingsKeycapBadge("Esc")
 				mygoui.Text(t(s.tr, lang, "settings.hotkeyEscShort")).Style(mutedTextStyle)
+			})
+			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6)).Children(func() {
+				settingsKeycapBadge("2× Space")
+				mygoui.Text(t(s.tr, lang, "settings.hotkeyQuickCommitShort")).Style(mutedTextStyle)
 			})
 			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6)).Children(func() {
 				settingsKeycapBadge("Space")

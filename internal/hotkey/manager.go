@@ -18,10 +18,11 @@ type eventTap interface {
 type openTap func(context.Context, func(keyEvent) bool, func()) (eventTap, error)
 
 type manager struct {
-	mu                sync.Mutex
-	open              openTap
-	session           *session
-	polishSkipEnabled bool
+	mu                 sync.Mutex
+	open               openTap
+	session            *session
+	polishSkipEnabled  bool
+	quickCommitEnabled bool
 }
 
 type session struct {
@@ -58,6 +59,7 @@ func (m *manager) Start(ctx context.Context, config domain.HotkeyConfig) error {
 		stop: make(chan struct{}), done: make(chan struct{}), events: make(chan domain.HotkeyEvent),
 	}
 	s.state.polishSkipEnabled = m.polishSkipEnabled
+	s.state.quickCommitEnabled = m.quickCommitEnabled
 	s.tap, err = m.open(ctx, s.handle, s.reset)
 	if err != nil {
 		return err
@@ -68,6 +70,7 @@ func (m *manager) Start(ctx context.Context, config domain.HotkeyConfig) error {
 	}
 	m.session = s
 	m.polishSkipEnabled = false
+	m.quickCommitEnabled = false
 	go s.deliver()
 	return nil
 }
@@ -143,6 +146,7 @@ func (s *session) reset() {
 	s.enqueue(s.state.cancel(time.Now()))
 	state := newMatcher(s.state.bindings)
 	state.polishSkipEnabled = s.state.polishSkipEnabled
+	state.quickCommitEnabled = s.state.quickCommitEnabled
 	s.state = state
 }
 
@@ -202,6 +206,23 @@ func (m *manager) SetPolishSkipEnabled(enabled bool) {
 	}
 }
 
+// SetQuickCommitEnabled arms or disarms the double-tap plain Space shortcut
+// that commits the current live transcript immediately during recording.
+func (m *manager) SetQuickCommitEnabled(enabled bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s := m.session; s != nil {
+		s.mu.Lock()
+		s.state.quickCommitEnabled = enabled
+		if !enabled {
+			s.state.resetQuickCommit()
+		}
+		s.mu.Unlock()
+	} else {
+		m.quickCommitEnabled = enabled
+	}
+}
+
 // ResetActive clears any latched hotkey recording state (such as double-tap
 // or toggle) without emitting a cancel event. Call when recording ends outside
 // of a keyboard event (e.g. silence auto-stop, UI button, or audio start error).
@@ -215,6 +236,7 @@ func (m *manager) ResetActive() {
 		s.state.stopTap = false
 		s.state.doubleTapStarting = false
 		s.state.swallowFn = false
+		s.state.resetQuickCommit()
 		s.mu.Unlock()
 	}
 }

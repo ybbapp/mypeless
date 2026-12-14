@@ -245,17 +245,22 @@ type keyEvent struct {
 }
 
 type matcher struct {
-	bindings          []binding
-	active            *binding
-	mods              modifiers
-	sides             sides
-	swallowed         map[uint16]bool
-	swallowFn         bool
-	polishSkipEnabled bool
-	tap               *firstTap
-	doubleTapStarting bool
-	doubleTapKey      uint16
-	stopTap           bool
+	bindings              []binding
+	active                *binding
+	mods                  modifiers
+	sides                 sides
+	swallowed             map[uint16]bool
+	swallowFn             bool
+	polishSkipEnabled     bool
+	quickCommitEnabled    bool
+	quickCommitDown       bool
+	quickCommitDownAt     time.Time
+	quickCommitReleased   bool
+	quickCommitReleasedAt time.Time
+	tap                   *firstTap
+	doubleTapStarting     bool
+	doubleTapKey          uint16
+	stopTap               bool
 }
 
 type firstTap struct {
@@ -269,10 +274,16 @@ func newMatcher(bindings []binding) matcher {
 	return matcher{bindings: bindings, swallowed: make(map[uint16]bool)}
 }
 
+func (m *matcher) resetQuickCommit() {
+	m.quickCommitDown = false
+	m.quickCommitReleased = false
+}
+
 func (m *matcher) cancel(at time.Time) domain.HotkeyEvent {
 	m.tap = nil
 	m.stopTap = false
 	m.doubleTapStarting = false
+	m.resetQuickCommit()
 	if m.active == nil {
 		return domain.HotkeyEvent{}
 	}
@@ -282,6 +293,7 @@ func (m *matcher) cancel(at time.Time) domain.HotkeyEvent {
 func (m *matcher) finish(kind domain.HotkeyEventType, at time.Time) domain.HotkeyEvent {
 	event := domain.HotkeyEvent{Type: kind, Mode: m.active.mode, At: at}
 	m.active = nil
+	m.resetQuickCommit()
 	return event
 }
 
@@ -294,6 +306,13 @@ func (m *matcher) match(input keyEvent) (event domain.HotkeyEvent, swallow bool)
 	case keyUp:
 		swallow = m.swallowed[input.key]
 		delete(m.swallowed, input.key)
+		if m.quickCommitDown && input.key == space {
+			m.quickCommitDown = false
+			if m.quickCommitEnabled && input.mods == 0 && input.at.Sub(m.quickCommitDownAt) <= firstTapMax {
+				m.quickCommitReleased = true
+				m.quickCommitReleasedAt = input.at
+			}
+		}
 	case keyDown:
 		if input.repeat || m.swallowed[input.key] {
 			return event, m.swallowed[input.key]
@@ -305,10 +324,37 @@ func (m *matcher) match(input keyEvent) (event domain.HotkeyEvent, swallow bool)
 		if input.key == space && input.mods == 0 && m.polishSkipEnabled {
 			m.polishSkipEnabled = false
 			m.stopTap = false
+			m.resetQuickCommit()
 			m.swallowed[space] = true
 			return domain.HotkeyEvent{Type: domain.HotkeySkipPolish, At: input.at}, true
 		}
+		if m.quickCommitEnabled {
+			plainSpaceBinding := m.active != nil && m.active.key == space && m.active.mods == 0
+			if input.key == space && input.mods == 0 && !plainSpaceBinding {
+				if m.quickCommitReleased && input.at.Sub(m.quickCommitReleasedAt) <= doubleTapGap {
+					m.quickCommitEnabled = false
+					m.resetQuickCommit()
+					m.swallowed[space] = true
+					var mode domain.HotkeyMode
+					if m.active != nil {
+						mode = m.active.mode
+						m.active = nil
+					}
+					m.tap, m.stopTap, m.doubleTapStarting, m.swallowFn = nil, false, false, false
+					return domain.HotkeyEvent{Type: domain.HotkeyQuickCommit, Mode: mode, At: input.at}, true
+				}
+				m.swallowed[space] = true
+				m.quickCommitDown = true
+				m.quickCommitDownAt = input.at
+				m.quickCommitReleased = false
+				return domain.HotkeyEvent{}, true
+			}
+			m.resetQuickCommit()
+		}
 	case flagsChanged:
+		if m.quickCommitDown || m.quickCommitReleased {
+			m.resetQuickCommit()
+		}
 		if m.swallowFn && input.key == functionKey {
 			swallow = true
 			m.swallowFn = m.mods&fn != 0

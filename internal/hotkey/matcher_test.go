@@ -511,6 +511,68 @@ func TestManagerArmsAndDisarmsPolishSkip(t *testing.T) {
 	}
 }
 
+func TestManagerQuickCommitDoubleTapSpace(t *testing.T) {
+	tap := &fakeTap{}
+	m := &manager{open: func(_ context.Context, handle func(keyEvent) bool, _ func()) (eventTap, error) {
+		tap.handle = handle
+		return tap, nil
+	}}
+	if err := m.Start(t.Context(), testConfig(fnPTT)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Stop(context.Background()) })
+
+	now := time.Now()
+	// When disarmed, plain Space must never be intercepted.
+	if tap.handle(keyEvent{action: keyDown, key: space, at: now}) || tap.handle(keyEvent{action: keyUp, key: space, at: now.Add(40 * time.Millisecond)}) {
+		t.Fatal("disarmed quick-commit intercepted plain Space")
+	}
+
+	// Arm quick-commit during recording.
+	m.SetQuickCommitEnabled(true)
+
+	// Single Space followed by another key cancels pending tap and emits no event.
+	t1 := now.Add(time.Second)
+	if !tap.handle(keyEvent{action: keyDown, key: space, at: t1}) {
+		t.Fatal("first Space down should be swallowed while armed")
+	}
+	if !tap.handle(keyEvent{action: keyUp, key: space, at: t1.Add(40 * time.Millisecond)}) {
+		t.Fatal("first Space up should be swallowed while armed")
+	}
+	if tap.handle(keyEvent{action: keyDown, key: keyCodes["KeyA"], at: t1.Add(80 * time.Millisecond)}) {
+		t.Fatal("other key should not be swallowed")
+	}
+	select {
+	case ev := <-m.Events():
+		t.Fatalf("unexpected event after interrupted tap: %+v", ev)
+	default:
+	}
+
+	// Double-tap plain Space within doubleTapGap emits HotkeyQuickCommit and disarms.
+	t2 := t1.Add(time.Second)
+	if !tap.handle(keyEvent{action: keyDown, key: space, at: t2}) || !tap.handle(keyEvent{action: keyUp, key: space, at: t2.Add(50 * time.Millisecond)}) {
+		t.Fatal("first Space of double-tap not swallowed")
+	}
+	t3 := t2.Add(150 * time.Millisecond)
+	if !tap.handle(keyEvent{action: keyDown, key: space, at: t3}) || !tap.handle(keyEvent{action: keyUp, key: space, at: t3.Add(50 * time.Millisecond)}) {
+		t.Fatal("second Space of double-tap not swallowed")
+	}
+	select {
+	case ev := <-m.Events():
+		if ev.Type != domain.HotkeyQuickCommit || !ev.At.Equal(t3) {
+			t.Fatalf("unexpected quick-commit event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing quick-commit event")
+	}
+
+	// After firing, quick-commit auto-disarms so plain Space flows normally again.
+	t4 := t3.Add(200 * time.Millisecond)
+	if tap.handle(keyEvent{action: keyDown, key: space, at: t4}) || tap.handle(keyEvent{action: keyUp, key: space, at: t4.Add(40 * time.Millisecond)}) {
+		t.Fatal("quick-commit stayed armed after firing")
+	}
+}
+
 func TestManagerRollsBackInvalidOrUnavailableUpdate(t *testing.T) {
 	tap := &fakeTap{}
 	m := &manager{open: func(_ context.Context, handle func(keyEvent) bool, _ func()) (eventTap, error) {

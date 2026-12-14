@@ -167,6 +167,9 @@ func TestFailedDictationAutoCopiesToClipboard(t *testing.T) {
 				ErrorResetDelay: 30 * time.Millisecond, SuccessResetDelay: 30 * time.Millisecond,
 			}, engine, func(settings *domain.Settings) {
 				settings.AutoPolish = tc.autoPolish
+				if tc.name != "output error with fast path" {
+					settings.PolishMinChars = -1
+				}
 				settings.LLM = domain.LLMConfig{Provider: "test", BaseURL: "http://localhost/v1", Model: "test-model"}
 			})
 			before := ctrl.Snapshot().LibraryRevision
@@ -225,6 +228,7 @@ func TestRecoverFailedDictationOutput(t *testing.T) {
 				ErrorResetDelay: resetDelay, SuccessResetDelay: 150 * time.Millisecond,
 			}, engine, func(settings *domain.Settings) {
 				settings.AutoPolish = true
+				settings.PolishMinChars = -1
 				settings.LLM = domain.LLMConfig{Provider: "test", BaseURL: "http://localhost/v1", Model: "test-model"}
 				settings.OutputMethod = domain.OutputClipboardPaste
 				settings.ProtectClipboard = true
@@ -709,6 +713,74 @@ func TestPolishDisabledOrUnconfiguredInjectsRaw(t *testing.T) {
 			}
 			assertDictationHistory(t, ctrl, "raw text", "raw text", "")
 		})
+	}
+}
+
+func TestQuickCommitUsesLivePreviewThroughAIWithoutBatchSTT(t *testing.T) {
+	ctx := context.Background()
+	previewText := "这是一段在悬浮胶囊输入框里已经实时识别准确的长句子，连按两次空格应该直接交给 AI 润色后上屏"
+	audio := &fakeAudio{
+		stopBuf: domain.AudioBuffer{Samples: []float32{0.1, 0.2}, Duration: time.Second},
+	}
+	batchCalled := false
+	stream := &fakeStreamSession{
+		push: func(domain.AudioChunk) error { return nil },
+		finish: func(context.Context) (domain.Transcription, error) {
+			t.Error("quick-commit should not wait for stream.Finish when live preview is ready")
+			return domain.Transcription{}, nil
+		},
+		cancel: func() {},
+	}
+	engine := &fakeStreamEngine{
+		fakeSTTEngine: &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+			batchCalled = true
+			return domain.Transcription{Text: "batch should not run"}, nil
+		}},
+		start: func(_ context.Context, _ domain.TranscribeOptions, onPartial func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+			onPartial(domain.PartialTranscript{Text: previewText, Language: "zh-CN"})
+			return stream, nil
+		},
+	}
+	polishes := make(chan domain.PolishRequest, 1)
+	client := &fakePolishClient{polish: func(_ context.Context, req domain.PolishRequest) (string, error) {
+		polishes <- req
+		return "AI 润色后的最终文本。", nil
+	}}
+	native := &fakeNative{activeApp: domain.ActiveAppContext{BundleID: "test.editor"}}
+	hotkeys := newFakeHotkeys()
+
+	ctrl, sub := dictationFixture(t, Deps{Audio: audio, Native: native, Hotkeys: hotkeys, LLM: client}, engine, func(settings *domain.Settings) {
+		settings.AutoPolish = true
+		settings.LLM = domain.LLMConfig{Provider: "test", BaseURL: "http://localhost/v1", Model: "test-model"}
+	})
+	if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	audio.pushLevel(0.3)
+	waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+		return s.Capsule.Phase == domain.CapsuleListening && s.Capsule.PartialText == previewText
+	})
+
+	// Trigger double-tap Space (HotkeyQuickCommit).
+	hotkeys.events <- domain.HotkeyEvent{Type: domain.HotkeyQuickCommit, Mode: domain.HotkeyPTT, At: time.Now()}
+
+	req := awaitValue(t, polishes)
+	if req.Text != previewText {
+		t.Fatalf("AI polish input = %q, want %q", req.Text, previewText)
+	}
+	awaitPhase(t, sub, domain.CapsuleSuccess)
+	if batchCalled {
+		t.Fatal("batch Transcribe was called despite non-empty live preview on QuickCommit")
+	}
+	native.mu.Lock()
+	injected := len(native.injections)
+	gotText := ""
+	if injected > 0 {
+		gotText = native.injections[0].Text
+	}
+	native.mu.Unlock()
+	if injected != 1 || gotText != "AI 润色后的最终文本。" {
+		t.Fatalf("injected = (%d, %q), want (1, %q)", injected, gotText, "AI 润色后的最终文本。")
 	}
 }
 

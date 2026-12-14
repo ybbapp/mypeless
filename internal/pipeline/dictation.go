@@ -38,14 +38,24 @@ type hotkeyActiveResetter interface {
 	ResetActive()
 }
 
+type hotkeyQuickCommitter interface {
+	SetQuickCommitEnabled(bool)
+}
+
 func (c *Controller) resetHotkeyActive() {
 	if resetter, ok := c.deps.Hotkeys.(hotkeyActiveResetter); ok {
 		resetter.ResetActive()
 	}
 }
 
+func (c *Controller) setQuickCommitEnabled(enabled bool) {
+	if qc, ok := c.deps.Hotkeys.(hotkeyQuickCommitter); ok {
+		qc.SetQuickCommitEnabled(enabled)
+	}
+}
+
 func shouldAutoStopOnSilence(settings domain.Settings, mode domain.HotkeyMode) bool {
-	if settings.DisableAutoStopOnSilence {
+	if !settings.AutoStopOnSilence {
 		return false
 	}
 	for _, b := range settings.Hotkeys.Bindings {
@@ -179,6 +189,7 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 	}
 	c.publishLocked()
 	c.mu.Unlock()
+	c.setQuickCommitEnabled(true)
 	c.refreshModels(settings.LLM)
 
 	c.workersWg.Add(1)
@@ -193,6 +204,18 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 // StopRecording stops audio capture and runs transcription,
 // polishing/translation, injection, and history persistence asynchronously.
 func (c *Controller) StopRecording(ctx context.Context) error {
+	return c.stopRecording(ctx, false)
+}
+
+// QuickCommit stops recording immediately and commits the current live preview
+// text directly into the AI polish/translation and injection pipeline without
+// waiting for batch STT re-transcription. If no live preview text is available
+// yet, it falls back to standard transcription.
+func (c *Controller) QuickCommit(ctx context.Context) error {
+	return c.stopRecording(ctx, true)
+}
+
+func (c *Controller) stopRecording(ctx context.Context, quickCommit bool) error {
 	c.mu.Lock()
 	rec := c.rec
 	if c.stopped || rec == nil || rec.stopping {
@@ -204,12 +227,15 @@ func (c *Controller) StopRecording(ctx context.Context) error {
 	defer c.workersWg.Done()
 	c.mu.Unlock()
 
+	c.setQuickCommitEnabled(false)
 	c.resetHotkeyActive()
 	rec.levelsStop()
-	if delay := c.deps.TailDrainDelay; delay > 0 {
-		select {
-		case <-time.After(delay):
-		case <-ctx.Done():
+	if !quickCommit {
+		if delay := c.deps.TailDrainDelay; delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+			}
 		}
 	}
 	buf, err := c.deps.Audio.Stop(ctx)
@@ -267,7 +293,7 @@ func (c *Controller) StopRecording(ctx context.Context) error {
 		defer c.workersWg.Done()
 		defer procCancel()
 		defer rec.stream.cancel()
-		c.runDictationPipeline(procCtx, procGen, rec, buf)
+		c.runDictationPipeline(procCtx, procGen, rec, buf, quickCommit)
 	}()
 
 	return nil
@@ -322,6 +348,7 @@ func (c *Controller) CancelRecording(_ context.Context) error {
 		procCancel()
 	}
 	if rec != nil {
+		c.setQuickCommitEnabled(false)
 		c.resetHotkeyActive()
 		rec.stream.cancel()
 	}
@@ -463,6 +490,7 @@ func (c *Controller) runDictationPipeline(
 	procGen uint64,
 	rec *recordingSession,
 	buf domain.AudioBuffer,
+	quickCommit bool,
 ) {
 	mode, target, settings := rec.mode, rec.target, rec.settings
 	fail := func(key string) {
@@ -506,21 +534,26 @@ func (c *Controller) runDictationPipeline(
 	}
 
 	// 1. Speech-to-text transcription.
-	if rec.engine == nil {
-		fail("capsule.errors.stt_not_configured")
-		return
-	}
-
 	var trans domain.Transcription
 	var streamed bool
-	if engine, ok := rec.engine.(interface{ PreferBatch() bool }); ok && engine.PreferBatch() {
-		rec.stream.cancel()
-	} else {
-		trans, streamed = rec.stream.finish(procCtx, buf)
-	}
 	var err error
-	if !streamed && !isCancelled() {
-		trans, err = rec.engine.Transcribe(procCtx, buf, rec.options)
+	if quickCommit && strings.TrimSpace(rec.partial.Text) != "" {
+		rec.stream.cancel()
+		trans = domain.Transcription{Text: strings.TrimSpace(rec.partial.Text), Language: rec.partial.Language}
+		streamed = true
+	} else {
+		if rec.engine == nil {
+			fail("capsule.errors.stt_not_configured")
+			return
+		}
+		if engine, ok := rec.engine.(interface{ PreferBatch() bool }); ok && engine.PreferBatch() {
+			rec.stream.cancel()
+		} else {
+			trans, streamed = rec.stream.finish(procCtx, buf)
+		}
+		if !streamed && !isCancelled() {
+			trans, err = rec.engine.Transcribe(procCtx, buf, rec.options)
+		}
 	}
 	if isCancelled() {
 		return

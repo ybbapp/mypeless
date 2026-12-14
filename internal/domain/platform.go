@@ -57,10 +57,11 @@ type AudioRecorder interface {
 type HotkeyEventType string
 
 const (
-	HotkeyPress      HotkeyEventType = "press"
-	HotkeyRelease    HotkeyEventType = "release"
-	HotkeySkipPolish HotkeyEventType = "skip_polish"
-	HotkeyCancel     HotkeyEventType = "cancel"
+	HotkeyPress       HotkeyEventType = "press"
+	HotkeyRelease     HotkeyEventType = "release"
+	HotkeyQuickCommit HotkeyEventType = "quick_commit"
+	HotkeySkipPolish  HotkeyEventType = "skip_polish"
+	HotkeyCancel      HotkeyEventType = "cancel"
 )
 
 type HotkeyEvent struct {

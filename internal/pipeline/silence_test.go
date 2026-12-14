@@ -68,6 +68,7 @@ func newSilenceTestController(t *testing.T, settings domain.Settings, silenceDel
 func TestDoubleTapAutoStopsAfterSilenceAndResetsHotkey(t *testing.T) {
 	settings := domain.DefaultSettings()
 	settings.AutoPolish = false
+	settings.AutoStopOnSilence = true
 	settings.Hotkeys.Bindings = []domain.HotkeyBinding{{
 		Mode:      domain.HotkeyPTT,
 		Modifiers: []domain.HotkeyModifier{domain.ModifierControl},
@@ -113,6 +114,7 @@ func TestDoubleTapAutoStopsAfterSilenceAndResetsHotkey(t *testing.T) {
 func TestDoubleTapDoesNotAutoStopBeforeSpeech(t *testing.T) {
 	settings := domain.DefaultSettings()
 	settings.AutoPolish = false
+	settings.AutoStopOnSilence = true
 	settings.Hotkeys.Bindings = []domain.HotkeyBinding{{
 		Mode:      domain.HotkeyPTT,
 		Modifiers: []domain.HotkeyModifier{domain.ModifierControl},
@@ -133,10 +135,12 @@ func TestDoubleTapDoesNotAutoStopBeforeSpeech(t *testing.T) {
 	_ = ctrl.CancelRecording(context.Background())
 }
 
-func TestDoubleTapDisableAutoStopOnSilenceWaitsForManualStop(t *testing.T) {
+func TestDoubleTapDefaultAutoStopOnSilenceOffWaitsForManualStop(t *testing.T) {
 	settings := domain.DefaultSettings()
 	settings.AutoPolish = false
-	settings.DisableAutoStopOnSilence = true
+	if settings.AutoStopOnSilence {
+		t.Fatal("AutoStopOnSilence should be false by default")
+	}
 	settings.Hotkeys.Bindings = []domain.HotkeyBinding{{
 		Mode:      domain.HotkeyPTT,
 		Modifiers: []domain.HotkeyModifier{domain.ModifierControl},
@@ -152,7 +156,7 @@ func TestDoubleTapDisableAutoStopOnSilenceWaitsForManualStop(t *testing.T) {
 	audio.pushLevel(0.25)
 	time.Sleep(220 * time.Millisecond)
 	if phase := ctrl.Snapshot().Capsule.Phase; phase != domain.CapsuleListening {
-		t.Fatalf("capsule phase = %q with DisableAutoStopOnSilence=true, want still listening", phase)
+		t.Fatalf("capsule phase = %q with default AutoStopOnSilence=false, want still listening", phase)
 	}
 	_ = ctrl.CancelRecording(context.Background())
 }
@@ -160,7 +164,7 @@ func TestDoubleTapDisableAutoStopOnSilenceWaitsForManualStop(t *testing.T) {
 func TestHoldModeNeverAutoStopsOnSilence(t *testing.T) {
 	settings := domain.DefaultSettings()
 	settings.AutoPolish = false
-	settings.DisableAutoStopOnSilence = false
+	settings.AutoStopOnSilence = true
 	settings.Hotkeys.Bindings = []domain.HotkeyBinding{{
 		Mode:      domain.HotkeyPTT,
 		Modifiers: []domain.HotkeyModifier{domain.ModifierFn},

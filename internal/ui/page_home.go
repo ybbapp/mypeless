@@ -199,7 +199,7 @@ func renderHomeCapsuleCard(s *appState, lang domain.Language) {
 						snap := s.snap.Get()
 						ptt, _ := findHotkeyBinding(snap.Settings.Hotkeys, domain.HotkeyPTT)
 						if ptt.DoubleTap {
-							if !snap.Settings.DisableAutoStopOnSilence {
+							if snap.Settings.AutoStopOnSilence {
 								return t(s.tr, lang, "home.descriptionDoubleTapAuto", formatHotkeyKeyOnly(ptt))
 							}
 							return t(s.tr, lang, "home.descriptionDoubleTap", formatHotkeyKeyOnly(ptt))
