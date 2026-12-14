@@ -154,7 +154,7 @@ SWIFT
 <key>CFBundleVersion</key><string>1</string>
 </dict></plist>
 PLIST
-    cat > "$tmpdir/App.xcodeproj/project.pbxproj" <<PBX
+    cat > "$tmpdir/App.xcodeproj/project.pbxproj" <<'PBX'
 // !$*UTF8*$!
 {
 	archiveVersion = 1;
@@ -170,10 +170,10 @@ PLIST
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				DEVELOPMENT_TEAM = ${team_id};
+				DEVELOPMENT_TEAM = __TEAM_ID__;
 				INFOPLIST_FILE = Sources/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				PRODUCT_BUNDLE_IDENTIFIER = "${want_id}";
+				PRODUCT_BUNDLE_IDENTIFIER = "__BUNDLE_ID__";
 				PRODUCT_NAME = ProvisionBootstrap;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.0;
@@ -199,7 +199,7 @@ PLIST
 			isa = PBXProject;
 			attributes = {
 				LastUpgradeCheck = 1600;
-				TargetAttributes = { 1010 = { DevelopmentTeam = ${team_id}; ProvisioningStyle = Automatic; }; };
+				TargetAttributes = { 1010 = { DevelopmentTeam = __TEAM_ID__; ProvisioningStyle = Automatic; }; };
 			};
 			buildConfigurationList = 1009;
 			compatibilityVersion = "Xcode 14.0";
@@ -213,6 +213,7 @@ PLIST
 	rootObject = 1011;
 }
 PBX
+    sed -i '' -e "s|__TEAM_ID__|${team_id}|g" -e "s|__BUNDLE_ID__|${want_id}|g" "$tmpdir/App.xcodeproj/project.pbxproj"
     local dest="generic/platform=iOS"
     if [[ -n "$want_udid" ]]; then
         dest="platform=iOS,id=${want_udid}"
