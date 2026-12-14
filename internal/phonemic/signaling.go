@@ -162,11 +162,16 @@ func (s *Service) signalConnected(room *pairing) {
 	}
 }
 
+func (s *Service) healthyPeerLocked(room *pairing, p *peer) bool {
+	return s.room == room && p != nil && room.peer == p && s.state.Connected &&
+		p.pc != nil && p.pc.ConnectionState() == webrtc.PeerConnectionStateConnected &&
+		p.pcm != nil && p.pcm.ReadyState() == webrtc.DataChannelStateOpen
+}
+
 func (s *Service) healthyPeer(room *pairing, p *peer) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.room == room && p != nil && room.peer == p && s.state.Connected &&
-		p.pcm != nil && p.pcm.ReadyState() == webrtc.DataChannelStateOpen
+	return s.healthyPeerLocked(room, p)
 }
 
 func (s *Service) serveSignals(room *pairing, ws *websocket.Conn, initial *peer, candidates chan localCandidate) (current *peer, err error) {
@@ -242,7 +247,7 @@ func (s *Service) serveSignals(room *pairing, ws *websocket.Conn, initial *peer,
 				device, valid := msg.identity(challenge)
 				challenge = ""
 				sdp, embedded, err := filterOffer(msg.SDP)
-				if !valid || s.healthyPeer(room, p) && p.needsReplacement(sdp) {
+				if !valid {
 					if err := reject("denied"); err != nil {
 						return current, err
 					}
@@ -252,7 +257,14 @@ func (s *Service) serveSignals(room *pairing, ws *websocket.Conn, initial *peer,
 					s.peerError(room)
 					continue
 				}
-				if p == nil || p.needsReplacement(sdp) {
+				needsReplace := p == nil || p.needsReplacement(sdp)
+				if status := s.checkDeviceAccess(room, p, device, needsReplace); status != Approved {
+					if err := reject(status); err != nil {
+						return current, err
+					}
+					continue
+				}
+				if needsReplace {
 					next := s.replacePeer(room, candidates)
 					if p != nil && next != nil {
 						next.pending = p.pending
@@ -263,8 +275,8 @@ func (s *Service) serveSignals(room *pairing, ws *websocket.Conn, initial *peer,
 				if p == nil {
 					continue
 				}
-				if status := s.admit(room, p, device); status != Approved {
-					if err := reject(status); err != nil {
+				if !s.bindPeerDevice(room, p, device.DeviceID) {
+					if err := reject("denied"); err != nil {
 						return current, err
 					}
 					continue

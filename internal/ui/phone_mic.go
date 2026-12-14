@@ -264,11 +264,6 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 			return true
 		}
 		st := s.phoneState.Get()
-		for _, device := range s.phoneDevices.Get() {
-			if device.Status == phonemic.Pending {
-				return true
-			}
-		}
 		return st.Connected || st.ScreenSharing || st.ErrorKey != ""
 	}
 
@@ -413,17 +408,35 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 				})
 			})
 
-			if access, ok := s.opts.PhoneMic.(phoneAccess); ok {
-				renderPhoneDevices(s, msg, access)
+			access, hasAccess := s.opts.PhoneMic.(phoneAccess)
+			blockedDevices := func() []phonemic.Device {
+				var list []phonemic.Device
+				for _, device := range s.phoneDevices.Get() {
+					if device.Status == phonemic.Blocked {
+						list = append(list, device)
+					}
+				}
+				return list
 			}
-			if canRotate {
-				mygoui.Show(func() bool { return s.phoneState.Get().Invite != "" }, func() {
-					mygoui.Button(msg("advanced")).Label(msg("advanced")).OnClick(func() { advanced.Set(!advanced.Peek()) })
-					mygoui.Show(advanced.Get, func() {
-						mygoui.Button(msg("refreshQR")).Label(msg("refreshQR")).Disabled(s.phoneBusy.Get).OnClick(func() { confirm.Set(true) })
+			hasAdvanced := func() bool {
+				return (canRotate && s.phoneState.Get().Invite != "") || (hasAccess && len(s.phoneDevices.Get()) > 0)
+			}
+			mygoui.Show(hasAdvanced, func() {
+				mygoui.Button(msg("advanced")).Label(msg("advanced")).OnClick(func() { advanced.Set(!advanced.Peek()) })
+				mygoui.Show(advanced.Get, func() {
+					mygoui.Column().Style(style.Gap(8)).Children(func() {
+						if hasAccess {
+							renderPhoneDevices(s, msg, access)
+							renderBlockedPhoneDevices(s, msg, access, blockedDevices)
+						}
+						if canRotate {
+							mygoui.Show(func() bool { return s.phoneState.Get().Invite != "" }, func() {
+								mygoui.Button(msg("refreshQR")).Label(msg("refreshQR")).Disabled(s.phoneBusy.Get).OnClick(func() { confirm.Set(true) })
+							})
+						}
 					})
 				})
-			}
+			})
 			renderPhoneMicRemoteSection(s, msg, remoteAllowed)
 
 			mygoui.Show(func() bool { return s.phoneState.Get().ErrorKey != "" }, func() {
@@ -593,43 +606,72 @@ func renderPhoneMicDisconnected(s *appState, msg func(string, ...any) string) {
 	})
 }
 
+func formatPhoneDeviceLabel(device phonemic.Device, msg func(string, ...any) string) string {
+	name := device.DeviceName
+	if device.DeviceID == phonemic.LegacyID {
+		name = msg("legacy")
+	} else if name == "" {
+		name = device.DeviceID
+	} else {
+		name += " · " + device.DeviceID
+	}
+	if device.IP != "" {
+		name += " · " + device.IP
+	}
+	return name
+}
+
 func renderPhoneDevices(s *appState, msg func(string, ...any) string, access phoneAccess) {
-	mygoui.Show(func() bool { return len(s.phoneDevices.Get()) > 0 }, func() {
+	activeDevices := func() []phonemic.Device {
+		var list []phonemic.Device
+		for _, device := range s.phoneDevices.Get() {
+			if device.Status != phonemic.Blocked {
+				list = append(list, device)
+			}
+		}
+		return list
+	}
+	mygoui.Show(func() bool { return len(activeDevices()) > 0 }, func() {
 		mygoui.Text(msg("devices")).Style(style.FontWeight(style.Semibold))
-		mygoui.For(s.phoneDevices, func(device phonemic.Device) phonemic.Device { return device }, func(device phonemic.Device) {
+		mygoui.For(activeDevices, func(device phonemic.Device) phonemic.Device { return device }, func(device phonemic.Device) {
 			mygoui.Row().Style(style.Align(style.Center), style.Wrap(true), style.Gap(8)).Children(func() {
-				name := device.DeviceName
-				if device.DeviceID == phonemic.LegacyID {
-					name = msg("legacy")
-				} else if name == "" {
-					name = device.DeviceID
-				} else {
-					name += " · " + device.DeviceID
-				}
-				status := device.Status
+				status := "approved"
 				if device.Connected {
 					status = "connected"
 				}
-				if device.IP != "" {
-					name += " · " + device.IP
-				}
-				mygoui.Text(name+" · "+msg(status)).Style(mutedTextStyle, style.Grow(1), style.Width(0))
+				mygoui.Text(formatPhoneDeviceLabel(device, msg)+" · "+msg(status)).Style(mutedTextStyle, style.Grow(1), style.Width(0))
 				button := func(key string, action func(string) error) {
 					mygoui.Button(msg(key)).Label(msg(key)).Disabled(s.phoneBusy.Get).OnClick(func() {
 						s.phoneAction("phoneMic.deviceError", func() error { return action(device.DeviceID) })
 					})
 				}
-				if device.Status == phonemic.Blocked {
-					button("unblock", access.UnblockDevice)
-					return
-				}
-				if device.Status == phonemic.Pending {
-					button("approve", access.ApproveDevice)
-				}
 				if device.Connected {
 					button("kick", access.KickDevice)
 				}
 				button("block", access.BlockDevice)
+			})
+		})
+	})
+}
+
+func renderBlockedPhoneDevices(
+	s *appState,
+	msg func(string, ...any) string,
+	access phoneAccess,
+	blockedDevices func() []phonemic.Device,
+) {
+	mygoui.Show(func() bool { return len(blockedDevices()) > 0 }, func() {
+		mygoui.Column().Style(subtleCardStyle, style.Padding(10, 12), style.Gap(8)).Children(func() {
+			mygoui.Text(func() string {
+				return msg("blockedDevices", len(blockedDevices()))
+			}).Style(style.FontSize(12.5), style.FontWeight(style.Semibold))
+			mygoui.For(blockedDevices, func(device phonemic.Device) phonemic.Device { return device }, func(device phonemic.Device) {
+				mygoui.Row().Style(style.Align(style.Center), style.Wrap(true), style.Gap(8)).Children(func() {
+					mygoui.Text(formatPhoneDeviceLabel(device, msg)+" · "+msg("blocked")).Style(mutedTextStyle, style.Grow(1), style.Width(0))
+					mygoui.Button(msg("unblock")).Label(msg("unblock")).Disabled(s.phoneBusy.Get).OnClick(func() {
+						s.phoneAction("phoneMic.deviceError", func() error { return access.UnblockDevice(device.DeviceID) })
+					})
+				})
 			})
 		})
 	})
