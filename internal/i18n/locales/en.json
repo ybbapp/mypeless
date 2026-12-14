@@ -780,5 +780,22 @@
   "tray.settings": "Settings",
   "tray.showCapsule": "Show capsule",
   "tray.start": "Start dictation",
-  "tray.stop": "Stop recording"
+  "tray.stop": "Stop recording",
+  "cluster.off": "Off",
+  "cluster.hub": "Host a cluster",
+  "cluster.spoke": "Join a cluster",
+  "cluster.address": "Hub address (ws:// or wss://)",
+  "cluster.token": "Pairing code",
+  "cluster.online": "Online",
+  "cluster.offline": "Offline",
+  "cluster.target": "Control %[1]v",
+  "cluster.anchor": "Arrange relative to %[1]v",
+  "cluster.left": "Left",
+  "cluster.right": "Right",
+  "cluster.top": "Above",
+  "cluster.bottom": "Below",
+  "cluster.offset": "Offset %[1]v px",
+  "cluster.angle": "Azimuth %[1]v°",
+  "cluster.sync": "Sync clipboard text on switch",
+  "cluster.apply": "Apply cluster settings"
 }
