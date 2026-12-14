@@ -63,53 +63,58 @@ func TestDeviceAccess(t *testing.T) {
 			t.Fatalf("unexpected device state: %+v", found)
 		}
 	}
-	// Blacklist mode: a new device connects immediately without manual approval.
+	// Default allow: a brand new device connects immediately without manual approval.
 	connectAs(identity)
 	// Same device reloading/reconnecting while the previous peer is still live replaces cleanly without denied.
 	connectAs(identity)
-	if err := service.KickDevice(identity.DeviceID); err != nil {
+	// Deleting a connected device kicks it and moves it to the hidden blacklist.
+	if err := service.RemoveDevice(identity.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	if loop.readSignalType(t, "access").Action != "kicked" || service.Snapshot().Connected {
+		t.Fatal("remove did not kick active device")
+	}
+	restarted := NewService(WithDeviceStore(path))
+	defer restarted.Close()
+	if restarted.PhoneDevices()[0].Status != Blocked || restarted.ApproveDevice(identity.DeviceID) == nil {
+		t.Fatal("hidden blacklist not persisted")
+	}
+	// A removed device attempting to rejoin must apply (pending) instead of connecting immediately.
+	rejected(identity, Pending)
+	if service.PhoneDevices()[0].Status != Pending {
+		t.Fatalf("expected pending rejoin request, got %+v", service.PhoneDevices()[0])
+	}
+	// A different new device still connects immediately, and a re-applying device cannot tear it down.
+	other := signalMessage{DeviceID: "phone-2", DeviceName: "Backup"}
+	connectAs(other)
+	rejected(identity, Pending)
+	if !service.Snapshot().Connected {
+		t.Fatal("pending rejoin request tore down active peer")
+	}
+	// Kicking an active device also puts it into the hidden blacklist so it must apply to rejoin.
+	if err := service.KickDevice(other.DeviceID); err != nil {
 		t.Fatal(err)
 	}
 	if loop.readSignalType(t, "access").Action != "kicked" || service.Snapshot().Connected {
 		t.Fatal("kick failed")
 	}
-	connectAs(identity)
-	if err := service.BlockDevice(identity.DeviceID); err != nil {
+	rejected(other, Pending)
+	// Deleting a pending request hides it back into the hidden blacklist.
+	if err := service.RemoveDevice(other.DeviceID); err != nil {
 		t.Fatal(err)
 	}
-	loop.readSignalType(t, "access")
-	rejected(identity, "denied")
-	// A different allowed device still connects, and a blocked device cannot tear down the active peer.
-	other := signalMessage{DeviceID: "phone-2", DeviceName: "Backup"}
-	connectAs(other)
-	rejected(identity, "denied")
-	if !service.Snapshot().Connected {
-		t.Fatal("blocked device tore down active peer")
+	for _, d := range service.PhoneDevices() {
+		if d.DeviceID == other.DeviceID && d.Status != Blocked {
+			t.Fatalf("removing pending request should hide it as blocked: %+v", d)
+		}
 	}
-	if err := service.KickDevice(other.DeviceID); err != nil {
+	// Approving the pending rejoin request restores access so the device connects immediately.
+	if err := service.ApproveDevice(identity.DeviceID); err != nil {
 		t.Fatal(err)
 	}
-	loop.readSignalType(t, "access")
-	restarted := NewService(WithDeviceStore(path))
-	defer restarted.Close()
-	if restarted.PhoneDevices()[0].Status != Blocked || restarted.ApproveDevice(identity.DeviceID) == nil {
-		t.Fatal("block not enforced")
-	}
-	if err := service.UnblockDevice(identity.DeviceID); err != nil {
-		t.Fatal(err)
-	}
-	// Unblocking immediately restores access without a separate approval step.
 	connectAs(identity)
 	if service.Snapshot().Invite != invite {
 		t.Fatal("device operations rotated invite")
-	}
-	if err := os.WriteFile(path, []byte(`[{"deviceId":"legacy-pending","status":"pending"}]`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	migrated := NewService(WithDeviceStore(path))
-	defer migrated.Close()
-	if devs := migrated.PhoneDevices(); len(devs) != 1 || devs[0].Status != Approved {
-		t.Fatalf("pending entry should auto-upgrade to approved: %+v", devs)
 	}
 	if err := os.WriteFile(path, []byte("{"), 0600); err != nil {
 		t.Fatal(err)

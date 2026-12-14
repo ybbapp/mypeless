@@ -58,9 +58,6 @@ func WithDeviceStore(path string) Option {
 				store.loadErr = errDevice
 				return
 			}
-			if device.Status == Pending {
-				device.Status = Approved
-			}
 			store.list = append(store.list, device)
 		}
 	}
@@ -113,12 +110,13 @@ func (s *Service) PhoneDevices() []Device {
 	return list
 }
 
-func (s *Service) ApproveDevice(id string) error { return s.changeDevice(id, Approved, Pending) }
-func (s *Service) BlockDevice(id string) error   { return s.changeDevice(id, Blocked, "") }
-func (s *Service) UnblockDevice(id string) error { return s.changeDevice(id, Approved, Blocked) }
-func (s *Service) KickDevice(id string) error    { return s.changeDevice(id, "", "") }
+func (s *Service) ApproveDevice(id string) error { return s.changeDevice(id, Approved, Pending, false) }
+func (s *Service) RemoveDevice(id string) error  { return s.changeDevice(id, Blocked, "", false) }
+func (s *Service) BlockDevice(id string) error   { return s.RemoveDevice(id) }
+func (s *Service) UnblockDevice(id string) error { return s.changeDevice(id, Approved, Blocked, false) }
+func (s *Service) KickDevice(id string) error    { return s.changeDevice(id, Blocked, "", true) }
 
-func (s *Service) changeDevice(id, status, requiredFrom string) error {
+func (s *Service) changeDevice(id, status, requiredFrom string, requireActive bool) error {
 	var detached *peer
 	defer func() { s.closePeer(detached) }()
 	s.mu.Lock()
@@ -129,7 +127,7 @@ func (s *Service) changeDevice(id, status, requiredFrom string) error {
 	}
 	room := s.room
 	active := room != nil && room.peer != nil && room.peer.deviceID == id
-	if status == "" && !active {
+	if requireActive && !active {
 		return errDisconnected
 	}
 	if status != "" {
@@ -139,7 +137,7 @@ func (s *Service) changeDevice(id, status, requiredFrom string) error {
 			return err
 		}
 	}
-	if active && (status == "" || status == Blocked) {
+	if active && status == Blocked {
 		detached = s.detachPeerLocked(room, true)
 		sendLatest(room.kicks, detached)
 	}
@@ -171,23 +169,38 @@ func (s *Service) checkDeviceAccess(room *pairing, current *peer, device Device,
 	if s.room != room || room.peer != current {
 		return "denied"
 	}
-	if current != nil && needsReplace && s.healthyPeerLocked(room, current) &&
-		current.deviceID != "" && current.deviceID != LegacyID && current.deviceID != device.DeviceID {
-		return "denied"
-	}
 	if known := s.access.find(device.DeviceID); known != nil {
-		if known.Status == Blocked {
+		if known.PublicKey != "" && known.PublicKey != device.PublicKey {
 			return "denied"
 		}
-		if known.PublicKey != "" && known.PublicKey != device.PublicKey {
+		if known.Status == Blocked || known.Status == Pending {
+			updated := *known
+			changed := updated.Status != Pending
+			updated.Status = Pending
+			if updated.PublicKey == "" && device.PublicKey != "" {
+				updated.PublicKey = device.PublicKey
+				changed = true
+			}
+			if device.DeviceName != "" && device.DeviceName != updated.DeviceName {
+				updated.DeviceName = device.DeviceName
+				changed = true
+			}
+			if changed {
+				if s.access.save(updated) != nil {
+					s.state.ErrorKey = "phoneMic.deviceError"
+					s.notifyLocked()
+					return "denied"
+				}
+				s.notifyLocked()
+			}
+			return Pending
+		}
+		if current != nil && needsReplace && s.healthyPeerLocked(room, current) &&
+			current.deviceID != "" && current.deviceID != LegacyID && current.deviceID != device.DeviceID {
 			return "denied"
 		}
 		updated := *known
 		changed := false
-		if updated.Status != Approved {
-			updated.Status = Approved
-			changed = true
-		}
 		if updated.PublicKey == "" && device.PublicKey != "" {
 			updated.PublicKey = device.PublicKey
 			changed = true
@@ -205,6 +218,10 @@ func (s *Service) checkDeviceAccess(room *pairing, current *peer, device Device,
 			s.notifyLocked()
 		}
 		return Approved
+	}
+	if current != nil && needsReplace && s.healthyPeerLocked(room, current) &&
+		current.deviceID != "" && current.deviceID != LegacyID && current.deviceID != device.DeviceID {
+		return "denied"
 	}
 	device.Status = Approved
 	if len(s.access.list) >= 256 || s.access.save(device) != nil {

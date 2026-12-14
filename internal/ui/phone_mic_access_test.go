@@ -30,16 +30,10 @@ func (phone *accessPhone) update(id, status string, connected bool) error {
 }
 
 func (phone *accessPhone) ApproveDevice(id string) error {
-	return phone.update(id, phonemic.Approved, true)
-}
-func (phone *accessPhone) KickDevice(id string) error {
 	return phone.update(id, phonemic.Approved, false)
 }
-func (phone *accessPhone) BlockDevice(id string) error {
+func (phone *accessPhone) RemoveDevice(id string) error {
 	return phone.update(id, phonemic.Blocked, false)
-}
-func (phone *accessPhone) UnblockDevice(id string) error {
-	return phone.update(id, phonemic.Approved, false)
 }
 
 func TestPhoneDeviceActions(t *testing.T) {
@@ -54,64 +48,44 @@ func TestPhoneDeviceActions(t *testing.T) {
 	opts.PhoneMic = phone
 	tester := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 880)
 
-	// Device access & blacklist controls stay collapsed inside "安全与高级" by default.
-	waitFor(t, tester, "advanced collapsed", func() bool {
-		return tester.HasText("安全与高级") && !tester.HasText("拉黑") && !tester.HasText("解除拉黑") && !tester.HasText("批准")
+	// Connected device exposes only "删除" (no "拉黑", "踢出", or "批准").
+	waitFor(t, tester, "remove visible", func() bool {
+		return tester.HasText("test-phone · 已连接") && tester.HasText("删除") &&
+			!tester.HasText("拉黑") && !tester.HasText("踢出") && !tester.HasText("批准")
 	})
-	if err := tester.Click("安全与高级"); err != nil {
-		t.Fatal(err)
-	}
 
-	// Expanded "安全与高级" shows Kick and Block for connected device, without manual Approve.
-	waitFor(t, tester, "kick visible", func() bool { return tester.HasText("踢出") && tester.HasText("拉黑") && !tester.HasText("批准") })
-	if err := tester.Click("踢出"); err != nil {
+	// Deleting hides the device completely — no blacklist UI is shown to the user.
+	if err := tester.Click("删除"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tester, "allowed after kick", func() bool { return tester.HasText("test-phone · 允许连接") })
+	waitFor(t, tester, "deleted device hidden", func() bool {
+		return !tester.HasText("test-phone") && !tester.HasText("黑名单") && !tester.HasText("解除拉黑")
+	})
 	phone.mu.Lock()
 	if phone.last != "test-phone" {
 		phone.mu.Unlock()
-		t.Fatalf("kick targeted %q", phone.last)
+		t.Fatalf("remove targeted %q", phone.last)
 	}
 	phone.last = ""
 	phone.mu.Unlock()
 
-	// Blocking moves the device into the blacklist inside "安全与高级".
-	if err := tester.Click("拉黑"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tester, "blacklist updated", func() bool { return tester.HasText("黑名单（1）") && tester.HasText("解除拉黑") })
-	phone.mu.Lock()
-	if phone.last != "test-phone" {
-		phone.mu.Unlock()
-		t.Fatalf("block targeted %q", phone.last)
-	}
-	phone.last = ""
-	phone.mu.Unlock()
-
-	// Collapsing "安全与高级" hides blocked devices again.
-	if err := tester.Click("安全与高级"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tester, "blocked hidden when collapsed", func() bool {
-		return tester.HasText("安全与高级") && !tester.HasText("解除拉黑") && !tester.HasText("黑名单（1）")
+	// When the deleted device applies to rejoin, it appears as pending with "批准" and "删除".
+	_ = phone.update("test-phone", phonemic.Pending, false)
+	phone.setState(func(*domain.PhoneMicState) {})
+	waitFor(t, tester, "rejoin request shown", func() bool {
+		return tester.HasText("test-phone · 申请重新加入 · 批准后请重连") &&
+			tester.HasText("批准") && tester.HasText("删除")
 	})
-
-	// Expanding "安全与高级" again allows unblocking directly back to allowed.
-	if err := tester.Click("安全与高级"); err != nil {
+	if err := tester.Click("批准"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tester, "blacklist re-expanded", func() bool { return tester.HasText("黑名单（1）") && tester.HasText("解除拉黑") })
-	if err := tester.Click("解除拉黑"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tester, "unblocked back to allowed", func() bool {
-		return tester.HasText("test-phone · 允许连接") && !tester.HasText("解除拉黑") && !tester.HasText("批准")
+	waitFor(t, tester, "approved back to allowed", func() bool {
+		return tester.HasText("test-phone · 允许连接") && tester.HasText("删除") && !tester.HasText("批准")
 	})
 	phone.mu.Lock()
 	if phone.last != "test-phone" {
 		phone.mu.Unlock()
-		t.Fatalf("unblock targeted %q", phone.last)
+		t.Fatalf("approve targeted %q", phone.last)
 	}
 	phone.mu.Unlock()
 	assertNoReactiveBugs(t, tester)
