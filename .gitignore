@@ -4,4 +4,5 @@
 *.dmg
 *.app/
 .DS_Store
+/.codesign.local
 /HANDOFF.md

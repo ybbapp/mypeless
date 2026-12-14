@@ -4,12 +4,74 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export CGO_ENABLED=0
 
+load_local_codesign_config() {
+    if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+        return 0
+    fi
+    local cfg val
+    for cfg in ".codesign.local" "${XDG_CONFIG_HOME:-$HOME/.config}/mypeless/codesign.env"; do
+        if [[ -f "$cfg" ]]; then
+            val=$(awk -F= '/^[[:space:]]*(export[[:space:]]+)?CODESIGN_IDENTITY[[:space:]]*=/{
+                sub(/^[^=]*=/, "")
+                gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/, "")
+                print
+                exit
+            }' "$cfg")
+            if [[ -n "$val" ]]; then
+                CODESIGN_IDENTITY="$val"
+                return 0
+            fi
+        fi
+    done
+}
+
+resolve_codesign_identity() {
+    load_local_codesign_config
+    if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+        printf '%s' "$CODESIGN_IDENTITY"
+        return 0
+    fi
+    local identities
+    identities=$(security find-identity -v -p codesigning 2>/dev/null || true)
+    local pattern hash
+    for pattern in '"Developer ID Application:' '"Apple Development:' '"'; do
+        hash=$(printf '%s\n' "$identities" | awk -v pat="$pattern" '
+            /^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-Fa-f]{40}[[:space:]]+"/ && index($0, pat) {
+                print $2
+                exit
+            }
+        ')
+        if [[ -n "$hash" ]]; then
+            printf '%s' "$hash"
+            return 0
+        fi
+    done
+    return 1
+}
+
 version=$(plutil -extract version raw mygo.json)
 arch=$(go env GOHOSTARCH)
-if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
-    go tool mygo build -sign "$CODESIGN_IDENTITY"
+
+sign_identity=""
+if [[ "${ALLOW_ADHOC_SIGN:-0}" == "1" && ( -z "${CODESIGN_IDENTITY:-}" || "${CODESIGN_IDENTITY:-}" == "-" ) ]]; then
+    sign_identity="-"
 else
+    if ! sign_identity=$(resolve_codesign_identity); then
+        printf 'Error: no valid codesigning identity found in Keychain (ad-hoc signing is disabled because it resets macOS TCC permissions on every rebuild).\n' >&2
+        printf 'Set CODESIGN_IDENTITY, save it in ~/.config/mypeless/codesign.env (or gitignored .codesign.local), or install a local/Apple codesigning certificate (set ALLOW_ADHOC_SIGN=1 only for throwaway CI builds).\n' >&2
+        exit 1
+    fi
+    if [[ "$sign_identity" == "-" ]]; then
+        printf 'Error: ad-hoc signing ("-") is forbidden by default; set a real CODESIGN_IDENTITY or ALLOW_ADHOC_SIGN=1.\n' >&2
+        exit 1
+    fi
+fi
+
+if [[ "$sign_identity" == "-" ]]; then
     go tool mygo build
+else
+    printf 'Signing with identity: %s\n' "$sign_identity"
+    go tool mygo build -sign "$sign_identity"
 fi
 
 package_dir="build/darwin-${arch}"
@@ -19,6 +81,21 @@ plist="$app/Contents/Info.plist"
 executable="$app/Contents/MacOS/$(plutil -extract CFBundleExecutable raw "$plist")"
 
 codesign --verify --deep --strict --verbose=2 "$app"
+sign_info=$(codesign -dvvv "$app" 2>&1)
+if [[ "${ALLOW_ADHOC_SIGN:-0}" != "1" ]]; then
+    if printf '%s\n' "$sign_info" | grep -q "Signature=adhoc"; then
+        printf 'Error: %s ended up ad-hoc signed, which is forbidden.\n' "$app" >&2
+        exit 1
+    fi
+fi
+authority=$(printf '%s\n' "$sign_info" | awk -F= '/^Authority=/{print $2; exit}')
+if [[ -n "$authority" ]]; then
+    printf 'Authority = %s\n' "$authority"
+    if [[ "$authority" != "Developer ID Application:"* ]]; then
+        printf 'Note: signed with a local/development certificate; suitable for local installs, not notarized public distribution.\n'
+    fi
+fi
+codesign -dr - "$app" 2>&1
 if ! codesign -d --entitlements - --xml "$app" 2>/dev/null | grep -q "com.apple.security.device.audio-input"; then
     printf 'Missing com.apple.security.device.audio-input entitlement on %s\n' "$app" >&2
     exit 1

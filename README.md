@@ -59,19 +59,25 @@ Run from the repository root on macOS with Go 1.27.3.
 CGO_ENABLED=0 go test -count=1 ./...
 CGO_ENABLED=0 go vet ./...
 CGO_ENABLED=0 go build ./...
-CGO_ENABLED=0 go tool mygo build
+./scripts/package-macos.sh
 ```
 
-MyGo produces an ad-hoc-signed `Mypeless.app` and a disk image under
-`build/darwin-<arch>/`. Open the DMG and drag the app to Applications.
-For a local build that also verifies the signature, entitlements, disk image,
-bundle metadata, and binary linkage, run `./scripts/package-macos.sh`
-(optionally with `CODESIGN_IDENTITY="<your Apple Development identity>"`).
+`./scripts/package-macos.sh` builds and signs `Mypeless.app` and the disk image
+under `build/darwin-<arch>/` using a valid Keychain codesigning certificate
+(resolved in order: `CODESIGN_IDENTITY`, gitignored `.codesign.local`,
+`~/.config/mypeless/codesign.env`, then Keychain auto-detection preferring
+`Developer ID Application` → `Apple Development` → local codesigning certs),
+and verifies code signing, non-ad-hoc status, entitlements, DMG checksums,
+bundle metadata, and binary linkage. Ad-hoc signing is disabled by default so
+local upgrades preserve macOS TCC permissions (set `ALLOW_ADHOC_SIGN=1` only
+for throwaway CI builds).
 
-MyGo 将使用临时签名（ad-hoc signing）的 `Mypeless.app` 和磁盘映像写入
-`build/darwin-<arch>/`。打开 DMG 后可将应用拖入「应用程序」。
-执行 `./scripts/package-macos.sh` 可在本机打包后一起检查签名、权限声明、磁盘映像、
-应用元数据和二进制链接（也可通过 `CODESIGN_IDENTITY` 指定个人签名证书）。
+执行 `./scripts/package-macos.sh` 会自动读取本机签名配置（优先级：`CODESIGN_IDENTITY`
+环境变量 → 未入库的 `.codesign.local` → `~/.config/mypeless/codesign.env` → 钥匙串
+自动选证：`Developer ID Application` → `Apple Development` → 本地代码签名证书）
+打包 `Mypeless.app` 与 `.dmg` 到 `build/darwin-<arch>/`，并校验非 ad-hoc 签名
+（默认禁止 ad-hoc，避免本机升级后 macOS 权限重授）、权限声明、磁盘映像、应用元数据
+和二进制链接。打开 DMG 后可将应用拖入「应用程序」。
 
 See [AGENTS.md](AGENTS.md) for contributor guidance and
 [CHANGELOG.md](CHANGELOG.md) for release notes. Mypeless adapts English and

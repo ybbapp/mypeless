@@ -54,8 +54,7 @@ behavior, with explicit checks for any asynchronous state delivery.
 CGO_ENABLED=0 go test ./...
 CGO_ENABLED=0 go vet ./...
 CGO_ENABLED=0 go build ./...
-CGO_ENABLED=0 go tool mygo build
+./scripts/package-macos.sh
 ```
 
-MyGo reads `mygo.json` directly. The packaging command creates local macOS
-artifacts under `build/` and uses MyGo's default ad-hoc signing.
+MyGo reads `mygo.json` directly. **Never use ad-hoc signing (bare `go tool mygo build` or `-sign -`) for local macOS packaging or `/Applications/Mypeless.app` installs**—ad-hoc signatures bind macOS TCC permissions and Keychain access to `cdhash` and force re-authorization on every rebuild. Always package with `./scripts/package-macos.sh`, which resolves a valid Keychain codesigning identity from `CODESIGN_IDENTITY`, gitignored `.codesign.local`, `~/.config/mypeless/codesign.env`, or Keychain auto-detection, and refuses ad-hoc builds by default. Never commit personal signing identities to git.
