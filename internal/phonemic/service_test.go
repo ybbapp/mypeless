@@ -276,7 +276,7 @@ func (l *loopback) negotiateAs(t *testing.T, phone *sender, identity signalMessa
 			}
 		}
 		// Trickle before the offer to cover buffering.
-		l.send(t, signalMessage{Type: "candidate", Candidate: &candidate})
+		l.send(t, signalMessage{ClientID: identity.ClientID, Type: "candidate", Candidate: &candidate})
 	}
 	identity.Type, identity.SDP = "offer", offer.SDP
 	l.send(t, identity)
@@ -285,6 +285,9 @@ func (l *loopback) negotiateAs(t *testing.T, phone *sender, identity signalMessa
 		var msg signalMessage
 		if err := wsjson.Read(l.ctx, l.ws, &msg); err != nil {
 			t.Fatal(err)
+		}
+		if msg.ClientID != identity.ClientID {
+			continue
 		}
 		if msg.Type == "answer" {
 			answered = true
@@ -368,7 +371,7 @@ func TestPhoneMicPairingPCMAndControl(t *testing.T) {
 		t.Fatalf("connected host info: %q %v", state.HostName, state.LocalIPs)
 	}
 	l.svc.mu.Lock()
-	current := l.svc.room.peer
+	current := l.svc.room.controller
 	l.svc.mu.Unlock()
 	localIP, _ := selectedIPs(current.pc)
 	if info := receive(t, l.ctx, hostMessages); info.HostName != state.HostName || !slices.Equal(info.LocalIPs, state.LocalIPs) || info.ConnectedIP != localIP || localIP == "" {

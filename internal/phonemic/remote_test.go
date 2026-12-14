@@ -109,7 +109,7 @@ func TestRemoteLoopback(t *testing.T) {
 		}
 		phone.control.OnMessage(func(data webrtc.DataChannelMessage) {
 			var msg packet
-			if json.Unmarshal(data.Data, &msg) == nil && msg.Type != "host-info" {
+			if json.Unmarshal(data.Data, &msg) == nil && msg.Type != "host-info" && msg.Type != "control-state" {
 				packets <- msg
 			}
 		})
@@ -167,7 +167,7 @@ func TestRemoteLoopback(t *testing.T) {
 	}
 	service.mu.Lock()
 	room := service.room
-	sender := room.peer
+	sender := room.controller
 	hostControl := sender.control
 	sender.controlRate = inputLimit{start: time.Now(), count: 59}
 	service.mu.Unlock()

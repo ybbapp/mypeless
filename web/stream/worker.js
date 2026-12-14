@@ -229,15 +229,19 @@ export class Room {
     this.ctx = ctx;
   }
 
-  active(role) {
-    return this.ctx.getWebSockets(role).find(socket => socket.readyState === 1 && socket.deserializeAttachment()?.active);
+  sockets(role) {
+    return this.ctx.getWebSockets(role).filter(socket => socket.readyState === 1 && socket.deserializeAttachment()?.active);
+  }
+
+  active(role, clientId) {
+    return this.sockets(role).find(socket => clientId === undefined || socket.deserializeAttachment().clientId === clientId);
   }
 
   fetch(request) {
     const url = new URL(request.url);
     const role = url.pathname.slice(1);
-    const previous = this.active(role);
-    if (role === 'sender' && previous && !previous.deserializeAttachment().released) {
+    const previous = role === 'receiver' && this.active(role);
+    if (role === 'sender' && this.sockets(role).length >= 8) {
       return response('Room busy', 409);
     }
     if (previous) {
@@ -247,14 +251,17 @@ export class Room {
     const pair = new WebSocketPair();
     const server = pair[1];
     this.ctx.acceptWebSocket(server, [role]);
-    const peer = this.active(other(role));
-    const resume = url.searchParams.get('resume') === '1';
-    server.serializeAttachment({ role, active: true, waiting: !peer && !resume });
-    if (peer && (!resume || peer.deserializeAttachment()?.waiting)) {
-      peer.serializeAttachment({ ...peer.deserializeAttachment(), waiting: false });
-      const ready = JSON.stringify({ type: 'ready' });
-      peer.send(ready);
-      server.send(ready);
+    const peers = this.sockets(other(role));
+    const resume = role === 'receiver' && url.searchParams.get('resume') === '1';
+    const clientId = role === 'sender' ? crypto.randomUUID() : undefined;
+    server.serializeAttachment({ role, clientId, active: true, waiting: !peers.length });
+    for (const peer of peers) {
+      if (resume && !peer.deserializeAttachment().waiting) continue;
+      const [sender, receiver] = role === 'sender' ? [server, peer] : [peer, server];
+      const info = sender.deserializeAttachment();
+      sender.serializeAttachment({ ...info, waiting: false });
+      receiver.send(JSON.stringify({ type: 'ready', clientId: info.clientId }));
+      sender.send('{"type":"ready"}');
     }
     return new Response(null, { status: 101, webSocket: pair[0], headers: { 'Sec-WebSocket-Protocol': signalProtocol } });
   }
@@ -272,8 +279,9 @@ export class Room {
       return;
     }
     let outgoing;
+    if (role === 'receiver' && 'clientId' in msg && (typeof msg.clientId !== 'string' || msg.clientId.length > 128)) return;
     if (role === 'receiver' && type === 'access' && ['pending', 'denied', 'kicked', 'busy'].includes(msg.action)) {
-      const sender = this.active('sender');
+      const sender = this.active('sender', msg.clientId);
       if (sender) {
         sender.serializeAttachment({ role: 'sender', active: false });
         sender.send(JSON.stringify({ type, action: msg.action }));
@@ -289,7 +297,6 @@ export class Room {
           if (typeof msg[field] !== 'string' || !msg[field] || msg[field].length > 256) return;
           outgoing[field] = msg[field];
         }
-        if (attachment.released) socket.serializeAttachment({ ...attachment, released: false });
       }
     } else if (role === 'sender' && type === 'hello') {
       outgoing = { type };
@@ -308,10 +315,18 @@ export class Room {
           (usernameFragment != null && typeof usernameFragment !== 'string')) return;
       outgoing = { type, candidate: { candidate: candidate.candidate, sdpMid, sdpMLineIndex, usernameFragment } };
     } else if (type === 'control' && ['reset'].includes(msg.action)) {
-      if (role === 'sender') socket.serializeAttachment({ ...attachment, released: true });
       outgoing = { type, action: msg.action };
+    } else if (type === 'left') {
+      outgoing = { type };
     }
-    if (outgoing) this.active(other(role))?.send(JSON.stringify(outgoing));
+    if (!outgoing) return;
+    if (role === 'sender') {
+      this.active('receiver')?.send(JSON.stringify({ ...outgoing, clientId: attachment.clientId }));
+    } else if (msg.clientId === undefined && (type === 'control' || type === 'left')) {
+      for (const peer of this.sockets('sender')) peer.send(JSON.stringify(outgoing));
+    } else {
+      this.active('sender', msg.clientId)?.send(JSON.stringify(outgoing));
+    }
   }
 
   webSocketClose(socket) {
@@ -320,7 +335,9 @@ export class Room {
     const attachment = socket.deserializeAttachment();
     if (!attachment?.active) return;
     socket.serializeAttachment({ ...attachment, active: false });
-    this.active(other(attachment.role))?.send(JSON.stringify({ type: 'left' }));
+    for (const peer of this.sockets(other(attachment.role))) {
+      peer.send(JSON.stringify({ type: 'left', clientId: attachment.clientId }));
+    }
   }
 
   webSocketError(socket) {

@@ -217,7 +217,7 @@ func pruneDropDir(dir string, now time.Time) {
 
 func (s *Service) remoteFileDesktop(room *pairing, p *peer, dc *webrtc.DataChannel) (domain.RemoteDesktop, string) {
 	s.mu.Lock()
-	active := s.room == room && room.peer == p && p.file == dc && p.ctx.Err() == nil
+	active := s.room == room && room.controller == p && p.file == dc && p.ctx.Err() == nil
 	s.mu.Unlock()
 	if !active {
 		return nil, "disconnected"
@@ -235,7 +235,10 @@ func (s *Service) remoteFileDesktop(room *pairing, p *peer, dc *webrtc.DataChann
 }
 
 func (s *Service) receiveFileMessage(room *pairing, p *peer, dc *webrtc.DataChannel, msg webrtc.DataChannelMessage) {
-	if p == nil || p.fileRx == nil {
+	s.mu.Lock()
+	allowed := s.room == room && room.controller == p && p != nil && p.file == dc
+	s.mu.Unlock()
+	if !allowed || p.fileRx == nil {
 		return
 	}
 	if !msg.IsString {
@@ -308,6 +311,13 @@ func (s *Service) handleFileStart(room *pairing, p *peer, dc *webrtc.DataChannel
 	}
 
 	rx := p.fileRx
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.room != room || room.controller != p || p.file != dc {
+		_ = f.Close()
+		_ = os.Remove(stagedPath)
+		return
+	}
 	rx.mu.Lock()
 	rx.abortLocked()
 	rx.current = &activeFileTransfer{

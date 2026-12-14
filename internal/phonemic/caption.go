@@ -2,6 +2,8 @@ package phonemic
 
 import (
 	"encoding/json"
+	"errors"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/pion/webrtc/v4"
@@ -29,38 +31,41 @@ func (s *Service) SendCaption(update CaptionUpdate) error {
 	s.captionMu.Lock()
 	defer s.captionMu.Unlock()
 	s.caption = update
-	if dc := s.openCaptionChannel(); dc != nil {
-		return sendCaption(dc, update)
-	}
-	return nil
+	return s.broadcast(update)
 }
 
 func (s *Service) replayCaption(dc *webrtc.DataChannel) {
 	s.captionMu.Lock()
 	defer s.captionMu.Unlock()
-	if s.caption.Phase != "" && s.caption.Phase != "idle" && s.openCaptionChannel() == dc {
-		_ = sendCaption(dc, s.caption)
+	if s.caption.Phase != "" && s.caption.Phase != "idle" && slices.Contains(s.openChannels(), dc) {
+		data, _ := json.Marshal(s.caption)
+		_ = dc.SendText(string(data))
 	}
 }
 
-func (s *Service) openCaptionChannel() *webrtc.DataChannel {
+func (s *Service) openChannels() []*webrtc.DataChannel {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.room != nil && s.room.peer != nil {
-		dc := s.room.peer.control
-		if dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen {
-			return dc
+	var channels []*webrtc.DataChannel
+	if s.room != nil {
+		for _, current := range s.room.peers {
+			if channelOpen(current.control) {
+				channels = append(channels, current.control)
+			}
 		}
 	}
-	return nil
+	return channels
 }
 
-func sendCaption(dc *webrtc.DataChannel, update CaptionUpdate) error {
+func (s *Service) broadcast(update any) error {
 	data, err := json.Marshal(update)
 	if err != nil {
 		return err
 	}
-	return dc.SendText(string(data))
+	for _, channel := range s.openChannels() {
+		err = errors.Join(err, channel.SendText(string(data)))
+	}
+	return err
 }
 
 func captionTail(text string) string {

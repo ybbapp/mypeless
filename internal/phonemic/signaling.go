@@ -17,6 +17,7 @@ import (
 )
 
 type signalMessage struct {
+	ClientID   string                   `json:"clientId,omitempty"`
 	Type       string                   `json:"type"`
 	SDP        string                   `json:"sdp,omitempty"`
 	Candidate  *webrtc.ICECandidateInit `json:"candidate,omitempty"`
@@ -30,27 +31,32 @@ type signalMessage struct {
 }
 
 type peer struct {
-	deviceID    string
-	connectedIP string
-	hostSent    bool
-	lastHostIP  string
-	hostMu      sync.Mutex
-	video       screenTrack
-	pc          *webrtc.PeerConnection
-	pending     []webrtc.ICECandidateInit // signaling loop only
-	pcm         *webrtc.DataChannel       // remaining fields guarded by Service.mu
-	control     *webrtc.DataChannel
-	input       *webrtc.DataChannel
-	file        *webrtc.DataChannel
-	fileRx      *fileReceiver
-	limit       inputLimit
-	controlRate inputLimit
-	pcmOpen     bool
-	ctx         context.Context
-	cancel      context.CancelFunc
-	resolveOnce sync.Once
-	resolver    *mdns.Conn
-	resolving   chan struct{}
+	clientID         string
+	deviceName       string
+	connected, muted bool
+	controlOpen      bool
+	peerIP           string
+	deviceID         string
+	connectedIP      string
+	hostSent         bool
+	lastHostIP       string
+	hostMu           sync.Mutex
+	video            screenTrack
+	pc               *webrtc.PeerConnection
+	pending          []webrtc.ICECandidateInit // signaling loop only
+	pcm              *webrtc.DataChannel       // remaining fields guarded by Service.mu
+	control          *webrtc.DataChannel
+	input            *webrtc.DataChannel
+	file             *webrtc.DataChannel
+	fileRx           *fileReceiver
+	limit            inputLimit
+	controlRate      inputLimit
+	pcmOpen          bool
+	ctx              context.Context
+	cancel           context.CancelFunc
+	resolveOnce      sync.Once
+	resolver         *mdns.Conn
+	resolving        chan struct{}
 }
 
 type localCandidate struct {
@@ -110,18 +116,30 @@ func (s *Service) run(room *pairing, endpoint, id string) {
 	defer func() {
 		room.cancel()
 		<-mediaDone
-		s.resetPeer(room, false)
+		s.mu.Lock()
+		peers := room.peers
+		room.peers = nil
+		room.cancelRequest()
+		if s.room == room {
+			s.reconcileLocked(room)
+			s.state.Waiting = false
+		}
+		s.mu.Unlock()
+		for _, current := range peers {
+			s.closePeer(current)
+		}
 		if replaced {
 			s.signalingError(room)
 		}
 	}()
 
 	candidates := make(chan localCandidate, 256)
-	var current *peer
 	delay := time.Second
 	for room.ctx.Err() == nil {
 		target := endpoint
-		resuming := s.healthyPeer(room, current)
+		s.mu.Lock()
+		resuming := s.healthyPeerLocked(room, room.controller)
+		s.mu.Unlock()
 		if resuming {
 			target += "&resume=1"
 		}
@@ -136,7 +154,7 @@ func (s *Service) run(room *pairing, endpoint, id string) {
 			log.Printf("phonemic: signaling connected (resume=%t)", resuming)
 			s.signalConnected(room)
 			opened := time.Now()
-			current, err = s.serveSignals(room, ws, current, candidates)
+			err = s.serveSignals(room, ws, candidates)
 			if time.Since(opened) >= s.keepaliveInterval {
 				delay = time.Second
 			}
@@ -173,19 +191,19 @@ func (s *Service) signalConnected(room *pairing) {
 }
 
 func (s *Service) healthyPeerLocked(room *pairing, p *peer) bool {
-	return s.room == room && p != nil && room.peer == p && s.state.Connected &&
+	return s.room == room && p != nil && room.peers[p.clientID] == p && p.connected &&
 		p.pc != nil && p.pc.ConnectionState() == webrtc.PeerConnectionStateConnected &&
-		p.pcm != nil && p.pcm.ReadyState() == webrtc.DataChannelStateOpen
+		channelOpen(p.pcm) && (p.control == nil || p.control.ReadyState() <= webrtc.DataChannelStateOpen)
 }
 
-func (s *Service) healthyPeer(room *pairing, p *peer) bool {
+func (s *Service) lookupPeer(room *pairing, clientID string) (*peer, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.healthyPeerLocked(room, p)
+	current := room.peers[clientID]
+	return current, s.healthyPeerLocked(room, current)
 }
 
-func (s *Service) serveSignals(room *pairing, ws *websocket.Conn, initial *peer, candidates chan localCandidate) (current *peer, err error) {
-	current = initial
+func (s *Service) serveSignals(room *pairing, ws *websocket.Conn, candidates chan localCandidate) (err error) {
 	ws.SetReadLimit(64 << 10)
 	// Keep the read side alive long enough to send an explicit reset on shutdown.
 	readCtx, cancelRead := context.WithCancel(context.Background())
@@ -216,50 +234,56 @@ func (s *Service) serveSignals(room *pairing, ws *websocket.Conn, initial *peer,
 	idleLimit := max(3*s.keepaliveInterval, 5*time.Second)
 	idle := time.NewTimer(idleLimit)
 	defer idle.Stop()
-	challenge := ""
-	reject := func(reason string) error {
-		return writeSignal(room.ctx, ws, signalMessage{Type: "access", Action: reason})
-	}
+	challenges := make(map[string]string)
 	for {
 		select {
 		case kicked := <-room.kicks:
-			if kicked == current {
-				current = nil
-				if err := reject("kicked"); err != nil {
-					return nil, err
+			if current, _ := s.lookupPeer(room, kicked.clientID); current == nil {
+				delete(challenges, kicked.clientID)
+				if err := writeSignal(room.ctx, ws, signalMessage{ClientID: kicked.clientID, Type: "access", Action: "kicked"}); err != nil {
+					return err
 				}
 			}
 		case <-room.ctx.Done():
-			return current, room.ctx.Err()
+			return room.ctx.Err()
 		case <-readDone:
-			return current, readErr
+			return readErr
 		case <-idle.C:
-			return current, context.DeadlineExceeded
+			return context.DeadlineExceeded
 		case msg := <-incoming:
 			idle.Reset(idleLimit)
-			p := current
+			id := msg.ClientID
+			p, healthy := s.lookupPeer(room, id)
+			reject := func(reason string) error {
+				if !healthy {
+					s.resetPeer(room, p)
+				}
+				return writeSignal(room.ctx, ws, signalMessage{ClientID: id, Type: "access", Action: reason})
+			}
 			switch {
 			case msg.Type == "ready":
-				challenge = ""
-				if !s.healthyPeer(room, p) {
-					current = s.replacePeer(room, candidates)
+				delete(challenges, id)
+				if !healthy {
+					s.replacePeer(room, id, p, candidates)
 				}
 			case msg.Type == "hello":
-				challenge = rand.Text()
-				reply := signalMessage{Type: "challenge", Challenge: challenge}
+				challenges[id] = rand.Text()
+				reply := signalMessage{ClientID: id, Type: "challenge", Challenge: challenges[id]}
 				if msg.Seq > 0 {
 					reply.Seq = msg.Seq
 				}
 				if err := writeSignal(room.ctx, ws, reply); err != nil {
-					return current, err
+					return err
 				}
-			case (msg.Type == "left" && !s.healthyPeer(room, p)) ||
+			case msg.Type == "left" ||
 				(msg.Type == "control" && msg.Action == "reset"):
-				s.resetPeer(room, true)
-				current = nil
+				delete(challenges, id)
+				if !healthy || msg.Type == "control" {
+					s.resetPeer(room, p)
+				}
 			case msg.Type == "offer":
-				device, invalidReason := msg.verifyIdentity(challenge)
-				challenge = ""
+				device, invalidReason := msg.verifyIdentity(challenges[id])
+				delete(challenges, id)
 				sdp, embedded, err := filterOffer(msg.SDP)
 				if invalidReason != "" {
 					logDevice := "<invalid>"
@@ -268,7 +292,7 @@ func (s *Service) serveSignals(room *pairing, ws *websocket.Conn, initial *peer,
 					}
 					log.Printf("phonemic: offer rejected (action=denied, device=%s, reason=%s)", logDevice, invalidReason)
 					if err := reject("denied"); err != nil {
-						return current, err
+						return err
 					}
 					continue
 				}
@@ -278,20 +302,19 @@ func (s *Service) serveSignals(room *pairing, ws *websocket.Conn, initial *peer,
 					continue
 				}
 				needsReplace := p == nil || p.needsReplacement(sdp)
-				if status, reason := s.checkDeviceAccess(room, p, device, needsReplace); status != Approved {
+				if status, reason := s.checkDeviceAccess(room, p, device); status != Approved {
 					log.Printf("phonemic: offer rejected (action=%s, device=%s, reason=%s)", status, device.DeviceID, reason)
 					if err := reject(status); err != nil {
-						return current, err
+						return err
 					}
 					continue
 				}
 				if needsReplace {
-					next := s.replacePeer(room, candidates)
+					next := s.replacePeer(room, id, p, candidates)
 					if p != nil && next != nil {
 						next.pending = p.pending
 					}
 					p = next
-					current = p
 				}
 				if p == nil {
 					continue
@@ -299,7 +322,7 @@ func (s *Service) serveSignals(room *pairing, ws *websocket.Conn, initial *peer,
 				if !s.bindPeerDevice(room, p, device.DeviceID) {
 					log.Printf("phonemic: offer rejected (action=denied, device=%s, reason=bind peer device failed)", device.DeviceID)
 					if err := reject("denied"); err != nil {
-						return current, err
+						return err
 					}
 					continue
 				}
@@ -311,21 +334,22 @@ func (s *Service) serveSignals(room *pairing, ws *websocket.Conn, initial *peer,
 				for _, candidate := range embedded {
 					p.addCandidate(candidate)
 				}
-				if err := writeSignal(room.ctx, ws, signalMessage{Type: "answer", SDP: answer}); err != nil {
-					return current, err
+				if err := writeSignal(room.ctx, ws, signalMessage{ClientID: id, Type: "answer", SDP: answer}); err != nil {
+					return err
 				}
 			case p != nil && msg.Type == "candidate" && msg.Candidate != nil:
 				p.addCandidate(*msg.Candidate)
 			}
 		case candidate := <-candidates:
-			if candidate.peer == current {
-				if err := writeSignal(room.ctx, ws, signalMessage{Type: "candidate", Candidate: &candidate.init}); err != nil {
-					return current, err
+			id := candidate.peer.clientID
+			if current, _ := s.lookupPeer(room, id); candidate.peer == current {
+				if err := writeSignal(room.ctx, ws, signalMessage{ClientID: id, Type: "candidate", Candidate: &candidate.init}); err != nil {
+					return err
 				}
 			}
 		case <-keepalive.C:
 			if err := writeSignal(room.ctx, ws, signalMessage{Type: "keepalive"}); err != nil {
-				return current, err
+				return err
 			}
 		}
 	}
@@ -349,9 +373,9 @@ func readSignals(ctx context.Context, ws *websocket.Conn, incoming chan<- signal
 	}
 }
 
-func (s *Service) replacePeer(room *pairing, candidates chan<- localCandidate) *peer {
-	s.resetPeer(room, true)
-	p, err := s.newPeer(room, candidates)
+func (s *Service) replacePeer(room *pairing, id string, old *peer, candidates chan<- localCandidate) *peer {
+	s.resetPeer(room, old)
+	p, err := s.newPeer(room, id, candidates)
 	if err != nil {
 		s.peerError(room)
 	}
@@ -384,33 +408,23 @@ func (s *Service) peerError(room *pairing) {
 	}
 }
 
-func (s *Service) resetPeer(room *pairing, waiting bool) {
+func (s *Service) resetPeer(room *pairing, old *peer) {
 	s.mu.Lock()
-	old := s.detachPeerLocked(room, waiting)
+	if old == nil || room.peers[old.clientID] != old {
+		s.mu.Unlock()
+		return
+	}
+	s.detachPeerLocked(room, old)
 	s.mu.Unlock()
 	s.closePeer(old)
 }
 
-func (s *Service) detachPeerLocked(room *pairing, waiting bool) *peer {
-	old := room.peer
-	room.peer = nil
+func (s *Service) detachPeerLocked(room *pairing, old *peer) {
+	delete(room.peers, old.clientID)
 	if s.room == room {
-		s.setConnectedLocked(false)
-		s.state.Waiting = waiting
-		s.state.Control = false
-		s.state.InputChannel = false
-		s.state.Route = ""
-		s.state.PeerIP = ""
-		s.state.Packets = 0
-		s.state.Muted = false
-		s.lastPCM = time.Time{}
-		s.publishedPackets = 0
-		if waiting {
-			s.state.ErrorKey = ""
-		}
-		s.notifyLocked()
+		room.controlDirty = true
+		s.reconcileLocked(room)
 	}
-	return old
 }
 
 func (s *Service) closePeer(old *peer) {
@@ -426,13 +440,13 @@ func (s *Service) closePeer(old *peer) {
 	}
 }
 
-func (s *Service) newPeer(room *pairing, candidates chan<- localCandidate) (*peer, error) {
+func (s *Service) newPeer(room *pairing, id string, candidates chan<- localCandidate) (*peer, error) {
 	pc, err := lanPeerConnection()
 	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(room.ctx)
-	p := &peer{pc: pc, ctx: ctx, cancel: cancel, fileRx: &fileReceiver{}, resolving: make(chan struct{}, 16)}
+	p := &peer{clientID: id, pc: pc, ctx: ctx, cancel: cancel, fileRx: &fileReceiver{}, resolving: make(chan struct{}, 16)}
 	pc.OnICECandidate(func(candidate *webrtc.ICECandidate) {
 		if candidate == nil || !selectedLAN(candidate) {
 			return
@@ -446,11 +460,9 @@ func (s *Service) newPeer(room *pairing, candidates chan<- localCandidate) (*pee
 		defer s.syncRemote()
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if s.room == room && room.peer == p {
+		if s.room == room && room.peers[id] == p {
 			log.Printf("phonemic: peer %s", state)
-			if s.updateMediaStateLocked(p) {
-				s.notifyLocked()
-			}
+			s.updateMediaStateLocked(room, p)
 		}
 	})
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) { s.attachChannel(room, p, dc) })
@@ -461,7 +473,7 @@ func (s *Service) newPeer(room *pairing, candidates chan<- localCandidate) (*pee
 		_ = pc.Close()
 		return nil, context.Canceled
 	}
-	room.peer = p
+	room.peers[id] = p
 	s.mu.Unlock()
 	return p, nil
 }
@@ -537,12 +549,23 @@ func (p *peer) addCandidate(candidate webrtc.ICECandidateInit) {
 func (s *Service) refreshMedia(room *pairing, now time.Time) {
 	defer s.syncRemote()
 	s.mu.Lock()
-	p := room.peer
-	if s.room != room || p == nil {
+	if s.room != room || len(room.peers) == 0 {
 		s.mu.Unlock()
 		return
 	}
-	changed := s.updateMediaStateLocked(p) || s.state.Packets != s.publishedPackets
+	var peers []*peer
+	for _, current := range room.peers {
+		state := current.pc.ConnectionState()
+		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed ||
+			current.pcm != nil && current.pcm.ReadyState() == webrtc.DataChannelStateClosed {
+			s.detachPeerLocked(room, current)
+			go s.closePeer(current)
+			continue
+		}
+		s.updateMediaStateLocked(room, current)
+		peers = append(peers, current)
+	}
+	changed := s.state.Packets != s.publishedPackets
 	s.publishedPackets = s.state.Packets
 	if s.state.Level != 0 && now.Sub(s.lastPCM) >= 200*time.Millisecond {
 		s.silenceLocked()
@@ -552,7 +575,9 @@ func (s *Service) refreshMedia(room *pairing, now time.Time) {
 		s.notifyLocked()
 	}
 	s.mu.Unlock()
-	s.sendHostInfo(room, p)
+	for _, current := range peers {
+		s.sendHostInfo(room, current)
+	}
 }
 
 type controlMessage struct {
@@ -586,17 +611,8 @@ func (s *Service) SetHostScreen(width, height int) {
 		return
 	}
 	s.screenWidth, s.screenHeight = width, height
-	room, current := s.room, (*peer)(nil)
-	if room != nil {
-		current = room.peer
-	}
 	s.mu.Unlock()
-	if room != nil && current != nil {
-		current.hostMu.Lock()
-		current.hostSent = false
-		current.hostMu.Unlock()
-		s.sendHostInfo(room, current)
-	}
+	s.refreshHostInfo()
 }
 
 func (s *Service) SetUpdateReadyVersion(version string) {
@@ -606,12 +622,21 @@ func (s *Service) SetUpdateReadyVersion(version string) {
 		return
 	}
 	s.updateReadyVersion = version
-	room, current := s.room, (*peer)(nil)
+	s.mu.Unlock()
+	s.refreshHostInfo()
+}
+
+func (s *Service) refreshHostInfo() {
+	s.mu.Lock()
+	room := s.room
+	var peers []*peer
 	if room != nil {
-		current = room.peer
+		for _, current := range room.peers {
+			peers = append(peers, current)
+		}
 	}
 	s.mu.Unlock()
-	if room != nil && current != nil {
+	for _, current := range peers {
 		current.hostMu.Lock()
 		current.hostSent = false
 		current.hostMu.Unlock()
@@ -624,7 +649,7 @@ func (s *Service) sendHostInfo(room *pairing, current *peer) {
 	defer current.hostMu.Unlock()
 	s.mu.Lock()
 	control := current.control
-	if s.room != room || room.peer != current || control == nil || control.ReadyState() != webrtc.DataChannelStateOpen ||
+	if s.room != room || room.peers[current.clientID] != current || control == nil || control.ReadyState() != webrtc.DataChannelStateOpen ||
 		current.hostSent && current.lastHostIP == current.connectedIP {
 		s.mu.Unlock()
 		return
@@ -652,11 +677,11 @@ func (s *Service) SetMuted(muted bool) error {
 
 func (s *Service) sendControl(msg controlMessage) error {
 	s.mu.Lock()
-	if !s.state.Control || s.room == nil || s.room.peer == nil {
+	if !s.state.Control || s.room == nil || s.room.controller == nil {
 		s.mu.Unlock()
 		return errControl
 	}
-	p := s.room.peer
+	p := s.room.controller
 	dc := p.control
 	s.mu.Unlock()
 	data, err := json.Marshal(msg)
@@ -694,7 +719,7 @@ func (s *Service) attachChannel(room *pairing, p *peer, dc *webrtc.DataChannel) 
 		return
 	}
 	s.mu.Lock()
-	if s.room != room || room.peer != p {
+	if s.room != room || room.peers[p.clientID] != p {
 		s.mu.Unlock()
 		return
 	}
@@ -721,12 +746,10 @@ func (s *Service) attachChannel(room *pairing, p *peer, dc *webrtc.DataChannel) 
 		defer s.syncRemote()
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if s.room != room || room.peer != p {
+		if s.room != room || room.peers[p.clientID] != p {
 			return false
 		}
-		if s.updateMediaStateLocked(p) {
-			s.notifyLocked()
-		}
+		s.updateMediaStateLocked(room, p)
 		return true
 	}
 	dc.OnClose(func() { update() })
@@ -734,16 +757,15 @@ func (s *Service) attachChannel(room *pairing, p *peer, dc *webrtc.DataChannel) 
 		if update() && dc.Label() == "control" {
 			s.sendHostInfo(room, p)
 			s.replayCaption(dc)
+			s.replayObserver(dc)
 		}
 	})
 	update()
 }
 
-func (s *Service) updateMediaStateLocked(p *peer) bool {
-	beforeInput := s.state.InputChannel
-	beforeConnected, beforeControl, beforeIP, beforeKey := s.state.Connected, s.state.Control, s.state.PeerIP, s.state.ErrorKey
+func (s *Service) updateMediaStateLocked(room *pairing, p *peer) {
 	state := p.pc.ConnectionState()
-	pcmOpen := p.pcm != nil && p.pcm.ReadyState() == webrtc.DataChannelStateOpen
+	pcmOpen := channelOpen(p.pcm)
 	if p.pcmOpen != pcmOpen {
 		if pcmOpen {
 			log.Printf("phonemic: pcm16 open")
@@ -756,31 +778,39 @@ func (s *Service) updateMediaStateLocked(p *peer) bool {
 	localIP, ip := selectedIPs(p.pc)
 	p.connectedIP = localIP
 	connected := ip != "" && pcmOpen && (state == webrtc.PeerConnectionStateConnected ||
-		(state == webrtc.PeerConnectionStateDisconnected && s.state.Connected))
-	s.setConnectedLocked(connected)
-	s.state.Waiting = !connected
-	s.state.Control = connected && p.control != nil && p.control.ReadyState() == webrtc.DataChannelStateOpen
-	s.state.InputChannel = connected && p.input != nil && p.input.ReadyState() == webrtc.DataChannelStateOpen
-	if connected {
-		s.state.Route, s.state.PeerIP = "lan", ip
-		if !beforeConnected || beforeIP != ip {
-			s.state.ErrorKey = ""
-			if device := s.access.find(p.deviceID); device != nil {
-				next := *device
-				next.IP, next.LastConnected = ip, time.Now().UTC()
-				if s.access.save(next) != nil {
-					s.state.ErrorKey = "phoneMic.deviceError"
+		(state == webrtc.PeerConnectionStateDisconnected && p.connected))
+	controlOpen := channelOpen(p.control)
+	if p.connected != connected || p.controlOpen != controlOpen {
+		room.controlDirty = true
+	}
+	p.controlOpen = controlOpen
+	if connected && (!p.connected || p.peerIP != ip) {
+		for id, old := range room.peers {
+			if old != p && old.connected && old.deviceID == p.deviceID {
+				delete(room.peers, id)
+				if room.controller == old {
+					s.setControllerLocked(room, p)
 				}
+				if room.pendingControl != nil && room.pendingControl.requester == old {
+					room.pendingControl.requester = p
+				}
+				go s.closePeer(old)
 			}
 		}
-	} else {
-		s.state.Route, s.state.PeerIP = "", ""
-		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed ||
-			(state == webrtc.PeerConnectionStateConnected && ip == "") {
-			s.state.ErrorKey = "phoneMic.peerError"
+		s.state.ErrorKey = ""
+		if device := s.access.find(p.deviceID); device != nil {
+			next := *device
+			next.IP, next.LastConnected = ip, time.Now().UTC()
+			if s.access.save(next) != nil {
+				s.state.ErrorKey = "phoneMic.deviceError"
+			}
 		}
 	}
-	return beforeInput != s.state.InputChannel || beforeConnected != s.state.Connected || beforeControl != s.state.Control || beforeIP != s.state.PeerIP || beforeKey != s.state.ErrorKey
+	p.connected, p.peerIP = connected, ip
+	if !connected && room.controller == p && (state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed || state == webrtc.PeerConnectionStateConnected && ip == "") {
+		s.state.ErrorKey = "phoneMic.peerError"
+	}
+	s.reconcileLocked(room)
 }
 
 func (s *Service) receiveControl(room *pairing, p *peer, dc *webrtc.DataChannel, data []byte) {
@@ -788,8 +818,29 @@ func (s *Service) receiveControl(room *pairing, p *peer, dc *webrtc.DataChannel,
 	if !ok {
 		return
 	}
-	if msg.Type != "mute-state" {
-		s.mu.Lock()
+	s.mu.Lock()
+	if s.room != room || room.peers[p.clientID] != p || p.control != dc {
+		s.mu.Unlock()
+		return
+	}
+	switch msg.Type {
+	case "request-control", "cancel-control-request", "yield-control":
+		s.negotiateControlLocked(room, p, msg.Type)
+		s.mu.Unlock()
+		s.syncRemote()
+		return
+	case "mute-state":
+		p.muted = msg.Muted
+		if room.controller != p {
+			s.mu.Unlock()
+			return
+		}
+	default:
+		if room.controller != p {
+			s.mu.Unlock()
+			_ = dc.SendText(`{"type":"remote-error","code":"not_controller"}`)
+			return
+		}
 		allowed := msg.Type == "mouse-up" || msg.Type == "screen" && msg.Action == "stop" || p.controlRate.allow(time.Now(), 60)
 		s.mu.Unlock()
 		if !allowed {
@@ -802,11 +853,7 @@ func (s *Service) receiveControl(room *pairing, p *peer, dc *webrtc.DataChannel,
 		s.dispatchRemote(room, p, dc, msg)
 		return
 	}
-	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.room != room || room.peer != p || p.control != dc {
-		return
-	}
 	s.state.Muted = msg.Muted
 	if s.state.Muted {
 		s.silenceLocked()

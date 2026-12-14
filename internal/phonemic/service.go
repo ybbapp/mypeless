@@ -43,26 +43,27 @@ func WithMachineID(fn func() (string, error)) Option {
 }
 
 type Service struct {
-	base              string
-	dropDir           string
-	machineID         func() (string, error)
-	secrets           domain.SecretStore
-	access            deviceStore
-	keepaliveInterval time.Duration
-	hostInfo          func() (string, []string)
+	base                 string
+	dropDir              string
+	machineID            func() (string, error)
+	secrets              domain.SecretStore
+	access               deviceStore
+	keepaliveInterval    time.Duration
+	controlHandoverDelay time.Duration
+	hostInfo             func() (string, []string)
 
-	lifecycle        sync.Mutex // serializes room replacement and shutdown
-	closed           bool
-	closing          chan struct{}
-	mu               sync.Mutex // protects the room, snapshot, subscribers and audio
-	room             *pairing
-	state            domain.PhoneMicState
-	changes          map[chan struct{}]struct{}
-	devices          map[chan struct{}]struct{}
-	monitors         map[chan float32]struct{}
-	recording        *recording
-	lastPCM          time.Time
-	publishedPackets uint64
+	lifecycle          sync.Mutex // serializes room replacement and shutdown
+	closed             bool
+	closing            chan struct{}
+	mu                 sync.Mutex // protects the room, snapshot, subscribers and audio
+	room               *pairing
+	state              domain.PhoneMicState
+	changes            map[chan struct{}]struct{}
+	devices            map[chan struct{}]struct{}
+	monitors           map[chan float32]struct{}
+	recording          *recording
+	lastPCM            time.Time
+	publishedPackets   uint64
 	captionMu          sync.Mutex
 	caption            CaptionUpdate
 	remote             remoteSession
@@ -76,11 +77,14 @@ type Service struct {
 }
 
 type pairing struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	done   chan struct{}
-	peer   *peer // guarded by Service.mu
-	kicks  chan *peer
+	ctx            context.Context
+	cancel         context.CancelFunc
+	done           chan struct{}
+	peers          map[string]*peer
+	controller     *peer
+	pendingControl *controlRequest
+	controlDirty   bool
+	kicks          chan *peer
 }
 
 // NewService creates an idle phone microphone receiver.
@@ -90,14 +94,15 @@ func NewService(opts ...Option) *Service {
 		base = defaultURL
 	}
 	s := &Service{
-		base:              base,
-		machineID:         readMachineID,
-		keepaliveInterval: 25 * time.Second,
-		hostInfo:          localHostInfo,
-		closing:           make(chan struct{}),
-		changes:           make(map[chan struct{}]struct{}),
-		devices:           make(map[chan struct{}]struct{}),
-		monitors:          make(map[chan float32]struct{}),
+		base:                 base,
+		machineID:            readMachineID,
+		keepaliveInterval:    25 * time.Second,
+		controlHandoverDelay: 3 * time.Second,
+		hostInfo:             localHostInfo,
+		closing:              make(chan struct{}),
+		changes:              make(map[chan struct{}]struct{}),
+		devices:              make(map[chan struct{}]struct{}),
+		monitors:             make(map[chan float32]struct{}),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -176,7 +181,7 @@ func (s *Service) connect(deviceID string) error {
 	}
 	s.disconnect()
 	ctx, cancel := context.WithCancel(context.Background())
-	room := &pairing{ctx: ctx, cancel: cancel, done: make(chan struct{}), kicks: make(chan *peer, 1)}
+	room := &pairing{ctx: ctx, cancel: cancel, done: make(chan struct{}), peers: make(map[string]*peer), kicks: make(chan *peer, 256)}
 	s.mu.Lock()
 	s.room = room
 	s.state.Opening = true

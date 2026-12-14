@@ -55,7 +55,7 @@ func (s *Service) receivePCM(room *pairing, p *peer, dc *webrtc.DataChannel, dat
 	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.room != room || room.peer != p || p.pcm != dc || !s.state.Connected || s.state.Muted {
+	if s.room != room || room.controller != p || p.pcm != dc || !s.state.Connected || s.state.Muted {
 		return
 	}
 	s.lastPCM = now

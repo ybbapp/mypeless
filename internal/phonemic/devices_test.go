@@ -91,19 +91,8 @@ func TestDeviceAccess(t *testing.T) {
 	if !service.Snapshot().Connected {
 		t.Fatal("pending rejoin request tore down active peer")
 	}
-	// Another brand new device attempting to connect while a healthy peer is active receives busy (not denied).
-	third := signalMessage{DeviceID: "phone-3", DeviceName: "Guest"}
-	rejected(third, Busy)
-	if !service.Snapshot().Connected {
-		t.Fatal("busy rejection tore down active peer")
-	}
-	// Approving identity while other is connected still returns busy rather than denied when identity tries to preempt.
 	if err := service.ApproveDevice(identity.DeviceID); err != nil {
 		t.Fatal(err)
-	}
-	rejected(identity, Busy)
-	if !service.Snapshot().Connected {
-		t.Fatal("approved device busy rejection tore down active peer")
 	}
 	// Kicking an active device also puts it into the hidden blacklist so it must apply to rejoin.
 	if err := service.KickDevice(other.DeviceID); err != nil {

@@ -25,4 +25,8 @@ type PhoneMicState struct {
 	Muted         bool
 	Control       bool
 	ErrorKey      string
+
+	ConnectedCount     int
+	ControllerDeviceID string
+	ControllerName     string
 }

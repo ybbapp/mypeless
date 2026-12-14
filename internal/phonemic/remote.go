@@ -73,13 +73,14 @@ func (s *Service) syncRemote() {
 	s.remote.mu.Lock()
 	defer s.remote.mu.Unlock()
 	s.syncRemoteLocked(false)
+	s.broadcastControlState()
 }
 
 func (s *Service) remotePeerLocked() *peer {
-	if !s.state.Control || s.room == nil || s.room.peer == nil {
+	if !s.state.Control || s.room == nil || s.room.controller == nil {
 		return nil
 	}
-	current := s.room.peer
+	current := s.room.controller
 	if current.ctx.Err() != nil || current.pc.ConnectionState() != webrtc.PeerConnectionStateConnected || current.control.ReadyState() != webrtc.DataChannelStateOpen {
 		return nil
 	}
@@ -107,13 +108,13 @@ func (s *Service) syncRemoteLocked(changed bool) {
 	remote.input = input
 	if changed {
 		remote.send(map[string]any{"type": "remote-state", "enabled": remote.enabled, "accessibility": remote.accessibility})
-		remote.refreshApps(current.ctx)
+		s.refreshAppsLocked(current.ctx)
 		s.mu.Lock()
 		snapFn := s.clusterSnapshot
 		s.mu.Unlock()
 		if snapFn != nil {
 			if snap := snapFn(); snap != nil {
-				remote.send(snap)
+				_ = s.broadcast(snap)
 			}
 		}
 	}
@@ -133,21 +134,32 @@ func (s *Service) SetClusterHandlers(snapshot func() *domain.ClusterStateSnapsho
 	s.mu.Unlock()
 }
 
-// PublishClusterState broadcasts a cluster-state snapshot to the active phone client.
 func (s *Service) PublishClusterState(snap domain.ClusterStateSnapshot) {
-	s.remote.mu.Lock()
-	defer s.remote.mu.Unlock()
-	if s.remote.control != nil {
-		s.remote.send(snap)
-	}
+	_ = s.broadcast(snap)
 }
 
-// PublishClusterSwitch broadcasts a cluster-switch edge/manual/sensor event to the active phone client.
 func (s *Service) PublishClusterSwitch(ev domain.ClusterSwitchEvent) {
+	_ = s.broadcast(ev)
+}
+
+func (s *Service) replayObserver(channel *webrtc.DataChannel) {
 	s.remote.mu.Lock()
 	defer s.remote.mu.Unlock()
-	if s.remote.control != nil {
-		s.remote.send(ev)
+	if channel == s.remote.control {
+		return
+	}
+	if s.remote.apps != nil {
+		data, _ := json.Marshal(map[string]any{"type": "apps", "items": s.remote.apps})
+		_ = channel.SendText(string(data))
+	}
+	s.mu.Lock()
+	snapshot := s.clusterSnapshot
+	s.mu.Unlock()
+	if snapshot != nil {
+		if state := snapshot(); state != nil {
+			data, _ := json.Marshal(state)
+			_ = channel.SendText(string(data))
+		}
 	}
 }
 
@@ -158,11 +170,12 @@ func (s *Service) RefreshRemoteApps() {
 	current := s.remotePeerLocked()
 	s.mu.Unlock()
 	if current != nil && current.control == s.remote.control && s.remote.enabled {
-		s.remote.refreshApps(current.ctx)
+		s.refreshAppsLocked(current.ctx)
 	}
 }
 
-func (remote *remoteSession) refreshApps(ctx context.Context) {
+func (s *Service) refreshAppsLocked(ctx context.Context) {
+	remote := &s.remote
 	remote.appRevision++
 	items := []domain.RemoteAppInfo{}
 	if remote.enabled {
@@ -178,7 +191,7 @@ func (remote *remoteSession) refreshApps(ctx context.Context) {
 	if remote.apps != nil && slices.Equal(remote.apps, items) {
 		return
 	}
-	if remote.send(map[string]any{"type": "apps", "items": items}) {
+	if s.broadcast(map[string]any{"type": "apps", "items": items}) == nil {
 		remote.apps = append([]domain.RemoteAppInfo{}, items...)
 	}
 }
@@ -228,6 +241,8 @@ func parseControl(data []byte) (remoteCommand, bool) {
 	}
 	valid := false
 	switch msg.Type {
+	case "request-control", "cancel-control-request", "yield-control":
+		valid = true
 	case "screen":
 		valid = values.take("action", &msg.Action) && (msg.Action == "start" || msg.Action == "stop" || msg.Action == "keyframe")
 	case "screen-stats":
@@ -299,7 +314,7 @@ func validKey(key string) bool {
 
 func (s *Service) receiveInput(room *pairing, sender *peer, dc *webrtc.DataChannel, data []byte) {
 	s.mu.Lock()
-	allowed := s.room == room && room.peer == sender && sender.input == dc && sender.limit.allow(time.Now(), 150)
+	allowed := s.room == room && room.controller == sender && sender.input == dc && sender.limit.allow(time.Now(), 150)
 	s.mu.Unlock()
 	if !allowed {
 		return
@@ -341,7 +356,7 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 			err := handler(sender.ctx, msg.HostID, msg.Reason)
 			remote.mu.Lock()
 			if err == nil && remote.control == control && remote.enabled && sender.ctx.Err() == nil {
-				remote.refreshApps(sender.ctx)
+				s.refreshAppsLocked(sender.ctx)
 			}
 		}
 		return
@@ -363,7 +378,7 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 				}
 			})
 		}
-		remote.refreshApps(sender.ctx)
+		s.refreshAppsLocked(sender.ctx)
 	}
 }
 

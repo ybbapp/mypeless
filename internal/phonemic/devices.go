@@ -104,9 +104,17 @@ func (store *deviceStore) save(device Device) error {
 func (s *Service) PhoneDevices() []Device {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	connected := make(map[string]bool)
+	if s.room != nil {
+		for _, current := range s.room.peers {
+			if current.connected {
+				connected[current.deviceID] = true
+			}
+		}
+	}
 	list := slices.Clone(s.access.list)
 	for index := range list {
-		list[index].Connected = s.state.Connected && s.room != nil && s.room.peer != nil && s.room.peer.deviceID == list[index].DeviceID
+		list[index].Connected = connected[list[index].DeviceID]
 	}
 	return list
 }
@@ -118,8 +126,12 @@ func (s *Service) UnblockDevice(id string) error { return s.changeDevice(id, App
 func (s *Service) KickDevice(id string) error    { return s.changeDevice(id, Blocked, "", true) }
 
 func (s *Service) changeDevice(id, status, requiredFrom string, requireActive bool) error {
-	var detached *peer
-	defer func() { s.closePeer(detached) }()
+	var detached []*peer
+	defer func() {
+		for _, current := range detached {
+			s.closePeer(current)
+		}
+	}()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	device := s.access.find(id)
@@ -127,8 +139,15 @@ func (s *Service) changeDevice(id, status, requiredFrom string, requireActive bo
 		return errDevice
 	}
 	room := s.room
-	active := room != nil && room.peer != nil && room.peer.deviceID == id
-	if requireActive && !active {
+	var matches []*peer
+	if room != nil {
+		for _, current := range room.peers {
+			if current.deviceID == id {
+				matches = append(matches, current)
+			}
+		}
+	}
+	if requireActive && len(matches) == 0 {
 		return errDisconnected
 	}
 	if status != "" {
@@ -138,9 +157,12 @@ func (s *Service) changeDevice(id, status, requiredFrom string, requireActive bo
 			return err
 		}
 	}
-	if active && status == Blocked {
-		detached = s.detachPeerLocked(room, true)
-		sendLatest(room.kicks, detached)
+	if status == Blocked {
+		for _, current := range matches {
+			s.detachPeerLocked(room, current)
+			sendLatest(room.kicks, current)
+		}
+		detached = matches
 	}
 	s.notifyLocked()
 	return nil
@@ -178,10 +200,10 @@ func (msg signalMessage) verifyIdentity(challenge string) (Device, string) {
 	return Device{DeviceID: msg.DeviceID, DeviceName: strings.TrimSpace(msg.DeviceName), PublicKey: msg.PublicKey, Status: Approved}, ""
 }
 
-func (s *Service) checkDeviceAccess(room *pairing, current *peer, device Device, needsReplace bool) (string, string) {
+func (s *Service) checkDeviceAccess(room *pairing, current *peer, device Device) (string, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.room != room || room.peer != current {
+	if s.room != room || current != nil && room.peers[current.clientID] != current {
 		return "denied", "room or peer state changed"
 	}
 	if known := s.access.find(device.DeviceID); known != nil {
@@ -210,10 +232,6 @@ func (s *Service) checkDeviceAccess(room *pairing, current *peer, device Device,
 			}
 			return Pending, "device pending approval"
 		}
-		if current != nil && needsReplace && s.healthyPeerLocked(room, current) &&
-			current.deviceID != "" && current.deviceID != LegacyID && current.deviceID != device.DeviceID {
-			return Busy, "another healthy device is connected"
-		}
 		updated := *known
 		changed := false
 		if updated.PublicKey == "" && device.PublicKey != "" {
@@ -234,10 +252,6 @@ func (s *Service) checkDeviceAccess(room *pairing, current *peer, device Device,
 		}
 		return Approved, ""
 	}
-	if current != nil && needsReplace && s.healthyPeerLocked(room, current) &&
-		current.deviceID != "" && current.deviceID != LegacyID && current.deviceID != device.DeviceID {
-		return Busy, "another healthy device is connected"
-	}
 	device.Status = Approved
 	if len(s.access.list) >= 256 {
 		s.state.ErrorKey = "phoneMic.deviceError"
@@ -256,12 +270,17 @@ func (s *Service) checkDeviceAccess(room *pairing, current *peer, device Device,
 func (s *Service) bindPeerDevice(room *pairing, current *peer, deviceID string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.room != room || room.peer != current || current == nil {
+	if s.room != room || current == nil || room.peers[current.clientID] != current {
 		return false
 	}
-	if known := s.access.find(deviceID); known == nil || known.Status != Approved {
+	known := s.access.find(deviceID)
+	if known == nil || known.Status != Approved {
+		return false
+	}
+	if current.deviceID != "" && current.deviceID != deviceID {
 		return false
 	}
 	current.deviceID = deviceID
+	current.deviceName = known.DeviceName
 	return true
 }
