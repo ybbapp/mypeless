@@ -162,6 +162,7 @@ func (settings *Settings) UnmarshalJSON(data []byte) error {
 	type stored Settings
 	next := stored(*settings)
 	next.Sync.Enabled = true
+	next.ContextAdaptation = true
 	if err := json.Unmarshal(data, &next); err != nil {
 		return err
 	}
@@ -183,6 +184,7 @@ func DefaultSettings() Settings {
 		STT:                 STTConfig{Provider: STTAppleSpeech, RequireOnDevice: true},
 		PolishMinChars:      DefaultPolishMinChars,
 		AutoInject:          true,
+		ContextAdaptation:   true,
 		OutputMethod:        OutputAuto,
 		ProtectClipboard:    true,
 		HideCapsuleWhenIdle: true,

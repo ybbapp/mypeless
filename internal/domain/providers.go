@@ -63,11 +63,13 @@ type STTRegistry interface {
 }
 
 type PolishRequest struct {
-	Text         string
-	Language     string
-	Scene        Scene
-	App          ActiveAppContext
-	Instructions string
+	PersonalStyleExamples []string
+	RecentContext         string
+	Text                  string
+	Language              string
+	Scene                 Scene
+	App                   ActiveAppContext
+	Instructions          string
 }
 
 type TranslateRequest struct {

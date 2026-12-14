@@ -88,7 +88,34 @@ func (v *Vocabulary) Learn(raw, processed string) error {
 	for _, word := range candidates(raw) {
 		before[word] = true
 	}
-	pairs := extractCorrections(raw, processed)
+	return v.learn(candidates(processed), extractCorrections(raw, processed), before)
+}
+
+func (v *Vocabulary) LearnExtracted(terms []string, corrections map[string]string) error {
+	var accepted []string
+	seen := map[string]bool{}
+	for _, word := range terms {
+		if !validWord(word) || seen[strings.ToLower(word)] {
+			continue
+		}
+		if technical(word, true) || slices.Contains(candidates(word), word) || (namedEntity.MatchString(word) && !filler.MatchString(word)) {
+			accepted = append(accepted, word)
+			seen[strings.ToLower(word)] = true
+		}
+	}
+	pairs := make(map[string]string)
+	for from, to := range corrections {
+		if crediblePair(from, to) {
+			pairs[from] = to
+		}
+	}
+	return v.learn(accepted, pairs, nil)
+}
+
+func (v *Vocabulary) learn(words []string, pairs map[string]string, before map[string]bool) error {
+	if len(words)+len(pairs) == 0 {
+		return nil
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	next := v.state.clone()
@@ -101,7 +128,7 @@ func (v *Vocabulary) Learn(raw, processed string) error {
 			changed = true
 		}
 	}
-	for _, word := range candidates(processed) {
+	for _, word := range words {
 		key := strings.ToLower(word)
 		item := next.Terms[key]
 		if item.Pinned || item.Blocked || targets[key] {

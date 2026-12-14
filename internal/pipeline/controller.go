@@ -80,6 +80,7 @@ type Controller struct {
 	procGen            uint64
 	procCancel         context.CancelFunc
 	polish             *polishAttempt
+	lastDictation      recentDictation
 	resultActionActive bool
 
 	subMu     sync.Mutex
