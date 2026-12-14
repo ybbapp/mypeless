@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io/fs"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +16,11 @@ import (
 )
 
 type Engine struct {
+	cycleMu       sync.Mutex
+	cycle         context.Context
+	cancel        context.CancelFunc
+	generation    uint64
+	hotkeys       func(context.Context, domain.HotkeyConfig) error
 	store         *storage.SQLiteStore
 	transport     Transport
 	secrets       domain.SecretStore
@@ -29,7 +33,31 @@ type Engine struct {
 }
 
 func NewEngine(store *storage.SQLiteStore, transport Transport, secrets domain.SecretStore) *Engine {
-	return &Engine{store: store, transport: transport, secrets: secrets, wake: make(chan struct{}, 1)}
+	engine := &Engine{store: store, transport: transport, secrets: secrets, wake: make(chan struct{}, 1)}
+	engine.ResetCycle()
+	return engine
+}
+func (engine *Engine) SetHotkeyHandler(fn func(context.Context, domain.HotkeyConfig) error) {
+	engine.hotkeys = fn
+}
+func (engine *Engine) ResetCycle() {
+	engine.cycleMu.Lock()
+	defer engine.cycleMu.Unlock()
+	if engine.cancel != nil {
+		engine.cancel()
+	}
+	engine.generation++
+	engine.cycle, engine.cancel = context.WithCancel(context.Background())
+}
+func (engine *Engine) begin(parent context.Context) (context.Context, func(), uint64) {
+	engine.cycleMu.Lock()
+	defer engine.cycleMu.Unlock()
+	ctx, cancel := context.WithCancel(engine.cycle)
+	stop := context.AfterFunc(parent, cancel)
+	if parent.Err() != nil {
+		cancel()
+	}
+	return ctx, func() { stop(); cancel() }, engine.generation
 }
 func (engine *Engine) Observe(guard sync.Locker, fn func(domain.SyncSnapshot, bool)) {
 	engine.mu.Lock()
@@ -79,6 +107,8 @@ func (engine *Engine) UnlockSyncSecrets(ctx context.Context, pass string) error 
 	return engine.run(ctx, pass, false)
 }
 func (engine *Engine) LockSyncSecrets(ctx context.Context) error {
+	ctx, finish, generation := engine.begin(ctx)
+	defer finish()
 	engine.mu.Lock()
 	defer engine.mu.Unlock()
 	info, err := engine.store.SyncInfo(ctx)
@@ -88,28 +118,43 @@ func (engine *Engine) LockSyncSecrets(ctx context.Context) error {
 	if engine.secrets == nil {
 		return ErrUnavailable
 	}
-	if err = engine.secrets.Delete(ctx, "sync.vault_key."+info.Vault); err != nil {
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if err = engine.secrets.Delete(ctx, "sync.keyring."+info.Keyring); err != nil {
 		return err
 	}
 	engine.status.CredentialState = domain.CredentialSyncNeedsUnlock
-	engine.publish(false)
+	engine.publish(ctx, generation, false)
 	return nil
 }
 
 func (engine *Engine) ChangeCredential(ctx context.Context, key string, write func() error) error {
+	if !storage.CredentialName.MatchString(key) {
+		return write()
+	}
 	engine.secretMu.Lock()
 	defer engine.secretMu.Unlock()
+	previous, err := engine.credentialDigest(ctx, key)
+	if err != nil {
+		return err
+	}
+	if err = engine.store.BeginCredential(ctx, key, previous); err != nil {
+		return err
+	}
+	defer engine.Wake()
 	if err := write(); err != nil {
 		return err
 	}
-	if err := engine.store.MarkCredential(ctx, key); err != nil {
-		return err
-	}
-	engine.Wake()
-	return nil
+	return engine.store.CompleteIntent(ctx, key, true)
 }
 
-func (engine *Engine) publish(changed bool) {
+func (engine *Engine) publish(ctx context.Context, generation uint64, changed bool) {
+	engine.cycleMu.Lock()
+	defer engine.cycleMu.Unlock()
+	if generation != engine.generation || ctx.Err() != nil {
+		return
+	}
 	engine.latest.Store(engine.status)
 	if engine.notify != nil {
 		engine.notify(engine.status, changed)
@@ -117,6 +162,8 @@ func (engine *Engine) publish(changed bool) {
 }
 
 func (engine *Engine) run(ctx context.Context, pass string, create bool) (err error) {
+	ctx, finish, generation := engine.begin(ctx)
+	defer finish()
 	engine.mu.Lock()
 	defer engine.mu.Unlock()
 	settings, err := engine.store.LoadSettings(ctx)
@@ -124,12 +171,18 @@ func (engine *Engine) run(ctx context.Context, pass string, create bool) (err er
 		return err
 	}
 	status := &engine.status
+	initial, err := engine.store.SyncInfo(ctx)
+	if err != nil {
+		return err
+	}
+	status.Joined = initial.Vault != ""
+	status.EndpointPending = errors.Is(engine.store.CheckEndpoints(ctx, settings), domain.ErrEndpointApprovalRequired)
 	status.Enabled = settings.Sync.Enabled
 	status.LastErrorKey = ""
 	status.PendingDownloads = 0
 	if !settings.Sync.Enabled {
 		status.State = domain.SyncDisabled
-		engine.publish(false)
+		engine.publish(ctx, generation, false)
 		if pass != "" {
 			return ErrUnavailable
 		}
@@ -137,11 +190,21 @@ func (engine *Engine) run(ctx context.Context, pass string, create bool) (err er
 	}
 	status.State = domain.SyncRunning
 	status.RootPath = engine.transport.RootPath()
-	engine.publish(false)
+	engine.publish(ctx, generation, false)
 	changed := false
 	defer func() {
+		if ctx.Err() != nil {
+			return
+		}
 		if info, lookup := engine.store.SyncInfo(ctx); lookup == nil {
 			status.PendingUploads = info.Pending
+			status.Joined = info.Vault != ""
+			if info.Rejected && err == nil {
+				err = ErrInvalid
+			}
+		}
+		if current, lookup := engine.store.LoadSettings(ctx); lookup == nil {
+			status.EndpointPending = errors.Is(engine.store.CheckEndpoints(ctx, current), domain.ErrEndpointApprovalRequired)
 		}
 		switch {
 		case !status.Enabled:
@@ -156,14 +219,17 @@ func (engine *Engine) run(ctx context.Context, pass string, create bool) (err er
 		case errors.Is(err, ErrPassphrase):
 			status.State = domain.SyncError
 			status.LastErrorKey = "sync.passphraseIncorrect"
-		case errors.Is(err, ErrInvalid):
+		case errors.Is(err, domain.ErrSyncDownloadFailed):
+			status.State = domain.SyncError
+			status.LastErrorKey = "sync.downloadFailed"
+		case errors.Is(err, ErrInvalid), errors.Is(err, domain.ErrInvalidConfig):
 			status.State = domain.SyncError
 			status.LastErrorKey = "sync.invalidData"
 		default:
 			status.State = domain.SyncUnavailable
 			status.LastErrorKey = "sync.unavailable"
 		}
-		engine.publish(changed)
+		engine.publish(ctx, generation, changed)
 	}()
 	files, err := engine.transport.List(ctx)
 	if err != nil {
@@ -178,39 +244,65 @@ func (engine *Engine) run(ctx context.Context, pass string, create bool) (err er
 	if err != nil {
 		return err
 	}
-	raw, err := engine.transport.Read(ctx, vaultFile)
-	var manifest struct {
-		VaultID string `json:"vault_id"`
+	vaults := map[string]bool{}
+	canonical := ""
+	for _, path := range files {
+		if !strings.HasPrefix(path, vaultDir) || strings.HasSuffix(path, ".icloud") {
+			continue
+		}
+		raw, readErr := engine.transport.Read(ctx, path)
+		if readErr != nil {
+			return readErr
+		}
+		var manifest struct {
+			VaultID string `json:"vault_id"`
+		}
+		if json.Unmarshal(raw, &manifest) != nil || !validID(manifest.VaultID) || path != vaultDir+manifest.VaultID+".json" {
+			return ErrInvalid
+		}
+		vaults[manifest.VaultID] = true
+		if canonical == "" || manifest.VaultID < canonical {
+			canonical = manifest.VaultID
+		}
 	}
-	if errors.Is(err, fs.ErrNotExist) {
+	if canonical == "" || info.Vault != "" && !vaults[info.Vault] {
 		if status.PendingDownloads > 0 {
 			return ErrDownloading
 		}
 		if len(files) > 0 || info.Vault != "" {
 			return ErrUnavailable
 		}
-		manifest.VaultID = uuid.NewString()
-		raw, err = json.Marshal(manifest)
+		canonical = uuid.NewString()
+		vaults[canonical] = true
+		raw, err := json.Marshal(map[string]string{"vault_id": canonical})
 		if err != nil {
 			return err
 		}
-		if err = engine.transport.Publish(ctx, vaultFile, raw); err != nil {
+		if err = ctx.Err(); err != nil {
 			return err
 		}
-	} else if err != nil {
+		if err = engine.transport.Publish(ctx, vaultDir+canonical+".json", raw); err != nil {
+			return err
+		}
+	}
+	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if json.Unmarshal(raw, &manifest) != nil || !validID(manifest.VaultID) {
-		return ErrInvalid
-	}
-	if err = engine.store.Join(ctx, manifest.VaultID); err != nil {
+	if err = engine.store.Join(ctx, canonical); err != nil {
 		return err
 	}
-	info.Vault = manifest.VaultID
+	info, err = engine.store.SyncInfo(ctx)
+	if err != nil {
+		return err
+	}
+	status.Joined = true
 	peers := map[string]bool{}
 	var firstErr error
 	for _, path := range files {
-		if path == vaultFile || path == cryptoFile || strings.HasSuffix(path, ".icloud") {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+		if strings.HasPrefix(path, vaultDir) || strings.HasPrefix(path, cryptoDir) || strings.HasSuffix(path, ".icloud") {
 			continue
 		}
 		parts := filename.FindStringSubmatch(path)
@@ -238,9 +330,13 @@ func (engine *Engine) run(ctx context.Context, pass string, create bool) (err er
 			firstErr = readErr
 			continue
 		}
-		packet, decodeErr := decode(path, info.Vault, data)
+		packet, decodeErr := decode(path, "", data)
 		if decodeErr != nil {
 			firstErr = decodeErr
+			continue
+		}
+		if !vaults[packet.Block.Vault] {
+			firstErr = ErrDownloading
 			continue
 		}
 		if device == info.Device {
@@ -266,7 +362,7 @@ func (engine *Engine) run(ctx context.Context, pass string, create bool) (err er
 				return err
 			}
 		}
-		applied, applyErr := engine.receive(ctx, packet)
+		applied, applyErr := engine.receive(ctx, generation, packet)
 		if applyErr != nil {
 			firstErr = applyErr
 			continue
@@ -274,55 +370,93 @@ func (engine *Engine) run(ctx context.Context, pass string, create bool) (err er
 		changed = changed || applied
 	}
 	status.PeerDeviceCount = len(peers)
-	if status.PendingDownloads > 0 && firstErr == nil {
-		firstErr = ErrDownloading
-	}
-	if status.PendingDownloads == 0 || !create {
-		if err = engine.credentials(ctx, info.Vault, pass, create, status); err != nil {
-			firstErr = err
-		}
-	}
-	for {
-		seq, event, lookup := engine.store.NextEvent(ctx)
-		if lookup != nil {
-			return lookup
-		}
-		if seq == 0 {
-			break
-		}
+	if changed {
 		current, lookup := engine.store.LoadSettings(ctx)
 		if lookup != nil {
 			return lookup
 		}
-		if !current.Sync.Enabled {
-			status.Enabled = false
+		if _, err = engine.store.PruneHistory(ctx, current.History); err != nil {
+			return err
+		}
+	}
+	if status.PendingDownloads > 0 && firstErr == nil {
+		firstErr = ErrDownloading
+	}
+	if firstErr == nil || !create {
+		if err = engine.credentials(ctx, info, files, vaults, pass, create, status); err != nil {
+			firstErr = err
+		}
+	}
+	for {
+		more, lookup := engine.store.PublishNext(ctx, func(seq int64, event storage.Event) error {
+			current, lookup := engine.store.LoadSettings(ctx)
+			if lookup != nil {
+				return lookup
+			}
+			if !current.Sync.Enabled {
+				status.Enabled = false
+				return nil
+			}
+			block := Block{1, info.Vault, info.Device, seq, event}
+			hash, data, encodeErr := encode(block)
+			if encodeErr != nil {
+				return encodeErr
+			}
+			if err = ctx.Err(); err != nil {
+				return err
+			}
+			if err = engine.transport.Publish(ctx, block.path(hash), data); err != nil {
+				return err
+			}
+			if _, err = engine.store.Receive(ctx, info.Device, seq, hash, event, true); err != nil {
+				return err
+			}
 			return nil
+		})
+		if lookup != nil {
+			return lookup
 		}
-		block := Block{1, info.Vault, info.Device, seq, event}
-		hash, data, encodeErr := encode(block)
-		if encodeErr != nil {
-			return encodeErr
-		}
-		if err = engine.transport.Publish(ctx, block.path(hash), data); err != nil {
-			return err
-		}
-		if _, err = engine.store.Receive(ctx, info.Device, seq, hash, event, true); err != nil {
-			return err
+		if !more || !status.Enabled {
+			break
 		}
 	}
 	return firstErr
 }
 
-func (engine *Engine) receive(ctx context.Context, packet envelope) (bool, error) {
+func (engine *Engine) receive(ctx context.Context, generation uint64, packet envelope) (bool, error) {
 	block := packet.Block
 	guarded := engine.settingsGuard != nil && block.Event.Kind == "setting"
 	if guarded {
 		engine.settingsGuard.Lock()
 		defer engine.settingsGuard.Unlock()
 	}
-	changed, err := engine.store.Receive(ctx, block.Writer, block.Seq, packet.SHA256, block.Event, false)
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	var previous domain.Settings
+	if block.Event.Key == "bindings" && engine.hotkeys != nil {
+		var err error
+		previous, err = engine.store.LoadSettings(ctx)
+		if err != nil {
+			return false, err
+		}
+	}
+	updated := false
+	changed, err := engine.store.Receive(ctx, block.Writer, block.Seq, packet.SHA256, block.Event, false, func(config domain.HotkeyConfig) error {
+		if engine.hotkeys == nil {
+			return nil
+		}
+		if err := engine.hotkeys(ctx, config); err != nil {
+			return ErrInvalid
+		}
+		updated = true
+		return nil
+	})
+	if err != nil && updated {
+		_ = engine.hotkeys(context.Background(), previous.Hotkeys)
+	}
 	if guarded && changed {
-		engine.publish(true)
+		engine.publish(ctx, generation, true)
 		return false, nil
 	}
 	return changed, err

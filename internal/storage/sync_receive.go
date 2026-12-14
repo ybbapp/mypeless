@@ -12,13 +12,13 @@ import (
 	"github.com/ybbapp/mypeless/internal/scenes"
 )
 
-func (s *SQLiteStore) Seen(ctx context.Context, device string, seq int64, prefix string) (bool, error) {
+func (s *SQLiteStore) Seen(ctx context.Context, device string, seq int64, hash string) (bool, error) {
 	var seen bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sync_seen WHERE device=? AND seq=? AND substr(hash,1,8)=?)`, device, seq, prefix).Scan(&seen)
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sync_seen WHERE device=? AND seq=? AND hash=?)`, device, seq, hash).Scan(&seen)
 	return seen, err
 }
 
-func (s *SQLiteStore) Receive(ctx context.Context, device string, seq int64, hash string, event Event, local bool) (bool, error) {
+func (s *SQLiteStore) Receive(ctx context.Context, device string, seq int64, hash string, event Event, local bool, check ...func(domain.HotkeyConfig) error) (bool, error) {
 	var paths []string
 	changed := false
 	err := s.write(ctx, func(tx *sql.Tx) error {
@@ -34,12 +34,30 @@ func (s *SQLiteStore) Receive(ctx context.Context, device string, seq int64, has
 				return err
 			}
 		} else {
-			if _, err = tx.Exec(`UPDATE sync_state SET clock=max(clock,?)`, event.Counter); err != nil {
+			var clock int64
+			if err = tx.QueryRow(`SELECT clock FROM sync_state`).Scan(&clock); err != nil {
 				return err
+			}
+			if !ValidCounter(event.Counter) || event.Counter > clock+1<<32 {
+				return domain.ErrSyncInvalidData
 			}
 			changed, err = applyEvent(ctx, tx, event, &paths)
 			if err != nil {
 				return err
+			}
+			if !strings.HasPrefix(event.Kind, "secret_") {
+				if _, err = tx.Exec(`UPDATE sync_state SET clock=max(clock,?)`, event.Counter); err != nil {
+					return err
+				}
+			}
+			if changed && event.Kind == "setting" && event.Key == "bindings" && len(check) > 0 && check[0] != nil {
+				settings, err := loadSettings(ctx, tx)
+				if err != nil {
+					return err
+				}
+				if err = check[0](settings.Hotkeys); err != nil {
+					return err
+				}
 			}
 		}
 		if _, err = tx.Exec(`INSERT OR IGNORE INTO sync_progress(device) VALUES(?)`, device); err != nil {
@@ -63,29 +81,14 @@ func (s *SQLiteStore) Receive(ctx context.Context, device string, seq int64, has
 }
 
 func applyEvent(ctx context.Context, tx *sql.Tx, event Event, paths *[]string) (bool, error) {
-	if strings.HasPrefix(event.Kind, "history_") {
-		var epoch string
-		if err := tx.QueryRow(`SELECT history_epoch FROM sync_state`).Scan(&epoch); err != nil {
+	switch event.Kind {
+	case "noop":
+		return false, nil
+	case "history_clear_all":
+		return receiveBarrier(ctx, tx, event, paths)
+	case "history_upsert", "history_delete":
+		if ready, err := historyReady(tx, event); !ready || err != nil {
 			return false, err
-		}
-		if event.Epoch < epoch {
-			return false, nil
-		}
-		if event.Epoch > epoch {
-			audio, err := queryAudioPaths(ctx, tx, `SELECT audio_path FROM history WHERE audio_path!=''`)
-			if err != nil {
-				return false, err
-			}
-			*paths = audio
-			if _, err = tx.Exec(`DELETE FROM history`); err != nil {
-				return false, err
-			}
-			if _, err = tx.Exec(`UPDATE sync_state SET history_epoch=?,clear_barrier=?`, event.Epoch, event.Epoch); err != nil {
-				return false, err
-			}
-		}
-		if event.Kind == "history_clear_all" {
-			return event.Epoch > epoch, nil
 		}
 	}
 	var stamp, kind string
@@ -107,7 +110,8 @@ func applyEvent(ctx context.Context, tx *sql.Tx, event Event, paths *[]string) (
 		if marshalErr != nil {
 			return false, marshalErr
 		}
-		_, err = tx.Exec(`INSERT INTO sync_credentials(name,pending) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET pending=excluded.pending`, event.Key, raw)
+		_, err = tx.Exec(`INSERT OR IGNORE INTO sync_candidates VALUES(?,?)`, event.Key+":"+event.conflictOrder(), raw)
+		return false, err
 	case "scene_reset", "scene_delete", "scene_upsert":
 		_, builtin := scenes.BuiltinByID(event.Key)
 		if event.Kind == "scene_reset" && !builtin || event.Kind == "scene_delete" && builtin {
@@ -118,6 +122,9 @@ func applyEvent(ctx context.Context, tx *sql.Tx, event Event, paths *[]string) (
 		err = applyRow(tx, "app_style_rules", event)
 	case "history_delete", "history_upsert":
 		if event.Kind == "history_delete" {
+			if err = redactHistory(tx, event.Key, false); err != nil {
+				return false, err
+			}
 			audio, lookupErr := queryAudioPaths(ctx, tx, `SELECT audio_path FROM history WHERE sync_id=?`, event.Key)
 			if lookupErr != nil {
 				return false, lookupErr
@@ -125,6 +132,9 @@ func applyEvent(ctx context.Context, tx *sql.Tx, event Event, paths *[]string) (
 			*paths = append(*paths, audio...)
 		}
 		err = applyRow(tx, "history", event)
+		if err == nil && event.Kind == "history_upsert" {
+			_, err = tx.Exec(`UPDATE history SET sync_epoch=? WHERE sync_id=?`, event.Epoch, event.Key)
+		}
 	default:
 		return false, domain.ErrInvalidConfig
 	}

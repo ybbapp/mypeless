@@ -35,6 +35,9 @@ func (c *Controller) refreshModels(config domain.LLMConfig) <-chan struct{} {
 	if c.deps.LLM == nil || strings.TrimSpace(config.BaseURL) == "" {
 		return nil
 	}
+	if c.checkEndpoints(context.Background(), domain.Settings{LLM: config}) != nil {
+		return nil
+	}
 	c.lifeMu.Lock()
 	lifeCtx := c.lifeCtx
 	c.lifeMu.Unlock()

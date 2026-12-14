@@ -230,7 +230,7 @@ func TestICloudSyncIntegration(t *testing.T) {
 	sender := start()
 	mustSucceed(t, sender.SetTheme(ctx, domain.ThemeDark))
 	record(sender, "first")
-	pass := cloudsync.RecoveryCode()
+	pass := domain.RecoveryCode()
 	mustSucceed(t, sender.SetSyncPassphrase(ctx, pass))
 	mustSucceed(t, sender.SetCredential(ctx, "stt.openai", []byte("integration-key")))
 	mustSucceed(t, sender.TriggerSyncNow(ctx))

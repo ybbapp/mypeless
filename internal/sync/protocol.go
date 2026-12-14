@@ -15,10 +15,10 @@ import (
 )
 
 const maxBytes = 8 << 20
-const vaultFile = "v1/vault.json"
-const cryptoFile = "v1/vault-crypto.json"
+const vaultDir = "v1/vaults/"
+const cryptoDir = "v1/crypto/"
 
-var filename = regexp.MustCompile(`^v1/devices/([0-9a-f-]{36})/([1-9][0-9]*)-([1-9][0-9]*)-([0-9a-f]{8})\.json\.gz$`)
+var filename = regexp.MustCompile(`^v1/devices/([0-9a-f-]{36})/([1-9][0-9]*)-([1-9][0-9]*)-([0-9a-f]{64})\.json\.gz$`)
 
 type Block struct {
 	Version       int
@@ -43,10 +43,13 @@ func digest(block Block) (string, error) {
 	return fmt.Sprintf("%x", sha256.Sum256(data)), nil
 }
 func (block Block) path(hash string) string {
-	return fmt.Sprintf("v1/devices/%s/%d-%d-%s.json.gz", block.Writer, block.Seq, block.Seq, hash[:8])
+	return fmt.Sprintf("v1/devices/%s/%d-%d-%s.json.gz", block.Writer, block.Seq, block.Seq, hash)
 }
 
 func encode(block Block) (string, []byte, error) {
+	if !storage.ValidCounter(block.Event.Counter) {
+		return "", nil, ErrInvalid
+	}
 	hash, err := digest(block)
 	if err != nil {
 		return "", nil, err
@@ -88,12 +91,12 @@ func decode(path, vault string, data []byte) (envelope, error) {
 	block := packet.Block
 	event := block.Event
 	hash, err := digest(block)
-	if err != nil || hash != packet.SHA256 || block.path(hash) != path || block.Version != 1 || block.Vault != vault || !validID(block.Writer) || block.Seq < 1 || !validID(event.Device) || event.Counter < 1 || event.Counter >= 1<<62 || event.Key == "" {
+	if err != nil || hash != packet.SHA256 || block.path(hash) != path || block.Version != 1 || vault != "" && block.Vault != vault || !validID(block.Vault) || !validID(block.Writer) || block.Seq < 1 || !validID(event.Device) || !storage.ValidCounter(event.Counter) || event.Key == "" {
 		return packet, ErrInvalid
 	}
 	if strings.HasPrefix(event.Kind, "secret_") {
 		var ciphertext []byte
-		if !storage.CredentialName.MatchString(event.Key) || event.Baseline || json.Unmarshal(event.Data, &ciphertext) != nil || len(ciphertext) < 28 {
+		if !validID(event.KeyID) || !storage.CredentialName.MatchString(event.Key) || event.Baseline || json.Unmarshal(event.Data, &ciphertext) != nil || len(ciphertext) < 28 {
 			return packet, ErrInvalid
 		}
 	}

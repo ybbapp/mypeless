@@ -88,6 +88,8 @@ func (s *SQLiteStore) write(ctx context.Context, fn func(*sql.Tx) error) error {
 }
 
 type Event struct {
+	KeyID             string   `json:"key_id,omitempty"`
+	Parents           []string `json:"parents,omitempty"`
 	Kind, Key, Device string
 	Counter           int64
 	Baseline          bool            `json:",omitempty"`
@@ -109,12 +111,14 @@ func (event Event) entity() string {
 
 type SyncInfo struct {
 	Device, Vault string
+	Keyring       string
+	Rejected      bool
 	Seq           int64
 	Pending       int
 }
 
 func (s *SQLiteStore) SyncInfo(ctx context.Context) (info SyncInfo, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT device_id,vault_id,seq,(SELECT count(*) FROM sync_outbox) FROM sync_state`).Scan(&info.Device, &info.Vault, &info.Seq, &info.Pending)
+	err = s.db.QueryRowContext(ctx, `SELECT device_id,vault_id,seq,(SELECT count(*) FROM sync_outbox),keyring,EXISTS(SELECT 1 FROM sync_rejected) FROM sync_state`).Scan(&info.Device, &info.Vault, &info.Seq, &info.Pending, &info.Keyring, &info.Rejected)
 	return
 }
 
@@ -126,7 +130,7 @@ func (s *SQLiteStore) Join(ctx context.Context, vault string) error {
 	if info.Vault == vault {
 		return nil
 	}
-	if info.Vault != "" || vault == "" {
+	if vault == "" {
 		return domain.ErrInvalidConfig
 	}
 	if !s.inMemory {
@@ -141,6 +145,9 @@ func (s *SQLiteStore) Join(ctx context.Context, vault string) error {
 	return s.write(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.Exec(`UPDATE sync_state SET vault_id=?`, vault); err != nil {
 			return err
+		}
+		if info.Vault != "" {
+			return rotateWriter(tx)
 		}
 		settings, err := loadSettings(ctx, tx)
 		if err != nil {
@@ -200,6 +207,11 @@ func recordRow(tx *sql.Tx, table string, id any, deleted, baseline bool) error {
 		event.Data = json.RawMessage(data)
 	}
 	if deleted {
+		if table == "history" {
+			if err := redactHistory(tx, event.Key, false); err != nil {
+				return err
+			}
+		}
 		event.Kind = spec.kind + "_delete"
 		event.Data = nil
 		if table == "scenes" {
@@ -213,19 +225,40 @@ func recordRow(tx *sql.Tx, table string, id any, deleted, baseline bool) error {
 
 type Seal func(Event) (json.RawMessage, error)
 
+const MaxEventBytes = (8 << 20) - 16384
+const CounterLimit = 1 << 60
+
+func ValidCounter(counter int64) bool { return counter > 0 && counter < CounterLimit }
+
 func enqueue(tx *sql.Tx, event Event, seal Seal) error {
 	var vault, epoch string
 	if err := tx.QueryRow(`SELECT device_id,vault_id,clock+1,history_epoch FROM sync_state`).Scan(&event.Device, &vault, &event.Counter, &epoch); err != nil {
 		return err
 	}
-	if vault == "" && event.Kind != "history_clear_all" {
+	if vault == "" {
 		return nil
+	}
+	if !ValidCounter(event.Counter) {
+		return domain.ErrSyncInvalidData
 	}
 	if strings.HasPrefix(event.Kind, "history_") {
 		event.Epoch = epoch
 	}
 	if event.Kind == "history_clear_all" {
 		event.Epoch = event.Stamp() + ":" + event.Key
+		var parents string
+		if err := tx.QueryRow(`SELECT json_group_array(epoch ORDER BY epoch) FROM sync_barriers`).Scan(&parents); err != nil {
+			return err
+		}
+		if err := json.Unmarshal([]byte(parents), &event.Parents); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`UPDATE sync_barriers SET active=0`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO sync_barriers VALUES(?,1)`, event.Epoch); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(`UPDATE sync_state SET history_epoch=?,clear_barrier=?`, event.Epoch, event.Epoch); err != nil {
 			return err
 		}
@@ -239,6 +272,16 @@ func enqueue(tx *sql.Tx, event Event, seal Seal) error {
 	}
 	raw, err := json.Marshal(event)
 	if err != nil {
+		return err
+	}
+	if len(raw) > MaxEventBytes {
+		if event.Kind == "history_clear_all" {
+			return domain.ErrSyncInvalidData
+		}
+		_, err = tx.Exec(`INSERT OR IGNORE INTO sync_rejected VALUES(?)`, event.entity())
+		return err
+	}
+	if _, err = tx.Exec(`DELETE FROM sync_rejected WHERE entity=?`, event.entity()); err != nil {
 		return err
 	}
 	if _, err = tx.Exec(`UPDATE sync_state SET clock=?,seq=seq+1`, event.Counter); err != nil {
@@ -268,18 +311,38 @@ func (s *SQLiteStore) NextEvent(ctx context.Context) (seq int64, event Event, er
 	if err == nil {
 		err = json.Unmarshal(raw, &event)
 	}
+	if err == nil && len(raw) > MaxEventBytes {
+		err = s.write(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.Exec(`INSERT OR IGNORE INTO sync_rejected VALUES(?)`, event.entity()); err != nil {
+				return err
+			}
+			event = Event{Kind: "noop", Key: "oversize", Counter: event.Counter, Device: event.Device}
+			placeholder, err := json.Marshal(event)
+			if err != nil {
+				return err
+			}
+			_, err = tx.Exec(`UPDATE sync_outbox SET event=? WHERE seq=?`, placeholder, seq)
+			return err
+		})
+	}
 	return
 }
 
 func (s *SQLiteStore) RotateWriter(ctx context.Context) error {
-	return s.write(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.Exec(`UPDATE sync_state SET device_id=?,seq=(SELECT count(*) FROM sync_outbox)`, newID()); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(`UPDATE sync_outbox SET seq=-seq`); err != nil {
-			return err
-		}
-		_, err := tx.Exec(`UPDATE sync_outbox SET seq=(SELECT min(seq) FROM sync_outbox)-seq+(SELECT seq FROM sync_state)`)
+	return s.write(ctx, rotateWriter)
+}
+
+func rotateWriter(tx *sql.Tx) error {
+	var last int64
+	if err := tx.QueryRow(`SELECT seq FROM sync_state`).Scan(&last); err != nil {
 		return err
-	})
+	}
+	if _, err := tx.Exec(`UPDATE sync_state SET device_id=?,seq=(SELECT count(*) FROM sync_outbox)`, newID()); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE sync_outbox SET seq=-seq`); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`UPDATE sync_outbox SET seq=-seq-?+(SELECT seq FROM sync_state)`, last)
+	return err
 }

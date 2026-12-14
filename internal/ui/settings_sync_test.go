@@ -8,7 +8,6 @@ import (
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
-	cloudsync "github.com/ybbapp/mypeless/internal/sync"
 )
 
 type fakeSyncCommands struct {
@@ -60,7 +59,7 @@ func (commands *fakeSyncCommands) SetSyncPassphrase(ctx context.Context, pass st
 func (commands *fakeSyncCommands) UnlockSyncSecrets(ctx context.Context, pass string) error {
 	return commands.change(ctx, func(status *domain.SyncSnapshot) error {
 		if pass != commands.pass {
-			return cloudsync.ErrPassphrase
+			return domain.ErrSyncPassphrase
 		}
 		status.CredentialState = domain.CredentialSyncUnlocked
 		return nil
@@ -92,11 +91,11 @@ func TestSyncSettings(test *testing.T) {
 		waitFor(test, view, text, func() bool { return view.HasExactText(text) })
 	}
 	click("iCloud Sync")
-	visible("Synced")
+	visible("Submitted to iCloud Drive")
 	click("Enable iCloud Sync")
 	visible("Off")
 	click("Enable iCloud Sync")
-	visible("Synced")
+	visible("Submitted to iCloud Drive")
 	click("Sync Now")
 	visible("Other Macs: 1")
 	for _, step := range []struct {
@@ -148,6 +147,7 @@ func TestSyncSettings(test *testing.T) {
 func TestSyncHistoryRefresh(test *testing.T) {
 	ctrl := newFakeController(true)
 	ctrl.snap.Sync.Enabled = true
+	ctrl.snap.Sync.Joined = true
 	opts := newTestOptions(ctrl, PageHistory, nil)
 	opts.HistoryAudioPlayer = &fakeHistoryAudioPlayer{}
 	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 740)

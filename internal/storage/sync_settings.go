@@ -5,15 +5,18 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"maps"
 	"net"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/hotkey"
 )
 
-var CredentialName = regexp.MustCompile(`^(stt|llm)\.[a-zA-Z0-9_.-]{1,128}$`)
+var CredentialName = regexp.MustCompile(`^(stt\.(openai|deepgram|assemblyai|aliyun|volcengine)|llm\.api_key)$`)
 
 func portableEndpoint(address, key, group string) bool {
 	if key != "" && (!CredentialName.MatchString(key) || !strings.HasPrefix(key, group+".")) {
@@ -23,7 +26,7 @@ func portableEndpoint(address, key, group string) bool {
 		return true
 	}
 	parsed, err := url.Parse(address)
-	if err != nil || parsed.User != nil || parsed.Scheme != "https" && parsed.Scheme != "http" || parsed.RawQuery != "" || parsed.Fragment != "" {
+	if err != nil || parsed.User != nil || parsed.Scheme != "https" || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.ForceQuery {
 		return false
 	}
 	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
@@ -52,7 +55,9 @@ func portable(settings *domain.Settings) map[string]any {
 
 func recordSettings(tx *sql.Tx, prev, next domain.Settings, base bool) error {
 	before := portable(&prev)
-	for key, value := range portable(&next) {
+	after := portable(&next)
+	for _, key := range slices.Sorted(maps.Keys(after)) {
+		value := after[key]
 		old, err := json.Marshal(before[key])
 		if err != nil {
 			return err
@@ -76,11 +81,17 @@ func applySetting(ctx context.Context, tx *sql.Tx, event Event) error {
 		return err
 	}
 	cached := settings.LLM.CachedModel
+	previous := settings.LLM
 	target := portable(&settings)[event.Key]
 	if target == nil {
-		return nil
+		if event.Key == "stt" || event.Key == "llm" {
+			return nil
+		}
+		return domain.ErrSyncInvalidData
 	}
 	switch event.Key {
+	case "bindings":
+		settings.Hotkeys.Bindings = nil
 	case "stt":
 		settings.STT = domain.STTConfig{}
 	case "llm":
@@ -92,6 +103,16 @@ func applySetting(ctx context.Context, tx *sql.Tx, event Event) error {
 	if portable(&settings)[event.Key] == nil {
 		return domain.ErrInvalidConfig
 	}
-	settings.LLM.CachedModel = cached
+	if event.Key == "bindings" {
+		if err = hotkey.Validate(settings.Hotkeys); err != nil {
+			return err
+		}
+	}
+	if event.Key == "stt" && settings.STT.CredentialKey != "" && settings.STT.CredentialKey != "stt."+string(settings.STT.Provider) {
+		return domain.ErrSyncInvalidData
+	}
+	if previous.BaseURL == settings.LLM.BaseURL && previous.CredentialKey == settings.LLM.CredentialKey {
+		settings.LLM.CachedModel = cached
+	}
 	return saveSettings(ctx, tx, settings)
 }

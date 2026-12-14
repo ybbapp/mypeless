@@ -101,6 +101,10 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		cancel()
 		phoneMic.Close()
 		stopErr := ctrl.Stop(context.Background())
+		if errors.Is(stopErr, context.DeadlineExceeded) {
+			log.Printf("sync shutdown timed out; leaving database open until exit")
+			return
+		}
 		if err := errors.Join(stopErr, store.Close()); err != nil {
 			log.Printf("shut down Mypeless: %v", err)
 		}

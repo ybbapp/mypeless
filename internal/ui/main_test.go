@@ -909,9 +909,9 @@ func TestSettingsShortcutRecorderAndAppleSpeechLocale(t *testing.T) {
 	if err := tt.Click("Save Settings"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "recorded shortcut and apple locale saved", func() bool {
+	waitFor(t, tt, "recorded shortcut saved without writing display-only locale", func() bool {
 		s := ctrl.Snapshot().Settings
-		if s.STT.Language != "en-US" || len(s.Hotkeys.Bindings) != 1 {
+		if s.STT.Language != "" || len(s.Hotkeys.Bindings) != 1 {
 			return false
 		}
 		b := s.Hotkeys.Bindings[0]

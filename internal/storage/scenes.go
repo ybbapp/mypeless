@@ -191,7 +191,7 @@ func (s *SQLiteStore) ListAppStyleRules(ctx context.Context) ([]domain.AppStyleR
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, bundle_id, app_name, scene_id, instructions, enabled
 		FROM app_style_rules
-		ORDER BY id ASC
+		ORDER BY updated_at DESC, sync_id ASC
 	`)
 	if err != nil {
 		return nil, fmt.Errorf("list app style rules: %w", err)

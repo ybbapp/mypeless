@@ -84,13 +84,14 @@ type Controller struct {
 	nextSubID uint64
 	subs      map[uint64]*subscriber
 
-	lifeMu    sync.Mutex
-	running   bool
-	stopping  bool
-	lifeCtx   context.Context
-	lifeStop  context.CancelFunc
-	hotkeyWg  sync.WaitGroup
-	workersWg sync.WaitGroup
+	lifeMu      sync.Mutex
+	running     bool
+	syncRunning bool
+	stopping    bool
+	lifeCtx     context.Context
+	lifeStop    context.CancelFunc
+	hotkeyWg    sync.WaitGroup
+	workersWg   sync.WaitGroup
 }
 
 // NewController creates a Controller initialized from Store and NativeBridge.
@@ -171,6 +172,15 @@ func (c *Controller) Start(ctx context.Context) error {
 		c.lifeMu.Unlock()
 		return domain.ErrBusy
 	}
+	if c.lifeCtx.Err() != nil {
+		c.lifeCtx, c.lifeStop = context.WithCancel(context.Background())
+	}
+	if c.syncEngine != nil && !c.syncRunning {
+		c.syncRunning = true
+		lifeCtx := c.lifeCtx
+		c.workersWg.Add(1)
+		go func() { defer c.workersWg.Done(); c.syncEngine.Run(lifeCtx) }()
+	}
 
 	c.mu.Lock()
 	hotkeyCfg := cloneSettings(c.snapshot.Settings).Hotkeys
@@ -183,18 +193,10 @@ func (c *Controller) Start(ctx context.Context) error {
 		}
 	}
 
-	if c.lifeCtx.Err() != nil {
-		c.lifeCtx, c.lifeStop = context.WithCancel(context.Background())
-	}
 	c.mu.Lock()
 	c.stopped = false
 	c.mu.Unlock()
 	c.running = true
-	if c.syncEngine != nil {
-		lifeCtx := c.lifeCtx
-		c.workersWg.Add(1)
-		go func() { defer c.workersWg.Done(); c.syncEngine.Run(lifeCtx) }()
-	}
 
 	if c.deps.Hotkeys != nil {
 		lifeCtx := c.lifeCtx
@@ -212,6 +214,8 @@ func (c *Controller) Start(ctx context.Context) error {
 
 // Stop shuts down the hotkey loop and cancels active background interactions.
 func (c *Controller) Stop(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
 	c.lifeMu.Lock()
 	if c.stopping {
 		c.lifeMu.Unlock()
@@ -219,6 +223,7 @@ func (c *Controller) Stop(ctx context.Context) error {
 	}
 	wasRunning := c.running
 	c.running = false
+	c.syncRunning = false
 	c.stopping = true
 	c.lifeStop()
 	c.mu.Lock()
@@ -226,15 +231,13 @@ func (c *Controller) Stop(ctx context.Context) error {
 	c.mu.Unlock()
 	c.lifeMu.Unlock()
 
-	_ = c.CancelRecording(ctx)
-
 	var hotkeyErr error
-	if wasRunning && c.deps.Hotkeys != nil {
-		hotkeyErr = c.deps.Hotkeys.Stop(ctx)
-	}
-
 	done := make(chan struct{})
 	go func() {
+		_ = c.CancelRecording(ctx)
+		if wasRunning && c.deps.Hotkeys != nil {
+			hotkeyErr = c.deps.Hotkeys.Stop(ctx)
+		}
 		c.hotkeyWg.Wait()
 		c.workersWg.Wait()
 		c.lifeMu.Lock()
@@ -247,9 +250,6 @@ func (c *Controller) Stop(ctx context.Context) error {
 	case <-done:
 		return hotkeyErr
 	case <-ctx.Done():
-		if hotkeyErr != nil {
-			return hotkeyErr
-		}
 		return ctx.Err()
 	}
 }
@@ -369,6 +369,29 @@ func (c *Controller) bumpLibraryRevision() {
 func (c *Controller) UpdateSettings(ctx context.Context, settings domain.Settings) error {
 	c.settingsMu.Lock()
 	defer c.settingsMu.Unlock()
+	return c.updateSettingsLocked(ctx, settings)
+}
+
+func (c *Controller) UpdateSettingsDraft(ctx context.Context, base, next domain.Settings) error {
+	c.settingsMu.Lock()
+	defer c.settingsMu.Unlock()
+	if c.deps.Store == nil {
+		return domain.ErrInvalidConfig
+	}
+	current, err := c.deps.Store.LoadSettings(ctx)
+	if err != nil {
+		return err
+	}
+	before, draft, merged := reflect.ValueOf(base), reflect.ValueOf(next), reflect.ValueOf(&current).Elem()
+	for index := range draft.NumField() {
+		if !reflect.DeepEqual(before.Field(index).Interface(), draft.Field(index).Interface()) {
+			merged.Field(index).Set(draft.Field(index))
+		}
+	}
+	return c.updateSettingsLocked(ctx, current)
+}
+
+func (c *Controller) updateSettingsLocked(ctx context.Context, settings domain.Settings) error {
 
 	if c.deps.Store == nil {
 		return fmt.Errorf("%w: store unavailable", domain.ErrInvalidConfig)
@@ -384,26 +407,34 @@ func (c *Controller) UpdateSettings(ctx context.Context, settings domain.Setting
 		settings.LLM.CachedModel = ""
 	}
 
-	if err := c.deps.Store.SaveSettings(ctx, settings); err != nil {
+	hotkeyChanged := c.deps.Hotkeys != nil && !reflect.DeepEqual(prev.Hotkeys, settings.Hotkeys)
+	if hotkeyChanged {
+		if err := c.deps.Hotkeys.UpdateConfig(ctx, settings.Hotkeys); err != nil {
+			return err
+		}
+	}
+	rollback := func(err error) error {
+		if hotkeyChanged {
+			return errors.Join(err, c.deps.Hotkeys.UpdateConfig(context.WithoutCancel(ctx), prev.Hotkeys))
+		}
 		return err
 	}
-
-	if c.deps.Hotkeys != nil && !reflect.DeepEqual(prev.Hotkeys, settings.Hotkeys) {
-		if err := c.deps.Hotkeys.UpdateConfig(ctx, settings.Hotkeys); err != nil {
-			_ = c.deps.Store.SaveSettings(ctx, prev)
-			return err
-		}
-	}
-
-	if c.deps.OnOpenAtLoginChanged != nil && prev.OpenAtLogin != settings.OpenAtLogin {
+	loginChanged := c.deps.OnOpenAtLoginChanged != nil && prev.OpenAtLogin != settings.OpenAtLogin
+	if loginChanged {
 		if err := c.deps.OnOpenAtLoginChanged(settings.OpenAtLogin); err != nil {
-			if c.deps.Hotkeys != nil && !reflect.DeepEqual(prev.Hotkeys, settings.Hotkeys) {
-				_ = c.deps.Hotkeys.UpdateConfig(ctx, prev.Hotkeys)
-			}
-			_ = c.deps.Store.SaveSettings(ctx, prev)
-			return err
+			return rollback(err)
 		}
 	}
+	if err := c.deps.Store.SaveSettings(ctx, settings); err != nil {
+		if loginChanged {
+			err = errors.Join(err, c.deps.OnOpenAtLoginChanged(prev.OpenAtLogin))
+		}
+		return rollback(err)
+	}
+	if settings.Sync.Enabled != prev.Sync.Enabled {
+		c.resetSyncCycle()
+	}
+	pending := errors.Is(c.checkEndpoints(ctx, settings), domain.ErrEndpointApprovalRequired)
 
 	c.mu.Lock()
 	if endpointChanged {
@@ -411,6 +442,7 @@ func (c *Controller) UpdateSettings(ctx context.Context, settings domain.Setting
 	}
 	c.snapshot.Settings = cloneSettings(settings)
 	if c.syncEngine != nil {
+		c.snapshot.Sync.EndpointPending = pending
 		c.snapshot.Sync.Enabled = settings.Sync.Enabled
 		if !settings.Sync.Enabled {
 			c.snapshot.Sync.State = domain.SyncDisabled
@@ -584,6 +616,9 @@ func (c *Controller) DeleteCredential(ctx context.Context, key string) error {
 
 // TestSTTConnection tests connectivity for the selected STT provider config.
 func (c *Controller) TestSTTConnection(ctx context.Context, config domain.STTConfig) error {
+	if err := c.checkEndpoints(ctx, domain.Settings{STT: config}); err != nil {
+		return err
+	}
 	if c.deps.STT == nil {
 		return fmt.Errorf("%w: stt registry unavailable", domain.ErrInvalidConfig)
 	}
@@ -596,6 +631,9 @@ func (c *Controller) TestSTTConnection(ctx context.Context, config domain.STTCon
 
 // TestLLMConnection tests connectivity for the given LLM config.
 func (c *Controller) TestLLMConnection(ctx context.Context, config domain.LLMConfig) error {
+	if err := c.checkEndpoints(ctx, domain.Settings{LLM: config}); err != nil {
+		return err
+	}
 	if c.deps.LLM == nil {
 		return fmt.Errorf("%w: llm client unavailable", domain.ErrInvalidConfig)
 	}
@@ -604,6 +642,9 @@ func (c *Controller) TestLLMConnection(ctx context.Context, config domain.LLMCon
 
 // ListLLMModels lists available models for the given LLM config.
 func (c *Controller) ListLLMModels(ctx context.Context, config domain.LLMConfig) ([]string, error) {
+	if err := c.checkEndpoints(ctx, domain.Settings{LLM: config}); err != nil {
+		return nil, err
+	}
 	if c.deps.LLM == nil {
 		return nil, fmt.Errorf("%w: llm client unavailable", domain.ErrInvalidConfig)
 	}

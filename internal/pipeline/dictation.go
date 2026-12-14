@@ -87,6 +87,10 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 	}
 	c.mu.Unlock()
 
+	if err := c.checkEndpoints(ctx, domain.Settings{STT: settings.STT}); err != nil {
+		c.resetHotkeyActive()
+		return err
+	}
 	var target domain.ActiveAppContext
 	if c.deps.Native != nil {
 		if t, err := c.deps.Native.ActiveApp(ctx); err == nil {

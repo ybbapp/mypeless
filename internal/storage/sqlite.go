@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -23,9 +24,10 @@ var _ domain.Store = (*SQLiteStore)(nil)
 
 // SQLiteStore implements domain.Store using modernc.org/sqlite.
 type SQLiteStore struct {
-	db       *sql.DB
-	inMemory bool
-	audioDir string
+	historyPublish sync.Mutex
+	db             *sql.DB
+	inMemory       bool
+	audioDir       string
 }
 
 // NewSQLiteStore opens or creates the SQLite database at dbPath and applies
@@ -168,6 +170,20 @@ var migrations = []migration{
 		},
 	},
 	{version: 3, stmts: syncSchema},
+	{version: 4, stmts: []string{
+		`CREATE TABLE sync_approved_endpoints(kind TEXT,provider TEXT,address TEXT,slot TEXT,PRIMARY KEY(kind,provider,address,slot))`,
+		`CREATE TABLE sync_deferred_events(epoch TEXT,id TEXT PRIMARY KEY,event BLOB)`,
+		`CREATE TABLE sync_barriers(epoch TEXT PRIMARY KEY,active INTEGER)`,
+		`INSERT INTO sync_barriers SELECT history_epoch,1 FROM sync_state WHERE history_epoch!=''`,
+		`ALTER TABLE history ADD COLUMN sync_epoch TEXT DEFAULT ''`,
+		`UPDATE history SET sync_epoch=(SELECT history_epoch FROM sync_state)`,
+		`CREATE TABLE sync_candidates(id TEXT PRIMARY KEY,event BLOB)`,
+		`CREATE TABLE sync_credential_intents(name TEXT PRIMARY KEY,previous BLOB NOT NULL)`,
+		`ALTER TABLE sync_state ADD COLUMN keyring TEXT`,
+		`UPDATE sync_state SET keyring=device_id`,
+		`ALTER TABLE sync_credentials ADD COLUMN key_id TEXT DEFAULT ''`,
+		`CREATE TABLE sync_rejected(entity TEXT PRIMARY KEY)`,
+	}},
 }
 
 func (s *SQLiteStore) migrate(ctx context.Context) error {
@@ -202,6 +218,21 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 		}
 		if m.version == 3 {
 			if err := initializeSync(tx); err != nil {
+				tx.Rollback()
+				return err
+			}
+		}
+		if m.version == 4 {
+			settings, loadErr := loadSettings(ctx, tx)
+			if loadErr != nil {
+				tx.Rollback()
+				return loadErr
+			}
+			if err = approveEndpoints(tx, domain.Settings{}, settings); err != nil {
+				tx.Rollback()
+				return err
+			}
+			if _, err = tx.Exec(`DELETE FROM sync_approved_endpoints WHERE EXISTS (SELECT 1 FROM sync_versions WHERE entity='setting:'||sync_approved_endpoints.kind AND instr(stamp,(SELECT device_id FROM sync_state))=0)`); err != nil {
 				tx.Rollback()
 				return err
 			}
@@ -253,6 +284,9 @@ func (s *SQLiteStore) SaveSettings(ctx context.Context, settings domain.Settings
 			return err
 		}
 		if err = recordSettings(tx, prev, settings, false); err != nil {
+			return err
+		}
+		if err = approveEndpoints(tx, prev, settings); err != nil {
 			return err
 		}
 		return saveSettings(ctx, tx, settings)

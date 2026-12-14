@@ -2,8 +2,26 @@ package domain
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
 	"time"
 )
+
+var (
+	ErrEndpointApprovalRequired = errors.New("local endpoint approval required")
+	ErrSyncPassphrase           = errors.New("incorrect sync passphrase")
+	ErrSyncUnavailable          = errors.New("sync unavailable")
+	ErrSyncInvalidData          = errors.New("invalid sync data")
+	ErrSyncDownloading          = errors.New("iCloud download pending")
+	ErrSyncDownloadFailed       = errors.New("iCloud download failed")
+)
+
+func RecoveryCode() string {
+	var data [24]byte
+	rand.Read(data[:])
+	return base64.RawURLEncoding.EncodeToString(data[:])
+}
 
 type SyncSettings struct {
 	Enabled bool `json:"enabled"`
@@ -25,6 +43,8 @@ const (
 )
 
 type SyncSnapshot struct {
+	Joined                                            bool
+	EndpointPending                                   bool
 	Enabled                                           bool
 	State                                             SyncState
 	LastSyncAt                                        time.Time

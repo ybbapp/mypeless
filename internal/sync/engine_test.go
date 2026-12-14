@@ -201,7 +201,7 @@ func TestCredentialsAndController(test *testing.T) {
 	for _, name := range []string{"stt.openai", "llm.api_key", "phonemic.machine_secret"} {
 		must(test, sender.SetCredential(ctx, name, []byte("private-marker")))
 	}
-	pass := RecoveryCode()
+	pass := domain.RecoveryCode()
 	must(test, sender.SetSyncPassphrase(ctx, pass))
 	cycle(test, right)
 	snapshot := receiver.Snapshot()
@@ -263,7 +263,9 @@ func TestTransportBoundaries(test *testing.T) {
 	}
 	must(test, os.Remove(placeholder))
 	cycle(test, device)
-	for _, path := range []string{"../outside", "/tmp/bad", "v1/../bad", vaultFile} {
+	files, err := folder.List(ctx)
+	must(test, err)
+	for _, path := range []string{"../outside", "/tmp/bad", "v1/../bad", files[0]} {
 		if folder.Publish(ctx, path, nil) == nil {
 			test.Fatal(path)
 		}
@@ -383,7 +385,7 @@ func TestExplicitWinsBaselineAndLocalProfiles(test *testing.T) {
 	must(test, right.store.SaveSettings(ctx, legacy))
 	cycle(test, right, left)
 	merged := config(test, right)
-	if merged.Theme != domain.ThemeLight || merged.LLM.BaseURL != settings.LLM.BaseURL || merged.LLM.CachedModel != "mac-b" {
+	if merged.Theme != domain.ThemeLight || merged.LLM.BaseURL != settings.LLM.BaseURL || merged.LLM.CachedModel != "" {
 		test.Fatal(merged)
 	}
 	merged.LLM.BaseURL = "http://localhost:11434"

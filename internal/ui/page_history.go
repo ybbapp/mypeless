@@ -28,7 +28,7 @@ func renderHistoryPage(s *appState, lang domain.Language) {
 		confirmClearOpen,
 		t(s.tr, lang, "history.clearAll"),
 		func() string {
-			if s.snap.Get().Sync.Enabled {
+			if status := s.snap.Get().Sync; status.Enabled && status.Joined {
 				return t(s.tr, lang, "history.clearConfirmSynced")
 			}
 			return t(s.tr, lang, "history.clearConfirm")

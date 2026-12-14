@@ -40,6 +40,20 @@ func renderSettingsPage(s *appState, lang domain.Language) {
 		// Active settings tab content
 		mygoui.ScrollView().Style(style.Grow(1), style.Width(style.Fill)).Children(func() {
 			mygoui.Column().Style(style.Padding(20, 24), style.Gap(16)).Children(func() {
+				mygoui.Show(func() bool { return s.snap.Get().Sync.EndpointPending }, func() {
+					mygoui.Text(func() string {
+						settings := s.snap.Get().Settings
+						return t(s.tr, lang, "sync.endpointPending", settings.STT.BaseURL, settings.LLM.BaseURL)
+					}).Style(mutedTextStyle)
+					mygoui.Button(t(s.tr, lang, "sync.approve")).OnClick(func() {
+						reviewed := s.snap.Peek().Settings
+						if controller, ok := s.ctrl.(interface {
+							ApproveEndpoints(context.Context, domain.Settings) error
+						}); ok {
+							s.runSync(func(ctx context.Context) error { return controller.ApproveEndpoints(ctx, reviewed) }, nil)
+						}
+					})
+				})
 				type tabVersion struct{ tab, revision int }
 				mygoui.DynamicOn(func() tabVersion {
 					if activeTab.Get() == 3 {
@@ -76,8 +90,9 @@ func renderSettingsPage(s *appState, lang domain.Language) {
 				statusBadge(t(s.tr, lang, "settings.unsavedChanges"), toneWarning)
 			}, func() {
 				mygoui.Text(func() string {
-					if s.snap.Get().Sync.Enabled {
-						return t(s.tr, lang, "sync.saved")
+					if status := s.snap.Get().Sync; status.Enabled {
+						key, _ := syncStatus(status)
+						return t(s.tr, lang, key)
 					}
 					return t(s.tr, lang, "settings.storedLocally")
 				}).Style(mutedTextStyle)
@@ -1414,7 +1429,7 @@ func renderSTTQuickLanguagesSection(s *appState, lang domain.Language) {
 			for _, opt := range candidates {
 				item := opt
 				mygoui.ButtonBase().
-					Label("Toggle language " + item.Value).
+					Label("Toggle language "+item.Value).
 					OnClick(func() {
 						s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
 							c.STT.Languages = toggleSTTCandidateLanguage(c.STT.Languages, item.Value)

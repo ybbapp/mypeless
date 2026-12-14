@@ -155,10 +155,10 @@ type appState struct {
 	onboarding     *mygoui.Memo[bool]
 	onboardingStep *mygoui.Signal[int]
 
-	permStatus    *mygoui.Signal[domain.PermissionStatus]
-	stats         *mygoui.Signal[domain.HistoryStats]
-	recentHistory *mygoui.Signal[[]domain.HistoryEntry]
-	historyList   *mygoui.Signal[[]domain.HistoryEntry]
+	permStatus     *mygoui.Signal[domain.PermissionStatus]
+	stats          *mygoui.Signal[domain.HistoryStats]
+	recentHistory  *mygoui.Signal[[]domain.HistoryEntry]
+	historyList    *mygoui.Signal[[]domain.HistoryEntry]
 	historyTotal   *mygoui.Signal[int]
 	historyQuery   *mygoui.Signal[string]
 	playingAudioID *mygoui.Signal[int64]
@@ -187,6 +187,7 @@ type appState struct {
 	settingsDraft    *mygoui.Signal[domain.Settings]
 	settingsDirty    *mygoui.Signal[bool]
 	settingsRevision *mygoui.Signal[int]
+	saveRevision     uint64
 	syncBusy         *mygoui.Signal[bool]
 	syncPassphrase   *mygoui.Signal[string]
 	sttKeyDraft      *mygoui.Signal[string]
@@ -910,15 +911,9 @@ func (s *appState) updateSettings(next domain.Settings, onSuccess func()) {
 }
 
 func (s *appState) updateSettingsWithError(next domain.Settings, onSuccess, onError func()) {
-	if next.STT.Provider == "" || next.STT.Provider == domain.STTAppleSpeech {
-		if strings.TrimSpace(next.STT.Language) == "" {
-			lang := next.Language
-			if lang == "" {
-				lang = s.lang.Peek()
-			}
-			next.STT.Language = defaultAppleSpeechLanguage(lang)
-		}
-	}
+	s.saveRevision++
+	revision, draft := s.saveRevision, s.settingsDraft.Peek()
+	base := s.snap.Peek().Settings
 	if s.ctrl == nil {
 		s.snap.Update(func(sn domain.AppSnapshot) domain.AppSnapshot {
 			sn.Settings = next
@@ -932,7 +927,14 @@ func (s *appState) updateSettingsWithError(next domain.Settings, onSuccess, onEr
 		return
 	}
 	s.runAsync(func() {
-		err := s.ctrl.UpdateSettings(s.ctx, next)
+		var err error
+		if controller, ok := s.ctrl.(interface {
+			UpdateSettingsDraft(context.Context, domain.Settings, domain.Settings) error
+		}); ok {
+			err = controller.UpdateSettingsDraft(s.ctx, base, next)
+		} else {
+			err = s.ctrl.UpdateSettings(s.ctx, next)
+		}
 		if err != nil {
 			log.Printf("update settings: %v", err)
 		}
@@ -944,8 +946,10 @@ func (s *appState) updateSettingsWithError(next domain.Settings, onSuccess, onEr
 				}
 				return
 			}
-			s.settingsDraft.Set(next)
-			s.settingsDirty.Set(false)
+			if revision == s.saveRevision && reflect.DeepEqual(draft, s.settingsDraft.Peek()) {
+				s.settingsDraft.Set(s.ctrl.Snapshot().Settings)
+				s.settingsDirty.Set(false)
+			}
 			if onSuccess != nil {
 				onSuccess()
 			}

@@ -34,11 +34,11 @@ func (s *SQLiteStore) CreateHistory(ctx context.Context, entry domain.HistoryEnt
 	defer tx.Rollback()
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO history (
-			sync_id,origin_device_id,updated_at,
+			sync_id,origin_device_id,sync_epoch,updated_at,
 			created_at, raw_text, processed_text, language, duration_ns,
 			mode, provider, llm_provider, bundle_id, app_name,
 			scene_id, scene_name, output_status, output_message, audio_path
-		) VALUES (?, (SELECT device_id FROM sync_state), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, (SELECT device_id FROM sync_state), (SELECT history_epoch FROM sync_state), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		newID(), time.Now().UnixNano(),
 		entry.CreatedAt.UTC().UnixNano(),
@@ -153,6 +153,8 @@ func (s *SQLiteStore) UpdateHistory(ctx context.Context, entry domain.HistoryEnt
 
 // DeleteHistory deletes a history entry by ID or returns domain.ErrNotFound.
 func (s *SQLiteStore) DeleteHistory(ctx context.Context, id int64) error {
+	s.historyPublish.Lock()
+	defer s.historyPublish.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -194,6 +196,8 @@ func (s *SQLiteStore) DeleteHistory(ctx context.Context, id int64) error {
 
 // ClearHistory removes all history entries.
 func (s *SQLiteStore) ClearHistory(ctx context.Context) error {
+	s.historyPublish.Lock()
+	defer s.historyPublish.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -203,7 +207,18 @@ func (s *SQLiteStore) ClearHistory(ctx context.Context) error {
 		_ = tx.Rollback()
 		return fmt.Errorf("lookup clear history audio: %w", err)
 	}
-	if err = enqueue(tx, Event{Kind: "history_clear_all", Key: newID()}, nil); err != nil {
+	defer tx.Rollback()
+	if err = redactHistory(tx, "", false); err != nil {
+		return err
+	}
+	settings, err := loadSettings(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if settings.Sync.Enabled {
+		err = enqueue(tx, Event{Kind: "history_clear_all", Key: newID()}, nil)
+	}
+	if err != nil {
 		tx.Rollback()
 		return err
 	}

@@ -10,10 +10,28 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/native"
 )
 
-type FS struct{ dir string }
+type FS struct {
+	dir      string
+	download func(string) error
+}
+
+func (folder *FS) request(path string) error {
+	download := folder.download
+	if download == nil {
+		if folder.dir != "" || os.Getenv("MYPELESS_SYNC_DIR") != "" {
+			return nil
+		}
+		download = native.DownloadICloudItem
+	}
+	if download(path) != nil {
+		return domain.ErrSyncDownloadFailed
+	}
+	return nil
+}
 
 func NewFS(dir string) *FS { return &FS{dir: dir} }
 
@@ -90,6 +108,11 @@ func (folder *FS) open(name string, create bool) (*os.Root, error) {
 
 func (folder *FS) List(ctx context.Context) ([]string, error) {
 	root, err := folder.open("v1", false)
+	if errors.Is(err, ErrDownloading) {
+		if requestErr := folder.request(filepath.Join(folder.RootPath(), "v1")); requestErr != nil {
+			return nil, requestErr
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -115,10 +138,10 @@ func (folder *FS) List(ctx context.Context) ([]string, error) {
 			return ErrInvalid
 		}
 		if strings.HasSuffix(path, ".icloud") {
-			if folder.dir == "" && os.Getenv("MYPELESS_SYNC_DIR") == "" {
-				name := strings.TrimPrefix(strings.TrimSuffix(item.Name(), ".icloud"), ".")
-				if name != "" && name != ".." && name != "." {
-					_ = native.DownloadICloudItem(filepath.Join(root.Name(), filepath.Dir(path), name))
+			name := strings.TrimPrefix(strings.TrimSuffix(item.Name(), ".icloud"), ".")
+			if name != "" && name != ".." && name != "." {
+				if err := folder.request(filepath.Join(root.Name(), filepath.Dir(path), name)); err != nil {
+					return err
 				}
 			}
 			files = append(files, path)
@@ -187,6 +210,9 @@ func (folder *FS) Publish(ctx context.Context, name string, data []byte) error {
 		err = closeErr
 	}
 	if err != nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
 		return err
 	}
 	return publishExclusive(dir, tmp, filepath.Base(name))

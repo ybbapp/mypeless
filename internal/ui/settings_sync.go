@@ -9,7 +9,6 @@ import (
 	"github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
-	cloudsync "github.com/ybbapp/mypeless/internal/sync"
 )
 
 func (s *appState) runSync(command func(context.Context) error, failed func()) {
@@ -31,13 +30,13 @@ func (s *appState) runSync(command func(context.Context) error, failed func()) {
 			}
 			key := "sync.error"
 			switch {
-			case errors.Is(err, cloudsync.ErrPassphrase):
+			case errors.Is(err, domain.ErrSyncPassphrase):
 				key = "sync.passphraseIncorrect"
-			case errors.Is(err, cloudsync.ErrDownloading):
+			case errors.Is(err, domain.ErrSyncDownloading):
 				key = "sync.downloading"
-			case errors.Is(err, cloudsync.ErrUnavailable):
+			case errors.Is(err, domain.ErrSyncUnavailable):
 				key = "sync.unavailable"
-			case errors.Is(err, cloudsync.ErrInvalid):
+			case errors.Is(err, domain.ErrSyncInvalidData):
 				key = "sync.invalidData"
 			}
 			s.toastError(s.TPeek(key))
@@ -118,7 +117,7 @@ func renderSyncCard(s *appState, lang domain.Language) {
 				return ""
 			}
 			switch status.LastErrorKey {
-			case "", "sync.passphraseIncorrect", "sync.invalidData", "sync.unavailable", "sync.downloading":
+			case "", "sync.passphraseIncorrect", "sync.invalidData", "sync.unavailable", "sync.downloading", "sync.downloadFailed", "sync.additionalPassphrase":
 				return status.LastErrorKey
 			default:
 				return "sync.error"
@@ -157,13 +156,13 @@ func renderSyncKeys(s *appState, state domain.CredentialSyncState, label func(st
 			hint, action = "sync.setupHint", "sync.setup"
 		}
 		mygoui.Text(label(hint)).Style(mutedTextStyle)
-	pass := s.syncPassphrase
+		pass := s.syncPassphrase
 		empty := func() bool { return strings.TrimSpace(pass.Get()) == "" }
 		mygoui.TextInput(pass).Password(true).Placeholder(label("sync.passphrase")).Label(label("sync.passphrase")).Disabled(busy)
 		mygoui.Row().Style(style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
 			if setup {
 				mygoui.Button(label("sync.generate")).Label(label("sync.generate")).Disabled(busy).
-					OnClick(func() { pass.Set(cloudsync.RecoveryCode()) })
+					OnClick(func() { pass.Set(domain.RecoveryCode()) })
 				mygoui.Button(label("sync.copy")).Label(label("sync.copy")).Disabled(empty).
 					OnClick(func() { s.copyText(pass.Peek()) })
 			}

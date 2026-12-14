@@ -2,12 +2,14 @@ package sync
 
 import (
 	"context"
-	"errors"
+
+	"github.com/ybbapp/mypeless/internal/domain"
 )
 
-var ErrDownloading = errors.New("iCloud download pending")
-var ErrInvalid = errors.New("invalid sync data")
-var ErrUnavailable = errors.New("sync unavailable")
+var ErrDownloading = domain.ErrSyncDownloading
+var ErrInvalid = domain.ErrSyncInvalidData
+var ErrUnavailable = domain.ErrSyncUnavailable
+var ErrPassphrase = domain.ErrSyncPassphrase
 
 type Transport interface {
 	RootPath() string
