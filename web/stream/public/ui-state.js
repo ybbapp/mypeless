@@ -6,6 +6,11 @@ export const OLED_IDLE_MS = 30_000;
 export const OLED_SHIFT_INTERVAL_MS = 50_000;
 export const OLED_PREF_KEY = 'mypeless.oledAutoBlackout';
 export const WAKE_PREF_KEY = 'mypeless.keepAwake';
+export const THEME_PREF_KEY = 'mypeless.theme';
+export const DEFAULT_THEME = 'dark';
+export const THEME_COLOR_DARK = '#0b0f14';
+export const THEME_COLOR_LIGHT = '#f3f6f9';
+export const THEME_COLOR_BLACKOUT = '#000000';
 export const WAKE_RETRY_DELAYS_MS = [400, 1500];
 export const WAKE_STABLE_HOLD_MS = 5_000;
 export const WAKE_DISABLED_NOTICE = '已手动关闭：自动锁屏后，系统可能会暂停收音';
@@ -85,13 +90,67 @@ export function activeBarCount(level, bars = METER_BARS) {
 
 const WAKE_LABELS = {
   idle: '连麦自动开启',
-  active: '已开启常亮',
+  active: '屏幕常亮已开启',
   disabled: '已关闭',
-  paused: '后台已暂停，切回自动恢复',
-  'needs-gesture': '等待轻点开启',
-  unsupported: '当前浏览器不支持',
-  unavailable: '暂不可用，请保持前台',
+  paused: '常亮已暂停，切回或轻点恢复',
+  'needs-gesture': '需轻点激活',
+  unsupported: '浏览器不支持常亮',
+  unavailable: '常亮未生效，可轻点重试',
 };
+
+export function normalizeTheme(value) {
+  return value === 'light' ? 'light' : DEFAULT_THEME;
+}
+
+export function readThemePref(storage) {
+  try {
+    const raw = storage?.getItem?.(THEME_PREF_KEY);
+    if (raw === 'light' || raw === 'dark') return raw;
+    return DEFAULT_THEME;
+  } catch {
+    return DEFAULT_THEME;
+  }
+}
+
+export function writeThemePref(storage, theme) {
+  try {
+    if (!storage?.setItem) return false;
+    storage.setItem(THEME_PREF_KEY, normalizeTheme(theme));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function toggleTheme(current) {
+  return normalizeTheme(current) === 'light' ? 'dark' : 'light';
+}
+
+export function themeColorForState({ theme = DEFAULT_THEME, blackout = false } = {}) {
+  if (blackout) return THEME_COLOR_BLACKOUT;
+  return normalizeTheme(theme) === 'light' ? THEME_COLOR_LIGHT : THEME_COLOR_DARK;
+}
+
+export function deriveThemeToggleMeta(theme = DEFAULT_THEME) {
+  const current = normalizeTheme(theme);
+  const nextTheme = toggleTheme(current);
+  if (current === 'light') {
+    return {
+      theme: 'light',
+      nextTheme,
+      shortLabel: '深色',
+      ariaLabel: '切换到深色主题',
+      title: '切换到深色主题',
+    };
+  }
+  return {
+    theme: 'dark',
+    nextTheme,
+    shortLabel: '浅色',
+    ariaLabel: '切换到浅色主题',
+    title: '切换到浅色主题',
+  };
+}
 
 export function readKeepAwakePref(storage) {
   try {
@@ -150,6 +209,252 @@ export function decideWakeReleaseRetry({
     nextRetryCount: effectiveCount,
     delayMs: 0,
     fallbackStatus: 'paused',
+  };
+}
+
+export function createWakeLockController({
+  enabled = true,
+  getSession = () => null,
+  isVisible = () => true,
+  hasWakeLockApi = () => Boolean(globalThis.navigator?.wakeLock?.request),
+  requestWakeLock = () => globalThis.navigator.wakeLock.request('screen'),
+  onStateChange = () => {},
+  scheduleTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = id => clearTimeout(id),
+  now = () => Date.now(),
+} = {}) {
+  let keepAwakeEnabled = Boolean(enabled);
+  let wakeLock = null;
+  let wakePending = false;
+  let wakeStatus = keepAwakeEnabled ? 'idle' : 'disabled';
+  let wakeAcquiredAt = 0;
+  let wakeRetryCount = 0;
+  let wakeRetryTimer = null;
+  let queuedRetry = null; // { fromGesture: boolean, resetRetries: boolean } | null
+
+  function emitChange() {
+    onStateChange(getState());
+  }
+
+  function getState() {
+    return {
+      enabled: keepAwakeEnabled,
+      status: wakeStatus,
+      active: Boolean(wakeLock && !wakeLock.released),
+      pending: wakePending,
+      needsGesture: Boolean(keepAwakeEnabled && getSession()?.needsWakeGesture),
+      retryCount: wakeRetryCount,
+    };
+  }
+
+  function clearRetryTimer() {
+    if (wakeRetryTimer !== null) {
+      clearTimer(wakeRetryTimer);
+      wakeRetryTimer = null;
+    }
+  }
+
+  function clearQueuedRetry() {
+    queuedRetry = null;
+  }
+
+  function release({ nextStatus, notify = false } = {}) {
+    clearRetryTimer();
+    clearQueuedRetry();
+    wakeRetryCount = 0;
+    wakeAcquiredAt = 0;
+    const lock = wakeLock;
+    wakeLock = null;
+    if (lock && typeof lock.release === 'function') {
+      Promise.resolve(lock.release()).catch(() => {});
+    }
+    const current = getSession();
+    if (current) current.needsWakeGesture = false;
+    wakeStatus = nextStatus ?? (keepAwakeEnabled ? 'idle' : 'disabled');
+    if (notify) emitChange();
+  }
+
+  async function request({ fromGesture = false, resetRetries = false } = {}) {
+    const current = getSession();
+    if (!current || !isVisible()) return getState();
+
+    if (!keepAwakeEnabled) {
+      release({ nextStatus: 'disabled', notify: true });
+      return getState();
+    }
+
+    if (resetRetries || fromGesture) {
+      wakeRetryCount = 0;
+    }
+    clearRetryTimer();
+
+    if (wakeLock?.released) {
+      wakeLock = null;
+    }
+    if (wakeLock) {
+      clearQueuedRetry();
+      wakeStatus = 'active';
+      current.needsWakeGesture = false;
+      emitChange();
+      return getState();
+    }
+
+    if (wakePending) {
+      if (fromGesture || resetRetries) {
+        queuedRetry = {
+          fromGesture: Boolean(queuedRetry?.fromGesture || fromGesture),
+          resetRetries: Boolean(queuedRetry?.resetRetries || resetRetries || fromGesture),
+        };
+      }
+      return getState();
+    }
+
+    if (!hasWakeLockApi()) {
+      clearQueuedRetry();
+      wakeStatus = 'unsupported';
+      current.needsWakeGesture = false;
+      emitChange();
+      return getState();
+    }
+
+    wakePending = true;
+    try {
+      const lock = await requestWakeLock();
+      if (!keepAwakeEnabled || getSession() !== current || !isVisible()) {
+        if (lock && typeof lock.release === 'function') {
+          await Promise.resolve(lock.release()).catch(() => {});
+        }
+        if (!keepAwakeEnabled) {
+          wakeStatus = 'disabled';
+          const activeSession = getSession();
+          if (activeSession) activeSession.needsWakeGesture = false;
+          emitChange();
+        }
+        return getState();
+      }
+      wakeLock = lock;
+      wakeAcquiredAt = now();
+      wakeStatus = 'active';
+      current.needsWakeGesture = false;
+      clearQueuedRetry();
+      emitChange();
+      lock.addEventListener?.('release', () => {
+        if (wakeLock !== lock) return;
+        const heldMs = wakeAcquiredAt ? Math.max(0, now() - wakeAcquiredAt) : 0;
+        wakeLock = null;
+        wakeAcquiredAt = 0;
+        const decision = decideWakeReleaseRetry({
+          keepAwakeEnabled,
+          hasSession: getSession() === current,
+          visible: isVisible(),
+          retryCount: wakeRetryCount,
+          heldMs,
+        });
+        wakeRetryCount = decision.nextRetryCount;
+        wakeStatus = decision.fallbackStatus;
+        if (getSession() === current) emitChange();
+        if (decision.shouldRetry) {
+          clearRetryTimer();
+          wakeRetryTimer = scheduleTimer(() => {
+            wakeRetryTimer = null;
+            if (getSession() === current && keepAwakeEnabled && isVisible()) {
+              void request({ fromGesture: false });
+            }
+          }, decision.delayMs);
+        }
+      });
+    } catch (error) {
+      if (getSession() === current) {
+        if (!keepAwakeEnabled) {
+          wakeStatus = 'disabled';
+          current.needsWakeGesture = false;
+        } else if (!fromGesture && error?.name === 'NotAllowedError') {
+          wakeStatus = 'needs-gesture';
+          current.needsWakeGesture = true;
+        } else {
+          wakeStatus = 'unavailable';
+          current.needsWakeGesture = false;
+        }
+        emitChange();
+      }
+    } finally {
+      wakePending = false;
+      const latest = getSession();
+      const pending = queuedRetry;
+      queuedRetry = null;
+      if (latest && keepAwakeEnabled && isVisible() && (!wakeLock || wakeLock.released)) {
+        if (pending) {
+          void request(pending);
+        } else if (latest !== current) {
+          void request({ resetRetries: true });
+        }
+      }
+    }
+    return getState();
+  }
+
+  function setEnabled(nextEnabled, { fromGesture = false } = {}) {
+    keepAwakeEnabled = Boolean(nextEnabled);
+    if (!keepAwakeEnabled) {
+      release({ nextStatus: 'disabled', notify: true });
+      return getState();
+    }
+    wakeRetryCount = 0;
+    wakeStatus = 'idle';
+    emitChange();
+    if (getSession() && isVisible()) {
+      void request({ fromGesture, resetRetries: true });
+    }
+    return getState();
+  }
+
+  function handleVisibilityChange(visible) {
+    if (!visible) {
+      clearRetryTimer();
+      clearQueuedRetry();
+      return;
+    }
+    if (getSession()) {
+      void request({ resetRetries: true });
+    }
+  }
+
+  function handleGesture(eventType) {
+    const current = getSession();
+    if (!current || !keepAwakeEnabled || !isVisible()) return false;
+    if (wakeLock && !wakeLock.released) return false;
+    if (wakeStatus === 'unsupported') return false;
+
+    const isClick = eventType === 'click';
+    const needsRetry = Boolean(current.needsWakeGesture)
+      || wakeStatus === 'needs-gesture'
+      || (isClick && (
+        wakeStatus === 'unavailable'
+        || wakeStatus === 'idle'
+        || (wakeStatus === 'paused' && wakeRetryTimer === null)
+      ));
+    if (!needsRetry) return false;
+    if (wakePending && !isClick) return false;
+
+    // On pointerdown, pass fromGesture=false so browsers (e.g. iOS Safari) that only
+    // grant user activation on click preserve needs-gesture for the subsequent click.
+    // On click, pass fromGesture=true; if pointerdown is still pending, it queues immediately.
+    void request({ fromGesture: isClick, resetRetries: true });
+    return true;
+  }
+
+  return {
+    getState,
+    get enabled() { return keepAwakeEnabled; },
+    get status() { return wakeStatus; },
+    get pending() { return wakePending; },
+    get active() { return Boolean(wakeLock && !wakeLock.released); },
+    request,
+    release,
+    setEnabled,
+    clearRetryTimer,
+    handleVisibilityChange,
+    handleGesture,
   };
 }
 
@@ -630,6 +935,14 @@ export function deriveViewModel({
   const showWakeDisabledNotice = !wakeEnabled;
   const wakeDisabledNotice = showWakeDisabledNotice ? WAKE_DISABLED_NOTICE : '';
   const active = phase === 'waiting' || phase === 'connected';
+  const showWakeRetryButton = active && wakeEnabled && (
+    effectiveWakeStatus === 'needs-gesture'
+    || effectiveWakeStatus === 'unavailable'
+    || effectiveWakeStatus === 'paused'
+  );
+  const wakeRetryLabel = effectiveWakeStatus === 'needs-gesture'
+    ? '轻点激活屏幕常亮'
+    : '重新尝试开启屏幕常亮';
   const showResumeBanner = active && (Boolean(needsAudioGesture) || effectiveNeedsWakeGesture);
   const showBlackoutButton = canEnterBlackout({
     phase,
@@ -643,11 +956,20 @@ export function deriveViewModel({
     hasError,
   });
   const resumeBannerLabel = needsAudioGesture
-    ? (wakeEnabled ? '轻点一下，开启麦克风并保持常亮' : '轻点一下，开启麦克风')
-    : '轻点一下，启用防锁屏常亮';
+    ? (wakeEnabled ? '轻点一下，开启麦克风并激活屏幕常亮' : '轻点一下，开启麦克风')
+    : '轻点一下，激活屏幕常亮（防锁屏断麦）';
   const gesturePrimaryLabel = wakeEnabled
-    ? '轻点一下，开启麦克风并保持常亮'
+    ? '轻点一下，开启麦克风并激活屏幕常亮'
     : '轻点一下，开启麦克风';
+
+  const wakeMeta = {
+    wakeStatus: effectiveWakeStatus,
+    wakeLabel,
+    showWakeDisabledNotice,
+    wakeDisabledNotice,
+    showWakeRetryButton,
+    wakeRetryLabel,
+  };
 
   if (phase === 'connecting') {
     return {
@@ -663,10 +985,7 @@ export function deriveViewModel({
       showDisconnect: true,
       showResumeBanner: false,
       resumeBannerLabel,
-      wakeStatus: effectiveWakeStatus,
-      wakeLabel,
-      showWakeDisabledNotice,
-      wakeDisabledNotice,
+      ...wakeMeta,
     };
   }
 
@@ -684,10 +1003,7 @@ export function deriveViewModel({
       showDisconnect: false,
       showResumeBanner: false,
       resumeBannerLabel,
-      wakeStatus: effectiveWakeStatus,
-      wakeLabel,
-      showWakeDisabledNotice,
-      wakeDisabledNotice,
+      ...wakeMeta,
     };
   }
 
@@ -705,10 +1021,7 @@ export function deriveViewModel({
       showDisconnect: true,
       showResumeBanner,
       resumeBannerLabel,
-      wakeStatus: effectiveWakeStatus,
-      wakeLabel,
-      showWakeDisabledNotice,
-      wakeDisabledNotice,
+      ...wakeMeta,
     };
   }
 
@@ -726,10 +1039,7 @@ export function deriveViewModel({
       showDisconnect: true,
       showResumeBanner,
       resumeBannerLabel,
-      wakeStatus: effectiveWakeStatus,
-      wakeLabel,
-      showWakeDisabledNotice,
-      wakeDisabledNotice,
+      ...wakeMeta,
     };
   }
 
@@ -747,10 +1057,7 @@ export function deriveViewModel({
       showDisconnect: false,
       showResumeBanner: false,
       resumeBannerLabel,
-      wakeStatus: effectiveWakeStatus,
-      wakeLabel,
-      showWakeDisabledNotice,
-      wakeDisabledNotice,
+      ...wakeMeta,
     };
   }
 
@@ -768,10 +1075,7 @@ export function deriveViewModel({
       showDisconnect: false,
       showResumeBanner: false,
       resumeBannerLabel,
-      wakeStatus: effectiveWakeStatus,
-      wakeLabel,
-      showWakeDisabledNotice,
-      wakeDisabledNotice,
+      ...wakeMeta,
     };
   }
 
@@ -788,9 +1092,6 @@ export function deriveViewModel({
     showDisconnect: false,
     showResumeBanner: false,
     resumeBannerLabel,
-    wakeStatus: effectiveWakeStatus,
-    wakeLabel,
-    showWakeDisabledNotice,
-    wakeDisabledNotice,
+    ...wakeMeta,
   };
 }

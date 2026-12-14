@@ -6,6 +6,7 @@ import worker from '../worker.js';
 import {
   DEFAULT_HOME_TITLE,
   DEFAULT_PAGE_TITLE,
+  DEFAULT_THEME,
   FULLSCREEN_TIP_DEFAULT,
   FULLSCREEN_TIP_STANDALONE,
   MAX_SAVED_HOSTS,
@@ -18,6 +19,10 @@ import {
   OLED_SHIFT_MAX_Y,
   OLED_SHIFT_ROWS,
   SAVED_HOSTS_KEY,
+  THEME_COLOR_BLACKOUT,
+  THEME_COLOR_DARK,
+  THEME_COLOR_LIGHT,
+  THEME_PREF_KEY,
   WAKE_DISABLED_NOTICE,
   WAKE_PREF_KEY,
   WAKE_RETRY_DELAYS_MS,
@@ -26,8 +31,10 @@ import {
   canEnterBlackout,
   computePixelShift,
   createBlackoutFullscreenController,
+  createWakeLockController,
   decideWakeReleaseRetry,
   deriveBlackoutState,
+  deriveThemeToggleMeta,
   deriveViewModel,
   exitFullscreenSafe,
   extractDeviceName,
@@ -40,17 +47,22 @@ import {
   isFullscreenActive,
   isFullscreenSupported,
   isStandaloneDisplayMode,
+  normalizeTheme,
   parsePairingInput,
   readAutoBlackoutPref,
   readKeepAwakePref,
   readSavedHosts,
+  readThemePref,
   removeSavedHost,
   renderConnectedHost,
   requestFullscreenSafe,
   smoothLevel,
+  themeColorForState,
+  toggleTheme,
   upsertSavedHost,
   writeAutoBlackoutPref,
   writeKeepAwakePref,
+  writeThemePref,
 } from '../public/ui-state.js';
 
 test('host-info formats the hostname and the first valid LAN IPv4 address', () => {
@@ -162,10 +174,10 @@ test('deriveViewModel enforces clear button labels across every connection state
 
   const suspendedAudio = deriveViewModel({ phase: 'connected', needsAudioGesture: true });
   assert.equal(suspendedAudio.showResumeBanner, true);
-  assert.equal(suspendedAudio.resumeBannerLabel, '轻点一下，开启麦克风并保持常亮');
+  assert.equal(suspendedAudio.resumeBannerLabel, '轻点一下，开启麦克风并激活屏幕常亮');
 
   const gestureOnly = deriveViewModel({ phase: 'gesture', hasConnectedOnce: false });
-  assert.equal(gestureOnly.primaryLabel, '轻点一下，开启麦克风并保持常亮');
+  assert.equal(gestureOnly.primaryLabel, '轻点一下，开启麦克风并激活屏幕常亮');
   assert.equal(gestureOnly.primaryVariant, 'attention');
 
   const disconnectedBeforeConnect = deriveViewModel({ phase: 'disconnected', hasConnectedOnce: false });
@@ -326,15 +338,16 @@ test('keep-awake preference defaults to enabled, uses its own key, and survives 
   assert.equal(writeKeepAwakePref(throwingStorage, false), false);
 });
 
-test('deriveViewModel handles keepAwakeEnabled, wakeStatus labels, and decouples from OLED blackout', () => {
+test('deriveViewModel handles keepAwakeEnabled, wakeStatus labels, retry affordance, and decouples from OLED blackout', () => {
   const wakeActive = deriveViewModel({
     phase: 'connected',
     keepAwakeEnabled: true,
     wakeStatus: 'active',
   });
   assert.equal(wakeActive.wakeStatus, 'active');
-  assert.equal(wakeActive.wakeLabel, '已开启常亮');
+  assert.equal(wakeActive.wakeLabel, '屏幕常亮已开启');
   assert.equal(wakeActive.showWakeDisabledNotice, false);
+  assert.equal(wakeActive.showWakeRetryButton, false);
   assert.equal(wakeActive.showResumeBanner, false);
   assert.equal(wakeActive.showBlackoutButton, true);
 
@@ -345,8 +358,31 @@ test('deriveViewModel handles keepAwakeEnabled, wakeStatus labels, and decouples
     wakeStatus: 'needs-gesture',
   });
   assert.equal(wakeGesture.wakeStatus, 'needs-gesture');
+  assert.equal(wakeGesture.wakeLabel, '需轻点激活');
+  assert.equal(wakeGesture.showWakeRetryButton, true);
+  assert.equal(wakeGesture.wakeRetryLabel, '轻点激活屏幕常亮');
   assert.equal(wakeGesture.showResumeBanner, true);
-  assert.equal(wakeGesture.resumeBannerLabel, '轻点一下，启用防锁屏常亮');
+  assert.equal(wakeGesture.resumeBannerLabel, '轻点一下，激活屏幕常亮（防锁屏断麦）');
+
+  const wakeUnavailable = deriveViewModel({
+    phase: 'connected',
+    keepAwakeEnabled: true,
+    needsWakeGesture: false,
+    wakeStatus: 'unavailable',
+  });
+  assert.equal(wakeUnavailable.wakeStatus, 'unavailable');
+  assert.equal(wakeUnavailable.wakeLabel, '常亮未生效，可轻点重试');
+  assert.equal(wakeUnavailable.showWakeRetryButton, true);
+  assert.equal(wakeUnavailable.wakeRetryLabel, '重新尝试开启屏幕常亮');
+  assert.equal(wakeUnavailable.showBlackoutButton, true);
+
+  const wakeUnsupported = deriveViewModel({
+    phase: 'connected',
+    keepAwakeEnabled: true,
+    wakeStatus: 'unsupported',
+  });
+  assert.equal(wakeUnsupported.wakeLabel, '浏览器不支持常亮');
+  assert.equal(wakeUnsupported.showWakeRetryButton, false);
 
   const wakeDisabled = deriveViewModel({
     phase: 'connected',
@@ -357,6 +393,7 @@ test('deriveViewModel handles keepAwakeEnabled, wakeStatus labels, and decouples
   assert.equal(wakeDisabled.wakeStatus, 'disabled');
   assert.equal(wakeDisabled.wakeLabel, '已关闭');
   assert.equal(wakeDisabled.showWakeDisabledNotice, true);
+  assert.equal(wakeDisabled.showWakeRetryButton, false);
   assert.equal(wakeDisabled.wakeDisabledNotice, WAKE_DISABLED_NOTICE);
   assert.equal(wakeDisabled.showResumeBanner, false);
   // Disabling keep-awake must not block OLED blackout availability.
@@ -406,6 +443,196 @@ test('deriveViewModel handles keepAwakeEnabled, wakeStatus labels, and decouples
   });
   assert.equal(blackoutDisabled.shouldAutoArm, false);
   assert.equal(wakeActive.wakeStatus, 'active');
+});
+
+test('createWakeLockController queues gesture retries during wakePending, avoids unavailable lockout, and honors visibility/pref', async () => {
+  function makeLock() {
+    const listeners = new Map();
+    const lock = {
+      released: false,
+      addEventListener(type, fn) {
+        listeners.set(type, fn);
+      },
+      release() {
+        lock.released = true;
+        return Promise.resolve();
+      },
+      triggerRelease() {
+        lock.released = true;
+        listeners.get('release')?.();
+      },
+    };
+    return lock;
+  }
+
+  // 1. Explicit fromGesture:true click arriving while wakePending is NOT swallowed; runs right after pending fails.
+  let session = { needsWakeGesture: false };
+  let visible = true;
+  let callCount = 0;
+  let rejectFirst;
+  const secondLock = makeLock();
+  const ctrl = createWakeLockController({
+    enabled: true,
+    getSession: () => session,
+    isVisible: () => visible,
+    hasWakeLockApi: () => true,
+    requestWakeLock: () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return new Promise((_resolve, reject) => { rejectFirst = reject; });
+      }
+      return Promise.resolve(secondLock);
+    },
+  });
+
+  const firstAttempt = ctrl.request({ fromGesture: false, resetRetries: true });
+  assert.equal(ctrl.pending, true);
+  // Explicit click arrives while first auto request is still pending.
+  await ctrl.request({ fromGesture: true, resetRetries: true });
+  assert.equal(callCount, 1, 'must wait for in-flight request instead of racing duplicate calls');
+
+  // First auto request fails with NotAllowedError -> queued gesture retry fires automatically and succeeds!
+  rejectFirst(Object.assign(new Error('not allowed'), { name: 'NotAllowedError' }));
+  await firstAttempt;
+  // Let microtask for queued retry finish.
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(callCount, 2, 'queued fromGesture retry must execute once pending request fails');
+  assert.equal(ctrl.status, 'active');
+  assert.equal(ctrl.active, true);
+  assert.equal(session.needsWakeGesture, false);
+
+  // 2. When pending request succeeds, queued gesture retry is skipped cleanly.
+  ctrl.release();
+  let resolveSlow;
+  let slowCalls = 0;
+  const slowLock = makeLock();
+  const ctrl2 = createWakeLockController({
+    enabled: true,
+    getSession: () => session,
+    isVisible: () => true,
+    hasWakeLockApi: () => true,
+    requestWakeLock: () => {
+      slowCalls += 1;
+      return new Promise(resolve => { resolveSlow = () => resolve(slowLock); });
+    },
+  });
+  const p2 = ctrl2.request({ fromGesture: false });
+  await ctrl2.request({ fromGesture: true });
+  resolveSlow();
+  await p2;
+  await Promise.resolve();
+  assert.equal(slowCalls, 1, 'should not re-request when in-flight request already acquired lock');
+  assert.equal(ctrl2.status, 'active');
+
+  // 3. Gesture failure -> unavailable does NOT lock out subsequent clicks!
+  let attempt = 0;
+  const recoveredLock = makeLock();
+  const ctrl3 = createWakeLockController({
+    enabled: true,
+    getSession: () => session,
+    isVisible: () => visible,
+    hasWakeLockApi: () => true,
+    requestWakeLock: () => {
+      attempt += 1;
+      if (attempt === 1) return Promise.reject(Object.assign(new Error('low power'), { name: 'NotAllowedError' }));
+      return Promise.resolve(recoveredLock);
+    },
+  });
+  await ctrl3.request({ fromGesture: true, resetRetries: true });
+  assert.equal(ctrl3.status, 'unavailable');
+  assert.equal(session.needsWakeGesture, false);
+  // Subsequent explicit click via handleGesture('click') retries and recovers to active!
+  assert.equal(ctrl3.handleGesture('click'), true);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(attempt, 2);
+  assert.equal(ctrl3.status, 'active');
+  assert.equal(ctrl3.active, true);
+
+  // 4. Visibility change back to foreground retries automatically when enabled, and stays disabled when pref is off.
+  recoveredLock.triggerRelease();
+  visible = false;
+  ctrl3.handleVisibilityChange(false);
+  visible = true;
+  ctrl3.handleVisibilityChange(true);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(attempt, 3);
+  assert.equal(ctrl3.status, 'active');
+
+  ctrl3.setEnabled(false);
+  assert.equal(ctrl3.status, 'disabled');
+  assert.equal(ctrl3.active, false);
+  const beforeHidden = attempt;
+  ctrl3.handleVisibilityChange(true);
+  await Promise.resolve();
+  assert.equal(attempt, beforeHidden, 'disabled preference must never auto-retry on visibilitychange');
+  assert.equal(ctrl3.handleGesture('click'), false);
+
+  // 5. Unsupported API sets unsupported status and ignores gesture clicks safely.
+  const ctrlUnsupported = createWakeLockController({
+    enabled: true,
+    getSession: () => session,
+    isVisible: () => true,
+    hasWakeLockApi: () => false,
+  });
+  await ctrlUnsupported.request({ fromGesture: true });
+  assert.equal(ctrlUnsupported.status, 'unsupported');
+  assert.equal(ctrlUnsupported.handleGesture('click'), false);
+});
+
+test('theme preference defaults to dark, toggles cleanly, persists safely, and keeps OLED blackout pure black', () => {
+  assert.equal(THEME_PREF_KEY, 'mypeless.theme');
+  assert.equal(DEFAULT_THEME, 'dark');
+  assert.equal(THEME_COLOR_BLACKOUT, '#000000');
+
+  assert.equal(normalizeTheme('light'), 'light');
+  assert.equal(normalizeTheme('dark'), 'dark');
+  assert.equal(normalizeTheme('system'), 'dark');
+  assert.equal(normalizeTheme(null), 'dark');
+
+  assert.equal(toggleTheme('dark'), 'light');
+  assert.equal(toggleTheme('light'), 'dark');
+  assert.equal(toggleTheme('unexpected'), 'light');
+
+  const store = new Map();
+  const fakeStorage = {
+    getItem: key => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => { store.set(key, String(value)); },
+  };
+  assert.equal(readThemePref(fakeStorage), 'dark');
+  assert.equal(writeThemePref(fakeStorage, 'light'), true);
+  assert.equal(store.get(THEME_PREF_KEY), 'light');
+  assert.equal(readThemePref(fakeStorage), 'light');
+  assert.equal(writeThemePref(fakeStorage, 'dark'), true);
+  assert.equal(readThemePref(fakeStorage), 'dark');
+
+  const broken = {
+    getItem() { throw new Error('SecurityError'); },
+    setItem() { throw new Error('QuotaExceededError'); },
+  };
+  assert.equal(readThemePref(broken), 'dark');
+  assert.equal(readThemePref(null), 'dark');
+  assert.equal(writeThemePref(broken, 'light'), false);
+
+  assert.equal(themeColorForState({ theme: 'dark', blackout: false }), THEME_COLOR_DARK);
+  assert.equal(themeColorForState({ theme: 'light', blackout: false }), THEME_COLOR_LIGHT);
+  // Critical invariant: OLED blackout ALWAYS uses #000000 in both light and dark themes.
+  assert.equal(themeColorForState({ theme: 'light', blackout: true }), '#000000');
+  assert.equal(themeColorForState({ theme: 'dark', blackout: true }), '#000000');
+
+  const darkMeta = deriveThemeToggleMeta('dark');
+  assert.equal(darkMeta.theme, 'dark');
+  assert.equal(darkMeta.nextTheme, 'light');
+  assert.equal(darkMeta.shortLabel, '浅色');
+  assert.match(darkMeta.ariaLabel, /浅色/);
+
+  const lightMeta = deriveThemeToggleMeta('light');
+  assert.equal(lightMeta.theme, 'light');
+  assert.equal(lightMeta.nextTheme, 'dark');
+  assert.equal(lightMeta.shortLabel, '深色');
+  assert.match(lightMeta.ariaLabel, /深色/);
 });
 
 test('decideWakeReleaseRetry retries foreground releases with backoff and guards against infinite loops', () => {
@@ -542,7 +769,13 @@ test('public assets stay CSP-safe and preserve LAN-only protocol invariants', ()
   assert.match(html, /保持屏幕常亮（防锁屏断麦）/);
   assert.match(html, /id="wake-auto"[^>]*type="checkbox"[^>]*role="switch"[^>]*checked/);
   assert.match(html, /id="wake"[^>]*data-wake="idle"/);
+  assert.match(html, /id="wake-retry"/);
   assert.match(html, /id="wake-disabled-note"/);
+  assert.match(html, /id="header-theme"[^>]*data-theme-toggle/);
+  assert.match(html, /id="topbar-theme"[^>]*data-theme-toggle/);
+  assert.match(html, /data-edge-scroll="false"/);
+  assert.match(html, /右缘单指滚动/);
+  assert.doesNotMatch(html, /data-edge-volume|右缘调音量/);
   assert.equal((html.match(/id="wake"/g) ?? []).length, 1, 'wake status badge must appear only once');
   const infoCardMatch = html.match(/<section class="card info-card"[\s\S]*?<\/section>/);
   assert.ok(infoCardMatch, 'info-card section must exist');
@@ -551,9 +784,15 @@ test('public assets stay CSP-safe and preserve LAN-only protocol invariants', ()
   assert.match(html, /立即黑屏/);
   assert.match(html, /id="oled-overlay"/);
   assert.match(html, /轻点任意位置唤醒/);
+  assert.match(css, /html\[data-theme="light"\]/);
+  assert.match(css, /html\[data-theme\]\.oled-blackout/);
+  assert.match(css, /data-edge-scroll="true"/);
+  assert.doesNotMatch(css, /data-edge-volume/);
   assert.match(css, /#000000/);
   assert.doesNotMatch(app, /\.style\./, 'app.js should avoid inline style mutations for strict CSP compatibility');
   assert.doesNotMatch(app, /\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/, 'app.js must never inject HTML strings');
+  const uiStateMod = readFileSync(new URL('../public/ui-state.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(uiStateMod, /\.style\.|\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/, 'ui-state.js must stay pure and CSP/XSS-safe');
   const captionMod = readFileSync(new URL('../public/caption.js', import.meta.url), 'utf8');
   assert.doesNotMatch(captionMod, /\.style\.|\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/, 'caption.js must stay pure and CSP/XSS-safe');
   assert.match(app, /fullscreenchange/);

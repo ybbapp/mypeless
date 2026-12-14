@@ -215,14 +215,14 @@ test('two-finger tap emits single right click and two-finger slide scrolls with 
   assert.ok(scrolls.every(s => s.dy < 0), 'traditional scroll down must invert to dy < 0');
 });
 
-test('second finger brief tap after single-finger move or edge slide does not trigger right click', () => {
+test('second finger brief tap after single-finger move or edge scroll does not trigger right click', () => {
   const clicks = [];
   const moves = [];
-  const volumes = [];
+  const scrolls = [];
   const ctrl = createTrackpadController({
     onClick: (button, count) => clicks.push({ button, count }),
     onMove: (dx, dy) => moves.push({ dx, dy }),
-    onVolumeStep: (action, meta) => volumes.push({ action, label: meta.label }),
+    onScroll: (dx, dy) => scrolls.push({ dx, dy }),
   });
 
   // 1. Single finger slides past tap threshold (entering 'move'), then second finger taps and lifts.
@@ -234,14 +234,14 @@ test('second finger brief tap after single-finger move or edge slide does not tr
   ctrl.pointerUp({ id: 1, x: 130, y: 200, time: 110 });
   assert.deepEqual(clicks, [], 'must not emit mouse-click(right) after single-finger slide');
 
-  // 2. Right-edge volume slide followed by stray second finger tap also suppresses right click.
+  // 2. Right-edge vertical scroll followed by stray second finger tap also suppresses right click.
   ctrl.pointerDown({ id: 3, x: 345, y: 240, time: 300, bounds: BOUNDS });
   ctrl.pointerMove({ id: 3, x: 345, y: 210, time: 320 });
-  assert.equal(volumes.length, 1);
+  assert.equal(scrolls.length, 1);
   ctrl.pointerDown({ id: 4, x: 150, y: 210, time: 340, bounds: BOUNDS });
   ctrl.pointerUp({ id: 4, x: 150, y: 210, time: 380 });
   ctrl.pointerUp({ id: 3, x: 345, y: 210, time: 400 });
-  assert.deepEqual(clicks, [], 'must not emit mouse-click(right) after edge-volume slide');
+  assert.deepEqual(clicks, [], 'must not emit mouse-click(right) after edge-scroll slide');
 
   // 3. Subsequent clean two-finger tap without prior single-finger slide still emits right click.
   ctrl.pointerDown({ id: 5, x: 120, y: 200, time: 600, bounds: BOUNDS });
@@ -251,35 +251,69 @@ test('second finger brief tap after single-finger move or edge slide does not tr
   assert.deepEqual(clicks, [{ button: 'right', count: 1 }]);
 });
 
-test('right-edge 28px strip triggers media vol-up/vol-down steps without moving pointer', () => {
-  const volumes = [];
+test('right-edge 28px strip performs smooth single-finger vertical scroll respecting naturalScroll without moving pointer', () => {
+  const sched = createFakeScheduler();
+  const scrolls = [];
   const moves = [];
+  const clicks = [];
+  const states = [];
   const ctrl = createTrackpadController({
+    naturalScroll: true,
     onMove: (dx, dy) => moves.push({ dx, dy }),
-    onVolumeStep: (action, meta) => volumes.push({ action, label: meta.label }),
+    onScroll: (dx, dy) => scrolls.push({ dx, dy }),
+    onClick: (button, count) => clicks.push({ button, count }),
+    onStateChange: s => states.push(s),
+    scheduleTimer: sched.scheduleTimer,
+    clearTimer: sched.clearTimer,
   });
 
-  // Touch inside rightmost 28px strip (x = 345 in width 360).
+  // Touch inside rightmost 28px strip (x = 345 in width 360) and slide up then down.
   ctrl.pointerDown({ id: 1, x: 345, y: 250, time: 0, bounds: BOUNDS });
-  ctrl.pointerMove({ id: 1, x: 345, y: 200, time: 30 }); // -50px -> 2 steps of vol-up (22px each)
-  ctrl.pointerMove({ id: 1, x: 345, y: 230, time: 60 }); // +30px (with -6 leftover = +24) -> 1 step vol-down
-  ctrl.pointerUp({ id: 1, x: 345, y: 230, time: 80 });
+  ctrl.pointerMove({ id: 1, x: 345, y: 230, time: 16 }); // -20px -> naturalScroll=true => dy = -20
+  assert.equal(states.at(-1).edgeScroll, true);
+  assert.equal(states.at(-1).scrolling, true);
+  assert.equal(states.at(-1).mode, 'edge-scroll');
+  ctrl.pointerMove({ id: 1, x: 344, y: 215, time: 32 }); // -15px (slight horizontal drift stays pure vertical scroll)
+  ctrl.pointerMove({ id: 1, x: 346, y: 245, time: 48 }); // +30px => dy = +30
+  ctrl.pointerUp({ id: 1, x: 346, y: 245, time: 64 });
 
+  assert.equal(moves.length, 0, 'right-edge vertical scroll must never move pointer');
+  assert.equal(clicks.length, 0);
+  assert.deepEqual(scrolls, [
+    { dx: 0, dy: -20 },
+    { dx: 0, dy: -15 },
+    { dx: 0, dy: 30 },
+  ]);
+  assert.equal(states.at(-1).edgeScroll, false);
+  assert.equal(states.at(-1).scrolling, false);
+
+  // naturalScroll=false reverses right-edge scroll direction.
+  scrolls.length = 0;
+  ctrl.setNaturalScroll(false);
+  ctrl.pointerDown({ id: 2, x: 350, y: 200, time: 100, bounds: BOUNDS });
+  ctrl.pointerMove({ id: 2, x: 350, y: 224, time: 116 }); // +24px -> inverted => dy = -24
+  ctrl.pointerMove({ id: 2, x: 350, y: 210, time: 132 }); // -14px -> inverted => dy = +14
+  ctrl.pointerUp({ id: 2, x: 350, y: 210, time: 148 });
   assert.equal(moves.length, 0);
-  assert.deepEqual(volumes, [
-    { action: 'vol-up', label: '音量 +' },
-    { action: 'vol-up', label: '音量 +' },
-    { action: 'vol-down', label: '音量 -' },
+  assert.deepEqual(scrolls, [
+    { dx: 0, dy: -24 },
+    { dx: 0, dy: 14 },
   ]);
 
-  // Swiping horizontally out of the right edge enters normal cursor move instead of volume.
-  volumes.length = 0;
-  ctrl.pointerDown({ id: 2, x: 350, y: 200, time: 200, bounds: BOUNDS });
-  ctrl.pointerMove({ id: 2, x: 320, y: 200, time: 220 });
-  ctrl.pointerUp({ id: 2, x: 320, y: 200, time: 240 });
-  assert.equal(volumes.length, 0);
+  // Swiping horizontally out of the right edge enters normal cursor move instead of edge scroll.
+  scrolls.length = 0;
+  ctrl.pointerDown({ id: 3, x: 350, y: 200, time: 200, bounds: BOUNDS });
+  ctrl.pointerMove({ id: 3, x: 320, y: 200, time: 220 });
+  ctrl.pointerUp({ id: 3, x: 320, y: 200, time: 240 });
+  assert.equal(scrolls.length, 0);
   assert.equal(moves.length, 1);
   assert.ok(moves[0].dx < 0);
+
+  // Quick tap inside the right edge still acts as a normal left click.
+  ctrl.pointerDown({ id: 4, x: 345, y: 200, time: 300, bounds: BOUNDS });
+  ctrl.pointerUp({ id: 4, x: 345, y: 201, time: 360 });
+  sched.flushAll();
+  assert.deepEqual(clicks, [{ button: 'left', count: 1 }]);
 });
 
 test('input frame coalescer merges deltas at 60Hz and drops when closed or backpressured', () => {

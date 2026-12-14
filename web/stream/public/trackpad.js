@@ -2,7 +2,6 @@ export const DEFAULT_TRACKPAD_SENSITIVITY = 1.0;
 export const MIN_TRACKPAD_SENSITIVITY = 0.4;
 export const MAX_TRACKPAD_SENSITIVITY = 2.5;
 export const DEFAULT_EDGE_WIDTH_PX = 28;
-export const DEFAULT_VOLUME_STEP_PX = 22;
 export const DEFAULT_TAP_MOVE_THRESHOLD_PX = 6;
 export const DEFAULT_TAP_MAX_DURATION_MS = 240;
 export const DEFAULT_DOUBLE_TAP_WINDOW_MS = 220;
@@ -179,7 +178,7 @@ export function createInputFrameCoalescer({
 
 /**
  * Pure gesture state machine for single-finger move/tap/double-tap/tap-and-drag,
- * two-finger tap/scroll (with natural scroll option), and right-edge volume slider.
+ * two-finger tap/scroll (with natural scroll option), and right-edge single-finger vertical scroll.
  */
 export function createTrackpadController({
   onMove = () => {},
@@ -187,13 +186,11 @@ export function createTrackpadController({
   onClick = () => {},
   onMouseDown = () => {},
   onMouseUp = () => {},
-  onVolumeStep = () => {},
   onStateChange = () => {},
   onActivity = () => {},
   sensitivity = DEFAULT_TRACKPAD_SENSITIVITY,
   naturalScroll = true,
   edgeWidthPx = DEFAULT_EDGE_WIDTH_PX,
-  volumeStepPx = DEFAULT_VOLUME_STEP_PX,
   tapMoveThresholdPx = DEFAULT_TAP_MOVE_THRESHOLD_PX,
   tapMaxDurationMs = DEFAULT_TAP_MAX_DURATION_MS,
   doubleTapWindowMs = DEFAULT_DOUBLE_TAP_WINDOW_MS,
@@ -208,7 +205,7 @@ export function createTrackpadController({
   let currentNaturalScroll = Boolean(naturalScroll);
   const pointers = new Map();
 
-  let mode = 'idle'; // 'idle' | 'tap-candidate' | 'second-tap-candidate' | 'move' | 'dragging' | 'edge-volume' | 'two-finger' | 'cooldown'
+  let mode = 'idle'; // 'idle' | 'tap-candidate' | 'second-tap-candidate' | 'move' | 'dragging' | 'edge-scroll' | 'two-finger' | 'cooldown'
   let activePointerId = null;
   let startX = 0;
   let startY = 0;
@@ -217,7 +214,6 @@ export function createTrackpadController({
   let downTime = 0;
   let lastMoveTime = 0;
   let startedInEdge = false;
-  let edgeAccumY = 0;
 
   let pendingTap = null; // { x, y, time }
   let pendingTapTimer = null;
@@ -258,8 +254,8 @@ export function createTrackpadController({
     onStateChange({
       touching: pointers.size > 0,
       dragging: mode === 'dragging',
-      scrolling: mode === 'two-finger' && twoFingerMoved,
-      edgeVolume: mode === 'edge-volume',
+      scrolling: (mode === 'two-finger' && twoFingerMoved) || mode === 'edge-scroll',
+      edgeScroll: mode === 'edge-scroll',
       pointerCount: pointers.size,
       mode,
     });
@@ -290,15 +286,11 @@ export function createTrackpadController({
     emitState();
   }
 
-  function consumeEdgeVolumeSteps(deltaY) {
-    edgeAccumY += deltaY;
-    while (edgeAccumY <= -volumeStepPx) {
-      edgeAccumY += volumeStepPx;
-      onVolumeStep('vol-up', { direction: 'up', label: '音量 +' });
-    }
-    while (edgeAccumY >= volumeStepPx) {
-      edgeAccumY -= volumeStepPx;
-      onVolumeStep('vol-down', { direction: 'down', label: '音量 -' });
+  function emitEdgeScroll(deltaY) {
+    if (!Number.isFinite(deltaY) || deltaY === 0) return;
+    const scrollDy = roundDelta(currentNaturalScroll ? deltaY : -deltaY);
+    if (scrollDy !== 0) {
+      onScroll(0, scrollDy);
     }
   }
 
@@ -425,7 +417,7 @@ export function createTrackpadController({
       if (pointers.size === 2 && mode !== 'cooldown') {
         const firstMovedDist = activePointerId !== null ? Math.hypot(lastX - startX, lastY - startY) : 0;
         const preMoved = mode === 'move'
-          || mode === 'edge-volume'
+          || mode === 'edge-scroll'
           || mode === 'dragging'
           || firstMovedDist >= tapMoveThresholdPx;
         clearDragHoldTimer();
@@ -462,7 +454,6 @@ export function createTrackpadController({
       lastY = y;
       downTime = time;
       lastMoveTime = time;
-      edgeAccumY = 0;
 
       if (pendingTap) {
         const dtSinceTap = time - pendingTap.time;
@@ -531,10 +522,9 @@ export function createTrackpadController({
         if (totalDist < tapMoveThresholdPx) return;
 
         if (startedInEdge && Math.abs(totalDy) >= Math.abs(totalDx)) {
-          mode = 'edge-volume';
-          edgeAccumY = 0;
+          mode = 'edge-scroll';
           emitState();
-          consumeEdgeVolumeSteps(totalDy);
+          emitEdgeScroll(totalDy);
           return;
         }
 
@@ -555,8 +545,8 @@ export function createTrackpadController({
         return;
       }
 
-      if (mode === 'edge-volume') {
-        consumeEdgeVolumeSteps(rawDy);
+      if (mode === 'edge-scroll') {
+        emitEdgeScroll(rawDy);
         return;
       }
 
