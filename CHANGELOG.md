@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1
+
+Automated GitHub Releases packaging & signed update pipeline, complete update archives including `mypeless-speech-helper`, and visible version displays across CLI, desktop, web, and mobile.
+
+- **Signed Update Archives with Speech Helper (`scripts/package-macos.sh`, `scripts/sign-update-manifest.go`, `scripts/release-macos-github.sh`)**: Re-packs and re-signs `mypeless-<version>-darwin-arm64.tar.gz` and `update-darwin-arm64.json` after embedding `mypeless-speech-helper`, and automates atomic GitHub Release publishing.
+- **In-App & CLI Version Visibility**: Shows version info in CLI (`--version`), macOS sidebar & Settings About card, Windows title bar, Web pairing/remote pages, and mobile app.
+
 ## 0.2.0
 
 Multi-platform expansion, Mac-grade adaptive trackpad physics & haptics, multi-host cluster routing, personal vocabulary auto-learning, iCloud sync, system proxy support, and silent background auto-updates. 多端扩展、类 Mac 自适应触控物理与震动反馈、多主机集群划边跨屏、个人语音词库自动学习、iCloud 多设备同步、系统代理自动适配与后台静默更新。

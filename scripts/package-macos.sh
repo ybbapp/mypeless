@@ -52,6 +52,14 @@ resolve_codesign_identity() {
 version=$(plutil -extract version raw mygo.json)
 arch=$(go env GOHOSTARCH)
 
+if [[ -z "${MYGO_UPDATER_PRIVATE_KEY:-}" ]]; then
+    updater_key_file="${XDG_CONFIG_HOME:-$HOME/.config}/mypeless/update-keys/mygo-update.key"
+    if [[ -f "$updater_key_file" ]]; then
+        MYGO_UPDATER_PRIVATE_KEY="$(cat "$updater_key_file")"
+        export MYGO_UPDATER_PRIVATE_KEY
+    fi
+fi
+
 sign_identity=""
 if [[ "${ALLOW_ADHOC_SIGN:-0}" == "1" && ( -z "${CODESIGN_IDENTITY:-}" || "${CODESIGN_IDENTITY:-}" == "-" ) ]]; then
     sign_identity="-"
@@ -98,6 +106,12 @@ if command -v swiftc >/dev/null && [[ ${sdk%%.*} =~ ^[0-9]+$ ]] && (( ${sdk%%.*}
     hdiutil create -ov -format UDZO -volname Mypeless -srcfolder "$stage" "$dmg"
     if [[ "$sign_identity" != "-" ]]; then
         codesign --force --timestamp --sign "$sign_identity" "$dmg"
+    fi
+    update_archive="$package_dir/mypeless-${version}-darwin-${arch}.tar.gz"
+    update_manifest="$package_dir/update-darwin-${arch}.json"
+    if [[ -n "${MYGO_UPDATER_PRIVATE_KEY:-}" && -f "$update_manifest" ]]; then
+        COPYFILE_DISABLE=1 tar -C "$package_dir" -czf "$update_archive" Mypeless.app
+        go run scripts/sign-update-manifest.go "$update_manifest" "$update_archive" mygo.json
     fi
 fi
 codesign --verify --deep --strict --verbose=2 "$app"
