@@ -5,16 +5,24 @@ import {
   DEFAULT_APP_SWITCH_STEP_PX,
   DEFAULT_DOUBLE_TAP_WINDOW_MS,
   DEFAULT_DRAG_HOLD_MS,
+  DEFAULT_HOST_SCREEN,
   DEFAULT_INPUT_MAX_BUFFERED_BYTES,
   DEFAULT_TRACKPAD_SENSITIVITY,
+  FAST_SPEED_THRESHOLD_PX_S,
+  MAX_COALESCED_DELTA_PX,
+  MAX_EVENT_DELTA_PX,
   MAX_TRACKPAD_SENSITIVITY,
   MIN_TRACKPAD_SENSITIVITY,
+  MOVE_COAST_MIN_SPEED_PX_S,
+  SLOW_SPEED_THRESHOLD_PX_S,
   clampSensitivity,
   computePointerAcceleration,
   computePointerDelta,
   createInputFrameCoalescer,
+  createSubPixelAccumulator,
   createTrackpadController,
   detectCardinalDirection,
+  normalizeHostScreen,
 } from '../public/trackpad.js';
 
 function createFakeScheduler() {
@@ -53,13 +61,28 @@ test('acceleration curve, deadzone debounce, and sensitivity clamping', () => {
   // Deadzone suppresses micro-jitter.
   assert.deepEqual(computePointerDelta(0.1, -0.1, 16, 1.0), { dx: 0, dy: 0, suppressed: true });
 
-  // Slow movement has sub-1.0 / near-1.0 precision gain; fast movement scales up smoothly.
+  // Slow movement (< 65 px/s) uses macOS-style 0.45~0.75 precision gain;
+  // fast movement (> 420 px/s) scales nonlinearly beyond the legacy 3.5x linear cap
+  // so a single flick on a phone pad can traverse an entire desktop display.
+  const zeroAccel = computePointerAcceleration(0);
   const slowAccel = computePointerAcceleration(30);
+  const slowBoundary = computePointerAcceleration(SLOW_SPEED_THRESHOLD_PX_S);
   const midAccel = computePointerAcceleration(300);
+  const fastBoundary = computePointerAcceleration(FAST_SPEED_THRESHOLD_PX_S);
   const fastAccel = computePointerAcceleration(1200);
-  assert.ok(slowAccel >= 0.7 && slowAccel < 1.0, `slowAccel=${slowAccel}`);
-  assert.ok(midAccel > slowAccel && midAccel > 1.2, `midAccel=${midAccel}`);
-  assert.ok(fastAccel > midAccel && fastAccel <= 3.5, `fastAccel=${fastAccel}`);
+  assert.equal(zeroAccel, 0.45);
+  assert.ok(slowAccel > 0.45 && slowAccel < 0.75, `slowAccel=${slowAccel}`);
+  assert.ok(Math.abs(slowBoundary - 0.75) < 0.001, `slowBoundary=${slowBoundary}`);
+  assert.ok(midAccel > slowBoundary && midAccel < fastBoundary, `midAccel=${midAccel}`);
+  assert.ok(fastAccel > fastBoundary && fastAccel > 6.0, `fastAccel=${fastAccel}`);
+
+  // Curve is strictly monotonic across all three speed regimes.
+  let prev = computePointerAcceleration(0);
+  for (const v of [10, 30, 64, 65, 120, 250, 420, 600, 900, 1400, 2000]) {
+    const cur = computePointerAcceleration(v);
+    assert.ok(cur > prev, `expected monotonic curve at ${v}px/s: ${cur} <= ${prev}`);
+    prev = cur;
+  }
 
   const slowDelta = computePointerDelta(2, 0, 32, 1.0);
   const fastDelta = computePointerDelta(20, 0, 16, 1.0);
@@ -71,6 +94,12 @@ test('acceleration curve, deadzone debounce, and sensitivity clamping', () => {
   const normal = computePointerDelta(4, -2, 16, 1.0);
   assert.ok(Math.abs(doubled.dx - normal.dx * 2) <= 0.02);
   assert.ok(Math.abs(doubled.dy - normal.dy * 2) <= 0.02);
+
+  // Extreme single-event deltas are clamped below the host 400px single-frame ceiling.
+  const huge = computePointerDelta(120, 90, 8, 1.0, 0.25, { hostScreenWidth: 3840, padWidth: 180 });
+  assert.ok(Math.hypot(huge.dx, huge.dy) <= MAX_EVENT_DELTA_PX + 0.05);
+  assert.ok(MAX_EVENT_DELTA_PX < 400);
+  assert.ok(MAX_COALESCED_DELTA_PX < 400);
 });
 
 test('single-finger move emits accelerated deltas and resets OLED activity', () => {
@@ -95,6 +124,7 @@ test('single-finger move emits accelerated deltas and resets OLED activity', () 
   assert.ok(moves[0].dx > 0 && moves[0].dy < 0);
   assert.ok(moves[1].dx > 0 && moves[1].dy < 0);
   assert.ok(activities >= 5);
+  ctrl.reset();
 });
 
 test('single-finger tap emits left click and double-tap emits count:2 without stray single click', () => {
@@ -483,4 +513,232 @@ test('single-finger long-press enters app-switch mode and horizontal swipe steps
     ['start'],
     ['end', { cancelled: true, steps: 0 }],
   ]);
+});
+
+test('screen-adaptive physics covers 1920px, 2560px, and 4K displays in one fast 180px swipe without exceeding frame cap', () => {
+  assert.deepEqual(normalizeHostScreen(null), DEFAULT_HOST_SCREEN);
+  assert.deepEqual(normalizeHostScreen({ width: 3840, height: 2160 }), { width: 3840, height: 2160 });
+  assert.deepEqual(normalizeHostScreen({ width: 99999, height: 99999 }), { width: 15360, height: 8640 });
+
+  for (const screen of [
+    { width: 1920, height: 1080, padBounds: { left: 0, top: 0, width: 360, height: 420 } },
+    { width: 2560, height: 1440, padBounds: { left: 0, top: 0, width: 360, height: 420 } },
+    { width: 3840, height: 2160, padBounds: { left: 0, top: 0, width: 230, height: 360 } },
+  ]) {
+    const sched = createFakeScheduler();
+    let clock = 0;
+    const moves = [];
+    const ctrl = createTrackpadController({
+      onMove: (dx, dy) => moves.push({ dx, dy }),
+      scheduleTimer: sched.scheduleTimer,
+      clearTimer: sched.clearTimer,
+      now: () => clock,
+    });
+    ctrl.setHostScreen({ width: screen.width, height: screen.height });
+    assert.deepEqual(ctrl.getHostScreen(), { width: screen.width, height: screen.height });
+
+    // Fast 180px horizontal flick over 10 frames (18px / 16ms = 1125 px/s).
+    let x = 20;
+    ctrl.pointerDown({ id: 1, x, y: 180, time: clock, bounds: screen.padBounds });
+    for (let i = 0; i < 10; i++) {
+      x += 18;
+      clock += 16;
+      ctrl.pointerMove({ id: 1, x, y: 180, time: clock });
+    }
+    clock += 12;
+    ctrl.pointerUp({ id: 1, x, y: 180, time: clock });
+
+    // Let ballistic coasting run to completion.
+    let guard = 0;
+    while (sched.pendingCount() > 0 && guard < 60) {
+      clock += 16;
+      sched.flushAll();
+      guard += 1;
+    }
+
+    const totalX = moves.reduce((sum, m) => sum + m.dx, 0);
+    assert.ok(totalX >= screen.width * 0.95, `screen=${screen.width}px expected near full coverage, got ${totalX}`);
+    assert.ok(moves.every(m => Math.hypot(m.dx, m.dy) <= MAX_EVENT_DELTA_PX), 'no event may exceed single-frame safety cap');
+  }
+});
+
+test('sub-pixel residual accumulator preserves slow micro-movements without losing displacement', () => {
+  const acc = createSubPixelAccumulator();
+  let total = 0;
+  for (let i = 0; i < 10; i++) {
+    const out = acc.consume(0.35, -0.25);
+    total += out.dx;
+  }
+  assert.equal(total, 3);
+  assert.ok(Math.abs(acc.getResidual().x - 0.5) < 1e-6);
+  acc.reset();
+  assert.deepEqual(acc.getResidual(), { x: 0, y: 0 });
+
+  // Slow deliberate glide inside trackpad controller (0.8px per 20ms = 40 px/s, gain ~0.62 -> ~0.5px/frame).
+  const sched = createFakeScheduler();
+  const moves = [];
+  const ctrl = createTrackpadController({
+    onMove: (dx, dy) => moves.push({ dx, dy }),
+    scheduleTimer: sched.scheduleTimer,
+    clearTimer: sched.clearTimer,
+  });
+  let x = 100;
+  let t = 0;
+  ctrl.pointerDown({ id: 1, x, y: 180, time: t, bounds: BOUNDS });
+  // Break out of tap threshold slowly.
+  x += 7;
+  t += 160;
+  ctrl.pointerMove({ id: 1, x, y: 180, time: t });
+  const beforeSlow = moves.reduce((s, m) => s + m.dx, 0);
+  // 20 micro-frames of 0.7px each (total 14px raw at 35 px/s).
+  for (let i = 0; i < 20; i++) {
+    x += 0.7;
+    t += 20;
+    ctrl.pointerMove({ id: 1, x, y: 180, time: t });
+  }
+  ctrl.pointerUp({ id: 1, x, y: 180, time: t + 20 });
+  const slowTravel = moves.reduce((s, m) => s + m.dx, 0) - beforeSlow;
+  assert.ok(slowTravel >= 7 && slowTravel <= 10, `expected precise sub-1.0 travel ~8px, got ${slowTravel}`);
+  assert.equal(ctrl.isCoasting(), false, 'slow glide must not trigger coasting');
+});
+
+test('ballistic coasting activates on fast move flicks, stops on Touch-to-Stop, and never affects dragging/tap/app-switch', () => {
+  const sched = createFakeScheduler();
+  let clock = 1000;
+  const moves = [];
+  const states = [];
+  const ctrl = createTrackpadController({
+    onMove: (dx, dy) => moves.push({ dx, dy }),
+    onStateChange: s => states.push(s),
+    scheduleTimer: sched.scheduleTimer,
+    clearTimer: sched.clearTimer,
+    now: () => clock,
+  });
+
+  // 1. Fast flick (>= MOVE_COAST_MIN_SPEED_PX_S) starts coasting and decays smoothly to stop.
+  assert.ok(MOVE_COAST_MIN_SPEED_PX_S >= 500);
+  ctrl.pointerDown({ id: 1, x: 60, y: 200, time: clock, bounds: BOUNDS });
+  ctrl.pointerMove({ id: 1, x: 80, y: 200, time: (clock += 16) });
+  ctrl.pointerMove({ id: 1, x: 100, y: 200, time: (clock += 16) });
+  ctrl.pointerMove({ id: 1, x: 120, y: 200, time: (clock += 16) });
+  const movesBeforeLift = moves.length;
+  ctrl.pointerUp({ id: 1, x: 120, y: 200, time: (clock += 10) });
+
+  assert.equal(ctrl.isCoasting(), true);
+  assert.equal(states.at(-1).coasting, true);
+  assert.equal(states.at(-1).coastingKind, 'move');
+
+  let ticks = 0;
+  while (ctrl.isCoasting() && ticks < 40) {
+    clock += 16;
+    sched.flushAll();
+    ticks += 1;
+  }
+  assert.equal(ctrl.isCoasting(), false);
+  assert.equal(states.at(-1).coasting, false);
+  assert.ok(ticks >= 6 && ticks <= 24, `expected ~180-280ms coasting ticks, got ${ticks}`);
+  const coastMoves = moves.slice(movesBeforeLift);
+  assert.ok(coastMoves.length >= 4, 'coasting should emit multiple decaying move frames');
+  assert.ok(coastMoves[0].dx > coastMoves.at(-1).dx, 'coasting deltas must decay over time');
+
+  // 2. Touch-to-Stop immediately brakes active coasting on fresh pointerDown.
+  moves.length = 0;
+  ctrl.pointerDown({ id: 2, x: 60, y: 200, time: (clock += 100), bounds: BOUNDS });
+  ctrl.pointerMove({ id: 2, x: 95, y: 200, time: (clock += 16) });
+  ctrl.pointerMove({ id: 2, x: 130, y: 200, time: (clock += 16) });
+  ctrl.pointerUp({ id: 2, x: 130, y: 200, time: (clock += 8) });
+  assert.equal(ctrl.isCoasting(), true);
+  const countAtLift = moves.length;
+  // Brake with new touch!
+  ctrl.pointerDown({ id: 3, x: 130, y: 200, time: (clock += 12), bounds: BOUNDS });
+  assert.equal(ctrl.isCoasting(), false, 'pointerDown must immediately brake coasting');
+  // Flush any timers (app-switch hold timer might be armed, but no coasting move should occur).
+  ctrl.pointerUp({ id: 3, x: 130, y: 200, time: (clock += 30) });
+  assert.equal(moves.length, countAtLift, 'Touch-to-Stop must prevent any further coasting moves');
+  ctrl.reset();
+
+  // 3. Swipe then pause > 55ms before lifting must NOT coast.
+  ctrl.pointerDown({ id: 4, x: 60, y: 200, time: (clock += 200), bounds: BOUNDS });
+  ctrl.pointerMove({ id: 4, x: 100, y: 200, time: (clock += 16) });
+  ctrl.pointerMove({ id: 4, x: 140, y: 200, time: (clock += 16) });
+  ctrl.pointerUp({ id: 4, x: 140, y: 200, time: (clock += 90) });
+  assert.equal(ctrl.isCoasting(), false, 'pausing before finger lift must not coast');
+
+  // 4. Fast tap-and-drag release must NEVER coast.
+  ctrl.pointerDown({ id: 5, x: 100, y: 200, time: (clock += 100), bounds: BOUNDS });
+  ctrl.pointerUp({ id: 5, x: 100, y: 200, time: (clock += 40) });
+  ctrl.pointerDown({ id: 6, x: 100, y: 200, time: (clock += 60), bounds: BOUNDS });
+  ctrl.pointerMove({ id: 6, x: 140, y: 200, time: (clock += 16) });
+  ctrl.pointerMove({ id: 6, x: 185, y: 200, time: (clock += 16) });
+  assert.equal(ctrl.isDragging(), true);
+  ctrl.pointerUp({ id: 6, x: 185, y: 200, time: (clock += 8) });
+  assert.equal(ctrl.isCoasting(), false, 'dragging release must never coast');
+});
+
+test('two-finger and right-edge scroll support decaying momentum with Touch-to-Stop', () => {
+  const sched = createFakeScheduler();
+  let clock = 0;
+  const scrolls = [];
+  const states = [];
+  const ctrl = createTrackpadController({
+    naturalScroll: true,
+    onScroll: (dx, dy) => scrolls.push({ dx, dy }),
+    onStateChange: s => states.push(s),
+    scheduleTimer: sched.scheduleTimer,
+    clearTimer: sched.clearTimer,
+    now: () => clock,
+  });
+
+  // 1. Two-finger fast vertical scroll with staggered finger lift continues coasting.
+  ctrl.pointerDown({ id: 1, x: 100, y: 200, time: clock, bounds: BOUNDS });
+  ctrl.pointerDown({ id: 2, x: 160, y: 200, time: (clock += 10), bounds: BOUNDS });
+  ctrl.pointerMove({ id: 1, x: 100, y: 220, time: (clock += 16) });
+  ctrl.pointerMove({ id: 2, x: 160, y: 220, time: clock });
+  ctrl.pointerMove({ id: 1, x: 100, y: 244, time: (clock += 16) });
+  ctrl.pointerMove({ id: 2, x: 160, y: 244, time: clock });
+  const beforeLift = scrolls.length;
+  // Staggered lift: finger 1 lifts first (cooldown), finger 2 lifts 16ms later.
+  ctrl.pointerUp({ id: 1, x: 100, y: 244, time: (clock += 10) });
+  assert.equal(ctrl.isCoasting(), true);
+  assert.equal(states.at(-1).coastingKind, 'scroll');
+  ctrl.pointerUp({ id: 2, x: 160, y: 244, time: (clock += 16) });
+  assert.equal(ctrl.isCoasting(), true, 'second finger lift in cooldown must not kill scroll momentum');
+
+  let ticks = 0;
+  while (ctrl.isCoasting() && ticks < 40) {
+    clock += 16;
+    sched.flushAll();
+    ticks += 1;
+  }
+  assert.ok(scrolls.length > beforeLift + 3, 'two-finger scroll should coast smoothly');
+  assert.ok(scrolls.slice(beforeLift).every(s => s.dy > 0), 'natural scroll coasting preserves direction');
+
+  // 2. Right-edge scroll coasting stops immediately on Touch-to-Stop.
+  scrolls.length = 0;
+  ctrl.pointerDown({ id: 3, x: 348, y: 280, time: (clock += 100), bounds: BOUNDS });
+  ctrl.pointerMove({ id: 3, x: 348, y: 250, time: (clock += 16) });
+  ctrl.pointerMove({ id: 3, x: 348, y: 220, time: (clock += 16) });
+  ctrl.pointerUp({ id: 3, x: 348, y: 220, time: (clock += 10) });
+  assert.equal(ctrl.isCoasting(), true);
+  ctrl.pointerDown({ id: 4, x: 150, y: 200, time: (clock += 16), bounds: BOUNDS });
+  assert.equal(ctrl.isCoasting(), false, 'Touch-to-Stop must brake edge-scroll coasting');
+  ctrl.reset();
+});
+
+test('input frame coalescer caps extreme coalesced deltas below host 400px ceiling', () => {
+  const sent = [];
+  const channel = { readyState: 'open', bufferedAmount: 0, send: data => sent.push(JSON.parse(data)) };
+  let rafCb = null;
+  const coalescer = createInputFrameCoalescer({
+    getChannel: () => channel,
+    requestFrame: fn => { rafCb = fn; return 1; },
+    cancelFrame: () => { rafCb = null; },
+  });
+
+  coalescer.queueMove(300, 300);
+  coalescer.queueMove(300, 300);
+  rafCb();
+  assert.equal(sent.length, 1);
+  assert.ok(Math.hypot(sent[0].dx, sent[0].dy) <= MAX_COALESCED_DELTA_PX + 0.05);
+  assert.ok(Math.abs(sent[0].dx - sent[0].dy) < 0.1, 'clamping preserves vector angle');
 });

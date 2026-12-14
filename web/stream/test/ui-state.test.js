@@ -28,30 +28,41 @@ import {
   WAKE_RETRY_DELAYS_MS,
   WAKE_STABLE_HOLD_MS,
   activeBarCount,
+  buildSwitchHostMessage,
   canEnterBlackout,
+  compareSemver,
   computePixelShift,
   createBlackoutFullscreenController,
   createWakeLockController,
   decideWakeReleaseRetry,
   deriveBlackoutState,
+  deriveHostCompatNotice,
   deriveThemeToggleMeta,
   deriveViewModel,
+  deriveWebUpdateBanner,
   exitFullscreenSafe,
   extractDeviceName,
+  extractHostScreen,
+  extractHostVersionInfo,
   extractSelectedRemoteLanIP,
   formatHomeScreenTitle,
   formatHostInfo,
   formatPageTitle,
   frameLevel,
-  hasWebUpdate,
   fullscreenTipText,
+  getActiveClusterHost,
   getFullscreenElement,
+  hasWebUpdate,
   isFullscreenActive,
   isFullscreenSupported,
   isNonAutoReconnectPhase,
   isStandaloneDisplayMode,
   normalizeTheme,
+  parseClusterStateMessage,
+  parseClusterSwitchMessage,
+  parseHealthPayload,
   parsePairingInput,
+  parseSemver,
   readAutoBlackoutPref,
   readKeepAwakePref,
   readSavedHosts,
@@ -61,6 +72,7 @@ import {
   requestFullscreenSafe,
   resolveConnectedHostIP,
   sanitizeLanIP,
+  shouldShowClusterBar,
   smoothLevel,
   themeColorForState,
   toggleTheme,
@@ -907,6 +919,16 @@ test('public assets stay CSP-safe and preserve LAN-only protocol invariants', ()
   assert.match(html, /data-edge-scroll="false"/);
   assert.match(html, /右缘单指滚动/);
   assert.doesNotMatch(html, /data-edge-volume|右缘调音量/);
+  assert.doesNotMatch(html, /id="trackpad-sensitivity"/, 'manual trackpad sensitivity slider must be removed');
+  assert.match(html, /id="haptics-enabled"[^>]*type="checkbox"[^>]*role="switch"[^>]*checked/);
+  assert.match(html, /id="cluster-bar"[^>]*hidden/);
+  assert.match(html, /id="web-update-banner"[^>]*hidden/);
+  assert.match(html, /id="web-update-reload"/);
+  assert.match(html, /id="web-update-dismiss"/);
+  assert.match(html, /id="host-compat-banner"[^>]*hidden/);
+  assert.match(html, /id="host-compat-text"/);
+  assert.match(html, /data-coasting="false"/);
+  assert.match(html, /data-host-enter=""/);
   assert.equal((html.match(/id="wake"/g) ?? []).length, 1, 'wake status badge must appear only once');
   const infoCardMatch = html.match(/<section class="card info-card"[\s\S]*?<\/section>/);
   assert.ok(infoCardMatch, 'info-card section must exist');
@@ -926,6 +948,14 @@ test('public assets stay CSP-safe and preserve LAN-only protocol invariants', ()
   assert.doesNotMatch(uiStateMod, /\.style\.|\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/, 'ui-state.js must stay pure and CSP/XSS-safe');
   const captionMod = readFileSync(new URL('../public/caption.js', import.meta.url), 'utf8');
   assert.doesNotMatch(captionMod, /\.style\.|\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/, 'caption.js must stay pure and CSP/XSS-safe');
+  const hapticsMod = readFileSync(new URL('../public/haptics.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(hapticsMod, /\.style\.|\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/, 'haptics.js must stay pure and CSP/XSS-safe');
+  const trackpadMod = readFileSync(new URL('../public/trackpad.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(trackpadMod, /\.style\.|\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/, 'trackpad.js must stay pure and CSP/XSS-safe');
+  assert.doesNotMatch(app, /trackpad-sensitivity/, 'app.js must not bind removed manual sensitivity slider');
+  assert.match(app, /web-update-banner/);
+  assert.match(app, /host-compat-banner/);
+  assert.match(app, /cluster-bar/);
   assert.match(app, /fullscreenchange/);
   assert.match(app, /webkitfullscreenchange/);
   assert.match(app, /window\.addEventListener\('focus'/);
@@ -1359,6 +1389,8 @@ test('worker routes / to index.html, /m and /mic to mic.html, and all referenced
     '/app.js',
     '/device-auth.js',
     '/caption.js',
+    '/haptics.js',
+    '/trackpad.js',
     '/ui-state.js',
     '/pcm.js',
     '/pcm-worklet.js',
@@ -1373,4 +1405,210 @@ test('worker routes / to index.html, /m and /mic to mic.html, and all referenced
   assert.match(headers, /Referrer-Policy:\s*no-referrer/);
   assert.match(headers, /Permissions-Policy:.*microphone=\(self\).*screen-wake-lock=\(self\).*fullscreen=\(self\)/);
   assert.match(headers, /\/manifest\.webmanifest\s*\n\s*Content-Type:\s*application\/manifest\+json/i);
+});
+
+test('extractHostScreen validates host-info screenWidth and screenHeight', () => {
+  assert.deepEqual(
+    extractHostScreen({ type: 'host-info', screenWidth: 2560, screenHeight: 1440 }),
+    { width: 2560, height: 1440 },
+  );
+  assert.deepEqual(
+    extractHostScreen({ type: 'host-info', screenWidth: 3840.4, screenHeight: 2160.2 }),
+    { width: 3840, height: 2160 },
+  );
+  assert.equal(extractHostScreen({ type: 'host-info', screenWidth: 100, screenHeight: 1080 }), null);
+  assert.equal(extractHostScreen({ type: 'host-info', screenWidth: 2560 }), null);
+  assert.equal(extractHostScreen({ type: 'other', screenWidth: 2560, screenHeight: 1440 }), null);
+});
+
+test('cluster protocol parsers and switch-host builder sanitize payloads and hide bar for single host', () => {
+  const single = parseClusterStateMessage({
+    type: 'cluster-state',
+    enabled: true,
+    activeHostId: 'mac-1',
+    hosts: [{ id: 'mac-1', name: 'Studio Mac', os: 'darwin', online: true, width: 2560, height: 1440, x: 0, y: 0 }],
+  });
+  assert.equal(shouldShowClusterBar(single), false, 'single host must keep cluster bar hidden');
+  assert.equal(getActiveClusterHost(single).os, 'macos');
+
+  const multi = parseClusterStateMessage({
+    type: 'cluster-state',
+    enabled: true,
+    activeHostId: 'win-2',
+    hosts: [
+      { id: 'mac-1', name: 'MacBook Pro\u202e', os: 'macOS', online: true, width: 2560, height: 1440, x: 0, y: 0, azimuthDeg: -15.44 },
+      { id: 'win-2', name: 'Workstation', os: 'win32', online: true, width: 3840, height: 2160, x: 2560, y: 0, azimuthDeg: 18 },
+      { id: 'win-2', name: 'Duplicate', os: 'windows', online: false, width: 1920, height: 1080 },
+      { id: 'bad id with space', name: 'Invalid' },
+      { id: 'linux-3', name: 'DevBox', os: 'linux', online: false, width: 1920, height: 1080 },
+    ],
+  });
+  assert.equal(shouldShowClusterBar(multi), true);
+  assert.equal(multi.hosts.length, 3);
+  assert.equal(multi.hosts[0].name, 'MacBook Pro');
+  assert.equal(multi.hosts[0].azimuthDeg, -15.4);
+  assert.equal(multi.hosts[1].os, 'windows');
+  assert.equal(getActiveClusterHost(multi).id, 'win-2');
+  assert.equal(getActiveClusterHost(multi).width, 3840);
+
+  // Disabled cluster hides bar even when multiple hosts exist.
+  assert.equal(shouldShowClusterBar({ ...multi, enabled: false }), false);
+
+  assert.deepEqual(
+    parseClusterSwitchMessage({
+      type: 'cluster-switch',
+      fromHostId: 'mac-1',
+      toHostId: 'win-2',
+      edge: 'RIGHT',
+      reason: 'edge',
+    }),
+    {
+      type: 'cluster-switch',
+      fromHostId: 'mac-1',
+      toHostId: 'win-2',
+      edge: 'right',
+      reason: 'edge',
+    },
+  );
+  assert.deepEqual(
+    parseClusterSwitchMessage({
+      type: 'cluster-switch',
+      fromHostId: 'mac-1',
+      toHostId: 'win-2',
+      edge: 'diagonal',
+      reason: 'unknown',
+    }),
+    {
+      type: 'cluster-switch',
+      fromHostId: 'mac-1',
+      toHostId: 'win-2',
+      edge: '',
+      reason: '',
+    },
+  );
+  assert.equal(parseClusterSwitchMessage({ type: 'cluster-switch', fromHostId: 'a', toHostId: '' }), null);
+
+  assert.deepEqual(buildSwitchHostMessage('win-2', 'manual'), {
+    type: 'switch-host',
+    hostId: 'win-2',
+    reason: 'manual',
+  });
+  assert.equal(buildSwitchHostMessage('bad id'), null);
+});
+
+test('parseSemver and compareSemver handle versions, v-prefixes, prereleases, and invalid strings', () => {
+  assert.equal(parseSemver('v1.2.3').normalized, '1.2.3');
+  assert.equal(parseSemver('1.4').normalized, '1.4.0');
+  assert.equal(parseSemver('2.0.0-beta.2+sha123').normalized, '2.0.0-beta.2');
+  assert.equal(parseSemver('not-a-version'), null);
+  assert.equal(parseSemver('<script>'), null);
+  assert.equal(parseSemver(''), null);
+
+  assert.equal(compareSemver('1.2.3', 'v1.2.3'), 0);
+  assert.equal(compareSemver('1.2.3', '1.2.4'), -1);
+  assert.equal(compareSemver('1.10.0', '1.9.9'), 1);
+  assert.equal(compareSemver('2.0.0', '1.99.99'), 1);
+  assert.equal(compareSemver('1.2.0-beta.1', '1.2.0'), -1);
+  assert.equal(compareSemver('1.2.0', '1.2.0-beta.1'), 1);
+  assert.equal(compareSemver('1.2.0-beta.2', '1.2.0-beta.10'), -1);
+  assert.equal(compareSemver('1.2.0-alpha.1', '1.2.0-beta.1'), -1);
+  assert.equal(compareSemver('bad', '1.0.0'), null);
+});
+
+test('parseHealthPayload and deriveHostCompatNotice detect outdated desktop app and background update-ready state', () => {
+  // Gracefully handles missing optional fields in /api/health.
+  assert.deepEqual(parseHealthPayload({ ok: true, version: '20261214.4' }), {
+    version: '20261214.4',
+    minAppVersion: '',
+    minHostProtocol: 0,
+  });
+  assert.deepEqual(
+    parseHealthPayload({ ok: true, version: '20261215.1', minAppVersion: 'v1.4.0', minHostProtocol: 3 }),
+    { version: '20261215.1', minAppVersion: '1.4.0', minHostProtocol: 3 },
+  );
+  assert.deepEqual(
+    extractHostVersionInfo({ type: 'host-info', appVersion: 'v1.3.2', protocolVersion: 2, updateReadyVersion: 'v1.5.0' }),
+    { appVersion: '1.3.2', protocolVersion: 2, updateReadyVersion: '1.5.0' },
+  );
+
+  // Disconnected -> always hidden.
+  assert.equal(
+    deriveHostCompatNotice({
+      connected: false,
+      hostInfo: { type: 'host-info', appVersion: '1.0.0', protocolVersion: 1 },
+      health: { minAppVersion: '2.0.0', minHostProtocol: 2 },
+    }).visible,
+    false,
+  );
+
+  // Protocol older than minHostProtocol -> warn banner.
+  const protoOld = deriveHostCompatNotice({
+    connected: true,
+    hostInfo: { type: 'host-info', appVersion: '1.5.0', protocolVersion: 1 },
+    health: { minHostProtocol: 2 },
+  });
+  assert.equal(protoOld.visible, true);
+  assert.equal(protoOld.kind, 'outdated');
+  assert.equal(protoOld.tone, 'warn');
+  assert.equal(protoOld.text, '电脑端 Mypeless 版本过旧，部分功能或连接可能不可用，请在电脑端更新 App');
+
+  // App semver older than minAppVersion -> warn banner.
+  const appOld = deriveHostCompatNotice({
+    connected: true,
+    hostInfo: { type: 'host-info', appVersion: '1.3.9', protocolVersion: 2 },
+    health: { minAppVersion: '1.4.0', minHostProtocol: 2 },
+  });
+  assert.equal(appOld.visible, true);
+  assert.equal(appOld.kind, 'outdated');
+  assert.equal(appOld.tone, 'warn');
+
+  // Up-to-date host with updateReadyVersion -> info banner with vX.Y.Z copy.
+  const ready = deriveHostCompatNotice({
+    connected: true,
+    hostInfo: { type: 'host-info', appVersion: '1.4.0', protocolVersion: 2, updateReadyVersion: 'v1.5.2' },
+    health: { minAppVersion: '1.4.0', minHostProtocol: 2 },
+  });
+  assert.equal(ready.visible, true);
+  assert.equal(ready.kind, 'update-ready');
+  assert.equal(ready.tone, 'info');
+  assert.equal(ready.text, '电脑端新版本 v1.5.2 已后台下载完成，请在电脑上重启更新');
+
+  // Up-to-date host without pending update -> hidden.
+  const ok = deriveHostCompatNotice({
+    connected: true,
+    hostInfo: { type: 'host-info', appVersion: '1.4.0', protocolVersion: 2 },
+    health: { minAppVersion: '1.4.0', minHostProtocol: 2 },
+  });
+  assert.equal(ok.visible, false);
+});
+
+test('deriveWebUpdateBanner controls main-page banner visibility, dismissal, and drawer fallback', () => {
+  const same = deriveWebUpdateBanner({ currentVersion: '20261214.4', remoteVersion: '20261214.4' });
+  assert.equal(same.available, false);
+  assert.equal(same.showBanner, false);
+  assert.equal(same.showDrawerReload, false);
+
+  const newer = deriveWebUpdateBanner({ currentVersion: '20261214.4', remoteVersion: '20261215.1' });
+  assert.equal(newer.available, true);
+  assert.equal(newer.showBanner, true);
+  assert.equal(newer.showDrawerReload, true);
+  assert.equal(newer.label, '发现新版网页 · 点击刷新');
+
+  // Dismissing current remoteVersion hides main banner while keeping drawer fallback visible.
+  const dismissed = deriveWebUpdateBanner({
+    currentVersion: '20261214.4',
+    remoteVersion: '20261215.1',
+    dismissedVersion: '20261215.1',
+  });
+  assert.equal(dismissed.available, true);
+  assert.equal(dismissed.showBanner, false);
+  assert.equal(dismissed.showDrawerReload, true);
+
+  // Even newer version re-shows main banner.
+  const evenNewer = deriveWebUpdateBanner({
+    currentVersion: '20261214.4',
+    remoteVersion: '20261215.2',
+    dismissedVersion: '20261215.1',
+  });
+  assert.equal(evenNewer.showBanner, true);
 });
