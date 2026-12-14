@@ -18,6 +18,10 @@ export const OLED_SHIFT_MAX_Y = Math.floor(OLED_SHIFT_ROWS / 2) * OLED_SHIFT_STE
 export const FULLSCREEN_TIP_DEFAULT =
   '支持全屏的浏览器进入黑屏会自动全屏；iPhone 建议将本页“添加到主屏幕”，打开即真全屏无地址栏，配合纯黑屏更省电';
 export const FULLSCREEN_TIP_STANDALONE = '当前已处于全屏独立模式';
+export const SAVED_HOSTS_KEY = 'mypeless.savedHosts';
+export const MAX_SAVED_HOSTS = 8;
+export const DEFAULT_PAGE_TITLE = 'Mypeless · 局域网遥控与手机麦';
+export const DEFAULT_HOME_TITLE = 'Mypeless';
 
 export function parsePairingInput(raw) {
   if (typeof raw !== 'string') return null;
@@ -474,14 +478,125 @@ export function computePixelShift(
   };
 }
 
+const HOST_NAME_RE = /^[\p{L}\p{N}][\p{L}\p{N}\p{M}_. -]*$/u;
+const IPV4_RE = /^(?:(?:0|[1-9]\d{0,2})\.){3}(?:0|[1-9]\d{0,2})$/;
+
+function sanitizeHostName(raw) {
+  if (typeof raw !== 'string') return '';
+  const name = raw.trim();
+  return name.length > 0 && name.length <= 253 && HOST_NAME_RE.test(name) ? name : '';
+}
+
+function sanitizeLanIP(raw) {
+  return typeof raw === 'string' && raw === raw.trim() &&
+    IPV4_RE.test(raw) && !raw.startsWith('127.') && lanAddress(raw)
+    ? raw
+    : '';
+}
+
+function extractFirstLanIP(localIPs) {
+  if (!Array.isArray(localIPs)) return '';
+  return localIPs.find(value => Boolean(sanitizeLanIP(value))) ?? '';
+}
+
+function stripLocalSuffix(host) {
+  if (!host) return '';
+  const stripped = host.replace(/\.local\.?$/i, '').trim();
+  return stripped.length > 0 && stripped.length <= 253 && HOST_NAME_RE.test(stripped) ? stripped : '';
+}
+
+export function extractDeviceName(info) {
+  if (info?.type !== 'host-info') return '';
+  const shortHost = stripLocalSuffix(sanitizeHostName(info.hostName));
+  if (shortHost) return shortHost;
+  return extractFirstLanIP(info.localIPs);
+}
+
+export function formatPageTitle(deviceName) {
+  const clean = sanitizeHostName(deviceName);
+  return clean ? `Mypeless · ${clean}` : DEFAULT_PAGE_TITLE;
+}
+
+export function formatHomeScreenTitle(deviceName) {
+  const clean = sanitizeHostName(deviceName);
+  return clean ? `Mypeless · ${clean}` : DEFAULT_HOME_TITLE;
+}
+
+function normalizeSavedHostEntry(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  const id = typeof entry.id === 'string' ? entry.id : '';
+  if (!pairingCode.test(id)) return null;
+  const hostName = sanitizeHostName(entry.hostName);
+  const ip = sanitizeLanIP(entry.ip) || extractFirstLanIP(entry.localIPs);
+  const explicitDevice = stripLocalSuffix(sanitizeHostName(entry.deviceName));
+  const deviceName = explicitDevice || (hostName ? stripLocalSuffix(hostName) : '') || ip;
+  if (!deviceName && !ip) return null;
+  const updatedAt = Number.isFinite(entry.updatedAt) && entry.updatedAt >= 0
+    ? Math.trunc(entry.updatedAt)
+    : 0;
+  return {
+    id,
+    deviceName: deviceName || ip,
+    hostName,
+    ip,
+    updatedAt,
+  };
+}
+
+function writeSavedHosts(storage, list) {
+  try {
+    if (!storage?.setItem) return false;
+    storage.setItem(SAVED_HOSTS_KEY, JSON.stringify(list));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function readSavedHosts(storage) {
+  try {
+    const raw = storage?.getItem?.(SAVED_HOSTS_KEY);
+    if (!raw || typeof raw !== 'string') return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set();
+    const result = [];
+    for (const item of parsed) {
+      const normalized = normalizeSavedHostEntry(item);
+      if (!normalized || seen.has(normalized.id)) continue;
+      seen.add(normalized.id);
+      result.push(normalized);
+      if (result.length >= MAX_SAVED_HOSTS) break;
+    }
+    return result;
+  } catch {
+    return [];
+  }
+}
+
+export function upsertSavedHost(storage, entry) {
+  const current = readSavedHosts(storage);
+  const normalized = normalizeSavedHostEntry(entry);
+  if (!normalized) return current;
+  const next = [normalized, ...current.filter(item => item.id !== normalized.id)].slice(0, MAX_SAVED_HOSTS);
+  writeSavedHosts(storage, next);
+  return next;
+}
+
+export function removeSavedHost(storage, id) {
+  const current = readSavedHosts(storage);
+  if (typeof id !== 'string' || !pairingCode.test(id)) return current;
+  const next = current.filter(item => item.id !== id);
+  if (next.length !== current.length) {
+    writeSavedHosts(storage, next);
+  }
+  return next;
+}
+
 export function formatHostInfo(info) {
   if (info?.type !== 'host-info') return '';
-  const name = typeof info.hostName === 'string' ? info.hostName.trim() : '';
-  const host = name.length <= 253 && /^[\p{L}\p{N}][\p{L}\p{N}\p{M}_. -]*$/u.test(name) ? name : '';
-  const ip = Array.isArray(info.localIPs) ? info.localIPs.find(value =>
-    typeof value === 'string' && value === value.trim() &&
-    /^(?:(?:0|[1-9]\d{0,2})\.){3}(?:0|[1-9]\d{0,2})$/.test(value) &&
-    !value.startsWith('127.') && lanAddress(value)) : '';
+  const host = sanitizeHostName(info.hostName);
+  const ip = extractFirstLanIP(info.localIPs);
   const details = [host, ip].filter(Boolean).join(' · ');
   return details ? `已连接 Mac：${details}` : '';
 }

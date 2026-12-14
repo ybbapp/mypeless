@@ -8,9 +8,9 @@
   <meta name="theme-color" content="#0b0f14" media="(prefers-color-scheme: dark)">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-title" content="Mypeless 麦">
+  <meta name="apple-mobile-web-app-title" content="Mypeless">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <title>Mypeless · 遥控器与无线麦</title>
+  <title>Mypeless · 局域网遥控与手机麦</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/app.js"></script>
@@ -50,6 +50,13 @@
           <p class="setting-desc">保持手机与 Mac 连在同一 Wi-Fi 下，两步即可自动开启局域网手机麦。</p>
         </div>
       </div>
+
+      <section id="saved-hosts" class="saved-hosts" aria-labelledby="saved-hosts-heading" hidden>
+        <div class="saved-hosts-header">
+          <h3 id="saved-hosts-heading" class="saved-hosts-title">已连接过的 Mac</h3>
+        </div>
+        <div id="saved-hosts-list" class="saved-hosts-list" role="list"></div>
+      </section>
 
       <ol class="guide-steps">
         <li class="guide-step">

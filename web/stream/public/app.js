@@ -21,15 +21,21 @@ import {
   decideWakeReleaseRetry,
   deriveBlackoutState,
   deriveViewModel,
+  extractDeviceName,
+  formatHomeScreenTitle,
   formatHostInfo,
+  formatPageTitle,
   frameLevel,
   fullscreenTipText,
   isStandaloneDisplayMode,
   parsePairingInput,
   readAutoBlackoutPref,
   readKeepAwakePref,
+  readSavedHosts,
+  removeSavedHost,
   renderConnectedHost,
   smoothLevel,
+  upsertSavedHost,
   writeAutoBlackoutPref,
   writeKeepAwakePref,
 } from './ui-state.js';
@@ -97,6 +103,8 @@ const captionViewport = el('caption-viewport');
 const captionMeasure = el('caption-measure');
 const captionText = el('caption-text');
 const preConnectEl = el('pre-connect');
+const savedHostsSection = el('saved-hosts');
+const savedHostsListEl = el('saved-hosts-list');
 const remoteWorkspaceEl = el('remote-workspace');
 const remoteTopbarEl = el('remote-topbar');
 const topbarHostEl = el('topbar-host');
@@ -150,6 +158,7 @@ const blackoutFullscreen = createBlackoutFullscreenController({
 });
 const themeColorMetas = Array.from(document.querySelectorAll('meta[name="theme-color"]'))
   .map(meta => ({ meta, defaultContent: meta.getAttribute('content') ?? '' }));
+const appleTitleMeta = document.querySelector('meta[name="apple-mobile-web-app-title"]');
 
 function safeLocalStorage() {
   try {
@@ -1045,6 +1054,58 @@ function syncBlackoutState({ resetIdleOnResume = false } = {}) {
   }
 }
 
+function applyDeviceTitle(deviceName = '') {
+  document.title = formatPageTitle(deviceName);
+  appleTitleMeta?.setAttribute('content', formatHomeScreenTitle(deviceName));
+}
+
+function renderSavedHosts() {
+  const hosts = readSavedHosts(safeLocalStorage());
+  savedHostsListEl.replaceChildren();
+  savedHostsSection.hidden = hosts.length === 0;
+  for (const item of hosts) {
+    const row = document.createElement('div');
+    row.className = 'saved-host-row';
+    row.setAttribute('role', 'listitem');
+
+    const connectBtn = document.createElement('button');
+    connectBtn.type = 'button';
+    connectBtn.className = 'saved-host-btn';
+    connectBtn.dataset.id = item.id;
+
+    const main = document.createElement('span');
+    main.className = 'saved-host-main';
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'saved-host-name';
+    nameEl.textContent = item.deviceName;
+    main.appendChild(nameEl);
+
+    if (item.ip && item.ip !== item.deviceName) {
+      const ipEl = document.createElement('span');
+      ipEl.className = 'saved-host-ip';
+      ipEl.textContent = item.ip;
+      main.appendChild(ipEl);
+    }
+
+    const actionEl = document.createElement('span');
+    actionEl.className = 'saved-host-action';
+    actionEl.textContent = '连接';
+
+    connectBtn.append(main, actionEl);
+
+    const removeBtn = document.createElement('button');
+    removeBtn.type = 'button';
+    removeBtn.className = 'saved-host-remove';
+    removeBtn.dataset.removeId = item.id;
+    removeBtn.setAttribute('aria-label', `移除 ${item.deviceName}`);
+    removeBtn.textContent = '×';
+
+    row.append(connectBtn, removeBtn);
+    savedHostsListEl.appendChild(row);
+  }
+}
+
 function renderHostInfo() {
   const hostText = session?.peer?.hostText;
   renderConnectedHost(phase, hostText, el('mac-host'), el('oled-host'));
@@ -1473,6 +1534,19 @@ async function startPeer(current, { includeVideo = true } = {}) {
       if (message.type === 'mute' && typeof message.muted === 'boolean') setMuted(current, message.muted);
       if (message.type === 'host-info' && (pcm.readyState === 'connecting' || pcm.readyState === 'open')) {
         peer.hostText = formatHostInfo(message);
+        const deviceName = extractDeviceName(message);
+        if (deviceName) {
+          applyDeviceTitle(deviceName);
+          if (id) {
+            upsertSavedHost(safeLocalStorage(), {
+              id,
+              hostName: message.hostName,
+              localIPs: message.localIPs,
+              deviceName,
+              updatedAt: Date.now(),
+            });
+          }
+        }
         renderHostInfo();
       }
       if (message.type === 'caption' && (pcm.readyState === 'connecting' || pcm.readyState === 'open')) {
@@ -1771,18 +1845,44 @@ function showPage({ autoConnect = true } = {}) {
   el('pair').hidden = Boolean(id);
   el('send').hidden = !id;
   if (id) {
-    if (location.hash !== `#${id}`) {
-      history.replaceState(null, '', `#${id}`);
+    if (location.pathname !== '/m' || location.search !== '' || location.hash !== `#${id}`) {
+      history.replaceState(null, '', `/m#${id}`);
     }
+    const saved = readSavedHosts(safeLocalStorage()).find(entry => entry.id === id) ?? null;
+    applyDeviceTitle(saved?.deviceName ?? '');
     if (autoConnect) {
       void start({ auto: true });
     } else {
       render();
     }
   } else {
+    applyDeviceTitle('');
+    renderSavedHosts();
     render();
   }
 }
+
+function enterPairingSession(targetId) {
+  hasConnectedOnce = false;
+  manualDisconnect = false;
+  history.replaceState(null, '', `/m#${targetId}`);
+  showPage({ autoConnect: false });
+  void start({ auto: false });
+}
+
+savedHostsListEl.addEventListener('click', event => {
+  const removeBtn = event.target.closest('[data-remove-id]');
+  if (removeBtn) {
+    removeSavedHost(safeLocalStorage(), removeBtn.dataset.removeId ?? '');
+    renderSavedHosts();
+    return;
+  }
+  const connectBtn = event.target.closest('.saved-host-btn');
+  if (!connectBtn) return;
+  const targetId = parsePairingInput(connectBtn.dataset.id ?? '');
+  if (!targetId) return;
+  enterPairingSession(targetId);
+});
 
 el('pair-form').addEventListener('submit', event => {
   event.preventDefault();
@@ -1796,11 +1896,7 @@ el('pair-form').addEventListener('submit', event => {
   }
   errorEl.hidden = true;
   el('code').value = '';
-  hasConnectedOnce = false;
-  manualDisconnect = false;
-  history.replaceState(null, '', `#${parsed}`);
-  showPage({ autoConnect: false });
-  void start({ auto: false });
+  enterPairingSession(parsed);
 });
 
 el('code').addEventListener('input', () => {

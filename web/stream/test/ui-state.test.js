@@ -4,8 +4,11 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import worker from '../worker.js';
 import {
+  DEFAULT_HOME_TITLE,
+  DEFAULT_PAGE_TITLE,
   FULLSCREEN_TIP_DEFAULT,
   FULLSCREEN_TIP_STANDALONE,
+  MAX_SAVED_HOSTS,
   METER_BARS,
   OLED_IDLE_MS,
   OLED_PREF_KEY,
@@ -14,6 +17,7 @@ import {
   OLED_SHIFT_MAX_X,
   OLED_SHIFT_MAX_Y,
   OLED_SHIFT_ROWS,
+  SAVED_HOSTS_KEY,
   WAKE_DISABLED_NOTICE,
   WAKE_PREF_KEY,
   WAKE_RETRY_DELAYS_MS,
@@ -26,7 +30,10 @@ import {
   deriveBlackoutState,
   deriveViewModel,
   exitFullscreenSafe,
+  extractDeviceName,
+  formatHomeScreenTitle,
   formatHostInfo,
+  formatPageTitle,
   frameLevel,
   fullscreenTipText,
   getFullscreenElement,
@@ -36,9 +43,12 @@ import {
   parsePairingInput,
   readAutoBlackoutPref,
   readKeepAwakePref,
+  readSavedHosts,
+  removeSavedHost,
   renderConnectedHost,
   requestFullscreenSafe,
   smoothLevel,
+  upsertSavedHost,
   writeAutoBlackoutPref,
   writeKeepAwakePref,
 } from '../public/ui-state.js';
@@ -511,14 +521,22 @@ test('public assets stay CSP-safe and preserve LAN-only protocol invariants', ()
   assert.doesNotMatch(app, /32\s*位/, 'app.js must not mention 32 位');
   assert.doesNotMatch(app, /change-pair/, 'app.js must not reference change-pair');
   assert.doesNotMatch(app, /#id=/, 'app.js must normalize fragments to #<token> instead of #id=');
-  assert.match(app, /history\.replaceState\(null,\s*'',\s*`#\$\{/);
+  assert.match(app, /history\.replaceState\(null,\s*'',\s*`\/m#\$\{/);
+  assert.doesNotMatch(app, /history\.replaceState\(null,\s*'',\s*`#\$\{/, 'app.js must use canonical /m#<id> path instead of bare #<id>');
+  assert.match(app, /document\.title\s*=\s*formatPageTitle\(/);
+  assert.match(app, /meta\[name="apple-mobile-web-app-title"\]/);
+  assert.match(app, /formatHomeScreenTitle\(/);
 
   assert.match(html, /viewport-fit=cover/);
   assert.match(html, /<meta\s+name="theme-color"/);
   assert.match(html, /<link\s+rel="manifest"\s+href="\/manifest\.webmanifest">/);
   assert.match(html, /<meta\s+name="apple-mobile-web-app-capable"\s+content="yes">/);
   assert.match(html, /<meta\s+name="mobile-web-app-capable"\s+content="yes">/);
-  assert.match(html, /<meta\s+name="apple-mobile-web-app-title"\s+content="Mypeless 麦">/);
+  assert.match(html, /<meta\s+name="apple-mobile-web-app-title"\s+content="Mypeless">/);
+  assert.match(html, /<title>Mypeless · 局域网遥控与手机麦<\/title>/);
+  assert.match(html, /id="saved-hosts"/);
+  assert.match(html, /id="saved-hosts-list"/);
+  assert.match(html, /已连接过的 Mac/);
   assert.match(html, /<meta\s+name="apple-mobile-web-app-status-bar-style"\s+content="black-translucent">/);
   assert.match(html, /支持全屏的浏览器进入黑屏会自动全屏；iPhone 建议将本页“添加到主屏幕”，打开即真全屏无地址栏，配合纯黑屏更省电/);
   assert.match(html, /保持屏幕常亮（防锁屏断麦）/);
@@ -550,18 +568,157 @@ test('public assets stay CSP-safe and preserve LAN-only protocol invariants', ()
   assert.match(app, /code === 4001/);
 });
 
-test('manifest.webmanifest exists, is valid JSON, and configures standalone pure-black PWA', () => {
+test('manifest.webmanifest exists, is valid JSON, and configures standalone pure-black PWA without start_url or hardcoded titles', () => {
   const manifestUrl = new URL('../public/manifest.webmanifest', import.meta.url);
   assert.equal(existsSync(fileURLToPath(manifestUrl)), true, 'manifest.webmanifest must exist');
   const raw = readFileSync(manifestUrl, 'utf8');
   assert.doesNotMatch(raw, /https?:\/\//i, 'manifest.webmanifest must not reference external URLs');
   const manifest = JSON.parse(raw);
-  assert.equal(manifest.name, 'Mypeless 手机麦');
-  assert.equal(manifest.short_name, 'Mypeless 麦');
-  assert.equal(manifest.start_url, '/mic');
+  assert.equal('start_url' in manifest, false, 'manifest.webmanifest must omit start_url so Add to Home Screen preserves /m#<id>');
+  assert.equal('name' in manifest, false, 'manifest.webmanifest must omit hardcoded name');
+  assert.equal('short_name' in manifest, false, 'manifest.webmanifest must omit hardcoded short_name');
+  assert.equal(manifest.scope, '/');
   assert.equal(manifest.display, 'standalone');
   assert.equal(manifest.background_color, '#000000');
   assert.equal(manifest.theme_color, '#000000');
+});
+
+test('extractDeviceName, formatPageTitle, and formatHomeScreenTitle derive clean device titles and safe fallbacks', () => {
+  assert.equal(extractDeviceName({ type: 'host-info', hostName: 'elm.local', localIPs: ['192.168.1.10'] }), 'elm');
+  assert.equal(extractDeviceName({ type: 'host-info', hostName: 'MacBook-Pro.local', localIPs: ['10.0.0.2'] }), 'MacBook-Pro');
+  assert.equal(extractDeviceName({ type: 'host-info', hostName: ' 小明的 Mac.LOCAL ', localIPs: [] }), '小明的 Mac');
+  assert.equal(extractDeviceName({ type: 'host-info', hostName: 'studio-mac', localIPs: [] }), 'studio-mac');
+  assert.equal(extractDeviceName({ type: 'host-info', hostName: '', localIPs: ['127.0.0.1', '8.8.8.8', '192.168.1.22'] }), '192.168.1.22');
+  assert.equal(extractDeviceName({ type: 'host-info', hostName: '<script>alert(1)</script>', localIPs: ['10.1.2.3'] }), '10.1.2.3');
+  assert.equal(extractDeviceName({ type: 'host-info', hostName: 'elm\u202elocal', localIPs: ['8.8.8.8'] }), '');
+  assert.equal(extractDeviceName({ type: 'host-info', hostName: '.local', localIPs: [] }), '');
+  assert.equal(extractDeviceName({ type: 'other', hostName: 'elm.local' }), '');
+  assert.equal(extractDeviceName(null), '');
+
+  assert.equal(formatPageTitle('elm'), 'Mypeless · elm');
+  assert.equal(formatPageTitle('MacBook-Pro'), 'Mypeless · MacBook-Pro');
+  assert.equal(formatPageTitle('192.168.1.22'), 'Mypeless · 192.168.1.22');
+  assert.equal(formatPageTitle(''), DEFAULT_PAGE_TITLE);
+  assert.equal(formatPageTitle(null), DEFAULT_PAGE_TITLE);
+  assert.equal(formatPageTitle('<img src=x>'), DEFAULT_PAGE_TITLE);
+  assert.equal(DEFAULT_PAGE_TITLE, 'Mypeless · 局域网遥控与手机麦');
+
+  assert.equal(formatHomeScreenTitle('elm'), 'Mypeless · elm');
+  assert.equal(formatHomeScreenTitle(''), DEFAULT_HOME_TITLE);
+  assert.equal(formatHomeScreenTitle(undefined), DEFAULT_HOME_TITLE);
+  assert.equal(formatHomeScreenTitle('bad\nname'), DEFAULT_HOME_TITLE);
+  assert.equal(DEFAULT_HOME_TITLE, 'Mypeless');
+});
+
+test('saved hosts storage helpers validate entries, deduplicate, cap at 8, remove cleanly, and tolerate corruption', () => {
+  assert.equal(SAVED_HOSTS_KEY, 'mypeless.savedHosts');
+  assert.equal(MAX_SAVED_HOSTS, 8);
+
+  const store = new Map();
+  const fakeStorage = {
+    getItem: key => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => { store.set(key, String(value)); },
+  };
+
+  const id1 = '0123456789abcdef0123456789abcdef';
+  const id2 = 'fedcba9876543210fedcba9876543210';
+
+  assert.deepEqual(readSavedHosts(fakeStorage), []);
+  assert.deepEqual(readSavedHosts(null), []);
+
+  // Rejects invalid ids, uppercase hex ids, and entries without valid hostname or LAN IP.
+  assert.deepEqual(upsertSavedHost(fakeStorage, { id: 'short', hostName: 'elm.local', localIPs: ['192.168.1.10'] }), []);
+  assert.deepEqual(upsertSavedHost(fakeStorage, { id: id1.toUpperCase(), hostName: 'elm.local', localIPs: ['192.168.1.10'] }), []);
+  assert.deepEqual(upsertSavedHost(fakeStorage, { id: id1, hostName: '<script>', ip: '8.8.8.8' }), []);
+
+  // Valid host-info entry is normalized and persisted.
+  const afterFirst = upsertSavedHost(fakeStorage, {
+    id: id1,
+    hostName: 'elm.local',
+    localIPs: ['8.8.8.8', '192.168.1.10'],
+    updatedAt: 100,
+  });
+  assert.deepEqual(afterFirst, [{
+    id: id1,
+    deviceName: 'elm',
+    hostName: 'elm.local',
+    ip: '192.168.1.10',
+    updatedAt: 100,
+  }]);
+
+  // Second host moves to front; updating id1 deduplicates and promotes id1 to front.
+  upsertSavedHost(fakeStorage, {
+    id: id2,
+    hostName: 'MacBook-Pro.local',
+    localIPs: ['10.0.0.5'],
+    updatedAt: 200,
+  });
+  const afterDedupe = upsertSavedHost(fakeStorage, {
+    id: id1,
+    hostName: 'elm.local',
+    localIPs: ['192.168.1.11'],
+    updatedAt: 300,
+  });
+  assert.equal(afterDedupe.length, 2);
+  assert.equal(afterDedupe[0].id, id1);
+  assert.equal(afterDedupe[0].ip, '192.168.1.11');
+  assert.equal(afterDedupe[1].id, id2);
+
+  // Caps list at MAX_SAVED_HOSTS (8).
+  for (let i = 0; i < 10; i++) {
+    const hex = i.toString(16).padStart(2, '0').repeat(16);
+    upsertSavedHost(fakeStorage, {
+      id: hex,
+      hostName: `mac-${i}.local`,
+      localIPs: [`192.168.1.${20 + i}`],
+      updatedAt: 400 + i,
+    });
+  }
+  const capped = readSavedHosts(fakeStorage);
+  assert.equal(capped.length, MAX_SAVED_HOSTS);
+  assert.equal(capped[0].deviceName, 'mac-9');
+  assert.equal(capped[7].deviceName, 'mac-2');
+
+  // Remove entry works and ignores invalid ids.
+  assert.equal(removeSavedHost(fakeStorage, 'not-valid').length, MAX_SAVED_HOSTS);
+  const afterRemove = removeSavedHost(fakeStorage, capped[0].id);
+  assert.equal(afterRemove.length, MAX_SAVED_HOSTS - 1);
+  assert.equal(afterRemove.some(item => item.id === capped[0].id), false);
+
+  // Corrupted JSON and partially invalid arrays degrade safely.
+  store.set(SAVED_HOSTS_KEY, '{broken json');
+  assert.deepEqual(readSavedHosts(fakeStorage), []);
+  store.set(SAVED_HOSTS_KEY, JSON.stringify({ not: 'an-array' }));
+  assert.deepEqual(readSavedHosts(fakeStorage), []);
+  store.set(SAVED_HOSTS_KEY, JSON.stringify([
+    null,
+    { id: 'bad', deviceName: 'elm' },
+    { id: id1, hostName: '<b>bad</b>', ip: '127.0.0.1' },
+    { id: id2, hostName: 'MacBook-Pro.local', ip: '192.168.1.9', updatedAt: 500 },
+    { id: id2, hostName: 'Duplicate.local', ip: '192.168.1.10', updatedAt: 600 },
+  ]));
+  assert.deepEqual(readSavedHosts(fakeStorage), [{
+    id: id2,
+    deviceName: 'MacBook-Pro',
+    hostName: 'MacBook-Pro.local',
+    ip: '192.168.1.9',
+    updatedAt: 500,
+  }]);
+
+  // Storage throwing errors degrades safely without throwing.
+  const throwingStorage = {
+    getItem() { throw new Error('SecurityError'); },
+    setItem() { throw new Error('QuotaExceededError'); },
+  };
+  assert.deepEqual(readSavedHosts(throwingStorage), []);
+  assert.deepEqual(upsertSavedHost(throwingStorage, { id: id1, hostName: 'elm.local' }), [{
+    id: id1,
+    deviceName: 'elm',
+    hostName: 'elm.local',
+    ip: '',
+    updatedAt: 0,
+  }]);
+  assert.deepEqual(removeSavedHost(throwingStorage, id1), []);
 });
 
 test('fullscreen helpers support standard and webkit APIs and degrade silently on unsupported or rejected calls', async () => {
