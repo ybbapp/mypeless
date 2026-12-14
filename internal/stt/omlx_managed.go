@@ -293,6 +293,9 @@ func (m *OMLXManager) start(parent context.Context) (OMLXManagedConfig, error) {
 			return cfg, err
 		}
 	}
+	if err = os.MkdirAll(cfg.ModelDir, 0o755); err != nil {
+		return cfg, err
+	}
 	dir := managedDir(m.home())
 	if err = writeIdleTimeout(dir, cfg.IdleTimeoutSeconds); err != nil {
 		return cfg, err

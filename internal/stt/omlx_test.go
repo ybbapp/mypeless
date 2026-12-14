@@ -232,6 +232,9 @@ func TestOMLXFakeCLI(t *testing.T) {
 	for index := 2; index+1 < len(args); index += 2 {
 		flags[args[index]] = args[index+1]
 	}
+	if info, err := os.Stat(flags["--model-dir"]); err != nil || !info.IsDir() {
+		t.Fatal("model directory missing at launch", err)
+	}
 	t.Fatal(http.ListenAndServe("127.0.0.1:"+flags["--port"], http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
 		if req.Header.Get("Authorization") != "Bearer "+flags["--api-key"] {
 			writer.WriteHeader(401)
@@ -372,6 +375,15 @@ func TestOMLXAdminAndImport(t *testing.T) {
 		if req.Header.Get("Authorization") != "Bearer "+cfg.APIKey {
 			t.Error("wrong managed key")
 		}
+		if strings.HasPrefix(req.URL.Path, "/admin/api/") {
+			if req.URL.Path == "/admin/api/hf/download" {
+				if req.Header.Get("Content-Type") != "application/json" || req.ContentLength <= 0 {
+					t.Error("missing download JSON")
+				}
+			} else if req.Header.Get("Content-Type") != "" || req.ContentLength != 0 {
+				t.Errorf("unexpected body or Content-Type on %s", req.URL.Path)
+			}
+		}
 		switch req.Method + " " + req.URL.Path {
 		case "GET /v1/models":
 			fmt.Fprint(writer, `{"data":[{"id":"speech","model_type":"audio_stt"}]}`)
@@ -404,7 +416,14 @@ func TestOMLXAdminAndImport(t *testing.T) {
 	if err = NewOMLX(nil).TestConnection(ctx, domain.STTConfig{OMLXMode: "managed", Model: "speech"}); err != nil {
 		t.Fatal(err)
 	}
-	_, headers, err := NewOMLX(testSecrets{"stt.omlx": "stored"}).connection(ctx, domain.STTConfig{OMLXMode: "managed"})
+	engine := NewOMLX(testSecrets{"stt.omlx": "stored"})
+	for _, config := range []domain.STTConfig{{OMLXMode: "managed"}, {BaseURL: target.URL}} {
+		_, headers, err := engine.connection(ctx, config)
+		if err != nil || headers.Get("Authorization") != "Bearer "+cfg.APIKey {
+			t.Error("external credential overrode managed key", err)
+		}
+	}
+	_, headers, err := engine.connection(ctx, domain.STTConfig{OMLXMode: "external", BaseURL: system.URL})
 	if err != nil || headers.Get("Authorization") != "Bearer stored" {
 		t.Fatal("default keychain priority")
 	}

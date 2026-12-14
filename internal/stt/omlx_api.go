@@ -50,7 +50,13 @@ func (e *OMLX) admin(ctx context.Context, base *url.URL, headers http.Header, me
 	target.RawPath = "/admin/api/" + path
 	target.Path, _ = url.PathUnescape(target.RawPath)
 	target.RawQuery = ""
-	resp, err := e.request(ctx, method, &target, headers, "application/json", bytes.NewReader(body))
+	var contentType string
+	var reader io.Reader
+	if len(body) > 0 {
+		contentType = "application/json"
+		reader = bytes.NewReader(body)
+	}
+	resp, err := e.request(ctx, method, &target, headers, contentType, reader)
 	if err != nil {
 		return omlxRequestError(err)
 	}

@@ -95,6 +95,9 @@ func readLocalOMLXAPIKey(omlxDir string) string {
 }
 
 func (e *OMLX) connection(ctx context.Context, config domain.STTConfig) (*url.URL, http.Header, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	dir := e.omlxDir()
 	port := readOMLXPort(dir)
 	managed, managedErr := readManaged(filepath.Dir(dir))
@@ -109,22 +112,18 @@ func (e *OMLX) connection(ctx context.Context, config domain.STTConfig) (*url.UR
 	if err != nil {
 		return nil, nil, err
 	}
+	if managedErr == nil && isLoopback(base) && base.Port() == strconv.Itoa(managed.Port) {
+		return base, bearer(managed.APIKey), nil
+	}
 	config.CredentialKey = configValue(config.CredentialKey, "stt.omlx")
 	key, err := e.credential(ctx, config, true)
 	if err != nil {
 		return nil, nil, err
 	}
-	if key == "" && isLoopback(base) {
-		if managedErr == nil && base.Port() == strconv.Itoa(managed.Port) {
-			key = managed.APIKey
-		} else if base.Port() == strconv.Itoa(port) {
-			key = readLocalOMLXAPIKey(dir)
-		}
+	if key == "" && isLoopback(base) && base.Port() == strconv.Itoa(port) {
+		key = readLocalOMLXAPIKey(dir)
 	}
-	if key == "" {
-		return base, authHeader(""), nil
-	}
-	return base, authHeader("Bearer " + key), nil
+	return base, bearer(key), nil
 }
 
 func omlxModelSupportsPrompt(model string) bool {
