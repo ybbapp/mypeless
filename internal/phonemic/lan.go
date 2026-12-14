@@ -187,12 +187,12 @@ func selectedLAN(candidate *webrtc.ICECandidate) bool {
 		(candidate.Typ == webrtc.ICECandidateTypeHost || candidate.Typ == webrtc.ICECandidateTypePrflx)
 }
 
-func selectedPeerIP(pc *webrtc.PeerConnection) string {
+func selectedIPs(pc *webrtc.PeerConnection) (string, string) {
 	pair, err := pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
 	if err != nil || pair == nil || !selectedLAN(pair.Local) || !selectedLAN(pair.Remote) {
-		return ""
+		return "", ""
 	}
-	return pair.Remote.Address
+	return pair.Local.Address, pair.Remote.Address
 }
 
 func openMDNS() *mdns.Conn {

@@ -13,6 +13,7 @@ import (
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
+	"github.com/ybbapp/mypeless/internal/phonemic"
 )
 
 // Page identifies a top-level destination in the main window sidebar.
@@ -168,8 +169,9 @@ type appState struct {
 	audioDevsLoaded *mygoui.Signal[bool]
 	audioQuery      atomic.Uint64
 
-	phoneState *mygoui.Signal[domain.PhoneMicState]
-	phoneBusy  *mygoui.Signal[bool]
+	phoneState   *mygoui.Signal[domain.PhoneMicState]
+	phoneDevices *mygoui.Signal[[]phonemic.Device]
+	phoneBusy    *mygoui.Signal[bool]
 
 	micTesting    *mygoui.Signal[bool]
 	micLevel      *mygoui.Signal[float32]
@@ -248,6 +250,7 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		audioDevs:           mygoui.NewSignalFunc([]domain.AudioDevice(nil), nil),
 		audioDevsLoaded:     mygoui.NewSignal(false),
 		phoneState:          mygoui.NewSignalFunc(initialPhone, nil),
+		phoneDevices:        mygoui.NewSignalFunc([]phonemic.Device(nil), slices.Equal[[]phonemic.Device]),
 		phoneBusy:           mygoui.NewSignal(false),
 		micTesting:          mygoui.NewSignal(false),
 		micLevel:            mygoui.NewSignal(float32(0)),

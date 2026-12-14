@@ -9,7 +9,7 @@ import (
 )
 
 func TestPhoneMicQRZoomLightbox(t *testing.T) {
-	t.Run("click QR opens lightbox, rotate keeps open, close button and Escape dismiss", func(t *testing.T) {
+	t.Run("lightbox only copies the current invite, close button and Escape dismiss", func(t *testing.T) {
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
 		ctrl.devices = nil
@@ -54,25 +54,14 @@ func TestPhoneMicQRZoomLightbox(t *testing.T) {
 			t.Fatalf("enlarged QR dialog overflows window: %+v", panelRect)
 		}
 
-		// Click Refresh QR inside enlarged modal -> calls Rotate() and keeps modal open.
-		if err := tt.Click("刷新二维码"); err != nil {
-			t.Fatal(err)
+		if tt.HasText("重置连接 ID") || tt.HasText("刷新二维码") {
+			t.Fatal("reset must not appear in QR dialog")
 		}
-		waitFor(t, tt, "rotate applied while lightbox stays open", func() bool {
-			phone.mu.Lock()
-			defer phone.mu.Unlock()
-			return phone.rotateCalls == 1 &&
-				phone.lastSnapInvite == "http://192.168.1.24:54810/mic?t=rotated-1" &&
-				tt.HasText("扫码连接 Mac") &&
-				tt.HasText("关闭放大二维码")
-		})
-
-		// Copy Link inside enlarged modal copies the newly rotated URL.
 		if err := tt.Click("复制链接"); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, tt, "rotated link copied from lightbox", func() bool {
-			return len(copied) == 1 && copied[0] == "http://192.168.1.24:54810/mic?t=rotated-1"
+		waitFor(t, tt, "link copied from lightbox", func() bool {
+			return len(copied) == 1 && copied[0] == "http://192.168.1.10:54810/mic?t=zoom-1"
 		})
 
 		// Click top-right close button -> closes lightbox.

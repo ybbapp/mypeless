@@ -1759,22 +1759,26 @@ func TestPhoneMicSmartCollapseRotateAndNoID(t *testing.T) {
 		}
 		assertNoPhoneMicIDOrCodeText(t, tt, "legacy-id-should-not-render", "http://192.168.1.10:54810/mic?t=auto-listen")
 
-		// Expand QR section -> shows scan hint, Copy Link, Refresh QR, Stop Listening, and Hide button.
 		if err := tt.Click("展开二维码"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "QR invite expanded", func() bool {
 			return tt.HasText("收起") &&
 				tt.HasText("复制链接") &&
-				tt.HasText("刷新二维码") &&
+				tt.HasText("安全与高级") && !tt.HasText("重置连接 ID") &&
 				tt.HasText("停止监听") &&
 				tt.HasText("同一 Wi-Fi 下手机扫码即连，添加到主屏幕后下次打开自动直连。")
 		})
 		assertNoPhoneMicIDOrCodeText(t, tt, "legacy-id-should-not-render", "http://192.168.1.10:54810/mic?t=auto-listen")
 
-		// Click "刷新二维码" -> calls Rotate() and updates Invite URL.
-		if err := tt.Click("刷新二维码"); err != nil {
-			t.Fatal(err)
+		for _, label := range []string{"安全与高级", "重置连接 ID", "取消", "重置连接 ID", "确认重置"} {
+			waitFor(t, tt, label, func() bool { return tt.HasText(label) })
+			if err := tt.Click(label); err != nil {
+				t.Fatal(err)
+			}
+			for tt.Animating() {
+				tt.Frame()
+			}
 		}
 		waitFor(t, tt, "rotate applied to UI state", func() bool {
 			phone.mu.Lock()
@@ -1866,7 +1870,7 @@ func TestPhoneMicSmartCollapseRotateAndNoID(t *testing.T) {
 		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 820)
 		waitFor(t, tt, "waiting QR auto-expanded without local mic", func() bool {
 			return tt.HasText("复制链接") &&
-				tt.HasText("刷新二维码") &&
+				tt.HasText("安全与高级") && !tt.HasText("重置连接 ID") &&
 				tt.HasText("停止监听") &&
 				!tt.HasText("展开二维码") &&
 				!tt.HasText("收起")
@@ -2085,7 +2089,7 @@ func TestVisualReviewScreenshots(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "home phonemic qr light", func() bool {
-			return tt.HasText("复制链接") && tt.HasText("刷新二维码") && tt.HasText("停止监听") && tt.HasText("收起")
+			return tt.HasText("复制链接") && tt.HasText("安全与高级") && tt.HasText("停止监听") && tt.HasText("收起")
 		})
 		assertNoPhoneMicIDOrCodeText(t, tt)
 		tt.Advance(150 * time.Millisecond)
@@ -2115,7 +2119,7 @@ func TestVisualReviewScreenshots(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "home qr dark expanded", func() bool {
-			return tt.HasText("复制链接") && tt.HasText("刷新二维码") && tt.HasText("停止监听")
+			return tt.HasText("复制链接") && tt.HasText("安全与高级") && tt.HasText("停止监听")
 		})
 		assertNoPhoneMicIDOrCodeText(t, tt)
 		tt.Advance(150 * time.Millisecond)

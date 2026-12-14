@@ -147,6 +147,9 @@ export class Room {
     const url = new URL(request.url);
     const role = url.pathname.slice(1);
     const previous = this.active(role);
+    if (role === 'sender' && previous && !previous.deserializeAttachment().released) {
+      return response('Room busy', 409);
+    }
     if (previous) {
       previous.serializeAttachment({ role, active: false });
       previous.close(4001, 'Replaced');
@@ -179,8 +182,29 @@ export class Room {
       return;
     }
     let outgoing;
+    if (role === 'receiver' && type === 'access' && ['pending', 'denied', 'kicked'].includes(msg.action)) {
+      const sender = this.active('sender');
+      if (sender) {
+        sender.serializeAttachment({ role: 'sender', active: false });
+        sender.send(JSON.stringify({ type, action: msg.action }));
+        sender.close(4001, msg.action);
+      }
+      return;
+    }
     if (((type === 'offer' && role === 'sender') || (type === 'answer' && role === 'receiver')) && typeof sdp === 'string') {
       outgoing = { type, sdp };
+      if (type === 'offer') {
+        for (const field of ['deviceId', 'deviceName', 'publicKey', 'signature']) {
+          if (!(field in msg)) continue;
+          if (typeof msg[field] !== 'string' || !msg[field] || msg[field].length > 256) return;
+          outgoing[field] = msg[field];
+        }
+        if (attachment.released) socket.serializeAttachment({ ...attachment, released: false });
+      }
+    } else if (role === 'sender' && type === 'hello') {
+      outgoing = { type };
+    } else if (role === 'receiver' && type === 'challenge' && typeof msg.challenge === 'string' && msg.challenge.length <= 128) {
+      outgoing = { type, challenge: msg.challenge };
     } else if (type === 'candidate' && typeof candidate?.candidate === 'string') {
       const { sdpMid, sdpMLineIndex, usernameFragment } = candidate;
       if ((sdpMid != null && typeof sdpMid !== 'string') ||
@@ -188,6 +212,7 @@ export class Room {
           (usernameFragment != null && typeof usernameFragment !== 'string')) return;
       outgoing = { type, candidate: { candidate: candidate.candidate, sdpMid, sdpMLineIndex, usernameFragment } };
     } else if (type === 'control' && ['reset'].includes(msg.action)) {
+      if (role === 'sender') socket.serializeAttachment({ ...attachment, released: true });
       outgoing = { type, action: msg.action };
     }
     if (outgoing) this.active(other(role))?.send(JSON.stringify(outgoing));

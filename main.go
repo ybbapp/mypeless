@@ -74,7 +74,8 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 
 	ctx, cancel := context.WithCancel(parent)
 	secrets := native.NewKeychainSecretStore(app)
-	phoneMic := phonemic.NewService(phonemic.WithSecretStore(secrets))
+	phoneMic := phonemic.NewService(phonemic.WithSecretStore(secrets),
+		phonemic.WithDeviceStore(filepath.Join(filepath.Dir(path), "phone-devices.json")))
 	phoneMic.SetScreenStreamer(screen.NewStreamer())
 	bridge := native.NewNativeBridge()
 	localAudio := audio.NewRecorder()
