@@ -1,0 +1,282 @@
+package mobileapp
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/url"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+	"github.com/egoist/mygo"
+	"github.com/pion/webrtc/v4"
+)
+
+const protocol = "mypeless-lan-v1"
+
+type pairing struct{ origin, code string }
+
+func parsePairing(raw string) (pairing, error) {
+	raw = strings.TrimSpace(raw)
+	if !strings.Contains(raw, "#") {
+		raw = "mypeless.ybbapp.com/m#" + raw
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Hostname() == "" || parsed.User != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") {
+		return pairing{}, errors.New("无效的配对链接")
+	}
+	code, err := hex.DecodeString(parsed.Fragment)
+	if err != nil || len(code) != 16 {
+		return pairing{}, errors.New("请输入 32 位房间码或完整链接")
+	}
+	return pairing{parsed.Scheme + "://" + parsed.Host, hex.EncodeToString(code)}, nil
+}
+
+func (room pairing) endpoint() string {
+	digest := sha256.Sum256([]byte(room.code))
+	return "ws" + strings.TrimPrefix(room.origin, "http") + "/api/room/" + hex.EncodeToString(digest[:16]) + "/ws?role=sender"
+}
+
+type command struct {
+	Type      string   `json:"type"`
+	Button    string   `json:"button,omitempty"`
+	Count     int      `json:"count,omitempty"`
+	Key       string   `json:"key,omitempty"`
+	Modifiers []string `json:"modifiers,omitempty"`
+	Text      string   `json:"text,omitempty"`
+	Action    string   `json:"action,omitempty"`
+	PID       int      `json:"pid,omitempty"`
+	BundleID  string   `json:"bundleId,omitempty"`
+	HostID    string   `json:"hostId,omitempty"`
+	Reason    string   `json:"reason,omitempty"`
+	DX, DY    float64  `json:"-"`
+}
+
+func (msg command) encode() (string, []byte) {
+	if msg.Type == "m" || msg.Type == "s" {
+		data, _ := json.Marshal(struct {
+			Type string  `json:"t"`
+			DX   float64 `json:"dx"`
+			DY   float64 `json:"dy"`
+		}{msg.Type, msg.DX, msg.DY})
+		return "input", data
+	}
+	data, _ := json.Marshal(msg)
+	return "control", data
+}
+
+type application struct {
+	PID            int
+	BundleID, Name string
+	Active         bool
+}
+type event struct {
+	Type, HostName, ConnectedIP                      string
+	LocalIPs                                         []string
+	ScreenWidth, ScreenHeight                        float64
+	ProtocolVersion                                  json.Number
+	AppVersion, UpdateReadyVersion                   string
+	Enabled                                          bool
+	ActiveHostID, FromHostID, ToHostID, Edge, Reason string
+	Hosts                                            []host
+	Items                                            []application
+}
+
+type signal struct {
+	Type       string                   `json:"type"`
+	SDP        string                   `json:"sdp,omitempty"`
+	Challenge  string                   `json:"challenge,omitempty"`
+	DeviceID   string                   `json:"deviceId,omitempty"`
+	DeviceName string                   `json:"deviceName,omitempty"`
+	PublicKey  string                   `json:"publicKey,omitempty"`
+	Signature  string                   `json:"signature,omitempty"`
+	Action     string                   `json:"action,omitempty"`
+	Candidate  *webrtc.ICECandidateInit `json:"candidate,omitempty"`
+}
+
+func identity() (ed25519.PrivateKey, error) {
+	const name = "mobile-device-seed"
+	seed, err := mygo.Secrets.Get(name)
+	if errors.Is(err, mygo.ErrSecretNotFound) {
+		seed = make([]byte, ed25519.SeedSize)
+		rand.Read(seed)
+		err = mygo.Secrets.Set(name, seed)
+	}
+	if err != nil || len(seed) != ed25519.SeedSize {
+		return nil, errors.New("无法读取设备密钥")
+	}
+	return ed25519.NewKeyFromSeed(seed), nil
+}
+
+func signedOffer(key ed25519.PrivateKey, challenge, sdp string) signal {
+	public := key.Public().(ed25519.PublicKey)
+	msg := signal{Type: "offer", SDP: sdp, DeviceID: hex.EncodeToString(public[:16]), DeviceName: "Mypeless " + runtime.GOOS, PublicKey: base64.StdEncoding.EncodeToString(public)}
+	payload := strings.Join([]string{protocol, challenge, msg.DeviceID, msg.DeviceName, sdp}, "\n")
+	msg.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(key, []byte(payload)))
+	return msg
+}
+
+type client struct{ control, input, audio *webrtc.DataChannel }
+
+func (peer *client) send(msg command) {
+	channel, data := msg.encode()
+	destination := peer.control
+	if channel == "input" {
+		destination = peer.input
+	}
+	if destination.ReadyState() == webrtc.DataChannelStateOpen {
+		_ = destination.SendText(string(data))
+	}
+}
+
+func (peer *client) pcm(data []byte) {
+	if peer.audio.BufferedAmount() < 5120 {
+		_ = peer.audio.Send(data)
+	}
+}
+
+func localIP(address net.IP) bool {
+	return address.IsPrivate() || address.IsLinkLocalUnicast() || address.IsLoopback()
+}
+
+func connect(parent context.Context, room pairing, notify func(event), opened func(*client)) error {
+	key, err := identity()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	timeout := time.AfterFunc(35*time.Second, cancel)
+	defer timeout.Stop()
+	socket, _, err := websocket.Dial(ctx, room.endpoint(), &websocket.DialOptions{Subprotocols: []string{protocol, room.code}})
+	if err != nil {
+		return errors.New("无法连接信令服务")
+	}
+	defer socket.CloseNow()
+	var settings webrtc.SettingEngine
+	settings.SetIPFilter(localIP)
+	settings.SetRemoteIPFilter(localIP)
+	settings.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6})
+	connection, err := webrtc.NewAPI(webrtc.WithSettingEngine(settings)).NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		return err
+	}
+	defer connection.Close()
+	peer := &client{}
+	unreliable := &webrtc.DataChannelInit{Ordered: new(false), MaxRetransmits: new(uint16(0))}
+	if peer.control, err = connection.CreateDataChannel("control", nil); err != nil {
+		return err
+	}
+	if peer.input, err = connection.CreateDataChannel("input", unreliable); err != nil {
+		return err
+	}
+	if peer.audio, err = connection.CreateDataChannel("pcm16", unreliable); err != nil {
+		return err
+	}
+	var once sync.Once
+	for _, channel := range []*webrtc.DataChannel{peer.control, peer.input, peer.audio} {
+		channel.OnClose(cancel)
+		channel.OnOpen(func() {
+			if peer.control.ReadyState() == webrtc.DataChannelStateOpen && peer.input.ReadyState() == webrtc.DataChannelStateOpen && peer.audio.ReadyState() == webrtc.DataChannelStateOpen {
+				once.Do(func() { timeout.Stop(); opened(peer) })
+			}
+		})
+	}
+	peer.control.OnMessage(func(data webrtc.DataChannelMessage) {
+		var message event
+		if data.IsString && json.Unmarshal(data.Data, &message) == nil {
+			notify(message)
+		}
+	})
+	connection.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		if state == webrtc.PeerConnectionStateFailed {
+			cancel()
+		}
+	})
+	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if wsjson.Write(ctx, socket, signal{Type: "keepalive"}) != nil {
+					return
+				}
+			}
+		}
+	}()
+	var pending []webrtc.ICECandidateInit
+	for {
+		var message signal
+		if err = wsjson.Read(ctx, socket, &message); err != nil {
+			if peer.control.ReadyState() == webrtc.DataChannelStateOpen {
+				<-ctx.Done()
+			}
+			return errors.New("连接已断开，请确认同一局域网后重试")
+		}
+		switch message.Type {
+		case "ready":
+			err = wsjson.Write(ctx, socket, signal{Type: "hello"})
+		case "challenge":
+			if message.Challenge == "" || connection.LocalDescription() != nil {
+				return errors.New("握手异常")
+			}
+			offer, offerErr := connection.CreateOffer(nil)
+			if offerErr != nil {
+				return offerErr
+			}
+			gathered := webrtc.GatheringCompletePromise(connection)
+			if err = connection.SetLocalDescription(offer); err != nil {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-gathered:
+			}
+			err = wsjson.Write(ctx, socket, signedOffer(key, message.Challenge, connection.LocalDescription().SDP))
+		case "answer":
+			err = connection.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: message.SDP})
+			for _, candidate := range pending {
+				_ = connection.AddICECandidate(candidate)
+			}
+			pending = nil
+		case "candidate":
+			if message.Candidate == nil {
+				continue
+			}
+			if connection.RemoteDescription() != nil {
+				_ = connection.AddICECandidate(*message.Candidate)
+			} else if len(pending) < 256 {
+				pending = append(pending, *message.Candidate)
+			}
+		case "access":
+			if message.Action == "pending" {
+				return errors.New("请在电脑端批准此设备，然后重新连接")
+			}
+			return errors.New("电脑端已拒绝或结束连接")
+		case "left":
+			if peer.control.ReadyState() != webrtc.DataChannelStateOpen {
+				return errors.New("电脑端已离线")
+			}
+		}
+		if err != nil {
+			return errors.New("配对失败，请重试")
+		}
+	}
+}

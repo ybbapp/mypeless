@@ -1,0 +1,215 @@
+package mobileapp
+
+import (
+	"math"
+	"time"
+)
+
+type HapticDriver interface {
+	Light()
+	Medium()
+	Selection()
+	Success()
+}
+
+type point struct{ x, y float64 }
+
+func (pos point) sub(other point) point { return point{pos.x - other.x, pos.y - other.y} }
+func (pos point) length() float64       { return math.Hypot(pos.x, pos.y) }
+
+type pad struct {
+	size, screen, start, last, residual, velocity           point
+	down, moved, edge, second, dragging, switching, braking bool
+	pressed, movedAt, released, ticked                      time.Time
+	tap                                                     point
+	apps                                                    []application
+	index, notch                                            int
+	send                                                    func(command)
+	haptic                                                  HapticDriver
+}
+
+func smooth(speed, low, high float64) float64 {
+	part := min(1, max(0, (speed-low)/(high-low)))
+	return part * part * (3 - 2*part)
+}
+
+func gain(speed float64) float64 {
+	return .065 + .135*smooth(speed, 0, 160) + .48*smooth(speed, 160, 540) + .92*smooth(speed, 540, 1200)
+}
+
+func (pad *pad) movePixels(delta point) {
+	delta.x += pad.residual.x
+	delta.y += pad.residual.y
+	whole := point{math.Trunc(delta.x), math.Trunc(delta.y)}
+	pad.residual = delta.sub(whole)
+	if whole != (point{}) {
+		pad.send(command{Type: "m", DX: whole.x, DY: whole.y})
+	}
+}
+
+func (pad *pad) press(pos point, now time.Time) {
+	pad.braking = pad.velocity.length() > 0
+	pad.velocity = point{}
+	pad.second = !pad.released.IsZero() && now.Sub(pad.released) < 300*time.Millisecond && pos.sub(pad.tap).length() < 22
+	if !pad.second {
+		pad.flushTap()
+	}
+	pad.released = time.Time{}
+	pad.down, pad.moved, pad.edge = true, false, pos.x > pad.size.x-24
+	pad.start, pad.last, pad.pressed, pad.movedAt = pos, pos, now, now
+}
+
+func (pad *pad) startDrag() {
+	pad.dragging = true
+	pad.send(command{Type: "mouse-down", Button: "left"})
+	pad.haptic.Medium()
+}
+
+func (pad *pad) hold(now time.Time) {
+	if !pad.down || pad.moved || pad.switching || pad.dragging || pad.edge {
+		return
+	}
+	if pad.second && now.Sub(pad.pressed) >= 140*time.Millisecond {
+		pad.startDrag()
+	} else if !pad.second && now.Sub(pad.pressed) >= 450*time.Millisecond && len(pad.apps) > 0 {
+		pad.switching = true
+		pad.index, pad.notch = 0, 0
+		for index, app := range pad.apps {
+			if app.Active {
+				pad.index = index
+			}
+		}
+		pad.haptic.Medium()
+	}
+}
+
+func (pad *pad) move(pos point, now time.Time) {
+	if !pad.down {
+		return
+	}
+	pad.hold(now)
+	travel := pos.sub(pad.start)
+	if pad.switching {
+		target := int(math.Round(travel.x / 44))
+		for target != pad.notch {
+			step := 1
+			if target < pad.notch {
+				step = -1
+			}
+			pad.notch += step
+			pad.index = (pad.index + step + len(pad.apps)) % len(pad.apps)
+			pad.haptic.Selection()
+		}
+		return
+	}
+	if !pad.moved && travel.length() < 4 {
+		return
+	}
+	if pad.second && !pad.dragging && !pad.edge {
+		pad.startDrag()
+	}
+	delta := pos.sub(pad.last)
+	seconds := max(.004, now.Sub(pad.movedAt).Seconds())
+	pad.last, pad.movedAt, pad.moved = pos, now, true
+	if pad.edge {
+		pad.send(command{Type: "s", DY: delta.y})
+		return
+	}
+	factor := gain(delta.length() / seconds)
+	pixels := point{delta.x * factor * pad.screen.x / pad.size.x, delta.y * factor * pad.screen.y / pad.size.y}
+	pad.movePixels(pixels)
+	pad.velocity = point{pixels.x / seconds, pixels.y / seconds}
+}
+
+func (pad *pad) direction(pos point) string {
+	delta := pos.sub(point{pad.size.x / 2, pad.size.y / 2})
+	radius := min(pad.size.x, pad.size.y) * .38
+	if math.Abs(delta.length()-radius) > 22 {
+		return ""
+	}
+	switch {
+	case math.Abs(delta.x) < 26 && delta.y < 0:
+		return "up"
+	case math.Abs(delta.x) < 26:
+		return "down"
+	case math.Abs(delta.y) < 26 && delta.x < 0:
+		return "left"
+	case math.Abs(delta.y) < 26:
+		return "right"
+	}
+	return ""
+}
+
+func (pad *pad) release(now time.Time, cancel bool) {
+	if !pad.down {
+		return
+	}
+	pad.down = false
+	switch {
+	case pad.dragging:
+		pad.send(command{Type: "mouse-up", Button: "left"})
+	case cancel:
+	case pad.switching:
+		app := pad.apps[pad.index]
+		pad.send(command{Type: "activate-app", PID: app.PID, BundleID: app.BundleID})
+	case pad.moved:
+		if now.Sub(pad.movedAt) < 70*time.Millisecond && pad.velocity.length() > 450 {
+			pad.ticked = now
+			return
+		}
+	case !pad.braking && now.Sub(pad.pressed) < 320*time.Millisecond:
+		if key := pad.direction(pad.start); key != "" {
+			pad.send(command{Type: "key", Key: key})
+			pad.haptic.Selection()
+		} else if pad.second {
+			pad.send(command{Type: "mouse-click", Button: "left", Count: 2})
+			pad.haptic.Medium()
+		} else {
+			pad.tap, pad.released = pad.start, now
+			pad.haptic.Light()
+		}
+	}
+	pad.velocity = point{}
+	pad.dragging, pad.switching = false, false
+}
+
+func (pad *pad) twoFingers(delta point, tap bool) {
+	pad.velocity = point{}
+	pad.released = time.Time{}
+	if tap {
+		pad.send(command{Type: "mouse-click", Button: "right", Count: 1})
+		pad.haptic.Medium()
+	} else {
+		pad.send(command{Type: "s", DX: delta.x, DY: delta.y})
+	}
+}
+
+func (pad *pad) flushTap() {
+	if !pad.released.IsZero() {
+		pad.send(command{Type: "mouse-click", Button: "left", Count: 1})
+		pad.released = time.Time{}
+	}
+}
+
+func (pad *pad) frame(now time.Time) bool {
+	if !pad.released.IsZero() {
+		if now.Sub(pad.released) < 300*time.Millisecond {
+			return true
+		}
+		pad.flushTap()
+	}
+	if pad.down {
+		pad.hold(now)
+		return !pad.moved && !pad.dragging && !pad.switching
+	}
+	seconds := now.Sub(pad.ticked).Seconds()
+	if seconds > .15 || pad.velocity.length() < 12 {
+		pad.velocity = point{}
+		return false
+	}
+	decay := math.Exp(-seconds * 14)
+	pad.movePixels(point{pad.velocity.x * (1 - decay) / 14, pad.velocity.y * (1 - decay) / 14})
+	pad.velocity = point{pad.velocity.x * decay, pad.velocity.y * decay}
+	pad.ticked = now
+	return true
+}
