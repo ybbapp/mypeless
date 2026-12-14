@@ -85,13 +85,20 @@ if command -v swiftc >/dev/null && [[ ${sdk%%.*} =~ ^[0-9]+$ ]] && (( ${sdk%%.*}
     helper="$app/Contents/Helpers/mypeless-speech-helper"
     mkdir -p "$(dirname "$helper")"
     swiftc -O -target "$(uname -m)-apple-macos13.0" internal/stt/speechhelper/main.swift -o "$helper"
-    codesign --force --options runtime --sign "$sign_identity" "$helper"
-    codesign --force --options runtime --entitlements entitlements.plist --sign "$sign_identity" "$app"
+    sign_flags=(--force --sign "$sign_identity")
+    if [[ "$sign_identity" != "-" ]]; then
+        sign_flags+=(--options runtime --timestamp)
+    fi
+    codesign "${sign_flags[@]}" "$helper"
+    codesign "${sign_flags[@]}" --entitlements entitlements.plist "$app"
     stage=$(mktemp -d)
     trap 'rm -rf "$stage"' EXIT
     ditto "$app" "$stage/Mypeless.app"
     ln -s /Applications "$stage/Applications"
     hdiutil create -ov -format UDZO -volname Mypeless -srcfolder "$stage" "$dmg"
+    if [[ "$sign_identity" != "-" ]]; then
+        codesign --force --timestamp --sign "$sign_identity" "$dmg"
+    fi
 fi
 codesign --verify --deep --strict --verbose=2 "$app"
 sign_info=$(codesign -dvvv "$app" 2>&1)
