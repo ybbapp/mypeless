@@ -1,12 +1,17 @@
 import { pairingCode, roomFor, signalProtocol } from './public/room.js';
+import {
+  AUTH_RATE_LIMIT_WINDOW_MS,
+  GITHUB_REPO,
+  authRateLimiter,
+  getLatestRelease,
+  isTrustedGitHubUrl,
+  safeFileName,
+  timingSafeEqualStrings,
+} from './lib.js';
 
 const roles = ['receiver', 'sender'];
 const other = role => role === 'receiver' ? 'sender' : 'receiver';
-const textEncoder = new TextEncoder();
-
-export const AUTH_RATE_LIMIT_WINDOW_MS = 60_000;
-export const AUTH_RATE_LIMIT_MAX_FAILURES = 15;
-export const AUTH_RATE_LIMIT_MAX_ENTRIES = 2048;
+const DOWNLOAD_PATHS = new Set(['/download', '/download/', '/download/macos', '/download/latest']);
 
 const response = (body, status, extraHeaders) => new Response(body, {
   status,
@@ -17,123 +22,79 @@ const tooManyRequestsResponse = () => response('Too Many Requests', 429, {
   'Retry-After': String(Math.ceil(AUTH_RATE_LIMIT_WINDOW_MS / 1000)),
 });
 
-export function timingSafeEqualBytes(a, b, subtle = crypto?.subtle) {
-  if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array)) return false;
-  if (a.byteLength !== b.byteLength) return false;
-  if (a.byteLength === 0) return true;
-  if (typeof subtle?.timingSafeEqual === 'function') {
-    return subtle.timingSafeEqual(a, b);
-  }
-  let diff = 0;
-  for (let i = 0; i < a.byteLength; i++) {
-    diff |= a[i] ^ b[i];
-  }
-  return diff === 0;
-}
-
-export function timingSafeEqualStrings(a, b, subtle = crypto?.subtle) {
-  if (typeof a !== 'string' || typeof b !== 'string') return false;
-  const bytesA = textEncoder.encode(a);
-  const bytesB = textEncoder.encode(b);
-  if (bytesA.byteLength !== bytesB.byteLength) {
-    timingSafeEqualBytes(bytesB, bytesB, subtle);
-    return false;
-  }
-  return timingSafeEqualBytes(bytesA, bytesB, subtle);
-}
-
-export function createAuthRateLimiter({
-  windowMs = AUTH_RATE_LIMIT_WINDOW_MS,
-  maxFailures = AUTH_RATE_LIMIT_MAX_FAILURES,
-  maxEntries = AUTH_RATE_LIMIT_MAX_ENTRIES,
-} = {}) {
-  const entries = new Map();
-
-  function pruneTimestamps(timestamps, now) {
-    const cutoff = now - windowMs;
-    let firstValid = 0;
-    while (firstValid < timestamps.length && timestamps[firstValid] <= cutoff) {
-      firstValid += 1;
-    }
-    if (firstValid > 0) timestamps.splice(0, firstValid);
-    return timestamps;
-  }
-
-  function evictStaleAndOverflow(now) {
-    for (const [key, timestamps] of entries) {
-      pruneTimestamps(timestamps, now);
-      if (timestamps.length === 0) {
-        entries.delete(key);
-      } else {
-        break;
-      }
-    }
-    while (entries.size > maxEntries) {
-      const oldestKey = entries.keys().next().value;
-      if (oldestKey === undefined) break;
-      entries.delete(oldestKey);
-    }
-  }
-
-  return {
-    isLimited(ip, now = Date.now()) {
-      const timestamps = entries.get(ip);
-      if (!timestamps) return false;
-      pruneTimestamps(timestamps, now);
-      if (timestamps.length === 0) {
-        entries.delete(ip);
-        return false;
-      }
-      return timestamps.length >= maxFailures;
-    },
-
-    recordFailure(ip, now = Date.now()) {
-      let timestamps = entries.get(ip);
-      if (timestamps) {
-        entries.delete(ip);
-        pruneTimestamps(timestamps, now);
-      } else {
-        timestamps = [];
-      }
-      timestamps.push(now);
-      if (timestamps.length > maxFailures) {
-        timestamps.splice(0, timestamps.length - maxFailures);
-      }
-      entries.set(ip, timestamps);
-      if (entries.size > maxEntries) {
-        evictStaleAndOverflow(now);
-      }
-      return timestamps.length;
-    },
-
-    reset() {
-      entries.clear();
-    },
-
-    get size() {
-      return entries.size;
-    },
-  };
-}
-
-const authRateLimiter = createAuthRateLimiter();
-
-export function resetAuthRateLimit() {
-  authRateLimiter.reset();
-}
-
 function clientIPFrom(request) {
   const ip = request.headers.get('CF-Connecting-IP')?.trim();
   return ip || 'unknown';
 }
 
+async function handleDownload(request, url, fetchFn = fetch) {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return response('Method not allowed', 405);
+  }
+  const release = await getLatestRelease({ fetchFn });
+  const targetUrl = release?.dmg?.url;
+  if (!isTrustedGitHubUrl(targetUrl)) {
+    return Response.redirect(`https://github.com/${GITHUB_REPO}/releases/latest`, 302);
+  }
+  if (url.searchParams.get('direct') === '1') {
+    return new Response(null, {
+      status: 302,
+      headers: {
+        Location: targetUrl,
+        'Cache-Control': 'public, max-age=300',
+        'X-Mypeless-Version': release.tag,
+      },
+    });
+  }
+  try {
+    const upstream = await fetchFn(targetUrl, {
+      method: request.method,
+      redirect: 'follow',
+      headers: { 'User-Agent': 'mypeless-web' },
+      cf: { cacheTtl: 3600, cacheEverything: true },
+    });
+    if (!upstream.ok) {
+      return Response.redirect(targetUrl, 302);
+    }
+    const headers = new Headers();
+    headers.set('Content-Type', 'application/x-apple-diskimage');
+    headers.set('Content-Disposition', `attachment; filename="${safeFileName(release.dmg.name)}"`);
+    headers.set('Cache-Control', 'public, max-age=3600');
+    headers.set('X-Content-Type-Options', 'nosniff');
+    headers.set('X-Mypeless-Version', release.tag);
+    const contentLength = upstream.headers.get('Content-Length');
+    if (contentLength) headers.set('Content-Length', contentLength);
+    const etag = upstream.headers.get('ETag');
+    if (etag) headers.set('ETag', etag);
+    return new Response(request.method === 'HEAD' ? null : upstream.body, {
+      status: 200,
+      headers,
+    });
+  } catch {
+    return Response.redirect(targetUrl, 302);
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    const fetchFn = env?.FETCH ?? fetch;
     if (url.pathname === '/api/health' && request.method === 'GET') {
       return Response.json({ ok: true, service: 'mypeless-stream' }, { headers: { 'Cache-Control': 'no-store' } });
     }
-    if (url.pathname === '/m' || url.pathname === '/') return env.ASSETS.fetch(new Request(new URL('/mic', url), request));
+    if (url.pathname === '/api/release') {
+      if (request.method !== 'GET' && request.method !== 'HEAD') {
+        return response('Method not allowed', 405);
+      }
+      const release = await getLatestRelease({ fetchFn });
+      return Response.json(release, {
+        headers: { 'Cache-Control': 'public, max-age=300, stale-while-revalidate=3600' },
+      });
+    }
+    if (DOWNLOAD_PATHS.has(url.pathname)) {
+      return handleDownload(request, url, fetchFn);
+    }
+    if (url.pathname === '/m') return env.ASSETS.fetch(new Request(new URL('/mic', url), request));
     const match = /^\/api\/room\/([^/]+)\/ws$/.exec(url.pathname);
     if (!match) return url.pathname.startsWith('/api/') ? response('Not found', 404) : env.ASSETS.fetch(request);
     if (request.method !== 'GET') return response('Method not allowed', 405);

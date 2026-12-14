@@ -924,13 +924,17 @@ test('standalone display mode detection and fullscreen tip copy adapt for PWA st
   assert.equal(FULLSCREEN_TIP_STANDALONE, '当前已处于全屏独立模式');
 });
 
-test('worker routes /, /m, and /mic to mic.html and all referenced public assets exist', async () => {
+test('worker routes / to index.html, /m and /mic to mic.html, and all referenced public assets exist', async () => {
   const publicDir = new URL('../public/', import.meta.url);
   const env = {
     ASSETS: {
       async fetch(request) {
         const pathname = new URL(request.url).pathname;
-        const rel = pathname === '/mic' ? 'mic.html' : pathname.replace(/^\/+/, '');
+        const rel = pathname === '/'
+          ? 'index.html'
+          : pathname === '/mic'
+            ? 'mic.html'
+            : pathname.replace(/^\/+/, '');
         const fileUrl = new URL(rel, publicDir);
         if (!existsSync(fileURLToPath(fileUrl))) return new Response('Not found', { status: 404 });
         return new Response(readFileSync(fileUrl, 'utf8'), { status: 200 });
@@ -942,7 +946,14 @@ test('worker routes /, /m, and /mic to mic.html and all referenced public assets
   assert.equal(health.status, 200);
   assert.deepEqual(await health.json(), { ok: true, service: 'mypeless-stream' });
 
-  for (const path of ['/', '/m', '/mic']) {
+  const home = await worker.fetch(new Request('https://mypeless.ybbapp.com/'), env);
+  assert.equal(home.status, 200, '/');
+  const homeBody = await home.text();
+  assert.match(homeBody, /href="\/download"/, 'homepage must link to /download');
+  assert.match(homeBody, /href="\/mic"/, 'homepage must link to /mic');
+  assert.match(homeBody, /location\.replace\('\/m' \+ location\.hash\)/, 'homepage must redirect legacy pairing hashes to /m');
+
+  for (const path of ['/m', '/mic']) {
     const res = await worker.fetch(new Request(`https://mypeless.ybbapp.com${path}`), env);
     assert.equal(res.status, 200, path);
     const body = await res.text();
@@ -952,6 +963,12 @@ test('worker routes /, /m, and /mic to mic.html and all referenced public assets
 
   for (const asset of [
     '/manifest.webmanifest',
+    '/favicon.svg',
+    '/apple-touch-icon.png',
+    '/icon-192.png',
+    '/icon-512.png',
+    '/home.css',
+    '/home.js',
     '/style.css',
     '/app.js',
     '/caption.js',

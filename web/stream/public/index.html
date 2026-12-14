@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#090c11">
+  <meta name="description" content="Mypeless · macOS 原生语音输入与 AI 润色助手。纯 Go 构建，支持 Apple Speech 离线识别与纯局域网手机麦。">
+  <title>Mypeless · macOS 原生语音输入与 AI 助手</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <link rel="stylesheet" href="/home.css">
+  <script>
+    if (/^#(?:id=)?[0-9a-f]{32}$/i.test(location.hash)) {
+      location.replace('/m' + location.hash);
+    }
+  </script>
+  <script type="module" src="/home.js"></script>
+</head>
+<body>
+  <header class="site-header" id="site-header" data-scrolled="false">
+    <div class="container header-inner">
+      <a class="brand-link" href="#top" aria-label="Mypeless">
+        <img class="brand-icon" src="/icon-192.png" alt="" width="30" height="30">
+        <span class="brand-wordmark">Mypeless</span>
+      </a>
+
+      <div class="header-right">
+        <nav class="site-nav" aria-label="主导航">
+          <a class="nav-link nav-hide-mobile" href="#download" data-i18n="nav.download">下载</a>
+          <a class="nav-link nav-link-accent" href="/mic" data-i18n="nav.openMic">手机麦</a>
+          <a class="nav-link nav-hide-mobile" href="https://github.com/ybbapp/mypeless" target="_blank" rel="noopener noreferrer">GitHub</a>
+        </nav>
+
+        <div class="lang-switch" role="group" aria-label="切换语言">
+          <button type="button" class="lang-option" data-lang="zh" aria-pressed="true">中</button>
+          <button type="button" class="lang-option" data-lang="en" aria-pressed="false">EN</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="container">
+        <h1 class="hero-headline" data-i18n="hero.title">开口即输入</h1>
+        <p class="hero-subcopy" data-i18n="hero.subcopy">macOS 原生语音输入与 AI 润色。纯 Go，零 WebView。</p>
+
+        <div class="hero-action">
+          <a class="btn-primary" href="/download">
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M10 3v10"/>
+              <path d="m6 9 4 4 4-4"/>
+              <path d="M4 16h12"/>
+            </svg>
+            <span data-i18n="hero.cta">下载 macOS 版</span>
+          </a>
+
+          <p class="hero-meta">
+            <span id="hero-release-meta">v0.1.9 · 8.2 MB · Apple Silicon · macOS 13+</span>
+            <a class="meta-link" id="hero-release-notes" href="https://github.com/ybbapp/mypeless/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="hero.releases">Releases</a>
+          </p>
+        </div>
+
+        <div class="stage-shell">
+          <div class="stage-topbar">
+            <div class="stage-app">
+              <span class="window-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+              <span id="stage-app-label" data-i18n="stage.app">备忘录</span>
+            </div>
+
+            <div class="segmented" role="tablist" aria-label="交互演示">
+              <button type="button" class="segmented-tab" role="tab" data-scene="dictate" aria-selected="true" data-i18n="stage.dictate">听写</button>
+              <button type="button" class="segmented-tab" role="tab" data-scene="polish" aria-selected="false" data-i18n="stage.polish">AI 润色</button>
+              <button type="button" class="segmented-tab" role="tab" data-scene="lan" aria-selected="false" data-i18n="stage.lan">手机麦</button>
+            </div>
+          </div>
+
+          <div class="editor-surface">
+            <div class="lan-route-bar" id="lan-route-bar" hidden>
+              <span>iPhone</span>
+              <span class="lan-route-line" aria-hidden="true"></span>
+              <span class="lan-route-ip">WebRTC · 192.168.1.24</span>
+              <span class="lan-route-line" aria-hidden="true"></span>
+              <span>Mac</span>
+            </div>
+
+            <p class="editor-output" id="stage-output"></p>
+
+            <div class="capsule-float" aria-live="polite">
+              <div class="capsule-mark" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="19" height="19" fill="none">
+                  <path d="M6.5 7.8 10.1 15.4" stroke="#7c8ca3" stroke-width="2.1" stroke-linecap="round"/>
+                  <path d="M13.7 7.8 16.7 15.8" stroke="#7c8ca3" stroke-width="2.1" stroke-linecap="round"/>
+                  <path d="M4.6 12.6 C6.6 9.3 8.9 9.4 11.4 12.8 C13.8 16.1 15.8 15.6 18.2 13.7" stroke="#5cecc5" stroke-width="1.55" stroke-linecap="round"/>
+                  <path d="M3.4 16.0 6.5 7.8" stroke="#f3f7fc" stroke-width="2.1" stroke-linecap="round"/>
+                  <path d="M10.1 15.4 13.7 7.8" stroke="#f3f7fc" stroke-width="2.1" stroke-linecap="round"/>
+                  <path d="M19.75 8.35 C19.75 7.55 21.45 7.55 21.45 8.35 L21.15 11.2 C21.1 11.7 20.1 11.7 20.05 11.2 Z" fill="#5cecc5"/>
+                  <circle cx="20.6" cy="13.3" r="0.98" fill="#5cecc5"/>
+                </svg>
+              </div>
+              <div class="capsule-copy">
+                <p class="capsule-line" id="capsule-line"></p>
+                <p class="capsule-keys" id="capsule-keys"></p>
+              </div>
+              <canvas class="capsule-wave" id="capsule-wave" width="208" height="64" aria-hidden="true"></canvas>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="dictation">
+      <div class="container">
+        <h2 class="section-heading" data-i18n="dictation.heading">按两下，说完即上屏</h2>
+
+        <div class="dictation-grid">
+          <div class="trigger-board">
+            <div class="keycap-row" role="group" aria-label="快捷键预设">
+              <button type="button" class="keycap" data-shortcut="control" aria-pressed="true">⌃ Control</button>
+              <button type="button" class="keycap" data-shortcut="fn" aria-pressed="false">🌐 Fn</button>
+              <button type="button" class="keycap" data-shortcut="cmd" aria-pressed="false">⌘ Cmd</button>
+              <span class="keycap-mult" id="keycap-mult" data-i18n="dictation.doublePress">×2</span>
+            </div>
+
+            <div class="flow-timeline" aria-label="听写流程">
+              <div class="flow-node">
+                <span class="flow-bar"><span class="flow-bar-fill flow-bar-voice"></span></span>
+                <strong id="flow-trigger-key">⌃ ×2</strong>
+                <span data-i18n="dictation.flowSpeak">实时流式识别</span>
+              </div>
+              <div class="flow-node">
+                <span class="flow-bar"><span class="flow-bar-fill flow-bar-pause"></span></span>
+                <strong>1.6s</strong>
+                <span data-i18n="dictation.flowPause">停顿自动收口</span>
+              </div>
+              <div class="flow-node">
+                <span class="flow-bar"><span class="flow-bar-fill flow-bar-land"></span></span>
+                <strong data-i18n="dictation.flowLandTitle">上屏</strong>
+                <span data-i18n="dictation.flowLand">保留原剪贴板</span>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <div class="engine-grid">
+              <div class="engine-cell"><strong>Apple Speech</strong><span data-i18n="engines.apple">离线流式</span></div>
+              <div class="engine-cell"><strong>OpenAI Whisper</strong><span data-i18n="engines.whisper">多语种</span></div>
+              <div class="engine-cell"><strong>Deepgram</strong><span data-i18n="engines.deepgram">低延迟</span></div>
+              <div class="engine-cell"><strong>AssemblyAI</strong><span data-i18n="engines.assembly">高精度</span></div>
+              <div class="engine-cell"><strong data-i18n="engines.aliyunName">阿里云</strong><span data-i18n="engines.aliyun">中文优化</span></div>
+              <div class="engine-cell"><strong data-i18n="engines.volcName">火山引擎</strong><span data-i18n="engines.volc">中英混说</span></div>
+            </div>
+
+            <div class="native-facts">
+              <div class="native-fact">
+                <strong>~8 MB</strong>
+                <span data-i18n="facts.pureGo">纯 Go 零 WebView</span>
+              </div>
+              <div class="native-fact">
+                <strong>Keychain</strong>
+                <span data-i18n="facts.keychain">密钥本地托管</span>
+              </div>
+              <div class="native-fact">
+                <strong>SQLite</strong>
+                <span data-i18n="facts.sqlite">本机听写历史</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section lan-section" id="phone-mic">
+      <div class="container">
+        <h2 class="section-heading" data-i18n="lan.heading">扫码连手机，音频画面不出内网</h2>
+
+        <div class="lan-grid">
+          <div class="phone-stage">
+            <div class="phone-frame">
+              <div class="phone-screen" id="phone-screen" data-mode="remote">
+                <div class="phone-view" data-phone-view="remote">
+                  <div class="phone-bar">
+                    <strong>Studio Mac</strong>
+                    <span>LAN WebRTC</span>
+                  </div>
+                  <div class="phone-trackpad">
+                    <span class="trackpad-cursor" aria-hidden="true"></span>
+                    <span data-i18n="lan.trackpad">无线触控板</span>
+                    <span>60Hz</span>
+                  </div>
+                  <div class="phone-controls">
+                    <div class="phone-key phone-key-primary" data-i18n="lan.keyDictate">听写</div>
+                    <div class="phone-key" data-i18n="lan.keyApps">切 App</div>
+                    <div class="phone-key" data-i18n="lan.keyKeys">键盘</div>
+                  </div>
+                </div>
+
+                <div class="phone-view" data-phone-view="pip" hidden>
+                  <div class="phone-bar">
+                    <strong>Studio Mac</strong>
+                    <span>HEVC · PiP</span>
+                  </div>
+                  <div class="phone-pip-screen">
+                    <div class="pip-window">
+                      <span class="window-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+                      <span class="pip-line"></span>
+                      <span class="pip-line pip-line-short"></span>
+                    </div>
+                    <div class="pip-footer">
+                      <span>1280p · Auto</span>
+                      <span data-i18n="lan.pipBadge">系统画中画</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="phone-view" data-phone-view="oled" hidden>
+                  <div class="phone-oled-center">
+                    <div class="oled-ring" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="9" y="3" width="6" height="11" rx="3"/>
+                        <path d="M5 10a7 7 0 0 0 14 0"/>
+                        <path d="M12 17v4"/>
+                      </svg>
+                    </div>
+                    <strong data-i18n="lan.oledTitle">OLED 纯黑收音</strong>
+                    <span>#000000 · Wake Lock</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="segmented" role="tablist" aria-label="手机界面模式">
+              <button type="button" class="segmented-tab" role="tab" data-phone-mode="remote" aria-selected="true" data-i18n="lan.tabRemote">触控遥控</button>
+              <button type="button" class="segmented-tab" role="tab" data-phone-mode="pip" aria-selected="false" data-i18n="lan.tabPip">桌面 PiP</button>
+              <button type="button" class="segmented-tab" role="tab" data-phone-mode="oled" aria-selected="false" data-i18n="lan.tabOled">OLED 纯黑</button>
+            </div>
+          </div>
+
+          <div>
+            <div class="lan-diagram" aria-label="局域网直连架构">
+              <div class="lan-device">
+                <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="4" width="18" height="12" rx="2"/>
+                  <path d="M2 20h20"/>
+                </svg>
+                <span>Mac</span>
+              </div>
+
+              <div class="lan-link-mid">
+                <strong>Wi-Fi WebRTC P2P</strong>
+                <div class="lan-wire" aria-hidden="true"></div>
+                <span data-i18n="lan.noCloud">零公网中转 · 浏览器扫码即连</span>
+              </div>
+
+              <div class="lan-device">
+                <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="6" y="2" width="12" height="20" rx="2.5"/>
+                  <path d="M11 18h2"/>
+                </svg>
+                <span>iPhone</span>
+              </div>
+            </div>
+
+            <ul class="compact-list">
+              <li class="compact-item">
+                <strong data-i18n="lan.row1Title">无线手机麦</strong>
+                <span data-i18n="lan.row1Val">外接麦原声 · 实时字幕 · 常亮防断</span>
+              </li>
+              <li class="compact-item">
+                <strong data-i18n="lan.row2Title">一屏 Mac 遥控</strong>
+                <span data-i18n="lan.row2Val">触控板 · 切 App · 媒体音量 · 虚拟键盘</span>
+              </li>
+              <li class="compact-item">
+                <strong data-i18n="lan.row3Title">远程看桌面</strong>
+                <span data-i18n="lan.row3Val">HEVC 硬件编码 · 自适应画质 · iPhone PiP</span>
+              </li>
+            </ul>
+
+            <div class="lan-cta-wrap">
+              <a class="inline-action-link" href="/mic">
+                <span data-i18n="lan.openMic">打开局域网手机麦</span>
+                <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M5 10h10"/>
+                  <path d="m11 6 4 4-4 4"/>
+                </svg>
+              </a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="download">
+      <div class="container">
+        <h2 class="section-heading" data-i18n="download.heading">下载 Mypeless</h2>
+
+        <div class="download-shell">
+          <div class="download-top">
+            <div class="release-identity">
+              <img class="release-app-icon" src="/icon-192.png" alt="Mypeless" width="58" height="58">
+              <div>
+                <p class="release-title" id="release-title">Mypeless v0.1.9</p>
+                <p class="release-specs" id="release-specs">mypeless-0.1.9-arm64.dmg · 8.2 MB · Apple Silicon · macOS 13+</p>
+              </div>
+            </div>
+
+            <a class="btn-primary" href="/download">
+              <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10 3v10"/>
+                <path d="m6 9 4 4 4-4"/>
+                <path d="M4 16h12"/>
+              </svg>
+              <span data-i18n="download.cta">下载 DMG</span>
+            </a>
+          </div>
+
+          <ol class="steps-strip">
+            <li class="step-item" data-i18n="download.step1">拖入「应用程序」</li>
+            <li class="step-item" data-i18n="download.step2">授予麦克风与辅助权限</li>
+            <li class="step-item" data-i18n="download.step3">连按 Control 开说</li>
+          </ol>
+
+          <div class="download-bottom">
+            <div class="code-row">
+              <code id="verify-cmd">shasum -a 256 ~/Downloads/mypeless-0.1.9-arm64.dmg</code>
+              <button type="button" class="copy-cmd-btn" id="copy-verify-btn" data-i18n="download.copy">复制</button>
+            </div>
+
+            <div class="download-links">
+              <a href="/download?direct=1" data-i18n="download.direct">GitHub 源站</a>
+              <a id="checksums-link" href="https://github.com/ybbapp/mypeless/releases/download/v0.1.9/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">SHA256SUMS.txt</a>
+              <a href="https://github.com/ybbapp/mypeless/releases" target="_blank" rel="noopener noreferrer" data-i18n="download.history">历史版本</a>
+              <a href="https://github.com/ybbapp/mypeless/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="/icon-192.png" alt="" width="20" height="20" style="border-radius:5px">
+        <span>Mypeless · MIT</span>
+      </div>
+
+      <div class="footer-links">
+        <a href="/download" data-i18n="footer.download">下载</a>
+        <a href="/mic" data-i18n="footer.phoneMic">手机麦</a>
+        <a href="https://github.com/ybbapp/mypeless" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/ybbapp/mypeless/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

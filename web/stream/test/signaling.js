@@ -63,7 +63,19 @@ try {
   const health = await fetch(new URL('/api/health', base), { signal: AbortSignal.timeout(timeout) });
   assert.equal(health.status, 200);
   assert.deepEqual(await health.json(), { ok: true, service: 'mypeless-stream' });
-  for (const path of ['/', '/mic', '/m']) {
+  const home = await fetch(new URL('/', base), { redirect: 'manual', signal: AbortSignal.timeout(timeout) });
+  assert.equal(home.status, 200, '/');
+  const homeHtml = await home.text();
+  assert.match(homeHtml, /href="\/download"/, '/');
+  assert.match(homeHtml, /href="\/mic"/, '/');
+
+  const releaseRes = await fetch(new URL('/api/release', base), { signal: AbortSignal.timeout(timeout) });
+  assert.equal(releaseRes.status, 200, '/api/release');
+  const release = await releaseRes.json();
+  assert.match(release.tag ?? '', /^v\d+\.\d+\.\d+/, '/api/release tag');
+  assert.match(release.dmg?.name ?? '', /\.dmg$/i, '/api/release dmg');
+
+  for (const path of ['/mic', '/m']) {
     const page = await fetch(new URL(path, base), { redirect: 'manual', signal: AbortSignal.timeout(timeout) });
     assert.equal(page.status, 200, path);
     assert.match(await page.text(), /在 Mac 上打开 Mypeless → 首页 → 局域网手机麦/, path);

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import worker, {
+import worker from '../worker.js';
+import {
   AUTH_RATE_LIMIT_MAX_ENTRIES,
   AUTH_RATE_LIMIT_MAX_FAILURES,
   AUTH_RATE_LIMIT_WINDOW_MS,
@@ -8,7 +9,7 @@ import worker, {
   resetAuthRateLimit,
   timingSafeEqualBytes,
   timingSafeEqualStrings,
-} from '../worker.js';
+} from '../lib.js';
 import { roomFor, signalProtocol } from '../public/room.js';
 
 const validToken = '0123456789abcdef0123456789abcdef';

@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="8" y1="6" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#222832"/>
+      <stop offset="100%" stop-color="#0D1117"/>
+    </linearGradient>
+    <linearGradient id="mint" x1="12" y1="30" x2="52" y2="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4DE3B8"/>
+      <stop offset="100%" stop-color="#84F7D7"/>
+    </linearGradient>
+    <linearGradient id="silver" x1="10" y1="18" x2="36" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#CBD7E6"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14.5" fill="url(#bg)" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1.5"/>
+  <path d="M18.2 21.8 27.6 41.2" stroke="#76859C" stroke-width="5.2" stroke-linecap="round"/>
+  <path d="M36.5 21.8 44.3 42.2" stroke="#76859C" stroke-width="5.2" stroke-linecap="round"/>
+  <path d="M13.5 34 C18.8 25.4 24.8 25.8 31.2 34.4 C37.2 42.5 42.4 41.4 48.2 36.6" stroke="url(#mint)" stroke-width="3.6" stroke-linecap="round"/>
+  <path d="M10.4 42.6 18.2 21.8" stroke="url(#silver)" stroke-width="5.2" stroke-linecap="round"/>
+  <path d="M27.6 41.2 36.5 21.8" stroke="url(#silver)" stroke-width="5.2" stroke-linecap="round"/>
+  <path d="M51.7 22.8 C51.7 20.8 56.1 20.8 56.1 22.8 L55.3 30.2 C55.2 31.5 52.6 31.5 52.5 30.2 Z" fill="url(#mint)"/>
+  <circle cx="53.9" cy="35.6" r="2.55" fill="url(#mint)"/>
+</svg>
