@@ -5,10 +5,12 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -22,6 +24,55 @@ import (
 )
 
 const testCode = "0123456789abcdef0123456789abcdef"
+
+func TestSignalingProxyFallback(t *testing.T) {
+	if os.Getenv("MYPELESS_PROXY_TEST_CHILD") == "" {
+		t.Setenv("MYPELESS_PROXY_TEST_CHILD", "1")
+		t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+		t.Setenv("HTTPS_PROXY", os.Getenv("HTTP_PROXY"))
+		t.Setenv("NO_PROXY", "")
+		t.Setenv("no_proxy", "")
+		output, err := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSignalingProxyFallback$").CombinedOutput()
+		if err != nil {
+			t.Fatalf("isolated proxy environment: %v\n%s", err, output)
+		}
+		return
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		conn, err := websocket.Accept(writer, request, &websocket.AcceptOptions{Subprotocols: []string{signalProtocol}})
+		if err == nil {
+			defer conn.CloseNow()
+			_, _, _ = conn.Read(request.Context())
+		}
+	}))
+	defer server.Close()
+	transport := server.Client().Transport.(*http.Transport).Clone()
+	transport.Proxy = http.ProxyFromEnvironment
+	attempts := make(chan string, 4)
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		attempts <- address
+		if address != "example.com:443" {
+			return nil, errors.New("proxy unavailable")
+		}
+		return new(net.Dialer).DialContext(ctx, network, server.Listener.Addr().String())
+	}
+	original := http.DefaultTransport
+	http.DefaultTransport = transport
+	defer func() { http.DefaultTransport = original }()
+	svc := NewService(WithBaseURL("https://example.com"), WithMachineID(testMachineID))
+	defer svc.Close()
+	if err := svc.Connect(""); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for _, want := range []string{"127.0.0.1:1", "example.com:443"} {
+		if got := receive(t, ctx, attempts); got != want {
+			t.Fatalf("dialed %q, want %q", got, want)
+		}
+	}
+	waitState(t, ctx, svc, func(state domain.PhoneMicState) bool { return state.Waiting })
+}
 
 func TestPairingCredentials(t *testing.T) {
 	invite, signal, err := pairingURLs(defaultURL, testCode)

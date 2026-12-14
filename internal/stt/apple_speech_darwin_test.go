@@ -152,15 +152,15 @@ func TestAppleSpeechStreamFinish(t *testing.T) {
 		wantErr  error
 	}{
 		{"final", func(stream *appleSpeechStream) {
-			stream.record(speechResult{transcription: domain.Transcription{Text: "你好, world!", Language: "zh-CN"}}, true, false)
+			stream.record(0, speechObservation{Text: "你好, world!", Language: "zh-CN", Final: true}, nil, false)
 		}, "你好, world!", nil},
 		{"native cancellation", func(stream *appleSpeechStream) {
 			defer speechPool()()
 			failure := objc.ID(objc.GetClass("NSError")).Send(appleSelector("errorWithDomain:code:userInfo:"), appleString("kLSRErrorDomain"), 301, objc.ID(0))
-			stream.receive(0, failure, "zh-CN")
+			stream.receive(0, failure, "zh-CN", 0)
 		}, "你好 world", nil},
 		{"failure", func(stream *appleSpeechStream) {
-			stream.record(speechResult{err: errSpeechServiceUnavailable}, true, false)
+			stream.record(0, speechObservation{Final: true}, errSpeechServiceUnavailable, false)
 		}, "", errSpeechServiceUnavailable},
 		{"caller cancellation", func(stream *appleSpeechStream) {
 			_ = stream.Cancel()
@@ -172,7 +172,7 @@ func TestAppleSpeechStreamFinish(t *testing.T) {
 			updates := make(chan domain.PartialTranscript, 1)
 			go stream.deliverPartials(func(partial domain.PartialTranscript) { updates <- partial })
 			t.Cleanup(func() { _ = stream.Cancel() })
-			stream.record(speechResult{transcription: domain.Transcription{Text: "你好 world", Language: "zh-CN"}}, false, false)
+			stream.record(0, speechObservation{Text: "你好 world", Language: "zh-CN"}, nil, false)
 			select {
 			case got := <-updates:
 				if want := (domain.PartialTranscript{Text: "你好 world", Language: "zh-CN"}); got != want {
@@ -195,6 +195,50 @@ func TestAppleSpeechStreamFinish(t *testing.T) {
 	defer cancel()
 	if _, err := stream.Finish(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Finish deadline returned %v", err)
+	}
+}
+
+func TestAppleSpeechRollover(t *testing.T) {
+	stream := &appleSpeechStream{done: make(chan struct{}), partials: make(chan domain.PartialTranscript, 1)}
+	stream.record(0, speechObservation{Text: "hello", Language: "en", Final: true}, nil, false)
+	if !stream.rollover || stream.last.Text != "hello" {
+		t.Fatal("early final did not preserve speech for rollover")
+	}
+	stream.task.request = 1
+	generation, restart, err := stream.preparePush()
+	stream.task.request = 0
+	if err != nil || !restart || generation != 1 {
+		t.Fatalf("preparePush = %d, %v, %v", generation, restart, err)
+	}
+	stream.record(0, speechObservation{Final: true}, context.Canceled, true)
+	stream.record(generation, speechObservation{Text: "world", Language: "en"}, nil, false)
+	stream.record(generation, speechObservation{}, nil, false)
+	if got := <-stream.partials; got.Text != "hello world" || got.Language != "en" {
+		t.Fatalf("partial = %+v", got)
+	}
+	defer speechPool()()
+	failure := objc.ID(objc.GetClass("NSError")).Send(appleSelector("errorWithDomain:code:userInfo:"), appleString("kAFAssistantErrorDomain"), 1110, objc.ID(0))
+	stream.receive(0, failure, "en", generation)
+	if !stream.rollover || stream.generation != 2 {
+		t.Fatal("1110 did not trigger rollover")
+	}
+	got, err := stream.Finish(t.Context())
+	if err != nil || got.Text != "hello world" || got.Language != "en" {
+		t.Fatalf("Finish = %+v, %v", got, err)
+	}
+}
+
+func TestAppleSpeechEmptyRolloverLimit(t *testing.T) {
+	stream := &appleSpeechStream{done: make(chan struct{}), task: speechTask{request: 1}}
+	for range maxEmptyRollovers {
+		stream.record(stream.generation, speechObservation{Final: true}, domain.ErrNoSpeech, true)
+		if _, restart, err := stream.preparePush(); err != nil || !restart {
+			t.Fatalf("expected restart: %v", err)
+		}
+	}
+	stream.record(stream.generation, speechObservation{Final: true}, nil, false)
+	if _, _, err := stream.preparePush(); err == nil || stream.outcome.err != domain.ErrNoSpeech {
+		t.Fatal("empty recognition kept restarting")
 	}
 }
 
@@ -233,7 +277,7 @@ func TestAppleSpeechStreamTailSettle(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				stream := &appleSpeechStream{done: make(chan struct{})}
 				feed := func(text string, final bool) {
-					stream.record(speechResult{transcription: domain.Transcription{Text: text, Language: "zh-CN"}}, final, false)
+					stream.record(0, speechObservation{Text: text, Language: "zh-CN", Final: final}, nil, false)
 				}
 				if test.initial != "" {
 					feed(test.initial, false)

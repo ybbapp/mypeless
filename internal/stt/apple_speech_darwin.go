@@ -18,10 +18,11 @@ import (
 )
 
 const (
-	nsUTF8Encoding   = 4
-	speechAuthorized = 3
-	speechFinishWait = 15 * time.Second
-	speechTailSettle = 600 * time.Millisecond
+	nsUTF8Encoding    = 4
+	speechAuthorized  = 3
+	speechFinishWait  = 15 * time.Second
+	speechTailSettle  = 600 * time.Millisecond
+	maxEmptyRollovers = 3
 )
 
 type speechClasses struct {
@@ -180,26 +181,14 @@ func (*AppleSpeech) StartStream(ctx context.Context, opts domain.TranscribeOptio
 	defer queue.Send(appleSelector("release"))
 	queue.Send(appleSelector("setMaxConcurrentOperationCount:"), 1)
 	recognizer.Send(appleSelector("setQueue:"), queue)
-	request := objc.ID(objc.GetClass("SFSpeechAudioBufferRecognitionRequest")).Send(appleSelector("new"))
-	if request == 0 {
-		return nil, fmt.Errorf("Apple Speech: could not create streaming request")
-	}
-	defer request.Send(appleSelector("release"))
-	if err := configureSpeechRequest(request, opts, true); err != nil {
-		return nil, err
+	stream := &appleSpeechStream{done: make(chan struct{}), opts: opts}
+	if onPartial != nil {
+		stream.partials = make(chan domain.PartialTranscript, 1)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	stream := &appleSpeechStream{done: make(chan struct{})}
-	if onPartial != nil {
-		stream.partials = make(chan domain.PartialTranscript, 1)
-	}
-	language := speechLanguage(recognizer)
-	handler := objc.NewBlock(func(_ objc.Block, result, failure objc.ID) {
-		stream.receive(result, failure, language)
-	})
-	stream.task, err = startSpeechTask(recognizer, request, handler)
+	stream.task, err = stream.startRecognition(recognizer, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -216,33 +205,75 @@ func (*AppleSpeech) StartStream(ctx context.Context, opts domain.TranscribeOptio
 	return stream, nil
 }
 
+func (stream *appleSpeechStream) startRecognition(recognizer objc.ID, generation uint64) (speechTask, error) {
+	request := objc.ID(objc.GetClass("SFSpeechAudioBufferRecognitionRequest")).Send(appleSelector("new"))
+	if request == 0 {
+		return speechTask{}, fmt.Errorf("Apple Speech: could not create streaming request")
+	}
+	defer request.Send(appleSelector("release"))
+	if err := configureSpeechRequest(request, stream.opts, true); err != nil {
+		return speechTask{}, err
+	}
+	language := speechLanguage(recognizer)
+	handler := objc.NewBlock(func(_ objc.Block, result, failure objc.ID) {
+		stream.receive(result, failure, language, generation)
+	})
+	return startSpeechTask(recognizer, request, handler)
+}
+
 type appleSpeechStream struct {
 	nativeMu    sync.Mutex
 	task        speechTask
-	ending      bool
+	opts        domain.TranscribeOptions
 	stopContext func() bool
 
-	resultMu    sync.Mutex
-	last        domain.Transcription
-	lastChanged time.Time
-	tailUpdates chan struct{}
-	outcome     speechResult
-	done        chan struct{}
-	partials    chan domain.PartialTranscript
+	resultMu       sync.Mutex
+	endedAt        time.Time
+	rollover       bool
+	generation     uint64
+	emptyRollovers int
+	stitcher       speechStitcher
+	last           domain.Transcription
+	lastChanged    time.Time
+	tailUpdates    chan struct{}
+	outcome        speechResult
+	done           chan struct{}
+	partials       chan domain.PartialTranscript
+}
+
+func (stream *appleSpeechStream) preparePush() (uint64, bool, error) {
+	stream.resultMu.Lock()
+	defer stream.resultMu.Unlock()
+	select {
+	case <-stream.done:
+	default:
+		if stream.endedAt.IsZero() && stream.task.request != 0 {
+			restart := stream.rollover
+			stream.rollover = false
+			return stream.generation, restart, nil
+		}
+	}
+	return 0, false, fmt.Errorf("Apple Speech: stream no longer accepts audio")
 }
 
 func (stream *appleSpeechStream) PushAudio(chunk domain.AudioChunk) error {
 	stream.nativeMu.Lock()
 	defer stream.nativeMu.Unlock()
-	if stream.ending || stream.task.request == 0 {
-		return fmt.Errorf("Apple Speech: stream no longer accepts audio")
-	}
-	select {
-	case <-stream.done:
-		return fmt.Errorf("Apple Speech: stream no longer accepts audio")
-	default:
+	generation, restart, err := stream.preparePush()
+	if err != nil {
+		return err
 	}
 	defer speechPool()()
+	if restart {
+		previous := stream.task
+		next, err := stream.startRecognition(previous.recognizer, generation)
+		previous.release()
+		stream.task = next
+		if err != nil {
+			stream.fail(err)
+			return err
+		}
+	}
 	buffer, err := speechPCMBuffer(chunk)
 	if err != nil || buffer == 0 {
 		return err
@@ -320,17 +351,24 @@ func (stream *appleSpeechStream) tailWait(endedAt time.Time) (time.Duration, boo
 func (stream *appleSpeechStream) endAudio() {
 	stream.nativeMu.Lock()
 	defer stream.nativeMu.Unlock()
+	stream.resultMu.Lock()
 	select {
 	case <-stream.done:
+		stream.resultMu.Unlock()
 		return
 	default:
 	}
-	if !stream.ending {
-		stream.ending = true
-		if stream.task.request != 0 {
-			defer speechPool()()
-			stream.task.request.Send(appleSelector("endAudio"))
-		}
+	sendEnd := stream.endedAt.IsZero() && !stream.rollover && stream.task.request != 0
+	if stream.endedAt.IsZero() {
+		stream.endedAt = time.Now()
+	}
+	if stream.rollover {
+		stream.completeLocked(domain.ErrNoSpeech, true)
+	}
+	stream.resultMu.Unlock()
+	if sendEnd {
+		defer speechPool()()
+		stream.task.request.Send(appleSelector("endAudio"))
 	}
 }
 
@@ -347,7 +385,7 @@ func (stream *appleSpeechStream) closeNative(cancelErr error) {
 	stream.nativeMu.Lock()
 	defer stream.nativeMu.Unlock()
 	if cancelErr != nil {
-		stream.record(speechResult{err: cancelErr}, true, false)
+		stream.fail(cancelErr)
 	}
 	if stream.stopContext != nil {
 		stream.stopContext()
@@ -362,14 +400,25 @@ func (stream *appleSpeechStream) closeNative(cancelErr error) {
 	}
 }
 
-func (stream *appleSpeechStream) receive(result, failure objc.ID, language string) {
+func (stream *appleSpeechStream) receive(result, failure objc.ID, language string, generation uint64) {
+	defer speechPool()()
 	if result != 0 {
 		best := result.Send(appleSelector("bestTranscription"))
-		text, err := transcription(appleGoString(best.Send(appleSelector("formattedString"))), language)
-		final := objc.Send[bool](result, appleSelector("isFinal"))
-		if !final || err == nil || failure == 0 {
-			stream.record(speechResult{transcription: text, err: err}, final, final && err == domain.ErrNoSpeech)
-			if final {
+		obs := speechObservation{
+			Text: appleGoString(best.Send(appleSelector("formattedString"))), Language: language,
+			Final: objc.Send[bool](result, appleSelector("isFinal")),
+		}
+		segments := best.Send(appleSelector("segments"))
+		if segments != 0 && objc.Send[uint](segments, appleSelector("count")) > 0 {
+			first := segments.Send(appleSelector("firstObject"))
+			last := segments.Send(appleSelector("lastObject"))
+			obs.HasSegments = true
+			obs.FirstTimestamp = objc.Send[float64](first, appleSelector("timestamp"))
+			obs.LastEndTimestamp = objc.Send[float64](last, appleSelector("timestamp")) + objc.Send[float64](last, appleSelector("duration"))
+		}
+		if !obs.Final || strings.TrimSpace(obs.Text) != "" || failure == 0 {
+			stream.record(generation, obs, nil, false)
+			if obs.Final {
 				return
 			}
 		}
@@ -378,7 +427,7 @@ func (stream *appleSpeechStream) receive(result, failure objc.ID, language strin
 		kind := appleGoString(failure.Send(appleSelector("domain")))
 		code := objc.Send[int](failure, appleSelector("code"))
 		err, benign := speechStreamFailure(kind, code, appleGoString(failure.Send(appleSelector("localizedDescription"))))
-		stream.record(speechResult{err: err}, true, benign)
+		stream.record(generation, speechObservation{Final: true}, err, benign)
 	}
 }
 
@@ -393,7 +442,28 @@ func speechStreamFailure(kind string, code int, description string) (error, bool
 	}
 }
 
-func (stream *appleSpeechStream) record(result speechResult, final, fallback bool) {
+func (stream *appleSpeechStream) fail(err error) {
+	stream.resultMu.Lock()
+	defer stream.resultMu.Unlock()
+	select {
+	case <-stream.done:
+	default:
+		stream.completeLocked(err, false)
+	}
+}
+
+func (stream *appleSpeechStream) completeLocked(err error, fallback bool) {
+	if (err == nil || fallback) && stream.last.Text != "" {
+		stream.outcome = speechResult{transcription: stream.last}
+	} else if err == nil {
+		stream.outcome.err = domain.ErrNoSpeech
+	} else {
+		stream.outcome.err = err
+	}
+	close(stream.done)
+}
+
+func (stream *appleSpeechStream) record(generation uint64, obs speechObservation, err error, benign bool) {
 	stream.resultMu.Lock()
 	defer stream.resultMu.Unlock()
 	select {
@@ -401,31 +471,51 @@ func (stream *appleSpeechStream) record(result speechResult, final, fallback boo
 		return
 	default:
 	}
-	if final {
-		if fallback && stream.last.Text != "" {
-			result = speechResult{transcription: stream.last}
-		}
-		stream.outcome = result
-		close(stream.done)
+	if generation != stream.generation || stream.rollover {
 		return
 	}
-	if result.err == nil {
-		if result.transcription.Text != stream.last.Text {
-			stream.lastChanged = time.Now()
+	ending := !stream.endedAt.IsZero()
+	if err == nil {
+		now := time.Now()
+		observedAt := now
+		if ending {
+			observedAt = stream.endedAt
+		}
+		stream.stitcher.Observe(obs, observedAt)
+		if stream.stitcher.current != "" {
+			stream.emptyRollovers = 0
+		}
+		if text := stream.stitcher.Combined(); text != stream.last.Text {
+			stream.last = domain.Transcription{Text: text, Language: obs.Language}
+			stream.lastChanged = now
 			select {
 			case stream.tailUpdates <- struct{}{}:
 			default:
 			}
-		}
-		stream.last = result.transcription
-		if stream.partials != nil {
-			select {
-			case <-stream.partials:
-			default:
+			if stream.partials != nil && (!obs.Final || !ending) {
+				select {
+				case <-stream.partials:
+				default:
+				}
+				stream.partials <- domain.PartialTranscript{Text: text, Language: obs.Language}
 			}
-			stream.partials <- domain.PartialTranscript{Text: stream.last.Text, Language: stream.last.Language}
 		}
 	}
+	if !obs.Final {
+		return
+	}
+	if !ending && (err == nil || (benign && err == domain.ErrNoSpeech)) {
+		if stream.stitcher.current == "" {
+			stream.emptyRollovers++
+		}
+		stream.stitcher.CommitCurrent()
+		if stream.emptyRollovers <= maxEmptyRollovers {
+			stream.generation++
+			stream.rollover = true
+			return
+		}
+	}
+	stream.completeLocked(err, benign)
 }
 
 func (stream *appleSpeechStream) deliverPartials(onPartial func(domain.PartialTranscript)) {
