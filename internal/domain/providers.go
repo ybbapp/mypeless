@@ -3,7 +3,25 @@ package domain
 import "context"
 
 type TranscribeOptions struct {
-	Config STTConfig
+	Config            STTConfig
+	ContextualStrings []string
+}
+
+type VocabularyWord struct {
+	Text   string
+	Pinned bool
+	Seed   bool
+}
+
+type VocabularyEditor interface {
+	Words() []VocabularyWord
+	SetWord(word string, pinned bool) error
+}
+
+type Vocabulary interface {
+	VocabularyEditor
+	Hints(ActiveAppContext) []string
+	Learn(raw, processed string) error
 }
 
 type Transcription struct {

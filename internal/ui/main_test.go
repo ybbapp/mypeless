@@ -864,6 +864,40 @@ func TestSettingsUpdateCredentialsAndModels(t *testing.T) {
 	assertNoReactiveBugs(t, tt)
 }
 
+type vocabController struct {
+	*fakeController
+	words []domain.VocabularyWord
+}
+
+func (ctrl *vocabController) Vocabulary() domain.VocabularyEditor { return ctrl }
+func (ctrl *vocabController) Words() []domain.VocabularyWord      { return ctrl.words }
+func (ctrl *vocabController) SetWord(word string, pinned bool) error {
+	ctrl.words = slices.DeleteFunc(ctrl.words, func(item domain.VocabularyWord) bool { return item.Text == word })
+	if pinned {
+		ctrl.words = append(ctrl.words, domain.VocabularyWord{Text: word, Pinned: true})
+	}
+	return nil
+}
+
+func TestSettingsVocabulary(t *testing.T) {
+	ctrl := &vocabController{newFakeController(true), []domain.VocabularyWord{{Text: "WDGT"}}}
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl.fakeController, PageSettings, nil)), 1100, 1500)
+	waitFor(t, tt, "learned vocabulary", func() bool { return tt.HasText("Learned from dictation") })
+	if err := tt.Click("New term"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("COS")
+	if err := tt.Click("Pin term"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "pinned term", func() bool { return tt.HasText("Pinned") && len(ctrl.words) == 2 && ctrl.words[1].Text == "COS" })
+	if err := tt.Click("Block WDGT"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "blocked term", func() bool { return !tt.HasText("Learned from dictation") && len(ctrl.words) == 1 })
+	assertNoReactiveBugs(t, tt)
+}
+
 func TestSettingsShortcutRecorderAndAppleSpeechLocale(t *testing.T) {
 	ctrl := newFakeController(true)
 	tr := &i18n.Translator{}

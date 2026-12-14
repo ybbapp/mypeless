@@ -1,14 +1,20 @@
 package stt
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -117,6 +123,39 @@ func (*AppleSpeech) TestConnection(ctx context.Context, config domain.STTConfig)
 	return ctx.Err()
 }
 
+func speechHelper() string {
+	version, err := syscall.Sysctl("kern.osproductversion")
+	major, _ := strconv.Atoi(strings.SplitN(version, ".", 2)[0])
+	if err != nil || major < 26 {
+		return ""
+	}
+	binary, err := os.Executable()
+	if err != nil || filepath.Base(filepath.Dir(binary)) != "MacOS" {
+		return ""
+	}
+	path := filepath.Join(filepath.Dir(binary), "..", "Helpers", "mypeless-speech-helper")
+	if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() && info.Mode()&0111 != 0 {
+		return path
+	}
+	return ""
+}
+
+func (*AppleSpeech) PreferBatch() bool { return speechHelper() != "" }
+
+func analyzeSpeech(ctx context.Context, helper, path string, opts domain.TranscribeOptions) (domain.Transcription, bool) {
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, helper, "transcribe", path, appleRecognitionLocale(opts.Config))
+	words, _ := json.Marshal(append([]string{}, opts.ContextualStrings...))
+	cmd.Stdin = bytes.NewReader(words)
+	data, err := cmd.Output()
+	var result struct{ Status, Text, Language string }
+	if err != nil || json.Unmarshal(data, &result) != nil || result.Status != "ok" || strings.TrimSpace(result.Text) == "" {
+		return domain.Transcription{}, false
+	}
+	return domain.Transcription{Text: strings.TrimSpace(result.Text), Language: strings.ReplaceAll(result.Language, "_", "-")}, true
+}
+
 func (*AppleSpeech) Transcribe(ctx context.Context, audio domain.AudioBuffer, opts domain.TranscribeOptions) (domain.Transcription, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.Transcription{}, err
@@ -138,6 +177,14 @@ func (*AppleSpeech) Transcribe(ctx context.Context, audio domain.AudioBuffer, op
 		return domain.Transcription{}, err
 	}
 	defer os.Remove(path)
+	if helper := speechHelper(); helper != "" {
+		if result, ok := analyzeSpeech(ctx, helper, path, opts); ok {
+			return result, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return domain.Transcription{}, err
+		}
+	}
 
 	results := make(chan speechResult, 1)
 	task, err := classes.startTask(ctx, path, opts, results)
@@ -711,7 +758,14 @@ func configureSpeechRequest(request objc.ID, opts domain.TranscribeOptions, stre
 	if appleResponds(request, "setAddsPunctuation:") {
 		request.Send(appleSelector("setAddsPunctuation:"), true)
 	}
-	if streaming && appleResponds(request, "setTaskHint:") {
+	if len(opts.ContextualStrings) > 0 && appleResponds(request, "setContextualStrings:") {
+		words := objc.ID(objc.GetClass("NSMutableArray")).Send(appleSelector("array"))
+		for _, word := range opts.ContextualStrings {
+			words.Send(appleSelector("addObject:"), appleString(word))
+		}
+		request.Send(appleSelector("setContextualStrings:"), words)
+	}
+	if appleResponds(request, "setTaskHint:") {
 		const dictation = 1
 		request.Send(appleSelector("setTaskHint:"), dictation)
 	}

@@ -460,6 +460,60 @@ func renderSettingsSpeech(s *appState, lang domain.Language) {
 			})
 		})
 	})
+	if provider, ok := s.ctrl.(interface {
+		Vocabulary() domain.VocabularyEditor
+	}); ok && provider.Vocabulary() != nil {
+		renderVocabulary(s, lang, provider.Vocabulary())
+	}
+}
+
+func renderVocabulary(s *appState, lang domain.Language, editor domain.VocabularyEditor) {
+	input := mygoui.NewSignal("")
+	failed := mygoui.NewSignal(false)
+	revision := mygoui.NewSignal(0)
+	set := func(word string, pinned bool) {
+		if err := editor.SetWord(strings.TrimSpace(word), pinned); err != nil {
+			failed.Set(true)
+			return
+		}
+		failed.Set(false)
+		if pinned {
+			input.Set("")
+		}
+		revision.Set(revision.Peek() + 1)
+	}
+	mygoui.Column().Style(cardStyle, style.Gap(8)).Children(func() {
+		mygoui.Text(t(s.tr, lang, "settings.vocab.title")).Style(sectionTitleStyle)
+		mygoui.Text(t(s.tr, lang, "settings.vocab.hint")).Style(mutedTextStyle)
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Gap(8)).Children(func() {
+			label := t(s.tr, lang, "settings.vocab.input")
+			mygoui.TextInput(input).Placeholder(label).Label(label).Style(style.Grow(1))
+			mygoui.Button(t(s.tr, lang, "settings.vocab.add")).OnClick(func() { set(input.Peek(), true) })
+		})
+		mygoui.Show(failed, func() { statusBadge(t(s.tr, lang, "settings.vocab.error"), toneDanger) })
+		mygoui.DynamicOn(func() [2]uint64 {
+			return [2]uint64{uint64(revision.Get()), s.snap.Get().LibraryRevision}
+		}, func([2]uint64) {
+			words := editor.Words()
+			for _, group := range []string{"settings.vocab.pinned", "settings.vocab.learned", "settings.vocab.seed"} {
+				var names []string
+				for _, word := range words {
+					if word.Pinned == (group == "settings.vocab.pinned") && word.Seed == (group == "settings.vocab.seed") {
+						names = append(names, word.Text)
+					}
+				}
+				if len(names) == 0 {
+					continue
+				}
+				mygoui.Text(t(s.tr, lang, group)).Style(smallLabelStyle)
+				mygoui.Row().Style(style.Direction(style.Horizontal), style.Wrap(true), style.Gap(6)).Children(func() {
+					for _, name := range names {
+						mygoui.Button(name + " ×").Label(t(s.tr, lang, "settings.vocab.block", name)).Style(style.Padding(3, 10)).OnClick(func() { set(name, false) })
+					}
+				})
+			}
+		})
+	})
 }
 
 // Tab 2 (index 1): AI Polish (minimal, plain-language core controls only)
@@ -1397,7 +1451,7 @@ func renderSTTQuickLanguagesSection(s *appState, lang domain.Language) {
 			for _, opt := range candidates {
 				item := opt
 				mygoui.ButtonBase().
-					Label("Toggle language " + item.Value).
+					Label("Toggle language "+item.Value).
 					OnClick(func() {
 						s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
 							c.STT.Languages = toggleSTTCandidateLanguage(c.STT.Languages, item.Value)

@@ -132,7 +132,7 @@ func TestRecorderKeepsCompleteAudioWithUnreadPreviews(t *testing.T) {
 		preview.Samples[0] = 0
 		i++
 	}
-	if i != 8 || buffer.Samples[0] != 0.5 {
+	if i != 128 || buffer.Samples[0] != 0.5 {
 		t.Fatalf("previews = %d, complete buffer first sample = %v", i, buffer.Samples[0])
 	}
 	i = 0

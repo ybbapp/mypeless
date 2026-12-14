@@ -80,6 +80,19 @@ dmg="$package_dir/mypeless-${version}-${arch}.dmg"
 plist="$app/Contents/Info.plist"
 executable="$app/Contents/MacOS/$(plutil -extract CFBundleExecutable raw "$plist")"
 
+sdk=$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || true)
+if command -v swiftc >/dev/null && [[ ${sdk%%.*} =~ ^[0-9]+$ ]] && (( ${sdk%%.*} >= 26 )); then
+    helper="$app/Contents/Helpers/mypeless-speech-helper"
+    mkdir -p "$(dirname "$helper")"
+    swiftc -O -target "$(uname -m)-apple-macos13.0" internal/stt/speechhelper/main.swift -o "$helper"
+    codesign --force --options runtime --sign "$sign_identity" "$helper"
+    codesign --force --options runtime --entitlements entitlements.plist --sign "$sign_identity" "$app"
+    stage=$(mktemp -d)
+    trap 'rm -rf "$stage"' EXIT
+    ditto "$app" "$stage/Mypeless.app"
+    ln -s /Applications "$stage/Applications"
+    hdiutil create -ov -format UDZO -volname Mypeless -srcfolder "$stage" "$dmg"
+fi
 codesign --verify --deep --strict --verbose=2 "$app"
 sign_info=$(codesign -dvvv "$app" 2>&1)
 if [[ "${ALLOW_ADHOC_SIGN:-0}" != "1" ]]; then

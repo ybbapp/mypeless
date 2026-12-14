@@ -10,6 +10,7 @@ import (
 
 const (
 	wavRate       = 16000
+	wavPadding    = wavRate * 150 / 1000
 	wavHeaderSize = 44
 	minAudioMS    = 20
 )
@@ -31,12 +32,13 @@ func EncodeWAV(audio domain.AudioBuffer) ([]byte, error) {
 		return nil, domain.ErrNoSpeech
 	}
 	maxDataBytes := min(uint64(math.MaxUint32-36), uint64(math.MaxInt-wavHeaderSize))
-	if outputFrames > float64(maxDataBytes/2) {
+	if outputFrames+2*wavPadding > float64(maxDataBytes/2) {
 		return nil, fmt.Errorf("%w: audio exceeds the RIFF size limit", domain.ErrInvalidConfig)
 	}
 
-	wav := newWAV(int(outputFrames))
-	var audible bool
+	filtered := make([]float32, int(outputFrames))
+	const alpha = 1 / (1 + 2*math.Pi*80/wavRate)
+	var previous, high, peak, energy, inputEnergy float64
 	for frame := range int(outputFrames) {
 		position := float64(frame) * float64(rate) / wavRate
 		left := min(int(position), inputFrames-1)
@@ -44,16 +46,30 @@ func EncodeWAV(audio domain.AudioBuffer) ([]byte, error) {
 		first := monoFrame(audio.Samples[left*channels:][:channels])
 		second := monoFrame(audio.Samples[right*channels:][:channels])
 		sample := first + (second-first)*(position-float64(left))
+		inputEnergy += sample * sample
+		high = alpha * (high + sample - previous)
+		previous = sample
+		filtered[frame] = float32(high)
+		peak = max(peak, math.Abs(high))
+		energy += high * high
+	}
+	if peak < 0.5/32768 {
+		return nil, domain.ErrNoSpeech
+	}
+	rms := math.Sqrt(energy / outputFrames)
+	gain := min(1.0, 1/peak)
+	if energy >= .25*inputEnergy && peak >= .008 && rms >= .001 && rms < .06 && peak < .9 {
+		gain = min(4.0, .06/rms, .9/peak)
+	}
+	wav := newWAV(len(filtered) + 2*wavPadding)
+	for frame, value := range filtered {
+		sample := max(-1.0, min(1.0, float64(value)*gain))
 		scale := 32767.0
 		if sample < 0 {
 			scale = 32768
 		}
 		pcm := int16(math.Round(sample * scale))
-		audible = audible || pcm != 0
-		binary.LittleEndian.PutUint16(wav[wavHeaderSize+frame*2:], uint16(pcm))
-	}
-	if !audible {
-		return nil, domain.ErrNoSpeech
+		binary.LittleEndian.PutUint16(wav[wavHeaderSize+(frame+wavPadding)*2:], uint16(pcm))
 	}
 	return wav, nil
 }

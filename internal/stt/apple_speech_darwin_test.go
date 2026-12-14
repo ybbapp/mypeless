@@ -63,13 +63,18 @@ func TestAppleSpeechRequestSetsOnDevice(t *testing.T) {
 	}
 	defer request.Send(appleSelector("release"))
 	opts := domain.TranscribeOptions{
-		Config: domain.STTConfig{RequireOnDevice: true},
+		Config:            domain.STTConfig{RequireOnDevice: true},
+		ContextualStrings: []string{"WDGT"},
 	}
 	if err := configureSpeechRequest(request, opts, false); err != nil {
 		t.Fatal(err)
 	}
 	if !objc.Send[bool](request, appleSelector("requiresOnDeviceRecognition")) {
 		t.Error("native request does not require on-device recognition")
+	}
+	words := request.Send(appleSelector("contextualStrings"))
+	if appleGoString(words.Send(appleSelector("firstObject"))) != "WDGT" || objc.Send[int](request, appleSelector("taskHint")) != 1 {
+		t.Error("missing batch context or dictation hint")
 	}
 	checkPunctuation(t, request)
 }

@@ -80,8 +80,16 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	bridge := native.NewNativeBridge()
 	localAudio := audio.NewRecorder()
 	historyAudio := audio.NewArchiveStore(store.AudioDir())
+	var vocabulary domain.Vocabulary
+	if words, err := stt.OpenVocabulary(filepath.Join(filepath.Dir(path), "vocabulary.json")); err != nil {
+		log.Printf("vocabulary unavailable: %v", err)
+	} else {
+		vocabulary = words
+	}
 	ctrl := pipeline.NewController(pipeline.Deps{
-		Store: store, Secrets: secrets,
+		Vocabulary:     vocabulary,
+		TailDrainDelay: 150 * time.Millisecond,
+		Store:          store, Secrets: secrets,
 		Audio:            phonemic.NewRouterRecorder(localAudio, phoneMic),
 		Hotkeys:          hotkey.NewManager(),
 		Native:           bridge,

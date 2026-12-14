@@ -22,17 +22,19 @@ func TestEncodeWAVHeaderAndStereoInterpolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(wav) != 44+320*2 {
+	if len(wav) != 44+(320+2*wavPadding)*2 {
 		t.Fatalf("WAV size = %d", len(wav))
 	}
 	checkWAVHeader(t, wav)
-	for i, want := range []int16{-32768, -8192, 16384, 24575, 32767, 16384, 0} {
-		if got := int16(binary.LittleEndian.Uint16(wav[44+i*2:])); got != want {
+	for i, want := range []int16{-31770, -6975, 17065, 24487, 31683, 14834, -1502} {
+		if got := int16(binary.LittleEndian.Uint16(wav[44+(wavPadding+i)*2:])); got != want {
 			t.Errorf("PCM frame %d = %d, want %d", i, got, want)
 		}
 	}
-	if got := binary.LittleEndian.Uint16(wav[len(wav)-2:]); got != 16384 {
-		t.Errorf("final frame = %d, want final source frame repeated", got)
+	for offset := range 2 * wavPadding {
+		if wav[44+offset] != 0 || wav[len(wav)-1-offset] != 0 {
+			t.Fatal("nonzero padding")
+		}
 	}
 }
 
@@ -46,12 +48,35 @@ func TestEncodeWAVNonIntegerRate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := len(wav); got != 44+320*2 {
+	if got := len(wav); got != 44+(320+2*wavPadding)*2 {
 		t.Fatalf("WAV size = %d", got)
 	}
 	// Output frame 1 interpolates source frames 2 and 3 at 2.75625.
-	if got := binary.LittleEndian.Uint16(wav[46:]); got != 28774 {
+	if got := binary.LittleEndian.Uint16(wav[46+2*wavPadding:]); got != 29490 {
 		t.Errorf("interpolated PCM = %d", got)
+	}
+}
+
+func TestWAVGainAndHighPass(t *testing.T) {
+	for _, test := range []struct{ amplitude, frequency, low, high float64 }{
+		{.02, 440, .065, .081}, {.0003, 440, .0002, .0004}, {.3, 10, .02, .05},
+	} {
+		audio := domain.AudioBuffer{Format: domain.AudioFormat{SampleRate: wavRate, Channels: 1}, Samples: make([]float32, wavRate)}
+		for index := range audio.Samples {
+			audio.Samples[index] = float32(test.amplitude * math.Sin(2*math.Pi*test.frequency*float64(index)/wavRate))
+		}
+		wav, err := EncodeWAV(audio)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var peak float64
+		for frame := wavRate / 2; frame < wavRate; frame++ {
+			value := int16(binary.LittleEndian.Uint16(wav[44+2*(wavPadding+frame):]))
+			peak = max(peak, math.Abs(float64(value)/32768))
+		}
+		if peak < test.low || peak > test.high {
+			t.Errorf("%v peak=%f", test, peak)
+		}
 	}
 }
 
