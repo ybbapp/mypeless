@@ -10,7 +10,6 @@ import (
 )
 
 func renderOnboarding(s *appState) {
-	icons := getIcons()
 	c := mygoui.Current()
 	titleBar := c.TitleBar()
 
@@ -55,16 +54,7 @@ func renderOnboarding(s *appState) {
 				style.NoShrink(true),
 			).Children(func() {
 				mygoui.Row().Style(style.Align(style.Center), style.Gap(10)).Children(func() {
-					mygoui.Box().Style(
-						style.Width(28),
-						style.Height(28),
-						style.Radius(8),
-						style.Align(style.Center),
-						style.Justify(style.Center),
-						style.Background(style.Palette.Accent),
-					).Children(func() {
-						mygoui.Icon(icons.brand).Style(style.Width(16), style.Height(16), style.TextColor(style.Palette.AccentText))
-					})
+					brandBadge(28, 19, 8)
 					mygoui.Text(t(s.tr, lang, "onboarding.title")).Style(style.FontSize(15), style.FontWeight(style.Semibold))
 				})
 
@@ -161,18 +151,8 @@ func renderOnboarding(s *appState) {
 }
 
 func renderOnboardingWelcome(s *appState, lang domain.Language) {
-	icons := getIcons()
 	mygoui.Row().Style(style.Align(style.Center), style.Gap(14)).Children(func() {
-		mygoui.Box().Style(
-			style.Width(48),
-			style.Height(48),
-			style.Radius(14),
-			style.Align(style.Center),
-			style.Justify(style.Center),
-			style.Background(style.Palette.Accent),
-		).Children(func() {
-			mygoui.Icon(icons.brand).Style(style.Width(26), style.Height(26), style.TextColor(style.Palette.AccentText))
-		})
+		brandBadge(48, 34, 14)
 		mygoui.Column().Style(style.Gap(4), style.Grow(1)).Children(func() {
 			mygoui.Text(t(s.tr, lang, "home.welcome")).Style(pageTitleStyle)
 			mygoui.Text(t(s.tr, lang, "onboarding.speakToWrite")).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted))

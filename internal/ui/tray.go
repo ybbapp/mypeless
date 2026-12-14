@@ -5,9 +5,9 @@ import (
 	"context"
 	"image"
 	"image/color"
-	"image/draw"
 	"image/png"
 	"log"
+	"math"
 	"sync"
 
 	"github.com/egoist/mygo"
@@ -296,22 +296,86 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 	return initialTray, nil
 }
 
-// defaultTrayIconPNG draws a crisp 32x32 monochrome template microphone icon
-// suitable for macOS menu bar Retina displays.
+// defaultTrayIconPNG draws a crisp 32x32 anti-aliased monochrome template
+// Mypeless brand emblem ("M!") suitable for macOS menu bar Retina displays.
 func defaultTrayIconPNG() []byte {
-	img := image.NewNRGBA(image.Rect(0, 0, 32, 32))
-	ink := image.NewUniform(color.NRGBA{A: 255})
+	const size = 32
+	img := image.NewNRGBA(image.Rect(0, 0, size, size))
 
-	// Microphone capsule body
-	draw.Draw(img, image.Rect(12, 5, 20, 17), ink, image.Point{}, draw.Src)
-	draw.Draw(img, image.Rect(13, 4, 19, 18), ink, image.Point{}, draw.Src)
-	// Outer U-arc
-	draw.Draw(img, image.Rect(8, 12, 10, 18), ink, image.Point{}, draw.Src)
-	draw.Draw(img, image.Rect(22, 12, 24, 18), ink, image.Point{}, draw.Src)
-	draw.Draw(img, image.Rect(9, 18, 23, 20), ink, image.Point{}, draw.Src)
-	// Stem & base
-	draw.Draw(img, image.Rect(15, 20, 17, 25), ink, image.Point{}, draw.Src)
-	draw.Draw(img, image.Rect(11, 25, 21, 27), ink, image.Point{}, draw.Src)
+	type pt struct{ x, y float64 }
+	distSeg := func(px, py float64, a, b pt) float64 {
+		vx, vy := b.x-a.x, b.y-a.y
+		wx, wy := px-a.x, py-a.y
+		l2 := vx*vx + vy*vy
+		if l2 == 0 {
+			return math.Hypot(wx, wy)
+		}
+		t := (wx*vx + wy*vy) / l2
+		if t < 0 {
+			t = 0
+		} else if t > 1 {
+			t = 1
+		}
+		return math.Hypot(px-(a.x+t*vx), py-(a.y+t*vy))
+	}
+
+	// Folded "M" + sleek "!" capsule & dot (matching Mypeless's app icon mark)
+	p0 := pt{4.0, 22.8}
+	p1 := pt{8.2, 9.4}
+	p2 := pt{13.2, 21.8}
+	p3 := pt{18.2, 9.4}
+	p4 := pt{22.0, 22.4}
+	mRadius := 1.65
+
+	exTop := pt{27.6, 9.8}
+	exBot := pt{27.6, 16.0}
+	exRadius := 1.65
+	dotCenter := pt{27.6, 21.6}
+	dotRadius := 1.80
+
+	sdf := func(px, py float64) float64 {
+		d := distSeg(px, py, p0, p1) - mRadius
+		if v := distSeg(px, py, p1, p2) - mRadius; v < d {
+			d = v
+		}
+		if v := distSeg(px, py, p2, p3) - mRadius; v < d {
+			d = v
+		}
+		if v := distSeg(px, py, p3, p4) - mRadius; v < d {
+			d = v
+		}
+		if v := distSeg(px, py, exTop, exBot) - exRadius; v < d {
+			d = v
+		}
+		if v := math.Hypot(px-dotCenter.x, py-dotCenter.y) - dotRadius; v < d {
+			d = v
+		}
+		return d
+	}
+
+	// 4x4 supersampling for smooth Retina edges in monochrome template alpha
+	const samples = 4
+	for y := range size {
+		for x := range size {
+			var cov float64
+			for sy := range samples {
+				for sx := range samples {
+					px := float64(x) + (float64(sx)+0.5)/float64(samples)
+					py := float64(y) + (float64(sy)+0.5)/float64(samples)
+					d := sdf(px, py)
+					if d <= -0.25 {
+						cov += 1.0
+					} else if d < 0.25 {
+						cov += (0.25 - d) / 0.5
+					}
+				}
+			}
+			a := uint8(math.Round((cov / float64(samples*samples)) * 255.0))
+			if a > 0 {
+				img.SetNRGBA(x, y, color.NRGBA{A: a})
+			}
+		}
+	}
 
 	var buf bytes.Buffer
 	_ = png.Encode(&buf, img)

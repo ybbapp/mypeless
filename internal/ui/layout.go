@@ -148,17 +148,7 @@ func renderWorkspace(s *appState) {
 					}),
 				).Children(func() {
 					mygoui.Row().Style(style.Align(style.Center), style.Gap(10)).Children(func() {
-						mygoui.Box().Style(
-							style.Width(32),
-							style.Height(32),
-							style.Radius(9),
-							style.Align(style.Center),
-							style.Justify(style.Center),
-							style.Background(style.Palette.Accent),
-							style.TextColor(style.Palette.AccentText),
-						).Children(func() {
-							mygoui.Icon(icons.brand).Style(style.Width(18), style.Height(18), style.TextColor(style.Palette.AccentText))
-						})
+						brandBadge(32, 22, 9)
 						mygoui.Column().Style(style.Gap(1)).Children(func() {
 							mygoui.Text(t(s.tr, lang, "app.name")).Style(style.FontSize(14), style.FontWeight(style.Bold))
 							mygoui.Text(t(s.tr, lang, "app.tagline")).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted))

@@ -245,7 +245,17 @@ func getIcons() appIcons {
 			return mygoui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">` + inner + `</svg>`))
 		}
 		iconsSet = appIcons{
-			brand:    parse(`<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0"/><path d="M12 18v3"/><path d="M8 21h8"/>`),
+			brand: mygoui.MustParseSVG([]byte(
+				`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none">` +
+					`<path d="M6.6 7.8 10.2 15.6" stroke="#7E8BA0" stroke-width="2.2" stroke-linecap="round"/>` +
+					`<path d="M13.8 7.8 16.8 16.0" stroke="#748297" stroke-width="2.2" stroke-linecap="round"/>` +
+					`<path d="M4.6 13.0 C6.6 9.3 8.8 9.4 11.4 13.0 C14.0 16.6 16.2 16.8 18.4 14.6" stroke="#5EEAD4" stroke-width="1.55" stroke-linecap="round"/>` +
+					`<path d="M3.4 16.2 6.6 7.8" stroke="#F8FAFC" stroke-width="2.2" stroke-linecap="round"/>` +
+					`<path d="M10.2 15.6 13.8 7.8" stroke="#F8FAFC" stroke-width="2.2" stroke-linecap="round"/>` +
+					`<rect x="19.5" y="7.0" width="2.2" height="5.4" rx="1.1" fill="#6EE7B7"/>` +
+					`<circle cx="20.6" cy="14.9" r="1.15" fill="#34D399"/>` +
+					`</svg>`,
+			)),
 			home:     parse(`<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5"/>`),
 			history:  parse(`<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3.5 2"/>`),
 			scenes:   parse(`<rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><path d="M17 13v8"/><path d="M13 17h8"/>`),
@@ -260,6 +270,24 @@ func getIcons() appIcons {
 		}
 	})
 	return iconsSet
+}
+
+// brandBadge renders the Mypeless obsidian rounded-square badge with the
+// multi-tone folded M + harmonic wave + "!" emblem, matching icon/app.png.
+func brandBadge(boxSize, iconSize, radius float32) {
+	icons := getIcons()
+	mygoui.Box().Style(
+		style.Width(boxSize),
+		style.Height(boxSize),
+		style.Radius(radius),
+		style.Align(style.Center),
+		style.Justify(style.Center),
+		style.Background(style.Hex("#12151C")),
+		style.BorderWidth(1),
+		style.BorderColor(style.LightDark(style.RGBA(15, 23, 42, 0.14), style.RGBA(255, 255, 255, 0.12))),
+	).Children(func() {
+		mygoui.Image(icons.brand).Style(style.Width(iconSize), style.Height(iconSize))
+	})
 }
 
 // badgeTone selects the semantic color pair for a status badge.
