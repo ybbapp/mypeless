@@ -45,7 +45,9 @@ func main() {
 }
 
 func start(app *mygo.Application, dir string) {
+	native.InstallSystemProxy()
 	service := phonemic.NewService(phonemic.WithSecretStore(native.NewKeychainSecretStore(app)), phonemic.WithDeviceStore(filepath.Join(dir, "phone-devices.json")))
+	service.SetHostVersion("0.2.0", 2)
 	desktop := native.NewNativeBridge().(domain.RemoteDesktop)
 	service.SetRemote(desktop, nil)
 	service.SetRemoteState(false, true)

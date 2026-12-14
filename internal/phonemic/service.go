@@ -63,9 +63,16 @@ type Service struct {
 	recording        *recording
 	lastPCM          time.Time
 	publishedPackets uint64
-	captionMu        sync.Mutex
-	caption          CaptionUpdate
-	remote           remoteSession
+	captionMu          sync.Mutex
+	caption            CaptionUpdate
+	remote             remoteSession
+	appVersion         string
+	protocolVersion    int
+	updateReadyVersion string
+	screenWidth        int
+	screenHeight       int
+	onSwitchHost       func(ctx context.Context, hostID, reason string) error
+	clusterSnapshot    func() *domain.ClusterStateSnapshot
 }
 
 type pairing struct {

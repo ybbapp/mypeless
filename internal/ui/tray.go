@@ -13,12 +13,15 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
+	"github.com/ybbapp/mypeless/internal/updater"
 )
 
 // TrayActions configures callbacks and optional icon overrides for SetupTray.
 type TrayActions struct {
 	Icon             []byte
 	IconIsTemplate   bool
+	Updater          *updater.Manager
+	UpdateFeed       *UpdateFeed
 	OnOpenMainWindow func()
 	OnHideMainWindow func()
 	OnOpenHistory    func()
@@ -159,6 +162,21 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 			}
 		},
 	}
+	updateItem := &mygo.MenuItem{
+		ID:     "update",
+		Label:  TrayUpdateLabel(actions.UpdateFeed.Snapshot(), string(initial.Settings.Language)),
+		Hidden: actions.Updater == nil,
+		Click: func(*mygo.MenuItem, *mygo.Window) {
+			if actions.Updater == nil {
+				return
+			}
+			if actions.Updater.Snapshot().Phase == updater.PhaseReadyToRestart {
+				actions.Updater.RestartToApply()
+				return
+			}
+			actions.Updater.CheckNow()
+		},
+	}
 	quitItem := &mygo.MenuItem{
 		ID:    "quit",
 		Label: view.QuitLabel,
@@ -179,6 +197,7 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 		recordItem,
 		historyItem,
 		settingsItem,
+		updateItem,
 		mygo.Separator(),
 		quitItem,
 	})
@@ -236,6 +255,9 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 					recordItem.SetEnabled(next.RecordEnable)
 					historyItem.SetLabel(next.HistoryLabel)
 					settingsItem.SetLabel(next.PrefLabel)
+					if actions.Updater != nil {
+						updateItem.SetLabel(TrayUpdateLabel(actions.UpdateFeed.Snapshot(), string(snap.Settings.Language)))
+					}
 					quitItem.SetLabel(next.QuitLabel)
 
 					if next.Hidden {
@@ -273,6 +295,30 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 						mu.Unlock()
 					}
 					active.SetToolTip(next.Tooltip)
+				}
+			}
+		}()
+	}
+
+	if actions.UpdateFeed != nil && actions.Updater != nil {
+		upCh := actions.UpdateFeed.Subscribe(ctx)
+		go func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case upSnap, ok := <-upCh:
+					if !ok {
+						return
+					}
+					mu.Lock()
+					lang := current.Settings.Language
+					isQuitting := quitting
+					mu.Unlock()
+					if isQuitting {
+						return
+					}
+					updateItem.SetLabel(TrayUpdateLabel(upSnap, string(lang)))
 				}
 			}
 		}()

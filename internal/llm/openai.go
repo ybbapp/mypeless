@@ -52,8 +52,12 @@ type OpenAIClient struct {
 
 // NewOpenAIClient constructs a new OpenAI-compatible LLM client.
 func NewOpenAIClient(secrets domain.SecretStore, opts ...Option) *OpenAIClient {
+	proxyFn := http.ProxyFromEnvironment
+	if def, ok := http.DefaultTransport.(*http.Transport); ok && def.Proxy != nil {
+		proxyFn = def.Proxy
+	}
 	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 proxyFn,
 		ResponseHeaderTimeout: 30 * time.Second,
 	}
 	client := &OpenAIClient{

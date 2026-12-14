@@ -12,7 +12,10 @@ import {
 const roles = ['receiver', 'sender'];
 const other = role => role === 'receiver' ? 'sender' : 'receiver';
 const DOWNLOAD_PATHS = new Set(['/download', '/download/', '/download/macos', '/download/latest']);
-export const WEB_APP_VERSION = '20261214.5';
+export const WEB_APP_VERSION = '20261214.6';
+export const MIN_APP_VERSION = '0.1.9';
+export const LATEST_APP_VERSION = '0.2.0';
+export const MIN_HOST_PROTOCOL = 1;
 
 function withNoStoreHTML(res) {
   const headers = new Headers(res.headers);
@@ -93,7 +96,14 @@ export default {
     const fetchFn = env?.FETCH ?? fetch;
     if (url.pathname === '/api/health' && request.method === 'GET') {
       return Response.json(
-        { ok: true, service: 'mypeless-stream', version: WEB_APP_VERSION },
+        {
+          ok: true,
+          service: 'mypeless-stream',
+          version: WEB_APP_VERSION,
+          minAppVersion: MIN_APP_VERSION,
+          latestAppVersion: LATEST_APP_VERSION,
+          minHostProtocol: MIN_HOST_PROTOCOL,
+        },
         { headers: { 'Cache-Control': 'no-store' } },
       );
     }

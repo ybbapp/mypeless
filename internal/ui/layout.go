@@ -5,6 +5,7 @@ import (
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
+	"github.com/ybbapp/mypeless/internal/updater"
 )
 
 func renderMainShell(s *appState) {
@@ -262,6 +263,31 @@ func renderWorkspace(s *appState) {
 							}
 						})
 					})
+				})
+
+				// Background update / compatibility notice banner
+				mygoui.Dynamic(func() {
+					up := s.updateSnap.Get()
+					dismissed := s.updateDismissed.Get()
+					if up.Phase == updater.PhaseReadyToRestart && dismissed != "" && dismissed == up.TargetVersion {
+						return
+					}
+					UpdateBanner(
+						UpdateBannerState{UpdateSnapshot: up, Lang: string(lang)},
+						func() {
+							if s.opts.Updater != nil {
+								s.opts.Updater.RestartToApply()
+							}
+						},
+						func() {
+							if s.opts.Updater != nil {
+								s.opts.Updater.CheckNow()
+							}
+						},
+						func() {
+							s.updateDismissed.Set(up.TargetVersion)
+						},
+					)
 				})
 
 				// Active page body

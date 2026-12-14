@@ -71,9 +71,16 @@ func dialSignaling(ctx context.Context, target, id string) (*websocket.Conn, err
 		return nil, err
 	}
 	request.URL.Scheme = "http" + strings.TrimPrefix(request.URL.Scheme, "ws")
-	proxy, proxyErr := http.ProxyFromEnvironment(request)
 	transport, ok := http.DefaultTransport.(*http.Transport)
-	if proxyErr != nil || proxy == nil || !ok {
+	if !ok {
+		return nil, err
+	}
+	proxyFn := transport.Proxy
+	if proxyFn == nil {
+		proxyFn = http.ProxyFromEnvironment
+	}
+	proxy, proxyErr := proxyFn(request)
+	if proxyErr != nil || proxy == nil {
 		return nil, err
 	}
 	direct := transport.Clone()
@@ -554,10 +561,62 @@ type controlMessage struct {
 }
 
 type hostInfoMessage struct {
-	Type        string   `json:"type"`
-	HostName    string   `json:"hostName"`
-	LocalIPs    []string `json:"localIPs"`
-	ConnectedIP string   `json:"connectedIP,omitempty"`
+	Type               string   `json:"type"`
+	HostName           string   `json:"hostName"`
+	LocalIPs           []string `json:"localIPs"`
+	ConnectedIP        string   `json:"connectedIP,omitempty"`
+	ScreenWidth        int      `json:"screenWidth,omitempty"`
+	ScreenHeight       int      `json:"screenHeight,omitempty"`
+	AppVersion         string   `json:"appVersion,omitempty"`
+	ProtocolVersion    int      `json:"protocolVersion,omitempty"`
+	UpdateReadyVersion string   `json:"updateReadyVersion,omitempty"`
+}
+
+func (s *Service) SetHostVersion(appVersion string, protocolVersion int) {
+	s.mu.Lock()
+	s.appVersion = appVersion
+	s.protocolVersion = protocolVersion
+	s.mu.Unlock()
+}
+
+func (s *Service) SetHostScreen(width, height int) {
+	s.mu.Lock()
+	if s.screenWidth == width && s.screenHeight == height {
+		s.mu.Unlock()
+		return
+	}
+	s.screenWidth, s.screenHeight = width, height
+	room, current := s.room, (*peer)(nil)
+	if room != nil {
+		current = room.peer
+	}
+	s.mu.Unlock()
+	if room != nil && current != nil {
+		current.hostMu.Lock()
+		current.hostSent = false
+		current.hostMu.Unlock()
+		s.sendHostInfo(room, current)
+	}
+}
+
+func (s *Service) SetUpdateReadyVersion(version string) {
+	s.mu.Lock()
+	if s.updateReadyVersion == version {
+		s.mu.Unlock()
+		return
+	}
+	s.updateReadyVersion = version
+	room, current := s.room, (*peer)(nil)
+	if room != nil {
+		current = room.peer
+	}
+	s.mu.Unlock()
+	if room != nil && current != nil {
+		current.hostMu.Lock()
+		current.hostSent = false
+		current.hostMu.Unlock()
+		s.sendHostInfo(room, current)
+	}
 }
 
 func (s *Service) sendHostInfo(room *pairing, current *peer) {
@@ -570,7 +629,17 @@ func (s *Service) sendHostInfo(room *pairing, current *peer) {
 		s.mu.Unlock()
 		return
 	}
-	info := hostInfoMessage{Type: "host-info", HostName: s.state.HostName, LocalIPs: s.state.LocalIPs, ConnectedIP: current.connectedIP}
+	info := hostInfoMessage{
+		Type:               "host-info",
+		HostName:           s.state.HostName,
+		LocalIPs:           s.state.LocalIPs,
+		ConnectedIP:        current.connectedIP,
+		ScreenWidth:        s.screenWidth,
+		ScreenHeight:       s.screenHeight,
+		AppVersion:         s.appVersion,
+		ProtocolVersion:    s.protocolVersion,
+		UpdateReadyVersion: s.updateReadyVersion,
+	}
 	s.mu.Unlock()
 	if data, err := json.Marshal(info); err == nil && control.SendText(string(data)) == nil {
 		current.hostSent, current.lastHostIP = true, info.ConnectedIP

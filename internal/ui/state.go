@@ -15,7 +15,75 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 	"github.com/ybbapp/mypeless/internal/phonemic"
+	"github.com/ybbapp/mypeless/internal/updater"
 )
+
+// UpdateFeed fans out background updater snapshots to UI windows and the tray.
+type UpdateFeed struct {
+	mu      sync.Mutex
+	current updater.UpdateSnapshot
+	subs    map[chan updater.UpdateSnapshot]struct{}
+}
+
+// NewUpdateFeed creates an empty UpdateFeed.
+func NewUpdateFeed() *UpdateFeed {
+	return &UpdateFeed{subs: make(map[chan updater.UpdateSnapshot]struct{})}
+}
+
+// Publish records the latest snapshot and notifies all active subscribers.
+func (f *UpdateFeed) Publish(snap updater.UpdateSnapshot) {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	f.current = snap
+	for ch := range f.subs {
+		select {
+		case ch <- snap:
+		default:
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- snap:
+			default:
+			}
+		}
+	}
+	f.mu.Unlock()
+}
+
+// Snapshot returns the most recent published UpdateSnapshot.
+func (f *UpdateFeed) Snapshot() updater.UpdateSnapshot {
+	if f == nil {
+		return updater.UpdateSnapshot{}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.current
+}
+
+// Subscribe delivers update snapshots until ctx is canceled.
+func (f *UpdateFeed) Subscribe(ctx context.Context) <-chan updater.UpdateSnapshot {
+	ch := make(chan updater.UpdateSnapshot, 1)
+	if f == nil {
+		close(ch)
+		return ch
+	}
+	f.mu.Lock()
+	f.subs[ch] = struct{}{}
+	cur := f.current
+	f.mu.Unlock()
+	ch <- cur
+	go func() {
+		<-ctx.Done()
+		f.mu.Lock()
+		delete(f.subs, ch)
+		f.mu.Unlock()
+	}()
+	return ch
+}
 
 // Page identifies a top-level destination in the main window sidebar.
 type Page string
@@ -128,6 +196,8 @@ type MainViewOptions struct {
 	OpenSoundSettings     func() error
 	OpenBluetoothSettings func() error
 	ClipboardWriter       func(string)
+	Updater               *updater.Manager
+	UpdateFeed            *UpdateFeed
 	Now                   func() time.Time
 }
 
@@ -195,6 +265,9 @@ type appState struct {
 	sttKeyDraft      *mygoui.Signal[string]
 	llmKeyDraft      *mygoui.Signal[string]
 
+	updateSnap      *mygoui.Signal[updater.UpdateSnapshot]
+	updateDismissed *mygoui.Signal[string]
+
 	lastLibRev uint64
 	hasLibRev  bool
 }
@@ -229,6 +302,12 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 	initialPhone := domain.PhoneMicState{}
 	if opts.PhoneMic != nil {
 		initialPhone = opts.PhoneMic.Snapshot()
+	}
+	initialUpdate := updater.UpdateSnapshot{}
+	if opts.UpdateFeed != nil {
+		initialUpdate = opts.UpdateFeed.Snapshot()
+	} else if opts.Updater != nil {
+		initialUpdate = opts.Updater.Snapshot()
 	}
 
 	s := &appState{
@@ -274,6 +353,8 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		syncPassphrase:      mygoui.NewSignal(""),
 		sttKeyDraft:         mygoui.NewSignal(""),
 		llmKeyDraft:         mygoui.NewSignal(""),
+		updateSnap:          mygoui.NewSignalFunc(initialUpdate, func(a, b updater.UpdateSnapshot) bool { return false }),
+		updateDismissed:     mygoui.NewSignal(""),
 		lastLibRev:          initial.LibraryRevision,
 		hasLibRev:           true,
 	}
@@ -318,6 +399,26 @@ func (s *appState) mount() {
 				s.page.Set(p)
 			})
 		})
+	}
+
+	if s.opts.UpdateFeed != nil {
+		upCh := s.opts.UpdateFeed.Subscribe(s.ctx)
+		go func() {
+			for {
+				select {
+				case <-s.ctx.Done():
+					return
+				case next, ok := <-upCh:
+					if !ok {
+						return
+					}
+					snap := next
+					s.post(func() {
+						s.updateSnap.Set(snap)
+					})
+				}
+			}
+		}()
 	}
 
 	mygoui.OnCleanup(func() {

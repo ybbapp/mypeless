@@ -2,9 +2,13 @@
   "name": "Mypeless",
   "identifier": "dev.ybbapp.mypeless",
   "slug": "mypeless",
-  "version": "0.1.9",
+  "version": "0.2.0",
   "out": "build",
   "icon": "icon/app.png",
+  "updates": {
+    "publicKey": "wSivWIB5lospTsFAV8lV0DR+8ccZ+IS63P+ZPanQv0E=",
+    "github": "ybbapp/mypeless"
+  },
   "macos": {
     "minimumSystemVersion": "13.0",
     "entitlements": "entitlements.plist",

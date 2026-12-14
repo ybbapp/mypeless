@@ -24,6 +24,12 @@ import (
 	cloudsync "github.com/ybbapp/mypeless/internal/sync"
 	"github.com/ybbapp/mypeless/internal/ui"
 	"github.com/ybbapp/mypeless/internal/ui/overlay"
+	"github.com/ybbapp/mypeless/internal/updater"
+)
+
+const (
+	appVersion      = "0.2.0"
+	hostProtocolVer = 2
 )
 
 func main() {
@@ -64,6 +70,7 @@ func databasePath() (string, error) {
 }
 
 func startDesktop(parent context.Context, app *mygo.Application) error {
+	native.InstallSystemProxy()
 	path, err := databasePath()
 	if err != nil {
 		return err
@@ -82,10 +89,12 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	localAudio := audio.NewRecorder()
 	historyAudio := audio.NewArchiveStore(store.AudioDir())
 	var vocabulary domain.Vocabulary
+	var vocabStore *stt.Vocabulary
 	if words, err := stt.OpenVocabulary(filepath.Join(filepath.Dir(path), "vocabulary.json")); err != nil {
 		log.Printf("vocabulary unavailable: %v", err)
 	} else {
 		vocabulary = words
+		vocabStore = words
 	}
 	engine := cloudsync.NewEngine(store, cloudsync.NewFS(""), secrets)
 	ctrl := pipeline.NewController(pipeline.Deps{
@@ -102,8 +111,33 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 			return setOpenAtLogin(app, enabled)
 		},
 	}, pipeline.WithSyncEngine(engine))
+	phoneMic.SetHostVersion(appVersion, hostProtocolVer)
 	phoneMic.SetRemote(bridge.(domain.RemoteDesktop), phoneDictation(ctrl))
 	syncPhoneRemote(ctrl.Snapshot(), phoneMic)
+	go refreshHostScreen(ctx, bridge, phoneMic)
+	if vocabStore != nil {
+		go syncPersonalVocabularyLoop(ctx, ctrl, vocabStore)
+	}
+	updateFeed := ui.NewUpdateFeed()
+	streamBaseURL := os.Getenv("MYPELESS_STREAM_URL")
+	if streamBaseURL == "" {
+		streamBaseURL = "https://mypeless.ybbapp.com"
+	}
+	updateMgr := updater.NewManager(updater.Options{
+		CurrentVersion:  appVersion,
+		CurrentProtocol: hostProtocolVer,
+		BaseURL:         streamBaseURL,
+		OnChange: func(snap updater.UpdateSnapshot) {
+			updateFeed.Publish(snap)
+			if snap.Phase == updater.PhaseReadyToRestart && snap.TargetVersion != "" {
+				phoneMic.SetUpdateReadyVersion(snap.TargetVersion)
+			}
+		},
+		OnReady: func(snap updater.UpdateSnapshot) {
+			log.Printf("updater: version %s downloaded and ready to restart", snap.TargetVersion)
+		},
+	})
+	updateMgr.Start(ctx)
 	go streamPhoneCaptions(ctrl.Subscribe(ctx), phoneMic)
 	go pollPhoneRemote(ctx, ctrl, phoneMic)
 	app.OnWillQuit(func(*mygo.QuitEvent) {
@@ -151,6 +185,8 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		ScanContinuityDevices: scanContinuityForUI,
 		OpenSoundSettings:     native.OpenSoundSettings,
 		OpenBluetoothSettings: native.OpenBluetoothSettings,
+		Updater:               updateMgr,
+		UpdateFeed:            updateFeed,
 	})
 	opts.Hidden = true
 	window := mygo.NewWindow(opts)
@@ -178,6 +214,8 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	}
 
 	if _, err := ui.SetupTray(app, ctrl, tr, ui.TrayActions{
+		Updater:          updateMgr,
+		UpdateFeed:       updateFeed,
 		OnOpenMainWindow: showMain,
 		OnHideMainWindow: window.Hide,
 		OnOpenHistory:    openPage(ui.PageHistory),
@@ -216,6 +254,75 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		showMain()
 	}
 	return nil
+}
+
+func refreshHostScreen(ctx context.Context, bridge domain.NativeBridge, phoneMic *phonemic.Service) {
+	geom, ok := bridge.(domain.ScreenGeometryDesktop)
+	if !ok {
+		return
+	}
+	update := func() {
+		rects, err := geom.DisplayRects(ctx)
+		if err != nil || len(rects) == 0 {
+			return
+		}
+		var maxW, maxH float64
+		for _, r := range rects {
+			if r.Primary {
+				maxW, maxH = r.Width, r.Height
+				break
+			}
+			if r.Width > maxW {
+				maxW = r.Width
+			}
+			if r.Height > maxH {
+				maxH = r.Height
+			}
+		}
+		if maxW > 0 && maxH > 0 {
+			phoneMic.SetHostScreen(int(maxW), int(maxH))
+		}
+	}
+	update()
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			update()
+		}
+	}
+}
+
+func syncPersonalVocabularyLoop(ctx context.Context, ctrl domain.Controller, vocab *stt.Vocabulary) {
+	syncOnce := func() {
+		if !ctrl.Snapshot().Settings.Sync.Enabled {
+			return
+		}
+		dir, err := native.ICloudDrivePath()
+		if err != nil || dir == "" {
+			return
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return
+		}
+		if err := vocab.SyncFile(filepath.Join(dir, "personal-vocab.json")); err != nil {
+			log.Printf("sync personal vocabulary: %v", err)
+		}
+	}
+	syncOnce()
+	ticker := time.NewTicker(2 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			syncOnce()
+		}
+	}
 }
 
 func phoneDictation(ctrl domain.Controller) func(context.Context, domain.RemoteDictationAction) error {

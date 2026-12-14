@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0
+
+Multi-platform expansion, Mac-grade adaptive trackpad physics & haptics, multi-host cluster routing, personal vocabulary auto-learning, iCloud sync, system proxy support, and silent background auto-updates. 多端扩展、类 Mac 自适应触控物理与震动反馈、多主机集群划边跨屏、个人语音词库自动学习、iCloud 多设备同步、系统代理自动适配与后台静默更新。
+
+- **Adaptive Mac-Grade Trackpad & Main-Page Update Notices (`web/stream/`)**: Replaced manual sensitivity sliders with screen-adaptive nonlinear acceleration, sub-pixel accumulation, ballistic coasting with Touch-to-Stop, haptic/visual feedback cues, and prominent main-page web update & desktop compatibility banners.
+- **Background Auto-Updater & Compatibility Checks (`internal/updater/`, `internal/ui/`)**: Automatically checks and downloads signed GitHub Releases updates in the background, then surfaces one-click "Restart to update" prompts in the main window header and menu bar tray.
+- **Windows Host & Multi-Host Cluster (`internal/native/*_windows.go`, `cmd/mypeless-win/`, `internal/cluster/`)**: Added cgo-free Windows remote host support, authenticated LAN Hub-Spoke cluster routing, 2D screen topology edge-crossing, clipboard sync, and a native 2D cluster panel.
+- **Native iOS & Android App (`cmd/mobile/`, `internal/mobileapp/`)**: Added a MyGo native GPU UI mobile client with Taptic/system haptics, gyroscope/gravity pointing host switching, and native WebRTC control.
+- **Personal Vocabulary Auto-Learning & iCloud Sync (`internal/stt/`, `internal/sync/`)**: Automatically learns mixed-language terms and `raw → processed` confusion corrections, feeds them into STT hints, AI polish prompts, and short-text fast-path output, and merges across devices via iCloud Drive.
+- **OS System Proxy Support (`internal/native/sysproxy*.go`)**: Desktop clients now respect macOS System Settings and Windows WinINET proxies (HTTP/HTTPS/SOCKS5 + bypass rules) while retaining automatic direct fallback for signaling.
+
 ## v0.1.9
 
 Redesigned Mypeless brand identity across the macOS app icon, menu bar status icon, in-app sidebar/onboarding badges, and LAN companion web page. 全新重绘 Mypeless 品牌视觉图标，覆盖 macOS 应用主图标、顶部菜单栏图标、应用内徽标与局域网手机麦页面。

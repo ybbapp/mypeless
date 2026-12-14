@@ -17,6 +17,7 @@ import (
 )
 
 var _ domain.RemoteDesktop = (*bridge)(nil)
+var _ domain.ScreenGeometryDesktop = (*bridge)(nil)
 var errRemote = errors.New("invalid remote input")
 var errEvent = errors.New("could not create remote event")
 
@@ -24,13 +25,15 @@ type point struct{ X, Y float64 }
 type displayRect struct{ X, Y, Width, Height float64 }
 
 type mouseAPI struct {
-	create   func(uintptr) uintptr
-	location func(uintptr) point
-	mouse    func(uintptr, uint32, point, uint32) uintptr
-	setInt   func(uintptr, uint32, int64)
-	scroll   func(uintptr, uint32, uint32, int32, int32, int32) uintptr
-	displays func(uint32, *uint32, *uint32) int32
-	bounds   func(uint32) displayRect
+	create      func(uintptr) uintptr
+	location    func(uintptr) point
+	mouse       func(uintptr, uint32, point, uint32) uintptr
+	setInt      func(uintptr, uint32, int64)
+	scroll      func(uintptr, uint32, uint32, int32, int32, int32) uintptr
+	displays    func(uint32, *uint32, *uint32) int32
+	bounds      func(uint32) displayRect
+	mainDisplay func() uint32
+	warp        func(point) int32
 }
 
 var loadMouse = sync.OnceValues(func() (*mouseAPI, error) {
@@ -46,6 +49,8 @@ var loadMouse = sync.OnceValues(func() (*mouseAPI, error) {
 	purego.RegisterLibFunc(&api.scroll, cg, "CGEventCreateScrollWheelEvent2")
 	purego.RegisterLibFunc(&api.displays, cg, "CGGetActiveDisplayList")
 	purego.RegisterLibFunc(&api.bounds, cg, "CGDisplayBounds")
+	purego.RegisterLibFunc(&api.mainDisplay, cg, "CGMainDisplayID")
+	purego.RegisterLibFunc(&api.warp, cg, "CGWarpMouseCursorPosition")
 	return api, nil
 })
 
@@ -162,6 +167,61 @@ func (b *bridge) MoveMouse(ctx context.Context, dx, dy float64) error {
 			kind, button = 7, 1
 		}
 		return desk.postMouse(api, kind, button, 0, delta)
+	})
+}
+
+func (b *bridge) DisplayRects(ctx context.Context) ([]domain.DisplayRect, error) {
+	var rects []domain.DisplayRect
+	err := b.withMouse(ctx, func(_ *macDesktop, api *mouseAPI) error {
+		var ids [64]uint32
+		var count uint32
+		if api.displays(uint32(len(ids)), &ids[0], &count) != 0 || count == 0 {
+			return errEvent
+		}
+		mainID := api.mainDisplay()
+		rects = make([]domain.DisplayRect, 0, count)
+		for _, id := range ids[:count] {
+			r := api.bounds(id)
+			rects = append(rects, domain.DisplayRect{
+				X:       r.X,
+				Y:       r.Y,
+				Width:   r.Width,
+				Height:  r.Height,
+				Primary: id == mainID,
+			})
+		}
+		return nil
+	})
+	return rects, err
+}
+
+func (b *bridge) CursorPos(ctx context.Context) (float64, float64, error) {
+	var pos point
+	err := b.withMouse(ctx, func(desk *macDesktop, api *mouseAPI) error {
+		current := api.create(0)
+		if current == 0 {
+			return errEvent
+		}
+		pos = api.location(current)
+		desk.api.release(current)
+		return nil
+	})
+	return pos.X, pos.Y, err
+}
+
+func (b *bridge) WarpCursor(ctx context.Context, x, y float64) error {
+	if math.IsNaN(x) || math.IsNaN(y) || math.IsInf(x, 0) || math.IsInf(y, 0) {
+		return errRemote
+	}
+	return b.withMouse(ctx, func(_ *macDesktop, api *mouseAPI) error {
+		pos, err := api.constrain(point{X: x, Y: y})
+		if err != nil {
+			return err
+		}
+		if api.warp(pos) != 0 {
+			return errEvent
+		}
+		return nil
 	})
 }
 

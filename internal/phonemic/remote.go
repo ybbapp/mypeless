@@ -108,12 +108,47 @@ func (s *Service) syncRemoteLocked(changed bool) {
 	if changed {
 		remote.send(map[string]any{"type": "remote-state", "enabled": remote.enabled, "accessibility": remote.accessibility})
 		remote.refreshApps(current.ctx)
+		s.mu.Lock()
+		snapFn := s.clusterSnapshot
+		s.mu.Unlock()
+		if snapFn != nil {
+			if snap := snapFn(); snap != nil {
+				remote.send(snap)
+			}
+		}
 	}
 }
 
 func (remote *remoteSession) send(message any) bool {
 	data, err := json.Marshal(message)
 	return err == nil && remote.control.SendText(string(data)) == nil
+}
+
+// SetClusterHandlers wires optional multi-host cluster callbacks for switch-host
+// requests and initial cluster-state broadcasts.
+func (s *Service) SetClusterHandlers(snapshot func() *domain.ClusterStateSnapshot, onSwitch func(context.Context, string, string) error) {
+	s.mu.Lock()
+	s.clusterSnapshot = snapshot
+	s.onSwitchHost = onSwitch
+	s.mu.Unlock()
+}
+
+// PublishClusterState broadcasts a cluster-state snapshot to the active phone client.
+func (s *Service) PublishClusterState(snap domain.ClusterStateSnapshot) {
+	s.remote.mu.Lock()
+	defer s.remote.mu.Unlock()
+	if s.remote.control != nil {
+		s.remote.send(snap)
+	}
+}
+
+// PublishClusterSwitch broadcasts a cluster-switch edge/manual/sensor event to the active phone client.
+func (s *Service) PublishClusterSwitch(ev domain.ClusterSwitchEvent) {
+	s.remote.mu.Lock()
+	defer s.remote.mu.Unlock()
+	if s.remote.control != nil {
+		s.remote.send(ev)
+	}
 }
 
 func (s *Service) RefreshRemoteApps() {
@@ -171,6 +206,7 @@ type remoteCommand struct {
 	Button                      domain.RemoteMouseButton
 	Count                       int
 	Key, Text, Action, BundleID string
+	HostID, Reason              string
 	Modifiers                   []domain.RemoteModifier
 	PID                         int
 	DX, DY                      float64
@@ -244,6 +280,11 @@ func parseControl(data []byte) (remoteCommand, bool) {
 		if _, exists := values["bundleId"]; exists {
 			valid = valid && values.take("bundleId", &msg.BundleID) && !strings.ContainsRune(msg.BundleID, 0)
 		}
+	case "switch-host":
+		valid = values.take("hostId", &msg.HostID) && msg.HostID != "" && len(msg.HostID) <= 128 && !strings.ContainsRune(msg.HostID, 0)
+		if _, exists := values["reason"]; exists {
+			valid = valid && values.take("reason", &msg.Reason) && (msg.Reason == "" || msg.Reason == "manual" || msg.Reason == "sensor" || msg.Reason == "edge")
+		}
 	}
 	return msg, valid && len(values) == 0
 }
@@ -291,6 +332,20 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 		return
 	}
 	control := remote.control
+	if msg.Type == "switch-host" {
+		s.mu.Lock()
+		handler := s.onSwitchHost
+		s.mu.Unlock()
+		if handler != nil {
+			remote.mu.Unlock()
+			err := handler(sender.ctx, msg.HostID, msg.Reason)
+			remote.mu.Lock()
+			if err == nil && remote.control == control && remote.enabled && sender.ctx.Err() == nil {
+				remote.refreshApps(sender.ctx)
+			}
+		}
+		return
+	}
 	err := remote.execute(sender.ctx, msg)
 	if msg.Type == "activate-app" && err != nil {
 		log.Printf("phonemic: activate app pid=%d: %v", msg.PID, err)
