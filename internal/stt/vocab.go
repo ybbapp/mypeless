@@ -2,17 +2,10 @@ package stt
 
 import (
 	"cmp"
-	"encoding/json"
-	"errors"
-	"maps"
-	"os"
-	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"github.com/ybbapp/mypeless/internal/domain"
 )
@@ -20,86 +13,50 @@ import (
 const maxWords = 100
 
 var seeds = strings.Fields("API PR CI CD SSH CLI SDK UI UX LLM STT TTS SQL SQLite URL JSON DNS TLS WebRTC iCloud macOS iOS Git GitHub Docker DMG ad-hoc PDF Excel PowerPoint HTTP HTTPS AI CPU GPU VPN HTML CSS JavaScript TypeScript Python Swift OpenAI")
-var englishWord = regexp.MustCompile(`\b[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)*\b`)
 
 type term struct {
-	Text    string
-	Count   int
-	Last    int64
-	Pinned  bool
-	Blocked bool
+	Text      string
+	Count     int
+	Last      int64
+	Pinned    bool
+	Blocked   bool
+	UpdatedAt int64
+	DeviceID  string
+	Aliases   []string
 }
 
 type Vocabulary struct {
-	mu    sync.Mutex
-	path  string
-	terms map[string]term
-}
-
-func OpenVocabulary(path string) (*Vocabulary, error) {
-	v := &Vocabulary{path: path, terms: make(map[string]term)}
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return v, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if err := json.Unmarshal(data, &v.terms); err != nil {
-		return nil, err
-	}
-	if v.terms == nil {
-		return nil, domain.ErrInvalidConfig
-	}
-	return v, nil
-}
-
-func (v *Vocabulary) save(next map[string]term) error {
-	file, err := os.CreateTemp(filepath.Dir(v.path), ".vocab-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	writeErr := json.NewEncoder(file).Encode(next)
-	if err := errors.Join(writeErr, file.Close()); err != nil {
-		return err
-	}
-	if err := os.Rename(file.Name(), v.path); err != nil {
-		return err
-	}
-	v.terms = next
-	return nil
+	mu       sync.Mutex
+	path     string
+	state    VocabularySnapshot
+	deviceID string
+	dirty    bool
 }
 
 func (v *Vocabulary) SetWord(word string, pinned bool) error {
 	word = strings.TrimSpace(word)
-	if word == "" || len([]rune(word)) > 48 || strings.IndexFunc(word, unicode.IsControl) >= 0 {
+	if !validWord(word) {
 		return domain.ErrInvalidConfig
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	next := maps.Clone(v.terms)
-	next[strings.ToLower(word)] = term{Text: word, Pinned: pinned, Blocked: !pinned, Last: time.Now().UnixNano()}
+	next := v.state.clone()
+	key := strings.ToLower(word)
+	item := next.Terms[key]
+	item.Text, item.Pinned, item.Blocked = word, pinned, !pinned
+	item.Last = time.Now().UnixNano()
+	item.UpdatedAt, item.DeviceID = max(item.Last, item.UpdatedAt+1), v.deviceID
+	next.Terms[key] = item
 	count := 0
-	for _, item := range next {
+	for _, item := range next.Terms {
 		if item.Pinned {
 			count++
 		}
 	}
-	if count > maxWords {
+	if pinned && count > maxWords {
 		return domain.ErrInvalidConfig
 	}
 	return v.save(next)
-}
-
-func candidates(text string) []string {
-	var words []string
-	for _, word := range englishWord.FindAllString(text, 512) {
-		if len(word) >= 2 && len(word) <= 32 {
-			words = append(words, word)
-		}
-	}
-	return words
 }
 
 func ranked(terms map[string]term) []term {
@@ -131,29 +88,42 @@ func (v *Vocabulary) Learn(raw, processed string) error {
 	for _, word := range candidates(raw) {
 		before[word] = true
 	}
+	pairs := extractCorrections(raw, processed)
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	next := maps.Clone(v.terms)
+	next := v.state.clone()
 	now := time.Now().UnixNano()
+	changed := false
+	targets := make(map[string]bool)
+	for from, to := range pairs {
+		targets[strings.ToLower(to)] = true
+		if next.record(from, to, now, v.deviceID, false) {
+			changed = true
+		}
+	}
 	for _, word := range candidates(processed) {
 		key := strings.ToLower(word)
-		item := next[key]
-		if item.Pinned || item.Blocked || (before[word] && word == key) {
+		item := next.Terms[key]
+		if item.Pinned || item.Blocked || targets[key] {
 			continue
 		}
 		item.Text, item.Last = strings.Clone(word), now
+		item.UpdatedAt, item.DeviceID = now, v.deviceID
 		item.Count++
 		if !before[word] {
 			item.Count += 2
 		}
-		next[key] = item
+		next.Terms[key] = item
+		changed = true
 	}
-	if maps.Equal(next, v.terms) {
+	if !changed {
 		return nil
 	}
-	items := ranked(next)
+	items := ranked(next.Terms)
 	for _, item := range items[min(len(items), 500):] {
-		delete(next, strings.ToLower(item.Text))
+		if !item.Pinned && len(item.Aliases) == 0 {
+			delete(next.Terms, strings.ToLower(item.Text))
+		}
 	}
 	return v.save(next)
 }
@@ -165,14 +135,14 @@ func (v *Vocabulary) active(target domain.ActiveAppContext) []domain.VocabularyW
 	seen := map[string]bool{}
 	add := func(word domain.VocabularyWord) bool {
 		key := strings.ToLower(word.Text)
-		if seen[key] || v.terms[key].Blocked || len(words) >= maxWords {
+		if seen[key] || v.state.Terms[key].Blocked || len(words) >= maxWords {
 			return false
 		}
 		seen[key] = true
 		words = append(words, word)
 		return true
 	}
-	items := ranked(v.terms)
+	items := ranked(v.state.Terms)
 	for _, item := range items {
 		if item.Pinned {
 			add(domain.VocabularyWord{Text: item.Text, Pinned: true})

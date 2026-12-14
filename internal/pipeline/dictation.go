@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/llm"
@@ -601,6 +602,7 @@ func (c *Controller) runDictationPipeline(
 	var llmProvider, sceneID, sceneName string
 	var polishSuccessKey string
 	llmAvailable := c.deps.LLM != nil && strings.TrimSpace(settings.LLM.BaseURL) != ""
+	direct := false
 
 	if mode == domain.HotkeyTranslate {
 		if !llmAvailable {
@@ -656,6 +658,7 @@ func (c *Controller) runDictationPipeline(
 		combinedInst := joinInstructions(settings.PolishInstructions, extraInst)
 
 		if shouldFastPathPolish(rawText, mode, resolvedScene, combinedInst, settings, target) {
+			direct = true
 			polishSuccessKey = "capsule.fastPathSuccess"
 		} else {
 			polished, skipped, err := c.polishDictation(procCtx, procGen, settings.LLM, domain.PolishRequest{
@@ -680,6 +683,14 @@ func (c *Controller) runDictationPipeline(
 				sceneID = resolvedScene.ID
 				sceneName = resolvedScene.Name
 			}
+		}
+	} else {
+		direct = utf8.RuneCountInString(strings.TrimSpace(rawText)) < settings.EffectivePolishMinChars()
+	}
+
+	if direct {
+		if vocab, ok := c.deps.Vocabulary.(interface{ ApplyCorrections(string) string }); ok {
+			processedText = vocab.ApplyCorrections(rawText)
 		}
 	}
 
@@ -715,7 +726,11 @@ func (c *Controller) runDictationPipeline(
 
 	// 4. Persist history (explicitly omitting target.SelectedText) and prune.
 	if c.deps.Vocabulary != nil && !isCancelled() {
-		if err := c.deps.Vocabulary.Learn(rawText, processedText); err != nil {
+		learnText := processedText
+		if mode == domain.HotkeyTranslate {
+			learnText = rawText
+		}
+		if err := c.deps.Vocabulary.Learn(rawText, learnText); err != nil {
 			log.Printf("learn vocabulary: %v", err)
 		}
 	}

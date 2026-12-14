@@ -1,0 +1,249 @@
+package stt
+
+import (
+	"encoding/json"
+	"errors"
+	"maps"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+const vocabularyVersion = 2
+
+type CorrectionEntry struct {
+	From, To        string
+	Count           int
+	Last            int64
+	Pinned, Blocked bool
+	UpdatedAt       int64
+	DeviceID        string
+}
+
+type VocabularySnapshot struct {
+	Version     int
+	Terms       map[string]term
+	Corrections map[string]CorrectionEntry
+}
+
+type localVocabulary struct {
+	VocabularySnapshot
+	LocalDeviceID string `json:",omitempty"`
+}
+
+func validWord(word string) bool {
+	return word != "" && strings.TrimSpace(word) == word && utf8.RuneCountInString(word) <= 48 && strings.IndexFunc(word, unicode.IsControl) < 0
+}
+
+func (snap VocabularySnapshot) valid() bool {
+	if snap.Version != vocabularyVersion || snap.Terms == nil || snap.Corrections == nil {
+		return false
+	}
+	for key, item := range snap.Terms {
+		if !validWord(item.Text) || key != strings.ToLower(item.Text) || item.Count < 0 {
+			return false
+		}
+	}
+	for key, item := range snap.Corrections {
+		if !validWord(item.From) || key != item.From || (!item.Blocked && !validWord(item.To)) || item.Count < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func readVocabulary(path string) (localVocabulary, error) {
+	var file localVocabulary
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return file, err
+	}
+	if err := json.Unmarshal(data, &file); err != nil || file.Version == 0 {
+		file = localVocabulary{VocabularySnapshot: VocabularySnapshot{Version: vocabularyVersion, Corrections: make(map[string]CorrectionEntry)}}
+		if err := json.Unmarshal(data, &file.Terms); err != nil {
+			return file, err
+		}
+		for key, item := range file.Terms {
+			if item.Blocked || item.Pinned {
+				item.UpdatedAt = item.Last
+				file.Terms[key] = item
+			}
+		}
+	}
+	if !file.valid() {
+		return file, domain.ErrInvalidConfig
+	}
+	return file, nil
+}
+
+func OpenVocabulary(path string) (*Vocabulary, error) {
+	file, err := readVocabulary(path)
+	if errors.Is(err, os.ErrNotExist) {
+		file.VocabularySnapshot = VocabularySnapshot{Version: vocabularyVersion, Terms: make(map[string]term), Corrections: make(map[string]CorrectionEntry)}
+	} else if err != nil {
+		return nil, err
+	}
+	if file.LocalDeviceID == "" {
+		file.LocalDeviceID = uuid.NewString()
+	}
+	return &Vocabulary{path: path, state: file.VocabularySnapshot, deviceID: file.LocalDeviceID}, nil
+}
+
+func writeVocabulary(path string, data localVocabulary) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".vocab-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	writeErr := json.NewEncoder(file).Encode(data)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
+}
+
+func (v *Vocabulary) save(next VocabularySnapshot) error {
+	if err := writeVocabulary(v.path, localVocabulary{next, v.deviceID}); err != nil {
+		return err
+	}
+	v.state = next
+	v.dirty = false
+	return nil
+}
+
+func (snap VocabularySnapshot) clone() VocabularySnapshot {
+	snap.Terms = maps.Clone(snap.Terms)
+	for key, item := range snap.Terms {
+		item.Aliases = slices.Clone(item.Aliases)
+		snap.Terms[key] = item
+	}
+	snap.Corrections = maps.Clone(snap.Corrections)
+	return snap
+}
+
+func (v *Vocabulary) ExportSnapshot() VocabularySnapshot {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.state.clone()
+}
+
+func unionAliases(left, right []string) []string {
+	all := slices.Concat(left, right)
+	slices.Sort(all)
+	return slices.Compact(all)
+}
+
+type vocabRevision struct {
+	updated         int64
+	blocked, pinned bool
+	device, text    string
+}
+
+func (item term) revision() vocabRevision {
+	return vocabRevision{item.UpdatedAt, item.Blocked, item.Pinned, item.DeviceID, item.Text}
+}
+
+func (entry CorrectionEntry) revision() vocabRevision {
+	return vocabRevision{entry.UpdatedAt, entry.Blocked, entry.Pinned, entry.DeviceID, entry.To}
+}
+
+func (rev vocabRevision) newer(old vocabRevision) bool {
+	if manual := rev.blocked || rev.pinned; manual != (old.blocked || old.pinned) {
+		return manual
+	}
+	if rev.updated != old.updated {
+		return rev.updated > old.updated
+	}
+	if rev.blocked != old.blocked {
+		return rev.blocked
+	}
+	if rev.device != old.device {
+		return rev.device > old.device
+	}
+	return rev.text > old.text
+}
+
+func (snap *VocabularySnapshot) Merge(other VocabularySnapshot) bool {
+	if !other.valid() {
+		return false
+	}
+	if snap.Terms == nil {
+		*snap = other.clone()
+		return true
+	}
+	changed := false
+	for key, incoming := range other.Terms {
+		old, exists := snap.Terms[key]
+		winner := old
+		if !exists || incoming.revision().newer(old.revision()) {
+			winner = incoming
+		}
+		winner.Count, winner.Last = max(old.Count, incoming.Count), max(old.Last, incoming.Last)
+		winner.Aliases = unionAliases(old.Aliases, incoming.Aliases)
+		if !reflect.DeepEqual(old, winner) {
+			snap.Terms[key] = winner
+			changed = true
+		}
+	}
+	for key, incoming := range other.Corrections {
+		old, exists := snap.Corrections[key]
+		winner := old
+		if !exists || incoming.revision().newer(old.revision()) {
+			winner = incoming
+		}
+		if incoming.To == old.To {
+			winner.Count, winner.Last = max(old.Count, incoming.Count), max(old.Last, incoming.Last)
+		}
+		if winner != old {
+			snap.Corrections[key] = winner
+			changed = true
+		}
+	}
+	return changed
+}
+
+func (v *Vocabulary) Merge(other VocabularySnapshot) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	changed := v.state.Merge(other)
+	v.dirty = v.dirty || changed
+	return changed
+}
+
+func (v *Vocabulary) ImportAndMerge(other VocabularySnapshot) error {
+	if !other.valid() {
+		return domain.ErrInvalidConfig
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	next := v.state.clone()
+	if !next.Merge(other) && !v.dirty {
+		return nil
+	}
+	return v.save(next)
+}
+
+func (v *Vocabulary) SyncFile(sharedPath string) error {
+	remote, err := readVocabulary(sharedPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err != nil {
+		remote.VocabularySnapshot = VocabularySnapshot{Version: vocabularyVersion, Terms: make(map[string]term), Corrections: make(map[string]CorrectionEntry)}
+	}
+	if err := v.ImportAndMerge(remote.VocabularySnapshot); err != nil {
+		return err
+	}
+	merged := v.ExportSnapshot()
+	if err == nil && reflect.DeepEqual(merged, remote.VocabularySnapshot) {
+		return nil
+	}
+	return writeVocabulary(sharedPath, localVocabulary{VocabularySnapshot: merged})
+}
