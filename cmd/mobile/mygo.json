@@ -1,0 +1,22 @@
+{
+  "name": "Mypeless Remote",
+  "slug": "mypeless-remote",
+  "identifier": "dev.ybbapp.mypeless.remote",
+  "version": "0.1.9",
+  "icon": "../../icon/app.png",
+  "ios": {
+    "buildNumber": "1",
+    "orientations": ["portrait"],
+    "infoPlist": {
+      "NSCameraUsageDescription": "扫描电脑上的 Mypeless 配对二维码。",
+      "NSMicrophoneUsageDescription": "语音输入时将音频直连传输到已配对电脑。",
+      "NSLocalNetworkUsageDescription": "通过局域网连接并控制你的电脑。",
+      "NSMotionUsageDescription": "启用体感指向后根据手机朝向切换电脑。"
+    }
+  },
+  "android": {
+    "versionCode": 109,
+    "minSdk": 26,
+    "permissions": ["INTERNET", "ACCESS_NETWORK_STATE", "CAMERA", "RECORD_AUDIO", "VIBRATE"]
+  }
+}
