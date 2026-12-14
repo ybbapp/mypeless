@@ -1,0 +1,256 @@
+package mobileapp
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"testing"
+	"time"
+)
+
+func TestReconnectRetainsSession(t *testing.T) {
+	view := render(t, nil)
+	remote := view.remote
+	view.click("语音输入")
+	remote.hide()
+	if !remote.recording || !remote.connected {
+		t.Fatal("background stopped voice")
+	}
+	for _, seconds := range []int{1, 2, 4, 8, 15, 15} {
+		remote.failed(errors.New("offline"))
+		remote.refresh()
+		view.Frame()
+		if remote.backoff != time.Duration(seconds)*time.Second || !remote.connected || remote.recording || !view.HasText("正在自动重连") {
+			t.Fatal(remote.backoff, view.Texts())
+		}
+	}
+	view.click("断开连接")
+	if remote.reconnecting || remote.connected || remote.backoff != 0 {
+		t.Fatal("retry not cleared")
+	}
+	for _, err := range []error{errPending, errDenied} {
+		remote.connecting = true
+		remote.failed(err)
+		if remote.reconnecting || remote.connecting || remote.status != err.Error() {
+			t.Fatal(remote.status)
+		}
+	}
+}
+
+func (view *harness) message(raw string) {
+	view.test.Helper()
+	var message event
+	if err := json.Unmarshal([]byte(raw), &message); err != nil {
+		view.test.Fatal(err)
+	}
+	view.remote.receive(message)
+	if message.Type != "caption" {
+		view.remote.refresh()
+	}
+	view.Frame()
+}
+
+func TestRequestControlCountdown(t *testing.T) {
+	view := render(t, nil)
+	view.message(`{"type":"control-state","controllerName":"iPhone","connectedCount":2,"devices":[{"deviceId":"abc","deviceName":"iPhone"}]}`)
+	if !view.HasText("当前由 iPhone 控制") || view.HasText("语音输入") {
+		t.Fatal(view.Texts())
+	}
+	view.click("请求控制")
+	if view.last().Type != "request-control" {
+		t.Fatal(view.messages)
+	}
+	view.message(`{"type":"control-state","isRequester":true,"pendingRequest":{"remainingMs":3000,"totalMs":3000}}`)
+	for _, seconds := range []int{3, 2, 1} {
+		if !view.HasText(fmt.Sprintf("%d 秒后接管控制", seconds)) {
+			t.Fatal(view.Texts())
+		}
+		view.Advance(time.Second)
+	}
+	if view.remote.hasControl() {
+		t.Fatal("must wait for host confirmation")
+	}
+	view.click("等待电脑确认…（点击取消）")
+	if view.last().Type != "cancel-control-request" {
+		t.Fatal(view.messages)
+	}
+	view.message(`{"type":"control-state","isController":true,"pendingRequest":{"deviceName":"Pixel","remainingMs":2250}}`)
+	if !view.HasText("Pixel 正在请求控制") || !slices.Contains(view.feedback, "success") {
+		t.Fatal(view.Texts(), view.feedback)
+	}
+	view.click("立即让出")
+	if view.last().Type != "yield-control" {
+		t.Fatal(view.messages)
+	}
+	view.message(`{"type":"remote-error","code":"not_controller"}`)
+	view.bounds("请求控制")
+}
+
+func TestCaptionsAndMute(t *testing.T) {
+	view := render(t, nil)
+	view.message(`{"type":"caption","phase":"listening","partialText":"听到了","sttModel":"Swift"}`)
+	if !view.HasText("听到了") {
+		t.Fatal(view.Texts())
+	}
+	view.message(`{"type":"caption","phase":"polishing","polishedText":"你好","canSkipPolish":true,"aiModel":"Test"}`)
+	if !view.HasText("你好") {
+		t.Fatal(view.Texts())
+	}
+	view.click("跳过润色")
+	if view.last().Action != "skip-polish" {
+		t.Fatal(view.messages)
+	}
+	view.message(`{"type":"caption","phase":"idle"}`)
+	if view.HasText("跳过润色") {
+		t.Fatal(view.Texts())
+	}
+	view.message(`{"type":"mute","muted":true}`)
+	if !view.remote.muted || !*view.last().Muted {
+		t.Fatal(view.messages)
+	}
+	view.click("解除静音")
+	_, data := view.last().encode()
+	if string(data) != `{"muted":false,"type":"mute-state"}` {
+		t.Fatal(string(data))
+	}
+}
+
+func TestBlackoutAndPreferences(t *testing.T) {
+	view := render(t, nil)
+	view.click("语音输入")
+	view.click("省电黑屏")
+	bounds := view.bounds("轻触唤醒")
+	if bounds.W < 390 || bounds.H < 844 || !view.remote.recording || !view.remote.connected {
+		t.Fatal(bounds)
+	}
+	view.click("轻触唤醒")
+	view.click("设置")
+	view.click("屏幕常亮 · 开")
+	view.click("30 秒无操作自动黑屏 · 关")
+	view.click("触感反馈 · 开")
+	view.click("返回")
+	view.Advance(31 * time.Second)
+	view.bounds("轻触唤醒")
+	prefs := view.remote.prefs
+	data, _ := json.Marshal(prefs)
+	if prefs.KeepScreenOn || !prefs.KeepAlive || prefs.HapticsEnabled || decodePreferences(data) != prefs {
+		t.Fatal(string(data))
+	}
+	if decodePreferences([]byte(`{"theme":"unknown"}`)) != decodePreferences(nil) {
+		t.Fatal("invalid defaults")
+	}
+	view.remote.prefs.KeepAlive = false
+	view.remote.hide()
+	if view.remote.recording || !view.remote.connected {
+		t.Fatal("background opt-out")
+	}
+}
+
+func TestNativeTwoFingersWithoutCancel(t *testing.T) {
+	view := render(t, nil)
+	remote := view.remote
+	center := view.bounds("触控板").Center()
+	view.FingerDown(center)
+	remote.twoFingers(remote.now(), point{2, 8}, false)
+	view.FingerUp(center)
+	view.tap(center)
+	if remote.pad.down || view.last().Type != "s" {
+		t.Fatal(view.messages)
+	}
+	remote.twoFingers(remote.now(), point{}, true)
+	view.Advance(350 * time.Millisecond)
+	if len(view.messages) != 2 || view.last().Button != "right" {
+		t.Fatal(view.messages)
+	}
+	view.tap(center)
+	view.Advance(350 * time.Millisecond)
+	if view.last().Button != "left" {
+		t.Fatal(view.messages)
+	}
+}
+
+func TestPowerFollowsSessionNotBlackout(t *testing.T) {
+	view := render(t, nil)
+	remote := view.remote
+	remote.power = make(chan powerState, 1)
+	remote.syncPower()
+	remote.hide()
+	remote.black()
+	if state := <-remote.power; !state.alive || !state.screen {
+		t.Fatal(state)
+	}
+	remote.prefs.KeepScreenOn = false
+	remote.syncPower()
+	if state := <-remote.power; !state.alive || state.screen {
+		t.Fatal(state)
+	}
+	remote.disconnect()
+	if state := <-remote.power; state.alive || state.screen {
+		t.Fatal(state)
+	}
+}
+
+func TestFileResultMatchesTransfer(t *testing.T) {
+	view := render(t, nil)
+	view.click("传图/文件")
+	view.bounds("相册")
+	view.bounds("文件")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	view.remote.transferID, view.remote.stopTransfer = "new", cancel
+	view.message(`{"type":"file-result","id":"old","ok":true}`)
+	if ctx.Err() != nil {
+		t.Fatal("stale result canceled transfer")
+	}
+	view.message(`{"type":"file-result","id":"new","ok":true}`)
+	if ctx.Err() == nil || !view.HasText("已发送到电脑") {
+		t.Fatal(view.Texts())
+	}
+}
+
+type fileSink struct {
+	frames []string
+	chunks []int
+	bytes.Buffer
+}
+
+func (sink *fileSink) BufferedAmount() uint64 { return 0 }
+func (sink *fileSink) Send(data []byte) error {
+	sink.chunks = append(sink.chunks, len(data))
+	_, err := sink.Write(data)
+	return err
+}
+func (sink *fileSink) SendText(data string) error {
+	sink.frames = append(sink.frames, data)
+	return nil
+}
+
+func TestFileProtocol(t *testing.T) {
+	sink := new(fileSink)
+	data := bytes.Repeat([]byte{42}, 131075)
+	if err := sendFile(t.Context(), sink, "test", "图.png", data); err != nil {
+		t.Fatal(err)
+	}
+	var start struct {
+		Type, ID, Name, MIME, SHA256 string
+		Size                         int
+	}
+	if len(sink.frames) != 2 || json.Unmarshal([]byte(sink.frames[0]), &start) != nil || start.Type != "file-start" || start.ID != "test" || start.Name != "图.png" || start.MIME != "image/png" || start.Size != len(data) || start.SHA256 != fmt.Sprintf("%x", sha256.Sum256(data)) || sink.frames[1] != `{"id":"test","type":"file-end"}` {
+		t.Fatal(sink.frames)
+	}
+	if !slices.Equal(sink.chunks, []int{65536, 65536, 3}) || !bytes.Equal(sink.Bytes(), data) {
+		t.Fatal(sink.chunks)
+	}
+	if sendFile(t.Context(), sink, "test", "empty", nil) != errFileSize {
+		t.Fatal("empty file accepted")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if sendFile(ctx, sink, "test", "image", data) != context.Canceled {
+		t.Fatal("canceled transfer sent")
+	}
+}

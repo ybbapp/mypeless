@@ -1,16 +1,28 @@
 package dev.mygo
 
+import android.Manifest
+import android.content.Intent
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Build
 import android.util.Base64
 import android.view.MotionEvent
 import android.view.Window
+import android.view.WindowManager
 import org.json.JSONObject
 import kotlin.math.hypot
 
 class RemoteInput : MyGoPlugin {
     @Volatile private var recorder: AudioRecord? = null
+    private var keepAlive = false
+    private var askedNotifications = false
+
+    private fun updateService() {
+        val context = PluginHost.context
+        val intent = Intent(context, KeepAliveService::class.java).putExtra("mic", recorder != null)
+        if (keepAlive) context.startForegroundService(intent) else context.stopService(intent)
+    }
 
     override fun call(method: String, args: JSONObject, reply: PluginReply) {
         try {
@@ -19,14 +31,32 @@ class RemoteInput : MyGoPlugin {
                     val original = window.callback
                     if (original != null && original !is Observer) window.callback = Observer(original)
                 }
-                "start" -> start()
-                "stop" -> stop()
+                "keepAlive" -> {
+                    keepAlive = args.optBoolean("enabled")
+                    updateService()
+                    if (keepAlive && !askedNotifications && Build.VERSION.SDK_INT >= 33 && PluginHost.activity != null) {
+                        askedNotifications = true
+                        PluginHost.requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS)) { }
+                    }
+                }
+                "keepScreenOn" -> PluginHost.activity?.window?.let { window ->
+                    val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                    if (args.optBoolean("enabled")) window.addFlags(flag) else window.clearFlags(flag)
+                }
+                "start" -> {
+                    start()
+                    if (keepAlive) updateService()
+                }
+                "stop" -> {
+                    stop()
+                    if (keepAlive) updateService()
+                }
                 else -> return reply.failure(PluginFailure("NoMethod"))
             }
             reply.success(null)
         } catch (failure: Exception) {
-            stop()
-            reply.failure(PluginFailure("Microphone"))
+            if (method == "start") stop()
+            reply.failure(PluginFailure(method))
         }
     }
 

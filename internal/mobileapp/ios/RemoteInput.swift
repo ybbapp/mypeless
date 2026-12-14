@@ -3,19 +3,57 @@ import UIKit
 
 final class RemoteInput: NSObject, MyGoPlugin {
     private var engine: AVAudioEngine?
+    private var keepAlive = false
+    private var recording = false
+    private var tapped = false
+    private var interrupted = false
     private weak var observed: UIView?
+
+    override init() {
+        super.init()
+        NotificationCenter.default.addObserver(self, selector: #selector(interruption(_:)),
+            name: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance())
+    }
+
+    @objc private func interruption(_ note: Notification) {
+        guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let kind = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.interrupted = kind == .began
+            if self.interrupted {
+                self.releaseEngine()
+            } else if self.keepAlive || self.recording {
+                do { try self.updateAudio() } catch {
+                    PluginHost.emit("remoteinput", "powerError")
+                }
+            }
+        }
+    }
 
     func call(_ method: String, _ args: [String: Any], _ reply: @escaping PluginReply) {
         do {
             switch method {
             case "observe": observe()
-            case "start": try start()
-            case "stop": stop()
+            case "keepScreenOn": UIApplication.shared.isIdleTimerDisabled = args["enabled"] as? Bool == true
+            case "keepAlive":
+                keepAlive = args["enabled"] as? Bool == true
+                try updateAudio()
+            case "start":
+                guard !interrupted else { throw PluginFailure("Interrupted") }
+                recording = true
+                try updateAudio()
+            case "stop":
+                recording = false
+                try updateAudio()
             default: return reply(.failure(PluginFailure("NoMethod")))
             }
             reply(.success(nil))
         } catch {
-            stop()
+            if method == "start" {
+                recording = false
+                try? updateAudio()
+            }
             reply(.failure(PluginFailure("Microphone")))
         }
     }
@@ -26,12 +64,12 @@ final class RemoteInput: NSObject, MyGoPlugin {
         observed = view
         let tap = UITapGestureRecognizer(target: self, action: #selector(rightClick))
         tap.numberOfTouchesRequired = 2
-        tap.cancelsTouchesInView = false
+        tap.cancelsTouchesInView = true
         view.addGestureRecognizer(tap)
         let pan = UIPanGestureRecognizer(target: self, action: #selector(scroll(_:)))
         pan.minimumNumberOfTouches = 2
         pan.maximumNumberOfTouches = 2
-        pan.cancelsTouchesInView = false
+        pan.cancelsTouchesInView = true
         view.addGestureRecognizer(pan)
     }
 
@@ -46,19 +84,51 @@ final class RemoteInput: NSObject, MyGoPlugin {
         PluginHost.emit("remoteinput", "two", ["dx": delta.x, "dy": delta.y])
     }
 
-    private func stop() {
-        engine?.stop()
-        engine?.inputNode.removeTap(onBus: 0)
-        engine = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    private func removeTap() {
+        if tapped {
+            engine?.inputNode.removeTap(onBus: 0)
+            tapped = false
+        }
     }
 
-    private func start() throws {
-        guard engine == nil else { return }
+    private func releaseEngine() {
+        removeTap()
+        engine?.stop()
+        engine = nil
+    }
+
+    private func updateAudio() throws {
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker])
-        try session.setActive(true)
-        let audio = AVAudioEngine()
+        if !recording && !keepAlive {
+            guard engine != nil else { return }
+            releaseEngine()
+            try session.setActive(false, options: .notifyOthersOnDeactivation)
+            return
+        }
+        guard !interrupted else { return }
+        if engine == nil {
+            try session.setCategory(.playAndRecord, mode: .default,
+                options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP, .mixWithOthers])
+            try session.setActive(true)
+            let audio = AVAudioEngine()
+            let silence = AVAudioSourceNode { silent, _, _, buffers in
+                silent.pointee = true
+                for buffer in UnsafeMutableAudioBufferListPointer(buffers) {
+                    if let bytes = buffer.mData { memset(bytes, 0, Int(buffer.mDataByteSize)) }
+                }
+                return noErr
+            }
+            audio.attach(silence)
+            audio.connect(silence, to: audio.mainMixerNode, format: nil)
+            engine = audio
+        }
+        guard let audio = engine else { return }
+        if !recording { removeTap() }
+        if recording && !tapped { try installTap(audio) }
+        if !audio.isRunning { try audio.start() }
+    }
+
+    private func installTap(_ audio: AVAudioEngine) throws {
         let input = audio.inputNode
         let source = input.outputFormat(forBus: 0)
         guard source.sampleRate > 0, source.channelCount > 0,
@@ -79,7 +149,6 @@ final class RemoteInput: NSObject, MyGoPlugin {
                 PluginHost.emit("remoteinput", "pcm", ["data": data.base64EncodedString()])
             }
         }
-        engine = audio
-        try audio.start()
+        tapped = true
     }
 }

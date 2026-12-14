@@ -1,6 +1,7 @@
 package mobileapp
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"time"
@@ -30,28 +31,65 @@ func (remote *app) dynamic(render func()) { ui.DynamicOn(remote.revision.Get, fu
 
 func (remote *app) view() {
 	context := ui.Current()
-	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background), s.Gap(9), s.Padding(12)).Children(func() {
+	remote.now = context.Now
+	remote.applyTheme(context)
+	ui.DynamicOn(func() bool { remote.revision.Get(); return remote.blackout }, func(black bool) {
+		if !black {
+			remote.content()
+			return
+		}
+		safe := context.SafeArea()
+		ui.Box().Role(ui.RoleButton).Label("轻触唤醒").OnClick(func() { remote.blackout = false; remote.refresh() }).Style(s.Grow(1), s.Background(s.Hex("#000000")), s.Align(s.Center), s.Justify(s.Center), s.Dynamic(func() s.Attr { in := safe.Get(); return s.Margin(-in.Top, -in.Right, -in.Bottom, -in.Left) })).Children(func() {
+			remote.dynamic(func() {
+				label := "已连接"
+				if remote.reconnecting {
+					label = "重连中"
+				}
+				ui.Text(label+" · 轻触唤醒").Style(s.TextColor(s.Hex("#404040")), s.FontSize(13))
+			})
+		})
+	})
+}
+
+func (remote *app) applyTheme(context *ui.Context) {
+	switch remote.prefs.Theme {
+	case "dark":
+		context.SetTheme(ui.DarkTheme())
+	case "light":
+		context.SetTheme(ui.LightTheme())
+	default:
+		context.SetTheme(nil)
+	}
+	remote.dark = context.Theme().Dark
+}
+
+func (remote *app) content() {
+	context := ui.Current()
+	remote.lastActivity = context.Now()
+	ui.Column().OnTouch(func(ui.Touch) { remote.lastActivity = context.Now() }).Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background), s.Gap(9), s.Padding(12)).Children(func() {
 		remote.dynamic(func() {
 			name := "Mypeless Remote"
 			if remote.connected {
 				name = "●  已连接  " + remote.info.HostName
+				if remote.reconnecting {
+					name = "重连中"
+				}
 			}
 			if remote.settings {
 				name = "设置"
 			}
 			theme := "深色"
-			if remote.dark {
+			if context.Theme().Dark {
 				theme = "浅色"
 			}
 			mobile.TopBar(mobile.TopBarOptions{Title: name, Leading: func() {
 				button(theme, func() {
-					remote.dark = !remote.dark
-					if remote.dark {
-						context.SetTheme(ui.DarkTheme())
-					} else {
-						context.SetTheme(ui.LightTheme())
+					remote.prefs.Theme = "dark"
+					if context.Theme().Dark {
+						remote.prefs.Theme = "light"
 					}
-					remote.refresh()
+					remote.applyTheme(context)
+					remote.savePreferences()
 				}).Style(s.Width(52), s.Basis(52))
 			}, Trailing: func() {
 				if remote.connected {
@@ -62,6 +100,9 @@ func (remote *app) view() {
 					button(label, func() { remote.settings = !remote.settings; remote.refresh() }).Style(s.Width(52), s.Basis(52))
 				}
 			}})
+			if remote.reconnecting {
+				ui.Text("连接中断，正在自动重连…").Style(s.TextColor(accent), s.FontWeight(s.Semibold))
+			}
 			for _, message := range remote.versions.banners(remote.info) {
 				ui.Text(message).Style(s.Width(s.Fill), s.FontSize(14), s.Padding(9), s.Background(s.Hex("#ffdf96")), s.TextColor(s.Hex("#573400")), s.Radius(12))
 			}
@@ -83,11 +124,21 @@ func (remote *app) view() {
 			case "pair":
 				remote.dynamic(remote.pairingPage)
 			case "settings":
-				remote.dynamic(remote.preferences)
+				ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() { ui.Column().Style(s.Gap(10)).Children(func() { remote.dynamic(remote.preferences) }) })
 			case "pad":
-				remote.dynamic(remote.hostBar)
+				remote.dynamic(remote.sessionBar)
+				ui.DynamicOn(func() bool { remote.revision.Get(); return remote.prefs.OLEDAutoBlackout }, func(enabled bool) {
+					if enabled {
+						remote.autoBlackout()
+					}
+				})
 				remote.trackpad()
-				remote.dynamic(remote.actions)
+				remote.dynamic(func() {
+					if !remote.reconnecting && remote.hasControl() {
+						ui.DynamicOn(remote.caption.Get, remote.captionBar)
+						remote.actions()
+					}
+				})
 			}
 		})
 	})
@@ -108,6 +159,9 @@ func (remote *app) pairingPage() {
 		ui.Column().Style(s.Gap(14), s.Padding(18, 4)).Children(func() {
 			ui.Text("连接电脑").Style(s.FontSize(30), s.FontWeight(s.Bold))
 			ui.Text("在同一局域网内，扫描电脑端的配对码。").Style(s.TextColor(s.Palette.TextMuted))
+			if remote.prefs.KeepAlive {
+				ui.Text("锁屏保持连接 · 断线自动重连").Style(s.FontSize(14), s.TextColor(accent), s.Padding(10), s.Radius(16), s.Background(s.Palette.Surface))
+			}
 			ui.TextInput(remote.link).Placeholder("配对链接或房间码").OnSubmit(remote.pair).Label("房间码").Style(s.Width(s.Fill), s.Height(52))
 			row(func() {
 				button("粘贴", func() { remote.link.Set(ui.Current().Clipboard().Text()) })
@@ -124,18 +178,137 @@ func (remote *app) pairingPage() {
 				}
 				row(func() { button(room.origin+" · "+room.code[26:], func() { remote.link.Set(link); remote.pair() }) })
 			}
-			ui.Text("Mypeless Mobile v" + currentMobileVersion()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			ui.Text("Mypeless Mobile v"+currentMobileVersion()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 		})
 	})
 }
 
 func (remote *app) preferences() {
+	context := ui.Current()
 	ui.Text(remote.info.HostName).Style(s.FontSize(24), s.FontWeight(s.Bold))
 	ui.Text("当前连接  " + remote.info.ConnectedIP)
 	ui.Text("局域网  " + strings.Join(remote.info.LocalIPs, " · "))
 	ui.Text("手机端 v" + currentMobileVersion() + "   电脑端 " + remote.info.AppVersion)
 	ui.Text("双指滚动或轻击右键 · 双击按住拖拽 · 长按左右滑动切换应用")
 	row(func() { button("断开连接", remote.disconnect) })
+	row(func() {
+		button("省电黑屏", remote.black)
+		button("跟随系统", func() { remote.prefs.Theme = "auto"; remote.applyTheme(context); remote.savePreferences() }).Disabled(remote.prefs.Theme == "auto")
+	})
+	toggle := func(label string, setting *bool) {
+		state := "关"
+		if *setting {
+			state = "开"
+		}
+		row(func() { button(label+" · "+state, func() { *setting = !*setting; remote.savePreferences() }) })
+	}
+	toggle("后台保活", &remote.prefs.KeepAlive)
+	toggle("屏幕常亮", &remote.prefs.KeepScreenOn)
+	toggle("触感反馈", &remote.prefs.HapticsEnabled)
+	toggle("30 秒无操作自动黑屏", &remote.prefs.OLEDAutoBlackout)
+	ui.Text("后台保活会增加耗电。省电黑屏仅让画面变黑，不会结束连接或录音。").Style(s.TextColor(s.Palette.TextMuted), s.FontSize(13))
+	for _, device := range remote.control.Devices {
+		ui.Text("●  " + device.DeviceName)
+	}
+}
+
+func (remote *app) black() { remote.blackout = true; remote.refresh() }
+
+func (remote *app) autoBlackout() {
+	context := ui.Current()
+	remote.lastActivity = context.Now()
+	var cancel func()
+	var check func()
+	check = func() {
+		wait := 30*time.Second - context.Now().Sub(remote.lastActivity)
+		if wait <= 0 && !remote.pad.down && remote.stopTransfer == nil {
+			remote.black()
+			return
+		}
+		cancel = context.After(max(time.Second, wait), check)
+	}
+	check()
+	ui.OnCleanup(func() { cancel() })
+}
+
+func (remote *app) sessionBar() {
+	context := ui.Current()
+	row(func() {
+		label := "保活已关闭"
+		if remote.prefs.KeepAlive {
+			label = "● 保活已开启"
+			if remote.powerFailed {
+				label = "保活不可用"
+			}
+		}
+		ui.Text(label).Style(s.Grow(1), s.FontSize(13), s.Padding(8), s.Background(s.Palette.Surface), s.Radius(16))
+		button("省电黑屏", remote.black).Style(s.Basis(78), s.Grow(0))
+		if remote.hasControl() && !remote.reconnecting {
+			label = "麦克风静音"
+			if remote.muted {
+				label = "解除静音"
+			}
+			button(label, func() { remote.setMuted(!remote.muted) }).Style(s.Basis(94), s.Grow(0))
+		}
+	})
+	if remote.reconnecting {
+		row(func() { button("断开连接", remote.disconnect) })
+		return
+	}
+	state := remote.control
+	seconds := remote.remaining(context.Now())
+	if state.PendingRequest != nil && seconds > 0 {
+		wait := remote.deadline.Sub(context.Now()) - time.Duration(seconds-1)*time.Second
+		ui.OnCleanup(context.After(max(time.Millisecond, wait), remote.refresh))
+	}
+	if !remote.hasControl() {
+		name := state.ControllerName
+		if name == "" {
+			name = "其他设备"
+		}
+		ui.Text(fmt.Sprintf("当前由 %s 控制（共 %d 台在线）", name, state.ConnectedCount)).Style(s.FontWeight(s.Semibold), s.MaxLines(2))
+		label := "请求控制"
+		if state.IsRequester {
+			label = fmt.Sprintf("%d 秒后接管控制…（点击取消）", seconds)
+			if seconds == 0 {
+				label = "等待电脑确认…（点击取消）"
+			}
+		}
+		row(func() { primary(label, func() { remote.requestControl(context.Now()) }) })
+		return
+	}
+	if request := state.PendingRequest; request != nil {
+		row(func() {
+			ui.Text(fmt.Sprintf("%s 正在请求控制，%d 秒后自动切换", request.DeviceName, seconds)).Style(s.Grow(2), s.Basis(0), s.MaxLines(2))
+			button("立即让出", func() { remote.pad.send(command{Type: "yield-control"}) })
+		})
+	}
+	remote.hostBar()
+}
+
+func (remote *app) captionBar(caption *event) {
+	if caption == nil || caption.Phase == "" || caption.Phase == "idle" {
+		return
+	}
+	label := map[string]string{"listening": "识别中", "transcribing": "转写中", "polishing": "润色中", "injecting": "上屏中"}[caption.Phase]
+	model := caption.STTModel
+	if caption.Phase == "polishing" {
+		model = caption.AIModel
+	}
+	text := caption.PolishedText
+	if text == "" {
+		text = caption.PartialText
+	}
+	runes := []rune(text)
+	if len(runes) > 66 {
+		text = "…" + string(runes[len(runes)-66:])
+	}
+	row(func() {
+		ui.Text(label+" "+model+"  "+text).Style(s.Grow(2.5), s.Basis(0), s.MaxLines(3), s.FontSize(14))
+		if caption.CanSkipPolish {
+			button("跳过润色", func() { remote.pad.send(command{Type: "dictation", Action: "skip-polish"}) })
+		}
+	})
 }
 
 func (remote *app) hostBar() {
@@ -167,8 +340,8 @@ func (remote *app) actions() {
 			remote.pad.haptic.Light()
 		})
 	}
-	toggle := func(name string) {
-		button(name, func() {
+	toggle := func(name string) ui.Element {
+		return button(name, func() {
 			if remote.tools == name {
 				remote.tools = ""
 			} else {
@@ -180,6 +353,22 @@ func (remote *app) actions() {
 	switch remote.tools {
 	case "桌面":
 		row(func() { key("⌃←", "left", "ctrl"); key("⌃↑", "up", "ctrl"); key("⌃→", "right", "ctrl") })
+		row(func() {
+			key("⌘C", "c", "cmd")
+			key("⌘V", "v", "cmd")
+			key("⌘A", "a", "cmd")
+			key("Tab", "tab")
+			key("空格", "space")
+		})
+	case "传图/文件":
+		row(func() {
+			if remote.stopTransfer != nil {
+				button("取消发送", func() { remote.finishTransfer(""); remote.refresh() })
+				return
+			}
+			button("相册", func() { remote.transfer(true) })
+			button("文件", func() { remote.transfer(false) })
+		})
 	case "音量":
 		row(func() {
 			for index, action := range []string{"play-pause", "vol-down", "vol-up", "mute"} {
@@ -198,13 +387,14 @@ func (remote *app) actions() {
 				remote.text.Set("")
 				remote.pad.haptic.Success()
 			}
-			ui.TextInput(remote.text).Placeholder("输入文字").OnSubmit(send).Label("文字").Style(s.Grow(3), s.Basis(0), s.Height(44))
+			ui.TextInput(remote.text).Placeholder("输入文字").OnChange(func() { remote.lastActivity = remote.now() }).OnSubmit(send).Label("文字").Style(s.Grow(3), s.Basis(0), s.Height(44))
 			button("发送", send)
 		})
 	}
 	row(func() {
 		toggle("桌面")
 		toggle("音量")
+		toggle("传图/文件").Style(s.Basis(74), s.Grow(0))
 		key("⌫", "backspace")
 		key("Esc", "escape")
 		key("⌘Z", "z", "cmd")
@@ -255,12 +445,15 @@ func (remote *app) trackpad() {
 	})
 	area.OnPointer(func(input ui.PointerEvent) {
 		now := context.Now()
+		remote.lastActivity = now
+		if remote.reconnecting || !remote.hasControl() || now.Before(remote.suppressUntil) {
+			return
+		}
 		pos := point{float64(input.X), float64(input.Y)}
 		switch input.Kind {
 		case ui.PointerPress:
 			bounds := area.Bounds()
 			pad.size = point{float64(bounds.W), float64(bounds.H)}
-			remote.lastCancel = time.Time{}
 			pad.press(pos, now)
 		case ui.PointerMove:
 			if !pad.down {
@@ -270,7 +463,6 @@ func (remote *app) trackpad() {
 		case ui.PointerRelease:
 			pad.release(now, false)
 		case ui.PointerCancel:
-			remote.lastCancel = time.Now()
 			pad.release(now, true)
 		}
 		remote.paint()
