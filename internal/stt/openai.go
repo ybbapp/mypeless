@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"strings"
 
 	"github.com/ybbapp/mypeless/internal/domain"
 )
@@ -70,6 +71,9 @@ func (e *OpenAI) transcribeWAV(ctx context.Context, endpoint *url.URL, headers h
 	// All multipart writes target a bytes.Buffer.
 	_, _ = part.Write(wav)
 	_ = form.WriteField("model", configValue(opts.Config.Model, "whisper-1"))
+	if len(opts.ContextualStrings) > 0 {
+		_ = form.WriteField("prompt", strings.Join(opts.ContextualStrings, ", "))
+	}
 	_ = form.WriteField("response_format", "json")
 	language := cloudLanguage(opts.Config)
 	if lang := primaryLanguage(language); lang != "" {

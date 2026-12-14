@@ -437,6 +437,31 @@ func TestStreamingDictationPublishesPartialsAndUsesFinal(t *testing.T) {
 	}
 }
 
+func TestStreamingDictationKeepsPartialAfterBatchFailure(t *testing.T) {
+	audio := &fakeAudio{stopBuf: domain.AudioBuffer{Samples: []float32{.2, .3}, Duration: time.Second}}
+	ready := make(chan struct{})
+	engine := &fakeStreamEngine{
+		fakeSTTEngine: &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+			return domain.Transcription{}, domain.ErrNoSpeech
+		}},
+		start: func(_ context.Context, _ domain.TranscribeOptions, partial func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+			partial(domain.PartialTranscript{Text: "kept preview", Language: "en"})
+			close(ready)
+			return &fakeStreamSession{cancel: func() {}}, nil
+		},
+	}
+	ctrl, sub := dictationFixture(t, Deps{Audio: audio, Native: &fakeNative{}}, engine, func(*domain.Settings) {})
+	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	awaitValue(t, ready)
+	if err := ctrl.StopRecording(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	awaitPhase(t, sub, domain.CapsuleSuccess)
+	assertDictationHistory(t, ctrl, "kept preview", "kept preview", "")
+}
+
 func TestStreamingDictationFallsBackToFullBuffer(t *testing.T) {
 	streamErr := errors.New("stream unavailable")
 	for _, failure := range []string{"start", "push", "finish", "dropped samples", "stalled push"} {

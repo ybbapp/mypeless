@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 )
 
 type recordingSession struct {
+	options           domain.TranscribeOptions
 	mode              domain.HotkeyMode
 	target            domain.ActiveAppContext
 	startedAt         time.Time
@@ -138,6 +140,10 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 		engine:            engine,
 		autoStopOnSilence: shouldAutoStopOnSilence(settings, mode),
 	}
+	rec.options.Config = settings.STT
+	if c.deps.Vocabulary != nil {
+		rec.options.ContextualStrings = c.deps.Vocabulary.Hints(target)
+	}
 	levelsCh := c.deps.Audio.LevelsChannel()
 
 	c.mu.Lock()
@@ -200,6 +206,12 @@ func (c *Controller) StopRecording(ctx context.Context) error {
 
 	c.resetHotkeyActive()
 	rec.levelsStop()
+	if delay := c.deps.TailDrainDelay; delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+		}
+	}
 	buf, err := c.deps.Audio.Stop(ctx)
 	<-rec.levelsDone
 
@@ -499,22 +511,37 @@ func (c *Controller) runDictationPipeline(
 		return
 	}
 
-	trans, streamed := rec.stream.finish(procCtx, buf)
+	var trans domain.Transcription
+	var streamed bool
+	if engine, ok := rec.engine.(interface{ PreferBatch() bool }); ok && engine.PreferBatch() {
+		rec.stream.cancel()
+	} else {
+		trans, streamed = rec.stream.finish(procCtx, buf)
+	}
 	var err error
 	if !streamed && !isCancelled() {
-		trans, err = rec.engine.Transcribe(procCtx, buf, domain.TranscribeOptions{Config: settings.STT})
+		trans, err = rec.engine.Transcribe(procCtx, buf, rec.options)
 	}
 	if isCancelled() {
 		return
 	}
-	if err != nil {
-		log.Printf("stt transcribe failed (provider=%s, duration=%s, samples=%d): %v", settings.STT.Provider, buf.Duration, len(buf.Samples), err)
-		fail(mapSTTErrorKey(err))
-		return
-	}
-	if strings.TrimSpace(trans.Text) == "" {
-		fail("capsule.errors.stt_no_speech_detected")
-		return
+	if err != nil || strings.TrimSpace(trans.Text) == "" {
+		if err == nil {
+			err = domain.ErrNoSpeech
+		}
+		var peak, energy float64
+		for _, sample := range buf.Samples {
+			value := float64(sample)
+			peak = max(peak, math.Abs(value))
+			energy += value * value
+		}
+		rms := math.Sqrt(energy / float64(max(1, len(buf.Samples))))
+		log.Printf("stt transcribe failed (provider=%s, duration=%s, samples=%d, peak=%.5f, rms=%.5f): %v", settings.STT.Provider, buf.Duration, len(buf.Samples), peak, rms, err)
+		if strings.TrimSpace(rec.partial.Text) == "" {
+			fail(mapSTTErrorKey(err))
+			return
+		}
+		trans = domain.Transcription{Text: rec.partial.Text, Language: rec.partial.Language}
 	}
 
 	rawText := trans.Text
@@ -654,6 +681,11 @@ func (c *Controller) runDictationPipeline(
 	}
 
 	// 4. Persist history (explicitly omitting target.SelectedText) and prune.
+	if c.deps.Vocabulary != nil && !isCancelled() {
+		if err := c.deps.Vocabulary.Learn(rawText, processedText); err != nil {
+			log.Printf("learn vocabulary: %v", err)
+		}
+	}
 	savedHistory := false
 	if c.deps.Store != nil {
 		historyCtx, cancel := context.WithTimeout(context.WithoutCancel(procCtx), 3*time.Second)

@@ -27,6 +27,8 @@ var _ domain.Controller = (*Controller)(nil)
 
 // Deps injects external ports and optional runtime hooks into Controller.
 type Deps struct {
+	Vocabulary           domain.Vocabulary
+	TailDrainDelay       time.Duration
 	Store                domain.Store
 	Secrets              domain.SecretStore
 	Audio                domain.AudioRecorder
@@ -158,6 +160,8 @@ func NewController(deps Deps) *Controller {
 		subs: make(map[uint64]*subscriber),
 	}
 }
+
+func (c *Controller) Vocabulary() domain.VocabularyEditor { return c.deps.Vocabulary }
 
 // Start begins listening for global hotkey events until Stop is called. The context covers registration.
 func (c *Controller) Start(ctx context.Context) error {

@@ -66,7 +66,7 @@ func (r *recorder) Start(ctx context.Context, opts domain.RecordingOptions) erro
 	}
 
 	s := &recording{
-		preview: make(chan domain.AudioChunk, 8),
+		preview: make(chan domain.AudioChunk, 128),
 		levels:  make(chan float32, 8),
 	}
 	if opts.MaxDuration > 0 {

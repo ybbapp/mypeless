@@ -76,7 +76,7 @@ func TestOpenAITranscriptionAndProbe(t *testing.T) {
 		defer r.MultipartForm.RemoveAll()
 		assertField(t, "model", r.FormValue("model"), "gpt-4o-mini-transcribe")
 		assertField(t, "language", r.FormValue("language"), "en")
-		assertField(t, "prompt", r.FormValue("prompt"), "")
+		assertField(t, "prompt", r.FormValue("prompt"), "COS, WDGT")
 		assertField(t, "format", r.FormValue("response_format"), "json")
 		file, info, err := r.FormFile("file")
 		if err != nil {
@@ -94,6 +94,7 @@ func TestOpenAITranscriptionAndProbe(t *testing.T) {
 	engine := NewOpenAI(testSecrets{secretID: secretKey}, WithHTTPClient(server.Client()))
 	opts := testOptions(server.URL + "/compatible/v1/audio/transcriptions")
 	opts.Config.Model = "gpt-4o-mini-transcribe"
+	opts.ContextualStrings = []string{"COS", "WDGT"}
 	checkTranscript(t, engine, opts, "en-US")
 	if err := engine.TestConnection(t.Context(), opts.Config); err != nil {
 		t.Fatal(err)
@@ -323,8 +324,8 @@ func TestAliyunTranscriptionAndProbe(t *testing.T) {
 		}
 		assertField(t, "configured model", body.Model, "qwen3-asr-flash-test")
 		assertField(t, "language", body.Parameters.ASROptions.Language, "en")
-		if len(messages) != 1 {
-			t.Error("transcription should contain only recorded audio")
+		if len(messages) != 2 || messages[0].Role != "system" || len(messages[0].Content) != 1 || messages[0].Content[0].Text != "COS, WDGT" {
+			t.Error("missing transcription context")
 		}
 		fmt.Fprint(w, `{"output":{"choices":[{"message":{"content":[{"text":"Hello Mypeless"}],"annotations":[{"language":"en"}]}}]}}`)
 	}))
@@ -333,6 +334,7 @@ func TestAliyunTranscriptionAndProbe(t *testing.T) {
 	engine := NewAliyun(testSecrets{secretID: secretKey}, WithHTTPClient(server.Client()))
 	opts := testOptions(server.URL + "/api/v1")
 	opts.Config.Model = "qwen3-asr-flash-test"
+	opts.ContextualStrings = []string{"COS", "WDGT"}
 	checkTranscript(t, engine, opts, "en")
 	opts.Config.Model, opts.Config.Language = "", ""
 	if err := engine.TestConnection(t.Context(), opts.Config); err != nil {

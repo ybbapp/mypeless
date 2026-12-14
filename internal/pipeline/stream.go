@@ -25,7 +25,7 @@ func (c *Controller) startDictationStream(rec *recordingSession, engine domain.S
 	go func() {
 		defer c.workersWg.Done()
 		defer close(stream.done)
-		session, err := engine.StartStream(ctx, domain.TranscribeOptions{Config: rec.settings.STT}, func(partial domain.PartialTranscript) {
+		session, err := engine.StartStream(ctx, rec.options, func(partial domain.PartialTranscript) {
 			if strings.TrimSpace(partial.Text) == "" {
 				return
 			}
