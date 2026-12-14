@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -627,31 +628,35 @@ type fakeLocal struct {
 	domain.AudioRecorder
 	devices []domain.AudioDevice
 	started bool
+	buf     domain.AudioBuffer
 }
 
 func (f *fakeLocal) ListDevices(context.Context) ([]domain.AudioDevice, error) { return f.devices, nil }
+func (f *fakeLocal) Samples() <-chan domain.AudioChunk                         { return nil }
+func (f *fakeLocal) LevelsChannel() <-chan float32                             { return nil }
 func (f *fakeLocal) Start(context.Context, domain.RecordingOptions) error {
 	f.started = true
 	return nil
 }
 func (f *fakeLocal) Stop(context.Context) (domain.AudioBuffer, error) {
-	return domain.AudioBuffer{}, nil
+	f.started = false
+	return f.buf, nil
 }
 func (f *fakeLocal) IsRecording() bool { return f.started }
 
 func TestRouterRecorder(t *testing.T) {
 	for _, tc := range []struct {
-		name                           string
-		devices                        []domain.AudioDevice
-		id                             string
-		connected, phone, phoneDefault bool
+		name                                  string
+		devices                               []domain.AudioDevice
+		id                                    string
+		connected, phone, local, phoneDefault bool
 	}{
-		{"ExplicitPhone", []domain.AudioDevice{{ID: "builtin", Default: true}}, DeviceID, true, true, false},
-		{"VirtualOnly", []domain.AudioDevice{{ID: "eqMac", Default: true, Virtual: true}}, "", true, true, true},
-		{"NoLocalDevices", nil, "", true, true, true},
-		{"PhysicalDefault", []domain.AudioDevice{{ID: "builtin", Default: true}}, "", true, false, false},
-		{"ExplicitVirtual", []domain.AudioDevice{{ID: "eqMac", Virtual: true}}, "eqMac", true, false, true},
-		{"NoPhone", nil, "", false, false, false},
+		{"ExplicitPhone", []domain.AudioDevice{{ID: "builtin", Default: true}}, DeviceID, true, true, false, false},
+		{"VirtualOnly", []domain.AudioDevice{{ID: "eqMac", Default: true, Virtual: true}}, "", true, true, false, true},
+		{"NoLocalDevices", nil, "", true, true, false, true},
+		{"DualLocalAndPhone", []domain.AudioDevice{{ID: "iphone", Default: true}}, "", true, true, true, false},
+		{"ExplicitVirtual", []domain.AudioDevice{{ID: "eqMac", Virtual: true}}, "eqMac", true, false, true, true},
+		{"NoPhone", nil, "", false, false, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := NewService()
@@ -681,14 +686,81 @@ func TestRouterRecorder(t *testing.T) {
 			if err := router.Start(t.Context(), domain.RecordingOptions{DeviceID: tc.id}); err != nil {
 				t.Fatal(err)
 			}
-			if svc.IsRecording() != tc.phone || local.started == tc.phone || !router.IsRecording() {
-				t.Fatalf("incorrect route: phone=%v local=%v", svc.IsRecording(), local.started)
+			if svc.IsRecording() != tc.phone || local.started != tc.local || !router.IsRecording() {
+				t.Fatalf("incorrect route: phone=%v (want %v) local=%v (want %v)", svc.IsRecording(), tc.phone, local.started, tc.local)
 			}
 			if _, err := router.Stop(t.Context()); err != nil || router.IsRecording() {
 				t.Fatalf("Stop error = %v", err)
 			}
 		})
 	}
+}
+
+func synthTone(amp, noise float64, frames int) []float32 {
+	out := make([]float32, frames)
+	for i := range out {
+		t := float64(i) / 16000.0
+		sig := 0.0
+		if i >= frames/5 && i <= frames*4/5 {
+			sig = amp * math.Sin(2*math.Pi*240*t)
+		}
+		out[i] = float32(sig + noise*math.Sin(2*math.Pi*1900*t))
+	}
+	return out
+}
+
+func TestRouterRecorderDualCapturePicksCleanerSource(t *testing.T) {
+	t.Run("PhoneWinsWhenCleaner", func(t *testing.T) {
+		svc := NewService()
+		t.Cleanup(svc.Close)
+		svc.setConnectedLocked(true)
+		local := &fakeLocal{
+			devices: []domain.AudioDevice{{ID: "iphone-continuity", Name: "iPhone Mic", Default: true}},
+			buf:     domain.AudioBuffer{Format: pcmFormat, Samples: synthTone(0.025, 0.015, 16000)},
+		}
+		router := NewRouterRecorder(local, svc)
+		if err := router.Start(t.Context(), domain.RecordingOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		cleanPhone := synthTone(0.24, 0.002, 16000)
+		svc.mu.Lock()
+		svc.recording.data = append(svc.recording.data, cleanPhone...)
+		svc.mu.Unlock()
+
+		got, err := router.Stop(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got.Samples, cleanPhone) {
+			t.Fatalf("expected cleaner LAN phone track to win over noisy iPhone Continuity track")
+		}
+	})
+
+	t.Run("LocalWinsWhenPhoneSilent", func(t *testing.T) {
+		svc := NewService()
+		t.Cleanup(svc.Close)
+		svc.setConnectedLocked(true)
+		cleanLocal := synthTone(0.22, 0.002, 16000)
+		local := &fakeLocal{
+			devices: []domain.AudioDevice{{ID: "iphone-continuity", Name: "iPhone Mic", Default: true}},
+			buf:     domain.AudioBuffer{Format: pcmFormat, Samples: cleanLocal},
+		}
+		router := NewRouterRecorder(local, svc)
+		if err := router.Start(t.Context(), domain.RecordingOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		svc.mu.Lock()
+		svc.recording.data = make([]float32, 16000)
+		svc.mu.Unlock()
+
+		got, err := router.Stop(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(got.Samples, cleanLocal) {
+			t.Fatalf("expected cleaner local/iPhone track to win when LAN phone track is silent")
+		}
+	})
 }
 
 func TestLiveSignalingHandshake(t *testing.T) {

@@ -4,6 +4,7 @@ package audio
 import (
 	"context"
 	"errors"
+	"log"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,7 +12,10 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
-const sampleRate = 16000
+const (
+	sampleRate        = 16000
+	maxConcurrentMics = 4
+)
 
 var format = domain.AudioFormat{SampleRate: sampleRate, Channels: 1}
 
@@ -31,13 +35,21 @@ type recorder struct {
 	current  *recording
 }
 
-type recording struct {
+type trackCapture struct {
+	id      string
+	name    string
 	capture capture
-	timer   *time.Timer
-	done    bool
-	err     error
-
 	samples []float32
+}
+
+type recording struct {
+	mu       sync.Mutex
+	tracks   []*trackCapture
+	selector *LiveSourceSelector
+	timer    *time.Timer
+	done     bool
+	err      error
+
 	preview chan domain.AudioChunk
 	levels  chan float32
 	limit   int
@@ -46,6 +58,42 @@ type recording struct {
 // NewRecorder creates a microphone recorder. It opens a device on Start.
 func NewRecorder() domain.AudioRecorder {
 	return &recorder{open: openMicrophone, devices: listDevices}
+}
+
+func (r *recorder) resolveTargets(ctx context.Context, requestedID string) []domain.AudioDevice {
+	if requestedID != "" || r.devices == nil {
+		return []domain.AudioDevice{{ID: requestedID, Name: requestedID}}
+	}
+	devs, err := r.devices(ctx)
+	if err != nil || len(devs) == 0 {
+		return []domain.AudioDevice{{ID: ""}}
+	}
+	var physical []domain.AudioDevice
+	seen := make(map[string]struct{}, len(devs))
+	// Put the system default physical input first, then all remaining physical inputs.
+	for _, wantDefault := range []bool{true, false} {
+		for _, d := range devs {
+			if d.Virtual || d.Remote || d.ID == "" || d.Default != wantDefault {
+				continue
+			}
+			if _, dup := seen[d.ID]; dup {
+				continue
+			}
+			seen[d.ID] = struct{}{}
+			physical = append(physical, d)
+			if len(physical) >= maxConcurrentMics {
+				return physical
+			}
+		}
+	}
+	if len(physical) <= 1 {
+		// Single or no physical device: keep default empty ID so CoreAudio uses system default directly.
+		if len(physical) == 1 {
+			return physical
+		}
+		return []domain.AudioDevice{{ID: ""}}
+	}
+	return physical
 }
 
 func (r *recorder) Start(ctx context.Context, opts domain.RecordingOptions) error {
@@ -65,29 +113,72 @@ func (r *recorder) Start(ctx context.Context, opts domain.RecordingOptions) erro
 		return domain.ErrInvalidConfig
 	}
 
+	targets := r.resolveTargets(ctx, opts.DeviceID)
 	s := &recording{
-		preview: make(chan domain.AudioChunk, 128),
-		levels:  make(chan float32, 8),
+		preview:  make(chan domain.AudioChunk, 128),
+		levels:   make(chan float32, 8),
+		selector: NewLiveSourceSelector(len(targets)),
 	}
 	if opts.MaxDuration > 0 {
 		s.limit = int(opts.MaxDuration / (time.Second / sampleRate))
 	} else {
 		s.limit = -1
 	}
-	c, err := r.open(ctx, opts.DeviceID, s.accept)
-	if err != nil {
-		return err
+
+	var firstErr error
+	for _, target := range targets {
+		if ctx.Err() != nil {
+			firstErr = ctx.Err()
+			break
+		}
+		idx := len(s.tracks)
+		tc := &trackCapture{id: target.ID, name: target.Name}
+		c, err := r.open(ctx, target.ID, func(samples []float32) {
+			s.acceptTrack(idx, samples)
+		})
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			if len(targets) > 1 {
+				log.Printf("audio: skip input %q (%s): %v", target.Name, target.ID, err)
+			}
+			continue
+		}
+		tc.capture = c
+		s.tracks = append(s.tracks, tc)
+		if err = ctx.Err(); err == nil {
+			err = c.start()
+		}
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err != nil {
+			stopErr := c.stop()
+			s.tracks = s.tracks[:len(s.tracks)-1]
+			if firstErr == nil {
+				firstErr = errors.Join(err, stopErr)
+			}
+			if len(targets) > 1 {
+				log.Printf("audio: start input %q (%s) failed: %v", target.Name, target.ID, err)
+			}
+			continue
+		}
 	}
-	s.capture = c
-	if err = ctx.Err(); err == nil {
-		err = c.start()
+	if len(s.tracks) == 0 {
+		if firstErr == nil {
+			firstErr = domain.ErrNotFound
+		}
+		return firstErr
 	}
-	if err == nil {
-		err = ctx.Err()
+	if len(s.tracks) > 1 {
+		names := make([]string, len(s.tracks))
+		for i, tc := range s.tracks {
+			names[i] = tc.name
+		}
+		log.Printf("audio: multi-mic local capture active across %d inputs: %v", len(s.tracks), names)
 	}
-	if err != nil {
-		return errors.Join(err, c.stop())
-	}
+
 	r.current = s
 	if opts.MaxDuration > 0 {
 		s.timer = time.AfterFunc(opts.MaxDuration, func() {
@@ -101,18 +192,27 @@ func (r *recorder) Start(ctx context.Context, opts domain.RecordingOptions) erro
 	return nil
 }
 
-func (s *recording) accept(samples []float32) {
-	offset := len(s.samples)
+func (s *recording) acceptTrack(idx int, samples []float32) {
+	if len(samples) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done || idx < 0 || idx >= len(s.tracks) {
+		return
+	}
+	tc := s.tracks[idx]
+	offset := len(tc.samples)
 	if s.limit >= 0 {
 		samples = samples[:min(len(samples), s.limit-offset)]
 	}
 	if len(samples) == 0 {
 		return
 	}
-	s.samples = append(s.samples, samples...)
-	// Only the producer writes to these channels. If there is room now,
-	// there will still be room when the copy is ready.
-	if len(s.preview) < cap(s.preview) {
+	tc.samples = append(tc.samples, samples...)
+
+	emitPreview := len(s.tracks) == 1 || s.selector.Observe(idx, samples, time.Now())
+	if emitPreview && len(s.preview) < cap(s.preview) {
 		chunk := domain.AudioChunk{
 			Format: format, Samples: append([]float32(nil), samples...), Offset: duration(offset),
 		}
@@ -121,23 +221,65 @@ func (s *recording) accept(samples []float32) {
 		default:
 		}
 	}
-	select {
-	case s.levels <- rms(samples):
-	default:
+	if emitPreview || len(s.tracks) == 1 {
+		select {
+		case s.levels <- rms(samples):
+		default:
+		}
 	}
 }
 
 func (s *recording) finish() {
+	s.mu.Lock()
 	if s.done {
+		s.mu.Unlock()
 		return
 	}
 	if s.timer != nil {
 		s.timer.Stop()
 	}
-	s.err = s.capture.stop()
+	tracks := append([]*trackCapture(nil), s.tracks...)
+	s.mu.Unlock()
+
+	var stopErr error
+	for _, tc := range tracks {
+		if tc.capture != nil {
+			stopErr = errors.Join(stopErr, tc.capture.stop())
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done {
+		return
+	}
+	s.err = stopErr
 	s.done = true
 	close(s.preview)
 	close(s.levels)
+}
+
+func (s *recording) bestSamples() []float32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.tracks) == 0 {
+		return nil
+	}
+	if len(s.tracks) == 1 {
+		return s.tracks[0].samples
+	}
+	bestIdx := 0
+	bestQ := ScoreTrack(s.tracks[0].samples, sampleRate)
+	for i := 1; i < len(s.tracks); i++ {
+		q := ScoreTrack(s.tracks[i].samples, sampleRate)
+		if q.Score > bestQ.Score || (q.Score == bestQ.Score && len(s.tracks[i].samples) > len(s.tracks[bestIdx].samples)) {
+			bestIdx = i
+			bestQ = q
+		}
+	}
+	log.Printf("audio: selected local mic %q (score=%.2f, snr=%.1fdB, speech=%.0f%%) among %d inputs",
+		s.tracks[bestIdx].name, bestQ.Score, bestQ.SNRdB, bestQ.ActiveRatio*100, len(s.tracks))
+	return s.tracks[bestIdx].samples
 }
 
 func (r *recorder) Stop(ctx context.Context) (domain.AudioBuffer, error) {
@@ -146,11 +288,12 @@ func (r *recorder) Stop(ctx context.Context) (domain.AudioBuffer, error) {
 	if r.current == nil {
 		return domain.AudioBuffer{}, ctx.Err()
 	}
-	// Release the microphone even if the caller's context expired.
+	// Release all microphones even if the caller's context expired.
 	s := r.current
 	s.finish()
 	r.current = nil
-	return domain.AudioBuffer{Format: format, Samples: s.samples, Duration: duration(len(s.samples))},
+	best := s.bestSamples()
+	return domain.AudioBuffer{Format: format, Samples: best, Duration: duration(len(best))},
 		errors.Join(s.err, ctx.Err())
 }
 
@@ -175,7 +318,12 @@ func (r *recorder) LevelsChannel() <-chan float32 {
 func (r *recorder) IsRecording() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.current != nil && !r.current.done
+	if r.current == nil {
+		return false
+	}
+	r.current.mu.Lock()
+	defer r.current.mu.Unlock()
+	return !r.current.done
 }
 
 func (r *recorder) ListDevices(ctx context.Context) ([]domain.AudioDevice, error) {

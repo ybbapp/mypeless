@@ -3,12 +3,15 @@ package phonemic
 import (
 	"context"
 	"encoding/binary"
+	"errors"
+	"log"
 	"math"
 	"sync"
 	"time"
 
 	"github.com/pion/webrtc/v4"
 
+	"github.com/ybbapp/mypeless/internal/audio"
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
@@ -228,11 +231,128 @@ func (r deviceRouter) usePhone(ctx context.Context, id string) bool {
 	return !hasLocalMic(devs)
 }
 
+type dualSession struct {
+	local   domain.AudioRecorder
+	phone   domain.AudioRecorder
+	samples chan domain.AudioChunk
+	levels  chan float32
+	done    chan struct{}
+	wg      sync.WaitGroup
+}
+
+func newDualSession(local, phone domain.AudioRecorder) *dualSession {
+	ds := &dualSession{
+		local:   local,
+		phone:   phone,
+		samples: make(chan domain.AudioChunk, 128),
+		levels:  make(chan float32, 8),
+		done:    make(chan struct{}),
+	}
+	selector := audio.NewLiveSourceSelector(2)
+	var selMu sync.Mutex
+
+	forwardSamples := func(idx int, ch <-chan domain.AudioChunk) {
+		defer ds.wg.Done()
+		if ch == nil {
+			return
+		}
+		for {
+			select {
+			case <-ds.done:
+				return
+			case chunk, ok := <-ch:
+				if !ok {
+					return
+				}
+				selMu.Lock()
+				chosen := selector.Observe(idx, chunk.Samples, time.Now())
+				selMu.Unlock()
+				if !chosen {
+					continue
+				}
+				select {
+				case ds.samples <- chunk:
+				default:
+				}
+			}
+		}
+	}
+
+	var lvlMu sync.Mutex
+	var lastLevels [2]float32
+	forwardLevels := func(idx int, ch <-chan float32) {
+		defer ds.wg.Done()
+		if ch == nil {
+			return
+		}
+		for {
+			select {
+			case <-ds.done:
+				return
+			case lvl, ok := <-ch:
+				if !ok {
+					return
+				}
+				lvlMu.Lock()
+				lastLevels[idx] = lvl
+				peak := max(lastLevels[0], lastLevels[1])
+				lvlMu.Unlock()
+				sendLatest(ds.levels, peak)
+			}
+		}
+	}
+
+	ds.wg.Add(4)
+	go forwardSamples(0, local.Samples())
+	go forwardSamples(1, phone.Samples())
+	go forwardLevels(0, local.LevelsChannel())
+	go forwardLevels(1, phone.LevelsChannel())
+	go func() {
+		ds.wg.Wait()
+		close(ds.samples)
+		close(ds.levels)
+	}()
+	return ds
+}
+
+func (ds *dualSession) stop(ctx context.Context) (domain.AudioBuffer, error) {
+	close(ds.done)
+	localBuf, localErr := ds.local.Stop(ctx)
+	phoneBuf, phoneErr := ds.phone.Stop(ctx)
+	ds.wg.Wait()
+
+	localRate := localBuf.Format.SampleRate
+	if localRate <= 0 {
+		localRate = sampleRate
+	}
+	phoneRate := phoneBuf.Format.SampleRate
+	if phoneRate <= 0 {
+		phoneRate = sampleRate
+	}
+	qLocal := audio.ScoreTrack(localBuf.Samples, localRate)
+	qPhone := audio.ScoreTrack(phoneBuf.Samples, phoneRate)
+
+	chosen := localBuf
+	chosenName := "local"
+	if len(phoneBuf.Samples) > 0 && (len(localBuf.Samples) == 0 || qPhone.Score > qLocal.Score) {
+		chosen = phoneBuf
+		chosenName = "phone-webrtc"
+	}
+	log.Printf("phonemic: dual-mic selected %s (local: score=%.2f snr=%.1fdB len=%d; phone: score=%.2f snr=%.1fdB len=%d)",
+		chosenName, qLocal.Score, qLocal.SNRdB, len(localBuf.Samples), qPhone.Score, qPhone.SNRdB, len(phoneBuf.Samples))
+
+	if len(chosen.Samples) > 0 {
+		return chosen, ctx.Err()
+	}
+	return chosen, errors.Join(localErr, phoneErr, ctx.Err())
+}
+
 type routerRecorder struct {
 	deviceRouter
 	local  domain.AudioRecorder
 	mu     sync.Mutex
 	active domain.AudioRecorder
+	dual   *dualSession
 }
 
 func NewRouterRecorder(local domain.AudioRecorder, phone *Service) domain.AudioRecorder {
@@ -261,11 +381,49 @@ func (r *routerRecorder) ListDevices(ctx context.Context) ([]domain.AudioDevice,
 func (r *routerRecorder) Start(ctx context.Context, opts domain.RecordingOptions) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.active != nil {
+	if r.active != nil || r.dual != nil {
 		return domain.ErrBusy
 	}
+	// Explicit device selection honors that single source directly.
+	if opts.DeviceID != "" {
+		rec := r.local
+		if opts.DeviceID == DeviceID {
+			rec = r.phone
+		}
+		if err := rec.Start(ctx, opts); err != nil {
+			return err
+		}
+		r.active = rec
+		return nil
+	}
+	// Auto mode: when LAN phone mic is connected alongside local physical mic(s),
+	// capture from BOTH simultaneously and pick the highest-quality track.
+	phoneConnected := r.phone.Snapshot().Connected
+	devs, _ := r.devices.ListDevices(ctx)
+	localAvail := hasLocalMic(devs)
+
+	if phoneConnected && localAvail {
+		localErr := r.local.Start(ctx, opts)
+		phoneErr := r.phone.Start(ctx, opts)
+		switch {
+		case localErr == nil && phoneErr == nil:
+			r.dual = newDualSession(r.local, r.phone)
+			return nil
+		case phoneErr == nil:
+			log.Printf("phonemic: local mic unavailable in dual capture, using phone mic: %v", localErr)
+			r.active = r.phone
+			return nil
+		case localErr == nil:
+			log.Printf("phonemic: phone mic unavailable in dual capture, using local mic: %v", phoneErr)
+			r.active = r.local
+			return nil
+		default:
+			return errors.Join(localErr, phoneErr)
+		}
+	}
+
 	rec := r.local
-	if r.usePhone(ctx, opts.DeviceID) {
+	if phoneConnected && !localAvail {
 		rec = r.phone
 	}
 	if err := rec.Start(ctx, opts); err != nil {
@@ -277,18 +435,27 @@ func (r *routerRecorder) Start(ctx context.Context, opts domain.RecordingOptions
 
 func (r *routerRecorder) Stop(ctx context.Context) (domain.AudioBuffer, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.active == nil {
+	dual := r.dual
+	active := r.active
+	r.dual = nil
+	r.active = nil
+	r.mu.Unlock()
+
+	if dual != nil {
+		return dual.stop(ctx)
+	}
+	if active == nil {
 		return domain.AudioBuffer{}, ctx.Err()
 	}
-	buf, err := r.active.Stop(ctx)
-	r.active = nil
-	return buf, err
+	return active.Stop(ctx)
 }
 
 func (r *routerRecorder) Samples() <-chan domain.AudioChunk {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.dual != nil {
+		return r.dual.samples
+	}
 	if r.active == nil {
 		return nil
 	}
@@ -298,6 +465,9 @@ func (r *routerRecorder) Samples() <-chan domain.AudioChunk {
 func (r *routerRecorder) LevelsChannel() <-chan float32 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.dual != nil {
+		return r.dual.levels
+	}
 	if r.active == nil {
 		return nil
 	}
@@ -307,6 +477,9 @@ func (r *routerRecorder) LevelsChannel() <-chan float32 {
 func (r *routerRecorder) IsRecording() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.dual != nil {
+		return r.local.IsRecording() || r.phone.IsRecording()
+	}
 	return r.active != nil && r.active.IsRecording()
 }
 
