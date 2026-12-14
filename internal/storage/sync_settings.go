@@ -38,7 +38,7 @@ func portable(settings *domain.Settings) map[string]any {
 	fields := map[string]any{
 		"language": &settings.Language, "theme": &settings.Theme, "hideCapsuleWhenIdle": &settings.HideCapsuleWhenIdle,
 		"maxRecordingDuration": &settings.MaxRecordingDuration, "autoPolish": &settings.AutoPolish, "disablePolishFastPath": &settings.DisablePolishFastPath,
-		"disableAutoStopOnSilence": &settings.DisableAutoStopOnSilence, "autoInject": &settings.AutoInject, "outputMethod": &settings.OutputMethod,
+		"polishMinChars": &settings.PolishMinChars, "autoStopOnSilence": &settings.AutoStopOnSilence, "autoInject": &settings.AutoInject, "outputMethod": &settings.OutputMethod,
 		"protectClipboard": &settings.ProtectClipboard, "defaultSceneId": &settings.DefaultSceneID, "polishInstructions": &settings.PolishInstructions,
 		"contextAdaptation": &settings.ContextAdaptation, "useSelectedText": &settings.UseSelectedText, "translationLanguage": &settings.TranslationLanguage,
 		"translationTargets": &settings.TranslationTargets, "bindings": &settings.Hotkeys.Bindings,
