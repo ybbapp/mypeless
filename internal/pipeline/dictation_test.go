@@ -88,7 +88,144 @@ func (f *fakeStreamSession) Cancel() error { f.cancel(); return nil }
 
 type fakePolishClient struct {
 	domain.LLMClient
-	polish func(context.Context, domain.PolishRequest) (string, error)
+	polish   func(context.Context, domain.PolishRequest) (string, error)
+	complete func(context.Context, domain.CompletionRequest) (string, error)
+}
+
+func (client *fakePolishClient) Complete(ctx context.Context, _ domain.LLMConfig, req domain.CompletionRequest) (string, error) {
+	if client.complete == nil {
+		return "not JSON", nil
+	}
+	return client.complete(ctx, req)
+}
+
+type observedVocabulary struct {
+	*stt.Vocabulary
+	learned chan error
+}
+
+func (vocab *observedVocabulary) LearnExtracted(terms []string, corrections map[string]string) error {
+	err := vocab.Vocabulary.LearnExtracted(terms, corrections)
+	vocab.learned <- err
+	return err
+}
+
+func TestBackgroundVocabularyAfterInjection(t *testing.T) {
+	words, err := stt.OpenVocabulary(filepath.Join(t.TempDir(), "vocab.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	vocab := &observedVocabulary{Vocabulary: words, learned: make(chan error, 1)}
+	started := make(chan domain.CompletionRequest, 1)
+	release := make(chan struct{})
+	client := &fakePolishClient{
+		polish: func(context.Context, domain.PolishRequest) (string, error) { return "Alice will check WebRTC", nil },
+		complete: func(ctx context.Context, req domain.CompletionRequest) (string, error) {
+			started <- req
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-release:
+				return `{"terms":["Alice","check","UnknownProduct","WebRTC"],"corrections":[{"from":"webrt","to":"WebRTC"},{"from":"will","to":"Alice"}]}`, nil
+			}
+		},
+	}
+	engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+		return domain.Transcription{Text: "Alice will check webrt"}, nil
+	}}
+	native := &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Cursor"}}
+	ctrl, sub := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: native, Vocabulary: vocab, LLM: client}, engine, func(settings *domain.Settings) {
+		settings.AutoPolish = true
+		settings.LLM = domain.LLMConfig{Provider: "test", BaseURL: "http://localhost/v1", Model: "test-model"}
+	})
+	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.StopRecording(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	awaitPhase(t, sub, domain.CapsuleSuccess)
+	req := awaitValue(t, started)
+	if len(native.injections) != 1 || len(req.Messages) != 1 || !strings.Contains(req.Messages[0].Text, "Cursor") || !strings.Contains(req.Messages[0].Text, "webrt") || !strings.Contains(req.Messages[0].Text, "WebRTC") {
+		t.Fatal(req, native.injections)
+	}
+	if _, found := words.ExportSnapshot().Terms["alice"]; found {
+		t.Fatal("learned before response")
+	}
+	close(release)
+	if err := awaitValue(t, vocab.learned); err != nil {
+		t.Fatal(err)
+	}
+	snap := words.ExportSnapshot()
+	if len(snap.Terms) != 2 || snap.Terms["alice"].Text != "Alice" || snap.Corrections["webrt"].Count != 1 {
+		t.Fatal(snap)
+	}
+}
+
+func TestChatStyleAndFollowUp(t *testing.T) {
+	requests := make(chan domain.PolishRequest, 1)
+	client := &fakePolishClient{polish: func(_ context.Context, req domain.PolishRequest) (string, error) {
+		requests <- req
+		return "明天见呀", nil
+	}}
+	texts := make(chan string, 1)
+	engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+		return domain.Transcription{Text: <-texts}, nil
+	}}
+	app := domain.ActiveAppContext{AppName: "Slack", BundleID: "com.tinyspeck.slackmacgap", WindowTitle: "Team"}
+	native := &fakeNative{activeApp: app}
+	ctrl, sub := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: native, LLM: client}, engine, func(settings *domain.Settings) {
+		settings.AutoPolish = true
+		settings.UseSelectedText = true
+		settings.LLM = domain.LLMConfig{Provider: "test", BaseURL: "http://localhost/v1", Model: "test-model"}
+	})
+	for _, entry := range []domain.HistoryEntry{{AppName: "Slack", ProcessedText: "好嘞～"}, {AppName: "Discord", ProcessedText: "哈哈"}, {AppName: "Slack", ProcessedText: "好嘞～"}, {AppName: "Slack", ProcessedText: "func main() {}"}, {AppName: "Slack", ProcessedText: strings.Repeat("长", 101)}, {AppName: "Xcode", ProcessedText: "unrelated"}} {
+		if _, err := ctrl.deps.Store.CreateHistory(t.Context(), entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(text string) domain.PolishRequest {
+		texts <- text
+		if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+			t.Fatal(err)
+		}
+		if err := ctrl.StopRecording(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		req := awaitValue(t, requests)
+		awaitPhase(t, sub, domain.CapsuleSuccess)
+		return req
+	}
+	first := run("明天见呀")
+	if _, err := ctrl.deps.Store.CreateHistory(t.Context(), domain.HistoryEntry{AppName: "Chrome", ProcessedText: "unrelated browser content"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, sample := range ctrl.styleExamples(t.Context(), domain.ActiveAppContext{AppName: "Chrome", WindowTitle: "Slack"}) {
+		if strings.Contains(sample, "unrelated") {
+			t.Fatal(sample)
+		}
+	}
+	if first.Scene.Kind != domain.SceneSocialReply || !reflect.DeepEqual(first.PersonalStyleExamples, []string{"好嘞～", "哈哈"}) {
+		t.Fatal(first)
+	}
+	if next := run("不对，改成后天"); next.RecentContext != "明天见呀" {
+		t.Fatal(next)
+	}
+	other := app
+	other.WindowTitle = "Elsewhere"
+	if ctrl.recentContext(other, "改成周六") != "" || ctrl.recentContext(app, "谢谢") != "" {
+		t.Fatal("context leak")
+	}
+	ctrl.mu.Lock()
+	ctrl.lastDictation.at = ctrl.lastDictation.at.Add(-61 * time.Second)
+	ctrl.mu.Unlock()
+	if ctrl.recentContext(app, "改成周六") != "" {
+		t.Fatal("stale context")
+	}
+	native.selected = "明天见呀"
+	if selected := run("改成周六"); selected.App.SelectedText != "明天见呀" || selected.RecentContext != "" || native.injections[2].Mode != domain.InjectReplaceSelection {
+		t.Fatal(selected)
+	}
 }
 
 func (f *fakePolishClient) Polish(ctx context.Context, _ domain.LLMConfig, req domain.PolishRequest) (string, error) {

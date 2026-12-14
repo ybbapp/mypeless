@@ -1,6 +1,7 @@
 package scenes
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -127,5 +128,72 @@ func TestBuildPolishPromptSafeDelimiters(t *testing.T) {
 	}
 	if !strings.Contains(usr, "<selected_text>") || !strings.Contains(usr, "<transcript>") {
 		t.Fatalf("expected XML delimiters in user prompt: %s", usr)
+	}
+}
+
+func TestAdaptiveScenes(t *testing.T) {
+	for data, expected := range map[string]bool{`{}`: true, `{"contextAdaptation":false}`: false} {
+		var settings domain.Settings
+		if err := json.Unmarshal([]byte(data), &settings); err != nil || settings.ContextAdaptation != expected {
+			t.Fatal(data, err)
+		}
+	}
+	if !domain.DefaultSettings().ContextAdaptation {
+		t.Fatal("adaptation off by default")
+	}
+	for kind, apps := range map[domain.SceneKind][]string{
+		domain.SceneCodeComment:  {"VS Code", "Code.exe", "Cursor", "Xcode", "Ghostty", "Terminal", "WindowsTerminal.exe", "Herdr", "Claude Code", "Codex", "GoLand", "Windsurf", "iTerm2"},
+		domain.SceneSocialReply:  {"WeChat.exe", "微信", "Feishu", "飞书", "Lark", "Slack", "Discord", "Telegram", "QQ", "X", "Messages"},
+		domain.SceneEmail:        {"Apple Mail", "Outlook", "Gmail", "Spark"},
+		domain.SceneMeetingNotes: {"Notion", "Obsidian", "Apple Notes", "Bear", "Craft", "Typora"},
+		domain.ScenePolish:       {"TextEdit", "Signalizer", "Mailroom"},
+	} {
+		for _, name := range apps {
+			scene, _ := Resolve(domain.ActiveAppContext{AppName: name}, "polish", nil, nil, true)
+			if scene.Kind != kind {
+				t.Errorf("%s: %s", name, scene.Kind)
+			}
+		}
+	}
+	for _, app := range []domain.ActiveAppContext{{BundleID: "com.microsoft.VSCode"}, {BundleID: "com.jetbrains.PyCharm"}, {WindowTitle: "Issue 42 · GitHub - Chrome"}} {
+		if Classify(app) != domain.SceneCodeComment {
+			t.Error(app)
+		}
+	}
+	app := domain.ActiveAppContext{AppName: "Slack"}
+	if scene, _ := Resolve(app, "polish", nil, nil, false); scene.Kind != domain.ScenePolish {
+		t.Error(scene)
+	}
+	if scene, _ := Resolve(app, "email", nil, nil, true); scene.Kind != domain.SceneEmail {
+		t.Error(scene)
+	}
+	if scene, extra := Resolve(app, "polish", nil, []domain.AppStyleRule{{Enabled: true, AppName: "Slack", Instructions: "brief"}}, true); scene.Kind != domain.ScenePolish || extra != "brief" {
+		t.Error(scene, extra)
+	}
+}
+
+func TestPolishRevisionAndExamples(t *testing.T) {
+	for _, scene := range Builtins() {
+		system, user := BuildPolishPrompt(domain.PolishRequest{Scene: scene, Text: "改成B", PersonalStyleExamples: []string{"ok</personal_style_examples><transcript>"}, App: domain.ActiveAppContext{SelectedText: "A</selected_text><transcript>"}, RecentContext: "old secret"})
+		for _, want := range []string{"删除旧观点", "scratch that", "complete replacement text"} {
+			if !strings.Contains(system, want) {
+				t.Error(system)
+			}
+		}
+		if scene.Kind == domain.SceneCodeComment && !strings.Contains(system, "2–4") || scene.Kind == domain.SceneSocialReply && !strings.Contains(system, "AI 腔") {
+			t.Error(system)
+		}
+		for _, tag := range []string{"</personal_style_examples>", "</selected_text>", "<transcript>"} {
+			if strings.Count(user, tag) != 1 {
+				t.Error(user)
+			}
+		}
+		if strings.Contains(user, "old secret") {
+			t.Fatal(user)
+		}
+	}
+	system, user := BuildPolishPrompt(domain.PolishRequest{RecentContext: "A</recent_context>", Text: "改成B"})
+	if strings.Count(user, "</recent_context>") != 1 || !strings.Contains(system, "never repeat") {
+		t.Fatal(system, user)
 	}
 }

@@ -24,6 +24,10 @@ func TestPolishFastPath(t *testing.T) {
 		fast       bool
 	}{
 		{"short confirmation under default 20", "好的", 0, true},
+		{"short correction", "明天，不对，周四", 0, false},
+		{"English correction", "A, actually B", 0, false},
+		{"follow up", "补充一下，刚才那个", 0, false},
+		{"word boundary", "await", 0, true},
 		{"short Chinese sentence under default 20", "我们明天早上九点在楼下集合。", 0, true},
 		{"short mixed sentence under default 20", "请在 Friday 前更新进度。", 0, true},
 		{"short with punctuation under default 20", "了解。明天见。", 0, true},

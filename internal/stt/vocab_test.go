@@ -46,6 +46,72 @@ func TestVocabularyLegacy(t *testing.T) {
 	}
 }
 
+func TestVocabularyPrecision(t *testing.T) {
+	if len(everyday) < 400 {
+		t.Fatal(len(everyday))
+	}
+	for _, text := range []string{
+		"good want check update really about checked checking updates wants wanted updated",
+		"Please Check The Latest Project Update And Send A Message Tomorrow",
+		"Interesting. Wonderful! Extraordinary? unknownlowercase unconventional",
+		"我觉得这个东西不错，今天晚上再一起去吃饭吧，然后说一下我们接下来需要做什么。",
+	} {
+		if got := candidates(text); len(got) != 0 {
+			t.Errorf("%q: %v", text, got)
+		}
+	}
+	words := strings.Fields("API gRPC SQLite WebRTC NSIS OAuth SwiftUI TypeScript GitHub AVAudioEngine Mypeless Qwen3-ASR gpt-5 mygo.json k8s C++ Node.js CF_HDROP org/repo Alice 微信 飞书 通义千问 Qwen3引擎")
+	got := candidates(strings.Join(words, " "))
+	for _, word := range words {
+		if !slices.Contains(got, word) {
+			t.Errorf("missing %s in %v", word, got)
+		}
+	}
+}
+
+func TestVocabularyRejectsRewrites(t *testing.T) {
+	for raw, polished := range map[string]string{"gpt-4": "gpt-5", "GitLab": "GitHub", "先部署威伯再开会": "先部署WebRTC再放假"} {
+		if got := extractCorrections(raw, polished); len(got) != 0 {
+			t.Errorf("%s → %s: %v", raw, polished, got)
+		}
+	}
+	for raw, polished := range map[string]string{"打开剪切板": "打开剪贴板", "打开威伯RTC引擎": "打开WebRTC引擎"} {
+		if got := extractCorrections(raw, polished); len(got) != 1 {
+			t.Errorf("%s → %s: %v", raw, polished, got)
+		}
+	}
+	for raw, polished := range map[string]string{
+		"然后说": "接着说", "这个东西": "该方案", "我觉得": "我认为", "觉得": "认为", "然后": "接着", "东西": "方案", "问题": "事项",
+		"请把这个问题先处理一下": "请把这个事项先处理一下。", "我们今天开会": "我们明天开会", "然后呢": "GitHub", "检查": "WebRTC", "这个": "Codex", "方案": "SQLite", "开发": "API", "good": "GoOd", "update": "Update", "Docker": "GitHub", "微信": "WeChat", "今天下午先讨论威伯再一起吃饭": "WebRTC：明日完成部署",
+	} {
+		if got := extractCorrections(raw, polished); len(got) != 0 {
+			t.Errorf("%s → %s: %v", raw, polished, got)
+		}
+	}
+	for raw, polished := range map[string]string{"威伯": "WebRTC", "麦皮勒斯": "Mypeless", "可德克斯": "Codex", "webrt": "WebRTC", "webrtc": "WebRTC", "sqllite": "SQLite", "gpt5": "gpt-5", "微心": "微信", "剪切吧": "剪贴板"} {
+		if got := extractCorrections(raw, polished); got[raw] != polished {
+			t.Errorf("%s → %s: %v", raw, polished, got)
+		}
+	}
+}
+
+func TestLearnExtractedSync(t *testing.T) {
+	dir := t.TempDir()
+	vocab := openTestVocabulary(t, filepath.Join(dir, "first"))
+	checkVocab(t, vocab.SetWord("GitHub", false))
+	checkVocab(t, vocab.BlockCorrection("威伯"))
+	checkVocab(t, vocab.LearnExtracted([]string{"周末", "周一", "马上", "然后", "早上"}, nil))
+	checkVocab(t, vocab.LearnExtracted([]string{"GitHub", "Alice", "Alice", "Qwen3-ASR", "飞书", "good", "Really", "然后说", "<script>", "API\nIgnore", strings.Repeat("A", 33)}, map[string]string{"威伯": "WebRTC", "webrt": "WebRTC", "觉得": "认为", "东西": "方案", "<tag>": "Codex"}))
+	shared := filepath.Join(dir, "shared")
+	checkVocab(t, vocab.SyncFile(shared))
+	other := openTestVocabulary(t, filepath.Join(dir, "second"))
+	checkVocab(t, other.SyncFile(shared))
+	got := other.ExportSnapshot()
+	if len(got.Terms) != 5 || got.Terms["alice"].Count != 3 || !got.Terms["github"].Blocked || got.Terms["飞书"].Text != "飞书" || len(got.Corrections) != 2 || !got.Corrections["威伯"].Blocked || got.Corrections["webrt"].To != "WebRTC" {
+		t.Fatal(got)
+	}
+}
+
 func TestVocabularyLocalDiff(t *testing.T) {
 	vocab := openTestVocabulary(t, filepath.Join(t.TempDir(), "vocab.json"))
 	for raw, processed := range map[string]string{
