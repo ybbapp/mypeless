@@ -512,6 +512,30 @@ func TestMatchesManagedOMLXCommand(t *testing.T) {
 	}
 }
 
+func TestOMLXErrorDetailAndMemoryGuard(t *testing.T) {
+	if got := effectiveMemoryGuard(""); got != "aggressive" {
+		t.Fatalf("default memory guard = %q, want aggressive", got)
+	}
+	if got := effectiveMemoryGuard("safe"); got != "safe" {
+		t.Fatalf("explicit memory guard = %q, want safe", got)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"SenseVoiceSmall","model_type":"audio_stt"}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":{"message":"Model 'SenseVoiceSmall' does not fit under memory ceiling"}}`))
+	}))
+	defer server.Close()
+	engine := NewOMLX(nil, WithHTTPClient(server.Client()))
+	engine.homeDir = func() (string, error) { return t.TempDir(), nil }
+	err := engine.TestConnection(context.Background(), domain.STTConfig{BaseURL: server.URL + "/v1", Model: "SenseVoiceSmall"})
+	if err == nil || !strings.Contains(err.Error(), "memory ceiling") {
+		t.Fatalf("expected memory ceiling detail in error, got: %v", err)
+	}
+}
+
 func TestSelectOMLXDMGAsset(t *testing.T) {
 	assets := []githubReleaseAsset{
 		{Name: "omlx-0.8.6-universal2.whl", BrowserDownloadURL: "https://example.invalid/whl"},

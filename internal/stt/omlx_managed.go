@@ -27,7 +27,18 @@ type OMLXManagedConfig struct {
 	HFEndpoint         string `json:"hfEndpoint,omitempty"`
 	HTTPProxy          string `json:"httpProxy,omitempty"`
 	IdleTimeoutSeconds int    `json:"idleTimeoutSeconds,omitempty"`
+	MemoryGuard        string `json:"memoryGuard,omitempty"`
 	AutoStart          bool   `json:"autoStart"`
+}
+
+func effectiveMemoryGuard(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "off", "safe", "balanced", "aggressive":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		// Default to aggressive so 0.9–1.5 GB STT models fit cleanly on 16 GB Macs alongside desktop apps.
+		return "aggressive"
+	}
 }
 
 func managedDir(home string) string {
@@ -324,7 +335,7 @@ func (m *OMLXManager) start(parent context.Context) (OMLXManagedConfig, error) {
 		return cfg, err
 	}
 	defer logFile.Close()
-	args := []string{"serve", "--headless", "--base-path", dir, "--model-dir", cfg.ModelDir, "--host", "127.0.0.1", "--port", strconv.Itoa(cfg.Port), "--api-key", cfg.APIKey}
+	args := []string{"serve", "--headless", "--base-path", dir, "--model-dir", cfg.ModelDir, "--host", "127.0.0.1", "--port", strconv.Itoa(cfg.Port), "--api-key", cfg.APIKey, "--memory-guard", effectiveMemoryGuard(cfg.MemoryGuard)}
 	if cfg.HFEndpoint != "" {
 		args = append(args, "--hf-endpoint", cfg.HFEndpoint)
 	}

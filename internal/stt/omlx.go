@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -219,11 +220,33 @@ func (e *OMLX) transcribeWAV(ctx context.Context, endpoint *url.URL, headers htt
 		Text     *string `json:"text"`
 		Language string  `json:"language"`
 	}
-	resp, err := e.request(ctx, http.MethodPost, endpoint, headers, form.FormDataContentType(), &body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), &body)
 	if err != nil {
-		return domain.Transcription{}, omlxRequestError(err)
+		return domain.Transcription{}, fmt.Errorf("oMLX: invalid speech request")
+	}
+	req.Header = headers.Clone()
+	req.Header.Set("Content-Type", form.FormDataContentType())
+	resp, err := e.client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return domain.Transcription{}, ctx.Err()
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return domain.Transcription{}, fmt.Errorf("oMLX: %w", context.DeadlineExceeded)
+		}
+		return domain.Transcription{}, fmt.Errorf("oMLX: could not reach speech service")
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return domain.Transcription{}, fmt.Errorf("oMLX: missing or invalid API Key (HTTP %d): %w", resp.StatusCode, domain.ErrInvalidConfig)
+		}
+		if detail := extractOMLXErrorDetail(errBody); detail != "" {
+			return domain.Transcription{}, fmt.Errorf("oMLX: HTTP %d: %s", resp.StatusCode, detail)
+		}
+		return domain.Transcription{}, &speechHTTPError{provider: e.Name(), status: resp.StatusCode}
+	}
 	if err := decodeOMLX(resp, &result); err != nil || result.Text == nil {
 		if ctx.Err() != nil {
 			return domain.Transcription{}, ctx.Err()
@@ -232,6 +255,31 @@ func (e *OMLX) transcribeWAV(ctx context.Context, endpoint *url.URL, headers htt
 		return domain.Transcription{}, fmt.Errorf("oMLX: invalid transcription JSON (HTTP %d, Content-Type: %.80s)", resp.StatusCode, media)
 	}
 	return transcription(*result.Text, configValue(result.Language, language))
+}
+
+func extractOMLXErrorDetail(raw []byte) string {
+	var payload struct {
+		Detail string `json:"detail"`
+		Error  *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &payload) != nil {
+		return ""
+	}
+	msg := strings.TrimSpace(payload.Detail)
+	if msg == "" && payload.Error != nil {
+		msg = strings.TrimSpace(payload.Error.Message)
+	}
+	if msg == "" {
+		return ""
+	}
+	msg = strings.Join(strings.Fields(msg), " ")
+	runes := []rune(msg)
+	if len(runes) > 240 {
+		msg = string(runes[:240]) + "..."
+	}
+	return msg
 }
 
 func omlxRequestError(err error) error {
