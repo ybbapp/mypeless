@@ -11,6 +11,7 @@ import (
 )
 
 type fakeController struct {
+	domain.SyncCommands
 	mu      sync.Mutex
 	snap    domain.AppSnapshot
 	subs    map[int]chan domain.AppSnapshot
@@ -227,6 +228,7 @@ func (f *fakeController) SaveScene(context.Context, domain.Scene) (domain.Scene,
 	return domain.Scene{}, nil
 }
 func (f *fakeController) DeleteScene(context.Context, string) error { return nil }
+func (f *fakeController) ResetScene(context.Context, string) error  { return nil }
 
 func (f *fakeController) ListAppStyleRules(context.Context) ([]domain.AppStyleRule, error) {
 	return nil, nil

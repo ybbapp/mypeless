@@ -57,6 +57,7 @@ type CapsuleState struct {
 // AppSnapshot is a read-only point-in-time view safe to share with both windows.
 // The publisher must not mutate its slices or pointed-to data after publication.
 type AppSnapshot struct {
+	Sync            SyncSnapshot
 	Revision        uint64
 	LibraryRevision uint64 // increases on successful history, scene or rule mutations
 	Settings        Settings
@@ -67,6 +68,7 @@ type AppSnapshot struct {
 // Controller is the UI's only application dependency. Commands can be called
 // from worker goroutines. Successful library changes publish a new snapshot.
 type Controller interface {
+	SyncCommands
 	// Snapshot returns immediately. Subscribe emits the current snapshot
 	// first and closes on context cancellation. Slow readers can skip
 	// intermediate snapshots and eventually receive the latest version.
@@ -103,5 +105,6 @@ type Controller interface {
 
 	HistoryStore
 	SceneStore
+	ResetScene(ctx context.Context, id string) error
 	AppStyleStore
 }

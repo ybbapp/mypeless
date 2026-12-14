@@ -51,6 +51,9 @@ func (c *Controller) polishDictation(ctx context.Context, procGen uint64, config
 }
 
 func (c *Controller) runDictationAI(ctx context.Context, procGen uint64, config domain.LLMConfig, skippable bool, request func(context.Context, domain.LLMConfig, func(string)) (string, error)) (text string, skipped bool, err error) {
+	if err = c.checkEndpoints(ctx, domain.Settings{LLM: config}); err != nil {
+		return "", false, err
+	}
 	config = c.resolveLLM(ctx, config)
 	if config.Model == "" {
 		return "", false, errNoDictationModel

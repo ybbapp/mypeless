@@ -372,7 +372,9 @@ func (c *OpenAIClient) doWithV1Fallback(ctx context.Context, method, baseURL, en
 		if apiKey != "" {
 			req.Header.Set("Authorization", "Bearer "+apiKey)
 		}
-		return c.httpClient.Do(req)
+		client := *c.httpClient
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		return client.Do(req)
 	}
 
 	resp, err := doOnce(baseURL + endpointPath)

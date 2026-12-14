@@ -15,17 +15,17 @@ import (
 
 func renderSettingsPage(s *appState, lang domain.Language) {
 	activeTab := s.settingsTab
-	if activeTab.Peek() < 0 || activeTab.Peek() > 2 {
+	if activeTab.Peek() < 0 || activeTab.Peek() > 3 {
 		activeTab.Set(0)
 	}
 	tabs := []string{
 		t(s.tr, lang, "settings.speechRecognition"),
 		t(s.tr, lang, "settings.aiPolish"),
 		t(s.tr, lang, "settings.basicAndPermissions"),
+		t(s.tr, lang, "sync.title"),
 	}
 
 	mygoui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
-		// Minimal 3-tab bar (defaults to Tab 0: Speech Recognition)
 		mygoui.Row().Style(
 			style.Direction(style.Horizontal),
 			style.Align(style.Center),
@@ -41,8 +41,30 @@ func renderSettingsPage(s *appState, lang domain.Language) {
 		// Active settings tab content
 		mygoui.ScrollView().Style(style.Grow(1), style.Width(style.Fill)).Children(func() {
 			mygoui.Column().Style(style.Padding(20, 24), style.Gap(16)).Children(func() {
-				mygoui.DynamicOn(activeTab.Get, func(tab int) {
-					switch tab {
+				mygoui.Show(func() bool { return s.snap.Get().Sync.EndpointPending }, func() {
+					mygoui.Text(func() string {
+						settings := s.snap.Get().Settings
+						return t(s.tr, lang, "sync.endpointPending", settings.STT.BaseURL, settings.LLM.BaseURL)
+					}).Style(mutedTextStyle)
+					mygoui.Button(t(s.tr, lang, "sync.approve")).OnClick(func() {
+						reviewed := s.snap.Peek().Settings
+						if controller, ok := s.ctrl.(interface {
+							ApproveEndpoints(context.Context, domain.Settings) error
+						}); ok {
+							s.runSync(func(ctx context.Context) error { return controller.ApproveEndpoints(ctx, reviewed) }, nil)
+						}
+					})
+				})
+				type tabVersion struct{ tab, revision int }
+				mygoui.DynamicOn(func() tabVersion {
+					if activeTab.Get() == 3 {
+						return tabVersion{tab: 3}
+					}
+					return tabVersion{activeTab.Get(), s.settingsRevision.Get()}
+				}, func(version tabVersion) {
+					switch version.tab {
+					case 3:
+						renderSyncCard(s, lang)
 					case 1:
 						renderSettingsAIPolish(s, lang)
 					case 2:
@@ -68,18 +90,26 @@ func renderSettingsPage(s *appState, lang domain.Language) {
 			mygoui.Show(s.settingsDirty, func() {
 				statusBadge(t(s.tr, lang, "settings.unsavedChanges"), toneWarning)
 			}, func() {
-				mygoui.Text(t(s.tr, lang, "settings.storedLocally")).Style(mutedTextStyle)
+				mygoui.Text(func() string {
+					if status := s.snap.Get().Sync; status.Enabled {
+						key, _ := syncStatus(status)
+						return t(s.tr, lang, key)
+					}
+					return t(s.tr, lang, "settings.storedLocally")
+				}).Style(mutedTextStyle)
 			})
 
 			mygoui.Row().Style(style.Direction(style.Horizontal), style.Gap(8)).Children(func() {
 				mygoui.Button(t(s.tr, lang, "common.reset")).
 					Disabled(func() bool { return !s.settingsDirty.Get() }).
 					OnClick(func() {
-						s.settingsDraft.Set(s.snap.Peek().Settings)
+						s.clearSecretDrafts()
+						s.replaceSettingsDraft(s.snap.Peek().Settings)
 						s.settingsDirty.Set(false)
 					})
 				mygoui.PrimaryButton(t(s.tr, lang, "common.save")).
 					Label("Save Settings").
+					Disabled(s.syncBusy.Get).
 					OnClick(func() {
 						s.updateSettings(s.settingsDraft.Peek(), func() {
 							s.toast(t(s.tr, lang, "common.done"))
@@ -200,7 +230,7 @@ func renderSettingsSpeech(s *appState, lang domain.Language) {
 	sttBaseURLSig := mygoui.NewSignal(draft.STT.BaseURL)
 	sttOnDeviceSig := mygoui.NewSignal(draft.STT.RequireOnDevice)
 
-	sttKeyInput := mygoui.NewSignal("")
+	sttKeyInput := s.sttKeyDraft
 	hasSTTKey := mygoui.NewSignal(false)
 	sttTestMsg := mygoui.NewSignal("")
 	sttTestOk := mygoui.NewSignal(false)
@@ -225,6 +255,7 @@ func renderSettingsSpeech(s *appState, lang domain.Language) {
 	}
 
 	watchChange(provSelected.Get, func(name string) {
+		sttKeyInput.Set("")
 		for i, n := range provNames {
 			if n == name {
 				p := providers[i]
@@ -548,7 +579,7 @@ func renderSettingsAIPolish(s *appState, lang domain.Language) {
 	llmBaseURL := mygoui.NewSignal(draft.LLM.BaseURL)
 	llmModel := mygoui.NewSignal(draft.LLM.Model)
 	polishInstr := mygoui.NewSignal(draft.PolishInstructions)
-	llmKeyInput := mygoui.NewSignal("")
+	llmKeyInput := s.llmKeyDraft
 	hasLLMKey := mygoui.NewSignal(false)
 	llmTestMsg := mygoui.NewSignal("")
 	llmTestOk := mygoui.NewSignal(false)
@@ -605,6 +636,7 @@ func renderSettingsAIPolish(s *appState, lang domain.Language) {
 	}
 	llmPresetSel := mygoui.NewSignal(detectLLMPresetLabel(draft.LLM.BaseURL, lang))
 	watchChange(llmPresetSel.Get, func(lbl string) {
+		llmKeyInput.Set("")
 		for _, p := range llmPresets {
 			if p.Label == lbl {
 				if p.BaseURL != "" {

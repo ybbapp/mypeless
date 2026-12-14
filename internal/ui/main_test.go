@@ -20,6 +20,7 @@ import (
 )
 
 type fakeController struct {
+	domain.SyncCommands
 	mu          sync.Mutex
 	snap        domain.AppSnapshot
 	subs        map[int]chan domain.AppSnapshot
@@ -457,6 +458,9 @@ func (f *fakeController) SaveScene(_ context.Context, scene domain.Scene) (domai
 	return domain.Scene{}, domain.ErrNotFound
 }
 
+func (f *fakeController) ResetScene(ctx context.Context, id string) error {
+	return f.DeleteScene(ctx, id)
+}
 func (f *fakeController) DeleteScene(_ context.Context, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -943,9 +947,9 @@ func TestSettingsShortcutRecorderAndAppleSpeechLocale(t *testing.T) {
 	if err := tt.Click("Save Settings"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "recorded shortcut and apple locale saved", func() bool {
+	waitFor(t, tt, "recorded shortcut saved without writing display-only locale", func() bool {
 		s := ctrl.Snapshot().Settings
-		if s.STT.Language != "en-US" || len(s.Hotkeys.Bindings) != 1 {
+		if s.STT.Language != "" || len(s.Hotkeys.Bindings) != 1 {
 			return false
 		}
 		b := s.Hotkeys.Bindings[0]

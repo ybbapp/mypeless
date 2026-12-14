@@ -159,6 +159,11 @@ func normalizeKeyName(raw string) string {
 	return key
 }
 
+func Validate(config domain.HotkeyConfig) error {
+	_, err := compile(config)
+	return err
+}
+
 func compile(config domain.HotkeyConfig) ([]binding, error) {
 	bindings := make([]binding, 0, len(config.Bindings))
 	for i, config := range config.Bindings {

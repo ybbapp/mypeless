@@ -126,7 +126,12 @@ func (s *SQLiteStore) SaveScene(ctx context.Context, scene domain.Scene) (domain
 		}
 	}
 
-	_, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.Scene{}, err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO scenes (id, kind, name, description, prompt, builtin, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
@@ -148,7 +153,7 @@ func (s *SQLiteStore) SaveScene(ctx context.Context, scene domain.Scene) (domain
 	if err != nil {
 		return domain.Scene{}, fmt.Errorf("save scene: %w", err)
 	}
-	return scene, nil
+	return scene, commitRow(tx, "scenes", scene.ID, false)
 }
 
 // DeleteScene deletes a custom scene. Built-in scenes cannot be permanently
@@ -159,22 +164,12 @@ func (s *SQLiteStore) DeleteScene(ctx context.Context, id string) error {
 	if id == "" {
 		return domain.ErrNotFound
 	}
-	if _, isBuiltin := scenes.BuiltinByID(id); isBuiltin {
-		res, err := s.db.ExecContext(ctx, `DELETE FROM scenes WHERE id = ?`, id)
-		if err != nil {
-			return fmt.Errorf("reset built-in scene: %w", err)
-		}
-		affected, err := res.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if affected > 0 {
-			return nil
-		}
-		return fmt.Errorf("%w: built-in scene %q cannot be deleted", domain.ErrInvalidConfig, id)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
-
-	res, err := s.db.ExecContext(ctx, `DELETE FROM scenes WHERE id = ?`, id)
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `DELETE FROM scenes WHERE id = ?`, id)
 	if err != nil {
 		return fmt.Errorf("delete scene: %w", err)
 	}
@@ -183,9 +178,12 @@ func (s *SQLiteStore) DeleteScene(ctx context.Context, id string) error {
 		return err
 	}
 	if affected == 0 {
+		if _, builtin := scenes.BuiltinByID(id); builtin {
+			return domain.ErrInvalidConfig
+		}
 		return domain.ErrNotFound
 	}
-	return nil
+	return commitRow(tx, "scenes", id, true)
 }
 
 // ListAppStyleRules returns all app style rules ordered by ID.
@@ -193,7 +191,7 @@ func (s *SQLiteStore) ListAppStyleRules(ctx context.Context) ([]domain.AppStyleR
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, bundle_id, app_name, scene_id, instructions, enabled
 		FROM app_style_rules
-		ORDER BY id ASC
+		ORDER BY updated_at DESC, sync_id ASC
 	`)
 	if err != nil {
 		return nil, fmt.Errorf("list app style rules: %w", err)
@@ -241,11 +239,16 @@ func (s *SQLiteStore) SaveAppStyleRule(ctx context.Context, rule domain.AppStyle
 		return domain.AppStyleRule{}, fmt.Errorf("%w: bundleId or appName is required", domain.ErrInvalidConfig)
 	}
 
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return domain.AppStyleRule{}, err
+	}
+	defer tx.Rollback()
 	if rule.ID == 0 {
-		res, err := s.db.ExecContext(ctx, `
-			INSERT INTO app_style_rules (bundle_id, app_name, scene_id, instructions, enabled)
-			VALUES (?, ?, ?, ?, ?)
-		`, rule.BundleID, rule.AppName, rule.SceneID, rule.Instructions, boolToInt(rule.Enabled))
+		res, err := tx.ExecContext(ctx, `
+			INSERT INTO app_style_rules (sync_id,updated_at,bundle_id, app_name, scene_id, instructions, enabled)
+			VALUES (?, ?, ?, ?, ?, ?, ?)
+		`, newID(), time.Now().UnixNano(), rule.BundleID, rule.AppName, rule.SceneID, rule.Instructions, boolToInt(rule.Enabled))
 		if err != nil {
 			return domain.AppStyleRule{}, fmt.Errorf("create app style rule: %w", err)
 		}
@@ -254,14 +257,14 @@ func (s *SQLiteStore) SaveAppStyleRule(ctx context.Context, rule domain.AppStyle
 			return domain.AppStyleRule{}, err
 		}
 		rule.ID = id
-		return rule, nil
+		return rule, commitRow(tx, "app_style_rules", id, false)
 	}
 
-	res, err := s.db.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		UPDATE app_style_rules
-		SET bundle_id = ?, app_name = ?, scene_id = ?, instructions = ?, enabled = ?
+		SET updated_at=?,bundle_id = ?, app_name = ?, scene_id = ?, instructions = ?, enabled = ?
 		WHERE id = ?
-	`, rule.BundleID, rule.AppName, rule.SceneID, rule.Instructions, boolToInt(rule.Enabled), rule.ID)
+	`, time.Now().UnixNano(), rule.BundleID, rule.AppName, rule.SceneID, rule.Instructions, boolToInt(rule.Enabled), rule.ID)
 	if err != nil {
 		return domain.AppStyleRule{}, fmt.Errorf("update app style rule: %w", err)
 	}
@@ -272,12 +275,20 @@ func (s *SQLiteStore) SaveAppStyleRule(ctx context.Context, rule domain.AppStyle
 	if affected == 0 {
 		return domain.AppStyleRule{}, domain.ErrNotFound
 	}
-	return rule, nil
+	return rule, commitRow(tx, "app_style_rules", rule.ID, false)
 }
 
 // DeleteAppStyleRule deletes an app style rule by ID or returns domain.ErrNotFound.
 func (s *SQLiteStore) DeleteAppStyleRule(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM app_style_rules WHERE id = ?`, id)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = recordRow(tx, "app_style_rules", id, true, false); err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM app_style_rules WHERE id = ?`, id)
 	if err != nil {
 		return fmt.Errorf("delete app style rule: %w", err)
 	}
@@ -288,7 +299,7 @@ func (s *SQLiteStore) DeleteAppStyleRule(ctx context.Context, id int64) error {
 	if affected == 0 {
 		return domain.ErrNotFound
 	}
-	return nil
+	return tx.Commit()
 }
 
 func scanScene(row rowScanner) (domain.Scene, error) {

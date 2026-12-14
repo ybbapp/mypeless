@@ -57,6 +57,7 @@ type historyPruner interface {
 // Controller owns application state and coordinates audio, STT, LLM, storage,
 // and native platform adapters.
 type Controller struct {
+	syncEngine           SyncEngine
 	deps                 Deps
 	now                  func() time.Time
 	successResetDelay    time.Duration
@@ -85,17 +86,18 @@ type Controller struct {
 	nextSubID uint64
 	subs      map[uint64]*subscriber
 
-	lifeMu    sync.Mutex
-	running   bool
-	stopping  bool
-	lifeCtx   context.Context
-	lifeStop  context.CancelFunc
-	hotkeyWg  sync.WaitGroup
-	workersWg sync.WaitGroup
+	lifeMu      sync.Mutex
+	running     bool
+	syncRunning bool
+	stopping    bool
+	lifeCtx     context.Context
+	lifeStop    context.CancelFunc
+	hotkeyWg    sync.WaitGroup
+	workersWg   sync.WaitGroup
 }
 
 // NewController creates a Controller initialized from Store and NativeBridge.
-func NewController(deps Deps) *Controller {
+func NewController(deps Deps, options ...Option) *Controller {
 	clock := deps.Clock
 	if clock == nil {
 		clock = time.Now
@@ -138,7 +140,7 @@ func NewController(deps Deps) *Controller {
 	}
 
 	lifeCtx, lifeStop := context.WithCancel(context.Background())
-	return &Controller{
+	controller := &Controller{
 		lifeCtx:              lifeCtx,
 		lifeStop:             lifeStop,
 		deps:                 deps,
@@ -159,6 +161,10 @@ func NewController(deps Deps) *Controller {
 		},
 		subs: make(map[uint64]*subscriber),
 	}
+	for _, option := range options {
+		option(controller)
+	}
+	return controller
 }
 
 func (c *Controller) Vocabulary() domain.VocabularyEditor { return c.deps.Vocabulary }
@@ -169,6 +175,15 @@ func (c *Controller) Start(ctx context.Context) error {
 	if c.running || c.stopping {
 		c.lifeMu.Unlock()
 		return domain.ErrBusy
+	}
+	if c.lifeCtx.Err() != nil {
+		c.lifeCtx, c.lifeStop = context.WithCancel(context.Background())
+	}
+	if c.syncEngine != nil && !c.syncRunning {
+		c.syncRunning = true
+		lifeCtx := c.lifeCtx
+		c.workersWg.Add(1)
+		go func() { defer c.workersWg.Done(); c.syncEngine.Run(lifeCtx) }()
 	}
 
 	c.mu.Lock()
@@ -182,9 +197,6 @@ func (c *Controller) Start(ctx context.Context) error {
 		}
 	}
 
-	if c.lifeCtx.Err() != nil {
-		c.lifeCtx, c.lifeStop = context.WithCancel(context.Background())
-	}
 	c.mu.Lock()
 	c.stopped = false
 	c.mu.Unlock()
@@ -206,6 +218,8 @@ func (c *Controller) Start(ctx context.Context) error {
 
 // Stop shuts down the hotkey loop and cancels active background interactions.
 func (c *Controller) Stop(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
 	c.lifeMu.Lock()
 	if c.stopping {
 		c.lifeMu.Unlock()
@@ -213,6 +227,7 @@ func (c *Controller) Stop(ctx context.Context) error {
 	}
 	wasRunning := c.running
 	c.running = false
+	c.syncRunning = false
 	c.stopping = true
 	c.lifeStop()
 	c.mu.Lock()
@@ -220,15 +235,13 @@ func (c *Controller) Stop(ctx context.Context) error {
 	c.mu.Unlock()
 	c.lifeMu.Unlock()
 
-	_ = c.CancelRecording(ctx)
-
 	var hotkeyErr error
-	if wasRunning && c.deps.Hotkeys != nil {
-		hotkeyErr = c.deps.Hotkeys.Stop(ctx)
-	}
-
 	done := make(chan struct{})
 	go func() {
+		_ = c.CancelRecording(ctx)
+		if wasRunning && c.deps.Hotkeys != nil {
+			hotkeyErr = c.deps.Hotkeys.Stop(ctx)
+		}
 		c.hotkeyWg.Wait()
 		c.workersWg.Wait()
 		c.lifeMu.Lock()
@@ -241,9 +254,6 @@ func (c *Controller) Stop(ctx context.Context) error {
 	case <-done:
 		return hotkeyErr
 	case <-ctx.Done():
-		if hotkeyErr != nil {
-			return hotkeyErr
-		}
 		return ctx.Err()
 	}
 }
@@ -353,6 +363,7 @@ func (c *Controller) publishLocked() {
 }
 
 func (c *Controller) bumpLibraryRevision() {
+	c.wakeSync()
 	c.mu.Lock()
 	c.snapshot.LibraryRevision++
 	c.publishLocked()
@@ -364,6 +375,29 @@ func (c *Controller) bumpLibraryRevision() {
 func (c *Controller) UpdateSettings(ctx context.Context, settings domain.Settings) error {
 	c.settingsMu.Lock()
 	defer c.settingsMu.Unlock()
+	return c.updateSettingsLocked(ctx, settings)
+}
+
+func (c *Controller) UpdateSettingsDraft(ctx context.Context, base, next domain.Settings) error {
+	c.settingsMu.Lock()
+	defer c.settingsMu.Unlock()
+	if c.deps.Store == nil {
+		return domain.ErrInvalidConfig
+	}
+	current, err := c.deps.Store.LoadSettings(ctx)
+	if err != nil {
+		return err
+	}
+	before, draft, merged := reflect.ValueOf(base), reflect.ValueOf(next), reflect.ValueOf(&current).Elem()
+	for index := range draft.NumField() {
+		if !reflect.DeepEqual(before.Field(index).Interface(), draft.Field(index).Interface()) {
+			merged.Field(index).Set(draft.Field(index))
+		}
+	}
+	return c.updateSettingsLocked(ctx, current)
+}
+
+func (c *Controller) updateSettingsLocked(ctx context.Context, settings domain.Settings) error {
 
 	if c.deps.Store == nil {
 		return fmt.Errorf("%w: store unavailable", domain.ErrInvalidConfig)
@@ -379,32 +413,48 @@ func (c *Controller) UpdateSettings(ctx context.Context, settings domain.Setting
 		settings.LLM.CachedModel = ""
 	}
 
-	if err := c.deps.Store.SaveSettings(ctx, settings); err != nil {
+	hotkeyChanged := c.deps.Hotkeys != nil && !reflect.DeepEqual(prev.Hotkeys, settings.Hotkeys)
+	if hotkeyChanged {
+		if err := c.deps.Hotkeys.UpdateConfig(ctx, settings.Hotkeys); err != nil {
+			return err
+		}
+	}
+	rollback := func(err error) error {
+		if hotkeyChanged {
+			return errors.Join(err, c.deps.Hotkeys.UpdateConfig(context.WithoutCancel(ctx), prev.Hotkeys))
+		}
 		return err
 	}
-
-	if c.deps.Hotkeys != nil && !reflect.DeepEqual(prev.Hotkeys, settings.Hotkeys) {
-		if err := c.deps.Hotkeys.UpdateConfig(ctx, settings.Hotkeys); err != nil {
-			_ = c.deps.Store.SaveSettings(ctx, prev)
-			return err
-		}
-	}
-
-	if c.deps.OnOpenAtLoginChanged != nil && prev.OpenAtLogin != settings.OpenAtLogin {
+	loginChanged := c.deps.OnOpenAtLoginChanged != nil && prev.OpenAtLogin != settings.OpenAtLogin
+	if loginChanged {
 		if err := c.deps.OnOpenAtLoginChanged(settings.OpenAtLogin); err != nil {
-			if c.deps.Hotkeys != nil && !reflect.DeepEqual(prev.Hotkeys, settings.Hotkeys) {
-				_ = c.deps.Hotkeys.UpdateConfig(ctx, prev.Hotkeys)
-			}
-			_ = c.deps.Store.SaveSettings(ctx, prev)
-			return err
+			return rollback(err)
 		}
 	}
+	if err := c.deps.Store.SaveSettings(ctx, settings); err != nil {
+		if loginChanged {
+			err = errors.Join(err, c.deps.OnOpenAtLoginChanged(prev.OpenAtLogin))
+		}
+		return rollback(err)
+	}
+	if settings.Sync.Enabled != prev.Sync.Enabled {
+		c.resetSyncCycle()
+	}
+	pending := errors.Is(c.checkEndpoints(ctx, settings), domain.ErrEndpointApprovalRequired)
 
 	c.mu.Lock()
 	if endpointChanged {
 		c.models = modelCache{generation: c.models.generation + 1}
 	}
 	c.snapshot.Settings = cloneSettings(settings)
+	if c.syncEngine != nil {
+		c.snapshot.Sync.EndpointPending = pending
+		c.snapshot.Sync.Enabled = settings.Sync.Enabled
+		if !settings.Sync.Enabled {
+			c.snapshot.Sync.State = domain.SyncDisabled
+		}
+	}
+	c.wakeSync()
 	c.publishLocked()
 	c.mu.Unlock()
 	return nil
@@ -507,6 +557,7 @@ func (c *Controller) CycleSTTLanguage(ctx context.Context) error {
 	}
 	c.mu.Lock()
 	c.snapshot.Settings = next
+	c.wakeSync()
 	c.publishLocked()
 	c.mu.Unlock()
 	return nil
@@ -558,7 +609,7 @@ func (c *Controller) SetCredential(ctx context.Context, key string, value []byte
 	if c.deps.Secrets == nil {
 		return fmt.Errorf("%w: secret store unavailable", domain.ErrInvalidConfig)
 	}
-	return c.deps.Secrets.Set(ctx, key, value)
+	return c.changeCredential(ctx, key, func() error { return c.deps.Secrets.Set(ctx, key, value) })
 }
 
 // DeleteCredential removes a credential from SecretStore.
@@ -566,11 +617,14 @@ func (c *Controller) DeleteCredential(ctx context.Context, key string) error {
 	if c.deps.Secrets == nil {
 		return fmt.Errorf("%w: secret store unavailable", domain.ErrInvalidConfig)
 	}
-	return c.deps.Secrets.Delete(ctx, key)
+	return c.changeCredential(ctx, key, func() error { return c.deps.Secrets.Delete(ctx, key) })
 }
 
 // TestSTTConnection tests connectivity for the selected STT provider config.
 func (c *Controller) TestSTTConnection(ctx context.Context, config domain.STTConfig) error {
+	if err := c.checkEndpoints(ctx, domain.Settings{STT: config}); err != nil {
+		return err
+	}
 	if c.deps.STT == nil {
 		return fmt.Errorf("%w: stt registry unavailable", domain.ErrInvalidConfig)
 	}
@@ -583,6 +637,9 @@ func (c *Controller) TestSTTConnection(ctx context.Context, config domain.STTCon
 
 // TestLLMConnection tests connectivity for the given LLM config.
 func (c *Controller) TestLLMConnection(ctx context.Context, config domain.LLMConfig) error {
+	if err := c.checkEndpoints(ctx, domain.Settings{LLM: config}); err != nil {
+		return err
+	}
 	if c.deps.LLM == nil {
 		return fmt.Errorf("%w: llm client unavailable", domain.ErrInvalidConfig)
 	}
@@ -591,6 +648,9 @@ func (c *Controller) TestLLMConnection(ctx context.Context, config domain.LLMCon
 
 // ListLLMModels lists available models for the given LLM config.
 func (c *Controller) ListLLMModels(ctx context.Context, config domain.LLMConfig) ([]string, error) {
+	if err := c.checkEndpoints(ctx, domain.Settings{LLM: config}); err != nil {
+		return nil, err
+	}
 	if c.deps.LLM == nil {
 		return nil, fmt.Errorf("%w: llm client unavailable", domain.ErrInvalidConfig)
 	}
@@ -770,6 +830,17 @@ func (c *Controller) DeleteScene(ctx context.Context, id string) error {
 	return err
 }
 
+func (c *Controller) ResetScene(ctx context.Context, id string) error {
+	scene, err := c.GetScene(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !scene.Builtin {
+		return domain.ErrInvalidConfig
+	}
+	return c.DeleteScene(ctx, id)
+}
+
 func (c *Controller) ListAppStyleRules(ctx context.Context) ([]domain.AppStyleRule, error) {
 	if c.deps.Store == nil {
 		return nil, domain.ErrInvalidConfig
@@ -809,6 +880,7 @@ func (c *Controller) DeleteAppStyleRule(ctx context.Context, id int64) error {
 // --- Snapshot deep-copy helpers ---
 
 func cloneSnapshot(s domain.AppSnapshot) domain.AppSnapshot {
+	s.Sync.LastErrorArgs = slices.Clone(s.Sync.LastErrorArgs)
 	s.Settings = cloneSettings(s.Settings)
 	s.Capsule = cloneCapsuleState(s.Capsule)
 	return s

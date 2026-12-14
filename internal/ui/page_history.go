@@ -27,7 +27,12 @@ func renderHistoryPage(s *appState, lang domain.Language) {
 	mygoui.AlertDialog(
 		confirmClearOpen,
 		t(s.tr, lang, "history.clearAll"),
-		t(s.tr, lang, "history.clearConfirm"),
+		func() string {
+			if status := s.snap.Get().Sync; status.Enabled && status.Joined {
+				return t(s.tr, lang, "history.clearConfirmSynced")
+			}
+			return t(s.tr, lang, "history.clearConfirm")
+		},
 		mygoui.AlertButton{Label: t(s.tr, lang, "common.cancel")},
 		mygoui.AlertButton{
 			Label:       t(s.tr, lang, "history.confirmClear"),

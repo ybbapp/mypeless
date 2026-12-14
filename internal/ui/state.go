@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -155,10 +156,10 @@ type appState struct {
 	onboarding     *mygoui.Memo[bool]
 	onboardingStep *mygoui.Signal[int]
 
-	permStatus    *mygoui.Signal[domain.PermissionStatus]
-	stats         *mygoui.Signal[domain.HistoryStats]
-	recentHistory *mygoui.Signal[[]domain.HistoryEntry]
-	historyList   *mygoui.Signal[[]domain.HistoryEntry]
+	permStatus     *mygoui.Signal[domain.PermissionStatus]
+	stats          *mygoui.Signal[domain.HistoryStats]
+	recentHistory  *mygoui.Signal[[]domain.HistoryEntry]
+	historyList    *mygoui.Signal[[]domain.HistoryEntry]
 	historyTotal   *mygoui.Signal[int]
 	historyQuery   *mygoui.Signal[string]
 	playingAudioID *mygoui.Signal[int64]
@@ -185,8 +186,14 @@ type appState struct {
 	continuityReport    *mygoui.Signal[ContinuityScanReport]
 	continuityErr       *mygoui.Signal[string]
 
-	settingsDraft *mygoui.Signal[domain.Settings]
-	settingsDirty *mygoui.Signal[bool]
+	settingsDraft    *mygoui.Signal[domain.Settings]
+	settingsDirty    *mygoui.Signal[bool]
+	settingsRevision *mygoui.Signal[int]
+	saveRevision     uint64
+	syncBusy         *mygoui.Signal[bool]
+	syncPassphrase   *mygoui.Signal[string]
+	sttKeyDraft      *mygoui.Signal[string]
+	llmKeyDraft      *mygoui.Signal[string]
 
 	lastLibRev uint64
 	hasLibRev  bool
@@ -262,6 +269,11 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		continuityErr:       mygoui.NewSignal(""),
 		settingsDraft:       mygoui.NewSignalFunc(initial.Settings, func(a, b domain.Settings) bool { return false }),
 		settingsDirty:       mygoui.NewSignal(false),
+		settingsRevision:    mygoui.NewSignal(0),
+		syncBusy:            mygoui.NewSignal(false),
+		syncPassphrase:      mygoui.NewSignal(""),
+		sttKeyDraft:         mygoui.NewSignal(""),
+		llmKeyDraft:         mygoui.NewSignal(""),
 		lastLibRev:          initial.LibraryRevision,
 		hasLibRev:           true,
 	}
@@ -289,6 +301,12 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 
 func (s *appState) mount() {
 	applyWindowTheme(s.uiCtx, s.snap.Peek().Settings.Theme)
+	watchChange(func() bool { return s.page.Get() == PageSettings }, func(inSettings bool) {
+		if !inSettings {
+			s.clearSecretDrafts()
+		}
+	})
+	watchChange(s.settingsTab.Get, func(int) { s.clearSecretDrafts() })
 
 	mygoui.Watch(s.theme.Get, func(th, prev domain.Theme) {
 		applyWindowTheme(s.uiCtx, th)
@@ -372,6 +390,28 @@ func (s *appState) applySnapshot(snap domain.AppSnapshot) {
 	if snap.Settings.Theme == "" {
 		snap.Settings.Theme = domain.ThemeSystem
 	}
+	previous := s.snap.Peek().Settings
+	if !snap.Sync.Enabled || snap.Sync.CredentialState == domain.CredentialSyncUnlocked {
+		s.syncPassphrase.Set("")
+	}
+	if !reflect.DeepEqual(previous, snap.Settings) {
+		draft := s.settingsDraft.Peek()
+		merged := snap.Settings
+		if s.settingsDirty.Peek() {
+			merged = mergeSettingsDraft(previous, draft, merged)
+		}
+		if s.sttKeyDraft.Peek() != "" && !reflect.DeepEqual(merged.STT, draft.STT) {
+			merged.STT = draft.STT
+			s.settingsDirty.Set(true)
+		}
+		if s.llmKeyDraft.Peek() != "" && merged.LLM != draft.LLM {
+			merged.LLM = draft.LLM
+			s.settingsDirty.Set(true)
+		}
+		if !reflect.DeepEqual(merged, draft) {
+			s.replaceSettingsDraft(merged)
+		}
+	}
 	s.snap.Set(snap)
 	if snap.Capsule.Phase == domain.CapsuleListening && s.micTesting.Peek() {
 		s.stopMicTest()
@@ -379,14 +419,32 @@ func (s *appState) applySnapshot(snap domain.AppSnapshot) {
 	if snap.Permissions != (domain.PermissionStatus{}) {
 		s.permStatus.Set(snap.Permissions)
 	}
-	if !s.settingsDirty.Peek() {
-		s.settingsDraft.Set(snap.Settings)
-	}
 	if !s.hasLibRev || snap.LibraryRevision != s.lastLibRev {
 		s.lastLibRev = snap.LibraryRevision
 		s.hasLibRev = true
 		s.refreshLibrary()
 	}
+}
+
+func mergeSettingsDraft(previous, draft, incoming domain.Settings) domain.Settings {
+	base, local, merged := reflect.ValueOf(previous), reflect.ValueOf(draft), reflect.ValueOf(&incoming).Elem()
+	for index := range local.NumField() {
+		if !reflect.DeepEqual(local.Field(index).Interface(), base.Field(index).Interface()) {
+			merged.Field(index).Set(local.Field(index))
+		}
+	}
+	return incoming
+}
+
+func (s *appState) clearSecretDrafts() {
+	s.sttKeyDraft.Set("")
+	s.llmKeyDraft.Set("")
+	s.syncPassphrase.Set("")
+}
+
+func (s *appState) replaceSettingsDraft(settings domain.Settings) {
+	s.settingsDraft.Set(settings)
+	s.settingsRevision.Set(s.settingsRevision.Peek() + 1)
 }
 
 func (s *appState) T(key string, args ...any) string {
@@ -464,6 +522,7 @@ func (s *appState) refreshLibrary() {
 		return
 	}
 	query := s.historyQuery.Peek()
+	revision := s.lastLibRev
 	s.runAsync(func() {
 		stats, statsErr := s.ctrl.HistoryStats(s.ctx, domain.HistoryQuery{})
 		recent, recentErr := s.ctrl.SearchHistory(s.ctx, domain.HistoryQuery{Limit: 5})
@@ -472,13 +531,16 @@ func (s *appState) refreshLibrary() {
 		styles, stylesErr := s.ctrl.ListAppStyleRules(s.ctx)
 
 		s.post(func() {
+			if revision != s.lastLibRev {
+				return
+			}
 			if statsErr == nil {
 				s.stats.Set(stats)
 			}
 			if recentErr == nil {
 				s.recentHistory.Set(recent.Entries)
 			}
-			if histErr == nil {
+			if histErr == nil && s.historyQuery.Peek() == query {
 				s.historyList.Set(hist.Entries)
 				s.historyTotal.Set(hist.Total)
 			}
@@ -496,13 +558,14 @@ func (s *appState) refreshHistorySearch(query string) {
 	if s.ctrl == nil {
 		return
 	}
+	revision := s.lastLibRev
 	s.runAsync(func() {
 		page, err := s.ctrl.SearchHistory(s.ctx, domain.HistoryQuery{Search: query, Limit: 200})
 		if err != nil {
 			return
 		}
 		s.post(func() {
-			if s.historyQuery.Peek() == query {
+			if revision == s.lastLibRev && s.historyQuery.Peek() == query {
 				s.historyList.Set(page.Entries)
 				s.historyTotal.Set(page.Total)
 			}
@@ -851,15 +914,9 @@ func (s *appState) updateSettings(next domain.Settings, onSuccess func()) {
 }
 
 func (s *appState) updateSettingsWithError(next domain.Settings, onSuccess, onError func()) {
-	if next.STT.Provider == "" || next.STT.Provider == domain.STTAppleSpeech {
-		if strings.TrimSpace(next.STT.Language) == "" {
-			lang := next.Language
-			if lang == "" {
-				lang = s.lang.Peek()
-			}
-			next.STT.Language = defaultAppleSpeechLanguage(lang)
-		}
-	}
+	s.saveRevision++
+	revision, draft := s.saveRevision, s.settingsDraft.Peek()
+	base := s.snap.Peek().Settings
 	if s.ctrl == nil {
 		s.snap.Update(func(sn domain.AppSnapshot) domain.AppSnapshot {
 			sn.Settings = next
@@ -873,7 +930,14 @@ func (s *appState) updateSettingsWithError(next domain.Settings, onSuccess, onEr
 		return
 	}
 	s.runAsync(func() {
-		err := s.ctrl.UpdateSettings(s.ctx, next)
+		var err error
+		if controller, ok := s.ctrl.(interface {
+			UpdateSettingsDraft(context.Context, domain.Settings, domain.Settings) error
+		}); ok {
+			err = controller.UpdateSettingsDraft(s.ctx, base, next)
+		} else {
+			err = s.ctrl.UpdateSettings(s.ctx, next)
+		}
 		if err != nil {
 			log.Printf("update settings: %v", err)
 		}
@@ -885,8 +949,10 @@ func (s *appState) updateSettingsWithError(next domain.Settings, onSuccess, onEr
 				}
 				return
 			}
-			s.settingsDraft.Set(next)
-			s.settingsDirty.Set(false)
+			if revision == s.saveRevision && reflect.DeepEqual(draft, s.settingsDraft.Peek()) {
+				s.settingsDraft.Set(s.ctrl.Snapshot().Settings)
+				s.settingsDirty.Set(false)
+			}
 			if onSuccess != nil {
 				onSuccess()
 			}
