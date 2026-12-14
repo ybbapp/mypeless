@@ -828,5 +828,9 @@
   "cluster.offset": "Offset %[1]v px",
   "cluster.angle": "Azimuth %[1]v°",
   "cluster.sync": "Sync clipboard text on switch",
-  "cluster.apply": "Apply cluster settings"
+  "cluster.apply": "Apply cluster settings",
+  "about.title": "About & Updates",
+  "about.currentVersion": "Version v%[1]v",
+  "about.checkUpdate": "Check for Updates",
+  "about.restartUpdate": "Restart to Update"
 }

@@ -124,6 +124,7 @@ func (remote *app) pairingPage() {
 				}
 				row(func() { button(room.origin+" · "+room.code[26:], func() { remote.link.Set(link); remote.pair() }) })
 			}
+			ui.Text("Mypeless Mobile v" + mobileVersion).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
 		})
 	})
 }

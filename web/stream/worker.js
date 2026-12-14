@@ -12,7 +12,7 @@ import {
 const roles = ['receiver', 'sender'];
 const other = role => role === 'receiver' ? 'sender' : 'receiver';
 const DOWNLOAD_PATHS = new Set(['/download', '/download/', '/download/macos', '/download/latest']);
-export const WEB_APP_VERSION = '20261214.6';
+export const WEB_APP_VERSION = '20261214.7';
 export const MIN_APP_VERSION = '0.1.9';
 export const LATEST_APP_VERSION = '0.2.0';
 export const MIN_HOST_PROTOCOL = 1;

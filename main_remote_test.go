@@ -55,3 +55,16 @@ func TestPhoneRemoteSettings(t *testing.T) {
 		}
 	}
 }
+
+func TestIsVersionFlag(t *testing.T) {
+	for _, args := range [][]string{{"-v"}, {"--version"}, {"version"}, {"--foo", "--version"}} {
+		if !isVersionFlag(args) {
+			t.Fatalf("expected isVersionFlag(%v) == true", args)
+		}
+	}
+	for _, args := range [][]string{nil, {}, {"--help"}, {"run"}} {
+		if isVersionFlag(args) {
+			t.Fatalf("expected isVersionFlag(%v) == false", args)
+		}
+	}
+}

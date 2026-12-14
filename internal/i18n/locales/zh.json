@@ -828,5 +828,9 @@
   "cluster.offset": "偏移 %[1]v 像素",
   "cluster.angle": "方位角 %[1]v°",
   "cluster.sync": "切换时同步剪贴板文本",
-  "cluster.apply": "应用集群设置"
+  "cluster.apply": "应用集群设置",
+  "about.title": "关于与版本更新",
+  "about.currentVersion": "当前版本 v%[1]v",
+  "about.checkUpdate": "检查更新",
+  "about.restartUpdate": "重启更新"
 }

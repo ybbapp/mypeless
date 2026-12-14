@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	mygoui "github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/i18n"
 	"github.com/ybbapp/mypeless/internal/updater"
 )
 
@@ -51,5 +52,19 @@ func TestTrayUpdateLabel(t *testing.T) {
 	snap := updater.UpdateSnapshot{Phase: updater.PhaseReadyToRestart, TargetVersion: "1.2.3"}
 	if !strings.Contains(TrayUpdateLabel(snap, "en"), "Restart") || TrayUpdateLabel(snap, "zh") != "新版本 v1.2.3 已下载就绪，重启即可生效" {
 		t.Fatal("missing restart prompt")
+	}
+}
+
+func TestVersionDisplayInMainSidebarAndSettings(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.mu.Lock()
+	ctrl.snap.Settings.Language = "zh-CN"
+	ctrl.mu.Unlock()
+	tr := &i18n.Translator{}
+	tester := mygoui.NewTester(NewMainView(ctrl, tr, MainViewOptions{
+		AppVersion: "0.2.0",
+	}), 1024, 720)
+	if !tester.HasText("v0.2.0") {
+		t.Fatalf("expected sidebar to show v0.2.0, got texts: %v", tester.Texts())
 	}
 }

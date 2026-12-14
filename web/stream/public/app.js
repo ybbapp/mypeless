@@ -216,6 +216,9 @@ const hostCompatText = el('host-compat-text');
 const hostCompatDismissBtn = el('host-compat-dismiss');
 const clusterBarEl = el('cluster-bar');
 const clusterHostsListEl = el('cluster-hosts-list');
+const headerVersionEl = el('header-version');
+const remoteVersionFooterEl = el('remote-version-footer');
+const drawerVersionEl = el('drawer-version');
 const loadedWebVersion = document.querySelector('meta[name="mypeless-web-version"]')?.getAttribute('content')?.trim() ?? '';
 const WEB_UPDATE_POLL_MS = 5 * 60 * 1000;
 let lastUpdateCheckAt = 0;
@@ -237,7 +240,26 @@ function renderWebUpdateBanner() {
   }
 }
 
+function renderVersionBadges() {
+  const webLabel = loadedWebVersion ? `v${loadedWebVersion.replace(/^v/i, '')}` : '';
+  if (headerVersionEl && webLabel) {
+    headerVersionEl.textContent = webLabel;
+  }
+  const hostAppVer = phase === 'connected' ? String(session?.peer?.hostInfo?.appVersion ?? '').trim() : '';
+  const parts = [];
+  if (webLabel) parts.push(`Web ${webLabel}`);
+  if (hostAppVer) parts.push(`App v${hostAppVer.replace(/^v/i, '')}`);
+  const summary = parts.join(' · ');
+  if (remoteVersionFooterEl && summary) {
+    remoteVersionFooterEl.textContent = summary;
+  }
+  if (drawerVersionEl && summary) {
+    drawerVersionEl.textContent = summary;
+  }
+}
+
 function renderHostCompatBanner() {
+  renderVersionBadges();
   if (!hostCompatBanner || !hostCompatText) return;
   const notice = deriveHostCompatNotice({
     connected: phase === 'connected',

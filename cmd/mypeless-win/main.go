@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -23,9 +24,18 @@ import (
 	"github.com/ybbapp/mypeless/internal/phonemic"
 )
 
-const title = "Mypeless · Windows"
+const (
+	appVersion = "0.2.0"
+	title      = "Mypeless · Windows v" + appVersion
+)
 
 func main() {
+	for _, arg := range os.Args[1:] {
+		if arg == "-v" || arg == "--version" || arg == "version" {
+			fmt.Printf("Mypeless Windows v%s\n", appVersion)
+			return
+		}
+	}
 	app := mygo.App
 	if !app.RequestSingleInstanceLock() {
 		return

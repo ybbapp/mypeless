@@ -196,6 +196,7 @@ type MainViewOptions struct {
 	OpenSoundSettings     func() error
 	OpenBluetoothSettings func() error
 	ClipboardWriter       func(string)
+	AppVersion            string
 	Updater               *updater.Manager
 	UpdateFeed            *UpdateFeed
 	Now                   func() time.Time
@@ -378,6 +379,16 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 	})
 
 	return s
+}
+
+func (s *appState) appVersion() string {
+	if v := strings.TrimSpace(s.opts.AppVersion); v != "" {
+		return strings.TrimLeft(v, "vV")
+	}
+	if v := strings.TrimSpace(s.updateSnap.Peek().CurrentVersion); v != "" {
+		return strings.TrimLeft(v, "vV")
+	}
+	return ""
 }
 
 func (s *appState) mount() {

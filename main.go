@@ -33,11 +33,25 @@ const (
 )
 
 func main() {
+	if isVersionFlag(os.Args[1:]) {
+		fmt.Printf("Mypeless v%s\n", appVersion)
+		return
+	}
 	closeLog := setupLogging()
 	defer closeLog()
 	if err := run(mygo.App); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func isVersionFlag(args []string) bool {
+	for _, arg := range args {
+		switch arg {
+		case "-v", "--version", "version":
+			return true
+		}
+	}
+	return false
 }
 
 func run(app *mygo.Application) error {
@@ -185,6 +199,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		ScanContinuityDevices: scanContinuityForUI,
 		OpenSoundSettings:     native.OpenSoundSettings,
 		OpenBluetoothSettings: native.OpenBluetoothSettings,
+		AppVersion:            appVersion,
 		Updater:               updateMgr,
 		UpdateFeed:            updateFeed,
 	})
