@@ -1590,6 +1590,41 @@ html.remote-active .page-header {
   flex: 1;
 }
 
+.control-count {
+  flex: none;
+  white-space: nowrap;
+  color: var(--live);
+  font-size: var(--text-xs);
+}
+
+.control-banner {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background: var(--accent-soft);
+  color: var(--text);
+  font-size: 0.85rem;
+}
+
+.control-banner > span {
+  flex: 1 1 10rem;
+  overflow-wrap: anywhere;
+  max-height: 4.5em;
+  overflow: auto;
+}
+
+.control-banner .btn {
+  flex: 1 0 auto;
+  min-height: 2.75rem;
+  padding: 0.5rem 0.75rem;
+  font-size: 0.9rem;
+}
+
 .topbar-dot {
   width: 0.5rem;
   height: 0.5rem;
@@ -1690,6 +1725,12 @@ html.remote-active .page-header {
 }
 
 @media (max-width: 430px) {
+  .multi-device .topbar-screen span,
+  .multi-device #topbar-mute-label,
+  .multi-device .mini-meter {
+    display: none;
+  }
+
   .topbar-oled,
   .topbar-theme {
     padding-inline: 0.5rem;

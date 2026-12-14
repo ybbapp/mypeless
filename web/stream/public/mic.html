@@ -249,6 +249,7 @@
           <div class="topbar-identity">
             <span class="topbar-dot" id="topbar-dot" aria-hidden="true"></span>
             <span class="topbar-host" id="topbar-host">已连接 Mac</span>
+            <span class="control-count" id="control-count" hidden></span>
             <span id="topbar-meter" class="mini-meter" aria-hidden="true">
               <span class="mini-bar"></span>
               <span class="mini-bar"></span>
@@ -313,6 +314,11 @@
             </button>
           </div>
         </header>
+
+        <div id="control-banner" class="control-banner" hidden>
+          <span id="control-status" role="status"></span>
+          <button id="control-action" type="button" class="btn btn-primary" aria-describedby="control-status">请求控制</button>
+        </div>
 
         <div id="cluster-bar" class="cluster-bar" role="region" aria-label="多机集群主机切换" data-visible="false" hidden>
           <div id="cluster-hosts-list" class="cluster-hosts-list" role="tablist" aria-label="可用主机"></div>

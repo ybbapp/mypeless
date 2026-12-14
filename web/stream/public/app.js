@@ -32,12 +32,14 @@ import {
   OLED_SHIFT_COLS,
   OLED_SHIFT_INTERVAL_MS,
   OLED_SHIFT_ROWS,
+  CONTROL_NOTICE,
   activeBarCount,
   buildSwitchHostMessage,
   computePixelShift,
   createBlackoutFullscreenController,
   createWakeLockController,
   deriveBlackoutState,
+  deriveControlBanner,
   deriveHostCompatNotice,
   deriveThemeToggleMeta,
   deriveViewModel,
@@ -51,7 +53,9 @@ import {
   frameLevel,
   fullscreenTipText,
   getActiveClusterHost,
+  handleControlMessage,
   hasWebUpdate,
+  initialControlState,
   isNonAutoReconnectPhase,
   isStandaloneDisplayMode,
   parseClusterStateMessage,
@@ -147,6 +151,10 @@ const savedHostsListEl = el('saved-hosts-list');
 const remoteWorkspaceEl = el('remote-workspace');
 const remoteTopbarEl = el('remote-topbar');
 const topbarHostEl = el('topbar-host');
+const controlCount = el('control-count');
+const controlBanner = el('control-banner');
+const controlStatus = el('control-status');
+const controlAction = el('control-action');
 const topbarScreenBtn = el('topbar-screen');
 const topbarMuteBtn = el('topbar-mute');
 const topbarMuteLabel = el('topbar-mute-label');
@@ -340,6 +348,8 @@ let suppressClicksUntil = 0;
 let prefersReducedMotion = Boolean(reducedMotionQuery?.matches);
 let remoteState = { enabled: true, accessibility: true };
 let remoteErrorCode = null;
+let controlState = initialControlState();
+let controlTimer = null;
 let remoteApps = [];
 let clusterState = { enabled: false, activeHostId: '', hosts: [] };
 let trackpadHudTimer = null;
@@ -442,8 +452,59 @@ function sendControlRaw(message) {
   return true;
 }
 
+function renderControlState() {
+  clearTimeout(controlTimer);
+  controlCount.hidden = controlState.connectedCount <= 1;
+  remoteTopbarEl.classList.toggle('multi-device', !controlCount.hidden);
+  controlCount.textContent = `${controlState.connectedCount} 台在线`;
+  const banner = deriveControlBanner(controlState, performance.now());
+  controlBanner.hidden = !banner;
+  if (!banner) return;
+  controlStatus.textContent = banner.text;
+  controlAction.textContent = banner.label;
+  if (banner.nextTick) controlTimer = setTimeout(renderControlState, Math.ceil(banner.nextTick));
+}
+
+function requireControl() {
+  if (controlState.isController) return true;
+  showDropToast(CONTROL_NOTICE, 'info', 1800);
+  return false;
+}
+
+function applyControlState(current, { state, notice }) {
+  const changed = state.isController !== controlState.isController;
+  controlState = state;
+  renderControlState();
+  if (changed) {
+    syncMicrophone(current);
+    if (!state.isController) {
+      dropQueue = [];
+      inputCoalescer.clear();
+      trackpad.forceReleaseDrag();
+      setKeyboardOpen(false);
+      resetCaptionState();
+      haptics.tapLight();
+    } else {
+      haptics.hostSwitch();
+    }
+  }
+  if (notice) showDropToast(notice, state.isController ? 'success' : 'info', 1800);
+}
+
+controlAction.addEventListener('click', () => {
+  const banner = deriveControlBanner(controlState, performance.now());
+  if (!banner) return;
+  noteRemoteActivity();
+  if (banner.command.type === 'yield-control') {
+    trackpad.forceReleaseDrag();
+    if (lastCaptionVm?.phase === 'listening') sendControl(buildDictationMessage('cancel'));
+  }
+  if (sendControlRaw(banner.command)) haptics.impactMedium();
+});
+
 function sendControl(message) {
   if (!message) return false;
+  if (message.type !== 'screen' && !requireControl()) return false;
   noteRemoteActivity();
   return sendControlRaw(message);
 }
@@ -599,7 +660,7 @@ function renderAppSwitchOverlay() {
 }
 
 const inputCoalescer = createInputFrameCoalescer({
-  getChannel: () => session?.peer?.input ?? null,
+  getChannel: () => controlState.isController ? session?.peer?.input ?? null : null,
 });
 
 const trackpad = createTrackpadController({
@@ -668,7 +729,7 @@ const trackpad = createTrackpadController({
     }
   },
   onMouseUp: button => {
-    if (sendControl(buildMouseButtonMessage('mouse-up', button))) {
+    if (controlState.isController && sendControl(buildMouseButtonMessage('mouse-up', button))) {
       haptics.tapLight();
     }
   },
@@ -705,6 +766,7 @@ function renderModifiers() {
 }
 
 function setKeyboardOpen(open) {
+  if (open && !requireControl()) return;
   const next = Boolean(open) && phase === 'connected';
   kbdDock.hidden = !next;
   kbdToggleBtn.setAttribute('aria-expanded', String(next));
@@ -904,6 +966,8 @@ function syncDictationAndCaptionSkip(vm = lastCaptionVm) {
 }
 
 function resetRemoteUiState() {
+  controlState = initialControlState();
+  renderControlState();
   inputCoalescer.clear();
   trackpad.forceReleaseDrag();
   trackpad.setHostScreen(DEFAULT_HOST_SCREEN);
@@ -1618,6 +1682,7 @@ function render() {
 
 function setStatus(nextPhase, detail) {
   phase = nextPhase;
+  if (phase === 'room-busy') detail = '连接数已达上限，或 Mac 版本仅支持一台设备。请稍后重试';
   if (detail !== undefined) statusDetail = detail;
   render();
 }
@@ -1723,11 +1788,18 @@ function liveDetailFor(current) {
 }
 
 function setMuted(current, muted) {
+  if (!controlState.isController) return;
+  current.preferredMuted = muted;
+  syncMicrophone(current);
+}
+
+function syncMicrophone(current) {
+  const muted = !controlState.isController || current.preferredMuted;
   current.muted = muted;
   for (const track of current.stream?.getAudioTracks() ?? []) track.enabled = !muted;
   current.encoder?.port.postMessage({ enabled: !muted });
   if (muted) resetMeter();
-  if (current.peer?.control.readyState === 'open') {
+  if (controlState.isController && current.peer?.control.readyState === 'open') {
     current.peer.control.send(JSON.stringify({ type: 'mute-state', muted }));
   }
   if (phase === 'connected' || phase === 'waiting') {
@@ -1979,14 +2051,24 @@ async function startPeer(current, { includeVideo = true } = {}) {
   };
   control.onopen = () => {
     if (current.peer !== peer) return;
-    setMuted(current, current.muted);
+    syncMicrophone(current);
     screenController.setConnected(Boolean(id && phase === 'connected'));
     void probeSelectedRemoteIP(current, peer);
   };
-  control.onmessage = ({ data }) => {
+  control.onclose = () => {
     if (current.peer !== peer) return;
+    peer.inputBroken = true;
+    retryPeer(current, peer, 1000);
+  };
+  control.onmessage = ({ data }) => {
+    if (current.peer !== peer || pcm.readyState === 'closed' || pcm.readyState === 'closing') return;
     try {
       const message = JSON.parse(data);
+      const update = handleControlMessage(controlState, message, performance.now());
+      if (update) {
+        applyControlState(current, update);
+        return;
+      }
       if (message.type === 'mute' && typeof message.muted === 'boolean') setMuted(current, message.muted);
       if (message.type === 'host-info' && (pcm.readyState === 'connecting' || pcm.readyState === 'open')) {
         peer.hostInfo = message;
@@ -2020,7 +2102,7 @@ async function startPeer(current, { includeVideo = true } = {}) {
         showTrackpadHud(`${arrow}已切至 ${targetHost?.name || clusterSwitch.toHostId}`);
         renderHostInfo();
       }
-      if (message.type === 'caption' && (pcm.readyState === 'connecting' || pcm.readyState === 'open')) {
+      if (controlState.isController && message.type === 'caption' && (pcm.readyState === 'connecting' || pcm.readyState === 'open')) {
         handleCaptionMessage(message);
       }
       if (pcm.readyState === 'connecting' || pcm.readyState === 'open') {
@@ -2280,6 +2362,7 @@ async function start({ auto = false } = {}) {
     id,
     micVersion: 0,
     muted: false,
+    preferredMuted: false,
     retry: 1000,
     needsAudioGesture: false,
     needsWakeGesture: false,
@@ -2323,7 +2406,7 @@ async function start({ auto = false } = {}) {
       current.encoder.port.onmessage = ({ data }) => {
         if (session !== current) return;
         const pcm = current.peer?.pcm;
-        if (!current.muted && pcm?.readyState === 'open' && pcm.bufferedAmount < FRAME_BYTES * 8) {
+        if (controlState.isController && !current.muted && pcm?.readyState === 'open' && pcm.bufferedAmount < FRAME_BYTES * 8) {
           pcm.send(data);
         }
         updateMeterFromFrame(current, data);
@@ -2498,7 +2581,7 @@ el('mute').addEventListener('click', () => {
   if (session) setMuted(session, !session.muted);
 });
 topbarMuteBtn.addEventListener('click', () => {
-  if (session) setMuted(session, !session.muted);
+  if (session && requireControl()) setMuted(session, !session.muted);
 });
 
 topbarScreenBtn.addEventListener('click', () => {
@@ -2623,6 +2706,7 @@ if (clusterHostsListEl) {
 }
 
 trackpadEl.addEventListener('pointerdown', event => {
+  if (!requireControl()) return;
   if (event.button !== undefined && event.button !== 0 && event.pointerType === 'mouse') return;
   if (microStripEl.dataset.expanded !== 'none') {
     setMicroPanel('none');
@@ -2728,6 +2812,7 @@ remoteWorkspaceEl.addEventListener('click', event => {
 });
 
 dictationBtn.addEventListener('click', () => {
+  if (!requireControl()) return;
   const action = dictationBtn.dataset.action ?? '';
   const decision = evaluateDictationClick({
     action,
@@ -3052,10 +3137,15 @@ function showDropToast(text, tone = 'info', autoHideMs = 0) {
   }
 }
 
+function fileDropNotice(error) {
+  return error === 'not_controller' ? CONTROL_NOTICE : formatFileDropError(error);
+}
+
 function getFileDropReadiness() {
   if (!session || phase !== 'connected') {
     return { ready: false, error: 'disconnected' };
   }
+  if (!controlState.isController) return { ready: false, error: 'not_controller' };
   if (!remoteState.enabled) {
     return { ready: false, error: 'remote_disabled' };
   }
@@ -3082,8 +3172,8 @@ function setDropOverlayVisible(active) {
       dropTitle.textContent = '松手发送到 Mac 输入框';
       dropSubtitle.textContent = '支持 iOS 截图悬浮窗、相册图片与文件（局域网直传，单文件最大 25 MB）';
     } else {
-      dropTitle.textContent = formatFileDropError(state.error);
-      dropSubtitle.textContent = '请先连接 Mac 并开启遥控权限';
+      dropTitle.textContent = fileDropNotice(state.error);
+      dropSubtitle.textContent = state.error === 'not_controller' ? '' : '请先连接 Mac 并开启遥控权限';
     }
   }
   dropOverlay.dataset.active = 'true';
@@ -3098,7 +3188,7 @@ async function flushFileDropQueue() {
       const entry = dropQueue.shift();
       const readiness = getFileDropReadiness();
       if (!readiness.ready) {
-        showDropToast(formatFileDropError(readiness.error), 'error', 3600);
+        showDropToast(fileDropNotice(readiness.error), 'error', 3600);
         dropQueue = [];
         break;
       }
@@ -3113,7 +3203,7 @@ async function flushFileDropQueue() {
       if (res.ok) {
         showDropToast(`已发送到 Mac 输入框：${res.name || entry.name}`, 'success', 2800);
       } else {
-        showDropToast(formatFileDropError(res.error), 'error', 3800);
+        showDropToast(fileDropNotice(res.error), 'error', 3800);
       }
     }
   } finally {
@@ -3181,7 +3271,7 @@ if (kbdAttachBtn && filePickerInput) {
   kbdAttachBtn.addEventListener('click', () => {
     const readiness = getFileDropReadiness();
     if (!readiness.ready) {
-      showDropToast(formatFileDropError(readiness.error), 'error', 3200);
+      showDropToast(fileDropNotice(readiness.error), 'error', 3200);
       return;
     }
     filePickerInput.value = '';
