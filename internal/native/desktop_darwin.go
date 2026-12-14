@@ -420,6 +420,7 @@ func (d *macDesktop) postKey(pid int, key uint16, flags uint64, units []uint16) 
 	if len(units) != 0 {
 		a.setUnicode(down, uintptr(len(units)), &units[0])
 		a.setUnicode(up, uintptr(len(units)), &units[0])
+		runtime.KeepAlive(units)
 	}
 	if pid > 0 {
 		a.postToPID(int32(pid), down)

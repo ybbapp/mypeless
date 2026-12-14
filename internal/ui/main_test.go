@@ -2281,3 +2281,140 @@ func TestSettingsCachedModelPlaceholder(t *testing.T) {
 	assertNoReactiveBugs(t, tt)
 	assertNoReactiveBugs(t, ttEmpty)
 }
+
+type fakeHistoryAudioPlayer struct {
+	mu      sync.Mutex
+	played  []string
+	stops   int
+	onEnded func()
+	playErr error
+}
+
+func (f *fakeHistoryAudioPlayer) Play(path string, onEnded func()) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.playErr != nil {
+		return f.playErr
+	}
+	f.played = append(f.played, path)
+	f.onEnded = onEnded
+	return nil
+}
+
+func (f *fakeHistoryAudioPlayer) Stop() {
+	f.mu.Lock()
+	f.stops++
+	f.onEnded = nil
+	f.mu.Unlock()
+}
+
+func (f *fakeHistoryAudioPlayer) finish() {
+	f.mu.Lock()
+	cb := f.onEnded
+	f.onEnded = nil
+	f.mu.Unlock()
+	if cb != nil {
+		cb()
+	}
+}
+
+func TestHistoryAudioPlaybackControls(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.history = []domain.HistoryEntry{
+		{
+			ID:            101,
+			CreatedAt:     time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC),
+			RawText:       "entry with audio",
+			ProcessedText: "Entry with audio.",
+			Duration:      3 * time.Second,
+			AudioPath:     "/tmp/audio/101.m4a",
+			OutputStatus:  domain.OutputInserted,
+		},
+		{
+			ID:            102,
+			CreatedAt:     time.Date(2026, 12, 14, 11, 0, 0, 0, time.UTC),
+			RawText:       "entry without audio",
+			ProcessedText: "Entry without audio.",
+			Duration:      2 * time.Second,
+			OutputStatus:  domain.OutputInserted,
+		},
+	}
+
+	player := &fakeHistoryAudioPlayer{}
+	opts := newTestOptions(ctrl, PageHistory, nil)
+	opts.HistoryAudioPlayer = player
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 760)
+
+	waitFor(t, tt, "history audio play button visible", func() bool {
+		return tt.HasText("Entry with audio.") && tt.HasText("Play")
+	})
+
+	// Entry without audio should not render a play button.
+	if err := tt.Click("Play 102"); err == nil {
+		t.Fatal("expected no Play button for entry without audio")
+	}
+
+	// Clicking Play starts playback and flips button text to Stop.
+	if err := tt.Click("Play 101"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "playing state toggles button to Stop", func() bool {
+		return tt.HasText("Stop")
+	})
+	player.mu.Lock()
+	if len(player.played) != 1 || player.played[0] != "/tmp/audio/101.m4a" {
+		t.Fatalf("played = %v, want [/tmp/audio/101.m4a]", player.played)
+	}
+	player.mu.Unlock()
+
+	// Natural playback end resets button back to Play.
+	player.finish()
+	waitFor(t, tt, "finished playback restores Play button", func() bool {
+		return tt.HasText("Play") && !tt.HasText("Stop")
+	})
+
+	// Clicking Play then clicking again stops playback.
+	if err := tt.Click("Play 101"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "second play active", func() bool { return tt.HasText("Stop") })
+	if err := tt.Click("Play 101"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "manual stop restores Play", func() bool { return tt.HasText("Play") && !tt.HasText("Stop") })
+	player.mu.Lock()
+	if player.stops == 0 {
+		t.Fatal("expected player.Stop() to be called")
+	}
+	player.mu.Unlock()
+
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestSettingsSaveHistoryAudioToggle(t *testing.T) {
+	ctrl := newFakeController(true)
+	tr := &i18n.Translator{}
+	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1100)
+
+	if err := tt.Click("Basics & Permissions"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "save history audio setting visible", func() bool {
+		return tt.HasText("Save history audio")
+	})
+	if !ctrl.Snapshot().Settings.History.SaveAudio() {
+		t.Fatal("expected history audio saving enabled by default")
+	}
+
+	if err := tt.Click("Save history audio"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("Save Settings"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "disable audio persisted", func() bool {
+		return ctrl.Snapshot().Settings.History.DisableAudio
+	})
+
+	assertNoReactiveBugs(t, tt)
+}

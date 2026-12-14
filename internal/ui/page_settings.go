@@ -1202,6 +1202,12 @@ func renderSettingsAppearanceCard(s *appState, lang domain.Language) {
 		s.settingsDirty.Set(true)
 	})
 
+	saveHistoryAudio := mygoui.NewSignal(draft.History.SaveAudio())
+	watchChange(saveHistoryAudio.Get, func(v bool) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.History.DisableAudio = !v; return c })
+		s.settingsDirty.Set(true)
+	})
+
 	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
 		mygoui.Text(t(s.tr, lang, "settings.appearanceAndStartup")).Style(sectionTitleStyle)
 
@@ -1236,6 +1242,14 @@ func renderSettingsAppearanceCard(s *appState, lang domain.Language) {
 			t(s.tr, lang, "settings.showTrayIcon"),
 			t(s.tr, lang, "settings.showTrayIconDesc"),
 			showTrayIcon,
+		)
+
+		mygoui.Divider()
+
+		settingSwitchRow(
+			t(s.tr, lang, "settings.saveHistoryAudio"),
+			t(s.tr, lang, "settings.saveHistoryAudioDesc"),
+			saveHistoryAudio,
 		)
 	})
 }

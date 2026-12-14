@@ -135,13 +135,14 @@ func (f *fakeHotkeys) Events() <-chan domain.HotkeyEvent {
 }
 
 type fakeNative struct {
-	mu         sync.Mutex
-	activeApp  domain.ActiveAppContext
-	selected   string
-	injections []domain.InjectionRequest
-	injectErr  error
-	clipboard  string
-	perms      domain.PermissionStatus
+	mu           sync.Mutex
+	activeApp    domain.ActiveAppContext
+	selected     string
+	injections   []domain.InjectionRequest
+	injectErr    error
+	clipboard    string
+	clipboardErr error
+	perms        domain.PermissionStatus
 }
 
 func (f *fakeNative) ActiveApp(_ context.Context) (domain.ActiveAppContext, error) {
@@ -195,6 +196,9 @@ func (f *fakeNative) ClipboardRead(_ context.Context) (string, error) {
 func (f *fakeNative) ClipboardWrite(_ context.Context, text string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.clipboardErr != nil {
+		return f.clipboardErr
+	}
 	f.clipboard = text
 	return nil
 }

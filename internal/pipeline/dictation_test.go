@@ -137,6 +137,68 @@ func assertDictationHistory(t *testing.T, ctrl *Controller, raw, output, provide
 	}
 }
 
+func TestFailedDictationAutoCopiesToClipboard(t *testing.T) {
+	const rawText, polishedText = "嗯，保留这段话", "保留这段话。"
+	for _, tc := range []struct {
+		name       string
+		outputErr  error
+		autoPolish bool
+		raw        string
+		wantText   string
+	}{
+		{name: "target changed", outputErr: domain.ErrTargetChanged, autoPolish: true, raw: rawText, wantText: polishedText},
+		{name: "accessibility required", outputErr: domain.ErrPermissionRequired, autoPolish: true, raw: rawText, wantText: polishedText},
+		{name: "output error with fast path", outputErr: errors.New("keyboard unavailable"), autoPolish: true, raw: "今天天气不错。", wantText: "今天天气不错。"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			native := &fakeNative{
+				activeApp: domain.ActiveAppContext{BundleID: "test.editor", TargetToken: "original window"},
+				injectErr: tc.outputErr,
+			}
+			engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+				return domain.Transcription{Text: tc.raw}, nil
+			}}
+			client := &fakePolishClient{polish: func(context.Context, domain.PolishRequest) (string, error) {
+				return polishedText, nil
+			}}
+			ctrl, sub := dictationFixture(t, Deps{
+				Audio: &fakeAudio{}, Native: native, LLM: client,
+				ErrorResetDelay: 30 * time.Millisecond, SuccessResetDelay: 30 * time.Millisecond,
+			}, engine, func(settings *domain.Settings) {
+				settings.AutoPolish = tc.autoPolish
+				settings.LLM = domain.LLMConfig{Provider: "test", BaseURL: "http://localhost/v1", Model: "test-model"}
+			})
+			before := ctrl.Snapshot().LibraryRevision
+			if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+				t.Fatal(err)
+			}
+			if err := ctrl.StopRecording(ctx); err != nil {
+				t.Fatal(err)
+			}
+			got := awaitPhase(t, sub, domain.CapsuleSuccess)
+			if got.Message.Key != "capsule.copied" || got.NeedsManualCopy || got.ResultText != "" {
+				t.Fatalf("capsule after clipboard fallback = %+v", got)
+			}
+			if clip, err := native.ClipboardRead(ctx); err != nil || clip != tc.wantText {
+				t.Fatalf("clipboard = %q, err = %v, want %q", clip, err, tc.wantText)
+			}
+			if ctrl.Snapshot().LibraryRevision != before+1 {
+				t.Fatalf("library revision = %d, want %d", ctrl.Snapshot().LibraryRevision, before+1)
+			}
+			page, err := ctrl.SearchHistory(ctx, domain.HistoryQuery{})
+			if err != nil || len(page.Entries) != 1 {
+				t.Fatalf("history = %+v, err = %v", page, err)
+			}
+			entry := page.Entries[0]
+			if entry.ProcessedText != tc.wantText || entry.OutputStatus != domain.OutputCopied || entry.OutputMessage.Key != "history.outputStatus.clipboardFallback" {
+				t.Fatalf("fallback history entry = %+v", entry)
+			}
+			awaitPhase(t, sub, domain.CapsuleIdle)
+		})
+	}
+}
+
 func TestRecoverFailedDictationOutput(t *testing.T) {
 	const rawText, polishedText = "嗯，保留这段话", "保留这段话。"
 	const resetDelay = 30 * time.Millisecond
@@ -148,8 +210,9 @@ func TestRecoverFailedDictationOutput(t *testing.T) {
 				outputErr, outputKey = errors.New("keyboard unavailable"), "capsule.errors.output_failed"
 			}
 			native := &fakeNative{
-				activeApp: domain.ActiveAppContext{BundleID: "test.editor", TargetToken: "original window"},
-				injectErr: outputErr,
+				activeApp:    domain.ActiveAppContext{BundleID: "test.editor", TargetToken: "original window"},
+				injectErr:    outputErr,
+				clipboardErr: errors.New("clipboard unavailable"),
 			}
 			engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
 				return domain.Transcription{Text: rawText}, nil
@@ -201,6 +264,9 @@ func TestRecoverFailedDictationOutput(t *testing.T) {
 			switch action {
 			case "copy":
 				wantKey = "capsule.copied"
+				native.mu.Lock()
+				native.clipboardErr = nil
+				native.mu.Unlock()
 				if err := ctrl.CopyCapsuleResult(ctx); err != nil {
 					t.Fatal(err)
 				}
@@ -278,6 +344,9 @@ func TestCancelDuringInjectionKeepsHistoryWithoutReopeningCapsule(t *testing.T) 
 	page, err := ctrl.SearchHistory(ctx, domain.HistoryQuery{})
 	if err != nil || len(page.Entries) != 1 || page.Entries[0].ProcessedText != "keep this text" || page.Entries[0].OutputStatus != domain.OutputFailed {
 		t.Fatalf("history after canceled injection = %+v, err = %v", page, err)
+	}
+	if clip, err := native.ClipboardRead(ctx); err != nil || clip != "" {
+		t.Fatalf("canceled injection touched clipboard: %q, err = %v", clip, err)
 	}
 }
 
@@ -363,6 +432,9 @@ func TestStreamingDictationPublishesPartialsAndUsesFinal(t *testing.T) {
 	close(native.release)
 	assertRoute(t, awaitPhase(t, sub, domain.CapsuleSuccess), "zh-CN", "lan", "cloud")
 	assertDictationHistory(t, ctrl, "你好，世界。", "你好，世界。", "")
+	if clip, err := native.ClipboardRead(ctx); err != nil || clip != "" {
+		t.Fatalf("successful injection touched clipboard: %q, err = %v", clip, err)
+	}
 }
 
 func TestStreamingDictationFallsBackToFullBuffer(t *testing.T) {
@@ -613,4 +685,122 @@ func TestPolishDisabledOrUnconfiguredInjectsRaw(t *testing.T) {
 			assertDictationHistory(t, ctrl, "raw text", "raw text", "")
 		})
 	}
+}
+
+func TestDictationHistoryAudioArchiving(t *testing.T) {
+	sampleBuf := domain.AudioBuffer{
+		Format:   domain.AudioFormat{SampleRate: 16000, Channels: 1},
+		Samples:  []float32{0.1, -0.1, 0.2, -0.2},
+		Duration: time.Second,
+	}
+
+	t.Run("enabled by default saves audio path", func(t *testing.T) {
+		ctx := context.Background()
+		called := 0
+		engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+			return domain.Transcription{Text: "hello archive"}, nil
+		}}
+		ctrl, sub := dictationFixture(t, Deps{
+			Audio:  &fakeAudio{stopBuf: sampleBuf},
+			Native: &fakeNative{},
+			SaveHistoryAudio: func(_ context.Context, buf domain.AudioBuffer) (string, error) {
+				called++
+				if len(buf.Samples) == 0 {
+					t.Error("expected audio samples")
+				}
+				return "/tmp/history/1.m4a", nil
+			},
+		}, engine, func(*domain.Settings) {})
+
+		if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+			t.Fatal(err)
+		}
+		if err := ctrl.StopRecording(ctx); err != nil {
+			t.Fatal(err)
+		}
+		awaitPhase(t, sub, domain.CapsuleSuccess)
+
+		if called != 1 {
+			t.Fatalf("SaveHistoryAudio called %d times, want 1", called)
+		}
+		page, err := ctrl.SearchHistory(ctx, domain.HistoryQuery{})
+		if err != nil || len(page.Entries) != 1 {
+			t.Fatalf("SearchHistory = %+v, err=%v", page, err)
+		}
+		if page.Entries[0].AudioPath != "/tmp/history/1.m4a" {
+			t.Fatalf("AudioPath = %q, want %q", page.Entries[0].AudioPath, "/tmp/history/1.m4a")
+		}
+	})
+
+	t.Run("disabled skips audio archiving", func(t *testing.T) {
+		ctx := context.Background()
+		called := 0
+		engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+			return domain.Transcription{Text: "no archive"}, nil
+		}}
+		ctrl, sub := dictationFixture(t, Deps{
+			Audio:  &fakeAudio{stopBuf: sampleBuf},
+			Native: &fakeNative{},
+			SaveHistoryAudio: func(context.Context, domain.AudioBuffer) (string, error) {
+				called++
+				return "/tmp/history/should-not-save.m4a", nil
+			},
+		}, engine, func(settings *domain.Settings) {
+			settings.History.DisableAudio = true
+		})
+
+		if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+			t.Fatal(err)
+		}
+		if err := ctrl.StopRecording(ctx); err != nil {
+			t.Fatal(err)
+		}
+		awaitPhase(t, sub, domain.CapsuleSuccess)
+
+		if called != 0 {
+			t.Fatalf("SaveHistoryAudio called %d times, want 0", called)
+		}
+		page, err := ctrl.SearchHistory(ctx, domain.HistoryQuery{})
+		if err != nil || len(page.Entries) != 1 {
+			t.Fatalf("SearchHistory = %+v, err=%v", page, err)
+		}
+		if page.Entries[0].AudioPath != "" {
+			t.Fatalf("AudioPath = %q, want empty", page.Entries[0].AudioPath)
+		}
+	})
+
+	t.Run("audio archive failure still saves text history", func(t *testing.T) {
+		ctx := context.Background()
+		called := 0
+		engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+			return domain.Transcription{Text: "still saved"}, nil
+		}}
+		ctrl, sub := dictationFixture(t, Deps{
+			Audio:  &fakeAudio{stopBuf: sampleBuf},
+			Native: &fakeNative{},
+			SaveHistoryAudio: func(context.Context, domain.AudioBuffer) (string, error) {
+				called++
+				return "", errors.New("disk full")
+			},
+		}, engine, func(*domain.Settings) {})
+
+		if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+			t.Fatal(err)
+		}
+		if err := ctrl.StopRecording(ctx); err != nil {
+			t.Fatal(err)
+		}
+		awaitPhase(t, sub, domain.CapsuleSuccess)
+
+		if called != 1 {
+			t.Fatalf("SaveHistoryAudio called %d times, want 1", called)
+		}
+		page, err := ctrl.SearchHistory(ctx, domain.HistoryQuery{})
+		if err != nil || len(page.Entries) != 1 {
+			t.Fatalf("SearchHistory = %+v, err=%v", page, err)
+		}
+		if page.Entries[0].RawText != "still saved" || page.Entries[0].AudioPath != "" {
+			t.Fatalf("unexpected entry = %+v", page.Entries[0])
+		}
+	})
 }

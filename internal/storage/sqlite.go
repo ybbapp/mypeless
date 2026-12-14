@@ -25,6 +25,7 @@ var _ domain.Store = (*SQLiteStore)(nil)
 type SQLiteStore struct {
 	db       *sql.DB
 	inMemory bool
+	audioDir string
 }
 
 // NewSQLiteStore opens or creates the SQLite database at dbPath and applies
@@ -35,6 +36,7 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 	}
 
 	inMemory := isInMemoryPath(dbPath)
+	audioDir := ""
 	if !inMemory {
 		dir := filepath.Dir(dbPath)
 		if dir != "" && dir != "." {
@@ -42,6 +44,7 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 				return nil, fmt.Errorf("create database directory: %w", err)
 			}
 		}
+		audioDir = filepath.Join(dir, "audio")
 	}
 
 	db, err := sql.Open("sqlite", dbPath)
@@ -54,12 +57,21 @@ func NewSQLiteStore(dbPath string) (*SQLiteStore, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	store := &SQLiteStore{db: db, inMemory: inMemory}
+	store := &SQLiteStore{db: db, inMemory: inMemory, audioDir: audioDir}
 	if err := store.configureAndMigrate(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return store, nil
+}
+
+// AudioDir returns the sibling directory managed for archived history audio,
+// or an empty string for an in-memory database.
+func (s *SQLiteStore) AudioDir() string {
+	if s == nil {
+		return ""
+	}
+	return s.audioDir
 }
 
 // Close closes the underlying SQLite database handle.
@@ -144,6 +156,12 @@ var migrations = []migration{
 				enabled INTEGER NOT NULL DEFAULT 1
 			);`,
 			`CREATE INDEX IF NOT EXISTS idx_app_style_rules_bundle ON app_style_rules(bundle_id);`,
+		},
+	},
+	{
+		version: 2,
+		stmts: []string{
+			`ALTER TABLE history ADD COLUMN audio_path TEXT NOT NULL DEFAULT '';`,
 		},
 	},
 }

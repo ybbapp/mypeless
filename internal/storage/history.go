@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
@@ -29,8 +31,8 @@ func (s *SQLiteStore) CreateHistory(ctx context.Context, entry domain.HistoryEnt
 		INSERT INTO history (
 			created_at, raw_text, processed_text, language, duration_ns,
 			mode, provider, llm_provider, bundle_id, app_name,
-			scene_id, scene_name, output_status, output_message
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			scene_id, scene_name, output_status, output_message, audio_path
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		entry.CreatedAt.UTC().UnixNano(),
 		entry.RawText,
@@ -46,6 +48,7 @@ func (s *SQLiteStore) CreateHistory(ctx context.Context, entry domain.HistoryEnt
 		entry.SceneName,
 		string(entry.OutputStatus),
 		msgJSON,
+		entry.AudioPath,
 	)
 	if err != nil {
 		return domain.HistoryEntry{}, fmt.Errorf("create history: %w", err)
@@ -63,7 +66,7 @@ func (s *SQLiteStore) GetHistory(ctx context.Context, id int64) (domain.HistoryE
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, created_at, raw_text, processed_text, language, duration_ns,
 			mode, provider, llm_provider, bundle_id, app_name,
-			scene_id, scene_name, output_status, output_message
+			scene_id, scene_name, output_status, output_message, audio_path
 		FROM history
 		WHERE id = ?
 	`, id)
@@ -100,7 +103,8 @@ func (s *SQLiteStore) UpdateHistory(ctx context.Context, entry domain.HistoryEnt
 			scene_id = ?,
 			scene_name = ?,
 			output_status = ?,
-			output_message = ?
+			output_message = ?,
+			audio_path = ?
 		WHERE id = ?
 	`,
 		entry.CreatedAt.UTC().UnixNano(),
@@ -117,6 +121,7 @@ func (s *SQLiteStore) UpdateHistory(ctx context.Context, entry domain.HistoryEnt
 		entry.SceneName,
 		string(entry.OutputStatus),
 		msgJSON,
+		entry.AudioPath,
 		entry.ID,
 	)
 	if err != nil {
@@ -134,25 +139,60 @@ func (s *SQLiteStore) UpdateHistory(ctx context.Context, entry domain.HistoryEnt
 
 // DeleteHistory deletes a history entry by ID or returns domain.ErrNotFound.
 func (s *SQLiteStore) DeleteHistory(ctx context.Context, id int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM history WHERE id = ?`, id)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		return err
+	}
+	var audioPath string
+	err = tx.QueryRowContext(ctx, `SELECT audio_path FROM history WHERE id = ?`, id).Scan(&audioPath)
+	if errors.Is(err, sql.ErrNoRows) {
+		_ = tx.Rollback()
+		return domain.ErrNotFound
+	}
+	if err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("lookup history audio: %w", err)
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM history WHERE id = ?`, id)
+	if err != nil {
+		_ = tx.Rollback()
 		return fmt.Errorf("delete history: %w", err)
 	}
 	affected, err := res.RowsAffected()
 	if err != nil {
+		_ = tx.Rollback()
 		return err
 	}
 	if affected == 0 {
+		_ = tx.Rollback()
 		return domain.ErrNotFound
 	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.removeAudioFiles(audioPath)
 	return nil
 }
 
 // ClearHistory removes all history entries.
 func (s *SQLiteStore) ClearHistory(ctx context.Context) error {
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM history`); err != nil {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	paths, err := queryAudioPaths(ctx, tx, `SELECT audio_path FROM history WHERE audio_path != ''`)
+	if err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("lookup clear history audio: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM history`); err != nil {
+		_ = tx.Rollback()
 		return fmt.Errorf("clear history: %w", err)
 	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.removeAudioFiles(paths...)
 	return nil
 }
 
@@ -179,7 +219,7 @@ func (s *SQLiteStore) SearchHistory(ctx context.Context, query domain.HistoryQue
 	listSQL := `
 		SELECT id, created_at, raw_text, processed_text, language, duration_ns,
 			mode, provider, llm_provider, bundle_id, app_name,
-			scene_id, scene_name, output_status, output_message
+			scene_id, scene_name, output_status, output_message, audio_path
 		FROM history` + where + `
 		ORDER BY created_at DESC, id DESC
 		LIMIT ? OFFSET ?`
@@ -254,8 +294,15 @@ func (s *SQLiteStore) PruneHistory(ctx context.Context, retention domain.History
 	}
 
 	var totalDeleted int64
+	var removedAudio []string
 	if retention.MaxAgeDays > 0 {
 		cutoff := time.Now().UTC().AddDate(0, 0, -retention.MaxAgeDays).UnixNano()
+		paths, err := queryAudioPaths(ctx, tx, `SELECT audio_path FROM history WHERE created_at < ? AND audio_path != ''`, cutoff)
+		if err != nil {
+			_ = tx.Rollback()
+			return 0, fmt.Errorf("lookup prune history audio by age: %w", err)
+		}
+		removedAudio = append(removedAudio, paths...)
 		res, err := tx.ExecContext(ctx, `DELETE FROM history WHERE created_at < ?`, cutoff)
 		if err != nil {
 			_ = tx.Rollback()
@@ -270,6 +317,19 @@ func (s *SQLiteStore) PruneHistory(ctx context.Context, retention domain.History
 	}
 
 	if retention.MaxEntries > 0 {
+		paths, err := queryAudioPaths(ctx, tx, `
+			SELECT audio_path FROM history
+			WHERE audio_path != '' AND id NOT IN (
+				SELECT id FROM history
+				ORDER BY created_at DESC, id DESC
+				LIMIT ?
+			)
+		`, retention.MaxEntries)
+		if err != nil {
+			_ = tx.Rollback()
+			return 0, fmt.Errorf("lookup prune history audio by count: %w", err)
+		}
+		removedAudio = append(removedAudio, paths...)
 		res, err := tx.ExecContext(ctx, `
 			DELETE FROM history
 			WHERE id NOT IN (
@@ -293,6 +353,7 @@ func (s *SQLiteStore) PruneHistory(ctx context.Context, retention domain.History
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	s.removeAudioFiles(removedAudio...)
 	return totalDeleted, nil
 }
 
@@ -353,6 +414,7 @@ func scanHistoryRow(row rowScanner) (domain.HistoryEntry, error) {
 		&entry.SceneName,
 		&outputStatus,
 		&msgJSON,
+		&entry.AudioPath,
 	)
 	if err != nil {
 		return domain.HistoryEntry{}, err
@@ -416,4 +478,43 @@ func isCJKUnit(r rune) bool {
 	return unicode.Is(unicode.Han, r) ||
 		unicode.Is(unicode.Hiragana, r) ||
 		unicode.Is(unicode.Katakana, r)
+}
+
+func queryAudioPaths(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var paths []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		if p != "" {
+			paths = append(paths, p)
+		}
+	}
+	return paths, rows.Err()
+}
+
+func (s *SQLiteStore) removeAudioFiles(paths ...string) {
+	if s == nil || s.audioDir == "" {
+		return
+	}
+	cleanDir := filepath.Clean(s.audioDir)
+	for _, raw := range paths {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		cleanPath := filepath.Clean(p)
+		rel, err := filepath.Rel(cleanDir, cleanPath)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			continue
+		}
+		_ = os.Remove(cleanPath)
+	}
 }

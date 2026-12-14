@@ -34,6 +34,7 @@ type Deps struct {
 	Native               domain.NativeBridge
 	STT                  domain.STTRegistry
 	LLM                  domain.LLMClient
+	SaveHistoryAudio     func(ctx context.Context, audio domain.AudioBuffer) (string, error)
 	OnOpenAtLoginChanged func(bool) error
 	Clock                func() time.Time
 	SuccessResetDelay    time.Duration

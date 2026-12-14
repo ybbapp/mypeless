@@ -25,10 +25,11 @@ type fakeDesktop struct {
 	pasteErr     error
 	beforeWrite  func()
 	afterWrite   func()
-	clip         string
-	board        clipboardSnapshot
-	restoreCalls int
-	writes       int
+	clip            string
+	board           clipboardSnapshot
+	restoreCalls    int
+	writes          int
+	transientWrites []bool
 }
 
 func (f *fakeDesktop) activeApp(bool) (domain.ActiveAppContext, error)     { return f.app, nil }
@@ -61,7 +62,7 @@ func (f *fakeDesktop) paste(pid int) error {
 	return f.pasteErr
 }
 
-func (f *fakeDesktop) clipboardWrite(text string, expected *int) (*int, error) {
+func (f *fakeDesktop) clipboardWrite(text string, expected *int, transient bool) (*int, error) {
 	if f.beforeWrite != nil {
 		f.beforeWrite()
 	}
@@ -69,6 +70,7 @@ func (f *fakeDesktop) clipboardWrite(text string, expected *int) (*int, error) {
 		return nil, errClipboardChanged
 	}
 	f.writes++
+	f.transientWrites = append(f.transientWrites, transient)
 	f.board.change++
 	f.clip = text
 	f.board.items = [][]clipboardFlavor{{{kind: "public.utf8-plain-text", data: []byte(text)}}}
@@ -103,25 +105,51 @@ func testBridge() (*bridge, *fakeDesktop) {
 	return &bridge{platform: func() (desktop, error) { return f, nil }}, f
 }
 
-func TestAutoOutputChoosesKeyboardForShortASCII(t *testing.T) {
+func TestAutoOutputPrefersKeyboardAndUsesTransientPasteFallback(t *testing.T) {
 	for _, tt := range []struct {
+		name  string
 		text  string
 		paste bool
 	}{
-		{"short text", false},
-		{"中文", true},
-		{"first\nsecond", true},
-		{strings.Repeat("a", 81), true},
+		{"short ASCII", "short text", false},
+		{"Chinese text", "你好，这是一段中文语音输入测试。", false},
+		{"emoji and mixed", "hello 🙂 世界", false},
+		{"long ASCII under limit", strings.Repeat("a", maxAutoKeyboardUTF16Units), false},
+		{"Chinese at limit", strings.Repeat("中", maxAutoKeyboardUTF16Units), false},
+		{"multiline", "first\nsecond", true},
+		{"tab character", "first\tsecond", true},
+		{"Chinese over limit", strings.Repeat("中", maxAutoKeyboardUTF16Units+1), true},
+		{"surrogate pairs over limit", strings.Repeat("🙂", maxAutoKeyboardUTF16Units/2+1), true},
 	} {
-		b, f := testBridge()
-		res, err := b.InjectText(t.Context(), domain.InjectionRequest{
-			Target: f.app, Text: tt.text, Method: domain.OutputAuto,
-			Mode: domain.InjectReplaceSelection, ProtectClipboard: true,
+		t.Run(tt.name, func(t *testing.T) {
+			b, f := testBridge()
+			res, err := b.InjectText(t.Context(), domain.InjectionRequest{
+				Target: f.app, Text: tt.text, Method: domain.OutputAuto,
+				Mode: domain.InjectReplaceSelection, ProtectClipboard: true,
+			})
+			wantWrites := 0
+			if tt.paste {
+				wantWrites = 1
+			}
+			if err != nil || res.Status != domain.OutputInserted || (f.pastes == 1) != tt.paste ||
+				f.writes != wantWrites || !slices.Equal(f.prepared, []domain.InjectionMode{domain.InjectReplaceSelection}) {
+				t.Errorf("%q: result = %+v, err = %v, paste calls = %d, writes = %d, modes = %v",
+					tt.text, res, err, f.pastes, f.writes, f.prepared)
+			}
+			if tt.paste {
+				if !slices.Equal(f.transientWrites, []bool{true}) {
+					t.Errorf("paste transient flags = %v, want [true]", f.transientWrites)
+				}
+			} else {
+				var decoded strings.Builder
+				for _, chunk := range f.typed {
+					decoded.WriteString(string(utf16.Decode(chunk)))
+				}
+				if decoded.String() != tt.text {
+					t.Errorf("typed = %q, want %q", decoded.String(), tt.text)
+				}
+			}
 		})
-		if err != nil || res.Status != domain.OutputInserted || (f.pastes == 1) != tt.paste ||
-			!slices.Equal(f.prepared, []domain.InjectionMode{domain.InjectReplaceSelection}) {
-			t.Errorf("%q: result = %+v, err = %v, paste calls = %d, modes = %v", tt.text, res, err, f.pastes, f.prepared)
-		}
 	}
 }
 
@@ -198,8 +226,9 @@ func TestProtectedPasteLeavesLaterClipboardWriteAlone(t *testing.T) {
 		}
 		time.Sleep(b.pasteDelay)
 		synctest.Wait()
-		if err != nil || res.Status != domain.OutputInserted || f.restoreCalls != 0 || f.writes != 2 {
-			t.Fatalf("result = %+v, error = %v, restore calls = %d, writes = %d", res, err, f.restoreCalls, f.writes)
+		if err != nil || res.Status != domain.OutputInserted || f.restoreCalls != 0 || f.writes != 2 ||
+			!slices.Equal(f.transientWrites, []bool{true, false}) {
+			t.Fatalf("result = %+v, error = %v, restore calls = %d, writes = %d, transient = %v", res, err, f.restoreCalls, f.writes, f.transientWrites)
 		}
 	})
 }
@@ -271,7 +300,8 @@ func TestClipboardOnlyDoesNotRequireAccessibility(t *testing.T) {
 	res, err := b.InjectText(t.Context(), domain.InjectionRequest{
 		Method: domain.OutputClipboardOnly, Text: "keep on clipboard", ProtectClipboard: true,
 	})
-	if err != nil || res.Status != domain.OutputCopied || f.clip != "keep on clipboard" || f.restoreCalls != 0 || f.pastes != 0 {
-		t.Fatalf("result = %+v, err = %v, clipboard = %q", res, err, f.clip)
+	if err != nil || res.Status != domain.OutputCopied || f.clip != "keep on clipboard" || f.restoreCalls != 0 || f.pastes != 0 ||
+		!slices.Equal(f.transientWrites, []bool{false}) {
+		t.Fatalf("result = %+v, err = %v, clipboard = %q, transient = %v", res, err, f.clip, f.transientWrites)
 	}
 }

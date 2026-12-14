@@ -74,6 +74,12 @@ type MicLevelMonitor interface {
 	Stop()
 }
 
+// HistoryAudioPlayer plays archived history audio files on demand.
+type HistoryAudioPlayer interface {
+	Play(path string, onEnded func()) error
+	Stop()
+}
+
 // ContinuityDeviceStatus describes a discovered Apple device's mic readiness.
 type ContinuityDeviceStatus string
 
@@ -113,6 +119,7 @@ type MainViewOptions struct {
 	Navigator             *Navigator
 	PermissionService     PermissionService
 	MicMonitor            MicLevelMonitor
+	HistoryAudioPlayer    HistoryAudioPlayer
 	PhoneMic              PhoneMicService
 	WatchAudioDevices     func(ctx context.Context) <-chan struct{}
 	ScanContinuityDevices func(ctx context.Context) (ContinuityScanReport, error)
@@ -151,8 +158,9 @@ type appState struct {
 	stats         *mygoui.Signal[domain.HistoryStats]
 	recentHistory *mygoui.Signal[[]domain.HistoryEntry]
 	historyList   *mygoui.Signal[[]domain.HistoryEntry]
-	historyTotal  *mygoui.Signal[int]
-	historyQuery  *mygoui.Signal[string]
+	historyTotal   *mygoui.Signal[int]
+	historyQuery   *mygoui.Signal[string]
+	playingAudioID *mygoui.Signal[int64]
 
 	scenes          *mygoui.Signal[[]domain.Scene]
 	appStyles       *mygoui.Signal[[]domain.AppStyleRule]
@@ -234,6 +242,7 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		historyList:         mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
 		historyTotal:        mygoui.NewSignal(0),
 		historyQuery:        mygoui.NewSignal(""),
+		playingAudioID:      mygoui.NewSignal(int64(0)),
 		scenes:              mygoui.NewSignalFunc([]domain.Scene(nil), nil),
 		appStyles:           mygoui.NewSignalFunc([]domain.AppStyleRule(nil), nil),
 		audioDevs:           mygoui.NewSignalFunc([]domain.AudioDevice(nil), nil),
@@ -296,6 +305,7 @@ func (s *appState) mount() {
 		}
 		clear(s.toastTimers)
 		s.releaseMicTest()
+		s.stopHistoryAudio()
 		if s.opts.Navigator != nil {
 			s.opts.Navigator.detach()
 		}
@@ -946,6 +956,39 @@ func (s *appState) cancelRecording() {
 	s.runAsync(func() {
 		_ = s.ctrl.CancelRecording(s.ctx)
 	})
+}
+
+func (s *appState) toggleHistoryAudio(entryID int64, path string) {
+	if s.playingAudioID.Peek() == entryID {
+		s.stopHistoryAudio()
+		return
+	}
+	if s.opts.HistoryAudioPlayer == nil || strings.TrimSpace(path) == "" {
+		return
+	}
+	s.playingAudioID.Set(entryID)
+	err := s.opts.HistoryAudioPlayer.Play(path, func() {
+		s.post(func() {
+			if s.playingAudioID.Peek() == entryID {
+				s.playingAudioID.Set(0)
+			}
+		})
+	})
+	if err != nil {
+		if s.playingAudioID.Peek() == entryID {
+			s.playingAudioID.Set(0)
+		}
+		s.toastError(t(s.tr, s.lang.Peek(), "history.failedToPlayAudio"))
+	}
+}
+
+func (s *appState) stopHistoryAudio() {
+	if s.opts.HistoryAudioPlayer != nil {
+		s.opts.HistoryAudioPlayer.Stop()
+	}
+	if s.playingAudioID.Peek() != 0 {
+		s.playingAudioID.Set(0)
+	}
 }
 
 // watchChange subscribes to compute and runs fn only on subsequent changes,

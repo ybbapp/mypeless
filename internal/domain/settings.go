@@ -87,9 +87,15 @@ type LLMConfig struct {
 }
 
 type HistoryRetention struct {
-	Enabled    bool `json:"enabled"`
-	MaxAgeDays int  `json:"maxAgeDays"` // zero means no age limit
-	MaxEntries int  `json:"maxEntries"` // zero means no count limit
+	Enabled      bool `json:"enabled"`
+	MaxAgeDays   int  `json:"maxAgeDays"`             // zero means no age limit
+	MaxEntries   int  `json:"maxEntries"`             // zero means no count limit
+	DisableAudio bool `json:"disableAudio,omitempty"` // false saves compact history audio by default
+}
+
+// SaveAudio reports whether recordings should be archived alongside history entries.
+func (h HistoryRetention) SaveAudio() bool {
+	return !h.DisableAudio
 }
 
 type OutputMethod string

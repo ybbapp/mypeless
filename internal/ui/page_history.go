@@ -13,6 +13,10 @@ func renderHistoryPage(s *appState, lang domain.Language) {
 	confirmClearOpen := mygoui.NewSignal(false)
 	deletingID := mygoui.NewSignal(int64(0))
 
+	mygoui.OnCleanup(func() {
+		s.stopHistoryAudio()
+	})
+
 	mygoui.Watch(s.historyQuery.Get, func(q, prev string) {
 		if q != prev {
 			s.refreshHistorySearch(q)
@@ -29,6 +33,7 @@ func renderHistoryPage(s *appState, lang domain.Language) {
 			Label:       t(s.tr, lang, "history.confirmClear"),
 			Destructive: true,
 			OnClick: func() {
+				s.stopHistoryAudio()
 				if s.ctrl == nil {
 					return
 				}
@@ -59,6 +64,9 @@ func renderHistoryPage(s *appState, lang domain.Language) {
 				deletingID.Set(0)
 				if id <= 0 || s.ctrl == nil {
 					return
+				}
+				if s.playingAudioID.Peek() == id {
+					s.stopHistoryAudio()
 				}
 				s.runAsync(func() {
 					if err := s.ctrl.DeleteHistory(s.ctx, id); err != nil {
@@ -162,6 +170,26 @@ func renderHistoryRow(
 			})
 
 			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6), style.NoShrink(true)).Children(func() {
+				if entry.AudioPath != "" && s.opts.HistoryAudioPlayer != nil {
+					mygoui.Button("").
+						Label(fmt.Sprintf("%s %d", t(s.tr, lang, "history.playAudio"), entry.ID)).
+						Style(style.Dynamic(func() style.Attr {
+							if s.playingAudioID.Get() == entry.ID {
+								tk := TokensFor(mygoui.Current().Theme().Dark)
+								return style.Of(style.Background(tk.AccentSoft), style.BorderColor(tk.Accent), style.TextColor(tk.Accent))
+							}
+							return style.Attr{}
+						})).
+						OnClick(func() { s.toggleHistoryAudio(entry.ID, entry.AudioPath) }).
+						Children(func() {
+							mygoui.Text(func() string {
+								if s.playingAudioID.Get() == entry.ID {
+									return t(s.tr, lang, "history.stopAudio")
+								}
+								return t(s.tr, lang, "history.playAudio")
+							}).Style(style.NoWrap(true), style.MaxLines(1))
+						})
+				}
 				mygoui.Button(t(s.tr, lang, "common.copy")).
 					Label(fmt.Sprintf("%s %d", t(s.tr, lang, "common.copy"), entry.ID)).
 					OnClick(func() { s.copyText(mainText) })

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -32,7 +33,7 @@ type desktop interface {
 	paste(pid int) error
 
 	clipboardRead() (string, error)
-	clipboardWrite(text string, expected *int) (*int, error)
+	clipboardWrite(text string, expected *int, transient bool) (*int, error)
 	clipboardSnapshot() (clipboardSnapshot, error)
 	clipboardChange() int
 	clipboardRestore(clipboardSnapshot, int) error
@@ -107,14 +108,22 @@ func liveTarget(d desktop, target domain.ActiveAppContext) (domain.ActiveAppCont
 	return actual, validateTarget(target, actual)
 }
 
+const maxAutoKeyboardUTF16Units = 400
+
 func outputMethod(method domain.OutputMethod, text string) (domain.OutputMethod, error) {
 	switch method {
 	case "", domain.OutputAuto:
-		if len(text) > 80 {
-			return domain.OutputClipboardPaste, nil
-		}
+		units := 0
 		for _, c := range text {
-			if c < ' ' || c > '~' {
+			if unicode.IsControl(c) || c == '\u2028' || c == '\u2029' {
+				return domain.OutputClipboardPaste, nil
+			}
+			if c > 0xffff {
+				units += 2
+			} else {
+				units++
+			}
+			if units > maxAutoKeyboardUTF16Units {
 				return domain.OutputClipboardPaste, nil
 			}
 		}
@@ -174,7 +183,7 @@ func (b *bridge) InjectText(ctx context.Context, req domain.InjectionRequest) (d
 				return failedOutput(err, false)
 			}
 		}
-		if _, err := d.clipboardWrite(req.Text, nil); err != nil {
+		if _, err := d.clipboardWrite(req.Text, nil, false); err != nil {
 			return failedOutput(err, false)
 		}
 		return domain.InjectionResult{Status: domain.OutputCopied}, nil
@@ -241,7 +250,7 @@ func (b *bridge) pasteText(ctx context.Context, d desktop, req domain.InjectionR
 	if err := ctx.Err(); err != nil {
 		return failedOutput(err, false)
 	}
-	change, err := d.clipboardWrite(req.Text, expected)
+	change, err := d.clipboardWrite(req.Text, expected, true)
 	if change != nil && b.restore != nil {
 		b.restore.timer.Stop()
 		b.restore = nil
@@ -313,7 +322,11 @@ func (b *bridge) ClipboardWrite(ctx context.Context, text string) error {
 	if err != nil {
 		return err
 	}
-	_, err = d.clipboardWrite(text, nil)
+	_, err = d.clipboardWrite(text, nil, false)
+	if err == nil && b.restore != nil {
+		b.restore.timer.Stop()
+		b.restore = nil
+	}
 	return err
 }
 

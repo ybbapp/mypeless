@@ -31,6 +31,7 @@ type HistoryEntry struct {
 	SceneName     string
 	OutputStatus  OutputStatus
 	OutputMessage Message
+	AudioPath     string
 }
 
 type HistoryQuery struct {

@@ -78,12 +78,15 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	phoneMic.SetScreenStreamer(screen.NewStreamer())
 	bridge := native.NewNativeBridge()
 	localAudio := audio.NewRecorder()
+	historyAudio := audio.NewArchiveStore(store.AudioDir())
 	ctrl := pipeline.NewController(pipeline.Deps{
 		Store: store, Secrets: secrets,
-		Audio:   phonemic.NewRouterRecorder(localAudio, phoneMic),
-		Hotkeys: hotkey.NewManager(),
-		Native:  bridge,
-		STT:     stt.NewRegistry(secrets), LLM: llm.NewOpenAIClient(secrets),
+		Audio:            phonemic.NewRouterRecorder(localAudio, phoneMic),
+		Hotkeys:          hotkey.NewManager(),
+		Native:           bridge,
+		STT:              stt.NewRegistry(secrets),
+		LLM:              llm.NewOpenAIClient(secrets),
+		SaveHistoryAudio: historyAudio.Save,
 		OnOpenAtLoginChanged: func(enabled bool) error {
 			return setOpenAtLogin(app, enabled)
 		},
@@ -117,12 +120,17 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	navigator := &ui.Navigator{}
 	localMonitor := audio.NewLevelMonitor()
 	micMonitor := phonemic.NewRouterLevelMonitor(localMonitor, phoneMic)
-	app.OnBeforeQuit(func(*mygo.QuitEvent) { micMonitor.Stop() })
+	historyPlayer := audio.NewPlayer()
+	app.OnBeforeQuit(func(*mygo.QuitEvent) {
+		micMonitor.Stop()
+		historyPlayer.Stop()
+	})
 	opts := ui.MainWindowOptions(ctrl, tr, ui.MainViewOptions{
-		Navigator:         navigator,
-		PermissionService: ui.NewPermissionFlowService(ctrl),
-		MicMonitor:        micMonitor,
-		PhoneMic:          phoneMic,
+		Navigator:          navigator,
+		PermissionService:  ui.NewPermissionFlowService(ctrl),
+		MicMonitor:         micMonitor,
+		HistoryAudioPlayer: historyPlayer,
+		PhoneMic:           phoneMic,
 		WatchAudioDevices: func(watchCtx context.Context) <-chan struct{} {
 			return watchMicrophones(watchCtx, audio.WatchDevices(watchCtx), phoneMic.WatchDevices(watchCtx))
 		},
@@ -133,6 +141,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	opts.Hidden = true
 	window := mygo.NewWindow(opts)
 	window.OnClose(func(event *mygo.CloseEvent) {
+		historyPlayer.Stop()
 		if !quitting {
 			event.PreventDefault()
 			window.Hide()

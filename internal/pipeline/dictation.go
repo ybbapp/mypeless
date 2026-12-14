@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 	"time"
 
@@ -626,6 +627,7 @@ func (c *Controller) runDictationPipeline(
 	outputStatus := domain.OutputSkipped
 	outputMessage := domain.Message{Key: "history.outputStatus.skipped"}
 	var outputErr error
+	copiedFallback := false
 	if isCancelled() {
 		return
 	}
@@ -641,6 +643,14 @@ func (c *Controller) runDictationPipeline(
 			ProtectClipboard: settings.ProtectClipboard,
 		})
 		outputStatus, outputMessage, outputErr = result.Status, result.Message, err
+		if outputErr != nil && !isCancelled() && procCtx.Err() == nil && strings.TrimSpace(processedText) != "" && c.deps.Native != nil {
+			if clipErr := c.deps.Native.ClipboardWrite(procCtx, processedText); clipErr == nil {
+				outputStatus = domain.OutputCopied
+				outputMessage = domain.Message{Key: "history.outputStatus.clipboardFallback"}
+				outputErr = nil
+				copiedFallback = true
+			}
+		}
 	}
 
 	// 4. Persist history (explicitly omitting target.SelectedText) and prune.
@@ -648,6 +658,14 @@ func (c *Controller) runDictationPipeline(
 	if c.deps.Store != nil {
 		historyCtx, cancel := context.WithTimeout(context.WithoutCancel(procCtx), 3*time.Second)
 		defer cancel()
+		var audioPath string
+		if c.deps.SaveHistoryAudio != nil && settings.History.SaveAudio() && len(buf.Samples) > 0 {
+			if savedPath, err := c.deps.SaveHistoryAudio(historyCtx, buf); err == nil {
+				audioPath = savedPath
+			} else {
+				log.Printf("dictation history audio save failed: %v", err)
+			}
+		}
 		entry := domain.HistoryEntry{
 			CreatedAt:     c.now(),
 			RawText:       rawText,
@@ -663,6 +681,7 @@ func (c *Controller) runDictationPipeline(
 			SceneName:     sceneName,
 			OutputStatus:  outputStatus,
 			OutputMessage: outputMessage,
+			AudioPath:     audioPath,
 		}
 		if _, err := c.deps.Store.CreateHistory(historyCtx, entry); err == nil {
 			savedHistory = true
@@ -670,6 +689,9 @@ func (c *Controller) runDictationPipeline(
 				_, _ = pruner.PruneHistory(historyCtx, settings.History)
 			}
 		} else {
+			if audioPath != "" {
+				_ = os.Remove(audioPath)
+			}
 			log.Printf("dictation history save failed: %v", err)
 		}
 	}
@@ -702,9 +724,13 @@ func (c *Controller) runDictationPipeline(
 	c.resetGen++
 	resetGen := c.resetGen
 	c.snapshot.Capsule.Phase = domain.CapsuleSuccess
-	c.snapshot.Capsule.Message = domain.Message{Key: "capsule.success"}
-	if polishSuccessKey != "" && (outputStatus == domain.OutputInserted || outputStatus == domain.OutputCopied) {
-		c.snapshot.Capsule.Message.Key = polishSuccessKey
+	switch {
+	case copiedFallback:
+		c.snapshot.Capsule.Message = domain.Message{Key: "capsule.copied"}
+	case polishSuccessKey != "" && (outputStatus == domain.OutputInserted || outputStatus == domain.OutputCopied):
+		c.snapshot.Capsule.Message = domain.Message{Key: polishSuccessKey}
+	default:
+		c.snapshot.Capsule.Message = domain.Message{Key: "capsule.success"}
 	}
 	c.publishLocked()
 	c.mu.Unlock()

@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -383,4 +384,99 @@ func TestSceneAndAppStyleStore(t *testing.T) {
 	if _, err := store.GetAppStyleRule(ctx, rule.ID); !errors.Is(err, domain.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound after delete, got %v", err)
 	}
+}
+
+func TestHistoryAudioPathPersistenceAndCleanup(t *testing.T) {
+	ctx := t.Context()
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "mypeless.db")
+	store, err := NewSQLiteStore(dbPath)
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer store.Close()
+
+	audioDir := store.AudioDir()
+	if audioDir != filepath.Join(tmpDir, "audio") {
+		t.Fatalf("AudioDir = %q, want %q", audioDir, filepath.Join(tmpDir, "audio"))
+	}
+	if err := os.MkdirAll(audioDir, 0o755); err != nil {
+		t.Fatalf("mkdir audioDir: %v", err)
+	}
+
+	writeDummy := func(path string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte("m4a"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+	assertExists := func(path string, want bool) {
+		t.Helper()
+		_, err := os.Stat(path)
+		exists := err == nil
+		if exists != want {
+			t.Fatalf("file %s exists=%v, want %v (err=%v)", path, exists, want, err)
+		}
+	}
+
+	p1 := filepath.Join(audioDir, "1.m4a")
+	p2 := filepath.Join(audioDir, "2.m4a")
+	p3 := filepath.Join(audioDir, "3.m4a")
+	outside := filepath.Join(tmpDir, "outside.m4a")
+	writeDummy(p1)
+	writeDummy(p2)
+	writeDummy(p3)
+	writeDummy(outside)
+
+	t0 := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC)
+	e1, err := store.CreateHistory(ctx, domain.HistoryEntry{CreatedAt: t0, RawText: "one", AudioPath: p1})
+	if err != nil {
+		t.Fatalf("create e1: %v", err)
+	}
+	e2, err := store.CreateHistory(ctx, domain.HistoryEntry{CreatedAt: t0.Add(time.Minute), RawText: "two", AudioPath: p2})
+	if err != nil {
+		t.Fatalf("create e2: %v", err)
+	}
+	e3, err := store.CreateHistory(ctx, domain.HistoryEntry{CreatedAt: t0.Add(2 * time.Minute), RawText: "three", AudioPath: p3})
+	if err != nil {
+		t.Fatalf("create e3: %v", err)
+	}
+	eOut, err := store.CreateHistory(ctx, domain.HistoryEntry{CreatedAt: t0.Add(3 * time.Minute), RawText: "out", AudioPath: outside})
+	if err != nil {
+		t.Fatalf("create eOut: %v", err)
+	}
+
+	got, err := store.GetHistory(ctx, e1.ID)
+	if err != nil || got.AudioPath != p1 {
+		t.Fatalf("GetHistory AudioPath = %q, want %q (err=%v)", got.AudioPath, p1, err)
+	}
+
+	// DeleteHistory removes managed file.
+	if err := store.DeleteHistory(ctx, e2.ID); err != nil {
+		t.Fatalf("DeleteHistory e2: %v", err)
+	}
+	assertExists(p2, false)
+	assertExists(p1, true)
+	assertExists(p3, true)
+
+	// DeleteHistory does not delete files outside AudioDir.
+	if err := store.DeleteHistory(ctx, eOut.ID); err != nil {
+		t.Fatalf("DeleteHistory eOut: %v", err)
+	}
+	assertExists(outside, true)
+
+	// PruneHistory removes pruned entry's audio file.
+	deleted, err := store.PruneHistory(ctx, domain.HistoryRetention{Enabled: true, MaxEntries: 1})
+	if err != nil || deleted != 1 {
+		t.Fatalf("PruneHistory: deleted=%d err=%v", deleted, err)
+	}
+	assertExists(p1, false)
+	assertExists(p3, true)
+
+	// ClearHistory removes remaining audio files.
+	if err := store.ClearHistory(ctx); err != nil {
+		t.Fatalf("ClearHistory: %v", err)
+	}
+	assertExists(p3, false)
+	_ = e3
 }
