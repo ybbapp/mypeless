@@ -63,10 +63,10 @@ CGO_ENABLED=0 go build ./...
 ```
 
 `./scripts/package-macos.sh` builds and signs `Mypeless.app` and the disk image
-under `build/darwin-<arch>/` using a valid Keychain codesigning certificate
+under `build/darwin-<arch>/` using a valid Apple codesigning certificate
 (resolved in order: `CODESIGN_IDENTITY`, gitignored `.codesign.local`,
-`~/.config/mypeless/codesign.env`, then Keychain auto-detection preferring
-`Developer ID Application` → `Apple Development` → local codesigning certs),
+`~/.config/mypeless/codesign.env`, then Keychain auto-detection for
+`Developer ID Application` → `Apple Development` → `Mac Developer`),
 and verifies code signing, non-ad-hoc status, entitlements, DMG checksums,
 bundle metadata, and binary linkage. Ad-hoc signing is disabled by default so
 local upgrades preserve macOS TCC permissions (set `ALLOW_ADHOC_SIGN=1` only
@@ -74,10 +74,10 @@ for throwaway CI builds).
 
 执行 `./scripts/package-macos.sh` 会自动读取本机签名配置（优先级：`CODESIGN_IDENTITY`
 环境变量 → 未入库的 `.codesign.local` → `~/.config/mypeless/codesign.env` → 钥匙串
-自动选证：`Developer ID Application` → `Apple Development` → 本地代码签名证书）
-打包 `Mypeless.app` 与 `.dmg` 到 `build/darwin-<arch>/`，并校验非 ad-hoc 签名
-（默认禁止 ad-hoc，避免本机升级后 macOS 权限重授）、权限声明、磁盘映像、应用元数据
-和二进制链接。打开 DMG 后可将应用拖入「应用程序」。
+自动匹配 Apple 签名证书：`Developer ID Application` → `Apple Development` →
+`Mac Developer`）打包 `Mypeless.app` 与 `.dmg` 到 `build/darwin-<arch>/`，并校验非
+ad-hoc 签名（默认禁止 ad-hoc 与未显式指定的自签证书，避免本机升级后 macOS 权限重授）、
+权限声明、磁盘映像、应用元数据和二进制链接。打开 DMG 后可将应用拖入「应用程序」。
 
 See [AGENTS.md](AGENTS.md) for contributor guidance and
 [CHANGELOG.md](CHANGELOG.md) for release notes. Mypeless adapts English and

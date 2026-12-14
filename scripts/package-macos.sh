@@ -34,7 +34,7 @@ resolve_codesign_identity() {
     local identities
     identities=$(security find-identity -v -p codesigning 2>/dev/null || true)
     local pattern hash
-    for pattern in '"Developer ID Application:' '"Apple Development:' '"'; do
+    for pattern in '"Developer ID Application:' '"Apple Development:' '"Mac Developer:'; do
         hash=$(printf '%s\n' "$identities" | awk -v pat="$pattern" '
             /^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-Fa-f]{40}[[:space:]]+"/ && index($0, pat) {
                 print $2
@@ -57,8 +57,8 @@ if [[ "${ALLOW_ADHOC_SIGN:-0}" == "1" && ( -z "${CODESIGN_IDENTITY:-}" || "${COD
     sign_identity="-"
 else
     if ! sign_identity=$(resolve_codesign_identity); then
-        printf 'Error: no valid codesigning identity found in Keychain (ad-hoc signing is disabled because it resets macOS TCC permissions on every rebuild).\n' >&2
-        printf 'Set CODESIGN_IDENTITY, save it in ~/.config/mypeless/codesign.env (or gitignored .codesign.local), or install a local/Apple codesigning certificate (set ALLOW_ADHOC_SIGN=1 only for throwaway CI builds).\n' >&2
+        printf 'Error: no Apple codesigning identity (Developer ID / Apple Development) found in Keychain (ad-hoc and self-signed fallback are disabled).\n' >&2
+        printf 'Build on a machine with an Apple signing certificate, set CODESIGN_IDENTITY, or save it in ~/.config/mypeless/codesign.env (set ALLOW_ADHOC_SIGN=1 only for throwaway CI builds).\n' >&2
         exit 1
     fi
     if [[ "$sign_identity" == "-" ]]; then
