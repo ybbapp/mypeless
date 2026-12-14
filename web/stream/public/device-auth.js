@@ -5,8 +5,8 @@ export const DEVICE_NAME_KEY = 'mypeless.deviceName';
 export const DEVICE_KEY_JWK_KEY = 'mypeless.deviceKeyJwk';
 export const DEVICE_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 export const MAX_DEVICE_NAME_BYTES = 256;
-export const CHALLENGE_TIMEOUT_MS = 2_000;
-export const ACCESS_ACTIONS = Object.freeze(['pending', 'blocked', 'denied', 'kicked']);
+export const CHALLENGE_TIMEOUT_MS = 10_000;
+export const ACCESS_ACTIONS = Object.freeze(['pending', 'blocked', 'denied', 'kicked', 'busy']);
 
 const ACCESS_COPY = Object.freeze({
   pending: Object.freeze({
@@ -293,6 +293,23 @@ export function parseChallengeMessage(message) {
     return message.challenge;
   }
   return null;
+}
+
+export function parseChallengeSeq(message) {
+  if (Number.isInteger(message?.seq) && message.seq > 0 && message.seq <= Number.MAX_SAFE_INTEGER) {
+    return message.seq;
+  }
+  return null;
+}
+
+export function matchChallengeMessage(message, expectedSeq = null) {
+  const challenge = parseChallengeMessage(message);
+  if (!challenge) return null;
+  const seq = parseChallengeSeq(message);
+  if (expectedSeq != null && seq != null && seq !== expectedSeq) {
+    return null;
+  }
+  return { challenge, seq };
 }
 
 export function parseAccessMessage(message) {

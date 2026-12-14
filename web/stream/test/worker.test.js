@@ -48,3 +48,21 @@ test('legacy and signed offers, challenge and receiver-only rejection', () => {
   send(sender, legacy);
   assert.equal(receiver.messages.length, 3);
 });
+
+test('worker forwards valid challenge seq and receiver busy access rejection', () => {
+  const { room, sender, receiver, send } = fixture();
+  send(sender, { type: 'hello', seq: 4 });
+  send(sender, { type: 'hello', seq: -1 });
+  send(receiver, { type: 'challenge', challenge: 'nonce-4', seq: 4 });
+  send(receiver, { type: 'challenge', challenge: 'nonce-bad', seq: 'oops' });
+  assert.deepEqual(receiver.messages, [{ type: 'hello', seq: 4 }, { type: 'hello' }]);
+  assert.deepEqual(sender.messages, [
+    { type: 'challenge', challenge: 'nonce-4', seq: 4 },
+    { type: 'challenge', challenge: 'nonce-bad' },
+  ]);
+  const busy = { type: 'access', action: 'busy' };
+  send(receiver, busy);
+  assert.deepEqual(sender.messages.at(-1), busy);
+  assert.equal(sender.code, 4001);
+  assert.equal(room.active('sender'), undefined);
+});

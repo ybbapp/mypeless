@@ -15,8 +15,10 @@ import {
   classifySocketClose,
   detectDefaultDeviceName,
   loadOrCreateDeviceIdentity,
+  matchChallengeMessage,
   parseAccessMessage,
   parseChallengeMessage,
+  parseChallengeSeq,
   sanitizeDeviceId,
   sanitizeDeviceName,
 } from '../public/device-auth.js';
@@ -186,15 +188,22 @@ test('browsers without Ed25519 WebCrypto gracefully degrade to unsigned deviceId
 });
 
 test('access messages, 4001 close reasons, and HTTP 409 room busy stop auto-reconnect with clear Chinese copy', () => {
-  assert.equal(CHALLENGE_TIMEOUT_MS, 2000);
+  assert.equal(CHALLENGE_TIMEOUT_MS, 10000);
   assert.equal(parseChallengeMessage({ type: 'challenge', challenge: 'abc123' }), 'abc123');
   assert.equal(parseChallengeMessage({ type: 'challenge', challenge: '' }), null);
   assert.equal(parseChallengeMessage({ type: 'challenge', challenge: 'x'.repeat(129) }), null);
+  assert.equal(parseChallengeSeq({ type: 'challenge', challenge: 'abc', seq: 3 }), 3);
+  assert.equal(parseChallengeSeq({ type: 'challenge', challenge: 'abc', seq: 0 }), null);
+  assert.equal(parseChallengeSeq({ type: 'challenge', challenge: 'abc', seq: '3' }), null);
+  assert.deepEqual(matchChallengeMessage({ type: 'challenge', challenge: 'abc123', seq: 2 }, 2), { challenge: 'abc123', seq: 2 });
+  assert.equal(matchChallengeMessage({ type: 'challenge', challenge: 'stale', seq: 1 }, 2), null);
+  assert.deepEqual(matchChallengeMessage({ type: 'challenge', challenge: 'legacy' }, 2), { challenge: 'legacy', seq: null });
 
   assert.deepEqual(parseAccessMessage({ type: 'access', action: 'pending' }), { type: 'access', action: 'pending' });
   assert.deepEqual(parseAccessMessage({ type: 'access', action: 'blocked' }), { type: 'access', action: 'blocked' });
   assert.deepEqual(parseAccessMessage({ type: 'access', action: 'denied' }), { type: 'access', action: 'denied' });
   assert.deepEqual(parseAccessMessage({ type: 'access', action: 'kicked' }), { type: 'access', action: 'kicked' });
+  assert.deepEqual(parseAccessMessage({ type: 'access', action: 'busy' }), { type: 'access', action: 'busy' });
   assert.equal(parseAccessMessage({ type: 'access', action: 'approved' }), null);
   assert.equal(parseAccessMessage({ type: 'other', action: 'pending' }), null);
 
@@ -206,7 +215,7 @@ test('access messages, 4001 close reasons, and HTTP 409 room busy stop auto-reco
   assert.match(accessStateFor('busy').detail, /已有其他手机连接这台 Mac/);
 
   // WS close with accessAction or 4001 reason stops reconnect immediately.
-  for (const action of ['pending', 'blocked', 'denied', 'kicked']) {
+  for (const action of ['pending', 'blocked', 'denied', 'kicked', 'busy']) {
     const byAction = classifySocketClose({ code: 4001, reason: 'Replaced', accessAction: action });
     assert.equal(byAction.stop, true);
     assert.equal(byAction.kind, action);

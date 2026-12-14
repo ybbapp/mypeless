@@ -26,6 +26,7 @@ type signalMessage struct {
 	PublicKey  string                   `json:"publicKey,omitempty"`
 	Signature  string                   `json:"signature,omitempty"`
 	Challenge  string                   `json:"challenge,omitempty"`
+	Seq        int                      `json:"seq,omitempty"`
 }
 
 type peer struct {
@@ -238,7 +239,11 @@ func (s *Service) serveSignals(room *pairing, ws *websocket.Conn, initial *peer,
 				}
 			case msg.Type == "hello":
 				challenge = rand.Text()
-				if err := writeSignal(room.ctx, ws, signalMessage{Type: "challenge", Challenge: challenge}); err != nil {
+				reply := signalMessage{Type: "challenge", Challenge: challenge}
+				if msg.Seq > 0 {
+					reply.Seq = msg.Seq
+				}
+				if err := writeSignal(room.ctx, ws, reply); err != nil {
 					return current, err
 				}
 			case (msg.Type == "left" && !s.healthyPeer(room, p)) ||
@@ -246,21 +251,28 @@ func (s *Service) serveSignals(room *pairing, ws *websocket.Conn, initial *peer,
 				s.resetPeer(room, true)
 				current = nil
 			case msg.Type == "offer":
-				device, valid := msg.identity(challenge)
+				device, invalidReason := msg.verifyIdentity(challenge)
 				challenge = ""
 				sdp, embedded, err := filterOffer(msg.SDP)
-				if !valid {
+				if invalidReason != "" {
+					logDevice := "<invalid>"
+					if validDeviceID.MatchString(msg.DeviceID) {
+						logDevice = msg.DeviceID
+					}
+					log.Printf("phonemic: offer rejected (action=denied, device=%s, reason=%s)", logDevice, invalidReason)
 					if err := reject("denied"); err != nil {
 						return current, err
 					}
 					continue
 				}
 				if err != nil {
+					log.Printf("phonemic: offer filter failed (device=%s)", device.DeviceID)
 					s.peerError(room)
 					continue
 				}
 				needsReplace := p == nil || p.needsReplacement(sdp)
-				if status := s.checkDeviceAccess(room, p, device, needsReplace); status != Approved {
+				if status, reason := s.checkDeviceAccess(room, p, device, needsReplace); status != Approved {
+					log.Printf("phonemic: offer rejected (action=%s, device=%s, reason=%s)", status, device.DeviceID, reason)
 					if err := reject(status); err != nil {
 						return current, err
 					}
@@ -278,6 +290,7 @@ func (s *Service) serveSignals(room *pairing, ws *websocket.Conn, initial *peer,
 					continue
 				}
 				if !s.bindPeerDevice(room, p, device.DeviceID) {
+					log.Printf("phonemic: offer rejected (action=denied, device=%s, reason=bind peer device failed)", device.DeviceID)
 					if err := reject("denied"); err != nil {
 						return current, err
 					}

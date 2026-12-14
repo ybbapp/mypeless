@@ -9,6 +9,7 @@ import {
   loadOrCreateDeviceIdentity,
   parseAccessMessage,
   parseChallengeMessage,
+  parseChallengeSeq,
 } from './device-auth.js';
 import {
   CAPTION_MAX_LINES,
@@ -1546,9 +1547,11 @@ function requestChallenge(current, peer, timeoutMs = CHALLENGE_TIMEOUT_MS) {
   if (session !== current || current.peer !== peer || current.ws?.readyState !== WebSocket.OPEN) {
     return Promise.resolve('');
   }
+  const seq = (current.challengeSeq = (current.challengeSeq || 0) + 1);
   return new Promise(resolve => {
     const waiter = {
       peer,
+      seq,
       resolve,
       timer: setTimeout(() => {
         if (current.challengeWaiter === waiter) {
@@ -1558,7 +1561,7 @@ function requestChallenge(current, peer, timeoutMs = CHALLENGE_TIMEOUT_MS) {
       }, timeoutMs),
     };
     current.challengeWaiter = waiter;
-    signal(current, { type: 'hello' });
+    signal(current, { type: 'hello', seq });
   });
 }
 
@@ -1663,6 +1666,7 @@ async function startPeer(current, { includeVideo = true } = {}) {
     videoStream: null,
     includeVideo: withVideo,
     videoFallback: null,
+    offerSent: false,
     hostInfo: null,
     hostText: '',
     selectedRemoteIP: '',
@@ -1677,7 +1681,7 @@ async function startPeer(current, { includeVideo = true } = {}) {
     },
   });
   setStatus('waiting', '已发现 Mac，正在建立局域网直连…');
-  retryPeer(current, peer, 12000);
+  retryPeer(current, peer, Math.max(12000, CHALLENGE_TIMEOUT_MS + 4000));
   pc.ontrack = event => {
     if (current.peer !== peer || event.track?.kind !== 'video') return;
     const stream = event.streams?.[0] || new MediaStream([event.track]);
@@ -1828,8 +1832,15 @@ async function startPeer(current, { includeVideo = true } = {}) {
   if (session !== current || current.peer !== peer) return;
   const challenge = identity.supportsSigning ? await requestChallenge(current, peer) : '';
   if (session !== current || current.peer !== peer) return;
+  if (identity.supportsSigning && !challenge) {
+    setStatus('waiting', '等待 Mac 响应超时，正在重试连接…');
+    retryPeer(current, peer, 1000);
+    return;
+  }
   const offerMessage = await buildOfferMessage({ sdp: filteredSdp, identity, challenge });
   if (session !== current || current.peer !== peer) return;
+  peer.offerSent = true;
+  retryPeer(current, peer, 12000);
   signal(current, offerMessage);
   peer.videoFallback.armOfferTimeout();
 }
@@ -1845,7 +1856,7 @@ async function onSignal(current, message) {
   }
   const peer = current.peer;
   if (!peer) return;
-  if (message.type === 'answer' && peer.pc.signalingState === 'have-local-offer') {
+  if (message.type === 'answer' && peer.offerSent && peer.pc.signalingState === 'have-local-offer') {
     peer.videoFallback?.markAnswerReceived();
     await peer.pc.setRemoteDescription({ type: 'answer', sdp: lanSDP(message.sdp) });
     for (const candidate of peer.pending.splice(0)) await peer.pc.addIceCandidate(candidate).catch(() => {});
@@ -1910,7 +1921,8 @@ function openSocket(current) {
     const challenge = parseChallengeMessage(parsed);
     if (challenge) {
       const waiter = current.challengeWaiter;
-      if (waiter) {
+      const challengeSeq = parseChallengeSeq(parsed);
+      if (waiter && (challengeSeq == null || challengeSeq === waiter.seq)) {
         current.challengeWaiter = null;
         clearTimeout(waiter.timer);
         waiter.resolve(challenge);
@@ -2035,6 +2047,7 @@ async function start({ auto = false } = {}) {
     preOpenFailures: 0,
     accessAction: '',
     challengeWaiter: null,
+    challengeSeq: 0,
   };
   setStatus('connecting', '正在开启手机麦克风…');
 

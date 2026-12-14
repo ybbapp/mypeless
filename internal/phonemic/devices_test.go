@@ -91,6 +91,20 @@ func TestDeviceAccess(t *testing.T) {
 	if !service.Snapshot().Connected {
 		t.Fatal("pending rejoin request tore down active peer")
 	}
+	// Another brand new device attempting to connect while a healthy peer is active receives busy (not denied).
+	third := signalMessage{DeviceID: "phone-3", DeviceName: "Guest"}
+	rejected(third, Busy)
+	if !service.Snapshot().Connected {
+		t.Fatal("busy rejection tore down active peer")
+	}
+	// Approving identity while other is connected still returns busy rather than denied when identity tries to preempt.
+	if err := service.ApproveDevice(identity.DeviceID); err != nil {
+		t.Fatal(err)
+	}
+	rejected(identity, Busy)
+	if !service.Snapshot().Connected {
+		t.Fatal("approved device busy rejection tore down active peer")
+	}
 	// Kicking an active device also puts it into the hidden blacklist so it must apply to rejoin.
 	if err := service.KickDevice(other.DeviceID); err != nil {
 		t.Fatal(err)
@@ -108,11 +122,14 @@ func TestDeviceAccess(t *testing.T) {
 			t.Fatalf("removing pending request should hide it as blocked: %+v", d)
 		}
 	}
-	// Approving the pending rejoin request restores access so the device connects immediately.
-	if err := service.ApproveDevice(identity.DeviceID); err != nil {
-		t.Fatal(err)
-	}
+	// Now that no active peer occupies the room, approved identity connects immediately.
 	connectAs(identity)
+	// Hello echoes positive seq back on challenge so clients can ignore stale in-flight challenges.
+	loop.send(t, signalMessage{Type: "hello", Seq: 7})
+	ch := loop.readSignalType(t, "challenge")
+	if ch.Challenge == "" || ch.Seq != 7 {
+		t.Fatalf("unexpected sequenced challenge: %+v", ch)
+	}
 	if service.Snapshot().Invite != invite {
 		t.Fatal("device operations rotated invite")
 	}

@@ -17,6 +17,7 @@ const (
 	Approved = "approved"
 	Pending  = "pending"
 	Blocked  = "blocked"
+	Busy     = "busy"
 	LegacyID = "@legacy"
 )
 
@@ -146,32 +147,46 @@ func (s *Service) changeDevice(id, status, requiredFrom string, requireActive bo
 }
 
 func (msg signalMessage) identity(challenge string) (Device, bool) {
+	device, reason := msg.verifyIdentity(challenge)
+	return device, reason == ""
+}
+
+func (msg signalMessage) verifyIdentity(challenge string) (Device, string) {
 	if msg.DeviceID == "" && msg.DeviceName == "" && msg.PublicKey == "" && msg.Signature == "" && challenge == "" {
-		return Device{DeviceID: LegacyID, Status: Approved}, true
+		return Device{DeviceID: LegacyID, Status: Approved}, ""
 	}
 	if !validDeviceID.MatchString(msg.DeviceID) || len(msg.DeviceName) > 256 || strings.ContainsAny(msg.DeviceName, "\r\n\x00") {
-		return Device{}, false
+		return Device{}, "invalid device identity"
 	}
 	if msg.PublicKey != "" || msg.Signature != "" || challenge != "" {
+		if challenge == "" {
+			return Device{}, "missing challenge"
+		}
+		if msg.PublicKey == "" || msg.Signature == "" {
+			return Device{}, "missing publicKey or signature"
+		}
 		key, keyErr := base64.StdEncoding.DecodeString(msg.PublicKey)
 		signature, sigErr := base64.StdEncoding.DecodeString(msg.Signature)
 		payload := strings.Join([]string{signalProtocol, challenge, msg.DeviceID, msg.DeviceName, msg.SDP}, "\n")
-		if challenge == "" || keyErr != nil || sigErr != nil || len(key) != ed25519.PublicKeySize || !ed25519.Verify(key, []byte(payload), signature) {
-			return Device{}, false
+		if keyErr != nil || len(key) != ed25519.PublicKeySize {
+			return Device{}, "invalid publicKey"
+		}
+		if sigErr != nil || !ed25519.Verify(key, []byte(payload), signature) {
+			return Device{}, "signature verification failed"
 		}
 	}
-	return Device{DeviceID: msg.DeviceID, DeviceName: strings.TrimSpace(msg.DeviceName), PublicKey: msg.PublicKey, Status: Approved}, true
+	return Device{DeviceID: msg.DeviceID, DeviceName: strings.TrimSpace(msg.DeviceName), PublicKey: msg.PublicKey, Status: Approved}, ""
 }
 
-func (s *Service) checkDeviceAccess(room *pairing, current *peer, device Device, needsReplace bool) string {
+func (s *Service) checkDeviceAccess(room *pairing, current *peer, device Device, needsReplace bool) (string, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.room != room || room.peer != current {
-		return "denied"
+		return "denied", "room or peer state changed"
 	}
 	if known := s.access.find(device.DeviceID); known != nil {
 		if known.PublicKey != "" && known.PublicKey != device.PublicKey {
-			return "denied"
+			return "denied", "public key mismatch"
 		}
 		if known.Status == Blocked || known.Status == Pending {
 			updated := *known
@@ -189,15 +204,15 @@ func (s *Service) checkDeviceAccess(room *pairing, current *peer, device Device,
 				if s.access.save(updated) != nil {
 					s.state.ErrorKey = "phoneMic.deviceError"
 					s.notifyLocked()
-					return "denied"
+					return "denied", "device store save failed"
 				}
 				s.notifyLocked()
 			}
-			return Pending
+			return Pending, "device pending approval"
 		}
 		if current != nil && needsReplace && s.healthyPeerLocked(room, current) &&
 			current.deviceID != "" && current.deviceID != LegacyID && current.deviceID != device.DeviceID {
-			return "denied"
+			return Busy, "another healthy device is connected"
 		}
 		updated := *known
 		changed := false
@@ -213,24 +228,29 @@ func (s *Service) checkDeviceAccess(room *pairing, current *peer, device Device,
 			if s.access.save(updated) != nil {
 				s.state.ErrorKey = "phoneMic.deviceError"
 				s.notifyLocked()
-				return "denied"
+				return "denied", "device store save failed"
 			}
 			s.notifyLocked()
 		}
-		return Approved
+		return Approved, ""
 	}
 	if current != nil && needsReplace && s.healthyPeerLocked(room, current) &&
 		current.deviceID != "" && current.deviceID != LegacyID && current.deviceID != device.DeviceID {
-		return "denied"
+		return Busy, "another healthy device is connected"
 	}
 	device.Status = Approved
-	if len(s.access.list) >= 256 || s.access.save(device) != nil {
+	if len(s.access.list) >= 256 {
 		s.state.ErrorKey = "phoneMic.deviceError"
 		s.notifyLocked()
-		return "denied"
+		return "denied", "device limit reached"
+	}
+	if s.access.save(device) != nil {
+		s.state.ErrorKey = "phoneMic.deviceError"
+		s.notifyLocked()
+		return "denied", "device store save failed"
 	}
 	s.notifyLocked()
-	return Approved
+	return Approved, ""
 }
 
 func (s *Service) bindPeerDevice(room *pairing, current *peer, deviceID string) bool {

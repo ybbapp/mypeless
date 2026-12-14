@@ -12,7 +12,7 @@ import {
 const roles = ['receiver', 'sender'];
 const other = role => role === 'receiver' ? 'sender' : 'receiver';
 const DOWNLOAD_PATHS = new Set(['/download', '/download/', '/download/macos', '/download/latest']);
-export const WEB_APP_VERSION = '20261214.4';
+export const WEB_APP_VERSION = '20261214.5';
 
 function withNoStoreHTML(res) {
   const headers = new Headers(res.headers);
@@ -200,7 +200,7 @@ export class Room {
       return;
     }
     let outgoing;
-    if (role === 'receiver' && type === 'access' && ['pending', 'denied', 'kicked'].includes(msg.action)) {
+    if (role === 'receiver' && type === 'access' && ['pending', 'denied', 'kicked', 'busy'].includes(msg.action)) {
       const sender = this.active('sender');
       if (sender) {
         sender.serializeAttachment({ role: 'sender', active: false });
@@ -221,8 +221,14 @@ export class Room {
       }
     } else if (role === 'sender' && type === 'hello') {
       outgoing = { type };
+      if (Number.isInteger(msg.seq) && msg.seq > 0 && msg.seq <= Number.MAX_SAFE_INTEGER) {
+        outgoing.seq = msg.seq;
+      }
     } else if (role === 'receiver' && type === 'challenge' && typeof msg.challenge === 'string' && msg.challenge.length <= 128) {
       outgoing = { type, challenge: msg.challenge };
+      if (Number.isInteger(msg.seq) && msg.seq > 0 && msg.seq <= Number.MAX_SAFE_INTEGER) {
+        outgoing.seq = msg.seq;
+      }
     } else if (type === 'candidate' && typeof candidate?.candidate === 'string') {
       const { sdpMid, sdpMLineIndex, usernameFragment } = candidate;
       if ((sdpMid != null && typeof sdpMid !== 'string') ||
