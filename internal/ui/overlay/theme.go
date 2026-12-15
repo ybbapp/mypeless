@@ -4,6 +4,8 @@ package overlay
 import (
 	"context"
 	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -581,10 +583,15 @@ func resolveCapsuleModelBadge(snap domain.AppSnapshot) (label string, isAI bool)
 
 // subscribeSnapshots connects a view lifecycle to Controller.Subscribe and
 // keeps the returned signal synchronized on the UI thread.
-func subscribeSnapshots(c *ui.Context, ctrl domain.Controller) *ui.Signal[domain.AppSnapshot] {
-	snapSig := ui.NewSignalFunc(ctrl.Snapshot(), func(_, _ domain.AppSnapshot) bool {
-		// Always notify on published snapshots so slice updates (Levels, PartialText) propagate.
-		return false
+func subscribeSnapshots(c *ui.Context, ctrl domain.Controller) (*ui.Signal[domain.AppSnapshot], *ui.Signal[[]float32]) {
+	initial := ctrl.Snapshot()
+	levels := ui.NewSignalFunc(initial.Capsule.Levels, slices.Equal[[]float32])
+	snapSig := ui.NewSignalFunc(initial, func(a, b domain.AppSnapshot) bool {
+		a.Revision, b.Revision = 0, 0
+		a.Capsule.Levels, b.Capsule.Levels = nil, nil
+		a.Capsule.Duration = a.Capsule.Duration.Truncate(time.Second)
+		b.Capsule.Duration = b.Capsule.Duration.Truncate(time.Second)
+		return reflect.DeepEqual(a, b)
 	})
 	subCtx, cancel := context.WithCancel(context.Background())
 	ui.OnCleanup(cancel)
@@ -600,13 +607,14 @@ func subscribeSnapshots(c *ui.Context, ctrl domain.Controller) *ui.Signal[domain
 					return
 				}
 				c.Post(func() {
+					levels.Set(snap.Capsule.Levels)
 					snapSig.Set(snap)
 				})
 			}
 		}
 	}()
 
-	return snapSig
+	return snapSig, levels
 }
 
 // primaryScreenWorkArea returns the primary display's work area if MyGo is ready,

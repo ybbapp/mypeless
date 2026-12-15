@@ -78,8 +78,7 @@ type CapsuleWindow struct {
 
 	mu          sync.Mutex
 	win         *mygo.Window
-	curW        int
-	curH        int
+	placement   capsulePlacement // accessed on the MyGo main thread
 	cancel      context.CancelFunc
 	offDisplays func()
 	started     bool
@@ -129,16 +128,12 @@ func (cw *CapsuleWindow) ensureWindow() *mygo.Window {
 	opts := CapsuleWindowOptions(cw.ctrl, cw.tr)
 	w := mygo.NewWindow(opts)
 	w.SetVisibleOnAllWorkspaces(true)
-	positionCapsuleBottomCenter(w, opts.Width, opts.Height)
-
 	offDisplays := mygo.Screen.OnDisplaysChanged(func() {
-		cw.mu.Lock()
-		rw, rh := cw.curW, cw.curH
-		cw.mu.Unlock()
-		if rw <= 0 || rh <= 0 {
-			rw, rh = opts.Width, opts.Height
-		}
-		positionCapsuleBottomCenter(w, rw, rh)
+		mygo.RunOnMain(func() {
+			if cw.window() == w && cw.placement.visible {
+				cw.placement.apply(w, true, 0, 0, primaryScreenWorkArea)
+			}
+		})
 	})
 
 	cw.mu.Lock()
@@ -149,8 +144,7 @@ func (cw *CapsuleWindow) ensureWindow() *mygo.Window {
 		return nil
 	}
 	cw.win = w
-	cw.curW = opts.Width
-	cw.curH = opts.Height
+	cw.placement = capsulePlacement{width: opts.Width, height: opts.Height}
 	cw.offDisplays = offDisplays
 	cw.mu.Unlock()
 
@@ -158,20 +152,43 @@ func (cw *CapsuleWindow) ensureWindow() *mygo.Window {
 	return w
 }
 
-func positionCapsuleBottomCenter(w *mygo.Window, width, height int) {
-	if w == nil || w.IsDestroyed() {
+type capsuleNative interface {
+	SetSize(int, int)
+	SetPosition(int, int)
+	ShowInactive()
+	Hide()
+}
+
+type capsulePlacement struct {
+	width, height, x, y int
+	positioned, visible bool
+}
+
+// Zero dimensions preserve the last size for explicit Show and display changes.
+func (p *capsulePlacement) apply(w capsuleNative, show bool, width, height int, workArea func() (mygo.Rectangle, bool)) {
+	if !show {
+		if p.visible {
+			p.visible = false
+			w.Hide()
+		}
 		return
 	}
-	area, ok := primaryScreenWorkArea()
-	if !ok {
-		return
+	if width > 0 && (width != p.width || height != p.height) {
+		p.width, p.height = width, height
+		w.SetSize(width, height)
 	}
-	x := area.X + (area.Width-width)/2
-	y := area.Y + area.Height - height - capsuleScreenBottomMargin
-	if y < area.Y {
-		y = area.Y
+	if area, ok := workArea(); ok {
+		x := area.X + (area.Width-p.width)/2
+		y := max(area.Y, area.Y+area.Height-p.height-capsuleScreenBottomMargin)
+		if !p.positioned || x != p.x || y != p.y {
+			p.x, p.y, p.positioned = x, y, true
+			w.SetPosition(x, y)
+		}
 	}
-	w.SetPosition(x, y)
+	if !p.visible {
+		p.visible = true
+		w.ShowInactive()
+	}
 }
 
 // Start begins observing controller snapshots to manage Capsule visibility and geometry.
@@ -210,52 +227,33 @@ func (cw *CapsuleWindow) Start(ctx context.Context) {
 
 func (cw *CapsuleWindow) syncVisibility(snap domain.AppSnapshot) {
 	shouldShow := snap.Capsule.Phase != domain.CapsuleIdle || !snap.Settings.HideCapsuleWhenIdle || capsuleNeedsManualCopy(snap.Capsule)
-	if !shouldShow {
-		cw.Hide()
-		return
-	}
-	w := cw.window()
-	if w == nil || w.IsDestroyed() {
-		return
-	}
-	wantW, wantH := desiredCapsuleSize(snap.Capsule)
-	cw.mu.Lock()
-	resized := cw.curW != wantW || cw.curH != wantH
-	cw.curW = wantW
-	cw.curH = wantH
-	cw.mu.Unlock()
+	width, height := desiredCapsuleSize(snap.Capsule)
+	cw.present(shouldShow, width, height)
+}
 
-	if resized {
-		w.SetSize(wantW, wantH)
+func (cw *CapsuleWindow) present(show bool, width, height int) {
+	if cw.window() == nil {
+		return
 	}
-	positionCapsuleBottomCenter(w, wantW, wantH)
-	w.ShowInactive()
+	mygo.RunOnMain(func() {
+		w := cw.window()
+		if w == nil || w.IsDestroyed() {
+			return
+		}
+		p := &cw.placement
+		// Screen changes have their own callback. Skip screen queries on audio ticks.
+		if show == p.visible && (!show || (p.positioned && (width == 0 || (width == p.width && height == p.height)))) {
+			return
+		}
+		p.apply(w, show, width, height, primaryScreenWorkArea)
+	})
 }
 
 // Show displays the Capsule window without stealing keyboard focus.
-func (cw *CapsuleWindow) Show() {
-	w := cw.window()
-	if w == nil || w.IsDestroyed() {
-		return
-	}
-	cw.mu.Lock()
-	rw, rh := cw.curW, cw.curH
-	cw.mu.Unlock()
-	if rw <= 0 || rh <= 0 {
-		rw, rh = capsuleWindowWidth, capsuleCompactHeight
-	}
-	positionCapsuleBottomCenter(w, rw, rh)
-	w.ShowInactive()
-}
+func (cw *CapsuleWindow) Show() { cw.present(true, 0, 0) }
 
 // Hide hides the Capsule window.
-func (cw *CapsuleWindow) Hide() {
-	w := cw.window()
-	if w == nil || w.IsDestroyed() {
-		return
-	}
-	w.Hide()
-}
+func (cw *CapsuleWindow) Hide() { cw.present(false, 0, 0) }
 
 // Close stops snapshot observation and destroys the Capsule window.
 func (cw *CapsuleWindow) Close() {

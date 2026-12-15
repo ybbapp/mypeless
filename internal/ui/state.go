@@ -343,6 +343,7 @@ type appState struct {
 	toastTimers map[string]func()
 
 	snap           *mygoui.Signal[domain.AppSnapshot]
+	levels         *mygoui.Signal[[]float32]
 	page           *mygoui.Signal[Page]
 	settingsTab    *mygoui.Signal[int]
 	lang           *mygoui.Memo[domain.Language]
@@ -436,16 +437,24 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 	}
 
 	s := &appState{
-		ctrl:                 ctrl,
-		tr:                   tr,
-		opts:                 opts,
-		perms:                perms,
-		uiCtx:                uiCtx,
-		ctx:                  ctx,
-		cancel:               cancel,
-		toasts:               mygoui.NewSignalFunc([]mainToast(nil), nil),
-		toastTimers:          make(map[string]func()),
-		snap:                 mygoui.NewSignalFunc(initial, func(a, b domain.AppSnapshot) bool { return false }),
+		ctrl:        ctrl,
+		tr:          tr,
+		opts:        opts,
+		perms:       perms,
+		uiCtx:       uiCtx,
+		ctx:         ctx,
+		cancel:      cancel,
+		toasts:      mygoui.NewSignalFunc([]mainToast(nil), nil),
+		toastTimers: make(map[string]func()),
+		snap: mygoui.NewSignalFunc(initial, func(a, b domain.AppSnapshot) bool {
+			// Publication numbers and sub-second ticks have no visible effect.
+			a.Revision, b.Revision = 0, 0
+			a.Capsule.Levels, b.Capsule.Levels = nil, nil
+			a.Capsule.Duration = a.Capsule.Duration.Round(time.Second)
+			b.Capsule.Duration = b.Capsule.Duration.Round(time.Second)
+			return reflect.DeepEqual(a, b)
+		}),
+		levels:               mygoui.NewSignalFunc(initial.Capsule.Levels, slices.Equal[[]float32]),
 		page:                 mygoui.NewSignal(startPage),
 		settingsTab:          mygoui.NewSignal(0),
 		onboardingStep:       mygoui.NewSignal(0),
@@ -460,7 +469,7 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		appStyles:            mygoui.NewSignalFunc([]domain.AppStyleRule(nil), nil),
 		audioDevs:            mygoui.NewSignalFunc([]domain.AudioDevice(nil), nil),
 		audioDevsLoaded:      mygoui.NewSignal(false),
-		phoneState:           mygoui.NewSignalFunc(domain.PhoneMicState{}, nil),
+		phoneState:           mygoui.NewSignalFunc(domain.PhoneMicState{}, func(a, b domain.PhoneMicState) bool { return reflect.DeepEqual(a, b) }),
 		phoneDevices:         mygoui.NewSignalFunc([]phonemic.Device(nil), slices.Equal[[]phonemic.Device]),
 		phoneBusy:            mygoui.NewSignal(false),
 		micTesting:           mygoui.NewSignal(false),
@@ -651,9 +660,16 @@ func (s *appState) applySnapshot(snap domain.AppSnapshot) {
 			s.settingsDirty.Set(true)
 		}
 		if !reflect.DeepEqual(merged, draft) {
-			s.replaceSettingsDraft(merged)
+			// The device selector follows the draft directly. Keep other controls mounted.
+			draft.AudioDeviceID = merged.AudioDeviceID
+			if reflect.DeepEqual(draft, merged) {
+				s.settingsDraft.Set(merged)
+			} else {
+				s.replaceSettingsDraft(merged)
+			}
 		}
 	}
+	s.levels.Set(snap.Capsule.Levels)
 	s.snap.Set(snap)
 	if snap.Capsule.Phase == domain.CapsuleListening && s.micTesting.Peek() {
 		s.stopMicTest()

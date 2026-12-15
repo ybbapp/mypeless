@@ -354,13 +354,13 @@ func renderHomeCapsuleCard(s *appState, lang domain.Language) {
 			style.BorderColor(style.LightDark(lightTokens.BorderSubtle, darkTokens.BorderSubtle)),
 		)
 		mygoui.Effect(func() {
-			_ = s.snap.Get().Capsule.Levels
+			_ = s.levels.Get()
 			_ = s.snap.Get().Capsule.Phase
 			waveBox.Repaint()
 		})
 		waveBox.Draw(func(p *mygoui.Painter, r mygoui.Rect) {
 			snap := mygoui.Untrack(func() domain.AppSnapshot { return s.snap.Peek() })
-			levels := snap.Capsule.Levels
+			levels := s.levels.Peek()
 			isLive := snap.Capsule.Phase == domain.CapsuleListening
 			th := p.Theme()
 			barW := float32(3.0)

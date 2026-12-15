@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/egoist/mygo/style"
@@ -849,15 +850,18 @@ func renderPhoneMicQRDialog(
 	})
 }
 
+func phoneQRMatrix(s *appState) *mygoui.Memo[[][]bool] {
+	return mygoui.NewMemoFunc(func() [][]bool { return s.phoneState.Get().QR }, func(a, b [][]bool) bool { return slices.EqualFunc(a, b, slices.Equal[[]bool]) })
+}
+
 func renderPhoneQR(s *appState, label string, size float32) {
 	box := mygoui.Box().Style(style.Width(size), style.Height(size), style.NoShrink(true))
 	if label != "" {
 		box.Label(label)
 	}
+	qr := phoneQRMatrix(s)
 	mygoui.Effect(func() {
-		st := s.phoneState.Get()
-		_ = st.Invite
-		_ = len(st.QR)
+		_ = qr.Get()
 		box.Repaint()
 	})
 	box.Draw(func(p *mygoui.Painter, rect mygoui.Rect) {
