@@ -93,10 +93,13 @@ func TestRequestControlCountdown(t *testing.T) {
 func TestCaptionsAndMute(t *testing.T) {
 	view := render(t, nil)
 	view.message(`{"type":"caption","phase":"listening","partialText":"听到了","sttModel":"Swift"}`)
+	// Word-by-word pop queue reveals characters smoothly across frames.
+	view.Advance(160 * time.Millisecond)
 	if !view.HasText("听到了") {
 		t.Fatal(view.Texts())
 	}
 	view.message(`{"type":"caption","phase":"polishing","polishedText":"你好","canSkipPolish":true,"aiModel":"Test"}`)
+	view.Advance(120 * time.Millisecond)
 	if !view.HasText("你好") {
 		t.Fatal(view.Texts())
 	}

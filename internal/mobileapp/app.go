@@ -44,6 +44,9 @@ type app struct {
 	suppressUntil, deadline, lastActivity time.Time
 	control                               event
 	caption                               *ui.Signal[*event]
+	captionAnim                           captionState
+	captionTick                           *ui.Signal[int]
+	wakeCaption                           func()
 	prefs                                 preferences
 	room                                  pairing
 	retry                                 *time.Timer
@@ -67,9 +70,10 @@ func newApp(haptic HapticDriver, send func(command)) *app {
 	return &app{
 		now: time.Now, prefs: prefs, driver: haptic,
 		link: ui.NewSignal(""), text: ui.NewSignal(""), revision: ui.NewSignal(0),
-		toolsSig: ui.NewSignal(""),
-		caption:  ui.NewSignal[*event](nil),
-		pad:      pad{haptic: haptic, send: send, screen: point{1920, 1080}, invertScroll: !prefs.NaturalScroll, edgeWidth: padEdgeWidth},
+		toolsSig:    ui.NewSignal(""),
+		caption:     ui.NewSignal[*event](nil),
+		captionTick: ui.NewSignal(0),
+		pad:         pad{haptic: haptic, send: send, screen: point{1920, 1080}, invertScroll: !prefs.NaturalScroll, edgeWidth: padEdgeWidth},
 	}
 }
 
@@ -180,6 +184,9 @@ func (remote *app) resetPeer() {
 	remote.finishTransfer("")
 	remote.control = event{}
 	remote.caption.Set(nil)
+	remote.captionAnim.reset()
+	remote.bumpCaption()
+	remote.lastCaptionPhase = ""
 	remote.pad.release(time.Now(), true)
 	remote.pad.velocity = point{}
 	remote.pad.scrollVelocity = point{}
@@ -272,9 +279,20 @@ func (remote *app) receive(message event) {
 		prevPhase := remote.lastCaptionPhase
 		remote.lastCaptionPhase = message.Phase
 		remote.caption.Set(&message)
+		now := remote.now()
+		remote.captionAnim.receive(message, now)
+		remote.bumpCaption()
+		if remote.wakeCaption != nil {
+			remote.wakeCaption()
+		}
+		if message.Phase == "listening" && remote.hasControl() && !remote.recording && !remote.starting && !remote.muted && remote.window != nil {
+			remote.startLocalMicOnly()
+		}
 		if (prevPhase == "listening" || prevPhase == "transcribing" || prevPhase == "polishing" || prevPhase == "injecting") &&
-			(message.Phase == "" || message.Phase == "idle") && remote.recording {
+			(message.Phase == "" || message.Phase == "idle" || isCaptionTerminal(message.Phase)) && remote.recording {
 			remote.stopLocalMicOnly()
+		}
+		if prevPhase != message.Phase {
 			remote.refresh()
 		}
 	case "mute":
@@ -498,6 +516,43 @@ func (remote *app) startVoice() {
 				ready()
 			} else {
 				remote.status = "无法录音，请检查麦克风权限"
+				remote.refresh()
+			}
+		})
+		if ok {
+			<-ctx.Done()
+			_ = plugin.Call(context.Background(), "stop", nil, nil)
+		}
+	}()
+}
+
+func (remote *app) bumpCaption() {
+	if remote.captionTick != nil {
+		remote.captionTick.Set(remote.captionTick.Peek() + 1)
+	}
+}
+
+func (remote *app) startLocalMicOnly() {
+	if remote.starting || remote.recording || remote.window == nil {
+		return
+	}
+	remote.starting = true
+	remote.refresh()
+	ctx, cancel := context.WithCancel(context.Background())
+	remote.micCancel = cancel
+	go func() {
+		remote.micLock.Lock()
+		defer remote.micLock.Unlock()
+		status, err := permissionflow.Request(ctx, permissionflow.Microphone)
+		plugin := mygo.Native("remoteinput")
+		ok := err == nil && status == permissionflow.Granted && ctx.Err() == nil && plugin.Call(context.Background(), "start", nil, nil) == nil
+		remote.window.Update(func() {
+			if ctx.Err() != nil {
+				return
+			}
+			remote.starting = false
+			if ok {
+				remote.recording = true
 				remote.refresh()
 			}
 		})

@@ -142,6 +142,8 @@ func (remote *app) updateControl(message event, now time.Time) {
 	if !remote.hasControl() {
 		remote.releaseBackspace()
 		remote.caption.Set(nil)
+		remote.captionAnim.reset()
+		remote.bumpCaption()
 		remote.pad.release(now, true)
 		remote.pad.released = time.Time{}
 		remote.pad.velocity = point{}

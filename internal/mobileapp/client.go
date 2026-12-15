@@ -93,12 +93,13 @@ type controlRequest struct {
 	RemainingMS, TotalMS int
 }
 type event struct {
-	IsController, IsRequester, Muted, CanSkipPolish, OK bool
-	ControllerDeviceID, ControllerName, Code, ID, Error string
-	ConnectedCount                                      int
-	Devices                                             []connectedDevice
-	PendingRequest                                      *controlRequest
-	Phase, PartialText, PolishedText, AIModel, STTModel string
+	IsController, IsRequester, Muted, CanSkipPolish, AutoPolish, OK bool
+	ControllerDeviceID, ControllerName, Code, ID, Error             string
+	ConnectedCount                                                  int
+	Devices                                                         []connectedDevice
+	PendingRequest                                                  *controlRequest
+	Phase, Mode, PartialText, PolishedText                          string
+	AIModel, AIProvider, STTModel                                   string
 	Type, HostName, ConnectedIP                         string
 	LocalIPs                                            []string
 	ScreenWidth, ScreenHeight                           float64
@@ -161,8 +162,13 @@ func (peer *client) send(msg command) {
 }
 
 func (peer *client) pcm(data []byte) {
-	if peer.audio.BufferedAmount() < 5120 {
-		_ = peer.audio.Send(data)
+	for len(data) > 0 {
+		if peer.audio.BufferedAmount() >= 16384 {
+			return
+		}
+		chunk := min(640, len(data))
+		_ = peer.audio.Send(data[:chunk])
+		data = data[chunk:]
 	}
 }
 

@@ -1,0 +1,68 @@
+package mobileapp
+
+import (
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestCaptionPopQueueWordByWordAndRevision(t *testing.T) {
+	var st captionState
+	now := time.Unix(3000, 0)
+
+	// 1. Initial listening update queues characters to pop in one by one (not all at once).
+	st.receive(event{Type: "caption", Phase: "listening", PartialText: "你好世界", STTModel: "Apple Speech"}, now)
+	if !st.visible || len(st.displayed) != 0 {
+		t.Fatalf("expected queued start, visible=%v displayed=%q", st.visible, string(st.displayed))
+	}
+
+	// First step pops immediately at now, then every 36ms for <=6 remaining runes.
+	changed, more := st.step(now)
+	if !changed || !more || string(st.displayed) != "你" {
+		t.Fatalf("step 1: changed=%v more=%v displayed=%q", changed, more, string(st.displayed))
+	}
+	changed, _ = st.step(now.Add(20 * time.Millisecond))
+	if changed || string(st.displayed) != "你" {
+		t.Fatalf("must respect 36ms pop pacing, got %q", string(st.displayed))
+	}
+	now = now.Add(36 * time.Millisecond)
+	changed, _ = st.step(now)
+	if !changed || string(st.displayed) != "你好" {
+		t.Fatalf("step 2 expected 你好, got %q", string(st.displayed))
+	}
+
+	// 2. ASR revises partial text ("你好世界" -> "你好明天"): preserves common prefix "你好" and queues "明天".
+	st.receive(event{Type: "caption", Phase: "listening", PartialText: "你好明天"}, now)
+	if string(st.displayed) != "你好" {
+		t.Fatalf("expected common prefix preserved, got %q", string(st.displayed))
+	}
+	now = now.Add(36 * time.Millisecond)
+	st.step(now)
+	if string(st.displayed) != "你好明" {
+		t.Fatalf("expected 你好明, got %q", string(st.displayed))
+	}
+	now = now.Add(36 * time.Millisecond)
+	st.step(now)
+	if string(st.displayed) != "你好明天" {
+		t.Fatalf("expected 你好明天, got %q", string(st.displayed))
+	}
+
+	// 3. Cursor appears while streaming.
+	if !strings.HasSuffix(st.displayText(), "▍") {
+		t.Fatalf("expected blinking cursor during listening, got %q", st.displayText())
+	}
+
+	// 4. Success phase flushes final text immediately and holds for 3.5s even if idle arrives early.
+	st.receive(event{Type: "caption", Phase: "success", PolishedText: "你好，明天！", AIModel: "Qwen"}, now)
+	if !st.visible || string(st.displayed) != "你好，明天！" {
+		t.Fatalf("expected immediate flush on success, got %q", string(st.displayed))
+	}
+	st.receive(event{Type: "caption", Phase: "idle"}, now.Add(500*time.Millisecond))
+	if !st.visible {
+		t.Fatal("idle must not dismiss held success caption before 3.5s hold expires")
+	}
+	changed, more = st.step(now.Add(captionSuccessHold))
+	if !changed || more || st.visible {
+		t.Fatalf("expected caption auto-hidden after hold, changed=%v more=%v visible=%v", changed, more, st.visible)
+	}
+}

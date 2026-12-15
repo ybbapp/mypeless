@@ -155,6 +155,7 @@ func (remote *app) content() {
 				ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() { ui.Column().Style(s.Gap(10)).Children(func() { remote.dynamic(remote.preferences) }) })
 			case "pad":
 				remote.dynamic(remote.sessionBar)
+				remote.captionSlot()
 				ui.DynamicOn(func() bool { remote.revision.Get(); return remote.prefs.OLEDAutoBlackout }, func(enabled bool) {
 					if enabled {
 						remote.autoBlackout()
@@ -164,7 +165,6 @@ func (remote *app) content() {
 				remote.dynamic(func() {
 					if !remote.reconnecting && remote.hasControl() {
 						remote.appsBar()
-						ui.DynamicOn(remote.caption.Get, remote.captionBar)
 						remote.actions()
 					}
 				})
@@ -353,50 +353,65 @@ func (remote *app) sessionBar() {
 	remote.hostBar()
 }
 
-func (remote *app) captionBar(caption *event) {
-	if caption == nil || caption.Phase == "" || caption.Phase == "idle" {
+func (remote *app) captionSlot() {
+	loop := ui.OnFrame(func(frame ui.Frame) bool {
+		changed, more := remote.captionAnim.step(frame.Now)
+		if changed {
+			remote.bumpCaption()
+		}
+		return more
+	})
+	remote.wakeCaption = loop.Start
+	ui.OnCleanup(func() {
+		if remote.wakeCaption != nil {
+			remote.wakeCaption = nil
+		}
+	})
+	if remote.captionAnim.visible {
+		loop.Start()
+	}
+	ui.DynamicOn(remote.captionTick.Get, func(int) {
+		if remote.reconnecting || !remote.hasControl() || !remote.captionAnim.visible {
+			return
+		}
+		remote.captionBar(&remote.captionAnim)
+	})
+}
+
+func (remote *app) captionBar(cap *captionState) {
+	if cap == nil || !cap.visible {
 		return
 	}
-	label := map[string]string{"listening": "● 识别中", "transcribing": "● 转写中", "polishing": "✦ 润色中", "injecting": "✓ 上屏中"}[caption.Phase]
-	if label == "" {
-		label = "● " + caption.Phase
-	}
 	badgeBg := accent
-	switch caption.Phase {
-	case "listening", "injecting":
+	switch cap.phase {
+	case "listening", "injecting", "success":
 		badgeBg = s.Hex("#16a34a")
 	case "polishing":
 		badgeBg = s.Hex("#7c3aed")
+	case "error":
+		badgeBg = s.Hex("#dc2626")
+	case "cancelled":
+		badgeBg = s.Hex("#64748b")
 	}
-	model := caption.STTModel
-	if caption.Phase == "polishing" && caption.AIModel != "" {
-		model = caption.AIModel
-	}
-	text := caption.PolishedText
-	if text == "" {
-		text = caption.PartialText
-	}
-	runes := []rune(text)
-	if len(runes) > 84 {
-		text = "…" + string(runes[len(runes)-84:])
-	}
+	model := cap.modelLabel()
+	text := cap.displayText()
 	ui.Column().Style(s.Width(s.Fill), s.Padding(10, 12), s.Background(s.Palette.Surface), s.Radius(16), s.Gap(6), s.NoShrink(true)).Children(func() {
 		row(func() {
 			ui.Box().Style(s.Height(26), s.Padding(0, 9), s.Background(badgeBg), s.Radius(9), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
-				ui.Text(label).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.RGB(255, 255, 255)), s.TextAlign(s.Center), s.LineHeight(1.15), s.MaxLines(1))
+				ui.Text(cap.badgeLabel()).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.RGB(255, 255, 255)), s.TextAlign(s.Center), s.LineHeight(1.15), s.MaxLines(1))
 			})
 			if model != "" {
 				ui.Text(model).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.MaxLines(1))
 			} else {
 				ui.Box().Style(s.Grow(1))
 			}
-			if caption.Phase == "listening" {
+			if cap.phase == "listening" {
 				button("立即上屏", func() {
 					remote.pad.send(command{Type: "dictation", Action: "quick-commit"})
 					remote.pad.haptic.Success()
 				}).Style(s.Height(28), s.Basis(76), s.Grow(0), s.Radius(10), s.FontSize(12), s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
 			}
-			if caption.CanSkipPolish {
+			if cap.canSkipPolish && cap.phase == "polishing" {
 				button("跳过润色", func() {
 					remote.pad.send(command{Type: "dictation", Action: "skip-polish"})
 					remote.pad.haptic.Success()
@@ -404,7 +419,7 @@ func (remote *app) captionBar(caption *event) {
 			}
 		})
 		if text != "" {
-			ui.Text(text).Style(s.Width(s.Fill), s.MaxLines(3), s.FontSize(14))
+			ui.Text(text).Style(s.Width(s.Fill), s.MaxLines(3), s.FontSize(15), s.LineHeight(1.35))
 		}
 	})
 }
