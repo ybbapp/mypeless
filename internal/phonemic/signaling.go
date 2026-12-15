@@ -99,6 +99,13 @@ func dialSignaling(ctx context.Context, target, id string) (*websocket.Conn, err
 
 func (s *Service) run(room *pairing, endpoint, id string) {
 	defer close(room.done)
+	s.mu.Lock()
+	backend := s.compute
+	s.mu.Unlock()
+	if backend != nil {
+		stop := s.startCompute(room, backend)
+		defer stop()
+	}
 	mediaDone := make(chan struct{})
 	go func() {
 		defer close(mediaDone)
@@ -589,6 +596,7 @@ type controlMessage struct {
 type hostInfoMessage struct {
 	Type               string   `json:"type"`
 	HostName           string   `json:"hostName"`
+	ComputePort        int      `json:"computePort,omitempty"`
 	HostOS             string   `json:"hostOS,omitempty"`
 	LocalIPs           []string `json:"localIPs"`
 	ConnectedIP        string   `json:"connectedIP,omitempty"`
@@ -656,21 +664,26 @@ func (s *Service) sendHostInfo(room *pairing, current *peer) {
 		s.mu.Unlock()
 		return
 	}
-	info := hostInfoMessage{
+	info := s.hostInfoLocked(room, current.connectedIP)
+	s.mu.Unlock()
+	if data, err := json.Marshal(info); err == nil && control.SendText(string(data)) == nil {
+		current.hostSent, current.lastHostIP = true, info.ConnectedIP
+	}
+}
+
+func (s *Service) hostInfoLocked(room *pairing, connectedIP string) hostInfoMessage {
+	return hostInfoMessage{
 		Type:               "host-info",
 		HostName:           s.state.HostName,
+		ComputePort:        room.computePort,
 		HostOS:             runtime.GOOS,
 		LocalIPs:           s.state.LocalIPs,
-		ConnectedIP:        current.connectedIP,
+		ConnectedIP:        connectedIP,
 		ScreenWidth:        s.screenWidth,
 		ScreenHeight:       s.screenHeight,
 		AppVersion:         s.appVersion,
 		ProtocolVersion:    s.protocolVersion,
 		UpdateReadyVersion: s.updateReadyVersion,
-	}
-	s.mu.Unlock()
-	if data, err := json.Marshal(info); err == nil && control.SendText(string(data)) == nil {
-		current.hostSent, current.lastHostIP = true, info.ConnectedIP
 	}
 }
 

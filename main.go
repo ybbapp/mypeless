@@ -146,6 +146,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		},
 	}, pipeline.WithSyncEngine(engine))
 	phoneMic.SetHostVersion(appVersion, hostProtocolVer)
+	phoneMic.SetCompute(ctrl)
 	phoneMic.SetRemote(bridge.(domain.RemoteDesktop), phoneDictation(ctrl))
 	syncPhoneRemote(ctrl.Snapshot(), phoneMic)
 	go refreshHostScreen(ctx, bridge, phoneMic)

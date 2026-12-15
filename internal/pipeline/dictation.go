@@ -674,26 +674,7 @@ func (c *Controller) runDictationPipeline(
 	} else if reuseLive {
 		llmProvider = settings.LLM.Provider
 	} else if settings.AutoPolish && llmAvailable {
-		var sceneList []domain.Scene
-		var styleRules []domain.AppStyleRule
-		if c.deps.Store != nil {
-			if sl, err := c.deps.Store.ListScenes(procCtx); err == nil {
-				sceneList = sl
-			}
-			if rl, err := c.deps.Store.ListAppStyleRules(procCtx); err == nil {
-				styleRules = rl
-			}
-		}
-		var resolvedScene domain.Scene
-		var combinedInst, source string
-		if c.deps.Profile != nil {
-			resolvedScene, combinedInst, source = c.deps.Profile.ResolvePolish(target, settings.DefaultSceneID, sceneList, styleRules, settings.ContextAdaptation)
-		} else {
-			resolvedScene, combinedInst = scenes.Resolve(target, settings.DefaultSceneID, sceneList, styleRules, settings.ContextAdaptation)
-		}
-		if source == "" {
-			combinedInst = joinInstructions(settings.PolishInstructions, combinedInst)
-		}
+		resolvedScene, combinedInst := c.resolvePolish(procCtx, target, settings)
 
 		if shouldFastPathPolish(rawText, mode, resolvedScene, combinedInst, settings, target) {
 			direct = true
@@ -977,6 +958,26 @@ func (c *Controller) setCapsuleErrorLocked(mode domain.HotkeyMode, duration time
 		Message:  domain.Message{Key: key},
 	}
 	return c.resetGen
+}
+
+func (c *Controller) resolvePolish(ctx context.Context, target domain.ActiveAppContext, settings domain.Settings) (domain.Scene, string) {
+	var sceneList []domain.Scene
+	var styleRules []domain.AppStyleRule
+	if c.deps.Store != nil {
+		sceneList, _ = c.deps.Store.ListScenes(ctx)
+		styleRules, _ = c.deps.Store.ListAppStyleRules(ctx)
+	}
+	var scene domain.Scene
+	var instructions, source string
+	if c.deps.Profile != nil {
+		scene, instructions, source = c.deps.Profile.ResolvePolish(target, settings.DefaultSceneID, sceneList, styleRules, settings.ContextAdaptation)
+	} else {
+		scene, instructions = scenes.Resolve(target, settings.DefaultSceneID, sceneList, styleRules, settings.ContextAdaptation)
+	}
+	if source == "" {
+		instructions = joinInstructions(settings.PolishInstructions, instructions)
+	}
+	return scene, instructions
 }
 
 func joinInstructions(globalInst, appInst string) string {

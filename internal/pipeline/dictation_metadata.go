@@ -14,7 +14,7 @@ func (c *Controller) dictationMetadata(ctx context.Context, settings domain.Sett
 		Language:    effectiveSTTLanguage(settings.STT),
 		AudioSource: "local",
 		STTRoute:    "cloud",
-		STTModel:    strings.TrimSpace(settings.STT.Model),
+		STTModel:    sttModelName(settings.STT),
 		AIModel:     effectiveLLMModel(settings.LLM),
 		AIProvider:  strings.TrimSpace(settings.LLM.Provider),
 	}
@@ -39,12 +39,8 @@ func (c *Controller) dictationMetadata(ctx context.Context, settings domain.Sett
 	switch settings.STT.Provider {
 	case domain.STTAppleSpeech:
 		state.STTRoute = "local"
-		state.STTModel = "Apple Speech"
 	case domain.STTOMLX:
 		state.STTRoute = "local"
-		if state.STTModel == "" {
-			state.STTModel = "Qwen3-ASR-1.7B-4bit"
-		}
 		if endpoint, err := url.Parse(strings.TrimSpace(settings.STT.BaseURL)); err == nil && endpoint.Hostname() != "" {
 			host := endpoint.Hostname()
 			if !strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback() {
@@ -52,9 +48,6 @@ func (c *Controller) dictationMetadata(ctx context.Context, settings domain.Sett
 			}
 		}
 	case domain.STTOpenAI:
-		if state.STTModel == "" {
-			state.STTModel = "whisper-1"
-		}
 		if endpoint, err := url.Parse(strings.TrimSpace(settings.STT.BaseURL)); err == nil {
 			host := endpoint.Hostname()
 			if strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback() {
@@ -63,6 +56,22 @@ func (c *Controller) dictationMetadata(ctx context.Context, settings domain.Sett
 		}
 	}
 	return state
+}
+
+func sttModelName(config domain.STTConfig) string {
+	if config.Provider == domain.STTAppleSpeech {
+		return "Apple Speech"
+	}
+	if model := strings.TrimSpace(config.Model); model != "" {
+		return model
+	}
+	switch config.Provider {
+	case domain.STTOMLX:
+		return "Qwen3-ASR-1.7B-4bit"
+	case domain.STTOpenAI:
+		return "whisper-1"
+	}
+	return ""
 }
 
 func effectiveSTTLanguage(config domain.STTConfig) string {
