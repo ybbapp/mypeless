@@ -16,7 +16,12 @@ import (
 	"github.com/ybbapp/mypeless/internal/stt"
 )
 
-type testCompute struct{ last domain.ComputeRequest }
+type testCompute struct {
+	last     domain.ComputeRequest
+	snapshot domain.AppSnapshot
+}
+
+func (backend *testCompute) Snapshot() domain.AppSnapshot { return backend.snapshot }
 
 func (*testCompute) ComputeInfo() (domain.STTProvider, bool) { return domain.STTAppleSpeech, true }
 
@@ -62,6 +67,92 @@ func TestComputeHTTP(t *testing.T) {
 	if info["hostName"] != "desk" || info["os"] != runtime.GOOS || info["version"] != "1.2" || info["aiEnabled"] != true || info["sttEngine"] != string(domain.STTAppleSpeech) {
 		t.Fatal(info)
 	}
+	speech := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/audio/transcriptions" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+		fmt.Fprint(w, `{"text":"实时预览"}`)
+	}))
+	defer speech.Close()
+	backend.snapshot.Settings.STT = domain.STTConfig{Provider: domain.STTOpenAI, BaseURL: speech.URL}
+	for _, format := range []string{"pcm16", "preview-pcm16"} {
+		got := call("dictate?preview=1&format="+format, bearer, "phone", bytes.Repeat([]byte{1, 2}, 16000), 200)
+		if got["finalText"] != "实时预览" || got["aiModel"] != nil || backend.last.Audio != nil || got["elapsedMs"].(float64) >= 1200 {
+			t.Fatal(got, backend.last)
+		}
+	}
+	t.Run("shared", func(t *testing.T) {
+		const start = "shared-dictate?action=start"
+		call(start, "", "phone", nil, 401)
+		call(start, bearer, "", nil, 403)
+		call(start, bearer, "removed", nil, 403)
+		p := &peer{deviceID: "phone", connected: true, pcmOpen: true}
+		room.controller = p
+		service.state.Connected = true
+		service.lastPCM = time.Now().Add(-3 * time.Second)
+		if call(start, bearer, "phone", nil, 200)["shared"] != false {
+			t.Fatal("stale stream")
+		}
+		service.receivePCM(room, p, nil, []byte{0, 64})
+		service.state.Muted = true
+		if call(start, bearer, "phone", nil, 200)["shared"] != false {
+			t.Fatal("muted stream")
+		}
+		service.state.Muted = false
+		if call(start, bearer, "other", nil, 200)["shared"] != false {
+			t.Fatal("wrong peer")
+		}
+		begin := func() string {
+			res := call(start, bearer, "phone", nil, 200)
+			id, _ := res["sessionId"].(string)
+			if res["shared"] != true || id == "" {
+				t.Fatal(res)
+			}
+			return "&sessionId=" + id
+		}
+		id := begin()
+		if err := service.Start(t.Context(), domain.RecordingOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		service.receivePCM(room, p, nil, bytes.Repeat([]byte{0, 64}, sampleRate))
+		const preview = "shared-dictate?action=preview"
+		const stop = "shared-dictate?action=stop"
+		const cancel = "shared-dictate?action=cancel"
+		call(preview+id, bearer, "other", nil, 404)
+		call(stop+id, bearer, "other", nil, 404)
+		got := call(preview+id, bearer, "phone", nil, 200)
+		if got["text"] != "实时预览" || got["rms"] != 0.5 || backend.last.Audio != nil {
+			t.Fatal(got)
+		}
+		if call(preview+id, bearer, "phone", nil, 200)["text"] != "" {
+			t.Fatal("duplicate preview")
+		}
+		service.receivePCM(room, p, nil, []byte{0, 32})
+		got = call(stop+id, bearer, "phone", nil, 200)
+		if got["text"] != "final" || backend.last.SkipPolish || len(backend.last.Audio.Samples) != sampleRate+1 {
+			t.Fatal(got)
+		}
+		call(stop+id, bearer, "phone", nil, 404)
+		service.receivePCM(room, p, nil, []byte{0, 32})
+		desktop, err := service.Stop(t.Context())
+		if err != nil || len(desktop.Samples) != sampleRate+2 {
+			t.Fatal("desktop recorder affected", err)
+		}
+		id = begin()
+		call(cancel+id, bearer, "phone", nil, 200)
+		call(preview+id, bearer, "phone", nil, 404)
+		id = begin()
+		value, _ := sharedCaptures.Load(room)
+		value.(*sharedCapture).timer.Reset(time.Millisecond)
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			if _, ok := sharedCaptures.Load(room); !ok {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		call(stop+id, bearer, "phone", nil, 404)
+	})
 	text := call("polish", bearer, "", []byte(`{"text":"你好","deviceName":"鱼@iPhone","appName":"WeChat","scene":"chat"}`), 200)
 	if text["rawText"] != "你好" || text["finalText"] != "final" || text["aiModel"] != "ai" || text["elapsedMs"] == nil || backend.last.DeviceName != "鱼@iPhone" || backend.last.AppName != "WeChat" {
 		t.Fatal(text, backend.last)

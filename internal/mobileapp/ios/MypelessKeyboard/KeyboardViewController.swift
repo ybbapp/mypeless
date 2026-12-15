@@ -25,6 +25,14 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var fallback = false
     private var generation = 0
     private var origin: String?
+    private var documentID: UUID?
+    private var originalAfter: String?
+    private var liveText = ""
+    private var detached = false
+    private var sharedID: String?
+    private var previewTask: URLSessionDataTask?
+    private var previewBytes = 0
+    private var lastPreview = Date()
     private var web: WKWebView?
     private var audio = Data()
     private var clock: Timer?
@@ -190,7 +198,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         globe.isHidden = !needsInputModeSwitchKey
         dot.isHidden = pending != nil
         dot.backgroundColor = host == nil ? .systemGray : green
-        name.text = pending ?? (host?["hostName"] as? String ?? "Mypeless")
+        name.text = pending ?? ((recording || phase == .processing) && !liveText.isEmpty ? liveText : nil) ?? (host?["hostName"] as? String ?? "Mypeless")
         insert.isHidden = pending == nil
         discard.isHidden = pending == nil
         status.isHidden = pending != nil
@@ -203,7 +211,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         wave.isHidden = !recording
         polishKey.isEnabled = phase == .idle && hasFullAccess && host != nil && pending == nil
         polishKey.alpha = polishKey.isEnabled ? 1 : 0.45
-        voice.isEnabled = !waiting && pending == nil
+        voice.isEnabled = recording || (!waiting && pending == nil)
         guide.isEnabled = pending == nil
         let color = recording ? red : green
         halo.backgroundColor = color.withAlphaComponent(0.14)
@@ -259,39 +267,107 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     @objc private func accept() {
-        guard let pending else { return }
+        guard let pending, textDocumentProxy.selectedText?.isEmpty != false else { return }
+        if phase == .recording { closeCapture(); phase = .idle }
         textDocumentProxy.insertText(pending)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         reject()
     }
 
-    @objc private func reject() { pending = nil; render() }
+    @objc private func reject() {
+        if phase == .recording { closeCapture(); phase = .idle }
+        pending = nil
+        render()
+    }
+
+    private var canReplaceLiveText: Bool {
+        let proxy = textDocumentProxy
+        guard !detached, proxy.documentIdentifier == documentID,
+              proxy.selectedText?.isEmpty != false else { return false }
+        if liveText.isEmpty { return origin != nil && origin == fingerprint }
+        return proxy.documentContextAfterInput == originalAfter &&
+            proxy.documentContextBeforeInput?.hasSuffix(liveText) == true
+    }
+
+    private func applyTranscript(_ text: String, final: Bool) {
+        let proxy = textDocumentProxy
+        guard canReplaceLiveText else {
+            detached = true
+            pending = text
+            render()
+            return
+        }
+        if text != liveText {
+            for _ in 0..<liveText.count { proxy.deleteBackward() }
+            proxy.insertText(text)
+            liveText = text
+        }
+        if final {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            render()
+        } else { name.text = text }
+    }
+
+    private func requestPreview() {
+        guard previewTask == nil, let host,
+              Date().timeIntervalSince(lastPreview) >= (sharedID == nil ? 1.2 : 1) else { return }
+        if let id = sharedID {
+            lastPreview = Date()
+            previewTask = IMECompute().shared(host, "preview", id: id) { [weak self] result in
+                guard let self, self.sharedID == id, self.phase == .recording else { return }
+                self.previewTask = nil
+                guard let result, self.hasFullAccess else { return }
+                self.lastChunk = Date()
+                self.updateWave(result["rms"] as? Double ?? 0)
+                if let text = result["text"] as? String, !text.isEmpty { self.applyTranscript(text, final: false) }
+                if result["active"] as? Bool == false { self.dictate() }
+            }
+            return
+        }
+        guard audio.count > previewBytes, let page = web else { return }
+        previewBytes = audio.count
+        lastPreview = Date()
+        previewTask = IMECompute().send(host, audio: audio, preview: true) { [weak self, weak page] text in
+            guard let self, let page, self.web === page, self.phase == .recording else { return }
+            self.previewTask = nil
+            if let text, self.hasFullAccess { self.applyTranscript(text, final: false) }
+        }
+    }
 
     @objc private func polish() {
         guard let text = textDocumentProxy.documentContextBeforeInput, !text.isEmpty, fingerprint != nil else {
             fail("请将光标移到文字末尾")
             return
         }
+        liveText = ""
         origin = fingerprint
         submit(text: text)
     }
 
-    private func submit(text: String? = nil, pcm: Data? = nil) {
+    private func submit(text: String? = nil, pcm: Data? = nil, shared: String? = nil) {
         guard let host, hasFullAccess else { fail("请检查完全访问权限"); return }
         let current = generation, context = origin
+        let lastPending = pending
+        pending = nil
         phase = .processing
         render(text == nil ? "Mac 转写中…" : "Mac 润色中…")
-        IMECompute().send(host, text: text, audio: pcm) { [weak self] result in
+        let complete: (String?) -> Void = { [weak self] result in
             guard let self, self.generation == current else { return }
             self.phase = .idle
-            guard let result else { self.fail("请检查 Mac 连接"); return }
+            guard let result else { self.pending = lastPending; self.fail("请检查 Mac 连接"); return }
             if let text {
                 guard context == self.fingerprint else { self.fail("光标已变，未替换"); return }
                 for _ in text { self.textDocumentProxy.deleteBackward() }
                 self.pending = result
                 self.accept()
-            } else { self.deliver(result, context: context) }
+            } else { self.applyTranscript(result, final: true) }
         }
+        if let shared {
+            IMECompute().shared(host, "stop", id: shared) { response in
+                guard let text = response?["text"] as? String, !text.isEmpty else { complete(nil); return }
+                complete(text)
+            }
+        } else { IMECompute().send(host, text: text, audio: pcm, done: complete) }
     }
 
     private func fail(_ reason: String) {
@@ -330,16 +406,47 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     @objc private func dictate() {
-        guard hasFullAccess, host != nil else { degrade(); return }
+        guard hasFullAccess, let host else { degrade(); return }
         if phase == .recording {
-            let pcm = audio
+            let pcm = audio, id = sharedID
+            sharedID = nil // stop consumes the session
             closeCapture()
-            submit(pcm: pcm)
+            submit(pcm: pcm, shared: id)
             return
         }
         guard phase == .idle else { return }
         origin = fingerprint
+        documentID = textDocumentProxy.documentIdentifier
+        originalAfter = textDocumentProxy.documentContextAfterInput
+        detached = false
+        liveText = ""
+        previewBytes = 0
         phase = .opening
+        render("正在连接 Mac…")
+        let current = generation
+        IMECompute().shared(host, "start") { [weak self] result in
+            let id = result?["sessionId"] as? String
+            guard let self, self.generation == current, self.phase == .opening, self.hasFullAccess else {
+                if let id { IMECompute().shared(host, "cancel", id: id) }
+                if let self, self.generation == current { self.fail("请检查完全访问权限") }
+                return
+            }
+            guard let shared = result?["shared"] as? Bool else { self.fail("请检查 Mac 连接"); return }
+            guard shared else { self.openCapture(); return }
+            guard let id, !id.isEmpty else { self.fail("请检查 Mac 连接"); return }
+            self.sharedID = id
+            self.started = Date()
+            self.lastPreview = self.started
+            self.lastChunk = self.started
+            self.phase = .recording
+            self.clock = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            self.render("00:00")
+        }
+    }
+
+    private func openCapture() {
+        IMEStore.notifyCapture(true)
         render("正在打开麦克风…")
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
@@ -363,19 +470,35 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let elapsed = Int(Date().timeIntervalSince(started))
         if phase == .opening {
             if elapsed >= 15 { degrade("麦克风启动超时") }
-        } else if Date().timeIntervalSince(lastChunk) > 6 || !hasFullAccess {
+        } else if sharedID != nil && Date().timeIntervalSince(lastChunk) > 9 {
+            dictate()
+        } else if (sharedID == nil && Date().timeIntervalSince(lastChunk) > 6) || !hasFullAccess {
             degrade("录音流中断")
         } else if elapsed >= 60 { dictate() }
-        else { status.text = String(format: "%02d:%02d", elapsed / 60, elapsed % 60) }
+        else {
+            if !detached, !liveText.isEmpty, !canReplaceLiveText {
+                detached = true
+                pending = liveText
+                render()
+            }
+            requestPreview()
+            status.text = String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
+        }
     }
 
     private func closeCapture() {
         clock?.invalidate()
+        if let sharedID, let host { IMECompute().shared(host, "cancel", id: sharedID) }
+        sharedID = nil
+        previewTask?.cancel()
+        previewTask = nil
+        let wasCapturing = web != nil
         web?.configuration.userContentController.removeScriptMessageHandler(forName: "capture")
         web?.evaluateJavaScript("window.finish?.()")
         web?.stopLoading()
         web?.removeFromSuperview()
         web = nil
+        if wasCapturing { IMEStore.notifyCapture(false) }
         audio = Data()
     }
 
@@ -418,16 +541,22 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         if phase == .opening {
             phase = .recording
             started = lastChunk
+            lastPreview = lastChunk
+            IMEStore.notifyCapture(true)
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             render("00:00")
         }
         audio.append(bytes.prefix(60 * 32000 - audio.count))
+        updateWave(rms)
+        if audio.count >= 60 * 32000 { dictate() }
+    }
+
+    private func updateWave(_ rms: Double) {
         for (i, h) in heights.enumerated() {
             let target = 5 + min(1, rms * 9) * [10, 23, 34, 20, 12][i]
             h.constant += (target - h.constant) * 0.38
         }
         UIView.animate(withDuration: 0.08, delay: 0, options: .beginFromCurrentState) { self.wave.layoutIfNeeded() }
-        if audio.count >= 60 * 32000 { dictate() }
     }
 
     // No external resources. WebKit may deny capture even with Full Access.

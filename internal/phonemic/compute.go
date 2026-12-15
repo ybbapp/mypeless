@@ -2,6 +2,7 @@ package phonemic
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
@@ -12,11 +13,14 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/stt"
 )
 
 const computeLimit = 15 << 20
@@ -65,7 +69,9 @@ func (s *Service) startCompute(room *pairing, backend ComputeBackend) func() {
 }
 
 func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Handler {
-	slots := make(chan struct{}, 2)
+	finals := make(chan struct{}, 2)
+	previews := make(chan struct{}, 1)
+	speech := previewTranscriber{engines: stt.NewRegistry(s.secrets)}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
 		w.Header().Set("Content-Type", "application/json")
@@ -111,7 +117,8 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			_ = out.Encode(map[string]any{"ok": true, "hostName": host, "os": runtime.GOOS, "version": version, "sttEngine": engine, "aiEnabled": enabled})
 			return
 		}
-		if r.URL.Path != "/api/compute/dictate" && r.URL.Path != "/api/compute/polish" {
+		shared := r.URL.Path == "/api/compute/shared-dictate"
+		if !shared && r.URL.Path != "/api/compute/dictate" && r.URL.Path != "/api/compute/polish" {
 			fail(http.StatusNotFound)
 			return
 		}
@@ -119,11 +126,35 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			fail(http.StatusMethodNotAllowed)
 			return
 		}
+		preview := r.URL.Path == "/api/compute/dictate" && r.URL.Query().Get("preview") == "1"
+		action := r.URL.Query().Get("action")
+		if shared && (action == "start" || action == "cancel") {
+			response, status := s.sharedControl(room, r.Header.Get("X-Mypeless-Device-ID"), action, r.URL.Query().Get("sessionId"))
+			if status != 200 {
+				fail(status)
+				return
+			}
+			_ = out.Encode(response)
+			return
+		}
+		slots := finals
+		if preview || (shared && action == "preview") {
+			slots = previews
+		}
 		select {
 		case slots <- struct{}{}:
 			defer func() { <-slots }()
 		default:
 			fail(http.StatusTooManyRequests)
+			return
+		}
+		if shared {
+			response, status := s.sharedResult(r, room, backend, &speech)
+			if status != 200 {
+				fail(status)
+				return
+			}
+			_ = out.Encode(response)
 			return
 		}
 		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, computeLimit))
@@ -145,6 +176,10 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 		} else {
 			query := r.URL.Query()
 			format := query.Get("format")
+			// Older hosts reject this format instead of saving interim history.
+			if preview && format == "preview-pcm16" {
+				format = "pcm16"
+			}
 			if format == "" {
 				media, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
 				format = map[string]string{"audio/pcm": "pcm16", "audio/wav": "wav"}[media]
@@ -162,6 +197,17 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 		case "", "auto", "chat", "code":
 		default:
 			fail(http.StatusBadRequest)
+			return
+		}
+		if preview {
+			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			defer cancel()
+			text, err := speech.transcribe(ctx, backend, *req.Audio)
+			if err != nil {
+				fail(http.StatusBadGateway)
+				return
+			}
+			_ = out.Encode(map[string]any{"ok": true, "rawText": text, "finalText": text, "elapsedMs": time.Since(started).Milliseconds()})
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 85*time.Second)
@@ -217,4 +263,159 @@ func computeAudio(data []byte, format string) *domain.AudioBuffer {
 		samples[index] = float32(int16(binary.LittleEndian.Uint16(data[index*2:]))) / 32768
 	}
 	return &domain.AudioBuffer{Format: domain.AudioFormat{SampleRate: rate, Channels: channels}, Samples: samples, Duration: time.Duration(len(samples)/channels) * time.Second / time.Duration(rate)}
+}
+
+// The single preview slot serializes access. Reuse a successful endpoint
+// check for one recording window, since some providers test with real audio.
+type previewTranscriber struct {
+	engines domain.STTRegistry
+	checked domain.STTConfig
+	expires time.Time
+}
+
+// RemoteCompute persists even unpolished text. Keep previews entirely outside it.
+func (p *previewTranscriber) transcribe(ctx context.Context, backend ComputeBackend, audio domain.AudioBuffer) (string, error) {
+	source, ok := backend.(interface{ Snapshot() domain.AppSnapshot })
+	if !ok {
+		return "", domain.ErrInvalidConfig
+	}
+	cfg := source.Snapshot().Settings.STT
+	// Custom remote addresses need the controller's endpoint approval check.
+	checked := cfg.Provider == p.checked.Provider && cfg.BaseURL == p.checked.BaseURL &&
+		cfg.CredentialKey == p.checked.CredentialKey && time.Now().Before(p.expires)
+	if raw := strings.TrimSpace(cfg.BaseURL); raw != "" && !checked {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return "", err
+		}
+		if !net.ParseIP(u.Hostname()).IsLoopback() && !strings.EqualFold(u.Hostname(), "localhost") {
+			checker, ok := backend.(interface {
+				TestSTTConnection(context.Context, domain.STTConfig) error
+			})
+			if !ok {
+				return "", domain.ErrEndpointApprovalRequired
+			}
+			if err := checker.TestSTTConnection(ctx, cfg); err != nil {
+				return "", err
+			}
+			p.checked, p.expires = cfg, time.Now().Add(time.Minute)
+		}
+	}
+	engine, err := p.engines.Engine(cfg.Provider)
+	if err != nil {
+		return "", err
+	}
+	result, err := engine.Transcribe(ctx, audio, domain.TranscribeOptions{Config: cfg})
+	return result.Text, err
+}
+
+// One tap per pairing, independent of the desktop recorder. Service.mu guards
+// session contents. Expiry only removes the matching pointer from the index.
+var sharedCaptures sync.Map // *pairing -> *sharedCapture
+
+type sharedCapture struct {
+	id, device  string
+	source      *peer
+	samples     []float32
+	level       float32
+	last        time.Time
+	previewed   int
+	timer       *time.Timer
+	stopCleanup func() bool
+}
+
+func appendSharedPCM(room *pairing, source *peer, samples []float32, level float32, now time.Time) {
+	value, ok := sharedCaptures.Load(room)
+	if !ok {
+		return
+	}
+	c := value.(*sharedCapture)
+	if c.source != source || source.deviceID != c.device {
+		return
+	}
+	n := min(len(samples), 60*sampleRate-len(c.samples))
+	c.samples = append(c.samples, samples[:n]...)
+	c.level, c.last = level, now
+}
+
+func (c *sharedCapture) close(room *pairing) {
+	sharedCaptures.CompareAndDelete(room, c)
+	c.timer.Stop()
+	c.stopCleanup()
+}
+
+func (s *Service) sharedControl(room *pairing, device, action, id string) (map[string]any, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if device == "" || s.room != room || room.ctx.Err() != nil {
+		return nil, http.StatusForbidden
+	}
+	value, _ := sharedCaptures.Load(room)
+	old, _ := value.(*sharedCapture)
+	if action == "cancel" {
+		if old == nil || old.device != device || old.id != id {
+			return nil, http.StatusNotFound
+		}
+		old.close(room)
+		return map[string]any{"ok": true}, 200
+	}
+	p := room.controller
+	if p == nil || p.deviceID != device || !p.connected || !p.pcmOpen || p.muted || !s.state.Connected || s.state.Muted || time.Since(s.lastPCM) > 2*time.Second {
+		return map[string]any{"ok": true, "shared": false}, 200
+	}
+	if old != nil {
+		old.close(room)
+	}
+	c := &sharedCapture{id: rand.Text(), device: device, source: p, last: time.Now()}
+	sharedCaptures.Store(room, c)
+	cleanup := func() { sharedCaptures.CompareAndDelete(room, c) }
+	c.stopCleanup = context.AfterFunc(room.ctx, cleanup)
+	c.timer = time.AfterFunc(65*time.Second, func() { cleanup(); c.stopCleanup() })
+	return map[string]any{"ok": true, "shared": true, "sessionId": c.id}, 200
+}
+
+func (s *Service) sharedResult(r *http.Request, room *pairing, backend ComputeBackend, speech *previewTranscriber) (map[string]any, int) {
+	q := r.URL.Query()
+	preview := q.Get("action") == "preview"
+	if !preview && q.Get("action") != "stop" {
+		return nil, http.StatusBadRequest
+	}
+	s.mu.Lock()
+	value, _ := sharedCaptures.Load(room)
+	c, _ := value.(*sharedCapture)
+	if c == nil || c.id != q.Get("sessionId") || c.device != r.Header.Get("X-Mypeless-Device-ID") || s.room != room {
+		s.mu.Unlock()
+		return nil, http.StatusNotFound
+	}
+	// Only append past this immutable prefix while transcription is running.
+	samples := c.samples[:len(c.samples):len(c.samples)]
+	level := c.level
+	active := room.controller == c.source && s.state.Connected && !s.state.Muted && time.Since(c.last) < 2*time.Second
+	fresh := len(samples) > c.previewed
+	if preview {
+		c.previewed = len(samples)
+	} else {
+		c.close(room)
+	}
+	s.mu.Unlock()
+	audio := domain.AudioBuffer{Format: pcmFormat, Samples: samples, Duration: time.Duration(len(samples)) * samplePeriod}
+	if preview {
+		var text string
+		if fresh {
+			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			defer cancel()
+			text, _ = speech.transcribe(ctx, backend, audio)
+		}
+		return map[string]any{"ok": true, "text": text, "rms": level, "active": active}, 200
+	}
+	if len(samples) == 0 {
+		return nil, http.StatusBadRequest
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 85*time.Second)
+	defer cancel()
+	result, err := backend.RemoteCompute(ctx, domain.ComputeRequest{Audio: &audio, AppName: "Mypeless Keyboard", Scene: "auto"})
+	if err != nil {
+		return nil, http.StatusBadGateway
+	}
+	return map[string]any{"ok": true, "text": result.FinalText}, 200
 }

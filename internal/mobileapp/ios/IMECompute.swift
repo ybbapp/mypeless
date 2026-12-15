@@ -3,6 +3,14 @@ import Security
 import UIKit
 
 enum IMEStore {
+    static let captureBegin = "mypeless.ime.capture.begin" as CFString
+    static let captureEnd = "mypeless.ime.capture.end" as CFString
+
+    static func notifyCapture(_ active: Bool) {
+        CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+            CFNotificationName(active ? captureBegin : captureEnd), nil, nil, true)
+    }
+
     private static let service = "com.ybbapp.mypeless.ime.config"
     private static let group: String? = {
         let probe: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
@@ -64,40 +72,62 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
         completionHandler(nil)
     }
 
-    func send(_ config: [String: Any], text: String? = nil, audio: Data? = nil, done: @escaping (String?) -> Void) {
+    @discardableResult func send(_ config: [String: Any], text: String? = nil, audio: Data? = nil, preview: Bool = false,
+                                 done: @escaping (String?) -> Void) -> URLSessionDataTask? {
+        request(config, text: text, audio: audio, preview: preview) { json in
+            guard let result = json?["finalText"] as? String, !result.isEmpty else { done(nil); return }
+            done(result)
+        }
+    }
+
+    @discardableResult func shared(_ config: [String: Any], _ action: String, id: String? = nil,
+                                   done: @escaping ([String: Any]?) -> Void = { _ in }) -> URLSessionDataTask? {
+        request(config, preview: action == "preview", action: action, id: id, done: done)
+    }
+
+    private func request(_ config: [String: Any], text: String? = nil, audio: Data? = nil, preview: Bool,
+                         action: String? = nil, id: String? = nil,
+                         done: @escaping ([String: Any]?) -> Void) -> URLSessionDataTask? {
         guard let ip = config["ip"] as? String, let port = config["computePort"] as? Int,
-              let token = config["computeToken"] as? String, let device = config["deviceID"] as? String else { done(nil); return }
+              let token = config["computeToken"] as? String, let device = config["deviceID"] as? String else { done(nil); return nil }
         var url = URLComponents()
         url.scheme = "http"
         url.host = ip.contains(":") ? "[\(ip)]" : ip
         url.port = port
         url.path = "/api/compute/" + (audio == nil ? "polish" : "dictate")
         let metadata = ["scene": "auto", "appName": "Mypeless Keyboard", "deviceName": UIDevice.current.name]
-        if audio != nil {
-            url.queryItems = metadata.map { URLQueryItem(name: $0.key, value: $0.value) } + [URLQueryItem(name: "format", value: "pcm16")]
+        if let action {
+            url.path = "/api/compute/shared-dictate"
+            url.queryItems = [URLQueryItem(name: "action", value: action)]
+            if let id { url.queryItems?.append(URLQueryItem(name: "sessionId", value: id)) }
+        } else if audio != nil {
+            url.queryItems = metadata.map { URLQueryItem(name: $0.key, value: $0.value) } + [URLQueryItem(name: "format", value: preview ? "preview-pcm16" : "pcm16")]
+            if preview { url.queryItems?.append(URLQueryItem(name: "preview", value: "1")) }
         }
-        guard let endpoint = url.url else { done(nil); return }
-        var request = URLRequest(url: endpoint, timeoutInterval: 45)
+        guard let endpoint = url.url else { done(nil); return nil }
+        var request = URLRequest(url: endpoint, timeoutInterval: action == "start" ? 3 : preview ? 6 : 45)
         request.httpMethod = "POST"
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.setValue(device, forHTTPHeaderField: "X-Mypeless-Device-ID")
         if let audio {
             request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
             request.httpBody = audio
-        } else {
+        } else if action == nil {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             var payload = metadata
             payload["text"] = text
             request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
         }
         let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: .main)
-        session.dataTask(with: request) { data, response, _ in
+        let task = session.dataTask(with: request) { data, response, _ in
             guard (response as? HTTPURLResponse)?.statusCode == 200, let data,
                   let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  json["ok"] as? Bool == true, let result = json["finalText"] as? String, !result.isEmpty else { done(nil); return }
-            done(result)
-        }.resume()
+                  json["ok"] as? Bool == true else { done(nil); return }
+            done(json)
+        }
+        task.resume()
         session.finishTasksAndInvalidate()
+        return task
     }
 }
 

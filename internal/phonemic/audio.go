@@ -59,6 +59,7 @@ func (s *Service) receivePCM(room *pairing, p *peer, dc *webrtc.DataChannel, dat
 		return
 	}
 	s.lastPCM = now
+	appendSharedPCM(room, p, samples, level, now)
 	s.state.Packets++
 	s.state.Level = level
 	for ch := range s.monitors {
