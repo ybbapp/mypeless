@@ -22,6 +22,10 @@ type levelStreamer interface {
 	StartWithLevel(context.Context, domain.ScreenCodec, int, func(domain.ScreenSample), func(domain.ScreenStreamStatus)) error
 }
 
+type zoomStreamer interface {
+	SetZoom(zoom float64, follow bool)
+}
+
 func (s *Service) reserveScreen(p *peer) error {
 	s.remote.mu.Lock()
 	probe, _ := s.remote.screen.streamer.(interface{ SupportsCodec(domain.ScreenCodec) bool })
@@ -145,7 +149,14 @@ func (s *Service) syncScreenLocked(current *peer) {
 }
 
 func sendScreenState(p *peer, available, permission bool, status domain.ScreenStreamStatus) {
-	data, _ := json.Marshal(map[string]any{"type": "screen-state", "active": status.Active, "available": available, "permission": permission, "codec": status.Codec, "width": status.Width, "height": status.Height, "fps": status.FPS, "tier": status.Tier})
+	if status.Zoom <= 0 {
+		status.Zoom = 1
+	}
+	data, _ := json.Marshal(map[string]any{
+		"type": "screen-state", "active": status.Active, "available": available, "permission": permission,
+		"codec": status.Codec, "width": status.Width, "height": status.Height, "fps": status.FPS, "tier": status.Tier,
+		"zoom": status.Zoom, "follow": status.FollowCursor,
+	})
 	_ = p.control.SendText(string(data))
 }
 
@@ -239,9 +250,18 @@ func (s *Service) dispatchScreen(room *pairing, p *peer, dc *webrtc.DataChannel,
 		} else {
 			screen.sendState()
 		}
-	case screen.cancel != nil:
+	case msg.Action == "zoom" && screen.cancel != nil:
+		if zoomer, ok := screen.streamer.(zoomStreamer); ok {
+			zoomer.SetZoom(msg.Zoom, msg.Follow)
+		} else {
+			screen.sendState()
+		}
+	case screen.cancel != nil || msg.Action == "zoom":
 		screen.sendState()
 	default:
+		if zoomer, ok := screen.streamer.(zoomStreamer); ok {
+			zoomer.SetZoom(msg.Zoom, msg.Follow)
+		}
 		s.startScreenLocked(p)
 	}
 }

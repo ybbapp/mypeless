@@ -13,6 +13,38 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
+func TestScreenZoomControl(t *testing.T) {
+	for _, test := range []struct {
+		fields string
+		zoom   float64
+		follow bool
+	}{
+		{`"action":"start"`, 1, false},
+		{`"action":"start","zoom":2.2`, 2.2, true},
+		{`"action":"start","zoom":3,"follow":false`, 3, false},
+		{`"action":"zoom","zoom":4`, 4, true},
+		{`"action":"zoom","zoom":1`, 1, false},
+	} {
+		msg, ok := parseControl([]byte(`{"type":"screen",` + test.fields + `}`))
+		if !ok || msg.Zoom != test.zoom || msg.Follow != test.follow {
+			t.Fatalf("%s: %+v, ok=%v", test.fields, msg, ok)
+		}
+	}
+	for _, value := range []string{"0.99", "4.01", "NaN", "Inf", "1e999", "null", `"2"`} {
+		for _, action := range []string{"start", "zoom"} {
+			data := fmt.Sprintf(`{"type":"screen","action":%q,"zoom":%s}`, action, value)
+			if _, ok := parseControl([]byte(data)); ok {
+				t.Fatal(data)
+			}
+		}
+	}
+	for _, fields := range []string{`"action":"zoom"`, `"action":"zoom","zoom":2,"follow":1`, `"action":"start","follow":null`, `"action":"stop","zoom":1`} {
+		if _, ok := parseControl([]byte(`{"type":"screen",` + fields + `}`)); ok {
+			t.Fatal(fields)
+		}
+	}
+}
+
 type fakeRemote struct {
 	calls   chan string
 	pending atomic.Bool

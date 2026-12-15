@@ -223,6 +223,8 @@ type remoteCommand struct {
 	Modifiers                   []domain.RemoteModifier
 	PID                         int
 	DX, DY                      float64
+	Zoom                        float64
+	Follow                      bool
 }
 
 type fields map[string]jsontext.Value
@@ -244,7 +246,23 @@ func parseControl(data []byte) (remoteCommand, bool) {
 	case "request-control", "cancel-control-request", "yield-control":
 		valid = true
 	case "screen":
-		valid = values.take("action", &msg.Action) && (msg.Action == "start" || msg.Action == "stop" || msg.Action == "keyframe")
+		if !values.take("action", &msg.Action) {
+			return msg, false
+		}
+		switch msg.Action {
+		case "stop", "keyframe":
+			valid = true
+		case "start", "zoom":
+			msg.Zoom = 1
+			if _, exists := values["zoom"]; exists || msg.Action == "zoom" {
+				if !values.take("zoom", &msg.Zoom) || !(msg.Zoom >= 1 && msg.Zoom <= 4) {
+					return msg, false
+				}
+			}
+			msg.Follow = msg.Zoom > 1
+			_, exists := values["follow"]
+			valid = !exists || values.take("follow", &msg.Follow)
+		}
 	case "screen-stats":
 		stats := &msg.Stats
 		valid = values.take("fps", &stats.FPS) && (stats.FPS == -1 || stats.FPS >= 0 && stats.FPS <= 240) &&

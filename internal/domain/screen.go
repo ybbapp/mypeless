@@ -27,6 +27,8 @@ type ScreenStreamStatus struct {
 	Active                   bool
 	Codec                    ScreenCodec
 	Width, Height, FPS, Tier int
+	Zoom                     float64
+	FollowCursor             bool
 }
 
 type ScreenStreamer interface {

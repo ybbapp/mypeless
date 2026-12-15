@@ -13,9 +13,15 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
+type cgRect struct{ X, Y, Width, Height float64 }
+type cgPoint struct{ X, Y float64 }
+
 var graphics struct {
 	preflight, request func() bool
 	main               func() uint32
+	event              func(uintptr) uintptr
+	location           func(uintptr) cgPoint
+	bounds             func(uint32) cgRect
 }
 
 var loadGraphics = sync.OnceValue(func() error {
@@ -26,6 +32,9 @@ var loadGraphics = sync.OnceValue(func() error {
 	purego.RegisterLibFunc(&graphics.preflight, handle, "CGPreflightScreenCaptureAccess")
 	purego.RegisterLibFunc(&graphics.request, handle, "CGRequestScreenCaptureAccess")
 	purego.RegisterLibFunc(&graphics.main, handle, "CGMainDisplayID")
+	purego.RegisterLibFunc(&graphics.event, handle, "CGEventCreate")
+	purego.RegisterLibFunc(&graphics.location, handle, "CGEventGetLocation")
+	purego.RegisterLibFunc(&graphics.bounds, handle, "CGDisplayBounds")
 	return nil
 })
 
@@ -80,6 +89,7 @@ var errCapture = errors.New("screen: capture unavailable")
 type streamer struct {
 	mu      sync.Mutex
 	current *capture
+	initial zoomCamera
 }
 
 type capture struct {
@@ -98,6 +108,9 @@ type capture struct {
 	onStatus         func(domain.ScreenStreamStatus)
 	cancel           func() bool
 	started          bool
+	camera           zoomCamera
+	origin           cgPoint
+	done             chan struct{}
 }
 
 func NewStreamer() domain.ScreenStreamer  { return &streamer{} }
@@ -140,10 +153,14 @@ func mainDisplay(ctx context.Context) (objc.ID, error) {
 	}
 }
 
-func configureStream(status domain.ScreenStreamStatus) objc.ID {
+func configureStream(status domain.ScreenStreamStatus, source rect, useSourceRect bool) objc.ID {
 	config := send[objc.ID](class("SCStreamConfiguration"), "new")
 	send[objc.ID](config, "setWidth:", status.Width)
 	send[objc.ID](config, "setHeight:", status.Height)
+	send[objc.ID](config, "setScalesToFit:", true)
+	if useSourceRect {
+		send[objc.ID](config, "setSourceRect:", cgRect(source))
+	}
 	send[objc.ID](config, "setPixelFormat:", uint32(0x34323076))
 	send[objc.ID](config, "setShowsCursor:", true)
 	send[objc.ID](config, "setQueueDepth:", 3)
@@ -182,6 +199,8 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 	if service.current != nil {
 		return domain.ErrBusy
 	}
+	camera := service.initial
+	service.initial = zoomCamera{}
 	if codec != domain.ScreenCodecHEVC && codec != domain.ScreenCodecH264 || onSample == nil || onStatus == nil {
 		return errCapture
 	}
@@ -208,6 +227,15 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 		run.policy.sent.record(time.Now())
 	}
 	run.status = run.policy.status(codec, run.width, run.height)
+	bounds := graphics.bounds(send[uint32](display, "displayID"))
+	run.origin = cgPoint{bounds.X, bounds.Y}
+	camera.width, camera.height = bounds.Width, bounds.Height
+	if camera.zoom == 0 {
+		camera.setZoom(1, false)
+	}
+	run.camera = camera
+	run.updateCamera(0)
+	run.status.Zoom, run.status.FollowCursor = camera.zoom, camera.follow
 	run.encoder, err = newEncoder(run.status, run.onSample, run.fail)
 	if err != nil {
 		return err
@@ -220,7 +248,7 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 	}()
 	filter := send[objc.ID](send[objc.ID](class("SCContentFilter"), "alloc"), "initWithDisplay:excludingWindows:", display, send[objc.ID](class("NSArray"), "array"))
 	defer release(filter)
-	config := configureStream(run.status)
+	config := configureStream(run.status, run.camera.applied, run.camera.cropped())
 	defer release(config)
 	run.delegate = send[objc.ID](captureAPI.delegate, "new")
 	run.queue = captureAPI.queue("app.mypeless.screen", 0)
@@ -234,9 +262,80 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 		return err
 	}
 	service.current = run
+	run.done = make(chan struct{})
+	go run.followCursor()
 	run.cancel = context.AfterFunc(ctx, func() { service.stop(run) })
 	onStatus(run.status)
 	return nil
+}
+
+func (run *capture) updateCamera(dt time.Duration) bool {
+	position := cgPoint{run.camera.width / 2, run.camera.height / 2}
+	if run.camera.cropped() {
+		if event := graphics.event(0); event != 0 {
+			position = graphics.location(event)
+			vt.release(event)
+			position.X -= run.origin.X
+			position.Y -= run.origin.Y
+		} else if run.camera.applied.Width != 0 {
+			return false
+		}
+	}
+	_, changed := run.camera.Update(position.X, position.Y, dt)
+	return changed
+}
+
+func (run *capture) reconfigure(status domain.ScreenStreamStatus) error {
+	defer autoreleasePool()()
+	config := configureStream(status, run.camera.applied, true)
+	defer release(config)
+	return run.command(context.Background(), "updateConfiguration:completionHandler:", config)
+}
+
+func (service *streamer) SetZoom(zoom float64, follow bool) {
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	run := service.current
+	if run == nil {
+		service.initial.setZoom(zoom, follow)
+		return
+	}
+	run.camera.setZoom(zoom, follow)
+	run.status.Zoom, run.status.FollowCursor = run.camera.zoom, follow
+	if run.updateCamera(0) {
+		if err := run.reconfigure(run.status); err != nil {
+			run.fail(err)
+			return
+		}
+	}
+	run.onStatus(run.status)
+}
+
+func (run *capture) followCursor() {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	last := time.Now()
+	for {
+		select {
+		case <-run.done:
+			return
+		case now := <-ticker.C:
+			run.owner.mu.Lock()
+			if run.owner.current != run {
+				run.owner.mu.Unlock()
+				return
+			}
+			if run.camera.cropped() && run.camera.follow && run.updateCamera(now.Sub(last)) {
+				if err := run.reconfigure(run.status); err != nil {
+					run.owner.mu.Unlock()
+					run.fail(err)
+					return
+				}
+			}
+			run.owner.mu.Unlock()
+			last = now
+		}
+	}
 }
 
 func screenFrame(self objc.ID, _ objc.SEL, stream objc.ID, buffer uintptr, kind int) {
@@ -357,6 +456,9 @@ func (service *streamer) stop(expected *capture) error {
 		return nil
 	}
 	service.current = nil
+	if run.done != nil {
+		close(run.done)
+	}
 	err := run.close()
 	run.onStatus(domain.ScreenStreamStatus{})
 	return err
@@ -394,15 +496,14 @@ func (service *streamer) UpdateStats(stats domain.ScreenClientStats) {
 
 func (run *capture) adjust() {
 	defer autoreleasePool()()
-	run.frames.Lock()
-	defer run.frames.Unlock()
 	next := run.policy.status(run.status.Codec, run.width, run.height)
-	config := configureStream(next)
-	defer release(config)
-	if err := run.command(context.Background(), "updateConfiguration:completionHandler:", config); err != nil {
+	next.Zoom, next.FollowCursor = run.status.Zoom, run.status.FollowCursor
+	if err := run.reconfigure(next); err != nil {
 		run.fail(err)
 		return
 	}
+	run.frames.Lock()
+	defer run.frames.Unlock()
 	if next.Width != run.status.Width || next.Height != run.status.Height {
 		replacement, err := newEncoder(next, run.onSample, run.fail)
 		if err != nil {

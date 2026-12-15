@@ -32,7 +32,7 @@ func (fake *fakeScreen) Start(ctx context.Context, codec domain.ScreenCodec, sam
 	if fake.starts.Add(1) == 1 && fake.failOnce {
 		return domain.ErrBusy
 	}
-	fake.status = domain.ScreenStreamStatus{Active: true, Codec: codec, Width: 1280, Height: 800, FPS: 24, Tier: 2}
+	fake.status = domain.ScreenStreamStatus{Active: true, Codec: codec, Width: 1280, Height: 800, FPS: 24, Tier: 2, Zoom: fake.status.Zoom, FollowCursor: fake.status.FollowCursor}
 	fake.notify = notify
 	notify(fake.status)
 	data := []byte{0, 0, 0, 1, 0x65, 1, 2, 3}
@@ -65,6 +65,13 @@ func (fake *fakeScreen) UpdateStats(stats domain.ScreenClientStats) {
 type negotiatedScreen struct {
 	*fakeScreen
 	level atomic.Int32
+}
+
+func (fake *negotiatedScreen) SetZoom(zoom float64, follow bool) {
+	fake.status.Zoom, fake.status.FollowCursor = zoom, follow
+	if fake.status.Active {
+		fake.notify(fake.status)
+	}
 }
 
 func (fake *negotiatedScreen) StartWithLevel(ctx context.Context, codec domain.ScreenCodec, level int, sample func(domain.ScreenSample), notify func(domain.ScreenStreamStatus)) error {
@@ -114,6 +121,8 @@ func TestScreenLoopback(t *testing.T) {
 				Type, Code, Codec             string
 				Active, Permission, Available bool
 				Width, Height, FPS, Tier      int
+				Zoom                          float64
+				Follow                        *bool
 			}
 			messages := make(chan packet, 32)
 			phone.control.OnMessage(func(data webrtc.DataChannelMessage) {
@@ -131,7 +140,7 @@ func TestScreenLoopback(t *testing.T) {
 			next := func() packet { t.Helper(); return receive(t, loop.ctx, messages) }
 			loop.send(t, signalMessage{Type: "ready"})
 			loop.negotiate(t, phone)
-			if msg := next(); msg.Type != "screen-state" || msg.Active || msg.Available != (codec != "legacy") || fake.starts.Load() != 0 {
+			if msg := next(); msg.Type != "screen-state" || msg.Active || msg.Available != (codec != "legacy") || fake.starts.Load() != 0 || msg.Zoom != 1 || msg.Follow == nil || *msg.Follow {
 				t.Fatal(msg)
 			}
 			send("start")
@@ -172,7 +181,12 @@ func TestScreenLoopback(t *testing.T) {
 				}
 				failedStops++
 			}
-			start()
+			if err := phone.control.SendText(`{"type":"screen","action":"start","zoom":2.2,"follow":false}`); err != nil {
+				t.Fatal(err)
+			}
+			if msg := next(); !msg.Active || msg.Zoom != 2.2 || msg.Follow == nil || *msg.Follow {
+				t.Fatal(msg)
+			}
 			if got := negotiated.level.Load(); got != wantLevel {
 				t.Fatalf("negotiated level %d, want %d", got, wantLevel)
 			}
@@ -200,10 +214,16 @@ func TestScreenLoopback(t *testing.T) {
 			receive(t, loop.ctx, fake.keys)
 			send("keyframe")
 			receive(t, loop.ctx, fake.keys)
+			if err := phone.control.SendText(`{"type":"screen","action":"zoom","zoom":3}`); err != nil {
+				t.Fatal(err)
+			}
+			if msg := next(); !msg.Active || msg.Zoom != 3 || msg.Follow == nil || !*msg.Follow || msg.Width != 1280 || msg.Height != 800 {
+				t.Fatal(msg)
+			}
 			if err := phone.control.SendText(`{"type":"screen-stats","fps":12,"dropped":1,"rttMs":91,"width":1280,"height":800}`); err != nil {
 				t.Fatal(err)
 			}
-			if msg := next(); msg.Tier != 1 || loop.svc.Snapshot().ScreenFPS != 18 {
+			if msg := next(); msg.Tier != 1 || loop.svc.Snapshot().ScreenFPS != 18 || msg.Zoom != 3 || msg.Follow == nil || !*msg.Follow {
 				t.Fatal(msg)
 			}
 			for index, stop := range []func(){func() { send("stop") }, loop.svc.StopScreenShare, func() { loop.svc.SetRemoteState(false, false) }} {
