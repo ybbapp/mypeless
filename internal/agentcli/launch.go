@@ -3,9 +3,11 @@ package agentcli
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
@@ -20,6 +22,8 @@ type LaunchResult struct {
 	AgentProvider, AgentPath, Terminal, Reason string
 }
 
+var tabSequence atomic.Uint64
+
 var apps = map[string]string{
 	"ghostty":  "/Applications/Ghostty.app",
 	"iterm":    "/Applications/iTerm.app",
@@ -30,12 +34,29 @@ func (manager Manager) Launch(ctx context.Context, cfg domain.AgentCLIConfig, re
 	if manager.statFn == nil {
 		manager = *NewManager()
 	}
+	switch cfg.LaunchMode {
+	case "herdr":
+		cfg.Terminal = "herdr"
+	case "terminal":
+	default:
+		if manager.runner == nil {
+			manager.runner = NewRunner(&manager)
+		}
+		started, fallback := manager.runner.Start(ctx, cfg, req, "manual", nil)
+		if fallback {
+			return LaunchResult{FallbackCopy: true, Reason: "not_installed"}
+		}
+		if !started {
+			return LaunchResult{Reason: "busy"}
+		}
+		return LaunchResult{Launched: true, AgentProvider: manager.runner.State().AgentProvider}
+	}
 	det := manager.detect(ctx, cfg, false)
 	argv, ok := BuildCommand(cfg, det, req.Prompt)
 	if !ok {
 		return LaunchResult{FallbackCopy: true, Reason: "not_installed"}
 	}
-	if len(det.AvailableTerminals) == 0 {
+	if len(det.AvailableTerminals) == 0 || cfg.LaunchMode == "herdr" && !slices.Contains(det.AvailableTerminals, "herdr") {
 		return LaunchResult{FallbackCopy: true, Reason: "no_terminal"}
 	}
 	terminal := cfg.Terminal
@@ -64,9 +85,11 @@ func (manager Manager) open(ctx context.Context, terminal string, argv []string,
 	}
 	if terminal == "herdr" {
 		payload := map[string]any{"argv": argv, "focus": true}
-		if req.Title != "" {
-			payload["name"] = req.Title
+		title := req.Title
+		if title == "" {
+			title = "Mypeless"
 		}
+		payload["name"] = fmt.Sprintf("%s · %s #%d", title, time.Now().Format("15:04:05"), tabSequence.Add(1))
 		if req.WorkDir != "" {
 			payload["folder"] = req.WorkDir
 		}

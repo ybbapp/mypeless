@@ -114,6 +114,7 @@ const (
 
 type Settings struct {
 	AgentCLI                 AgentCLIConfig   `json:"agentCli,omitempty"`
+	ProfileMaintenance       ProfileMaintenanceConfig `json:"profileMaintenance,omitempty"`
 	Sync                     SyncSettings     `json:"sync"`
 	DisablePhoneRemote       bool             `json:"disablePhoneRemote,omitempty"`
 	Language                 Language         `json:"language"`

@@ -89,7 +89,7 @@ func TestMissingAndRemoved(t *testing.T) {
 
 func TestNoTerminal(t *testing.T) {
 	manager := fake(fstest.MapFS{"bin/pi": {Mode: 0755}})
-	got := manager.Launch(context.Background(), domain.AgentCLIConfig{}, LaunchRequest{})
+	got := manager.Launch(context.Background(), domain.AgentCLIConfig{LaunchMode: "terminal"}, LaunchRequest{})
 	if got != (LaunchResult{FallbackCopy: true, Reason: "no_terminal"}) {
 		t.Fatal(got)
 	}
@@ -102,11 +102,20 @@ func TestHerdrWithoutOptionalFields(t *testing.T) {
 		got = args
 		return nil
 	}
-	if err := manager.open(context.Background(), "herdr", []string{"/bin/pi"}, LaunchRequest{}); err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(got, []string{"do", "tab.new", `{"argv":["/bin/pi"],"focus":true}`}) {
-		t.Fatal(got)
+	var previous string
+	for range 2 {
+		if err := manager.open(context.Background(), "herdr", []string{"/bin/pi"}, LaunchRequest{}); err != nil {
+			t.Fatal(err)
+		}
+		var payload map[string]any
+		if len(got) != 3 || got[0] != "do" || got[1] != "tab.new" || json.Unmarshal([]byte(got[2]), &payload) != nil {
+			t.Fatal(got)
+		}
+		name, _ := payload["name"].(string)
+		if !strings.HasPrefix(name, "Mypeless · ") || name == previous || payload["folder"] != nil || payload["focus"] != true {
+			t.Fatal(payload)
+		}
+		previous = name
 	}
 }
 
@@ -128,7 +137,11 @@ func TestTerminals(t *testing.T) {
 				}
 				called = true
 				if terminal == "herdr" {
-					encoded, _ := json.Marshal(map[string]any{"argv": []string{"/bin/pi", prompt}, "focus": true, "name": req.Title, "folder": req.WorkDir})
+					var tab struct{ Name string }
+					if len(args) != 3 || json.Unmarshal([]byte(args[2]), &tab) != nil || !strings.HasPrefix(tab.Name, req.Title+" · ") {
+						t.Fatal(args)
+					}
+					encoded, _ := json.Marshal(map[string]any{"argv": []string{"/bin/pi", prompt}, "focus": true, "name": tab.Name, "folder": req.WorkDir})
 					if path != "/bin/herdr-app" || !slices.Equal(args, []string{"do", "tab.new", string(encoded)}) {
 						t.Fatal(path, args)
 					}
@@ -151,7 +164,11 @@ func TestTerminals(t *testing.T) {
 				}
 				return nil
 			}
-			got := manager.Launch(context.Background(), domain.AgentCLIConfig{Terminal: "auto"}, req)
+			mode := "terminal"
+			if terminal == "herdr" {
+				mode = "herdr"
+			}
+			got := manager.Launch(context.Background(), domain.AgentCLIConfig{LaunchMode: mode, Terminal: "auto"}, req)
 			if !called || !got.Launched || got.Terminal != terminal || got.FallbackCopy {
 				t.Fatal(got)
 			}
