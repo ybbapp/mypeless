@@ -1,0 +1,161 @@
+package agentcli
+
+import (
+	"context"
+	"encoding/json"
+	"io/fs"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"testing/fstest"
+
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+const prompt = "中文 'hi' \"test\"\n`date` $(pwd); &"
+
+func fake(files fstest.MapFS) Manager {
+	return Manager{
+		home: "/home",
+		statFn: func(path string) (os.FileInfo, error) {
+			return fs.Stat(files, strings.TrimPrefix(path, "/"))
+		},
+		lookPath:   func(name string) (string, error) { return "/bin/" + name, nil },
+		execRunner: func(context.Context, string, ...string) error { panic("unexpected execution") },
+	}
+}
+
+func TestCommands(t *testing.T) {
+	if got := SplitArgs(`a\ b '' --opt="x y" 'c\d' "a\"b"`); !slices.Equal(got, []string{"a b", "", "--opt=x y", `c\d`, `a"b`}) {
+		t.Fatal(got)
+	}
+	for provider, flag := range map[string]string{"agy": "-i", "codex": "", "claude": "", "pi": "", "opencode": "--prompt", "gemini": "-i", "custom": ""} {
+		t.Run(provider, func(t *testing.T) {
+			manager := fake(fstest.MapFS{"bin/tool": {Mode: 0755}})
+			cfg := domain.AgentCLIConfig{Provider: provider, Command: "tool", ExtraArgs: `--model 'a b'`}
+			det := manager.Detect(cfg)
+			want := []string{"/bin/tool", "--model", "a b"}
+			if got, ok := BuildCommand(cfg, det, ""); !ok || !slices.Equal(got, want) {
+				t.Fatal(got)
+			}
+			if flag != "" {
+				want = append(want, flag)
+			}
+			if got, ok := BuildCommand(cfg, det, prompt); !ok || !slices.Equal(got, append(want, prompt)) {
+				t.Fatal(got)
+			}
+			if provider == "custom" {
+				cfg.ExtraArgs = `--input="{prompt}" {prompt}`
+				if got, ok := BuildCommand(cfg, det, prompt); !ok || !slices.Equal(got, []string{"/bin/tool", "--input=" + prompt, prompt}) {
+					t.Fatal(got)
+				}
+			}
+		})
+	}
+}
+
+func TestMissingAndRemoved(t *testing.T) {
+	files := fstest.MapFS{"bin/pi": {Mode: 0644}}
+	manager := fake(files)
+	cfg := domain.AgentCLIConfig{}
+	checkMissing := func(explicit bool) {
+		t.Helper()
+		if det := manager.Detect(cfg); det.Active != nil || det.MissingConfigured != explicit {
+			t.Fatal(det)
+		}
+		if got := manager.Launch(context.Background(), cfg, LaunchRequest{}); got != (LaunchResult{FallbackCopy: true, Reason: "not_installed"}) {
+			t.Fatal(got)
+		}
+	}
+	checkMissing(false)
+	files["home/.local/bin/pi"] = &fstest.MapFile{Mode: 0700}
+	files["opt/homebrew/bin/agy"] = &fstest.MapFile{Mode: 0755}
+	cfg.Provider = "auto"
+	if manager.Detect(cfg).Active.Provider != "agy" {
+		t.Fatal("priority")
+	}
+	delete(files, "opt/homebrew/bin/agy")
+	if manager.Detect(cfg).Active.Provider != "pi" {
+		t.Fatal("no auto switch")
+	}
+	cfg.Provider = "pi"
+	files["bin/codex"] = &fstest.MapFile{Mode: 0755}
+	delete(files, "home/.local/bin/pi")
+	checkMissing(true)
+	cfg.Provider = "custom"
+	checkMissing(true)
+}
+
+func TestNoTerminal(t *testing.T) {
+	manager := fake(fstest.MapFS{"bin/pi": {Mode: 0755}})
+	got := manager.Launch(context.Background(), domain.AgentCLIConfig{}, LaunchRequest{})
+	if got != (LaunchResult{FallbackCopy: true, Reason: "no_terminal"}) {
+		t.Fatal(got)
+	}
+}
+
+func TestHerdrWithoutOptionalFields(t *testing.T) {
+	manager := fake(fstest.MapFS{"bin/herdr-app": {Mode: 0755}})
+	var got []string
+	manager.execRunner = func(ctx context.Context, path string, args ...string) error {
+		got = args
+		return nil
+	}
+	if err := manager.open(context.Background(), "herdr", []string{"/bin/pi"}, LaunchRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []string{"do", "tab.new", `{"argv":["/bin/pi"],"focus":true}`}) {
+		t.Fatal(got)
+	}
+}
+
+func TestTerminals(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	files := fstest.MapFS{"bin/pi": {Mode: 0755}, "bin/herdr-app": {Mode: 0755}, "Applications/Ghostty.app": {Mode: fs.ModeDir}, "Applications/iTerm.app": {Mode: fs.ModeDir}}
+	files["System/Applications/Utilities/Terminal.app"] = &fstest.MapFile{Mode: fs.ModeDir}
+	manager := fake(files)
+	req := LaunchRequest{Title: "任务", WorkDir: "/tmp/a'b", Prompt: prompt}
+	for _, terminal := range []string{"herdr", "ghostty", "iterm", "terminal"} {
+		t.Run(terminal, func(t *testing.T) {
+			called := false
+			manager.execRunner = func(ctx context.Context, path string, args ...string) error {
+				if path == "/bin/herdr-app" && slices.Equal(args, []string{"ls"}) {
+					if terminal == "herdr" {
+						return nil
+					}
+					return os.ErrNotExist
+				}
+				called = true
+				if terminal == "herdr" {
+					encoded, _ := json.Marshal(map[string]any{"argv": []string{"/bin/pi", prompt}, "focus": true, "name": req.Title, "folder": req.WorkDir})
+					if path != "/bin/herdr-app" || !slices.Equal(args, []string{"do", "tab.new", string(encoded)}) {
+						t.Fatal(path, args)
+					}
+					return nil
+				}
+				file := args[len(args)-1]
+				want := []string{"-a", apps[terminal], file}
+				if terminal == "ghostty" {
+					want = []string{"-na", apps[terminal], "--args", "-e", file}
+				}
+				if path != "/usr/bin/open" || !slices.Equal(args, want) {
+					t.Fatal(path, args)
+				}
+				if info, err := os.Stat(file); err != nil || info.Mode().Perm() != 0700 {
+					t.Fatal(info, err)
+				}
+				data, err := os.ReadFile(file)
+				if err != nil || string(data) != "#!/bin/sh\n/bin/rm -f \"$0\"\ncd -- '/tmp/a'\\''b' || exit 1\nexec '/bin/pi' '中文 '\\''hi'\\'' \"test\"\n`date` $(pwd); &'\n" {
+					t.Fatal(string(data), err)
+				}
+				return nil
+			}
+			got := manager.Launch(context.Background(), domain.AgentCLIConfig{Terminal: "auto"}, req)
+			if !called || !got.Launched || got.Terminal != terminal || got.FallbackCopy {
+				t.Fatal(got)
+			}
+		})
+		delete(files, strings.TrimPrefix(apps[terminal], "/"))
+	}
+}
