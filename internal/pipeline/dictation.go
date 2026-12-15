@@ -159,6 +159,11 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 		autoStopOnSilence: shouldAutoStopOnSilence(settings, mode),
 	}
 	rec.options.Config = settings.STT
+	if c.deps.Profile != nil {
+		if _, err := c.deps.Profile.Reload(); err != nil {
+			log.Printf("reload profile: %v", err)
+		}
+	}
 	if c.deps.Vocabulary != nil {
 		rec.options.ContextualStrings = c.deps.Vocabulary.Hints(target)
 	}
@@ -177,7 +182,7 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 	if modelEndpoint(settings.LLM) == modelEndpoint(c.snapshot.Settings.LLM) {
 		settings.LLM.CachedModel = c.snapshot.Settings.LLM.CachedModel
 		rec.settings.LLM.CachedModel = settings.LLM.CachedModel
-		if strings.TrimSpace(settings.LLM.BaseURL) != "" {
+		if llmConfigured(settings.LLM) {
 			metadata.AIModel = effectiveLLMModel(settings.LLM)
 		}
 	}
@@ -608,7 +613,7 @@ func (c *Controller) runDictationPipeline(
 	// 2. Optional translation or AI polish.
 	var llmProvider, sceneID, sceneName string
 	var polishSuccessKey string
-	llmAvailable := c.deps.LLM != nil && strings.TrimSpace(settings.LLM.BaseURL) != ""
+	llmAvailable := c.deps.LLM != nil && llmConfigured(settings.LLM)
 	direct := false
 
 	if mode == domain.HotkeyTranslate {
@@ -661,8 +666,16 @@ func (c *Controller) runDictationPipeline(
 				styleRules = rl
 			}
 		}
-		resolvedScene, extraInst := scenes.Resolve(target, settings.DefaultSceneID, sceneList, styleRules, settings.ContextAdaptation)
-		combinedInst := joinInstructions(settings.PolishInstructions, extraInst)
+		var resolvedScene domain.Scene
+		var combinedInst, source string
+		if c.deps.Profile != nil {
+			resolvedScene, combinedInst, source = c.deps.Profile.ResolvePolish(target, settings.DefaultSceneID, sceneList, styleRules, settings.ContextAdaptation)
+		} else {
+			resolvedScene, combinedInst = scenes.Resolve(target, settings.DefaultSceneID, sceneList, styleRules, settings.ContextAdaptation)
+		}
+		if source == "" {
+			combinedInst = joinInstructions(settings.PolishInstructions, combinedInst)
+		}
 
 		if shouldFastPathPolish(rawText, mode, resolvedScene, combinedInst, settings, target) {
 			direct = true

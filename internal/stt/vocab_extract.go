@@ -316,6 +316,9 @@ func (v *Vocabulary) SetCorrection(from, to string, pinned bool) error {
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if err := v.syncMarkdown(); err != nil {
+		return err
+	}
 	next := v.state.clone()
 	now := time.Now().UnixNano()
 	if pinned {

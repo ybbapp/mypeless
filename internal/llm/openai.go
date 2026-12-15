@@ -10,13 +10,17 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/scenes"
+	"github.com/ybbapp/mypeless/internal/stt"
 )
 
 var (
@@ -35,6 +39,10 @@ var _ domain.StreamingLLMClient = (*OpenAIClient)(nil)
 // Option configures an OpenAIClient.
 type Option func(*OpenAIClient)
 
+func WithOMLXMode(mode func(context.Context) string) Option {
+	return func(client *OpenAIClient) { client.omlxMode = mode }
+}
+
 // WithHTTPClient injects a custom *http.Client (for timeouts, proxies, or tests).
 func WithHTTPClient(client *http.Client) Option {
 	return func(c *OpenAIClient) {
@@ -46,6 +54,7 @@ func WithHTTPClient(client *http.Client) Option {
 
 // OpenAIClient implements domain.LLMClient against OpenAI-compatible HTTP APIs.
 type OpenAIClient struct {
+	omlxMode   func(context.Context) string
 	secrets    domain.SecretStore
 	httpClient *http.Client
 }
@@ -80,10 +89,11 @@ type chatMessage struct {
 }
 
 type chatCompletionRequest struct {
-	Model     string        `json:"model"`
-	Messages  []chatMessage `json:"messages"`
-	MaxTokens int           `json:"max_tokens,omitempty"`
-	Stream    bool          `json:"stream,omitempty"`
+	Template  map[string]bool `json:"chat_template_kwargs,omitempty"`
+	Model     string          `json:"model"`
+	Messages  []chatMessage   `json:"messages"`
+	MaxTokens int             `json:"max_tokens,omitempty"`
+	Stream    bool            `json:"stream,omitempty"`
 }
 
 type chatCompletionResponse struct {
@@ -102,7 +112,8 @@ type chatCompletionEvent struct {
 
 type modelsResponse struct {
 	Data []struct {
-		ID string `json:"id"`
+		ID        string `json:"id"`
+		ModelType string `json:"model_type"`
 	} `json:"data"`
 	Error *apiErrorPayload `json:"error,omitempty"`
 }
@@ -209,7 +220,7 @@ func (c *OpenAIClient) TestConnection(ctx context.Context, config domain.LLMConf
 
 // ListModels retrieves available model IDs from GET /models.
 func (c *OpenAIClient) ListModels(ctx context.Context, config domain.LLMConfig) ([]string, error) {
-	baseURL, apiKey, err := c.prepareConfig(ctx, config, false)
+	baseURL, apiKey, omlx, err := c.prepareConfig(ctx, config, false)
 	if err != nil {
 		return nil, err
 	}
@@ -237,6 +248,13 @@ func (c *OpenAIClient) ListModels(ctx context.Context, config domain.LLMConfig) 
 
 	models := make([]string, 0, len(decoded.Data))
 	for _, m := range decoded.Data {
+		if omlx {
+			switch strings.ToLower(strings.TrimSpace(m.ModelType)) {
+			case "", "llm", "vlm":
+			default:
+				continue
+			}
+		}
 		id := strings.TrimSpace(m.ID)
 		if id != "" {
 			models = append(models, id)
@@ -253,7 +271,7 @@ func (c *OpenAIClient) requestChat(ctx context.Context, config domain.LLMConfig,
 	if strings.TrimSpace(config.Model) == "" {
 		config.Model = config.CachedModel
 	}
-	baseURL, apiKey, err := c.prepareConfig(ctx, config, true)
+	baseURL, apiKey, omlx, err := c.prepareConfig(ctx, config, true)
 	if err != nil {
 		return "", err
 	}
@@ -266,6 +284,9 @@ func (c *OpenAIClient) requestChat(ctx context.Context, config domain.LLMConfig,
 		Messages:  messages,
 		MaxTokens: maxTokens,
 		Stream:    stream,
+	}
+	if omlx {
+		payload.Template = map[string]bool{"enable_thinking": false}
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
@@ -303,16 +324,45 @@ func (c *OpenAIClient) requestChat(ctx context.Context, config domain.LLMConfig,
 	if len(decoded.Choices) == 0 {
 		return "", fmt.Errorf("%w: empty choices in completion response", ErrUpstream)
 	}
-	text := strings.TrimSpace(decoded.Choices[0].Message.Content)
+	text := cleanThinking(decoded.Choices[0].Message.Content)
 	if onDelta != nil && text != "" {
 		onDelta(text)
 	}
 	return text, nil
 }
 
+var thinking = regexp.MustCompile(`(?s)<think>.*?</think>`)
+
+func cleanThinking(text string) string { return strings.TrimSpace(thinking.ReplaceAllString(text, "")) }
+
+func emitVisible(text string, emit func(string)) int {
+	const start, end = "<think>", "</think>"
+	for text != "" {
+		if strings.HasPrefix(text, start) {
+			_, rest, complete := strings.Cut(text, end)
+			if !complete {
+				break
+			}
+			text = rest
+			continue
+		}
+		if strings.HasPrefix(start, text) {
+			break
+		}
+		next := strings.IndexByte(text[1:], '<') + 1
+		if next == 0 {
+			next = len(text)
+		}
+		emit(text[:next])
+		text = text[next:]
+	}
+	return len(text)
+}
+
 func readChatStream(ctx context.Context, resp *http.Response, apiKey string, onDelta func(string)) (string, error) {
 	reader := bufio.NewReader(resp.Body)
 	var event, text strings.Builder
+	pending := 0
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", err
@@ -332,7 +382,10 @@ func readChatStream(ctx context.Context, resp *http.Response, apiKey string, onD
 			data := strings.TrimSpace(event.String())
 			event.Reset()
 			if data == "[DONE]" {
-				return strings.TrimSpace(text.String()), nil
+				if onDelta != nil && pending > 0 {
+					onDelta(text.String()[text.Len()-pending:])
+				}
+				return cleanThinking(text.String()), nil
 			}
 			if data != "" {
 				var chunk chatCompletionEvent
@@ -346,7 +399,7 @@ func readChatStream(ctx context.Context, resp *http.Response, apiKey string, onD
 					delta := chunk.Choices[0].Delta.Content
 					text.WriteString(delta)
 					if onDelta != nil {
-						onDelta(delta)
+						pending = emitVisible(text.String()[text.Len()-len(delta)-pending:], onDelta)
 					}
 				}
 			}
@@ -402,62 +455,101 @@ func shouldTryV1Fallback(baseURL string) bool {
 	return p == "" || (!strings.HasSuffix(p, "/v1") && !strings.Contains(p, "/v1/"))
 }
 
-func (c *OpenAIClient) prepareConfig(ctx context.Context, config domain.LLMConfig, requireModel bool) (baseURL, apiKey string, err error) {
+func (c *OpenAIClient) prepareConfig(ctx context.Context, config domain.LLMConfig, requireModel bool) (baseURL, apiKey string, omlx bool, err error) {
 	rawBase := strings.TrimSpace(config.BaseURL)
-	if rawBase == "" {
-		return "", "", fmt.Errorf("%w: base URL is required", domain.ErrInvalidConfig)
-	}
+	omlx = strings.EqualFold(strings.TrimSpace(config.Provider), "omlx")
 	parsed, err := url.Parse(rawBase)
+	var localKey func() string
+	if rawBase == "" && omlx || err == nil && isLocalHost(parsed.Hostname()) {
+		managed, port, key := stt.LocalOMLX()
+		if rawBase == "" {
+			selected := port
+			if managed.Port != 0 && c.preferManaged(ctx, managed) {
+				selected = managed.Port
+			}
+			rawBase = fmt.Sprintf("http://127.0.0.1:%d/v1", selected)
+			parsed, err = url.Parse(rawBase)
+		}
+		if managed.Port != 0 && parsed.Port() == strconv.Itoa(managed.Port) {
+			apiKey, omlx = managed.APIKey, true
+		} else if parsed.Port() == strconv.Itoa(port) {
+			localKey, omlx = key, true
+		}
+	}
+	if rawBase == "" {
+		return "", "", false, fmt.Errorf("%w: base URL is required", domain.ErrInvalidConfig)
+	}
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
-		return "", "", fmt.Errorf("%w: invalid base URL", domain.ErrInvalidConfig)
+		return "", "", false, fmt.Errorf("%w: invalid base URL", domain.ErrInvalidConfig)
 	}
 	baseURL = strings.TrimRight(rawBase, "/")
 
 	if requireModel && strings.TrimSpace(config.Model) == "" {
-		return "", "", fmt.Errorf("%w: model is required", domain.ErrInvalidConfig)
+		return "", "", false, fmt.Errorf("%w: model is required", domain.ErrInvalidConfig)
 	}
+	if apiKey != "" {
+		return baseURL, apiKey, omlx, nil
+	}
+	apiKey, err = c.credential(ctx, config, isLocalHost(parsed.Hostname()))
+	if err == nil && apiKey == "" && localKey != nil {
+		apiKey = localKey()
+	}
+	return baseURL, apiKey, omlx, err
+}
 
-	isLocal := isLocalHost(parsed.Hostname())
+func (c *OpenAIClient) preferManaged(ctx context.Context, managed stt.OMLXManagedConfig) bool {
+	mode := ""
+	if c.omlxMode != nil {
+		mode = c.omlxMode(ctx)
+	}
+	if mode == "managed" || mode == "" && managed.AutoStart {
+		return true
+	}
+	dialer := net.Dialer{Timeout: 150 * time.Millisecond}
+	conn, err := dialer.DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", managed.Port))
+	if err != nil {
+		return false
+	}
+	conn.Close()
+	return true
+}
+
+func (c *OpenAIClient) credential(ctx context.Context, config domain.LLMConfig, isLocal bool) (string, error) {
 	credKey := strings.TrimSpace(config.CredentialKey)
 	if credKey == "" {
 		if !isLocal {
-			return "", "", fmt.Errorf("%w: credential key is required for remote endpoint", domain.ErrInvalidConfig)
+			return "", fmt.Errorf("%w: credential key is required for remote endpoint", domain.ErrInvalidConfig)
 		}
-		return baseURL, "", nil
+		return "", nil
 	}
 
 	if c.secrets == nil {
 		if isLocal {
-			return baseURL, "", nil
+			return "", nil
 		}
-		return "", "", fmt.Errorf("%w: secret store unavailable", domain.ErrInvalidConfig)
+		return "", fmt.Errorf("%w: secret store unavailable", domain.ErrInvalidConfig)
 	}
 
 	rawKey, err := c.secrets.Get(ctx, credKey)
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
 			if isLocal {
-				return baseURL, "", nil
+				return "", nil
 			}
-			return "", "", fmt.Errorf("%w: credential %q not found", domain.ErrInvalidConfig, credKey)
+			return "", fmt.Errorf("%w: credential %q not found", domain.ErrInvalidConfig, credKey)
 		}
-		return "", "", fmt.Errorf("read credential: %w", err)
+		return "", fmt.Errorf("read credential: %w", err)
 	}
 
-	apiKey = strings.TrimSpace(string(rawKey))
+	apiKey := strings.TrimSpace(string(rawKey))
 	if apiKey == "" && !isLocal {
-		return "", "", fmt.Errorf("%w: empty credential %q", domain.ErrInvalidConfig, credKey)
+		return "", fmt.Errorf("%w: empty credential %q", domain.ErrInvalidConfig, credKey)
 	}
-	return baseURL, apiKey, nil
+	return apiKey, nil
 }
 
 func isLocalHost(host string) bool {
-	switch strings.ToLower(strings.TrimSpace(host)) {
-	case "localhost", "127.0.0.1", "::1":
-		return true
-	default:
-		return false
-	}
+	return strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
 }
 
 func mapRole(role domain.CompletionRole) string {

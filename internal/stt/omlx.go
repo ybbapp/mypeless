@@ -95,6 +95,15 @@ func readLocalOMLXAPIKey(omlxDir string) string {
 	return strings.TrimSpace(string(raw))
 }
 
+func LocalOMLX() (managed OMLXManagedConfig, port int, key func() string) {
+	dir := (&OMLX{}).omlxDir()
+	cfg, err := readManagedFile(filepath.Dir(dir))
+	if err == nil && cfg.Port > 0 && cfg.Port <= 65535 && strings.TrimSpace(cfg.APIKey) != "" {
+		managed = cfg
+	}
+	return managed, readOMLXPort(dir), func() string { return readLocalOMLXAPIKey(dir) }
+}
+
 func (e *OMLX) connection(ctx context.Context, config domain.STTConfig) (*url.URL, http.Header, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/profile"
 )
 
 const (
@@ -27,6 +28,7 @@ var _ domain.Controller = (*Controller)(nil)
 
 // Deps injects external ports and optional runtime hooks into Controller.
 type Deps struct {
+	Profile              *profile.Store
 	Vocabulary           domain.Vocabulary
 	TailDrainDelay       time.Duration
 	Store                domain.Store

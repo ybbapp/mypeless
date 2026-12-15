@@ -110,6 +110,9 @@ func writeVocabulary(path string, data localVocabulary) error {
 }
 
 func (v *Vocabulary) save(next VocabularySnapshot) error {
+	if err := v.markdown.write(next); err != nil {
+		return err
+	}
 	if err := writeVocabulary(v.path, localVocabulary{next, v.deviceID}); err != nil {
 		return err
 	}
@@ -223,6 +226,9 @@ func (v *Vocabulary) ImportAndMerge(other VocabularySnapshot) error {
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if err := v.syncMarkdown(); err != nil {
+		return err
+	}
 	next := v.state.clone()
 	if !next.Merge(other) && !v.dirty {
 		return nil

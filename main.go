@@ -18,6 +18,7 @@ import (
 	"github.com/ybbapp/mypeless/internal/native"
 	"github.com/ybbapp/mypeless/internal/phonemic"
 	"github.com/ybbapp/mypeless/internal/pipeline"
+	"github.com/ybbapp/mypeless/internal/profile"
 	"github.com/ybbapp/mypeless/internal/screen"
 	"github.com/ybbapp/mypeless/internal/storage"
 	"github.com/ybbapp/mypeless/internal/stt"
@@ -110,16 +111,29 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		vocabulary = words
 		vocabStore = words
 	}
+	profileStore := profile.NewStore("")
+	settings, settingsErr := store.LoadSettings(ctx)
+	rules, rulesErr := store.ListAppStyleRules(ctx)
+	if settingsErr != nil || rulesErr != nil || vocabStore == nil {
+		log.Printf("skip profile migration: settings=%v rules=%v vocabulary available=%t", settingsErr, rulesErr, vocabStore != nil)
+		profileStore = nil
+	} else if err := profileStore.EnsureInitialized(settings.PolishInstructions, vocabStore, rules); err != nil {
+		log.Printf("profile unavailable: %v", err)
+	}
 	engine := cloudsync.NewEngine(store, cloudsync.NewFS(""), secrets)
 	ctrl := pipeline.NewController(pipeline.Deps{
+		Profile:        profileStore,
 		Vocabulary:     vocabulary,
 		TailDrainDelay: 150 * time.Millisecond,
 		Store:          store, Secrets: secrets,
-		Audio:            phonemic.NewRouterRecorder(localAudio, phoneMic),
-		Hotkeys:          hotkey.NewManager(),
-		Native:           bridge,
-		STT:              stt.NewRegistry(secrets),
-		LLM:              llm.NewOpenAIClient(secrets),
+		Audio:   phonemic.NewRouterRecorder(localAudio, phoneMic),
+		Hotkeys: hotkey.NewManager(),
+		Native:  bridge,
+		STT:     stt.NewRegistry(secrets),
+		LLM: llm.NewOpenAIClient(secrets, llm.WithOMLXMode(func(ctx context.Context) string {
+			current, _ := store.LoadSettings(ctx)
+			return current.STT.OMLXMode
+		})),
 		SaveHistoryAudio: historyAudio.Save,
 		OnOpenAtLoginChanged: func(enabled bool) error {
 			return setOpenAtLogin(app, enabled)

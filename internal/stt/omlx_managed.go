@@ -109,6 +109,17 @@ func checkManagedDir(home string) error {
 }
 
 func readManaged(home string) (OMLXManagedConfig, error) {
+	cfg, err := readManagedFile(home)
+	if err != nil {
+		return OMLXManagedConfig{}, err
+	}
+	if err := cfg.validate(); err != nil {
+		return OMLXManagedConfig{}, err
+	}
+	return cfg, nil
+}
+
+func readManagedFile(home string) (OMLXManagedConfig, error) {
 	var cfg OMLXManagedConfig
 	if err := checkManagedDir(home); err != nil {
 		return cfg, err
@@ -118,9 +129,6 @@ func readManaged(home string) (OMLXManagedConfig, error) {
 		return cfg, err
 	}
 	if err = json.Unmarshal(raw, &cfg); err != nil {
-		return OMLXManagedConfig{}, err
-	}
-	if err := cfg.validate(); err != nil {
 		return OMLXManagedConfig{}, err
 	}
 	return cfg, nil

@@ -3,16 +3,66 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/profile"
 	"github.com/ybbapp/mypeless/internal/storage"
 	"github.com/ybbapp/mypeless/internal/stt"
 )
+
+func TestProfileDictationReload(t *testing.T) {
+	dir := t.TempDir()
+	words, err := stt.OpenVocabulary(filepath.Join(dir, "words.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := profile.NewStore(dir)
+	if err := store.EnsureInitialized("old", words, nil); err != nil {
+		t.Fatal(err)
+	}
+	requests := make(chan domain.PolishRequest, 1)
+	client := &fakePolishClient{polish: func(_ context.Context, req domain.PolishRequest) (string, error) {
+		requests <- req
+		return "你好", nil
+	}}
+	options := make(chan domain.TranscribeOptions, 1)
+	engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(_ context.Context, _ domain.AudioBuffer, opts domain.TranscribeOptions) (domain.Transcription, error) {
+		options <- opts
+		return domain.Transcription{Text: "你好"}, nil
+	}}
+	native := &fakeNative{activeApp: domain.ActiveAppContext{AppName: "WeChat"}}
+	ctrl, sub := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: native, LLM: client, Vocabulary: words, Profile: store}, engine, func(settings *domain.Settings) {
+		settings.AutoPolish = true
+		settings.DisablePolishFastPath = true
+		settings.LLM = domain.LLMConfig{Provider: "omlx", Model: "text"}
+	})
+	for _, word := range []string{"FirstTerm", "SecondTerm"} {
+		for name, text := range map[string]string{"polish.md": "global " + word, "vocabulary.md": "## 固定词表\n- " + word, "scenes/wechat.md": "---\napps: [WeChat]\n---\nstyle " + word} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+			t.Fatal(err)
+		}
+		if err := ctrl.StopRecording(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		awaitPhase(t, sub, domain.CapsuleSuccess)
+		req := awaitValue(t, requests)
+		opts := awaitValue(t, options)
+		if !strings.Contains(req.Instructions, "global "+word) || !strings.Contains(req.Instructions, "style "+word) || !slices.Contains(opts.ContextualStrings, word) {
+			t.Fatal(req.Instructions, opts.ContextualStrings)
+		}
+	}
+}
 
 func TestPersonalVocabularyDictation(t *testing.T) {
 	const raw, corrected = "打开剪切吧", "打开剪贴板"
