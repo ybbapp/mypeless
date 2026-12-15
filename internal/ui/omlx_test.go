@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
@@ -25,6 +26,7 @@ type fakeOMLXService struct {
 	importBaseURL      string
 	importAPIKey       string
 	importErr          error
+	startErr           error
 	installCalls       int
 	startManagedCalls  int
 	stopManagedCalls   int
@@ -39,6 +41,7 @@ type fakeOMLXService struct {
 	deleteCalls        []fakeOMLXCall
 	unloadCalls        []fakeOMLXCall
 	afterInstall       *stt.OMLXStatus
+	installGate        chan struct{}
 	onDetect           func(baseURL, credKey string) stt.OMLXStatus
 }
 
@@ -86,6 +89,9 @@ func (f *fakeOMLXService) StartManagedServer(_ context.Context) (stt.OMLXManaged
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.startManagedCalls++
+	if f.startErr != nil {
+		return stt.OMLXManagedConfig{}, f.startErr
+	}
 	f.status.ManagedRunning = true
 	f.status.Running = true
 	if f.status.ManagedPID == 0 {
@@ -129,9 +135,13 @@ func (f *fakeOMLXService) InstallSystemOMLX(_ context.Context, onProgress func(s
 	f.mu.Lock()
 	f.installCalls++
 	next := f.afterInstall
+	gate := f.installGate
 	f.mu.Unlock()
 	if onProgress != nil {
-		onProgress(stt.OMLXProgress{Stage: "download", Detail: "oMLX.dmg (50%)", Percent: 50})
+		onProgress(stt.OMLXProgress{Stage: "download", Detail: "正在下载 oMLX.dmg (50%)", Percent: 50})
+	}
+	if gate != nil {
+		<-gate
 	}
 	if next != nil {
 		f.mu.Lock()
@@ -197,210 +207,7 @@ func replaceInputText(t *testing.T, tt *mygoui.Tester, label, value string) {
 	tt.Type(value)
 }
 
-func TestSettingsOMLXNotInstalledSystemGuideAndInstall(t *testing.T) {
-	ctrl := newFakeController(true)
-	ctrl.snap.Settings.Language = domain.LanguageChinese
-	ctrl.snap.Settings.STT = domain.STTConfig{Provider: domain.STTAppleSpeech, RequireOnDevice: true}
-
-	mc := stt.OMLXManagedConfig{
-		Port:               18765,
-		APIKey:             "managed-secret-1234",
-		ModelDir:           "/Users/tester/.omlx/models",
-		IdleTimeoutSeconds: 60,
-		AutoStart:          true,
-	}
-	omlx := &fakeOMLXService{
-		managedCfg: mc,
-		status: stt.OMLXStatus{
-			SupportedPlatform: true,
-			Installed:         false,
-			CLIPath:           "",
-			ManagedRunning:    false,
-			ManagedConfig:     mc,
-			ManagedBaseURL:    "http://127.0.0.1:18765/v1",
-			ManagedLogPath:    "/Users/tester/Library/Application Support/Mypeless/omlx/logs/mypeless-managed.log",
-		},
-		afterInstall: &stt.OMLXStatus{
-			SupportedPlatform: true,
-			Installed:         true,
-			InstallPath:       "/Applications/oMLX.app",
-			CLIPath:           "/Applications/oMLX.app/Contents/MacOS/omlx-cli",
-			ManagedRunning:    true,
-			ManagedPID:        43210,
-			ManagedBaseURL:    "http://127.0.0.1:18765/v1",
-			ManagedConfig:     mc,
-			ManagedLogPath:    "/Users/tester/Library/Application Support/Mypeless/omlx/logs/mypeless-managed.log",
-			Running:           true,
-			BaseURL:           "http://127.0.0.1:18765/v1",
-			STTModels:         []stt.OMLXModelInfo{{ID: "Qwen3-ASR-1.7B-4bit", ModelType: "audio_stt", SizeBytes: 1610612736}},
-			AllModels:         []stt.OMLXModelInfo{{ID: "Qwen3-ASR-1.7B-4bit", ModelType: "audio_stt", SizeBytes: 1610612736}},
-		},
-	}
-
-	var clip []string
-	var clipMu sync.Mutex
-	opts := newTestOptions(ctrl, PageSettings, nil)
-	opts.OMLX = omlx
-	opts.ClipboardWriter = func(s string) {
-		clipMu.Lock()
-		clip = append(clip, s)
-		clipMu.Unlock()
-	}
-	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1020, 1400)
-
-	// Switch from Apple Speech callout into oMLX managed mode.
-	waitFor(t, tt, "omlx recommendation button", func() bool {
-		return tt.HasText("切换到本机 oMLX")
-	})
-	if err := tt.Click("切换到本机 oMLX"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "system oMLX install guide", func() bool {
-		return tt.HasText("安装依赖软件 oMLX") && tt.HasText("了解 oMLX (omlx.ai)") && tt.HasText("复制 AI 安装指令")
-	})
-
-	// Copy AI Install Instructions copies a concrete setup prompt.
-	if err := tt.Click("复制 AI 安装指令"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "copied AI install instructions", func() bool {
-		clipMu.Lock()
-		defer clipMu.Unlock()
-		return len(clip) > 0 && strings.Contains(clip[len(clip)-1], "jundot/omlx")
-	})
-
-	// Click install button runs InstallSystemOMLX, starts managed server, and persists managed oMLX settings.
-	if err := tt.Click("安装依赖软件 oMLX"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "install + start managed + persist settings", func() bool {
-		omlx.mu.Lock()
-		installed := omlx.installCalls == 1 && omlx.startManagedCalls == 1
-		omlx.mu.Unlock()
-		ctrl.mu.Lock()
-		saved := len(ctrl.updateSettingsCall) > 0 &&
-			ctrl.updateSettingsCall[len(ctrl.updateSettingsCall)-1].STT.Provider == domain.STTOMLX &&
-			ctrl.updateSettingsCall[len(ctrl.updateSettingsCall)-1].STT.OMLXMode == "managed"
-		ctrl.mu.Unlock()
-		return installed && saved && tt.HasText("托管服务运行中") && tt.HasText("PID 43210")
-	})
-	assertNoReactiveBugs(t, tt)
-}
-
-func TestSettingsOMLXDualModeAndSystemReuseImport(t *testing.T) {
-	ctrl := newFakeController(true)
-	ctrl.snap.Settings.Language = domain.LanguageChinese
-	ctrl.snap.Settings.STT = domain.STTConfig{
-		Provider: domain.STTOMLX,
-		OMLXMode: "managed",
-		Model:    "Qwen3-ASR-1.7B-4bit",
-	}
-
-	mc := stt.OMLXManagedConfig{
-		Port:               18765,
-		APIKey:             "managed-key-abcd",
-		ModelDir:           "/Users/tester/.omlx/models",
-		IdleTimeoutSeconds: 60,
-		AutoStart:          true,
-	}
-	omlx := &fakeOMLXService{
-		managedCfg:    mc,
-		importBaseURL: "http://127.0.0.1:8000/v1",
-		importAPIKey:  "sys-omlx-secret",
-	}
-	omlx.onDetect = func(baseURL, _ string) stt.OMLXStatus {
-		if baseURL == "http://127.0.0.1:8000/v1" {
-			return stt.OMLXStatus{
-				SupportedPlatform:  true,
-				Installed:          true,
-				InstallPath:        "/Applications/oMLX.app",
-				CLIPath:            "/Applications/oMLX.app/Contents/MacOS/omlx-cli",
-				ManagedRunning:     false,
-				ManagedBaseURL:     "http://127.0.0.1:18765/v1",
-				ManagedConfig:      mc,
-				SystemOMLXDetected: true,
-				SystemOMLXBaseURL:  "http://127.0.0.1:8000/v1",
-				SystemOMLXHasKey:   true,
-				Running:            true,
-				BaseURL:            "http://127.0.0.1:8000/v1",
-				STTModels:          []stt.OMLXModelInfo{{ID: "Qwen3-ASR-1.7B-4bit", ModelType: "audio_stt"}},
-				AllModels:          []stt.OMLXModelInfo{{ID: "Qwen3-ASR-1.7B-4bit", ModelType: "audio_stt"}},
-			}
-		}
-		return stt.OMLXStatus{
-			SupportedPlatform:  true,
-			Installed:          true,
-			InstallPath:        "/Applications/oMLX.app",
-			CLIPath:            "/Applications/oMLX.app/Contents/MacOS/omlx-cli",
-			ManagedRunning:     false,
-			ManagedBaseURL:     "http://127.0.0.1:18765/v1",
-			ManagedConfig:      mc,
-			SystemOMLXDetected: true,
-			SystemOMLXBaseURL:  "http://127.0.0.1:8000/v1",
-			SystemOMLXHasKey:   true,
-			Running:            false,
-			BaseURL:            baseURL,
-		}
-	}
-
-	opts := newTestOptions(ctrl, PageSettings, nil)
-	opts.OMLX = omlx
-	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1020, 1400)
-
-	// In managed mode with system oMLX running, friendly guidance banner offers 1-click reuse.
-	waitFor(t, tt, "system oMLX reuse banner", func() bool {
-		return tt.HasText("复用已有 oMLX") && tt.HasText("检测到本机已有 oMLX（http://127.0.0.1:8000/v1）")
-	})
-
-	if err := tt.Click("复用已有 oMLX"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "reused system oMLX in external mode", func() bool {
-		omlx.mu.Lock()
-		imported := omlx.importCalls == 1
-		omlx.mu.Unlock()
-		ctrl.mu.Lock()
-		keyStored := string(ctrl.secrets["stt.omlx"]) == "sys-omlx-secret"
-		savedExternal := len(ctrl.updateSettingsCall) > 0 &&
-			ctrl.updateSettingsCall[len(ctrl.updateSettingsCall)-1].STT.OMLXMode == "external" &&
-			ctrl.updateSettingsCall[len(ctrl.updateSettingsCall)-1].STT.BaseURL == "http://127.0.0.1:8000/v1"
-		ctrl.mu.Unlock()
-		return imported && keyStored && savedExternal && tt.HasText("已连接 oMLX") && tt.HasText("一键读取本机 ~/.omlx 配置")
-	})
-
-	// Switch back to Managed mode via segmented control.
-	if err := tt.Click("Mypeless 托管服务"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "switched back to managed mode", func() bool {
-		return tt.HasText("托管服务已停止") && tt.HasText("托管服务配置")
-	})
-
-	// Switch back to External mode and simulate port conflict warning.
-	omlx.mu.Lock()
-	omlx.onDetect = func(baseURL, _ string) stt.OMLXStatus {
-		return stt.OMLXStatus{
-			SupportedPlatform: true,
-			Installed:         true,
-			CLIPath:           "/Applications/oMLX.app/Contents/MacOS/omlx-cli",
-			ManagedConfig:     mc,
-			ManagedBaseURL:    "http://127.0.0.1:18765/v1",
-			PortConflict:      true,
-			BaseURL:           "http://127.0.0.1:8000/v1",
-		}
-	}
-	omlx.mu.Unlock()
-
-	if err := tt.Click("连接已有 oMLX"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "external port conflict warning", func() bool {
-		return tt.HasText("当前端口被其他服务占用，请确认 Host 端口或改用 Mypeless 托管模式。") && tt.HasText("改用托管模式")
-	})
-	assertNoReactiveBugs(t, tt)
-}
-
-func TestSettingsOMLXManagedLifecycleConfigAndKeyRegen(t *testing.T) {
+func TestSettingsOMLXAutoStartsManagedServerAndKeepsDefaultViewMinimal(t *testing.T) {
 	ctrl := newFakeController(true)
 	ctrl.snap.Settings.Language = domain.LanguageChinese
 	ctrl.snap.Settings.STT = domain.STTConfig{
@@ -413,8 +220,6 @@ func TestSettingsOMLXManagedLifecycleConfigAndKeyRegen(t *testing.T) {
 		Port:               18765,
 		APIKey:             "initial-secret-5678",
 		ModelDir:           "/Users/tester/.omlx/models",
-		HFEndpoint:         "",
-		HTTPProxy:          "",
 		IdleTimeoutSeconds: 60,
 		AutoStart:          true,
 	}
@@ -429,6 +234,14 @@ func TestSettingsOMLXManagedLifecycleConfigAndKeyRegen(t *testing.T) {
 			ManagedBaseURL:    "http://127.0.0.1:18765/v1",
 			ManagedConfig:     mc,
 			ManagedLogPath:    "/Users/tester/Library/Application Support/Mypeless/omlx/logs/mypeless-managed.log",
+			STTModels: []stt.OMLXModelInfo{
+				{ID: "Qwen3-ASR-1.7B-4bit", ModelType: "audio_stt", Loaded: true, SizeBytes: 1610612736},
+				{ID: "SenseVoiceSmall", ModelType: "audio_stt", Loaded: false, SizeBytes: 912261120},
+			},
+			AllModels: []stt.OMLXModelInfo{
+				{ID: "Qwen3-ASR-1.7B-4bit", ModelType: "audio_stt", Loaded: true, SizeBytes: 1610612736},
+				{ID: "SenseVoiceSmall", ModelType: "audio_stt", Loaded: false, SizeBytes: 912261120},
+			},
 		},
 	}
 
@@ -441,30 +254,61 @@ func TestSettingsOMLXManagedLifecycleConfigAndKeyRegen(t *testing.T) {
 		clip = append(clip, s)
 		clipMu.Unlock()
 	}
-	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1020, 1600)
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1020, 2200)
 
-	// Start managed server.
-	waitFor(t, tt, "managed stopped with start button", func() bool {
-		return tt.HasText("托管服务已停止") && tt.HasText("启动") && tt.HasText("••••••••5678")
-	})
-	if err := tt.Click("启动"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "managed server running", func() bool {
+	// 1. Managed server auto-starts without clicking any start button -> status becomes running.
+	waitFor(t, tt, "managed server auto-started", func() bool {
 		omlx.mu.Lock()
 		started := omlx.startManagedCalls == 1
 		omlx.mu.Unlock()
-		return started && tt.HasText("托管服务运行中") && tt.HasText("重启") && tt.HasText("停止")
+		return started && tt.HasText("● 运行中 :18765") && tt.HasText("✓ 使用中")
 	})
 
-	// Show/hide and copy managed API key, then regenerate it.
+	// 2. Default view is minimal: advanced fields & destructive buttons are hidden by default.
+	for _, hidden := range []string{"HF 镜像源", "HTTP 代理", "重启", "停止", "删除", "卸载显存", "复制 AI 安装指令"} {
+		if tt.HasText(hidden) {
+			t.Fatalf("expected %q to be hidden when Advanced Settings is collapsed; texts: %q", hidden, tt.Texts())
+		}
+	}
+	if !tt.HasText("▸ 高级设置") {
+		t.Fatalf("expected collapsed advanced toggle; texts: %q", tt.Texts())
+	}
+
+	// 3. Expand Advanced Settings -> managed server controls, config fields, key controls, and model cleanup appear.
+	if err := tt.Click("高级设置"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "advanced settings expanded", func() bool {
+		return tt.HasText("▾ 收起高级设置") &&
+			tt.HasText("PID 43210") &&
+			tt.HasText("••••••••5678") &&
+			tt.HasText("HF 镜像源") &&
+			tt.HasText("HTTP 代理") &&
+			tt.HasText("重启") &&
+			tt.HasText("停止") &&
+			tt.HasText("卸载显存") &&
+			tt.HasText("删除") &&
+			tt.HasText("复制 AI 安装指令")
+	})
+
+	// 4. Copy AI Install Instructions inside Advanced Settings.
+	if err := tt.Click("复制 AI 安装指令"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "copied AI install instructions", func() bool {
+		clipMu.Lock()
+		defer clipMu.Unlock()
+		return len(clip) > 0 && strings.Contains(clip[len(clip)-1], "jundot/omlx")
+	})
+
+	// 5. Show, copy, and reset managed API key (restarts running server).
 	if err := tt.Click("Toggle Managed API Key"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "plaintext managed key visible", func() bool {
 		return tt.HasText("initial-secret-5678")
 	})
-	if err := tt.Click("复制 Key"); err != nil {
+	if err := tt.Click("Copy Managed Key"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "copied managed key", func() bool {
@@ -472,22 +316,22 @@ func TestSettingsOMLXManagedLifecycleConfigAndKeyRegen(t *testing.T) {
 		defer clipMu.Unlock()
 		return len(clip) > 0 && clip[len(clip)-1] == "initial-secret-5678"
 	})
-	if err := tt.Click("重新生成 Key"); err != nil {
+	if err := tt.Click("Reset Managed Key"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "regenerated managed key and restarted running server", func() bool {
+	waitFor(t, tt, "regenerated managed key and restarted", func() bool {
 		omlx.mu.Lock()
 		ok := omlx.regenerateKeyCalls == 1 && omlx.restartCalls == 1
 		omlx.mu.Unlock()
 		return ok && tt.HasText("new-regenerated-key-9999")
 	})
 
-	// Edit managed config fields and save (while running -> saves + restarts).
+	// 6. Edit managed config and save while running -> saves & restarts.
 	replaceInputText(t, tt, "端口", "19001")
-	replaceInputText(t, tt, "HuggingFace 镜像源", "https://hf-mirror.com")
+	replaceInputText(t, tt, "HF 镜像源", "https://hf-mirror.com")
 	replaceInputText(t, tt, "HTTP 代理", "http://127.0.0.1:7890")
-	replaceInputText(t, tt, "空闲卸载超时（秒）", "120")
-	if err := tt.Click("保存托管配置并重启"); err != nil {
+	replaceInputText(t, tt, "空闲卸载（秒）", "120")
+	if err := tt.Click("保存并重启"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "managed config saved and restarted", func() bool {
@@ -504,7 +348,29 @@ func TestSettingsOMLXManagedLifecycleConfigAndKeyRegen(t *testing.T) {
 			got.APIKey == "new-regenerated-key-9999"
 	})
 
-	// Restart and Stop controls.
+	// 7. Unload and Delete models from Advanced Settings.
+	if err := tt.Click("Unload Qwen3-ASR-1.7B-4bit"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "unload called", func() bool {
+		omlx.mu.Lock()
+		defer omlx.mu.Unlock()
+		return len(omlx.unloadCalls) == 1 &&
+			omlx.unloadCalls[0].baseURL == "http://127.0.0.1:19001/v1" &&
+			omlx.unloadCalls[0].arg == "Qwen3-ASR-1.7B-4bit"
+	})
+	if err := tt.Click("Delete SenseVoiceSmall"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "delete called", func() bool {
+		omlx.mu.Lock()
+		defer omlx.mu.Unlock()
+		return len(omlx.deleteCalls) == 1 &&
+			omlx.deleteCalls[0].baseURL == "http://127.0.0.1:19001/v1" &&
+			omlx.deleteCalls[0].arg == "SenseVoiceSmall"
+	})
+
+	// 8. Restart and Stop controls; stopping must NOT re-trigger auto-start, and saving while stopped skips restart.
 	if err := tt.Click("重启"); err != nil {
 		t.Fatal(err)
 	}
@@ -516,15 +382,204 @@ func TestSettingsOMLXManagedLifecycleConfigAndKeyRegen(t *testing.T) {
 	if err := tt.Click("停止"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "managed stopped", func() bool {
+	waitFor(t, tt, "managed stopped without re-auto-start", func() bool {
+		omlx.mu.Lock()
+		ok := omlx.stopManagedCalls == 1 && omlx.startManagedCalls == 1
+		omlx.mu.Unlock()
+		return ok && tt.HasText("● 已停止") && tt.HasText("保存配置") && !tt.HasText("保存并重启")
+	})
+
+	replaceInputText(t, tt, "端口", "18888")
+	if err := tt.Click("保存配置"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "managed config saved without restart while stopped", func() bool {
 		omlx.mu.Lock()
 		defer omlx.mu.Unlock()
-		return omlx.stopManagedCalls == 1 && tt.HasText("托管服务已停止")
+		return len(omlx.saveManagedCalls) == 2 && omlx.saveManagedCalls[1].Port == 18888 && omlx.restartCalls == 3
+	})
+
+	// 9. Clicking Download while manually stopped auto-starts managed server first, then downloads model.
+	if err := tt.Click("Download Qwen3-ASR-0.6B-8bit"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "download auto-starts stopped managed server then downloads", func() bool {
+		omlx.mu.Lock()
+		defer omlx.mu.Unlock()
+		return omlx.startManagedCalls == 2 &&
+			len(omlx.downloadCalls) == 1 &&
+			omlx.downloadCalls[0].baseURL == "http://127.0.0.1:18888/v1" &&
+			omlx.downloadCalls[0].arg == "mlx-community/Qwen3-ASR-0.6B-8bit"
+	})
+
+	// 10. Manual stop -> switch to Existing -> switch back to Managed resumes auto-start.
+	if err := tt.Click("停止"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "stopped again before mode round-trip", func() bool {
+		return tt.HasText("● 已停止")
+	})
+	if err := tt.Click("已有服务"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "switched to external mode", func() bool {
+		return tt.HasText("地址")
+	})
+	if err := tt.Click("本机托管"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "switching back to managed resumes auto-start", func() bool {
+		omlx.mu.Lock()
+		defer omlx.mu.Unlock()
+		return omlx.startManagedCalls == 3 && tt.HasText("● 运行中 :18888")
 	})
 	assertNoReactiveBugs(t, tt)
 }
 
-func TestSettingsOMLXModelManagementDownloadsAndImmediateSave(t *testing.T) {
+func TestSettingsOMLXAutoStartFailureDoesNotLoop(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	ctrl.snap.Settings.STT = domain.STTConfig{
+		Provider: domain.STTOMLX,
+		OMLXMode: "managed",
+		Model:    "Qwen3-ASR-1.7B-4bit",
+	}
+	mc := stt.OMLXManagedConfig{Port: 18765, ModelDir: "/Users/tester/.omlx/models", IdleTimeoutSeconds: 60, AutoStart: true}
+	omlx := &fakeOMLXService{
+		managedCfg: mc,
+		startErr:   errors.New("port 18765 bind failed"),
+		status: stt.OMLXStatus{
+			SupportedPlatform: true,
+			Installed:         true,
+			CLIPath:           "/Applications/oMLX.app/Contents/MacOS/omlx-cli",
+			ManagedRunning:    false,
+			ManagedConfig:     mc,
+		},
+	}
+
+	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts.OMLX = omlx
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1020, 1200)
+
+	waitFor(t, tt, "auto-start failure badge shown once", func() bool {
+		return tt.HasText("● 启动失败") && tt.HasText("port 18765 bind failed")
+	})
+	// Refreshing after auto-start failure must not enter a retry loop.
+	if err := tt.Click("刷新"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "still single start attempt after refresh", func() bool {
+		omlx.mu.Lock()
+		defer omlx.mu.Unlock()
+		return omlx.startManagedCalls == 1 && tt.HasText("● 启动失败")
+	})
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestSettingsOMLXNotInstalledInstallCardWithProgressAndLearnMore(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	ctrl.snap.Settings.STT = domain.STTConfig{Provider: domain.STTAppleSpeech, RequireOnDevice: true}
+
+	mc := stt.OMLXManagedConfig{
+		Port:               18765,
+		APIKey:             "managed-secret-1234",
+		ModelDir:           "/Users/tester/.omlx/models",
+		IdleTimeoutSeconds: 60,
+		AutoStart:          true,
+	}
+	gate := make(chan struct{})
+	omlx := &fakeOMLXService{
+		managedCfg:  mc,
+		installGate: gate,
+		status: stt.OMLXStatus{
+			SupportedPlatform: true,
+			Installed:         false,
+			CLIPath:           "",
+			ManagedRunning:    false,
+			ManagedConfig:     mc,
+			ManagedBaseURL:    "http://127.0.0.1:18765/v1",
+		},
+		afterInstall: &stt.OMLXStatus{
+			SupportedPlatform: true,
+			Installed:         true,
+			InstallPath:       "/Applications/oMLX.app",
+			CLIPath:           "/Applications/oMLX.app/Contents/MacOS/omlx-cli",
+			ManagedRunning:    true,
+			ManagedPID:        43210,
+			ManagedBaseURL:    "http://127.0.0.1:18765/v1",
+			ManagedConfig:     mc,
+			Running:           true,
+			BaseURL:           "http://127.0.0.1:18765/v1",
+			STTModels:         []stt.OMLXModelInfo{{ID: "Qwen3-ASR-1.7B-4bit", ModelType: "audio_stt", SizeBytes: 1610612736}},
+			AllModels:         []stt.OMLXModelInfo{{ID: "Qwen3-ASR-1.7B-4bit", ModelType: "audio_stt", SizeBytes: 1610612736}},
+		},
+	}
+
+	var openedURLs []string
+	var urlMu sync.Mutex
+	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts.OMLX = omlx
+	opts.OpenExternalURL = func(u string) {
+		urlMu.Lock()
+		openedURLs = append(openedURLs, u)
+		urlMu.Unlock()
+	}
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1020, 1400)
+
+	// Concise Apple Speech callout -> Switch into oMLX.
+	waitFor(t, tt, "concise omlx recommendation callout", func() bool {
+		return tt.HasText("本地开源语音识别 · oMLX") &&
+			tt.HasText("免费 · 98.5% 准确") &&
+			tt.HasText("离线运行 · 错率降 78% · 无需配置") &&
+			tt.HasText("切换")
+	})
+	if err := tt.Click("切换"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Minimal install card with 1 sentence + 2 buttons.
+	waitFor(t, tt, "concise oMLX install card", func() bool {
+		return tt.HasText("● 未安装依赖") &&
+			tt.HasText("安装本地 AI 推理引擎 oMLX") &&
+			tt.HasText("安装 oMLX") &&
+			tt.HasText("了解 oMLX")
+	})
+
+	// Clicking Learn More opens https://omlx.ai.
+	if err := tt.Click("了解 oMLX"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "opened omlx.ai", func() bool {
+		urlMu.Lock()
+		defer urlMu.Unlock()
+		return len(openedURLs) == 1 && openedURLs[0] == "https://omlx.ai"
+	})
+
+	// Clicking Install oMLX shows live progress bar + text, then finishes and starts managed server.
+	if err := tt.Click("安装 oMLX"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "install progress visible", func() bool {
+		return tt.HasText("正在下载 oMLX.dmg (50%)")
+	})
+	close(gate)
+
+	waitFor(t, tt, "install completed and managed running", func() bool {
+		omlx.mu.Lock()
+		installed := omlx.installCalls == 1 && omlx.startManagedCalls == 1
+		omlx.mu.Unlock()
+		ctrl.mu.Lock()
+		saved := len(ctrl.updateSettingsCall) > 0 &&
+			ctrl.updateSettingsCall[len(ctrl.updateSettingsCall)-1].STT.Provider == domain.STTOMLX &&
+			ctrl.updateSettingsCall[len(ctrl.updateSettingsCall)-1].STT.OMLXMode == "managed"
+		ctrl.mu.Unlock()
+		return installed && saved && tt.HasText("● 运行中 :18765") && !tt.HasText("安装本地 AI 推理引擎 oMLX")
+	})
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestSettingsOMLXDualModeAndSystemReuseImport(t *testing.T) {
 	ctrl := newFakeController(true)
 	ctrl.snap.Settings.Language = domain.LanguageChinese
 	ctrl.snap.Settings.STT = domain.STTConfig{
@@ -533,19 +588,115 @@ func TestSettingsOMLXModelManagementDownloadsAndImmediateSave(t *testing.T) {
 		Model:    "Qwen3-ASR-1.7B-4bit",
 	}
 
-	mc := stt.OMLXManagedConfig{
-		Port:               18765,
-		APIKey:             "managed-key-1111",
-		ModelDir:           "/Users/tester/.omlx/models",
-		IdleTimeoutSeconds: 60,
-		AutoStart:          true,
+	mc := stt.OMLXManagedConfig{Port: 18765, APIKey: "managed-key-abcd", ModelDir: "/Users/tester/.omlx/models", IdleTimeoutSeconds: 60, AutoStart: true}
+	omlx := &fakeOMLXService{
+		managedCfg:    mc,
+		importBaseURL: "http://127.0.0.1:8000/v1",
+		importAPIKey:  "sys-omlx-secret",
 	}
+	omlx.onDetect = func(baseURL, _ string) stt.OMLXStatus {
+		if baseURL == "http://127.0.0.1:8000/v1" {
+			return stt.OMLXStatus{
+				SupportedPlatform:  true,
+				Installed:          true,
+				CLIPath:            "/Applications/oMLX.app/Contents/MacOS/omlx-cli",
+				ManagedRunning:     false,
+				ManagedBaseURL:     "http://127.0.0.1:18765/v1",
+				ManagedConfig:      mc,
+				SystemOMLXDetected: true,
+				SystemOMLXBaseURL:  "http://127.0.0.1:8000/v1",
+				SystemOMLXHasKey:   true,
+				Running:            true,
+				BaseURL:            "http://127.0.0.1:8000/v1",
+				STTModels:          []stt.OMLXModelInfo{{ID: "Qwen3-ASR-1.7B-4bit", ModelType: "audio_stt"}},
+				AllModels:          []stt.OMLXModelInfo{{ID: "Qwen3-ASR-1.7B-4bit", ModelType: "audio_stt"}},
+			}
+		}
+		return stt.OMLXStatus{
+			SupportedPlatform:  true,
+			Installed:          true,
+			CLIPath:            "/Applications/oMLX.app/Contents/MacOS/omlx-cli",
+			ManagedRunning:     false,
+			ManagedBaseURL:     "http://127.0.0.1:18765/v1",
+			ManagedConfig:      mc,
+			SystemOMLXDetected: true,
+			SystemOMLXBaseURL:  "http://127.0.0.1:8000/v1",
+			SystemOMLXHasKey:   true,
+			Running:            false,
+			BaseURL:            baseURL,
+		}
+	}
+
+	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts.OMLX = omlx
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1020, 1400)
+
+	// 1. Single-line system oMLX reuse bar appears without auto-starting a duplicate managed server.
+	waitFor(t, tt, "system oMLX 1-line reuse bar", func() bool {
+		return tt.HasText("检测到本机 oMLX（:8000）") && tt.HasText("直接复用")
+	})
+	if err := tt.Click("直接复用"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "reused system oMLX in external mode", func() bool {
+		omlx.mu.Lock()
+		imported := omlx.importCalls == 1 && omlx.startManagedCalls == 0
+		omlx.mu.Unlock()
+		ctrl.mu.Lock()
+		keyStored := string(ctrl.secrets["stt.omlx"]) == "sys-omlx-secret"
+		savedExternal := len(ctrl.updateSettingsCall) > 0 &&
+			ctrl.updateSettingsCall[len(ctrl.updateSettingsCall)-1].STT.OMLXMode == "external" &&
+			ctrl.updateSettingsCall[len(ctrl.updateSettingsCall)-1].STT.BaseURL == "http://127.0.0.1:8000/v1"
+		ctrl.mu.Unlock()
+		return imported && keyStored && savedExternal && tt.HasText("● 已连接") && tt.HasText("读取本机")
+	})
+
+	// 2. Switch to Managed mode via segmented control, then back to External with port conflict.
+	if err := tt.Click("本机托管"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "switched back to managed mode", func() bool {
+		return tt.HasText("检测到本机 oMLX（:8000）")
+	})
+
+	omlx.mu.Lock()
+	omlx.onDetect = func(baseURL, _ string) stt.OMLXStatus {
+		return stt.OMLXStatus{
+			SupportedPlatform: true,
+			Installed:         true,
+			CLIPath:           "/Applications/oMLX.app/Contents/MacOS/omlx-cli",
+			ManagedConfig:     mc,
+			ManagedBaseURL:    "http://127.0.0.1:18765/v1",
+			PortConflict:      true,
+			BaseURL:           "http://127.0.0.1:8000/v1",
+		}
+	}
+	omlx.mu.Unlock()
+
+	if err := tt.Click("已有服务"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "external port conflict badge", func() bool {
+		return tt.HasText("● 端口冲突") && tt.HasText("端口被其他服务占用")
+	})
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestSettingsOMLXModelDownloadsSwitchingAndTestStatus(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	ctrl.snap.Settings.STT = domain.STTConfig{
+		Provider: domain.STTOMLX,
+		OMLXMode: "managed",
+		Model:    "Qwen3-ASR-1.7B-4bit",
+	}
+
+	mc := stt.OMLXManagedConfig{Port: 18765, APIKey: "managed-key-1111", ModelDir: "/Users/tester/.omlx/models", IdleTimeoutSeconds: 60, AutoStart: true}
 	omlx := &fakeOMLXService{
 		managedCfg: mc,
 		status: stt.OMLXStatus{
 			SupportedPlatform: true,
 			Installed:         true,
-			InstallPath:       "/Applications/oMLX.app",
 			CLIPath:           "/Applications/oMLX.app/Contents/MacOS/omlx-cli",
 			ManagedRunning:    true,
 			ManagedPID:        22222,
@@ -568,20 +719,27 @@ func TestSettingsOMLXModelManagementDownloadsAndImmediateSave(t *testing.T) {
 
 	opts := newTestOptions(ctrl, PageSettings, nil)
 	opts.OMLX = omlx
-	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1020, 2000)
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1020, 2200)
 
-	waitFor(t, tt, "models populated with loaded badge and size", func() bool {
-		return tt.HasText("托管服务运行中") &&
-			tt.HasText("已加载") &&
+	waitFor(t, tt, "hero speech models rendered", func() bool {
+		return tt.HasText("● 运行中 :18765") &&
+			tt.HasText("Qwen3-ASR 1.7B") &&
+			tt.HasText("推荐 · 98.5%") &&
 			tt.HasText("1.5 GB") &&
+			tt.HasText("✓ 使用中") &&
 			tt.HasText("GLM-ASR-Nano-2512-8bit")
 	})
 
-	// 1. Clicking "Use SenseVoiceSmall" immediately saves Provider=omlx + Model=SenseVoiceSmall.
+	// 1. Run Test Connection -> green "连接成功", then switch model -> immediately saves AND clears stale test result.
+	if err := tt.Click("测试连接"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "connection success", func() bool { return tt.HasText("连接成功") })
+
 	if err := tt.Click("Use SenseVoiceSmall"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "immediate save on model selection", func() bool {
+	waitFor(t, tt, "immediate save and stale test cleared", func() bool {
 		ctrl.mu.Lock()
 		defer ctrl.mu.Unlock()
 		if len(ctrl.updateSettingsCall) == 0 {
@@ -591,48 +749,26 @@ func TestSettingsOMLXModelManagementDownloadsAndImmediateSave(t *testing.T) {
 		return last.STT.Provider == domain.STTOMLX &&
 			last.STT.OMLXMode == "managed" &&
 			last.STT.Model == "SenseVoiceSmall" &&
-			last.STT.BaseURL == ""
+			last.STT.BaseURL == "" &&
+			!tt.HasText("连接成功")
 	})
 
-	// 2. Unload loaded model and delete model both target ManagedBaseURL.
-	if err := tt.Click("Unload Qwen3-ASR-1.7B-4bit"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "unload called with managed baseURL", func() bool {
-		omlx.mu.Lock()
-		defer omlx.mu.Unlock()
-		return len(omlx.unloadCalls) == 1 &&
-			omlx.unloadCalls[0].baseURL == "http://127.0.0.1:18765/v1" &&
-			omlx.unloadCalls[0].arg == "Qwen3-ASR-1.7B-4bit"
-	})
-
-	if err := tt.Click("Delete SenseVoiceSmall"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "delete called with managed baseURL", func() bool {
-		omlx.mu.Lock()
-		defer omlx.mu.Unlock()
-		return len(omlx.deleteCalls) == 1 &&
-			omlx.deleteCalls[0].baseURL == "http://127.0.0.1:18765/v1" &&
-			omlx.deleteCalls[0].arg == "SenseVoiceSmall"
-	})
-
-	// 3. Select non-recommended downloaded model GLM-ASR-Nano-2512-8bit immediately saves.
+	// 2. Select other downloaded model immediately persists.
 	if err := tt.Click("Use GLM-ASR-Nano-2512-8bit"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "other model immediately saved", func() bool {
+	waitFor(t, tt, "other downloaded model saved", func() bool {
 		ctrl.mu.Lock()
 		defer ctrl.mu.Unlock()
 		last := ctrl.updateSettingsCall[len(ctrl.updateSettingsCall)-1]
 		return last.STT.Provider == domain.STTOMLX && last.STT.Model == "GLM-ASR-Nano-2512-8bit"
 	})
 
-	// 4. Download missing recommended model Qwen3-ASR-0.6B-8bit, observe 49% -> 82% live progress, cancel, and retry failed.
+	// 3. Download missing recommended model Qwen3-ASR-0.6B-8bit -> live progress 49% -> 82%, cancel, retry failed.
 	if err := tt.Click("Download Qwen3-ASR-0.6B-8bit"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "download started for Qwen3-ASR-0.6B-8bit", func() bool {
+	waitFor(t, tt, "download started", func() bool {
 		omlx.mu.Lock()
 		defer omlx.mu.Unlock()
 		return len(omlx.downloadCalls) == 1 &&
@@ -654,26 +790,24 @@ func TestSettingsOMLXModelManagementDownloadsAndImmediateSave(t *testing.T) {
 	}}
 	omlx.mu.Unlock()
 
-	if err := tt.Click("重新检测"); err != nil {
+	if err := tt.Click("刷新"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "live download progress 49%", func() bool {
-		return tt.HasText("下载中 49%") && tt.HasText("60.0 MB/s")
+		return tt.HasText("49% · 460 / 960 MB · 60.0 MB/s · ~22s")
 	})
 
-	// Advance progress on same task count (len==1) -> 82%.
 	omlx.mu.Lock()
 	omlx.status.Downloads[0].Progress = 82.0
 	omlx.status.Downloads[0].DownloadedSize = 790 * 1024 * 1024
 	omlx.mu.Unlock()
-	if err := tt.Click("重新检测"); err != nil {
+	if err := tt.Click("刷新"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "live download progress 82%", func() bool {
-		return tt.HasText("下载中 82%")
+		return tt.HasText("82% · 790 / 960 MB · 60.0 MB/s · ~22s")
 	})
 
-	// Cancel active download.
 	if err := tt.Click("Cancel Qwen3-ASR-0.6B-8bit"); err != nil {
 		t.Fatal(err)
 	}
@@ -683,16 +817,15 @@ func TestSettingsOMLXModelManagementDownloadsAndImmediateSave(t *testing.T) {
 		return len(omlx.cancelCalls) == 1 && omlx.cancelCalls[0].arg == "task-06b"
 	})
 
-	// Simulate failed download -> shows failure reason and Retry button.
 	omlx.mu.Lock()
 	omlx.status.Downloads[0].Status = "failed"
 	omlx.status.Downloads[0].Error = "network reset by peer"
 	omlx.mu.Unlock()
-	if err := tt.Click("重新检测"); err != nil {
+	if err := tt.Click("刷新"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "failed download badge and retry button", func() bool {
-		return tt.HasText("network reset by peer") && tt.HasText("重试下载")
+		return tt.HasText("network reset by peer") && tt.HasText("重试")
 	})
 	if err := tt.Click("Retry Qwen3-ASR-0.6B-8bit"); err != nil {
 		t.Fatal(err)
@@ -702,99 +835,27 @@ func TestSettingsOMLXModelManagementDownloadsAndImmediateSave(t *testing.T) {
 		defer omlx.mu.Unlock()
 		return len(omlx.retryCalls) == 1 && omlx.retryCalls[0].arg == "task-06b"
 	})
-	// 5. Download a custom model repo via the custom model input.
-	replaceInputText(t, tt, "自定义模型 / Repo", "mlx-community/whisper-large-v3-turbo")
+
+	// 4. Custom model download inside expanded Advanced Settings.
+	if err := tt.Click("高级设置"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "custom model input visible", func() bool { return tt.HasText("模型管理") })
+	replaceInputText(t, tt, "自定义模型", "mlx-community/whisper-large-v3-turbo")
 	if err := tt.Click("Download Custom Model"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "custom model download triggered", func() bool {
 		omlx.mu.Lock()
 		defer omlx.mu.Unlock()
-		return len(omlx.downloadCalls) == 2 &&
-			omlx.downloadCalls[1].baseURL == "http://127.0.0.1:18765/v1" &&
-			omlx.downloadCalls[1].arg == "mlx-community/whisper-large-v3-turbo"
-	})
-	assertNoReactiveBugs(t, tt)
-}
-
-func TestSettingsOMLXClearsStaleTestMsgAndSavesLANHostBeforeTest(t *testing.T) {
-	ctrl := newFakeController(true)
-	ctrl.snap.Settings.Language = domain.LanguageChinese
-	ctrl.snap.Settings.STT = domain.STTConfig{
-		Provider: domain.STTOMLX,
-		OMLXMode: "managed",
-		Model:    "Qwen3-ASR-1.7B-4bit",
-	}
-
-	mc := stt.OMLXManagedConfig{
-		Port:               18765,
-		APIKey:             "managed-key-7777",
-		ModelDir:           "/Users/tester/.omlx/models",
-		IdleTimeoutSeconds: 60,
-		AutoStart:          true,
-	}
-	omlx := &fakeOMLXService{
-		managedCfg: mc,
-		status: stt.OMLXStatus{
-			SupportedPlatform: true,
-			Installed:         true,
-			CLIPath:           "/Applications/oMLX.app/Contents/MacOS/omlx-cli",
-			ManagedRunning:    true,
-			ManagedPID:        11111,
-			ManagedBaseURL:    "http://127.0.0.1:18765/v1",
-			ManagedConfig:     mc,
-			Running:           true,
-			BaseURL:           "http://127.0.0.1:18765/v1",
-			STTModels: []stt.OMLXModelInfo{
-				{ID: "Qwen3-ASR-1.7B-4bit", ModelType: "audio_stt"},
-				{ID: "SenseVoiceSmall", ModelType: "audio_stt"},
-			},
-			AllModels: []stt.OMLXModelInfo{
-				{ID: "Qwen3-ASR-1.7B-4bit", ModelType: "audio_stt"},
-				{ID: "SenseVoiceSmall", ModelType: "audio_stt"},
-			},
-		},
-	}
-
-	opts := newTestOptions(ctrl, PageSettings, nil)
-	opts.OMLX = omlx
-	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1020, 2000)
-
-	waitFor(t, tt, "test connection button visible", func() bool {
-		return tt.HasText("测试连接") && tt.HasText("托管服务运行中")
+		return len(omlx.downloadCalls) == 2 && omlx.downloadCalls[1].arg == "mlx-community/whisper-large-v3-turbo"
 	})
 
-	// 1. Run Test Connection -> green "连接成功".
-	if err := tt.Click("测试连接"); err != nil {
+	// 5. Switch to External mode -> test non-loopback LAN host auto-saves before TestSTTConnection.
+	if err := tt.Click("已有服务"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "connection success badge", func() bool {
-		return tt.HasText("连接成功")
-	})
-
-	// 2. Switch model -> stale "连接成功" badge MUST clear automatically.
-	if err := tt.Click("Use SenseVoiceSmall"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "stale test message cleared on model switch", func() bool {
-		return !tt.HasText("连接成功")
-	})
-
-	// 3. Test again, then switch to External mode -> stale test message clears automatically.
-	if err := tt.Click("测试连接"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "connection success badge before mode switch", func() bool {
-		return tt.HasText("连接成功")
-	})
-	if err := tt.Click("连接已有 oMLX"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "stale test message cleared on mode switch", func() bool {
-		return !tt.HasText("连接成功") && tt.HasText("Host (Base URL)")
-	})
-
-	// 4. Enter a LAN Host in external mode and click "测试连接" -> auto-saves settings BEFORE TestSTTConnection.
+	waitFor(t, tt, "external form visible", func() bool { return tt.HasText("地址") && tt.HasText("密钥") })
 	ctrl.mu.Lock()
 	prevSaves := len(ctrl.updateSettingsCall)
 	prevTests := len(ctrl.testedSTT)
@@ -814,7 +875,7 @@ func TestSettingsOMLXClearsStaleTestMsgAndSavesLANHostBeforeTest(t *testing.T) {
 		return saved && tested && tt.HasText("连接成功")
 	})
 
-	// 5. If TestSTTConnection returns ErrEndpointApprovalRequired, shows friendly save hint.
+	// 6. ErrEndpointApprovalRequired shows hint; saving API key clears stale test status.
 	ctrl.mu.Lock()
 	ctrl.sttTestErr = domain.ErrEndpointApprovalRequired
 	ctrl.mu.Unlock()
@@ -825,12 +886,11 @@ func TestSettingsOMLXClearsStaleTestMsgAndSavesLANHostBeforeTest(t *testing.T) {
 		return tt.HasText("请先保存设置以授权该远程地址，再测试连接。")
 	})
 
-	// 6. Saving an API key in external mode clears stale test status.
 	replaceInputText(t, tt, "STT API 密钥", "lan-omlx-key-123")
 	if err := tt.Click("Save STT Key"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "api key saved and stale test status cleared", func() bool {
+	waitFor(t, tt, "api key saved and stale test cleared", func() bool {
 		ctrl.mu.Lock()
 		saved := string(ctrl.secrets["stt.omlx"]) == "lan-omlx-key-123"
 		ctrl.mu.Unlock()
@@ -839,52 +899,20 @@ func TestSettingsOMLXClearsStaleTestMsgAndSavesLANHostBeforeTest(t *testing.T) {
 	assertNoReactiveBugs(t, tt)
 }
 
-func TestSettingsOMLXStoppedManagedSaveWithoutRestartAndOnboardingCompact(t *testing.T) {
-	// 1. Saving managed config while stopped saves without calling RestartManagedServer.
-	ctrl := newFakeController(true)
-	ctrl.snap.Settings.Language = domain.LanguageChinese
-	ctrl.snap.Settings.STT = domain.STTConfig{
-		Provider: domain.STTOMLX,
-		OMLXMode: "managed",
-		Model:    "Qwen3-ASR-1.7B-4bit",
-	}
-	mc := stt.OMLXManagedConfig{
-		Port:               18765,
-		APIKey:             "stopped-key-4321",
-		ModelDir:           "/Users/tester/.omlx/models",
-		IdleTimeoutSeconds: 60,
-		AutoStart:          true,
-	}
+func TestSettingsOMLXOnboardingCompactMode(t *testing.T) {
+	mc := stt.OMLXManagedConfig{Port: 18765, ModelDir: "/Users/tester/.omlx/models", IdleTimeoutSeconds: 60, AutoStart: true}
 	omlx := &fakeOMLXService{
 		managedCfg: mc,
 		status: stt.OMLXStatus{
 			SupportedPlatform: true,
 			Installed:         true,
 			CLIPath:           "/Applications/oMLX.app/Contents/MacOS/omlx-cli",
-			ManagedRunning:    false,
+			ManagedRunning:    true,
 			ManagedBaseURL:    "http://127.0.0.1:18765/v1",
 			ManagedConfig:     mc,
 		},
 	}
-	opts := newTestOptions(ctrl, PageSettings, nil)
-	opts.OMLX = omlx
-	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1020, 1600)
 
-	waitFor(t, tt, "save managed config button without restart", func() bool {
-		return tt.HasText("保存托管配置") && !tt.HasText("保存托管配置并重启")
-	})
-	replaceInputText(t, tt, "端口", "18888")
-	if err := tt.Click("保存托管配置"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "managed config saved without restart", func() bool {
-		omlx.mu.Lock()
-		defer omlx.mu.Unlock()
-		return len(omlx.saveManagedCalls) == 1 && omlx.saveManagedCalls[0].Port == 18888 && omlx.restartCalls == 0
-	})
-	assertNoReactiveBugs(t, tt)
-
-	// 2. Onboarding compact mode renders oMLX cleanly without reactive bugs.
 	onboardCtrl := newFakeController(false)
 	onboardCtrl.snap.Settings.Language = domain.LanguageChinese
 	onboardCtrl.snap.Settings.STT = domain.STTConfig{
@@ -894,16 +922,15 @@ func TestSettingsOMLXStoppedManagedSaveWithoutRestartAndOnboardingCompact(t *tes
 	}
 	onboardOpts := newTestOptions(onboardCtrl, PageHome, nil)
 	onboardOpts.OMLX = omlx
-	ttOnboard := mygoui.NewTester(NewMainView(onboardCtrl, &i18n.Translator{}, onboardOpts), 980, 900)
-	// Step 0 -> Step 1 -> Step 2 (Speech Recognition)
-	if err := ttOnboard.Click("下一步"); err != nil {
+	tt := mygoui.NewTester(NewMainView(onboardCtrl, &i18n.Translator{}, onboardOpts), 980, 900)
+	if err := tt.Click("下一步"); err != nil {
 		t.Fatal(err)
 	}
-	if err := ttOnboard.Click("下一步"); err != nil {
+	if err := tt.Click("下一步"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, ttOnboard, "onboarding compact oMLX panel", func() bool {
-		return ttOnboard.HasText("Mypeless 托管服务") && ttOnboard.HasText("实测推荐开源模型")
+	waitFor(t, tt, "onboarding compact oMLX panel", func() bool {
+		return tt.HasText("本机托管") && tt.HasText("语音模型") && !tt.HasText("▸ 高级设置")
 	})
-	assertNoReactiveBugs(t, ttOnboard)
+	assertNoReactiveBugs(t, tt)
 }
