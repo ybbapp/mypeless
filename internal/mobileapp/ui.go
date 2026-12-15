@@ -311,26 +311,13 @@ func (remote *app) sessionBar() {
 		if callActive {
 			keepBtn.Style(s.Background(s.Hex("#16a34a")), s.TextColor(s.RGB(255, 255, 255)))
 		}
-		if remote.hasControl() && !remote.reconnecting {
-			attach := button("传图/文件", func() {
-				if remote.tools == "传图/文件" {
-					remote.setTools("")
-				} else {
-					remote.setTools("传图/文件")
-				}
-				remote.pad.haptic.Selection()
-			}).Style(s.Height(36), s.Basis(78), s.Grow(0), s.Radius(12), s.FontSize(13))
-			if remote.tools == "传图/文件" {
-				attach.Style(s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
-			}
-		}
-		button("省电黑屏", remote.black).Style(s.Height(36), s.Basis(76), s.Grow(0), s.Radius(12), s.FontSize(13))
+		button("省电黑屏", remote.black).Style(s.Height(36), s.Basis(82), s.Grow(0), s.Radius(12), s.FontSize(13))
 		if remote.hasControl() && !remote.reconnecting {
 			label = "静音"
 			if remote.muted {
 				label = "解除静音"
 			}
-			muteBtn := button(label, func() { remote.setMuted(!remote.muted) }).Style(s.Height(36), s.Basis(72), s.Grow(0), s.Radius(12), s.FontSize(13))
+			muteBtn := button(label, func() { remote.setMuted(!remote.muted) }).Style(s.Height(36), s.Basis(78), s.Grow(0), s.Radius(12), s.FontSize(13))
 			if remote.muted {
 				muteBtn.Style(s.Background(s.Hex("#dc2626")), s.TextColor(s.RGB(255, 255, 255)))
 			}
@@ -494,13 +481,13 @@ func (remote *app) actions() {
 			remote.pad.haptic.Light()
 		})
 	}
-	kbdKey := func(title, name string) {
-		button(title, func() {
+	kbdKey := func(title, name string) ui.Element {
+		return button(title, func() {
 			mods := remote.activeModifiers()
 			remote.pad.send(command{Type: "key", Key: name, Modifiers: mods})
 			remote.pad.haptic.Selection()
 			remote.consumeOnceModifiers()
-		}).Style(s.Height(36))
+		}).Style(s.Height(34))
 	}
 	toggle := func(name string) ui.Element {
 		btn := button(name, func() {
@@ -536,7 +523,7 @@ func (remote *app) actions() {
 				}
 				button("相册", func() { remote.transfer(true) })
 				button("文件", func() { remote.transfer(false) })
-				button("✕", func() { remote.setTools(""); remote.pad.haptic.Selection() }).Style(s.Basis(44), s.Grow(0))
+				button("返回键盘", func() { remote.setTools("⌨"); remote.pad.haptic.Selection() }).Style(s.Basis(82), s.Grow(0), s.FontSize(13))
 			})
 		case "删除":
 			row(func() {
@@ -572,8 +559,8 @@ func (remote *app) actions() {
 						title += "·"
 					}
 					btn := ui.Box().Role(ui.RoleButton).Label(item.label).OnClick(func() { remote.tapModifier(m) }).Style(
-						s.Height(36), s.Grow(1), s.Basis(0), s.Background(s.Palette.Surface),
-						s.Radius(12), s.Align(s.Center), s.Justify(s.Center),
+						s.Height(34), s.Grow(1), s.Basis(0), s.Background(s.Palette.Surface),
+						s.Radius(11), s.Align(s.Center), s.Justify(s.Center),
 						s.FontSize(15), s.FontWeight(s.Semibold), s.TextAlign(s.Center), s.LineHeight(1.15),
 					)
 					if st == "locked" {
@@ -585,41 +572,51 @@ func (remote *app) actions() {
 						ui.Text(title).Style(s.MaxLines(1), s.TextAlign(s.Center))
 					})
 				}
-				kbdKey("Tab", "tab")
-				kbdKey("Esc", "escape")
+				kbdKey("Tab", "tab").Style(s.Height(34), s.FontSize(13))
+				kbdKey("←", "left").Style(s.Height(34))
+				kbdKey("↑", "up").Style(s.Height(34))
+				kbdKey("↓", "down").Style(s.Height(34))
+				kbdKey("→", "right").Style(s.Height(34))
 			})
-			row(func() {
-				kbdKey("←", "left")
-				kbdKey("↑", "up")
-				kbdKey("↓", "down")
-				kbdKey("→", "right")
-				kbdKey("空格", "space")
-				button("✕", func() { remote.setTools(""); remote.clearModifiers(); remote.refresh() }).Style(s.Height(36), s.Basis(42), s.Grow(0))
-			})
-			row(func() {
-				send := func() {
-					raw := strings.ReplaceAll(remote.text.Peek(), "\x00", "")
-					activeMods := remote.activeModifiers()
-					if len(activeMods) > 0 && len([]rune(raw)) == 1 {
-						ch := strings.ToLower(raw)
-						remote.pad.send(command{Type: "key", Key: ch, Modifiers: activeMods})
-						remote.text.Set("")
-						remote.pad.haptic.Success()
-						remote.consumeOnceModifiers()
-						return
-					}
-					text := []rune(raw)
-					for len(text) > 0 {
-						count := min(len(text), 512)
-						remote.pad.send(command{Type: "text", Text: string(text[:count])})
-						text = text[count:]
-					}
+			send := func() {
+				raw := strings.ReplaceAll(remote.text.Peek(), "\x00", "")
+				activeMods := remote.activeModifiers()
+				if len(activeMods) > 0 && len([]rune(raw)) == 1 {
+					ch := strings.ToLower(raw)
+					remote.pad.send(command{Type: "key", Key: ch, Modifiers: activeMods})
 					remote.text.Set("")
 					remote.pad.haptic.Success()
+					remote.consumeOnceModifiers()
+					return
 				}
-				ui.TextInput(remote.text).Placeholder("输入文字或配合 ⌘⌥⌃⇧ 快捷键").OnChange(func() { remote.lastActivity = remote.now() }).OnSubmit(send).Label("文字").Style(s.Grow(3), s.Basis(0), s.Height(42))
-				button("📎", func() { remote.setTools("传图/文件"); remote.pad.haptic.Selection() }).Style(s.Height(42), s.Basis(42), s.Grow(0))
-				button("发送", send).Style(s.Height(42), s.Basis(56), s.Grow(0))
+				text := []rune(raw)
+				for len(text) > 0 {
+					count := min(len(text), 512)
+					remote.pad.send(command{Type: "text", Text: string(text[:count])})
+					text = text[count:]
+				}
+				remote.text.Set("")
+				remote.pad.haptic.Success()
+			}
+			ui.TextArea(remote.text).Lines(3, 5).Placeholder("输入多行文字，或配合上方 ⌘⌥⌃⇧ 发送快捷键").OnChange(func() { remote.lastActivity = remote.now() }).OnSubmit(send).Label("文字").Style(
+				s.Width(s.Fill), s.MinHeight(86), s.MaxHeight(124), s.Radius(14), s.FontSize(15),
+			)
+			ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center), s.Margin(2, 0, 6, 0), s.NoShrink(true)).Children(func() {
+				button("收起", func() {
+					remote.setTools("")
+					remote.clearModifiers()
+					remote.pad.haptic.Selection()
+					remote.refresh()
+				}).Style(s.Height(40), s.Basis(64), s.Grow(0), s.Radius(12), s.FontSize(14))
+				button("传图/文件", func() {
+					remote.setTools("传图/文件")
+					remote.pad.haptic.Selection()
+				}).Style(s.Height(40), s.Basis(86), s.Grow(0), s.Radius(12), s.FontSize(13))
+				ui.Spacer()
+				button("发送", send).Style(
+					s.Height(40), s.Basis(96), s.Grow(0), s.Radius(12), s.FontSize(15),
+					s.Background(accent), s.TextColor(s.RGB(255, 255, 255)),
+				)
 			})
 		}
 	})

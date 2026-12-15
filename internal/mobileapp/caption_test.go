@@ -10,10 +10,22 @@ func TestCaptionPopQueueWordByWordAndRevision(t *testing.T) {
 	var st captionState
 	now := time.Unix(3000, 0)
 
-	// 1. Initial listening update queues characters to pop in one by one (not all at once).
-	st.receive(event{Type: "caption", Phase: "listening", PartialText: "你好世界", STTModel: "Apple Speech"}, now)
+	// 1. Initial listening update queues STT partialText (never shadowed by background polishedText)
+	// and displays STT model during listening.
+	st.receive(event{
+		Type:         "caption",
+		Phase:        "listening",
+		PartialText:  "你好世界",
+		PolishedText: "背景润色不应覆盖实时转写",
+		STTModel:     "Apple Speech",
+		AIModel:      "Qwen",
+		AutoPolish:   true,
+	}, now)
 	if !st.visible || len(st.displayed) != 0 {
 		t.Fatalf("expected queued start, visible=%v displayed=%q", st.visible, string(st.displayed))
+	}
+	if st.badgeLabel() != "● 实时转写" || st.modelLabel() != "Apple Speech" {
+		t.Fatalf("listening must show STT badge/model, got badge=%q model=%q", st.badgeLabel(), st.modelLabel())
 	}
 
 	// First step pops immediately at now, then every 36ms for <=6 remaining runes.

@@ -212,6 +212,7 @@ func TestPowerFollowsSessionNotBlackout(t *testing.T) {
 
 func TestFileResultMatchesTransfer(t *testing.T) {
 	view := render(t, nil)
+	view.click("⌨")
 	view.click("传图/文件")
 	view.bounds("相册")
 	view.bounds("文件")

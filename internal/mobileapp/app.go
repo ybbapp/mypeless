@@ -508,6 +508,11 @@ func (remote *app) startVoice() {
 	}
 	ready := func() {
 		remote.recording = true
+		remote.captionAnim.receive(event{Type: "caption", Phase: "listening"}, remote.now())
+		remote.bumpCaption()
+		if remote.wakeCaption != nil {
+			remote.wakeCaption()
+		}
 		remote.pad.send(command{Type: "dictation", Action: "start"})
 		remote.pad.haptic.Light()
 		remote.refresh()

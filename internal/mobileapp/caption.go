@@ -21,6 +21,7 @@ type captionState struct {
 	aiProvider    string
 	autoPolish    bool
 	canSkipPolish bool
+	hasPolished   bool
 	target        []rune
 	displayed     []rune
 	nextStepAt    time.Time
@@ -112,11 +113,25 @@ func (c *captionState) receive(msg event, now time.Time) {
 	c.autoPolish = msg.AutoPolish
 	c.canSkipPolish = msg.CanSkipPolish
 
-	rawText := msg.PolishedText
-	if rawText == "" {
+	rawText := ""
+	switch phase {
+	case "listening", "transcribing":
+		// Match Web caption.js: live listening/transcribing always streams STT partialText,
+		// never shadowed by background live-polish draft text.
 		rawText = msg.PartialText
+	case "polishing":
+		rawText = msg.PolishedText
+		if rawText == "" {
+			rawText = msg.PartialText
+		}
+	default:
+		rawText = msg.PolishedText
+		if rawText == "" {
+			rawText = msg.PartialText
+		}
 	}
 	rawText = strings.TrimSpace(rawText)
+	c.hasPolished = strings.TrimSpace(msg.PolishedText) != ""
 
 	if isCaptionTerminal(phase) {
 		if rawText != "" {
@@ -230,15 +245,24 @@ func (c *captionState) displayText() string {
 func (c *captionState) badgeLabel() string {
 	switch c.phase {
 	case "listening":
-		return "● 识别中"
+		if len(c.target) == 0 {
+			return "● 正在聆听"
+		}
+		return "● 实时转写"
 	case "transcribing":
-		return "● 转写中"
+		return "● 语音识别中"
 	case "polishing":
-		return "✦ 润色中"
+		if !c.hasPolished {
+			return "✦ AI 润色思考中"
+		}
+		return "✦ AI 润色中"
 	case "injecting":
-		return "✓ 上屏中"
+		return "✓ 正在输入"
 	case "success":
-		return "✓ 已上屏"
+		if c.hasPolished {
+			return "✓ 润色完成"
+		}
+		return "✓ 识别完成"
 	case "cancelled":
 		return "已取消"
 	case "error":
@@ -249,14 +273,30 @@ func (c *captionState) badgeLabel() string {
 }
 
 func (c *captionState) modelLabel() string {
-	if (c.phase == "polishing" || c.phase == "success" || c.autoPolish) && c.aiModel != "" {
-		return "✦ " + c.aiModel
-	}
-	if c.sttModel != "" {
+	switch c.phase {
+	case "listening", "transcribing":
+		if c.sttModel != "" {
+			return c.sttModel
+		}
+		if c.aiModel != "" {
+			return "✦ " + c.aiModel
+		}
+		return ""
+	case "polishing":
+		if c.aiModel != "" {
+			return "✦ " + c.aiModel
+		}
 		return c.sttModel
+	default:
+		if c.hasPolished && c.aiModel != "" {
+			return "✦ " + c.aiModel
+		}
+		if c.sttModel != "" {
+			return c.sttModel
+		}
+		if c.aiModel != "" {
+			return "✦ " + c.aiModel
+		}
+		return ""
 	}
-	if c.aiModel != "" {
-		return "✦ " + c.aiModel
-	}
-	return ""
 }
