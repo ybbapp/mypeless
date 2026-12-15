@@ -180,14 +180,24 @@ func TestPowerFollowsSessionNotBlackout(t *testing.T) {
 	remote.syncPower()
 	remote.hide()
 	remote.black()
-	if state := <-remote.power; !state.alive || !state.screen {
+	if state := <-remote.power; !state.alive || !state.callKit || !state.screen {
 		t.Fatal(state)
 	}
 	remote.prefs.KeepScreenOn = false
-	remote.prefs.CallKitKeepAlive = true
+	remote.prefs.CallKitKeepAlive = false
 	remote.info.HostName = "elo.local"
 	remote.syncPower()
-	if state := <-remote.power; !state.alive || !state.callKit || state.screen || state.host != "elo.local" {
+	if state := <-remote.power; !state.alive || state.callKit || state.screen || state.host != "elo.local" {
+		t.Fatal(state)
+	}
+	// Clicking the top-left keep-alive button on the main screen toggles CallKit directly.
+	view.Frame()
+	view.click("轻触唤醒")
+	view.click("标准保活")
+	if !remote.prefs.CallKitKeepAlive {
+		t.Fatal("expected 1-tap toggle to enable CallKitKeepAlive")
+	}
+	if state := <-remote.power; !state.alive || !state.callKit {
 		t.Fatal(state)
 	}
 	remote.disconnect()

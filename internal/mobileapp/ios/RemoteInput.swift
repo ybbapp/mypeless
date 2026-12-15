@@ -328,9 +328,24 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate {
             sessionCategory = .playAndRecord
         }
         guard let audio = engine else { return }
-        if !recording { removeTap() }
-        if recording && !tapped { try installTap(audio) }
-        if !audio.isRunning { try audio.start() }
+        if !recording {
+            removeTap()
+            if !audio.isRunning {
+                audio.prepare()
+                try audio.start()
+            }
+            return
+        }
+        if !tapped {
+            if audio.isRunning {
+                audio.stop()
+            }
+            try installTap(audio)
+        }
+        if !audio.isRunning {
+            audio.prepare()
+            try audio.start()
+        }
     }
 
     private func updateAudio() throws {

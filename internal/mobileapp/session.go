@@ -21,7 +21,7 @@ type preferences struct {
 }
 
 func decodePreferences(data []byte) preferences {
-	defaults := preferences{Theme: "auto", KeepAlive: true, KeepScreenOn: true, HapticsEnabled: true, NaturalScroll: true}
+	defaults := preferences{Theme: "auto", KeepAlive: true, CallKitKeepAlive: true, KeepScreenOn: true, HapticsEnabled: true, NaturalScroll: true}
 	prefs := defaults
 	if json.Unmarshal(data, &prefs) != nil {
 		return defaults
@@ -54,8 +54,8 @@ func (remote *app) savePreferences() {
 		if mygo.Secrets.Set("mobile-prefs", data) != nil {
 			remote.status = "设置未能保存"
 		}
-		remote.syncPower()
 	}
+	remote.syncPower()
 	remote.refresh()
 }
 

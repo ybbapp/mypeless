@@ -268,18 +268,31 @@ func (remote *app) sessionBar() {
 	context := ui.Current()
 	row(func() {
 		label := "保活已关"
+		callActive := false
 		if remote.prefs.KeepAlive {
-			label = "保活已开"
+			label = "标准保活"
 			if remote.prefs.CallKitKeepAlive {
 				label = "通话保活"
+				callActive = true
 			}
 			if remote.powerFailed {
 				label = "保活异常"
+				callActive = false
 			}
 		}
-		ui.Box().Style(s.Grow(1), s.Basis(0), s.Height(36), s.Padding(0, 8), s.Background(s.Palette.Surface), s.Radius(12), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-			ui.Text(label).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center), s.MaxLines(1))
-		})
+		keepBtn := button(label, func() {
+			if !remote.prefs.KeepAlive {
+				remote.prefs.KeepAlive = true
+				remote.prefs.CallKitKeepAlive = true
+			} else {
+				remote.prefs.CallKitKeepAlive = !remote.prefs.CallKitKeepAlive
+			}
+			remote.pad.haptic.Selection()
+			remote.savePreferences()
+		}).Style(s.Grow(1), s.Basis(0), s.Height(36), s.Radius(12), s.FontSize(12))
+		if callActive {
+			keepBtn.Style(s.Background(s.Hex("#16a34a")), s.TextColor(s.RGB(255, 255, 255)))
+		}
 		if remote.hasControl() && !remote.reconnecting {
 			attach := button("传图/文件", func() {
 				if remote.tools == "传图/文件" {
