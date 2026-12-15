@@ -31,7 +31,7 @@ import (
 )
 
 const (
-	appVersion      = "0.2.4"
+	appVersion      = "0.2.5"
 	hostProtocolVer = 2
 )
 
@@ -376,7 +376,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	if !ctrl.Snapshot().Settings.StartMinimized {
 		showMain()
 	}
-	if speech := ctrl.Snapshot().Settings.STT; speech.Provider == domain.STTOMLX && speech.OMLXMode == "managed" {
+	if speech := ctrl.Snapshot().Settings.STT; speech.Provider == domain.STTOMLX && speech.EffectiveOMLXMode() == domain.OMLXModeManaged {
 		go func() {
 			if !omlxMgr.ManagedConfig().AutoStart {
 				return

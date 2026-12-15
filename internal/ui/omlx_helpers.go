@@ -36,16 +36,7 @@ func openOMLXLearnMoreURL(s *appState) {
 }
 
 func effectiveOMLXMode(cfg domain.STTConfig) string {
-	switch strings.ToLower(strings.TrimSpace(cfg.OMLXMode)) {
-	case omlxModeExternal:
-		return omlxModeExternal
-	case omlxModeManaged:
-		return omlxModeManaged
-	}
-	if strings.TrimSpace(cfg.BaseURL) != "" {
-		return omlxModeExternal
-	}
-	return omlxModeManaged
+	return cfg.EffectiveOMLXMode()
 }
 
 func omlxCLIReady(st stt.OMLXStatus) bool { return st.Installed && strings.TrimSpace(st.CLIPath) != "" }

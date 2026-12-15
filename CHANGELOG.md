@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.5
+
+Fix upgraded clients sending oMLX speech to the wrong local port. v0.2.2 保存的 oMLX 配置没有 `omlxMode`，v0.2.3 起空模式不会走托管服务，请求落到默认的 8000 端口。升级时补写模式，空模式且未填写地址时按托管服务连接。
+
+- **Legacy oMLX mode migration (`internal/storage/sqlite.go`, `internal/domain/settings.go`, `internal/stt/omlx.go`)**: On startup, backfill `omlxMode` for oMLX settings saved before the field existed. An empty mode with no endpoint becomes `managed`; an explicit endpoint becomes `external`. Recognition uses the same rule, so upgraded clients reach the managed server instead of whatever is listening on port 8000.
+
 ## 0.2.4
 
 Direct LAN cached-IP fast-connect with automatic cloud signaling fallback for mobile clients and macOS/Windows hosts. 客户端本地缓存每个配对 ID 的局域网 IP 列表，重连时优先局域网直连握手（无需绕行云端信令），连不上时无缝自动回退原有云端 API 查询并刷新本地 IP 缓存。

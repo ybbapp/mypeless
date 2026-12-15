@@ -4,6 +4,7 @@ package domain
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -68,6 +69,11 @@ const (
 	STTVolcengine  STTProvider = "volcengine"
 )
 
+const (
+	OMLXModeManaged  = "managed"
+	OMLXModeExternal = "external"
+)
+
 type STTConfig struct {
 	OMLXMode        string      `json:"omlxMode,omitempty"`
 	Provider        STTProvider `json:"provider"`
@@ -79,6 +85,31 @@ type STTConfig struct {
 	RequireOnDevice bool        `json:"requireOnDevice"`      // Apple Speech must fail if offline recognition is unavailable
 	Region          string      `json:"region,omitempty"`     // e.g. Aliyun Qwen region
 	ResourceID      string      `json:"resourceId,omitempty"` // Volcengine resource ID
+}
+
+// EffectiveOMLXMode reports the oMLX route. Settings saved before managed mode
+// existed omit omlxMode; an empty mode with no explicit endpoint is managed.
+func (cfg STTConfig) EffectiveOMLXMode() string {
+	switch strings.ToLower(strings.TrimSpace(cfg.OMLXMode)) {
+	case OMLXModeExternal:
+		return OMLXModeExternal
+	case OMLXModeManaged:
+		return OMLXModeManaged
+	}
+	if strings.TrimSpace(cfg.BaseURL) != "" {
+		return OMLXModeExternal
+	}
+	return OMLXModeManaged
+}
+
+// NormalizeLegacyOMLXMode backfills omlxMode for provider=omlx rows written
+// before the field existed. It does not change an explicit mode.
+func (cfg *STTConfig) NormalizeLegacyOMLXMode() bool {
+	if cfg == nil || cfg.Provider != STTOMLX || strings.TrimSpace(cfg.OMLXMode) != "" {
+		return false
+	}
+	cfg.OMLXMode = cfg.EffectiveOMLXMode()
+	return true
 }
 
 // LLMConfig identifies an OpenAI-compatible endpoint and model. CredentialKey

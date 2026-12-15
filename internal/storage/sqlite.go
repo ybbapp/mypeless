@@ -188,6 +188,7 @@ var migrations = []migration{
 		`CREATE TABLE IF NOT EXISTS sync_profile_files(rel_path TEXT PRIMARY KEY, sha256 TEXT NOT NULL DEFAULT '', deleted INTEGER NOT NULL DEFAULT 0)`,
 	}},
 	{version: 6, stmts: usageSchema},
+	{version: 7}, // backfill oMLX mode omitted by clients before v0.2.3
 }
 
 func (s *SQLiteStore) migrate(ctx context.Context) error {
@@ -222,6 +223,12 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 		}
 		if m.version == 3 {
 			if err := initializeSync(tx); err != nil {
+				tx.Rollback()
+				return err
+			}
+		}
+		if m.version == 7 {
+			if err = migrateLegacyOMLXMode(ctx, tx); err != nil {
 				tx.Rollback()
 				return err
 			}
@@ -295,6 +302,28 @@ func (s *SQLiteStore) SaveSettings(ctx context.Context, settings domain.Settings
 		}
 		return saveSettings(ctx, tx, settings)
 	})
+}
+
+// migrateLegacyOMLXMode persists the managed/external route for oMLX settings
+// saved before omlxMode existed. Empty mode and an empty endpoint mean managed;
+// an explicit endpoint without a mode means external.
+func migrateLegacyOMLXMode(ctx context.Context, tx *sql.Tx) error {
+	var raw string
+	err := tx.QueryRowContext(ctx, `SELECT data FROM settings WHERE id = 1`).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var settings domain.Settings
+	if err = json.Unmarshal([]byte(raw), &settings); err != nil {
+		return fmt.Errorf("decode settings: %w", err)
+	}
+	if !settings.STT.NormalizeLegacyOMLXMode() {
+		return nil
+	}
+	return saveSettings(ctx, tx, settings)
 }
 
 func saveSettings(ctx context.Context, tx *sql.Tx, settings domain.Settings) error {

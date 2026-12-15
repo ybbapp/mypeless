@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -417,13 +418,17 @@ func TestOMLXAdminAndImport(t *testing.T) {
 		t.Fatal(err)
 	}
 	engine := NewOMLX(testSecrets{"stt.omlx": "stored"})
+	legacy, headers, err := engine.connection(ctx, domain.STTConfig{Provider: domain.STTOMLX})
+	if err != nil || legacy.Port() != strconv.Itoa(cfg.Port) || headers.Get("Authorization") != "Bearer "+cfg.APIKey {
+		t.Fatalf("legacy empty oMLX mode did not use managed server: %v %v", legacy, err)
+	}
 	for _, config := range []domain.STTConfig{{OMLXMode: "managed"}, {BaseURL: target.URL}} {
 		_, headers, err := engine.connection(ctx, config)
 		if err != nil || headers.Get("Authorization") != "Bearer "+cfg.APIKey {
 			t.Error("external credential overrode managed key", err)
 		}
 	}
-	_, headers, err := engine.connection(ctx, domain.STTConfig{OMLXMode: "external", BaseURL: system.URL})
+	_, headers, err = engine.connection(ctx, domain.STTConfig{OMLXMode: "external", BaseURL: system.URL})
 	if err != nil || headers.Get("Authorization") != "Bearer stored" {
 		t.Fatal("default keychain priority")
 	}

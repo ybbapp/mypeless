@@ -44,39 +44,39 @@ export function isTrustedGitHubLink(url) {
 }
 
 export const FALLBACK_WEB_RELEASE = {
-  tag: 'v0.2.4',
-  version: '0.2.4',
-  releaseUrl: 'https://github.com/ybbapp/mypeless/releases/tag/v0.2.4',
+  tag: 'v0.2.5',
+  version: '0.2.5',
+  releaseUrl: 'https://github.com/ybbapp/mypeless/releases/tag/v0.2.5',
   dmg: {
-    name: 'mypeless-0.2.4-arm64.dmg',
+    name: 'mypeless-0.2.5-arm64.dmg',
     size: 12566837,
-    url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.4/mypeless-0.2.4-arm64.dmg',
+    url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.5/mypeless-0.2.5-arm64.dmg',
   },
   platforms: {
     macos: {
-      name: 'mypeless-0.2.4-arm64.dmg',
+      name: 'mypeless-0.2.5-arm64.dmg',
       size: 12566837,
-      url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.4/mypeless-0.2.4-arm64.dmg',
+      url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.5/mypeless-0.2.5-arm64.dmg',
     },
     windows: {
-      name: 'mypeless-setup-0.2.4-amd64.exe',
+      name: 'mypeless-setup-0.2.5-amd64.exe',
       size: 5976883,
-      url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.4/mypeless-setup-0.2.4-amd64.exe',
+      url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.5/mypeless-setup-0.2.5-amd64.exe',
       portable: {
         name: 'mypeless-win.exe',
         size: 18874368,
-        url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.4/mypeless-win.exe',
+        url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.5/mypeless-win.exe',
       },
       installScript: {
         name: 'install.ps1',
         size: 6963,
-        url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.4/install.ps1',
+        url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.5/install.ps1',
       },
     },
     android: {
-      name: 'mypeless-remote-0.2.4.apk',
+      name: 'mypeless-remote-0.2.5.apk',
       size: 59244544,
-      url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.4/mypeless-remote-0.2.4.apk',
+      url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.5/mypeless-remote-0.2.5.apk',
     },
   },
   checksumsUrl: '',
@@ -96,7 +96,7 @@ export function getPlatformDownloadInfo(release, osKey, lang = 'zh') {
 
   switch (osKey) {
     case 'windows': {
-      const name = winAsset?.name || 'mypeless-setup-0.2.4-amd64.exe';
+      const name = winAsset?.name || 'mypeless-setup-0.2.5-amd64.exe';
       const size = formatBytes(winAsset?.size, '5.5 MB');
       const portableSize = formatBytes(winAsset?.portable?.size, '17.5 MB');
       const psCmd = 'irm https://github.com/ybbapp/mypeless/releases/latest/download/install.ps1 | iex';
@@ -137,7 +137,7 @@ export function getPlatformDownloadInfo(release, osKey, lang = 'zh') {
     }
 
     case 'android': {
-      const name = androidAsset?.name || 'mypeless-remote-0.2.4.apk';
+      const name = androidAsset?.name || 'mypeless-remote-0.2.5.apk';
       const size = formatBytes(androidAsset?.size, '55.1 MB');
       return {
         os: 'android',
@@ -209,7 +209,7 @@ export function getPlatformDownloadInfo(release, osKey, lang = 'zh') {
 
     case 'macos':
     default: {
-      const name = macAsset?.name || 'mypeless-0.2.4-arm64.dmg';
+      const name = macAsset?.name || 'mypeless-0.2.5-arm64.dmg';
       const size = formatBytes(macAsset?.size, '10.7 MB');
       const links = [
         {

@@ -113,7 +113,7 @@ func (e *OMLX) connection(ctx context.Context, config domain.STTConfig) (*url.UR
 	port := readOMLXPort(dir)
 	managed, managedErr := readManaged(filepath.Dir(dir))
 	fallback := omlxURL(port)
-	if config.OMLXMode == "managed" && strings.TrimSpace(config.BaseURL) == "" {
+	if config.EffectiveOMLXMode() == domain.OMLXModeManaged && strings.TrimSpace(config.BaseURL) == "" {
 		if managedErr != nil {
 			return nil, nil, fmt.Errorf("oMLX: managed configuration unavailable: %w", managedErr)
 		}
