@@ -172,6 +172,10 @@ func renderHistoryRow(
 					statusBadge(sttProviderName(s.tr, lang, entry.Provider), toneInfo)
 				}
 				statusBadge(statusLabel, statusTone)
+				if tokens := entry.LLMInputTokens + entry.LLMOutputTokens; tokens > 0 {
+					cost := usagePrice(s, lang, entry.LLMCostUSD, entry.LLMLocalFree, entry.LLMUnpriced)
+					statusBadge(fmt.Sprintf("%d tok · %.0f tok/s · %s", tokens, entry.LLMTokensPerSec, cost), toneInfo)
+				}
 			})
 
 			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6), style.NoShrink(true)).Children(func() {

@@ -8,13 +8,32 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
+func TestLocalScheduleOverBudget(t *testing.T) {
+	runner, cfg, request := scriptRunner(t, "echo local")
+	cfg.ExtraArgs = "--oss -m local"
+	done := make(chan RunState, 1)
+	scheduler := NewScheduler(ScheduleDeps{
+		Runner: runner,
+		LoadSettings: func(context.Context) (domain.Settings, error) {
+			return domain.Settings{AgentCLI: cfg, ProfileMaintenance: domain.ProfileMaintenanceConfig{Enabled: true, MinNewEntries: -1}, CostSafety: domain.CostSafetyConfig{DailyBudgetEnabled: true}}, nil
+		},
+		TodayCloudCostUSD: func(context.Context, time.Time) (float64, error) { return 2, nil },
+		BuildRequest:      func(domain.Settings) LaunchRequest { return request },
+		OnCompleted:       func(_ context.Context, state RunState) { done <- state },
+	})
+	scheduler.nowFn = func() time.Time { return time.Date(2026, 12, 15, 22, 30, 0, 0, time.Local) }
+	if !scheduler.CheckNow(t.Context()) || nextState(t, done).Status != "succeeded" {
+		t.Fatal("budget blocked local maintenance")
+	}
+}
+
 func TestSchedule(t *testing.T) {
 	for interval, hours := range map[string]time.Duration{"": 24, "daily": 24, "every_3_days": 72, "weekly": 168} {
 		if IntervalDuration(interval) != hours*time.Hour {
 			t.Fatal(interval)
 		}
 	}
-	for _, scenario := range []string{"disabled", "early", "few", "busy", "missing", "due"} {
+	for _, scenario := range []string{"disabled", "early", "few", "busy", "missing", "due", "budget"} {
 		t.Run(scenario, func(t *testing.T) {
 			runner, cfg, req := scriptRunner(t, "echo scheduled")
 			cfg.LaunchMode = "herdr"
@@ -30,8 +49,9 @@ func TestSchedule(t *testing.T) {
 			scheduler := NewScheduler(ScheduleDeps{
 				Runner: runner,
 				LoadSettings: func(context.Context) (domain.Settings, error) {
-					return domain.Settings{AgentCLI: cfg, ProfileMaintenance: maintenance}, nil
+					return domain.Settings{AgentCLI: cfg, ProfileMaintenance: maintenance, CostSafety: domain.CostSafetyConfig{DailyBudgetEnabled: scenario == "budget"}}, nil
 				},
+				TodayCloudCostUSD: func(context.Context, time.Time) (float64, error) { return 1, nil },
 				CountNewHistory: func(ctx context.Context, since int64) (int, error) {
 					if since != maintenance.LastRunAt {
 						t.Fatal(since)
@@ -60,6 +80,12 @@ func TestSchedule(t *testing.T) {
 				}
 				if scheduler.CheckNow(t.Context()) {
 					t.Fatal("duplicate run")
+				}
+			} else if scenario == "budget" {
+				scheduler.CheckNow(t.Context())
+				history := runner.History()
+				if len(history) != 1 || history[0].Status != "skipped" || history[0].Summary != "skipped: daily budget reached" {
+					t.Fatal(history)
 				}
 			} else if scenario == "few" {
 				scheduler.CheckNow(t.Context())

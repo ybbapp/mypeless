@@ -187,6 +187,7 @@ var migrations = []migration{
 	{version: 5, stmts: []string{
 		`CREATE TABLE IF NOT EXISTS sync_profile_files(rel_path TEXT PRIMARY KEY, sha256 TEXT NOT NULL DEFAULT '', deleted INTEGER NOT NULL DEFAULT 0)`,
 	}},
+	{version: 6, stmts: usageSchema},
 }
 
 func (s *SQLiteStore) migrate(ctx context.Context) error {

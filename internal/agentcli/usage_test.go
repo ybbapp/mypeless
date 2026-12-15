@@ -64,6 +64,8 @@ func TestRunnerPricing(t *testing.T) {
 			cfg.PricingSourceURL = server.URL
 			cfg.Provider, cfg.ExtraArgs = test.provider, test.extra
 			done := make(chan RunState, 1)
+			var observed []RunState
+			runner.OnUsage = func(state RunState) { observed = append(observed, state) }
 			if started, _ := runner.Start(t.Context(), cfg, req, "manual", func(state RunState) { done <- state }); !started {
 				t.Fatal("not started")
 			}
@@ -73,6 +75,9 @@ func TestRunnerPricing(t *testing.T) {
 				t.Fatal(final, records)
 			}
 			usage, cost := records[0].Usage, records[0].Cost
+			if len(observed) != 1 || observed[0].Trigger != "manual" || observed[0].Usage == nil || observed[0].Cost == nil || records[0].TokensPerSec != domain.TokenRate(test.output, records[0].DurationMS) {
+				t.Fatal(observed, records)
+			}
 			if usage == nil || usage.Model != test.model || usage.InputTokens != test.input || usage.CacheReadTokens != test.read || usage.CacheWriteTokens != test.write || usage.OutputTokens != test.output || usage.InputIncludesCache != test.includes || *usage != *final.Usage {
 				t.Fatal(usage)
 			}

@@ -176,13 +176,40 @@ func parseOutputLine(provider, line string) (string, *pricing.TokenUsage, float6
 }
 
 type usageTracker struct {
+	local           bool
 	provider, model string
 	reported        float64
 	byModel         map[string]pricing.TokenUsage
 }
 
+func localTarget(provider, extra string) bool {
+	if provider == "omlx" || provider == "ollama" {
+		return true
+	}
+	args := SplitArgs(extra)
+	for index, arg := range args {
+		key, value, inline := strings.Cut(arg, "=")
+		if key == "--oss" && (!inline || value == "true") {
+			return true
+		}
+		if !inline && index+1 < len(args) {
+			value = args[index+1]
+		}
+		if key == "--provider" && (value == "ollama" || value == "omlx") {
+			return true
+		}
+		if key == "-m" || key == "--model" {
+			if strings.HasPrefix(value, "ollama/") || strings.HasPrefix(value, "omlx/") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func newUsageTracker(provider, extra string) *usageTracker {
 	tracker := &usageTracker{provider: provider, byModel: make(map[string]pricing.TokenUsage)}
+	tracker.local = localTarget(provider, extra)
 	args := SplitArgs(extra)
 	for index, arg := range args {
 		key, value, inline := strings.Cut(arg, "=")
@@ -223,7 +250,10 @@ func (tracker *usageTracker) consume(line string) string {
 func (tracker *usageTracker) estimate(ctx context.Context, catalog *pricing.Catalog, source string) (*pricing.TokenUsage, *pricing.CostEstimate) {
 	var usage *pricing.TokenUsage
 	if len(tracker.byModel) > 0 {
-		status, _ := catalog.EnsureLoaded(ctx, source)
+		var status pricing.CatalogStatus
+		if !tracker.local {
+			status, _ = catalog.EnsureLoaded(ctx, source)
+		}
 		names := slices.Sorted(maps.Keys(tracker.byModel))
 		usage = &pricing.TokenUsage{Model: strings.Join(names, ", ")}
 		total := pricing.CostEstimate{PricingMatched: true, LocalFree: true, PriceSource: status.SourceURL}
@@ -232,6 +262,9 @@ func (tracker *usageTracker) estimate(ctx context.Context, catalog *pricing.Cata
 			detail := tracker.byModel[name]
 			addUsage(usage, detail)
 			price, id, ok := status.Lookup(detail.Provider, name)
+			if tracker.local {
+				price, id, ok = pricing.ModelPrice{LocalFree: true}, name, true
+			}
 			if !ok {
 				total.PricingMatched = false
 				continue

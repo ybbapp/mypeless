@@ -62,7 +62,7 @@ func (c *Controller) runLivePolish(ctx context.Context, rec *recordingSession, c
 			retry = time.After(remaining)
 			continue
 		}
-		if c.checkEndpoints(ctx, domain.Settings{LLM: config}) != nil {
+		if c.liveBudgetReached(ctx, rec) || c.checkEndpoints(ctx, domain.Settings{LLM: config}) != nil {
 			continue
 		}
 		config = c.resolveLLM(ctx, config)
@@ -70,7 +70,7 @@ func (c *Controller) runLivePolish(ctx context.Context, rec *recordingSession, c
 			return
 		}
 		last, attempted = time.Now(), raw
-		text, err := client.PolishLiveDelta(ctx, config, req)
+		text, err := client.PolishLiveDelta(c.observeUsage(ctx, rec, domain.UsageFeatureLivePolish), config, req)
 		text = strings.TrimSpace(text)
 		if err != nil || !validLiveDraft(req, text) {
 			continue

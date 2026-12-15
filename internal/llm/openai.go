@@ -90,15 +90,17 @@ type chatMessage struct {
 }
 
 type chatCompletionRequest struct {
-	Temperature *float64        `json:"temperature,omitempty"`
-	Template    map[string]bool `json:"chat_template_kwargs,omitempty"`
-	Model       string          `json:"model"`
-	Messages    []chatMessage   `json:"messages"`
-	MaxTokens   int             `json:"max_tokens,omitempty"`
-	Stream      bool            `json:"stream,omitempty"`
+	StreamOptions map[string]bool `json:"stream_options,omitempty"`
+	Temperature   *float64        `json:"temperature,omitempty"`
+	Template      map[string]bool `json:"chat_template_kwargs,omitempty"`
+	Model         string          `json:"model"`
+	Messages      []chatMessage   `json:"messages"`
+	MaxTokens     int             `json:"max_tokens,omitempty"`
+	Stream        bool            `json:"stream,omitempty"`
 }
 
 type chatCompletionResponse struct {
+	chatMetrics
 	Choices []struct {
 		Message chatMessage `json:"message"`
 	} `json:"choices"`
@@ -106,6 +108,7 @@ type chatCompletionResponse struct {
 }
 
 type chatCompletionEvent struct {
+	chatMetrics
 	Choices []struct {
 		Delta chatMessage `json:"delta"`
 	} `json:"choices"`
@@ -118,6 +121,35 @@ type modelsResponse struct {
 		ModelType string `json:"model_type"`
 	} `json:"data"`
 	Error *apiErrorPayload `json:"error,omitempty"`
+}
+
+type chatMetrics struct {
+	Model string `json:"model"`
+	Usage *struct {
+		Prompt     int64 `json:"prompt_tokens"`
+		Input      int64 `json:"input_tokens"`
+		Completion int64 `json:"completion_tokens"`
+		Output     int64 `json:"output_tokens"`
+		Hit        int64 `json:"prompt_cache_hit_tokens"`
+		Read       int64 `json:"cache_read_input_tokens"`
+		Write      int64 `json:"cache_creation_input_tokens"`
+		Details    struct {
+			Cached int64 `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
+	} `json:"usage"`
+}
+
+func (metrics chatMetrics) capture(call *domain.LLMCallUsage) {
+	if metrics.Model != "" {
+		call.Model = metrics.Model
+	}
+	if usage := metrics.Usage; usage != nil {
+		call.InputTokens = max(usage.Prompt, usage.Input)
+		call.OutputTokens = max(usage.Completion, usage.Output)
+		call.CacheReadTokens = max(usage.Details.Cached, usage.Hit, usage.Read)
+		call.CacheWriteTokens = usage.Write
+		call.InputIncludesCache = usage.Read == 0 && usage.Write == 0
+	}
 }
 
 type apiErrorEnvelope struct {
@@ -293,6 +325,7 @@ func (c *OpenAIClient) completeChat(ctx context.Context, config domain.LLMConfig
 }
 
 func (c *OpenAIClient) requestChat(ctx context.Context, config domain.LLMConfig, payload chatCompletionRequest, onDelta func(string)) (string, error) {
+	startedAt := time.Now()
 	if strings.TrimSpace(config.Model) == "" {
 		config.Model = config.CachedModel
 	}
@@ -309,16 +342,24 @@ func (c *OpenAIClient) requestChat(ctx context.Context, config domain.LLMConfig,
 	if omlx {
 		payload.Template = map[string]bool{"enable_thinking": false}
 	}
-	bodyBytes, err := json.Marshal(payload)
-	if err != nil {
-		return "", err
-	}
-
 	accept := "application/json"
 	if stream {
 		accept = "text/event-stream"
+		payload.StreamOptions = map[string]bool{"include_usage": true}
 	}
-	resp, err := c.doWithV1Fallback(callCtx, http.MethodPost, baseURL, "/chat/completions", accept, apiKey, bodyBytes)
+	send := func() (*http.Response, error) {
+		bodyBytes, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		return c.doWithV1Fallback(callCtx, http.MethodPost, baseURL, "/chat/completions", accept, apiKey, bodyBytes)
+	}
+	resp, err := send()
+	if err == nil && stream && (resp.StatusCode == 400 || resp.StatusCode == 422) {
+		resp.Body.Close()
+		payload.StreamOptions = nil
+		resp, err = send()
+	}
 	if err != nil {
 		return "", redactErr(err, apiKey)
 	}
@@ -329,8 +370,14 @@ func (c *OpenAIClient) requestChat(ctx context.Context, config domain.LLMConfig,
 	}
 
 	contentType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	call := domain.LLMCallUsage{Provider: config.Provider, Model: payload.Model}
+	defer func() {
+		call.DurationMS = time.Since(startedAt).Milliseconds()
+		call.TokensPerSec = domain.TokenRate(call.OutputTokens, call.DurationMS)
+		domain.EmitLLMUsage(ctx, call)
+	}()
 	if stream && contentType != "application/json" {
-		return readChatStream(callCtx, resp, apiKey, onDelta)
+		return readChatStream(callCtx, resp, apiKey, onDelta, startedAt, &call)
 	}
 	var decoded chatCompletionResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&decoded); err != nil {
@@ -342,6 +389,7 @@ func (c *OpenAIClient) requestChat(ctx context.Context, config domain.LLMConfig,
 	if decoded.Error != nil {
 		return "", mapAPIError(resp.StatusCode, decoded.Error, apiKey)
 	}
+	decoded.capture(&call)
 	if len(decoded.Choices) == 0 {
 		return "", fmt.Errorf("%w: empty choices in completion response", ErrUpstream)
 	}
@@ -380,7 +428,7 @@ func emitVisible(text string, emit func(string)) int {
 	return len(text)
 }
 
-func readChatStream(ctx context.Context, resp *http.Response, apiKey string, onDelta func(string)) (string, error) {
+func readChatStream(ctx context.Context, resp *http.Response, apiKey string, onDelta func(string), startedAt time.Time, call *domain.LLMCallUsage) (string, error) {
 	reader := bufio.NewReader(resp.Body)
 	var event, text strings.Builder
 	pending := 0
@@ -416,7 +464,11 @@ func readChatStream(ctx context.Context, resp *http.Response, apiKey string, onD
 				if chunk.Error != nil {
 					return "", mapAPIError(resp.StatusCode, chunk.Error, apiKey)
 				}
+				chunk.capture(call)
 				if len(chunk.Choices) > 0 && chunk.Choices[0].Delta.Content != "" {
+					if text.Len() == 0 {
+						call.TTFTMS = time.Since(startedAt).Milliseconds()
+					}
 					delta := chunk.Choices[0].Delta.Content
 					text.WriteString(delta)
 					if onDelta != nil {

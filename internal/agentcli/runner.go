@@ -47,6 +47,7 @@ func (state RunState) clone() RunState {
 }
 
 type Runner struct {
+	OnUsage     func(RunState)
 	catalog     *pricing.Catalog
 	HistoryPath string
 	DiffHook    func(beforeFiles, afterFiles map[string][]byte) MaintenanceDiff
@@ -58,6 +59,8 @@ type Runner struct {
 	cancel      context.CancelFunc
 	subs        map[chan RunState]struct{}
 }
+
+func (runner *Runner) PricingCatalog() *pricing.Catalog { return runner.catalog }
 
 func NewRunner(manager *Manager) *Runner {
 	if manager == nil {
@@ -193,6 +196,9 @@ func (runner *Runner) wait(ctx context.Context, cmd *exec.Cmd, output *lineWrite
 		final.Status, final.Stage = "succeeded", "done"
 	}
 	final.Usage, final.Cost = output.usage.estimate(ctx, runner.catalog, output.source)
+	if runner.OnUsage != nil && (final.Usage != nil || final.Cost != nil) {
+		runner.OnUsage(final.clone())
+	}
 	runner.record(final)
 	runner.mu.Lock()
 	runner.cancel()

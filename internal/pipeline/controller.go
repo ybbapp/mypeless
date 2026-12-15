@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/pricing"
 	"github.com/ybbapp/mypeless/internal/profile"
 )
 
@@ -28,6 +29,8 @@ var _ domain.Controller = (*Controller)(nil)
 
 // Deps injects external ports and optional runtime hooks into Controller.
 type Deps struct {
+	Usage                UsageStore
+	Pricing              *pricing.Catalog
 	Profile              *profile.Store
 	Vocabulary           domain.Vocabulary
 	TailDrainDelay       time.Duration
@@ -646,7 +649,9 @@ func (c *Controller) TestLLMConnection(ctx context.Context, config domain.LLMCon
 	if c.deps.LLM == nil {
 		return fmt.Errorf("%w: llm client unavailable", domain.ErrInvalidConfig)
 	}
-	return c.deps.LLM.TestConnection(ctx, config)
+	rec := &recordingSession{settings: domain.Settings{LLM: config, AgentCLI: c.Snapshot().Settings.AgentCLI}}
+	defer c.finishUsage(rec, 0)
+	return c.deps.LLM.TestConnection(c.observeUsage(ctx, rec, domain.UsageFeatureConnection), config)
 }
 
 // ListLLMModels lists available models for the given LLM config.

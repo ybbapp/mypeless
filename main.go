@@ -19,6 +19,7 @@ import (
 	"github.com/ybbapp/mypeless/internal/native"
 	"github.com/ybbapp/mypeless/internal/phonemic"
 	"github.com/ybbapp/mypeless/internal/pipeline"
+	"github.com/ybbapp/mypeless/internal/pricing"
 	"github.com/ybbapp/mypeless/internal/profile"
 	"github.com/ybbapp/mypeless/internal/screen"
 	"github.com/ybbapp/mypeless/internal/storage"
@@ -122,7 +123,11 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		log.Printf("profile unavailable: %v", err)
 	}
 	engine := cloudsync.NewEngine(store, cloudsync.NewFS(""), secrets, cloudsync.WithProfile(profileStore))
+	agentMgr := agentcli.NewManager()
+	agentRunner := agentMgr.Runner()
 	ctrl := pipeline.NewController(pipeline.Deps{
+		Usage:          store,
+		Pricing:        agentRunner.PricingCatalog(),
 		Profile:        profileStore,
 		Vocabulary:     vocabulary,
 		TailDrainDelay: 150 * time.Millisecond,
@@ -199,8 +204,23 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	micMonitor := phonemic.NewRouterLevelMonitor(localMonitor, phoneMic)
 	historyPlayer := audio.NewPlayer()
 	omlxMgr := stt.NewOMLXManager(secrets)
-	agentMgr := agentcli.NewManager()
-	agentRunner := agentMgr.Runner()
+	agentRunner.OnUsage = func(state agentcli.RunState) {
+		record := state.Record()
+		event := domain.UsageEvent{CreatedAt: state.FinishedAt, Feature: domain.UsageFeatureMaintenance, Trigger: state.Trigger, Provider: state.AgentProvider, DurationMS: record.DurationMS, TokensPerSec: record.TokensPerSec}
+		var usage pricing.TokenUsage
+		var cost pricing.CostEstimate
+		if state.Usage != nil {
+			usage = *state.Usage
+			event.Model = usage.Model
+		}
+		if state.Cost != nil {
+			cost = *state.Cost
+		}
+		pricing.ApplyUsage(&event, usage, cost)
+		if _, err := store.RecordUsage(context.WithoutCancel(ctx), event); err != nil {
+			log.Printf("record maintenance usage: %v", err)
+		}
+	}
 	app.OnBeforeQuit(func(*mygo.QuitEvent) {
 		agentRunner.Cancel()
 		omlxMgr.Close()
@@ -220,6 +240,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		OMLX:               omlxMgr,
 		Profile:            profileSvc,
 		AgentCLI:           ui.NewAgentCLIAdapter(agentMgr, agentRunner),
+		UsageSummary:       store.UsageSummary,
 		WatchAudioDevices: func(watchCtx context.Context) <-chan struct{} {
 			return watchMicrophones(watchCtx, audio.WatchDevices(watchCtx), phoneMic.WatchDevices(watchCtx))
 		},
@@ -288,8 +309,9 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 
 	startHotkeys()
 	agentcli.NewScheduler(agentcli.ScheduleDeps{
-		Runner:       agentRunner,
-		LoadSettings: func(context.Context) (domain.Settings, error) { return ctrl.Snapshot().Settings, nil },
+		TodayCloudCostUSD: store.TodayCloudCostUSD,
+		Runner:            agentRunner,
+		LoadSettings:      func(context.Context) (domain.Settings, error) { return ctrl.Snapshot().Settings, nil },
 		CountNewHistory: func(c context.Context, sinceUnix int64) (int, error) {
 			query := domain.HistoryQuery{Limit: 1}
 			if sinceUnix > 0 {

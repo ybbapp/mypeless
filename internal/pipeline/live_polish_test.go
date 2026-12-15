@@ -44,6 +44,7 @@ func (client *liveTestClient) PolishLiveDelta(ctx context.Context, _ domain.LLMC
 		close(client.cancelled)
 		return "", ctx.Err()
 	case reply := <-client.replies:
+		domain.EmitLLMUsage(ctx, domain.LLMCallUsage{InputTokens: 30, OutputTokens: 10, DurationMS: 500})
 		return reply, nil
 	}
 }
@@ -120,10 +121,35 @@ func TestLivePolishSingleFlight(t *testing.T) {
 	if state := awaitPhase(t, sub, domain.CapsuleSuccess); state.LiveRevision != nil {
 		t.Fatal(state)
 	}
+	page, err := ctrl.SearchHistory(t.Context(), domain.HistoryQuery{})
+	if err != nil || len(page.Entries) != 1 || page.Entries[0].LLMInputTokens != 120 || page.Entries[0].LLMOutputTokens != 40 || !page.Entries[0].LLMLocalFree {
+		t.Fatal(page, err)
+	}
 	native.mu.Lock()
 	defer native.mu.Unlock()
 	if len(native.injections) != 1 || native.injections[0].Text != final {
 		t.Fatal(native.injections)
+	}
+}
+
+func TestLiveBudget(t *testing.T) {
+	ctrl, _, client, _, emit := liveTestFixture(t)
+	if _, err := ctrl.deps.Usage.RecordUsage(t.Context(), domain.UsageEvent{CreatedAt: time.Now(), CostUSD: 1}); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.mu.Lock()
+	rec := ctrl.rec
+	rec.settings.CostSafety.DailyBudgetEnabled = true
+	ctrl.mu.Unlock()
+	cloud := &recordingSession{settings: rec.settings}
+	cloud.settings.LLM = domain.LLMConfig{Provider: "cloud", BaseURL: "https://example.invalid"}
+	if !ctrl.liveBudgetReached(t.Context(), cloud) {
+		t.Fatal("cloud request allowed")
+	}
+	emit("请帮我查一下明天的日程")
+	awaitValue(t, client.requests)
+	if err := ctrl.CancelRecording(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 }
 

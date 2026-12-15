@@ -24,6 +24,56 @@ type memSecrets struct {
 	data map[string][]byte
 }
 
+func TestChatUsage(t *testing.T) {
+	for _, mode := range []string{"json", "stream", "retry", "anthropic"} {
+		t.Run(mode, func(t *testing.T) {
+			stream := mode == "stream" || mode == "retry"
+			attempts := 0
+			client := NewOpenAIClient(nil, WithHTTPClient(newHandlerClient(func(writer http.ResponseWriter, req *http.Request) {
+				attempts++
+				var payload chatCompletionRequest
+				if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+					t.Fatal(err)
+				}
+				if payload.StreamOptions["include_usage"] != (stream && attempts == 1) {
+					t.Fatal(payload)
+				}
+				if mode == "retry" && attempts == 1 {
+					writer.WriteHeader(400)
+					return
+				}
+				time.Sleep(3 * time.Millisecond)
+				if stream {
+					writer.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(writer, `data: {"model":"actual","choices":[{"delta":{"content":"OK"}}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":80,"completion_tokens":10,"prompt_cache_hit_tokens":20}}
+
+data: [DONE]
+
+`)
+					return
+				}
+				if mode == "anthropic" {
+					fmt.Fprint(writer, `{"choices":[{"message":{"content":"OK"}}],"usage":{"input_tokens":80,"output_tokens":10,"cache_read_input_tokens":20,"cache_creation_input_tokens":5}}`)
+					return
+				}
+				fmt.Fprint(writer, `{"choices":[{"message":{"content":"OK"}}],"usage":{"prompt_tokens":80,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":20}}}`)
+			})))
+			var calls []domain.LLMCallUsage
+			ctx := domain.WithLLMUsageObserver(t.Context(), func(call domain.LLMCallUsage) { calls = append(calls, call) })
+			text, err := client.requestChat(ctx, domain.LLMConfig{Provider: "omlx", BaseURL: "http://localhost:42001/v1", Model: "fallback"}, chatCompletionRequest{Stream: stream}, nil)
+			if err != nil || text != "OK" || len(calls) != 1 {
+				t.Fatal(text, err, calls)
+			}
+			call := calls[0]
+			if call.InputTokens != 80 || call.OutputTokens != 10 || call.CacheReadTokens != 20 || call.InputIncludesCache != (mode != "anthropic") || call.DurationMS < 3 || call.TokensPerSec != 10000/float64(call.DurationMS) || (call.TTFTMS > 0) != stream || call.TTFTMS > call.DurationMS || (call.Model == "actual") != stream || mode == "anthropic" && call.CacheWriteTokens != 5 {
+				t.Fatal(call)
+			}
+		})
+	}
+}
+
 func TestPolishLiveDelta(t *testing.T) {
 	prev := strings.Repeat("检查", 80)
 	client := NewOpenAIClient(nil, WithHTTPClient(newHandlerClient(func(writer http.ResponseWriter, req *http.Request) {

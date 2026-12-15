@@ -2,6 +2,26 @@ package domain
 
 import "context"
 
+type LLMCallUsage struct {
+	Provider, Model                                              string
+	InputTokens, CacheReadTokens, CacheWriteTokens, OutputTokens int64
+	InputIncludesCache                                           bool
+	DurationMS, TTFTMS                                           int64
+	TokensPerSec                                                 float64
+}
+
+type usageObserverKey struct{}
+
+func WithLLMUsageObserver(ctx context.Context, fn func(LLMCallUsage)) context.Context {
+	return context.WithValue(ctx, usageObserverKey{}, fn)
+}
+
+func EmitLLMUsage(ctx context.Context, usage LLMCallUsage) {
+	if observe, _ := ctx.Value(usageObserverKey{}).(func(LLMCallUsage)); observe != nil {
+		observe(usage)
+	}
+}
+
 type TranscribeOptions struct {
 	Config            STTConfig
 	ContextualStrings []string

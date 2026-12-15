@@ -16,6 +16,9 @@ import (
 
 func usd(value float64) string { return fmt.Sprintf("$%.4f", value) }
 func compactTokens(value int64) string {
+	if value >= 1000000 {
+		return fmt.Sprintf("%.1fM", float64(value)/1000000)
+	}
 	if value >= 1000 {
 		return fmt.Sprintf("%.1fk", float64(value)/1000)
 	}
@@ -32,6 +35,9 @@ func maintenancePrice(s *appState, lang domain.Language, rec agentcli.Maintenanc
 }
 func maintenanceCostDetail(s *appState, lang domain.Language, rec agentcli.MaintenanceRecord) string {
 	var parts []string
+	if rec.TokensPerSec > 0 {
+		parts = append(parts, fmt.Sprintf("%.1f tok/s", rec.TokensPerSec))
+	}
 	if usage := rec.Usage; usage != nil {
 		if usage.Model != "" {
 			parts = append(parts, t(s.tr, lang, "settings.profile.costModel", usage.Model))
@@ -203,6 +209,9 @@ func maintenanceOutcome(s *appState, lang domain.Language, record agentcli.Maint
 	case "cancelled":
 		return base, toneWarning
 	case "skipped":
+		if record.Summary == "skipped: daily budget reached" {
+			return t(s.tr, lang, "usage.reached"), toneWarning
+		}
 		var count, minimum int
 		if _, err := fmt.Sscanf(record.Summary, "skipped: %d/%d new entries", &count, &minimum); err == nil {
 			base = t(s.tr, lang, "settings.profile.skippedCount", count, minimum)

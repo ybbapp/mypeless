@@ -3,6 +3,9 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"io"
+	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/pricing"
 	"github.com/ybbapp/mypeless/internal/profile"
 	"github.com/ybbapp/mypeless/internal/storage"
 	"github.com/ybbapp/mypeless/internal/stt"
@@ -140,6 +144,72 @@ type fakePolishClient struct {
 	domain.LLMClient
 	polish   func(context.Context, domain.PolishRequest) (string, error)
 	complete func(context.Context, domain.CompletionRequest) (string, error)
+}
+
+type meteredTranslation struct{ fakePolishClient }
+
+func (*meteredTranslation) Translate(ctx context.Context, _ domain.LLMConfig, _ domain.TranslateRequest) (string, error) {
+	domain.EmitLLMUsage(ctx, domain.LLMCallUsage{InputTokens: 100, CacheReadTokens: 40, InputIncludesCache: true, OutputTokens: 10, DurationMS: 500})
+	return "hello", nil
+}
+
+func TestTranslationPricing(t *testing.T) {
+	const source = "https://prices.invalid/catalog"
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() != source {
+			return nil, errors.New("wrong price source")
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"test":{"cost":{"input":10,"cache_read":1,"output":20}}}`))}, nil
+	})}
+	engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+		return domain.Transcription{Text: "你好"}, nil
+	}}
+	deps := Deps{Audio: &fakeAudio{}, Native: &fakeNative{}, LLM: &meteredTranslation{}, Pricing: pricing.NewCatalog(filepath.Join(t.TempDir(), "prices.json"), client)}
+	ctrl, sub := dictationFixture(t, deps, engine, func(settings *domain.Settings) {
+		settings.AgentCLI.PricingSourceURL = source
+		settings.LLM = domain.LLMConfig{Provider: "cloud", BaseURL: "https://cloud.invalid/v1", Model: "test"}
+	})
+	if err := ctrl.StartRecording(t.Context(), domain.HotkeyTranslate); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.StopRecording(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	awaitPhase(t, sub, domain.CapsuleSuccess)
+	summary, err := ctrl.deps.Store.(*storage.SQLiteStore).UsageSummary(t.Context(), time.Now(), 1)
+	if err != nil || len(summary.Recent) != 1 {
+		t.Fatal(summary, err)
+	}
+	event := summary.Recent[0]
+	if event.Feature != domain.UsageFeatureTranslate || event.HistoryID == 0 || event.MatchedPriceID != "test" || event.InputTokens != 100 || math.Abs(event.CostUSD-0.00084) > 1e-10 || math.Abs(event.CacheSavingsUSD-0.00036) > 1e-10 {
+		t.Fatal(event)
+	}
+}
+
+func TestPolishUsageHistory(t *testing.T) {
+	engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+		return domain.Transcription{Text: "some words to polish"}, nil
+	}}
+	client := &fakePolishClient{polish: func(ctx context.Context, req domain.PolishRequest) (string, error) {
+		domain.EmitLLMUsage(ctx, domain.LLMCallUsage{InputTokens: 100, OutputTokens: 24, DurationMS: 500})
+		return req.Text, nil
+	}}
+	ctrl, sub := dictationFixture(t, Deps{Audio: &fakeAudio{stopBuf: domain.AudioBuffer{Duration: time.Second}}, Native: &fakeNative{}, LLM: client}, engine, func(settings *domain.Settings) {
+		settings.AutoPolish = true
+		settings.DisablePolishFastPath = true
+		settings.LLM = domain.LLMConfig{Provider: "omlx", Model: "test"}
+	})
+	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.StopRecording(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	awaitPhase(t, sub, domain.CapsuleSuccess)
+	page, err := ctrl.SearchHistory(t.Context(), domain.HistoryQuery{})
+	if err != nil || len(page.Entries) != 1 || !page.Entries[0].LLMLocalFree || page.Entries[0].LLMTokensPerSec != 48 {
+		t.Fatal(page, err)
+	}
 }
 
 func (client *fakePolishClient) Complete(ctx context.Context, _ domain.LLMConfig, req domain.CompletionRequest) (string, error) {
@@ -317,6 +387,9 @@ func dictationFixture(t *testing.T, deps Deps, engine domain.STTEngine, configur
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	deps.Store = store
+	if deps.Usage == nil {
+		deps.Usage = store
+	}
 	deps.STT = &fakeSTTRegistry{engines: map[domain.STTProvider]domain.STTEngine{engine.ID(): engine}}
 	ctrl := NewController(deps)
 	if err := ctrl.Start(context.Background()); err != nil {

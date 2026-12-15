@@ -10,12 +10,13 @@ import (
 )
 
 type ScheduleDeps struct {
-	Runner          *Runner
-	LoadSettings    func(context.Context) (domain.Settings, error)
-	CountNewHistory func(context.Context, int64) (int, error)
-	IsBusy          func() bool
-	BuildRequest    func(domain.Settings) LaunchRequest
-	OnCompleted     func(context.Context, RunState)
+	TodayCloudCostUSD func(context.Context, time.Time) (float64, error)
+	Runner            *Runner
+	LoadSettings      func(context.Context) (domain.Settings, error)
+	CountNewHistory   func(context.Context, int64) (int, error)
+	IsBusy            func() bool
+	BuildRequest      func(domain.Settings) LaunchRequest
+	OnCompleted       func(context.Context, RunState)
 }
 
 type Scheduler struct {
@@ -152,6 +153,19 @@ func (scheduler *Scheduler) CheckNow(ctx context.Context) bool {
 	if agent == nil {
 		scheduler.consumed = key
 		return false
+	}
+	if settings.CostSafety.DailyBudgetEnabled && deps.TodayCloudCostUSD != nil && !localTarget(agent.Provider, settings.AgentCLI.ExtraArgs) {
+		spent, err := deps.TodayCloudCostUSD(ctx, now)
+		if err != nil {
+			return false
+		}
+		if spent >= settings.CostSafety.Budget() {
+			state := RunState{StartedAt: now, FinishedAt: now, Trigger: "scheduled", Status: "skipped", AgentName: agent.Name, AgentProvider: agent.Provider, Summary: "skipped: daily budget reached"}
+			if deps.Runner.skip(state) {
+				scheduler.consumed = key
+			}
+			return false
+		}
 	}
 	if minimum := EffectiveMinimum(cfg.MinNewEntries); minimum > 0 {
 		if deps.CountNewHistory == nil {

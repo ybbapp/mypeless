@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/pricing"
 )
 
@@ -34,6 +35,7 @@ type MaintenanceDiff struct {
 }
 
 type MaintenanceRecord struct {
+	TokensPerSec  float64               `json:"tokensPerSec,omitempty"`
 	Usage         *pricing.TokenUsage   `json:"usage,omitempty"`
 	Cost          *pricing.CostEstimate `json:"cost,omitempty"`
 	DurationMS    int64                 `json:"durationMs,omitempty"`
@@ -176,9 +178,14 @@ func (runner *Runner) readHistory() []MaintenanceRecord {
 }
 
 func (state RunState) Record() MaintenanceRecord {
+	duration := max(0, state.FinishedAt.Sub(state.StartedAt).Milliseconds())
+	var rate float64
+	if state.Usage != nil {
+		rate = domain.TokenRate(state.Usage.OutputTokens, duration)
+	}
 	return MaintenanceRecord{
 		Usage: state.Usage, Cost: state.Cost,
-		DurationMS: max(0, state.FinishedAt.Sub(state.StartedAt).Milliseconds()), LogTail: state.LogLines[max(0, len(state.LogLines)-12):],
+		DurationMS: duration, TokensPerSec: rate, LogTail: state.LogLines[max(0, len(state.LogLines)-12):],
 		RulesAdded: state.RulesAdded, RulesRemoved: state.RulesRemoved, WordsAdded: state.WordsAdded, WordsRemoved: state.WordsRemoved, Diffs: state.Diffs,
 		ID: state.StartedAt.UTC().Format(time.RFC3339Nano), StartedAt: state.StartedAt, FinishedAt: state.FinishedAt,
 		Trigger: state.Trigger, Status: state.Status, AgentProvider: state.AgentProvider, AgentName: state.AgentName,

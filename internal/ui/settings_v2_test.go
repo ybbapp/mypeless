@@ -25,6 +25,63 @@ type fakeProfileService struct {
 	reloadCalls int
 }
 
+func usageTester(test *testing.T, theme domain.Theme) (*mygoui.Tester, *fakeController) {
+	test.Helper()
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	ctrl.snap.Settings.Theme = theme
+	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts.UsageSummary = func(ctx context.Context, now time.Time, limit int) (domain.UsageSummary, error) {
+		data := domain.UsageSummary{TotalCalls30d: 128, LocalCalls: 94, TotalTokens: 1000000, LocalFreeTokens: 680000, CloudCacheTokens: 200000, AvgTokensPerSec: 42.5, AvgTTFTMS: 186, CacheHitRatio: 0.32, LocalFreeSavedUSD: 0.62, CacheSavings30dUSD: 0.44, TotalSavedUSD: 1.06, TodayCloudCostUSD: 0.51, TodayCostUSD: 0.51, WeekCostUSD: 0.74, MonthCostUSD: 0.91, ActiveDays7d: 6}
+		for index, count := range []int64{24000, 0, 57500, 31600, 72000, 46500, 63400} {
+			day := domain.DailyUsageBucket{Date: now.AddDate(0, 0, index-6).Format(time.DateOnly), TotalTokens: count, LocalFreeTokens: count * int64(index+2) / 10, CloudCacheTokens: count / 6}
+			day.CloudTokens = count - day.LocalFreeTokens
+			if count > 0 {
+				day.Calls = 5
+			}
+			data.Daily = append(data.Daily, day)
+		}
+		data.Daily[6].CacheSavingsUSD = 0.064
+		data.AvgDurationMS = 823
+		for index, feature := range []domain.UsageFeature{domain.UsageFeaturePolish, domain.UsageFeatureLivePolish, domain.UsageFeatureTranslate, domain.UsageFeatureMaintenance} {
+			data.ByFeature = append(data.ByFeature, domain.FeatureUsageSummary{Feature: feature, Calls: []int{54, 40, 27, 7}[index], InputTokens: []int64{430000, 250000, 220000, 100000}[index], AvgTokensPerSec: []float64{51.8, 48.2, 35.6, 29.4}[index], LocalFree: index < 2, CostUSD: []float64{0, 0, 0.35, 0.56}[index]})
+		}
+		data.Recent = []domain.UsageEvent{{CreatedAt: now, Feature: domain.UsageFeaturePolish, Model: "example-local", InputTokens: 810, CacheReadTokens: 40, OutputTokens: 30, DurationMS: 750, TokensPerSec: 40, LocalFree: true}}
+		return data, nil
+	}
+	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1050)
+	if err := view.Click("AI 配置"); err != nil {
+		test.Fatal(err)
+	}
+	waitFor(test, view, "usage summary", func() bool { return view.HasText("近 30 天已为你省下 $1.06") })
+	return view, ctrl
+}
+
+func TestUsageSettings(test *testing.T) {
+	view, ctrl := usageTester(test, domain.ThemeLight)
+	for _, text := range []string{"用量与费用安全", "近 7 天趋势", "近 7 天活跃 6 天", "12/5", "12/6", "12/7", "12/8", "12/9", "12/10", "今天", "本地免费 68%", "云端缓存 20%", "云端计费 12%", "今日费用", "$0.5100", "$0.7400", "$0.9100", "42.5 tok/s", "缓存命中 32%", "极速响应", "听写润色", "实时流式润色", "翻译", "规则整理", "$1.00"} {
+		if !view.HasText(text) {
+			test.Fatal(text, view.Texts())
+		}
+	}
+	for _, name := range []string{"每日云端费用上限", "每日预算", "$0.50", "最近 20 条消耗明细"} {
+		if err := view.Click(name); err != nil {
+			test.Fatalf("%s: %v", name, err)
+		}
+	}
+	waitFor(test, view, "details and warning", func() bool {
+		return view.HasText("example-local") && view.HasText("750 ms") && view.HasText("今日已达预算上限")
+	})
+	if err := view.Click("Save Settings"); err != nil {
+		test.Fatal(err)
+	}
+	waitFor(test, view, "budget persisted", func() bool {
+		cfg := ctrl.Snapshot().Settings.CostSafety
+		return cfg.DailyBudgetEnabled && cfg.DailyBudgetUSD == 0.5
+	})
+	assertNoReactiveBugs(test, view)
+}
+
 func (f *fakeProfileService) Dir() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()

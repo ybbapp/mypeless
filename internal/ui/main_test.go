@@ -728,6 +728,45 @@ func TestSidebarNavigationAndLanguageThemeSwitch(t *testing.T) {
 	assertNoReactiveBugs(t, tt)
 }
 
+func TestUsageHistoryBadge(t *testing.T) {
+	ctrl := newFakeController(true)
+	for index := range ctrl.history {
+		entry := &ctrl.history[index]
+		entry.LLMInputTokens = 800
+		entry.LLMOutputTokens = 40
+		entry.LLMTokensPerSec = 42
+		entry.LLMCostUSD = 0.0012
+		entry.LLMLocalFree = index == 0
+	}
+	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageHistory, nil)), 1040, 900)
+	waitFor(t, view, "usage badges", func() bool {
+		return view.HasText("840 tok · 42 tok/s · Free local") && view.HasText("840 tok · 42 tok/s · $0.0012")
+	})
+	assertNoReactiveBugs(t, view)
+}
+
+func TestUsageChartsScreenshots(t *testing.T) {
+	if os.Getenv("MYPELESS_UI_SHOTS") != "1" {
+		t.Skip("MYPELESS_UI_SHOTS=1")
+	}
+	const dir = "/tmp/mypeless-ui-shots"
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, theme := range []domain.Theme{domain.ThemeDark, domain.ThemeLight} {
+		view, _ := usageTester(t, theme)
+		view.Advance(150 * time.Millisecond)
+		assertNoReactiveBugs(t, view)
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, view.Image()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "usage-charts-"+string(theme)+".png"), buf.Bytes(), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestHistorySearchAndDelete(t *testing.T) {
 	ctrl := newFakeController(true)
 	tr := &i18n.Translator{}
