@@ -530,7 +530,7 @@
   "settings.autoInject": "自动插入文本",
   "settings.autoInjectDesc": "说完后自动把文字输入到当前光标处；关闭后仅保存到历史记录，不会自动输入。",
   "settings.baseUrl": "接口地址（Base URL）",
-  "settings.basicAndPermissions": "基础与权限",
+  "settings.basicAndPermissions": "按键与权限",
   "settings.clearActiveScene": "清除场景",
   "settings.clickToConfirm": "再次点击确认，或按下其他组合键",
   "settings.clipboardOnly": "仅复制到剪贴板",

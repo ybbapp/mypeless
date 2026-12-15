@@ -714,7 +714,7 @@ func TestSidebarNavigationAndLanguageThemeSwitch(t *testing.T) {
 			tt.HasText("历史记录") &&
 			tt.HasText("语音识别") &&
 			tt.HasText("AI 配置") &&
-			tt.HasText("基础与权限")
+			tt.HasText("按键与权限")
 	})
 
 	// Switch back to English via header quick toggle
@@ -791,11 +791,11 @@ func TestSettingsUpdateCredentialsAndModels(t *testing.T) {
 
 	// Settings defaults straight to Speech Recognition tab (Tab 0).
 	waitFor(t, tt, "settings default speech recognition tab", func() bool {
-		return tt.HasText("On-device offline only") && tt.HasText("Basics & Permissions")
+		return tt.HasText("On-device offline only") && tt.HasText("Hotkeys & Permissions")
 	})
 
 	// Switch to Basics & Permissions tab and toggle OpenAtLogin.
-	if err := tt.Click("Basics & Permissions"); err != nil {
+	if err := tt.Click("Hotkeys & Permissions"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "basics and permissions tab", func() bool {
@@ -910,7 +910,7 @@ func TestSettingsShortcutRecorderAndAppleSpeechLocale(t *testing.T) {
 	})
 
 	// Switch to Basics & Permissions tab: starts on macOS-style "Double-press Fn (Function)" preset.
-	if err := tt.Click("Basics & Permissions"); err != nil {
+	if err := tt.Click("Hotkeys & Permissions"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "basics tab primary hotkey visible", func() bool {
@@ -1527,7 +1527,7 @@ func TestSettingsMultilingualCandidatesAndMinimalTabs(t *testing.T) {
 
 	// Verify Tab 2 (基础与权限) contains primary hotkey, appearance/startup, and macOS permissions,
 	// with zero secondary translate shortcut or low-frequency clutter.
-	if err := tt.Click("基础与权限"); err != nil {
+	if err := tt.Click("按键与权限"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "basics and permissions tab shows core cards", func() bool {
@@ -1680,7 +1680,7 @@ func TestSettingsHotkeyDoubleTapHoldAndTrayIconToggle(t *testing.T) {
 	tr := &i18n.Translator{}
 	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1080)
 
-	if err := tt.Click("基础与权限"); err != nil {
+	if err := tt.Click("按键与权限"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "basics tab macOS dictation preset and tray toggle visible", func() bool {
@@ -2040,7 +2040,7 @@ func TestVisualReviewScreenshots(t *testing.T) {
 			DoubleTap: true,
 		}
 		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1020)
-		if err := tt.Click("基础与权限"); err != nil {
+		if err := tt.Click("按键与权限"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "settings basic macOS preset", func() bool {
@@ -2067,7 +2067,7 @@ func TestVisualReviewScreenshots(t *testing.T) {
 			DoubleTapHold: true,
 		}
 		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1140)
-		if err := tt.Click("基础与权限"); err != nil {
+		if err := tt.Click("按键与权限"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "settings basic custom expanded", func() bool {
@@ -2452,7 +2452,7 @@ func TestSettingsSaveHistoryAudioToggle(t *testing.T) {
 	tr := &i18n.Translator{}
 	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1100)
 
-	if err := tt.Click("Basics & Permissions"); err != nil {
+	if err := tt.Click("Hotkeys & Permissions"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "save history audio setting visible", func() bool {

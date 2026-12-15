@@ -140,7 +140,7 @@ func TestSettingsScreenRecordingPermissionEntry(t *testing.T) {
 		tr := &i18n.Translator{}
 		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 900)
 
-		if err := tt.Click("基础与权限"); err != nil {
+		if err := tt.Click("按键与权限"); err != nil {
 			t.Fatal(err)
 		}
 

@@ -530,7 +530,7 @@
   "settings.autoInject": "Insert text automatically",
   "settings.autoInjectDesc": "Automatically types results at your cursor after speaking; turn off to save to History only.",
   "settings.baseUrl": "Endpoint URL (Base URL)",
-  "settings.basicAndPermissions": "Basics & Permissions",
+  "settings.basicAndPermissions": "Hotkeys & Permissions",
   "settings.clearActiveScene": "Clear scene",
   "settings.clickToConfirm": "Click again to confirm, or press another combination",
   "settings.clipboardOnly": "Copy to clipboard only",

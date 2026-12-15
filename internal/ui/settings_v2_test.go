@@ -148,7 +148,7 @@ func TestSettingsV2FourTabsLayoutAndCrossNavigation(t *testing.T) {
 	waitFor(t, tt, "Tab 0 v2 cards ready", func() bool {
 		return tt.HasText("语音识别") &&
 			tt.HasText("AI 配置") &&
-			tt.HasText("基础与权限") &&
+			tt.HasText("按键与权限") &&
 			tt.HasText("iCloud 同步") &&
 			tt.HasText("语音转文字") &&
 			tt.HasText("● 本地 AI 就绪 :18765") &&
