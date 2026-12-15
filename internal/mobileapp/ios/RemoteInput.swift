@@ -37,7 +37,9 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     }
 
     private func syncProximityMonitoring() {
-        let shouldMonitor = proximityWanted && (activeCallUUID != nil || recording)
+        // Keep proximity sensor continuously active whenever enabled while connected
+        // (matching traditional phone call behavior: bring to ear -> screen off & near-field).
+        let shouldMonitor = proximityWanted
         let apply = {
             if UIDevice.current.isProximityMonitoringEnabled != shouldMonitor {
                 UIDevice.current.isProximityMonitoringEnabled = shouldMonitor

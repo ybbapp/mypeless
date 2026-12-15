@@ -286,6 +286,13 @@ func (c *Controller) handleHotkeyEvent(ctx context.Context, ev domain.HotkeyEven
 	case domain.HotkeyPress:
 		switch ev.Mode {
 		case domain.HotkeyPTT, domain.HotkeyTranslate:
+			c.mu.Lock()
+			recording := c.rec != nil && !c.rec.stopping
+			c.mu.Unlock()
+			if recording {
+				_ = c.StopRecording(ctx)
+				return
+			}
 			_ = c.StartRecording(ctx, ev.Mode)
 		}
 	case domain.HotkeyRelease:

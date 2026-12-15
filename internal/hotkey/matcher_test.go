@@ -692,3 +692,47 @@ func TestManagerResetActiveReArmsDoubleTap(t *testing.T) {
 		t.Fatal("missing second double-tap press after ResetActive")
 	}
 }
+
+func TestManagerEscapeCancelsPhoneStartedRecordingAndPolish(t *testing.T) {
+	tap := &fakeTap{}
+	m := &manager{open: func(_ context.Context, handle func(keyEvent) bool, _ func()) (eventTap, error) {
+		tap.handle = handle
+		return tap, nil
+	}}
+	if err := m.Start(t.Context(), testConfig(fnPTT)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Stop(context.Background()) })
+
+	now := time.Now()
+	// Phone starts recording without Mac hotkey active: quickCommitEnabled is armed.
+	m.SetQuickCommitEnabled(true)
+	if !tap.handle(keyEvent{action: keyDown, key: escape, at: now}) {
+		t.Fatal("Escape should be swallowed when external recording is active")
+	}
+	if !tap.handle(keyEvent{action: keyUp, key: escape, at: now.Add(20 * time.Millisecond)}) {
+		t.Fatal("Escape keyUp should be swallowed")
+	}
+	select {
+	case ev := <-m.Events():
+		if ev.Type != domain.HotkeyCancel {
+			t.Fatalf("expected HotkeyCancel, got %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing HotkeyCancel event for phone-started recording")
+	}
+
+	// Escape also cancels during AI polishing when polishSkipEnabled is armed.
+	m.SetPolishSkipEnabled(true)
+	if !tap.handle(keyEvent{action: keyDown, key: escape, at: now.Add(time.Second)}) {
+		t.Fatal("Escape should cancel during AI polish")
+	}
+	select {
+	case ev := <-m.Events():
+		if ev.Type != domain.HotkeyCancel {
+			t.Fatalf("expected HotkeyCancel during polish, got %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing HotkeyCancel event during polish")
+	}
+}

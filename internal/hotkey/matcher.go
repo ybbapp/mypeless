@@ -322,9 +322,15 @@ func (m *matcher) match(input keyEvent) (event domain.HotkeyEvent, swallow bool)
 		if input.repeat || m.swallowed[input.key] {
 			return event, m.swallowed[input.key]
 		}
-		if input.key == escape && m.active != nil {
+		if input.key == escape && (m.active != nil || m.quickCommitEnabled || m.polishSkipEnabled) {
 			m.swallowed[input.key] = true
-			return m.cancel(input.at), true
+			m.polishSkipEnabled = false
+			m.quickCommitEnabled = false
+			ev := m.cancel(input.at)
+			if ev.Type == "" {
+				ev = domain.HotkeyEvent{Type: domain.HotkeyCancel, At: input.at}
+			}
+			return ev, true
 		}
 		if input.key == space && input.mods == 0 && m.polishSkipEnabled {
 			m.polishSkipEnabled = false
