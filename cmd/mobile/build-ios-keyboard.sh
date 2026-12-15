@@ -33,7 +33,7 @@ go tool mygo build -platform ios "$work"
 ipa=("$work"/out/ios-arm64/*.ipa)
 ditto -x -k "${ipa[0]}" "$work/unpacked"
 app=("$work"/unpacked/Payload/*.app)
-codesign -d --extract-certificates "$work/cert" "${app[0]}"
+codesign -d --extract-certificates="$work/cert" "${app[0]}"
 identity=$(shasum -a 1 "$work/cert0" | awk '{print $1}')
 for bundle in "${app[0]}/PlugIns/MypelessKeyboard.appex" "${app[0]}"; do
     codesign -d --entitlements - --xml "$bundle" > "$work/entitlements.plist"
