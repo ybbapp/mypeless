@@ -943,9 +943,11 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 			mygoui.Switch(schedEnabledSig, t(s.tr, lang, "settings.profile.scheduledTitle")).
 				Label(t(s.tr, lang, "settings.profile.scheduledTitle"))
 			mygoui.Show(schedEnabledSig, func() {
-				mygoui.Select(schedIntervalSig, optionLabels(intervalOpts)).
-					Label(t(s.tr, lang, "settings.profile.scheduledInterval"))
+				renderNextSchedule(s, lang)
 			})
+		})
+		mygoui.Show(schedEnabledSig, func() {
+			renderScheduleControls(s, lang, schedIntervalSig, intervalOpts)
 		})
 
 		mygoui.Show(func() bool { return len(historySig.Get()) > 0 }, func() {
@@ -955,7 +957,7 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 					recs := historySig.Get()
 					var b strings.Builder
 					for i, r := range recs {
-						if i >= 5 {
+						if i >= 10 {
 							break
 						}
 						fmt.Fprintf(&b, "%s|%s|%s|%d|%d|%s;", r.ID, r.Trigger, r.Status, r.RulesChanged, r.WordsChanged, strings.Join(r.ChangedFiles, ","))
@@ -964,7 +966,7 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 				}, func(_ string) {
 					recs := historySig.Peek()
 					now := s.opts.Now()
-					limit := min(len(recs), 5)
+					limit := min(len(recs), 10)
 					mygoui.Column().Style(style.Gap(4)).Children(func() {
 						for _, rec := range recs[:limit] {
 							renderMaintenanceHistoryRow(s, lang, rec, now)
@@ -1023,6 +1025,7 @@ func formatMaintenanceTimestamp(tr *i18n.Translator, lang domain.Language, at, n
 }
 
 func renderAgentRunProgressStrip(s *appState, lang domain.Language, st agentcli.RunState, logsExpanded *mygoui.Signal[bool], onCancel func()) {
+	diffExpanded := mygoui.NewSignal(false)
 	var badgeText string
 	var tone badgeTone
 	switch st.Status {
@@ -1038,7 +1041,7 @@ func renderAgentRunProgressStrip(s *appState, lang domain.Language, st agentcli.
 		}
 		tone = toneInfo
 	case "succeeded":
-		outcome := formatMaintenanceOutcome(s.tr, lang, st.Status, st.RulesChanged, st.WordsChanged)
+		outcome, _ := maintenanceOutcome(s, lang, st.Record())
 		badgeText = t(s.tr, lang, "settings.profile.doneSummary", outcome)
 		tone = toneSuccess
 	case "cancelled":
@@ -1059,6 +1062,14 @@ func renderAgentRunProgressStrip(s *appState, lang domain.Language, st agentcli.
 		).Children(func() {
 			statusBadge(badgeText, tone)
 			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6)).Children(func() {
+				if len(st.Diffs) > 0 {
+					mygoui.Button(func() string {
+						if diffExpanded.Get() {
+							return t(s.tr, lang, "settings.profile.hideDiff")
+						}
+						return t(s.tr, lang, "settings.profile.showDiff")
+					}).Label(t(s.tr, lang, "settings.profile.showDiff")).OnClick(func() { diffExpanded.Set(!diffExpanded.Peek()) })
+				}
 				if len(st.LogLines) > 0 {
 					mygoui.Button(func() string {
 						if logsExpanded.Get() {
@@ -1078,6 +1089,7 @@ func renderAgentRunProgressStrip(s *appState, lang domain.Language, st agentcli.
 			})
 		})
 
+		mygoui.Show(diffExpanded, func() { renderFileDiffs(s, lang, st.Diffs) })
 		if st.Status == "running" {
 			mygoui.ProgressBar(-1.0)
 			line := strings.TrimSpace(st.LastLine)
@@ -1119,18 +1131,27 @@ func renderMaintenanceHistoryRow(s *appState, lang domain.Language, rec agentcli
 	if at.IsZero() {
 		at = rec.StartedAt
 	}
-	timeText := formatMaintenanceTimestamp(s.tr, lang, at, now)
+	timeText := formatMaintenanceTimestamp(s.tr, lang, at.In(now.Location()), now)
 	triggerText := t(s.tr, lang, "settings.profile.triggerManual")
 	if strings.EqualFold(strings.TrimSpace(rec.Trigger), "scheduled") {
 		triggerText = t(s.tr, lang, "settings.profile.triggerScheduled")
 	}
-	outcome := formatMaintenanceOutcome(s.tr, lang, rec.Status, rec.RulesChanged, rec.WordsChanged)
+	outcome, tone := maintenanceOutcome(s, lang, rec)
 	parts := make([]string, 0, 3)
 	if timeText != "" {
 		parts = append(parts, timeText)
 	}
-	parts = append(parts, triggerText, outcome)
+	parts = append(parts, triggerText)
+	if rec.AgentName != "" {
+		parts = append(parts, rec.AgentName)
+	} else if rec.AgentProvider != "" {
+		parts = append(parts, agentCLIProviderShortName(rec.AgentProvider))
+	}
+	if rec.DurationMS > 0 {
+		parts = append(parts, fmt.Sprintf("%.1fs", float64(rec.DurationMS)/1000))
+	}
 	summary := strings.Join(parts, " · ")
+	expanded := mygoui.NewSignal(false)
 
 	mygoui.Row().Style(
 		style.Direction(style.Horizontal),
@@ -1140,10 +1161,28 @@ func renderMaintenanceHistoryRow(s *appState, lang domain.Language, rec agentcli
 		style.Padding(5, 8),
 		style.Radius(6),
 		style.Background(style.LightDark(lightTokens.CardSubtleBg, darkTokens.CardSubtleBg)),
-	).Children(func() {
-		mygoui.Text(summary).Style(style.FontSize(12), style.TextColor(style.Palette.Text), style.Grow(1), style.Width(0), style.MaxLines(1))
-		if len(rec.ChangedFiles) > 0 {
-			mygoui.Text(strings.Join(rec.ChangedFiles, ", ")).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted), style.NoShrink(true), style.MaxLines(1))
+		style.Wrap(true),
+	).Label(summary).OnClick(func() { expanded.Set(!expanded.Peek()) }).Children(func() {
+		mygoui.Text(func() string {
+			if expanded.Get() {
+				return "▾"
+			}
+			return "▸"
+		})
+		mygoui.Text(summary).Style(style.FontSize(12), style.Grow(1))
+		statusBadge(outcome, tone)
+	})
+	mygoui.Show(expanded, func() {
+		renderFileDiffs(s, lang, rec.Diffs)
+		if len(rec.Diffs) == 0 || rec.Status == "failed" || rec.Status == "cancelled" {
+			detail := rec.Summary
+			if rec.Status == "skipped" || detail == "" {
+				detail = outcome
+			}
+			mygoui.Text(detail).Style(mutedTextStyle)
+			for _, line := range rec.LogTail {
+				mygoui.Text(line).Style(mutedTextStyle)
+			}
 		}
 	})
 }

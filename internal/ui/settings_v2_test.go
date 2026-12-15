@@ -617,7 +617,7 @@ func TestSettingsV2AgentInAppProgressCancelAndHistory(t *testing.T) {
 	waitFor(t, tt, "initial rules card and yesterday history ready", func() bool {
 		return tt.HasText("启动 Agent 维护") &&
 			tt.HasText("维护历史") &&
-			tt.HasText("昨天 21:15 · 定时 · 无内容变更") &&
+			tt.HasText("昨天 21:15 · 定时 · Pi (pi)") && tt.HasText("无内容变更") &&
 			!tt.HasText("● 正在维护")
 	})
 
@@ -667,8 +667,11 @@ func TestSettingsV2AgentInAppProgressCancelAndHistory(t *testing.T) {
 	})
 
 	now := time.Date(2026, 12, 11, 14, 45, 0, 0, time.UTC)
+	diffs := []agentcli.FileDiff{{Path: "scenes/chat.md", Status: "modified", Added: 1, Removed: 1, Lines: []string{"- old rule", "+ new rule"}}}
 	agentSvc.completeRun(
 		agentcli.RunState{
+			RulesAdded: 1, RulesRemoved: 1, WordsAdded: 4, WordsRemoved: 1,
+			Diffs:         diffs,
 			Status:        "succeeded",
 			Trigger:       "manual",
 			AgentProvider: "pi",
@@ -680,6 +683,7 @@ func TestSettingsV2AgentInAppProgressCancelAndHistory(t *testing.T) {
 			FinishedAt:    now,
 		},
 		agentcli.MaintenanceRecord{
+			Diffs: diffs, DurationMS: 8200, RulesAdded: 1, RulesRemoved: 1, WordsAdded: 4, WordsRemoved: 1,
 			ID:            "hist-now",
 			StartedAt:     now.Add(-30 * time.Second),
 			FinishedAt:    now,
@@ -700,11 +704,45 @@ func TestSettingsV2AgentInAppProgressCancelAndHistory(t *testing.T) {
 		synced := ctrl.Snapshot().Sync.PeerDeviceCount >= 1
 		return reloaded &&
 			synced &&
-			tt.HasText("✓ 维护完成 · 更新了 2 条规则、5 个词") &&
-			tt.HasText("14:45 · 手动 · 更新了 2 条规则、5 个词") &&
+			tt.HasText("✓ 维护完成 · +1/-1 规则 · +4/-1 词") &&
+			tt.HasText("14:45 · 手动 · Pi (pi) · 8.2s") && tt.HasText("+1/-1 规则 · +4/-1 词") &&
 			tt.HasText("polish.md, vocabulary.md")
 	})
+	for _, label := range []string{"14:45 · 手动 · Pi (pi) · 8.2s", "查看变更"} {
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "diff expanded", func() bool {
+			return tt.HasText("scenes/chat.md") && tt.HasText("- old rule") && tt.HasText("+ new rule")
+		})
+		if label == "查看变更" {
+			label = "收起变更"
+		}
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "diff collapsed", func() bool { return !tt.HasText("+ new rule") })
+	}
 	assertNoReactiveBugs(t, tt)
+}
+
+func TestSettingsV2FailedAndSkippedMaintenance(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts.AgentCLI = &fakeAgentCLIService{history: []agentcli.MaintenanceRecord{
+		{ID: "failed", StartedAt: opts.Now(), Status: "failed", AgentName: "Codex", Summary: "exit 1", LogTail: []string{"fixture log tail"}},
+		{ID: "skipped", StartedAt: opts.Now(), Trigger: "scheduled", Status: "skipped", Summary: "skipped: 2/5 new entries"},
+	}}
+	tester := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 1950)
+	waitFor(t, tester, "collapsed failed record", func() bool {
+		return tester.HasText("已跳过（2/5 条）") && tester.HasText("失败") && !tester.HasText("fixture log tail")
+	})
+	if err := tester.Click("14:45 · 手动 · Codex"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tester, "expanded failed record", func() bool { return tester.HasText("exit 1") && tester.HasText("fixture log tail") })
+	assertNoReactiveBugs(t, tester)
 }
 
 func TestSettingsV2ScheduledMaintenanceAndLaunchMode(t *testing.T) {
@@ -728,12 +766,18 @@ func TestSettingsV2ScheduledMaintenanceAndLaunchMode(t *testing.T) {
 	})
 
 	// Toggle ON -> interval select defaults to "每天".
-	if err := tt.Click("定时维护"); err != nil {
+	if err := tt.Click("自动定时维护"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "interval dropdown shown when scheduled maintenance enabled", func() bool {
-		return tt.HasText("每天") && tt.HasText("你有未保存的更改")
+		return tt.HasText("每天") && tt.HasText("你有未保存的更改") && tt.HasText("下次：今天 22:00") && tt.HasText("至少 5 条新听写")
 	})
+	for _, label := range []string{"维护时间", "08:30", "触发条件", "至少 3 条新听写"} {
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, tt, "tomorrow preview", func() bool { return tt.HasText("下次：明天 08:30") })
 
 	// Switch interval to "每 3 天" -> Save -> verify Settings.ProfileMaintenance.
 	if err := tt.Click("维护周期"); err != nil {
@@ -747,7 +791,7 @@ func TestSettingsV2ScheduledMaintenanceAndLaunchMode(t *testing.T) {
 	}
 	waitFor(t, tt, "every_3_days persisted", func() bool {
 		pm := ctrl.Snapshot().Settings.ProfileMaintenance
-		return pm.Enabled && pm.Interval == "every_3_days"
+		return pm.Enabled && pm.Interval == "every_3_days" && pm.ScheduleTime == "08:30" && pm.MinNewEntries == 3
 	})
 
 	// Switch interval to "每周" -> Save -> verify weekly persisted.
@@ -757,12 +801,19 @@ func TestSettingsV2ScheduledMaintenanceAndLaunchMode(t *testing.T) {
 	if err := tt.Click("每周"); err != nil {
 		t.Fatal(err)
 	}
+	waitFor(t, tt, "weekly preview", func() bool { return tt.HasText("星期") && tt.HasText("下次：周日 08:30") })
+	if err := tt.Click("星期"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("周二"); err != nil {
+		t.Fatal(err)
+	}
 	if err := tt.Click("Save Settings"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "weekly persisted", func() bool {
 		pm := ctrl.Snapshot().Settings.ProfileMaintenance
-		return pm.Enabled && pm.Interval == "weekly"
+		return pm.Enabled && pm.Interval == "weekly" && pm.Weekday == 2
 	})
 
 	// 2. Tab 1 AI Config: Launch Mode defaults to In-app and hides Launch Terminal dropdown.

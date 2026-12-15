@@ -16,16 +16,22 @@ import (
 )
 
 type RunState struct {
-	Status, Trigger, AgentProvider, AgentName string
-	Stage, LastLine, Summary                  string
-	LogLines, ChangedFiles                    []string
-	RulesChanged, WordsChanged                int
-	StartedAt, FinishedAt                     time.Time
+	Status, Trigger, AgentProvider, AgentName          string
+	Stage, LastLine, Summary                           string
+	LogLines, ChangedFiles                             []string
+	RulesChanged, WordsChanged                         int
+	RulesAdded, RulesRemoved, WordsAdded, WordsRemoved int
+	Diffs                                              []FileDiff
+	StartedAt, FinishedAt                              time.Time
 }
 
 func (state RunState) clone() RunState {
 	state.LogLines = slices.Clone(state.LogLines)
 	state.ChangedFiles = slices.Clone(state.ChangedFiles)
+	state.Diffs = slices.Clone(state.Diffs)
+	for index := range state.Diffs {
+		state.Diffs[index].Lines = slices.Clone(state.Diffs[index].Lines)
+	}
 	return state
 }
 
@@ -88,6 +94,18 @@ func (runner *Runner) publishLocked() {
 	}
 }
 
+func (runner *Runner) skip(state RunState) bool {
+	runner.mu.Lock()
+	defer runner.mu.Unlock()
+	if runner.cancel != nil {
+		return false
+	}
+	runner.record(state)
+	runner.state = state
+	runner.publishLocked()
+	return true
+}
+
 func (runner *Runner) Cancel() {
 	runner.mu.Lock()
 	defer runner.mu.Unlock()
@@ -146,6 +164,9 @@ func (runner *Runner) wait(ctx context.Context, cmd *exec.Cmd, output *lineWrite
 	}
 	diff := hook(before, snapshot(cmd.Dir))
 	final.FinishedAt = time.Now()
+	final.Diffs = diff.Diffs
+	final.RulesAdded, final.RulesRemoved = diff.RulesAdded, diff.RulesRemoved
+	final.WordsAdded, final.WordsRemoved = diff.WordsAdded, diff.WordsRemoved
 	final.ChangedFiles, final.RulesChanged, final.WordsChanged = diff.ChangedFiles, diff.RulesChanged, diff.WordsChanged
 	final.Summary = strings.Join(diff.ChangedFiles, ", ")
 	if final.Summary == "" {

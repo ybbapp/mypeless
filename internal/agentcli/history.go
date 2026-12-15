@@ -1,7 +1,7 @@
 package agentcli
 
 import (
-	"crypto/sha256"
+	"bytes"
 	"encoding/json"
 	"io/fs"
 	"os"
@@ -12,24 +12,44 @@ import (
 	"time"
 )
 
+type FileDiff struct {
+	Path    string   `json:"path"`
+	Status  string   `json:"status"`
+	Added   int      `json:"added"`
+	Removed int      `json:"removed"`
+	Lines   []string `json:"lines,omitempty"`
+}
+
 type MaintenanceDiff struct {
-	RulesChanged int      `json:"rulesChanged"`
-	WordsChanged int      `json:"wordsChanged"`
-	ChangedFiles []string `json:"changedFiles,omitempty"`
+	RulesAdded   int        `json:"rulesAdded,omitempty"`
+	RulesRemoved int        `json:"rulesRemoved,omitempty"`
+	WordsAdded   int        `json:"wordsAdded,omitempty"`
+	WordsRemoved int        `json:"wordsRemoved,omitempty"`
+	Diffs        []FileDiff `json:"diffs,omitempty"`
+	RulesChanged int        `json:"rulesChanged"`
+	WordsChanged int        `json:"wordsChanged"`
+	ChangedFiles []string   `json:"changedFiles,omitempty"`
 }
 
 type MaintenanceRecord struct {
-	ID            string    `json:"id"`
-	StartedAt     time.Time `json:"startedAt"`
-	FinishedAt    time.Time `json:"finishedAt"`
-	Trigger       string    `json:"trigger"`
-	Status        string    `json:"status"`
-	AgentProvider string    `json:"agentProvider"`
-	AgentName     string    `json:"agentName"`
-	RulesChanged  int       `json:"rulesChanged"`
-	WordsChanged  int       `json:"wordsChanged"`
-	ChangedFiles  []string  `json:"changedFiles,omitempty"`
-	Summary       string    `json:"summary,omitempty"`
+	DurationMS    int64      `json:"durationMs,omitempty"`
+	RulesAdded    int        `json:"rulesAdded,omitempty"`
+	RulesRemoved  int        `json:"rulesRemoved,omitempty"`
+	WordsAdded    int        `json:"wordsAdded,omitempty"`
+	WordsRemoved  int        `json:"wordsRemoved,omitempty"`
+	Diffs         []FileDiff `json:"diffs,omitempty"`
+	LogTail       []string   `json:"logTail,omitempty"`
+	ID            string     `json:"id"`
+	StartedAt     time.Time  `json:"startedAt"`
+	FinishedAt    time.Time  `json:"finishedAt"`
+	Trigger       string     `json:"trigger"`
+	Status        string     `json:"status"`
+	AgentProvider string     `json:"agentProvider"`
+	AgentName     string     `json:"agentName"`
+	RulesChanged  int        `json:"rulesChanged"`
+	WordsChanged  int        `json:"wordsChanged"`
+	ChangedFiles  []string   `json:"changedFiles,omitempty"`
+	Summary       string     `json:"summary,omitempty"`
 }
 
 func snapshot(dir string) map[string][]byte {
@@ -53,30 +73,70 @@ func diffFiles(before, after map[string][]byte) MaintenanceDiff {
 	var diff MaintenanceDiff
 	for path, data := range after {
 		old, exists := before[path]
-		if exists && sha256.Sum256(old) == sha256.Sum256(data) {
+		if exists && bytes.Equal(old, data) {
 			continue
 		}
 		diff.ChangedFiles = append(diff.ChangedFiles, path)
-		scene, _ := filepath.Match("scenes/*.md", path)
-		switch {
-		case path == "vocabulary.md":
-			diff.WordsChanged += addedItems(old, data)
-		case path == "polish.md" || scene:
-			diff.RulesChanged += addedItems(old, data)
+	}
+	for path := range before {
+		if _, exists := after[path]; !exists {
+			diff.ChangedFiles = append(diff.ChangedFiles, path)
 		}
 	}
 	slices.Sort(diff.ChangedFiles)
+	remaining := 100
+	for _, path := range diff.ChangedFiles {
+		old, existed := before[path]
+		data, exists := after[path]
+		file := FileDiff{Path: path, Status: "modified"}
+		if !existed {
+			file.Status = "added"
+		} else if !exists {
+			file.Status = "deleted"
+		}
+		left, right := markdownLines(old), markdownLines(data)
+		file.compare(left, right, min(40, remaining))
+		remaining -= len(file.Lines)
+		diff.Diffs = append(diff.Diffs, file)
+		scene, _ := filepath.Match("scenes/*.md", path)
+		switch {
+		case path == "vocabulary.md":
+			diff.WordsAdded, diff.WordsRemoved = itemChanges(left, right, true)
+		case path == "polish.md" || scene:
+			added, removed := itemChanges(left, right, false)
+			diff.RulesAdded += added
+			diff.RulesRemoved += removed
+		}
+	}
+	diff.RulesChanged = diff.RulesAdded + diff.RulesRemoved
+	diff.WordsChanged = diff.WordsAdded + diff.WordsRemoved
 	return diff
 }
 
-func addedItems(before, after []byte) int {
+func markdownLines(data []byte) []string {
+	if len(data) == 0 {
+		return nil
+	}
+	return strings.Split(strings.TrimSuffix(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n"), "\n")
+}
+
+func itemChanges(before, after []string, vocabulary bool) (added, removed int) {
 	counts := make(map[string]int)
-	added := 0
-	for index, data := range [][]byte{before, after} {
-		for line := range strings.SplitSeq(string(data), "\n") {
-			value, ok := strings.CutPrefix(strings.TrimSpace(line), "- ")
-			value = strings.TrimSpace(value)
-			if !ok || value == "" {
+	for index, lines := range [][]string{before, after} {
+		if len(lines) > 0 && strings.TrimSpace(lines[0]) == "---" {
+			if end := slices.IndexFunc(lines[1:], func(line string) bool { return strings.TrimSpace(line) == "---" }); end >= 0 {
+				lines = lines[end+2:]
+			}
+		}
+		for _, line := range lines {
+			value := strings.TrimSpace(line)
+			if vocabulary {
+				if !strings.HasPrefix(value, "- ") {
+					continue
+				}
+				value = strings.TrimSpace(value[2:])
+			}
+			if value == "" || value == "---" || strings.HasPrefix(value, "# ") {
 				continue
 			}
 			if index == 0 {
@@ -88,7 +148,10 @@ func addedItems(before, after []byte) int {
 			}
 		}
 	}
-	return added
+	for _, count := range counts {
+		removed += count
+	}
+	return added, removed
 }
 
 var historyMu sync.Mutex
@@ -108,15 +171,20 @@ func (runner *Runner) readHistory() []MaintenanceRecord {
 	return records[:min(len(records), 20)]
 }
 
-func (runner *Runner) record(state RunState) {
-	historyMu.Lock()
-	defer historyMu.Unlock()
-	record := MaintenanceRecord{
+func (state RunState) Record() MaintenanceRecord {
+	return MaintenanceRecord{
+		DurationMS: max(0, state.FinishedAt.Sub(state.StartedAt).Milliseconds()), LogTail: state.LogLines[max(0, len(state.LogLines)-12):],
+		RulesAdded: state.RulesAdded, RulesRemoved: state.RulesRemoved, WordsAdded: state.WordsAdded, WordsRemoved: state.WordsRemoved, Diffs: state.Diffs,
 		ID: state.StartedAt.UTC().Format(time.RFC3339Nano), StartedAt: state.StartedAt, FinishedAt: state.FinishedAt,
 		Trigger: state.Trigger, Status: state.Status, AgentProvider: state.AgentProvider, AgentName: state.AgentName,
 		RulesChanged: state.RulesChanged, WordsChanged: state.WordsChanged, ChangedFiles: state.ChangedFiles, Summary: state.Summary,
 	}
-	records := append([]MaintenanceRecord{record}, runner.readHistory()...)
+}
+
+func (runner *Runner) record(state RunState) {
+	historyMu.Lock()
+	defer historyMu.Unlock()
+	records := append([]MaintenanceRecord{state.Record()}, runner.readHistory()...)
 	dir := filepath.Dir(runner.HistoryPath)
 	if runner.HistoryPath == "" || os.MkdirAll(dir, 0700) != nil {
 		return

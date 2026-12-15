@@ -1,0 +1,164 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/style"
+	mygoui "github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/agentcli"
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+func maintenanceWeekdays(s *appState, lang domain.Language) []string {
+	return strings.Split(t(s.tr, lang, "settings.profile.weekdays"), "|")
+}
+
+func renderNextSchedule(s *appState, lang domain.Language) {
+	clock := mygoui.NewSignal(s.opts.Now())
+	ctx, cancel := context.WithCancel(s.ctx)
+	mygoui.OnCleanup(cancel)
+	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.post(func() {
+					if ctx.Err() == nil {
+						clock.Set(s.opts.Now())
+					}
+				})
+			}
+		}
+	}()
+	reactiveStatusBadge(func() string {
+		now := clock.Get()
+		next := agentcli.NextRunAt(s.settingsDraft.Get().ProfileMaintenance, now)
+		day := maintenanceWeekdays(s, lang)[(int(next.Weekday())+6)%7]
+		switch next.Format(time.DateOnly) {
+		case now.Format(time.DateOnly):
+			day = t(s.tr, lang, "history.today")
+		case now.AddDate(0, 0, 1).Format(time.DateOnly):
+			day = t(s.tr, lang, "settings.profile.tomorrow")
+		}
+		return t(s.tr, lang, "settings.profile.next", day, next.Format("15:04"))
+	}, func() badgeTone { return toneInfo })
+}
+
+func renderScheduleControls(s *appState, lang domain.Language, interval *mygoui.Signal[string], options []selectOption) {
+	label := func(key string, args ...any) string { return t(s.tr, lang, "settings.profile."+key, args...) }
+	cfg := s.settingsDraft.Peek().ProfileMaintenance
+	hour, minute := agentcli.ParseScheduleTime(cfg.ScheduleTime)
+	clock := mygoui.NewSignal(fmt.Sprintf("%02d:%02d", hour, minute))
+	days := maintenanceWeekdays(s, lang)
+	weekday := mygoui.NewSignal(days[(max(0, cfg.Weekday)%7+6)%7])
+	limits := []int{-1, 1, 3, 5, 10, 20}
+	minimum := agentcli.EffectiveMinimum(cfg.MinNewEntries)
+	if minimum == 0 {
+		minimum = -1
+	}
+	if !slices.Contains(limits, minimum) {
+		limits = append(limits, minimum)
+	}
+	labels := []string{label("unlimited")}
+	for _, count := range limits[1:] {
+		labels = append(labels, label("minimum", count))
+	}
+	threshold := mygoui.NewSignal(labels[slices.Index(limits, minimum)])
+	update := func(change func(*domain.ProfileMaintenanceConfig)) {
+		s.settingsDraft.Update(func(settings domain.Settings) domain.Settings { change(&settings.ProfileMaintenance); return settings })
+		s.settingsDirty.Set(true)
+	}
+	watchChange(clock.Get, func(value string) {
+		update(func(config *domain.ProfileMaintenanceConfig) { config.ScheduleTime = value })
+	})
+	watchChange(weekday.Get, func(value string) {
+		update(func(config *domain.ProfileMaintenanceConfig) { config.Weekday = (slices.Index(days, value) + 1) % 7 })
+	})
+	watchChange(threshold.Get, func(value string) {
+		if index := slices.Index(labels, value); index >= 0 {
+			update(func(config *domain.ProfileMaintenanceConfig) { config.MinNewEntries = limits[index] })
+		}
+	})
+	field := func(title string, selection *mygoui.Signal[string], items []string) {
+		mygoui.Column().Style(style.Gap(3)).Children(func() {
+			mygoui.Text(title).Style(smallLabelStyle)
+			mygoui.Select(selection, items).Label(title)
+		})
+	}
+	mygoui.Row().Style(style.Wrap(true), style.Gap(10)).Children(func() {
+		field(label("scheduledInterval"), interval, optionLabels(options))
+		mygoui.Show(func() bool { return interval.Get() == labelForOption(options, "weekly") }, func() { field(label("weekday"), weekday, days) })
+		field(label("time"), clock, maintenanceTimes(clock.Peek()))
+		field(label("threshold"), threshold, labels)
+	})
+}
+
+func maintenanceOutcome(s *appState, lang domain.Language, record agentcli.MaintenanceRecord) (string, badgeTone) {
+	base := formatMaintenanceOutcome(s.tr, lang, record.Status, record.RulesChanged, record.WordsChanged)
+	switch record.Status {
+	case "failed":
+		return base, toneDanger
+	case "cancelled":
+		return base, toneWarning
+	case "skipped":
+		var count, minimum int
+		if _, err := fmt.Sscanf(record.Summary, "skipped: %d/%d new entries", &count, &minimum); err == nil {
+			base = t(s.tr, lang, "settings.profile.skippedCount", count, minimum)
+		}
+		return base, toneNeutral
+	}
+	var parts []string
+	add := func(key string, added, removed int) {
+		var delta []string
+		if added > 0 {
+			delta = append(delta, fmt.Sprintf("+%d", added))
+		}
+		if removed > 0 {
+			delta = append(delta, fmt.Sprintf("-%d", removed))
+		}
+		if len(delta) > 0 {
+			parts = append(parts, t(s.tr, lang, "settings.profile."+key, strings.Join(delta, "/")))
+		}
+	}
+	add("ruleDelta", record.RulesAdded, record.RulesRemoved)
+	add("wordDelta", record.WordsAdded, record.WordsRemoved)
+	if len(parts) > 0 {
+		return strings.Join(parts, " · "), toneSuccess
+	}
+	if len(record.Diffs) > 0 {
+		return t(s.tr, lang, "settings.profile.fileCount", len(record.Diffs)), toneSuccess
+	}
+	return base, toneNeutral
+}
+
+func renderFileDiffs(s *appState, lang domain.Language, files []agentcli.FileDiff) {
+	for _, file := range files {
+		mygoui.Column().Style(subtleCardStyle, style.Gap(2)).Children(func() {
+			header := file.Path
+			if file.Status == "added" || file.Status == "deleted" {
+				header += " · " + t(s.tr, lang, "settings.profile."+file.Status)
+			}
+			mygoui.Text(fmt.Sprintf("%s · +%d / -%d", header, file.Added, file.Removed)).Style(smallLabelStyle)
+			for _, line := range file.Lines {
+				tone := toneNeutral
+				switch {
+				case strings.HasPrefix(line, "+ "):
+					tone = toneSuccess
+				case strings.HasPrefix(line, "- "):
+					tone = toneDanger
+				case line == "... (truncated)":
+					line = t(s.tr, lang, "settings.profile.truncated")
+				}
+				fg, bg := toneColors(mygoui.Current().Theme().Dark, tone)
+				mygoui.Text(line).Style(style.Width(style.Fill), style.FontSize(12), style.TextColor(fg), style.Background(bg), style.Padding(2, 5))
+			}
+		})
+	}
+}

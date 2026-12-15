@@ -456,6 +456,19 @@ func agentCLITerminalOptions(uiLang domain.Language) []selectOption {
 	}
 }
 
+func maintenanceTimes(current string) []string {
+	var times []string
+	for hour := range 24 {
+		for _, minute := range []int{0, 30} {
+			times = append(times, fmt.Sprintf("%02d:%02d", hour, minute))
+		}
+	}
+	if !strings.HasSuffix(current, ":00") && !strings.HasSuffix(current, ":30") {
+		times = append(times, current)
+	}
+	return times
+}
+
 func profileMaintenanceIntervalOptions(uiLang domain.Language) []selectOption {
 	return []selectOption{
 		{Label: trBi(uiLang, "Daily", "每天"), Value: "daily"},

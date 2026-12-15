@@ -289,7 +289,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	startHotkeys()
 	agentcli.NewScheduler(agentcli.ScheduleDeps{
 		Runner:       agentRunner,
-		LoadSettings: store.LoadSettings,
+		LoadSettings: func(context.Context) (domain.Settings, error) { return ctrl.Snapshot().Settings, nil },
 		CountNewHistory: func(c context.Context, sinceUnix int64) (int, error) {
 			query := domain.HistoryQuery{Limit: 1}
 			if sinceUnix > 0 {
