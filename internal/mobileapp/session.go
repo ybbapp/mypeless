@@ -13,6 +13,7 @@ import (
 type preferences struct {
 	Theme            string `json:"theme"`
 	KeepAlive        bool   `json:"keepAlive"`
+	CallKitKeepAlive bool   `json:"callKitKeepAlive"`
 	KeepScreenOn     bool   `json:"keepScreenOn"`
 	HapticsEnabled   bool   `json:"hapticsEnabled"`
 	OLEDAutoBlackout bool   `json:"oledAutoBlackout"`
@@ -58,7 +59,10 @@ func (remote *app) savePreferences() {
 	remote.refresh()
 }
 
-type powerState struct{ alive, screen bool }
+type powerState struct {
+	alive, callKit, screen bool
+	host                   string
+}
 
 func (remote *app) syncPower() {
 	if remote.power == nil {
@@ -69,13 +73,22 @@ func (remote *app) syncPower() {
 	case <-remote.power:
 	default:
 	}
-	remote.power <- powerState{active && remote.prefs.KeepAlive, active && remote.prefs.KeepScreenOn}
+	remote.power <- powerState{
+		alive:   active && remote.prefs.KeepAlive,
+		callKit: active && remote.prefs.KeepAlive && remote.prefs.CallKitKeepAlive,
+		screen:  active && remote.prefs.KeepScreenOn,
+		host:    remote.info.HostName,
+	}
 }
 
 func (remote *app) managePower(states <-chan powerState) {
 	plugin := mygo.Native("remoteinput")
 	for state := range states {
-		err := plugin.Call(context.Background(), "keepAlive", map[string]bool{"enabled": state.alive}, nil)
+		err := plugin.Call(context.Background(), "keepAlive", map[string]any{
+			"enabled": state.alive,
+			"callKit": state.callKit,
+			"host":    state.host,
+		}, nil)
 		remote.window.Update(func() { remote.powerFailed = state.alive && err != nil; remote.refresh() })
 		_ = plugin.Call(context.Background(), "keepScreenOn", map[string]bool{"enabled": state.screen}, nil)
 	}
@@ -164,6 +177,9 @@ func (remote *app) requestControl(now time.Time) {
 func (remote *app) setMuted(muted bool) {
 	remote.muted = muted
 	remote.pad.send(command{Type: "mute-state", Muted: &muted})
+	if remote.window != nil && remote.prefs.CallKitKeepAlive {
+		go mygo.Native("remoteinput").Call(context.Background(), "setCallMuted", map[string]bool{"muted": muted}, nil)
+	}
 	remote.refresh()
 }
 

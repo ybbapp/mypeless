@@ -92,6 +92,24 @@ func Open() {
 	plugin := mygo.Native("remoteinput")
 	go remote.managePower(remote.power)
 	offPower := plugin.On("powerError", func([]byte) { remote.powerFailed = true; remote.refresh() })
+	offCallEnded := plugin.On("callEnded", func([]byte) {
+		if remote.connected || remote.connecting {
+			remote.disconnect()
+		}
+	})
+	offCallMuted := plugin.On("callMuted", func(raw []byte) {
+		var payload struct{ Muted bool }
+		if json.Unmarshal(raw, &payload) == nil && remote.connected && remote.muted != payload.Muted {
+			remote.muted = payload.Muted
+			remote.pad.send(command{Type: "mute-state", Muted: &payload.Muted})
+			remote.refresh()
+		}
+	})
+	offCallError := plugin.On("callError", func([]byte) {
+		remote.prefs.CallKitKeepAlive = false
+		remote.status = "当前设备不支持 CallKit 通话保活，已回退标准保活"
+		remote.savePreferences()
+	})
 	offAudio := plugin.On("pcm", func(raw []byte) {
 		var frame struct{ Data []byte }
 		if remote.recording && !remote.muted && remote.peer != nil && json.Unmarshal(raw, &frame) == nil {
@@ -121,6 +139,9 @@ func Open() {
 		offAudio()
 		offTwo()
 		offPower()
+		offCallEnded()
+		offCallMuted()
+		offCallError()
 		remote.disconnect()
 		close(remote.power)
 		remote.power = nil
@@ -268,6 +289,9 @@ func (remote *app) receive(message event) {
 		}
 	case "host-info":
 		remote.info = message
+		if remote.prefs.KeepAlive && remote.prefs.CallKitKeepAlive {
+			remote.syncPower()
+		}
 	case "cluster-state":
 		arrange(message.Hosts)
 		remote.cluster = message

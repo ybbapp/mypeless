@@ -51,6 +51,7 @@ class RemoteInput : MyGoPlugin {
                     stop()
                     if (keepAlive) updateService()
                 }
+                "setCallMuted" -> Unit
                 else -> return reply.failure(PluginFailure("NoMethod"))
             }
             reply.success(null)

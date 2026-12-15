@@ -184,12 +184,14 @@ func TestPowerFollowsSessionNotBlackout(t *testing.T) {
 		t.Fatal(state)
 	}
 	remote.prefs.KeepScreenOn = false
+	remote.prefs.CallKitKeepAlive = true
+	remote.info.HostName = "elo.local"
 	remote.syncPower()
-	if state := <-remote.power; !state.alive || state.screen {
+	if state := <-remote.power; !state.alive || !state.callKit || state.screen || state.host != "elo.local" {
 		t.Fatal(state)
 	}
 	remote.disconnect()
-	if state := <-remote.power; state.alive || state.screen {
+	if state := <-remote.power; state.alive || state.callKit || state.screen {
 		t.Fatal(state)
 	}
 }

@@ -8,7 +8,7 @@
   "ios": {
     "distribution": "development",
     "buildNumber": "201",
-    "backgroundModes": ["audio"],
+    "backgroundModes": ["audio", "voip"],
     "orientations": ["portrait"],
     "infoPlist": {
       "NSCameraUsageDescription": "扫描电脑上的 Mypeless 配对二维码。",

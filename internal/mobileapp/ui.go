@@ -234,11 +234,12 @@ func (remote *app) preferences() {
 		row(func() { button(label+" · "+state, func() { *setting = !*setting; remote.savePreferences() }) })
 	}
 	toggle("后台保活", &remote.prefs.KeepAlive)
+	toggle("通话通道保活 (CallKit)", &remote.prefs.CallKitKeepAlive)
 	toggle("屏幕常亮", &remote.prefs.KeepScreenOn)
 	toggle("自然滚动", &remote.prefs.NaturalScroll)
 	toggle("触感反馈", &remote.prefs.HapticsEnabled)
 	toggle("30 秒无操作自动黑屏", &remote.prefs.OLEDAutoBlackout)
-	ui.Text("后台保活会增加耗电。省电黑屏仅让画面变黑，不会结束连接或录音。").Style(s.TextColor(s.Palette.TextMuted), s.FontSize(13))
+	ui.Text("通话通道保活会以系统通话方式维持连接（灵动岛可一键切回，锁屏最稳，但会暂停音乐或视频播放）。省电黑屏仅让画面变黑，不会结束连接或录音。").Style(s.TextColor(s.Palette.TextMuted), s.FontSize(13))
 	for _, device := range remote.control.Devices {
 		ui.Text("●  " + device.DeviceName)
 	}
@@ -269,6 +270,9 @@ func (remote *app) sessionBar() {
 		label := "保活已关"
 		if remote.prefs.KeepAlive {
 			label = "保活已开"
+			if remote.prefs.CallKitKeepAlive {
+				label = "通话保活"
+			}
 			if remote.powerFailed {
 				label = "保活异常"
 			}

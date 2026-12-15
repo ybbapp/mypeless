@@ -1,20 +1,197 @@
 import AVFoundation
+import CallKit
 import UIKit
 
-final class RemoteInput: NSObject, MyGoPlugin {
+final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate {
     private var engine: AVAudioEngine?
     private var sessionCategory: AVAudioSession.Category?
     private var keepAlive = false
+    private var callKitWanted = false
+    private var callHostName = ""
     private var recording = false
     private var tapped = false
     private var interrupted = false
     private weak var observed: UIView?
+
+    private var callProvider: CXProvider?
+    private let callController = CXCallController()
+    private var activeCallUUID: UUID?
+    private var callAudioActive = false
+    private var callMuted = false
+    private var endingProgrammatically = false
+    private var mutingProgrammatically = false
 
     override init() {
         super.init()
         NotificationCenter.default.addObserver(self, selector: #selector(interruption(_:)),
             name: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance())
     }
+
+    private func ensureProvider() -> CXProvider {
+        if let existing = callProvider {
+            return existing
+        }
+        let config = CXProviderConfiguration()
+        config.supportsVideo = false
+        config.maximumCallGroups = 1
+        config.maximumCallsPerCallGroup = 1
+        config.supportedHandleTypes = [.generic]
+        config.includesCallsInRecents = false
+        let provider = CXProvider(configuration: config)
+        provider.setDelegate(self, queue: DispatchQueue.main)
+        callProvider = provider
+        return provider
+    }
+
+    private func callDisplayName() -> String {
+        let host = callHostName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return host.isEmpty ? "Mypeless 语音连接" : "Mypeless · \(host)"
+    }
+
+    private func startCallKitSession() {
+        let provider = ensureProvider()
+        let title = callDisplayName()
+        if let uuid = activeCallUUID {
+            let update = CXCallUpdate()
+            update.localizedCallerName = title
+            update.hasVideo = false
+            update.supportsHolding = false
+            update.supportsGrouping = false
+            update.supportsUngrouping = false
+            update.supportsDTMF = false
+            provider.reportCall(with: uuid, updated: update)
+            return
+        }
+        let uuid = UUID()
+        activeCallUUID = uuid
+        endingProgrammatically = false
+        let handle = CXHandle(type: .generic, value: title)
+        let action = CXStartCallAction(call: uuid, handle: handle)
+        action.isVideo = false
+        action.contactIdentifier = title
+        let tx = CXTransaction(action: action)
+        callController.request(tx) { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let error {
+                    if self.activeCallUUID == uuid {
+                        self.activeCallUUID = nil
+                        self.callAudioActive = false
+                    }
+                    self.callKitWanted = false
+                    PluginHost.emit("remoteinput", "callError", ["message": error.localizedDescription])
+                    try? self.updateAudio()
+                }
+            }
+        }
+    }
+
+    private func endCallKitSession() {
+        guard let uuid = activeCallUUID else { return }
+        endingProgrammatically = true
+        let action = CXEndCallAction(call: uuid)
+        let tx = CXTransaction(action: action)
+        callController.request(tx) { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if error != nil, self.activeCallUUID == uuid {
+                    self.activeCallUUID = nil
+                    self.callAudioActive = false
+                    self.endingProgrammatically = false
+                    try? self.updateAudio()
+                }
+            }
+        }
+    }
+
+    private func syncCallMuted(_ muted: Bool) {
+        callMuted = muted
+        guard let uuid = activeCallUUID else { return }
+        mutingProgrammatically = true
+        let action = CXSetMutedCallAction(call: uuid, muted: muted)
+        callController.request(CXTransaction(action: action)) { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.mutingProgrammatically = false
+            }
+        }
+    }
+
+    // MARK: - CXProviderDelegate
+
+    func providerDidReset(_ provider: CXProvider) {
+        activeCallUUID = nil
+        callAudioActive = false
+        endingProgrammatically = false
+        mutingProgrammatically = false
+        releaseEngine()
+    }
+
+    func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playAndRecord, mode: .voiceChat,
+                options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker])
+        } catch {
+            action.fail()
+            return
+        }
+        let update = CXCallUpdate()
+        update.localizedCallerName = callDisplayName()
+        update.hasVideo = false
+        update.supportsHolding = false
+        update.supportsGrouping = false
+        update.supportsUngrouping = false
+        update.supportsDTMF = false
+        provider.reportCall(with: action.callUUID, updated: update)
+        provider.reportOutgoingCall(with: action.callUUID, startedConnectingAt: Date())
+        provider.reportOutgoingCall(with: action.callUUID, connectedAt: Date())
+        action.fulfill()
+    }
+
+    func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
+        let programmatic = endingProgrammatically
+        endingProgrammatically = false
+        if activeCallUUID == action.callUUID {
+            activeCallUUID = nil
+        }
+        callAudioActive = false
+        releaseEngine()
+        action.fulfill()
+        if !programmatic {
+            keepAlive = false
+            callKitWanted = false
+            recording = false
+            PluginHost.emit("remoteinput", "callEnded")
+        } else {
+            try? updateAudio()
+        }
+    }
+
+    func provider(_ provider: CXProvider, perform action: CXSetMutedCallAction) {
+        let programmatic = mutingProgrammatically
+        mutingProgrammatically = false
+        callMuted = action.isMuted
+        action.fulfill()
+        if !programmatic {
+            PluginHost.emit("remoteinput", "callMuted", ["muted": action.isMuted])
+        }
+    }
+
+    func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
+        callAudioActive = true
+        do {
+            try startEngineForCallKit()
+        } catch {
+            PluginHost.emit("remoteinput", "powerError")
+        }
+    }
+
+    func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
+        callAudioActive = false
+        releaseEngine()
+    }
+
+    // MARK: - AVAudioSession Interruption
 
     @objc private func interruption(_ note: Notification) {
         guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
@@ -24,6 +201,10 @@ final class RemoteInput: NSObject, MyGoPlugin {
             self.interrupted = kind == .began
             if self.interrupted {
                 self.releaseEngine()
+            } else if self.activeCallUUID != nil {
+                if self.callAudioActive {
+                    try? self.startEngineForCallKit()
+                }
             } else if self.keepAlive || self.recording {
                 do { try self.updateAudio() } catch {
                     PluginHost.emit("remoteinput", "powerError")
@@ -32,6 +213,8 @@ final class RemoteInput: NSObject, MyGoPlugin {
         }
     }
 
+    // MARK: - MyGoPlugin
+
     func call(_ method: String, _ args: [String: Any], _ reply: @escaping PluginReply) {
         do {
             switch method {
@@ -39,21 +222,46 @@ final class RemoteInput: NSObject, MyGoPlugin {
             case "keepScreenOn": UIApplication.shared.isIdleTimerDisabled = args["enabled"] as? Bool == true
             case "keepAlive":
                 keepAlive = args["enabled"] as? Bool == true
-                try updateAudio()
+                callKitWanted = keepAlive && (args["callKit"] as? Bool == true)
+                if let host = args["host"] as? String {
+                    callHostName = host
+                }
+                if callKitWanted {
+                    startCallKitSession()
+                } else {
+                    if activeCallUUID != nil {
+                        endCallKitSession()
+                    }
+                    try updateAudio()
+                }
+            case "setCallMuted":
+                syncCallMuted(args["muted"] as? Bool == true)
             case "start":
                 guard !interrupted else { throw PluginFailure("Interrupted") }
                 recording = true
-                try updateAudio()
+                if activeCallUUID != nil {
+                    if callAudioActive {
+                        try startEngineForCallKit()
+                    }
+                } else {
+                    try updateAudio()
+                }
             case "stop":
                 recording = false
-                try updateAudio()
+                if activeCallUUID != nil {
+                    removeTap()
+                } else {
+                    try updateAudio()
+                }
             default: return reply(.failure(PluginFailure("NoMethod")))
             }
             reply(.success(nil))
         } catch {
             if method == "start" {
                 recording = false
-                try? updateAudio()
+                if activeCallUUID == nil {
+                    try? updateAudio()
+                }
             }
             reply(.failure(PluginFailure("Microphone")))
         }
@@ -99,7 +307,39 @@ final class RemoteInput: NSObject, MyGoPlugin {
         sessionCategory = nil
     }
 
+    private func makeSilentEngine() -> AVAudioEngine {
+        let audio = AVAudioEngine()
+        let silence = AVAudioSourceNode { silent, _, _, buffers in
+            silent.pointee = true
+            for buffer in UnsafeMutableAudioBufferListPointer(buffers) {
+                if let bytes = buffer.mData { memset(bytes, 0, Int(buffer.mDataByteSize)) }
+            }
+            return noErr
+        }
+        audio.attach(silence)
+        audio.connect(silence, to: audio.mainMixerNode, format: nil)
+        return audio
+    }
+
+    private func startEngineForCallKit() throws {
+        guard !interrupted, activeCallUUID != nil else { return }
+        if engine == nil {
+            engine = makeSilentEngine()
+            sessionCategory = .playAndRecord
+        }
+        guard let audio = engine else { return }
+        if !recording { removeTap() }
+        if recording && !tapped { try installTap(audio) }
+        if !audio.isRunning { try audio.start() }
+    }
+
     private func updateAudio() throws {
+        guard activeCallUUID == nil else {
+            if callAudioActive {
+                try startEngineForCallKit()
+            }
+            return
+        }
         let session = AVAudioSession.sharedInstance()
         if !recording && !keepAlive {
             guard engine != nil else { return }
@@ -118,17 +358,7 @@ final class RemoteInput: NSObject, MyGoPlugin {
                 try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
             }
             try session.setActive(true)
-            let audio = AVAudioEngine()
-            let silence = AVAudioSourceNode { silent, _, _, buffers in
-                silent.pointee = true
-                for buffer in UnsafeMutableAudioBufferListPointer(buffers) {
-                    if let bytes = buffer.mData { memset(bytes, 0, Int(buffer.mDataByteSize)) }
-                }
-                return noErr
-            }
-            audio.attach(silence)
-            audio.connect(silence, to: audio.mainMixerNode, format: nil)
-            engine = audio
+            engine = makeSilentEngine()
             sessionCategory = desiredCategory
         }
         guard let audio = engine else { return }
