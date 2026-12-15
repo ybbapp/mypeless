@@ -266,3 +266,35 @@ func TestUpdateBanners(t *testing.T) {
 		t.Fatal(view.Texts())
 	}
 }
+
+func TestMicRefreshKeepsHeldKeys(t *testing.T) {
+	view := render(t, nil)
+	for _, label := range []string{"Esc", "静音"} {
+		pos := view.bounds(label).Center()
+		view.FingerDown(pos)
+		view.remote.micLive = !view.remote.micLive
+		view.remote.refresh()
+		view.Frame()
+		view.FingerUp(pos)
+		view.Frame()
+		if label == "Esc" && view.last().Key != "escape" {
+			t.Fatal("mic refresh interrupted Escape")
+		}
+		if label == "静音" && !view.remote.muted {
+			t.Fatal("mic refresh interrupted mute")
+		}
+	}
+}
+
+func TestCaptionBlinkKeepsQuickCommitPressed(t *testing.T) {
+	view := render(t, nil)
+	view.message(`{"type":"caption","phase":"listening","partialText":"你好"}`)
+	pos := view.bounds("立即上屏").Center()
+	view.FingerDown(pos)
+	view.Advance(captionCursorBlink + time.Millisecond)
+	view.FingerUp(pos)
+	view.Frame()
+	if view.last().Action != "quick-commit" {
+		t.Fatal("caption animation interrupted quick commit")
+	}
+}

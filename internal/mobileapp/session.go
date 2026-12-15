@@ -101,6 +101,8 @@ func (remote *app) hide() {
 	remote.releaseBackspace()
 	if !remote.prefs.KeepAlive {
 		remote.stopVoice("cancel")
+		remote.disarmMic()
+		remote.micReason = "locked"
 	}
 	remote.pad.release(time.Now(), true)
 	remote.pad.velocity = point{}
@@ -159,6 +161,7 @@ func (remote *app) updateControl(message event, now time.Time) {
 		remote.pad.haptic.Success()
 		remote.setMuted(remote.muted)
 	}
+	remote.syncMic()
 }
 
 func (remote *app) remaining(now time.Time) int {
@@ -185,6 +188,7 @@ func (remote *app) setMuted(muted bool) {
 	if remote.window != nil && remote.prefs.CallKitKeepAlive {
 		go mygo.Native("remoteinput").Call(context.Background(), "setCallMuted", map[string]bool{"muted": muted}, nil)
 	}
+	remote.syncMic()
 	remote.refresh()
 }
 

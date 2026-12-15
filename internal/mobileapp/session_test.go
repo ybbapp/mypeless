@@ -11,7 +11,29 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/egoist/mygo"
 )
+
+func TestMicBlockedText(t *testing.T) {
+	remote := &app{connected: true}
+	if remote.micBlockedText() != "" {
+		t.Fatal(remote.micBlockedText())
+	}
+	remote.window = new(mygo.Window)
+	remote.micReason = "interrupted"
+	if remote.micBlockedText() != "还不能说话 · 麦克风已关闭" {
+		t.Fatal(remote.micBlockedText())
+	}
+	remote.micLive = true
+	if remote.micBlockedText() != "" {
+		t.Fatal(remote.micBlockedText())
+	}
+	remote.muted = true
+	if remote.micBlockedText() != "已静音，还不能说话" {
+		t.Fatal(remote.micBlockedText())
+	}
+}
 
 func TestReconnectRetainsSession(t *testing.T) {
 	view := render(t, nil)

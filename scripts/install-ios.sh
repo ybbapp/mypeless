@@ -86,7 +86,7 @@ for d in dirs:
         if "." not in app_id:
             continue
         _, suffix = app_id.split(".", 1)
-        matched = (suffix == want_id) or (suffix.endswith("*") and want_id.startswith(suffix[:-1]))
+        matched = (suffix == want_id) or (not want_id.endswith(".keyboard") and suffix.endswith("*") and want_id.startswith(suffix[:-1]))
         if not matched:
             continue
         if not ent.get("get-task-allow", False):
@@ -256,12 +256,13 @@ if ! profile_path=$(has_valid_profile "$bundle_id" "$device_udid"); then
 fi
 echo "Using iOS provisioning profile: $profile_path"
 
-go tool mygo build -platform ios -version "$version" ./cmd/mobile
-
-ipa="build/ios-arm64/mypeless-remote-${version}.ipa"
-if [[ ! -f "$ipa" ]]; then
-    ipa=$(ls build/ios-arm64/*.ipa 2>/dev/null | head -n 1 || true)
+if ! keyboard_profile=$(has_valid_profile "$bundle_id.keyboard" "$device_udid"); then
+    echo "Missing valid development profile for $bundle_id.keyboard. In Xcode, sign the keyboard target with the host team and include the device. No IPA was built." >&2
+    exit 1
 fi
+echo "Embedding MypelessKeyboard.appex using $keyboard_profile"
+ipa="${IOS_OUTPUT_DIR:-build/ios-arm64}/mypeless-remote-${version}-keyboard.ipa"
+cmd/mobile/build-ios-keyboard.sh "$profile_path" "$keyboard_profile" "$ipa"
 if [[ -z "$ipa" || ! -f "$ipa" ]]; then
     echo "Error: missing built iOS .ipa in build/ios-arm64" >&2
     exit 1
