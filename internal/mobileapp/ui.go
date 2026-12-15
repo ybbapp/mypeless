@@ -191,6 +191,58 @@ func (remote *app) content() {
 	})
 }
 
+func osIconBadge(osKind string) {
+	tint := accent
+	bg := accent.Alpha(0.14)
+	if osKind == "windows" {
+		tint = s.Hex("#0284c7")
+		bg = tint.Alpha(0.14)
+	} else if osKind == "linux" {
+		tint = s.Hex("#ea580c")
+		bg = tint.Alpha(0.14)
+	}
+	ui.Box().Style(s.Width(42), s.Height(42), s.Radius(13), s.Background(bg), s.NoShrink(true)).Draw(func(painter *ui.Painter, rect ui.Rect) {
+		cx := rect.X + rect.W/2
+		cy := rect.Y + rect.H/2
+		switch osKind {
+		case "windows":
+			// Clean 4-pane Windows logo grid.
+			gap := float32(2.5)
+			cell := float32(7.5)
+			left := cx - cell - gap/2
+			top := cy - cell - gap/2
+			painter.Fill(ui.Rect{X: left, Y: top, W: cell, H: cell}, tint, 1.5)
+			painter.Fill(ui.Rect{X: cx + gap/2, Y: top, W: cell, H: cell}, tint, 1.5)
+			painter.Fill(ui.Rect{X: left, Y: cy + gap/2, W: cell, H: cell}, tint, 1.5)
+			painter.Fill(ui.Rect{X: cx + gap/2, Y: cy + gap/2, W: cell, H: cell}, tint, 1.5)
+		case "macos":
+			// Sleek MacBook / Mac display silhouette.
+			screen := ui.Rect{X: cx - 10, Y: cy - 8, W: 20, H: 13}
+			painter.Border(screen, tint, 2, 2.5)
+			painter.Fill(ui.Rect{X: cx - 13, Y: cy + 6.5, W: 26, H: 2.2}, tint, 1.1)
+		default:
+			// Clean desktop monitor + stand silhouette.
+			screen := ui.Rect{X: cx - 10, Y: cy - 9, W: 20, H: 13}
+			painter.Border(screen, tint, 2, 2.5)
+			painter.Fill(ui.Rect{X: cx - 1.2, Y: cy + 4, W: 2.4, H: 3.5}, tint, 1)
+			painter.Fill(ui.Rect{X: cx - 6, Y: cy + 7.5, W: 12, H: 2}, tint, 1)
+		}
+	})
+}
+
+func osDisplayLabel(osKind string) string {
+	switch osKind {
+	case "macos":
+		return "macOS"
+	case "windows":
+		return "Windows"
+	case "linux":
+		return "Linux"
+	default:
+		return "局域网电脑"
+	}
+}
+
 func (remote *app) pairingPage() {
 	if remote.connecting {
 		ui.Text("正在连接电脑…")
@@ -203,31 +255,80 @@ func (remote *app) pairingPage() {
 		return
 	}
 	ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
-		ui.Column().Style(s.Gap(14), s.Padding(18, 4)).Children(func() {
-			ui.Text("连接电脑").Style(s.FontSize(30), s.FontWeight(s.Bold))
-			ui.Text("在同一局域网内，扫描电脑端的配对码。").Style(s.TextColor(s.Palette.TextMuted))
+		ui.Column().Style(s.Gap(14), s.Padding(12, 4, 24, 4)).Children(func() {
+			ui.Column().Style(s.Gap(4)).Children(func() {
+				ui.Text("连接电脑").Style(s.FontSize(28), s.FontWeight(s.Bold))
+				ui.Text("同一局域网内，点选已保存的电脑或扫码配对。").Style(s.FontSize(14), s.TextColor(s.Palette.TextMuted))
+			})
 			if remote.prefs.KeepAlive {
+				tip := "锁屏保持连接 · 断线自动重连"
+				if remote.prefs.CallKitKeepAlive {
+					tip = "灵动岛通话保活 · 断线自动重连"
+				}
 				ui.Box().Style(s.Width(s.Fill), s.Padding(10, 12), s.Radius(14), s.Background(s.Palette.Surface), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-					ui.Text("锁屏保持连接 · 断线自动重连").Style(s.FontSize(14), s.FontWeight(s.Medium), s.TextColor(accent), s.TextAlign(s.Center))
+					ui.Text(tip).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(accent), s.TextAlign(s.Center))
 				})
 			}
-			ui.TextInput(remote.link).Placeholder("配对链接或房间码").OnSubmit(remote.pair).Label("房间码").Style(s.Width(s.Fill), s.Height(52))
-			row(func() {
-				button("粘贴", func() { remote.link.Set(ui.Current().Clipboard().Text()) })
-				button("扫码", remote.scan)
-			})
-			row(func() { primary("连接", remote.pair) })
 			if len(remote.recent) > 0 {
-				ui.Text("最近连接").Style(s.FontWeight(s.Semibold))
-			}
-			for _, link := range remote.recent {
-				room, err := parsePairing(link)
-				if err != nil {
-					continue
+				ui.Text("最近连接").Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+				for _, saved := range remote.recent {
+					link := saved
+					room, err := parsePairing(link)
+					if err != nil {
+						continue
+					}
+					var meta recentHost
+					if remote.hostsMeta != nil {
+						meta = remote.hostsMeta[link]
+					}
+					osKind := normalizeHostOS(meta.OS, meta.HostName)
+					title := strings.TrimSpace(meta.HostName)
+					if title == "" {
+						title = strings.TrimPrefix(strings.TrimPrefix(room.origin, "https://"), "http://")
+					}
+					shortCode := room.code[26:]
+					parts := []string{osDisplayLabel(osKind)}
+					if meta.ConnectedIP != "" {
+						parts = append(parts, meta.ConnectedIP)
+					} else {
+						parts = append(parts, "#"+shortCode)
+					}
+					subtitle := strings.Join(parts, " · ")
+
+					ui.Row().Style(
+						s.Width(s.Fill), s.Padding(12, 12), s.Gap(10),
+						s.Background(s.Palette.Surface), s.Radius(18), s.Align(s.Center), s.NoShrink(true),
+					).Children(func() {
+						ui.Row().Role(ui.RoleButton).Label(title).OnClick(func() {
+							remote.link.Set(link)
+							remote.pair()
+						}).Style(s.Grow(1), s.Basis(0), s.Gap(12), s.Align(s.Center)).Children(func() {
+							osIconBadge(osKind)
+							ui.Column().Style(s.Grow(1), s.Basis(0), s.Gap(3)).Children(func() {
+								ui.Text(title).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.MaxLines(1))
+								ui.Text(subtitle).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
+							})
+							ui.Box().Style(s.Height(30), s.Padding(0, 10), s.Radius(10), s.Background(accent.Alpha(0.14)), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+								ui.Text("连接 ›").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(accent), s.TextAlign(s.Center), s.LineHeight(1.15), s.MaxLines(1))
+							})
+						})
+						button("✕", func() {
+							remote.pad.haptic.Selection()
+							remote.removeRecent(link)
+						}).Style(s.Height(30), s.Width(30), s.Basis(30), s.Grow(0), s.Radius(10), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+					})
 				}
-				row(func() { button(room.origin+" · "+room.code[26:], func() { remote.link.Set(link); remote.pair() }) })
 			}
-			ui.Text("Mypeless Mobile v"+currentMobileVersion()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+			ui.Column().Style(s.Width(s.Fill), s.Padding(14), s.Gap(10), s.Background(s.Palette.Surface), s.Radius(18), s.NoShrink(true)).Children(func() {
+				ui.Text("添加新电脑").Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+				ui.TextInput(remote.link).Placeholder("配对链接或 32 位房间码").OnSubmit(remote.pair).Label("房间码").Style(s.Width(s.Fill), s.Height(48))
+				row(func() {
+					button("粘贴", func() { remote.link.Set(ui.Current().Clipboard().Text()) }).Style(s.Height(42), s.Background(s.Palette.Background))
+					button("扫码", remote.scan).Style(s.Height(42), s.Background(s.Palette.Background))
+				})
+				row(func() { primary("连接", remote.pair) })
+			})
+			ui.Text("Mypeless Mobile v"+currentMobileVersion()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center), s.Width(s.Fill))
 		})
 	})
 }

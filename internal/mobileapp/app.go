@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,6 +34,7 @@ type app struct {
 	connected, connecting                 bool
 	recording, starting                   bool
 	recent                                []string
+	hostsMeta                             map[string]recentHost
 	scanner                               *camera.Camera
 	scanPending                           bool
 	cancel                                context.CancelFunc
@@ -93,6 +95,9 @@ func Open() {
 	remote.power = make(chan powerState, 1)
 	if data, err := mygo.Secrets.Get("mobile-recent"); err == nil {
 		_ = json.Unmarshal(data, &remote.recent)
+	}
+	if data, err := mygo.Secrets.Get("mobile-recent-meta"); err == nil {
+		_ = json.Unmarshal(data, &remote.hostsMeta)
 	}
 	remote.window = mygo.NewWindow(mygo.WindowOptions{Title: "Mypeless Remote", Content: ui.View(remote.view)})
 	plugin := mygo.Native("remoteinput")
@@ -173,11 +178,88 @@ func Open() {
 
 func (remote *app) refresh() { remote.revision.Set(remote.revision.Peek() + 1) }
 
+type recentHost struct {
+	HostName    string `json:"hostName,omitempty"`
+	OS          string `json:"os,omitempty"`
+	ConnectedIP string `json:"connectedIP,omitempty"`
+}
+
+func normalizeHostOS(raw, hostName string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch {
+	case s == "darwin" || s == "macos" || s == "mac":
+		return "macos"
+	case s == "windows" || s == "win32" || s == "win":
+		return "windows"
+	case s == "linux":
+		return "linux"
+	}
+	h := strings.ToLower(strings.TrimSpace(hostName))
+	switch {
+	case strings.HasSuffix(h, ".local") || strings.Contains(h, "mac") || strings.Contains(h, "imac"):
+		return "macos"
+	case strings.Contains(h, "win") || strings.HasPrefix(h, "desktop-"):
+		return "windows"
+	default:
+		return ""
+	}
+}
+
+func (remote *app) currentRoomLink() string {
+	if remote.room.origin == "" || remote.room.code == "" {
+		return ""
+	}
+	return remote.room.origin + "/m#" + remote.room.code
+}
+
 func (remote *app) remember(link string) {
 	remote.recent = slices.DeleteFunc(remote.recent, func(value string) bool { return value == link })
-	remote.recent = append([]string{link}, remote.recent[:min(4, len(remote.recent))]...)
+	remote.recent = append([]string{link}, remote.recent[:min(5, len(remote.recent))]...)
 	data, _ := json.Marshal(remote.recent)
-	go mygo.Secrets.Set("mobile-recent", data)
+	if remote.window != nil {
+		go mygo.Secrets.Set("mobile-recent", data)
+	}
+}
+
+func (remote *app) removeRecent(link string) {
+	remote.recent = slices.DeleteFunc(remote.recent, func(value string) bool { return value == link })
+	if remote.hostsMeta != nil {
+		delete(remote.hostsMeta, link)
+	}
+	if remote.window != nil {
+		recentData, _ := json.Marshal(remote.recent)
+		metaData, _ := json.Marshal(remote.hostsMeta)
+		go func() {
+			_ = mygo.Secrets.Set("mobile-recent", recentData)
+			_ = mygo.Secrets.Set("mobile-recent-meta", metaData)
+		}()
+	}
+	remote.refresh()
+}
+
+func (remote *app) rememberHostMeta(hostName, rawOS, ip string) {
+	link := remote.currentRoomLink()
+	if link == "" {
+		return
+	}
+	if remote.hostsMeta == nil {
+		remote.hostsMeta = make(map[string]recentHost)
+	}
+	meta := remote.hostsMeta[link]
+	if trimmed := strings.TrimSpace(hostName); trimmed != "" {
+		meta.HostName = trimmed
+	}
+	if osKind := normalizeHostOS(rawOS, meta.HostName); osKind != "" {
+		meta.OS = osKind
+	}
+	if trimmed := strings.TrimSpace(ip); trimmed != "" {
+		meta.ConnectedIP = trimmed
+	}
+	remote.hostsMeta[link] = meta
+	if remote.window != nil {
+		data, _ := json.Marshal(remote.hostsMeta)
+		go mygo.Secrets.Set("mobile-recent-meta", data)
+	}
 }
 
 func (remote *app) disconnect() {
@@ -327,12 +409,23 @@ func (remote *app) receive(message event) {
 		}
 	case "host-info":
 		remote.info = message
+		ip := message.ConnectedIP
+		if ip == "" && len(message.LocalIPs) > 0 {
+			ip = message.LocalIPs[0]
+		}
+		remote.rememberHostMeta(message.HostName, message.HostOS, ip)
 		if remote.prefs.KeepAlive && remote.prefs.CallKitKeepAlive {
 			remote.syncPower()
 		}
 	case "cluster-state":
 		arrange(message.Hosts)
 		remote.cluster = message
+		for _, item := range message.Hosts {
+			if item.ID == message.ActiveHostID {
+				remote.rememberHostMeta(remote.info.HostName, item.OS, remote.info.ConnectedIP)
+				break
+			}
+		}
 		if !message.Enabled || len(message.Hosts) < 2 {
 			remote.lock()
 		}

@@ -60,8 +60,22 @@ func (view *harness) bounds(title string) ui.Rect {
 func (view *harness) tap(pos ui.Point) { view.FingerDown(pos); view.FingerUp(pos); view.Frame() }
 
 func TestPairingPage(t *testing.T) {
-	view := render(t, func(remote *app) { remote.connected = false; remote.recent = []string{"https://example.org/m#" + code} })
+	link1 := "https://example.org/m#" + code
+	link2 := "https://example.org/m#abcdef0123456789abcdef0123456789"
+	view := render(t, func(remote *app) {
+		remote.connected = false
+		remote.recent = []string{link1, link2}
+		remote.hostsMeta = map[string]recentHost{
+			link1: {HostName: "elo.local", OS: "macos", ConnectedIP: "192.168.1.20"},
+			link2: {HostName: "DESKTOP-WIN", OS: "windows", ConnectedIP: "192.168.1.35"},
+		}
+	})
 	view.bounds("最近连接")
+	view.bounds("elo.local")
+	view.bounds("DESKTOP-WIN")
+	if !view.HasText("macOS · 192.168.1.20") || !view.HasText("Windows · 192.168.1.35") {
+		t.Fatal(view.Texts())
+	}
 	view.click("扫码")
 	if !view.HasText("相机不可用") {
 		t.Fatal(view.Texts())
@@ -71,6 +85,16 @@ func TestPairingPage(t *testing.T) {
 	view.click("连接")
 	if !view.HasText("32 位") || view.remote.link.Peek() != "abc" {
 		t.Fatal(view.Texts())
+	}
+	// Host metadata is recorded automatically from host-info and survives removal cleanly.
+	view.remote.room = pairing{origin: "https://example.org", code: code}
+	view.remote.receive(event{Type: "host-info", HostName: "Studio Mac.local", HostOS: "darwin", ConnectedIP: "10.0.0.8"})
+	if got := view.remote.hostsMeta[link1]; got.HostName != "Studio Mac.local" || got.OS != "macos" || got.ConnectedIP != "10.0.0.8" {
+		t.Fatalf("unexpected remembered host meta: %+v", got)
+	}
+	view.remote.removeRecent(link2)
+	if len(view.remote.recent) != 1 || view.remote.recent[0] != link1 {
+		t.Fatalf("expected link2 removed, got %v", view.remote.recent)
 	}
 }
 

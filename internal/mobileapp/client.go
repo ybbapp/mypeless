@@ -100,7 +100,7 @@ type event struct {
 	PendingRequest                                                  *controlRequest
 	Phase, Mode, PartialText, PolishedText                          string
 	AIModel, AIProvider, STTModel                                   string
-	Type, HostName, ConnectedIP                         string
+	Type, HostName, HostOS, ConnectedIP                             string
 	LocalIPs                                            []string
 	ScreenWidth, ScreenHeight                           float64
 	ProtocolVersion                                     json.Number

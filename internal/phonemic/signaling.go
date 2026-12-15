@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -588,6 +589,7 @@ type controlMessage struct {
 type hostInfoMessage struct {
 	Type               string   `json:"type"`
 	HostName           string   `json:"hostName"`
+	HostOS             string   `json:"hostOS,omitempty"`
 	LocalIPs           []string `json:"localIPs"`
 	ConnectedIP        string   `json:"connectedIP,omitempty"`
 	ScreenWidth        int      `json:"screenWidth,omitempty"`
@@ -657,6 +659,7 @@ func (s *Service) sendHostInfo(room *pairing, current *peer) {
 	info := hostInfoMessage{
 		Type:               "host-info",
 		HostName:           s.state.HostName,
+		HostOS:             runtime.GOOS,
 		LocalIPs:           s.state.LocalIPs,
 		ConnectedIP:        current.connectedIP,
 		ScreenWidth:        s.screenWidth,
