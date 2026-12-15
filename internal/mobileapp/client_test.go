@@ -1,13 +1,21 @@
 package mobileapp
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/coder/websocket"
 )
 
 const code = "0123456789abcdef0123456789abcdef"
@@ -104,4 +112,107 @@ func TestOptionalVersions(t *testing.T) {
 	if len((requirements{}).banners(event{})) != 0 {
 		t.Fatal("legacy endpoint")
 	}
+}
+
+func TestRememberHostMetaStoresIPList(t *testing.T) {
+	remote := newApp(nil, nil)
+	remote.room = pairing{origin: "https://mypeless.ybbapp.com", code: code}
+	remote.receive(event{
+		Type:        "host-info",
+		HostName:    "elo.local",
+		HostOS:      "darwin",
+		ConnectedIP: "192.168.50.10",
+		LocalIPs:    []string{"10.0.0.5", "8.8.8.8", "192.168.50.10", "fe80::1"},
+		ComputePort: 19421,
+	})
+	meta := remote.hostsMeta[remote.currentRoomLink()]
+	want := []string{"192.168.50.10", "10.0.0.5", "fe80::1"}
+	if !slices.Equal(meta.LocalIPs, want) || meta.ComputePort != 19421 {
+		t.Fatalf("unexpected cached LAN IP list: %+v", meta)
+	}
+}
+
+func TestDialDirectLANFirstAndFallbackToCloud(t *testing.T) {
+	room := pairing{origin: "https://example.org", code: code}
+	okWS := func(t *testing.T) *httptest.Server {
+		t.Helper()
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{protocol}})
+			if err != nil {
+				return
+			}
+			<-r.Context().Done()
+			_ = ws.CloseNow()
+		}))
+	}
+
+	t.Run("direct LAN succeeds without dialing cloud", func(t *testing.T) {
+		srv := okWS(t)
+		defer srv.Close()
+		var cloudCalls atomic.Int32
+		ws, isDirect, err := dialSignalingSocket(t.Context(), room, directTarget{
+			IPs:  []string{"192.168.50.10", "10.0.0.2"},
+			Port: 19421,
+		}, 150*time.Millisecond, func(ctx context.Context, target string, opts *websocket.DialOptions) (*websocket.Conn, error) {
+			if strings.Contains(target, "/api/room/") {
+				cloudCalls.Add(1)
+				return nil, errors.New("cloud should not be dialed when LAN wins quickly")
+			}
+			if strings.HasPrefix(target, "ws://192.168.50.10:19421/api/lan/ws") {
+				if opts.HTTPHeader.Get("Authorization") != "Bearer "+computeToken(code) {
+					t.Errorf("missing bearer header: %v", opts.HTTPHeader)
+				}
+				return defaultWSDial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), &websocket.DialOptions{Subprotocols: []string{protocol}})
+			}
+			return nil, errors.New("connection refused")
+		})
+		if err != nil || !isDirect || ws == nil {
+			t.Fatalf("expected direct LAN win, got ws=%v direct=%v err=%v", ws, isDirect, err)
+		}
+		_ = ws.CloseNow()
+		if cloudCalls.Load() != 0 {
+			t.Fatalf("cloud dialed %d times despite fast LAN success", cloudCalls.Load())
+		}
+	})
+
+	t.Run("all cached LAN IPs fail fast -> immediate cloud fallback", func(t *testing.T) {
+		srv := okWS(t)
+		defer srv.Close()
+		start := time.Now()
+		ws, isDirect, err := dialSignalingSocket(t.Context(), room, directTarget{
+			IPs:  []string{"192.168.50.99", "10.0.0.99"},
+			Port: 19421,
+		}, 500*time.Millisecond, func(ctx context.Context, target string, opts *websocket.DialOptions) (*websocket.Conn, error) {
+			if strings.Contains(target, "/api/lan/ws") {
+				return nil, errors.New("connection refused")
+			}
+			return defaultWSDial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), &websocket.DialOptions{Subprotocols: []string{protocol}})
+		})
+		if err != nil || isDirect || ws == nil {
+			t.Fatalf("expected cloud fallback, got ws=%v direct=%v err=%v", ws, isDirect, err)
+		}
+		_ = ws.CloseNow()
+		if time.Since(start) >= 350*time.Millisecond {
+			t.Fatalf("cloud fallback waited for stagger timer instead of firing immediately: %v", time.Since(start))
+		}
+	})
+
+	t.Run("blackholed LAN IP triggers cloud after stagger", func(t *testing.T) {
+		srv := okWS(t)
+		defer srv.Close()
+		ws, isDirect, err := dialSignalingSocket(t.Context(), room, directTarget{
+			IPs:  []string{"192.168.50.88"},
+			Port: 19421,
+		}, 40*time.Millisecond, func(ctx context.Context, target string, opts *websocket.DialOptions) (*websocket.Conn, error) {
+			if strings.Contains(target, "/api/lan/ws") {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return defaultWSDial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), &websocket.DialOptions{Subprotocols: []string{protocol}})
+		})
+		if err != nil || isDirect || ws == nil {
+			t.Fatalf("expected staggered cloud fallback, got ws=%v direct=%v err=%v", ws, isDirect, err)
+		}
+		_ = ws.CloseNow()
+	})
 }

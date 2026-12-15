@@ -10,8 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
 	"net/url"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -188,7 +190,160 @@ func localIP(address net.IP) bool {
 	return address.IsPrivate() || address.IsLinkLocalUnicast() || address.IsLoopback()
 }
 
-func connect(parent context.Context, room pairing, notify func(event), opened func(*client)) error {
+type directTarget struct {
+	IPs  []string
+	Port int
+}
+
+const (
+	directLANStagger = 450 * time.Millisecond
+	directLANTimeout = 1800 * time.Millisecond
+)
+
+type wsDialFunc func(ctx context.Context, url string, opts *websocket.DialOptions) (*websocket.Conn, error)
+
+func defaultWSDial(ctx context.Context, rawURL string, opts *websocket.DialOptions) (*websocket.Conn, error) {
+	conn, _, err := websocket.Dial(ctx, rawURL, opts)
+	return conn, err
+}
+
+func directLANEndpoint(ip string, port int) string {
+	return "ws://" + net.JoinHostPort(ip, strconv.Itoa(computePort(port))) + "/api/lan/ws"
+}
+
+// dialSignalingSocket tries cached LAN IPs directly in parallel first (fast local
+// handshake without round-tripping through the cloud signaling worker) and falls
+// back seamlessly to the original cloud room endpoint if all LAN IPs fail or
+// stall past the Happy-Eyeballs stagger window.
+func dialSignalingSocket(parent context.Context, room pairing, direct directTarget, stagger time.Duration, dial wsDialFunc) (*websocket.Conn, bool, error) {
+	if dial == nil {
+		dial = defaultWSDial
+	}
+	cloudOpts := &websocket.DialOptions{Subprotocols: []string{protocol, room.code}}
+	var lanIPs []string
+	for _, raw := range direct.IPs {
+		ip := net.ParseIP(strings.TrimSpace(raw))
+		if ip == nil || !localIP(ip) {
+			continue
+		}
+		canon := ip.String()
+		duplicate := false
+		for _, seen := range lanIPs {
+			if seen == canon {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			lanIPs = append(lanIPs, canon)
+		}
+	}
+	if len(lanIPs) == 0 {
+		ws, err := dial(parent, room.endpoint(), cloudOpts)
+		return ws, false, err
+	}
+
+	raceCtx, cancelRace := context.WithCancel(parent)
+	defer cancelRace()
+
+	type dialOutcome struct {
+		ws     *websocket.Conn
+		direct bool
+		err    error
+	}
+	results := make(chan dialOutcome, len(lanIPs)+1)
+	directOpts := &websocket.DialOptions{
+		Subprotocols: []string{protocol},
+		HTTPHeader: http.Header{
+			"Authorization": []string{"Bearer " + computeToken(room.code)},
+		},
+	}
+
+	for _, ip := range lanIPs {
+		target := directLANEndpoint(ip, direct.Port)
+		go func(endpoint string) {
+			dctx, dcancel := context.WithTimeout(raceCtx, directLANTimeout)
+			defer dcancel()
+			ws, err := dial(dctx, endpoint, directOpts)
+			results <- dialOutcome{ws: ws, direct: true, err: err}
+		}(target)
+	}
+
+	cloudStarted := false
+	startCloud := func() {
+		if cloudStarted {
+			return
+		}
+		cloudStarted = true
+		go func() {
+			ws, err := dial(raceCtx, room.endpoint(), cloudOpts)
+			results <- dialOutcome{ws: ws, direct: false, err: err}
+		}()
+	}
+
+	if stagger <= 0 {
+		stagger = directLANStagger
+	}
+	timer := time.NewTimer(stagger)
+	defer timer.Stop()
+
+	lanFailed := 0
+	var lastErr error
+	drainOthers := func(expected int) {
+		go func() {
+			for range expected {
+				res := <-results
+				if res.ws != nil {
+					_ = res.ws.CloseNow()
+				}
+			}
+		}()
+	}
+
+	for {
+		var timerCh <-chan time.Time
+		if !cloudStarted {
+			timerCh = timer.C
+		}
+		select {
+		case <-parent.Done():
+			cancelRace()
+			return nil, false, parent.Err()
+		case <-timerCh:
+			startCloud()
+		case res := <-results:
+			if res.err == nil && res.ws != nil {
+				cancelRace()
+				remaining := len(lanIPs) - lanFailed - 1
+				if res.direct {
+					if cloudStarted {
+						remaining++
+					}
+				} else {
+					remaining = len(lanIPs) - lanFailed
+				}
+				if remaining > 0 {
+					drainOthers(remaining)
+				}
+				return res.ws, res.direct, nil
+			}
+			lastErr = res.err
+			if res.direct {
+				lanFailed++
+				if lanFailed == len(lanIPs) {
+					timer.Stop()
+					startCloud()
+				}
+			} else {
+				if lanFailed == len(lanIPs) {
+					return nil, false, lastErr
+				}
+			}
+		}
+	}
+}
+
+func connect(parent context.Context, room pairing, direct directTarget, notify func(event), opened func(*client)) error {
 	key, err := identity()
 	if err != nil {
 		return err
@@ -264,7 +419,7 @@ func connect(parent context.Context, room pairing, notify func(event), opened fu
 		return err
 	}
 
-	dialed, _, err := websocket.Dial(ctx, room.endpoint(), &websocket.DialOptions{Subprotocols: []string{protocol, room.code}})
+	dialed, _, err := dialSignalingSocket(ctx, room, direct, directLANStagger, defaultWSDial)
 	if err != nil {
 		return errors.New("无法连接信令服务")
 	}

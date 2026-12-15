@@ -3,6 +3,7 @@ package mobileapp
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -211,10 +212,54 @@ func Open() {
 func (remote *app) refresh() { remote.revision.Set(remote.revision.Peek() + 1) }
 
 type recentHost struct {
-	HostName    string `json:"hostName,omitempty"`
-	OS          string `json:"os,omitempty"`
-	ConnectedIP string `json:"connectedIP,omitempty"`
-	ComputePort int    `json:"computePort,omitempty"`
+	HostName    string   `json:"hostName,omitempty"`
+	OS          string   `json:"os,omitempty"`
+	ConnectedIP string   `json:"connectedIP,omitempty"`
+	LocalIPs    []string `json:"localIPs,omitempty"`
+	ComputePort int      `json:"computePort,omitempty"`
+}
+
+func recentHostEqual(a, b recentHost) bool {
+	return a.HostName == b.HostName &&
+		a.OS == b.OS &&
+		a.ConnectedIP == b.ConnectedIP &&
+		a.ComputePort == b.ComputePort &&
+		slices.Equal(a.LocalIPs, b.LocalIPs)
+}
+
+func mergeLocalIPs(primary string, incoming, existing []string) []string {
+	var v4, v6 []string
+	seen := make(map[string]struct{})
+	add := func(raw string) {
+		ip := net.ParseIP(strings.TrimSpace(raw))
+		if ip == nil || !localIP(ip) {
+			return
+		}
+		canon := ip.String()
+		if _, ok := seen[canon]; ok {
+			return
+		}
+		seen[canon] = struct{}{}
+		if ip.To4() != nil {
+			v4 = append(v4, canon)
+		} else {
+			v6 = append(v6, canon)
+		}
+	}
+	add(primary)
+	for _, raw := range incoming {
+		add(raw)
+	}
+	if len(incoming) == 0 {
+		for _, raw := range existing {
+			add(raw)
+		}
+	}
+	out := append(v4, v6...)
+	if len(out) > 6 {
+		out = out[:6]
+	}
+	return out
 }
 
 func normalizeHostOS(raw, hostName string) string {
@@ -272,7 +317,7 @@ func (remote *app) removeRecent(link string) {
 	remote.refresh()
 }
 
-func (remote *app) rememberHostMeta(hostName, rawOS, ip string) {
+func (remote *app) rememberHostMeta(hostName, rawOS, ip string, localIPs []string) {
 	link := remote.currentRoomLink()
 	if link == "" {
 		return
@@ -293,7 +338,10 @@ func (remote *app) rememberHostMeta(hostName, rawOS, ip string) {
 	if trimmed := strings.TrimSpace(ip); trimmed != "" {
 		meta.ConnectedIP = trimmed
 	}
-	if remote.hostsMeta[link] == meta {
+	if merged := mergeLocalIPs(meta.ConnectedIP, localIPs, meta.LocalIPs); len(merged) > 0 {
+		meta.LocalIPs = merged
+	}
+	if recentHostEqual(remote.hostsMeta[link], meta) {
 		return
 	}
 	remote.hostsMeta[link] = meta
@@ -388,8 +436,17 @@ func (remote *app) dial() {
 			post(func() { remote.versions = versions; remote.refresh() })
 		}()
 	}
+	var direct directTarget
+	if remote.hostsMeta != nil {
+		if meta, ok := remote.hostsMeta[room.origin+"/m#"+room.code]; ok {
+			direct = directTarget{
+				IPs:  mergeLocalIPs(meta.ConnectedIP, meta.LocalIPs, nil),
+				Port: computePort(meta.ComputePort),
+			}
+		}
+	}
 	go func() {
-		err := connect(ctx, room, func(message event) {
+		err := connect(ctx, room, direct, func(message event) {
 			switch message.Type {
 			case "host-info", "cluster-state", "cluster-switch", "apps", "remote-error", "control-state", "caption", "mute", "file-result":
 				post(func() {
@@ -456,7 +513,7 @@ func (remote *app) receive(message event) {
 		if ip == "" && len(message.LocalIPs) > 0 {
 			ip = message.LocalIPs[0]
 		}
-		remote.rememberHostMeta(message.HostName, message.HostOS, ip)
+		remote.rememberHostMeta(message.HostName, message.HostOS, ip, message.LocalIPs)
 		if remote.prefs.KeepAlive && remote.prefs.CallKitKeepAlive {
 			remote.syncPower()
 		}
@@ -465,7 +522,7 @@ func (remote *app) receive(message event) {
 		remote.cluster = message
 		for _, item := range message.Hosts {
 			if item.ID == message.ActiveHostID {
-				remote.rememberHostMeta(remote.info.HostName, item.OS, remote.info.ConnectedIP)
+				remote.rememberHostMeta(remote.info.HostName, item.OS, remote.info.ConnectedIP, remote.info.LocalIPs)
 				break
 			}
 		}

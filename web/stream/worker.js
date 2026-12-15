@@ -21,9 +21,9 @@ const DOWNLOAD_ASSET_ROUTES = new Map([
   ['/download/android', 'android'],
 ]);
 const DOWNLOAD_PAGE_PATHS = new Set(['/dl', '/dl/', '/downloads', '/downloads/', '/downloads.html']);
-export const WEB_APP_VERSION = '20261215.7';
+export const WEB_APP_VERSION = '20261215.8';
 export const MIN_APP_VERSION = '0.1.9';
-export const LATEST_APP_VERSION = '0.2.3';
+export const LATEST_APP_VERSION = '0.2.4';
 export const MIN_HOST_PROTOCOL = 1;
 
 function withNoStoreHTML(res) {

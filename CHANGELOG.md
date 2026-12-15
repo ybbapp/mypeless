@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.4
+
+Direct LAN cached-IP fast-connect with automatic cloud signaling fallback for mobile clients and macOS/Windows hosts. 客户端本地缓存每个配对 ID 的局域网 IP 列表，重连时优先局域网直连握手（无需绕行云端信令），连不上时无缝自动回退原有云端 API 查询并刷新本地 IP 缓存。
+
+- **Direct LAN WebRTC Signaling on macOS & Windows (`internal/phonemic/lan_signal.go`, `internal/phonemic/compute.go`)**: Added authenticated `/api/lan/ws` direct signaling on the host LAN listener (running on both macOS and Windows), reusing full Ed25519 challenge-response verification, device approval, and multi-device control handoff.
+- **Cached LAN IP List & Happy-Eyeballs Fast Connect (`internal/mobileapp/client.go`, `internal/mobileapp/app.go`)**: Mobile clients now persist all valid LAN IPs (`ConnectedIP` prioritized first + deduplicated `LocalIPs` + port) per paired host ID. Reconnects race cached LAN IPs directly in parallel (~20–80ms handshake) and fall back immediately on fast refusal or after a 450ms stagger window to the original cloud signaling endpoint, automatically refreshing the local IP list when the host's IP changes.
+
 ## 0.2.3
 
 Local AI managed oMLX server & Markdown dictation profiles, Mac LAN Compute API for iOS/Android system keyboards, CallKit + proximity sensor audio routing, Apple System Microphone Modes, sculpted multiline composers with icon-first UI, fast parallel WebRTC handshake, macOS-parity 3-line rolling captions on mobile, and cross-device dictation interrupts. 托管式本地 AI（oMLX）与 Markdown 听写配置、面向手机系统输入法的 Mac 局域网算力接口、iOS 通话保活 + 距离传感器贴耳息屏/远场开放切换、苹果系统收音模式与键盘一键引导、全端不规则多行输入框与并行快速握手、移动端对齐 macOS 的三行平滑字幕以及跨端 Esc/热键打断。

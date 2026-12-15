@@ -102,10 +102,8 @@ func (s *Service) run(room *pairing, endpoint, id string) {
 	s.mu.Lock()
 	backend := s.compute
 	s.mu.Unlock()
-	if backend != nil {
-		stop := s.startCompute(room, backend)
-		defer stop()
-	}
+	stop := s.startCompute(room, backend)
+	defer stop()
 	mediaDone := make(chan struct{})
 	go func() {
 		defer close(mediaDone)

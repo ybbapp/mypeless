@@ -47,8 +47,8 @@ func (s *Service) startCompute(room *pairing, backend ComputeBackend) func() {
 	server := &http.Server{
 		Handler:           s.computeHandler(room, backend),
 		BaseContext:       func(net.Listener) context.Context { return room.ctx },
-		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second,
-		WriteTimeout: 2 * time.Minute, IdleTimeout: 30 * time.Second,
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       30 * time.Second,
 	}
 	go func() {
 		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -88,6 +88,14 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 		}
 		if blocked {
 			fail(http.StatusForbidden)
+			return
+		}
+		if r.URL.Path == "/api/lan/ws" {
+			s.handleDirectLANSignal(room, w, r)
+			return
+		}
+		if backend == nil {
+			fail(http.StatusServiceUnavailable)
 			return
 		}
 		if r.ContentLength > computeLimit {
