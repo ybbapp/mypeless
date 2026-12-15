@@ -29,7 +29,9 @@ func renderUsageCard(state *appState, lang domain.Language) {
 	mygoui.OnCleanup(cancel)
 	summary := mygoui.NewSignal((*domain.UsageSummary)(nil))
 	failed := mygoui.NewSignal(false)
-	expanded := mygoui.NewSignal(false)
+	collapsed := mygoui.NewSignal(state.historyQuery.Peek() != "")
+	watchChange(state.historyQuery.Get, func(query string) { collapsed.Set(query != "") })
+	renderBudget := newUsageBudget(state, label, summary)
 	revision := 0
 	load := func() {
 		revision++
@@ -49,103 +51,162 @@ func renderUsageCard(state *appState, lang domain.Language) {
 		})
 	}
 	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
-		mygoui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
-			mygoui.Text(label("title")).Style(sectionTitleStyle)
-			mygoui.Button(label("refresh")).Label(label("refresh")).OnClick(load)
+		mygoui.Row().Style(style.Align(style.Center), style.Gap(10)).Children(func() {
+			mygoui.Text(label("title")).Style(sectionTitleStyle, style.Grow(1))
+			mygoui.Show(collapsed, func() {
+				mygoui.Text(func() string {
+					data := summary.Get()
+					if data == nil {
+						return ""
+					}
+					text := label("summary", fmt.Sprintf("$%.2f", data.MonthCostUSD), compactTokens(data.TotalTokens))
+					if data.AvgTokensPerSec > 0 {
+						text += fmt.Sprintf(" · %.1f tok/s", data.AvgTokensPerSec)
+					}
+					return text
+				}).Style(mutedTextStyle)
+				mygoui.Button(label("expand")).OnClick(func() { collapsed.Set(false) })
+			}, func() {
+				mygoui.Button(label("refresh")).Label(label("refresh")).OnClick(load)
+				mygoui.Button(label("collapse")).OnClick(func() { collapsed.Set(true) })
+			})
 		})
 		mygoui.Show(failed, func() { statusBadge(label("failed"), toneWarning) })
-		mygoui.DynamicOn(summary.Get, func(data *domain.UsageSummary) {
-			if data == nil {
-				return
-			}
-			renderUsageHero(label, data)
-			if data.TotalCalls30d == 0 {
-				return
-			}
-			renderUsageChart(label, data)
-			renderUsageMetrics(state, lang, label, data)
-		})
-		renderBudget(state, label, summary)
-		mygoui.Show(func() bool { return summary.Get() != nil && len(summary.Get().Recent) > 0 }, func() {
-			mygoui.Row().Children(func() {
-				mygoui.Button("").Label(label("recent")).OnClick(func() { expanded.Set(!expanded.Peek()) }).Children(func() {
-					mygoui.Text(func() string {
-						if expanded.Get() {
-							return "▾  " + label("recent")
-						}
-						return "▸  " + label("recent")
-					})
-				})
-			})
-			mygoui.Show(expanded, func() {
-				mygoui.DynamicOn(summary.Get, func(data *domain.UsageSummary) {
-					for _, event := range data.Recent {
-						price := usagePrice(state, lang, event.CostUSD, event.LocalFree, !event.PricingMatched)
-						mygoui.Column().Style(style.Gap(4), style.Padding(9, 12), style.Radius(8), style.Background(currentTokens().CardSubtleBg)).Children(func() {
-							mygoui.Text(fmt.Sprintf("%s   ·   %s   ·   %s", event.CreatedAt.Format("01/02 15:04"), label(string(event.Feature)), event.Model)).Style(smallLabelStyle)
-							tokens := t(state.tr, lang, "settings.profile.tokens", event.InputTokens, event.CacheReadTokens, event.CacheWriteTokens, event.OutputTokens)
-							mygoui.Text(fmt.Sprintf("%s · %.1f tok/s · %d ms · %s", tokens, event.TokensPerSec, event.DurationMS, price)).Style(mutedTextStyle)
-						})
-					}
-				})
-			})
+		mygoui.Show(func() bool { return !collapsed.Get() }, func() {
+			renderUsageBody(state, lang, label, summary, renderBudget)
 		})
 	})
+	watchChange(func() uint64 { return state.snap.Get().LibraryRevision }, func(uint64) { load() })
 	load()
 }
 
-func renderBudget(state *appState, label usageLabel, summary *mygoui.Signal[*domain.UsageSummary]) {
+func renderUsageBody(state *appState, lang domain.Language, label usageLabel, summary *mygoui.Signal[*domain.UsageSummary], renderBudget func()) {
+	expanded := mygoui.NewSignal(false)
+	mygoui.DynamicOn(summary.Get, func(data *domain.UsageSummary) {
+		if data == nil {
+			return
+		}
+		renderUsageHero(label, data)
+		if data.TotalCalls30d == 0 {
+			return
+		}
+		renderUsageChart(label, data)
+		renderUsageMetrics(state, lang, label, data)
+	})
+	renderBudget()
+	mygoui.Show(func() bool { return summary.Get() != nil && len(summary.Get().Recent) > 0 }, func() {
+		mygoui.Row().Children(func() {
+			mygoui.Button("").Label(label("recent")).OnClick(func() { expanded.Set(!expanded.Peek()) }).Children(func() {
+				mygoui.Text(func() string {
+					if expanded.Get() {
+						return "▾  " + label("recent")
+					}
+					return "▸  " + label("recent")
+				})
+			})
+		})
+		mygoui.Show(expanded, func() {
+			mygoui.DynamicOn(summary.Get, func(data *domain.UsageSummary) {
+				for _, event := range data.Recent {
+					price := usagePrice(state, lang, event.CostUSD, event.LocalFree, !event.PricingMatched)
+					mygoui.Column().Style(style.Gap(4), style.Padding(9, 12), style.Radius(8), style.Background(currentTokens().CardSubtleBg)).Children(func() {
+						mygoui.Text(fmt.Sprintf("%s   ·   %s   ·   %s", event.CreatedAt.Format("01/02 15:04"), label(string(event.Feature)), event.Model)).Style(smallLabelStyle)
+						tokens := t(state.tr, lang, "settings.profile.tokens", event.InputTokens, event.CacheReadTokens, event.CacheWriteTokens, event.OutputTokens)
+						mygoui.Text(fmt.Sprintf("%s · %.1f tok/s · %d ms · %s", tokens, event.TokensPerSec, event.DurationMS, price)).Style(mutedTextStyle)
+					})
+				}
+			})
+		})
+	})
+}
+
+func newUsageBudget(state *appState, label usageLabel, summary *mygoui.Signal[*domain.UsageSummary]) func() {
 	config := state.settingsDraft.Peek().CostSafety
 	enabled := mygoui.NewSignal(config.DailyBudgetEnabled)
 	amounts := []float64{0.5, 1, 2, 5, 10}
 	options := []string{"$0.50", "$1.00", "$2.00", "$5.00", "$10.00"}
 	selected := mygoui.NewSignal(fmt.Sprintf("$%.2f", config.Budget()))
-	update := func() {
-		state.settingsDraft.Update(func(settings domain.Settings) domain.Settings {
-			settings.CostSafety.DailyBudgetEnabled = enabled.Peek()
-			if index := slices.Index(options, selected.Peek()); index >= 0 {
-				settings.CostSafety.DailyBudgetUSD = amounts[index]
-			}
-			return settings
+	saving := false
+	var update func()
+	update = func() {
+		if saving || state.ctrl == nil {
+			return
+		}
+		next := config
+		next.DailyBudgetEnabled = enabled.Peek()
+		if index := slices.Index(options, selected.Peek()); index >= 0 && amounts[index] != config.Budget() {
+			next.DailyBudgetUSD = amounts[index]
+		}
+		if next == config {
+			return
+		}
+		saving = true
+		state.runAsync(func() {
+			updated := state.ctrl.Snapshot().Settings
+			updated.CostSafety = next
+			err := state.ctrl.UpdateSettings(state.ctx, updated)
+			state.post(func() {
+				saving = false
+				if err != nil {
+					enabled.Set(config.DailyBudgetEnabled)
+					selected.Set(fmt.Sprintf("$%.2f", config.Budget()))
+					state.toastError(state.saveFailedMessage(err))
+					return
+				}
+				config = next
+				state.settingsDraft.Update(func(settings domain.Settings) domain.Settings {
+					settings.CostSafety = next
+					return settings
+				})
+				update()
+			})
 		})
-		state.settingsDirty.Set(true)
 	}
 	watchChange(enabled.Get, func(bool) { update() })
 	watchChange(selected.Get, func(string) { update() })
-	mygoui.Column().Style(style.Gap(5), style.Padding(10, 0, 0, 0), style.BorderWidth(1, 0, 0, 0), style.BorderColor(style.Palette.Border)).Children(func() {
-		mygoui.Row().Style(style.Align(style.Center), style.Gap(12), style.Wrap(true)).Children(func() {
-			mygoui.Switch(enabled, label("budget")).Label(label("budget"))
-			mygoui.Select(selected, options).Label(label("amount")).Style(style.Width(110))
-			mygoui.Show(func() bool {
-				cfg := state.settingsDraft.Get().CostSafety
-				data := summary.Get()
-				return cfg.DailyBudgetEnabled && data != nil && data.TodayCloudCostUSD >= cfg.Budget()
-			}, func() { statusBadge(label("reached"), toneWarning) })
+	return func() {
+		mygoui.Column().Style(style.Gap(5), style.Padding(10, 0, 0, 0), style.BorderWidth(1, 0, 0, 0), style.BorderColor(style.Palette.Border)).Children(func() {
+			mygoui.Row().Style(style.Align(style.Center), style.Gap(12), style.Wrap(true)).Children(func() {
+				mygoui.Switch(enabled, label("budget")).Label(label("budget"))
+				mygoui.Select(selected, options).Label(label("amount")).Style(style.Width(110))
+				mygoui.Show(func() bool {
+					cfg := state.settingsDraft.Get().CostSafety
+					data := summary.Get()
+					return cfg.DailyBudgetEnabled && data != nil && data.TodayCloudCostUSD >= cfg.Budget()
+				}, func() { statusBadge(label("reached"), toneWarning) })
+			})
+			mygoui.Text(label("guard")).Style(mutedTextStyle)
 		})
-		mygoui.Text(label("guard")).Style(mutedTextStyle)
-	})
+	}
 }
 
 func renderUsageHero(label usageLabel, data *domain.UsageSummary) {
 	palette := currentTokens()
-	mygoui.Column().Style(style.Padding(14, 16), style.Background(palette.SuccessSoft), style.BorderWidth(1), style.BorderColor(palette.Success), style.Radius(12), style.Gap(6)).Children(func() {
+	mygoui.Column().Style(style.Padding(14, 16), style.Background(palette.CardSubtleBg), style.BorderWidth(1), style.BorderColor(palette.Border), style.Radius(12), style.Gap(6)).Children(func() {
 		if data.TotalCalls30d == 0 {
-			mygoui.Text(label("empty")).Style(style.TextColor(palette.Success))
+			mygoui.Text(label("empty")).Style(mutedTextStyle)
 			return
 		}
 		mygoui.Row().Style(style.Align(style.Center), style.Gap(10), style.Wrap(true)).Children(func() {
-			mygoui.Text(label("saved", fmt.Sprintf("$%.2f", data.TotalSavedUSD))).Style(style.FontSize(19), style.FontWeight(style.Semibold), style.TextColor(palette.Success))
-			if data.LocalCalls == data.TotalCalls30d {
-				statusBadge(label("allLocal"), toneSuccess)
+			mygoui.Text(label("estimate", fmt.Sprintf("$%.2f", data.MonthCostUSD))).Style(style.FontSize(19), style.FontWeight(style.Semibold))
+			if data.MonthCostUSD == 0 && data.LocalCalls == data.TotalCalls30d {
+				statusBadge(label("local"), toneSuccess)
 			}
 		})
-		mygoui.Text(label("breakdown", usd(data.LocalFreeSavedUSD), usd(data.CacheSavings30dUSD), data.TotalCalls30d)).Style(style.FontSize(12))
+		volume := label("volume", compactTokens(data.TotalTokens), data.TotalCalls30d)
+		if data.CacheHitRatio > 0 {
+			volume += " · " + label("hitRate", fmt.Sprintf("%.0f%%", 100*data.CacheHitRatio))
+		}
+		mygoui.Text(volume).Style(style.FontSize(12))
+		if data.AvgTokensPerSec <= 0 {
+			return
+		}
 		mygoui.Row().Style(style.Align(style.Center), style.Gap(10), style.Wrap(true)).Children(func() {
-			first := "—"
+			speed := label("performance", fmt.Sprintf("%.1f", data.AvgTokensPerSec))
 			if data.AvgTTFTMS > 0 {
-				first = fmt.Sprint(data.AvgTTFTMS)
+				speed += " · " + label("firstToken", data.AvgTTFTMS)
 			}
-			mygoui.Text(label("performance", fmt.Sprintf("%.1f", data.AvgTokensPerSec), first, fmt.Sprintf("%.0f%%", 100*data.CacheHitRatio))).Style(mutedTextStyle)
+			mygoui.Text(speed).Style(mutedTextStyle)
 			if data.AvgTokensPerSec >= 40 {
 				statusBadge(label("fast"), toneSuccess)
 			} else if data.AvgTokensPerSec >= 20 {
@@ -233,13 +294,11 @@ func renderUsageMetrics(state *appState, lang domain.Language, label usageLabel,
 				mygoui.Text(detail).Style(mutedTextStyle)
 			})
 		}
-		var cache float64
 		var weekTokens int64
 		for _, day := range data.Daily {
 			weekTokens += day.TotalTokens
-			cache = day.CacheSavingsUSD
 		}
-		metric("todayCost", usd(data.TodayCloudCostUSD), label("todayCache", usd(cache)))
+		metric("todayCost", usd(data.TodayCostUSD), label("todayTokens", compactTokens(data.TodayTokens)))
 		metric("week", usd(data.WeekCostUSD), compactTokens(weekTokens)+" tok")
 		metric("month", usd(data.MonthCostUSD), compactTokens(data.TotalTokens)+" tok")
 		metric("rate", fmt.Sprintf("%.1f tok/s", data.AvgTokensPerSec), label("duration", data.AvgDurationMS))

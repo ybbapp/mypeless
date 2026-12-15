@@ -43,6 +43,7 @@ type fakeController struct {
 	languageCalls      []domain.Language
 	themeCalls         []domain.Theme
 	updateSettingsCall []domain.Settings
+	updateSettingsErr  error
 	requestedPerms     []domain.Permission
 	openedPermSettings []domain.Permission
 	testedSTT          []domain.STTConfig
@@ -229,6 +230,9 @@ func (f *fakeController) UpdateSettings(_ context.Context, settings domain.Setti
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.updateSettingsCall = append(f.updateSettingsCall, settings)
+	if f.updateSettingsErr != nil {
+		return f.updateSettingsErr
+	}
 	f.snap.Settings = settings
 	f.publishLocked(false)
 	return nil
@@ -745,7 +749,7 @@ func TestUsageHistoryBadge(t *testing.T) {
 	assertNoReactiveBugs(t, view)
 }
 
-func TestUsageChartsScreenshots(t *testing.T) {
+func TestHistoryUsageScreenshots(t *testing.T) {
 	if os.Getenv("MYPELESS_UI_SHOTS") != "1" {
 		t.Skip("MYPELESS_UI_SHOTS=1")
 	}
@@ -761,7 +765,7 @@ func TestUsageChartsScreenshots(t *testing.T) {
 		if err := png.Encode(&buf, view.Image()); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, "usage-charts-"+string(theme)+".png"), buf.Bytes(), 0644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "history-usage-"+string(theme)+".png"), buf.Bytes(), 0644); err != nil {
 			t.Fatal(err)
 		}
 	}

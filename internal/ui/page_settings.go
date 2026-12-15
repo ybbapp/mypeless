@@ -1163,9 +1163,6 @@ func llmModelInputPlaceholder(s *appState, lang domain.Language) string {
 
 // Tab 2 (index 1): AI Config (Local AI Engine oMLX + Polish LLM Service + Local Agent CLI + Cloud STT Keys)
 func renderSettingsAIConfig(s *appState, lang domain.Language) {
-	if s.opts.UsageSummary != nil {
-		renderUsageCard(s, lang)
-	}
 	renderOMLXEngineCard(s, lang)
 	renderSettingsLLMServiceCard(s, lang)
 	renderSettingsAgentCLICard(s, lang)

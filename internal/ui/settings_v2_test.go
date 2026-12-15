@@ -35,7 +35,8 @@ func usageTester(test *testing.T, theme domain.Theme) (*mygoui.Tester, *fakeCont
 	ctrl := newFakeController(true)
 	ctrl.snap.Settings.Language = domain.LanguageChinese
 	ctrl.snap.Settings.Theme = theme
-	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts := newTestOptions(ctrl, PageHistory, nil)
+	initialRevision := ctrl.Snapshot().LibraryRevision
 	opts.UsageSummary = func(ctx context.Context, now time.Time, limit int) (domain.UsageSummary, error) {
 		data := domain.UsageSummary{TotalCalls30d: 128, LocalCalls: 94, TotalTokens: 1000000, LocalFreeTokens: 680000, CloudCacheTokens: 200000, AvgTokensPerSec: 42.5, AvgTTFTMS: 186, CacheHitRatio: 0.32, LocalFreeSavedUSD: 0.62, CacheSavings30dUSD: 0.44, TotalSavedUSD: 1.06, TodayCloudCostUSD: 0.51, TodayCostUSD: 0.51, WeekCostUSD: 0.74, MonthCostUSD: 0.91, ActiveDays7d: 6}
 		for index, count := range []int64{24000, 0, 57500, 31600, 72000, 46500, 63400} {
@@ -46,7 +47,10 @@ func usageTester(test *testing.T, theme domain.Theme) (*mygoui.Tester, *fakeCont
 			}
 			data.Daily = append(data.Daily, day)
 		}
-		data.Daily[6].CacheSavingsUSD = 0.064
+		data.TodayTokens = data.Daily[6].TotalTokens
+		if ctrl.Snapshot().LibraryRevision != initialRevision {
+			data.MonthCostUSD = 1.25
+		}
 		data.AvgDurationMS = 823
 		for index, feature := range []domain.UsageFeature{domain.UsageFeaturePolish, domain.UsageFeatureLivePolish, domain.UsageFeatureTranslate, domain.UsageFeatureMaintenance} {
 			data.ByFeature = append(data.ByFeature, domain.FeatureUsageSummary{Feature: feature, Calls: []int{54, 40, 27, 7}[index], InputTokens: []int64{430000, 250000, 220000, 100000}[index], AvgTokensPerSec: []float64{51.8, 48.2, 35.6, 29.4}[index], LocalFree: index < 2, CostUSD: []float64{0, 0, 0.35, 0.56}[index]})
@@ -55,21 +59,25 @@ func usageTester(test *testing.T, theme domain.Theme) (*mygoui.Tester, *fakeCont
 		return data, nil
 	}
 	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1050)
-	if err := view.Click("AI 配置"); err != nil {
-		test.Fatal(err)
-	}
-	waitFor(test, view, "usage summary", func() bool { return view.HasText("近 30 天已为你省下 $1.06") })
+	waitFor(test, view, "usage summary", func() bool { return view.HasText("近 30 天估算费用 $0.91") && view.HasText("Slack") })
 	return view, ctrl
 }
 
-func TestUsageSettings(test *testing.T) {
+func TestHistoryUsage(test *testing.T) {
 	view, ctrl := usageTester(test, domain.ThemeLight)
-	for _, text := range []string{"用量与费用安全", "近 7 天趋势", "近 7 天活跃 6 天", "12/5", "12/6", "12/7", "12/8", "12/9", "12/10", "今天", "本地免费 68%", "云端缓存 20%", "云端计费 12%", "今日费用", "$0.5100", "$0.7400", "$0.9100", "42.5 tok/s", "缓存命中 32%", "极速响应", "听写润色", "实时流式润色", "翻译", "规则整理", "$1.00"} {
+	if view.HasText("已为你省下") || view.HasText("缓存省") || view.HasText("Polish") || !slices.Contains(view.Texts(), "润色") {
+		test.Fatal(view.Texts())
+	}
+	for _, text := range []string{"用量与费用", "累计 1.0M tokens · 128 次 AI 处理", "平均 42.5 tok/s · 首字 186 ms", "近 7 天 Token 趋势", "近 7 天活跃 6 天", "12/5", "12/6", "12/7", "12/8", "12/9", "12/10", "今天", "近 30 天 Token 构成", "本地免费 68%", "云端缓存 20%", "云端计费 12%", "今日费用", "今日 63.4k tok", "$0.5100", "$0.7400", "$0.9100", "42.5 tok/s", "缓存命中 32%", "极速响应", "听写润色", "实时流式润色", "翻译", "规则整理", "$1.00"} {
 		if !view.HasText(text) {
 			test.Fatal(text, view.Texts())
 		}
 	}
-	for _, name := range []string{"每日云端费用上限", "每日预算", "$0.50", "最近 20 条消耗明细"} {
+	if err := view.Click("每日云端费用上限"); err != nil {
+		test.Fatal(err)
+	}
+	waitFor(test, view, "switch persisted", func() bool { return ctrl.Snapshot().Settings.CostSafety.DailyBudgetEnabled })
+	for _, name := range []string{"每日预算", "$0.50", "最近 20 条消耗明细"} {
 		if err := view.Click(name); err != nil {
 			test.Fatalf("%s: %v", name, err)
 		}
@@ -77,13 +85,44 @@ func TestUsageSettings(test *testing.T) {
 	waitFor(test, view, "details and warning", func() bool {
 		return view.HasText("example-local") && view.HasText("750 ms") && view.HasText("今日已达预算上限")
 	})
-	if err := view.Click("Save Settings"); err != nil {
-		test.Fatal(err)
-	}
 	waitFor(test, view, "budget persisted", func() bool {
 		cfg := ctrl.Snapshot().Settings.CostSafety
 		return cfg.DailyBudgetEnabled && cfg.DailyBudgetUSD == 0.5
 	})
+	assertNoReactiveBugs(test, view)
+}
+
+func TestHistoryUsageInteractions(test *testing.T) {
+	view, ctrl := usageTester(test, domain.ThemeLight)
+	click := func(name string) {
+		test.Helper()
+		if err := view.Click(name); err != nil {
+			test.Fatal(err)
+		}
+	}
+	click("收起")
+	if !view.HasText("近 30 天 $0.91 · 1.0M tok · 42.5 tok/s") || view.HasText("每日预算") {
+		test.Fatal(view.Texts())
+	}
+	click("展开")
+	click("搜索历史记录...")
+	view.Type("middleware")
+	waitFor(test, view, "compact search results", func() bool { return view.HasText("展开") && !view.HasText("Slack") && view.HasText("代码注释") })
+	ctrl.mu.Lock()
+	ctrl.publishLocked(true)
+	ctrl.updateSettingsErr = context.Canceled
+	ctrl.mu.Unlock()
+	waitFor(test, view, "refreshed cost", func() bool { return view.HasText("近 30 天 $1.25") })
+	view.Key(0, mygoui.KeyEscape)
+	waitFor(test, view, "expanded", func() bool { return view.HasText("近 30 天估算费用 $1.25") })
+	click("每日预算")
+	click("$2.00")
+	waitFor(test, view, "budget rollback", func() bool { return view.HasText("设置保存失败") && view.HasText("$1.00") })
+	click("设置")
+	click("AI 配置")
+	if view.HasText("用量与费用") || view.HasText("每日云端费用上限") {
+		test.Fatal(view.Texts())
+	}
 	assertNoReactiveBugs(test, view)
 }
 

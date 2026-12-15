@@ -557,8 +557,8 @@ func renderHomeRecentHistory(s *appState, lang domain.Language) {
 								if entry.AppName != "" {
 									statusBadge(entry.AppName, toneNeutral)
 								}
-								if entry.SceneName != "" {
-									statusBadge(entry.SceneName, toneAccent)
+								if name := localizedSceneName(s.tr, lang, entry.SceneID, entry.SceneName); name != "" {
+									statusBadge(name, toneAccent)
 								}
 							})
 						})
