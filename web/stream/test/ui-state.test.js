@@ -1722,4 +1722,23 @@ test('createKeyRepeater fires immediately, accelerates while held, and stops cle
   assert.match(html, /data-remote-key="backspace" data-remote-mods="cmd" data-key-repeat="true"/);
   assert.match(html, /data-remote-key="delete" data-key-repeat="true"/);
   assert.match(html, /data-delete-clear="true"/);
+
+  // Two-level micro-strip invariant: sub-rows render ABOVE #micro-main so primary buttons never jump under the thumb,
+  // and #micro-delete has no duplicate plain backspace key.
+  const subDeleteIdx = html.indexOf('id="micro-delete"');
+  const subSpacesIdx = html.indexOf('id="micro-spaces"');
+  const subMediaIdx = html.indexOf('id="micro-media"');
+  const mainRowIdx = html.indexOf('id="micro-main"');
+  assert.ok(subDeleteIdx > 0 && subSpacesIdx > 0 && subMediaIdx > 0 && mainRowIdx > 0);
+  assert.ok(subDeleteIdx < mainRowIdx && subSpacesIdx < mainRowIdx && subMediaIdx < mainRowIdx,
+    'all micro sub-rows must sit above #micro-main');
+  const deleteRowMarkup = html.slice(subDeleteIdx, mainRowIdx);
+  assert.doesNotMatch(deleteRowMarkup, /id="key-delete-char"/, '#micro-delete must not duplicate #key-backspace');
+
+  const appSource = readFileSync(new URL('../public/app.js', import.meta.url), 'utf8');
+  assert.match(appSource, /microMainEl\.hidden\s*=\s*false/, '#micro-main must never be hidden when expanding sub-rows');
+
+  // Dynamic expanding right-edge scroll strip CSS invariant.
+  const css = readFileSync(new URL('../public/style.css', import.meta.url), 'utf8');
+  assert.match(css, /\.trackpad\[data-edge-scroll="true"\]\s+\.trackpad-edge\s*\{[^}]*width:\s*72px/s);
 });

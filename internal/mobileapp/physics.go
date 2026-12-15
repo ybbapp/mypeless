@@ -17,18 +17,40 @@ type point struct{ x, y float64 }
 func (pos point) sub(other point) point { return point{pos.x - other.x, pos.y - other.y} }
 func (pos point) length() float64       { return math.Hypot(pos.x, pos.y) }
 
-const padEdgeWidth = 24
+const (
+	padEdgeWidth         = 24
+	padEdgeExpandedWidth = 72
+)
 
 type pad struct {
 	size, screen, start, last, residual, velocity           point
+	scrollVelocity                                          point
 	effectiveSpeed                                          float64
+	edgeWidth                                               float64
+	invertScroll                                            bool
 	down, moved, edge, second, dragging, switching, braking bool
-	pressed, movedAt, released, ticked                      time.Time
+	pressed, movedAt, released, ticked, edgeTick            time.Time
 	tap                                                     point
 	apps                                                    []application
 	index, notch                                            int
 	send                                                    func(command)
 	haptic                                                  HapticDriver
+}
+
+func (pad *pad) edgeScrolling() bool { return pad.down && pad.edge && pad.moved }
+
+func (pad *pad) scrollSign() float64 {
+	if pad.invertScroll {
+		return -1
+	}
+	return 1
+}
+
+func (pad *pad) visualEdgeWidth() float64 {
+	if pad.edgeWidth < padEdgeWidth {
+		return padEdgeWidth
+	}
+	return pad.edgeWidth
 }
 
 func smooth(speed, low, high float64) float64 {
@@ -54,8 +76,9 @@ func (pad *pad) movePixels(delta point) {
 }
 
 func (pad *pad) press(pos point, now time.Time) {
-	pad.braking = pad.velocity.length() > 0
+	pad.braking = pad.velocity.length() > 0 || pad.scrollVelocity.length() > 0
 	pad.velocity = point{}
+	pad.scrollVelocity = point{}
 	pad.effectiveSpeed = 0
 	pad.second = !pad.released.IsZero() && now.Sub(pad.released) < 300*time.Millisecond && pos.sub(pad.tap).length() < 22
 	if !pad.second {
@@ -119,7 +142,12 @@ func (pad *pad) move(pos point, now time.Time) {
 	seconds := max(.004, now.Sub(pad.movedAt).Seconds())
 	pad.last, pad.movedAt, pad.moved = pos, now, true
 	if pad.edge {
-		pad.send(command{Type: "s", DY: delta.y})
+		sign := pad.scrollSign()
+		dy := delta.y * sign
+		if dy != 0 {
+			pad.send(command{Type: "s", DY: dy})
+		}
+		pad.scrollVelocity = point{0, dy / seconds}
 		return
 	}
 	width, height := max(1, pad.size.x-padEdgeWidth), max(1, pad.size.y)
@@ -167,6 +195,12 @@ func (pad *pad) release(now time.Time, cancel bool) {
 	case pad.switching:
 		app := pad.apps[pad.index]
 		pad.send(command{Type: "activate-app", PID: app.PID, BundleID: app.BundleID})
+	case pad.moved && pad.edge:
+		if now.Sub(pad.movedAt) < 70*time.Millisecond && math.Abs(pad.scrollVelocity.y) > 260 {
+			pad.ticked = now
+			return
+		}
+		pad.scrollVelocity = point{}
 	case pad.moved:
 		if now.Sub(pad.movedAt) < 70*time.Millisecond && pad.effectiveSpeed > 450 {
 			pad.ticked = now
@@ -185,17 +219,20 @@ func (pad *pad) release(now time.Time, cancel bool) {
 		}
 	}
 	pad.velocity = point{}
+	pad.scrollVelocity = point{}
 	pad.dragging, pad.switching = false, false
 }
 
 func (pad *pad) twoFingers(delta point, tap bool) {
 	pad.velocity = point{}
+	pad.scrollVelocity = point{}
 	pad.released = time.Time{}
 	if tap {
 		pad.send(command{Type: "mouse-click", Button: "right", Count: 1})
 		pad.haptic.Medium()
 	} else {
-		pad.send(command{Type: "s", DX: delta.x, DY: delta.y})
+		sign := pad.scrollSign()
+		pad.send(command{Type: "s", DX: delta.x * sign, DY: delta.y * sign})
 	}
 }
 
@@ -206,7 +243,36 @@ func (pad *pad) flushTap() {
 	}
 }
 
+func (pad *pad) stepEdgeWidth(now time.Time) bool {
+	if pad.edgeWidth < padEdgeWidth {
+		pad.edgeWidth = padEdgeWidth
+	}
+	target := float64(padEdgeWidth)
+	if pad.edgeScrolling() {
+		target = padEdgeExpandedWidth
+	}
+	if math.Abs(target-pad.edgeWidth) < 0.5 {
+		pad.edgeWidth = target
+		pad.edgeTick = time.Time{}
+		return false
+	}
+	dt := 16 * time.Millisecond
+	if !pad.edgeTick.IsZero() {
+		dt = min(50*time.Millisecond, max(4*time.Millisecond, now.Sub(pad.edgeTick)))
+	}
+	pad.edgeTick = now
+	alpha := 1 - math.Exp(-dt.Seconds()/0.055)
+	pad.edgeWidth += (target - pad.edgeWidth) * alpha
+	if math.Abs(target-pad.edgeWidth) < 0.5 {
+		pad.edgeWidth = target
+		pad.edgeTick = time.Time{}
+		return false
+	}
+	return true
+}
+
 func (pad *pad) frame(now time.Time) bool {
+	animatingEdge := pad.stepEdgeWidth(now)
 	if !pad.released.IsZero() {
 		if now.Sub(pad.released) < 300*time.Millisecond {
 			return true
@@ -215,12 +281,27 @@ func (pad *pad) frame(now time.Time) bool {
 	}
 	if pad.down {
 		pad.hold(now)
-		return !pad.moved && !pad.dragging && !pad.switching
+		return animatingEdge || (!pad.moved && !pad.dragging && !pad.switching)
+	}
+	if pad.scrollVelocity.length() > 0 {
+		seconds := now.Sub(pad.ticked).Seconds()
+		if seconds > .15 || pad.scrollVelocity.length() < 18 {
+			pad.scrollVelocity = point{}
+			return animatingEdge
+		}
+		decay := math.Exp(-seconds * 9.5)
+		dy := pad.scrollVelocity.y * (1 - decay) / 9.5
+		if math.Abs(dy) >= 0.8 {
+			pad.send(command{Type: "s", DY: math.Round(dy*100) / 100})
+		}
+		pad.scrollVelocity = point{pad.scrollVelocity.x * decay, pad.scrollVelocity.y * decay}
+		pad.ticked = now
+		return true
 	}
 	seconds := now.Sub(pad.ticked).Seconds()
 	if seconds > .15 || pad.velocity.length() < 12 {
 		pad.velocity = point{}
-		return false
+		return animatingEdge
 	}
 	decay := math.Exp(-seconds * 14)
 	pad.movePixels(point{pad.velocity.x * (1 - decay) / 14, pad.velocity.y * (1 - decay) / 14})

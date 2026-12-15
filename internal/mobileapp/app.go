@@ -56,14 +56,16 @@ type app struct {
 	driver                                HapticDriver
 	backspace                             keyRepeater
 	repeatPointer                         string
+	mods                                  []string
 }
 
 func newApp(haptic HapticDriver, send func(command)) *app {
+	prefs := decodePreferences(nil)
 	return &app{
-		now: time.Now, prefs: decodePreferences(nil), driver: haptic,
+		now: time.Now, prefs: prefs, driver: haptic,
 		link: ui.NewSignal(""), text: ui.NewSignal(""), revision: ui.NewSignal(0),
 		caption: ui.NewSignal[*event](nil),
-		pad:     pad{haptic: haptic, send: send, screen: point{1920, 1080}},
+		pad:     pad{haptic: haptic, send: send, screen: point{1920, 1080}, invertScroll: !prefs.NaturalScroll, edgeWidth: padEdgeWidth},
 	}
 }
 
@@ -77,6 +79,7 @@ func Open() {
 	data, _ := mygo.Secrets.Get("mobile-prefs")
 	remote.prefs = decodePreferences(data)
 	remote.applyHaptics()
+	remote.pad.invertScroll = !remote.prefs.NaturalScroll
 	remote.power = make(chan powerState, 1)
 	if data, err := mygo.Secrets.Get("mobile-recent"); err == nil {
 		_ = json.Unmarshal(data, &remote.recent)
@@ -141,6 +144,7 @@ func (remote *app) disconnect() {
 	remote.connected, remote.connecting, remote.settings = false, false, false
 	remote.syncPower()
 	remote.status, remote.tools = "", ""
+	remote.mods = nil
 	remote.text.Set("")
 	remote.refresh()
 }
@@ -152,6 +156,7 @@ func (remote *app) resetPeer() {
 	remote.caption.Set(nil)
 	remote.pad.release(time.Now(), true)
 	remote.pad.velocity = point{}
+	remote.pad.scrollVelocity = point{}
 	remote.pad.released = time.Time{}
 	remote.pad.apps = nil
 	remote.stopVoice("cancel")

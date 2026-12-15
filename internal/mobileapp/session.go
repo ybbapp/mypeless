@@ -16,10 +16,11 @@ type preferences struct {
 	KeepScreenOn     bool   `json:"keepScreenOn"`
 	HapticsEnabled   bool   `json:"hapticsEnabled"`
 	OLEDAutoBlackout bool   `json:"oledAutoBlackout"`
+	NaturalScroll    bool   `json:"naturalScroll"`
 }
 
 func decodePreferences(data []byte) preferences {
-	defaults := preferences{Theme: "auto", KeepAlive: true, KeepScreenOn: true, HapticsEnabled: true}
+	defaults := preferences{Theme: "auto", KeepAlive: true, KeepScreenOn: true, HapticsEnabled: true, NaturalScroll: true}
 	prefs := defaults
 	if json.Unmarshal(data, &prefs) != nil {
 		return defaults
@@ -46,6 +47,7 @@ func (remote *app) applyHaptics() {
 
 func (remote *app) savePreferences() {
 	remote.applyHaptics()
+	remote.pad.invertScroll = !remote.prefs.NaturalScroll
 	if remote.window != nil {
 		data, _ := json.Marshal(remote.prefs)
 		if mygo.Secrets.Set("mobile-prefs", data) != nil {
@@ -86,6 +88,7 @@ func (remote *app) hide() {
 	}
 	remote.pad.release(time.Now(), true)
 	remote.pad.velocity = point{}
+	remote.pad.scrollVelocity = point{}
 	remote.pad.released = time.Time{}
 	remote.lock()
 	remote.closeCamera()
@@ -129,6 +132,7 @@ func (remote *app) updateControl(message event, now time.Time) {
 		remote.pad.release(now, true)
 		remote.pad.released = time.Time{}
 		remote.pad.velocity = point{}
+		remote.pad.scrollVelocity = point{}
 		remote.lock()
 		remote.stopVoice("cancel")
 		remote.finishTransfer("")
@@ -255,6 +259,29 @@ func (remote *app) pressRepeatKey(now time.Time, id, key string, mods ...string)
 
 func (remote *app) pressBackspace(now time.Time) {
 	remote.pressRepeatKey(now, "main-backspace", "backspace")
+}
+
+func (remote *app) toggleModifier(mod string) {
+	for i, existing := range remote.mods {
+		if existing == mod {
+			remote.mods = append(remote.mods[:i], remote.mods[i+1:]...)
+			remote.pad.haptic.Selection()
+			remote.refresh()
+			return
+		}
+	}
+	remote.mods = append(remote.mods, mod)
+	remote.pad.haptic.Selection()
+	remote.refresh()
+}
+
+func (remote *app) hasModifier(mod string) bool {
+	for _, existing := range remote.mods {
+		if existing == mod {
+			return true
+		}
+	}
+	return false
 }
 
 func (remote *app) releaseBackspace() {

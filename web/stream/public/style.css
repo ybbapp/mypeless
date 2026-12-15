@@ -2724,6 +2724,7 @@ html.remote-active .page-header {
   bottom: 0.65rem;
   width: 28px;
   border-left: 1px dashed var(--border-strong);
+  border-radius: 10px 0 0 10px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -2731,10 +2732,15 @@ html.remote-active .page-header {
   gap: 0.45rem;
   pointer-events: none;
   opacity: 0.65;
-  transition: opacity 150ms ease-out, background-color 150ms ease-out;
+  transition: width 180ms cubic-bezier(0.22, 1, 0.36, 1), top 180ms ease-out, bottom 180ms ease-out, border-radius 180ms ease-out, opacity 150ms ease-out, background-color 150ms ease-out, border-color 150ms ease-out;
 }
 
 .trackpad[data-edge-scroll="true"] .trackpad-edge {
+  top: 0.25rem;
+  bottom: 0.25rem;
+  width: 72px;
+  border-radius: 18px 0 0 18px;
+  border-left-style: solid;
   opacity: 1;
   background: var(--accent-soft);
   border-left-color: var(--accent);
@@ -2743,10 +2749,12 @@ html.remote-active .page-header {
 .trackpad-edge-icon {
   color: var(--text-muted);
   display: inline-flex;
+  transition: transform 180ms ease-out, color 150ms ease-out;
 }
 
 .trackpad[data-edge-scroll="true"] .trackpad-edge-icon {
   color: var(--accent);
+  transform: scale(1.22);
 }
 
 .trackpad-edge-line {
@@ -2756,10 +2764,12 @@ html.remote-active .page-header {
   margin-block: auto;
   border-radius: var(--radius-pill);
   background: linear-gradient(to bottom, transparent, var(--border-strong), transparent);
-  transition: background 150ms ease-out;
+  transition: width 180ms ease-out, max-height 180ms ease-out, background 150ms ease-out;
 }
 
 .trackpad[data-edge-scroll="true"] .trackpad-edge-line {
+  width: 5px;
+  max-height: 72%;
   background: linear-gradient(to bottom, transparent, var(--accent), transparent);
 }
 
@@ -2938,10 +2948,23 @@ html.remote-active .page-header {
   width: 100%;
 }
 
+.micro-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 0.32rem;
+}
+
 .micro-row {
   display: grid;
   align-items: center;
   gap: 0.28rem;
+}
+
+.micro-row-sub {
+  padding: 0.24rem;
+  border-radius: 13px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
 }
 
 .micro-row[hidden] {
@@ -2953,15 +2976,25 @@ html.remote-active .page-header {
 }
 
 .micro-row-media {
-  grid-template-columns: 1.35fr repeat(4, 1fr);
+  grid-template-columns: repeat(4, 1fr) 0.72fr;
 }
 
 .micro-row-spaces {
-  grid-template-columns: 1.35fr repeat(3, 1fr);
+  grid-template-columns: repeat(3, 1fr) 0.65fr;
 }
 
 .micro-row-delete {
-  grid-template-columns: 1.25fr repeat(5, 1fr);
+  grid-template-columns: repeat(4, 1fr) 0.68fr;
+}
+
+.micro-close-btn {
+  color: var(--text-muted);
+}
+
+.micro-btn[data-active="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .micro-sep {

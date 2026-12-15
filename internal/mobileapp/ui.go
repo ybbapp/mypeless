@@ -135,6 +135,7 @@ func (remote *app) content() {
 				remote.trackpad()
 				remote.dynamic(func() {
 					if !remote.reconnecting && remote.hasControl() {
+						remote.appsBar()
 						ui.DynamicOn(remote.caption.Get, remote.captionBar)
 						remote.actions()
 					}
@@ -204,6 +205,7 @@ func (remote *app) preferences() {
 	}
 	toggle("后台保活", &remote.prefs.KeepAlive)
 	toggle("屏幕常亮", &remote.prefs.KeepScreenOn)
+	toggle("自然滚动", &remote.prefs.NaturalScroll)
 	toggle("触感反馈", &remote.prefs.HapticsEnabled)
 	toggle("30 秒无操作自动黑屏", &remote.prefs.OLEDAutoBlackout)
 	ui.Text("后台保活会增加耗电。省电黑屏仅让画面变黑，不会结束连接或录音。").Style(s.TextColor(s.Palette.TextMuted), s.FontSize(13))
@@ -333,6 +335,26 @@ func (remote *app) hostBar() {
 	})
 }
 
+func (remote *app) appsBar() {
+	if len(remote.pad.apps) == 0 {
+		return
+	}
+	limit := min(len(remote.pad.apps), 5)
+	row(func() {
+		for _, item := range remote.pad.apps[:limit] {
+			appItem := item
+			chip := button(appItem.Name, func() {
+				remote.lastActivity = remote.now()
+				remote.pad.send(command{Type: "activate-app", PID: appItem.PID, BundleID: appItem.BundleID})
+				remote.pad.haptic.Selection()
+			}).Style(s.Height(34), s.Radius(12))
+			if appItem.Active {
+				chip.Style(s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
+			}
+		}
+	})
+}
+
 func (remote *app) actions() {
 	key := func(title, name string, modifiers ...string) {
 		button(title, func() {
@@ -341,7 +363,7 @@ func (remote *app) actions() {
 		})
 	}
 	toggle := func(name string) ui.Element {
-		return button(name, func() {
+		btn := button(name, func() {
 			if remote.tools == name {
 				remote.tools = ""
 			} else {
@@ -349,16 +371,18 @@ func (remote *app) actions() {
 			}
 			remote.refresh()
 		})
+		if remote.tools == name {
+			btn.Style(s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
+		}
+		return btn
 	}
 	switch remote.tools {
 	case "桌面":
-		row(func() { key("⌃←", "left", "ctrl"); key("⌃↑", "up", "ctrl"); key("⌃→", "right", "ctrl") })
 		row(func() {
-			key("⌘C", "c", "cmd")
-			key("⌘V", "v", "cmd")
-			key("⌘A", "a", "cmd")
-			key("Tab", "tab")
-			key("空格", "space")
+			key("⌃←", "left", "ctrl")
+			key("⌃↑", "up", "ctrl")
+			key("⌃→", "right", "ctrl")
+			button("✕", func() { remote.tools = ""; remote.refresh() }).Style(s.Basis(44), s.Grow(0))
 		})
 	case "传图/文件":
 		row(func() {
@@ -368,10 +392,10 @@ func (remote *app) actions() {
 			}
 			button("相册", func() { remote.transfer(true) })
 			button("文件", func() { remote.transfer(false) })
+			button("✕", func() { remote.tools = ""; remote.refresh() }).Style(s.Basis(44), s.Grow(0))
 		})
 	case "删除":
 		row(func() {
-			remote.repeatKeyButton("del-char", "⌫", "backspace", false)
 			remote.repeatKeyButton("del-word", "删词", "backspace", false, "opt")
 			remote.repeatKeyButton("del-line", "删行", "backspace", false, "cmd")
 			remote.repeatKeyButton("del-fwd", "⌦", "delete", false)
@@ -381,17 +405,47 @@ func (remote *app) actions() {
 				remote.pad.send(command{Type: "key", Key: "backspace"})
 				remote.pad.haptic.Medium()
 			})
+			button("✕", func() { remote.tools = ""; remote.refresh() }).Style(s.Basis(44), s.Grow(0))
 		})
 	case "音量":
 		row(func() {
 			for index, action := range []string{"play-pause", "vol-down", "vol-up", "mute"} {
 				button([]string{"⏯", "🔉", "🔊", "🔇"}[index], func() { remote.pad.send(command{Type: "media", Action: action}) })
 			}
+			button("✕", func() { remote.tools = ""; remote.refresh() }).Style(s.Basis(44), s.Grow(0))
 		})
 	case "⌨":
 		row(func() {
+			for _, item := range []struct{ label, mod string }{{"⌘", "cmd"}, {"⌥", "opt"}, {"⌃", "ctrl"}, {"⇧", "shift"}} {
+				m := item.mod
+				btn := button(item.label, func() { remote.toggleModifier(m) }).Style(s.Height(36))
+				if remote.hasModifier(m) {
+					btn.Style(s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
+				}
+			}
+			key("Tab", "tab")
+			key("空格", "space")
+		})
+		row(func() {
+			key("⌘C", "c", "cmd")
+			key("⌘V", "v", "cmd")
+			key("⌘A", "a", "cmd")
+			key("⌘X", "x", "cmd")
+			button("✕", func() { remote.tools = ""; remote.mods = nil; remote.refresh() }).Style(s.Basis(44), s.Grow(0))
+		})
+		row(func() {
 			send := func() {
-				text := []rune(strings.ReplaceAll(remote.text.Peek(), "\x00", ""))
+				raw := strings.ReplaceAll(remote.text.Peek(), "\x00", "")
+				if len(remote.mods) > 0 && len([]rune(raw)) == 1 {
+					ch := strings.ToLower(raw)
+					remote.pad.send(command{Type: "key", Key: ch, Modifiers: append([]string(nil), remote.mods...)})
+					remote.mods = nil
+					remote.text.Set("")
+					remote.pad.haptic.Success()
+					remote.refresh()
+					return
+				}
+				text := []rune(raw)
 				for len(text) > 0 {
 					count := min(len(text), 512)
 					remote.pad.send(command{Type: "text", Text: string(text[:count])})
@@ -400,7 +454,7 @@ func (remote *app) actions() {
 				remote.text.Set("")
 				remote.pad.haptic.Success()
 			}
-			ui.TextInput(remote.text).Placeholder("输入文字").OnChange(func() { remote.lastActivity = remote.now() }).OnSubmit(send).Label("文字").Style(s.Grow(3), s.Basis(0), s.Height(44))
+			ui.TextInput(remote.text).Placeholder("输入文字或配合修饰键").OnChange(func() { remote.lastActivity = remote.now() }).OnSubmit(send).Label("文字").Style(s.Grow(3), s.Basis(0), s.Height(44))
 			button("发送", send)
 		})
 	}
@@ -437,7 +491,7 @@ func (remote *app) repeatKeyButton(id, title, key string, openDeleteTools bool, 
 		s.Height(44), s.Grow(1), s.Basis(0), s.Background(s.Palette.Surface),
 		s.Radius(15), s.Align(s.Center), s.Justify(s.Center),
 	)
-	if remote.backspace.active && remote.backspace.id == id {
+	if (remote.backspace.active && remote.backspace.id == id) || (openDeleteTools && remote.tools == "删除") {
 		btn.Style(s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
 	}
 	loop := ui.OnFrame(func(frame ui.Frame) bool {
@@ -526,6 +580,10 @@ func (remote *app) trackpad() {
 		pos := point{float64(input.X), float64(input.Y)}
 		switch input.Kind {
 		case ui.PointerPress:
+			if remote.tools != "" {
+				remote.tools = ""
+				remote.refresh()
+			}
 			bounds := area.Bounds()
 			pad.size = point{float64(bounds.W), float64(bounds.H)}
 			pad.press(pos, now)
@@ -552,7 +610,27 @@ func (remote *app) trackpad() {
 			arrow := new(ui.Path).MoveTo(base.X-9*axis.Y, base.Y-9*axis.X).LineTo(tip.X, tip.Y).LineTo(base.X+9*axis.Y, base.Y+9*axis.X)
 			painter.StrokePath(arrow, 3, ink)
 		}
-		painter.Fill(ui.Rect{X: rect.X + rect.W - 12, Y: center.Y - 46, W: 4, H: 92}, ink.Alpha(.35), 2)
+		edgeW := float32(pad.visualEdgeWidth())
+		edgeRect := ui.Rect{X: rect.X + rect.W - edgeW, Y: rect.Y + 6, W: edgeW, H: rect.H - 12}
+		if pad.edgeScrolling() || edgeW > padEdgeWidth+1 {
+			t := min(float32(1), (edgeW-padEdgeWidth)/float32(padEdgeExpandedWidth-padEdgeWidth))
+			painter.Fill(edgeRect, accent.Alpha(0.14+0.12*t), 16)
+			painter.Fill(ui.Rect{X: edgeRect.X, Y: edgeRect.Y + 8, W: 2, H: edgeRect.H - 16}, accent.Alpha(0.55+0.35*t), 1)
+			barH := 92 + 48*t
+			painter.Fill(ui.Rect{X: edgeRect.X + edgeW/2 - 2.5, Y: center.Y - barH/2, W: 5, H: barH}, accent.Alpha(0.75+0.25*t), 2.5)
+		} else {
+			painter.Fill(ui.Rect{X: rect.X + rect.W - 12, Y: center.Y - 46, W: 4, H: 92}, ink.Alpha(.35), 2)
+		}
+		if pad.dragging || pad.edgeScrolling() {
+			hud := "右缘滚动"
+			if pad.dragging {
+				hud = "拖拽中 · 松开结束"
+			}
+			pill := ui.Rect{X: center.X - 68, Y: rect.Y + 12, W: 136, H: 28}
+			painter.Fill(pill, accent.Alpha(0.9), 14)
+			layout := context.ShapeText(hud, s.Of(s.FontSize(13), s.FontWeight(s.Semibold), s.TextAlign(s.Center), s.MaxLines(1)), pill.W-12)
+			painter.Text(layout, pill.X+6, pill.Y+5, s.RGB(255, 255, 255))
+		}
 		if pad.down {
 			for step := 1; step <= 4; step++ {
 				painter.FillPath(new(ui.Path).Circle(rect.X+float32(pad.last.x), rect.Y+float32(pad.last.y), float32(step*12)), accent.Alpha(.09))

@@ -333,4 +333,52 @@ func TestBackspaceHoldRepeat(t *testing.T) {
 	if n := len(view.messages); n < 3 || view.messages[n-2].Key != "a" || view.messages[n-1].Key != "backspace" {
 		t.Fatalf("expected cmd+a then backspace for 清空, got %+v", view.messages)
 	}
+	// Primary row stays visible and close button dismisses sub-row cleanly.
+	view.bounds("桌面")
+	view.bounds("⌫")
+	view.click("✕")
+	if view.remote.tools != "" || view.HasText("删词") {
+		t.Fatalf("expected delete bar closed, tools=%q texts=%v", view.remote.tools, view.Texts())
+	}
+}
+
+func TestMobileWebParityAppsModifiersAndAutoCollapse(t *testing.T) {
+	view := render(t, func(remote *app) {
+		remote.pad.apps = []application{
+			{PID: 101, BundleID: "com.apple.Safari", Name: "Safari", Active: true},
+			{PID: 202, BundleID: "com.microsoft.VSCode", Name: "VS Code"},
+		}
+	})
+
+	// Quick apps bar activates target app with one tap.
+	view.click("VS Code")
+	if view.last().Type != "activate-app" || view.last().PID != 202 {
+		t.Fatalf("expected activate-app PID=202, got %+v", view.last())
+	}
+
+	// Virtual keyboard supports modifier + single-char shortcut combo and resets modifiers after sending.
+	view.click("⌨")
+	view.click("⌘")
+	view.click("文字")
+	view.Type("K")
+	view.click("发送")
+	if last := view.last(); last.Type != "key" || last.Key != "k" || !slices.Equal(last.Modifiers, []string{"cmd"}) {
+		t.Fatalf("expected cmd+k combo, got %+v", last)
+	}
+	if len(view.remote.mods) != 0 {
+		t.Fatalf("expected modifiers cleared after combo, got %v", view.remote.mods)
+	}
+
+	// Touching the trackpad auto-collapses any open secondary tool tray.
+	view.click("桌面")
+	if view.remote.tools != "桌面" {
+		t.Fatalf("expected 桌面 tray open, got %q", view.remote.tools)
+	}
+	center := view.bounds("触控板").Center()
+	view.FingerDown(center)
+	view.Frame()
+	view.FingerUp(center)
+	if view.remote.tools != "" {
+		t.Fatalf("expected trackpad touch to auto-collapse open tray, got %q", view.remote.tools)
+	}
 }

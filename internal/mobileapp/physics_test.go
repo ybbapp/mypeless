@@ -207,3 +207,63 @@ func TestScrollAndRightClick(t *testing.T) {
 		t.Fatal(record.messages)
 	}
 }
+
+func TestEdgeScrollExpansionMomentumAndDirection(t *testing.T) {
+	pad, record := setupPad()
+	now := time.Now()
+	if pad.visualEdgeWidth() != padEdgeWidth {
+		t.Fatalf("resting edge width = %v, want %v", pad.visualEdgeWidth(), padEdgeWidth)
+	}
+
+	// Fast right-edge vertical scroll expands the strip smoothly and coasts after release.
+	pad.press(point{388, 200}, now)
+	now = now.Add(16 * time.Millisecond)
+	pad.move(point{388, 224}, now)
+	if !pad.edgeScrolling() {
+		t.Fatal("expected edgeScrolling() to be true during right-edge drag")
+	}
+	if record.last().Type != "s" || record.last().DY != 24 {
+		t.Fatalf("natural edge scroll got %+v", record.last())
+	}
+	y := 224.0
+	for range 20 {
+		now = now.Add(16 * time.Millisecond)
+		y += 14
+		pad.move(point{388, y}, now)
+		pad.frame(now)
+	}
+	if pad.visualEdgeWidth() < padEdgeExpandedWidth-1 {
+		t.Fatalf("expected expanded edge width near %v, got %v", padEdgeExpandedWidth, pad.visualEdgeWidth())
+	}
+
+	// Releasing right after fast scroll triggers decaying scroll momentum and contracts strip back to resting width.
+	beforeRelease := len(record.messages)
+	pad.release(now, false)
+	if pad.edgeScrolling() {
+		t.Fatal("edgeScrolling() must be false after release")
+	}
+	for range 30 {
+		now = now.Add(16 * time.Millisecond)
+		pad.frame(now)
+	}
+	if len(record.messages) <= beforeRelease {
+		t.Fatalf("expected scroll momentum messages after release, total=%d before=%d", len(record.messages), beforeRelease)
+	}
+	if pad.visualEdgeWidth() != padEdgeWidth {
+		t.Fatalf("expected edge width restored to %v, got %v", padEdgeWidth, pad.visualEdgeWidth())
+	}
+
+	// Inverted scroll preference reverses both right-edge and two-finger scroll directions.
+	pad.invertScroll = true
+	pad.press(point{388, 200}, now)
+	now = now.Add(16 * time.Millisecond)
+	pad.move(point{388, 220}, now)
+	pad.release(now, false)
+	if record.last().Type != "s" || record.last().DY != -20 {
+		t.Fatalf("inverted edge scroll expected DY=-20, got %+v", record.last())
+	}
+	pad.twoFingers(point{3, -4}, false)
+	if record.last().DX != -3 || record.last().DY != 4 {
+		t.Fatalf("inverted two-finger scroll expected (-3, 4), got %+v", record.last())
+	}
+}

@@ -951,13 +951,16 @@ function resetScreenState() {
 function setMicroPanel(panel = 'none') {
   const next = panel === 'media' || panel === 'spaces' || panel === 'delete' ? panel : 'none';
   microStripEl.dataset.expanded = next;
-  microMainEl.hidden = next !== 'none';
+  microMainEl.hidden = false;
   microMediaEl.hidden = next !== 'media';
   microSpacesEl.hidden = next !== 'spaces';
   if (microDeleteEl) microDeleteEl.hidden = next !== 'delete';
   mediaToggleBtn.setAttribute('aria-expanded', String(next === 'media'));
   spacesToggleBtn.setAttribute('aria-expanded', String(next === 'spaces'));
   backspaceBtn?.setAttribute('aria-expanded', String(next === 'delete'));
+  mediaToggleBtn.dataset.active = next === 'media' ? 'true' : 'false';
+  spacesToggleBtn.dataset.active = next === 'spaces' ? 'true' : 'false';
+  if (backspaceBtn) backspaceBtn.dataset.active = next === 'delete' ? 'true' : 'false';
 }
 
 function syncDictationAndCaptionSkip(vm = lastCaptionVm) {
@@ -2855,6 +2858,10 @@ remoteWorkspaceEl.addEventListener('pointerdown', event => {
   if (!backspaceRepeater.start(readRepeatPayload(repeatBtn))) {
     activeRepeatBtn = null;
     activeRepeatPointerId = null;
+    return;
+  }
+  if (repeatBtn.dataset.openDeletePanel === 'true' && controlState.isController) {
+    setMicroPanel('delete');
   }
 });
 
