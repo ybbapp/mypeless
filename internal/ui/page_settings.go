@@ -952,7 +952,22 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 
 		mygoui.Show(func() bool { return len(historySig.Get()) > 0 }, func() {
 			mygoui.Column().Style(style.Gap(6)).Children(func() {
-				mygoui.Text(t(s.tr, lang, "settings.profile.historyTitle")).Style(smallLabelStyle)
+				mygoui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
+					mygoui.Text(t(s.tr, lang, "settings.profile.historyTitle")).Style(smallLabelStyle)
+					mygoui.DynamicOn(func() float64 {
+						var total float64
+						for _, record := range historySig.Get() {
+							if record.Cost != nil {
+								total += record.Cost.TotalUSD
+							}
+						}
+						return total
+					}, func(total float64) {
+						if total > 0 {
+							statusBadge(t(s.tr, lang, "settings.profile.totalCost", usd(total)), toneNeutral)
+						}
+					})
+				})
 				mygoui.DynamicOn(func() string {
 					recs := historySig.Get()
 					var b strings.Builder
@@ -961,6 +976,7 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 							break
 						}
 						fmt.Fprintf(&b, "%s|%s|%s|%d|%d|%s;", r.ID, r.Trigger, r.Status, r.RulesChanged, r.WordsChanged, strings.Join(r.ChangedFiles, ","))
+						fmt.Fprintf(&b, "%v|%v;", r.Usage, r.Cost)
 					}
 					return b.String()
 				}, func(_ string) {
@@ -1170,9 +1186,15 @@ func renderMaintenanceHistoryRow(s *appState, lang domain.Language, rec agentcli
 			return "▸"
 		})
 		mygoui.Text(summary).Style(style.FontSize(12), style.Grow(1))
+		if label := maintenancePrice(s, lang, rec); label != "" {
+			statusBadge(label, toneNeutral)
+		}
 		statusBadge(outcome, tone)
 	})
 	mygoui.Show(expanded, func() {
+		if detail := maintenanceCostDetail(s, lang, rec); detail != "" {
+			mygoui.Text(detail).Style(mutedTextStyle)
+		}
 		renderFileDiffs(s, lang, rec.Diffs)
 		if len(rec.Diffs) == 0 || rec.Status == "failed" || rec.Status == "cancelled" {
 			detail := rec.Summary
@@ -1722,6 +1744,7 @@ func renderSettingsAgentCLICard(s *appState, lang domain.Language) {
 						Label(t(s.tr, lang, "settings.agentCli.extraArgs")).
 						Style(style.Grow(1))
 				})
+				renderPricingSource(s, lang)
 			})
 		})
 	})

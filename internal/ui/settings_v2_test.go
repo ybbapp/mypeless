@@ -12,6 +12,7 @@ import (
 	"github.com/ybbapp/mypeless/internal/agentcli"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
+	"github.com/ybbapp/mypeless/internal/pricing"
 	"github.com/ybbapp/mypeless/internal/profile"
 	"github.com/ybbapp/mypeless/internal/stt"
 )
@@ -170,6 +171,16 @@ func (f *fakeAgentCLIService) SubscribeRun(ctx context.Context) <-chan agentcli.
 		f.mu.Unlock()
 	}()
 	return ch
+}
+
+func (f *fakeAgentCLIService) PricingStatus(context.Context, string) (pricing.CatalogStatus, error) {
+	return pricing.CatalogStatus{ModelCount: 2}, nil
+}
+func (f *fakeAgentCLIService) RefreshPricing(_ context.Context, url string) (pricing.CatalogStatus, error) {
+	if url != "https://example.invalid/prices" {
+		return pricing.CatalogStatus{}, context.Canceled
+	}
+	return pricing.CatalogStatus{ModelCount: 1820}, nil
 }
 
 func (f *fakeAgentCLIService) MaintenanceHistory() []agentcli.MaintenanceRecord {
@@ -571,6 +582,35 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 	}
 }
 
+func TestSettingsV2PricingSource(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts.AgentCLI = &fakeAgentCLIService{}
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1060, 2200)
+	for _, label := range []string{"AI 配置", "Agent CLI 高级参数"} {
+		if err := tt.Click(label); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, tt, "price status", func() bool { return tt.HasText("已缓存 2 个模型价格") })
+	if err := tt.Click("价格数据源"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("https://example.invalid/prices")
+	if err := tt.Click("刷新价格表"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "prices refreshed", func() bool { return tt.HasText("已缓存 1820 个模型价格") })
+	if err := tt.Click("Save Settings"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "price source persisted", func() bool {
+		return ctrl.Snapshot().Settings.AgentCLI.PricingSourceURL == "https://example.invalid/prices"
+	})
+	assertNoReactiveBugs(t, tt)
+}
+
 func TestSettingsV2AgentInAppProgressCancelAndHistory(t *testing.T) {
 	ctrl := newFakeController(true)
 	ctrl.SyncCommands = &fakeSyncCommands{ctrl: ctrl}
@@ -597,6 +637,7 @@ func TestSettingsV2AgentInAppProgressCancelAndHistory(t *testing.T) {
 		history: []agentcli.MaintenanceRecord{
 			{
 				ID:            "hist-yesterday",
+				Cost:          &pricing.CostEstimate{TotalUSD: 0.0718},
 				StartedAt:     yesterday.Add(-time.Minute),
 				FinishedAt:    yesterday,
 				Trigger:       "scheduled",
@@ -616,7 +657,7 @@ func TestSettingsV2AgentInAppProgressCancelAndHistory(t *testing.T) {
 	// Initial state: idle progress is hidden; yesterday's scheduled history entry is visible.
 	waitFor(t, tt, "initial rules card and yesterday history ready", func() bool {
 		return tt.HasText("启动 Agent 维护") &&
-			tt.HasText("维护历史") &&
+			tt.HasText("执行记录") &&
 			tt.HasText("昨天 21:15 · 定时 · Pi (pi)") && tt.HasText("无内容变更") &&
 			!tt.HasText("● 正在维护")
 	})
@@ -685,6 +726,8 @@ func TestSettingsV2AgentInAppProgressCancelAndHistory(t *testing.T) {
 		agentcli.MaintenanceRecord{
 			Diffs: diffs, DurationMS: 8200, RulesAdded: 1, RulesRemoved: 1, WordsAdded: 4, WordsRemoved: 1,
 			ID:            "hist-now",
+			Usage:         &pricing.TokenUsage{Model: "gpt-6.3-astra", InputTokens: 12400, CacheReadTokens: 10100, CacheWriteTokens: 90, OutputTokens: 640},
+			Cost:          &pricing.CostEstimate{TotalUSD: 0.0124, MatchedModel: "openai/gpt-6.3-astra", CacheSavingsUSD: 0.0768},
 			StartedAt:     now.Add(-30 * time.Second),
 			FinishedAt:    now,
 			Trigger:       "manual",
@@ -705,6 +748,7 @@ func TestSettingsV2AgentInAppProgressCancelAndHistory(t *testing.T) {
 		return reloaded &&
 			synced &&
 			tt.HasText("✓ 维护完成 · +1/-1 规则 · +4/-1 词") &&
+			tt.HasText("累计 $0.0842") && tt.HasText("$0.0124") &&
 			tt.HasText("14:45 · 手动 · Pi (pi) · 8.2s") && tt.HasText("+1/-1 规则 · +4/-1 词") &&
 			tt.HasText("polish.md, vocabulary.md")
 	})
@@ -717,6 +761,8 @@ func TestSettingsV2AgentInAppProgressCancelAndHistory(t *testing.T) {
 		})
 		if label == "查看变更" {
 			label = "收起变更"
+		} else if !tt.HasText("模型 gpt-6.3-astra · 匹配 openai/gpt-6.3-astra · 输入 12.4k（缓存读 10.1k / 写 90）· 输出 640 · 费用 $0.0124 · 缓存省 $0.0768") {
+			t.Fatal("missing price detail")
 		}
 		if err := tt.Click(label); err != nil {
 			t.Fatal(err)

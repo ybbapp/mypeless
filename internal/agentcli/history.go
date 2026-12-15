@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ybbapp/mypeless/internal/pricing"
 )
 
 type FileDiff struct {
@@ -32,24 +34,26 @@ type MaintenanceDiff struct {
 }
 
 type MaintenanceRecord struct {
-	DurationMS    int64      `json:"durationMs,omitempty"`
-	RulesAdded    int        `json:"rulesAdded,omitempty"`
-	RulesRemoved  int        `json:"rulesRemoved,omitempty"`
-	WordsAdded    int        `json:"wordsAdded,omitempty"`
-	WordsRemoved  int        `json:"wordsRemoved,omitempty"`
-	Diffs         []FileDiff `json:"diffs,omitempty"`
-	LogTail       []string   `json:"logTail,omitempty"`
-	ID            string     `json:"id"`
-	StartedAt     time.Time  `json:"startedAt"`
-	FinishedAt    time.Time  `json:"finishedAt"`
-	Trigger       string     `json:"trigger"`
-	Status        string     `json:"status"`
-	AgentProvider string     `json:"agentProvider"`
-	AgentName     string     `json:"agentName"`
-	RulesChanged  int        `json:"rulesChanged"`
-	WordsChanged  int        `json:"wordsChanged"`
-	ChangedFiles  []string   `json:"changedFiles,omitempty"`
-	Summary       string     `json:"summary,omitempty"`
+	Usage         *pricing.TokenUsage   `json:"usage,omitempty"`
+	Cost          *pricing.CostEstimate `json:"cost,omitempty"`
+	DurationMS    int64                 `json:"durationMs,omitempty"`
+	RulesAdded    int                   `json:"rulesAdded,omitempty"`
+	RulesRemoved  int                   `json:"rulesRemoved,omitempty"`
+	WordsAdded    int                   `json:"wordsAdded,omitempty"`
+	WordsRemoved  int                   `json:"wordsRemoved,omitempty"`
+	Diffs         []FileDiff            `json:"diffs,omitempty"`
+	LogTail       []string              `json:"logTail,omitempty"`
+	ID            string                `json:"id"`
+	StartedAt     time.Time             `json:"startedAt"`
+	FinishedAt    time.Time             `json:"finishedAt"`
+	Trigger       string                `json:"trigger"`
+	Status        string                `json:"status"`
+	AgentProvider string                `json:"agentProvider"`
+	AgentName     string                `json:"agentName"`
+	RulesChanged  int                   `json:"rulesChanged"`
+	WordsChanged  int                   `json:"wordsChanged"`
+	ChangedFiles  []string              `json:"changedFiles,omitempty"`
+	Summary       string                `json:"summary,omitempty"`
 }
 
 func snapshot(dir string) map[string][]byte {
@@ -173,6 +177,7 @@ func (runner *Runner) readHistory() []MaintenanceRecord {
 
 func (state RunState) Record() MaintenanceRecord {
 	return MaintenanceRecord{
+		Usage: state.Usage, Cost: state.Cost,
 		DurationMS: max(0, state.FinishedAt.Sub(state.StartedAt).Milliseconds()), LogTail: state.LogLines[max(0, len(state.LogLines)-12):],
 		RulesAdded: state.RulesAdded, RulesRemoved: state.RulesRemoved, WordsAdded: state.WordsAdded, WordsRemoved: state.WordsRemoved, Diffs: state.Diffs,
 		ID: state.StartedAt.UTC().Format(time.RFC3339Nano), StartedAt: state.StartedAt, FinishedAt: state.FinishedAt,

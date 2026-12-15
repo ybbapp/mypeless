@@ -1,11 +1,12 @@
 package domain
 
 type AgentCLIConfig struct {
-	LaunchMode string `json:"launchMode,omitempty"`
-	Provider   string `json:"provider,omitempty"`
-	Command    string `json:"command,omitempty"`
-	ExtraArgs  string `json:"extraArgs,omitempty"`
-	Terminal   string `json:"terminal,omitempty"`
+	PricingSourceURL string `json:"pricingSourceUrl,omitempty"`
+	LaunchMode       string `json:"launchMode,omitempty"`
+	Provider         string `json:"provider,omitempty"`
+	Command          string `json:"command,omitempty"`
+	ExtraArgs        string `json:"extraArgs,omitempty"`
+	Terminal         string `json:"terminal,omitempty"`
 }
 
 type ProfileMaintenanceConfig struct {

@@ -1,6 +1,7 @@
 package agentcli
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 
@@ -86,13 +87,24 @@ func BuildHeadlessCommand(cfg domain.AgentCLIConfig, det Detection, prompt strin
 		return nil, false
 	}
 	argv := []string{agent.Path}
+	extra := SplitArgs(cfg.ExtraArgs)
 	switch agent.Provider {
 	case "codex":
 		argv = append(argv, "exec", "--no-daemon")
+		if !slices.Contains(extra, "--json") {
+			argv = append(argv, "--json")
+		}
+	case "claude", "agy":
+		if !slices.ContainsFunc(extra, func(arg string) bool { return arg == "--output-format" || strings.HasPrefix(arg, "--output-format=") }) {
+			argv = append(argv, "--output-format", "stream-json")
+			if agent.Provider == "claude" && !slices.Contains(extra, "--verbose") {
+				argv = append(argv, "--verbose")
+			}
+		}
 	case "opencode":
 		argv = append(argv, "run")
 	}
-	argv = append(argv, SplitArgs(cfg.ExtraArgs)...)
+	argv = append(argv, extra...)
 	switch agent.Provider {
 	case "agy":
 		return append(argv, "--mode", "auto", "-p", prompt), true

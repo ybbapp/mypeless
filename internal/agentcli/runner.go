@@ -13,9 +13,12 @@ import (
 	"unicode"
 
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/pricing"
 )
 
 type RunState struct {
+	Usage                                              *pricing.TokenUsage
+	Cost                                               *pricing.CostEstimate
 	Status, Trigger, AgentProvider, AgentName          string
 	Stage, LastLine, Summary                           string
 	LogLines, ChangedFiles                             []string
@@ -26,6 +29,14 @@ type RunState struct {
 }
 
 func (state RunState) clone() RunState {
+	if state.Usage != nil {
+		usage := *state.Usage
+		state.Usage = &usage
+	}
+	if state.Cost != nil {
+		cost := *state.Cost
+		state.Cost = &cost
+	}
 	state.LogLines = slices.Clone(state.LogLines)
 	state.ChangedFiles = slices.Clone(state.ChangedFiles)
 	state.Diffs = slices.Clone(state.Diffs)
@@ -36,6 +47,7 @@ func (state RunState) clone() RunState {
 }
 
 type Runner struct {
+	catalog     *pricing.Catalog
 	HistoryPath string
 	DiffHook    func(beforeFiles, afterFiles map[string][]byte) MaintenanceDiff
 	manager     *Manager
@@ -51,7 +63,7 @@ func NewRunner(manager *Manager) *Runner {
 	if manager == nil {
 		return NewManager().Runner()
 	}
-	runner := &Runner{manager: manager, cmdFactory: exec.CommandContext, timeout: 5 * time.Minute,
+	runner := &Runner{manager: manager, catalog: pricing.NewCatalog("", nil), cmdFactory: exec.CommandContext, timeout: 5 * time.Minute,
 		state: RunState{Status: "idle"}, subs: make(map[chan RunState]struct{}), DiffHook: diffFiles}
 	if manager.home != "" {
 		runner.HistoryPath = filepath.Join(manager.home, "Library", "Application Support", "Mypeless", "agent-maintenance-history.json")
@@ -132,7 +144,7 @@ func (runner *Runner) Start(ctx context.Context, cfg domain.AgentCLIConfig, req 
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = time.Second
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
-	output := &lineWriter{runner: runner}
+	output := &lineWriter{runner: runner, usage: newUsageTracker(det.Active.Provider, cfg.ExtraArgs), source: cfg.PricingSourceURL}
 	cmd.Stdout, cmd.Stderr = output, output
 	if err := cmd.Start(); err != nil {
 		cancel()
@@ -180,6 +192,7 @@ func (runner *Runner) wait(ctx context.Context, cmd *exec.Cmd, output *lineWrite
 	default:
 		final.Status, final.Stage = "succeeded", "done"
 	}
+	final.Usage, final.Cost = output.usage.estimate(ctx, runner.catalog, output.source)
 	runner.record(final)
 	runner.mu.Lock()
 	runner.cancel()
@@ -195,6 +208,8 @@ func (runner *Runner) wait(ctx context.Context, cmd *exec.Cmd, output *lineWrite
 var ansi = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-_])`)
 
 type lineWriter struct {
+	usage       *usageTracker
+	source      string
 	runner      *Runner
 	line        strings.Builder
 	lastPublish time.Time
@@ -205,7 +220,7 @@ func (output *lineWriter) Write(data []byte) (int, error) {
 	for _, char := range data {
 		if char == '\n' || char == '\r' {
 			output.flush()
-		} else if output.line.Len() < 16384 {
+		} else if output.line.Len() < 4<<20 {
 			output.line.WriteByte(char)
 		}
 	}
@@ -215,6 +230,9 @@ func (output *lineWriter) Write(data []byte) (int, error) {
 func (output *lineWriter) flush() {
 	line := ansi.ReplaceAllString(output.line.String(), "")
 	output.line.Reset()
+	if output.usage != nil {
+		line = output.usage.consume(line)
+	}
 	text := make([]rune, 0, 160)
 	for _, char := range strings.TrimSpace(line) {
 		if !unicode.IsControl(char) {

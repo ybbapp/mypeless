@@ -1,0 +1,84 @@
+package agentcli
+
+import (
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/pricing"
+)
+
+func TestOutputLine(t *testing.T) {
+	for line, want := range map[string]string{
+		" plain ": " plain ", `{"type":"ignored"}`: "", `{"item":{"type":"agent_message","text":"done"}}`: "done",
+		`{"message":{"content":[{"type":"tool_use","name":"Edit"}]}}`: "Edit",
+	} {
+		display, usage, _ := parseOutputLine("claude", line)
+		if display != want || usage != nil {
+			t.Fatal(display, usage)
+		}
+	}
+	_, delta, cost := parseOutputLine("claude", `{"type":"result","usage":{"input_tokens":15,"output_tokens":10,"cache_read_input_tokens":5,"cache_creation_input_tokens":3},"total_cost_usd":0.45}`)
+	if delta == nil || delta.InputIncludesCache || delta.InputTokens != 15 || delta.CacheReadTokens != 5 || delta.CacheWriteTokens != 3 || delta.OutputTokens != 10 || cost != 0.45 {
+		t.Fatal(delta, cost)
+	}
+}
+
+func TestHeadlessFormatOverride(t *testing.T) {
+	for provider, extra := range map[string]string{"codex": "--json", "claude": "--output-format=json", "agy": "--output-format text"} {
+		args, _ := BuildHeadlessCommand(domain.AgentCLIConfig{ExtraArgs: extra}, Detection{Active: &DetectedAgent{Provider: provider, Path: "agent"}}, "prompt")
+		line := strings.Join(args, " ")
+		if strings.Count(line, extra) != 1 || strings.Contains(line, "stream-json") || strings.Contains(line, "--verbose") {
+			t.Fatal(line)
+		}
+	}
+}
+
+func TestRunnerPricing(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		fmt.Fprint(writer, `{"alpha":{"cost":{"input":10,"output":20,"cache_read":1,"cache_write":12}},"bravo":{"cost":{"input":2,"output":4}}}`)
+	}))
+	defer server.Close()
+	for _, test := range []struct {
+		provider, extra, stream, model string
+		input, read, write, output     int64
+		includes                       bool
+		usd                            float64
+	}{
+		{"codex", "-m alpha", `{"type":"item.completed","item":{"type":"agent_message","text":"done"}}
+{"type":"turn.completed","usage":{"input_tokens":75,"cached_input_tokens":30,"output_tokens":5}}
+{"type":"turn.completed","usage":{"input_tokens":25,"cached_input_tokens":10,"output_tokens":5}}`, "alpha", 100, 40, 0, 10, true, 0.00084},
+		{"claude", "", `{"type":"assistant","message":{"model":"alpha","usage":{"input_tokens":30},"content":[{"text":"editing"}]}}
+{"type":"result","result":"done","total_cost_usd":5,"usage":{"input_tokens":40,"output_tokens":12},"modelUsage":{"alpha":{"inputTokens":30,"cacheReadInputTokens":40,"cacheCreationInputTokens":5,"outputTokens":10},"bravo":{"inputTokens":10,"outputTokens":2}}}`, "alpha, bravo", 40, 40, 5, 12, false, 0.000628},
+		{"agy", "--model=bravo", `{"message":"done","model":"alpha","usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":40},"completion_tokens":10}}`, "alpha", 100, 40, 0, 10, true, 0.00084},
+		{"claude", "", `{"type":"result","result":"done","usage":{"input_tokens":50},"total_cost_usd":0.12}`, "", 50, 0, 0, 0, false, 0.12},
+	} {
+		t.Run(test.provider, func(t *testing.T) {
+			runner, cfg, req := scriptRunner(t, "cat <<'END'\n"+test.stream+"\nEND\n")
+			runner.catalog = pricing.NewCatalog(filepath.Join(req.WorkDir, "prices.json"), server.Client())
+			cfg.PricingSourceURL = server.URL
+			cfg.Provider, cfg.ExtraArgs = test.provider, test.extra
+			done := make(chan RunState, 1)
+			if started, _ := runner.Start(t.Context(), cfg, req, "manual", func(state RunState) { done <- state }); !started {
+				t.Fatal("not started")
+			}
+			final := nextState(t, done)
+			records := runner.History()
+			if final.Status != "succeeded" || final.LastLine != "done" || strings.Contains(strings.Join(final.LogLines, ""), "{") || len(records) != 1 {
+				t.Fatal(final, records)
+			}
+			usage, cost := records[0].Usage, records[0].Cost
+			if usage == nil || usage.Model != test.model || usage.InputTokens != test.input || usage.CacheReadTokens != test.read || usage.CacheWriteTokens != test.write || usage.OutputTokens != test.output || usage.InputIncludesCache != test.includes || *usage != *final.Usage {
+				t.Fatal(usage)
+			}
+			if cost == nil || math.Abs(cost.TotalUSD-test.usd) > 1e-12 || *cost != *final.Cost || (cost.PriceSource == "cli_reported") != (test.model == "") {
+				t.Fatal(cost)
+			}
+		})
+	}
+}

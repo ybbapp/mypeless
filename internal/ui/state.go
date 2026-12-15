@@ -16,6 +16,7 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 	"github.com/ybbapp/mypeless/internal/phonemic"
+	"github.com/ybbapp/mypeless/internal/pricing"
 	"github.com/ybbapp/mypeless/internal/profile"
 	"github.com/ybbapp/mypeless/internal/stt"
 	"github.com/ybbapp/mypeless/internal/updater"
@@ -221,6 +222,15 @@ type AgentCLIService interface {
 	RunState() agentcli.RunState
 	SubscribeRun(ctx context.Context) <-chan agentcli.RunState
 	MaintenanceHistory() []agentcli.MaintenanceRecord
+	PricingStatus(context.Context, string) (pricing.CatalogStatus, error)
+	RefreshPricing(context.Context, string) (pricing.CatalogStatus, error)
+}
+
+func (a *agentCLIAdapter) PricingStatus(ctx context.Context, source string) (pricing.CatalogStatus, error) {
+	return a.runner.PricingStatus(ctx, source)
+}
+func (a *agentCLIAdapter) RefreshPricing(ctx context.Context, source string) (pricing.CatalogStatus, error) {
+	return a.runner.RefreshPricing(ctx, source)
 }
 
 type agentCLIAdapter struct {
@@ -374,10 +384,10 @@ type appState struct {
 	settingsRevision     *mygoui.Signal[int]
 	cloudSTTKeysExpanded *mygoui.Signal[bool]
 	saveRevision         uint64
-	syncBusy         *mygoui.Signal[bool]
-	syncPassphrase   *mygoui.Signal[string]
-	sttKeyDraft      *mygoui.Signal[string]
-	llmKeyDraft      *mygoui.Signal[string]
+	syncBusy             *mygoui.Signal[bool]
+	syncPassphrase       *mygoui.Signal[string]
+	sttKeyDraft          *mygoui.Signal[string]
+	llmKeyDraft          *mygoui.Signal[string]
 
 	updateSnap      *mygoui.Signal[updater.UpdateSnapshot]
 	updateDismissed *mygoui.Signal[string]
@@ -429,53 +439,53 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 	}
 
 	s := &appState{
-		ctrl:                ctrl,
-		tr:                  tr,
-		opts:                opts,
-		perms:               perms,
-		uiCtx:               uiCtx,
-		ctx:                 ctx,
-		cancel:              cancel,
-		toasts:              mygoui.NewSignalFunc([]mainToast(nil), nil),
-		toastTimers:         make(map[string]func()),
-		snap:                mygoui.NewSignalFunc(initial, func(a, b domain.AppSnapshot) bool { return false }),
-		page:                mygoui.NewSignal(startPage),
-		settingsTab:         mygoui.NewSignal(0),
-		onboardingStep:      mygoui.NewSignal(0),
-		permStatus:          mygoui.NewSignal(initial.Permissions),
-		stats:               mygoui.NewSignal(domain.HistoryStats{}),
-		recentHistory:       mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
-		historyList:         mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
-		historyTotal:        mygoui.NewSignal(0),
-		historyQuery:        mygoui.NewSignal(""),
-		playingAudioID:      mygoui.NewSignal(int64(0)),
-		scenes:              mygoui.NewSignalFunc([]domain.Scene(nil), nil),
-		appStyles:           mygoui.NewSignalFunc([]domain.AppStyleRule(nil), nil),
-		audioDevs:           mygoui.NewSignalFunc([]domain.AudioDevice(nil), nil),
-		audioDevsLoaded:     mygoui.NewSignal(false),
-		phoneState:          mygoui.NewSignalFunc(initialPhone, nil),
-		phoneDevices:        mygoui.NewSignalFunc([]phonemic.Device(nil), slices.Equal[[]phonemic.Device]),
-		phoneBusy:           mygoui.NewSignal(false),
-		micTesting:          mygoui.NewSignal(false),
-		micLevel:            mygoui.NewSignal(float32(0)),
-		micPeak:             mygoui.NewSignal(float32(0)),
-		micTestErr:          mygoui.NewSignal(""),
-		continuityScanning:  mygoui.NewSignal(false),
-		continuityHasReport: mygoui.NewSignal(false),
-		continuityReport:    mygoui.NewSignalFunc(ContinuityScanReport{}, func(a, b ContinuityScanReport) bool { return false }),
-		continuityErr:       mygoui.NewSignal(""),
+		ctrl:                 ctrl,
+		tr:                   tr,
+		opts:                 opts,
+		perms:                perms,
+		uiCtx:                uiCtx,
+		ctx:                  ctx,
+		cancel:               cancel,
+		toasts:               mygoui.NewSignalFunc([]mainToast(nil), nil),
+		toastTimers:          make(map[string]func()),
+		snap:                 mygoui.NewSignalFunc(initial, func(a, b domain.AppSnapshot) bool { return false }),
+		page:                 mygoui.NewSignal(startPage),
+		settingsTab:          mygoui.NewSignal(0),
+		onboardingStep:       mygoui.NewSignal(0),
+		permStatus:           mygoui.NewSignal(initial.Permissions),
+		stats:                mygoui.NewSignal(domain.HistoryStats{}),
+		recentHistory:        mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
+		historyList:          mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
+		historyTotal:         mygoui.NewSignal(0),
+		historyQuery:         mygoui.NewSignal(""),
+		playingAudioID:       mygoui.NewSignal(int64(0)),
+		scenes:               mygoui.NewSignalFunc([]domain.Scene(nil), nil),
+		appStyles:            mygoui.NewSignalFunc([]domain.AppStyleRule(nil), nil),
+		audioDevs:            mygoui.NewSignalFunc([]domain.AudioDevice(nil), nil),
+		audioDevsLoaded:      mygoui.NewSignal(false),
+		phoneState:           mygoui.NewSignalFunc(initialPhone, nil),
+		phoneDevices:         mygoui.NewSignalFunc([]phonemic.Device(nil), slices.Equal[[]phonemic.Device]),
+		phoneBusy:            mygoui.NewSignal(false),
+		micTesting:           mygoui.NewSignal(false),
+		micLevel:             mygoui.NewSignal(float32(0)),
+		micPeak:              mygoui.NewSignal(float32(0)),
+		micTestErr:           mygoui.NewSignal(""),
+		continuityScanning:   mygoui.NewSignal(false),
+		continuityHasReport:  mygoui.NewSignal(false),
+		continuityReport:     mygoui.NewSignalFunc(ContinuityScanReport{}, func(a, b ContinuityScanReport) bool { return false }),
+		continuityErr:        mygoui.NewSignal(""),
 		settingsDraft:        mygoui.NewSignalFunc(initial.Settings, func(a, b domain.Settings) bool { return false }),
 		settingsDirty:        mygoui.NewSignal(false),
 		settingsRevision:     mygoui.NewSignal(0),
 		cloudSTTKeysExpanded: mygoui.NewSignal(false),
-		syncBusy:            mygoui.NewSignal(false),
-		syncPassphrase:      mygoui.NewSignal(""),
-		sttKeyDraft:         mygoui.NewSignal(""),
-		llmKeyDraft:         mygoui.NewSignal(""),
-		updateSnap:          mygoui.NewSignalFunc(initialUpdate, func(a, b updater.UpdateSnapshot) bool { return false }),
-		updateDismissed:     mygoui.NewSignal(""),
-		lastLibRev:          initial.LibraryRevision,
-		hasLibRev:           true,
+		syncBusy:             mygoui.NewSignal(false),
+		syncPassphrase:       mygoui.NewSignal(""),
+		sttKeyDraft:          mygoui.NewSignal(""),
+		llmKeyDraft:          mygoui.NewSignal(""),
+		updateSnap:           mygoui.NewSignalFunc(initialUpdate, func(a, b updater.UpdateSnapshot) bool { return false }),
+		updateDismissed:      mygoui.NewSignal(""),
+		lastLibRev:           initial.LibraryRevision,
+		hasLibRev:            true,
 	}
 
 	s.lang = mygoui.NewMemo(func() domain.Language {

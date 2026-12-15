@@ -2,6 +2,7 @@ package agentcli
 
 import (
 	"context"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,13 +12,14 @@ import (
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/pricing"
 )
 
 func TestBuildHeadlessCommand(t *testing.T) {
 	for provider, want := range map[string][]string{
-		"agy":      {"tool", "a b", "--mode", "auto", "-p", prompt},
-		"codex":    {"tool", "exec", "--no-daemon", "a b", prompt},
-		"claude":   {"tool", "a b", "-p", prompt, "--permission-mode", "acceptEdits"},
+		"agy":      {"tool", "--output-format", "stream-json", "a b", "--mode", "auto", "-p", prompt},
+		"codex":    {"tool", "exec", "--no-daemon", "--json", "a b", prompt},
+		"claude":   {"tool", "--output-format", "stream-json", "--verbose", "a b", "-p", prompt, "--permission-mode", "acceptEdits"},
 		"pi":       {"tool", "a b", "-p", prompt},
 		"opencode": {"tool", "run", "a b", prompt},
 		"gemini":   {"tool", "a b", "-p", prompt},
@@ -62,6 +64,23 @@ func nextState(t *testing.T, updates <-chan RunState) RunState {
 		t.Fatal("no state update")
 	}
 	return RunState{}
+}
+
+func TestPricingUnavailableDoesNotFailRun(t *testing.T) {
+	server := httptest.NewServer(nil)
+	server.Close()
+	runner, cfg, req := scriptRunner(t, `echo '{"type":"session","session":{"model":"unknown"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":42}}'`)
+	runner.catalog = pricing.NewCatalog(filepath.Join(req.WorkDir, "prices.json"), server.Client())
+	cfg.PricingSourceURL = server.URL
+	done := make(chan RunState, 1)
+	if started, _ := runner.Start(t.Context(), cfg, req, "manual", func(state RunState) { done <- state }); !started {
+		t.Fatal("not started")
+	}
+	final := nextState(t, done)
+	if final.Status != "succeeded" || final.Cost != nil || final.Usage == nil || final.Usage.Model != "unknown" || final.Usage.InputTokens != 42 {
+		t.Fatal(final)
+	}
 }
 
 func TestDefaultLaunchStreams(t *testing.T) {

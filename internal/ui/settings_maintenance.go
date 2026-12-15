@@ -11,7 +11,102 @@ import (
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/agentcli"
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/pricing"
 )
+
+func usd(value float64) string { return fmt.Sprintf("$%.4f", value) }
+func compactTokens(value int64) string {
+	if value >= 1000 {
+		return fmt.Sprintf("%.1fk", float64(value)/1000)
+	}
+	return fmt.Sprint(value)
+}
+func maintenancePrice(s *appState, lang domain.Language, rec agentcli.MaintenanceRecord) string {
+	if rec.Cost == nil {
+		return ""
+	}
+	if rec.Cost.LocalFree {
+		return t(s.tr, lang, "settings.profile.localFree")
+	}
+	return usd(rec.Cost.TotalUSD)
+}
+func maintenanceCostDetail(s *appState, lang domain.Language, rec agentcli.MaintenanceRecord) string {
+	var parts []string
+	if usage := rec.Usage; usage != nil {
+		if usage.Model != "" {
+			parts = append(parts, t(s.tr, lang, "settings.profile.costModel", usage.Model))
+		}
+		if rec.Cost != nil && rec.Cost.MatchedModel != "" && !rec.Cost.LocalFree {
+			parts = append(parts, t(s.tr, lang, "settings.profile.costMatch", rec.Cost.MatchedModel))
+		}
+		parts = append(parts, t(s.tr, lang, "settings.profile.tokens", compactTokens(usage.InputTokens), compactTokens(usage.CacheReadTokens), compactTokens(usage.CacheWriteTokens), compactTokens(usage.OutputTokens)))
+		if rec.Cost == nil {
+			parts = append(parts, t(s.tr, lang, "settings.profile.noPrice"))
+		}
+	}
+	if cost := rec.Cost; cost != nil {
+		key := "settings.profile.cost"
+		if cost.PriceSource == "cli_reported" {
+			key = "settings.profile.cliCost"
+		}
+		parts = append(parts, t(s.tr, lang, key, maintenancePrice(s, lang, rec)))
+		if cost.CacheSavingsUSD > 0 {
+			parts = append(parts, t(s.tr, lang, "settings.profile.cacheSavings", usd(cost.CacheSavingsUSD)))
+		}
+	}
+	return strings.Join(parts, " · ")
+}
+
+func renderPricingSource(s *appState, lang domain.Language) {
+	ctx, cancel := context.WithCancel(s.ctx)
+	mygoui.OnCleanup(cancel)
+	source := mygoui.NewSignal(s.settingsDraft.Peek().AgentCLI.PricingSourceURL)
+	message := mygoui.NewSignal("")
+	var revision int
+	watchChange(source.Get, func(value string) {
+		revision++
+		message.Set("")
+		s.settingsDraft.Update(func(settings domain.Settings) domain.Settings {
+			settings.AgentCLI.PricingSourceURL = strings.TrimSpace(value)
+			return settings
+		})
+		s.settingsDirty.Set(true)
+	})
+	load := func(force bool) {
+		if s.opts.AgentCLI == nil {
+			return
+		}
+		revision++
+		request := revision
+		url := strings.TrimSpace(source.Peek())
+		fetch := s.opts.AgentCLI.PricingStatus
+		if force {
+			fetch = s.opts.AgentCLI.RefreshPricing
+		}
+		s.runAsync(func() {
+			status, err := fetch(ctx, url)
+			s.post(func() {
+				if ctx.Err() != nil || request != revision {
+					return
+				}
+				if err != nil {
+					message.Set(t(s.tr, lang, "settings.agentCli.priceError"))
+					return
+				}
+				message.Set(t(s.tr, lang, "settings.agentCli.priceCount", status.ModelCount))
+			})
+		})
+	}
+	mygoui.Row().Style(style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+		label := t(s.tr, lang, "settings.agentCli.priceSource")
+		mygoui.Text(label).Style(smallLabelStyle, style.Width(100))
+		mygoui.TextInput(source).Placeholder(pricing.DefaultSourceURL).Label(label).Style(style.Grow(1))
+		refresh := t(s.tr, lang, "settings.agentCli.refreshPrice")
+		mygoui.Button(refresh).Label(refresh).Disabled(s.opts.AgentCLI == nil).OnClick(func() { message.Set(t(s.tr, lang, "settings.agentCli.statusChecking")); load(true) })
+		mygoui.Text(message.Get).Style(mutedTextStyle)
+	})
+	load(false)
+}
 
 func maintenanceWeekdays(s *appState, lang domain.Language) []string {
 	return strings.Split(t(s.tr, lang, "settings.profile.weekdays"), "|")
