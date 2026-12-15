@@ -7,6 +7,7 @@ import (
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
+	"github.com/ybbapp/mypeless/internal/phonemic"
 )
 
 func TestPhoneMicRemoteToggleAndAccessibilityPrompt(t *testing.T) {
@@ -198,7 +199,7 @@ func TestPhoneMicRemoteToggleAndAccessibilityPrompt(t *testing.T) {
 		opts.PhoneMic = phone
 
 		tr := &i18n.Translator{}
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 820)
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 1500)
 
 		// Make an unsaved edit in AI Polish settings.
 		if err := tt.Click("AI 润色"); err != nil {
@@ -212,6 +213,12 @@ func TestPhoneMicRemoteToggleAndAccessibilityPrompt(t *testing.T) {
 		}
 		waitFor(t, tt, "settings marked dirty", func() bool {
 			return tt.HasText("你有未保存的更改")
+		})
+
+		phone.setState(func(st *domain.PhoneMicState) { st.ControllerDeviceID = "phone" })
+		waitFor(t, tt, "controller selected without saving AI edits", func() bool {
+			settings := ctrl.Snapshot().Settings
+			return settings.AudioDeviceID == phonemic.DeviceID && settings.AutoPolish && tt.HasText("你有未保存的更改")
 		})
 
 		// Switch to Home and toggle phone remote OFF.

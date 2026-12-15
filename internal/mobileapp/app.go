@@ -32,6 +32,7 @@ type app struct {
 	edge                                  string
 	status, tools                         string
 	dark, settings                        bool
+	lastAutoRaw                           string
 	connected, connecting                 bool
 	recording, starting                   bool
 	recent                                []string
@@ -395,6 +396,19 @@ func (remote *app) resetPeer() {
 	remote.edge = ""
 	remote.pad.residual = point{}
 	remote.pad.screen = point{1920, 1080}
+}
+
+func (remote *app) autoPair(pair func()) {
+	raw := strings.TrimSpace(remote.link.Peek())
+	if remote.connected || remote.connecting || remote.reconnecting || raw == remote.lastAutoRaw {
+		return
+	}
+	if _, err := parsePairing(raw); err != nil {
+		remote.lastAutoRaw = ""
+		return
+	}
+	remote.lastAutoRaw = raw
+	pair()
 }
 
 func (remote *app) pair() {

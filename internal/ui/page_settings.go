@@ -59,6 +59,8 @@ func renderSettingsPage(s *appState, lang domain.Language) {
 						}
 					})
 				})
+				// Keep the enlarged invite open across microphone settings revisions.
+				qrExpanded := mygoui.NewSignal(false)
 				type tabVersion struct{ tab, revision int }
 				mygoui.DynamicOn(func() tabVersion {
 					if activeTab.Get() == 3 {
@@ -74,7 +76,7 @@ func renderSettingsPage(s *appState, lang domain.Language) {
 					case 2:
 						renderSettingsBasicsAndPermissions(s, lang)
 					default:
-						renderSettingsSpeech(s, lang)
+						renderSettingsSpeech(s, lang, qrExpanded)
 					}
 				})
 			})
@@ -125,7 +127,7 @@ func renderSettingsPage(s *appState, lang domain.Language) {
 }
 
 // Tab 1 (index 0): Speech Recognition & Microphone
-func renderSettingsSpeech(s *appState, lang domain.Language) {
+func renderSettingsSpeech(s *appState, lang domain.Language, qrExpanded *mygoui.Signal[bool]) {
 	draft := s.settingsDraft.Peek()
 
 	mygoui.OnCleanup(func() {
@@ -198,24 +200,9 @@ func renderSettingsSpeech(s *appState, lang domain.Language) {
 		})
 
 		renderMicLevelMeter(s, lang)
-
-		// Show compact phone-mic pairing guide ONLY when neither a physical mic nor a connected phone mic exists.
-		mygoui.Show(func() bool { return hasNoMicOrPhone(s) }, func() {
-			mygoui.Row().Style(
-				subtleCardStyle,
-				style.Direction(style.Horizontal),
-				style.Align(style.Center),
-				style.Justify(style.SpaceBetween),
-				style.Gap(12),
-			).Children(func() {
-				mygoui.Text(t(s.tr, lang, "settings.micNoDeviceGuide")).Style(mutedTextStyle, style.Grow(1), style.Width(0))
-				mygoui.Button(t(s.tr, lang, "settings.goHomePairPhoneMic")).
-					Label(t(s.tr, lang, "settings.goHomePairPhoneMic")).
-					Style(style.NoShrink(true)).
-					OnClick(func() { s.page.Set(PageHome) })
-			})
-		})
 	})
+
+	renderPhoneMicPanel(s, lang, true, qrExpanded)
 
 	// Card 2: Speech-to-Text (Engine + Language + Model only; zero server/key forms)
 	providers := []domain.STTProvider{

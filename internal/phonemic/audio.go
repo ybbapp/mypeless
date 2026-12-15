@@ -163,10 +163,15 @@ func (s *Service) ListDevices(ctx context.Context) ([]domain.AudioDevice, error)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if !s.Snapshot().Connected {
+	st := s.Snapshot()
+	if !st.Connected {
 		return nil, nil
 	}
-	return []domain.AudioDevice{{ID: DeviceID, Name: "Phone WebRTC Mic", Default: true, Remote: true}}, nil
+	name := "Phone WebRTC Mic"
+	if st.ControllerName != "" {
+		name += " · " + st.ControllerName
+	}
+	return []domain.AudioDevice{{ID: DeviceID, Name: name, Default: st.ControllerDeviceID != "", Remote: true}}, nil
 }
 
 func (s *Service) monitor(ctx context.Context) (<-chan float32, func(), error) {
@@ -224,8 +229,12 @@ func (r deviceRouter) usePhone(ctx context.Context, id string) bool {
 	if id != "" {
 		return id == DeviceID
 	}
-	if !r.phone.Snapshot().Connected {
+	st := r.phone.Snapshot()
+	if !st.Connected {
 		return false
+	}
+	if st.ControllerDeviceID != "" {
+		return true
 	}
 	devs, _ := r.devices.ListDevices(ctx)
 	return !hasLocalMic(devs)
@@ -369,7 +378,7 @@ func (r *routerRecorder) ListDevices(ctx context.Context) ([]domain.AudioDevice,
 		return local, localErr
 	}
 	local = append([]domain.AudioDevice(nil), local...)
-	phone[0].Default = !hasLocalMic(local)
+	phone[0].Default = phone[0].Default || !hasLocalMic(local)
 	if phone[0].Default {
 		for i := range local {
 			local[i].Default = false
@@ -384,7 +393,12 @@ func (r *routerRecorder) Start(ctx context.Context, opts domain.RecordingOptions
 	if r.active != nil || r.dual != nil {
 		return domain.ErrBusy
 	}
-	// Explicit device selection honors that single source directly.
+	// A phone holding control takes precedence over dual capture in auto mode.
+	if opts.DeviceID == "" {
+		if st := r.phone.Snapshot(); st.Connected && st.ControllerDeviceID != "" {
+			opts.DeviceID = DeviceID
+		}
+	}
 	if opts.DeviceID != "" {
 		rec := r.local
 		if opts.DeviceID == DeviceID {

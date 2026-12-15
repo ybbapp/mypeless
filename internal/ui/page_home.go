@@ -21,7 +21,7 @@ func renderHomePage(s *appState, lang domain.Language) {
 
 			// Direct LAN Phone Microphone Card (gracefully hidden when PhoneMic == nil)
 			if s.opts.PhoneMic != nil {
-				renderPhoneMicPanel(s, lang, false)
+				renderPhoneMicPanel(s, lang, false, mygoui.NewSignal(false))
 			}
 
 			// 3 Metric Cards

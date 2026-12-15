@@ -1049,29 +1049,17 @@ func TestMicMonitorAndNoMicPhoneGuide(t *testing.T) {
 
 	tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 980, 740)
 
-	// Speech Recognition tab (default) shows compact phone-mic pairing guide when no physical mic & phone not connected.
-	waitFor(t, tt, "no-mic phone pairing guide visible in settings", func() bool {
-		return tt.HasText("Pair Phone Mic on Home")
+	waitFor(t, tt, "phone pairing in settings", func() bool {
+		return tt.HasText("Start Phone Mic")
 	})
 	if tt.HasText("Max recording length") || tt.HasText("Scan iPhone Continuity") {
 		t.Fatalf("expected removed mic controls not to appear; texts: %q", tt.Texts())
 	}
 
-	// Clicking the guide jumps back to Home where LAN phone pairing lives.
-	if err := tt.Click("Pair Phone Mic on Home"); err != nil {
+	if err := tt.Click("Start Phone Mic"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "navigated to home from no-mic guide", func() bool {
-		return tt.HasText("No physical microphone detected") && tt.HasText("LAN Phone Microphone")
-	})
-
-	// Return to Settings and connect a physical microphone -> guide disappears.
-	if err := tt.Click("Settings"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "back on settings speech tab", func() bool {
-		return tt.HasText("Pair Phone Mic on Home")
-	})
+	waitFor(t, tt, "settings invite", func() bool { return tt.HasText("LAN phone microphone QR code") })
 
 	ctrl.mu.Lock()
 	ctrl.devices = []domain.AudioDevice{
@@ -1081,8 +1069,8 @@ func TestMicMonitorAndNoMicPhoneGuide(t *testing.T) {
 	if err := tt.Click("Refresh"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "no-mic guide hidden once physical mic present", func() bool {
-		return !tt.HasText("Pair Phone Mic on Home")
+	waitFor(t, tt, "invite remains once physical mic present", func() bool {
+		return tt.HasText("LAN phone microphone QR code") && tt.HasText("Microphone detected: USB Studio Mic")
 	})
 
 	// Start live microphone test and push speech-level audio energy.

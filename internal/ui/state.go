@@ -428,10 +428,6 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	initialPhone := domain.PhoneMicState{}
-	if opts.PhoneMic != nil {
-		initialPhone = opts.PhoneMic.Snapshot()
-	}
 	initialUpdate := updater.UpdateSnapshot{}
 	if opts.UpdateFeed != nil {
 		initialUpdate = opts.UpdateFeed.Snapshot()
@@ -464,7 +460,7 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		appStyles:            mygoui.NewSignalFunc([]domain.AppStyleRule(nil), nil),
 		audioDevs:            mygoui.NewSignalFunc([]domain.AudioDevice(nil), nil),
 		audioDevsLoaded:      mygoui.NewSignal(false),
-		phoneState:           mygoui.NewSignalFunc(initialPhone, nil),
+		phoneState:           mygoui.NewSignalFunc(domain.PhoneMicState{}, nil),
 		phoneDevices:         mygoui.NewSignalFunc([]phonemic.Device(nil), slices.Equal[[]phonemic.Device]),
 		phoneBusy:            mygoui.NewSignal(false),
 		micTesting:           mygoui.NewSignal(false),
@@ -1259,7 +1255,9 @@ func (s *appState) updateSettingsWithError(next domain.Settings, onSuccess, onEr
 				}
 				return
 			}
-			if revision == s.saveRevision && reflect.DeepEqual(draft, s.settingsDraft.Peek()) {
+			// An immediate device change must not discard unrelated unsaved edits.
+			savedDraft := !s.settingsDirty.Peek() || reflect.DeepEqual(next, draft)
+			if revision == s.saveRevision && savedDraft && reflect.DeepEqual(draft, s.settingsDraft.Peek()) {
 				s.settingsDraft.Set(s.ctrl.Snapshot().Settings)
 				s.settingsDirty.Set(false)
 			}

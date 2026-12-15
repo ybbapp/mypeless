@@ -6,6 +6,7 @@ import (
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
+	"github.com/ybbapp/mypeless/internal/phonemic"
 )
 
 func TestPhoneMicQRZoomLightbox(t *testing.T) {
@@ -108,7 +109,7 @@ func TestPhoneMicQRZoomLightbox(t *testing.T) {
 		assertNoReactiveBugs(t, tt)
 	})
 
-	t.Run("auto closes when phone connects", func(t *testing.T) {
+	t.Run("stays open when phone connects", func(t *testing.T) {
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageEnglish
 		ctrl.devices = nil
@@ -142,21 +143,22 @@ func TestPhoneMicQRZoomLightbox(t *testing.T) {
 			t.Fatalf("unexpected Refresh QR button for non-rotating service: %q", tt.Texts())
 		}
 
-		// Simulate phone connecting -> lightbox must auto-close.
+		// Keep the invite available for the next phone.
 		phone.setState(func(st *domain.PhoneMicState) {
 			st.Waiting = false
 			st.Connected = true
 			st.PeerIP = "192.168.1.77"
 			st.Rate = 16000
+			st.ControllerDeviceID, st.ControllerName, st.ConnectedCount = "a", "Pixel", 2
 			st.Packets = 420
 			st.Level = 0.35
 			st.Control = true
 		})
-		waitFor(t, tt, "lightbox auto-closed on connect", func() bool {
+		waitFor(t, tt, "lightbox stays open on connect", func() bool {
 			return tt.HasText("Connected") &&
 				tt.HasText("Peer IP 192.168.1.77") &&
-				!tt.HasText("Scan to Connect Mac") &&
-				!tt.HasText("Close enlarged QR code")
+				tt.HasText("In control: Pixel · Connected devices: 2") && ctrl.Snapshot().Settings.AudioDeviceID == phonemic.DeviceID &&
+				tt.HasText("Scan to Connect Mac") && tt.HasText("Close enlarged QR code")
 		})
 		for tt.Animating() {
 			tt.Frame()
@@ -210,4 +212,40 @@ func TestPhoneMicQRZoomLightbox(t *testing.T) {
 
 		assertNoReactiveBugs(t, tt)
 	})
+}
+
+func TestSettingsConnectedPhoneInvite(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageEnglish
+	ctrl.devices = []domain.AudioDevice{{ID: "local", Default: true, Name: "Local"}}
+	phone := newFakePhoneMicService(domain.PhoneMicState{Connected: true, ControllerDeviceID: "a", ControllerName: "Pixel", ConnectedCount: 2, Invite: "https://example.com/m#abc", QR: sampleTestQRMatrix()})
+	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts.PhoneMic = phone
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1100, 1500)
+	waitFor(t, tt, "connected settings invite", func() bool {
+		return tt.HasText("LAN phone microphone QR code") && tt.HasText("In control: Pixel · Connected devices: 2")
+	})
+	waitFor(t, tt, "initial phone selection", func() bool { return ctrl.Snapshot().Settings.AudioDeviceID == phonemic.DeviceID })
+	settings := ctrl.Snapshot().Settings
+	settings.AudioDeviceID = "local"
+	if err := ctrl.UpdateSettings(t.Context(), settings); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "manual local selection", func() bool { return tt.HasText("Local") })
+	if err := tt.Click("LAN phone microphone QR code"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "connected zoom", func() bool { return tt.HasText("Close enlarged QR code") })
+	phone.setState(func(st *domain.PhoneMicState) { st.ControllerDeviceID, st.ControllerName = "b", "Tablet" })
+	waitFor(t, tt, "handover", func() bool {
+		return tt.HasText("Close enlarged QR code") && tt.HasText("In control: Tablet · Connected devices: 2") && ctrl.Snapshot().Settings.AudioDeviceID == phonemic.DeviceID
+	})
+	phone.setState(func(st *domain.PhoneMicState) {
+		st.Connected = false
+		st.ControllerDeviceID = ""
+		st.ControllerName = ""
+		st.ConnectedCount = 0
+	})
+	waitFor(t, tt, "automatic audio after disconnect", func() bool { return ctrl.Snapshot().Settings.AudioDeviceID == "" })
+	assertNoReactiveBugs(t, tt)
 }

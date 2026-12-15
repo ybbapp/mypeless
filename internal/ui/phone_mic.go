@@ -33,7 +33,24 @@ type phoneAccess interface {
 }
 
 func (s *appState) refreshPhoneState() {
-	s.phoneState.Set(s.opts.PhoneMic.Snapshot())
+	previous := s.phoneState.Peek()
+	st := s.opts.PhoneMic.Snapshot()
+	s.phoneState.Set(st)
+	if st.ControllerDeviceID != previous.ControllerDeviceID || st.ControllerName != previous.ControllerName {
+		s.refreshAudioDevices()
+	}
+	if st.ControllerDeviceID != previous.ControllerDeviceID {
+		next := s.snap.Peek().Settings
+		switch {
+		case st.Connected && st.ControllerDeviceID != "" && next.AudioDeviceID != phonemic.DeviceID:
+			next.AudioDeviceID = phonemic.DeviceID
+			s.updateSettings(next, nil)
+		case !st.Connected && next.AudioDeviceID == phonemic.DeviceID:
+			// A disconnected phone cannot record. Return to automatic selection.
+			next.AudioDeviceID = ""
+			s.updateSettings(next, nil)
+		}
+	}
 	if access, ok := s.opts.PhoneMic.(phoneAccess); ok {
 		s.phoneDevices.Set(access.PhoneDevices())
 	}
@@ -213,7 +230,7 @@ var (
 // renderPhoneMicPanel renders the direct LAN phone microphone card for Home
 // (smartly collapsed when a local mic is present and no phone is connected)
 // and Settings.
-func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool) {
+func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool, qrExpanded *mygoui.Signal[bool]) {
 	if s.opts.PhoneMic == nil {
 		return
 	}
@@ -230,7 +247,6 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 		return false
 	})
 	expanded := mygoui.NewSignal(alwaysExpanded)
-	qrExpanded := mygoui.NewSignal(false)
 	remoteAllowed := mygoui.NewSignal(!s.snap.Peek().Settings.DisablePhoneRemote)
 	mygoui.Watch(func() bool {
 		return !s.snap.Get().Settings.DisablePhoneRemote
@@ -241,7 +257,7 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 	})
 	mygoui.Watch(func() bool {
 		st := s.phoneState.Get()
-		return st.Connected || st.Invite == ""
+		return st.Invite == ""
 	}, func(shouldClose, _ bool) {
 		if shouldClose && qrExpanded.Peek() {
 			qrExpanded.Set(false)
@@ -399,16 +415,11 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool)
 
 			mygoui.Show(func() bool { return s.phoneState.Get().Connected }, func() {
 				renderPhoneMicConnected(s, lang, msg)
+			})
+			mygoui.Show(func() bool { return s.phoneState.Get().Invite != "" }, func() {
+				renderPhoneMicInvite(s, msg, func() { qrExpanded.Set(true) })
 			}, func() {
-				mygoui.Show(func() bool { return s.phoneState.Get().Invite != "" }, func() {
-					renderPhoneMicInvite(s, msg, func() {
-						if st := s.phoneState.Peek(); !st.Connected && st.Invite != "" {
-							qrExpanded.Set(true)
-						}
-					})
-				}, func() {
-					renderPhoneMicDisconnected(s, msg)
-				})
+				mygoui.Show(func() bool { return !s.phoneState.Get().Connected }, func() { renderPhoneMicDisconnected(s, msg) })
 			})
 
 			if access, ok := s.opts.PhoneMic.(phoneAccess); ok {
@@ -710,11 +721,13 @@ func renderPhoneMicInvite(s *appState, msg func(string, ...any) string, onEnlarg
 				mygoui.PrimaryButton(msg("copy")).
 					Label(msg("copy")).
 					OnClick(func() { s.copyText(s.phoneState.Peek().Invite) })
-				mygoui.Button(msg("stop")).
-					Label(msg("stop")).
-					Style(style.Padding(5, 10)).
-					Disabled(s.phoneBusy.Get).
-					OnClick(s.disconnectPhoneMic)
+				mygoui.Show(func() bool { return !s.phoneState.Get().Connected }, func() {
+					mygoui.Button(msg("stop")).
+						Label(msg("stop")).
+						Style(style.Padding(5, 10)).
+						Disabled(s.phoneBusy.Get).
+						OnClick(s.disconnectPhoneMic)
+				})
 			})
 		})
 	})
@@ -888,6 +901,14 @@ func renderPhoneMicConnected(
 	})
 
 	mygoui.Column().Style(subtleCardStyle, style.Padding(12, 14), style.Gap(10)).Children(func() {
+		mygoui.Text(func() string {
+			st := s.phoneState.Get()
+			name := st.ControllerName
+			if name == "" {
+				name = msg("title")
+			}
+			return msg("controller", name, st.ConnectedCount)
+		}).Style(style.FontWeight(style.Medium))
 		// Peer LAN IP + Stats row
 		mygoui.Row().Style(
 			style.Direction(style.Horizontal),

@@ -805,3 +805,22 @@ func TestLiveSignalingHandshake(t *testing.T) {
 	svc.Disconnect()
 	readType("left")
 }
+
+func TestControllerIsDefaultMic(t *testing.T) {
+	svc := NewService()
+	t.Cleanup(svc.Close)
+	svc.setConnectedLocked(true)
+	svc.state.ControllerDeviceID, svc.state.ControllerName = "a", "Pixel"
+	local := &fakeLocal{devices: []domain.AudioDevice{{ID: "local", Default: true}}}
+	router := NewRouterRecorder(local, svc)
+	devs, err := router.ListDevices(t.Context())
+	if err != nil || len(devs) != 2 || devs[0].Default || !devs[1].Default || devs[1].Name != "Phone WebRTC Mic · Pixel" {
+		t.Fatalf("devices %v: %v", devs, err)
+	}
+	if err := router.Start(t.Context(), domain.RecordingOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if local.started || !svc.IsRecording() {
+		t.Fatal("expected only controller audio")
+	}
+}

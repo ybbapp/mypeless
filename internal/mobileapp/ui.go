@@ -330,9 +330,13 @@ func (remote *app) pairingPage() {
 			}
 			ui.Column().Style(s.Width(s.Fill), s.Padding(14), s.Gap(10), s.Background(s.Palette.Surface), s.Radius(18), s.NoShrink(true)).Children(func() {
 				ui.Text("添加新电脑").Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-				ui.TextInput(remote.link).Placeholder("配对链接或 32 位房间码").OnSubmit(remote.pair).Label("房间码").Style(s.Width(s.Fill), s.Height(48))
+				autoPair := func() { remote.autoPair(remote.pair) }
+				ui.TextInput(remote.link).OnChange(autoPair).Placeholder("配对链接或 32 位房间码").OnSubmit(remote.pair).Label("房间码").Style(s.Width(s.Fill), s.Height(48))
 				row(func() {
-					button("粘贴", func() { remote.link.Set(ui.Current().Clipboard().Text()) }).Style(s.Height(42), s.Background(s.Palette.Background))
+					button("粘贴", func() {
+						remote.link.Set(ui.Current().Clipboard().Text())
+						autoPair()
+					}).Style(s.Height(42), s.Background(s.Palette.Background))
 					button("扫码", remote.scan).Style(s.Height(42), s.Background(s.Palette.Background))
 				})
 				row(func() { primary("连接", remote.pair) })
