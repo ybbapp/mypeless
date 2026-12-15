@@ -18,13 +18,18 @@ func row(content func()) {
 }
 
 func button(title string, action func()) ui.Element {
-	return ui.Box().Role(ui.RoleButton).Label(title).OnClick(action).Style(s.Height(44), s.Grow(1), s.Basis(0), s.Background(s.Palette.Surface), s.Radius(15), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-		ui.Text(title).Style(s.FontSize(15), s.FontWeight(s.Semibold), s.MaxLines(1))
+	return ui.Box().Role(ui.RoleButton).Label(title).OnClick(action).Style(
+		s.Height(44), s.Grow(1), s.Basis(0), s.Padding(0, 6),
+		s.Background(s.Palette.Surface), s.Radius(15),
+		s.Align(s.Center), s.Justify(s.Center),
+		s.FontSize(15), s.FontWeight(s.Semibold), s.TextAlign(s.Center), s.LineHeight(1.15),
+	).Children(func() {
+		ui.Text(title).Style(s.MaxLines(1), s.TextAlign(s.Center))
 	})
 }
 
 func primary(title string, action func()) {
-	button(title, action).Style(s.Background(accent), s.TextColor(s.RGB(255, 255, 255)), s.Height(62), s.Radius(21))
+	button(title, action).Style(s.Background(accent), s.TextColor(s.RGB(255, 255, 255)), s.Height(62), s.Radius(21), s.FontSize(16))
 }
 
 func (remote *app) dynamic(render func()) { ui.DynamicOn(remote.revision.Get, func(int) { render() }) }
@@ -90,9 +95,12 @@ func (remote *app) content() {
 		remote.dynamic(func() {
 			name := "Mypeless Remote"
 			if remote.connected {
-				name = "●  已连接  " + remote.info.HostName
+				name = "已连接 · " + remote.info.HostName
+				if remote.info.HostName == "" {
+					name = "已连接"
+				}
 				if remote.reconnecting {
-					name = "重连中"
+					name = "重连中…"
 				}
 			}
 			if remote.settings {
@@ -110,14 +118,14 @@ func (remote *app) content() {
 					}
 					remote.applyTheme(context)
 					remote.savePreferences()
-				}).Style(s.Width(52), s.Basis(52))
+				}).Style(s.Width(52), s.Basis(52), s.Height(36), s.Radius(12), s.FontSize(14))
 			}, Trailing: func() {
 				if remote.connected {
 					label := "设置"
 					if remote.settings {
 						label = "返回"
 					}
-					button(label, func() { remote.settings = !remote.settings; remote.refresh() }).Style(s.Width(52), s.Basis(52))
+					button(label, func() { remote.settings = !remote.settings; remote.refresh() }).Style(s.Width(52), s.Basis(52), s.Height(36), s.Radius(12), s.FontSize(14))
 				}
 			}})
 			if remote.reconnecting {
@@ -181,7 +189,9 @@ func (remote *app) pairingPage() {
 			ui.Text("连接电脑").Style(s.FontSize(30), s.FontWeight(s.Bold))
 			ui.Text("在同一局域网内，扫描电脑端的配对码。").Style(s.TextColor(s.Palette.TextMuted))
 			if remote.prefs.KeepAlive {
-				ui.Text("锁屏保持连接 · 断线自动重连").Style(s.FontSize(14), s.TextColor(accent), s.Padding(10), s.Radius(16), s.Background(s.Palette.Surface))
+				ui.Box().Style(s.Width(s.Fill), s.Padding(10, 12), s.Radius(14), s.Background(s.Palette.Surface), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+					ui.Text("锁屏保持连接 · 断线自动重连").Style(s.FontSize(14), s.FontWeight(s.Medium), s.TextColor(accent), s.TextAlign(s.Center))
+				})
 			}
 			ui.TextInput(remote.link).Placeholder("配对链接或房间码").OnSubmit(remote.pair).Label("房间码").Style(s.Width(s.Fill), s.Height(52))
 			row(func() {
@@ -256,14 +266,16 @@ func (remote *app) autoBlackout() {
 func (remote *app) sessionBar() {
 	context := ui.Current()
 	row(func() {
-		label := "保活已关闭"
+		label := "保活已关"
 		if remote.prefs.KeepAlive {
-			label = "● 保活已开启"
+			label = "保活已开"
 			if remote.powerFailed {
-				label = "保活不可用"
+				label = "保活异常"
 			}
 		}
-		ui.Text(label).Style(s.Grow(1), s.FontSize(12), s.Padding(7, 8), s.Background(s.Palette.Surface), s.Radius(14), s.MaxLines(1))
+		ui.Box().Style(s.Grow(1), s.Basis(0), s.Height(36), s.Padding(0, 8), s.Background(s.Palette.Surface), s.Radius(12), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+			ui.Text(label).Style(s.FontSize(12), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center), s.MaxLines(1))
+		})
 		if remote.hasControl() && !remote.reconnecting {
 			attach := button("传图/文件", func() {
 				if remote.tools == "传图/文件" {
@@ -272,18 +284,18 @@ func (remote *app) sessionBar() {
 					remote.setTools("传图/文件")
 				}
 				remote.pad.haptic.Selection()
-			}).Style(s.Height(36), s.Basis(74), s.Grow(0), s.Radius(12))
+			}).Style(s.Height(36), s.Basis(78), s.Grow(0), s.Radius(12), s.FontSize(13))
 			if remote.tools == "传图/文件" {
 				attach.Style(s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
 			}
 		}
-		button("省电黑屏", remote.black).Style(s.Height(36), s.Basis(72), s.Grow(0), s.Radius(12))
+		button("省电黑屏", remote.black).Style(s.Height(36), s.Basis(76), s.Grow(0), s.Radius(12), s.FontSize(13))
 		if remote.hasControl() && !remote.reconnecting {
 			label = "静音"
 			if remote.muted {
 				label = "解除静音"
 			}
-			muteBtn := button(label, func() { remote.setMuted(!remote.muted) }).Style(s.Height(36), s.Basis(74), s.Grow(0), s.Radius(12))
+			muteBtn := button(label, func() { remote.setMuted(!remote.muted) }).Style(s.Height(36), s.Basis(72), s.Grow(0), s.Radius(12), s.FontSize(13))
 			if remote.muted {
 				muteBtn.Style(s.Background(s.Hex("#dc2626")), s.TextColor(s.RGB(255, 255, 255)))
 			}
@@ -353,7 +365,9 @@ func (remote *app) captionBar(caption *event) {
 	}
 	ui.Column().Style(s.Width(s.Fill), s.Padding(10, 12), s.Background(s.Palette.Surface), s.Radius(16), s.Gap(6), s.NoShrink(true)).Children(func() {
 		row(func() {
-			ui.Text(label).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.Padding(3, 8), s.Background(badgeBg), s.TextColor(s.RGB(255, 255, 255)), s.Radius(10))
+			ui.Box().Style(s.Height(26), s.Padding(0, 9), s.Background(badgeBg), s.Radius(9), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+				ui.Text(label).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.RGB(255, 255, 255)), s.TextAlign(s.Center), s.LineHeight(1.15), s.MaxLines(1))
+			})
 			if model != "" {
 				ui.Text(model).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.MaxLines(1))
 			} else {
@@ -363,13 +377,13 @@ func (remote *app) captionBar(caption *event) {
 				button("立即上屏", func() {
 					remote.pad.send(command{Type: "dictation", Action: "quick-commit"})
 					remote.pad.haptic.Success()
-				}).Style(s.Height(28), s.Basis(74), s.Grow(0), s.Radius(10), s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
+				}).Style(s.Height(28), s.Basis(76), s.Grow(0), s.Radius(10), s.FontSize(12), s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
 			}
 			if caption.CanSkipPolish {
 				button("跳过润色", func() {
 					remote.pad.send(command{Type: "dictation", Action: "skip-polish"})
 					remote.pad.haptic.Success()
-				}).Style(s.Height(28), s.Basis(74), s.Grow(0), s.Radius(10))
+				}).Style(s.Height(28), s.Basis(76), s.Grow(0), s.Radius(10), s.FontSize(12))
 			}
 		})
 		if text != "" {
@@ -510,6 +524,7 @@ func (remote *app) actions() {
 					btn := ui.Box().Role(ui.RoleButton).Label(item.label).OnClick(func() { remote.tapModifier(m) }).Style(
 						s.Height(36), s.Grow(1), s.Basis(0), s.Background(s.Palette.Surface),
 						s.Radius(12), s.Align(s.Center), s.Justify(s.Center),
+						s.FontSize(15), s.FontWeight(s.Semibold), s.TextAlign(s.Center), s.LineHeight(1.15),
 					)
 					if st == "locked" {
 						btn.Style(s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
@@ -517,7 +532,7 @@ func (remote *app) actions() {
 						btn.Style(s.Background(accent.Alpha(0.28)), s.TextColor(accent))
 					}
 					btn.Children(func() {
-						ui.Text(title).Style(s.FontSize(15), s.FontWeight(s.Semibold), s.MaxLines(1))
+						ui.Text(title).Style(s.MaxLines(1), s.TextAlign(s.Center))
 					})
 				}
 				kbdKey("Tab", "tab")
@@ -559,12 +574,33 @@ func (remote *app) actions() {
 		}
 	})
 	row(func() {
-		toggle("桌面")
-		toggle("音量")
+		toggle("桌面").Style(s.FontSize(14))
+		toggle("音量").Style(s.FontSize(14))
 		remote.backspaceButton()
 		key("Esc", "escape")
 		key("⌘Z", "z", "cmd")
-		toggle("⌨")
+		kbdBtn := ui.Box().Role(ui.RoleButton).Label("⌨").OnClick(func() {
+			if remote.tools == "⌨" {
+				remote.setTools("")
+			} else {
+				remote.setTools("⌨")
+			}
+			remote.pad.haptic.Selection()
+		}).Style(
+			s.Height(44), s.Grow(1), s.Basis(0), s.Padding(0, 6),
+			s.Background(s.Palette.Surface), s.Radius(15),
+			s.Align(s.Center), s.Justify(s.Center),
+			s.FontSize(14), s.FontWeight(s.Semibold), s.TextAlign(s.Center), s.LineHeight(1.15),
+		)
+		kbdBtn.Style(s.Dynamic(func() s.Attr {
+			if remote.toolsSig.Get() == "⌨" {
+				return s.Of(s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
+			}
+			return s.Of()
+		}))
+		kbdBtn.Children(func() {
+			ui.Text("键盘").Style(s.MaxLines(1), s.TextAlign(s.Center))
+		})
 	})
 	row(func() {
 		cap := remote.caption.Peek()
@@ -593,9 +629,13 @@ func (remote *app) backspaceButton() {
 func (remote *app) repeatKeyButton(id, title, key string, openDeleteTools bool, mods ...string) {
 	context := ui.Current()
 	btn := ui.Box().Role(ui.RoleButton).Label(title).Style(
-		s.Height(44), s.Grow(1), s.Basis(0), s.Background(s.Palette.Surface),
+		s.Height(44), s.Grow(1), s.Basis(0), s.Padding(0, 6), s.Background(s.Palette.Surface),
 		s.Radius(15), s.Align(s.Center), s.Justify(s.Center),
+		s.FontSize(15), s.FontWeight(s.Semibold), s.TextAlign(s.Center), s.LineHeight(1.15),
 	)
+	if title == "⌫" || title == "⌦" {
+		btn.Style(s.FontSize(18))
+	}
 	if openDeleteTools {
 		btn.Style(s.Dynamic(func() s.Attr {
 			if remote.toolsSig.Get() == "删除" {
@@ -647,7 +687,7 @@ func (remote *app) repeatKeyButton(id, title, key string, openDeleteTools bool, 
 		}
 	})
 	btn.Children(func() {
-		ui.Text(title).Style(s.FontSize(15), s.FontWeight(s.Semibold), s.MaxLines(1))
+		ui.Text(title).Style(s.MaxLines(1), s.TextAlign(s.Center))
 	})
 }
 
@@ -756,7 +796,7 @@ func (remote *app) trackpad() {
 			pill := ui.Rect{X: center.X - 68, Y: rect.Y + 12, W: 136, H: 28}
 			painter.Fill(pill, accent.Alpha(0.92), 14)
 			layout := context.ShapeText(hud, s.Of(s.FontSize(13), s.FontWeight(s.Semibold), s.TextAlign(s.Center), s.MaxLines(1)), pill.W-12)
-			painter.Text(layout, pill.X+6, pill.Y+5, s.RGB(255, 255, 255))
+			painter.Text(layout, pill.X+(pill.W-layout.Width)/2, pill.Y+(pill.H-layout.Height)/2, s.RGB(255, 255, 255))
 		}
 		if pad.down {
 			for step := 1; step <= 4; step++ {
@@ -766,7 +806,7 @@ func (remote *app) trackpad() {
 			painter.FillPath(new(ui.Path).Circle(center.X, center.Y, 8), accent)
 		} else if !pad.switching && hud == "" && rect.H > 140 {
 			hint := context.ShapeText("滑动移鼠标 · 四向方向键 · 长按切 App · 右缘滚动", s.Of(s.FontSize(11), s.TextAlign(s.Center), s.MaxLines(1)), usableW-24)
-			painter.Text(hint, rect.X+12, rect.Y+rect.H-24, ink.Alpha(.55))
+			painter.Text(hint, rect.X+(usableW-hint.Width)/2, rect.Y+rect.H-hint.Height-10, ink.Alpha(.55))
 		}
 		if remote.motion.enabled {
 			for angle := -60; angle <= 60; angle += 5 {
@@ -783,7 +823,7 @@ func (remote *app) trackpad() {
 			painter.Fill(card, accent, 20)
 			head := fmt.Sprintf("切换应用   %d / %d", pad.index+1, len(pad.apps))
 			headLayout := context.ShapeText(head, s.Of(s.FontSize(12), s.FontWeight(s.Semibold), s.TextAlign(s.Center), s.MaxLines(1)), card.W-24)
-			painter.Text(headLayout, card.X+12, card.Y+10, s.RGB(255, 255, 255).Alpha(.82))
+			painter.Text(headLayout, card.X+(card.W-headLayout.Width)/2, card.Y+12, s.RGB(255, 255, 255).Alpha(.82))
 			curName := pad.apps[pad.index].Name
 			prevName, nextName := "", ""
 			if len(pad.apps) > 1 {
@@ -795,9 +835,9 @@ func (remote *app) trackpad() {
 				strip = "‹ " + prevName + "   |   " + curName + "   |   " + nextName + " ›"
 			}
 			stripLayout := context.ShapeText(strip, s.Of(s.FontSize(16), s.FontWeight(s.Bold), s.TextAlign(s.Center), s.MaxLines(1)), card.W-20)
-			painter.Text(stripLayout, card.X+10, card.Y+36, s.RGB(255, 255, 255))
+			painter.Text(stripLayout, card.X+(card.W-stripLayout.Width)/2, card.Y+(card.H-stripLayout.Height)/2, s.RGB(255, 255, 255))
 			hintLayout := context.ShapeText("左右滑动选择 · 松手切换", s.Of(s.FontSize(11), s.TextAlign(s.Center), s.MaxLines(1)), card.W-24)
-			painter.Text(hintLayout, card.X+12, card.Y+68, s.RGB(255, 255, 255).Alpha(.78))
+			painter.Text(hintLayout, card.X+(card.W-hintLayout.Width)/2, card.Y+card.H-hintLayout.Height-11, s.RGB(255, 255, 255).Alpha(.78))
 		}
 		if remote.edge != "" && !remote.transition.IsZero() {
 			progress := float32(painter.Now().Sub(remote.transition).Seconds() / .28)
