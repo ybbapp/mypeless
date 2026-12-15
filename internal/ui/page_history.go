@@ -7,7 +7,20 @@ import (
 	"github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/i18n"
 )
+
+func localizedSceneName(tr *i18n.Translator, lang domain.Language, sceneID, sceneName string) string {
+	if lang == domain.LanguageChinese {
+		for _, kind := range []domain.SceneKind{domain.ScenePolish, domain.SceneSocialReply, domain.SceneCodeComment, domain.SceneEmail, domain.SceneMeetingNotes, domain.SceneTranslation} {
+			key := "scenes.builtin." + string(kind)
+			if sceneID == string(kind) || (sceneID == "" && sceneName == t(tr, domain.LanguageEnglish, key)) {
+				return t(tr, lang, key)
+			}
+		}
+	}
+	return sceneName
+}
 
 func renderHistoryPage(s *appState, lang domain.Language) {
 	confirmClearOpen := mygoui.NewSignal(false)
@@ -120,6 +133,9 @@ func renderHistoryPage(s *appState, lang domain.Language) {
 		// Entries list
 		mygoui.ScrollView().Style(style.Grow(1), style.Width(style.Fill)).Children(func() {
 			mygoui.Column().Style(style.Padding(18, 24), style.Gap(10)).Children(func() {
+				if s.opts.UsageSummary != nil {
+					renderUsageCard(s, lang)
+				}
 				mygoui.Show(func() bool { return len(s.historyList.Get()) == 0 }, func() {
 					mygoui.Column().Style(cardStyle, style.Align(style.Center), style.Padding(32), style.Gap(6)).Children(func() {
 						mygoui.Text(func() string {
@@ -165,13 +181,17 @@ func renderHistoryRow(
 				if entry.AppName != "" {
 					statusBadge(entry.AppName, toneNeutral)
 				}
-				if entry.SceneName != "" {
-					statusBadge(entry.SceneName, toneAccent)
+				if name := localizedSceneName(s.tr, lang, entry.SceneID, entry.SceneName); name != "" {
+					statusBadge(name, toneAccent)
 				}
 				if entry.Provider != "" {
 					statusBadge(sttProviderName(s.tr, lang, entry.Provider), toneInfo)
 				}
 				statusBadge(statusLabel, statusTone)
+				if tokens := entry.LLMInputTokens + entry.LLMOutputTokens; tokens > 0 {
+					cost := usagePrice(s, lang, entry.LLMCostUSD, entry.LLMLocalFree, entry.LLMUnpriced)
+					statusBadge(fmt.Sprintf("%d tok · %.0f tok/s · %s", tokens, entry.LLMTokensPerSec, cost), toneInfo)
+				}
 			})
 
 			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6), style.NoShrink(true)).Children(func() {

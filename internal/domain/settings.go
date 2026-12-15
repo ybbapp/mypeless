@@ -69,6 +69,7 @@ const (
 )
 
 type STTConfig struct {
+	OMLXMode        string      `json:"omlxMode,omitempty"`
 	Provider        STTProvider `json:"provider"`
 	Model           string      `json:"model,omitempty"`
 	BaseURL         string      `json:"baseUrl,omitempty"`
@@ -112,35 +113,39 @@ const (
 )
 
 type Settings struct {
-	Sync                     SyncSettings     `json:"sync"`
-	DisablePhoneRemote       bool             `json:"disablePhoneRemote,omitempty"`
-	Language                 Language         `json:"language"`
-	Theme                    Theme            `json:"theme"`
-	Hotkeys                  HotkeyConfig     `json:"hotkeys"`
-	STT                      STTConfig        `json:"stt"`
-	LLM                      LLMConfig        `json:"llm"`
-	AudioDeviceID            string           `json:"audioDeviceId,omitempty"`
-	PhoneMicID               string           `json:"phoneMicId,omitempty"`
-	MaxRecordingDuration     time.Duration    `json:"maxRecordingDuration"` // zero chooses the provider default; JSON nanoseconds
-	AutoPolish               bool             `json:"autoPolish"`
-	DisablePolishFastPath    bool             `json:"disablePolishFastPath,omitempty"` // false enables short-text fast-path skipping AI polish
-	PolishMinChars           int              `json:"polishMinChars,omitempty"`        // 0 uses DefaultPolishMinChars (20); <0 disables length-based skip (always polish)
-	AutoStopOnSilence        bool             `json:"autoStopOnSilence,omitempty"`     // false (default) waits for manual stop; true auto-finishes after speech pause
-	AutoInject               bool             `json:"autoInject"`
-	OutputMethod             OutputMethod     `json:"outputMethod"`
-	ProtectClipboard         bool             `json:"protectClipboard"`
-	OpenAtLogin              bool             `json:"openAtLogin"`
-	StartMinimized           bool             `json:"startMinimized"`
-	HideCapsuleWhenIdle      bool             `json:"hideCapsuleWhenIdle"`
-	HideTrayIcon             bool             `json:"hideTrayIcon,omitempty"`
-	DefaultSceneID           string           `json:"defaultSceneId,omitempty"`
-	PolishInstructions       string           `json:"polishInstructions,omitempty"`
-	ContextAdaptation        bool             `json:"contextAdaptation"`
-	UseSelectedText          bool             `json:"useSelectedText"`
-	TranslationLanguage      string           `json:"translationLanguage,omitempty"`
-	TranslationTargets       []string         `json:"translationTargets,omitempty"`
-	History                  HistoryRetention `json:"history"`
-	OnboardingComplete       bool             `json:"onboardingComplete"`
+	CostSafety CostSafetyConfig `json:"costSafety,omitempty"`
+
+	AgentCLI              AgentCLIConfig           `json:"agentCli,omitempty"`
+	ProfileMaintenance    ProfileMaintenanceConfig `json:"profileMaintenance,omitempty"`
+	Sync                  SyncSettings             `json:"sync"`
+	DisablePhoneRemote    bool                     `json:"disablePhoneRemote,omitempty"`
+	Language              Language                 `json:"language"`
+	Theme                 Theme                    `json:"theme"`
+	Hotkeys               HotkeyConfig             `json:"hotkeys"`
+	STT                   STTConfig                `json:"stt"`
+	LLM                   LLMConfig                `json:"llm"`
+	AudioDeviceID         string                   `json:"audioDeviceId,omitempty"`
+	PhoneMicID            string                   `json:"phoneMicId,omitempty"`
+	MaxRecordingDuration  time.Duration            `json:"maxRecordingDuration"` // zero chooses the provider default; JSON nanoseconds
+	AutoPolish            bool                     `json:"autoPolish"`
+	DisablePolishFastPath bool                     `json:"disablePolishFastPath,omitempty"` // false enables short-text fast-path skipping AI polish
+	PolishMinChars        int                      `json:"polishMinChars,omitempty"`        // 0 uses DefaultPolishMinChars (20); <0 disables length-based skip (always polish)
+	AutoStopOnSilence     bool                     `json:"autoStopOnSilence,omitempty"`     // false (default) waits for manual stop; true auto-finishes after speech pause
+	AutoInject            bool                     `json:"autoInject"`
+	OutputMethod          OutputMethod             `json:"outputMethod"`
+	ProtectClipboard      bool                     `json:"protectClipboard"`
+	OpenAtLogin           bool                     `json:"openAtLogin"`
+	StartMinimized        bool                     `json:"startMinimized"`
+	HideCapsuleWhenIdle   bool                     `json:"hideCapsuleWhenIdle"`
+	HideTrayIcon          bool                     `json:"hideTrayIcon,omitempty"`
+	DefaultSceneID        string                   `json:"defaultSceneId,omitempty"`
+	PolishInstructions    string                   `json:"polishInstructions,omitempty"`
+	ContextAdaptation     bool                     `json:"contextAdaptation"`
+	UseSelectedText       bool                     `json:"useSelectedText"`
+	TranslationLanguage   string                   `json:"translationLanguage,omitempty"`
+	TranslationTargets    []string                 `json:"translationTargets,omitempty"`
+	History               HistoryRetention         `json:"history"`
+	OnboardingComplete    bool                     `json:"onboardingComplete"`
 }
 
 // DefaultPolishMinChars is the default minimum character count required before
@@ -176,9 +181,10 @@ func (settings *Settings) UnmarshalJSON(data []byte) error {
 // only run after the user configures them.
 func DefaultSettings() Settings {
 	return Settings{
-		Sync:     SyncSettings{Enabled: true},
-		Language: LanguageEnglish,
-		Theme:    ThemeSystem,
+		CostSafety: CostSafetyConfig{DailyBudgetUSD: 1},
+		Sync:       SyncSettings{Enabled: true},
+		Language:   LanguageEnglish,
+		Theme:      ThemeSystem,
 		Hotkeys: HotkeyConfig{Bindings: []HotkeyBinding{
 			{Mode: HotkeyPTT, Modifiers: []HotkeyModifier{ModifierFn}, DoubleTap: true},
 		}},

@@ -487,7 +487,7 @@ func renderHomeConfigCard(s *appState, lang domain.Language) {
 					}
 					return t(s.tr, lang, "home.enabled")
 				},
-				func() { s.openSettingsTab(1) },
+				func() { s.openSettingsTab(0) },
 			)
 			renderConfigSummaryCell(
 				t(s.tr, lang, "settings.hotkey"),
@@ -557,8 +557,8 @@ func renderHomeRecentHistory(s *appState, lang domain.Language) {
 								if entry.AppName != "" {
 									statusBadge(entry.AppName, toneNeutral)
 								}
-								if entry.SceneName != "" {
-									statusBadge(entry.SceneName, toneAccent)
+								if name := localizedSceneName(s.tr, lang, entry.SceneID, entry.SceneName); name != "" {
+									statusBadge(name, toneAccent)
 								}
 							})
 						})

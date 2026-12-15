@@ -231,6 +231,10 @@ const CounterLimit = 1 << 60
 func ValidCounter(counter int64) bool { return counter > 0 && counter < CounterLimit }
 
 func enqueue(tx *sql.Tx, event Event, seal Seal) error {
+	return enqueueWrapped(tx, event, seal, nil)
+}
+
+func enqueueWrapped(tx *sql.Tx, event Event, seal Seal, wrap func(Event) (Event, error)) error {
 	var vault, epoch string
 	if err := tx.QueryRow(`SELECT device_id,vault_id,clock+1,history_epoch FROM sync_state`).Scan(&event.Device, &vault, &event.Counter, &epoch); err != nil {
 		return err
@@ -270,7 +274,15 @@ func enqueue(tx *sql.Tx, event Event, seal Seal) error {
 		}
 		event.Data = data
 	}
-	raw, err := json.Marshal(event)
+	wire := event
+	if wrap != nil {
+		var err error
+		wire, err = wrap(event)
+		if err != nil {
+			return err
+		}
+	}
+	raw, err := json.Marshal(wire)
 	if err != nil {
 		return err
 	}
@@ -289,6 +301,9 @@ func enqueue(tx *sql.Tx, event Event, seal Seal) error {
 	}
 	if _, err = tx.Exec(`INSERT INTO sync_outbox SELECT seq,? FROM sync_state`, raw); err != nil {
 		return err
+	}
+	if wrap != nil {
+		return remember(tx, event)
 	}
 	if err = json.Unmarshal(raw, &event); err != nil {
 		return err

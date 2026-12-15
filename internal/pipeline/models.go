@@ -20,7 +20,14 @@ type modelCache struct {
 	pending    chan struct{}
 }
 
+func llmConfigured(config domain.LLMConfig) bool {
+	return strings.TrimSpace(config.BaseURL) != "" || strings.EqualFold(strings.TrimSpace(config.Provider), "omlx")
+}
+
 func modelEndpoint(config domain.LLMConfig) [2]string {
+	if strings.TrimSpace(config.BaseURL) == "" && llmConfigured(config) {
+		return [2]string{"omlx:auto", config.CredentialKey}
+	}
 	return [2]string{strings.TrimRight(strings.TrimSpace(config.BaseURL), "/"), config.CredentialKey}
 }
 
@@ -32,7 +39,7 @@ func effectiveLLMModel(config domain.LLMConfig) string {
 }
 
 func (c *Controller) refreshModels(config domain.LLMConfig) <-chan struct{} {
-	if c.deps.LLM == nil || strings.TrimSpace(config.BaseURL) == "" {
+	if c.deps.LLM == nil || !llmConfigured(config) {
 		return nil
 	}
 	if c.checkEndpoints(context.Background(), domain.Settings{LLM: config}) != nil {

@@ -1,0 +1,18 @@
+package syncpath
+
+import (
+	"regexp"
+	"strings"
+)
+
+const MaxBytes = 64 << 10
+
+var scene = regexp.MustCompile(`^scenes/[\pL\pN_-][\pL\pN\pM_.-]*\.md$`)
+
+func Scene(rel string) bool {
+	return len(rel) <= len("scenes/")+255 && !strings.Contains(rel, "..") && scene.MatchString(rel) && !strings.EqualFold(rel, "scenes/AGENTS.md")
+}
+
+func Valid(rel string) bool {
+	return rel == "polish.md" || rel == "vocabulary.md" || Scene(rel)
+}

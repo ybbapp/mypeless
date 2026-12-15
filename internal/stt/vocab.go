@@ -26,6 +26,7 @@ type term struct {
 }
 
 type Vocabulary struct {
+	markdown markdownFile
 	mu       sync.Mutex
 	path     string
 	state    VocabularySnapshot
@@ -40,6 +41,9 @@ func (v *Vocabulary) SetWord(word string, pinned bool) error {
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if err := v.syncMarkdown(); err != nil {
+		return err
+	}
 	next := v.state.clone()
 	key := strings.ToLower(word)
 	item := next.Terms[key]
@@ -118,6 +122,9 @@ func (v *Vocabulary) learn(words []string, pairs map[string]string, before map[s
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if err := v.syncMarkdown(); err != nil {
+		return err
+	}
 	next := v.state.clone()
 	now := time.Now().UnixNano()
 	changed := false
@@ -173,6 +180,18 @@ func (v *Vocabulary) active(target domain.ActiveAppContext) []domain.VocabularyW
 	for _, item := range items {
 		if item.Pinned {
 			add(domain.VocabularyWord{Text: item.Text, Pinned: true})
+		}
+	}
+	if v.markdown.path != "" {
+		var targets []string
+		for _, entry := range v.state.Corrections {
+			if entry.Pinned && v.state.enabled(entry) {
+				targets = append(targets, entry.To)
+			}
+		}
+		slices.Sort(targets)
+		for _, word := range targets {
+			add(domain.VocabularyWord{Text: word})
 		}
 	}
 	for _, text := range []string{target.AppName, target.WindowTitle, target.SelectedText} {

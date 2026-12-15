@@ -9,6 +9,83 @@ import (
 	"github.com/ybbapp/mypeless/internal/i18n"
 )
 
+func TestRevisionTimeline(t *testing.T) {
+	var timeline *ui.Timeline
+	var flash, fade *ui.Memo[float32]
+	ui.NewTester(func() {
+		timeline, flash, fade = newRevisionTimeline()
+	}, 100, 100)
+	timeline.Seek(400 * time.Millisecond)
+	if flash.Get() <= 0 || flash.Get() >= 0.15 {
+		t.Fatal(flash.Get())
+	}
+	timeline.Seek(450 * time.Millisecond)
+	if flash.Get() != 0 {
+		t.Fatal(flash.Get())
+	}
+	timeline.Seek(1800 * time.Millisecond)
+	if fade.Get() != 1 {
+		t.Fatal(fade.Get())
+	}
+	timeline.Seek(2000 * time.Millisecond)
+	if fade.Get() <= 0 || fade.Get() >= 1 {
+		t.Fatal(fade.Get())
+	}
+	timeline.Seek(2200 * time.Millisecond)
+	if fade.Get() != 0 {
+		t.Fatal(fade.Get())
+	}
+}
+
+func TestCapsuleLiveRevision(t *testing.T) {
+	settings := domain.DefaultSettings()
+	settings.Language = domain.LanguageChinese
+	ctrl := newFakeController(domain.AppSnapshot{Settings: settings, Capsule: domain.CapsuleState{
+		Phase: domain.CapsuleListening, Mode: domain.HotkeyPTT, STTModel: "SenseVoiceSmall", PartialText: "帮我定明天下午三点的会议",
+	}})
+	tester := ui.NewTester(NewCapsuleView(ctrl, &i18n.Translator{}), capsuleWindowWidth, capsuleWindowHeight)
+	wait := func(text string) {
+		t.Helper()
+		waitUntil(t, tester, time.Second, func() bool { return tester.HasExactText(text) })
+	}
+	revise := func(seq uint64, oldText, newText string) {
+		ctrl.Publish(func(snap *domain.AppSnapshot) {
+			snap.Capsule.PartialText = "帮我定" + newText + "的会议"
+			snap.Capsule.LiveRevision = &domain.LiveRevision{Revision: seq, OldText: oldText, NewText: newText}
+		})
+		wait("✦ 已更新：" + oldText + " → " + newText)
+	}
+	wait("SenseVoiceSmall")
+	revise(1, "明天下午三点", "后天上午十点")
+	tester.Advance(time.Second)
+	ctrl.Publish(func(snap *domain.AppSnapshot) {
+		snap.Capsule.Levels = []float32{0.7}
+		snap.Capsule.Duration = time.Second
+	})
+	wait("00:01")
+	if !tester.HasExactText("✦ 已更新：明天下午三点 → 后天上午十点") {
+		t.Fatal(tester.Texts())
+	}
+	tester.Advance(time.Second)
+	if !tester.HasExactText("✦ 已更新：明天下午三点 → 后天上午十点") {
+		t.Fatal(tester.Texts())
+	}
+	tester.Advance(220 * time.Millisecond)
+	wait("SenseVoiceSmall")
+	revise(2, "十点", "九点")
+	tester.Advance(time.Second)
+	revise(3, "九点", "八点")
+	tester.Advance(600 * time.Millisecond)
+	if !tester.HasExactText("✦ 已更新：九点 → 八点") || tester.HasText("十点 → 九点") {
+		t.Fatal(tester.Texts())
+	}
+	ctrl.Publish(func(snap *domain.AppSnapshot) { snap.Capsule.LiveRevision = nil })
+	wait("SenseVoiceSmall")
+	revise(4, "八点", "七点")
+	ctrl.Publish(func(snap *domain.AppSnapshot) { snap.Capsule.Phase = domain.CapsuleTranscribing })
+	waitUntil(t, tester, time.Second, func() bool { return !tester.HasText("已更新") })
+}
+
 func TestCapsuleWindowOptions(t *testing.T) {
 	ctrl := newFakeController(domain.AppSnapshot{})
 	opts := CapsuleWindowOptions(ctrl, &i18n.Translator{})

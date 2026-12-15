@@ -78,7 +78,7 @@ func (s *SQLiteStore) GetHistory(ctx context.Context, id int64) (domain.HistoryE
 		WHERE id = ?
 	`, id)
 
-	entry, err := scanHistoryRow(row)
+	entry, err := scanHistoryRow(row, false)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.HistoryEntry{}, domain.ErrNotFound
 	}
@@ -258,12 +258,19 @@ func (s *SQLiteStore) SearchHistory(ctx context.Context, query domain.HistoryQue
 	}
 
 	listSQL := `
+		WITH page AS (
 		SELECT id, created_at, raw_text, processed_text, language, duration_ns,
 			mode, provider, llm_provider, bundle_id, app_name,
 			scene_id, scene_name, output_status, output_message, audio_path
 		FROM history` + where + `
 		ORDER BY created_at DESC, id DESC
-		LIMIT ? OFFSET ?`
+		LIMIT ? OFFSET ?)
+		SELECT page.*, COALESCE(GROUP_CONCAT(DISTINCT usage.model), ''),
+		COALESCE(SUM(input_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(output_tokens),0),
+		COALESCE(SUM(duration_ms),0), COALESCE(AVG(NULLIF(tokens_per_sec,0)),0), COALESCE(SUM(cost_usd),0),
+		COALESCE(MIN(local_free),0), COALESCE(MAX(local_free=0 AND pricing_matched=0 AND cost_usd=0),0)
+		FROM page LEFT JOIN usage_events usage ON usage.history_id=page.id AND page.id>0
+		GROUP BY page.id ORDER BY page.created_at DESC, page.id DESC`
 
 	listArgs := append(append([]any{}, args...), limit, offset)
 	rows, err := s.db.QueryContext(ctx, listSQL, listArgs...)
@@ -274,7 +281,7 @@ func (s *SQLiteStore) SearchHistory(ctx context.Context, query domain.HistoryQue
 
 	entries := make([]domain.HistoryEntry, 0)
 	for rows.Next() {
-		entry, err := scanHistoryRow(rows)
+		entry, err := scanHistoryRow(rows, true)
 		if err != nil {
 			return domain.HistoryPage{}, fmt.Errorf("scan history: %w", err)
 		}
@@ -433,13 +440,13 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
-func scanHistoryRow(row rowScanner) (domain.HistoryEntry, error) {
+func scanHistoryRow(row rowScanner, withUsage bool) (domain.HistoryEntry, error) {
 	var entry domain.HistoryEntry
 	var createdAtNs int64
 	var durationNs int64
 	var mode, provider, outputStatus, msgJSON string
 
-	err := row.Scan(
+	fields := []any{
 		&entry.ID,
 		&createdAtNs,
 		&entry.RawText,
@@ -456,7 +463,11 @@ func scanHistoryRow(row rowScanner) (domain.HistoryEntry, error) {
 		&outputStatus,
 		&msgJSON,
 		&entry.AudioPath,
-	)
+	}
+	if withUsage {
+		fields = append(fields, &entry.LLMModel, &entry.LLMInputTokens, &entry.LLMCacheReadTokens, &entry.LLMOutputTokens, &entry.LLMDurationMS, &entry.LLMTokensPerSec, &entry.LLMCostUSD, &entry.LLMLocalFree, &entry.LLMUnpriced)
+	}
+	err := row.Scan(fields...)
 	if err != nil {
 		return domain.HistoryEntry{}, err
 	}

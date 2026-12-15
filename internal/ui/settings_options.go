@@ -301,6 +301,9 @@ func applySTTProviderDefaults(cfg *domain.STTConfig, next domain.STTProvider, ui
 		// Clear BaseURL when switching away from another provider's default URL.
 		cfg.BaseURL = ""
 	}
+	if next == domain.STTOMLX && strings.TrimSpace(cfg.OMLXMode) == "" {
+		cfg.OMLXMode = "managed"
+	}
 	if next == domain.STTAliyun && strings.TrimSpace(cfg.Region) == "" {
 		cfg.Region = "cn-beijing"
 	}
@@ -318,6 +321,7 @@ type llmPreset struct {
 
 func llmProviderPresets(uiLang domain.Language) []llmPreset {
 	return []llmPreset{
+		{ID: "omlx", Label: trBi(uiLang, "oMLX (Local AI)", "oMLX（本地 AI）"), BaseURL: "", Model: ""},
 		{ID: "openai", Label: "OpenAI", BaseURL: "https://api.openai.com/v1", Model: "gpt-4o-mini"},
 		{ID: "deepseek", Label: "DeepSeek", BaseURL: "https://api.deepseek.com/v1", Model: "deepseek-chat"},
 		{ID: "groq", Label: "Groq", BaseURL: "https://api.groq.com/openai/v1", Model: "llama-3.3-70b-versatile"},
@@ -331,6 +335,10 @@ func llmPresetNeedsBaseURL(presetID string) bool {
 	return presetID == "custom" || presetID == "ollama"
 }
 
+func llmPresetNeedsAPIKey(presetID string) bool {
+	return presetID != "omlx"
+}
+
 func detectLLMPresetID(baseURL string, uiLang domain.Language) string {
 	presets := llmProviderPresets(uiLang)
 	norm := strings.TrimRight(strings.ToLower(strings.TrimSpace(baseURL)), "/")
@@ -342,20 +350,158 @@ func detectLLMPresetID(baseURL string, uiLang domain.Language) string {
 	return "custom"
 }
 
-func detectLLMPresetLabel(baseURL string, uiLang domain.Language) string {
-	presets := llmProviderPresets(uiLang)
-	norm := strings.TrimRight(strings.ToLower(strings.TrimSpace(baseURL)), "/")
-	for _, p := range presets {
-		if p.BaseURL != "" && strings.TrimRight(strings.ToLower(p.BaseURL), "/") == norm {
-			return p.Label
+func detectLLMPresetIDForConfig(cfg domain.LLMConfig, uiLang domain.Language) string {
+	prov := strings.ToLower(strings.TrimSpace(cfg.Provider))
+	if prov == "omlx" {
+		return "omlx"
+	}
+	if strings.TrimSpace(cfg.BaseURL) != "" {
+		return detectLLMPresetID(cfg.BaseURL, uiLang)
+	}
+	for _, p := range llmProviderPresets(uiLang) {
+		if p.ID == prov {
+			return p.ID
 		}
 	}
+	return "custom"
+}
+
+func llmPresetLabelByID(presetID string, uiLang domain.Language) string {
+	presets := llmProviderPresets(uiLang)
 	for _, p := range presets {
-		if p.ID == "custom" {
+		if strings.EqualFold(p.ID, presetID) {
 			return p.Label
 		}
 	}
 	return presets[len(presets)-1].Label
+}
+
+func detectLLMPresetLabel(baseURL string, uiLang domain.Language) string {
+	return llmPresetLabelByID(detectLLMPresetID(baseURL, uiLang), uiLang)
+}
+
+func detectLLMPresetLabelForConfig(cfg domain.LLMConfig, uiLang domain.Language) string {
+	return llmPresetLabelByID(detectLLMPresetIDForConfig(cfg, uiLang), uiLang)
+}
+
+func formatLLMServiceSummary(uiLang domain.Language, cfg domain.LLMConfig) string {
+	prov := strings.ToLower(strings.TrimSpace(cfg.Provider))
+	model := strings.TrimSpace(cfg.Model)
+	if model == "" {
+		model = strings.TrimSpace(cfg.CachedModel)
+	}
+	if prov == "" && strings.TrimSpace(cfg.BaseURL) == "" && model == "" {
+		return ""
+	}
+	presetID := detectLLMPresetIDForConfig(cfg, uiLang)
+	label := llmPresetLabelByID(presetID, uiLang)
+	if presetID == "custom" && prov != "" && prov != "custom" {
+		label = cfg.Provider
+	}
+	if model != "" {
+		if strings.HasSuffix(label, "）") {
+			return label + "· " + model
+		}
+		return label + " · " + model
+	}
+	return label
+}
+
+func isCloudSTTProvider(p domain.STTProvider) bool {
+	switch p {
+	case domain.STTOpenAI, domain.STTDeepgram, domain.STTAssemblyAI, domain.STTAliyun, domain.STTVolcengine:
+		return true
+	default:
+		return false
+	}
+}
+
+func cloudSTTProviders() []domain.STTProvider {
+	return []domain.STTProvider{
+		domain.STTOpenAI,
+		domain.STTDeepgram,
+		domain.STTAssemblyAI,
+		domain.STTAliyun,
+		domain.STTVolcengine,
+	}
+}
+
+func agentCLILaunchModeOptions(uiLang domain.Language) []selectOption {
+	return []selectOption{
+		{Label: trBi(uiLang, "In-app (Default, live progress)", "应用内执行（默认，显示进度）"), Value: "app"},
+		{Label: trBi(uiLang, "Herdr (Multi-tab sessions)", "Herdr（支持多会话 Tab）"), Value: "herdr"},
+		{Label: trBi(uiLang, "External Terminal", "外部终端"), Value: "terminal"},
+	}
+}
+
+func agentCLITerminalOptions(uiLang domain.Language) []selectOption {
+	return []selectOption{
+		{Label: trBi(uiLang, "Auto", "自动"), Value: ""},
+		{Label: "Ghostty", Value: "ghostty"},
+		{Label: "iTerm2", Value: "iterm"},
+		{Label: trBi(uiLang, "macOS Terminal", "macOS 终端"), Value: "terminal"},
+	}
+}
+
+func maintenanceTimes(current string) []string {
+	var times []string
+	for hour := range 24 {
+		for _, minute := range []int{0, 30} {
+			times = append(times, fmt.Sprintf("%02d:%02d", hour, minute))
+		}
+	}
+	if !strings.HasSuffix(current, ":00") && !strings.HasSuffix(current, ":30") {
+		times = append(times, current)
+	}
+	return times
+}
+
+func profileMaintenanceIntervalOptions(uiLang domain.Language) []selectOption {
+	return []selectOption{
+		{Label: trBi(uiLang, "Daily", "每天"), Value: "daily"},
+		{Label: trBi(uiLang, "Every 3 days", "每 3 天"), Value: "every_3_days"},
+		{Label: trBi(uiLang, "Weekly", "每周"), Value: "weekly"},
+	}
+}
+
+func agentCLIProviderShortName(provider string) string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "agy":
+		return "Antigravity (agy)"
+	case "codex":
+		return "Codex (codex)"
+	case "claude":
+		return "Claude Code (claude)"
+	case "pi":
+		return "Pi (pi)"
+	case "opencode":
+		return "OpenCode (opencode)"
+	case "gemini":
+		return "Gemini CLI (gemini)"
+	default:
+		if strings.TrimSpace(provider) == "" {
+			return "Agent CLI"
+		}
+		return provider
+	}
+}
+
+func agentCLITerminalLabel(uiLang domain.Language, terminal string) string {
+	switch strings.ToLower(strings.TrimSpace(terminal)) {
+	case "herdr":
+		return "Herdr"
+	case "ghostty":
+		return "Ghostty"
+	case "iterm":
+		return "iTerm2"
+	case "terminal":
+		return trBi(uiLang, "macOS Terminal", "macOS 终端")
+	default:
+		if strings.TrimSpace(terminal) == "" {
+			return trBi(uiLang, "Terminal", "终端")
+		}
+		return terminal
+	}
 }
 
 func isDefaultLLMModel(model string, uiLang domain.Language) bool {

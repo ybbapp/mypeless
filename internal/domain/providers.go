@@ -2,6 +2,26 @@ package domain
 
 import "context"
 
+type LLMCallUsage struct {
+	Provider, Model                                              string
+	InputTokens, CacheReadTokens, CacheWriteTokens, OutputTokens int64
+	InputIncludesCache                                           bool
+	DurationMS, TTFTMS                                           int64
+	TokensPerSec                                                 float64
+}
+
+type usageObserverKey struct{}
+
+func WithLLMUsageObserver(ctx context.Context, fn func(LLMCallUsage)) context.Context {
+	return context.WithValue(ctx, usageObserverKey{}, fn)
+}
+
+func EmitLLMUsage(ctx context.Context, usage LLMCallUsage) {
+	if observe, _ := ctx.Value(usageObserverKey{}).(func(LLMCallUsage)); observe != nil {
+		observe(usage)
+	}
+}
+
 type TranscribeOptions struct {
 	Config            STTConfig
 	ContextualStrings []string
@@ -103,6 +123,17 @@ type LLMClient interface {
 	Complete(ctx context.Context, config LLMConfig, request CompletionRequest) (string, error)
 	TestConnection(ctx context.Context, config LLMConfig) error
 	ListModels(ctx context.Context, config LLMConfig) ([]string, error)
+}
+
+type LivePolishRequest struct {
+	PrevDraft    string
+	Delta        string
+	Language     string
+	Instructions string
+}
+
+type LivePolishClient interface {
+	PolishLiveDelta(context.Context, LLMConfig, LivePolishRequest) (string, error)
 }
 
 type StreamingLLMClient interface {

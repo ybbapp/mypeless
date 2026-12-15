@@ -35,7 +35,14 @@ const (
 	CapsuleCancelled    CapsulePhase = "cancelled"
 )
 
+type LiveRevision struct {
+	Revision uint64 `json:"revision,omitempty"`
+	OldText  string `json:"oldText,omitempty"`
+	NewText  string `json:"newText,omitempty"`
+}
+
 type CapsuleState struct {
+	LiveRevision    *LiveRevision `json:"liveRevision,omitempty"`
 	Phase           CapsulePhase
 	Mode            HotkeyMode
 	Levels          []float32 // chronological normalized energies, oldest first

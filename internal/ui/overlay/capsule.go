@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -354,19 +355,46 @@ func renderCapsuleListening(
 
 	// Smooth 3-line rolling live subtitle area when STT emits partial transcripts.
 	ui.Show(hasPartial, func() {
+		timeline, flash, fade := newRevisionTimeline()
+		active := ui.NewSignal(domain.LiveRevision{})
+		var lastSeen uint64
+		ui.Watch(func() domain.LiveRevision {
+			if revision := snapSig.Get().Capsule.LiveRevision; revision != nil {
+				return *revision
+			}
+			return domain.LiveRevision{}
+		}, func(revision, _ domain.LiveRevision) {
+			if revision.Revision == 0 {
+				timeline.Pause()
+				active.Set(domain.LiveRevision{})
+			} else if revision.Revision > lastSeen && revision.OldText != "" && revision.NewText != "" {
+				lastSeen = revision.Revision
+				active.Set(revision)
+				timeline.Restart()
+			}
+		})
 		renderCapsuleTranscriptPane(transcriptPaneSpec{
-			tagText:       func() string { return tr.T(lang(), "capsule.liveTranscript") },
-			tagBg:         func() style.Color { return colorLiveTagBg },
-			tagBdr:        func() style.Color { return style.Transparent },
-			tagFg:         func() style.Color { return colorLiveTagText },
-			actionKeycap:  "2× Space",
-			actionText:    func() string { return tr.T(lang(), "capsule.quickCommit") },
-			actionLabel:   func() string { return tr.T(lang(), "capsule.quickCommitHint") },
-			onAction:      onQuickCommit,
-			modelFn:       func() (string, bool) { return resolveCapsuleModelBadge(snapSig.Get()) },
-			textFn:        func() string { return snapSig.Get().Capsule.PartialText },
-			textCol:       func() style.Color { return style.Palette.Text },
-			oldCol:        func() style.Color { return colorTranscriptOld },
+			revisionLabel: func() string {
+				revision := active.Get()
+				if revision.Revision == 0 || fade.Get() <= 0 {
+					return ""
+				}
+				return tr.T(lang(), "capsule.liveRevised", revision.OldText, revision.NewText)
+			},
+			revisionOpacity: fade.Get,
+			highlight:       func() (string, float32) { return active.Get().NewText, flash.Get() },
+			tagText:         func() string { return tr.T(lang(), "capsule.liveTranscript") },
+			tagBg:           func() style.Color { return colorLiveTagBg },
+			tagBdr:          func() style.Color { return style.Transparent },
+			tagFg:           func() style.Color { return colorLiveTagText },
+			actionKeycap:    "2× Space",
+			actionText:      func() string { return tr.T(lang(), "capsule.quickCommit") },
+			actionLabel:     func() string { return tr.T(lang(), "capsule.quickCommitHint") },
+			onAction:        onQuickCommit,
+			modelFn:         func() (string, bool) { return resolveCapsuleModelBadge(snapSig.Get()) },
+			textFn:          func() string { return snapSig.Get().Capsule.PartialText },
+			textCol:         func() style.Color { return style.Palette.Text },
+			oldCol:          func() style.Color { return colorTranscriptOld },
 		})
 	})
 }
@@ -616,28 +644,55 @@ func renderCapsulePolishing(
 	})
 }
 
+func newRevisionTimeline() (*ui.Timeline, *ui.Memo[float32], *ui.Memo[float32]) {
+	timeline := ui.NewTimeline(ui.TimelineOptions{Paused: true, NonMotion: true})
+	flash := timeline.Tween(ui.Tween{From: 0.15, Duration: 450 * time.Millisecond})
+	fade := timeline.Tween(ui.Tween{From: 1, Duration: 400 * time.Millisecond}, ui.AtTime(1800*time.Millisecond))
+	return timeline, flash, fade
+}
+
 type transcriptPaneSpec struct {
-	tagText      func() string
-	tagBg        func() style.Color
-	tagBdr       func() style.Color
-	tagFg        func() style.Color
-	tagSparkle   func() bool
-	actionKeycap string
-	actionText   func() string
-	actionLabel  func() string
-	onAction     func()
-	modelFn      func() (label string, isAI bool)
-	textFn       func() string
-	textCol      func() style.Color
-	oldCol       func() style.Color
-	showCursor   func() bool
-	cursorCol    func() style.Color
+	revisionLabel   func() string
+	revisionOpacity func() float32
+	highlight       func() (string, float32)
+	tagText         func() string
+	tagBg           func() style.Color
+	tagBdr          func() style.Color
+	tagFg           func() style.Color
+	tagSparkle      func() bool
+	actionKeycap    string
+	actionText      func() string
+	actionLabel     func() string
+	onAction        func()
+	modelFn         func() (label string, isAI bool)
+	textFn          func() string
+	textCol         func() style.Color
+	oldCol          func() style.Color
+	showCursor      func() bool
+	cursorCol       func() style.Color
 }
 
 func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
 	linesMemo := ui.NewMemoFunc(func() []string {
 		return wrapTranscriptLines(spec.textFn(), capsuleTranscriptMaxCols)
 	}, slices.Equal[[]string])
+
+	highlightRow := ui.NewMemo(func() int {
+		if spec.highlight == nil {
+			return -1
+		}
+		text, opacity := spec.highlight()
+		if text == "" || opacity <= 0 {
+			return -1
+		}
+		lines := linesMemo.Get()
+		for line := len(lines) - 1; line >= max(0, len(lines)-capsuleTranscriptMaxLines); line-- {
+			if strings.Contains(lines[line], text) {
+				return line
+			}
+		}
+		return len(lines) - 1
+	})
 
 	lineIndices := ui.NewMemoFunc(func() []int {
 		n := len(linesMemo.Get())
@@ -764,10 +819,22 @@ func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
 			})
 
 			// Right compact model info badge (AI model preferred, STT model fallback).
+			showRevision := func() bool { return spec.revisionLabel != nil && spec.revisionLabel() != "" }
+			if spec.revisionLabel != nil {
+				ui.Show(showRevision, func() {
+					ui.Row().Style(style.Padding(2, 7), style.Radius(999), style.BorderWidth(1), style.Shrink(1),
+						style.Background(colorModelAIBg), style.BorderColor(colorModelAIBdr),
+						style.Dynamic(func() style.Attr { return style.Opacity(spec.revisionOpacity()) }),
+					).Children(func() {
+						ui.Text(spec.revisionLabel).Style(style.FontSize(10.5), style.FontWeight(style.Semibold),
+							style.TextColor(colorPolishAccent), style.SingleLine(true), style.MaxLines(1), style.MaxWidth(245), style.Shrink(1), style.Ellipsis("…"))
+					})
+				})
+			}
 			if spec.modelFn != nil {
 				hasModel := func() bool {
 					lbl, _ := spec.modelFn()
-					return lbl != ""
+					return lbl != "" && !showRevision()
 				}
 				ui.Show(hasModel, func() {
 					capsuleModelBadge(spec.modelFn)
@@ -801,6 +868,13 @@ func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
 						style.Direction(style.Horizontal),
 						style.Align(style.Center),
 						style.Height(capsuleTranscriptLineH),
+						style.Dynamic(func() style.Attr {
+							if idx == highlightRow.Get() {
+								_, opacity := spec.highlight()
+								return style.Background(style.Palette.Accent.Alpha(opacity))
+							}
+							return style.Background(style.Transparent)
+						}),
 						style.NoShrink(true),
 						style.Gap(2),
 					).Children(func() {

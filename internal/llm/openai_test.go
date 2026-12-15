@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -19,6 +22,163 @@ import (
 type memSecrets struct {
 	mu   sync.Mutex
 	data map[string][]byte
+}
+
+func TestChatUsage(t *testing.T) {
+	for _, mode := range []string{"json", "stream", "retry", "anthropic"} {
+		t.Run(mode, func(t *testing.T) {
+			stream := mode == "stream" || mode == "retry"
+			attempts := 0
+			client := NewOpenAIClient(nil, WithHTTPClient(newHandlerClient(func(writer http.ResponseWriter, req *http.Request) {
+				attempts++
+				var payload chatCompletionRequest
+				if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+					t.Fatal(err)
+				}
+				if payload.StreamOptions["include_usage"] != (stream && attempts == 1) {
+					t.Fatal(payload)
+				}
+				if mode == "retry" && attempts == 1 {
+					writer.WriteHeader(400)
+					return
+				}
+				time.Sleep(3 * time.Millisecond)
+				if stream {
+					writer.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(writer, `data: {"model":"actual","choices":[{"delta":{"content":"OK"}}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":80,"completion_tokens":10,"prompt_cache_hit_tokens":20}}
+
+data: [DONE]
+
+`)
+					return
+				}
+				if mode == "anthropic" {
+					fmt.Fprint(writer, `{"choices":[{"message":{"content":"OK"}}],"usage":{"input_tokens":80,"output_tokens":10,"cache_read_input_tokens":20,"cache_creation_input_tokens":5}}`)
+					return
+				}
+				fmt.Fprint(writer, `{"choices":[{"message":{"content":"OK"}}],"usage":{"prompt_tokens":80,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":20}}}`)
+			})))
+			var calls []domain.LLMCallUsage
+			ctx := domain.WithLLMUsageObserver(t.Context(), func(call domain.LLMCallUsage) { calls = append(calls, call) })
+			text, err := client.requestChat(ctx, domain.LLMConfig{Provider: "omlx", BaseURL: "http://localhost:42001/v1", Model: "fallback"}, chatCompletionRequest{Stream: stream}, nil)
+			if err != nil || text != "OK" || len(calls) != 1 {
+				t.Fatal(text, err, calls)
+			}
+			call := calls[0]
+			if call.InputTokens != 80 || call.OutputTokens != 10 || call.CacheReadTokens != 20 || call.InputIncludesCache != (mode != "anthropic") || call.DurationMS < 3 || call.TokensPerSec != 10000/float64(call.DurationMS) || (call.TTFTMS > 0) != stream || call.TTFTMS > call.DurationMS || (call.Model == "actual") != stream || mode == "anthropic" && call.CacheWriteTokens != 5 {
+				t.Fatal(call)
+			}
+		})
+	}
+}
+
+func TestPolishLiveDelta(t *testing.T) {
+	prev := strings.Repeat("检查", 80)
+	client := NewOpenAIClient(nil, WithHTTPClient(newHandlerClient(func(writer http.ResponseWriter, req *http.Request) {
+		var payload chatCompletionRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		thinking, set := payload.Template["enable_thinking"]
+		if !set || thinking || payload.Temperature == nil || *payload.Temperature != 0 || payload.MaxTokens != 213 || payload.Stream {
+			t.Fatalf("unexpected payload: %+v", payload)
+		}
+		if len(payload.Messages) != 2 || !strings.Contains(payload.Messages[0].Content, "后天上午十点") || payload.Messages[1].Content != "上一稿："+prev+"\n新增：然后看日志" {
+			t.Fatal(payload.Messages)
+		}
+		fmt.Fprint(writer, `{"choices":[{"message":{"content":"<think>hidden</think> 检查，然后看日志。 "}}]}`)
+	})))
+	text, err := client.PolishLiveDelta(t.Context(), domain.LLMConfig{Provider: "omlx", BaseURL: "http://localhost:42001/v1", Model: "test"}, domain.LivePolishRequest{PrevDraft: prev, Delta: "然后看日志"})
+	if err != nil || text != "检查，然后看日志。" {
+		t.Fatal(text, err)
+	}
+}
+
+func TestThinkingAcrossDeltas(t *testing.T) {
+	client := NewOpenAIClient(nil, WithHTTPClient(newHandlerClient(func(writer http.ResponseWriter, req *http.Request) {
+		writer.Header().Set("Content-Type", "text/event-stream")
+		for _, delta := range []string{"one<th", "ink>private</th", "ink><thi", "nk>hidden</think>two < 3"} {
+			fmt.Fprintf(writer, "data: {\"choices\":[{\"delta\":{\"content\":%q}}]}\n\n", delta)
+		}
+		fmt.Fprint(writer, "data: [DONE]\n\n")
+	})))
+	var preview strings.Builder
+	text, err := client.TranslateStream(t.Context(), domain.LLMConfig{Provider: "omlx", BaseURL: "http://localhost:42001/v1", Model: "test"}, domain.TranslateRequest{Text: "你好", TargetLanguage: "en"}, func(delta string) { preview.WriteString(delta) })
+	if err != nil || text != "onetwo < 3" || preview.String() != text {
+		t.Fatal(text, preview.String(), err)
+	}
+}
+
+func TestOMLX(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	write := func(name, text string) {
+		t.Helper()
+		path := filepath.Join(home, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		if req.URL.Path == "/v1/models" {
+			fmt.Fprint(writer, `{"data":[{"id":"ASR","model_type":"audio_stt"},{"id":"embed","model_type":"embedding"},{"id":"chat","model_type":"llm"},{"id":"vision","model_type":"vlm"},{"id":"unknown"}]}`)
+			return
+		}
+		var payload chatCompletionRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil || payload.Template == nil || payload.Template["enable_thinking"] {
+			t.Error(payload, err)
+		}
+		fmt.Fprintf(writer, `{"choices":[{"message":{"content":"<think>private</think> %s"}}]}`, req.Header.Get("Authorization"))
+	}))
+	defer server.Close()
+	port := server.Listener.Addr().(*net.TCPAddr).Port
+	write(".omlx/settings.json", fmt.Sprintf(`{"server":{"port":%d}}`, port))
+	write(".omlx/.api_key", "local\n")
+	client := NewOpenAIClient(&memSecrets{data: map[string][]byte{"external": []byte("chain")}})
+	cfg := domain.LLMConfig{Provider: "oMLX", Model: "chat"}
+	models, err := client.ListModels(t.Context(), cfg)
+	if err != nil || !slices.Equal(models, []string{"chat", "vision", "unknown"}) {
+		t.Fatal(models, err)
+	}
+	verify := func(want string) {
+		t.Helper()
+		text, err := client.Polish(t.Context(), cfg, domain.PolishRequest{Text: "hello"})
+		if err != nil || text != "Bearer "+want {
+			t.Fatal(text, err)
+		}
+	}
+	verify("local")
+	cfg.CredentialKey = "external"
+	verify("chain")
+	write(".omlx/settings.json", `{"server":{"port":1}}`)
+	write("Library/Application Support/Mypeless/omlx/managed.json", fmt.Sprintf(`{"port":%d,"apiKey":"managed"}`, port))
+	verify("managed")
+	cfg.BaseURL = server.URL + "/v1"
+	cfg.Provider = "compatible"
+	verify("managed")
+	server.Close()
+	cfg.Provider, cfg.BaseURL = "omlx", ""
+	mode := "managed"
+	client = NewOpenAIClient(nil, WithOMLXMode(func(context.Context) string { return mode }))
+	base, key, _, err := client.prepareConfig(t.Context(), cfg, true)
+	if err != nil || base != server.URL+"/v1" || key != "managed" {
+		t.Fatal(base, err)
+	}
+	mode = "external"
+	base, key, _, err = client.prepareConfig(t.Context(), cfg, true)
+	if err != nil || base != "http://127.0.0.1:1/v1" || key != "local" {
+		t.Fatal(base, err)
+	}
+	cfg.BaseURL = "https://example.com:1/v1"
+	if _, key, _, err = client.prepareConfig(t.Context(), cfg, true); err == nil || key != "" {
+		t.Fatal("remote endpoint received local credentials")
+	}
 }
 
 func (m *memSecrets) Get(_ context.Context, key string) ([]byte, error) {

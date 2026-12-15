@@ -12,9 +12,12 @@ import (
 	"time"
 
 	mygoui "github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/agentcli"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 	"github.com/ybbapp/mypeless/internal/phonemic"
+	"github.com/ybbapp/mypeless/internal/pricing"
+	"github.com/ybbapp/mypeless/internal/profile"
 	"github.com/ybbapp/mypeless/internal/stt"
 	"github.com/ybbapp/mypeless/internal/updater"
 )
@@ -183,12 +186,118 @@ type ContinuityScanReport struct {
 	Devices          []ContinuityDevice
 }
 
-// OMLXService manages local oMLX detection, setup, launching, and model downloads.
+// OMLXService manages local oMLX detection, managed server lifecycle, system install/import, and model operations.
 type OMLXService interface {
 	Detect(ctx context.Context, baseURL, credKey string) stt.OMLXStatus
-	StartServer(ctx context.Context, baseURL, credKey string) error
-	InstallAndConfigure(ctx context.Context, baseURL, credKey, defaultRepoID string, onProgress func(stt.OMLXProgress)) error
+	ManagedConfig() stt.OMLXManagedConfig
+	SaveManagedConfig(cfg stt.OMLXManagedConfig) (stt.OMLXManagedConfig, error)
+	RegenerateManagedAPIKey() (stt.OMLXManagedConfig, error)
+	StartManagedServer(ctx context.Context) (stt.OMLXManagedConfig, error)
+	StopManagedServer(ctx context.Context) error
+	RestartManagedServer(ctx context.Context) (stt.OMLXManagedConfig, error)
+	InstallSystemOMLX(ctx context.Context, onProgress func(stt.OMLXProgress)) error
+	ImportSystemOMLX(ctx context.Context) (baseURL, apiKey string, err error)
 	DownloadModel(ctx context.Context, baseURL, credKey, repoID string) error
+	CancelDownload(ctx context.Context, baseURL, credKey, taskID string) error
+	RetryDownload(ctx context.Context, baseURL, credKey, taskID string) error
+	DeleteModel(ctx context.Context, baseURL, credKey, modelName string) error
+	UnloadModel(ctx context.Context, baseURL, credKey, modelID string) error
+}
+
+// ProfileService manages the local ~/.mypeless/ Markdown polish rules and vocabulary directory.
+type ProfileService interface {
+	Dir() string
+	OpenDir() error
+	Summary() profile.Summary
+	Reload() (profile.Summary, error)
+	AgentMaintenancePrompt(lang domain.Language) string
+}
+
+// AgentCLIService detects, launches, and runs local Agent CLIs without surfacing hard errors.
+type AgentCLIService interface {
+	Detect(cfg domain.AgentCLIConfig) agentcli.Detection
+	Launch(ctx context.Context, cfg domain.AgentCLIConfig, req agentcli.LaunchRequest) agentcli.LaunchResult
+	RunInApp(ctx context.Context, cfg domain.AgentCLIConfig, req agentcli.LaunchRequest, onDone func(agentcli.RunState)) (started, fallbackCopy bool)
+	CancelRun()
+	RunState() agentcli.RunState
+	SubscribeRun(ctx context.Context) <-chan agentcli.RunState
+	MaintenanceHistory() []agentcli.MaintenanceRecord
+	PricingStatus(context.Context, string) (pricing.CatalogStatus, error)
+	RefreshPricing(context.Context, string) (pricing.CatalogStatus, error)
+}
+
+func (a *agentCLIAdapter) PricingStatus(ctx context.Context, source string) (pricing.CatalogStatus, error) {
+	return a.runner.PricingStatus(ctx, source)
+}
+func (a *agentCLIAdapter) RefreshPricing(ctx context.Context, source string) (pricing.CatalogStatus, error) {
+	return a.runner.RefreshPricing(ctx, source)
+}
+
+type agentCLIAdapter struct {
+	mgr    *agentcli.Manager
+	runner *agentcli.Runner
+}
+
+// NewAgentCLIAdapter wraps an agentcli.Manager and shared agentcli.Runner for UI use.
+func NewAgentCLIAdapter(mgr *agentcli.Manager, runner *agentcli.Runner) AgentCLIService {
+	if mgr == nil && runner == nil {
+		return nil
+	}
+	if runner == nil && mgr != nil {
+		runner = mgr.Runner()
+	}
+	return &agentCLIAdapter{mgr: mgr, runner: runner}
+}
+
+func (a *agentCLIAdapter) Detect(cfg domain.AgentCLIConfig) agentcli.Detection {
+	if a == nil || a.mgr == nil {
+		return agentcli.Detection{}
+	}
+	return a.mgr.Detect(cfg)
+}
+
+func (a *agentCLIAdapter) Launch(ctx context.Context, cfg domain.AgentCLIConfig, req agentcli.LaunchRequest) agentcli.LaunchResult {
+	if a == nil || a.mgr == nil {
+		return agentcli.LaunchResult{FallbackCopy: true, Reason: "not_installed"}
+	}
+	return a.mgr.Launch(ctx, cfg, req)
+}
+
+func (a *agentCLIAdapter) RunInApp(ctx context.Context, cfg domain.AgentCLIConfig, req agentcli.LaunchRequest, onDone func(agentcli.RunState)) (started, fallbackCopy bool) {
+	if a == nil || a.runner == nil {
+		return false, true
+	}
+	return a.runner.Start(ctx, cfg, req, "manual", onDone)
+}
+
+func (a *agentCLIAdapter) CancelRun() {
+	if a == nil || a.runner == nil {
+		return
+	}
+	a.runner.Cancel()
+}
+
+func (a *agentCLIAdapter) RunState() agentcli.RunState {
+	if a == nil || a.runner == nil {
+		return agentcli.RunState{Status: "idle"}
+	}
+	return a.runner.State()
+}
+
+func (a *agentCLIAdapter) SubscribeRun(ctx context.Context) <-chan agentcli.RunState {
+	if a == nil || a.runner == nil {
+		ch := make(chan agentcli.RunState)
+		close(ch)
+		return ch
+	}
+	return a.runner.Subscribe(ctx)
+}
+
+func (a *agentCLIAdapter) MaintenanceHistory() []agentcli.MaintenanceRecord {
+	if a == nil || a.runner == nil {
+		return nil
+	}
+	return a.runner.History()
 }
 
 // MainViewOptions configures optional dependencies and hooks for NewMainView
@@ -201,10 +310,14 @@ type MainViewOptions struct {
 	HistoryAudioPlayer    HistoryAudioPlayer
 	PhoneMic              PhoneMicService
 	OMLX                  OMLXService
+	Profile               ProfileService
+	AgentCLI              AgentCLIService
+	UsageSummary          func(context.Context, time.Time, int) (domain.UsageSummary, error)
 	WatchAudioDevices     func(ctx context.Context) <-chan struct{}
 	ScanContinuityDevices func(ctx context.Context) (ContinuityScanReport, error)
 	OpenSoundSettings     func() error
 	OpenBluetoothSettings func() error
+	OpenExternalURL       func(string)
 	ClipboardWriter       func(string)
 	AppVersion            string
 	Updater               *updater.Manager
@@ -267,20 +380,25 @@ type appState struct {
 	continuityReport    *mygoui.Signal[ContinuityScanReport]
 	continuityErr       *mygoui.Signal[string]
 
-	settingsDraft    *mygoui.Signal[domain.Settings]
-	settingsDirty    *mygoui.Signal[bool]
-	settingsRevision *mygoui.Signal[int]
-	saveRevision     uint64
-	syncBusy         *mygoui.Signal[bool]
-	syncPassphrase   *mygoui.Signal[string]
-	sttKeyDraft      *mygoui.Signal[string]
-	llmKeyDraft      *mygoui.Signal[string]
+	settingsDraft        *mygoui.Signal[domain.Settings]
+	settingsDirty        *mygoui.Signal[bool]
+	settingsRevision     *mygoui.Signal[int]
+	cloudSTTKeysExpanded *mygoui.Signal[bool]
+	saveRevision         uint64
+	syncBusy             *mygoui.Signal[bool]
+	syncPassphrase       *mygoui.Signal[string]
+	sttKeyDraft          *mygoui.Signal[string]
+	llmKeyDraft          *mygoui.Signal[string]
 
 	updateSnap      *mygoui.Signal[updater.UpdateSnapshot]
 	updateDismissed *mygoui.Signal[string]
 
-	lastLibRev uint64
-	hasLibRev  bool
+	lastLibRev             uint64
+	hasLibRev              bool
+	omlxAutoStartAttempted bool
+	omlxUserStopped        bool
+	omlxStartFailed        bool
+	omlxStartErr           string
 }
 
 func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptions, uiCtx *mygoui.Context) *appState {
@@ -322,52 +440,53 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 	}
 
 	s := &appState{
-		ctrl:                ctrl,
-		tr:                  tr,
-		opts:                opts,
-		perms:               perms,
-		uiCtx:               uiCtx,
-		ctx:                 ctx,
-		cancel:              cancel,
-		toasts:              mygoui.NewSignalFunc([]mainToast(nil), nil),
-		toastTimers:         make(map[string]func()),
-		snap:                mygoui.NewSignalFunc(initial, func(a, b domain.AppSnapshot) bool { return false }),
-		page:                mygoui.NewSignal(startPage),
-		settingsTab:         mygoui.NewSignal(0),
-		onboardingStep:      mygoui.NewSignal(0),
-		permStatus:          mygoui.NewSignal(initial.Permissions),
-		stats:               mygoui.NewSignal(domain.HistoryStats{}),
-		recentHistory:       mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
-		historyList:         mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
-		historyTotal:        mygoui.NewSignal(0),
-		historyQuery:        mygoui.NewSignal(""),
-		playingAudioID:      mygoui.NewSignal(int64(0)),
-		scenes:              mygoui.NewSignalFunc([]domain.Scene(nil), nil),
-		appStyles:           mygoui.NewSignalFunc([]domain.AppStyleRule(nil), nil),
-		audioDevs:           mygoui.NewSignalFunc([]domain.AudioDevice(nil), nil),
-		audioDevsLoaded:     mygoui.NewSignal(false),
-		phoneState:          mygoui.NewSignalFunc(initialPhone, nil),
-		phoneDevices:        mygoui.NewSignalFunc([]phonemic.Device(nil), slices.Equal[[]phonemic.Device]),
-		phoneBusy:           mygoui.NewSignal(false),
-		micTesting:          mygoui.NewSignal(false),
-		micLevel:            mygoui.NewSignal(float32(0)),
-		micPeak:             mygoui.NewSignal(float32(0)),
-		micTestErr:          mygoui.NewSignal(""),
-		continuityScanning:  mygoui.NewSignal(false),
-		continuityHasReport: mygoui.NewSignal(false),
-		continuityReport:    mygoui.NewSignalFunc(ContinuityScanReport{}, func(a, b ContinuityScanReport) bool { return false }),
-		continuityErr:       mygoui.NewSignal(""),
-		settingsDraft:       mygoui.NewSignalFunc(initial.Settings, func(a, b domain.Settings) bool { return false }),
-		settingsDirty:       mygoui.NewSignal(false),
-		settingsRevision:    mygoui.NewSignal(0),
-		syncBusy:            mygoui.NewSignal(false),
-		syncPassphrase:      mygoui.NewSignal(""),
-		sttKeyDraft:         mygoui.NewSignal(""),
-		llmKeyDraft:         mygoui.NewSignal(""),
-		updateSnap:          mygoui.NewSignalFunc(initialUpdate, func(a, b updater.UpdateSnapshot) bool { return false }),
-		updateDismissed:     mygoui.NewSignal(""),
-		lastLibRev:          initial.LibraryRevision,
-		hasLibRev:           true,
+		ctrl:                 ctrl,
+		tr:                   tr,
+		opts:                 opts,
+		perms:                perms,
+		uiCtx:                uiCtx,
+		ctx:                  ctx,
+		cancel:               cancel,
+		toasts:               mygoui.NewSignalFunc([]mainToast(nil), nil),
+		toastTimers:          make(map[string]func()),
+		snap:                 mygoui.NewSignalFunc(initial, func(a, b domain.AppSnapshot) bool { return false }),
+		page:                 mygoui.NewSignal(startPage),
+		settingsTab:          mygoui.NewSignal(0),
+		onboardingStep:       mygoui.NewSignal(0),
+		permStatus:           mygoui.NewSignal(initial.Permissions),
+		stats:                mygoui.NewSignal(domain.HistoryStats{}),
+		recentHistory:        mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
+		historyList:          mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
+		historyTotal:         mygoui.NewSignal(0),
+		historyQuery:         mygoui.NewSignal(""),
+		playingAudioID:       mygoui.NewSignal(int64(0)),
+		scenes:               mygoui.NewSignalFunc([]domain.Scene(nil), nil),
+		appStyles:            mygoui.NewSignalFunc([]domain.AppStyleRule(nil), nil),
+		audioDevs:            mygoui.NewSignalFunc([]domain.AudioDevice(nil), nil),
+		audioDevsLoaded:      mygoui.NewSignal(false),
+		phoneState:           mygoui.NewSignalFunc(initialPhone, nil),
+		phoneDevices:         mygoui.NewSignalFunc([]phonemic.Device(nil), slices.Equal[[]phonemic.Device]),
+		phoneBusy:            mygoui.NewSignal(false),
+		micTesting:           mygoui.NewSignal(false),
+		micLevel:             mygoui.NewSignal(float32(0)),
+		micPeak:              mygoui.NewSignal(float32(0)),
+		micTestErr:           mygoui.NewSignal(""),
+		continuityScanning:   mygoui.NewSignal(false),
+		continuityHasReport:  mygoui.NewSignal(false),
+		continuityReport:     mygoui.NewSignalFunc(ContinuityScanReport{}, func(a, b ContinuityScanReport) bool { return false }),
+		continuityErr:        mygoui.NewSignal(""),
+		settingsDraft:        mygoui.NewSignalFunc(initial.Settings, func(a, b domain.Settings) bool { return false }),
+		settingsDirty:        mygoui.NewSignal(false),
+		settingsRevision:     mygoui.NewSignal(0),
+		cloudSTTKeysExpanded: mygoui.NewSignal(false),
+		syncBusy:             mygoui.NewSignal(false),
+		syncPassphrase:       mygoui.NewSignal(""),
+		sttKeyDraft:          mygoui.NewSignal(""),
+		llmKeyDraft:          mygoui.NewSignal(""),
+		updateSnap:           mygoui.NewSignalFunc(initialUpdate, func(a, b updater.UpdateSnapshot) bool { return false }),
+		updateDismissed:      mygoui.NewSignal(""),
+		lastLibRev:           initial.LibraryRevision,
+		hasLibRev:            true,
 	}
 
 	s.lang = mygoui.NewMemo(func() domain.Language {
@@ -408,7 +527,12 @@ func (s *appState) mount() {
 			s.clearSecretDrafts()
 		}
 	})
-	watchChange(s.settingsTab.Get, func(int) { s.clearSecretDrafts() })
+	watchChange(s.settingsTab.Get, func(tab int) {
+		s.clearSecretDrafts()
+		if tab != 1 {
+			s.cloudSTTKeysExpanded.Set(false)
+		}
+	})
 
 	mygoui.Watch(s.theme.Get, func(th, prev domain.Theme) {
 		applyWindowTheme(s.uiCtx, th)
@@ -577,7 +701,7 @@ func (s *appState) TPeek(key string, args ...any) string {
 	return t(s.tr, s.lang.Peek(), key, args...)
 }
 
-func (s *appState) copyText(text string) {
+func (s *appState) writeClipboard(text string) {
 	if text == "" {
 		return
 	}
@@ -586,7 +710,64 @@ func (s *appState) copyText(text string) {
 	} else if s.uiCtx != nil {
 		s.uiCtx.WriteClipboard(text)
 	}
+}
+
+func (s *appState) copyText(text string) {
+	if text == "" {
+		return
+	}
+	s.writeClipboard(text)
 	s.toast(s.TPeek("history.copied"))
+}
+
+// launchAgentOrFallback launches the configured local Agent CLI, or gently falls
+// back to copying the prompt (and optionally opening ~/.mypeless/) without ever
+// showing a red error toast.
+func (s *appState) launchAgentOrFallback(lang domain.Language, req agentcli.LaunchRequest, openProfileDir bool) {
+	fallback := func() {
+		s.writeClipboard(req.Prompt)
+		if openProfileDir && s.opts.Profile != nil {
+			s.toast(t(s.tr, lang, "settings.agentCli.fallbackCopiedAndOpened"))
+		} else {
+			s.toast(t(s.tr, lang, "settings.agentCli.fallbackCopied"))
+		}
+	}
+	if s.opts.AgentCLI == nil {
+		if openProfileDir && s.opts.Profile != nil {
+			s.runAsync(func() { _ = s.opts.Profile.OpenDir() })
+		}
+		fallback()
+		return
+	}
+	cfg := s.settingsDraft.Peek().AgentCLI
+	s.runAsync(func() {
+		res := s.opts.AgentCLI.Launch(s.ctx, cfg, req)
+		if !res.Launched && !res.FallbackCopy && res.Reason == "busy" {
+			s.post(func() {
+				s.toast(t(s.tr, lang, "settings.profile.agentBusy"))
+			})
+			return
+		}
+		if res.FallbackCopy || !res.Launched {
+			if openProfileDir && s.opts.Profile != nil {
+				_ = s.opts.Profile.OpenDir()
+			}
+			s.post(fallback)
+			return
+		}
+		s.post(func() {
+			if strings.TrimSpace(res.Terminal) == "" && (cfg.LaunchMode == "" || cfg.LaunchMode == "app") {
+				s.toast(t(s.tr, lang, "settings.agentCli.launchedInAppToast",
+					agentCLIProviderShortName(res.AgentProvider),
+				))
+				return
+			}
+			s.toast(t(s.tr, lang, "settings.agentCli.launchedToast",
+				agentCLIProviderShortName(res.AgentProvider),
+				agentCLITerminalLabel(lang, res.Terminal),
+			))
+		})
+	})
 }
 
 func (s *appState) toast(msg string) {
@@ -958,6 +1139,13 @@ func (s *appState) openBluetoothSettings() {
 func (s *appState) openSettingsTab(tab int) {
 	s.settingsTab.Set(tab)
 	s.page.Set(PageSettings)
+}
+
+func (s *appState) openAIConfigTab(expandCloudSTT bool) {
+	if expandCloudSTT {
+		s.cloudSTTKeysExpanded.Set(true)
+	}
+	s.openSettingsTab(1)
 }
 
 func (s *appState) openMicSettings() {

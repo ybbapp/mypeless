@@ -296,8 +296,9 @@ func renderOnboardingSTTAndHotkey(
 			watchChange(baseURLSig.Get, func(v string) {
 				s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.BaseURL = strings.TrimSpace(v); return c })
 				s.settingsDirty.Set(true)
+				sttTestStatus.Set("")
 			})
-			renderOMLXPanel(s, lang, baseURLSig, nil, nil, nil, nil, nil, true)
+			renderOMLXPanel(s, lang, baseURLSig, nil, nil, sttTestStatus, sttTestOk, nil, true)
 		} else {
 			mygoui.Column().Style(subtleCardStyle, style.Gap(10)).Children(func() {
 				if modelOpts := sttModelOptions(prov); len(modelOpts) > 0 {

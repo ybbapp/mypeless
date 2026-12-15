@@ -16,6 +16,16 @@ const (
 )
 
 type HistoryEntry struct {
+	LLMModel           string  `json:"-"`
+	LLMInputTokens     int64   `json:"-"`
+	LLMCacheReadTokens int64   `json:"-"`
+	LLMOutputTokens    int64   `json:"-"`
+	LLMDurationMS      int64   `json:"-"`
+	LLMTokensPerSec    float64 `json:"-"`
+	LLMCostUSD         float64 `json:"-"`
+	LLMLocalFree       bool    `json:"-"`
+	LLMUnpriced        bool    `json:"-"`
+
 	ID            int64
 	CreatedAt     time.Time
 	RawText       string

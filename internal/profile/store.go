@@ -1,0 +1,207 @@
+package profile
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/stt"
+)
+
+type Summary struct {
+	Dir                                                      string
+	PolishActive                                             bool
+	PolishRuleLines                                          int
+	PinnedCount, CorrectionCount, BlockedCount, LearnedCount int
+	SceneFiles                                               []string
+	LoadedAt                                                 time.Time
+}
+
+type Store struct {
+	dir     string
+	mu      sync.Mutex
+	vocab   *stt.Vocabulary
+	files   map[string]os.FileInfo
+	summary Summary
+	global  string
+	rules   []rule
+}
+
+func NewStore(dir string) *Store {
+	if dir == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			dir = filepath.Join(home, ".mypeless")
+		}
+	}
+	return &Store{dir: dir, summary: Summary{Dir: dir}}
+}
+
+func (store *Store) Dir() string    { return store.dir }
+func (store *Store) OpenDir() error { return exec.Command("open", store.dir).Run() }
+
+func (store *Store) EnsureInitialized(polish string, vocab *stt.Vocabulary, rules []domain.AppStyleRule) error {
+	if store.dir == "" {
+		return os.ErrInvalid
+	}
+	if err := os.MkdirAll(filepath.Join(store.dir, "scenes"), 0700); err != nil {
+		return err
+	}
+	if strings.TrimSpace(polish) == "" {
+		polish = "保留原意和语气，修正口误与标点，不添加新信息。"
+	}
+	var snapshot stt.VocabularySnapshot
+	if vocab != nil {
+		snapshot = vocab.ExportSnapshot()
+	}
+	files := map[string]string{"AGENTS.md": guide, "polish.md": polish, "vocabulary.md": snapshot.Markdown("")}
+	for kind, body := range map[string]string{"code_comment": "保留代码标识符和路径。", "email": "段落清楚，礼貌简洁。", "social_reply": "保持自然口语。", "meeting_notes": "分点整理决定与待办。"} {
+		files["scenes/"+kind+".md"] = "---\nscene: " + kind + "\n---\n" + body + "\n"
+	}
+	for _, legacy := range rules {
+		app := strings.TrimSpace(legacy.BundleID)
+		if app == "" {
+			app = strings.TrimSpace(legacy.AppName)
+		}
+		if app == "" {
+			continue
+		}
+		slug := strings.Map(func(char rune) rune {
+			if unicode.IsLetter(char) || unicode.IsDigit(char) {
+				return unicode.ToLower(char)
+			}
+			return '-'
+		}, app)
+		name := fmt.Sprintf("scenes/%.40s-%d.md", slug, legacy.ID)
+		apps := fmt.Sprintf("  - %q", app)
+		if label := strings.TrimSpace(legacy.AppName); label != "" && label != app {
+			apps += fmt.Sprintf("\n  - %q", label)
+		}
+		files[name] = fmt.Sprintf("---\nscene: %q\napps:\n%s\nenabled: %t\n---\n%s\n", legacy.SceneID, apps, legacy.Enabled, legacy.Instructions)
+	}
+	for name, text := range files {
+		file, err := os.OpenFile(filepath.Join(store.dir, name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if os.IsExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		_, err = file.WriteString(text)
+		closeErr := file.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+	if vocab != nil {
+		if err := vocab.BindMarkdown(filepath.Join(store.dir, "vocabulary.md")); err != nil {
+			return err
+		}
+	}
+	store.mu.Lock()
+	store.vocab = vocab
+	store.mu.Unlock()
+	_, err := store.Reload()
+	return err
+}
+
+func (store *Store) Summary() Summary {
+	summary, _ := store.Reload()
+	return summary
+}
+
+func (store *Store) Reload() (Summary, error) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	err := store.reload()
+	summary := store.summary
+	summary.SceneFiles = slices.Clone(summary.SceneFiles)
+	return summary, err
+}
+
+func (store *Store) reload() error {
+	if store.dir == "" {
+		return os.ErrInvalid
+	}
+	if store.vocab != nil {
+		if err := store.vocab.SyncFromMarkdown(); err != nil {
+			return err
+		}
+	}
+	entries, err := os.ReadDir(filepath.Join(store.dir, "scenes"))
+	if err != nil {
+		return err
+	}
+	names := []string{"polish.md", "vocabulary.md"}
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".md") {
+			names = append(names, "scenes/"+entry.Name())
+		}
+	}
+	files := make(map[string]os.FileInfo, len(names))
+	changed := store.files == nil
+	for _, name := range names {
+		info, err := os.Stat(filepath.Join(store.dir, name))
+		if os.IsNotExist(err) && (name == "polish.md" || name == "vocabulary.md") {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		old := store.files[name]
+		if old == nil || !os.SameFile(old, info) || !old.ModTime().Equal(info.ModTime()) || old.Size() != info.Size() {
+			changed = true
+		}
+		files[name] = info
+	}
+	if !changed && len(files) == len(store.files) {
+		return nil
+	}
+	summary := Summary{Dir: store.dir, LoadedAt: time.Now()}
+	var global string
+	var rules []rule
+	for _, name := range names {
+		if files[name] == nil {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(store.dir, name))
+		if err != nil {
+			return err
+		}
+		switch name {
+		case "polish.md":
+			global = strings.TrimSpace(string(data))
+			summary.PolishActive = global != ""
+			for line := range strings.SplitSeq(global, "\n") {
+				if strings.TrimSpace(line) != "" {
+					summary.PolishRuleLines++
+				}
+			}
+		case "vocabulary.md":
+			words := stt.ParseVocabularyMarkdown(string(data))
+			summary.PinnedCount, summary.CorrectionCount = len(words.Pinned), len(words.Corrections)
+			summary.BlockedCount, summary.LearnedCount = len(words.Blocked), len(words.Learned)
+		default:
+			base := filepath.Base(name)
+			summary.SceneFiles = append(summary.SceneFiles, base)
+			parsed, err := parseRule(base, string(data))
+			if err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+			if parsed.enabled {
+				rules = append(rules, parsed)
+			}
+		}
+	}
+	store.summary, store.files, store.global, store.rules = summary, files, global, rules
+	return nil
+}

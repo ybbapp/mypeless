@@ -19,6 +19,10 @@ func (s *SQLiteStore) Seen(ctx context.Context, device string, seq int64, hash s
 }
 
 func (s *SQLiteStore) Receive(ctx context.Context, device string, seq int64, hash string, event Event, local bool, check ...func(domain.HotkeyConfig) error) (bool, error) {
+	return s.receive(ctx, device, seq, hash, event, local, nil, check...)
+}
+
+func (s *SQLiteStore) receive(ctx context.Context, device string, seq int64, hash string, event Event, local bool, apply func() error, check ...func(domain.HotkeyConfig) error) (bool, error) {
 	var paths []string
 	changed := false
 	err := s.write(ctx, func(tx *sql.Tx) error {
@@ -69,10 +73,17 @@ func (s *SQLiteStore) Receive(ctx context.Context, device string, seq int64, has
 				return err
 			}
 			count, err := result.RowsAffected()
-			if err != nil || count == 0 {
+			if err != nil {
 				return err
 			}
+			if count == 0 {
+				break
+			}
 		}
+		if changed && apply != nil {
+			return apply()
+		}
+		return nil
 	})
 	if err == nil && len(paths) > 0 {
 		go s.removeAudioFiles(paths...)
@@ -100,6 +111,12 @@ func applyEvent(ctx context.Context, tx *sql.Tx, event Event, paths *[]string) (
 		return false, nil
 	}
 	switch event.Kind {
+	case "profile_put", "profile_delete":
+		var content []byte
+		content, err = profileContent(event)
+		if err == nil {
+			err = saveProfileHash(tx, event.Key, content, event.Kind == "profile_delete")
+		}
 	case "setting":
 		err = applySetting(ctx, tx, event)
 	case "secret_upsert", "secret_delete":

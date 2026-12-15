@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/ybbapp/mypeless/internal/agentcli"
 	"github.com/ybbapp/mypeless/internal/audio"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/hotkey"
@@ -18,6 +19,8 @@ import (
 	"github.com/ybbapp/mypeless/internal/native"
 	"github.com/ybbapp/mypeless/internal/phonemic"
 	"github.com/ybbapp/mypeless/internal/pipeline"
+	"github.com/ybbapp/mypeless/internal/pricing"
+	"github.com/ybbapp/mypeless/internal/profile"
 	"github.com/ybbapp/mypeless/internal/screen"
 	"github.com/ybbapp/mypeless/internal/storage"
 	"github.com/ybbapp/mypeless/internal/stt"
@@ -110,16 +113,33 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		vocabulary = words
 		vocabStore = words
 	}
-	engine := cloudsync.NewEngine(store, cloudsync.NewFS(""), secrets)
+	profileStore := profile.NewStore("")
+	settings, settingsErr := store.LoadSettings(ctx)
+	rules, rulesErr := store.ListAppStyleRules(ctx)
+	if settingsErr != nil || rulesErr != nil || vocabStore == nil {
+		log.Printf("skip profile migration: settings=%v rules=%v vocabulary available=%t", settingsErr, rulesErr, vocabStore != nil)
+		profileStore = nil
+	} else if err := profileStore.EnsureInitialized(settings.PolishInstructions, vocabStore, rules); err != nil {
+		log.Printf("profile unavailable: %v", err)
+	}
+	engine := cloudsync.NewEngine(store, cloudsync.NewFS(""), secrets, cloudsync.WithProfile(profileStore))
+	agentMgr := agentcli.NewManager()
+	agentRunner := agentMgr.Runner()
 	ctrl := pipeline.NewController(pipeline.Deps{
+		Usage:          store,
+		Pricing:        agentRunner.PricingCatalog(),
+		Profile:        profileStore,
 		Vocabulary:     vocabulary,
 		TailDrainDelay: 150 * time.Millisecond,
 		Store:          store, Secrets: secrets,
-		Audio:            phonemic.NewRouterRecorder(localAudio, phoneMic),
-		Hotkeys:          hotkey.NewManager(),
-		Native:           bridge,
-		STT:              stt.NewRegistry(secrets),
-		LLM:              llm.NewOpenAIClient(secrets),
+		Audio:   phonemic.NewRouterRecorder(localAudio, phoneMic),
+		Hotkeys: hotkey.NewManager(),
+		Native:  bridge,
+		STT:     stt.NewRegistry(secrets),
+		LLM: llm.NewOpenAIClient(secrets, llm.WithOMLXMode(func(ctx context.Context) string {
+			current, _ := store.LoadSettings(ctx)
+			return current.STT.OMLXMode
+		})),
 		SaveHistoryAudio: historyAudio.Save,
 		OnOpenAtLoginChanged: func(enabled bool) error {
 			return setOpenAtLogin(app, enabled)
@@ -183,17 +203,44 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	localMonitor := audio.NewLevelMonitor()
 	micMonitor := phonemic.NewRouterLevelMonitor(localMonitor, phoneMic)
 	historyPlayer := audio.NewPlayer()
+	omlxMgr := stt.NewOMLXManager(secrets)
+	agentRunner.OnUsage = func(state agentcli.RunState) {
+		record := state.Record()
+		event := domain.UsageEvent{CreatedAt: state.FinishedAt, Feature: domain.UsageFeatureMaintenance, Trigger: state.Trigger, Provider: state.AgentProvider, DurationMS: record.DurationMS, TokensPerSec: record.TokensPerSec}
+		var usage pricing.TokenUsage
+		var cost pricing.CostEstimate
+		if state.Usage != nil {
+			usage = *state.Usage
+			event.Model = usage.Model
+		}
+		if state.Cost != nil {
+			cost = *state.Cost
+		}
+		pricing.ApplyUsage(&event, usage, cost)
+		if _, err := store.RecordUsage(context.WithoutCancel(ctx), event); err != nil {
+			log.Printf("record maintenance usage: %v", err)
+		}
+	}
 	app.OnBeforeQuit(func(*mygo.QuitEvent) {
+		agentRunner.Cancel()
+		omlxMgr.Close()
 		micMonitor.Stop()
 		historyPlayer.Stop()
 	})
+	var profileSvc ui.ProfileService
+	if profileStore != nil {
+		profileSvc = profileStore
+	}
 	opts := ui.MainWindowOptions(ctrl, tr, ui.MainViewOptions{
 		Navigator:          navigator,
 		PermissionService:  ui.NewPermissionFlowService(ctrl),
 		MicMonitor:         micMonitor,
 		HistoryAudioPlayer: historyPlayer,
 		PhoneMic:           phoneMic,
-		OMLX:               stt.NewOMLXManager(secrets),
+		OMLX:               omlxMgr,
+		Profile:            profileSvc,
+		AgentCLI:           ui.NewAgentCLIAdapter(agentMgr, agentRunner),
+		UsageSummary:       store.UsageSummary,
 		WatchAudioDevices: func(watchCtx context.Context) <-chan struct{} {
 			return watchMicrophones(watchCtx, audio.WatchDevices(watchCtx), phoneMic.WatchDevices(watchCtx))
 		},
@@ -261,6 +308,65 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	app.OnSecondInstance(func([]string, string) { showMain() })
 
 	startHotkeys()
+	agentcli.NewScheduler(agentcli.ScheduleDeps{
+		TodayCloudCostUSD: store.TodayCloudCostUSD,
+		Runner:            agentRunner,
+		LoadSettings:      func(context.Context) (domain.Settings, error) { return ctrl.Snapshot().Settings, nil },
+		CountNewHistory: func(c context.Context, sinceUnix int64) (int, error) {
+			query := domain.HistoryQuery{Limit: 1}
+			if sinceUnix > 0 {
+				query.From = time.Unix(sinceUnix+1, 0).UTC()
+			}
+			page, err := store.SearchHistory(c, query)
+			if err != nil {
+				return 0, err
+			}
+			return page.Total, nil
+		},
+		IsBusy: func() bool {
+			return ctrl.Snapshot().Capsule.Phase == domain.CapsuleListening
+		},
+		BuildRequest: func(cfg domain.Settings) agentcli.LaunchRequest {
+			lang := cfg.Language
+			if lang == "" {
+				lang = domain.LanguageEnglish
+			}
+			workDir := ""
+			prompt := profile.AgentMaintenancePrompt(lang)
+			if profileStore != nil {
+				workDir = profileStore.Dir()
+				prompt = profileStore.AgentMaintenancePrompt(lang)
+			}
+			return agentcli.LaunchRequest{
+				Title:   tr.T(lang, "settings.profile.agentTitle"),
+				WorkDir: workDir,
+				Prompt:  prompt,
+			}
+		},
+		OnCompleted: func(c context.Context, state agentcli.RunState) {
+			if profileStore != nil {
+				if _, err := profileStore.Reload(); err != nil {
+					log.Printf("reload profile after scheduled maintenance: %v", err)
+				}
+			}
+			if cur, err := store.LoadSettings(c); err == nil {
+				finished := state.FinishedAt
+				if finished.IsZero() {
+					finished = time.Now()
+				}
+				cur.ProfileMaintenance.LastRunAt = finished.Unix()
+				cur.ProfileMaintenance.LastRunSummary = state.Summary
+				if err := ctrl.UpdateSettings(c, cur); err != nil {
+					log.Printf("persist profile maintenance state: %v", err)
+				}
+			}
+			if ctrl.Snapshot().Settings.Sync.Enabled {
+				if err := ctrl.TriggerSyncNow(c); err != nil {
+					log.Printf("sync profile after scheduled maintenance: %v", err)
+				}
+			}
+		},
+	}).Start(ctx)
 	go func() {
 		if err := phoneMic.Connect(""); err != nil {
 			log.Printf("auto-start phone microphone room: %v", err)
@@ -268,6 +374,19 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	}()
 	if !ctrl.Snapshot().Settings.StartMinimized {
 		showMain()
+	}
+	if speech := ctrl.Snapshot().Settings.STT; speech.Provider == domain.STTOMLX && speech.OMLXMode == "managed" {
+		go func() {
+			if !omlxMgr.ManagedConfig().AutoStart {
+				return
+			}
+			status := omlxMgr.Detect(ctx, "", speech.CredentialKey)
+			if status.CLIPath != "" && !status.ManagedRunning {
+				if _, err := omlxMgr.StartManagedServer(ctx); err != nil {
+					log.Printf("auto-start managed oMLX: %v", err)
+				}
+			}
+		}()
 	}
 	return nil
 }

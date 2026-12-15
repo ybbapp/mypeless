@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,7 +30,8 @@ const (
 // OMLX transcribes locally with open-source MLX speech models served by oMLX.
 type OMLX struct {
 	cloudEngine
-	homeDir func() (string, error)
+	homeDir        func() (string, error)
+	streamInterval time.Duration
 }
 
 // NewOMLX creates a local oMLX speech engine.
@@ -63,11 +66,6 @@ func (e *OMLX) omlxDir() string {
 	return filepath.Join(home, ".omlx")
 }
 
-func (e *OMLX) defaultBaseURL() string {
-	port := readOMLXPort(e.omlxDir())
-	return fmt.Sprintf("http://127.0.0.1:%d/v1", port)
-}
-
 func readOMLXPort(omlxDir string) int {
 	if omlxDir == "" {
 		return omlxDefaultPort
@@ -98,22 +96,45 @@ func readLocalOMLXAPIKey(omlxDir string) string {
 	return strings.TrimSpace(string(raw))
 }
 
+func LocalOMLX() (managed OMLXManagedConfig, port int, key func() string) {
+	dir := (&OMLX{}).omlxDir()
+	cfg, err := readManagedFile(filepath.Dir(dir))
+	if err == nil && cfg.Port > 0 && cfg.Port <= 65535 && strings.TrimSpace(cfg.APIKey) != "" {
+		managed = cfg
+	}
+	return managed, readOMLXPort(dir), func() string { return readLocalOMLXAPIKey(dir) }
+}
+
 func (e *OMLX) connection(ctx context.Context, config domain.STTConfig) (*url.URL, http.Header, error) {
-	base, err := parseEndpoint(config.BaseURL, e.defaultBaseURL())
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	dir := e.omlxDir()
+	port := readOMLXPort(dir)
+	managed, managedErr := readManaged(filepath.Dir(dir))
+	fallback := omlxURL(port)
+	if config.OMLXMode == "managed" && strings.TrimSpace(config.BaseURL) == "" {
+		if managedErr != nil {
+			return nil, nil, fmt.Errorf("oMLX: managed configuration unavailable: %w", managedErr)
+		}
+		fallback = omlxURL(managed.Port)
+	}
+	base, err := parseEndpoint(config.BaseURL, fallback)
 	if err != nil {
 		return nil, nil, err
 	}
+	if managedErr == nil && isLoopback(base) && base.Port() == strconv.Itoa(managed.Port) {
+		return base, bearer(managed.APIKey), nil
+	}
+	config.CredentialKey = configValue(config.CredentialKey, "stt.omlx")
 	key, err := e.credential(ctx, config, true)
 	if err != nil {
 		return nil, nil, err
 	}
-	if key == "" && isLoopback(base) {
-		key = readLocalOMLXAPIKey(e.omlxDir())
+	if key == "" && isLoopback(base) && base.Port() == strconv.Itoa(port) {
+		key = readLocalOMLXAPIKey(dir)
 	}
-	if key == "" {
-		return base, authHeader(""), nil
-	}
-	return base, authHeader("Bearer " + key), nil
+	return base, bearer(key), nil
 }
 
 func omlxModelSupportsPrompt(model string) bool {
@@ -206,18 +227,77 @@ func (e *OMLX) transcribeWAV(ctx context.Context, endpoint *url.URL, headers htt
 	_ = form.Close()
 
 	var result struct {
-		Text     string `json:"text"`
-		Language string `json:"language"`
+		Text     *string `json:"text"`
+		Language string  `json:"language"`
 	}
-	resp, err := e.request(ctx, http.MethodPost, endpoint, headers, form.FormDataContentType(), &body)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), &body)
 	if err != nil {
-		return domain.Transcription{}, err
+		return domain.Transcription{}, fmt.Errorf("oMLX: invalid speech request")
+	}
+	req.Header = headers.Clone()
+	req.Header.Set("Content-Type", form.FormDataContentType())
+	resp, err := e.client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return domain.Transcription{}, ctx.Err()
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return domain.Transcription{}, fmt.Errorf("oMLX: %w", context.DeadlineExceeded)
+		}
+		return domain.Transcription{}, fmt.Errorf("oMLX: could not reach speech service")
 	}
 	defer resp.Body.Close()
-	if err := e.decode(ctx, resp, &result); err != nil {
-		return domain.Transcription{}, err
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			return domain.Transcription{}, fmt.Errorf("oMLX: missing or invalid API Key (HTTP %d): %w", resp.StatusCode, domain.ErrInvalidConfig)
+		}
+		if detail := extractOMLXErrorDetail(errBody); detail != "" {
+			return domain.Transcription{}, fmt.Errorf("oMLX: HTTP %d: %s", resp.StatusCode, detail)
+		}
+		return domain.Transcription{}, &speechHTTPError{provider: e.Name(), status: resp.StatusCode}
 	}
-	return transcription(result.Text, configValue(result.Language, language))
+	if err := decodeOMLX(resp, &result); err != nil || result.Text == nil {
+		if ctx.Err() != nil {
+			return domain.Transcription{}, ctx.Err()
+		}
+		media, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
+		return domain.Transcription{}, fmt.Errorf("oMLX: invalid transcription JSON (HTTP %d, Content-Type: %.80s)", resp.StatusCode, media)
+	}
+	return transcription(*result.Text, configValue(result.Language, language))
+}
+
+func extractOMLXErrorDetail(raw []byte) string {
+	var payload struct {
+		Detail string `json:"detail"`
+		Error  *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(raw, &payload) != nil {
+		return ""
+	}
+	msg := strings.TrimSpace(payload.Detail)
+	if msg == "" && payload.Error != nil {
+		msg = strings.TrimSpace(payload.Error.Message)
+	}
+	if msg == "" {
+		return ""
+	}
+	msg = strings.Join(strings.Fields(msg), " ")
+	runes := []rune(msg)
+	if len(runes) > 240 {
+		msg = string(runes[:240]) + "..."
+	}
+	return msg
+}
+
+func omlxRequestError(err error) error {
+	var failure *speechHTTPError
+	if errors.As(err, &failure) && (failure.status == 401 || failure.status == 403) {
+		return fmt.Errorf("oMLX: missing or invalid API Key (HTTP %d): %w", failure.status, domain.ErrInvalidConfig)
+	}
+	return err
 }
 
 func (e *OMLX) TestConnection(ctx context.Context, config domain.STTConfig) error {
@@ -225,21 +305,16 @@ func (e *OMLX) TestConnection(ctx context.Context, config domain.STTConfig) erro
 	if err != nil {
 		return err
 	}
-	var modelsResp struct {
-		Data []struct {
-			ID        string `json:"id"`
-			ModelType string `json:"model_type"`
-		} `json:"data"`
-	}
-	if err := e.jsonRequest(ctx, http.MethodGet, endpointAt(base, "/v1", openAIRoute, "/models"), headers, nil, &modelsResp); err != nil {
-		return err
+	models, err := e.models(ctx, base, headers)
+	if err != nil {
+		return omlxRequestError(err)
 	}
 	model := strings.TrimSpace(config.Model)
 	if model == "" {
 		return nil
 	}
 	found := false
-	for _, m := range modelsResp.Data {
+	for _, m := range models {
 		if strings.EqualFold(strings.TrimSpace(m.ID), model) {
 			found = true
 			break
