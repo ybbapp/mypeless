@@ -148,9 +148,12 @@ func (store *Store) reload() error {
 		}
 	}
 	files := make(map[string]os.FileInfo, len(names))
-	changed := len(names) != len(store.files)
+	changed := store.files == nil
 	for _, name := range names {
 		info, err := os.Stat(filepath.Join(store.dir, name))
+		if os.IsNotExist(err) && (name == "polish.md" || name == "vocabulary.md") {
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -160,13 +163,16 @@ func (store *Store) reload() error {
 		}
 		files[name] = info
 	}
-	if !changed {
+	if !changed && len(files) == len(store.files) {
 		return nil
 	}
 	summary := Summary{Dir: store.dir, LoadedAt: time.Now()}
 	var global string
 	var rules []rule
 	for _, name := range names {
+		if files[name] == nil {
+			continue
+		}
 		data, err := os.ReadFile(filepath.Join(store.dir, name))
 		if err != nil {
 			return err

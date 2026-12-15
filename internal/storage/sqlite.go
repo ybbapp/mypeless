@@ -184,6 +184,9 @@ var migrations = []migration{
 		`ALTER TABLE sync_credentials ADD COLUMN key_id TEXT DEFAULT ''`,
 		`CREATE TABLE sync_rejected(entity TEXT PRIMARY KEY)`,
 	}},
+	{version: 5, stmts: []string{
+		`CREATE TABLE IF NOT EXISTS sync_profile_files(rel_path TEXT PRIMARY KEY, sha256 TEXT NOT NULL DEFAULT '', deleted INTEGER NOT NULL DEFAULT 0)`,
+	}},
 }
 
 func (s *SQLiteStore) migrate(ctx context.Context) error {

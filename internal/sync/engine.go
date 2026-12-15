@@ -16,6 +16,7 @@ import (
 )
 
 type Engine struct {
+	profile       ProfileSyncStore
 	cycleMu       sync.Mutex
 	cycle         context.Context
 	cancel        context.CancelFunc
@@ -32,8 +33,15 @@ type Engine struct {
 	settingsGuard sync.Locker
 }
 
-func NewEngine(store *storage.SQLiteStore, transport Transport, secrets domain.SecretStore) *Engine {
+type Option func(*Engine)
+
+func NewEngine(store *storage.SQLiteStore, transport Transport, secrets domain.SecretStore, options ...Option) *Engine {
 	engine := &Engine{store: store, transport: transport, secrets: secrets, wake: make(chan struct{}, 1)}
+	for _, option := range options {
+		if option != nil {
+			option(engine)
+		}
+	}
 	engine.ResetCycle()
 	return engine
 }
@@ -297,6 +305,7 @@ func (engine *Engine) run(ctx context.Context, pass string, create bool) (err er
 	}
 	status.Joined = true
 	peers := map[string]bool{}
+	var profiles []envelope
 	var firstErr error
 	for _, path := range files {
 		if err = ctx.Err(); err != nil {
@@ -362,6 +371,12 @@ func (engine *Engine) run(ctx context.Context, pass string, create bool) (err er
 				return err
 			}
 		}
+		if packet.Block.Event.Kind == "profile_sealed" {
+			if engine.profile != nil {
+				profiles = append(profiles, packet)
+			}
+			continue
+		}
 		applied, applyErr := engine.receive(ctx, generation, packet)
 		if applyErr != nil {
 			firstErr = applyErr
@@ -383,12 +398,15 @@ func (engine *Engine) run(ctx context.Context, pass string, create bool) (err er
 		firstErr = ErrDownloading
 	}
 	if firstErr == nil || !create {
-		if err = engine.credentials(ctx, info, files, vaults, pass, create, status); err != nil {
+		if err = engine.credentials(ctx, info, files, vaults, pass, create, status, profiles, &changed); err != nil {
 			firstErr = err
 		}
 	}
 	for {
 		more, lookup := engine.store.PublishNext(ctx, func(seq int64, event storage.Event) error {
+			if strings.HasPrefix(event.Kind, "profile_") && event.Kind != "profile_sealed" {
+				return ErrInvalid
+			}
 			current, lookup := engine.store.LoadSettings(ctx)
 			if lookup != nil {
 				return lookup

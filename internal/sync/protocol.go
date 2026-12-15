@@ -11,10 +11,12 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ybbapp/mypeless/internal/profile/syncpath"
 	"github.com/ybbapp/mypeless/internal/storage"
 )
 
 const maxBytes = 8 << 20
+const maxSealedProfileBytes = 8*syncpath.MaxBytes + 4096
 const vaultDir = "v1/vaults/"
 const cryptoDir = "v1/crypto/"
 
@@ -93,6 +95,11 @@ func decode(path, vault string, data []byte) (envelope, error) {
 	hash, err := digest(block)
 	if err != nil || hash != packet.SHA256 || block.path(hash) != path || block.Version != 1 || vault != "" && block.Vault != vault || !validID(block.Vault) || !validID(block.Writer) || block.Seq < 1 || !validID(event.Device) || !storage.ValidCounter(event.Counter) || event.Key == "" {
 		return packet, ErrInvalid
+	}
+	if strings.HasPrefix(event.Kind, "profile_") {
+		if event.Kind != "profile_sealed" || event.Key != "markdown" || !validID(event.KeyID) || len(event.Data) == 0 || len(event.Data) > maxSealedProfileBytes {
+			return packet, ErrInvalid
+		}
 	}
 	if strings.HasPrefix(event.Kind, "secret_") {
 		var ciphertext []byte

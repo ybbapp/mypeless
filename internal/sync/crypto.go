@@ -103,7 +103,7 @@ func (engine *Engine) reconcileCredentials(ctx context.Context) error {
 	return nil
 }
 
-func (engine *Engine) credentials(ctx context.Context, info storage.SyncInfo, files []string, vaults map[string]bool, pass string, create bool, status *domain.SyncSnapshot) error {
+func (engine *Engine) credentials(ctx context.Context, info storage.SyncInfo, files []string, vaults map[string]bool, pass string, create bool, status *domain.SyncSnapshot, profiles []envelope, changed *bool) error {
 	engine.secretMu.Lock()
 	defer engine.secretMu.Unlock()
 	if err := engine.reconcileCredentials(ctx); err != nil {
@@ -134,6 +134,11 @@ func (engine *Engine) credentials(ctx context.Context, info storage.SyncInfo, fi
 	}
 	status.CredentialState = domain.CredentialSyncNeedsUnlock
 	var problem error
+	for _, packet := range profiles {
+		if _, ok := headers[packet.Block.Event.KeyID]; !ok {
+			problem = ErrDownloading
+		}
+	}
 	for _, candidate := range candidates {
 		if _, ok := headers[candidate.KeyID]; !ok {
 			problem = ErrDownloading
@@ -258,7 +263,15 @@ func (engine *Engine) credentials(ctx context.Context, info storage.SyncInfo, fi
 	} else if len(boxes) < len(headers) {
 		status.LastErrorKey = "sync.additionalPassphrase"
 	}
-	return engine.syncSlots(ctx, changes, candidates, headers, boxes, primary, problem)
+	err = engine.syncSlots(ctx, changes, candidates, headers, boxes, primary, problem)
+	if engine.profile != nil && status.CredentialState == domain.CredentialSyncUnlocked {
+		applied, profileErr := engine.syncProfiles(ctx, profiles, headers, boxes, primary)
+		*changed = *changed || applied
+		if err == nil {
+			err = profileErr
+		}
+	}
+	return err
 }
 
 func (engine *Engine) syncSlots(ctx context.Context, changes map[string]storage.CredentialChange, candidates []storage.Event, headers map[string]cryptoHeader, boxes map[string]cipher.AEAD, primary cryptoHeader, problem error) error {
