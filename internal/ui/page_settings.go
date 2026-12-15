@@ -6,6 +6,7 @@ import (
 	"log"
 	"math"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
@@ -621,6 +622,27 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 	summaryLoaded := mygoui.NewSignal(s.opts.Profile == nil)
 	vocabRevision := mygoui.NewSignal(0)
 
+	initRun := agentcli.RunState{Status: "idle"}
+	if s.opts.AgentCLI != nil {
+		initRun = s.opts.AgentCLI.RunState()
+	}
+	runStateSig := mygoui.NewSignal(&initRun)
+	historySig := mygoui.NewSignalFunc([]agentcli.MaintenanceRecord(nil), nil)
+	logsExpanded := mygoui.NewSignal(false)
+
+	getRunState := func() agentcli.RunState {
+		if ptr := runStateSig.Get(); ptr != nil {
+			return *ptr
+		}
+		return agentcli.RunState{Status: "idle"}
+	}
+	peekRunState := func() agentcli.RunState {
+		if ptr := runStateSig.Peek(); ptr != nil {
+			return *ptr
+		}
+		return agentcli.RunState{Status: "idle"}
+	}
+
 	loadSummary := func(reload bool, notify bool) {
 		if s.opts.Profile == nil {
 			return
@@ -657,6 +679,85 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 		loadSummary(false, false)
 	}
 
+	if s.opts.AgentCLI != nil {
+		runCh := s.opts.AgentCLI.SubscribeRun(cardCtx)
+		if runCh != nil {
+			go func() {
+				var prevStatus string
+				for {
+					select {
+					case <-cardCtx.Done():
+						return
+					case next, ok := <-runCh:
+						if !ok {
+							return
+						}
+						st := next
+						finishedTransition := prevStatus == "running" && st.Status != "running" && st.Status != "idle" && st.Status != ""
+						prevStatus = st.Status
+						var hist []agentcli.MaintenanceRecord
+						if finishedTransition || st.Status != "running" {
+							hist = s.opts.AgentCLI.MaintenanceHistory()
+						}
+						s.post(func() {
+							if cardCtx.Err() != nil {
+								return
+							}
+							cp := st
+							runStateSig.Set(&cp)
+							if hist != nil || finishedTransition {
+								historySig.Set(hist)
+							}
+							if finishedTransition {
+								loadSummary(false, false)
+							}
+						})
+					}
+				}
+			}()
+		}
+		s.runAsync(func() {
+			hist := s.opts.AgentCLI.MaintenanceHistory()
+			s.post(func() {
+				if cardCtx.Err() != nil {
+					return
+				}
+				historySig.Set(hist)
+			})
+		})
+	}
+
+	draft := s.settingsDraft.Peek()
+	schedEnabledSig := mygoui.NewSignal(draft.ProfileMaintenance.Enabled)
+	intervalOpts := profileMaintenanceIntervalOptions(lang)
+	initInterval := strings.TrimSpace(draft.ProfileMaintenance.Interval)
+	if initInterval == "" {
+		initInterval = "daily"
+	}
+	schedIntervalSig := mygoui.NewSignal(labelForOption(intervalOpts, initInterval))
+
+	watchChange(schedEnabledSig.Get, func(enabled bool) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+			c.ProfileMaintenance.Enabled = enabled
+			if enabled && strings.TrimSpace(c.ProfileMaintenance.Interval) == "" {
+				c.ProfileMaintenance.Interval = "daily"
+			}
+			return c
+		})
+		s.settingsDirty.Set(true)
+	})
+	watchChange(schedIntervalSig.Get, func(lbl string) {
+		val, ok := valueForOption(intervalOpts, lbl)
+		if !ok {
+			return
+		}
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+			c.ProfileMaintenance.Interval = val
+			return c
+		})
+		s.settingsDirty.Set(true)
+	})
+
 	maintenancePrompt := func() string {
 		if s.opts.Profile != nil {
 			return s.opts.Profile.AgentMaintenancePrompt(lang)
@@ -686,8 +787,71 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 		vocabEditor = provider.Vocabulary()
 	}
 
+	startMaintenance := func() {
+		req := agentcli.LaunchRequest{
+			Title:   t(s.tr, lang, "settings.profile.agentTitle"),
+			WorkDir: profileDir(),
+			Prompt:  maintenancePrompt(),
+		}
+		cfg := s.settingsDraft.Peek().AgentCLI
+		mode := strings.ToLower(strings.TrimSpace(cfg.LaunchMode))
+		if mode != "" && mode != "app" {
+			s.launchAgentOrFallback(lang, req, true)
+			return
+		}
+		fallback := func() {
+			s.writeClipboard(req.Prompt)
+			if s.opts.Profile != nil {
+				s.toast(t(s.tr, lang, "settings.agentCli.fallbackCopiedAndOpened"))
+			} else {
+				s.toast(t(s.tr, lang, "settings.agentCli.fallbackCopied"))
+			}
+		}
+		if s.opts.AgentCLI == nil {
+			if s.opts.Profile != nil {
+				s.runAsync(func() { _ = s.opts.Profile.OpenDir() })
+			}
+			fallback()
+			return
+		}
+		s.runAsync(func() {
+			started, fallbackCopy := s.opts.AgentCLI.RunInApp(s.ctx, cfg, req, func(final agentcli.RunState) {
+				if s.opts.Profile != nil {
+					_, _ = s.opts.Profile.Reload()
+				}
+				if s.ctrl != nil && s.ctrl.Snapshot().Settings.Sync.Enabled {
+					syncCtx, syncCancel := context.WithTimeout(s.ctx, 15*time.Second)
+					_ = s.ctrl.TriggerSyncNow(syncCtx)
+					syncCancel()
+				}
+				hist := s.opts.AgentCLI.MaintenanceHistory()
+				s.post(func() {
+					if cardCtx.Err() != nil {
+						return
+					}
+					cp := final
+					runStateSig.Set(&cp)
+					historySig.Set(hist)
+					loadSummary(false, false)
+				})
+			})
+			if fallbackCopy {
+				if s.opts.Profile != nil {
+					_ = s.opts.Profile.OpenDir()
+				}
+				s.post(fallback)
+				return
+			}
+			if !started {
+				s.post(func() {
+					s.toast(t(s.tr, lang, "settings.profile.agentBusy"))
+				})
+			}
+		})
+	}
+
 	mygoui.Column().Style(cardStyle, style.Gap(10)).Children(func() {
-		// Top row: Rules & Vocabulary + ~/.mypeless/ path badge
+		// Layer 1: Summary + Action bar
 		mygoui.Row().Style(
 			style.Direction(style.Horizontal),
 			style.Align(style.Center),
@@ -699,7 +863,6 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 			statusBadge(dirBadgeText, toneNeutral)
 		})
 
-		// 1-line dynamic status summary
 		mygoui.Text(func() string {
 			if s.opts.Profile == nil {
 				return t(s.tr, lang, "settings.profile.uninitialized")
@@ -718,17 +881,11 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 			return t(s.tr, lang, "settings.profile.summaryInactive", sum.PinnedCount, sum.CorrectionCount, sum.LearnedCount, len(sum.SceneFiles))
 		}).Style(mutedTextStyle)
 
-		// Compact action bar
 		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
 			mygoui.PrimaryButton(t(s.tr, lang, "settings.profile.launchAgent")).
 				Label(t(s.tr, lang, "settings.profile.launchAgent")).
-				OnClick(func() {
-					s.launchAgentOrFallback(lang, agentcli.LaunchRequest{
-						Title:   t(s.tr, lang, "settings.profile.agentTitle"),
-						WorkDir: profileDir(),
-						Prompt:  maintenancePrompt(),
-					}, true)
-				})
+				Disabled(func() bool { return getRunState().Status == "running" }).
+				OnClick(startMaintenance)
 			openBtn := mygoui.Button(t(s.tr, lang, "settings.profile.openDir")).
 				Label(t(s.tr, lang, "settings.profile.openDir")).
 				OnClick(func() {
@@ -754,6 +911,69 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 			}
 		})
 
+		// Layer 2: Live Agent progress area (only visible while running or after completion)
+		mygoui.Show(func() bool {
+			st := getRunState().Status
+			return st == "running" || st == "succeeded" || st == "failed" || st == "cancelled"
+		}, func() {
+			mygoui.DynamicOn(func() string {
+				st := getRunState()
+				return fmt.Sprintf("%s|%s|%s|%s|%d|%d|%d|%s",
+					st.Status, st.AgentName, st.AgentProvider, st.LastLine,
+					st.RulesChanged, st.WordsChanged, len(st.LogLines), strings.Join(st.ChangedFiles, ","))
+			}, func(_ string) {
+				st := peekRunState()
+				renderAgentRunProgressStrip(s, lang, st, logsExpanded, func() {
+					if s.opts.AgentCLI != nil {
+						s.opts.AgentCLI.CancelRun()
+					}
+				})
+			})
+		})
+
+		// Layer 3: Scheduled maintenance + Maintenance history
+		mygoui.Divider()
+		mygoui.Row().Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Justify(style.SpaceBetween),
+			style.Gap(10),
+			style.Wrap(true),
+		).Children(func() {
+			mygoui.Switch(schedEnabledSig, t(s.tr, lang, "settings.profile.scheduledTitle")).
+				Label(t(s.tr, lang, "settings.profile.scheduledTitle"))
+			mygoui.Show(schedEnabledSig, func() {
+				mygoui.Select(schedIntervalSig, optionLabels(intervalOpts)).
+					Label(t(s.tr, lang, "settings.profile.scheduledInterval"))
+			})
+		})
+
+		mygoui.Show(func() bool { return len(historySig.Get()) > 0 }, func() {
+			mygoui.Column().Style(style.Gap(6)).Children(func() {
+				mygoui.Text(t(s.tr, lang, "settings.profile.historyTitle")).Style(smallLabelStyle)
+				mygoui.DynamicOn(func() string {
+					recs := historySig.Get()
+					var b strings.Builder
+					for i, r := range recs {
+						if i >= 5 {
+							break
+						}
+						fmt.Fprintf(&b, "%s|%s|%s|%d|%d|%s;", r.ID, r.Trigger, r.Status, r.RulesChanged, r.WordsChanged, strings.Join(r.ChangedFiles, ","))
+					}
+					return b.String()
+				}, func(_ string) {
+					recs := historySig.Peek()
+					now := s.opts.Now()
+					limit := min(len(recs), 5)
+					mygoui.Column().Style(style.Gap(4)).Children(func() {
+						for _, rec := range recs[:limit] {
+							renderMaintenanceHistoryRow(s, lang, rec, now)
+						}
+					})
+				})
+			})
+		})
+
 		// Compact quick-add vocabulary section (synced bidirectionally with vocabulary.md)
 		if vocabEditor != nil {
 			mygoui.Divider()
@@ -762,6 +982,168 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 					loadSummary(false, false)
 				}
 			})
+		}
+	})
+}
+
+func formatMaintenanceOutcome(tr *i18n.Translator, lang domain.Language, status string, rulesChanged, wordsChanged int) string {
+	switch status {
+	case "cancelled":
+		return t(tr, lang, "settings.profile.statusCancelled")
+	case "failed":
+		return t(tr, lang, "settings.profile.statusFailed")
+	case "skipped":
+		return t(tr, lang, "settings.profile.statusSkipped")
+	default:
+		if rulesChanged > 0 || wordsChanged > 0 {
+			return t(tr, lang, "settings.profile.updatedCounts", rulesChanged, wordsChanged)
+		}
+		return t(tr, lang, "settings.profile.noChanges")
+	}
+}
+
+func formatMaintenanceTimestamp(tr *i18n.Translator, lang domain.Language, at, now time.Time) string {
+	if at.IsZero() {
+		return ""
+	}
+	y1, m1, d1 := at.Date()
+	y2, m2, d2 := now.Date()
+	if y1 == y2 && m1 == m2 && d1 == d2 {
+		return at.Format("15:04")
+	}
+	yesterday := now.AddDate(0, 0, -1)
+	yy, ym, yd := yesterday.Date()
+	if y1 == yy && m1 == ym && d1 == yd {
+		return fmt.Sprintf("%s %s", t(tr, lang, "history.yesterday"), at.Format("15:04"))
+	}
+	if y1 == y2 {
+		return at.Format("01-02 15:04")
+	}
+	return at.Format("2006-01-02 15:04")
+}
+
+func renderAgentRunProgressStrip(s *appState, lang domain.Language, st agentcli.RunState, logsExpanded *mygoui.Signal[bool], onCancel func()) {
+	var badgeText string
+	var tone badgeTone
+	switch st.Status {
+	case "running":
+		name := strings.TrimSpace(st.AgentName)
+		if name == "" && strings.TrimSpace(st.AgentProvider) != "" {
+			name = agentCLIProviderShortName(st.AgentProvider)
+		}
+		if name != "" {
+			badgeText = t(s.tr, lang, "settings.profile.runningWithAgent", name)
+		} else {
+			badgeText = t(s.tr, lang, "settings.profile.running")
+		}
+		tone = toneInfo
+	case "succeeded":
+		outcome := formatMaintenanceOutcome(s.tr, lang, st.Status, st.RulesChanged, st.WordsChanged)
+		badgeText = t(s.tr, lang, "settings.profile.doneSummary", outcome)
+		tone = toneSuccess
+	case "cancelled":
+		badgeText = t(s.tr, lang, "settings.profile.doneCancelled")
+		tone = toneNeutral
+	default:
+		badgeText = t(s.tr, lang, "settings.profile.doneFailed")
+		tone = toneWarning
+	}
+
+	mygoui.Column().Style(subtleCardStyle, style.Gap(8)).Children(func() {
+		mygoui.Row().Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Justify(style.SpaceBetween),
+			style.Gap(8),
+			style.Wrap(true),
+		).Children(func() {
+			statusBadge(badgeText, tone)
+			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6)).Children(func() {
+				if len(st.LogLines) > 0 {
+					mygoui.Button(func() string {
+						if logsExpanded.Get() {
+							return t(s.tr, lang, "settings.profile.hideLogs")
+						}
+						return t(s.tr, lang, "settings.profile.showLogs")
+					}).Label(t(s.tr, lang, "settings.profile.toggleLogs")).OnClick(func() {
+						logsExpanded.Set(!logsExpanded.Peek())
+					})
+				}
+				if st.Status == "running" {
+					mygoui.Button(t(s.tr, lang, "settings.profile.stopAgent")).
+						Label(t(s.tr, lang, "settings.profile.stopAgent")).
+						Style(dangerButtonStyle).
+						OnClick(onCancel)
+				}
+			})
+		})
+
+		if st.Status == "running" {
+			mygoui.ProgressBar(-1.0)
+			line := strings.TrimSpace(st.LastLine)
+			if line == "" {
+				line = t(s.tr, lang, "settings.profile.startingAgent")
+			}
+			mygoui.Text(line).Style(mutedTextStyle, style.MaxLines(1))
+		} else if len(st.ChangedFiles) > 0 {
+			mygoui.Text(t(s.tr, lang, "settings.profile.changedFiles", strings.Join(st.ChangedFiles, ", "))).Style(mutedTextStyle, style.MaxLines(2))
+		} else if st.Status == "failed" && strings.TrimSpace(st.LastLine) != "" {
+			mygoui.Text(strings.TrimSpace(st.LastLine)).Style(mutedTextStyle, style.MaxLines(1))
+		}
+
+		if len(st.LogLines) > 0 {
+			mygoui.Show(logsExpanded, func() {
+				tail := st.LogLines
+				if len(tail) > 12 {
+					tail = tail[len(tail)-12:]
+				}
+				mygoui.Column().Style(
+					style.Padding(8, 10),
+					style.Radius(6),
+					style.BorderWidth(1),
+					style.BorderColor(style.Palette.Border),
+					style.Background(style.Palette.Background),
+					style.Gap(2),
+				).Children(func() {
+					for _, line := range tail {
+						mygoui.Text(line).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted), style.MaxLines(1))
+					}
+				})
+			})
+		}
+	})
+}
+
+func renderMaintenanceHistoryRow(s *appState, lang domain.Language, rec agentcli.MaintenanceRecord, now time.Time) {
+	at := rec.FinishedAt
+	if at.IsZero() {
+		at = rec.StartedAt
+	}
+	timeText := formatMaintenanceTimestamp(s.tr, lang, at, now)
+	triggerText := t(s.tr, lang, "settings.profile.triggerManual")
+	if strings.EqualFold(strings.TrimSpace(rec.Trigger), "scheduled") {
+		triggerText = t(s.tr, lang, "settings.profile.triggerScheduled")
+	}
+	outcome := formatMaintenanceOutcome(s.tr, lang, rec.Status, rec.RulesChanged, rec.WordsChanged)
+	parts := make([]string, 0, 3)
+	if timeText != "" {
+		parts = append(parts, timeText)
+	}
+	parts = append(parts, triggerText, outcome)
+	summary := strings.Join(parts, " · ")
+
+	mygoui.Row().Style(
+		style.Direction(style.Horizontal),
+		style.Align(style.Center),
+		style.Justify(style.SpaceBetween),
+		style.Gap(8),
+		style.Padding(5, 8),
+		style.Radius(6),
+		style.Background(style.LightDark(lightTokens.CardSubtleBg, darkTokens.CardSubtleBg)),
+	).Children(func() {
+		mygoui.Text(summary).Style(style.FontSize(12), style.TextColor(style.Palette.Text), style.Grow(1), style.Width(0), style.MaxLines(1))
+		if len(rec.ChangedFiles) > 0 {
+			mygoui.Text(strings.Join(rec.ChangedFiles, ", ")).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted), style.NoShrink(true), style.MaxLines(1))
 		}
 	})
 }
@@ -1088,9 +1470,17 @@ func renderSettingsAgentCLICard(s *appState, lang domain.Language) {
 
 	draft := s.settingsDraft.Peek().AgentCLI
 	provOpts := agentCLIProviderOptions(lang)
+	launchModeOpts := agentCLILaunchModeOptions(lang)
 	termOpts := agentCLITerminalOptions(lang)
 
+	initLaunchMode := strings.ToLower(strings.TrimSpace(draft.LaunchMode))
+	if initLaunchMode == "" {
+		initLaunchMode = "app"
+	}
+
 	provSel := mygoui.NewSignal(labelForOption(provOpts, draft.Provider))
+	launchModeSig := mygoui.NewSignal(initLaunchMode)
+	launchModeSel := mygoui.NewSignal(labelForOption(launchModeOpts, initLaunchMode))
 	termSel := mygoui.NewSignal(labelForOption(termOpts, draft.Terminal))
 	cmdSig := mygoui.NewSignal(draft.Command)
 	extraArgsSig := mygoui.NewSignal(draft.ExtraArgs)
@@ -1141,6 +1531,18 @@ func renderSettingsAgentCLICard(s *appState, lang domain.Language) {
 			advancedOpen.Set(true)
 		}
 		detectAsync(true)
+	})
+	watchChange(launchModeSel.Get, func(lbl string) {
+		val, ok := valueForOption(launchModeOpts, lbl)
+		if !ok {
+			return
+		}
+		launchModeSig.Set(val)
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+			c.AgentCLI.LaunchMode = val
+			return c
+		})
+		s.settingsDirty.Set(true)
 	})
 	watchChange(termSel.Get, func(lbl string) {
 		val, ok := valueForOption(termOpts, lbl)
@@ -1218,10 +1620,18 @@ func renderSettingsAgentCLICard(s *appState, lang domain.Language) {
 			mygoui.Select(provSel, optionLabels(provOpts)).Label(t(s.tr, lang, "settings.agentCli.provider"))
 		})
 
-		// Launch Terminal dropdown
+		// Launch Mode dropdown (In-app / Herdr / External Terminal)
 		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10)).Children(func() {
-			mygoui.Text(t(s.tr, lang, "settings.agentCli.terminal")).Style(style.FontSize(13), style.FontWeight(style.Medium))
-			mygoui.Select(termSel, optionLabels(termOpts)).Label(t(s.tr, lang, "settings.agentCli.terminal"))
+			mygoui.Text(t(s.tr, lang, "settings.agentCli.launchMode")).Style(style.FontSize(13), style.FontWeight(style.Medium))
+			mygoui.Select(launchModeSel, optionLabels(launchModeOpts)).Label(t(s.tr, lang, "settings.agentCli.launchMode"))
+		})
+
+		// Launch Terminal dropdown — shown ONLY when Launch Mode == "terminal"
+		mygoui.Show(func() bool { return launchModeSig.Get() == "terminal" }, func() {
+			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10)).Children(func() {
+				mygoui.Text(t(s.tr, lang, "settings.agentCli.terminal")).Style(style.FontSize(13), style.FontWeight(style.Medium))
+				mygoui.Select(termSel, optionLabels(termOpts)).Label(t(s.tr, lang, "settings.agentCli.terminal"))
+			})
 		})
 
 		// Bottom row: collapsed Advanced Options toggle + Test Launch

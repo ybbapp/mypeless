@@ -774,8 +774,13 @@ func TestSettingsOMLXModelDownloadsSwitchingAndTestStatus(t *testing.T) {
 			tt.HasText("GLM-ASR-Nano-2512-8bit")
 	})
 
-	// 1. Switch recommended model immediately persists.
-	if err := tt.Click("Use SenseVoiceSmall"); err != nil {
+	// Installed rows must not render a "使用" button; clicking the row itself switches models.
+	if tt.HasExactText("使用") {
+		t.Fatalf("expected no '使用' button on installed oMLX speech rows; texts: %q", tt.Texts())
+	}
+
+	// 1. Click recommended model card directly -> immediately persists.
+	if err := tt.Click("SenseVoiceSmall"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "immediate save on model switch", func() bool {
@@ -791,8 +796,8 @@ func TestSettingsOMLXModelDownloadsSwitchingAndTestStatus(t *testing.T) {
 			last.STT.BaseURL == ""
 	})
 
-	// 2. Select other downloaded model immediately persists.
-	if err := tt.Click("Use GLM-ASR-Nano-2512-8bit"); err != nil {
+	// 2. Click other downloaded model row directly -> immediately persists.
+	if err := tt.Click("GLM-ASR-Nano-2512-8bit"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "other downloaded model saved", func() bool {

@@ -212,10 +212,82 @@ type ProfileService interface {
 	AgentMaintenancePrompt(lang domain.Language) string
 }
 
-// AgentCLIService detects and launches local Agent CLIs without surfacing hard errors.
+// AgentCLIService detects, launches, and runs local Agent CLIs without surfacing hard errors.
 type AgentCLIService interface {
 	Detect(cfg domain.AgentCLIConfig) agentcli.Detection
 	Launch(ctx context.Context, cfg domain.AgentCLIConfig, req agentcli.LaunchRequest) agentcli.LaunchResult
+	RunInApp(ctx context.Context, cfg domain.AgentCLIConfig, req agentcli.LaunchRequest, onDone func(agentcli.RunState)) (started, fallbackCopy bool)
+	CancelRun()
+	RunState() agentcli.RunState
+	SubscribeRun(ctx context.Context) <-chan agentcli.RunState
+	MaintenanceHistory() []agentcli.MaintenanceRecord
+}
+
+type agentCLIAdapter struct {
+	mgr    *agentcli.Manager
+	runner *agentcli.Runner
+}
+
+// NewAgentCLIAdapter wraps an agentcli.Manager and shared agentcli.Runner for UI use.
+func NewAgentCLIAdapter(mgr *agentcli.Manager, runner *agentcli.Runner) AgentCLIService {
+	if mgr == nil && runner == nil {
+		return nil
+	}
+	if runner == nil && mgr != nil {
+		runner = mgr.Runner()
+	}
+	return &agentCLIAdapter{mgr: mgr, runner: runner}
+}
+
+func (a *agentCLIAdapter) Detect(cfg domain.AgentCLIConfig) agentcli.Detection {
+	if a == nil || a.mgr == nil {
+		return agentcli.Detection{}
+	}
+	return a.mgr.Detect(cfg)
+}
+
+func (a *agentCLIAdapter) Launch(ctx context.Context, cfg domain.AgentCLIConfig, req agentcli.LaunchRequest) agentcli.LaunchResult {
+	if a == nil || a.mgr == nil {
+		return agentcli.LaunchResult{FallbackCopy: true, Reason: "not_installed"}
+	}
+	return a.mgr.Launch(ctx, cfg, req)
+}
+
+func (a *agentCLIAdapter) RunInApp(ctx context.Context, cfg domain.AgentCLIConfig, req agentcli.LaunchRequest, onDone func(agentcli.RunState)) (started, fallbackCopy bool) {
+	if a == nil || a.runner == nil {
+		return false, true
+	}
+	return a.runner.Start(ctx, cfg, req, "manual", onDone)
+}
+
+func (a *agentCLIAdapter) CancelRun() {
+	if a == nil || a.runner == nil {
+		return
+	}
+	a.runner.Cancel()
+}
+
+func (a *agentCLIAdapter) RunState() agentcli.RunState {
+	if a == nil || a.runner == nil {
+		return agentcli.RunState{Status: "idle"}
+	}
+	return a.runner.State()
+}
+
+func (a *agentCLIAdapter) SubscribeRun(ctx context.Context) <-chan agentcli.RunState {
+	if a == nil || a.runner == nil {
+		ch := make(chan agentcli.RunState)
+		close(ch)
+		return ch
+	}
+	return a.runner.Subscribe(ctx)
+}
+
+func (a *agentCLIAdapter) MaintenanceHistory() []agentcli.MaintenanceRecord {
+	if a == nil || a.runner == nil {
+		return nil
+	}
+	return a.runner.History()
 }
 
 // MainViewOptions configures optional dependencies and hooks for NewMainView
@@ -659,6 +731,12 @@ func (s *appState) launchAgentOrFallback(lang domain.Language, req agentcli.Laun
 	cfg := s.settingsDraft.Peek().AgentCLI
 	s.runAsync(func() {
 		res := s.opts.AgentCLI.Launch(s.ctx, cfg, req)
+		if !res.Launched && !res.FallbackCopy && res.Reason == "busy" {
+			s.post(func() {
+				s.toast(t(s.tr, lang, "settings.profile.agentBusy"))
+			})
+			return
+		}
 		if res.FallbackCopy || !res.Launched {
 			if openProfileDir && s.opts.Profile != nil {
 				_ = s.opts.Profile.OpenDir()
@@ -667,6 +745,12 @@ func (s *appState) launchAgentOrFallback(lang domain.Language, req agentcli.Laun
 			return
 		}
 		s.post(func() {
+			if strings.TrimSpace(res.Terminal) == "" && (cfg.LaunchMode == "" || cfg.LaunchMode == "app") {
+				s.toast(t(s.tr, lang, "settings.agentCli.launchedInAppToast",
+					agentCLIProviderShortName(res.AgentProvider),
+				))
+				return
+			}
 			s.toast(t(s.tr, lang, "settings.agentCli.launchedToast",
 				agentCLIProviderShortName(res.AgentProvider),
 				agentCLITerminalLabel(lang, res.Terminal),

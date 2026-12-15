@@ -439,13 +439,28 @@ func agentCLIProviderOptions(uiLang domain.Language) []selectOption {
 	}
 }
 
+func agentCLILaunchModeOptions(uiLang domain.Language) []selectOption {
+	return []selectOption{
+		{Label: trBi(uiLang, "In-app (Default, live progress)", "应用内执行（默认，显示进度）"), Value: "app"},
+		{Label: trBi(uiLang, "Herdr (Multi-tab sessions)", "Herdr（支持多会话 Tab）"), Value: "herdr"},
+		{Label: trBi(uiLang, "External Terminal", "外部终端"), Value: "terminal"},
+	}
+}
+
 func agentCLITerminalOptions(uiLang domain.Language) []selectOption {
 	return []selectOption{
-		{Label: trBi(uiLang, "Auto (Herdr first)", "自动（Herdr 优先）"), Value: ""},
-		{Label: "Herdr", Value: "herdr"},
+		{Label: trBi(uiLang, "Auto", "自动"), Value: ""},
 		{Label: "Ghostty", Value: "ghostty"},
 		{Label: "iTerm2", Value: "iterm"},
 		{Label: trBi(uiLang, "macOS Terminal", "macOS 终端"), Value: "terminal"},
+	}
+}
+
+func profileMaintenanceIntervalOptions(uiLang domain.Language) []selectOption {
+	return []selectOption{
+		{Label: trBi(uiLang, "Daily", "每天"), Value: "daily"},
+		{Label: trBi(uiLang, "Every 3 days", "每 3 天"), Value: "every_3_days"},
+		{Label: trBi(uiLang, "Weekly", "每周"), Value: "weekly"},
 	}
 }
 

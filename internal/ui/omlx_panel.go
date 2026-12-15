@@ -944,7 +944,19 @@ func (p *omlxPanelController) renderSpeechModelList() {
 					sizeTxt = formatOMLXByteSize(modelInfo.SizeBytes)
 				}
 
-				mygoui.Column().Style(omlxCardBox(installed && isSelected, 9, 12), style.Gap(4)).Children(func() {
+				cardAttrs := []style.Attr{omlxCardBox(installed && isSelected, 9, 12), style.Gap(4)}
+				if installed && !isSelected {
+					cardAttrs = append(cardAttrs, style.Cursor(style.CursorPointer), style.Hover(style.Background(style.Palette.SurfaceHover)))
+				}
+				card := mygoui.Column().Style(cardAttrs...)
+				if installed {
+					card.Label(meta.Name).AccessSelected(isSelected).OnClick(func() {
+						if !isSelected {
+							p.selectAndSaveSTTModel(item.ID)
+						}
+					})
+				}
+				card.Children(func() {
 					omlxRow(func() {
 						omlxRow(func() {
 							mygoui.Text(meta.Name).Style(style.FontSize(13), style.FontWeight(style.Semibold))
@@ -957,7 +969,7 @@ func (p *omlxPanelController) renderSpeechModelList() {
 						case installed && isSelected:
 							statusBadge(t(p.s.tr, p.lang, "settings.omlx.modelInUse"), toneSuccess)
 						case installed:
-							mygoui.Button(t(p.s.tr, p.lang, "settings.omlx.useModel")).Label("Use " + item.ID).OnClick(func() { p.selectAndSaveSTTModel(item.ID) })
+							// Whole row/card is clickable to select; no extra action button.
 						case downloading && dlTask.TaskID != "":
 							cancelBtn := mygoui.Button(t(p.s.tr, p.lang, "settings.omlx.cancel")).Label("Cancel " + item.ID).Style(dangerButtonStyle).OnClick(func() {
 								p.runModelAction("cancel:"+dlTask.TaskID, false, func(ep, ck string) error {
@@ -1004,19 +1016,36 @@ func (p *omlxPanelController) renderSpeechModelList() {
 				for _, m := range otherModels {
 					model := m
 					isSelected := strings.EqualFold(activeModel, model.ID)
-					omlxRow(func() {
-						omlxRow(func() {
-							mygoui.Text(model.ID).Style(style.FontSize(12.5), style.FontWeight(style.Medium))
-							if sz := formatOMLXByteSize(model.SizeBytes); sz != "" {
-								mygoui.Text(sz).Style(mutedTextStyle)
+					rowAttrs := []style.Attr{
+						style.Direction(style.Horizontal),
+						style.Align(style.Center),
+						style.Gap(8),
+						style.Justify(style.SpaceBetween),
+						omlxCardBox(isSelected, 7, 12),
+					}
+					if !isSelected {
+						rowAttrs = append(rowAttrs, style.Cursor(style.CursorPointer), style.Hover(style.Background(style.Palette.SurfaceHover)))
+					}
+					mygoui.Row().
+						Label(model.ID).
+						AccessSelected(isSelected).
+						Style(rowAttrs...).
+						OnClick(func() {
+							if !isSelected {
+								p.selectAndSaveSTTModel(model.ID)
 							}
-						}, style.Gap(6))
-						if isSelected {
-							statusBadge(t(p.s.tr, p.lang, "settings.omlx.modelInUse"), toneSuccess)
-						} else {
-							mygoui.Button(t(p.s.tr, p.lang, "settings.omlx.useModel")).Label("Use " + model.ID).OnClick(func() { p.selectAndSaveSTTModel(model.ID) })
-						}
-					}, style.Justify(style.SpaceBetween), omlxCardBox(isSelected, 7, 12))
+						}).
+						Children(func() {
+							omlxRow(func() {
+								mygoui.Text(model.ID).Style(style.FontSize(12.5), style.FontWeight(style.Medium))
+								if sz := formatOMLXByteSize(model.SizeBytes); sz != "" {
+									mygoui.Text(sz).Style(mutedTextStyle)
+								}
+							}, style.Gap(6))
+							if isSelected {
+								statusBadge(t(p.s.tr, p.lang, "settings.omlx.modelInUse"), toneSuccess)
+							}
+						})
 				}
 			}
 		})

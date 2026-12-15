@@ -2,9 +2,11 @@ package ui
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/agentcli"
@@ -53,14 +55,25 @@ func (f *fakeProfileService) AgentMaintenancePrompt(lang domain.Language) string
 }
 
 type fakeAgentCLIService struct {
-	mu          sync.Mutex
-	detection   agentcli.Detection
-	launchRes   agentcli.LaunchResult
-	detectCalls []domain.AgentCLIConfig
-	launchCalls []struct {
+	mu              sync.Mutex
+	detection       agentcli.Detection
+	launchRes       agentcli.LaunchResult
+	runFallbackCopy bool
+	runBusy         bool
+	runState        agentcli.RunState
+	history         []agentcli.MaintenanceRecord
+	subs            map[chan agentcli.RunState]struct{}
+	activeOnDone    func(agentcli.RunState)
+	detectCalls     []domain.AgentCLIConfig
+	launchCalls     []struct {
 		cfg domain.AgentCLIConfig
 		req agentcli.LaunchRequest
 	}
+	runInAppCalls []struct {
+		cfg domain.AgentCLIConfig
+		req agentcli.LaunchRequest
+	}
+	cancelCalls int
 }
 
 func (f *fakeAgentCLIService) Detect(cfg domain.AgentCLIConfig) agentcli.Detection {
@@ -78,6 +91,131 @@ func (f *fakeAgentCLIService) Launch(_ context.Context, cfg domain.AgentCLIConfi
 		req agentcli.LaunchRequest
 	}{cfg: cfg, req: req})
 	return f.launchRes
+}
+
+func (f *fakeAgentCLIService) RunInApp(_ context.Context, cfg domain.AgentCLIConfig, req agentcli.LaunchRequest, onDone func(agentcli.RunState)) (started, fallbackCopy bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.runInAppCalls = append(f.runInAppCalls, struct {
+		cfg domain.AgentCLIConfig
+		req agentcli.LaunchRequest
+	}{cfg: cfg, req: req})
+	if f.runFallbackCopy {
+		return false, true
+	}
+	if f.runBusy {
+		return false, false
+	}
+	f.activeOnDone = onDone
+	agentProvider, agentName := "pi", "Pi (pi)"
+	if f.detection.Active != nil {
+		agentProvider = f.detection.Active.Provider
+		agentName = f.detection.Active.Name
+	}
+	f.runState = agentcli.RunState{
+		Status:        "running",
+		Trigger:       "manual",
+		Stage:         "starting",
+		AgentProvider: agentProvider,
+		AgentName:     agentName,
+		StartedAt:     time.Date(2026, 12, 11, 14, 44, 0, 0, time.UTC),
+	}
+	f.publishRunLocked()
+	return true, false
+}
+
+func (f *fakeAgentCLIService) CancelRun() {
+	f.mu.Lock()
+	f.cancelCalls++
+	onDone := f.activeOnDone
+	f.activeOnDone = nil
+	f.runState.Status = "cancelled"
+	f.runState.Stage = "cancelled"
+	f.runState.FinishedAt = time.Date(2026, 12, 11, 14, 44, 30, 0, time.UTC)
+	final := f.runState
+	f.publishRunLocked()
+	f.mu.Unlock()
+	if onDone != nil {
+		go onDone(final)
+	}
+}
+
+func (f *fakeAgentCLIService) RunState() agentcli.RunState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.runState.Status == "" {
+		return agentcli.RunState{Status: "idle"}
+	}
+	return f.runState
+}
+
+func (f *fakeAgentCLIService) SubscribeRun(ctx context.Context) <-chan agentcli.RunState {
+	ch := make(chan agentcli.RunState, 8)
+	f.mu.Lock()
+	if f.subs == nil {
+		f.subs = make(map[chan agentcli.RunState]struct{})
+	}
+	f.subs[ch] = struct{}{}
+	cur := f.runState
+	if cur.Status == "" {
+		cur.Status = "idle"
+	}
+	ch <- cur
+	f.mu.Unlock()
+	go func() {
+		<-ctx.Done()
+		f.mu.Lock()
+		delete(f.subs, ch)
+		close(ch)
+		f.mu.Unlock()
+	}()
+	return ch
+}
+
+func (f *fakeAgentCLIService) MaintenanceHistory() []agentcli.MaintenanceRecord {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.history)
+}
+
+func (f *fakeAgentCLIService) publishRunLocked() {
+	st := f.runState
+	st.LogLines = slices.Clone(st.LogLines)
+	st.ChangedFiles = slices.Clone(st.ChangedFiles)
+	for ch := range f.subs {
+		select {
+		case ch <- st:
+		default:
+			select {
+			case <-ch:
+			default:
+			}
+			ch <- st
+		}
+	}
+}
+
+func (f *fakeAgentCLIService) emitProgress(lastLine string, logs ...string) {
+	f.mu.Lock()
+	f.runState.Status = "running"
+	f.runState.Stage = "running"
+	f.runState.LastLine = lastLine
+	f.runState.LogLines = append(slices.Clone(logs), lastLine)
+	f.publishRunLocked()
+	f.mu.Unlock()
+}
+
+func (f *fakeAgentCLIService) completeRun(final agentcli.RunState, rec agentcli.MaintenanceRecord) {
+	f.mu.Lock()
+	f.runState = final
+	f.history = append([]agentcli.MaintenanceRecord{rec}, f.history...)
+	onDone := f.activeOnDone
+	f.activeOnDone = nil
+	f.publishRunLocked()
+	f.mu.Unlock()
+	if onDone != nil {
+		go onDone(final)
+	}
 }
 
 func TestSettingsV2FourTabsLayoutAndCrossNavigation(t *testing.T) {
@@ -279,8 +417,11 @@ func TestSettingsV2SenseVoiceLocalLLMPitfallWarning(t *testing.T) {
 		t.Fatalf("expected SenseVoice warning to be hidden when using Qwen3-ASR 1.7B")
 	}
 
-	// Switch STT to SenseVoiceSmall -> pitfall warning appears immediately.
-	if err := tt.Click("Use SenseVoiceSmall"); err != nil {
+	// No "使用" button on installed rows; click the SenseVoiceSmall row directly -> pitfall warning appears immediately.
+	if tt.HasExactText("使用") {
+		t.Fatalf("expected no '使用' button on installed oMLX speech cards")
+	}
+	if err := tt.Click("SenseVoiceSmall"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "SenseVoice + local oMLX pitfall warning shown", func() bool {
@@ -311,8 +452,9 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 			},
 		}
 		agentSvc := &fakeAgentCLIService{
-			detection: agentcli.Detection{Active: nil},
-			launchRes: agentcli.LaunchResult{Launched: false, FallbackCopy: true, Reason: "not_installed"},
+			detection:       agentcli.Detection{Active: nil},
+			launchRes:       agentcli.LaunchResult{Launched: false, FallbackCopy: true, Reason: "not_installed"},
+			runFallbackCopy: true,
 		}
 		var clip []string
 		var clipMu sync.Mutex
@@ -427,4 +569,251 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 		})
 		assertNoReactiveBugs(t, tt)
 	}
+}
+
+func TestSettingsV2AgentInAppProgressCancelAndHistory(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.SyncCommands = &fakeSyncCommands{ctrl: ctrl}
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	ctrl.snap.Settings.Sync.Enabled = true
+	ctrl.snap.Sync.Enabled = true
+
+	prof := &fakeProfileService{
+		dir: "/Users/tester/.mypeless",
+		summary: profile.Summary{
+			Dir:             "/Users/tester/.mypeless",
+			PolishActive:    true,
+			PinnedCount:     3,
+			CorrectionCount: 2,
+			LearnedCount:    5,
+			SceneFiles:      []string{"email.md"},
+		},
+	}
+	yesterday := time.Date(2026, 12, 10, 21, 15, 0, 0, time.UTC)
+	agentSvc := &fakeAgentCLIService{
+		detection: agentcli.Detection{
+			Active: &agentcli.DetectedAgent{Provider: "pi", Name: "Pi (pi)", Path: "/opt/homebrew/bin/pi", Installed: true},
+		},
+		history: []agentcli.MaintenanceRecord{
+			{
+				ID:            "hist-yesterday",
+				StartedAt:     yesterday.Add(-time.Minute),
+				FinishedAt:    yesterday,
+				Trigger:       "scheduled",
+				Status:        "succeeded",
+				AgentProvider: "pi",
+				AgentName:     "Pi (pi)",
+			},
+		},
+	}
+
+	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts.Profile = prof
+	opts.AgentCLI = agentSvc
+
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1060, 2200)
+
+	// Initial state: idle progress is hidden; yesterday's scheduled history entry is visible.
+	waitFor(t, tt, "initial rules card and yesterday history ready", func() bool {
+		return tt.HasText("启动 Agent 维护") &&
+			tt.HasText("维护历史") &&
+			tt.HasText("昨天 21:15 · 定时 · 无内容变更") &&
+			!tt.HasText("● 正在维护")
+	})
+
+	// 1. Click "启动 Agent 维护" in default app mode -> invokes RunInApp (not Launch).
+	if err := tt.Click("启动 Agent 维护"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "in-app run started", func() bool {
+		agentSvc.mu.Lock()
+		started := len(agentSvc.runInAppCalls) == 1 && len(agentSvc.launchCalls) == 0
+		agentSvc.mu.Unlock()
+		return started && tt.HasText("● 正在维护（Pi (pi)）") && tt.HasText("停止")
+	})
+
+	// 2. Stream live LastLine progress & expand logs.
+	agentSvc.emitProgress("Updating vocabulary.md with 5 terms...", "Reading history...", "Checking polish.md...")
+	waitFor(t, tt, "live progress line and log toggle shown", func() bool {
+		return tt.HasText("Updating vocabulary.md with 5 terms...") && tt.HasText("▸ 查看日志")
+	})
+	if err := tt.Click("切换维护日志"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "tail log lines expanded", func() bool {
+		return tt.HasText("▾ 收起日志") && tt.HasText("Reading history...")
+	})
+
+	// 3. Click "停止" -> calls CancelRun() and shows cancelled state.
+	if err := tt.Click("停止"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "cancel invoked and cancelled badge shown", func() bool {
+		agentSvc.mu.Lock()
+		cancelled := agentSvc.cancelCalls == 1
+		agentSvc.mu.Unlock()
+		return cancelled && tt.HasText("已取消维护")
+	})
+
+	// 4. Start again and complete with 2 rules & 5 words changed -> reloads profile, triggers sync, updates badge & history.
+	if err := tt.Click("启动 Agent 维护"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "second run started", func() bool {
+		agentSvc.mu.Lock()
+		n := len(agentSvc.runInAppCalls)
+		agentSvc.mu.Unlock()
+		return n == 2 && tt.HasText("● 正在维护（Pi (pi)）")
+	})
+
+	now := time.Date(2026, 12, 11, 14, 45, 0, 0, time.UTC)
+	agentSvc.completeRun(
+		agentcli.RunState{
+			Status:        "succeeded",
+			Trigger:       "manual",
+			AgentProvider: "pi",
+			AgentName:     "Pi (pi)",
+			RulesChanged:  2,
+			WordsChanged:  5,
+			ChangedFiles:  []string{"polish.md", "vocabulary.md"},
+			StartedAt:     now.Add(-30 * time.Second),
+			FinishedAt:    now,
+		},
+		agentcli.MaintenanceRecord{
+			ID:            "hist-now",
+			StartedAt:     now.Add(-30 * time.Second),
+			FinishedAt:    now,
+			Trigger:       "manual",
+			Status:        "succeeded",
+			AgentProvider: "pi",
+			AgentName:     "Pi (pi)",
+			RulesChanged:  2,
+			WordsChanged:  5,
+			ChangedFiles:  []string{"polish.md", "vocabulary.md"},
+		},
+	)
+
+	waitFor(t, tt, "completion summary, history entry, profile reload, and sync triggered", func() bool {
+		prof.mu.Lock()
+		reloaded := prof.reloadCalls >= 1
+		prof.mu.Unlock()
+		synced := ctrl.Snapshot().Sync.PeerDeviceCount >= 1
+		return reloaded &&
+			synced &&
+			tt.HasText("✓ 维护完成 · 更新了 2 条规则、5 个词") &&
+			tt.HasText("14:45 · 手动 · 更新了 2 条规则、5 个词") &&
+			tt.HasText("polish.md, vocabulary.md")
+	})
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestSettingsV2ScheduledMaintenanceAndLaunchMode(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	agentSvc := &fakeAgentCLIService{
+		detection: agentcli.Detection{
+			Active: &agentcli.DetectedAgent{Provider: "codex", Name: "Codex (codex)", Path: "/opt/homebrew/bin/codex", Installed: true},
+		},
+		launchRes: agentcli.LaunchResult{Launched: true, AgentProvider: "codex", Terminal: "herdr"},
+	}
+
+	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts.AgentCLI = agentSvc
+
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1060, 2200)
+
+	// 1. Tab 0: Scheduled maintenance switch starts OFF and interval dropdown is hidden.
+	waitFor(t, tt, "scheduled maintenance switch visible", func() bool {
+		return tt.HasText("定时维护") && !tt.HasText("每天")
+	})
+
+	// Toggle ON -> interval select defaults to "每天".
+	if err := tt.Click("定时维护"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "interval dropdown shown when scheduled maintenance enabled", func() bool {
+		return tt.HasText("每天") && tt.HasText("你有未保存的更改")
+	})
+
+	// Switch interval to "每 3 天" -> Save -> verify Settings.ProfileMaintenance.
+	if err := tt.Click("维护周期"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("每 3 天"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("Save Settings"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "every_3_days persisted", func() bool {
+		pm := ctrl.Snapshot().Settings.ProfileMaintenance
+		return pm.Enabled && pm.Interval == "every_3_days"
+	})
+
+	// Switch interval to "每周" -> Save -> verify weekly persisted.
+	if err := tt.Click("维护周期"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("每周"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("Save Settings"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "weekly persisted", func() bool {
+		pm := ctrl.Snapshot().Settings.ProfileMaintenance
+		return pm.Enabled && pm.Interval == "weekly"
+	})
+
+	// 2. Tab 1 AI Config: Launch Mode defaults to In-app and hides Launch Terminal dropdown.
+	if err := tt.Click("AI 配置"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "launch mode defaults to in-app and hides terminal picker", func() bool {
+		return tt.HasText("运行方式") &&
+			tt.HasText("应用内执行（默认，显示进度）") &&
+			!tt.HasText("启动终端")
+	})
+
+	// Switch to Herdr -> terminal picker stays hidden.
+	if err := tt.Click("运行方式"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("Herdr（支持多会话 Tab）"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "herdr mode hides terminal picker", func() bool {
+		return tt.HasText("Herdr（支持多会话 Tab）") && !tt.HasText("启动终端")
+	})
+
+	// Switch to External Terminal -> terminal picker appears.
+	if err := tt.Click("运行方式"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("外部终端"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "external terminal mode reveals terminal picker", func() bool {
+		return tt.HasText("外部终端") && tt.HasText("启动终端")
+	})
+
+	// Save and verify AgentCLI.LaunchMode == "terminal".
+	if err := tt.Click("Save Settings"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "launchMode terminal persisted", func() bool {
+		return ctrl.Snapshot().Settings.AgentCLI.LaunchMode == "terminal"
+	})
+
+	// Switch back to In-app -> terminal picker hides again.
+	if err := tt.Click("运行方式"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("应用内执行（默认，显示进度）"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "back to in-app hides terminal picker again", func() bool {
+		return tt.HasText("应用内执行（默认，显示进度）") && !tt.HasText("启动终端")
+	})
+	assertNoReactiveBugs(t, tt)
 }

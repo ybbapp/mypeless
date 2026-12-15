@@ -121,7 +121,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	} else if err := profileStore.EnsureInitialized(settings.PolishInstructions, vocabStore, rules); err != nil {
 		log.Printf("profile unavailable: %v", err)
 	}
-	engine := cloudsync.NewEngine(store, cloudsync.NewFS(""), secrets)
+	engine := cloudsync.NewEngine(store, cloudsync.NewFS(""), secrets, cloudsync.WithProfile(profileStore))
 	ctrl := pipeline.NewController(pipeline.Deps{
 		Profile:        profileStore,
 		Vocabulary:     vocabulary,
@@ -199,7 +199,10 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	micMonitor := phonemic.NewRouterLevelMonitor(localMonitor, phoneMic)
 	historyPlayer := audio.NewPlayer()
 	omlxMgr := stt.NewOMLXManager(secrets)
+	agentMgr := agentcli.NewManager()
+	agentRunner := agentMgr.Runner()
 	app.OnBeforeQuit(func(*mygo.QuitEvent) {
+		agentRunner.Cancel()
 		omlxMgr.Close()
 		micMonitor.Stop()
 		historyPlayer.Stop()
@@ -216,7 +219,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		PhoneMic:           phoneMic,
 		OMLX:               omlxMgr,
 		Profile:            profileSvc,
-		AgentCLI:           agentcli.NewManager(),
+		AgentCLI:           ui.NewAgentCLIAdapter(agentMgr, agentRunner),
 		WatchAudioDevices: func(watchCtx context.Context) <-chan struct{} {
 			return watchMicrophones(watchCtx, audio.WatchDevices(watchCtx), phoneMic.WatchDevices(watchCtx))
 		},
@@ -284,6 +287,64 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	app.OnSecondInstance(func([]string, string) { showMain() })
 
 	startHotkeys()
+	agentcli.NewScheduler(agentcli.ScheduleDeps{
+		Runner:       agentRunner,
+		LoadSettings: store.LoadSettings,
+		CountNewHistory: func(c context.Context, sinceUnix int64) (int, error) {
+			query := domain.HistoryQuery{Limit: 1}
+			if sinceUnix > 0 {
+				query.From = time.Unix(sinceUnix+1, 0).UTC()
+			}
+			page, err := store.SearchHistory(c, query)
+			if err != nil {
+				return 0, err
+			}
+			return page.Total, nil
+		},
+		IsBusy: func() bool {
+			return ctrl.Snapshot().Capsule.Phase == domain.CapsuleListening
+		},
+		BuildRequest: func(cfg domain.Settings) agentcli.LaunchRequest {
+			lang := cfg.Language
+			if lang == "" {
+				lang = domain.LanguageEnglish
+			}
+			workDir := ""
+			prompt := profile.AgentMaintenancePrompt(lang)
+			if profileStore != nil {
+				workDir = profileStore.Dir()
+				prompt = profileStore.AgentMaintenancePrompt(lang)
+			}
+			return agentcli.LaunchRequest{
+				Title:   tr.T(lang, "settings.profile.agentTitle"),
+				WorkDir: workDir,
+				Prompt:  prompt,
+			}
+		},
+		OnCompleted: func(c context.Context, state agentcli.RunState) {
+			if profileStore != nil {
+				if _, err := profileStore.Reload(); err != nil {
+					log.Printf("reload profile after scheduled maintenance: %v", err)
+				}
+			}
+			if cur, err := store.LoadSettings(c); err == nil {
+				finished := state.FinishedAt
+				if finished.IsZero() {
+					finished = time.Now()
+				}
+				cur.ProfileMaintenance.LastRunAt = finished.Unix()
+				cur.ProfileMaintenance.LastRunSummary = state.Summary
+				if err := ctrl.UpdateSettings(c, cur); err != nil {
+					log.Printf("persist profile maintenance state: %v", err)
+				}
+			}
+			if ctrl.Snapshot().Settings.Sync.Enabled {
+				if err := ctrl.TriggerSyncNow(c); err != nil {
+					log.Printf("sync profile after scheduled maintenance: %v", err)
+				}
+			}
+		},
+	}).Start(ctx)
 	go func() {
 		if err := phoneMic.Connect(""); err != nil {
 			log.Printf("auto-start phone microphone room: %v", err)
