@@ -273,6 +273,106 @@ func expandHomeDir(path string) string {
 	return trimmed
 }
 
+func shortenHomeDir(path string) string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return ""
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		cleanHome := filepath.Clean(home)
+		cleanPath := filepath.Clean(trimmed)
+		if cleanPath == cleanHome {
+			return "~"
+		}
+		prefix := cleanHome + string(filepath.Separator)
+		if strings.HasPrefix(cleanPath, prefix) {
+			return "~/" + strings.TrimPrefix(cleanPath, prefix)
+		}
+	}
+	return trimmed
+}
+
+func omlxClassifyRepoModels(status stt.OMLXStatus) (sttModels, llmModels, otherModels []stt.OMLXModelInfo) {
+	sttIDs := make(map[string]struct{}, len(status.STTModels)+4)
+	for _, rec := range stt.OMLXRecommendedModels() {
+		sttIDs[strings.ToLower(strings.TrimSpace(rec.ID))] = struct{}{}
+	}
+	for _, m := range status.STTModels {
+		if id := strings.ToLower(strings.TrimSpace(m.ID)); id != "" {
+			sttIDs[id] = struct{}{}
+		}
+	}
+	seen := make(map[string]struct{}, len(status.STTModels)+len(status.AllModels))
+	add := func(m stt.OMLXModelInfo) {
+		id := strings.TrimSpace(m.ID)
+		key := strings.ToLower(id)
+		if id == "" {
+			return
+		}
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		mt := strings.ToLower(strings.TrimSpace(m.ModelType))
+		_, knownSTT := sttIDs[key]
+		switch {
+		case knownSTT || mt == "audio_stt" || mt == "stt" || mt == "asr" || mt == "whisper":
+			sttModels = append(sttModels, m)
+		case mt == "embedding" || mt == "reranker" || mt == "tts" || mt == "audio_tts":
+			otherModels = append(otherModels, m)
+		default:
+			llmModels = append(llmModels, m)
+		}
+	}
+	for _, m := range status.AllModels {
+		add(m)
+	}
+	for _, m := range status.STTModels {
+		add(m)
+	}
+	return sttModels, llmModels, otherModels
+}
+
+func omlxReadyBadgeInfo(tr *i18n.Translator, lang domain.Language, mode string, st stt.OMLXStatus, checking bool, busy string, startFailed bool) (string, badgeTone) {
+	cliReady := omlxCLIReady(st)
+	if mode == omlxModeManaged {
+		switch {
+		case !st.SupportedPlatform:
+			return t(tr, lang, "settings.omlx.unsupportedPlatform"), toneDanger
+		case busy == "starting" || busy == "restarting":
+			return t(tr, lang, "settings.omlx.statusStarting"), toneInfo
+		case checking && !st.ManagedRunning && !cliReady:
+			return t(tr, lang, "settings.omlx.statusChecking"), toneNeutral
+		case st.ManagedRunning:
+			if port := omlxShortAddr(st.ManagedBaseURL, st.ManagedConfig.Port); port != "" {
+				return t(tr, lang, "settings.omlx.readyStatusPort", port), toneSuccess
+			}
+			return t(tr, lang, "settings.omlx.readyStatus"), toneSuccess
+		case !cliReady:
+			return t(tr, lang, "settings.omlx.notInstalledSummary"), toneNeutral
+		case startFailed:
+			return t(tr, lang, "settings.omlx.statusStartFailed"), toneDanger
+		default:
+			return t(tr, lang, "settings.omlx.statusStopped"), toneNeutral
+		}
+	}
+	switch {
+	case checking && !st.Running && !st.PortConflict && !st.NeedsAPIKey:
+		return t(tr, lang, "settings.omlx.statusChecking"), toneNeutral
+	case st.Running && !st.NeedsAPIKey:
+		if port := omlxShortAddr(st.BaseURL, 0); port != "" {
+			return t(tr, lang, "settings.omlx.readyStatusPort", port), toneSuccess
+		}
+		return t(tr, lang, "settings.omlx.readyStatus"), toneSuccess
+	case st.NeedsAPIKey:
+		return t(tr, lang, "settings.omlx.statusNeedsKey"), toneWarning
+	case st.PortConflict:
+		return t(tr, lang, "settings.omlx.statusPortConflict"), toneWarning
+	default:
+		return t(tr, lang, "settings.omlx.statusDisconnected"), toneNeutral
+	}
+}
+
 func repoForOMLXModel(modelID string) string {
 	trimmed := strings.TrimSpace(modelID)
 	for _, rec := range stt.OMLXRecommendedModels() {

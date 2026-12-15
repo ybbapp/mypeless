@@ -713,7 +713,7 @@ func TestSidebarNavigationAndLanguageThemeSwitch(t *testing.T) {
 		return ctrl.Snapshot().Settings.Language == domain.LanguageChinese &&
 			tt.HasText("历史记录") &&
 			tt.HasText("语音识别") &&
-			tt.HasText("AI 润色") &&
+			tt.HasText("AI 配置") &&
 			tt.HasText("基础与权限")
 	})
 
@@ -805,12 +805,12 @@ func TestSettingsUpdateCredentialsAndModels(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Switch to AI Polish tab.
-	if err := tt.Click("AI Polish"); err != nil {
+	// Switch to AI Config tab.
+	if err := tt.Click("AI Config"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "AI Polish tab visible", func() bool {
-		return tt.HasText("Fetch available models") && tt.HasText("Extra polish preference")
+	waitFor(t, tt, "AI Config tab visible", func() bool {
+		return tt.HasText("Polish Model Service") && tt.HasText("Fetch available models")
 	})
 	// Mainstream OpenAI preset hides Base URL to reduce visual noise.
 	if tt.HasText("Endpoint URL (Base URL)") {
@@ -841,13 +841,7 @@ func TestSettingsUpdateCredentialsAndModels(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Add optional extra polish preference
-	if err := tt.Click("Extra polish preference"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Type("Keep technical terms concise")
-
-	if err := tt.Click("Test Connection"); err != nil {
+	if err := tt.Click("Test LLM Connection"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "LLM test connection ok", func() bool {
@@ -862,7 +856,6 @@ func TestSettingsUpdateCredentialsAndModels(t *testing.T) {
 		s := ctrl.Snapshot().Settings
 		return s.OpenAtLogin &&
 			s.LLM.Model == "gpt-4.1" &&
-			s.PolishInstructions == "Keep technical terms concise" &&
 			s.DefaultSceneID == string(domain.SceneEmail) &&
 			s.OutputMethod == domain.OutputClipboardPaste &&
 			s.ProtectClipboard &&
@@ -1490,13 +1483,10 @@ func TestSettingsMultilingualCandidatesAndMinimalTabs(t *testing.T) {
 		return slices.Contains(langs, "zh-CN") && slices.Contains(langs, "en-US") && slices.Contains(langs, "ja-JP")
 	})
 
-	// Verify Tab 1 (AI 润色) is ultra-clean and omits all removed advanced/output/scene controls.
-	if err := tt.Click("AI 润色"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "AI polish minimal controls visible", func() bool {
+	// Verify AI Polish behavior controls live cleanly on Tab 0 without removed output/scene controls.
+	waitFor(t, tt, "AI polish minimal controls visible on Tab 0", func() bool {
 		return tt.HasText("自动快速通道") && tt.HasText("短文本跳过润色字数") && tt.HasText("少于 20 字跳过") &&
-			tt.HasText("Space") && tt.HasText("跳过润色直接上屏") && tt.HasText("额外润色偏好")
+			tt.HasText("Space") && tt.HasText("跳过润色直接上屏") && tt.HasText("规则与词库")
 	})
 
 	for _, forbidden := range []string{
@@ -1512,16 +1502,27 @@ func TestSettingsMultilingualCandidatesAndMinimalTabs(t *testing.T) {
 		"接口地址（Base URL）",
 	} {
 		if tt.HasText(forbidden) {
-			t.Fatalf("expected %q to be absent on minimal AI Polish tab", forbidden)
+			t.Fatalf("expected %q to be absent on minimal Speech Recognition tab", forbidden)
 		}
 	}
 
-	// Toggle AI Polish OFF -> all LLM fields collapse to a single pure-dictation line.
+	// Toggle AI Polish OFF -> behavior fields collapse to a single pure-dictation line.
 	if err := tt.Click("开启 AI 润色"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "AI polish off hides LLM config", func() bool {
-		return tt.HasText("当前为纯听写模式，说完直接上屏。") && !tt.HasText("获取可用模型") && !tt.HasText("额外润色偏好")
+	waitFor(t, tt, "AI polish off hides polish behavior config", func() bool {
+		return tt.HasText("当前为纯听写模式，说完直接上屏。") && !tt.HasText("自动快速通道")
+	})
+
+	// Verify Tab 1 (AI 配置) contains local AI engine, polish model service, and local Agent CLI.
+	if err := tt.Click("AI 配置"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "AI config tab shows core cards", func() bool {
+		return tt.HasText("本地 AI 引擎 · oMLX") &&
+			tt.HasText("润色模型服务") &&
+			tt.HasText("本地 Agent CLI") &&
+			tt.HasText("▸ 云端语音识别密钥")
 	})
 
 	// Verify Tab 2 (基础与权限) contains primary hotkey, appearance/startup, and macOS permissions,
@@ -1552,7 +1553,7 @@ func TestSettingsMultilingualCandidatesAndMinimalTabs(t *testing.T) {
 }
 
 func TestSettingsCloudSTTAndLLMOllamaURLVisibility(t *testing.T) {
-	// Cloud STT (OpenAI) shows single optional Endpoint URL without extra toggle switch.
+	// Cloud STT (OpenAI) on Tab 0 shows language/model + missing-key jump; Tab 1 Cloud STT Keys shows optional Endpoint URL without extra toggle switch.
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
@@ -1561,9 +1562,20 @@ func TestSettingsCloudSTTAndLLMOllamaURLVisibility(t *testing.T) {
 		ctrl.snap.Settings.STT.Language = ""
 
 		tr := &i18n.Translator{}
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 820)
-		waitFor(t, tt, "openai cloud stt shows optional endpoint row", func() bool {
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1200)
+		waitFor(t, tt, "openai cloud stt shows language and configure key link on Tab 0", func() bool {
 			return tt.HasText("自动多语言 / 中英混说（推荐）") &&
+				tt.HasText("未配置密钥") &&
+				tt.HasText("去 AI 配置填写 →")
+		})
+		if tt.HasText("接口地址（可选）") {
+			t.Fatalf("expected server/key form to be absent on Tab 0")
+		}
+		if err := tt.Click("去 AI 配置填写 →"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "cloud stt keys auto-expanded on Tab 1", func() bool {
+			return tt.HasText("▾ 云端语音识别密钥") &&
 				tt.HasText("接口地址（可选）") &&
 				tt.HasText("测试连接")
 		})
@@ -1573,7 +1585,7 @@ func TestSettingsCloudSTTAndLLMOllamaURLVisibility(t *testing.T) {
 		assertNoReactiveBugs(t, tt)
 	}
 
-	// LLM Ollama preset reveals Base URL & local hint.
+	// LLM Ollama preset on Tab 1 reveals Base URL & local hint.
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
@@ -1584,8 +1596,8 @@ func TestSettingsCloudSTTAndLLMOllamaURLVisibility(t *testing.T) {
 			Model:    "llama3.2",
 		}
 		tr := &i18n.Translator{}
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 820)
-		if err := tt.Click("AI 润色"); err != nil {
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1200)
+		if err := tt.Click("AI 配置"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "ollama shows base url and local key hint", func() bool {
@@ -1602,13 +1614,10 @@ func TestSettingsPolishFastPathToggle(t *testing.T) {
 	ctrl.snap.Settings.DisablePolishFastPath = false
 
 	tr := &i18n.Translator{}
-	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 780)
+	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1400)
 
-	// Open AI Polish tab.
-	if err := tt.Click("AI 润色"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "fast path switch visible in AI Polish settings", func() bool {
+	// AI Polish fast path controls now live on Tab 0 (Speech Recognition).
+	waitFor(t, tt, "fast path switch visible in AI Polish card on Tab 0", func() bool {
 		return tt.HasText("自动快速通道") &&
 			tt.HasText("短文本直接零延迟上屏，不再等待 AI 润色。") &&
 			tt.HasText("短文本跳过润色字数") &&
@@ -2002,18 +2011,18 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		assertNoReactiveBugs(t, tt)
 	}
 
-	// 3. Minimal Settings Tab 2: AI Polish (Light, Chinese)
+	// 3. Minimal Settings Tab 2: AI Config (Light, Chinese)
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
 		ctrl.snap.Settings.Theme = domain.ThemeLight
 		ctrl.snap.Settings.AutoPolish = true
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 760)
-		if err := tt.Click("AI 润色"); err != nil {
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 900)
+		if err := tt.Click("AI 配置"); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, tt, "settings ai minimal", func() bool {
-			return tt.HasText("自动快速通道") && tt.HasText("跳过润色直接上屏") && tt.HasText("额外润色偏好")
+		waitFor(t, tt, "settings ai config minimal", func() bool {
+			return tt.HasText("本地 AI 引擎 · oMLX") && tt.HasText("润色模型服务") && tt.HasText("本地 Agent CLI")
 		})
 		tt.Advance(120 * time.Millisecond)
 		savePNG("main-settings-ai-minimal-light.png", tt)
@@ -2181,25 +2190,22 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		ctrl.snap.Settings.STT.Provider = domain.STTOpenAI
 		ctrl.snap.Settings.STT.Model = "whisper-1"
 		ctrl.snap.Settings.STT.Language = ""
-		tt := mygoui.NewTesterWith(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 760, mygoui.TesterOptions{Dark: true})
+		tt := mygoui.NewTesterWith(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 900, mygoui.TesterOptions{Dark: true})
 		waitFor(t, tt, "settings cloud stt auto multilingual", func() bool {
-			return tt.HasText("自动多语言 / 中英混说（推荐）") && tt.HasText("接口地址（可选）")
+			return tt.HasText("自动多语言 / 中英混说（推荐）") && tt.HasText("去 AI 配置填写 →")
 		})
 		tt.Advance(120 * time.Millisecond)
 		savePNG("main-settings-stt-cloud-dark.png", tt)
 		assertNoReactiveBugs(t, tt)
 	}
 
-	// 7. Settings AI Polish OFF (Light, Chinese)
+	// 7. Settings AI Polish OFF on Tab 0 (Light, Chinese)
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
 		ctrl.snap.Settings.Theme = domain.ThemeLight
 		ctrl.snap.Settings.AutoPolish = false
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 680)
-		if err := tt.Click("AI 润色"); err != nil {
-			t.Fatal(err)
-		}
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1080)
 		waitFor(t, tt, "settings ai polish off", func() bool {
 			return tt.HasText("当前为纯听写模式，说完直接上屏。")
 		})
@@ -2292,18 +2298,18 @@ func TestSettingsCachedModelPlaceholder(t *testing.T) {
 		t.Fatalf("empty cached placeholder = %q, want %q", got, "例如 gpt-4o-mini")
 	}
 
-	// 2. Render Settings AI Polish tab with empty Model + CachedModel and confirm clean rendering
+	// 2. Render Settings AI Config tab with empty Model + CachedModel and confirm clean rendering
 	// and visual placeholder difference compared to empty CachedModel.
 	ctrl := newFakeController(true)
 	ctrl.snap.Settings.Language = domain.LanguageChinese
 	ctrl.snap.Settings.AutoPolish = true
 	ctrl.snap.Settings.LLM = cachedCfg
 
-	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 760)
-	if err := tt.Click("AI 润色"); err != nil {
+	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1000)
+	if err := tt.Click("AI 配置"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "settings ai polish tab ready", func() bool {
+	waitFor(t, tt, "settings ai config tab ready", func() bool {
 		return tt.HasText("LLM 模型") && tt.HasText("获取可用模型")
 	})
 	tt.Advance(100 * time.Millisecond)
@@ -2314,11 +2320,11 @@ func TestSettingsCachedModelPlaceholder(t *testing.T) {
 	ctrlEmpty.snap.Settings.AutoPolish = true
 	ctrlEmpty.snap.Settings.LLM = emptyCfg
 
-	ttEmpty := mygoui.NewTester(NewMainView(ctrlEmpty, tr, newTestOptions(ctrlEmpty, PageSettings, nil)), 1040, 760)
-	if err := ttEmpty.Click("AI 润色"); err != nil {
+	ttEmpty := mygoui.NewTester(NewMainView(ctrlEmpty, tr, newTestOptions(ctrlEmpty, PageSettings, nil)), 1040, 1000)
+	if err := ttEmpty.Click("AI 配置"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, ttEmpty, "settings ai polish tab empty ready", func() bool {
+	waitFor(t, ttEmpty, "settings ai config tab empty ready", func() bool {
 		return ttEmpty.HasText("LLM 模型") && ttEmpty.HasText("获取可用模型")
 	})
 	ttEmpty.Advance(100 * time.Millisecond)

@@ -12,9 +12,11 @@ import (
 	"time"
 
 	mygoui "github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/agentcli"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 	"github.com/ybbapp/mypeless/internal/phonemic"
+	"github.com/ybbapp/mypeless/internal/profile"
 	"github.com/ybbapp/mypeless/internal/stt"
 	"github.com/ybbapp/mypeless/internal/updater"
 )
@@ -201,6 +203,21 @@ type OMLXService interface {
 	UnloadModel(ctx context.Context, baseURL, credKey, modelID string) error
 }
 
+// ProfileService manages the local ~/.mypeless/ Markdown polish rules and vocabulary directory.
+type ProfileService interface {
+	Dir() string
+	OpenDir() error
+	Summary() profile.Summary
+	Reload() (profile.Summary, error)
+	AgentMaintenancePrompt(lang domain.Language) string
+}
+
+// AgentCLIService detects and launches local Agent CLIs without surfacing hard errors.
+type AgentCLIService interface {
+	Detect(cfg domain.AgentCLIConfig) agentcli.Detection
+	Launch(ctx context.Context, cfg domain.AgentCLIConfig, req agentcli.LaunchRequest) agentcli.LaunchResult
+}
+
 // MainViewOptions configures optional dependencies and hooks for NewMainView
 // and MainWindowOptions.
 type MainViewOptions struct {
@@ -211,6 +228,8 @@ type MainViewOptions struct {
 	HistoryAudioPlayer    HistoryAudioPlayer
 	PhoneMic              PhoneMicService
 	OMLX                  OMLXService
+	Profile               ProfileService
+	AgentCLI              AgentCLIService
 	WatchAudioDevices     func(ctx context.Context) <-chan struct{}
 	ScanContinuityDevices func(ctx context.Context) (ContinuityScanReport, error)
 	OpenSoundSettings     func() error
@@ -278,10 +297,11 @@ type appState struct {
 	continuityReport    *mygoui.Signal[ContinuityScanReport]
 	continuityErr       *mygoui.Signal[string]
 
-	settingsDraft    *mygoui.Signal[domain.Settings]
-	settingsDirty    *mygoui.Signal[bool]
-	settingsRevision *mygoui.Signal[int]
-	saveRevision     uint64
+	settingsDraft        *mygoui.Signal[domain.Settings]
+	settingsDirty        *mygoui.Signal[bool]
+	settingsRevision     *mygoui.Signal[int]
+	cloudSTTKeysExpanded *mygoui.Signal[bool]
+	saveRevision         uint64
 	syncBusy         *mygoui.Signal[bool]
 	syncPassphrase   *mygoui.Signal[string]
 	sttKeyDraft      *mygoui.Signal[string]
@@ -290,8 +310,12 @@ type appState struct {
 	updateSnap      *mygoui.Signal[updater.UpdateSnapshot]
 	updateDismissed *mygoui.Signal[string]
 
-	lastLibRev uint64
-	hasLibRev  bool
+	lastLibRev             uint64
+	hasLibRev              bool
+	omlxAutoStartAttempted bool
+	omlxUserStopped        bool
+	omlxStartFailed        bool
+	omlxStartErr           string
 }
 
 func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptions, uiCtx *mygoui.Context) *appState {
@@ -368,9 +392,10 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		continuityHasReport: mygoui.NewSignal(false),
 		continuityReport:    mygoui.NewSignalFunc(ContinuityScanReport{}, func(a, b ContinuityScanReport) bool { return false }),
 		continuityErr:       mygoui.NewSignal(""),
-		settingsDraft:       mygoui.NewSignalFunc(initial.Settings, func(a, b domain.Settings) bool { return false }),
-		settingsDirty:       mygoui.NewSignal(false),
-		settingsRevision:    mygoui.NewSignal(0),
+		settingsDraft:        mygoui.NewSignalFunc(initial.Settings, func(a, b domain.Settings) bool { return false }),
+		settingsDirty:        mygoui.NewSignal(false),
+		settingsRevision:     mygoui.NewSignal(0),
+		cloudSTTKeysExpanded: mygoui.NewSignal(false),
 		syncBusy:            mygoui.NewSignal(false),
 		syncPassphrase:      mygoui.NewSignal(""),
 		sttKeyDraft:         mygoui.NewSignal(""),
@@ -419,7 +444,12 @@ func (s *appState) mount() {
 			s.clearSecretDrafts()
 		}
 	})
-	watchChange(s.settingsTab.Get, func(int) { s.clearSecretDrafts() })
+	watchChange(s.settingsTab.Get, func(tab int) {
+		s.clearSecretDrafts()
+		if tab != 1 {
+			s.cloudSTTKeysExpanded.Set(false)
+		}
+	})
 
 	mygoui.Watch(s.theme.Get, func(th, prev domain.Theme) {
 		applyWindowTheme(s.uiCtx, th)
@@ -588,7 +618,7 @@ func (s *appState) TPeek(key string, args ...any) string {
 	return t(s.tr, s.lang.Peek(), key, args...)
 }
 
-func (s *appState) copyText(text string) {
+func (s *appState) writeClipboard(text string) {
 	if text == "" {
 		return
 	}
@@ -597,7 +627,52 @@ func (s *appState) copyText(text string) {
 	} else if s.uiCtx != nil {
 		s.uiCtx.WriteClipboard(text)
 	}
+}
+
+func (s *appState) copyText(text string) {
+	if text == "" {
+		return
+	}
+	s.writeClipboard(text)
 	s.toast(s.TPeek("history.copied"))
+}
+
+// launchAgentOrFallback launches the configured local Agent CLI, or gently falls
+// back to copying the prompt (and optionally opening ~/.mypeless/) without ever
+// showing a red error toast.
+func (s *appState) launchAgentOrFallback(lang domain.Language, req agentcli.LaunchRequest, openProfileDir bool) {
+	fallback := func() {
+		s.writeClipboard(req.Prompt)
+		if openProfileDir && s.opts.Profile != nil {
+			s.toast(t(s.tr, lang, "settings.agentCli.fallbackCopiedAndOpened"))
+		} else {
+			s.toast(t(s.tr, lang, "settings.agentCli.fallbackCopied"))
+		}
+	}
+	if s.opts.AgentCLI == nil {
+		if openProfileDir && s.opts.Profile != nil {
+			s.runAsync(func() { _ = s.opts.Profile.OpenDir() })
+		}
+		fallback()
+		return
+	}
+	cfg := s.settingsDraft.Peek().AgentCLI
+	s.runAsync(func() {
+		res := s.opts.AgentCLI.Launch(s.ctx, cfg, req)
+		if res.FallbackCopy || !res.Launched {
+			if openProfileDir && s.opts.Profile != nil {
+				_ = s.opts.Profile.OpenDir()
+			}
+			s.post(fallback)
+			return
+		}
+		s.post(func() {
+			s.toast(t(s.tr, lang, "settings.agentCli.launchedToast",
+				agentCLIProviderShortName(res.AgentProvider),
+				agentCLITerminalLabel(lang, res.Terminal),
+			))
+		})
+	})
 }
 
 func (s *appState) toast(msg string) {
@@ -969,6 +1044,13 @@ func (s *appState) openBluetoothSettings() {
 func (s *appState) openSettingsTab(tab int) {
 	s.settingsTab.Set(tab)
 	s.page.Set(PageSettings)
+}
+
+func (s *appState) openAIConfigTab(expandCloudSTT bool) {
+	if expandCloudSTT {
+		s.cloudSTTKeysExpanded.Set(true)
+	}
+	s.openSettingsTab(1)
 }
 
 func (s *appState) openMicSettings() {

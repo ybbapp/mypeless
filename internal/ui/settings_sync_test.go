@@ -166,10 +166,12 @@ func TestSyncHistoryRefresh(test *testing.T) {
 
 func TestSyncSettingsPreserveDraft(test *testing.T) {
 	ctrl := newFakeController(true)
-	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageSettings, nil)), 980, 740)
-	syncClick(test, view, "AI Polish")
-	syncClick(test, view, "Extra polish preference")
-	view.Type("local draft")
+	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageSettings, nil)), 980, 960)
+	syncClick(test, view, "AI Config")
+	syncClick(test, view, "LLM Model")
+	view.KeyPress(mygoui.Super, mygoui.KeyA)
+	view.KeyPress(0, mygoui.KeyBackspace)
+	view.Type("gpt-4.1-local")
 	ctrl.mu.Lock()
 	ctrl.snap.Settings.Theme = domain.ThemeDark
 	ctrl.snap.Sync.Enabled = true
@@ -180,26 +182,23 @@ func TestSyncSettingsPreserveDraft(test *testing.T) {
 	syncClick(test, view, "Save Settings")
 	waitFor(test, view, "merged settings", func() bool {
 		settings := ctrl.Snapshot().Settings
-		return settings.Theme == domain.ThemeDark && settings.PolishInstructions == "local draft"
+		return settings.Theme == domain.ThemeDark && settings.LLM.Model == "gpt-4.1-local"
 	})
 }
 
 func TestSyncRefreshPreservesPendingKey(test *testing.T) {
 	ctrl := newFakeController(true)
-	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageSettings, nil)), 980, 740)
-	syncClick(test, view, "AI Polish")
+	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageSettings, nil)), 980, 960)
+	syncClick(test, view, "AI Config")
 	syncClick(test, view, "LLM API Key")
 	view.Type("pending-key")
 	ctrl.mu.Lock()
-	ctrl.snap.Settings.AutoPolish = false
+	ctrl.snap.Settings.Theme = domain.ThemeDark
 	ctrl.publishLocked(true)
 	ctrl.mu.Unlock()
-	waitFor(test, view, "remote switch off", func() bool { return !view.HasText("Save LLM Key") })
-	ctrl.mu.Lock()
-	ctrl.snap.Settings.AutoPolish = true
-	ctrl.publishLocked(true)
-	ctrl.mu.Unlock()
-	waitFor(test, view, "remote switch on", func() bool { return view.HasText("Save LLM Key") })
+	waitFor(test, view, "remote theme synced while preserving pending key", func() bool {
+		return ctrl.Snapshot().Settings.Theme == domain.ThemeDark && view.HasText("Save LLM Key")
+	})
 	syncClick(test, view, "Save LLM Key")
 	waitFor(test, view, "pending key saved", func() bool {
 		ctrl.mu.Lock()

@@ -256,25 +256,37 @@ func TestSettingsOMLXAutoStartsManagedServerAndKeepsDefaultViewMinimal(t *testin
 	}
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1020, 2200)
 
-	// 1. Managed server auto-starts without clicking any start button -> status becomes running.
-	waitFor(t, tt, "managed server auto-started", func() bool {
+	// 1. Managed server auto-starts on Tab 0 -> clean 1-line status + link to Tab 1, zero server forms.
+	waitFor(t, tt, "managed server auto-started on Tab 0", func() bool {
 		omlx.mu.Lock()
 		started := omlx.startManagedCalls == 1
 		omlx.mu.Unlock()
-		return started && tt.HasText("● 运行中 :18765") && tt.HasText("✓ 使用中")
+		return started && tt.HasText("● 本地 AI 就绪 :18765") && tt.HasText("✓ 使用中") && tt.HasText("管理 AI 配置 →")
 	})
+	for _, hiddenOnTab0 := range []string{"HF 镜像源", "HTTP 代理", "重启", "停止", "删除", "卸载显存", "复制 AI 安装指令", "本机托管", "已有服务", "▸ 高级设置"} {
+		if tt.HasText(hiddenOnTab0) {
+			t.Fatalf("expected %q to be absent on Tab 0 Speech Recognition; texts: %q", hiddenOnTab0, tt.Texts())
+		}
+	}
 
-	// 2. Default view is minimal: advanced fields & destructive buttons are hidden by default.
-	for _, hidden := range []string{"HF 镜像源", "HTTP 代理", "重启", "停止", "删除", "卸载显存", "复制 AI 安装指令"} {
+	// 2. Click "管理 AI 配置 →" -> lands on Tab 1 AI Config with engine running and Advanced Settings collapsed.
+	if err := tt.Click("Manage Local AI Config"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "AI Config tab shows oMLX engine and repo with collapsed advanced", func() bool {
+		return tt.HasText("本地 AI 引擎 · oMLX") &&
+			tt.HasText("● 运行中 :18765") &&
+			tt.HasText("▸ 高级设置") &&
+			tt.HasText("卸载显存") &&
+			tt.HasText("删除")
+	})
+	for _, hidden := range []string{"HF 镜像源", "HTTP 代理", "重启", "停止", "复制 AI 安装指令"} {
 		if tt.HasText(hidden) {
 			t.Fatalf("expected %q to be hidden when Advanced Settings is collapsed; texts: %q", hidden, tt.Texts())
 		}
 	}
-	if !tt.HasText("▸ 高级设置") {
-		t.Fatalf("expected collapsed advanced toggle; texts: %q", tt.Texts())
-	}
 
-	// 3. Expand Advanced Settings -> managed server controls, config fields, key controls, and model cleanup appear.
+	// 3. Expand Advanced Settings -> managed server controls, config fields, key controls, and troubleshoot helpers appear.
 	if err := tt.Click("高级设置"); err != nil {
 		t.Fatal(err)
 	}
@@ -286,8 +298,7 @@ func TestSettingsOMLXAutoStartsManagedServerAndKeepsDefaultViewMinimal(t *testin
 			tt.HasText("HTTP 代理") &&
 			tt.HasText("重启") &&
 			tt.HasText("停止") &&
-			tt.HasText("卸载显存") &&
-			tt.HasText("删除") &&
+			tt.HasText("启动 Agent 排障") &&
 			tt.HasText("复制 AI 安装指令")
 	})
 
@@ -399,7 +410,13 @@ func TestSettingsOMLXAutoStartsManagedServerAndKeepsDefaultViewMinimal(t *testin
 		return len(omlx.saveManagedCalls) == 2 && omlx.saveManagedCalls[1].Port == 18888 && omlx.restartCalls == 3
 	})
 
-	// 9. Clicking Download while manually stopped auto-starts managed server first, then downloads model.
+	// 9. Switch back to Tab 0 -> clicking Download while manually stopped auto-starts managed server first, then downloads model.
+	if err := tt.Click("语音识别"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "speech tab download button visible", func() bool {
+		return tt.HasText("Qwen3-ASR 0.6B")
+	})
 	if err := tt.Click("Download Qwen3-ASR-0.6B-8bit"); err != nil {
 		t.Fatal(err)
 	}
@@ -412,7 +429,17 @@ func TestSettingsOMLXAutoStartsManagedServerAndKeepsDefaultViewMinimal(t *testin
 			omlx.downloadCalls[0].arg == "mlx-community/Qwen3-ASR-0.6B-8bit"
 	})
 
-	// 10. Manual stop -> switch to Existing -> switch back to Managed resumes auto-start.
+	// 10. Back on Tab 1: Manual stop -> switch to Existing -> switch back to Managed resumes auto-start.
+	if err := tt.Click("AI 配置"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "back on AI config tab running", func() bool {
+		return tt.HasText("● 运行中 :18888")
+	})
+	if err := tt.Click("高级设置"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "stop button visible", func() bool { return tt.HasText("停止") })
 	if err := tt.Click("停止"); err != nil {
 		t.Fatal(err)
 	}
@@ -459,8 +486,11 @@ func TestSettingsOMLXAutoStartFailureDoesNotLoop(t *testing.T) {
 
 	opts := newTestOptions(ctrl, PageSettings, nil)
 	opts.OMLX = omlx
-	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1020, 1200)
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1020, 1400)
 
+	if err := tt.Click("AI 配置"); err != nil {
+		t.Fatal(err)
+	}
 	waitFor(t, tt, "auto-start failure badge shown once", func() bool {
 		return tt.HasText("● 启动失败") && tt.HasText("port 18765 bind failed")
 	})
@@ -529,7 +559,7 @@ func TestSettingsOMLXNotInstalledInstallCardWithProgressAndLearnMore(t *testing.
 
 	// Concise Apple Speech callout -> Switch into oMLX.
 	waitFor(t, tt, "concise omlx recommendation callout", func() bool {
-		return tt.HasText("本地开源语音识别 · oMLX") &&
+		return tt.HasText("本地 AI 语音识别 · oMLX") &&
 			tt.HasText("免费 · 98.5% 准确") &&
 			tt.HasText("离线运行 · 错率降 78% · 无需配置") &&
 			tt.HasText("切换")
@@ -538,8 +568,16 @@ func TestSettingsOMLXNotInstalledInstallCardWithProgressAndLearnMore(t *testing.
 		t.Fatal(err)
 	}
 
-	// Minimal install card with 1 sentence + 2 buttons.
-	waitFor(t, tt, "concise oMLX install card", func() bool {
+	// Tab 0 shows neutral not-installed status + link to Tab 1 AI Config.
+	waitFor(t, tt, "not installed summary on Tab 0", func() bool {
+		return tt.HasText("未安装本地 AI 引擎") && tt.HasText("去 AI 配置启用 →")
+	})
+	if err := tt.Click("去 AI 配置启用 →"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tab 1 shows minimal install card with 1 sentence + 2 buttons.
+	waitFor(t, tt, "concise oMLX install card on Tab 1", func() bool {
 		return tt.HasText("● 未安装依赖") &&
 			tt.HasText("安装本地 AI 推理引擎 oMLX") &&
 			tt.HasText("安装 oMLX") &&
@@ -631,8 +669,8 @@ func TestSettingsOMLXDualModeAndSystemReuseImport(t *testing.T) {
 	opts.OMLX = omlx
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1020, 1400)
 
-	// 1. Single-line system oMLX reuse bar appears without auto-starting a duplicate managed server.
-	waitFor(t, tt, "system oMLX 1-line reuse bar", func() bool {
+	// 1. Single-line system oMLX reuse bar appears on Tab 0 without auto-starting a duplicate managed server.
+	waitFor(t, tt, "system oMLX 1-line reuse bar on Tab 0", func() bool {
 		return tt.HasText("检测到本机 oMLX（:8000）") && tt.HasText("直接复用")
 	})
 	if err := tt.Click("直接复用"); err != nil {
@@ -648,10 +686,16 @@ func TestSettingsOMLXDualModeAndSystemReuseImport(t *testing.T) {
 			ctrl.updateSettingsCall[len(ctrl.updateSettingsCall)-1].STT.OMLXMode == "external" &&
 			ctrl.updateSettingsCall[len(ctrl.updateSettingsCall)-1].STT.BaseURL == "http://127.0.0.1:8000/v1"
 		ctrl.mu.Unlock()
-		return imported && keyStored && savedExternal && tt.HasText("● 已连接") && tt.HasText("读取本机")
+		return imported && keyStored && savedExternal && tt.HasText("● 本地 AI 就绪 :8000")
 	})
 
-	// 2. Switch to Managed mode via segmented control, then back to External with port conflict.
+	// 2. Switch to Tab 1 (AI 配置) -> switch to Managed mode via segmented control, then back to External with port conflict.
+	if err := tt.Click("AI 配置"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "AI config shows connected external oMLX", func() bool {
+		return tt.HasText("● 已连接") && tt.HasText("读取本机")
+	})
 	if err := tt.Click("本机托管"); err != nil {
 		t.Fatal(err)
 	}
@@ -721,8 +765,8 @@ func TestSettingsOMLXModelDownloadsSwitchingAndTestStatus(t *testing.T) {
 	opts.OMLX = omlx
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1020, 2200)
 
-	waitFor(t, tt, "hero speech models rendered", func() bool {
-		return tt.HasText("● 运行中 :18765") &&
+	waitFor(t, tt, "hero speech models rendered on Tab 0", func() bool {
+		return tt.HasText("● 本地 AI 就绪 :18765") &&
 			tt.HasText("Qwen3-ASR 1.7B") &&
 			tt.HasText("推荐 · 98.5%") &&
 			tt.HasText("1.5 GB") &&
@@ -730,16 +774,11 @@ func TestSettingsOMLXModelDownloadsSwitchingAndTestStatus(t *testing.T) {
 			tt.HasText("GLM-ASR-Nano-2512-8bit")
 	})
 
-	// 1. Run Test Connection -> green "连接成功", then switch model -> immediately saves AND clears stale test result.
-	if err := tt.Click("测试连接"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "connection success", func() bool { return tt.HasText("连接成功") })
-
+	// 1. Switch recommended model immediately persists.
 	if err := tt.Click("Use SenseVoiceSmall"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "immediate save and stale test cleared", func() bool {
+	waitFor(t, tt, "immediate save on model switch", func() bool {
 		ctrl.mu.Lock()
 		defer ctrl.mu.Unlock()
 		if len(ctrl.updateSettingsCall) == 0 {
@@ -749,8 +788,7 @@ func TestSettingsOMLXModelDownloadsSwitchingAndTestStatus(t *testing.T) {
 		return last.STT.Provider == domain.STTOMLX &&
 			last.STT.OMLXMode == "managed" &&
 			last.STT.Model == "SenseVoiceSmall" &&
-			last.STT.BaseURL == "" &&
-			!tt.HasText("连接成功")
+			last.STT.BaseURL == ""
 	})
 
 	// 2. Select other downloaded model immediately persists.
@@ -764,7 +802,7 @@ func TestSettingsOMLXModelDownloadsSwitchingAndTestStatus(t *testing.T) {
 		return last.STT.Provider == domain.STTOMLX && last.STT.Model == "GLM-ASR-Nano-2512-8bit"
 	})
 
-	// 3. Download missing recommended model Qwen3-ASR-0.6B-8bit -> live progress 49% -> 82%, cancel, retry failed.
+	// 3. Download missing recommended model Qwen3-ASR-0.6B-8bit -> live progress, cancel, retry failed.
 	if err := tt.Click("Download Qwen3-ASR-0.6B-8bit"); err != nil {
 		t.Fatal(err)
 	}
@@ -790,10 +828,11 @@ func TestSettingsOMLXModelDownloadsSwitchingAndTestStatus(t *testing.T) {
 	}}
 	omlx.mu.Unlock()
 
-	if err := tt.Click("刷新"); err != nil {
+	// Switch to Tab 1 (AI Config) to verify download progress, cancel, retry, custom download, and external LAN test.
+	if err := tt.Click("AI 配置"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "live download progress 49%", func() bool {
+	waitFor(t, tt, "live download progress 49% on AI Config", func() bool {
 		return tt.HasText("49% · 460 / 960 MB · 60.0 MB/s · ~22s")
 	})
 
@@ -836,11 +875,7 @@ func TestSettingsOMLXModelDownloadsSwitchingAndTestStatus(t *testing.T) {
 		return len(omlx.retryCalls) == 1 && omlx.retryCalls[0].arg == "task-06b"
 	})
 
-	// 4. Custom model download inside expanded Advanced Settings.
-	if err := tt.Click("高级设置"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "custom model input visible", func() bool { return tt.HasText("模型管理") })
+	// 4. Custom model download in Local Model Repository on Tab 1.
 	replaceInputText(t, tt, "自定义模型", "mlx-community/whisper-large-v3-turbo")
 	if err := tt.Click("Download Custom Model"); err != nil {
 		t.Fatal(err)
@@ -862,7 +897,7 @@ func TestSettingsOMLXModelDownloadsSwitchingAndTestStatus(t *testing.T) {
 	ctrl.mu.Unlock()
 
 	replaceInputText(t, tt, "STT 接口地址（Base URL）", "http://192.168.1.88:8000/v1")
-	if err := tt.Click("测试连接"); err != nil {
+	if err := tt.Click("Test oMLX Connection"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "LAN host saved then tested", func() bool {
@@ -879,7 +914,7 @@ func TestSettingsOMLXModelDownloadsSwitchingAndTestStatus(t *testing.T) {
 	ctrl.mu.Lock()
 	ctrl.sttTestErr = domain.ErrEndpointApprovalRequired
 	ctrl.mu.Unlock()
-	if err := tt.Click("测试连接"); err != nil {
+	if err := tt.Click("Test oMLX Connection"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "endpoint approval hint", func() bool {

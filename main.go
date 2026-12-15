@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/ybbapp/mypeless/internal/agentcli"
 	"github.com/ybbapp/mypeless/internal/audio"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/hotkey"
@@ -203,6 +204,10 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		micMonitor.Stop()
 		historyPlayer.Stop()
 	})
+	var profileSvc ui.ProfileService
+	if profileStore != nil {
+		profileSvc = profileStore
+	}
 	opts := ui.MainWindowOptions(ctrl, tr, ui.MainViewOptions{
 		Navigator:          navigator,
 		PermissionService:  ui.NewPermissionFlowService(ctrl),
@@ -210,6 +215,8 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		HistoryAudioPlayer: historyPlayer,
 		PhoneMic:           phoneMic,
 		OMLX:               omlxMgr,
+		Profile:            profileSvc,
+		AgentCLI:           agentcli.NewManager(),
 		WatchAudioDevices: func(watchCtx context.Context) <-chan struct{} {
 			return watchMicrophones(watchCtx, audio.WatchDevices(watchCtx), phoneMic.WatchDevices(watchCtx))
 		},

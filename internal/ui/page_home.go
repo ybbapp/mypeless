@@ -487,7 +487,7 @@ func renderHomeConfigCard(s *appState, lang domain.Language) {
 					}
 					return t(s.tr, lang, "home.enabled")
 				},
-				func() { s.openSettingsTab(1) },
+				func() { s.openSettingsTab(0) },
 			)
 			renderConfigSummaryCell(
 				t(s.tr, lang, "settings.hotkey"),
