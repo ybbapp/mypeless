@@ -630,7 +630,7 @@ export function deriveScreenViewModel({
     pillState,
     badgeText,
     zoomed: targetZoom > 1,
-    zoomLabel: targetZoom === 3 ? '放大 3×' : targetZoom === 2.2 ? '跟随 2.2×' : '全屏',
+    zoomLabel: targetZoom === 3 ? '特写 3×' : targetZoom === 2.2 ? '放大镜 2.2×' : '全屏',
     showPipButton: Boolean(pipSupported) && !hasNotice,
     pipButtonDisabled: !pipSupported || !pipReady || hasNotice,
     showFullscreenButton: Boolean(fullscreenSupported) && !hasNotice,

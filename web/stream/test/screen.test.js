@@ -64,9 +64,9 @@ test('manual zoom cycles, survives resize and restores even a full overview on m
   const ctrl = createScreenController(options);
   ctrl.setConnected(true);
   ctrl.toggleWatch();
-  assert.equal(ctrl.getViewModel().zoomLabel, '跟随 2.2×');
+  assert.equal(ctrl.getViewModel().zoomLabel, '放大镜 2.2×');
   assert.equal(values.size, 0);
-  for (const [zoom, label] of [[3, '放大 3×'], [1, '全屏'], [2.2, '跟随 2.2×']]) {
+  for (const [zoom, label] of [[3, '特写 3×'], [1, '全屏'], [2.2, '放大镜 2.2×']]) {
     ctrl.cycleZoom();
     ctrl.setViewportWidth(900);
     assert.deepEqual(sent.pop(), { type: 'screen', action: 'zoom', zoom, follow: zoom > 1 });

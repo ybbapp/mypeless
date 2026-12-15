@@ -6,67 +6,76 @@ import (
 	"time"
 )
 
-func TestZoomCameraLevels(t *testing.T) {
-	camera := zoomCamera{width: 2200, height: 1320}
-	for _, step := range []struct {
-		zoom float64
-		want rect
-	}{
-		{1, rect{0, 0, 2200, 1320}},
-		{1.01, rect{0, 0, 2200, 1320}},
-		{2.2, rect{400, 200, 1000, 600}},
-		{3, rect{900 - 1100.0/3, 280, 2200.0 / 3, 440}},
-		{8, rect{625, 335, 550, 330}},
-		{1, rect{0, 0, 2200, 1320}},
-	} {
-		camera.setZoom(step.zoom, true)
-		got, changed := camera.Update(900, 500, 0)
-		want := step.want
-		if !changed || math.Abs(got.X-want.X)+math.Abs(got.Y-want.Y)+math.Abs(got.Width-want.Width)+math.Abs(got.Height-want.Height) > 1e-8 {
-			t.Fatalf("zoom %v: got %+v changed=%v, want %+v", step.zoom, got, changed, want)
+func TestZoomCameraLensLayoutAndReadability(t *testing.T) {
+	// 1. Fullscreen (1x) disables the magnifier lens completely.
+	cam := zoomCamera{width: 1920, height: 1080}
+	cam.setZoom(1, false)
+	if layout := cam.ComputeLens(500, 300, 1280, 720, 1280, 720, 0); layout.Active {
+		t.Fatalf("expected inactive lens at 1x, got %+v", layout)
+	}
+
+	// 2. Standard 2.2x magnifier over 1920x1080 desktop keeps generous full-desktop
+	// backdrop (~40% visible) and caps readable logical span <= 460pt.
+	cam.setZoom(2.2, true)
+	layout := cam.ComputeLens(960, 540, 2560, 1440, 1280, 720, 0)
+	if !layout.Active {
+		t.Fatal("expected active lens at 2.2x")
+	}
+	if layout.Dest.Width < 700 || layout.Dest.Width > 820 || layout.Dest.Height < 420 || layout.Dest.Height > 480 {
+		t.Fatalf("unexpected 2.2x lens footprint: %+v", layout.Dest)
+	}
+	logicalSpanW := layout.Source.Width * (cam.width / 2560)
+	if logicalSpanW > 465 || logicalSpanW < 220 {
+		t.Fatalf("expected readable logical span <=460pt, got %.1fpt", logicalSpanW)
+	}
+	// Preserve aspect ratio between source crop and destination lens (zero stretching).
+	srcAspect := layout.Source.Width / layout.Source.Height
+	dstAspect := layout.Dest.Width / layout.Dest.Height
+	if math.Abs(srcAspect-dstAspect) > 0.03 {
+		t.Fatalf("aspect mismatch: src=%.3f dst=%.3f", srcAspect, dstAspect)
+	}
+
+	// 3. Large 2560x1440 monitor still enforces readable logical span cap (auto-boosts magnification).
+	wide := zoomCamera{width: 2560, height: 1440}
+	wide.setZoom(2.2, true)
+	wideLayout := wide.ComputeLens(1280, 720, 2560, 1440, 1280, 720, 0)
+	if wideLayout.Source.Width > 465 {
+		t.Fatalf("2560pt display should cap logical span <=460pt for phone legibility, got %.1fpt", wideLayout.Source.Width)
+	}
+
+	// 4. Deadzone prevents micro-movement jitter, while larger moves track smoothly.
+	before := layout
+	small := cam.ComputeLens(980, 550, 2560, 1440, 1280, 720, 33*time.Millisecond)
+	if math.Abs(small.Source.X-before.Source.X) > 0.01 || math.Abs(small.Dest.X-before.Dest.X) > 0.01 {
+		t.Fatalf("micro-move inside deadzone should not move lens: before=%+v after=%+v", before, small)
+	}
+	moved := cam.ComputeLens(1700, 900, 2560, 1440, 1280, 720, 50*time.Millisecond)
+	if moved.Source.X <= before.Source.X || moved.Dest.X <= before.Dest.X {
+		t.Fatalf("expected lens to glide toward cursor: before=%+v moved=%+v", before, moved)
+	}
+
+	// 5. Corner clamping keeps floating lens safely inside frame margins without clipping.
+	for _, corner := range []struct{ x, y float64 }{{0, 0}, {1920, 0}, {0, 1080}, {1920, 1080}} {
+		c := zoomCamera{width: 1920, height: 1080}
+		c.setZoom(3.0, true)
+		l := c.ComputeLens(corner.x, corner.y, 2560, 1440, 1280, 720, 0)
+		if l.Source.X < 0 || l.Source.Y < 0 || l.Source.X+l.Source.Width > 2560.5 || l.Source.Y+l.Source.Height > 1440.5 {
+			t.Fatalf("corner %+v source out of bounds: %+v", corner, l.Source)
 		}
-		if again, changed := camera.Update(900, 500, time.Second); changed || again != got {
-			t.Fatalf("unexpected movement: %+v", again)
+		if l.Dest.X < 12 || l.Dest.Y < 12 || l.Dest.X+l.Dest.Width > 1268 || l.Dest.Y+l.Dest.Height > 708 {
+			t.Fatalf("corner %+v dest clipped frame margin: %+v", corner, l.Dest)
 		}
 	}
 }
 
-func TestZoomCameraFollow(t *testing.T) {
-	camera := zoomCamera{width: 2000, height: 1200}
-	camera.setZoom(2, false)
-	start, _ := camera.Update(1000, 600, 0)
-	if got, changed := camera.Update(2000, 0, time.Second); changed || got != start {
-		t.Fatal("moved with follow disabled", got)
+func TestCaptureSizeForLens(t *testing.T) {
+	// At 1x, capture equals encoder output directly.
+	if w, h := captureSize(1920, 1080, 1280, 720, false); w != 1280 || h != 720 {
+		t.Fatalf("1x capture = %dx%d, want 1280x720", w, h)
 	}
-	camera.setZoom(2, true)
-	for _, cursor := range [][2]float64{{800, 480}, {1200, 720}, {1201, 600}} {
-		if got, changed := camera.Update(cursor[0], cursor[1], time.Second); changed || got != start {
-			t.Fatal("jitter", got)
-		}
-	}
-	got, changed := camera.Update(1400, 380, 50*time.Millisecond)
-	if !changed || got.X <= start.X || got.X >= 700 || got.Y >= start.Y || got.Y <= 200 {
-		t.Fatal("expected partial pan", got)
-	}
-	got, changed = camera.Update(1400, 380, time.Second)
-	if !changed || math.Hypot(got.X-700, got.Y-200) > 0.01 {
-		t.Fatal("did not converge to safe edge", got)
-	}
-}
-
-func TestZoomCameraCorners(t *testing.T) {
-	for _, left := range []float64{0, 800} {
-		for _, top := range []float64{0, 600} {
-			camera := zoomCamera{width: 1200, height: 900}
-			camera.setZoom(3, true)
-			got, changed := camera.Update(3*left-100, 3*top-100, 0)
-			if !changed || got != (rect{left, top, 400, 300}) {
-				t.Fatal(got)
-			}
-			got, changed = camera.Update(1300-3*left, 1000-3*top, time.Second)
-			if !changed || math.Hypot(got.X-(800-left), got.Y-(600-top)) > 0.01 {
-				t.Fatal(got)
-			}
-		}
+	// When zoomed, capture upgrades to crisp Retina/2K source capped at 2560 even dims.
+	w, h := captureSize(1920, 1080, 1280, 720, true)
+	if w != 2560 || h != 1440 || w%2 != 0 || h%2 != 0 {
+		t.Fatalf("zoomed capture = %dx%d, want 2560x1440", w, h)
 	}
 }

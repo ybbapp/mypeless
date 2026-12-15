@@ -1,6 +1,12 @@
 package screen
 
-import "testing"
+import (
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/ebitengine/purego"
+)
 
 func TestStreamConfiguration(t *testing.T) {
 	if err := loadCapture(); err != nil {
@@ -9,7 +15,7 @@ func TestStreamConfiguration(t *testing.T) {
 	defer autoreleasePool()()
 	policy := newAdaptive()
 	status := policy.status("hevc", 1920, 1080)
-	config := configureStream(status, rect{}, false)
+	config := configureStream(status, status.Width, status.Height)
 	defer release(config)
 	interval := send[cmTime](config, "minimumFrameInterval")
 	if interval.Value != 1 || interval.Scale != 24 || interval.Flags != 1 || interval.Epoch != 0 || send[int](config, "width") != 1280 || send[int](config, "height") != 720 {
@@ -17,16 +23,106 @@ func TestStreamConfiguration(t *testing.T) {
 	}
 }
 
-func TestSourceRectRoundTrip(t *testing.T) {
+func TestLensCompositorDarwin(t *testing.T) {
 	if err := loadCapture(); err != nil {
 		t.Fatal(err)
 	}
+	if err := loadCoreImage(); err != nil {
+		t.Fatal(err)
+	}
 	defer autoreleasePool()()
-	policy := newAdaptive()
-	want := cgRect{123.25, 77.875, 800.5, 450.125}
-	config := configureStream(policy.status("hevc", 1920, 1080), rect(want), true)
-	defer release(config)
-	if got := send[cgRect](config, "sourceRect"); got != want || !send[bool](config, "scalesToFit") {
-		t.Fatalf("sourceRect = %+v, want %+v with scalesToFit", got, want)
+
+	var (
+		lockBase    func(uintptr, uint64) int32
+		unlockBase  func(uintptr, uint64) int32
+		baseAddress func(uintptr) unsafe.Pointer
+		bytesPerRow func(uintptr) int
+	)
+	purego.RegisterLibFunc(&lockBase, purego.RTLD_DEFAULT, "CVPixelBufferLockBaseAddress")
+	purego.RegisterLibFunc(&unlockBase, purego.RTLD_DEFAULT, "CVPixelBufferUnlockBaseAddress")
+	purego.RegisterLibFunc(&baseAddress, purego.RTLD_DEFAULT, "CVPixelBufferGetBaseAddress")
+	purego.RegisterLibFunc(&bytesPerRow, purego.RTLD_DEFAULT, "CVPixelBufferGetBytesPerRow")
+
+	// Build a 640x360 BGRA synthetic desktop:
+	//   Top-left quadrant = RED, Top-right = GREEN, Bottom-left = BLUE, Bottom-right = YELLOW.
+	const capW, capH = 640, 360
+	const outW, outH = 320, 180
+	var src uintptr
+	if code := captureAPI.createPixel(0, capW, capH, pixelFormatBGRA, 0, &src); code != 0 || src == 0 {
+		t.Fatalf("createPixel src failed: %d", code)
+	}
+	defer vt.release(src)
+
+	lockBase(src, 0)
+	srcPtr := baseAddress(src)
+	srcStride := bytesPerRow(src)
+	for y := 0; y < capH; y++ {
+		row := unsafe.Slice((*byte)(unsafe.Add(srcPtr, y*srcStride)), capW*4)
+		for x := 0; x < capW; x++ {
+			var b, g, r byte
+			switch {
+			case x < capW/2 && y < capH/2:
+				r = 240 // top-left RED
+			case x >= capW/2 && y < capH/2:
+				g = 240 // top-right GREEN
+			case x < capW/2 && y >= capH/2:
+				b = 240 // bottom-left BLUE
+			default:
+				r, g = 240, 240 // bottom-right YELLOW
+			}
+			row[x*4+0], row[x*4+1], row[x*4+2], row[x*4+3] = b, g, r, 255
+		}
+	}
+	unlockBase(src, 0)
+
+	comp, err := newLensCompositor(outW, outH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer comp.close()
+
+	// Place cursor in top-left RED quadrant (120, 70 on 1920x1080 display).
+	cam := zoomCamera{width: 1920, height: 1080}
+	cam.setZoom(2.5, true)
+	layout := cam.ComputeLens(120, 70, capW, capH, outW, outH, 0)
+	if !layout.Active {
+		t.Fatal("expected active lens")
+	}
+
+	start := time.Now()
+	out, err := comp.Render(src, layout)
+	cold := time.Since(start)
+	if err != nil || out == 0 {
+		t.Fatalf("Render failed: %v", err)
+	}
+	warmStart := time.Now()
+	out, err = comp.Render(src, layout)
+	warm := time.Since(warmStart)
+	if err != nil || out == 0 {
+		t.Fatalf("Warm Render failed: %v", err)
+	}
+	t.Logf("Metal GPU lens render %dx%d -> %dx%d cold=%s warm=%s (dest=%+v)", capW, capH, outW, outH, cold, warm, layout.Dest)
+
+	lockBase(out, 1)
+	defer unlockBase(out, 1)
+	outPtr := baseAddress(out)
+	outStride := bytesPerRow(out)
+	sample := func(x, y int) (r, g, b byte) {
+		p := (*[4]byte)(unsafe.Add(outPtr, y*outStride+x*4))
+		return p[2], p[1], p[0]
+	}
+
+	// Inside the floating lens center: should be bright RED (un-dimmed magnified top-left quadrant).
+	lx := int(layout.Dest.X + layout.Dest.Width/2)
+	ly := int(layout.Dest.Y + layout.Dest.Height/2)
+	r, g, b := sample(lx, ly)
+	if r < 180 || g > 40 || b > 40 {
+		t.Fatalf("lens center (%d,%d) expected bright RED, got RGB(%d,%d,%d)", lx, ly, r, g, b)
+	}
+
+	// Far bottom-right corner outside the lens: should show dimmed YELLOW desktop background.
+	brR, brG, brB := sample(outW-4, outH-4)
+	if brR < 90 || brG < 90 || brR > 210 || brB > 40 {
+		t.Fatalf("background corner expected dimmed YELLOW, got RGB(%d,%d,%d)", brR, brG, brB)
 	}
 }

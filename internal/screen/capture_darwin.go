@@ -99,10 +99,14 @@ type capture struct {
 	stream, delegate objc.ID
 	queue            uintptr
 	width, height    int
+	capW, capH       int
 	policy           adaptive
 	status           domain.ScreenStreamStatus
 	encoder          *encoder
-	pixel            uintptr
+	pixel            uintptr // last ready-to-encode buffer (outW x outH)
+	rawPixel         uintptr // last captured source buffer (capW x capH)
+	lens             *lensCompositor
+	lastFrame        time.Time
 	pending          atomic.Bool
 	onSample         func(domain.ScreenSample)
 	onStatus         func(domain.ScreenStreamStatus)
@@ -110,7 +114,6 @@ type capture struct {
 	started          bool
 	camera           zoomCamera
 	origin           cgPoint
-	done             chan struct{}
 }
 
 func NewStreamer() domain.ScreenStreamer  { return &streamer{} }
@@ -153,14 +156,11 @@ func mainDisplay(ctx context.Context) (objc.ID, error) {
 	}
 }
 
-func configureStream(status domain.ScreenStreamStatus, source rect, useSourceRect bool) objc.ID {
+func configureStream(status domain.ScreenStreamStatus, capW, capH int) objc.ID {
 	config := send[objc.ID](class("SCStreamConfiguration"), "new")
-	send[objc.ID](config, "setWidth:", status.Width)
-	send[objc.ID](config, "setHeight:", status.Height)
+	send[objc.ID](config, "setWidth:", capW)
+	send[objc.ID](config, "setHeight:", capH)
 	send[objc.ID](config, "setScalesToFit:", true)
-	if useSourceRect {
-		send[objc.ID](config, "setSourceRect:", cgRect(source))
-	}
 	send[objc.ID](config, "setPixelFormat:", uint32(0x34323076))
 	send[objc.ID](config, "setShowsCursor:", true)
 	send[objc.ID](config, "setQueueDepth:", 3)
@@ -234,8 +234,8 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 		camera.setZoom(1, false)
 	}
 	run.camera = camera
-	run.updateCamera(0)
 	run.status.Zoom, run.status.FollowCursor = camera.zoom, camera.follow
+	run.capW, run.capH = captureSize(run.width, run.height, run.status.Width, run.status.Height, camera.cropped())
 	run.encoder, err = newEncoder(run.status, run.onSample, run.fail)
 	if err != nil {
 		return err
@@ -248,7 +248,7 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 	}()
 	filter := send[objc.ID](send[objc.ID](class("SCContentFilter"), "alloc"), "initWithDisplay:excludingWindows:", display, send[objc.ID](class("NSArray"), "array"))
 	defer release(filter)
-	config := configureStream(run.status, run.camera.applied, run.camera.cropped())
+	config := configureStream(run.status, run.capW, run.capH)
 	defer release(config)
 	run.delegate = send[objc.ID](captureAPI.delegate, "new")
 	run.queue = captureAPI.queue("app.mypeless.screen", 0)
@@ -262,32 +262,23 @@ func (service *streamer) StartWithLevel(ctx context.Context, codec domain.Screen
 		return err
 	}
 	service.current = run
-	run.done = make(chan struct{})
-	go run.followCursor()
 	run.cancel = context.AfterFunc(ctx, func() { service.stop(run) })
 	onStatus(run.status)
 	return nil
 }
 
-func (run *capture) updateCamera(dt time.Duration) bool {
-	position := cgPoint{run.camera.width / 2, run.camera.height / 2}
-	if run.camera.cropped() {
-		if event := graphics.event(0); event != 0 {
-			position = graphics.location(event)
-			vt.release(event)
-			position.X -= run.origin.X
-			position.Y -= run.origin.Y
-		} else if run.camera.applied.Width != 0 {
-			return false
-		}
+func (run *capture) cursorPosition() cgPoint {
+	if event := graphics.event(0); event != 0 {
+		pos := graphics.location(event)
+		vt.release(event)
+		return cgPoint{pos.X - run.origin.X, pos.Y - run.origin.Y}
 	}
-	_, changed := run.camera.Update(position.X, position.Y, dt)
-	return changed
+	return cgPoint{run.camera.width / 2, run.camera.height / 2}
 }
 
-func (run *capture) reconfigure(status domain.ScreenStreamStatus) error {
+func (run *capture) reconfigure(status domain.ScreenStreamStatus, capW, capH int) error {
 	defer autoreleasePool()()
-	config := configureStream(status, run.camera.applied, true)
+	config := configureStream(status, capW, capH)
 	defer release(config)
 	return run.command(context.Background(), "updateConfiguration:completionHandler:", config)
 }
@@ -300,42 +291,35 @@ func (service *streamer) SetZoom(zoom float64, follow bool) {
 		service.initial.setZoom(zoom, follow)
 		return
 	}
+	run.frames.Lock()
 	run.camera.setZoom(zoom, follow)
 	run.status.Zoom, run.status.FollowCursor = run.camera.zoom, follow
-	if run.updateCamera(0) {
-		if err := run.reconfigure(run.status); err != nil {
+	nextCapW, nextCapH := captureSize(run.width, run.height, run.status.Width, run.status.Height, run.camera.cropped())
+	needReconfig := nextCapW != run.capW || nextCapH != run.capH
+	status := run.status
+	run.frames.Unlock()
+
+	if needReconfig {
+		if err := run.reconfigure(status, nextCapW, nextCapH); err != nil {
 			run.fail(err)
 			return
 		}
-	}
-	run.onStatus(run.status)
-}
-
-func (run *capture) followCursor() {
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-	last := time.Now()
-	for {
-		select {
-		case <-run.done:
-			return
-		case now := <-ticker.C:
-			run.owner.mu.Lock()
-			if run.owner.current != run {
-				run.owner.mu.Unlock()
-				return
-			}
-			if run.camera.cropped() && run.camera.follow && run.updateCamera(now.Sub(last)) {
-				if err := run.reconfigure(run.status); err != nil {
-					run.owner.mu.Unlock()
-					run.fail(err)
-					return
-				}
-			}
-			run.owner.mu.Unlock()
-			last = now
+		run.frames.Lock()
+		if !run.closed {
+			run.capW, run.capH = nextCapW, nextCapH
 		}
+		run.frames.Unlock()
+	} else {
+		// Re-composite the cached high-res frame immediately so toggling 2.2x <-> 3x
+		// updates right away even when the desktop is completely still.
+		run.frames.Lock()
+		if !run.closed && run.rawPixel != 0 {
+			defer autoreleasePool()()
+			run.processFrameLocked(run.rawPixel, time.Now())
+		}
+		run.frames.Unlock()
 	}
+	run.onStatus(status)
 }
 
 func screenFrame(self objc.ID, _ objc.SEL, stream objc.ID, buffer uintptr, kind int) {
@@ -359,11 +343,68 @@ func screenFrame(self objc.ID, _ objc.SEL, stream objc.ID, buffer uintptr, kind 
 		return
 	}
 	pixel := vt.image(buffer)
-	if pixel == 0 || captureAPI.width(pixel) != run.status.Width || captureAPI.height(pixel) != run.status.Height {
+	if pixel == 0 {
 		return
 	}
-	run.cache(pixel)
-	run.submit()
+	pw, ph := captureAPI.width(pixel), captureAPI.height(pixel)
+	if pw != run.capW || ph != run.capH {
+		// Accept exact encoder-sized frames during zoom transitions to avoid gaps.
+		if pw != run.status.Width || ph != run.status.Height {
+			return
+		}
+	}
+	run.cacheRaw(pixel)
+	run.processFrameLocked(pixel, time.Now())
+}
+
+func (run *capture) processFrameLocked(srcPixel uintptr, now time.Time) {
+	pw, ph := captureAPI.width(srcPixel), captureAPI.height(srcPixel)
+	outW, outH := run.status.Width, run.status.Height
+	dt := time.Duration(0)
+	if !run.lastFrame.IsZero() {
+		dt = min(200*time.Millisecond, max(0, now.Sub(run.lastFrame)))
+	}
+	run.lastFrame = now
+
+	if run.camera.cropped() {
+		cursor := run.cursorPosition()
+		layout := run.camera.ComputeLens(cursor.X, cursor.Y, pw, ph, outW, outH, dt)
+		if layout.Active {
+			if run.lens == nil {
+				comp, err := newLensCompositor(outW, outH)
+				if err == nil {
+					run.lens = comp
+				}
+			} else if err := run.lens.resize(outW, outH); err != nil {
+				run.lens.close()
+				run.lens = nil
+			}
+			if run.lens != nil {
+				if rendered, err := run.lens.Render(srcPixel, layout); err == nil && rendered != 0 {
+					run.cache(rendered)
+					run.submit()
+					return
+				}
+			}
+		}
+	}
+	if pw == outW && ph == outH {
+		run.cache(srcPixel)
+		run.submit()
+		return
+	}
+	// Downscale fallback if compositor was unavailable while capture > encoder size.
+	var transfer, scaled uintptr
+	if captureAPI.createTransfer(0, &transfer) == 0 {
+		defer vt.release(transfer)
+		if captureAPI.createPixel(0, outW, outH, 0x34323076, 0, &scaled) == 0 {
+			defer vt.release(scaled)
+			if captureAPI.transfer(transfer, srcPixel, scaled) == 0 {
+				run.cache(scaled)
+				run.submit()
+			}
+		}
+	}
 }
 
 func (run *capture) cache(pixel uintptr) {
@@ -374,6 +415,16 @@ func (run *capture) cache(pixel uintptr) {
 		vt.release(run.pixel)
 	}
 	run.pixel = pixel
+}
+
+func (run *capture) cacheRaw(pixel uintptr) {
+	if pixel != 0 {
+		vt.retain(pixel)
+	}
+	if run.rawPixel != 0 {
+		vt.release(run.rawPixel)
+	}
+	run.rawPixel = pixel
 }
 
 func (run *capture) resizeCache(next domain.ScreenStreamStatus) {
@@ -428,6 +479,11 @@ func (run *capture) close() error {
 	run.frames.Lock()
 	run.closed = true
 	run.cache(0)
+	run.cacheRaw(0)
+	if run.lens != nil {
+		run.lens.close()
+		run.lens = nil
+	}
 	run.frames.Unlock()
 	var err error
 	if run.started {
@@ -456,9 +512,6 @@ func (service *streamer) stop(expected *capture) error {
 		return nil
 	}
 	service.current = nil
-	if run.done != nil {
-		close(run.done)
-	}
 	err := run.close()
 	run.onStatus(domain.ScreenStreamStatus{})
 	return err
@@ -496,14 +549,22 @@ func (service *streamer) UpdateStats(stats domain.ScreenClientStats) {
 
 func (run *capture) adjust() {
 	defer autoreleasePool()()
+	run.frames.Lock()
 	next := run.policy.status(run.status.Codec, run.width, run.height)
 	next.Zoom, next.FollowCursor = run.status.Zoom, run.status.FollowCursor
-	if err := run.reconfigure(next); err != nil {
+	nextCapW, nextCapH := captureSize(run.width, run.height, next.Width, next.Height, run.camera.cropped())
+	run.frames.Unlock()
+
+	if err := run.reconfigure(next, nextCapW, nextCapH); err != nil {
 		run.fail(err)
 		return
 	}
 	run.frames.Lock()
 	defer run.frames.Unlock()
+	if run.closed {
+		return
+	}
+	run.capW, run.capH = nextCapW, nextCapH
 	if next.Width != run.status.Width || next.Height != run.status.Height {
 		replacement, err := newEncoder(next, run.onSample, run.fail)
 		if err != nil {
