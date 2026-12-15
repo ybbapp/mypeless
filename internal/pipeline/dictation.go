@@ -443,7 +443,7 @@ func (c *Controller) runLevelsLoop(ctx context.Context, rec *recordingSession, l
 	autoStopped := false
 
 	maybeAutoStop := func(now time.Time) {
-		if !rec.autoStopOnSilence || autoStopped {
+		if levelsCh == nil || !rec.autoStopOnSilence || autoStopped {
 			return
 		}
 		c.mu.Lock()
@@ -489,8 +489,9 @@ func (c *Controller) runLevelsLoop(ctx context.Context, rec *recordingSession, l
 			return
 		case lvl, ok := <-levelsCh:
 			if !ok {
-				// The recorder closes its channels at the end of this session.
-				return
+				// Preview is optional. Only the recorder can confirm capture ended.
+				levelsCh = nil
+				continue
 			}
 			if lvl < 0 {
 				lvl = 0

@@ -107,11 +107,14 @@ final class IMERecorder {
     private var bytes = Data()
     private var tapped = false
 
+    func owns(_ audio: AVAudioEngine) -> Bool { engine === audio }
+
     func start() throws {
         let session = AVAudioSession.sharedInstance()
-        guard session.recordPermission == .granted, session.isInputAvailable else { throw CocoaError(.featureUnsupported) }
+        guard session.recordPermission == .granted else { throw CocoaError(.featureUnsupported) }
         try session.setCategory(.playAndRecord, options: [.mixWithOthers])
         try session.setActive(true)
+        guard session.isInputAvailable else { throw CocoaError(.featureUnsupported) }
         try Self.installTap(engine) { [weak self] data in self?.append(data) }
         tapped = true
         try engine.start()

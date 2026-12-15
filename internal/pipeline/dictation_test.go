@@ -1301,3 +1301,23 @@ func TestClosedCapturePreservesRawTextOnPolishFailure(t *testing.T) {
 		t.Fatalf("injections: %v", native.injections)
 	}
 }
+
+func TestClosedLevelPreviewKeepsLiveCapture(t *testing.T) {
+	audio := new(fakeAudio)
+	ctrl, sub := dictationFixture(t, Deps{Audio: audio}, &fakeSTTEngine{id: domain.STTOpenAI}, func(*domain.Settings) {})
+	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	audio.mu.Lock()
+	close(audio.levelsCh)
+	audio.levelsCh = nil
+	audio.mu.Unlock()
+	for awaitValue(t, sub).Capsule.Duration < 3*levelPublishInterval {
+		if !audio.IsRecording() {
+			t.Fatal("preview closure stopped capture")
+		}
+	}
+	if err := ctrl.CancelRecording(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}

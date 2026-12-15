@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"runtime"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -36,7 +36,7 @@ type app struct {
 	lastAutoRaw                           string
 	connected, connecting                 bool
 	recording, starting                   bool
-	micLive, micOpening                   bool
+	micLive, micOpening, micAuthorized    bool
 	micReason                             string
 	recent                                []string
 	hostsMeta                             map[string]recentHost
@@ -46,7 +46,8 @@ type app struct {
 	cancel                                context.CancelFunc
 	peer                                  *client
 	generation                            int
-	micLock                               sync.Mutex
+	micDone                               <-chan struct{}
+	backgrounded                          bool
 	micCancel                             context.CancelFunc
 	paint                                 func()
 	suppressUntil, deadline, lastActivity time.Time
@@ -143,6 +144,7 @@ func Open() {
 		var payload struct{ Muted bool }
 		if json.Unmarshal(raw, &payload) == nil && remote.connected && remote.muted != payload.Muted {
 			remote.muted = payload.Muted
+			remote.syncMic()
 			remote.pad.send(command{Type: "mute-state", Muted: &payload.Muted})
 			remote.refresh()
 		}
@@ -185,9 +187,13 @@ func Open() {
 		if json.Unmarshal(raw, &payload) != nil {
 			return
 		}
+		if !remote.acceptPCM() {
+			return
+		}
 		remote.micLive = payload.Ready
 		if payload.Ready {
 			remote.micReason = ""
+			remote.resumeVoice()
 		} else if payload.Reason != "" {
 			remote.micReason = payload.Reason
 		}
@@ -195,7 +201,12 @@ func Open() {
 	})
 	offAudio := plugin.On("pcm", func(raw []byte) {
 		var frame struct{ Data []byte }
-		if remote.micLive && !remote.muted && remote.hasControl() && remote.peer != nil && json.Unmarshal(raw, &frame) == nil {
+		if remote.acceptPCM() && json.Unmarshal(raw, &frame) == nil && len(frame.Data) > 0 && len(frame.Data)%2 == 0 {
+			if !remote.micLive {
+				remote.micLive, remote.micReason = true, ""
+				remote.resumeVoice()
+				remote.refresh()
+			}
 			remote.peer.pcm(frame.Data)
 		}
 	})
@@ -209,8 +220,12 @@ func Open() {
 		}
 	})
 	remote.window.OnHide(remote.hide)
-	mygo.App.OnDidResignActive(remote.hide)
+	offBackground := plugin.On("background", func([]byte) { remote.hide() })
+	if runtime.GOOS != "ios" {
+		mygo.App.OnDidResignActive(remote.hide)
+	}
 	mygo.App.OnDidBecomeActive(func() {
+		remote.backgrounded = false
 		remote.syncPower()
 		remote.syncMic()
 		remote.refreshNativeStatus()
@@ -223,6 +238,7 @@ func Open() {
 	mygo.App.OnQuit(func() {
 		close(remote.ime.updates)
 		remote.ime.updates = nil
+		offBackground()
 		offAudio()
 		offMic()
 		offTwo()
@@ -749,6 +765,12 @@ func (remote *app) startVoice() {
 		return
 	}
 	remote.syncMic()
+	if remote.window != nil && !remote.micLive {
+		remote.starting = remote.wantMic()
+		remote.refresh()
+		return
+	}
+	remote.starting = false
 	remote.recording = true
 	remote.captionAnim.receive(event{Type: "caption", Phase: "listening"}, remote.now())
 	remote.bumpCaption()
@@ -760,6 +782,12 @@ func (remote *app) startVoice() {
 	remote.refresh()
 }
 
+func (remote *app) resumeVoice() {
+	if remote.starting && remote.acceptPCM() && remote.micLive {
+		remote.startVoice()
+	}
+}
+
 func (remote *app) bumpCaption() {
 	if remote.captionTick != nil {
 		remote.captionTick.Set(remote.captionTick.Peek() + 1)
@@ -767,7 +795,26 @@ func (remote *app) bumpCaption() {
 }
 
 func (remote *app) wantMic() bool {
-	return remote.connected && !remote.reconnecting && remote.peer != nil && !remote.muted && remote.hasControl() && remote.window != nil
+	return (!remote.backgrounded || remote.prefs.KeepAlive) && remote.connected && !remote.reconnecting && remote.peer != nil && !remote.muted && remote.hasControl() && remote.window != nil
+}
+
+// A valid native frame is stronger evidence than a delayed micState event.
+func (remote *app) acceptPCM() bool {
+	return remote.micAuthorized && remote.micCancel != nil && remote.wantMic()
+}
+
+// Queue on the UI thread so a late stop cannot overtake the next start.
+func (remote *app) queueMic(op func()) {
+	previous := remote.micDone
+	done := make(chan struct{})
+	remote.micDone = done
+	go func() {
+		defer close(done)
+		if previous != nil {
+			<-previous
+		}
+		op()
+	}()
 }
 
 func (remote *app) syncMic() {
@@ -784,16 +831,28 @@ func (remote *app) armMic() {
 	if remote.window == nil || remote.micLive || remote.micOpening {
 		return
 	}
+	if remote.micCancel != nil {
+		remote.micCancel()
+	}
 	remote.micOpening = true
 	remote.micReason = "opening"
 	ctx, cancel := context.WithCancel(context.Background())
 	remote.micCancel = cancel
-	go func() {
-		remote.micLock.Lock()
-		defer remote.micLock.Unlock()
+	remote.queueMic(func() {
+		if ctx.Err() != nil {
+			return
+		}
 		status, err := permissionflow.Request(ctx, permissionflow.Microphone)
 		plugin := mygo.Native("remoteinput")
-		ok := err == nil && status == permissionflow.Granted && ctx.Err() == nil && plugin.Call(context.Background(), "start", nil, nil) == nil
+		ok := err == nil && status == permissionflow.Granted && ctx.Err() == nil
+		if ok {
+			remote.window.Update(func() {
+				if ctx.Err() == nil {
+					remote.micAuthorized = true
+				}
+			})
+			ok = ctx.Err() == nil && plugin.Call(context.Background(), "start", nil, nil) == nil
+		}
 		if remote.window == nil {
 			return
 		}
@@ -803,13 +862,18 @@ func (remote *app) armMic() {
 			}
 			remote.micOpening = false
 			if !ok {
-				remote.micLive = false
-				remote.micReason = "denied"
+				remote.micLive, remote.micAuthorized, remote.starting = false, false, false
+				remote.micCancel = nil
+				cancel()
+				remote.micReason = "interrupted"
+				if err == nil && status != permissionflow.Granted {
+					remote.micReason = "denied"
+				}
 				remote.status = "无法打开麦克风，还不能说话"
 				remote.refresh()
 			}
 		})
-	}()
+	})
 }
 
 func (remote *app) disarmMic() {
@@ -817,10 +881,10 @@ func (remote *app) disarmMic() {
 		remote.micCancel()
 		remote.micCancel = nil
 	}
-	remote.micOpening = false
+	remote.micOpening, remote.micAuthorized, remote.starting = false, false, false
 	remote.micLive = false
 	if remote.window != nil {
-		go mygo.Native("remoteinput").Call(context.Background(), "stop", nil, nil)
+		remote.queueMic(func() { _ = mygo.Native("remoteinput").Call(context.Background(), "stop", nil, nil) })
 	}
 }
 

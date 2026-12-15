@@ -98,6 +98,7 @@ func (remote *app) managePower(states <-chan powerState) {
 }
 
 func (remote *app) hide() {
+	remote.backgrounded = true
 	remote.releaseBackspace()
 	if !remote.prefs.KeepAlive {
 		remote.stopVoice("cancel")

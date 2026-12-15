@@ -33,6 +33,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         set { routeLock.withLock { destination = newValue } }
     }
     private var borrowedTap = false
+    private var bridgePaused = false
+    private var bridgeFinished = false
     private weak var bridgeAlert: UIAlertController?
     private var reportedReady: Bool?
     private var reportedReason = ""
@@ -40,11 +42,18 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     override init() {
         super.init()
         NotificationCenter.default.addObserver(self, selector: #selector(checkBridge), name: UIApplication.didBecomeActiveNotification, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(cancelBridge), name: UIApplication.didEnterBackgroundNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(enteredBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(interruption(_:)),
             name: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance())
+        NotificationCenter.default.addObserver(self, selector: #selector(engineChanged(_:)),
+            name: .AVAudioEngineConfigurationChange, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(proximityChanged),
             name: UIDevice.proximityStateDidChangeNotification, object: nil)
+    }
+
+    @objc private func enteredBackground() {
+        cancelBridge()
+        PluginHost.emit("remoteinput", "background")
     }
 
     private func syncProximityMonitoring() {
@@ -69,12 +78,63 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         isNear = near
         PluginHost.emit("remoteinput", "audioProfile", ["profile": near ? "earpiece" : "open", "near": near])
         guard bridge == nil, !interrupted else { return }
-        if activeCallUUID != nil {
-            if callAudioActive {
-                try? applyAudioSessionMode(near: near, restartEngine: true)
+        guard activeCallUUID == nil ? recording : callAudioActive else { return }
+        // Rebuild the tap for the new hardware format. If routing fails, restore
+        // the previous working mode instead of leaving the engine stopped.
+        let previous = sessionMode == .voiceChat
+        releaseEngine()
+        do { try updateAudio() } catch {
+            releaseEngine()
+            isNear = previous
+            recoverAudio()
+        }
+    }
+
+    @objc private func engineChanged(_ note: Notification) {
+        guard let changed = note.object as? AVAudioEngine else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.interrupted, !changed.isRunning else { return }
+            if changed === self.engine {
+                self.releaseEngine()
+            } else if !self.borrowedTap, !self.bridgePaused, self.bridge?.owns(changed) == true {
+                self.pauseBridge()
+            } else { return }
+            self.recoverAudio()
+        }
+    }
+
+    private func pauseBridge() {
+        guard let bridge, !bridgeFinished, !bridgePaused else { return }
+        bridge.stop()
+        bridgePaused = true
+        bridgeAlert?.title = "录音中断，可发送已录部分"
+    }
+
+    private func recoverAudio() {
+        do {
+            if let bridge {
+                guard bridgePaused, !bridgeFinished, !interrupted else { return }
+                if borrowedTap {
+                    if activeCallUUID != nil && !callAudioActive { return }
+                    try configureCaptureSession(near: proximityWanted && isNear)
+                    if activeCallUUID == nil { try AVAudioSession.sharedInstance().setActive(true) }
+                    let audio = makeSilentEngine()
+                    engine = audio
+                    try installTap(audio)
+                    try audio.start()
+                } else {
+                    try bridge.start()
+                }
+                bridgePaused = false
+                bridgeAlert?.title = "录音中 · 最长 60 秒"
+                return
             }
-        } else if recording {
-            try? applyAudioSessionMode(near: near, restartEngine: true)
+            try updateAudio()
+        } catch {
+            bridge?.stop()
+            releaseEngine()
+            emitMic(reason: "interrupted")
+            PluginHost.emit("remoteinput", "powerError")
         }
     }
 
@@ -87,32 +147,6 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         try session.setCategory(.playAndRecord, mode: desiredMode, options: options)
         sessionCategory = .playAndRecord
         sessionMode = desiredMode
-    }
-
-    private func applyAudioSessionMode(near: Bool, restartEngine: Bool) throws {
-        let desiredMode: AVAudioSession.Mode = near ? .voiceChat : .default
-        if sessionCategory == .playAndRecord && sessionMode == desiredMode && !restartEngine {
-            return
-        }
-        let wasRunning = engine?.isRunning == true
-        let wasTapped = tapped
-        if wasRunning || wasTapped {
-            removeTap()
-            engine?.stop()
-        }
-        try configureCaptureSession(near: near)
-        if activeCallUUID == nil {
-            try AVAudioSession.sharedInstance().setActive(true)
-        }
-        if activeCallUUID != nil {
-            try startEngineForCallKit()
-        } else if let audio = engine, (wasRunning || recording) {
-            if recording && !tapped {
-                try installTap(audio)
-            }
-            audio.prepare()
-            try audio.start()
-        }
     }
 
     private func micModeName(_ mode: AVCaptureDevice.MicrophoneMode) -> String {
@@ -184,14 +218,12 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         callController.request(tx) { [weak self] error in
             DispatchQueue.main.async {
                 guard let self else { return }
-                if let error {
-                    if self.activeCallUUID == uuid {
-                        self.activeCallUUID = nil
-                        self.callAudioActive = false
-                    }
+                if let error, self.activeCallUUID == uuid {
+                    self.activeCallUUID = nil
+                    self.callAudioActive = false
                     self.callKitWanted = false
                     PluginHost.emit("remoteinput", "callError", ["message": error.localizedDescription])
-                    try? self.updateAudio()
+                    self.recoverAudio()
                 }
             }
         }
@@ -209,7 +241,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                     self.activeCallUUID = nil
                     self.callAudioActive = false
                     self.endingProgrammatically = false
-                    try? self.updateAudio()
+                    self.recoverAudio()
                 }
             }
         }
@@ -235,15 +267,21 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         endingProgrammatically = false
         mutingProgrammatically = false
         releaseEngine()
+        recoverAudio()
     }
 
     func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
+        guard activeCallUUID == action.callUUID else { action.fail(); return }
         do {
             // Default to open wide-band capture when held away from ear;
             // switch to near-field .voiceChat automatically when proximity sensor triggers.
             try configureCaptureSession(near: proximityWanted && isNear)
         } catch {
+            activeCallUUID = nil
+            callAudioActive = false
             action.fail()
+            PluginHost.emit("remoteinput", "callError")
+            recoverAudio()
             return
         }
         syncProximityMonitoring()
@@ -261,11 +299,10 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     }
 
     func provider(_ provider: CXProvider, perform action: CXEndCallAction) {
+        guard activeCallUUID == action.callUUID else { action.fulfill(); return }
         let programmatic = endingProgrammatically
         endingProgrammatically = false
-        if activeCallUUID == action.callUUID {
-            activeCallUUID = nil
-        }
+        activeCallUUID = nil
         callAudioActive = false
         releaseEngine()
         syncProximityMonitoring()
@@ -276,7 +313,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             recording = false
             PluginHost.emit("remoteinput", "callEnded")
         } else {
-            try? updateAudio()
+            recoverAudio()
         }
     }
 
@@ -291,15 +328,15 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     }
 
     func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
+        guard activeCallUUID != nil else { return }
+        interrupted = false
         callAudioActive = true
-        do {
-            try startEngineForCallKit()
-        } catch {
-            PluginHost.emit("remoteinput", "powerError")
-        }
+        recoverAudio()
     }
 
     func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
+        // A delayed deactivation may belong to a call already torn down.
+        guard activeCallUUID != nil else { recoverAudio(); return }
         callAudioActive = false
         releaseEngine()
         emitMic(reason: "interrupted")
@@ -314,16 +351,11 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             guard let self else { return }
             self.interrupted = kind == .began
             if self.interrupted {
+                self.pauseBridge()
                 self.releaseEngine()
                 self.emitMic(reason: "interrupted")
-            } else if self.activeCallUUID != nil {
-                if self.callAudioActive {
-                    try? self.startEngineForCallKit()
-                }
-            } else if self.keepAlive || self.recording {
-                do { try self.updateAudio() } catch {
-                    PluginHost.emit("remoteinput", "powerError")
-                }
+            } else {
+                self.recoverAudio()
             }
         }
     }
@@ -380,10 +412,13 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                     self.bridgeMessage("请允许麦克风访问并关闭通话保活后重试")
                     return
                 }
+                self.bridgePaused = false
+                self.bridgeFinished = false
                 self.borrowedTap = live
                 if !live { self.releaseEngine() }
                 let recorder = IMERecorder()
                 self.bridge = recorder
+                self.emitMic(reason: "interrupted")
                 do { if !live { try recorder.start() } } catch {
                     self.cancelBridge()
                     self.bridgeMessage("无法启动麦克风")
@@ -408,7 +443,11 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                 self.bridgeAlert = alert
                 root.present(alert, animated: true)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak recorder, weak alert] in
-                    if let recorder, self.bridge === recorder { recorder.stop(); alert?.title = "录音已停止" }
+                    if let recorder, self.bridge === recorder {
+                        self.bridgeFinished = true
+                        recorder.stop()
+                        alert?.title = "录音已停止"
+                    }
                 }
             }
         }
@@ -422,7 +461,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         bridgeAlert = nil
         if !borrowedTap { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
         borrowedTap = false
-        try? updateAudio()
+        recoverAudio()
     }
 
     private func bridgeMessage(_ message: String) {
@@ -478,8 +517,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             case "setCallMuted":
                 syncCallMuted(args["muted"] as? Bool == true)
             case "start":
-                guard !interrupted else { throw PluginFailure("Interrupted") }
                 recording = true
+                if interrupted { emitMic(reason: "interrupted"); break }
                 if bridge != nil { break }
                 syncProximityMonitoring()
                 if activeCallUUID != nil {
@@ -493,6 +532,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             case "stop":
                 recording = false
                 syncProximityMonitoring()
+                if bridge != nil && borrowedTap { break }
                 if activeCallUUID != nil {
                     removeTap()
                 } else {
@@ -653,6 +693,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     }
 
     private func releaseEngine() {
+        if borrowedTap { pauseBridge() }
         removeTap()
         engine?.stop()
         engine = nil
@@ -679,7 +720,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         let desiredNear = proximityWanted && isNear
         let desiredMode: AVAudioSession.Mode = desiredNear ? .voiceChat : .default
         if sessionCategory != .playAndRecord || sessionMode != desiredMode {
-            try? configureCaptureSession(near: desiredNear)
+            try configureCaptureSession(near: desiredNear)
         }
         if engine == nil {
             engine = makeSilentEngine()
@@ -742,11 +783,11 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         if !recording { removeTap() }
         if recording && !tapped { try installTap(audio) }
         if !audio.isRunning { try audio.start() }
-        emitMic(reason: "closed")
+        emitMic(reason: recording ? "opening" : "closed")
     }
 
     private func emitMic(reason: String) {
-        let ready = tapped && engine?.isRunning == true && !interrupted
+        let ready = recording && bridge == nil && tapped && engine?.isRunning == true && !interrupted
         let next = ready ? "live" : reason
         if reportedReady == ready && reportedReason == next {
             return

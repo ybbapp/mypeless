@@ -74,8 +74,8 @@ func (s *Service) setControllerLocked(room *pairing, next *peer) {
 		return
 	}
 	if old != nil {
-		// Seal the old track before accepting PCM from another peer.
-		if s.recording != nil {
+		// A replacement WebRTC connection for the same device keeps its track.
+		if s.recording != nil && (next == nil || old.deviceID == "" || old.deviceID != next.deviceID) {
 			s.recording.finish()
 		}
 		old.fileRx.close()

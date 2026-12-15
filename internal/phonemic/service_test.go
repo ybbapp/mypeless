@@ -852,3 +852,31 @@ func TestControllerChangeSealsRecording(t *testing.T) {
 		t.Fatalf("mixed audio %v, %v", got, err)
 	}
 }
+
+func TestSameDeviceReplacementKeepsAudio(t *testing.T) {
+	svc := NewService()
+	first, replacement := &peer{deviceID: "phone"}, &peer{deviceID: "phone"}
+	room := &pairing{controller: first}
+	svc.room = room
+	svc.setConnectedLocked(true)
+	defer func() { svc.room = nil; svc.Close() }()
+	if err := svc.Start(t.Context(), domain.RecordingOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	svc.receivePCM(room, first, nil, []byte{0, 64})
+	svc.mu.Lock()
+	svc.lastPCM = time.Now().Add(-2 * time.Second)
+	svc.mu.Unlock()
+	if _, ready := svc.micState(); ready || !svc.IsRecording() {
+		t.Fatal("stale PCM must only affect readiness")
+	}
+	svc.mu.Lock()
+	svc.setControllerLocked(room, replacement)
+	svc.mu.Unlock()
+	svc.receivePCM(room, first, nil, []byte{0, 16})
+	svc.receivePCM(room, replacement, nil, []byte{0, 32})
+	got, err := svc.Stop(t.Context())
+	if err != nil || !slices.Equal(got.Samples, []float32{.5, .25}) {
+		t.Fatalf("audio %v, %v", got, err)
+	}
+}

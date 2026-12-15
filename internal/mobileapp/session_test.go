@@ -493,3 +493,72 @@ func TestMobileWebParityAppsModifiersAndAutoCollapse(t *testing.T) {
 		t.Fatalf("expected trackpad touch to auto-collapse open tray, got %q", view.remote.tools)
 	}
 }
+
+func TestMicFramesFollowSessionNotReadiness(t *testing.T) {
+	remote := &app{window: new(mygo.Window), connected: true, peer: new(client), micAuthorized: true, micCancel: func() {}, micReason: "interrupted"}
+	if !remote.acceptPCM() {
+		t.Fatal("resumed audio blocked by stale ready=false")
+	}
+	for name, change := range map[string]func(*app){
+		"permission pending": func(a *app) { a.micAuthorized = false },
+		"muted":              func(a *app) { a.muted = true },
+		"lost control":       func(a *app) { a.control.Type = "control-state" },
+		"reconnecting":       func(a *app) { a.reconnecting = true },
+		"disarmed":           func(a *app) { a.micCancel = nil },
+		"hidden":             func(a *app) { a.backgrounded = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := *remote
+			a.micLive = true
+			change(&a)
+			if a.acceptPCM() {
+				t.Fatal("forwarded audio outside session")
+			}
+		})
+	}
+}
+
+func TestMicCommandsStayOrderedAcrossRearm(t *testing.T) {
+	remote := new(app)
+	release := make(chan struct{})
+	var got []string
+	remote.queueMic(func() { <-release; got = append(got, "start") })
+	remote.queueMic(func() { got = append(got, "stop") })
+	remote.queueMic(func() { got = append(got, "restart") })
+	close(release)
+	select {
+	case <-remote.micDone:
+	case <-time.After(time.Second):
+		t.Fatal("mic queue stuck")
+	}
+	if !slices.Equal(got, []string{"start", "stop", "restart"}) {
+		t.Fatal(got)
+	}
+}
+
+func TestVoiceWaitsForMicAndHonorsCancel(t *testing.T) {
+	view := render(t, nil)
+	a := view.remote
+	a.window = new(mygo.Window)
+	a.peer = new(client)
+	a.micOpening = true
+	a.micCancel = func() {}
+	a.startVoice()
+	if !a.starting || a.recording || len(view.messages) != 0 {
+		t.Fatal("started before permission")
+	}
+	a.stopVoice("cancel")
+	a.micAuthorized, a.micLive = true, true
+	a.resumeVoice()
+	if len(view.messages) != 0 {
+		t.Fatal("cancelled start resumed")
+	}
+	a.micLive = false
+	a.startVoice()
+	a.micLive = true
+	a.resumeVoice()
+	a.resumeVoice()
+	if len(view.messages) != 1 || view.last().Action != "start" {
+		t.Fatal(view.messages)
+	}
+}

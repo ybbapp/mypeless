@@ -17,7 +17,7 @@ private final class Key: UIButton {
     }
 }
 
-final class KeyboardViewController: UIInputViewController, WKScriptMessageHandler, WKNavigationDelegate {
+final class KeyboardViewController: UIInputViewController, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     private enum Phase { case idle, opening, recording, processing }
     private var phase = Phase.idle
     private var host: [String: Any]?
@@ -306,7 +306,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             do {
                 try IMEStore.save(["value": device, "context": fingerprint ?? "", "time": Date().timeIntervalSince1970], account: "request")
                 route = "dictate"
-            } catch { if hasFullAccess { fail("无法共享请求，请检查签名"); return } }
+            } catch { route = "confirm-dictation" }
         }
         guard let url = URL(string: "mypeless-remote://" + route) else { return }
         status.text = "未跳转请手动打开主 App"
@@ -343,6 +343,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         render("正在打开麦克风…")
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
+        config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.userContentController.add(self, name: "capture")
         let page = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: config)
@@ -350,6 +351,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         page.isUserInteractionEnabled = false
         page.accessibilityElementsHidden = true
         page.navigationDelegate = self
+        page.uiDelegate = self
         view.addSubview(page)
         web = page
         page.loadHTMLString(Self.capturePage, baseURL: URL(string: "https://localhost/"))
@@ -360,9 +362,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private func tick() {
         let elapsed = Int(Date().timeIntervalSince(started))
         if phase == .opening {
-            if elapsed >= 15 { degrade() }
-        } else if Date().timeIntervalSince(lastChunk) > 2 || !hasFullAccess {
-            degrade()
+            if elapsed >= 15 { degrade("麦克风启动超时") }
+        } else if Date().timeIntervalSince(lastChunk) > 6 || !hasFullAccess {
+            degrade("录音流中断")
         } else if elapsed >= 60 { dictate() }
         else { status.text = String(format: "%02d:%02d", elapsed / 60, elapsed % 60) }
     }
@@ -377,10 +379,25 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         audio = Data()
     }
 
-    private func degrade() {
+    private func degrade(_ reason: String = "键盘录音不可用") {
+        // Keep captured speech available for an explicit tap to send.
+        if phase == .recording, !audio.isEmpty, hasFullAccess {
+            let saved = audio
+            closeCapture()
+            audio = saved
+            render("录音中断，轻点发送已录部分")
+            return
+        }
         closeCapture()
         fallback = true
-        fail("键盘录音不可用")
+        fail(reason)
+    }
+
+    @available(iOS 15.0, *)
+    func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+                 initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
+                 decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+        decisionHandler(webView === web && visible && frame.isMainFrame && origin.protocol == "https" && origin.host == "localhost" && hasFullAccess && type == .microphone ? .grant : .deny)
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -389,7 +406,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let web, message.webView === web, message.frameInfo.isMainFrame else { return }
-        guard hasFullAccess, let chunk = message.body as? [String: Any], let encoded = chunk["pcm"] as? String,
+        guard hasFullAccess, let chunk = message.body as? [String: Any] else { degrade(); return }
+        if let err = chunk["error"] as? String {
+            degrade(err.contains("NotAllowed") ? "麦克风权限被拒，请在设置中允许" : "键盘录音不可用 (\(err))")
+            return
+        }
+        guard let encoded = chunk["pcm"] as? String,
               let bytes = Data(base64Encoded: encoded), !bytes.isEmpty, bytes.count.isMultiple(of: 2),
               let rms = chunk["rms"] as? Double, rms.isFinite else { degrade(); return }
         lastChunk = Date()
@@ -413,37 +435,65 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     <!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'">
     <script>
     const post = value => window.webkit.messageHandlers.capture.postMessage(value);
-    let stream, ctx, node, ended = false;
+    let stream, ctx, source, node, sink, ended = false;
     window.finish = () => {
       ended = true;
+      source?.disconnect();
       node?.disconnect();
+      sink?.disconnect();
       stream?.getTracks().forEach(t => t.stop());
       ctx?.close();
+      window.__audioRefs = null;
     };
     window.onpagehide = finish;
-    const fail = () => { if (!ended) { finish(); post({error:true}); } };
-    window.onerror = fail;
+    const fail = e => { if (!ended) { finish(); post({error: String(e?.name || e?.message || e || 'unknown')}); } };
+    window.onerror = (_, __, ___, ____, e) => fail(e || 'script');
     (async () => {
+      if (!navigator.mediaDevices?.getUserMedia) return fail('no-mediaDevices');
       stream = await navigator.mediaDevices.getUserMedia({audio:true});
       if (ended) return finish();
-      stream.getAudioTracks()[0].onended = fail;
-      ctx = new AudioContext({sampleRate:16000});
-      if (ctx.sampleRate !== 16000) return fail();
-      const source = ctx.createMediaStreamSource(stream);
-      node = ctx.createScriptProcessor(1024, 1, 1);
+      stream.getAudioTracks()[0].onended = () => fail('ended');
+      const AC = window.AudioContext || window.webkitAudioContext;
+      ctx = new AC();
+      const resume = () => {
+        if (!ended && (ctx.state === 'suspended' || ctx.state === 'interrupted')) ctx.resume().catch(fail);
+      };
+      ctx.onstatechange = resume;
+      stream.getAudioTracks()[0].onunmute = resume;
+      document.onvisibilitychange = () => { if (!document.hidden) resume(); };
+      const srcRate = ctx.sampleRate || 48000;
+      const ratio = srcRate / 16000;
+      source = ctx.createMediaStreamSource(stream);
+      node = ctx.createScriptProcessor(2048, 1, 1);
+      sink = ctx.createGain();
+      sink.gain.value = 0;
+      window.__audioRefs = { stream, ctx, source, node, sink };
+      let offset = 0;
       node.onaudioprocess = e => {
         if (ended) return;
-        const samples = e.inputBuffer.getChannelData(0);
-        const pcm = new DataView(new ArrayBuffer(samples.length * 2));
+        const input = e.inputBuffer.getChannelData(0);
+        const outLen = Math.ceil((input.length - offset) / ratio);
+        const pcm = new DataView(new ArrayBuffer(outLen * 2));
         let power = 0;
-        samples.forEach((x, i) => {
-          power += x*x;
-          pcm.setInt16(i*2, Math.max(-32768, Math.min(32767, Math.round(x*32768))), true);
-        });
-        post({pcm:btoa(String.fromCharCode(...new Uint8Array(pcm.buffer))), rms:Math.sqrt(power/samples.length)});
+        for (let i = 0; i < outLen; i++) {
+          const pos = offset + i * ratio;
+          const idx = Math.floor(pos);
+          const frac = pos - idx;
+          const a = input[idx] || 0;
+          const b = input[Math.min(idx + 1, input.length - 1)] ?? a;
+          const s = a + (b - a) * frac;
+          power += s * s;
+          pcm.setInt16(i * 2, Math.max(-32768, Math.min(32767, Math.round(s * 32768))), true);
+        }
+        offset = Math.max(0, offset + outLen * ratio - input.length);
+        const u8 = new Uint8Array(pcm.buffer);
+        let bin = '';
+        for (let i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode(...u8.subarray(i, i + 0x8000));
+        post({pcm: btoa(bin), rms: Math.sqrt(power / outLen)});
       };
       source.connect(node);
-      node.connect(ctx.destination);
+      node.connect(sink);
+      sink.connect(ctx.destination);
       await ctx.resume();
     })().catch(fail);
     </script>
