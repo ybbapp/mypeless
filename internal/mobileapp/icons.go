@@ -1,0 +1,155 @@
+package mobileapp
+
+import (
+	"math"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+)
+
+func strokeLine(painter *ui.Painter, x1, y1, x2, y2, width float32, color s.Color) {
+	painter.StrokePath(new(ui.Path).MoveTo(x1, y1).LineTo(x2, y2), width, color)
+}
+
+func drawIcon(painter *ui.Painter, rect ui.Rect, kind string, color s.Color) {
+	cx := rect.X + rect.W/2
+	cy := rect.Y + rect.H/2
+	switch kind {
+	case "sun":
+		painter.StrokePath(new(ui.Path).Circle(cx, cy, 4.2), 1.8, color)
+		for i := range 8 {
+			a := float64(i) * math.Pi / 4
+			cos, sin := float32(math.Cos(a)), float32(math.Sin(a))
+			strokeLine(painter, cx+cos*6.8, cy+sin*6.8, cx+cos*9.2, cy+sin*9.2, 1.8, color)
+		}
+	case "moon":
+		p := new(ui.Path).MoveTo(cx+1.5, cy-8).
+			CubeTo(cx-6.5, cy-7, cx-9, cy+1.5, cx-3, cy+7).
+			CubeTo(cx+2, cy+10, cx+8, cy+6.5, cx+8.5, cy+1.5).
+			CubeTo(cx+3.5, cy+3.5, cx-1.5, cy-0.5, cx+1.5, cy-8).Close()
+		painter.StrokePath(p, 1.8, color)
+	case "oled":
+		// Screen blackout icon: rounded mobile screen with diagonal off-slash
+		painter.Border(ui.Rect{X: cx - 5.5, Y: cy - 8.5, W: 11, H: 17}, color, 1.8, 2.8)
+		painter.Fill(ui.Rect{X: cx - 2.2, Y: cy + 5.2, W: 4.4, H: 1.4}, color, 0.7)
+		strokeLine(painter, cx-8, cy+7.5, cx+8, cy-7.5, 2.0, color)
+	case "gear":
+		painter.StrokePath(new(ui.Path).Circle(cx, cy, 3.2), 1.8, color)
+		painter.StrokePath(new(ui.Path).Circle(cx, cy, 6.8), 1.8, color)
+		for i := range 6 {
+			a := float64(i) * math.Pi / 3
+			cos, sin := float32(math.Cos(a)), float32(math.Sin(a))
+			strokeLine(painter, cx+cos*6.8, cy+sin*6.8, cx+cos*9.2, cy+sin*9.2, 2.2, color)
+		}
+	case "back":
+		p := new(ui.Path).MoveTo(cx+3, cy-6.5).LineTo(cx-3.5, cy).LineTo(cx+3, cy+6.5)
+		painter.StrokePath(p, 2.2, color)
+	case "phone-wave":
+		// Compact phone handset + signal wave arc
+		p := new(ui.Path).MoveTo(cx-6.5, cy-5.5).
+			QuadTo(cx-7, cy+3, cx+1, cy+6.5).
+			LineTo(cx+4.5, cy+4).LineTo(cx+2, cy+1.5).LineTo(cx-0.5, cy+2.5).
+			QuadTo(cx-3.5, cy+0.5, cx-3, cy-2.5).LineTo(cx-2, cy-4.5).LineTo(cx-4.5, cy-6.5).Close()
+		painter.FillPath(p, color)
+		w1 := new(ui.Path).MoveTo(cx+2.5, cy-6.5).QuadTo(cx+6.5, cy-5.5, cx+7.5, cy-1.5)
+		painter.StrokePath(w1, 1.8, color)
+	case "mic", "mic-off":
+		painter.Border(ui.Rect{X: cx - 3.2, Y: cy - 8.5, W: 6.4, H: 10}, color, 1.8, 3.2)
+		arc := new(ui.Path).MoveTo(cx-6.2, cy-1).QuadTo(cx-6.2, cy+4.8, cx, cy+4.8).QuadTo(cx+6.2, cy+4.8, cx+6.2, cy-1)
+		painter.StrokePath(arc, 1.8, color)
+		painter.Line(cx, cy+4.8, cx, cy+8.5, 1.8, color)
+		painter.Line(cx-3.2, cy+8.5, cx+3.2, cy+8.5, 1.8, color)
+		if kind == "mic-off" {
+			strokeLine(painter, cx-8, cy-8, cx+8, cy+8, 2.1, color)
+		}
+	case "spaces":
+		painter.Border(ui.Rect{X: cx - 8.5, Y: cy - 7, W: 7.5, H: 6}, color, 1.7, 1.8)
+		painter.Border(ui.Rect{X: cx + 1, Y: cy - 7, W: 7.5, H: 6}, color, 1.7, 1.8)
+		painter.Border(ui.Rect{X: cx - 8.5, Y: cy + 1, W: 17, H: 6}, color, 1.7, 1.8)
+	case "volume", "vol-up", "vol-down", "vol-mute":
+		spk := new(ui.Path).MoveTo(cx-8, cy-2.5).LineTo(cx-4.5, cy-2.5).LineTo(cx-0.5, cy-6.5).LineTo(cx-0.5, cy+6.5).LineTo(cx-4.5, cy+2.5).LineTo(cx-8, cy+2.5).Close()
+		painter.FillPath(spk, color)
+		switch kind {
+		case "vol-mute":
+			strokeLine(painter, cx+2.5, cy-3.5, cx+8.5, cy+3.5, 1.9, color)
+			strokeLine(painter, cx+8.5, cy-3.5, cx+2.5, cy+3.5, 1.9, color)
+		case "vol-down":
+			w1 := new(ui.Path).MoveTo(cx+2.8, cy-3.5).QuadTo(cx+5.5, cy, cx+2.8, cy+3.5)
+			painter.StrokePath(w1, 1.8, color)
+		default:
+			w1 := new(ui.Path).MoveTo(cx+2.5, cy-3.5).QuadTo(cx+5.2, cy, cx+2.5, cy+3.5)
+			w2 := new(ui.Path).MoveTo(cx+5.2, cy-6).QuadTo(cx+9.2, cy, cx+5.2, cy+6)
+			painter.StrokePath(w1, 1.8, color)
+			painter.StrokePath(w2, 1.8, color)
+		}
+	case "play-pause":
+		tri := new(ui.Path).MoveTo(cx-7.5, cy-5.5).LineTo(cx-0.5, cy).LineTo(cx-7.5, cy+5.5).Close()
+		painter.FillPath(tri, color)
+		painter.Fill(ui.Rect{X: cx + 2.2, Y: cy - 5.5, W: 2.2, H: 11}, color, 1)
+		painter.Fill(ui.Rect{X: cx + 6, Y: cy - 5.5, W: 2.2, H: 11}, color, 1)
+	case "backspace":
+		body := new(ui.Path).MoveTo(cx-4, cy-6.5).LineTo(cx+8.5, cy-6.5).LineTo(cx+8.5, cy+6.5).LineTo(cx-4, cy+6.5).LineTo(cx-9.5, cy).Close()
+		painter.StrokePath(body, 1.8, color)
+		strokeLine(painter, cx-1, cy-2.8, cx+4.6, cy+2.8, 1.8, color)
+		strokeLine(painter, cx+4.6, cy-2.8, cx-1, cy+2.8, 1.8, color)
+	case "undo":
+		arc := new(ui.Path).MoveTo(cx-6.5, cy-2).LineTo(cx+1.5, cy-2).QuadTo(cx+7.5, cy-2, cx+7.5, cy+2.5).QuadTo(cx+7.5, cy+6.5, cx+1.5, cy+6.5).LineTo(cx-3, cy+6.5)
+		painter.StrokePath(arc, 1.9, color)
+		head := new(ui.Path).MoveTo(cx-3, cy-5.8).LineTo(cx-7, cy-2).LineTo(cx-3, cy+1.8)
+		painter.StrokePath(head, 1.9, color)
+	case "keyboard":
+		painter.Border(ui.Rect{X: cx - 9, Y: cy - 6, W: 18, H: 12}, color, 1.8, 2.6)
+		for _, dx := range []float32{-5, -1.7, 1.7, 5} {
+			painter.Fill(ui.Rect{X: cx + dx - 1, Y: cy - 3.2, W: 2, H: 2}, color, 0.7)
+		}
+		painter.Fill(ui.Rect{X: cx - 4.5, Y: cy + 1.2, W: 9, H: 2}, color, 1)
+	case "paperclip":
+		p := new(ui.Path).MoveTo(cx+5.5, cy-2.5).
+			LineTo(cx-1.5, cy+4.5).
+			QuadTo(cx-5, cy+8, cx-7.5, cy+5.5).
+			QuadTo(cx-10, cy+3, cx-6.5, cy-0.5).
+			LineTo(cx+1.5, cy-8.5).
+			QuadTo(cx+4, cy-11, cx+6, cy-9).
+			QuadTo(cx+8, cy-7, cx+5.5, cy-4.5).
+			LineTo(cx-2, cy+3).
+			QuadTo(cx-3.2, cy+4.2, cx-4.2, cy+3.2).
+			QuadTo(cx-5.2, cy+2.2, cx-4, cy+1).
+			LineTo(cx+2.2, cy-5.2)
+		painter.StrokePath(p, 1.8, color)
+	case "send":
+		painter.Line(cx, cy+6.5, cx, cy-6, 2.2, color)
+		head := new(ui.Path).MoveTo(cx-5, cy-1.5).LineTo(cx, cy-6.5).LineTo(cx+5, cy-1.5)
+		painter.StrokePath(head, 2.2, color)
+	case "enter":
+		shaft := new(ui.Path).MoveTo(cx+7, cy-5.5).LineTo(cx+7, cy+1.5).LineTo(cx-6.5, cy+1.5)
+		painter.StrokePath(shaft, 2.2, color)
+		head := new(ui.Path).MoveTo(cx-2.5, cy-2.8).LineTo(cx-7, cy+1.5).LineTo(cx-2.5, cy+5.8)
+		painter.StrokePath(head, 2.2, color)
+	case "stop":
+		painter.Fill(ui.Rect{X: cx - 5.5, Y: cy - 5.5, W: 11, H: 11}, color, 2.5)
+	case "close":
+		strokeLine(painter, cx-5, cy-5, cx+5, cy+5, 2.0, color)
+		strokeLine(painter, cx+5, cy-5, cx-5, cy+5, 2.0, color)
+	case "bolt":
+		p := new(ui.Path).MoveTo(cx+1.5, cy-8).LineTo(cx-6, cy+1).LineTo(cx-0.5, cy+1).LineTo(cx-1.5, cy+8).LineTo(cx+6, cy-1).LineTo(cx+0.5, cy-1).Close()
+		painter.FillPath(p, color)
+	case "photo":
+		painter.Border(ui.Rect{X: cx - 8.5, Y: cy - 6.5, W: 17, H: 13}, color, 1.8, 2.5)
+		painter.FillPath(new(ui.Path).Circle(cx-3.5, cy-2, 1.7), color)
+		hill := new(ui.Path).MoveTo(cx-7, cy+5).LineTo(cx-1.5, cy-0.5).LineTo(cx+2, cy+3).LineTo(cx+4.5, cy+0.5).LineTo(cx+7.5, cy+5)
+		painter.StrokePath(hill, 1.7, color)
+	case "folder":
+		p := new(ui.Path).MoveTo(cx-8.5, cy-5.5).LineTo(cx-2, cy-5.5).LineTo(cx, cy-3.2).LineTo(cx+8.5, cy-3.2).LineTo(cx+8.5, cy+6).LineTo(cx-8.5, cy+6).Close()
+		painter.StrokePath(p, 1.8, color)
+	}
+}
+
+func iconButton(label, icon string, color s.Color, action func()) ui.Element {
+	return ui.Box().Role(ui.RoleButton).Label(label).OnClick(action).Style(
+		s.Height(44), s.Grow(1), s.Basis(0),
+		s.Background(s.Palette.Surface), s.Radius(15),
+		s.Align(s.Center), s.Justify(s.Center),
+	).Draw(func(painter *ui.Painter, rect ui.Rect) {
+		drawIcon(painter, rect, icon, color)
+	})
+}

@@ -99,7 +99,12 @@ func Open() {
 	if data, err := mygo.Secrets.Get("mobile-recent-meta"); err == nil {
 		_ = json.Unmarshal(data, &remote.hostsMeta)
 	}
+	go func() { _, _ = identity() }()
 	remote.window = mygo.NewWindow(mygo.WindowOptions{Title: "Mypeless Remote", Content: ui.View(remote.view)})
+	if len(remote.recent) > 0 {
+		remote.link.Set(remote.recent[0])
+		remote.pair()
+	}
 	plugin := mygo.Native("remoteinput")
 	go remote.managePower(remote.power)
 	offPower := plugin.On("powerError", func([]byte) { remote.powerFailed = true; remote.refresh() })

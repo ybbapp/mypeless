@@ -123,7 +123,17 @@ type signal struct {
 	Candidate  *webrtc.ICECandidateInit `json:"candidate,omitempty"`
 }
 
+var (
+	identityMu     sync.Mutex
+	cachedIdentity ed25519.PrivateKey
+)
+
 func identity() (ed25519.PrivateKey, error) {
+	identityMu.Lock()
+	defer identityMu.Unlock()
+	if len(cachedIdentity) == ed25519.PrivateKeySize {
+		return cachedIdentity, nil
+	}
 	const name = "mobile-device-seed"
 	seed, err := mygo.Secrets.Get(name)
 	if errors.Is(err, mygo.ErrSecretNotFound) {
@@ -134,7 +144,8 @@ func identity() (ed25519.PrivateKey, error) {
 	if err != nil || len(seed) != ed25519.SeedSize {
 		return nil, errors.New("无法读取设备密钥")
 	}
-	return ed25519.NewKeyFromSeed(seed), nil
+	cachedIdentity = ed25519.NewKeyFromSeed(seed)
+	return cachedIdentity, nil
 }
 
 func signedOffer(key ed25519.PrivateKey, challenge, sdp string) signal {
@@ -185,11 +196,9 @@ func connect(parent context.Context, room pairing, notify func(event), opened fu
 	defer cancel()
 	timeout := time.AfterFunc(35*time.Second, cancel)
 	defer timeout.Stop()
-	socket, _, err := websocket.Dial(ctx, room.endpoint(), &websocket.DialOptions{Subprotocols: []string{protocol, room.code}})
-	if err != nil {
-		return errors.New("无法连接信令服务")
-	}
-	defer socket.CloseNow()
+
+	// Pre-create PeerConnection and start local LAN ICE gathering immediately
+	// IN PARALLEL with WebSocket dialing so host candidates are already warm when "challenge" arrives.
 	var settings webrtc.SettingEngine
 	settings.SetIPFilter(localIP)
 	settings.SetRemoteIPFilter(localIP)
@@ -213,6 +222,53 @@ func connect(parent context.Context, room pairing, notify func(event), opened fu
 	if peer.file, err = connection.CreateDataChannel("file", nil); err != nil {
 		return err
 	}
+
+	var (
+		offerSent     bool
+		offerMu       sync.Mutex
+		wsWriteMu     sync.Mutex
+		socket        *websocket.Conn
+		firstHostOnce sync.Once
+		firstHostCh   = make(chan struct{})
+	)
+	writeSignal := func(msg signal) error {
+		wsWriteMu.Lock()
+		defer wsWriteMu.Unlock()
+		if socket == nil {
+			return errors.New("signaling not ready")
+		}
+		return wsjson.Write(ctx, socket, msg)
+	}
+	gathered := webrtc.GatheringCompletePromise(connection)
+	connection.OnICECandidate(func(c *webrtc.ICECandidate) {
+		if c == nil {
+			return
+		}
+		if ip := net.ParseIP(c.Address); ip != nil && ip.To4() != nil && localIP(ip) {
+			firstHostOnce.Do(func() { close(firstHostCh) })
+		}
+		offerMu.Lock()
+		sent := offerSent
+		offerMu.Unlock()
+		if sent {
+			init := c.ToJSON()
+			go func() { _ = writeSignal(signal{Type: "candidate", Candidate: &init}) }()
+		}
+	})
+	offer, err := connection.CreateOffer(nil)
+	if err != nil {
+		return err
+	}
+	if err = connection.SetLocalDescription(offer); err != nil {
+		return err
+	}
+
+	dialed, _, err := websocket.Dial(ctx, room.endpoint(), &websocket.DialOptions{Subprotocols: []string{protocol, room.code}})
+	if err != nil {
+		return errors.New("无法连接信令服务")
+	}
+	socket = dialed
+	defer socket.CloseNow()
 	peer.file.OnMessage(func(data webrtc.DataChannelMessage) {
 		var message event
 		if data.IsString && json.Unmarshal(data.Data, &message) == nil && message.Type == "file-result" {
@@ -251,7 +307,7 @@ func connect(parent context.Context, room pairing, notify func(event), opened fu
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				if wsjson.Write(ctx, socket, signal{Type: "keepalive"}) != nil {
+				if writeSignal(signal{Type: "keepalive"}) != nil {
 					cancel()
 					return
 				}
@@ -269,25 +325,36 @@ func connect(parent context.Context, room pairing, notify func(event), opened fu
 		}
 		switch message.Type {
 		case "ready":
-			err = wsjson.Write(ctx, socket, signal{Type: "hello"})
+			err = writeSignal(signal{Type: "hello"})
 		case "challenge":
-			if message.Challenge == "" || connection.LocalDescription() != nil {
+			offerMu.Lock()
+			alreadySent := offerSent
+			offerMu.Unlock()
+			if message.Challenge == "" || alreadySent {
 				return errors.New("握手异常")
 			}
-			offer, offerErr := connection.CreateOffer(nil)
-			if offerErr != nil {
-				return offerErr
-			}
-			gathered := webrtc.GatheringCompletePromise(connection)
-			if err = connection.SetLocalDescription(offer); err != nil {
-				return err
-			}
+			// Wait briefly for the first local IPv4 candidate (usually already gathered during WS dial),
+			// then coalesce 80ms for remaining LAN interfaces instead of blocking seconds on dead interfaces.
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
 			case <-gathered:
+			case <-firstHostCh:
+				coalesce := time.NewTimer(80 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					coalesce.Stop()
+					return ctx.Err()
+				case <-gathered:
+					coalesce.Stop()
+				case <-coalesce.C:
+				}
+			case <-time.After(600 * time.Millisecond):
 			}
-			err = wsjson.Write(ctx, socket, signedOffer(key, message.Challenge, connection.LocalDescription().SDP))
+			offerMu.Lock()
+			offerSent = true
+			offerMu.Unlock()
+			err = writeSignal(signedOffer(key, message.Challenge, connection.LocalDescription().SDP))
 		case "answer":
 			err = connection.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: message.SDP})
 			for _, candidate := range pending {
