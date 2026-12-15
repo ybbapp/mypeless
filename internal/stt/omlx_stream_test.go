@@ -307,12 +307,15 @@ func TestOMLXLongReplayAndPendingCorrection(t *testing.T) {
 		}
 		tick(13000)
 		tick(1000)
-		if s.previewed != 13*wavRate || !s.forceFromStart {
-			t.Fatal(s.previewed)
+		s.mu.Lock()
+		previewed, replay := s.previewed, s.forceFromStart
+		s.mu.Unlock()
+		if previewed != 13*wavRate || !replay {
+			t.Fatal(previewed, replay)
 		}
 		tick(0)
 		tick(1000)
-		if lengths[2] != 14 || len(updates) != 3 || updates[2] != "今天开会先吃饭再开会讨论方案" {
+		if len(lengths) != 4 || lengths[2] != 14 || len(updates) != 3 || updates[2] != "今天开会先吃饭再开会讨论方案" {
 			t.Fatal(lengths, updates)
 		}
 		tick(1000)
