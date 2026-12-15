@@ -222,7 +222,7 @@ func commandTitle(argv []string, prompt string) string {
 			continue
 		}
 		switch arg {
-		case "exec", "run", "--no-daemon", "--json", "--output-format", "stream-json", "--verbose", "--mode", "auto", "-p", "--permission-mode", "acceptEdits":
+		case "exec", "run", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write", "--output-format", "stream-json", "--verbose", "--dangerously-skip-permissions", "--mode", "auto", "-p", "--permission-mode", "acceptEdits":
 			parts = append(parts, arg)
 		default:
 			if parts[len(parts)-1] != "…" {

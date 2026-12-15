@@ -96,6 +96,66 @@ func eventLogs(event object) []LogEntry {
 			add(LogKindOutput, text(block, "text", "content", "name", "tool"))
 		}
 	}
+	switch text(event, "event") {
+	case "init":
+		initObj := child(event, "init")
+		label := "Initialized"
+		if cwd := text(initObj, "cwd"); cwd != "" {
+			label += " · " + cwd
+		}
+		add(LogKindSystem, label)
+		return logs
+	case "step_update":
+		step := child(event, "step_update")
+		state := strings.ToUpper(text(step, "state"))
+		switch text(step, "step_type") {
+		case "tool":
+			info := child(step, "tool_info")
+			params := child(info, "parameters")
+			name := text(step, "tool_name")
+			if name == "" {
+				name = text(info, "name")
+			}
+			if state == "ACTIVE" || (state == "DONE" && text(info, "output") == "") {
+				if name == "run_command" {
+					if cmdLine := text(params, "CommandLine", "command"); cmdLine != "" {
+						add(LogKindCommand, cmdLine)
+						return logs
+					}
+				}
+				target := text(params, "Path", "TargetFile", "AbsolutePath", "DirectoryPath", "SearchPath", "Query", "CommandLine", "file_path", "path", "command", "pattern", "query", "url")
+				add(LogKindTool, strings.TrimSpace(name+" "+target))
+			} else if state == "DONE" {
+				out := strings.TrimSpace(text(info, "output"))
+				if strings.Contains(out, "Command exited with code ") && !strings.Contains(out, "Command exited with code 0") {
+					first, _, _ := strings.Cut(out, "\n")
+					add(LogKindError, first)
+				}
+			}
+		case "thinking", "thought":
+			add(LogKindThinking, text(step, "text_delta", "text", "thinking"))
+		case "agent_response":
+			add(LogKindOutput, text(step, "text_delta", "text"))
+		}
+		return logs
+	case "result":
+		res := child(event, "result")
+		status := text(res, "status")
+		if status != "" && !strings.EqualFold(status, "SUCCESS") {
+			msg := text(res, "error", "message", "response")
+			if msg == "" {
+				msg = status
+			}
+			add(LogKindError, msg)
+		} else {
+			label := "Completed"
+			if dur, ok := res["duration_seconds"].(float64); ok && dur > 0 {
+				label = fmt.Sprintf("Completed · %.1fs", dur)
+			}
+			add(LogKindSystem, label)
+		}
+		return logs
+	}
 	switch text(event, "type") {
 	case "thread.started":
 		add(LogKindSystem, "Session started")
@@ -158,7 +218,7 @@ func eventLogs(event object) []LogEntry {
 }
 
 func tokens(provider, model string, data object) pricing.TokenUsage {
-	read := number(data, "cached_input_tokens", "cache_read_input_tokens", "cacheReadInputTokens", "cachedContentTokenCount", "cached")
+	read := number(data, "cached_input_tokens", "cache_read_input_tokens", "cacheReadInputTokens", "cache_read_tokens", "cachedContentTokenCount", "cached")
 	for _, key := range []string{"prompt_tokens_details", "input_tokens_details"} {
 		read = max(read, number(child(data, key), "cached_tokens"))
 	}
@@ -167,7 +227,7 @@ func tokens(provider, model string, data object) pricing.TokenUsage {
 		Provider: provider, Model: model, InputIncludesCache: includes,
 		InputTokens:      number(data, "input_tokens", "prompt_tokens", "inputTokens", "promptTokenCount", "input"),
 		CacheReadTokens:  read,
-		CacheWriteTokens: number(data, "cache_creation_input_tokens", "cacheCreationInputTokens"),
+		CacheWriteTokens: number(data, "cache_creation_input_tokens", "cacheCreationInputTokens", "cache_write_input_tokens", "cache_write_tokens"),
 		OutputTokens:     number(data, "output_tokens", "completion_tokens", "outputTokens", "candidatesTokenCount", "output"),
 	}
 }
@@ -205,9 +265,9 @@ func parseEvent(provider, line string) usageEvent {
 	if json.Unmarshal([]byte(raw), &event) != nil {
 		return usageEvent{logs: []LogEntry{{Kind: LogKindOutput, Text: line}}}
 	}
-	parsed := usageEvent{logs: eventLogs(event), summary: event["type"] == "result"}
+	parsed := usageEvent{logs: eventLogs(event), summary: event["type"] == "result" || event["event"] == "result"}
 	parsed.reported, _ = event["total_cost_usd"].(float64)
-	for _, part := range []object{event, child(event, "session"), child(event, "message"), child(event, "payload"), child(event, "usage")} {
+	for _, part := range []object{event, child(event, "session"), child(event, "message"), child(event, "payload"), child(event, "usage"), child(event, "result"), child(event, "step_update"), child(event, "init")} {
 		if parsed.model = text(part, "model", "model_id"); parsed.model != "" {
 			break
 		}
@@ -236,6 +296,12 @@ func parseEvent(provider, line string) usageEvent {
 	}
 	if data == nil {
 		data = child(child(event, "message"), "usage")
+	}
+	if data == nil {
+		data = child(child(event, "result"), "usage")
+	}
+	if data == nil {
+		data = child(child(event, "step_update"), "usage")
 	}
 	switch provider {
 	case "codex":

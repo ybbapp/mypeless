@@ -47,9 +47,37 @@ func TestStructuredEvents(t *testing.T) {
 		logs = append(logs, tracker.consume(`{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":"oops"}]}}`)...)
 		logs = append(logs, tracker.consume(`{"type":"result","result":"done","total_cost_usd":0.25,"usage":{"input_tokens":12}}`)...)
 		want := []LogEntry{{Kind: LogKindThinking, Text: "checking"}, {Kind: LogKindTool, Text: "Read a.md"}, {Kind: LogKindTool, Text: "Bash: ls"}, {Kind: LogKindOutput, Text: "ready"}, {Kind: LogKindTool, Text: "Edit a.md"}, {Kind: LogKindOutput, Text: "ok"}, {Kind: LogKindError, Text: "oops"}, {Kind: LogKindSystem, Text: "done"}}
-		if !slices.Equal(logs, want) || tracker.reported != 0.25 || tracker.byModel[""].InputTokens != 12 {
+	if !slices.Equal(logs, want) || tracker.reported != 0.25 || tracker.byModel[""].InputTokens != 12 {
 			t.Fatal(logs, tracker)
 		}
+	}
+	// Real Antigravity (agy) stream-json schema: event=init|step_update|result
+	agyTracker := newUsageTracker("agy", "")
+	var agyLogs []LogEntry
+	for _, line := range []string{
+		`{"event":"init","conversation_id":"c1","init":{"cwd":"/Users/evlic/.mypeless","permission_mode":"always-proceed"}}`,
+		`{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"ls -la"}}}}`,
+		`{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","output":"Command exited with code 0.\n\nCommand output:\nok"}}}`,
+		`{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"view_file","tool_info":{"name":"view_file","parameters":{"AbsolutePath":"/Users/evlic/.mypeless/polish.md"}}}}`,
+		`{"event":"step_update","step_update":{"step_index":4,"state":"ACTIVE","step_type":"agent_response","text_delta":"Updated polish.md"}}`,
+		`{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":3530,"output_tokens":1137,"cache_read_tokens":9157}}}`,
+		`{"event":"result","result":{"status":"SUCCESS","duration_seconds":17.29,"usage":{"input_tokens":14893,"output_tokens":1666,"cache_read_tokens":9157}}}`,
+	} {
+		agyLogs = append(agyLogs, agyTracker.consume(line)...)
+	}
+	wantAgy := []LogEntry{
+		{Kind: LogKindSystem, Text: "Initialized · /Users/evlic/.mypeless"},
+		{Kind: LogKindCommand, Text: "ls -la"},
+		{Kind: LogKindTool, Text: "view_file /Users/evlic/.mypeless/polish.md"},
+		{Kind: LogKindOutput, Text: "Updated polish.md"},
+		{Kind: LogKindSystem, Text: "Completed · 17.3s"},
+	}
+	if !slices.Equal(agyLogs, wantAgy) {
+		t.Fatalf("agy logs mismatch:\ngot:  %#v\nwant: %#v", agyLogs, wantAgy)
+	}
+	gotAgyUsage := agyTracker.byModel[""]
+	if gotAgyUsage.InputTokens != 14893 || gotAgyUsage.OutputTokens != 1666 || gotAgyUsage.CacheReadTokens != 9157 || !gotAgyUsage.InputIncludesCache {
+		t.Fatalf("agy usage mismatch: %+v", gotAgyUsage)
 	}
 }
 

@@ -331,13 +331,18 @@ func (p *omlxPanelController) runManagedOp(busyTag string, markStartErr, toastOn
 	p.busyActionSig.Set(busyTag)
 	p.s.runAsync(func() {
 		mc, err := fn()
-		p.postUI(func() {
+		p.s.post(func() {
+			if err != nil && markStartErr {
+				p.s.omlxStartFailed = true
+				p.s.omlxStartErr = err.Error()
+			}
+			if p.ctx.Err() != nil {
+				return
+			}
 			p.busyActionSig.Set("")
 			if err != nil {
 				if markStartErr {
 					p.startFailedSig.Set(true)
-					p.s.omlxStartFailed = true
-					p.s.omlxStartErr = err.Error()
 				}
 				p.actionErrSig.Set(err.Error())
 				if toastOnErr {
@@ -432,6 +437,11 @@ func (p *omlxPanelController) fetchStatus() {
 				p.startFailedSig.Set(false)
 				p.s.omlxStartFailed = false
 				p.s.omlxStartErr = ""
+			} else if p.s.omlxStartFailed {
+				p.startFailedSig.Set(true)
+				if p.actionErrSig.Peek() == "" && p.s.omlxStartErr != "" {
+					p.actionErrSig.Set(p.s.omlxStartErr)
+				}
 			}
 			running := omlxIsModeRunning(curMode, st)
 			if pending := p.pendingRepoSig.Peek(); pending != "" {

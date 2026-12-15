@@ -19,8 +19,8 @@ import (
 
 func TestBuildHeadlessCommand(t *testing.T) {
 	for provider, want := range map[string][]string{
-		"agy":      {"tool", "--output-format", "stream-json", "a b", "--mode", "auto", "-p", prompt},
-		"codex":    {"tool", "exec", "--no-daemon", "--json", "a b", prompt},
+		"agy":      {"tool", "--output-format", "stream-json", "a b", "--dangerously-skip-permissions", "--mode", "auto", "-p", prompt},
+		"codex":    {"tool", "exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write", "a b", prompt},
 		"claude":   {"tool", "--output-format", "stream-json", "--verbose", "a b", "-p", prompt, "--permission-mode", "acceptEdits"},
 		"pi":       {"tool", "a b", "-p", prompt},
 		"opencode": {"tool", "run", "a b", prompt},
@@ -261,8 +261,8 @@ func TestConsoleCommandAndControlCharacters(t *testing.T) {
 		t.Fatal("PTY prefix retained")
 	}
 	secret := strings.Repeat("秘密", 1000)
-	title := commandTitle([]string{"/bin/codex", "exec", "--no-daemon", "--json", "--key", "private", secret}, secret)
-	if title != "$ codex exec --no-daemon --json … <prompt>" {
+	title := commandTitle([]string{"/bin/codex", "exec", "--json", "--skip-git-repo-check", "--key", "private", secret}, secret)
+	if title != "$ codex exec --json --skip-git-repo-check … <prompt>" {
 		t.Fatal(title)
 	}
 	if shouldUsePTY("custom", []string{"tool", "--output-format=json"}) || shouldUsePTY("pi", []string{"tool", "--json"}) {

@@ -106,9 +106,17 @@ func buildHeadlessCommandForAgent(cfg domain.AgentCLIConfig, agent DetectedAgent
 	extra := SplitArgs(extraArgsFor(cfg, agent))
 	switch agent.Provider {
 	case "codex":
-		argv = append(argv, "exec", "--no-daemon")
+		argv = append(argv, "exec")
 		if !slices.Contains(extra, "--json") {
 			argv = append(argv, "--json")
+		}
+		if !slices.Contains(extra, "--skip-git-repo-check") {
+			argv = append(argv, "--skip-git-repo-check")
+		}
+		if !slices.ContainsFunc(extra, func(arg string) bool {
+			return arg == "-s" || arg == "--sandbox" || strings.HasPrefix(arg, "--sandbox=") || arg == "--dangerously-bypass-approvals-and-sandbox"
+		}) {
+			argv = append(argv, "--sandbox", "workspace-write")
 		}
 	case "claude", "agy":
 		if !slices.ContainsFunc(extra, func(arg string) bool { return arg == "--output-format" || strings.HasPrefix(arg, "--output-format=") }) {
@@ -123,6 +131,9 @@ func buildHeadlessCommandForAgent(cfg domain.AgentCLIConfig, agent DetectedAgent
 	argv = append(argv, extra...)
 	switch agent.Provider {
 	case "agy":
+		if !slices.Contains(extra, "--dangerously-skip-permissions") {
+			argv = append(argv, "--dangerously-skip-permissions")
+		}
 		return append(argv, "--mode", "auto", "-p", prompt), true
 	case "claude":
 		return append(argv, "-p", prompt, "--permission-mode", "acceptEdits"), true
