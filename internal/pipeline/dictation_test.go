@@ -1032,7 +1032,7 @@ func TestPolishDisabledOrUnconfiguredInjectsRaw(t *testing.T) {
 	}
 }
 
-func TestQuickCommitUsesLivePreviewThroughAIWithoutBatchSTT(t *testing.T) {
+func TestQuickCommitIncludesFinalTailWithoutBatchSTT(t *testing.T) {
 	ctx := context.Background()
 	previewText := "这是一段在悬浮胶囊输入框里已经实时识别准确的长句子，连按两次空格应该直接交给 AI 润色后上屏"
 	audio := &fakeAudio{
@@ -1042,8 +1042,7 @@ func TestQuickCommitUsesLivePreviewThroughAIWithoutBatchSTT(t *testing.T) {
 	stream := &fakeStreamSession{
 		push: func(domain.AudioChunk) error { return nil },
 		finish: func(context.Context) (domain.Transcription, error) {
-			t.Error("quick-commit should not wait for stream.Finish when live preview is ready")
-			return domain.Transcription{}, nil
+			return domain.Transcription{Text: previewText + "，还有尾音"}, nil
 		},
 		cancel: func() {},
 	}
@@ -1072,6 +1071,7 @@ func TestQuickCommitUsesLivePreviewThroughAIWithoutBatchSTT(t *testing.T) {
 	if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
 		t.Fatal(err)
 	}
+	audio.samplesCh <- domain.AudioChunk{Samples: audio.stopBuf.Samples}
 	audio.pushLevel(0.3)
 	waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
 		return s.Capsule.Phase == domain.CapsuleListening && s.Capsule.PartialText == previewText
@@ -1081,8 +1081,8 @@ func TestQuickCommitUsesLivePreviewThroughAIWithoutBatchSTT(t *testing.T) {
 	hotkeys.events <- domain.HotkeyEvent{Type: domain.HotkeyQuickCommit, Mode: domain.HotkeyPTT, At: time.Now()}
 
 	req := awaitValue(t, polishes)
-	if req.Text != previewText {
-		t.Fatalf("AI polish input = %q, want %q", req.Text, previewText)
+	if req.Text != previewText+"，还有尾音" {
+		t.Fatalf("AI polish input = %q, want %q", req.Text, previewText+"，还有尾音")
 	}
 	awaitPhase(t, sub, domain.CapsuleSuccess)
 	if batchCalled {

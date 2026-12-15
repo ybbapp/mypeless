@@ -261,9 +261,20 @@ func TestOMLXManaged(t *testing.T) {
 	if cfg.Port < 18765 || len(cfg.APIKey) != 32 || cfg.ModelDir != filepath.Join(home, ".omlx/models") || !cfg.AutoStart || cfg.IdleTimeoutSeconds != 60 {
 		t.Fatal("bad defaults")
 	}
-	busy := httptest.NewServer(http.NotFoundHandler())
+	// Keep the fallback port out of the ephemeral range. On macOS the
+	// next outgoing connection can claim the port after freePort releases it.
+	var busy net.Listener
+	for port := cfg.Port; port < cfg.Port+100; port++ {
+		if listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port)); err == nil {
+			busy = listener
+			break
+		}
+	}
+	if busy == nil {
+		t.Fatal("could not reserve test port")
+	}
 	defer busy.Close()
-	cfg.Port = busy.Listener.Addr().(*net.TCPAddr).Port
+	cfg.Port = busy.Addr().(*net.TCPAddr).Port
 	cfg.HTTPProxy = "http://localhost:8080"
 	cfg.HFEndpoint = "https://mirror.invalid"
 	cfg.IdleTimeoutSeconds = 17
@@ -278,7 +289,8 @@ func TestOMLXManaged(t *testing.T) {
 	defer cancel()
 	started, err := mgr.StartManagedServer(ctx)
 	if err != nil || started.Port == cfg.Port {
-		t.Fatal("start", err)
+		logData, _ := os.ReadFile(mgr.ManagedLogPath())
+		t.Fatal("start", err, string(logData))
 	}
 	raw, _ := os.ReadFile(filepath.Join(home, "args"))
 	base := filepath.Join(home, "Library/Application Support/Mypeless/omlx")

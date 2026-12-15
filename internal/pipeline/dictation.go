@@ -269,12 +269,10 @@ func (c *Controller) stopRecording(ctx context.Context, quickCommit bool, expect
 
 	c.setQuickCommitEnabled(false)
 	c.resetHotkeyActive()
-	if !quickCommit {
-		if delay := c.deps.TailDrainDelay; delay > 0 {
-			select {
-			case <-time.After(delay):
-			case <-ctx.Done():
-			}
+	if delay := c.deps.TailDrainDelay; delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
 		}
 	}
 	buf, err := c.deps.Audio.Stop(ctx)
@@ -603,26 +601,21 @@ func (c *Controller) runDictationPipeline(
 	var trans domain.Transcription
 	var streamed bool
 	var err error
-	if quickCommit && strings.TrimSpace(rec.partial.Text) != "" {
-		rec.stream.cancel()
-		trans = domain.Transcription{Text: strings.TrimSpace(rec.partial.Text), Language: rec.partial.Language}
-		streamed = true
-	} else {
-		if rec.engine == nil {
-			fail("capsule.errors.stt_not_configured")
-			return
-		}
-		speechCtx, cancelSpeech := context.WithTimeout(procCtx, stt.TranscriptionTimeout)
-		if engine, ok := rec.engine.(interface{ PreferBatch() bool }); ok && engine.PreferBatch() {
-			rec.stream.cancel()
-		} else {
-			trans, streamed = rec.stream.finish(speechCtx, buf)
-		}
-		if !streamed && !isCancelled() {
-			trans, err = rec.engine.Transcribe(speechCtx, buf, rec.options)
-		}
-		cancelSpeech()
+	// Even a quick commit must cover audio recorded after the last partial.
+	if rec.engine == nil {
+		fail("capsule.errors.stt_not_configured")
+		return
 	}
+	speechCtx, cancelSpeech := context.WithTimeout(procCtx, stt.TranscriptionTimeout)
+	if engine, ok := rec.engine.(interface{ PreferBatch() bool }); ok && engine.PreferBatch() {
+		rec.stream.cancel()
+	} else {
+		trans, streamed = rec.stream.finish(speechCtx, buf)
+	}
+	if !streamed && !isCancelled() {
+		trans, err = rec.engine.Transcribe(speechCtx, buf, rec.options)
+	}
+	cancelSpeech()
 	if isCancelled() {
 		return
 	}
@@ -748,7 +741,10 @@ func (c *Controller) runDictationPipeline(
 				log.Printf("llm polish failed (baseUrl=%s, model=%s): %v", settings.LLM.BaseURL, settings.LLM.Model, err)
 				processedText = rawText
 			} else {
-				processedText = polished
+				processedText = strings.TrimSpace(domain.StripPolishMarkers(rawText, polished))
+				if processedText == "" {
+					processedText = rawText
+				}
 				llmProvider = settings.LLM.Provider
 				sceneID = resolvedScene.ID
 				sceneName = resolvedScene.Name

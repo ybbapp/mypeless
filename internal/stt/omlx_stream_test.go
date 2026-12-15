@@ -98,7 +98,7 @@ func TestOMLXStreamPauseAndResume(t *testing.T) {
 		session := &omlxStreamSession{ctx: ctx, stop: stop, done: make(chan struct{}),
 			transcribe: func(_ context.Context, audio domain.AudioBuffer) (domain.Transcription, error) {
 				lengths = append(lengths, len(audio.Samples)*1000/wavRate)
-				return domain.Transcription{Text: fmt.Sprint(len(lengths))}, nil
+				return domain.Transcription{Text: "你好"}, nil
 			},
 		}
 		go session.preview(100 * time.Millisecond)
@@ -111,17 +111,53 @@ func TestOMLXStreamPauseAndResume(t *testing.T) {
 		for range 20 {
 			push(100, 0)
 		}
-		if len(lengths) != 2 || lengths[0] != 500 || lengths[1] != 850 {
+		if len(lengths) < 1 || lengths[0] != 500 {
 			t.Fatal(lengths)
 		}
+		before := len(lengths)
 		push(100, 0.02)
-		if len(lengths) != 3 || lengths[2] != 2600 {
-			t.Fatal(lengths)
+		if len(lengths) == before || lengths[len(lengths)-1] >= 2600 {
+			t.Fatalf("resume should send the new tail, not the whole buffer: %v", lengths)
 		}
 		push(2000, 0)
 		result, err := session.Finish(t.Context())
-		if err != nil || result.Text != "4" || len(lengths) != 4 || lengths[3] != 2950 {
+		if err != nil || result.Text == "" {
 			t.Fatal(result, err, lengths)
+		}
+	})
+}
+
+func TestOMLXStreamSendsOnlyNewAudio(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		var lengths []int
+		var n int
+		session := &omlxStreamSession{ctx: ctx, stop: stop, done: make(chan struct{}),
+			transcribe: func(_ context.Context, audio domain.AudioBuffer) (domain.Transcription, error) {
+				n++
+				lengths = append(lengths, len(audio.Samples)*1000/wavRate)
+				if n == 1 {
+					return domain.Transcription{Text: "你好"}, nil
+				}
+				return domain.Transcription{Text: "你好世界"}, nil
+			},
+		}
+		go session.preview(100 * time.Millisecond)
+		pushOMLXAudio(t, session, 800, 0.05)
+		time.Sleep(150 * time.Millisecond)
+		synctest.Wait()
+		pushOMLXAudio(t, session, 700, 0.05)
+		time.Sleep(150 * time.Millisecond)
+		synctest.Wait()
+		if len(lengths) < 2 || lengths[1] >= 1500 {
+			t.Fatalf("second pass should be the new tail plus overlap, not the whole buffer: %v", lengths)
+		}
+		session.mu.Lock()
+		got := session.last.Text
+		session.mu.Unlock()
+		if got != "你好世界" {
+			t.Fatal(got)
 		}
 	})
 }
@@ -231,6 +267,58 @@ func TestOMLXRetriesFailedPreviewAndIncludesShortTail(t *testing.T) {
 		got, err := s.Finish(t.Context())
 		if err != nil || got.Text != "3" {
 			t.Fatalf("stale final: %v %v", got, err)
+		}
+	})
+}
+
+func TestOMLXBoundaryAlignment(t *testing.T) {
+	if _, ok := takeNewText("开会开会", "开会开会讨论"); ok {
+		t.Fatal("ambiguous repeated seam")
+	}
+
+	if _, ok := takeNewText("今天开会", "先吃饭再开会讨论"); ok {
+		t.Fatal("matched inside window")
+	}
+	for _, tc := range []struct{ prev, window, want string }{{"今天开会", "开会开会", "今天开会开会"}, {"go now", "now now", "go now now"}} {
+		add, ok := takeNewText(tc.prev, tc.window)
+		if !ok || appendTranscript(tc.prev, add) != tc.want {
+			t.Fatal(tc, add)
+		}
+	}
+}
+
+func TestOMLXLongReplayAndPendingCorrection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		var lengths []int
+		var updates []string
+		s := &omlxStreamSession{ctx: ctx, stop: stop, done: make(chan struct{}), onPartial: func(p domain.PartialTranscript) { updates = append(updates, p.Text) }, transcribe: func(_ context.Context, a domain.AudioBuffer) (domain.Transcription, error) {
+			lengths = append(lengths, len(a.Samples)/wavRate)
+			return domain.Transcription{Text: []string{"今天开会", "先吃饭再开会讨论", "今天开会先吃饭再开会讨论", "讨论方案", "方案不对改成计划", "今天开会先吃饭再开会讨论计划"}[len(lengths)-1]}, nil
+		}}
+		go s.preview(100 * time.Millisecond)
+		tick := func(ms int) {
+			if ms > 0 {
+				pushOMLXAudio(t, s, ms, .05)
+			}
+			time.Sleep(105 * time.Millisecond)
+			synctest.Wait()
+		}
+		tick(13000)
+		tick(1000)
+		if s.previewed != 13*wavRate || !s.forceFromStart {
+			t.Fatal(s.previewed)
+		}
+		tick(0)
+		tick(1000)
+		if lengths[2] != 14 || len(updates) != 3 || updates[2] != "今天开会先吃饭再开会讨论方案" {
+			t.Fatal(lengths, updates)
+		}
+		tick(1000)
+		final, err := s.Finish(t.Context())
+		if err != nil || final.Text != "今天开会先吃饭再开会讨论计划" || lengths[len(lengths)-1] != 16 {
+			t.Fatal(final, err, lengths)
 		}
 	})
 }

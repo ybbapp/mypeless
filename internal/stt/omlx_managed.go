@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -253,6 +254,10 @@ func matchesManagedOMLXCommand(cmdLine, basePath string) bool {
 	return trimmed == "omlx-server" || strings.HasPrefix(trimmed, "omlx-server ")
 }
 
+// Managers in this process can verify their own live children even when
+// sandbox restrictions prevent running ps. Never trust the PID file alone.
+var managedChildren sync.Map // PID -> managed directory
+
 func (m *OMLXManager) managedPID() int {
 	if pid := int(m.childPID.Load()); pid > 0 {
 		return pid
@@ -267,6 +272,9 @@ func (m *OMLXManager) managedPID() int {
 	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
 	if err != nil || pid <= 1 {
 		return 0
+	}
+	if dir, ok := managedChildren.Load(pid); ok && dir == managedDir(m.home()) {
+		return pid
 	}
 	output, err := exec.Command("/bin/ps", "-ww", "-p", strconv.Itoa(pid), "-o", "command=").Output()
 	if err != nil || !matchesManagedOMLXCommand(string(output), managedDir(m.home())) {
@@ -379,8 +387,10 @@ func (m *OMLXManager) start(parent context.Context) (OMLXManagedConfig, error) {
 	m.childPID.Store(int64(cmd.Process.Pid))
 	m.exited = exited
 	startedPID := int64(cmd.Process.Pid)
+	managedChildren.Store(cmd.Process.Pid, dir)
 	go func() {
 		_ = cmd.Wait()
+		managedChildren.CompareAndDelete(cmd.Process.Pid, dir)
 		m.childPID.CompareAndSwap(startedPID, 0)
 		close(exited)
 	}()

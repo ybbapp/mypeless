@@ -1,6 +1,9 @@
 package domain
 
-import "context"
+import (
+	"context"
+	"strings"
+)
 
 type LLMCallUsage struct {
 	Provider, Model                                              string
@@ -125,9 +128,23 @@ type LLMClient interface {
 	ListModels(ctx context.Context, config LLMConfig) ([]string, error)
 }
 
+// StripPolishMarkers also accepts individual streaming chunks, preserving whitespace.
+func StripPolishMarkers(source, text string) string {
+	if strings.ContainsAny(source, "【】") {
+		return text
+	}
+	return strings.Map(func(r rune) rune {
+		if r == '【' || r == '】' {
+			return -1
+		}
+		return r
+	}, text)
+}
+
 type LivePolishRequest struct {
 	PrevDraft    string
 	Delta        string
+	Replace      string // non-empty: replace this span in PrevDraft with Delta, do not append
 	Language     string
 	Instructions string
 }

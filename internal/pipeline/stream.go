@@ -167,7 +167,7 @@ func (c *Controller) applyPartialLocked(rec *recordingSession) {
 		if live := rec.live; live != nil && live.draft != "" {
 			_, tail, keep := live.tails(rec.partial.Text)
 			if !keep {
-				live.appliedRaw, live.draft = "", ""
+				// Display the revised raw text until the replacement is validated.
 				c.snapshot.Capsule.LiveRevision = nil
 			} else {
 				if trimTrailingPunct(live.draft) != live.draft {

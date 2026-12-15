@@ -48,22 +48,23 @@ func (live *livePolish) tails(full string) (delta, display string, keep bool) {
 	if rest, matched := splitAfterPrefix(full, live.appliedRaw); matched {
 		return rest, rest, true
 	}
-	core, current := []rune(trimTrailingPunct(live.appliedRaw)), []rune(full)
-	common := 0
-	for common < min(len(core), len(current)) && core[common] == current[common] {
-		common++
+	return full, full, false
+}
+
+func uniqueSpan(text, span string) bool {
+	return span != "" && strings.Contains(text, span) && strings.Index(text, span) == strings.LastIndex(text, span)
+}
+
+func (live *livePolish) request(raw string) domain.LivePolishRequest {
+	delta, _, keep := live.tails(raw)
+	if keep {
+		return domain.LivePolishRequest{PrevDraft: live.draft, Delta: delta}
 	}
-	if live.draft == "" || len(core) == 0 || common*2 < len(core) {
-		return full, full, false
+	if old, neu, ok := localEdit(live.appliedRaw, raw); ok && uniqueSpan(live.appliedRaw, old) && uniqueSpan(live.draft, old) {
+		return domain.LivePolishRequest{PrevDraft: live.draft, Replace: old, Delta: neu}
 	}
-	if utf8.RuneCountInString(trimTrailingPunct(full)) <= len(core) {
-		return "", "", true
-	}
-	display = string(current[len(core):])
-	if common*5 >= len(core)*3 {
-		return string(current[common:]), display, true
-	}
-	return display, display, true
+	// Insertions and ambiguous edits have no safe anchor in the polished text.
+	return domain.LivePolishRequest{Delta: raw}
 }
 
 func (c *Controller) startLivePolish(ctx context.Context, rec *recordingSession) {
@@ -96,18 +97,19 @@ func (c *Controller) runLivePolish(ctx context.Context, rec *recordingSession, c
 			return
 		}
 		raw := rec.partial.Text
-		delta, _, _ := live.tails(raw)
-		req := domain.LivePolishRequest{PrevDraft: live.draft, Delta: delta, Language: rec.partial.Language, Instructions: rec.settings.PolishInstructions}
+		previous := live.draft
+		req := live.request(raw)
+		req.Language, req.Instructions = rec.partial.Language, rec.settings.PolishInstructions
 		paused := c.now().Sub(rec.lastSpeechAt)
 		config := rec.settings.LLM
 		c.mu.Unlock()
-		if raw == attempted || req.Delta == "" {
+		if raw == attempted || (req.Delta == "" && req.Replace == "") {
 			continue
 		}
 		interval := 850 * time.Millisecond
 		if correctionSignal(req.Delta) {
 			interval = 350 * time.Millisecond
-		} else if count := meaningfulCount(req.Delta); count < 6 {
+		} else if count := meaningfulCount(req.Delta); req.Replace == "" && count < 6 && !(previous != "" && req.PrevDraft == "") {
 			if req.PrevDraft != "" || count < 2 {
 				continue
 			}
@@ -129,7 +131,7 @@ func (c *Controller) runLivePolish(ctx context.Context, rec *recordingSession, c
 		}
 		last, attempted = time.Now(), raw
 		text, err := client.PolishLiveDelta(c.observeUsage(ctx, rec, domain.UsageFeatureLivePolish), config, req)
-		text = strings.TrimSpace(text)
+		text = strings.TrimSpace(domain.StripPolishMarkers(raw, text))
 		if err != nil || !validLiveDraft(req, text) {
 			continue
 		}
@@ -140,7 +142,7 @@ func (c *Controller) runLivePolish(ctx context.Context, rec *recordingSession, c
 		oldSpan, newSpan, revised := detectLiveRevision(baseline, text, req.Delta)
 		c.mu.Lock()
 		rest, stillMatches := splitAfterPrefix(rec.partial.Text, raw)
-		if c.rec == rec && !rec.stopping && ctx.Err() == nil && live.draft == req.PrevDraft && stillMatches {
+		if c.rec == rec && !rec.stopping && ctx.Err() == nil && live.draft == previous && stillMatches {
 			live.appliedRaw, live.draft = raw, text
 			if revised {
 				live.seq++
@@ -193,9 +195,46 @@ func truncatedDraft(prev, next, delta string) bool {
 	return 3*utf8.RuneCountInString(next) < utf8.RuneCountInString(prev) && !strings.Contains(delta, "重说") && !strings.Contains(strings.ToLower(delta), "scratch that")
 }
 
+func localEdit(prev, next string) (old, neu string, ok bool) {
+	prev, next = strings.TrimSpace(prev), strings.TrimSpace(next)
+	if prev == "" || next == "" || prev == next {
+		return "", "", false
+	}
+	pr, nr := []rune(prev), []rune(next)
+	head := 0
+	for head < len(pr) && head < len(nr) && pr[head] == nr[head] {
+		head++
+	}
+	tailP, tailN := len(pr), len(nr)
+	for tailP > head && tailN > head && pr[tailP-1] == nr[tailN-1] {
+		tailP--
+		tailN--
+	}
+	if head+(len(pr)-tailP) < max(4, len(pr)/2) {
+		return "", "", false
+	}
+	old, neu = strings.TrimSpace(string(pr[head:tailP])), strings.TrimSpace(string(nr[head:tailN]))
+	if meaningfulCount(old) == 0 || strings.HasPrefix(neu, old) {
+		return "", "", false
+	}
+	return old, neu, true
+}
+
 func validLiveDraft(req domain.LivePolishRequest, next string) bool {
 	if meaningfulCount(next) == 0 || next == req.PrevDraft || truncatedDraft(req.PrevDraft, next, req.Delta) {
 		return false
+	}
+	if req.Replace != "" {
+		if !uniqueSpan(req.PrevDraft, req.Replace) {
+			return false
+		}
+		before, after, _ := strings.Cut(req.PrevDraft, req.Replace)
+		middle, ok := strings.CutPrefix(next, before)
+		if !ok {
+			return false
+		}
+		middle, ok = strings.CutSuffix(middle, after)
+		return ok && strings.TrimSpace(middle) == strings.TrimSpace(req.Delta)
 	}
 	if req.PrevDraft == "" {
 		if baseline, found := correctionBaseline(req.Delta); found && meaningfulCount(baseline) > 0 {

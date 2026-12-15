@@ -51,13 +51,14 @@ func (client *liveTestClient) PolishLiveDelta(ctx context.Context, _ domain.LLMC
 
 func liveTestFixture(t *testing.T) (*Controller, <-chan domain.AppSnapshot, *liveTestClient, *fakeNative, func(string)) {
 	t.Helper()
+	var latest string
 	started := make(chan func(domain.PartialTranscript), 1)
 	engine := &fakeStreamEngine{
 		fakeSTTEngine: &fakeSTTEngine{id: domain.STTAppleSpeech},
 		start: func(_ context.Context, _ domain.TranscribeOptions, partial func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
 			started <- partial
 			return &fakeStreamSession{cancel: func() {}, finish: func(context.Context) (domain.Transcription, error) {
-				return domain.Transcription{Text: "最终转写"}, nil
+				return domain.Transcription{Text: latest}, nil
 			}}, nil
 		},
 	}
@@ -71,7 +72,7 @@ func liveTestFixture(t *testing.T) (*Controller, <-chan domain.AppSnapshot, *liv
 		t.Fatal(err)
 	}
 	partial := awaitValue(t, started)
-	return ctrl, sub, client, native, func(text string) { partial(domain.PartialTranscript{Text: text, Language: "zh-CN"}) }
+	return ctrl, sub, client, native, func(text string) { latest = text; partial(domain.PartialTranscript{Text: text, Language: "zh-CN"}) }
 }
 
 func TestLivePauseBoundary(t *testing.T) {
@@ -152,9 +153,33 @@ func TestLiveSingleUtteranceCorrection(t *testing.T) {
 	}
 }
 
+func TestLocalEditFeedsChangedSpan(t *testing.T) {
+	old, neu, ok := localEdit("明天下午三点开会。", "明天下午五点开会。")
+	if !ok || old != "三" || neu != "五" {
+		t.Fatal(old, neu, ok)
+	}
+	if _, _, ok := localEdit("明天下午三点开会。", "今天不用开会了"); ok {
+		t.Fatal("unrelated rewrite looked local")
+	}
+	ctrl, sub, client, _, emit := liveTestFixture(t)
+	emit("明天下午三点开会")
+	awaitValue(t, client.requests)
+	client.replies <- "明天下午三点开会。"
+	waitForSnapshot(t, sub, func(snap domain.AppSnapshot) bool { return snap.Capsule.PartialText == "明天下午三点开会。" })
+	emit("明天下午五点开会")
+	if req := awaitValue(t, client.requests); req.PrevDraft != "明天下午三点开会。" || req.Replace != "三" || req.Delta != "五" {
+		t.Fatal(req)
+	}
+	client.replies <- "明天下午五点开会。"
+	waitForSnapshot(t, sub, func(snap domain.AppSnapshot) bool { return snap.Capsule.PartialText == "明天下午五点开会。" })
+	if err := ctrl.CancelRecording(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLiveMinorRewrite(t *testing.T) {
 	live := livePolish{appliedRaw: "明天下午三点开会。", draft: "明天下午三点开会。"}
-	if delta, tail, keep := live.tails("明天下午三点散会，然后出发"); !keep || delta != "散会，然后出发" || tail != "，然后出发" {
+	if delta, tail, keep := live.tails("明天下午三点散会，然后出发"); keep || delta != "明天下午三点散会，然后出发" || tail != delta {
 		t.Fatal(delta, tail, keep)
 	}
 	if _, _, keep := live.tails("今天不用开会了"); keep {
@@ -282,5 +307,52 @@ func TestLivePolishCancellation(t *testing.T) {
 				t.Fatal(state)
 			}
 		})
+	}
+}
+
+func TestLiveRewriteBoundaries(t *testing.T) {
+	live := livePolish{appliedRaw: "明天下午三点开会", draft: "明天下午三点开会。"}
+	req := live.request("明天三点开会")
+	if req.Replace != "下午" || req.Delta != "" || !validLiveDraft(req, "明天三点开会。") || validLiveDraft(req, "明天五点开会。") {
+		t.Fatal(req)
+	}
+	for _, tc := range []struct{ raw, draft, next string }{
+		{live.appliedRaw, live.draft, "明天下午三点准时开会"},
+		{live.appliedRaw, "明天下午3点开会。", "明天下午五点开会"},
+		{live.appliedRaw, "三组明天下午三点开会。", "明天下午五点开会"},
+		{"三组明天下午三点开会", live.draft, "三组明天下午五点开会"},
+	} {
+		l := livePolish{appliedRaw: tc.raw, draft: tc.draft}
+		if r := l.request(tc.next); r.PrevDraft != "" || r.Replace != "" || r.Delta != tc.next {
+			t.Fatal(r)
+		}
+		if _, display, keep := l.tails(tc.next); keep || display != tc.next {
+			t.Fatal(display)
+		}
+	}
+	for _, draft := range []string{"明天下午3点开会。", "三组明天下午三点开会。"} {
+		if validLiveDraft(domain.LivePolishRequest{PrevDraft: draft, Replace: "三", Delta: "五"}, "明天下午五点开会。") {
+			t.Fatal(draft)
+		}
+	}
+}
+
+func TestLiveDeletionAndMarkers(t *testing.T) {
+	ctrl, sub, client, _, emit := liveTestFixture(t)
+	emit("明天下午三点开会")
+	awaitValue(t, client.requests)
+	client.replies <- "【明天下午】【三点开会。】"
+	waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool { return s.Capsule.PartialText == "明天下午三点开会。" })
+	emit("明天三点开会")
+	if req := awaitValue(t, client.requests); req.Replace != "下午" || req.Delta != "" {
+		t.Fatal(req)
+	}
+	client.replies <- "明天】【三点开会。"
+	waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool { return s.Capsule.PartialText == "明天三点开会。" })
+	if domain.StripPolishMarkers("【重要】", "【重要】") != "【重要】" {
+		t.Fatal("lost source brackets")
+	}
+	if err := ctrl.CancelRecording(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 }

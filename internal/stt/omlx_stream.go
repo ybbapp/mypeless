@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ybbapp/mypeless/internal/domain"
 )
@@ -24,9 +26,12 @@ type omlxStreamSession struct {
 	lastSpeechSample int
 	noiseFloor       float64
 
-	last      domain.Transcription
-	previewed int
+	last           domain.Transcription
+	previewed      int
+	forceFromStart bool
 }
+
+const omlxOverlapMs = 450
 
 func (e *OMLX) StartStream(ctx context.Context, opts domain.TranscribeOptions, onPartial func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
 	base, headers, err := e.connection(ctx, opts.Config)
@@ -114,6 +119,72 @@ func activeAudioEnd(audio domain.AudioBuffer, lastSpeechSample int) int {
 	return min(len(audio.Samples), lastSpeechSample+tailPad)
 }
 
+func overlapSamples(rate int) int {
+	if rate <= 0 {
+		return 0
+	}
+	return rate * omlxOverlapMs / 1000
+}
+
+// A failed seam or spoken correction needs the original audio context.
+func (session *omlxStreamSession) windowStart(rate int) int {
+	if session.forceFromStart {
+		return 0
+	}
+	return max(0, session.previewed-overlapSamples(rate))
+}
+
+func takeNewText(prev, window string) (string, bool) {
+	prev, window = strings.TrimSpace(prev), strings.TrimSpace(window)
+	if window == "" {
+		return "", false
+	}
+	if prev == "" {
+		return window, true
+	}
+	rest, matched := strings.CutPrefix(window, prev)
+	runes := []rune(prev)
+	for n := min(len(runes)-1, 16); n >= 2; n-- {
+		if tail, ok := strings.CutPrefix(window, string(runes[len(runes)-n:])); ok {
+			// Multiple possible seams can hide a real repetition. Replay instead.
+			if matched {
+				return "", false
+			}
+			rest, matched = tail, true
+		}
+	}
+	if !matched {
+		return "", false
+	}
+	return strings.TrimSpace(rest), true
+}
+
+func appendTranscript(prev, add string) string {
+	add = strings.TrimSpace(add)
+	if add == "" {
+		return prev
+	}
+	if prev == "" {
+		return add
+	}
+	last, _ := utf8.DecodeLastRuneInString(prev)
+	first, _ := utf8.DecodeRuneInString(add)
+	if unicode.Is(unicode.Latin, last) && unicode.Is(unicode.Latin, first) {
+		return prev + " " + add
+	}
+	return prev + add
+}
+
+func spokenCorrection(text string) bool {
+	lower := strings.ToLower(text)
+	for _, cue := range []string{"不对", "改成", "改到", "改为", "scratch that"} {
+		if strings.Contains(lower, cue) {
+			return true
+		}
+	}
+	return false
+}
+
 func (session *omlxStreamSession) preview(interval time.Duration) {
 	defer close(session.done)
 	ticker := time.NewTicker(interval)
@@ -127,25 +198,53 @@ func (session *omlxStreamSession) preview(interval time.Duration) {
 		}
 		session.mu.Lock()
 		audio, lastSpeech := session.audio, session.lastSpeechSample
+		replay := session.forceFromStart
 		session.mu.Unlock()
 		rate := audio.Format.SampleRate * audio.Format.Channels
 		count := len(audio.Samples)
 		activeEnd := activeAudioEnd(audio, lastSpeech)
-		if lastSpeech == 0 || sent >= activeEnd || count*2 < rate || (count-sent)*5 < rate*2 || session.ctx.Err() != nil {
+		if lastSpeech == 0 || (!replay && (sent >= activeEnd || count*2 < rate || (count-sent)*5 < rate*2)) || session.ctx.Err() != nil {
 			continue
 		}
-		audio.Samples = append([]float32(nil), audio.Samples[:activeEnd]...)
-		ctx, cancel := context.WithTimeout(session.ctx, 8*time.Second)
-		result, err := session.transcribe(ctx, audio)
+		start := session.windowStart(rate)
+		if start > activeEnd {
+			start = 0
+		}
+		clip := audio
+		clip.Samples = append([]float32(nil), audio.Samples[start:activeEnd]...)
+		timeout := 8 * time.Second
+		if replay {
+			timeout = TranscriptionTimeout
+		}
+		ctx, cancel := context.WithTimeout(session.ctx, timeout)
+		result, err := session.transcribe(ctx, clip)
 		cancel()
 		if err != nil || session.ctx.Err() != nil || strings.TrimSpace(result.Text) == "" {
 			continue
 		}
+		fromStart := start == 0
+		addition, aligned := result.Text, true
+		if !fromStart {
+			addition, aligned = takeNewText(session.last.Text, result.Text)
+		}
+		session.mu.Lock()
+		if !aligned || (!fromStart && addition == "" && lastSpeech > session.previewed) {
+			session.forceFromStart = true
+			session.mu.Unlock()
+			continue
+		}
+		text := result.Text
+		if !fromStart {
+			text = appendTranscript(session.last.Text, addition)
+		}
+		session.forceFromStart = !fromStart && spokenCorrection(addition)
+		changed := text != session.last.Text
+		session.last = domain.Transcription{Text: text, Language: result.Language}
+		session.previewed = activeEnd
+		session.mu.Unlock()
 		sent = activeEnd
-		changed := result.Text != session.last.Text
-		session.last, session.previewed = result, activeEnd
 		if changed && session.onPartial != nil {
-			session.onPartial(domain.PartialTranscript{Text: result.Text, Language: result.Language})
+			session.onPartial(domain.PartialTranscript{Text: text, Language: result.Language})
 		}
 	}
 }
@@ -174,7 +273,7 @@ func (session *omlxStreamSession) Finish(ctx context.Context) (domain.Transcript
 		return domain.Transcription{}, err
 	}
 	result := session.last
-	if result.Text == "" || lastSpeech > session.previewed {
+	if session.forceFromStart || result.Text == "" || lastSpeech > session.previewed {
 		final, err := session.transcribe(ctx, audio)
 		if err != nil {
 			return domain.Transcription{}, err
