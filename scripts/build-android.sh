@@ -59,6 +59,10 @@ fi
 # pion/ice -> github.com/wlynxg/anet uses go:linkname net.zoneCache on Android.
 export MYGO_LDFLAGS="${MYGO_LDFLAGS:+$MYGO_LDFLAGS }-checklinkname=0"
 
+export MYPELESS_IME_XML="$PWD/internal/mobileapp/android/res/xml/mypeless_ime.xml"
+export GRADLE_USER_HOME="$PWD/build/mypeless-gradle"
+mkdir -p "$GRADLE_USER_HOME/init.d"
+cp internal/mobileapp/android/ime.gradle "$GRADLE_USER_HOME/init.d/mypeless.gradle"
 go tool mygo build -platform "$platform" -version "$version" ./cmd/mobile
 
 android_dir="build/android"

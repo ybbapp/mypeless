@@ -101,14 +101,15 @@ type event struct {
 	Phase, Mode, PartialText, PolishedText                          string
 	AIModel, AIProvider, STTModel                                   string
 	Type, HostName, HostOS, ConnectedIP                             string
-	LocalIPs                                            []string
-	ScreenWidth, ScreenHeight                           float64
-	ProtocolVersion                                     json.Number
-	AppVersion, UpdateReadyVersion                      string
-	Enabled                                             bool
-	ActiveHostID, FromHostID, ToHostID, Edge, Reason    string
-	Hosts                                               []host
-	Items                                               []application
+	ComputePort                                                     int `json:"computePort,omitempty"`
+	LocalIPs                                                        []string
+	ScreenWidth, ScreenHeight                                       float64
+	ProtocolVersion                                                 json.Number
+	AppVersion, UpdateReadyVersion                                  string
+	Enabled                                                         bool
+	ActiveHostID, FromHostID, ToHostID, Edge, Reason                string
+	Hosts                                                           []host
+	Items                                                           []application
 }
 
 type signal struct {

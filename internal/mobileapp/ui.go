@@ -122,7 +122,7 @@ func (remote *app) content() {
 					remote.savePreferences()
 				}).Style(s.Width(38), s.Basis(38), s.Height(36), s.Grow(0), s.Radius(12))
 			}, Trailing: func() {
-				if remote.connected {
+				if remote.connected || len(remote.recent) > 0 || remote.settings {
 					label, icon := "设置", "gear"
 					if remote.settings {
 						label, icon = "返回", "back"
@@ -336,6 +336,10 @@ func (remote *app) pairingPage() {
 }
 
 func (remote *app) preferences() {
+	if !remote.connected {
+		remote.imeSettings()
+		return
+	}
 	context := ui.Current()
 	ui.Text(remote.info.HostName).Style(s.FontSize(24), s.FontWeight(s.Bold))
 	ui.Text("当前连接  " + remote.info.ConnectedIP)
@@ -343,6 +347,7 @@ func (remote *app) preferences() {
 	ui.Text("手机端 v" + currentMobileVersion() + "   电脑端 " + remote.info.AppVersion)
 	ui.Text("双指滚动或轻击右键 · 双击按住拖拽 · 长按左右滑动切换应用")
 	row(func() { button("断开连接", remote.disconnect) })
+	remote.imeSettings()
 	row(func() {
 		button("省电黑屏", remote.black)
 		button("跟随系统", func() { remote.prefs.Theme = "auto"; remote.applyTheme(context); remote.savePreferences() }).Disabled(remote.prefs.Theme == "auto")
@@ -738,22 +743,22 @@ func (remote *app) actions() {
 			}
 			// Sculpted irregular multiline composer with bottom-right carved 📎 + ↑ dock.
 			ui.Box().Style(
-				s.Position(s.Relative), s.Width(s.Fill), s.MinHeight(106), s.MaxHeight(148),
+				s.Width(s.Fill), s.Gap(4),
 				s.Background(s.Palette.Surface), s.Radius(22, 22, 24, 22),
-				s.Padding(6, 10, 46, 10), s.NoShrink(true),
+				s.Padding(6, 0, 0, 10), s.NoShrink(true),
 			).Children(func() {
-				ui.TextArea(remote.text).Lines(3, 5).Placeholder("输入文字，或配合上方 ⌘⌥⌃⇧ 发送快捷键…").OnChange(func() { remote.lastActivity = remote.now() }).OnSubmit(send).Label("文字").Style(
+				ui.TextArea(remote.text).Lines(3, 5).Placeholder("输入文字，或配合上方 ⌘⌥⌃⇧ 发送快捷键…").OnChange(func() { remote.lastActivity = remote.now() }).Label("文字").Style(
 					s.Width(s.Fill), s.MinHeight(58), s.MaxHeight(94), s.Background(s.Transparent), s.BorderWidth(0), s.FontSize(15),
 				)
 				ui.Row().Style(
-					s.Position(s.Absolute), s.Right(0), s.Bottom(0), s.ZIndex(2),
+					s.AlignSelf(s.End), s.NoShrink(true),
 					s.Gap(6), s.Padding(6, 0, 0, 8), s.Background(s.Palette.Background), s.Radius(22, 0, 0, 0), s.Align(s.Center),
 				).Children(func() {
 					iconButton("传图/文件", "paperclip", s.Palette.Text, func() {
 						remote.setTools("传图/文件")
 						remote.pad.haptic.Selection()
-					}).Style(s.Width(38), s.Height(38), s.Basis(38), s.Grow(0), s.Radius(19), s.Background(s.Palette.Surface))
-					iconButton("发送", "send", s.RGB(255, 255, 255), send).Style(s.Width(42), s.Height(38), s.Basis(42), s.Grow(0), s.Radius(19), s.Background(accent))
+					}).Style(s.Width(48), s.Height(48), s.Basis(48), s.Grow(0), s.Radius(24), s.Background(s.Palette.Surface))
+					iconButton("发送", "send", s.RGB(255, 255, 255), send).Style(s.Width(48), s.Height(48), s.Basis(48), s.Grow(0), s.Radius(24), s.Background(accent))
 				})
 			})
 		}

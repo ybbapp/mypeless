@@ -4,7 +4,10 @@
     "ios": {"sources": ["ios/*.swift"], "class": "RemoteInput", "frameworks": ["AVFoundation", "CallKit", "UniformTypeIdentifiers"]},
     "android": {
       "sources": ["android/*.kt"], "class": "RemoteInput",
-      "application": ["<service android:name=\"dev.mygo.KeepAliveService\" android:exported=\"false\" android:stopWithTask=\"true\" android:foregroundServiceType=\"connectedDevice|microphone\" />"]
+      "application": [
+        "<service android:name=\"dev.mygo.KeepAliveService\" android:exported=\"false\" android:stopWithTask=\"true\" android:foregroundServiceType=\"connectedDevice|microphone\" />",
+        "<service android:name=\"dev.mygo.MypelessIME\" android:label=\"Mypeless\" android:permission=\"android.permission.BIND_INPUT_METHOD\" android:exported=\"true\"><intent-filter><action android:name=\"android.view.InputMethod\" /></intent-filter><meta-data android:name=\"android.view.im\" android:resource=\"@xml/mypeless_ime\" /></service>"
+      ]
     }
   }
 }
