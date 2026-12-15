@@ -49,10 +49,12 @@ enum IMEStore {
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
 
-    static func take(_ account: String, within seconds: TimeInterval) -> String? {
+    static let resultNotification = "mypeless.ime.result" as CFString
+
+    static func take(_ account: String, within seconds: TimeInterval) -> [String: Any]? {
         guard let item = load(account), (try? save(nil, account: account)) != nil,
               let stamp = item["time"] as? Double, Date().timeIntervalSince1970 - stamp < seconds else { return nil }
-        return item["value"] as? String
+        return item
     }
 }
 
@@ -110,14 +112,15 @@ final class IMERecorder {
         guard session.recordPermission == .granted, session.isInputAvailable else { throw CocoaError(.featureUnsupported) }
         try session.setCategory(.playAndRecord, options: [.mixWithOthers])
         try session.setActive(true)
-        try Self.installTap(engine) { [weak self] data in
-            guard let self else { return }
-            self.lock.lock()
-            defer { self.lock.unlock() }
-            if self.bytes.count < 60 * 32000 { self.bytes.append(data) }
-        }
+        try Self.installTap(engine) { [weak self] data in self?.append(data) }
         tapped = true
         try engine.start()
+    }
+
+    func append(_ data: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        bytes.append(data.prefix(60 * 32000 - bytes.count))
     }
 
     static func installTap(_ engine: AVAudioEngine, receive: @escaping (Data) -> Void) throws {

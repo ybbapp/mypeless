@@ -22,6 +22,8 @@
   "android": {
     "versionCode": 205,
     "minSdk": 26,
+    "abis": ["arm64"],
+    "extractNativeLibs": true,
     "permissions": [
       "INTERNET", "ACCESS_NETWORK_STATE", "CHANGE_NETWORK_STATE", "CAMERA", "RECORD_AUDIO", "VIBRATE",
       "FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MICROPHONE", "FOREGROUND_SERVICE_CONNECTED_DEVICE",

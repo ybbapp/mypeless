@@ -25,6 +25,12 @@ func TestAutoPair(t *testing.T) {
 	input("https://example.com/m#"+code, 1)
 	remote.connecting = false
 	input("https://example.com/m#"+code, 2)
-	remote.connected = true
+	remote.reconnecting = true
 	input(code, 2)
+	remote.reconnecting = false
+	input(code, 3)
+	input(code[:30], 3)
+	input(code, 4)
+	remote.connected = true
+	input(code, 4)
 }

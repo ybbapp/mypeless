@@ -227,6 +227,7 @@ class RemoteInput : MyGoPlugin {
         recorder = null
         runCatching { audio.stop() }
         audio.release()
+        PluginHost.emit("remoteinput", "micState", JSONObject().put("ready", false).put("reason", "closed"))
     }
 
     private fun start() {
@@ -238,6 +239,7 @@ class RemoteInput : MyGoPlugin {
         recorder = audio
         audio.startRecording()
         check(audio.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+        PluginHost.emit("remoteinput", "micState", JSONObject().put("ready", true).put("reason", "live"))
         Thread {
             val data = ByteArray(640)
             while (recorder === audio) {

@@ -33,6 +33,12 @@ func primary(title string, action func()) {
 	button(title, action).Style(s.Background(accent), s.TextColor(s.RGB(255, 255, 255)), s.Height(62), s.Radius(21), s.FontSize(16))
 }
 
+// Rebuild only the controls whose structure changed. A mic update also
+// increments revision while a finger may still be holding a key.
+func watch[K comparable](remote *app, key func() K, render func()) {
+	ui.DynamicOn(func() K { remote.revision.Get(); return key() }, func(K) { render() })
+}
+
 func (remote *app) dynamic(render func()) { ui.DynamicOn(remote.revision.Get, func(int) { render() }) }
 
 func (remote *app) view() {
@@ -53,7 +59,9 @@ func (remote *app) view() {
 			remote.dynamic(func() {
 				ui.Column().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 					label := "● 正在收音 · 局域网直连"
-					if remote.reconnecting {
+					if text := remote.micBlockedText(); text != "" {
+						label = "● " + text
+					} else if remote.reconnecting {
 						label = "● 正在重连…"
 					} else if remote.muted {
 						label = "● 已静音"
@@ -93,7 +101,13 @@ func (remote *app) content() {
 	context := ui.Current()
 	remote.lastActivity = context.Now()
 	ui.Column().OnTouch(func(ui.Touch) { remote.lastActivity = context.Now() }).Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background), s.Gap(9), s.Padding(12)).Children(func() {
-		remote.dynamic(func() {
+		type header struct {
+			connected, reconnecting, settings, recent, dark, hover, control bool
+			host, status, banners                                           string
+		}
+		watch(remote, func() header {
+			return header{remote.connected, remote.reconnecting, remote.settings, len(remote.recent) > 0, context.Theme().Dark, remote.dropHover, remote.hasControl(), remote.info.HostName, remote.status, strings.Join(remote.versions.banners(remote.info), "\x00")}
+		}, func() {
 			name := "Mypeless Remote"
 			if remote.connected {
 				name = "已连接 · " + remote.info.HostName
@@ -181,7 +195,7 @@ func (remote *app) content() {
 			case "settings":
 				ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() { ui.Column().Style(s.Gap(10)).Children(func() { remote.dynamic(remote.preferences) }) })
 			case "pad":
-				remote.dynamic(remote.sessionBar)
+				remote.sessionBar()
 				remote.captionSlot()
 				ui.DynamicOn(func() bool { remote.revision.Get(); return remote.prefs.OLEDAutoBlackout }, func(enabled bool) {
 					if enabled {
@@ -189,11 +203,9 @@ func (remote *app) content() {
 					}
 				})
 				remote.trackpad()
-				remote.dynamic(func() {
-					if !remote.reconnecting && remote.hasControl() {
-						remote.appsBar()
-						remote.actions()
-					}
+				ui.Show(func() bool { remote.revision.Get(); return !remote.reconnecting && remote.hasControl() }, func() {
+					watch(remote, func() [8]application { var apps [8]application; copy(apps[:], remote.pad.apps); return apps }, remote.appsBar)
+					remote.actions()
 				})
 			}
 		})
@@ -428,85 +440,108 @@ func (remote *app) autoBlackout() {
 func (remote *app) sessionBar() {
 	context := ui.Current()
 	row(func() {
-		label := "保活已关"
-		callActive := false
-		if remote.prefs.KeepAlive {
-			label = "标准保活"
-			if remote.prefs.CallKitKeepAlive {
-				label = "通话保活"
-				callActive = true
+		watch(remote, func() [3]bool {
+			return [3]bool{remote.prefs.KeepAlive, remote.prefs.CallKitKeepAlive, remote.powerFailed}
+		}, func() {
+			label := "保活已关"
+			callActive := false
+			if remote.prefs.KeepAlive {
+				label = "标准保活"
+				if remote.prefs.CallKitKeepAlive {
+					label = "通话保活"
+					callActive = true
+				}
+				if remote.powerFailed {
+					label = "保活异常"
+					callActive = false
+				}
 			}
-			if remote.powerFailed {
-				label = "保活异常"
-				callActive = false
+			keepFg := s.Palette.TextMuted
+			keepBg := s.Palette.Surface
+			if callActive {
+				keepFg = s.RGB(255, 255, 255)
+				keepBg = s.Hex("#16a34a")
 			}
-		}
-		keepFg := s.Palette.TextMuted
-		keepBg := s.Palette.Surface
-		if callActive {
-			keepFg = s.RGB(255, 255, 255)
-			keepBg = s.Hex("#16a34a")
-		}
-		ui.Row().Role(ui.RoleButton).Label(label).OnClick(func() {
-			if !remote.prefs.KeepAlive {
-				remote.prefs.KeepAlive = true
-				remote.prefs.CallKitKeepAlive = true
-			} else {
-				remote.prefs.CallKitKeepAlive = !remote.prefs.CallKitKeepAlive
-			}
-			remote.pad.haptic.Selection()
-			remote.savePreferences()
-		}).Style(
-			s.Grow(1), s.Basis(0), s.Height(36), s.Padding(0, 12), s.Gap(6),
-			s.Background(keepBg), s.Radius(12), s.Align(s.Center), s.Justify(s.Center),
-		).Children(func() {
-			ui.Box().Style(s.Width(18), s.Height(18), s.NoShrink(true)).Draw(func(painter *ui.Painter, rect ui.Rect) {
-				drawIcon(painter, rect, "phone-wave", keepFg)
+			ui.Row().Role(ui.RoleButton).Label(label).OnClick(func() {
+				if !remote.prefs.KeepAlive {
+					remote.prefs.KeepAlive = true
+					remote.prefs.CallKitKeepAlive = true
+				} else {
+					remote.prefs.CallKitKeepAlive = !remote.prefs.CallKitKeepAlive
+				}
+				remote.pad.haptic.Selection()
+				remote.savePreferences()
+			}).Style(
+				s.Grow(1), s.Basis(0), s.Height(36), s.Padding(0, 12), s.Gap(6),
+				s.Background(keepBg), s.Radius(12), s.Align(s.Center), s.Justify(s.Center),
+			).Children(func() {
+				ui.Box().Style(s.Width(18), s.Height(18), s.NoShrink(true)).Draw(func(painter *ui.Painter, rect ui.Rect) {
+					drawIcon(painter, rect, "phone-wave", keepFg)
+				})
+				ui.Text(label).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(keepFg), s.LineHeight(1.15), s.MaxLines(1))
 			})
-			ui.Text(label).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(keepFg), s.LineHeight(1.15), s.MaxLines(1))
 		})
 		iconButton("省电黑屏", "oled", s.Palette.Text, remote.black).Style(s.Height(36), s.Basis(44), s.Width(44), s.Grow(0), s.Radius(12))
-		if remote.hasControl() && !remote.reconnecting {
-			muteLabel, muteIcon, muteBg, muteFg := "静音", "mic", s.Palette.Surface, s.Palette.Text
-			if remote.muted {
-				muteLabel, muteIcon, muteBg, muteFg = "解除静音", "mic-off", s.Hex("#dc2626"), s.RGB(255, 255, 255)
+		watch(remote, func() [2]bool { return [2]bool{remote.hasControl() && !remote.reconnecting, remote.muted} }, func() {
+			if remote.hasControl() && !remote.reconnecting {
+				muteLabel, muteIcon, muteBg, muteFg := "静音", "mic", s.Palette.Surface, s.Palette.Text
+				if remote.muted {
+					muteLabel, muteIcon, muteBg, muteFg = "解除静音", "mic-off", s.Hex("#dc2626"), s.RGB(255, 255, 255)
+				}
+				iconButton(muteLabel, muteIcon, muteFg, func() { remote.setMuted(!remote.muted) }).Style(s.Height(36), s.Basis(44), s.Width(44), s.Grow(0), s.Radius(12), s.Background(muteBg))
 			}
-			iconButton(muteLabel, muteIcon, muteFg, func() { remote.setMuted(!remote.muted) }).Style(s.Height(36), s.Basis(44), s.Width(44), s.Grow(0), s.Radius(12), s.Background(muteBg))
-		}
-	})
-	if remote.reconnecting {
-		row(func() { button("断开连接", remote.disconnect) })
-		return
-	}
-	state := remote.control
-	seconds := remote.remaining(context.Now())
-	if state.PendingRequest != nil && seconds > 0 {
-		wait := remote.deadline.Sub(context.Now()) - time.Duration(seconds-1)*time.Second
-		ui.OnCleanup(context.After(max(time.Millisecond, wait), remote.refresh))
-	}
-	if !remote.hasControl() {
-		name := state.ControllerName
-		if name == "" {
-			name = "其他设备"
-		}
-		ui.Text(fmt.Sprintf("当前由 %s 控制（共 %d 台在线）", name, state.ConnectedCount)).Style(s.FontWeight(s.Semibold), s.MaxLines(2))
-		label := "请求控制"
-		if state.IsRequester {
-			label = fmt.Sprintf("%d 秒后接管控制…（点击取消）", seconds)
-			if seconds == 0 {
-				label = "等待电脑确认…（点击取消）"
-			}
-		}
-		row(func() { primary(label, func() { remote.requestControl(context.Now()) }) })
-		return
-	}
-	if request := state.PendingRequest; request != nil {
-		row(func() {
-			ui.Text(fmt.Sprintf("%s 正在请求控制，%d 秒后自动切换", request.DeviceName, seconds)).Style(s.Grow(2), s.Basis(0), s.MaxLines(2))
-			button("立即让出", func() { remote.pad.send(command{Type: "yield-control"}) })
 		})
+	})
+	blocked := func() string { remote.revision.Get(); return remote.micBlockedText() }
+	ui.Show(func() bool { return remote.window != nil && blocked() != "" }, func() {
+		ui.Box().Style(s.Width(s.Fill), s.Padding(8, 12), s.Radius(12), s.Background(s.Hex("#b45309"))).Children(func() {
+			ui.Text(blocked).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.RGB(255, 255, 255)), s.TextAlign(s.Center), s.MaxLines(2))
+		})
+	})
+	type controlView struct {
+		reconnecting, control, requester, motion bool
+		name                                     string
+		count, seconds, cluster                  int
+		pending                                  *controlRequest
 	}
-	remote.hostBar()
+	watch(remote, func() controlView {
+		c := remote.control
+		return controlView{remote.reconnecting, remote.hasControl(), c.IsRequester, remote.motion.enabled, c.ControllerName, c.ConnectedCount, remote.remaining(context.Now()), remote.clusterRevision, c.PendingRequest}
+	}, func() {
+		if remote.reconnecting {
+			row(func() { button("断开连接", remote.disconnect) })
+			return
+		}
+		state := remote.control
+		seconds := remote.remaining(context.Now())
+		if state.PendingRequest != nil && seconds > 0 {
+			wait := remote.deadline.Sub(context.Now()) - time.Duration(seconds-1)*time.Second
+			ui.OnCleanup(context.After(max(time.Millisecond, wait), remote.refresh))
+		}
+		if !remote.hasControl() {
+			name := state.ControllerName
+			if name == "" {
+				name = "其他设备"
+			}
+			ui.Text(fmt.Sprintf("当前由 %s 控制（共 %d 台在线）", name, state.ConnectedCount)).Style(s.FontWeight(s.Semibold), s.MaxLines(2))
+			label := "请求控制"
+			if state.IsRequester {
+				label = fmt.Sprintf("%d 秒后接管控制…（点击取消）", seconds)
+				if seconds == 0 {
+					label = "等待电脑确认…（点击取消）"
+				}
+			}
+			row(func() { primary(label, func() { remote.requestControl(context.Now()) }) })
+			return
+		}
+		if request := state.PendingRequest; request != nil {
+			row(func() {
+				ui.Text(fmt.Sprintf("%s 正在请求控制，%d 秒后自动切换", request.DeviceName, seconds)).Style(s.Grow(2), s.Basis(0), s.MaxLines(2))
+				button("立即让出", func() { remote.pad.send(command{Type: "yield-control"}) })
+			})
+		}
+		remote.hostBar()
+	})
 }
 
 func (remote *app) captionSlot() {
@@ -560,8 +595,10 @@ func (remote *app) captionBar() {
 	}, ui.Smooth)
 
 	ui.Column().Style(s.Width(s.Fill), s.Padding(10, 12), s.Background(s.Palette.Surface), s.Radius(16), s.Gap(6), s.NoShrink(true)).Children(func() {
-		ui.DynamicOn(remote.captionTick.Get, func(int) {
-			cap := &remote.captionAnim
+
+		cap := &remote.captionAnim
+		badgeBg := s.Dynamic(func() s.Attr {
+			remote.captionTick.Get()
 			badgeBg := accent
 			switch cap.phase {
 			case "listening", "injecting", "success":
@@ -573,31 +610,26 @@ func (remote *app) captionBar() {
 			case "cancelled":
 				badgeBg = s.Hex("#64748b")
 			}
-			model := cap.modelLabel()
-			row(func() {
-				ui.Box().Style(s.Height(26), s.Padding(0, 9), s.Background(badgeBg), s.Radius(9), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
-					ui.Text(cap.badgeLabel()).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.RGB(255, 255, 255)), s.TextAlign(s.Center), s.LineHeight(1.15), s.MaxLines(1))
-				})
-				if model != "" {
-					ui.Text(model).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.MaxLines(1))
-				} else {
-					ui.Box().Style(s.Grow(1))
-				}
-				if cap.phase == "listening" {
-					button("立即上屏", func() {
-						remote.pad.send(command{Type: "dictation", Action: "quick-commit"})
-						remote.pad.haptic.Success()
-					}).Style(s.Height(28), s.Basis(76), s.Grow(0), s.Radius(10), s.FontSize(12), s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
-				}
-				if cap.canSkipPolish && cap.phase == "polishing" {
-					button("跳过润色", func() {
-						remote.pad.send(command{Type: "dictation", Action: "skip-polish"})
-						remote.pad.haptic.Success()
-					}).Style(s.Height(28), s.Basis(76), s.Grow(0), s.Radius(10), s.FontSize(12))
-				}
+			return s.Background(badgeBg)
+		})
+		row(func() {
+			ui.Box().Style(s.Height(26), s.Padding(0, 9), badgeBg, s.Radius(9), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+				ui.Text(func() string { remote.captionTick.Get(); return cap.badgeLabel() }).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.RGB(255, 255, 255)), s.TextAlign(s.Center), s.LineHeight(1.15), s.MaxLines(1))
+			})
+			ui.Text(func() string { remote.captionTick.Get(); return cap.modelLabel() }).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.MaxLines(1))
+			ui.Show(func() bool { remote.captionTick.Get(); return cap.phase == "listening" }, func() {
+				button("立即上屏", func() {
+					remote.pad.send(command{Type: "dictation", Action: "quick-commit"})
+					remote.pad.haptic.Success()
+				}).Style(s.Height(28), s.Basis(76), s.Grow(0), s.Radius(10), s.FontSize(12), s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
+			})
+			ui.Show(func() bool { remote.captionTick.Get(); return cap.canSkipPolish && cap.phase == "polishing" }, func() {
+				button("跳过润色", func() {
+					remote.pad.send(command{Type: "dictation", Action: "skip-polish"})
+					remote.pad.haptic.Success()
+				}).Style(s.Height(28), s.Basis(76), s.Grow(0), s.Radius(10), s.FontSize(12))
 			})
 		})
-
 		// Smoothly scrolling 3-line subtitle viewport matching macOS capsule:
 		// lines wrap deterministically and glide upward one line at a time via TranslateY.
 		ui.Box().Style(
@@ -743,7 +775,24 @@ func (remote *app) actions() {
 		})
 		return btn
 	}
-	ui.DynamicOn(remote.toolsSig.Get, func(activeTool string) {
+	type toolsView struct {
+		tool         string
+		transferring bool
+		mods         [4]string
+	}
+	watch(remote, func() toolsView {
+		v := toolsView{tool: remote.toolsSig.Get()}
+		if v.tool == "传图/文件" {
+			v.transferring = remote.stopTransfer != nil
+		}
+		if v.tool == "⌨" {
+			for i, m := range modifierOrder {
+				v.mods[i] = remote.modifierState(m)
+			}
+		}
+		return v
+	}, func() {
+		activeTool := remote.tools
 		switch activeTool {
 		case "桌面":
 			row(func() {
@@ -885,32 +934,38 @@ func (remote *app) actions() {
 		toggleIcon("⌨", "keyboard")
 	})
 	row(func() {
-		cap := remote.caption.Peek()
-		if remote.recording || (cap != nil && cap.Phase == "listening") {
-			iconButton("取消", "close", s.Palette.Text, func() { remote.stopVoice("cancel") }).Style(s.Height(58), s.Radius(20))
-			iconButton("停止", "stop", s.Hex("#dc2626"), func() { remote.stopVoice("stop") }).Style(s.Height(58), s.Radius(20))
-			ui.Row().Role(ui.RoleButton).Label("⚡立即上屏").OnClick(func() { remote.stopVoice("quick-commit") }).Style(
-				s.Grow(1.9), s.Basis(0), s.Height(58), s.Gap(6), s.Background(accent), s.Radius(20), s.Align(s.Center), s.Justify(s.Center),
-			).Children(func() {
-				ui.Box().Style(s.Width(18), s.Height(18)).Draw(func(p *ui.Painter, r ui.Rect) { drawIcon(p, r, "bolt", s.RGB(255, 255, 255)) })
-				ui.Text("上屏").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.RGB(255, 255, 255)), s.LineHeight(1.15))
-			})
-		} else if remote.starting {
-			button("取消录音", func() { remote.stopVoice("cancel") }).Style(s.Height(58), s.Radius(20))
-		} else if cap != nil && cap.Phase == "polishing" && cap.CanSkipPolish {
-			primary("跳过润色", func() {
-				remote.pad.send(command{Type: "dictation", Action: "skip-polish"})
-				remote.pad.haptic.Success()
-			})
-		} else {
-			ui.Row().Role(ui.RoleButton).Label("语音输入").OnClick(remote.startVoice).Style(
-				s.Grow(1), s.Basis(0), s.Height(62), s.Gap(8),
-				s.Background(accent), s.Radius(21), s.Align(s.Center), s.Justify(s.Center),
-			).Children(func() {
-				ui.Box().Style(s.Width(20), s.Height(20)).Draw(func(p *ui.Painter, r ui.Rect) { drawIcon(p, r, "mic", s.RGB(255, 255, 255)) })
-				ui.Text("语音输入").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.RGB(255, 255, 255)), s.LineHeight(1.15))
-			})
-		}
+		type voiceView struct{ recording, starting, skip bool }
+		watch(remote, func() voiceView {
+			cap := remote.caption.Get()
+			return voiceView{remote.recording || cap != nil && cap.Phase == "listening", remote.starting, cap != nil && cap.Phase == "polishing" && cap.CanSkipPolish}
+		}, func() {
+			cap := remote.caption.Peek()
+			if remote.recording || (cap != nil && cap.Phase == "listening") {
+				iconButton("取消", "close", s.Palette.Text, func() { remote.stopVoice("cancel") }).Style(s.Height(58), s.Radius(20))
+				iconButton("停止", "stop", s.Hex("#dc2626"), func() { remote.stopVoice("stop") }).Style(s.Height(58), s.Radius(20))
+				ui.Row().Role(ui.RoleButton).Label("⚡立即上屏").OnClick(func() { remote.stopVoice("quick-commit") }).Style(
+					s.Grow(1.9), s.Basis(0), s.Height(58), s.Gap(6), s.Background(accent), s.Radius(20), s.Align(s.Center), s.Justify(s.Center),
+				).Children(func() {
+					ui.Box().Style(s.Width(18), s.Height(18)).Draw(func(p *ui.Painter, r ui.Rect) { drawIcon(p, r, "bolt", s.RGB(255, 255, 255)) })
+					ui.Text("上屏").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.RGB(255, 255, 255)), s.LineHeight(1.15))
+				})
+			} else if remote.starting {
+				button("取消录音", func() { remote.stopVoice("cancel") }).Style(s.Height(58), s.Radius(20))
+			} else if cap != nil && cap.Phase == "polishing" && cap.CanSkipPolish {
+				primary("跳过润色", func() {
+					remote.pad.send(command{Type: "dictation", Action: "skip-polish"})
+					remote.pad.haptic.Success()
+				})
+			} else {
+				ui.Row().Role(ui.RoleButton).Label("语音输入").OnClick(remote.startVoice).Style(
+					s.Grow(1), s.Basis(0), s.Height(62), s.Gap(8),
+					s.Background(accent), s.Radius(21), s.Align(s.Center), s.Justify(s.Center),
+				).Children(func() {
+					ui.Box().Style(s.Width(20), s.Height(20)).Draw(func(p *ui.Painter, r ui.Rect) { drawIcon(p, r, "mic", s.RGB(255, 255, 255)) })
+					ui.Text("语音输入").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.RGB(255, 255, 255)), s.LineHeight(1.15))
+				})
+			}
+		})
 		iconButton("回车", "enter", s.Palette.Text, func() {
 			remote.pad.send(command{Type: "key", Key: "enter"})
 			remote.pad.haptic.Success()

@@ -26,6 +26,7 @@ type app struct {
 	motion                                pointing
 	stopSensors                           func()
 	info, cluster                         event
+	clusterRevision                       int
 	versions                              requirements
 	transition                            time.Time
 	impact                                bool
@@ -35,6 +36,8 @@ type app struct {
 	lastAutoRaw                           string
 	connected, connecting                 bool
 	recording, starting                   bool
+	micLive, micOpening                   bool
+	micReason                             string
 	recent                                []string
 	hostsMeta                             map[string]recentHost
 	ime                                   imeState
@@ -122,6 +125,14 @@ func Open() {
 	}
 	plugin := mygo.Native("remoteinput")
 	go remote.managePower(remote.power)
+	offURL := mygo.App.OnOpenURL(func(url string) {
+		switch url {
+		case "mypeless-remote://dictate":
+			go plugin.Call(context.Background(), "observe", nil, nil)
+		case "mypeless-remote://confirm-dictation":
+			go plugin.Call(context.Background(), "confirmDictation", nil, nil)
+		}
+	})
 	offPower := plugin.On("powerError", func([]byte) { remote.powerFailed = true; remote.refresh() })
 	offCallEnded := plugin.On("callEnded", func([]byte) {
 		if remote.connected || remote.connecting {
@@ -166,9 +177,25 @@ func Open() {
 	})
 	go plugin.Call(context.Background(), "observe", nil, nil)
 	remote.refreshNativeStatus()
+	offMic := plugin.On("micState", func(raw []byte) {
+		var payload struct {
+			Ready  bool   `json:"ready"`
+			Reason string `json:"reason"`
+		}
+		if json.Unmarshal(raw, &payload) != nil {
+			return
+		}
+		remote.micLive = payload.Ready
+		if payload.Ready {
+			remote.micReason = ""
+		} else if payload.Reason != "" {
+			remote.micReason = payload.Reason
+		}
+		remote.refresh()
+	})
 	offAudio := plugin.On("pcm", func(raw []byte) {
 		var frame struct{ Data []byte }
-		if remote.recording && !remote.muted && remote.peer != nil && json.Unmarshal(raw, &frame) == nil {
+		if remote.micLive && !remote.muted && remote.hasControl() && remote.peer != nil && json.Unmarshal(raw, &frame) == nil {
 			remote.peer.pcm(frame.Data)
 		}
 	})
@@ -185,6 +212,7 @@ func Open() {
 	mygo.App.OnDidResignActive(remote.hide)
 	mygo.App.OnDidBecomeActive(func() {
 		remote.syncPower()
+		remote.syncMic()
 		remote.refreshNativeStatus()
 		if remote.reconnecting {
 			remote.backoff = 0
@@ -196,7 +224,9 @@ func Open() {
 		close(remote.ime.updates)
 		remote.ime.updates = nil
 		offAudio()
+		offMic()
 		offTwo()
+		offURL()
 		offPower()
 		offCallEnded()
 		offCallMuted()
@@ -386,6 +416,7 @@ func (remote *app) resetPeer() {
 	remote.pad.released = time.Time{}
 	remote.pad.apps = nil
 	remote.stopVoice("cancel")
+	remote.disarmMic()
 	remote.lock()
 	remote.closeCamera()
 	if remote.cancel != nil {
@@ -479,6 +510,7 @@ func (remote *app) dial() {
 				remote.backoff, remote.reconnecting, remote.status = 0, false, ""
 				remote.lastActivity = remote.now()
 				remote.setMuted(remote.muted)
+				remote.syncMic()
 				go mygo.Native("remoteinput").Call(ctx, "observe", nil, nil)
 			})
 		})
@@ -500,12 +532,10 @@ func (remote *app) receive(message event) {
 		if remote.wakeCaption != nil {
 			remote.wakeCaption()
 		}
-		if message.Phase == "listening" && remote.hasControl() && !remote.recording && !remote.starting && !remote.muted && remote.window != nil {
-			remote.startLocalMicOnly()
-		}
 		if (prevPhase == "listening" || prevPhase == "transcribing" || prevPhase == "polishing" || prevPhase == "injecting") &&
 			(message.Phase == "" || message.Phase == "idle" || isCaptionTerminal(message.Phase)) && remote.recording {
-			remote.stopLocalMicOnly()
+			remote.recording = false
+			remote.refresh()
 		}
 		if prevPhase != message.Phase {
 			remote.refresh()
@@ -534,6 +564,7 @@ func (remote *app) receive(message event) {
 	case "cluster-state":
 		arrange(message.Hosts)
 		remote.cluster = message
+		remote.clusterRevision++
 		for _, item := range message.Hosts {
 			if item.ID == message.ActiveHostID {
 				remote.rememberHostMeta(remote.info.HostName, item.OS, remote.info.ConnectedIP, remote.info.LocalIPs)
@@ -710,52 +741,23 @@ func (remote *app) showCamera(authorized bool) {
 }
 
 func (remote *app) startVoice() {
-	if remote.starting || remote.recording {
+	if remote.recording {
 		return
 	}
-	ready := func() {
-		remote.recording = true
-		remote.captionAnim.receive(event{Type: "caption", Phase: "listening"}, remote.now())
-		remote.bumpCaption()
-		if remote.wakeCaption != nil {
-			remote.wakeCaption()
-		}
-		remote.pad.send(command{Type: "dictation", Action: "start"})
-		remote.pad.haptic.Light()
+	if !remote.connected || remote.muted || !remote.hasControl() {
 		remote.refresh()
-	}
-	if remote.window == nil {
-		ready()
 		return
 	}
-	remote.starting = true
-	remote.status = ""
+	remote.syncMic()
+	remote.recording = true
+	remote.captionAnim.receive(event{Type: "caption", Phase: "listening"}, remote.now())
+	remote.bumpCaption()
+	if remote.wakeCaption != nil {
+		remote.wakeCaption()
+	}
+	remote.pad.send(command{Type: "dictation", Action: "start"})
+	remote.pad.haptic.Light()
 	remote.refresh()
-	ctx, cancel := context.WithCancel(context.Background())
-	remote.micCancel = cancel
-	go func() {
-		remote.micLock.Lock()
-		defer remote.micLock.Unlock()
-		status, err := permissionflow.Request(ctx, permissionflow.Microphone)
-		plugin := mygo.Native("remoteinput")
-		ok := err == nil && status == permissionflow.Granted && ctx.Err() == nil && plugin.Call(context.Background(), "start", nil, nil) == nil
-		remote.window.Update(func() {
-			if ctx.Err() != nil {
-				return
-			}
-			remote.starting = false
-			if ok {
-				ready()
-			} else {
-				remote.status = "无法录音，请检查麦克风权限"
-				remote.refresh()
-			}
-		})
-		if ok {
-			<-ctx.Done()
-			_ = plugin.Call(context.Background(), "stop", nil, nil)
-		}
-	}()
 }
 
 func (remote *app) bumpCaption() {
@@ -764,12 +766,26 @@ func (remote *app) bumpCaption() {
 	}
 }
 
-func (remote *app) startLocalMicOnly() {
-	if remote.starting || remote.recording || remote.window == nil {
+func (remote *app) wantMic() bool {
+	return remote.connected && !remote.reconnecting && remote.peer != nil && !remote.muted && remote.hasControl() && remote.window != nil
+}
+
+func (remote *app) syncMic() {
+	if remote.wantMic() {
+		remote.armMic()
 		return
 	}
-	remote.starting = true
-	remote.refresh()
+	if remote.micLive || remote.micOpening || remote.micCancel != nil {
+		remote.disarmMic()
+	}
+}
+
+func (remote *app) armMic() {
+	if remote.window == nil || remote.micLive || remote.micOpening {
+		return
+	}
+	remote.micOpening = true
+	remote.micReason = "opening"
 	ctx, cancel := context.WithCancel(context.Background())
 	remote.micCancel = cancel
 	go func() {
@@ -778,37 +794,62 @@ func (remote *app) startLocalMicOnly() {
 		status, err := permissionflow.Request(ctx, permissionflow.Microphone)
 		plugin := mygo.Native("remoteinput")
 		ok := err == nil && status == permissionflow.Granted && ctx.Err() == nil && plugin.Call(context.Background(), "start", nil, nil) == nil
+		if remote.window == nil {
+			return
+		}
 		remote.window.Update(func() {
 			if ctx.Err() != nil {
 				return
 			}
-			remote.starting = false
-			if ok {
-				remote.recording = true
+			remote.micOpening = false
+			if !ok {
+				remote.micLive = false
+				remote.micReason = "denied"
+				remote.status = "无法打开麦克风，还不能说话"
 				remote.refresh()
 			}
 		})
-		if ok {
-			<-ctx.Done()
-			_ = plugin.Call(context.Background(), "stop", nil, nil)
-		}
 	}()
 }
 
-func (remote *app) stopLocalMicOnly() {
+func (remote *app) disarmMic() {
 	if remote.micCancel != nil {
 		remote.micCancel()
 		remote.micCancel = nil
 	}
-	remote.starting = false
-	remote.recording = false
+	remote.micOpening = false
+	remote.micLive = false
+	if remote.window != nil {
+		go mygo.Native("remoteinput").Call(context.Background(), "stop", nil, nil)
+	}
+}
+
+func (remote *app) micBlockedText() string {
+	if !remote.connected || remote.reconnecting {
+		return ""
+	}
+	if remote.muted {
+		return "已静音，还不能说话"
+	}
+	if !remote.hasControl() {
+		return "还不能说话 · 当前不由这台手机控制"
+	}
+	if remote.micLive || remote.window == nil {
+		return ""
+	}
+	switch remote.micReason {
+	case "opening":
+		return "正在打开麦克风，还不能说话"
+	case "interrupted", "locked":
+		return "还不能说话 · 麦克风已关闭"
+	case "denied":
+		return "还不能说话 · 请允许麦克风"
+	default:
+		return "还不能说话 · 麦克风未打开"
+	}
 }
 
 func (remote *app) stopVoice(action string) {
-	if remote.micCancel != nil {
-		remote.micCancel()
-		remote.micCancel = nil
-	}
 	remote.starting = false
 	if remote.recording {
 		remote.pad.send(command{Type: "dictation", Action: action})

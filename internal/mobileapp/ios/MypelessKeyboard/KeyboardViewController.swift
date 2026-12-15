@@ -1,149 +1,455 @@
+import CryptoKit
 import UIKit
-import AVFoundation
+import WebKit
 
-final class KeyboardViewController: UIInputViewController {
-    private let status = UILabel()
-    private let voice = UIButton(type: .system)
-    private let bridge = UIButton(type: .system)
-    private var recorder: IMERecorder?
-    private var ticket = 0
-    private var busy = false
+private final class Key: UIButton {
+    override var isHighlighted: Bool {
+        didSet {
+            UIView.animate(withDuration: 0.12, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+                self.transform = self.isHighlighted ? CGAffineTransform(scaleX: 0.95, y: 0.95) : .identity
+            }
+        }
+    }
+
+    override func traitCollectionDidChange(_ previous: UITraitCollection?) {
+        super.traitCollectionDidChange(previous)
+        layer.shadowOpacity = traitCollection.userInterfaceStyle == .dark ? 0.35 : 0.14
+    }
+}
+
+final class KeyboardViewController: UIInputViewController, WKScriptMessageHandler, WKNavigationDelegate {
+    private enum Phase { case idle, opening, recording, processing }
+    private var phase = Phase.idle
     private var host: [String: Any]?
     private var pending: String?
+    private var fallback = false
+    private var generation = 0
+    private var origin: String?
+    private var web: WKWebView?
+    private var audio = Data()
+    private var clock: Timer?
+    private var repeatDelete: Timer?
+    private var started = Date()
+    private var lastChunk = Date()
+    private var visible = false
+    private let green = UIColor(red: 52/255, green: 199/255, blue: 89/255, alpha: 1)
+    private let red = UIColor(red: 1, green: 59/255, blue: 48/255, alpha: 1)
+    private let dot = UIView(), name = UILabel(), status = UILabel(), hint = UILabel()
+    private let voice = Key(), guide = Key(), globe = Key(), polishKey = Key()
+    private let insert = Key(), discard = Key(), spinner = UIActivityIndicatorView(style: .medium)
+    private let gradient = CAGradientLayer(), halo = UIView()
+    private let wave = UIStackView()
+    private var heights: [NSLayoutConstraint] = []
+
+    private func key(_ button: Key, _ symbol: String, _ label: String, _ action: Selector) {
+        button.setImage(UIImage(systemName: symbol), for: .normal)
+        button.accessibilityLabel = label
+        button.tintColor = .label
+        button.backgroundColor = .secondarySystemGroupedBackground
+        button.layer.cornerRadius = 10
+        button.layer.shadowOffset = CGSize(width: 0, height: 1)
+        button.layer.shadowRadius = 1
+        button.layer.shadowOpacity = traitCollection.userInterfaceStyle == .dark ? 0.35 : 0.14
+        button.addTarget(self, action: action, for: .touchUpInside)
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        status.textAlignment = .center
-        status.numberOfLines = 2
-        status.font = .systemFont(ofSize: 13, weight: .medium)
-        status.backgroundColor = .secondarySystemBackground
-        status.layer.cornerRadius = 16
-        status.clipsToBounds = true
-        status.heightAnchor.constraint(greaterThanOrEqualToConstant: 34).isActive = true
-        voice.addTarget(self, action: #selector(dictate), for: .touchUpInside)
-        voice.titleLabel?.font = .boldSystemFont(ofSize: 17)
-        bridge.setTitle("打开主 App 录音", for: .normal)
-        bridge.addTarget(self, action: #selector(openApp), for: .touchUpInside)
-        let row = UIStackView()
-        row.distribution = .fillEqually
-        row.spacing = 5
-        for (label, action) in [("AI 润色", #selector(polish)), ("退格", #selector(erase)),
-                                ("换行", #selector(newline)), ("🌐", #selector(nextKeyboard))] {
-            let button = UIButton(type: .system)
-            button.setTitle(label, for: .normal)
-            button.addTarget(self, action: action, for: .touchUpInside)
-            button.backgroundColor = .secondarySystemBackground
-            button.layer.cornerRadius = 10
-            row.addArrangedSubview(button)
+        view.backgroundColor = .systemBackground
+        let height = view.heightAnchor.constraint(equalToConstant: 244)
+        height.priority = .defaultHigh
+        height.isActive = true
+        let top = UIStackView(arrangedSubviews: [dot, name, status, insert, discard])
+        top.alignment = .center
+        top.spacing = 7
+        top.backgroundColor = .secondarySystemGroupedBackground
+        top.layer.cornerRadius = 18
+        top.isLayoutMarginsRelativeArrangement = true
+        top.directionalLayoutMargins = .init(top: 0, leading: 12, bottom: 0, trailing: 10)
+        dot.layer.cornerRadius = 4
+        name.font = .systemFont(ofSize: 13, weight: .semibold)
+        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        status.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
+        status.textAlignment = .right
+        status.textColor = .secondaryLabel
+        insert.setTitle(" 插入 ", for: .normal)
+        insert.titleLabel?.font = .boldSystemFont(ofSize: 14)
+        insert.backgroundColor = green
+        insert.layer.cornerRadius = 10
+        insert.addTarget(self, action: #selector(accept), for: .touchUpInside)
+        discard.setImage(UIImage(systemName: "xmark.circle.fill"), for: .normal)
+        discard.tintColor = .secondaryLabel
+        discard.accessibilityLabel = "放弃"
+        discard.addTarget(self, action: #selector(reject), for: .touchUpInside)
+
+        let stage = UIView()
+        for item in [halo, voice, spinner, hint, wave, guide] {
+            item.translatesAutoresizingMaskIntoConstraints = false
+            stage.addSubview(item)
         }
-        let panel = UIStackView(arrangedSubviews: [status, voice, bridge, row])
+        halo.layer.cornerRadius = 46
+        gradient.frame = CGRect(x: 0, y: 0, width: 76, height: 76)
+        gradient.cornerRadius = 38
+        voice.layer.insertSublayer(gradient, at: 0)
+        voice.tintColor = .white
+        voice.addTarget(self, action: #selector(dictate), for: .touchUpInside)
+        spinner.color = .white
+        spinner.isUserInteractionEnabled = false
+        hint.font = .systemFont(ofSize: 13, weight: .medium)
+        hint.textColor = .secondaryLabel
+        guide.backgroundColor = .secondarySystemGroupedBackground
+        guide.setTitleColor(.label, for: .normal)
+        guide.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        guide.layer.cornerRadius = 16
+        guide.addTarget(self, action: #selector(openApp), for: .touchUpInside)
+        wave.alignment = .center
+        wave.spacing = 4
+        for _ in 0..<5 {
+            let bar = UIView()
+            bar.backgroundColor = red
+            bar.layer.cornerRadius = 2
+            wave.addArrangedSubview(bar)
+            bar.widthAnchor.constraint(equalToConstant: 4).isActive = true
+            let h = bar.heightAnchor.constraint(equalToConstant: 5)
+            h.isActive = true
+            heights.append(h)
+        }
+        let enter = Key(), delete = Key()
+        key(globe, "globe", "切换键盘", #selector(nextKeyboard))
+        key(polishKey, "sparkles", "AI 润色", #selector(polish))
+        polishKey.setTitle(" 润色", for: .normal)
+        polishKey.setTitleColor(.label, for: .normal)
+        polishKey.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
+        key(enter, "return", "换行", #selector(newline))
+        key(delete, "delete.left", "退格", #selector(erase))
+        delete.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(holdDelete(_:))))
+        let tools = UIStackView(arrangedSubviews: [globe, polishKey, enter, delete])
+        tools.distribution = .fillEqually
+        tools.spacing = 8
+        let panel = UIStackView(arrangedSubviews: [top, stage, tools])
         panel.axis = .vertical
-        panel.spacing = 5
+        panel.spacing = 10
         panel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(panel)
-        NSLayoutConstraint.activate([panel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
-            panel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
-            panel.topAnchor.constraint(equalTo: view.topAnchor, constant: 6),
-            panel.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -6),
-            voice.heightAnchor.constraint(greaterThanOrEqualToConstant: 46),
-            row.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)])
+        let safe = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            panel.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 12),
+            panel.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -12),
+            panel.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8),
+            panel.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -8),
+            top.heightAnchor.constraint(equalToConstant: 36), tools.heightAnchor.constraint(equalToConstant: 44),
+            dot.widthAnchor.constraint(equalToConstant: 8), dot.heightAnchor.constraint(equalToConstant: 8),
+            voice.widthAnchor.constraint(equalToConstant: 76), voice.heightAnchor.constraint(equalToConstant: 76),
+            voice.centerXAnchor.constraint(equalTo: stage.centerXAnchor),
+            voice.centerYAnchor.constraint(equalTo: stage.centerYAnchor, constant: -12),
+            halo.centerXAnchor.constraint(equalTo: voice.centerXAnchor), halo.centerYAnchor.constraint(equalTo: voice.centerYAnchor),
+            halo.widthAnchor.constraint(equalToConstant: 92), halo.heightAnchor.constraint(equalToConstant: 92),
+            spinner.centerXAnchor.constraint(equalTo: voice.centerXAnchor), spinner.centerYAnchor.constraint(equalTo: voice.centerYAnchor),
+            hint.centerXAnchor.constraint(equalTo: stage.centerXAnchor), hint.topAnchor.constraint(equalTo: voice.bottomAnchor, constant: 10),
+            wave.leadingAnchor.constraint(equalTo: voice.trailingAnchor, constant: 22), wave.centerYAnchor.constraint(equalTo: voice.centerYAnchor),
+            guide.centerXAnchor.constraint(equalTo: stage.centerXAnchor), guide.centerYAnchor.constraint(equalTo: stage.centerYAnchor),
+            guide.widthAnchor.constraint(equalTo: stage.widthAnchor, multiplier: 0.94), guide.heightAnchor.constraint(equalToConstant: 64)
+        ])
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(), { _, _, _, _, _ in
+            DispatchQueue.main.async { NotificationCenter.default.post(name: .imeReady, object: nil) }
+        }, IMEStore.resultNotification, nil, .deliverImmediately)
+        NotificationCenter.default.addObserver(self, selector: #selector(receive), name: .imeReady, object: nil)
+    }
+
+    deinit {
+        CFNotificationCenterRemoveEveryObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque())
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         host = IMEStore.load()
-        if hasFullAccess { pending = IMEStore.take("result", within: 300) }
-        reset()
+        if !hasFullAccess { fallback = false }
+        visible = true
+        render()
+        DispatchQueue.main.async { [weak self] in self?.receive() }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        globe.isHidden = !needsInputModeSwitchKey
+        receive()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
-        reset()
+        visible = false
+        generation += 1
+        repeatDelete?.invalidate()
+        closeCapture()
+        phase = .idle
         super.viewWillDisappear(animated)
     }
 
-    private func reset() {
-        ticket += 1
-        busy = false
-        recorder?.stop()
-        recorder = nil
-        bridge.isHidden = true
-        voice.setTitle(pending == nil ? "语音输入 (Mac 算力)" : "插入录音结果", for: .normal)
-        status.text = hasFullAccess ? (host?["hostName"] as? String ?? "请在主 App 选择 Mac") : "请在键盘设置中开启「允许完全访问」"
+    private func render(_ message: String? = nil) {
+        let recording = phase == .recording, waiting = phase == .processing || phase == .opening
+        let needsGuide = !hasFullAccess || host == nil || (fallback && phase == .idle)
+        globe.isHidden = !needsInputModeSwitchKey
+        dot.isHidden = pending != nil
+        dot.backgroundColor = host == nil ? .systemGray : green
+        name.text = pending ?? (host?["hostName"] as? String ?? "Mypeless")
+        insert.isHidden = pending == nil
+        discard.isHidden = pending == nil
+        status.isHidden = pending != nil
+        status.text = message ?? (needsGuide ? "需要设置" : "就绪")
+        guide.isHidden = !needsGuide
+        guide.setTitle(!hasFullAccess ? "打开主 App 录音 · 键盘需完全访问" : host == nil ? "打开主 App 选择 Mac" : "打开主 App 录音", for: .normal)
+        voice.isHidden = needsGuide
+        halo.isHidden = needsGuide
+        hint.isHidden = needsGuide
+        wave.isHidden = !recording
+        polishKey.isEnabled = phase == .idle && hasFullAccess && host != nil && pending == nil
+        polishKey.alpha = polishKey.isEnabled ? 1 : 0.45
+        voice.isEnabled = !waiting && pending == nil
+        guide.isEnabled = pending == nil
+        let color = recording ? red : green
+        halo.backgroundColor = color.withAlphaComponent(0.14)
+        gradient.colors = [color.cgColor, (recording ? UIColor.systemOrange : UIColor.systemTeal).cgColor]
+        let config = UIImage.SymbolConfiguration(pointSize: recording ? 22 : 28, weight: .semibold)
+        voice.setImage(waiting ? nil : UIImage(systemName: recording ? "stop.fill" : "mic.fill", withConfiguration: config), for: .normal)
+        if waiting { spinner.startAnimating() } else { spinner.stopAnimating() }
+        halo.layer.removeAnimation(forKey: "pulse")
+        if waiting && !UIAccessibility.isReduceMotionEnabled {
+            let pulse = CABasicAnimation(keyPath: "opacity")
+            pulse.fromValue = 0.35
+            pulse.toValue = 1
+            pulse.duration = 0.8
+            pulse.autoreverses = true
+            pulse.repeatCount = .infinity
+            halo.layer.add(pulse, forKey: "pulse")
+        }
+        hint.text = waiting ? message : recording ? "轻点完成并上屏" : "轻点开始语音"
+        voice.accessibilityLabel = hint.text
     }
 
     @objc private func erase() { textDocumentProxy.deleteBackward() }
     @objc private func newline() { textDocumentProxy.insertText("\n") }
     @objc private func nextKeyboard() { advanceToNextInputMode() }
+    @objc private func holdDelete(_ gesture: UILongPressGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            erase()
+            repeatDelete = Timer.scheduledTimer(withTimeInterval: 0.085, repeats: true) { [weak self] _ in self?.erase() }
+        case .ended, .cancelled, .failed: repeatDelete?.invalidate()
+        default: break
+        }
+    }
+
+    // Only a digest crosses the process boundary. Missing context requires confirmation.
+    private var fingerprint: String? {
+        let proxy = textDocumentProxy
+        let before = proxy.documentContextBeforeInput, after = proxy.documentContextAfterInput
+        guard proxy.selectedText?.isEmpty != false, before != nil || after != nil,
+              let data = try? JSONEncoder().encode([proxy.documentIdentifier.uuidString, before, after]) else { return nil }
+        return Data(SHA256.hash(data: data)).base64EncodedString()
+    }
+
+    @objc private func receive() {
+        guard visible, view.window != nil, phase == .idle, pending == nil,
+              let item = IMEStore.take("result", within: 300), let text = item["value"] as? String else { return }
+        deliver(text, context: item["context"] as? String)
+    }
+
+    private func deliver(_ text: String, context: String?) {
+        pending = text
+        if let context, context == fingerprint { accept() } else { render() }
+    }
+
+    @objc private func accept() {
+        guard let pending else { return }
+        textDocumentProxy.insertText(pending)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        reject()
+    }
+
+    @objc private func reject() { pending = nil; render() }
 
     @objc private func polish() {
-        guard !busy, recorder == nil, hasFullAccess, let host = IMEStore.load() else { return }
-        guard let before = textDocumentProxy.documentContextBeforeInput, !before.isEmpty,
-              textDocumentProxy.selectedText?.isEmpty != false else { status.text = "请取消选区，将光标移到文字末尾"; return }
-        submit(host, text: before)
-    }
-
-    @objc private func dictate() {
-        guard !busy else { return }
-        if let pending {
-            textDocumentProxy.insertText(pending)
-            self.pending = nil
-            reset()
+        guard let text = textDocumentProxy.documentContextBeforeInput, !text.isEmpty, fingerprint != nil else {
+            fail("请将光标移到文字末尾")
             return
         }
-        if recorder == nil { host = IMEStore.load() }
-        guard hasFullAccess, let host else { return }
-        if let recorder {
-            let audio = recorder.stop()
-            self.recorder = nil
-            if audio.isEmpty { fallback() } else { submit(host, audio: audio) }
-            return
-        }
-        let mic = IMERecorder()
-        do {
-            try mic.start()
-            recorder = mic
-            voice.setTitle("停止并上屏", for: .normal)
-            status.text = "录音中 · 最长 60 秒"
-            DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self, weak mic] in
-                if let mic, self?.recorder === mic { self?.dictate() }
-            }
-        } catch { mic.stop(); fallback() }
+        origin = fingerprint
+        submit(text: text)
     }
 
-    private func fallback() {
-        reset()
-        status.text = "系统限制键盘录音，请使用主 App"
-        bridge.isHidden = false
+    private func submit(text: String? = nil, pcm: Data? = nil) {
+        guard let host, hasFullAccess else { fail("请检查完全访问权限"); return }
+        let current = generation, context = origin
+        phase = .processing
+        render(text == nil ? "Mac 转写中…" : "Mac 润色中…")
+        IMECompute().send(host, text: text, audio: pcm) { [weak self] result in
+            guard let self, self.generation == current else { return }
+            self.phase = .idle
+            guard let result else { self.fail("请检查 Mac 连接"); return }
+            if let text {
+                guard context == self.fingerprint else { self.fail("光标已变，未替换"); return }
+                for _ in text { self.textDocumentProxy.deleteBackward() }
+                self.pending = result
+                self.accept()
+            } else { self.deliver(result, context: context) }
+        }
+    }
+
+    private func fail(_ reason: String) {
+        UINotificationFeedbackGenerator().notificationOccurred(.error)
+        phase = .idle
+        render(reason)
     }
 
     @objc private func openApp() {
-        guard let device = host?["deviceID"] as? String, let url = URL(string: "mypeless-remote://dictate") else { return }
-        do {
-            try IMEStore.save(["value": device, "time": Date().timeIntervalSince1970], account: "request")
-            status.text = "如果系统未跳转，请在 90 秒内手动打开 Mypeless"
-            extensionContext?.open(url, completionHandler: nil)
-        } catch { status.text = "无法共享录音请求，请检查钥匙串权限" }
-    }
-
-    private func submit(_ config: [String: Any], text: String? = nil, audio: Data? = nil) {
-        let document = textDocumentProxy.documentIdentifier
-        let before = textDocumentProxy.documentContextBeforeInput
-        let after = textDocumentProxy.documentContextAfterInput
-        let current = ticket
-        busy = true
-        status.text = "Mac 处理中…"
-        IMECompute().send(config, text: text, audio: audio) { [weak self] result in
-            guard let self, self.ticket == current else { return }
-            self.reset()
-            guard let result else { self.status.text = "处理失败，请检查 Mac 连接"; return }
-            let proxy = self.textDocumentProxy
-            guard proxy.documentIdentifier == document, before == proxy.documentContextBeforeInput,
-                  after == proxy.documentContextAfterInput, proxy.selectedText?.isEmpty != false else {
-                self.status.text = "文字或光标已改变，未替换"
-                return
-            }
-            if let text { for _ in text { proxy.deleteBackward() } }
-            proxy.insertText(result)
+        var route = "confirm-dictation"
+        if let device = host?["deviceID"] as? String {
+            do {
+                try IMEStore.save(["value": device, "context": fingerprint ?? "", "time": Date().timeIntervalSince1970], account: "request")
+                route = "dictate"
+            } catch { if hasFullAccess { fail("无法共享请求，请检查签名"); return } }
+        }
+        guard let url = URL(string: "mypeless-remote://" + route) else { return }
+        status.text = "未跳转请手动打开主 App"
+        guard let extensionContext else { openViaResponder(url); return }
+        extensionContext.open(url) { [weak self] opened in
+            if !opened { DispatchQueue.main.async { self?.openViaResponder(url) } }
         }
     }
+
+    private func openViaResponder(_ url: URL) {
+        var responder: UIResponder? = self
+        let selector = NSSelectorFromString("openURL:options:completionHandler:")
+        typealias Open = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, AnyObject?) -> Void
+        while let current = responder {
+            if current.responds(to: selector), let method = current.method(for: selector) {
+                unsafeBitCast(method, to: Open.self)(current, selector, url as NSURL, [:], nil)
+                return
+            }
+            responder = current.next
+        }
+    }
+
+    @objc private func dictate() {
+        guard hasFullAccess, host != nil else { degrade(); return }
+        if phase == .recording {
+            let pcm = audio
+            closeCapture()
+            submit(pcm: pcm)
+            return
+        }
+        guard phase == .idle else { return }
+        origin = fingerprint
+        phase = .opening
+        render("正在打开麦克风…")
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.userContentController.add(self, name: "capture")
+        let page = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: config)
+        page.alpha = 0.01
+        page.isUserInteractionEnabled = false
+        page.accessibilityElementsHidden = true
+        page.navigationDelegate = self
+        view.addSubview(page)
+        web = page
+        page.loadHTMLString(Self.capturePage, baseURL: URL(string: "https://localhost/"))
+        started = Date()
+        clock = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
+    }
+
+    private func tick() {
+        let elapsed = Int(Date().timeIntervalSince(started))
+        if phase == .opening {
+            if elapsed >= 15 { degrade() }
+        } else if Date().timeIntervalSince(lastChunk) > 2 || !hasFullAccess {
+            degrade()
+        } else if elapsed >= 60 { dictate() }
+        else { status.text = String(format: "%02d:%02d", elapsed / 60, elapsed % 60) }
+    }
+
+    private func closeCapture() {
+        clock?.invalidate()
+        web?.configuration.userContentController.removeScriptMessageHandler(forName: "capture")
+        web?.evaluateJavaScript("window.finish?.()")
+        web?.stopLoading()
+        web?.removeFromSuperview()
+        web = nil
+        audio = Data()
+    }
+
+    private func degrade() {
+        closeCapture()
+        fallback = true
+        fail("键盘录音不可用")
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if webView === web { degrade() }
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let web, message.webView === web, message.frameInfo.isMainFrame else { return }
+        guard hasFullAccess, let chunk = message.body as? [String: Any], let encoded = chunk["pcm"] as? String,
+              let bytes = Data(base64Encoded: encoded), !bytes.isEmpty, bytes.count.isMultiple(of: 2),
+              let rms = chunk["rms"] as? Double, rms.isFinite else { degrade(); return }
+        lastChunk = Date()
+        if phase == .opening {
+            phase = .recording
+            started = lastChunk
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            render("00:00")
+        }
+        audio.append(bytes.prefix(60 * 32000 - audio.count))
+        for (i, h) in heights.enumerated() {
+            let target = 5 + min(1, rms * 9) * [10, 23, 34, 20, 12][i]
+            h.constant += (target - h.constant) * 0.38
+        }
+        UIView.animate(withDuration: 0.08, delay: 0, options: .beginFromCurrentState) { self.wave.layoutIfNeeded() }
+        if audio.count >= 60 * 32000 { dictate() }
+    }
+
+    // No external resources. WebKit may deny capture even with Full Access.
+    private static let capturePage = """
+    <!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'">
+    <script>
+    const post = value => window.webkit.messageHandlers.capture.postMessage(value);
+    let stream, ctx, node, ended = false;
+    window.finish = () => {
+      ended = true;
+      node?.disconnect();
+      stream?.getTracks().forEach(t => t.stop());
+      ctx?.close();
+    };
+    window.onpagehide = finish;
+    const fail = () => { if (!ended) { finish(); post({error:true}); } };
+    window.onerror = fail;
+    (async () => {
+      stream = await navigator.mediaDevices.getUserMedia({audio:true});
+      if (ended) return finish();
+      stream.getAudioTracks()[0].onended = fail;
+      ctx = new AudioContext({sampleRate:16000});
+      if (ctx.sampleRate !== 16000) return fail();
+      const source = ctx.createMediaStreamSource(stream);
+      node = ctx.createScriptProcessor(1024, 1, 1);
+      node.onaudioprocess = e => {
+        if (ended) return;
+        const samples = e.inputBuffer.getChannelData(0);
+        const pcm = new DataView(new ArrayBuffer(samples.length * 2));
+        let power = 0;
+        samples.forEach((x, i) => {
+          power += x*x;
+          pcm.setInt16(i*2, Math.max(-32768, Math.min(32767, Math.round(x*32768))), true);
+        });
+        post({pcm:btoa(String.fromCharCode(...new Uint8Array(pcm.buffer))), rms:Math.sqrt(power/samples.length)});
+      };
+      source.connect(node);
+      node.connect(ctx.destination);
+      await ctx.resume();
+    })().catch(fail);
+    </script>
+    """
+}
+
+private extension Notification.Name {
+    static let imeReady = Notification.Name("mypeless.ime.result")
 }

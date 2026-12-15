@@ -5,6 +5,9 @@ cd "$(dirname "$0")/.."
 unset CGO_ENABLED
 
 install_after=0
+# Default is every ABI listed in cmd/mobile/mygo.json (arm64 only). Native
+# libraries are stored compressed (extractNativeLibs) so the sideload APK
+# is a download, not three uncompressed Go runtimes.
 platform="${ANDROID_PLATFORM:-android}"
 while [[ $# -gt 0 ]]; do
     case "$1" in
