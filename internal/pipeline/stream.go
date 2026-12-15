@@ -42,16 +42,9 @@ func (c *Controller) startDictationStream(rec *recordingSession, engine domain.S
 					rec.partial.Language = language
 				}
 				if changed && rec.live != nil && !rec.stopping {
-					if !strings.HasPrefix(partial.Text, rec.live.appliedRaw) {
-						rec.live.appliedRaw, rec.live.draft = "", ""
-						c.snapshot.Capsule.LiveRevision = nil
-					}
 					c.applyPartialLocked(rec)
 					c.publishLocked()
-					select {
-					case rec.live.wake <- struct{}{}:
-					default:
-					}
+					rec.live.notify()
 				}
 			}
 		})
@@ -136,8 +129,17 @@ func (s *dictationStream) finish(ctx context.Context, buf domain.AudioBuffer) (d
 func (c *Controller) applyPartialLocked(rec *recordingSession) {
 	if rec.partial.Text != "" {
 		c.snapshot.Capsule.PartialText = rec.partial.Text
-		if live := rec.live; live != nil && strings.HasPrefix(rec.partial.Text, live.appliedRaw) {
-			c.snapshot.Capsule.PartialText = live.draft + rec.partial.Text[len(live.appliedRaw):]
+		if live := rec.live; live != nil && live.draft != "" {
+			_, tail, keep := live.tails(rec.partial.Text)
+			if !keep {
+				live.appliedRaw, live.draft = "", ""
+				c.snapshot.Capsule.LiveRevision = nil
+			} else {
+				if trimTrailingPunct(live.draft) != live.draft {
+					tail = strings.TrimLeft(tail, livePunctuation)
+				}
+				c.snapshot.Capsule.PartialText = live.draft + tail
+			}
 		}
 	}
 	if rec.partial.Language != "" {

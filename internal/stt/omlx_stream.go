@@ -18,9 +18,9 @@ type omlxStreamSession struct {
 	transcribe func(context.Context, domain.AudioBuffer) (domain.Transcription, error)
 	onPartial  func(domain.PartialTranscript)
 
-	mu        sync.Mutex
-	audio     domain.AudioBuffer
-	hasSpeech bool
+	mu               sync.Mutex
+	audio            domain.AudioBuffer
+	lastSpeechSample int
 
 	last      domain.Transcription
 	previewed int
@@ -67,18 +67,25 @@ func (session *omlxStreamSession) PushAudio(chunk domain.AudioChunk) error {
 		return domain.ErrInvalidConfig
 	}
 	session.audio.Samples = append(session.audio.Samples, chunk.Samples...)
-	if !session.hasSpeech && len(chunk.Samples) > 0 {
+	if len(chunk.Samples) > 0 {
 		var energy float64
 		for _, sample := range chunk.Samples {
 			if sample >= 0.035 || sample <= -0.035 {
-				session.hasSpeech = true
-				break
+				session.lastSpeechSample = len(session.audio.Samples)
+				return nil
 			}
 			energy += float64(sample * sample)
 		}
-		session.hasSpeech = session.hasSpeech || energy >= 0.012*0.012*float64(len(chunk.Samples))
+		if energy >= 0.012*0.012*float64(len(chunk.Samples)) {
+			session.lastSpeechSample = len(session.audio.Samples)
+		}
 	}
 	return nil
+}
+
+func activeAudioEnd(audio domain.AudioBuffer, lastSpeechSample int) int {
+	tailPad := audio.Format.SampleRate * audio.Format.Channels * 35 / 100
+	return min(len(audio.Samples), lastSpeechSample+tailPad)
 }
 
 func (session *omlxStreamSession) preview(interval time.Duration) {
@@ -93,15 +100,16 @@ func (session *omlxStreamSession) preview(interval time.Duration) {
 		case <-ticker.C:
 		}
 		session.mu.Lock()
-		audio, speech := session.audio, session.hasSpeech
+		audio, lastSpeech := session.audio, session.lastSpeechSample
 		session.mu.Unlock()
 		rate := audio.Format.SampleRate * audio.Format.Channels
 		count := len(audio.Samples)
-		if !speech || count*2 < rate || (count-sent)*5 < rate*2 || session.ctx.Err() != nil {
+		activeEnd := activeAudioEnd(audio, lastSpeech)
+		if lastSpeech == 0 || sent >= activeEnd || count*2 < rate || (count-sent)*5 < rate*2 || session.ctx.Err() != nil {
 			continue
 		}
-		sent = count
-		audio.Samples = append([]float32(nil), audio.Samples...)
+		sent = activeEnd
+		audio.Samples = append([]float32(nil), audio.Samples[:activeEnd]...)
 		ctx, cancel := context.WithTimeout(session.ctx, 8*time.Second)
 		result, err := session.transcribe(ctx, audio)
 		cancel()
@@ -109,21 +117,21 @@ func (session *omlxStreamSession) preview(interval time.Duration) {
 			continue
 		}
 		changed := result.Text != session.last.Text
-		session.last, session.previewed = result, count
+		session.last, session.previewed = result, activeEnd
 		if changed && session.onPartial != nil {
 			session.onPartial(domain.PartialTranscript{Text: result.Text, Language: result.Language})
 		}
 	}
 }
 
-func (session *omlxStreamSession) shutdown() (domain.AudioBuffer, bool) {
+func (session *omlxStreamSession) shutdown() (domain.AudioBuffer, int) {
 	session.stop()
 	<-session.done
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	audio := session.audio
 	session.audio = domain.AudioBuffer{}
-	return audio, session.hasSpeech
+	return audio, session.lastSpeechSample
 }
 
 func (session *omlxStreamSession) Cancel() error {
@@ -132,8 +140,8 @@ func (session *omlxStreamSession) Cancel() error {
 }
 
 func (session *omlxStreamSession) Finish(ctx context.Context) (domain.Transcription, error) {
-	audio, speech := session.shutdown()
-	if !speech || len(audio.Samples) == 0 {
+	audio, lastSpeech := session.shutdown()
+	if lastSpeech == 0 || len(audio.Samples) == 0 {
 		return domain.Transcription{}, domain.ErrNoSpeech
 	}
 	if err := ctx.Err(); err != nil {
@@ -141,7 +149,7 @@ func (session *omlxStreamSession) Finish(ctx context.Context) (domain.Transcript
 	}
 	result := session.last
 	rate := audio.Format.SampleRate * audio.Format.Channels
-	if result.Text == "" || (len(audio.Samples)-session.previewed)*20 >= rate*3 {
+	if result.Text == "" || (activeAudioEnd(audio, lastSpeech)-session.previewed)*20 >= rate*3 {
 		final, err := session.transcribe(ctx, audio)
 		if err != nil {
 			return domain.Transcription{}, err

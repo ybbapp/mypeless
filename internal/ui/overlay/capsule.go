@@ -355,9 +355,7 @@ func renderCapsuleListening(
 
 	// Smooth 3-line rolling live subtitle area when STT emits partial transcripts.
 	ui.Show(hasPartial, func() {
-		timeline := ui.NewTimeline(ui.TimelineOptions{Paused: true, NonMotion: true})
-		flash := timeline.Tween(ui.Tween{From: 0.15, Duration: 350 * time.Millisecond})
-		fade := timeline.Tween(ui.Tween{From: 1, Duration: 150 * time.Millisecond}, ui.AtTime(1350*time.Millisecond))
+		timeline, flash, fade := newRevisionTimeline()
 		active := ui.NewSignal(domain.LiveRevision{})
 		var lastSeen uint64
 		ui.Watch(func() domain.LiveRevision {
@@ -644,6 +642,13 @@ func renderCapsulePolishing(
 			},
 		})
 	})
+}
+
+func newRevisionTimeline() (*ui.Timeline, *ui.Memo[float32], *ui.Memo[float32]) {
+	timeline := ui.NewTimeline(ui.TimelineOptions{Paused: true, NonMotion: true})
+	flash := timeline.Tween(ui.Tween{From: 0.15, Duration: 450 * time.Millisecond})
+	fade := timeline.Tween(ui.Tween{From: 1, Duration: 400 * time.Millisecond}, ui.AtTime(1800*time.Millisecond))
+	return timeline, flash, fade
 }
 
 type transcriptPaneSpec struct {

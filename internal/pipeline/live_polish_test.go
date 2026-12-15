@@ -74,6 +74,94 @@ func liveTestFixture(t *testing.T) (*Controller, <-chan domain.AppSnapshot, *liv
 	return ctrl, sub, client, native, func(text string) { partial(domain.PartialTranscript{Text: text, Language: "zh-CN"}) }
 }
 
+func TestLivePauseBoundary(t *testing.T) {
+	const first = "明天下午三点开会。"
+	for _, scenario := range []struct{ delta, next string }{
+		{"然后记得带电脑", "明天下午三点开会，然后记得带电脑。"},
+		{"不对，改成后天上午十点", "后天上午十点开会。"},
+	} {
+		t.Run(scenario.delta, func(t *testing.T) {
+			ctrl, sub, client, _, emit := liveTestFixture(t)
+			emit(first)
+			awaitValue(t, client.requests)
+			client.replies <- first
+			waitForSnapshot(t, sub, func(domain.AppSnapshot) bool {
+				ctrl.mu.Lock()
+				defer ctrl.mu.Unlock()
+				return ctrl.rec.live.draft == first
+			})
+			emit("明天下午三点开会，" + scenario.delta)
+			if got := ctrl.Snapshot().Capsule.PartialText; got != first+scenario.delta {
+				t.Fatal(got)
+			}
+			if req := awaitValue(t, client.requests); req.PrevDraft != first || req.Delta != scenario.delta {
+				t.Fatal(req)
+			}
+			client.replies <- scenario.next
+			snap := waitForSnapshot(t, sub, func(snap domain.AppSnapshot) bool { return snap.Capsule.PartialText == scenario.next })
+			revision := snap.Capsule.LiveRevision
+			if scenario.delta == "然后记得带电脑" {
+				if revision != nil {
+					t.Fatal(revision)
+				}
+			} else if revision == nil || revision.OldText != "明天下午三点" || revision.NewText != "后天上午十点" {
+				t.Fatal(revision)
+			}
+		})
+	}
+}
+
+func TestLiveShortPauseAndInFlightCorrection(t *testing.T) {
+	ctrl, sub, client, _, emit := liveTestFixture(t)
+	start := time.Now()
+	emit("明天三点")
+	if req := awaitValue(t, client.requests); req.Delta != "明天三点" || time.Since(start) < 550*time.Millisecond {
+		t.Fatal(req)
+	}
+	client.replies <- "明天三点。"
+	waitForSnapshot(t, sub, func(snap domain.AppSnapshot) bool { return snap.Capsule.PartialText == "明天三点。" })
+	emit("明天三点，不对改到五点。")
+	if req := awaitValue(t, client.requests); req.PrevDraft != "明天三点。" || req.Delta != "，不对改到五点。" {
+		t.Fatal(req)
+	}
+	if got := ctrl.Snapshot().Capsule.PartialText; got != "明天三点。不对改到五点。" {
+		t.Fatal(got)
+	}
+	emit("明天三点，不对改到五点，然后记得带电脑")
+	client.replies <- "明天五点。"
+	snap := waitForSnapshot(t, sub, func(snap domain.AppSnapshot) bool { return snap.Capsule.LiveRevision != nil })
+	if rev := snap.Capsule.LiveRevision; rev.OldText != "三点" || rev.NewText != "五点" || snap.Capsule.PartialText != "明天五点。然后记得带电脑" {
+		t.Fatal(snap.Capsule, rev)
+	}
+	if req := awaitValue(t, client.requests); req.PrevDraft != "明天五点。" || req.Delta != "然后记得带电脑" {
+		t.Fatal(req)
+	}
+	client.replies <- "明天五点，然后记得带电脑。"
+}
+
+func TestLiveSingleUtteranceCorrection(t *testing.T) {
+	_, sub, client, _, emit := liveTestFixture(t)
+	emit("明天下午三点开会，不对改成后天上午十点")
+	if req := awaitValue(t, client.requests); req.PrevDraft != "" {
+		t.Fatal(req)
+	}
+	client.replies <- "后天上午十点开会。"
+	snap := waitForSnapshot(t, sub, func(snap domain.AppSnapshot) bool { return snap.Capsule.LiveRevision != nil })
+	if rev := snap.Capsule.LiveRevision; rev.OldText != "明天下午三点" || rev.NewText != "后天上午十点" {
+		t.Fatal(rev)
+	}
+}
+
+func TestLiveMinorRewrite(t *testing.T) {
+	live := livePolish{appliedRaw: "明天下午三点开会。", draft: "明天下午三点开会。"}
+	if delta, tail, keep := live.tails("明天下午三点散会，然后出发"); !keep || delta != "散会，然后出发" || tail != "，然后出发" {
+		t.Fatal(delta, tail, keep)
+	}
+	if _, _, keep := live.tails("今天不用开会了"); keep {
+		t.Fatal("retained unrelated draft")
+	}
+}
+
 func TestLivePolishSingleFlight(t *testing.T) {
 	ctrl, sub, client, native, emit := liveTestFixture(t)
 	const first = "嗯帮我定明天下午三点的会议"

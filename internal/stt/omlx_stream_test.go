@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
@@ -87,6 +88,42 @@ func TestOMLXStreamUpdatesAndFinish(t *testing.T) {
 			expect(want, true)
 		})
 	}
+}
+
+func TestOMLXStreamPauseAndResume(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		var lengths []int
+		session := &omlxStreamSession{ctx: ctx, stop: stop, done: make(chan struct{}),
+			transcribe: func(_ context.Context, audio domain.AudioBuffer) (domain.Transcription, error) {
+				lengths = append(lengths, len(audio.Samples)*1000/wavRate)
+				return domain.Transcription{Text: fmt.Sprint(len(lengths))}, nil
+			},
+		}
+		go session.preview(100 * time.Millisecond)
+		push := func(ms int, level float32) {
+			pushOMLXAudio(t, session, ms, level)
+			time.Sleep(110 * time.Millisecond)
+			synctest.Wait()
+		}
+		push(500, 0.05)
+		for range 20 {
+			push(100, 0)
+		}
+		if len(lengths) != 2 || lengths[0] != 500 || lengths[1] != 850 {
+			t.Fatal(lengths)
+		}
+		push(100, 0.02)
+		if len(lengths) != 3 || lengths[2] != 2600 {
+			t.Fatal(lengths)
+		}
+		push(2000, 0)
+		result, err := session.Finish(t.Context())
+		if err != nil || result.Text != "4" || len(lengths) != 4 || lengths[3] != 2950 {
+			t.Fatal(result, err, lengths)
+		}
+	})
 }
 
 func TestOMLXStreamSilence(t *testing.T) {
