@@ -222,7 +222,7 @@ function renderReleaseInfo() {
   if (heroLabel) heroLabel.textContent = info.heroCta;
 
   const heroMeta = document.getElementById('hero-release-meta');
-  if (heroMeta) heroMeta.textContent = `${latestRelease.tag || 'v0.2.1'} · ${info.specs}`;
+  if (heroMeta) heroMeta.textContent = `${latestRelease.tag || 'v0.2.3'} · ${info.specs}`;
 
   const heroNotes = document.getElementById('hero-release-notes');
   if (heroNotes && isTrustedGitHubLink(latestRelease.releaseUrl)) heroNotes.href = latestRelease.releaseUrl;

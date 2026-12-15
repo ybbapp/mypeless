@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 	"unicode"
 
@@ -262,9 +261,8 @@ func (runner *Runner) startNextLocked(ctx context.Context, run *runSession) (*ex
 		output := &commandOutput{runner: runner, usage: newUsageTracker(agent.Provider, extraArgsFor(run.cfg, agent)), source: run.cfg.PricingSourceURL}
 		cmd := runner.command(ctx, agent.Provider, argv, output)
 		cmd.Dir = run.req.WorkDir
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		cmd.WaitDelay = time.Second
-		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
+		configureProcessGroup(cmd)
 		if err := output.start(cmd); err != nil {
 			runner.state.appendLog(LogKindError, agent.Provider+": start failed")
 			continue
@@ -279,7 +277,7 @@ func (runner *Runner) startNextLocked(ctx context.Context, run *runSession) (*ex
 func (runner *Runner) wait(ctx context.Context, cmd *exec.Cmd, output *commandOutput, run *runSession, onDone func(RunState)) {
 	err := cmd.Wait()
 	if ctx.Err() != nil {
-		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		killProcessGroup(cmd)
 	}
 	output.finish()
 	runner.mu.Lock()

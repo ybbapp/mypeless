@@ -64,10 +64,13 @@ if [[ -n "$android_apk" && -f "$android_apk" ]]; then
     binary_assets+=("$android_apk")
 fi
 shopt -s nullglob
-for delta in "$win_dir"/*.delta; do
+for delta in "$package_dir"/*.delta "$win_dir"/*.delta; do
     binary_assets+=("$delta")
 done
 shopt -u nullglob
+if [[ -f "build/SHA256SUMS" ]]; then
+    binary_assets+=("build/SHA256SUMS")
+fi
 
 manifest_assets=(
     "$manifest"
