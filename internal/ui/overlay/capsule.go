@@ -25,7 +25,7 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 		c := ui.Current()
 		configureOverlayThemes(c)
 
-		snapSig := subscribeSnapshots(c, ctrl)
+		snapSig, levels := subscribeSnapshots(c, ctrl)
 
 		ui.Watch(func() domain.Theme {
 			return snapSig.Get().Settings.Theme
@@ -150,7 +150,7 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 							case domain.CapsuleIdle:
 								renderCapsuleIdle(tr, snapSig, lang, startRecording)
 							case domain.CapsuleListening:
-								renderCapsuleListening(tr, snapSig, lang, cycleLanguage, quickCommit, cancelRecording)
+								renderCapsuleListening(tr, snapSig, levels, lang, cycleLanguage, quickCommit, cancelRecording)
 							case domain.CapsuleTranscribing:
 								renderCapsuleTranscribing(tr, snapSig, lang, cancelRecording)
 							case domain.CapsulePolishing:
@@ -272,6 +272,7 @@ func renderCapsuleIdle(
 func renderCapsuleListening(
 	tr *i18n.Translator,
 	snapSig *ui.Signal[domain.AppSnapshot],
+	levels *ui.Signal[[]float32],
 	lang func() domain.Language,
 	onCycleLang func(),
 	onQuickCommit func(),
@@ -306,10 +307,21 @@ func renderCapsuleListening(
 			style.Gap(8),
 			style.NoShrink(true),
 		).Children(func() {
-			PulseDot(modeAccent, isListening)
+			audible := ui.NewMemo(func() bool {
+				if !isListening() {
+					return false
+				}
+				for _, level := range levels.Get() {
+					if level > 0.01 {
+						return true
+					}
+				}
+				return false
+			})
 
+			PulseDot(modeAccent, audible.Get)
 			WaveformView(
-				func() []float32 { return snapSig.Get().Capsule.Levels },
+				levels.Get,
 				isListening,
 				modeGrad,
 			)

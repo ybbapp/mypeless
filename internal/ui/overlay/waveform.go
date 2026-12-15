@@ -47,18 +47,8 @@ func WaveformView(
 		}
 
 		moving := false
-		tSec := float64(now.UnixMilli()) * 0.001
 		for i := range waveformBarCount {
 			target := targets[i]
-			if isActive && !p.ReduceMotion() {
-				// Dual-harmonic gentle idle breathing so quiet listening still feels fluid.
-				w1 := math.Sin(tSec*5.2 + float64(i)*0.48)
-				w2 := math.Cos(tSec*3.1 - float64(i)*0.27)
-				floor := float32(0.10 + 0.045*w1 + 0.025*w2)
-				if target < floor {
-					target = floor
-				}
-			}
 			diff := target - smoothed[i]
 			if math.Abs(float64(diff)) > 0.003 {
 				alpha := alphaDown
@@ -72,7 +62,7 @@ func WaveformView(
 			}
 		}
 
-		if (isActive || moving) && !p.ReduceMotion() {
+		if isActive && moving && r.W > 0 && r.H > 0 && !p.ReduceMotion() {
 			p.AnimationFrame()
 		}
 
@@ -115,8 +105,11 @@ func WaveformView(
 	})
 
 	ui.Effect(func() {
-		raw := levels()
 		isActive = active()
+		var raw []float32
+		if isActive {
+			raw = levels()
+		}
 		gradStart, gradEnd = gradient()
 		resampleLevels(raw, targets)
 		el.Repaint()

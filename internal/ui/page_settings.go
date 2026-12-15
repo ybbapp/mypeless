@@ -155,7 +155,14 @@ func renderSettingsSpeech(s *appState, lang domain.Language, qrExpanded *mygoui.
 		return out
 	}, nil)
 	devSelected := mygoui.NewSignal(devNameForID(draft.AudioDeviceID))
+	watchChange(func() string {
+		_ = s.audioDevs.Get()
+		return devNameForID(s.settingsDraft.Get().AudioDeviceID)
+	}, devSelected.Set)
 	watchChange(devSelected.Get, func(name string) {
+		if name == devNameForID(s.settingsDraft.Peek().AudioDeviceID) {
+			return
+		}
 		id := ""
 		if name != t(s.tr, lang, "settings.systemDefault") {
 			for _, d := range s.audioDevs.Peek() {
