@@ -29,13 +29,20 @@ type Manager struct {
 	statFn     func(string) (os.FileInfo, error)
 	execRunner func(context.Context, string, ...string) error
 	home       string
+	runner     *Runner
 }
 
 func NewManager() *Manager {
 	home, _ := os.UserHomeDir()
-	return &Manager{exec.LookPath, os.Stat, func(ctx context.Context, path string, args ...string) error {
+	manager := &Manager{lookPath: exec.LookPath, statFn: os.Stat, home: home, execRunner: func(ctx context.Context, path string, args ...string) error {
 		return exec.CommandContext(ctx, path, args...).Run()
-	}, home}
+	}}
+	manager.runner = NewRunner(manager)
+	return manager
+}
+
+func (manager *Manager) Runner() *Runner {
+	return manager.runner
 }
 
 func (manager Manager) resolve(name string) string {
@@ -77,6 +84,14 @@ func (manager Manager) Detect(cfg domain.AgentCLIConfig) Detection {
 }
 
 func (manager Manager) detect(ctx context.Context, cfg domain.AgentCLIConfig, listAll bool) Detection {
+	det := manager.detectAgents(cfg)
+	if !listAll && det.Active == nil {
+		return det
+	}
+	return manager.detectTerminals(ctx, cfg, listAll, det)
+}
+
+func (manager Manager) detectAgents(cfg domain.AgentCLIConfig) Detection {
 	if manager.statFn == nil {
 		manager = *NewManager()
 	}
@@ -109,10 +124,14 @@ func (manager Manager) detect(ctx context.Context, cfg domain.AgentCLIConfig, li
 		}
 	}
 	det.MissingConfigured = !auto && det.Active == nil
-	if !listAll && det.Active == nil {
-		return det
+	return det
+}
+
+func (manager Manager) detectTerminals(ctx context.Context, cfg domain.AgentCLIConfig, listAll bool, det Detection) Detection {
+	if manager.statFn == nil {
+		manager = *NewManager()
 	}
-	if listAll || cfg.Terminal == "" || cfg.Terminal == "auto" || cfg.Terminal == "herdr" {
+	if listAll || cfg.LaunchMode == "herdr" {
 		if path := manager.resolve("herdr-app"); path != "" {
 			probe, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 			defer cancel()

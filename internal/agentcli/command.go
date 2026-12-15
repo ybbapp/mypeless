@@ -79,3 +79,34 @@ func BuildCommand(cfg domain.AgentCLIConfig, det Detection, prompt string) ([]st
 	}
 	return argv, true
 }
+
+func BuildHeadlessCommand(cfg domain.AgentCLIConfig, det Detection, prompt string) ([]string, bool) {
+	agent := det.Active
+	if agent == nil || agent.Path == "" {
+		return nil, false
+	}
+	argv := []string{agent.Path}
+	switch agent.Provider {
+	case "codex":
+		argv = append(argv, "exec", "--no-daemon")
+	case "opencode":
+		argv = append(argv, "run")
+	}
+	argv = append(argv, SplitArgs(cfg.ExtraArgs)...)
+	switch agent.Provider {
+	case "agy":
+		return append(argv, "--mode", "auto", "-p", prompt), true
+	case "claude":
+		return append(argv, "-p", prompt, "--permission-mode", "acceptEdits"), true
+	case "pi", "gemini":
+		return append(argv, "-p", prompt), true
+	case "custom":
+		if strings.Contains(cfg.ExtraArgs, "{prompt}") {
+			return BuildCommand(cfg, det, prompt)
+		}
+	case "codex", "opencode":
+	default:
+		return nil, false
+	}
+	return append(argv, prompt), true
+}

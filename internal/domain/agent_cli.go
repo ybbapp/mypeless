@@ -1,8 +1,17 @@
 package domain
 
 type AgentCLIConfig struct {
-	Provider  string `json:"provider,omitempty"`
-	Command   string `json:"command,omitempty"`
-	ExtraArgs string `json:"extraArgs,omitempty"`
-	Terminal  string `json:"terminal,omitempty"`
+	LaunchMode string `json:"launchMode,omitempty"`
+	Provider   string `json:"provider,omitempty"`
+	Command    string `json:"command,omitempty"`
+	ExtraArgs  string `json:"extraArgs,omitempty"`
+	Terminal   string `json:"terminal,omitempty"`
+}
+
+type ProfileMaintenanceConfig struct {
+	Enabled        bool   `json:"enabled,omitempty"`
+	Interval       string `json:"interval,omitempty"`
+	MinNewEntries  int    `json:"minNewEntries,omitempty"`
+	LastRunAt      int64  `json:"lastRunAt,omitempty"`
+	LastRunSummary string `json:"lastRunSummary,omitempty"`
 }
