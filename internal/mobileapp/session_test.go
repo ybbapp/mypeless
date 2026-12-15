@@ -356,17 +356,65 @@ func TestMobileWebParityAppsModifiersAndAutoCollapse(t *testing.T) {
 		t.Fatalf("expected activate-app PID=202, got %+v", view.last())
 	}
 
-	// Virtual keyboard supports modifier + single-char shortcut combo and resets modifiers after sending.
+	// Virtual keyboard supports single-tap once modifier (auto-consumed) and double-tap locked modifier.
 	view.click("⌨")
 	view.click("⌘")
+	if view.remote.modifierState("cmd") != "once" {
+		t.Fatalf("expected cmd=once after single tap, got %q", view.remote.modifierState("cmd"))
+	}
 	view.click("文字")
 	view.Type("K")
 	view.click("发送")
 	if last := view.last(); last.Type != "key" || last.Key != "k" || !slices.Equal(last.Modifiers, []string{"cmd"}) {
 		t.Fatalf("expected cmd+k combo, got %+v", last)
 	}
-	if len(view.remote.mods) != 0 {
-		t.Fatalf("expected modifiers cleared after combo, got %v", view.remote.mods)
+	if len(view.remote.activeModifiers()) != 0 {
+		t.Fatalf("expected once modifier auto-consumed after combo, got %v", view.remote.activeModifiers())
+	}
+
+	// Double-tap locks modifier across multiple nav keys (e.g. ⇧← twice), then third tap unlocks.
+	view.click("⇧")
+	view.Advance(120 * time.Millisecond)
+	view.click("⇧")
+	if view.remote.modifierState("shift") != "locked" {
+		t.Fatalf("expected shift=locked after double tap, got %q", view.remote.modifierState("shift"))
+	}
+	view.click("←")
+	if last := view.last(); last.Type != "key" || last.Key != "left" || !slices.Equal(last.Modifiers, []string{"shift"}) {
+		t.Fatalf("expected shift+left, got %+v", last)
+	}
+	if view.remote.modifierState("shift") != "locked" {
+		t.Fatalf("locked modifier must persist after sending key")
+	}
+	view.click("⇧")
+	if view.remote.modifierState("shift") != "" {
+		t.Fatalf("expected shift unlocked on next tap, got %q", view.remote.modifierState("shift"))
+	}
+
+	// Pressing ⌫ opens delete sub-bar immediately on FingerDown without interrupting hold-to-repeat.
+	bkPos := view.bounds("⌫").Center()
+	view.FingerDown(bkPos)
+	view.Frame()
+	if view.remote.tools != "删除" || !view.remote.backspace.active {
+		t.Fatalf("expected ⌫ press to open 删除 immediately and keep repeater active, tools=%q active=%v", view.remote.tools, view.remote.backspace.active)
+	}
+	view.Advance(420 * time.Millisecond)
+	view.FingerUp(bkPos)
+	view.Frame()
+	if view.remote.backspace.active {
+		t.Fatal("expected repeater released on FingerUp")
+	}
+
+	// Caption listening phase shows 立即上屏 button and transitioning to idle stops recording cleanly.
+	view.remote.recording = true
+	view.message(`{"type":"caption","phase":"listening","partialText":"测试字幕","sttModel":"Swift"}`)
+	view.click("立即上屏")
+	if view.last().Type != "dictation" || view.last().Action != "quick-commit" {
+		t.Fatalf("expected dictation quick-commit, got %+v", view.last())
+	}
+	view.message(`{"type":"caption","phase":"idle"}`)
+	if view.remote.recording {
+		t.Fatal("expected recording cleared when caption transitions from active to idle")
 	}
 
 	// Touching the trackpad auto-collapses any open secondary tool tray.

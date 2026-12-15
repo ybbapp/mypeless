@@ -18,7 +18,7 @@ func (pos point) sub(other point) point { return point{pos.x - other.x, pos.y - 
 func (pos point) length() float64       { return math.Hypot(pos.x, pos.y) }
 
 const (
-	padEdgeWidth         = 24
+	padEdgeWidth         = 28
 	padEdgeExpandedWidth = 72
 )
 
@@ -29,7 +29,9 @@ type pad struct {
 	edgeWidth                                               float64
 	invertScroll                                            bool
 	down, moved, edge, second, dragging, switching, braking bool
+	activeDir, flashDir                                     string
 	pressed, movedAt, released, ticked, edgeTick            time.Time
+	flashUntil, twoFingerScrollUntil                        time.Time
 	tap                                                     point
 	apps                                                    []application
 	index, notch                                            int
@@ -86,6 +88,10 @@ func (pad *pad) press(pos point, now time.Time) {
 	}
 	pad.released = time.Time{}
 	pad.down, pad.moved, pad.edge = true, false, pos.x > pad.size.x-padEdgeWidth
+	pad.activeDir = ""
+	if !pad.edge && !pad.second {
+		pad.activeDir = pad.direction(pos)
+	}
 	pad.start, pad.last, pad.pressed, pad.movedAt = pos, pos, now, now
 }
 
@@ -135,6 +141,11 @@ func (pad *pad) move(pos point, now time.Time) {
 	if !pad.moved && travel.length() < 4 {
 		return
 	}
+	pad.activeDir = ""
+	if !pad.moved && pad.edge && math.Abs(travel.x) > math.Abs(travel.y) {
+		// Swiping horizontally out of the right edge transitions smoothly into cursor move.
+		pad.edge = false
+	}
 	if pad.second && !pad.dragging && !pad.edge {
 		pad.startDrag()
 	}
@@ -165,19 +176,28 @@ func (pad *pad) move(pos point, now time.Time) {
 }
 
 func (pad *pad) direction(pos point) string {
-	delta := pos.sub(point{pad.size.x / 2, pad.size.y / 2})
-	radius := min(pad.size.x, pad.size.y) * .38
-	if math.Abs(delta.length()-radius) > 22 {
+	usableW := max(1, pad.size.x-padEdgeWidth)
+	if pos.x > usableW {
 		return ""
 	}
-	switch {
-	case math.Abs(delta.x) < 26 && delta.y < 0:
+	cx, cy := usableW/2, pad.size.y/2
+	dx, dy := pos.x-cx, pos.y-cy
+	dist := math.Hypot(dx, dy)
+	minDim := min(usableW, pad.size.y)
+	// Match Web Apple TV cardinal focus geometry: outer cardinal sectors outside the center zone.
+	if dist < minDim*0.20 || dist > minDim*0.49 {
+		return ""
+	}
+	if math.Abs(dx) < minDim*0.16 && dy < 0 {
 		return "up"
-	case math.Abs(delta.x) < 26:
+	}
+	if math.Abs(dx) < minDim*0.16 && dy > 0 {
 		return "down"
-	case math.Abs(delta.y) < 26 && delta.x < 0:
+	}
+	if math.Abs(dy) < minDim*0.16 && dx < 0 {
 		return "left"
-	case math.Abs(delta.y) < 26:
+	}
+	if math.Abs(dy) < minDim*0.16 && dx > 0 {
 		return "right"
 	}
 	return ""
@@ -188,6 +208,7 @@ func (pad *pad) release(now time.Time, cancel bool) {
 		return
 	}
 	pad.down = false
+	pad.activeDir = ""
 	switch {
 	case pad.dragging:
 		pad.send(command{Type: "mouse-up", Button: "left"})
@@ -210,6 +231,8 @@ func (pad *pad) release(now time.Time, cancel bool) {
 		if key := pad.direction(pad.start); key != "" {
 			pad.send(command{Type: "key", Key: key})
 			pad.haptic.Selection()
+			pad.flashDir = key
+			pad.flashUntil = now.Add(180 * time.Millisecond)
 		} else if pad.second {
 			pad.send(command{Type: "mouse-click", Button: "left", Count: 2})
 			pad.haptic.Medium()
@@ -273,6 +296,21 @@ func (pad *pad) stepEdgeWidth(now time.Time) bool {
 
 func (pad *pad) frame(now time.Time) bool {
 	animatingEdge := pad.stepEdgeWidth(now)
+	hudActive := false
+	if pad.flashDir != "" {
+		if now.Before(pad.flashUntil) {
+			hudActive = true
+		} else {
+			pad.flashDir = ""
+		}
+	}
+	if !pad.twoFingerScrollUntil.IsZero() {
+		if now.Before(pad.twoFingerScrollUntil) {
+			hudActive = true
+		} else {
+			pad.twoFingerScrollUntil = time.Time{}
+		}
+	}
 	if !pad.released.IsZero() {
 		if now.Sub(pad.released) < 300*time.Millisecond {
 			return true
@@ -281,13 +319,13 @@ func (pad *pad) frame(now time.Time) bool {
 	}
 	if pad.down {
 		pad.hold(now)
-		return animatingEdge || (!pad.moved && !pad.dragging && !pad.switching)
+		return animatingEdge || hudActive || (!pad.moved && !pad.dragging && !pad.switching)
 	}
 	if pad.scrollVelocity.length() > 0 {
 		seconds := now.Sub(pad.ticked).Seconds()
 		if seconds > .15 || pad.scrollVelocity.length() < 18 {
 			pad.scrollVelocity = point{}
-			return animatingEdge
+			return animatingEdge || hudActive
 		}
 		decay := math.Exp(-seconds * 9.5)
 		dy := pad.scrollVelocity.y * (1 - decay) / 9.5
@@ -301,7 +339,7 @@ func (pad *pad) frame(now time.Time) bool {
 	seconds := now.Sub(pad.ticked).Seconds()
 	if seconds > .15 || pad.velocity.length() < 12 {
 		pad.velocity = point{}
-		return animatingEdge
+		return animatingEdge || hudActive
 	}
 	decay := math.Exp(-seconds * 14)
 	pad.movePixels(point{pad.velocity.x * (1 - decay) / 14, pad.velocity.y * (1 - decay) / 14})

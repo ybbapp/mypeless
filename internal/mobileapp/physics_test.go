@@ -193,7 +193,7 @@ func TestScrollAndRightClick(t *testing.T) {
 	pad, record := setupPad()
 	now := time.Now()
 	pad.press(point{380, 0}, now)
-	pad.move(point{330, 30}, now.Add(20*time.Millisecond))
+	pad.move(point{372, 30}, now.Add(20*time.Millisecond))
 	pad.release(now, false)
 	if record.last().Type != "s" || record.last().DX != 0 || math.Abs(record.last().DY) != 30 {
 		t.Fatal(record.messages)
@@ -265,5 +265,28 @@ func TestEdgeScrollExpansionMomentumAndDirection(t *testing.T) {
 	pad.twoFingers(point{3, -4}, false)
 	if record.last().DX != -3 || record.last().DY != 4 {
 		t.Fatalf("inverted two-finger scroll expected (-3, 4), got %+v", record.last())
+	}
+
+	// Swiping horizontally out of the right edge escapes edge-scroll into normal cursor move.
+	pad.invertScroll = false
+	pad.press(point{390, 200}, now)
+	now = now.Add(16 * time.Millisecond)
+	pad.move(point{360, 200}, now)
+	pad.release(now, false)
+	if pad.edge || record.last().Type != "m" || record.last().DX >= 0 {
+		t.Fatalf("horizontal swipe from right edge must escape into cursor move, got edge=%v msg=%+v", pad.edge, record.last())
+	}
+
+	// Cardinal direction press highlights activeDir and release flashes flashDir (after coasting settles).
+	pad.velocity = point{}
+	usableW := pad.size.x - padEdgeWidth
+	upPos := point{usableW / 2, pad.size.y/2 - min(usableW, pad.size.y)*0.34}
+	pad.press(upPos, now)
+	if pad.activeDir != "up" {
+		t.Fatalf("expected activeDir=up on press, got %q", pad.activeDir)
+	}
+	pad.release(now.Add(40*time.Millisecond), false)
+	if pad.activeDir != "" || pad.flashDir != "up" || record.last().Key != "up" {
+		t.Fatalf("expected flashDir=up and key=up on release, got active=%q flash=%q msg=%+v", pad.activeDir, pad.flashDir, record.last())
 	}
 }
