@@ -54,6 +54,8 @@ type app struct {
 	reconnecting, muted, blackout         bool
 	transferID                            string
 	stopTransfer                          context.CancelFunc
+	dropQueue                             []droppedEntry
+	dropHover                             bool
 	power                                 chan powerState
 	powerFailed                           bool
 	now                                   func() time.Time
@@ -114,6 +116,21 @@ func Open() {
 		remote.status = "当前设备不支持 CallKit 通话保活，已回退标准保活"
 		remote.savePreferences()
 	})
+	offDropHover := plugin.On("dropHover", func(raw []byte) {
+		var payload struct{ Active bool }
+		if json.Unmarshal(raw, &payload) == nil && remote.dropHover != payload.Active {
+			remote.dropHover = payload.Active
+			remote.refresh()
+		}
+	})
+	offDroppedFile := plugin.On("droppedFile", func(raw []byte) {
+		var entry droppedEntry
+		if json.Unmarshal(raw, &entry) == nil && entry.Path != "" {
+			remote.dropHover = false
+			remote.handleDroppedFile(entry)
+		}
+	})
+	go plugin.Call(context.Background(), "observe", nil, nil)
 	offAudio := plugin.On("pcm", func(raw []byte) {
 		var frame struct{ Data []byte }
 		if remote.recording && !remote.muted && remote.peer != nil && json.Unmarshal(raw, &frame) == nil {
@@ -146,6 +163,8 @@ func Open() {
 		offCallEnded()
 		offCallMuted()
 		offCallError()
+		offDropHover()
+		offDroppedFile()
 		remote.disconnect()
 		close(remote.power)
 		remote.power = nil
@@ -181,6 +200,7 @@ func (remote *app) disconnect() {
 
 func (remote *app) resetPeer() {
 	remote.releaseBackspace()
+	remote.clearDropQueue()
 	remote.finishTransfer("")
 	remote.control = event{}
 	remote.caption.Set(nil)

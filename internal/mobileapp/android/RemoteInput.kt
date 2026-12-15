@@ -5,12 +5,19 @@ import android.content.Intent
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import android.util.Base64
+import android.view.DragEvent
 import android.view.MotionEvent
+import android.view.View
 import android.view.Window
 import android.view.WindowManager
+import android.webkit.MimeTypeMap
 import org.json.JSONObject
+import java.io.File
+import java.util.UUID
 import kotlin.math.hypot
 
 class RemoteInput : MyGoPlugin {
@@ -27,9 +34,11 @@ class RemoteInput : MyGoPlugin {
     override fun call(method: String, args: JSONObject, reply: PluginReply) {
         try {
             when (method) {
-                "observe" -> PluginHost.activity?.window?.let { window ->
+                "observe" -> PluginHost.activity?.let { activity ->
+                    val window = activity.window
                     val original = window.callback
                     if (original != null && original !is Observer) window.callback = Observer(original)
+                    installDropListener(activity, window.decorView)
                 }
                 "keepAlive" -> {
                     keepAlive = args.optBoolean("enabled")
@@ -58,6 +67,88 @@ class RemoteInput : MyGoPlugin {
         } catch (failure: Exception) {
             if (method == "start") stop()
             reply.failure(PluginFailure(method))
+        }
+    }
+
+    private fun installDropListener(activity: android.app.Activity, view: View) {
+        view.setOnDragListener { _, event ->
+            when (event.action) {
+                DragEvent.ACTION_DRAG_STARTED -> {
+                    val desc = event.clipDescription
+                    val ok = desc != null && desc.mimeTypeCount > 0
+                    if (ok) PluginHost.emit("remoteinput", "dropHover", JSONObject().put("active", true))
+                    ok
+                }
+                DragEvent.ACTION_DRAG_ENTERED -> {
+                    PluginHost.emit("remoteinput", "dropHover", JSONObject().put("active", true))
+                    true
+                }
+                DragEvent.ACTION_DRAG_EXITED, DragEvent.ACTION_DRAG_ENDED -> {
+                    PluginHost.emit("remoteinput", "dropHover", JSONObject().put("active", false))
+                    true
+                }
+                DragEvent.ACTION_DROP -> {
+                    PluginHost.emit("remoteinput", "dropHover", JSONObject().put("active", false))
+                    val clip = event.clipData ?: return@setOnDragListener false
+                    val perms = if (Build.VERSION.SDK_INT >= 24) activity.requestDragAndDropPermissions(event) else null
+                    val uris = ArrayList<Uri>()
+                    for (i in 0 until clip.itemCount) {
+                        clip.getItemAt(i)?.uri?.let { uris.add(it) }
+                    }
+                    if (uris.isEmpty()) {
+                        perms?.release()
+                        return@setOnDragListener false
+                    }
+                    Thread {
+                        try {
+                            for (uri in uris) {
+                                stageAndEmitDroppedUri(uri)
+                            }
+                        } finally {
+                            perms?.release()
+                        }
+                    }.start()
+                    true
+                }
+                else -> true
+            }
+        }
+    }
+
+    private fun stageAndEmitDroppedUri(uri: Uri) {
+        val context = PluginHost.context
+        val resolver = context.contentResolver
+        var name = ""
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) name = cursor.getString(idx) ?: ""
+            }
+        }
+        val mime = resolver.getType(uri) ?: ""
+        if (name.isBlank()) {
+            val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
+            val prefix = if (mime.startsWith("image/")) "screenshot" else "file"
+            name = "$prefix-${System.currentTimeMillis()}" + if (!ext.isNullOrBlank()) ".$ext" else ""
+        }
+        val maxBytes = (25L * 1024L * 1024L) + 1L
+        val outFile = File(context.cacheDir, "mypeless-drop-${UUID.randomUUID()}-$name")
+        try {
+            resolver.openInputStream(uri)?.use { input ->
+                outFile.outputStream().use { output ->
+                    val buf = ByteArray(65536)
+                    var total = 0L
+                    while (total < maxBytes) {
+                        val n = input.read(buf, 0, minOf(buf.size.toLong(), maxBytes - total).toInt())
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                        total += n
+                    }
+                }
+            } ?: return
+            PluginHost.emit("remoteinput", "droppedFile", JSONObject().put("path", outFile.absolutePath).put("name", name))
+        } catch (_: Exception) {
+            outFile.delete()
         }
     }
 

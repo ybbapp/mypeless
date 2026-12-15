@@ -1,8 +1,9 @@
 import AVFoundation
 import CallKit
 import UIKit
+import UniformTypeIdentifiers
 
-final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate {
+final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInteractionDelegate {
     private var engine: AVAudioEngine?
     private var sessionCategory: AVAudioSession.Category?
     private var keepAlive = false
@@ -280,6 +281,111 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate {
         pan.maximumNumberOfTouches = 2
         pan.cancelsTouchesInView = true
         view.addGestureRecognizer(pan)
+        let drop = UIDropInteraction(delegate: self)
+        view.addInteraction(drop)
+    }
+
+    // MARK: - UIDropInteractionDelegate (iOS screenshot thumbnail, Photos, Files drag-and-drop)
+
+    func dropInteraction(_ interaction: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
+        let types = [
+            UTType.image.identifier,
+            UTType.fileURL.identifier,
+            UTType.data.identifier,
+            UTType.item.identifier,
+        ]
+        return session.hasItemsConforming(toTypeIdentifiers: types) || session.canLoadObjects(ofClass: UIImage.self)
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidEnter session: UIDropSession) {
+        PluginHost.emit("remoteinput", "dropHover", ["active": true])
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidUpdate session: UIDropSession) -> UIDropProposal {
+        return UIDropProposal(operation: .copy)
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidExit session: UIDropSession) {
+        PluginHost.emit("remoteinput", "dropHover", ["active": false])
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidEnd session: UIDropSession) {
+        PluginHost.emit("remoteinput", "dropHover", ["active": false])
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, performDrop session: UIDropSession) {
+        PluginHost.emit("remoteinput", "dropHover", ["active": false])
+        for item in session.items {
+            extractDroppedItem(item.itemProvider)
+        }
+    }
+
+    private func extractDroppedItem(_ provider: NSItemProvider) {
+        let preferredTypes: [UTType] = [
+            .png, .jpeg, .heic, .gif, .webP, .pdf, .image, .data, .item,
+        ]
+        if let matched = preferredTypes.first(where: { provider.hasItemConformingToTypeIdentifier($0.identifier) }) {
+            let suggested = provider.suggestedName ?? ""
+            provider.loadFileRepresentation(forTypeIdentifier: matched.identifier) { [weak self] url, error in
+                if let url, error == nil, let self {
+                    self.stageAndEmitDroppedURL(url, suggestedName: suggested, fallbackExt: matched.preferredFilenameExtension)
+                    return
+                }
+                if provider.canLoadObject(ofClass: UIImage.self) {
+                    self?.loadDroppedUIImage(provider, suggestedName: suggested)
+                }
+            }
+            return
+        }
+        if provider.canLoadObject(ofClass: UIImage.self) {
+            loadDroppedUIImage(provider, suggestedName: provider.suggestedName ?? "")
+        }
+    }
+
+    private func stageAndEmitDroppedURL(_ sourceURL: URL, suggestedName: String, fallbackExt: String?) {
+        let fm = FileManager.default
+        let rawBase = sourceURL.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+        var name = rawBase.isEmpty ? suggestedName.trimmingCharacters(in: .whitespacesAndNewlines) : rawBase
+        if name.isEmpty {
+            let ext = (fallbackExt?.isEmpty == false) ? ".\(fallbackExt!)" : ".bin"
+            name = "drop-\(Int(Date().timeIntervalSince1970))\(ext)"
+        } else if (name as NSString).pathExtension.isEmpty, let ext = fallbackExt, !ext.isEmpty {
+            name += ".\(ext)"
+        }
+        let dest = fm.temporaryDirectory.appendingPathComponent("mypeless-drop-\(UUID().uuidString)-\(name)")
+        do {
+            try fm.copyItem(at: sourceURL, to: dest)
+            PluginHost.emit("remoteinput", "droppedFile", ["path": dest.path, "name": name])
+        } catch {
+            if let data = try? Data(contentsOf: sourceURL) {
+                try? data.write(to: dest, options: .atomic)
+                PluginHost.emit("remoteinput", "droppedFile", ["path": dest.path, "name": name])
+            }
+        }
+    }
+
+    private func loadDroppedUIImage(_ provider: NSItemProvider, suggestedName: String) {
+        provider.loadObject(ofClass: UIImage.self) { object, _ in
+            guard let image = object as? UIImage else { return }
+            let clean = suggestedName.trimmingCharacters(in: .whitespacesAndNewlines)
+            var name: String
+            let data: Data?
+            if let png = image.pngData() {
+                data = png
+                name = clean.isEmpty ? "screenshot-\(Int(Date().timeIntervalSince1970)).png" : (clean.hasSuffix(".png") ? clean : "\(clean).png")
+            } else if let jpg = image.jpegData(compressionQuality: 0.92) {
+                data = jpg
+                name = clean.isEmpty ? "screenshot-\(Int(Date().timeIntervalSince1970)).jpg" : (clean.hasSuffix(".jpg") ? clean : "\(clean).jpg")
+            } else {
+                return
+            }
+            guard let payload = data else { return }
+            let dest = FileManager.default.temporaryDirectory.appendingPathComponent("mypeless-drop-\(UUID().uuidString)-\(name)")
+            do {
+                try payload.write(to: dest, options: .atomic)
+                PluginHost.emit("remoteinput", "droppedFile", ["path": dest.path, "name": name])
+            } catch {}
+        }
     }
 
     @objc private func rightClick() {

@@ -134,6 +134,24 @@ func (remote *app) content() {
 			for _, message := range remote.versions.banners(remote.info) {
 				ui.Text(message).Style(s.Width(s.Fill), s.FontSize(14), s.Padding(9), s.Background(s.Hex("#ffdf96")), s.TextColor(s.Hex("#573400")), s.Radius(12))
 			}
+			if remote.dropHover {
+				title := "松手发送到电脑输入框"
+				sub := "支持 iOS 截图悬浮窗、相册图片与文件（单文件最大 25 MB）"
+				bg := accent
+				if !remote.connected || remote.reconnecting {
+					title = "请先连接电脑再拖入文件"
+					sub = "连接后再将截图或文件拖入此页面"
+					bg = s.Hex("#64748b")
+				} else if !remote.hasControl() {
+					title = "当前未持有控制权"
+					sub = "请先点击「请求控制」后再拖入文件"
+					bg = s.Hex("#d97706")
+				}
+				ui.Column().Style(s.Width(s.Fill), s.Padding(16, 14), s.Background(bg), s.Radius(18), s.Align(s.Center), s.Justify(s.Center), s.Gap(4), s.NoShrink(true)).Children(func() {
+					ui.Text(title).Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(s.RGB(255, 255, 255)), s.TextAlign(s.Center))
+					ui.Text(sub).Style(s.FontSize(12), s.TextColor(s.RGB(255, 255, 255).Alpha(0.86)), s.TextAlign(s.Center))
+				})
+			}
 			if remote.status != "" {
 				ui.Text(remote.status).Style(s.TextColor(s.Palette.TextMuted), s.FontSize(14))
 			}

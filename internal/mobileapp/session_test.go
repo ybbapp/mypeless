@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"testing"
 	"time"
@@ -224,6 +225,30 @@ func TestFileResultMatchesTransfer(t *testing.T) {
 	view.message(`{"type":"file-result","id":"new","ok":true}`)
 	if ctx.Err() == nil || !view.HasText("已发送到电脑") {
 		t.Fatal(view.Texts())
+	}
+
+	// Native drag-and-drop hover shows prominent drop banner and guards disconnected/standby states cleanly.
+	view.remote.dropHover = true
+	view.remote.refresh()
+	view.Frame()
+	if !view.HasText("松手发送到电脑输入框") {
+		t.Fatalf("expected drop overlay text, got %v", view.Texts())
+	}
+	view.remote.dropHover = false
+
+	// Dropping a file while not holding control rejects cleanly and removes temp staged file.
+	tmpDir := t.TempDir()
+	staged := tmpDir + "/screenshot.png"
+	if err := os.WriteFile(staged, []byte("pngdata"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	view.remote.control = event{Type: "control-state", IsController: false}
+	view.remote.handleDroppedFile(droppedEntry{Path: staged, Name: "screenshot.png"})
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Fatalf("expected staged temp file removed on standby rejection, err=%v", err)
+	}
+	if view.remote.status != "当前未持有控制权，请先点击请求控制" {
+		t.Fatalf("unexpected standby status: %q", view.remote.status)
 	}
 }
 

@@ -98,6 +98,11 @@ func pickFile(ctx context.Context, photo bool) (string, []byte, error) {
 	return filepath.Base(path), data, err
 }
 
+type droppedEntry struct {
+	Path string `json:"path"`
+	Name string `json:"name"`
+}
+
 func (remote *app) finishTransfer(status string) {
 	if remote.stopTransfer != nil {
 		remote.stopTransfer()
@@ -105,6 +110,106 @@ func (remote *app) finishTransfer(status string) {
 		remote.transferID = ""
 		remote.status = status
 	}
+	if len(remote.dropQueue) > 0 && remote.connected && !remote.reconnecting && remote.hasControl() {
+		next := remote.dropQueue[0]
+		remote.dropQueue = remote.dropQueue[1:]
+		remote.sendDroppedEntry(next)
+	}
+}
+
+func (remote *app) clearDropQueue() {
+	for _, item := range remote.dropQueue {
+		if item.Path != "" {
+			_ = os.Remove(item.Path)
+		}
+	}
+	remote.dropQueue = nil
+	remote.dropHover = false
+}
+
+func (remote *app) handleDroppedFile(entry droppedEntry) {
+	if entry.Path == "" {
+		return
+	}
+	if !remote.connected || remote.reconnecting {
+		_ = os.Remove(entry.Path)
+		remote.status = "请先连接电脑再拖入图片或文件"
+		remote.refresh()
+		return
+	}
+	if !remote.hasControl() {
+		_ = os.Remove(entry.Path)
+		remote.status = "当前未持有控制权，请先点击请求控制"
+		remote.refresh()
+		return
+	}
+	if remote.peer == nil {
+		_ = os.Remove(entry.Path)
+		remote.status = "当前连接不支持文件直传"
+		remote.refresh()
+		return
+	}
+	if remote.stopTransfer != nil {
+		remote.dropQueue = append(remote.dropQueue, entry)
+		return
+	}
+	remote.sendDroppedEntry(entry)
+}
+
+func (remote *app) sendDroppedEntry(entry droppedEntry) {
+	channel := remote.peer.file
+	if channel == nil {
+		_ = os.Remove(entry.Path)
+		remote.status = "当前连接不支持文件直传"
+		remote.refresh()
+		return
+	}
+	id := rand.Text()
+	ctx, cancel := context.WithCancel(context.Background())
+	remote.transferID, remote.stopTransfer = id, cancel
+	displayName := entry.Name
+	if displayName == "" {
+		displayName = filepath.Base(entry.Path)
+	}
+	remote.status = "正在发送 " + displayName + "…"
+	remote.pad.haptic.Light()
+	remote.refresh()
+	go func() {
+		defer os.Remove(entry.Path)
+		file, err := os.Open(entry.Path)
+		var data []byte
+		if err == nil {
+			data, err = io.ReadAll(io.LimitReader(file, (25<<20)+1))
+			_ = file.Close()
+		}
+		status := ""
+		if err == nil {
+			timeout, stop := context.WithTimeout(ctx, 90*time.Second)
+			defer stop()
+			err = sendFile(timeout, channel, id, displayName, data)
+			if err == nil {
+				<-timeout.Done()
+				err = timeout.Err()
+			}
+		}
+		if err != nil {
+			status = "发送失败，请检查连接或电脑远控权限"
+		}
+		if errors.Is(err, errFileSize) {
+			status = err.Error()
+		}
+		update := func() {
+			if remote.transferID == id {
+				remote.finishTransfer(status)
+				remote.refresh()
+			}
+		}
+		if remote.window != nil {
+			remote.window.Update(update)
+		} else {
+			update()
+		}
+	}()
 }
 
 func (remote *app) transfer(photo bool) {
