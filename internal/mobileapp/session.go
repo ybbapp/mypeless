@@ -14,6 +14,7 @@ type preferences struct {
 	Theme            string `json:"theme"`
 	KeepAlive        bool   `json:"keepAlive"`
 	CallKitKeepAlive bool   `json:"callKitKeepAlive"`
+	ProximityAudio   bool   `json:"proximityAudio"`
 	KeepScreenOn     bool   `json:"keepScreenOn"`
 	HapticsEnabled   bool   `json:"hapticsEnabled"`
 	OLEDAutoBlackout bool   `json:"oledAutoBlackout"`
@@ -21,7 +22,7 @@ type preferences struct {
 }
 
 func decodePreferences(data []byte) preferences {
-	defaults := preferences{Theme: "auto", KeepAlive: true, CallKitKeepAlive: true, KeepScreenOn: true, HapticsEnabled: true, NaturalScroll: true}
+	defaults := preferences{Theme: "auto", KeepAlive: true, CallKitKeepAlive: true, ProximityAudio: true, KeepScreenOn: true, HapticsEnabled: true, NaturalScroll: true}
 	prefs := defaults
 	if json.Unmarshal(data, &prefs) != nil {
 		return defaults
@@ -60,8 +61,8 @@ func (remote *app) savePreferences() {
 }
 
 type powerState struct {
-	alive, callKit, screen bool
-	host                   string
+	alive, callKit, proximity, screen bool
+	host                              string
 }
 
 func (remote *app) syncPower() {
@@ -74,10 +75,11 @@ func (remote *app) syncPower() {
 	default:
 	}
 	remote.power <- powerState{
-		alive:   active && remote.prefs.KeepAlive,
-		callKit: active && remote.prefs.KeepAlive && remote.prefs.CallKitKeepAlive,
-		screen:  active && remote.prefs.KeepScreenOn,
-		host:    remote.info.HostName,
+		alive:     active && remote.prefs.KeepAlive,
+		callKit:   active && remote.prefs.KeepAlive && remote.prefs.CallKitKeepAlive,
+		proximity: active && remote.prefs.ProximityAudio,
+		screen:    active && remote.prefs.KeepScreenOn,
+		host:      remote.info.HostName,
 	}
 }
 
@@ -85,9 +87,10 @@ func (remote *app) managePower(states <-chan powerState) {
 	plugin := mygo.Native("remoteinput")
 	for state := range states {
 		err := plugin.Call(context.Background(), "keepAlive", map[string]any{
-			"enabled": state.alive,
-			"callKit": state.callKit,
-			"host":    state.host,
+			"enabled":   state.alive,
+			"callKit":   state.callKit,
+			"proximity": state.proximity,
+			"host":      state.host,
 		}, nil)
 		remote.window.Update(func() { remote.powerFailed = state.alive && err != nil; remote.refresh() })
 		_ = plugin.Call(context.Background(), "keepScreenOn", map[string]bool{"enabled": state.screen}, nil)

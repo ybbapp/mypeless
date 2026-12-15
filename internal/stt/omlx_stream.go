@@ -2,6 +2,7 @@ package stt
 
 import (
 	"context"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,7 @@ type omlxStreamSession struct {
 	mu               sync.Mutex
 	audio            domain.AudioBuffer
 	lastSpeechSample int
+	noiseFloor       float64
 
 	last      domain.Transcription
 	previewed int
@@ -69,15 +71,39 @@ func (session *omlxStreamSession) PushAudio(chunk domain.AudioChunk) error {
 	session.audio.Samples = append(session.audio.Samples, chunk.Samples...)
 	if len(chunk.Samples) > 0 {
 		var energy float64
+		var peak float32
 		for _, sample := range chunk.Samples {
-			if sample >= 0.035 || sample <= -0.035 {
-				session.lastSpeechSample = len(session.audio.Samples)
-				return nil
+			a := sample
+			if a < 0 {
+				a = -a
+			}
+			if a > peak {
+				peak = a
 			}
 			energy += float64(sample * sample)
 		}
-		if energy >= 0.012*0.012*float64(len(chunk.Samples)) {
+		rms := math.Sqrt(energy / float64(len(chunk.Samples)))
+		if session.noiseFloor <= 0 {
+			session.noiseFloor = min(rms, 0.002)
+			if session.noiseFloor < 0.0003 {
+				session.noiseFloor = 0.0003
+			}
+		}
+		// Detect speech reliably across normal mics as well as low-gain routes
+		// (e.g. iOS CallKit earpiece/near-field routing or quiet Bluetooth mics)
+		// while still rejecting pure digital silence and steady low ambient hum.
+		speech := peak >= 0.018 || rms >= 0.006 || (rms >= 0.0012 && (peak >= 0.006 || rms >= session.noiseFloor*2.5))
+		if speech {
 			session.lastSpeechSample = len(session.audio.Samples)
+			return nil
+		}
+		if rms < session.noiseFloor {
+			session.noiseFloor = 0.85*session.noiseFloor + 0.15*rms
+		} else {
+			session.noiseFloor = 0.98*session.noiseFloor + 0.02*min(rms, 0.004)
+		}
+		if session.noiseFloor < 0.0003 {
+			session.noiseFloor = 0.0003
 		}
 	}
 	return nil

@@ -68,6 +68,14 @@ type app struct {
 	modStates                             map[string]string
 	modLastTap                            map[string]time.Time
 	lastCaptionPhase                      string
+	audioProfile                          string
+	micModeSupported                      bool
+	micModePreferred                      string
+	keyboardKnown                         bool
+	keyboardEnabled                       bool
+	keyboardPlatform                      string
+	openSettingsAction                    func(picker bool)
+	showMicModesAction                    func()
 }
 
 func newApp(haptic HapticDriver, send func(command)) *app {
@@ -145,7 +153,17 @@ func Open() {
 			remote.handleDroppedFile(entry)
 		}
 	})
+	offAudioProfile := plugin.On("audioProfile", func(raw []byte) {
+		var payload struct {
+			Profile string `json:"profile"`
+		}
+		if json.Unmarshal(raw, &payload) == nil && payload.Profile != "" {
+			remote.audioProfile = payload.Profile
+			remote.refresh()
+		}
+	})
 	go plugin.Call(context.Background(), "observe", nil, nil)
+	remote.refreshNativeStatus()
 	offAudio := plugin.On("pcm", func(raw []byte) {
 		var frame struct{ Data []byte }
 		if remote.recording && !remote.muted && remote.peer != nil && json.Unmarshal(raw, &frame) == nil {
@@ -165,6 +183,7 @@ func Open() {
 	mygo.App.OnDidResignActive(remote.hide)
 	mygo.App.OnDidBecomeActive(func() {
 		remote.syncPower()
+		remote.refreshNativeStatus()
 		if remote.reconnecting {
 			remote.backoff = 0
 			remote.resetPeer()
@@ -182,6 +201,7 @@ func Open() {
 		offCallError()
 		offDropHover()
 		offDroppedFile()
+		offAudioProfile()
 		remote.disconnect()
 		close(remote.power)
 		remote.power = nil

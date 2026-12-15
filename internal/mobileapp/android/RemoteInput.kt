@@ -1,6 +1,7 @@
 package dev.mygo
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -8,12 +9,14 @@ import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.util.Base64
 import android.view.DragEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.Window
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.webkit.MimeTypeMap
 import org.json.JSONObject
 import java.io.File
@@ -33,6 +36,23 @@ class RemoteInput : MyGoPlugin {
 
     private fun loadIMEConfig() = readIMEConfig(PluginHost.context)
 
+    private fun keyboardStatus(): JSONObject {
+        val imm = PluginHost.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        val enabled = imm?.enabledInputMethodList?.any { it.serviceName.contains("MypelessIME") } == true
+        return JSONObject().put("enabled", enabled).put("platform", "android")
+    }
+
+    private fun openAppSettings(picker: Boolean) {
+        val context = PluginHost.context
+        if (picker) {
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showInputMethodPicker()
+            return
+        }
+        val intent = Intent(Settings.ACTION_INPUT_METHOD_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+    }
+
     private fun updateService() {
         val context = PluginHost.context
         val intent = Intent(context, KeepAliveService::class.java).putExtra("mic", recorder != null)
@@ -44,6 +64,9 @@ class RemoteInput : MyGoPlugin {
             when (method) {
                 "saveIMEConfig" -> saveIMEConfig(args)
                 "loadIMEConfig" -> return reply.success(loadIMEConfig())
+                "keyboardStatus" -> return reply.success(keyboardStatus())
+                "openAppSettings" -> openAppSettings(args.optBoolean("picker"))
+                "micModeStatus", "showMicModes" -> return reply.success(JSONObject().put("supported", false))
                 "observe" -> PluginHost.activity?.let { activity ->
                     val window = activity.window
                     val original = window.callback

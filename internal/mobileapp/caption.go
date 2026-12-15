@@ -10,6 +10,10 @@ const (
 	captionCancelledHold = 1800 * time.Millisecond
 	captionErrorHold     = 2800 * time.Millisecond
 	captionCursorBlink   = 520 * time.Millisecond
+	captionMaxLines      = 3
+	captionMaxCols       = 42
+	captionLineH         = float32(22)
+	captionLineGap       = float32(3)
 )
 
 type captionState struct {
@@ -215,11 +219,8 @@ func (c *captionState) step(now time.Time) (changed bool, more bool) {
 	return changed, more
 }
 
-func (c *captionState) displayText() string {
+func (c *captionState) baseText() string {
 	text := string(c.displayed)
-	if len(c.displayed) > 84 {
-		text = "…" + string(c.displayed[len(c.displayed)-84:])
-	}
 	if text == "" {
 		switch c.phase {
 		case "listening":
@@ -236,10 +237,153 @@ func (c *captionState) displayText() string {
 			text = "识别失败，请重试"
 		}
 	}
+	return text
+}
+
+func (c *captionState) displayText() string {
+	text := c.baseText()
 	if (c.phase == "listening" || c.phase == "transcribing" || c.phase == "polishing") && c.cursorOn {
 		text += " ▍"
 	}
 	return text
+}
+
+func (c *captionState) displayLines() []string {
+	lines := wrapCaptionLines(c.baseText(), captionMaxCols)
+	if len(lines) == 0 {
+		return nil
+	}
+	if (c.phase == "listening" || c.phase == "transcribing" || c.phase == "polishing") && c.cursorOn {
+		lines[len(lines)-1] += " ▍"
+	}
+	return lines
+}
+
+func visualRuneWidth(r rune) int {
+	switch {
+	case r >= 0x1100 && r <= 0x115F,
+		r >= 0x2E80 && r <= 0xA4CF && r != 0x303F,
+		r >= 0xAC00 && r <= 0xD7A3,
+		r >= 0xF900 && r <= 0xFAFF,
+		r >= 0xFE10 && r <= 0xFE6F,
+		r >= 0xFF00 && r <= 0xFF60,
+		r >= 0xFFE0 && r <= 0xFFE6,
+		r >= 0x1F300 && r <= 0x1FAFF,
+		r >= 0x20000 && r <= 0x3FFFD:
+		return 2
+	default:
+		return 1
+	}
+}
+
+func wrapCaptionLines(raw string, maxCols int) []string {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	var allLines []string
+	for _, para := range strings.Split(normalized, "\n") {
+		trimmed := strings.Trim(para, " \t")
+		if trimmed == "" {
+			continue
+		}
+		allLines = append(allLines, wrapCaptionParagraph(trimmed, maxCols)...)
+	}
+	return allLines
+}
+
+func wrapCaptionParagraph(para string, maxCols int) []string {
+	runes := []rune(para)
+	var lines []string
+	var cur []rune
+	curCols := 0
+	pendingSpace := false
+
+	flush := func() {
+		if len(cur) > 0 {
+			lines = append(lines, string(cur))
+			cur = nil
+		}
+		curCols = 0
+		pendingSpace = false
+	}
+
+	for i := 0; i < len(runes); {
+		r := runes[i]
+		if r == ' ' || r == '\t' {
+			for i < len(runes) && (runes[i] == ' ' || runes[i] == '\t') {
+				i++
+			}
+			if curCols > 0 {
+				pendingSpace = true
+			}
+			continue
+		}
+		w := visualRuneWidth(r)
+		if w > 1 {
+			i++
+			need := w
+			if pendingSpace {
+				need++
+			}
+			if maxCols > 0 && curCols > 0 && curCols+need > maxCols {
+				flush()
+			}
+			if pendingSpace {
+				cur = append(cur, ' ')
+				curCols++
+				pendingSpace = false
+			}
+			cur = append(cur, r)
+			curCols += w
+			continue
+		}
+		start := i
+		for i < len(runes) && runes[i] != ' ' && runes[i] != '\t' && visualRuneWidth(runes[i]) == 1 {
+			i++
+		}
+		token := runes[start:i]
+		tokenW := len(token)
+		if maxCols <= 0 {
+			if pendingSpace {
+				cur = append(cur, ' ')
+				curCols++
+				pendingSpace = false
+			}
+			cur = append(cur, token...)
+			curCols += tokenW
+			continue
+		}
+		if tokenW <= maxCols {
+			spaceW := 0
+			if pendingSpace {
+				spaceW = 1
+			}
+			if curCols > 0 && curCols+spaceW+tokenW > maxCols {
+				flush()
+			}
+			if pendingSpace {
+				cur = append(cur, ' ')
+				curCols++
+				pendingSpace = false
+			}
+			cur = append(cur, token...)
+			curCols += tokenW
+			continue
+		}
+		if curCols > 0 {
+			flush()
+		}
+		for k := 0; k < len(token); k += maxCols {
+			end := min(k+maxCols, len(token))
+			if end < len(token) {
+				lines = append(lines, string(token[k:end]))
+			} else {
+				cur = append(cur[:0], token[k:end]...)
+				curCols = end - k
+			}
+		}
+	}
+	flush()
+	return lines
 }
 
 func (c *captionState) badgeLabel() string {

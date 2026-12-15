@@ -78,3 +78,21 @@ func TestCaptionPopQueueWordByWordAndRevision(t *testing.T) {
 		t.Fatalf("expected caption auto-hidden after hold, changed=%v more=%v visible=%v", changed, more, st.visible)
 	}
 }
+
+func TestCaptionLineWrapMatchesMacOS(t *testing.T) {
+	// Long Chinese + English sentence exceeding 3 lines wraps monotonically without dropping earlier lines.
+	long := "第一句测试实时字幕换行效果，确保超过三行以后第四行平滑往上滚动，同时保持英文单词 MypelessKeyboard 完整不拆断，继续补充更多内容触发第四行与第五行展示。"
+	lines := wrapCaptionLines(long, captionMaxCols)
+	if len(lines) < 4 {
+		t.Fatalf("expected >=4 wrapped lines, got %d: %q", len(lines), lines)
+	}
+	joined := strings.Join(lines, "")
+	if !strings.Contains(joined, "MypelessKeyboard") {
+		t.Fatalf("expected English word intact across wrap, got %q", lines)
+	}
+	for _, line := range lines {
+		if strings.Contains(line, "Mypeless") && !strings.Contains(line, "MypelessKeyboard") {
+			t.Fatalf("English word was split across lines: %q", lines)
+		}
+	}
+}

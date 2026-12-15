@@ -3,6 +3,7 @@ package mobileapp
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -127,7 +128,13 @@ func (remote *app) content() {
 					if remote.settings {
 						label, icon = "返回", "back"
 					}
-					iconButton(label, icon, s.Palette.Text, func() { remote.settings = !remote.settings; remote.refresh() }).Style(s.Width(38), s.Basis(38), s.Height(36), s.Grow(0), s.Radius(12))
+					iconButton(label, icon, s.Palette.Text, func() {
+						remote.settings = !remote.settings
+						if remote.settings {
+							remote.refreshNativeStatus()
+						}
+						remote.refresh()
+					}).Style(s.Width(38), s.Basis(38), s.Height(36), s.Grow(0), s.Radius(12))
 				}
 			}})
 			if remote.reconnecting {
@@ -341,33 +348,57 @@ func (remote *app) preferences() {
 		return
 	}
 	context := ui.Current()
-	ui.Text(remote.info.HostName).Style(s.FontSize(24), s.FontWeight(s.Bold))
-	ui.Text("当前连接  " + remote.info.ConnectedIP)
-	ui.Text("局域网  " + strings.Join(remote.info.LocalIPs, " · "))
-	ui.Text("手机端 v" + currentMobileVersion() + "   电脑端 " + remote.info.AppVersion)
-	ui.Text("双指滚动或轻击右键 · 双击按住拖拽 · 长按左右滑动切换应用")
-	row(func() { button("断开连接", remote.disconnect) })
-	remote.imeSettings()
-	row(func() {
-		button("省电黑屏", remote.black)
-		button("跟随系统", func() { remote.prefs.Theme = "auto"; remote.applyTheme(context); remote.savePreferences() }).Disabled(remote.prefs.Theme == "auto")
+	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+		ui.Column().Style(s.Grow(1), s.Basis(0), s.Gap(2)).Children(func() {
+			ui.Text(remote.info.HostName).Style(s.FontSize(20), s.FontWeight(s.Bold), s.MaxLines(1))
+			ui.Text(remote.info.ConnectedIP+" · v"+currentMobileVersion()+" / "+remote.info.AppVersion).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
+		})
+		button("断开连接", remote.disconnect).Style(s.Height(36), s.Basis(86), s.Grow(0), s.Radius(12), s.FontSize(13))
 	})
-	toggle := func(label string, setting *bool) {
+	toggleBtn := func(label string, setting *bool) {
 		state := "关"
 		if *setting {
 			state = "开"
 		}
-		row(func() { button(label+" · "+state, func() { *setting = !*setting; remote.savePreferences() }) })
+		btn := button(label+" · "+state, func() { *setting = !*setting; remote.savePreferences() }).Style(s.Height(40), s.FontSize(13), s.Radius(13))
+		if *setting {
+			btn.Style(s.Background(accent.Alpha(0.14)), s.TextColor(accent))
+		}
 	}
-	toggle("后台保活", &remote.prefs.KeepAlive)
-	toggle("通话通道保活 (CallKit)", &remote.prefs.CallKitKeepAlive)
-	toggle("屏幕常亮", &remote.prefs.KeepScreenOn)
-	toggle("自然滚动", &remote.prefs.NaturalScroll)
-	toggle("触感反馈", &remote.prefs.HapticsEnabled)
-	toggle("30 秒无操作自动黑屏", &remote.prefs.OLEDAutoBlackout)
-	ui.Text("通话通道保活会以系统通话方式维持连接（灵动岛可一键切回，锁屏最稳，但会暂停音乐或视频播放）。省电黑屏仅让画面变黑，不会结束连接或录音。").Style(s.TextColor(s.Palette.TextMuted), s.FontSize(13))
+	row(func() {
+		toggleBtn("后台保活", &remote.prefs.KeepAlive)
+		toggleBtn("通话通道保活 (CallKit)", &remote.prefs.CallKitKeepAlive)
+	})
+	row(func() {
+		toggleBtn("贴耳息屏近场收音", &remote.prefs.ProximityAudio)
+		toggleBtn("屏幕常亮", &remote.prefs.KeepScreenOn)
+	})
+	row(func() {
+		toggleBtn("自然滚动", &remote.prefs.NaturalScroll)
+		toggleBtn("触感反馈", &remote.prefs.HapticsEnabled)
+	})
+	row(func() {
+		toggleBtn("30 秒无操作自动黑屏", &remote.prefs.OLEDAutoBlackout)
+		button("省电黑屏", remote.black).Style(s.Height(40), s.Basis(84), s.Grow(0), s.FontSize(13), s.Radius(13))
+		button("跟随系统", func() { remote.prefs.Theme = "auto"; remote.applyTheme(context); remote.savePreferences() }).Style(s.Height(40), s.Basis(76), s.Grow(0), s.FontSize(13), s.Radius(13)).Disabled(remote.prefs.Theme == "auto")
+	})
+	if remote.micModeSupported {
+		ui.Row().Style(s.Width(s.Fill), s.Padding(10, 12), s.Gap(8), s.Background(s.Palette.Surface), s.Radius(16), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+			profileText := "开放远场"
+			if remote.audioProfile == "earpiece" {
+				profileText = "贴耳近场"
+			}
+			ui.Column().Style(s.Grow(1), s.Basis(0), s.Gap(2)).Children(func() {
+				ui.Text("苹果麦克风收音模式 · "+micModeDisplayLabel(remote.micModePreferred)).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.MaxLines(1))
+				ui.Text("当前："+profileText+" · 可切标准 / 语音突显 / 宽谱").Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
+			})
+			button("调整苹果收音模式", remote.showSystemMicModes).Style(s.Height(36), s.Basis(126), s.Grow(0), s.Radius(12), s.FontSize(12), s.Background(s.Palette.Background))
+		})
+	}
+	remote.imeSettings()
+	ui.Text("贴耳自动息屏并切近场收音，拿开自动亮屏并切回开放拾音，保持电脑端实时逐字字幕。").Style(s.TextColor(s.Palette.TextMuted), s.FontSize(12))
 	for _, device := range remote.control.Devices {
-		ui.Text("●  " + device.DeviceName)
+		ui.Text("●  " + device.DeviceName).Style(s.FontSize(13))
 	}
 }
 
@@ -491,57 +522,132 @@ func (remote *app) captionSlot() {
 	if remote.captionAnim.visible {
 		loop.Start()
 	}
-	ui.DynamicOn(remote.captionTick.Get, func(int) {
-		if remote.reconnecting || !remote.hasControl() || !remote.captionAnim.visible {
-			return
-		}
-		remote.captionBar(&remote.captionAnim)
+	visible := func() bool {
+		remote.captionTick.Get()
+		remote.revision.Get()
+		return !remote.reconnecting && remote.hasControl() && remote.captionAnim.visible
+	}
+	ui.Show(visible, func() {
+		remote.captionBar()
 	})
 }
 
-func (remote *app) captionBar(cap *captionState) {
-	if cap == nil || !cap.visible {
-		return
-	}
-	badgeBg := accent
-	switch cap.phase {
-	case "listening", "injecting", "success":
-		badgeBg = s.Hex("#16a34a")
-	case "polishing":
-		badgeBg = s.Hex("#7c3aed")
-	case "error":
-		badgeBg = s.Hex("#dc2626")
-	case "cancelled":
-		badgeBg = s.Hex("#64748b")
-	}
-	model := cap.modelLabel()
-	text := cap.displayText()
-	ui.Column().Style(s.Width(s.Fill), s.Padding(10, 12), s.Background(s.Palette.Surface), s.Radius(16), s.Gap(6), s.NoShrink(true)).Children(func() {
-		row(func() {
-			ui.Box().Style(s.Height(26), s.Padding(0, 9), s.Background(badgeBg), s.Radius(9), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
-				ui.Text(cap.badgeLabel()).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.RGB(255, 255, 255)), s.TextAlign(s.Center), s.LineHeight(1.15), s.MaxLines(1))
-			})
-			if model != "" {
-				ui.Text(model).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.MaxLines(1))
-			} else {
-				ui.Box().Style(s.Grow(1))
-			}
-			if cap.phase == "listening" {
-				button("立即上屏", func() {
-					remote.pad.send(command{Type: "dictation", Action: "quick-commit"})
-					remote.pad.haptic.Success()
-				}).Style(s.Height(28), s.Basis(76), s.Grow(0), s.Radius(10), s.FontSize(12), s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
-			}
-			if cap.canSkipPolish && cap.phase == "polishing" {
-				button("跳过润色", func() {
-					remote.pad.send(command{Type: "dictation", Action: "skip-polish"})
-					remote.pad.haptic.Success()
-				}).Style(s.Height(28), s.Basis(76), s.Grow(0), s.Radius(10), s.FontSize(12))
-			}
-		})
-		if text != "" {
-			ui.Text(text).Style(s.Width(s.Fill), s.MaxLines(3), s.FontSize(15), s.LineHeight(1.35))
+func (remote *app) captionBar() {
+	linesMemo := ui.NewMemoFunc(func() []string {
+		remote.captionTick.Get()
+		return remote.captionAnim.displayLines()
+	}, slices.Equal[[]string])
+
+	lineIndices := ui.NewMemoFunc(func() []int {
+		n := len(linesMemo.Get())
+		out := make([]int, n)
+		for i := range n {
+			out[i] = i
 		}
+		return out
+	}, slices.Equal[[]int])
+
+	scrollY := ui.AnimateTo(func() float32 {
+		n := len(linesMemo.Get())
+		if n <= captionMaxLines {
+			return 0
+		}
+		return float32(n-captionMaxLines) * (captionLineH + captionLineGap)
+	}, ui.Smooth)
+
+	ui.Column().Style(s.Width(s.Fill), s.Padding(10, 12), s.Background(s.Palette.Surface), s.Radius(16), s.Gap(6), s.NoShrink(true)).Children(func() {
+		ui.DynamicOn(remote.captionTick.Get, func(int) {
+			cap := &remote.captionAnim
+			badgeBg := accent
+			switch cap.phase {
+			case "listening", "injecting", "success":
+				badgeBg = s.Hex("#16a34a")
+			case "polishing":
+				badgeBg = s.Hex("#7c3aed")
+			case "error":
+				badgeBg = s.Hex("#dc2626")
+			case "cancelled":
+				badgeBg = s.Hex("#64748b")
+			}
+			model := cap.modelLabel()
+			row(func() {
+				ui.Box().Style(s.Height(26), s.Padding(0, 9), s.Background(badgeBg), s.Radius(9), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+					ui.Text(cap.badgeLabel()).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.RGB(255, 255, 255)), s.TextAlign(s.Center), s.LineHeight(1.15), s.MaxLines(1))
+				})
+				if model != "" {
+					ui.Text(model).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.MaxLines(1))
+				} else {
+					ui.Box().Style(s.Grow(1))
+				}
+				if cap.phase == "listening" {
+					button("立即上屏", func() {
+						remote.pad.send(command{Type: "dictation", Action: "quick-commit"})
+						remote.pad.haptic.Success()
+					}).Style(s.Height(28), s.Basis(76), s.Grow(0), s.Radius(10), s.FontSize(12), s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
+				}
+				if cap.canSkipPolish && cap.phase == "polishing" {
+					button("跳过润色", func() {
+						remote.pad.send(command{Type: "dictation", Action: "skip-polish"})
+						remote.pad.haptic.Success()
+					}).Style(s.Height(28), s.Basis(76), s.Grow(0), s.Radius(10), s.FontSize(12))
+				}
+			})
+		})
+
+		// Smoothly scrolling 3-line subtitle viewport matching macOS capsule:
+		// lines wrap deterministically and glide upward one line at a time via TranslateY.
+		ui.Box().Style(
+			s.Width(s.Fill),
+			s.Overflow(s.Clip),
+			s.Align(s.Stretch),
+			s.Dynamic(func() s.Attr {
+				n := min(len(linesMemo.Get()), captionMaxLines)
+				if n <= 0 {
+					return s.Height(0)
+				}
+				return s.Height(float32(n)*captionLineH + float32(n-1)*captionLineGap)
+			}),
+		).Children(func() {
+			ui.Column().Style(
+				s.Width(s.Fill),
+				s.Align(s.Stretch),
+				s.Gap(captionLineGap),
+				s.Dynamic(func() s.Attr {
+					return s.Translate(0, -scrollY.Get())
+				}),
+			).Children(func() {
+				ui.For(lineIndices, func(idx int) int { return idx }, func(idx int) {
+					ui.Row().Style(
+						s.Width(s.Fill),
+						s.Align(s.Center),
+						s.Height(captionLineH),
+						s.NoShrink(true),
+					).Children(func() {
+						ui.Text(func() string {
+							lines := linesMemo.Get()
+							if idx < len(lines) {
+								return lines[idx]
+							}
+							return ""
+						}).Style(
+							s.FontSize(15),
+							s.LineHeight(1.35),
+							s.SingleLine(true),
+							s.MaxLines(1),
+							s.Ellipsis("…"),
+							s.Shrink(1),
+							s.Dynamic(func() s.Attr {
+								lines := linesMemo.Get()
+								if len(lines) > captionMaxLines && idx <= len(lines)-captionMaxLines {
+									return s.TextColor(s.Palette.TextMuted)
+								}
+								return s.TextColor(s.Palette.Text)
+							}),
+						)
+					})
+				})
+			})
+		})
 	})
 }
 

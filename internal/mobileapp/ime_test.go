@@ -112,3 +112,36 @@ func TestMultilineComposerDock(t *testing.T) {
 		t.Fatal(view.remote.tools, view.messages)
 	}
 }
+
+func TestKeyboardGuideAndMicModeUI(t *testing.T) {
+	openedSettings := false
+	openedMicModes := false
+	view := render(t, func(remote *app) {
+		remote.keyboardKnown = true
+		remote.keyboardEnabled = false
+		remote.keyboardPlatform = "ios"
+		remote.micModeSupported = true
+		remote.micModePreferred = "voiceIsolation"
+		remote.openSettingsAction = func(bool) { openedSettings = true }
+		remote.showMicModesAction = func() { openedMicModes = true }
+	})
+	if !view.remote.prefs.ProximityAudio {
+		t.Fatal("ProximityAudio should default to true")
+	}
+	view.click("设置")
+	view.bounds("尚未开启")
+	view.click("一键前往开启键盘 →")
+	if !openedSettings {
+		t.Fatal("expected openKeyboardSettings callback")
+	}
+	view.bounds("苹果麦克风收音模式 · 语音突显")
+	view.click("调整苹果收音模式")
+	if !openedMicModes {
+		t.Fatal("expected showSystemMicModes callback")
+	}
+	view.remote.keyboardEnabled = true
+	view.remote.refresh()
+	view.Frame()
+	view.bounds("✓ 已启用")
+	view.bounds("检查键盘与完全访问设置")
+}

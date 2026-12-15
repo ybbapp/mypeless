@@ -6,8 +6,11 @@ import UniformTypeIdentifiers
 final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInteractionDelegate {
     private var engine: AVAudioEngine?
     private var sessionCategory: AVAudioSession.Category?
+    private var sessionMode: AVAudioSession.Mode?
     private var keepAlive = false
     private var callKitWanted = false
+    private var proximityWanted = true
+    private var isNear = false
     private var callHostName = ""
     private var recording = false
     private var tapped = false
@@ -29,6 +32,97 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         NotificationCenter.default.addObserver(self, selector: #selector(cancelBridge), name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(interruption(_:)),
             name: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance())
+        NotificationCenter.default.addObserver(self, selector: #selector(proximityChanged),
+            name: UIDevice.proximityStateDidChangeNotification, object: nil)
+    }
+
+    private func syncProximityMonitoring() {
+        let shouldMonitor = proximityWanted && (activeCallUUID != nil || recording)
+        let apply = {
+            if UIDevice.current.isProximityMonitoringEnabled != shouldMonitor {
+                UIDevice.current.isProximityMonitoringEnabled = shouldMonitor
+            }
+            if !shouldMonitor && self.isNear {
+                self.isNear = false
+                PluginHost.emit("remoteinput", "audioProfile", ["profile": "open", "near": false])
+            }
+        }
+        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+    }
+
+    @objc private func proximityChanged() {
+        let near = UIDevice.current.proximityState
+        guard near != isNear else { return }
+        isNear = near
+        PluginHost.emit("remoteinput", "audioProfile", ["profile": near ? "earpiece" : "open", "near": near])
+        guard bridge == nil, !interrupted else { return }
+        if activeCallUUID != nil {
+            if callAudioActive {
+                try? applyAudioSessionMode(near: near, restartEngine: true)
+            }
+        } else if recording {
+            try? applyAudioSessionMode(near: near, restartEngine: true)
+        }
+    }
+
+    private func configureCaptureSession(near: Bool) throws {
+        let session = AVAudioSession.sharedInstance()
+        let desiredMode: AVAudioSession.Mode = near ? .voiceChat : .default
+        let options: AVAudioSession.CategoryOptions = near
+            ? [.allowBluetooth, .allowBluetoothA2DP]
+            : [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP, .mixWithOthers]
+        try session.setCategory(.playAndRecord, mode: desiredMode, options: options)
+        sessionCategory = .playAndRecord
+        sessionMode = desiredMode
+    }
+
+    private func applyAudioSessionMode(near: Bool, restartEngine: Bool) throws {
+        let desiredMode: AVAudioSession.Mode = near ? .voiceChat : .default
+        if sessionCategory == .playAndRecord && sessionMode == desiredMode && !restartEngine {
+            return
+        }
+        let wasRunning = engine?.isRunning == true
+        let wasTapped = tapped
+        if wasRunning || wasTapped {
+            removeTap()
+            engine?.stop()
+        }
+        try configureCaptureSession(near: near)
+        if activeCallUUID == nil {
+            try AVAudioSession.sharedInstance().setActive(true)
+        }
+        if activeCallUUID != nil {
+            try startEngineForCallKit()
+        } else if let audio = engine, (wasRunning || recording) {
+            if recording && !tapped {
+                try installTap(audio)
+            }
+            audio.prepare()
+            try audio.start()
+        }
+    }
+
+    private func micModeName(_ mode: AVCaptureDevice.MicrophoneMode) -> String {
+        switch mode {
+        case .voiceIsolation: return "voiceIsolation"
+        case .wideSpectrum: return "wideSpectrum"
+        default: return "standard"
+        }
+    }
+
+    private func micModeStatus() -> [String: Any] {
+        return [
+            "supported": true,
+            "preferred": micModeName(AVCaptureDevice.preferredMicrophoneMode),
+            "active": micModeName(AVCaptureDevice.activeMicrophoneMode),
+            "audioProfile": isNear ? "earpiece" : "open",
+        ]
+    }
+
+    private func keyboardStatus() -> [String: Any] {
+        let list = UserDefaults.standard.stringArray(forKey: "AppleKeyboards") ?? []
+        let enabled = list.contains { $0.contains("com.ybbapp.mypeless.remote.keyboard") }
+        return ["enabled": enabled, "platform": "ios"]
     }
 
     private func ensureProvider() -> CXProvider {
@@ -131,14 +225,15 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     }
 
     func provider(_ provider: CXProvider, perform action: CXStartCallAction) {
-        let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playAndRecord, mode: .voiceChat,
-                options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker])
+            // Default to open wide-band capture when held away from ear;
+            // switch to near-field .voiceChat automatically when proximity sensor triggers.
+            try configureCaptureSession(near: proximityWanted && isNear)
         } catch {
             action.fail()
             return
         }
+        syncProximityMonitoring()
         let update = CXCallUpdate()
         update.localizedCallerName = callDisplayName()
         update.hasVideo = false
@@ -160,6 +255,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         }
         callAudioActive = false
         releaseEngine()
+        syncProximityMonitoring()
         action.fulfill()
         if !programmatic {
             keepAlive = false
@@ -289,11 +385,32 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             switch method {
             case "saveIMEConfig": try saveIMEConfig(args)
             case "loadIMEConfig": return reply(.success(loadIMEConfig()))
+            case "keyboardStatus": return reply(.success(keyboardStatus()))
+            case "openAppSettings":
+                DispatchQueue.main.async {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url, options: [:], completionHandler: nil)
+                    }
+                }
+            case "micModeStatus": return reply(.success(micModeStatus()))
+            case "showMicModes":
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if self.activeCallUUID == nil && !self.recording {
+                        try? self.configureCaptureSession(near: false)
+                        try? AVAudioSession.sharedInstance().setActive(true)
+                    }
+                    AVCaptureDevice.showSystemUserInterface(.microphoneModes)
+                }
+                return reply(.success(micModeStatus()))
             case "observe": observe()
             case "keepScreenOn": UIApplication.shared.isIdleTimerDisabled = args["enabled"] as? Bool == true
             case "keepAlive":
                 keepAlive = args["enabled"] as? Bool == true
                 callKitWanted = keepAlive && (args["callKit"] as? Bool == true)
+                if let prox = args["proximity"] as? Bool {
+                    proximityWanted = prox
+                }
                 if let host = args["host"] as? String {
                     callHostName = host
                 }
@@ -305,11 +422,13 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                     }
                     try updateAudio()
                 }
+                syncProximityMonitoring()
             case "setCallMuted":
                 syncCallMuted(args["muted"] as? Bool == true)
             case "start":
                 guard !interrupted, bridge == nil else { throw PluginFailure("Interrupted") }
                 recording = true
+                syncProximityMonitoring()
                 if activeCallUUID != nil {
                     if callAudioActive {
                         try startEngineForCallKit()
@@ -319,6 +438,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                 }
             case "stop":
                 recording = false
+                syncProximityMonitoring()
                 if activeCallUUID != nil {
                     removeTap()
                 } else {
@@ -482,6 +602,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         engine?.stop()
         engine = nil
         sessionCategory = nil
+        sessionMode = nil
     }
 
     private func makeSilentEngine() -> AVAudioEngine {
@@ -500,6 +621,11 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
 
     private func startEngineForCallKit() throws {
         guard !interrupted, activeCallUUID != nil else { return }
+        let desiredNear = proximityWanted && isNear
+        let desiredMode: AVAudioSession.Mode = desiredNear ? .voiceChat : .default
+        if sessionCategory != .playAndRecord || sessionMode != desiredMode {
+            try? configureCaptureSession(near: desiredNear)
+        }
         if engine == nil {
             engine = makeSilentEngine()
             sessionCategory = .playAndRecord
@@ -542,13 +668,15 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         }
         guard !interrupted else { return }
         let desiredCategory: AVAudioSession.Category = recording ? .playAndRecord : .playback
-        if engine == nil || sessionCategory != desiredCategory {
+        let desiredMode: AVAudioSession.Mode = (recording && proximityWanted && isNear) ? .voiceChat : .default
+        if engine == nil || sessionCategory != desiredCategory || (recording && sessionMode != desiredMode) {
             releaseEngine()
             if recording {
-                try session.setCategory(.playAndRecord, mode: .default,
-                    options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP, .mixWithOthers])
+                try configureCaptureSession(near: proximityWanted && isNear)
             } else {
                 try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                sessionCategory = .playback
+                sessionMode = .default
             }
             try session.setActive(true)
             engine = makeSilentEngine()

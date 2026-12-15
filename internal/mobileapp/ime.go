@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -169,30 +170,148 @@ func (remote *app) testIME(config imeConfig) {
 	}()
 }
 
+func (remote *app) refreshNativeStatus() {
+	if remote.window == nil {
+		return
+	}
+	go func() {
+		plugin := mygo.Native("remoteinput")
+		var kb struct {
+			Enabled  bool   `json:"enabled"`
+			Platform string `json:"platform"`
+		}
+		kbOK := plugin.Call(context.Background(), "keyboardStatus", nil, &kb) == nil
+		var mic struct {
+			Supported    bool   `json:"supported"`
+			Preferred    string `json:"preferred"`
+			AudioProfile string `json:"audioProfile"`
+		}
+		micOK := plugin.Call(context.Background(), "micModeStatus", nil, &mic) == nil
+		remote.window.Update(func() {
+			if kbOK {
+				remote.keyboardKnown = true
+				remote.keyboardEnabled = kb.Enabled
+				remote.keyboardPlatform = kb.Platform
+			}
+			if micOK {
+				remote.micModeSupported = mic.Supported
+				remote.micModePreferred = mic.Preferred
+				if mic.AudioProfile != "" {
+					remote.audioProfile = mic.AudioProfile
+				}
+			}
+			remote.refresh()
+		})
+	}()
+}
+
+func (remote *app) openKeyboardSettings(picker bool) {
+	if remote.openSettingsAction != nil {
+		remote.openSettingsAction(picker)
+		return
+	}
+	if remote.window == nil {
+		return
+	}
+	go func() {
+		_ = mygo.Native("remoteinput").Call(context.Background(), "openAppSettings", map[string]bool{"picker": picker}, nil)
+	}()
+}
+
+func (remote *app) showSystemMicModes() {
+	if remote.showMicModesAction != nil {
+		remote.showMicModesAction()
+		return
+	}
+	if remote.window == nil {
+		return
+	}
+	go func() {
+		var mic struct {
+			Supported bool   `json:"supported"`
+			Preferred string `json:"preferred"`
+		}
+		if mygo.Native("remoteinput").Call(context.Background(), "showMicModes", nil, &mic) == nil {
+			remote.window.Update(func() {
+				remote.micModeSupported = mic.Supported
+				remote.micModePreferred = mic.Preferred
+				remote.refresh()
+			})
+		}
+	}()
+}
+
+func micModeDisplayLabel(mode string) string {
+	switch mode {
+	case "voiceIsolation":
+		return "语音突显"
+	case "wideSpectrum":
+		return "宽谱"
+	default:
+		return "标准"
+	}
+}
+
 func (remote *app) imeSettings() {
-	ui.Text("输入法算力主机")
-	selected := remote.imeHost()
-	for _, link := range remote.recent {
-		meta := remote.hostsMeta[link]
-		label := meta.HostName + " · " + meta.OS + " · " + meta.ConnectedIP
-		if selected == link {
-			label = "✓ " + label
+	ui.Column().Style(s.Width(s.Fill), s.Padding(14), s.Gap(10), s.Background(s.Palette.Surface), s.Radius(18), s.NoShrink(true)).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+			ui.Text("系统语音输入法").Style(s.FontSize(16), s.FontWeight(s.Bold))
+			if remote.keyboardKnown {
+				badgeText := "尚未开启"
+				badgeBg := s.Hex("#d97706")
+				if remote.keyboardEnabled {
+					badgeText = "✓ 已启用"
+					badgeBg = s.Hex("#16a34a")
+				}
+				ui.Box().Style(s.Padding(3, 9), s.Background(badgeBg), s.Radius(9)).Children(func() {
+					ui.Text(badgeText).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.RGB(255, 255, 255)))
+				})
+			}
+		})
+		if remote.keyboardPlatform == "android" {
+			ui.Text("1. 前往系统输入法设置勾选「Mypeless 语音输入法」\n2. 在任意输入框切换到 Mypeless 即可调用 Mac 算力").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.4))
+		} else {
+			ui.Text("1. 点下方按钮直达「设置 → Mypeless Remote → 键盘」\n2. 打开「Mypeless 键盘」与「允许完全访问」即可在任意 App 调用 Mac 算力").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.4))
+		}
+		ctaLabel := "一键前往开启键盘 →"
+		if remote.keyboardEnabled {
+			ctaLabel = "检查键盘与完全访问设置"
 		}
 		row(func() {
-			button(label, func() { remote.ime.selected = link; remote.syncIME(); remote.refresh() }).Disabled(remote.computeHost(link).IP == "")
+			btn := button(ctaLabel, func() { remote.openKeyboardSettings(false) })
+			if !remote.keyboardEnabled {
+				btn.Style(s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
+			} else {
+				btn.Style(s.Background(s.Palette.Background))
+			}
+			if remote.keyboardPlatform == "android" && remote.keyboardEnabled {
+				button("切换输入法", func() { remote.openKeyboardSettings(true) }).Style(s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
+			}
 		})
-	}
-	config := remote.computeHost(selected)
-	if config.IP == "" {
-		ui.Text("请先连接局域网内的 Mac")
-	}
-	row(func() {
-		button("测试算力连接", func() { remote.testIME(config) }).Disabled(config.IP == "" || remote.ime.status == "测试中…")
+		ui.Text("输入法算力主机（仅用于系统键盘）").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+		selected := remote.imeHost()
+		for _, link := range remote.recent {
+			meta := remote.hostsMeta[link]
+			label := meta.HostName + " · " + meta.OS + " · " + meta.ConnectedIP
+			if selected == link {
+				label = "✓ " + label
+			}
+			row(func() {
+				button(label, func() { remote.ime.selected = link; remote.syncIME(); remote.refresh() }).Style(s.Background(s.Palette.Background)).Disabled(remote.computeHost(link).IP == "")
+			})
+		}
+		config := remote.computeHost(selected)
+		if config.IP == "" {
+			ui.Text("请先连接局域网内的 Mac").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+		}
+		row(func() {
+			button("测试算力连接", func() { remote.testIME(config) }).Style(s.Background(s.Palette.Background)).Disabled(config.IP == "" || remote.ime.status == "测试中…")
+		})
+		if remote.ime.status != "" {
+			ui.Text(remote.ime.status).Style(s.FontSize(13), s.TextColor(accent))
+		}
+		if remote.ime.warning != "" {
+			ui.Text(remote.ime.warning).Style(s.FontSize(13), s.TextColor(s.Hex("#dc2626")))
+		}
 	})
-	if remote.ime.status != "" {
-		ui.Text(remote.ime.status)
-	}
-	if remote.ime.warning != "" {
-		ui.Text(remote.ime.warning)
-	}
 }

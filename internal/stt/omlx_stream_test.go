@@ -138,6 +138,39 @@ func TestOMLXStreamSilence(t *testing.T) {
 	}
 }
 
+func TestOMLXStreamLowGainCallKitSpeech(t *testing.T) {
+	session, updates := startOMLXTestStream(t, func(writer http.ResponseWriter, req *http.Request) {
+		file, _, err := req.FormFile("file")
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer file.Close()
+		fmt.Fprint(writer, `{"text":"贴耳低电平语音","language":"zh"}`)
+	})
+	// Simulate iOS CallKit low-gain audio: peak ~0.013, rms ~0.0018.
+	samples := make([]float32, wavRate/2)
+	for i := range samples {
+		if i%50 == 0 {
+			samples[i] = 0.013
+		} else {
+			samples[i] = 0.0016
+		}
+	}
+	format := domain.AudioFormat{SampleRate: wavRate, Channels: 1}
+	if err := session.PushAudio(domain.AudioChunk{Format: format, Samples: samples}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case update := <-updates:
+		if update.Text != "贴耳低电平语音" || update.Final {
+			t.Fatalf("unexpected low-gain partial: %+v", update)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing live partial update for low-gain CallKit audio")
+	}
+}
+
 func TestOMLXStreamCancel(t *testing.T) {
 	started, stopped := make(chan struct{}), make(chan struct{})
 	session, updates := startOMLXTestStream(t, func(writer http.ResponseWriter, req *http.Request) {
