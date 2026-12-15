@@ -237,6 +237,13 @@ func (s *Service) disconnect() {
 	}
 }
 
+// A connected controller may be muted or have stopped sending audio.
+func (s *Service) micState() (domain.PhoneMicState, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state, s.state.Connected && s.state.ControllerDeviceID != "" && !s.state.Muted && time.Since(s.lastPCM) < time.Second
+}
+
 // Snapshot returns the current state. The QR matrix is shared and read-only.
 func (s *Service) Snapshot() domain.PhoneMicState {
 	s.mu.Lock()

@@ -163,7 +163,7 @@ func (s *Service) ListDevices(ctx context.Context) ([]domain.AudioDevice, error)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	st := s.Snapshot()
+	st, ready := s.micState()
 	if !st.Connected {
 		return nil, nil
 	}
@@ -171,7 +171,7 @@ func (s *Service) ListDevices(ctx context.Context) ([]domain.AudioDevice, error)
 	if st.ControllerName != "" {
 		name += " · " + st.ControllerName
 	}
-	return []domain.AudioDevice{{ID: DeviceID, Name: name, Default: st.ControllerDeviceID != "", Remote: true}}, nil
+	return []domain.AudioDevice{{ID: DeviceID, Name: name, Default: ready, Remote: true}}, nil
 }
 
 func (s *Service) monitor(ctx context.Context) (<-chan float32, func(), error) {
@@ -229,11 +229,11 @@ func (r deviceRouter) usePhone(ctx context.Context, id string) bool {
 	if id != "" {
 		return id == DeviceID
 	}
-	st := r.phone.Snapshot()
+	st, ready := r.phone.micState()
 	if !st.Connected {
 		return false
 	}
-	if st.ControllerDeviceID != "" {
+	if ready {
 		return true
 	}
 	devs, _ := r.devices.ListDevices(ctx)
@@ -393,12 +393,6 @@ func (r *routerRecorder) Start(ctx context.Context, opts domain.RecordingOptions
 	if r.active != nil || r.dual != nil {
 		return domain.ErrBusy
 	}
-	// A phone holding control takes precedence over dual capture in auto mode.
-	if opts.DeviceID == "" {
-		if st := r.phone.Snapshot(); st.Connected && st.ControllerDeviceID != "" {
-			opts.DeviceID = DeviceID
-		}
-	}
 	if opts.DeviceID != "" {
 		rec := r.local
 		if opts.DeviceID == DeviceID {
@@ -421,6 +415,7 @@ func (r *routerRecorder) Start(ctx context.Context, opts domain.RecordingOptions
 		phoneErr := r.phone.Start(ctx, opts)
 		switch {
 		case localErr == nil && phoneErr == nil:
+			log.Printf("phonemic: auto capture using local and phone microphones (muted=%t)", r.phone.Snapshot().Muted)
 			r.dual = newDualSession(r.local, r.phone)
 			return nil
 		case phoneErr == nil:

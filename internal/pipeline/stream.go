@@ -1,7 +1,12 @@
 package pipeline
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"hash"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -16,11 +21,35 @@ type dictationStream struct {
 	mu      sync.Mutex
 	session domain.StreamingSTTSession
 	pushed  int
+	digest  hash.Hash
+	format  domain.AudioFormat
+}
+
+// Hash PCM incrementally so confirming the selected track does not retain a second recording.
+func hashPCM(h hash.Hash, samples []float32) {
+	var block [4096]byte
+	for len(samples) > 0 {
+		n := min(len(samples), len(block)/4)
+		for i, v := range samples[:n] {
+			binary.LittleEndian.PutUint32(block[4*i:], math.Float32bits(v))
+		}
+		h.Write(block[:4*n])
+		samples = samples[n:]
+	}
+}
+
+func (s *dictationStream) matches(buf domain.AudioBuffer) bool {
+	if s.format != buf.Format || s.pushed != len(buf.Samples) {
+		return false
+	}
+	digest := sha256.New()
+	hashPCM(digest, buf.Samples)
+	return bytes.Equal(s.digest.Sum(nil), digest.Sum(nil))
 }
 
 func (c *Controller) startDictationStream(rec *recordingSession, engine domain.StreamingSTTEngine, samples <-chan domain.AudioChunk) *dictationStream {
 	ctx, stop := context.WithCancel(context.Background())
-	stream := &dictationStream{stop: stop, done: make(chan struct{})}
+	stream := &dictationStream{digest: sha256.New(), stop: stop, done: make(chan struct{})}
 	c.workersWg.Add(1)
 	go func() {
 		defer c.workersWg.Done()
@@ -67,11 +96,17 @@ func (c *Controller) startDictationStream(rec *recordingSession, engine domain.S
 				if !ok {
 					return
 				}
+				if stream.pushed > 0 && stream.format != chunk.Format {
+					stream.cancel()
+					return
+				}
 				if err := session.PushAudio(chunk); err != nil {
 					stream.cancel()
 					return
 				}
+				stream.format = chunk.Format
 				stream.pushed += len(chunk.Samples)
+				hashPCM(stream.digest, chunk.Samples)
 			}
 		}
 	}()
@@ -110,7 +145,7 @@ func (s *dictationStream) finish(ctx context.Context, buf domain.AudioBuffer) (d
 	s.mu.Lock()
 	session := s.session
 	s.mu.Unlock()
-	if session == nil || s.pushed != len(buf.Samples) || ctx.Err() != nil {
+	if session == nil || ctx.Err() != nil || !s.matches(buf) {
 		s.cancel()
 		return domain.Transcription{}, false
 	}

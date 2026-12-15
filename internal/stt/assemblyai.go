@@ -62,6 +62,8 @@ type assemblyTranscript struct {
 }
 
 func (e *AssemblyAI) Transcribe(ctx context.Context, audio domain.AudioBuffer, opts domain.TranscribeOptions) (domain.Transcription, error) {
+	ctx, cancel := context.WithTimeout(ctx, TranscriptionTimeout)
+	defer cancel()
 	base, headers, err := e.connection(ctx, opts.Config)
 	if err != nil {
 		return domain.Transcription{}, err

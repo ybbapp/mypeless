@@ -134,7 +134,6 @@ func (session *omlxStreamSession) preview(interval time.Duration) {
 		if lastSpeech == 0 || sent >= activeEnd || count*2 < rate || (count-sent)*5 < rate*2 || session.ctx.Err() != nil {
 			continue
 		}
-		sent = activeEnd
 		audio.Samples = append([]float32(nil), audio.Samples[:activeEnd]...)
 		ctx, cancel := context.WithTimeout(session.ctx, 8*time.Second)
 		result, err := session.transcribe(ctx, audio)
@@ -142,6 +141,7 @@ func (session *omlxStreamSession) preview(interval time.Duration) {
 		if err != nil || session.ctx.Err() != nil || strings.TrimSpace(result.Text) == "" {
 			continue
 		}
+		sent = activeEnd
 		changed := result.Text != session.last.Text
 		session.last, session.previewed = result, activeEnd
 		if changed && session.onPartial != nil {
@@ -174,8 +174,7 @@ func (session *omlxStreamSession) Finish(ctx context.Context) (domain.Transcript
 		return domain.Transcription{}, err
 	}
 	result := session.last
-	rate := audio.Format.SampleRate * audio.Format.Channels
-	if result.Text == "" || (activeAudioEnd(audio, lastSpeech)-session.previewed)*20 >= rate*3 {
+	if result.Text == "" || lastSpeech > session.previewed {
 		final, err := session.transcribe(ctx, audio)
 		if err != nil {
 			return domain.Transcription{}, err

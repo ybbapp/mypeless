@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/stt"
 )
 
 func (c *Controller) ComputeInfo() (domain.STTProvider, bool) {
@@ -63,7 +64,9 @@ func (c *Controller) RemoteCompute(ctx context.Context, req domain.ComputeReques
 		if c.deps.Vocabulary != nil {
 			opts.ContextualStrings = c.deps.Vocabulary.Hints(target)
 		}
-		trans, err := engine.Transcribe(ctx, *req.Audio, opts)
+		speechCtx, cancel := context.WithTimeout(ctx, stt.TranscriptionTimeout)
+		trans, err := engine.Transcribe(speechCtx, *req.Audio, opts)
+		cancel()
 		if err != nil {
 			return result, err
 		}

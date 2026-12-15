@@ -464,6 +464,8 @@ func renderInput(id uintptr, flags *uint32, timestamp unsafe.Pointer, _ uint32, 
 		m.renderErr = status
 		return status
 	}
+	// A successful render clears a transient callback failure.
+	m.renderErr = 0
 	m.mono = m.pcm.appendMono(m.mono[:0], m.input[:min(count, int(input.buffer.size/4))])
 	m.accept(m.mono)
 	return 0

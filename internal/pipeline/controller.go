@@ -80,7 +80,7 @@ type Controller struct {
 	capsuleLLM domain.LLMConfig
 
 	rec                *recordingSession
-	recStarting        bool
+	recStarting        *recordingStart
 	procActive         bool
 	procGen            uint64
 	procCancel         context.CancelFunc
@@ -287,7 +287,7 @@ func (c *Controller) handleHotkeyEvent(ctx context.Context, ev domain.HotkeyEven
 		switch ev.Mode {
 		case domain.HotkeyPTT, domain.HotkeyTranslate:
 			c.mu.Lock()
-			recording := c.rec != nil && !c.rec.stopping
+			recording := c.recStarting != nil || (c.rec != nil && !c.rec.stopping)
 			c.mu.Unlock()
 			if recording {
 				_ = c.StopRecording(ctx)
@@ -306,7 +306,7 @@ func (c *Controller) handleHotkeyEvent(ctx context.Context, ev domain.HotkeyEven
 		_ = c.SkipPolish(ctx)
 	case domain.HotkeyCancel:
 		c.mu.Lock()
-		recActive := c.rec != nil || c.procActive
+		recActive := c.recStarting != nil || c.rec != nil || c.procActive
 		c.mu.Unlock()
 
 		if recActive {

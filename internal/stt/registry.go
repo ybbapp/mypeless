@@ -7,6 +7,9 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
+// TranscriptionTimeout bounds a complete transcription, including provider polling.
+const TranscriptionTimeout = 2 * time.Minute
+
 type options struct {
 	client       *http.Client
 	pollInterval time.Duration
