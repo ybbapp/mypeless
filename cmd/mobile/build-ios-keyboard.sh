@@ -47,7 +47,11 @@ shared = prefix + '.com.ybbapp.mypeless.ime.config'
 allowed = ent.get('keychain-access-groups', [])
 if prefix + '.*' not in allowed and shared not in allowed:
     sys.exit('Provisioning profile does not allow the shared IME Keychain group')
-ent['keychain-access-groups'] = [app, shared]
+groups = []
+for g in ([prefix + '.*'] if prefix + '.*' in allowed else []) + list(allowed) + [app, shared]:
+    if g not in groups:
+        groups.append(g)
+ent['keychain-access-groups'] = groups
 path.write_bytes(plistlib.dumps(ent))
 PY
     codesign --force --sign "$identity" --entitlements "$work/entitlements.plist" --generate-entitlement-der "$bundle"
