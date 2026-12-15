@@ -30,7 +30,8 @@ const (
 // OMLX transcribes locally with open-source MLX speech models served by oMLX.
 type OMLX struct {
 	cloudEngine
-	homeDir func() (string, error)
+	homeDir        func() (string, error)
+	streamInterval time.Duration
 }
 
 // NewOMLX creates a local oMLX speech engine.
