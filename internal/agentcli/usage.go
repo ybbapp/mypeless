@@ -3,6 +3,7 @@ package agentcli
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -40,24 +41,120 @@ func number(parent object, keys ...string) int64 {
 	return 0
 }
 
-func progress(event object) string {
-	if value := text(event, "result", "text", "message", "content", "tool_name", "status"); value != "" {
-		return value
-	}
-	for _, key := range []string{"item", "message", "delta", "tool_call"} {
-		part := child(event, key)
-		if value := text(part, "text", "name", "tool", "content"); value != "" {
-			return value
+func toolLabel(block object) string {
+	name := text(block, "name", "tool", "tool_name", "type")
+	for _, input := range []object{child(block, "input"), child(block, "arguments"), child(block, "action"), block} {
+		if arg := text(input, "file_path", "path", "command", "pattern", "query", "url"); arg != "" {
+			if strings.EqualFold(name, "bash") {
+				name += ":"
+			}
+			return strings.TrimSpace(name + " " + arg)
 		}
-		blocks, _ := part["content"].([]any)
-		for _, block := range blocks {
-			item, _ := block.(object)
-			if value := text(item, "text", "name"); value != "" {
-				return value
+	}
+	return name
+}
+
+func eventLogs(event object) []LogEntry {
+	var logs []LogEntry
+	add := func(kind LogKind, value string) {
+		if strings.TrimSpace(value) != "" {
+			logs = append(logs, LogEntry{Kind: kind, Text: value})
+		}
+	}
+	blockLog := func(block object) {
+		switch text(block, "type") {
+		case "command_execution":
+			add(LogKindCommand, text(block, "command"))
+			if event["type"] == "item.completed" {
+				if result := strings.TrimSpace(text(block, "aggregated_output")); result != "" && result != text(block, "command") && len(result) <= 500 {
+					add(LogKindOutput, result)
+				}
+				if code, ok := block["exit_code"].(float64); ok && code != 0 {
+					add(LogKindError, fmt.Sprintf("exit %g", code))
+				}
+			}
+		case "file_change":
+			changes, _ := block["changes"].([]any)
+			for _, raw := range changes {
+				change, _ := raw.(object)
+				add(LogKindTool, strings.TrimSpace(text(change, "kind")+" "+text(change, "path")))
+			}
+		case "thinking", "thinking_delta", "reasoning":
+			add(LogKindThinking, text(block, "thinking", "text"))
+		case "mcp_tool_call", "web_search", "tool_use":
+			add(LogKindTool, toolLabel(block))
+		case "tool_result":
+			if block["is_error"] == true {
+				add(LogKindError, text(block, "content", "message", "error"))
+				parts, _ := block["content"].([]any)
+				for _, part := range parts {
+					item, _ := part.(object)
+					add(LogKindError, text(item, "text"))
+				}
+			}
+		default:
+			add(LogKindOutput, text(block, "text", "content", "name", "tool"))
+		}
+	}
+	switch text(event, "type") {
+	case "thread.started":
+		add(LogKindSystem, "Session started")
+	case "turn.started":
+		add(LogKindSystem, "Turn started")
+	case "turn.failed", "error":
+		message := text(child(event, "error"), "message")
+		if message == "" {
+			message = text(event, "message", "error", "type")
+		}
+		add(LogKindError, message)
+	case "system":
+		label := text(event, "message", "subtype")
+		if label == "init" || label == "" {
+			label = "Initialized"
+		}
+		if model := text(event, "model"); model != "" {
+			label += " · model " + model
+		}
+		add(LogKindSystem, label)
+	case "result":
+		kind := LogKindSystem
+		if event["is_error"] == true {
+			kind = LogKindError
+		}
+		label := text(event, "result", "message", "subtype")
+		if label == "" {
+			label = "Result received"
+		}
+		add(kind, label)
+	case "stream_event":
+		return eventLogs(child(event, "event"))
+	case "tool_result", "thinking", "tool_use", "text":
+		blockLog(event)
+	default:
+		for _, key := range []string{"item", "content_block", "delta", "tool_call"} {
+			if part := child(event, key); part != nil {
+				blockLog(part)
 			}
 		}
+		message := child(event, "message")
+		if message == nil {
+			message = event
+		}
+		blocks, _ := message["content"].([]any)
+		for _, raw := range blocks {
+			block, _ := raw.(object)
+			if event["type"] != "user" || block["type"] == "tool_result" {
+				blockLog(block)
+			}
+		}
+		if event["type"] == "user" && event["is_error"] == true && len(logs) == 0 {
+			add(LogKindError, text(message, "content", "message", "error"))
+		}
+		if len(logs) == 0 && event["type"] != "user" {
+			add(LogKindOutput, text(message, "result", "text", "message", "content", "tool_name", "status"))
+		}
 	}
-	return ""
+	return logs
 }
 
 func tokens(provider, model string, data object) pricing.TokenUsage {
@@ -89,7 +186,7 @@ func addUsage(total *pricing.TokenUsage, delta pricing.TokenUsage) {
 }
 
 type usageEvent struct {
-	display  string
+	logs     []LogEntry
 	model    string
 	details  []pricing.TokenUsage
 	reported float64
@@ -102,13 +199,13 @@ func parseEvent(provider, line string) usageEvent {
 		if strings.HasPrefix(raw, "[") && json.Valid([]byte(raw)) {
 			return usageEvent{}
 		}
-		return usageEvent{display: line}
+		return usageEvent{logs: []LogEntry{{Kind: LogKindOutput, Text: line}}}
 	}
 	var event object
 	if json.Unmarshal([]byte(raw), &event) != nil {
-		return usageEvent{}
+		return usageEvent{logs: []LogEntry{{Kind: LogKindOutput, Text: line}}}
 	}
-	parsed := usageEvent{display: progress(event), summary: event["type"] == "result"}
+	parsed := usageEvent{logs: eventLogs(event), summary: event["type"] == "result"}
 	parsed.reported, _ = event["total_cost_usd"].(float64)
 	for _, part := range []object{event, child(event, "session"), child(event, "message"), child(event, "payload"), child(event, "usage")} {
 		if parsed.model = text(part, "model", "model_id"); parsed.model != "" {
@@ -160,8 +257,12 @@ func parseEvent(provider, line string) usageEvent {
 
 func parseOutputLine(provider, line string) (string, *pricing.TokenUsage, float64) {
 	event := parseEvent(provider, line)
+	var display string
+	if len(event.logs) > 0 {
+		display = event.logs[0].Text
+	}
 	if len(event.details) == 0 && event.model == "" {
-		return event.display, nil, event.reported
+		return display, nil, event.reported
 	}
 	total := pricing.TokenUsage{Model: event.model}
 	var names []string
@@ -172,7 +273,7 @@ func parseOutputLine(provider, line string) (string, *pricing.TokenUsage, float6
 	if len(names) > 0 {
 		total.Model = strings.Join(names, ", ")
 	}
-	return event.display, &total, event.reported
+	return display, &total, event.reported
 }
 
 type usageTracker struct {
@@ -224,7 +325,7 @@ func newUsageTracker(provider, extra string) *usageTracker {
 	return tracker
 }
 
-func (tracker *usageTracker) consume(line string) string {
+func (tracker *usageTracker) consume(line string) []LogEntry {
 	event := parseEvent(tracker.provider, line)
 	if event.model != "" {
 		tracker.model = event.model
@@ -244,7 +345,7 @@ func (tracker *usageTracker) consume(line string) string {
 		addUsage(&total, detail)
 		tracker.byModel[detail.Model] = total
 	}
-	return event.display
+	return event.logs
 }
 
 func (tracker *usageTracker) estimate(ctx context.Context, catalog *pricing.Catalog, source string) (*pricing.TokenUsage, *pricing.CostEstimate) {

@@ -6,12 +6,52 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/pricing"
 )
+
+func TestStructuredEvents(t *testing.T) {
+	for _, test := range []struct {
+		line  string
+		kind  LogKind
+		value string
+	}{
+		{`{"type":"thread.started"}`, LogKindSystem, "Session started"},
+		{`{"type":"turn.started"}`, LogKindSystem, "Turn started"},
+		{`{"type":"item.started","item":{"type":"command_execution","command":"ls -la"}}`, LogKindCommand, "ls -la"},
+		{`{"type":"item.updated","item":{"type":"file_change","changes":[{"kind":"update","path":"polish.md"}]}}`, LogKindTool, "update polish.md"},
+		{`{"type":"item.completed","item":{"type":"reasoning","text":"plan"}}`, LogKindThinking, "plan"},
+		{`{"type":"item.completed","item":{"type":"agent_message","text":"done"}}`, LogKindOutput, "done"},
+		{`{"type":"item.started","item":{"type":"mcp_tool_call","tool":"Read","arguments":{"path":"a.md"}}}`, LogKindTool, "Read a.md"},
+		{`{"type":"item.started","item":{"type":"web_search","query":"abc"}}`, LogKindTool, "web_search abc"},
+		{`{"type":"turn.failed","error":{"message":"failed"}}`, LogKindError, "failed"},
+		{`{"type":"error","message":"offline"}`, LogKindError, "offline"},
+	} {
+		if logs := parseEvent("codex", test.line).logs; len(logs) != 1 || logs[0].Kind != test.kind || logs[0].Text != test.value {
+			t.Fatal(test.line, logs)
+		}
+	}
+	exit := parseEvent("codex", `{"type":"item.completed","item":{"type":"command_execution","command":"false","exit_code":1}}`)
+	if len(exit.logs) != 2 || exit.logs[1].Kind != LogKindError || exit.logs[1].Text != "exit 1" {
+		t.Fatal(exit)
+	}
+	for _, provider := range []string{"claude", "agy"} {
+		tracker := newUsageTracker(provider, "")
+		logs := tracker.consume(`{"type":"assistant","message":{"content":[{"type":"thinking","thinking":"checking"},{"type":"tool_use","name":"Read","input":{"file_path":"a.md"}},{"type":"tool_use","name":"Bash","input":{"command":"ls"}},{"type":"text","text":"ready"}]}}`)
+		logs = append(logs, tracker.consume(`{"type":"content_block_start","content_block":{"type":"tool_use","name":"Edit","input":{"path":"a.md"}}}`)...)
+		logs = append(logs, tracker.consume(`{"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}`)...)
+		logs = append(logs, tracker.consume(`{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":"oops"}]}}`)...)
+		logs = append(logs, tracker.consume(`{"type":"result","result":"done","total_cost_usd":0.25,"usage":{"input_tokens":12}}`)...)
+		want := []LogEntry{{Kind: LogKindThinking, Text: "checking"}, {Kind: LogKindTool, Text: "Read a.md"}, {Kind: LogKindTool, Text: "Bash: ls"}, {Kind: LogKindOutput, Text: "ready"}, {Kind: LogKindTool, Text: "Edit a.md"}, {Kind: LogKindOutput, Text: "ok"}, {Kind: LogKindError, Text: "oops"}, {Kind: LogKindSystem, Text: "done"}}
+		if !slices.Equal(logs, want) || tracker.reported != 0.25 || tracker.byModel[""].InputTokens != 12 {
+			t.Fatal(logs, tracker)
+		}
+	}
+}
 
 func TestOutputLine(t *testing.T) {
 	for line, want := range map[string]string{

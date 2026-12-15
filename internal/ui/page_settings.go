@@ -628,21 +628,8 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 	}
 	runStateSig := mygoui.NewSignal(&initRun)
 	historySig := mygoui.NewSignalFunc([]agentcli.MaintenanceRecord(nil), nil)
-	logsExpanded := mygoui.NewSignal(false)
-
-	getRunState := func() agentcli.RunState {
-		if ptr := runStateSig.Get(); ptr != nil {
-			return *ptr
-		}
-		return agentcli.RunState{Status: "idle"}
-	}
-	peekRunState := func() agentcli.RunState {
-		if ptr := runStateSig.Peek(); ptr != nil {
-			return *ptr
-		}
-		return agentcli.RunState{Status: "idle"}
-	}
-
+	consoleExpanded := mygoui.NewSignal(true)
+	diffExpanded := mygoui.NewSignal(false)
 	loadSummary := func(reload bool, notify bool) {
 		if s.opts.Profile == nil {
 			return
@@ -890,7 +877,7 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
 			mygoui.PrimaryButton(t(s.tr, lang, "settings.profile.launchAgent")).
 				Label(t(s.tr, lang, "settings.profile.launchAgent")).
-				Disabled(func() bool { return getRunState().Status == "running" }).
+				Disabled(func() bool { return runStateSig.Get().Status == "running" }).
 				OnClick(startMaintenance)
 			openBtn := mygoui.Button(t(s.tr, lang, "settings.profile.openDir")).
 				Label(t(s.tr, lang, "settings.profile.openDir")).
@@ -917,26 +904,13 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 			}
 		})
 
-		// Layer 2: Live Agent progress area (only visible while running or after completion)
 		mygoui.Show(func() bool {
-			st := getRunState().Status
-			return st == "running" || st == "succeeded" || st == "failed" || st == "cancelled"
-		}, func() {
-			mygoui.DynamicOn(func() string {
-				st := getRunState()
-				return fmt.Sprintf("%s|%s|%s|%s|%d|%d|%d|%s",
-					st.Status, st.AgentName, st.AgentProvider, st.LastLine,
-					st.RulesChanged, st.WordsChanged, len(st.LogLines), strings.Join(st.ChangedFiles, ","))
-			}, func(_ string) {
-				st := peekRunState()
-				renderAgentRunProgressStrip(s, lang, st, logsExpanded, func() {
-					if s.opts.AgentCLI != nil {
-						s.opts.AgentCLI.CancelRun()
-					}
-				})
-			})
-		})
-
+			switch runStateSig.Get().Status {
+			case "running", "succeeded", "failed", "cancelled":
+				return true
+			}
+			return false
+		}, func() { renderAgentConsole(s, lang, runStateSig, consoleExpanded, diffExpanded) })
 		// Layer 3: Scheduled maintenance + Maintenance history
 		mygoui.Divider()
 		mygoui.Row().Style(
@@ -1044,111 +1018,6 @@ func formatMaintenanceTimestamp(tr *i18n.Translator, lang domain.Language, at, n
 		return at.Format("01-02 15:04")
 	}
 	return at.Format("2006-01-02 15:04")
-}
-
-func renderAgentRunProgressStrip(s *appState, lang domain.Language, st agentcli.RunState, logsExpanded *mygoui.Signal[bool], onCancel func()) {
-	diffExpanded := mygoui.NewSignal(false)
-	var badgeText string
-	var tone badgeTone
-	switch st.Status {
-	case "running":
-		name := strings.TrimSpace(st.AgentName)
-		if name == "" && strings.TrimSpace(st.AgentProvider) != "" {
-			name = agentCLIProviderShortName(st.AgentProvider)
-		}
-		if name != "" {
-			badgeText = t(s.tr, lang, "settings.profile.runningWithAgent", name)
-		} else {
-			badgeText = t(s.tr, lang, "settings.profile.running")
-		}
-		tone = toneInfo
-	case "succeeded":
-		outcome, _ := maintenanceOutcome(s, lang, st.Record())
-		badgeText = t(s.tr, lang, "settings.profile.doneSummary", outcome)
-		tone = toneSuccess
-	case "cancelled":
-		badgeText = t(s.tr, lang, "settings.profile.doneCancelled")
-		tone = toneNeutral
-	default:
-		badgeText = t(s.tr, lang, "settings.profile.doneFailed")
-		tone = toneWarning
-	}
-
-	mygoui.Column().Style(subtleCardStyle, style.Gap(8)).Children(func() {
-		mygoui.Row().Style(
-			style.Direction(style.Horizontal),
-			style.Align(style.Center),
-			style.Justify(style.SpaceBetween),
-			style.Gap(8),
-			style.Wrap(true),
-		).Children(func() {
-			statusBadge(badgeText, tone)
-			if st.FallbackNote != "" {
-				statusBadge(st.FallbackNote, toneInfo)
-			}
-			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6)).Children(func() {
-				if len(st.Diffs) > 0 {
-					mygoui.Button(func() string {
-						if diffExpanded.Get() {
-							return t(s.tr, lang, "settings.profile.hideDiff")
-						}
-						return t(s.tr, lang, "settings.profile.showDiff")
-					}).Label(t(s.tr, lang, "settings.profile.showDiff")).OnClick(func() { diffExpanded.Set(!diffExpanded.Peek()) })
-				}
-				if len(st.LogLines) > 0 {
-					mygoui.Button(func() string {
-						if logsExpanded.Get() {
-							return t(s.tr, lang, "settings.profile.hideLogs")
-						}
-						return t(s.tr, lang, "settings.profile.showLogs")
-					}).Label(t(s.tr, lang, "settings.profile.toggleLogs")).OnClick(func() {
-						logsExpanded.Set(!logsExpanded.Peek())
-					})
-				}
-				if st.Status == "running" {
-					mygoui.Button(t(s.tr, lang, "settings.profile.stopAgent")).
-						Label(t(s.tr, lang, "settings.profile.stopAgent")).
-						Style(dangerButtonStyle).
-						OnClick(onCancel)
-				}
-			})
-		})
-
-		mygoui.Show(diffExpanded, func() { renderFileDiffs(s, lang, st.Diffs) })
-		if st.Status == "running" {
-			mygoui.ProgressBar(-1.0)
-			line := strings.TrimSpace(st.LastLine)
-			if line == "" {
-				line = t(s.tr, lang, "settings.profile.startingAgent")
-			}
-			mygoui.Text(line).Style(mutedTextStyle, style.MaxLines(1))
-		} else if len(st.ChangedFiles) > 0 {
-			mygoui.Text(t(s.tr, lang, "settings.profile.changedFiles", strings.Join(st.ChangedFiles, ", "))).Style(mutedTextStyle, style.MaxLines(2))
-		} else if st.Status == "failed" && strings.TrimSpace(st.LastLine) != "" {
-			mygoui.Text(strings.TrimSpace(st.LastLine)).Style(mutedTextStyle, style.MaxLines(1))
-		}
-
-		if len(st.LogLines) > 0 {
-			mygoui.Show(logsExpanded, func() {
-				tail := st.LogLines
-				if len(tail) > 12 {
-					tail = tail[len(tail)-12:]
-				}
-				mygoui.Column().Style(
-					style.Padding(8, 10),
-					style.Radius(6),
-					style.BorderWidth(1),
-					style.BorderColor(style.Palette.Border),
-					style.Background(style.Palette.Background),
-					style.Gap(2),
-				).Children(func() {
-					for _, line := range tail {
-						mygoui.Text(line).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted), style.MaxLines(1))
-					}
-				})
-			})
-		}
-	})
 }
 
 func renderMaintenanceHistoryRow(s *appState, lang domain.Language, rec agentcli.MaintenanceRecord, now time.Time) {

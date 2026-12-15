@@ -753,6 +753,59 @@ func TestSettingsV2PricingSource(t *testing.T) {
 	assertNoReactiveBugs(t, tt)
 }
 
+func consoleFixture() agentcli.RunState {
+	return agentcli.RunState{Status: "running", StartedAt: time.Now().Add(-8 * time.Second), AgentName: "Codex (codex)", AgentProvider: "codex", CommandLine: "$ codex exec --no-daemon --json <prompt>", Logs: []agentcli.LogEntry{
+		{Kind: agentcli.LogKindSystem, Text: "Starting Antigravity (agy) · ~/.mypeless"},
+		{Kind: agentcli.LogKindError, Text: "agy: start failed"},
+		{Kind: agentcli.LogKindFallback, Text: "agy → codex"},
+		{Kind: agentcli.LogKindCommand, Text: "codex exec --no-daemon --json <prompt>"},
+		{Kind: agentcli.LogKindSystem, Text: "Session started"},
+		{Kind: agentcli.LogKindTool, Text: "Read polish.md"},
+		{Kind: agentcli.LogKindThinking, Text: "检查近期听写记录，合并重复的词条。"},
+		{Kind: agentcli.LogKindCommand, Text: "wc -l vocabulary.md"},
+		{Kind: agentcli.LogKindOutput, Text: "  42 vocabulary.md"},
+		{Kind: agentcli.LogKindTool, Text: "update vocabulary.md"},
+	}}
+}
+
+func TestAgentConsoleScreenshots(t *testing.T) {
+	if os.Getenv("MYPELESS_UI_SHOTS") != "1" {
+		t.Skip("MYPELESS_UI_SHOTS=1")
+	}
+	const dir = "/tmp/mypeless-ui-shots"
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, theme := range []domain.Theme{domain.ThemeDark, domain.ThemeLight} {
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Theme = theme
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		opts := newTestOptions(ctrl, PageSettings, nil)
+		var state *appState
+		view := mygoui.NewTester(func() {
+			state = newAppState(ctrl, &i18n.Translator{}, opts, mygoui.Current())
+			applyWindowTheme(mygoui.Current(), theme)
+			fixture := consoleFixture()
+			mygoui.Column().Style(style.Padding(16), style.Background(style.Palette.Background), style.Height(style.Fill)).Children(func() {
+				mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
+					mygoui.Text("规则与词库").Style(sectionTitleStyle)
+					renderAgentConsole(state, domain.LanguageChinese, mygoui.NewSignal(&fixture), mygoui.NewSignal(true), mygoui.NewSignal(false))
+				})
+			})
+		}, 780, 368)
+		t.Cleanup(state.cancel)
+		view.Advance(200 * time.Millisecond)
+		assertNoReactiveBugs(t, view)
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, view.Image()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "agent-console-"+string(theme)+".png"), buf.Bytes(), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestSettingsV2AgentInAppProgressCancelAndHistory(t *testing.T) {
 	ctrl := newFakeController(true)
 	ctrl.SyncCommands = &fakeSyncCommands{ctrl: ctrl}
@@ -790,7 +843,8 @@ func TestSettingsV2AgentInAppProgressCancelAndHistory(t *testing.T) {
 		},
 	}
 
-	opts := newTestOptions(ctrl, PageSettings, nil)
+	var clipboard []string
+	opts := newTestOptions(ctrl, PageSettings, &clipboard)
 	opts.Profile = prof
 	opts.AgentCLI = agentSvc
 
@@ -812,20 +866,40 @@ func TestSettingsV2AgentInAppProgressCancelAndHistory(t *testing.T) {
 		agentSvc.mu.Lock()
 		started := len(agentSvc.runInAppCalls) == 1 && len(agentSvc.launchCalls) == 0
 		agentSvc.mu.Unlock()
-		return started && tt.HasText("● 正在维护（Pi (pi)）") && tt.HasText("停止")
+		return started && tt.HasText("▍ 运行中…") && tt.HasText("停止")
 	})
 
-	// 2. Stream live LastLine progress & expand logs.
-	agentSvc.emitProgress("Updating vocabulary.md with 5 terms...", "Reading history...", "Checking polish.md...")
-	waitFor(t, tt, "live progress line and log toggle shown", func() bool {
-		return tt.HasText("Updating vocabulary.md with 5 terms...") && tt.HasText("▸ 查看日志")
+	agentSvc.mu.Lock()
+	agentSvc.runState = consoleFixture()
+	agentSvc.publishRunLocked()
+	agentSvc.mu.Unlock()
+	waitFor(t, tt, "structured console", func() bool {
+		return tt.HasText("$ wc -l vocabulary.md") && tt.HasText("⚙ Read polish.md") && tt.HasText("💭 检查近期听写记录") && tt.HasText("↺ agy → codex") && tt.HasText("✗ agy: start failed")
 	})
-	if err := tt.Click("切换维护日志"); err != nil {
+	if err := tt.Click("复制"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "copy console", func() bool {
+		return len(clipboard) == 1 && strings.Contains(clipboard[0], "Starting Antigravity") && strings.HasSuffix(clipboard[0], "update vocabulary.md") && tt.HasText("已复制终端日志。")
+	})
+	if err := tt.Click("收起"); err != nil {
+		t.Fatal(err)
+	}
+	agentSvc.mu.Lock()
+	agentSvc.runState.Logs = nil
+	agentSvc.runState.CommandLine = "$ next"
+	agentSvc.mu.Unlock()
+	agentSvc.emitProgress("Updating vocabulary.md with 5 terms...", "Reading history...", "Checking polish.md...")
+	waitFor(t, tt, "collapsed during updates", func() bool { return tt.HasText("$ next") && tt.HasText("展开") && !tt.HasText("Reading history...") })
+	if err := tt.Click("展开"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "tail log lines expanded", func() bool {
-		return tt.HasText("▾ 收起日志") && tt.HasText("Reading history...")
+		return tt.HasText("收起") && tt.HasText("Reading history...")
 	})
+	if err := tt.Click("收起"); err != nil {
+		t.Fatal(err)
+	}
 
 	// 3. Click "停止" -> calls CancelRun() and shows cancelled state.
 	if err := tt.Click("停止"); err != nil {
@@ -846,7 +920,7 @@ func TestSettingsV2AgentInAppProgressCancelAndHistory(t *testing.T) {
 		agentSvc.mu.Lock()
 		n := len(agentSvc.runInAppCalls)
 		agentSvc.mu.Unlock()
-		return n == 2 && tt.HasText("● 正在维护（Pi (pi)）")
+		return n == 2 && tt.HasText("▍ 运行中…")
 	})
 
 	now := time.Date(2026, 12, 11, 14, 45, 0, 0, time.UTC)
@@ -902,6 +976,11 @@ func TestSettingsV2AgentInAppProgressCancelAndHistory(t *testing.T) {
 			return tt.HasText("scenes/chat.md") && tt.HasText("- old rule") && tt.HasText("+ new rule")
 		})
 		if label == "查看变更" {
+			agentSvc.mu.Lock()
+			agentSvc.runState.LogLines = []string{"late log"}
+			agentSvc.publishRunLocked()
+			agentSvc.mu.Unlock()
+			waitFor(t, tt, "diff retained", func() bool { return tt.HasText("late log") && tt.HasText("+ new rule") })
 			label = "收起变更"
 		} else if !tt.HasText("模型 gpt-6.3-astra · 匹配 openai/gpt-6.3-astra · 输入 12.4k（缓存读 10.1k / 写 90）· 输出 640 · 费用 $0.0124 · 缓存省 $0.0768") {
 			t.Fatal("missing price detail")

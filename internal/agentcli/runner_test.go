@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -48,6 +49,7 @@ func scriptRunner(t *testing.T, script string) (*Runner, domain.AgentCLIConfig, 
 		t.Fatal(err)
 	}
 	runner := NewManager().Runner()
+	runner.cmdFactory = exec.CommandContext
 	runner.HistoryPath = filepath.Join(dir, "history.json")
 	runner.timeout = 4 * time.Second
 	return runner, domain.AgentCLIConfig{Provider: "custom", Command: path, FallbackEnabled: new(false)}, LaunchRequest{WorkDir: dir, Prompt: prompt}
@@ -80,6 +82,9 @@ func TestRunFallback(t *testing.T) {
 			}
 			final := nextState(t, done)
 			if test.retry {
+				if !slices.ContainsFunc(final.Logs, func(entry LogEntry) bool { return entry.Kind == LogKindFallback && entry.Text == "codex → pi" }) {
+					t.Fatal(final.Logs)
+				}
 				if final.Status != "succeeded" || !slices.Equal(final.TriedAgents, []string{"codex", "pi"}) || final.FallbackNote != "codex → pi" || final.AgentProvider != "pi" {
 					t.Fatal(final)
 				}
@@ -170,11 +175,15 @@ echo other > ignored.txt`)
 		if state.FinishedAt.IsZero() {
 			continue
 		}
-		if state.Status != "succeeded" || state.Trigger != "manual" || !slices.Equal(progress, []string{"first", "second"}) || !slices.Equal(state.LogLines, progress) || state.WordsChanged != 1 || !slices.Equal(state.ChangedFiles, []string{"vocabulary.md"}) || state.Summary != "vocabulary.md" {
+		if state.Status != "succeeded" || state.Trigger != "manual" || !slices.Equal(progress, []string{"first", "second"}) || !slices.Equal(state.LogLines[2:], progress) || state.WordsChanged != 1 || !slices.Equal(state.ChangedFiles, []string{"vocabulary.md"}) || state.Summary != "vocabulary.md" {
 			t.Fatal(state, progress)
 		}
-		state.LogLines[0] = "mutated"
-		if runner.State().LogLines[0] != "first" {
+		if state.Logs[0].Kind != LogKindSystem || state.Logs[1].Kind != LogKindCommand || state.Logs[2].Kind != LogKindOutput || state.Logs[3].Kind != LogKindError || state.CommandLine != "$ agent <prompt>" || state.WorkDir != req.WorkDir {
+			t.Fatal(state)
+		}
+		state.LogLines[2] = "mutated"
+		state.Logs[2].Text = "mutated"
+		if runner.State().LogLines[2] != "first" || runner.State().Logs[2].Text != "first" {
 			t.Fatal("shared logs")
 		}
 		break
@@ -247,11 +256,54 @@ func TestMissingRunner(t *testing.T) {
 	}
 }
 
+func TestConsoleCommandAndControlCharacters(t *testing.T) {
+	if cleanConsoleText("^D\b\b{\"type\":\"turn.started\"}") != `{"type":"turn.started"}` {
+		t.Fatal("PTY prefix retained")
+	}
+	secret := strings.Repeat("秘密", 1000)
+	title := commandTitle([]string{"/bin/codex", "exec", "--no-daemon", "--json", "--key", "private", secret}, secret)
+	if title != "$ codex exec --no-daemon --json … <prompt>" {
+		t.Fatal(title)
+	}
+	if shouldUsePTY("custom", []string{"tool", "--output-format=json"}) || shouldUsePTY("pi", []string{"tool", "--json"}) {
+		t.Fatal("structured stream through PTY")
+	}
+	var state RunState
+	state.appendLog(LogKindOutput, "\x1b[32mhellx\bo\x1b[0m\r")
+	if state.LogLines[0] != "hello" {
+		t.Fatal(state)
+	}
+}
+
+func TestPTYCommandSelection(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("macOS script")
+	}
+	if _, err := os.Stat("/usr/bin/script"); err != nil {
+		t.Skip(err)
+	}
+	for _, provider := range []string{"pi", "opencode", "gemini", "custom"} {
+		runner := NewManager().Runner()
+		args := []string{"/fake/agent", "-p", prompt}
+		var output commandOutput
+		cmd := runner.command(t.Context(), provider, args, &output)
+		if cmd.Path != "/usr/bin/script" || !slices.Equal(cmd.Args[1:3], []string{"-q", "/dev/null"}) || !slices.Equal(cmd.Args[len(cmd.Args)-len(args):], args) {
+			t.Fatal(cmd.Args)
+		}
+		output.writer.Close()
+		output.reader.Close()
+		runner.cmdFactory = exec.CommandContext
+		if got := runner.command(t.Context(), provider, args, &commandOutput{}); !slices.Equal(got.Args, args) {
+			t.Fatal(got.Args)
+		}
+	}
+}
+
 func TestFailedBoundedLogs(t *testing.T) {
-	runner, cfg, req := scriptRunner(t, strings.Repeat("echo line\n", 60)+"echo "+strings.Repeat("字", 200)+"\nexit 2")
+	runner, cfg, req := scriptRunner(t, strings.Repeat("echo line\n", 320)+"echo "+strings.Repeat("字", 600)+"\nexit 2")
 	done := make(chan RunState, 1)
 	runner.Start(context.Background(), cfg, req, "manual", func(state RunState) { done <- state })
-	if state := nextState(t, done); state.Status != "failed" || len(state.LogLines) != 40 || state.Summary != strings.Repeat("字", 160) {
+	if state := nextState(t, done); state.Status != "failed" || len(state.LogLines) != 300 || len(state.Logs) != 300 || state.Summary != strings.Repeat("字", 500) {
 		t.Fatal(state)
 	}
 }
