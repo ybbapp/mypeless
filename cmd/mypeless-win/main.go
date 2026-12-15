@@ -205,25 +205,41 @@ func refreshHostScreen(ctx context.Context, bridge domain.NativeBridge, service 
 		if err != nil || len(rects) == 0 {
 			return
 		}
-		var maxW, maxH float64
-		for _, r := range rects {
-			if r.Primary {
-				maxW, maxH = r.Width, r.Height
-				break
-			}
-			if r.Width > maxW {
-				maxW = r.Width
-			}
-			if r.Height > maxH {
-				maxH = r.Height
+		var targetW, targetH float64
+		if len(rects) > 1 {
+			if cur, ok := bridge.(interface {
+				CursorPos(context.Context) (float64, float64, error)
+			}); ok {
+				if cx, cy, curErr := cur.CursorPos(ctx); curErr == nil {
+					for _, r := range rects {
+						if cx >= r.X && cx < r.X+r.Width && cy >= r.Y && cy < r.Y+r.Height {
+							targetW, targetH = r.Width, r.Height
+							break
+						}
+					}
+				}
 			}
 		}
-		if maxW > 0 && maxH > 0 {
-			service.SetHostScreen(int(maxW), int(maxH))
+		if targetW == 0 || targetH == 0 {
+			for _, r := range rects {
+				if r.Primary {
+					targetW, targetH = r.Width, r.Height
+					break
+				}
+				if r.Width > targetW {
+					targetW = r.Width
+				}
+				if r.Height > targetH {
+					targetH = r.Height
+				}
+			}
+		}
+		if targetW > 0 && targetH > 0 {
+			service.SetHostScreen(int(targetW), int(targetH))
 		}
 	}
 	update()
-	ticker := time.NewTicker(30 * time.Second)
+	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
 		select {
