@@ -1620,46 +1620,35 @@ func renderSettingsBasicsAndPermissions(s *appState, lang domain.Language) {
 }
 
 func renderSettingsAboutCard(s *appState, lang domain.Language) {
-	ver := s.appVersion()
-	if ver == "" && s.opts.Updater == nil {
+	if s.opts.Updater == nil {
 		return
 	}
-	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
-		mygoui.Text(t(s.tr, lang, "about.title")).Style(sectionTitleStyle)
-		mygoui.Row().Style(
-			style.Direction(style.Horizontal),
-			style.Align(style.Center),
-			style.Justify(style.SpaceBetween),
-			style.Gap(12),
-		).Children(func() {
-			mygoui.Column().Style(style.Gap(3)).Children(func() {
-				if ver != "" {
-					mygoui.Text(t(s.tr, lang, "about.currentVersion", ver)).Style(
-						style.FontSize(13.5),
-						style.FontWeight(style.Semibold),
-					)
+	mygoui.Row().Style(cardStyle, style.Align(style.Center), style.Gap(12)).Children(func() {
+		mygoui.Text(t(s.tr, lang, "about.title")).Style(sectionTitleStyle, style.Grow(1))
+		mygoui.Text(func() string {
+			snap := s.updateSnap.Get()
+			switch snap.Phase {
+			case updater.PhaseReadyToRestart:
+				return t(s.tr, lang, "update.ready", updateVersion(snap.TargetVersion))
+			case updater.PhaseIdle:
+				if snap.Manual {
+					return t(s.tr, lang, "about.upToDate")
 				}
-				if s.opts.Updater != nil {
-					mygoui.Text(func() string {
-						return TrayUpdateLabel(s.updateSnap.Get(), string(lang))
-					}).Style(mutedTextStyle)
+			case updater.PhaseError:
+				if snap.Manual {
+					return t(s.tr, lang, "update.failed")
 				}
-			})
-			if s.opts.Updater != nil {
-				mygoui.Button(func() string {
-					if s.updateSnap.Get().Phase == updater.PhaseReadyToRestart {
-						return t(s.tr, lang, "about.restartUpdate")
-					}
-					return t(s.tr, lang, "about.checkUpdate")
-				}).OnClick(func() {
-					if s.updateSnap.Peek().Phase == updater.PhaseReadyToRestart {
-						s.opts.Updater.RestartToApply()
-						return
-					}
-					s.opts.Updater.CheckNow()
-				})
+			case updater.PhaseChecking, updater.PhaseDownloading:
+				return TrayUpdateLabel(snap, string(lang))
 			}
-		})
+			return ""
+		}).Style(mutedTextStyle)
+		mygoui.Button(func() string {
+			if s.updateSnap.Get().Phase == updater.PhaseReadyToRestart {
+				return t(s.tr, lang, "about.restartUpdate")
+			}
+			return t(s.tr, lang, "about.checkUpdate")
+		}).OnClick(func() { runUpdateAction(s.opts.Updater) })
 	})
 }
 

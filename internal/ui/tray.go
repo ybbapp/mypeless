@@ -167,14 +167,9 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 		Label:  TrayUpdateLabel(actions.UpdateFeed.Snapshot(), string(initial.Settings.Language)),
 		Hidden: actions.Updater == nil,
 		Click: func(*mygo.MenuItem, *mygo.Window) {
-			if actions.Updater == nil {
-				return
+			if actions.Updater != nil {
+				runUpdateAction(actions.Updater)
 			}
-			if actions.Updater.Snapshot().Phase == updater.PhaseReadyToRestart {
-				actions.Updater.RestartToApply()
-				return
-			}
-			actions.Updater.CheckNow()
 		},
 	}
 	quitItem := &mygo.MenuItem{
@@ -209,14 +204,25 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 		iconTemplate = true
 	}
 
+	refresh := make(chan struct{}, 1)
+	requestRefresh := func() {
+		select {
+		case refresh <- struct{}{}:
+		default:
+		}
+	}
 	createTray := func(tip string) (*mygo.Tray, error) {
-		return mygo.NewTray(mygo.TrayOptions{
+		created, err := mygo.NewTray(mygo.TrayOptions{
 			ID:             "mypeless-tray",
 			Icon:           icon,
 			IconIsTemplate: iconTemplate,
 			ToolTip:        tip,
 			Menu:           menu,
 		})
+		if err == nil {
+			created.OnAppearanceChange(requestRefresh)
+		}
+		return created, err
 	}
 
 	if !view.Hidden {
@@ -255,9 +261,6 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 					recordItem.SetEnabled(next.RecordEnable)
 					historyItem.SetLabel(next.HistoryLabel)
 					settingsItem.SetLabel(next.PrefLabel)
-					if actions.Updater != nil {
-						updateItem.SetLabel(TrayUpdateLabel(actions.UpdateFeed.Snapshot(), string(snap.Settings.Language)))
-					}
 					quitItem.SetLabel(next.QuitLabel)
 
 					if next.Hidden {
@@ -291,38 +294,60 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 							return
 						}
 						tray = created
-						active = created
 						mu.Unlock()
 					}
-					active.SetToolTip(next.Tooltip)
+					requestRefresh()
 				}
 			}
 		}()
 	}
 
+	// Serialize appearance and update events without holding mu during native calls.
+	var updates <-chan updater.UpdateSnapshot
 	if actions.UpdateFeed != nil && actions.Updater != nil {
-		upCh := actions.UpdateFeed.Subscribe(ctx)
-		go func() {
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case upSnap, ok := <-upCh:
-					if !ok {
-						return
-					}
-					mu.Lock()
-					lang := current.Settings.Language
-					isQuitting := quitting
-					mu.Unlock()
-					if isQuitting {
-						return
-					}
-					updateItem.SetLabel(TrayUpdateLabel(upSnap, string(lang)))
-				}
-			}
-		}()
+		updates = actions.UpdateFeed.Subscribe(ctx)
 	}
+	requestRefresh()
+	go func() {
+		var previous *mygo.Tray
+		var badged, dark bool
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case _, ok := <-updates:
+				if !ok {
+					updates = nil
+					continue
+				}
+			case <-refresh:
+			}
+			mu.Lock()
+			active, snap := tray, current
+			mu.Unlock()
+			if active == nil {
+				continue
+			}
+			up := actions.UpdateFeed.Snapshot()
+			lang := snap.Settings.Language
+			updateItem.SetLabel(TrayUpdateLabel(up, string(lang)))
+			ready := up.Phase == updater.PhaseReadyToRestart
+			tip := computeTrayView(tr, snap).Tooltip
+			if ready {
+				tip += " — " + t(tr, lang, "update.ready", updateVersion(up.TargetVersion))
+			}
+			active.SetToolTip(tip)
+			isDark := ready && active.Dark()
+			if active != previous || ready != badged || dark != isDark {
+				data, template := trayUpdateIcon(icon, iconTemplate, ready, isDark)
+				if err := active.SetIcon(data, template); err != nil {
+					log.Printf("update tray icon: %v", err)
+					continue
+				}
+				previous, badged, dark = active, ready, isDark
+			}
+		}
+	}()
 
 	app.OnWillQuit(func(*mygo.QuitEvent) {
 		cancel()
@@ -342,9 +367,35 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 	return initialTray, nil
 }
 
+type updateActions interface {
+	Snapshot() updater.UpdateSnapshot
+	RestartToApply()
+	CheckNow()
+}
+
+func runUpdateAction(actions updateActions) {
+	switch actions.Snapshot().Phase {
+	case updater.PhaseReadyToRestart:
+		actions.RestartToApply()
+	case updater.PhaseChecking, updater.PhaseDownloading:
+		return
+	default:
+		actions.CheckNow()
+	}
+}
+
+func trayUpdateIcon(base []byte, template, ready, dark bool) ([]byte, bool) {
+	if !ready {
+		return base, template
+	}
+	return drawTrayIcon(true, dark), false
+}
+
 // defaultTrayIconPNG draws a crisp 32x32 anti-aliased monochrome template
 // Mypeless brand emblem ("M!") suitable for macOS menu bar Retina displays.
-func defaultTrayIconPNG() []byte {
+func defaultTrayIconPNG() []byte { return drawTrayIcon(false, false) }
+
+func drawTrayIcon(ready, dark bool) []byte {
 	const size = 32
 	img := image.NewNRGBA(image.Rect(0, 0, size, size))
 
@@ -421,11 +472,21 @@ func defaultTrayIconPNG() []byte {
 	const samples = 4
 	for y := range size {
 		for x := range size {
-			var cov float64
+			var cov, badge float64
 			for sy := range samples {
 				for sx := range samples {
 					px := float64(x) + (float64(sx)+0.5)/float64(samples)
 					py := float64(y) + (float64(sy)+0.5)/float64(samples)
+					if ready {
+						// Leave a transparent moat around the green dot.
+						r := math.Hypot(px-26, py-5)
+						if r <= 4 {
+							badge++
+						}
+						if r <= 5.5 {
+							continue
+						}
+					}
 					d := sdf(px, py)
 					if d <= -0.25 {
 						cov += 1.0
@@ -435,8 +496,14 @@ func defaultTrayIconPNG() []byte {
 				}
 			}
 			a := uint8(math.Round((cov / float64(samples*samples)) * 255.0))
-			if a > 0 {
-				img.SetNRGBA(x, y, color.NRGBA{A: a})
+			if badge > 0 {
+				img.SetNRGBA(x, y, color.NRGBA{0x34, 0xc7, 0x59, uint8(math.Round(badge * 255 / (samples * samples)))})
+			} else if a > 0 {
+				var ink uint8
+				if dark {
+					ink = 255
+				}
+				img.SetNRGBA(x, y, color.NRGBA{ink, ink, ink, a})
 			}
 		}
 	}

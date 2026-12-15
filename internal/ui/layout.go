@@ -211,37 +211,12 @@ func renderWorkspace(s *appState) {
 					})
 
 					if ver := s.appVersion(); ver != "" {
-						mygoui.Row().Style(
-							style.Direction(style.Horizontal),
-							style.Align(style.Center),
-							style.Justify(style.SpaceBetween),
-							style.Padding(0, 4),
-							style.Gap(6),
-						).Children(func() {
-							mygoui.Text("v"+ver).Style(
-								style.FontSize(11),
-								style.FontWeight(style.Medium),
-								style.TextColor(style.Palette.TextMuted),
-								style.SingleLine(true),
-							)
-							if s.opts.Updater != nil {
-								mygoui.Button(func() string {
-									if s.updateSnap.Get().Phase == updater.PhaseReadyToRestart {
-										return t(s.tr, lang, "about.restartUpdate")
-									}
-									return t(s.tr, lang, "about.checkUpdate")
-								}).Style(
-									style.FontSize(10.5),
-									style.Padding(2, 7),
-								).OnClick(func() {
-									if s.updateSnap.Peek().Phase == updater.PhaseReadyToRestart {
-										s.opts.Updater.RestartToApply()
-										return
-									}
-									s.opts.Updater.CheckNow()
-								})
-							}
-						})
+						mygoui.Text("v"+ver).Style(
+							style.FontSize(11),
+							style.FontWeight(style.Medium),
+							style.TextColor(style.Palette.TextMuted),
+							style.SingleLine(true),
+						)
 					}
 				})
 			})

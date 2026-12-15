@@ -74,11 +74,8 @@ func NewManager(opts Options) *Manager {
 	if opts.Backend == nil {
 		opts.Backend = MyGoBackend{}
 	}
-	if opts.InitialDelay == 0 {
-		opts.InitialDelay = 8 * time.Second
-	}
 	if opts.Interval <= 0 {
-		opts.Interval = 30 * time.Minute
+		opts.Interval = 10 * time.Minute
 	}
 	return &Manager{opts: opts, wake: make(chan struct{}, 1), snap: UpdateSnapshot{CurrentVersion: opts.CurrentVersion}}
 }
@@ -161,7 +158,8 @@ func (manager *Manager) RestartToApply() {
 func (manager *Manager) run(ctx context.Context) {
 	timer := time.NewTimer(manager.opts.InitialDelay)
 	defer timer.Stop()
-	backoff := time.Minute
+	const initialBackoff = 30 * time.Second
+	backoff := initialBackoff
 	for {
 		select {
 		case <-ctx.Done():
@@ -185,7 +183,7 @@ func (manager *Manager) run(ctx context.Context) {
 			delay = min(delay, backoff)
 			backoff = min(2*backoff, manager.opts.Interval)
 		} else {
-			backoff = time.Minute
+			backoff = initialBackoff
 		}
 		timer.Reset(delay)
 	}
@@ -228,7 +226,7 @@ func (manager *Manager) check(ctx context.Context, snap UpdateSnapshot) UpdateSn
 		}
 	}
 	switch {
-	case snap.Incompatible || CompareSemver(health.LatestAppVersion, opts.CurrentVersion) > 0 || (snap.TargetVersion != "" && snap.Err == nil):
+	case snap.Incompatible || (snap.TargetVersion != "" && snap.Err == nil):
 		snap.Phase = PhaseUpdateRequired
 	case snap.Err != nil:
 		snap.Phase = PhaseError

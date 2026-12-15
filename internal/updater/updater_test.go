@@ -80,15 +80,10 @@ func TestAutomaticUpdate(t *testing.T) {
 		})
 		manager.Start(t.Context())
 		manager.Start(t.Context())
-		manager.RestartToApply()
-		time.Sleep(7 * time.Second)
-		if manager.Snapshot().Phase != PhaseIdle {
-			t.Fatal("checked before startup delay")
-		}
-		time.Sleep(time.Second)
 		synctest.Wait()
 		snap := manager.Snapshot()
-		if snap.Phase != PhaseDownloading || snap.Percent != 45 || snap.Downloaded != 90 || snap.Total != 200 || snap.TargetVersion != "0.2.0" {
+		manager.RestartToApply()
+		if snap.Manual || snap.Phase != PhaseDownloading || snap.Percent != 45 || snap.Downloaded != 90 || snap.Total != 200 || snap.TargetVersion != "0.2.0" {
 			t.Fatal(snap)
 		}
 		for range 30 {
@@ -98,7 +93,7 @@ func TestAutomaticUpdate(t *testing.T) {
 		close(fake.block)
 		synctest.Wait()
 		snap = manager.Snapshot()
-		if snap.Phase != PhaseReadyToRestart || snap.ReleaseNotes != "fixes" || snap.TargetVersion != "0.2.0" || fake.restarts != 0 {
+		if snap.Manual || snap.Phase != PhaseReadyToRestart || snap.ReleaseNotes != "fixes" || snap.TargetVersion != "0.2.0" || fake.restarts != 0 {
 			t.Fatal(snap)
 		}
 		manager.CheckNow()
@@ -116,13 +111,13 @@ func TestRetryBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fake := &fakeBackend{failures: 2}
 		manager := NewManager(Options{Backend: fake})
-		manager.Start(t.Context())
 		manager.CheckNow()
+		manager.Start(t.Context())
 		synctest.Wait()
 		if snap := manager.Snapshot(); snap.Phase != PhaseError || !snap.Manual || snap.Err == nil {
 			t.Fatal(snap)
 		}
-		time.Sleep(2 * time.Minute)
+		time.Sleep(30 * time.Second)
 		synctest.Wait()
 		if snap := manager.Snapshot(); snap.Phase != PhaseError || snap.Manual || fake.installs != 2 {
 			t.Fatal(snap, fake)
@@ -165,7 +160,7 @@ func TestHealthWithoutUpdater(t *testing.T) {
 			fake := &fakeBackend{disabled: true}
 			manager := NewManager(Options{Backend: fake, Client: client, BaseURL: "https://example.invalid/", CurrentVersion: "0.1.0", CurrentProtocol: 1})
 			manager.Start(t.Context())
-			time.Sleep(31 * time.Minute)
+			time.Sleep(10 * time.Minute)
 			synctest.Wait()
 			snap := manager.Snapshot()
 			if (snap.Phase == PhaseUpdateRequired) != test.required || snap.Incompatible != test.incompatible || snap.TargetVersion != test.target || snap.Err != nil || calls != 2 || fake.checks != 0 {
@@ -198,4 +193,25 @@ func TestProtocolMismatch(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBackoffCap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fake := &fakeBackend{checkErr: errors.New("offline")}
+		manager := NewManager(Options{Backend: fake})
+		manager.Start(t.Context())
+		synctest.Wait()
+		for i, seconds := range []int{30, 60, 120, 240, 480, 600, 600} {
+			time.Sleep(time.Duration(seconds)*time.Second - time.Nanosecond)
+			synctest.Wait()
+			if fake.checks != i+1 {
+				t.Fatalf("early retry %d", i)
+			}
+			time.Sleep(time.Nanosecond)
+			synctest.Wait()
+			if fake.checks != i+2 || manager.Snapshot().Manual {
+				t.Fatalf("expected silent retry after %ds", seconds)
+			}
+		}
+	})
 }

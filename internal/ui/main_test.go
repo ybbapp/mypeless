@@ -17,6 +17,7 @@ import (
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
+	"github.com/ybbapp/mypeless/internal/updater"
 )
 
 type fakeController struct {
@@ -2516,4 +2517,44 @@ func TestSettingsSaveHistoryAudioToggle(t *testing.T) {
 	})
 
 	assertNoReactiveBugs(t, tt)
+}
+
+func TestVersionDisplayInMainSidebarAndSettings(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageEnglish
+	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts.AppVersion = "v0.2.5"
+	opts.Updater = updater.NewManager(updater.Options{})
+	tester := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 2200)
+	if !tester.HasText("v0.2.5") || tester.HasText("Check for Updates") {
+		t.Fatal(tester.Texts())
+	}
+	if err := tester.Click(i18n.T(domain.LanguageEnglish, "settings.basicAndPermissions")); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(strings.Join(tester.Texts(), " "), "v0.2.5") != 1 || !tester.HasText("Check for Updates") {
+		t.Fatal(tester.Texts())
+	}
+}
+
+func TestReadySettingsAfterBannerDismissal(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageEnglish
+	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts.Updater = updater.NewManager(updater.Options{})
+	opts.UpdateFeed = NewUpdateFeed()
+	opts.UpdateFeed.Publish(updater.UpdateSnapshot{Phase: updater.PhaseReadyToRestart, CurrentVersion: "0.2.5", TargetVersion: "0.2.6"})
+	tester := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 2200)
+	if err := tester.Click("Later"); err != nil {
+		t.Fatal(err)
+	}
+	if tester.HasText("Restart to update") {
+		t.Fatal("banner still visible")
+	}
+	if err := tester.Click("Hotkeys & Permissions"); err != nil {
+		t.Fatal(err)
+	}
+	if !tester.HasText("Restart to Update") || !tester.HasText("Update v0.2.6 has been downloaded.") {
+		t.Fatal(tester.Texts())
+	}
 }

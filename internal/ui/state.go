@@ -77,9 +77,9 @@ func (f *UpdateFeed) Subscribe(ctx context.Context) <-chan updater.UpdateSnapsho
 	}
 	f.mu.Lock()
 	f.subs[ch] = struct{}{}
-	cur := f.current
+	// Seed the buffered channel before a concurrent Publish can fill it.
+	ch <- f.current
 	f.mu.Unlock()
-	ch <- cur
 	go func() {
 		<-ctx.Done()
 		f.mu.Lock()
