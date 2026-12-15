@@ -17,10 +17,27 @@ func usagePrice(state *appState, lang domain.Language, cost float64, local, unkn
 	if local {
 		return t(state.tr, lang, "usage.local")
 	}
+	if unknown && cost > 0 {
+		return "≥" + usd(cost)
+	}
 	if unknown && cost == 0 {
 		return t(state.tr, lang, "usage.unknown")
 	}
 	return usd(cost)
+}
+
+func usageTotal(label usageLabel, data *domain.UsageSummary) string {
+	if data.UnpricedCalls > 0 && data.MonthCostUSD == 0 {
+		return label("unknown")
+	}
+	price := fmt.Sprintf("$%.2f", data.MonthCostUSD)
+	if data.MonthCostUSD > 0 && data.MonthCostUSD < 0.01 {
+		price = usd(data.MonthCostUSD)
+	}
+	if data.UnpricedCalls > 0 {
+		return "≥" + price
+	}
+	return price
 }
 
 func renderUsageCard(state *appState, lang domain.Language) {
@@ -59,7 +76,7 @@ func renderUsageCard(state *appState, lang domain.Language) {
 					if data == nil {
 						return ""
 					}
-					text := label("summary", fmt.Sprintf("$%.2f", data.MonthCostUSD), compactTokens(data.TotalTokens))
+					text := label("summary", usageTotal(label, data), compactTokens(data.TotalTokens))
 					if data.AvgTokensPerSec > 0 {
 						text += fmt.Sprintf(" · %.1f tok/s", data.AvgTokensPerSec)
 					}
@@ -108,7 +125,7 @@ func renderUsageBody(state *appState, lang domain.Language, label usageLabel, su
 		mygoui.Show(expanded, func() {
 			mygoui.DynamicOn(summary.Get, func(data *domain.UsageSummary) {
 				for _, event := range data.Recent {
-					price := usagePrice(state, lang, event.CostUSD, event.LocalFree, !event.PricingMatched)
+					price := usagePrice(state, lang, event.CostUSD, event.LocalFree, event.Unpriced())
 					mygoui.Column().Style(style.Gap(4), style.Padding(9, 12), style.Radius(8), style.Background(currentTokens().CardSubtleBg)).Children(func() {
 						mygoui.Text(fmt.Sprintf("%s   ·   %s   ·   %s", event.CreatedAt.Format("01/02 15:04"), label(string(event.Feature)), event.Model)).Style(smallLabelStyle)
 						tokens := t(state.tr, lang, "settings.profile.tokens", event.InputTokens, event.CacheReadTokens, event.CacheWriteTokens, event.OutputTokens)
@@ -188,7 +205,7 @@ func renderUsageHero(label usageLabel, data *domain.UsageSummary) {
 			return
 		}
 		mygoui.Row().Style(style.Align(style.Center), style.Gap(10), style.Wrap(true)).Children(func() {
-			mygoui.Text(label("estimate", fmt.Sprintf("$%.2f", data.MonthCostUSD))).Style(style.FontSize(19), style.FontWeight(style.Semibold))
+			mygoui.Text(label("estimate", usageTotal(label, data))).Style(style.FontSize(19), style.FontWeight(style.Semibold))
 			if data.MonthCostUSD == 0 && data.LocalCalls == data.TotalCalls30d {
 				statusBadge(label("local"), toneSuccess)
 			}

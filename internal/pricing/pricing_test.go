@@ -109,3 +109,26 @@ func TestDiskCache(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestOfflineModelRates(t *testing.T) {
+	status := CatalogStatus{SourceURL: DefaultSourceURL}
+	for _, tc := range []struct{ provider, model, id string }{
+		{"custom", "models/GPT-4o-mini-2024-07-18", "openai/gpt-4o-mini"},
+		{"claude", "anthropic/claude-sonnet-4.6@20260217", "anthropic/claude-sonnet-4-6"},
+		{"gemini", "models/gemini-2.5-flash-001", "google/gemini-2.5-flash"},
+		{"deepseek", "deepseek-v4-pro:latest", "deepseek/deepseek-v4-pro"},
+		{"dashscope", "Qwen/Qwen-Plus-2025-04-28", "alibaba/qwen-plus"},
+		{"openrouter", "openai/gpt-4o-mini-2024-07-18:nitro", "openrouter/openai/gpt-4o-mini"},
+	} {
+		price, id, ok := status.Lookup(tc.provider, tc.model)
+		if !ok || id != tc.id || price.Input <= 0 || price.LocalFree {
+			t.Error(tc, id, price)
+		}
+	}
+	if _, _, ok := status.Lookup("openai", "gpt-4o-nano"); ok {
+		t.Fatal("matched wrong tier")
+	}
+	if _, _, ok := (CatalogStatus{SourceURL: "custom"}).Lookup("openai", "gpt-4o-mini"); ok {
+		t.Fatal("custom source inherited default prices")
+	}
+}

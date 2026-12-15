@@ -35,6 +35,10 @@ func usageTester(test *testing.T, theme domain.Theme) (*mygoui.Tester, *fakeCont
 	ctrl := newFakeController(true)
 	ctrl.snap.Settings.Language = domain.LanguageChinese
 	ctrl.snap.Settings.Theme = theme
+	entry := &ctrl.history[0]
+	entry.LLMFeature = domain.UsageFeaturePolish
+	entry.LLMInputTokens, entry.LLMOutputTokens = 100, 24
+	entry.LLMTokensPerSec, entry.LLMCostUSD = 48, 0.0000264
 	opts := newTestOptions(ctrl, PageHistory, nil)
 	initialRevision := ctrl.Snapshot().LibraryRevision
 	opts.UsageSummary = func(ctx context.Context, now time.Time, limit int) (domain.UsageSummary, error) {
@@ -53,13 +57,13 @@ func usageTester(test *testing.T, theme domain.Theme) (*mygoui.Tester, *fakeCont
 		}
 		data.AvgDurationMS = 823
 		for index, feature := range []domain.UsageFeature{domain.UsageFeaturePolish, domain.UsageFeatureLivePolish, domain.UsageFeatureTranslate, domain.UsageFeatureMaintenance} {
-			data.ByFeature = append(data.ByFeature, domain.FeatureUsageSummary{Feature: feature, Calls: []int{54, 40, 27, 7}[index], InputTokens: []int64{430000, 250000, 220000, 100000}[index], AvgTokensPerSec: []float64{51.8, 48.2, 35.6, 29.4}[index], LocalFree: index < 2, CostUSD: []float64{0, 0, 0.35, 0.56}[index]})
+			data.ByFeature = append(data.ByFeature, domain.FeatureUsageSummary{Feature: feature, Calls: []int{54, 40, 27, 7}[index], InputTokens: []int64{430000, 250000, 220000, 100000}[index], AvgTokensPerSec: []float64{51.8, 48.2, 35.6, 29.4}[index], LocalFree: index == 1, CostUSD: []float64{0.07, 0, 0.28, 0.56}[index]})
 		}
 		data.Recent = []domain.UsageEvent{{CreatedAt: now, Feature: domain.UsageFeaturePolish, Model: "example-local", InputTokens: 810, CacheReadTokens: 40, OutputTokens: 30, DurationMS: 750, TokensPerSec: 40, LocalFree: true}}
 		return data, nil
 	}
 	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1050)
-	waitFor(test, view, "usage summary", func() bool { return view.HasText("近 30 天估算费用 $0.91") && view.HasText("Slack") })
+	waitFor(test, view, "usage summary", func() bool { return view.HasText("近 30 天 API 预估费用 $0.91") && view.HasText("Slack") })
 	return view, ctrl
 }
 
@@ -68,7 +72,7 @@ func TestHistoryUsage(test *testing.T) {
 	if view.HasText("已为你省下") || view.HasText("缓存省") || view.HasText("Polish") || !slices.Contains(view.Texts(), "润色") {
 		test.Fatal(view.Texts())
 	}
-	for _, text := range []string{"用量与费用", "累计 1.0M tokens · 128 次 AI 处理", "平均 42.5 tok/s · 首字 186 ms", "近 7 天 Token 趋势", "近 7 天活跃 6 天", "12/5", "12/6", "12/7", "12/8", "12/9", "12/10", "今天", "近 30 天 Token 构成", "本地免费 68%", "云端缓存 20%", "云端计费 12%", "今日费用", "今日 63.4k tok", "$0.5100", "$0.7400", "$0.9100", "42.5 tok/s", "缓存命中 32%", "极速响应", "听写润色", "实时流式润色", "翻译", "规则整理", "$1.00"} {
+	for _, text := range []string{"用量与费用", "累计 1.0M tokens · 128 次 AI 处理", "平均 42.5 tok/s · 首字 186 ms", "近 7 天 Token 趋势", "近 7 天活跃 6 天", "12/5", "12/6", "12/7", "12/8", "12/9", "12/10", "今天", "近 30 天 Token 构成", "本地免费 68%", "云端缓存 20%", "云端计费 12%", "今日费用", "今日 63.4k tok", "$0.5100", "$0.7400", "$0.9100", "42.5 tok/s", "缓存命中 32%", "极速响应", "听写润色", "实时流式润色", "翻译", "Agent 文档与笔记整理", "$0.0700", "$0.5600", "听写润色 · 124 tok · 48 tok/s · API 预估 $0.000026", "$1.00"} {
 		if !view.HasText(text) {
 			test.Fatal(text, view.Texts())
 		}
@@ -114,7 +118,7 @@ func TestHistoryUsageInteractions(test *testing.T) {
 	ctrl.mu.Unlock()
 	waitFor(test, view, "refreshed cost", func() bool { return view.HasText("近 30 天 $1.25") })
 	view.Key(0, mygoui.KeyEscape)
-	waitFor(test, view, "expanded", func() bool { return view.HasText("近 30 天估算费用 $1.25") })
+	waitFor(test, view, "expanded", func() bool { return view.HasText("近 30 天 API 预估费用 $1.25") })
 	click("每日预算")
 	click("$2.00")
 	waitFor(test, view, "budget rollback", func() bool { return view.HasText("设置保存失败") && view.HasText("$1.00") })

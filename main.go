@@ -19,7 +19,6 @@ import (
 	"github.com/ybbapp/mypeless/internal/native"
 	"github.com/ybbapp/mypeless/internal/phonemic"
 	"github.com/ybbapp/mypeless/internal/pipeline"
-	"github.com/ybbapp/mypeless/internal/pricing"
 	"github.com/ybbapp/mypeless/internal/profile"
 	"github.com/ybbapp/mypeless/internal/screen"
 	"github.com/ybbapp/mypeless/internal/storage"
@@ -206,18 +205,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	historyPlayer := audio.NewPlayer()
 	omlxMgr := stt.NewOMLXManager(secrets)
 	agentRunner.OnUsage = func(state agentcli.RunState) {
-		record := state.Record()
-		event := domain.UsageEvent{CreatedAt: state.FinishedAt, Feature: domain.UsageFeatureMaintenance, Trigger: state.Trigger, Provider: state.AgentProvider, DurationMS: record.DurationMS, TokensPerSec: record.TokensPerSec}
-		var usage pricing.TokenUsage
-		var cost pricing.CostEstimate
-		if state.Usage != nil {
-			usage = *state.Usage
-			event.Model = usage.Model
-		}
-		if state.Cost != nil {
-			cost = *state.Cost
-		}
-		pricing.ApplyUsage(&event, usage, cost)
+		event := state.UsageEvent()
 		if _, err := store.RecordUsage(context.WithoutCancel(ctx), event); err != nil {
 			log.Printf("record maintenance usage: %v", err)
 		}

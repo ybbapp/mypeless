@@ -19,6 +19,7 @@ type TokenUsage struct {
 }
 
 type CostEstimate struct {
+	Partial         bool    `json:"partial,omitempty"`
 	InputUSD        float64 `json:"inputUsd,omitempty"`
 	CacheReadUSD    float64 `json:"cacheReadUsd,omitempty"`
 	CacheWriteUSD   float64 `json:"cacheWriteUsd,omitempty"`
@@ -104,49 +105,57 @@ func parse(data []byte) ([]entry, error) {
 	return entries, nil
 }
 
-var suffix = regexp.MustCompile(`(?:[-:](?:20\d\d-?\d\d(?:-?\d\d)?|latest|preview|exp|beta))+$`)
-var digits = regexp.MustCompile(`\d+`)
-var separators = strings.NewReplacer(".", "-", " ", "-")
+var suffix = regexp.MustCompile(`(?:[-:@](?:20\d\d-?\d\d(?:-?\d\d)?|latest|preview|exp|beta|turbo|001|nitro|floor))+$`)
+var separators = strings.NewReplacer(".", "-", " ", "-", "_", "-")
 
 func basename(name string) string { return name[strings.LastIndexByte(name, '/')+1:] }
 func normalize(name string) string {
-	return separators.Replace(suffix.ReplaceAllString(name, ""))
+	name = separators.Replace(suffix.ReplaceAllString(name, ""))
+	for _, family := range []string{"sonnet-", "opus-", "haiku-"} {
+		if strings.HasPrefix(name, family) {
+			return "claude-" + name
+		}
+	}
+	return name
 }
 
-func similarity(query, candidate string) int {
-	if query == "" || candidate == "" || !slices.Equal(digits.FindAllString(query, -1), digits.FindAllString(candidate, -1)) {
-		return 0
-	}
-	if strings.Contains("-"+query+"-", "-"+candidate+"-") || strings.Contains("-"+candidate+"-", "-"+query+"-") {
-		return 2000 + min(len(query), len(candidate))
-	}
-	parts := strings.Split(query, "-")
-	other := strings.Split(candidate, "-")
-	slices.Sort(parts)
-	slices.Sort(other)
-	parts, other = slices.Compact(parts), slices.Compact(other)
-	common := 0
-	word := false
-	for _, part := range parts {
-		if slices.Contains(other, part) {
-			common++
-			if part != "" && digits.ReplaceAllString(part, "") != "" {
-				word = true
+func providerHintFor(hint, base string) string {
+	switch hint {
+	case "claude":
+		return "anthropic"
+	case "gemini":
+		return "google"
+	case "qwen", "dashscope":
+		return "alibaba"
+	case "openrouter.ai":
+		return "openrouter"
+	case "", "custom", "openai-compatible":
+		for _, pair := range [][2]string{{"gpt-", "openai"}, {"claude-", "anthropic"}, {"gemini-", "google"}, {"deepseek-", "deepseek"}, {"qwen", "alibaba"}} {
+			if strings.HasPrefix(base, pair[0]) {
+				return pair[1]
 			}
 		}
 	}
-	if word && 3*common >= len(parts)+len(other) {
-		return 1000 * common / (len(parts) + len(other) - common)
-	}
-	return 0
+	return hint
 }
 
 func (status CatalogStatus) Lookup(providerHint, modelID string) (ModelPrice, string, bool) {
 	hint, name := strings.ToLower(strings.TrimSpace(providerHint)), strings.ToLower(strings.TrimSpace(modelID))
-	if hint == "omlx" || hint == "ollama" {
+	if hint == "omlx" || hint == "ollama" || strings.HasPrefix(name, "ollama/") || strings.HasPrefix(name, "omlx/") {
 		return ModelPrice{LocalFree: true}, modelID, true
 	}
+	if strings.HasPrefix(name, "openrouter/") {
+		hint = "openrouter"
+		name = strings.TrimPrefix(name, "openrouter/")
+	}
+	if strings.HasSuffix(name, ":free") && hint == "openrouter" {
+		return ModelPrice{}, name, true
+	}
 	base := basename(name)
+	hint = providerHintFor(hint, base)
+	if len(status.entries) == 0 && (status.SourceURL == "" || status.SourceURL == DefaultSourceURL) {
+		status.entries = fallbackEntries
+	}
 	if base == "" {
 		return ModelPrice{}, "", false
 	}
@@ -169,14 +178,13 @@ func (status CatalogStatus) Lookup(providerHint, modelID string) (ModelPrice, st
 			continue
 		case normalized == item.normalized:
 			score = 30000
-		case best < 30000:
-			score = similarity(normalized, item.normalized)
 		}
 		if score == 0 {
 			continue
 		}
 		if hint != "" && item.provider == hint {
-			score += 100
+			// Prefer the selected provider even when its model has a dated suffix.
+			score += 28000
 		}
 		if score > best {
 			best, match = score, item

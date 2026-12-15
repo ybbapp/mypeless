@@ -14,7 +14,15 @@ import (
 	"github.com/ybbapp/mypeless/internal/pricing"
 )
 
-func usd(value float64) string { return fmt.Sprintf("$%.4f", value) }
+func usd(value float64) string {
+	if value > 0 && value < 0.000001 {
+		return "<$0.000001"
+	}
+	if value > 0 && value < 0.0001 {
+		return fmt.Sprintf("$%.6f", value)
+	}
+	return fmt.Sprintf("$%.4f", value)
+}
 func compactTokens(value int64) string {
 	if value >= 1000000 {
 		return fmt.Sprintf("%.1fM", float64(value)/1000000)
@@ -30,6 +38,9 @@ func maintenancePrice(s *appState, lang domain.Language, rec agentcli.Maintenanc
 	}
 	if rec.Cost.LocalFree {
 		return t(s.tr, lang, "settings.profile.localFree")
+	}
+	if rec.Cost.Partial {
+		return "≥" + usd(rec.Cost.TotalUSD)
 	}
 	return usd(rec.Cost.TotalUSD)
 }
