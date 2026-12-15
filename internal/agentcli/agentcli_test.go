@@ -87,9 +87,33 @@ func TestMissingAndRemoved(t *testing.T) {
 	checkMissing(true)
 }
 
+func TestNoTerminal(t *testing.T) {
+	manager := fake(fstest.MapFS{"bin/pi": {Mode: 0755}})
+	got := manager.Launch(context.Background(), domain.AgentCLIConfig{}, LaunchRequest{})
+	if got != (LaunchResult{FallbackCopy: true, Reason: "no_terminal"}) {
+		t.Fatal(got)
+	}
+}
+
+func TestHerdrWithoutOptionalFields(t *testing.T) {
+	manager := fake(fstest.MapFS{"bin/herdr-app": {Mode: 0755}})
+	var got []string
+	manager.execRunner = func(ctx context.Context, path string, args ...string) error {
+		got = args
+		return nil
+	}
+	if err := manager.open(context.Background(), "herdr", []string{"/bin/pi"}, LaunchRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []string{"do", "tab.new", `{"argv":["/bin/pi"],"focus":true}`}) {
+		t.Fatal(got)
+	}
+}
+
 func TestTerminals(t *testing.T) {
 	t.Setenv("TMPDIR", t.TempDir())
 	files := fstest.MapFS{"bin/pi": {Mode: 0755}, "bin/herdr-app": {Mode: 0755}, "Applications/Ghostty.app": {Mode: fs.ModeDir}, "Applications/iTerm.app": {Mode: fs.ModeDir}}
+	files["System/Applications/Utilities/Terminal.app"] = &fstest.MapFile{Mode: fs.ModeDir}
 	manager := fake(files)
 	req := LaunchRequest{Title: "任务", WorkDir: "/tmp/a'b", Prompt: prompt}
 	for _, terminal := range []string{"herdr", "ghostty", "iterm", "terminal"} {
@@ -104,8 +128,8 @@ func TestTerminals(t *testing.T) {
 				}
 				called = true
 				if terminal == "herdr" {
-					encoded, _ := json.Marshal([]string{"/bin/pi", prompt})
-					if path != "/bin/herdr-app" || !slices.Equal(args, []string{"do", "tab.new", "--argv", string(encoded), "--name", req.Title, "--folder", req.WorkDir}) {
+					encoded, _ := json.Marshal(map[string]any{"argv": []string{"/bin/pi", prompt}, "focus": true, "name": req.Title, "folder": req.WorkDir})
+					if path != "/bin/herdr-app" || !slices.Equal(args, []string{"do", "tab.new", string(encoded)}) {
 						t.Fatal(path, args)
 					}
 					return nil

@@ -121,11 +121,10 @@ func (manager Manager) detect(ctx context.Context, cfg domain.AgentCLIConfig, li
 			}
 		}
 	}
-	for _, terminal := range []string{"ghostty", "iterm"} {
+	for _, terminal := range []string{"ghostty", "iterm", "terminal"} {
 		if info, err := manager.statFn(apps[terminal]); err == nil && info.IsDir() {
 			det.AvailableTerminals = append(det.AvailableTerminals, terminal)
 		}
 	}
-	det.AvailableTerminals = append(det.AvailableTerminals, "terminal")
 	return det
 }

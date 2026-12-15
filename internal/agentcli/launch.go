@@ -35,6 +35,9 @@ func (manager Manager) Launch(ctx context.Context, cfg domain.AgentCLIConfig, re
 	if !ok {
 		return LaunchResult{FallbackCopy: true, Reason: "not_installed"}
 	}
+	if len(det.AvailableTerminals) == 0 {
+		return LaunchResult{FallbackCopy: true, Reason: "no_terminal"}
+	}
 	terminal := cfg.Terminal
 	if !slices.Contains(det.AvailableTerminals, terminal) {
 		terminal = det.AvailableTerminals[0]
@@ -60,18 +63,18 @@ func (manager Manager) open(ctx context.Context, terminal string, argv []string,
 		}
 	}
 	if terminal == "herdr" {
-		encoded, err := json.Marshal(argv)
+		payload := map[string]any{"argv": argv, "focus": true}
+		if req.Title != "" {
+			payload["name"] = req.Title
+		}
+		if req.WorkDir != "" {
+			payload["folder"] = req.WorkDir
+		}
+		encoded, err := json.Marshal(payload)
 		if err != nil {
 			return err
 		}
-		args := []string{"do", "tab.new", "--argv", string(encoded)}
-		if req.Title != "" {
-			args = append(args, "--name", req.Title)
-		}
-		if req.WorkDir != "" {
-			args = append(args, "--folder", req.WorkDir)
-		}
-		return manager.execRunner(ctx, manager.resolve("herdr-app"), args...)
+		return manager.execRunner(ctx, manager.resolve("herdr-app"), "do", "tab.new", string(encoded))
 	}
 	var script strings.Builder
 	script.WriteString("#!/bin/sh\n/bin/rm -f \"$0\"\n")
