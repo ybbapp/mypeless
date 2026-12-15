@@ -35,6 +35,7 @@ type app struct {
 	recording, starting                   bool
 	recent                                []string
 	hostsMeta                             map[string]recentHost
+	ime                                   imeState
 	scanner                               *camera.Camera
 	scanPending                           bool
 	cancel                                context.CancelFunc
@@ -99,8 +100,12 @@ func Open() {
 	if data, err := mygo.Secrets.Get("mobile-recent-meta"); err == nil {
 		_ = json.Unmarshal(data, &remote.hostsMeta)
 	}
-	go func() { _, _ = identity() }()
+	selected, _ := mygo.Secrets.Get("mobile-ime-host")
+	remote.ime.selected = string(selected)
 	remote.window = mygo.NewWindow(mygo.WindowOptions{Title: "Mypeless Remote", Content: ui.View(remote.view)})
+	remote.ime.updates = make(chan imeUpdate, 1)
+	go remote.writeIME(remote.ime.updates)
+	remote.syncIME()
 	if len(remote.recent) > 0 {
 		remote.link.Set(remote.recent[0])
 		remote.pair()
@@ -167,6 +172,8 @@ func Open() {
 		}
 	})
 	mygo.App.OnQuit(func() {
+		close(remote.ime.updates)
+		remote.ime.updates = nil
 		offAudio()
 		offTwo()
 		offPower()
@@ -187,6 +194,7 @@ type recentHost struct {
 	HostName    string `json:"hostName,omitempty"`
 	OS          string `json:"os,omitempty"`
 	ConnectedIP string `json:"connectedIP,omitempty"`
+	ComputePort int    `json:"computePort,omitempty"`
 }
 
 func normalizeHostOS(raw, hostName string) string {
@@ -220,6 +228,7 @@ func (remote *app) currentRoomLink() string {
 func (remote *app) remember(link string) {
 	remote.recent = slices.DeleteFunc(remote.recent, func(value string) bool { return value == link })
 	remote.recent = append([]string{link}, remote.recent[:min(5, len(remote.recent))]...)
+	remote.syncIME()
 	data, _ := json.Marshal(remote.recent)
 	if remote.window != nil {
 		go mygo.Secrets.Set("mobile-recent", data)
@@ -228,6 +237,7 @@ func (remote *app) remember(link string) {
 
 func (remote *app) removeRecent(link string) {
 	remote.recent = slices.DeleteFunc(remote.recent, func(value string) bool { return value == link })
+	remote.syncIME()
 	if remote.hostsMeta != nil {
 		delete(remote.hostsMeta, link)
 	}
@@ -251,6 +261,9 @@ func (remote *app) rememberHostMeta(hostName, rawOS, ip string) {
 		remote.hostsMeta = make(map[string]recentHost)
 	}
 	meta := remote.hostsMeta[link]
+	if remote.info.ComputePort != 0 || meta.ComputePort == 0 {
+		meta.ComputePort = computePort(remote.info.ComputePort)
+	}
 	if trimmed := strings.TrimSpace(hostName); trimmed != "" {
 		meta.HostName = trimmed
 	}
@@ -260,7 +273,11 @@ func (remote *app) rememberHostMeta(hostName, rawOS, ip string) {
 	if trimmed := strings.TrimSpace(ip); trimmed != "" {
 		meta.ConnectedIP = trimmed
 	}
+	if remote.hostsMeta[link] == meta {
+		return
+	}
 	remote.hostsMeta[link] = meta
+	remote.syncIME()
 	if remote.window != nil {
 		data, _ := json.Marshal(remote.hostsMeta)
 		go mygo.Secrets.Set("mobile-recent-meta", data)
@@ -413,6 +430,7 @@ func (remote *app) receive(message event) {
 			}
 		}
 	case "host-info":
+		message.ComputePort = computePort(message.ComputePort)
 		remote.info = message
 		ip := message.ConnectedIP
 		if ip == "" && len(message.LocalIPs) > 0 {

@@ -25,6 +25,14 @@ class RemoteInput : MyGoPlugin {
     private var keepAlive = false
     private var askedNotifications = false
 
+    private fun saveIMEConfig(config: JSONObject) {
+        val edit = PluginHost.context.getSharedPreferences("mypeless_ime_config", android.content.Context.MODE_PRIVATE).edit()
+        if (config.optString("ip").isEmpty()) edit.remove("config") else edit.putString("config", config.toString())
+        edit.apply()
+    }
+
+    private fun loadIMEConfig() = readIMEConfig(PluginHost.context)
+
     private fun updateService() {
         val context = PluginHost.context
         val intent = Intent(context, KeepAliveService::class.java).putExtra("mic", recorder != null)
@@ -34,6 +42,8 @@ class RemoteInput : MyGoPlugin {
     override fun call(method: String, args: JSONObject, reply: PluginReply) {
         try {
             when (method) {
+                "saveIMEConfig" -> saveIMEConfig(args)
+                "loadIMEConfig" -> return reply.success(loadIMEConfig())
                 "observe" -> PluginHost.activity?.let { activity ->
                     val window = activity.window
                     val original = window.callback
@@ -93,7 +103,7 @@ class RemoteInput : MyGoPlugin {
                     val perms = if (Build.VERSION.SDK_INT >= 24) activity.requestDragAndDropPermissions(event) else null
                     val uris = ArrayList<Uri>()
                     for (i in 0 until clip.itemCount) {
-                        clip.getItemAt(i)?.uri?.let { uris.add(it) }
+                        clip.getItemAt(i)?.uri?.takeIf { it.scheme == "content" }?.let { uris.add(it) }
                     }
                     if (uris.isEmpty()) {
                         perms?.release()
@@ -102,7 +112,7 @@ class RemoteInput : MyGoPlugin {
                     Thread {
                         try {
                             for (uri in uris) {
-                                stageAndEmitDroppedUri(uri)
+                                runCatching { stageAndEmitDroppedUri(uri) }
                             }
                         } finally {
                             perms?.release()

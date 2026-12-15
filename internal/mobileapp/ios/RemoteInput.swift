@@ -21,9 +21,12 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private var callMuted = false
     private var endingProgrammatically = false
     private var mutingProgrammatically = false
+    private var bridge: IMERecorder?
 
     override init() {
         super.init()
+        NotificationCenter.default.addObserver(self, selector: #selector(checkBridge), name: UIApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(cancelBridge), name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(interruption(_:)),
             name: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance())
     }
@@ -216,9 +219,76 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
 
     // MARK: - MyGoPlugin
 
+    private func saveIMEConfig(_ config: [String: Any]) throws {
+        try IMEStore.save((config["ip"] as? String ?? "").isEmpty ? nil : config)
+    }
+
+    private func loadIMEConfig() -> [String: Any]? { IMEStore.load() }
+
+    @objc private func checkBridge() {
+        guard UIApplication.shared.applicationState == .active, let root = PluginHost.window?.rootViewController,
+              root.presentedViewController == nil, let config = loadIMEConfig(),
+              let request = IMEStore.take("request", within: 90), request == config["deviceID"] as? String else { return }
+        let prompt = UIAlertController(title: "键盘语音输入", message: "音频将发送到 \(config["hostName"] as? String ?? "Mac") 处理。", preferredStyle: .alert)
+        prompt.addAction(UIAlertAction(title: "取消", style: .cancel))
+        prompt.addAction(UIAlertAction(title: "开始录音", style: .default) { _ in
+            AVAudioSession.sharedInstance().requestRecordPermission { allowed in
+                DispatchQueue.main.async {
+                    guard allowed, !self.recording, self.activeCallUUID == nil, UIApplication.shared.applicationState == .active else {
+                        self.bridgeMessage("请允许麦克风访问并关闭通话保活后重试")
+                        return
+                    }
+                    self.releaseEngine()
+                    let recorder = IMERecorder()
+                    self.bridge = recorder
+                    do { try recorder.start() } catch {
+                        self.cancelBridge()
+                        self.bridgeMessage("无法启动麦克风")
+                        return
+                    }
+                    let alert = UIAlertController(title: "录音中 · 最长 60 秒", message: nil, preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in self.cancelBridge() })
+                    alert.addAction(UIAlertAction(title: "停止并发送", style: .default) { _ in
+                        guard self.bridge === recorder else { return }
+                        let audio = recorder.stop()
+                        self.cancelBridge()
+                        IMECompute().send(config, audio: audio) { result in
+                            guard let result, (try? IMEStore.save(["value": result, "time": Date().timeIntervalSince1970], account: "result")) != nil else {
+                                self.bridgeMessage("语音处理失败，请检查 Mac 连接")
+                                return
+                            }
+                            self.bridgeMessage("请返回原应用，在键盘上点「插入录音结果」。")
+                        }
+                    })
+                    root.present(alert, animated: true)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak recorder, weak alert] in
+                        if let recorder, self.bridge === recorder { recorder.stop(); alert?.title = "录音已停止" }
+                    }
+                }
+            }
+        })
+        root.present(prompt, animated: true)
+    }
+
+    @objc private func cancelBridge() {
+        guard let recorder = bridge else { return }
+        recorder.stop()
+        bridge = nil
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        try? updateAudio()
+    }
+
+    private func bridgeMessage(_ message: String) {
+        let alert = UIAlertController(title: "键盘语音输入", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "好", style: .default))
+        PluginHost.window?.rootViewController?.present(alert, animated: true)
+    }
+
     func call(_ method: String, _ args: [String: Any], _ reply: @escaping PluginReply) {
         do {
             switch method {
+            case "saveIMEConfig": try saveIMEConfig(args)
+            case "loadIMEConfig": return reply(.success(loadIMEConfig()))
             case "observe": observe()
             case "keepScreenOn": UIApplication.shared.isIdleTimerDisabled = args["enabled"] as? Bool == true
             case "keepAlive":
@@ -238,7 +308,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             case "setCallMuted":
                 syncCallMuted(args["muted"] as? Bool == true)
             case "start":
-                guard !interrupted else { throw PluginFailure("Interrupted") }
+                guard !interrupted, bridge == nil else { throw PluginFailure("Interrupted") }
                 recording = true
                 if activeCallUUID != nil {
                     if callAudioActive {
@@ -264,11 +334,12 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                     try? updateAudio()
                 }
             }
-            reply(.failure(PluginFailure("Microphone")))
+            reply(.failure(PluginFailure(method == "saveIMEConfig" ? "Keychain" : "Microphone")))
         }
     }
 
     private func observe() {
+        checkBridge()
         guard let view = PluginHost.window else { return }
         guard observed !== view else { return }
         observed = view
@@ -455,6 +526,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     }
 
     private func updateAudio() throws {
+        guard bridge == nil else { return }
         guard activeCallUUID == nil else {
             if callAudioActive {
                 try startEngineForCallKit()
@@ -489,25 +561,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     }
 
     private func installTap(_ audio: AVAudioEngine) throws {
-        let input = audio.inputNode
-        let source = input.outputFormat(forBus: 0)
-        guard source.sampleRate > 0, source.channelCount > 0,
-              let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false),
-              let converter = AVAudioConverter(from: source, to: target) else { throw PluginFailure("Format") }
-        input.installTap(onBus: 0, bufferSize: 960, format: source) { buffer, _ in
-            let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * 16000 / source.sampleRate)) + 32
-            guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return }
-            var supplied = false
-            let result = converter.convert(to: output, error: nil) { _, status in
-                if supplied { status.pointee = .noDataNow; return nil }
-                supplied = true
-                status.pointee = .haveData
-                return buffer
-            }
-            if result != .error, output.frameLength > 0, let samples = output.int16ChannelData {
-                let data = Data(bytes: samples[0], count: Int(output.frameLength) * 2)
-                PluginHost.emit("remoteinput", "pcm", ["data": data.base64EncodedString()])
-            }
+        try IMERecorder.installTap(audio) { data in
+            PluginHost.emit("remoteinput", "pcm", ["data": data.base64EncodedString()])
         }
         tapped = true
     }
