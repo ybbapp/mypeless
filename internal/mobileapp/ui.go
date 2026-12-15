@@ -602,19 +602,13 @@ func (remote *app) actions() {
 				s.Width(s.Fill), s.MinHeight(86), s.MaxHeight(124), s.Radius(14), s.FontSize(15),
 			)
 			ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Align(s.Center), s.Margin(2, 0, 6, 0), s.NoShrink(true)).Children(func() {
-				button("收起", func() {
-					remote.setTools("")
-					remote.clearModifiers()
-					remote.pad.haptic.Selection()
-					remote.refresh()
-				}).Style(s.Height(40), s.Basis(64), s.Grow(0), s.Radius(12), s.FontSize(14))
 				button("传图/文件", func() {
 					remote.setTools("传图/文件")
 					remote.pad.haptic.Selection()
-				}).Style(s.Height(40), s.Basis(86), s.Grow(0), s.Radius(12), s.FontSize(13))
+				}).Style(s.Height(40), s.Basis(92), s.Grow(0), s.Radius(12), s.FontSize(13))
 				ui.Spacer()
 				button("发送", send).Style(
-					s.Height(40), s.Basis(96), s.Grow(0), s.Radius(12), s.FontSize(15),
+					s.Height(40), s.Basis(104), s.Grow(0), s.Radius(12), s.FontSize(15),
 					s.Background(accent), s.TextColor(s.RGB(255, 255, 255)),
 				)
 			})
