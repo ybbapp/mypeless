@@ -2960,6 +2960,10 @@ html.remote-active .page-header {
   grid-template-columns: 1.35fr repeat(3, 1fr);
 }
 
+.micro-row-delete {
+  grid-template-columns: 1.25fr repeat(5, 1fr);
+}
+
 .micro-sep {
   width: 1px;
   height: 1.25rem;
@@ -3002,6 +3006,24 @@ html.remote-active .page-header {
 .micro-btn:active {
   background: var(--key-bg-active);
   transform: scale(0.94);
+}
+
+[data-key-repeat="true"] {
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+[data-key-repeat="true"][data-repeating="true"] {
+  background: var(--key-bg-active);
+  border-color: var(--accent);
+  color: var(--accent);
+  transform: scale(0.94);
+}
+
+.micro-btn-danger {
+  color: var(--danger);
 }
 
 .core-actions {

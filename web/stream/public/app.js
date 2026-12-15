@@ -37,6 +37,7 @@ import {
   buildSwitchHostMessage,
   computePixelShift,
   createBlackoutFullscreenController,
+  createKeyRepeater,
   createWakeLockController,
   deriveBlackoutState,
   deriveControlBanner,
@@ -191,6 +192,7 @@ const microStripEl = el('micro-strip');
 const microMainEl = el('micro-main');
 const microMediaEl = el('micro-media');
 const microSpacesEl = el('micro-spaces');
+const microDeleteEl = el('micro-delete');
 const mediaToggleBtn = el('media-toggle');
 const spacesToggleBtn = el('spaces-toggle');
 const coreActionsEl = el('core-actions');
@@ -480,6 +482,7 @@ function applyControlState(current, { state, notice }) {
   if (changed) {
     syncMicrophone(current);
     if (!state.isController) {
+      backspaceRepeater.stop();
       dropQueue = [];
       inputCoalescer.clear();
       trackpad.forceReleaseDrag();
@@ -946,13 +949,15 @@ function resetScreenState() {
 }
 
 function setMicroPanel(panel = 'none') {
-  const next = panel === 'media' || panel === 'spaces' ? panel : 'none';
+  const next = panel === 'media' || panel === 'spaces' || panel === 'delete' ? panel : 'none';
   microStripEl.dataset.expanded = next;
   microMainEl.hidden = next !== 'none';
   microMediaEl.hidden = next !== 'media';
   microSpacesEl.hidden = next !== 'spaces';
+  if (microDeleteEl) microDeleteEl.hidden = next !== 'delete';
   mediaToggleBtn.setAttribute('aria-expanded', String(next === 'media'));
   spacesToggleBtn.setAttribute('aria-expanded', String(next === 'spaces'));
+  backspaceBtn?.setAttribute('aria-expanded', String(next === 'delete'));
 }
 
 function syncDictationAndCaptionSkip(vm = lastCaptionVm) {
@@ -1499,6 +1504,7 @@ function enterBlackout() {
   }, OLED_SHIFT_INTERVAL_MS);
 
   document.documentElement.classList.add('oled-blackout');
+  backspaceRepeater.stop();
   setSettingsOpen(false);
   setKeyboardOpen(false);
   trackpad.forceReleaseDrag();
@@ -2788,6 +2794,88 @@ appsListEl.addEventListener('click', event => {
   }
 });
 
+const backspaceBtn = el('key-backspace');
+let activeRepeatBtn = null;
+let activeRepeatPointerId = null;
+let suppressedRepeatClickBtn = null;
+const backspaceRepeater = createKeyRepeater({
+  onFire(payload, { initial, count }) {
+    if (!payload?.key) return false;
+    if (!sendControl(buildKeyMessage(payload.key, payload.mods ?? []))) {
+      return false;
+    }
+    if (initial || count % 3 === 0) {
+      haptics.selectionTick();
+    }
+    return true;
+  },
+  onStateChange(repeating) {
+    if (activeRepeatBtn) {
+      activeRepeatBtn.dataset.repeating = repeating ? 'true' : 'false';
+      if (!repeating) {
+        activeRepeatBtn = null;
+      }
+    }
+  },
+});
+
+function stopKeyRepeat({ openDeletePanel = false } = {}) {
+  const prevBtn = activeRepeatBtn;
+  activeRepeatPointerId = null;
+  backspaceRepeater.stop();
+  if (prevBtn) prevBtn.dataset.repeating = 'false';
+  if (openDeletePanel && prevBtn?.dataset.openDeletePanel === 'true' && controlState.isController) {
+    setMicroPanel('delete');
+  }
+}
+
+function readRepeatPayload(btn) {
+  const key = btn?.dataset?.remoteKey ?? '';
+  const modsAttr = btn?.dataset?.remoteMods ?? '';
+  const mods = modsAttr ? modsAttr.split(',').filter(Boolean) : [];
+  return { key, mods };
+}
+
+remoteWorkspaceEl.addEventListener('pointerdown', event => {
+  const repeatBtn = event.target.closest('[data-key-repeat="true"]');
+  if (!repeatBtn) return;
+  if (event.button !== undefined && event.button !== 0) return;
+  event.preventDefault();
+  stopKeyRepeat();
+  suppressedRepeatClickBtn = repeatBtn;
+  activeRepeatBtn = repeatBtn;
+  activeRepeatPointerId = event.pointerId ?? null;
+  if (event.pointerId != null) {
+    try {
+      repeatBtn.setPointerCapture?.(event.pointerId);
+    } catch {
+      // Synthetic or unsupported pointer capture can safely fall back to window release.
+    }
+  }
+  if (!backspaceRepeater.start(readRepeatPayload(repeatBtn))) {
+    activeRepeatBtn = null;
+    activeRepeatPointerId = null;
+  }
+});
+
+const handleRepeatEnd = (event, cancelled = false) => {
+  if (!activeRepeatBtn) return;
+  if (activeRepeatPointerId !== null && event?.pointerId != null && event.pointerId !== activeRepeatPointerId) {
+    return;
+  }
+  stopKeyRepeat({ openDeletePanel: !cancelled });
+};
+
+remoteWorkspaceEl.addEventListener('pointerup', event => handleRepeatEnd(event, false));
+remoteWorkspaceEl.addEventListener('pointercancel', event => handleRepeatEnd(event, true));
+remoteWorkspaceEl.addEventListener('lostpointercapture', event => handleRepeatEnd(event, true));
+remoteWorkspaceEl.addEventListener('contextmenu', event => {
+  if (event.target.closest('[data-key-repeat="true"]')) {
+    event.preventDefault();
+  }
+});
+window.addEventListener('blur', () => stopKeyRepeat());
+
 remoteWorkspaceEl.addEventListener('click', event => {
   const toggleBtn = event.target.closest('[data-micro-toggle]');
   if (toggleBtn) {
@@ -2805,9 +2893,20 @@ remoteWorkspaceEl.addEventListener('click', event => {
     return;
   }
 
+  if (event.target.closest('[data-delete-clear="true"]')) {
+    if (sendControl(buildKeyMessage('a', ['cmd'])) && sendControl(buildKeyMessage('backspace', []))) {
+      haptics.impactMedium();
+    }
+    return;
+  }
+
   const keyBtn = event.target.closest('[data-remote-key]');
   if (keyBtn) {
     const key = keyBtn.dataset.remoteKey;
+    if (keyBtn.dataset.keyRepeat === 'true' && keyBtn === suppressedRepeatClickBtn) {
+      suppressedRepeatClickBtn = null;
+      return;
+    }
     const modsAttr = keyBtn.dataset.remoteMods ?? '';
     const presetMods = modsAttr ? modsAttr.split(',').filter(Boolean) : [];
     const inKbdDock = Boolean(keyBtn.closest('#kbd-dock'));
@@ -2819,6 +2918,9 @@ remoteWorkspaceEl.addEventListener('click', event => {
         haptics.impactMedium();
       } else {
         haptics.selectionTick();
+      }
+      if (keyBtn.dataset.openDeletePanel === 'true') {
+        setMicroPanel('delete');
       }
     }
     if (inKbdDock) {
@@ -3058,6 +3160,7 @@ if (media) void listMics().catch(() => {});
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') {
+    backspaceRepeater.stop();
     wakeLockController.handleVisibilityChange(false);
     trackpad.forceReleaseDrag();
     inputCoalescer.clear();

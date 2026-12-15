@@ -369,6 +369,19 @@ func (remote *app) actions() {
 			button("相册", func() { remote.transfer(true) })
 			button("文件", func() { remote.transfer(false) })
 		})
+	case "删除":
+		row(func() {
+			remote.repeatKeyButton("del-char", "⌫", "backspace", false)
+			remote.repeatKeyButton("del-word", "删词", "backspace", false, "opt")
+			remote.repeatKeyButton("del-line", "删行", "backspace", false, "cmd")
+			remote.repeatKeyButton("del-fwd", "⌦", "delete", false)
+			button("清空", func() {
+				remote.lastActivity = remote.now()
+				remote.pad.send(command{Type: "key", Key: "a", Modifiers: []string{"cmd"}})
+				remote.pad.send(command{Type: "key", Key: "backspace"})
+				remote.pad.haptic.Medium()
+			})
+		})
 	case "音量":
 		row(func() {
 			for index, action := range []string{"play-pause", "vol-down", "vol-up", "mute"} {
@@ -395,7 +408,7 @@ func (remote *app) actions() {
 		toggle("桌面")
 		toggle("音量")
 		toggle("传图/文件").Style(s.Basis(74), s.Grow(0))
-		key("⌫", "backspace")
+		remote.backspaceButton()
 		key("Esc", "escape")
 		key("⌘Z", "z", "cmd")
 		toggle("⌨")
@@ -411,6 +424,67 @@ func (remote *app) actions() {
 			primary("语音输入", remote.startVoice)
 		}
 		button("回车", func() { remote.pad.send(command{Type: "key", Key: "enter"}); remote.pad.haptic.Success() }).Style(s.Height(62), s.Radius(21))
+	})
+}
+
+func (remote *app) backspaceButton() {
+	remote.repeatKeyButton("main-backspace", "⌫", "backspace", true)
+}
+
+func (remote *app) repeatKeyButton(id, title, key string, openDeleteTools bool, mods ...string) {
+	context := ui.Current()
+	btn := ui.Box().Role(ui.RoleButton).Label(title).Style(
+		s.Height(44), s.Grow(1), s.Basis(0), s.Background(s.Palette.Surface),
+		s.Radius(15), s.Align(s.Center), s.Justify(s.Center),
+	)
+	if remote.backspace.active && remote.backspace.id == id {
+		btn.Style(s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
+	}
+	loop := ui.OnFrame(func(frame ui.Frame) bool {
+		if !remote.backspace.active || remote.backspace.id != id {
+			return false
+		}
+		if fired, count := remote.backspace.step(frame.Now); fired {
+			remote.sendRepeatKey(remote.backspace.key, remote.backspace.mods, count)
+		}
+		return remote.backspace.active && remote.backspace.id == id
+	})
+	ui.OnCleanup(func() {
+		if remote.backspace.id == id {
+			remote.backspace.release()
+		}
+	})
+	btn.OnPointer(func(input ui.PointerEvent) {
+		switch input.Kind {
+		case ui.PointerPress:
+			remote.repeatPointer = id
+			remote.pressRepeatKey(context.Now(), id, key, mods...)
+			if remote.backspace.active {
+				loop.Start()
+			}
+		case ui.PointerRelease:
+			remote.releaseBackspace()
+			if openDeleteTools && remote.tools != "删除" {
+				remote.tools = "删除"
+				remote.refresh()
+			}
+		case ui.PointerCancel:
+			remote.releaseBackspace()
+		}
+	})
+	btn.OnClick(func() {
+		if remote.repeatPointer == id {
+			remote.repeatPointer = ""
+			return
+		}
+		remote.sendRepeatKey(key, mods, 1)
+		if openDeleteTools && remote.tools != "删除" {
+			remote.tools = "删除"
+			remote.refresh()
+		}
+	})
+	btn.Children(func() {
+		ui.Text(title).Style(s.FontSize(15), s.FontWeight(s.Semibold), s.MaxLines(1))
 	})
 }
 

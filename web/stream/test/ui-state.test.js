@@ -33,7 +33,13 @@ import {
   compareSemver,
   computePixelShift,
   createBlackoutFullscreenController,
+  createKeyRepeater,
   createWakeLockController,
+  KEY_REPEAT_INITIAL_DELAY_MS,
+  KEY_REPEAT_STAGE1_INTERVAL_MS,
+  KEY_REPEAT_STAGE2_INTERVAL_MS,
+  KEY_REPEAT_STAGE3_INTERVAL_MS,
+  keyRepeatIntervalMs,
   decideWakeReleaseRetry,
   deriveBlackoutState,
   deriveHostCompatNotice,
@@ -1630,4 +1636,90 @@ test('deriveWebUpdateBanner controls main-page banner visibility, dismissal, and
     dismissedVersion: '20261215.1',
   });
   assert.equal(evenNewer.showBanner, true);
+});
+
+test('createKeyRepeater fires immediately, accelerates while held, and stops cleanly on release or rejection', () => {
+  assert.equal(keyRepeatIntervalMs(0), KEY_REPEAT_STAGE1_INTERVAL_MS);
+  assert.equal(keyRepeatIntervalMs(899), KEY_REPEAT_STAGE1_INTERVAL_MS);
+  assert.equal(keyRepeatIntervalMs(900), KEY_REPEAT_STAGE2_INTERVAL_MS);
+  assert.equal(keyRepeatIntervalMs(1999), KEY_REPEAT_STAGE2_INTERVAL_MS);
+  assert.equal(keyRepeatIntervalMs(2000), KEY_REPEAT_STAGE3_INTERVAL_MS);
+
+  let clock = 1000;
+  let nextId = 1;
+  const timers = new Map();
+  const fires = [];
+  const states = [];
+  let allowFire = true;
+
+  const repeater = createKeyRepeater({
+    now: () => clock,
+    scheduleTimer(fn, ms) {
+      const id = nextId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimer(id) {
+      timers.delete(id);
+    },
+    onFire(_payload, meta) {
+      if (!allowFire) return false;
+      fires.push(meta);
+      return true;
+    },
+    onStateChange(active) {
+      states.push(active);
+    },
+  });
+
+  // Initial press fires immediately and schedules 380ms initial hold delay.
+  assert.equal(repeater.start(), true);
+  assert.equal(repeater.isActive(), true);
+  assert.deepEqual(fires, [{ initial: true, count: 1 }]);
+  assert.deepEqual(states, [true]);
+  assert.equal(timers.size, 1);
+  const firstEntry = [...timers.entries()][0];
+  assert.equal(firstEntry[1].ms, KEY_REPEAT_INITIAL_DELAY_MS);
+
+  // Trigger first repeat after initial delay -> schedules stage 1 (85ms).
+  clock += KEY_REPEAT_INITIAL_DELAY_MS;
+  timers.delete(firstEntry[0]);
+  firstEntry[1].fn();
+  assert.deepEqual(fires.at(-1), { initial: false, count: 2 });
+  const stage1Entry = [...timers.entries()][0];
+  assert.equal(stage1Entry[1].ms, KEY_REPEAT_STAGE1_INTERVAL_MS);
+
+  // Advance past 900ms into stage 2 (50ms).
+  clock += 950;
+  timers.delete(stage1Entry[0]);
+  stage1Entry[1].fn();
+  const stage2Entry = [...timers.entries()][0];
+  assert.equal(stage2Entry[1].ms, KEY_REPEAT_STAGE2_INTERVAL_MS);
+
+  // Advance past 2000ms into stage 3 (32ms).
+  clock += 1100;
+  timers.delete(stage2Entry[0]);
+  stage2Entry[1].fn();
+  const stage3Entry = [...timers.entries()][0];
+  assert.equal(stage3Entry[1].ms, KEY_REPEAT_STAGE3_INTERVAL_MS);
+
+  // Release clears pending timer and updates state.
+  assert.equal(repeater.stop(), true);
+  assert.equal(repeater.isActive(), false);
+  assert.equal(timers.size, 0);
+  assert.deepEqual(states, [true, false]);
+
+  // Rejected initial fire does not arm repeat timer.
+  allowFire = false;
+  assert.equal(repeater.start(), false);
+  assert.equal(repeater.isActive(), false);
+  assert.equal(timers.size, 0);
+
+  // Expanded delete panel wires hold-to-repeat on word/line/forward delete and atomic clear.
+  const html = readFileSync(new URL('../public/mic.html', import.meta.url), 'utf8');
+  assert.match(html, /id="micro-delete"/);
+  assert.match(html, /data-remote-key="backspace" data-remote-mods="opt" data-key-repeat="true"/);
+  assert.match(html, /data-remote-key="backspace" data-remote-mods="cmd" data-key-repeat="true"/);
+  assert.match(html, /data-remote-key="delete" data-key-repeat="true"/);
+  assert.match(html, /data-delete-clear="true"/);
 });

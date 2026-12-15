@@ -254,3 +254,83 @@ func TestFileProtocol(t *testing.T) {
 		t.Fatal("canceled transfer sent")
 	}
 }
+
+func TestBackspaceHoldRepeat(t *testing.T) {
+	var sent []command
+	remote := newApp(silentHaptics{}, func(msg command) { sent = append(sent, msg) })
+	now := time.Unix(2000, 0)
+	remote.now = func() time.Time { return now }
+	remote.connected = true
+
+	// Press fires immediately once, then waits 380ms before repeating.
+	remote.pressBackspace(now)
+	if len(sent) != 1 || sent[0].Type != "key" || sent[0].Key != "backspace" {
+		t.Fatalf("expected immediate backspace on press, got %+v", sent)
+	}
+	for _, dt := range []time.Duration{100 * time.Millisecond, 200 * time.Millisecond, 370 * time.Millisecond} {
+		if fired, _ := remote.backspace.step(now.Add(dt)); fired {
+			t.Fatalf("repeated too early at %s", dt)
+		}
+	}
+
+	// Stage 1 (85ms), Stage 2 (50ms after 900ms), Stage 3 (32ms after 2000ms).
+	cur := now.Add(380 * time.Millisecond)
+	if fired, count := remote.backspace.step(cur); !fired || count != 2 {
+		t.Fatalf("expected first repeat at 380ms, got fired=%v count=%d", fired, count)
+	}
+	remote.sendRepeatKey(remote.backspace.key, remote.backspace.mods, 2)
+	if fired, _ := remote.backspace.step(cur.Add(60 * time.Millisecond)); fired {
+		t.Fatal("stage 1 interval should be 85ms")
+	}
+	cur = cur.Add(85 * time.Millisecond)
+	if fired, count := remote.backspace.step(cur); !fired || count != 3 {
+		t.Fatalf("expected stage 1 repeat at +85ms, got fired=%v count=%d", fired, count)
+	}
+	remote.sendRepeatKey(remote.backspace.key, remote.backspace.mods, 3)
+
+	// Advance into stage 2 (>900ms after repeat start) and stage 3 (>2000ms).
+	stage2 := now.Add(380*time.Millisecond + 950*time.Millisecond)
+	if fired, _ := remote.backspace.step(stage2); !fired {
+		t.Fatal("expected repeat in stage 2")
+	}
+	if fired, _ := remote.backspace.step(stage2.Add(40 * time.Millisecond)); fired {
+		t.Fatal("stage 2 interval should be 50ms")
+	}
+	if fired, _ := remote.backspace.step(stage2.Add(50 * time.Millisecond)); !fired {
+		t.Fatal("expected stage 2 repeat at +50ms")
+	}
+
+	stage3 := now.Add(380*time.Millisecond + 2100*time.Millisecond)
+	if fired, _ := remote.backspace.step(stage3); !fired {
+		t.Fatal("expected repeat in stage 3")
+	}
+	if fired, _ := remote.backspace.step(stage3.Add(32 * time.Millisecond)); !fired {
+		t.Fatal("expected stage 3 repeat at +32ms")
+	}
+
+	// Delete word (opt+backspace) and forward delete also support hold-to-repeat.
+	remote.pressRepeatKey(stage3, "del-word", "backspace", "opt")
+	if last := sent[len(sent)-1]; last.Key != "backspace" || !slices.Equal(last.Modifiers, []string{"opt"}) {
+		t.Fatalf("expected opt+backspace, got %+v", last)
+	}
+
+	// Losing control stops repeating immediately.
+	remote.updateControl(event{Type: "control-state", IsController: false}, stage3)
+	if remote.backspace.active {
+		t.Fatal("losing control must stop backspace repeat")
+	}
+	if fired, _ := remote.backspace.step(stage3.Add(time.Second)); fired {
+		t.Fatal("released repeater must not fire")
+	}
+
+	// Clicking ⌫ in UI sends backspace and opens the expanded delete shortcuts bar.
+	view := render(t, nil)
+	view.click("⌫")
+	if view.remote.tools != "删除" || !view.HasText("删词") || !view.HasText("删行") || !view.HasText("清空") {
+		t.Fatalf("expected delete shortcut bar to open, tools=%q texts=%v", view.remote.tools, view.Texts())
+	}
+	view.click("清空")
+	if n := len(view.messages); n < 3 || view.messages[n-2].Key != "a" || view.messages[n-1].Key != "backspace" {
+		t.Fatalf("expected cmd+a then backspace for 清空, got %+v", view.messages)
+	}
+}

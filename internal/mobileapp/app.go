@@ -54,6 +54,8 @@ type app struct {
 	powerFailed                           bool
 	now                                   func() time.Time
 	driver                                HapticDriver
+	backspace                             keyRepeater
+	repeatPointer                         string
 }
 
 func newApp(haptic HapticDriver, send func(command)) *app {
@@ -144,6 +146,7 @@ func (remote *app) disconnect() {
 }
 
 func (remote *app) resetPeer() {
+	remote.releaseBackspace()
 	remote.finishTransfer("")
 	remote.control = event{}
 	remote.caption.Set(nil)

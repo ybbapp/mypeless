@@ -80,6 +80,7 @@ func (remote *app) managePower(states <-chan powerState) {
 }
 
 func (remote *app) hide() {
+	remote.releaseBackspace()
 	if !remote.prefs.KeepAlive {
 		remote.stopVoice("cancel")
 	}
@@ -123,6 +124,7 @@ func (remote *app) updateControl(message event, now time.Time) {
 		remote.deadline = now.Add(time.Duration(request.RemainingMS) * time.Millisecond)
 	}
 	if !remote.hasControl() {
+		remote.releaseBackspace()
 		remote.caption.Set(nil)
 		remote.pad.release(now, true)
 		remote.pad.released = time.Time{}
@@ -172,4 +174,89 @@ func (remote *app) twoFingers(now time.Time, delta point, tap bool) {
 	if remote.paint != nil {
 		remote.paint()
 	}
+}
+
+const (
+	keyRepeatDelay  = 380 * time.Millisecond
+	keyRepeatStage1 = 85 * time.Millisecond
+	keyRepeatStage2 = 50 * time.Millisecond
+	keyRepeatStage3 = 32 * time.Millisecond
+)
+
+type keyRepeater struct {
+	active    bool
+	id        string
+	key       string
+	mods      []string
+	startedAt time.Time
+	nextAt    time.Time
+	count     int
+}
+
+func (r *keyRepeater) press(now time.Time, id, key string, mods []string) {
+	r.active = true
+	r.id = id
+	r.key = key
+	r.mods = append([]string(nil), mods...)
+	r.startedAt = now.Add(keyRepeatDelay)
+	r.nextAt = r.startedAt
+	r.count = 1
+}
+
+func (r *keyRepeater) release() bool {
+	was := r.active
+	r.active = false
+	r.id = ""
+	r.key = ""
+	r.mods = nil
+	r.startedAt = time.Time{}
+	r.nextAt = time.Time{}
+	r.count = 0
+	return was
+}
+
+func (r *keyRepeater) step(now time.Time) (fired bool, count int) {
+	if !r.active || now.Before(r.nextAt) {
+		return false, r.count
+	}
+	r.count++
+	elapsed := max(0, now.Sub(r.startedAt))
+	interval := keyRepeatStage1
+	if elapsed >= 2*time.Second {
+		interval = keyRepeatStage3
+	} else if elapsed >= 900*time.Millisecond {
+		interval = keyRepeatStage2
+	}
+	r.nextAt = now.Add(interval)
+	return true, r.count
+}
+
+func (remote *app) sendRepeatKey(key string, mods []string, count int) {
+	if !remote.connected || remote.reconnecting || !remote.hasControl() {
+		remote.releaseBackspace()
+		return
+	}
+	remote.lastActivity = remote.now()
+	remote.pad.send(command{Type: "key", Key: key, Modifiers: mods})
+	if count <= 1 {
+		remote.pad.haptic.Light()
+	} else if count%3 == 0 {
+		remote.pad.haptic.Selection()
+	}
+}
+
+func (remote *app) pressRepeatKey(now time.Time, id, key string, mods ...string) {
+	if !remote.connected || remote.reconnecting || !remote.hasControl() {
+		return
+	}
+	remote.backspace.press(now, id, key, mods)
+	remote.sendRepeatKey(key, mods, 1)
+}
+
+func (remote *app) pressBackspace(now time.Time) {
+	remote.pressRepeatKey(now, "main-backspace", "backspace")
+}
+
+func (remote *app) releaseBackspace() {
+	remote.backspace.release()
 }

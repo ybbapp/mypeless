@@ -9,13 +9,13 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Mypeless">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <meta name="mypeless-web-version" content="20261215.2">
+  <meta name="mypeless-web-version" content="20261215.3">
   <title>Mypeless · 局域网遥控与手机麦</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
   <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="stylesheet" href="/style.css?v=20261215.2">
-  <script type="module" src="/app.js?v=20261215.2"></script>
+  <link rel="stylesheet" href="/style.css?v=20261215.3">
+  <script type="module" src="/app.js?v=20261215.3"></script>
 </head>
 <body>
   <main class="shell">
@@ -490,7 +490,7 @@
                 <span>音量</span>
               </button>
               <span class="micro-sep" aria-hidden="true"></span>
-              <button id="key-backspace" type="button" class="micro-btn" data-remote-key="backspace" aria-label="退格" title="退格">
+              <button id="key-backspace" type="button" class="micro-btn" data-remote-key="backspace" data-key-repeat="true" data-open-delete-panel="true" aria-expanded="false" aria-controls="micro-delete" aria-label="退格并展开删除快捷键" title="按住持续删除，松开显示更多删除快捷键">
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M21 4H8l-7 8 7 8h13a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z"/>
                   <line x1="18" y1="9" x2="12" y2="15"/>
@@ -559,6 +559,20 @@
               <button type="button" class="micro-btn" data-remote-key="left" data-remote-mods="ctrl" aria-label="向左切换桌面">⌃←</button>
               <button type="button" class="micro-btn" data-remote-key="up" data-remote-mods="ctrl" aria-label="调度中心">⌃↑</button>
               <button type="button" class="micro-btn" data-remote-key="right" data-remote-mods="ctrl" aria-label="向右切换桌面">⌃→</button>
+            </div>
+
+            <div class="micro-row micro-row-delete" id="micro-delete" role="group" aria-label="删除快捷键" hidden>
+              <button type="button" class="micro-btn micro-back-btn" data-micro-close aria-label="收起删除快捷键" title="收起">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m15 18-6-6 6-6"/>
+                </svg>
+                <span>删除</span>
+              </button>
+              <button type="button" class="micro-btn" data-remote-key="backspace" data-key-repeat="true" aria-label="按住持续退格删字" title="按住持续删字">⌫</button>
+              <button type="button" class="micro-btn" data-remote-key="backspace" data-remote-mods="opt" data-key-repeat="true" aria-label="按住持续删词" title="按住持续删词">删词</button>
+              <button type="button" class="micro-btn" data-remote-key="backspace" data-remote-mods="cmd" data-key-repeat="true" aria-label="按住持续删行" title="按住持续删整行">删行</button>
+              <button type="button" class="micro-btn" data-remote-key="delete" data-key-repeat="true" aria-label="按住向后删除" title="按住持续向后删">⌦</button>
+              <button type="button" class="micro-btn micro-btn-danger" data-delete-clear="true" aria-label="全选并清空输入框" title="全选并清空">清空</button>
             </div>
           </div>
 

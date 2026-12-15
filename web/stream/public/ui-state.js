@@ -1595,3 +1595,111 @@ export function deriveViewModel({
     ...wakeMeta,
   };
 }
+
+export const KEY_REPEAT_INITIAL_DELAY_MS = 380;
+export const KEY_REPEAT_STAGE1_INTERVAL_MS = 85;
+export const KEY_REPEAT_STAGE2_INTERVAL_MS = 50;
+export const KEY_REPEAT_STAGE3_INTERVAL_MS = 32;
+
+export function keyRepeatIntervalMs(repeatElapsedMs) {
+  if (!Number.isFinite(repeatElapsedMs) || repeatElapsedMs < 900) {
+    return KEY_REPEAT_STAGE1_INTERVAL_MS;
+  }
+  if (repeatElapsedMs < 2000) {
+    return KEY_REPEAT_STAGE2_INTERVAL_MS;
+  }
+  return KEY_REPEAT_STAGE3_INTERVAL_MS;
+}
+
+/**
+ * Hold-to-repeat key controller with progressive acceleration (380ms hold delay,
+ * then 85ms -> 50ms -> 32ms repeat cadence) and automatic stop on failed fire.
+ */
+export function createKeyRepeater({
+  onFire = () => true,
+  onStateChange = () => {},
+  initialDelayMs = KEY_REPEAT_INITIAL_DELAY_MS,
+  scheduleTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = id => clearTimeout(id),
+  now = () => (typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now()),
+} = {}) {
+  let active = false;
+  let timer = null;
+  let repeatStartedAt = 0;
+  let count = 0;
+  let activePayload = undefined;
+
+  function clearScheduled() {
+    if (timer !== null) {
+      clearTimer(timer);
+      timer = null;
+    }
+  }
+
+  function stop() {
+    const wasActive = active || timer !== null;
+    clearScheduled();
+    active = false;
+    repeatStartedAt = 0;
+    count = 0;
+    activePayload = undefined;
+    if (wasActive) {
+      onStateChange(false);
+    }
+    return wasActive;
+  }
+
+  function scheduleNext() {
+    if (!active) return;
+    const elapsed = repeatStartedAt > 0 ? Math.max(0, now() - repeatStartedAt) : 0;
+    const delay = keyRepeatIntervalMs(elapsed);
+    timer = scheduleTimer(() => {
+      timer = null;
+      if (!active) return;
+      count += 1;
+      const ok = onFire(activePayload, { initial: false, count });
+      if (ok === false) {
+        stop();
+        return;
+      }
+      scheduleNext();
+    }, delay);
+  }
+
+  return {
+    start(payload) {
+      stop();
+      count = 1;
+      activePayload = payload;
+      const ok = onFire(payload, { initial: true, count: 1 });
+      if (ok === false) {
+        count = 0;
+        activePayload = undefined;
+        return false;
+      }
+      active = true;
+      onStateChange(true);
+      timer = scheduleTimer(() => {
+        timer = null;
+        if (!active) return;
+        repeatStartedAt = now();
+        count += 1;
+        const repeatOk = onFire(activePayload, { initial: false, count });
+        if (repeatOk === false) {
+          stop();
+          return;
+        }
+        scheduleNext();
+      }, initialDelayMs);
+      return true;
+    },
+
+    stop,
+
+    isActive() {
+      return active;
+    },
+  };
+}
