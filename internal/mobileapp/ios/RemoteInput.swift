@@ -39,8 +39,49 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private var reportedReady: Bool?
     private var reportedReason = ""
 
+    private var captureTimer: Timer?
+    private var keyboardCapturing = false // protected by routeLock on the audio thread
+
+    deinit {
+        CFNotificationCenterRemoveEveryObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque())
+        captureTimer?.invalidate()
+    }
+
+    private func keyboardCapture(_ active: Bool) {
+        captureTimer?.invalidate()
+        captureTimer = nil
+        if active {
+            captureTimer = Timer.scheduledTimer(withTimeInterval: 65, repeats: false) { [weak self] _ in
+                self?.keyboardCapture(false)
+            }
+        }
+        guard active != keyboardCapturing else { return }
+        routeLock.withLock { keyboardCapturing = active }
+        if !active {
+            recoverAudio()
+            return
+        }
+        guard engine != nil || bridge != nil else { return }
+        pauseBridge()
+        releaseEngine()
+        // CallKit owns activation for an ongoing call. Leave its UUID and desired state intact.
+        if activeCallUUID == nil {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        if recording { emitMic(reason: "interrupted") }
+    }
+
     override init() {
         super.init()
+        for event in [IMEStore.captureBegin, IMEStore.captureEnd] {
+            CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
+                Unmanaged.passUnretained(self).toOpaque(), { _, observer, name, _, _ in
+                    guard let observer, let name else { return }
+                    let remote = Unmanaged<RemoteInput>.fromOpaque(observer).takeUnretainedValue()
+                    let active = name.rawValue == IMEStore.captureBegin
+                    DispatchQueue.main.async { [weak remote] in remote?.keyboardCapture(active) }
+                }, event, nil, .deliverImmediately)
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(checkBridge), name: UIApplication.didBecomeActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(enteredBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(interruption(_:)),
@@ -111,6 +152,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     }
 
     private func recoverAudio() {
+        guard !keyboardCapturing else { return }
         do {
             if let bridge {
                 guard bridgePaused, !bridgeFinished, !interrupted else { return }
@@ -407,7 +449,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         AVAudioSession.sharedInstance().requestRecordPermission { allowed in
             DispatchQueue.main.async {
                 let live = self.tapped && self.engine?.isRunning == true
-                guard allowed, !self.interrupted, self.bridge == nil, live || self.activeCallUUID == nil,
+                guard allowed, !self.keyboardCapturing, !self.interrupted, self.bridge == nil, live || self.activeCallUUID == nil,
                       UIApplication.shared.applicationState == .active else {
                     self.bridgeMessage("请允许麦克风访问并关闭通话保活后重试")
                     return
@@ -486,7 +528,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             case "showMicModes":
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
-                    if self.activeCallUUID == nil && !self.recording {
+                    if !self.keyboardCapturing && self.activeCallUUID == nil && !self.recording {
                         try? self.configureCaptureSession(near: false)
                         try? AVAudioSession.sharedInstance().setActive(true)
                     }
@@ -716,7 +758,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     }
 
     private func startEngineForCallKit() throws {
-        guard !interrupted, activeCallUUID != nil else { return }
+        guard !keyboardCapturing, !interrupted, activeCallUUID != nil else { return }
         let desiredNear = proximityWanted && isNear
         let desiredMode: AVAudioSession.Mode = desiredNear ? .voiceChat : .default
         if sessionCategory != .playAndRecord || sessionMode != desiredMode {
@@ -749,7 +791,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     }
 
     private func updateAudio() throws {
-        guard bridge == nil else { return }
+        guard !keyboardCapturing, bridge == nil else { return }
         guard activeCallUUID == nil else {
             if callAudioActive {
                 try startEngineForCallKit()
@@ -799,7 +841,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
 
     private func installTap(_ audio: AVAudioEngine) throws {
         try IMERecorder.installTap(audio) { [weak self] data in
-            if let recorder = self?.bridge { recorder.append(data); return }
+            guard let self, !self.routeLock.withLock({ self.keyboardCapturing }) else { return }
+            if let recorder = self.bridge { recorder.append(data); return }
             PluginHost.emit("remoteinput", "pcm", ["data": data.base64EncodedString()])
         }
         tapped = true
