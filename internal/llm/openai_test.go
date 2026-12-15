@@ -25,7 +25,7 @@ type memSecrets struct {
 }
 
 func TestChatUsage(t *testing.T) {
-	for _, mode := range []string{"json", "stream", "retry", "anthropic"} {
+	for _, mode := range []string{"json", "stream", "retry", "anthropic", "responses"} {
 		t.Run(mode, func(t *testing.T) {
 			stream := mode == "stream" || mode == "retry"
 			attempts := 0
@@ -52,6 +52,10 @@ data: {"choices":[],"usage":{"prompt_tokens":80,"completion_tokens":10,"prompt_c
 data: [DONE]
 
 `)
+					return
+				}
+				if mode == "responses" {
+					fmt.Fprint(writer, `{"choices":[{"message":{"content":"OK"}}],"usage":{"input_tokens":80,"output_tokens":10,"input_tokens_details":{"cached_tokens":20}}}`)
 					return
 				}
 				if mode == "anthropic" {

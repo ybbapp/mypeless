@@ -187,28 +187,45 @@ func TestTranslationPricing(t *testing.T) {
 }
 
 func TestPolishUsageHistory(t *testing.T) {
-	engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
-		return domain.Transcription{Text: "some words to polish"}, nil
-	}}
-	client := &fakePolishClient{polish: func(ctx context.Context, req domain.PolishRequest) (string, error) {
-		domain.EmitLLMUsage(ctx, domain.LLMCallUsage{InputTokens: 100, OutputTokens: 24, DurationMS: 500})
-		return req.Text, nil
-	}}
-	ctrl, sub := dictationFixture(t, Deps{Audio: &fakeAudio{stopBuf: domain.AudioBuffer{Duration: time.Second}}, Native: &fakeNative{}, LLM: client}, engine, func(settings *domain.Settings) {
-		settings.AutoPolish = true
-		settings.DisablePolishFastPath = true
-		settings.LLM = domain.LLMConfig{Provider: "omlx", Model: "test"}
-	})
-	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
-		t.Fatal(err)
-	}
-	if err := ctrl.StopRecording(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	awaitPhase(t, sub, domain.CapsuleSuccess)
-	page, err := ctrl.SearchHistory(t.Context(), domain.HistoryQuery{})
-	if err != nil || len(page.Entries) != 1 || !page.Entries[0].LLMLocalFree || page.Entries[0].LLMTokensPerSec != 48 {
-		t.Fatal(page, err)
+	for _, provider := range []string{"omlx", "ollama", "openai"} {
+		t.Run(provider, func(t *testing.T) {
+			engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+				return domain.Transcription{Text: "some words to polish"}, nil
+			}}
+			client := &fakePolishClient{polish: func(ctx context.Context, req domain.PolishRequest) (string, error) {
+				domain.EmitLLMUsage(ctx, domain.LLMCallUsage{InputTokens: 100, CacheReadTokens: 40, InputIncludesCache: true, OutputTokens: 24, DurationMS: 500})
+				return req.Text, nil
+			}}
+			ctrl, sub := dictationFixture(t, Deps{Audio: &fakeAudio{stopBuf: domain.AudioBuffer{Duration: time.Second}}, Native: &fakeNative{}, LLM: client}, engine, func(settings *domain.Settings) {
+				settings.AutoPolish = true
+				settings.DisablePolishFastPath = true
+				settings.LLM = domain.LLMConfig{Provider: provider, BaseURL: "https://cloud.invalid/v1", Model: "gpt-4o-mini-2024-07-18"}
+			})
+			if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+				t.Fatal(err)
+			}
+			if err := ctrl.StopRecording(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			awaitPhase(t, sub, domain.CapsuleSuccess)
+			page, err := ctrl.SearchHistory(t.Context(), domain.HistoryQuery{})
+			if err != nil || len(page.Entries) != 1 || page.Entries[0].LLMTokensPerSec != 48 {
+				t.Fatal(page, err)
+			}
+			entry := page.Entries[0]
+			local := provider != "openai"
+			want := 0.0000264
+			if local {
+				want = 0
+			}
+			if entry.LLMFeature != domain.UsageFeaturePolish || entry.LLMLocalFree != local || entry.LLMUnpriced || entry.LLMCacheReadTokens != 40 || entry.LLMInputTokens != 100 || math.Abs(entry.LLMCostUSD-want) > 1e-12 {
+				t.Fatal(entry)
+			}
+			summary, err := ctrl.deps.Store.(*storage.SQLiteStore).UsageSummary(t.Context(), time.Now(), 1)
+			if err != nil || summary.TodayCloudCostUSD != entry.LLMCostUSD || len(summary.ByFeature) != 1 || summary.ByFeature[0].CostUSD != entry.LLMCostUSD {
+				t.Fatal(summary, err)
+			}
+		})
 	}
 }
 

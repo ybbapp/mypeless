@@ -126,14 +126,18 @@ type modelsResponse struct {
 type chatMetrics struct {
 	Model string `json:"model"`
 	Usage *struct {
-		Prompt     int64 `json:"prompt_tokens"`
-		Input      int64 `json:"input_tokens"`
-		Completion int64 `json:"completion_tokens"`
-		Output     int64 `json:"output_tokens"`
-		Hit        int64 `json:"prompt_cache_hit_tokens"`
-		Read       int64 `json:"cache_read_input_tokens"`
-		Write      int64 `json:"cache_creation_input_tokens"`
-		Details    struct {
+		Prompt       int64 `json:"prompt_tokens"`
+		Input        int64 `json:"input_tokens"`
+		Completion   int64 `json:"completion_tokens"`
+		Output       int64 `json:"output_tokens"`
+		Hit          int64 `json:"prompt_cache_hit_tokens"`
+		Read         int64 `json:"cache_read_input_tokens"`
+		Write        int64 `json:"cache_creation_input_tokens"`
+		Cached       int64 `json:"cached_input_tokens"`
+		InputDetails struct {
+			Cached int64 `json:"cached_tokens"`
+		} `json:"input_tokens_details"`
+		Details struct {
 			Cached int64 `json:"cached_tokens"`
 		} `json:"prompt_tokens_details"`
 	} `json:"usage"`
@@ -146,9 +150,9 @@ func (metrics chatMetrics) capture(call *domain.LLMCallUsage) {
 	if usage := metrics.Usage; usage != nil {
 		call.InputTokens = max(usage.Prompt, usage.Input)
 		call.OutputTokens = max(usage.Completion, usage.Output)
-		call.CacheReadTokens = max(usage.Details.Cached, usage.Hit, usage.Read)
+		call.CacheReadTokens = max(usage.Details.Cached, usage.InputDetails.Cached, usage.Cached, usage.Hit, usage.Read)
 		call.CacheWriteTokens = usage.Write
-		call.InputIncludesCache = usage.Read == 0 && usage.Write == 0
+		call.InputIncludesCache = usage.Prompt > 0 || (usage.Read == 0 && usage.Write == 0)
 	}
 }
 

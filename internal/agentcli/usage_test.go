@@ -47,7 +47,7 @@ func TestStructuredEvents(t *testing.T) {
 		logs = append(logs, tracker.consume(`{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":"oops"}]}}`)...)
 		logs = append(logs, tracker.consume(`{"type":"result","result":"done","total_cost_usd":0.25,"usage":{"input_tokens":12}}`)...)
 		want := []LogEntry{{Kind: LogKindThinking, Text: "checking"}, {Kind: LogKindTool, Text: "Read a.md"}, {Kind: LogKindTool, Text: "Bash: ls"}, {Kind: LogKindOutput, Text: "ready"}, {Kind: LogKindTool, Text: "Edit a.md"}, {Kind: LogKindOutput, Text: "ok"}, {Kind: LogKindError, Text: "oops"}, {Kind: LogKindSystem, Text: "done"}}
-	if !slices.Equal(logs, want) || tracker.reported != 0.25 || tracker.byModel[""].InputTokens != 12 {
+		if !slices.Equal(logs, want) || tracker.reported != 0.25 || tracker.byModel[""].InputTokens != 12 {
 			t.Fatal(logs, tracker)
 		}
 	}
@@ -153,5 +153,29 @@ func TestRunnerPricing(t *testing.T) {
 				t.Fatal(cost)
 			}
 		})
+	}
+}
+
+func TestDocumentUsagePartialPricing(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"alpha":{"cost":{"input":2,"output":10,"cache_read":1}}}`)
+	}))
+	defer server.Close()
+	tracker := newUsageTracker("claude", "")
+	tracker.consume(`{"type":"result","modelUsage":{"alpha":{"inputTokens":10,"cacheReadInputTokens":20,"outputTokens":3},"unknown":{"inputTokens":4}}}`)
+	usage, cost := tracker.estimate(t.Context(), pricing.NewCatalog(filepath.Join(t.TempDir(), "prices"), server.Client()), server.URL)
+	event := (RunState{Usage: usage, Cost: cost, AgentProvider: "claude"}).UsageEvent()
+	if event.Feature != domain.UsageFeatureMaintenance || event.InputTokens != 34 || event.CacheReadTokens != 20 || event.OutputTokens != 3 || event.LocalFree || event.PricingMatched || event.MatchedPriceID != "alpha" || math.Abs(event.CostUSD-0.00007) > 1e-12 || !cost.Partial {
+		t.Fatal(event, cost)
+	}
+}
+
+func TestGeminiNoteTokens(t *testing.T) {
+	tracker := newUsageTracker("gemini", "")
+	tracker.consume(`{"modelVersion":"gemini-2.5-flash","usageMetadata":{"promptTokenCount":50,"cachedContentTokenCount":20,"candidatesTokenCount":8,"thoughtsTokenCount":3}}`)
+	first := tracker.byModel["gemini-2.5-flash"]
+	tracker.consume(`{"stats":{"models":{"gemini-2.5-flash":{"tokens":{"prompt":50,"cached":20,"candidates":8,"thoughts":3}}}}}`)
+	if got := tracker.byModel["gemini-2.5-flash"]; got != first || got.InputTokens != 50 || got.CacheReadTokens != 20 || got.OutputTokens != 11 || !got.InputIncludesCache {
+		t.Fatal(got, first)
 	}
 }

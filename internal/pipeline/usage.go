@@ -106,7 +106,7 @@ func (c *Controller) observeUsage(ctx context.Context, rec *recordingSession, fe
 
 func (c *Controller) priceUsage(rec *recordingSession, events []*pendingUsage) {
 	local := localLLM(rec.settings.LLM)
-	var status pricing.CatalogStatus
+	status := pricing.CatalogStatus{SourceURL: rec.settings.AgentCLI.PricingSourceURL}
 	loaded := false
 	for _, pending := range events {
 		event, usage := &pending.event, pending.tokens
@@ -114,14 +114,19 @@ func (c *Controller) priceUsage(rec *recordingSession, events []*pendingUsage) {
 			continue
 		}
 		cost := pricing.CostEstimate{LocalFree: local, PricingMatched: local}
-		if !local && c.deps.Pricing != nil && (usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.CacheReadTokens > 0 || usage.CacheWriteTokens > 0) {
-			if !loaded {
+		if !local && (usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.CacheReadTokens > 0 || usage.CacheWriteTokens > 0) {
+			if !loaded && c.deps.Pricing != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				status, _ = c.deps.Pricing.EnsureLoaded(ctx, rec.settings.AgentCLI.PricingSourceURL)
 				cancel()
 				loaded = true
 			}
-			if price, id, ok := status.Lookup(usage.Provider, usage.Model); ok && !price.LocalFree {
+			price, id, ok := status.Lookup(usage.Provider, usage.Model)
+			// Gateways sometimes return an opaque deployment ID instead of the requested model.
+			if !ok {
+				price, id, ok = status.Lookup(usage.Provider, effectiveLLMModel(rec.settings.LLM))
+			}
+			if ok && !price.LocalFree {
 				cost = pricing.Estimate(usage, price)
 				cost.MatchedModel = id
 			}

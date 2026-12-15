@@ -188,9 +188,18 @@ func renderHistoryRow(
 					statusBadge(sttProviderName(s.tr, lang, entry.Provider), toneInfo)
 				}
 				statusBadge(statusLabel, statusTone)
-				if tokens := entry.LLMInputTokens + entry.LLMOutputTokens; tokens > 0 {
+				if tokens := entry.LLMInputTokens + entry.LLMOutputTokens; tokens > 0 || entry.LLMUnpriced || entry.LLMLocalFree || entry.LLMCostUSD > 0 {
 					cost := usagePrice(s, lang, entry.LLMCostUSD, entry.LLMLocalFree, entry.LLMUnpriced)
-					statusBadge(fmt.Sprintf("%d tok · %.0f tok/s · %s", tokens, entry.LLMTokensPerSec, cost), toneInfo)
+					if !entry.LLMLocalFree && (!entry.LLMUnpriced || entry.LLMCostUSD > 0) {
+						cost = t(s.tr, lang, "usage.apiEstimate", cost)
+					}
+					if tokens > 0 {
+						cost = fmt.Sprintf("%d tok · %.0f tok/s · %s", tokens, entry.LLMTokensPerSec, cost)
+					}
+					if entry.LLMFeature != "" {
+						cost = t(s.tr, lang, "usage."+string(entry.LLMFeature)) + " · " + cost
+					}
+					statusBadge(cost, toneInfo)
 				}
 			})
 

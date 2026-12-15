@@ -265,10 +265,10 @@ func (s *SQLiteStore) SearchHistory(ctx context.Context, query domain.HistoryQue
 		FROM history` + where + `
 		ORDER BY created_at DESC, id DESC
 		LIMIT ? OFFSET ?)
-		SELECT page.*, COALESCE(GROUP_CONCAT(DISTINCT usage.model), ''),
+		SELECT page.*, CASE WHEN MIN(feature)=MAX(feature) THEN MIN(feature) ELSE '' END, COALESCE(GROUP_CONCAT(DISTINCT usage.model), ''),
 		COALESCE(SUM(input_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(output_tokens),0),
 		COALESCE(SUM(duration_ms),0), COALESCE(AVG(NULLIF(tokens_per_sec,0)),0), COALESCE(SUM(cost_usd),0),
-		COALESCE(MIN(local_free),0), COALESCE(MAX(local_free=0 AND pricing_matched=0 AND cost_usd=0),0)
+		COALESCE(MIN(local_free),0), COALESCE(MAX(local_free=0 AND pricing_matched=0 AND (cost_usd=0 OR matched_price_id<>'')),0)
 		FROM page LEFT JOIN usage_events usage ON usage.history_id=page.id AND page.id>0
 		GROUP BY page.id ORDER BY page.created_at DESC, page.id DESC`
 
@@ -465,7 +465,7 @@ func scanHistoryRow(row rowScanner, withUsage bool) (domain.HistoryEntry, error)
 		&entry.AudioPath,
 	}
 	if withUsage {
-		fields = append(fields, &entry.LLMModel, &entry.LLMInputTokens, &entry.LLMCacheReadTokens, &entry.LLMOutputTokens, &entry.LLMDurationMS, &entry.LLMTokensPerSec, &entry.LLMCostUSD, &entry.LLMLocalFree, &entry.LLMUnpriced)
+		fields = append(fields, &entry.LLMFeature, &entry.LLMModel, &entry.LLMInputTokens, &entry.LLMCacheReadTokens, &entry.LLMOutputTokens, &entry.LLMDurationMS, &entry.LLMTokensPerSec, &entry.LLMCostUSD, &entry.LLMLocalFree, &entry.LLMUnpriced)
 	}
 	err := row.Scan(fields...)
 	if err != nil {

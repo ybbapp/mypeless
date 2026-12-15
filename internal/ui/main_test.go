@@ -737,6 +737,7 @@ func TestUsageHistoryBadge(t *testing.T) {
 	ctrl := newFakeController(true)
 	for index := range ctrl.history {
 		entry := &ctrl.history[index]
+		entry.LLMFeature = domain.UsageFeaturePolish
 		entry.LLMInputTokens = 800
 		entry.LLMOutputTokens = 40
 		entry.LLMTokensPerSec = 42
@@ -745,7 +746,7 @@ func TestUsageHistoryBadge(t *testing.T) {
 	}
 	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageHistory, nil)), 1040, 900)
 	waitFor(t, view, "usage badges", func() bool {
-		return view.HasText("840 tok · 42 tok/s · Free local") && view.HasText("840 tok · 42 tok/s · $0.0012")
+		return view.HasText("Dictation polish · 840 tok · 42 tok/s · Free local") && view.HasText("Dictation polish · 840 tok · 42 tok/s · Est. API $0.0012")
 	})
 	assertNoReactiveBugs(t, view)
 }
@@ -2544,5 +2545,21 @@ func TestReadySettingsAfterBannerDismissal(t *testing.T) {
 	}
 	if !tester.HasText("Restart to Update") || !tester.HasText("Update v0.2.6 has been downloaded.") {
 		t.Fatal(tester.Texts())
+	}
+}
+
+func TestSmallUsageTotals(t *testing.T) {
+	label := func(key string, args ...any) string { return key }
+	data := &domain.UsageSummary{MonthCostUSD: 0.0000264}
+	if got := usageTotal(label, data); got != "$0.000026" {
+		t.Fatal(got)
+	}
+	data.UnpricedCalls = 1
+	if got := usageTotal(label, data); got != "≥$0.000026" {
+		t.Fatal(got)
+	}
+	data.MonthCostUSD = 0
+	if got := usageTotal(label, data); got != "unknown" {
+		t.Fatal(got)
 	}
 }

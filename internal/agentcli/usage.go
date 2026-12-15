@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/pricing"
 )
 
@@ -218,17 +219,22 @@ func eventLogs(event object) []LogEntry {
 }
 
 func tokens(provider, model string, data object) pricing.TokenUsage {
-	read := number(data, "cached_input_tokens", "cache_read_input_tokens", "cacheReadInputTokens", "cache_read_tokens", "cachedContentTokenCount", "cached")
+	read := number(data, "prompt_cache_hit_tokens", "cached_input_tokens", "cache_read_input_tokens", "cacheReadInputTokens", "cache_read_tokens", "cachedContentTokenCount", "cached")
 	for _, key := range []string{"prompt_tokens_details", "input_tokens_details"} {
 		read = max(read, number(child(data, key), "cached_tokens"))
 	}
-	includes := provider != "anthropic" && data["cache_read_input_tokens"] == nil && data["cacheReadInputTokens"] == nil && data["cache_creation_input_tokens"] == nil
+	separateCache := provider == "anthropic" || data["cacheCreationInputTokens"] != nil || data["cache_read_input_tokens"] != nil || data["cacheReadInputTokens"] != nil || data["cache_creation_input_tokens"] != nil
+	includes := data["prompt_tokens"] != nil || !separateCache
+	output := number(data, "output_tokens", "completion_tokens", "outputTokens", "output")
+	if data["candidatesTokenCount"] != nil || data["thoughtsTokenCount"] != nil {
+		output = number(data, "candidatesTokenCount") + number(data, "thoughtsTokenCount")
+	}
 	return pricing.TokenUsage{
 		Provider: provider, Model: model, InputIncludesCache: includes,
 		InputTokens:      number(data, "input_tokens", "prompt_tokens", "inputTokens", "promptTokenCount", "input"),
 		CacheReadTokens:  read,
 		CacheWriteTokens: number(data, "cache_creation_input_tokens", "cacheCreationInputTokens", "cache_write_input_tokens", "cache_write_tokens"),
-		OutputTokens:     number(data, "output_tokens", "completion_tokens", "outputTokens", "candidatesTokenCount", "output"),
+		OutputTokens:     output,
 	}
 }
 
@@ -237,6 +243,16 @@ func hasTokens(usage pricing.TokenUsage) bool {
 }
 
 func addUsage(total *pricing.TokenUsage, delta pricing.TokenUsage) {
+	// Mixed API formats may count cache hits inside or outside the prompt.
+	if hasTokens(*total) && total.InputIncludesCache != delta.InputIncludesCache {
+		if total.InputIncludesCache {
+			total.InputTokens = max(0, total.InputTokens-total.CacheReadTokens)
+		}
+		if delta.InputIncludesCache {
+			delta.InputTokens = max(0, delta.InputTokens-delta.CacheReadTokens)
+		}
+		delta.InputIncludesCache = false
+	}
 	total.InputTokens += delta.InputTokens
 	total.CacheReadTokens += delta.CacheReadTokens
 	total.CacheWriteTokens += delta.CacheWriteTokens
@@ -268,14 +284,27 @@ func parseEvent(provider, line string) usageEvent {
 	parsed := usageEvent{logs: eventLogs(event), summary: event["type"] == "result" || event["event"] == "result"}
 	parsed.reported, _ = event["total_cost_usd"].(float64)
 	for _, part := range []object{event, child(event, "session"), child(event, "message"), child(event, "payload"), child(event, "usage"), child(event, "result"), child(event, "step_update"), child(event, "init")} {
-		if parsed.model = text(part, "model", "model_id"); parsed.model != "" {
+		if parsed.model = text(part, "model", "model_id", "modelVersion"); parsed.model != "" {
 			break
 		}
 	}
 	if parsed.model == "" && event["type"] == "model" {
 		parsed.model = text(event, "id", "name")
 	}
-	models := child(event, "modelUsage")
+	// Gemini CLI reports a per-model summary in JSON mode.
+	models := child(child(event, "stats"), "models")
+	for _, name := range slices.Sorted(maps.Keys(models)) {
+		counts := child(child(models, name), "tokens")
+		detail := pricing.TokenUsage{Model: name, Provider: "google", InputIncludesCache: true, InputTokens: number(counts, "prompt"), CacheReadTokens: number(counts, "cached"), OutputTokens: number(counts, "candidates") + number(counts, "thoughts")}
+		if hasTokens(detail) {
+			parsed.details = append(parsed.details, detail)
+		}
+	}
+	if len(parsed.details) > 0 {
+		parsed.summary = true
+		return parsed
+	}
+	models = child(event, "modelUsage")
 	for _, name := range slices.Sorted(maps.Keys(models)) {
 		detail := tokens("anthropic", name, child(models, name))
 		if hasTokens(detail) {
@@ -446,13 +475,34 @@ func (tracker *usageTracker) estimate(ctx context.Context, catalog *pricing.Cata
 			total.TotalUSD += cost.TotalUSD
 			total.CacheSavingsUSD += cost.CacheSavingsUSD
 		}
-		if total.PricingMatched {
+		if total.PricingMatched || (total.TotalUSD > 0 && tracker.reported == 0) {
+			total.Partial = !total.PricingMatched
 			total.MatchedModel = strings.Join(matches, ", ")
 			return usage, &total
 		}
 	}
+	if tracker.local && tracker.reported > 0 {
+		return usage, &pricing.CostEstimate{LocalFree: true, PricingMatched: true}
+	}
 	if tracker.reported > 0 {
-		return usage, &pricing.CostEstimate{TotalUSD: tracker.reported, PriceSource: "cli_reported"}
+		return usage, &pricing.CostEstimate{PricingMatched: true, TotalUSD: tracker.reported, PriceSource: "cli_reported"}
 	}
 	return usage, nil
+}
+
+// UsageEvent maps a completed Agent run to one ledger entry.
+func (state RunState) UsageEvent() domain.UsageEvent {
+	record := state.Record()
+	event := domain.UsageEvent{CreatedAt: state.FinishedAt, Feature: domain.UsageFeatureMaintenance, Trigger: state.Trigger, Provider: state.AgentProvider, DurationMS: record.DurationMS, TokensPerSec: record.TokensPerSec}
+	var usage pricing.TokenUsage
+	var cost pricing.CostEstimate
+	if state.Usage != nil {
+		usage = *state.Usage
+		event.Model = usage.Model
+	}
+	if state.Cost != nil {
+		cost = *state.Cost
+	}
+	pricing.ApplyUsage(&event, usage, cost)
+	return event
 }

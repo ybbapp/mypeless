@@ -35,6 +35,11 @@ type UsageEvent struct {
 	HistoryID        int64        `json:"historyId,omitempty"`
 }
 
+// Unpriced also covers partially priced runs. Older CLI totals have no matched model.
+func (event UsageEvent) Unpriced() bool {
+	return !event.LocalFree && !event.PricingMatched && (event.CostUSD == 0 || event.MatchedPriceID != "")
+}
+
 type FeatureUsageSummary struct {
 	LocalFree        bool         `json:"localFree"`
 	Unpriced         bool         `json:"unpriced"`

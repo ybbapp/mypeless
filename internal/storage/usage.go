@@ -139,7 +139,7 @@ func (store *SQLiteStore) UsageSummary(ctx context.Context, now time.Time, recen
 		summary.TotalOutputTokens += event.OutputTokens
 		summary.TotalCacheRead += event.CacheReadTokens
 		summary.CacheSavings30dUSD += event.CacheSavingsUSD
-		unpriced := !event.LocalFree && !event.PricingMatched && event.CostUSD == 0
+		unpriced := event.Unpriced()
 		if unpriced {
 			summary.UnpricedCalls++
 		}
