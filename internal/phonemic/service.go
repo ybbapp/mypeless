@@ -48,6 +48,7 @@ type Service struct {
 	machineID            func() (string, error)
 	secrets              domain.SecretStore
 	access               deviceStore
+	compute              ComputeBackend
 	keepaliveInterval    time.Duration
 	controlHandoverDelay time.Duration
 	hostInfo             func() (string, []string)
@@ -77,6 +78,7 @@ type Service struct {
 }
 
 type pairing struct {
+	computePort    int
 	ctx            context.Context
 	cancel         context.CancelFunc
 	done           chan struct{}

@@ -103,12 +103,17 @@ type polishAttempt struct {
 
 var errNoDictationModel = errors.New("no dictation AI model available")
 
-func (c *Controller) polishDictation(ctx context.Context, procGen uint64, config domain.LLMConfig, req domain.PolishRequest) (string, bool, error) {
+func (c *Controller) withGlossary(instructions string) string {
 	if vocab, ok := c.deps.Vocabulary.(interface{ PromptGlossary(int) string }); ok {
 		if glossary := vocab.PromptGlossary(400); glossary != "" {
-			req.Instructions = joinInstructions(req.Instructions, glossary)
+			return joinInstructions(instructions, glossary)
 		}
 	}
+	return instructions
+}
+
+func (c *Controller) polishDictation(ctx context.Context, procGen uint64, config domain.LLMConfig, req domain.PolishRequest) (string, bool, error) {
+	req.Instructions = c.withGlossary(req.Instructions)
 	return c.runDictationAI(ctx, procGen, config, true, func(ctx context.Context, config domain.LLMConfig, onDelta func(string)) (string, error) {
 		if streaming, ok := c.deps.LLM.(domain.StreamingLLMClient); ok {
 			return streaming.PolishStream(ctx, config, req, onDelta)
