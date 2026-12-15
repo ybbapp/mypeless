@@ -7,7 +7,9 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -22,7 +24,23 @@ import (
 const (
 	omlxModeManaged  = "managed"
 	omlxModeExternal = "external"
+	omlxHomepageURL  = "https://omlx.ai"
 )
+
+func openOMLXLearnMoreURL(s *appState) {
+	if s != nil && s.opts.OpenExternalURL != nil {
+		s.opts.OpenExternalURL(omlxHomepageURL)
+		return
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		_ = exec.Command("open", omlxHomepageURL).Start()
+	case "windows":
+		_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", omlxHomepageURL).Start()
+	default:
+		_ = exec.Command("xdg-open", omlxHomepageURL).Start()
+	}
+}
 
 func effectiveOMLXMode(cfg domain.STTConfig) string {
 	switch strings.ToLower(strings.TrimSpace(cfg.OMLXMode)) {
@@ -1478,6 +1496,11 @@ func renderOMLXPanel(
 								if busy || s.opts.OMLX == nil {
 									installBtn.Disabled(true)
 								}
+								mygoui.Button(t(s.tr, lang, "settings.omlx.learnMoreOMLX")).
+									Label(t(s.tr, lang, "settings.omlx.learnMoreOMLX")).
+									OnClick(func() {
+										openOMLXLearnMoreURL(s)
+									})
 								mygoui.Button(t(s.tr, lang, "settings.omlx.copyAIInstallPrompt")).
 									Label(t(s.tr, lang, "settings.omlx.copyAIInstallPrompt")).
 									OnClick(copyAIPrompt)

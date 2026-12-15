@@ -256,7 +256,7 @@ func TestSettingsOMLXNotInstalledSystemGuideAndInstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "system oMLX install guide", func() bool {
-		return tt.HasText("下载并安装系统 oMLX.app") && tt.HasText("复制 AI 安装指令")
+		return tt.HasText("安装依赖软件 oMLX") && tt.HasText("了解 oMLX (omlx.ai)") && tt.HasText("复制 AI 安装指令")
 	})
 
 	// Copy AI Install Instructions copies a concrete setup prompt.
@@ -270,7 +270,7 @@ func TestSettingsOMLXNotInstalledSystemGuideAndInstall(t *testing.T) {
 	})
 
 	// Click install button runs InstallSystemOMLX, starts managed server, and persists managed oMLX settings.
-	if err := tt.Click("下载并安装系统 oMLX.app"); err != nil {
+	if err := tt.Click("安装依赖软件 oMLX"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "install + start managed + persist settings", func() bool {

@@ -211,7 +211,15 @@ func cliPath(path string) string {
 }
 
 func defaultDetectOMLXInstall(home string) string {
-	for _, candidate := range []string{"/Applications/oMLX.app", filepath.Join(home, "Applications/oMLX.app"), filepath.Join(home, ".omlx/bin/omlx")} {
+	candidates := []string{
+		"/Applications/oMLX.app",
+		filepath.Join(home, "Applications/oMLX.app"),
+		filepath.Join(home, ".omlx/bin/omlx"),
+		"/opt/homebrew/bin/omlx",
+		"/usr/local/bin/omlx",
+		filepath.Join(home, ".local/bin/omlx"),
+	}
+	for _, candidate := range candidates {
 		if cliPath(candidate) != "" {
 			return candidate
 		}

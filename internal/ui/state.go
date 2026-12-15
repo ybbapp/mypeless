@@ -215,6 +215,7 @@ type MainViewOptions struct {
 	ScanContinuityDevices func(ctx context.Context) (ContinuityScanReport, error)
 	OpenSoundSettings     func() error
 	OpenBluetoothSettings func() error
+	OpenExternalURL       func(string)
 	ClipboardWriter       func(string)
 	AppVersion            string
 	Updater               *updater.Manager
