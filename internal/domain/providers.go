@@ -105,6 +105,17 @@ type LLMClient interface {
 	ListModels(ctx context.Context, config LLMConfig) ([]string, error)
 }
 
+type LivePolishRequest struct {
+	PrevDraft    string
+	Delta        string
+	Language     string
+	Instructions string
+}
+
+type LivePolishClient interface {
+	PolishLiveDelta(context.Context, LLMConfig, LivePolishRequest) (string, error)
+}
+
 type StreamingLLMClient interface {
 	LLMClient
 	PolishStream(ctx context.Context, config LLMConfig, request PolishRequest, onDelta func(delta string)) (string, error)

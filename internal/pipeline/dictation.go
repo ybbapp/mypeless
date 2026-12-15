@@ -32,6 +32,7 @@ type recordingSession struct {
 	engine            domain.STTEngine
 	stream            *dictationStream
 	partial           domain.PartialTranscript
+	live              *livePolish
 	autoStopOnSilence bool
 	speechDetected    bool
 	lastSpeechAt      time.Time
@@ -197,6 +198,7 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 	c.snapshot.Capsule = metadata
 	if streaming, ok := engine.(domain.StreamingSTTEngine); ok {
 		if samples := c.deps.Audio.Samples(); samples != nil {
+			c.startLivePolish(levelsCtx, rec)
 			rec.stream = c.startDictationStream(rec, streaming, samples)
 		}
 	}
@@ -236,13 +238,17 @@ func (c *Controller) stopRecording(ctx context.Context, quickCommit bool) error 
 		return fmt.Errorf("%w: no active recording", domain.ErrNotFound)
 	}
 	rec.stopping = true
+	rec.levelsStop()
+	if c.snapshot.Capsule.LiveRevision != nil {
+		c.snapshot.Capsule.LiveRevision = nil
+		c.publishLocked()
+	}
 	c.workersWg.Add(1)
 	defer c.workersWg.Done()
 	c.mu.Unlock()
 
 	c.setQuickCommitEnabled(false)
 	c.resetHotkeyActive()
-	rec.levelsStop()
 	if !quickCommit {
 		if delay := c.deps.TailDrainDelay; delay > 0 {
 			select {
@@ -335,6 +341,7 @@ func (c *Controller) CancelRecording(_ context.Context) error {
 	if rec != nil {
 		stopAudio = !rec.stopping
 		rec.stopping = true
+		rec.levelsStop()
 		rec.cancelled = true
 		mode = rec.mode
 	}
@@ -366,7 +373,6 @@ func (c *Controller) CancelRecording(_ context.Context) error {
 		rec.stream.cancel()
 	}
 	if stopAudio {
-		rec.levelsStop()
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		_, _ = c.deps.Audio.Stop(cleanupCtx)
 		cancel()
@@ -592,6 +598,10 @@ func (c *Controller) runDictationPipeline(
 
 	rawText := trans.Text
 	processedText := rawText
+	reuseLive := quickCommit && rec.live != nil && rec.live.draft != "" && strings.TrimSpace(rec.live.appliedRaw) == rawText
+	if reuseLive {
+		processedText = rec.live.draft
+	}
 	c.mu.Lock()
 	if !c.procActive || c.procGen != procGen {
 		c.mu.Unlock()
@@ -606,7 +616,7 @@ func (c *Controller) runDictationPipeline(
 		}
 		c.snapshot.Capsule.Language = trans.Language
 	}
-	c.snapshot.Capsule.PartialText = rawText
+	c.snapshot.Capsule.PartialText = processedText
 	c.publishLocked()
 	c.mu.Unlock()
 
@@ -655,6 +665,8 @@ func (c *Controller) runDictationPipeline(
 		llmProvider = settings.LLM.Provider
 		sceneID = string(domain.SceneTranslation)
 		sceneName = "Translation"
+	} else if reuseLive {
+		llmProvider = settings.LLM.Provider
 	} else if settings.AutoPolish && llmAvailable {
 		var sceneList []domain.Scene
 		var styleRules []domain.AppStyleRule

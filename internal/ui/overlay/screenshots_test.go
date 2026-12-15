@@ -109,6 +109,15 @@ func TestOverlayScreenshots(t *testing.T) {
 
 	waveLevels := []float32{0.18, 0.34, 0.62, 0.88, 0.96, 0.70, 0.45, 0.82, 0.92, 0.64, 0.38, 0.76, 0.52, 0.30}
 
+	renderShot("capsule-live-revision", domain.AppSnapshot{
+		Settings: zhDark,
+		Capsule: domain.CapsuleState{
+			Phase: domain.CapsuleListening, Mode: domain.HotkeyPTT, Levels: waveLevels,
+			PartialText:  "帮我定后天上午十点的会议",
+			LiveRevision: &domain.LiveRevision{Revision: 1, OldText: "明天下午三点", NewText: "后天上午十点"},
+		},
+	}, capsuleWindowHeight, "已更新")
+
 	// 1. Idle (Dark & Light)
 	renderShot("capsule-idle-dark", domain.AppSnapshot{
 		Settings: zhDark,

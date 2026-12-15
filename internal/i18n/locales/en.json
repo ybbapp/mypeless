@@ -43,6 +43,7 @@
   "capsule.insertHere": "Insert here",
   "capsule.langAuto": "Auto",
   "capsule.listening": "Listening…",
+  "capsule.liveRevised": "✦ Updated: %[1]v → %[2]v",
   "capsule.liveTranscript": "Live",
   "capsule.menu.exit": "Exit",
   "capsule.menu.hideWhenIdle": "Hide capsule when idle",

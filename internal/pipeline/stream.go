@@ -32,13 +32,26 @@ func (c *Controller) startDictationStream(rec *recordingSession, engine domain.S
 			c.mu.Lock()
 			defer c.mu.Unlock()
 			if c.rec == rec && !rec.cancelled && ctx.Err() == nil {
-				if partial.Text != rec.partial.Text {
+				changed := partial.Text != rec.partial.Text
+				if changed {
 					rec.partial.Text = partial.Text
 					rec.speechDetected = true
 					rec.lastSpeechAt = c.now()
 				}
 				if language := strings.TrimSpace(partial.Language); language != "" {
 					rec.partial.Language = language
+				}
+				if changed && rec.live != nil && !rec.stopping {
+					if !strings.HasPrefix(partial.Text, rec.live.appliedRaw) {
+						rec.live.appliedRaw, rec.live.draft = "", ""
+						c.snapshot.Capsule.LiveRevision = nil
+					}
+					c.applyPartialLocked(rec)
+					c.publishLocked()
+					select {
+					case rec.live.wake <- struct{}{}:
+					default:
+					}
 				}
 			}
 		})
@@ -123,6 +136,9 @@ func (s *dictationStream) finish(ctx context.Context, buf domain.AudioBuffer) (d
 func (c *Controller) applyPartialLocked(rec *recordingSession) {
 	if rec.partial.Text != "" {
 		c.snapshot.Capsule.PartialText = rec.partial.Text
+		if live := rec.live; live != nil && strings.HasPrefix(rec.partial.Text, live.appliedRaw) {
+			c.snapshot.Capsule.PartialText = live.draft + rec.partial.Text[len(live.appliedRaw):]
+		}
 	}
 	if rec.partial.Language != "" {
 		c.snapshot.Capsule.Language = rec.partial.Language

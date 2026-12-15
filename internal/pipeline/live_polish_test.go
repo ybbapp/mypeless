@@ -1,0 +1,172 @@
+package pipeline
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+func TestDetectLiveRevision(t *testing.T) {
+	for _, tc := range []struct{ prev, next, delta, oldSpan, newSpan string }{
+		{"帮我定明天下午三点的会议", "帮我定后天上午十点的会议", "不对，改成后天上午十点", "明天下午三点", "后天上午十点"},
+		{"Use POST here", "Use PUT here", "Actually use PUT", "POST", "PUT"},
+		{"先用 SenseVoiceSmall 测一下", "先用 Qwen3-ASR 1.7B 测一下", "改成 Qwen3-ASR 1.7B", "SenseVoiceSmall", "Qwen3-ASR 1.7B"},
+		{"预算五千块左右", "预算八千块左右", "改为八千", "五千块", "八千块"},
+		{"我们先检查接口", "我们先检查接口，然后看看日志", "然后看看日志", "", ""},
+		{"我们先检查接口。", "我们先检查接口，看看是不是坏了", "看看是不是坏了", "", ""},
+		{"检查接口", "检查接口不对", "不对", "", ""},
+		{"先跑测试", "先跑单元测试", "改成单元测试", "", ""},
+		{"把这个重要接口的请求方法改为POST", "PUT", "改为PUT", "", ""},
+	} {
+		oldSpan, newSpan, ok := detectLiveRevision(tc.prev, tc.next, tc.delta)
+		if ok != (tc.oldSpan != "") || oldSpan != tc.oldSpan || newSpan != tc.newSpan {
+			t.Errorf("%q → %q: got %q → %q (%v)", tc.prev, tc.next, oldSpan, newSpan, ok)
+		}
+	}
+	if validLiveDraft(domain.LivePolishRequest{PrevDraft: "把这个重要接口的请求方法改为POST", Delta: "改为PUT"}, "PUT") {
+		t.Fatal("accepted truncated draft")
+	}
+}
+
+type liveTestClient struct {
+	*fakePolishClient
+	requests  chan domain.LivePolishRequest
+	replies   chan string
+	cancelled chan struct{}
+}
+
+func (client *liveTestClient) PolishLiveDelta(ctx context.Context, _ domain.LLMConfig, req domain.LivePolishRequest) (string, error) {
+	client.requests <- req
+	select {
+	case <-ctx.Done():
+		close(client.cancelled)
+		return "", ctx.Err()
+	case reply := <-client.replies:
+		return reply, nil
+	}
+}
+
+func liveTestFixture(t *testing.T) (*Controller, <-chan domain.AppSnapshot, *liveTestClient, *fakeNative, func(string)) {
+	t.Helper()
+	started := make(chan func(domain.PartialTranscript), 1)
+	engine := &fakeStreamEngine{
+		fakeSTTEngine: &fakeSTTEngine{id: domain.STTAppleSpeech},
+		start: func(_ context.Context, _ domain.TranscribeOptions, partial func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+			started <- partial
+			return &fakeStreamSession{cancel: func() {}, finish: func(context.Context) (domain.Transcription, error) {
+				return domain.Transcription{Text: "最终转写"}, nil
+			}}, nil
+		},
+	}
+	client := &liveTestClient{fakePolishClient: &fakePolishClient{polish: func(_ context.Context, req domain.PolishRequest) (string, error) { return req.Text, nil }}, requests: make(chan domain.LivePolishRequest, 10), replies: make(chan string, 1), cancelled: make(chan struct{})}
+	native := &fakeNative{activeApp: domain.ActiveAppContext{BundleID: "test.editor"}}
+	ctrl, sub := dictationFixture(t, Deps{Audio: &fakeAudio{stopBuf: domain.AudioBuffer{Duration: time.Second}}, Native: native, LLM: client}, engine, func(settings *domain.Settings) {
+		settings.AutoPolish = true
+		settings.LLM = domain.LLMConfig{Provider: "omlx", Model: "test"}
+	})
+	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	partial := awaitValue(t, started)
+	return ctrl, sub, client, native, func(text string) { partial(domain.PartialTranscript{Text: text, Language: "zh-CN"}) }
+}
+
+func TestLivePolishSingleFlight(t *testing.T) {
+	ctrl, sub, client, native, emit := liveTestFixture(t)
+	const first = "嗯帮我定明天下午三点的会议"
+	const draft = "帮我定明天下午三点的会议"
+	const extra = "再邀请项目经理"
+	const delta = "不对，改成后天上午十点"
+	emit(first)
+	if req := awaitValue(t, client.requests); req.Delta != first {
+		t.Fatal(req)
+	}
+	emit(first + "再邀请")
+	emit(first + extra)
+	if got := ctrl.Snapshot().Capsule.PartialText; got != first+extra {
+		t.Fatal(got)
+	}
+	client.replies <- draft
+	waitForSnapshot(t, sub, func(snap domain.AppSnapshot) bool { return snap.Capsule.PartialText == draft+extra })
+	if req := awaitValue(t, client.requests); req.Delta != extra || req.PrevDraft != draft {
+		t.Fatal(req)
+	}
+	client.replies <- draft + "，" + extra
+	ordinary := waitForSnapshot(t, sub, func(snap domain.AppSnapshot) bool { return snap.Capsule.PartialText == draft+"，"+extra })
+	if ordinary.Capsule.LiveRevision != nil {
+		t.Fatal(ordinary)
+	}
+	emit(first + extra + delta)
+	if req := awaitValue(t, client.requests); req.Delta != delta {
+		t.Fatal(req)
+	}
+	client.replies <- "帮我定后天上午十点的会议，再邀请项目经理"
+	updated := waitForSnapshot(t, sub, func(snap domain.AppSnapshot) bool { return snap.Capsule.LiveRevision != nil })
+	if rev := *updated.Capsule.LiveRevision; rev != (domain.LiveRevision{Revision: 1, OldText: "明天下午三点", NewText: "后天上午十点"}) {
+		t.Fatal(rev)
+	}
+	emit(first + extra + delta + "改成九点")
+	awaitValue(t, client.requests)
+	const final = "帮我定后天上午九点的会议，再邀请项目经理"
+	client.replies <- final
+	waitForSnapshot(t, sub, func(snap domain.AppSnapshot) bool {
+		return snap.Capsule.LiveRevision != nil && snap.Capsule.LiveRevision.Revision == 2 && snap.Capsule.PartialText == final
+	})
+	if err := ctrl.QuickCommit(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if state := awaitPhase(t, sub, domain.CapsuleSuccess); state.LiveRevision != nil {
+		t.Fatal(state)
+	}
+	native.mu.Lock()
+	defer native.mu.Unlock()
+	if len(native.injections) != 1 || native.injections[0].Text != final {
+		t.Fatal(native.injections)
+	}
+}
+
+func TestLivePolishDiscardsRewrittenPartial(t *testing.T) {
+	ctrl, sub, client, _, emit := liveTestFixture(t)
+	emit("我们先检查接口")
+	awaitValue(t, client.requests)
+	emit("我们先检查日志")
+	client.replies <- "先检查接口。"
+	if req := awaitValue(t, client.requests); req.PrevDraft != "" || req.Delta != "我们先检查日志" {
+		t.Fatal(req)
+	}
+	if got := ctrl.Snapshot().Capsule.PartialText; got != "我们先检查日志" {
+		t.Fatal(got)
+	}
+	client.replies <- "先检查日志。"
+	waitForSnapshot(t, sub, func(snap domain.AppSnapshot) bool { return snap.Capsule.PartialText == "先检查日志。" })
+	emit("我们先检查日志再部署")
+	if got := ctrl.Snapshot().Capsule.PartialText; got != "先检查日志。再部署" {
+		t.Fatal(got)
+	}
+	if err := ctrl.CancelRecording(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLivePolishCancellation(t *testing.T) {
+	for _, action := range []string{"cancel", "stop"} {
+		t.Run(action, func(t *testing.T) {
+			ctrl, sub, client, _, emit := liveTestFixture(t)
+			emit("帮我定明天的会议")
+			awaitValue(t, client.requests)
+			end, phase := ctrl.CancelRecording, domain.CapsuleCancelled
+			if action == "stop" {
+				end, phase = ctrl.StopRecording, domain.CapsuleSuccess
+			}
+			if err := end(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			awaitValue(t, client.cancelled)
+			if state := awaitPhase(t, sub, phase); state.LiveRevision != nil {
+				t.Fatal(state)
+			}
+		})
+	}
+}

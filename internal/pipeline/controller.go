@@ -912,6 +912,10 @@ func cloneSettings(s domain.Settings) domain.Settings {
 }
 
 func cloneCapsuleState(cs domain.CapsuleState) domain.CapsuleState {
+	if cs.LiveRevision != nil {
+		revision := *cs.LiveRevision
+		cs.LiveRevision = &revision
+	}
 	if cs.Levels != nil {
 		levels := make([]float32, len(cs.Levels))
 		copy(levels, cs.Levels)

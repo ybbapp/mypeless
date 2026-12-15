@@ -24,6 +24,28 @@ type memSecrets struct {
 	data map[string][]byte
 }
 
+func TestPolishLiveDelta(t *testing.T) {
+	prev := strings.Repeat("检查", 80)
+	client := NewOpenAIClient(nil, WithHTTPClient(newHandlerClient(func(writer http.ResponseWriter, req *http.Request) {
+		var payload chatCompletionRequest
+		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		thinking, set := payload.Template["enable_thinking"]
+		if !set || thinking || payload.Temperature == nil || *payload.Temperature != 0 || payload.MaxTokens != 213 || payload.Stream {
+			t.Fatalf("unexpected payload: %+v", payload)
+		}
+		if len(payload.Messages) != 2 || !strings.Contains(payload.Messages[0].Content, "后天上午十点") || payload.Messages[1].Content != "上一稿："+prev+"\n新增：然后看日志" {
+			t.Fatal(payload.Messages)
+		}
+		fmt.Fprint(writer, `{"choices":[{"message":{"content":"<think>hidden</think> 检查，然后看日志。 "}}]}`)
+	})))
+	text, err := client.PolishLiveDelta(t.Context(), domain.LLMConfig{Provider: "omlx", BaseURL: "http://localhost:42001/v1", Model: "test"}, domain.LivePolishRequest{PrevDraft: prev, Delta: "然后看日志"})
+	if err != nil || text != "检查，然后看日志。" {
+		t.Fatal(text, err)
+	}
+}
+
 func TestThinkingAcrossDeltas(t *testing.T) {
 	client := NewOpenAIClient(nil, WithHTTPClient(newHandlerClient(func(writer http.ResponseWriter, req *http.Request) {
 		writer.Header().Set("Content-Type", "text/event-stream")

@@ -43,6 +43,7 @@
   "capsule.insertHere": "插入当前窗口",
   "capsule.langAuto": "自动",
   "capsule.listening": "正在录音…",
+  "capsule.liveRevised": "✦ 已更新：%[1]v → %[2]v",
   "capsule.liveTranscript": "实时",
   "capsule.menu.exit": "退出",
   "capsule.menu.hideWhenIdle": "空闲时隐藏胶囊",
