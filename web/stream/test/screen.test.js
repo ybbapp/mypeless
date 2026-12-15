@@ -11,6 +11,7 @@ import {
   SCREEN_UNAVAILABLE_TEXT,
   applyVideoCodecPreferences,
   buildScreenMessage,
+  buildScreenZoomMessage,
   buildScreenStatsMessage,
   createScreenController,
   createScreenStatsSampler,
@@ -28,6 +29,64 @@ import {
   requestPipSafe,
   requestVideoFullscreenSafe,
 } from '../public/screen.js';
+
+test('zoom starts after legacy start and retries a mismatched active state only once', () => {
+  const sent = [];
+  const ctrl = createScreenController({ viewportWidth: 640, connectTimeoutMs: 0, onSend: msg => sent.push(msg) });
+  const start = { type: 'screen', action: 'start' };
+  const follow = { type: 'screen', action: 'zoom', zoom: 2.2, follow: true };
+  assert.deepEqual(buildScreenZoomMessage(2.2), follow);
+  assert.equal(buildScreenZoomMessage(0), null);
+  ctrl.setConnected(true);
+  ctrl.toggleWatch();
+  assert.deepEqual(sent.splice(0), [start, follow]);
+  const active = { type: 'screen-state', active: true, available: true, permission: true };
+  ctrl.handleScreenState({ ...active, active: false });
+  assert.equal(sent.length, 0);
+  ctrl.handleScreenState(active);
+  ctrl.handleScreenState(active);
+  assert.deepEqual(sent.splice(0), [follow]);
+  ctrl.retry();
+  const matching = { ...active, zoom: 2.2, follow: true };
+  assert.equal(parseScreenStateMessage(matching).zoom, 2.2);
+  assert.equal(parseScreenStateMessage(matching).follow, true);
+  ctrl.handleScreenState(matching);
+  assert.deepEqual(sent.splice(0), [start, follow]);
+  ctrl.setViewportWidth(800);
+  assert.deepEqual(sent.pop(), { type: 'screen', action: 'zoom', zoom: 1, follow: false });
+});
+
+test('manual zoom cycles, survives resize and restores even a full overview on mobile', () => {
+  const sent = [];
+  const values = new Map();
+  const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
+  const options = { viewportWidth: 390, storage, connectTimeoutMs: 0, onSend: msg => sent.push(msg) };
+  const ctrl = createScreenController(options);
+  ctrl.setConnected(true);
+  ctrl.toggleWatch();
+  assert.equal(ctrl.getViewModel().zoomLabel, '跟随 2.2×');
+  assert.equal(values.size, 0);
+  for (const [zoom, label] of [[3, '放大 3×'], [1, '全屏'], [2.2, '跟随 2.2×']]) {
+    ctrl.cycleZoom();
+    ctrl.setViewportWidth(900);
+    assert.deepEqual(sent.pop(), { type: 'screen', action: 'zoom', zoom, follow: zoom > 1 });
+    assert.equal(ctrl.getViewModel().zoomLabel, label);
+    assert.equal(values.get('mypeless.screenZoom'), String(zoom));
+    assert.equal(createScreenController(options).getState().targetZoom, zoom);
+  }
+  const desktop = createScreenController({ viewportWidth: 641, connectTimeoutMs: 0, onSend: msg => sent.push(msg) });
+  sent.length = 0;
+  desktop.setConnected(true);
+  desktop.toggleWatch();
+  assert.deepEqual(sent, [{ type: 'screen', action: 'start' }]);
+});
+
+test('remote workspace sources avoid HTML injection and inline styling', () => {
+  for (const name of ['app.js', 'screen.js', 'trackpad.js', 'mic.html', 'style.css']) {
+    const source = readFileSync(new URL(`../public/${name}`, import.meta.url), 'utf8');
+    assert.doesNotMatch(source, /innerHTML|outerHTML|insertAdjacentHTML|\.style\.|\bstyle\s*=/i, name);
+  }
+});
 import { deriveBlackoutState } from '../public/ui-state.js';
 
 test('preferHevcAndH264Codecs prioritizes video/H265 then video/H264 and applyVideoCodecPreferences handles errors safely', () => {
@@ -99,6 +158,8 @@ test('screen protocol builders and parsers validate payloads and sanitize untrus
     {
       type: 'screen-state',
       active: true,
+      zoom: 1,
+      follow: false,
       available: true,
       permission: false,
       codec: 'hevc',

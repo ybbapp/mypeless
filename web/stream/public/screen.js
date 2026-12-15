@@ -164,6 +164,27 @@ export function buildScreenMessage(action) {
   return { type: 'screen', action };
 }
 
+const ZOOM_KEY = 'mypeless.screenZoom';
+const ZOOM_LEVELS = [1, 2.2, 3];
+
+export function buildScreenZoomMessage(zoom) {
+  if (!ZOOM_LEVELS.includes(zoom)) return null;
+  return { type: 'screen', action: 'zoom', zoom, follow: zoom > 1 };
+}
+
+function readZoom(storage) {
+  try {
+    const zoom = Number(storage?.getItem(ZOOM_KEY));
+    return ZOOM_LEVELS.includes(zoom) ? zoom : null;
+  } catch {
+    return null;
+  }
+}
+
+function defaultZoom(width) {
+  return width > 0 && width <= 640 ? 2.2 : 1;
+}
+
 export function buildScreenStatsMessage({
   fps = 0,
   dropped = 0,
@@ -187,6 +208,8 @@ export function parseScreenStateMessage(raw) {
   return {
     type: 'screen-state',
     active: Boolean(raw.active),
+    zoom: Number.isFinite(raw.zoom) && raw.zoom >= 1 ? raw.zoom : 1,
+    follow: raw.follow === true,
     available: Boolean(raw.available),
     permission: Boolean(raw.permission),
     codec: normalizeCodecName(raw.codec),
@@ -540,6 +563,7 @@ export function formatScreenBadge({
 }
 
 export function deriveScreenViewModel({
+  targetZoom = 1,
   connected = false,
   watching = false,
   pipActive = false,
@@ -605,6 +629,8 @@ export function deriveScreenViewModel({
     showRetry: hasNotice,
     pillState,
     badgeText,
+    zoomed: targetZoom > 1,
+    zoomLabel: targetZoom === 3 ? '放大 3×' : targetZoom === 2.2 ? '跟随 2.2×' : '全屏',
     showPipButton: Boolean(pipSupported) && !hasNotice,
     pipButtonDisabled: !pipSupported || !pipReady || hasNotice,
     showFullscreenButton: Boolean(fullscreenSupported) && !hasNotice,
@@ -615,6 +641,8 @@ export function deriveScreenViewModel({
 }
 
 export function createScreenController({
+  storage = null,
+  viewportWidth = globalThis.innerWidth,
   onSend = () => true,
   onStateChange = () => {},
   onExitPip = () => {},
@@ -625,7 +653,10 @@ export function createScreenController({
   setTimer = (fn, ms) => setTimeout(fn, ms),
   clearTimer = id => clearTimeout(id),
 } = {}) {
+  let manualZoom = readZoom(storage);
+  let pendingZoomSync = false;
   const state = {
+    targetZoom: manualZoom ?? defaultZoom(viewportWidth),
     connected: false,
     remoteEnabled: true,
     watching: false,
@@ -683,6 +714,29 @@ export function createScreenController({
 
   function notify() {
     onStateChange(deriveScreenViewModel(state), { ...state });
+  }
+
+  function changeZoom(zoom) {
+    if (zoom === state.targetZoom) return;
+    state.targetZoom = zoom;
+    if (state.watching) {
+      pendingZoomSync = true;
+      onSend(buildScreenZoomMessage(zoom));
+    }
+    notify();
+  }
+
+  function startWatch() {
+    state.watching = true;
+    state.active = false;
+    state.hasVideoFrame = false;
+    state.permission = true;
+    state.errorCode = null;
+    pendingZoomSync = true;
+    onSend(buildScreenMessage('start'));
+    if (state.targetZoom > 1) onSend(buildScreenZoomMessage(state.targetZoom));
+    armConnectTimer();
+    notify();
   }
 
   function stopWatch({ sendStop = true, exitPip = true } = {}) {
@@ -801,6 +855,19 @@ export function createScreenController({
       notify();
     },
 
+    setViewportWidth(width) {
+      if (manualZoom === null) changeZoom(defaultZoom(width));
+    },
+
+    cycleZoom() {
+      const index = ZOOM_LEVELS.indexOf(state.targetZoom);
+      manualZoom = ZOOM_LEVELS[(index + 1) % ZOOM_LEVELS.length];
+      try {
+        storage?.setItem(ZOOM_KEY, String(manualZoom));
+      } catch {}
+      changeZoom(manualZoom);
+    },
+
     toggleWatch() {
       if (state.watching) {
         stopWatch({ sendStop: true, exitPip: true });
@@ -815,15 +882,8 @@ export function createScreenController({
       if ((state.hasScreenState && !state.available) || state.errorCode === 'screen_unavailable') {
         return { ok: false, started: false, reason: 'unavailable', notice: SCREEN_UNAVAILABLE_TEXT };
       }
-      state.watching = true;
       state.pipActive = false;
-      state.active = false;
-      state.hasVideoFrame = false;
-      state.permission = true;
-      state.errorCode = null;
-      onSend(buildScreenMessage('start'));
-      armConnectTimer();
-      notify();
+      startWatch();
       return { ok: true, started: true, notice: '' };
     },
 
@@ -831,14 +891,7 @@ export function createScreenController({
 
     retry() {
       if (!state.connected || !state.remoteEnabled) return false;
-      state.watching = true;
-      state.active = false;
-      state.hasVideoFrame = false;
-      state.permission = true;
-      state.errorCode = null;
-      onSend(buildScreenMessage('start'));
-      armConnectTimer();
-      notify();
+      startWatch();
       return true;
     },
 
@@ -867,6 +920,11 @@ export function createScreenController({
       state.height = parsed.height;
       state.fps = parsed.fps;
       state.tier = parsed.tier;
+      if (state.watching && parsed.active && pendingZoomSync) {
+        pendingZoomSync = false;
+        const target = buildScreenZoomMessage(state.targetZoom);
+        if (parsed.zoom !== target.zoom || parsed.follow !== target.follow) onSend(target);
+      }
 
       if (!parsed.permission) {
         stopConnectTimer();
