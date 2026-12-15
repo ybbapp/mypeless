@@ -18,6 +18,7 @@ type LaunchRequest struct {
 }
 
 type LaunchResult struct {
+	FallbackUsed                               bool
 	Launched, FallbackCopy                     bool
 	AgentProvider, AgentPath, Terminal, Reason string
 }
@@ -49,14 +50,15 @@ func (manager Manager) Launch(ctx context.Context, cfg domain.AgentCLIConfig, re
 		if !started {
 			return LaunchResult{Reason: "busy"}
 		}
-		return LaunchResult{Launched: true, AgentProvider: manager.runner.State().AgentProvider}
+		state := manager.runner.State()
+		return LaunchResult{Launched: true, AgentProvider: state.AgentProvider, FallbackUsed: state.FallbackNote != ""}
 	}
 	det := manager.detect(ctx, cfg, false)
 	argv, ok := BuildCommand(cfg, det, req.Prompt)
 	if !ok {
 		return LaunchResult{FallbackCopy: true, Reason: "not_installed"}
 	}
-	if len(det.AvailableTerminals) == 0 || cfg.LaunchMode == "herdr" && !slices.Contains(det.AvailableTerminals, "herdr") {
+	if len(det.AvailableTerminals) == 0 || cfg.LaunchMode == "herdr" && !cfg.AutoFallback() && !slices.Contains(det.AvailableTerminals, "herdr") {
 		return LaunchResult{FallbackCopy: true, Reason: "no_terminal"}
 	}
 	terminal := cfg.Terminal
@@ -64,6 +66,7 @@ func (manager Manager) Launch(ctx context.Context, cfg domain.AgentCLIConfig, re
 		terminal = det.AvailableTerminals[0]
 	}
 	result := LaunchResult{AgentProvider: det.Active.Provider, AgentPath: argv[0], Terminal: terminal}
+	result.FallbackUsed = det.FallbackUsed || cfg.LaunchMode == "herdr" && terminal != "herdr"
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if err := manager.open(ctx, terminal, argv, req); err != nil {

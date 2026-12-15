@@ -82,9 +82,54 @@ func TestMissingAndRemoved(t *testing.T) {
 	cfg.Provider = "pi"
 	files["bin/codex"] = &fstest.MapFile{Mode: 0755}
 	delete(files, "home/.local/bin/pi")
+	cfg.FallbackEnabled = new(false)
 	checkMissing(true)
 	cfg.Provider = "custom"
 	checkMissing(true)
+}
+
+func TestPriorityAndFallback(t *testing.T) {
+	manager := fake(fstest.MapFS{"bin/pi": {Mode: 0755}, "bin/agy": {Mode: 0755}, "bin/tool": {Mode: 0755}})
+	cfg := domain.AgentCLIConfig{PriorityOrder: []string{"pi", "", "pi", "unknown", "custom"}}
+	det := manager.Detect(cfg)
+	if len(det.Available) != 2 || len(det.NotInstalled) != 4 || det.Active.Provider != "pi" || !slices.Equal(det.Candidates, det.Available) || det.Candidates[1].Provider != "agy" {
+		t.Fatal(det)
+	}
+	for _, missing := range det.NotInstalled {
+		if missing.Installed || slices.ContainsFunc(det.Available, func(agent DetectedAgent) bool { return agent.Provider == missing.Provider }) {
+			t.Fatal(det)
+		}
+	}
+	for _, provider := range []string{"codex", "custom"} {
+		cfg.Provider, cfg.ExtraArgs = provider, "--private"
+		det = manager.Detect(cfg)
+		if !det.MissingConfigured || !det.FallbackUsed || det.Active.Provider != "pi" {
+			t.Fatal(det)
+		}
+		for _, build := range []func(domain.AgentCLIConfig, Detection, string) ([]string, bool){BuildCommand, BuildHeadlessCommand} {
+			if args, ok := build(cfg, det, prompt); !ok || slices.Contains(args, "--private") {
+				t.Fatal(args)
+			}
+		}
+	}
+	cfg.Command = "tool"
+	if det = manager.Detect(cfg); det.Active.Provider != "custom" || len(det.Candidates) != 3 || det.Candidates[1].Path != "/bin/pi" {
+		t.Fatal(det)
+	}
+}
+
+func TestHerdrFallback(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	manager := fake(fstest.MapFS{"bin/pi": {Mode: 0755}, "Applications/Ghostty.app": {Mode: fs.ModeDir}})
+	manager.execRunner = func(context.Context, string, ...string) error { return nil }
+	cfg := domain.AgentCLIConfig{LaunchMode: "herdr"}
+	if result := manager.Launch(t.Context(), cfg, LaunchRequest{}); !result.FallbackUsed || !result.Launched || result.Terminal != "ghostty" {
+		t.Fatal(result)
+	}
+	cfg.FallbackEnabled = new(false)
+	if result := manager.Launch(t.Context(), cfg, LaunchRequest{}); !result.FallbackCopy {
+		t.Fatal(result)
+	}
 }
 
 func TestNoTerminal(t *testing.T) {

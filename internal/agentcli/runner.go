@@ -1,7 +1,9 @@
 package agentcli
 
 import (
+	"bytes"
 	"context"
+	"maps"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -17,6 +19,9 @@ import (
 )
 
 type RunState struct {
+	FallbackCopy                                       bool
+	TriedAgents                                        []string
+	FallbackNote                                       string
 	Usage                                              *pricing.TokenUsage
 	Cost                                               *pricing.CostEstimate
 	Status, Trigger, AgentProvider, AgentName          string
@@ -38,6 +43,7 @@ func (state RunState) clone() RunState {
 		state.Cost = &cost
 	}
 	state.LogLines = slices.Clone(state.LogLines)
+	state.TriedAgents = slices.Clone(state.TriedAgents)
 	state.ChangedFiles = slices.Clone(state.ChangedFiles)
 	state.Diffs = slices.Clone(state.Diffs)
 	for index := range state.Diffs {
@@ -136,31 +142,73 @@ func (runner *Runner) Start(ctx context.Context, cfg domain.AgentCLIConfig, req 
 		return false, false
 	}
 	det := runner.manager.detectAgents(cfg)
-	argv, ok := BuildHeadlessCommand(cfg, det, req.Prompt)
-	if !ok {
+	if len(det.Candidates) == 0 {
 		return false, true
 	}
-	before := snapshot(req.WorkDir)
+	if !cfg.AutoFallback() {
+		det.Candidates = det.Candidates[:1]
+	}
+	run := &runSession{cfg: cfg, req: req, remaining: det.Candidates, before: snapshot(req.WorkDir, true)}
+	if det.FallbackUsed {
+		run.chain = append(run.chain, cfg.Provider)
+	}
 	ctx, cancel := context.WithTimeout(ctx, runner.timeout)
-	cmd := runner.cmdFactory(ctx, argv[0], argv[1:]...)
-	cmd.Dir = req.WorkDir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.WaitDelay = time.Second
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
-	output := &lineWriter{runner: runner, usage: newUsageTracker(det.Active.Provider, cfg.ExtraArgs), source: cfg.PricingSourceURL}
-	cmd.Stdout, cmd.Stderr = output, output
-	if err := cmd.Start(); err != nil {
+	runner.state = RunState{Status: "running", Stage: "starting", Trigger: trigger, StartedAt: time.Now()}
+	cmd, output := runner.startNextLocked(ctx, run)
+	if cmd == nil {
+		runner.state.Status, runner.state.Stage = "failed", "failed"
+		runner.state.FinishedAt = time.Now()
+		runner.publishLocked()
+		fallback := ctx.Err() == nil
 		cancel()
-		return false, true
+		return false, fallback
 	}
 	runner.cancel = cancel
-	runner.state = RunState{Status: "running", Stage: "starting", Trigger: trigger, StartedAt: time.Now(), AgentProvider: det.Active.Provider, AgentName: det.Active.Name}
-	runner.publishLocked()
-	go runner.wait(ctx, cmd, output, before, onDone)
+	go runner.wait(ctx, cmd, output, run, onDone)
 	return true, false
 }
 
-func (runner *Runner) wait(ctx context.Context, cmd *exec.Cmd, output *lineWriter, before map[string][]byte, onDone func(RunState)) {
+type runSession struct {
+	cfg       domain.AgentCLIConfig
+	req       LaunchRequest
+	remaining []DetectedAgent
+	chain     []string
+	before    workSnapshot
+}
+
+func (runner *Runner) startNextLocked(ctx context.Context, run *runSession) (*exec.Cmd, *lineWriter) {
+	for len(run.remaining) > 0 && ctx.Err() == nil {
+		agent := run.remaining[0]
+		run.remaining = run.remaining[1:]
+		argv, ok := buildHeadlessCommandForAgent(run.cfg, agent, run.req.Prompt)
+		if !ok {
+			continue
+		}
+		run.chain = append(run.chain, agent.Provider)
+		runner.state.TriedAgents = append(runner.state.TriedAgents, agent.Provider)
+		if len(run.chain) > 1 {
+			runner.state.FallbackNote = strings.Join(run.chain, " → ")
+		}
+		cmd := runner.cmdFactory(ctx, argv[0], argv[1:]...)
+		cmd.Dir = run.req.WorkDir
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		cmd.WaitDelay = time.Second
+		cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
+		output := &lineWriter{runner: runner, usage: newUsageTracker(agent.Provider, extraArgsFor(run.cfg, agent)), source: run.cfg.PricingSourceURL}
+		cmd.Stdout, cmd.Stderr = output, output
+		if err := cmd.Start(); err != nil {
+			runner.state.LogLines = append(runner.state.LogLines, agent.Provider+": start failed")
+			continue
+		}
+		runner.state.AgentProvider, runner.state.AgentName = agent.Provider, agent.Name
+		runner.state.Stage, runner.state.LastLine = "starting", ""
+		runner.publishLocked()
+		return cmd, output
+	}
+	return nil, nil
+}
+
+func (runner *Runner) wait(ctx context.Context, cmd *exec.Cmd, output *lineWriter, run *runSession, onDone func(RunState)) {
 	err := cmd.Wait()
 	if ctx.Err() != nil {
 		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
@@ -171,13 +219,27 @@ func (runner *Runner) wait(ctx context.Context, cmd *exec.Cmd, output *lineWrite
 		output.pending.Stop()
 		output.pending = nil
 	}
-	final := runner.state.clone()
 	runner.mu.Unlock()
 	hook := runner.DiffHook
 	if hook == nil {
 		hook = diffFiles
 	}
-	diff := hook(before, snapshot(cmd.Dir))
+	failed := err != nil && ctx.Err() == nil
+	after := snapshot(cmd.Dir, failed)
+	diff := hook(run.before.markdown, after.markdown)
+	unchanged := failed && !run.before.incomplete && !after.incomplete && len(diff.ChangedFiles) == 0 &&
+		maps.Equal(run.before.other, after.other) && maps.EqualFunc(run.before.markdown, after.markdown, bytes.Equal)
+	if unchanged && len(run.remaining) > 0 {
+		runner.mu.Lock()
+		runner.state.LogLines = append(runner.state.LogLines, runner.state.AgentProvider+": failed without changes")
+		next, writer := runner.startNextLocked(ctx, run)
+		runner.mu.Unlock()
+		if next != nil {
+			runner.wait(ctx, next, writer, run, onDone)
+			return
+		}
+	}
+	final := runner.State()
 	final.FinishedAt = time.Now()
 	final.Diffs = diff.Diffs
 	final.RulesAdded, final.RulesRemoved = diff.RulesAdded, diff.RulesRemoved
@@ -192,6 +254,7 @@ func (runner *Runner) wait(ctx context.Context, cmd *exec.Cmd, output *lineWrite
 		final.Status, final.Stage = "cancelled", "cancelled"
 	case err != nil:
 		final.Status, final.Stage = "failed", "failed"
+		final.FallbackCopy = unchanged
 	default:
 		final.Status, final.Stage = "succeeded", "done"
 	}

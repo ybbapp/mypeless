@@ -816,6 +816,12 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 		}
 		s.runAsync(func() {
 			started, fallbackCopy := s.opts.AgentCLI.RunInApp(s.ctx, cfg, req, func(final agentcli.RunState) {
+				if final.FallbackCopy {
+					if s.opts.Profile != nil {
+						_ = s.opts.Profile.OpenDir()
+					}
+					s.post(fallback)
+				}
 				if s.opts.Profile != nil {
 					_, _ = s.opts.Profile.Reload()
 				}
@@ -1077,6 +1083,9 @@ func renderAgentRunProgressStrip(s *appState, lang domain.Language, st agentcli.
 			style.Wrap(true),
 		).Children(func() {
 			statusBadge(badgeText, tone)
+			if st.FallbackNote != "" {
+				statusBadge(st.FallbackNote, toneInfo)
+			}
 			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6)).Children(func() {
 				if len(st.Diffs) > 0 {
 					mygoui.Button(func() string {
@@ -1158,7 +1167,9 @@ func renderMaintenanceHistoryRow(s *appState, lang domain.Language, rec agentcli
 		parts = append(parts, timeText)
 	}
 	parts = append(parts, triggerText)
-	if rec.AgentName != "" {
+	if rec.FallbackNote != "" {
+		parts = append(parts, rec.FallbackNote)
+	} else if rec.AgentName != "" {
 		parts = append(parts, rec.AgentName)
 	} else if rec.AgentProvider != "" {
 		parts = append(parts, agentCLIProviderShortName(rec.AgentProvider))
@@ -1522,232 +1533,6 @@ func renderSettingsLLMServiceCard(s *appState, lang domain.Language) {
 					}
 					return toneDanger
 				})
-			})
-		})
-	})
-}
-
-// Tab 1 Card 3: Local Agent CLI (never errors; gentle neutral/info fallback when unavailable)
-func renderSettingsAgentCLICard(s *appState, lang domain.Language) {
-	cardCtx, cardCancel := context.WithCancel(s.ctx)
-	mygoui.OnCleanup(cardCancel)
-
-	draft := s.settingsDraft.Peek().AgentCLI
-	provOpts := agentCLIProviderOptions(lang)
-	launchModeOpts := agentCLILaunchModeOptions(lang)
-	termOpts := agentCLITerminalOptions(lang)
-
-	initLaunchMode := strings.ToLower(strings.TrimSpace(draft.LaunchMode))
-	if initLaunchMode == "" {
-		initLaunchMode = "app"
-	}
-
-	provSel := mygoui.NewSignal(labelForOption(provOpts, draft.Provider))
-	launchModeSig := mygoui.NewSignal(initLaunchMode)
-	launchModeSel := mygoui.NewSignal(labelForOption(launchModeOpts, initLaunchMode))
-	termSel := mygoui.NewSignal(labelForOption(termOpts, draft.Terminal))
-	cmdSig := mygoui.NewSignal(draft.Command)
-	extraArgsSig := mygoui.NewSignal(draft.ExtraArgs)
-	advancedOpen := mygoui.NewSignal(false)
-
-	initDet := agentcli.Detection{}
-	detSig := mygoui.NewSignal(&initDet)
-	checkingSig := mygoui.NewSignal(s.opts.AgentCLI != nil)
-
-	detectAsync := func(markChecking bool) {
-		if s.opts.AgentCLI == nil {
-			if markChecking {
-				checkingSig.Set(false)
-			}
-			return
-		}
-		cfg := s.settingsDraft.Peek().AgentCLI
-		if markChecking {
-			checkingSig.Set(true)
-		}
-		s.runAsync(func() {
-			det := s.opts.AgentCLI.Detect(cfg)
-			s.post(func() {
-				if cardCtx.Err() != nil {
-					return
-				}
-				cp := det
-				detSig.Set(&cp)
-				checkingSig.Set(false)
-			})
-		})
-	}
-	if s.opts.AgentCLI != nil {
-		detectAsync(false)
-	}
-
-	watchChange(provSel.Get, func(lbl string) {
-		val, ok := valueForOption(provOpts, lbl)
-		if !ok {
-			return
-		}
-		s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
-			c.AgentCLI.Provider = val
-			return c
-		})
-		s.settingsDirty.Set(true)
-		if val == "custom" {
-			advancedOpen.Set(true)
-		}
-		detectAsync(true)
-	})
-	watchChange(launchModeSel.Get, func(lbl string) {
-		val, ok := valueForOption(launchModeOpts, lbl)
-		if !ok {
-			return
-		}
-		launchModeSig.Set(val)
-		s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
-			c.AgentCLI.LaunchMode = val
-			return c
-		})
-		s.settingsDirty.Set(true)
-	})
-	watchChange(termSel.Get, func(lbl string) {
-		val, ok := valueForOption(termOpts, lbl)
-		if !ok {
-			return
-		}
-		s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
-			c.AgentCLI.Terminal = val
-			return c
-		})
-		s.settingsDirty.Set(true)
-	})
-	watchChange(cmdSig.Get, func(v string) {
-		s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
-			c.AgentCLI.Command = strings.TrimSpace(v)
-			return c
-		})
-		s.settingsDirty.Set(true)
-	})
-	watchChange(extraArgsSig.Get, func(v string) {
-		s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
-			c.AgentCLI.ExtraArgs = strings.TrimSpace(v)
-			return c
-		})
-		s.settingsDirty.Set(true)
-	})
-
-	agentStatusInfo := func() (string, badgeTone) {
-		if checkingSig.Get() {
-			return t(s.tr, lang, "settings.agentCli.statusChecking"), toneNeutral
-		}
-		ptr := detSig.Get()
-		if ptr == nil {
-			return t(s.tr, lang, "settings.agentCli.statusNotFound"), toneNeutral
-		}
-		det := *ptr
-		if det.Active != nil {
-			name := det.Active.Name
-			if strings.TrimSpace(name) == "" {
-				name = agentCLIProviderShortName(det.Active.Provider)
-			}
-			return t(s.tr, lang, "settings.agentCli.statusReady", name), toneSuccess
-		}
-		if det.MissingConfigured {
-			return t(s.tr, lang, "settings.agentCli.statusMissingConfigured"), toneInfo
-		}
-		return t(s.tr, lang, "settings.agentCli.statusNotFound"), toneNeutral
-	}
-
-	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
-		// Top row: Local Agent CLI + non-error semantic badge + Refresh
-		mygoui.Row().Style(
-			style.Direction(style.Horizontal),
-			style.Align(style.Center),
-			style.Justify(style.SpaceBetween),
-			style.Gap(10),
-			style.Wrap(true),
-		).Children(func() {
-			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
-				mygoui.Text(t(s.tr, lang, "settings.agentCli.title")).Style(sectionTitleStyle)
-				reactiveStatusBadge(func() string {
-					txt, _ := agentStatusInfo()
-					return txt
-				}, func() badgeTone {
-					_, tone := agentStatusInfo()
-					return tone
-				})
-			})
-			mygoui.Button(t(s.tr, lang, "settings.omlx.refresh")).Label("Refresh Agent CLI").OnClick(func() { detectAsync(true) })
-		})
-
-		// Agent Tool dropdown
-		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10)).Children(func() {
-			mygoui.Text(t(s.tr, lang, "settings.agentCli.provider")).Style(style.FontSize(13), style.FontWeight(style.Medium))
-			mygoui.Select(provSel, optionLabels(provOpts)).Label(t(s.tr, lang, "settings.agentCli.provider"))
-		})
-
-		// Launch Mode dropdown (In-app / Herdr / External Terminal)
-		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10)).Children(func() {
-			mygoui.Text(t(s.tr, lang, "settings.agentCli.launchMode")).Style(style.FontSize(13), style.FontWeight(style.Medium))
-			mygoui.Select(launchModeSel, optionLabels(launchModeOpts)).Label(t(s.tr, lang, "settings.agentCli.launchMode"))
-		})
-
-		// Launch Terminal dropdown — shown ONLY when Launch Mode == "terminal"
-		mygoui.Show(func() bool { return launchModeSig.Get() == "terminal" }, func() {
-			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10)).Children(func() {
-				mygoui.Text(t(s.tr, lang, "settings.agentCli.terminal")).Style(style.FontSize(13), style.FontWeight(style.Medium))
-				mygoui.Select(termSel, optionLabels(termOpts)).Label(t(s.tr, lang, "settings.agentCli.terminal"))
-			})
-		})
-
-		// Bottom row: collapsed Advanced Options toggle + Test Launch
-		mygoui.Row().Style(
-			style.Direction(style.Horizontal),
-			style.Align(style.Center),
-			style.Justify(style.SpaceBetween),
-			style.Gap(10),
-			style.Wrap(true),
-		).Children(func() {
-			mygoui.Button(func() string {
-				if advancedOpen.Get() {
-					return t(s.tr, lang, "settings.agentCli.advancedHide")
-				}
-				return t(s.tr, lang, "settings.agentCli.advancedShow")
-			}).Label(t(s.tr, lang, "settings.agentCli.advancedLabel")).OnClick(func() {
-				advancedOpen.Set(!advancedOpen.Peek())
-			})
-
-			mygoui.Button(t(s.tr, lang, "settings.agentCli.testLaunch")).
-				Label(t(s.tr, lang, "settings.agentCli.testLaunch")).
-				OnClick(func() {
-					workDir := ""
-					if s.opts.Profile != nil {
-						workDir = s.opts.Profile.Dir()
-					}
-					s.launchAgentOrFallback(lang, agentcli.LaunchRequest{
-						Title:   t(s.tr, lang, "settings.agentCli.testTitle"),
-						WorkDir: workDir,
-						Prompt:  t(s.tr, lang, "settings.agentCli.testPrompt"),
-					}, false)
-				})
-		})
-
-		// Collapsible Advanced Options (Command Path + Extra Args)
-		mygoui.Show(advancedOpen, func() {
-			mygoui.Column().Style(subtleCardStyle, style.Gap(8)).Children(func() {
-				mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10)).Children(func() {
-					mygoui.Text(t(s.tr, lang, "settings.agentCli.command")).Style(smallLabelStyle, style.Width(100))
-					mygoui.TextInput(cmdSig).
-						Placeholder(t(s.tr, lang, "settings.agentCli.commandPlaceholder")).
-						Label(t(s.tr, lang, "settings.agentCli.command")).
-						Style(style.Grow(1))
-				})
-				mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10)).Children(func() {
-					mygoui.Text(t(s.tr, lang, "settings.agentCli.extraArgs")).Style(smallLabelStyle, style.Width(100))
-					mygoui.TextInput(extraArgsSig).
-						Placeholder(t(s.tr, lang, "settings.agentCli.extraArgsPlaceholder")).
-						Label(t(s.tr, lang, "settings.agentCli.extraArgs")).
-						Style(style.Grow(1))
-				})
-				renderPricingSource(s, lang)
 			})
 		})
 	})

@@ -31,7 +31,7 @@ func TestOutputLine(t *testing.T) {
 
 func TestHeadlessFormatOverride(t *testing.T) {
 	for provider, extra := range map[string]string{"codex": "--json", "claude": "--output-format=json", "agy": "--output-format text"} {
-		args, _ := BuildHeadlessCommand(domain.AgentCLIConfig{ExtraArgs: extra}, Detection{Active: &DetectedAgent{Provider: provider, Path: "agent"}}, "prompt")
+		args, _ := BuildHeadlessCommand(domain.AgentCLIConfig{Provider: provider, ExtraArgs: extra}, Detection{Active: &DetectedAgent{Provider: provider, Path: "agent"}}, "prompt")
 		line := strings.Join(args, " ")
 		if strings.Count(line, extra) != 1 || strings.Contains(line, "stream-json") || strings.Contains(line, "--verbose") {
 			t.Fatal(line)

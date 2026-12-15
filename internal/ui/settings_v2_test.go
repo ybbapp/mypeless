@@ -1,13 +1,18 @@
 package ui
 
 import (
+	"bytes"
 	"context"
+	"image/png"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/agentcli"
 	"github.com/ybbapp/mypeless/internal/domain"
@@ -113,6 +118,7 @@ func (f *fakeProfileService) AgentMaintenancePrompt(lang domain.Language) string
 }
 
 type fakeAgentCLIService struct {
+	detectFn        func(domain.AgentCLIConfig) agentcli.Detection
 	mu              sync.Mutex
 	detection       agentcli.Detection
 	launchRes       agentcli.LaunchResult
@@ -138,7 +144,98 @@ func (f *fakeAgentCLIService) Detect(cfg domain.AgentCLIConfig) agentcli.Detecti
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.detectCalls = append(f.detectCalls, cfg)
+	if f.detectFn != nil {
+		return f.detectFn(cfg)
+	}
 	return f.detection
+}
+
+func agentCardTester(test *testing.T, theme domain.Theme) (*mygoui.Tester, *appState) {
+	test.Helper()
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	ctrl.snap.Settings.Theme = theme
+	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts.AgentCLI = &fakeAgentCLIService{detectFn: func(cfg domain.AgentCLIConfig) agentcli.Detection {
+		var det agentcli.Detection
+		for _, provider := range agentcli.NormalizePriorityOrder(cfg.PriorityOrder) {
+			agent := agentcli.DetectedAgent{Provider: provider, Name: agentCLIProviderShortName(provider)}
+			switch provider {
+			case "agy", "codex", "pi":
+				agent.Installed = true
+				agent.Path = "/opt/homebrew/bin/" + provider
+				det.Available = append(det.Available, agent)
+				if det.Active == nil || cfg.Provider == provider {
+					det.Active = &agent
+				}
+			default:
+				det.NotInstalled = append(det.NotInstalled, agent)
+			}
+		}
+		return det
+	}}
+	var state *appState
+	view := mygoui.NewTester(func() {
+		state = newAppState(ctrl, &i18n.Translator{}, opts, mygoui.Current())
+		applyWindowTheme(mygoui.Current(), theme)
+		mygoui.Column().Style(style.Padding(16), style.Background(style.Palette.Background), style.Height(style.Fill)).Children(func() { renderSettingsAgentCLICard(state, domain.LanguageChinese) })
+	}, 740, 538)
+	test.Cleanup(state.cancel)
+	waitFor(test, view, "available agents", func() bool {
+		return view.HasText("已检测到可用") && view.HasText("3 个可用") && view.HasText("支持但未安装") && view.HasText("Claude Code (claude)") && view.HasText("Antigravity → Codex → Pi")
+	})
+	return view, state
+}
+
+func TestAgentCardPriority(t *testing.T) {
+	view, state := agentCardTester(t, domain.ThemeLight)
+	click := func(label string) {
+		t.Helper()
+		if err := view.Click(label); err != nil {
+			t.Fatal(err)
+		}
+	}
+	click("↑ codex")
+	waitFor(t, view, "move up", func() bool { return view.HasText("Codex → Antigravity → Pi") })
+	cfg := state.settingsDraft.Peek().AgentCLI
+	if cfg.Provider != "" || cfg.PriorityOrder[0] != "codex" || !state.settingsDirty.Peek() {
+		t.Fatal(cfg)
+	}
+	click("↓ agy")
+	waitFor(t, view, "move down", func() bool { return view.HasText("Codex → Pi → Antigravity") })
+	click("Pi (pi)")
+	waitFor(t, view, "lock", func() bool {
+		return state.settingsDraft.Peek().AgentCLI.Provider == "pi" && view.HasText("将使用 Pi (pi)")
+	})
+	click("✦ 自动按优先级（推荐）")
+	waitFor(t, view, "auto", func() bool {
+		return state.settingsDraft.Peek().AgentCLI.Provider == "auto" && view.HasText("将使用 Codex (codex)")
+	})
+	click("自动回退")
+	waitFor(t, view, "disable fallback", func() bool { return !state.settingsDraft.Peek().AgentCLI.AutoFallback() })
+	assertNoReactiveBugs(t, view)
+}
+
+func TestAgentCardScreenshots(t *testing.T) {
+	if os.Getenv("MYPELESS_UI_SHOTS") != "1" {
+		t.Skip("MYPELESS_UI_SHOTS=1")
+	}
+	const dir = "/tmp/mypeless-ui-shots"
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, theme := range []domain.Theme{domain.ThemeDark, domain.ThemeLight} {
+		view, _ := agentCardTester(t, theme)
+		view.Advance(150 * time.Millisecond)
+		assertNoReactiveBugs(t, view)
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, view.Image()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "agent-cli-"+string(theme)+".png"), buf.Bytes(), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
 }
 
 func (f *fakeAgentCLIService) Launch(_ context.Context, cfg domain.AgentCLIConfig, req agentcli.LaunchRequest) agentcli.LaunchResult {
@@ -393,7 +490,7 @@ func TestSettingsV2FourTabsLayoutAndCrossNavigation(t *testing.T) {
 			tt.HasText("设为润色") &&
 			tt.HasText("润色模型服务") &&
 			tt.HasText("本地 Agent CLI") &&
-			tt.HasText("● 已就绪 · Pi (pi)") &&
+			tt.HasText("将使用 Pi (pi)") &&
 			tt.HasText("▸ 云端语音识别密钥")
 	})
 
@@ -404,18 +501,6 @@ func TestSettingsV2FourTabsLayoutAndCrossNavigation(t *testing.T) {
 	}
 	if llmPresetNeedsBaseURL("omlx") || llmPresetNeedsAPIKey("omlx") {
 		t.Fatalf("expected oMLX LLM preset to require neither BaseURL nor APIKey")
-	}
-
-	// Verify Pi (pi) is present in Agent CLI options.
-	foundPi := false
-	for _, opt := range agentCLIProviderOptions(domain.LanguageChinese) {
-		if opt.Value == "pi" && opt.Label == "Pi (pi)" {
-			foundPi = true
-			break
-		}
-	}
-	if !foundPi {
-		t.Fatalf("expected Pi (pi) in agentCLIProviderOptions")
 	}
 
 	// 3. Click "设为润色" on Qwen3.5-4B-MLX-4bit -> sets LLM to omlx + Qwen3.5-4B-MLX-4bit, shows oMLX LLM tip, hides API Key.
@@ -549,7 +634,7 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 			prof.mu.Lock()
 			opened := prof.openCalls == 1
 			prof.mu.Unlock()
-			return copied && opened && tt.HasText("未检测到本地 Agent CLI，已复制维护指令并打开目录。")
+			return copied && opened && tt.HasText("本地 Agent CLI 不可用，已复制维护指令并打开目录。")
 		})
 
 		// Switch to Tab 1 -> neutral "未检测到" badge, never an error.
@@ -557,7 +642,7 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "agent CLI shows neutral not detected", func() bool {
-			return tt.HasText("本地 Agent CLI") && tt.HasText("未检测到")
+			return tt.HasText("本地 Agent CLI") && tt.HasText("未检测到可用")
 		})
 		assertNoReactiveBugs(t, tt)
 	}
@@ -599,7 +684,7 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 			clipMu.Lock()
 			copied := len(clip) > 0 && strings.Contains(clip[len(clip)-1], "Mypeless")
 			clipMu.Unlock()
-			return copied && tt.HasText("未检测到本地 Agent CLI，已复制指令到剪贴板。")
+			return copied && tt.HasText("本地 Agent CLI 不可用，已复制指令到剪贴板。")
 		})
 		assertNoReactiveBugs(t, tt)
 	}
@@ -633,7 +718,7 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 			prof.mu.Lock()
 			opened := prof.openCalls == 1
 			prof.mu.Unlock()
-			return copied && opened && tt.HasText("No local Agent CLI detected. Copied maintenance prompt and opened folder.")
+			return copied && opened && tt.HasText("Local Agent CLI unavailable. Copied maintenance prompt and opened folder.")
 		})
 		assertNoReactiveBugs(t, tt)
 	}

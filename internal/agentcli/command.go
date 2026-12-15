@@ -59,12 +59,24 @@ func BuildCommand(cfg domain.AgentCLIConfig, det Detection, prompt string) ([]st
 	if agent == nil || agent.Path == "" {
 		return nil, false
 	}
-	args := SplitArgs(cfg.ExtraArgs)
+	return buildCommandForAgent(cfg, *agent, prompt)
+}
+
+func extraArgsFor(cfg domain.AgentCLIConfig, agent DetectedAgent) string {
+	if cfg.Provider != agent.Provider {
+		return ""
+	}
+	return cfg.ExtraArgs
+}
+
+func buildCommandForAgent(cfg domain.AgentCLIConfig, agent DetectedAgent, prompt string) ([]string, bool) {
+	extra := extraArgsFor(cfg, agent)
+	args := SplitArgs(extra)
 	if agent.Provider == "custom" {
 		for index, arg := range args {
 			args[index] = strings.ReplaceAll(arg, "{prompt}", prompt)
 		}
-		if strings.Contains(cfg.ExtraArgs, "{prompt}") {
+		if strings.Contains(extra, "{prompt}") {
 			prompt = ""
 		}
 	}
@@ -86,8 +98,12 @@ func BuildHeadlessCommand(cfg domain.AgentCLIConfig, det Detection, prompt strin
 	if agent == nil || agent.Path == "" {
 		return nil, false
 	}
+	return buildHeadlessCommandForAgent(cfg, *agent, prompt)
+}
+
+func buildHeadlessCommandForAgent(cfg domain.AgentCLIConfig, agent DetectedAgent, prompt string) ([]string, bool) {
 	argv := []string{agent.Path}
-	extra := SplitArgs(cfg.ExtraArgs)
+	extra := SplitArgs(extraArgsFor(cfg, agent))
 	switch agent.Provider {
 	case "codex":
 		argv = append(argv, "exec", "--no-daemon")
@@ -113,9 +129,7 @@ func BuildHeadlessCommand(cfg domain.AgentCLIConfig, det Detection, prompt strin
 	case "pi", "gemini":
 		return append(argv, "-p", prompt), true
 	case "custom":
-		if strings.Contains(cfg.ExtraArgs, "{prompt}") {
-			return BuildCommand(cfg, det, prompt)
-		}
+		return buildCommandForAgent(cfg, agent, prompt)
 	case "codex", "opencode":
 	default:
 		return nil, false

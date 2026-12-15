@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -49,7 +50,47 @@ func scriptRunner(t *testing.T, script string) (*Runner, domain.AgentCLIConfig, 
 	runner := NewManager().Runner()
 	runner.HistoryPath = filepath.Join(dir, "history.json")
 	runner.timeout = 4 * time.Second
-	return runner, domain.AgentCLIConfig{Provider: "custom", Command: path}, LaunchRequest{WorkDir: dir, Prompt: prompt}
+	return runner, domain.AgentCLIConfig{Provider: "custom", Command: path, FallbackEnabled: new(false)}, LaunchRequest{WorkDir: dir, Prompt: prompt}
+}
+
+func TestRunFallback(t *testing.T) {
+	for _, test := range []struct {
+		name, script string
+		retry        bool
+	}{
+		{"start", "", true}, {"exit", "exit 1", true}, {"changed", "echo edit > polish.md; exit 1", false}, {"other", "echo edit > other.txt; exit 1", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			manager := fake(fstest.MapFS{"bin/codex": {Mode: 0755}, "bin/pi": {Mode: 0755}})
+			runner := NewRunner(&manager)
+			dir := t.TempDir()
+			runner.HistoryPath = filepath.Join(dir, "history.json")
+			runner.cmdFactory = func(ctx context.Context, path string, args ...string) *exec.Cmd {
+				if path == "/bin/pi" {
+					return exec.CommandContext(ctx, "/bin/sh", "-c", "echo done")
+				}
+				if test.script == "" {
+					return exec.CommandContext(ctx, filepath.Join(dir, "missing"))
+				}
+				return exec.CommandContext(ctx, "/bin/sh", "-c", test.script)
+			}
+			done := make(chan RunState, 1)
+			if started, copyPrompt := runner.Start(t.Context(), domain.AgentCLIConfig{}, LaunchRequest{WorkDir: dir}, "manual", func(state RunState) { done <- state }); !started || copyPrompt {
+				t.Fatal(started, copyPrompt)
+			}
+			final := nextState(t, done)
+			if test.retry {
+				if final.Status != "succeeded" || !slices.Equal(final.TriedAgents, []string{"codex", "pi"}) || final.FallbackNote != "codex → pi" || final.AgentProvider != "pi" {
+					t.Fatal(final)
+				}
+			} else if final.Status != "failed" || len(final.TriedAgents) != 1 || final.FallbackNote != "" {
+				t.Fatal(final)
+			}
+			if history := runner.History(); len(history) != 1 || history[0].FallbackNote != final.FallbackNote || !slices.Equal(history[0].TriedAgents, final.TriedAgents) {
+				t.Fatal(history)
+			}
+		})
+	}
 }
 
 func nextState(t *testing.T, updates <-chan RunState) RunState {
@@ -64,6 +105,30 @@ func nextState(t *testing.T, updates <-chan RunState) RunState {
 		t.Fatal("no state update")
 	}
 	return RunState{}
+}
+
+func TestFallbackExhausted(t *testing.T) {
+	manager := fake(fstest.MapFS{"bin/pi": {Mode: 0755}, "bin/codex": {Mode: 0755}})
+	runner := NewRunner(&manager)
+	req := LaunchRequest{WorkDir: t.TempDir()}
+	runner.HistoryPath = filepath.Join(req.WorkDir, "history.json")
+	runner.cmdFactory = func(ctx context.Context, path string, args ...string) *exec.Cmd {
+		return exec.CommandContext(ctx, filepath.Join(req.WorkDir, "missing"))
+	}
+	cfg := domain.AgentCLIConfig{Provider: "agy"}
+	if started, copyPrompt := runner.Start(t.Context(), cfg, req, "manual", nil); started || !copyPrompt || len(runner.State().TriedAgents) != 2 {
+		t.Fatal(runner.State())
+	}
+	runner.cmdFactory = func(ctx context.Context, path string, args ...string) *exec.Cmd {
+		return exec.CommandContext(ctx, "/bin/sh", "-c", "exit 1")
+	}
+	done := make(chan RunState, 1)
+	if started, _ := runner.Start(t.Context(), cfg, req, "manual", func(final RunState) { done <- final }); !started {
+		t.Fatal("not started")
+	}
+	if final := nextState(t, done); !final.FallbackCopy || final.Status != "failed" || final.FallbackNote != "agy → codex → pi" || len(final.TriedAgents) != 2 {
+		t.Fatal(final)
+	}
 }
 
 func TestPricingUnavailableDoesNotFailRun(t *testing.T) {

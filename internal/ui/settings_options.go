@@ -426,19 +426,6 @@ func cloudSTTProviders() []domain.STTProvider {
 	}
 }
 
-func agentCLIProviderOptions(uiLang domain.Language) []selectOption {
-	return []selectOption{
-		{Label: trBi(uiLang, "Auto-detect (Recommended)", "自动检测（推荐）"), Value: ""},
-		{Label: "Antigravity (agy)", Value: "agy"},
-		{Label: "Codex (codex)", Value: "codex"},
-		{Label: "Claude Code (claude)", Value: "claude"},
-		{Label: "Pi (pi)", Value: "pi"},
-		{Label: "OpenCode (opencode)", Value: "opencode"},
-		{Label: "Gemini CLI (gemini)", Value: "gemini"},
-		{Label: trBi(uiLang, "Custom command", "自定义命令"), Value: "custom"},
-	}
-}
-
 func agentCLILaunchModeOptions(uiLang domain.Language) []selectOption {
 	return []selectOption{
 		{Label: trBi(uiLang, "In-app (Default, live progress)", "应用内执行（默认，显示进度）"), Value: "app"},

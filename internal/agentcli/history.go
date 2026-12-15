@@ -2,7 +2,9 @@ package agentcli
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -35,6 +37,8 @@ type MaintenanceDiff struct {
 }
 
 type MaintenanceRecord struct {
+	TriedAgents   []string              `json:"triedAgents,omitempty"`
+	FallbackNote  string                `json:"fallbackNote,omitempty"`
 	TokensPerSec  float64               `json:"tokensPerSec,omitempty"`
 	Usage         *pricing.TokenUsage   `json:"usage,omitempty"`
 	Cost          *pricing.CostEstimate `json:"cost,omitempty"`
@@ -58,21 +62,64 @@ type MaintenanceRecord struct {
 	Summary       string                `json:"summary,omitempty"`
 }
 
-func snapshot(dir string) map[string][]byte {
+type workSnapshot struct {
+	markdown   map[string][]byte
+	other      map[string][32]byte
+	incomplete bool
+}
+
+func snapshot(dir string, guard bool) workSnapshot {
 	files := make(map[string][]byte)
+	result := workSnapshot{markdown: files, other: make(map[string][32]byte)}
 	if dir == "" {
-		return files
+		result.incomplete = true
+		return result
 	}
-	filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
-		if err == nil && entry.Type().IsRegular() && strings.EqualFold(filepath.Ext(path), ".md") {
-			if data, err := os.ReadFile(path); err == nil {
-				rel, _ := filepath.Rel(dir, path)
-				files[filepath.ToSlash(rel)] = data
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			result.incomplete = true
+			return nil
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		if entry.Type().IsRegular() && strings.EqualFold(filepath.Ext(path), ".md") {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				result.incomplete = true
+				return nil
 			}
+			rel, _ := filepath.Rel(dir, path)
+			files[filepath.ToSlash(rel)] = data
+		} else if guard {
+			digest, err := fileDigest(path, entry)
+			if err != nil {
+				result.incomplete = true
+			}
+			result.other[path] = digest
 		}
 		return nil
 	})
-	return files
+	result.incomplete = result.incomplete || err != nil
+	return result
+}
+
+func fileDigest(path string, entry fs.DirEntry) ([32]byte, error) {
+	if entry.Type()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(path)
+		return sha256.Sum256([]byte(target)), err
+	}
+	if !entry.Type().IsRegular() {
+		return [32]byte{}, os.ErrInvalid
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	defer file.Close()
+	hash := sha256.New()
+	_, err = io.Copy(hash, file)
+	return [32]byte(hash.Sum(nil)), err
 }
 
 func diffFiles(before, after map[string][]byte) MaintenanceDiff {
@@ -184,6 +231,7 @@ func (state RunState) Record() MaintenanceRecord {
 		rate = domain.TokenRate(state.Usage.OutputTokens, duration)
 	}
 	return MaintenanceRecord{
+		TriedAgents: slices.Clone(state.TriedAgents), FallbackNote: state.FallbackNote,
 		Usage: state.Usage, Cost: state.Cost,
 		DurationMS: duration, TokensPerSec: rate, LogTail: state.LogLines[max(0, len(state.LogLines)-12):],
 		RulesAdded: state.RulesAdded, RulesRemoved: state.RulesRemoved, WordsAdded: state.WordsAdded, WordsRemoved: state.WordsRemoved, Diffs: state.Diffs,

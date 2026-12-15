@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,11 +18,32 @@ type DetectedAgent struct {
 }
 
 type Detection struct {
-	Agents, Available  []DetectedAgent
-	Active             *DetectedAgent
-	MissingConfigured  bool
-	ConfiguredProvider string
-	AvailableTerminals []string
+	NotInstalled, Candidates []DetectedAgent
+	FallbackUsed             bool
+	Agents, Available        []DetectedAgent
+	Active                   *DetectedAgent
+	MissingConfigured        bool
+	ConfiguredProvider       string
+	AvailableTerminals       []string
+}
+
+var DefaultPriorityOrder = []string{"agy", "codex", "claude", "pi", "opencode", "gemini"}
+
+var agentNames = map[string]string{
+	"agy": "Antigravity (agy)", "codex": "Codex (codex)", "claude": "Claude Code (claude)",
+	"pi": "Pi (pi)", "opencode": "OpenCode (opencode)", "gemini": "Gemini CLI (gemini)",
+}
+
+func NormalizePriorityOrder(order []string) []string {
+	result := make([]string, 0, len(DefaultPriorityOrder))
+	for _, providers := range [][]string{order, DefaultPriorityOrder} {
+		for _, provider := range providers {
+			if agentNames[provider] != "" && !slices.Contains(result, provider) {
+				result = append(result, provider)
+			}
+		}
+	}
+	return result
 }
 
 type Manager struct {
@@ -97,20 +119,10 @@ func (manager Manager) detectAgents(cfg domain.AgentCLIConfig) Detection {
 	}
 	det := Detection{ConfiguredProvider: cfg.Provider}
 	auto := cfg.Provider == "" || cfg.Provider == "auto"
-	presets := []DetectedAgent{
-		{Provider: "agy", Name: "Antigravity (agy)"},
-		{Provider: "codex", Name: "Codex (codex)"},
-		{Provider: "claude", Name: "Claude Code (claude)"},
-		{Provider: "pi", Name: "Pi (pi)"},
-		{Provider: "opencode", Name: "OpenCode (opencode)"},
-		{Provider: "gemini", Name: "Gemini CLI (gemini)"},
-	}
-	if cfg.Provider == "custom" {
-		presets = append(presets, DetectedAgent{Provider: "custom", Name: "Custom"})
-	}
-	for _, agent := range presets {
-		command := agent.Provider
-		if cfg.Provider == agent.Provider && (cfg.Command != "" || agent.Provider == "custom") {
+	for _, provider := range NormalizePriorityOrder(cfg.PriorityOrder) {
+		agent := DetectedAgent{Provider: provider, Name: agentNames[provider]}
+		command := provider
+		if cfg.Provider == provider && cfg.Command != "" {
 			command = cfg.Command
 		}
 		agent.Path = manager.resolve(command)
@@ -118,12 +130,33 @@ func (manager Manager) detectAgents(cfg domain.AgentCLIConfig) Detection {
 		det.Agents = append(det.Agents, agent)
 		if agent.Installed {
 			det.Available = append(det.Available, agent)
-			if det.Active == nil && (auto || cfg.Provider == agent.Provider) {
-				det.Active = &agent
+			if cfg.Provider == provider {
+				det.Candidates = append(det.Candidates, agent)
+			}
+		} else {
+			det.NotInstalled = append(det.NotInstalled, agent)
+		}
+	}
+	if cfg.Provider == "custom" {
+		path := manager.resolve(cfg.Command)
+		custom := DetectedAgent{Provider: "custom", Name: "Custom", Path: path, Installed: path != ""}
+		det.Agents = append(det.Agents, custom)
+		if custom.Installed {
+			det.Candidates = append(det.Candidates, custom)
+		}
+	}
+	det.MissingConfigured = !auto && len(det.Candidates) == 0
+	if auto || cfg.AutoFallback() {
+		for _, agent := range det.Available {
+			if agent.Provider != cfg.Provider {
+				det.Candidates = append(det.Candidates, agent)
 			}
 		}
 	}
-	det.MissingConfigured = !auto && det.Active == nil
+	if len(det.Candidates) > 0 {
+		det.Active = new(det.Candidates[0])
+		det.FallbackUsed = det.MissingConfigured
+	}
 	return det
 }
 

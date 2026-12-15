@@ -1,12 +1,18 @@
 package domain
 
 type AgentCLIConfig struct {
-	PricingSourceURL string `json:"pricingSourceUrl,omitempty"`
-	LaunchMode       string `json:"launchMode,omitempty"`
-	Provider         string `json:"provider,omitempty"`
-	Command          string `json:"command,omitempty"`
-	ExtraArgs        string `json:"extraArgs,omitempty"`
-	Terminal         string `json:"terminal,omitempty"`
+	PricingSourceURL string   `json:"pricingSourceUrl,omitempty"`
+	LaunchMode       string   `json:"launchMode,omitempty"`
+	Provider         string   `json:"provider,omitempty"`
+	PriorityOrder    []string `json:"priorityOrder,omitempty"`
+	FallbackEnabled  *bool    `json:"fallbackEnabled,omitempty"`
+	Command          string   `json:"command,omitempty"`
+	ExtraArgs        string   `json:"extraArgs,omitempty"`
+	Terminal         string   `json:"terminal,omitempty"`
+}
+
+func (config AgentCLIConfig) AutoFallback() bool {
+	return config.FallbackEnabled == nil || *config.FallbackEnabled
 }
 
 type ProfileMaintenanceConfig struct {

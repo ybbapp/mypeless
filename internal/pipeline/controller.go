@@ -895,6 +895,10 @@ func cloneSnapshot(s domain.AppSnapshot) domain.AppSnapshot {
 }
 
 func cloneSettings(s domain.Settings) domain.Settings {
+	s.AgentCLI.PriorityOrder = slices.Clone(s.AgentCLI.PriorityOrder)
+	if enabled := s.AgentCLI.FallbackEnabled; enabled != nil {
+		s.AgentCLI.FallbackEnabled = new(*enabled)
+	}
 	s.STT.Languages = slices.Clone(s.STT.Languages)
 	if s.Hotkeys.Bindings != nil {
 		bindings := make([]domain.HotkeyBinding, len(s.Hotkeys.Bindings))
