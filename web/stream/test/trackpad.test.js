@@ -521,7 +521,8 @@ test('screen-adaptive physics covers 1920px, 2560px, and 4K displays in one fast
   assert.deepEqual(normalizeHostScreen({ width: 99999, height: 99999 }), { width: 15360, height: 8640 });
 
   for (const screen of [
-    { width: 1920, height: 1080, padBounds: { left: 0, top: 0, width: 360, height: 420 } },
+    { width: 1920, height: 1080, padBounds: { left: 0, top: 0, width: 343, height: 460 } },
+    { width: 2560, height: 1440, padBounds: { left: 0, top: 0, width: 343, height: 460 } },
     { width: 2560, height: 1440, padBounds: { left: 0, top: 0, width: 360, height: 420 } },
     { width: 3840, height: 2160, padBounds: { left: 0, top: 0, width: 230, height: 360 } },
   ]) {
@@ -547,6 +548,7 @@ test('screen-adaptive physics covers 1920px, 2560px, and 4K displays in one fast
     }
     clock += 12;
     ctrl.pointerUp({ id: 1, x, y: 180, time: clock });
+    assert.equal(ctrl.isCoasting(), true);
 
     // Let ballistic coasting run to completion.
     let guard = 0;
@@ -559,6 +561,29 @@ test('screen-adaptive physics covers 1920px, 2560px, and 4K displays in one fast
     const totalX = moves.reduce((sum, m) => sum + m.dx, 0);
     assert.ok(totalX >= screen.width * 0.95, `screen=${screen.width}px expected near full coverage, got ${totalX}`);
     assert.ok(moves.every(m => Math.hypot(m.dx, m.dy) <= MAX_EVENT_DELTA_PX), 'no event may exceed single-frame safety cap');
+  }
+});
+
+test('portrait pad boosts horizontal sweeps without distorting fine aim or vertical gain', () => {
+  for (const [hostScreenWidth, hostScreenHeight] of [[1920, 1080], [2560, 1440]]) {
+    for (const padWidth of [315, 800]) {
+      const options = { padWidth, padHeight: 460, hostScreenWidth, hostScreenHeight };
+      const slow = computePointerDelta(1, 1, 48, 1, 0, options);
+      assert.ok(slow.dx / slow.dy >= 1 && slow.dx / slow.dy < 1.25);
+      const vertical = computePointerDelta(0, 8, 16, 1, 0, options);
+      assert.ok(Math.abs(vertical.dy - 8 * computePointerAcceleration(500, options)) < 0.01);
+      const horizontal = computePointerDelta(8, 0, 16, 1, 0, options);
+      if (padWidth === 315) assert.ok(horizontal.dx > 2 * vertical.dy);
+      else assert.ok(Math.abs(horizontal.dx / vertical.dy - 1) < 0.03);
+
+      const scheduler = createFakeScheduler();
+      const ctrl = createTrackpadController({ ...scheduler, hostScreen: { width: hostScreenWidth, height: hostScreenHeight } });
+      ctrl.setPadSize({ width: padWidth, height: 460 });
+      ctrl.pointerDown({ id: 1, x: 100, y: 180, time: 100 });
+      ctrl.pointerMove({ id: 1, x: 108, y: 180, time: 116 });
+      ctrl.pointerUp({ id: 1, x: 108, y: 180, time: 120 });
+      assert.equal(ctrl.isCoasting(), padWidth === 315);
+    }
   }
 });
 
@@ -598,7 +623,8 @@ test('sub-pixel residual accumulator preserves slow micro-movements without losi
   }
   ctrl.pointerUp({ id: 1, x, y: 180, time: t + 20 });
   const slowTravel = moves.reduce((s, m) => s + m.dx, 0) - beforeSlow;
-  assert.ok(slowTravel >= 7 && slowTravel <= 10, `expected precise sub-1.0 travel ~8px, got ${slowTravel}`);
+  const step = computePointerDelta(0.7, 0, 20, 1, 0, { padWidth: 332, padHeight: 420 });
+  assert.ok(Math.abs(slowTravel - step.dx * 20) < 1 && slowTravel < 14);
   assert.equal(ctrl.isCoasting(), false, 'slow glide must not trigger coasting');
 });
 

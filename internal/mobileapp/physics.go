@@ -17,8 +17,11 @@ type point struct{ x, y float64 }
 func (pos point) sub(other point) point { return point{pos.x - other.x, pos.y - other.y} }
 func (pos point) length() float64       { return math.Hypot(pos.x, pos.y) }
 
+const padEdgeWidth = 24
+
 type pad struct {
 	size, screen, start, last, residual, velocity           point
+	effectiveSpeed                                          float64
 	down, moved, edge, second, dragging, switching, braking bool
 	pressed, movedAt, released, ticked                      time.Time
 	tap                                                     point
@@ -40,6 +43,9 @@ func gain(speed float64) float64 {
 func (pad *pad) movePixels(delta point) {
 	delta.x += pad.residual.x
 	delta.y += pad.residual.y
+	if magnitude := delta.length(); magnitude > 400 {
+		delta = point{delta.x * 400 / magnitude, delta.y * 400 / magnitude}
+	}
 	whole := point{math.Trunc(delta.x), math.Trunc(delta.y)}
 	pad.residual = delta.sub(whole)
 	if whole != (point{}) {
@@ -50,12 +56,13 @@ func (pad *pad) movePixels(delta point) {
 func (pad *pad) press(pos point, now time.Time) {
 	pad.braking = pad.velocity.length() > 0
 	pad.velocity = point{}
+	pad.effectiveSpeed = 0
 	pad.second = !pad.released.IsZero() && now.Sub(pad.released) < 300*time.Millisecond && pos.sub(pad.tap).length() < 22
 	if !pad.second {
 		pad.flushTap()
 	}
 	pad.released = time.Time{}
-	pad.down, pad.moved, pad.edge = true, false, pos.x > pad.size.x-24
+	pad.down, pad.moved, pad.edge = true, false, pos.x > pad.size.x-padEdgeWidth
 	pad.start, pad.last, pad.pressed, pad.movedAt = pos, pos, now, now
 }
 
@@ -115,8 +122,16 @@ func (pad *pad) move(pos point, now time.Time) {
 		pad.send(command{Type: "s", DY: delta.y})
 		return
 	}
-	factor := gain(delta.length() / seconds)
-	pixels := point{delta.x * factor * pad.screen.x / pad.size.x, delta.y * factor * pad.screen.y / pad.size.y}
+	width, height := max(1, pad.size.x-padEdgeWidth), max(1, pad.size.y)
+	narrowness := min(1.65, max(1, height/width))
+	pad.effectiveSpeed = math.Hypot(delta.x*narrowness, delta.y) / seconds
+	densityX, densityY := pad.screen.x/width, max(1, pad.screen.y)/height
+	mismatch := min(2.8, max(1, densityX/densityY))
+	maxBoost := min(2.35, math.Pow(mismatch, .78))
+	boost := 1 + (maxBoost-1)*(.18+.82*smooth(pad.effectiveSpeed, 45, 360))
+	const referenceDensity = 1200.0 / 500
+	factor := gain(pad.effectiveSpeed) * (.85*densityY + .15*referenceDensity)
+	pixels := point{delta.x * factor * boost, delta.y * factor}
 	pad.movePixels(pixels)
 	pad.velocity = point{pixels.x / seconds, pixels.y / seconds}
 }
@@ -153,7 +168,7 @@ func (pad *pad) release(now time.Time, cancel bool) {
 		app := pad.apps[pad.index]
 		pad.send(command{Type: "activate-app", PID: app.PID, BundleID: app.BundleID})
 	case pad.moved:
-		if now.Sub(pad.movedAt) < 70*time.Millisecond && pad.velocity.length() > 450 {
+		if now.Sub(pad.movedAt) < 70*time.Millisecond && pad.effectiveSpeed > 450 {
 			pad.ticked = now
 			return
 		}

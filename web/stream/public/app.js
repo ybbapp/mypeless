@@ -79,6 +79,7 @@ import {
   writeThemePref,
 } from './ui-state.js';
 import {
+  DEFAULT_EDGE_WIDTH_PX,
   DEFAULT_HOST_SCREEN,
   createInputFrameCoalescer,
   createTrackpadController,
@@ -165,6 +166,7 @@ const screenStage = el('screen-stage');
 const screenVideo = el('screen-video');
 const screenPill = el('screen-pill');
 const screenPillText = el('screen-pill-text');
+const screenZoomBtn = el('screen-zoom-btn');
 const screenPipBtn = el('screen-pip-btn');
 const screenFullscreenBtn = el('screen-fullscreen-btn');
 const screenCloseBtn = el('screen-close-btn');
@@ -874,6 +876,10 @@ function applyScreenViewModel(vm) {
   screenSlot.setAttribute('aria-hidden', String(!vm.cardVisible));
   screenPill.dataset.state = vm.pillState;
   screenPillText.textContent = vm.badgeText;
+  screenZoomBtn.textContent = vm.zoomLabel;
+  screenZoomBtn.dataset.zoomed = String(vm.zoomed);
+  screenZoomBtn.setAttribute('aria-pressed', String(vm.zoomed));
+  screenZoomBtn.hidden = vm.showNotice;
   screenPipBtn.hidden = !vm.showPipButton;
   screenPipBtn.disabled = Boolean(vm.pipButtonDisabled);
   screenFullscreenBtn.hidden = !vm.showFullscreenButton;
@@ -896,6 +902,8 @@ function applyScreenViewModel(vm) {
 }
 
 const screenController = createScreenController({
+  storage: safeLocalStorage(),
+  viewportWidth: window.innerWidth,
   onSend: msg => sendControl(msg),
   onStateChange: applyScreenViewModel,
   onExitPip: () => {
@@ -1634,7 +1642,9 @@ function render() {
   const isRemoteActive = Boolean(id) && phase === 'connected';
   document.documentElement.classList.toggle('remote-active', isRemoteActive);
   preConnectEl.hidden = isRemoteActive;
+  const enteringRemote = isRemoteActive && remoteWorkspaceEl.hidden;
   remoteWorkspaceEl.hidden = !isRemoteActive;
+  if (enteringRemote) syncPadSize();
   screenController.setConnected(isRemoteActive && session?.peer?.control?.readyState === 'open');
   if (!isRemoteActive) {
     setKeyboardOpen(false);
@@ -2598,6 +2608,8 @@ topbarScreenBtn.addEventListener('click', () => {
   }
 });
 
+screenZoomBtn.addEventListener('click', () => screenController.cycleZoom());
+
 screenPipBtn.addEventListener('click', () => {
   if (!screenController.isWatching()) return;
   screenController.beginPipTransition();
@@ -2703,6 +2715,19 @@ if (clusterHostsListEl) {
       haptics.selectionTick();
     }
   });
+}
+
+function syncPadSize() {
+  const { width, height } = trackpadEl.getBoundingClientRect();
+  trackpad.setPadSize({ width: width - DEFAULT_EDGE_WIDTH_PX, height });
+}
+
+window.addEventListener('resize', () => {
+  screenController.setViewportWidth(window.innerWidth);
+  syncPadSize();
+});
+if (typeof ResizeObserver === 'function') {
+  new ResizeObserver(syncPadSize).observe(trackpadEl);
 }
 
 trackpadEl.addEventListener('pointerdown', event => {

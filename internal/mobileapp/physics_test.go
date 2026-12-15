@@ -40,15 +40,71 @@ func TestAdaptiveGain(t *testing.T) {
 }
 
 func TestScreenScale(t *testing.T) {
+	for _, screen := range []point{{1920, 1080}, {2560, 1440}} {
+		pad, record := setupPad()
+		pad.size, pad.screen = point{315 + padEdgeWidth, 460}, screen
+		now := time.Now()
+		pad.press(point{}, now)
+		for step := 1; step <= 12; step++ {
+			now = now.Add(16 * time.Millisecond)
+			pad.move(point{float64(step * 20), 0}, now)
+		}
+		pad.release(now, false)
+		for pad.frame(now.Add(16 * time.Millisecond)) {
+			now = now.Add(16 * time.Millisecond)
+		}
+		var travel float64
+		for _, msg := range record.messages {
+			travel += msg.DX
+			if msg.DX > 400 || msg.DY != 0 {
+				t.Fatal(msg)
+			}
+		}
+		if travel < screen.x {
+			t.Fatalf("travel %v on %v", travel, screen)
+		}
+	}
+}
+
+func TestPadAspect(t *testing.T) {
+	swipe := func(width float64, delta point, duration time.Duration) (point, bool) {
+		pad, record := setupPad()
+		pad.size, pad.screen = point{width + padEdgeWidth, 460}, point{1920, 1080}
+		now := time.Now()
+		pad.press(point{}, now)
+		now = now.Add(duration)
+		pad.move(delta, now)
+		pixels := point{record.last().DX + pad.residual.x, record.last().DY + pad.residual.y}
+		pad.release(now, false)
+		return pixels, pad.frame(now.Add(16 * time.Millisecond))
+	}
+	slow, coast := swipe(315, point{5, 5}, 250*time.Millisecond)
+	if coast || slow.x/slow.y < 1.1 || slow.x/slow.y > 1.25 {
+		t.Fatal(slow, coast)
+	}
+	narrow, narrowCoast := swipe(315, point{8, 0}, 20*time.Millisecond)
+	wide, wideCoast := swipe(800, point{8, 0}, 20*time.Millisecond)
+	vertical, _ := swipe(315, point{0, 8}, 20*time.Millisecond)
+	wideVertical, _ := swipe(800, point{0, 8}, 20*time.Millisecond)
+	if !narrowCoast || wideCoast || narrow.x < 2*wide.x || vertical != wideVertical || math.Abs(wide.x/vertical.y-1) > .03 {
+		t.Fatal(narrow, wide, vertical, wideVertical, narrowCoast, wideCoast)
+	}
+}
+
+func TestMoveAndCoastLimit(t *testing.T) {
 	pad, record := setupPad()
 	now := time.Now()
-	for _, width := range []float64{2000, 4000} {
-		pad.screen.x = width
-		pad.press(point{}, now)
-		pad.move(point{300, 0}, now.Add(150*time.Millisecond))
-		pad.release(now, true)
-		if record.last().DX != width*1.2 {
-			t.Fatal(record.messages)
+	pad.press(point{}, now)
+	now = now.Add(5 * time.Millisecond)
+	pad.move(point{300, -300}, now)
+	pad.release(now, false)
+	pad.frame(now.Add(16 * time.Millisecond))
+	if len(record.messages) != 2 {
+		t.Fatal(record.messages)
+	}
+	for _, msg := range record.messages {
+		if length := math.Hypot(msg.DX, msg.DY); length > 400 || length < 398 {
+			t.Fatal(msg)
 		}
 	}
 }

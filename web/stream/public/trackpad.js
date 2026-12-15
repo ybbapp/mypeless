@@ -91,12 +91,32 @@ export function normalizeHostScreen(screen) {
   };
 }
 
+function pointerMotion(vx, vy, {
+  padWidth = DEFAULT_PAD_SIZE.width, padHeight = DEFAULT_PAD_SIZE.height,
+  hostScreenWidth = DEFAULT_HOST_SCREEN.width, hostScreenHeight = DEFAULT_HOST_SCREEN.height,
+}) {
+  const narrowness = Math.max(1, Math.min(1.65, padHeight / padWidth));
+  const speed = Math.hypot(vx * narrowness, vy);
+  const mismatch = Math.max(1, Math.min(2.8, (hostScreenWidth / padWidth) / (hostScreenHeight / padHeight)));
+  const maxBoost = Math.min(2.35, mismatch ** 0.78);
+  const progress = Math.max(0, Math.min(1, (speed - 45) / 315));
+  const blend = progress * progress * (3 - 2 * progress);
+  return { speed, xBoost: 1 + (maxBoost - 1) * (0.18 + 0.82 * blend) };
+}
+
 function clampVectorMagnitude(dx, dy, maxMagnitude) {
   if (!Number.isFinite(maxMagnitude) || maxMagnitude <= 0) return { dx, dy };
   const mag = Math.hypot(dx, dy);
   if (mag <= maxMagnitude || mag === 0) return { dx, dy };
   const scale = maxMagnitude / mag;
   return { dx: dx * scale, dy: dy * scale };
+}
+
+function roundedMove(dx, dy, limit) {
+  const bounded = clampVectorMagnitude(dx, dy, limit);
+  const rounded = { dx: roundDelta(bounded.dx), dy: roundDelta(bounded.dy) };
+  if (Math.hypot(rounded.dx, rounded.dy) <= limit) return rounded;
+  return { dx: Math.trunc(bounded.dx * 100) / 100, dy: Math.trunc(bounded.dy * 100) / 100 };
 }
 
 /**
@@ -108,12 +128,11 @@ export function createSubPixelAccumulator() {
   let remY = 0;
 
   return {
-    consume(dx, dy) {
+    consume(dx, dy, limit = Infinity) {
       if (!Number.isFinite(dx) || !Number.isFinite(dy)) {
         return { dx: 0, dy: 0 };
       }
-      const totalX = remX + dx;
-      const totalY = remY + dy;
+      const { dx: totalX, dy: totalY } = clampVectorMagnitude(remX + dx, remY + dy, limit);
       const emitX = Math.trunc(totalX);
       const emitY = Math.trunc(totalY);
       remX = totalX - emitX;
@@ -200,15 +219,13 @@ export function computePointerDelta(
     return { dx: 0, dy: 0, suppressed: true };
   }
   const safeDtMs = Number.isFinite(dtMs) && dtMs > 0 ? Math.max(4, Math.min(64, dtMs)) : 16;
-  const speed = dist / (safeDtMs / 1000);
+  const { speed, xBoost } = pointerMotion(rawDx * 1000 / safeDtMs, rawDy * 1000 / safeDtMs, options);
   const gain = computePointerAcceleration(speed, options) * clampSensitivity(sensitivity);
   const maxDelta = Number.isFinite(options?.maxDeltaPx) && options.maxDeltaPx > 0
     ? options.maxDeltaPx
     : MAX_EVENT_DELTA_PX;
-  const clamped = clampVectorMagnitude(rawDx * gain, rawDy * gain, maxDelta);
   return {
-    dx: roundDelta(clamped.dx),
-    dy: roundDelta(clamped.dy),
+    ...roundedMove(rawDx * gain * xBoost, rawDy * gain, maxDelta),
     suppressed: false,
   };
 }
@@ -264,9 +281,7 @@ export function createInputFrameCoalescer({
   function flush() {
     frameHandle = null;
     frameUsesRaf = false;
-    const clampedMove = clampVectorMagnitude(pendingMoveX, pendingMoveY, maxFrameDeltaPx);
-    const moveX = roundDelta(clampedMove.dx);
-    const moveY = roundDelta(clampedMove.dy);
+    const { dx: moveX, dy: moveY } = roundedMove(pendingMoveX, pendingMoveY, maxFrameDeltaPx);
     const sendMove = hasMove && (moveX !== 0 || moveY !== 0);
     const scrollX = roundDelta(pendingScrollX);
     const scrollY = roundDelta(pendingScrollY);
@@ -542,8 +557,7 @@ export function createTrackpadController({
     coastStepY *= decay;
 
     if (isMove) {
-      const clamped = clampVectorMagnitude(stepDx, stepDy, MAX_EVENT_DELTA_PX);
-      const emitted = moveSubPixel.consume(clamped.dx, clamped.dy);
+      const emitted = moveSubPixel.consume(stepDx, stepDy, MAX_EVENT_DELTA_PX);
       if (emitted.dx !== 0 || emitted.dy !== 0) {
         onMove(emitted.dx, emitted.dy);
       }
@@ -564,14 +578,15 @@ export function createTrackpadController({
 
   function maybeStartMoveCoasting(releaseTime) {
     if (moveVelTime === 0 || (releaseTime - moveVelTime) > VELOCITY_STALE_MS) return false;
-    const speed = Math.hypot(moveVx, moveVy);
+    const options = getAccelOptions();
+    const { speed, xBoost } = pointerMotion(moveVx, moveVy, options);
     if (!Number.isFinite(speed) || speed < MOVE_COAST_MIN_SPEED_PX_S) return false;
 
-    const gain = computePointerAcceleration(speed, getAccelOptions()) * currentSensitivity;
+    const gain = computePointerAcceleration(speed, options) * currentSensitivity;
     const frameScale = (NOMINAL_FRAME_MS / 1000) * gain * MOVE_COAST_TRANSFER;
     const screenBoost = Math.max(0.85, Math.min(2.2, (currentHostScreen.width / currentPadSize.width) / 6.0));
     const maxInit = Math.min(MAX_EVENT_DELTA_PX * 0.5, MOVE_COAST_MAX_INITIAL_STEP_PX * screenBoost);
-    const initial = clampVectorMagnitude(moveVx * frameScale, moveVy * frameScale, maxInit);
+    const initial = clampVectorMagnitude(moveVx * frameScale * xBoost, moveVy * frameScale, maxInit);
     if (Math.hypot(initial.dx, initial.dy) < MOVE_COAST_STOP_DELTA_PX) return false;
 
     stopCoasting({ emit: false });
@@ -619,13 +634,17 @@ export function createTrackpadController({
     };
   }
 
+  function setPadSize(size) {
+    if (Number.isFinite(size?.width) && size.width >= 100 && Number.isFinite(size.height) && size.height >= 100) {
+      currentPadSize = { width: size.width, height: size.height };
+    }
+  }
+
   function updatePadSizeFromBounds(bounds) {
     if (!bounds || !Number.isFinite(bounds.width) || !Number.isFinite(bounds.height)) return;
     const hasEdge = bounds.width >= edgeWidthPx * 2.5;
     const usableW = hasEdge ? bounds.width - edgeWidthPx : bounds.width;
-    if (usableW >= 100 && bounds.height >= 100) {
-      currentPadSize = { width: usableW, height: bounds.height };
-    }
+    setPadSize({ width: usableW, height: bounds.height });
   }
 
   function emitPointerDelta(rawDx, rawDy, dtMs) {
@@ -638,7 +657,7 @@ export function createTrackpadController({
       getAccelOptions(),
     );
     if (delta.suppressed) return false;
-    const emitted = moveSubPixel.consume(delta.dx, delta.dy);
+    const emitted = moveSubPixel.consume(delta.dx, delta.dy, MAX_EVENT_DELTA_PX);
     if (emitted.dx !== 0 || emitted.dy !== 0) {
       onMove(emitted.dx, emitted.dy);
       return true;
@@ -888,6 +907,8 @@ export function createTrackpadController({
     getSensitivity() {
       return currentSensitivity;
     },
+
+    setPadSize,
 
     setHostScreen(next) {
       currentHostScreen = normalizeHostScreen(next);
