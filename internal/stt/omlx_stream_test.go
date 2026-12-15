@@ -207,3 +207,30 @@ func TestOMLXStreamCancel(t *testing.T) {
 		t.Fatal("unexpected partial after cancel")
 	}
 }
+
+func TestOMLXRetriesFailedPreviewAndIncludesShortTail(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		calls := 0
+		s := &omlxStreamSession{ctx: ctx, stop: stop, done: make(chan struct{}), transcribe: func(context.Context, domain.AudioBuffer) (domain.Transcription, error) {
+			calls++
+			if calls == 1 {
+				return domain.Transcription{}, errors.New("temporary")
+			}
+			return domain.Transcription{Text: fmt.Sprint(calls)}, nil
+		}}
+		go s.preview(100 * time.Millisecond)
+		pushOMLXAudio(t, s, 500, .04)
+		time.Sleep(250 * time.Millisecond)
+		synctest.Wait()
+		if calls != 2 {
+			t.Fatalf("preview attempts = %d", calls)
+		}
+		pushOMLXAudio(t, s, 50, .04)
+		got, err := s.Finish(t.Context())
+		if err != nil || got.Text != "3" {
+			t.Fatalf("stale final: %v %v", got, err)
+		}
+	})
+}

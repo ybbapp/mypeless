@@ -50,6 +50,7 @@ type fakeCapture struct {
 	accept   func([]float32)
 	running  bool
 	startErr error
+	stopErr  error
 	stops    int
 }
 
@@ -65,7 +66,7 @@ func (f *fakeCapture) stop() error {
 	defer f.mu.Unlock()
 	f.running = false
 	f.stops++
-	return nil
+	return f.stopErr
 }
 
 func (f *fakeCapture) push(samples []float32) {
@@ -273,5 +274,40 @@ func TestRecorderCapturesMultipleLocalMicsAndSelectsHighestQuality(t *testing.T)
 	}
 	if !slices.Equal(buf.Samples, cleanClose) {
 		t.Fatalf("expected recorder to pick higher-quality iPhone Continuity track")
+	}
+}
+
+func TestConcurrentStartupAndTrackFailure(t *testing.T) {
+	first := &fakeCapture{}
+	broken := &fakeCapture{stopErr: errors.New("render failed")}
+	pushed := make(chan struct{})
+	r := &recorder{devices: func(context.Context) ([]domain.AudioDevice, error) {
+		return []domain.AudioDevice{{ID: "first"}, {ID: "failed-start"}, {ID: "broken"}}, nil
+	}, open: func(_ context.Context, id string, accept func([]float32)) (capture, error) {
+		switch id {
+		case "first":
+			first.accept = accept
+			return first, nil
+		case "failed-start":
+			go func() {
+				defer close(pushed)
+				for range 1000 {
+					first.push([]float32{.2})
+				}
+			}()
+			return &fakeCapture{startErr: errors.New("busy")}, nil
+		default:
+			broken.accept = accept
+			return broken, nil
+		}
+	}}
+	if err := r.Start(t.Context(), domain.RecordingOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	<-pushed
+	broken.push(synthSpeechTrack(16000, 1, .25, .002, false))
+	got, err := r.Stop(t.Context())
+	if err != nil || len(got.Samples) != 1000 || got.Samples[0] != .2 {
+		t.Fatalf("got %d samples, %v", len(got.Samples), err)
 	}
 }

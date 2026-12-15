@@ -40,6 +40,7 @@ type trackCapture struct {
 	name    string
 	capture capture
 	samples []float32
+	stopErr error
 }
 
 type recording struct {
@@ -146,7 +147,9 @@ func (r *recorder) Start(ctx context.Context, opts domain.RecordingOptions) erro
 			continue
 		}
 		tc.capture = c
+		s.mu.Lock()
 		s.tracks = append(s.tracks, tc)
+		s.mu.Unlock()
 		if err = ctx.Err(); err == nil {
 			err = c.start()
 		}
@@ -155,7 +158,9 @@ func (r *recorder) Start(ctx context.Context, opts domain.RecordingOptions) erro
 		}
 		if err != nil {
 			stopErr := c.stop()
+			s.mu.Lock()
 			s.tracks = s.tracks[:len(s.tracks)-1]
+			s.mu.Unlock()
 			if firstErr == nil {
 				firstErr = errors.Join(err, stopErr)
 			}
@@ -244,7 +249,8 @@ func (s *recording) finish() {
 	var stopErr error
 	for _, tc := range tracks {
 		if tc.capture != nil {
-			stopErr = errors.Join(stopErr, tc.capture.stop())
+			tc.stopErr = tc.capture.stop()
+			stopErr = errors.Join(stopErr, tc.stopErr)
 		}
 	}
 
@@ -252,6 +258,20 @@ func (s *recording) finish() {
 	defer s.mu.Unlock()
 	if s.done {
 		return
+	}
+	// Prefer complete tracks. Keep damaged audio for recovery if all inputs failed.
+	if stopErr != nil {
+		var healthy []*trackCapture
+		for _, tc := range tracks {
+			if tc.stopErr == nil && len(tc.samples) > 0 {
+				healthy = append(healthy, tc)
+			}
+		}
+		if len(healthy) > 0 {
+			log.Printf("audio: ignoring failed inputs: %v", stopErr)
+			s.tracks = healthy
+			stopErr = nil
+		}
 	}
 	s.err = stopErr
 	s.done = true

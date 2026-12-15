@@ -782,7 +782,7 @@ func TestStreamingDictationKeepsPartialAfterBatchFailure(t *testing.T) {
 
 func TestStreamingDictationFallsBackToFullBuffer(t *testing.T) {
 	streamErr := errors.New("stream unavailable")
-	for _, failure := range []string{"start", "push", "finish", "dropped samples", "stalled push"} {
+	for _, failure := range []string{"start", "push", "finish", "dropped samples", "different source", "stalled push"} {
 		t.Run(failure, func(t *testing.T) {
 			ctx := context.Background()
 			audio := &fakeAudio{stopBuf: domain.AudioBuffer{Samples: []float32{0.2, 0.3}, Duration: time.Second}}
@@ -827,7 +827,9 @@ func TestStreamingDictationFallsBackToFullBuffer(t *testing.T) {
 			if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
 				t.Fatal(err)
 			}
-			if failure != "dropped samples" {
+			if failure == "different source" {
+				audio.samplesCh <- domain.AudioChunk{Samples: []float32{.5, .6}}
+			} else if failure != "dropped samples" {
 				audio.samplesCh <- domain.AudioChunk{Samples: audio.stopBuf.Samples}
 			}
 			if failure == "stalled push" {
@@ -1214,4 +1216,88 @@ func TestDictationHistoryAudioArchiving(t *testing.T) {
 			t.Fatalf("unexpected entry = %+v", page.Entries[0])
 		}
 	})
+}
+
+type gatedStartAudio struct {
+	*fakeAudio
+	entered, release chan struct{}
+}
+
+func (a *gatedStartAudio) Start(ctx context.Context, opts domain.RecordingOptions) error {
+	close(a.entered)
+	<-a.release
+	return a.fakeAudio.Start(ctx, opts)
+}
+
+func TestStartupStopAndEscape(t *testing.T) {
+	for _, action := range []string{"stop", "escape"} {
+		t.Run(action, func(t *testing.T) {
+			audio := &gatedStartAudio{&fakeAudio{}, make(chan struct{}), make(chan struct{})}
+			engine := &fakeSTTEngine{id: domain.STTOpenAI, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+				if action == "escape" {
+					t.Error("cancelled recording reached STT")
+				}
+				return domain.Transcription{Text: "done"}, nil
+			}}
+			ctrl, sub := dictationFixture(t, Deps{Audio: audio, Native: &fakeNative{}}, engine, func(*domain.Settings) {})
+			done := make(chan error, 1)
+			go func() { done <- ctrl.StartRecording(t.Context(), domain.HotkeyPTT) }()
+			awaitValue(t, audio.entered)
+			if err := ctrl.StopRecording(t.Context()); err != nil {
+				t.Error(err)
+			}
+			if action == "escape" {
+				ctrl.handleHotkeyEvent(t.Context(), domain.HotkeyEvent{Type: domain.HotkeyCancel})
+			}
+			close(audio.release)
+			if err := awaitValue(t, done); err != nil {
+				t.Fatal(err)
+			}
+			if action == "escape" {
+				awaitPhase(t, sub, domain.CapsuleCancelled)
+			} else {
+				awaitPhase(t, sub, domain.CapsuleSuccess)
+			}
+			if audio.IsRecording() || audio.stopCount != 1 {
+				t.Fatal("capture did not stop exactly once")
+			}
+		})
+	}
+}
+
+func TestClosedCapturePreservesRawTextOnPolishFailure(t *testing.T) {
+	const raw = "Please keep every word of this message even if polishing fails midway through the request."
+	audio := &fakeAudio{stopBuf: domain.AudioBuffer{Samples: []float32{.2}}, stopErr: errors.New("device disconnected")}
+	native := &fakeNative{}
+	engine := &fakeSTTEngine{id: domain.STTOpenAI, fn: func(ctx context.Context, _ domain.AudioBuffer, _ domain.TranscribeOptions) (domain.Transcription, error) {
+		if _, ok := ctx.Deadline(); !ok {
+			t.Error("STT has no deadline")
+		}
+		return domain.Transcription{Text: raw}, nil
+	}}
+	attempted := make(chan struct{}, 1)
+	client := &fakePolishClient{polish: func(context.Context, domain.PolishRequest) (string, error) {
+		attempted <- struct{}{}
+		return "partial", errors.New("offline")
+	}}
+	ctrl, sub := dictationFixture(t, Deps{Audio: audio, Native: native, LLM: client}, engine, func(s *domain.Settings) {
+		s.AutoPolish = true
+		s.LLM = domain.LLMConfig{Provider: "test", BaseURL: "http://localhost/v1", Model: "test-model"}
+	})
+	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	audio.mu.Lock()
+	audio.recording = false
+	close(audio.levelsCh)
+	audio.levelsCh = nil
+	audio.mu.Unlock()
+	awaitValue(t, attempted)
+	awaitPhase(t, sub, domain.CapsuleSuccess)
+	assertDictationHistory(t, ctrl, raw, raw, "")
+	native.mu.Lock()
+	defer native.mu.Unlock()
+	if len(native.injections) != 1 || native.injections[0].Text != raw {
+		t.Fatalf("injections: %v", native.injections)
+	}
 }

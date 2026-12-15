@@ -74,6 +74,10 @@ func (s *Service) setControllerLocked(room *pairing, next *peer) {
 		return
 	}
 	if old != nil {
+		// Seal the old track before accepting PCM from another peer.
+		if s.recording != nil {
+			s.recording.finish()
+		}
 		old.fileRx.close()
 		s.silenceLocked()
 	}

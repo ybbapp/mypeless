@@ -18,6 +18,9 @@ import (
 	"github.com/ybbapp/mypeless/internal/stt"
 )
 
+// Each startup owns its pending commands until the recording is published.
+type recordingStart struct{ stop, quick, cancel bool }
+
 type recordingSession struct {
 	usage             usageBatch
 	options           domain.TranscribeOptions
@@ -85,15 +88,16 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 		c.mu.Unlock()
 		return context.Canceled
 	}
-	if c.recStarting || c.rec != nil || c.procActive || c.polish != nil {
+	if c.recStarting != nil || c.rec != nil || c.procActive || c.polish != nil {
 		c.mu.Unlock()
 		return domain.ErrBusy
 	}
-	c.recStarting = true
+	start := &recordingStart{}
+	c.recStarting = start
 	c.workersWg.Add(1)
 	defer func() {
 		c.mu.Lock()
-		c.recStarting = false
+		c.recStarting = nil
 		c.mu.Unlock()
 		c.workersWg.Done()
 	}()
@@ -181,6 +185,12 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 		return context.Canceled
 	}
 	c.rec = rec
+	// Esc wins over a queued release. Never send cancelled audio to a stream.
+	if start.cancel {
+		close(rec.levelsDone)
+		return c.cancelRecordingLocked()
+	}
+	pending := *start
 	if modelEndpoint(settings.LLM) == modelEndpoint(c.snapshot.Settings.LLM) {
 		settings.LLM.CachedModel = c.snapshot.Settings.LLM.CachedModel
 		rec.settings.LLM.CachedModel = settings.LLM.CachedModel
@@ -203,9 +213,9 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 			rec.stream = c.startDictationStream(rec, streaming, samples)
 		}
 	}
+	c.setQuickCommitEnabled(true)
 	c.publishLocked()
 	c.mu.Unlock()
-	c.setQuickCommitEnabled(true)
 	c.refreshModels(settings.LLM)
 
 	c.workersWg.Add(1)
@@ -213,6 +223,9 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 		defer c.workersWg.Done()
 		c.runLevelsLoop(levelsCtx, rec, levelsCh)
 	}()
+	if pending.stop {
+		return c.stopRecording(context.Background(), pending.quick, rec)
+	}
 
 	return nil
 }
@@ -220,7 +233,7 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 // StopRecording stops audio capture and runs transcription,
 // polishing/translation, injection, and history persistence asynchronously.
 func (c *Controller) StopRecording(ctx context.Context) error {
-	return c.stopRecording(ctx, false)
+	return c.stopRecording(ctx, false, nil)
 }
 
 // QuickCommit stops recording immediately and commits the current live preview
@@ -228,13 +241,19 @@ func (c *Controller) StopRecording(ctx context.Context) error {
 // waiting for batch STT re-transcription. If no live preview text is available
 // yet, it falls back to standard transcription.
 func (c *Controller) QuickCommit(ctx context.Context) error {
-	return c.stopRecording(ctx, true)
+	return c.stopRecording(ctx, true, nil)
 }
 
-func (c *Controller) stopRecording(ctx context.Context, quickCommit bool) error {
+func (c *Controller) stopRecording(ctx context.Context, quickCommit bool, expected *recordingSession) error {
 	c.mu.Lock()
 	rec := c.rec
-	if c.stopped || rec == nil || rec.stopping {
+	if start := c.recStarting; !c.stopped && expected == nil && rec == nil && start != nil && !c.procActive {
+		start.stop = true
+		start.quick = start.quick || quickCommit
+		c.mu.Unlock()
+		return nil
+	}
+	if c.stopped || rec == nil || rec.stopping || (expected != nil && expected != rec) {
 		c.mu.Unlock()
 		return fmt.Errorf("%w: no active recording", domain.ErrNotFound)
 	}
@@ -261,6 +280,10 @@ func (c *Controller) stopRecording(ctx context.Context, quickCommit bool) error 
 	buf, err := c.deps.Audio.Stop(ctx)
 	<-rec.levelsDone
 
+	if err != nil && ctx.Err() == nil && len(buf.Samples) > 0 {
+		log.Printf("audio: recovering captured audio after stop error: %v", err)
+		err = nil
+	}
 	if err != nil {
 		rec.stream.cancel()
 		defer c.finishUsage(rec, 0)
@@ -324,10 +347,20 @@ func (c *Controller) stopRecording(ctx context.Context, quickCommit bool) error 
 // CancelRecording aborts active dictation or dismisses a recoverable result.
 func (c *Controller) CancelRecording(_ context.Context) error {
 	c.mu.Lock()
+	return c.cancelRecordingLocked()
+}
+
+// cancelRecordingLocked consumes c.mu and releases it before stopping audio.
+func (c *Controller) cancelRecordingLocked() error {
 	rec := c.rec
 	procActive := c.procActive
 	procCancel := c.procCancel
 
+	if rec == nil && !procActive && c.recStarting != nil {
+		c.recStarting.cancel = true
+		c.mu.Unlock()
+		return nil
+	}
 	if (rec == nil || rec.cancelled) && !procActive {
 		if c.snapshot.Capsule.NeedsManualCopy {
 			c.resetGen++
@@ -392,7 +425,12 @@ func (c *Controller) CancelRecording(_ context.Context) error {
 }
 
 func (c *Controller) runLevelsLoop(ctx context.Context, rec *recordingSession, levelsCh <-chan float32) {
-	defer close(rec.levelsDone)
+	defer func() {
+		close(rec.levelsDone)
+		if ctx.Err() == nil {
+			_ = c.stopRecording(context.Background(), false, rec)
+		}
+	}()
 
 	levels := make([]float32, 0, maxWaveformLevels)
 	ticker := time.NewTicker(levelPublishInterval)
@@ -420,7 +458,7 @@ func (c *Controller) runLevelsLoop(ctx context.Context, rec *recordingSession, l
 		c.workersWg.Add(1)
 		go func() {
 			defer c.workersWg.Done()
-			_ = c.StopRecording(context.Background())
+			_ = c.stopRecording(context.Background(), false, rec)
 		}()
 	}
 
@@ -451,8 +489,8 @@ func (c *Controller) runLevelsLoop(ctx context.Context, rec *recordingSession, l
 			return
 		case lvl, ok := <-levelsCh:
 			if !ok {
-				levelsCh = nil
-				continue
+				// The recorder closes its channels at the end of this session.
+				return
 			}
 			if lvl < 0 {
 				lvl = 0
@@ -499,6 +537,9 @@ func (c *Controller) runLevelsLoop(ctx context.Context, rec *recordingSession, l
 				publish()
 			}
 		case <-ticker.C:
+			if levelsCh == nil && !c.deps.Audio.IsRecording() {
+				return
+			}
 			now := c.now()
 			maybeAutoStop(now)
 			if dirty || now.Sub(lastPublish) >= 2*levelPublishInterval {
@@ -570,14 +611,16 @@ func (c *Controller) runDictationPipeline(
 			fail("capsule.errors.stt_not_configured")
 			return
 		}
+		speechCtx, cancelSpeech := context.WithTimeout(procCtx, stt.TranscriptionTimeout)
 		if engine, ok := rec.engine.(interface{ PreferBatch() bool }); ok && engine.PreferBatch() {
 			rec.stream.cancel()
 		} else {
-			trans, streamed = rec.stream.finish(procCtx, buf)
+			trans, streamed = rec.stream.finish(speechCtx, buf)
 		}
 		if !streamed && !isCancelled() {
-			trans, err = rec.engine.Transcribe(procCtx, buf, rec.options)
+			trans, err = rec.engine.Transcribe(speechCtx, buf, rec.options)
 		}
+		cancelSpeech()
 	}
 	if isCancelled() {
 		return
@@ -700,11 +743,10 @@ func (c *Controller) runDictationPipeline(
 			}
 			if skipped {
 				polishSuccessKey = "capsule.polishSkipped"
-			} else if err != nil && err != errNoDictationModel {
+			} else if err != nil || strings.TrimSpace(polished) == "" {
 				log.Printf("llm polish failed (baseUrl=%s, model=%s): %v", settings.LLM.BaseURL, settings.LLM.Model, err)
-				fail(mapLLMErrorKey(err))
-				return
-			} else if err == nil {
+				processedText = rawText
+			} else {
 				processedText = polished
 				llmProvider = settings.LLM.Provider
 				sceneID = resolvedScene.ID

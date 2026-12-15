@@ -806,7 +806,7 @@ func TestLiveSignalingHandshake(t *testing.T) {
 	readType("left")
 }
 
-func TestControllerIsDefaultMic(t *testing.T) {
+func TestIdleControllerKeepsLocalBackup(t *testing.T) {
 	svc := NewService()
 	t.Cleanup(svc.Close)
 	svc.setConnectedLocked(true)
@@ -814,13 +814,41 @@ func TestControllerIsDefaultMic(t *testing.T) {
 	local := &fakeLocal{devices: []domain.AudioDevice{{ID: "local", Default: true}}}
 	router := NewRouterRecorder(local, svc)
 	devs, err := router.ListDevices(t.Context())
-	if err != nil || len(devs) != 2 || devs[0].Default || !devs[1].Default || devs[1].Name != "Phone WebRTC Mic · Pixel" {
+	if err != nil || len(devs) != 2 || !devs[0].Default || devs[1].Default || devs[1].Name != "Phone WebRTC Mic · Pixel" {
 		t.Fatalf("devices %v: %v", devs, err)
 	}
 	if err := router.Start(t.Context(), domain.RecordingOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if local.started || !svc.IsRecording() {
-		t.Fatal("expected only controller audio")
+	if !local.started || !svc.IsRecording() {
+		t.Fatal("expected both microphones")
+	}
+	local.buf.Samples = []float32{.3}
+	if got, err := router.Stop(t.Context()); err != nil || !slices.Equal(got.Samples, local.buf.Samples) {
+		t.Fatalf("fallback: %v %v", got, err)
+	}
+}
+
+func TestControllerChangeSealsRecording(t *testing.T) {
+	svc := NewService()
+	first, second := &peer{deviceID: "first"}, &peer{deviceID: "second"}
+	room := &pairing{controller: first}
+	svc.room = room
+	svc.setConnectedLocked(true)
+	defer func() { svc.room = nil; svc.Close() }()
+	if err := svc.Start(t.Context(), domain.RecordingOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	svc.receivePCM(room, first, nil, []byte{0, 64})
+	svc.mu.Lock()
+	svc.setControllerLocked(room, second)
+	svc.mu.Unlock()
+	svc.receivePCM(room, second, nil, []byte{0, 32})
+	if svc.IsRecording() {
+		t.Fatal("old recording still active")
+	}
+	got, err := svc.Stop(t.Context())
+	if err != nil || !slices.Equal(got.Samples, []float32{.5}) {
+		t.Fatalf("mixed audio %v, %v", got, err)
 	}
 }

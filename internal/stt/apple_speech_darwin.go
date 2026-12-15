@@ -157,6 +157,8 @@ func analyzeSpeech(ctx context.Context, helper, path string, opts domain.Transcr
 }
 
 func (*AppleSpeech) Transcribe(ctx context.Context, audio domain.AudioBuffer, opts domain.TranscribeOptions) (domain.Transcription, error) {
+	ctx, cancel := context.WithTimeout(ctx, TranscriptionTimeout)
+	defer cancel()
 	if err := ctx.Err(); err != nil {
 		return domain.Transcription{}, err
 	}
