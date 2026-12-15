@@ -93,11 +93,11 @@ import {
   buildActivateAppMessage,
   buildDictationMessage,
   buildKeyMessage,
+  buildTextMessages,
   buildMediaMessage,
   buildMouseButtonMessage,
   buildMouseClickMessage,
   createModifierController,
-  createVirtualKeyboardController,
   deriveDictationControls,
   deriveRemoteBanner,
   evaluateDictationClick,
@@ -159,7 +159,6 @@ const controlStatus = el('control-status');
 const controlAction = el('control-action');
 const topbarScreenBtn = el('topbar-screen');
 const topbarMuteBtn = el('topbar-mute');
-const topbarMuteLabel = el('topbar-mute-label');
 const remoteResumeBanner = el('remote-resume-banner');
 const remoteResumeLabel = el('remote-resume-label');
 const screenSlot = el('screen-slot');
@@ -202,7 +201,8 @@ const dictationCancelBtn = el('dictation-cancel-btn');
 const dictationQuickCommitBtn = el('dictation-quick-commit-btn');
 const captionQuickCommitBtn = el('caption-quick-commit');
 const kbdToggleBtn = el('kbd-toggle');
-const kbdCloseBtn = el('kbd-close');
+const kbdSendBtn = el('kbd-send-btn');
+const kbdInputWrap = el('kbd-input-wrap');
 const kbdDock = el('kbd-dock');
 const kbdInput = el('kbd-input');
 const kbdAttachBtn = el('kbd-attach-btn');
@@ -755,10 +755,25 @@ const trackpad = createTrackpadController({
 });
 
 const modifierController = createModifierController();
-const virtualKeyboard = createVirtualKeyboardController({
-  modifiers: modifierController,
-  onSend: msg => sendControl(msg),
-});
+let composing = false;
+
+function syncComposer() {
+  kbdInputWrap.dataset.replicatedValue = kbdInput.value;
+  kbdSendBtn.dataset.empty = String(!kbdInput.value);
+  kbdSendBtn.disabled = composing || !kbdInput.value;
+}
+
+function sendDraft() {
+  if (composing || !kbdInput.value) return;
+  const messages = buildTextMessages(kbdInput.value);
+  if (!messages.length || !messages.every(sendControl)) return;
+  kbdInput.value = '';
+  modifierController.consumeOnce();
+  renderModifiers();
+  syncComposer();
+  kbdInput.focus({ preventScroll: true });
+  haptics.selectionTick();
+}
 
 function renderModifiers() {
   const states = modifierController.getStates();
@@ -775,14 +790,19 @@ function setKeyboardOpen(open) {
   const next = Boolean(open) && phase === 'connected';
   kbdDock.hidden = !next;
   kbdToggleBtn.setAttribute('aria-expanded', String(next));
+  kbdToggleBtn.title = next ? '收起虚拟键盘' : '呼出虚拟键盘';
+  kbdToggleBtn.setAttribute('aria-label', kbdToggleBtn.title);
   if (next) {
     kbdInput.focus?.({ preventScroll: true });
+    kbdDock.scrollIntoView({ block: 'nearest' });
   } else {
     kbdInput.blur?.();
-    kbdInput.value = '';
-    virtualKeyboard.reset();
+    if (phase !== 'connected' || !controlState.isController || !session) kbdInput.value = '';
+    composing = false;
+    modifierController.clearAll();
     renderModifiers();
   }
+  syncComposer();
 }
 
 function setSettingsOpen(open) {
@@ -1679,7 +1699,8 @@ function render() {
 
   remoteTopbarEl.dataset.tone = session?.muted ? 'muted' : 'live';
   topbarMuteBtn.setAttribute('aria-pressed', String(Boolean(session?.muted)));
-  topbarMuteLabel.textContent = session?.muted ? '已静音' : '静音';
+  topbarMuteBtn.title = vm.muteLabel;
+  topbarMuteBtn.setAttribute('aria-label', vm.muteLabel);
 
   el('resume-gesture').hidden = !vm.showResumeBanner;
   el('resume-gesture-label').textContent = vm.resumeBannerLabel;
@@ -1924,6 +1945,7 @@ function closePeer(current) {
   const peer = current.peer;
   current.peer = null;
   clearTimeout(peer?.timer);
+  peer?.finishGathering?.();
   peer?.videoFallback?.dispose();
   peer?.pc.close();
   if (session === current || !session) {
@@ -1946,8 +1968,37 @@ function retryPeer(current, peer, delay) {
   }, delay);
 }
 
-async function startPeer(current, { includeVideo = true } = {}) {
-  closePeer(current);
+async function prepareLocalOffer(current, peer) {
+  const { pc } = peer;
+  const offer = await pc.createOffer();
+  if (current.peer !== peer) return false;
+  const gathered = new Promise(resolve => {
+    let coalesce;
+    peer.finishGathering = () => {
+      clearTimeout(deadline);
+      clearTimeout(coalesce);
+      resolve();
+    };
+    const deadline = setTimeout(peer.finishGathering, 600);
+    pc.onicecandidate = ({ candidate }) => {
+      if (current.peer !== peer || !allowCandidate(candidate?.candidate, true)) return;
+      const message = { type: 'candidate', candidate: candidate.toJSON() };
+      if (peer.offerSent) {
+        signal(current, message);
+        return;
+      }
+      peer.localCandidates.push(message);
+      if (coalesce == null && / typ host\b/.test(candidate.candidate)) {
+        coalesce = setTimeout(peer.finishGathering, 80);
+      }
+    };
+  });
+  await pc.setLocalDescription(offer);
+  await gathered;
+  return current.peer === peer;
+}
+
+function preparePeer(current, includeVideo = true) {
   const withVideo = Boolean(includeVideo) && current.includeVideo !== false;
   const pc = new RTCPeerConnection({ iceServers: [] });
   if (withVideo) {
@@ -1965,6 +2016,8 @@ async function startPeer(current, { includeVideo = true } = {}) {
     input,
     file,
     pending: [],
+    localCandidates: [],
+    started: false,
     timer: null,
     inputBroken: false,
     videoStream: null,
@@ -1984,8 +2037,6 @@ async function startPeer(current, { includeVideo = true } = {}) {
       void startPeer(current, { includeVideo: false });
     },
   });
-  setStatus('waiting', '已发现 Mac，正在建立局域网直连…');
-  retryPeer(current, peer, Math.max(12000, CHALLENGE_TIMEOUT_MS + 4000));
   pc.ontrack = event => {
     if (current.peer !== peer || event.track?.kind !== 'video') return;
     const stream = event.streams?.[0] || new MediaStream([event.track]);
@@ -1998,11 +2049,6 @@ async function startPeer(current, { includeVideo = true } = {}) {
         void screenVideo.play?.().catch(() => {});
       }
     };
-  };
-  pc.onicecandidate = ({ candidate }) => {
-    if (current.peer === peer && allowCandidate(candidate?.candidate, true)) {
-      signal(current, { type: 'candidate', candidate: candidate.toJSON() });
-    }
   };
   pc.onconnectionstatechange = () => {
     if (current.peer !== peer) return;
@@ -2167,23 +2213,35 @@ async function startPeer(current, { includeVideo = true } = {}) {
       }
     } catch { /* Ignore malformed control messages. */ }
   };
-  await pc.setLocalDescription(await pc.createOffer());
-  if (session !== current || current.peer !== peer) return;
-  const filteredSdp = lanSDP(pc.localDescription.sdp, true);
+  peer.localReady = prepareLocalOffer(current, peer).catch(() => false);
+  return peer;
+}
+
+async function startPeer(current, { includeVideo = true } = {}) {
+  if (current.peer?.started) closePeer(current);
+  const peer = current.peer ?? preparePeer(current, includeVideo);
+  peer.started = true;
+  setStatus('waiting', '已发现 Mac，正在建立局域网直连…');
+  retryPeer(current, peer, Math.max(12000, CHALLENGE_TIMEOUT_MS + 4000));
   const identity = await getDeviceIdentity();
   if (session !== current || current.peer !== peer) return;
-  const challenge = identity.supportsSigning ? await requestChallenge(current, peer) : '';
+  const [localReady, challenge] = await Promise.all([
+    peer.localReady,
+    identity.supportsSigning ? requestChallenge(current, peer) : '',
+  ]);
   if (session !== current || current.peer !== peer) return;
-  if (identity.supportsSigning && !challenge) {
+  if (!localReady || (identity.supportsSigning && !challenge)) {
     setStatus('waiting', '等待 Mac 响应超时，正在重试连接…');
     retryPeer(current, peer, 1000);
     return;
   }
+  const filteredSdp = lanSDP(peer.pc.localDescription.sdp, true);
   const offerMessage = await buildOfferMessage({ sdp: filteredSdp, identity, challenge });
-  if (session !== current || current.peer !== peer) return;
-  peer.offerSent = true;
-  retryPeer(current, peer, 12000);
+  if (session !== current || current.peer !== peer || current.ws?.readyState !== WebSocket.OPEN) return;
   signal(current, offerMessage);
+  peer.offerSent = true;
+  for (const message of peer.localCandidates.splice(0)) signal(current, message);
+  retryPeer(current, peer, 12000);
   peer.videoFallback.armOfferTimeout();
 }
 
@@ -2216,6 +2274,7 @@ function openSocket(current) {
   url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
   if (resume) url.searchParams.set('resume', '1');
   const ws = current.ws = new WebSocket(url, [signalProtocol, current.id]);
+  if (!resume) preparePeer(current);
   const openTimeout = setTimeout(() => ws.close(), 10000);
   let keepalive;
   let lastSignal;
@@ -2272,7 +2331,10 @@ function openSocket(current) {
       return;
     }
     messages = messages.then(() => {
-      if (session === current && current.ws === ws) return onSignal(current, parsed);
+      if (session !== current || current.ws !== ws) return;
+      const handling = onSignal(current, parsed);
+      if (parsed.type === 'ready') void handling.catch(() => {});
+      else return handling;
     }).catch(() => {});
   };
   ws.onclose = ({ code, reason }) => {
@@ -3001,10 +3063,8 @@ kbdToggleBtn.addEventListener('click', () => {
   setKeyboardOpen(kbdDock.hidden);
 });
 
-kbdCloseBtn.addEventListener('click', () => {
-  haptics.selectionTick();
-  setKeyboardOpen(false);
-});
+kbdSendBtn.addEventListener('pointerdown', event => event.preventDefault());
+kbdSendBtn.addEventListener('click', sendDraft);
 
 for (const modBtn of kbdModButtons) {
   modBtn.addEventListener('click', () => {
@@ -3020,37 +3080,46 @@ for (const modBtn of kbdModButtons) {
 }
 
 kbdInput.addEventListener('compositionstart', () => {
-  virtualKeyboard.handleCompositionStart();
+  composing = true;
+  syncComposer();
   noteRemoteActivity();
 });
 
-kbdInput.addEventListener('compositionend', event => {
-  const res = virtualKeyboard.handleCompositionEnd(event.data ?? kbdInput.value);
-  if (res.clearInput) kbdInput.value = '';
-  renderModifiers();
+kbdInput.addEventListener('compositionend', () => {
+  composing = false;
+  syncComposer();
   noteRemoteActivity();
+});
+
+function sendShortcut(event) {
+  if (composing || event.isComposing || !modifierController.hasAnyModifier()) return false;
+  if (event.inputType !== 'insertText' || event.data?.length !== 1) return false;
+  const message = buildKeyMessage(event.data, modifierController.getActiveModifiers());
+  if (!message || !sendControl(message)) return false;
+  modifierController.consumeOnce();
+  renderModifiers();
+  return true;
+}
+
+kbdInput.addEventListener('beforeinput', event => {
+  if (event.cancelable && sendShortcut(event)) event.preventDefault();
 });
 
 kbdInput.addEventListener('input', event => {
-  const res = virtualKeyboard.handleInput({
-    data: event.data ?? kbdInput.value,
-    inputType: event.inputType ?? '',
-    isComposing: Boolean(event.isComposing),
-  });
-  if (res.clearInput) kbdInput.value = '';
-  renderModifiers();
+  const end = kbdInput.selectionEnd;
+  if (end > 0 && kbdInput.value[end - 1] === event.data && sendShortcut(event)) {
+    kbdInput.setRangeText('', end - 1, end, 'end');
+  }
+  syncComposer();
   noteRemoteActivity();
 });
 
 kbdInput.addEventListener('keydown', event => {
-  const res = virtualKeyboard.handleKeyDown({
-    key: event.key,
-    isComposing: event.isComposing,
-    keyCode: event.keyCode,
-  });
-  if (res.preventDefault) event.preventDefault();
-  if (res.clearInput) kbdInput.value = '';
-  renderModifiers();
+  if (composing || event.isComposing || event.keyCode === 229) return;
+  if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+    event.preventDefault();
+    sendDraft();
+  }
   noteRemoteActivity();
 });
 

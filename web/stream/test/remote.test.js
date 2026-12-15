@@ -470,9 +470,9 @@ test('remote modules and app wiring preserve CSP safety and WebRTC input channel
   const html = readFileSync(new URL('../public/mic.html', import.meta.url), 'utf8');
   const css = readFileSync(new URL('../public/style.css', import.meta.url), 'utf8');
 
-  for (const [name, src] of [['app.js', app], ['trackpad.js', trackpadSrc], ['remote.js', remoteSrc]]) {
-    assert.doesNotMatch(src, /\.style\./, `${name} must not mutate .style.`);
-    assert.doesNotMatch(src, /\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b/, `${name} must never inject HTML strings`);
+  for (const [name, src] of [['app.js', app], ['trackpad.js', trackpadSrc], ['remote.js', remoteSrc], ['mic.html', html], ['style.css', css]]) {
+    assert.doesNotMatch(src, /\.style\.|\bstyle\s*=/i, `${name} must not use inline styling`);
+    assert.doesNotMatch(src, /\b(?:inner|outer|insertAdjacent)HTML\b/i, `${name} must never inject HTML strings`);
   }
 
   assert.match(app, /pc\.createDataChannel\('input',\s*\{\s*ordered:\s*false,\s*maxRetransmits:\s*0\s*\}\)/);
@@ -480,7 +480,7 @@ test('remote modules and app wiring preserve CSP safety and WebRTC input channel
   assert.match(app, /forceReleaseDrag/);
   assert.match(app, /evaluateDictationClick/);
   assert.match(app, /input\.onclose[\s\S]*?retryPeer/);
-  assert.match(app, /isComposing:\s*Boolean\(event\.isComposing\)/);
+  assert.match(app, /composing \|\| event\.isComposing \|\| event\.keyCode === 229/);
   assert.match(css, /touch-action:\s*none/);
   assert.match(css, /100dvh/);
   assert.match(css, /overscroll-behavior:\s*none/);

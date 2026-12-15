@@ -1,0 +1,195 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
+import { buildKeyMessage, buildTextMessages, createModifierController } from '../public/remote.js';
+import { allowCandidate, lanSDP } from '../public/lan.js';
+
+const read = name => readFileSync(new URL(`../public/${name}`, import.meta.url), 'utf8');
+const app = read('app.js');
+
+function section(start, end) {
+  const from = app.indexOf(start);
+  const to = app.indexOf(end, from);
+  assert.ok(from >= 0 && to > from, start);
+  return app.slice(from, to);
+}
+
+function composer(canSend = true) {
+  const messages = [];
+  const input = Object.assign(new EventTarget(), { value: '', focus() {} });
+  const button = Object.assign(new EventTarget(), { dataset: {} });
+  const wrap = { dataset: {} };
+  const modifiers = createModifierController();
+  runInNewContext(section('let composing =', 'function renderModifiers') +
+    section('kbdSendBtn.addEventListener', 'for (const btn of themeToggleButtons)'), {
+    kbdInput: input, kbdSendBtn: button, kbdInputWrap: wrap, kbdModButtons: [],
+    modifierController: modifiers, buildKeyMessage, buildTextMessages,
+    sendControl: message => canSend && messages.push(message),
+    haptics: { selectionTick() {} }, noteRemoteActivity() {}, renderModifiers() {},
+  });
+  const emit = (type, props) => input.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), props));
+  return { input, button, wrap, messages, modifiers, emit };
+}
+
+test('IME and plain Enter edit locally; click sends all lines once and resets sizing', () => {
+  const { input, button, wrap, messages, emit } = composer();
+  input.value = '一\n二\n三\n四\n五\n六';
+  emit('compositionstart');
+  emit('input');
+  assert.equal(button.disabled, true);
+  button.dispatchEvent(new Event('click'));
+  assert.ok(emit('keydown', { key: 'Enter', metaKey: true }));
+  emit('compositionend');
+  assert.ok(emit('keydown', { key: 'Enter', ctrlKey: true, isComposing: true }));
+  assert.ok(emit('keydown', { key: 'Enter', ctrlKey: true, keyCode: 229 }));
+  assert.ok(emit('keydown', { key: 'Enter' }));
+  assert.equal(wrap.dataset.replicatedValue, input.value);
+  assert.equal(button.disabled, false);
+  assert.deepEqual(messages, []);
+  button.dispatchEvent(new Event('click'));
+  button.dispatchEvent(new Event('click'));
+  assert.deepEqual(messages, [{ type: 'text', text: '一\n二\n三\n四\n五\n六' }]);
+  assert.equal(input.value, '');
+  assert.equal(wrap.dataset.replicatedValue, '');
+  assert.equal(button.disabled, true);
+});
+
+test('armed shortcuts preserve the draft and ignore composition and paste', () => {
+  const { input, modifiers, messages, emit } = composer();
+  input.value = '草稿';
+  const keys = ['cmd', 'opt', 'ctrl', 'shift'];
+  for (const key of keys) modifiers.tap(key);
+  const insert = { inputType: 'insertText', data: 'K' };
+  assert.ok(emit('beforeinput', { ...insert, isComposing: true }));
+  assert.ok(emit('beforeinput', { ...insert, inputType: 'insertFromPaste' }));
+  assert.equal(emit('beforeinput', insert), false);
+  assert.deepEqual(messages, [{ type: 'key', key: 'k', modifiers: keys }]);
+  assert.ok(emit('beforeinput', insert));
+  assert.equal(emit('keydown', { key: 'Enter', metaKey: true }), false);
+  assert.deepEqual(messages[1], { type: 'text', text: '草稿' });
+});
+
+test('input-only keyboard removes just the shortcut; rejected send keeps the draft', () => {
+  const { input, modifiers, messages, emit } = composer();
+  input.value = '前x后';
+  input.selectionEnd = 2;
+  input.setRangeText = (text, start, end) => {
+    input.value = input.value.slice(0, start) + text + input.value.slice(end);
+  };
+  modifiers.tap('cmd');
+  emit('input', { inputType: 'insertText', data: 'x' });
+  assert.equal(input.value, '前后');
+  assert.deepEqual(messages, [{ type: 'key', key: 'x', modifiers: ['cmd'] }]);
+  const offline = composer(false);
+  offline.input.value = '未发送';
+  offline.emit('input');
+  offline.button.dispatchEvent(new Event('click'));
+  assert.equal(offline.input.value, '未发送');
+});
+
+test('composer, screen-off and icon toolbar retain labels and safe layout', () => {
+  const html = read('mic.html');
+  const css = read('style.css');
+  assert.match(html, /<textarea id="kbd-input"[^>]*rows="3"[^>]*enterkeyhint="enter"/);
+  assert.match(html, /kbd-composer-actions[\s\S]*?id="kbd-attach-btn"[\s\S]*?id="kbd-send-btn"/);
+  assert.doesNotMatch(html + app, /kbd-close|topbar-mute-label/);
+  assert.match(html, /id="oled-now"[^>]*>\s*<svg class="icon-oled-off"/);
+  const toolbar = html.slice(html.indexOf('id="micro-main"'), html.indexOf('</div>', html.indexOf('id="micro-main"')));
+  assert.equal(toolbar.match(/<button [^>]*aria-label="[^"]+"[^>]*title="[^"]+"[^>]*>\s*<svg/g)?.length, 6);
+  assert.match(css, /content: attr\(data-replicated-value\)/);
+  assert.match(css, /--composer-max-h: calc\(5 \*/);
+  assert.match(css, /\.kbd-input\s*\{[^}]*overflow-y: auto/);
+});
+
+const flush = () => new Promise(resolve => setImmediate(resolve));
+
+async function dial(context) {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const sent = [];
+  const channels = [];
+  const session = { room: 'test' };
+  const env = {
+    session, URL, location: new URL('https://example.org'), signalProtocol: 'test',
+    WebSocket: class {
+      static OPEN = 1;
+      readyState = 0;
+      send(raw) { sent.push(JSON.parse(raw)); }
+    },
+    RTCPeerConnection: class {
+      addTransceiver() {}
+      createDataChannel(name) { channels.push(name); return {}; }
+      async createOffer() { return { sdp: 'v=0\r\n' }; }
+      async setLocalDescription(offer) { this.localDescription = offer; }
+      close() {}
+    },
+    setTimeout, clearTimeout, allowCandidate, lanSDP, CHALLENGE_TIMEOUT_MS: 3000,
+    parseAccessMessage: () => null, parseChallengeMessage: () => null,
+    liveDetailFor: () => '', render() {},
+    isPeerHealthy: () => false, applyVideoCodecPreferences() {}, setStatus() {},
+    resetRemoteUiState() {}, resetCaptionState() {}, clearChallengeWaiter() {},
+    createVideoOfferFallbackGuard: () => ({ armOfferTimeout() {}, dispose() {} }),
+    getDeviceIdentity: async () => ({ supportsSigning: true }),
+    requestChallenge: async () => 'signed',
+    buildOfferMessage: async ({ sdp, challenge }) => ({ type: 'offer', sdp, challenge }),
+  };
+  runInNewContext(section('function signal(', 'function liveDetailFor') +
+    section('function closePeer(', 'function stop(') + 'openSocket(session);', env);
+  await flush();
+  assert.deepEqual(channels, ['pcm16', 'control', 'input', 'file']);
+  const { pc } = session.peer;
+  assert.ok(pc.localDescription);
+  assert.equal(session.ws.readyState, 0);
+  session.ws.readyState = 1;
+  const candidate = address => {
+    const data = { candidate: `candidate:1 1 UDP 1 ${address} 5000 typ host`, sdpMid: '0' };
+    pc.onicecandidate({ candidate: { ...data, toJSON: () => data } });
+  };
+  const receive = message => session.ws.onmessage({ data: JSON.stringify(message) });
+  return { sent, candidate, receive, ready: () => env.onSignal(session, { type: 'ready' }), close: () => env.closePeer(session) };
+}
+
+test('dial warms local SDP; first LAN host starts 80ms window, offer precedes trickle', async context => {
+  const { sent, candidate, ready, close } = await dial(context);
+  candidate('8.8.8.8');
+  context.mock.timers.tick(100);
+  candidate('phone.local');
+  const started = ready();
+  context.mock.timers.tick(79);
+  candidate('10.0.0.1');
+  await flush();
+  assert.deepEqual(sent, []);
+  context.mock.timers.tick(1);
+  await started;
+  assert.deepEqual(sent.map(message => message.type), ['offer', 'candidate', 'candidate']);
+  assert.equal(sent[0].challenge, 'signed');
+  assert.match(sent[1].candidate.candidate, /phone\.local/);
+  candidate('10.0.0.2');
+  assert.match(sent[3].candidate.candidate, /10\.0\.0\.2/);
+  close();
+  candidate('10.0.0.3');
+  assert.equal(sent.length, 4);
+});
+
+test('a late host cannot extend the 600ms offer deadline', async context => {
+  const { sent, candidate, ready } = await dial(context);
+  const started = ready();
+  context.mock.timers.tick(590);
+  candidate('10.0.0.1');
+  await flush();
+  assert.deepEqual(sent, []);
+  context.mock.timers.tick(10);
+  await started;
+  assert.deepEqual(sent.map(message => message.type), ['offer', 'candidate']);
+});
+
+test('reset cancels the pending offer without waiting for the candidate window', async context => {
+  const { sent, receive, candidate } = await dial(context);
+  receive({ type: 'ready' });
+  candidate('10.0.0.1');
+  receive({ type: 'control', action: 'reset' });
+  await flush();
+  context.mock.timers.tick(600);
+  await flush();
+  assert.deepEqual(sent, []);
+});
