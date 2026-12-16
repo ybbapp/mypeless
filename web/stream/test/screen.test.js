@@ -8,11 +8,24 @@ import {
   SCREEN_PERMISSION_HELP_TEXT,
   SCREEN_PIP_TRANSITION_MS,
   SCREEN_REMOTE_DISABLED_TEXT,
+  SCREEN_ZOOM_LEVELS,
+  SCREEN_ZOOM_MAX,
+  SCREEN_ZOOM_MIN,
   SCREEN_UNAVAILABLE_TEXT,
+  applyVideoAspectStage,
   applyVideoCodecPreferences,
   buildScreenMessage,
   buildScreenZoomMessage,
   buildScreenStatsMessage,
+  clampZoomPan,
+  classifyScreenAspect,
+  computeDocumentPipSize,
+  computeFloatingPipBox,
+  computePipLayout,
+  computePinchZoom,
+  computeScreenTransform,
+  computeVideoFit,
+  createPipLayoutManager,
   createScreenController,
   createScreenStatsSampler,
   createVideoOfferFallbackGuard,
@@ -21,13 +34,19 @@ import {
   exitPipSafe,
   extractScreenStatsFromReport,
   formatScreenBadge,
+  formatScreenZoomLabel,
   isVideoFullscreenSupported,
   isVideoInPip,
+  mapViewportPointToHost,
+  normalizeScreenZoom,
+  panScreenZoomRange,
   parseScreenErrorMessage,
   parseScreenStateMessage,
   preferHevcAndH264Codecs,
   requestPipSafe,
   requestVideoFullscreenSafe,
+  snapScreenZoom,
+  stepScreenZoom,
 } from '../public/screen.js';
 
 test('zoom starts after legacy start and retries a mismatched active state only once', () => {
@@ -64,9 +83,9 @@ test('manual zoom cycles, survives resize and restores even a full overview on m
   const ctrl = createScreenController(options);
   ctrl.setConnected(true);
   ctrl.toggleWatch();
-  assert.equal(ctrl.getViewModel().zoomLabel, '放大镜 2.2×');
+  assert.equal(ctrl.getViewModel().zoomLabel, '2.2×');
   assert.equal(values.size, 0);
-  for (const [zoom, label] of [[3, '特写 3×'], [1, '全屏'], [2.2, '放大镜 2.2×']]) {
+  for (const [zoom, label] of [[2.5, '2.5×'], [3, '3×'], [3.5, '3.5×'], [4, '4×'], [1, '1×'], [1.5, '1.5×'], [2, '2×'], [2.2, '2.2×']]) {
     ctrl.cycleZoom();
     ctrl.setViewportWidth(900);
     assert.deepEqual(sent.pop(), { type: 'screen', action: 'zoom', zoom, follow: zoom > 1 });
@@ -79,6 +98,141 @@ test('manual zoom cycles, survives resize and restores even a full overview on m
   desktop.setConnected(true);
   desktop.toggleWatch();
   assert.deepEqual(sent, [{ type: 'screen', action: 'start' }]);
+});
+
+test('expanded zoom presets, quarter-step micro-adjustment, pinch, and reset clamp to 1x..4x', () => {
+  assert.deepEqual(SCREEN_ZOOM_LEVELS, [1, 1.5, 2, 2.2, 2.5, 3, 3.5, 4]);
+  assert.equal(SCREEN_ZOOM_MIN, 1);
+  assert.equal(SCREEN_ZOOM_MAX, 4);
+  assert.equal(formatScreenZoomLabel(1), '1×');
+  assert.equal(formatScreenZoomLabel(2.25), '2.25×');
+  assert.equal(formatScreenZoomLabel(5), '4×');
+
+  assert.deepEqual(buildScreenZoomMessage(1.25), {
+    type: 'screen',
+    action: 'zoom',
+    zoom: 1.25,
+    follow: true,
+  });
+  assert.deepEqual(buildScreenZoomMessage(4), {
+    type: 'screen',
+    action: 'zoom',
+    zoom: 4,
+    follow: true,
+  });
+  assert.equal(buildScreenZoomMessage(4.25), null);
+  assert.equal(buildScreenZoomMessage(0.75), null);
+  assert.equal(buildScreenZoomMessage('2.2'), null);
+  assert.equal(buildScreenZoomMessage('2.25'), null);
+
+  assert.equal(normalizeScreenZoom(0.5), 1);
+  assert.equal(normalizeScreenZoom(9), 4);
+  assert.equal(snapScreenZoom(2.33, 0.25), 2.25);
+  assert.equal(stepScreenZoom(1, -1), 1);
+  assert.equal(stepScreenZoom(4, 1), 4);
+  assert.equal(stepScreenZoom(2.2, 1, 0.25), 2.5);
+  assert.equal(computePinchZoom(2, 100, 150, 0.05), 3);
+  assert.equal(computePinchZoom(3.5, 100, 300, 0.05), 4);
+  assert.equal(panScreenZoomRange(2, -20, 80, 0.25), 2);
+  assert.equal(panScreenZoomRange(2, -80, 80, 0.25), 2.25);
+  assert.equal(panScreenZoomRange(2, 80, 80, 0.25), 1.75);
+
+  const sent = [];
+  const values = new Map();
+  const storage = { getItem: key => values.get(key), setItem: (key, value) => values.set(key, value) };
+  const ctrl = createScreenController({ storage, viewportWidth: 1024, connectTimeoutMs: 0, onSend: msg => sent.push(msg) });
+  ctrl.setConnected(true);
+  ctrl.toggleWatch();
+  sent.length = 0;
+  assert.equal(ctrl.stepZoom(1), 1.25);
+  assert.equal(ctrl.setZoom(99), 4);
+  assert.equal(ctrl.stepZoom(1), 4);
+  assert.equal(ctrl.getViewModel().canZoomIn, false);
+  assert.equal(ctrl.resetZoom(), 1);
+  assert.equal(ctrl.getViewModel().canZoomOut, false);
+  assert.equal(ctrl.fitZoom(), 1);
+  assert.equal(values.get('mypeless.screenZoom'), '1');
+  assert.deepEqual(sent.map(msg => msg.zoom), [1.25, 4, 1]);
+});
+
+test('pan bounds, zoom transform, and viewport-to-host mapping stay consistent at 1x..4x', () => {
+  const base = clampZoomPan({
+    zoom: 4,
+    viewportWidth: 400,
+    viewportHeight: 200,
+    contentWidth: 1600,
+    contentHeight: 800,
+    offsetX: 9999,
+    offsetY: -9999,
+  });
+  assert.deepEqual(base, {
+    offsetX: 600,
+    offsetY: -300,
+    maxOffsetX: 1200,
+    maxOffsetY: 600,
+    zoom: 4,
+  });
+  assert.equal(clampZoomPan({ zoom: 1, viewportWidth: 400, viewportHeight: 200, offsetX: 50 }).offsetX, 0);
+
+  const transform = computeScreenTransform({
+    zoom: 4,
+    viewportWidth: 400,
+    viewportHeight: 200,
+    fitWidth: 400,
+    fitHeight: 200,
+    offsetX: 0,
+    offsetY: 0,
+  });
+  assert.equal(transform.scaleX, 4);
+  assert.equal(transform.scaleY, 4);
+  assert.equal(transform.contentWidth, 1600);
+  assert.equal(transform.contentHeight, 800);
+  assert.equal(transform.transform, 'translate(0px, 0px) scale(4, 4)');
+
+  const centered = mapViewportPointToHost({
+    pointX: 200,
+    pointY: 100,
+    frameX: 0,
+    frameY: 0,
+    frameWidth: 400,
+    frameHeight: 200,
+    contentWidth: 1600,
+    contentHeight: 800,
+    sourceWidth: 2560,
+    sourceHeight: 1440,
+    offsetX: 0,
+    offsetY: 0,
+  });
+  assert.deepEqual(centered, { x: 1280, y: 720, offsetX: 0, offsetY: 0 });
+
+  const panned = mapViewportPointToHost({
+    pointX: 200,
+    pointY: 100,
+    frameWidth: 400,
+    frameHeight: 200,
+    contentWidth: 1600,
+    contentHeight: 800,
+    sourceWidth: 2560,
+    sourceHeight: 1440,
+    offsetX: 600,
+    offsetY: -300,
+  });
+  assert.deepEqual(panned, { x: 320, y: 1260, offsetX: 600, offsetY: -300 });
+
+  const clampedPoint = mapViewportPointToHost({
+    pointX: -1000,
+    pointY: 5000,
+    frameWidth: 400,
+    frameHeight: 200,
+    contentWidth: 1600,
+    contentHeight: 800,
+    sourceWidth: 2560,
+    sourceHeight: 1440,
+    offsetX: 9999,
+    offsetY: -9999,
+  });
+  assert.equal(clampedPoint.x, 0);
+  assert.equal(clampedPoint.y, 1440);
 });
 
 test('remote workspace sources avoid HTML injection and inline styling', () => {
@@ -313,6 +467,148 @@ test('PiP and fullscreen helpers support standard and iOS WebKit APIs safely', a
   assert.equal(isVideoFullscreenSupported({}, iosVideo, {}), true);
   const fsRes = await requestVideoFullscreenSafe({}, iosVideo, {});
   assert.deepEqual(fsRes, { attempted: true, entered: true, mode: 'ios-video' });
+});
+
+test('screen aspect and PiP sizing adapt to 16:9, 16:10, 21:9, and 9:16 without stretching', () => {
+  const cases = [
+    { width: 1920, height: 1080, band: 'wide' },
+    { width: 1680, height: 1050, band: 'standard' },
+    { width: 2560, height: 1080, band: 'ultrawide' },
+    { width: 1080, height: 1920, band: 'portrait' },
+    { width: 1200, height: 1200, band: 'square' },
+  ];
+  for (const item of cases) {
+    assert.equal(classifyScreenAspect(item.width, item.height), item.band);
+
+    const fit = computeVideoFit({
+      videoWidth: item.width,
+      videoHeight: item.height,
+      containerWidth: 390,
+      containerHeight: 240,
+    });
+    assert.ok(fit.width <= 390 && fit.height <= 240);
+    assert.ok(Math.abs((fit.width / fit.height) - (item.width / item.height)) < 0.02);
+
+    const floating = computePipLayout({
+      videoWidth: item.width,
+      videoHeight: item.height,
+      viewportWidth: 390,
+      viewportHeight: 844,
+    });
+    assert.ok(floating.width > 0 && floating.height > 0);
+    assert.ok(Math.abs((floating.width / floating.height) - (item.width / item.height)) < 0.03);
+    assert.ok(floating.x >= 12 && floating.x + floating.width <= 378);
+    assert.ok(floating.y >= 12 && floating.y + floating.height <= 832);
+
+    const documentSize = computeDocumentPipSize({
+      videoWidth: item.width,
+      videoHeight: item.height,
+      viewportWidth: 390,
+      viewportHeight: 844,
+    });
+    assert.ok(documentSize.width > 0 && documentSize.height > 0);
+    assert.ok(Math.abs((documentSize.width / documentSize.height) - (item.width / item.height)) < 0.04);
+  }
+
+  const resized = computeFloatingPipBox({
+    videoWidth: 1080,
+    videoHeight: 1920,
+    viewportWidth: 390,
+    viewportHeight: 844,
+    currentX: 9999,
+    currentY: -9999,
+  });
+  assert.ok(resized.x >= 12 && resized.x + resized.width <= 378);
+  assert.ok(resized.y >= 12 && resized.y + resized.height <= 832);
+
+  const stage = {
+    dataset: {},
+    setAttribute(name, value) {
+      this[name] = value;
+    },
+    getBoundingClientRect() {
+      return { width: 390, height: 220 };
+    },
+  };
+  const canvas = { width: 0, height: 0 };
+  const firstStage = applyVideoAspectStage({
+    stage,
+    canvas,
+    videoWidth: 1920,
+    videoHeight: 1080,
+  });
+  assert.equal(firstStage.width, 1920);
+  assert.equal(firstStage.height, 1080);
+  assert.equal(firstStage.aspect, 16 / 9);
+  assert.equal(firstStage.band, 'wide');
+  assert.equal(canvas.width, 1920);
+  assert.equal(canvas.height, 1080);
+  assert.equal(stage.dataset.aspect, 'wide');
+  assert.equal(stage.dataset.fitWidth, '390');
+  assert.equal(stage.dataset.fitHeight, '219');
+
+  applyVideoAspectStage({ stage, videoWidth: 1080, videoHeight: 1920 });
+  assert.equal(stage.dataset.aspect, 'portrait');
+  assert.equal(stage.dataset.fitWidth, '124');
+  assert.equal(stage.dataset.fitHeight, '220');
+});
+
+test('PiP layout manager updates video/canvas dimensions, Document PiP resizeTo, and floating bounds on ratio changes', () => {
+  const video = { videoWidth: 1920, videoHeight: 1080 };
+  const canvas = { width: 0, height: 0 };
+  const stage = {
+    dataset: {},
+    setAttribute() {},
+    getBoundingClientRect() {
+      return { width: 390, height: 220 };
+    },
+  };
+  const calls = [];
+  const pipWindow = {
+    resizeTo(width, height) {
+      calls.push([width, height]);
+    },
+  };
+  const doc = { documentPictureInPicture: { window: pipWindow } };
+  const layouts = [];
+  const manager = createPipLayoutManager({
+    video,
+    stage,
+    canvas,
+    doc,
+    getViewport: () => ({ width: 390, height: 844 }),
+    isActive: () => true,
+    onLayout: layout => layouts.push(layout),
+  });
+
+  const first = manager.sync();
+  assert.equal(canvas.width, 1920);
+  assert.equal(canvas.height, 1080);
+  assert.equal(first.floatingLayout.width / first.floatingLayout.height > 1.7, true);
+  assert.equal(calls.length, 1);
+
+  manager.sync();
+  assert.equal(calls.length, 1, 'unchanged size must not repeatedly resize the PiP window');
+
+  video.videoWidth = 1080;
+  video.videoHeight = 1920;
+  const second = manager.sync();
+  assert.equal(canvas.width, 1080);
+  assert.equal(canvas.height, 1920);
+  assert.equal(second.aspectRatio < 1, true);
+  assert.equal(calls.length, 2);
+  assert.ok(second.floatingLayout.height > second.floatingLayout.width);
+  assert.ok(second.documentSize.height > second.documentSize.width);
+  assert.ok(second.floatingLayout.x >= 12);
+  assert.ok(second.floatingLayout.x + second.floatingLayout.width <= 378);
+  assert.equal(layouts.length, 3);
+
+  video.videoWidth = 0;
+  video.videoHeight = 0;
+  const cached = manager.sync();
+  assert.equal(cached.videoWidth, 1080);
+  assert.equal(cached.videoHeight, 1920);
+  assert.equal(manager.getLastDimensions().width, 1080);
 });
 
 test('screen controller handles watch, auto-collapse on PiP, background persistence, permission error, and OLED blackout pause', () => {
