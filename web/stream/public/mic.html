@@ -359,7 +359,7 @@
         <div id="screen-slot" class="screen-slot" data-visible="false" aria-hidden="true">
           <div class="screen-slot-inner">
             <section class="screen-card" id="screen-card" aria-label="Mac 桌面预览">
-              <div class="screen-stage" id="screen-stage">
+              <div class="screen-stage" id="screen-stage" data-loading="true" tabindex="0" role="group" aria-label="Mac 桌面预览，滚轮或双指缩放">
                 <video id="screen-video" class="screen-video" autoplay playsinline muted></video>
                 <div class="screen-overlay-top">
                   <div class="screen-pill" id="screen-pill" data-state="connecting">
@@ -367,7 +367,8 @@
                     <span id="screen-pill-text">连接画面中…</span>
                   </div>
                   <div class="screen-actions">
-                    <button id="screen-zoom-btn" type="button" class="screen-action-btn screen-zoom-btn" aria-pressed="false" data-zoomed="false" title="切换鼠标跟随缩放">全屏</button>
+                    <button id="screen-zoom-btn" type="button" class="screen-action-btn screen-zoom-btn" aria-pressed="false" data-zoomed="false" title="切换缩放倍数；滚轮或双指可微调">1×</button>
+                    <button id="screen-zoom-reset-btn" type="button" class="screen-action-btn" aria-label="重置缩放为 1 倍" title="重置 1×" hidden>1×</button>
                     <button id="screen-pip-btn" type="button" class="screen-action-btn" aria-label="系统画中画" title="画中画" disabled>
                       <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <rect x="2" y="4" width="20" height="16" rx="2"/>

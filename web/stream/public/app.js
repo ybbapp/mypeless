@@ -109,15 +109,20 @@ import {
   writeNaturalScrollPref,
 } from './remote.js';
 import {
+  SCREEN_ZOOM_STEP,
   SCREEN_STATS_INTERVAL_MS,
+  applyVideoAspectStage,
   applyVideoCodecPreferences,
   buildScreenStatsMessage,
+  computePinchZoom,
   createScreenController,
+  createPipLayoutManager,
   createScreenStatsSampler,
   createVideoOfferFallbackGuard,
   detectPipCapabilities,
   exitPipSafe,
   exitVideoFullscreenSafe,
+  formatScreenZoomLabel,
   isVideoFullscreenSupported,
   isVideoInPip,
   requestPipSafe,
@@ -167,6 +172,7 @@ const screenVideo = el('screen-video');
 const screenPill = el('screen-pill');
 const screenPillText = el('screen-pill-text');
 const screenZoomBtn = el('screen-zoom-btn');
+const screenZoomResetBtn = el('screen-zoom-reset-btn');
 const screenPipBtn = el('screen-pip-btn');
 const screenFullscreenBtn = el('screen-fullscreen-btn');
 const screenCloseBtn = el('screen-close-btn');
@@ -378,6 +384,11 @@ let screenStatsTimer = null;
 let screenStatsRunId = 0;
 const screenStatsSampler = createScreenStatsSampler();
 let screenWasPausingBlackout = false;
+let screenLastVideoSize = { width: 0, height: 0 };
+let screenPinchStartDistance = 0;
+let screenPinchStartZoom = 1;
+const screenPointers = new Map();
+let screenPipLayout = null;
 
 const wakeLockController = createWakeLockController({
   enabled: readKeepAwakePref(safeLocalStorage()),
@@ -893,6 +904,78 @@ function syncScreenStatsTimer(shouldCollect) {
   }
 }
 
+screenPipLayout = createPipLayoutManager({
+  video: screenVideo,
+  stage: screenStage,
+  getViewport: () => ({ width: window.innerWidth, height: window.innerHeight }),
+  isActive: () => screenController.isInPip(),
+  onLayout: layout => {
+    if (!layout) return;
+    screenStage.dataset.videoSize = `${layout.videoWidth}×${layout.videoHeight}`;
+    screenStage.dataset.pipWidth = String(layout.floatingLayout.width);
+    screenStage.dataset.pipHeight = String(layout.floatingLayout.height);
+    screenStage.dataset.documentPipWidth = String(layout.documentSize.width);
+    screenStage.dataset.documentPipHeight = String(layout.documentSize.height);
+  },
+});
+
+function syncScreenStageAspect(force = false) {
+  const width = Number(screenVideo.videoWidth) || 0;
+  const height = Number(screenVideo.videoHeight) || 0;
+  if (!width || !height) {
+    screenStage.dataset.loading = 'true';
+    return null;
+  }
+  screenStage.dataset.loading = 'false';
+  const aspect = width / height;
+  const changed = force || width !== screenLastVideoSize.width || height !== screenLastVideoSize.height;
+  if (changed) {
+    screenLastVideoSize = { width, height };
+    const stageRect = screenStage.getBoundingClientRect();
+    const maxHeight = Math.max(0, stageRect.height || 0);
+    const maxWidth = Math.max(0, screenStage.parentElement?.getBoundingClientRect().width || stageRect.width || 0);
+    applyVideoAspectStage({
+      stage: screenStage,
+      video: screenVideo,
+      videoWidth: width,
+      videoHeight: height,
+      maxHeight,
+      maxWidth,
+    });
+  }
+  screenPipLayout?.sync();
+  return { width, height, aspect };
+}
+
+function syncScreenZoomUi(vm = screenController.getViewModel()) {
+  if (!vm) return;
+  screenStage.dataset.scale = String(vm.zoomPercent / 100);
+  screenStage.dataset.zoom = String(vm.zoomPercent);
+  screenVideo.dataset.zoom = String(vm.zoomPercent);
+  screenZoomBtn.setAttribute('aria-label', `当前缩放 ${vm.zoomLabel}，点击切换预设`);
+  screenZoomBtn.title = `缩放 ${vm.zoomLabel} · 点击切换预设 · 滚轮或双指微调`;
+  screenZoomResetBtn.hidden = !vm.zoomed || vm.showNotice;
+  screenZoomResetBtn.disabled = !vm.zoomed;
+}
+
+function applyScreenZoomStep(direction) {
+  const next = screenController.stepZoom(direction, SCREEN_ZOOM_STEP);
+  showTrackpadHud(`${direction > 0 ? '放大' : '缩小'} ${formatScreenZoomLabel(next)}`);
+  return next;
+}
+
+function applyScreenPinchZoom(distance, startDistance, startZoom) {
+  const next = computePinchZoom(startZoom, startDistance, distance, 0.05);
+  screenController.setZoom(next);
+  return next;
+}
+
+function screenPointerDistance() {
+  const points = Array.from(screenPointers.values());
+  if (points.length < 2) return 0;
+  return Math.hypot(points[0].x - points[1].x, points[0].y - points[1].y);
+}
+
 function applyScreenViewModel(vm) {
   topbarScreenBtn.setAttribute('aria-pressed', String(Boolean(vm.topbarActive)));
   screenSlot.dataset.visible = String(Boolean(vm.cardVisible));
@@ -910,6 +993,7 @@ function applyScreenViewModel(vm) {
   screenNotice.hidden = !vm.showNotice;
   screenNoticeText.textContent = vm.noticeText;
   screenRetryBtn.hidden = !vm.showRetry;
+  syncScreenZoomUi(vm);
 
   syncScreenStatsTimer(Boolean(vm.shouldCollectStats));
   if (!vm.topbarActive) {
@@ -952,6 +1036,7 @@ function bindScreenStream(stream) {
     screenVideo.srcObject = stream;
   }
   syncScreenCapabilities();
+  syncScreenStageAspect(true);
   if (screenController.isWatching()) {
     void screenVideo.play?.().catch(() => {});
   }
@@ -960,12 +1045,15 @@ function bindScreenStream(stream) {
 function resetScreenState() {
   stopScreenStatsTimer();
   screenController.reset();
+  screenLastVideoSize = { width: 0, height: 0 };
+  screenStage.dataset.loading = 'true';
   if (screenVideo.srcObject) {
     screenVideo.srcObject = null;
   }
   void exitPipSafe(screenVideo, document);
   void exitVideoFullscreenSafe(screenVideo, document);
   syncScreenCapabilities();
+  syncScreenZoomUi();
 }
 
 function setMicroPanel(panel = 'none') {
@@ -2679,7 +2767,15 @@ topbarScreenBtn.addEventListener('click', () => {
   }
 });
 
-screenZoomBtn.addEventListener('click', () => screenController.cycleZoom());
+screenZoomBtn.addEventListener('click', () => {
+  const next = screenController.cycleZoom();
+  showTrackpadHud(`缩放 ${formatScreenZoomLabel(next)}`);
+});
+
+screenZoomResetBtn.addEventListener('click', () => {
+  screenController.resetZoom();
+  showTrackpadHud('已重置 1×');
+});
 
 screenPipBtn.addEventListener('click', () => {
   if (!screenController.isWatching()) return;
@@ -2687,6 +2783,7 @@ screenPipBtn.addEventListener('click', () => {
   void requestPipSafe(screenVideo, document).then(res => {
     if (res.entered || isVideoInPip(screenVideo, document)) {
       screenController.handlePipChange(true);
+      syncScreenStageAspect(true);
       return;
     }
     showTrackpadHud('当前暂不支持画中画，可尝试全屏观看');
@@ -2695,6 +2792,68 @@ screenPipBtn.addEventListener('click', () => {
 
 screenFullscreenBtn.addEventListener('click', () => {
   void requestVideoFullscreenSafe(screenStage, screenVideo, document);
+});
+
+screenStage.addEventListener('wheel', event => {
+  if (!screenController.isWatching()) return;
+  if (event.target?.closest?.('.screen-actions')) return;
+  event.preventDefault();
+  const direction = event.deltaY < 0 ? 1 : -1;
+  applyScreenZoomStep(direction);
+});
+
+screenStage.addEventListener('keydown', event => {
+  if (!screenController.isWatching()) return;
+  if (event.target?.closest?.('button, a, input, select, textarea')) return;
+  if (event.key === 'Escape' && screenController.getViewModel().zoomed) {
+    screenController.resetZoom();
+    showTrackpadHud('已重置 1×');
+    event.preventDefault();
+    return;
+  }
+  const zoomKeys = new Set(['+', '=', 'Add', 'ArrowUp']);
+  const unzoomKeys = new Set(['-', '_', 'Subtract', 'ArrowDown']);
+  if (zoomKeys.has(event.key)) {
+    applyScreenZoomStep(1);
+    event.preventDefault();
+  } else if (unzoomKeys.has(event.key)) {
+    applyScreenZoomStep(-1);
+    event.preventDefault();
+  }
+});
+
+screenStage.addEventListener('pointerdown', event => {
+  if (!screenController.isWatching()) return;
+  if (event.target?.closest?.('.screen-actions')) return;
+  screenPointers.set(event.pointerId ?? 0, { x: event.clientX, y: event.clientY });
+  if (screenPointers.size === 2) {
+    screenPinchStartDistance = screenPointerDistance();
+    screenPinchStartZoom = screenController.getViewModel().zoomPercent / 100;
+  }
+  try {
+    screenStage.setPointerCapture?.(event.pointerId);
+  } catch {
+    // Synthetic pointer events may not support capture.
+  }
+});
+
+screenStage.addEventListener('pointermove', event => {
+  if (!screenPointers.has(event.pointerId ?? 0)) return;
+  if (event.target?.closest?.('.screen-actions')) return;
+  screenPointers.set(event.pointerId ?? 0, { x: event.clientX, y: event.clientY });
+  if (screenPointers.size !== 2 || !screenPinchStartDistance) return;
+  event.preventDefault();
+  applyScreenPinchZoom(screenPointerDistance(), screenPinchStartDistance, screenPinchStartZoom);
+});
+
+screenStage.addEventListener('pointerup', event => {
+  screenPointers.delete(event.pointerId ?? 0);
+  if (screenPointers.size < 2) screenPinchStartDistance = 0;
+});
+
+screenStage.addEventListener('pointercancel', event => {
+  screenPointers.delete(event.pointerId ?? 0);
+  if (screenPointers.size < 2) screenPinchStartDistance = 0;
 });
 
 screenCloseBtn.addEventListener('click', () => {
@@ -2706,6 +2865,7 @@ screenRetryBtn.addEventListener('click', () => {
     screenStatsSampler.reset();
     const stream = session?.peer?.videoStream;
     if (stream) bindScreenStream(stream);
+    syncScreenStageAspect(true);
     void screenVideo.play?.().catch(() => {});
   }
 });
@@ -2713,6 +2873,7 @@ screenRetryBtn.addEventListener('click', () => {
 for (const evName of ['loadedmetadata', 'loadeddata', 'playing', 'resize']) {
   screenVideo.addEventListener(evName, () => {
     syncScreenCapabilities();
+    syncScreenStageAspect(true);
     if (screenVideo.readyState >= 2 || screenVideo.videoWidth > 0) {
       screenController.handleVideoFrameReady();
     }
@@ -2721,11 +2882,13 @@ for (const evName of ['loadedmetadata', 'loadeddata', 'playing', 'resize']) {
 
 screenVideo.addEventListener('enterpictureinpicture', () => {
   screenController.handlePipChange(true);
+  syncScreenStageAspect(true);
 });
 
 screenVideo.addEventListener('leavepictureinpicture', () => {
   const visible = document.visibilityState === 'visible';
   screenController.handlePipChange(false, { pageVisible: visible });
+  syncScreenStageAspect(true);
   if (visible && screenController.isWatching()) {
     void screenVideo.play?.().catch(() => {});
   }
@@ -2735,10 +2898,23 @@ screenVideo.addEventListener('webkitpresentationmodechanged', () => {
   const inPip = isVideoInPip(screenVideo, document);
   const visible = document.visibilityState === 'visible';
   screenController.handlePipChange(inPip, { pageVisible: visible });
+  syncScreenStageAspect(true);
   if (!inPip && visible && screenController.isWatching()) {
     void screenVideo.play?.().catch(() => {});
   }
 });
+
+if (typeof screenVideo.requestVideoFrameCallback === 'function') {
+  const syncVideoSizeOnFrame = () => {
+    if (screenVideo.videoWidth > 0 && screenVideo.videoHeight > 0) {
+      const changed = screenVideo.videoWidth !== screenLastVideoSize.width
+        || screenVideo.videoHeight !== screenLastVideoSize.height;
+      if (changed) syncScreenStageAspect();
+    }
+    screenVideo.requestVideoFrameCallback(syncVideoSizeOnFrame);
+  };
+  screenVideo.requestVideoFrameCallback(syncVideoSizeOnFrame);
+}
 
 screenVideo.addEventListener('webkitendfullscreen', () => {
   if (screenController.isWatching() && document.visibilityState === 'visible') {
@@ -2795,6 +2971,7 @@ function syncPadSize() {
 
 window.addEventListener('resize', () => {
   screenController.setViewportWidth(window.innerWidth);
+  syncScreenStageAspect();
   syncPadSize();
 });
 if (typeof ResizeObserver === 'function') {

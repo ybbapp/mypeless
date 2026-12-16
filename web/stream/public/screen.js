@@ -164,25 +164,182 @@ export function buildScreenMessage(action) {
   return { type: 'screen', action };
 }
 
-const ZOOM_KEY = 'mypeless.screenZoom';
-const ZOOM_LEVELS = [1, 2.2, 3];
+export const SCREEN_ZOOM_KEY = 'mypeless.screenZoom';
+export const SCREEN_ZOOM_MIN = 1;
+export const SCREEN_ZOOM_MAX = 4;
+export const SCREEN_ZOOM_STEP = 0.25;
+export const SCREEN_ZOOM_LEVELS = Object.freeze([1, 1.5, 2, 2.2, 2.5, 3, 3.5, 4]);
+
+function roundZoom(value) {
+  return Math.round(value * 100) / 100;
+}
+
+export function isScreenZoom(value) {
+  return typeof value === 'number'
+    && Number.isFinite(value)
+    && value >= SCREEN_ZOOM_MIN
+    && value <= SCREEN_ZOOM_MAX;
+}
+
+export function normalizeScreenZoom(value, fallback = SCREEN_ZOOM_MIN) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return roundZoom(Math.max(SCREEN_ZOOM_MIN, Math.min(SCREEN_ZOOM_MAX, num)));
+}
+
+export function snapScreenZoomToQuarter(value, fallback = SCREEN_ZOOM_MIN) {
+  const zoom = normalizeScreenZoom(value, fallback);
+  return normalizeScreenZoom(Math.round(zoom / SCREEN_ZOOM_STEP) * SCREEN_ZOOM_STEP);
+}
+
+export function snapScreenZoom(value, step = SCREEN_ZOOM_STEP) {
+  const safeStep = Number.isFinite(Number(step)) && Number(step) > 0
+    ? Number(step)
+    : SCREEN_ZOOM_STEP;
+  const zoom = normalizeScreenZoom(value);
+  const snapped = Math.round(zoom / safeStep) * safeStep;
+  return normalizeScreenZoom(snapped);
+}
+
+export function formatScreenZoomLabel(value) {
+  const zoom = normalizeScreenZoom(value);
+  const text = Number.isInteger(zoom)
+    ? String(zoom)
+    : zoom.toFixed(2).replace(/0+$/, '').replace(/\.$/, '');
+  return `${text}×`;
+}
+
+export function fitScreenZoom(viewportWidth) {
+  return Number(viewportWidth) > 0 && Number(viewportWidth) <= 640 ? 2.2 : 1;
+}
+
+export function cycleScreenZoomPreset(current, direction = 1) {
+  const zoom = normalizeScreenZoom(current);
+  const forward = Number(direction) >= 0;
+  if (forward) {
+    return SCREEN_ZOOM_LEVELS.find(level => level > zoom + 1e-9) ?? SCREEN_ZOOM_LEVELS[0];
+  }
+  return [...SCREEN_ZOOM_LEVELS].reverse().find(level => level < zoom - 1e-9)
+    ?? SCREEN_ZOOM_LEVELS[SCREEN_ZOOM_LEVELS.length - 1];
+}
+
+export function stepScreenZoom(current, direction = 1, step = SCREEN_ZOOM_STEP) {
+  const delta = Number.isFinite(Number(step)) && Number(step) > 0
+    ? Number(step)
+    : SCREEN_ZOOM_STEP;
+  const zoom = snapScreenZoom(current, delta);
+  const sign = Number(direction) < 0 ? -1 : 1;
+  return normalizeScreenZoom(zoom + sign * delta);
+}
+
+export function panScreenZoomRange(current, deltaPixels, pixelsPerStep = 80, step = SCREEN_ZOOM_STEP) {
+  const base = snapScreenZoom(current, step);
+  const pixels = Number.isFinite(Number(deltaPixels)) ? Number(deltaPixels) : 0;
+  const unit = Number.isFinite(Number(pixelsPerStep)) && Number(pixelsPerStep) > 0
+    ? Number(pixelsPerStep)
+    : 80;
+  const direction = pixels < 0 ? 1 : pixels > 0 ? -1 : 0;
+  if (direction === 0 || Math.abs(pixels) < unit * 0.45) return base;
+  return snapScreenZoom(base + direction * step, step);
+}
+
+export function computePinchZoom(current, startDistance, currentDistance, step = 0.05) {
+  const zoom = normalizeScreenZoom(current);
+  const start = Number(startDistance);
+  const currentDistanceValue = Number(currentDistance);
+  if (!Number.isFinite(start) || start <= 0 || !Number.isFinite(currentDistanceValue)) {
+    return zoom;
+  }
+  const safeStep = Number.isFinite(Number(step)) && Number(step) > 0 ? Number(step) : 0.05;
+  return snapScreenZoom(zoom * (currentDistanceValue / start), safeStep);
+}
+
+export function clampZoomPan({
+  zoom = 1,
+  viewportWidth = 0,
+  viewportHeight = 0,
+  contentWidth = 0,
+  contentHeight = 0,
+  offsetX = 0,
+  offsetY = 0,
+} = {}) {
+  const safeZoom = Math.max(1, Number.isFinite(Number(zoom)) ? Number(zoom) : 1);
+  const vw = Math.max(1, nonNegRound(viewportWidth));
+  const vh = Math.max(1, nonNegRound(viewportHeight));
+  const cw = nonNegRound(contentWidth) || Math.round(vw * safeZoom);
+  const ch = nonNegRound(contentHeight) || Math.round(vh * safeZoom);
+  const maxX = Math.max(0, cw - vw);
+  const maxY = Math.max(0, ch - vh);
+  const limitX = maxX / 2;
+  const limitY = maxY / 2;
+  return {
+    offsetX: Math.round(Math.min(limitX, Math.max(-limitX, Number(offsetX) || 0))),
+    offsetY: Math.round(Math.min(limitY, Math.max(-limitY, Number(offsetY) || 0))),
+    maxOffsetX: maxX,
+    maxOffsetY: maxY,
+    zoom: safeZoom,
+  };
+}
+
+export function mapViewportPointToHost({
+  pointX,
+  pointY,
+  frameX = 0,
+  frameY = 0,
+  frameWidth = 0,
+  frameHeight = 0,
+  contentWidth = 0,
+  contentHeight = 0,
+  sourceWidth = 0,
+  sourceHeight = 0,
+  offsetX = 0,
+  offsetY = 0,
+} = {}) {
+  const displayW = Math.max(1, nonNegRound(frameWidth));
+  const displayH = Math.max(1, nonNegRound(frameHeight));
+  const contentW = nonNegRound(contentWidth) || displayW;
+  const contentH = nonNegRound(contentHeight) || displayH;
+  const sourceW = nonNegRound(sourceWidth) || contentW;
+  const sourceH = nonNegRound(sourceHeight) || contentH;
+  const clamped = clampZoomPan({
+    viewportWidth: displayW,
+    viewportHeight: displayH,
+    contentWidth: contentW,
+    contentHeight: contentH,
+    offsetX,
+    offsetY,
+  });
+  const contentLeft = (Number(frameX) || 0) + (displayW - contentW) / 2 + clamped.offsetX;
+  const contentTop = (Number(frameY) || 0) + (displayH - contentH) / 2 + clamped.offsetY;
+  const localX = (Number(pointX) || 0) - contentLeft;
+  const localY = (Number(pointY) || 0) - contentTop;
+  return {
+    x: Math.min(sourceW, Math.max(0, Math.round((localX / contentW) * sourceW))),
+    y: Math.min(sourceH, Math.max(0, Math.round((localY / contentH) * sourceH))),
+    offsetX: clamped.offsetX,
+    offsetY: clamped.offsetY,
+  };
+}
 
 export function buildScreenZoomMessage(zoom) {
-  if (!ZOOM_LEVELS.includes(zoom)) return null;
-  return { type: 'screen', action: 'zoom', zoom, follow: zoom > 1 };
+  if (!isScreenZoom(zoom)) return null;
+  const normalized = normalizeScreenZoom(zoom);
+  return { type: 'screen', action: 'zoom', zoom: normalized, follow: normalized > 1 };
 }
 
 function readZoom(storage) {
   try {
-    const zoom = Number(storage?.getItem(ZOOM_KEY));
-    return ZOOM_LEVELS.includes(zoom) ? zoom : null;
+    const raw = storage?.getItem(SCREEN_ZOOM_KEY);
+    if (raw === null || raw === undefined || raw === '') return null;
+    const zoom = Number(raw);
+    return isScreenZoom(zoom) ? normalizeScreenZoom(zoom) : null;
   } catch {
     return null;
   }
 }
 
 function defaultZoom(width) {
-  return width > 0 && width <= 640 ? 2.2 : 1;
+  return fitScreenZoom(width);
 }
 
 export function buildScreenStatsMessage({
@@ -461,6 +618,368 @@ export function exitPipSafe(video, doc = globalThis.document) {
   return Promise.resolve(false);
 }
 
+export function computeVideoFit({
+  videoWidth = 0,
+  videoHeight = 0,
+  containerWidth = 0,
+  containerHeight = 0,
+} = {}) {
+  const vw = nonNegInt(videoWidth);
+  const vh = nonNegInt(videoHeight);
+  const cw = nonNegInt(containerWidth);
+  const ch = nonNegInt(containerHeight);
+  if (!vw || !vh) {
+    return { width: cw, height: ch, aspectRatio: 0 };
+  }
+  if (!cw || !ch) {
+    return { width: 0, height: 0, aspectRatio: vw / vh };
+  }
+  const scale = Math.min(cw / vw, ch / vh);
+  return {
+    width: Math.round(vw * scale),
+    height: Math.round(vh * scale),
+    aspectRatio: vw / vh,
+  };
+}
+
+export function computeScreenTransform({
+  zoom = 1,
+  viewportWidth = 0,
+  viewportHeight = 0,
+  fitWidth = 0,
+  fitHeight = 0,
+  offsetX = 0,
+  offsetY = 0,
+} = {}) {
+  const safeZoom = normalizeScreenZoom(zoom);
+  const vw = Math.max(1, nonNegRound(viewportWidth));
+  const vh = Math.max(1, nonNegRound(viewportHeight));
+  const fw = nonNegRound(fitWidth) || vw;
+  const fh = nonNegRound(fitHeight) || vh;
+  const contentWidth = Math.max(1, Math.round(fw * safeZoom));
+  const contentHeight = Math.max(1, Math.round(fh * safeZoom));
+  const clamped = clampZoomPan({
+    zoom: safeZoom,
+    viewportWidth: vw,
+    viewportHeight: vh,
+    contentWidth,
+    contentHeight,
+    offsetX,
+    offsetY,
+  });
+  const scaleX = safeZoom;
+  const scaleY = safeZoom;
+  const translateX = clamped.offsetX;
+  const translateY = clamped.offsetY;
+  const visualWidth = Math.round(fw * scaleX);
+  const visualHeight = Math.round(fh * scaleY);
+  return {
+    zoom: safeZoom,
+    contentWidth,
+    contentHeight,
+    offsetX: clamped.offsetX,
+    offsetY: clamped.offsetY,
+    translateX,
+    translateY,
+    scaleX,
+    scaleY,
+    transform: `translate(${translateX}px, ${translateY}px) scale(${scaleX}, ${scaleY})`,
+    transformOrigin: 'center center',
+    visualWidth,
+    visualHeight,
+  };
+}
+
+export function computePipLayout({
+  videoWidth = 0,
+  videoHeight = 0,
+  viewportWidth = 0,
+  viewportHeight = 0,
+  preferredWidth = 0,
+  edgeMargin = 12,
+  topOffset = 64,
+} = {}) {
+  const vw = nonNegInt(videoWidth);
+  const vh = nonNegInt(videoHeight);
+  const vpW = nonNegInt(viewportWidth);
+  const vpH = nonNegInt(viewportHeight);
+  if (!vw || !vh || !vpW || !vpH) {
+    return { width: 0, height: 0, x: 0, y: 0, aspectRatio: 0 };
+  }
+  const aspect = vw / vh;
+  const margin = Math.max(0, nonNegRound(edgeMargin));
+  const maxW = Math.max(1, vpW - margin * 2);
+  const maxH = Math.max(1, vpH - margin * 2);
+  const baseWidth = preferredWidth > 0
+    ? nonNegRound(preferredWidth)
+    : Math.round(Math.min(maxW, Math.min(420, Math.max(180, vpW * 0.42))));
+  let width = Math.min(baseWidth, maxW);
+  let height = Math.round(width / aspect);
+  if (height > maxH) {
+    height = maxH;
+    width = Math.max(1, Math.round(height * aspect));
+  }
+  const minTop = Math.max(margin, nonNegRound(topOffset));
+  const safeTop = Math.max(margin, Math.min(vpH - margin - height, minTop));
+  return {
+    width,
+    height,
+    x: Math.max(margin, vpW - margin - width),
+    y: Math.max(margin, safeTop),
+    aspectRatio: aspect,
+  };
+}
+
+export function computeDocumentPipSize({
+  videoWidth = 0,
+  videoHeight = 0,
+  viewportWidth = 0,
+  viewportHeight = 0,
+  minWidth = 240,
+  maxWidth = 560,
+} = {}) {
+  const vw = nonNegInt(videoWidth);
+  const vh = nonNegInt(videoHeight);
+  const vpW = nonNegInt(viewportWidth);
+  const vpH = nonNegInt(viewportHeight);
+  if (!vw || !vh) {
+    return { width: nonNegRound(minWidth), height: Math.round(nonNegRound(minWidth) * 9 / 16) };
+  }
+  const aspect = vw / vh;
+  const safeViewportW = vpW || 420;
+  const safeViewportH = vpH || 640;
+  const lower = Math.max(160, nonNegRound(minWidth));
+  const upper = Math.max(lower, nonNegRound(maxWidth));
+  const targetWidth = Math.max(lower, Math.min(upper, Math.round(safeViewportW * 0.42)));
+  const maxHeight = Math.max(120, Math.round(safeViewportH * 0.6));
+  let width = targetWidth;
+  let height = Math.round(width / aspect);
+  if (height > maxHeight) {
+    height = maxHeight;
+    width = Math.max(1, Math.round(height * aspect));
+  }
+  if (width > safeViewportW) {
+    width = Math.max(1, Math.round(safeViewportW));
+    height = Math.max(1, Math.round(width / aspect));
+  }
+  if (height > safeViewportH) {
+    height = Math.max(1, Math.round(safeViewportH));
+    width = Math.max(1, Math.round(height * aspect));
+  }
+  return { width, height };
+}
+
+export function computeFloatingPipBox({
+  videoWidth = 0,
+  videoHeight = 0,
+  viewportWidth = 0,
+  viewportHeight = 0,
+  preferredWidth = 0,
+  margin = 12,
+  topOffset = 64,
+  currentX = null,
+  currentY = null,
+} = {}) {
+  const layout = computePipLayout({
+    videoWidth,
+    videoHeight,
+    viewportWidth,
+    viewportHeight,
+    preferredWidth,
+    edgeMargin: margin,
+    topOffset,
+  });
+  if (!layout.width || !layout.height) return layout;
+  const vpW = nonNegInt(viewportWidth);
+  const vpH = nonNegInt(viewportHeight);
+  const safeMargin = Math.max(0, nonNegRound(margin));
+  const x = Number.isFinite(currentX)
+    ? Math.max(safeMargin, Math.min(vpW - safeMargin - layout.width, currentX))
+    : layout.x;
+  const y = Number.isFinite(currentY)
+    ? Math.max(safeMargin, Math.min(vpH - safeMargin - layout.height, currentY))
+    : layout.y;
+  return { ...layout, x, y };
+}
+
+export function classifyScreenAspect(videoWidth, videoHeight) {
+  const w = nonNegInt(videoWidth);
+  const h = nonNegInt(videoHeight);
+  if (!w || !h) return 'standard';
+  const aspect = w / h;
+  if (aspect <= 0.7) return 'portrait';
+  if (aspect <= 0.92) return 'tall';
+  if (aspect <= 1.18) return 'square';
+  if (aspect <= 1.46) return 'classic';
+  if (aspect <= 1.67) return 'standard';
+  if (aspect <= 1.98) return 'wide';
+  return 'ultrawide';
+}
+
+export function computeStageAspectStyle({
+  videoWidth = 0,
+  videoHeight = 0,
+  maxHeight = 216,
+  maxWidth = 0,
+} = {}) {
+  const vw = nonNegInt(videoWidth);
+  const vh = nonNegInt(videoHeight);
+  const limitH = Math.max(1, nonNegRound(maxHeight) || 216);
+  const limitW = Math.max(1, nonNegRound(maxWidth) || 10000);
+  if (!vw || !vh) return { width: maxWidth > 0 ? '100%' : 'auto', height: 0, aspectRatio: 16 / 10 };
+  const aspect = vw / vh;
+  const naturalHeight = Math.min(limitH, limitW / aspect);
+  const naturalWidth = naturalHeight * aspect;
+  return {
+    width: Math.max(1, Math.round(naturalWidth)),
+    height: Math.max(1, Math.round(naturalHeight)),
+    aspectRatio: aspect,
+  };
+}
+
+export function applyVideoAspectStage({
+  stage = null,
+  video = null,
+  canvas = null,
+  videoWidth = 0,
+  videoHeight = 0,
+  maxHeight = 0,
+  maxWidth = 0,
+} = {}) {
+  if (!stage || typeof stage.setAttribute !== 'function') return null;
+  const vw = nonNegInt(videoWidth) || nonNegInt(video?.videoWidth);
+  const vh = nonNegInt(videoHeight) || nonNegInt(video?.videoHeight);
+  if (!vw || !vh) return null;
+  if (canvas && (canvas.width !== vw || canvas.height !== vh)) {
+    canvas.width = vw;
+    canvas.height = vh;
+  }
+  let fit = null;
+  if (typeof stage.getBoundingClientRect === 'function') {
+    const rect = stage.getBoundingClientRect();
+    if (rect && rect.width > 0 && rect.height > 0) {
+      fit = computeVideoFit({
+        videoWidth: vw,
+        videoHeight: vh,
+        containerWidth: maxWidth > 0 ? maxWidth : rect.width,
+        containerHeight: maxHeight > 0 ? maxHeight : rect.height,
+      });
+      stage.dataset.fitWidth = String(fit.width);
+      stage.dataset.fitHeight = String(fit.height);
+    }
+  }
+  if (!fit && maxHeight > 0) {
+    fit = computeStageAspectStyle({ videoWidth: vw, videoHeight: vh, maxHeight, maxWidth });
+  }
+  const band = classifyScreenAspect(vw, vh);
+  stage.dataset.aspect = band;
+  stage.dataset.width = String(fit?.width ?? vw);
+  stage.dataset.height = String(fit?.height ?? vh);
+  stage.setAttribute(
+    'aria-label',
+    `Mac 桌面预览，${formatScreenZoomLabel(stage.dataset.scale || 1)}，画面比例 ${vw}×${vh}`,
+  );
+  return { width: vw, height: vh, fit, aspect: vw / vh, band };
+}
+
+export function createPipLayoutManager({
+  video = null,
+  stage = null,
+  canvas = null,
+  doc = globalThis.document,
+  getViewport = () => ({
+    width: doc?.defaultView?.innerWidth ?? globalThis.innerWidth ?? 0,
+    height: doc?.defaultView?.innerHeight ?? globalThis.innerHeight ?? 0,
+  }),
+  isActive = () => false,
+  onLayout = () => {},
+  onResize = null,
+} = {}) {
+  let lastVideoWidth = 0;
+  let lastVideoHeight = 0;
+  let lastDocumentSize = null;
+
+  function dimensions() {
+    const vw = nonNegInt(video?.videoWidth);
+    const vh = nonNegInt(video?.videoHeight);
+    if (vw > 0 && vh > 0) {
+      lastVideoWidth = vw;
+      lastVideoHeight = vh;
+      return { videoWidth: vw, videoHeight: vh };
+    }
+    return { videoWidth: lastVideoWidth, videoHeight: lastVideoHeight };
+  }
+
+  function sync() {
+    const { videoWidth, videoHeight } = dimensions();
+    if (!videoWidth || !videoHeight) return null;
+    applyVideoAspectStage({ stage, video, canvas, videoWidth, videoHeight });
+    let stageRect = null;
+    if (typeof stage?.getBoundingClientRect === 'function') {
+      const rect = stage.getBoundingClientRect();
+      if (rect && Number.isFinite(rect.width) && Number.isFinite(rect.height)) {
+        stageRect = { width: rect.width, height: rect.height };
+      }
+    }
+    const fit = computeVideoFit({
+      videoWidth,
+      videoHeight,
+      containerWidth: stageRect?.width ?? 0,
+      containerHeight: stageRect?.height ?? 0,
+    });
+    const viewport = typeof getViewport === 'function' ? getViewport() : {};
+    const documentSize = computeDocumentPipSize({
+      videoWidth,
+      videoHeight,
+      viewportWidth: viewport?.width,
+      viewportHeight: viewport?.height,
+    });
+    const floatingLayout = computePipLayout({
+      videoWidth,
+      videoHeight,
+      viewportWidth: viewport?.width,
+      viewportHeight: viewport?.height,
+    });
+    const active = Boolean(typeof isActive === 'function' ? isActive() : isActive);
+    const result = {
+      videoWidth,
+      videoHeight,
+      aspectRatio: videoWidth / videoHeight,
+      fit,
+      documentSize,
+      floatingLayout,
+      active,
+    };
+    if (active) {
+      const pipWindow = doc?.documentPictureInPicture?.window
+        ?? globalThis.documentPictureInPicture?.window
+        ?? doc?.pictureInPictureElement?.window;
+      if (pipWindow && typeof pipWindow.resizeTo === 'function') {
+        try {
+          const sizeChanged = !lastDocumentSize
+            || lastDocumentSize.width !== documentSize.width
+            || lastDocumentSize.height !== documentSize.height;
+          if (sizeChanged) {
+            pipWindow.resizeTo(documentSize.width, documentSize.height);
+            lastDocumentSize = { ...documentSize };
+          }
+        } catch {}
+      }
+      if (typeof onResize === 'function') onResize(pipWindow, documentSize);
+    }
+    onLayout(result);
+    return result;
+  }
+
+  return {
+    sync,
+    dimensions,
+    getLastDimensions() {
+      return { width: lastVideoWidth, height: lastVideoHeight };
+    },
+  };
+}
+
 export function isVideoFullscreenSupported(container, video, doc = globalThis.document) {
   const stdAllowed = doc?.fullscreenEnabled !== false;
   if (stdAllowed && (typeof container?.requestFullscreen === 'function' || typeof video?.requestFullscreen === 'function')) {
@@ -564,6 +1083,8 @@ export function formatScreenBadge({
 
 export function deriveScreenViewModel({
   targetZoom = 1,
+  panOffsetX = 0,
+  panOffsetY = 0,
   connected = false,
   watching = false,
   pipActive = false,
@@ -620,6 +1141,7 @@ export function deriveScreenViewModel({
   } else if (live) {
     pillState = 'live';
   }
+  const safeZoom = normalizeScreenZoom(targetZoom);
 
   return {
     topbarActive: isWatching,
@@ -629,8 +1151,13 @@ export function deriveScreenViewModel({
     showRetry: hasNotice,
     pillState,
     badgeText,
-    zoomed: targetZoom > 1,
-    zoomLabel: targetZoom === 3 ? '特写 3×' : targetZoom === 2.2 ? '放大镜 2.2×' : '全屏',
+    zoomed: safeZoom > 1,
+    zoomLabel: formatScreenZoomLabel(safeZoom),
+    zoomPercent: Math.round(safeZoom * 100),
+    panOffsetX: Number.isFinite(panOffsetX) ? panOffsetX : 0,
+    panOffsetY: Number.isFinite(panOffsetY) ? panOffsetY : 0,
+    canZoomIn: safeZoom < SCREEN_ZOOM_MAX,
+    canZoomOut: safeZoom > SCREEN_ZOOM_MIN,
     showPipButton: Boolean(pipSupported) && !hasNotice,
     pipButtonDisabled: !pipSupported || !pipReady || hasNotice,
     showFullscreenButton: Boolean(fullscreenSupported) && !hasNotice,
@@ -657,6 +1184,8 @@ export function createScreenController({
   let pendingZoomSync = false;
   const state = {
     targetZoom: manualZoom ?? defaultZoom(viewportWidth),
+    panOffsetX: 0,
+    panOffsetY: 0,
     connected: false,
     remoteEnabled: true,
     watching: false,
@@ -716,12 +1245,22 @@ export function createScreenController({
     onStateChange(deriveScreenViewModel(state), { ...state });
   }
 
+  function setStoredZoom(zoom) {
+    manualZoom = normalizeScreenZoom(zoom);
+    try {
+      storage?.setItem(SCREEN_ZOOM_KEY, String(manualZoom));
+    } catch {}
+  }
+
   function changeZoom(zoom) {
-    if (zoom === state.targetZoom) return;
-    state.targetZoom = zoom;
+    const next = normalizeScreenZoom(zoom);
+    if (next === state.targetZoom) return;
+    state.targetZoom = next;
+    state.panOffsetX = 0;
+    state.panOffsetY = 0;
     if (state.watching) {
       pendingZoomSync = true;
-      onSend(buildScreenZoomMessage(zoom));
+      onSend(buildScreenZoomMessage(next));
     }
     notify();
   }
@@ -859,13 +1398,68 @@ export function createScreenController({
       if (manualZoom === null) changeZoom(defaultZoom(width));
     },
 
-    cycleZoom() {
-      const index = ZOOM_LEVELS.indexOf(state.targetZoom);
-      manualZoom = ZOOM_LEVELS[(index + 1) % ZOOM_LEVELS.length];
-      try {
-        storage?.setItem(ZOOM_KEY, String(manualZoom));
-      } catch {}
-      changeZoom(manualZoom);
+    cycleZoom(direction = 1) {
+      const next = cycleScreenZoomPreset(state.targetZoom, direction);
+      setStoredZoom(next);
+      changeZoom(next);
+      return next;
+    },
+
+    stepZoom(direction = 1, step = SCREEN_ZOOM_STEP) {
+      const next = stepScreenZoom(state.targetZoom, direction, step);
+      setStoredZoom(next);
+      changeZoom(next);
+      return next;
+    },
+
+    setZoom(zoom) {
+      const next = normalizeScreenZoom(zoom);
+      setStoredZoom(next);
+      changeZoom(next);
+      return next;
+    },
+
+    zoomIn() {
+      const next = stepScreenZoom(state.targetZoom, 1);
+      setStoredZoom(next);
+      changeZoom(next);
+      return next;
+    },
+
+    zoomOut() {
+      const next = stepScreenZoom(state.targetZoom, -1);
+      setStoredZoom(next);
+      changeZoom(next);
+      return next;
+    },
+
+    resetZoom() {
+      setStoredZoom(SCREEN_ZOOM_MIN);
+      changeZoom(SCREEN_ZOOM_MIN);
+      return SCREEN_ZOOM_MIN;
+    },
+
+    fitZoom() {
+      const next = defaultZoom(viewportWidth);
+      setStoredZoom(next);
+      changeZoom(next);
+      return next;
+    },
+
+    setPanOffset(offsetX, offsetY, bounds = {}) {
+      const clamped = clampZoomPan({
+        zoom: state.targetZoom,
+        viewportWidth: bounds.viewportWidth,
+        viewportHeight: bounds.viewportHeight,
+        contentWidth: bounds.contentWidth,
+        contentHeight: bounds.contentHeight,
+        offsetX,
+        offsetY,
+      });
+      if (clamped.offsetX === state.panOffsetX && clamped.offsetY === state.panOffsetY) return;
+      state.panOffsetX = clamped.offsetX;
+      state.panOffsetY = clamped.offsetY;
+      notify();
     },
 
     toggleWatch() {
