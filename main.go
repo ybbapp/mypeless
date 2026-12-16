@@ -372,7 +372,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 			log.Printf("auto-start phone microphone room: %v", err)
 		}
 	}()
-	if !ctrl.Snapshot().Settings.StartMinimized {
+	if shouldShowMainWindowOnLaunch(ctrl.Snapshot().Settings) {
 		showMain()
 	}
 	if speech := ctrl.Snapshot().Settings.STT; speech.Provider == domain.STTOMLX && speech.EffectiveOMLXMode() == domain.OMLXModeManaged {
@@ -389,6 +389,10 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		}()
 	}
 	return nil
+}
+
+func shouldShowMainWindowOnLaunch(settings domain.Settings) bool {
+	return !settings.OnboardingComplete || !settings.StartMinimized
 }
 
 func refreshHostScreen(ctx context.Context, bridge domain.NativeBridge, phoneMic *phonemic.Service) {

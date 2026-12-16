@@ -68,3 +68,15 @@ func TestIsVersionFlag(t *testing.T) {
 		}
 	}
 }
+
+func TestShouldShowMainWindowOnLaunch(t *testing.T) {
+	if !shouldShowMainWindowOnLaunch(domain.Settings{OnboardingComplete: false, StartMinimized: true}) {
+		t.Fatal("expected incomplete onboarding to launch main window in foreground even when StartMinimized is true")
+	}
+	if !shouldShowMainWindowOnLaunch(domain.Settings{OnboardingComplete: true, StartMinimized: false}) {
+		t.Fatal("expected completed onboarding with StartMinimized=false to show main window")
+	}
+	if shouldShowMainWindowOnLaunch(domain.Settings{OnboardingComplete: true, StartMinimized: true}) {
+		t.Fatal("expected completed onboarding with StartMinimized=true to stay minimized")
+	}
+}
