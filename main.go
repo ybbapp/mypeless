@@ -87,6 +87,7 @@ func databasePath() (string, error) {
 
 func startDesktop(parent context.Context, app *mygo.Application) error {
 	native.InstallSystemProxy()
+	i18n.SetPreferredLanguageSource(native.PreferredLanguages)
 	path, err := databasePath()
 	if err != nil {
 		return err
@@ -114,6 +115,16 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	}
 	profileStore := profile.NewStore("")
 	settings, settingsErr := store.LoadSettings(ctx)
+	if settingsErr == nil {
+		if stored, err := store.HasSettings(ctx); err != nil {
+			log.Printf("check saved settings: %v", err)
+		} else if next := i18n.ApplyInstallLanguage(settings, stored); next.Language != settings.Language {
+			settings = next
+			if err := store.SaveSettings(ctx, settings); err != nil {
+				log.Printf("persist system language: %v", err)
+			}
+		}
+	}
 	rules, rulesErr := store.ListAppStyleRules(ctx)
 	if settingsErr != nil || rulesErr != nil || vocabStore == nil {
 		log.Printf("skip profile migration: settings=%v rules=%v vocabulary available=%t", settingsErr, rulesErr, vocabStore != nil)

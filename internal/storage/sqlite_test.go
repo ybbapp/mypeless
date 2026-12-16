@@ -46,6 +46,9 @@ func TestSQLiteStoreSettingsAndWAL(t *testing.T) {
 	if got.Language != domain.LanguageEnglish || !got.STT.RequireOnDevice || got.DefaultSceneID != string(domain.ScenePolish) {
 		t.Fatalf("unexpected default settings: %+v", got)
 	}
+	if stored, err := store.HasSettings(ctx); err != nil || stored {
+		t.Fatalf("new install HasSettings = %v, %v", stored, err)
+	}
 
 	got.Language = domain.LanguageChinese
 	got.AutoPolish = true
@@ -60,6 +63,9 @@ func TestSQLiteStoreSettingsAndWAL(t *testing.T) {
 	}
 	if loaded.Language != domain.LanguageChinese || !loaded.AutoPolish || loaded.LLM.Model != "gpt-4o-mini" {
 		t.Fatalf("unexpected loaded settings: %+v", loaded)
+	}
+	if stored, err := store.HasSettings(ctx); err != nil || !stored {
+		t.Fatalf("saved install HasSettings = %v, %v", stored, err)
 	}
 }
 

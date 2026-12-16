@@ -584,16 +584,15 @@ func TestOnboardingFlowAndSkip(t *testing.T) {
 	tr := &i18n.Translator{}
 	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageHome, nil)), 980, 680)
 
-	waitFor(t, tt, "welcome screen", func() bool {
-		return tt.HasText("Welcome to Mypeless")
+	waitFor(t, tt, "splash", func() bool {
+		return tt.HasText("Mypeless") && tt.HasText("Click anywhere to continue")
 	})
-
-	// Step 0 -> Step 1 (Permissions)
-	if err := tt.Click("Next"); err != nil {
-		t.Fatal(err)
+	if tt.HasText("Welcome to Mypeless") || tt.HasText("Choose your language") || tt.HasText("Welcome") {
+		t.Fatalf("welcome page should be gone: %q", tt.Texts())
 	}
+	advanceOnboardingSplash(t, tt)
 	waitFor(t, tt, "permissions step", func() bool {
-		return tt.HasText("System Permissions")
+		return tt.HasText("System Permissions") && tt.HasText("Vocabulary") && !tt.HasText("Click anywhere to continue")
 	})
 
 	// Request Accessibility permission
@@ -621,7 +620,13 @@ func TestOnboardingFlowAndSkip(t *testing.T) {
 		return tt.HasText("Connection successful")
 	})
 
-	// Step 2 -> Step 3 (Complete)
+	// Speech -> vocabulary -> complete
+	if err := tt.Click("Next"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "vocabulary step", func() bool {
+		return tt.HasText("Organize your vocabulary") && tt.HasText("No local agent yet")
+	})
 	if err := tt.Click("Next"); err != nil {
 		t.Fatal(err)
 	}
@@ -640,6 +645,7 @@ func TestOnboardingFlowAndSkip(t *testing.T) {
 	// Also verify Skip flow on fresh controller
 	ctrlSkip := newFakeController(false)
 	ttSkip := mygoui.NewTester(NewMainView(ctrlSkip, tr, newTestOptions(ctrlSkip, PageHome, nil)), 980, 680)
+	advanceOnboardingSplash(t, ttSkip)
 	waitFor(t, ttSkip, "onboarding skip button", func() bool {
 		return ttSkip.HasText("Skip")
 	})
@@ -661,12 +667,10 @@ func TestOnboardingHotkeyControlsMatchSettings(t *testing.T) {
 	tr := &i18n.Translator{}
 	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageHome, nil)), 1040, 1200)
 
-	waitFor(t, tt, "welcome screen", func() bool {
-		return tt.HasText("下一步")
+	advanceOnboardingSplash(t, tt)
+	waitFor(t, tt, "permissions before speech", func() bool {
+		return tt.HasText("下一步") && tt.HasText("系统权限")
 	})
-	if err := tt.Click("下一步"); err != nil {
-		t.Fatal(err)
-	}
 	if err := tt.Click("下一步"); err != nil {
 		t.Fatal(err)
 	}
@@ -1247,7 +1251,7 @@ func TestMainViewsScreenshots(t *testing.T) {
 		{name: "home-dark.png", onboarding: true, page: PageHome, dark: true, readyText: "Current Configuration"},
 		{name: "history-light.png", onboarding: true, page: PageHistory, dark: false, readyText: "Hey team, let's ship the release today."},
 		{name: "settings-light.png", onboarding: true, page: PageSettings, dark: false, readyText: "On-device offline only"},
-		{name: "onboarding-light.png", onboarding: false, page: PageHome, dark: false, readyText: "Welcome to Mypeless"},
+		{name: "onboarding-light.png", onboarding: false, page: PageHome, dark: false, readyText: "Click anywhere to continue"},
 	}
 
 	for _, tc := range cases {

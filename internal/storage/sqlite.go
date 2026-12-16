@@ -260,9 +260,22 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 }
 
 // LoadSettings returns stored application settings, or domain.DefaultSettings()
-// on a new installation.
+// on a new installation. The default language stays English so tests stay
+// deterministic; the desktop process applies the system language only when
+// HasSettings reports that nothing has been saved.
 func (s *SQLiteStore) LoadSettings(ctx context.Context) (domain.Settings, error) {
 	return loadSettings(ctx, s.db)
+}
+
+// HasSettings reports whether a settings row has been saved. A new
+// installation is false even though LoadSettings returns DefaultSettings.
+func (s *SQLiteStore) HasSettings(ctx context.Context) (bool, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM settings WHERE id = 1`).Scan(&n)
+	if err != nil {
+		return false, fmt.Errorf("settings exist: %w", err)
+	}
+	return n > 0, nil
 }
 
 func loadSettings(ctx context.Context, db interface {

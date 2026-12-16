@@ -187,9 +187,7 @@ func TestSettingsScreenRecordingPermissionEntry(t *testing.T) {
 		tr := &i18n.Translator{}
 		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 820)
 
-		if err := tt.Click("Next"); err != nil {
-			t.Fatal(err)
-		}
+		advanceOnboardingSplash(t, tt)
 		waitFor(t, tt, "onboarding permissions step ready", func() bool {
 			return tt.HasText("System Permissions") && tt.HasText("Microphone")
 		})

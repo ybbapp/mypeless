@@ -3,190 +3,279 @@ package ui
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
+const (
+	onboardingSplashIn       = 250 * time.Millisecond
+	onboardingSplashHold     = 500 * time.Millisecond
+	onboardingSplashOut      = 250 * time.Millisecond
+	onboardingSplashDuration = onboardingSplashIn + onboardingSplashHold + onboardingSplashOut
+	onboardingLastStep       = 3
+)
+
 func renderOnboarding(s *appState) {
-	c := mygoui.Current()
-	titleBar := c.TitleBar()
-
+	splash := mygoui.NewSignal(true)
 	mygoui.DynamicOn(s.lang.Get, func(lang domain.Language) {
-		sttTestStatus := mygoui.NewSignal("")
-		sttTestOk := mygoui.NewSignal(false)
-		apiKeyInput := mygoui.NewSignal("")
-
-		stepTitles := []string{
-			t(s.tr, lang, "onboarding.steps.welcome"),
-			t(s.tr, lang, "onboarding.steps.permissions"),
-			t(s.tr, lang, "onboarding.steps.speechRecognition"),
-			t(s.tr, lang, "onboarding.steps.setupComplete"),
-		}
-
-		completeOnboarding := func() {
-			next := s.settingsDraft.Peek()
-			next.OnboardingComplete = true
-			s.updateSettings(next, func() {
-				s.page.Set(PageHome)
-			})
-		}
-
-		mygoui.Column().Style(
-			style.Width(style.Fill),
-			style.Height(style.Fill),
-			style.Background(style.Palette.Background),
-		).Children(func() {
-			// Draggable top strip + step progress bar
-			mygoui.Row().DragWindow().Style(
-				style.Direction(style.Horizontal),
-				style.Align(style.Center),
-				style.Justify(style.SpaceBetween),
-				style.Dynamic(func() style.Attr {
-					tb := titleBar.Get()
-					topPad := max(tb.Bottom+6, 16)
-					return style.Padding(topPad, 28, 12, 28)
-				}),
-				style.BorderWidth(0, 0, 1, 0),
-				style.BorderColor(style.Palette.Border),
-				style.Background(style.Palette.Surface),
-				style.NoShrink(true),
-			).Children(func() {
-				mygoui.Row().Style(style.Align(style.Center), style.Gap(10)).Children(func() {
-					brandBadge(28, 19, 8)
-					mygoui.Text(t(s.tr, lang, "onboarding.title")).Style(style.FontSize(15), style.FontWeight(style.Semibold))
-				})
-
-				// Step pills
-				mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
-					for i, title := range stepTitles {
-						idx := i
-						label := title
-						mygoui.Box().Style(
-							style.Padding(4, 10),
-							style.Radius(999),
-							style.Dynamic(func() style.Attr {
-								cur := s.onboardingStep.Get()
-								tk := TokensFor(mygoui.Current().Theme().Dark)
-								switch {
-								case cur == idx:
-									return style.Of(style.Background(tk.Accent), style.TextColor(style.RGB(255, 255, 255)))
-								case cur > idx:
-									return style.Of(style.Background(tk.SuccessSoft), style.TextColor(tk.Success))
-								default:
-									return style.Of(style.Background(tk.Border.Alpha(0.5)), style.TextColor(tk.TextMuted))
-								}
-							}),
-						).Children(func() {
-							mygoui.Text(label).Style(style.FontSize(11), style.FontWeight(style.Medium), style.NoWrap(true))
-						})
-					}
-				})
-
-				mygoui.Button(t(s.tr, lang, "onboarding.layout.skip")).OnClick(completeOnboarding)
-			})
-
-			// Step content centered
-			mygoui.ScrollView().Style(style.Grow(1), style.Width(style.Fill)).Children(func() {
-				mygoui.Column().Style(
-					style.Width(style.Fill),
-					style.Align(style.Center),
-					style.Padding(28, 32),
-				).Children(func() {
-					mygoui.Column().Style(
-						cardStyle,
-						style.Width(style.Fill),
-						style.MaxWidth(640),
-						style.Padding(24),
-						style.Gap(16),
-					).Children(func() {
-						mygoui.DynamicOn(s.onboardingStep.Get, func(step int) {
-							switch step {
-							case 0:
-								renderOnboardingWelcome(s, lang)
-							case 1:
-								renderOnboardingPermissions(s, lang)
-							case 2:
-								renderOnboardingSTTAndHotkey(s, lang, apiKeyInput, sttTestStatus, sttTestOk)
-							default:
-								renderOnboardingComplete(s, lang)
-							}
-						})
-					})
-				})
-			})
-
-			// Bottom navigation bar
-			mygoui.Row().Style(
-				style.Direction(style.Horizontal),
-				style.Align(style.Center),
-				style.Justify(style.SpaceBetween),
-				style.Padding(14, 28),
-				style.BorderWidth(1, 0, 0, 0),
-				style.BorderColor(style.Palette.Border),
-				style.Background(style.Palette.Surface),
-				style.NoShrink(true),
-			).Children(func() {
-				mygoui.Show(func() bool { return s.onboardingStep.Get() > 0 }, func() {
-					mygoui.Button(t(s.tr, lang, "onboarding.layout.back")).OnClick(func() {
-						s.onboardingStep.Update(func(v int) int { return max(0, v-1) })
-					})
-				}, func() {
-					mygoui.Box()
-				})
-
-				mygoui.Row().Style(style.Direction(style.Horizontal), style.Gap(10)).Children(func() {
-					mygoui.Show(func() bool { return s.onboardingStep.Get() < 3 }, func() {
-						mygoui.PrimaryButton(t(s.tr, lang, "onboarding.layout.next")).OnClick(func() {
-							s.onboardingStep.Update(func(v int) int { return min(3, v+1) })
-						})
-					}, func() {
-						mygoui.PrimaryButton(t(s.tr, lang, "onboarding.steps.getStarted")).OnClick(completeOnboarding)
-					})
-				})
-			})
+		mygoui.Show(splash.Get, func() {
+			renderOnboardingSplash(s, lang, func() { splash.Set(false) })
+		}, func() {
+			renderOnboardingFlow(s, lang)
 		})
 	})
 }
 
-func renderOnboardingWelcome(s *appState, lang domain.Language) {
-	mygoui.Row().Style(style.Align(style.Center), style.Gap(14)).Children(func() {
-		brandBadge(48, 34, 14)
-		mygoui.Column().Style(style.Gap(4), style.Grow(1)).Children(func() {
-			mygoui.Text(t(s.tr, lang, "home.welcome")).Style(pageTitleStyle)
-			mygoui.Text(t(s.tr, lang, "onboarding.speakToWrite")).Style(style.FontSize(13), style.TextColor(style.Palette.TextMuted))
-		})
-	})
-
-	mygoui.Divider()
-
-	// Privacy commitment
-	mygoui.Column().Style(subtleCardStyle).Children(func() {
-		mygoui.Text(trBi(lang, "Local-First Privacy", "本地优先隐私承诺")).Style(style.FontSize(13), style.FontWeight(style.Semibold))
-		mygoui.Text(t(s.tr, lang, "settings.storedLocally")).Style(mutedTextStyle)
-	})
-
-	// Language selector
-	mygoui.Column().Style(style.Gap(8)).Children(func() {
-		mygoui.Text(t(s.tr, lang, "onboarding.selectLanguage")).Style(sectionTitleStyle)
-		mygoui.Text(t(s.tr, lang, "onboarding.selectLanguageDesc")).Style(mutedTextStyle)
-		initLangIdx := 0
-		if lang == domain.LanguageChinese {
-			initLangIdx = 1
+func renderOnboardingSplash(s *appState, lang domain.Language, dismiss func()) {
+	// One timeline owns the frame loop. It stops when the splash settles
+	// or when a click unmounts this branch.
+	tl := mygoui.NewTimeline(mygoui.TimelineOptions{NonMotion: true})
+	_ = tl.Tween(mygoui.Tween{From: 0, To: 1, Duration: onboardingSplashDuration})
+	mygoui.Watch(func() bool { return tl.Settled() }, func(done, prev bool) {
+		if done && !prev {
+			dismiss()
 		}
-		langIdx := mygoui.NewSignal(initLangIdx)
-		mygoui.Watch(langIdx.Get, func(idx, prev int) {
-			if idx == prev {
-				return
-			}
-			if idx == 1 {
-				s.setLanguage(domain.LanguageChinese)
-			} else {
-				s.setLanguage(domain.LanguageEnglish)
-			}
+	})
+
+	mygoui.ButtonBase().
+		Label(t(s.tr, lang, "onboarding.splash.skip")).
+		OnClick(dismiss).
+		Style(
+			style.Width(style.Fill),
+			style.Height(style.Fill),
+			style.Background(style.Palette.Background),
+			style.Align(style.Center),
+			style.Justify(style.Center),
+		).
+		Children(func() {
+			mygoui.Column().Style(
+				style.Align(style.Center),
+				style.Gap(16),
+				style.Dynamic(func() style.Attr {
+					opacity, scale, _ := splashPose(tl.Time())
+					return style.Of(style.Opacity(opacity), style.Scale(scale))
+				}),
+			).Children(func() {
+				mygoui.Box().Style(
+					style.Width(168),
+					style.Height(168),
+					style.Radius(84),
+					style.Align(style.Center),
+					style.Justify(style.Center),
+					style.Dynamic(func() style.Attr {
+						_, _, glow := splashPose(tl.Time())
+						return style.Of(
+							style.Background(style.Palette.Accent.Alpha(0.045+0.05*glow)),
+							style.Scale(0.94+0.08*glow),
+						)
+					}),
+				).Children(func() {
+					mygoui.Box().Style(
+						style.Dynamic(func() style.Attr {
+							_, _, glow := splashPose(tl.Time())
+							accent := style.Palette.Accent
+							return style.Shadow([]style.BoxShadow{
+								{Blur: 22 + 10*glow, Spread: 1, Color: accent.Alpha(0.16)},
+								{Blur: 56 + 16*glow, Spread: 6, Color: accent.Alpha(0.08)},
+							})
+						}),
+					).Children(func() {
+						brandBadge(72, 50, 18)
+					})
+				})
+				mygoui.Text("Mypeless").Style(
+					style.FontSize(28),
+					style.FontWeight(style.Semibold),
+					style.TextColor(style.Palette.Text),
+				)
+				mygoui.Text(t(s.tr, lang, "onboarding.speakToWrite")).Style(
+					style.FontSize(13),
+					style.TextAlign(style.Center),
+					style.MaxWidth(520),
+					style.TextColor(style.Palette.TextMuted),
+				)
+			})
+			mygoui.Row().Style(
+				style.Position(style.Absolute),
+				style.Bottom(28),
+				style.Left(0),
+				style.Right(0),
+				style.Justify(style.Center),
+				style.Dynamic(func() style.Attr {
+					opacity, _, _ := splashPose(tl.Time())
+					return style.Opacity(opacity * 0.85)
+				}),
+			).Children(func() {
+				mygoui.Text(t(s.tr, lang, "onboarding.splash.hint")).Style(
+					style.FontSize(12),
+					style.TextColor(style.Palette.TextMuted),
+				)
+			})
 		})
-		mygoui.Segmented(langIdx, "English", "简体中文").Label(t(s.tr, lang, "settings.language")).Style(style.AlignSelf(style.Start))
+}
+
+// splashPose is the splash timeline: 0–250ms fade and scale in, 250–750ms
+// hold with a soft glow, 750–1000ms fade out. Callers stop the frame loop
+// once the timeline settles.
+func splashPose(elapsed time.Duration) (opacity, scale, glow float32) {
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	switch {
+	case elapsed <= onboardingSplashIn:
+		p := mygoui.EaseOut(float32(elapsed) / float32(onboardingSplashIn))
+		return p, 0.94 + 0.06*p, 0.72 + 0.28*p
+	case elapsed < onboardingSplashIn+onboardingSplashHold:
+		p := float32(elapsed-onboardingSplashIn) / float32(onboardingSplashHold)
+		return 1, 1, 1 + 0.06*mygoui.EaseInOut(p)
+	default:
+		out := elapsed - onboardingSplashIn - onboardingSplashHold
+		if out > onboardingSplashOut {
+			out = onboardingSplashOut
+		}
+		p := mygoui.EaseIn(float32(out) / float32(onboardingSplashOut))
+		return 1 - p, 1 + 0.02*p, 1.06 + 0.08*p
+	}
+}
+
+func renderOnboardingFlow(s *appState, lang domain.Language) {
+	c := mygoui.Current()
+	titleBar := c.TitleBar()
+	sttTestStatus := mygoui.NewSignal("")
+	sttTestOk := mygoui.NewSignal(false)
+	apiKeyInput := mygoui.NewSignal("")
+
+	stepTitles := []string{
+		t(s.tr, lang, "onboarding.steps.permissions"),
+		t(s.tr, lang, "onboarding.steps.speechRecognition"),
+		t(s.tr, lang, "onboarding.steps.vocabulary"),
+		t(s.tr, lang, "onboarding.steps.setupComplete"),
+	}
+
+	completeOnboarding := func() {
+		next := s.settingsDraft.Peek()
+		next.OnboardingComplete = true
+		s.updateSettings(next, func() {
+			s.page.Set(PageHome)
+		})
+	}
+
+	mygoui.Column().Style(
+		style.Width(style.Fill),
+		style.Height(style.Fill),
+		style.Background(style.Palette.Background),
+	).Children(func() {
+		// Draggable top strip + step progress bar
+		mygoui.Row().DragWindow().Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Justify(style.SpaceBetween),
+			style.Dynamic(func() style.Attr {
+				tb := titleBar.Get()
+				topPad := max(tb.Bottom+6, 16)
+				return style.Padding(topPad, 28, 12, 28)
+			}),
+			style.BorderWidth(0, 0, 1, 0),
+			style.BorderColor(style.Palette.Border),
+			style.Background(style.Palette.Surface),
+			style.NoShrink(true),
+		).Children(func() {
+			mygoui.Row().Style(style.Align(style.Center), style.Gap(10)).Children(func() {
+				brandBadge(28, 19, 8)
+				mygoui.Text(t(s.tr, lang, "onboarding.title")).Style(style.FontSize(15), style.FontWeight(style.Semibold))
+			})
+
+			// Step pills
+			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
+				for i, title := range stepTitles {
+					idx := i
+					label := title
+					mygoui.Box().Style(
+						style.Padding(4, 10),
+						style.Radius(999),
+						style.Dynamic(func() style.Attr {
+							cur := s.onboardingStep.Get()
+							tk := TokensFor(mygoui.Current().Theme().Dark)
+							switch {
+							case cur == idx:
+								return style.Of(style.Background(tk.Accent), style.TextColor(style.RGB(255, 255, 255)))
+							case cur > idx:
+								return style.Of(style.Background(tk.SuccessSoft), style.TextColor(tk.Success))
+							default:
+								return style.Of(style.Background(tk.Border.Alpha(0.5)), style.TextColor(tk.TextMuted))
+							}
+						}),
+					).Children(func() {
+						mygoui.Text(label).Style(style.FontSize(11), style.FontWeight(style.Medium), style.NoWrap(true))
+					})
+				}
+			})
+
+			mygoui.Button(t(s.tr, lang, "onboarding.layout.skip")).OnClick(completeOnboarding)
+		})
+
+		// Step content centered
+		mygoui.ScrollView().Style(style.Grow(1), style.Width(style.Fill)).Children(func() {
+			mygoui.Column().Style(
+				style.Width(style.Fill),
+				style.Align(style.Center),
+				style.Padding(28, 32),
+			).Children(func() {
+				mygoui.Column().Style(
+					cardStyle,
+					style.Width(style.Fill),
+					style.MaxWidth(640),
+					style.Padding(24),
+					style.Gap(16),
+				).Children(func() {
+					mygoui.DynamicOn(s.onboardingStep.Get, func(step int) {
+						switch step {
+						case 0:
+							renderOnboardingPermissions(s, lang)
+						case 1:
+							renderOnboardingSTTAndHotkey(s, lang, apiKeyInput, sttTestStatus, sttTestOk)
+						case 2:
+							renderOnboardingVocabulary(s, lang)
+						default:
+							renderOnboardingComplete(s, lang)
+						}
+					})
+				})
+			})
+		})
+
+		// Bottom navigation bar
+		mygoui.Row().Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Justify(style.SpaceBetween),
+			style.Padding(14, 28),
+			style.BorderWidth(1, 0, 0, 0),
+			style.BorderColor(style.Palette.Border),
+			style.Background(style.Palette.Surface),
+			style.NoShrink(true),
+		).Children(func() {
+			mygoui.Show(func() bool { return s.onboardingStep.Get() > 0 }, func() {
+				mygoui.Button(t(s.tr, lang, "onboarding.layout.back")).OnClick(func() {
+					s.onboardingStep.Update(func(v int) int { return max(0, v-1) })
+				})
+			}, func() {
+				mygoui.Box()
+			})
+
+			mygoui.Row().Style(style.Direction(style.Horizontal), style.Gap(10)).Children(func() {
+				mygoui.Show(func() bool { return s.onboardingStep.Get() < onboardingLastStep }, func() {
+					mygoui.PrimaryButton(t(s.tr, lang, "onboarding.layout.next")).OnClick(func() {
+						s.onboardingStep.Update(func(v int) int { return min(onboardingLastStep, v+1) })
+					})
+				}, func() {
+					mygoui.PrimaryButton(t(s.tr, lang, "onboarding.steps.getStarted")).OnClick(completeOnboarding)
+				})
+			})
+		})
 	})
 }
 

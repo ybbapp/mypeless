@@ -963,9 +963,7 @@ func TestSettingsOMLXOnboardingCompactMode(t *testing.T) {
 	onboardOpts := newTestOptions(onboardCtrl, PageHome, nil)
 	onboardOpts.OMLX = omlx
 	tt := mygoui.NewTester(NewMainView(onboardCtrl, &i18n.Translator{}, onboardOpts), 980, 900)
-	if err := tt.Click("下一步"); err != nil {
-		t.Fatal(err)
-	}
+	advanceOnboardingSplash(t, tt)
 	if err := tt.Click("下一步"); err != nil {
 		t.Fatal(err)
 	}

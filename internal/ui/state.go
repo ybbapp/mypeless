@@ -358,12 +358,12 @@ type appState struct {
 	permGuideDismissed bool
 	permLaunchDecided  bool
 	permCheckGen       atomic.Uint64
-	stats          *mygoui.Signal[domain.HistoryStats]
-	recentHistory  *mygoui.Signal[[]domain.HistoryEntry]
-	historyList    *mygoui.Signal[[]domain.HistoryEntry]
-	historyTotal   *mygoui.Signal[int]
-	historyQuery   *mygoui.Signal[string]
-	playingAudioID *mygoui.Signal[int64]
+	stats              *mygoui.Signal[domain.HistoryStats]
+	recentHistory      *mygoui.Signal[[]domain.HistoryEntry]
+	historyList        *mygoui.Signal[[]domain.HistoryEntry]
+	historyTotal       *mygoui.Signal[int]
+	historyQuery       *mygoui.Signal[string]
+	playingAudioID     *mygoui.Signal[int64]
 
 	scenes          *mygoui.Signal[[]domain.Scene]
 	appStyles       *mygoui.Signal[[]domain.AppStyleRule]
@@ -414,7 +414,7 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		initial = ctrl.Snapshot()
 	}
 	if initial.Settings.Language == "" {
-		initial.Settings.Language = domain.LanguageEnglish
+		initial.Settings.Language = i18n.DetectUILanguage()
 	}
 	if initial.Settings.Theme == "" {
 		initial.Settings.Theme = domain.ThemeSystem
@@ -510,7 +510,7 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 	s.lang = mygoui.NewMemo(func() domain.Language {
 		l := s.snap.Get().Settings.Language
 		if l == "" {
-			return domain.LanguageEnglish
+			return i18n.DetectUILanguage()
 		}
 		return l
 	})
@@ -651,7 +651,7 @@ func (s *appState) post(fn func()) {
 
 func (s *appState) applySnapshot(snap domain.AppSnapshot) {
 	if snap.Settings.Language == "" {
-		snap.Settings.Language = domain.LanguageEnglish
+		snap.Settings.Language = i18n.DetectUILanguage()
 	}
 	if snap.Settings.Theme == "" {
 		snap.Settings.Theme = domain.ThemeSystem
