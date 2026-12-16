@@ -2,18 +2,39 @@ import CryptoKit
 import UIKit
 import WebKit
 
+private enum Palette {
+    static func rgb(_ value: Int) -> UIColor {
+        UIColor(red: CGFloat(value >> 16) / 255, green: CGFloat((value >> 8) & 255) / 255,
+                blue: CGFloat(value & 255) / 255, alpha: 1)
+    }
+
+    static func adaptive(_ light: Int, _ dark: Int) -> UIColor {
+        UIColor { trait in rgb(trait.userInterfaceStyle == .dark ? dark : light) }
+    }
+
+    static let canvas = adaptive(0xf4f6f9, 0x0b0f14)
+    static let surface = adaptive(0xffffff, 0x141a22)
+    static let pressed = adaptive(0xe8edf4, 0x1c2430)
+    static let primary = adaptive(0x0f172a, 0xf1f5f9)
+    static let secondary = adaptive(0x64748b, 0x94a3b8)
+    static let border = UIColor { trait in
+        trait.userInterfaceStyle == .dark ? rgb(0xf8fafc).withAlphaComponent(0.10) : rgb(0x0f172a).withAlphaComponent(0.08)
+    }
+    static let mint = rgb(0x34d399), coral = rgb(0xfb7185), indigo = rgb(0x818cf8), amber = rgb(0xfbbf24)
+}
+
 private final class Key: UIButton {
+    var isTool = false
     override var isHighlighted: Bool {
         didSet {
-            UIView.animate(withDuration: 0.12, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+            if isTool { backgroundColor = isHighlighted ? Palette.pressed : Palette.surface }
+            guard !UIAccessibility.isReduceMotionEnabled else { transform = .identity; return }
+            UIView.animate(withDuration: isHighlighted ? 0.10 : 0.24, delay: 0,
+                           usingSpringWithDamping: 0.72, initialSpringVelocity: 0,
+                           options: [.beginFromCurrentState, .allowUserInteraction]) {
                 self.transform = self.isHighlighted ? CGAffineTransform(scaleX: 0.95, y: 0.95) : .identity
             }
         }
-    }
-
-    override func traitCollectionDidChange(_ previous: UITraitCollection?) {
-        super.traitCollectionDidChange(previous)
-        layer.shadowOpacity = traitCollection.userInterfaceStyle == .dark ? 0.35 : 0.14
     }
 }
 
@@ -40,8 +61,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var started = Date()
     private var lastChunk = Date()
     private var visible = false
-    private let green = UIColor(red: 52/255, green: 199/255, blue: 89/255, alpha: 1)
-    private let red = UIColor(red: 1, green: 59/255, blue: 48/255, alpha: 1)
+    private let top = UIStackView(), ring = UIView()
+    private let enter = Key(), delete = Key()
     private let dot = UIView(), name = UILabel(), status = UILabel(), hint = UILabel()
     private let voice = Key(), guide = Key(), globe = Key(), polishKey = Key()
     private let insert = Key(), discard = Key(), spinner = UIActivityIndicatorView(style: .medium)
@@ -52,69 +73,79 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private func key(_ button: Key, _ symbol: String, _ label: String, _ action: Selector) {
         button.setImage(UIImage(systemName: symbol), for: .normal)
         button.accessibilityLabel = label
-        button.tintColor = .label
-        button.backgroundColor = .secondarySystemGroupedBackground
-        button.layer.cornerRadius = 10
-        button.layer.shadowOffset = CGSize(width: 0, height: 1)
-        button.layer.shadowRadius = 1
-        button.layer.shadowOpacity = traitCollection.userInterfaceStyle == .dark ? 0.35 : 0.14
+        button.isTool = true
+        button.tintColor = button === polishKey ? Palette.indigo : Palette.primary
+        button.backgroundColor = Palette.surface
+        button.layer.cornerRadius = 12
         button.addTarget(self, action: action, for: .touchUpInside)
     }
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
-        let height = view.heightAnchor.constraint(equalToConstant: 244)
+        view.backgroundColor = Palette.canvas
+        let height = view.heightAnchor.constraint(equalToConstant: 248)
         height.priority = .defaultHigh
         height.isActive = true
-        let top = UIStackView(arrangedSubviews: [dot, name, status, insert, discard])
+        [dot, name, status, insert, discard].forEach { top.addArrangedSubview($0) }
         top.alignment = .center
         top.spacing = 7
-        top.backgroundColor = .secondarySystemGroupedBackground
-        top.layer.cornerRadius = 18
+        top.backgroundColor = Palette.surface
+        top.layer.cornerRadius = 19
         top.isLayoutMarginsRelativeArrangement = true
         top.directionalLayoutMargins = .init(top: 0, leading: 12, bottom: 0, trailing: 10)
-        dot.layer.cornerRadius = 4
+        dot.layer.cornerRadius = 3.5
+        name.textColor = Palette.primary
         name.font = .systemFont(ofSize: 13, weight: .semibold)
         name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         status.font = .monospacedDigitSystemFont(ofSize: 13, weight: .medium)
         status.textAlignment = .right
-        status.textColor = .secondaryLabel
-        insert.setTitle(" 插入 ", for: .normal)
+        status.textColor = Palette.secondary
+        insert.setTitle("   插入   ", for: .normal)
         insert.titleLabel?.font = .boldSystemFont(ofSize: 14)
-        insert.backgroundColor = green
-        insert.layer.cornerRadius = 10
+        insert.backgroundColor = Palette.mint
+        insert.setTitleColor(Palette.rgb(0x042f2e), for: .normal)
+        insert.layer.cornerRadius = 14
         insert.addTarget(self, action: #selector(accept), for: .touchUpInside)
         discard.setImage(UIImage(systemName: "xmark.circle.fill"), for: .normal)
-        discard.tintColor = .secondaryLabel
+        discard.tintColor = Palette.secondary
         discard.accessibilityLabel = "放弃"
         discard.addTarget(self, action: #selector(reject), for: .touchUpInside)
 
         let stage = UIView()
-        for item in [halo, voice, spinner, hint, wave, guide] {
+        for item in [halo, ring, voice, spinner, hint, wave, guide] {
             item.translatesAutoresizingMaskIntoConstraints = false
             stage.addSubview(item)
         }
-        halo.layer.cornerRadius = 46
-        gradient.frame = CGRect(x: 0, y: 0, width: 76, height: 76)
-        gradient.cornerRadius = 38
+        halo.layer.cornerRadius = 48
+        ring.layer.cornerRadius = 42
+        ring.layer.borderWidth = 1
+        voice.layer.cornerRadius = 39
+        voice.layer.shadowRadius = 12
+        voice.layer.shadowOffset = CGSize(width: 0, height: 3)
+        gradient.frame = CGRect(x: 0, y: 0, width: 78, height: 78)
+        gradient.cornerRadius = 39
+        gradient.endPoint = CGPoint(x: 0.8, y: 1)
+        gradient.startPoint = CGPoint(x: 0.2, y: 0)
+        voice.layer.shadowPath = UIBezierPath(ovalIn: gradient.frame).cgPath
         voice.layer.insertSublayer(gradient, at: 0)
         voice.tintColor = .white
         voice.addTarget(self, action: #selector(dictate), for: .touchUpInside)
         spinner.color = .white
         spinner.isUserInteractionEnabled = false
         hint.font = .systemFont(ofSize: 13, weight: .medium)
-        hint.textColor = .secondaryLabel
-        guide.backgroundColor = .secondarySystemGroupedBackground
-        guide.setTitleColor(.label, for: .normal)
+        hint.textColor = Palette.secondary
+        guide.backgroundColor = Palette.surface
+        guide.setTitleColor(Palette.primary, for: .normal)
         guide.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
         guide.layer.cornerRadius = 16
+        guide.titleLabel?.numberOfLines = 2
+        guide.titleLabel?.textAlignment = .center
         guide.addTarget(self, action: #selector(openApp), for: .touchUpInside)
         wave.alignment = .center
         wave.spacing = 4
         for _ in 0..<5 {
             let bar = UIView()
-            bar.backgroundColor = red
+            bar.backgroundColor = Palette.coral
             bar.layer.cornerRadius = 2
             wave.addArrangedSubview(bar)
             bar.widthAnchor.constraint(equalToConstant: 4).isActive = true
@@ -122,11 +153,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             h.isActive = true
             heights.append(h)
         }
-        let enter = Key(), delete = Key()
         key(globe, "globe", "切换键盘", #selector(nextKeyboard))
         key(polishKey, "sparkles", "AI 润色", #selector(polish))
         polishKey.setTitle(" 润色", for: .normal)
-        polishKey.setTitleColor(.label, for: .normal)
+        polishKey.setTitleColor(Palette.primary, for: .normal)
         polishKey.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
         key(enter, "return", "换行", #selector(newline))
         key(delete, "delete.left", "退格", #selector(erase))
@@ -145,19 +175,24 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             panel.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -12),
             panel.topAnchor.constraint(equalTo: safe.topAnchor, constant: 8),
             panel.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -8),
-            top.heightAnchor.constraint(equalToConstant: 36), tools.heightAnchor.constraint(equalToConstant: 44),
-            dot.widthAnchor.constraint(equalToConstant: 8), dot.heightAnchor.constraint(equalToConstant: 8),
-            voice.widthAnchor.constraint(equalToConstant: 76), voice.heightAnchor.constraint(equalToConstant: 76),
+            top.heightAnchor.constraint(equalToConstant: 38), tools.heightAnchor.constraint(equalToConstant: 44),
+            dot.widthAnchor.constraint(equalToConstant: 7), dot.heightAnchor.constraint(equalToConstant: 7),
+            insert.heightAnchor.constraint(equalToConstant: 28),
+            ring.centerXAnchor.constraint(equalTo: voice.centerXAnchor), ring.centerYAnchor.constraint(equalTo: voice.centerYAnchor),
+            ring.widthAnchor.constraint(equalToConstant: 84), ring.heightAnchor.constraint(equalToConstant: 84),
+            voice.widthAnchor.constraint(equalToConstant: 78), voice.heightAnchor.constraint(equalToConstant: 78),
             voice.centerXAnchor.constraint(equalTo: stage.centerXAnchor),
             voice.centerYAnchor.constraint(equalTo: stage.centerYAnchor, constant: -12),
             halo.centerXAnchor.constraint(equalTo: voice.centerXAnchor), halo.centerYAnchor.constraint(equalTo: voice.centerYAnchor),
-            halo.widthAnchor.constraint(equalToConstant: 92), halo.heightAnchor.constraint(equalToConstant: 92),
+            halo.widthAnchor.constraint(equalToConstant: 96), halo.heightAnchor.constraint(equalToConstant: 96),
             spinner.centerXAnchor.constraint(equalTo: voice.centerXAnchor), spinner.centerYAnchor.constraint(equalTo: voice.centerYAnchor),
             hint.centerXAnchor.constraint(equalTo: stage.centerXAnchor), hint.topAnchor.constraint(equalTo: voice.bottomAnchor, constant: 10),
             wave.leadingAnchor.constraint(equalTo: voice.trailingAnchor, constant: 22), wave.centerYAnchor.constraint(equalTo: voice.centerYAnchor),
             guide.centerXAnchor.constraint(equalTo: stage.centerXAnchor), guide.centerYAnchor.constraint(equalTo: stage.centerYAnchor),
             guide.widthAnchor.constraint(equalTo: stage.widthAnchor, multiplier: 0.94), guide.heightAnchor.constraint(equalToConstant: 64)
         ])
+        NotificationCenter.default.addObserver(self, selector: #selector(updatePulse),
+                                               name: UIAccessibility.reduceMotionStatusDidChangeNotification, object: nil)
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(), { _, _, _, _, _ in
             DispatchQueue.main.async { NotificationCenter.default.post(name: .imeReady, object: nil) }
         }, IMEStore.resultNotification, nil, .deliverImmediately)
@@ -189,6 +224,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         repeatDelete?.invalidate()
         closeCapture()
         phase = .idle
+        updatePulse()
         super.viewWillDisappear(animated)
     }
 
@@ -196,31 +232,87 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let recording = phase == .recording, waiting = phase == .processing || phase == .opening
         let needsGuide = !hasFullAccess || host == nil || (fallback && phase == .idle)
         globe.isHidden = !needsInputModeSwitchKey
-        dot.isHidden = pending != nil
-        dot.backgroundColor = host == nil ? .systemGray : green
+        name.lineBreakMode = recording || pending != nil || phase == .processing ? .byTruncatingHead : .byTruncatingTail
         name.text = pending ?? ((recording || phase == .processing) && !liveText.isEmpty ? liveText : nil) ?? (host?["hostName"] as? String ?? "Mypeless")
         insert.isHidden = pending == nil
         discard.isHidden = pending == nil
         status.isHidden = pending != nil
         status.text = message ?? (needsGuide ? "需要设置" : "就绪")
         guide.isHidden = !needsGuide
-        guide.setTitle(!hasFullAccess ? "打开主 App 录音 · 键盘需完全访问" : host == nil ? "打开主 App 选择 Mac" : "打开主 App 录音", for: .normal)
+        guide.setImage(UIImage(systemName: fallback ? "mic.fill" : hasFullAccess ? "desktopcomputer" : "lock.fill"), for: .normal)
+        guide.setTitle("  " + (!hasFullAccess ? "打开主 App 录音 · 键盘需完全访问" : host == nil ? "打开主 App 选择 Mac" : "打开主 App 录音"), for: .normal)
         voice.isHidden = needsGuide
         halo.isHidden = needsGuide
+        ring.isHidden = needsGuide
         hint.isHidden = needsGuide
         wave.isHidden = !recording
+        if !recording { heights.forEach { $0.constant = 5 } }
         polishKey.isEnabled = phase == .idle && hasFullAccess && host != nil && pending == nil
         polishKey.alpha = polishKey.isEnabled ? 1 : 0.45
         voice.isEnabled = recording || (!waiting && pending == nil)
         guide.isEnabled = pending == nil
-        let color = recording ? red : green
-        halo.backgroundColor = color.withAlphaComponent(0.14)
-        gradient.colors = [color.cgColor, (recording ? UIColor.systemOrange : UIColor.systemTeal).cgColor]
+        refreshLayers()
+        dot.backgroundColor = needsGuide || (phase == .idle && message != nil) ? Palette.amber : accent
         let config = UIImage.SymbolConfiguration(pointSize: recording ? 22 : 28, weight: .semibold)
         voice.setImage(waiting ? nil : UIImage(systemName: recording ? "stop.fill" : "mic.fill", withConfiguration: config), for: .normal)
         if waiting { spinner.startAnimating() } else { spinner.stopAnimating() }
-        halo.layer.removeAnimation(forKey: "pulse")
-        if waiting && !UIAccessibility.isReduceMotionEnabled {
+        updatePulse()
+        if waiting { hint.text = message }
+        else if recording { hint.text = pending == nil ? "轻点完成并上屏" : "轻点结束录音" }
+        else { hint.text = pending == nil ? "轻点开始语音" : "请在上方插入或放弃文本" }
+        voice.accessibilityLabel = hint.text
+    }
+
+    private var accent: UIColor {
+        switch phase {
+        case .idle: return Palette.mint
+        case .recording: return Palette.coral
+        case .opening, .processing: return Palette.indigo
+        }
+    }
+
+    override func traitCollectionDidChange(_ previous: UITraitCollection?) {
+        super.traitCollectionDidChange(previous)
+        if isViewLoaded { refreshLayers() }
+    }
+
+    private func refreshLayers() {
+        let dark = traitCollection.userInterfaceStyle == .dark
+        let guideColor = fallback ? Palette.mint : Palette.amber
+        guide.tintColor = guideColor
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        for item in [top, guide, globe, polishKey, enter, delete] {
+            var border = Palette.border
+            if item === guide { border = guideColor.withAlphaComponent(0.55) }
+            if item === polishKey && polishKey.isEnabled { border = Palette.indigo.withAlphaComponent(0.36) }
+            item.layer.borderWidth = 0.5
+            item.layer.borderColor = border.resolvedColor(with: traitCollection).cgColor
+            item.layer.shadowColor = Palette.rgb(0x0f172a).cgColor
+            item.layer.shadowOpacity = dark ? 0 : 0.08
+            item.layer.shadowOffset = CGSize(width: 0, height: 2)
+            item.layer.shadowRadius = 3
+        }
+        let end: Int, opacity: CGFloat
+        switch phase {
+        case .idle: (end, opacity) = (0x059669, 0.16)
+        case .recording: (end, opacity) = (0xe11d48, 0.18)
+        case .opening, .processing: (end, opacity) = (0x4f46e5, 0.22)
+        }
+        halo.backgroundColor = accent.withAlphaComponent(opacity)
+        ring.layer.borderColor = accent.withAlphaComponent(0.55).cgColor
+        voice.layer.shadowColor = accent.cgColor
+        voice.layer.shadowOpacity = dark ? 0.30 : 0.20
+        gradient.colors = [accent.cgColor, Palette.rgb(end).cgColor]
+    }
+
+    @objc private func updatePulse() {
+        guard phase != .idle, !halo.isHidden, !UIAccessibility.isReduceMotionEnabled else {
+            halo.layer.removeAnimation(forKey: "pulse")
+            return
+        }
+        if halo.layer.animation(forKey: "pulse") == nil {
             let pulse = CABasicAnimation(keyPath: "opacity")
             pulse.fromValue = 0.35
             pulse.toValue = 1
@@ -229,8 +321,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             pulse.repeatCount = .infinity
             halo.layer.add(pulse, forKey: "pulse")
         }
-        hint.text = waiting ? message : recording ? "轻点完成并上屏" : "轻点开始语音"
-        voice.accessibilityLabel = hint.text
     }
 
     @objc private func erase() { textDocumentProxy.deleteBackward() }
@@ -350,7 +440,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let lastPending = pending
         pending = nil
         phase = .processing
-        render(text == nil ? "Mac 转写中…" : "Mac 润色中…")
+        render(text == nil ? "Mac 转写中…" : "AI 润色中…")
         let complete: (String?) -> Void = { [weak self] result in
             guard let self, self.generation == current else { return }
             self.phase = .idle
@@ -441,7 +531,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             self.phase = .recording
             self.clock = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-            self.render("00:00")
+            self.render("共享音频 · 00:00")
         }
     }
 
@@ -482,7 +572,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 render()
             }
             requestPreview()
-            status.text = String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
+            status.text = (sharedID == nil ? "" : "共享音频 · ") + String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
         }
     }
 
