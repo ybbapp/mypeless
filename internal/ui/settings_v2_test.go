@@ -160,6 +160,14 @@ func (f *fakeProfileService) AgentMaintenancePrompt(lang domain.Language) string
 	return profile.AgentMaintenancePrompt(lang)
 }
 
+func (f *fakeProfileService) MaintenanceStamp() (profile.MaintenanceStamp, error) {
+	return profile.MaintenanceStamp{}, nil
+}
+
+func (f *fakeProfileService) RecordMaintenance(time.Time, string) error { return nil }
+
+func (f *fakeProfileService) RecordAgentPreference(string) error { return nil }
+
 type fakeAgentCLIService struct {
 	detectFn        func(domain.AgentCLIConfig) agentcli.Detection
 	mu              sync.Mutex
@@ -225,7 +233,7 @@ func agentCardTester(test *testing.T, theme domain.Theme) (*mygoui.Tester, *appS
 	}, 740, 538)
 	test.Cleanup(state.cancel)
 	waitFor(test, view, "available agents", func() bool {
-		return view.HasText("已检测到可用") && view.HasText("3 个可用") && view.HasText("支持但未安装") && view.HasText("Claude Code (claude)") && view.HasText("Antigravity → Codex → Pi")
+		return view.HasText("已检测到可用") && view.HasText("3 个可用") && view.HasText("Antigravity → Codex → Pi") && !view.HasText("支持但未安装") && !view.HasText("Claude Code (claude)") && !view.HasText("Gemini CLI")
 	})
 	return view, state
 }
@@ -313,6 +321,7 @@ func (f *fakeAgentCLIService) RunInApp(_ context.Context, cfg domain.AgentCLICon
 	f.runState = agentcli.RunState{
 		Status:        "running",
 		Trigger:       "manual",
+		Source:        req.Source,
 		Stage:         "starting",
 		AgentProvider: agentProvider,
 		AgentName:     agentName,
@@ -685,7 +694,7 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "agent CLI shows neutral not detected", func() bool {
-			return tt.HasText("本地 Agent CLI") && tt.HasText("未检测到可用")
+			return tt.HasText("本地 Agent CLI") && tt.HasText("未检测到可用") && tt.HasText("这台 Mac 还没有可用的 Agent") && !tt.HasText("支持但未安装")
 		})
 		assertNoReactiveBugs(t, tt)
 	}
@@ -1175,6 +1184,116 @@ func TestSettingsV2ScheduledMaintenanceAndLaunchMode(t *testing.T) {
 	}
 	waitFor(t, tt, "back to in-app hides terminal picker again", func() bool {
 		return tt.HasText("应用内执行（默认，显示进度）") && !tt.HasText("启动终端")
+	})
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestAgentTestLaunchStaysOnAgentCard(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	agentSvc := &fakeAgentCLIService{
+		detection: agentcli.Detection{
+			Available: []agentcli.DetectedAgent{{Provider: "codex", Name: "Codex (codex)", Path: "/opt/homebrew/bin/codex", Installed: true}},
+			Active:    &agentcli.DetectedAgent{Provider: "codex", Name: "Codex (codex)", Installed: true},
+		},
+		launchRes: agentcli.LaunchResult{Launched: true, AgentProvider: "codex"},
+	}
+	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts.AgentCLI = agentSvc
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1060, 2200)
+	if err := tt.Click("AI 配置"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "test launch button", func() bool { return tt.HasText("测试启动") && !tt.HasText("支持但未安装") })
+	if err := tt.Click("测试启动"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "test launch tagged", func() bool {
+		agentSvc.mu.Lock()
+		defer agentSvc.mu.Unlock()
+		return len(agentSvc.launchCalls) == 1 && agentSvc.launchCalls[0].req.Source == agentcli.SourceTest
+	})
+	agentSvc.mu.Lock()
+	agentSvc.runState.Source = agentcli.SourceTest
+	agentSvc.runState.AgentName = "Codex (codex)"
+	agentSvc.mu.Unlock()
+	agentSvc.emitProgress("test-anchor-ready")
+	waitFor(t, tt, "test console under agent card", func() bool {
+		return tt.HasText("test-anchor-ready") && tt.HasText("停止") && tt.HasText("测试启动")
+	})
+	if err := tt.Click("停止"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "stop reaches the test run", func() bool {
+		agentSvc.mu.Lock()
+		defer agentSvc.mu.Unlock()
+		return agentSvc.cancelCalls == 1
+	})
+	if err := tt.Click("语音识别"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "test output does not jump to rules card", func() bool {
+		return tt.HasText("启动 Agent 维护") && tt.HasText("同一周期内只整理一次") && !tt.HasText("test-anchor-ready") && !tt.HasText("停止")
+	})
+	if err := tt.Click("启动 Agent 维护"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "maintenance run started in rules card", func() bool {
+		agentSvc.mu.Lock()
+		started := len(agentSvc.runInAppCalls) == 1 && agentSvc.runInAppCalls[0].req.Source == agentcli.SourceMaintenance
+		agentSvc.mu.Unlock()
+		return started && tt.HasText("▍ 运行中…")
+	})
+	agentSvc.emitProgress("maintenance-anchor-ready")
+	waitFor(t, tt, "maintenance console stays in rules card", func() bool {
+		return tt.HasText("maintenance-anchor-ready") && tt.HasText("启动 Agent 维护")
+	})
+	if err := tt.Click("AI 配置"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "maintenance console does not jump to agent card", func() bool {
+		return tt.HasText("测试启动") && !tt.HasText("maintenance-anchor-ready")
+	})
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestSettingsLaunchHidesWindowAndTrayRecovery(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageSettings, nil)), 1040, 1400)
+	if err := tt.Click("按键与权限"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "launch controls expanded", func() bool {
+		return tt.HasText("外观与启动") &&
+			tt.HasText("开机自启") &&
+			tt.HasText("启动时隐藏主窗口") &&
+			tt.HasText("不会弹出主窗口") &&
+			tt.HasText("显示菜单栏图标") &&
+			tt.HasText("Spotlight") &&
+			!tt.HasText("主窗口和菜单栏图标都会隐藏")
+	})
+	if err := tt.Click("启动时隐藏主窗口"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("显示菜单栏图标"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "hidden entry warning", func() bool {
+		return tt.HasText("主窗口和菜单栏图标都会隐藏") && tt.HasText("你有未保存的更改")
+	})
+	if err := tt.Click("Save Settings"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "launch flags persisted", func() bool {
+		settings := ctrl.Snapshot().Settings
+		return settings.StartMinimized && settings.HideTrayIcon && !tt.HasText("你有未保存的更改")
+	})
+	if err := tt.Click("显示菜单栏图标"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "warning clears when tray returns", func() bool {
+		return !tt.HasText("主窗口和菜单栏图标都会隐藏")
 	})
 	assertNoReactiveBugs(t, tt)
 }

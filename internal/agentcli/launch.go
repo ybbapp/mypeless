@@ -13,8 +13,14 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
+const (
+	SourceTest         = "test"
+	SourceMaintenance  = "maintenance"
+	SourceTroubleshoot = "troubleshoot"
+)
+
 type LaunchRequest struct {
-	Title, WorkDir, Prompt string
+	Title, WorkDir, Prompt, Source string
 }
 
 type LaunchResult struct {

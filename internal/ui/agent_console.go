@@ -57,6 +57,58 @@ func consoleLine(row consoleRow) (string, style.Color) {
 	}
 }
 
+func subscribeAgentRun(s *appState, ctx context.Context, dst *mygoui.Signal[*agentcli.RunState]) {
+	if s == nil || s.opts.AgentCLI == nil || dst == nil {
+		return
+	}
+	updates := s.opts.AgentCLI.SubscribeRun(ctx)
+	if updates == nil {
+		return
+	}
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case next, ok := <-updates:
+				if !ok {
+					return
+				}
+				state := next
+				s.post(func() {
+					if ctx.Err() != nil {
+						return
+					}
+					cp := state
+					dst.Set(&cp)
+				})
+			}
+		}
+	}()
+}
+
+func agentRunForAnchor(state *agentcli.RunState, anchor string) bool {
+	if state == nil {
+		return false
+	}
+	switch state.Status {
+	case "running", "succeeded", "failed", "cancelled":
+	default:
+		return false
+	}
+	source := state.Source
+	if source == "" {
+		source = agentcli.SourceMaintenance
+	}
+	return source == anchor
+}
+
+func renderAnchoredConsole(s *appState, lang domain.Language, run *mygoui.Signal[*agentcli.RunState], anchor string, expanded, diffExpanded *mygoui.Signal[bool]) {
+	mygoui.Show(func() bool { return agentRunForAnchor(run.Get(), anchor) }, func() {
+		renderAgentConsole(s, lang, run, expanded, diffExpanded)
+	})
+}
+
 func renderAgentConsole(s *appState, lang domain.Language, run *mygoui.Signal[*agentcli.RunState], expanded, diffExpanded *mygoui.Signal[bool]) {
 	label := func(key string) string { return t(s.tr, lang, "settings.profile."+key) }
 	running := func() bool { return run.Get().Status == "running" }

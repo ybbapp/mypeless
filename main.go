@@ -341,6 +341,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 				Title:   tr.T(lang, "settings.profile.agentTitle"),
 				WorkDir: workDir,
 				Prompt:  prompt,
+				Source:  agentcli.SourceMaintenance,
 			}
 		},
 		OnCompleted: func(c context.Context, state agentcli.RunState) {
@@ -349,11 +350,16 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 					log.Printf("reload profile after scheduled maintenance: %v", err)
 				}
 			}
-			if cur, err := store.LoadSettings(c); err == nil {
-				finished := state.FinishedAt
-				if finished.IsZero() {
-					finished = time.Now()
+			finished := state.FinishedAt
+			if finished.IsZero() {
+				finished = time.Now()
+			}
+			if state.Status == "succeeded" && profileStore != nil {
+				if err := profileStore.RecordMaintenance(finished, profile.DeviceLabel()); err != nil {
+					log.Printf("record maintenance stamp: %v", err)
 				}
+			}
+			if cur, err := store.LoadSettings(c); err == nil {
 				cur.ProfileMaintenance.LastRunAt = finished.Unix()
 				cur.ProfileMaintenance.LastRunSummary = state.Summary
 				if err := ctrl.UpdateSettings(c, cur); err != nil {
@@ -365,6 +371,23 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 					log.Printf("sync profile after scheduled maintenance: %v", err)
 				}
 			}
+		},
+		PeerMaintained: func(interval string, now time.Time) bool {
+			if profileStore == nil {
+				return false
+			}
+			stamp, err := profileStore.MaintenanceStamp()
+			return err == nil && stamp.Covers(interval, now)
+		},
+		SyncedAgent: func() string {
+			if profileStore == nil {
+				return ""
+			}
+			stamp, err := profileStore.MaintenanceStamp()
+			if err != nil {
+				return ""
+			}
+			return stamp.PreferredAgent
 		},
 	}).Start(ctx)
 	go func() {

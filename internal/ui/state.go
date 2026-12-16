@@ -212,6 +212,9 @@ type ProfileService interface {
 	Summary() profile.Summary
 	Reload() (profile.Summary, error)
 	AgentMaintenancePrompt(lang domain.Language) string
+	MaintenanceStamp() (profile.MaintenanceStamp, error)
+	RecordMaintenance(at time.Time, by string) error
+	RecordAgentPreference(provider string) error
 }
 
 // AgentCLIService detects, launches, and runs local Agent CLIs without surfacing hard errors.
@@ -774,6 +777,7 @@ func (s *appState) launchAgentOrFallback(lang domain.Language, req agentcli.Laun
 	}
 	cfg := s.settingsDraft.Peek().AgentCLI
 	s.runAsync(func() {
+		cfg = s.adaptAgentConfig(cfg)
 		res := s.opts.AgentCLI.Launch(s.ctx, cfg, req)
 		if !res.Launched && !res.FallbackCopy && res.Reason == "busy" {
 			s.post(func() {
@@ -801,6 +805,49 @@ func (s *appState) launchAgentOrFallback(lang domain.Language, req agentcli.Laun
 			))
 		})
 	})
+}
+
+func (s *appState) adaptAgentConfig(cfg domain.AgentCLIConfig) domain.AgentCLIConfig {
+	if s.opts.AgentCLI == nil {
+		return cfg
+	}
+	det := s.opts.AgentCLI.Detect(cfg)
+	installed := make([]string, 0, len(det.Available))
+	for _, agent := range det.Available {
+		if agent.Provider != "" {
+			installed = append(installed, agent.Provider)
+		}
+	}
+	return agentcli.ResolveAgent(cfg, s.syncedAgentPreference(), installed)
+}
+
+func (s *appState) syncedAgentPreference() string {
+	if s.opts.Profile == nil {
+		return ""
+	}
+	stamp, err := s.opts.Profile.MaintenanceStamp()
+	if err != nil {
+		return ""
+	}
+	return stamp.PreferredAgent
+}
+
+func (s *appState) rememberAgentPreference(provider string) {
+	if s.opts.Profile == nil || provider == "" || provider == "auto" || provider == "custom" {
+		return
+	}
+	s.runAsync(func() { _ = s.opts.Profile.RecordAgentPreference(provider) })
+}
+
+func (s *appState) noteMaintenance(at time.Time, status string) {
+	if s.opts.Profile == nil || status != "succeeded" {
+		return
+	}
+	if at.IsZero() {
+		at = time.Now()
+	}
+	by := profile.DeviceLabel()
+	_ = s.opts.Profile.RecordMaintenance(at, by)
 }
 
 func (s *appState) toast(msg string) {

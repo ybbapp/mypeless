@@ -46,7 +46,7 @@ type RunState struct {
 	FallbackNote                                       string
 	Usage                                              *pricing.TokenUsage
 	Cost                                               *pricing.CostEstimate
-	Status, Trigger, AgentProvider, AgentName          string
+	Status, Trigger, Source, AgentProvider, AgentName  string
 	Stage, LastLine, Summary                           string
 	LogLines, ChangedFiles                             []string
 	RulesChanged, WordsChanged                         int
@@ -176,7 +176,7 @@ func (runner *Runner) Start(ctx context.Context, cfg domain.AgentCLIConfig, req 
 		run.chain = append(run.chain, cfg.Provider)
 	}
 	ctx, cancel := context.WithTimeout(ctx, runner.timeout)
-	runner.state = RunState{Status: "running", Stage: "starting", Trigger: trigger, StartedAt: time.Now(), WorkDir: req.WorkDir}
+	runner.state = RunState{Status: "running", Stage: "starting", Trigger: trigger, Source: req.Source, StartedAt: time.Now(), WorkDir: req.WorkDir}
 	cmd, output := runner.startNextLocked(ctx, run)
 	if cmd == nil {
 		runner.state.Status, runner.state.Stage = "failed", "failed"

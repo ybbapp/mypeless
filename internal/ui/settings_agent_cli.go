@@ -85,16 +85,6 @@ func renderAgentChoices(s *appState, lang domain.Language, det agentcli.Detectio
 			mygoui.Text(text("empty")).Style(subtleCardStyle, smallLabelStyle)
 		}
 	})
-	if len(det.NotInstalled) > 0 {
-		mygoui.Column().Style(style.Gap(6)).Children(func() {
-			mygoui.Text(text("notInstalled")).Style(smallLabelStyle)
-			mygoui.Row().Style(style.Wrap(true), style.Gap(6)).Children(func() {
-				for _, agent := range det.NotInstalled {
-					statusBadge(agent.Name, toneNeutral)
-				}
-			})
-		})
-	}
 }
 
 func renderSettingsAgentCLICard(s *appState, lang domain.Language) {
@@ -213,8 +203,12 @@ func renderSettingsAgentCLICard(s *appState, lang domain.Language) {
 			if strings.TrimSpace(name) == "" {
 				name = agentCLIProviderShortName(det.Active.Provider)
 			}
-			if det.FallbackUsed {
-				return t(s.tr, lang, "settings.agentCli.statusFallback", name), toneInfo
+			return t(s.tr, lang, "settings.agentCli.statusReady", name), toneSuccess
+		}
+		if len(det.Available) > 0 {
+			name := det.Available[0].Name
+			if strings.TrimSpace(name) == "" {
+				name = agentCLIProviderShortName(det.Available[0].Provider)
 			}
 			return t(s.tr, lang, "settings.agentCli.statusReady", name), toneSuccess
 		}
@@ -241,8 +235,17 @@ func renderSettingsAgentCLICard(s *appState, lang domain.Language) {
 		cmdSig.Set(next.command)
 		extraArgsSig.Set(next.args)
 		s.settingsDirty.Set(true)
+		s.rememberAgentPreference(provider)
 		detectAsync(true)
 	}
+	initRun := agentcli.RunState{Status: "idle"}
+	if s.opts.AgentCLI != nil {
+		initRun = s.opts.AgentCLI.RunState()
+	}
+	runSig := mygoui.NewSignal(&initRun)
+	subscribeAgentRun(s, cardCtx, runSig)
+	consoleExpanded := mygoui.NewSignal(true)
+	diffExpanded := mygoui.NewSignal(false)
 	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
 		// Top row: Local Agent CLI + non-error semantic badge + Refresh
 		mygoui.Row().Style(
@@ -318,9 +321,11 @@ func renderSettingsAgentCLICard(s *appState, lang domain.Language) {
 						Title:   t(s.tr, lang, "settings.agentCli.testTitle"),
 						WorkDir: workDir,
 						Prompt:  t(s.tr, lang, "settings.agentCli.testPrompt"),
+						Source:  agentcli.SourceTest,
 					}, false)
 				})
 		})
+		renderAnchoredConsole(s, lang, runSig, agentcli.SourceTest, consoleExpanded, diffExpanded)
 
 		// Collapsible Advanced Options (Command Path + Extra Args)
 		mygoui.Show(advancedOpen, func() {

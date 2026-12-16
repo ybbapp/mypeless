@@ -773,6 +773,7 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 			Title:   t(s.tr, lang, "settings.profile.agentTitle"),
 			WorkDir: profileDir(),
 			Prompt:  maintenancePrompt(),
+			Source:  agentcli.SourceMaintenance,
 		}
 		cfg := s.settingsDraft.Peek().AgentCLI
 		mode := strings.ToLower(strings.TrimSpace(cfg.LaunchMode))
@@ -796,7 +797,9 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 			return
 		}
 		s.runAsync(func() {
+			cfg = s.adaptAgentConfig(cfg)
 			started, fallbackCopy := s.opts.AgentCLI.RunInApp(s.ctx, cfg, req, func(final agentcli.RunState) {
+				s.noteMaintenance(final.FinishedAt, final.Status)
 				if final.FallbackCopy {
 					if s.opts.Profile != nil {
 						_ = s.opts.Profile.OpenDir()
@@ -898,13 +901,7 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 			}
 		})
 
-		mygoui.Show(func() bool {
-			switch runStateSig.Get().Status {
-			case "running", "succeeded", "failed", "cancelled":
-				return true
-			}
-			return false
-		}, func() { renderAgentConsole(s, lang, runStateSig, consoleExpanded, diffExpanded) })
+		renderAnchoredConsole(s, lang, runStateSig, agentcli.SourceMaintenance, consoleExpanded, diffExpanded)
 		// Layer 3: Scheduled maintenance + Maintenance history
 		mygoui.Divider()
 		mygoui.Row().Style(
@@ -920,6 +917,7 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 				renderNextSchedule(s, lang)
 			})
 		})
+		mygoui.Text(t(s.tr, lang, "settings.profile.multiDeviceDedup")).Style(mutedTextStyle)
 		mygoui.Show(schedEnabledSig, func() {
 			renderScheduleControls(s, lang, schedIntervalSig, intervalOpts)
 		})
@@ -2055,6 +2053,12 @@ func renderSettingsAppearanceCard(s *appState, lang domain.Language) {
 		s.settingsDirty.Set(true)
 	})
 
+	startMinimized := mygoui.NewSignal(draft.StartMinimized)
+	watchChange(startMinimized.Get, func(v bool) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.StartMinimized = v; return c })
+		s.settingsDirty.Set(true)
+	})
+
 	saveHistoryAudio := mygoui.NewSignal(draft.History.SaveAudio())
 	watchChange(saveHistoryAudio.Get, func(v bool) {
 		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.History.DisableAudio = !v; return c })
@@ -2092,10 +2096,36 @@ func renderSettingsAppearanceCard(s *appState, lang domain.Language) {
 		mygoui.Divider()
 
 		settingSwitchRow(
+			t(s.tr, lang, "settings.startMinimized"),
+			t(s.tr, lang, "settings.startMinimizedDesc"),
+			startMinimized,
+		)
+
+		mygoui.Divider()
+
+		settingSwitchRow(
 			t(s.tr, lang, "settings.showTrayIcon"),
 			t(s.tr, lang, "settings.showTrayIconDesc"),
 			showTrayIcon,
 		)
+
+		mygoui.Show(func() bool {
+			draft := s.settingsDraft.Get()
+			return draft.StartMinimized && draft.HideTrayIcon
+		}, func() {
+			mygoui.Row().Style(
+				style.Padding(9, 12),
+				style.Radius(8),
+				style.BorderWidth(1),
+				style.Gap(8),
+				style.Dynamic(func() style.Attr {
+					fg, bg := toneColors(mygoui.Current().Theme().Dark, toneWarning)
+					return style.Of(style.Background(bg), style.BorderColor(fg.Alpha(0.35)))
+				}),
+			).Children(func() {
+				mygoui.Text(t(s.tr, lang, "settings.launchNoEntry")).Style(style.FontSize(12), style.Grow(1), style.Width(0))
+			})
+		})
 
 		mygoui.Divider()
 

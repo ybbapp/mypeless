@@ -126,6 +126,34 @@ func TestScheduleRetriesAfterRecordingWithoutMinimum(t *testing.T) {
 	}
 }
 
+func TestScheduleSkipsPeerCycle(t *testing.T) {
+	runner, cfg, request := scriptRunner(t, "echo scheduled")
+	now := time.Date(2026, 12, 17, 22, 10, 0, 0, time.Local)
+	scheduler := NewScheduler(ScheduleDeps{
+		Runner: runner,
+		LoadSettings: func(context.Context) (domain.Settings, error) {
+			return domain.Settings{AgentCLI: cfg, ProfileMaintenance: domain.ProfileMaintenanceConfig{Enabled: true, MinNewEntries: -1}}, nil
+		},
+		BuildRequest: func(domain.Settings) LaunchRequest {
+			t.Fatal("peer cycle should skip before launch")
+			return request
+		},
+		PeerMaintained: func(interval string, at time.Time) bool {
+			if interval != "" || !at.Equal(now) {
+				t.Fatal(interval, at)
+			}
+			return true
+		},
+	})
+	scheduler.nowFn = func() time.Time { return now }
+	if scheduler.CheckNow(t.Context()) || runner.State().Status != "idle" {
+		t.Fatal("ran despite a peer maintenance stamp")
+	}
+	if scheduler.CheckNow(t.Context()) {
+		t.Fatal("retried a covered cycle")
+	}
+}
+
 func TestWallClock(t *testing.T) {
 	for _, raw := range []string{"", "9:30", "24:01", "00:60", "invalid"} {
 		if hour, minute := ParseScheduleTime(raw); hour != 22 || minute != 0 {

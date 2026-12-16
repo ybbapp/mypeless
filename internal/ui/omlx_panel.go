@@ -95,6 +95,9 @@ type omlxPanelController struct {
 	managedIdleTimeoutSig *mygoui.Signal[string]
 	managedAutoStartSig   *mygoui.Signal[bool]
 	customModelSig        *mygoui.Signal[string]
+	agentRunSig           *mygoui.Signal[*agentcli.RunState]
+	agentConsoleOpen      *mygoui.Signal[bool]
+	agentDiffOpen         *mygoui.Signal[bool]
 
 	lastExternalBaseURL string
 }
@@ -124,6 +127,10 @@ func newOMLXPanelController(
 	}
 
 	initStatus := stt.OMLXStatus{SupportedPlatform: true}
+	initRun := agentcli.RunState{Status: "idle"}
+	if s.opts.AgentCLI != nil {
+		initRun = s.opts.AgentCLI.RunState()
+	}
 	var loadedMC stt.OMLXManagedConfig
 	if s.opts.OMLX != nil {
 		loadedMC = s.opts.OMLX.ManagedConfig()
@@ -164,8 +171,12 @@ func newOMLXPanelController(
 		managedIdleTimeoutSig: mygoui.NewSignal(omlxFormatIdle(loadedMC)),
 		managedAutoStartSig:   mygoui.NewSignal(loadedMC.AutoStart),
 		customModelSig:        mygoui.NewSignal(""),
+		agentRunSig:           mygoui.NewSignal(&initRun),
+		agentConsoleOpen:      mygoui.NewSignal(true),
+		agentDiffOpen:         mygoui.NewSignal(false),
 		lastExternalBaseURL:   lastExtURL,
 	}
+	subscribeAgentRun(s, panelCtx, p.agentRunSig)
 
 	watchChange(p.modeIdxSig.Get, func(idx int) {
 		target := omlxModeManaged
@@ -737,7 +748,10 @@ func (p *omlxPanelController) installSystemAndStart() {
 		})
 		var mc stt.OMLXManagedConfig
 		if err == nil {
-			p.postUI(func() { p.progressTextSig.Set(t(p.s.tr, p.lang, "settings.omlx.startingServer")); p.progressPctSig.Set(92) })
+			p.postUI(func() {
+				p.progressTextSig.Set(t(p.s.tr, p.lang, "settings.omlx.startingServer"))
+				p.progressPctSig.Set(92)
+			})
 			mc, err = p.s.opts.OMLX.StartManagedServer(p.s.ctx)
 		}
 		p.postUI(func() {
@@ -918,6 +932,7 @@ func (p *omlxPanelController) launchAgentTroubleshoot() {
 	p.s.launchAgentOrFallback(p.lang, agentcli.LaunchRequest{
 		Title:  t(p.s.tr, p.lang, "settings.omlx.agentTroubleshootTitle"),
 		Prompt: p.aiSetupPrompt(),
+		Source: agentcli.SourceTroubleshoot,
 	}, false)
 }
 
@@ -1564,6 +1579,7 @@ func renderOMLXEngineCard(s *appState, lang domain.Language) {
 						Label(t(s.tr, lang, "settings.omlx.copyAIInstallPrompt")).
 						OnClick(p.copyAIPrompt)
 				}, style.Wrap(true))
+				renderAnchoredConsole(s, lang, p.agentRunSig, agentcli.SourceTroubleshoot, p.agentConsoleOpen, p.agentDiffOpen)
 			})
 		})
 	})

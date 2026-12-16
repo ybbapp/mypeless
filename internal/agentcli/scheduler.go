@@ -17,6 +17,8 @@ type ScheduleDeps struct {
 	IsBusy            func() bool
 	BuildRequest      func(domain.Settings) LaunchRequest
 	OnCompleted       func(context.Context, RunState)
+	PeerMaintained    func(interval string, now time.Time) bool
+	SyncedAgent       func() string
 }
 
 type Scheduler struct {
@@ -138,6 +140,24 @@ func (scheduler *Scheduler) CheckNow(ctx context.Context) bool {
 	due, key := IsDue(cfg, now)
 	if err != nil || !due || scheduler.consumed == key {
 		return false
+	}
+	if deps.PeerMaintained != nil && deps.PeerMaintained(cfg.Interval, now) {
+		scheduler.consumed = key
+		return false
+	}
+	if deps.Runner.manager != nil {
+		det := deps.Runner.manager.detectAgents(settings.AgentCLI)
+		installed := make([]string, 0, len(det.Available))
+		for _, agent := range det.Available {
+			if agent.Provider != "" {
+				installed = append(installed, agent.Provider)
+			}
+		}
+		prefer := ""
+		if deps.SyncedAgent != nil {
+			prefer = deps.SyncedAgent()
+		}
+		settings.AgentCLI = ResolveAgent(settings.AgentCLI, prefer, installed)
 	}
 	if deps.Runner.State().Status == "running" || deps.IsBusy != nil && deps.IsBusy() {
 		return false

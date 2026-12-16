@@ -98,6 +98,7 @@ func renderOnboardingVocabularyAgents(s *appState, lang domain.Language, det age
 			return cfg
 		})
 		s.settingsDirty.Set(true)
+		s.rememberAgentPreference(provider)
 	}
 	mygoui.Column().Style(style.Gap(6)).Children(func() {
 		renderOnboardingAgentRow(s, lang, "auto", t(s.tr, lang, "settings.agentCli.auto"), selectProvider)
