@@ -47,6 +47,7 @@ type fakeController struct {
 	updateSettingsErr  error
 	requestedPerms     []domain.Permission
 	openedPermSettings []domain.Permission
+	permChecks         int
 	testedSTT          []domain.STTConfig
 	testedLLM          []domain.LLMConfig
 	skipPolishCount    int
@@ -76,9 +77,9 @@ func newFakeController(onboardingComplete bool) *fakeController {
 			},
 			Permissions: domain.PermissionStatus{
 				Microphone:        domain.PermissionGranted,
-				Accessibility:     domain.PermissionNotDetermined,
-				InputMonitoring:   domain.PermissionDenied,
-				SpeechRecognition: domain.PermissionNotDetermined,
+				Accessibility:     domain.PermissionGranted,
+				InputMonitoring:   domain.PermissionGranted,
+				SpeechRecognition: domain.PermissionGranted,
 			},
 		},
 		subs: make(map[int]chan domain.AppSnapshot),
@@ -307,7 +308,15 @@ func (f *fakeController) ListLLMModels(_ context.Context, _ domain.LLMConfig) ([
 func (f *fakeController) CheckPermissions(_ context.Context) (domain.PermissionStatus, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.permChecks++
 	return f.snap.Permissions, nil
+}
+
+func (f *fakeController) setPermissions(st domain.PermissionStatus) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.snap.Permissions = st
+	f.publishLocked(false)
 }
 
 func (f *fakeController) RequestPermission(_ context.Context, p domain.Permission) (domain.PermissionState, error) {
@@ -573,6 +582,9 @@ func newTestOptions(ctrl *fakeController, page Page, clip *[]string) MainViewOpt
 
 func TestOnboardingFlowAndSkip(t *testing.T) {
 	ctrl := newFakeController(false)
+	// Defaults grant required permissions so a finished setup is not interrupted.
+	// This step still exercises the grant button.
+	ctrl.snap.Permissions.Accessibility = domain.PermissionNotDetermined
 	tr := &i18n.Translator{}
 	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageHome, nil)), 980, 680)
 

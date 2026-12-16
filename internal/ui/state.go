@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"reflect"
@@ -351,7 +352,12 @@ type appState struct {
 	onboarding     *mygoui.Memo[bool]
 	onboardingStep *mygoui.Signal[int]
 
-	permStatus     *mygoui.Signal[domain.PermissionStatus]
+	permStatus         *mygoui.Signal[domain.PermissionStatus]
+	permGuideOpen      *mygoui.Signal[bool]
+	permGuideStep      *mygoui.Signal[int]
+	permGuideDismissed bool
+	permLaunchDecided  bool
+	permCheckGen       atomic.Uint64
 	stats          *mygoui.Signal[domain.HistoryStats]
 	recentHistory  *mygoui.Signal[[]domain.HistoryEntry]
 	historyList    *mygoui.Signal[[]domain.HistoryEntry]
@@ -427,6 +433,10 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		opts.Now = time.Now
 	}
 
+	inOnboarding := !initial.Settings.OnboardingComplete
+	permsKnown := permissionStatusKnown(initial.Permissions)
+	openGuide := !inOnboarding && permsKnown && len(missingRequiredPermissions(initial.Permissions, initial.Settings.STT.Provider)) > 0
+
 	ctx, cancel := context.WithCancel(context.Background())
 
 	initialUpdate := updater.UpdateSnapshot{}
@@ -459,6 +469,9 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		settingsTab:          mygoui.NewSignal(0),
 		onboardingStep:       mygoui.NewSignal(0),
 		permStatus:           mygoui.NewSignal(initial.Permissions),
+		permGuideOpen:        mygoui.NewSignal(openGuide),
+		permGuideStep:        mygoui.NewSignal(firstPermissionGuideStep(initial.Settings.STT.Provider, initial.Permissions)),
+		permLaunchDecided:    !inOnboarding && permsKnown,
 		stats:                mygoui.NewSignal(domain.HistoryStats{}),
 		recentHistory:        mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
 		historyList:          mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
@@ -625,6 +638,8 @@ func (s *appState) mount() {
 	s.refreshLibrary()
 	s.refreshPermissions()
 	s.refreshAudioDevices()
+	s.watchPermissionGuide()
+	s.pollPermissions()
 }
 
 func (s *appState) post(fn func()) {
@@ -641,7 +656,8 @@ func (s *appState) applySnapshot(snap domain.AppSnapshot) {
 	if snap.Settings.Theme == "" {
 		snap.Settings.Theme = domain.ThemeSystem
 	}
-	previous := s.snap.Peek().Settings
+	prevSnap := s.snap.Peek()
+	previous := prevSnap.Settings
 	if !snap.Sync.Enabled || snap.Sync.CredentialState == domain.CredentialSyncUnlocked {
 		s.syncPassphrase.Set("")
 	}
@@ -675,7 +691,12 @@ func (s *appState) applySnapshot(snap domain.AppSnapshot) {
 		s.stopMicTest()
 	}
 	if snap.Permissions != (domain.PermissionStatus{}) {
-		s.permStatus.Set(snap.Permissions)
+		// Drop an in-flight check so a slower refresh cannot overwrite this snapshot.
+		s.permCheckGen.Add(1)
+		s.notePermissionStatus(snap.Permissions)
+	}
+	if capsuleSuggestsPermissionIssue(snap.Capsule) && !capsuleSuggestsPermissionIssue(prevSnap.Capsule) {
+		s.refreshPermissions()
 	}
 	if !s.hasLibRev || snap.LibraryRevision != s.lastLibRev {
 		s.lastLibRev = snap.LibraryRevision
@@ -892,13 +913,17 @@ func (s *appState) refreshPermissions() {
 	if s.perms == nil {
 		return
 	}
+	gen := s.permCheckGen.Add(1)
 	s.runAsync(func() {
 		st, err := s.perms.CheckAll(s.ctx)
 		if err != nil {
 			return
 		}
 		s.post(func() {
-			s.permStatus.Set(st)
+			if gen != s.permCheckGen.Load() {
+				return
+			}
+			s.notePermissionStatus(st)
 		})
 	})
 }
@@ -909,10 +934,11 @@ func (s *appState) requestPermission(p domain.Permission) {
 	}
 	s.runAsync(func() {
 		_, _ = s.perms.Request(s.ctx, p)
+		gen := s.permCheckGen.Add(1)
 		st, err := s.perms.CheckAll(s.ctx)
 		s.post(func() {
-			if err == nil {
-				s.permStatus.Set(st)
+			if err == nil && gen == s.permCheckGen.Load() {
+				s.notePermissionStatus(st)
 			}
 		})
 	})
@@ -1337,7 +1363,13 @@ func (s *appState) toggleRecording() {
 			err = s.ctrl.StartRecording(s.ctx, domain.HotkeyPTT)
 		}
 		if err != nil {
-			s.post(func() { s.toastError(err.Error()) })
+			permissionErr := errors.Is(err, domain.ErrPermissionRequired)
+			s.post(func() {
+				s.toastError(err.Error())
+				if permissionErr {
+					s.refreshPermissions()
+				}
+			})
 		}
 	})
 }

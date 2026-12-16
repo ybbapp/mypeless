@@ -181,3 +181,70 @@ func permissionStateFromStatus(st domain.PermissionStatus, p domain.Permission) 
 		return domain.PermissionUnknown
 	}
 }
+
+// permissionGuideStep is one page in the launch permission guide.
+// Microphone, Accessibility, and Input Monitoring are always required.
+// Speech Recognition is required only for Apple Speech, the default engine;
+// other providers treat it as recommended. Screen Recording stays optional
+// and out of this flow.
+type permissionGuideStep struct {
+	Perm     domain.Permission
+	Required bool
+}
+
+func permissionGuideSteps(provider domain.STTProvider) []permissionGuideStep {
+	speechRequired := provider == "" || provider == domain.STTAppleSpeech
+	return []permissionGuideStep{
+		{Perm: domain.PermissionMicrophone, Required: true},
+		{Perm: domain.PermissionAccessibility, Required: true},
+		{Perm: domain.PermissionInputMonitoring, Required: true},
+		{Perm: domain.PermissionSpeechRecognition, Required: speechRequired},
+	}
+}
+
+// permissionNeedsAttention is true when the user still has to grant a
+// permission. Empty, unknown, and unavailable states do not block launch:
+// a missing check must not flash the guide, and unavailable means the
+// platform cannot grant it.
+func permissionNeedsAttention(st domain.PermissionState) bool {
+	switch st {
+	case domain.PermissionDenied, domain.PermissionNotDetermined, domain.PermissionRestricted:
+		return true
+	default:
+		return false
+	}
+}
+
+func permissionStatusKnown(st domain.PermissionStatus) bool {
+	return st.Microphone != "" || st.Accessibility != "" || st.InputMonitoring != "" || st.SpeechRecognition != ""
+}
+
+func missingRequiredPermissions(st domain.PermissionStatus, provider domain.STTProvider) []domain.Permission {
+	var missing []domain.Permission
+	for _, step := range permissionGuideSteps(provider) {
+		if step.Required && permissionNeedsAttention(permissionStateFromStatus(st, step.Perm)) {
+			missing = append(missing, step.Perm)
+		}
+	}
+	return missing
+}
+
+func firstPermissionGuideStep(provider domain.STTProvider, st domain.PermissionStatus) int {
+	steps := permissionGuideSteps(provider)
+	fallback := -1
+	for i, step := range steps {
+		if !permissionNeedsAttention(permissionStateFromStatus(st, step.Perm)) {
+			continue
+		}
+		if step.Required {
+			return i
+		}
+		if fallback < 0 {
+			fallback = i
+		}
+	}
+	if fallback >= 0 {
+		return fallback
+	}
+	return 0
+}
