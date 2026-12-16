@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.8
+
+连续语音不再中途断流，长语音的实时字幕与润色更稳，云端润色与 Agent 费用可在历史里看清明细，iOS 原生键盘重做为自适应深浅色界面，移动端设备标识更易辨认。
+
+- **连续语音防断流 (`internal/mobileapp/`, `internal/phonemic/`, `internal/pipeline/`)**: 同一设备的 WebRTC 信令重连会保活正在进行的听写而不是重新开始；CallKit 与音频路由切换后自动恢复采集；识别结束前校验电平，避免静音误判提前收尾。
+- **长语音实时字幕与润色修复 (`internal/stt/omlx_stream.go`, `internal/pipeline/live_polish.go`, `internal/llm/openai.go`)**: 修正长句（>12s）流式识别的失配回放，接缝处不再丢字或被吞；快速听写会补提尾音；过滤大模型输出中的异常括号标记。
+- **API 费用估算与历史明细 (`internal/pricing/`, `internal/agentcli/usage.go`, `internal/ui/settings_usage.go`)**: 云端润色与 Agent 文档整理在历史中展示费用估算，内置离线参考价，多模型请求按部分分别合计。
+- **iOS 原生 UIKit 键盘升级 (`internal/mobileapp/ios/MypelessKeyboard/`)**: 重做为自适应深浅色的原生界面，语音状态有明确视觉反馈；键盘听写优先共享主 App 正在使用的音频流，不再抢麦；输入框安全实时预览转写结果。
+- **移动端设备标识优化 (`internal/mobileapp/device_name*.go`, `internal/mobileapp/android/DeviceName.kt`)**: iOS 显示可读机型名，Android 显示设备名并去掉重复机型；电脑端遇到重名设备会附加短 ID 后缀，列表更精简。
+
 ## 0.2.7
 
 - 修复语音识别多麦竞态与听写生命周期稳定性问题，识别中断后可恢复。
