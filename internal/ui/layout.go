@@ -17,7 +17,13 @@ func renderMainShell(s *appState) {
 		mygoui.Show(
 			s.onboarding,
 			func() { renderOnboarding(s) },
-			func() { renderWorkspace(s) },
+			func() {
+				mygoui.Show(
+					s.permGuideOpen,
+					func() { renderPermissionGuide(s) },
+					func() { renderWorkspace(s) },
+				)
+			},
 		)
 		renderMainToasts(s)
 	})
@@ -175,6 +181,8 @@ func renderWorkspace(s *appState) {
 					style.BorderWidth(1, 0, 0, 0),
 					style.BorderColor(style.Palette.Border),
 				).Children(func() {
+					renderPermissionSidebarAlert(s, lang)
+
 					mygoui.Column().Style(
 						style.Padding(9, 11),
 						style.Radius(10),

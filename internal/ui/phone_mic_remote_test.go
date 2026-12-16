@@ -30,6 +30,7 @@ func TestPhoneMicRemoteToggleAndAccessibilityPrompt(t *testing.T) {
 
 		tr := &i18n.Translator{}
 		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 820)
+		dismissLaunchPermissionGuide(t, tt)
 
 		// Default: DisablePhoneRemote is false -> switch ON, accessibility prompt visible.
 		waitFor(t, tt, "remote toggle and accessibility prompt visible in invite state", func() bool {
@@ -124,6 +125,7 @@ func TestPhoneMicRemoteToggleAndAccessibilityPrompt(t *testing.T) {
 
 		tr := &i18n.Translator{}
 		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 820)
+		dismissLaunchPermissionGuide(t, tt)
 
 		waitFor(t, tt, "connected phone mic shows Remote On badge and accessibility banner", func() bool {
 			return tt.HasText("Connected") &&
