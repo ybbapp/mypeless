@@ -9,6 +9,15 @@ import (
 	"github.com/ybbapp/mypeless/internal/phonemic"
 )
 
+func TestPhoneDeviceLabelsUseShortIDs(t *testing.T) {
+	msg := func(key string, _ ...any) string { return key }
+	approved := formatPhoneDeviceLabel(phonemic.Device{DeviceID: "0123456789abcdef0123456789abcdef", DeviceName: "iPhone 17", Status: phonemic.Approved}, msg)
+	pending := formatPhoneDeviceLabel(phonemic.Device{DeviceID: "0123456789abcdef0123456789abcdef", DeviceName: "iPhone 17", Status: phonemic.Pending}, msg)
+	if approved != "iPhone 17 · cdef" || pending != "iPhone 17 · 89abcdef" {
+		t.Fatalf("approved=%q pending=%q", approved, pending)
+	}
+}
+
 type accessPhone struct {
 	*fakePhoneMicService
 	device phonemic.Device

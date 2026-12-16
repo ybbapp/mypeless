@@ -45,6 +45,17 @@ test('snapshot normalizes devices, counts and missing or invalid pending fields'
   assert.equal(state.isRequester, false);
 });
 
+test('duplicate device names get short IDs, extending when four digit suffixes collide', () => {
+  const result = handleControlMessage(initialControlState(), {
+    type: 'control-state', isController: true,
+    devices: [
+      { deviceId: 'device-a3f2', deviceName: 'iPhone 17' },
+      { deviceId: 'device-b3f2', deviceName: 'iPhone 17' },
+    ],
+  }, 0).state;
+  assert.deepEqual(result.devices.map(device => device.deviceName), ['iPhone 17 · a3f2', 'iPhone 17 · b3f2']);
+});
+
 test('request and cancel follow host snapshots, using a local deadline without granting control', () => {
   const idle = deriveControlBanner(observer, 0);
   assert.equal(idle.text, '当前由 iPhone 控制（共 2 台设备在线）');
@@ -69,7 +80,7 @@ test('only the owner can yield, only the requester can cancel, and takeover need
   const request = { ...snapshot, pendingRequest: { ...pendingRequest, remainingMs: 1450 } };
   const owner = handleControlMessage(initialControlState(), { ...request, isController: true }, 500).state;
   const banner = deriveControlBanner(owner, 500);
-  assert.equal(banner.text, 'Safari 正在请求控制，2 秒后自动切换');
+  assert.equal(banner.text, 'Safari · dev-b 正在请求控制，2 秒后自动切换');
   assert.equal(banner.nextTick, 450);
   assert.deepEqual(banner.command, { type: 'yield-control' });
   const other = handleControlMessage(observer, request, 500).state;

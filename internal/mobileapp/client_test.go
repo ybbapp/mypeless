@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 )
@@ -39,11 +40,45 @@ func TestSignedOffer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	offer := signedOffer(key, "challenge", "sdp\r\n")
+	offer := signedOffer(key, "challenge", "sdp\r\n", "Mypeless test")
 	signature, err := base64.StdEncoding.DecodeString(offer.Signature)
 	payload := "mypeless-lan-v1\nchallenge\n" + offer.DeviceID + "\n" + offer.DeviceName + "\nsdp\r\n"
 	if err != nil || offer.PublicKey != base64.StdEncoding.EncodeToString(public) || !ed25519.Verify(public, []byte(payload), signature) || ed25519.Verify(public, []byte(payload+"!"), signature) {
 		t.Fatal("invalid signature")
+	}
+}
+
+func TestSanitizeDeviceName(t *testing.T) {
+	if got := sanitizeDeviceName("  Foo\r\n\x00  Bar\t Baz "); got != "Foo Bar Baz" {
+		t.Fatalf("cleaned name %q", got)
+	}
+	got := sanitizeDeviceName(strings.Repeat("界", 100))
+	if len(got) > 256 || !utf8.ValidString(got) {
+		t.Fatalf("invalid truncated name: bytes=%d", len(got))
+	}
+}
+
+func TestDeviceNameDisambiguation(t *testing.T) {
+	got := formatDeviceNames([]string{"iPhone 17", "iPhone 17"}, []string{"001122a3f2", "998877b3f2"})
+	if got[0] != "iPhone 17 · a3f2" || got[1] != "iPhone 17 · b3f2" {
+		t.Fatal(got)
+	}
+	got = formatDeviceNames([]string{"Phone", "Phone"}, []string{"aa11a3f2", "bb22a3f2"})
+	if got[0] != "Phone · 11a3f2" || got[1] != "Phone · 22a3f2" {
+		t.Fatal(got)
+	}
+}
+
+func TestAndroidBrandModel(t *testing.T) {
+	for _, sample := range []struct{ brand, model, want string }{
+		{"Google", "google Pixel 9", "google Pixel 9"},
+		{"Samsung", "SM-S938B", "Samsung SM-S938B"},
+		{"", "Pixel", "Pixel"},
+		{"", "", "Android"},
+	} {
+		if got := androidBrandModel(sample.brand, sample.model); got != sample.want {
+			t.Fatalf("%q + %q = %q", sample.brand, sample.model, got)
+		}
 	}
 }
 

@@ -624,12 +624,23 @@ func formatPhoneDeviceLabel(device phonemic.Device, msg func(string, ...any) str
 	} else if name == "" {
 		name = device.DeviceID
 	} else {
-		name += " · " + device.DeviceID
+		if device.Status == phonemic.Pending {
+			name += " · " + shortPhoneDeviceID(device.DeviceID, 8)
+		} else {
+			name += " · " + shortPhoneDeviceID(device.DeviceID, 4)
+		}
 	}
 	if device.IP != "" {
 		name += " · " + device.IP
 	}
 	return name
+}
+
+func shortPhoneDeviceID(id string, digits int) string {
+	if len(id) <= digits {
+		return id
+	}
+	return id[len(id)-digits:]
 }
 
 func renderPhoneDevices(s *appState, msg func(string, ...any) string, access phoneAccess) {

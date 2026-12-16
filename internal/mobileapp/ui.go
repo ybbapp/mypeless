@@ -413,8 +413,19 @@ func (remote *app) preferences() {
 	}
 	remote.imeSettings()
 	ui.Text("贴耳自动息屏并切近场收音，拿开自动亮屏并切回开放拾音，保持电脑端实时逐字字幕。").Style(s.TextColor(s.Palette.TextMuted), s.FontSize(12))
-	for _, device := range remote.control.Devices {
-		ui.Text("●  " + device.DeviceName).Style(s.FontSize(13))
+	names, ids := make([]string, len(remote.control.Devices)), make([]string, len(remote.control.Devices))
+	for i, device := range remote.control.Devices {
+		names[i], ids[i] = device.DeviceName, device.DeviceID
+	}
+	labels := formatDeviceNames(names, ids)
+	for i := range remote.control.Devices {
+		name := names[i]
+		if name == "" { name = ids[i] }
+		label := labels[i]
+		if label == "" {
+			label = name
+		}
+		ui.Text("●  " + label).Style(s.FontSize(13))
 	}
 }
 

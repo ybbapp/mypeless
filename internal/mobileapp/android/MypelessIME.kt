@@ -165,7 +165,7 @@ class MypelessIME : InputMethodService() {
     }
 
     private fun request(config: JSONObject, app: String, before: String, audio: ByteArray?): String {
-        val device = Build.MODEL
+        val device = mypelessDeviceName(this)
         val endpoint = if (audio == null) "polish" else
             "dictate?format=pcm16&scene=auto&appName=${Uri.encode(app)}&deviceName=${Uri.encode(device)}"
         val url = URL("http", config.getString("ip"), config.getInt("computePort"), "/api/compute/$endpoint")

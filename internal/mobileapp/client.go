@@ -151,9 +151,12 @@ func identity() (ed25519.PrivateKey, error) {
 	return cachedIdentity, nil
 }
 
-func signedOffer(key ed25519.PrivateKey, challenge, sdp string) signal {
+func signedOffer(key ed25519.PrivateKey, challenge, sdp, deviceName string) signal {
 	public := key.Public().(ed25519.PublicKey)
-	msg := signal{Type: "offer", SDP: sdp, DeviceID: hex.EncodeToString(public[:16]), DeviceName: "Mypeless " + runtime.GOOS, PublicKey: base64.StdEncoding.EncodeToString(public)}
+	msg := signal{Type: "offer", SDP: sdp, DeviceID: hex.EncodeToString(public[:16]), DeviceName: sanitizeDeviceName(deviceName), PublicKey: base64.StdEncoding.EncodeToString(public)}
+	if msg.DeviceName == "" {
+		msg.DeviceName = "Mypeless " + runtime.GOOS
+	}
 	payload := strings.Join([]string{protocol, challenge, msg.DeviceID, msg.DeviceName, sdp}, "\n")
 	msg.Signature = base64.StdEncoding.EncodeToString(ed25519.Sign(key, []byte(payload)))
 	return msg
@@ -510,7 +513,11 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 			offerMu.Lock()
 			offerSent = true
 			offerMu.Unlock()
-			err = writeSignal(signedOffer(key, message.Challenge, connection.LocalDescription().SDP))
+			deviceName := ""
+			if runtime.GOOS == "ios" || runtime.GOOS == "android" {
+				deviceName = platformDeviceName()
+			}
+			err = writeSignal(signedOffer(key, message.Challenge, connection.LocalDescription().SDP, deviceName))
 		case "answer":
 			err = connection.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: message.SDP})
 			for _, candidate := range pending {

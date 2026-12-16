@@ -515,6 +515,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     func call(_ method: String, _ args: [String: Any], _ reply: @escaping PluginReply) {
         do {
             switch method {
+            case "deviceName": reply(.success(["name": mypelessDeviceName()]))
             case "saveIMEConfig": try saveIMEConfig(args)
             case "loadIMEConfig": return reply(.success(loadIMEConfig()))
             case "keyboardStatus": return reply(.success(keyboardStatus()))

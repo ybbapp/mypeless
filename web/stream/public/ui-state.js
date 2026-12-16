@@ -451,6 +451,22 @@ export function handleControlMessage(state, message, now) {
     }));
   const controllerDeviceId = text(message.controllerDeviceId) || devices.find(device => device.isController)?.deviceId || '';
   const deviceName = id => devices.find(device => device.deviceId === id)?.deviceName || '其他设备';
+  const disambiguate = entries => {
+    const counts = new Map();
+    entries.forEach(item => counts.set(item.deviceName, (counts.get(item.deviceName) || 0) + 1));
+    return entries.map(item => {
+      if (!item.deviceName || counts.get(item.deviceName) < 2) return item;
+      const id = item.deviceId;
+      let size = 4;
+      while (size < id.length) {
+        const suffix = id.slice(-size);
+        if (!entries.some(other => other !== item && other.deviceName === item.deviceName && other.deviceId.slice(-size) === suffix)) break;
+        size += 2;
+      }
+      return { ...item, deviceName: `${item.deviceName} · ${id.slice(-Math.min(size, id.length))}` };
+    });
+  };
+  const uniqueDevices = disambiguate(devices);
   const pending = message.pendingRequest;
   let pendingRequest = null;
   if (text(pending?.deviceId) && Number.isFinite(pending.remainingMs)) {
@@ -458,7 +474,7 @@ export function handleControlMessage(state, message, now) {
     const remainingMs = Math.max(0, Math.min(totalMs, pending.remainingMs));
     const deviceId = text(pending.deviceId);
     pendingRequest = {
-      deviceId, deviceName: text(pending.deviceName) || deviceName(deviceId),
+      deviceId, deviceName: disambiguate([{ deviceId, deviceName: text(pending.deviceName) || deviceName(deviceId), isController: false }, ...uniqueDevices])[0].deviceName,
       totalMs, remainingMs, expiresAt: now + remainingMs,
     };
   }
@@ -468,7 +484,7 @@ export function handleControlMessage(state, message, now) {
       isRequester: !message.isController && message.isRequester === true && Boolean(pendingRequest),
       controllerDeviceId, controllerName: text(message.controllerName) || deviceName(controllerDeviceId),
       connectedCount: Math.max(1, devices.length, Number.isSafeInteger(message.connectedCount) ? message.connectedCount : 0),
-      devices, pendingRequest,
+      devices: uniqueDevices, pendingRequest,
     },
     notice: !state.isController && message.isController ? '已接管控制权' : '',
   };

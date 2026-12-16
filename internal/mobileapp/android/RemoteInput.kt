@@ -62,6 +62,7 @@ class RemoteInput : MyGoPlugin {
     override fun call(method: String, args: JSONObject, reply: PluginReply) {
         try {
             when (method) {
+                "deviceName" -> return reply.success(JSONObject().put("name", mypelessDeviceName(PluginHost.context)))
                 "saveIMEConfig" -> saveIMEConfig(args)
                 "loadIMEConfig" -> return reply.success(loadIMEConfig())
                 "keyboardStatus" -> return reply.success(keyboardStatus())
