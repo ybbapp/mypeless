@@ -35,7 +35,7 @@ export const REMOTE_ANSI_KEYS = Object.freeze([
 ]);
 
 const ALLOWED_KEY_SET = new Set([...REMOTE_SPECIAL_KEYS, ...REMOTE_ANSI_KEYS]);
-const DICTATION_ACTIONS = new Set(['start', 'stop', 'cancel', 'skip-polish', 'quick-commit']);
+const DICTATION_ACTIONS = new Set(['start', 'stop', 'cancel', 'skip-polish']);
 const MEDIA_ACTIONS = new Set(['play-pause', 'vol-up', 'vol-down', 'mute']);
 const MOUSE_BUTTONS = new Set(['left', 'right']);
 
@@ -455,7 +455,6 @@ export function deriveDictationControls({
     return {
       primary: { label: '停止', action: 'stop', tone: 'recording', disabled: false },
       showCancel: true,
-      showQuickCommit: true,
       showCaptionSkipPolish,
     };
   }
@@ -463,7 +462,6 @@ export function deriveDictationControls({
     return {
       primary: { label: '转写中…', action: null, tone: 'busy', disabled: true },
       showCancel: true,
-      showQuickCommit: false,
       showCaptionSkipPolish,
     };
   }
@@ -472,14 +470,12 @@ export function deriveDictationControls({
       return {
         primary: { label: '润色中…', action: null, tone: 'busy', disabled: true },
         showCancel: true,
-        showQuickCommit: false,
         showCaptionSkipPolish: false,
       };
     }
     return {
       primary: { label: '跳过润色', action: 'skip-polish', tone: 'ai', disabled: false },
       showCancel: true,
-      showQuickCommit: false,
       showCaptionSkipPolish: true,
     };
   }
@@ -487,14 +483,12 @@ export function deriveDictationControls({
     return {
       primary: { label: '输入中…', action: null, tone: 'busy', disabled: true },
       showCancel: false,
-      showQuickCommit: false,
       showCaptionSkipPolish,
     };
   }
   return {
     primary: { label: '语音输入', action: 'start', tone: 'idle', disabled: false },
     showCancel: false,
-    showQuickCommit: false,
     showCaptionSkipPolish,
   };
 }

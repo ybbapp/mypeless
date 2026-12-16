@@ -228,7 +228,7 @@ func TestLivePolishSingleFlight(t *testing.T) {
 	waitForSnapshot(t, sub, func(snap domain.AppSnapshot) bool {
 		return snap.Capsule.LiveRevision != nil && snap.Capsule.LiveRevision.Revision == 2 && snap.Capsule.PartialText == final
 	})
-	if err := ctrl.QuickCommit(t.Context()); err != nil {
+	if err := ctrl.StopRecording(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if state := awaitPhase(t, sub, domain.CapsuleSuccess); state.LiveRevision != nil {
@@ -240,7 +240,9 @@ func TestLivePolishSingleFlight(t *testing.T) {
 	}
 	native.mu.Lock()
 	defer native.mu.Unlock()
-	if len(native.injections) != 1 || native.injections[0].Text != final {
+	// Stop no longer reuses the live draft. The final transcript is polished normally.
+	raw := first + extra + delta + "改成九点"
+	if len(native.injections) != 1 || native.injections[0].Text != raw {
 		t.Fatal(native.injections)
 	}
 }

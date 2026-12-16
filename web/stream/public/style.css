@@ -2029,27 +2029,6 @@ html.remote-active .page-header {
   min-width: 0;
 }
 
-.caption-quick-btn {
-  appearance: none;
-  border: 1px solid var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent);
-  border-radius: var(--radius-pill);
-  padding: 0.22rem 0.58rem;
-  font: inherit;
-  font-size: 0.75rem;
-  font-weight: 600;
-  line-height: 1.25;
-  cursor: pointer;
-  white-space: nowrap;
-  touch-action: manipulation;
-  -webkit-tap-highlight-color: transparent;
-}
-
-.caption-quick-btn:active {
-  transform: scale(0.95);
-}
-
 .caption-skip-btn {
   appearance: none;
   border: 1px solid var(--ai-border);
@@ -3189,17 +3168,6 @@ html.remote-active .page-header {
   box-shadow: none;
 }
 
-.dictation-quick-commit-btn {
-  flex: 1.2 1 0;
-  min-width: 0;
-  background: var(--accent);
-  border-color: transparent;
-  color: var(--accent-text);
-  padding-inline: 0.55rem;
-  font-size: 0.88rem;
-  box-shadow: 0 3px 12px var(--accent-soft);
-}
-
 .dictation-cancel-btn {
   background: var(--danger-soft);
   border-color: var(--danger-border);
@@ -3219,11 +3187,6 @@ html.remote-active .page-header {
 
 .enter-btn:active {
   background: var(--key-bg-active);
-}
-
-.core-actions[data-quick-commit="true"] .enter-btn {
-  flex: 0 0 3.4rem;
-  padding-inline: 0;
 }
 
 /* Layer 3: Fallback Virtual Keyboard & Multiline Composer */

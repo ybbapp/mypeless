@@ -64,12 +64,6 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 			}()
 		}
 
-		quickCommit := func() {
-			go func() {
-				_ = ctrl.QuickCommit(context.Background())
-			}()
-		}
-
 		cycleLanguage := func() {
 			go func() {
 				_ = ctrl.CycleSTTLanguage(context.Background())
@@ -150,7 +144,7 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 							case domain.CapsuleIdle:
 								renderCapsuleIdle(tr, snapSig, lang, startRecording)
 							case domain.CapsuleListening:
-								renderCapsuleListening(tr, snapSig, levels, lang, cycleLanguage, quickCommit, cancelRecording)
+								renderCapsuleListening(tr, snapSig, levels, lang, cycleLanguage, cancelRecording)
 							case domain.CapsuleTranscribing:
 								renderCapsuleTranscribing(tr, snapSig, lang, cancelRecording)
 							case domain.CapsulePolishing:
@@ -275,7 +269,6 @@ func renderCapsuleListening(
 	levels *ui.Signal[[]float32],
 	lang func() domain.Language,
 	onCycleLang func(),
-	onQuickCommit func(),
 	onCancel func(),
 ) {
 	modeAccent := func() style.Color {
@@ -399,10 +392,6 @@ func renderCapsuleListening(
 			tagBg:           func() style.Color { return colorLiveTagBg },
 			tagBdr:          func() style.Color { return style.Transparent },
 			tagFg:           func() style.Color { return colorLiveTagText },
-			actionKeycap:    "2× Space",
-			actionText:      func() string { return tr.T(lang(), "capsule.quickCommit") },
-			actionLabel:     func() string { return tr.T(lang(), "capsule.quickCommitHint") },
-			onAction:        onQuickCommit,
 			modelFn:         func() (string, bool) { return resolveCapsuleModelBadge(snapSig.Get()) },
 			textFn:          func() string { return snapSig.Get().Capsule.PartialText },
 			textCol:         func() style.Color { return style.Palette.Text },
@@ -672,10 +661,6 @@ type transcriptPaneSpec struct {
 	tagBdr          func() style.Color
 	tagFg           func() style.Color
 	tagSparkle      func() bool
-	actionKeycap    string
-	actionText      func() string
-	actionLabel     func() string
-	onAction        func()
 	modelFn         func() (label string, isAI bool)
 	textFn          func() string
 	textCol         func() style.Color
@@ -742,7 +727,7 @@ func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
 			style.Justify(style.SpaceBetween),
 			style.Gap(8),
 		).Children(func() {
-			// Left status badge + optional quick-commit shortcut chip.
+			// Left status badge.
 			ui.Row().Style(
 				style.Direction(style.Horizontal),
 				style.Align(style.Center),
@@ -781,53 +766,6 @@ func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
 						}),
 					)
 				})
-
-				if spec.onAction != nil && spec.actionText != nil {
-					ui.ButtonBase().
-						Label(spec.actionLabel).
-						OnClick(spec.onAction).
-						Style(
-							style.Direction(style.Horizontal),
-							style.Align(style.Center),
-							style.Gap(4),
-							style.Padding(1, 6, 1, 4),
-							style.Radius(6),
-							style.Background(colorChipBg),
-							style.BorderWidth(1),
-							style.BorderColor(colorChipBorder),
-							style.Cursor(style.CursorPointer),
-							style.Hover(style.Background(colorChipHover)),
-							style.Pressed(style.Background(colorChipPressed)),
-							style.NoShrink(true),
-						).
-						Children(func() {
-							if spec.actionKeycap != "" {
-								ui.Box().Style(
-									style.Padding(0, 4),
-									style.Radius(4),
-									style.Background(colorKeycapBg),
-									style.BorderWidth(1),
-									style.BorderColor(colorKeycapBorder),
-									style.NoShrink(true),
-								).Children(func() {
-									ui.Text(spec.actionKeycap).Style(
-										style.FontSize(9.5),
-										style.FontWeight(style.Semibold),
-										style.TextColor(style.Palette.Text),
-										style.NoWrap(true),
-										style.MaxLines(1),
-									)
-								})
-							}
-							ui.Text(spec.actionText).Style(
-								style.FontSize(10),
-								style.FontWeight(style.Medium),
-								style.TextColor(style.Palette.TextMuted),
-								style.NoWrap(true),
-								style.MaxLines(1),
-							)
-						})
-				}
 			})
 
 			// Right compact model info badge (AI model preferred, STT model fallback).

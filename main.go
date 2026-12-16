@@ -473,7 +473,9 @@ func phoneDictation(ctrl domain.Controller) func(context.Context, domain.RemoteD
 		case domain.RemoteSkipPolish:
 			return ctrl.SkipPolish(ctx)
 		case domain.RemoteQuickCommit:
-			return ctrl.QuickCommit(ctx)
+			// Older Web/App clients still send quick-commit. Treat it as a normal stop
+			// so they keep working after the immediate-commit shortcut is removed.
+			return ctrl.StopRecording(ctx)
 		default:
 			return domain.ErrInvalidConfig
 		}

@@ -18,11 +18,11 @@ type eventTap interface {
 type openTap func(context.Context, func(keyEvent) bool, func()) (eventTap, error)
 
 type manager struct {
-	mu                 sync.Mutex
-	open               openTap
-	session            *session
-	polishSkipEnabled  bool
-	quickCommitEnabled bool
+	mu                     sync.Mutex
+	open                   openTap
+	session                *session
+	polishSkipEnabled      bool
+	recordingCancelEnabled bool
 }
 
 type session struct {
@@ -59,7 +59,7 @@ func (m *manager) Start(ctx context.Context, config domain.HotkeyConfig) error {
 		stop: make(chan struct{}), done: make(chan struct{}), events: make(chan domain.HotkeyEvent),
 	}
 	s.state.polishSkipEnabled = m.polishSkipEnabled
-	s.state.quickCommitEnabled = m.quickCommitEnabled
+	s.state.recordingCancelEnabled = m.recordingCancelEnabled
 	s.tap, err = m.open(ctx, s.handle, s.reset)
 	if err != nil {
 		return err
@@ -70,7 +70,7 @@ func (m *manager) Start(ctx context.Context, config domain.HotkeyConfig) error {
 	}
 	m.session = s
 	m.polishSkipEnabled = false
-	m.quickCommitEnabled = false
+	m.recordingCancelEnabled = false
 	go s.deliver()
 	return nil
 }
@@ -146,7 +146,7 @@ func (s *session) reset() {
 	s.enqueue(s.state.cancel(time.Now()))
 	state := newMatcher(s.state.bindings)
 	state.polishSkipEnabled = s.state.polishSkipEnabled
-	state.quickCommitEnabled = s.state.quickCommitEnabled
+	state.recordingCancelEnabled = s.state.recordingCancelEnabled
 	s.state = state
 }
 
@@ -206,20 +206,17 @@ func (m *manager) SetPolishSkipEnabled(enabled bool) {
 	}
 }
 
-// SetQuickCommitEnabled arms or disarms the double-tap plain Space shortcut
-// that commits the current live transcript immediately during recording.
-func (m *manager) SetQuickCommitEnabled(enabled bool) {
+// SetRecordingCancelEnabled lets Esc cancel a recording that was not started
+// by a Mac hotkey (phone remote or an in-app button). It does not intercept Space.
+func (m *manager) SetRecordingCancelEnabled(enabled bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if s := m.session; s != nil {
 		s.mu.Lock()
-		s.state.quickCommitEnabled = enabled
-		if !enabled {
-			s.state.resetQuickCommit()
-		}
+		s.state.recordingCancelEnabled = enabled
 		s.mu.Unlock()
 	} else {
-		m.quickCommitEnabled = enabled
+		m.recordingCancelEnabled = enabled
 	}
 }
 
@@ -236,7 +233,6 @@ func (m *manager) ResetActive() {
 		s.state.stopTap = false
 		s.state.doubleTapStarting = false
 		s.state.swallowFn = false
-		s.state.resetQuickCommit()
 		s.mu.Unlock()
 	}
 }

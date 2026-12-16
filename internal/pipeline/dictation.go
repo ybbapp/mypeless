@@ -19,7 +19,7 @@ import (
 )
 
 // Each startup owns its pending commands until the recording is published.
-type recordingStart struct{ stop, quick, cancel bool }
+type recordingStart struct{ stop, cancel bool }
 
 type recordingSession struct {
 	usage             usageBatch
@@ -46,8 +46,8 @@ type hotkeyActiveResetter interface {
 	ResetActive()
 }
 
-type hotkeyQuickCommitter interface {
-	SetQuickCommitEnabled(bool)
+type hotkeyRecordingCanceller interface {
+	SetRecordingCancelEnabled(bool)
 }
 
 func (c *Controller) resetHotkeyActive() {
@@ -56,9 +56,9 @@ func (c *Controller) resetHotkeyActive() {
 	}
 }
 
-func (c *Controller) setQuickCommitEnabled(enabled bool) {
-	if qc, ok := c.deps.Hotkeys.(hotkeyQuickCommitter); ok {
-		qc.SetQuickCommitEnabled(enabled)
+func (c *Controller) setRecordingCancelEnabled(enabled bool) {
+	if rc, ok := c.deps.Hotkeys.(hotkeyRecordingCanceller); ok {
+		rc.SetRecordingCancelEnabled(enabled)
 	}
 }
 
@@ -213,7 +213,7 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 			rec.stream = c.startDictationStream(rec, streaming, samples)
 		}
 	}
-	c.setQuickCommitEnabled(true)
+	c.setRecordingCancelEnabled(true)
 	c.publishLocked()
 	c.mu.Unlock()
 	c.refreshModels(settings.LLM)
@@ -224,7 +224,7 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 		c.runLevelsLoop(levelsCtx, rec, levelsCh)
 	}()
 	if pending.stop {
-		return c.stopRecording(context.Background(), pending.quick, rec)
+		return c.stopRecording(context.Background(), rec)
 	}
 
 	return nil
@@ -233,23 +233,14 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 // StopRecording stops audio capture and runs transcription,
 // polishing/translation, injection, and history persistence asynchronously.
 func (c *Controller) StopRecording(ctx context.Context) error {
-	return c.stopRecording(ctx, false, nil)
+	return c.stopRecording(ctx, nil)
 }
 
-// QuickCommit stops recording immediately and commits the current live preview
-// text directly into the AI polish/translation and injection pipeline without
-// waiting for batch STT re-transcription. If no live preview text is available
-// yet, it falls back to standard transcription.
-func (c *Controller) QuickCommit(ctx context.Context) error {
-	return c.stopRecording(ctx, true, nil)
-}
-
-func (c *Controller) stopRecording(ctx context.Context, quickCommit bool, expected *recordingSession) error {
+func (c *Controller) stopRecording(ctx context.Context, expected *recordingSession) error {
 	c.mu.Lock()
 	rec := c.rec
 	if start := c.recStarting; !c.stopped && expected == nil && rec == nil && start != nil && !c.procActive {
 		start.stop = true
-		start.quick = start.quick || quickCommit
 		c.mu.Unlock()
 		return nil
 	}
@@ -267,7 +258,7 @@ func (c *Controller) stopRecording(ctx context.Context, quickCommit bool, expect
 	defer c.workersWg.Done()
 	c.mu.Unlock()
 
-	c.setQuickCommitEnabled(false)
+	c.setRecordingCancelEnabled(false)
 	c.resetHotkeyActive()
 	if delay := c.deps.TailDrainDelay; delay > 0 {
 		select {
@@ -336,7 +327,7 @@ func (c *Controller) stopRecording(ctx context.Context, quickCommit bool, expect
 		defer c.workersWg.Done()
 		defer procCancel()
 		defer rec.stream.cancel()
-		c.runDictationPipeline(procCtx, procGen, rec, buf, quickCommit)
+		c.runDictationPipeline(procCtx, procGen, rec, buf)
 	}()
 
 	return nil
@@ -402,7 +393,7 @@ func (c *Controller) cancelRecordingLocked() error {
 		procCancel()
 	}
 	if rec != nil {
-		c.setQuickCommitEnabled(false)
+		c.setRecordingCancelEnabled(false)
 		c.resetHotkeyActive()
 		rec.stream.cancel()
 	}
@@ -426,7 +417,7 @@ func (c *Controller) runLevelsLoop(ctx context.Context, rec *recordingSession, l
 	defer func() {
 		close(rec.levelsDone)
 		if ctx.Err() == nil {
-			_ = c.stopRecording(context.Background(), false, rec)
+			_ = c.stopRecording(context.Background(), rec)
 		}
 	}()
 
@@ -456,7 +447,7 @@ func (c *Controller) runLevelsLoop(ctx context.Context, rec *recordingSession, l
 		c.workersWg.Add(1)
 		go func() {
 			defer c.workersWg.Done()
-			_ = c.stopRecording(context.Background(), false, rec)
+			_ = c.stopRecording(context.Background(), rec)
 		}()
 	}
 
@@ -553,7 +544,6 @@ func (c *Controller) runDictationPipeline(
 	procGen uint64,
 	rec *recordingSession,
 	buf domain.AudioBuffer,
-	quickCommit bool,
 ) {
 	mode, target, settings := rec.mode, rec.target, rec.settings
 	defer c.finishUsage(rec, 0)
@@ -640,10 +630,6 @@ func (c *Controller) runDictationPipeline(
 
 	rawText := trans.Text
 	processedText := rawText
-	reuseLive := quickCommit && rec.live != nil && rec.live.draft != "" && strings.TrimSpace(rec.live.appliedRaw) == rawText
-	if reuseLive {
-		processedText = rec.live.draft
-	}
 	c.mu.Lock()
 	if !c.procActive || c.procGen != procGen {
 		c.mu.Unlock()
@@ -708,8 +694,6 @@ func (c *Controller) runDictationPipeline(
 		llmProvider = settings.LLM.Provider
 		sceneID = string(domain.SceneTranslation)
 		sceneName = "Translation"
-	} else if reuseLive {
-		llmProvider = settings.LLM.Provider
 	} else if settings.AutoPolish && llmAvailable {
 		resolvedScene, combinedInst := c.resolvePolish(procCtx, target, settings)
 

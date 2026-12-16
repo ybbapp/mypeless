@@ -28,7 +28,7 @@ func (ctrl *phoneController) SkipPolish(context.Context) error { ctrl.command = 
 func TestPhoneDictation(t *testing.T) {
 	ctrl := new(phoneController)
 	run := phoneDictation(ctrl)
-	for action, want := range map[domain.RemoteDictationAction]string{"start": "ptt", "stop": "stop", "cancel": "cancel", "skip-polish": "skip"} {
+	for action, want := range map[domain.RemoteDictationAction]string{"start": "ptt", "stop": "stop", "cancel": "cancel", "skip-polish": "skip", "quick-commit": "stop"} {
 		if err := run(t.Context(), action); err != nil || ctrl.command != want {
 			t.Fatal(action, ctrl.command, err)
 		}

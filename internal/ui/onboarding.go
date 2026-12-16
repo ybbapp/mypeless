@@ -383,46 +383,8 @@ func renderOnboardingSTTAndHotkey(
 
 	mygoui.Divider()
 
-	// Quick Hotkey recorder & toggle
-	pttBinding, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
-	pttRecSig := mygoui.NewSignal(bindingToKeyShortcut(pttBinding))
-	toggleMode := mygoui.NewSignal(pttBinding.Toggle)
-
-	watchChange(pttRecSig.Get, func(ks mygoui.KeyShortcut) {
-		cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
-		if ks.IsZero() && bindingToKeyShortcut(cur).IsZero() {
-			return
-		}
-		next, ok := keyShortcutToBinding(ks, domain.HotkeyPTT, cur.Toggle)
-		if !ok {
-			return
-		}
-		next.DoubleTap = cur.DoubleTap
-		next.DoubleTapHold = cur.DoubleTapHold
-		s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
-			cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, next)
-			return cfg
-		})
-		s.settingsDirty.Set(true)
-	})
-	watchChange(toggleMode.Get, func(tog bool) {
-		s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
-			b, _ := findHotkeyBinding(cfg.Hotkeys, domain.HotkeyPTT)
-			if b.Key == "" && len(b.Modifiers) == 0 {
-				b.Modifiers = []domain.HotkeyModifier{domain.ModifierFn}
-			}
-			b.Toggle = tog
-			if tog {
-				b.DoubleTap = false
-				b.DoubleTapHold = false
-			}
-			cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, b)
-			return cfg
-		})
-		s.settingsDirty.Set(true)
-	})
-
-	mygoui.Column().Style(style.Gap(8)).Children(func() {
+	// Same shortcut editor as Settings, without the settings card shell.
+	mygoui.Column().Style(style.Gap(10)).Children(func() {
 		mygoui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
 			mygoui.Text(t(s.tr, lang, "settings.dictationHotkey")).Style(style.FontSize(13), style.FontWeight(style.Medium))
 			reactiveStatusBadge(func() string {
@@ -430,60 +392,7 @@ func renderOnboardingSTTAndHotkey(
 				return formatHotkeyBinding(b)
 			}, func() badgeTone { return toneAccent })
 		})
-		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
-			mygoui.ShortcutRecorder(pttRecSig).
-				Label("Onboarding Dictation Shortcut").
-				Style(style.Width(210))
-			mygoui.Button("Fn").Style(style.Padding(5, 10)).OnClick(func() {
-				cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
-				s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
-					cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, domain.HotkeyBinding{
-						Mode:          domain.HotkeyPTT,
-						Modifiers:     []domain.HotkeyModifier{domain.ModifierFn},
-						Toggle:        cur.Toggle,
-						DoubleTap:     cur.DoubleTap,
-						DoubleTapHold: cur.DoubleTapHold,
-					})
-					return cfg
-				})
-				pttRecSig.Set(mygoui.KeyShortcut{})
-				s.settingsDirty.Set(true)
-			})
-			mygoui.Button("Control").Style(style.Padding(5, 10)).OnClick(func() {
-				cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
-				s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
-					cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, domain.HotkeyBinding{
-						Mode:          domain.HotkeyPTT,
-						Modifiers:     []domain.HotkeyModifier{domain.ModifierControl},
-						Toggle:        cur.Toggle,
-						DoubleTap:     cur.DoubleTap,
-						DoubleTapHold: cur.DoubleTapHold,
-					})
-					return cfg
-				})
-				pttRecSig.Set(mygoui.KeyShortcut{})
-				s.settingsDirty.Set(true)
-			})
-			mygoui.Button(trBi(lang, "Right ⌥", "右 ⌥")).Style(style.Padding(5, 10)).OnClick(func() {
-				cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
-				s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
-					cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, domain.HotkeyBinding{
-						Mode:          domain.HotkeyPTT,
-						Key:           "AltRight",
-						Toggle:        cur.Toggle,
-						DoubleTap:     cur.DoubleTap,
-						DoubleTapHold: cur.DoubleTapHold,
-					})
-					return cfg
-				})
-				pttRecSig.Set(mygoui.KeyShortcut{})
-				s.settingsDirty.Set(true)
-			})
-		})
-		mygoui.Row().Style(style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
-			mygoui.Text(t(s.tr, lang, "settings.toggleOnOff")).Style(mutedTextStyle)
-			mygoui.Switch(toggleMode, "").Label(t(s.tr, lang, "settings.toggleOnOff"))
-		})
+		renderDictationHotkeyControls(s, lang)
 	})
 }
 

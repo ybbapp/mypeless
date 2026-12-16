@@ -320,21 +320,21 @@ func TestSendCaption(t *testing.T) {
 	})
 	loop.send(t, signalMessage{Type: "ready"})
 	loop.negotiate(t, phone)
-	want := `{"type":"caption","phase":"listening","mode":"ptt","partialText":"` + tail + `","aiModel":"chat","aiProvider":"local","sttModel":"Apple Speech","autoPolish":true}`
+	want := `{"type":"caption","phase":"listening","mode":"ptt","partialText":"` + tail + `","aiModel":"chat","aiProvider":"local","sttModel":"Apple Speech","autoPolish":true,"canSkipPolish":false}`
 	if msg := receive(t, loop.ctx, messages); msg != want {
 		t.Fatalf("incorrect caption replay (length %d)", len(msg))
 	}
 	if err := loop.svc.SendCaption(CaptionUpdate{Phase: "polishing", PartialText: "raw", PolishedText: "discarded" + tail}); err != nil {
 		t.Fatal(err)
 	}
-	want = `{"type":"caption","phase":"polishing","partialText":"raw","polishedText":"` + tail + `"}`
+	want = `{"type":"caption","phase":"polishing","partialText":"raw","polishedText":"` + tail + `","canSkipPolish":false}`
 	if msg := receive(t, loop.ctx, messages); msg != want {
 		t.Fatalf("incorrect streamed caption (length %d)", len(msg))
 	}
 	if err := loop.svc.SendCaption(CaptionUpdate{Phase: "idle"}); err != nil {
 		t.Fatal(err)
 	}
-	if msg := receive(t, loop.ctx, messages); msg != `{"type":"caption","phase":"idle"}` {
+	if msg := receive(t, loop.ctx, messages); msg != `{"type":"caption","phase":"idle","canSkipPolish":false}` {
 		t.Fatalf("incorrect idle caption: %s", msg)
 	}
 }

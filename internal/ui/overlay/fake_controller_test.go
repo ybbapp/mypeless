@@ -120,13 +120,6 @@ func (f *fakeController) StopRecording(_ context.Context) error {
 	return nil
 }
 
-func (f *fakeController) QuickCommit(_ context.Context) error {
-	f.mu.Lock()
-	f.stopCalls++
-	f.mu.Unlock()
-	return nil
-}
-
 func (f *fakeController) CancelRecording(_ context.Context) error {
 	f.mu.Lock()
 	f.cancelCalls++

@@ -420,7 +420,9 @@ func (remote *app) preferences() {
 	labels := formatDeviceNames(names, ids)
 	for i := range remote.control.Devices {
 		name := names[i]
-		if name == "" { name = ids[i] }
+		if name == "" {
+			name = ids[i]
+		}
 		label := labels[i]
 		if label == "" {
 			label = name
@@ -628,12 +630,6 @@ func (remote *app) captionBar() {
 				ui.Text(func() string { remote.captionTick.Get(); return cap.badgeLabel() }).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.RGB(255, 255, 255)), s.TextAlign(s.Center), s.LineHeight(1.15), s.MaxLines(1))
 			})
 			ui.Text(func() string { remote.captionTick.Get(); return cap.modelLabel() }).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.Grow(1), s.MaxLines(1))
-			ui.Show(func() bool { remote.captionTick.Get(); return cap.phase == "listening" }, func() {
-				button("立即上屏", func() {
-					remote.pad.send(command{Type: "dictation", Action: "quick-commit"})
-					remote.pad.haptic.Success()
-				}).Style(s.Height(28), s.Basis(76), s.Grow(0), s.Radius(10), s.FontSize(12), s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
-			})
 			ui.Show(func() bool { remote.captionTick.Get(); return cap.canSkipPolish && cap.phase == "polishing" }, func() {
 				button("跳过润色", func() {
 					remote.pad.send(command{Type: "dictation", Action: "skip-polish"})
@@ -953,13 +949,7 @@ func (remote *app) actions() {
 			cap := remote.caption.Peek()
 			if remote.recording || (cap != nil && cap.Phase == "listening") {
 				iconButton("取消", "close", s.Palette.Text, func() { remote.stopVoice("cancel") }).Style(s.Height(58), s.Radius(20))
-				iconButton("停止", "stop", s.Hex("#dc2626"), func() { remote.stopVoice("stop") }).Style(s.Height(58), s.Radius(20))
-				ui.Row().Role(ui.RoleButton).Label("⚡立即上屏").OnClick(func() { remote.stopVoice("quick-commit") }).Style(
-					s.Grow(1.9), s.Basis(0), s.Height(58), s.Gap(6), s.Background(accent), s.Radius(20), s.Align(s.Center), s.Justify(s.Center),
-				).Children(func() {
-					ui.Box().Style(s.Width(18), s.Height(18)).Draw(func(p *ui.Painter, r ui.Rect) { drawIcon(p, r, "bolt", s.RGB(255, 255, 255)) })
-					ui.Text("上屏").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.RGB(255, 255, 255)), s.LineHeight(1.15))
-				})
+				iconButton("停止", "stop", s.Hex("#dc2626"), func() { remote.stopVoice("stop") }).Style(s.Height(58), s.Radius(20), s.Grow(1.4))
 			} else if remote.starting {
 				button("取消录音", func() { remote.stopVoice("cancel") }).Style(s.Height(58), s.Radius(20))
 			} else if cap != nil && cap.Phase == "polishing" && cap.CanSkipPolish {

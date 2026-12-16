@@ -197,10 +197,6 @@ func (f *fakeController) StopRecording(_ context.Context) error {
 	return nil
 }
 
-func (f *fakeController) QuickCommit(ctx context.Context) error {
-	return f.StopRecording(ctx)
-}
-
 func (f *fakeController) CancelRecording(_ context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -656,6 +652,88 @@ func TestOnboardingFlowAndSkip(t *testing.T) {
 
 	assertNoReactiveBugs(t, tt)
 	assertNoReactiveBugs(t, ttSkip)
+}
+
+func TestOnboardingHotkeyControlsMatchSettings(t *testing.T) {
+	ctrl := newFakeController(false)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	ctrl.snap.Settings.Theme = domain.ThemeLight
+	tr := &i18n.Translator{}
+	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageHome, nil)), 1040, 1200)
+
+	waitFor(t, tt, "welcome screen", func() bool {
+		return tt.HasText("下一步")
+	})
+	if err := tt.Click("下一步"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("下一步"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "onboarding speech step hotkey controls", func() bool {
+		return tt.HasText("开始听写") &&
+			tt.HasText("连按两下 Fn (Function) 键") &&
+			tt.HasText("说完停顿自动发送") &&
+			!tt.HasText("Record Shortcut") &&
+			!tt.HasText("点按模式（按一下开始，再按一下停止）") &&
+			!tt.HasText("2× Space") &&
+			!tt.HasText("听写中立即上屏")
+	})
+
+	if err := tt.Click("开始听写 Preset"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("连按两下 Control 键"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "onboarding preset switched to Control double-tap", func() bool {
+		return tt.HasText("2× ⌃")
+	})
+
+	if err := tt.Click("开始听写 Preset"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("自定义…"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "onboarding custom 4-mode selector visible", func() bool {
+		return tt.HasText("连按两下") &&
+			tt.HasText("按住说话") &&
+			tt.HasText("双击并按住") &&
+			tt.HasText("点按开关") &&
+			tt.HasText("Fn") &&
+			tt.HasText("Control") &&
+			tt.HasText("右 ⌥") &&
+			tt.HasText("清除")
+	})
+
+	if err := tt.Click("双击并按住"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "onboarding double-tap-hold selected", func() bool {
+		return tt.HasText("快速连按两下并在第二下按住说话")
+	})
+	if err := tt.Click("点按开关"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "onboarding tap toggle selected and auto-stop remains", func() bool {
+		return tt.HasText("按一下开始录音，再按一下结束并上屏") && tt.HasText("说完停顿自动发送")
+	})
+	if err := tt.Click("跳过"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "onboarding hotkey changes persisted", func() bool {
+		if !ctrl.Snapshot().Settings.OnboardingComplete {
+			return false
+		}
+		if len(ctrl.Snapshot().Settings.Hotkeys.Bindings) == 0 {
+			return false
+		}
+		b := ctrl.Snapshot().Settings.Hotkeys.Bindings[0]
+		return b.Toggle && !b.DoubleTap && !b.DoubleTapHold
+	})
+
+	assertNoReactiveBugs(t, tt)
 }
 
 func TestSidebarNavigationAndLanguageThemeSwitch(t *testing.T) {
@@ -1747,7 +1825,9 @@ func TestSettingsHotkeyDoubleTapHoldAndTrayIconToggle(t *testing.T) {
 	}
 	waitFor(t, tt, "Control double-tap badge and auto-stop desc shown", func() bool {
 		return tt.HasText("2× ⌃") &&
-			tt.HasText("2× Space") &&
+			!tt.HasText("2× Space") &&
+			!tt.HasText("听写中立即上屏") &&
+			tt.HasText("跳过润色直接上屏") &&
 			tt.HasText("已开启：说完停顿约 1.6 秒自动结束并上屏") &&
 			tt.HasText("你有未保存的更改")
 	})

@@ -1720,6 +1720,46 @@ func matchMacOSHotkeyPresetID(b domain.HotkeyBinding) string {
 }
 
 func renderSettingsPrimaryHotkeyCard(s *appState, lang domain.Language) {
+	pttLabel := t(s.tr, lang, "settings.dictationHotkey")
+	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10)).Children(func() {
+			mygoui.Column().Style(style.Gap(2), style.Grow(1), style.Width(0)).Children(func() {
+				mygoui.Text(pttLabel).Style(sectionTitleStyle)
+				mygoui.Text(t(s.tr, lang, "settings.hotkeyPrimaryDesc")).Style(mutedTextStyle)
+			})
+			reactiveStatusBadge(func() string {
+				b, _ := findHotkeyBinding(s.settingsDraft.Get().Hotkeys, domain.HotkeyPTT)
+				return formatHotkeyBinding(b)
+			}, func() badgeTone { return toneAccent })
+		})
+
+		renderDictationHotkeyControls(s, lang)
+
+		// Built-in controls: Esc cancels, Space skips polish. No live quick-commit shortcut.
+		mygoui.Row().Style(
+			subtleCardStyle,
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Gap(14),
+			style.Wrap(true),
+			style.Padding(8, 12),
+		).Children(func() {
+			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6)).Children(func() {
+				settingsKeycapBadge("Esc")
+				mygoui.Text(t(s.tr, lang, "settings.hotkeyEscShort")).Style(mutedTextStyle)
+			})
+			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6)).Children(func() {
+				settingsKeycapBadge("Space")
+				mygoui.Text(t(s.tr, lang, "settings.hotkeySpaceShort")).Style(mutedTextStyle)
+			})
+		})
+	})
+}
+
+// renderDictationHotkeyControls is the shared dictation shortcut editor used by
+// Settings and Onboarding. Callers supply their own heading; this does not draw
+// the settings card shell.
+func renderDictationHotkeyControls(s *appState, lang domain.Language) {
 	singleKeyPresets := []struct {
 		label string
 		key   string
@@ -1827,179 +1867,143 @@ func renderSettingsPrimaryHotkeyCard(s *appState, lang domain.Language) {
 		s.settingsDirty.Set(true)
 	})
 
-	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
-		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10)).Children(func() {
-			mygoui.Column().Style(style.Gap(2), style.Grow(1), style.Width(0)).Children(func() {
-				mygoui.Text(pttLabel).Style(sectionTitleStyle)
-				mygoui.Text(t(s.tr, lang, "settings.hotkeyPrimaryDesc")).Style(mutedTextStyle)
-			})
-			reactiveStatusBadge(func() string {
-				b, _ := findHotkeyBinding(s.settingsDraft.Get().Hotkeys, domain.HotkeyPTT)
-				return formatHotkeyBinding(b)
-			}, func() badgeTone { return toneAccent })
-		})
+	// Preset dropdown, custom recorder, 4-mode trigger, and silence auto-stop.
+	mygoui.Row().Style(
+		style.Direction(style.Horizontal),
+		style.Align(style.Center),
+		style.Justify(style.SpaceBetween),
+		style.Gap(12),
+		style.Wrap(true),
+	).Children(func() {
+		mygoui.Text(t(s.tr, lang, "settings.hotkey")).Style(style.FontSize(13), style.FontWeight(style.Medium))
+		mygoui.Select(presetSel, optionLabels(presetOpts)).Label(pttLabel + " Preset")
+	})
 
-		// Primary macOS System Dictation-aligned shortcut selector
-		mygoui.Row().Style(
-			style.Direction(style.Horizontal),
-			style.Align(style.Center),
-			style.Justify(style.SpaceBetween),
-			style.Gap(12),
-			style.Wrap(true),
-		).Children(func() {
-			mygoui.Text(t(s.tr, lang, "settings.hotkey")).Style(style.FontSize(13), style.FontWeight(style.Medium))
-			mygoui.Select(presetSel, optionLabels(presetOpts)).Label(pttLabel + " Preset")
-		})
+	// Expandable Custom shortcut panel (only shown when "Custom…" is selected)
+	mygoui.Show(isCustom.Get, func() {
+		mygoui.Column().Style(subtleCardStyle, style.Gap(12), style.Padding(12, 14)).Children(func() {
+			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+				mygoui.ShortcutRecorder(recSig).
+					Label(pttLabel + " Shortcut").
+					Validate(func(ks mygoui.KeyShortcut) error {
+						cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
+						cand, ok := keyShortcutToBinding(ks, domain.HotkeyPTT, cur.Toggle)
+						if !ok {
+							return fmt.Errorf("%s", trBi(lang, "Unsupported key", "不支持该按键"))
+						}
+						cand.DoubleTap = cur.DoubleTap
+						cand.DoubleTapHold = cur.DoubleTapHold
+						return validateShortcutForMode(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT, cand, lang)
+					}).
+					Style(style.Width(210))
 
-		// Expandable Custom shortcut panel (only shown when "Custom…" is selected)
-		mygoui.Show(isCustom.Get, func() {
-			mygoui.Column().Style(subtleCardStyle, style.Gap(12), style.Padding(12, 14)).Children(func() {
-				mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
-					mygoui.ShortcutRecorder(recSig).
-						Label(pttLabel + " Shortcut").
-						Validate(func(ks mygoui.KeyShortcut) error {
-							cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
-							cand, ok := keyShortcutToBinding(ks, domain.HotkeyPTT, cur.Toggle)
-							if !ok {
-								return fmt.Errorf("%s", trBi(lang, "Unsupported key", "不支持该按键"))
+				for _, preset := range singleKeyPresets {
+					pr := preset
+					mygoui.Button(pr.label).
+						Label(fmt.Sprintf("%s %s", pttLabel, pr.label)).
+						Style(style.Padding(5, 10), style.Dynamic(func() style.Attr {
+							b, _ := findHotkeyBinding(s.settingsDraft.Get().Hotkeys, domain.HotkeyPTT)
+							if isModifierOnlyPreset(b, pr.key, pr.mod) {
+								tk := TokensFor(mygoui.Current().Theme().Dark)
+								return style.Of(style.Background(tk.Accent), style.TextColor(style.RGB(255, 255, 255)), style.BorderColor(tk.Accent))
 							}
-							cand.DoubleTap = cur.DoubleTap
-							cand.DoubleTapHold = cur.DoubleTapHold
-							return validateShortcutForMode(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT, cand, lang)
-						}).
-						Style(style.Width(210))
-
-					for _, preset := range singleKeyPresets {
-						pr := preset
-						mygoui.Button(pr.label).
-							Label(fmt.Sprintf("%s %s", pttLabel, pr.label)).
-							Style(style.Padding(5, 10), style.Dynamic(func() style.Attr {
-								b, _ := findHotkeyBinding(s.settingsDraft.Get().Hotkeys, domain.HotkeyPTT)
-								if isModifierOnlyPreset(b, pr.key, pr.mod) {
-									tk := TokensFor(mygoui.Current().Theme().Dark)
-									return style.Of(style.Background(tk.Accent), style.TextColor(style.RGB(255, 255, 255)), style.BorderColor(tk.Accent))
-								}
-								return style.Attr{}
-							})).
-							OnClick(func() {
-								cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
-								next := domain.HotkeyBinding{
-									Mode:          domain.HotkeyPTT,
-									Toggle:        cur.Toggle,
-									DoubleTap:     cur.DoubleTap,
-									DoubleTapHold: cur.DoubleTapHold,
-								}
-								if pr.key != "" {
-									next.Key = pr.key
-								} else {
-									next.Modifiers = []domain.HotkeyModifier{pr.mod}
-								}
-								if err := validateShortcutForMode(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT, next, lang); err != nil {
-									s.toastError(err.Error())
-									return
-								}
-								s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
-									cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, next)
-									return cfg
-								})
-								recSig.Set(mygoui.KeyShortcut{})
-								s.settingsDirty.Set(true)
-							})
-					}
-
-					mygoui.Button(trBi(lang, "Clear", "清除")).
-						Label(pttLabel + " Clear").
-						Style(style.Padding(5, 10)).
+							return style.Attr{}
+						})).
 						OnClick(func() {
+							cur, _ := findHotkeyBinding(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT)
+							next := domain.HotkeyBinding{
+								Mode:          domain.HotkeyPTT,
+								Toggle:        cur.Toggle,
+								DoubleTap:     cur.DoubleTap,
+								DoubleTapHold: cur.DoubleTapHold,
+							}
+							if pr.key != "" {
+								next.Key = pr.key
+							} else {
+								next.Modifiers = []domain.HotkeyModifier{pr.mod}
+							}
+							if err := validateShortcutForMode(s.settingsDraft.Peek().Hotkeys, domain.HotkeyPTT, next, lang); err != nil {
+								s.toastError(err.Error())
+								return
+							}
 							s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
-								cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, domain.HotkeyBinding{Mode: domain.HotkeyPTT})
+								cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, next)
 								return cfg
 							})
 							recSig.Set(mygoui.KeyShortcut{})
 							s.settingsDirty.Set(true)
 						})
-				})
+				}
 
-				mygoui.Divider()
-
-				// Custom trigger mode selector: Double-press / Hold / Double-Tap & Hold / Tap Toggle
-				mygoui.Column().Style(style.Gap(6)).Children(func() {
-					mygoui.Row().Style(
-						style.Direction(style.Horizontal),
-						style.Align(style.Center),
-						style.Justify(style.SpaceBetween),
-						style.Gap(12),
-						style.Wrap(true),
-					).Children(func() {
-						mygoui.Text(t(s.tr, lang, "settings.dictationMode")).Style(style.FontSize(13), style.FontWeight(style.Medium))
-						mygoui.Segmented(
-							triggerModeIdx,
-							t(s.tr, lang, "settings.hotkeyModeDoubleTap"),
-							t(s.tr, lang, "settings.hotkeyModeHold"),
-							t(s.tr, lang, "settings.hotkeyModeDoubleTapHold"),
-							t(s.tr, lang, "settings.hotkeyModeToggle"),
-						).Label(t(s.tr, lang, "settings.dictationMode"))
+				mygoui.Button(trBi(lang, "Clear", "清除")).
+					Label(pttLabel + " Clear").
+					Style(style.Padding(5, 10)).
+					OnClick(func() {
+						s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
+							cfg.Hotkeys = upsertHotkeyBinding(cfg.Hotkeys, domain.HotkeyBinding{Mode: domain.HotkeyPTT})
+							return cfg
+						})
+						recSig.Set(mygoui.KeyShortcut{})
+						s.settingsDirty.Set(true)
 					})
-					mygoui.Text(func() string {
-						switch triggerModeIdx.Get() {
-						case 0:
-							return t(s.tr, lang, "settings.hotkeyDoubleTapHint")
-						case 2:
-							return t(s.tr, lang, "settings.hotkeyDoubleTapHoldHint")
-						case 3:
-							return t(s.tr, lang, "settings.hotkeyTapModeHint")
-						default:
-							return t(s.tr, lang, "settings.hotkeyHoldModeHint")
-						}
-					}).Style(mutedTextStyle)
+			})
+
+			mygoui.Divider()
+
+			// Custom trigger mode selector: Double-press / Hold / Double-Tap & Hold / Tap Toggle
+			mygoui.Column().Style(style.Gap(6)).Children(func() {
+				mygoui.Row().Style(
+					style.Direction(style.Horizontal),
+					style.Align(style.Center),
+					style.Justify(style.SpaceBetween),
+					style.Gap(12),
+					style.Wrap(true),
+				).Children(func() {
+					mygoui.Text(t(s.tr, lang, "settings.dictationMode")).Style(style.FontSize(13), style.FontWeight(style.Medium))
+					mygoui.Segmented(
+						triggerModeIdx,
+						t(s.tr, lang, "settings.hotkeyModeDoubleTap"),
+						t(s.tr, lang, "settings.hotkeyModeHold"),
+						t(s.tr, lang, "settings.hotkeyModeDoubleTapHold"),
+						t(s.tr, lang, "settings.hotkeyModeToggle"),
+					).Label(t(s.tr, lang, "settings.dictationMode"))
 				})
+				mygoui.Text(func() string {
+					switch triggerModeIdx.Get() {
+					case 0:
+						return t(s.tr, lang, "settings.hotkeyDoubleTapHint")
+					case 2:
+						return t(s.tr, lang, "settings.hotkeyDoubleTapHoldHint")
+					case 3:
+						return t(s.tr, lang, "settings.hotkeyTapModeHint")
+					default:
+						return t(s.tr, lang, "settings.hotkeyHoldModeHint")
+					}
+				}).Style(mutedTextStyle)
 			})
 		})
+	})
 
-		mygoui.Show(func() bool {
-			b, _ := findHotkeyBinding(s.settingsDraft.Get().Hotkeys, domain.HotkeyPTT)
-			return b.DoubleTap || b.Toggle
-		}, func() {
-			mygoui.Row().Style(
-				style.Direction(style.Horizontal),
-				style.Align(style.Center),
-				style.Justify(style.SpaceBetween),
-				style.Gap(12),
-			).Children(func() {
-				mygoui.Column().Style(style.Gap(2), style.Grow(1), style.Width(0)).Children(func() {
-					mygoui.Text(t(s.tr, lang, "settings.autoStopOnSilence")).Style(style.FontSize(13), style.FontWeight(style.Medium))
-					mygoui.Text(func() string {
-						if autoStopOnSilence.Get() {
-							return t(s.tr, lang, "settings.autoStopOnSilenceDescOn")
-						}
-						return t(s.tr, lang, "settings.autoStopOnSilenceDescOff")
-					}).Style(mutedTextStyle)
-				})
-				mygoui.Switch(autoStopOnSilence, "").Label(t(s.tr, lang, "settings.autoStopOnSilence"))
-			})
-		})
-
-		// Single-line built-in controls explanation: Esc to cancel, Space to skip polish
+	mygoui.Show(func() bool {
+		b, _ := findHotkeyBinding(s.settingsDraft.Get().Hotkeys, domain.HotkeyPTT)
+		return b.DoubleTap || b.Toggle
+	}, func() {
 		mygoui.Row().Style(
-			subtleCardStyle,
 			style.Direction(style.Horizontal),
 			style.Align(style.Center),
-			style.Gap(14),
-			style.Wrap(true),
-			style.Padding(8, 12),
+			style.Justify(style.SpaceBetween),
+			style.Gap(12),
 		).Children(func() {
-			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6)).Children(func() {
-				settingsKeycapBadge("Esc")
-				mygoui.Text(t(s.tr, lang, "settings.hotkeyEscShort")).Style(mutedTextStyle)
+			mygoui.Column().Style(style.Gap(2), style.Grow(1), style.Width(0)).Children(func() {
+				mygoui.Text(t(s.tr, lang, "settings.autoStopOnSilence")).Style(style.FontSize(13), style.FontWeight(style.Medium))
+				mygoui.Text(func() string {
+					if autoStopOnSilence.Get() {
+						return t(s.tr, lang, "settings.autoStopOnSilenceDescOn")
+					}
+					return t(s.tr, lang, "settings.autoStopOnSilenceDescOff")
+				}).Style(mutedTextStyle)
 			})
-			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6)).Children(func() {
-				settingsKeycapBadge("2× Space")
-				mygoui.Text(t(s.tr, lang, "settings.hotkeyQuickCommitShort")).Style(mutedTextStyle)
-			})
-			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6)).Children(func() {
-				settingsKeycapBadge("Space")
-				mygoui.Text(t(s.tr, lang, "settings.hotkeySpaceShort")).Style(mutedTextStyle)
-			})
+			mygoui.Switch(autoStopOnSilence, "").Label(t(s.tr, lang, "settings.autoStopOnSilence"))
 		})
 	})
 }

@@ -207,8 +207,11 @@ func TestVoiceAndEnter(t *testing.T) {
 	}
 	view.bounds("取消")
 	view.bounds("停止")
-	view.click("⚡立即上屏")
-	if view.last().Action != "quick-commit" || !view.HasText("语音输入") {
+	if view.HasText("⚡立即上屏") || view.HasText("立即上屏") {
+		t.Fatal("recording should not offer quick commit")
+	}
+	view.click("停止")
+	if view.last().Action != "stop" || !view.HasText("语音输入") {
 		t.Fatal(view.messages)
 	}
 	view.click("回车")
@@ -286,15 +289,15 @@ func TestMicRefreshKeepsHeldKeys(t *testing.T) {
 	}
 }
 
-func TestCaptionBlinkKeepsQuickCommitPressed(t *testing.T) {
+func TestCaptionBlinkKeepsSkipPolishPressed(t *testing.T) {
 	view := render(t, nil)
-	view.message(`{"type":"caption","phase":"listening","partialText":"你好"}`)
-	pos := view.bounds("立即上屏").Center()
+	view.message(`{"type":"caption","phase":"polishing","partialText":"你好","canSkipPolish":true}`)
+	pos := view.bounds("跳过润色").Center()
 	view.FingerDown(pos)
 	view.Advance(captionCursorBlink + time.Millisecond)
 	view.FingerUp(pos)
 	view.Frame()
-	if view.last().Action != "quick-commit" {
-		t.Fatal("caption animation interrupted quick commit")
+	if view.last().Action != "skip-polish" {
+		t.Fatal("caption animation interrupted skip polish")
 	}
 }

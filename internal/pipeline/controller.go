@@ -300,8 +300,6 @@ func (c *Controller) handleHotkeyEvent(ctx context.Context, ev domain.HotkeyEven
 		case domain.HotkeyPTT, domain.HotkeyTranslate:
 			_ = c.StopRecording(ctx)
 		}
-	case domain.HotkeyQuickCommit:
-		_ = c.QuickCommit(ctx)
 	case domain.HotkeySkipPolish:
 		_ = c.SkipPolish(ctx)
 	case domain.HotkeyCancel:

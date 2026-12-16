@@ -88,7 +88,6 @@ type Controller interface {
 	// the associated interaction after acknowledgement if it is still active.
 	StartRecording(ctx context.Context, mode HotkeyMode) error
 	StopRecording(ctx context.Context) error
-	QuickCommit(ctx context.Context) error
 	CancelRecording(ctx context.Context) error
 
 	SkipPolish(ctx context.Context) error

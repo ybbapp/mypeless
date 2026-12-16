@@ -204,8 +204,7 @@ const coreActionsEl = el('core-actions');
 const dictationBtn = el('dictation-btn');
 const dictationLabel = el('dictation-label');
 const dictationCancelBtn = el('dictation-cancel-btn');
-const dictationQuickCommitBtn = el('dictation-quick-commit-btn');
-const captionQuickCommitBtn = el('caption-quick-commit');
+
 const kbdToggleBtn = el('kbd-toggle');
 const kbdSendBtn = el('kbd-send-btn');
 const kbdInputWrap = el('kbd-input-wrap');
@@ -1076,16 +1075,13 @@ function syncDictationAndCaptionSkip(vm = lastCaptionVm) {
     captionPhase: vm?.phase ?? 'idle',
     canSkipPolish: vm?.canSkipPolish,
   });
-  const isDictating = Boolean(dc.showCancel || dc.showQuickCommit);
+  const isDictating = Boolean(dc.showCancel);
   coreActionsEl.dataset.dictating = String(isDictating);
-  coreActionsEl.dataset.quickCommit = String(Boolean(dc.showQuickCommit));
   dictationBtn.dataset.tone = dc.primary.tone;
   dictationBtn.disabled = dc.primary.disabled;
   dictationBtn.dataset.action = dc.primary.action ?? '';
   dictationLabel.textContent = dc.primary.label;
   dictationCancelBtn.hidden = !dc.showCancel;
-  dictationQuickCommitBtn.hidden = !dc.showQuickCommit;
-  captionQuickCommitBtn.hidden = !(captionSlot.dataset.visible === 'true' && dc.showQuickCommit);
   captionSkipPolishBtn.hidden = !(captionSlot.dataset.visible === 'true' && dc.showCaptionSkipPolish);
 }
 
@@ -3219,15 +3215,6 @@ dictationCancelBtn.addEventListener('click', () => {
     haptics.tapLight();
   }
 });
-
-function triggerQuickCommit() {
-  if (sendControl(buildDictationMessage('quick-commit'))) {
-    haptics.voiceCommit();
-  }
-}
-
-dictationQuickCommitBtn.addEventListener('click', triggerQuickCommit);
-captionQuickCommitBtn.addEventListener('click', triggerQuickCommit);
 
 captionSkipPolishBtn.addEventListener('click', () => {
   if (sendControl(buildDictationMessage('skip-polish'))) {

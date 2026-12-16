@@ -468,12 +468,15 @@ func TestMobileWebParityAppsModifiersAndAutoCollapse(t *testing.T) {
 		t.Fatal("expected repeater released on FingerUp")
 	}
 
-	// Caption listening phase shows 立即上屏 button and transitioning to idle stops recording cleanly.
+	// Caption listening phase offers stop, not quick-commit. Idle still clears recording.
 	view.remote.recording = true
 	view.message(`{"type":"caption","phase":"listening","partialText":"测试字幕","sttModel":"Swift"}`)
-	view.click("立即上屏")
-	if view.last().Type != "dictation" || view.last().Action != "quick-commit" {
-		t.Fatalf("expected dictation quick-commit, got %+v", view.last())
+	if view.HasText("立即上屏") || view.HasText("⚡立即上屏") {
+		t.Fatal("listening caption should not offer quick commit")
+	}
+	view.click("停止")
+	if view.last().Type != "dictation" || view.last().Action != "stop" {
+		t.Fatalf("expected dictation stop, got %+v", view.last())
 	}
 	view.message(`{"type":"caption","phase":"idle"}`)
 	if view.remote.recording {
