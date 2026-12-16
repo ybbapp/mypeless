@@ -6,8 +6,9 @@ import Darwin
 func mypelessDeviceName() -> String {
     var system = utsname()
     guard uname(&system) == 0 else { return UIDevice.current.name }
+    let machineSize = MemoryLayout.size(ofValue: system.machine)
     let machine = withUnsafePointer(to: &system.machine) {
-        $0.withMemoryRebound(to: CChar.self, capacity: MemoryLayout.size(ofValue: system.machine)) {
+        $0.withMemoryRebound(to: CChar.self, capacity: machineSize) {
             String(cString: $0)
         }
     }
