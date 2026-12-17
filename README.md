@@ -95,12 +95,77 @@ bundle metadata, and binary linkage. Ad-hoc signing is disabled by default so
 local upgrades preserve macOS TCC permissions (set `ALLOW_ADHOC_SIGN=1` only
 for throwaway CI builds).
 
+For public distribution without macOS Gatekeeper double-trust prompts (once for
+the `.dmg`, once for `Mypeless.app`), sign with a `Developer ID Application`
+certificate and notarize:
+
+1. Store your notarization credentials in the macOS Keychain (never commit
+   Apple IDs, passwords, or signing identities to git):
+   ```sh
+   xcrun notarytool store-credentials "mypeless-notary" \
+     --apple-id "<apple-id>" --team-id "<team-id>" --password "<app-specific-password>"
+   ```
+2. Configure `.codesign.local` (gitignored) or `~/.config/mypeless/codesign.env`:
+   ```sh
+   CODESIGN_IDENTITY="<Developer ID Application SHA-1 or name>"
+   NOTARY_PROFILE="mypeless-notary"
+   ```
+3. Build, notarize, staple, and validate:
+   ```sh
+   RELEASE_SIGN=1 NOTARIZE=1 ./scripts/package-macos.sh
+   # or: make macos-release
+   ```
+   `./scripts/release-macos-github.sh` enforces `RELEASE_SIGN=1 NOTARIZE=1` by
+   default before uploading to GitHub Releases (pass `ALLOW_UNNOTARIZED_RELEASE=1`
+   only for explicit unnotarized test releases).
+4. Verify Gatekeeper trust locally with `com.apple.quarantine` (simulating a
+   browser download):
+   ```sh
+   cp build/darwin-arm64/mypeless-*-arm64.dmg /tmp/test-mypeless.dmg
+   xattr -w com.apple.quarantine "0081;$(uuidgen);Safari;" /tmp/test-mypeless.dmg
+   xcrun stapler validate /tmp/test-mypeless.dmg
+   spctl -a -vv --type open /tmp/test-mypeless.dmg
+   spctl -a -vv build/darwin-arm64/Mypeless.app
+   open /tmp/test-mypeless.dmg
+   ```
+
 执行 `./scripts/package-macos.sh` 会自动读取本机签名配置（优先级：`CODESIGN_IDENTITY`
 环境变量 → 未入库的 `.codesign.local` → `~/.config/mypeless/codesign.env` → 钥匙串
 自动匹配 Apple 签名证书：`Developer ID Application` → `Apple Development` →
 `Mac Developer`）打包 `Mypeless.app` 与 `.dmg` 到 `build/darwin-<arch>/`，并校验非
 ad-hoc 签名（默认禁止 ad-hoc 与未显式指定的自签证书，避免本机升级后 macOS 权限重授）、
 权限声明、磁盘映像、应用元数据和二进制链接。打开 DMG 后可将应用拖入「应用程序」。
+
+如需对外分发并避免 macOS Gatekeeper 对 `.dmg` 与 `Mypeless.app` 产生双重信任弹窗，
+必须使用 `Developer ID Application` 证书签名并完成 Apple 公证：
+
+1. 将公证凭据存入本机钥匙串（严禁将 Apple ID、密码或签名身份写入 git）：
+   ```sh
+   xcrun notarytool store-credentials "mypeless-notary" \
+     --apple-id "<apple-id>" --team-id "<team-id>" --password "<app-specific-password>"
+   ```
+2. 在 `.codesign.local`（已 gitignore）或 `~/.config/mypeless/codesign.env` 中配置：
+   ```sh
+   CODESIGN_IDENTITY="<Developer ID Application 证书 SHA-1 或名称>"
+   NOTARY_PROFILE="mypeless-notary"
+   ```
+3. 执行发布签名与公证装订：
+   ```sh
+   RELEASE_SIGN=1 NOTARIZE=1 ./scripts/package-macos.sh
+   # 或: make macos-release
+   ```
+   `./scripts/release-macos-github.sh` 默认强制开启 `RELEASE_SIGN=1 NOTARIZE=1`
+   并通过 `spctl` 门禁检查后才上传 GitHub Release（仅测试发布可显式传
+   `ALLOW_UNNOTARIZED_RELEASE=1` 跳过）。
+4. 本地模拟浏览器下载 `com.apple.quarantine` 验收：
+   ```sh
+   cp build/darwin-arm64/mypeless-*-arm64.dmg /tmp/test-mypeless.dmg
+   xattr -w com.apple.quarantine "0081;$(uuidgen);Safari;" /tmp/test-mypeless.dmg
+   xcrun stapler validate /tmp/test-mypeless.dmg
+   spctl -a -vv --type open /tmp/test-mypeless.dmg
+   spctl -a -vv build/darwin-arm64/Mypeless.app
+   open /tmp/test-mypeless.dmg
+   ```
 
 See [AGENTS.md](AGENTS.md) for contributor guidance and
 [CHANGELOG.md](CHANGELOG.md) for release notes. Mypeless adapts English and

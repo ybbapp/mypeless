@@ -4,37 +4,52 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export CGO_ENABLED=0
 
-load_local_codesign_config() {
-    if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
-        return 0
-    fi
-    local cfg val
-    for cfg in ".codesign.local" "${XDG_CONFIG_HOME:-$HOME/.config}/mypeless/codesign.env"; do
-        if [[ -f "$cfg" ]]; then
-            val=$(awk -F= '/^[[:space:]]*(export[[:space:]]+)?CODESIGN_IDENTITY[[:space:]]*=/{
-                sub(/^[^=]*=/, "")
-                gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/, "")
-                print
+read_env_var_from_file() {
+    local cfg="$1" key="$2"
+    awk -v k="$key" '
+        /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+        {
+            line = $0
+            sub(/^[[:space:]]*(export[[:space:]]+)?/, "", line)
+            if (index(line, k "=") == 1) {
+                val = substr(line, length(k) + 2)
+                gsub(/^[[:space:]]*["'\'']?|["'\'']?[[:space:]]*$/, "", val)
+                print val
                 exit
-            }' "$cfg")
-            if [[ -n "$val" ]]; then
-                CODESIGN_IDENTITY="$val"
-                return 0
+            }
+        }
+    ' "$cfg"
+}
+
+load_local_codesign_config() {
+    local cfg key val
+    for cfg in ".codesign.local" "${XDG_CONFIG_HOME:-$HOME/.config}/mypeless/codesign.env"; do
+        [[ -f "$cfg" ]] || continue
+        for key in CODESIGN_IDENTITY NOTARY_PROFILE RELEASE_SIGN NOTARIZE; do
+            if [[ -z "${!key:-}" ]]; then
+                val=$(read_env_var_from_file "$cfg" "$key")
+                if [[ -n "$val" ]]; then
+                    printf -v "$key" '%s' "$val"
+                fi
             fi
-        fi
+        done
     done
 }
 
 resolve_codesign_identity() {
-    load_local_codesign_config
+    local release_only="${1:-0}"
     if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
         printf '%s' "$CODESIGN_IDENTITY"
         return 0
     fi
-    local identities
+    local identities patterns pattern hash
     identities=$(security find-identity -v -p codesigning 2>/dev/null || true)
-    local pattern hash
-    for pattern in '"Developer ID Application:' '"Apple Development:' '"Mac Developer:'; do
+    if [[ "$release_only" == "1" ]]; then
+        patterns=('"Developer ID Application:')
+    else
+        patterns=('"Developer ID Application:' '"Apple Development:' '"Mac Developer:')
+    fi
+    for pattern in "${patterns[@]}"; do
         hash=$(printf '%s\n' "$identities" | awk -v pat="$pattern" '
             /^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-Fa-f]{40}[[:space:]]+"/ && index($0, pat) {
                 print $2
@@ -49,6 +64,46 @@ resolve_codesign_identity() {
     return 1
 }
 
+is_developer_id_identity() {
+    local id="$1"
+    if [[ "$id" == "Developer ID Application:"* ]]; then
+        return 0
+    fi
+    local identities
+    identities=$(security find-identity -v -p codesigning 2>/dev/null || true)
+    printf '%s\n' "$identities" | awk -v id="$id" '
+        /^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-Fa-f]{40}[[:space:]]+"Developer ID Application:/ {
+            if ($2 == id || index($0, "\"" id "\"") > 0) {
+                found = 1
+                exit
+            }
+        }
+        END { exit(found ? 0 : 1) }
+    '
+}
+
+print_developer_id_guidance() {
+    cat >&2 <<'EOF'
+To distribute macOS builds without Gatekeeper double-trust prompts:
+  1. Sign in to https://developer.apple.com/account/resources/certificates/list
+  2. Create a "Developer ID Application" certificate (requires Apple Developer Program membership)
+     and install it in your login Keychain.
+  3. Optionally set CODESIGN_IDENTITY="<SHA-1>" in ~/.config/mypeless/codesign.env or .codesign.local
+     (never commit signing identities or credentials to git).
+  4. For notarization, store an App Store Connect / Apple ID profile:
+       xcrun notarytool store-credentials "mypeless-notary" \
+         --apple-id "<apple-id>" --team-id "<team-id>" --password "<app-specific-password>"
+     and set NOTARY_PROFILE="mypeless-notary".
+EOF
+}
+
+load_local_codesign_config
+NOTARIZE="${NOTARIZE:-0}"
+RELEASE_SIGN="${RELEASE_SIGN:-0}"
+if [[ "$NOTARIZE" == "1" ]]; then
+    RELEASE_SIGN=1
+fi
+
 version=$(plutil -extract version raw mygo.json)
 arch=$(go env GOHOSTARCH)
 
@@ -60,19 +115,40 @@ if [[ -z "${MYGO_UPDATER_PRIVATE_KEY:-}" ]]; then
     fi
 fi
 
+if [[ "$RELEASE_SIGN" == "1" && "${ALLOW_ADHOC_SIGN:-0}" == "1" ]]; then
+    printf 'Error: ALLOW_ADHOC_SIGN=1 cannot be used when RELEASE_SIGN=1 or NOTARIZE=1.\n' >&2
+    exit 1
+fi
+
 sign_identity=""
 if [[ "${ALLOW_ADHOC_SIGN:-0}" == "1" && ( -z "${CODESIGN_IDENTITY:-}" || "${CODESIGN_IDENTITY:-}" == "-" ) ]]; then
     sign_identity="-"
 else
-    if ! sign_identity=$(resolve_codesign_identity); then
-        printf 'Error: no Apple codesigning identity (Developer ID / Apple Development) found in Keychain (ad-hoc and self-signed fallback are disabled).\n' >&2
-        printf 'Build on a machine with an Apple signing certificate, set CODESIGN_IDENTITY, or save it in ~/.config/mypeless/codesign.env (set ALLOW_ADHOC_SIGN=1 only for throwaway CI builds).\n' >&2
+    if ! sign_identity=$(resolve_codesign_identity "$RELEASE_SIGN"); then
+        if [[ "$RELEASE_SIGN" == "1" ]]; then
+            printf 'Error: RELEASE_SIGN=1 / NOTARIZE=1 requires a "Developer ID Application:" certificate in Keychain.\n' >&2
+            print_developer_id_guidance
+        else
+            printf 'Error: no Apple codesigning identity (Developer ID / Apple Development) found in Keychain (ad-hoc and self-signed fallback are disabled).\n' >&2
+            printf 'Build on a machine with an Apple signing certificate, set CODESIGN_IDENTITY, or save it in ~/.config/mypeless/codesign.env (set ALLOW_ADHOC_SIGN=1 only for throwaway CI builds).\n' >&2
+        fi
         exit 1
     fi
     if [[ "$sign_identity" == "-" ]]; then
         printf 'Error: ad-hoc signing ("-") is forbidden by default; set a real CODESIGN_IDENTITY or ALLOW_ADHOC_SIGN=1.\n' >&2
         exit 1
     fi
+    if [[ "$RELEASE_SIGN" == "1" ]] && ! is_developer_id_identity "$sign_identity"; then
+        printf 'Error: resolved signing identity "%s" is not a "Developer ID Application:" certificate (required by RELEASE_SIGN=1 / NOTARIZE=1).\n' "$sign_identity" >&2
+        print_developer_id_guidance
+        exit 1
+    fi
+fi
+
+if [[ "$NOTARIZE" == "1" && -z "${NOTARY_PROFILE:-}" ]]; then
+    printf 'Error: NOTARIZE=1 requires NOTARY_PROFILE to be set (via env, .codesign.local, or ~/.config/mypeless/codesign.env).\n' >&2
+    print_developer_id_guidance
+    exit 1
 fi
 
 if [[ "$sign_identity" == "-" ]]; then
@@ -88,32 +164,46 @@ dmg="$package_dir/mypeless-${version}-${arch}.dmg"
 plist="$app/Contents/Info.plist"
 executable="$app/Contents/MacOS/$(plutil -extract CFBundleExecutable raw "$plist")"
 
+stage=""
+notary_log=""
+cleanup() {
+    [[ -n "$stage" ]] && rm -rf "$stage"
+    [[ -n "$notary_log" ]] && rm -f "$notary_log"
+}
+trap cleanup EXIT
+
+sign_flags=(--force --sign "$sign_identity")
+if [[ "$sign_identity" != "-" ]]; then
+    sign_flags+=(--options runtime --timestamp)
+fi
+
 sdk=$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || true)
 if command -v swiftc >/dev/null && [[ ${sdk%%.*} =~ ^[0-9]+$ ]] && (( ${sdk%%.*} >= 26 )); then
     helper="$app/Contents/Helpers/mypeless-speech-helper"
     mkdir -p "$(dirname "$helper")"
     swiftc -O -target "$(uname -m)-apple-macos13.0" internal/stt/speechhelper/main.swift -o "$helper"
-    sign_flags=(--force --sign "$sign_identity")
-    if [[ "$sign_identity" != "-" ]]; then
-        sign_flags+=(--options runtime --timestamp)
-    fi
     codesign "${sign_flags[@]}" "$helper"
-    codesign "${sign_flags[@]}" --entitlements entitlements.plist "$app"
-    stage=$(mktemp -d)
-    trap 'rm -rf "$stage"' EXIT
-    ditto "$app" "$stage/Mypeless.app"
-    ln -s /Applications "$stage/Applications"
-    hdiutil create -ov -format UDZO -volname Mypeless -srcfolder "$stage" "$dmg"
-    if [[ "$sign_identity" != "-" ]]; then
-        codesign --force --timestamp --sign "$sign_identity" "$dmg"
-    fi
-    update_archive="$package_dir/mypeless-${version}-darwin-${arch}.tar.gz"
-    update_manifest="$package_dir/update-darwin-${arch}.json"
-    if [[ -n "${MYGO_UPDATER_PRIVATE_KEY:-}" && -f "$update_manifest" ]]; then
-        COPYFILE_DISABLE=1 tar -C "$package_dir" -czf "$update_archive" Mypeless.app
-        go run scripts/sign-update-manifest.go "$update_manifest" "$update_archive" mygo.json
-    fi
 fi
+
+# Always re-sign the app (with hardened runtime + timestamp when non-ad-hoc) and
+# rebuild + sign the DMG from the freshly signed app so DMG and App never drift.
+codesign "${sign_flags[@]}" --entitlements entitlements.plist "$app"
+stage=$(mktemp -d)
+ditto "$app" "$stage/Mypeless.app"
+ln -s /Applications "$stage/Applications"
+rm -f "$dmg"
+hdiutil create -ov -format UDZO -volname Mypeless -srcfolder "$stage" "$dmg"
+if [[ "$sign_identity" != "-" ]]; then
+    codesign --force --timestamp --sign "$sign_identity" "$dmg"
+fi
+
+update_archive="$package_dir/mypeless-${version}-darwin-${arch}.tar.gz"
+update_manifest="$package_dir/update-darwin-${arch}.json"
+if [[ -n "${MYGO_UPDATER_PRIVATE_KEY:-}" && -f "$update_manifest" ]]; then
+    COPYFILE_DISABLE=1 tar -C "$package_dir" -czf "$update_archive" Mypeless.app
+    go run scripts/sign-update-manifest.go "$update_manifest" "$update_archive" mygo.json
+fi
+
 codesign --verify --deep --strict --verbose=2 "$app"
 sign_info=$(codesign -dvvv "$app" 2>&1)
 if [[ "${ALLOW_ADHOC_SIGN:-0}" != "1" ]]; then
@@ -125,9 +215,18 @@ fi
 authority=$(printf '%s\n' "$sign_info" | awk -F= '/^Authority=/{print $2; exit}')
 if [[ -n "$authority" ]]; then
     printf 'Authority = %s\n' "$authority"
-    if [[ "$authority" != "Developer ID Application:"* ]]; then
-        printf 'Note: signed with a local/development certificate; suitable for local installs, not notarized public distribution.\n'
+    if [[ "$RELEASE_SIGN" == "1" && "$authority" != "Developer ID Application:"* ]]; then
+        printf 'Error: %s was signed with "%s", but RELEASE_SIGN=1 / NOTARIZE=1 requires "Developer ID Application:".\n' "$app" "$authority" >&2
+        print_developer_id_guidance
+        exit 1
     fi
+    if [[ "$authority" != "Developer ID Application:"* ]]; then
+        printf 'Note: 本地开发签名用于本机开发，对外分发需 Developer ID + NOTARIZE=1 才能免 Gatekeeper 双重信任。\n'
+        printf 'Note: signed with a local/development certificate; suitable for local development only, not notarized public distribution.\n'
+    fi
+elif [[ "$RELEASE_SIGN" == "1" ]]; then
+    printf 'Error: %s has no signing Authority, but RELEASE_SIGN=1 / NOTARIZE=1 requires "Developer ID Application:".\n' "$app" >&2
+    exit 1
 fi
 codesign -dr - "$app" 2>&1
 if ! codesign -d --entitlements - --xml "$app" 2>/dev/null | grep -q "com.apple.security.device.audio-input"; then
@@ -135,6 +234,45 @@ if ! codesign -d --entitlements - --xml "$app" 2>/dev/null | grep -q "com.apple.
     exit 1
 fi
 hdiutil verify "$dmg"
+
+if [[ "$sign_identity" != "-" ]]; then
+    spctl_app_out=$(spctl -a -vv "$app" 2>&1 || true)
+    spctl_dmg_out=$(spctl -a -vv --type open "$dmg" 2>&1 || true)
+    if printf '%s\n%s\n' "$spctl_app_out" "$spctl_dmg_out" | grep -qiE 'CSSMERR_TP_CERT_REVOKED|revoked'; then
+        if [[ "$RELEASE_SIGN" == "1" ]]; then
+            printf 'Error: signing certificate is revoked (CSSMERR_TP_CERT_REVOKED):\n%s\n%s\n' "$spctl_app_out" "$spctl_dmg_out" >&2
+            exit 1
+        fi
+        printf 'Warning: spctl reported a revoked certificate (CSSMERR_TP_CERT_REVOKED); renew or clean up old certificates in Keychain Access.\n' >&2
+    fi
+fi
+
+if [[ "$NOTARIZE" == "1" ]]; then
+    printf 'Submitting %s for notarization (profile: %s)...\n' "$dmg" "$NOTARY_PROFILE"
+    notary_log=$(mktemp)
+    if ! xcrun notarytool submit "$dmg" --keychain-profile "$NOTARY_PROFILE" --wait 2>&1 | tee "$notary_log"; then
+        sub_id=$(awk '/^[[:space:]]*id:[[:space:]]*/{print $2; exit}' "$notary_log")
+        printf 'Error: notarization failed for %s.\n' "$dmg" >&2
+        if [[ -n "$sub_id" ]]; then
+            printf 'Inspect the notarization log with:\n  xcrun notarytool log %s --keychain-profile "%s"\n' "$sub_id" "$NOTARY_PROFILE" >&2
+        else
+            printf 'Inspect recent submissions with:\n  xcrun notarytool history --keychain-profile "%s"\n' "$NOTARY_PROFILE" >&2
+        fi
+        exit 1
+    fi
+    if grep -qE '^[[:space:]]*status:[[:space:]]*(Invalid|Rejected)' "$notary_log"; then
+        sub_id=$(awk '/^[[:space:]]*id:[[:space:]]*/{print $2; exit}' "$notary_log")
+        printf 'Error: notarization did not succeed (status Invalid/Rejected).\n' >&2
+        if [[ -n "$sub_id" ]]; then
+            printf 'Inspect the notarization log with:\n  xcrun notarytool log %s --keychain-profile "%s"\n' "$sub_id" "$NOTARY_PROFILE" >&2
+        fi
+        exit 1
+    fi
+    xcrun stapler staple "$dmg"
+    xcrun stapler validate "$dmg"
+    spctl -a -vv --type open "$dmg"
+    spctl -a -vv "$app"
+fi
 
 for key in CFBundleShortVersionString CFBundleVersion; do
     actual=$(plutil -extract "$key" raw "$plist")
