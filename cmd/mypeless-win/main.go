@@ -71,16 +71,26 @@ func main() {
 func start(app *mygo.Application, dir, ver string) {
 	native.InstallSystemProxy()
 	windowTitle := "Mypeless · Windows v" + ver
+	secrets := native.NewKeychainSecretStore(app)
 	service := phonemic.NewService(
-		phonemic.WithSecretStore(native.NewKeychainSecretStore(app)),
+		phonemic.WithSecretStore(secrets),
 		phonemic.WithDeviceStore(filepath.Join(dir, "phone-devices.json")),
 	)
 	service.SetHostVersion(ver, hostProtocolVer)
 	bridge := native.NewNativeBridge()
 	desktop := bridge.(domain.RemoteDesktop)
-	service.SetRemote(desktop, nil)
-	service.SetRemoteState(false, true)
 	ctx, cancel := context.WithCancel(context.Background())
+	host, err := openCompute(ctx, dir, secrets, bridge, service)
+	if err != nil {
+		cancel()
+		service.Close()
+		log.Fatalf("initialize compute: %v", err)
+	}
+	ctrl := host.ctrl
+	service.SetCompute(ctrl)
+	service.SetRemote(desktop, phoneDictation(ctrl))
+	service.SetRemoteState(false, true)
+	go streamPhoneCaptions(ctrl.Subscribe(ctx), service)
 
 	updateFeed := appUI.NewUpdateFeed()
 	streamBaseURL := os.Getenv("MYPELESS_STREAM_URL")
@@ -115,7 +125,7 @@ func start(app *mygo.Application, dir, ver string) {
 		MinWidth:       400,
 		MinHeight:      460,
 		UseContentSize: true,
-		Content:        ui.View(func() { hostView(service, updateMgr, updateFeed, ver) }),
+		Content:        ui.View(func() { hostView(service, host, updateMgr, updateFeed, ver) }),
 	})
 
 	updateItem = &mygo.MenuItem{
@@ -168,6 +178,7 @@ func start(app *mygo.Application, dir, ver string) {
 	app.OnBeforeQuit(func(*mygo.QuitEvent) { quitting = true; cancel() })
 	app.OnWillQuit(func(*mygo.QuitEvent) {
 		service.Close()
+		host.close()
 		_ = desktop.ReleaseMouseButtons(context.Background())
 		if tray != nil {
 			tray.Destroy()
@@ -280,7 +291,7 @@ func status(state domain.PhoneMicState) string {
 	}
 }
 
-func hostView(service *phonemic.Service, updateMgr *updater.Manager, updateFeed *appUI.UpdateFeed, ver string) {
+func hostView(service *phonemic.Service, host *computeHost, updateMgr *updater.Manager, updateFeed *appUI.UpdateFeed, ver string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	ui.OnCleanup(cancel)
 	view := ui.Current()
@@ -365,7 +376,6 @@ func hostView(service *phonemic.Service, updateMgr *updater.Manager, updateFeed 
 					ui.Button("换码 / New code").OnClick(func() { run(service.Rotate) })
 				})
 				ui.Text(func() string { return actionError.Get() })
-				ui.Text("集群角色：未配置 / Cluster: unconfigured")
 				ui.DynamicOn(func() phonemic.Device {
 					_ = state.Get()
 					for _, device := range service.PhoneDevices() {
@@ -382,6 +392,7 @@ func hostView(service *phonemic.Service, updateMgr *updater.Manager, updateFeed 
 					ui.Button("允许 / Allow").OnClick(func() { run(func() error { return service.ApproveDevice(device.DeviceID) }) })
 					ui.Button("阻止 / Block").OnClick(func() { run(func() error { return service.BlockDevice(device.DeviceID) }) })
 				})
+				computePanel(ctx, host)
 				ui.Row().Style(style.Gap(10), style.Align(style.Center)).Children(func() {
 					ui.Text("v" + ver).Style(style.FontSize(12))
 					ui.DynamicOn(func() updater.UpdatePhase { return updateSnap.Get().Phase }, func(phase updater.UpdatePhase) {
