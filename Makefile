@@ -16,7 +16,7 @@ IOS_FLAGS += --ipa "$(IPA)"
 endif
 
 .PHONY: help check test vet build web-test check-all \
-        macos macos-install \
+        macos macos-release macos-install \
         ios-devices ios-build ios-install \
         android android-install windows \
         web-deploy release
@@ -42,6 +42,9 @@ check-all: check web-test ## Run all Go and web/stream checks
 
 macos: ## Build and sign macOS .app, .dmg, and update archive
 	./scripts/package-macos.sh
+
+macos-release: ## Build, Developer ID sign, and notarize macOS .app and .dmg
+	RELEASE_SIGN=1 NOTARIZE=1 ./scripts/package-macos.sh
 
 macos-install: macos ## Build, sign, and install /Applications/Mypeless.app
 	rm -rf /Applications/Mypeless.app

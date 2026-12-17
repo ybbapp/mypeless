@@ -16,7 +16,13 @@ version=$(plutil -extract version raw mygo.json)
 arch=$(go env GOHOSTARCH)
 tag="v${version}"
 
-./scripts/package-macos.sh
+if [[ "${ALLOW_UNNOTARIZED_RELEASE:-0}" == "1" ]]; then
+    echo "WARNING: ALLOW_UNNOTARIZED_RELEASE=1 is set. Skipping Developer ID + notarization gatekeeper checks." >&2
+    echo "WARNING: Users downloading from GitHub Releases will see macOS Gatekeeper double-trust prompts." >&2
+    ./scripts/package-macos.sh
+else
+    RELEASE_SIGN=1 NOTARIZE=1 ./scripts/package-macos.sh
+fi
 REQUIRE_WIN_INSTALLER=1 ./scripts/build-windows.sh
 
 android_apk=""
@@ -50,6 +56,17 @@ if [[ -f "$package_dir/Mypeless.app/Contents/Helpers/mypeless-speech-helper" ]];
         echo "Error: $archive is missing Contents/Helpers/mypeless-speech-helper" >&2
         exit 1
     fi
+fi
+
+if [[ "${ALLOW_UNNOTARIZED_RELEASE:-0}" != "1" ]]; then
+    app_authority=$(codesign -dvvv "$package_dir/Mypeless.app" 2>&1 | awk -F= '/^Authority=/{print $2; exit}')
+    if [[ "$app_authority" != "Developer ID Application:"* ]]; then
+        echo "Error: refusing to publish $dmg signed with \"$app_authority\" (expected Developer ID Application)." >&2
+        exit 1
+    fi
+    xcrun stapler validate "$dmg"
+    spctl -a -vv --type open "$dmg"
+    spctl -a -vv "$package_dir/Mypeless.app"
 fi
 
 binary_assets=(
