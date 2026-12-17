@@ -194,6 +194,22 @@ func (p *AgentPresenter) Subscribe(ctx context.Context) <-chan AgentPresenterSta
 	return ch
 }
 
+// SetPageVisible follows navigation without bringing a background window to the front.
+func (p *AgentPresenter) SetPageVisible(visible bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.state.Mode == ModeFloating {
+		return
+	}
+	if visible {
+		p.state.Mode = ModeDocked
+		p.state.Unread = false
+	} else {
+		p.state.Mode = ModeHidden
+	}
+	p.publishLocked()
+}
+
 // Float switches to the floating overlay mode manually and cancels any auto-hide timer.
 func (p *AgentPresenter) Float() {
 	p.mu.Lock()
@@ -355,6 +371,11 @@ func (p *AgentPresenter) ClearUnread() {
 // SetTask updates the task presentation state and arms auto-hide if applicable.
 func (p *AgentPresenter) SetTask(task AgentTaskState) {
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.setTaskLocked(task)
+}
+
+func (p *AgentPresenter) setTaskLocked(task AgentTaskState) {
 	prevStatus := p.state.Task.Status
 	p.state.Task = task.clone()
 
@@ -367,16 +388,26 @@ func (p *AgentPresenter) SetTask(task AgentTaskState) {
 		if task.Status == "succeeded" && len(task.Diffs) > 0 && prevStatus == "running" {
 			p.state.DetailMode = DetailDiff
 		}
+		if p.state.Mode == ModeHidden && prevStatus == "running" {
+			p.state.Unread = true
+		}
 		p.maybeArmAutoHideLocked()
 	}
 
 	p.publishLocked()
-	p.mu.Unlock()
 }
 
 // UpdateFromRunState converts an agentcli.RunState into presentation state.
 func (p *AgentPresenter) UpdateFromRunState(rs agentcli.RunState) {
-	p.SetTask(taskStateFromRunState(rs))
+	var queued *AgentQueueItem
+	if q := rs.QueuedRequest; q != nil {
+		queued = &AgentQueueItem{Source: q.Source, Label: q.Title}
+	}
+	task := taskStateFromRunState(rs)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.state.Queued = queued
+	p.setTaskLocked(task)
 }
 
 // Stop invokes the OnStop callback.
@@ -542,25 +573,27 @@ func taskStateFromRunState(rs agentcli.RunState) AgentTaskState {
 	}
 
 	task := AgentTaskState{
-		Status:       rs.Status,
-		Trigger:      rs.Trigger,
-		Source:       rs.Source,
-		AgentName:    agentName,
-		StageSummary: strings.TrimSpace(rs.Stage),
-		CompactLines: filterCompactStreamLines(rs.Logs, rs.LogLines, maxCompactStreamLines),
-		Logs:         filterStructuredLogs(rs.Logs),
-		Summary:      strings.TrimSpace(rs.Summary),
-		Diffs:        slices.Clone(rs.Diffs),
-		HasChanges:   hasChanges,
-		CanRetry:     rs.Status == "failed",
-		CanRevert:    rs.Status == "succeeded" && hasChanges,
-		TokenSummary: formatTokenSummary(rs),
-		StartedAt:    rs.StartedAt,
-		FinishedAt:   rs.FinishedAt,
+		Status:          rs.Status,
+		Trigger:         rs.Trigger,
+		Source:          rs.Source,
+		AgentName:       agentName,
+		ErrorKind:       string(rs.ErrorKind),
+		CanOpenSettings: rs.ErrorKind == agentcli.ErrorNotInstalled,
+		CompactLines:    rs.FloatingLines(),
+		Logs:            filterStructuredLogs(rs.Logs),
+		Summary:         strings.TrimSpace(rs.Summary),
+		Diffs:           slices.Clone(rs.Diffs),
+		HasChanges:      hasChanges,
+		CanRetry:        rs.Status == "failed",
+		CanRevert:       rs.CanRevert,
+		TokenSummary:    formatTokenSummary(rs),
+		StartedAt:       rs.StartedAt,
+		FinishedAt:      rs.FinishedAt,
 	}
 
-	if task.Summary != "" && rs.Status == "failed" {
-		task.ErrorMessage = task.Summary
+	if rs.ErrorKind == agentcli.ErrorTimeout {
+		task.Status = "failed"
+		task.CanRetry = true
 	}
 	if len(rs.Diffs) > 0 {
 		task.ChangePreviews = extractChangePreviews(rs.Diffs, maxCompletedChangePreview)
@@ -582,55 +615,6 @@ func filterStructuredLogs(logs []agentcli.LogEntry) []agentcli.LogEntry {
 		out = append(out, entry)
 	}
 	return out
-}
-
-func filterCompactStreamLines(logs []agentcli.LogEntry, fallbackLines []string, limit int) []string {
-	if limit <= 0 {
-		return nil
-	}
-	lines := make([]string, 0, limit)
-	appendClean := func(prefix, text string) {
-		text = strings.TrimSpace(text)
-		if text == "" || isPathNoiseLine(text) {
-			return
-		}
-		if prefix != "" && !strings.HasPrefix(text, prefix) {
-			text = prefix + text
-		}
-		lines = append(lines, text)
-	}
-
-	for _, entry := range logs {
-		if entry.Kind == agentcli.LogKindCommand {
-			continue
-		}
-		var prefix string
-		switch entry.Kind {
-		case agentcli.LogKindTool:
-			prefix = "⚙ "
-		case agentcli.LogKindError:
-			prefix = "✗ "
-		case agentcli.LogKindSystem, agentcli.LogKindThinking:
-			prefix = "· "
-		}
-		appendClean(prefix, entry.Text)
-	}
-	if len(lines) == 0 {
-		for _, line := range fallbackLines {
-			appendClean("· ", line)
-		}
-	}
-	if len(lines) > limit {
-		lines = lines[len(lines)-limit:]
-	}
-	return lines
-}
-
-func isPathNoiseLine(text string) bool {
-	if strings.HasPrefix(text, "/") || strings.HasPrefix(text, "~/") || strings.HasPrefix(text, "--") {
-		return true
-	}
-	return false
 }
 
 func extractChangePreviews(diffs []agentcli.FileDiff, limit int) []string {

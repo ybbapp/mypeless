@@ -20,6 +20,7 @@ import (
 	"github.com/ybbapp/mypeless/internal/pricing"
 	"github.com/ybbapp/mypeless/internal/profile"
 	"github.com/ybbapp/mypeless/internal/stt"
+	"github.com/ybbapp/mypeless/internal/ui/overlay"
 	"github.com/ybbapp/mypeless/internal/updater"
 )
 
@@ -106,9 +107,10 @@ const (
 // Navigator allows external callers (such as the system tray) to switch
 // pages on an already-mounted main view safely from any goroutine.
 type Navigator struct {
-	mu      sync.Mutex
-	pending *Page
-	onPage  func(Page)
+	mu        sync.Mutex
+	pending   *Page
+	onPage    func(Page)
+	onRefresh func(string, bool)
 }
 
 // Navigate switches the main window to page p.
@@ -139,9 +141,19 @@ func (n *Navigator) attach(fn func(Page)) {
 	}
 }
 
+func (n *Navigator) RefreshVocabulary(message string, failed bool) {
+	n.mu.Lock()
+	fn := n.onRefresh
+	n.mu.Unlock()
+	if fn != nil {
+		fn(message, failed)
+	}
+}
+
 func (n *Navigator) detach() {
 	n.mu.Lock()
 	n.onPage = nil
+	n.onRefresh = nil
 	n.mu.Unlock()
 }
 
@@ -236,6 +248,7 @@ type AgentCLIService interface {
 func (a *agentCLIAdapter) PricingStatus(ctx context.Context, source string) (pricing.CatalogStatus, error) {
 	return a.runner.PricingStatus(ctx, source)
 }
+
 func (a *agentCLIAdapter) RefreshPricing(ctx context.Context, source string) (pricing.CatalogStatus, error) {
 	return a.runner.RefreshPricing(ctx, source)
 }
@@ -310,9 +323,10 @@ func (a *agentCLIAdapter) MaintenanceHistory() []agentcli.MaintenanceRecord {
 // MainViewOptions configures optional dependencies and hooks for NewMainView
 // and MainWindowOptions.
 type MainViewOptions struct {
-	InitialPage Page
-	Trial       TrialRunner
-	Setup       SetupPrompter
+	AgentPresenter *overlay.AgentPresenter
+	InitialPage    Page
+	Trial          TrialRunner
+	Setup          SetupPrompter
 	// Called only after the user opens global dictation and grants Accessibility.
 	// false, nil requests the Input Monitoring step. Errors offer a retry.
 	ProbeGlobalShortcut   func(context.Context) (bool, error)
@@ -340,11 +354,17 @@ type MainViewOptions struct {
 }
 
 type mainToast struct {
+	undo    func()
 	message string
 	isError bool
 }
 
 type appState struct {
+	agentTab            *mygoui.Signal[int]
+	session             *mygoui.Signal[*overlay.AgentPresenterState]
+	vocabRevision       *mygoui.Signal[int]
+	dismissedResolution string
+
 	ctrl   domain.Controller
 	tr     *i18n.Translator
 	opts   MainViewOptions
@@ -353,7 +373,7 @@ type appState struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	toasts      *mygoui.Signal[[]mainToast]
+	toasts      *mygoui.Signal[[]*mainToast]
 	toastTimers map[string]func()
 
 	snap           *mygoui.Signal[domain.AppSnapshot]
@@ -462,15 +482,18 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 	}
 
 	s := &appState{
-		ctrl:        ctrl,
-		tr:          tr,
-		opts:        opts,
-		perms:       perms,
-		uiCtx:       uiCtx,
-		ctx:         ctx,
-		cancel:      cancel,
-		toasts:      mygoui.NewSignalFunc([]mainToast(nil), nil),
-		toastTimers: make(map[string]func()),
+		ctrl:          ctrl,
+		tr:            tr,
+		opts:          opts,
+		perms:         perms,
+		uiCtx:         uiCtx,
+		ctx:           ctx,
+		cancel:        cancel,
+		agentTab:      mygoui.NewSignal(0),
+		session:       mygoui.NewSignal(&overlay.AgentPresenterState{Mode: overlay.ModeHidden}),
+		vocabRevision: mygoui.NewSignal(0),
+		toasts:        mygoui.NewSignalFunc([]*mainToast(nil), nil),
+		toastTimers:   make(map[string]func()),
 		snap: mygoui.NewSignalFunc(initial, func(a, b domain.AppSnapshot) bool {
 			// Publication numbers and sub-second ticks have no visible effect.
 			a.Revision, b.Revision = 0, 0
@@ -553,9 +576,13 @@ func (s *appState) appVersion() string {
 }
 
 func (s *appState) mount() {
+	s.bindAgent()
 	applyWindowTheme(s.uiCtx, s.snap.Peek().Settings.Theme)
 	watchChange(s.uiCtx.WindowActive().Get, func(active bool) {
 		if active {
+			if s.page.Peek() == PageAgent && s.opts.AgentPresenter != nil {
+				s.opts.AgentPresenter.SetPageVisible(true)
+			}
 			s.refreshPermissions()
 		}
 	})
@@ -570,8 +597,28 @@ func (s *appState) mount() {
 	})
 
 	if s.opts.Navigator != nil {
-		s.opts.Navigator.attach(func(p Page) {
+		nav := s.opts.Navigator
+		nav.mu.Lock()
+		nav.onRefresh = func(key string, failed bool) {
 			s.post(func() {
+				s.refreshVocabulary()
+				if key != "" {
+					s.showToast(s.TPeek(key), failed)
+				}
+			})
+		}
+		nav.mu.Unlock()
+		nav.attach(func(p Page) {
+			s.post(func() {
+				if p == PageAgent || p == PageAgentSettings {
+					tab := 0
+					if p == PageAgentSettings {
+						tab = 1
+					}
+					s.page.Set(PageAgent)
+					s.agentTab.Set(tab)
+					return
+				}
 				s.page.Set(p)
 			})
 		})
@@ -871,10 +918,18 @@ func (s *appState) toastError(msg string) {
 }
 
 func (s *appState) showToast(msg string, isError bool) {
+	duration := 2600 * time.Millisecond
+	if isError {
+		duration = 4600 * time.Millisecond
+	}
+	s.pushToast(msg, isError, duration, nil)
+}
+
+func (s *appState) pushToast(msg string, isError bool, duration time.Duration, undo func()) {
 	if s.uiCtx == nil || msg == "" || s.ctx.Err() != nil {
 		return
 	}
-	stack := slices.DeleteFunc(slices.Clone(s.toasts.Peek()), func(toast mainToast) bool {
+	stack := slices.DeleteFunc(slices.Clone(s.toasts.Peek()), func(toast *mainToast) bool {
 		return toast.message == msg
 	})
 	s.cancelToastTimer(msg)
@@ -884,12 +939,8 @@ func (s *appState) showToast(msg string, isError bool) {
 		}
 		stack = stack[:1]
 	}
-	s.toasts.Set(append([]mainToast{{message: msg, isError: isError}}, stack...))
+	s.toasts.Set(append([]*mainToast{{message: msg, isError: isError, undo: undo}}, stack...))
 
-	duration := 2600 * time.Millisecond
-	if isError {
-		duration = 4600 * time.Millisecond
-	}
 	s.toastTimers[msg] = s.uiCtx.After(duration, func() { s.dismissToast(msg) })
 }
 
@@ -903,7 +954,7 @@ func (s *appState) cancelToastTimer(msg string) {
 func (s *appState) dismissToast(msg string) {
 	s.cancelToastTimer(msg)
 	stack := slices.Clone(s.toasts.Peek())
-	s.toasts.Set(slices.DeleteFunc(stack, func(toast mainToast) bool {
+	s.toasts.Set(slices.DeleteFunc(stack, func(toast *mainToast) bool {
 		return toast.message == msg
 	}))
 }
@@ -1253,6 +1304,7 @@ func (s *appState) openSound(target string) {
 	s.soundTarget = target
 	s.page.Set(PageSettings)
 }
+
 func (s *appState) openMicSettings() { s.openSound("mic") }
 
 func (s *appState) setLanguage(lang domain.Language) {

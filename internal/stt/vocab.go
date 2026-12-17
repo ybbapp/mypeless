@@ -157,6 +157,18 @@ func (v *Vocabulary) UnflagWord(word string) error {
 	})
 }
 
+// UndoRejectWord restores the prior flag and its captured evidence in one write.
+func (v *Vocabulary) UndoRejectWord(word string) error {
+	return v.editWord(word, func(item *term, now int64) error {
+		if !item.Blocked || item.FlaggedAt == 0 {
+			return domain.ErrInvalidConfig
+		}
+		item.Blocked, item.Flagged = false, true
+		item.RejectedAt, item.RejectedBy, item.RestoredAt = 0, "", now
+		return nil
+	})
+}
+
 func (v *Vocabulary) RestoreWord(word string) error {
 	return v.editWord(word, func(item *term, now int64) error {
 		if !item.Blocked {

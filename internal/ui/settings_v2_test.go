@@ -131,7 +131,7 @@ func TestHistoryUsageInteractions(test *testing.T) {
 	click("$2.00")
 	waitFor(test, view, "budget rollback", func() bool { return view.HasText("设置保存失败") && view.HasText("$1.00") })
 
-	click("AI 助手与维护")
+	click("AI 助手")
 	if view.HasText("用量与费用") || view.HasText("每日云端费用上限") {
 		test.Fatal(view.Texts())
 	}
@@ -259,9 +259,10 @@ func TestAgentDiagnostics(t *testing.T) {
 	svc := &fakeAgentCLIService{launchRes: agentcli.LaunchResult{Launched: true, AgentProvider: "codex"}}
 	opts.AgentCLI = svc
 	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 2200)
-	if err := view.Click("AI 助手与维护"); err != nil {
+	if err := view.Click("AI 助手"); err != nil {
 		t.Fatal(err)
 	}
+	syncClick(t, view, "定时与助手")
 	waitFor(t, view, "diagnostics available", func() bool { return view.HasText("让 AI 检查配置") })
 	if err := view.Click("复制脱敏报告"); err != nil {
 		t.Fatal(err)
@@ -562,9 +563,10 @@ func TestSettingsCrossNavigation(t *testing.T) {
 	waitFor(t, tt, "sound", func() bool { return tt.HasText("语音转文字") && tt.HasText("● 本地 AI 就绪 :18765") })
 	syncClick(t, tt, "AI 润色与模型")
 	waitFor(t, tt, "polish", func() bool { return tt.HasText("DeepSeek · deepseek-chat") && tt.HasText("润色模型服务") })
-	syncClick(t, tt, "AI 助手与维护")
+	syncClick(t, tt, "AI 助手")
+	syncClick(t, tt, "定时与助手")
 	waitFor(t, tt, "maintenance", func() bool {
-		return tt.HasText("润色规则已生效 · 固定 3 词 · 纠错 2 条 · 候选 5 词 · 2 个场景") && tt.HasText("启动 Agent 维护") && tt.HasText("将使用 Pi (pi)")
+		return tt.HasText("润色规则已生效 · 固定 3 词 · 纠错 2 条 · 候选 5 词 · 2 个场景") && tt.HasText("将使用 Pi (pi)")
 	})
 	// Copy maintenance prompt & Reload on Tab 0.
 	if err := tt.Click("复制指令"); err != nil {
@@ -693,7 +695,7 @@ func TestSettingsV2SenseVoiceLocalLLMPitfallWarning(t *testing.T) {
 }
 
 func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
-	// Case 1: No local Agent CLI installed -> neutral status, Launch Agent Maintenance gracefully copies prompt + opens dir.
+	// Case 1: No local Agent CLI installed -> neutral status, Review vocabulary gracefully copies prompt + opens dir.
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
@@ -722,9 +724,9 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1800)
 
 		waitFor(t, tt, "launch agent maintenance button ready", func() bool {
-			return tt.HasText("启动 Agent 维护")
+			return tt.HasText("立即整理词库")
 		})
-		if err := tt.Click("启动 Agent 维护"); err != nil {
+		if err := tt.Click("立即整理词库"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "graceful fallback copy + open dir + neutral toast", func() bool {
@@ -738,7 +740,7 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 		})
 
 		// Switch to Tab 1 -> neutral "未检测到" badge, never an error.
-		if err := tt.Click("AI 助手与维护"); err != nil {
+		if err := tt.Click("定时与助手"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "agent CLI shows neutral not detected", func() bool {
@@ -771,7 +773,7 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 		}
 		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1800)
 
-		if err := tt.Click("AI 助手与维护"); err != nil {
+		if err := tt.Click("定时与助手"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "missing configured shows gentle fallback notice", func() bool {
@@ -789,7 +791,7 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 		assertNoReactiveBugs(t, tt)
 	}
 
-	// Case 3: AgentCLI == nil -> Launch Agent Maintenance still copies prompt & opens dir gracefully.
+	// Case 3: AgentCLI == nil -> Review vocabulary still copies prompt & opens dir gracefully.
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageEnglish
@@ -806,9 +808,9 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 		}
 		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1800)
 		waitFor(t, tt, "english launch agent button", func() bool {
-			return tt.HasText("Launch Agent Maintenance")
+			return tt.HasText("Review vocabulary")
 		})
-		if err := tt.Click("Launch Agent Maintenance"); err != nil {
+		if err := tt.Click("Review vocabulary"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "nil agent service falls back gracefully", func() bool {
@@ -830,7 +832,7 @@ func TestSettingsV2PricingSource(t *testing.T) {
 	opts := newTestOptions(ctrl, PageAgent, nil)
 	opts.AgentCLI = &fakeAgentCLIService{}
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1060, 2200)
-	for _, label := range []string{"AI 助手与维护", "Agent CLI 高级参数"} {
+	for _, label := range []string{"定时与助手", "Agent CLI 高级参数"} {
 		if err := tt.Click(label); err != nil {
 			t.Fatal(err)
 		}
@@ -952,14 +954,14 @@ func TestSettingsV2AgentInAppProgressCancelAndHistory(t *testing.T) {
 
 	// Initial state: idle progress is hidden; yesterday's scheduled history entry is visible.
 	waitFor(t, tt, "initial rules card and yesterday history ready", func() bool {
-		return tt.HasText("启动 Agent 维护") &&
+		return tt.HasText("立即整理词库") &&
 			tt.HasText("执行记录") &&
 			tt.HasText("昨天 21:15 · 定时 · Pi (pi)") && tt.HasText("无内容变更") &&
 			!tt.HasText("● 正在维护")
 	})
 
-	// 1. Click "启动 Agent 维护" in default app mode -> invokes RunInApp (not Launch).
-	if err := tt.Click("启动 Agent 维护"); err != nil {
+	// 1. Click "立即整理词库" in default app mode -> invokes RunInApp (not Launch).
+	if err := tt.Click("立即整理词库"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "in-app run started", func() bool {
@@ -1013,7 +1015,7 @@ func TestSettingsV2AgentInAppProgressCancelAndHistory(t *testing.T) {
 	})
 
 	// 4. Start again and complete with 2 rules & 5 words changed -> reloads profile, triggers sync, updates badge & history.
-	if err := tt.Click("启动 Agent 维护"); err != nil {
+	if err := tt.Click("立即整理词库"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "second run started", func() bool {
@@ -1126,12 +1128,14 @@ func TestSettingsV2ScheduledMaintenanceAndLaunchMode(t *testing.T) {
 	opts.AgentCLI = agentSvc
 
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1060, 2200)
+	syncClick(t, tt, "定时与助手")
 
 	// 1. Tab 0: Scheduled maintenance switch starts OFF and interval dropdown is hidden.
 	waitFor(t, tt, "scheduled maintenance switch visible", func() bool {
 		return tt.HasText("定时维护") && !tt.HasText("每天")
 	})
 
+	syncClick(t, tt, "定时整理启动时弹出悬浮窗")
 	// Toggle ON -> interval select defaults to "每天".
 	if err := tt.Click("自动定时维护"); err != nil {
 		t.Fatal(err)
@@ -1180,11 +1184,11 @@ func TestSettingsV2ScheduledMaintenanceAndLaunchMode(t *testing.T) {
 	}
 	waitFor(t, tt, "weekly persisted", func() bool {
 		pm := ctrl.Snapshot().Settings.ProfileMaintenance
-		return pm.Enabled && pm.Interval == "weekly" && pm.Weekday == 2
+		return !pm.ShouldPopupOnSchedule() && pm.Enabled && pm.Interval == "weekly" && pm.Weekday == 2
 	})
 
 	// 2. Tab 1 AI Config: Launch Mode defaults to In-app and hides Launch Terminal dropdown.
-	if err := tt.Click("AI 助手与维护"); err != nil {
+	if err := tt.Click("AI 助手"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "launch mode defaults to in-app and hides terminal picker", func() bool {
@@ -1249,7 +1253,7 @@ func TestAgentTestLaunchStaysOnAgentCard(t *testing.T) {
 	opts := newTestOptions(ctrl, PageAgent, nil)
 	opts.AgentCLI = agentSvc
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1060, 2200)
-	if err := tt.Click("AI 助手与维护"); err != nil {
+	if err := tt.Click("定时与助手"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "test launch button", func() bool { return tt.HasText("测试启动") && !tt.HasText("支持但未安装") })
@@ -1283,8 +1287,8 @@ func TestAgentTestLaunchStaysOnAgentCard(t *testing.T) {
 	waitFor(t, tt, "test output does not jump to rules card", func() bool {
 		return tt.HasText("规则与词库") && !tt.HasText("test-anchor-ready") && !tt.HasText("停止")
 	})
-	syncClick(t, tt, "AI 助手与维护")
-	syncClick(t, tt, "启动 Agent 维护")
+	syncClick(t, tt, "AI 助手")
+	syncClick(t, tt, "立即整理词库")
 	waitFor(t, tt, "maintenance run started in rules card", func() bool {
 		agentSvc.mu.Lock()
 		started := len(agentSvc.runInAppCalls) == 1 && agentSvc.runInAppCalls[0].req.Source == agentcli.SourceMaintenance
@@ -1293,13 +1297,13 @@ func TestAgentTestLaunchStaysOnAgentCard(t *testing.T) {
 	})
 	agentSvc.emitProgress("maintenance-anchor-ready")
 	waitFor(t, tt, "maintenance console stays in rules card", func() bool {
-		return tt.HasText("maintenance-anchor-ready") && tt.HasText("启动 Agent 维护")
+		return tt.HasText("maintenance-anchor-ready") && tt.HasText("立即整理词库")
 	})
-	if err := tt.Click("AI 助手与维护"); err != nil {
+	if err := tt.Click("定时与助手"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "maintenance console does not jump to agent card", func() bool {
-		return tt.HasText("测试启动") && tt.HasText("maintenance-anchor-ready")
+		return tt.HasText("测试启动") && !tt.HasText("maintenance-anchor-ready")
 	})
 	assertNoReactiveBugs(t, tt)
 }

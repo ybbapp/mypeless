@@ -52,7 +52,7 @@ func renderMainToasts(s *appState) {
 				style.Gap(8),
 			).
 			Children(func() {
-				mygoui.For(s.toasts, func(toast mainToast) mainToast { return toast }, func(toast mainToast) {
+				mygoui.For(s.toasts, func(toast *mainToast) *mainToast { return toast }, func(toast *mainToast) {
 					tItem := toast
 					mygoui.ButtonBase().
 						Label(tItem.message).
@@ -62,7 +62,7 @@ func renderMainToasts(s *appState) {
 							style.Align(style.Center),
 							style.Padding(9, 13),
 							style.Gap(9),
-							style.MaxWidth(320),
+							style.MaxWidth(430),
 							style.Radius(11),
 							style.BorderWidth(1),
 							style.Background(style.LightDark(style.RGBA(255, 255, 255, 0.97), style.RGBA(26, 30, 39, 0.96))),
@@ -116,6 +116,9 @@ func renderMainToasts(s *appState) {
 								style.TextColor(style.Palette.Text),
 								style.MaxLines(3),
 							)
+							if tItem.undo != nil {
+								mygoui.Button(s.TPeek("agent.float.undo")).OnClick(func() { s.dismissToast(tItem.message); tItem.undo() })
+							}
 						})
 				})
 			})
@@ -177,8 +180,13 @@ func renderWorkspace(s *appState) {
 					mygoui.SidebarSection(t(s.tr, lang, "nav.daily"), nil, func() {
 						item(PageHome, icons.home)
 						item(PageHistory, icons.history)
-						renderAgentItem(s, item(PageAgent, icons.screen))
 					})
+					divider := func() {
+						mygoui.Box().Style(style.Margin(8, 6), style.Height(1), style.Background(currentTokens().TextMuted.Alpha(.21)))
+					}
+					divider()
+					renderAgentItem(s, item(PageAgent, icons.sparkle))
+					divider()
 					mygoui.SidebarSection(t(s.tr, lang, "nav.personal"), nil, func() { item(PageScenes, icons.scenes); item(PagePolish, icons.sparkle) })
 					mygoui.SidebarSection(t(s.tr, lang, "nav.config"), nil, func() { item(PageSettings, icons.mic); item(PageSystem, icons.settings) })
 				}).Label(t(s.tr, lang, "nav.mainNavigation")).Style(

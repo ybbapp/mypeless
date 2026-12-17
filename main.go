@@ -248,6 +248,22 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	capsule.Start(ctx)
 
 	navigator := &ui.Navigator{}
+	presenter := overlay.NewAgentPresenter()
+	agentWindow, err := overlay.NewAgentFloatWindow(app, presenter, ctrl, tr)
+	if err != nil {
+		return fmt.Errorf("create agent window: %w", err)
+	}
+	agentWindow.Start(ctx)
+	app.OnBeforeQuit(func(*mygo.QuitEvent) { agentWindow.Close() })
+	if profileStore != nil {
+		agentRunner.Reload = func() error { _, err := profileStore.Reload(); return err }
+	}
+	runs := agentRunner.Subscribe(ctx)
+	go func() {
+		for state := range runs {
+			presenter.UpdateFromRunState(state)
+		}
+	}()
 	localMonitor := audio.NewLevelMonitor()
 	micMonitor := phonemic.NewRouterLevelMonitor(localMonitor, phoneMic)
 	historyPlayer := audio.NewPlayer()
@@ -280,6 +296,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	}
 	opts := ui.MainWindowOptions(ctrl, tr, ui.MainViewOptions{
 		Navigator:           navigator,
+		AgentPresenter:      presenter,
 		Trial:               trialRunner{ctrl},
 		ProbeGlobalShortcut: func(ctx context.Context) (bool, error) { return probeShortcut(ctx, ctrl) },
 		Setup:               setup,
@@ -328,7 +345,31 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		}
 	}
 
+	window.OnHide(func() { presenter.SetPageVisible(false) })
+	presenter.SetCallbacks(overlay.AgentPresenterCallbacks{
+		OnDock:         openPage(ui.PageAgent),
+		OnOpenSettings: func() { presenter.Hide(); openPage(ui.PageAgentSettings)() },
+		OnStop:         agentRunner.Cancel,
+		OnCancelQueued: func() { agentRunner.CancelQueued() },
+		OnRetry: func() {
+			go func() {
+				if err := agentRunner.Retry(ctx); err != nil {
+					navigator.RefreshVocabulary("agent.retryFailed", true)
+				}
+			}()
+		},
+		OnRevert: func() {
+			go func() {
+				if err := agentRunner.RevertLastRun(); err != nil {
+					navigator.RefreshVocabulary("agent.undoFailed", true)
+					return
+				}
+				navigator.RefreshVocabulary("agent.undone", false)
+			}()
+		},
+	})
 	if _, err := ui.SetupTray(app, ctrl, tr, ui.TrayActions{
+		Agent:            presenter,
 		Updater:          updateMgr,
 		UpdateFeed:       updateFeed,
 		OnOpenMainWindow: showMain,
@@ -378,9 +419,15 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 			}
 			return page.Total, nil
 		},
-		IsBusy: func() bool {
-			return ctrl.Snapshot().Capsule.Phase == domain.CapsuleListening
+		CapsulePhase: func() domain.CapsulePhase { return ctrl.Snapshot().Capsule.Phase },
+		PendingYellowCount: func() int {
+			if profileStore == nil {
+				return 0
+			}
+			return profileStore.Summary().PendingYellowCount
 		},
+		IsPresenting: native.IsFullScreenOrPresenting,
+		AutoPopFloat: presenter.ShowForSchedule,
 		BuildRequest: func(cfg domain.Settings) agentcli.LaunchRequest {
 			lang := cfg.Language
 			if lang == "" {
@@ -400,11 +447,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 			}
 		},
 		OnCompleted: func(c context.Context, state agentcli.RunState) {
-			if profileStore != nil {
-				if _, err := profileStore.Reload(); err != nil {
-					log.Printf("reload profile after scheduled maintenance: %v", err)
-				}
-			}
+			navigator.RefreshVocabulary("", false)
 			finished := state.FinishedAt
 			if finished.IsZero() {
 				finished = time.Now()

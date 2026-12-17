@@ -18,6 +18,8 @@ import (
 	"github.com/ybbapp/mypeless/internal/agentcli"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
+	"github.com/ybbapp/mypeless/internal/stt"
+	"github.com/ybbapp/mypeless/internal/ui/overlay"
 	"github.com/ybbapp/mypeless/internal/updater"
 )
 
@@ -589,7 +591,7 @@ func TestSidebarNavigationAndLanguageThemeSwitch(t *testing.T) {
 		return tt.HasText("Current Configuration") && tt.HasText("Hey team, let's ship the release today.")
 	})
 
-	for _, group := range []string{"Daily Use", "Personalization", "Configuration & System"} {
+	for _, group := range []string{"Daily Use", "Personalization", "Settings"} {
 		if !tt.HasText(group) {
 			t.Fatal(group)
 		}
@@ -600,8 +602,8 @@ func TestSidebarNavigationAndLanguageThemeSwitch(t *testing.T) {
 	}{
 		{"History", "Clear All History"},
 		{"Sound & Recognition", "On-device offline only"},
-		{"Vocabulary & Scenes", "Automatic cleanup"},
-		{"AI Assistant & Maintenance", "Copy Setup Instructions"},
+		{"Vocabulary & Scenes", "Rules & Vocabulary"},
+		{"AI Assistant", "Review vocabulary"},
 		{"Shortcuts & System", "Launch at Startup"},
 		{"AI Polish & Models", "Polish Model Service"},
 		{"Home", "Current Configuration"},
@@ -854,12 +856,19 @@ type vocabController struct {
 
 func (ctrl *vocabController) Vocabulary() domain.VocabularyEditor { return ctrl }
 func (ctrl *vocabController) Words() []domain.VocabularyWord      { return ctrl.words }
-func (*vocabController) FlagWord(string) error                    { return nil }
-func (*vocabController) UnflagWord(string) error                  { return nil }
-func (*vocabController) RejectWord(string) error                  { return nil }
-func (*vocabController) RestoreWord(string) error                 { return nil }
-func (*vocabController) ListBlocked() []domain.VocabularyWord     { return nil }
-func (*vocabController) LastResolution() *domain.VocabResolution  { return nil }
+func (c *vocabController) FlagWord(word string) error {
+	for i, w := range c.words {
+		if w.Text == word {
+			c.words[i].Card = domain.VocabCardYellow
+		}
+	}
+	return nil
+}
+func (*vocabController) UnflagWord(string) error                 { return nil }
+func (c *vocabController) RejectWord(word string) error          { return c.SetWord(word, false) }
+func (*vocabController) RestoreWord(string) error                { return nil }
+func (*vocabController) ListBlocked() []domain.VocabularyWord    { return nil }
+func (*vocabController) LastResolution() *domain.VocabResolution { return nil }
 func (ctrl *vocabController) SetWord(word string, pinned bool) error {
 	ctrl.words = slices.DeleteFunc(ctrl.words, func(item domain.VocabularyWord) bool { return item.Text == word })
 	if pinned {
@@ -880,9 +889,14 @@ func TestSettingsVocabulary(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "pinned term", func() bool { return tt.HasText("Pinned") && len(ctrl.words) == 2 && ctrl.words[1].Text == "COS" })
-	if err := tt.Click("Block WDGT"); err != nil {
-		t.Fatal(err)
+	syncClick(t, tt, "WDGT")
+	syncClick(t, tt, "WDGT")
+	if !tt.HasText("Flagged 1") {
+		t.Fatal(tt.Texts())
 	}
+	tt.Advance(360 * time.Millisecond)
+	syncClick(t, tt, "WDGT")
+	tt.Advance(200 * time.Millisecond)
 	waitFor(t, tt, "blocked term", func() bool { return !tt.HasText("Learned from dictation") && len(ctrl.words) == 1 })
 	assertNoReactiveBugs(t, tt)
 }
@@ -2518,10 +2532,84 @@ func TestWritingOptionsAndAppScene(t *testing.T) {
 	tt.Type("Keep it short")
 	syncClick(t, tt, "Save")
 	waitFor(t, tt, "rule saved separately", func() bool {
+		if _, editing := tt.Find("Writing instructions"); editing {
+			return false
+		}
 		rules, _ := ctrl.ListAppStyleRules(t.Context())
 		return len(rules) == 2 && rules[1].Instructions == "Keep it short" && ctrl.Snapshot().Settings.PolishInstructions == "" && tt.HasText("Save Settings")
 	})
 	syncClick(t, tt, "Save Settings")
 	waitFor(t, tt, "polish instructions", func() bool { return ctrl.Snapshot().Settings.PolishInstructions == "Keep acronyms" })
 	assertNoReactiveBugs(t, tt)
+}
+
+type cardController struct {
+	*fakeController
+	editor domain.VocabularyEditor
+}
+
+func (c *cardController) Vocabulary() domain.VocabularyEditor { return c.editor }
+
+func TestVocabularyUndoAndRestore(t *testing.T) {
+	words, err := stt.OpenVocabulary(filepath.Join(t.TempDir(), "vocabulary.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := words.SetWord("MyGo", true); err != nil {
+		t.Fatal(err)
+	}
+	c := &cardController{newFakeController(true), words}
+	view := mygoui.NewTester(NewMainView(c, &i18n.Translator{}, newTestOptions(c.fakeController, PageScenes, nil)), 1050, 900)
+	before, _ := view.Find("MyGo")
+	syncClick(t, view, "MyGo")
+	if after, _ := view.Find("MyGo"); after != before {
+		t.Fatalf("moved %v -> %v", before, after)
+	}
+	view.Advance(360 * time.Millisecond)
+	syncClick(t, view, "MyGo")
+	view.Advance(200 * time.Millisecond)
+	if len(words.ListBlocked()) != 1 {
+		t.Fatal(view.Texts())
+	}
+	syncClick(t, view, "Undo")
+	if w := words.Words()[0]; w.Text != "MyGo" || w.Card != domain.VocabCardYellow || !w.Pinned {
+		t.Fatal(w)
+	}
+	if err := view.RightClick("MyGo"); err != nil {
+		t.Fatal(err)
+	}
+	if err := view.ChooseMenuItem("Unflag"); err != nil {
+		t.Fatal(err)
+	}
+	if w := words.Words()[0]; w.Card != domain.VocabCardNone || !w.Pinned {
+		t.Fatal(w)
+	}
+	syncClick(t, view, "MyGo")
+	view.Advance(360 * time.Millisecond)
+	syncClick(t, view, "MyGo")
+	view.Advance(200 * time.Millisecond)
+	syncClick(t, view, "Blocked 1")
+	syncClick(t, view, "MyGo")
+	if len(words.ListBlocked()) > 0 || !words.Words()[0].Pinned {
+		t.Fatal(view.Texts())
+	}
+	assertNoReactiveBugs(t, view)
+}
+
+func TestAgentSessionMovesBetweenWindows(t *testing.T) {
+	c := newFakeController(true)
+	opts := newTestOptions(c, PageAgent, nil)
+	p := overlay.NewAgentPresenter()
+	opts.AgentPresenter = p
+	run := consoleFixture()
+	p.UpdateFromRunState(run)
+	opts.AgentCLI = &fakeAgentCLIService{runState: run}
+	view := mygoui.NewTester(NewMainView(c, &i18n.Translator{}, opts), 1050, 800)
+	syncClick(t, view, "Pop out ↗")
+	waitFor(t, view, "floating", func() bool { return view.HasText("Session open in floating window") && !view.HasText("Read polish.md") })
+	syncClick(t, view, "Dock to app")
+	waitFor(t, view, "docked", func() bool { return p.Mode() == overlay.ModeDocked && view.HasText("Read polish.md") })
+	syncClick(t, view, "History")
+	waitFor(t, view, "background", func() bool { return p.Mode() == overlay.ModeHidden })
+	assertNoReactiveBugs(t, view)
 }

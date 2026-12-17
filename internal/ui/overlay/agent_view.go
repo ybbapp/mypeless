@@ -24,86 +24,58 @@ var (
 )
 
 type agentViewStrings struct {
-	defaultTitle      string
-	doneTitle         string
-	cancelledTitle    string
-	failedTitle       string
-	runningStage      string
-	noChangesSummary  string
-	failedFallback    string
-	dockToApp         string
-	hideToBg          string
-	closeLabel        string
-	expandDetails     string
-	collapseDetails   string
-	viewChanges       string
-	hideChanges       string
-	viewLogs          string
-	hideLogs          string
-	stop              string
-	undo              string
-	retry             string
-	openSettings      string
-	queuedPrefix      string
-	cancelQueue       string
-	emptyLogs         string
-	emptyDiffs        string
+	defaultTitle     string
+	doneTitle        string
+	cancelledTitle   string
+	failedTitle      string
+	runningStage     string
+	noChangesSummary string
+	failedFallback   string
+	dockToApp        string
+	hideToBg         string
+	closeLabel       string
+	expandDetails    string
+	collapseDetails  string
+	viewChanges      string
+	hideChanges      string
+	viewLogs         string
+	hideLogs         string
+	stop             string
+	undo             string
+	retry            string
+	openSettings     string
+	queuedPrefix     string
+	cancelQueue      string
+	emptyLogs        string
+	emptyDiffs       string
 }
 
 func agentStringsForLang(lang domain.Language) agentViewStrings {
-	if lang == domain.LanguageEnglish {
-		return agentViewStrings{
-			defaultTitle:     "Agent Task",
-			doneTitle:        "Completed",
-			cancelledTitle:   "Stopped",
-			failedTitle:      "Task Incomplete",
-			runningStage:     "Working on your vocabulary…",
-			noChangesSummary: "No vocabulary changes needed",
-			failedFallback:   "The assistant could not finish this task.",
-			dockToApp:        "Dock to app",
-			hideToBg:         "Hide to background",
-			closeLabel:       "Close",
-			expandDetails:    "Details ▾",
-			collapseDetails:  "Collapse ▴",
-			viewChanges:      "Changes",
-			hideChanges:      "Hide changes",
-			viewLogs:         "Logs",
-			hideLogs:         "Hide logs",
-			stop:             "Stop",
-			undo:             "Undo",
-			retry:            "Retry",
-			openSettings:     "Settings",
-			queuedPrefix:     "Queued: ",
-			cancelQueue:      "Cancel",
-			emptyLogs:        "Waiting for activity…",
-			emptyDiffs:       "No file changes recorded.",
-		}
-	}
 	return agentViewStrings{
-		defaultTitle:     "定时整理",
-		doneTitle:        "整理完成",
-		cancelledTitle:   "已停止",
-		failedTitle:      "整理未完成",
-		runningStage:     "正在整理词库…",
-		noChangesSummary: "未发现需要调整的词条",
-		failedFallback:   "助手未能完成本次整理",
-		dockToApp:        "放回应用",
-		hideToBg:         "隐藏到后台",
-		closeLabel:       "关闭",
-		expandDetails:    "展开详情 ▾",
-		collapseDetails:  "收起详情 ▴",
-		viewChanges:      "查看变更",
-		hideChanges:      "收起变更",
-		viewLogs:         "查看日志",
-		hideLogs:         "收起日志",
-		stop:             "停止",
-		undo:             "撤销",
-		retry:            "重试",
-		openSettings:     "去设置",
-		queuedPrefix:     "排队中：",
-		cancelQueue:      "取消",
-		emptyLogs:        "正在准备…",
-		emptyDiffs:       "暂无文件变更",
+		defaultTitle:     i18n.T(lang, "agent.float.defaultTitle"),
+		doneTitle:        i18n.T(lang, "agent.float.doneTitle"),
+		cancelledTitle:   i18n.T(lang, "agent.float.cancelledTitle"),
+		failedTitle:      i18n.T(lang, "agent.float.failedTitle"),
+		runningStage:     i18n.T(lang, "agent.float.runningStage"),
+		noChangesSummary: i18n.T(lang, "agent.float.noChangesSummary"),
+		failedFallback:   i18n.T(lang, "agent.float.failedFallback"),
+		dockToApp:        i18n.T(lang, "agent.float.dockToApp"),
+		hideToBg:         i18n.T(lang, "agent.float.hideToBg"),
+		closeLabel:       i18n.T(lang, "agent.float.closeLabel"),
+		expandDetails:    i18n.T(lang, "agent.float.expandDetails"),
+		collapseDetails:  i18n.T(lang, "agent.float.collapseDetails"),
+		viewChanges:      i18n.T(lang, "agent.float.viewChanges"),
+		hideChanges:      i18n.T(lang, "agent.float.hideChanges"),
+		viewLogs:         i18n.T(lang, "agent.float.viewLogs"),
+		hideLogs:         i18n.T(lang, "agent.float.hideLogs"),
+		stop:             i18n.T(lang, "agent.float.stop"),
+		undo:             i18n.T(lang, "agent.float.undo"),
+		retry:            i18n.T(lang, "agent.float.retry"),
+		openSettings:     i18n.T(lang, "agent.float.openSettings"),
+		queuedPrefix:     i18n.T(lang, "agent.float.queuedPrefix"),
+		cancelQueue:      i18n.T(lang, "agent.float.cancelQueue"),
+		emptyLogs:        i18n.T(lang, "agent.float.emptyLogs"),
+		emptyDiffs:       i18n.T(lang, "agent.float.emptyDiffs"),
 	}
 }
 
@@ -361,7 +333,11 @@ func renderAgentTopBar(
 
 			// Title.
 			ui.Text(func() string {
-				return agentTopBarTitle(stateSig.Get().Task, agentStringsForLang(lang()))
+				task := stateSig.Get().Task
+				if task.TaskTitle == "" && task.Trigger != "scheduled" {
+					task.TaskTitle = i18n.T(lang(), "nav.agent")
+				}
+				return agentTopBarTitle(task, agentStringsForLang(lang()))
 			}).Style(
 				style.FontSize(13),
 				style.FontWeight(style.Semibold),
@@ -452,6 +428,14 @@ func renderAgentCompactBody(stateSig *ui.Signal[*AgentPresenterState], lang func
 					if strings.TrimSpace(task.ErrorMessage) != "" {
 						return task.ErrorMessage
 					}
+					switch agentcli.ErrorKind(task.ErrorKind) {
+					case agentcli.ErrorTimeout:
+						return i18n.T(lang(), "agent.timeout")
+					case agentcli.ErrorNotInstalled:
+						return i18n.T(lang(), "agent.missing")
+					case agentcli.ErrorAuthRateLimit:
+						return i18n.T(lang(), "agent.auth")
+					}
 					return agentStringsForLang(lang()).failedFallback
 				}).Style(
 					style.FontSize(13),
@@ -482,7 +466,7 @@ func renderAgentCompactBody(stateSig *ui.Signal[*AgentPresenterState], lang func
 					}
 					return previews
 				}, func(item string) string { return item }, func(item string) {
-					ui.Text("· " + item).Style(
+					ui.Text("· "+item).Style(
 						style.FontSize(12),
 						style.TextColor(colorTextSoft),
 						style.MaxLines(1),
@@ -495,6 +479,9 @@ func renderAgentCompactBody(stateSig *ui.Signal[*AgentPresenterState], lang func
 					task := stateSig.Get().Task
 					if strings.TrimSpace(task.StageSummary) != "" {
 						return task.StageSummary
+					}
+					if task.Source == agentcli.SourceDiagnosis {
+						return i18n.T(lang(), "agent.diagnose")
 					}
 					return agentStringsForLang(lang()).runningStage
 				}).Style(

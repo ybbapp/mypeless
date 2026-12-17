@@ -117,6 +117,7 @@ func (state RunState) clone() RunState {
 }
 
 type Runner struct {
+	lastRequest *runRequest
 	Reload      func() error
 	backup      *runBackup
 	reverting   bool
@@ -265,7 +266,19 @@ func (runner *Runner) cancelQueued(expected *runRequest) bool {
 	return true
 }
 
+// Retry repeats only the failed request, keeping its prompt out of published UI state.
+func (runner *Runner) Retry(ctx context.Context) error {
+	runner.mu.Lock()
+	defer runner.mu.Unlock()
+	if runner.state.Status != "failed" || runner.lastRequest == nil || runner.cancel != nil || runner.queued != nil || runner.reverting {
+		return ErrBusy
+	}
+	prev := runner.lastRequest
+	return runner.startLocked(&runRequest{ctx: ctx, cfg: prev.cfg, req: prev.req, trigger: "manual", onDone: prev.onDone})
+}
+
 func (runner *Runner) startLocked(task *runRequest) error {
+	runner.lastRequest = task
 	ctx, cfg, req := task.ctx, task.cfg, task.req
 	det := runner.manager.detectAgents(cfg)
 	if len(det.Candidates) == 0 {
@@ -446,6 +459,12 @@ func (runner *Runner) wait(ctx context.Context, cmd *exec.Cmd, output *commandOu
 		final.ErrorKind = final.failureKind(ctx.Err())
 	}
 	if run.req.Source == SourceMaintenance && cmd.Dir != "" {
+		// Include inferred vocabulary feedback in the undo transaction.
+		if runner.Reload != nil {
+			if err := runner.Reload(); err != nil {
+				final.Status, final.Stage, final.ErrorKind = "failed", "failed", ErrorFailed
+			}
+		}
 		final.CanRevert = runner.finishBackup(after)
 	}
 	final.Usage, final.Cost = output.usage.estimate(ctx, runner.catalog, output.source)

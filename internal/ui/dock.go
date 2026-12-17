@@ -1,7 +1,7 @@
 package ui
 
 import (
-	"context"
+	"math"
 	"strconv"
 
 	"github.com/egoist/mygo/style"
@@ -10,18 +10,38 @@ import (
 	"github.com/ybbapp/mypeless/internal/updater"
 )
 
+func pulseMark(width, height float32, color style.Color, pulse bool) {
+	mygoui.Box().Style(style.Width(width), style.Height(height), style.NoShrink(true)).Draw(func(p *mygoui.Painter, r mygoui.Rect) {
+		c := color
+		if pulse && !p.ReduceMotion() {
+			c = c.Alpha(float32(.68 + .3*math.Sin(float64(p.Now().UnixMilli())*2*math.Pi/1800)))
+			p.AnimationFrame()
+		}
+		p.Fill(r, c, width/2)
+	})
+}
+
 func renderAgentItem(s *appState, item mygoui.Element) {
-	if s.opts.AgentCLI == nil {
-		return
-	}
-	ctx, cancel := context.WithCancel(s.ctx)
-	mygoui.OnCleanup(cancel)
-	initial := s.opts.AgentCLI.RunState()
-	run := mygoui.NewSignal(&initial)
-	subscribeAgentRun(s, ctx, run)
 	item.Children(func() {
-		mygoui.Show(func() bool { return run.Get().Status == "running" }, func() {
-			mygoui.Box().Style(style.Width(7), style.Height(7), style.Radius(4), style.Background(currentTokens().Success))
+		mygoui.Show(s.floating, func() { mygoui.Text("↗").Style(mutedTextStyle) })
+		mygoui.DynamicOn(func() string {
+			st := s.session.Get()
+			if st.Task.Status == "running" || st.Task.Status == "failed" {
+				return st.Task.Status
+			}
+			if st.Unread {
+				return "unread"
+			}
+			return ""
+		}, func(status string) {
+			if status == "" {
+				return
+			}
+			color := currentTokens().Accent
+			if status == "failed" {
+				color = currentTokens().Warning
+			}
+			pulseMark(7, 7, color, status == "running")
 		})
 	})
 }
