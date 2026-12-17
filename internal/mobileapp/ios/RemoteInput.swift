@@ -1,5 +1,6 @@
 import AVFoundation
 import CallKit
+import CoreMotion
 import UIKit
 import UniformTypeIdentifiers
 
@@ -9,7 +10,12 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private var sessionMode: AVAudioSession.Mode?
     private var keepAlive = false
     private var callKitWanted = false
-    private var proximityWanted = true
+    private var proximityWanted = false
+    private let motion = CMMotionManager()
+    private var handsetEpoch = 0
+    private var practice = false
+    private var posture = ""
+    private var lastCallReady: Bool?
     private var isNear = false
     private var callHostName = ""
     private var recording = false
@@ -20,7 +26,9 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private var callProvider: CXProvider?
     private let callController = CXCallController()
     private var activeCallUUID: UUID?
-    private var callAudioActive = false
+    private var callAudioActive = false {
+        didSet { reportCallReady() }
+    }
     private var callMuted = false
     private var endingProgrammatically = false
     private var mutingProgrammatically = false
@@ -30,7 +38,10 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private var destination: IMERecorder?
     private var bridge: IMERecorder? {
         get { routeLock.withLock { destination } }
-        set { routeLock.withLock { destination = newValue } }
+        set {
+            routeLock.withLock { destination = newValue }
+            reportCallReady()
+        }
     }
     private var borrowedTap = false
     private var bridgePaused = false
@@ -43,6 +54,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private var keyboardCapturing = false // protected by routeLock on the audio thread
 
     deinit {
+        motion.stopAccelerometerUpdates()
         CFNotificationCenterRemoveEveryObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque())
         captureTimer?.invalidate()
     }
@@ -57,6 +69,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         }
         guard active != keyboardCapturing else { return }
         routeLock.withLock { keyboardCapturing = active }
+        reportCallReady()
         if !active {
             recoverAudio()
             return
@@ -97,24 +110,65 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         PluginHost.emit("remoteinput", "background")
     }
 
+    private func reportCallReady() {
+        let ready = callAudioActive && callKitWanted && activeCallUUID != nil &&
+            !endingProgrammatically && !interrupted && !keyboardCapturing && bridge == nil
+        guard ready != lastCallReady else { return }
+        lastCallReady = ready
+        PluginHost.emit("remoteinput", "keepAliveReady", ["ready": ready])
+        syncProximityMonitoring()
+    }
+
+    private var monitoringHandset: Bool {
+        handsetEpoch != 0 && (practice || lastCallReady == true)
+    }
+
     private func syncProximityMonitoring() {
-        // Keep proximity sensor continuously active whenever enabled while connected
-        // (matching traditional phone call behavior: bring to ear -> screen off & near-field).
-        let shouldMonitor = proximityWanted
-        let apply = {
-            if UIDevice.current.isProximityMonitoringEnabled != shouldMonitor {
-                UIDevice.current.isProximityMonitoringEnabled = shouldMonitor
-            }
-            if !shouldMonitor && self.isNear {
-                self.isNear = false
-                PluginHost.emit("remoteinput", "audioProfile", ["profile": "open", "near": false])
-            }
+        let device = UIDevice.current
+        let wanted = proximityWanted || monitoringHandset
+        if device.isProximityMonitoringEnabled != wanted {
+            device.isProximityMonitoringEnabled = wanted
         }
-        if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
+        let available = device.isProximityMonitoringEnabled
+        if wanted {
+            PluginHost.emit("remoteinput", "proximityAvailable", ["epoch": handsetEpoch,
+                "available": available, "screenOff": available])
+        }
+        if monitoringHandset && available {
+            if !motion.isAccelerometerAvailable {
+                sendPosture("upright")
+            } else if !motion.isAccelerometerActive {
+                motion.accelerometerUpdateInterval = 0.2
+                let epoch = handsetEpoch
+                motion.startAccelerometerUpdates(to: .main) { [weak self] sample, _ in
+                    guard let self, self.monitoringHandset, self.handsetEpoch == epoch,
+                          let a = sample?.acceleration else { return }
+                    self.sendPosture(a.z > 0.85 ? "faceDown" : a.y > 0.75 ? "upsideDown" : "upright")
+                }
+            }
+        } else {
+            motion.stopAccelerometerUpdates()
+            posture = ""
+        }
+        if available {
+            proximityChanged()
+        } else if isNear {
+            isNear = false
+            PluginHost.emit("remoteinput", "audioProfile", ["profile": "open", "near": false])
+        }
+    }
+
+    private func sendPosture(_ value: String) {
+        guard value != posture else { return }
+        posture = value
+        PluginHost.emit("remoteinput", "posture", ["epoch": handsetEpoch, "posture": value])
     }
 
     @objc private func proximityChanged() {
+        guard UIDevice.current.isProximityMonitoringEnabled else { return }
         let near = UIDevice.current.proximityState
+        PluginHost.emit("remoteinput", "proximity", ["epoch": handsetEpoch, "near": near])
+        // Audio routing can roll back independently of the physical sensor.
         guard near != isNear else { return }
         isNear = near
         PluginHost.emit("remoteinput", "audioProfile", ["profile": near ? "earpiece" : "open", "near": near])
@@ -187,6 +241,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             ? [.allowBluetooth, .allowBluetoothA2DP]
             : [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP, .mixWithOthers]
         try session.setCategory(.playAndRecord, mode: desiredMode, options: options)
+        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
         sessionCategory = .playAndRecord
         sessionMode = desiredMode
     }
@@ -392,6 +447,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.interrupted = kind == .began
+            self.reportCallReady()
             if self.interrupted {
                 self.pauseBridge()
                 self.releaseEngine()
@@ -543,6 +599,22 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                     AVCaptureDevice.showSystemUserInterface(.microphoneModes)
                 }
                 return reply(.success(micModeStatus()))
+            case "handset":
+                motion.stopAccelerometerUpdates()
+                posture = ""
+                handsetEpoch = args["epoch"] as? Int ?? 0
+                practice = args["practice"] as? Bool == true
+                syncProximityMonitoring()
+            case "handsetHaptic":
+                switch args["action"] as? String {
+                case "start":
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.07) {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    }
+                case "stop": UINotificationFeedbackGenerator().notificationOccurred(.success)
+                default: UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                }
             case "observe": observe()
             case "confirmDictation": confirmDictation()
             case "keepScreenOn": UIApplication.shared.isIdleTimerDisabled = args["enabled"] as? Bool == true
@@ -555,6 +627,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                 if let host = args["host"] as? String {
                     callHostName = host
                 }
+                reportCallReady()
                 if callKitWanted {
                     startCallKitSession()
                 } else {
