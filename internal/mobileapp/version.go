@@ -12,7 +12,7 @@ import (
 	"github.com/egoist/mygo"
 )
 
-const mobileVersion = "0.2.9"
+const mobileVersion = "0.3.0"
 
 func currentMobileVersion() string {
 	if mygo.App != nil {

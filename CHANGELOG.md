@@ -2,7 +2,15 @@
 
 ## Unreleased
 
-- macOS 版内置命令行。用 `doctor --json` 检查听写配置、权限、麦克风和服务设置，用 `config set --dry-run` 预览修改。设置中的「让 AI 检查配置」和「复制排查指令」可引导用户自己的 AI 助手排查问题。[使用指南](docs/cli.md)
+## 0.3.0
+
+macOS 版内置命令行，可检查听写配置并预览修改。iOS 键盘在把令牌或音频发到局域网地址之前，先确认对端持有配对密钥；可在多台已配对 Mac 间选择，并流式显示显式 AI 润色。
+
+- **macOS 命令行 (`docs/cli.md`)**: 用 `doctor --json` 检查听写配置、权限、麦克风和服务设置，用 `config set --dry-run` 预览修改。设置中的「让 AI 检查配置」和「复制排查指令」可引导用户自己的 AI 助手排查问题。
+- **局域网路由核验 (`internal/phonemic/compute.go`, `internal/mobileapp/`)**: 新增路由证明。手机在多地址或缓存 IP 上先核对证明，再发送 Bearer 令牌或音频，避免打到过期地址。键盘可发现并切换已配对的 Mac。
+- **键盘显式润色与流式结果 (`internal/pipeline/remote_compute.go`, `internal/mobileapp/ios/`)**: 键盘可对当前文本做显式 AI 润色；主机按 NDJSON 推送增量。未配置模型时明确失败，不再静默返回原文。实时预览沿用词库提示。
+- **主机地址刷新 (`internal/phonemic/signaling.go`)**: 信令保持期间每 5 秒刷新局域网地址，即使 WebRTC 候选未变也会更新。
+- **Agent 流式日志 (`internal/agentcli/`)**: 按步骤合并思考与回复增量，避免流式输出被拆成碎片。
 
 ## 0.2.9
 
