@@ -4,6 +4,7 @@ package domain
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"time"
 )
@@ -144,7 +145,8 @@ const (
 )
 
 type Settings struct {
-	CostSafety CostSafetyConfig `json:"costSafety,omitempty"`
+	GlobalDictation FeatureIntent    `json:"globalDictation"`
+	CostSafety      CostSafetyConfig `json:"costSafety,omitempty"`
 
 	AgentCLI              AgentCLIConfig           `json:"agentCli,omitempty"`
 	ProfileMaintenance    ProfileMaintenanceConfig `json:"profileMaintenance,omitempty"`
@@ -198,10 +200,17 @@ func (s Settings) EffectivePolishMinChars() int {
 func (settings *Settings) UnmarshalJSON(data []byte) error {
 	type stored Settings
 	next := stored(*settings)
+	next.GlobalDictation = ""
 	next.Sync.Enabled = true
 	next.ContextAdaptation = true
 	if err := json.Unmarshal(data, &next); err != nil {
 		return err
+	}
+	if next.GlobalDictation == "" {
+		next.GlobalDictation = IntentUnselected
+		if next.OnboardingComplete || len(next.Hotkeys.Bindings) > 0 && !reflect.DeepEqual(next.Hotkeys, DefaultSettings().Hotkeys) {
+			next.GlobalDictation = IntentEnabled
+		}
 	}
 	*settings = Settings(next)
 	return nil
@@ -212,10 +221,11 @@ func (settings *Settings) UnmarshalJSON(data []byte) error {
 // only run after the user configures them.
 func DefaultSettings() Settings {
 	return Settings{
-		CostSafety: CostSafetyConfig{DailyBudgetUSD: 1},
-		Sync:       SyncSettings{Enabled: true},
-		Language:   LanguageEnglish,
-		Theme:      ThemeSystem,
+		GlobalDictation: IntentUnselected,
+		CostSafety:      CostSafetyConfig{DailyBudgetUSD: 1},
+		Sync:            SyncSettings{Enabled: true},
+		Language:        LanguageEnglish,
+		Theme:           ThemeSystem,
 		Hotkeys: HotkeyConfig{Bindings: []HotkeyBinding{
 			{Mode: HotkeyPTT, Modifiers: []HotkeyModifier{ModifierFn}, DoubleTap: true},
 		}},

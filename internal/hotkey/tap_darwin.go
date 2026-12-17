@@ -2,8 +2,6 @@ package hotkey
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"os"
 	"runtime"
 	"sync"
@@ -32,12 +30,12 @@ const (
 )
 
 type tapAPI struct {
-	preflight func() bool
-	create    func(uint32, uint32, uint32, uint64, uintptr, uintptr) uintptr
-	enable    func(uintptr, bool)
-	enabled   func(uintptr) bool
-	flags     func(uintptr) uint64
-	field     func(uintptr, uint32) int64
+	valid   func(uintptr) bool
+	create  func(uint32, uint32, uint32, uint64, uintptr, uintptr) uintptr
+	enable  func(uintptr, bool)
+	enabled func(uintptr) bool
+	flags   func(uintptr) uint64
+	field   func(uintptr, uint32) int64
 
 	source       func(uintptr, uintptr, int) uintptr
 	invalidate   func(uintptr)
@@ -65,7 +63,7 @@ var loadTap = sync.OnceValues(func() (*tapAPI, error) {
 		return nil, err
 	}
 	a := &tapAPI{defaultMode: **(**uintptr)(unsafe.Pointer(&mode))}
-	purego.RegisterLibFunc(&a.preflight, cg, "CGPreflightListenEventAccess")
+	purego.RegisterLibFunc(&a.valid, cf, "CFMachPortIsValid")
 	purego.RegisterLibFunc(&a.create, cg, "CGEventTapCreate")
 	purego.RegisterLibFunc(&a.enable, cg, "CGEventTapEnable")
 	purego.RegisterLibFunc(&a.enabled, cg, "CGEventTapIsEnabled")
@@ -105,9 +103,6 @@ func openEventTap(ctx context.Context, handle func(keyEvent) bool, reset func())
 	if err != nil {
 		return nil, err
 	}
-	if !a.preflight() {
-		return nil, fmt.Errorf("%w: input monitoring", domain.ErrPermissionRequired)
-	}
 	t := &macTap{api: a, handle: handle, reset: reset, quit: make(chan struct{}), done: make(chan struct{})}
 	ready := make(chan error, 1)
 	go t.run(ready)
@@ -138,26 +133,30 @@ func (t *macTap) run(ready chan<- error) {
 	const session = 1
 	port := a.create(session, 0, 0, eventMask, tapHandler(), id)
 	if port == 0 {
-		ready <- fmt.Errorf("%w: could not create the keyboard event tap", domain.ErrPermissionRequired)
+		ready <- domain.TapCreateFailed
 		return
 	}
 	defer a.release(port)
 	defer a.invalidate(port)
 	source := a.source(0, port, 0)
 	if source == 0 {
-		ready <- errors.New("could not create the keyboard run loop source")
+		ready <- domain.TapSourceFailed
 		return
 	}
 	defer a.release(source)
 	mode := a.defaultMode
 
 	loop := a.current()
+	if loop == 0 || mode == 0 {
+		ready <- domain.TapSourceFailed
+		return
+	}
 	a.addSource(loop, source, mode)
 	defer a.removeSource(loop, source, mode)
 	a.enable(port, true)
 	defer a.enable(port, false)
-	if !a.enabled(port) {
-		ready <- fmt.Errorf("%w: keyboard event tap is disabled", domain.ErrPermissionRequired)
+	if !a.valid(port) || !a.enabled(port) {
+		ready <- domain.TapDisabled
 		return
 	}
 
@@ -189,14 +188,11 @@ func (t *macTap) run(ready chan<- error) {
 func (t *macTap) check() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.port == 0 || !t.api.preflight() {
-		return fmt.Errorf("%w: keyboard event tap is unavailable", domain.ErrPermissionRequired)
+	if t.port == 0 || !t.api.valid(t.port) {
+		return domain.TapLoopExited
 	}
 	if !t.api.enabled(t.port) {
-		t.api.enable(t.port, true)
-		if !t.api.enabled(t.port) {
-			return fmt.Errorf("%w: keyboard event tap is unavailable", domain.ErrPermissionRequired)
-		}
+		return domain.TapDisabled
 	}
 	return nil
 }

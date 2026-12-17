@@ -2,7 +2,6 @@ package audio
 
 import (
 	"context"
-	"errors"
 	"sync"
 
 	"github.com/ybbapp/mypeless/internal/domain"
@@ -32,10 +31,12 @@ func (m *LevelMonitor) ListDevices(ctx context.Context) ([]domain.AudioDevice, e
 // channel of normalized [0, 1] RMS levels. Any previous monitoring session is
 // stopped first. The monitor also stops automatically when ctx is cancelled.
 func (m *LevelMonitor) Start(ctx context.Context, deviceID string) (<-chan float32, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	m.Stop()
+	m.stopLocked()
 
 	levels := make(chan float32, 8)
 	done := make(chan struct{})
@@ -69,16 +70,18 @@ func (m *LevelMonitor) Start(ctx context.Context, deviceID string) (<-chan float
 		return nil, err
 	}
 
-	m.mu.Lock()
 	m.capture = c
 	m.levels = levels
 	m.done = done
-	m.mu.Unlock()
 
 	go func() {
 		select {
 		case <-ctx.Done():
-			m.stopSession(c, levels, done)
+			m.mu.Lock()
+			if m.done == done {
+				m.stopLocked()
+			}
+			m.mu.Unlock()
 		case <-done:
 		}
 	}()
@@ -87,28 +90,21 @@ func (m *LevelMonitor) Start(ctx context.Context, deviceID string) (<-chan float
 }
 
 // Stop halts the active monitoring session, if any.
-func (m *LevelMonitor) Stop() {
+func (m *LevelMonitor) Stop() { m.StopAndWait() }
+
+// StopAndWait serializes with Start and cancellation through the final callback.
+func (m *LevelMonitor) StopAndWait() {
 	m.mu.Lock()
-	c, levels, done := m.capture, m.levels, m.done
-	m.capture, m.levels, m.done = nil, nil, nil
-	m.mu.Unlock()
-	if c == nil {
-		return
-	}
-	_ = errors.Join(c.stop())
-	close(done)
-	close(levels)
+	defer m.mu.Unlock()
+	m.stopLocked()
 }
 
-func (m *LevelMonitor) stopSession(target capture, levels chan float32, done chan struct{}) {
-	m.mu.Lock()
-	if m.capture != target {
-		m.mu.Unlock()
+func (m *LevelMonitor) stopLocked() {
+	if m.capture == nil {
 		return
 	}
-	m.capture, m.levels, m.done = nil, nil, nil
-	m.mu.Unlock()
-	_ = target.stop()
-	close(done)
-	close(levels)
+	_ = m.capture.stop()
+	close(m.done)
+	close(m.levels)
+	m.capture, m.done, m.levels = nil, nil, nil
 }
