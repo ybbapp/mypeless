@@ -21,8 +21,8 @@
         <key>NSExtensionPrincipalClass</key><string>MypelessKeyboard.KeyboardViewController</string>
         <key>NSExtensionAttributes</key>
         <dict>
-            <key>IsASCIICapable</key><false/>
-            <key>PrimaryLanguage</key><string>zh-Hans</string>
+            <key>IsASCIICapable</key><true/>
+            <key>PrimaryLanguage</key><string>en-US</string>
             <key>PrefersRightToLeft</key><false/>
             <key>RequestsOpenAccess</key><true/>
         </dict>

@@ -2,7 +2,7 @@ import CryptoKit
 import UIKit
 import WebKit
 
-private enum Palette {
+enum Palette {
     static func rgb(_ value: Int) -> UIColor {
         UIColor(red: CGFloat(value >> 16) / 255, green: CGFloat((value >> 8) & 255) / 255,
                 blue: CGFloat(value & 255) / 255, alpha: 1)
@@ -67,7 +67,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var retry: Timer?
     private var expiry: Timer?
     private var buffered: Data?
-    private var ready = false
     private var reachedLimit = false
     private let chevron = UIImageView()
     private var picker: UIScrollView? {
@@ -75,13 +74,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
     private var pending: String?
     private var fallback = false
-    private var bridgeOnly = false
     private var generation = 0
     private var origin: String?
-    private var documentID: UUID?
-    private var originalAfter: String?
     private var liveText = ""
-    private var detached = false
     private var sharedID: String?
     private var previewTask: IMERouteTask?
     private var previewBytes = 0
@@ -89,21 +84,24 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var web: WKWebView?
     private var audio = Data()
     private var clock: Timer?
-    private var repeatDelete: Timer?
     private var started = Date()
     private var lastChunk = Date()
     private var visible = false
-    private var finalText = ""
     private var previewSignature = ""
     private var previewNeedsBottom = false
     private var attention = false
     private let header = UIStackView(), identity = UIStackView()
     private let previewCard = UIView(), preview = TranscriptView()
-    private let actions = UIStackView(), tools = UIStackView()
-    private let enter = Key(), delete = Key(), discard = Key(), insert = Key()
+    private let actions = UIStackView(), body = UIView(), grid = KeyboardGrid()
+    private let microphone = Key(), hideKey = Key(), back = Key()
+    private let voicePanel = UIStackView()
+    private var showingVoice = false
+    private var feedbackMessage: String?
+    private var keyboardHeight: NSLayoutConstraint!
+    private let discard = Key(), insert = Key()
     private let dot = UIView(), name = UILabel(), status = UILabel()
     private let statusPill = UIView()
-    private let voice = VoiceKey(), guide = Key(), globe = Key(), polishKey = Key()
+    private let voice = VoiceKey(), guide = Key(), polishKey = Key()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private var gradient: CAGradientLayer { voice.gradient }
     private let wave = UIStackView()
@@ -129,12 +127,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = Palette.canvas
-        // 280pt stays inside the requested band. Content is pinned to the safe area so a
-        // Home Indicator inset cannot cover the keys. Priority 999 yields to a required
-        // system height in landscape, where the preview row compresses first.
-        let height = view.heightAnchor.constraint(equalToConstant: 280)
-        height.priority = UILayoutPriority(rawValue: 999)
-        height.isActive = true
+        keyboardHeight = view.heightAnchor.constraint(equalToConstant: 300)
+        keyboardHeight.priority = UILayoutPriority(999)
+        keyboardHeight.isActive = true
+        grid.controller = self
+        grid.changed = { [weak self] in self?.updatePolish() }
 
         dot.layer.cornerRadius = 4
         identity.axis = .horizontal
@@ -146,11 +143,14 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         chevron.preferredSymbolConfiguration = .init(pointSize: 11, weight: .semibold)
         chevron.tintColor = Palette.secondary
         identity.addArrangedSubview(chevron)
+        header.isAccessibilityElement = true
+        header.accessibilityTraits = .button
         header.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(toggleHosts)))
         name.textColor = Palette.primary
         name.font = .systemFont(ofSize: 13, weight: .semibold)
         name.lineBreakMode = .byTruncatingTail
         name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        name.widthAnchor.constraint(greaterThanOrEqualToConstant: 0).isActive = true
         status.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
         status.textAlignment = .center
         status.textColor = Palette.secondary
@@ -161,6 +161,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         statusPill.addSubview(status)
         status.translatesAutoresizingMaskIntoConstraints = false
         let spacer = UIView()
+        spacer.widthAnchor.constraint(greaterThanOrEqualToConstant: 0).isActive = true
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         header.axis = .horizontal
@@ -264,11 +265,18 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         guide.titleLabel?.textAlignment = .center
         guide.addTarget(self, action: #selector(openApp), for: .touchUpInside)
 
-        toolKey(globe, "globe", nil, "切换键盘", #selector(nextKeyboard))
-        toolKey(polishKey, "sparkles", "润色", "AI 润色", #selector(polish))
-        toolKey(enter, "return", "换行", "换行", #selector(newline))
-        toolKey(delete, "delete.left", "退格", "退格", #selector(erase))
-        delete.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(holdDelete(_:))))
+        toolKey(microphone, "mic.fill", nil, "开始语音输入", #selector(startVoice))
+        microphone.tintColor = Palette.adaptive(0x047857, 0x34d399)
+        toolKey(polishKey, "sparkles", nil, "AI 润色选中或最近文字", #selector(polish))
+        toolKey(hideKey, "keyboard.chevron.compact.down", nil, "收起键盘", #selector(hideKeyboard))
+        toolKey(back, "keyboard", nil, "返回打字", #selector(reject))
+        let toolbar = UIStackView(arrangedSubviews: [header, polishKey, microphone, back, hideKey])
+        toolbar.spacing = 5
+        for button in [polishKey, microphone, back, hideKey] {
+            let width = button.widthAnchor.constraint(equalToConstant: 42)
+            width.priority = UILayoutPriority(999)
+            width.isActive = true
+        }
 
         actions.axis = .horizontal
         actions.alignment = .fill
@@ -277,12 +285,21 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         actions.addArrangedSubview(guide)
         actions.addArrangedSubview(voice)
         actions.addArrangedSubview(insert)
-        tools.axis = .horizontal
-        tools.distribution = .fillEqually
-        tools.spacing = 8
-        [globe, polishKey, enter, delete].forEach { tools.addArrangedSubview($0) }
-
-        let panel = UIStackView(arrangedSubviews: [header, previewCard, actions, tools])
+        voicePanel.axis = .vertical
+        voicePanel.spacing = 6
+        voicePanel.addArrangedSubview(previewCard)
+        voicePanel.addArrangedSubview(actions)
+        for child in [grid, voicePanel] {
+            body.addSubview(child)
+            child.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                child.topAnchor.constraint(equalTo: body.topAnchor),
+                child.bottomAnchor.constraint(equalTo: body.bottomAnchor),
+                child.leadingAnchor.constraint(equalTo: body.leadingAnchor),
+                child.trailingAnchor.constraint(equalTo: body.trailingAnchor)
+            ])
+        }
+        let panel = UIStackView(arrangedSubviews: [toolbar, body])
         panel.axis = .vertical
         panel.spacing = 6
         panel.translatesAutoresizingMaskIntoConstraints = false
@@ -291,13 +308,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let previewMinimum = previewCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 88)
         previewMinimum.priority = UILayoutPriority(rawValue: 250)
         NSLayoutConstraint.activate([
-            panel.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 10),
-            panel.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -10),
+            panel.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 4),
+            panel.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -4),
             panel.topAnchor.constraint(equalTo: safe.topAnchor, constant: 6),
             panel.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -6),
-            header.heightAnchor.constraint(equalToConstant: 32),
+            toolbar.heightAnchor.constraint(equalToConstant: 38),
             actions.heightAnchor.constraint(equalToConstant: 54),
-            tools.heightAnchor.constraint(equalToConstant: 48),
             previewMinimum,
             dot.widthAnchor.constraint(equalToConstant: 8),
             dot.heightAnchor.constraint(equalToConstant: 8),
@@ -342,7 +358,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 self.routes = endpoints
                 self.host = self.route?.config
                 if self.picker != nil { self.showHosts() }
-                if self.host != nil, let pcm = self.buffered {
+                if self.phase == .opening, self.web == nil {
+                    self.beginCapture()
+                } else if self.host != nil, let pcm = self.buffered {
                     self.buffered = nil
                     self.expiry?.invalidate()
                     self.submit(pcm: pcm)
@@ -357,17 +375,19 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     @objc private func toggleHosts() {
-        guard phase == .idle, !hosts.isEmpty else { return }
+        guard phase == .idle, pending == nil, !hosts.isEmpty else { return }
+        grid.stopDeleting()
         if picker != nil { picker?.removeFromSuperview(); picker = nil }
         else { showHosts() }
     }
 
     private func showHosts() {
         picker?.removeFromSuperview()
-        let list = UIScrollView(frame: previewCard.bounds)
+        let list = UIScrollView(frame: body.bounds)
         list.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        list.layer.cornerRadius = 14
         list.backgroundColor = Palette.surface
-        previewCard.addSubview(list)
+        body.addSubview(list)
         picker = list
         let rowHeight = 36
         for row in 0...hosts.count {
@@ -414,7 +434,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                     try? IMEStore.save(["id": Data(SHA256.hash(data: Data(token.utf8))).base64EncodedString()], account: "keyboardChoice")
                 } else { try? IMEStore.save(nil, account: "keyboardChoice") }
                 self.choice = index
-                self.bridgeOnly = false
+                self.fallback = false
                 self.host = self.route?.config
                 self.toggleHosts()
                 self.render()
@@ -431,7 +451,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         super.viewWillAppear(animated)
         visible = true
         fallback = false
-        bridgeOnly = false
+        showingVoice = false
+        feedbackMessage = nil
+        grid.reset()
         choice = nil
         hosts = []
         if hasFullAccess, let config = IMEStore.load() {
@@ -454,9 +476,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        globe.isHidden = !needsInputModeSwitchKey
+        grid.refresh()
         receive()
-        if hasFullAccess, !hosts.isEmpty, web == nil, phase == .idle { openCapture() }
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -472,19 +493,22 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         pending = nil
         picker?.removeFromSuperview()
         picker = nil
-        repeatDelete?.invalidate()
+        grid.stopDeleting()
         closeCapture()
         phase = .idle
         liveText = ""
-        finalText = ""
         host = nil
         routes = []
+        choice = nil
         hosts = []
         super.viewWillDisappear(animated)
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        let height: CGFloat = traitCollection.verticalSizeClass == .compact ? 206 : 300
+        if keyboardHeight.constant != height { keyboardHeight.constant = height }
+        if visible { grid.syncGlobe() }
         if preview.bounds.width > 0, preview.bounds.width != previewWidth {
             previewWidth = preview.bounds.width
             previewNeedsBottom = true
@@ -496,24 +520,65 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
-        if visible && phase == .idle { updatePolish() }
+        refreshTyping()
+    }
+
+    override func selectionDidChange(_ textInput: UITextInput?) {
+        super.selectionDidChange(textInput)
+        refreshTyping()
+    }
+
+    private func refreshTyping() {
+        guard visible, phase == .idle else { return }
+        grid.refresh()
+        updatePolish()
+        if pending != nil { render() }
+    }
+
+    private var polishSource: String? {
+        let proxy = textDocumentProxy
+        if let selection = proxy.selectedText, !selection.isEmpty { return selection }
+        return proxy.documentContextBeforeInput?.components(separatedBy: .newlines).last
+    }
+
+    @objc private func hideKeyboard() {
+        dismissKeyboard()
+    }
+
+    @objc private func startVoice() {
+        grid.stopDeleting()
+        picker?.removeFromSuperview()
+        picker = nil
+        showingVoice = true
+        feedbackMessage = nil
+        guard hasFullAccess, !hosts.isEmpty else { render(); return }
+        dictate()
     }
 
     private func updatePolish() {
-        polishKey.isEnabled = phase == .idle && hasFullAccess && route?.ai == true && pending == nil && textDocumentProxy.documentContextBeforeInput?.isEmpty == false
+        polishKey.isEnabled = phase == .idle && hasFullAccess && route?.ai == true && pending == nil && polishSource?.isEmpty == false
         polishKey.alpha = polishKey.isEnabled ? 1 : 0.45
     }
 
     private func render(_ message: String? = nil) {
+        showingVoice = showingVoice || phase != .idle || pending != nil
+        if showingVoice { grid.stopDeleting() }
+        grid.isHidden = showingVoice
+        voicePanel.isHidden = !showingVoice
+        microphone.isHidden = showingVoice
+        polishKey.isHidden = showingVoice
+        back.isHidden = !showingVoice
+        hideKey.isHidden = showingVoice
+        let message = message ?? feedbackMessage
         let recording = phase == .recording
         let waiting = phase == .processing || phase == .opening
-        let needsGuide = !hasFullAccess || hosts.isEmpty || (fallback && (host == nil || bridgeOnly) && phase == .idle)
+        let needsGuide = !hasFullAccess || hosts.isEmpty || (fallback && phase == .idle)
         attention = needsGuide || (!waiting && pending == nil && phase == .idle && message != nil)
-        globe.isHidden = !needsInputModeSwitchKey
         let label = (host ?? choice.map { hosts[$0] })?["hostName"] as? String
         name.text = hosts.isEmpty ? "Mypeless" : (choice == nil ? "自动" + (label.map { " · " + $0 } ?? "") : label ?? "Mac")
         chevron.isHidden = hosts.isEmpty || phase != .idle
         status.text = pending != nil ? "待插入" : message ?? statusTitle(recording: recording, needsGuide: needsGuide)
+        header.accessibilityLabel = [name.text, status.text].compactMap { $0 }.joined(separator: "，")
         status.textColor = attention ? Palette.warning : Palette.secondary
         guide.setImage(UIImage(systemName: fallback ? "mic.fill" : hasFullAccess ? "desktopcomputer" : "lock.fill"), for: .normal)
         guide.setTitle("  打开主 App", for: .normal)
@@ -529,6 +594,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         refreshLayers()
         dot.backgroundColor = attention || (host == nil && phase == .idle) ? Palette.amber : accent
         insert.isHidden = pending == nil
+        insert.isEnabled = textDocumentProxy.selectedText?.isEmpty != false
         discard.isHidden = pending == nil && phase == .idle
         discard.setTitle(phase == .idle ? " 放弃" : " 取消", for: .normal)
         discard.accessibilityLabel = phase == .idle ? "放弃" : "取消"
@@ -561,10 +627,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             return
         }
         if let pending {
-            setPreview(pending, tone: .final)
+            setPreview(textDocumentProxy.selectedText?.isEmpty == false ? "请先取消选区，再点插入。\n" + pending : pending, tone: .final)
             return
         }
-        if !liveText.isEmpty, phase != .idle, pending == nil {
+        if !liveText.isEmpty, phase != .idle {
             setPreview(liveText, tone: phase == .recording ? .live : .preview)
             return
         }
@@ -597,10 +663,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
         if phase == .processing {
             setPreview(message ?? "正在处理…", tone: .placeholder)
-            return
-        }
-        if !finalText.isEmpty {
-            setPreview(finalText, tone: .final)
             return
         }
         setPreview(message ?? "轻点「听写」开始说话",
@@ -688,7 +750,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        for item in [header, previewCard, statusPill, guide, discard, globe, polishKey, enter, delete] {
+        for item in [header, previewCard, statusPill, guide, discard, microphone, polishKey, back, hideKey] {
             var border = Palette.border
             if item === guide { border = guideColor.withAlphaComponent(0.55) }
             if item === polishKey && polishKey.isEnabled { border = Palette.indigo.withAlphaComponent(0.36) }
@@ -717,25 +779,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         statusPill.backgroundColor = statusTone.withAlphaComponent(dark ? 0.22 : 0.14)
     }
 
-    @objc private func erase() { textDocumentProxy.deleteBackward() }
-    @objc private func newline() { textDocumentProxy.insertText("\n") }
-    @objc private func nextKeyboard() { advanceToNextInputMode() }
-    @objc private func holdDelete(_ gesture: UILongPressGestureRecognizer) {
-        switch gesture.state {
-        case .began:
-            erase()
-            repeatDelete = Timer.scheduledTimer(withTimeInterval: 0.085, repeats: true) { [weak self] _ in self?.erase() }
-        case .ended, .cancelled, .failed: repeatDelete?.invalidate()
-        default: break
-        }
-    }
-
     // Only a digest crosses the process boundary. Missing context requires confirmation.
     private var fingerprint: String? {
         let proxy = textDocumentProxy
         let before = proxy.documentContextBeforeInput, after = proxy.documentContextAfterInput
-        guard proxy.selectedText?.isEmpty != false, before != nil || after != nil,
-              let data = try? JSONEncoder().encode([proxy.documentIdentifier.uuidString, before, after]) else { return nil }
+        guard before != nil || after != nil || proxy.selectedText?.isEmpty == false,
+              let data = try? JSONEncoder().encode([proxy.documentIdentifier.uuidString, before, after, proxy.selectedText]) else { return nil }
         return Data(SHA256.hash(data: data)).base64EncodedString()
     }
 
@@ -746,13 +795,14 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     private func deliver(_ text: String, context: String?) {
+        picker?.removeFromSuperview()
+        picker = nil
         pending = text
-        if let context, context == fingerprint { accept() } else { render() }
+        if let context, context == fingerprint, textDocumentProxy.selectedText?.isEmpty != false { accept() } else { render() }
     }
 
     @objc private func accept() {
-        guard let pending, textDocumentProxy.selectedText?.isEmpty != false else { return }
-        if phase != .idle { generation += 1; submission?.cancel(); closeCapture(); phase = .idle }
+        guard phase == .idle, let pending, textDocumentProxy.selectedText?.isEmpty != false else { return }
         textDocumentProxy.insertText(pending)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         reject()
@@ -767,41 +817,21 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         if phase != .idle { closeCapture() }
         phase = .idle
         liveText = ""
-        if visible { retry?.invalidate(); refreshRoutes() }
+        picker?.removeFromSuperview()
+        picker = nil
+        showingVoice = false
+        feedbackMessage = nil
+        fallback = false
         pending = nil
-        finalText = ""
+        if visible { retry?.invalidate(); refreshRoutes(); grid.refresh() }
         render()
     }
 
-    private var canReplaceLiveText: Bool {
-        let proxy = textDocumentProxy
-        guard !detached, proxy.documentIdentifier == documentID,
-              proxy.selectedText?.isEmpty != false else { return false }
-        if liveText.isEmpty { return origin != nil && origin == fingerprint }
-        return proxy.documentContextAfterInput == originalAfter &&
-            proxy.documentContextBeforeInput?.hasSuffix(liveText) == true
-    }
-
+    // Keep partial speech in the panel so cancelling never edits the host.
     private func applyTranscript(_ text: String, final: Bool) {
-        let proxy = textDocumentProxy
-        guard canReplaceLiveText else {
-            detached = true
-            pending = text
-            render()
-            return
-        }
-        if text != liveText {
-            for _ in 0..<liveText.count { proxy.deleteBackward() }
-            proxy.insertText(text)
-            liveText = text
-        }
-        if final {
-            finalText = text
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            render()
-        } else {
-            setPreview(text, tone: .live)
-        }
+        liveText = text
+        if final { deliver(text, context: origin) }
+        else { setPreview(text, tone: .live) }
     }
 
     private func requestPreview() {
@@ -832,10 +862,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     @objc private func polish() {
-        guard phase == .idle, route?.ai == true else { return }
+        guard phase == .idle, pending == nil, route?.ai == true, hasFullAccess else { return }
         picker?.removeFromSuperview(); picker = nil
         generation += 1
-        guard let text = textDocumentProxy.documentContextBeforeInput, !text.isEmpty, fingerprint != nil else {
+        grid.stopDeleting()
+        guard let text = polishSource, !text.isEmpty, fingerprint != nil else {
             fail("请将光标移到文字末尾")
             return
         }
@@ -848,10 +879,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         guard let host, hasFullAccess else { fail("请检查完全访问权限"); return }
         generation += 1
         let current = generation, context = origin
-        let lastPending = pending
-        pending = nil
         phase = .processing
-        if web != nil { closeCapture() }
         render(text == nil ? "Mac 转写中…" : "AI 润色中…")
         // Show partial output only in the keyboard. Never delete host text
         // until the final response arrives and the cursor still matches.
@@ -868,12 +896,18 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             self.retry?.invalidate()
             self.refreshRoutes()
             guard self.hasFullAccess else { self.reject(); return }
-            guard let result else { self.pending = lastPending; self.fail("请检查 Mac 连接"); return }
+            guard let result else { self.fail("请检查 Mac 连接"); return }
             if let text {
-                guard context == self.fingerprint else { self.fail("光标已变，未替换"); return }
-                for _ in text { self.textDocumentProxy.deleteBackward() }
-                self.pending = result
-                self.accept()
+                guard let context, context == self.fingerprint, text == self.polishSource else {
+                    self.fail("光标已变，未替换")
+                    return
+                }
+                let proxy = self.textDocumentProxy
+                if proxy.selectedText?.isEmpty != false {
+                    for _ in text { proxy.deleteBackward() }
+                }
+                proxy.insertText(result)
+                self.reject()
             } else { self.applyTranscript(result, final: true) }
         }
         if let shared {
@@ -887,6 +921,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private func fail(_ reason: String) {
         UINotificationFeedbackGenerator().notificationOccurred(.error)
         phase = .idle
+        showingVoice = true
+        feedbackMessage = reason
         render(reason)
     }
 
@@ -945,22 +981,19 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         picker?.removeFromSuperview(); picker = nil
         generation += 1
         origin = fingerprint
-        documentID = textDocumentProxy.documentIdentifier
-        originalAfter = textDocumentProxy.documentContextAfterInput
-        detached = false
         liveText = ""
-        finalText = ""
         reachedLimit = false
         previewBytes = 0
         phase = .opening
-        if !fallback || host == nil {
-            if web == nil { openCapture() }
-            started = Date()
-            render("正在打开麦克风…")
-            if ready { web?.evaluateJavaScript("window.begin()") }
-            return
-        }
-        guard let host else { fail("请检查 Mac 连接"); return }
+        feedbackMessage = nil
+        fallback = false
+        // A tap during initial discovery must still try the shared mic first.
+        if host == nil, discovery != nil { render("正在寻找 Mac…"); return }
+        beginCapture()
+    }
+
+    private func beginCapture() {
+        guard let host else { beginLocalCapture(); return }
         render("正在连接 Mac…")
         let current = generation
         IMECompute().shared(host, "start", done: { [weak self] result in
@@ -970,9 +1003,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 if let self, self.generation == current { self.fail("请检查完全访问权限") }
                 return
             }
-            guard let shared = result?["shared"] as? Bool else { self.fail("请检查 Mac 连接"); return }
-            guard shared else { self.bridgeOnly = true; self.fail("请打开主 App 录音"); return }
-            guard let id, !id.isEmpty else { self.fail("请检查 Mac 连接"); return }
+            guard result?["shared"] as? Bool == true, let id, !id.isEmpty else {
+                self.beginLocalCapture()
+                return
+            }
             self.sharedID = id
             self.started = Date()
             self.lastPreview = self.started
@@ -984,9 +1018,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         })
     }
 
-    private func openCapture() {
+    private func beginLocalCapture() {
+        render("正在打开麦克风…")
         IMEStore.notifyCapture(true)
-        ready = false
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.allowsInlineMediaPlayback = true
@@ -1008,10 +1042,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private func tick() {
         let elapsed = Int(Date().timeIntervalSince(started))
         if !hasFullAccess { reject(); closeCapture(); return }
-        if phase == .idle {
-            if !ready && elapsed >= 15 { closeCapture() }
-            return
-        }
         guard phase == .recording || phase == .opening else { return }
         if phase == .opening {
             if elapsed >= 15 { degrade("麦克风启动超时") }
@@ -1021,11 +1051,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             degrade("录音流中断")
         } else if elapsed >= 60 { stopAtLimit() }
         else {
-            if !detached, !liveText.isEmpty, !canReplaceLiveText {
-                detached = true
-                pending = liveText
-                render()
-            }
             requestPreview()
             status.text = (host == nil ? "缓存中 · " : sharedID == nil ? "录音中 · " : "共享 · ") +
                 String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
@@ -1049,7 +1074,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         web?.evaluateJavaScript("window.finish?.()")
         web?.stopLoading()
         web?.removeFromSuperview()
-        ready = false
         web = nil
         if wasCapturing { IMEStore.notifyCapture(false) }
         audio = Data()
@@ -1090,7 +1114,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             return
         }
         if chunk["ready"] as? Bool == true {
-            ready = true
             if phase == .opening { web.evaluateJavaScript("window.begin()") }
             return
         }

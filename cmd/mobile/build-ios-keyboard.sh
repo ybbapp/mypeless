@@ -36,7 +36,7 @@ PY
 xcrun --sdk iphoneos swiftc -sdk "$sdk" -target arm64-apple-ios16.0 -O -swift-version 5 \
     -application-extension -parse-as-library -module-name MypelessKeyboard \
     -Xlinker -e -Xlinker _NSExtensionMain -Xlinker -rpath -Xlinker @executable_path/../../Frameworks \
-    "$src/IMECompute.swift" "$src/MypelessKeyboard/KeyboardViewController.swift" -o "$appex/MypelessKeyboard"
+    "$src/IMECompute.swift" "$src/MypelessKeyboard/"*.swift -o "$appex/MypelessKeyboard"
 export MYGO_LDFLAGS="${MYGO_LDFLAGS:+$MYGO_LDFLAGS }-checklinkname=0"
 go tool mygo build -platform ios "$work"
 ipa=("$work"/out/ios-arm64/*.ipa)
