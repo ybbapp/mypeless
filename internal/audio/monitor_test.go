@@ -77,3 +77,43 @@ func TestIsContinuityDeviceDetection(t *testing.T) {
 		t.Fatal("expected built-in mic not flagged as Continuity")
 	}
 }
+
+type gatedMonitorCapture struct {
+	fakeMonitorCapture
+	stopping, release chan struct{}
+}
+
+func (g *gatedMonitorCapture) stop() error {
+	close(g.stopping)
+	<-g.release
+	return g.fakeMonitorCapture.stop()
+}
+
+func TestStopAndWaitDuringOpenAndCancel(t *testing.T) {
+	opening, resume := make(chan struct{}), make(chan struct{})
+	cap := &gatedMonitorCapture{stopping: make(chan struct{}), release: make(chan struct{})}
+	m := &LevelMonitor{open: func(context.Context, string, func([]float32)) (capture, error) {
+		close(opening)
+		<-resume
+		return cap, nil
+	}}
+	ctx, cancel := context.WithCancel(t.Context())
+	started := make(chan error, 1)
+	go func() { _, err := m.Start(ctx, ""); started <- err }()
+	<-opening
+	cancel()
+	stopped := make(chan struct{})
+	go func() { m.StopAndWait(); close(stopped) }()
+	close(resume)
+	<-cap.stopping
+	select {
+	case <-stopped:
+		t.Fatal("barrier returned during capture.stop")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(cap.release)
+	<-stopped
+	if err := <-started; err != context.Canceled || !cap.stopped {
+		t.Fatal(err)
+	}
+}

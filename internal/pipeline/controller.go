@@ -79,6 +79,8 @@ type Controller struct {
 	models     modelCache
 	capsuleLLM domain.LLMConfig
 
+	trial              *trialSession
+	trialID            uint64
 	rec                *recordingSession
 	recStarting        *recordingStart
 	procActive         bool
@@ -92,14 +94,18 @@ type Controller struct {
 	nextSubID uint64
 	subs      map[uint64]*subscriber
 
-	lifeMu      sync.Mutex
-	running     bool
-	syncRunning bool
-	stopping    bool
-	lifeCtx     context.Context
-	lifeStop    context.CancelFunc
-	hotkeyWg    sync.WaitGroup
-	workersWg   sync.WaitGroup
+	lifeMu        sync.Mutex
+	running       bool
+	syncRunning   bool
+	stopping      bool
+	lifeCtx       context.Context
+	lifeStop      context.CancelFunc
+	hotkeyMu      sync.Mutex
+	verifyPending bool
+	hotkeyEvents  <-chan domain.HotkeyEvent
+	hotkeyCancel  context.CancelFunc
+	hotkeyWg      sync.WaitGroup
+	workersWg     sync.WaitGroup
 }
 
 // NewController creates a Controller initialized from Store and NativeBridge.
@@ -178,7 +184,7 @@ func (c *Controller) Vocabulary() domain.VocabularyEditor { return c.deps.Vocabu
 // Start begins listening for global hotkey events until Stop is called. The context covers registration.
 func (c *Controller) Start(ctx context.Context) error {
 	c.lifeMu.Lock()
-	if c.running || c.stopping {
+	if c.stopping {
 		c.lifeMu.Unlock()
 		return domain.ErrBusy
 	}
@@ -193,41 +199,139 @@ func (c *Controller) Start(ctx context.Context) error {
 	}
 
 	c.mu.Lock()
-	hotkeyCfg := cloneSettings(c.snapshot.Settings).Hotkeys
+	c.stopped = false
 	c.mu.Unlock()
+	if _, ok := c.deps.Hotkeys.(domain.HotkeyListener); ok && !c.running {
+		c.workersWg.Add(1)
+		go c.watchHotkeys(c.lifeCtx)
+	}
+	c.running = true
+	c.lifeMu.Unlock()
+	return c.ensureHotkeys(ctx, false, false)
+}
 
-	if c.deps.Hotkeys != nil {
-		if err := c.deps.Hotkeys.Start(ctx, hotkeyCfg); err != nil {
-			c.lifeMu.Unlock()
+// Check only existing sessions. A failed recovery drops the event channel,
+// so subsequent ticks cannot retry a denied or broken tap.
+func (c *Controller) watchHotkeys(ctx context.Context) {
+	defer c.workersWg.Done()
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if c.deps.Hotkeys.Events() == nil {
+				continue
+			}
+			_ = c.ensureHotkeys(ctx, false, false)
+		}
+	}
+}
+
+// EnsureHotkeys explicitly retries registration. Pass true to verify a shortcut
+// or false to skip verification and enable normal delivery.
+func (c *Controller) EnsureHotkeys(ctx context.Context, verify bool) error {
+	return c.ensureHotkeys(ctx, verify, true)
+}
+
+func (c *Controller) ensureHotkeys(ctx context.Context, verify, retry bool) error {
+	h := c.deps.Hotkeys
+	if h == nil {
+		return nil
+	}
+	c.hotkeyMu.Lock()
+	defer c.hotkeyMu.Unlock()
+	c.lifeMu.Lock()
+	running, parent := c.running, c.lifeCtx
+	c.lifeMu.Unlock()
+	if !running {
+		return context.Canceled
+	}
+	snapshot := c.Snapshot()
+	settings := snapshot.Settings
+	if listener, ok := h.(domain.HotkeyListener); ok {
+		if verify || retry {
+			c.verifyPending = verify
+		}
+		if settings.GlobalDictation != domain.IntentEnabled || len(settings.Hotkeys.Bindings) == 0 {
+			c.verifyPending = false
+			return c.stopHotkeys(ctx)
+		}
+		perms := snapshot.Permissions
+		if c.deps.Native != nil {
+			var err error
+			perms, err = c.CheckPermissions(ctx)
+			if err != nil {
+				return err
+			}
+		}
+		output := settings.OutputMethod
+		if settings.UseSelectedText {
+			output = domain.OutputAuto
+		} else if !settings.AutoInject {
+			output = domain.OutputClipboardOnly
+		}
+		req := domain.Requirements(domain.ActionGlobalDictation, settings.STT.Provider, output,
+			settings.GlobalDictation, domain.PermissionObservation{PermissionStatus: perms}, listener.Health())
+		if req.BlockedBy == domain.PermissionAccessibility {
+			_ = c.stopHotkeys(ctx)
+			return domain.ErrPermissionRequired
+		}
+		err := listener.Ensure(ctx, settings.Hotkeys, domain.ListenerOptions{
+			Accessibility: perms.Accessibility, InputMonitoring: perms.InputMonitoring,
+			Verify: c.verifyPending, Retry: retry,
+		})
+		if err != nil {
+			if h.Events() == nil {
+				c.stopHotkeyLoop()
+			}
+			if c.deps.Native != nil {
+				_, _ = c.CheckPermissions(ctx)
+			}
+			return err
+		}
+		c.verifyPending = false
+	} else if c.hotkeyCancel == nil {
+		if err := h.Start(ctx, settings.Hotkeys); err != nil {
 			return err
 		}
 	}
-
-	c.mu.Lock()
-	c.stopped = false
-	c.mu.Unlock()
-	c.running = true
-
-	if c.deps.Hotkeys != nil {
-		lifeCtx := c.lifeCtx
-		events := c.deps.Hotkeys.Events()
-		c.hotkeyWg.Add(1)
-		go func() {
-			defer c.hotkeyWg.Done()
-			c.runHotkeyLoop(lifeCtx, events)
-		}()
+	events := h.Events()
+	if c.hotkeyCancel != nil && events == c.hotkeyEvents {
+		return nil
 	}
-
-	c.lifeMu.Unlock()
+	c.stopHotkeyLoop()
+	loop, cancel := context.WithCancel(parent)
+	c.hotkeyCancel, c.hotkeyEvents = cancel, events
+	c.hotkeyWg.Add(1)
+	go func() { defer c.hotkeyWg.Done(); c.runHotkeyLoop(loop, events) }()
 	return nil
 }
 
-// HotkeysActive reports whether the desktop successfully registered its listener.
-func (c *Controller) HotkeysActive() bool {
-	c.lifeMu.Lock()
-	defer c.lifeMu.Unlock()
-	return c.running && c.deps.Hotkeys != nil
+func (c *Controller) stopHotkeyLoop() {
+	if c.hotkeyCancel != nil {
+		c.hotkeyCancel()
+		c.hotkeyWg.Wait()
+		c.hotkeyCancel, c.hotkeyEvents = nil, nil
+	}
 }
+
+func (c *Controller) stopHotkeys(ctx context.Context) error {
+	c.stopHotkeyLoop()
+	return c.deps.Hotkeys.Stop(ctx)
+}
+
+func (c *Controller) HotkeyHealth() domain.ListenerHealth {
+	if listener, ok := c.deps.Hotkeys.(domain.HotkeyListener); ok {
+		return listener.Health()
+	}
+	c.hotkeyMu.Lock()
+	defer c.hotkeyMu.Unlock()
+	return domain.ListenerHealth{Active: c.hotkeyCancel != nil}
+}
+
+func (c *Controller) HotkeysActive() bool { return c.HotkeyHealth().Active }
 
 // Stop shuts down the hotkey loop and cancels active background interactions.
 func (c *Controller) Stop(ctx context.Context) error {
@@ -245,6 +349,7 @@ func (c *Controller) Stop(ctx context.Context) error {
 	c.lifeStop()
 	c.mu.Lock()
 	c.stopped = true
+	c.cancelTrialLocked()
 	c.mu.Unlock()
 	c.lifeMu.Unlock()
 
@@ -253,7 +358,9 @@ func (c *Controller) Stop(ctx context.Context) error {
 	go func() {
 		_ = c.CancelRecording(ctx)
 		if wasRunning && c.deps.Hotkeys != nil {
-			hotkeyErr = c.deps.Hotkeys.Stop(ctx)
+			c.hotkeyMu.Lock()
+			hotkeyErr = c.stopHotkeys(ctx)
+			c.hotkeyMu.Unlock()
 		}
 		c.hotkeyWg.Wait()
 		c.workersWg.Wait()
@@ -280,7 +387,7 @@ func (c *Controller) runHotkeyLoop(ctx context.Context, events <-chan domain.Hot
 		case <-ctx.Done():
 			return
 		case ev, ok := <-events:
-			if !ok {
+			if !ok || ctx.Err() != nil {
 				return
 			}
 			c.handleHotkeyEvent(ctx, ev)
@@ -289,6 +396,20 @@ func (c *Controller) runHotkeyLoop(ctx context.Context, events <-chan domain.Hot
 }
 
 func (c *Controller) handleHotkeyEvent(ctx context.Context, ev domain.HotkeyEvent) {
+	c.mu.Lock()
+	trial := false
+	if c.trial != nil {
+		select {
+		case <-c.trial.done:
+		default:
+			trial = true
+		}
+	}
+	c.mu.Unlock()
+	if trial {
+		c.resetHotkeyActive()
+		return
+	}
 	switch ev.Type {
 	case domain.HotkeyPress:
 		switch ev.Mode {
@@ -495,6 +616,11 @@ func (c *Controller) updateSettingsLocked(ctx context.Context, settings domain.S
 	c.wakeSync()
 	c.publishLocked()
 	c.mu.Unlock()
+	intentChanged := settings.GlobalDictation != prev.GlobalDictation
+	outputChanged := settings.OutputMethod != prev.OutputMethod || settings.AutoInject != prev.AutoInject || settings.UseSelectedText != prev.UseSelectedText
+	if _, ok := c.deps.Hotkeys.(domain.HotkeyListener); ok && (intentChanged || outputChanged || hotkeyChanged) {
+		_ = c.ensureHotkeys(ctx, intentChanged && settings.GlobalDictation == domain.IntentEnabled, false)
+	}
 	return nil
 }
 

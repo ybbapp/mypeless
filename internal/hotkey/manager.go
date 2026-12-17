@@ -3,6 +3,7 @@ package hotkey
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"time"
@@ -18,6 +19,8 @@ type eventTap interface {
 type openTap func(context.Context, func(keyEvent) bool, func()) (eventTap, error)
 
 type manager struct {
+	failure                domain.ListenerFailure
+	failedOptions          domain.ListenerOptions
 	mu                     sync.Mutex
 	open                   openTap
 	session                *session
@@ -26,18 +29,19 @@ type manager struct {
 }
 
 type session struct {
-	tap    eventTap
-	mu     sync.Mutex
-	state  matcher
-	queue  []domain.HotkeyEvent
-	notify chan struct{}
-	stop   chan struct{}
-	done   chan struct{}
-	events chan domain.HotkeyEvent
+	verifying, verified, ready bool
+	tap                        eventTap
+	mu                         sync.Mutex
+	state                      matcher
+	queue                      []domain.HotkeyEvent
+	notify                     chan struct{}
+	stop                       chan struct{}
+	done                       chan struct{}
+	events                     chan domain.HotkeyEvent
 }
 
 // NewManager creates a global hotkey manager. Start registers the event tap.
-func NewManager() domain.HotkeyManager {
+func NewManager() domain.HotkeyListener {
 	return &manager{open: openEventTap}
 }
 
@@ -54,6 +58,89 @@ func (m *manager) Start(ctx context.Context, config domain.HotkeyConfig) error {
 	if err != nil {
 		return err
 	}
+	err = m.startLocked(ctx, bindings, false)
+	if err != nil {
+		m.failure = failureOf(err)
+	}
+	return err
+}
+
+func failureOf(err error) domain.ListenerFailure {
+	var failure domain.ListenerFailure
+	switch {
+	case errors.As(err, &failure):
+		return failure
+	case errors.Is(err, context.Canceled):
+		return domain.TapCancelled
+	case errors.Is(err, context.DeadlineExceeded):
+		return domain.TapTimeout
+	default:
+		return domain.TapTechnical
+	}
+}
+
+func (m *manager) Health() domain.ListenerHealth {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.session
+	if s == nil {
+		return domain.ListenerHealth{Failure: m.failure}
+	}
+	if err := s.tap.check(); err != nil {
+		return domain.ListenerHealth{Failure: failureOf(err)}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return domain.ListenerHealth{Active: true, Verifying: s.verifying, Verified: s.verified}
+}
+
+// Ensure reuses a working tap. Only a user retry or changed permissions
+// may reattempt a failed registration.
+func (m *manager) Ensure(ctx context.Context, config domain.HotkeyConfig, opts domain.ListenerOptions) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	bindings, err := compile(config)
+	if err != nil {
+		return err
+	}
+	if s := m.session; s != nil {
+		if s.tap.check() == nil {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			s.updateBindings(bindings)
+			if opts.Retry || opts.Verify {
+				s.state = newMatcher(bindings)
+				s.verifying = opts.Verify
+				s.verified = false
+			}
+			return nil
+		}
+		s.mu.Lock()
+		if !opts.Retry {
+			opts.Verify = opts.Verify || s.verifying
+		}
+		s.mu.Unlock()
+		m.stopLocked()
+	}
+	if opts.Accessibility != domain.PermissionGranted && opts.InputMonitoring != domain.PermissionGranted {
+		return domain.ErrPermissionRequired
+	}
+	if !opts.Retry && m.failure != "" && m.failure != domain.TapCancelled && opts.Accessibility == m.failedOptions.Accessibility && opts.InputMonitoring == m.failedOptions.InputMonitoring {
+		return m.failure
+	}
+	err = m.startLocked(ctx, bindings, opts.Verify)
+	if err != nil {
+		m.failure = failureOf(err)
+		m.failedOptions = opts
+	}
+	return err
+}
+
+func (m *manager) startLocked(ctx context.Context, bindings []binding, verify bool) error {
+	var err error
 	s := &session{
 		state: newMatcher(bindings), notify: make(chan struct{}, 1),
 		stop: make(chan struct{}), done: make(chan struct{}), events: make(chan domain.HotkeyEvent),
@@ -68,6 +155,11 @@ func (m *manager) Start(ctx context.Context, config domain.HotkeyConfig) error {
 		s.tap.stop()
 		return err
 	}
+	s.mu.Lock()
+	s.ready = true
+	s.verifying = verify
+	s.mu.Unlock()
+	m.failure = ""
 	m.session = s
 	m.polishSkipEnabled = false
 	m.recordingCancelEnabled = false
@@ -78,13 +170,18 @@ func (m *manager) Start(ctx context.Context, config domain.HotkeyConfig) error {
 func (m *manager) Stop(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.stopLocked()
+	m.failure = ""
+	return ctx.Err()
+}
+
+func (m *manager) stopLocked() {
 	if s := m.session; s != nil {
 		s.tap.stop()
 		close(s.stop)
 		<-s.done
 		m.session = nil
 	}
-	return ctx.Err()
 }
 
 func (m *manager) UpdateConfig(ctx context.Context, config domain.HotkeyConfig) error {
@@ -113,6 +210,14 @@ func (m *manager) UpdateConfig(ctx context.Context, config domain.HotkeyConfig) 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	s.updateBindings(bindings)
+	return nil
+}
+
+func (s *session) updateBindings(bindings []binding) {
+	if !slices.Equal(s.state.bindings, bindings) {
+		s.verified = false
+	}
 	if s.state.active != nil && !slices.Contains(bindings, *s.state.active) {
 		s.enqueue(s.state.cancel(time.Now()))
 	}
@@ -120,7 +225,7 @@ func (m *manager) UpdateConfig(ctx context.Context, config domain.HotkeyConfig) 
 		s.state.tap = nil
 	}
 	s.state.bindings = bindings
-	return nil
+
 }
 
 func (m *manager) Events() <-chan domain.HotkeyEvent {
@@ -135,7 +240,19 @@ func (m *manager) Events() <-chan domain.HotkeyEvent {
 func (s *session) handle(input keyEvent) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.ready {
+		return false
+	}
 	event, swallow := s.state.match(input)
+	if s.verifying {
+		if event.Type == domain.HotkeyPress {
+			s.state = newMatcher(s.state.bindings)
+			s.verifying = false
+			s.verified = true
+			return true
+		}
+		return false
+	}
 	s.enqueue(event)
 	return swallow
 }
