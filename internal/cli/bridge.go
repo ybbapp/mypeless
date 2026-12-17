@@ -10,19 +10,74 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/ebitengine/purego"
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
 // One request per connection. There is intentionally no general controller
 // RPC, HTTP listener, user-selectable credential slot or arbitrary DB path.
 type request struct {
-	Protocol int             `json:"protocol"`
-	Args     []string        `json:"args"`
-	Language domain.Language `json:"language"`
+	SetupVersion int             `json:"setupVersion,omitempty"`
+	Protocol     int             `json:"protocol"`
+	Args         []string        `json:"args"`
+	Language     domain.Language `json:"language"`
+}
+
+// Reject duplicate members before decoding arguments. A second args array
+// must never replace the one that determined the protocol or operation.
+func readRequest(r io.Reader, req *request) bool {
+	dec := json.NewDecoder(io.LimitReader(r, 32<<10))
+	token, err := dec.Token()
+	if err != nil || token != json.Delim('{') {
+		return false
+	}
+	fields := map[string]any{"protocol": &req.Protocol, "args": &req.Args, "language": &req.Language, "setupVersion": &req.SetupVersion}
+	for dec.More() {
+		token, err := dec.Token()
+		key, ok := token.(string)
+		if err != nil || !ok || fields[key] == nil || dec.Decode(fields[key]) != nil {
+			return false
+		}
+		delete(fields, key)
+	}
+	token, err = dec.Token()
+	return err == nil && token == json.Delim('}') && req.Protocol == protocol
+}
+
+// macOS getpeereid authenticates both ends even if the socket was replaced.
+var peerID = sync.OnceValue(func() func(int32, *uint32, *uint32) int32 {
+	var getpeereid func(int32, *uint32, *uint32) int32
+	if runtime.GOOS == "darwin" {
+		const darwinRTLDDefault = ^uintptr(1)
+		purego.RegisterLibFunc(&getpeereid, darwinRTLDDefault, "getpeereid")
+	}
+	return getpeereid
+})
+
+func setupPeer(conn net.Conn) bool {
+	get := peerID()
+	if get == nil {
+		return runtime.GOOS != "darwin"
+	}
+	socket, ok := conn.(*net.UnixConn)
+	if !ok {
+		return false
+	}
+	raw, err := socket.SyscallConn()
+	if err != nil {
+		return false
+	}
+	var uid, gid uint32
+	verified := false
+	err = raw.Control(func(fd uintptr) { verified = get(int32(fd), &uid, &gid) == 0 && int(uid) == os.Geteuid() })
+	return err == nil && verified
 }
 
 // Resolve symlinked ancestors even before a first launch creates the DB.
@@ -118,7 +173,7 @@ func (s *Server) Serve(ctx context.Context, d Desktop) {
 					_ = conn.SetDeadline(time.Now().Add(timeout + time.Second))
 					_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 					var req request
-					if err := json.NewDecoder(io.LimitReader(conn, 32<<10)).Decode(&req); err != nil || req.Protocol != protocol {
+					if !readRequest(conn, &req) {
 						return
 					}
 					c, valid := parse(req.Args, req.Language, d.Version)
@@ -126,6 +181,12 @@ func (s *Server) Serve(ctx context.Context, d Desktop) {
 						return
 					}
 					c.source = "desktop"
+					if req.SetupVersion != 0 && !strings.HasPrefix(c.Name, "setup ") {
+						return
+					}
+					if strings.HasPrefix(c.Name, "setup ") && (req.SetupVersion != domain.SetupVersion || setupSocket(c.args[0]) != s.listener.Addr().String() || !setupPeer(conn)) {
+						return
+					}
 					_ = json.NewEncoder(conn).Encode(c.execute(ctx, d, ""))
 				})
 			default:
@@ -151,7 +212,28 @@ func (s *Server) Close() {
 }
 
 func (c invocation) dispatch(ctx context.Context, dbPath string, args []string) output {
-	path, err := endpoint(dbPath)
+	var path string
+	var err error
+	req := request{Protocol: protocol, Args: args, Language: c.lang}
+	if strings.HasPrefix(c.Name, "setup ") {
+		path = setupSocket(c.args[0])
+		req.SetupVersion = domain.SetupVersion
+		info, e := os.Lstat(path)
+		if e != nil {
+			return c.fail("desktop_required")
+		}
+		// Stat_t.Uid is platform specific. Unsupported platforms fail closed.
+		stat := reflect.Indirect(reflect.ValueOf(info.Sys()))
+		if stat.Kind() != reflect.Struct {
+			return c.fail("connection")
+		}
+		uid := stat.FieldByName("Uid")
+		if !uid.CanUint() || uid.Uint() != uint64(os.Geteuid()) || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0600 {
+			return c.fail("connection")
+		}
+	} else {
+		path, err = endpoint(dbPath)
+	}
 	if err != nil {
 		return c.fail("database")
 	}
@@ -160,6 +242,9 @@ func (c invocation) dispatch(ctx context.Context, dbPath string, args []string) 
 		conn, dialErr := dialer.DialContext(ctx, "unix", path)
 		if dialErr == nil {
 			defer conn.Close()
+			if req.SetupVersion != 0 && !setupPeer(conn) {
+				return c.fail("connection")
+			}
 			deadline, _ := ctx.Deadline()
 			_ = conn.SetDeadline(deadline)
 			stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -167,7 +252,7 @@ func (c invocation) dispatch(ctx context.Context, dbPath string, args []string) 
 			var out output
 			// Once sent, even a lost reply may mean the command succeeded. Never
 			// replay a write or provider request against an offline fallback.
-			if json.NewEncoder(conn).Encode(request{protocol, args, c.lang}) != nil ||
+			if json.NewEncoder(conn).Encode(req) != nil ||
 				json.NewDecoder(io.LimitReader(conn, 1<<20)).Decode(&out) != nil || out.Body == "" ||
 				(c.json && (!json.Valid([]byte(out.Body)) || out.Stderr)) {
 				return c.fail("connection")

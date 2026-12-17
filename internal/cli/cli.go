@@ -12,6 +12,7 @@ import (
 
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
+	"github.com/ybbapp/mypeless/internal/stt"
 )
 
 const (
@@ -44,8 +45,11 @@ type Desktop struct {
 		TestSTTConnection(context.Context, domain.STTConfig) error
 		TestLLMConnection(context.Context, domain.LLMConfig) error
 	}
-	Store   settingsStore
-	Version string
+	// VerifiedOMLX reads an already authenticated, in-memory snapshot only.
+	VerifiedOMLX func() (healthy bool, models []stt.OMLXModelInfo, known bool)
+	Setup        *SetupCoordinator
+	Store        settingsStore
+	Version      string
 }
 
 type command struct {
@@ -57,6 +61,11 @@ type command struct {
 }
 
 var commands = []command{
+	{"setup doctor", "setup doctor SID --json", "read", true, ""},
+	{"setup inventory", "setup inventory SID --json", "read", true, ""},
+	{"setup plan", "setup plan SID --dry-run KEY=VALUE ... --json", "preview", true, ""},
+	{"setup submit", "setup submit SID PLAN --json", "review", true, ""},
+	{"setup status", "setup status SID --json", "read", true, ""},
 	{"help", "help [COMMAND]", "read", false, ""},
 	{"version", "version", "read", false, ""},
 	{"schema", "schema", "read", false, ""},
@@ -172,6 +181,9 @@ func parse(args []string, lang domain.Language, version string) (invocation, boo
 		}
 		c.command, c.args = cmd, words[len(parts):]
 	}
+	if strings.HasPrefix(c.Name, "setup ") {
+		return c, c.validSetup()
+	}
 	if c.Name == "" || (c.dryRun && c.Effect != "write") {
 		return c, false
 	}
@@ -200,7 +212,11 @@ func (c invocation) help() output {
 		if filter != "" && cmd.Name != filter && !strings.HasPrefix(cmd.Name, filter+" ") {
 			continue
 		}
-		cmd.Description = c.t("command." + strings.ReplaceAll(cmd.Name, " ", "."))
+		if strings.HasPrefix(cmd.Name, "setup ") {
+			cmd.Description = setupDescription(c.lang, cmd.Name)
+		} else {
+			cmd.Description = c.t("command." + strings.ReplaceAll(cmd.Name, " ", "."))
+		}
 		entries = append(entries, cmd)
 		fmt.Fprintf(&human, "  %-42s %s\n", cmd.Usage, cmd.Description)
 	}
@@ -212,6 +228,9 @@ func (c invocation) help() output {
 		"exitCodes": map[string]string{"0": "success", "1": "failure_or_failed_checks", "2": "invalid_arguments"}}
 	if c.Name == "schema" || filter == "config" || strings.HasPrefix(filter, "config ") {
 		data["fields"] = describeFields(&human, c)
+	}
+	if c.Name == "schema" || strings.HasPrefix(filter, "setup") {
+		data["setup"] = setupSchema()
 	}
 	return c.result(data, human.String(), nil)
 }
@@ -226,6 +245,10 @@ func Run(ctx context.Context, opts Options, args []string, stdout, stderr io.Wri
 		out = c.fail("usage")
 	case c.Name == "help" || c.Name == "schema":
 		out = c.help()
+	case strings.HasPrefix(c.Name, "setup "):
+		ctx, cancel := context.WithTimeout(ctx, timeout+2*time.Second)
+		defer cancel()
+		out = c.dispatch(ctx, "", args)
 	case c.Name == "version":
 		out = c.result(map[string]string{"version": opts.Version}, "Mypeless v"+opts.Version, nil)
 	default:

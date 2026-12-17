@@ -42,6 +42,13 @@ func (manager Manager) Launch(ctx context.Context, cfg domain.AgentCLIConfig, re
 	if manager.statFn == nil {
 		manager = *NewManager()
 	}
+	if req.Source == SourceSetup {
+		if agentNames[cfg.Provider] == "" || strings.TrimSpace(req.Prompt) == "" || strings.HasPrefix(strings.TrimSpace(req.Prompt), "-") {
+			return LaunchResult{FallbackCopy: true, Reason: "not_installed"}
+		}
+		cfg = domain.AgentCLIConfig{Provider: cfg.Provider, Terminal: cfg.Terminal, LaunchMode: "terminal", FallbackEnabled: new(false)}
+		req.WorkDir = ""
+	}
 	switch cfg.LaunchMode {
 	case "herdr":
 		cfg.Terminal = "herdr"
@@ -114,7 +121,14 @@ func (manager Manager) open(ctx context.Context, terminal string, argv []string,
 	if req.WorkDir != "" {
 		script.WriteString("cd -- " + ShellQuote(req.WorkDir) + " || exit 1\n")
 	}
-	script.WriteString("exec")
+	if req.Source == SourceSetup {
+		script.WriteString(`work=$(/usr/bin/mktemp -d /tmp/mypeless-setup.XXXXXXXX) || exit 1
+trap '/bin/rmdir "$work" 2>/dev/null || true' EXIT
+cd "$work" || exit 1
+/usr/bin/env -i HOME=` + ShellQuote(manager.home) + " PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin TERM=xterm-256color LANG=en_US.UTF-8")
+	} else {
+		script.WriteString("exec")
+	}
 	for _, arg := range argv {
 		script.WriteString(" " + ShellQuote(arg))
 	}
