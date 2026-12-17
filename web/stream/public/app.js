@@ -64,6 +64,7 @@ import {
   parseClusterSwitchMessage,
   parseHealthPayload,
   parsePairingInput,
+  probeSavedHosts,
   readAutoBlackoutPref,
   readKeepAwakePref,
   readSavedHosts,
@@ -73,6 +74,7 @@ import {
   resolveConnectedHostIP,
   shouldShowClusterBar,
   smoothLevel,
+  sortSavedHostsWithProbe,
   themeColorForState,
   toggleTheme,
   upsertSavedHost,
@@ -106,7 +108,9 @@ import {
   parseAppsMessage,
   parseRemoteErrorMessage,
   parseRemoteStateMessage,
+  readCardinalDpadPref,
   readNaturalScrollPref,
+  writeCardinalDpadPref,
   writeNaturalScrollPref,
 } from './remote.js';
 import {
@@ -154,11 +158,16 @@ const captionViewport = el('caption-viewport');
 const captionMeasure = el('caption-measure');
 const captionText = el('caption-text');
 const preConnectEl = el('pre-connect');
+const preSwitchDeviceBtn = el('pre-switch-device');
 const savedHostsSection = el('saved-hosts');
 const savedHostsListEl = el('saved-hosts-list');
 const remoteWorkspaceEl = el('remote-workspace');
 const remoteTopbarEl = el('remote-topbar');
+const topbarDeviceBtn = el('topbar-device-btn');
 const topbarHostEl = el('topbar-host');
+const deviceSwitcherEl = el('device-switcher');
+const deviceSwitcherListEl = el('device-switcher-list');
+const deviceSwitcherPairBtn = el('device-switcher-pair');
 const controlCount = el('control-count');
 const controlBanner = el('control-banner');
 const controlStatus = el('control-status');
@@ -181,6 +190,7 @@ const screenNotice = el('screen-notice');
 const screenNoticeText = el('screen-notice-text');
 const screenRetryBtn = el('screen-retry-btn');
 const trackpadEl = el('trackpad');
+const trackpadHintTextEl = el('trackpad-hint-text');
 const trackpadDragBadge = el('trackpad-drag-badge');
 const trackpadScrollBadge = el('trackpad-scroll-badge');
 const trackpadAppSwitcher = el('trackpad-app-switcher');
@@ -316,6 +326,7 @@ async function checkWebUpdate({ force = false } = {}) {
   }
 }
 const naturalScrollToggle = el('natural-scroll');
+const cardinalDpadToggle = el('cardinal-dpad');
 const hapticsToggle = el('haptics-enabled');
 const reducedMotionQuery = typeof window.matchMedia === 'function'
   ? window.matchMedia('(prefers-reduced-motion: reduce)')
@@ -349,6 +360,10 @@ let lastFrameAt = 0;
 let meterDecayTimer = null;
 let autoBlackoutEnabled = readAutoBlackoutPref(safeLocalStorage());
 let naturalScrollEnabled = readNaturalScrollPref(safeLocalStorage());
+let cardinalDpadEnabled = readCardinalDpadPref(safeLocalStorage());
+const savedHostProbeMap = new Map();
+let savedHostProbeAbort = null;
+let deviceSwitcherOpen = false;
 let oledActive = false;
 let oledIdleTimer = null;
 let oledShiftTimer = null;
@@ -404,6 +419,7 @@ const wakeLockController = createWakeLockController({
 oledAutoToggle.checked = autoBlackoutEnabled;
 wakeAutoToggle.checked = wakeLockController.enabled;
 naturalScrollToggle.checked = naturalScrollEnabled;
+if (cardinalDpadToggle) cardinalDpadToggle.checked = cardinalDpadEnabled;
 
 const systemLightMedia = typeof window.matchMedia === 'function'
   ? window.matchMedia('(prefers-color-scheme: light)')
@@ -681,6 +697,7 @@ const inputCoalescer = createInputFrameCoalescer({
 
 const trackpad = createTrackpadController({
   naturalScroll: naturalScrollEnabled,
+  cardinalDpadEnabled,
   onMove: (dx, dy) => {
     if (!remoteState.enabled) return;
     inputCoalescer.queueMove(dx, dy);
@@ -757,6 +774,8 @@ const trackpad = createTrackpadController({
     trackpadEl.dataset.appSwitching = String(Boolean(state.appSwitching));
     trackpadEl.dataset.coasting = String(Boolean(state.coasting));
     trackpadEl.dataset.coastingKind = state.coastingKind ?? '';
+    trackpadEl.dataset.dpadEnabled = String(Boolean(state.cardinalDpadEnabled));
+    trackpadEl.dataset.dpadCooldown = String(Boolean(state.dpadCooldown));
     trackpadEl.dataset.activeDir = state.activeDir ?? '';
     trackpadDragBadge.hidden = !state.dragging;
     trackpadScrollBadge.textContent = state.edgeScroll ? '右缘滚动' : '双指滚动';
@@ -1675,8 +1694,70 @@ function applyDeviceTitle(deviceName = '') {
   appleTitleMeta?.setAttribute('content', formatHomeScreenTitle(deviceName));
 }
 
-function renderSavedHosts() {
+function syncTrackpadDpadUI() {
+  if (trackpadEl) {
+    trackpadEl.dataset.dpadEnabled = String(Boolean(cardinalDpadEnabled));
+  }
+  if (trackpadHintTextEl) {
+    trackpadHintTextEl.textContent = cardinalDpadEnabled
+      ? '中间滑动移鼠标 · 静置轻点四边方向键 · 长按切 App · 右缘单指滚动'
+      : '滑动移鼠标 · 轻点左键 · 长按切 App · 右缘单指滚动';
+  }
+}
+
+syncTrackpadDpadUI();
+
+function formatProbeLabel(probe) {
+  if (!probe || probe.status === 'unverified') return '已保存';
+  if (probe.status === 'online') {
+    return Number.isFinite(probe.latencyMs) && probe.latencyMs < 1000
+      ? `在线 · ${probe.latencyMs}ms`
+      : '在线';
+  }
+  return '未响应';
+}
+
+function createSavedHostBadge(probe) {
+  const badge = document.createElement('span');
+  badge.className = 'saved-host-status';
+  badge.dataset.probe = probe?.status ?? 'unverified';
+  const dot = document.createElement('span');
+  dot.className = 'saved-host-status-dot';
+  dot.setAttribute('aria-hidden', 'true');
+  const label = document.createElement('span');
+  label.textContent = formatProbeLabel(probe);
+  badge.append(dot, label);
+  return badge;
+}
+
+function refreshSavedHostProbes() {
+  if (savedHostProbeAbort) {
+    savedHostProbeAbort.abort();
+    savedHostProbeAbort = null;
+  }
   const hosts = readSavedHosts(safeLocalStorage());
+  if (hosts.length === 0) return;
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  savedHostProbeAbort = controller;
+  void probeSavedHosts(hosts, {
+    pageProtocol: window.location?.protocol ?? 'https:',
+    signal: controller?.signal ?? null,
+    onProgress: result => {
+      if (savedHostProbeAbort !== controller) return;
+      savedHostProbeMap.set(result.id, result);
+      if (!el('pair').hidden) {
+        renderSavedHosts();
+      }
+      if (deviceSwitcherOpen) {
+        renderDeviceSwitcher();
+      }
+    },
+  });
+}
+
+function renderSavedHosts() {
+  const rawHosts = readSavedHosts(safeLocalStorage());
+  const hosts = sortSavedHostsWithProbe(rawHosts, savedHostProbeMap);
   savedHostsListEl.replaceChildren();
   savedHostsSection.hidden = hosts.length === 0;
   for (const item of hosts) {
@@ -1692,10 +1773,15 @@ function renderSavedHosts() {
     const main = document.createElement('span');
     main.className = 'saved-host-main';
 
+    const nameRow = document.createElement('span');
+    nameRow.className = 'saved-host-name-row';
+
     const nameEl = document.createElement('span');
     nameEl.className = 'saved-host-name';
     nameEl.textContent = item.deviceName;
-    main.appendChild(nameEl);
+    nameRow.appendChild(nameEl);
+    nameRow.appendChild(createSavedHostBadge(savedHostProbeMap.get(item.id)));
+    main.appendChild(nameRow);
 
     if (item.ip && item.ip !== item.deviceName) {
       const ipEl = document.createElement('span');
@@ -1719,6 +1805,67 @@ function renderSavedHosts() {
 
     row.append(connectBtn, removeBtn);
     savedHostsListEl.appendChild(row);
+  }
+}
+
+function renderDeviceSwitcher() {
+  if (!deviceSwitcherEl || !deviceSwitcherListEl) return;
+  const rawHosts = readSavedHosts(safeLocalStorage());
+  const hosts = sortSavedHostsWithProbe(rawHosts, savedHostProbeMap, id || '');
+  deviceSwitcherListEl.replaceChildren();
+  for (const item of hosts) {
+    const isCurrent = Boolean(id && item.id === id);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'device-switcher-item';
+    btn.setAttribute('role', 'listitem');
+    btn.dataset.id = item.id;
+    btn.dataset.current = String(isCurrent);
+    if (isCurrent) {
+      btn.setAttribute('aria-current', 'true');
+    }
+
+    const info = document.createElement('span');
+    info.className = 'device-switcher-item-info';
+
+    const title = document.createElement('span');
+    title.className = 'device-switcher-item-name';
+    title.textContent = item.deviceName;
+
+    const meta = document.createElement('span');
+    meta.className = 'device-switcher-item-meta';
+    const probe = savedHostProbeMap.get(item.id);
+    const parts = [item.ip && item.ip !== item.deviceName ? item.ip : '', isCurrent ? '当前设备' : formatProbeLabel(probe)].filter(Boolean);
+    meta.textContent = parts.join(' · ');
+
+    info.append(title, meta);
+
+    const action = document.createElement('span');
+    action.className = 'device-switcher-item-action';
+    action.textContent = isCurrent ? '使用中' : '切换';
+
+    btn.append(info, action);
+    deviceSwitcherListEl.appendChild(btn);
+  }
+  if (hosts.length === 0) {
+    const empty = document.createElement('p');
+    empty.className = 'device-switcher-empty';
+    empty.textContent = '暂无其他已保存设备';
+    deviceSwitcherListEl.appendChild(empty);
+  }
+}
+
+function setDeviceSwitcherOpen(open) {
+  deviceSwitcherOpen = Boolean(open) && Boolean(id) && phase === 'connected';
+  if (deviceSwitcherEl) {
+    deviceSwitcherEl.hidden = !deviceSwitcherOpen;
+  }
+  if (topbarDeviceBtn) {
+    topbarDeviceBtn.setAttribute('aria-expanded', String(deviceSwitcherOpen));
+  }
+  if (deviceSwitcherOpen) {
+    renderDeviceSwitcher();
+    refreshSavedHostProbes();
   }
 }
 
@@ -1762,7 +1909,13 @@ function render() {
   screenController.setConnected(isRemoteActive && session?.peer?.control?.readyState === 'open');
   if (!isRemoteActive) {
     setKeyboardOpen(false);
+    setDeviceSwitcherOpen(false);
     trackpad.forceReleaseDrag();
+  }
+  if (preSwitchDeviceBtn) {
+    const saved = readSavedHosts(safeLocalStorage());
+    const hasOther = saved.some(item => item.id !== id);
+    preSwitchDeviceBtn.hidden = isRemoteActive || (!hasOther && saved.length === 0);
   }
 
   el('status-card').dataset.tone = vm.tone;
@@ -1990,6 +2143,7 @@ function refreshPeerHostInfo(current, peer) {
         hostName: info.hostName,
         ip: resolvedIP,
         localIPs: info.localIPs,
+        computePort: info.computePort,
         deviceName,
         updatedAt: Date.now(),
       });
@@ -2673,8 +2827,18 @@ function showPage({ autoConnect = true } = {}) {
   } else {
     applyDeviceTitle('');
     renderSavedHosts();
+    refreshSavedHostProbes();
     render();
   }
+}
+
+function returnToPairingPage() {
+  setDeviceSwitcherOpen(false);
+  stop({ reset: true });
+  hasConnectedOnce = false;
+  manualDisconnect = true;
+  history.replaceState(null, '', '/m');
+  showPage({ autoConnect: false });
 }
 
 function enterPairingSession(targetId) {
@@ -2938,6 +3102,51 @@ naturalScrollToggle.addEventListener('change', () => {
   writeNaturalScrollPref(safeLocalStorage(), naturalScrollEnabled);
   trackpad.setNaturalScroll(naturalScrollEnabled);
 });
+
+if (cardinalDpadToggle) {
+  cardinalDpadToggle.addEventListener('change', () => {
+    cardinalDpadEnabled = cardinalDpadToggle.checked;
+    writeCardinalDpadPref(safeLocalStorage(), cardinalDpadEnabled);
+    trackpad.setCardinalDpadEnabled(cardinalDpadEnabled);
+    syncTrackpadDpadUI();
+    if (cardinalDpadEnabled) {
+      haptics.selectionTick();
+    }
+  });
+}
+
+if (topbarDeviceBtn) {
+  topbarDeviceBtn.addEventListener('click', () => {
+    setDeviceSwitcherOpen(!deviceSwitcherOpen);
+  });
+}
+
+if (deviceSwitcherListEl) {
+  deviceSwitcherListEl.addEventListener('click', event => {
+    const itemBtn = event.target.closest('.device-switcher-item');
+    if (!itemBtn) return;
+    const targetId = parsePairingInput(itemBtn.dataset.id ?? '');
+    if (!targetId) return;
+    if (targetId === id) {
+      setDeviceSwitcherOpen(false);
+      return;
+    }
+    setDeviceSwitcherOpen(false);
+    enterPairingSession(targetId);
+  });
+}
+
+if (deviceSwitcherPairBtn) {
+  deviceSwitcherPairBtn.addEventListener('click', () => {
+    returnToPairingPage();
+  });
+}
+
+if (preSwitchDeviceBtn) {
+  preSwitchDeviceBtn.addEventListener('click', () => {
+    returnToPairingPage();
+  });
+}
 
 if (hapticsToggle) {
   hapticsToggle.addEventListener('change', () => {

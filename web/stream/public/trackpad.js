@@ -10,6 +10,14 @@ export const DEFAULT_DRAG_HOLD_MS = 160;
 export const DEFAULT_TWO_FINGER_TAP_MAX_MS = 280;
 export const DEFAULT_APP_SWITCH_HOLD_MS = 360;
 export const DEFAULT_APP_SWITCH_STEP_PX = 46;
+export const DEFAULT_MOVE_COOLDOWN_MS = 750;
+export const DEFAULT_SCROLL_COOLDOWN_MS = 600;
+export const DEFAULT_BRAKE_COOLDOWN_MS = 350;
+export const DEFAULT_DPAD_BURST_MS = 1200;
+export const DEFAULT_DPAD_BURST_CANCEL_PX = 8;
+export const DEFAULT_CARDINAL_BAND_RATIO = 0.18;
+export const DEFAULT_CARDINAL_BAND_MAX_PX = 52;
+export const DEFAULT_CARDINAL_CORNER_MARGIN = 0.22;
 export const DEFAULT_MOVE_DEADZONE_PX = 0.25;
 export const DEFAULT_INPUT_MAX_BUFFERED_BYTES = 16 * 1024;
 
@@ -53,16 +61,21 @@ export function detectCardinalDirection(x, y, bounds, edgeWidthPx = DEFAULT_EDGE
   const padHeight = bounds.height;
   if (padWidth < 80 || padHeight < 80) return null;
 
-  const u = (x - bounds.left) / padWidth;
-  const v = (y - bounds.top) / padHeight;
+  const lx = x - bounds.left;
+  const ly = y - bounds.top;
+  const u = lx / padWidth;
+  const v = ly / padHeight;
   if (u < 0 || u > 1 || v < 0 || v > 1) return null;
 
-  const du = u - 0.5;
-  const dv = v - 0.5;
-  if (v <= 0.22 && Math.abs(du) <= 0.26) return 'up';
-  if (v >= 0.78 && Math.abs(du) <= 0.26) return 'down';
-  if (u <= 0.22 && Math.abs(dv) <= 0.28) return 'left';
-  if (u >= 0.78 && Math.abs(dv) <= 0.28) return 'right';
+  const bandX = Math.min(padWidth * DEFAULT_CARDINAL_BAND_RATIO, DEFAULT_CARDINAL_BAND_MAX_PX);
+  const bandY = Math.min(padHeight * DEFAULT_CARDINAL_BAND_RATIO, DEFAULT_CARDINAL_BAND_MAX_PX);
+  const minCorner = DEFAULT_CARDINAL_CORNER_MARGIN;
+  const maxCorner = 1 - DEFAULT_CARDINAL_CORNER_MARGIN;
+
+  if (ly <= bandY && u >= minCorner && u <= maxCorner) return 'up';
+  if (ly >= padHeight - bandY && u >= minCorner && u <= maxCorner) return 'down';
+  if (lx <= bandX && v >= minCorner && v <= maxCorner) return 'left';
+  if (lx >= padWidth - bandX && v >= minCorner && v <= maxCorner) return 'right';
   return null;
 }
 
@@ -362,6 +375,12 @@ export function createTrackpadController({
   onActivity = () => {},
   sensitivity = DEFAULT_TRACKPAD_SENSITIVITY,
   naturalScroll = true,
+  edgeArrowsEnabled = false,
+  cardinalDpadEnabled = edgeArrowsEnabled,
+  moveCooldownMs = DEFAULT_MOVE_COOLDOWN_MS,
+  scrollCooldownMs = DEFAULT_SCROLL_COOLDOWN_MS,
+  brakeCooldownMs = DEFAULT_BRAKE_COOLDOWN_MS,
+  dpadBurstMs = DEFAULT_DPAD_BURST_MS,
   hostScreen = DEFAULT_HOST_SCREEN,
   padSize = DEFAULT_PAD_SIZE,
   edgeWidthPx = DEFAULT_EDGE_WIDTH_PX,
@@ -398,6 +417,19 @@ export function createTrackpadController({
 
   let currentSensitivity = clampSensitivity(sensitivity);
   let currentNaturalScroll = Boolean(naturalScroll);
+  let currentCardinalDpadEnabled = Boolean(cardinalDpadEnabled);
+  const resolvedMoveCooldownMs = Number.isFinite(moveCooldownMs) && moveCooldownMs >= 0
+    ? moveCooldownMs
+    : DEFAULT_MOVE_COOLDOWN_MS;
+  const resolvedScrollCooldownMs = Number.isFinite(scrollCooldownMs) && scrollCooldownMs >= 0
+    ? scrollCooldownMs
+    : DEFAULT_SCROLL_COOLDOWN_MS;
+  const resolvedBrakeCooldownMs = Number.isFinite(brakeCooldownMs) && brakeCooldownMs >= 0
+    ? brakeCooldownMs
+    : DEFAULT_BRAKE_COOLDOWN_MS;
+  const resolvedDpadBurstMs = Number.isFinite(dpadBurstMs) && dpadBurstMs >= 0
+    ? dpadBurstMs
+    : DEFAULT_DPAD_BURST_MS;
   let currentHostScreen = normalizeHostScreen(hostScreen);
   let currentPadSize = {
     width: Number.isFinite(padSize?.width) && padSize.width >= 100 ? padSize.width : DEFAULT_PAD_SIZE.width,
@@ -418,6 +450,10 @@ export function createTrackpadController({
   let lastMoveTime = 0;
   let startedInEdge = false;
   let activeDir = null;
+  let dpadCooldownUntil = -Infinity;
+  let dpadBurstUntil = -Infinity;
+  let brakedCoastTouch = false;
+  let dpadCooldownTimer = null;
 
   let pendingTap = null; // { x, y, time }
   let pendingTapTimer = null;
@@ -506,7 +542,45 @@ export function createTrackpadController({
     coastUsesRaf = false;
   }
 
-  function stopCoasting({ emit = false } = {}) {
+  function clearDpadCooldownTimer() {
+    if (dpadCooldownTimer !== null) {
+      clearFn(dpadCooldownTimer);
+      dpadCooldownTimer = null;
+    }
+  }
+
+  function armDpadCooldown(untilTime, currentTime = now()) {
+    if (!Number.isFinite(untilTime)) return;
+    if (untilTime > dpadCooldownUntil) {
+      dpadCooldownUntil = untilTime;
+    }
+    clearDpadCooldownTimer();
+    const remaining = dpadCooldownUntil - currentTime;
+    if (currentCardinalDpadEnabled && remaining > 0) {
+      dpadCooldownTimer = scheduleFn(() => {
+        dpadCooldownTimer = null;
+        emitState();
+      }, Math.ceil(remaining));
+    }
+  }
+
+  function isDpadInCooldown(currentTime = now()) {
+    if (!currentCardinalDpadEnabled) return false;
+    if (brakedCoastTouch) return true;
+    if (mode === 'move'
+      || mode === 'dragging'
+      || mode === 'edge-scroll'
+      || mode === 'app-switch'
+      || (mode === 'two-finger' && twoFingerMoved)
+      || coastKind !== null) {
+      return true;
+    }
+    if (currentTime <= dpadBurstUntil) return false;
+    return currentTime < dpadCooldownUntil;
+  }
+
+  function stopCoasting({ emit = false, naturalEnd = false, time = now() } = {}) {
+    const prevKind = coastKind;
     const wasCoasting = coastKind !== null || coastHandle !== null;
     clearCoastScheduled();
     coastKind = null;
@@ -514,6 +588,13 @@ export function createTrackpadController({
     coastStepY = 0;
     coastLastTickAt = 0;
     coastElapsedMs = 0;
+    if (wasCoasting && naturalEnd) {
+      if (prevKind === 'move') {
+        armDpadCooldown(time + resolvedMoveCooldownMs, time);
+      } else if (prevKind === 'scroll') {
+        armDpadCooldown(time + resolvedScrollCooldownMs, time);
+      }
+    }
     if (wasCoasting && emit) {
       emitState();
     }
@@ -569,7 +650,7 @@ export function createTrackpadController({
     }
 
     if (Math.hypot(coastStepX, coastStepY) < stopThreshold || coastElapsedMs >= maxDuration) {
-      stopCoasting({ emit: true });
+      stopCoasting({ emit: true, naturalEnd: true, time: currentTime });
       return;
     }
 
@@ -715,6 +796,8 @@ export function createTrackpadController({
       coasting: coastKind !== null,
       coastingKind: coastKind,
       activeDir: mode === 'tap-candidate' ? activeDir : null,
+      cardinalDpadEnabled: currentCardinalDpadEnabled,
+      dpadCooldown: isDpadInCooldown(),
       pointerCount: pointers.size,
       mode,
     });
@@ -791,7 +874,10 @@ export function createTrackpadController({
         rightClickEmitted = true;
         onClick('right', 1);
       } else if (!cancelled && twoFingerMoved) {
-        maybeStartScrollCoasting(time);
+        dpadBurstUntil = -Infinity;
+        if (!maybeStartScrollCoasting(time)) {
+          armDpadCooldown(time + resolvedScrollCooldownMs, time);
+        }
       }
       resetScrollVelocity();
       if (pointers.size === 0) {
@@ -823,8 +909,17 @@ export function createTrackpadController({
     activeDir = null;
     activePointerId = null;
 
+    const wasBrakedCoast = brakedCoastTouch;
+    brakedCoastTouch = false;
+    if (wasBrakedCoast) {
+      dpadCooldownUntil = time + resolvedBrakeCooldownMs;
+      armDpadCooldown(dpadCooldownUntil, time);
+    }
+
     if (mode === 'dragging') {
       mode = 'idle';
+      dpadBurstUntil = -Infinity;
+      armDpadCooldown(time + resolvedMoveCooldownMs, time);
       resetMoveVelocity();
       onMouseUp('left');
       emitState();
@@ -835,6 +930,8 @@ export function createTrackpadController({
       const totalSteps = appSwitchSteps;
       appSwitchSteps = 0;
       mode = 'idle';
+      dpadBurstUntil = -Infinity;
+      armDpadCooldown(time + resolvedMoveCooldownMs, time);
       resetMoveVelocity();
       onAppSwitchEnd({ cancelled, steps: totalSteps });
       emitState();
@@ -847,7 +944,10 @@ export function createTrackpadController({
       mode = 'idle';
       resetMoveVelocity();
       if (!cancelled && dist < tapMoveThresholdPx && elapsed <= tapMaxDurationMs) {
-        if (releasedDir) {
+        if (releasedDir && !wasBrakedCoast) {
+          dpadBurstUntil = time + resolvedDpadBurstMs;
+          dpadCooldownUntil = -Infinity;
+          clearDpadCooldownTimer();
           onArrowKey(releasedDir);
         } else {
           pendingTap = { x: ptr.x, y: ptr.y, time };
@@ -875,8 +975,10 @@ export function createTrackpadController({
 
     if (mode === 'edge-scroll') {
       mode = 'idle';
-      if (!cancelled) {
-        maybeStartScrollCoasting(time);
+      dpadBurstUntil = -Infinity;
+      const startedCoast = !cancelled && maybeStartScrollCoasting(time);
+      if (!startedCoast) {
+        armDpadCooldown(time + resolvedScrollCooldownMs, time);
       }
       resetScrollVelocity();
       emitState();
@@ -885,8 +987,10 @@ export function createTrackpadController({
 
     if (mode === 'move') {
       mode = 'idle';
-      if (!cancelled) {
-        maybeStartMoveCoasting(time);
+      dpadBurstUntil = -Infinity;
+      const startedCoast = !cancelled && maybeStartMoveCoasting(time);
+      if (!startedCoast) {
+        armDpadCooldown(time + resolvedMoveCooldownMs, time);
       }
       resetMoveVelocity();
       emitState();
@@ -927,6 +1031,18 @@ export function createTrackpadController({
       return currentNaturalScroll;
     },
 
+    setCardinalDpadEnabled(next) {
+      currentCardinalDpadEnabled = Boolean(next);
+      if (!currentCardinalDpadEnabled && activeDir !== null) {
+        activeDir = null;
+      }
+      emitState();
+    },
+
+    getCardinalDpadEnabled() {
+      return currentCardinalDpadEnabled;
+    },
+
     isDragging() {
       return mode === 'dragging';
     },
@@ -945,7 +1061,10 @@ export function createTrackpadController({
       updatePadSizeFromBounds(bounds);
 
       // Touch-to-Stop: any fresh contact immediately brakes active coasting.
-      stopCoasting({ emit: false });
+      const wasCoasting = stopCoasting({ emit: false, time });
+      if (wasCoasting) {
+        brakedCoastTouch = true;
+      }
 
       if (mode === 'dragging') {
         // Keep primary drag uninterrupted by stray touches.
@@ -1029,7 +1148,11 @@ export function createTrackpadController({
       }
 
       startedInEdge = isInRightEdge(x, bounds);
-      activeDir = startedInEdge ? null : detectCardinalDirection(x, y, bounds, edgeWidthPx);
+      const inBurst = time <= dpadBurstUntil;
+      const inDpadCooldown = !inBurst && (time < dpadCooldownUntil);
+      activeDir = (startedInEdge || !currentCardinalDpadEnabled || brakedCoastTouch || inDpadCooldown)
+        ? null
+        : detectCardinalDirection(x, y, bounds, edgeWidthPx);
       mode = 'tap-candidate';
       clearAppSwitchTimer();
       if (!startedInEdge && Number.isFinite(appSwitchHoldMs) && appSwitchHoldMs > 0) {
@@ -1085,6 +1208,9 @@ export function createTrackpadController({
         const totalDx = x - startX;
         const totalDy = y - startY;
         const totalDist = Math.hypot(totalDx, totalDy);
+        if (totalDist >= DEFAULT_DPAD_BURST_CANCEL_PX) {
+          dpadBurstUntil = -Infinity;
+        }
         if (totalDist < tapMoveThresholdPx) return;
 
         clearAppSwitchTimer();
@@ -1132,6 +1258,9 @@ export function createTrackpadController({
       }
 
       if (mode === 'move') {
+        if (Math.hypot(x - startX, y - startY) >= DEFAULT_DPAD_BURST_CANCEL_PX) {
+          dpadBurstUntil = -Infinity;
+        }
         updateMoveVelocity(rawDx, rawDy, dtMs, time);
         emitPointerDelta(rawDx, rawDy, dtMs);
         return;
@@ -1160,7 +1289,11 @@ export function createTrackpadController({
       scrollSubPixel.reset();
       resetMoveVelocity();
       resetScrollVelocity();
+      clearDpadCooldownTimer();
       activeDir = null;
+      dpadCooldownUntil = -Infinity;
+      dpadBurstUntil = -Infinity;
+      brakedCoastTouch = false;
       pointers.clear();
       activePointerId = null;
       twoFingerTapEligible = false;
@@ -1180,7 +1313,11 @@ export function createTrackpadController({
       scrollSubPixel.reset();
       resetMoveVelocity();
       resetScrollVelocity();
+      clearDpadCooldownTimer();
       activeDir = null;
+      dpadCooldownUntil = -Infinity;
+      dpadBurstUntil = -Infinity;
+      brakedCoastTouch = false;
       pointers.clear();
       activePointerId = null;
       twoFingerTapEligible = false;

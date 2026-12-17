@@ -14,8 +14,8 @@
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
   <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="stylesheet" href="/style.css?v=20261215.8">
-  <script type="module" src="/app.js?v=20261215.8"></script>
+  <link rel="stylesheet" href="/style.css?v=20261216.1">
+  <script type="module" src="/app.js?v=20261216.1"></script>
 </head>
 <body>
   <main class="shell">
@@ -32,8 +32,8 @@
             <circle cx="20.6" cy="13.3" r="0.98" fill="currentColor"/>
           </svg>
         </span>
-        <h1>Mypeless 手机麦克风</h1>
-        <span id="header-version" class="version-pill" aria-label="网页版本">v20261215.8</span>
+        <h1>Mypeless 移动遥控器</h1>
+        <span id="header-version" class="version-pill" aria-label="网页版本">v20261216.1</span>
         <button id="header-theme" type="button" class="theme-toggle-btn theme-toggle-pill" data-theme-toggle aria-label="切换到浅色主题" title="切换到浅色主题">
           <svg class="icon-theme-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="12" r="4"/>
@@ -52,7 +52,7 @@
           <span class="theme-toggle-label">自动</span>
         </button>
       </div>
-      <p class="subtitle">把手机变成 Mac 的无线麦克风 · 声音仅在同一 Wi-Fi 局域网内直传，不会经过公网</p>
+      <p class="subtitle">语音听写 · 触控遥控 · 桌面实时预览 · 同一 Wi-Fi 局域网直连</p>
     </header>
 
     <div id="web-update-banner" class="top-notice top-notice-update" role="status" aria-live="polite" hidden>
@@ -90,9 +90,15 @@
         </span>
         <div class="pair-hero-copy">
           <h2 id="pair-heading" class="section-heading pair-title">扫码连接 Mac</h2>
-          <p class="setting-desc">保持手机与 Mac 连在同一 Wi-Fi 下，两步即可自动开启局域网手机麦。</p>
+          <p class="setting-desc">同一 Wi-Fi 下扫码即可直连，语音、触控与画面均在局域网内传输。</p>
         </div>
       </div>
+
+      <ul class="pair-pillars" aria-label="核心能力">
+        <li class="pair-pillar">语音听写</li>
+        <li class="pair-pillar">触控遥控</li>
+        <li class="pair-pillar">桌面预览</li>
+      </ul>
 
       <section id="saved-hosts" class="saved-hosts" aria-labelledby="saved-hosts-heading" hidden>
         <div class="saved-hosts-header">
@@ -105,8 +111,8 @@
         <li class="guide-step">
           <span class="step-badge" aria-hidden="true">1</span>
           <div class="step-copy">
-            <p class="step-title">在 Mac 上打开 Mypeless → 首页 → 局域网手机麦</p>
-            <p class="step-desc">页面会展示当前 Mac 专属的连接二维码</p>
+            <p class="step-title">在电脑上打开 Mypeless → 首页 → 手机遥控</p>
+            <p class="step-desc">页面会展示当前设备专属的连接二维码</p>
           </div>
           <span class="step-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -238,6 +244,7 @@
               <button id="disconnect" type="button" class="btn btn-danger-soft">断开连接</button>
             </div>
             <button id="cancel-connect" type="button" class="btn btn-secondary btn-block" hidden>断开连接</button>
+            <button id="pre-switch-device" type="button" class="btn btn-secondary btn-block pre-switch-btn" hidden>切换已保存设备</button>
           </div>
         </section>
       </div>
@@ -247,8 +254,13 @@
         <!-- Compact Top Status Bar -->
         <header class="remote-topbar" id="remote-topbar" data-tone="live">
           <div class="topbar-identity">
-            <span class="topbar-dot" id="topbar-dot" aria-hidden="true"></span>
-            <span class="topbar-host" id="topbar-host">已连接 Mac</span>
+            <button id="topbar-device-btn" type="button" class="topbar-device-btn" aria-haspopup="true" aria-expanded="false" aria-controls="device-switcher" title="切换已保存设备">
+              <span class="topbar-dot" id="topbar-dot" aria-hidden="true"></span>
+              <span class="topbar-host" id="topbar-host">已连接 Mac</span>
+              <svg class="topbar-device-chevron" viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m6 8 4 4 4-4"/>
+              </svg>
+            </button>
             <span class="control-count" id="control-count" hidden></span>
             <span id="topbar-meter" class="mini-meter" aria-hidden="true">
               <span class="mini-bar"></span>
@@ -312,6 +324,14 @@
             </button>
           </div>
         </header>
+
+        <div id="device-switcher" class="device-switcher" role="region" aria-label="切换已保存设备" hidden>
+          <div class="device-switcher-head">
+            <span class="device-switcher-title">已保存设备</span>
+            <button id="device-switcher-pair" type="button" class="device-switcher-pair">配对新设备</button>
+          </div>
+          <div id="device-switcher-list" class="device-switcher-list" role="list"></div>
+        </div>
 
         <div id="control-banner" class="control-banner" hidden>
           <span id="control-status" role="status"></span>
@@ -401,13 +421,12 @@
 
         <!-- Layer 1: Large Immersive Wireless Trackpad -->
         <section class="trackpad-section" aria-label="无线触控板区">
-          <div id="trackpad" class="trackpad" role="application" aria-label="无线触控板，中间滑动移鼠标，四向点按方向键，长按左右滑动切换应用，右侧边缘单指垂直滚动" data-touching="false" data-dragging="false" data-scrolling="false" data-edge-scroll="false" data-app-switching="false" data-coasting="false" data-coasting-kind="" data-haptic-cue="" data-haptic-pulse="a" data-host-enter="" data-active-dir="" data-flash-dir="">
+          <div id="trackpad" class="trackpad" role="application" aria-label="无线触控板，滑动移鼠标，轻点左键，长按左右滑动切换应用，右侧边缘单指垂直滚动" data-touching="false" data-dragging="false" data-scrolling="false" data-edge-scroll="false" data-app-switching="false" data-coasting="false" data-coasting-kind="" data-haptic-cue="" data-haptic-pulse="a" data-host-enter="" data-dpad-enabled="false" data-dpad-cooldown="false" data-active-dir="" data-flash-dir="">
             <div class="trackpad-grid" aria-hidden="true"></div>
             <div class="trackpad-fx" aria-hidden="true"></div>
             <div class="trackpad-host-sweep" aria-hidden="true"></div>
 
             <div class="trackpad-dpad" aria-hidden="true">
-              <span class="trackpad-dpad-ring"></span>
               <span class="trackpad-dpad-dot" data-dir="up">
                 <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg>
               </span>
@@ -457,7 +476,7 @@
             </div>
 
             <div class="trackpad-hint" aria-hidden="true">
-              <span>中间滑动移鼠标 · 四向方向键 · 长按左右滑切 App · 右缘单指滚动</span>
+              <span id="trackpad-hint-text">滑动移鼠标 · 轻点左键 · 长按切 App · 右缘单指滚动</span>
             </div>
           </div>
         </section>
@@ -606,7 +625,7 @@
               </svg>
             </button>
           </div>
-          <p id="remote-version-footer" class="version-footer" aria-label="当前版本">Web v20261215.8</p>
+          <p id="remote-version-footer" class="version-footer" aria-label="当前版本">Web v20261216.1</p>
         </section>
 
         <!-- Layer 3: Fallback Native Virtual Keyboard & Multiline Composer -->
@@ -674,6 +693,16 @@
               <span class="setting-desc">开启后双指与右缘滚动方向与手机屏幕一致（手指向下滑向下滚）；关闭则反转</span>
             </span>
             <input id="natural-scroll" type="checkbox" role="switch" class="switch-input" checked>
+          </label>
+
+          <hr class="divider">
+
+          <label class="switch-row" for="cardinal-dpad">
+            <span class="switch-copy">
+              <span class="setting-title">触控板边缘方向键</span>
+              <span class="setting-desc">开启后，静置轻点四边发送方向键；刚滑完鼠标时自动防误触</span>
+            </span>
+            <input id="cardinal-dpad" type="checkbox" role="switch" class="switch-input">
           </label>
 
           <hr class="divider">
@@ -753,7 +782,7 @@
             </div>
           </div>
         </section>
-        <p id="drawer-version" class="version-footer version-footer-drawer" aria-label="当前版本">Web v20261215.8</p>
+        <p id="drawer-version" class="version-footer version-footer-drawer" aria-label="当前版本">Web v20261216.1</p>
       </div>
     </div>
   </div>

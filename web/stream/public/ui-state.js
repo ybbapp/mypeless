@@ -1270,13 +1270,19 @@ function normalizeSavedHostEntry(entry) {
   const updatedAt = Number.isFinite(entry.updatedAt) && entry.updatedAt >= 0
     ? Math.trunc(entry.updatedAt)
     : 0;
-  return {
+  const rawPort = Number(entry.computePort);
+  const computePort = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 0;
+  const normalized = {
     id,
     deviceName: deviceName || ip,
     hostName,
     ip,
     updatedAt,
   };
+  if (computePort > 0) {
+    normalized.computePort = computePort;
+  }
+  return normalized;
 }
 
 function writeSavedHosts(storage, list) {
@@ -1718,4 +1724,135 @@ export function createKeyRepeater({
       return active;
     },
   };
+}
+
+export const HOST_PROBE_TIMEOUT_MS = 1200;
+
+export function isMixedContentTarget(pageProtocol, ip) {
+  const proto = String(pageProtocol || '').toLowerCase();
+  if (proto !== 'https:') return false;
+  const cleanIP = sanitizeLanIP(ip);
+  if (!cleanIP) return false;
+  return cleanIP !== '127.0.0.1';
+}
+
+export function buildHostProbeUrl(host) {
+  const ip = sanitizeLanIP(host?.ip);
+  const rawPort = Number(host?.computePort);
+  const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 0;
+  if (!ip || !port) return '';
+  return `http://${ip}:${port}/api/compute/route`;
+}
+
+export async function probeSavedHost(host, {
+  pageProtocol = typeof globalThis.location?.protocol === 'string' ? globalThis.location.protocol : 'https:',
+  fetchImpl = typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null,
+  timeoutMs = HOST_PROBE_TIMEOUT_MS,
+  signal: externalSignal = null,
+  now = () => Date.now(),
+} = {}) {
+  const id = typeof host?.id === 'string' ? host.id : '';
+  const ip = sanitizeLanIP(host?.ip);
+  if (!ip) {
+    return { id, status: 'unverified', latencyMs: null, reason: 'no-ip' };
+  }
+  const url = buildHostProbeUrl({ ip, computePort: host?.computePort });
+  if (!url) {
+    return { id, status: 'unverified', latencyMs: null, reason: 'no-port' };
+  }
+  if (isMixedContentTarget(pageProtocol, ip)) {
+    return { id, status: 'unverified', latencyMs: null, reason: 'mixed-content' };
+  }
+  if (typeof fetchImpl !== 'function') {
+    return { id, status: 'unverified', latencyMs: null, reason: 'no-fetch' };
+  }
+  if (externalSignal?.aborted) {
+    return { id, status: 'unverified', latencyMs: null, reason: 'aborted' };
+  }
+
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  let timer = null;
+  const onExternalAbort = () => controller?.abort();
+  if (externalSignal && controller) {
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  if (controller && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    timer = setTimeout(() => controller.abort(), timeoutMs);
+  }
+
+  const startedAt = now();
+  try {
+    await fetchImpl(url, {
+      method: 'GET',
+      mode: 'no-cors',
+      cache: 'no-store',
+      ...(controller ? { signal: controller.signal } : {}),
+    });
+    return {
+      id,
+      status: 'online',
+      latencyMs: Math.max(0, Math.round(now() - startedAt)),
+      reason: 'ok',
+    };
+  } catch (err) {
+    if (externalSignal?.aborted) {
+      return { id, status: 'unverified', latencyMs: null, reason: 'aborted' };
+    }
+    return {
+      id,
+      status: 'offline',
+      latencyMs: null,
+      reason: err?.name === 'AbortError' ? 'timeout' : 'network-error',
+    };
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (externalSignal && controller) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
+export async function probeSavedHosts(hosts, {
+  onProgress = null,
+  ...options
+} = {}) {
+  const list = Array.isArray(hosts) ? hosts : [];
+  if (list.length === 0) return [];
+  return Promise.all(list.map(async host => {
+    const result = await probeSavedHost(host, options);
+    if (typeof onProgress === 'function') {
+      try {
+        onProgress(result);
+      } catch {
+        // Ignore UI callback errors during background probing.
+      }
+    }
+    return result;
+  }));
+}
+
+const PROBE_RANK = Object.freeze({
+  online: 0,
+  unverified: 1,
+  offline: 2,
+});
+
+export function sortSavedHostsWithProbe(hosts, probeMap = null, currentId = '') {
+  const list = Array.isArray(hosts) ? hosts : [];
+  return list
+    .map((host, index) => ({ host, index }))
+    .sort((a, b) => {
+      if (currentId) {
+        const aCurrent = a.host.id === currentId ? 0 : 1;
+        const bCurrent = b.host.id === currentId ? 0 : 1;
+        if (aCurrent !== bCurrent) return aCurrent - bCurrent;
+      }
+      const aStatus = probeMap?.get?.(a.host.id)?.status ?? 'unverified';
+      const bStatus = probeMap?.get?.(b.host.id)?.status ?? 'unverified';
+      const aRank = PROBE_RANK[aStatus] ?? 1;
+      const bRank = PROBE_RANK[bStatus] ?? 1;
+      if (aRank !== bRank) return aRank - bRank;
+      return a.index - b.index;
+    })
+    .map(entry => entry.host);
 }

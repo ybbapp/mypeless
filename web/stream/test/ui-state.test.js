@@ -61,6 +61,7 @@ import {
   hasWebUpdate,
   isFullscreenActive,
   isFullscreenSupported,
+  isMixedContentTarget,
   isNonAutoReconnectPhase,
   isStandaloneDisplayMode,
   normalizeTheme,
@@ -69,6 +70,8 @@ import {
   parseHealthPayload,
   parsePairingInput,
   parseSemver,
+  probeSavedHost,
+  probeSavedHosts,
   readAutoBlackoutPref,
   readKeepAwakePref,
   readSavedHosts,
@@ -80,6 +83,7 @@ import {
   sanitizeLanIP,
   shouldShowClusterBar,
   smoothLevel,
+  sortSavedHostsWithProbe,
   themeColorForState,
   toggleTheme,
   upsertSavedHost,
@@ -901,13 +905,19 @@ test('public assets stay CSP-safe and preserve LAN-only protocol invariants', ()
   assert.doesNotMatch(html, /https?:\/\//i, 'mic.html must not load external CDN resources');
   assert.doesNotMatch(css, /https?:\/\//i, 'style.css must not load external fonts or assets');
 
-  assert.match(html, /把手机变成 Mac 的无线麦克风 · 声音仅在同一 Wi-Fi 局域网内直传，不会经过公网/);
+  assert.match(html, /语音听写 · 触控遥控 · 桌面实时预览 · 同一 Wi-Fi 局域网直连/);
+  assert.match(html, /<h1>Mypeless 移动遥控器<\/h1>/);
   assert.match(html, /扫码连接 Mac/);
-  assert.match(html, /在 Mac 上打开 Mypeless → 首页 → 局域网手机麦/);
+  assert.match(html, /在电脑上打开 Mypeless → 首页 → 手机遥控/);
   assert.match(html, /用手机相机扫码，即可自动连接/);
   assert.match(html, /或者粘贴从 Mac 复制的连接链接/);
   assert.match(html, /把当前网页加入书签或主屏幕，下次打开就会自动连接，不用再扫码/);
-  assert.match(signalingTest, /在 Mac 上打开 Mypeless → 首页 → 局域网手机麦/);
+  assert.match(signalingTest, /在 Mac 上打开 Mypeless/);
+  assert.match(html, /id="cardinal-dpad"[^>]*role="switch"/);
+  assert.doesNotMatch(html, /id="cardinal-dpad"[^>]*\bchecked\b/, 'cardinal dpad must default to unchecked');
+  assert.match(html, /id="topbar-device-btn"/);
+  assert.match(html, /id="device-switcher"/);
+  assert.match(html, /id="device-switcher-list"/);
 
   assert.doesNotMatch(html, /配对码/, 'mic.html must not mention 配对码');
   assert.doesNotMatch(html, /32\s*位/, 'mic.html must not mention 32 位');
@@ -1397,8 +1407,11 @@ test('worker routes / to index.html, /m and /mic to mic.html, and all referenced
     assert.match(res.headers.get('Cache-Control') ?? '', /no-store/, `${path} must return no-store`);
     const body = await res.text();
     assert.match(body, /扫码连接 Mac/, path);
-    assert.match(body, /在 Mac 上打开 Mypeless → 首页 → 局域网手机麦/, path);
+    assert.match(body, /在电脑上打开 Mypeless → 首页 → 手机遥控/, path);
     assert.match(body, new RegExp(`meta name="mypeless-web-version" content="${healthData.version.replace('.', '\\.')}"`), path);
+    assert.match(body, new RegExp(`style\\.css\\?v=${healthData.version.replace('.', '\\.')}`), path);
+    assert.match(body, new RegExp(`app\\.js\\?v=${healthData.version.replace('.', '\\.')}`), path);
+    assert.match(body, new RegExp(`id="header-version"[^>]*>v${healthData.version.replace('.', '\\.')}<`), path);
     assert.match(body, /id="drawer-reload"[^>]*hidden/, `${path} reload button must stay hidden until update detected`);
   }
 
@@ -1741,4 +1754,80 @@ test('createKeyRepeater fires immediately, accelerates while held, and stops cle
   // Dynamic expanding right-edge scroll strip CSS invariant.
   const css = readFileSync(new URL('../public/style.css', import.meta.url), 'utf8');
   assert.match(css, /\.trackpad\[data-edge-scroll="true"\]\s+\.trackpad-edge\s*\{[^}]*width:\s*72px/s);
+});
+
+test('saved host LAN probing degrades gracefully under HTTPS mixed content and sorts reachable hosts first', async () => {
+  const idA = 'a'.repeat(32);
+  const idB = 'b'.repeat(32);
+  const idC = 'c'.repeat(32);
+  const store = new Map();
+  const storage = {
+    getItem: k => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+  };
+
+  const saved = upsertSavedHost(storage, {
+    id: idA,
+    hostName: 'studio.local',
+    ip: '192.168.1.20',
+    computePort: 48123,
+    updatedAt: 100,
+  });
+  assert.equal(saved[0].computePort, 48123);
+
+  // HTTPS page probing plain HTTP LAN IP degrades to unverified without invoking fetch (avoids mixed-content errors).
+  assert.equal(isMixedContentTarget('https:', '192.168.1.20'), true);
+  assert.equal(isMixedContentTarget('http:', '192.168.1.20'), false);
+  assert.equal(isMixedContentTarget('https:', '127.0.0.1'), false);
+
+  let fetchCalls = 0;
+  const httpsRes = await probeSavedHost(
+    { id: idA, ip: '192.168.1.20', computePort: 48123 },
+    {
+      pageProtocol: 'https:',
+      fetchImpl: async () => { fetchCalls += 1; return {}; },
+    },
+  );
+  assert.equal(fetchCalls, 0);
+  assert.equal(httpsRes.status, 'unverified');
+  assert.equal(httpsRes.reason, 'mixed-content');
+
+  // HTTP page probes LAN endpoints non-blockingly and distinguishes online vs offline.
+  let t = 1000;
+  const progress = [];
+  const results = await probeSavedHosts(
+    [
+      { id: idA, ip: '192.168.1.20', computePort: 48123 },
+      { id: idB, ip: '192.168.1.21', computePort: 48124 },
+      { id: idC, ip: '192.168.1.22' },
+    ],
+    {
+      pageProtocol: 'http:',
+      now: () => t,
+      onProgress: r => progress.push(r),
+      fetchImpl: async url => {
+        if (url.includes('192.168.1.21')) {
+          t += 18;
+          return { type: 'opaque' };
+        }
+        throw new TypeError('Failed to fetch');
+      },
+    },
+  );
+
+  assert.equal(progress.length, 3);
+  const byId = new Map(results.map(r => [r.id, r]));
+  assert.equal(byId.get(idA).status, 'offline');
+  assert.equal(byId.get(idB).status, 'online');
+  assert.equal(byId.get(idB).latencyMs, 18);
+  assert.equal(byId.get(idC).status, 'unverified');
+  assert.equal(byId.get(idC).reason, 'no-port');
+
+  // Sorting places currentId first (when provided), then online -> unverified -> offline.
+  const sorted = sortSavedHostsWithProbe(
+    [{ id: idA }, { id: idC }, { id: idB }],
+    byId,
+    idA,
+  );
+  assert.deepEqual(sorted.map(item => item.id), [idA, idB, idC]);
 });

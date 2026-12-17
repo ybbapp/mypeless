@@ -2,6 +2,7 @@ import { sanitizeMetaLabel } from './caption.js';
 import { clampSensitivity, DEFAULT_TRACKPAD_SENSITIVITY } from './trackpad.js';
 
 export const NATURAL_SCROLL_KEY = 'mypeless.naturalScroll';
+export const CARDINAL_DPAD_KEY = 'mypeless.cardinalDpad';
 export const TRACKPAD_SENSITIVITY_KEY = 'mypeless.trackpadSensitivity';
 export const REMOTE_TEXT_MAX_RUNES = 512;
 export const REMOTE_APPS_MAX_ITEMS = 32;
@@ -73,6 +74,26 @@ export function writeNaturalScrollPref(storage, enabled) {
   try {
     if (!storage?.setItem) return false;
     storage.setItem(NATURAL_SCROLL_KEY, enabled ? '1' : '0');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function readCardinalDpadPref(storage) {
+  try {
+    const raw = storage?.getItem?.(CARDINAL_DPAD_KEY);
+    if (raw === '1' || raw === 'true') return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function writeCardinalDpadPref(storage, enabled) {
+  try {
+    if (!storage?.setItem) return false;
+    storage.setItem(CARDINAL_DPAD_KEY, enabled ? '1' : '0');
     return true;
   } catch {
     return false;

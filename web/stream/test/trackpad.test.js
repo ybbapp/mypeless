@@ -3,8 +3,13 @@ import test from 'node:test';
 import {
   DEFAULT_APP_SWITCH_HOLD_MS,
   DEFAULT_APP_SWITCH_STEP_PX,
+  DEFAULT_BRAKE_COOLDOWN_MS,
   DEFAULT_DOUBLE_TAP_WINDOW_MS,
+  DEFAULT_DPAD_BURST_CANCEL_PX,
+  DEFAULT_DPAD_BURST_MS,
   DEFAULT_DRAG_HOLD_MS,
+  DEFAULT_MOVE_COOLDOWN_MS,
+  DEFAULT_SCROLL_COOLDOWN_MS,
   DEFAULT_HOST_SCREEN,
   DEFAULT_INPUT_MAX_BUFFERED_BYTES,
   DEFAULT_TRACKPAD_SENSITIVITY,
@@ -396,6 +401,7 @@ test('Apple TV 4-direction cardinal taps emit arrow keys immediately while slide
   const moves = [];
   const states = [];
   const ctrl = createTrackpadController({
+    cardinalDpadEnabled: true,
     onArrowKey: dir => arrows.push(dir),
     onClick: (button, count) => clicks.push({ button, count }),
     onMove: (dx, dy) => moves.push({ dx, dy }),
@@ -441,6 +447,176 @@ test('Apple TV 4-direction cardinal taps emit arrow keys immediately while slide
   ctrl.pointerUp({ id: 2, x: 190, y: 50, time: 1040 });
   assert.equal(arrows.length, 0);
   assert.equal(moves.length, 1);
+});
+
+test('cardinal edge D-pad defaults to disabled, respects Neon 5.1 cooldowns, burst exemption, and left-click fallback', () => {
+  assert.equal(DEFAULT_MOVE_COOLDOWN_MS, 750);
+  assert.equal(DEFAULT_SCROLL_COOLDOWN_MS, 600);
+  assert.equal(DEFAULT_BRAKE_COOLDOWN_MS, 350);
+  assert.equal(DEFAULT_DPAD_BURST_MS, 1200);
+  assert.equal(DEFAULT_DPAD_BURST_CANCEL_PX, 8);
+
+  // Unified hitbox: min(18%, 52pt) inward band + 22% corner exclusion.
+  // For BOUNDS (usable 332x420), bandX=52, bandY=52, corners at <22% or >78% return null.
+  assert.equal(detectCardinalDirection(60, 20, BOUNDS), null); // top-left 22% corner exclusion (60/332 = 0.18 < 0.22)
+  assert.equal(detectCardinalDirection(166, 52, BOUNDS), 'up');
+  assert.equal(detectCardinalDirection(166, 53, BOUNDS), null);
+
+  let fakeNow = 0;
+  const sched = createFakeScheduler();
+  const arrows = [];
+  const clicks = [];
+  const states = [];
+  const ctrl = createTrackpadController({
+    onArrowKey: dir => arrows.push(dir),
+    onClick: (button, count) => clicks.push({ button, count }),
+    onStateChange: s => states.push(s),
+    scheduleTimer: sched.scheduleTimer,
+    clearTimer: sched.clearTimer,
+    now: () => fakeNow,
+  });
+
+  // 1. Default state: disabled; edge taps emit normal left clicks and never highlight activeDir.
+  assert.equal(ctrl.getCardinalDpadEnabled(), false);
+  ctrl.pointerDown({ id: 1, x: 166, y: 30, time: 0, bounds: BOUNDS });
+  assert.equal(states.at(-1).activeDir, null);
+  assert.equal(states.at(-1).cardinalDpadEnabled, false);
+  ctrl.pointerUp({ id: 1, x: 166, y: 30, time: 40 });
+  sched.flushAll();
+  assert.equal(arrows.length, 0);
+  assert.deepEqual(clicks, [{ button: 'left', count: 1 }]);
+
+  // 2. Enable D-pad: idle tap fires arrow key and enters 1200ms burst hot-state (zero cooldown).
+  clicks.length = 0;
+  ctrl.setCardinalDpadEnabled(true);
+  assert.equal(ctrl.getCardinalDpadEnabled(), true);
+  fakeNow = 100;
+  ctrl.pointerDown({ id: 2, x: 166, y: 30, time: 100, bounds: BOUNDS });
+  assert.equal(states.at(-1).activeDir, 'up');
+  fakeNow = 140;
+  ctrl.pointerUp({ id: 2, x: 166, y: 30, time: 140 });
+  assert.deepEqual(arrows, ['up']);
+
+  // Consecutive arrow tap within 1200ms burst hot-state fires immediately.
+  fakeNow = 240;
+  ctrl.pointerDown({ id: 21, x: 166, y: 390, time: 240, bounds: BOUNDS });
+  assert.equal(states.at(-1).activeDir, 'down');
+  fakeNow = 270;
+  ctrl.pointerUp({ id: 21, x: 166, y: 390, time: 270 });
+  assert.deepEqual(arrows, ['up', 'down']);
+
+  // 3. Pointer slide >= 8pt cancels burst hot-state and starts 750ms move cooldown on lift.
+  arrows.length = 0;
+  fakeNow = 300;
+  ctrl.pointerDown({ id: 3, x: 160, y: 200, time: 300, bounds: BOUNDS });
+  fakeNow = 360;
+  ctrl.pointerMove({ id: 3, x: 176, y: 206, time: 360 });
+  fakeNow = 420;
+  ctrl.pointerUp({ id: 3, x: 176, y: 206, time: 420 });
+  assert.equal(ctrl.isCoasting(), false);
+  assert.equal(states.at(-1).dpadCooldown, true);
+
+  // Tap edge zone during 750ms cooldown (t=900ms < 420 + 750 = 1170ms): degrades to normal left click.
+  fakeNow = 900;
+  ctrl.pointerDown({ id: 4, x: 166, y: 30, time: 900, bounds: BOUNDS });
+  assert.equal(states.at(-1).activeDir, null);
+  assert.equal(states.at(-1).dpadCooldown, true);
+  fakeNow = 940;
+  ctrl.pointerUp({ id: 4, x: 166, y: 30, time: 940 });
+  sched.flushAll();
+  assert.equal(arrows.length, 0);
+  assert.deepEqual(clicks, [{ button: 'left', count: 1 }]);
+
+  // After >= 750ms idle (t=1180ms >= 1170ms): arrow key responds again.
+  fakeNow = 1180;
+  ctrl.pointerDown({ id: 5, x: 166, y: 390, time: 1180, bounds: BOUNDS });
+  assert.equal(states.at(-1).activeDir, 'down');
+  assert.equal(states.at(-1).dpadCooldown, false);
+  fakeNow = 1220;
+  ctrl.pointerUp({ id: 5, x: 166, y: 390, time: 1220 });
+  assert.deepEqual(arrows, ['down']);
+
+  // 4. Right-edge scroll triggers 600ms scroll cooldown.
+  arrows.length = 0;
+  clicks.length = 0;
+  fakeNow = 2500;
+  ctrl.pointerDown({ id: 6, x: 345, y: 200, time: 2500, bounds: BOUNDS });
+  fakeNow = 2600;
+  ctrl.pointerMove({ id: 6, x: 345, y: 214, time: 2600 });
+  fakeNow = 2700;
+  ctrl.pointerUp({ id: 6, x: 345, y: 214, time: 2700 });
+  assert.equal(ctrl.isCoasting(), false);
+  assert.equal(states.at(-1).dpadCooldown, true);
+
+  // At t=3000ms (< 2700 + 600 = 3300ms): still in scroll cooldown -> left click fallback.
+  fakeNow = 3000;
+  ctrl.pointerDown({ id: 7, x: 30, y: 210, time: 3000, bounds: BOUNDS });
+  assert.equal(states.at(-1).activeDir, null);
+  fakeNow = 3030;
+  ctrl.pointerUp({ id: 7, x: 30, y: 210, time: 3030 });
+  sched.flushAll();
+  assert.equal(arrows.length, 0);
+  assert.deepEqual(clicks, [{ button: 'left', count: 1 }]);
+
+  // At t=3320ms (>= 3300ms): ready again.
+  fakeNow = 3320;
+  ctrl.pointerDown({ id: 8, x: 30, y: 210, time: 3320, bounds: BOUNDS });
+  assert.equal(states.at(-1).activeDir, 'left');
+  ctrl.setCardinalDpadEnabled(false);
+  assert.equal(states.at(-1).activeDir, null);
+  assert.equal(states.at(-1).cardinalDpadEnabled, false);
+});
+
+test('braking active coasting blocks edge D-pad and arms 350ms short cooldown', () => {
+  let fakeNow = 0;
+  const sched = createFakeScheduler();
+  const frames = [];
+  const arrows = [];
+  const clicks = [];
+  const ctrl = createTrackpadController({
+    edgeArrowsEnabled: true,
+    onArrowKey: dir => arrows.push(dir),
+    onClick: (button, count) => clicks.push({ button, count }),
+    scheduleTimer: sched.scheduleTimer,
+    clearTimer: sched.clearTimer,
+    requestFrame: fn => { frames.push(fn); return frames.length; },
+    cancelFrame: () => {},
+    now: () => fakeNow,
+  });
+
+  // Fast flick to start inertial coasting.
+  fakeNow = 100;
+  ctrl.pointerDown({ id: 1, x: 160, y: 200, time: 100, bounds: BOUNDS });
+  fakeNow = 112;
+  ctrl.pointerMove({ id: 1, x: 200, y: 200, time: 112 });
+  fakeNow = 124;
+  ctrl.pointerMove({ id: 1, x: 250, y: 200, time: 124 });
+  fakeNow = 130;
+  ctrl.pointerUp({ id: 1, x: 250, y: 200, time: 130 });
+  assert.equal(ctrl.isCoasting(), true);
+
+  // Tap edge to brake coasting -> must NOT emit arrow key, arms 350ms cooldown on release.
+  fakeNow = 150;
+  ctrl.pointerDown({ id: 2, x: 166, y: 30, time: 150, bounds: BOUNDS });
+  assert.equal(ctrl.isCoasting(), false);
+  fakeNow = 180;
+  ctrl.pointerUp({ id: 2, x: 166, y: 30, time: 180 });
+  assert.equal(arrows.length, 0);
+
+  // Tap within 350ms brake cooldown (t=400 < 180 + 350 = 530ms) -> still blocked.
+  fakeNow = 400;
+  ctrl.pointerDown({ id: 3, x: 166, y: 30, time: 400, bounds: BOUNDS });
+  fakeNow = 430;
+  ctrl.pointerUp({ id: 3, x: 166, y: 30, time: 430 });
+  sched.flushAll();
+  assert.equal(arrows.length, 0);
+
+  // After 350ms brake cooldown (t=540 >= 530ms) -> D-pad responds again.
+  fakeNow = 540;
+  ctrl.pointerDown({ id: 4, x: 166, y: 30, time: 540, bounds: BOUNDS });
+  fakeNow = 570;
+  ctrl.pointerUp({ id: 4, x: 166, y: 30, time: 570 });
+  assert.deepEqual(arrows, ['up']);
 });
 
 test('single-finger long-press enters app-switch mode and horizontal swipe steps without moving cursor', () => {
