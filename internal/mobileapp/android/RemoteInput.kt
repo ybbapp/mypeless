@@ -30,7 +30,11 @@ class RemoteInput : MyGoPlugin {
 
     private fun saveIMEConfig(config: JSONObject) {
         val edit = PluginHost.context.getSharedPreferences("mypeless_ime_config", android.content.Context.MODE_PRIVATE).edit()
-        if (config.optString("ip").isEmpty()) edit.remove("config") else edit.putString("config", config.toString())
+        if (config.optString("ip").isEmpty() && (config.optJSONArray("hosts")?.length() ?: 0) == 0) {
+            edit.remove("config")
+        } else {
+            edit.putString("config", config.toString())
+        }
         edit.apply()
     }
 
