@@ -69,7 +69,7 @@ func TestStructuredEvents(t *testing.T) {
 		{Kind: LogKindSystem, Text: "Initialized · /Users/evlic/.mypeless"},
 		{Kind: LogKindCommand, Text: "ls -la"},
 		{Kind: LogKindTool, Text: "view_file /Users/evlic/.mypeless/polish.md"},
-		{Kind: LogKindOutput, Text: "Updated polish.md"},
+		{Kind: LogKindOutput, Text: "Updated polish.md", streamStep: 5},
 		{Kind: LogKindSystem, Text: "Completed · 17.3s"},
 	}
 	if !slices.Equal(agyLogs, wantAgy) {

@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -109,10 +110,14 @@ func (s *Service) run(room *pairing, endpoint, id string) {
 		defer close(mediaDone)
 		ticker := time.NewTicker(100 * time.Millisecond)
 		defer ticker.Stop()
+		network := time.NewTicker(5 * time.Second)
+		defer network.Stop()
 		for {
 			select {
 			case <-room.ctx.Done():
 				return
+			case <-network.C:
+				s.refreshInterfaces(room)
 			case now := <-ticker.C:
 				s.refreshMedia(room, now)
 			}
@@ -630,6 +635,19 @@ func (s *Service) SetUpdateReadyVersion(version string) {
 		return
 	}
 	s.updateReadyVersion = version
+	s.mu.Unlock()
+	s.refreshHostInfo()
+}
+
+// Refresh addresses even while the same WebRTC candidate remains selected.
+func (s *Service) refreshInterfaces(room *pairing) {
+	name, ips := s.hostInfo()
+	s.mu.Lock()
+	if room != s.room || (name == s.state.HostName && slices.Equal(ips, s.state.LocalIPs)) {
+		s.mu.Unlock()
+		return
+	}
+	s.state.HostName, s.state.LocalIPs = name, ips
 	s.mu.Unlock()
 	s.refreshHostInfo()
 }

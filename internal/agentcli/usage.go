@@ -133,10 +133,17 @@ func eventLogs(event object) []LogEntry {
 					add(LogKindError, first)
 				}
 			}
-		case "thinking", "thought":
-			add(LogKindThinking, text(step, "text_delta", "text", "thinking"))
-		case "agent_response":
-			add(LogKindOutput, text(step, "text_delta", "text"))
+		case "thinking", "thought", "agent_response":
+			kind := LogKindThinking
+			if text(step, "step_type") == "agent_response" {
+				kind = LogKindOutput
+			}
+			if delta := text(step, "text_delta"); delta != "" {
+				// Whitespace-only chunks can separate words or paragraphs.
+				logs = append(logs, LogEntry{Kind: kind, Text: delta, streamStep: number(step, "step_index") + 1})
+			} else {
+				add(kind, text(step, "text", "thinking"))
+			}
 		}
 		return logs
 	case "result":

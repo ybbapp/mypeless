@@ -307,3 +307,23 @@ func TestFailedBoundedLogs(t *testing.T) {
 		t.Fatal(state)
 	}
 }
+
+func TestAgyConsoleJoinsStreamChunks(t *testing.T) {
+	out := &commandOutput{runner: &Runner{}, usage: newUsageTracker("agy", "")}
+	writer := &lineWriter{output: out}
+	defer func() {
+		out.runner.mu.Lock()
+		defer out.runner.mu.Unlock()
+		if out.pending != nil {
+			out.pending.Stop()
+		}
+	}()
+	for _, part := range []string{"已在本机", "只读复盘", " ", "2026-12-15 22:5", "7", "\\n", "下一行"} {
+		writer.Write([]byte(`{"event":"step_update","step_update":{"step_index":4,"step_type":"agent_response","text_delta":"` + part + `"}}` + "\n"))
+	}
+	writer.Write([]byte(`{"event":"step_update","step_update":{"step_index":5,"step_type":"agent_response","text_delta":"新步骤"}}` + "\n"))
+	state := &out.runner.state
+	if !slices.Equal(state.LogLines, []string{"已在本机只读复盘 2026-12-15 22:57\n下一行", "新步骤"}) || state.Logs[0].Text != state.LogLines[0] {
+		t.Fatalf("console rows: %q", state.LogLines)
+	}
+}

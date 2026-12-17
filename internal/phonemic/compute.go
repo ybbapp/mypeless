@@ -2,9 +2,11 @@ package phonemic
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -26,7 +28,7 @@ import (
 const computeLimit = 15 << 20
 
 type ComputeBackend interface {
-	ComputeInfo() (domain.STTProvider, bool)
+	ComputeInfo() (domain.STTProvider, bool, bool)
 	RemoteCompute(context.Context, domain.ComputeRequest) (domain.ComputeResult, error)
 }
 
@@ -77,8 +79,11 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		out := json.NewEncoder(w)
+		startedStream := false
 		fail := func(status int) {
-			w.WriteHeader(status)
+			if !startedStream {
+				w.WriteHeader(status)
+			}
 			_ = out.Encode(map[string]any{"ok": false, "error": http.StatusText(status)})
 		}
 		s.mu.Lock()
@@ -88,6 +93,20 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 		blocked := device != nil && device.Status == Blocked
 		s.mu.Unlock()
 		digest := sha256.Sum256([]byte("mypeless-compute-v1:" + token))
+		// Prove possession of the pairing secret before a client sends its
+		// bearer token or audio to a potentially stale LAN address.
+		if active && r.Method == http.MethodGet && r.URL.Path == "/api/compute/route" {
+			nonce := r.Header.Get("X-Mypeless-Nonce")
+			if len(nonce) != 36 {
+				fail(http.StatusBadRequest)
+				return
+			}
+			mac := hmac.New(sha256.New, []byte(hex.EncodeToString(digest[:])))
+			mac.Write([]byte("mypeless-route:" + nonce))
+			w.Header().Set("X-Mypeless-Proof", base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if !active || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+hex.EncodeToString(digest[:]))) != 1 {
 			fail(http.StatusUnauthorized)
 			return
@@ -113,8 +132,8 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 				fail(http.StatusMethodNotAllowed)
 				return
 			}
-			engine, enabled := backend.ComputeInfo()
-			_ = out.Encode(map[string]any{"ok": true, "hostName": host, "os": runtime.GOOS, "version": version, "sttEngine": engine, "aiEnabled": enabled})
+			engine, enabled, configured := backend.ComputeInfo()
+			_ = out.Encode(map[string]any{"ok": true, "hostName": host, "os": runtime.GOOS, "version": version, "sttEngine": engine, "aiEnabled": enabled, "aiConfigured": configured})
 			return
 		}
 		shared := r.URL.Path == "/api/compute/shared-dictate"
@@ -148,8 +167,19 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			fail(http.StatusTooManyRequests)
 			return
 		}
+		var delta func(string)
+		if r.Header.Get("Accept") == "application/x-ndjson" && !preview {
+			delta = func(chunk string) {
+				if !startedStream {
+					w.Header().Set("Content-Type", "application/x-ndjson")
+					startedStream = true
+				}
+				_ = out.Encode(map[string]string{"delta": chunk})
+				_ = http.NewResponseController(w).Flush()
+			}
+		}
 		if shared {
-			response, status := s.sharedResult(r, room, backend, &speech)
+			response, status := s.sharedResult(r, room, backend, &speech, delta)
 			if status != 200 {
 				fail(status)
 				return
@@ -169,6 +199,7 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 		}
 		var req domain.ComputeRequest
 		if r.URL.Path == "/api/compute/polish" {
+			req.ExplicitPolish = true
 			if json.Unmarshal(data, &req) != nil || strings.TrimSpace(req.Text) == "" {
 				fail(http.StatusBadRequest)
 				return
@@ -212,6 +243,7 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 85*time.Second)
 		defer cancel()
+		req.OnDelta = delta
 		result, err := backend.RemoteCompute(ctx, req)
 		if err != nil {
 			fail(http.StatusBadGateway)
@@ -305,7 +337,11 @@ func (p *previewTranscriber) transcribe(ctx context.Context, backend ComputeBack
 	if err != nil {
 		return "", err
 	}
-	result, err := engine.Transcribe(ctx, audio, domain.TranscribeOptions{Config: cfg})
+	opts := domain.TranscribeOptions{Config: cfg}
+	if hints, ok := backend.(interface{ KeyboardHints() []string }); ok {
+		opts.ContextualStrings = hints.KeyboardHints()
+	}
+	result, err := engine.Transcribe(ctx, audio, opts)
 	return result.Text, err
 }
 
@@ -374,7 +410,7 @@ func (s *Service) sharedControl(room *pairing, device, action, id string) (map[s
 	return map[string]any{"ok": true, "shared": true, "sessionId": c.id}, 200
 }
 
-func (s *Service) sharedResult(r *http.Request, room *pairing, backend ComputeBackend, speech *previewTranscriber) (map[string]any, int) {
+func (s *Service) sharedResult(r *http.Request, room *pairing, backend ComputeBackend, speech *previewTranscriber, delta func(string)) (map[string]any, int) {
 	q := r.URL.Query()
 	preview := q.Get("action") == "preview"
 	if !preview && q.Get("action") != "stop" {
@@ -413,7 +449,7 @@ func (s *Service) sharedResult(r *http.Request, room *pairing, backend ComputeBa
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 85*time.Second)
 	defer cancel()
-	result, err := backend.RemoteCompute(ctx, domain.ComputeRequest{Audio: &audio, AppName: "Mypeless Keyboard", Scene: "auto"})
+	result, err := backend.RemoteCompute(ctx, domain.ComputeRequest{OnDelta: delta, Audio: &audio, AppName: "Mypeless Keyboard", Scene: "auto"})
 	if err != nil {
 		return nil, http.StatusBadGateway
 	}

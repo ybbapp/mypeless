@@ -1,6 +1,9 @@
 package mobileapp
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -52,6 +55,9 @@ func TestIMESelectionAndPing(t *testing.T) {
 	view.click("Pro · macos · 10.0.0.3")
 	select {
 	case update := <-view.remote.ime.updates:
+		if hosts := update.config.Hosts; len(hosts) != 2 || hosts[0].HostName != "Air" || hosts[1].ComputeToken != computeToken("abcdef0123456789abcdef0123456789") || hosts[0].RoomCode != "" {
+			t.Fatal("missing paired keyboard hosts or redundant pairing code")
+		}
 		if update.selected != second || update.config.IP != "10.0.0.3" || update.config.ComputePort != 21888 {
 			t.Fatal("incorrect native host update")
 		}
@@ -144,4 +150,37 @@ func TestKeyboardGuideAndMicModeUI(t *testing.T) {
 	view.Frame()
 	view.bounds("✓ 已启用")
 	view.bounds("检查键盘与完全访问设置")
+}
+
+func TestIMEAlternateRoute(t *testing.T) {
+	remote := newApp(nil, nil)
+	link := "https://example.org/m#" + code
+	remote.hostsMeta = map[string]recentHost{link: {OS: "macos", ConnectedIP: "10.0.0.1", LocalIPs: []string{"8.8.8.8", "10.0.0.2", "10.0.0.1"}}}
+	config := remote.computeHost(link)
+	if strings.Join(config.IPs, ",") != "10.0.0.1,10.0.0.2" {
+		t.Fatal(config.IPs)
+	}
+	status := pingCompute(config, transport(func(req *http.Request) (*http.Response, error) {
+		response := &http.Response{StatusCode: 204, Header: make(http.Header), Body: http.NoBody}
+		if req.URL.Path == "/api/compute/route" {
+			if req.Header.Get("Authorization") != "" {
+				t.Error("discovery leaked token")
+			}
+			if req.URL.Hostname() == "10.0.0.2" {
+				mac := hmac.New(sha256.New, []byte(config.ComputeToken))
+				mac.Write([]byte("mypeless-route:" + req.Header.Get("X-Mypeless-Nonce")))
+				response.Header.Set("X-Mypeless-Proof", base64.StdEncoding.EncodeToString(mac.Sum(nil)))
+			}
+			return response, nil
+		}
+		if req.URL.Hostname() != "10.0.0.2" {
+			t.Error("sent credentials to unverified address")
+		}
+		response.StatusCode = 200
+		response.Body = io.NopCloser(strings.NewReader(`{"ok":true,"sttEngine":"Whisper"}`))
+		return response, nil
+	}))
+	if !strings.Contains(status, "Whisper") {
+		t.Fatal(status)
+	}
 }

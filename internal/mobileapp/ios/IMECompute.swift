@@ -1,3 +1,4 @@
+import CryptoKit
 import AVFoundation
 import Security
 import UIKit
@@ -102,6 +103,19 @@ enum IMEStore {
     }
 }
 
+// Probe in parallel, then submit audio/text exactly once. All completions run
+// on the main queue, including cancellation from the keyboard.
+final class IMERouteTask {
+    var probes: [URLSessionDataTask] = []
+    var selected: URLSessionDataTask?
+    var finished = false
+    func cancel() {
+        finished = true
+        probes.forEach { $0.cancel() }
+        selected?.cancel()
+    }
+}
+
 final class IMECompute: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
@@ -109,21 +123,78 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
     }
 
     @discardableResult func send(_ config: [String: Any], text: String? = nil, audio: Data? = nil, preview: Bool = false,
-                                 done: @escaping (String?) -> Void) -> URLSessionDataTask? {
-        request(config, text: text, audio: audio, preview: preview) { json in
+                                 delta: ((String) -> Void)? = nil, done: @escaping (String?) -> Void) -> IMERouteTask? {
+        request(config, text: text, audio: audio, preview: preview, delta: delta) { json in
             guard let result = json?["finalText"] as? String, !result.isEmpty else { done(nil); return }
             done(result)
         }
     }
 
     @discardableResult func shared(_ config: [String: Any], _ action: String, id: String? = nil,
-                                   done: @escaping ([String: Any]?) -> Void = { _ in }) -> URLSessionDataTask? {
-        request(config, preview: action == "preview", action: action, id: id, done: done)
+                                   delta: ((String) -> Void)? = nil, done: @escaping ([String: Any]?) -> Void = { _ in }) -> IMERouteTask? {
+        request(config, preview: action == "preview", action: action, id: id, delta: delta, done: done)
     }
 
     private func request(_ config: [String: Any], text: String? = nil, audio: Data? = nil, preview: Bool,
                          action: String? = nil, id: String? = nil,
-                         done: @escaping ([String: Any]?) -> Void) -> URLSessionDataTask? {
+                         delta: ((String) -> Void)? = nil, done: @escaping ([String: Any]?) -> Void) -> IMERouteTask? {
+        let route = IMERouteTask()
+        func submit(_ ip: String) {
+            guard !route.finished else { return }
+            route.finished = true
+            route.probes.forEach { $0.cancel() }
+            route.probes.removeAll()
+            var target = config
+            target["ip"] = ip
+            route.selected = self.submit(target, text: text, audio: audio, preview: preview,
+                                         action: action, id: id, delta: delta, done: done)
+        }
+        guard let primary = config["ip"] as? String, let port = config["computePort"] as? Int,
+              let token = config["computeToken"] as? String else { done(nil); return nil }
+        let strict = config["verifyRoute"] as? Bool == true
+        guard let ips = config["ips"] as? [String], !ips.isEmpty, strict || ips.count > 1 else {
+            submit(primary)
+            return route
+        }
+        let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: .main)
+        let nonce = UUID().uuidString
+        let key = SymmetricKey(data: Data(token.utf8))
+        let proof = Data(HMAC<SHA256>.authenticationCode(for: Data(("mypeless-route:" + nonce).utf8), using: key)).base64EncodedString()
+        var remaining = ips.count
+        var legacy = false
+        for ip in ips {
+            var url = URLComponents()
+            url.scheme = "http"
+            url.host = ip.contains(":") ? "[\(ip)]" : ip
+            url.port = port
+            url.path = "/api/compute/route"
+            guard let endpoint = url.url else { remaining -= 1; continue }
+            var probe = URLRequest(url: endpoint, timeoutInterval: 1.5)
+            probe.setValue(nonce, forHTTPHeaderField: "X-Mypeless-Nonce")
+            let task = session.dataTask(with: probe) { _, response, _ in
+                guard !route.finished else { return }
+                let http = response as? HTTPURLResponse
+                if http?.statusCode == 204, http?.value(forHTTPHeaderField: "X-Mypeless-Proof") == proof {
+                    submit(ip)
+                    return
+                }
+                if !strict && ip == primary && http?.statusCode == 401 { legacy = true }
+                remaining -= 1
+                if remaining == 0 {
+                    if legacy { submit(primary) } else { done(nil) }
+                }
+            }
+            route.probes.append(task)
+            task.resume()
+        }
+        session.finishTasksAndInvalidate()
+        if remaining == 0 { done(nil) }
+        return route
+    }
+
+    private func submit(_ config: [String: Any], text: String? = nil, audio: Data? = nil, preview: Bool,
+                         action: String? = nil, id: String? = nil,
+                         delta: ((String) -> Void)? = nil, done: @escaping ([String: Any]?) -> Void) -> URLSessionDataTask? {
         guard let ip = config["ip"] as? String, let port = config["computePort"] as? Int,
               let token = config["computeToken"] as? String, let device = config["deviceID"] as? String else { done(nil); return nil }
         var url = URLComponents()
@@ -154,6 +225,15 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
             payload["text"] = text
             request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
         }
+        if let delta {
+            request.setValue("application/x-ndjson", forHTTPHeaderField: "Accept")
+            let receiver = IMEStream(delta: delta, done: done)
+            let session = URLSession(configuration: .ephemeral, delegate: receiver, delegateQueue: .main)
+            let task = session.dataTask(with: request)
+            task.resume()
+            session.finishTasksAndInvalidate()
+            return task
+        }
         let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: .main)
         let task = session.dataTask(with: request) { data, response, _ in
             guard (response as? HTTPURLResponse)?.statusCode == 200, let data,
@@ -164,6 +244,50 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
         task.resume()
         session.finishTasksAndInvalidate()
         return task
+    }
+}
+
+// Keep UTF-8 bytes until a complete JSON line arrives. Older Macs return a
+// single JSON object, sometimes without a trailing newline.
+private final class IMEStream: NSObject, URLSessionDataDelegate {
+    private var buffer = Data()
+    private var result: [String: Any]?
+    private var invalid = false
+    private let delta: (String) -> Void
+    private let done: ([String: Any]?) -> Void
+
+    init(delta: @escaping (String) -> Void, done: @escaping ([String: Any]?) -> Void) {
+        self.delta = delta
+        self.done = done
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        buffer.append(data)
+        while let end = buffer.firstIndex(of: 10) {
+            consume(buffer[..<end])
+            buffer.removeSubrange(...end)
+        }
+    }
+
+    private func consume(_ line: Data) {
+        guard !invalid, !line.isEmpty else { return }
+        guard result == nil, let json = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else {
+            invalid = true
+            return
+        }
+        if let chunk = json["delta"] as? String { delta(chunk) }
+        else if json["ok"] as? Bool == true { result = json }
+        else { invalid = true }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        consume(buffer)
+        done(error == nil && !invalid && (task.response as? HTTPURLResponse)?.statusCode == 200 ? result : nil)
     }
 }
 
@@ -219,5 +343,109 @@ final class IMERecorder {
         lock.lock()
         defer { lock.unlock() }
         return bytes
+    }
+}
+
+struct IMEEndpoint {
+    let index: Int
+    let config: [String: Any]
+    let local: Bool
+    let milliseconds: Int
+    let ai: Bool?
+
+    func precedes(_ other: Self) -> Bool {
+        if local != other.local { return local }
+        return (milliseconds, index) < (other.milliseconds, other.index)
+    }
+
+    // Match a directly attached Wi-Fi/Ethernet subnet, excluding VPN tunnels.
+    static func onLink(_ ip: String) -> Bool {
+        var head: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&head) == 0 else { return false }
+        defer { freeifaddrs(head) }
+        var cursor = head
+        while let entry = cursor?.pointee {
+            cursor = entry.ifa_next
+            guard String(cString: entry.ifa_name).hasPrefix("en"),
+                  entry.ifa_flags & UInt32(IFF_UP) != 0,
+                  let addr = entry.ifa_addr, let mask = entry.ifa_netmask else { continue }
+            let family = Int32(addr.pointee.sa_family)
+            guard family == AF_INET || family == AF_INET6 else { continue }
+            let count = family == AF_INET ? 4 : 16
+            let offset = family == AF_INET ? 4 : 8
+            var bytes = [UInt8](repeating: 0, count: count)
+            guard inet_pton(family, ip, &bytes) == 1 else { continue }
+            let a = UnsafeRawPointer(addr).assumingMemoryBound(to: UInt8.self)
+            let m = UnsafeRawPointer(mask).assumingMemoryBound(to: UInt8.self)
+            if (0..<count).allSatisfy({ (bytes[$0] ^ a[offset+$0]) & m[offset+$0] == 0 }) { return true }
+        }
+        return false
+    }
+}
+
+extension IMECompute {
+    // No bearer or device identity leaves the phone before a fresh proof.
+    func discover(_ hosts: [[String: Any]], done: @escaping ([IMEEndpoint]) -> Void) -> IMERouteTask {
+        let batch = IMERouteTask()
+        let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: .main)
+        let group = DispatchGroup()
+        var results = [IMEEndpoint]()
+        for (index, config) in hosts.enumerated() {
+            guard let token = config["computeToken"] as? String, !token.isEmpty,
+                  let device = config["deviceID"] as? String, !device.isEmpty,
+                  let port = config["computePort"] as? Int, (1...65535).contains(port),
+                  let primary = config["ip"] as? String else { continue }
+            for ip in Set((config["ips"] as? [String] ?? []) + [primary]) {
+                var addr = in6_addr()
+                guard inet_pton(AF_INET, ip, &addr) == 1 || inet_pton(AF_INET6, ip, &addr) == 1 else { continue }
+                var url = URLComponents()
+                url.scheme = "http"
+                url.host = ip.contains(":") ? "[\(ip)]" : ip
+                url.port = port
+                url.path = "/api/compute/route"
+                guard let endpoint = url.url else { continue }
+                url.path = "/api/compute/ping"
+                guard let ping = url.url else { continue }
+                let nonce = UUID().uuidString
+                let proof = Data(HMAC<SHA256>.authenticationCode(for: Data(("mypeless-route:" + nonce).utf8),
+                    using: SymmetricKey(data: Data(token.utf8)))).base64EncodedString()
+                var probe = URLRequest(url: endpoint, timeoutInterval: 1.5)
+                probe.setValue(nonce, forHTTPHeaderField: "X-Mypeless-Nonce")
+                group.enter()
+                let start = ProcessInfo.processInfo.systemUptime
+                let task = session.dataTask(with: probe) { _, response, _ in
+                    defer { group.leave() }
+                    guard !batch.finished, let http = response as? HTTPURLResponse, http.statusCode == 204,
+                          http.value(forHTTPHeaderField: "X-Mypeless-Proof") == proof else { return }
+                    var request = URLRequest(url: ping, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
+                    request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+                    request.setValue(device, forHTTPHeaderField: "X-Mypeless-Device-ID")
+                    group.enter()
+                    let check = session.dataTask(with: request) { data, response, _ in
+                        defer { group.leave() }
+                        guard !batch.finished, (response as? HTTPURLResponse)?.statusCode == 200,
+                              let data, data.count <= 8192,
+                              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                              json["ok"] as? Bool == true else { return }
+                        let ai = json["aiConfigured"] as? Bool
+                        var target = config
+                        target["ip"] = ip
+                        target["ips"] = [ip]
+                        target["verifyRoute"] = true
+                        let ms = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+                        results.append(IMEEndpoint(index: index, config: target, local: IMEEndpoint.onLink(ip), milliseconds: ms, ai: ai))
+                    }
+                    batch.probes.append(check)
+                    check.resume()
+                }
+                batch.probes.append(task)
+                task.resume()
+            }
+        }
+        group.notify(queue: .main) {
+            session.finishTasksAndInvalidate()
+            if !batch.finished { done(results.sorted { $0.precedes($1) }) }
+        }
+        return batch
     }
 }

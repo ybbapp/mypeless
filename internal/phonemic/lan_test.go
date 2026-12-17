@@ -275,3 +275,21 @@ func TestStatelessCodeReopensSameRoom(t *testing.T) {
 		t.Fatal("a new service changed the machine-derived invite")
 	}
 }
+
+func TestRefreshInterfaces(t *testing.T) {
+	svc := NewService()
+	room := &pairing{}
+	svc.room = room
+	svc.hostInfo = func() (string, []string) { return "desk", []string{"10.1.2.3", "192.168.1.3"} }
+	svc.refreshInterfaces(room)
+	if svc.state.HostName != "desk" || len(svc.state.LocalIPs) != 2 {
+		t.Fatal(svc.state.LocalIPs)
+	}
+	svc.hostInfo = func() (string, []string) { return "desk", []string{"10.1.2.4"} }
+	svc.refreshInterfaces(room)
+	if len(svc.state.LocalIPs) != 1 || svc.state.LocalIPs[0] != "10.1.2.4" {
+		t.Fatal(svc.state.LocalIPs)
+	}
+	svc.room = nil
+	svc.Close()
+}

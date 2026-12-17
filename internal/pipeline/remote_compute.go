@@ -9,9 +9,17 @@ import (
 	"github.com/ybbapp/mypeless/internal/stt"
 )
 
-func (c *Controller) ComputeInfo() (domain.STTProvider, bool) {
+// KeyboardHints keeps interim speech recognition aligned with the final pass.
+func (c *Controller) KeyboardHints() []string {
+	if c.deps.Vocabulary == nil {
+		return nil
+	}
+	return c.deps.Vocabulary.Hints(domain.ActiveAppContext{AppName: "Mypeless Keyboard"})
+}
+
+func (c *Controller) ComputeInfo() (domain.STTProvider, bool, bool) {
 	settings := c.Snapshot().Settings
-	return settings.STT.Provider, c.autoPolishEnabled(settings)
+	return settings.STT.Provider, c.autoPolishEnabled(settings), c.deps.LLM != nil && llmConfigured(settings.LLM)
 }
 
 func (c *Controller) autoPolishEnabled(settings domain.Settings) bool {
@@ -84,7 +92,11 @@ func (c *Controller) RemoteCompute(ctx context.Context, req domain.ComputeReques
 	result.Scene = scene.ID
 	rec := &recordingSession{settings: settings, target: target, mode: entry.Mode}
 	defer c.finishUsage(rec, 0)
-	if !req.SkipPolish && c.autoPolishEnabled(settings) && !shouldFastPathPolish(result.RawText, entry.Mode, scene, instructions, settings, target) {
+	automatic := c.autoPolishEnabled(settings) && !shouldFastPathPolish(result.RawText, entry.Mode, scene, instructions, settings, target)
+	if req.ExplicitPolish && (c.deps.LLM == nil || !llmConfigured(settings.LLM)) {
+		return result, domain.ErrInvalidConfig
+	}
+	if !req.SkipPolish && (req.ExplicitPolish || automatic) {
 		if err := c.checkEndpoints(ctx, domain.Settings{LLM: settings.LLM}); err != nil {
 			return result, err
 		}
@@ -94,7 +106,14 @@ func (c *Controller) RemoteCompute(ctx context.Context, req domain.ComputeReques
 			if settings.ContextAdaptation && scene.Kind == domain.SceneSocialReply {
 				polish.PersonalStyleExamples = c.styleExamples(ctx, target)
 			}
-			text, err := c.deps.LLM.Polish(c.observeUsage(ctx, rec, domain.UsageFeaturePolish), config, polish)
+			usageCtx := c.observeUsage(ctx, rec, domain.UsageFeaturePolish)
+			var text string
+			var err error
+			if streaming, ok := c.deps.LLM.(domain.StreamingLLMClient); ok && req.OnDelta != nil {
+				text, err = streaming.PolishStream(usageCtx, config, polish, req.OnDelta)
+			} else {
+				text, err = c.deps.LLM.Polish(usageCtx, config, polish)
+			}
 			if err != nil {
 				return result, err
 			}
@@ -106,6 +125,9 @@ func (c *Controller) RemoteCompute(ctx context.Context, req domain.ComputeReques
 	}
 	if err := ctx.Err(); err != nil {
 		return result, err
+	}
+	if req.ExplicitPolish && result.PolishedText == "" {
+		return result, errNoDictationModel
 	}
 	if result.PolishedText == "" {
 		if vocab, ok := c.deps.Vocabulary.(interface{ ApplyCorrections(string) string }); ok {

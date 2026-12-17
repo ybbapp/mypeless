@@ -3,7 +3,10 @@ package mobileapp
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,12 +23,14 @@ import (
 )
 
 type imeConfig struct {
-	HostName     string `json:"hostName"`
-	IP           string `json:"ip"`
-	ComputePort  int    `json:"computePort"`
-	RoomCode     string `json:"roomCode"`
-	ComputeToken string `json:"computeToken"`
-	DeviceID     string `json:"deviceID"`
+	Hosts        []imeConfig `json:"hosts,omitempty"`
+	HostName     string      `json:"hostName"`
+	IP           string      `json:"ip"`
+	IPs          []string    `json:"ips,omitempty"`
+	ComputePort  int         `json:"computePort"`
+	RoomCode     string      `json:"roomCode"`
+	ComputeToken string      `json:"computeToken"`
+	DeviceID     string      `json:"deviceID"`
 }
 
 type imeUpdate struct {
@@ -55,10 +60,11 @@ func computeToken(code string) string {
 func (remote *app) computeHost(link string) imeConfig {
 	meta := remote.hostsMeta[link]
 	room, err := parsePairing(link)
-	if err != nil || normalizeHostOS(meta.OS, meta.HostName) != "macos" || !localIP(net.ParseIP(meta.ConnectedIP)) {
+	ips := mergeLocalIPs(meta.ConnectedIP, meta.LocalIPs, nil)
+	if err != nil || normalizeHostOS(meta.OS, meta.HostName) != "macos" || len(ips) == 0 {
 		return imeConfig{}
 	}
-	return imeConfig{HostName: meta.HostName, IP: meta.ConnectedIP, ComputePort: computePort(meta.ComputePort), RoomCode: room.code, ComputeToken: computeToken(room.code)}
+	return imeConfig{HostName: meta.HostName, IP: ips[0], IPs: ips, ComputePort: computePort(meta.ComputePort), RoomCode: room.code, ComputeToken: computeToken(room.code)}
 }
 
 func (remote *app) imeHost() string {
@@ -87,7 +93,19 @@ func (remote *app) syncIME() {
 	case <-state.updates:
 	default:
 	}
-	state.updates <- imeUpdate{state.selected, remote.computeHost(remote.imeHost())}
+	config := remote.computeHost(remote.imeHost())
+	for _, link := range remote.recent {
+		candidate := remote.computeHost(link)
+		if candidate.IP == "" {
+			continue
+		}
+		if config.IP == "" {
+			config = candidate
+		}
+		candidate.RoomCode = ""
+		config.Hosts = append(config.Hosts, candidate)
+	}
+	state.updates <- imeUpdate{state.selected, config}
 }
 
 func (config *imeConfig) identify() error {
@@ -118,18 +136,80 @@ func (remote *app) writeIME(updates <-chan imeUpdate) {
 	}
 }
 
+// Only the previous primary may fall back to a pre-discovery Mac.
+func verifyRoute(ctx context.Context, addr, token string, primary bool, transport http.RoundTripper) bool {
+	client := http.Client{Timeout: 1500 * time.Millisecond, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/api/compute/route", nil)
+	if err != nil {
+		return false
+	}
+	var raw [18]byte
+	rand.Read(raw[:])
+	nonce := hex.EncodeToString(raw[:])
+	req.Header.Set("X-Mypeless-Nonce", nonce)
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if primary && resp.StatusCode == http.StatusUnauthorized {
+		return true
+	}
+	mac := hmac.New(sha256.New, []byte(token))
+	mac.Write([]byte("mypeless-route:" + nonce))
+	proof, err := base64.StdEncoding.DecodeString(resp.Header.Get("X-Mypeless-Proof"))
+	return err == nil && resp.StatusCode == http.StatusNoContent && hmac.Equal(mac.Sum(nil), proof)
+}
+
 func pingCompute(config imeConfig, transport http.RoundTripper) string {
+	ips := mergeLocalIPs(config.IP, config.IPs, nil)
+	if len(ips) < 2 {
+		status, _ := pingOne(context.Background(), config, transport)
+		return status
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	type result struct {
+		status string
+		ok     bool
+	}
+	results := make(chan result, len(ips))
+	for _, ip := range ips {
+		candidate := config
+		candidate.IP = ip
+		go func() {
+			addr := net.JoinHostPort(ip, strconv.Itoa(config.ComputePort))
+			if !verifyRoute(ctx, addr, config.ComputeToken, ip == config.IP, transport) {
+				results <- result{status: "连接失败，请检查局域网和算力服务"}
+				return
+			}
+			status, ok := pingOne(ctx, candidate, transport)
+			results <- result{status, ok}
+		}()
+	}
+	var status string
+	for range ips {
+		r := <-results
+		if r.ok {
+			return r.status
+		}
+		status = r.status
+	}
+	return status
+}
+
+func pingOne(ctx context.Context, config imeConfig, transport http.RoundTripper) (string, bool) {
 	client := http.Client{Timeout: 5 * time.Second, Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	addr := net.JoinHostPort(config.IP, strconv.Itoa(config.ComputePort))
-	req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/api/compute/ping", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/api/compute/ping", nil)
 	if err != nil {
-		return "主机地址无效"
+		return "主机地址无效", false
 	}
 	req.Header.Set("Authorization", "Bearer "+config.ComputeToken)
 	req.Header.Set("X-Mypeless-Device-ID", config.DeviceID)
 	response, err := client.Do(req)
 	if err != nil {
-		return "连接失败，请检查局域网和算力服务"
+		return "连接失败，请检查局域网和算力服务", false
 	}
 	defer response.Body.Close()
 	var result struct {
@@ -137,13 +217,13 @@ func pingCompute(config imeConfig, transport http.RoundTripper) string {
 		STTEngine     string
 	}
 	if response.StatusCode != 200 || json.NewDecoder(io.LimitReader(response.Body, 8192)).Decode(&result) != nil || !result.OK {
-		return "算力服务未就绪，请检查配对"
+		return "算力服务未就绪，请检查配对", false
 	}
 	ai := "关"
 	if result.AIEnabled {
 		ai = "开"
 	}
-	return "已连通 · STT " + result.STTEngine + " · AI " + ai
+	return "已连通 · STT " + result.STTEngine + " · AI " + ai, true
 }
 
 func (remote *app) testIME(config imeConfig) {

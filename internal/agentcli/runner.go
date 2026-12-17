@@ -33,9 +33,10 @@ const (
 )
 
 type LogEntry struct {
-	At   time.Time `json:"at,omitempty"`
-	Kind LogKind   `json:"kind"`
-	Text string    `json:"text"`
+	streamStep int64     // One-based agy step, zero for complete entries.
+	At         time.Time `json:"at,omitempty"`
+	Kind       LogKind   `json:"kind"`
+	Text       string    `json:"text"`
 }
 
 type RunState struct {
@@ -451,8 +452,43 @@ func (state *RunState) appendLog(kind LogKind, line string) {
 		}
 		count++
 	}
-	value = strings.Clone(value)
-	state.Logs = append(state.Logs, LogEntry{At: time.Now(), Kind: kind, Text: value})
+	state.pushLog(LogEntry{At: time.Now(), Kind: kind, Text: strings.Clone(value)})
+}
+
+func (state *RunState) appendDelta(entry LogEntry) {
+	value := cleanConsoleText(entry.Text)
+	if value == "" {
+		return
+	}
+	if i := len(state.Logs) - 1; i >= 0 {
+		prev := state.Logs[i]
+		if prev.Kind == entry.Kind && prev.streamStep == entry.streamStep {
+			value = prev.Text + value
+			state.Logs = state.Logs[:i]
+			state.LogLines = state.LogLines[:i]
+			entry.At = prev.At
+		}
+	}
+	if entry.At.IsZero() {
+		entry.At = time.Now()
+	}
+	// Bound each row like regular logs, retaining overflow in following rows.
+	start, count := 0, 0
+	for i := range value {
+		if count == 500 {
+			entry.Text = strings.Clone(value[start:i])
+			state.pushLog(entry)
+			start, count = i, 0
+		}
+		count++
+	}
+	entry.Text = strings.Clone(value[start:])
+	state.pushLog(entry)
+}
+
+func (state *RunState) pushLog(entry LogEntry) {
+	value := entry.Text
+	state.Logs = append(state.Logs, entry)
 	state.LogLines = append(state.LogLines, value)
 	if len(state.Logs) > 300 {
 		state.Logs = state.Logs[1:]
@@ -479,7 +515,11 @@ func (writer *lineWriter) flush() {
 	defer runner.mu.Unlock()
 	state := &runner.state
 	for _, entry := range entries {
-		state.appendLog(entry.Kind, entry.Text)
+		if entry.streamStep != 0 {
+			state.appendDelta(entry)
+		} else {
+			state.appendLog(entry.Kind, entry.Text)
+		}
 	}
 	if len(state.LogLines) == 0 {
 		return

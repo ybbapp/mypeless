@@ -422,7 +422,16 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 		return err
 	}
 
-	dialed, _, err := dialSignalingSocket(ctx, room, direct, directLANStagger, defaultWSDial)
+	dial := func(ctx context.Context, endpoint string, opts *websocket.DialOptions) (*websocket.Conn, error) {
+		if len(direct.IPs) > 1 && strings.HasPrefix(endpoint, "ws://") && opts.HTTPHeader.Get("Authorization") != "" {
+			addr := strings.TrimSuffix(strings.TrimPrefix(endpoint, "ws://"), "/api/lan/ws")
+			if !verifyRoute(ctx, addr, computeToken(room.code), endpoint == directLANEndpoint(direct.IPs[0], direct.Port), nil) {
+				return nil, errors.New("unverified LAN host")
+			}
+		}
+		return defaultWSDial(ctx, endpoint, opts)
+	}
+	dialed, _, err := dialSignalingSocket(ctx, room, direct, directLANStagger, dial)
 	if err != nil {
 		return errors.New("无法连接信令服务")
 	}

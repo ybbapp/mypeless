@@ -422,7 +422,14 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         }
         guard let config = loadIMEConfig(), let request = IMEStore.take("request", within: 90),
               let device = request["value"] as? String, device == config["deviceID"] as? String else { return }
-        startBridge(root, config: config, context: request["context"] as? String ?? "")
+        guard let token = request["target"] as? String,
+              var selected = (config["hosts"] as? [[String: Any]] ?? [config]).first(where: {
+                  $0["computeToken"] as? String == token
+              }) else { return }
+        selected["deviceID"] = device
+        selected["verifyRoute"] = true
+        if selected["ips"] == nil, let ip = selected["ip"] as? String { selected["ips"] = [ip] }
+        startBridge(root, config: selected, context: request["context"] as? String ?? "")
     }
 
     // A URL alone cannot authorize recording. If the keyboard could not write

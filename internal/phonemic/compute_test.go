@@ -23,7 +23,9 @@ type testCompute struct {
 
 func (backend *testCompute) Snapshot() domain.AppSnapshot { return backend.snapshot }
 
-func (*testCompute) ComputeInfo() (domain.STTProvider, bool) { return domain.STTAppleSpeech, true }
+func (*testCompute) ComputeInfo() (domain.STTProvider, bool, bool) {
+	return domain.STTAppleSpeech, false, true
+}
 
 func (backend *testCompute) RemoteCompute(ctx context.Context, req domain.ComputeRequest) (domain.ComputeResult, error) {
 	backend.last = req
@@ -64,7 +66,7 @@ func TestComputeHTTP(t *testing.T) {
 		call(path, bearer, "removed", nil, 403)
 	}
 	info := call("ping", bearer, "phone", nil, 200)
-	if info["hostName"] != "desk" || info["os"] != runtime.GOOS || info["version"] != "1.2" || info["aiEnabled"] != true || info["sttEngine"] != string(domain.STTAppleSpeech) {
+	if info["hostName"] != "desk" || info["os"] != runtime.GOOS || info["version"] != "1.2" || info["aiEnabled"] != false || info["aiConfigured"] != true || info["sttEngine"] != string(domain.STTAppleSpeech) {
 		t.Fatal(info)
 	}
 	speech := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -214,5 +216,52 @@ func TestComputeListenerLifecycle(t *testing.T) {
 	if response, err := client.Get(url); err == nil {
 		response.Body.Close()
 		t.Fatal("listener survived disconnect")
+	}
+}
+
+type streamCompute struct {
+	testCompute
+	release chan struct{}
+}
+
+func (b *streamCompute) RemoteCompute(ctx context.Context, req domain.ComputeRequest) (domain.ComputeResult, error) {
+	if !req.ExplicitPolish || req.OnDelta == nil {
+		return domain.ComputeResult{}, domain.ErrInvalidConfig
+	}
+	req.OnDelta("你好")
+	select {
+	case <-ctx.Done():
+		return domain.ComputeResult{}, ctx.Err()
+	case <-b.release:
+	}
+	return domain.ComputeResult{FinalText: "你好。"}, nil
+}
+func TestComputeStreamBeforeFinal(t *testing.T) {
+	s := NewService()
+	room := &pairing{ctx: t.Context()}
+	s.room = room
+	s.state.DeviceID = testCode
+	backend := &streamCompute{release: make(chan struct{}, 1)}
+	server := httptest.NewServer(s.computeHandler(room, backend))
+	defer server.Close()
+	defer close(backend.release)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/api/compute/polish", bytes.NewBufferString(`{"text":"你好"}`))
+	req.Header.Set("Authorization", fmt.Sprintf("Bearer %x", sha256.Sum256([]byte("mypeless-compute-v1:"+testCode))))
+	req.Header.Set("Accept", "application/x-ndjson")
+	res, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	decoder := json.NewDecoder(res.Body)
+	var event, final map[string]any
+	if err := decoder.Decode(&event); err != nil || event["delta"] != "你好" {
+		t.Fatal(event, err)
+	}
+	backend.release <- struct{}{}
+	if err := decoder.Decode(&final); err != nil || final["ok"] != true || final["finalText"] != "你好。" {
+		t.Fatal(final, err)
 	}
 }

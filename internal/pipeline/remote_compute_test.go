@@ -45,7 +45,7 @@ func TestRemoteComputeDuringDesktopRecording(t *testing.T) {
 		settings.DisablePolishFastPath = true
 		settings.LLM = domain.LLMConfig{Provider: "omlx", Model: "model"}
 	})
-	if provider, enabled := ctrl.ComputeInfo(); provider != engine.ID() || !enabled {
+	if provider, enabled, configured := ctrl.ComputeInfo(); provider != engine.ID() || !enabled || !configured {
 		t.Fatal(provider, enabled)
 	}
 	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
@@ -90,5 +90,22 @@ func TestRemoteComputeDuringDesktopRecording(t *testing.T) {
 	defer native.mu.Unlock()
 	if len(native.injections) != 0 || native.clipboard != "original" {
 		t.Fatal("unexpected desktop output")
+	}
+}
+
+func TestKeyboardExplicitPolishStreamsWithAutoPolishDisabled(t *testing.T) {
+	stub := &streamingAIStub{stream: func(_ context.Context, _ domain.LLMConfig, text, target string, delta func(string)) (string, error) {
+		delta("你")
+		delta("好。")
+		return "你好。", nil
+	}}
+	ctrl, _ := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: &fakeNative{}, LLM: stub}, &fakeSTTEngine{id: domain.STTAppleSpeech}, func(settings *domain.Settings) {
+		settings.AutoPolish = false
+		settings.LLM = domain.LLMConfig{Provider: "omlx", Model: "model"}
+	})
+	var chunks []string
+	result, err := ctrl.RemoteCompute(t.Context(), domain.ComputeRequest{Text: "你好", ExplicitPolish: true, OnDelta: func(d string) { chunks = append(chunks, d) }})
+	if err != nil || result.FinalText != "你好。" || !slices.Equal(chunks, []string{"你", "好。"}) {
+		t.Fatal(result, chunks, err)
 	}
 }
