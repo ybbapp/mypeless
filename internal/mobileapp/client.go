@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
@@ -57,6 +58,9 @@ func (room pairing) endpoint() string {
 }
 
 type command struct {
+	Zoom   float64 `json:"zoom,omitempty"`
+	Follow *bool   `json:"follow,omitempty"`
+	*screenStats
 	Muted     *bool    `json:"muted,omitempty"`
 	Type      string   `json:"type"`
 	Button    string   `json:"button,omitempty"`
@@ -99,6 +103,7 @@ type controlRequest struct {
 	RemainingMS, TotalMS int
 }
 type event struct {
+	screenState
 	IsController, IsRequester, Muted, CanSkipPolish, AutoPolish, OK bool
 	ControllerDeviceID, ControllerName, Code, ID, Error             string
 	ConnectedCount                                                  int
@@ -167,7 +172,10 @@ func signedOffer(key ed25519.PrivateKey, challenge, sdp, deviceName string) sign
 	return msg
 }
 
-type client struct{ control, input, audio, file *webrtc.DataChannel }
+type client struct {
+	video                       atomic.Pointer[screenFeed]
+	control, input, audio, file *webrtc.DataChannel
+}
 
 var errPending = errors.New("请在电脑端批准此设备，然后重新连接")
 var errDenied = errors.New("电脑端已拒绝或结束连接")
@@ -371,6 +379,9 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 	}
 	defer connection.Close()
 	peer := &client{}
+	if err := peer.reserveScreen(connection); err != nil {
+		return err
+	}
 	unreliable := &webrtc.DataChannelInit{Ordered: new(false), MaxRetransmits: new(uint16(0))}
 	if peer.control, err = connection.CreateDataChannel("control", nil); err != nil {
 		return err

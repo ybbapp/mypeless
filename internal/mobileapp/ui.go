@@ -47,7 +47,22 @@ func (remote *app) view() {
 	remote.applyTheme(context)
 	ui.DynamicOn(func() bool { remote.revision.Get(); return remote.blackout }, func(black bool) {
 		if !black {
-			remote.content()
+			size := context.Size()
+			ui.DynamicOn(func() bool {
+				remote.revision.Get()
+				v := &remote.desktop
+				bounds := size.Get()
+				if bounds.Width <= bounds.Height {
+					v.exitLandscape = false
+				}
+				return v.open && (v.full || (bounds.Width > bounds.Height && !v.exitLandscape))
+			}, func(full bool) {
+				if full {
+					remote.desktopViewport(true)
+				} else {
+					remote.content()
+				}
+			})
 			return
 		}
 		safe := context.SafeArea()
@@ -143,6 +158,7 @@ func (remote *app) content() {
 						label, icon = "返回", "back"
 					}
 					iconButton(label, icon, s.Palette.Text, func() {
+						remote.closeScreen()
 						remote.settings = !remote.settings
 						if remote.settings {
 							remote.refreshNativeStatus()
@@ -213,7 +229,13 @@ func (remote *app) content() {
 				remote.devicePicker()
 			case "pad":
 				remote.sessionBar()
-				remote.captionSlot()
+				watch(remote, func() bool { return remote.desktop.open }, func() {
+					if remote.desktop.open {
+						remote.desktopViewport(false)
+					} else {
+						remote.captionSlot()
+					}
+				})
 				ui.DynamicOn(func() bool { remote.revision.Get(); return remote.prefs.OLEDAutoBlackout }, func(enabled bool) {
 					if enabled {
 						remote.autoBlackout()
@@ -483,7 +505,11 @@ func (remote *app) preferences() {
 	}
 }
 
-func (remote *app) black() { remote.blackout = true; remote.refresh() }
+func (remote *app) black() {
+	remote.closeScreen()
+	remote.blackout = true
+	remote.refresh()
+}
 
 func (remote *app) autoBlackout() {
 	context := ui.Current()
@@ -492,7 +518,7 @@ func (remote *app) autoBlackout() {
 	var check func()
 	check = func() {
 		wait := 30*time.Second - context.Now().Sub(remote.lastActivity)
-		if wait <= 0 && !remote.pad.down && remote.stopTransfer == nil {
+		if wait <= 0 && !remote.desktop.open && !remote.pad.down && remote.stopTransfer == nil {
 			remote.black()
 			return
 		}
@@ -546,8 +572,26 @@ func (remote *app) sessionBar() {
 				ui.Text(label).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(keepFg), s.LineHeight(1.15), s.MaxLines(1))
 			})
 		})
+		watch(remote, func() [2]bool {
+			return [2]bool{remote.desktop.state.Available && remote.hasControl(), remote.desktop.open}
+		}, func() {
+			if !remote.desktop.state.Available || !remote.hasControl() {
+				return
+			}
+			bg, fg := s.Palette.Surface, s.Palette.Text
+			if remote.desktop.open {
+				bg, fg = accent, s.Hex("#ffffff")
+			}
+			iconButton("看桌面", "photo", fg, func() {
+				if remote.desktop.open {
+					remote.closeScreen()
+				} else {
+					remote.startScreen()
+				}
+			}).Style(s.Height(36), s.Basis(40), s.Grow(0), s.Background(bg), s.Radius(12))
+		})
 		if len(remote.recent) >= 2 {
-			button("切换设备", func() { remote.choosingHost = true; remote.refresh() }).Style(s.Height(36), s.Basis(78), s.Grow(0), s.FontSize(13))
+			button("切换设备", func() { remote.closeScreen(); remote.choosingHost = true; remote.refresh() }).Style(s.Height(36), s.Basis(78), s.Grow(0), s.FontSize(13))
 		}
 		iconButton("省电黑屏", "oled", s.Palette.Text, remote.black).Style(s.Height(36), s.Basis(44), s.Width(44), s.Grow(0), s.Radius(12))
 		watch(remote, func() [2]bool { return [2]bool{remote.hasControl() && !remote.reconnecting, remote.muted} }, func() {
@@ -635,7 +679,20 @@ func (remote *app) captionSlot() {
 		return !remote.reconnecting && remote.hasControl() && remote.captionAnim.visible
 	}
 	ui.Show(visible, func() {
-		remote.captionBar()
+		if remote.desktop.open {
+			ui.DynamicOn(remote.captionTick.Get, func(int) {
+				lines := remote.captionAnim.displayLines()
+				if len(lines) > 2 {
+					lines = lines[len(lines)-2:]
+				}
+				if len(lines) == 0 {
+					lines = []string{remote.captionAnim.badgeLabel()}
+				}
+				ui.Text(strings.Join(lines, "\n")).Style(s.Position(s.Absolute), s.Bottom(6), s.Left(12), s.Right(12), s.MaxLines(2), s.FontSize(14), s.Padding(7), s.Radius(12), s.Background(s.Hex("#081020").Alpha(.74)), s.TextColor(s.Hex("#ffffff")), s.TextAlign(s.Center))
+			})
+		} else {
+			remote.captionBar()
+		}
 	})
 }
 
@@ -942,26 +999,7 @@ func (remote *app) actions() {
 				kbdKey("↓", "down").Style(s.Height(34))
 				kbdKey("→", "right").Style(s.Height(34))
 			})
-			send := func() {
-				raw := strings.ReplaceAll(remote.text.Peek(), "\x00", "")
-				activeMods := remote.activeModifiers()
-				if len(activeMods) > 0 && len([]rune(raw)) == 1 {
-					ch := strings.ToLower(raw)
-					remote.pad.send(command{Type: "key", Key: ch, Modifiers: activeMods})
-					remote.text.Set("")
-					remote.pad.haptic.Success()
-					remote.consumeOnceModifiers()
-					return
-				}
-				text := []rune(raw)
-				for len(text) > 0 {
-					count := min(len(text), 512)
-					remote.pad.send(command{Type: "text", Text: string(text[:count])})
-					text = text[count:]
-				}
-				remote.text.Set("")
-				remote.pad.haptic.Success()
-			}
+			send := remote.sendKeyboard
 			// Sculpted irregular multiline composer with bottom-right carved 📎 + ↑ dock.
 			ui.Box().Style(
 				s.Width(s.Fill), s.Gap(4),
@@ -1302,5 +1340,257 @@ func (remote *app) trackpad() {
 				painter.RepaintNext()
 			}
 		}
+	})
+}
+
+func (remote *app) sendKeyboard() {
+	raw := strings.ReplaceAll(remote.text.Peek(), "\x00", "")
+	activeMods := remote.activeModifiers()
+	if len(activeMods) > 0 && len([]rune(raw)) == 1 {
+		ch := strings.ToLower(raw)
+		remote.pad.send(command{Type: "key", Key: ch, Modifiers: activeMods})
+		remote.text.Set("")
+		remote.pad.haptic.Success()
+		remote.consumeOnceModifiers()
+		return
+	}
+	text := []rune(raw)
+	for len(text) > 0 {
+		count := min(len(text), 512)
+		remote.pad.send(command{Type: "text", Text: string(text[:count])})
+		text = text[count:]
+	}
+	remote.text.Set("")
+	remote.pad.haptic.Success()
+}
+
+func (a *app) desktopViewport(full bool) {
+	ctx := ui.Current()
+	size := ctx.Size()
+	v := &a.desktop
+	ratio := ui.NewSignal(float32(.4))
+	box := ui.Column().Style(s.Width(s.Fill), s.Background(s.Hex("#070b14")), s.Overflow(s.Clip), s.Align(s.Center), s.Justify(s.Center))
+	if full {
+		box.Style(s.Height(s.Fill))
+	} else {
+		box.Style(s.Radius(17), s.Dynamic(func() s.Attr { return s.Height(s.Percent(100 * ratio.Get())) }))
+	}
+	box.Children(func() {
+		controls := ui.NewSignal(float32(1))
+		var touched time.Time
+		fade := ui.OnFrame(func(frame ui.Frame) bool {
+			alpha := max(0, min(1, float32((2700*time.Millisecond-frame.Now.Sub(touched)).Seconds()*5)))
+			controls.Set(alpha)
+			return alpha > 0
+		})
+		reveal := func() {
+			touched = ctx.Now()
+			controls.Set(1)
+			if !full {
+				fade.Start()
+			}
+		}
+		reveal()
+		var pan, origin, initial point
+		var lastTap time.Time
+		var moved bool
+		localZoom := ui.NewSignal(1.0)
+		zoom := func(z float64) {
+			pan = point{}
+			localZoom.Set(1)
+			a.screenZoom("zoom", z)
+			reveal()
+		}
+		area := ui.Box().Label("桌面画面").Style(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Bottom(0), s.Right(0))
+		v.repaint = func() { area.Repaint() }
+		ui.OnCleanup(func() { v.repaint = nil; v.touching = false })
+		area.Draw(func(p *ui.Painter, r ui.Rect) {
+			if v.bitmap == nil {
+				return
+			}
+			z := float32(localZoom.Peek())
+			r.X += float32(pan.x) - r.W*(z-1)/2
+			r.Y += float32(pan.y) - r.H*(z-1)/2
+			r.W *= z
+			r.H *= z
+			p.Image(v.bitmap, r, ui.Contain)
+		})
+		area.OnPinch(func(p ui.Pinch) {
+			v.blockUntil = ctx.Now().Add(300 * time.Millisecond)
+			if full {
+				a.pad.release(ctx.Now(), true)
+			}
+			zoom(max(localZoom.Peek(), v.zoom) * float64(p.Scale))
+		})
+		if full {
+			a.fullscreenPad(area)
+		} else {
+			area.OnPointer(func(e ui.PointerEvent) {
+				now := ctx.Now()
+				pos := point{float64(e.X), float64(e.Y)}
+				switch e.Kind {
+				case ui.PointerPress:
+					reveal()
+					v.touching = true
+					origin = pos
+					initial = pan
+					moved = false
+				case ui.PointerMove:
+					delta := pos.sub(origin)
+					if !v.touching || v.notice != "" || delta.length() < 5 {
+						return
+					}
+					moved = true
+					// The host only accepts cursor-follow zoom. Pan a local crop of
+					// the whole desktop until the user restores follow mode.
+					if localZoom.Peek() == 1 && v.zoom > 1 {
+						localZoom.Set(v.zoom)
+						a.screenZoom("zoom", 1)
+					}
+					limit := (localZoom.Peek() - 1) / 2
+					bounds := area.Bounds()
+					x, y := float64(bounds.W)*limit, float64(bounds.H)*limit
+					pan = point{max(-x, min(x, initial.x+delta.x)), max(-y, min(y, initial.y+delta.y))}
+					area.Repaint()
+				case ui.PointerRelease, ui.PointerCancel:
+					v.touching = false
+					v.blockUntil = now.Add(200 * time.Millisecond)
+					if !moved && e.Kind == ui.PointerRelease {
+						if now.Sub(lastTap) < 320*time.Millisecond {
+							zoom(2.2)
+							lastTap = time.Time{}
+						} else {
+							lastTap = now
+						}
+					}
+				}
+			})
+		}
+		watch(a, func() string { return v.notice }, func() {
+			if v.notice == "" {
+				return
+			}
+			ui.Column().Style(s.Gap(8), s.Padding(18), s.Align(s.Center)).Children(func() {
+				ui.Text(v.notice).Style(s.TextColor(s.Hex("#ffffff")), s.FontSize(14), s.TextAlign(s.Center))
+				button("重试", a.startScreen).Style(s.Grow(0), s.Basis(36), s.Width(88))
+			})
+		})
+		a.captionSlot()
+		if full {
+			a.screenCapsule()
+			return
+		}
+		ui.Show(func() bool { return controls.Get() > 0 }, func() {
+			ui.Row().Style(s.Position(s.Absolute), s.Top(6), s.Left(6), s.Right(6), s.Gap(5), s.Dynamic(func() s.Attr { return s.Opacity(controls.Get()) })).Children(func() {
+				watch(a, func() float64 { return max(localZoom.Get(), v.zoom) }, func() {
+					z := max(localZoom.Peek(), v.zoom)
+					button(fmt.Sprintf("%.2g×", z), func() {
+						for _, level := range []float64{1, 2.2, 3, 4} {
+							if level > z+.001 {
+								zoom(level)
+								return
+							}
+						}
+						zoom(1)
+					}).Style(s.Height(34), s.Basis(58), s.Grow(0))
+				})
+				button("跟随", func() { zoom(2.2) }).Style(s.Height(34), s.Basis(54), s.Grow(0))
+				ui.Box().Style(s.Grow(1))
+				button("全屏", func() { v.full = true; v.exitLandscape = false; a.refresh() }).Style(s.Height(34), s.Basis(54), s.Grow(0))
+				iconButton("关闭桌面", "close", s.Palette.Text, a.closeScreen).Style(s.Height(34), s.Basis(36), s.Grow(0))
+			})
+		})
+	})
+	if !full {
+		var y, start float32
+		ui.Box().Label("调整画面高度").Style(s.Width(s.Fill), s.Height(12), s.Align(s.Center), s.Justify(s.Center)).OnPointer(func(e ui.PointerEvent) {
+			switch e.Kind {
+			case ui.PointerPress:
+				y = e.Window.Y
+				start = ratio.Peek()
+			case ui.PointerMove:
+				ratio.Set(max(.25, min(.55, start+(e.Window.Y-y)/max(1, size.Get().Height))))
+			}
+		}).Children(func() { ui.Box().Style(s.Width(46), s.Height(4), s.Radius(2), s.Background(s.Palette.TextMuted)) })
+	}
+}
+
+func (a *app) fullscreenPad(area ui.Element) {
+	pad := &a.pad
+	ctx := ui.Current()
+	loop := ui.OnFrame(func(frame ui.Frame) bool { return pad.frame(frame.Now) })
+	a.paint = loop.Start
+	ui.OnCleanup(func() {
+		a.paint = nil
+		pad.release(ctx.Now(), true)
+		pad.released = time.Time{}
+		pad.velocity = point{}
+		pad.scrollVelocity = point{}
+	})
+	area.OnPointer(func(e ui.PointerEvent) {
+		now := ctx.Now()
+		if !a.hasControl() || a.reconnecting || now.Before(a.suppressUntil) || a.desktop.blockScroll(now) {
+			return
+		}
+		pos := point{float64(e.X), float64(e.Y)}
+		switch e.Kind {
+		case ui.PointerPress:
+			bounds := area.Bounds()
+			pad.size = point{float64(bounds.W), float64(bounds.H)}
+			pad.press(pos, now)
+			pad.activeDir = ""
+			pad.edge = false
+		case ui.PointerMove:
+			if pad.down {
+				pad.move(pos, now)
+			}
+		case ui.PointerRelease, ui.PointerCancel:
+			pad.release(now, e.Kind == ui.PointerCancel)
+		}
+		loop.Start()
+	})
+}
+
+func (a *app) screenCapsule() {
+	size := ui.Current().Size()
+	left, collapsed, keyboard := ui.NewSignal(false), ui.NewSignal(false), ui.NewSignal(false)
+	ink := s.Hex("#ffffff")
+	ui.Column().Style(s.Position(s.Absolute), s.Padding(5), s.Gap(5), s.Radius(25), s.Background(s.Hex("#101829").Alpha(.78)), s.Dynamic(func() s.Attr {
+		if left.Get() {
+			return s.Left(8)
+		}
+		return s.Right(8)
+	})).Children(func() {
+		ui.Box().Role(ui.RoleButton).Label("收起或展开浮控").OnClick(func() { collapsed.Set(!collapsed.Peek()) }).OnPointer(func(e ui.PointerEvent) {
+			if e.Kind == ui.PointerMove {
+				left.Set(e.Window.X < size.Get().Width/2)
+			}
+		}).Style(s.Width(40), s.Height(24), s.Align(s.Center), s.Justify(s.Center)).Children(func() { ui.Text("●").Style(s.TextColor(ink)) })
+		ui.Show(func() bool { return !collapsed.Get() }, func() {
+			key := func(label, icon string, fn func()) {
+				iconButton(label, icon, ink, fn).Style(s.Width(40), s.Basis(40), s.Grow(0), s.Background(s.Transparent))
+			}
+			watch(a, a.voiceControls, func() {
+				state := a.voiceControls()
+				if state.recording || state.starting {
+					key("停止", "stop", func() { a.stopVoice("stop") })
+				} else {
+					key("语音输入", "mic", a.startVoice)
+				}
+			})
+			key("回车", "enter", func() { a.pad.send(command{Type: "key", Key: "enter"}) })
+			key("键盘", "keyboard", func() { keyboard.Set(!keyboard.Peek()) })
+			key("退出全屏", "back", func() {
+				a.desktop.full = false
+				a.desktop.exitLandscape = size.Get().Width > size.Get().Height
+				a.refresh()
+			})
+		})
+	})
+	ui.Show(keyboard.Get, func() {
+		ui.Row().Style(s.Position(s.Absolute), s.Left(68), s.Right(68), s.Bottom(8), s.Gap(6)).Children(func() {
+			ui.TextArea(a.text).Lines(1, 2).Label("文字").Style(s.Grow(1), s.Basis(0), s.Background(s.Palette.Surface))
+			iconButton("发送", "send", ink, a.sendKeyboard).Style(s.Basis(44), s.Grow(0), s.Background(accent))
+		})
 	})
 }

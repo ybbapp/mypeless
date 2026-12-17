@@ -18,6 +18,7 @@ import (
 )
 
 type app struct {
+	desktop                               desktopView
 	window                                *mygo.Window
 	link, text                            *ui.Signal[string]
 	revision                              *ui.Signal[int]
@@ -222,14 +223,14 @@ func Open() {
 			DX, DY float64
 			Tap    bool
 		}
-		if json.Unmarshal(raw, &gesture) == nil {
+		if json.Unmarshal(raw, &gesture) == nil && !remote.desktop.blockScroll(remote.now()) {
 			remote.twoFingers(remote.now(), point{gesture.DX, gesture.DY}, gesture.Tap)
 		}
 	})
-	remote.window.OnHide(remote.hide)
-	offBackground := plugin.On("background", func([]byte) { remote.hide() })
+	remote.window.OnHide(remote.hideWithScreen)
+	offBackground := plugin.On("background", func([]byte) { remote.hideWithScreen() })
 	if runtime.GOOS != "ios" {
-		mygo.App.OnDidResignActive(remote.hide)
+		mygo.App.OnDidResignActive(remote.hideWithScreen)
 	}
 	mygo.App.OnDidBecomeActive(func() {
 		remote.backgrounded = false
@@ -427,6 +428,8 @@ func (remote *app) disconnect() {
 }
 
 func (remote *app) resetPeer() {
+	remote.closeScreen()
+	remote.desktop = desktopView{}
 	remote.releaseBackspace()
 	remote.clearDropQueue()
 	remote.finishTransfer("")
@@ -539,7 +542,7 @@ func (remote *app) dial() {
 	go func() {
 		err := connect(ctx, room, direct, func(message event) {
 			switch message.Type {
-			case "host-info", "cluster-state", "cluster-switch", "apps", "remote-error", "control-state", "caption", "mute", "file-result":
+			case "screen-state", "host-info", "cluster-state", "cluster-switch", "apps", "remote-error", "control-state", "caption", "mute", "file-result":
 				post(func() {
 					remote.receive(message)
 					if message.Type != "caption" {
@@ -566,7 +569,13 @@ func (remote *app) dial() {
 
 func (remote *app) receive(message event) {
 	switch message.Type {
+	case "screen-state":
+		remote.updateScreen(message.screenState)
 	case "control-state":
+		if !message.IsController {
+			remote.closeScreen()
+			remote.desktop = desktopView{}
+		}
 		remote.updateControl(message, remote.now())
 	case "caption":
 		if !remote.hasControl() {
@@ -584,6 +593,9 @@ func (remote *app) receive(message event) {
 		remote.caption = message
 		now := remote.now()
 		remote.captionAnim.receive(message, now)
+		if remote.desktop.open && isCaptionTerminal(message.Phase) {
+			remote.captionAnim.hideAt = now.Add(1500 * time.Millisecond)
+		}
 		remote.bumpCaption()
 		if remote.wakeCaption != nil {
 			remote.wakeCaption()
@@ -613,6 +625,9 @@ func (remote *app) receive(message event) {
 			remote.syncPower()
 		}
 	case "cluster-state":
+		if remote.cluster.ActiveHostID != "" && remote.cluster.ActiveHostID != message.ActiveHostID {
+			remote.closeScreen()
+		}
 		arrange(message.Hosts)
 		remote.cluster = message
 		remote.clusterRevision++
@@ -626,6 +641,7 @@ func (remote *app) receive(message event) {
 			remote.lock()
 		}
 	case "cluster-switch":
+		remote.closeScreen()
 		remote.pad.haptic.Light()
 		remote.cluster.ActiveHostID = message.ToHostID
 		remote.edge = message.Edge
@@ -654,6 +670,12 @@ func (remote *app) receive(message event) {
 			remote.pad.apps = message.Items
 		}
 	case "remote-error":
+		if message.Code == "screen_permission_required" || message.Code == "screen_unavailable" {
+			if remote.desktop.open {
+				remote.screenFailure(message.Code)
+			}
+			return
+		}
 		remote.status = "电脑端未执行，请检查远控权限"
 		if message.Code == "not_controller" {
 			remote.control.Type = "control-state"
