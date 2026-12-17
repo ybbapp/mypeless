@@ -283,15 +283,15 @@ func newHandsetMode(r *app) *handsetMode {
 		r.pad.haptic = silentHaptics{}
 		defer func() { h.sending = false; r.pad.haptic = driver }()
 		if action == "start" {
-			if !r.acceptPCM() || !r.micLive || r.recording || r.starting {
+			if !r.acceptPCM() || !r.micLive || r.voiceControls().recording || r.starting {
 				return false
 			}
 			r.startVoice()
-			return r.recording
+			return r.voiceControls().recording
 		}
-		active := r.recording
+		active := r.voiceControls().recording
 		r.stopVoice(action)
-		return active && r.connected && r.hasControl()
+		return active && r.pendingStop && r.connected && r.hasControl()
 	}
 	for _, name := range []string{"keepAliveReady", "proximityAvailable", "proximity", "posture"} {
 		h.off = append(h.off, plugin.On(name, func(raw []byte) {
@@ -328,7 +328,8 @@ func (h *handsetMode) sync() {
 		h.practice = false
 		h.update(handsetGate{})
 	}
-	if h.automatic && !h.gate.practice && !r.recording {
+	voice := r.voiceControls()
+	if h.automatic && !h.gate.practice && !voice.recording {
 		if !r.hasControl() || r.muted || !h.ready {
 			h.vibrate("cancel")
 		}
@@ -340,8 +341,8 @@ func (h *handsetMode) sync() {
 	h.update(handsetGate{
 		connected: r.connected && !r.reconnecting && r.peer != nil, control: r.hasControl(), muted: r.muted,
 		ready: h.ready && r.prefs.KeepAlive && !r.powerFailed, micLive: r.micLive && r.acceptPCM(),
-		manual: r.starting || (r.recording && (!h.automatic || h.gate.practice)),
-		busy:   isCaptionStreaming(r.lastCaptionPhase), practice: h.practice,
+		manual: voice.starting || (voice.recording && (!h.automatic || h.gate.practice)),
+		busy:   voice.busy, practice: h.practice,
 	})
 	if h.saved != h.handsetPreferences {
 		raw, _ := json.Marshal(h.handsetPreferences)

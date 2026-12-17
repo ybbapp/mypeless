@@ -158,6 +158,7 @@ func (m *OMLXManager) updateConfig(change func(*OMLXManagedConfig)) (OMLXManaged
 	}
 	if change != nil {
 		change(&cfg)
+		m.verified.Store(nil)
 	}
 	if err := cfg.validate(); err != nil {
 		return cfg, err

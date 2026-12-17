@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"testing"
 
 	"github.com/ybbapp/mypeless/internal/domain"
@@ -96,5 +97,31 @@ func TestCLIInvocationPreservesDesktopLaunch(t *testing.T) {
 		if !isCLIInvocation(args) {
 			t.Errorf("command would launch UI: %q", args)
 		}
+	}
+}
+
+func TestTrialReservesRecorderAgainstRemoteStart(t *testing.T) {
+	app := newIntegrationApp(t, func(*http.Request) (*http.Response, error) { return integrationJSON(`{"text":"trial only"}`), nil })
+	mustSucceed(t, app.ctrl.Start(app.ctx))
+	healthy, err := probeShortcut(app.ctx, app.ctrl)
+	mustSucceed(t, err)
+	if !healthy || app.ctrl.Snapshot().Settings.GlobalDictation != domain.IntentEnabled {
+		t.Fatal("shortcut unavailable")
+	}
+	stop := make(chan struct{})
+	var previewed bool
+	result, err := (trialRunner{app.ctrl}).RunTrial(app.ctx, app.ctrl.Snapshot().Settings.STT, "local", stop, func([]float32, string) {
+		if previewed {
+			return
+		}
+		previewed = true
+		if phoneDictation(app.ctrl)(app.ctx, domain.RemoteStart) != domain.ErrBusy {
+			t.Error("phone interrupted trial")
+		}
+		close(stop)
+	})
+	mustSucceed(t, err)
+	if !previewed || result != "trial only" || len(app.desktop.injections) != 0 || app.ctrl.Snapshot().Capsule.Phase != domain.CapsuleIdle {
+		t.Fatal(result)
 	}
 }

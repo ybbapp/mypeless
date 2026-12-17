@@ -210,6 +210,13 @@ func (m *OMLXManager) Detect(ctx context.Context, baseURL, credKey string) OMLXS
 		return errors.Is(err, errNotOMLX) || errors.As(err, &failure) && !errors.Is(err, domain.ErrInvalidConfig)
 	}
 	status.ManagedRunning = managedCheck != nil && managedCheck.err == nil
+	if ctx.Err() == nil && managedCheck != nil && status.ManagedConfig.APIKey != "" {
+		cached := &managedInventory{healthy: status.ManagedRunning, checked: time.Now()}
+		if cached.healthy {
+			cached.models = append([]OMLXModelInfo(nil), managedCheck.models...)
+		}
+		m.verified.Store(cached)
+	}
 	status.SystemOMLXDetected = sysCheck.err == nil
 	status.SystemOMLXPortConflict = conflict(sysCheck.err)
 	if target == nil {
@@ -290,4 +297,19 @@ func (m *OMLXManager) DeleteModel(ctx context.Context, baseURL, credKey, modelNa
 }
 func (m *OMLXManager) UnloadModel(ctx context.Context, baseURL, credKey, modelID string) error {
 	return m.action(ctx, baseURL, credKey, http.MethodPost, "models/%s/unload", modelID)
+}
+
+type managedInventory struct {
+	checked time.Time
+	healthy bool
+	models  []OMLXModelInfo
+}
+
+// VerifiedOMLX only reads results of an authenticated managed-server probe.
+func (m *OMLXManager) VerifiedOMLX() (bool, []OMLXModelInfo, bool) {
+	cached := m.verified.Load()
+	if cached == nil || time.Since(cached.checked) > time.Minute {
+		return false, nil, false
+	}
+	return cached.healthy, append([]OMLXModelInfo(nil), cached.models...), true
 }

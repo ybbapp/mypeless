@@ -267,14 +267,16 @@ func (l *loopback) negotiateAs(t *testing.T, phone *sender, identity signalMessa
 	case <-l.ctx.Done():
 		t.Fatal("sender ICE gathering timed out")
 	}
-	// Both peers run on this host. The first candidate may belong to an
-	// unreachable interface, so keep reading until we also have loopback.
-	var loopbackAddress string
+	// Both peers run on this host. Restrict both directions to the same
+	// loopback address so ICE cannot nominate a VPN or inactive interface.
+	const loopbackAddress = "127.0.0.1"
+	sent := false
 	for len(phone.candidates) > 0 {
 		candidate := <-phone.candidates
-		if address, ok := candidateAddress(candidate.Candidate); ok && net.ParseIP(address).IsLoopback() {
-			loopbackAddress = address
+		if address, ok := candidateAddress(candidate.Candidate); !ok || address != loopbackAddress {
+			continue
 		}
+		sent = true
 		for line := range strings.SplitSeq(offer.SDP, "\n") {
 			if frag, ok := strings.CutPrefix(strings.TrimSuffix(line, "\r"), "a=ice-ufrag:"); ok {
 				candidate.UsernameFragment = &frag
@@ -283,6 +285,9 @@ func (l *loopback) negotiateAs(t *testing.T, phone *sender, identity signalMessa
 		}
 		// Trickle before the offer to cover buffering.
 		l.send(t, signalMessage{ClientID: identity.ClientID, Type: "candidate", Candidate: &candidate})
+	}
+	if !sent {
+		t.Fatal("missing loopback candidate")
 	}
 	identity.Type, identity.SDP = "offer", offer.SDP
 	l.send(t, identity)
@@ -302,13 +307,14 @@ func (l *loopback) negotiateAs(t *testing.T, phone *sender, identity signalMessa
 			}
 		}
 		if answered && msg.Type == "candidate" {
+			address, _ := candidateAddress(msg.Candidate.Candidate)
+			if address != loopbackAddress {
+				continue
+			}
 			if err := phone.pc.AddICECandidate(*msg.Candidate); err != nil {
 				t.Fatal(err)
 			}
-			address, _ := candidateAddress(msg.Candidate.Candidate)
-			if loopbackAddress == "" || address == loopbackAddress {
-				return
-			}
+			return
 		}
 	}
 }

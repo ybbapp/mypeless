@@ -1596,6 +1596,12 @@ func renderSettingsPrimaryHotkeyCard(s *appState, lang domain.Language) {
 			}, func() badgeTone { return toneAccent })
 		})
 
+		draftSwitch(s, "intro.global", s.settingsDraft.Peek().GlobalDictation == domain.IntentEnabled, func(cfg *domain.Settings, on bool) {
+			cfg.GlobalDictation = domain.IntentLater
+			if on {
+				cfg.GlobalDictation = domain.IntentEnabled
+			}
+		})
 		renderDictationHotkeyControls(s, lang)
 
 		// Built-in controls: Esc cancels, Space skips polish. No live quick-commit shortcut.

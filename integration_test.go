@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,11 +10,13 @@ import (
 	"net/http"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	mygoui "github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/cli"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 	"github.com/ybbapp/mypeless/internal/llm"
@@ -52,8 +55,10 @@ func (*integrationAudio) Stop(context.Context) (domain.AudioBuffer, error) {
 		Samples: samples, Duration: time.Second,
 	}, nil
 }
-func (a *integrationAudio) LevelsChannel() <-chan float32                           { return a.levels }
-func (*integrationAudio) ListDevices(context.Context) ([]domain.AudioDevice, error) { return nil, nil }
+func (a *integrationAudio) LevelsChannel() <-chan float32 { return a.levels }
+func (*integrationAudio) ListDevices(context.Context) ([]domain.AudioDevice, error) {
+	return []domain.AudioDevice{{ID: "local", Default: true}}, nil
+}
 
 type integrationHotkeys struct {
 	domain.HotkeyManager
@@ -134,6 +139,7 @@ func requireRequestBody(req *http.Request, expected ...string) error {
 }
 
 type integrationApp struct {
+	secrets domain.SecretStore
 	ctx     context.Context
 	store   *storage.SQLiteStore
 	ctrl    *pipeline.Controller
@@ -182,7 +188,7 @@ func newIntegrationApp(t *testing.T, transport integrationTransport) integration
 		defer finish()
 		mustSucceed(t, ctrl.Stop(shutdown))
 	})
-	return integrationApp{ctx: ctx, store: store, ctrl: ctrl, audio: audio, hotkeys: hotkeys, desktop: desktop}
+	return integrationApp{secrets: secrets, ctx: ctx, store: store, ctrl: ctrl, audio: audio, hotkeys: hotkeys, desktop: desktop}
 }
 
 func TestICloudSyncIntegration(t *testing.T) {
@@ -401,5 +407,70 @@ func receiveIntegration[T any](t *testing.T, events <-chan T) T {
 		t.Fatal("timed out waiting for native action")
 		var zero T
 		return zero
+	}
+}
+
+func TestSetupOnlineNativeReview(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failure=%t", fail), func(t *testing.T) {
+			app := newIntegrationApp(t, func(req *http.Request) (*http.Response, error) {
+				if fail {
+					return nil, errors.New("offline")
+				}
+				return integrationJSON("{}"), nil
+			})
+			path := filepath.Join(t.TempDir(), "settings.db")
+			server, err := cli.Listen(path)
+			mustSucceed(t, err)
+			t.Cleanup(server.Close)
+			d := &desktopSetup{ctrl: app.ctrl, store: app.store, secrets: app.secrets, manager: stt.NewOMLXManager(app.secrets), executable: "/Applications/Mypeless.app/Contents/MacOS/Mypeless"}
+			t.Cleanup(d.manager.Close)
+			d.SetupCoordinator, err = cli.NewSetupCoordinator(path, d.snapshot)
+			mustSucceed(t, err)
+			server.Serve(app.ctx, cli.Desktop{Controller: app.ctrl, Store: app.store, Setup: d.SetupCoordinator, VerifiedOMLX: d.manager.VerifiedOMLX})
+			prompt, err := d.SetupPrompt(app.ctx, domain.LanguageEnglish)
+			mustSucceed(t, err)
+			sid := regexp.MustCompile("[a-f0-9]{32}[.][a-f0-9]{32}").FindString(prompt)
+			if sid == "" {
+				t.Fatal("missing setup session")
+			}
+			call := func(action string, args ...string) string {
+				t.Helper()
+				var buf bytes.Buffer
+				if cli.Run(app.ctx, cli.Options{}, append([]string{"setup", action, sid, "--json"}, args...), &buf, &buf) != 0 {
+					t.Fatal(buf.String())
+				}
+				return buf.String()
+			}
+			before := app.ctrl.Snapshot().Settings
+			var result struct{ Data domain.SetupPlan }
+			mustSucceed(t, json.Unmarshal([]byte(call("plan", "--dry-run", "llm.provider=none", "stt.languages=en")), &result))
+			id := result.Data.PlanID
+			if !strings.Contains(call("submit", id), "waiting_user") || !reflect.DeepEqual(app.ctrl.Snapshot().Settings, before) {
+				t.Fatal("submit bypassed review")
+			}
+			view := mygoui.NewTester(ui.NewMainView(app.ctrl, &i18n.Translator{}, ui.MainViewOptions{Setup: d, PermissionService: ui.NewControllerPermissionService(app.ctrl)}), 980, 680)
+			waitForIntegration(t, "native review", view, func() bool { return view.HasText("Confirm and test") })
+			mustSucceed(t, view.Click("Confirm and test"))
+			waitForIntegration(t, "native result", view, func() bool {
+				if fail {
+					return view.HasText((&i18n.Translator{}).T(domain.LanguageEnglish, "setup.failed"))
+				}
+				return view.HasText("Settings saved and tested")
+			})
+			status := call("status")
+			saved, err := app.store.LoadSettings(app.ctx)
+			mustSucceed(t, err)
+			if !reflect.DeepEqual(saved, app.ctrl.Snapshot().Settings) {
+				t.Fatal("controller and database disagree")
+			}
+			if fail {
+				if !strings.Contains(status, "rolled_back") || !reflect.DeepEqual(saved, before) {
+					t.Fatal(status)
+				}
+			} else if !strings.Contains(status, "completed") || saved.AutoPolish || !reflect.DeepEqual(saved.STT.Languages, []string{"en"}) {
+				t.Fatal(status)
+			}
+		})
 	}
 }

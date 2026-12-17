@@ -2,6 +2,8 @@ package ui
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/egoist/mygo/style"
@@ -42,7 +44,7 @@ func (s *appState) handoff(lang domain.Language, provider string, copyOnly bool)
 			s.post(func() { s.copyText(prompt) })
 			return
 		}
-		result := s.opts.AgentCLI.Launch(s.ctx, cfg, agentcli.LaunchRequest{Title: title, Prompt: prompt})
+		result := s.opts.AgentCLI.Launch(s.ctx, cfg, agentcli.LaunchRequest{Title: title, Prompt: prompt, Source: agentcli.SourceSetup})
 		s.post(func() {
 			switch {
 			case result.Launched:
@@ -127,6 +129,89 @@ func renderSetupActions(s *appState, lang domain.Language) {
 					mygoui.PrimaryButton(label("setup.launch")).Disabled(func() bool { return s.syncBusy.Get() || s.settingsDirty.Get() }).OnClick(func() { run(false) })
 				}
 				mygoui.Button(label("setup.copy")).Disabled(s.syncBusy.Get).OnClick(func() { run(true) })
+			})
+		})
+	})
+}
+
+type setupReviewer interface {
+	SubscribeSetup(context.Context) <-chan domain.SetupState
+	Pending(string, string) (domain.SetupPlan, domain.SetupValues, bool)
+	ConfirmSetup(context.Context, string, string, string, string)
+	Cancel(string)
+}
+
+func renderSetupReview(s *appState) {
+	service, ok := s.opts.Setup.(setupReviewer)
+	if !ok {
+		return
+	}
+	state := mygoui.NewSignal(domain.SetupState{})
+	ctx, cancel := context.WithCancel(s.ctx)
+	mygoui.OnCleanup(cancel)
+	updates := service.SubscribeSetup(ctx)
+	s.runAsync(func() {
+		for update := range updates {
+			s.post(func() {
+				if ctx.Err() != nil {
+					return
+				}
+				state.Set(update)
+				switch update.Phase {
+				case "completed":
+					s.toast(s.TPeek("setup.completed"))
+				case "partial":
+					s.toastError(s.TPeek("setup.partial"))
+				case "rolled_back", "failed", "stale", "conflict", "expired":
+					s.toastError(s.TPeek("setup.failed"))
+				}
+			})
+		}
+	})
+	mygoui.DynamicOn(state.Get, func(update domain.SetupState) {
+		if update.Phase != "waiting_user" {
+			return
+		}
+		sid, id := update.SessionID, update.PlanID
+		plan, values, ok := service.Pending(sid, id)
+		if !ok {
+			return
+		}
+		open := mygoui.NewSignal(true)
+		mygoui.Dialog(open, func(panel mygoui.Element) {
+			panel.Style(style.Width(540), style.Padding(22), style.Gap(12))
+			mygoui.Text(s.TPeek("setup.title")).Style(sectionTitleStyle)
+			mygoui.Text(s.TPeek("setup.review", values.STT.Provider, values.STT.BaseURL, values.STT.Model, values.LLM.Provider, values.LLM.BaseURL, values.LLM.Model))
+			mygoui.ScrollView().Style(style.Height(168), style.Width(style.Fill)).Children(func() {
+				mygoui.Column().Style(style.Gap(6)).Children(func() {
+					for _, change := range plan.Changes {
+						mygoui.Text(fmt.Sprintf("%s   %v → %v", change.Key, change.Before, change.After))
+					}
+					if len(plan.Risks) > 0 {
+						mygoui.Text(s.TPeek("setup.risks"))
+					}
+				})
+			})
+			sttKey, llmKey := mygoui.NewSignal(""), mygoui.NewSignal("")
+			needSTT := slices.Contains(plan.Dependencies, "stt_key")
+			needLLM := slices.Contains(plan.Dependencies, "llm_key")
+			if needSTT {
+				mygoui.TextInput(sttKey).Password(true).Placeholder("STT " + s.TPeek("settings.apiKey")).Label("STT " + s.TPeek("settings.apiKey"))
+			}
+			if needLLM {
+				mygoui.TextInput(llmKey).Password(true).Placeholder("LLM " + s.TPeek("settings.apiKey")).Label("LLM " + s.TPeek("settings.apiKey"))
+			}
+			mygoui.Row().Style(style.Gap(10)).Children(func() {
+				mygoui.Button(s.TPeek("common.cancel")).OnClick(func() { service.Cancel(sid) })
+				mygoui.PrimaryButton(s.TPeek("setup.confirm")).Disabled(func() bool {
+					return needSTT && strings.TrimSpace(sttKey.Get()) == "" || needLLM && strings.TrimSpace(llmKey.Get()) == ""
+				}).OnClick(func() {
+					speech, language := sttKey.Peek(), llmKey.Peek()
+					sttKey.Set("")
+					llmKey.Set("")
+					open.Set(false)
+					s.runAsync(func() { service.ConfirmSetup(s.ctx, sid, id, speech, language) })
+				})
 			})
 		})
 	})

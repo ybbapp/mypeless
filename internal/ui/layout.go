@@ -26,6 +26,7 @@ func renderMainShell(s *appState) {
 				)
 			},
 		)
+		renderSetupReview(s)
 		renderMainToasts(s)
 	})
 }

@@ -18,6 +18,7 @@ import (
 )
 
 type app struct {
+	handset                               *handsetMode
 	desktop                               desktopView
 	window                                *mygo.Window
 	link, text                            *ui.Signal[string]
@@ -123,6 +124,7 @@ func Open() {
 	selected, _ := mygo.Secrets.Get("mobile-ime-host")
 	remote.ime.selected = string(selected)
 	remote.window = mygo.NewWindow(mygo.WindowOptions{Title: "Mypeless Remote", Content: ui.View(remote.view)})
+	remote.handset = newHandsetMode(remote)
 	remote.ime.updates = make(chan imeUpdate, 1)
 	go remote.writeIME(remote.ime.updates)
 	remote.syncIME()
@@ -259,13 +261,17 @@ func Open() {
 		offDropHover()
 		offDroppedFile()
 		offAudioProfile()
+		remote.handset.close()
 		remote.disconnect()
 		close(remote.power)
 		remote.power = nil
 	})
 }
 
-func (remote *app) refresh() { remote.revision.Set(remote.revision.Peek() + 1) }
+func (remote *app) refresh() {
+	remote.handset.sync()
+	remote.revision.Set(remote.revision.Peek() + 1)
+}
 
 type recentHost struct {
 	HostName    string   `json:"hostName,omitempty"`
@@ -591,6 +597,18 @@ func (remote *app) receive(message event) {
 			remote.starting = false
 		}
 		remote.caption = message
+		if remote.handset != nil {
+			// A rejected start can replay an existing desktop recording.
+			if message.RejectedAction == "start" && remote.handset.automatic {
+				remote.handset.ended()
+				remote.handset.vibrate("cancel")
+				remote.refresh()
+			}
+			if message.RejectedAction != "" {
+				remote.handset.awaitingResult = false
+			}
+			remote.handset.caption(message.Phase)
+		}
 		now := remote.now()
 		remote.captionAnim.receive(message, now)
 		if remote.desktop.open && isCaptionTerminal(message.Phase) {

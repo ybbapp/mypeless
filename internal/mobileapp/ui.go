@@ -45,6 +45,9 @@ func (remote *app) view() {
 	context := ui.Current()
 	remote.now = context.Now
 	remote.applyTheme(context)
+	if remote.handset != nil {
+		remote.handset.sheet()
+	}
 	ui.DynamicOn(func() bool { remote.revision.Get(); return remote.blackout }, func(black bool) {
 		if !black {
 			size := context.Size()
@@ -529,6 +532,9 @@ func (remote *app) autoBlackout() {
 }
 
 func (remote *app) sessionBar() {
+	if remote.handset != nil {
+		row(remote.handset.button)
+	}
 	context := ui.Current()
 	row(func() {
 		watch(remote, func() [3]bool {
@@ -657,6 +663,9 @@ func (remote *app) sessionBar() {
 }
 
 func (remote *app) captionSlot() {
+	if remote.handset != nil {
+		remote.dynamic(remote.handset.banner)
+	}
 	loop := ui.OnFrame(func(frame ui.Frame) bool {
 		changed, more := remote.captionAnim.step(frame.Now)
 		if changed {

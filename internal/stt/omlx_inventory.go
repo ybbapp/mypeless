@@ -249,3 +249,6 @@ func capacityTier(raw string, unit uint64) string {
 	}
 	return "32+"
 }
+
+// LocalModels reads the same on-disk inventory used by setup inventory.
+func LocalModels(s domain.Settings) []InventoryModel { return inspectModels(s).Models }

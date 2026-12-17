@@ -115,9 +115,7 @@ certificate and notarize:
    RELEASE_SIGN=1 NOTARIZE=1 ./scripts/package-macos.sh
    # or: make macos-release
    ```
-   `./scripts/release-macos-github.sh` enforces `RELEASE_SIGN=1 NOTARIZE=1` by
-   default before uploading to GitHub Releases (pass `ALLOW_UNNOTARIZED_RELEASE=1`
-   only for explicit unnotarized test releases).
+   `./scripts/release-macos-github.sh` accepts the configured Apple Development identity by default. The ZIP contains the same signed app as the DMG and skips the disk image prompt. Set `NOTARIZE=1` or `RELEASE_SIGN=1` to require Developer ID and notarization.
 4. Verify Gatekeeper trust locally with `com.apple.quarantine` (simulating a
    browser download):
    ```sh
@@ -154,9 +152,7 @@ ad-hoc 签名（默认禁止 ad-hoc 与未显式指定的自签证书，避免�
    RELEASE_SIGN=1 NOTARIZE=1 ./scripts/package-macos.sh
    # 或: make macos-release
    ```
-   `./scripts/release-macos-github.sh` 默认强制开启 `RELEASE_SIGN=1 NOTARIZE=1`
-   并通过 `spctl` 门禁检查后才上传 GitHub Release（仅测试发布可显式传
-   `ALLOW_UNNOTARIZED_RELEASE=1` 跳过）。
+   `./scripts/release-macos-github.sh` 默认支持本机配置的 Apple Development 证书。ZIP 与 DMG 包含同一份已签名应用，使用 ZIP 可省去磁盘映像的打开提示。设置 `NOTARIZE=1` 或 `RELEASE_SIGN=1` 时，发布前必须通过 Developer ID 签名与公证检查。
 4. 本地模拟浏览器下载 `com.apple.quarantine` 验收：
    ```sh
    cp build/darwin-arm64/mypeless-*-arm64.dmg /tmp/test-mypeless.dmg

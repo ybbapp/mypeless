@@ -359,7 +359,10 @@ func (c *Controller) Stop(ctx context.Context) error {
 		_ = c.CancelRecording(ctx)
 		if wasRunning && c.deps.Hotkeys != nil {
 			c.hotkeyMu.Lock()
-			hotkeyErr = c.stopHotkeys(ctx)
+			// Legacy managers only own a session after Start succeeds.
+			if _, listener := c.deps.Hotkeys.(domain.HotkeyListener); listener || c.hotkeyCancel != nil {
+				hotkeyErr = c.stopHotkeys(ctx)
+			}
 			c.hotkeyMu.Unlock()
 		}
 		c.hotkeyWg.Wait()
@@ -1099,4 +1102,25 @@ func cloneMessage(m domain.Message) domain.Message {
 		m.Args = args
 	}
 	return m
+}
+
+// RunSetup serializes native confirmation with settings edits and sync. Keep
+// the previous snapshot visible until the tested settings are committed.
+func (c *Controller) RunSetup(confirm func() (domain.Settings, bool)) {
+	c.settingsMu.Lock()
+	defer c.settingsMu.Unlock()
+	next, committed := confirm()
+	if !committed {
+		return
+	}
+	pending := errors.Is(c.checkEndpoints(context.Background(), next), domain.ErrEndpointApprovalRequired)
+	c.mu.Lock()
+	if modelEndpoint(c.snapshot.Settings.LLM) != modelEndpoint(next.LLM) {
+		c.models = modelCache{generation: c.models.generation + 1}
+	}
+	c.snapshot.Settings = cloneSettings(next)
+	c.snapshot.Sync.EndpointPending = pending
+	c.publishLocked()
+	c.mu.Unlock()
+	c.wakeSync()
 }

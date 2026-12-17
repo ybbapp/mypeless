@@ -65,7 +65,7 @@ func renderTrial(s *appState, lang domain.Language, success *mygoui.Signal[bool]
 		}
 		device := ""
 		for _, d := range s.audioDevs.Peek() {
-			if !d.Remote && !d.Virtual && (device == "" || d.Default || d.ID == snap.Settings.AudioDeviceID) {
+			if !d.Remote && !d.Virtual && !d.Continuity && (device == "" || d.Default || d.ID == snap.Settings.AudioDeviceID) {
 				device = d.ID
 				if d.ID == snap.Settings.AudioDeviceID {
 					break

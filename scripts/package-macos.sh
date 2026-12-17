@@ -100,7 +100,8 @@ EOF
 load_local_codesign_config
 NOTARIZE="${NOTARIZE:-0}"
 RELEASE_SIGN="${RELEASE_SIGN:-0}"
-if [[ "$NOTARIZE" == "1" ]]; then
+if [[ "$NOTARIZE" == "1" || "$RELEASE_SIGN" == "1" ]]; then
+    NOTARIZE=1
     RELEASE_SIGN=1
 fi
 
@@ -160,6 +161,7 @@ fi
 
 package_dir="build/darwin-${arch}"
 app="$package_dir/Mypeless.app"
+zip="$package_dir/mypeless-${version}-${arch}.zip"
 dmg="$package_dir/mypeless-${version}-${arch}.dmg"
 plist="$app/Contents/Info.plist"
 executable="$app/Contents/MacOS/$(plutil -extract CFBundleExecutable raw "$plist")"
@@ -168,7 +170,7 @@ stage=""
 notary_log=""
 cleanup() {
     [[ -n "$stage" ]] && rm -rf "$stage"
-    [[ -n "$notary_log" ]] && rm -f "$notary_log"
+    if [[ -n "$notary_log" ]]; then rm -f "$notary_log"; fi
 }
 trap cleanup EXIT
 
@@ -301,6 +303,10 @@ otool -L "$executable" | awk '
     END { if (unexpected) { print "Unexpected non-system dynamic library" > "/dev/stderr"; exit 1 } }
 '
 
+# Distribute the same signed bundle without a disk-image mount.
+ditto -c -k --keepParent "$app" "$stage/Mypeless.zip"
+mv -f "$stage/Mypeless.zip" "$zip"
+
 app_bytes=$(find "$app" -type f -exec stat -f '%z' {} + | awk '{ total += $1 } END { printf "%.0f", total }')
 printf '%s: %s bytes\n' "$app" "$app_bytes"
-stat -f '%N: %z bytes' "$dmg" "$executable"
+stat -f '%N: %z bytes' "$dmg" "$zip" "$executable"

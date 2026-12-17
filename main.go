@@ -124,6 +124,16 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 
 	ctx, cancel := context.WithCancel(parent)
 	secrets := native.NewKeychainSecretStore(app)
+	_, discard, err := store.FinishSetup(ctx, "", domain.SetupRestoreAll)
+	if err == nil {
+		err = deleteSetupKeys(ctx, secrets, discard)
+	}
+	if err != nil {
+		cancel()
+		store.Close()
+		server.Close()
+		return fmt.Errorf("recover setup: %w", err)
+	}
 	phoneMic := phonemic.NewService(phonemic.WithSecretStore(secrets),
 		phonemic.WithDeviceStore(filepath.Join(filepath.Dir(path), "phone-devices.json")))
 	phoneMic.SetScreenStreamer(screen.NewStreamer())
@@ -259,19 +269,30 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		profileSvc = profileStore
 	}
 	cliExecutable, _ := os.Executable()
-	desktopCLI := cli.Desktop{Controller: ctrl, Store: store, Version: appVersion}
+	setup := &desktopSetup{ctrl: ctrl, store: store, secrets: secrets, manager: omlxMgr, executable: cliExecutable}
+	desktopCLI := cli.Desktop{Controller: ctrl, Store: store, Version: appVersion, VerifiedOMLX: omlxMgr.VerifiedOMLX}
+	if server != nil {
+		setup.SetupCoordinator, err = cli.NewSetupCoordinator(path, setup.snapshot)
+		if err != nil {
+			return err
+		}
+		desktopCLI.Setup = setup.SetupCoordinator
+	}
 	opts := ui.MainWindowOptions(ctrl, tr, ui.MainViewOptions{
-		Navigator:          navigator,
-		PermissionService:  ui.NewPermissionFlowService(ctrl),
-		MicMonitor:         micMonitor,
-		HistoryAudioPlayer: historyPlayer,
-		PhoneMic:           phoneMic,
-		OMLX:               omlxMgr,
-		Profile:            profileSvc,
-		AgentCLI:           ui.NewAgentCLIAdapter(agentMgr, agentRunner),
-		CLIExecutable:      cliExecutable,
-		DiagnosticReport:   desktopCLI.DoctorJSON,
-		UsageSummary:       store.UsageSummary,
+		Navigator:           navigator,
+		Trial:               trialRunner{ctrl},
+		ProbeGlobalShortcut: func(ctx context.Context) (bool, error) { return probeShortcut(ctx, ctrl) },
+		Setup:               setup,
+		PermissionService:   ui.NewPermissionFlowService(ctrl),
+		MicMonitor:          micMonitor,
+		HistoryAudioPlayer:  historyPlayer,
+		PhoneMic:            phoneMic,
+		OMLX:                omlxMgr,
+		Profile:             profileSvc,
+		AgentCLI:            ui.NewAgentCLIAdapter(agentMgr, agentRunner),
+		CLIExecutable:       cliExecutable,
+		DiagnosticReport:    desktopCLI.DoctorJSON,
+		UsageSummary:        store.UsageSummary,
 		WatchAudioDevices: func(watchCtx context.Context) <-chan struct{} {
 			return watchMicrophones(watchCtx, audio.WatchDevices(watchCtx), phoneMic.WatchDevices(watchCtx))
 		},

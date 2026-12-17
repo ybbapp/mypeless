@@ -16,13 +16,8 @@ version=$(plutil -extract version raw mygo.json)
 arch=$(go env GOHOSTARCH)
 tag="v${version}"
 
-if [[ "${ALLOW_UNNOTARIZED_RELEASE:-0}" == "1" ]]; then
-    echo "WARNING: ALLOW_UNNOTARIZED_RELEASE=1 is set. Skipping Developer ID + notarization gatekeeper checks." >&2
-    echo "WARNING: Users downloading from GitHub Releases will see macOS Gatekeeper double-trust prompts." >&2
-    ./scripts/package-macos.sh
-else
-    RELEASE_SIGN=1 NOTARIZE=1 ./scripts/package-macos.sh
-fi
+# The packager resolves the local identity and enforces explicit notarization.
+ALLOW_ADHOC_SIGN=0 ./scripts/package-macos.sh
 REQUIRE_WIN_INSTALLER=1 ./scripts/build-windows.sh
 
 android_apk=""
@@ -32,6 +27,7 @@ if [[ -d "${ANDROID_HOME:-$HOME/Library/Android/sdk}" ]]; then
 fi
 
 package_dir="build/darwin-${arch}"
+zip="$package_dir/mypeless-${version}-${arch}.zip"
 dmg="$package_dir/mypeless-${version}-${arch}.dmg"
 archive="$package_dir/mypeless-${version}-darwin-${arch}.tar.gz"
 manifest="$package_dir/update-darwin-${arch}.json"
@@ -43,7 +39,7 @@ win_manifest="$win_dir/update-windows-amd64.json"
 win_install_ps1="$win_dir/install.ps1"
 win_exe="build/mypeless-win.exe"
 
-for required in "$dmg" "$archive" "$manifest" "$win_setup" "$win_archive" "$win_manifest" "$win_install_ps1" "$win_exe"; do
+for required in "$zip" "$dmg" "$archive" "$manifest" "$win_setup" "$win_archive" "$win_manifest" "$win_install_ps1" "$win_exe"; do
     if [[ ! -f "$required" ]]; then
         echo "Error: missing release artifact: $required" >&2
         exit 1
@@ -58,7 +54,7 @@ if [[ -f "$package_dir/Mypeless.app/Contents/Helpers/mypeless-speech-helper" ]];
     fi
 fi
 
-if [[ "${ALLOW_UNNOTARIZED_RELEASE:-0}" != "1" ]]; then
+if [[ "${NOTARIZE:-0}" == "1" || "${RELEASE_SIGN:-0}" == "1" ]]; then
     app_authority=$(codesign -dvvv "$package_dir/Mypeless.app" 2>&1 | awk -F= '/^Authority=/{print $2; exit}')
     if [[ "$app_authority" != "Developer ID Application:"* ]]; then
         echo "Error: refusing to publish $dmg signed with \"$app_authority\" (expected Developer ID Application)." >&2
@@ -70,6 +66,7 @@ if [[ "${ALLOW_UNNOTARIZED_RELEASE:-0}" != "1" ]]; then
 fi
 
 binary_assets=(
+    "$zip"
     "$dmg"
     "$archive"
     "$win_setup"

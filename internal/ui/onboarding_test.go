@@ -148,11 +148,17 @@ func TestOnboardingLater(t *testing.T) {
 	assertNoReactiveBugs(t, tt)
 }
 
+type testSetupPrompt struct{}
+
+func (testSetupPrompt) SetupPrompt(context.Context, domain.Language) (string, error) {
+	return "session-bound prompt", nil
+}
 func TestOnboardingAgent(t *testing.T) {
 	ctrl := newFakeController(false)
 	opts := newTestOptions(ctrl, PageHome, nil)
 	service := &fakeAgentCLIService{launchRes: agentcli.LaunchResult{Launched: true}, detection: agentcli.Detection{Available: []agentcli.DetectedAgent{{Provider: "pi", Name: "Pi"}, {Provider: "codex", Name: "Codex"}}}}
 	opts.AgentCLI = service
+	opts.Setup = testSetupPrompt{}
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
 	advanceOnboardingSplash(t, tt)
 	syncClick(t, tt, "Try Dictation")
@@ -181,7 +187,7 @@ func TestOnboardingAgent(t *testing.T) {
 	waitFor(t, tt, "launch", func() bool {
 		service.mu.Lock()
 		defer service.mu.Unlock()
-		return len(service.launchCalls) == 1 && service.launchCalls[0].cfg.Provider == "codex" && ctrl.Snapshot().Settings.OnboardingComplete && ctrl.Snapshot().Settings.LLM.Model == "external"
+		return len(service.launchCalls) == 1 && service.launchCalls[0].req.Source == agentcli.SourceSetup && service.launchCalls[0].req.Prompt == "session-bound prompt" && service.launchCalls[0].cfg.Provider == "codex" && ctrl.Snapshot().Settings.OnboardingComplete && ctrl.Snapshot().Settings.LLM.Model == "external"
 	})
 	assertNoReactiveBugs(t, tt)
 }

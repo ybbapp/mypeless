@@ -146,6 +146,7 @@ func OMLXRecommendedModels() []OMLXRecommendedModel {
 
 // OMLXManager detects, launches, installs, and manages models on local oMLX.
 type OMLXManager struct {
+	verified      atomic.Pointer[managedInventory]
 	configMu      sync.Mutex
 	processMu     sync.Mutex
 	child         *os.Process

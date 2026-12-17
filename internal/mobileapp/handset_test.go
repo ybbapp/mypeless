@@ -294,11 +294,13 @@ func TestHandsetSheet(t *testing.T) {
 	r.connected = true
 	h := &handsetMode{remote: r, open: ui.NewSignal(false)}
 	h.monitor = func(int, bool) {}
-	h.refresh = func() {
-		h.sync()
-		r.refresh()
+	h.refresh = r.refresh
+	r.handset = h
+	r.desktop.state.Available = true
+	view := ui.NewTester(r.view, 390, 844)
+	if _, ok := view.Find("看桌面"); !ok {
+		t.Fatal(view.Texts())
 	}
-	view := ui.NewTester(func() { row(h.button); h.sheet() }, 390, 844)
 	for _, label := range []string{"话筒模式", "试一下", "结束演练", "暂不开启"} {
 		if err := view.Click(label); err != nil {
 			t.Fatal(err, view.Texts())
@@ -309,5 +311,39 @@ func TestHandsetSheet(t *testing.T) {
 	}
 	if h.open.Peek() || h.practice || h.HandsetModeEnabled {
 		t.Fatal("decline should dismiss the sheet")
+	}
+}
+
+func TestHandsetCaptionWithLiveDesktop(t *testing.T) {
+	r := newApp(silentHaptics{}, nil)
+	r.connected = true
+	r.desktop.open = true
+	r.peer = &client{}
+	r.prefs.KeepAlive = true
+	h := &handsetMode{remote: r, ready: true, open: ui.NewSignal(false)}
+	r.handset = h
+	h.monitor = func(int, bool) {}
+	h.vibrate = func(string) {}
+	h.after = func(time.Duration, func()) func() { return func() {} }
+	h.refresh = r.refresh
+	h.HandsetModeEnabled = true
+	h.saved = h.handsetPreferences
+	r.refresh()
+	r.pendingStart, h.automatic = true, true
+	r.receive(event{Type: "caption", Phase: "listening", RejectedAction: "start"})
+	if h.automatic || !h.gate.manual || !r.voiceControls().recording {
+		t.Fatal("handset took over desktop recording")
+	}
+	r.receive(event{Type: "caption", Phase: "idle"})
+	h.awaitingResult = true
+	h.saved.FirstSuccess = true // simulate already persisted preferences without Keychain access
+	r.receive(event{Type: "caption", Phase: "success"})
+	if !h.FirstSuccess || !h.celebrating || r.captionAnim.hideAt.IsZero() {
+		t.Fatal("missing handset or live desktop feedback")
+	}
+	h.close()
+	r.refresh()
+	if h.watching {
+		t.Fatal("monitor survived quit")
 	}
 }
