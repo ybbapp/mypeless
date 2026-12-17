@@ -10,15 +10,23 @@ import (
 )
 
 type ScheduleDeps struct {
-	TodayCloudCostUSD func(context.Context, time.Time) (float64, error)
-	Runner            *Runner
-	LoadSettings      func(context.Context) (domain.Settings, error)
-	CountNewHistory   func(context.Context, int64) (int, error)
-	IsBusy            func() bool
-	BuildRequest      func(domain.Settings) LaunchRequest
-	OnCompleted       func(context.Context, RunState)
-	PeerMaintained    func(interval string, now time.Time) bool
-	SyncedAgent       func() string
+	PendingYellowCount func() int
+	CapsulePhase       func() domain.CapsulePhase
+	IsPresenting       func() bool
+	AutoPopFloat       func()
+	TodayCloudCostUSD  func(context.Context, time.Time) (float64, error)
+	Runner             *Runner
+	LoadSettings       func(context.Context) (domain.Settings, error)
+	CountNewHistory    func(context.Context, int64) (int, error)
+	IsBusy             func() bool
+	BuildRequest       func(domain.Settings) LaunchRequest
+	OnCompleted        func(context.Context, RunState)
+	PeerMaintained     func(interval string, now time.Time) bool
+	SyncedAgent        func() string
+}
+
+func (deps ScheduleDeps) busy() bool {
+	return deps.CapsulePhase != nil && deps.CapsulePhase() != domain.CapsuleIdle || deps.IsBusy != nil && deps.IsBusy()
 }
 
 type Scheduler struct {
@@ -128,8 +136,18 @@ func (scheduler *Scheduler) Start(ctx context.Context) {
 }
 
 func (scheduler *Scheduler) CheckNow(ctx context.Context) bool {
+	return scheduler.check(ctx, "")
+}
+
+func (scheduler *Scheduler) check(ctx context.Context, queuedSlot string) bool {
 	scheduler.mu.Lock()
-	defer scheduler.mu.Unlock()
+	var popup func()
+	defer func() {
+		scheduler.mu.Unlock()
+		if popup != nil {
+			popup()
+		}
+	}()
 	deps := scheduler.deps
 	if ctx.Err() != nil || deps.Runner == nil || deps.LoadSettings == nil || deps.BuildRequest == nil {
 		return false
@@ -138,6 +156,13 @@ func (scheduler *Scheduler) CheckNow(ctx context.Context) bool {
 	cfg := settings.ProfileMaintenance
 	now := scheduler.nowFn()
 	due, key := IsDue(cfg, now)
+	// On promotion, re-evaluate the original slot with fresh settings and budget.
+	if queuedSlot != "" {
+		if queuedSlot != key || scheduler.consumed != key {
+			return false
+		}
+		scheduler.consumed = ""
+	}
 	if err != nil || !due || scheduler.consumed == key {
 		return false
 	}
@@ -159,7 +184,15 @@ func (scheduler *Scheduler) CheckNow(ctx context.Context) bool {
 		}
 		settings.AgentCLI = ResolveAgent(settings.AgentCLI, prefer, installed)
 	}
-	if deps.Runner.State().Status == "running" || deps.IsBusy != nil && deps.IsBusy() {
+	if deps.busy() {
+		return false
+	}
+	state := deps.Runner.State()
+	if state.Status == "running" && state.Source == SourceMaintenance || state.QueuedRequest != nil && state.QueuedRequest.Source == SourceMaintenance {
+		scheduler.consumed = key
+		return false
+	}
+	if state.QueuedRequest != nil {
 		return false
 	}
 	slot := currentSlot(cfg, now)
@@ -180,19 +213,19 @@ func (scheduler *Scheduler) CheckNow(ctx context.Context) bool {
 			return false
 		}
 		if spent >= settings.CostSafety.Budget() {
-			state := RunState{StartedAt: now, FinishedAt: now, Trigger: "scheduled", Status: "skipped", AgentName: agent.Name, AgentProvider: agent.Provider, Summary: "skipped: daily budget reached"}
+			state := RunState{StartedAt: now, FinishedAt: now, Trigger: "scheduled", Status: "skipped", AgentName: agent.Name, AgentProvider: agent.Provider, ErrorKind: ErrorBudgetExceeded, Summary: "skipped: daily budget reached"}
 			if deps.Runner.skip(state) {
 				scheduler.consumed = key
 			}
 			return false
 		}
 	}
-	if minimum := EffectiveMinimum(cfg.MinNewEntries); minimum > 0 {
+	if minimum := EffectiveMinimum(cfg.MinNewEntries); minimum > 0 && (deps.PendingYellowCount == nil || deps.PendingYellowCount() <= 0) {
 		if deps.CountNewHistory == nil {
 			return false
 		}
 		count, err := deps.CountNewHistory(ctx, cfg.LastRunAt)
-		if err != nil || ctx.Err() != nil || deps.IsBusy != nil && deps.IsBusy() {
+		if err != nil || ctx.Err() != nil || deps.busy() {
 			return false
 		}
 		if count < minimum {
@@ -204,16 +237,27 @@ func (scheduler *Scheduler) CheckNow(ctx context.Context) bool {
 		}
 	}
 	request := deps.BuildRequest(settings)
-	if deps.IsBusy != nil && deps.IsBusy() {
+	if deps.busy() {
 		return false
 	}
-	started, _ := deps.Runner.Start(ctx, settings.AgentCLI, request, "scheduled", func(state RunState) {
+	if request.Source == "" {
+		request.Source = SourceMaintenance
+	}
+	task := &runRequest{ctx: ctx, cfg: settings.AgentCLI, req: request, trigger: "scheduled", onDone: func(state RunState) {
 		if deps.OnCompleted != nil {
 			deps.OnCompleted(ctx, state)
 		}
-	})
-	if started {
+	}}
+	task.recheck = func() { scheduler.check(ctx, key) }
+	queued, err := deps.Runner.submit(task)
+	if err == nil || err == ErrDuplicate {
 		scheduler.consumed = key
 	}
-	return started
+	if err != nil || queued {
+		return false
+	}
+	if cfg.ShouldPopupOnSchedule() && deps.AutoPopFloat != nil && (deps.IsPresenting == nil || !deps.IsPresenting()) {
+		popup = deps.AutoPopFloat
+	}
+	return true
 }

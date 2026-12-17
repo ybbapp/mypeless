@@ -3,6 +3,7 @@ package agentcli
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"maps"
 	"os"
@@ -39,7 +40,42 @@ type LogEntry struct {
 	Text       string    `json:"text"`
 }
 
+type ErrorKind string
+
+const (
+	ErrorNotInstalled      ErrorKind = "not_installed"
+	ErrorFallbackExhausted ErrorKind = "fallback_exhausted"
+	ErrorTimeout           ErrorKind = "timeout"
+	ErrorAuthRateLimit     ErrorKind = "auth_rate_limit"
+	ErrorBudgetExceeded    ErrorKind = "budget_exceeded"
+	ErrorFailed            ErrorKind = "failed"
+)
+
+var (
+	ErrQueueFull    = errors.New("agent queue full")
+	ErrDuplicate    = errors.New("agent request already running or queued")
+	ErrNotInstalled = errors.New("no available agent")
+	ErrStartFailed  = errors.New("agent failed to start")
+	ErrBusy         = errors.New("agent busy")
+)
+
+// QueuedRequest excludes prompts and credentials from published state.
+type QueuedRequest struct{ Source, Title, Trigger string }
+
+type runRequest struct {
+	ctx     context.Context
+	cfg     domain.AgentCLIConfig
+	req     LaunchRequest
+	trigger string
+	onDone  func(RunState)
+	stop    func() bool
+	recheck func()
+}
+
 type RunState struct {
+	QueuedRequest                                      *QueuedRequest
+	ErrorKind                                          ErrorKind
+	CanRevert                                          bool
 	CommandLine, WorkDir                               string
 	Logs                                               []LogEntry
 	FallbackCopy                                       bool
@@ -57,6 +93,10 @@ type RunState struct {
 }
 
 func (state RunState) clone() RunState {
+	if state.QueuedRequest != nil {
+		q := *state.QueuedRequest
+		state.QueuedRequest = &q
+	}
 	if state.Usage != nil {
 		usage := *state.Usage
 		state.Usage = &usage
@@ -77,6 +117,10 @@ func (state RunState) clone() RunState {
 }
 
 type Runner struct {
+	Reload      func() error
+	backup      *runBackup
+	reverting   bool
+	queued      *runRequest
 	OnUsage     func(RunState)
 	catalog     *pricing.Catalog
 	HistoryPath string
@@ -142,7 +186,7 @@ func (runner *Runner) publishLocked() {
 func (runner *Runner) skip(state RunState) bool {
 	runner.mu.Lock()
 	defer runner.mu.Unlock()
-	if runner.cancel != nil {
+	if runner.cancel != nil || runner.reverting || runner.queued != nil {
 		return false
 	}
 	runner.record(state)
@@ -159,18 +203,75 @@ func (runner *Runner) Cancel() {
 	}
 }
 
+// Start reports whether a request was accepted, including queued work.
+// Use Submit to distinguish duplicates, queue saturation and launch failures.
 func (runner *Runner) Start(ctx context.Context, cfg domain.AgentCLIConfig, req LaunchRequest, trigger string, onDone func(RunState)) (started, fallbackCopy bool) {
-	if req.Source == SourceSetup {
-		return false, true
+	err := runner.Submit(ctx, cfg, req, trigger, onDone)
+	return err == nil, errors.Is(err, ErrNotInstalled) || errors.Is(err, ErrStartFailed)
+}
+
+// Submit accepts one pending request. ErrDuplicate lets the UI focus the existing session.
+func (runner *Runner) Submit(ctx context.Context, cfg domain.AgentCLIConfig, req LaunchRequest, trigger string, onDone func(RunState)) error {
+	_, err := runner.submit(&runRequest{ctx: ctx, cfg: cfg, req: req, trigger: trigger, onDone: onDone})
+	return err
+}
+
+func (runner *Runner) submit(task *runRequest) (queued bool, err error) {
+	if task.req.Source == SourceSetup {
+		return false, ErrNotInstalled
 	}
 	runner.mu.Lock()
 	defer runner.mu.Unlock()
-	if runner.cancel != nil || ctx.Err() != nil {
-		return false, false
+	if err := task.ctx.Err(); err != nil {
+		return false, err
 	}
+	if runner.reverting {
+		return false, ErrBusy
+	}
+	if runner.cancel == nil && runner.queued == nil {
+		return false, runner.startLocked(task)
+	}
+	if runner.state.Source == task.req.Source || runner.queued != nil && runner.queued.req.Source == task.req.Source {
+		runner.publishLocked()
+		return false, ErrDuplicate
+	}
+	if runner.queued != nil {
+		return false, ErrQueueFull
+	}
+
+	task.cfg.PriorityOrder = slices.Clone(task.cfg.PriorityOrder)
+	if task.cfg.FallbackEnabled != nil {
+		task.cfg.FallbackEnabled = new(*task.cfg.FallbackEnabled)
+	}
+	runner.queued = task
+	runner.state.QueuedRequest = &QueuedRequest{Source: task.req.Source, Title: task.req.Title, Trigger: task.trigger}
+	task.stop = context.AfterFunc(task.ctx, func() { runner.cancelQueued(task) })
+	runner.publishLocked()
+	return true, nil
+}
+
+func (runner *Runner) CancelQueued() bool { return runner.cancelQueued(nil) }
+
+func (runner *Runner) cancelQueued(expected *runRequest) bool {
+	runner.mu.Lock()
+	defer runner.mu.Unlock()
+	if runner.queued == nil || expected != nil && runner.queued != expected {
+		return false
+	}
+	runner.queued.stop()
+	runner.queued = nil
+	runner.state.QueuedRequest = nil
+	runner.publishLocked()
+	return true
+}
+
+func (runner *Runner) startLocked(task *runRequest) error {
+	ctx, cfg, req := task.ctx, task.cfg, task.req
 	det := runner.manager.detectAgents(cfg)
 	if len(det.Candidates) == 0 {
-		return false, true
+		runner.state = RunState{Status: "idle", Source: req.Source, Trigger: task.trigger, ErrorKind: ErrorNotInstalled, FallbackCopy: true}
+		runner.publishLocked()
+		return ErrNotInstalled
 	}
 	if !cfg.AutoFallback() {
 		det.Candidates = det.Candidates[:1]
@@ -180,19 +281,32 @@ func (runner *Runner) Start(ctx context.Context, cfg domain.AgentCLIConfig, req 
 		run.chain = append(run.chain, cfg.Provider)
 	}
 	ctx, cancel := context.WithTimeout(ctx, runner.timeout)
-	runner.state = RunState{Status: "running", Stage: "starting", Trigger: trigger, Source: req.Source, StartedAt: time.Now(), WorkDir: req.WorkDir}
+	runner.state = RunState{Status: "running", Stage: "starting", Trigger: task.trigger, Source: req.Source, StartedAt: time.Now(), WorkDir: req.WorkDir}
+	if req.Source == SourceMaintenance && req.WorkDir != "" {
+		if err := runner.prepareBackup(req.WorkDir, &run.before); err != nil {
+			cancel()
+			runner.state.Status, runner.state.Stage, runner.state.ErrorKind = "failed", "failed", ErrorFailed
+			runner.state.FinishedAt = time.Now()
+			runner.publishLocked()
+			return err
+		}
+	}
 	cmd, output := runner.startNextLocked(ctx, run)
 	if cmd == nil {
 		runner.state.Status, runner.state.Stage = "failed", "failed"
 		runner.state.FinishedAt = time.Now()
+		runner.state.ErrorKind = runner.state.failureKind(ctx.Err())
+		runner.state.FallbackCopy = ctx.Err() == nil
 		runner.publishLocked()
-		fallback := ctx.Err() == nil
-		cancel()
-		return false, fallback
+		defer cancel()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return ErrStartFailed
 	}
 	runner.cancel = cancel
-	go runner.wait(ctx, cmd, output, run, onDone)
-	return true, false
+	go runner.wait(ctx, cmd, output, run, task.onDone)
+	return nil
 }
 
 type runSession struct {
@@ -328,6 +442,12 @@ func (runner *Runner) wait(ctx context.Context, cmd *exec.Cmd, output *commandOu
 	default:
 		final.Status, final.Stage = "succeeded", "done"
 	}
+	if final.Status != "succeeded" {
+		final.ErrorKind = final.failureKind(ctx.Err())
+	}
+	if run.req.Source == SourceMaintenance && cmd.Dir != "" {
+		final.CanRevert = runner.finishBackup(after)
+	}
 	final.Usage, final.Cost = output.usage.estimate(ctx, runner.catalog, output.source)
 	if runner.OnUsage != nil && (final.Usage != nil || final.Cost != nil) {
 		runner.OnUsage(final.clone())
@@ -336,11 +456,42 @@ func (runner *Runner) wait(ctx context.Context, cmd *exec.Cmd, output *commandOu
 	runner.mu.Lock()
 	runner.cancel()
 	runner.cancel = nil
+	queued := runner.queued
+	final.QueuedRequest = runner.state.QueuedRequest
 	runner.state = final
 	runner.publishLocked()
 	runner.mu.Unlock()
 	if onDone != nil {
 		onDone(final.clone())
+	}
+	if queued != nil {
+		runner.advanceQueue(queued)
+	}
+}
+
+// Finish reload callbacks before the next process snapshots the workspace.
+func (runner *Runner) advanceQueue(task *runRequest) {
+	runner.mu.Lock()
+	if runner.queued != task {
+		runner.mu.Unlock()
+		return
+	}
+	task.stop()
+	runner.queued = nil
+	runner.state.QueuedRequest = nil
+	if task.ctx.Err() != nil || task.recheck != nil {
+		runner.publishLocked()
+		runner.mu.Unlock()
+		if task.recheck != nil && task.ctx.Err() == nil {
+			task.recheck()
+		}
+		return
+	}
+	err := runner.startLocked(task)
+	state := runner.state.clone()
+	runner.mu.Unlock()
+	if err != nil && task.onDone != nil {
+		task.onDone(state)
 	}
 }
 
@@ -547,4 +698,57 @@ func (writer *lineWriter) flush() {
 		runner.publishLocked()
 		output.lastPublish = time.Now()
 	})
+}
+
+var accessFailure = regexp.MustCompile(`(?i)\b(401|403|429)\b|unauthorized|forbidden|authentication|invalid[ _]api[ _]key|not logged in|please log in|rate[ _-]?limit|too many requests|quota|限流|未登录|认证失败|额度不足`)
+
+func (state RunState) failureKind(err error) ErrorKind {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return ErrorTimeout
+	}
+	if errors.Is(err, context.Canceled) {
+		return ""
+	}
+	for _, entry := range state.Logs {
+		if (entry.Kind == LogKindError || entry.Kind == LogKindOutput) && accessFailure.MatchString(entry.Text) {
+			return ErrorAuthRateLimit
+		}
+	}
+	if len(state.TriedAgents) > 1 {
+		return ErrorFallbackExhausted
+	}
+	return ErrorFailed
+}
+
+var consoleNoise = regexp.MustCompile(`(?i)^(?:[$>{\[]|bash:|sh |zsh |codex |claude |git |cat |ls |rg )|(?:^|\s)-{1,2}[a-z]|[/\\]`)
+
+func (runner *Runner) FloatingLines() []string { return runner.State().FloatingLines() }
+
+func (state RunState) FloatingLines() []string {
+	var lines []string
+	for i := len(state.Logs) - 1; i >= 0 && len(lines) < 4; i-- {
+		entry := state.Logs[i]
+		switch entry.Kind {
+		case LogKindTool, LogKindOutput, LogKindThinking, LogKindFallback:
+		default:
+			continue
+		}
+		for _, raw := range slices.Backward(strings.Split(entry.Text, "\n")) {
+			line := strings.TrimSpace(cleanConsoleText(raw))
+			if entry.Kind == LogKindTool {
+				if action, path, ok := strings.Cut(line, " "); ok && strings.Contains(path, "/") && !strings.ContainsAny(path, " \t") && strings.HasSuffix(path, ".md") {
+					line = action + " " + filepath.Base(path)
+				}
+			}
+			if line == "" || consoleNoise.MatchString(line) || slices.Contains(lines, line) {
+				continue
+			}
+			lines = append(lines, line)
+			if len(lines) == 4 {
+				break
+			}
+		}
+	}
+	slices.Reverse(lines)
+	return lines
 }
