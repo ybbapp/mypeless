@@ -6,6 +6,7 @@ import {
   parseCaptionMessage,
 } from '../public/caption.js';
 import {
+  CARDINAL_DPAD_KEY,
   COMPOSITION_DEDUP_MS,
   MODIFIER_DOUBLE_TAP_MS,
   NATURAL_SCROLL_KEY,
@@ -32,15 +33,18 @@ import {
   parseAppsMessage,
   parseRemoteErrorMessage,
   parseRemoteStateMessage,
+  readCardinalDpadPref,
   readNaturalScrollPref,
   readTrackpadSensitivityPref,
   splitTextIntoRuneChunks,
+  writeCardinalDpadPref,
   writeNaturalScrollPref,
   writeTrackpadSensitivityPref,
 } from '../public/remote.js';
 
 test('remote preferences default safely and persist to storage', () => {
   assert.equal(NATURAL_SCROLL_KEY, 'mypeless.naturalScroll');
+  assert.equal(CARDINAL_DPAD_KEY, 'mypeless.cardinalDpad');
   assert.equal(TRACKPAD_SENSITIVITY_KEY, 'mypeless.trackpadSensitivity');
 
   const store = new Map();
@@ -54,6 +58,12 @@ test('remote preferences default safely and persist to storage', () => {
   assert.equal(readNaturalScrollPref(storage), false);
   assert.equal(writeNaturalScrollPref(storage, true), true);
   assert.equal(readNaturalScrollPref(storage), true);
+
+  assert.equal(readCardinalDpadPref(storage), false);
+  assert.equal(writeCardinalDpadPref(storage, true), true);
+  assert.equal(readCardinalDpadPref(storage), true);
+  assert.equal(writeCardinalDpadPref(storage, false), true);
+  assert.equal(readCardinalDpadPref(storage), false);
 
   assert.equal(readTrackpadSensitivityPref(storage), 1.0);
   assert.equal(writeTrackpadSensitivityPref(storage, 1.8), true);

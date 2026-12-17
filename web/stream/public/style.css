@@ -3805,3 +3805,244 @@ html.oled-blackout .caption-cursor {
   margin-top: 4px;
   padding-bottom: 4px;
 }
+
+/* Integrated Remote Positioning & Capability Pillars */
+.pair-pillars {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.45rem;
+  list-style: none;
+  margin: 0.75rem 0 0.9rem;
+  padding: 0;
+}
+
+.pair-pillar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 2rem;
+  padding: 0.25rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  color: var(--text);
+  background: var(--surface-subtle, rgba(148, 163, 184, 0.1));
+  border: 1px solid var(--border);
+  text-align: center;
+}
+
+/* Saved Host Reachability Status Badges */
+.saved-host-name-row {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.saved-host-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.12rem 0.45rem;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text-muted);
+  background: var(--surface-subtle, rgba(148, 163, 184, 0.12));
+  border: 1px solid var(--border);
+}
+
+.saved-host-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  opacity: 0.65;
+  flex-shrink: 0;
+}
+
+.saved-host-status[data-probe="online"] {
+  color: var(--live, #22c55e);
+  border-color: rgba(34, 197, 94, 0.3);
+  background: rgba(34, 197, 94, 0.1);
+}
+
+.saved-host-status[data-probe="online"] .saved-host-status-dot {
+  background: var(--live, #22c55e);
+  opacity: 1;
+}
+
+.saved-host-status[data-probe="offline"] {
+  opacity: 0.78;
+}
+
+.pre-switch-btn {
+  margin-top: 0.45rem;
+}
+
+/* Connected Topbar Device Switcher */
+.topbar-device-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0.25rem 0.45rem 0.25rem 0.3rem;
+  margin-left: -0.3rem;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.topbar-device-btn:hover,
+.topbar-device-btn[aria-expanded="true"] {
+  background: var(--surface-subtle, rgba(148, 163, 184, 0.12));
+  border-color: var(--border);
+}
+
+.topbar-device-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.topbar-device-chevron {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  transition: transform 160ms ease;
+}
+
+.topbar-device-btn[aria-expanded="true"] .topbar-device-chevron {
+  transform: rotate(180deg);
+}
+
+.device-switcher {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.65rem 0.75rem;
+  border-radius: 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+}
+
+.device-switcher[hidden] {
+  display: none;
+}
+
+.device-switcher-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.device-switcher-title {
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  letter-spacing: 0.02em;
+}
+
+.device-switcher-pair {
+  padding: 0.22rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--accent);
+  font-size: 0.74rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.device-switcher-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.device-switcher-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  width: 100%;
+  min-height: 44px;
+  padding: 0.45rem 0.65rem;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle, rgba(148, 163, 184, 0.06));
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.device-switcher-item[data-current="true"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.device-switcher-item-info {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 0.1rem;
+}
+
+.device-switcher-item-name {
+  font-size: 0.86rem;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.device-switcher-item-meta {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.device-switcher-item-action {
+  flex-shrink: 0;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.device-switcher-item[data-current="true"] .device-switcher-item-action {
+  color: var(--text-muted);
+}
+
+.device-switcher-empty {
+  margin: 0.2rem 0;
+  font-size: 0.8rem;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+/* Trackpad Edge D-Pad States (§5.1: no center ring, 0.26 ready -> 0.05 cooldown) */
+.trackpad[data-dpad-enabled="false"] .trackpad-dpad {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.trackpad[data-dpad-enabled="true"] .trackpad-dpad-dot {
+  opacity: 0.26;
+  transition: opacity 180ms ease-out, color 110ms ease-out, background-color 110ms ease-out, transform 110ms ease-out, box-shadow 110ms ease-out;
+}
+
+.trackpad[data-dpad-enabled="true"][data-dpad-cooldown="true"] .trackpad-dpad-dot {
+  opacity: 0.05;
+  transition: opacity 100ms ease-out, color 110ms ease-out, background-color 110ms ease-out, transform 110ms ease-out, box-shadow 110ms ease-out;
+}
