@@ -228,6 +228,7 @@ type appIcons struct {
 	mic      *mygoui.SVG
 	sparkle  *mygoui.SVG
 	phone    *mygoui.SVG
+	terminal *mygoui.SVG
 	screen   *mygoui.SVG
 	shield   *mygoui.SVG
 	globe    *mygoui.SVG
@@ -263,6 +264,7 @@ func getIcons() appIcons {
 			mic:      parse(`<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 17v4"/><path d="M8 21h8"/>`),
 			sparkle:  parse(`<path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/>`),
 			phone:    parse(`<rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M11 18h2"/>`),
+			terminal: parse(`<rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h5"/>`),
 			screen:   parse(`<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/>`),
 			shield:   parse(`<path d="M12 3 4.5 6.5v5.2c0 4.6 3.1 8.4 7.5 9.8 4.4-1.4 7.5-5.2 7.5-9.8V6.5L12 3Z"/><path d="m9.2 12.2 1.9 1.9 3.7-3.9"/>`),
 			globe:    parse(`<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a13.5 13.5 0 0 1 0 18"/><path d="M12 3a13.5 13.5 0 0 0 0 18"/>`),

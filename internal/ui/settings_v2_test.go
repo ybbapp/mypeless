@@ -603,7 +603,7 @@ func TestSettingsCrossNavigation(t *testing.T) {
 	if err := tt.Click("Use LLM Qwen3.5-4B-MLX-4bit"); err != nil {
 		t.Fatal(err)
 	}
-	syncClick(t, tt, "Save Settings")
+	syncClick(t, tt, "保存设置")
 	waitFor(t, tt, "oMLX polish model applied and synced to Card 2", func() bool {
 		saved := ctrl.Snapshot().Settings.LLM
 		return saved.Provider == "omlx" &&
@@ -674,7 +674,7 @@ func TestSettingsV2SenseVoiceLocalLLMPitfallWarning(t *testing.T) {
 	if err := tt.Click("SenseVoiceSmall"); err != nil {
 		t.Fatal(err)
 	}
-	syncClick(t, tt, "Save Settings")
+	syncClick(t, tt, "保存设置")
 	waitFor(t, tt, "model applied", func() bool { return ctrl.Snapshot().Settings.STT.Model == "SenseVoiceSmall" })
 	syncClick(t, tt, "AI 润色与模型")
 	waitFor(t, tt, "SenseVoice + local oMLX pitfall warning shown", func() bool {
@@ -844,7 +844,7 @@ func TestSettingsV2PricingSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "prices refreshed", func() bool { return tt.HasText("已缓存 1820 个模型价格") })
-	if err := tt.Click("Save Settings"); err != nil {
+	if err := tt.Click("保存设置"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "price source persisted", func() bool {
@@ -1153,7 +1153,7 @@ func TestSettingsV2ScheduledMaintenanceAndLaunchMode(t *testing.T) {
 	if err := tt.Click("每 3 天"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.Click("Save Settings"); err != nil {
+	if err := tt.Click("保存设置"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "every_3_days persisted", func() bool {
@@ -1175,7 +1175,7 @@ func TestSettingsV2ScheduledMaintenanceAndLaunchMode(t *testing.T) {
 	if err := tt.Click("周二"); err != nil {
 		t.Fatal(err)
 	}
-	if err := tt.Click("Save Settings"); err != nil {
+	if err := tt.Click("保存设置"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "weekly persisted", func() bool {
@@ -1216,7 +1216,7 @@ func TestSettingsV2ScheduledMaintenanceAndLaunchMode(t *testing.T) {
 	})
 
 	// Save and verify AgentCLI.LaunchMode == "terminal".
-	if err := tt.Click("Save Settings"); err != nil {
+	if err := tt.Click("保存设置"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "launchMode terminal persisted", func() bool {
@@ -1329,7 +1329,7 @@ func TestSettingsLaunchHidesWindowAndTrayRecovery(t *testing.T) {
 	waitFor(t, tt, "hidden entry warning", func() bool {
 		return tt.HasText("主窗口和菜单栏图标都会隐藏") && tt.HasText("你有未保存的更改")
 	})
-	if err := tt.Click("Save Settings"); err != nil {
+	if err := tt.Click("保存设置"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "launch flags persisted", func() bool {

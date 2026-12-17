@@ -88,9 +88,9 @@ export function extractDroppedFiles(dataTransfer, now = new Date()) {
 export function formatFileDropError(code = '') {
   switch (String(code || '')) {
     case 'remote_disabled':
-      return '请在 Mac 端开启「允许局域网手机遥控」';
+      return '请在电脑端开启「允许局域网手机遥控」';
     case 'accessibility_required':
-      return '请在 Mac 开启辅助功能权限后再发送';
+      return '请在电脑开启辅助功能权限后再发送';
     case 'file_too_large':
       return '单个文件不能超过 25 MB';
     case 'empty_file':
@@ -99,9 +99,9 @@ export function formatFileDropError(code = '') {
     case 'size_mismatch':
       return '传输校验失败，请重试';
     case 'channel_unavailable':
-      return '当前连接暂不支持文件直传，请重连或更新 Mac 客户端';
+      return '当前连接暂不支持文件直传，请重连或更新电脑客户端';
     case 'disconnected':
-      return '请先连接 Mac 再拖入文件';
+      return '请先连接电脑再拖入文件';
     case 'timeout':
       return '发送超时，请确认局域网连接正常';
     default:

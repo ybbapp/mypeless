@@ -89,7 +89,7 @@
           </svg>
         </span>
         <div class="pair-hero-copy">
-          <h2 id="pair-heading" class="section-heading pair-title">扫码连接 Mac</h2>
+          <h2 id="pair-heading" class="section-heading pair-title">扫码连接电脑</h2>
           <p class="setting-desc">同一 Wi-Fi 下扫码即可直连，语音、触控与画面均在局域网内传输。</p>
         </div>
       </div>
@@ -102,7 +102,7 @@
 
       <section id="saved-hosts" class="saved-hosts" aria-labelledby="saved-hosts-heading" hidden>
         <div class="saved-hosts-header">
-          <h3 id="saved-hosts-heading" class="saved-hosts-title">已连接过的 Mac</h3>
+          <h3 id="saved-hosts-heading" class="saved-hosts-title">已连接过的电脑</h3>
         </div>
         <div id="saved-hosts-list" class="saved-hosts-list" role="list"></div>
       </section>
@@ -145,15 +145,15 @@
 
       <details class="link-fallback">
         <summary class="link-fallback-summary">
-          <span>或者粘贴从 Mac 复制的连接链接</span>
+          <span>或者粘贴从电脑复制的连接链接</span>
           <svg class="link-fallback-chevron" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="m6 8 4 4 4-4"/>
           </svg>
         </summary>
         <form id="pair-form" class="link-fallback-form" novalidate>
           <div class="field-group">
-            <label class="sr-only" for="code">从 Mac 复制的连接链接</label>
-            <input id="code" class="code-input" type="text" inputmode="url" required autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="粘贴从 Mac 复制的完整连接链接">
+            <label class="sr-only" for="code">从电脑复制的连接链接</label>
+            <input id="code" class="code-input" type="text" inputmode="url" required autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" placeholder="粘贴从电脑复制的完整连接链接">
             <p id="pair-error" class="field-error" role="alert" hidden></p>
           </div>
           <button type="submit" class="btn btn-primary btn-block">进入并自动连接</button>
@@ -256,7 +256,7 @@
           <div class="topbar-identity">
             <button id="topbar-device-btn" type="button" class="topbar-device-btn" aria-haspopup="true" aria-expanded="false" aria-controls="device-switcher" title="切换已保存设备">
               <span class="topbar-dot" id="topbar-dot" aria-hidden="true"></span>
-              <span class="topbar-host" id="topbar-host">已连接 Mac</span>
+              <span class="topbar-host" id="topbar-host">已连接电脑</span>
               <svg class="topbar-device-chevron" viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="m6 8 4 4 4-4"/>
               </svg>
@@ -377,8 +377,8 @@
         <!-- Compact Mac Screen Preview (auto-collapses in system PiP) -->
         <div id="screen-slot" class="screen-slot" data-visible="false" aria-hidden="true">
           <div class="screen-slot-inner">
-            <section class="screen-card" id="screen-card" aria-label="Mac 桌面预览">
-              <div class="screen-stage" id="screen-stage" data-loading="true" tabindex="0" role="group" aria-label="Mac 桌面预览，滚轮或双指缩放">
+            <section class="screen-card" id="screen-card" aria-label="电脑桌面预览">
+              <div class="screen-stage" id="screen-stage" data-loading="true" tabindex="0" role="group" aria-label="电脑桌面预览，滚轮或双指缩放">
                 <video id="screen-video" class="screen-video" autoplay playsinline muted></video>
                 <div class="screen-overlay-top">
                   <div class="screen-pill" id="screen-pill" data-state="connecting">
@@ -485,7 +485,7 @@
         <section class="remote-deck" aria-label="快捷控制区">
           <div id="apps-bar" class="apps-bar" aria-label="快捷切换应用">
             <div id="apps-list" class="apps-list" role="list"></div>
-            <span id="apps-empty" class="apps-empty">等待 Mac 同步常用应用…</span>
+            <span id="apps-empty" class="apps-empty">等待电脑同步常用应用…</span>
           </div>
 
           <div class="micro-strip" id="micro-strip" data-expanded="none" aria-label="快捷工具与折叠控制">
@@ -647,17 +647,17 @@
             </div>
           </div>
           <div class="kbd-composer" id="kbd-composer">
-            <label class="sr-only" for="kbd-input">向 Mac 输入文字或快捷键</label>
+            <label class="sr-only" for="kbd-input">向电脑输入文字或快捷键</label>
             <div class="kbd-input-wrap" id="kbd-input-wrap" data-replicated-value="">
-              <textarea id="kbd-input" class="kbd-input" rows="3" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="enter" placeholder="输入文字发送到 Mac，或配合上方 ⌘⌥⌃⇧ 发送快捷键…"></textarea>
+              <textarea id="kbd-input" class="kbd-input" rows="3" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="enter" placeholder="输入文字发送到电脑，或配合上方 ⌘⌥⌃⇧ 发送快捷键…"></textarea>
             </div>
             <div class="kbd-composer-actions" role="group" aria-label="附件与发送">
-              <button id="kbd-attach-btn" type="button" class="kbd-attach-btn" aria-label="发送图片或文件到 Mac 输入框" title="发送图片或文件">
+              <button id="kbd-attach-btn" type="button" class="kbd-attach-btn" aria-label="发送图片或文件到电脑输入框" title="发送图片或文件">
                 <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
                 </svg>
               </button>
-              <button id="kbd-send-btn" type="button" class="kbd-send-btn" data-empty="true" disabled aria-label="发送文字到 Mac" title="发送（⌘/Ctrl + Enter）">
+              <button id="kbd-send-btn" type="button" class="kbd-send-btn" data-empty="true" disabled aria-label="发送文字到电脑" title="发送（⌘/Ctrl + Enter）">
                 <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <line x1="12" y1="19" x2="12" y2="5"/>
                   <polyline points="6 11 12 5 18 11"/>
@@ -794,7 +794,7 @@
         <polyline points="17 8 12 3 7 8"/>
         <line x1="12" y1="3" x2="12" y2="15"/>
       </svg>
-      <p id="drop-title" class="drop-title">松手发送到 Mac 输入框</p>
+      <p id="drop-title" class="drop-title">松手发送到电脑输入框</p>
       <p id="drop-subtitle" class="drop-subtitle">支持 iOS 截图悬浮窗、相册图片与文件（局域网直传，单文件最大 25 MB）</p>
     </div>
   </div>

@@ -170,7 +170,7 @@ func renderMicMonitorPanel(s *appState, lang domain.Language, deviceIDFn func() 
 				}
 				return t(s.tr, lang, "settings.micTestStart")
 			}).
-				Label("Test Microphone").
+				Label(s.TPeek("accessibility.testMic")).
 				Disabled(func() bool {
 					return !s.micTesting.Get() && (!s.audioDevsLoaded.Get() || len(s.audioDevs.Get()) == 0)
 				}).

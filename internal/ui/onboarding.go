@@ -198,6 +198,7 @@ func renderOnboardingFlow(s *appState, lang domain.Language) {
 		})
 		mygoui.DynamicOn(step.Get, func(index int) {
 			success := mygoui.NewSignal(false)
+			noAgent := mygoui.NewSignal(false)
 			ready := func() bool {
 				st := s.permStatus.Get()
 				return st.Microphone == domain.PermissionGranted && (!needsSpeech(s.settingsDraft.Get().STT.Provider) || st.SpeechRecognition == domain.PermissionGranted)
@@ -212,7 +213,7 @@ func renderOnboardingFlow(s *appState, lang domain.Language) {
 						case 1:
 							renderTrial(s, lang, success)
 						case 2:
-							renderSetupActions(s, lang)
+							renderSetupActions(s, lang, noAgent)
 						}
 					})
 				})
@@ -227,9 +228,13 @@ func renderOnboardingFlow(s *appState, lang domain.Language) {
 				case 0:
 					mygoui.Show(ready, func() { mygoui.PrimaryButton(label("intro.start")).OnClick(next) }, func() { mygoui.Button(label("intro.skip")).OnClick(func() { step.Set(2) }) })
 				case 1:
-					mygoui.Show(success, func() { mygoui.PrimaryButton(label("permissions.guide.done")).OnClick(next) }, func() { mygoui.Button(label("trial.skip")).OnClick(next) })
+					mygoui.Show(success, func() { mygoui.PrimaryButton(label("onboarding.layout.next")).OnClick(next) }, func() { mygoui.Button(label("trial.skip")).OnClick(next) })
 				case 2:
-					mygoui.Button(label("setup.defaults")).Disabled(s.syncBusy.Get).OnClick(finish)
+					mygoui.Show(noAgent.Get, func() {
+						mygoui.PrimaryButton(label("setup.defaults")).Disabled(s.syncBusy.Get).OnClick(finish)
+					}, func() {
+						mygoui.Button(label("setup.defaults")).Disabled(s.syncBusy.Get).OnClick(finish)
+					})
 				}
 			})
 		})

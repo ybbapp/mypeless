@@ -59,7 +59,7 @@ func (s *appState) handoff(lang domain.Language, provider string, copyOnly bool)
 	})
 }
 
-func renderSetupActions(s *appState, lang domain.Language) {
+func renderSetupActions(s *appState, lang domain.Language, noAgent *mygoui.Signal[bool]) {
 	ctx, cancel := context.WithCancel(s.ctx)
 	mygoui.OnCleanup(cancel)
 	detected := mygoui.NewSignal((*agentcli.Detection)(nil))
@@ -71,6 +71,10 @@ func renderSetupActions(s *appState, lang domain.Language) {
 		}
 		s.post(func() {
 			if ctx.Err() == nil {
+				if len(d.Available) == 0 && d.Active != nil && d.Active.Installed {
+					d.Available = []agentcli.DetectedAgent{*d.Active}
+				}
+				noAgent.Set(len(d.Available) == 0)
 				detected.Set(&d)
 			}
 		})
@@ -84,9 +88,6 @@ func renderSetupActions(s *appState, lang domain.Language) {
 				return
 			}
 			agents := d.Available
-			if len(agents) == 0 && d.Active != nil && d.Active.Installed {
-				agents = []agentcli.DetectedAgent{*d.Active}
-			}
 			preferred := 0
 			if d.Active != nil {
 				for i, agent := range agents {
@@ -141,6 +142,31 @@ type setupReviewer interface {
 	Cancel(string)
 }
 
+func setupSummary(parts ...string) string {
+	var fields []string
+	for _, part := range parts {
+		if value := strings.TrimSpace(part); value != "" {
+			fields = append(fields, value)
+		}
+	}
+	if len(fields) == 0 {
+		return "—"
+	}
+	return strings.Join(fields, " · ")
+}
+
+func (s *appState) setupValue(value any) string {
+	switch value {
+	case nil:
+		return "—"
+	case true:
+		return s.TPeek("setup.enabled")
+	case false:
+		return s.TPeek("setup.disabled")
+	}
+	return setupSummary(fmt.Sprint(value))
+}
+
 func renderSetupReview(s *appState) {
 	service, ok := s.opts.Setup.(setupReviewer)
 	if !ok {
@@ -178,14 +204,22 @@ func renderSetupReview(s *appState) {
 			return
 		}
 		open := mygoui.NewSignal(true)
+		confirmed := false
+		watchChange(open.Get, func(visible bool) {
+			if !visible && !confirmed {
+				service.Cancel(sid)
+			}
+		})
 		mygoui.Dialog(open, func(panel mygoui.Element) {
 			panel.Style(style.Width(540), style.Padding(22), style.Gap(12))
 			mygoui.Text(s.TPeek("setup.title")).Style(sectionTitleStyle)
-			mygoui.Text(s.TPeek("setup.review", values.STT.Provider, values.STT.BaseURL, values.STT.Model, values.LLM.Provider, values.LLM.BaseURL, values.LLM.Model))
+			mygoui.Text(s.TPeek("setup.review",
+				setupSummary(string(values.STT.Provider), values.STT.BaseURL, values.STT.Model),
+				setupSummary(values.LLM.Provider, values.LLM.BaseURL, values.LLM.Model)))
 			mygoui.ScrollView().Style(style.Height(168), style.Width(style.Fill)).Children(func() {
 				mygoui.Column().Style(style.Gap(6)).Children(func() {
 					for _, change := range plan.Changes {
-						mygoui.Text(fmt.Sprintf("%s   %v → %v", change.Key, change.Before, change.After))
+						mygoui.Text(fmt.Sprintf("%s · %s → %s", s.TPeek("setup.field."+change.Key), s.setupValue(change.Before), s.setupValue(change.After)))
 					}
 					if len(plan.Risks) > 0 {
 						mygoui.Text(s.TPeek("setup.risks"))
@@ -196,19 +230,20 @@ func renderSetupReview(s *appState) {
 			needSTT := slices.Contains(plan.Dependencies, "stt_key")
 			needLLM := slices.Contains(plan.Dependencies, "llm_key")
 			if needSTT {
-				mygoui.TextInput(sttKey).Password(true).Placeholder("STT " + s.TPeek("settings.apiKey")).Label("STT " + s.TPeek("settings.apiKey"))
+				mygoui.TextInput(sttKey).Password(true).Placeholder(s.TPeek("setup.sttKey")).Label(s.TPeek("setup.sttKey"))
 			}
 			if needLLM {
-				mygoui.TextInput(llmKey).Password(true).Placeholder("LLM " + s.TPeek("settings.apiKey")).Label("LLM " + s.TPeek("settings.apiKey"))
+				mygoui.TextInput(llmKey).Password(true).Placeholder(s.TPeek("setup.llmKey")).Label(s.TPeek("setup.llmKey"))
 			}
 			mygoui.Row().Style(style.Gap(10)).Children(func() {
-				mygoui.Button(s.TPeek("common.cancel")).OnClick(func() { service.Cancel(sid) })
+				mygoui.Button(s.TPeek("common.cancel")).OnClick(func() { open.Set(false) })
 				mygoui.PrimaryButton(s.TPeek("setup.confirm")).Disabled(func() bool {
 					return needSTT && strings.TrimSpace(sttKey.Get()) == "" || needLLM && strings.TrimSpace(llmKey.Get()) == ""
 				}).OnClick(func() {
 					speech, language := sttKey.Peek(), llmKey.Peek()
 					sttKey.Set("")
 					llmKey.Set("")
+					confirmed = true
 					open.Set(false)
 					s.runAsync(func() { service.ConfirmSetup(s.ctx, sid, id, speech, language) })
 				})

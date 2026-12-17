@@ -400,7 +400,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             var title = "自动"
             var detail = "局域网优先 · 低延迟优先"
             if let index {
-                title = hosts[index]["hostName"] as? String ?? "Mac"
+                title = hosts[index]["hostName"] as? String ?? "电脑"
                 if let r = routes.first(where: { $0.index == index }) {
                     detail = (r.local ? "局域网" : "远程") + " · \(r.milliseconds) ms" +
                         (r.ai == nil ? " · AI 未知" : r.ai == true ? " · AI" : " · 未配置 AI")
@@ -575,14 +575,14 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let needsGuide = !hasFullAccess || hosts.isEmpty || (fallback && phase == .idle)
         attention = needsGuide || (!waiting && pending == nil && phase == .idle && message != nil)
         let label = (host ?? choice.map { hosts[$0] })?["hostName"] as? String
-        name.text = hosts.isEmpty ? "Mypeless" : (choice == nil ? "自动" + (label.map { " · " + $0 } ?? "") : label ?? "Mac")
+        name.text = hosts.isEmpty ? "Mypeless" : (choice == nil ? "自动" + (label.map { " · " + $0 } ?? "") : label ?? "电脑")
         chevron.isHidden = hosts.isEmpty || phase != .idle
         status.text = pending != nil ? "待插入" : message ?? statusTitle(recording: recording, needsGuide: needsGuide)
         header.accessibilityLabel = [name.text, status.text].compactMap { $0 }.joined(separator: "，")
         status.textColor = attention ? Palette.warning : Palette.secondary
         guide.setImage(UIImage(systemName: fallback ? "mic.fill" : hasFullAccess ? "desktopcomputer" : "lock.fill"), for: .normal)
         guide.setTitle("  打开主 App", for: .normal)
-        guide.accessibilityLabel = !hasFullAccess ? "打开主 App，键盘需完全访问" : host == nil ? "打开主 App 选择 Mac" : "打开主 App 录音"
+        guide.accessibilityLabel = !hasFullAccess ? "打开主 App，键盘需完全访问" : host == nil ? "打开主 App 选择电脑" : "打开主 App 录音"
         guide.isHidden = !needsGuide
         voice.isHidden = needsGuide
         wave.isHidden = !recording || (web == nil && sharedID == nil)
@@ -640,7 +640,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
         if needsGuide {
             setPreview(!hasFullAccess ? "开启完全访问后，本键盘即可直接语音输入，并在原输入框安全预览与替换文字。"
-                        : host == nil ? "请先打开主 App 并选择一台 Mac，再返回键盘开始语音输入。"
+                        : host == nil ? "请先打开主 App 并选择一台电脑，再返回键盘开始语音输入。"
                         : "本机录音暂不可用，可点按主操作打开主 App 录音。", tone: .placeholder)
             return
         }
@@ -658,7 +658,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             return
         }
         if phase == .opening {
-            setPreview(message ?? "正在连接 Mac…", tone: .placeholder)
+            setPreview(message ?? "正在连接电脑…", tone: .placeholder)
             return
         }
         if phase == .processing {
@@ -880,7 +880,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         generation += 1
         let current = generation, context = origin
         phase = .processing
-        render(text == nil ? "Mac 转写中…" : "AI 润色中…")
+        render(text == nil ? "电脑转写中…" : "AI 润色中…")
         // Show partial output only in the keyboard. Never delete host text
         // until the final response arrives and the cursor still matches.
         var draft = ""
@@ -896,7 +896,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             self.retry?.invalidate()
             self.refreshRoutes()
             guard self.hasFullAccess else { self.reject(); return }
-            guard let result else { self.fail("请检查 Mac 连接"); return }
+            guard let result else { self.fail("请检查电脑连接"); return }
             if let text {
                 guard let context, context == self.fingerprint, text == self.polishSource else {
                     self.fail("光标已变，未替换")
@@ -988,13 +988,13 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         feedbackMessage = nil
         fallback = false
         // A tap during initial discovery must still try the shared mic first.
-        if host == nil, discovery != nil { render("正在寻找 Mac…"); return }
+        if host == nil, discovery != nil { render("正在寻找电脑…"); return }
         beginCapture()
     }
 
     private func beginCapture() {
         guard let host else { beginLocalCapture(); return }
-        render("正在连接 Mac…")
+        render("正在连接电脑…")
         let current = generation
         IMECompute().shared(host, "start", done: { [weak self] result in
             let id = result?["sessionId"] as? String

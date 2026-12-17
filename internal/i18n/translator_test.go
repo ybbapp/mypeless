@@ -67,3 +67,21 @@ func TestCapsulePhaseMessages(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIDiagnosticsNameSettingsPages(t *testing.T) {
+	for _, lang := range []domain.Language{domain.LanguageChinese, domain.LanguageEnglish} {
+		for check, pages := range map[string][]string{
+			"llm_missing":  {"nav.polish"},
+			"omlx_missing": {"nav.sound"},
+			"omlx_config":  {"nav.sound"},
+			"missing_key":  {"nav.sound", "nav.polish"},
+		} {
+			message := T(lang, "cli.check."+check)
+			for _, page := range pages {
+				if !strings.Contains(message, T(lang, page)) {
+					t.Errorf("%s should link to %s: %s", check, page, message)
+				}
+			}
+		}
+	}
+}

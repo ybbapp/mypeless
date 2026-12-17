@@ -760,7 +760,7 @@ func TestSettingsOMLXModelDownloadsSwitchingAndTestStatus(t *testing.T) {
 	if ctrl.Snapshot().Settings.STT.Model == "SenseVoiceSmall" {
 		t.Fatal("model changed before save")
 	}
-	syncClick(t, tt, "Save Settings")
+	syncClick(t, tt, "保存设置")
 	waitFor(t, tt, "save model switch", func() bool {
 		ctrl.mu.Lock()
 		defer ctrl.mu.Unlock()
@@ -778,7 +778,7 @@ func TestSettingsOMLXModelDownloadsSwitchingAndTestStatus(t *testing.T) {
 	if err := tt.Click("GLM-ASR-Nano-2512-8bit"); err != nil {
 		t.Fatal(err)
 	}
-	syncClick(t, tt, "Save Settings")
+	syncClick(t, tt, "保存设置")
 	waitFor(t, tt, "other downloaded model saved", func() bool {
 		ctrl.mu.Lock()
 		defer ctrl.mu.Unlock()

@@ -4,13 +4,13 @@ export const SCREEN_CONNECT_TIMEOUT_MS = 5000;
 export const SCREEN_PIP_TRANSITION_MS = 600;
 export const PEER_VIDEO_FALLBACK_MS = 2500;
 export const SCREEN_PERMISSION_HELP_TEXT =
-  '请在 Mac「系统设置 → 隐私与安全性 → 录屏与系统录音」中允许 Mypeless，然后点重试';
+  '请在电脑「系统设置 → 隐私与安全性 → 录屏与系统录音」中允许 Mypeless，然后点重试';
 export const SCREEN_UNAVAILABLE_TEXT =
-  '当前 Mac 暂不支持桌面画面，请确认 Mac 端已开启并更新至支持版本';
+  '当前电脑暂不支持桌面画面，请确认电脑端已开启并更新至支持版本';
 export const SCREEN_CONNECT_TIMEOUT_TEXT =
   '桌面画面连接超时，请检查局域网连接后重试';
 export const SCREEN_REMOTE_DISABLED_TEXT =
-  'Mac 端已关闭手机远控，开启后可点击重试';
+  '电脑端已关闭手机远控，开启后可点击重试';
 
 const SCREEN_ACTION_SET = new Set(SCREEN_ACTIONS);
 
@@ -877,7 +877,7 @@ export function applyVideoAspectStage({
   stage.dataset.height = String(fit?.height ?? vh);
   stage.setAttribute(
     'aria-label',
-    `Mac 桌面预览，${formatScreenZoomLabel(stage.dataset.scale || 1)}，画面比例 ${vw}×${vh}`,
+    `电脑桌面预览，${formatScreenZoomLabel(stage.dataset.scale || 1)}，画面比例 ${vw}×${vh}`,
   );
   return { width: vw, height: vh, fit, aspect: vw / vh, band };
 }

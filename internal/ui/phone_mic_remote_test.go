@@ -251,7 +251,7 @@ func TestPhoneMicRemoteToggleAndAccessibilityPrompt(t *testing.T) {
 		})
 
 		// Saving Settings now persists AutoPolish=false while keeping DisablePhoneRemote=true.
-		if err := tt.Click("Save Settings"); err != nil {
+		if err := tt.Click("保存设置"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "saving settings preserves DisablePhoneRemote=true and saves AutoPolish=false", func() bool {

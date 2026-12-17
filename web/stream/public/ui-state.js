@@ -1340,7 +1340,7 @@ export function formatHostInfo(info, { remoteIP = '' } = {}) {
   const host = sanitizeHostName(info.hostName);
   const ip = resolveConnectedHostIP(info, { remoteIP });
   const details = [host, ip].filter(Boolean).join(' · ');
-  return details ? `已连接 Mac：${details}` : '';
+  return details ? `已连接电脑：${details}` : '';
 }
 
 const NON_AUTO_RECONNECT_PHASES = new Set([
@@ -1460,7 +1460,7 @@ export function deriveViewModel({
   if (phase === 'waiting') {
     return {
       tone: muted ? 'muted' : 'waiting',
-      statusLabel: muted ? '已静音' : '等待 Mac 开启',
+      statusLabel: muted ? '已静音' : '等待电脑开启',
       showPrimaryAction: false,
       primaryLabel: '连接麦克风',
       primaryDisabled: false,
@@ -1514,7 +1514,7 @@ export function deriveViewModel({
   if (phase === 'access-pending') {
     return {
       tone: 'warn',
-      statusLabel: '等待 Mac 批准',
+      statusLabel: '等待电脑批准',
       showPrimaryAction: true,
       primaryLabel: '重新连接',
       primaryDisabled: false,
@@ -1550,7 +1550,7 @@ export function deriveViewModel({
   if (phase === 'access-kicked') {
     return {
       tone: 'warn',
-      statusLabel: '已被 Mac 断开',
+      statusLabel: '已被电脑断开',
       showPrimaryAction: true,
       primaryLabel: '重新连接',
       primaryDisabled: false,

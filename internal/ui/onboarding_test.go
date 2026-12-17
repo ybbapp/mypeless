@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"image/color"
 	"strings"
 	"testing"
 	"time"
@@ -121,7 +122,7 @@ func TestOnboardingFlowAndSkip(t *testing.T) {
 	if len(clip) != 1 || clip[0] != "Tomorrow at three" {
 		t.Fatal(clip)
 	}
-	syncClick(t, tt, "Continue")
+	syncClick(t, tt, "Next")
 	waitFor(t, tt, "copy fallback", func() bool { return tt.HasText("Copy Setup Instructions") && !tt.HasText("Start Guided Setup") })
 	syncClick(t, tt, "Copy Setup Instructions")
 	waitFor(t, tt, "home", func() bool {
@@ -213,4 +214,48 @@ func TestHoldTrialAndPermissionProbe(t *testing.T) {
 	tt.ReleaseButton(button.Center(), 0)
 	waitFor(t, tt, "release transcribes", func() bool { return tt.HasText("Tomorrow at three") })
 	assertNoReactiveBugs(t, tt)
+}
+
+func TestChineseTrialNextAndDefaults(t *testing.T) {
+	ctrl := newFakeController(false)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	tt := mygoui.NewTester(NewMainView(trialFake{ctrl}, &i18n.Translator{}, newTestOptions(ctrl, PageHome, nil)), 980, 680)
+	advanceOnboardingSplash(t, tt)
+	// Compare the fill with the known primary action using the same theme.
+	buttonFill := func(label string) color.RGBA {
+		tt.MoveTo(mygoui.Point{X: 10, Y: 10})
+		tt.Advance(300 * time.Millisecond)
+		bounds, ok := tt.Find(label)
+		if !ok {
+			t.Fatal(label, tt.Texts())
+		}
+		return tt.Image().RGBAAt(int(bounds.X)+6, int(bounds.Y+bounds.H/2))
+	}
+	primary := buttonFill("开始试说")
+	syncClick(t, tt, "开始试说")
+	syncClick(t, tt, "点击或按住说话")
+	waitFor(t, tt, "preview", func() bool { return tt.HasExactText("Tomorrow") })
+	syncClick(t, tt, "停止并识别")
+	waitFor(t, tt, "next", func() bool { return tt.HasText("下一步") })
+	syncClick(t, tt, "下一步")
+	waitFor(t, tt, "no assistant", func() bool { return tt.HasText("复制配置指令") })
+	if got := buttonFill("先用默认设置，直接开始"); got != primary {
+		t.Fatalf("defaults fill %v, want primary %v without a local assistant", got, primary)
+	}
+	syncClick(t, tt, "先用默认设置，直接开始")
+	waitFor(t, tt, "home", func() bool { return tt.HasText("当前配置") })
+}
+
+func TestTrialNoMicrophoneActions(t *testing.T) {
+	ctrl := newFakeController(false)
+	ctrl.devices = nil
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageHome, nil)), 860, 580)
+	advanceOnboardingSplash(t, tt)
+	syncClick(t, tt, "Try Dictation")
+	waitFor(t, tt, "audio devices", func() bool { return tt.HasText("Sound Settings") })
+	sound, ok := tt.Find("Sound Settings")
+	refresh, found := tt.Find("Refresh")
+	if !ok || !found || sound.Y != refresh.Y || sound.X+sound.W > refresh.X {
+		t.Fatal(sound, refresh)
+	}
 }

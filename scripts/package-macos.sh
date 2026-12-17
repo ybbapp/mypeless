@@ -199,13 +199,6 @@ if [[ "$sign_identity" != "-" ]]; then
     codesign --force --timestamp --sign "$sign_identity" "$dmg"
 fi
 
-update_archive="$package_dir/mypeless-${version}-darwin-${arch}.tar.gz"
-update_manifest="$package_dir/update-darwin-${arch}.json"
-if [[ -n "${MYGO_UPDATER_PRIVATE_KEY:-}" && -f "$update_manifest" ]]; then
-    COPYFILE_DISABLE=1 tar -C "$package_dir" -czf "$update_archive" Mypeless.app
-    go run scripts/sign-update-manifest.go "$update_manifest" "$update_archive" mygo.json
-fi
-
 codesign --verify --deep --strict --verbose=2 "$app"
 sign_info=$(codesign -dvvv "$app" 2>&1)
 if [[ "${ALLOW_ADHOC_SIGN:-0}" != "1" ]]; then
@@ -270,6 +263,10 @@ if [[ "$NOTARIZE" == "1" ]]; then
         fi
         exit 1
     fi
+    # The submitted DMG contains this exact signed app. Attach its ticket
+    # before creating either standalone archive for offline installation.
+    xcrun stapler staple "$app"
+    xcrun stapler validate "$app"
     xcrun stapler staple "$dmg"
     xcrun stapler validate "$dmg"
     spctl -a -vv --type open "$dmg"
@@ -302,6 +299,13 @@ otool -L "$executable" | awk '
     NR > 1 && $1 !~ /^\/(usr\/lib\/|System\/Library\/)/ { unexpected = 1 }
     END { if (unexpected) { print "Unexpected non-system dynamic library" > "/dev/stderr"; exit 1 } }
 '
+
+update_archive="$package_dir/mypeless-${version}-darwin-${arch}.tar.gz"
+update_manifest="$package_dir/update-darwin-${arch}.json"
+if [[ -n "${MYGO_UPDATER_PRIVATE_KEY:-}" && -f "$update_manifest" ]]; then
+    COPYFILE_DISABLE=1 tar -C "$package_dir" -czf "$update_archive" Mypeless.app
+    go run scripts/sign-update-manifest.go "$update_manifest" "$update_archive" mygo.json
+fi
 
 # Distribute the same signed bundle without a disk-image mount.
 ditto -c -k --keepParent "$app" "$stage/Mypeless.zip"

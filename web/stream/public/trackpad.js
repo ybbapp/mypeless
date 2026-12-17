@@ -943,8 +943,8 @@ export function createTrackpadController({
       const elapsed = time - downTime;
       mode = 'idle';
       resetMoveVelocity();
-      if (!cancelled && dist < tapMoveThresholdPx && elapsed <= tapMaxDurationMs) {
-        if (releasedDir && !wasBrakedCoast) {
+      if (!cancelled && !wasBrakedCoast && dist < tapMoveThresholdPx && elapsed <= tapMaxDurationMs) {
+        if (releasedDir) {
           dpadBurstUntil = time + resolvedDpadBurstMs;
           dpadCooldownUntil = -Infinity;
           clearDpadCooldownTimer();

@@ -50,6 +50,7 @@ func renderWritingOptions(s *appState, lang domain.Language) {
 }
 
 func renderOutputOptions(s *appState, lang domain.Language) {
+ mygoui.Text(s.TPeek("settings.outputOptions")).Style(sectionTitleStyle)
 	cfg := s.settingsDraft.Peek()
 	binding, _ := findHotkeyBinding(cfg.Hotkeys, domain.HotkeyTranslate)
 	shortcut := mygoui.NewSignal(bindingToKeyShortcut(binding))

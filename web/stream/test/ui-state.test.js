@@ -95,10 +95,10 @@ import {
 test('host-info formats the hostname and the first valid LAN IPv4 address', () => {
   assert.equal(formatHostInfo({
     type: 'host-info', hostName: ' 小明的 Mac.local ', localIPs: ['8.8.8.8', '192.168.1.10', '10.1.2.3'],
-  }), '已连接 Mac：小明的 Mac.local · 192.168.1.10');
-  assert.equal(formatHostInfo({ type: 'host-info', hostName: 'elm.local', localIPs: [] }), '已连接 Mac：elm.local');
+  }), '已连接电脑：小明的 Mac.local · 192.168.1.10');
+  assert.equal(formatHostInfo({ type: 'host-info', hostName: 'elm.local', localIPs: [] }), '已连接电脑：elm.local');
   for (const ip of ['10.1.2.3', '172.16.0.1', '172.31.0.1', '169.254.1.2']) {
-    assert.equal(formatHostInfo({ type: 'host-info', hostName: '', localIPs: [ip] }), `已连接 Mac：${ip}`);
+    assert.equal(formatHostInfo({ type: 'host-info', hostName: '', localIPs: [ip] }), `已连接电脑：${ip}`);
   }
 });
 
@@ -125,7 +125,7 @@ test('host-info prioritizes connectedIP over getStats remoteCandidate.address ov
       },
       { remoteIP: '192.168.1.88' },
     ),
-    '已连接 Mac：studio.local · 192.168.1.55',
+    '已连接电脑：studio.local · 192.168.1.55',
   );
 
   // 2. When connectedIP is absent or invalid, Web getStats remoteCandidate.address wins over localIPs[0].
@@ -139,7 +139,7 @@ test('host-info prioritizes connectedIP over getStats remoteCandidate.address ov
       },
       { remoteIP: '192.168.1.88' },
     ),
-    '已连接 Mac：studio.local · 192.168.1.88',
+    '已连接电脑：studio.local · 192.168.1.88',
   );
 
   // 3. When both connectedIP and remoteIP are missing/invalid (e.g. mDNS), falls back to first valid LAN IP or hostname-only.
@@ -152,7 +152,7 @@ test('host-info prioritizes connectedIP over getStats remoteCandidate.address ov
       },
       { remoteIP: 'abcd-1234.local' },
     ),
-    '已连接 Mac：studio.local · 192.168.1.10',
+    '已连接电脑：studio.local · 192.168.1.10',
   );
   assert.equal(
     formatHostInfo(
@@ -164,7 +164,7 @@ test('host-info prioritizes connectedIP over getStats remoteCandidate.address ov
       },
       { remoteIP: 'uuid.local' },
     ),
-    '已连接 Mac：studio.local',
+    '已连接电脑：studio.local',
   );
 
   // 4. extractSelectedRemoteLanIP reads selectedCandidatePair -> remoteCandidate.address (and legacy .ip), rejecting mDNS/non-LAN.
@@ -211,16 +211,16 @@ test('host-info prioritizes connectedIP over getStats remoteCandidate.address ov
     statusCard,
     oledHint,
   );
-  assert.equal(statusCard.textContent, '已连接 Mac：elm.local · 192.168.1.40');
-  assert.equal(oledHint.textContent, '已连接 Mac：elm.local · 192.168.1.40');
+  assert.equal(statusCard.textContent, '已连接电脑：elm.local · 192.168.1.40');
+  assert.equal(oledHint.textContent, '已连接电脑：elm.local · 192.168.1.40');
   renderConnectedHost(
     'connected',
     formatHostInfo({ type: 'host-info', hostName: 'elm.local', localIPs: ['10.0.0.1'], connectedIP: '192.168.1.77' }),
     statusCard,
     oledHint,
   );
-  assert.equal(statusCard.textContent, '已连接 Mac：elm.local · 192.168.1.77');
-  assert.equal(oledHint.textContent, '已连接 Mac：elm.local · 192.168.1.77');
+  assert.equal(statusCard.textContent, '已连接电脑：elm.local · 192.168.1.77');
+  assert.equal(oledHint.textContent, '已连接电脑：elm.local · 192.168.1.77');
 });
 
 test('deriveViewModel supports access-pending, access-denied, access-kicked, and room-busy terminal phases', () => {
@@ -245,7 +245,7 @@ test('status card and OLED show host info as text only while connected', () => {
   const text = formatHostInfo({ type: 'host-info', hostName: 'elm.local', localIPs: ['192.168.1.10'] });
   renderConnectedHost('connected', text, statusCard, oledHint);
   for (const target of [statusCard, oledHint]) {
-    assert.deepEqual(target, { textContent: '已连接 Mac：elm.local · 192.168.1.10', hidden: false });
+    assert.deepEqual(target, { textContent: '已连接电脑：elm.local · 192.168.1.10', hidden: false });
   }
   for (const [phase, hostText] of [['waiting', text], ['disconnected', text], ['connected', undefined]]) {
     renderConnectedHost(phase, hostText, statusCard, oledHint);
@@ -309,7 +309,7 @@ test('deriveViewModel enforces clear button labels across every connection state
   assert.equal(connecting.showDisconnect, true);
 
   const waiting = deriveViewModel({ phase: 'waiting', muted: false, hasConnectedOnce: true });
-  assert.equal(waiting.statusLabel, '等待 Mac 开启');
+  assert.equal(waiting.statusLabel, '等待电脑开启');
   assert.equal(waiting.showPrimaryAction, false);
   assert.equal(waiting.showLiveControls, true);
   assert.equal(waiting.muteLabel, '暂停静音');
@@ -907,12 +907,12 @@ test('public assets stay CSP-safe and preserve LAN-only protocol invariants', ()
 
   assert.match(html, /语音听写 · 触控遥控 · 桌面实时预览 · 同一 Wi-Fi 局域网直连/);
   assert.match(html, /<h1>Mypeless 移动遥控器<\/h1>/);
-  assert.match(html, /扫码连接 Mac/);
+  assert.match(html, /扫码连接电脑/);
   assert.match(html, /在电脑上打开 Mypeless → 首页 → 手机遥控/);
   assert.match(html, /用手机相机扫码，即可自动连接/);
-  assert.match(html, /或者粘贴从 Mac 复制的连接链接/);
+  assert.match(html, /或者粘贴从电脑复制的连接链接/);
   assert.match(html, /把当前网页加入书签或主屏幕，下次打开就会自动连接，不用再扫码/);
-  assert.match(signalingTest, /在 Mac 上打开 Mypeless/);
+  assert.match(signalingTest, /在电脑上打开 Mypeless/);
   assert.match(html, /id="cardinal-dpad"[^>]*role="switch"/);
   assert.doesNotMatch(html, /id="cardinal-dpad"[^>]*\bchecked\b/, 'cardinal dpad must default to unchecked');
   assert.match(html, /id="topbar-device-btn"/);
@@ -941,7 +941,7 @@ test('public assets stay CSP-safe and preserve LAN-only protocol invariants', ()
   assert.match(html, /<title>Mypeless · 局域网遥控与手机麦<\/title>/);
   assert.match(html, /id="saved-hosts"/);
   assert.match(html, /id="saved-hosts-list"/);
-  assert.match(html, /已连接过的 Mac/);
+  assert.match(html, /已连接过的电脑/);
   assert.match(html, /<meta\s+name="apple-mobile-web-app-status-bar-style"\s+content="black-translucent">/);
   assert.match(html, /支持全屏的浏览器进入黑屏会自动全屏；iPhone 建议将本页“添加到主屏幕”，打开即真全屏无地址栏，配合纯黑屏更省电/);
   assert.match(html, /保持屏幕常亮（防锁屏断麦）/);
@@ -1406,7 +1406,7 @@ test('worker routes / to index.html, /m and /mic to mic.html, and all referenced
     assert.equal(res.status, 200, path);
     assert.match(res.headers.get('Cache-Control') ?? '', /no-store/, `${path} must return no-store`);
     const body = await res.text();
-    assert.match(body, /扫码连接 Mac/, path);
+    assert.match(body, /扫码连接电脑/, path);
     assert.match(body, /在电脑上打开 Mypeless → 首页 → 手机遥控/, path);
     assert.match(body, new RegExp(`meta name="mypeless-web-version" content="${healthData.version.replace('.', '\\.')}"`), path);
     assert.match(body, new RegExp(`style\\.css\\?v=${healthData.version.replace('.', '\\.')}`), path);

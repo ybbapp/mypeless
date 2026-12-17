@@ -256,14 +256,14 @@ export function deriveRemoteBanner({
     return {
       visible: true,
       tone: 'disabled',
-      text: 'Mac 端已关闭手机遥控',
+      text: '电脑端已关闭手机遥控',
     };
   }
   if (!accessibility || errorCode === 'permission_required') {
     return {
       visible: true,
       tone: 'permission',
-      text: '请在 Mac 系统设置授予辅助功能权限',
+      text: '请在电脑系统设置授予辅助功能权限',
     };
   }
   return {
@@ -530,7 +530,7 @@ export function evaluateDictationClick({
       allowed: false,
       shouldUnmute: false,
       message: null,
-      notice: 'Mac 端已关闭手机遥控',
+      notice: '电脑端已关闭手机遥控',
     };
   }
   if (!controlReady) {

@@ -78,7 +78,7 @@ try {
   for (const path of ['/mic', '/m']) {
     const page = await fetch(new URL(path, base), { redirect: 'manual', signal: AbortSignal.timeout(timeout) });
     assert.equal(page.status, 200, path);
-    assert.match(await page.text(), /在 Mac 上打开 Mypeless → 首页 → 局域网手机麦/, path);
+    assert.match(await page.text(), /在电脑上打开 Mypeless → 首页 → 手机遥控/, path);
   }
   assert.equal(await handshakeStatus(endpoint('sender', 'invalid')), 400);
   assert.equal(await handshakeStatus(endpoint('unknown')), 400);

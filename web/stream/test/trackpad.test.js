@@ -347,9 +347,14 @@ test('right-edge 28px strip performs smooth single-finger vertical scroll respec
   assert.equal(moves.length, 1);
   assert.ok(moves[0].dx < 0);
 
-  // Quick tap inside the right edge still acts as a normal left click.
+  // The first tap stops the flick. The next one still clicks.
+  assert.equal(ctrl.isCoasting(), true);
   ctrl.pointerDown({ id: 4, x: 345, y: 200, time: 300, bounds: BOUNDS });
   ctrl.pointerUp({ id: 4, x: 345, y: 201, time: 360 });
+  sched.flushAll();
+  assert.deepEqual(clicks, []);
+  ctrl.pointerDown({ id: 5, x: 345, y: 200, time: 500, bounds: BOUNDS });
+  ctrl.pointerUp({ id: 5, x: 345, y: 201, time: 540 });
   sched.flushAll();
   assert.deepEqual(clicks, [{ button: 'left', count: 1 }]);
 });
@@ -602,6 +607,9 @@ test('braking active coasting blocks edge D-pad and arms 350ms short cooldown', 
   fakeNow = 180;
   ctrl.pointerUp({ id: 2, x: 166, y: 30, time: 180 });
   assert.equal(arrows.length, 0);
+
+  sched.flushAll();
+  assert.deepEqual(clicks, [], 'braking must not queue a delayed click');
 
   // Tap within 350ms brake cooldown (t=400 < 180 + 350 = 530ms) -> still blocked.
   fakeNow = 400;

@@ -11,27 +11,27 @@ export const ACCESS_ACTIONS = Object.freeze(['pending', 'blocked', 'denied', 'ki
 const ACCESS_COPY = Object.freeze({
   pending: Object.freeze({
     phase: 'access-pending',
-    detail: '等待 Mac 端批准此设备，请在 Mac 上点“批准”后点击重新连接',
+    detail: '等待电脑端批准此设备，请在电脑上点“批准”后点击重新连接',
   }),
   blocked: Object.freeze({
     phase: 'access-denied',
-    detail: '此设备已被 Mac 端拒绝或拉黑',
+    detail: '此设备已被电脑端拒绝或拉黑',
   }),
   denied: Object.freeze({
     phase: 'access-denied',
-    detail: '此设备已被 Mac 端拒绝或拉黑',
+    detail: '此设备已被电脑端拒绝或拉黑',
   }),
   kicked: Object.freeze({
     phase: 'access-kicked',
-    detail: 'Mac 端已断开此设备连接，如需继续请点击重新连接',
+    detail: '电脑端已断开此设备连接，如需继续请点击重新连接',
   }),
   busy: Object.freeze({
     phase: 'room-busy',
-    detail: '已有其他手机连接这台 Mac，请先断开另一台手机后再点击重新连接',
+    detail: '已有其他手机连接这台电脑，请先断开另一台手机后再点击重新连接',
   }),
   replaced: Object.freeze({
     phase: 'replaced',
-    detail: '已有另一个网页连上了你的 Mac，点下方「切回本页连接」可接管',
+    detail: '已有另一个网页连上了你的电脑，点下方「切回本页连接」可接管',
   }),
 });
 

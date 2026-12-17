@@ -162,17 +162,17 @@ test('Mac->Phone remote-state, remote-error, and apps messages sanitize untruste
   assert.deepEqual(deriveRemoteBanner({ enabled: false, accessibility: true }), {
     visible: true,
     tone: 'disabled',
-    text: 'Mac 端已关闭手机遥控',
+    text: '电脑端已关闭手机遥控',
   });
   assert.deepEqual(deriveRemoteBanner({ enabled: true, accessibility: false }), {
     visible: true,
     tone: 'permission',
-    text: '请在 Mac 系统设置授予辅助功能权限',
+    text: '请在电脑系统设置授予辅助功能权限',
   });
   assert.deepEqual(deriveRemoteBanner({ enabled: true, accessibility: true, errorCode: 'disabled' }), {
     visible: true,
     tone: 'disabled',
-    text: 'Mac 端已关闭手机遥控',
+    text: '电脑端已关闭手机遥控',
   });
   assert.deepEqual(deriveRemoteBanner({ enabled: true, accessibility: true, errorCode: null }), {
     visible: false,

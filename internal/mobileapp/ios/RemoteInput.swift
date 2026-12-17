@@ -499,8 +499,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             }
             return
         }
-        guard let config = loadIMEConfig() else { bridgeMessage("请先在设置中选择 Mac"); return }
-        let prompt = UIAlertController(title: "键盘语音输入", message: "将音频发送到已配对的 Mac 转写？", preferredStyle: .alert)
+        guard let config = loadIMEConfig() else { bridgeMessage("请先在设置中选择电脑"); return }
+        let prompt = UIAlertController(title: "键盘语音输入", message: "将音频发送到已配对的电脑转写？", preferredStyle: .alert)
         prompt.addAction(UIAlertAction(title: "取消", style: .cancel))
         prompt.addAction(UIAlertAction(title: "开始录音", style: .default) { _ in
             self.startBridge(root, config: config, context: "")
@@ -538,7 +538,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                     guard !audio.isEmpty else { self.bridgeMessage("未收到音频，请重试"); return }
                     IMECompute().send(config, audio: audio) { result in
                         guard let result, (try? IMEStore.save(["value": result, "context": context, "time": Date().timeIntervalSince1970], account: "result")) != nil else {
-                            self.bridgeMessage("语音处理失败，请检查 Mac 连接")
+                            self.bridgeMessage("语音处理失败，请检查电脑连接")
                             return
                         }
                         CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFNotificationName(IMEStore.resultNotification), nil, nil, true)

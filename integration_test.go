@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -472,5 +473,30 @@ func TestSetupOnlineNativeReview(t *testing.T) {
 				t.Fatal(status)
 			}
 		})
+	}
+}
+
+// Check the packaging order without a Developer ID or contacting Apple.
+func TestMacArchivesIncludeNotarizedApp(t *testing.T) {
+	script, err := os.ReadFile("scripts/package-macos.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	remaining := string(script)
+	for _, command := range []string{
+		`notarytool submit "$dmg"`,
+		`stapler staple "$app"`,
+		`stapler validate "$app"`,
+	} {
+		var found bool
+		_, remaining, found = strings.Cut(remaining, command)
+		if !found {
+			t.Fatalf("missing or out-of-order packaging step %s", command)
+		}
+	}
+	for _, archive := range []string{`-czf "$update_archive" Mypeless.app`, `ditto -c -k --keepParent "$app"`} {
+		if !strings.Contains(remaining, archive) {
+			t.Errorf("archive must follow ticket validation: %s", archive)
+		}
 	}
 }

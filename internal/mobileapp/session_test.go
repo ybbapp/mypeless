@@ -216,12 +216,13 @@ func TestPowerFollowsSessionNotBlackout(t *testing.T) {
 	if state := <-remote.power; !state.alive || state.callKit || state.screen || state.host != "elo.local" {
 		t.Fatal(state)
 	}
-	// Clicking the top-left keep-alive button on the main screen toggles CallKit directly.
+	// Background connection options live in settings.
 	view.Frame()
 	view.click("轻触唤醒")
-	view.click("标准保活")
+	view.click("设置")
+	view.click("通过通话保持连接 · 关")
 	if !remote.prefs.CallKitKeepAlive {
-		t.Fatal("expected 1-tap toggle to enable CallKitKeepAlive")
+		t.Fatal("expected settings toggle to enable CallKitKeepAlive")
 	}
 	if state := <-remote.power; !state.alive || !state.callKit {
 		t.Fatal(state)

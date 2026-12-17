@@ -236,6 +236,9 @@ func (remote *app) content() {
 					if remote.desktop.open {
 						remote.desktopViewport(false)
 					} else {
+						if remote.handset != nil {
+							remote.dynamic(remote.handset.banner)
+						}
 						remote.captionSlot()
 					}
 				})
@@ -398,7 +401,7 @@ func (remote *app) pairingPage() {
 			if remote.prefs.KeepAlive {
 				tip := "锁屏保持连接 · 断线自动重连"
 				if remote.prefs.CallKitKeepAlive {
-					tip = "灵动岛通话保活 · 断线自动重连"
+					tip = "通话期间保持连接 · 断线自动重连"
 				}
 				ui.Box().Style(s.Width(s.Fill), s.Padding(10, 12), s.Radius(14), s.Background(s.Palette.Surface), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 					ui.Text(tip).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(accent), s.TextAlign(s.Center))
@@ -455,11 +458,11 @@ func (remote *app) preferences() {
 		}
 	}
 	row(func() {
-		toggleBtn("后台保活", &remote.prefs.KeepAlive)
-		toggleBtn("通话通道保活 (CallKit)", &remote.prefs.CallKitKeepAlive)
+		toggleBtn("后台保持连接", &remote.prefs.KeepAlive)
+		toggleBtn("通过通话保持连接", &remote.prefs.CallKitKeepAlive)
 	})
 	row(func() {
-		toggleBtn("贴耳息屏近场收音", &remote.prefs.ProximityAudio)
+		toggleBtn("贴耳息屏收音", &remote.prefs.ProximityAudio)
 		toggleBtn("屏幕常亮", &remote.prefs.KeepScreenOn)
 	})
 	row(func() {
@@ -532,52 +535,11 @@ func (remote *app) autoBlackout() {
 }
 
 func (remote *app) sessionBar() {
-	if remote.handset != nil {
-		row(remote.handset.button)
-	}
 	context := ui.Current()
 	row(func() {
-		watch(remote, func() [3]bool {
-			return [3]bool{remote.prefs.KeepAlive, remote.prefs.CallKitKeepAlive, remote.powerFailed}
-		}, func() {
-			label := "保活已关"
-			callActive := false
-			if remote.prefs.KeepAlive {
-				label = "标准保活"
-				if remote.prefs.CallKitKeepAlive {
-					label = "通话保活"
-					callActive = true
-				}
-				if remote.powerFailed {
-					label = "保活异常"
-					callActive = false
-				}
-			}
-			keepFg := s.Palette.TextMuted
-			keepBg := s.Palette.Surface
-			if callActive {
-				keepFg = s.RGB(255, 255, 255)
-				keepBg = s.Hex("#16a34a")
-			}
-			ui.Row().Role(ui.RoleButton).Label(label).OnClick(func() {
-				if !remote.prefs.KeepAlive {
-					remote.prefs.KeepAlive = true
-					remote.prefs.CallKitKeepAlive = true
-				} else {
-					remote.prefs.CallKitKeepAlive = !remote.prefs.CallKitKeepAlive
-				}
-				remote.pad.haptic.Selection()
-				remote.savePreferences()
-			}).Style(
-				s.Grow(1), s.Basis(0), s.Height(36), s.Padding(0, 12), s.Gap(6),
-				s.Background(keepBg), s.Radius(12), s.Align(s.Center), s.Justify(s.Center),
-			).Children(func() {
-				ui.Box().Style(s.Width(18), s.Height(18), s.NoShrink(true)).Draw(func(painter *ui.Painter, rect ui.Rect) {
-					drawIcon(painter, rect, "phone-wave", keepFg)
-				})
-				ui.Text(label).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(keepFg), s.LineHeight(1.15), s.MaxLines(1))
-			})
-		})
+		if remote.handset != nil {
+			remote.handset.button()
+		}
 		watch(remote, func() [2]bool {
 			return [2]bool{remote.desktop.state.Available && remote.hasControl(), remote.desktop.open}
 		}, func() {
@@ -663,9 +625,6 @@ func (remote *app) sessionBar() {
 }
 
 func (remote *app) captionSlot() {
-	if remote.handset != nil {
-		remote.dynamic(remote.handset.banner)
-	}
 	loop := ui.OnFrame(func(frame ui.Frame) bool {
 		changed, more := remote.captionAnim.step(frame.Now)
 		if changed {

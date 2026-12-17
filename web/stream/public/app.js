@@ -677,7 +677,7 @@ function renderAppSwitchOverlay() {
     appSwitchPrevEl.textContent = '';
     appSwitchCurrentEl.textContent = '暂无运行中的应用';
     appSwitchNextEl.textContent = '';
-    appSwitchHintEl.textContent = '等待 Mac 同步应用…';
+    appSwitchHintEl.textContent = '等待电脑同步应用…';
     syncAppBarSwitchHighlight();
     return;
   }
@@ -1879,8 +1879,8 @@ function renderHostInfo() {
     topbarHostEl.textContent = activeClusterHost.name;
   } else {
     topbarHostEl.textContent = (phase === 'connected' && hostText)
-      ? hostText.replace(/^已连接 Mac：/, '')
-      : '已连接 Mac';
+      ? hostText.replace(/^已连接电脑：/, '')
+      : '已连接电脑';
   }
   renderHostCompatBanner();
 }
@@ -1960,7 +1960,7 @@ function render() {
 
 function setStatus(nextPhase, detail) {
   phase = nextPhase;
-  if (phase === 'room-busy') detail = '连接数已达上限，或 Mac 版本仅支持一台设备。请稍后重试';
+  if (phase === 'room-busy') detail = '连接数已达上限，或电脑版本仅支持一台设备。请稍后重试';
   if (detail !== undefined) statusDetail = detail;
   render();
 }
@@ -2057,12 +2057,12 @@ function signal(current, message) {
 function liveDetailFor(current) {
   if (phase === 'connected') {
     return current.muted
-      ? '已暂停收音，点击下方「恢复收音」继续把声音传给 Mac'
-      : '声音正通过同一 Wi-Fi 局域网实时传给 Mac';
+      ? '已暂停收音，点击下方「恢复收音」继续把声音传给电脑'
+      : '声音正通过同一 Wi-Fi 局域网实时传给电脑';
   }
   return current.muted
-    ? '已暂停收音，同时正在等待 Mac 端开启「局域网手机麦」'
-    : '手机麦已就绪，请在 Mac 端打开「局域网手机麦」';
+    ? '已暂停收音，同时正在等待电脑端开启「局域网手机麦」'
+    : '手机麦已就绪，请在电脑端打开「局域网手机麦」';
 }
 
 function setMuted(current, muted) {
@@ -2203,7 +2203,7 @@ function retryPeer(current, peer, delay) {
     if (session !== current || current.peer !== peer || healthy(current)) return;
     closePeer(current);
     if (current.ws) current.ws.close();
-    setStatus('waiting', '正在重试局域网直连，请确认手机和 Mac 连在同一个 Wi-Fi');
+    setStatus('waiting', '正在重试局域网直连，请确认手机和电脑连在同一个 Wi-Fi');
   }, delay);
 }
 
@@ -2467,7 +2467,7 @@ async function startPeer(current, { includeVideo = true } = {}) {
   if (current.peer?.started) closePeer(current);
   const peer = current.peer ?? preparePeer(current, includeVideo);
   peer.started = true;
-  setStatus('waiting', '已发现 Mac，正在建立局域网直连…');
+  setStatus('waiting', '已发现电脑，正在建立局域网直连…');
   retryPeer(current, peer, Math.max(12000, CHALLENGE_TIMEOUT_MS + 4000));
   const identity = await getDeviceIdentity();
   if (session !== current || current.peer !== peer) return;
@@ -2477,7 +2477,7 @@ async function startPeer(current, { includeVideo = true } = {}) {
   ]);
   if (session !== current || current.peer !== peer) return;
   if (!localReady || (identity.supportsSigning && !challenge)) {
-    setStatus('waiting', '等待 Mac 响应超时，正在重试连接…');
+    setStatus('waiting', '等待电脑响应超时，正在重试连接…');
     retryPeer(current, peer, 1000);
     return;
   }
@@ -2747,7 +2747,7 @@ async function start({ auto = false } = {}) {
     if (session !== current) return;
     if (current.context.state !== 'running') current.needsAudioGesture = true;
     setMuted(current, false);
-    statusDetail = '麦克风已开启，正在连接 Mac…';
+    statusDetail = '麦克风已开启，正在连接电脑…';
     render();
     openSocket(current);
   } catch (error) {
@@ -2868,7 +2868,7 @@ el('pair-form').addEventListener('submit', event => {
   const parsed = parsePairingInput(el('code').value);
   const errorEl = el('pair-error');
   if (!parsed) {
-    errorEl.textContent = '连接链接无效，请从 Mac 的 Mypeless 重新复制完整链接或直接扫码';
+    errorEl.textContent = '连接链接无效，请从电脑的 Mypeless 重新复制完整链接或直接扫码';
     errorEl.hidden = false;
     el('code').focus();
     return;
@@ -3754,11 +3754,11 @@ function setDropOverlayVisible(active) {
   dropOverlay.dataset.ready = String(state.ready);
   if (dropTitle && dropSubtitle) {
     if (state.ready) {
-      dropTitle.textContent = '松手发送到 Mac 输入框';
+      dropTitle.textContent = '松手发送到电脑输入框';
       dropSubtitle.textContent = '支持 iOS 截图悬浮窗、相册图片与文件（局域网直传，单文件最大 25 MB）';
     } else {
       dropTitle.textContent = fileDropNotice(state.error);
-      dropSubtitle.textContent = state.error === 'not_controller' ? '' : '请先连接 Mac 并开启遥控权限';
+      dropSubtitle.textContent = state.error === 'not_controller' ? '' : '请先连接电脑并开启遥控权限';
     }
   }
   dropOverlay.dataset.active = 'true';
@@ -3786,7 +3786,7 @@ async function flushFileDropQueue() {
         },
       });
       if (res.ok) {
-        showDropToast(`已发送到 Mac 输入框：${res.name || entry.name}`, 'success', 2800);
+        showDropToast(`已发送到电脑输入框：${res.name || entry.name}`, 'success', 2800);
       } else {
         showDropToast(fileDropNotice(res.error), 'error', 3800);
       }

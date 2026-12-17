@@ -34,7 +34,7 @@ func renderMainShell(s *appState) {
 func renderMainToasts(s *appState) {
 	mygoui.Show(func() bool { return len(s.toasts.Get()) > 0 }, func() {
 		mygoui.Column().
-			Label("Notifications").
+			Label(s.TPeek("accessibility.notifications")).
 			Style(
 				style.Position(style.Absolute),
 				style.Dynamic(func() style.Attr {
@@ -177,7 +177,7 @@ func renderWorkspace(s *appState) {
 					mygoui.SidebarSection(t(s.tr, lang, "nav.daily"), nil, func() {
 						item(PageHome, icons.home)
 						item(PageHistory, icons.history)
-						renderAgentItem(s, item(PageAgent, icons.screen))
+						renderAgentItem(s, item(PageAgent, icons.terminal))
 					})
 					mygoui.SidebarSection(t(s.tr, lang, "nav.personal"), nil, func() { item(PageScenes, icons.scenes); item(PagePolish, icons.sparkle) })
 					mygoui.SidebarSection(t(s.tr, lang, "nav.config"), nil, func() { item(PageSettings, icons.mic); item(PageSystem, icons.settings) })

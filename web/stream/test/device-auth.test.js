@@ -208,11 +208,11 @@ test('access messages, 4001 close reasons, and HTTP 409 room busy stop auto-reco
   assert.equal(parseAccessMessage({ type: 'other', action: 'pending' }), null);
 
   // Direct access states match required Chinese prompts.
-  assert.equal(accessStateFor('pending').detail, '等待 Mac 端批准此设备，请在 Mac 上点“批准”后点击重新连接');
-  assert.equal(accessStateFor('blocked').detail, '此设备已被 Mac 端拒绝或拉黑');
-  assert.equal(accessStateFor('denied').detail, '此设备已被 Mac 端拒绝或拉黑');
-  assert.equal(accessStateFor('kicked').detail, 'Mac 端已断开此设备连接，如需继续请点击重新连接');
-  assert.match(accessStateFor('busy').detail, /已有其他手机连接这台 Mac/);
+  assert.equal(accessStateFor('pending').detail, '等待电脑端批准此设备，请在电脑上点“批准”后点击重新连接');
+  assert.equal(accessStateFor('blocked').detail, '此设备已被电脑端拒绝或拉黑');
+  assert.equal(accessStateFor('denied').detail, '此设备已被电脑端拒绝或拉黑');
+  assert.equal(accessStateFor('kicked').detail, '电脑端已断开此设备连接，如需继续请点击重新连接');
+  assert.match(accessStateFor('busy').detail, /已有其他手机连接这台电脑/);
 
   // WS close with accessAction or 4001 reason stops reconnect immediately.
   for (const action of ['pending', 'blocked', 'denied', 'kicked', 'busy']) {
@@ -243,7 +243,7 @@ test('access messages, 4001 close reasons, and HTTP 409 room busy stop auto-reco
     assert.equal(res.stop, true);
     assert.equal(res.kind, 'busy');
     assert.equal(res.phase, 'room-busy');
-    assert.match(res.detail, /已有其他手机连接这台 Mac/);
+    assert.match(res.detail, /已有其他手机连接这台电脑/);
   }
 
   // Opaque browser 409 (pre-open 1006 while /api/health is 200 OK) stops reconnect after 2 failures.
@@ -263,7 +263,7 @@ test('access messages, 4001 close reasons, and HTTP 409 room busy stop auto-reco
   });
   assert.equal(confirmedBusy.stop, true);
   assert.equal(confirmedBusy.kind, 'busy');
-  assert.match(confirmedBusy.detail, /已有其他手机连接这台 Mac/);
+  assert.match(confirmedBusy.detail, /已有其他手机连接这台电脑/);
 
   // Real network outage (healthOk: false) keeps retrying normally.
   const offline = classifySocketClose({

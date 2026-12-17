@@ -13,8 +13,8 @@
     <key>MinimumOSVersion</key><string>16.0</string>
     <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
     <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
-    <key>NSMicrophoneUsageDescription</key><string>轻点语音键后录音，完成后发送到已配对的 Mac 转写。</string>
-    <key>NSLocalNetworkUsageDescription</key><string>连接已配对的 Mac 处理语音和润色文字。</string>
+    <key>NSMicrophoneUsageDescription</key><string>轻点语音键后录音，完成后发送到已配对的电脑转写。</string>
+    <key>NSLocalNetworkUsageDescription</key><string>连接已配对的电脑处理语音和润色文字。</string>
     <key>NSExtension</key>
     <dict>
         <key>NSExtensionPointIdentifier</key><string>com.apple.keyboard-service</string>

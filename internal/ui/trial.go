@@ -151,8 +151,10 @@ func renderTrial(s *appState, lang domain.Language, success *mygoui.Signal[bool]
 		mygoui.Show(success, func() { mygoui.Button(label("common.copy")).OnClick(func() { s.copyText(message.Peek()) }) })
 		mygoui.Show(func() bool { return s.audioDevsLoaded.Get() && !hasPhysicalMic(s.audioDevs.Get()) }, func() {
 			mygoui.Text(label("dock.mic"))
-			mygoui.Button(label("dock.sound")).OnClick(s.openSoundSettings)
-			mygoui.Button(label("scenes.refresh")).OnClick(s.refreshAudioDevices)
+			mygoui.Row().Style(style.Gap(10)).Children(func() {
+				mygoui.Button(label("dock.sound")).OnClick(s.openSoundSettings)
+				mygoui.Button(label("scenes.refresh")).OnClick(s.refreshAudioDevices)
+			})
 		}, func() {
 			if runner == nil {
 				mygoui.Text(label("trial.unavailable")).Style(mutedTextStyle)

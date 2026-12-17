@@ -235,12 +235,12 @@ func (a *app) screenFailure(code string) {
 	if a.desktop.repaint != nil {
 		a.desktop.repaint()
 	}
-	a.desktop.notice = "桌面直播暂不可用，请检查 Mac 的屏幕录制权限。"
+	a.desktop.notice = "桌面直播暂不可用，请检查电脑的屏幕录制权限。"
 	if code == "decoder" {
 		a.desktop.notice = "无法解码桌面画面，请重试。"
 	}
 	if code == "screen_permission_required" {
-		a.desktop.notice = "请在 Mac 系统设置的「屏幕录制」中允许 Mypeless。"
+		a.desktop.notice = "请在电脑系统设置的「屏幕录制」中允许 Mypeless。"
 	}
 	a.refresh()
 }

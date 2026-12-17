@@ -161,7 +161,7 @@ func Open() {
 	})
 	offCallError := plugin.On("callError", func([]byte) {
 		remote.prefs.CallKitKeepAlive = false
-		remote.status = "当前设备不支持 CallKit 通话保活，已回退标准保活"
+		remote.status = "这台设备无法通过通话保持连接，已切换为普通后台连接"
 		remote.savePreferences()
 	})
 	offDropHover := plugin.On("dropHover", func(raw []byte) {

@@ -1445,7 +1445,7 @@ func TestSettingsMultilingualCandidatesAndMinimalTabs(t *testing.T) {
 	})
 
 	// Save settings and verify Settings.STT.Languages contains ja-JP.
-	if err := tt.Click("Save Settings"); err != nil {
+	if err := tt.Click("保存设置"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "multilingual candidates saved", func() bool {
@@ -1587,7 +1587,7 @@ func TestSettingsPolishFastPathToggle(t *testing.T) {
 		return tt.HasText("你有未保存的更改")
 	})
 
-	if err := tt.Click("Save Settings"); err != nil {
+	if err := tt.Click("保存设置"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "DisablePolishFastPath saved as true", func() bool {
@@ -1601,7 +1601,7 @@ func TestSettingsPolishFastPathToggle(t *testing.T) {
 	waitFor(t, tt, "settings marked dirty after re-enabling fast path", func() bool {
 		return tt.HasText("你有未保存的更改")
 	})
-	if err := tt.Click("Save Settings"); err != nil {
+	if err := tt.Click("保存设置"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "DisablePolishFastPath saved as false again", func() bool {
@@ -1633,6 +1633,7 @@ func TestSettingsHotkeyDoubleTapHoldAndTrayIconToggle(t *testing.T) {
 	waitFor(t, tt, "basics tab macOS dictation preset and tray toggle visible", func() bool {
 		return tt.HasText("连按两下 Fn (Function) 键") &&
 			tt.HasText("2× Fn") &&
+			tt.HasText("翻译与文字插入") &&
 			tt.HasText("说完停顿自动发送") &&
 			tt.HasText("显示菜单栏图标")
 	})
@@ -1655,7 +1656,7 @@ func TestSettingsHotkeyDoubleTapHoldAndTrayIconToggle(t *testing.T) {
 			tt.HasText("已开启：说完停顿约 1.6 秒自动结束并上屏") &&
 			tt.HasText("你有未保存的更改")
 	})
-	if err := tt.Click("Save Settings"); err != nil {
+	if err := tt.Click("保存设置"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "Control DoubleTap and AutoStopOnSilence persisted", func() bool {
@@ -1695,7 +1696,7 @@ func TestSettingsHotkeyDoubleTapHoldAndTrayIconToggle(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := tt.Click("Save Settings"); err != nil {
+	if err := tt.Click("保存设置"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "DoubleTapHold and HideTrayIcon persisted", func() bool {
@@ -1714,7 +1715,7 @@ func TestSettingsHotkeyDoubleTapHoldAndTrayIconToggle(t *testing.T) {
 	waitFor(t, tt, "tap toggle hint shown", func() bool {
 		return tt.HasText("按一下开始录音，再按一下结束并上屏") && tt.HasText("你有未保存的更改")
 	})
-	if err := tt.Click("Save Settings"); err != nil {
+	if err := tt.Click("保存设置"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "Toggle saved and DoubleTap/DoubleTapHold cleared", func() bool {

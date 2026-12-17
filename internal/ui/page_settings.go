@@ -125,7 +125,7 @@ func renderSavePill(s *appState, lang domain.Language) {
 					s.replaceSettingsDraft(s.snap.Peek().Settings)
 					s.settingsDirty.Set(false)
 				})
-				mygoui.PrimaryButton(t(s.tr, lang, "draft.save")).Label("Save Settings").Disabled(s.syncBusy.Get).OnClick(save)
+				mygoui.PrimaryButton(t(s.tr, lang, "draft.save")).Label(s.TPeek("accessibility.saveSettings")).Disabled(s.syncBusy.Get).OnClick(save)
 			})
 		})
 	})
@@ -210,7 +210,7 @@ func renderSettingsSpeech(s *appState, lang domain.Language, qrExpanded *mygoui.
 					}
 					return t(s.tr, lang, "settings.micTestStart")
 				}).
-					Label("Test Microphone").
+					Label(s.TPeek("accessibility.testMic")).
 					Disabled(func() bool {
 						return !s.micTesting.Get() && (!s.audioDevsLoaded.Get() || len(s.audioDevs.Get()) == 0)
 					}).
