@@ -2,6 +2,8 @@ package agentcli
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -203,4 +205,91 @@ func TestWallClock(t *testing.T) {
 	cfg.LastRunAt = 0
 	cfg.Weekday = 1
 	check(now, slot.AddDate(0, 0, 1))
+}
+
+func TestYellowScheduleAndPopup(t *testing.T) {
+	for _, scenario := range []string{"default", "off", "presenting", "budget"} {
+		t.Run(scenario, func(t *testing.T) {
+			runner, cfg, req := scriptRunner(t, "echo scheduled")
+			req.Source = SourceMaintenance
+			settings := domain.Settings{AgentCLI: cfg, ProfileMaintenance: domain.ProfileMaintenanceConfig{Enabled: true, MinNewEntries: 100}}
+			if scenario == "off" {
+				settings.ProfileMaintenance.PopupOnSchedule = new(false)
+			}
+			settings.CostSafety.DailyBudgetEnabled = scenario == "budget"
+			done := make(chan RunState, 1)
+			pops := 0
+			var phase domain.CapsulePhase
+			scheduler := NewScheduler(ScheduleDeps{
+				Runner:             runner,
+				LoadSettings:       func(context.Context) (domain.Settings, error) { return settings, nil },
+				TodayCloudCostUSD:  func(context.Context, time.Time) (float64, error) { return 100, nil },
+				PendingYellowCount: func() int { return 1 },
+				CapsulePhase:       func() domain.CapsulePhase { return phase },
+				IsPresenting:       func() bool { return scenario == "presenting" },
+				AutoPopFloat:       func() { pops++ },
+				BuildRequest:       func(domain.Settings) LaunchRequest { return req },
+				OnCompleted:        func(_ context.Context, state RunState) { done <- state },
+			})
+			now := time.Date(2026, 12, 18, 22, 0, 0, 0, time.Local)
+			scheduler.nowFn = func() time.Time { return now }
+			for _, busy := range []domain.CapsulePhase{domain.CapsuleListening, domain.CapsuleTranscribing, domain.CapsulePolishing, domain.CapsuleInjecting} {
+				phase = busy
+				if scheduler.CheckNow(t.Context()) || len(runner.History()) != 0 || pops != 0 {
+					t.Fatal(phase)
+				}
+				now = now.Add(time.Minute)
+			}
+			phase = domain.CapsuleIdle
+			started := scheduler.CheckNow(t.Context())
+			if scenario == "budget" {
+				if started || runner.State().ErrorKind != ErrorBudgetExceeded || pops != 0 || len(runner.History()) != 1 {
+					t.Fatal(runner.State())
+				}
+				return
+			}
+			if !started || nextState(t, done).Status != "succeeded" {
+				t.Fatal(runner.State())
+			}
+			if (pops == 1) != (scenario == "default") || pops > 1 {
+				t.Fatal(pops)
+			}
+		})
+	}
+}
+
+func TestScheduleQueuedBehindDiagnosis(t *testing.T) {
+	runner, cfg, req := scriptRunner(t, "while [ ! -e ready ]; do sleep 0.02; done")
+	req.Source = SourceDiagnosis
+	if err := runner.Submit(t.Context(), cfg, req, "manual", nil); err != nil {
+		t.Fatal(err)
+	}
+	defer runner.Cancel()
+	req.Source = SourceMaintenance
+	done := make(chan RunState, 1)
+	popup := make(chan struct{}, 1)
+	scheduler := NewScheduler(ScheduleDeps{
+		Runner: runner,
+		LoadSettings: func(context.Context) (domain.Settings, error) {
+			return domain.Settings{AgentCLI: cfg, ProfileMaintenance: domain.ProfileMaintenanceConfig{Enabled: true, MinNewEntries: -1}}, nil
+		},
+		BuildRequest: func(domain.Settings) LaunchRequest { return req },
+		AutoPopFloat: func() { popup <- struct{}{} },
+		OnCompleted:  func(_ context.Context, state RunState) { done <- state },
+	})
+	scheduler.nowFn = func() time.Time { return time.Date(2026, 12, 18, 22, 0, 0, 0, time.Local) }
+	if scheduler.CheckNow(t.Context()) || runner.State().QueuedRequest == nil || len(popup) != 0 {
+		t.Fatal(runner.State())
+	}
+	if err := os.WriteFile(filepath.Join(req.WorkDir, "ready"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-popup:
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing popup on promotion")
+	}
+	if s := nextState(t, done); s.Status != "succeeded" || s.Source != SourceMaintenance || len(runner.History()) != 2 {
+		t.Fatal(s)
+	}
 }

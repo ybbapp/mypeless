@@ -131,7 +131,7 @@ func TestFallbackExhausted(t *testing.T) {
 	if started, _ := runner.Start(t.Context(), cfg, req, "manual", func(final RunState) { done <- final }); !started {
 		t.Fatal("not started")
 	}
-	if final := nextState(t, done); !final.FallbackCopy || final.Status != "failed" || final.FallbackNote != "agy → codex → pi" || len(final.TriedAgents) != 2 {
+	if final := nextState(t, done); !final.FallbackCopy || final.Status != "failed" || final.ErrorKind != ErrorFallbackExhausted || final.FallbackNote != "agy → codex → pi" || len(final.TriedAgents) != 2 {
 		t.Fatal(final)
 	}
 }
@@ -211,7 +211,7 @@ while :; do sleep 0.05 || :; done`)
 		if !timeout {
 			runner.Cancel()
 		}
-		if state := nextState(t, done); state.Status != "cancelled" || runner.History()[0].Status != "cancelled" {
+		if state := nextState(t, done); state.Status != "cancelled" || (state.ErrorKind == ErrorTimeout) != timeout || runner.History()[0].Status != "cancelled" {
 			t.Fatal(state)
 		}
 		if _, err := os.Stat(filepath.Join(req.WorkDir, "stopped")); err != nil {
@@ -251,7 +251,7 @@ func TestMissingRunner(t *testing.T) {
 	if err := os.Remove(cfg.Command); err != nil {
 		t.Fatal(err)
 	}
-	if started, fallback := runner.Start(t.Context(), cfg, req, "manual", nil); started || !fallback || runner.State().Status != "idle" || len(runner.History()) != 0 {
+	if started, fallback := runner.Start(t.Context(), cfg, req, "manual", nil); started || !fallback || runner.State().ErrorKind != ErrorNotInstalled || runner.State().Status != "idle" || len(runner.History()) != 0 {
 		t.Fatal(started, fallback)
 	}
 }
@@ -325,5 +325,164 @@ func TestAgyConsoleJoinsStreamChunks(t *testing.T) {
 	state := &out.runner.state
 	if !slices.Equal(state.LogLines, []string{"已在本机只读复盘 2026-12-15 22:57\n下一行", "新步骤"}) || state.Logs[0].Text != state.LogLines[0] {
 		t.Fatalf("console rows: %q", state.LogLines)
+	}
+}
+
+func TestSingleQueuedRequest(t *testing.T) {
+	runner, cfg, req := scriptRunner(t, "while [ ! -f ready ]; do sleep 0.02; done")
+	done := make(chan RunState, 3)
+	submit := func(source string) error {
+		req.Source = source
+		return runner.Submit(t.Context(), cfg, req, "manual", func(s RunState) { done <- s })
+	}
+	if err := submit(SourceMaintenance); err != nil {
+		t.Fatal(err)
+	}
+	defer runner.Cancel()
+	if err := submit(SourceMaintenance); err != ErrDuplicate {
+		t.Fatal(err)
+	}
+	if err := submit(SourceDiagnosis); err != nil {
+		t.Fatal(err)
+	}
+	if err := submit(SourceDiagnosis); err != ErrDuplicate {
+		t.Fatal(err)
+	}
+	if err := submit(SourceTest); err != ErrQueueFull {
+		t.Fatal(err)
+	}
+	state := runner.State()
+	if state.QueuedRequest == nil || state.QueuedRequest.Source != SourceDiagnosis {
+		t.Fatal(state)
+	}
+	state.QueuedRequest.Source = "changed"
+	if runner.State().QueuedRequest.Source != SourceDiagnosis {
+		t.Fatal("shared queue state")
+	}
+	if !runner.CancelQueued() || runner.CancelQueued() || runner.State().QueuedRequest != nil {
+		t.Fatal("cancel queue")
+	}
+	if err := submit(SourceTest); err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.RevertLastRun(); err != ErrBusy {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(req.WorkDir, "ready"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []string{SourceMaintenance, SourceTest} {
+		state := nextState(t, done)
+		if state.Source != source || state.Status != "succeeded" {
+			t.Fatal(state)
+		}
+	}
+	if len(runner.History()) != 2 || runner.State().QueuedRequest != nil {
+		t.Fatal(runner.State())
+	}
+}
+
+func TestFloatingLines(t *testing.T) {
+	var s RunState
+	s.appendLog(LogKindOutput, "早期进度")
+	s.appendLog(LogKindCommand, "do something")
+	s.appendLog(LogKindOutput, "检查反馈\n查阅记录")
+	s.appendLog(LogKindTool, "更新 /Users/person/.mypeless/vocabulary.md")
+	s.appendLog(LogKindOutput, "/tmp/file")
+	s.appendLog(LogKindOutput, "run --secret token")
+	s.appendLog(LogKindError, "exit 1")
+	s.appendLog(LogKindTool, "Bash: echo secret")
+	s.appendLog(LogKindThinking, "检查改动")
+	s.appendLog(LogKindOutput, "检查改动")
+	if got := s.FloatingLines(); !slices.Equal(got, []string{"检查反馈", "查阅记录", "更新 vocabulary.md", "检查改动"}) {
+		t.Fatal(got)
+	}
+}
+
+func TestFailureKinds(t *testing.T) {
+	for _, line := range []string{"HTTP 429", "Unauthorized", "rate_limit_error", "invalid API key", "额度不足"} {
+		s := RunState{Logs: []LogEntry{{Kind: LogKindError, Text: line}}}
+		if s.failureKind(nil) != ErrorAuthRateLimit || s.failureKind(context.DeadlineExceeded) != ErrorTimeout {
+			t.Fatal(line)
+		}
+	}
+	runner, cfg, req := scriptRunner(t, "echo 'HTTP 401' >&2; exit 1")
+	done := make(chan RunState, 1)
+	if err := runner.Submit(t.Context(), cfg, req, "manual", func(s RunState) { done <- s }); err != nil {
+		t.Fatal(err)
+	}
+	if s := nextState(t, done); s.ErrorKind != ErrorAuthRateLimit {
+		t.Fatal(s)
+	}
+}
+
+func TestRevertMaintenance(t *testing.T) {
+	for _, reopen := range []bool{false, true} {
+		runner, cfg, req := scriptRunner(t, "echo after > vocabulary.md\necho new > new.md\nrm scenes/old.md\necho '{}' > vocab-feedback.json")
+		runner.manager.home = req.WorkDir
+		req.WorkDir = filepath.Join(req.WorkDir, ".mypeless")
+		req.Source = SourceMaintenance
+		if err := os.MkdirAll(filepath.Join(req.WorkDir, "scenes"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		write := func(path, data string) {
+			t.Helper()
+			if err := os.WriteFile(filepath.Join(req.WorkDir, path), []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		check := func(path, want string) {
+			t.Helper()
+			data, err := os.ReadFile(filepath.Join(req.WorkDir, path))
+			if err != nil || string(data) != want {
+				t.Fatal(path, string(data), err)
+			}
+		}
+		write("vocabulary.md", "before")
+		write("scenes/old.md", "scene")
+		write(feedbackPath, "[]")
+		done := make(chan RunState, 1)
+		if err := runner.Submit(t.Context(), cfg, req, "manual", func(s RunState) { done <- s }); err != nil {
+			t.Fatal(err)
+		}
+		if s := nextState(t, done); !s.CanRevert || s.Status != "succeeded" {
+			t.Fatal(s)
+		}
+		if reopen {
+			runner = NewRunner(runner.manager)
+		}
+		write("unrelated.md", "user edit")
+		write("vocabulary.md", "later edit")
+		if runner.RevertLastRun() == nil {
+			t.Fatal("overwrote later edit")
+		}
+		check("new.md", "new\n")
+		check("vocabulary.md", "later edit")
+		write("vocabulary.md", "after\n")
+		runner.Reload = func() error { return os.ErrInvalid }
+		if runner.RevertLastRun() == nil {
+			t.Fatal("ignored reload failure")
+		}
+		check("new.md", "new\n")
+		check("vocabulary.md", "after\n")
+		check(feedbackPath, "{}\n")
+		calls := 0
+		runner.Reload = func() error {
+			calls++
+			check("vocabulary.md", "before")
+			check("scenes/old.md", "scene")
+			check(feedbackPath, "[]")
+			return nil
+		}
+		if err := runner.RevertLastRun(); err != nil {
+			t.Fatal(err)
+		}
+		check("unrelated.md", "user edit")
+		if _, err := os.Stat(filepath.Join(req.WorkDir, "new.md")); !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if calls != 1 || runner.State().CanRevert || runner.RevertLastRun() != ErrNoBackup {
+			t.Fatal("replayed backup")
+		}
 	}
 }
