@@ -1,191 +1,307 @@
 package dev.mygo
 
 import android.Manifest
-import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
-import android.inputmethodservice.InputMethodService
-import android.media.AudioFormat
-import android.media.AudioRecord
-import android.media.MediaRecorder
 import android.net.Uri
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.inputmethod.EditorInfo
-import android.view.inputmethod.InputMethodManager
-import android.widget.Button
+import android.view.inputmethod.InputConnection
+import android.inputmethodservice.InputMethodService
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
-import org.json.JSONObject
-import java.io.ByteArrayOutputStream
-import java.net.HttpURLConnection
-import java.net.Proxy
-import java.net.URL
-import java.util.concurrent.atomic.AtomicBoolean
-
-internal fun readIMEConfig(context: Context): JSONObject? = context
-    .getSharedPreferences("mypeless_ime_config", Context.MODE_PRIVATE)
-    .getString("config", null)?.let { JSONObject(it) }
+import java.util.concurrent.Executors
+import kotlin.concurrent.thread
 
 class MypelessIME : InputMethodService() {
     private val main = Handler(Looper.getMainLooper())
-    private lateinit var status: TextView
-    private lateinit var voice: Button
-    @Volatile private var generation = 0
-    private var recording: AtomicBoolean? = null
+    private val probes = Executors.newFixedThreadPool(8)
+    private val prefs by lazy { getSharedPreferences("mypeless_ime_config", MODE_PRIVATE) }
+    private lateinit var keyboard: IMEKeyboard
+    private lateinit var hostButton: TextView
+    private lateinit var preview: TextView
+    private lateinit var scroll: ScrollView
+    private var choice = ""
+    private var routes = listOf<ComputeRoute>()
+    private var online = listOf<ComputeRoute>()
+    private var pending = 0
+    @Volatile private var scan = 0
+    private var hostsVisible = false
+    private var voiceVisible = false
+    private var generation = 0
+    private var recording: IMERecording? = null
     private var busy = false
+    private var listening = false
+    private var permissionNeeded = false
+    private var result = ""
+    private var source: InputConnection? = null
+    private var before = ""
+    private var replace = false
+    private var selected = false
+    private var activeRoute: ComputeRoute? = null
 
     override fun onCreateInputView(): View {
-        val panel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        status = TextView(this).apply { gravity = Gravity.CENTER; maxLines = 2 }
-        panel.addView(status)
-        voice = Button(this).apply {
-            text = "点击语音输入 (Mac 算力)"
-            setOnClickListener {
-                val active = recording
-                if (active == null) submit(true) else {
-                    active.set(false)
-                    text = "处理中…"
-                }
-            }
-        }
-        panel.addView(voice)
-        val row = LinearLayout(this)
-        fun key(label: String, weight: Float = 1f, action: () -> Unit) {
-            val button = Button(this).apply { text = label; setOnClickListener { action() } }
-            row.addView(button, LinearLayout.LayoutParams(0, -2, weight))
-        }
-        key("AI 润色", 1.6f) { submit(false) }
-        key("退格") { sendDownUpKeyEvents(android.view.KeyEvent.KEYCODE_DEL) }
-        key("换行") { currentInputConnection?.commitText("\n", 1) }
-        key("切换") {
-            if (Build.VERSION.SDK_INT < 28 || !switchToNextInputMethod(false)) {
-                getSystemService(InputMethodManager::class.java)?.showInputMethodPicker()
-            }
-        }
-        panel.addView(row)
-        return panel
+        keyboard = IMEKeyboard(this)
+        return keyboard
     }
 
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        reset()
-        status.text = readIMEConfig(this)?.optString("hostName") ?: "请在 Mypeless 设置中选择 Mac"
+        keyboard.reset(info)
+        choice = prefs.getString("keyboardChoice", "").orEmpty()
+        discover()
+        typing()
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
-        reset()
+        scan++
+        clearSession()
+        if (::keyboard.isInitialized) keyboard.clearBody()
         super.onFinishInputView(finishingInput)
     }
 
-    private fun reset() {
-        generation++
-        recording?.set(false)
-        recording = null
-        busy = false
-        if (::voice.isInitialized) voice.text = "点击语音输入 (Mac 算力)"
+    override fun onDestroy() {
+        scan++
+        clearSession()
+        probes.shutdownNow()
+        super.onDestroy()
     }
 
-    private fun submit(dictate: Boolean) {
-        if (busy) return
-        val config = readIMEConfig(this) ?: return
-        val connection = currentInputConnection ?: return
-        val editor = currentInputEditorInfo ?: return
-        val kind = editor.inputType and (InputType.TYPE_MASK_CLASS or InputType.TYPE_MASK_VARIATION)
-        if (kind in listOf(InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
-                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
-                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
-                InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD)) {
-            status.text = "密码框不支持远程输入"
-            return
-        }
-        val before = connection.getTextBeforeCursor(2048, 0)?.toString().orEmpty()
-        if (!connection.getSelectedText(0).isNullOrEmpty() || (!dictate && before.isBlank())) {
-            status.text = "请取消选区并将光标移到文字末尾"
-            return
-        }
-        if (dictate && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            status.text = "请先在系统设置中允许 Mypeless 使用麦克风"
-            return
-        }
-        val active = if (dictate) AtomicBoolean(true) else null
-        recording = active
-        busy = true
-        val ticket = generation
-        status.text = config.getString("hostName") + if (dictate) " · 录音中" else " · 润色中"
-        if (dictate) voice.text = "停止并上屏"
-        Thread {
-            val result = runCatching {
-                val audio = active?.let { capture(it) }
-                if (ticket != generation) return@Thread
-                request(config, editor.packageName.orEmpty(), before, audio)
-            }.getOrNull()
-            main.post {
-                if (ticket != generation) return@post
-                reset()
-                if (result.isNullOrBlank()) {
-                    status.text = "处理失败，请检查麦克风或 Mac 连接"
-                } else if (connection !== currentInputConnection || !connection.getSelectedText(0).isNullOrEmpty() ||
-                    connection.getTextBeforeCursor(2048, 0)?.toString().orEmpty() != before) {
-                    status.text = "光标或文字已改变，未替换"
-                } else {
-                    connection.beginBatchEdit()
-                    try {
-                        val ready = dictate || connection.deleteSurroundingText(before.length, 0)
-                        val ok = ready && connection.commitText(result, 1)
-                        if (!ok && ready && !dictate) connection.commitText(before, 1)
-                        status.text = if (ok) config.getString("hostName") else "当前应用不支持替换"
-                    } finally { connection.endBatchEdit() }
+    private fun clearSession() {
+        generation++
+        recording?.cancel()
+        recording = null
+        source = null
+        activeRoute = null
+        busy = false
+        listening = false
+        permissionNeeded = false
+        result = ""
+        before = ""
+        replace = false
+        selected = false
+    }
+
+    private fun discover() {
+        val ticket = ++scan
+        routes = readIMEConfig(this)?.let(::computeRoutes).orEmpty()
+        if (routes.none { it.id == choice }) choice = ""
+        online = emptyList()
+        pending = routes.size
+        for (route in routes) {
+            probes.execute {
+                if (ticket != scan) return@execute
+                val ok = runCatching { route.discover() }.isSuccess
+                main.post {
+                    if (ticket != scan) return@post
+                    pending--
+                    if (ok) online = (online + route).sortedBy { it.latency }.distinctBy { it.id }
+                    hostButton.text = hostTitle()
+                    if (hostsVisible) hostList()
                 }
             }
-        }.start()
+        }
     }
 
-    private fun capture(active: AtomicBoolean): ByteArray {
-        val mono = AudioFormat.CHANNEL_IN_MONO
-        val pcm = AudioFormat.ENCODING_PCM_16BIT
-        val buffer = ByteArray(3200)
-        val recorder = AudioRecord(MediaRecorder.AudioSource.MIC, 16000, mono, pcm,
-            maxOf(6400, AudioRecord.getMinBufferSize(16000, mono, pcm)))
-        try {
-            recorder.startRecording()
-            check(recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING)
-            val bytes = ByteArrayOutputStream()
-            while (active.get() && bytes.size() < 60 * 32000) {
-                val count = recorder.read(buffer, 0, buffer.size)
-                check(count > 0)
-                bytes.write(buffer, 0, count)
+    private fun target() = online.firstOrNull { choice.isEmpty() || it.id == choice }
+
+    private fun hostTitle(): String {
+        val route = activeRoute ?: target()
+        val name = routes.firstOrNull { it.id == choice }?.name
+        return when {
+            route != null -> (if (choice.isEmpty()) "自动 · " else "") + route.name + " ▾"
+            routes.isEmpty() -> "配对电脑 ▾"
+            pending > 0 -> "查找电脑中…"
+            else -> (name ?: "电脑") + "离线 ▾"
+        }
+    }
+
+    private fun toolbar() = with(keyboard) {
+        toolbar.removeAllViews()
+        hostButton = key(toolbar, hostTitle(), 3f) {
+            if (hostsVisible) typing() else if (!busy && result.isEmpty()) hostList()
+        }
+        hostButton.isEnabled = !busy && result.isEmpty()
+        key(toolbar, if (voiceVisible || hostsVisible) "键盘" else "粘贴") {
+            if (voiceVisible || hostsVisible) typing()
+            else currentInputConnection?.performContextMenuAction(android.R.id.paste)
+        }
+        key(toolbar, "润色") { submit(true) }.isEnabled = !busy
+        key(toolbar, if (listening) "停止" else "语音", highlighted = true) {
+            if (listening) stop() else submit(false)
+        }.isEnabled = listening || (!busy && result.isEmpty())
+    }
+
+    private fun typing() {
+        clearSession()
+        hostsVisible = false
+        voiceVisible = false
+        toolbar()
+        keyboard.typing()
+    }
+
+    private fun choose(id: String) {
+        choice = id
+        prefs.edit().putString("keyboardChoice", id).apply()
+        typing()
+    }
+
+    private fun hostList() {
+        hostsVisible = true
+        voiceVisible = false
+        toolbar()
+        with(keyboard) {
+            clearBody()
+            val header = row()
+            key(header, "自动 · 最低延迟", 2f, highlighted = choice.isEmpty()) { choose("") }
+            key(header, "刷新") {
+                discover()
+                hostList()
             }
-            check(bytes.size() > 0)
-            return bytes.toByteArray()
-        } finally { recorder.release() }
+            val list = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+            body.addView(ScrollView(context).apply { addView(list) }, -1, unitHeight * 3)
+            if (routes.isEmpty()) list.addView(label("请先在 Mypeless 中配对电脑"), -1, unitHeight)
+            val offline = routes.distinctBy { it.id }.filter { host -> online.none { it.id == host.id } }
+            for (host in online + offline) {
+                val delay = if (host in online) host.latency.toString() + " ms" else if (pending > 0) "探测中" else "离线"
+                key(row(list), host.name + "   ·   " + host.ip + "   ·   " + delay,
+                    highlighted = host.id == choice) { choose(host.id) }
+            }
+        }
     }
 
-    private fun request(config: JSONObject, app: String, before: String, audio: ByteArray?): String {
-        val device = mypelessDeviceName(this)
-        val endpoint = if (audio == null) "polish" else
-            "dictate?format=pcm16&scene=auto&appName=${Uri.encode(app)}&deviceName=${Uri.encode(device)}"
-        val url = URL("http", config.getString("ip"), config.getInt("computePort"), "/api/compute/$endpoint")
-        val http = url.openConnection(Proxy.NO_PROXY) as HttpURLConnection
+    private fun show(text: String) {
+        preview.text = text
+        val view = scroll
+        view.post { view.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun voice(message: String, text: String = result) {
+        hostsVisible = false
+        voiceVisible = true
+        toolbar()
+        with(keyboard) {
+            clearBody()
+            body.addView(label(message).apply { textSize = 14f }, -1, unitHeight)
+            preview = label("").apply {
+                gravity = Gravity.START
+                setPadding(dp(12), dp(4), dp(12), dp(4))
+            }
+            scroll = ScrollView(context).apply { addView(preview) }
+            body.addView(scroll, -1, unitHeight * 2)
+            show(text)
+            val buttons = row()
+            key(buttons, "放弃") { typing() }
+            when {
+                permissionNeeded -> key(buttons, "麦克风设置", 2f) {
+                    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+                    runCatching { startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                        .onFailure { voice("请打开系统设置 → 应用 → Mypeless → 权限") }
+                }
+                listening -> key(buttons, "停止录音", 2f, highlighted = true) { stop() }
+                busy -> key(buttons, "处理中…", 2f) {}.isEnabled = false
+                result.isNotEmpty() -> key(buttons, if (replace) "替换原文" else "插入", 2f, highlighted = true) { insert() }
+                else -> key(buttons, "选择电脑", 2f) { hostList() }
+            }
+        }
+    }
+
+    private fun stop() {
+        listening = false
+        recording?.stop()
+        voice("正在识别…", preview.text.toString())
+    }
+
+    private fun password(info: EditorInfo): Boolean {
+        val kind = info.inputType and (InputType.TYPE_MASK_CLASS or InputType.TYPE_MASK_VARIATION)
+        return kind in listOf(InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
+            InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD)
+    }
+
+    private fun submit(polish: Boolean) {
+        if (busy) return
+        val editor = currentInputEditorInfo ?: return
+        if (password(editor)) return voice("密码框不支持远程输入")
+        val connection = currentInputConnection ?: return
+        val route = activeRoute ?: target() ?: return voice("请先选择在线电脑")
+        if (result.isEmpty()) {
+            source = connection
+            val selection = connection.getSelectedText(0)?.toString().orEmpty()
+            selected = selection.isNotEmpty()
+            before = if (selected) selection else connection.getTextBeforeCursor(2048, 0)?.toString().orEmpty()
+            replace = polish || selected
+            if (polish && before.isBlank()) return voice("请选中文字或把光标放在文字末尾")
+        }
+        val input = result.ifEmpty { before }
+        val ticket = ++generation
+        fun update(block: () -> Unit) {
+            main.post { if (generation == ticket) block() }
+        }
+        activeRoute = route
+        busy = true
+        permissionNeeded = false
+        voice(if (polish) "正在润色…" else "正在连接麦克风…", if (polish) input else "")
+        val phone = mypelessDeviceName(this)
+        val app = editor.packageName.orEmpty()
+        val delta: (String) -> Unit = { partial -> update { show(partial) } }
+        val capture = if (polish) null else IMERecording(route, app, phone,
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED,
+            started = { shared -> update {
+                listening = true
+                voice(if (shared) "共享麦克风 · 录音中" else "手机麦克风 · 录音中", "请说话…")
+            } },
+            preview = { partial -> update { if (listening) show(partial) } },
+            finishing = { update { if (listening) stop() } },
+            delta = delta)
+        recording = capture
+        thread {
+            val response = runCatching { capture?.run() ?: route.polish(input, app, phone, delta) }
+            update {
+                recording = null
+                busy = false
+                listening = false
+                val text = response.getOrNull()
+                if (!text.isNullOrBlank()) {
+                    result = text
+                    voice(if (polish) "润色预览" else "转写预览")
+                } else {
+                    permissionNeeded = response.exceptionOrNull() is SecurityException
+                    if (result.isEmpty()) activeRoute = null
+                    voice(when {
+                        permissionNeeded -> "请在权限中允许 Mypeless 使用麦克风"
+                        polish -> "润色失败，请检查电脑的 AI 设置"
+                        else -> "识别失败，请检查麦克风或电脑连接"
+                    })
+                }
+            }
+        }
+    }
+
+    private fun insert() {
+        val connection = currentInputConnection ?: return
+        val selection = connection.getSelectedText(0)?.toString().orEmpty()
+        val matches = if (selected) selection == before else selection.isEmpty() &&
+            connection.getTextBeforeCursor(2048, 0)?.toString().orEmpty() == before
+        if (connection !== source || !matches) return voice("光标或文字已改变，请恢复后重试")
+        connection.beginBatchEdit()
         try {
-            http.instanceFollowRedirects = false
-            http.connectTimeout = 5000
-            http.readTimeout = 45000
-            http.requestMethod = "POST"
-            http.doOutput = true
-            http.setRequestProperty("Authorization", "Bearer " + config.getString("computeToken"))
-            http.setRequestProperty("X-Mypeless-Device-ID", config.getString("deviceID"))
-            http.setRequestProperty("Content-Type", if (audio == null) "application/json" else "application/octet-stream")
-            val body = audio ?: JSONObject().put("text", before).put("scene", "auto").put("appName", app)
-                .put("deviceName", device).toString().toByteArray()
-            http.outputStream.use { it.write(body) }
-            check(http.responseCode == 200)
-            val response = JSONObject(http.inputStream.bufferedReader().use { it.readText() })
-            check(response.getBoolean("ok"))
-            return response.getString("finalText")
-        } finally { http.disconnect() }
+            val delete = replace && !selected
+            if (delete && !connection.deleteSurroundingText(before.length, 0)) return voice("当前应用不支持替换")
+            if (!connection.commitText(result, 1)) {
+                if (delete) connection.commitText(before, 1)
+                return voice("当前应用不支持插入")
+            }
+        } finally {
+            connection.endBatchEdit()
+        }
+        typing()
     }
 }

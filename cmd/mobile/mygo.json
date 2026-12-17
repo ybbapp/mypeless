@@ -16,7 +16,7 @@
       "NSCameraUsageDescription": "扫描电脑上的 Mypeless 配对二维码。",
       "NSMicrophoneUsageDescription": "语音输入时将音频直连传输到已配对电脑。",
       "NSLocalNetworkUsageDescription": "通过局域网连接并控制你的电脑。",
-      "NSMotionUsageDescription": "启用体感指向后根据手机朝向切换电脑。"
+      "NSMotionUsageDescription": "体感指向根据手机朝向切换电脑，话筒模式根据姿态避免手机倒扣或倒置时误录。"
     }
   },
   "android": {

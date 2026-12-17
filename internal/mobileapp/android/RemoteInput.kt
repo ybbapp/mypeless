@@ -4,10 +4,16 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Base64
@@ -25,12 +31,17 @@ import kotlin.math.hypot
 
 class RemoteInput : MyGoPlugin {
     @Volatile private var recorder: AudioRecord? = null
+    private var captureCallback: AudioManager.AudioRecordingCallback? = null
     private var keepAlive = false
     private var askedNotifications = false
 
     private fun saveIMEConfig(config: JSONObject) {
         val edit = PluginHost.context.getSharedPreferences("mypeless_ime_config", android.content.Context.MODE_PRIVATE).edit()
-        if (config.optString("ip").isEmpty()) edit.remove("config") else edit.putString("config", config.toString())
+        if (config.optString("ip").isEmpty() && (config.optJSONArray("hosts")?.length() ?: 0) == 0) {
+            edit.remove("config")
+        } else {
+            edit.putString("config", config.toString())
+        }
         edit.apply()
     }
 
@@ -56,7 +67,18 @@ class RemoteInput : MyGoPlugin {
     private fun updateService() {
         val context = PluginHost.context
         val intent = Intent(context, KeepAliveService::class.java).putExtra("mic", recorder != null)
+        if (!keepAlive || recorder == null) HandsetSensors.serviceReady(false)
         if (keepAlive) context.startForegroundService(intent) else context.stopService(intent)
+    }
+
+    private fun handsetHaptic(action: String) {
+        val vibrator = PluginHost.context.getSystemService(Vibrator::class.java) ?: return
+        val effect = when (action) {
+            "start" -> VibrationEffect.createWaveform(longArrayOf(0, 18, 52, 26), intArrayOf(0, 80, 0, 150), -1)
+            "stop" -> VibrationEffect.createOneShot(36, 170)
+            else -> VibrationEffect.createWaveform(longArrayOf(0, 48, 85, 48), intArrayOf(0, 220, 0, 220), -1)
+        }
+        vibrator.vibrate(effect)
     }
 
     override fun call(method: String, args: JSONObject, reply: PluginReply) {
@@ -94,12 +116,15 @@ class RemoteInput : MyGoPlugin {
                     stop()
                     if (keepAlive) updateService()
                 }
+                "handset" -> HandsetSensors.configure(args.optInt("epoch"), args.optBoolean("practice"))
+                "handsetHaptic" -> handsetHaptic(args.optString("action"))
                 "setCallMuted" -> Unit
                 else -> return reply.failure(PluginFailure("NoMethod"))
             }
             reply.success(null)
         } catch (failure: Exception) {
             if (method == "start") stop()
+            if (method in listOf("start", "stop", "keepAlive")) HandsetSensors.serviceReady(false)
             reply.failure(PluginFailure(method))
         }
     }
@@ -226,6 +251,11 @@ class RemoteInput : MyGoPlugin {
     private fun stop() {
         val audio = recorder ?: return
         recorder = null
+        HandsetSensors.captureReady(false)
+        if (Build.VERSION.SDK_INT >= 29) {
+            captureCallback?.let { runCatching { audio.unregisterAudioRecordingCallback(it) } }
+            captureCallback = null
+        }
         runCatching { audio.stop() }
         audio.release()
         PluginHost.emit("remoteinput", "micState", JSONObject().put("ready", false).put("reason", "closed"))
@@ -238,8 +268,23 @@ class RemoteInput : MyGoPlugin {
         val size = AudioRecord.getMinBufferSize(16000, channels, format)
         val audio = AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000, channels, format, maxOf(size, 2560))
         recorder = audio
+        if (Build.VERSION.SDK_INT >= 29) {
+            // Android can leave the recorder running but silence its input during calls.
+            val callback = object : AudioManager.AudioRecordingCallback() {
+                override fun onRecordingConfigChanged(configs: MutableList<AudioRecordingConfiguration>) {
+                    if (recorder === audio) {
+                        HandsetSensors.captureReady(audio.activeRecordingConfiguration?.isClientSilenced == false)
+                    }
+                }
+            }
+            runCatching {
+                audio.registerAudioRecordingCallback(PluginHost.context.mainExecutor, callback)
+                captureCallback = callback
+            }
+        }
         audio.startRecording()
         check(audio.recordingState == AudioRecord.RECORDSTATE_RECORDING)
+        HandsetSensors.captureReady(Build.VERSION.SDK_INT < 29 || audio.activeRecordingConfiguration?.isClientSilenced != true)
         PluginHost.emit("remoteinput", "micState", JSONObject().put("ready", true).put("reason", "live"))
         Thread {
             val data = ByteArray(640)
@@ -248,6 +293,12 @@ class RemoteInput : MyGoPlugin {
                 if (count <= 0 || recorder !== audio) break
                 val encoded = Base64.encodeToString(data, 0, count, Base64.NO_WRAP)
                 PluginHost.emit("remoteinput", "pcm", JSONObject().put("data", encoded))
+            }
+            Handler(Looper.getMainLooper()).post {
+                if (recorder === audio) {
+                    stop()
+                    HandsetSensors.serviceReady(false)
+                }
             }
         }.start()
     }
