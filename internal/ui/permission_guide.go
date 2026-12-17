@@ -2,28 +2,13 @@ package ui
 
 import (
 	"fmt"
-	"strings"
+
 	"time"
 
 	"github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
-	"github.com/ybbapp/mypeless/internal/i18n"
 )
-
-// Onboarding is a one-time setup flag. After it completes, missing macOS
-// permissions used to be silent: CheckPermissions updated the snapshot, but
-// the workspace never reopened a guide. This flow fills that gap without
-// locking the app — Later returns to the workspace, and the sidebar keeps
-// a way back until every required permission is granted.
-
-func (s *appState) watchPermissionGuide() {
-	watchChange(s.onboarding.Get, func(active bool) {
-		if !active {
-			s.considerLaunchPermissionGuide()
-		}
-	})
-}
 
 func (s *appState) pollPermissions() {
 	go func() {
@@ -41,31 +26,13 @@ func (s *appState) pollPermissions() {
 }
 
 func (s *appState) notePermissionStatus(st domain.PermissionStatus) {
+	if st.Accessibility != domain.PermissionGranted || st.InputMonitoring != s.permStatus.Peek().InputMonitoring {
+		s.shortcutHealthy.Set(false)
+	}
 	s.permStatus.Set(st)
 	provider := s.snap.Peek().Settings.STT.Provider
 	if permissionStatusKnown(st) && len(missingRequiredPermissions(st, provider)) == 0 && s.permGuideOpen.Peek() {
 		s.permGuideOpen.Set(false)
-	}
-	s.considerLaunchPermissionGuide()
-}
-
-// considerLaunchPermissionGuide opens the guide once, on the first known
-// status after onboarding, when a required permission is missing. Later
-// losses stay in the sidebar so an in-progress session is not interrupted.
-func (s *appState) considerLaunchPermissionGuide() {
-	if s.permLaunchDecided || s.permGuideDismissed {
-		return
-	}
-	if s.onboarding.Peek() {
-		return
-	}
-	st := s.permStatus.Peek()
-	if !permissionStatusKnown(st) {
-		return
-	}
-	s.permLaunchDecided = true
-	if len(missingRequiredPermissions(st, s.snap.Peek().Settings.STT.Provider)) > 0 {
-		s.openPermissionGuide()
 	}
 }
 
@@ -76,14 +43,12 @@ func (s *appState) openPermissionGuide() {
 }
 
 func (s *appState) dismissPermissionGuide() {
-	s.permGuideDismissed = true
-	s.permLaunchDecided = true
 	s.permGuideOpen.Set(false)
 }
 
 func (s *appState) openPermissionSettingsPage() {
 	s.dismissPermissionGuide()
-	s.openSettingsTab(2) // Basics & Permissions
+	s.openSystem(1)
 }
 
 func capsuleSuggestsPermissionIssue(cs domain.CapsuleState) bool {
@@ -96,18 +61,6 @@ func capsuleSuggestsPermissionIssue(cs domain.CapsuleState) bool {
 	default:
 		return false
 	}
-}
-
-func joinPermissionNames(tr *i18n.Translator, lang domain.Language, perms []domain.Permission) string {
-	names := make([]string, len(perms))
-	for i, p := range perms {
-		names[i] = permissionTitle(tr, lang, p)
-	}
-	sep := ", "
-	if strings.HasPrefix(strings.ToLower(string(lang)), "zh") {
-		sep = "、"
-	}
-	return strings.Join(names, sep)
 }
 
 func renderPermissionGuide(s *appState) {
@@ -290,68 +243,5 @@ func renderPermissionGuideContent(
 				})
 			})
 		})
-	})
-}
-
-func renderPermissionSidebarAlert(s *appState, lang domain.Language) {
-	mygoui.Show(func() bool {
-		return len(missingRequiredPermissions(s.permStatus.Get(), s.snap.Get().Settings.STT.Provider)) > 0
-	}, func() {
-		action := t(s.tr, lang, "permissions.sidebar.action")
-		mygoui.ButtonBase().
-			Label(action).
-			OnClick(s.openPermissionGuide).
-			Style(
-				style.Width(style.Fill),
-				style.Padding(8, 10),
-				style.Radius(10),
-				style.BorderWidth(1),
-				style.Gap(3),
-				style.Cursor(style.CursorPointer),
-				style.NoShrink(true),
-				style.Dynamic(func() style.Attr {
-					tk := TokensFor(mygoui.Current().Theme().Dark)
-					return style.Of(
-						style.Background(tk.WarningSoft),
-						style.BorderColor(tk.Warning.Alpha(0.42)),
-					)
-				}),
-				style.Hover(style.BorderColor(style.Palette.Warning)),
-			).
-			Children(func() {
-				mygoui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
-					mygoui.Box().Style(
-						style.Width(7),
-						style.Height(7),
-						style.Radius(3.5),
-						style.NoShrink(true),
-						style.Background(style.Palette.Warning),
-					)
-					mygoui.Text(t(s.tr, lang, "permissions.sidebar.title")).Style(
-						style.FontSize(12),
-						style.FontWeight(style.Semibold),
-						style.TextColor(style.Palette.Warning),
-						style.SingleLine(true),
-						style.Grow(1),
-					)
-				})
-				mygoui.Text(func() string {
-					missing := missingRequiredPermissions(s.permStatus.Get(), s.snap.Get().Settings.STT.Provider)
-					if len(missing) == 0 {
-						return ""
-					}
-					return t(s.tr, lang, "permissions.sidebar.summary", len(missing), joinPermissionNames(s.tr, lang, missing))
-				}).Style(
-					style.FontSize(11),
-					style.TextColor(style.Palette.Text),
-					style.MaxLines(2),
-				)
-				mygoui.Text(action).Style(
-					style.FontSize(11),
-					style.FontWeight(style.Semibold),
-					style.TextColor(style.Palette.Warning),
-					style.SingleLine(true),
-				)
-			})
 	})
 }

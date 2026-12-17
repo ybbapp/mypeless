@@ -90,7 +90,8 @@ func TestSyncSettings(test *testing.T) {
 	visible := func(text string) {
 		waitFor(test, view, text, func() bool { return view.HasExactText(text) })
 	}
-	click("iCloud Sync")
+	click("Shortcuts & System")
+	click("Sync & About")
 	visible("Submitted to iCloud Drive")
 	click("Enable iCloud Sync")
 	visible("Off")
@@ -167,7 +168,7 @@ func TestSyncHistoryRefresh(test *testing.T) {
 func TestSyncSettingsPreserveDraft(test *testing.T) {
 	ctrl := newFakeController(true)
 	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageSettings, nil)), 980, 960)
-	syncClick(test, view, "AI Config")
+	syncClick(test, view, "AI Polish & Models")
 	syncClick(test, view, "LLM Model")
 	view.KeyPress(mygoui.Super, mygoui.KeyA)
 	view.KeyPress(0, mygoui.KeyBackspace)
@@ -177,7 +178,8 @@ func TestSyncSettingsPreserveDraft(test *testing.T) {
 	ctrl.snap.Sync.Enabled = true
 	ctrl.publishLocked(true)
 	ctrl.mu.Unlock()
-	syncClick(test, view, "iCloud Sync")
+	syncClick(test, view, "Shortcuts & System")
+	syncClick(test, view, "Sync & About")
 	waitFor(test, view, "remote update", func() bool { return view.HasText("Syncing…") })
 	syncClick(test, view, "Save Settings")
 	waitFor(test, view, "merged settings", func() bool {
@@ -189,7 +191,7 @@ func TestSyncSettingsPreserveDraft(test *testing.T) {
 func TestSyncRefreshPreservesPendingKey(test *testing.T) {
 	ctrl := newFakeController(true)
 	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageSettings, nil)), 980, 960)
-	syncClick(test, view, "AI Config")
+	syncClick(test, view, "AI Polish & Models")
 	syncClick(test, view, "LLM API Key")
 	view.Type("pending-key")
 	ctrl.mu.Lock()

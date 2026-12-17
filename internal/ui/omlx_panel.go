@@ -28,7 +28,7 @@ func renderOMLXRecommendationCallout(s *appState, lang domain.Language, onSwitch
 			})
 		})
 	}
-	mygoui.Column().Style(omlxAccentBox(10, 12), style.Gap(4)).Children(func() {
+	mygoui.Column().Style(style.Gap(4)).Children(func() {
 		omlxRow(func() {
 			omlxRow(func() {
 				mygoui.Text(t(s.tr, lang, "settings.omlx.recommendTitle")).Style(style.FontSize(13), style.FontWeight(style.Semibold))
@@ -44,24 +44,14 @@ func renderOMLXRecommendationCallout(s *appState, lang domain.Language, onSwitch
 					return toneInfo
 				})
 			}, style.Wrap(true))
-			mygoui.PrimaryButton(t(s.tr, lang, "settings.omlx.switchButton")).Label(t(s.tr, lang, "settings.omlx.switchButton")).OnClick(onSwitch)
+			mygoui.Button(t(s.tr, lang, "settings.omlx.switchButton")).Label(t(s.tr, lang, "settings.omlx.switchButton")).OnClick(onSwitch)
 		}, style.Justify(style.SpaceBetween))
-		mygoui.Text(t(s.tr, lang, "settings.omlx.recommendReason")).Style(mutedTextStyle)
 	})
 }
-
-type omlxPanelViewMode int
-
-const (
-	omlxViewSpeechPicker omlxPanelViewMode = iota // Tab 0: pure model picker, zero server config
-	omlxViewEngineCard                            // Tab 1: local AI engine, model repo, advanced settings
-	omlxViewOnboarding                            // Onboarding compact panel
-)
 
 type omlxPanelController struct {
 	s       *appState
 	lang    domain.Language
-	view    omlxPanelViewMode
 	ctx     context.Context
 	cancel  context.CancelFunc
 	baseURL *mygoui.Signal[string]
@@ -105,7 +95,6 @@ type omlxPanelController struct {
 func newOMLXPanelController(
 	s *appState,
 	lang domain.Language,
-	view omlxPanelViewMode,
 	baseURLSig, keyInput *mygoui.Signal[string],
 	hasKey *mygoui.Signal[bool],
 	testMsg *mygoui.Signal[string],
@@ -139,7 +128,6 @@ func newOMLXPanelController(
 	p := &omlxPanelController{
 		s:                     s,
 		lang:                  lang,
-		view:                  view,
 		ctx:                   panelCtx,
 		cancel:                panelCancel,
 		baseURL:               baseURLSig,
@@ -290,7 +278,7 @@ func (p *omlxPanelController) detectNow(ctx context.Context, mode string) stt.OM
 func (p *omlxPanelController) persistSettings(next domain.Settings, successToast string) {
 	p.s.settingsDraft.Set(next)
 	p.s.settingsDirty.Set(true)
-	if p.view == omlxViewOnboarding || p.s.ctrl == nil {
+	if p.s.ctrl == nil {
 		return
 	}
 	p.s.updateSettingsWithError(next, func() {
@@ -300,14 +288,15 @@ func (p *omlxPanelController) persistSettings(next domain.Settings, successToast
 	}, nil)
 }
 
-func (p *omlxPanelController) selectAndSaveSTTModel(modelID string) {
+func (p *omlxPanelController) selectSTTModel(modelID string) {
 	if modelID = strings.TrimSpace(modelID); modelID != "" {
 		p.clearTestStatus()
-		p.persistSettings(omlxNormalizeSettings(p.s.settingsDraft.Peek(), modelID), t(p.s.tr, p.lang, "settings.omlx.modelApplied", modelID))
+		p.s.settingsDraft.Set(omlxNormalizeSettings(p.s.settingsDraft.Peek(), modelID))
+		p.s.settingsDirty.Set(true)
 	}
 }
 
-func (p *omlxPanelController) selectAndSavePolishModel(modelID string) {
+func (p *omlxPanelController) selectPolishModel(modelID string) {
 	modelID = strings.TrimSpace(modelID)
 	if modelID == "" {
 		return
@@ -318,16 +307,8 @@ func (p *omlxPanelController) selectAndSavePolishModel(modelID string) {
 		BaseURL:  "",
 		Model:    modelID,
 	}
-	p.s.replaceSettingsDraft(next)
+	p.s.settingsDraft.Set(next)
 	p.s.settingsDirty.Set(true)
-	toastMsg := t(p.s.tr, p.lang, "settings.omlx.polishModelApplied", modelID)
-	if p.s.ctrl == nil {
-		p.s.toast(toastMsg)
-		return
-	}
-	p.s.updateSettingsWithError(next, func() {
-		p.s.toast(toastMsg)
-	}, nil)
 }
 
 func (p *omlxPanelController) runManagedOp(busyTag string, markStartErr, toastOnErr bool, fn func() (stt.OMLXManagedConfig, error), onOK func(stt.OMLXManagedConfig)) {
@@ -397,19 +378,15 @@ func (p *omlxPanelController) startManaged(auto bool) {
 	}, func(mc stt.OMLXManagedConfig) {
 		p.applyManagedConfigToForm(mc)
 		cur := p.s.settingsDraft.Peek()
-		if cur.STT.Provider == domain.STTOMLX || p.view != omlxViewEngineCard {
+		if cur.STT.Provider == domain.STTOMLX {
 			next := omlxNormalizeSettings(cur, "")
 			next.STT.OMLXMode, next.STT.BaseURL = omlxModeManaged, ""
 			if p.baseURL != nil && p.baseURL.Peek() != "" {
 				p.baseURL.Set("")
 			}
 			curSaved := p.s.snap.Peek().Settings.STT
-			if !auto || curSaved.Provider != domain.STTOMLX || effectiveOMLXMode(curSaved) != omlxModeManaged || strings.TrimSpace(curSaved.BaseURL) != "" {
-				toastMsg := ""
-				if !auto {
-					toastMsg = t(p.s.tr, p.lang, "settings.omlx.serverStarted")
-				}
-				p.persistSettings(next, toastMsg)
+			if !auto && !p.s.settingsDirty.Peek() && curSaved.Provider == domain.STTOMLX {
+				p.persistSettings(next, t(p.s.tr, p.lang, "settings.omlx.serverStarted"))
 			} else {
 				p.s.settingsDraft.Set(next)
 			}
@@ -491,9 +468,6 @@ func (p *omlxPanelController) startPollDownloads() {
 			case <-p.ctx.Done():
 				return
 			case <-ticker.C:
-				if p.view == omlxViewSpeechPicker && p.s.settingsDraft.Peek().STT.Provider != domain.STTOMLX {
-					return
-				}
 				mode := p.currentMode()
 				st := p.detectNow(p.ctx, mode)
 				if p.ctx.Err() != nil {
@@ -532,7 +506,7 @@ func (p *omlxPanelController) switchMode(targetMode string) {
 	}
 	p.s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
 		c.STT.OMLXMode = targetMode
-		if c.STT.Provider == domain.STTOMLX || p.view != omlxViewEngineCard {
+		if c.STT.Provider == domain.STTOMLX {
 			c.STT.Provider = domain.STTOMLX
 			c.STT.BaseURL = nextURL
 			c.STT.CredentialKey = omlxCredKey(c.STT)
@@ -587,7 +561,7 @@ func (p *omlxPanelController) importSystemConfig(switchAndSave bool) {
 			p.lastExternalBaseURL = baseURL
 			next := p.s.settingsDraft.Peek()
 			next.STT.OMLXMode = omlxModeExternal
-			if next.STT.Provider == domain.STTOMLX || p.view != omlxViewEngineCard {
+			if next.STT.Provider == domain.STTOMLX {
 				next.STT.Provider = domain.STTOMLX
 				next.STT.BaseURL = baseURL
 				next.STT.CredentialKey = omlxCredKey(next.STT)
@@ -686,7 +660,7 @@ func (p *omlxPanelController) triggerDownload(repoID, displayName string) {
 				p.busyActionSig.Set("")
 				p.applyManagedConfigToForm(startedMC)
 				cur := p.s.settingsDraft.Peek()
-				if cur.STT.Provider == domain.STTOMLX || p.view != omlxViewEngineCard {
+				if cur.STT.Provider == domain.STTOMLX {
 					next := omlxNormalizeSettings(cur, "")
 					next.STT.OMLXMode, next.STT.BaseURL = omlxModeManaged, ""
 					p.s.settingsDraft.Set(next)
@@ -766,7 +740,7 @@ func (p *omlxPanelController) installSystemAndStart() {
 			}
 			p.applyManagedConfigToForm(mc)
 			cur := p.s.settingsDraft.Peek()
-			if cur.STT.Provider == domain.STTOMLX || p.view != omlxViewEngineCard {
+			if cur.STT.Provider == domain.STTOMLX {
 				next := omlxNormalizeSettings(cur, "")
 				next.STT.OMLXMode, next.STT.BaseURL = omlxModeManaged, ""
 				p.persistSettings(next, t(p.s.tr, p.lang, "settings.omlx.installSuccess"))
@@ -977,7 +951,7 @@ func (p *omlxPanelController) renderSpeechModelList() {
 				if installed {
 					card.Label(meta.Name).AccessSelected(isSelected).OnClick(func() {
 						if !isSelected {
-							p.selectAndSaveSTTModel(item.ID)
+							p.selectSTTModel(item.ID)
 						}
 					})
 				}
@@ -1057,7 +1031,7 @@ func (p *omlxPanelController) renderSpeechModelList() {
 						Style(rowAttrs...).
 						OnClick(func() {
 							if !isSelected {
-								p.selectAndSaveSTTModel(model.ID)
+								p.selectSTTModel(model.ID)
 							}
 						}).
 						Children(func() {
@@ -1155,11 +1129,7 @@ func (p *omlxPanelController) renderContextualStrips(showExternalKey bool) {
 	})
 }
 
-// renderOMLXSpeechPicker renders Tab 0's ultra-clean oMLX speech model picker:
-// zero server ports/keys/proxies/advanced forms — just status + link to AI Config + flat model cards.
-func renderOMLXSpeechPicker(s *appState, lang domain.Language) {
-	p := newOMLXPanelController(s, lang, omlxViewSpeechPicker, nil, nil, nil, nil, nil, nil)
-
+func renderOMLXSpeechPicker(s *appState, lang domain.Language, p *omlxPanelController) {
 	langOpts := omlxLanguageOptions(s.tr, lang)
 	langSel := mygoui.NewSignal(labelForOption(langOpts, s.settingsDraft.Peek().STT.Language))
 	watchChange(langSel.Get, func(lbl string) {
@@ -1170,7 +1140,7 @@ func renderOMLXSpeechPicker(s *appState, lang domain.Language) {
 	})
 
 	mygoui.Column().Style(subtleCardStyle, style.Gap(10)).Children(func() {
-		// Top 1-line status bar + language + jump to Tab 1 AI Config
+
 		omlxRow(func() {
 			reactiveStatusBadge(func() string {
 				mode := effectiveOMLXMode(s.settingsDraft.Get().STT)
@@ -1183,40 +1153,14 @@ func renderOMLXSpeechPicker(s *appState, lang domain.Language) {
 			})
 			omlxRow(func() {
 				mygoui.Select(langSel, optionLabels(langOpts)).Label(t(s.tr, lang, "settings.sttLanguage"))
-				mygoui.Button(func() string {
-					st := p.getStatus()
-					if effectiveOMLXMode(s.settingsDraft.Get().STT) == omlxModeManaged && !omlxCLIReady(st) && !st.ManagedRunning && !p.checkingSig.Get() {
-						return t(s.tr, lang, "settings.omlx.enableInAIConfig")
-					}
-					return t(s.tr, lang, "settings.omlx.manageAIConfig")
-				}).Label("Manage Local AI Config").OnClick(func() { s.openAIConfigTab(false) })
+
 			}, style.Gap(6), style.Wrap(true))
 		}, style.Justify(style.SpaceBetween), style.Wrap(true))
-
-		// System oMLX reuse bar when detected on :8000 (managed not running)
-		mygoui.Show(func() bool {
-			st := p.getStatus()
-			return p.modeIdxSig.Get() == 0 && !st.ManagedRunning && st.SystemOMLXDetected
-		}, func() {
-			omlxRow(func() {
-				mygoui.Text(func() string {
-					return t(s.tr, lang, "settings.omlx.systemDetected", omlxShortAddr(p.getStatus().SystemOMLXBaseURL, 8000))
-				}).Style(style.FontSize(12.5), style.FontWeight(style.Medium))
-				mygoui.PrimaryButton(t(s.tr, lang, "settings.omlx.reuseButton")).Label(t(s.tr, lang, "settings.omlx.reuseButton")).
-					Disabled(p.busyDisabled).OnClick(func() { p.importSystemConfig(true) })
-			}, style.Justify(style.SpaceBetween), omlxAccentBox(8, 12))
-		})
-
-		mygoui.Show(func() bool { return p.actionErrSig.Get() != "" }, func() {
-			reactiveStatusBadge(p.actionErrSig.Get, func() badgeTone { return toneDanger })
-		})
 
 		p.renderSpeechModelList()
 	})
 }
 
-// renderOMLXEngineCard renders Tab 1 Card 1: Local AI Engine · oMLX, local model repository (STT + LLM),
-// custom model download, and collapsible Advanced Settings.
 func renderOMLXEngineCard(s *appState, lang domain.Language) {
 	draft := s.settingsDraft.Peek()
 	initExtURL := ""
@@ -1255,7 +1199,7 @@ func renderOMLXEngineCard(s *appState, lang domain.Language) {
 		omlxTestMsg.Set("")
 	})
 
-	p := newOMLXPanelController(s, lang, omlxViewEngineCard, omlxBaseURLSig, omlxKeyInput, hasOMLXKey, omlxTestMsg, omlxTestOk, checkOMLXKey)
+	p := newOMLXPanelController(s, lang, omlxBaseURLSig, omlxKeyInput, hasOMLXKey, omlxTestMsg, omlxTestOk, checkOMLXKey)
 
 	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
 		// Header row: Local AI Engine · oMLX + Mode switcher + Status badge + Refresh
@@ -1276,6 +1220,7 @@ func renderOMLXEngineCard(s *appState, lang domain.Language) {
 		}, style.Justify(style.SpaceBetween), style.Wrap(true))
 
 		p.renderContextualStrips(true)
+		renderOMLXSpeechPicker(s, lang, p)
 
 		// Local Model Repository (~/.omlx/models) — visible when engine is running
 		mygoui.Show(func() bool {
@@ -1326,7 +1271,7 @@ func renderOMLXEngineCard(s *appState, lang domain.Language) {
 										statusBadge(t(s.tr, lang, "settings.omlx.polishInUse"), toneAccent)
 									} else {
 										mygoui.Button(t(s.tr, lang, "settings.omlx.setAsPolish")).Label("Use LLM " + m.ID).OnClick(func() {
-											p.selectAndSavePolishModel(m.ID)
+											p.selectPolishModel(m.ID)
 										})
 									}
 								}
@@ -1582,56 +1527,5 @@ func renderOMLXEngineCard(s *appState, lang domain.Language) {
 				renderAnchoredConsole(s, lang, p.agentRunSig, agentcli.SourceTroubleshoot, p.agentConsoleOpen, p.agentDiffOpen)
 			})
 		})
-	})
-}
-
-// renderOMLXPanel renders the compact onboarding oMLX panel (mode switcher, install/reuse/external address, and speech models).
-func renderOMLXPanel(
-	s *appState,
-	lang domain.Language,
-	sttBaseURLSig, sttKeyInput *mygoui.Signal[string],
-	hasSTTKey *mygoui.Signal[bool],
-	sttTestMsg *mygoui.Signal[string],
-	sttTestOk *mygoui.Signal[bool],
-	checkSTTKey func(domain.STTProvider, string),
-	compact bool,
-) {
-	p := newOMLXPanelController(s, lang, omlxViewOnboarding, sttBaseURLSig, sttKeyInput, hasSTTKey, sttTestMsg, sttTestOk, checkSTTKey)
-
-	langOpts := omlxLanguageOptions(s.tr, lang)
-	langSel := mygoui.NewSignal(labelForOption(langOpts, s.settingsDraft.Peek().STT.Language))
-	watchChange(langSel.Get, func(lbl string) {
-		if val, ok := valueForOption(langOpts, lbl); ok {
-			s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.Language = val; return c })
-			s.settingsDirty.Set(true)
-		}
-	})
-
-	mygoui.Column().Style(subtleCardStyle, style.Gap(10)).Children(func() {
-		omlxRow(func() {
-			mygoui.Segmented(p.modeIdxSig, t(s.tr, lang, "settings.omlx.modeManaged"), t(s.tr, lang, "settings.omlx.modeExternal")).
-				Label(t(s.tr, lang, "settings.omlx.modeLabel"))
-			omlxRow(func() {
-				reactiveStatusBadge(func() string {
-					txt, _ := omlxStatusBadgeInfo(s.tr, lang, p.modeIdxSig.Get(), p.getStatus(), p.checkingSig.Get(), p.busyActionSig.Get(), p.startFailedSig.Get())
-					return txt
-				}, func() badgeTone {
-					_, tone := omlxStatusBadgeInfo(s.tr, lang, p.modeIdxSig.Get(), p.getStatus(), p.checkingSig.Get(), p.busyActionSig.Get(), p.startFailedSig.Get())
-					return tone
-				})
-				mygoui.Button(t(s.tr, lang, "settings.omlx.refresh")).Label(t(s.tr, lang, "settings.omlx.refresh")).OnClick(p.refreshStatus)
-			}, style.Gap(6))
-		}, style.Justify(style.SpaceBetween), style.Wrap(true))
-
-		p.renderContextualStrips(!compact)
-
-		mygoui.Divider()
-
-		omlxRow(func() {
-			mygoui.Text(t(s.tr, lang, "settings.omlx.modelsTitle")).Style(style.FontSize(13), style.FontWeight(style.Semibold))
-			mygoui.Select(langSel, optionLabels(langOpts)).Label(t(s.tr, lang, "settings.sttLanguage"))
-		}, style.Justify(style.SpaceBetween))
-
-		p.renderSpeechModelList()
 	})
 }

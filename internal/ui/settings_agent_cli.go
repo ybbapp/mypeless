@@ -326,6 +326,17 @@ func renderSettingsAgentCLICard(s *appState, lang domain.Language) {
 				})
 		})
 		renderAnchoredConsole(s, lang, runSig, agentcli.SourceTest, consoleExpanded, diffExpanded)
+		mygoui.DynamicOn(detSig.Get, func(d *agentcli.Detection) {
+			mygoui.Show(func() bool { return !checkingSig.Get() }, func() {
+				mygoui.Row().Style(style.Gap(8), style.Wrap(true)).Children(func() {
+					provider := s.settingsDraft.Peek().AgentCLI.Provider
+					if d.Active != nil || len(d.Available) > 0 {
+						mygoui.PrimaryButton(s.TPeek("setup.launch")).Disabled(s.settingsDirty.Get).OnClick(func() { s.handoff(lang, provider, false) })
+					}
+					mygoui.Button(s.TPeek("setup.copy")).OnClick(func() { s.handoff(lang, provider, true) })
+				})
+			})
+		})
 		if s.opts.CLIExecutable != "" {
 			// Hand off the exact running binary, even outside /Applications or
 			// when the agent was started without the user's interactive PATH.

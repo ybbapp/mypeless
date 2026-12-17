@@ -30,7 +30,9 @@ func TestPhoneMicRemoteToggleAndAccessibilityPrompt(t *testing.T) {
 
 		tr := &i18n.Translator{}
 		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 820)
-		dismissLaunchPermissionGuide(t, tt)
+		if tt.HasText("Permission setup") {
+			t.Fatal(tt.Texts())
+		}
 
 		// Default: DisablePhoneRemote is false -> switch ON, accessibility prompt visible.
 		waitFor(t, tt, "remote toggle and accessibility prompt visible in invite state", func() bool {
@@ -94,11 +96,11 @@ func TestPhoneMicRemoteToggleAndAccessibilityPrompt(t *testing.T) {
 		})
 
 		// Navigating to Settings should show clean state (no false unsaved changes badge).
-		if err := tt.Click("设置"); err != nil {
+		if err := tt.Click("声音与识别"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "settings page is clean after immediate remote toggles", func() bool {
-			return tt.HasText("存储在本地设备上。绝不会发送到 Mypeless 服务器。") && !tt.HasText("你有未保存的更改")
+			return tt.HasText("语音转文字") && !tt.HasText("你有未保存的更改")
 		})
 
 		assertNoReactiveBugs(t, tt)
@@ -125,7 +127,9 @@ func TestPhoneMicRemoteToggleAndAccessibilityPrompt(t *testing.T) {
 
 		tr := &i18n.Translator{}
 		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 820)
-		dismissLaunchPermissionGuide(t, tt)
+		if tt.HasText("Permission setup") {
+			t.Fatal(tt.Texts())
+		}
 
 		waitFor(t, tt, "connected phone mic shows Remote On badge and accessibility banner", func() bool {
 			return tt.HasText("Connected") &&
@@ -204,7 +208,7 @@ func TestPhoneMicRemoteToggleAndAccessibilityPrompt(t *testing.T) {
 		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 1500)
 
 		// Make an unsaved edit in AI Polish settings.
-		if err := tt.Click("AI 润色"); err != nil {
+		if err := tt.Click("AI 润色与模型"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "AI polish switch visible", func() bool {
@@ -239,7 +243,7 @@ func TestPhoneMicRemoteToggleAndAccessibilityPrompt(t *testing.T) {
 		})
 
 		// Returning to Settings still preserves dirty state and unsaved AutoPolish draft.
-		if err := tt.Click("设置"); err != nil {
+		if err := tt.Click("AI 润色与模型"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "unsaved changes preserved in settings", func() bool {

@@ -63,16 +63,20 @@ func usageTester(test *testing.T, theme domain.Theme) (*mygoui.Tester, *fakeCont
 		return data, nil
 	}
 	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1050)
-	waitFor(test, view, "usage summary", func() bool { return view.HasText("近 30 天 API 预估费用 $0.91") && view.HasText("Slack") })
+	waitFor(test, view, "transcript cost", func() bool {
+		return view.HasText("Slack") && slices.Contains(view.Texts(), "润色") && view.HasText("听写润色 · 124 tok · 48 tok/s · API 预估 $0.000026")
+	})
+	syncClick(test, view, "用量与费用")
+	waitFor(test, view, "usage summary", func() bool { return view.HasText("近 30 天 API 预估费用 $0.91") })
 	return view, ctrl
 }
 
 func TestHistoryUsage(test *testing.T) {
 	view, ctrl := usageTester(test, domain.ThemeLight)
-	if view.HasText("已为你省下") || view.HasText("缓存省") || view.HasText("Polish") || !slices.Contains(view.Texts(), "润色") {
+	if view.HasText("已为你省下") || view.HasText("缓存省") || view.HasText("Polish") {
 		test.Fatal(view.Texts())
 	}
-	for _, text := range []string{"用量与费用", "累计 1.0M tokens · 128 次 AI 处理", "平均 42.5 tok/s · 首字 186 ms", "近 7 天 Token 趋势", "近 7 天活跃 6 天", "12/5", "12/6", "12/7", "12/8", "12/9", "12/10", "今天", "近 30 天 Token 构成", "本地免费 68%", "云端缓存 20%", "云端计费 12%", "今日费用", "今日 63.4k tok", "$0.5100", "$0.7400", "$0.9100", "42.5 tok/s", "缓存命中 32%", "极速响应", "听写润色", "实时流式润色", "翻译", "Agent 文档与笔记整理", "$0.0700", "$0.5600", "听写润色 · 124 tok · 48 tok/s · API 预估 $0.000026", "$1.00"} {
+	for _, text := range []string{"用量与费用", "累计 1.0M tokens · 128 次 AI 处理", "平均 42.5 tok/s · 首字 186 ms", "近 7 天 Token 趋势", "近 7 天活跃 6 天", "12/5", "12/6", "12/7", "12/8", "12/9", "12/10", "今天", "近 30 天 Token 构成", "本地免费 68%", "云端缓存 20%", "云端计费 12%", "今日费用", "今日 63.4k tok", "$0.5100", "$0.7400", "$0.9100", "42.5 tok/s", "缓存命中 32%", "极速响应", "听写润色", "实时流式润色", "翻译", "Agent 文档与笔记整理", "$0.0700", "$0.5600", "$1.00"} {
 		if !view.HasText(text) {
 			test.Fatal(text, view.Texts())
 		}
@@ -109,21 +113,25 @@ func TestHistoryUsageInteractions(test *testing.T) {
 		test.Fatal(view.Texts())
 	}
 	click("展开")
+	click("转写记录")
 	click("搜索历史记录...")
 	view.Type("middleware")
-	waitFor(test, view, "compact search results", func() bool { return view.HasText("展开") && !view.HasText("Slack") && view.HasText("代码注释") })
+	waitFor(test, view, "compact search results", func() bool {
+		return !view.HasText("每日预算") && !view.HasText("Slack") && view.HasText("代码注释")
+	})
+	click("用量与费用")
 	ctrl.mu.Lock()
 	ctrl.publishLocked(true)
 	ctrl.updateSettingsErr = context.Canceled
 	ctrl.mu.Unlock()
 	waitFor(test, view, "refreshed cost", func() bool { return view.HasText("近 30 天 $1.25") })
-	view.Key(0, mygoui.KeyEscape)
+	click("展开")
 	waitFor(test, view, "expanded", func() bool { return view.HasText("近 30 天 API 预估费用 $1.25") })
 	click("每日预算")
 	click("$2.00")
 	waitFor(test, view, "budget rollback", func() bool { return view.HasText("设置保存失败") && view.HasText("$1.00") })
-	click("设置")
-	click("AI 配置")
+
+	click("AI 助手与维护")
 	if view.HasText("用量与费用") || view.HasText("每日云端费用上限") {
 		test.Fatal(view.Texts())
 	}
@@ -251,7 +259,7 @@ func TestAgentDiagnostics(t *testing.T) {
 	svc := &fakeAgentCLIService{launchRes: agentcli.LaunchResult{Launched: true, AgentProvider: "codex"}}
 	opts.AgentCLI = svc
 	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 2200)
-	if err := view.Click("AI 配置"); err != nil {
+	if err := view.Click("AI 助手与维护"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, view, "diagnostics available", func() bool { return view.HasText("让 AI 检查配置") })
@@ -487,7 +495,7 @@ func (f *fakeAgentCLIService) completeRun(final agentcli.RunState, rec agentcli.
 	}
 }
 
-func TestSettingsV2FourTabsLayoutAndCrossNavigation(t *testing.T) {
+func TestSettingsCrossNavigation(t *testing.T) {
 	ctrl := newFakeController(true)
 	ctrl.snap.Settings.Language = domain.LanguageChinese
 	ctrl.snap.Settings.AutoPolish = true
@@ -551,21 +559,13 @@ func TestSettingsV2FourTabsLayoutAndCrossNavigation(t *testing.T) {
 
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1060, 2200)
 
-	// 1. Tab 0 shows all 4 new tab titles, Speech-to-Text, AI Polish behavior, and Markdown Rules & Vocabulary summary.
-	waitFor(t, tt, "Tab 0 v2 cards ready", func() bool {
-		return tt.HasText("语音识别") &&
-			tt.HasText("AI 配置") &&
-			tt.HasText("按键与权限") &&
-			tt.HasText("iCloud 同步") &&
-			tt.HasText("语音转文字") &&
-			tt.HasText("● 本地 AI 就绪 :18765") &&
-			tt.HasText("DeepSeek · deepseek-chat") &&
-			tt.HasText("更换 / 配置 →") &&
-			tt.HasText("规则与词库") &&
-			tt.HasText("润色规则已生效 · 固定 3 词 · 纠错 2 条 · 候选 5 词 · 2 个场景") &&
-			tt.HasText("启动 Agent 维护")
+	waitFor(t, tt, "sound", func() bool { return tt.HasText("语音转文字") && tt.HasText("● 本地 AI 就绪 :18765") })
+	syncClick(t, tt, "AI 润色与模型")
+	waitFor(t, tt, "polish", func() bool { return tt.HasText("DeepSeek · deepseek-chat") && tt.HasText("润色模型服务") })
+	syncClick(t, tt, "AI 助手与维护")
+	waitFor(t, tt, "maintenance", func() bool {
+		return tt.HasText("润色规则已生效 · 固定 3 词 · 纠错 2 条 · 候选 5 词 · 2 个场景") && tt.HasText("启动 Agent 维护") && tt.HasText("将使用 Pi (pi)")
 	})
-
 	// Copy maintenance prompt & Reload on Tab 0.
 	if err := tt.Click("复制指令"); err != nil {
 		t.Fatal(err)
@@ -582,22 +582,14 @@ func TestSettingsV2FourTabsLayoutAndCrossNavigation(t *testing.T) {
 		return prof.reloadCalls == 1
 	})
 
-	// 2. Click "更换 / 配置 →" -> jumps to Tab 1 AI Config.
-	if err := tt.Click("更换 / 配置 →"); err != nil {
-		t.Fatal(err)
-	}
+	syncClick(t, tt, "声音与识别")
 	waitFor(t, tt, "Tab 1 AI Config ready", func() bool {
 		return tt.HasText("本地 AI 引擎 · oMLX") &&
 			tt.HasText("语音模型（STT）") &&
 			tt.HasText("对话 / 润色模型（LLM）") &&
 			tt.HasText("Qwen3.5-4B-MLX-4bit") &&
-			tt.HasText("设为润色") &&
-			tt.HasText("润色模型服务") &&
-			tt.HasText("本地 Agent CLI") &&
-			tt.HasText("将使用 Pi (pi)") &&
-			tt.HasText("▸ 云端语音识别密钥")
+			tt.HasText("设为润色")
 	})
-
 	// Verify oMLX is the first LLM preset and does not need Base URL or API key.
 	presets := llmProviderPresets(domain.LanguageChinese)
 	if len(presets) == 0 || presets[0].ID != "omlx" || presets[0].Label != "oMLX（本地 AI）" {
@@ -611,17 +603,18 @@ func TestSettingsV2FourTabsLayoutAndCrossNavigation(t *testing.T) {
 	if err := tt.Click("Use LLM Qwen3.5-4B-MLX-4bit"); err != nil {
 		t.Fatal(err)
 	}
+	syncClick(t, tt, "Save Settings")
 	waitFor(t, tt, "oMLX polish model applied and synced to Card 2", func() bool {
 		saved := ctrl.Snapshot().Settings.LLM
 		return saved.Provider == "omlx" &&
 			saved.Model == "Qwen3.5-4B-MLX-4bit" &&
 			tt.HasText("✓ 润色中") &&
-			tt.HasText("实测建议 ≥ 4B 本地模型") &&
+
 			!tt.HasText("Save LLM Key")
 	})
 
 	// 4. Switch back to Tab 0 -> Current polish service reflects oMLX（本地 AI）· Qwen3.5-4B-MLX-4bit.
-	if err := tt.Click("语音识别"); err != nil {
+	if err := tt.Click("AI 润色与模型"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "Tab 0 reflects oMLX polish service", func() bool {
@@ -668,7 +661,7 @@ func TestSettingsV2SenseVoiceLocalLLMPitfallWarning(t *testing.T) {
 
 	// Not shown when using Qwen3-ASR 1.7B.
 	waitFor(t, tt, "tab 0 loaded without SenseVoice warning", func() bool {
-		return tt.HasText("Qwen3-ASR 1.7B") && tt.HasText("oMLX（本地 AI）· Qwen3.5-4B-MLX-4bit")
+		return tt.HasText("Qwen3-ASR 1.7B")
 	})
 	if tt.HasText("SenseVoiceSmall 不自带标点，本地小模型润色易漂移或代答") {
 		t.Fatalf("expected SenseVoice warning to be hidden when using Qwen3-ASR 1.7B")
@@ -681,6 +674,9 @@ func TestSettingsV2SenseVoiceLocalLLMPitfallWarning(t *testing.T) {
 	if err := tt.Click("SenseVoiceSmall"); err != nil {
 		t.Fatal(err)
 	}
+	syncClick(t, tt, "Save Settings")
+	waitFor(t, tt, "model applied", func() bool { return ctrl.Snapshot().Settings.STT.Model == "SenseVoiceSmall" })
+	syncClick(t, tt, "AI 润色与模型")
 	waitFor(t, tt, "SenseVoice + local oMLX pitfall warning shown", func() bool {
 		return tt.HasText("SenseVoiceSmall 不自带标点，本地小模型润色易漂移或代答")
 	})
@@ -715,7 +711,7 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 		}
 		var clip []string
 		var clipMu sync.Mutex
-		opts := newTestOptions(ctrl, PageSettings, nil)
+		opts := newTestOptions(ctrl, PageAgent, nil)
 		opts.Profile = prof
 		opts.AgentCLI = agentSvc
 		opts.ClipboardWriter = func(s string) {
@@ -738,15 +734,15 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 			prof.mu.Lock()
 			opened := prof.openCalls == 1
 			prof.mu.Unlock()
-			return copied && opened && tt.HasText("本地 Agent CLI 不可用，已复制维护指令并打开目录。")
+			return copied && opened && tt.HasText("已复制维护指令并打开词库目录。")
 		})
 
 		// Switch to Tab 1 -> neutral "未检测到" badge, never an error.
-		if err := tt.Click("AI 配置"); err != nil {
+		if err := tt.Click("AI 助手与维护"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "agent CLI shows neutral not detected", func() bool {
-			return tt.HasText("本地 Agent CLI") && tt.HasText("未检测到可用") && tt.HasText("这台 Mac 还没有可用的 Agent") && !tt.HasText("支持但未安装")
+			return tt.HasText("本机 AI 助手") && tt.HasText("未检测到可用") && tt.HasText("未找到本机助手。") && !tt.HasText("支持但未安装")
 		})
 		assertNoReactiveBugs(t, tt)
 	}
@@ -766,7 +762,7 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 		}
 		var clip []string
 		var clipMu sync.Mutex
-		opts := newTestOptions(ctrl, PageSettings, nil)
+		opts := newTestOptions(ctrl, PageAgent, nil)
 		opts.AgentCLI = agentSvc
 		opts.ClipboardWriter = func(s string) {
 			clipMu.Lock()
@@ -775,7 +771,7 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 		}
 		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1800)
 
-		if err := tt.Click("AI 配置"); err != nil {
+		if err := tt.Click("AI 助手与维护"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "missing configured shows gentle fallback notice", func() bool {
@@ -788,7 +784,7 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 			clipMu.Lock()
 			copied := len(clip) > 0 && strings.Contains(clip[len(clip)-1], "Mypeless")
 			clipMu.Unlock()
-			return copied && tt.HasText("本地 Agent CLI 不可用，已复制指令到剪贴板。")
+			return copied && tt.HasText("未能打开助手，指令已复制。")
 		})
 		assertNoReactiveBugs(t, tt)
 	}
@@ -800,7 +796,7 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 		prof := &fakeProfileService{dir: "/Users/tester/.mypeless", summary: profile.Summary{Dir: "/Users/tester/.mypeless"}}
 		var clip []string
 		var clipMu sync.Mutex
-		opts := newTestOptions(ctrl, PageSettings, nil)
+		opts := newTestOptions(ctrl, PageAgent, nil)
 		opts.Profile = prof
 		opts.AgentCLI = nil
 		opts.ClipboardWriter = func(s string) {
@@ -822,7 +818,7 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 			prof.mu.Lock()
 			opened := prof.openCalls == 1
 			prof.mu.Unlock()
-			return copied && opened && tt.HasText("Local Agent CLI unavailable. Copied maintenance prompt and opened folder.")
+			return copied && opened && tt.HasText("Maintenance instructions copied. Vocabulary folder opened.")
 		})
 		assertNoReactiveBugs(t, tt)
 	}
@@ -831,10 +827,10 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 func TestSettingsV2PricingSource(t *testing.T) {
 	ctrl := newFakeController(true)
 	ctrl.snap.Settings.Language = domain.LanguageChinese
-	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts := newTestOptions(ctrl, PageAgent, nil)
 	opts.AgentCLI = &fakeAgentCLIService{}
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1060, 2200)
-	for _, label := range []string{"AI 配置", "Agent CLI 高级参数"} {
+	for _, label := range []string{"AI 助手与维护", "Agent CLI 高级参数"} {
 		if err := tt.Click(label); err != nil {
 			t.Fatal(err)
 		}
@@ -884,7 +880,7 @@ func TestAgentConsoleScreenshots(t *testing.T) {
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Theme = theme
 		ctrl.snap.Settings.Language = domain.LanguageChinese
-		opts := newTestOptions(ctrl, PageSettings, nil)
+		opts := newTestOptions(ctrl, PageAgent, nil)
 		var state *appState
 		view := mygoui.NewTester(func() {
 			state = newAppState(ctrl, &i18n.Translator{}, opts, mygoui.Current())
@@ -948,7 +944,7 @@ func TestSettingsV2AgentInAppProgressCancelAndHistory(t *testing.T) {
 	}
 
 	var clipboard []string
-	opts := newTestOptions(ctrl, PageSettings, &clipboard)
+	opts := newTestOptions(ctrl, PageAgent, &clipboard)
 	opts.Profile = prof
 	opts.AgentCLI = agentSvc
 
@@ -1100,7 +1096,7 @@ func TestSettingsV2AgentInAppProgressCancelAndHistory(t *testing.T) {
 func TestSettingsV2FailedAndSkippedMaintenance(t *testing.T) {
 	ctrl := newFakeController(true)
 	ctrl.snap.Settings.Language = domain.LanguageChinese
-	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts := newTestOptions(ctrl, PageAgent, nil)
 	opts.AgentCLI = &fakeAgentCLIService{history: []agentcli.MaintenanceRecord{
 		{ID: "failed", StartedAt: opts.Now(), Status: "failed", AgentName: "Codex", Summary: "exit 1", LogTail: []string{"fixture log tail"}},
 		{ID: "skipped", StartedAt: opts.Now(), Trigger: "scheduled", Status: "skipped", Summary: "skipped: 2/5 new entries"},
@@ -1126,7 +1122,7 @@ func TestSettingsV2ScheduledMaintenanceAndLaunchMode(t *testing.T) {
 		launchRes: agentcli.LaunchResult{Launched: true, AgentProvider: "codex", Terminal: "herdr"},
 	}
 
-	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts := newTestOptions(ctrl, PageAgent, nil)
 	opts.AgentCLI = agentSvc
 
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1060, 2200)
@@ -1188,7 +1184,7 @@ func TestSettingsV2ScheduledMaintenanceAndLaunchMode(t *testing.T) {
 	})
 
 	// 2. Tab 1 AI Config: Launch Mode defaults to In-app and hides Launch Terminal dropdown.
-	if err := tt.Click("AI 配置"); err != nil {
+	if err := tt.Click("AI 助手与维护"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "launch mode defaults to in-app and hides terminal picker", func() bool {
@@ -1250,10 +1246,10 @@ func TestAgentTestLaunchStaysOnAgentCard(t *testing.T) {
 		},
 		launchRes: agentcli.LaunchResult{Launched: true, AgentProvider: "codex"},
 	}
-	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts := newTestOptions(ctrl, PageAgent, nil)
 	opts.AgentCLI = agentSvc
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1060, 2200)
-	if err := tt.Click("AI 配置"); err != nil {
+	if err := tt.Click("AI 助手与维护"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "test launch button", func() bool { return tt.HasText("测试启动") && !tt.HasText("支持但未安装") })
@@ -1281,15 +1277,14 @@ func TestAgentTestLaunchStaysOnAgentCard(t *testing.T) {
 		defer agentSvc.mu.Unlock()
 		return agentSvc.cancelCalls == 1
 	})
-	if err := tt.Click("语音识别"); err != nil {
+	if err := tt.Click("词库与场景"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "test output does not jump to rules card", func() bool {
-		return tt.HasText("启动 Agent 维护") && tt.HasText("同一周期内只整理一次") && !tt.HasText("test-anchor-ready") && !tt.HasText("停止")
+		return tt.HasText("规则与词库") && !tt.HasText("test-anchor-ready") && !tt.HasText("停止")
 	})
-	if err := tt.Click("启动 Agent 维护"); err != nil {
-		t.Fatal(err)
-	}
+	syncClick(t, tt, "AI 助手与维护")
+	syncClick(t, tt, "启动 Agent 维护")
 	waitFor(t, tt, "maintenance run started in rules card", func() bool {
 		agentSvc.mu.Lock()
 		started := len(agentSvc.runInAppCalls) == 1 && agentSvc.runInAppCalls[0].req.Source == agentcli.SourceMaintenance
@@ -1300,11 +1295,11 @@ func TestAgentTestLaunchStaysOnAgentCard(t *testing.T) {
 	waitFor(t, tt, "maintenance console stays in rules card", func() bool {
 		return tt.HasText("maintenance-anchor-ready") && tt.HasText("启动 Agent 维护")
 	})
-	if err := tt.Click("AI 配置"); err != nil {
+	if err := tt.Click("AI 助手与维护"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "maintenance console does not jump to agent card", func() bool {
-		return tt.HasText("测试启动") && !tt.HasText("maintenance-anchor-ready")
+		return tt.HasText("测试启动") && tt.HasText("maintenance-anchor-ready")
 	})
 	assertNoReactiveBugs(t, tt)
 }
@@ -1313,7 +1308,7 @@ func TestSettingsLaunchHidesWindowAndTrayRecovery(t *testing.T) {
 	ctrl := newFakeController(true)
 	ctrl.snap.Settings.Language = domain.LanguageChinese
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageSettings, nil)), 1040, 1400)
-	if err := tt.Click("按键与权限"); err != nil {
+	if err := tt.Click("快捷键与系统"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "launch controls expanded", func() bool {

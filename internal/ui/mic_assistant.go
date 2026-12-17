@@ -11,7 +11,7 @@ import (
 
 func hasPhysicalMic(devs []domain.AudioDevice) bool {
 	for _, d := range devs {
-		if !d.Virtual {
+		if !d.Virtual && !d.Remote {
 			return true
 		}
 	}
@@ -20,12 +20,12 @@ func hasPhysicalMic(devs []domain.AudioDevice) bool {
 
 func firstPhysicalMic(devs []domain.AudioDevice) (domain.AudioDevice, bool) {
 	for _, d := range devs {
-		if !d.Virtual && d.Default {
+		if !d.Virtual && !d.Remote && d.Default {
 			return d, true
 		}
 	}
 	for _, d := range devs {
-		if !d.Virtual {
+		if !d.Virtual && !d.Remote {
 			return d, true
 		}
 	}
@@ -76,48 +76,6 @@ func micStatusSummary(devs []domain.AudioDevice, loaded bool, selectedID string,
 	return trBi(lang, "Ready: "+dev.Name, "已就绪："+dev.Name), toneSuccess
 }
 
-// renderNoMicHomeBanner shows a compact warning banner at the top of Home
-// only when no physical microphone is detected and no LAN phone mic is connected.
-func renderNoMicHomeBanner(s *appState, lang domain.Language) {
-	mygoui.Show(func() bool {
-		return hasNoMicOrPhone(s)
-	}, func() {
-		mygoui.Row().Style(
-			cardStyle,
-			style.Direction(style.Horizontal),
-			style.Align(style.Center),
-			style.Justify(style.SpaceBetween),
-			style.Gap(12),
-			style.Dynamic(func() style.Attr {
-				fg, bg := toneColors(mygoui.Current().Theme().Dark, toneWarning)
-				return style.Of(style.Background(bg), style.BorderColor(fg.Alpha(0.35)))
-			}),
-		).Children(func() {
-			mygoui.Column().Style(style.Gap(3), style.Grow(1), style.Width(0)).Children(func() {
-				mygoui.Text(trBi(lang,
-					"No physical microphone detected",
-					"未检测到实体麦克风")).Style(style.FontSize(14), style.FontWeight(style.Semibold))
-				mygoui.Text(trBi(lang,
-					"Pair your phone as a LAN microphone below, or connect a microphone in macOS Sound Settings.",
-					"可在下方将手机配对为局域网无线麦克风，或在系统声音设置中连接麦克风。")).Style(mutedTextStyle)
-			})
-
-			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.NoShrink(true)).Children(func() {
-				if s.opts.OpenSoundSettings != nil {
-					mygoui.Button(trBi(lang, "Open Sound Settings", "打开声音设置")).
-						Label("Open Sound Settings").
-						OnClick(s.openSoundSettings)
-				}
-				mygoui.Button(trBi(lang, "Re-check Microphones", "重新检测")).
-					Label("Re-check Microphones").
-					OnClick(s.refreshAudioDevices)
-			})
-		})
-	})
-}
-
-// renderMicLevelMeter renders the live real-time segmented microphone level bar
-// while microphone testing is active.
 func renderMicLevelMeter(s *appState, lang domain.Language) {
 	mygoui.Show(func() bool { return s.micTesting.Get() }, func() {
 		mygoui.Column().Style(subtleCardStyle, style.Gap(6)).Children(func() {

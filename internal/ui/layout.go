@@ -5,8 +5,9 @@ import (
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
-	"github.com/ybbapp/mypeless/internal/updater"
 )
+
+const sidebarWidth = 232
 
 func renderMainShell(s *appState) {
 	mygoui.Box().Style(
@@ -29,18 +30,24 @@ func renderMainShell(s *appState) {
 	})
 }
 
-// renderMainToasts displays refined, non-intrusive floating notifications in
-// the top-right corner of the main window.
 func renderMainToasts(s *appState) {
 	mygoui.Show(func() bool { return len(s.toasts.Get()) > 0 }, func() {
 		mygoui.Column().
 			Label("Notifications").
 			Style(
 				style.Position(style.Absolute),
-				style.Top(58),
-				style.Right(20),
+				style.Dynamic(func() style.Attr {
+					if s.onboarding.Get() || s.permGuideOpen.Get() {
+						return style.Of(style.Left(20), style.Bottom(72))
+					}
+					var bottom float32 = 16
+					if s.settingsDirty.Get() {
+						bottom = 72
+					}
+					return style.Of(style.Left(sidebarWidth+12), style.Bottom(bottom))
+				}),
 				style.ZIndex(200),
-				style.Align(style.End),
+				style.Align(style.Start),
 				style.Gap(8),
 			).
 			Children(func() {
@@ -54,7 +61,7 @@ func renderMainToasts(s *appState) {
 							style.Align(style.Center),
 							style.Padding(9, 13),
 							style.Gap(9),
-							style.MaxWidth(340),
+							style.MaxWidth(320),
 							style.Radius(11),
 							style.BorderWidth(1),
 							style.Background(style.LightDark(style.RGBA(255, 255, 255, 0.97), style.RGBA(26, 30, 39, 0.96))),
@@ -139,7 +146,7 @@ func renderWorkspace(s *appState) {
 		).Children(func() {
 			// Left macOS-style sidebar
 			mygoui.Column().Style(
-				style.Width(226),
+				style.Width(sidebarWidth),
 				style.Height(style.Fill),
 				style.NoShrink(true),
 				style.Background(style.LightDark(lightTokens.SidebarBg, darkTokens.SidebarBg)),
@@ -158,15 +165,21 @@ func renderWorkspace(s *appState) {
 						brandBadge(32, 22, 9)
 						mygoui.Column().Style(style.Gap(1)).Children(func() {
 							mygoui.Text(t(s.tr, lang, "app.name")).Style(style.FontSize(14), style.FontWeight(style.Bold))
-							mygoui.Text(t(s.tr, lang, "app.tagline")).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted))
 						})
 					})
 				})
 
 				mygoui.Sidebar(sbSelected, func() {
-					mygoui.SidebarItem(string(PageHome), icons.home, t(s.tr, lang, "nav.home"))
-					mygoui.SidebarItem(string(PageHistory), icons.history, t(s.tr, lang, "nav.history"))
-					mygoui.SidebarItem(string(PageSettings), icons.settings, t(s.tr, lang, "nav.settings"))
+					item := func(page Page, icon *mygoui.SVG) mygoui.Element {
+						return mygoui.SidebarItem(string(page), icon, pageTitleFor(s.tr, lang, page))
+					}
+					mygoui.SidebarSection(t(s.tr, lang, "nav.daily"), nil, func() {
+						item(PageHome, icons.home)
+						item(PageHistory, icons.history)
+						renderAgentItem(s, item(PageAgent, icons.screen))
+					})
+					mygoui.SidebarSection(t(s.tr, lang, "nav.personal"), nil, func() { item(PageScenes, icons.scenes); item(PagePolish, icons.sparkle) })
+					mygoui.SidebarSection(t(s.tr, lang, "nav.config"), nil, func() { item(PageSettings, icons.mic); item(PageSystem, icons.settings) })
 				}).Label(t(s.tr, lang, "nav.mainNavigation")).Style(
 					style.Grow(1),
 					style.Width(style.Fill),
@@ -174,61 +187,8 @@ func renderWorkspace(s *appState) {
 					style.Padding(6, 10),
 				)
 
-				// Sidebar footer: live capsule status & transparent route
-				mygoui.Column().Style(
-					style.Padding(12),
-					style.Gap(8),
-					style.BorderWidth(1, 0, 0, 0),
-					style.BorderColor(style.Palette.Border),
-				).Children(func() {
-					renderPermissionSidebarAlert(s, lang)
-
-					mygoui.Column().Style(
-						style.Padding(9, 11),
-						style.Radius(10),
-						style.Background(style.Palette.Surface),
-						style.BorderWidth(1),
-						style.BorderColor(style.Palette.Border),
-						style.Gap(4),
-					).Children(func() {
-						mygoui.Row().Style(
-							style.Direction(style.Horizontal),
-							style.Align(style.Center),
-							style.Gap(8),
-						).Children(func() {
-							mygoui.Box().Style(
-								style.Width(8),
-								style.Height(8),
-								style.Radius(4),
-								style.NoShrink(true),
-								style.Dynamic(func() style.Attr {
-									fg, _ := toneColors(mygoui.Current().Theme().Dark, capsulePhaseTone(s.snap.Get().Capsule.Phase))
-									return style.Background(fg)
-								}),
-							)
-							mygoui.Text(func() string {
-								return capsulePhaseLabel(s.tr, lang, s.snap.Get().Capsule)
-							}).Style(style.FontSize(12), style.FontWeight(style.Semibold), style.Grow(1), style.SingleLine(true))
-						})
-
-						mygoui.Text(func() string {
-							src, _ := audioSourceSummary(s, lang)
-							stt, _ := sttRouteSummary(s, lang)
-							return src + " · " + stt
-						}).Style(style.FontSize(10.5), style.TextColor(style.Palette.TextMuted), style.SingleLine(true))
-					})
-
-					if ver := s.appVersion(); ver != "" {
-						mygoui.Text("v"+ver).Style(
-							style.FontSize(11),
-							style.FontWeight(style.Medium),
-							style.TextColor(style.Palette.TextMuted),
-							style.SingleLine(true),
-						)
-					}
-				})
+				renderDock(s, lang)
 			})
-
 			// Right main content area
 			mygoui.Column().Style(
 				style.Grow(1),
@@ -252,20 +212,31 @@ func renderWorkspace(s *appState) {
 					}).Style(style.FontSize(16), style.FontWeight(style.Semibold))
 
 					mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
-						mygoui.Button(func() string {
-							if s.snap.Get().Capsule.Phase == domain.CapsuleListening {
-								return t(s.tr, lang, "home.stopRecording")
-							}
-							return t(s.tr, lang, "home.startRecording")
-						}).Style(
-							style.Padding(5, 12),
-							style.Dynamic(func() style.Attr {
+						mygoui.Show(func() bool { return s.page.Get() == PageHome && s.snap.Get().Capsule.Phase != domain.CapsuleListening }, func() {
+							open := mygoui.NewSignal(false)
+							mygoui.Button(t(s.tr, lang, "intro.start")).OnClick(func() { open.Set(true) })
+							mygoui.Dialog(open, func(panel mygoui.Element) {
+								panel.Style(style.Width(512), style.Padding(24), style.Gap(18))
+								mygoui.Text(t(s.tr, lang, "trial.title")).Style(sectionTitleStyle)
+								renderTrial(s, lang, mygoui.NewSignal(false))
+								mygoui.Button(t(s.tr, lang, "common.close")).OnClick(func() { open.Set(false) })
+							})
+						}, func() {
+							mygoui.Button(func() string {
 								if s.snap.Get().Capsule.Phase == domain.CapsuleListening {
-									return style.Of(style.Background(style.Palette.Danger), style.TextColor(style.RGB(255, 255, 255)), style.BorderColor(style.Palette.Danger))
+									return t(s.tr, lang, "home.stopRecording")
 								}
-								return style.Attr{}
-							}),
-						).OnClick(s.toggleRecording)
+								return t(s.tr, lang, "home.startRecording")
+							}).Style(
+								style.Padding(5, 12),
+								style.Dynamic(func() style.Attr {
+									if s.snap.Get().Capsule.Phase == domain.CapsuleListening {
+										return style.Of(style.Background(style.Palette.Danger), style.TextColor(style.RGB(255, 255, 255)), style.BorderColor(style.Palette.Danger))
+									}
+									return style.Attr{}
+								}),
+							).OnClick(s.toggleRecording)
+						})
 
 						mygoui.Button(func() string {
 							if lang == domain.LanguageChinese {
@@ -282,31 +253,6 @@ func renderWorkspace(s *appState) {
 					})
 				})
 
-				// Background update / compatibility notice banner
-				mygoui.Dynamic(func() {
-					up := s.updateSnap.Get()
-					dismissed := s.updateDismissed.Get()
-					if up.Phase == updater.PhaseReadyToRestart && dismissed != "" && dismissed == up.TargetVersion {
-						return
-					}
-					UpdateBanner(
-						UpdateBannerState{UpdateSnapshot: up, Lang: string(lang)},
-						func() {
-							if s.opts.Updater != nil {
-								s.opts.Updater.RestartToApply()
-							}
-						},
-						func() {
-							if s.opts.Updater != nil {
-								s.opts.Updater.CheckNow()
-							}
-						},
-						func() {
-							s.updateDismissed.Set(up.TargetVersion)
-						},
-					)
-				})
-
 				// Active page body
 				mygoui.Box().Style(
 					style.Grow(1),
@@ -314,28 +260,20 @@ func renderWorkspace(s *appState) {
 					style.Height(0),
 				).Children(func() {
 					mygoui.DynamicOn(s.page.Get, func(p Page) {
-						switch p {
-						case PageHistory:
-							renderHistoryPage(s, lang)
-						case PageSettings:
-							renderSettingsPage(s, lang)
-						default:
+						if p == PageHome {
 							renderHomePage(s, lang)
+						} else {
+							renderSettingsPage(s, lang, p)
 						}
 					})
 				})
+				renderSavePill(s, lang)
 			})
 		})
 	})
 }
 
 func pageTitleFor(tr *i18n.Translator, lang domain.Language, p Page) string {
-	switch p {
-	case PageHistory:
-		return t(tr, lang, "history.title")
-	case PageSettings:
-		return t(tr, lang, "settings.title")
-	default:
-		return t(tr, lang, "nav.home")
-	}
+	key := map[Page]string{PageHome: "nav.home", PageHistory: "nav.history", PageScenes: "nav.words", PagePolish: "nav.polish", PageSettings: "nav.sound", PageSystem: "nav.system", PageAgent: "nav.agent"}[p]
+	return t(tr, lang, key)
 }

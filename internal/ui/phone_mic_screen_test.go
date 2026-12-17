@@ -140,7 +140,8 @@ func TestSettingsScreenRecordingPermissionEntry(t *testing.T) {
 		tr := &i18n.Translator{}
 		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 900)
 
-		if err := tt.Click("按键与权限"); err != nil {
+		syncClick(t, tt, "快捷键与系统")
+		if err := tt.Click("权限管理"); err != nil {
 			t.Fatal(err)
 		}
 
@@ -189,7 +190,7 @@ func TestSettingsScreenRecordingPermissionEntry(t *testing.T) {
 
 		advanceOnboardingSplash(t, tt)
 		waitFor(t, tt, "onboarding permissions step ready", func() bool {
-			return tt.HasText("System Permissions") && tt.HasText("Microphone")
+			return tt.HasText("Basic Permissions") && tt.HasText("Microphone")
 		})
 
 		if tt.HasText("Screen Recording") {

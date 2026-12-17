@@ -13,9 +13,6 @@ import (
 func renderHomePage(s *appState, lang domain.Language) {
 	mygoui.ScrollView().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
 		mygoui.Column().Style(style.Padding(22, 24), style.Gap(16)).Children(func() {
-			// Prominent no-microphone / iPhone Continuity banner when no input device exists
-			renderNoMicHomeBanner(s, lang)
-
 			// Hero Capsule Card (with enterprise transparency badges & live transcript preview)
 			renderHomeCapsuleCard(s, lang)
 
@@ -362,52 +359,7 @@ func renderHomeCapsuleCard(s *appState, lang domain.Language) {
 			snap := mygoui.Untrack(func() domain.AppSnapshot { return s.snap.Peek() })
 			levels := s.levels.Peek()
 			isLive := snap.Capsule.Phase == domain.CapsuleListening
-			th := p.Theme()
-			barW := float32(3.0)
-			gap := float32(4.0)
-			padX := float32(14)
-			availW := max(r.W-2*padX, 0)
-			barCount := int((availW + gap) / (barW + gap))
-			if barCount < 16 {
-				barCount = 16
-			}
-			totalW := float32(barCount)*barW + float32(barCount-1)*gap
-			startX := r.X + (r.W-totalW)/2
-			maxH := max(r.H-10, 4)
-
-			for i := 0; i < barCount; i++ {
-				lvl := float32(0.14)
-				if len(levels) == 1 {
-					lvl = max(0.12, min(1.0, levels[0]))
-				} else if len(levels) > 1 {
-					pos := float32(i) * float32(len(levels)-1) / float32(max(barCount-1, 1))
-					lo := int(pos)
-					hi := min(lo+1, len(levels)-1)
-					frac := pos - float32(lo)
-					v := levels[lo]*(1-frac) + levels[hi]*frac
-					lvl = max(0.12, min(1.0, v))
-				}
-				// Gentle tapered ends so the strip looks fluid and balanced.
-				normPos := float32(i) / float32(max(barCount-1, 1))
-				edgeDist := min(normPos, 1-normPos)
-				env := float32(0.55 + 0.45*min(1.0, edgeDist*5.0))
-				bh := max(3.5, maxH*lvl*env)
-				bx := startX + float32(i)*(barW+gap)
-				by := r.Y + (r.H-bh)/2
-				barRect := mygoui.Rect{X: bx, Y: by, W: barW, H: bh}
-				if isLive {
-					p.FillGradient(barRect, mygoui.LinearGradient{
-						From:  style.Hex("#F97316").Alpha(0.45 + 0.55*lvl),
-						To:    style.Hex("#F43F5E").Alpha(0.45 + 0.55*lvl),
-						Angle: 180,
-						Oklab: true,
-					}, barW/2)
-				} else if len(levels) > 0 {
-					p.Fill(barRect, th.Accent.Alpha(0.28+0.42*lvl), barW/2)
-				} else {
-					p.Fill(barRect, th.Border, barW/2)
-				}
-			}
+			drawWave(p, r, levels, isLive)
 		})
 	})
 }
@@ -429,9 +381,7 @@ func renderHomeConfigCard(s *appState, lang domain.Language) {
 	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
 		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
 			mygoui.Text(t(s.tr, lang, "home.currentConfig")).Style(sectionTitleStyle)
-			mygoui.Button(t(s.tr, lang, "nav.settings")).OnClick(func() {
-				s.openSettingsTab(0)
-			})
+
 		})
 
 		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Stretch), style.Gap(12)).Children(func() {
@@ -452,7 +402,7 @@ func renderHomeConfigCard(s *appState, lang domain.Language) {
 					}
 					return t(s.tr, lang, "settings.systemDefault")
 				},
-				func() { s.openSettingsTab(0) },
+				s.openMicSettings,
 			)
 			renderConfigSummaryCell(
 				t(s.tr, lang, "settings.speechRecognition"),
@@ -467,7 +417,7 @@ func renderHomeConfigCard(s *appState, lang domain.Language) {
 					}
 					return name
 				},
-				func() { s.openSettingsTab(0) },
+				func() { s.openSound("engine") },
 			)
 			renderConfigSummaryCell(
 				t(s.tr, lang, "settings.aiPolish"),
@@ -487,7 +437,7 @@ func renderHomeConfigCard(s *appState, lang domain.Language) {
 					}
 					return t(s.tr, lang, "home.enabled")
 				},
-				func() { s.openSettingsTab(0) },
+				func() { s.page.Set(PagePolish) },
 			)
 			renderConfigSummaryCell(
 				t(s.tr, lang, "settings.hotkey"),
@@ -496,15 +446,16 @@ func renderHomeConfigCard(s *appState, lang domain.Language) {
 					ptt, _ := findHotkeyBinding(hk, domain.HotkeyPTT)
 					return formatHotkeyBinding(ptt)
 				},
-				func() { s.openSettingsTab(2) },
+				func() { s.openSystem(0) },
 			)
 		})
 	})
 }
 
 func renderConfigSummaryCell(label string, valueFn func() string, onClick func()) {
+	hover := mygoui.NewSignal(false)
 	mygoui.ButtonBase().
-		Label(label).
+		Label(label).OnHover(hover.Set).
 		OnClick(onClick).
 		Style(
 			subtleCardStyle,
@@ -518,6 +469,9 @@ func renderConfigSummaryCell(label string, valueFn func() string, onClick func()
 			style.Hover(style.Background(style.Palette.SurfaceHover)),
 		).
 		Children(func() {
+			mygoui.Show(hover, func() {
+				mygoui.Text("›").Style(style.Position(style.Absolute), style.Top(6), style.Right(10), style.TextColor(style.Palette.TextMuted))
+			})
 			mygoui.Text(label).Style(style.FontSize(11), style.TextColor(style.Palette.TextMuted))
 			mygoui.Text(valueFn).Style(style.FontSize(13), style.FontWeight(style.Medium), style.MaxLines(2))
 		})
@@ -570,4 +524,53 @@ func renderHomeRecentHistory(s *appState, lang domain.Language) {
 			})
 		})
 	})
+}
+
+func drawWave(p *mygoui.Painter, r mygoui.Rect, levels []float32, isLive bool) {
+	th := p.Theme()
+	barW := float32(3.0)
+	gap := float32(4.0)
+	padX := float32(14)
+	availW := max(r.W-2*padX, 0)
+	barCount := int((availW + gap) / (barW + gap))
+	if barCount < 16 {
+		barCount = 16
+	}
+	totalW := float32(barCount)*barW + float32(barCount-1)*gap
+	startX := r.X + (r.W-totalW)/2
+	maxH := max(r.H-10, 4)
+
+	for i := 0; i < barCount; i++ {
+		lvl := float32(0.14)
+		if len(levels) == 1 {
+			lvl = max(0.12, min(1.0, levels[0]))
+		} else if len(levels) > 1 {
+			pos := float32(i) * float32(len(levels)-1) / float32(max(barCount-1, 1))
+			lo := int(pos)
+			hi := min(lo+1, len(levels)-1)
+			frac := pos - float32(lo)
+			v := levels[lo]*(1-frac) + levels[hi]*frac
+			lvl = max(0.12, min(1.0, v))
+		}
+		// Gentle tapered ends so the strip looks fluid and balanced.
+		normPos := float32(i) / float32(max(barCount-1, 1))
+		edgeDist := min(normPos, 1-normPos)
+		env := float32(0.55 + 0.45*min(1.0, edgeDist*5.0))
+		bh := max(3.5, maxH*lvl*env)
+		bx := startX + float32(i)*(barW+gap)
+		by := r.Y + (r.H-bh)/2
+		barRect := mygoui.Rect{X: bx, Y: by, W: barW, H: bh}
+		if isLive {
+			p.FillGradient(barRect, mygoui.LinearGradient{
+				From:  style.Hex("#F97316").Alpha(0.45 + 0.55*lvl),
+				To:    style.Hex("#F43F5E").Alpha(0.45 + 0.55*lvl),
+				Angle: 180,
+				Oklab: true,
+			}, barW/2)
+		} else if len(levels) > 0 {
+			p.Fill(barRect, th.Accent.Alpha(0.28+0.42*lvl), barW/2)
+		} else {
+			p.Fill(barRect, th.Border, barW/2)
+		}
+	}
 }
