@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -28,6 +30,53 @@ type SQLiteStore struct {
 	db             *sql.DB
 	inMemory       bool
 	audioDir       string
+}
+
+// OpenReadOnly opens an existing database for inspection. In particular it
+// never runs the desktop's migrations, history backfill or sync setup.
+func OpenReadOnly(ctx context.Context, path string) (*SQLiteStore, error) {
+	return openExisting(ctx, path, "ro")
+}
+
+func openExisting(ctx context.Context, path, mode string) (*SQLiteStore, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: "mode=" + mode}
+	db, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return &SQLiteStore{db: db}, nil
+}
+
+// CurrentSchema guards offline edits against a different desktop version.
+func (s *SQLiteStore) CurrentSchema(ctx context.Context) (bool, error) {
+	var version int
+	err := s.db.QueryRowContext(ctx, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&version)
+	return version == migrations[len(migrations)-1].version, err
+}
+
+// SaveOfflineSettings checks for concurrent changes inside the transaction.
+// It must not migrate a different release's DB or run startup maintenance.
+func SaveOfflineSettings(ctx context.Context, path string, before, next domain.Settings) error {
+	s, err := openExisting(ctx, path, "rw")
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	if current, err := s.CurrentSchema(ctx); err != nil {
+		return err
+	} else if !current {
+		return domain.ErrInvalidConfig
+	}
+	return s.saveChecked(ctx, &before, next)
 }
 
 // NewSQLiteStore opens or creates the SQLite database at dbPath and applies
@@ -302,10 +351,17 @@ func loadSettings(ctx context.Context, db interface {
 
 // SaveSettings atomically persists application settings.
 func (s *SQLiteStore) SaveSettings(ctx context.Context, settings domain.Settings) error {
+	return s.saveChecked(ctx, nil, settings)
+}
+
+func (s *SQLiteStore) saveChecked(ctx context.Context, expected *domain.Settings, settings domain.Settings) error {
 	return s.write(ctx, func(tx *sql.Tx) error {
 		prev, err := loadSettings(ctx, tx)
 		if err != nil {
 			return err
+		}
+		if expected != nil && !reflect.DeepEqual(prev, *expected) {
+			return domain.ErrBusy
 		}
 		if err = recordSettings(tx, prev, settings, false); err != nil {
 			return err

@@ -1664,58 +1664,21 @@ type macOSHotkeyPreset struct {
 }
 
 func macOSHotkeyPresets(tr *i18n.Translator, lang domain.Language) []macOSHotkeyPreset {
+	preset := func(id, key string) macOSHotkeyPreset {
+		binding, _ := domain.DictationPreset(id)
+		return macOSHotkeyPreset{id: id, label: t(tr, lang, "settings.hotkeyPreset"+key), binding: binding}
+	}
 	return []macOSHotkeyPreset{
-		{
-			id:      "control_double",
-			label:   t(tr, lang, "settings.hotkeyPresetControlDouble"),
-			binding: domain.HotkeyBinding{Mode: domain.HotkeyPTT, Modifiers: []domain.HotkeyModifier{domain.ModifierControl}, DoubleTap: true},
-		},
-		{
-			id:      "fn_double",
-			label:   t(tr, lang, "settings.hotkeyPresetFnDouble"),
-			binding: domain.HotkeyBinding{Mode: domain.HotkeyPTT, Modifiers: []domain.HotkeyModifier{domain.ModifierFn}, DoubleTap: true},
-		},
-		{
-			id:      "right_cmd_double",
-			label:   t(tr, lang, "settings.hotkeyPresetRightCmdDouble"),
-			binding: domain.HotkeyBinding{Mode: domain.HotkeyPTT, Key: "MetaRight", DoubleTap: true},
-		},
-		{
-			id:      "left_cmd_double",
-			label:   t(tr, lang, "settings.hotkeyPresetLeftCmdDouble"),
-			binding: domain.HotkeyBinding{Mode: domain.HotkeyPTT, Key: "MetaLeft", DoubleTap: true},
-		},
-		{
-			id:      "any_cmd_double",
-			label:   t(tr, lang, "settings.hotkeyPresetAnyCmdDouble"),
-			binding: domain.HotkeyBinding{Mode: domain.HotkeyPTT, Modifiers: []domain.HotkeyModifier{domain.ModifierCommand}, DoubleTap: true},
-		},
-		{
-			id:    "custom",
-			label: t(tr, lang, "settings.hotkeyPresetCustom"),
-		},
+		preset("control_double", "ControlDouble"),
+		preset("fn_double", "FnDouble"),
+		preset("right_cmd_double", "RightCmdDouble"),
+		preset("left_cmd_double", "LeftCmdDouble"),
+		preset("any_cmd_double", "AnyCmdDouble"),
+		preset("custom", "Custom"),
 	}
 }
 
-func matchMacOSHotkeyPresetID(b domain.HotkeyBinding) string {
-	if !b.DoubleTap || b.DoubleTapHold || b.Toggle {
-		return "custom"
-	}
-	switch {
-	case b.Key == "" && len(b.Modifiers) == 1 && b.Modifiers[0] == domain.ModifierControl:
-		return "control_double"
-	case b.Key == "" && len(b.Modifiers) == 1 && b.Modifiers[0] == domain.ModifierFn:
-		return "fn_double"
-	case b.Key == "MetaRight" && len(b.Modifiers) == 0:
-		return "right_cmd_double"
-	case b.Key == "MetaLeft" && len(b.Modifiers) == 0:
-		return "left_cmd_double"
-	case b.Key == "" && len(b.Modifiers) == 1 && b.Modifiers[0] == domain.ModifierCommand:
-		return "any_cmd_double"
-	default:
-		return "custom"
-	}
-}
+func matchMacOSHotkeyPresetID(b domain.HotkeyBinding) string { return domain.DictationPresetID(b) }
 
 func renderSettingsPrimaryHotkeyCard(s *appState, lang domain.Language) {
 	pttLabel := t(s.tr, lang, "settings.dictationHotkey")

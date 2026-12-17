@@ -207,6 +207,8 @@ func agentCardTester(test *testing.T, theme domain.Theme) (*mygoui.Tester, *appS
 	ctrl.snap.Settings.Language = domain.LanguageChinese
 	ctrl.snap.Settings.Theme = theme
 	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts.CLIExecutable = "/Applications/Mypeless.app/Contents/MacOS/Mypeless"
+	opts.DiagnosticReport = func(context.Context, domain.Language) string { return "report" }
 	opts.AgentCLI = &fakeAgentCLIService{detectFn: func(cfg domain.AgentCLIConfig) agentcli.Detection {
 		var det agentcli.Detection
 		for _, provider := range agentcli.NormalizePriorityOrder(cfg.PriorityOrder) {
@@ -230,12 +232,62 @@ func agentCardTester(test *testing.T, theme domain.Theme) (*mygoui.Tester, *appS
 		state = newAppState(ctrl, &i18n.Translator{}, opts, mygoui.Current())
 		applyWindowTheme(mygoui.Current(), theme)
 		mygoui.Column().Style(style.Padding(16), style.Background(style.Palette.Background), style.Height(style.Fill)).Children(func() { renderSettingsAgentCLICard(state, domain.LanguageChinese) })
-	}, 740, 538)
+	}, 740, 642)
 	test.Cleanup(state.cancel)
 	waitFor(test, view, "available agents", func() bool {
 		return view.HasText("已检测到可用") && view.HasText("3 个可用") && view.HasText("Antigravity → Codex → Pi") && !view.HasText("支持但未安装") && !view.HasText("Claude Code (claude)") && !view.HasText("Gemini CLI")
 	})
 	return view, state
+}
+
+func TestAgentDiagnostics(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	ctrl.snap.Settings.PolishInstructions = "private instructions"
+	var copied []string
+	opts := newTestOptions(ctrl, PageSettings, &copied)
+	opts.CLIExecutable = "/Applications/Jo's Apps/Mypeless.app/Contents/MacOS/Mypeless"
+	opts.DiagnosticReport = func(context.Context, domain.Language) string { return "report" }
+	svc := &fakeAgentCLIService{launchRes: agentcli.LaunchResult{Launched: true, AgentProvider: "codex"}}
+	opts.AgentCLI = svc
+	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 2200)
+	if err := view.Click("AI 配置"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, view, "diagnostics available", func() bool { return view.HasText("让 AI 检查配置") })
+	if err := view.Click("复制脱敏报告"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, view, "only the report was copied", func() bool { return len(copied) == 1 && copied[0] == "report" })
+	copied = nil
+	if err := view.Click("复制排查指令"); err != nil {
+		t.Fatal(err)
+	}
+	if len(copied) != 1 {
+		t.Fatal(copied)
+	}
+	for _, command := range []string{"doctor --json", "schema --json", "config show --json"} {
+		if !strings.Contains(copied[0], agentcli.ShellQuote(opts.CLIExecutable)+" "+command) {
+			t.Fatal(copied)
+		}
+	}
+	if strings.Contains(copied[0], "private instructions") || !strings.Contains(copied[0], "--dry-run") {
+		t.Fatal(copied)
+	}
+	if err := view.Click("让 AI 检查配置"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, view, "launch diagnostics only", func() bool {
+		svc.mu.Lock()
+		defer svc.mu.Unlock()
+		return len(svc.launchCalls) == 1 && svc.launchCalls[0].req.Source == agentcli.SourceDiagnosis && svc.launchCalls[0].req.WorkDir == "" && svc.launchCalls[0].req.Prompt == copied[0]
+	})
+	svc.mu.Lock()
+	svc.runState.Source = agentcli.SourceDiagnosis
+	svc.mu.Unlock()
+	svc.emitProgress("diagnostic-ready")
+	waitFor(t, view, "console at diagnostic action", func() bool { return view.HasText("diagnostic-ready") && view.HasText("停止") })
+	assertNoReactiveBugs(t, view)
 }
 
 func TestAgentCardPriority(t *testing.T) {

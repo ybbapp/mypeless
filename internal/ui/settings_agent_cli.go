@@ -326,6 +326,46 @@ func renderSettingsAgentCLICard(s *appState, lang domain.Language) {
 				})
 		})
 		renderAnchoredConsole(s, lang, runSig, agentcli.SourceTest, consoleExpanded, diffExpanded)
+		if s.opts.CLIExecutable != "" {
+			// Hand off the exact running binary, even outside /Applications or
+			// when the agent was started without the user's interactive PATH.
+			prompt := t(s.tr, lang, "cli.agent.prompt", agentcli.ShellQuote(s.opts.CLIExecutable))
+			mygoui.Column().Style(subtleCardStyle, style.Gap(8)).Children(func() {
+				mygoui.Text(t(s.tr, lang, "cli.agent.hint")).Style(smallLabelStyle)
+				mygoui.Row().Style(style.Gap(8), style.Wrap(true)).Children(func() {
+					label := t(s.tr, lang, "cli.agent.launch")
+					mygoui.Button(label).Label(label).OnClick(func() {
+						s.launchAgentOrFallback(lang, agentcli.LaunchRequest{
+							Title: label, Prompt: prompt, Source: agentcli.SourceDiagnosis,
+						}, false)
+					})
+					copyLabel := t(s.tr, lang, "cli.agent.copy")
+					mygoui.Button(copyLabel).Label(copyLabel).OnClick(func() {
+						s.writeClipboard(prompt)
+						s.toast(t(s.tr, lang, "cli.agent.copied"))
+					})
+					if report := s.opts.DiagnosticReport; report != nil {
+						reportLabel := t(s.tr, lang, "cli.agent.report")
+						busy := mygoui.NewSignal(false)
+						mygoui.Button(reportLabel).Label(reportLabel).Disabled(busy.Get).OnClick(func() {
+							busy.Set(true)
+							s.runAsync(func() {
+								data := report(cardCtx, lang)
+								s.post(func() {
+									if cardCtx.Err() != nil {
+										return
+									}
+									busy.Set(false)
+									s.writeClipboard(data)
+									s.toast(t(s.tr, lang, "cli.agent.reportCopied"))
+								})
+							})
+						})
+					}
+				})
+			})
+			renderAnchoredConsole(s, lang, runSig, agentcli.SourceDiagnosis, consoleExpanded, diffExpanded)
+		}
 
 		// Collapsible Advanced Options (Command Path + Extra Args)
 		mygoui.Show(advancedOpen, func() {

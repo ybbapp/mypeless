@@ -7,11 +7,13 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/ybbapp/mypeless/internal/agentcli"
 	"github.com/ybbapp/mypeless/internal/audio"
+	"github.com/ybbapp/mypeless/internal/cli"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/hotkey"
 	"github.com/ybbapp/mypeless/internal/i18n"
@@ -35,15 +37,30 @@ const (
 )
 
 func main() {
-	if isVersionFlag(os.Args[1:]) {
+	args := os.Args[1:]
+	if len(args) == 1 && isVersionFlag(args) {
 		fmt.Printf("Mypeless v%s\n", appVersion)
 		return
+	}
+	if isCLIInvocation(args) {
+		i18n.SetPreferredLanguageSource(native.PreferredLanguages)
+		opts := cli.Options{Version: appVersion, Language: i18n.DetectUILanguage(), DatabasePath: databasePath}
+		os.Exit(cli.Run(context.Background(), opts, args, os.Stdout, os.Stderr))
 	}
 	closeLog := setupLogging()
 	defer closeLog()
 	if err := run(mygo.App); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func isCLIInvocation(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	// Finder and Launch Services may supply a process serial number or
+	// Cocoa defaults when restoring a normal interactive session.
+	return !strings.HasPrefix(args[0], "-psn_") && !strings.HasPrefix(args[0], "-NS") && !strings.HasPrefix(args[0], "-Apple")
 }
 
 func isVersionFlag(args []string) bool {
@@ -92,8 +109,16 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	if err != nil {
 		return err
 	}
+	server, err := cli.ListenForDesktop(parent, path)
+	if errors.Is(err, domain.ErrBusy) {
+		return fmt.Errorf("settings still locked by another process: %w", err)
+	}
+	if err != nil {
+		log.Printf("CLI unavailable: %v", err)
+	}
 	store, err := storage.NewSQLiteStore(path)
 	if err != nil {
+		server.Close()
 		return err
 	}
 
@@ -187,6 +212,8 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	go pollPhoneRemote(ctx, ctrl, phoneMic)
 	app.OnWillQuit(func(*mygo.QuitEvent) {
 		cancel()
+		server.Stop()
+		defer server.Close()
 		phoneMic.Close()
 		stopErr := ctrl.Stop(context.Background())
 		if errors.Is(stopErr, context.DeadlineExceeded) {
@@ -231,6 +258,8 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	if profileStore != nil {
 		profileSvc = profileStore
 	}
+	cliExecutable, _ := os.Executable()
+	desktopCLI := cli.Desktop{Controller: ctrl, Store: store, Version: appVersion}
 	opts := ui.MainWindowOptions(ctrl, tr, ui.MainViewOptions{
 		Navigator:          navigator,
 		PermissionService:  ui.NewPermissionFlowService(ctrl),
@@ -240,6 +269,8 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		OMLX:               omlxMgr,
 		Profile:            profileSvc,
 		AgentCLI:           ui.NewAgentCLIAdapter(agentMgr, agentRunner),
+		CLIExecutable:      cliExecutable,
+		DiagnosticReport:   desktopCLI.DoctorJSON,
 		UsageSummary:       store.UsageSummary,
 		WatchAudioDevices: func(watchCtx context.Context) <-chan struct{} {
 			return watchMicrophones(watchCtx, audio.WatchDevices(watchCtx), phoneMic.WatchDevices(watchCtx))
@@ -308,6 +339,9 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	app.OnSecondInstance(func([]string, string) { showMain() })
 
 	startHotkeys()
+	if server != nil {
+		server.Serve(ctx, desktopCLI)
+	}
 	agentcli.NewScheduler(agentcli.ScheduleDeps{
 		TodayCloudCostUSD: store.TodayCloudCostUSD,
 		Runner:            agentRunner,

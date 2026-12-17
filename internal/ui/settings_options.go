@@ -197,50 +197,17 @@ func translationLanguageOptions(uiLang domain.Language) []selectOption {
 	}
 }
 
-func sttDefaultModel(p domain.STTProvider) string {
-	switch p {
-	case domain.STTOMLX:
-		return "Qwen3-ASR-1.7B-4bit"
-	case domain.STTOpenAI:
-		return "whisper-1"
-	case domain.STTDeepgram:
-		return "nova-3"
-	case domain.STTAssemblyAI:
-		return "universal"
-	case domain.STTAliyun:
-		return "qwen3-asr-flash"
-	default:
-		return ""
-	}
-}
+func sttDefaultModel(p domain.STTProvider) string { return domain.DefaultSTTModel(p) }
 
 func sttModelOptions(p domain.STTProvider) []selectOption {
-	switch p {
-	case domain.STTOpenAI:
-		return []selectOption{
-			{Label: "whisper-1", Value: "whisper-1"},
-			{Label: "gpt-4o-mini-transcribe", Value: "gpt-4o-mini-transcribe"},
-			{Label: "gpt-4o-transcribe", Value: "gpt-4o-transcribe"},
-		}
-	case domain.STTDeepgram:
-		return []selectOption{
-			{Label: "nova-3", Value: "nova-3"},
-			{Label: "nova-2", Value: "nova-2"},
-		}
-	case domain.STTAssemblyAI:
-		return []selectOption{
-			{Label: "universal", Value: "universal"},
-			{Label: "best", Value: "best"},
-			{Label: "nano", Value: "nano"},
-		}
-	case domain.STTAliyun:
-		return []selectOption{
-			{Label: "qwen3-asr-flash", Value: "qwen3-asr-flash"},
-			{Label: "qwen3-asr-flash-filetrans", Value: "qwen3-asr-flash-filetrans"},
-		}
-	default:
+	if p == domain.STTOMLX {
 		return nil
+	} // The local model picker uses installed models.
+	var opts []selectOption
+	for _, id := range domain.STTModelPresets(p) {
+		opts = append(opts, selectOption{Label: id, Value: id})
 	}
+	return opts
 }
 
 func aliyunRegionOptions(uiLang domain.Language) []selectOption {
@@ -262,7 +229,7 @@ func isDefaultSTTModel(model string) bool {
 	if trimmed == "" {
 		return true
 	}
-	for _, rec := range []string{"Qwen3-ASR-1.7B-4bit", "Qwen3-ASR-0.6B-8bit", "SenseVoiceSmall"} {
+	for _, rec := range domain.STTModelPresets(domain.STTOMLX) {
 		if strings.EqualFold(rec, trimmed) {
 			return true
 		}
@@ -320,14 +287,16 @@ type llmPreset struct {
 }
 
 func llmProviderPresets(uiLang domain.Language) []llmPreset {
+	preset := func(id, label string) llmPreset {
+		cfg, _ := domain.LLMPreset(id)
+		return llmPreset{ID: id, Label: label, BaseURL: cfg.BaseURL, Model: cfg.Model}
+	}
 	return []llmPreset{
-		{ID: "omlx", Label: trBi(uiLang, "oMLX (Local AI)", "oMLX（本地 AI）"), BaseURL: "", Model: ""},
-		{ID: "openai", Label: "OpenAI", BaseURL: "https://api.openai.com/v1", Model: "gpt-4o-mini"},
-		{ID: "deepseek", Label: "DeepSeek", BaseURL: "https://api.deepseek.com/v1", Model: "deepseek-chat"},
-		{ID: "groq", Label: "Groq", BaseURL: "https://api.groq.com/openai/v1", Model: "llama-3.3-70b-versatile"},
-		{ID: "openrouter", Label: "OpenRouter", BaseURL: "https://openrouter.ai/api/v1", Model: "openai/gpt-4o-mini"},
-		{ID: "ollama", Label: trBi(uiLang, "Ollama (Local)", "Ollama（本地免密钥）"), BaseURL: "http://127.0.0.1:11434/v1", Model: "llama3.2"},
-		{ID: "custom", Label: trBi(uiLang, "Custom OpenAI-Compatible", "自定义 OpenAI 兼容接口"), BaseURL: "", Model: ""},
+		preset("omlx", trBi(uiLang, "oMLX (Local AI)", "oMLX（本地 AI）")),
+		preset("openai", "OpenAI"), preset("deepseek", "DeepSeek"),
+		preset("groq", "Groq"), preset("openrouter", "OpenRouter"),
+		preset("ollama", trBi(uiLang, "Ollama (Local)", "Ollama（本地免密钥）")),
+		preset("custom", trBi(uiLang, "Custom OpenAI-Compatible", "自定义 OpenAI 兼容接口")),
 	}
 }
 

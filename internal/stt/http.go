@@ -94,6 +94,9 @@ type speechHTTPError struct {
 	status   int
 }
 
+// HTTPStatus exposes the numeric status for diagnostics without the response body.
+func (e *speechHTTPError) HTTPStatus() int { return e.status }
+
 func (e *speechHTTPError) Error() string {
 	if e.Unwrap() != nil {
 		return fmt.Sprintf("%s: credentials or access rejected (HTTP %d)", e.provider, e.status)

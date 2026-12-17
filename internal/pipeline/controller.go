@@ -222,6 +222,13 @@ func (c *Controller) Start(ctx context.Context) error {
 	return nil
 }
 
+// HotkeysActive reports whether the desktop successfully registered its listener.
+func (c *Controller) HotkeysActive() bool {
+	c.lifeMu.Lock()
+	defer c.lifeMu.Unlock()
+	return c.running && c.deps.Hotkeys != nil
+}
+
 // Stop shuts down the hotkey loop and cancels active background interactions.
 func (c *Controller) Stop(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -387,6 +394,26 @@ func (c *Controller) UpdateSettings(ctx context.Context, settings domain.Setting
 	c.settingsMu.Lock()
 	defer c.settingsMu.Unlock()
 	return c.updateSettingsLocked(ctx, settings)
+}
+
+// EditSettings applies a small change to the latest saved settings under the
+// same lock used by desktop edits and sync. The callback must not call back
+// into the controller. Failed and no-op edits do not publish a revision.
+func (c *Controller) EditSettings(ctx context.Context, edit func(*domain.Settings) error) error {
+	c.settingsMu.Lock()
+	defer c.settingsMu.Unlock()
+	if c.deps.Store == nil {
+		return domain.ErrInvalidConfig
+	}
+	current, err := c.deps.Store.LoadSettings(ctx)
+	if err != nil {
+		return err
+	}
+	next := cloneSettings(current)
+	if err := edit(&next); err != nil || reflect.DeepEqual(current, next) {
+		return err
+	}
+	return c.updateSettingsLocked(ctx, next)
 }
 
 func (c *Controller) UpdateSettingsDraft(ctx context.Context, base, next domain.Settings) error {

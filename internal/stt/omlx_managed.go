@@ -239,6 +239,17 @@ func defaultDetectOMLXInstall(home string) string {
 	return ""
 }
 
+// InspectManagedOMLX checks the existing installation without bootstrapping
+// a config, exposing its token, executing a command or contacting the server.
+func InspectManagedOMLX() (installed, configured bool) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false, false
+	}
+	_, err = readManaged(home)
+	return defaultDetectOMLXInstall(home) != "", err == nil
+}
+
 func (m *OMLXManager) pidPath() string { return filepath.Join(managedDir(m.home()), "server.pid") }
 
 func matchesManagedOMLXCommand(cmdLine, basePath string) bool {

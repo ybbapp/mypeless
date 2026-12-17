@@ -80,3 +80,16 @@ func TestShouldShowMainWindowOnLaunch(t *testing.T) {
 		t.Fatal("expected completed onboarding with StartMinimized=true to stay minimized")
 	}
 }
+
+func TestCLIInvocationPreservesDesktopLaunch(t *testing.T) {
+	for _, args := range [][]string{nil, {}, {"-psn_0_1234"}, {"-NSDocumentRevisionsDebugMode", "YES"}, {"-AppleLanguages", "(zh-Hans)"}} {
+		if isCLIInvocation(args) {
+			t.Errorf("normal macOS launch routed to CLI: %q", args)
+		}
+	}
+	for _, args := range [][]string{{"--json", "doctor"}, {"schema"}, {"unknown"}, {"-h"}, {"config", "get", "theme"}} {
+		if !isCLIInvocation(args) {
+			t.Errorf("command would launch UI: %q", args)
+		}
+	}
+}

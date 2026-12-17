@@ -15,6 +15,7 @@ import (
 
 const (
 	SourceTest         = "test"
+	SourceDiagnosis    = "diagnosis"
 	SourceMaintenance  = "maintenance"
 	SourceTroubleshoot = "troubleshoot"
 )

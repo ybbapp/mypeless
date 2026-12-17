@@ -316,6 +316,8 @@ type MainViewOptions struct {
 	OMLX                  OMLXService
 	Profile               ProfileService
 	AgentCLI              AgentCLIService
+	CLIExecutable         string // optional desktop CLI for agent-assisted diagnostics
+	DiagnosticReport      func(context.Context, domain.Language) string
 	UsageSummary          func(context.Context, time.Time, int) (domain.UsageSummary, error)
 	WatchAudioDevices     func(ctx context.Context) <-chan struct{}
 	ScanContinuityDevices func(ctx context.Context) (ContinuityScanReport, error)

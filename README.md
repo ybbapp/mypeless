@@ -50,6 +50,29 @@ SQLite 默认位置 / Default SQLite path
 Set `MYPELESS_DB_PATH` to override the database path for development or testing.
 开发或测试时可以用 `MYPELESS_DB_PATH` 指定其他路径。
 
+## CLI and AI diagnostics / 命令行与 AI 排查
+
+Open **Settings → AI Config → Local Agent CLI** to ask your own agent
+to check settings, copy instructions or copy a redacted report. The macOS app includes the CLI.
+Keep Mypeless open to check its live permissions, microphones and shortcuts.
+
+在 **设置 → AI 配置 → 本地 Agent CLI** 点击「让 AI 检查配置」，也可以把「复制排查指令」
+得到的内容发给自己的 AI。如果 AI 无法操作本机，可用「复制脱敏报告」。macOS 应用自带 CLI，
+保持应用运行就能检查实际权限、麦克风和快捷键监听。
+
+```sh
+mypeless=/Applications/Mypeless.app/Contents/MacOS/Mypeless
+"$mypeless" doctor --json
+"$mypeless" schema --json
+"$mypeless" config set stt.language=zh-CN autoStopOnSilence=true --dry-run
+```
+
+Local checks omit secrets and dictation history. Only explicit service tests
+contact speech or AI providers and may incur charges. See the [CLI guide](docs/cli.md).
+
+本地检查不输出密钥或听写历史。只有显式的服务测试会发起语音或 AI 服务请求，可能产生费用。
+详见[命令行使用指南](docs/cli.md)。
+
 ## Build and package / 构建与打包
 
 Run from the repository root on macOS with Go 1.27.3.

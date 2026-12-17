@@ -4,6 +4,13 @@ import "github.com/ybbapp/mypeless/internal/domain"
 
 const guide = `# Mypeless 个人规则维护指南
 仅在用户授权范围内操作。按文件 mtime 热重载，保存后下一次听写生效，无需重启。
+
+用户要求排查应用配置时，先运行 /Applications/Mypeless.app/Contents/MacOS/Mypeless doctor --json 。
+可用同一程序的 schema --json 查看命令和字段，用 config show --json 读取脱敏配置。
+退出码 1 也可能包含诊断结果。区分 fail 和 skipped，默认只读，可用 --dry-run 预览修复。
+排查配置无需直接读数据库、日志、个人规则或钥匙串。修改设置、打开系统面板或联系服务商前请先征得用户同意。
+
+用户要求整理个人规则时，按以下格式修改文件。
 - polish.md：全局润色指令，直接写简短 Markdown，避免互相矛盾。
 - vocabulary.md：保留标题、注释和下列二级标题，每行一个列表项：
   ## 固定词表：- 词
