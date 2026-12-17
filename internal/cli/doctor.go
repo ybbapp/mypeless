@@ -118,27 +118,7 @@ func (c invocation) doctor(ctx context.Context, s settings, d Desktop) output {
 		}
 	}
 	r.runtime(ctx, s, d)
-	r.provider(ctx, "stt", s, d)
-	if llmEndpoint(s.LLM) == "unset" {
-		if s.AutoPolish {
-			r.add("llm.endpoint", "fail", "llm_missing", "config", "set", "autoPolish=false", "--dry-run")
-		} else {
-			r.add("llm.endpoint", "skipped", "llm_off")
-		}
-	} else {
-		r.provider(ctx, "llm", s, d)
-	}
-	if s.STT.Provider == domain.STTOMLX && s.STT.EffectiveOMLXMode() == domain.OMLXModeManaged && s.STT.BaseURL == "" {
-		installed, configured := stt.InspectManagedOMLX()
-		switch {
-		case !installed:
-			r.add("omlx.managed", "fail", "omlx_missing")
-		case !configured:
-			r.add("omlx.managed", "fail", "omlx_config")
-		default:
-			r.add("omlx.managed", "pass", "omlx_ready")
-		}
-	}
+	r.providers(ctx, s, d)
 	var human strings.Builder
 	fmt.Fprintln(&human, c.t("report", c.version, c.source))
 	fmt.Fprintln(&human, c.t("routing", r.Summary["sttProvider"], r.Summary["stt.language"], r.Summary["llmProvider"], r.Summary["hotkeys.ptt"]))
@@ -222,6 +202,30 @@ func (r *report) runtime(ctx context.Context, s settings, d Desktop) {
 // Validation is deliberately local. Only the separate test command may make
 // a request. Never accept a credential name from the caller or a synced row
 // that does not match the selected service.
+func (r *report) providers(ctx context.Context, s settings, d Desktop) {
+	r.provider(ctx, "stt", s, d)
+	if llmEndpoint(s.LLM) == "unset" {
+		if s.AutoPolish {
+			r.add("llm.endpoint", "fail", "llm_missing", "config", "set", "autoPolish=false", "--dry-run")
+		} else {
+			r.add("llm.endpoint", "skipped", "llm_off")
+		}
+	} else {
+		r.provider(ctx, "llm", s, d)
+	}
+	if s.STT.Provider == domain.STTOMLX && s.STT.EffectiveOMLXMode() == domain.OMLXModeManaged && s.STT.BaseURL == "" {
+		installed, configured := stt.InspectManagedOMLX()
+		switch {
+		case !installed:
+			r.add("omlx.managed", "fail", "omlx_missing")
+		case !configured:
+			r.add("omlx.managed", "fail", "omlx_config")
+		default:
+			r.add("omlx.managed", "pass", "omlx_ready")
+		}
+	}
+}
+
 func (r *report) provider(ctx context.Context, group string, s settings, d Desktop) {
 	kind, slot, want := llmEndpoint(s.LLM), s.LLM.CredentialKey, "llm.api_key"
 	required := kind != "loopback"

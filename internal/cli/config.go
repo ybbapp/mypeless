@@ -15,6 +15,9 @@ import (
 // A missing database is a valid first launch. A broken or incompatible
 // database must never be silently replaced with defaults.
 func (c invocation) execute(ctx context.Context, d Desktop, path string) output {
+	if strings.HasPrefix(c.Name, "setup ") {
+		return c.executeSetup(ctx, d)
+	}
 	if d.Controller != nil {
 		switch c.Name {
 		case "permissions", "permissions open":

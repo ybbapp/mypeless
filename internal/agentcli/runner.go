@@ -160,6 +160,9 @@ func (runner *Runner) Cancel() {
 }
 
 func (runner *Runner) Start(ctx context.Context, cfg domain.AgentCLIConfig, req LaunchRequest, trigger string, onDone func(RunState)) (started, fallbackCopy bool) {
+	if req.Source == SourceSetup {
+		return false, true
+	}
 	runner.mu.Lock()
 	defer runner.mu.Unlock()
 	if runner.cancel != nil || ctx.Err() != nil {
