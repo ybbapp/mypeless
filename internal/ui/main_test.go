@@ -854,6 +854,12 @@ type vocabController struct {
 
 func (ctrl *vocabController) Vocabulary() domain.VocabularyEditor { return ctrl }
 func (ctrl *vocabController) Words() []domain.VocabularyWord      { return ctrl.words }
+func (*vocabController) FlagWord(string) error                    { return nil }
+func (*vocabController) UnflagWord(string) error                  { return nil }
+func (*vocabController) RejectWord(string) error                  { return nil }
+func (*vocabController) RestoreWord(string) error                 { return nil }
+func (*vocabController) ListBlocked() []domain.VocabularyWord     { return nil }
+func (*vocabController) LastResolution() *domain.VocabResolution  { return nil }
 func (ctrl *vocabController) SetWord(word string, pinned bool) error {
 	ctrl.words = slices.DeleteFunc(ctrl.words, func(item domain.VocabularyWord) bool { return item.Text == word })
 	if pinned {

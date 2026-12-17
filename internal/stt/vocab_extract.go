@@ -337,7 +337,12 @@ func (v *Vocabulary) BlockCorrection(from string) error {
 }
 
 func (snap VocabularySnapshot) enabled(entry CorrectionEntry) bool {
-	return !entry.Blocked && !snap.Terms[strings.ToLower(entry.To)].Blocked && !snap.Terms[strings.ToLower(entry.From)].Blocked
+	return snap.canApply(entry) && !snap.Terms[strings.ToLower(entry.From)].Blocked
+}
+
+func (snap VocabularySnapshot) canApply(entry CorrectionEntry) bool {
+	source := snap.Terms[strings.ToLower(entry.From)]
+	return !entry.Blocked && !snap.Terms[strings.ToLower(entry.To)].inactive() && !source.Flagged && (!source.Blocked || source.RejectedBy != "")
 }
 
 func (v *Vocabulary) PromptGlossary(limit int) string {
@@ -390,7 +395,7 @@ func (v *Vocabulary) ApplyCorrections(text string) string {
 		_, width := utf8.DecodeRuneInString(text[start:])
 		var best CorrectionEntry
 		for _, entry := range snap.Corrections {
-			if (!entry.Pinned && entry.Count < 3) || len(entry.From) <= len(best.From) || !strings.HasPrefix(text[start:], entry.From) || !snap.enabled(entry) {
+			if (!entry.Pinned && entry.Count < 3) || len(entry.From) <= len(best.From) || !strings.HasPrefix(text[start:], entry.From) || !snap.canApply(entry) {
 				continue
 			}
 			end := start + len(entry.From)

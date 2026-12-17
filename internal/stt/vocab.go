@@ -2,6 +2,8 @@ package stt
 
 import (
 	"cmp"
+	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -15,17 +17,36 @@ const maxWords = 100
 var seeds = strings.Fields("API PR CI CD SSH CLI SDK UI UX LLM STT TTS SQL SQLite URL JSON DNS TLS WebRTC iCloud macOS iOS Git GitHub Docker DMG ad-hoc PDF Excel PowerPoint HTTP HTTPS AI CPU GPU VPN HTML CSS JavaScript TypeScript Python Swift OpenAI")
 
 type term struct {
-	Text      string
-	Count     int
-	Last      int64
-	Pinned    bool
-	Blocked   bool
-	UpdatedAt int64
-	DeviceID  string
-	Aliases   []string
+	Text           string
+	Count          int
+	Last           int64
+	Pinned         bool
+	Blocked        bool
+	UpdatedAt      int64
+	DeviceID       string
+	Aliases        []string
+	Flagged        bool    `json:",omitempty"`
+	FlaggedAt      int64   `json:",omitempty"`
+	FlagPrevPinned bool    `json:",omitempty"`
+	FlagContext    string  `json:",omitempty"`
+	FlagHistoryIDs []int64 `json:"FlagHistoryIds,omitempty"`
+	RejectedAt     int64   `json:",omitempty"`
+	RejectedBy     string  `json:",omitempty"`
+	// Keep explicit restores newer than stale cards, even for learned words.
+	ClearedAt  int64 `json:",omitempty"`
+	RestoredAt int64 `json:",omitempty"`
+}
+
+type VocabularyFeedback interface {
+	CaptureWord(dbDir, word string) (string, []int64)
+	FeedbackPath() string
+	ReadCards() ([]domain.VocabularyWord, error)
+	WriteCards(VocabularySnapshot, string) error
+	LastResolution() *domain.VocabResolution
 }
 
 type Vocabulary struct {
+	feedback VocabularyFeedback
 	markdown markdownFile
 	mu       sync.Mutex
 	path     string
@@ -34,7 +55,123 @@ type Vocabulary struct {
 	dirty    bool
 }
 
+func (item term) inactive() bool { return item.Blocked || item.Flagged }
+
+func (item term) word() domain.VocabularyWord {
+	w := domain.VocabularyWord{
+		Text: item.Text, Pinned: item.Pinned || item.FlagPrevPinned,
+		FlagContext: item.FlagContext, FlaggedAt: item.FlaggedAt,
+		FlagHistoryIDs: slices.Clone(item.FlagHistoryIDs),
+		RejectedAt:     item.RejectedAt, RejectedBy: item.RejectedBy,
+	}
+	if item.Blocked {
+		w.Card = domain.VocabCardRed
+	} else if item.Flagged {
+		w.Card = domain.VocabCardYellow
+	}
+	w.Seed = !w.Pinned && item.Count < 2 && slices.ContainsFunc(seeds, func(s string) bool { return strings.EqualFold(s, item.Text) })
+	return w
+}
+
+func (snap VocabularySnapshot) Cards() []domain.VocabularyWord {
+	var cards []domain.VocabularyWord
+	for _, item := range snap.Terms {
+		if item.inactive() {
+			cards = append(cards, item.word())
+		}
+	}
+	slices.SortFunc(cards, func(a, b domain.VocabularyWord) int { return strings.Compare(a.Text, b.Text) })
+	return cards
+}
+
+func (v *Vocabulary) ListBlocked() []domain.VocabularyWord {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return slices.DeleteFunc(v.state.Cards(), func(w domain.VocabularyWord) bool { return w.Card != domain.VocabCardRed })
+}
+
+func (v *Vocabulary) LastResolution() *domain.VocabResolution {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.feedback == nil {
+		return nil
+	}
+	return v.feedback.LastResolution()
+}
+
+func (item *term) clearCard(now int64) {
+	item.Pinned = item.FlagPrevPinned
+	item.Flagged, item.Blocked, item.FlagPrevPinned = false, false, false
+	item.FlagContext, item.FlagHistoryIDs = "", nil
+	item.FlaggedAt, item.RejectedAt, item.RejectedBy = 0, 0, ""
+	item.ClearedAt = now
+}
+
 func (v *Vocabulary) SetWord(word string, pinned bool) error {
+	return v.editWord(word, func(item *term, now int64) error {
+		if item.RejectedBy == "user" {
+			return domain.ErrInvalidConfig
+		}
+		if item.inactive() {
+			item.clearCard(now)
+		}
+		item.Pinned, item.Blocked, item.Last = pinned, !pinned, now
+		return nil
+	})
+}
+
+func (v *Vocabulary) FlagWord(word string) error {
+	return v.editWord(word, func(item *term, now int64) error {
+		if item.Blocked {
+			return domain.ErrInvalidConfig
+		}
+		if !item.Flagged {
+			item.FlagPrevPinned, item.Pinned = item.Pinned, false
+			item.Flagged, item.FlaggedAt = true, now
+			if v.feedback != nil {
+				item.FlagContext, item.FlagHistoryIDs = v.feedback.CaptureWord(filepath.Dir(v.path), item.Text)
+			}
+		}
+		return nil
+	})
+}
+
+func (v *Vocabulary) RejectWord(word string) error {
+	return v.editWord(word, func(item *term, now int64) error {
+		if !item.inactive() {
+			item.FlagPrevPinned = item.Pinned
+		}
+		item.Pinned, item.Flagged, item.Blocked = false, false, true
+		item.RejectedBy, item.RejectedAt = "user", now
+		return nil
+	})
+}
+
+func (v *Vocabulary) UnflagWord(word string) error {
+	return v.editWord(word, func(item *term, now int64) error {
+		if !item.Flagged {
+			return domain.ErrInvalidConfig
+		}
+		item.clearCard(now)
+		return nil
+	})
+}
+
+func (v *Vocabulary) RestoreWord(word string) error {
+	return v.editWord(word, func(item *term, now int64) error {
+		if !item.Blocked {
+			return domain.ErrInvalidConfig
+		}
+		item.clearCard(now)
+		item.RestoredAt = now
+		if !item.Pinned && !item.word().Seed {
+			item.Count = max(2, item.Count)
+		}
+		return nil
+	})
+}
+
+func (v *Vocabulary) editWord(word string, edit func(*term, int64) error) error {
 	word = strings.TrimSpace(word)
 	if !validWord(word) {
 		return domain.ErrInvalidConfig
@@ -47,18 +184,23 @@ func (v *Vocabulary) SetWord(word string, pinned bool) error {
 	next := v.state.clone()
 	key := strings.ToLower(word)
 	item := next.Terms[key]
-	item.Text, item.Pinned, item.Blocked = word, pinned, !pinned
-	item.Last = time.Now().UnixNano()
-	item.UpdatedAt, item.DeviceID = max(item.Last, item.UpdatedAt+1), v.deviceID
-	next.Terms[key] = item
-	count := 0
-	for _, item := range next.Terms {
-		if item.Pinned {
-			count++
-		}
+	item.Text = word
+	now := max(time.Now().UnixNano(), item.UpdatedAt+1)
+	if err := edit(&item, now); err != nil {
+		return err
 	}
-	if pinned && count > maxWords {
-		return domain.ErrInvalidConfig
+	item.UpdatedAt, item.DeviceID = now, v.deviceID
+	next.Terms[key] = item
+	if item.Pinned {
+		count := 0
+		for _, other := range next.Terms {
+			if other.Pinned {
+				count++
+			}
+		}
+		if count > maxWords {
+			return domain.ErrInvalidConfig
+		}
 	}
 	return v.save(next)
 }
@@ -66,7 +208,7 @@ func (v *Vocabulary) SetWord(word string, pinned bool) error {
 func ranked(terms map[string]term) []term {
 	var items []term
 	for _, item := range terms {
-		if !item.Blocked {
+		if !item.inactive() {
 			items = append(items, item)
 		}
 	}
@@ -130,6 +272,9 @@ func (v *Vocabulary) learn(words []string, pairs map[string]string, before map[s
 	changed := false
 	targets := make(map[string]bool)
 	for from, to := range pairs {
+		if next.Terms[strings.ToLower(to)].inactive() {
+			continue
+		}
 		targets[strings.ToLower(to)] = true
 		if next.record(from, to, now, v.deviceID, false) {
 			changed = true
@@ -138,7 +283,7 @@ func (v *Vocabulary) learn(words []string, pairs map[string]string, before map[s
 	for _, word := range words {
 		key := strings.ToLower(word)
 		item := next.Terms[key]
-		if item.Pinned || item.Blocked || targets[key] {
+		if item.Pinned || item.inactive() || targets[key] {
 			continue
 		}
 		item.Text, item.Last = strings.Clone(word), now
@@ -155,28 +300,41 @@ func (v *Vocabulary) learn(words []string, pairs map[string]string, before map[s
 	}
 	items := ranked(next.Terms)
 	for _, item := range items[min(len(items), 500):] {
-		if !item.Pinned && len(item.Aliases) == 0 {
+		if !item.Pinned && item.ClearedAt == 0 && len(item.Aliases) == 0 {
 			delete(next.Terms, strings.ToLower(item.Text))
 		}
 	}
 	return v.save(next)
 }
 
-func (v *Vocabulary) active(target domain.ActiveAppContext) []domain.VocabularyWord {
+func (v *Vocabulary) active(target domain.ActiveAppContext, display bool) []domain.VocabularyWord {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	terms := v.state.Terms
+	if display {
+		terms = maps.Clone(terms)
+		for key, item := range terms {
+			if item.Flagged {
+				item.Pinned, item.Flagged = item.FlagPrevPinned, false
+				terms[key] = item
+			}
+		}
+	}
 	var words []domain.VocabularyWord
 	seen := map[string]bool{}
 	add := func(word domain.VocabularyWord) bool {
 		key := strings.ToLower(word.Text)
-		if seen[key] || v.state.Terms[key].Blocked || len(words) >= maxWords {
+		if seen[key] || terms[key].inactive() || len(words) >= maxWords {
 			return false
+		}
+		if item := v.state.Terms[key]; item.Flagged {
+			word = item.word()
 		}
 		seen[key] = true
 		words = append(words, word)
 		return true
 	}
-	items := ranked(v.state.Terms)
+	items := ranked(terms)
 	for _, item := range items {
 		if item.Pinned {
 			add(domain.VocabularyWord{Text: item.Text, Pinned: true})
@@ -184,8 +342,9 @@ func (v *Vocabulary) active(target domain.ActiveAppContext) []domain.VocabularyW
 	}
 	if v.markdown.path != "" {
 		var targets []string
+		visible := VocabularySnapshot{Terms: terms}
 		for _, entry := range v.state.Corrections {
-			if entry.Pinned && v.state.enabled(entry) {
+			if entry.Pinned && visible.enabled(entry) {
 				targets = append(targets, entry.To)
 			}
 		}
@@ -206,7 +365,7 @@ func (v *Vocabulary) active(target domain.ActiveAppContext) []domain.VocabularyW
 		}
 	}
 	for _, item := range items {
-		if item.Count >= 2 {
+		if item.Count >= 2 || (display && v.state.Terms[strings.ToLower(item.Text)].Flagged && !item.word().Seed) {
 			add(domain.VocabularyWord{Text: item.Text})
 		}
 	}
@@ -216,11 +375,13 @@ func (v *Vocabulary) active(target domain.ActiveAppContext) []domain.VocabularyW
 	return words
 }
 
-func (v *Vocabulary) Words() []domain.VocabularyWord { return v.active(domain.ActiveAppContext{}) }
+func (v *Vocabulary) Words() []domain.VocabularyWord {
+	return v.active(domain.ActiveAppContext{}, true)
+}
 
 func (v *Vocabulary) Hints(target domain.ActiveAppContext) []string {
 	var hints []string
-	for _, word := range v.active(target) {
+	for _, word := range v.active(target, false) {
 		hints = append(hints, word.Text)
 	}
 	return hints

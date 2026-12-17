@@ -282,3 +282,77 @@ func TestVocabulary(t *testing.T) {
 		t.Fatal(active)
 	}
 }
+
+func TestCardLifecycleAndGuard(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vocabulary.json")
+	md := filepath.Join(dir, "vocabulary.md")
+	checkVocab(t, os.WriteFile(md, []byte("## 固定词表\n- MyGo\n## 纠错映射\n- 买狗 -> MyGo\n"), 0600))
+	v := openTestVocabulary(t, path)
+	checkVocab(t, v.BindMarkdown(md))
+	checkVocab(t, v.FlagWord("MyGo"))
+	if first := v.Words()[0]; first.Text != "MyGo" || !first.Pinned || first.Card != domain.VocabCardYellow {
+		t.Fatal(first)
+	}
+	if slices.Contains(v.Hints(domain.ActiveAppContext{AppName: "MyGo"}), "MyGo") || strings.Contains(v.PromptGlossary(300), "MyGo") {
+		t.Fatal("yellow injected")
+	}
+	checkVocab(t, v.UnflagWord("MyGo"))
+	if !v.Words()[0].Pinned || !strings.Contains(v.PromptGlossary(300), "MyGo") {
+		t.Fatal(v.Words())
+	}
+	checkVocab(t, v.FlagWord("MyGo"))
+	checkVocab(t, v.RejectWord("MyGo"))
+	v = openTestVocabulary(t, path)
+	checkVocab(t, os.WriteFile(md, []byte("## 固定词表\n- MYGO\n## 自动学习\n- MyGo\n## 纠错映射\n- MyGo -> Mypeless\n"), 0600))
+	checkVocab(t, v.BindMarkdown(md))
+	checkVocab(t, v.Learn("", "MyGo"))
+	checkVocab(t, v.LearnExtracted([]string{"MyGo"}, map[string]string{"买狗": "MyGo"}))
+	if got := v.ListBlocked(); len(got) != 1 || got[0].RejectedBy != "user" || got[0].RejectedAt == 0 || got[0].Card != domain.VocabCardRed {
+		t.Fatal(got)
+	}
+	if v.ApplyCorrections("MyGo") != "Mypeless" || strings.Contains(v.PromptGlossary(300), "MyGo") || slices.Contains(v.Hints(domain.ActiveAppContext{}), "MyGo") {
+		t.Fatal(v.ExportSnapshot())
+	}
+	checkVocab(t, v.RestoreWord("MyGo"))
+	if len(v.ListBlocked()) != 0 || !v.Words()[0].Pinned {
+		t.Fatal(v.ExportSnapshot())
+	}
+	checkVocab(t, v.FlagWord("API"))
+	checkVocab(t, v.RejectWord("API"))
+	if slices.Contains(v.Hints(domain.ActiveAppContext{}), "API") {
+		t.Fatal("seed revived")
+	}
+	checkVocab(t, v.RestoreWord("API"))
+	if !slices.Contains(v.Hints(domain.ActiveAppContext{}), "API") {
+		t.Fatal("seed lost")
+	}
+}
+
+func TestCardMerge(t *testing.T) {
+	a := openTestVocabulary(t, filepath.Join(t.TempDir(), "a"))
+	b := openTestVocabulary(t, filepath.Join(t.TempDir(), "b"))
+	checkVocab(t, a.Learn("", "MyGo"))
+	checkVocab(t, a.FlagWord("MyGo"))
+	checkVocab(t, b.Learn("", "MyGo"))
+	checkVocab(t, b.ImportAndMerge(a.ExportSnapshot()))
+	if !b.ExportSnapshot().Terms["mygo"].Flagged {
+		t.Fatal("offline learning won")
+	}
+	checkVocab(t, b.UnflagWord("MyGo"))
+	checkVocab(t, a.ImportAndMerge(b.ExportSnapshot()))
+	if item := a.ExportSnapshot().Terms["mygo"]; item.Pinned || item.inactive() {
+		t.Fatal(item)
+	}
+	checkVocab(t, a.RejectWord("MyGo"))
+	checkVocab(t, b.SetWord("MyGo", true))
+	checkVocab(t, b.ImportAndMerge(a.ExportSnapshot()))
+	if len(b.ListBlocked()) != 1 {
+		t.Fatal("pin revived rejection")
+	}
+	checkVocab(t, b.RestoreWord("MyGo"))
+	checkVocab(t, a.ImportAndMerge(b.ExportSnapshot()))
+	if !reflect.DeepEqual(a.ExportSnapshot(), b.ExportSnapshot()) || len(a.ListBlocked()) != 0 {
+		t.Fatal(a.ExportSnapshot())
+	}
+}

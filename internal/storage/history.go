@@ -570,3 +570,44 @@ func (s *SQLiteStore) removeAudioFiles(paths ...string) {
 		_ = os.Remove(cleanPath)
 	}
 }
+
+type HistorySnippet struct {
+	ID            int64
+	AppName, Text string
+}
+
+func (s *SQLiteStore) FindHistorySnippetsForWord(ctx context.Context, word string, limit int) ([]HistorySnippet, error) {
+	word = strings.TrimSpace(word)
+	if word == "" || limit <= 0 {
+		return nil, nil
+	}
+	pattern := "%" + escapeLike(word) + "%"
+	rows, err := s.db.QueryContext(ctx, `SELECT id, app_name, raw_text, processed_text FROM history
+ WHERE raw_text LIKE ? ESCAPE '\' OR processed_text LIKE ? ESCAPE '\'
+ ORDER BY created_at DESC, id DESC LIMIT ?`, pattern, pattern, min(limit, 3))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var snippets []HistorySnippet
+	needle := strings.ToLower(word)
+	for rows.Next() {
+		var hit HistorySnippet
+		var raw, processed string
+		if err := rows.Scan(&hit.ID, &hit.AppName, &raw, &processed); err != nil {
+			return nil, err
+		}
+		for _, body := range []string{raw, processed} {
+			before, _, found := strings.Cut(strings.ToLower(body), needle)
+			if !found {
+				continue
+			}
+			pos := len([]rune(before))
+			chars := []rune(body)
+			hit.Text = string(chars[max(0, pos-30):min(len(chars), pos+len([]rune(word))+30)])
+			snippets = append(snippets, hit)
+			break
+		}
+	}
+	return snippets, rows.Err()
+}

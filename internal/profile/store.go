@@ -20,6 +20,7 @@ type Summary struct {
 	PolishActive                                             bool
 	PolishRuleLines                                          int
 	PinnedCount, CorrectionCount, BlockedCount, LearnedCount int
+	PendingYellowCount, RedCardCount                         int
 	SceneFiles                                               []string
 	LoadedAt                                                 time.Time
 }
@@ -103,7 +104,7 @@ func (store *Store) EnsureInitialized(polish string, vocab *stt.Vocabulary, rule
 		}
 	}
 	if vocab != nil {
-		if err := vocab.BindMarkdown(filepath.Join(store.dir, "vocabulary.md")); err != nil {
+		if err := vocab.BindProfile(filepath.Join(store.dir, "vocabulary.md"), store); err != nil {
 			return err
 		}
 	}
@@ -189,6 +190,7 @@ func (store *Store) reload() error {
 		case "vocabulary.md":
 			words := stt.ParseVocabularyMarkdown(string(data))
 			summary.PinnedCount, summary.CorrectionCount = len(words.Pinned), len(words.Corrections)
+			summary.PendingYellowCount, summary.RedCardCount = len(words.Flagged), len(words.Blocked)
 			summary.BlockedCount, summary.LearnedCount = len(words.Blocked), len(words.Learned)
 		default:
 			base := filepath.Base(name)

@@ -51,7 +51,7 @@ func (store *Store) SyncableFiles() (map[string][]byte, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	names := []string{"polish.md", "vocabulary.md", syncpath.MaintenanceState}
+	names := []string{"polish.md", "vocabulary.md", syncpath.MaintenanceState, syncpath.VocabFeedback}
 	for _, entry := range entries {
 		if rel := "scenes/" + entry.Name(); validSyncRelPath(rel) {
 			names = append(names, rel)
