@@ -1,9 +1,11 @@
 package pipeline
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"os"
@@ -1268,5 +1270,56 @@ func TestClosedLevelPreviewKeepsLiveCapture(t *testing.T) {
 	}
 	if err := ctrl.CancelRecording(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestStreamingPushFailureLogsError(t *testing.T) {
+	var buf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	pushErr := errors.New("buffer overflow")
+	cancelled := make(chan struct{}, 1)
+	format := domain.AudioFormat{SampleRate: 16000, Channels: 1}
+	samples := make([]float32, 1600) // 0.1s
+	audio := &fakeAudio{stopBuf: domain.AudioBuffer{Format: format, Samples: samples, Duration: 100 * time.Millisecond}}
+	engine := &fakeStreamEngine{
+		fakeSTTEngine: &fakeSTTEngine{id: domain.STTOMLX, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+			return domain.Transcription{Text: "fallback full text"}, nil
+		}},
+		start: func(context.Context, domain.TranscribeOptions, func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+			var count int
+			return &fakeStreamSession{
+				push: func(domain.AudioChunk) error {
+					count++
+					if count == 2 {
+						return pushErr
+					}
+					return nil
+				},
+				cancel: func() {
+					select {
+					case cancelled <- struct{}{}:
+					default:
+					}
+				},
+			}, nil
+		},
+	}
+	ctrl, sub := dictationFixture(t, Deps{Audio: audio, Native: &fakeNative{}}, engine, func(*domain.Settings) {})
+	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	audio.samplesCh <- domain.AudioChunk{Format: format, Samples: samples}
+	audio.samplesCh <- domain.AudioChunk{Format: format, Samples: samples}
+	awaitValue(t, cancelled)
+	if err := ctrl.StopRecording(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	awaitPhase(t, sub, domain.CapsuleSuccess)
+	logged := buf.String()
+	if !strings.Contains(logged, "stt stream push failed") || !strings.Contains(logged, "pushed_samples=1600") || !strings.Contains(logged, pushErr.Error()) {
+		t.Fatalf("expected structured push failure log, got: %q", logged)
 	}
 }

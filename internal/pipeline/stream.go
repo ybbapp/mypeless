@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"hash"
+	"log"
 	"math"
 	"strings"
 	"sync"
@@ -97,10 +98,20 @@ func (c *Controller) startDictationStream(rec *recordingSession, engine domain.S
 					return
 				}
 				if stream.pushed > 0 && stream.format != chunk.Format {
+					log.Printf("stt stream format changed (provider=%s, pushed_samples=%d, prev=%+v, next=%+v)",
+						rec.options.Config.Provider, stream.pushed, stream.format, chunk.Format)
 					stream.cancel()
 					return
 				}
 				if err := session.PushAudio(chunk); err != nil {
+					pushedSec := 0.0
+					if rate := stream.format.SampleRate * stream.format.Channels; rate > 0 {
+						pushedSec = float64(stream.pushed) / float64(rate)
+					} else if rate := chunk.Format.SampleRate * chunk.Format.Channels; rate > 0 {
+						pushedSec = float64(stream.pushed) / float64(rate)
+					}
+					log.Printf("stt stream push failed (provider=%s, pushed_samples=%d, pushed_sec=%.2f, chunk_samples=%d): %v",
+						rec.options.Config.Provider, stream.pushed, pushedSec, len(chunk.Samples), err)
 					stream.cancel()
 					return
 				}
