@@ -231,7 +231,7 @@ func TestSettingsConnectedPhoneInvite(t *testing.T) {
 	if err := ctrl.UpdateSettings(t.Context(), settings); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "manual local selection", func() bool { return tt.HasText("Local") })
+	waitFor(t, tt, "manual local selection", func() bool { return tt.HasExactText("Local") })
 	if err := tt.Click("LAN phone microphone QR code"); err != nil {
 		t.Fatal(err)
 	}

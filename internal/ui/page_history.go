@@ -133,9 +133,6 @@ func renderHistoryPage(s *appState, lang domain.Language) {
 		// Entries list
 		mygoui.ScrollView().Style(style.Grow(1), style.Width(style.Fill)).Children(func() {
 			mygoui.Column().Style(style.Padding(18, 24), style.Gap(10)).Children(func() {
-				if s.opts.UsageSummary != nil {
-					renderUsageCard(s, lang)
-				}
 				mygoui.Show(func() bool { return len(s.historyList.Get()) == 0 }, func() {
 					mygoui.Column().Style(cardStyle, style.Align(style.Center), style.Padding(32), style.Gap(6)).Children(func() {
 						mygoui.Text(func() string {

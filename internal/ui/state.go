@@ -98,6 +98,9 @@ const (
 	PageHistory  Page = "history"
 	PageScenes   Page = "scenes"
 	PageSettings Page = "settings"
+	PagePolish   Page = "polish"
+	PageAgent    Page = "agent"
+	PageSystem   Page = "system"
 )
 
 // Navigator allows external callers (such as the system tray) to switch
@@ -307,7 +310,12 @@ func (a *agentCLIAdapter) MaintenanceHistory() []agentcli.MaintenanceRecord {
 // MainViewOptions configures optional dependencies and hooks for NewMainView
 // and MainWindowOptions.
 type MainViewOptions struct {
-	InitialPage           Page
+	InitialPage Page
+	Trial       TrialRunner
+	Setup       SetupPrompter
+	// Called only after the user opens global dictation and grants Accessibility.
+	// false, nil requests the Input Monitoring step. Errors offer a retry.
+	ProbeGlobalShortcut   func(context.Context) (bool, error)
 	Navigator             *Navigator
 	PermissionService     PermissionService
 	MicMonitor            MicLevelMonitor
@@ -351,24 +359,25 @@ type appState struct {
 	snap           *mygoui.Signal[domain.AppSnapshot]
 	levels         *mygoui.Signal[[]float32]
 	page           *mygoui.Signal[Page]
+	dirtyPage      Page
+	soundTarget    string
 	settingsTab    *mygoui.Signal[int]
 	lang           *mygoui.Memo[domain.Language]
 	theme          *mygoui.Memo[domain.Theme]
 	onboarding     *mygoui.Memo[bool]
 	onboardingStep *mygoui.Signal[int]
 
-	permStatus         *mygoui.Signal[domain.PermissionStatus]
-	permGuideOpen      *mygoui.Signal[bool]
-	permGuideStep      *mygoui.Signal[int]
-	permGuideDismissed bool
-	permLaunchDecided  bool
-	permCheckGen       atomic.Uint64
-	stats              *mygoui.Signal[domain.HistoryStats]
-	recentHistory      *mygoui.Signal[[]domain.HistoryEntry]
-	historyList        *mygoui.Signal[[]domain.HistoryEntry]
-	historyTotal       *mygoui.Signal[int]
-	historyQuery       *mygoui.Signal[string]
-	playingAudioID     *mygoui.Signal[int64]
+	shortcutHealthy *mygoui.Signal[bool]
+	permStatus      *mygoui.Signal[domain.PermissionStatus]
+	permGuideOpen   *mygoui.Signal[bool]
+	permGuideStep   *mygoui.Signal[int]
+	permCheckGen    atomic.Uint64
+	stats           *mygoui.Signal[domain.HistoryStats]
+	recentHistory   *mygoui.Signal[[]domain.HistoryEntry]
+	historyList     *mygoui.Signal[[]domain.HistoryEntry]
+	historyTotal    *mygoui.Signal[int]
+	historyQuery    *mygoui.Signal[string]
+	playingAudioID  *mygoui.Signal[int64]
 
 	scenes          *mygoui.Signal[[]domain.Scene]
 	appStyles       *mygoui.Signal[[]domain.AppStyleRule]
@@ -384,7 +393,7 @@ type appState struct {
 	micLevel      *mygoui.Signal[float32]
 	micPeak       *mygoui.Signal[float32]
 	micTestErr    *mygoui.Signal[string]
-	micTestMu     sync.Mutex
+	micTestDone   <-chan struct{}
 	micTestCancel context.CancelFunc
 
 	continuityScanning  *mygoui.Signal[bool]
@@ -392,15 +401,14 @@ type appState struct {
 	continuityReport    *mygoui.Signal[ContinuityScanReport]
 	continuityErr       *mygoui.Signal[string]
 
-	settingsDraft        *mygoui.Signal[domain.Settings]
-	settingsDirty        *mygoui.Signal[bool]
-	settingsRevision     *mygoui.Signal[int]
-	cloudSTTKeysExpanded *mygoui.Signal[bool]
-	saveRevision         uint64
-	syncBusy             *mygoui.Signal[bool]
-	syncPassphrase       *mygoui.Signal[string]
-	sttKeyDraft          *mygoui.Signal[string]
-	llmKeyDraft          *mygoui.Signal[string]
+	settingsDraft    *mygoui.Signal[domain.Settings]
+	settingsDirty    *mygoui.Signal[bool]
+	settingsRevision *mygoui.Signal[int]
+	saveRevision     uint64
+	syncBusy         *mygoui.Signal[bool]
+	syncPassphrase   *mygoui.Signal[string]
+	sttKeyDraft      *mygoui.Signal[string]
+	llmKeyDraft      *mygoui.Signal[string]
 
 	updateSnap      *mygoui.Signal[updater.UpdateSnapshot]
 	updateDismissed *mygoui.Signal[string]
@@ -430,6 +438,12 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		startPage = PageHome
 	}
 
+	if opts.Trial == nil {
+		opts.Trial, _ = ctrl.(TrialRunner)
+	}
+	if opts.Setup == nil {
+		opts.Setup, _ = ctrl.(SetupPrompter)
+	}
 	perms := opts.PermissionService
 	if perms == nil {
 		perms = NewPermissionFlowService(ctrl)
@@ -437,10 +451,6 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-
-	inOnboarding := !initial.Settings.OnboardingComplete
-	permsKnown := permissionStatusKnown(initial.Permissions)
-	openGuide := !inOnboarding && permsKnown && len(missingRequiredPermissions(initial.Permissions, initial.Settings.STT.Provider)) > 0
 
 	ctx, cancel := context.WithCancel(context.Background())
 
@@ -469,47 +479,46 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 			b.Capsule.Duration = b.Capsule.Duration.Round(time.Second)
 			return reflect.DeepEqual(a, b)
 		}),
-		levels:               mygoui.NewSignalFunc(initial.Capsule.Levels, slices.Equal[[]float32]),
-		page:                 mygoui.NewSignal(startPage),
-		settingsTab:          mygoui.NewSignal(0),
-		onboardingStep:       mygoui.NewSignal(0),
-		permStatus:           mygoui.NewSignal(initial.Permissions),
-		permGuideOpen:        mygoui.NewSignal(openGuide),
-		permGuideStep:        mygoui.NewSignal(firstPermissionGuideStep(initial.Settings.STT.Provider, initial.Permissions)),
-		permLaunchDecided:    !inOnboarding && permsKnown,
-		stats:                mygoui.NewSignal(domain.HistoryStats{}),
-		recentHistory:        mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
-		historyList:          mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
-		historyTotal:         mygoui.NewSignal(0),
-		historyQuery:         mygoui.NewSignal(""),
-		playingAudioID:       mygoui.NewSignal(int64(0)),
-		scenes:               mygoui.NewSignalFunc([]domain.Scene(nil), nil),
-		appStyles:            mygoui.NewSignalFunc([]domain.AppStyleRule(nil), nil),
-		audioDevs:            mygoui.NewSignalFunc([]domain.AudioDevice(nil), nil),
-		audioDevsLoaded:      mygoui.NewSignal(false),
-		phoneState:           mygoui.NewSignalFunc(domain.PhoneMicState{}, func(a, b domain.PhoneMicState) bool { return reflect.DeepEqual(a, b) }),
-		phoneDevices:         mygoui.NewSignalFunc([]phonemic.Device(nil), slices.Equal[[]phonemic.Device]),
-		phoneBusy:            mygoui.NewSignal(false),
-		micTesting:           mygoui.NewSignal(false),
-		micLevel:             mygoui.NewSignal(float32(0)),
-		micPeak:              mygoui.NewSignal(float32(0)),
-		micTestErr:           mygoui.NewSignal(""),
-		continuityScanning:   mygoui.NewSignal(false),
-		continuityHasReport:  mygoui.NewSignal(false),
-		continuityReport:     mygoui.NewSignalFunc(ContinuityScanReport{}, func(a, b ContinuityScanReport) bool { return false }),
-		continuityErr:        mygoui.NewSignal(""),
-		settingsDraft:        mygoui.NewSignalFunc(initial.Settings, func(a, b domain.Settings) bool { return false }),
-		settingsDirty:        mygoui.NewSignal(false),
-		settingsRevision:     mygoui.NewSignal(0),
-		cloudSTTKeysExpanded: mygoui.NewSignal(false),
-		syncBusy:             mygoui.NewSignal(false),
-		syncPassphrase:       mygoui.NewSignal(""),
-		sttKeyDraft:          mygoui.NewSignal(""),
-		llmKeyDraft:          mygoui.NewSignal(""),
-		updateSnap:           mygoui.NewSignalFunc(initialUpdate, func(a, b updater.UpdateSnapshot) bool { return false }),
-		updateDismissed:      mygoui.NewSignal(""),
-		lastLibRev:           initial.LibraryRevision,
-		hasLibRev:            true,
+		levels:              mygoui.NewSignalFunc(initial.Capsule.Levels, slices.Equal[[]float32]),
+		page:                mygoui.NewSignal(startPage),
+		settingsTab:         mygoui.NewSignal(0),
+		onboardingStep:      mygoui.NewSignal(0),
+		shortcutHealthy:     mygoui.NewSignal(false),
+		permStatus:          mygoui.NewSignal(initial.Permissions),
+		permGuideOpen:       mygoui.NewSignal(false),
+		permGuideStep:       mygoui.NewSignal(firstPermissionGuideStep(initial.Settings.STT.Provider, initial.Permissions)),
+		stats:               mygoui.NewSignal(domain.HistoryStats{}),
+		recentHistory:       mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
+		historyList:         mygoui.NewSignalFunc([]domain.HistoryEntry(nil), nil),
+		historyTotal:        mygoui.NewSignal(0),
+		historyQuery:        mygoui.NewSignal(""),
+		playingAudioID:      mygoui.NewSignal(int64(0)),
+		scenes:              mygoui.NewSignalFunc([]domain.Scene(nil), nil),
+		appStyles:           mygoui.NewSignalFunc([]domain.AppStyleRule(nil), nil),
+		audioDevs:           mygoui.NewSignalFunc([]domain.AudioDevice(nil), nil),
+		audioDevsLoaded:     mygoui.NewSignal(false),
+		phoneState:          mygoui.NewSignalFunc(domain.PhoneMicState{}, func(a, b domain.PhoneMicState) bool { return reflect.DeepEqual(a, b) }),
+		phoneDevices:        mygoui.NewSignalFunc([]phonemic.Device(nil), slices.Equal[[]phonemic.Device]),
+		phoneBusy:           mygoui.NewSignal(false),
+		micTesting:          mygoui.NewSignal(false),
+		micLevel:            mygoui.NewSignal(float32(0)),
+		micPeak:             mygoui.NewSignal(float32(0)),
+		micTestErr:          mygoui.NewSignal(""),
+		continuityScanning:  mygoui.NewSignal(false),
+		continuityHasReport: mygoui.NewSignal(false),
+		continuityReport:    mygoui.NewSignalFunc(ContinuityScanReport{}, func(a, b ContinuityScanReport) bool { return false }),
+		continuityErr:       mygoui.NewSignal(""),
+		settingsDraft:       mygoui.NewSignalFunc(initial.Settings, func(a, b domain.Settings) bool { return false }),
+		settingsDirty:       mygoui.NewSignal(false),
+		settingsRevision:    mygoui.NewSignal(0),
+		syncBusy:            mygoui.NewSignal(false),
+		syncPassphrase:      mygoui.NewSignal(""),
+		sttKeyDraft:         mygoui.NewSignal(""),
+		llmKeyDraft:         mygoui.NewSignal(""),
+		updateSnap:          mygoui.NewSignalFunc(initialUpdate, func(a, b updater.UpdateSnapshot) bool { return false }),
+		updateDismissed:     mygoui.NewSignal(""),
+		lastLibRev:          initial.LibraryRevision,
+		hasLibRev:           true,
 	}
 
 	s.lang = mygoui.NewMemo(func() domain.Language {
@@ -545,18 +554,17 @@ func (s *appState) appVersion() string {
 
 func (s *appState) mount() {
 	applyWindowTheme(s.uiCtx, s.snap.Peek().Settings.Theme)
-	watchChange(func() bool { return s.page.Get() == PageSettings }, func(inSettings bool) {
-		if !inSettings {
-			s.clearSecretDrafts()
+	watchChange(s.uiCtx.WindowActive().Get, func(active bool) {
+		if active {
+			s.refreshPermissions()
 		}
 	})
-	watchChange(s.settingsTab.Get, func(tab int) {
-		s.clearSecretDrafts()
-		if tab != 1 {
-			s.cloudSTTKeysExpanded.Set(false)
+	watchChange(s.page.Get, func(Page) { s.clearSecretDrafts() })
+	watchChange(s.settingsDirty.Get, func(dirty bool) {
+		if dirty {
+			s.dirtyPage = s.page.Peek()
 		}
 	})
-
 	mygoui.Watch(s.theme.Get, func(th, prev domain.Theme) {
 		applyWindowTheme(s.uiCtx, th)
 	})
@@ -582,6 +590,9 @@ func (s *appState) mount() {
 					}
 					snap := next
 					s.post(func() {
+						if snap.Phase != updater.PhaseError && s.updateDismissed.Peek() == "error" {
+							s.updateDismissed.Set("")
+						}
 						s.updateSnap.Set(snap)
 					})
 				}
@@ -643,7 +654,6 @@ func (s *appState) mount() {
 	s.refreshLibrary()
 	s.refreshPermissions()
 	s.refreshAudioDevices()
-	s.watchPermissionGuide()
 	s.pollPermissions()
 }
 
@@ -868,11 +878,11 @@ func (s *appState) showToast(msg string, isError bool) {
 		return toast.message == msg
 	})
 	s.cancelToastTimer(msg)
-	if len(stack) >= 3 {
-		for _, old := range stack[2:] {
+	if len(stack) >= 2 {
+		for _, old := range stack[1:] {
 			s.cancelToastTimer(old.message)
 		}
-		stack = stack[:2]
+		stack = stack[:1]
 	}
 	s.toasts.Set(append([]mainToast{{message: msg, isError: isError}}, stack...))
 
@@ -1099,7 +1109,7 @@ func (s *appState) scanContinuity(notify bool) {
 }
 
 func (s *appState) selectAudioDevice(devID, devName string) {
-	next := s.settingsDraft.Peek()
+	next := s.snap.Peek().Settings
 	next.AudioDeviceID = devID
 	s.updateSettings(next, func() {
 		lang := s.lang.Peek()
@@ -1126,28 +1136,50 @@ func (s *appState) toggleMicTest(deviceID string) {
 	s.micPeak.Set(0)
 
 	monCtx, monCancel := context.WithCancel(s.ctx)
-	s.micTestMu.Lock()
-	if s.micTestCancel != nil {
-		s.micTestCancel()
-	}
+	// Serialize monitor starts and let the trial wait for capture release.
+	previous := s.micTestDone
+	done := make(chan struct{})
+	s.micTestDone = done
 	s.micTestCancel = monCancel
-	s.micTestMu.Unlock()
-
 	s.micTesting.Set(true)
 	s.runAsync(func() {
+		defer close(done)
+		if previous != nil {
+			<-previous
+		}
+		if monCtx.Err() != nil {
+			return
+		}
 		ch, err := s.opts.MicMonitor.Start(monCtx, deviceID)
 		if err != nil {
-			log.Printf("start microphone monitor (device=%q): %v", deviceID, err)
-			monCancel()
 			s.post(func() {
-				s.micTesting.Set(false)
-				s.micTestErr.Set(formatConnectionError(trBi(s.lang.Peek(), "Could not start microphone monitor", "无法启动麦克风监测"), err))
+				if monCtx.Err() == nil {
+					s.stopMicTest()
+					s.micTestErr.Set(s.TPeek("trial.busy"))
+				}
 			})
 			return
 		}
+		defer s.opts.MicMonitor.Stop()
 		var peak float32
 		lastPost := time.Time{}
-		for lvl := range ch {
+		for {
+			var lvl float32
+			select {
+			case <-monCtx.Done():
+				return
+			case next, ok := <-ch:
+				if !ok {
+					s.post(func() {
+						if monCtx.Err() == nil {
+							s.stopMicTest()
+						}
+					})
+					return
+				}
+				lvl = next
+			}
+
 			if lvl > peak {
 				peak = lvl
 			}
@@ -1158,30 +1190,19 @@ func (s *appState) toggleMicTest(deviceID string) {
 			lastPost = now
 			curLvl, curPeak := lvl, peak
 			s.post(func() {
-				if s.micTesting.Peek() {
+				if monCtx.Err() == nil && s.micTesting.Peek() {
 					s.micLevel.Set(curLvl)
 					s.micPeak.Set(curPeak)
 				}
 			})
 		}
-		s.post(func() {
-			if monCtx.Err() == nil {
-				s.stopMicTest()
-			}
-		})
 	})
 }
 
 func (s *appState) releaseMicTest() {
-	s.micTestMu.Lock()
-	cancel := s.micTestCancel
-	s.micTestCancel = nil
-	s.micTestMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if s.opts.MicMonitor != nil {
-		s.opts.MicMonitor.Stop()
+	if s.micTestCancel != nil {
+		s.micTestCancel()
+		s.micTestCancel = nil
 	}
 }
 
@@ -1223,21 +1244,16 @@ func (s *appState) openBluetoothSettings() {
 	})
 }
 
-func (s *appState) openSettingsTab(tab int) {
+func (s *appState) openSystem(tab int) {
 	s.settingsTab.Set(tab)
+	s.page.Set(PageSystem)
+}
+
+func (s *appState) openSound(target string) {
+	s.soundTarget = target
 	s.page.Set(PageSettings)
 }
-
-func (s *appState) openAIConfigTab(expandCloudSTT bool) {
-	if expandCloudSTT {
-		s.cloudSTTKeysExpanded.Set(true)
-	}
-	s.openSettingsTab(1)
-}
-
-func (s *appState) openMicSettings() {
-	s.openSettingsTab(0) // Speech Recognition & Microphone tab
-}
+func (s *appState) openMicSettings() { s.openSound("mic") }
 
 func (s *appState) setLanguage(lang domain.Language) {
 	s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {

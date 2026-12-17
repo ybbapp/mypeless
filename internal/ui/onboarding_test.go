@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,18 +37,18 @@ func TestOnboardingSplashSkipAndNoLanguagePicker(t *testing.T) {
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageHome, nil)), 980, 680)
 
 	waitFor(t, tt, "splash visible", func() bool {
-		return tt.HasText("Mypeless") && tt.HasText("Click anywhere to continue") && !tt.HasText("System Permissions")
+		return tt.HasText("Mypeless") && tt.HasText("Click anywhere to continue") && !tt.HasText("Basic Permissions")
 	})
 	tt.Advance(400 * time.Millisecond)
-	if tt.HasText("System Permissions") || tt.HasText("Choose your language") || tt.HasText("Welcome") {
+	if tt.HasText("Basic Permissions") || tt.HasText("Choose your language") || tt.HasText("Welcome") {
 		t.Fatalf("splash should still cover setup: %q", tt.Texts())
 	}
 	if err := tt.Click("Skip intro"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "permissions after skip", func() bool {
-		return tt.HasText("System Permissions") &&
-			tt.HasText("Vocabulary") &&
+		return tt.HasText("Basic Permissions") &&
+			!tt.HasText("Vocabulary") &&
 			!tt.HasText("Click anywhere to continue") &&
 			!tt.HasText("Choose your language") &&
 			!tt.HasText("Welcome")
@@ -83,63 +85,126 @@ func TestOnboardingUILanguageMapping(t *testing.T) {
 	}
 }
 
-func TestOnboardingVocabularyChoicePersists(t *testing.T) {
+type trialFake struct{ *fakeController }
+
+func (c trialFake) RunTrial(ctx context.Context, cfg domain.STTConfig, id string, stop <-chan struct{}, preview func([]float32, string)) (string, error) {
+	preview([]float32{.4, .8}, "Tomorrow")
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-stop:
+		return "Tomorrow at three", nil
+	}
+}
+
+func TestOnboardingFlowAndSkip(t *testing.T) {
+	ctrl := newFakeController(false)
+	ctrl.snap.Permissions.Microphone = domain.PermissionNotDetermined
+	ctrl.snap.Permissions.Accessibility = domain.PermissionDenied
+	var clip []string
+	tt := mygoui.NewTester(NewMainView(trialFake{ctrl}, &i18n.Translator{}, newTestOptions(ctrl, PageHome, &clip)), 980, 680)
+	advanceOnboardingSplash(t, tt)
+	if tt.HasText("Accessibility") || tt.HasText("Input Monitoring") || tt.HasText("Open System Settings") {
+		t.Fatal(tt.Texts())
+	}
+	syncClick(t, tt, "Allow Microphone")
+	waitFor(t, tt, "mic ready", func() bool { return tt.HasText("Try Dictation") })
+	syncClick(t, tt, "Try Dictation")
+	syncClick(t, tt, "Click or hold to speak")
+	waitFor(t, tt, "preview", func() bool { return tt.HasExactText("Tomorrow") })
+	syncClick(t, tt, "Stop and Transcribe")
+	waitFor(t, tt, "result", func() bool { return tt.HasText("Tomorrow at three") })
+	if len(clip) > 0 {
+		t.Fatal(clip)
+	}
+	syncClick(t, tt, "Copy")
+	if len(clip) != 1 || clip[0] != "Tomorrow at three" {
+		t.Fatal(clip)
+	}
+	syncClick(t, tt, "Continue")
+	waitFor(t, tt, "copy fallback", func() bool { return tt.HasText("Copy Setup Instructions") && !tt.HasText("Start Guided Setup") })
+	syncClick(t, tt, "Copy Setup Instructions")
+	waitFor(t, tt, "home", func() bool {
+		return tt.HasText("Current Configuration") && len(clip) == 2 && strings.Contains(clip[1], "--dry-run")
+	})
+	if tt.HasText("Permission setup") || !ctrl.Snapshot().Settings.OnboardingComplete {
+		t.Fatal(tt.Texts())
+	}
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestOnboardingLater(t *testing.T) {
+	ctrl := newFakeController(false)
+	ctrl.snap.Permissions.Microphone = domain.PermissionDenied
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageHome, nil)), 980, 680)
+	advanceOnboardingSplash(t, tt)
+	if tt.HasText("Allow") || !tt.HasText("Open System Settings") {
+		t.Fatal(tt.Texts())
+	}
+	syncClick(t, tt, "Set Up Later")
+	waitFor(t, tt, "home with reminder", func() bool {
+		return tt.HasText("Current Configuration") && tt.HasText("Fix permissions") && !tt.HasText("Permission setup")
+	})
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestOnboardingAgent(t *testing.T) {
 	ctrl := newFakeController(false)
 	opts := newTestOptions(ctrl, PageHome, nil)
-	opts.AgentCLI = &fakeAgentCLIService{detectFn: func(domain.AgentCLIConfig) agentcli.Detection {
-		codex := agentcli.DetectedAgent{Provider: "codex", Name: "Codex (codex)", Path: "/opt/homebrew/bin/codex", Installed: true}
-		return agentcli.Detection{
-			Available: []agentcli.DetectedAgent{
-				codex,
-				{Provider: "claude", Name: "Claude Code (claude)", Path: "/opt/homebrew/bin/claude", Installed: true},
-			},
-			Active: &codex,
-		}
-	}}
-	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 980)
+	service := &fakeAgentCLIService{launchRes: agentcli.LaunchResult{Launched: true}, detection: agentcli.Detection{Available: []agentcli.DetectedAgent{{Provider: "pi", Name: "Pi"}, {Provider: "codex", Name: "Codex"}}}}
+	opts.AgentCLI = service
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
 	advanceOnboardingSplash(t, tt)
-	if err := tt.Click("Next"); err != nil {
-		t.Fatal(err)
+	syncClick(t, tt, "Try Dictation")
+	syncClick(t, tt, "Skip Trial")
+	waitFor(t, tt, "assistant", func() bool { return tt.HasText("Codex") })
+	syncClick(t, tt, "Codex")
+	ctrl.mu.Lock()
+	ctrl.updateSettingsErr = context.Canceled
+	ctrl.mu.Unlock()
+	syncClick(t, tt, "Start Guided Setup")
+	waitFor(t, tt, "save failed", func() bool { return tt.HasText("Could not save settings") })
+	service.mu.Lock()
+	calls := len(service.launchCalls)
+	service.mu.Unlock()
+	if calls != 0 || ctrl.Snapshot().Settings.OnboardingComplete {
+		t.Fatal("handoff before save")
 	}
-	if err := tt.Click("Next"); err != nil {
-		t.Fatal(err)
+	if r, ok := tt.Find("Notifications"); !ok || r.X != 20 || r.Y+r.H != 608 {
+		t.Fatal(r)
 	}
-	waitFor(t, tt, "vocabulary step with detected agents", func() bool {
-		return tt.HasText("Organize your vocabulary") &&
-			tt.HasText("Codex (codex)") &&
-			tt.HasText("Claude Code (claude)") &&
-			!tt.HasText("No local agent yet")
+	ctrl.mu.Lock()
+	ctrl.updateSettingsErr = nil
+	ctrl.snap.Settings.LLM.Model = "external"
+	ctrl.mu.Unlock()
+	syncClick(t, tt, "Start Guided Setup")
+	waitFor(t, tt, "launch", func() bool {
+		service.mu.Lock()
+		defer service.mu.Unlock()
+		return len(service.launchCalls) == 1 && service.launchCalls[0].cfg.Provider == "codex" && ctrl.Snapshot().Settings.OnboardingComplete && ctrl.Snapshot().Settings.LLM.Model == "external"
 	})
-	if err := tt.Click("Organize automatically"); err != nil {
-		t.Fatal(err)
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestHoldTrialAndPermissionProbe(t *testing.T) {
+	ctrl := newFakeController(false)
+	ctrl.snap.Permissions.InputMonitoring = domain.PermissionDenied
+	opts := newTestOptions(ctrl, PageHome, nil)
+	opts.Trial = trialFake{ctrl}
+	opts.ProbeGlobalShortcut = func(context.Context) (bool, error) { return true, nil }
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 900, 600)
+	advanceOnboardingSplash(t, tt)
+	syncClick(t, tt, "Optional · Dictate in other apps with a shortcut")
+	waitFor(t, tt, "working shortcut", func() bool { return tt.HasText("Dictation in other apps is ready") && !tt.HasText("Input Monitoring") })
+	syncClick(t, tt, "Try Dictation")
+	tt.Frame()
+	button, ok := tt.Find("Click or hold to speak")
+	if !ok {
+		t.Fatal(tt.Texts())
 	}
-	waitFor(t, tt, "maintenance schedule", func() bool {
-		return tt.HasText("Maintenance schedule")
-	})
-	if err := tt.Click("Codex (codex)"); err != nil {
-		t.Fatal(err)
-	}
-	if err := tt.Click("Maintenance schedule"); err != nil {
-		t.Fatal(err)
-	}
-	if err := tt.Click("Every 3 days"); err != nil {
-		t.Fatal(err)
-	}
-	if err := tt.Click("Next"); err != nil {
-		t.Fatal(err)
-	}
-	if err := tt.Click("Get Started"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "vocabulary choices saved", func() bool {
-		settings := ctrl.Snapshot().Settings
-		if !settings.OnboardingComplete || !settings.ProfileMaintenance.Enabled {
-			return false
-		}
-		if settings.AgentCLI.Provider != "codex" || settings.ProfileMaintenance.Interval != "every_3_days" {
-			return false
-		}
-		return tt.HasText("Current Configuration")
-	})
+	tt.PressButton(button.Center(), 0, 1)
+	tt.Advance(400 * time.Millisecond)
+	tt.ReleaseButton(button.Center(), 0)
+	waitFor(t, tt, "release transcribes", func() bool { return tt.HasText("Tomorrow at three") })
 	assertNoReactiveBugs(t, tt)
 }

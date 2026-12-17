@@ -8,30 +8,7 @@ import (
 	"github.com/ybbapp/mypeless/internal/i18n"
 )
 
-func dismissLaunchPermissionGuide(t *testing.T, tt *mygoui.Tester) {
-	t.Helper()
-	var label string
-	waitFor(t, tt, "launch permission guide", func() bool {
-		switch {
-		case tt.HasText("稍后处理"):
-			label = "稍后处理"
-			return true
-		case tt.HasText("Later"):
-			label = "Later"
-			return true
-		default:
-			return false
-		}
-	})
-	if err := tt.Click(label); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "permission guide dismissed", func() bool {
-		return !tt.HasText("权限设置引导") && !tt.HasText("Permission setup")
-	})
-}
-
-func TestPermissionGuideOpensWhenRequiredMissing(t *testing.T) {
+func TestPermissionGuideOpensManually(t *testing.T) {
 	ctrl := newFakeController(true)
 	ctrl.snap.Permissions.Accessibility = domain.PermissionDenied
 	ctrl.snap.Permissions.InputMonitoring = domain.PermissionNotDetermined
@@ -39,7 +16,11 @@ func TestPermissionGuideOpensWhenRequiredMissing(t *testing.T) {
 	tr := &i18n.Translator{}
 	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageHome, nil)), 980, 680)
 
-	waitFor(t, tt, "permission guide on launch", func() bool {
+	if tt.HasText("Permission setup") {
+		t.Fatal(tt.Texts())
+	}
+	syncClick(t, tt, "Fix permissions")
+	waitFor(t, tt, "manual permission guide", func() bool {
 		return tt.HasText("Permission setup") &&
 			tt.HasText("Step 2 of 4") &&
 			tt.HasText("Accessibility") &&
@@ -78,9 +59,9 @@ func TestPermissionGuideOpensWhenRequiredMissing(t *testing.T) {
 	}
 	waitFor(t, tt, "workspace after later, with sidebar reminder", func() bool {
 		return tt.HasText("Current Configuration") &&
-			tt.HasText("Permissions needed") &&
+			tt.HasText("Dictation in other apps is off") &&
 			tt.HasText("Fix permissions") &&
-			tt.HasText("Input Monitoring") &&
+
 			!tt.HasText("Permission setup")
 	})
 
@@ -99,7 +80,7 @@ func TestPermissionGuideStaysQuietWhenRequiredReady(t *testing.T) {
 			return tt.HasText("Current Configuration") &&
 				tt.HasText("v9.9.9") &&
 				!tt.HasText("Permission setup") &&
-				!tt.HasText("Permissions needed") &&
+				!tt.HasText("Dictation in other apps is off") &&
 				!tt.HasText("Fix permissions")
 		})
 		assertNoReactiveBugs(t, tt)
@@ -110,7 +91,8 @@ func TestPermissionGuideStaysQuietWhenRequiredReady(t *testing.T) {
 		ctrl.snap.Permissions.SpeechRecognition = domain.PermissionNotDetermined
 		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageHome, nil)), 980, 680)
 
-		waitFor(t, tt, "speech recognition step in the launch guide", func() bool {
+		syncClick(t, tt, "Fix permissions")
+		waitFor(t, tt, "speech recognition step in the manual guide", func() bool {
 			return tt.HasText("Permission setup") &&
 				tt.HasText("Speech Recognition") &&
 				tt.HasText("Required") &&
@@ -129,7 +111,7 @@ func TestPermissionGuideStaysQuietWhenRequiredReady(t *testing.T) {
 		waitFor(t, tt, "workspace when only recommended speech permission is missing", func() bool {
 			return tt.HasText("Current Configuration") &&
 				!tt.HasText("Permission setup") &&
-				!tt.HasText("Permissions needed") &&
+				!tt.HasText("Dictation in other apps is off") &&
 				!tt.HasText("Fix permissions")
 		})
 		assertNoReactiveBugs(t, tt)
@@ -156,9 +138,9 @@ func TestSidebarPermissionAlertDuringUse(t *testing.T) {
 
 	waitFor(t, tt, "sidebar reminder without leaving the workspace", func() bool {
 		return tt.HasText("Current Configuration") &&
-			tt.HasText("Permissions needed") &&
+			tt.HasText("Dictation in other apps is off") &&
 			tt.HasText("Fix permissions") &&
-			tt.HasText("2 missing: Accessibility, Input Monitoring") &&
+
 			tt.HasText("v9.9.9") &&
 			!tt.HasText("Permission setup")
 	})
@@ -176,7 +158,7 @@ func TestSidebarPermissionAlertDuringUse(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "guide jumps to basics and permissions", func() bool {
-		return tt.HasText("Launch at Startup") &&
+		return tt.HasText("Shortcuts & General") &&
 			tt.HasText("Fix permissions") &&
 			!tt.HasText("Permission setup")
 	})
@@ -189,7 +171,7 @@ func TestSidebarPermissionAlertDuringUse(t *testing.T) {
 	ctrl.setPermissions(granted)
 	waitFor(t, tt, "sidebar reminder disappears after permissions return", func() bool {
 		return !tt.HasText("Fix permissions") &&
-			!tt.HasText("Permissions needed") &&
+			!tt.HasText("Dictation in other apps is off") &&
 			tt.HasText("v9.9.9") &&
 			tt.HasText("System Permissions")
 	})

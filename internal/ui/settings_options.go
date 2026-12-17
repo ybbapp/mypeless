@@ -385,16 +385,6 @@ func isCloudSTTProvider(p domain.STTProvider) bool {
 	}
 }
 
-func cloudSTTProviders() []domain.STTProvider {
-	return []domain.STTProvider{
-		domain.STTOpenAI,
-		domain.STTDeepgram,
-		domain.STTAssemblyAI,
-		domain.STTAliyun,
-		domain.STTVolcengine,
-	}
-}
-
 func agentCLILaunchModeOptions(uiLang domain.Language) []selectOption {
 	return []selectOption{
 		{Label: trBi(uiLang, "In-app (Default, live progress)", "应用内执行（默认，显示进度）"), Value: "app"},
