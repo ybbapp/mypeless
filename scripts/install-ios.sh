@@ -7,12 +7,14 @@ unset CGO_ENABLED
 device_arg=""
 build_only=0
 no_launch=0
+ipa_arg=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --device) device_arg="$2"; shift 2 ;;
         --build-only) build_only=1; shift ;;
         --no-launch) no_launch=1; shift ;;
-        *) echo "Usage: $0 [--device <name-or-udid>] [--build-only] [--no-launch]" >&2; exit 2 ;;
+        --ipa) ipa_arg="$2"; shift 2 ;;
+        *) echo "Usage: $0 [--device <name-or-udid>] [--build-only] [--no-launch] [--ipa <path>]" >&2; exit 2 ;;
     esac
 done
 
@@ -247,27 +249,36 @@ PBX
     fi
 }
 
-if ! profile_path=$(has_valid_profile "$bundle_id" "$device_udid"); then
-    refresh_provisioning_profile "$bundle_id" "$device_udid"
-    if ! profile_path=$(has_valid_profile "$bundle_id" "$device_udid"); then
-        echo "Error: provisioning profile for $bundle_id was not created/refreshed." >&2
+if [[ -n "$ipa_arg" ]]; then
+    if [[ ! -f "$ipa_arg" ]]; then
+        echo "Error: IPA not found: $ipa_arg" >&2
         exit 1
     fi
-fi
-echo "Using iOS provisioning profile: $profile_path"
+    ipa="$ipa_arg"
+    ls -lh "$ipa"
+else
+    if ! profile_path=$(has_valid_profile "$bundle_id" "$device_udid"); then
+        refresh_provisioning_profile "$bundle_id" "$device_udid"
+        if ! profile_path=$(has_valid_profile "$bundle_id" "$device_udid"); then
+            echo "Error: provisioning profile for $bundle_id was not created/refreshed." >&2
+            exit 1
+        fi
+    fi
+    echo "Using iOS provisioning profile: $profile_path"
 
-if ! keyboard_profile=$(has_valid_profile "$bundle_id.keyboard" "$device_udid"); then
-    echo "Missing valid development profile for $bundle_id.keyboard. In Xcode, sign the keyboard target with the host team and include the device. No IPA was built." >&2
-    exit 1
+    if ! keyboard_profile=$(has_valid_profile "$bundle_id.keyboard" "$device_udid"); then
+        echo "Missing valid development profile for $bundle_id.keyboard. In Xcode, sign the keyboard target with the host team and include the device. No IPA was built." >&2
+        exit 1
+    fi
+    echo "Embedding MypelessKeyboard.appex using $keyboard_profile"
+    ipa="${IOS_OUTPUT_DIR:-build/ios-arm64}/mypeless-remote-${version}-keyboard.ipa"
+    cmd/mobile/build-ios-keyboard.sh "$profile_path" "$keyboard_profile" "$ipa"
+    if [[ -z "$ipa" || ! -f "$ipa" ]]; then
+        echo "Error: missing built iOS .ipa in build/ios-arm64" >&2
+        exit 1
+    fi
+    ls -lh "$ipa"
 fi
-echo "Embedding MypelessKeyboard.appex using $keyboard_profile"
-ipa="${IOS_OUTPUT_DIR:-build/ios-arm64}/mypeless-remote-${version}-keyboard.ipa"
-cmd/mobile/build-ios-keyboard.sh "$profile_path" "$keyboard_profile" "$ipa"
-if [[ -z "$ipa" || ! -f "$ipa" ]]; then
-    echo "Error: missing built iOS .ipa in build/ios-arm64" >&2
-    exit 1
-fi
-ls -lh "$ipa"
 
 if [[ "$build_only" == "1" ]]; then
     exit 0

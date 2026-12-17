@@ -1,0 +1,72 @@
+.DEFAULT_GOAL := help
+
+GO_ENV := CGO_ENABLED=0
+ARCH := $(shell go env GOHOSTARCH)
+MACOS_APP := build/darwin-$(ARCH)/Mypeless.app
+
+IOS_FLAGS :=
+ifdef DEVICE
+IOS_FLAGS += --device "$(DEVICE)"
+endif
+ifeq ($(NO_LAUNCH),1)
+IOS_FLAGS += --no-launch
+endif
+ifdef IPA
+IOS_FLAGS += --ipa "$(IPA)"
+endif
+
+.PHONY: help check test vet build web-test check-all \
+        macos macos-install \
+        ios-devices ios-build ios-install \
+        android android-install windows \
+        web-deploy release
+
+help: ## Show available targets
+	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+
+check: test vet build ## Run Go test, vet, and build (CGO_ENABLED=0)
+
+test: ## Run Go unit tests
+	$(GO_ENV) go test ./...
+
+vet: ## Run Go vet
+	$(GO_ENV) go vet ./...
+
+build: ## Compile Go packages
+	$(GO_ENV) go build ./...
+
+web-test: ## Run web/stream tests
+	cd web/stream && npm test
+
+check-all: check web-test ## Run all Go and web/stream checks
+
+macos: ## Build and sign macOS .app, .dmg, and update archive
+	./scripts/package-macos.sh
+
+macos-install: macos ## Build, sign, and install /Applications/Mypeless.app
+	rm -rf /Applications/Mypeless.app
+	ditto "$(MACOS_APP)" /Applications/Mypeless.app
+
+ios-devices: ## List connected iOS test devices
+	go tool mygo devices
+
+ios-build: ## Build signed iOS .ipa only (run on elm; optional DEVICE=...)
+	./scripts/install-ios.sh --build-only $(IOS_FLAGS)
+
+ios-install: ## Install iOS .ipa to connected device (optional IPA=<path> DEVICE=... NO_LAUNCH=1)
+	./scripts/install-ios.sh $(IOS_FLAGS)
+
+android: ## Build Android APK (optional ANDROID_PLATFORM=android/arm64)
+	./scripts/build-android.sh
+
+android-install: ## Build and install Android APK via adb
+	./scripts/build-android.sh --install
+
+windows: ## Build Windows executable and installer
+	./scripts/build-windows.sh
+
+web-deploy: ## Deploy web/stream to Cloudflare Workers
+	cd web/stream && npx wrangler deploy
+
+release: ## Build and publish GitHub Release (macOS + Windows + optional Android)
+	./scripts/release-macos-github.sh
