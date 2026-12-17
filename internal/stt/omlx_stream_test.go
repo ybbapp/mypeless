@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -322,6 +323,145 @@ func TestOMLXLongReplayAndPendingCorrection(t *testing.T) {
 		final, err := s.Finish(t.Context())
 		if err != nil || final.Text != "今天开会先吃饭再开会讨论计划" || lengths[len(lengths)-1] != 16 {
 			t.Fatal(final, err, lengths)
+		}
+	})
+}
+
+func TestOMLXStreamExceeds300SecondsAndPreservesFullTranscript(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		var updates []string
+		var maxWindowSamples int
+		var callCount int
+		s := &omlxStreamSession{
+			ctx:  ctx,
+			stop: stop,
+			done: make(chan struct{}),
+			onPartial: func(p domain.PartialTranscript) {
+				updates = append(updates, p.Text)
+			},
+			transcribe: func(_ context.Context, a domain.AudioBuffer) (domain.Transcription, error) {
+				callCount++
+				if len(a.Samples) > maxWindowSamples {
+					maxWindowSamples = len(a.Samples)
+				}
+				if callCount == 1 {
+					return domain.Transcription{Text: "前半段内容", Language: "zh"}, nil
+				}
+				prev := fmt.Sprintf("第%d句", callCount-1)
+				if callCount == 2 {
+					prev = "前半段内容"
+				}
+				return domain.Transcription{Text: prev + fmt.Sprintf("第%d句", callCount), Language: "zh"}, nil
+			},
+		}
+		go s.preview(100 * time.Millisecond)
+
+		// Push 65 * 5s = 325s (> 300s) with periodic preview ticks.
+		for i := range 65 {
+			pushOMLXAudio(t, s, 5000, 0.05)
+			if i%2 == 0 {
+				time.Sleep(110 * time.Millisecond)
+				synctest.Wait()
+			}
+		}
+		if err := s.ctx.Err(); err != nil {
+			t.Fatalf("session cancelled after 325s: %v", err)
+		}
+		s.mu.Lock()
+		bufLen := len(s.audio.Samples)
+		base := s.baseSample
+		s.mu.Unlock()
+		if base == 0 || bufLen > omlxMaxBufferSeconds*wavRate {
+			t.Fatalf("expected bounded sliding buffer, got base=%d bufLen=%d", base, bufLen)
+		}
+		updatesAt325 := len(updates)
+		if updatesAt325 < 10 {
+			t.Fatalf("expected ongoing partial updates up to 325s, got %d", updatesAt325)
+		}
+
+		// Push another 5s at 330s and verify a new partial update arrives past 300s.
+		pushOMLXAudio(t, s, 5000, 0.05)
+		time.Sleep(110 * time.Millisecond)
+		synctest.Wait()
+		if len(updates) <= updatesAt325 {
+			t.Fatalf("expected additional partial update at 330s, got %d <= %d", len(updates), updatesAt325)
+		}
+
+		// Push unpreviewed tail right before Finish so Finish must also transcribe & merge.
+		pushOMLXAudio(t, s, 1000, 0.05)
+		final, err := s.Finish(t.Context())
+		if err != nil {
+			t.Fatalf("Finish after 330s failed: %v", err)
+		}
+		if !strings.HasPrefix(final.Text, "前半段内容") {
+			t.Fatalf("Finish lost pre-300s prefix: %q", final.Text)
+		}
+		if !strings.Contains(final.Text, fmt.Sprintf("第%d句", callCount)) {
+			t.Fatalf("Finish missing final tail: %q", final.Text)
+		}
+		// Every single STT request must stay bounded (never 330s).
+		if maxWindowSamples > (omlxMaxReplaySeconds+10)*wavRate {
+			t.Fatalf("transcribe window too large: %d samples (%.1fs)", maxWindowSamples, float64(maxWindowSamples)/wavRate)
+		}
+	})
+}
+
+func TestOMLXReplayWindowCappedOnLongAudio(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		var windowSecs []int
+		var calls int
+		s := &omlxStreamSession{
+			ctx:  ctx,
+			stop: stop,
+			done: make(chan struct{}),
+			transcribe: func(_ context.Context, a domain.AudioBuffer) (domain.Transcription, error) {
+				calls++
+				windowSecs = append(windowSecs, len(a.Samples)/wavRate)
+				if calls == 1 {
+					return domain.Transcription{Text: "开场白"}, nil
+				}
+				if calls == 2 {
+					return domain.Transcription{Text: "开场白第2段"}, nil
+				}
+				if calls < 14 {
+					return domain.Transcription{Text: fmt.Sprintf("第%d段第%d段", calls-1, calls)}, nil
+				}
+				if calls == 14 {
+					// Spoken correction triggers bounded replay.
+					return domain.Transcription{Text: "第13段不对改成"}, nil
+				}
+				return domain.Transcription{Text: "修正后结尾"}, nil
+			},
+		}
+		go s.preview(100 * time.Millisecond)
+
+		// Push 70s in 5s increments so checkpoints are established along the way.
+		for range 14 {
+			pushOMLXAudio(t, s, 5000, 0.05)
+			time.Sleep(110 * time.Millisecond)
+			synctest.Wait()
+		}
+		// Replay ticks after seam mismatch and spoken correction.
+		time.Sleep(110 * time.Millisecond)
+		synctest.Wait()
+		time.Sleep(110 * time.Millisecond)
+		synctest.Wait()
+
+		for i, sec := range windowSecs {
+			if sec > omlxMaxReplaySeconds+10 {
+				t.Fatalf("call %d sent %ds > capped replay window (%ds): %v", i, sec, omlxMaxReplaySeconds, windowSecs)
+			}
+		}
+		final, err := s.Finish(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(final.Text, "开场白") || !strings.Contains(final.Text, "修正后结尾") {
+			t.Fatalf("unexpected final transcript: %q", final.Text)
 		}
 	})
 }
