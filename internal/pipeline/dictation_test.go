@@ -1270,3 +1270,50 @@ func TestClosedLevelPreviewKeepsLiveCapture(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCrossDeviceRecording(t *testing.T) {
+	for _, start := range []string{"desktop", "phone"} {
+		for _, finish := range []string{"desktop", "phone", "esc"} {
+			t.Run(start+"-"+finish, func(t *testing.T) {
+				audio := new(fakeAudio)
+				engine := &fakeSTTEngine{id: domain.STTOpenAI, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+					if finish == "esc" {
+						t.Error("cancelled recording reached STT")
+					}
+					return domain.Transcription{Text: "done"}, nil
+				}}
+				ctrl, sub := dictationFixture(t, Deps{Audio: audio, Native: &fakeNative{}}, engine, func(*domain.Settings) {})
+				ctx := t.Context()
+				press := domain.HotkeyEvent{Type: domain.HotkeyPress, Mode: domain.HotkeyPTT}
+				if start == "desktop" {
+					ctrl.handleHotkeyEvent(ctx, press)
+				} else if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+					t.Fatal(err)
+				}
+				awaitPhase(t, sub, domain.CapsuleListening)
+				if !errors.Is(ctrl.StartRecording(ctx, domain.HotkeyPTT), domain.ErrBusy) {
+					t.Fatal("accepted duplicate start")
+				}
+				switch finish {
+				case "esc":
+					ctrl.handleHotkeyEvent(ctx, domain.HotkeyEvent{Type: domain.HotkeyCancel})
+				case "desktop":
+					ctrl.handleHotkeyEvent(ctx, press)
+				case "phone":
+					if err := ctrl.StopRecording(ctx); err != nil {
+						t.Fatal(err)
+					}
+				}
+				_ = ctrl.StopRecording(ctx)
+				if finish == "esc" {
+					awaitPhase(t, sub, domain.CapsuleCancelled)
+				} else {
+					awaitPhase(t, sub, domain.CapsuleSuccess)
+				}
+				if audio.IsRecording() || audio.stopCount != 1 {
+					t.Fatal("capture did not stop exactly once")
+				}
+			})
+		}
+	}
+}

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { createCaptionInbox } from '../public/caption.js';
+import { deriveDictationControls } from '../public/remote.js';
 import { classifySocketClose } from '../public/device-auth.js';
 import {
   deriveControlBanner,
@@ -121,4 +123,19 @@ test('control UI uses theme tokens, keeps OLED black and avoids unsafe DOM write
     assert.equal(themeColorForState({ theme }), color);
     assert.equal(themeColorForState({ theme, blackout: true }), '#000000');
   }
+});
+
+test('captions wait for control and PCM and stay scoped to the peer', () => {
+  const inbox = createCaptionInbox();
+  const listening = { type: 'caption', phase: 'listening' };
+  assert.equal(inbox.take(false, 'open', listening), null);
+  assert.equal(inbox.take(true, 'connecting'), null);
+  const replay = inbox.take(true, 'open');
+  assert.equal(deriveDictationControls({ captionPhase: replay.phase }).primary.action, 'stop');
+  assert.equal(inbox.take(false, 'open', listening), null);
+  assert.equal(inbox.take(false, 'open', { type: 'caption', phase: 'idle' }), null);
+  assert.equal(inbox.take(true, 'open').phase, 'idle');
+  const reconnect = createCaptionInbox();
+  assert.equal(reconnect.take(true, 'open'), null);
+  assert.equal(reconnect.take(true, 'open', listening), listening);
 });

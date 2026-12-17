@@ -941,24 +941,20 @@ func (remote *app) actions() {
 		toggleIcon("⌨", "keyboard")
 	})
 	row(func() {
-		type voiceView struct{ recording, starting, skip bool }
-		watch(remote, func() voiceView {
-			cap := remote.caption.Get()
-			return voiceView{remote.recording || cap != nil && cap.Phase == "listening", remote.starting, cap != nil && cap.Phase == "polishing" && cap.CanSkipPolish}
-		}, func() {
-			cap := remote.caption.Peek()
-			if remote.recording || (cap != nil && cap.Phase == "listening") {
+		watch(remote, remote.voiceControls, func() {
+			state := remote.voiceControls()
+			if state.recording {
 				iconButton("取消", "close", s.Palette.Text, func() { remote.stopVoice("cancel") }).Style(s.Height(58), s.Radius(20))
 				iconButton("停止", "stop", s.Hex("#dc2626"), func() { remote.stopVoice("stop") }).Style(s.Height(58), s.Radius(20), s.Grow(1.4))
-			} else if remote.starting {
+			} else if state.starting {
 				button("取消录音", func() { remote.stopVoice("cancel") }).Style(s.Height(58), s.Radius(20))
-			} else if cap != nil && cap.Phase == "polishing" && cap.CanSkipPolish {
+			} else if state.skip {
 				primary("跳过润色", func() {
 					remote.pad.send(command{Type: "dictation", Action: "skip-polish"})
 					remote.pad.haptic.Success()
 				})
 			} else {
-				ui.Row().Role(ui.RoleButton).Label("语音输入").OnClick(remote.startVoice).Style(
+				ui.Row().Role(ui.RoleButton).Label("语音输入").Disabled(state.busy).OnClick(remote.startVoice).Style(
 					s.Grow(1), s.Basis(0), s.Height(62), s.Gap(8),
 					s.Background(accent), s.Radius(21), s.Align(s.Center), s.Justify(s.Center),
 				).Children(func() {

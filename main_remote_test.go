@@ -12,11 +12,12 @@ import (
 type phoneController struct {
 	domain.Controller
 	command string
+	err     error
 }
 
 func (ctrl *phoneController) StartRecording(_ context.Context, mode domain.HotkeyMode) error {
 	ctrl.command = string(mode)
-	return nil
+	return ctrl.err
 }
 func (ctrl *phoneController) StopRecording(context.Context) error { ctrl.command = "stop"; return nil }
 func (ctrl *phoneController) CancelRecording(context.Context) error {
@@ -32,6 +33,10 @@ func TestPhoneDictation(t *testing.T) {
 		if err := run(t.Context(), action); err != nil || ctrl.command != want {
 			t.Fatal(action, ctrl.command, err)
 		}
+	}
+	ctrl.err = domain.ErrBusy
+	if run(t.Context(), domain.RemoteStart) != domain.ErrBusy {
+		t.Fatal("remote start lost busy rejection")
 	}
 	if run(t.Context(), "unknown") != domain.ErrInvalidConfig {
 		t.Fatal("unexpected action")

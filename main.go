@@ -577,6 +577,7 @@ func syncPhoneRemote(snapshot domain.AppSnapshot, phoneMic *phonemic.Service) {
 
 func streamPhoneCaptions(snapshots <-chan domain.AppSnapshot, phoneMic *phonemic.Service) {
 	var previous phonemic.CaptionUpdate
+	var delivered bool
 	for snapshot := range snapshots {
 		syncPhoneRemote(snapshot, phoneMic)
 		state := snapshot.Capsule
@@ -591,9 +592,11 @@ func streamPhoneCaptions(snapshots <-chan domain.AppSnapshot, phoneMic *phonemic
 			AutoPolish:    snapshot.Settings.AutoPolish,
 			CanSkipPolish: state.CanSkipPolish,
 		}
-		if update != previous {
-			_ = phoneMic.SendCaption(update)
-			previous = update
+		if !delivered || update != previous {
+			delivered = phoneMic.SendCaption(update) == nil
+			if delivered {
+				previous = update
+			}
 		}
 	}
 }

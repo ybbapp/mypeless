@@ -35,7 +35,7 @@ type pad struct {
 	tap                                                     point
 	apps                                                    []application
 	index, notch                                            int
-	send                                                    func(command)
+	send                                                    func(command) bool
 	haptic                                                  HapticDriver
 }
 

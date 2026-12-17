@@ -40,14 +40,14 @@ func TestReconnectRetainsSession(t *testing.T) {
 	remote := view.remote
 	view.click("语音输入")
 	remote.hide()
-	if !remote.recording || !remote.connected {
+	if !remote.pendingStart || !remote.connected {
 		t.Fatal("background stopped voice")
 	}
 	for _, seconds := range []int{1, 2, 4, 8, 15, 15} {
 		remote.failed(errors.New("offline"))
 		remote.refresh()
 		view.Frame()
-		if remote.backoff != time.Duration(seconds)*time.Second || !remote.connected || remote.recording || !view.HasText("正在自动重连") {
+		if remote.backoff != time.Duration(seconds)*time.Second || !remote.connected || remote.pendingStart || !view.HasText("正在自动重连") {
 			t.Fatal(remote.backoff, view.Texts())
 		}
 	}
@@ -150,7 +150,7 @@ func TestBlackoutAndPreferences(t *testing.T) {
 	view.click("语音输入")
 	view.click("省电黑屏")
 	bounds := view.bounds("轻触唤醒")
-	if bounds.W < 390 || bounds.H < 844 || !view.remote.recording || !view.remote.connected {
+	if bounds.W < 390 || bounds.H < 844 || !view.remote.pendingStart || !view.remote.connected {
 		t.Fatal(bounds)
 	}
 	view.click("轻触唤醒")
@@ -171,7 +171,7 @@ func TestBlackoutAndPreferences(t *testing.T) {
 	}
 	view.remote.prefs.KeepAlive = false
 	view.remote.hide()
-	if view.remote.recording || !view.remote.connected {
+	if view.remote.pendingStart || !view.remote.connected {
 		t.Fatal("background opt-out")
 	}
 }
@@ -320,7 +320,7 @@ func TestFileProtocol(t *testing.T) {
 
 func TestBackspaceHoldRepeat(t *testing.T) {
 	var sent []command
-	remote := newApp(silentHaptics{}, func(msg command) { sent = append(sent, msg) })
+	remote := newApp(silentHaptics{}, func(msg command) bool { sent = append(sent, msg); return true })
 	now := time.Unix(2000, 0)
 	remote.now = func() time.Time { return now }
 	remote.connected = true
@@ -469,7 +469,6 @@ func TestMobileWebParityAppsModifiersAndAutoCollapse(t *testing.T) {
 	}
 
 	// Caption listening phase offers stop, not quick-commit. Idle still clears recording.
-	view.remote.recording = true
 	view.message(`{"type":"caption","phase":"listening","partialText":"测试字幕","sttModel":"Swift"}`)
 	if view.HasText("立即上屏") || view.HasText("⚡立即上屏") {
 		t.Fatal("listening caption should not offer quick commit")
@@ -479,7 +478,7 @@ func TestMobileWebParityAppsModifiersAndAutoCollapse(t *testing.T) {
 		t.Fatalf("expected dictation stop, got %+v", view.last())
 	}
 	view.message(`{"type":"caption","phase":"idle"}`)
-	if view.remote.recording {
+	if view.remote.voiceControls().recording || view.remote.pendingStop {
 		t.Fatal("expected recording cleared when caption transitions from active to idle")
 	}
 
@@ -547,7 +546,7 @@ func TestVoiceWaitsForMicAndHonorsCancel(t *testing.T) {
 	a.micOpening = true
 	a.micCancel = func() {}
 	a.startVoice()
-	if !a.starting || a.recording || len(view.messages) != 0 {
+	if !a.starting || a.pendingStart || len(view.messages) != 0 {
 		t.Fatal("started before permission")
 	}
 	a.stopVoice("cancel")
@@ -563,5 +562,108 @@ func TestVoiceWaitsForMicAndHonorsCancel(t *testing.T) {
 	a.resumeVoice()
 	if len(view.messages) != 1 || view.last().Action != "start" {
 		t.Fatal(view.messages)
+	}
+}
+
+func TestDesktopVoiceActions(t *testing.T) {
+	for label, action := range map[string]string{"停止": "stop", "取消": "cancel"} {
+		t.Run(action, func(t *testing.T) {
+			v := render(t, nil)
+			for range 2 {
+				v.message(`{"type":"caption","phase":"listening"}`)
+			}
+			v.click(label)
+			v.remote.stopVoice(action)
+			if len(v.messages) != 1 || v.last().Type != "dictation" || v.last().Action != action {
+				t.Fatal(v.messages)
+			}
+		})
+	}
+}
+
+func TestPhoneStartDesktopFinish(t *testing.T) {
+	for _, phase := range []string{"transcribing", "polishing", "injecting", "idle", "error", "done"} {
+		t.Run(phase, func(t *testing.T) {
+			v := render(t, nil)
+			v.click("语音输入")
+			if isCaptionStreaming(phase) {
+				v.message(`{"type":"caption","phase":"listening"}`)
+			}
+			v.remote.receive(event{Type: "caption", Phase: phase})
+			v.Frame()
+			if _, ok := v.Find("停止"); ok {
+				t.Fatal("still recording", phase)
+			}
+			v.remote.startVoice()
+			if isCaptionStreaming(phase) && len(v.messages) != 1 {
+				t.Fatal(v.messages)
+			}
+			if !isCaptionStreaming(phase) && len(v.messages) != 2 {
+				t.Fatal(v.messages)
+			}
+		})
+	}
+}
+
+func TestDesktopVoiceDuringMicStartup(t *testing.T) {
+	v := render(t, nil)
+	a := v.remote
+	a.starting = true
+	v.message(`{"type":"caption","phase":"listening"}`)
+	a.micLive = true
+	a.resumeVoice()
+	if a.starting || len(v.messages) != 0 {
+		t.Fatal("late mic start", v.messages)
+	}
+	a.prefs.KeepAlive = false
+	a.hide()
+	a.updateControl(event{Type: "control-state"}, a.now())
+	a.resetPeer()
+	if len(v.messages) != 0 || a.caption.Phase != "" {
+		t.Fatal(v.messages)
+	}
+}
+
+func TestVoiceSendFailureAndRejection(t *testing.T) {
+	v := render(t, nil)
+	v.remote.pad.send = func(command) bool { return false }
+	v.click("语音输入")
+	v.bounds("语音输入")
+	v.message(`{"type":"caption","phase":"listening"}`)
+	v.click("停止")
+	v.bounds("停止")
+	v.remote.pad.send = v.recorder.send
+	v.click("停止")
+	v.message(`{"type":"caption","phase":"listening"}`)
+	v.remote.stopVoice("stop")
+	if len(v.messages) != 1 {
+		t.Fatal(v.messages)
+	}
+	v.message(`{"type":"caption","phase":"listening","rejectedAction":"stop"}`)
+	v.click("取消")
+	if len(v.messages) != 2 || v.last().Action != "cancel" {
+		t.Fatal(v.messages)
+	}
+}
+
+func TestVoiceControlLossAndReconnect(t *testing.T) {
+	v := render(t, nil)
+	v.click("语音输入")
+	v.message(`{"type":"control-state","isController":false}`)
+	v.message(`{"type":"caption","phase":"listening"}`)
+	if v.remote.voiceControls() != (voiceView{}) || len(v.messages) != 1 {
+		t.Fatal(v.messages)
+	}
+	v.message(`{"type":"control-state","isController":true}`)
+	v.message(`{"type":"caption","phase":"listening"}`)
+	v.bounds("停止")
+	v.remote.resetPeer()
+	if v.remote.voiceControls() != (voiceView{}) {
+		t.Fatal("stale recording after reset")
+	}
+	for _, msg := range v.messages {
+		if msg.Action == "cancel" {
+			t.Fatal(v.messages)
+		}
 	}
 }

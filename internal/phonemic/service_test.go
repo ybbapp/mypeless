@@ -267,8 +267,14 @@ func (l *loopback) negotiateAs(t *testing.T, phone *sender, identity signalMessa
 	case <-l.ctx.Done():
 		t.Fatal("sender ICE gathering timed out")
 	}
+	// Both peers run on this host. The first candidate may belong to an
+	// unreachable interface, so keep reading until we also have loopback.
+	var loopbackAddress string
 	for len(phone.candidates) > 0 {
 		candidate := <-phone.candidates
+		if address, ok := candidateAddress(candidate.Candidate); ok && net.ParseIP(address).IsLoopback() {
+			loopbackAddress = address
+		}
 		for line := range strings.SplitSeq(offer.SDP, "\n") {
 			if frag, ok := strings.CutPrefix(strings.TrimSuffix(line, "\r"), "a=ice-ufrag:"); ok {
 				candidate.UsernameFragment = &frag
@@ -299,7 +305,10 @@ func (l *loopback) negotiateAs(t *testing.T, phone *sender, identity signalMessa
 			if err := phone.pc.AddICECandidate(*msg.Candidate); err != nil {
 				t.Fatal(err)
 			}
-			return
+			address, _ := candidateAddress(msg.Candidate.Candidate)
+			if loopbackAddress == "" || address == loopbackAddress {
+				return
+			}
 		}
 	}
 }
@@ -327,8 +336,13 @@ func TestSendCaption(t *testing.T) {
 	if err := loop.svc.SendCaption(CaptionUpdate{Phase: "polishing", PartialText: "raw", PolishedText: "discarded" + tail}); err != nil {
 		t.Fatal(err)
 	}
+	initialReplay := want
 	want = `{"type":"caption","phase":"polishing","partialText":"raw","polishedText":"` + tail + `","canSkipPolish":false}`
-	if msg := receive(t, loop.ctx, messages); msg != want {
+	msg := receive(t, loop.ctx, messages)
+	for msg == initialReplay {
+		msg = receive(t, loop.ctx, messages)
+	}
+	if msg != want {
 		t.Fatalf("incorrect streamed caption (length %d)", len(msg))
 	}
 	if err := loop.svc.SendCaption(CaptionUpdate{Phase: "idle"}); err != nil {

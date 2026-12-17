@@ -15,6 +15,7 @@ import {
   CAPTION_MAX_LINES,
   computeCaptionLineMetrics,
   createCaptionController,
+  createCaptionInbox,
   createCaptionPopQueue,
   isLatinWordGrapheme,
   splitGraphemes,
@@ -2096,6 +2097,7 @@ function preparePeer(current, includeVideo = true) {
   const peer = current.peer = {
     pc,
     pcm,
+    captionInbox: createCaptionInbox(),
     control,
     input,
     file,
@@ -2164,6 +2166,10 @@ function preparePeer(current, includeVideo = true) {
       void probeSelectedRemoteIP(current, peer);
     }
   };
+  function syncPeerCaption(message) {
+    const latest = peer.captionInbox.take(controlState.isController, pcm.readyState, message);
+    if (latest) handleCaptionMessage(latest);
+  }
   pcm.onopen = () => {
     if (current.peer !== peer) return;
     peer.videoFallback?.markPcmOpened();
@@ -2175,6 +2181,7 @@ function preparePeer(current, includeVideo = true) {
     phase = 'connected';
     statusDetail = liveDetailFor(current);
     render();
+    syncPeerCaption();
     void checkWebUpdate();
     if (wakeLockController.enabled) void keepAwake({ resetRetries: true });
     void probeSelectedRemoteIP(current, peer);
@@ -2216,6 +2223,7 @@ function preparePeer(current, includeVideo = true) {
       const update = handleControlMessage(controlState, message, performance.now());
       if (update) {
         applyControlState(current, update);
+        syncPeerCaption();
         return;
       }
       if (message.type === 'mute' && typeof message.muted === 'boolean') setMuted(current, message.muted);
@@ -2251,8 +2259,8 @@ function preparePeer(current, includeVideo = true) {
         showTrackpadHud(`${arrow}已切至 ${targetHost?.name || clusterSwitch.toHostId}`);
         renderHostInfo();
       }
-      if (controlState.isController && message.type === 'caption' && (pcm.readyState === 'connecting' || pcm.readyState === 'open')) {
-        handleCaptionMessage(message);
+      if (message.type === 'caption') {
+        syncPeerCaption(message);
       }
       if (pcm.readyState === 'connecting' || pcm.readyState === 'open') {
         screenController.handleScreenState(message);

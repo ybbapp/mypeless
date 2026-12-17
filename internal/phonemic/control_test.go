@@ -1,6 +1,7 @@
 package phonemic
 
 import (
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
@@ -38,7 +39,7 @@ func (loop *loopback) joinPhone(t *testing.T, clientID, deviceID string) *contro
 		channel.OnOpen(func() { opened <- struct{}{} })
 	}
 	phone.control.OnMessage(func(message webrtc.DataChannelMessage) {
-		var event struct{ Type, Code string }
+		var event struct{ Type, Code, Phase, RejectedAction string }
 		if json.Unmarshal(message.Data, &event) != nil {
 			return
 		}
@@ -48,6 +49,12 @@ func (loop *loopback) joinPhone(t *testing.T, clientID, deviceID string) *contro
 			if json.Unmarshal(message.Data, &state) == nil {
 				phone.states <- state
 			}
+		case "caption":
+			name := "caption:" + event.Phase
+			if event.RejectedAction != "" {
+				name += ":rejected:" + event.RejectedAction
+			}
+			phone.events <- name
 		case "remote-error":
 			phone.events <- event.Code
 		default:
@@ -116,7 +123,7 @@ func TestMultiDeviceHandover(t *testing.T) {
 	service.PublishClusterState(domain.ClusterStateSnapshot{Type: "cluster-state"})
 	service.PublishClusterSwitch(domain.ClusterSwitchEvent{Type: "cluster-switch"})
 	for _, phone := range []*controlPhone{first, second} {
-		phone.expect(t, "caption")
+		phone.expect(t, "caption:listening")
 		phone.expect(t, "cluster-state")
 		phone.expect(t, "cluster-switch")
 	}
@@ -153,6 +160,7 @@ func TestMultiDeviceHandover(t *testing.T) {
 	if !second.wait(t, 2, "b", "").IsController || time.Since(start) < 3*time.Second || first.wait(t, 2, "b", "").IsController {
 		t.Fatal("incorrect automatic transfer")
 	}
+	second.expect(t, "caption:listening")
 	if call := receive(t, loop.ctx, desk.calls); call != "release" {
 		t.Fatal(call)
 	}
@@ -241,10 +249,14 @@ func TestControllerReconnectWithNewClientID(t *testing.T) {
 	loop.joinPhone(t, "old", "a").wait(t, 1, "a", "")
 	observer := loop.joinPhone(t, "observer", "b")
 	observer.wait(t, 2, "a", "")
+	if err := loop.svc.SendCaption(CaptionUpdate{Phase: "listening"}); err != nil {
+		t.Fatal(err)
+	}
 	replacement := loop.joinPhone(t, "new", "a")
 	if !replacement.wait(t, 2, "a", "").IsController {
 		t.Fatal("reconnected device lost control")
 	}
+	replacement.expect(t, "caption:listening")
 	loop.send(t, signalMessage{ClientID: "old", Type: "control", Action: "reset"})
 	if err := loop.svc.RemoveDevice("b"); err != nil {
 		t.Fatal(err)
@@ -253,4 +265,22 @@ func TestControllerReconnectWithNewClientID(t *testing.T) {
 		t.Fatal(msg)
 	}
 	replacement.wait(t, 1, "a", "")
+}
+
+func TestIdleReplayAndBusyDictation(t *testing.T) {
+	loop := newLoopback(t)
+	loop.svc.SetRemote(&fakeRemote{calls: make(chan string, 32)}, func(context.Context, domain.RemoteDictationAction) error { return domain.ErrBusy })
+	loop.svc.SetRemoteState(true, true)
+	if err := loop.svc.SendCaption(CaptionUpdate{Phase: "idle"}); err != nil {
+		t.Fatal(err)
+	}
+	phone := loop.joinPhone(t, "one", "a")
+	phone.wait(t, 1, "a", "")
+	phone.expect(t, "caption:idle")
+	if err := loop.svc.SendCaption(CaptionUpdate{Phase: "listening"}); err != nil {
+		t.Fatal(err)
+	}
+	phone.expect(t, "caption:listening")
+	phone.send(t, `{"type":"dictation","action":"start"}`)
+	phone.expect(t, "caption:listening:rejected:start")
 }

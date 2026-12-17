@@ -34,11 +34,15 @@ func (s *Service) SendCaption(update CaptionUpdate) error {
 	return s.broadcast(update)
 }
 
-func (s *Service) replayCaption(dc *webrtc.DataChannel) {
+func (s *Service) replayCaption(dc *webrtc.DataChannel, rejectedAction string) {
 	s.captionMu.Lock()
 	defer s.captionMu.Unlock()
-	if s.caption.Phase != "" && s.caption.Phase != "idle" && slices.Contains(s.openChannels(), dc) {
-		data, _ := json.Marshal(s.caption)
+	if s.caption.Phase != "" && slices.Contains(s.openChannels(), dc) {
+		update := struct {
+			CaptionUpdate
+			RejectedAction string `json:"rejectedAction,omitempty"`
+		}{s.caption, rejectedAction}
+		data, _ := json.Marshal(update)
 		_ = dc.SendText(string(data))
 	}
 }

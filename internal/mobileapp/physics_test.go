@@ -12,11 +12,14 @@ type recorder struct {
 	feedback []string
 }
 
-func (record *recorder) Light()               { record.feedback = append(record.feedback, "light") }
-func (record *recorder) Medium()              { record.feedback = append(record.feedback, "medium") }
-func (record *recorder) Selection()           { record.feedback = append(record.feedback, "selection") }
-func (record *recorder) Success()             { record.feedback = append(record.feedback, "success") }
-func (record *recorder) send(message command) { record.messages = append(record.messages, message) }
+func (record *recorder) Light()     { record.feedback = append(record.feedback, "light") }
+func (record *recorder) Medium()    { record.feedback = append(record.feedback, "medium") }
+func (record *recorder) Selection() { record.feedback = append(record.feedback, "selection") }
+func (record *recorder) Success()   { record.feedback = append(record.feedback, "success") }
+func (record *recorder) send(message command) bool {
+	record.messages = append(record.messages, message)
+	return true
+}
 func (record *recorder) last() command {
 	if len(record.messages) == 0 {
 		return command{}

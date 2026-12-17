@@ -100,6 +100,7 @@ type event struct {
 	ConnectedCount                                                  int
 	Devices                                                         []connectedDevice
 	PendingRequest                                                  *controlRequest
+	RejectedAction                                                  string
 	Phase, Mode, PartialText, PolishedText                          string
 	AIModel, AIProvider, STTModel                                   string
 	Type, HostName, HostOS, ConnectedIP                             string
@@ -167,15 +168,13 @@ type client struct{ control, input, audio, file *webrtc.DataChannel }
 var errPending = errors.New("请在电脑端批准此设备，然后重新连接")
 var errDenied = errors.New("电脑端已拒绝或结束连接")
 
-func (peer *client) send(msg command) {
+func (peer *client) send(msg command) bool {
 	channel, data := msg.encode()
 	destination := peer.control
 	if channel == "input" {
 		destination = peer.input
 	}
-	if destination.ReadyState() == webrtc.DataChannelStateOpen {
-		_ = destination.SendText(string(data))
-	}
+	return destination != nil && destination.ReadyState() == webrtc.DataChannelStateOpen && destination.SendText(string(data)) == nil
 }
 
 func (peer *client) pcm(data []byte) {

@@ -358,10 +358,16 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 	}
 	s.mu.Unlock()
 	if !valid {
+		if msg.Type == "dictation" {
+			s.replayCaption(dc, msg.Action)
+		}
 		return
 	}
 	if !remote.enabled {
 		remote.send(map[string]string{"type": "remote-error", "code": "disabled"})
+		if msg.Type == "dictation" {
+			s.replayCaption(dc, msg.Action)
+		}
 		return
 	}
 	control := remote.control
@@ -380,6 +386,9 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 		return
 	}
 	err := remote.execute(sender.ctx, msg)
+	if err != nil && msg.Type == "dictation" {
+		s.replayCaption(dc, msg.Action)
+	}
 	if msg.Type == "activate-app" && err != nil {
 		log.Printf("phonemic: activate app pid=%d: %v", msg.PID, err)
 	}
@@ -411,7 +420,7 @@ func (remote *remoteSession) execute(ctx context.Context, msg remoteCommand) err
 		if dictate != nil {
 			return dictate(ctx, domain.RemoteDictationAction(msg.Action))
 		}
-		return nil
+		return domain.ErrInvalidConfig
 	case "activate-app":
 		return desk.ActivateApp(ctx, msg.PID, msg.BundleID)
 	}

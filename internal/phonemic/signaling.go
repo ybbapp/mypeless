@@ -788,7 +788,7 @@ func (s *Service) attachChannel(room *pairing, p *peer, dc *webrtc.DataChannel) 
 	dc.OnOpen(func() {
 		if update() && dc.Label() == "control" {
 			s.sendHostInfo(room, p)
-			s.replayCaption(dc)
+			s.replayCaption(dc, "")
 			s.replayObserver(dc)
 		}
 	})
@@ -871,11 +871,17 @@ func (s *Service) receiveControl(room *pairing, p *peer, dc *webrtc.DataChannel,
 		if room.controller != p {
 			s.mu.Unlock()
 			_ = dc.SendText(`{"type":"remote-error","code":"not_controller"}`)
+			if msg.Type == "dictation" {
+				s.replayCaption(dc, msg.Action)
+			}
 			return
 		}
 		allowed := msg.Type == "mouse-up" || msg.Type == "screen" && msg.Action == "stop" || p.controlRate.allow(time.Now(), 60)
 		s.mu.Unlock()
 		if !allowed {
+			if msg.Type == "dictation" {
+				s.replayCaption(dc, msg.Action)
+			}
 			return
 		}
 		if msg.Type == "screen" || msg.Type == "screen-stats" {

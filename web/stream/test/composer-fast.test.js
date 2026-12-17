@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { buildKeyMessage, buildTextMessages, createModifierController } from '../public/remote.js';
+import { createCaptionInbox } from '../public/caption.js';
+import { handleControlMessage, initialControlState } from '../public/ui-state.js';
 import { allowCandidate, lanSDP } from '../public/lan.js';
 
 const read = name => readFileSync(new URL(`../public/${name}`, import.meta.url), 'utf8');
@@ -110,7 +112,7 @@ async function dial(context) {
   const channels = [];
   const session = { room: 'test' };
   const env = {
-    session, URL, location: new URL('https://example.org'), signalProtocol: 'test',
+    createCaptionInbox, session, URL, location: new URL('https://example.org'), signalProtocol: 'test',
     WebSocket: class {
       static OPEN = 1;
       readyState = 0;
@@ -146,7 +148,7 @@ async function dial(context) {
     pc.onicecandidate({ candidate: { ...data, toJSON: () => data } });
   };
   const receive = message => session.ws.onmessage({ data: JSON.stringify(message) });
-  return { sent, candidate, receive, ready: () => env.onSignal(session, { type: 'ready' }), close: () => env.closePeer(session) };
+  return { env, sent, candidate, receive, ready: () => env.onSignal(session, { type: 'ready' }), close: () => env.closePeer(session) };
 }
 
 test('dial warms local SDP; first LAN host starts 80ms window, offer precedes trickle', async context => {
@@ -192,4 +194,29 @@ test('reset cancels the pending offer without waiting for the candidate window',
   context.mock.timers.tick(600);
   await flush();
   assert.deepEqual(sent, []);
+});
+
+
+test('control channel replays silent dictation on takeover and applies idle on return', async context => {
+  const { env, close } = await dial(context);
+  const phases = [];
+  Object.assign(env, {
+    performance, handleControlMessage, controlState: initialControlState(),
+    applyControlState(_, { state }) { env.controlState = state; },
+    parseClusterStateMessage: () => null, parseClusterSwitchMessage: () => null,
+    handleCaptionMessage(message) { phases.push(message.phase); },
+    screenController: { handleScreenState() {}, handleRemoteError() {} },
+    parseRemoteStateMessage: () => null, parseRemoteErrorMessage: () => null, parseAppsMessage: () => null,
+  });
+  const { control, pcm } = env.session.peer;
+  pcm.readyState = 'open';
+  const deliver = message => control.onmessage({ data: JSON.stringify(message) });
+  deliver({ type: 'control-state', isController: false });
+  deliver({ type: 'caption', phase: 'listening' });
+  assert.deepEqual(phases, []);
+  deliver({ type: 'control-state', isController: true });
+  assert.deepEqual(phases, ['listening']);
+  deliver({ type: 'caption', phase: 'idle' });
+  assert.deepEqual(phases, ['listening', 'idle']);
+  close();
 });

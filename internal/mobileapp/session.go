@@ -101,7 +101,7 @@ func (remote *app) hide() {
 	remote.backgrounded = true
 	remote.releaseBackspace()
 	if !remote.prefs.KeepAlive {
-		remote.stopVoice("cancel")
+		remote.cleanupVoice()
 		remote.disarmMic()
 		remote.micReason = "locked"
 	}
@@ -147,7 +147,8 @@ func (remote *app) updateControl(message event, now time.Time) {
 	}
 	if !remote.hasControl() {
 		remote.releaseBackspace()
-		remote.caption.Set(nil)
+		remote.pendingStop = false
+		remote.caption = event{}
 		remote.captionAnim.reset()
 		remote.bumpCaption()
 		remote.pad.release(now, true)
@@ -155,7 +156,7 @@ func (remote *app) updateControl(message event, now time.Time) {
 		remote.pad.velocity = point{}
 		remote.pad.scrollVelocity = point{}
 		remote.lock()
-		remote.stopVoice("cancel")
+		remote.cleanupVoice()
 		remote.finishTransfer("")
 	} else if !hadControl {
 		remote.status = ""

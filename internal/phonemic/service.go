@@ -86,6 +86,7 @@ type pairing struct {
 	controller     *peer
 	pendingControl *controlRequest
 	controlDirty   bool
+	replayOnGrant  bool
 	kicks          chan *peer
 }
 

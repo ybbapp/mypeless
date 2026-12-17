@@ -788,3 +788,17 @@ export function createCaptionController() {
     },
   };
 }
+
+// Keep only the latest snapshot while ownership or PCM is still pending.
+export function createCaptionInbox() {
+  let pending = null;
+  return {
+    take(isController, pcmState, message) {
+      if (message) pending = message;
+      if (!isController || pcmState !== 'open') return null;
+      const latest = pending;
+      pending = null;
+      return latest;
+    },
+  };
+}

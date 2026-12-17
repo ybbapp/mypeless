@@ -35,7 +35,8 @@ type app struct {
 	dark, settings                        bool
 	lastAutoRaw                           string
 	connected, connecting                 bool
-	recording, starting                   bool
+	pendingStart, pendingStop, starting   bool
+	localVoice                            bool // Only cancel locally initiated recordings on backgrounding.
 	micLive, micOpening, micAuthorized    bool
 	micReason                             string
 	recent                                []string
@@ -52,7 +53,7 @@ type app struct {
 	paint                                 func()
 	suppressUntil, deadline, lastActivity time.Time
 	control                               event
-	caption                               *ui.Signal[*event]
+	caption                               event
 	captionAnim                           captionState
 	captionTick                           *ui.Signal[int]
 	wakeCaption                           func()
@@ -73,7 +74,6 @@ type app struct {
 	repeatPointer                         string
 	modStates                             map[string]string
 	modLastTap                            map[string]time.Time
-	lastCaptionPhase                      string
 	audioProfile                          string
 	micModeSupported                      bool
 	micModePreferred                      string
@@ -84,13 +84,12 @@ type app struct {
 	showMicModesAction                    func()
 }
 
-func newApp(haptic HapticDriver, send func(command)) *app {
+func newApp(haptic HapticDriver, send func(command) bool) *app {
 	prefs := decodePreferences(nil)
 	return &app{
 		now: time.Now, prefs: prefs, driver: haptic,
 		link: ui.NewSignal(""), text: ui.NewSignal(""), revision: ui.NewSignal(0),
 		toolsSig:    ui.NewSignal(""),
-		caption:     ui.NewSignal[*event](nil),
 		captionTick: ui.NewSignal(0),
 		pad:         pad{haptic: haptic, send: send, screen: point{1920, 1080}, invertScroll: !prefs.NaturalScroll, edgeWidth: padEdgeWidth},
 	}
@@ -98,10 +97,11 @@ func newApp(haptic HapticDriver, send func(command)) *app {
 
 func Open() {
 	remote := newApp(mygo.Haptics, nil)
-	remote.pad.send = func(message command) {
+	remote.pad.send = func(message command) bool {
 		if remote.peer != nil && (remote.hasControl() || message.Type == "request-control" || message.Type == "cancel-control-request") {
-			remote.peer.send(message)
+			return remote.peer.send(message)
 		}
+		return false
 	}
 	data, _ := mygo.Secrets.Get("mobile-prefs")
 	remote.prefs = decodePreferences(data)
@@ -421,17 +421,17 @@ func (remote *app) resetPeer() {
 	remote.releaseBackspace()
 	remote.clearDropQueue()
 	remote.finishTransfer("")
+	remote.cleanupVoice()
+	remote.pendingStop = false
 	remote.control = event{}
-	remote.caption.Set(nil)
+	remote.caption = event{}
 	remote.captionAnim.reset()
 	remote.bumpCaption()
-	remote.lastCaptionPhase = ""
 	remote.pad.release(time.Now(), true)
 	remote.pad.velocity = point{}
 	remote.pad.scrollVelocity = point{}
 	remote.pad.released = time.Time{}
 	remote.pad.apps = nil
-	remote.stopVoice("cancel")
 	remote.disarmMic()
 	remote.lock()
 	remote.closeCamera()
@@ -539,21 +539,26 @@ func (remote *app) receive(message event) {
 	case "control-state":
 		remote.updateControl(message, remote.now())
 	case "caption":
-		prevPhase := remote.lastCaptionPhase
-		remote.lastCaptionPhase = message.Phase
-		remote.caption.Set(&message)
+		if !remote.hasControl() {
+			return
+		}
+		before := remote.voiceControls()
+		remote.pendingStart = false
+		if message.Phase != "listening" || message.RejectedAction != "" {
+			remote.pendingStop = false
+			remote.localVoice = false
+		}
+		if isCaptionStreaming(message.Phase) {
+			remote.starting = false
+		}
+		remote.caption = message
 		now := remote.now()
 		remote.captionAnim.receive(message, now)
 		remote.bumpCaption()
 		if remote.wakeCaption != nil {
 			remote.wakeCaption()
 		}
-		if (prevPhase == "listening" || prevPhase == "transcribing" || prevPhase == "polishing" || prevPhase == "injecting") &&
-			(message.Phase == "" || message.Phase == "idle" || isCaptionTerminal(message.Phase)) && remote.recording {
-			remote.recording = false
-			remote.refresh()
-		}
-		if prevPhase != message.Phase {
+		if before != remote.voiceControls() {
 			remote.refresh()
 		}
 	case "mute":
@@ -756,8 +761,20 @@ func (remote *app) showCamera(authorized bool) {
 	remote.refresh()
 }
 
+type voiceView struct{ recording, starting, busy, skip bool }
+
+func (remote *app) voiceControls() voiceView {
+	phase := remote.caption.Phase
+	return voiceView{
+		recording: !remote.pendingStop && (remote.pendingStart || phase == "listening"),
+		starting:  remote.starting,
+		busy:      remote.pendingStop || (isCaptionStreaming(phase) && phase != "listening"),
+		skip:      phase == "polishing" && remote.caption.CanSkipPolish,
+	}
+}
+
 func (remote *app) startVoice() {
-	if remote.recording {
+	if state := remote.voiceControls(); state.recording || state.busy {
 		return
 	}
 	if !remote.connected || remote.muted || !remote.hasControl() {
@@ -771,14 +788,11 @@ func (remote *app) startVoice() {
 		return
 	}
 	remote.starting = false
-	remote.recording = true
-	remote.captionAnim.receive(event{Type: "caption", Phase: "listening"}, remote.now())
-	remote.bumpCaption()
-	if remote.wakeCaption != nil {
-		remote.wakeCaption()
+	remote.pendingStart = remote.pad.send(command{Type: "dictation", Action: "start"})
+	remote.localVoice = remote.pendingStart
+	if remote.pendingStart {
+		remote.pad.haptic.Light()
 	}
-	remote.pad.send(command{Type: "dictation", Action: "start"})
-	remote.pad.haptic.Light()
 	remote.refresh()
 }
 
@@ -915,12 +929,22 @@ func (remote *app) micBlockedText() string {
 
 func (remote *app) stopVoice(action string) {
 	remote.starting = false
-	if remote.recording {
-		remote.pad.send(command{Type: "dictation", Action: action})
+	if remote.hasControl() && remote.voiceControls().recording && remote.pad.send(command{Type: "dictation", Action: action}) {
+		remote.pendingStop = true
+		remote.pendingStart = false
+		remote.localVoice = false
 		if action != "cancel" {
 			remote.pad.haptic.Success()
 		}
-		remote.recording = false
 	}
 	remote.refresh()
+}
+
+func (remote *app) cleanupVoice() {
+	remote.starting = false
+	if remote.localVoice && remote.hasControl() {
+		remote.stopVoice("cancel")
+	}
+	remote.pendingStart = false
+	remote.localVoice = false
 }

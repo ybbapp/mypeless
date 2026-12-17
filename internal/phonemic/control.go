@@ -85,6 +85,7 @@ func (s *Service) setControllerLocked(room *pairing, next *peer) {
 		room.cancelRequest()
 	}
 	room.controller = next
+	room.replayOnGrant = next != nil
 	room.controlDirty = true
 	s.state.Packets, s.publishedPackets = 0, 0
 	s.lastPCM = time.Time{}
@@ -189,6 +190,8 @@ func (s *Service) broadcastControlState() {
 	}
 	channels := make(map[*peer]*webrtc.DataChannel)
 	controller := room.controller
+	replay := room.replayOnGrant
+	room.replayOnGrant = false
 	for _, current := range room.peers {
 		if !current.connected {
 			continue
@@ -204,5 +207,10 @@ func (s *Service) broadcastControlState() {
 		state.IsController, state.IsRequester = current == controller, current == requester
 		data, _ := json.Marshal(state)
 		_ = channel.SendText(string(data))
+		// A controller becomes connected only once PCM is open. Replay after
+		// the grant so clients that ignored earlier captions can catch up.
+		if replay && state.IsController {
+			s.replayCaption(channel, "")
+		}
 	}
 }
