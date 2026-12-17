@@ -18,6 +18,11 @@ func (pos point) sub(other point) point { return point{pos.x - other.x, pos.y - 
 func (pos point) length() float64       { return math.Hypot(pos.x, pos.y) }
 
 const (
+	// Let repeated swipes settle before interpreting a new touch as a direction.
+	moveCooldown         = 750 * time.Millisecond
+	scrollCooldown       = 600 * time.Millisecond
+	brakeCooldown        = 350 * time.Millisecond
+	arrowBurst           = 1200 * time.Millisecond
 	padEdgeWidth         = 28
 	padEdgeExpandedWidth = 72
 )
@@ -27,7 +32,8 @@ type pad struct {
 	scrollVelocity                                          point
 	effectiveSpeed                                          float64
 	edgeWidth                                               float64
-	invertScroll                                            bool
+	directions, invertScroll                                bool
+	coolUntil, burstUntil                                   time.Time
 	down, moved, edge, second, dragging, switching, braking bool
 	activeDir, flashDir                                     string
 	pressed, movedAt, released, ticked, edgeTick            time.Time
@@ -89,7 +95,7 @@ func (pad *pad) press(pos point, now time.Time) {
 	pad.released = time.Time{}
 	pad.down, pad.moved, pad.edge = true, false, pos.x > pad.size.x-padEdgeWidth
 	pad.activeDir = ""
-	if !pad.edge && !pad.second {
+	if pad.directions && !pad.edge && !pad.second && !pad.braking && !now.Before(pad.coolUntil) {
 		pad.activeDir = pad.direction(pos)
 	}
 	pad.start, pad.last, pad.pressed, pad.movedAt = pos, pos, now, now
@@ -138,7 +144,11 @@ func (pad *pad) move(pos point, now time.Time) {
 		}
 		return
 	}
-	if !pad.moved && travel.length() < 4 {
+	distance := travel.length()
+	if distance >= 8 {
+		pad.burstUntil = time.Time{}
+	}
+	if !pad.moved && (distance < 4 || (pad.activeDir != "" && distance < 6)) {
 		return
 	}
 	pad.activeDir = ""
@@ -175,30 +185,33 @@ func (pad *pad) move(pos point, now time.Time) {
 	pad.velocity = point{pixels.x / seconds, pixels.y / seconds}
 }
 
+func (pad *pad) coolArrows(now time.Time, duration time.Duration) {
+	pad.burstUntil = time.Time{}
+	pad.coolUntil = now.Add(duration)
+}
+
 func (pad *pad) direction(pos point) string {
-	usableW := max(1, pad.size.x-padEdgeWidth)
-	if pos.x > usableW {
+	w, h := pad.size.x-padEdgeWidth, pad.size.y
+	if pos.x < 0 || pos.y < 0 || pos.x > w || pos.y > h {
 		return ""
 	}
-	cx, cy := usableW/2, pad.size.y/2
-	dx, dy := pos.x-cx, pos.y-cy
-	dist := math.Hypot(dx, dy)
-	minDim := min(usableW, pad.size.y)
-	// Match Web Apple TV cardinal focus geometry: outer cardinal sectors outside the center zone.
-	if dist < minDim*0.20 || dist > minDim*0.49 {
-		return ""
+	if pos.x >= .22*w && pos.x <= .78*w {
+		depth := min(.18*h, 52)
+		if pos.y <= depth {
+			return "up"
+		}
+		if h-pos.y <= depth {
+			return "down"
+		}
 	}
-	if math.Abs(dx) < minDim*0.16 && dy < 0 {
-		return "up"
-	}
-	if math.Abs(dx) < minDim*0.16 && dy > 0 {
-		return "down"
-	}
-	if math.Abs(dy) < minDim*0.16 && dx < 0 {
-		return "left"
-	}
-	if math.Abs(dy) < minDim*0.16 && dx > 0 {
-		return "right"
+	if pos.y >= .22*h && pos.y <= .78*h {
+		depth := min(.18*w, 52)
+		if pos.x <= depth {
+			return "left"
+		}
+		if w-pos.x <= depth {
+			return "right"
+		}
 	}
 	return ""
 }
@@ -208,6 +221,15 @@ func (pad *pad) release(now time.Time, cancel bool) {
 		return
 	}
 	pad.down = false
+	switch {
+	case pad.moved && pad.edge:
+		pad.coolArrows(now, scrollCooldown)
+	case pad.dragging || pad.switching || (pad.moved && !now.Before(pad.burstUntil)):
+		pad.coolArrows(now, moveCooldown)
+	case pad.braking:
+		pad.coolArrows(now, brakeCooldown)
+	}
+	key := pad.activeDir
 	pad.activeDir = ""
 	switch {
 	case pad.dragging:
@@ -223,19 +245,22 @@ func (pad *pad) release(now time.Time, cancel bool) {
 		}
 		pad.scrollVelocity = point{}
 	case pad.moved:
-		if now.Sub(pad.movedAt) < 70*time.Millisecond && pad.effectiveSpeed > 450 {
+		if !now.Before(pad.burstUntil) && now.Sub(pad.movedAt) < 70*time.Millisecond && pad.effectiveSpeed > 450 {
 			pad.ticked = now
 			return
 		}
 	case !pad.braking && now.Sub(pad.pressed) < 320*time.Millisecond:
-		if key := pad.direction(pad.start); key != "" {
-			pad.send(command{Type: "key", Key: key})
+		if key != "" && now.Sub(pad.pressed) < 240*time.Millisecond && pad.send(command{Type: "key", Key: key}) {
+			pad.burstUntil = now.Add(arrowBurst)
 			pad.haptic.Selection()
 			pad.flashDir = key
-			pad.flashUntil = now.Add(180 * time.Millisecond)
+			pad.flashUntil = now.Add(160 * time.Millisecond)
 		} else if pad.second {
 			pad.send(command{Type: "mouse-click", Button: "left", Count: 2})
 			pad.haptic.Medium()
+		} else if pad.directions && pad.pressed.Before(pad.coolUntil) && pad.direction(pad.start) != "" {
+			pad.send(command{Type: "mouse-click", Button: "left", Count: 1})
+			pad.haptic.Light()
 		} else {
 			pad.tap, pad.released = pad.start, now
 			pad.haptic.Light()
@@ -325,6 +350,7 @@ func (pad *pad) frame(now time.Time) bool {
 		seconds := now.Sub(pad.ticked).Seconds()
 		if seconds > .15 || pad.scrollVelocity.length() < 18 {
 			pad.scrollVelocity = point{}
+			pad.coolArrows(now, scrollCooldown)
 			return animatingEdge || hudActive
 		}
 		decay := math.Exp(-seconds * 9.5)
@@ -338,6 +364,9 @@ func (pad *pad) frame(now time.Time) bool {
 	}
 	seconds := now.Sub(pad.ticked).Seconds()
 	if seconds > .15 || pad.velocity.length() < 12 {
+		if pad.velocity.length() > 0 {
+			pad.coolArrows(now, moveCooldown)
+		}
 		pad.velocity = point{}
 		return animatingEdge || hudActive
 	}

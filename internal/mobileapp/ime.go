@@ -61,7 +61,7 @@ func (remote *app) computeHost(link string) imeConfig {
 	meta := remote.hostsMeta[link]
 	room, err := parsePairing(link)
 	ips := mergeLocalIPs(meta.ConnectedIP, meta.LocalIPs, nil)
-	if err != nil || normalizeHostOS(meta.OS, meta.HostName) != "macos" || len(ips) == 0 {
+	if err != nil || len(ips) == 0 {
 		return imeConfig{}
 	}
 	return imeConfig{HostName: meta.HostName, IP: ips[0], IPs: ips, ComputePort: computePort(meta.ComputePort), RoomCode: room.code, ComputeToken: computeToken(room.code)}
@@ -349,9 +349,9 @@ func (remote *app) imeSettings() {
 			}
 		})
 		if remote.keyboardPlatform == "android" {
-			ui.Text("1. 前往系统输入法设置勾选「Mypeless 语音输入法」\n2. 在任意输入框切换到 Mypeless 即可调用 Mac 算力").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.4))
+			ui.Text("1. 前往系统输入法设置勾选「Mypeless 语音输入法」\n2. 在任意输入框切换到 Mypeless 即可调用电脑算力").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.4))
 		} else {
-			ui.Text("1. 点下方按钮直达「设置 → Mypeless Remote → 键盘」\n2. 打开「Mypeless 键盘」与「允许完全访问」即可在任意 App 调用 Mac 算力").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.4))
+			ui.Text("1. 点下方按钮直达「设置 → Mypeless Remote → 键盘」\n2. 打开「Mypeless 键盘」与「允许完全访问」即可在任意 App 调用电脑算力").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.4))
 		}
 		ctaLabel := "一键前往开启键盘 →"
 		if remote.keyboardEnabled {
@@ -382,7 +382,7 @@ func (remote *app) imeSettings() {
 		}
 		config := remote.computeHost(selected)
 		if config.IP == "" {
-			ui.Text("请先连接局域网内的 Mac").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+			ui.Text("请先连接局域网内的电脑").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
 		}
 		row(func() {
 			button("测试算力连接", func() { remote.testIME(config) }).Style(s.Background(s.Palette.Background)).Disabled(config.IP == "" || remote.ime.status == "测试中…")

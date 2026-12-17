@@ -142,8 +142,9 @@ func TestMomentumBrake(t *testing.T) {
 
 func TestDirections(t *testing.T) {
 	pad, record := setupPad()
+	pad.directions = true
 	now := time.Now()
-	for pos, name := range map[point]string{{200, 98}: "up", {200, 402}: "down", {48, 250}: "left", {352, 250}: "right"} {
+	for pos, name := range map[point]string{{200, 16}: "up", {200, 484}: "down", {48, 250}: "left", {352, 250}: "right"} {
 		pad.press(pos, now)
 		pad.release(now, false)
 		if record.last().Key != name {
@@ -282,8 +283,10 @@ func TestEdgeScrollExpansionMomentumAndDirection(t *testing.T) {
 
 	// Cardinal direction press highlights activeDir and release flashes flashDir (after coasting settles).
 	pad.velocity = point{}
+	pad.directions = true
+	now = now.Add(2 * time.Second)
 	usableW := pad.size.x - padEdgeWidth
-	upPos := point{usableW / 2, pad.size.y/2 - min(usableW, pad.size.y)*0.34}
+	upPos := point{usableW / 2, 16}
 	pad.press(upPos, now)
 	if pad.activeDir != "up" {
 		t.Fatalf("expected activeDir=up on press, got %q", pad.activeDir)
@@ -291,5 +294,99 @@ func TestEdgeScrollExpansionMomentumAndDirection(t *testing.T) {
 	pad.release(now.Add(40*time.Millisecond), false)
 	if pad.activeDir != "" || pad.flashDir != "up" || record.last().Key != "up" {
 		t.Fatalf("expected flashDir=up and key=up on release, got active=%q flash=%q msg=%+v", pad.activeDir, pad.flashDir, record.last())
+	}
+}
+
+func TestEdgeArrowCooldownAndBurst(t *testing.T) {
+	pad, record := setupPad()
+	now := time.Now()
+	up := point{180, 16}
+	tap := func(at time.Time) { pad.press(up, at); pad.release(at, false) }
+	tap(now)
+	pad.frame(now.Add(310 * time.Millisecond))
+	if decodePreferences(nil).EdgeArrowsEnabled || record.last().Type != "mouse-click" {
+		t.Fatal(record.messages)
+	}
+	pad.directions = true
+	for _, pos := range []point{{15, 15}, {355, 485}, {180, 53}, {53, 250}, {380, 250}} {
+		if pad.direction(pos) != "" {
+			t.Fatal(pos)
+		}
+	}
+	now = now.Add(time.Second)
+	for range 3 {
+		tap(now)
+		if record.last().Key != "up" || pad.burstUntil != now.Add(1200*time.Millisecond) {
+			t.Fatal(record.messages)
+		}
+		now = now.Add(100 * time.Millisecond)
+	}
+	pad.press(up, now)
+	pad.move(point{188, 16}, now.Add(100*time.Millisecond))
+	now = now.Add(200 * time.Millisecond)
+	pad.release(now, false)
+	if !pad.burstUntil.IsZero() {
+		t.Fatal("swipe retained burst")
+	}
+	tap(now.Add(749 * time.Millisecond))
+	if record.last().Type != "mouse-click" || record.last().Button != "left" {
+		t.Fatal(record.messages)
+	}
+	tap(now.Add(750 * time.Millisecond))
+	if record.last().Key != "up" {
+		t.Fatal(record.messages)
+	}
+}
+
+func TestEdgeArrowInertiaAndBrake(t *testing.T) {
+	for _, scroll := range []bool{false, true} {
+		pad, record := setupPad()
+		pad.directions = true
+		now := time.Now()
+		x, cooldown := 180., 750*time.Millisecond
+		if scroll {
+			x, cooldown = 390, 600*time.Millisecond
+		}
+		pad.press(point{x, 100}, now)
+		now = now.Add(20 * time.Millisecond)
+		pad.move(point{x, 180}, now)
+		pad.release(now, false)
+		if !pad.frame(now.Add(16 * time.Millisecond)) {
+			t.Fatal("expected inertia")
+		}
+		now = now.Add(300 * time.Millisecond)
+		pad.frame(now)
+		if pad.coolUntil != now.Add(cooldown) {
+			t.Fatal("cooldown did not restart after inertia", pad.coolUntil.Sub(now))
+		}
+		now = now.Add(time.Second)
+		pad.velocity = point{500, 0}
+		before := len(record.messages)
+		pad.press(point{180, 16}, now)
+		pad.release(now, false)
+		if len(record.messages) != before || pad.coolUntil != now.Add(350*time.Millisecond) {
+			t.Fatal("braking emitted a tap or wrong cooldown")
+		}
+	}
+}
+
+func TestEdgeArrowAfterDrag(t *testing.T) {
+	pad, record := setupPad()
+	pad.directions = true
+	now := time.Now()
+	center := point{180, 250}
+	pad.press(center, now)
+	pad.release(now, false)
+	pad.press(center, now.Add(100*time.Millisecond))
+	pad.move(point{180, 280}, now.Add(300*time.Millisecond))
+	now = now.Add(500 * time.Millisecond)
+	pad.release(now, false)
+	if record.last().Type != "mouse-up" {
+		t.Fatal(record.messages)
+	}
+	pad.press(point{180, 16}, now.Add(700*time.Millisecond))
+	pad.release(now.Add(780*time.Millisecond), false)
+	if record.last().Type != "mouse-click" || record.last().Button != "left" {
+		t.Fatal("tap began during drag cooldown", record.messages)
 	}
 }

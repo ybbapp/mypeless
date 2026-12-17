@@ -30,6 +30,9 @@ type pairing struct{ origin, code string }
 
 func parsePairing(raw string) (pairing, error) {
 	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(raw, "mypeless-remote://pair#") {
+		raw = "https://mypeless.ybbapp.com/m#" + strings.TrimPrefix(raw, "mypeless-remote://pair#")
+	}
 	if !strings.Contains(raw, "#") {
 		raw = "mypeless.ybbapp.com/m#" + raw
 	}
@@ -37,7 +40,8 @@ func parsePairing(raw string) (pairing, error) {
 		raw = "https://" + raw
 	}
 	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Hostname() == "" || parsed.User != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") {
+	if err != nil || parsed.Hostname() == "" || parsed.User != nil ||
+		(parsed.Path != "/m" && parsed.Path != "/mic") || (parsed.Scheme != "https" && parsed.Scheme != "http") {
 		return pairing{}, errors.New("无效的配对链接")
 	}
 	code, err := hex.DecodeString(parsed.Fragment)

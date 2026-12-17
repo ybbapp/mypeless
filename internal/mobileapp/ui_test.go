@@ -70,16 +70,20 @@ func TestPairingPage(t *testing.T) {
 			link2: {HostName: "DESKTOP-WIN", OS: "windows", ConnectedIP: "192.168.1.35"},
 		}
 	})
-	view.bounds("最近连接")
+	view.bounds("可用设备")
+	if _, found := view.Find("房间码"); found {
+		t.Fatal("manual entry should start collapsed")
+	}
 	view.bounds("elo.local")
 	view.bounds("DESKTOP-WIN")
 	if !view.HasText("macOS · 192.168.1.20") || !view.HasText("Windows · 192.168.1.35") {
 		t.Fatal(view.Texts())
 	}
-	view.click("扫码")
+	view.click("扫码配对")
 	if !view.HasText("相机不可用") {
 		t.Fatal(view.Texts())
 	}
+	view.click("手动输入配对链接")
 	view.click("房间码")
 	view.Type("abc")
 	view.click("连接")
@@ -125,6 +129,9 @@ func TestTouchMovement(t *testing.T) {
 
 func TestTouchTapAndArrow(t *testing.T) {
 	view := render(t, nil)
+	view.click("设置")
+	view.click("触控板边缘方向键 · 关")
+	view.click("返回")
 	area := view.bounds("触控板")
 	center := area.Center()
 	view.tap(center)
@@ -132,10 +139,21 @@ func TestTouchTapAndArrow(t *testing.T) {
 	if view.last().Count != 1 {
 		t.Fatal(view.messages)
 	}
-	center.X += min(area.W, area.H) * .38
+	center.X = area.X + area.W - padEdgeWidth - 16
 	view.tap(center)
 	if view.last().Key != "right" || !slices.Contains(view.feedback, "selection") {
 		t.Fatal(view.messages, view.feedback)
+	}
+	view.click("方向键 · 开")
+	view.tap(center)
+	view.Advance(320 * time.Millisecond)
+	if view.last().Type != "mouse-click" || !view.remote.prefs.EdgeArrowsEnabled {
+		t.Fatal("quick pause must leave the saved setting enabled", view.messages)
+	}
+	view.click("方向键 · 暂停")
+	view.tap(center)
+	if view.last().Key != "right" {
+		t.Fatal(view.messages)
 	}
 }
 
@@ -250,7 +268,7 @@ func TestThemeAndSettings(t *testing.T) {
 	view.click("浅色")
 	view.click("设置")
 	view.click("断开连接")
-	view.bounds("连接")
+	view.bounds("扫码配对")
 }
 
 func TestUpdateBanners(t *testing.T) {

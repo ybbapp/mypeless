@@ -11,14 +11,15 @@ import (
 )
 
 type preferences struct {
-	Theme            string `json:"theme"`
-	KeepAlive        bool   `json:"keepAlive"`
-	CallKitKeepAlive bool   `json:"callKitKeepAlive"`
-	ProximityAudio   bool   `json:"proximityAudio"`
-	KeepScreenOn     bool   `json:"keepScreenOn"`
-	HapticsEnabled   bool   `json:"hapticsEnabled"`
-	OLEDAutoBlackout bool   `json:"oledAutoBlackout"`
-	NaturalScroll    bool   `json:"naturalScroll"`
+	EdgeArrowsEnabled bool   `json:"edgeArrowsEnabled"`
+	Theme             string `json:"theme"`
+	KeepAlive         bool   `json:"keepAlive"`
+	CallKitKeepAlive  bool   `json:"callKitKeepAlive"`
+	ProximityAudio    bool   `json:"proximityAudio"`
+	KeepScreenOn      bool   `json:"keepScreenOn"`
+	HapticsEnabled    bool   `json:"hapticsEnabled"`
+	OLEDAutoBlackout  bool   `json:"oledAutoBlackout"`
+	NaturalScroll     bool   `json:"naturalScroll"`
 }
 
 func decodePreferences(data []byte) preferences {
@@ -49,6 +50,7 @@ func (remote *app) applyHaptics() {
 
 func (remote *app) savePreferences() {
 	remote.applyHaptics()
+	remote.pad.directions = remote.prefs.EdgeArrowsEnabled
 	remote.pad.invertScroll = !remote.prefs.NaturalScroll
 	if remote.window != nil {
 		data, _ := json.Marshal(remote.prefs)
@@ -203,6 +205,7 @@ func (remote *app) twoFingers(now time.Time, delta point, tap bool) {
 	remote.pad.release(now, true)
 	remote.pad.twoFingers(delta, tap)
 	if !tap {
+		remote.pad.coolArrows(now, scrollCooldown)
 		remote.pad.twoFingerScrollUntil = now.Add(360 * time.Millisecond)
 	}
 	if remote.paint != nil {

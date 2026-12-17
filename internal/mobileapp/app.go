@@ -33,6 +33,9 @@ type app struct {
 	edge                                  string
 	status, tools                         string
 	dark, settings                        bool
+	manualPair, choosingHost              bool
+	routes                                *ui.Signal[int]
+	found                                 map[string]hostRoute
 	lastAutoRaw                           string
 	connected, connecting                 bool
 	pendingStart, pendingStop, starting   bool
@@ -89,6 +92,7 @@ func newApp(haptic HapticDriver, send func(command) bool) *app {
 	return &app{
 		now: time.Now, prefs: prefs, driver: haptic,
 		link: ui.NewSignal(""), text: ui.NewSignal(""), revision: ui.NewSignal(0),
+		routes:      ui.NewSignal(0),
 		toolsSig:    ui.NewSignal(""),
 		captionTick: ui.NewSignal(0),
 		pad:         pad{haptic: haptic, send: send, screen: point{1920, 1080}, invertScroll: !prefs.NaturalScroll, edgeWidth: padEdgeWidth},
@@ -106,6 +110,7 @@ func Open() {
 	data, _ := mygo.Secrets.Get("mobile-prefs")
 	remote.prefs = decodePreferences(data)
 	remote.applyHaptics()
+	remote.pad.directions = remote.prefs.EdgeArrowsEnabled
 	remote.pad.invertScroll = !remote.prefs.NaturalScroll
 	remote.power = make(chan powerState, 1)
 	if data, err := mygo.Secrets.Get("mobile-recent"); err == nil {
@@ -132,6 +137,8 @@ func Open() {
 			go plugin.Call(context.Background(), "observe", nil, nil)
 		case "mypeless-remote://confirm-dictation":
 			go plugin.Call(context.Background(), "confirmDictation", nil, nil)
+		default:
+			remote.openPairing(url)
 		}
 	})
 	offPower := plugin.On("powerError", func([]byte) { remote.powerFailed = true; remote.refresh() })
@@ -226,6 +233,7 @@ func Open() {
 	}
 	mygo.App.OnDidBecomeActive(func() {
 		remote.backgrounded = false
+		remote.refresh()
 		remote.syncPower()
 		remote.syncMic()
 		remote.refreshNativeStatus()
@@ -408,6 +416,7 @@ func (remote *app) disconnect() {
 	remote.backoff = 0
 	remote.reconnecting, remote.blackout, remote.muted = false, false, false
 	remote.resetPeer()
+	remote.choosingHost = false
 	remote.connected, remote.connecting, remote.settings = false, false, false
 	remote.syncPower()
 	remote.status = ""
@@ -458,6 +467,23 @@ func (remote *app) autoPair(pair func()) {
 	pair()
 }
 
+func (remote *app) openPairing(raw string) {
+	remote.closeCamera()
+	room, err := parsePairing(raw)
+	if err != nil {
+		remote.status = err.Error()
+		remote.refresh()
+		return
+	}
+	remote.link.Set(room.origin + "/m#" + room.code)
+	if room == remote.room && (remote.connected || remote.connecting) && !remote.reconnecting {
+		remote.choosingHost = false
+		remote.refresh()
+		return
+	}
+	remote.pair()
+}
+
 func (remote *app) pair() {
 	room, err := parsePairing(remote.link.Peek())
 	if err != nil {
@@ -466,6 +492,7 @@ func (remote *app) pair() {
 		return
 	}
 	remote.disconnect()
+	remote.manualPair = false
 	remote.versions = requirements{}
 	remote.room = room
 	remote.connecting = true
@@ -481,6 +508,9 @@ func (remote *app) dial() {
 	remote.generation++
 	room := remote.room
 	remote.refresh()
+	if remote.window == nil {
+		return
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	remote.cancel = cancel
 	generation := remote.generation
@@ -745,10 +775,7 @@ func (remote *app) showCamera(authorized bool) {
 			if remote.scanner == nil {
 				return
 			}
-			remote.closeCamera()
-			remote.link.Set(code.Text)
-			remote.status = "请确认配对地址后连接"
-			remote.refresh()
+			remote.openPairing(code.Text)
 		}})
 		if err == nil {
 			remote.scanner = scanner
