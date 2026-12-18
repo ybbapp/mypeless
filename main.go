@@ -17,6 +17,7 @@ import (
 	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/canvas"
 	"github.com/ybbapp/mypeless/internal/cli"
+	"github.com/ybbapp/mypeless/internal/codexrpc"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/hotkey"
 	"github.com/ybbapp/mypeless/internal/i18n"
@@ -173,11 +174,13 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 			omlxMgr.Close()
 		}
 	}()
-	llmClient := llm.NewOpenAIClient(secrets, llm.WithOMLXMode(func(ctx context.Context) string {
+	openaiClient := llm.NewOpenAIClient(secrets, llm.WithOMLXMode(func(ctx context.Context) string {
 		current, _ := store.LoadSettings(ctx)
 		return current.STT.OMLXMode
 	}))
-	canvasPool := canvas.NewCodexPool(canvas.CodexConfig{FindBinary: agentcli.FindBinary})
+	codexPool := codexrpc.NewCodexPool(codexrpc.CodexConfig{FindBinary: agentcli.FindBinary})
+	codexClient := llm.NewCodexClient(codexPool)
+	llmClient := llm.NewRouterClient(openaiClient, codexClient)
 	ctrl := pipeline.NewController(pipeline.Deps{
 		Usage:          store,
 		Pricing:        agentRunner.PricingCatalog(),
@@ -185,19 +188,24 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		Vocabulary:     vocabulary,
 		TailDrainDelay: 150 * time.Millisecond,
 		Store:          store, Secrets: secrets,
-		Audio:   phonemic.NewRouterRecorder(localAudio, phoneMic),
-		Hotkeys: hotkey.NewManager(),
-		Native:  bridge,
-		STT:     stt.NewRegistry(secrets, stt.WithOMLXManager(omlxMgr), stt.WithOmniManager(omniMgr), stt.WithOmniInstaller(omniInst)),
-		LLM:     llmClient,
-		CanvasDriverProvider: func(driver domain.CanvasDriver, llmCfg domain.LLMConfig) canvas.DriverFactory {
+		Audio:          phonemic.NewRouterRecorder(localAudio, phoneMic),
+		Hotkeys:        hotkey.NewManager(),
+		Native:         bridge,
+		STT:            stt.NewRegistry(secrets, stt.WithOMLXManager(omlxMgr), stt.WithOmniManager(omniMgr), stt.WithOmniInstaller(omniInst)),
+		LLM:            llmClient,
+		CodexAvailable: codexPool.Available,
+		CanvasDriverProvider: func(llmCfg domain.LLMConfig) canvas.DriverFactory {
+			if llmCfg.IsCodex() {
+				return canvas.NewDriverFactory(canvas.FactoryConfig{
+					Driver:     domain.CanvasDriverCodex,
+					CodexPool:  codexPool,
+					FindBinary: agentcli.FindBinary,
+				})
+			}
 			return canvas.NewDriverFactory(canvas.FactoryConfig{
-				Driver:      driver,
-				CodexPool:   canvasPool,
-				LLMClient:   llmClient,
-				LLMConfig:   llmCfg,
-				FindBinary:  agentcli.FindBinary,
-				OnFallback:  func(from, to string, reason error) { log.Printf("live canvas driver fallback %s -> %s: %v", from, to, reason) },
+				Driver:    domain.CanvasDriverAPI,
+				LLMClient: openaiClient,
+				LLMConfig: llmCfg,
 			})
 		},
 		SaveHistoryAudio: historyAudio.Save,
@@ -281,7 +289,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	closeOMLXOnEarlyReturn = false
 	app.OnBeforeQuit(func(*mygo.QuitEvent) {
 		agentRunner.Cancel()
-		_ = canvasPool.Close()
+		_ = codexPool.Close()
 		omniMgr.Close()
 		omlxMgr.Close()
 		micMonitor.Stop()

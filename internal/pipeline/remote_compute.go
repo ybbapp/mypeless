@@ -19,11 +19,11 @@ func (c *Controller) KeyboardHints() []string {
 
 func (c *Controller) ComputeInfo() (domain.STTProvider, bool, bool) {
 	settings := c.Snapshot().Settings
-	return settings.STT.Provider, c.autoPolishEnabled(settings), c.deps.LLM != nil && llmConfigured(settings.LLM)
+	return settings.STT.Provider, c.autoPolishEnabled(settings), c.deps.LLM != nil && c.llmConfigured(settings.LLM)
 }
 
 func (c *Controller) autoPolishEnabled(settings domain.Settings) bool {
-	return settings.AutoPolish && c.deps.LLM != nil && llmConfigured(settings.LLM)
+	return settings.AutoPolish && c.deps.LLM != nil && c.llmConfigured(settings.LLM)
 }
 
 func (c *Controller) RemoteCompute(ctx context.Context, req domain.ComputeRequest) (domain.ComputeResult, error) {
@@ -100,7 +100,7 @@ func (c *Controller) RemoteCompute(ctx context.Context, req domain.ComputeReques
 	} else if c.autoPolishEnabled(settings) && !automatic {
 		entry.PolishStatus = domain.PolishFastPath
 	}
-	if req.ExplicitPolish && (c.deps.LLM == nil || !llmConfigured(settings.LLM)) {
+	if req.ExplicitPolish && (c.deps.LLM == nil || !c.llmConfigured(settings.LLM)) {
 		return result, domain.ErrInvalidConfig
 	}
 	if !req.SkipPolish && (req.ExplicitPolish || automatic) {

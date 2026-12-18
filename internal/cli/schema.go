@@ -281,6 +281,8 @@ func applyProposal(base domain.SetupSnapshot, values map[string]string) (setting
 		return s, false
 	}
 	switch s.LLM.Provider {
+	case string(domain.LLMCodex):
+		// Local Codex uses no BaseURL.
 	case "omlx":
 		if external && (s.STT.Provider != domain.STTOMLX || s.LLM.BaseURL != s.STT.BaseURL) {
 			return s, false
@@ -345,7 +347,7 @@ func proposalValue(s settings, k string) any {
 	case "llm.model":
 		return auto(s.LLM.Model)
 	case "llm.provider":
-		if s.LLM.Provider == "omlx" || s.LLM.Provider == "ollama" {
+		if s.LLM.Provider == "omlx" || s.LLM.Provider == "ollama" || s.LLM.IsCodex() {
 			return s.LLM.Provider
 		}
 		return llmProvider(&s)

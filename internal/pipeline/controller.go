@@ -42,6 +42,7 @@ type Deps struct {
 	Native               domain.NativeBridge
 	STT                  domain.STTRegistry
 	LLM                     domain.LLMClient
+	CodexAvailable          func() bool
 	CanvasDriverFactory     canvas.DriverFactory
 	CanvasDriverProvider    CanvasDriverProvider
 	CanvasFinalFlushTimeout time.Duration

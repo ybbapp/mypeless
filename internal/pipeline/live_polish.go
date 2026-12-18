@@ -75,7 +75,7 @@ const (
 
 func (c *Controller) startLivePolish(ctx context.Context, rec *recordingSession) {
 	client, ok := c.deps.LLM.(domain.LivePolishClient)
-	if !ok || rec.mode != domain.HotkeyPTT || !rec.settings.AutoPolish || !llmConfigured(rec.settings.LLM) {
+	if !ok || rec.mode != domain.HotkeyPTT || !rec.settings.AutoPolish || !c.llmConfigured(rec.settings.LLM) {
 		return
 	}
 	rec.live = &livePolish{wake: make(chan struct{}, 1)}

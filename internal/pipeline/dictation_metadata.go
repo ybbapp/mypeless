@@ -18,7 +18,7 @@ func (c *Controller) dictationMetadata(ctx context.Context, settings domain.Sett
 		AIModel:     effectiveLLMModel(settings.LLM),
 		AIProvider:  strings.TrimSpace(settings.LLM.Provider),
 	}
-	if !llmConfigured(settings.LLM) {
+	if !c.llmConfigured(settings.LLM) {
 		state.AIModel, state.AIProvider = "", ""
 	} else if state.AIProvider == "" {
 		if endpoint, err := url.Parse(strings.TrimSpace(settings.LLM.BaseURL)); err == nil {

@@ -20,12 +20,18 @@ type modelCache struct {
 	pending    chan struct{}
 }
 
-func llmConfigured(config domain.LLMConfig) bool {
+func (c *Controller) llmConfigured(config domain.LLMConfig) bool {
+	if config.IsCodex() {
+		return c.deps.CodexAvailable == nil || c.deps.CodexAvailable()
+	}
 	return strings.TrimSpace(config.BaseURL) != "" || strings.EqualFold(strings.TrimSpace(config.Provider), "omlx")
 }
 
 func modelEndpoint(config domain.LLMConfig) [2]string {
-	if strings.TrimSpace(config.BaseURL) == "" && llmConfigured(config) {
+	if config.IsCodex() {
+		return [2]string{"codex:local", ""}
+	}
+	if strings.TrimSpace(config.BaseURL) == "" && strings.EqualFold(strings.TrimSpace(config.Provider), "omlx") {
 		return [2]string{"omlx:auto", config.CredentialKey}
 	}
 	return [2]string{strings.TrimRight(strings.TrimSpace(config.BaseURL), "/"), config.CredentialKey}
@@ -39,7 +45,7 @@ func effectiveLLMModel(config domain.LLMConfig) string {
 }
 
 func (c *Controller) refreshModels(config domain.LLMConfig) <-chan struct{} {
-	if c.deps.LLM == nil || !llmConfigured(config) {
+	if c.deps.LLM == nil || !c.llmConfigured(config) {
 		return nil
 	}
 	if c.checkEndpoints(context.Background(), domain.Settings{LLM: config}) != nil {
@@ -137,6 +143,9 @@ func (c *Controller) resolveLLM(ctx context.Context, config domain.LLMConfig) do
 			}
 		}
 		config.Model = latest()
+	}
+	if config.Model == "" && config.IsCodex() {
+		config.Model = string(domain.LLMCodex)
 	}
 	return config
 }

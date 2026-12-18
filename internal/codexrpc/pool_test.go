@@ -1,0 +1,425 @@
+package codexrpc
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+func TestHelperFakeCodexRPC(t *testing.T) {
+	mode := os.Getenv("MYPELESS_FAKE_CODEXRPC_MODE")
+	if mode == "" {
+		return
+	}
+
+	var writeMu sync.Mutex
+	write := func(v any) {
+		data, _ := json.Marshal(v)
+		writeMu.Lock()
+		_, _ = fmt.Fprintf(os.Stdout, "%s\n", data)
+		writeMu.Unlock()
+	}
+
+	reportPath := os.Getenv("MYPELESS_FAKE_CODEXRPC_REPORT")
+	recordEvent := func(line string) {
+		if reportPath == "" {
+			return
+		}
+		f, err := os.OpenFile(reportPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, _ = f.WriteString(line + "\n")
+			_ = f.Close()
+		}
+	}
+
+	reader := bufio.NewReader(os.Stdin)
+	threadSeq := 0
+	turnSeq := 0
+
+	for {
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req map[string]any
+		if json.Unmarshal(line, &req) != nil {
+			continue
+		}
+		method, _ := req["method"].(string)
+		id := req["id"]
+
+		switch method {
+		case "initialize":
+			write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"userAgent": "fake-codexrpc/0.1"}})
+
+		case "initialized":
+
+		case "model/list":
+			write(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      id,
+				"result": map[string]any{
+					"data": []map[string]any{
+						{
+							"id":                     "fake-gpt-mini",
+							"defaultReasoningEffort": "medium",
+							"supportedReasoningEfforts": []map[string]any{
+								{"reasoningEffort": "high"},
+								{"reasoningEffort": "low"},
+								{"reasoningEffort": "minimal"},
+								{"reasoningEffort": "none"},
+							},
+						},
+					},
+				},
+			})
+
+		case "thread/start":
+			params, _ := req["params"].(map[string]any)
+			for _, forbidden := range []string{"approvalPolicy", "sandbox", "cwd"} {
+				if _, exists := params[forbidden]; exists {
+					write(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32600, "message": "forbidden field: " + forbidden}})
+					return
+				}
+			}
+			envs, envOK := params["environments"].([]any)
+			roots, rootOK := params["selectedCapabilityRoots"].([]any)
+			tools, toolsOK := params["dynamicTools"].([]any)
+			if params["ephemeral"] != true || params["isolatedDynamicTools"] != true || !envOK || len(envs) != 0 || !rootOK || len(roots) != 0 || !toolsOK {
+				write(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32600, "message": "invalid isolation params"}})
+				return
+			}
+			if mode == "stream_text" && len(tools) != 0 {
+				write(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32600, "message": "expected empty dynamicTools"}})
+				return
+			}
+			threadSeq++
+			isolated := true
+			sources := []string{}
+			switch mode {
+			case "isolation_false":
+				isolated = false
+			case "sources_nonempty":
+				sources = []string{"AGENTS.md"}
+			}
+			write(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      id,
+				"result": map[string]any{
+					"thread":               map[string]any{"id": fmt.Sprintf("thr-%d-%d", os.Getpid(), threadSeq)},
+					"model":                "fake-gpt-mini",
+					"isolatedDynamicTools": isolated,
+					"instructionSources":   sources,
+				},
+			})
+
+		case "turn/start":
+			params, _ := req["params"].(map[string]any)
+			tid, _ := params["threadId"].(string)
+			turnSeq++
+			recordEvent(fmt.Sprintf("turn_start:%d", turnSeq))
+			write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"turn": map[string]any{"id": fmt.Sprintf("turn-%d", turnSeq)}}})
+
+			switch mode {
+			case "stream_text":
+				for _, chunk := range []string{"你好", "，", "世界！"} {
+					write(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "item/agentMessage/delta",
+						"params": map[string]any{
+							"threadId": tid,
+							"delta":    chunk,
+						},
+					})
+				}
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "thread/tokenUsage/updated",
+					"params": map[string]any{
+						"threadId": tid,
+						"tokenUsage": map[string]any{
+							"total": map[string]any{
+								"inputTokens":           100 * turnSeq,
+								"cachedInputTokens":     40 * turnSeq,
+								"cacheWriteInputTokens": 10 * turnSeq,
+								"outputTokens":          20 * turnSeq,
+								"reasoningOutputTokens": 0,
+							},
+						},
+					},
+				})
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "turn/completed",
+					"params": map[string]any{
+						"threadId": tid,
+						"turn":     map[string]any{"status": "completed"},
+					},
+				})
+
+			case "unexpected_tool":
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      7001,
+					"method":  "item/tool/call",
+					"params": map[string]any{
+						"threadId":  tid,
+						"tool":      "shell",
+						"arguments": map[string]any{"cmd": "whoami"},
+					},
+				})
+				if replyLine, err := reader.ReadBytes('\n'); err == nil {
+					recordEvent("tool_reply:" + string(replyLine))
+				}
+
+			case "hang_until_interrupt":
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "item/agentMessage/delta",
+					"params": map[string]any{
+						"threadId": tid,
+						"delta":    "partial",
+					},
+				})
+				// Do not complete; wait for turn/interrupt from client.
+
+			case "turn_failed":
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "turn/completed",
+					"params": map[string]any{
+						"threadId": tid,
+						"turn": map[string]any{
+							"status": "failed",
+							"error":  map[string]any{"message": "not logged in"},
+						},
+					},
+				})
+			}
+
+		case "turn/interrupt":
+			recordEvent("turn_interrupt")
+		}
+	}
+}
+
+func newFakePool(t *testing.T, mode string) (*CodexPool, string) {
+	t.Helper()
+	reportPath := t.TempDir() + "/events.log"
+	t.Setenv("MYPELESS_FAKE_CODEXRPC_MODE", mode)
+	t.Setenv("MYPELESS_FAKE_CODEXRPC_REPORT", reportPath)
+	pool := NewCodexPool(CodexConfig{
+		BinaryPath:   os.Args[0],
+		Args:         []string{"-test.run=^TestHelperFakeCodexRPC$"},
+		StartTimeout: 3 * time.Second,
+		IdleTimeout:  30 * time.Second,
+	})
+	return pool, reportPath
+}
+
+func readReport(t *testing.T, path string) string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func TestPoolIsolationHardReject(t *testing.T) {
+	for _, mode := range []string{"isolation_false", "sources_nonempty"} {
+		t.Run(mode, func(t *testing.T) {
+			pool, _ := newFakePool(t, mode)
+			defer pool.Close()
+
+			_, err := pool.OpenThread(t.Context(), ThreadInit{
+				BaseInstructions: "Be concise.",
+				Tools:            []ToolSpec{},
+			})
+			if !errors.Is(err, ErrCodexIsolationFailed) {
+				t.Fatalf("expected ErrCodexIsolationFailed, got %v", err)
+			}
+			if pool.HasProcess() {
+				t.Fatalf("expected process killed immediately on isolation failure")
+			}
+		})
+	}
+}
+
+func TestPoolProbeModelDoesNotStartTurn(t *testing.T) {
+	pool, report := newFakePool(t, "stream_text")
+	defer pool.Close()
+
+	model, err := pool.ProbeModel(t.Context())
+	if err != nil {
+		t.Fatalf("ProbeModel failed: %v", err)
+	}
+	if model != "fake-gpt-mini" {
+		t.Fatalf("got model %q, want fake-gpt-mini", model)
+	}
+	if got := readReport(t, report); got != "" {
+		t.Fatalf("ProbeModel must not start a turn, saw events: %q", got)
+	}
+}
+
+func TestThreadRunTextTurnStreamingAndUsageDiff(t *testing.T) {
+	pool, _ := newFakePool(t, "stream_text")
+	defer pool.Close()
+
+	thread, err := pool.OpenThread(t.Context(), ThreadInit{
+		BaseInstructions: "Polish text.",
+		Tools:            []ToolSpec{},
+	})
+	if err != nil {
+		t.Fatalf("OpenThread failed: %v", err)
+	}
+	defer thread.Close()
+
+	if thread.Effort() != "none" {
+		t.Fatalf("expected lowest effort none, got %q", thread.Effort())
+	}
+
+	var usageEvents []domain.LLMCallUsage
+	ctx := domain.WithLLMUsageObserver(t.Context(), func(u domain.LLMCallUsage) {
+		usageEvents = append(usageEvents, u)
+	})
+
+	var deltas []string
+	res1, err := thread.RunTextTurn(ctx, "hello", func(d string) {
+		deltas = append(deltas, d)
+	})
+	if err != nil {
+		t.Fatalf("RunTextTurn 1 failed: %v", err)
+	}
+	if res1.Text != "你好，世界！" || len(deltas) != 3 {
+		t.Fatalf("unexpected stream result: text=%q deltas=%v", res1.Text, deltas)
+	}
+	if res1.InputTokens != 100 || res1.CachedTokens != 40 || res1.CacheWriteTokens != 10 || res1.OutputTokens != 20 {
+		t.Fatalf("unexpected usage 1: %+v", res1)
+	}
+
+	// Second turn on the same thread reports incremental delta (200-100 = 100, etc.).
+	res2, err := thread.RunTextTurn(ctx, "again", nil)
+	if err != nil {
+		t.Fatalf("RunTextTurn 2 failed: %v", err)
+	}
+	if res2.InputTokens != 100 || res2.CachedTokens != 40 || res2.CacheWriteTokens != 10 || res2.OutputTokens != 20 {
+		t.Fatalf("expected incremental diff on turn 2, got %+v", res2)
+	}
+	if len(usageEvents) != 2 || usageEvents[0].Provider != "codex" || !usageEvents[0].InputIncludesCache || usageEvents[1].Model != "fake-gpt-mini" {
+		t.Fatalf("unexpected usage events: %+v", usageEvents)
+	}
+}
+
+func TestThreadRunTextTurnRejectsUnexpectedToolCall(t *testing.T) {
+	pool, report := newFakePool(t, "unexpected_tool")
+	defer pool.Close()
+
+	thread, err := pool.OpenThread(t.Context(), ThreadInit{
+		BaseInstructions: "No tools allowed.",
+		Tools:            []ToolSpec{},
+	})
+	if err != nil {
+		t.Fatalf("OpenThread failed: %v", err)
+	}
+	defer thread.Close()
+
+	_, err = thread.RunTextTurn(t.Context(), "test", nil)
+	if !errors.Is(err, ErrCodexIsolationFailed) {
+		t.Fatalf("expected ErrCodexIsolationFailed on unexpected tool call, got %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if r := readReport(t, report); containsAll(r, `"success":false`, "tools_disabled") {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("expected tools_disabled rejection written to server, report=%q", readReport(t, report))
+}
+
+func TestThreadRunTextTurnCancelSendsInterrupt(t *testing.T) {
+	pool, report := newFakePool(t, "hang_until_interrupt")
+	defer pool.Close()
+
+	thread, err := pool.OpenThread(t.Context(), ThreadInit{
+		BaseInstructions: "Stream slowly.",
+		Tools:            []ToolSpec{},
+	})
+	if err != nil {
+		t.Fatalf("OpenThread failed: %v", err)
+	}
+	defer thread.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	var sawDelta atomic.Bool
+	go func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if sawDelta.Load() {
+				cancel()
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		cancel()
+	}()
+
+	_, err = thread.RunTextTurn(ctx, "wait", func(string) {
+		sawDelta.Store(true)
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if containsAll(readReport(t, report), "turn_interrupt") {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("expected turn/interrupt sent on cancel, report=%q", readReport(t, report))
+}
+
+func TestThreadRunTextTurnFailedStatus(t *testing.T) {
+	pool, _ := newFakePool(t, "turn_failed")
+	defer pool.Close()
+
+	thread, err := pool.OpenThread(t.Context(), ThreadInit{BaseInstructions: "hi"})
+	if err != nil {
+		t.Fatalf("OpenThread failed: %v", err)
+	}
+	defer thread.Close()
+
+	_, err = thread.RunTextTurn(t.Context(), "hi", nil)
+	if !errors.Is(err, ErrCodexUnavailable) {
+		t.Fatalf("expected ErrCodexUnavailable on failed turn, got %v", err)
+	}
+}
+
+func containsAll(s string, subs ...string) bool {
+	for _, sub := range subs {
+		found := false
+		for i := 0; i+len(sub) <= len(s); i++ {
+			if s[i:i+len(sub)] == sub {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
