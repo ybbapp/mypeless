@@ -561,7 +561,9 @@ func TestSettingsCrossNavigation(t *testing.T) {
 
 	waitFor(t, tt, "sound", func() bool { return tt.HasText("语音转文字") && tt.HasText("● 本地 AI 就绪 :18765") })
 	syncClick(t, tt, "AI 润色与模型")
-	waitFor(t, tt, "polish", func() bool { return tt.HasText("DeepSeek · deepseek-chat") && tt.HasText("润色模型服务") })
+	waitFor(t, tt, "polish", func() bool {
+		return tt.HasText("AI 服务") && tt.HasText("DeepSeek") && ctrl.Snapshot().Settings.LLM.Model == "deepseek-chat"
+	})
 	syncClick(t, tt, "AI 助手与维护")
 	waitFor(t, tt, "maintenance", func() bool {
 		return tt.HasText("润色规则已生效 · 固定 3 词 · 纠错 2 条 · 候选 5 词 · 2 个场景") && tt.HasText("启动 Agent 维护") && tt.HasText("将使用 Pi (pi)")
@@ -613,12 +615,12 @@ func TestSettingsCrossNavigation(t *testing.T) {
 			!tt.HasText("Save LLM Key")
 	})
 
-	// 4. Switch back to Tab 0 -> Current polish service reflects oMLX（本地 AI）· Qwen3.5-4B-MLX-4bit.
+	// 4. Switch back to AI Polish -> reflects oMLX（本地 AI）and Qwen3.5-4B-MLX-4bit.
 	if err := tt.Click("AI 润色与模型"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "Tab 0 reflects oMLX polish service", func() bool {
-		return tt.HasText("oMLX（本地 AI）· Qwen3.5-4B-MLX-4bit")
+	waitFor(t, tt, "AI Polish reflects oMLX polish service", func() bool {
+		return tt.HasText("oMLX（本地 AI）") && ctrl.Snapshot().Settings.LLM.Model == "Qwen3.5-4B-MLX-4bit"
 	})
 	assertNoReactiveBugs(t, tt)
 }
@@ -687,7 +689,7 @@ func TestSettingsV2SenseVoiceLocalLLMPitfallWarning(t *testing.T) {
 	ctrl.publishLocked(false)
 	ctrl.mu.Unlock()
 	waitFor(t, tt, "warning disappears with cloud LLM", func() bool {
-		return tt.HasText("DeepSeek · deepseek-chat") && !tt.HasText("SenseVoiceSmall 不自带标点，本地小模型润色易漂移或代答")
+		return tt.HasText("DeepSeek") && !tt.HasText("SenseVoiceSmall 不自带标点，本地小模型润色易漂移或代答")
 	})
 	assertNoReactiveBugs(t, tt)
 }

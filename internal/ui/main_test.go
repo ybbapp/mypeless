@@ -603,7 +603,7 @@ func TestSidebarNavigationAndLanguageThemeSwitch(t *testing.T) {
 		{"Vocabulary & Scenes", "Automatic cleanup"},
 		{"AI Assistant & Maintenance", "Copy Setup Instructions"},
 		{"Shortcuts & System", "Launch at Startup"},
-		{"AI Polish & Models", "Polish Model Service"},
+		{"AI Polish & Models", "AI Service"},
 		{"Home", "Current Configuration"},
 	} {
 		if err := tt.Click(tc.navLabel); err != nil {
@@ -617,7 +617,7 @@ func TestSidebarNavigationAndLanguageThemeSwitch(t *testing.T) {
 		t.Fatalf("click Home AI Polish summary cell: %v", err)
 	}
 	waitFor(t, tt, "jumped to AI Polish tab", func() bool {
-		return tt.HasText("Enable AI Polish") && tt.HasText("Smart fast path")
+		return tt.HasText("Enable AI Polish") && tt.HasText("AI Service") && tt.HasText("Live Caption Calibration")
 	})
 
 	if err := tt.Click("Home"); err != nil {
@@ -794,7 +794,7 @@ func TestSettingsUpdateCredentialsAndModels(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "AI Config tab visible", func() bool {
-		return tt.HasText("Polish Model Service") && tt.HasText("Fetch available models")
+		return tt.HasText("AI Service") && tt.HasText("Fetch available models")
 	})
 	// Mainstream OpenAI preset hides Base URL to reduce visual noise.
 	if tt.HasText("Endpoint URL (Base URL)") {
@@ -1461,9 +1461,8 @@ func TestSettingsMultilingualCandidatesAndMinimalTabs(t *testing.T) {
 	})
 
 	syncClick(t, tt, "AI 润色与模型")
-	waitFor(t, tt, "AI polish minimal controls visible on Tab 0", func() bool {
-		return tt.HasText("自动快速通道") && tt.HasText("短文本跳过润色字数") && tt.HasText("少于 20 字跳过") &&
-			tt.HasText("Space") && tt.HasText("跳过润色直接上屏")
+	waitFor(t, tt, "AI polish minimal controls visible on PagePolish", func() bool {
+		return tt.HasText("AI 服务") && tt.HasText("实时字幕校准") && tt.HasText("高级设置 ▸")
 	})
 
 	for _, forbidden := range []string{
@@ -1488,12 +1487,8 @@ func TestSettingsMultilingualCandidatesAndMinimalTabs(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "AI polish off hides polish behavior config", func() bool {
-		return tt.HasText("当前为纯听写模式，说完直接上屏。") && !tt.HasText("自动快速通道")
+		return tt.HasText("纯听写模式，说完直接上屏。") && !tt.HasText("AI 服务") && !tt.HasText("实时字幕校准")
 	})
-
-	if !tt.HasText("润色模型服务") {
-		t.Fatal(tt.Texts())
-	}
 	if err := tt.Click("快捷键与系统"); err != nil {
 		t.Fatal(err)
 	}
@@ -1570,11 +1565,20 @@ func TestSettingsPolishFastPathToggle(t *testing.T) {
 	tr := &i18n.Translator{}
 	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PagePolish, nil)), 1040, 1400)
 
-	// AI Polish fast path controls now live on Tab 0 (Speech Recognition).
-	waitFor(t, tt, "fast path switch visible in AI Polish card on Tab 0", func() bool {
+	// AI Polish fast path controls now live under collapsible Advanced Settings.
+	waitFor(t, tt, "advanced toggle visible in AI Polish card", func() bool {
+		return tt.HasText("高级设置 ▸")
+	})
+	if tt.HasText("自动快速通道") {
+		t.Fatalf("expected fast path controls collapsed by default under Advanced Settings")
+	}
+	if err := tt.Click("高级设置"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "fast path switch visible after expanding Advanced Settings", func() bool {
 		return tt.HasText("自动快速通道") &&
-			tt.HasText("短文本直接零延迟上屏，不再等待 AI 润色。") &&
-			tt.HasText("短文本跳过润色字数") &&
+			tt.HasText("短文本直接上屏，不等待 AI 润色。") &&
+			tt.HasText("短文本跳过字数") &&
 			tt.HasText("少于 20 字跳过")
 	})
 
@@ -1620,7 +1624,7 @@ func TestSettingsPolishFastPathToggle(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "fast path switch hidden when AI polish is off", func() bool {
-		return !tt.HasText("自动快速通道") && tt.HasText("当前为纯听写模式")
+		return !tt.HasText("自动快速通道") && tt.HasText("纯听写模式，说完直接上屏。")
 	})
 
 	assertNoReactiveBugs(t, tt)
@@ -1996,7 +2000,7 @@ func TestVisualReviewScreenshots(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "settings ai config minimal", func() bool {
-			return tt.HasText("开启 AI 润色") && tt.HasText("润色模型服务")
+			return tt.HasText("开启 AI 润色") && tt.HasText("AI 服务")
 		})
 		tt.Advance(120 * time.Millisecond)
 		savePNG("main-settings-ai-minimal-light.png", tt)
@@ -2181,7 +2185,7 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		ctrl.snap.Settings.AutoPolish = false
 		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PagePolish, nil)), 1040, 1080)
 		waitFor(t, tt, "settings ai polish off", func() bool {
-			return tt.HasText("当前为纯听写模式，说完直接上屏。")
+			return tt.HasText("纯听写模式，说完直接上屏。")
 		})
 		tt.Advance(120 * time.Millisecond)
 		savePNG("main-settings-aipolish-off-light.png", tt)
@@ -2508,7 +2512,7 @@ func TestSmallUsageTotals(t *testing.T) {
 func TestWritingOptionsAndAppScene(t *testing.T) {
 	ctrl := newFakeController(true)
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PagePolish, nil)), 1060, 980)
-	syncClick(t, tt, "Advanced polish settings")
+	syncClick(t, tt, "Advanced Settings")
 	syncClick(t, tt, "Custom polish instructions")
 	tt.Type("Keep acronyms")
 	syncClick(t, tt, "Vocabulary & Scenes")
