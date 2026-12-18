@@ -649,13 +649,15 @@ func TestSettingsOMLXNotInstalledInstallCardWithProgressAndLearnMore(t *testing.
 	}
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1020, 1400)
 
-	// Concise Apple Speech callout -> Switch into oMLX.
-	waitFor(t, tt, "concise omlx recommendation callout", func() bool {
-		return tt.HasText("本地 AI 语音识别 · oMLX") &&
-			tt.HasText("本机离线") &&
+	// Apple Speech callout now recommends sglang-omni; select oMLX via the provider dropdown.
+	waitFor(t, tt, "concise sglang-omni recommendation callout", func() bool {
+		return tt.HasText("sglang-omni · 本地流式语音") &&
 			tt.HasText("切换")
 	})
-	if err := tt.Click("切换"); err != nil {
+	if err := tt.Click("服务商"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click("oMLX（本地 AI）"); err != nil {
 		t.Fatal(err)
 	}
 

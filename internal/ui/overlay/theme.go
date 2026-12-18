@@ -332,7 +332,7 @@ func formatRouteBadge(tr *i18n.Translator, uiLang domain.Language, snap domain.A
 		audioSrc = "local"
 	}
 	if sttRoute == "" {
-		if snap.Settings.STT.Provider == "" || snap.Settings.STT.Provider == domain.STTAppleSpeech || snap.Settings.STT.Provider == domain.STTOMLX {
+		if snap.Settings.STT.Provider == "" || snap.Settings.STT.Provider == domain.STTAppleSpeech || snap.Settings.STT.Provider == domain.STTSGLangOmni || snap.Settings.STT.Provider == domain.STTOMLX {
 			sttRoute = "local"
 		} else {
 			sttRoute = "cloud"

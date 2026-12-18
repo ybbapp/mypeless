@@ -52,6 +52,33 @@ type hotkeyRecordingCanceller interface {
 	SetRecordingCancelEnabled(bool)
 }
 
+type sttModelWarmer interface {
+	WarmModel(context.Context, string)
+}
+
+type sttWarmer interface {
+	Warm(context.Context)
+}
+
+func warmSTTEngine(engine domain.STTEngine, cfg domain.STTConfig) {
+	if cfg.Provider != domain.STTSGLangOmni || engine == nil {
+		return
+	}
+	if model := strings.TrimSpace(cfg.Model); model != "" {
+		if w, ok := engine.(sttModelWarmer); ok {
+			go w.WarmModel(context.Background(), model)
+			return
+		}
+	}
+	if w, ok := engine.(sttWarmer); ok {
+		go w.Warm(context.Background())
+		return
+	}
+	if w, ok := engine.(sttModelWarmer); ok {
+		go w.WarmModel(context.Background(), "")
+	}
+}
+
 func (c *Controller) resetHotkeyActive() {
 	if resetter, ok := c.deps.Hotkeys.(hotkeyActiveResetter); ok {
 		resetter.ResetActive()
@@ -154,6 +181,7 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 		c.scheduleIdleReset(resetGen, domain.CapsuleError, c.errorResetDelay)
 		return err
 	}
+	warmSTTEngine(engine, settings.STT)
 
 	levelsCtx, levelsCancel := context.WithCancel(context.Background())
 	rec := &recordingSession{

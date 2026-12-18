@@ -237,6 +237,7 @@ func renderSettingsSpeech(s *appState, lang domain.Language, qrExpanded *mygoui.
 	// Card 2: Speech-to-Text (Engine + Language + Model only; zero server/key forms)
 	providers := []domain.STTProvider{
 		domain.STTAppleSpeech,
+		domain.STTSGLangOmni,
 		domain.STTOMLX,
 		domain.STTOpenAI,
 		domain.STTDeepgram,
@@ -304,9 +305,17 @@ func renderSettingsSpeech(s *appState, lang domain.Language, qrExpanded *mygoui.
 					mygoui.Divider()
 					settingSwitchRow(t(s.tr, lang, "settings.onDeviceOnly"), t(s.tr, lang, "settings.onDeviceOnlyHint"), sttOnDeviceSig)
 					mygoui.Divider()
-					renderOMLXRecommendationCallout(s, lang, func() {
-						provSelected.Set(sttProviderName(s.tr, lang, domain.STTOMLX))
+					renderLocalSTTRecommendationCallout(s, lang, func() {
+						provSelected.Set(sttProviderName(s.tr, lang, domain.STTSGLangOmni))
 					})
+				})
+				return
+			}
+
+			if prov == domain.STTSGLangOmni {
+				mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
+					statusBadge(t(s.tr, lang, "settings.omni.engineBadge"), toneAccent)
+					mygoui.Text(t(s.tr, lang, "settings.omni.engineSummary")).Style(mutedTextStyle, style.Grow(1), style.Width(0))
 				})
 				return
 			}
@@ -394,7 +403,9 @@ func renderSettingsSpeech(s *appState, lang domain.Language, qrExpanded *mygoui.
 		})
 	})
 	mygoui.DynamicOn(func() domain.STTProvider { return s.settingsDraft.Get().STT.Provider }, func(provider domain.STTProvider) {
-		if provider == domain.STTOMLX {
+		if provider == domain.STTSGLangOmni {
+			renderOmniEngineCard(s, lang)
+		} else if provider == domain.STTOMLX {
 			renderOMLXEngineCard(s, lang)
 		} else if isCloudSTTProvider(provider) {
 			renderSettingsCloudSTTKeysCard(s, lang)

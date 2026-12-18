@@ -74,7 +74,7 @@ func sttRouteSummary(s *appState, lang domain.Language) (string, badgeTone) {
 	if strings.EqualFold(snap.Capsule.STTRoute, "local") {
 		return t(s.tr, lang, "home.localSTT"), toneSuccess
 	}
-	if snap.Settings.STT.Provider == "" || snap.Settings.STT.Provider == domain.STTAppleSpeech || snap.Settings.STT.Provider == domain.STTOMLX {
+	if snap.Settings.STT.Provider == "" || snap.Settings.STT.Provider == domain.STTAppleSpeech || snap.Settings.STT.Provider == domain.STTSGLangOmni || snap.Settings.STT.Provider == domain.STTOMLX {
 		return t(s.tr, lang, "home.localSTT"), toneSuccess
 	}
 	return t(s.tr, lang, "home.cloudSTT"), toneInfo

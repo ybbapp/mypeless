@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -162,9 +163,12 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	agentMgr := agentcli.NewManager()
 	agentRunner := agentMgr.Runner()
 	omlxMgr := stt.NewOMLXManager(secrets)
+	omniInst := stt.NewOmniInstaller()
+	omniMgr := stt.NewOmniManager(stt.WithOmniManagerInstaller(omniInst))
 	closeOMLXOnEarlyReturn := true
 	defer func() {
 		if closeOMLXOnEarlyReturn {
+			omniMgr.Close()
 			omlxMgr.Close()
 		}
 	}()
@@ -178,7 +182,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		Audio:   phonemic.NewRouterRecorder(localAudio, phoneMic),
 		Hotkeys: hotkey.NewManager(),
 		Native:  bridge,
-		STT:     stt.NewRegistry(secrets, stt.WithOMLXManager(omlxMgr)),
+		STT:     stt.NewRegistry(secrets, stt.WithOMLXManager(omlxMgr), stt.WithOmniManager(omniMgr), stt.WithOmniInstaller(omniInst)),
 		LLM: llm.NewOpenAIClient(secrets, llm.WithOMLXMode(func(ctx context.Context) string {
 			current, _ := store.LoadSettings(ctx)
 			return current.STT.OMLXMode
@@ -192,7 +196,11 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		s := ctrl.Snapshot().Settings
 		return s.STT.EffectiveOMLXMode() == domain.OMLXModeManaged && (s.STT.Provider == domain.STTOMLX || s.LLM.Provider == "omlx")
 	})
+	omniMgr.SetManagedNeeded(func() bool {
+		return ctrl.Snapshot().Settings.STT.Provider == domain.STTSGLangOmni
+	})
 	go watchManagedOMLXIntent(ctx, ctrl.Subscribe(ctx), omlxMgr)
+	go watchManagedOmniIntent(ctx, ctrl.Subscribe(ctx), omniMgr)
 	phoneMic.SetHostVersion(appVersion, hostProtocolVer)
 	phoneMic.SetCompute(ctrl)
 	trials := &trialRouter{reserve: ctrl.ReserveTrialPage, ordinary: phoneDictation(ctrl), send: phoneMic.SendCaption}
@@ -260,6 +268,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	closeOMLXOnEarlyReturn = false
 	app.OnBeforeQuit(func(*mygo.QuitEvent) {
 		agentRunner.Cancel()
+		omniMgr.Close()
 		omlxMgr.Close()
 		micMonitor.Stop()
 		historyPlayer.Stop()
@@ -292,6 +301,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		HistoryAudioPlayer:   historyPlayer,
 		PhoneMic:             phoneMic,
 		OMLX:                 omlxMgr,
+		Omni:                 &omniServiceAdapter{inst: omniInst, mgr: omniMgr},
 		Profile:              profileSvc,
 		AgentCLI:             ui.NewAgentCLIAdapter(agentMgr, agentRunner),
 		CLIExecutable:        cliExecutable,
@@ -490,6 +500,91 @@ func watchManagedOMLXIntent(ctx context.Context, snapshots <-chan domain.AppSnap
 			}
 		}
 	}
+}
+
+func watchManagedOmniIntent(ctx context.Context, snapshots <-chan domain.AppSnapshot, mgr *stt.OmniManager) {
+	if mgr == nil {
+		return
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case snap, ok := <-snapshots:
+			if !ok {
+				return
+			}
+			if snap.Settings.STT.Provider != domain.STTSGLangOmni {
+				mgr.CancelAutoRecovery()
+			}
+		}
+	}
+}
+
+type omniServiceAdapter struct {
+	inst *stt.OmniInstaller
+	mgr  *stt.OmniManager
+}
+
+var _ ui.OmniService = (*omniServiceAdapter)(nil)
+
+func (a *omniServiceAdapter) InstallerSnapshot() stt.OmniInstallerSnapshot {
+	return a.inst.Snapshot()
+}
+
+func (a *omniServiceAdapter) SubscribeInstaller(ctx context.Context) <-chan stt.OmniInstallerSnapshot {
+	return a.inst.Subscribe(ctx)
+}
+
+func (a *omniServiceAdapter) Status() stt.OmniStatus {
+	return a.mgr.Status()
+}
+
+func (a *omniServiceAdapter) SubscribeStatus(ctx context.Context) <-chan stt.OmniStatus {
+	return a.mgr.SubscribeStatus(ctx)
+}
+
+func (a *omniServiceAdapter) EnsureAll(ctx context.Context, modelID string) (string, string, error) {
+	return a.inst.EnsureAll(ctx, modelID)
+}
+
+func (a *omniServiceAdapter) CancelInstall() {
+	a.inst.Cancel()
+}
+
+func (a *omniServiceAdapter) SaveConfig(cfg stt.OmniConfig) error {
+	if err := a.inst.SetConfig(cfg); err != nil {
+		return err
+	}
+	a.mgr.SetIdleTimeout(cfg.EffectiveIdleTimeout())
+	return nil
+}
+
+func (a *omniServiceAdapter) Restart(ctx context.Context, modelID string) (stt.OmniEndpoint, error) {
+	return a.mgr.Restart(ctx, modelID)
+}
+
+func (a *omniServiceAdapter) Stop(ctx context.Context) error {
+	return a.mgr.Stop(ctx)
+}
+
+func (a *omniServiceAdapter) ResetCircuit() {
+	a.mgr.ResetCircuit()
+}
+
+func (a *omniServiceAdapter) CancelAutoRecovery() {
+	a.mgr.CancelAutoRecovery()
+}
+
+func (a *omniServiceAdapter) OpenLogFile(path string) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return errors.New("log path unavailable")
+	}
+	if _, err := os.Stat(path); err == nil {
+		return exec.Command("open", "-t", path).Start()
+	}
+	return exec.Command("open", filepath.Dir(path)).Start()
 }
 
 func shouldShowMainWindowOnLaunch(settings domain.Settings) bool {
