@@ -11,13 +11,15 @@ struct RootWatchView: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            TabView(selection: $viewModel.selectedPage) {
-                WatchFaceView(viewModel: viewModel)
-                    .tag(0)
-                SettingsView(viewModel: viewModel)
-                    .tag(1)
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never))
+            WatchFaceView(viewModel: viewModel)
+        }
+        .sheet(isPresented: $viewModel.isSwitcherPresented, onDismiss: {
+            viewModel.handleSwitcherDismissed()
+        }) {
+            DeviceSwitcherView(viewModel: viewModel)
+        }
+        .sheet(isPresented: $viewModel.isSettingsPresented) {
+            SettingsView(viewModel: viewModel)
         }
         .onAppear {
             viewModel.handleAppearance()
@@ -100,23 +102,28 @@ struct WatchFaceView: View {
                 Spacer()
 
                 Button {
-                    viewModel.selectedPage = 1
+                    viewModel.openSwitcher()
                 } label: {
                     HStack(spacing: 5) {
-                        Circle()
-                            .fill(viewModel.macReachable ? Color.green : Color.white.opacity(0.45))
-                            .frame(width: 6, height: 6)
-                        Text(viewModel.macStatusText)
+                        if let dotColor = viewModel.capsuleDotColor {
+                            Circle()
+                                .fill(dotColor.opacity(isLuminanceReduced ? 0.35 : 1.0))
+                                .frame(width: 6, height: 6)
+                        }
+                        Text(viewModel.capsuleText)
                             .font(.system(size: 12, weight: .regular))
-                            .foregroundStyle(.white.opacity(isLuminanceReduced ? 0.28 : 0.62))
+                            .foregroundStyle(.white.opacity(isLuminanceReduced ? 0.24 : 0.68))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(isLuminanceReduced)
                 .padding(.bottom, 6)
-                .accessibilityLabel(viewModel.macStatusText)
+                .accessibilityLabel(viewModel.capsuleText)
             }
             .padding(.horizontal, 8)
         }
@@ -206,7 +213,12 @@ struct WatchFaceView: View {
 
     private func failedFace(message: String) -> some View {
         Button {
-            viewModel.primaryActionTapped()
+            if message.contains("点此切换") || !viewModel.store.hasDevices {
+                viewModel.primaryActionTapped()
+                viewModel.openSwitcher()
+            } else {
+                viewModel.primaryActionTapped()
+            }
         } label: {
             VStack(spacing: 10) {
                 Image(systemName: "exclamationmark.circle.fill")
