@@ -251,6 +251,9 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 	cs.feed = canvas.NewFeedPolicy(doc, c.deps.CanvasFeedConfig, func(seg domain.SubtitleSegment) {
 		orch.Enqueue(seg.ID)
 	})
+	cs.feed.SetCanUpdateDraft(func(segID string) bool {
+		return !orch.IsSegmentInFlight(segID)
+	})
 
 	tickCtx, tickStop := context.WithCancel(ctx)
 	cs.tickStop = tickStop

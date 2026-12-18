@@ -230,6 +230,40 @@ func (d *SubtitleDocument) UpdateListening(segID, text string) (domain.SubtitleS
 	return out, nil
 }
 
+// UpdateDraft updates a recently sealed draft segment in place when streaming
+// STT revises its punctuation or wording before the agent begins editing it.
+// Returns ErrSegmentNotFound or ErrSegmentLiveLocked if the segment is no longer a draft.
+func (d *SubtitleDocument) UpdateDraft(segID, text string) (domain.SubtitleSegment, error) {
+	d.mu.Lock()
+	entry, ok := d.entries[segID]
+	if !ok {
+		d.mu.Unlock()
+		return domain.SubtitleSegment{}, ErrSegmentNotFound
+	}
+	if entry.seg.State != domain.SegmentDraft {
+		d.mu.Unlock()
+		return domain.SubtitleSegment{}, ErrSegmentLiveLocked
+	}
+	if entry.seg.RawText == text && entry.seg.DisplayText == text {
+		out := cloneSegment(entry.seg)
+		d.mu.Unlock()
+		return out, nil
+	}
+	nowMS := d.nowMS()
+	d.docVersion++
+	entry.seg.RawText = text
+	entry.seg.DisplayText = text
+	entry.seg.Revision++
+	entry.seg.UpdatedAtMS = nowMS
+	entry.seg.Terms = d.mergeTerms(nil, text, d.vocab.Match(text))
+	entry.seg.Spans = BuildSpans(entry.seg, d.vocab, entry.highlights)
+	out := cloneSegment(entry.seg)
+	d.mu.Unlock()
+
+	d.emitSnapshot()
+	return out, nil
+}
+
 // SealDraft transitions a listening segment (or the current tail listening segment
 // if segID is empty) into SegmentDraft so the agent can edit it.
 func (d *SubtitleDocument) SealDraft(segID string, provisional bool) (domain.SubtitleSegment, error) {

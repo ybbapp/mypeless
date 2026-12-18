@@ -239,20 +239,20 @@ func TestExtractLearnableFiltersAndCap(t *testing.T) {
 
 func TestFeedPolicyAbbreviationProtection(t *testing.T) {
 	protected := []string{
-		"Version is 3.5",
-		"Release target 0.3.001",
-		"Talk to Dr.",
-		"Meet Mr.",
-		"Ask Mrs.",
-		"Ping Ms.",
-		"Call Prof.",
-		"Ship to U.S.",
-		"Ship to U.K.",
-		"Use tools e.g.",
-		"That means i.e.",
-		"Codex vs.",
-		"Logs, traces, etc.",
-		"Check issue No.",
+		"Please talk to our lead engineer Dr.",
+		"Please meet with our team lead Mr.",
+		"Please ask the project manager Mrs.",
+		"Please ping our senior designer Ms.",
+		"Please call our research advisor Prof.",
+		"We are shipping this release to U.S.",
+		"We are shipping this release to U.K.",
+		"We should use standard tools e.g.",
+		"That configuration value means i.e.",
+		"Compare local Codex performance vs.",
+		"Collect all logs, traces, metrics, etc.",
+		"Please check the open issue No.",
+		"The current release version is 3.5",
+		"Our release target version is 0.3.001",
 	}
 	for _, sample := range protected {
 		t.Run(sample, func(t *testing.T) {
@@ -260,21 +260,42 @@ func TestFeedPolicyAbbreviationProtection(t *testing.T) {
 			feed := NewFeedPolicy(doc, FeedConfig{}, nil)
 			t0 := time.UnixMilli(1000)
 			feed.OnPartial(sample, t0)
-			if _, sealed := feed.Tick(t0.Add(300 * time.Millisecond)); sealed {
-				t.Fatalf("should NOT fast-seal protected ending %q at 300ms", sample)
+			if _, sealed := feed.Tick(t0.Add(700 * time.Millisecond)); sealed {
+				t.Fatalf("should NOT fast-seal protected ending %q at 700ms", sample)
 			}
 		})
 	}
 
-	// Genuine sentence endings DO fast-seal at 250ms.
-	for _, sample := range []string{"今天先到这里。", "真的吗？", "搞定了！", "Done."} {
+	// Short fake-punctuated fragments must NOT fast-seal at 650ms.
+	for _, sample := range []string{"我现在体验了。", "它。", "那部分。", "可以。", "我想做。", "Done.", "OK fine."} {
+		t.Run("short_hold_"+sample, func(t *testing.T) {
+			doc := NewSubtitleDocument("s", nil)
+			feed := NewFeedPolicy(doc, FeedConfig{}, nil)
+			t0 := time.UnixMilli(1000)
+			feed.OnPartial(sample, t0)
+			if _, sealed := feed.Tick(t0.Add(700 * time.Millisecond)); sealed {
+				t.Fatalf("short fragment %q must NOT fast-seal at 700ms", sample)
+			}
+		})
+	}
+
+	// Genuine full sentence endings (>= 12 runes CJK or >= 6 English words) DO fast-seal at 650ms (not before).
+	for _, sample := range []string{
+		"我现在体验了一下这个版本感觉不错。",
+		"你觉得这个实时字幕效果怎么样？",
+		"我们今天把这个功能彻底搞定了！",
+		"This spoken English sentence is ready now.",
+	} {
 		t.Run("seal_"+sample, func(t *testing.T) {
 			doc := NewSubtitleDocument("s", nil)
 			feed := NewFeedPolicy(doc, FeedConfig{}, nil)
 			t0 := time.UnixMilli(1000)
 			feed.OnPartial(sample, t0)
-			if _, sealed := feed.Tick(t0.Add(260 * time.Millisecond)); !sealed {
-				t.Fatalf("expected fast-seal for %q at 260ms", sample)
+			if _, sealed := feed.Tick(t0.Add(550 * time.Millisecond)); sealed {
+				t.Fatalf("should NOT fast-seal %q before 650ms", sample)
+			}
+			if _, sealed := feed.Tick(t0.Add(660 * time.Millisecond)); !sealed {
+				t.Fatalf("expected fast-seal for %q at 660ms", sample)
 			}
 		})
 	}
@@ -288,37 +309,195 @@ func TestFeedPolicyAnchorDedupPauseAndClauseSplit(t *testing.T) {
 	})
 
 	t0 := time.UnixMilli(0)
-	feed.OnPartial("第一句话说完", t0)
-	// CJK pause threshold is 700ms.
-	if _, ok := feed.Tick(t0.Add(600 * time.Millisecond)); ok {
-		t.Fatalf("should not seal CJK before 700ms")
+	feed.OnPartial("第一句话已经说完", t0)
+	// Natural pause threshold for >= 8 runes is 1000ms.
+	if _, ok := feed.Tick(t0.Add(900 * time.Millisecond)); ok {
+		t.Fatalf("should not seal >=8 rune clause before 1000ms")
 	}
-	if _, ok := feed.Tick(t0.Add(720 * time.Millisecond)); !ok {
-		t.Fatalf("expected CJK pause seal at 720ms")
+	if _, ok := feed.Tick(t0.Add(1050 * time.Millisecond)); !ok {
+		t.Fatalf("expected natural pause seal at 1050ms")
 	}
 
 	// STT changes punctuation inside frozen prefix and adds new text: must NOT duplicate!
-	feed.OnPartial("第一句话说完，第二句话开始", t0.Add(900*time.Millisecond))
-	if _, ok := feed.Tick(t0.Add(1700 * time.Millisecond)); !ok {
+	feed.OnPartial("第一句话已经说完，第二句话现在开始", t0.Add(1200*time.Millisecond))
+	if _, ok := feed.Tick(t0.Add(2250 * time.Millisecond)); !ok {
 		t.Fatalf("expected second segment seal")
 	}
-	if len(sealedTexts) != 2 || sealedTexts[0] != "第一句话说完" || sealedTexts[1] != "第二句话开始" {
+	if len(sealedTexts) != 2 || sealedTexts[0] != "第一句话已经说完" || sealedTexts[1] != "第二句话现在开始" {
 		t.Fatalf("unexpected sealed texts (dedup failed?): %#v", sealedTexts)
 	}
 
-	// Long-clause split (> 45 runes with comma and >= 8 trailing buffer).
+	// Long-clause split (>= 48 runes with comma and >= 10 trailing buffer).
 	longText := "这是一个非常非常非常长的句子没有停顿，我们希望它在合适的地方自动切开并且后面保留足够的缓冲字符防回滚"
-	sealed := feed.OnPartial("第一句话说完，第二句话开始"+longText, t0.Add(2000*time.Millisecond))
+	sealed := feed.OnPartial("第一句话已经说完，第二句话现在开始"+longText, t0.Add(2500*time.Millisecond))
 	if len(sealed) == 0 || !sealed[0].Provisional {
 		t.Fatalf("expected provisional long-clause split, got %+v", sealed)
+	}
+	// Verify tail buffer >= 10 runes remains in live listening segment.
+	snap := doc.Snapshot()
+	last := snap.Segments[len(snap.Segments)-1]
+	if last.State != domain.SegmentListening || len([]rune(last.RawText)) < 10 {
+		t.Fatalf("expected listening tail >= 10 runes, got %+v", last)
+	}
+
+	// Short fragment (< 8 runes) waits until 1800ms silence before sealing.
+	feed.Reset()
+	doc.Reset("short")
+	feed.OnPartial("我现在体验了。", t0.Add(5000*time.Millisecond))
+	if _, ok := feed.Tick(t0.Add(6200 * time.Millisecond)); ok {
+		t.Fatalf("short <8 rune fragment must not seal at 1200ms")
+	}
+	if _, ok := feed.Tick(t0.Add(6700 * time.Millisecond)); ok {
+		t.Fatalf("short <8 rune fragment must not seal at 1700ms")
+	}
+	if _, ok := feed.Tick(t0.Add(6850 * time.Millisecond)); !ok {
+		t.Fatalf("short <8 rune fragment should seal after 1800ms prolonged silence")
+	}
+
+	// Long-clause duration safety valve (>= 5.5s).
+	feed.Reset()
+	doc.Reset("duration_valve")
+	feed.OnPartial("我们正在测试持续时间安全阀，", t0.Add(10000*time.Millisecond))
+	feed.OnPartial("我们正在测试持续时间安全阀，如果连续说很久", t0.Add(14800*time.Millisecond))
+	if _, ok := feed.Tick(t0.Add(15200 * time.Millisecond)); ok {
+		t.Fatalf("should not trigger duration valve before 5.5s")
+	}
+	feed.OnPartial("我们正在测试持续时间安全阀，如果连续说很久还没有停顿", t0.Add(15600*time.Millisecond))
+	segs := doc.Snapshot().Segments
+	if len(segs) < 2 || !segs[0].Provisional {
+		t.Fatalf("expected duration safety valve split at 5.6s, got %+v", segs)
 	}
 
 	// Noise fragment (< 2 meaningful chars) does not seal on pause alone.
 	feed.Reset()
 	doc.Reset("noise")
-	feed.OnPartial("呃", t0.Add(5000*time.Millisecond))
-	if _, ok := feed.Tick(t0.Add(7000 * time.Millisecond)); ok {
+	feed.OnPartial("呃", t0.Add(20000*time.Millisecond))
+	if _, ok := feed.Tick(t0.Add(23000 * time.Millisecond)); ok {
 		t.Fatalf("noise fragment should not seal alone")
+	}
+}
+
+func TestFeedPolicyAnchorNoDuplicationOnQwenRewrites(t *testing.T) {
+	t.Run("punctuation churn and dropped filler word", func(t *testing.T) {
+		doc := NewSubtitleDocument("qwen-rewrite", nil)
+		var sealed []string
+		feed := NewFeedPolicy(doc, FeedConfig{}, func(seg domain.SubtitleSegment) {
+			sealed = append(sealed, seg.DisplayText)
+		})
+		t0 := time.UnixMilli(0)
+
+		// Partial 1: Qwen3-ASR inserts fake periods inside a single clause.
+		feed.OnPartial("我想做。个视频，类似那个。", t0)
+		// Pause >= 1000ms seals s1 (>= 8 meaningful runes: 我想做个视频类似那个 = 10).
+		if _, ok := feed.Tick(t0.Add(1100 * time.Millisecond)); !ok {
+			t.Fatal("expected s1 to seal after 1100ms pause")
+		}
+
+		// Partial 2: ASR merges fake period and appends new clause.
+		feed.OnPartial("我想做个视频，类似那个效果的话，用户如果实时说的那部分", t0.Add(1300*time.Millisecond))
+		if _, ok := feed.Tick(t0.Add(2400 * time.Millisecond)); !ok {
+			t.Fatal("expected s2 to seal after 1100ms pause")
+		}
+
+		// Partial 3: ASR drops "如果", strips punctuation, and appends new text.
+		feed.OnPartial("我想做个视频类似那个效果的话，用户实时说的那部分可以直接用模型识别", t0.Add(2600*time.Millisecond))
+		if _, ok := feed.Flush(); !ok {
+			t.Fatal("expected s3 to flush")
+		}
+
+		joined := strings.Join(sealed, "")
+		if count := strings.Count(joined, "个视频"); count != 1 {
+			t.Fatalf("duplicated '个视频' %d times in %q (segments=%#v)", count, joined, sealed)
+		}
+		if count := strings.Count(joined, "实时说的那部分"); count != 1 {
+			t.Fatalf("duplicated '实时说的那部分' %d times in %q (segments=%#v)", count, joined, sealed)
+		}
+		if !strings.Contains(joined, "可以直接用模型识别") {
+			t.Fatalf("missing final new tail in %q", joined)
+		}
+	})
+
+	t.Run("sliding window dropped prefix and repeated clause", func(t *testing.T) {
+		doc := NewSubtitleDocument("qwen-window", nil)
+		var sealed []string
+		feed := NewFeedPolicy(doc, FeedConfig{}, func(seg domain.SubtitleSegment) {
+			sealed = append(sealed, seg.DisplayText)
+		})
+		t0 := time.UnixMilli(0)
+
+		feed.OnPartial("我现在体验了一下这个版本它识别出来的字儿就特别零碎", t0)
+		if _, ok := feed.Tick(t0.Add(1100 * time.Millisecond)); !ok {
+			t.Fatal("expected s1 seal")
+		}
+		feed.OnPartial("我现在体验了一下这个版本它识别出来的字儿就特别零碎我想做个视频，类似那个效果的话，用户如果实时说的那部分", t0.Add(1200*time.Millisecond))
+		if _, ok := feed.Tick(t0.Add(2300 * time.Millisecond)); !ok {
+			t.Fatal("expected s2 seal")
+		}
+
+		// ASR drops earlier prefix and emits an overlapping rewrite with "但是……"
+		feed.OnPartial("但是……个视频，类似那个效果的话，用户实时说的那部分可以直接用模型识别。", t0.Add(2500*time.Millisecond))
+		feed.Flush()
+
+		joined := strings.Join(sealed, "")
+		if count := strings.Count(joined, "个视频"); count != 1 {
+			t.Fatalf("duplicated '个视频' %d times in %q (segments=%#v)", count, joined, sealed)
+		}
+		if count := strings.Count(joined, "实时说的那部分"); count != 1 {
+			t.Fatalf("duplicated '实时说的那部分' %d times in %q (segments=%#v)", count, joined, sealed)
+		}
+		if !strings.HasSuffix(joined, "可以直接用模型识别。") {
+			t.Fatalf("expected clean new suffix, got %q (segments=%#v)", joined, sealed)
+		}
+	})
+
+	t.Run("in-place update of trailing unstarted draft segment", func(t *testing.T) {
+		doc := NewSubtitleDocument("draft-revise", nil)
+		inFlight := false
+		feed := NewFeedPolicy(doc, FeedConfig{}, nil)
+		feed.SetCanUpdateDraft(func(string) bool { return !inFlight })
+		t0 := time.UnixMilli(0)
+
+		feed.OnPartial("我想做。个视频，类似那个。", t0)
+		s1, ok := feed.Tick(t0.Add(1100 * time.Millisecond))
+		if !ok {
+			t.Fatal("expected s1 seal")
+		}
+
+		// ASR removes the fake period without adding new text -> update s1 in place!
+		feed.OnPartial("我想做个视频，类似那个。", t0.Add(1200*time.Millisecond))
+		snap := doc.Snapshot()
+		if len(snap.Segments) != 1 {
+			t.Fatalf("expected 1 segment updated in place, got %d: %+v", len(snap.Segments), snap.Segments)
+		}
+		if snap.Segments[0].DisplayText != "我想做个视频，类似那个。" {
+			t.Fatalf("expected s1 revised in place, got %q", snap.Segments[0].DisplayText)
+		}
+
+		// Once s1 enters inFlight, revisions must NOT mutate it.
+		inFlight = true
+		feed.OnPartial("我想做个视频类似那个", t0.Add(1300*time.Millisecond))
+		after, _ := doc.Segment(s1.ID)
+		if after.DisplayText != "我想做个视频，类似那个。" {
+			t.Fatalf("in-flight draft segment must not be mutated, got %q", after.DisplayText)
+		}
+	})
+}
+
+func TestPromptMentionsMergeAndDeleteForFragments(t *testing.T) {
+	inst := BaseInstructions()
+	for _, want := range []string{`op: "merge"`, `merge_into_seg_id`, `op: "delete"`, `preserve the speaker's original language`, "OK"} {
+		if !strings.Contains(inst, want) {
+			t.Fatalf("BaseInstructions missing %q:\n%s", want, inst)
+		}
+	}
+	dev := DeveloperInstructions(PromptInput{
+		RecentSegments: []domain.SubtitleSegment{
+			{ID: "s14", DisplayText: "第一句已整理"},
+			{ID: "s15", DisplayText: "第二句已整理"},
+		},
+	})
+	if !strings.Contains(dev, "<recent_context>") || !strings.Contains(dev, "第一句已整理") || !strings.Contains(dev, "第二句已整理") {
+		t.Fatalf("DeveloperInstructions missing recent_context seed:\n%s", dev)
 	}
 }
 
@@ -481,4 +660,181 @@ func TestOrchestratorFlushTimeoutPreservesText(t *testing.T) {
 	if text := doc.CommitText(); text != "原始不会丢" {
 		t.Fatalf("expected raw text preserved on timeout, got %q", text)
 	}
+}
+
+type scriptedFakeSession struct {
+	run func(ctx context.Context, turn DeltaTurn, onTool ToolCallHandler) (TurnMeta, error)
+}
+
+func (s *scriptedFakeSession) DriverName() string { return "fake" }
+func (s *scriptedFakeSession) Interrupt() error   { return nil }
+func (s *scriptedFakeSession) Close() error       { return nil }
+func (s *scriptedFakeSession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolCallHandler) (TurnMeta, error) {
+	return s.run(ctx, turn, onTool)
+}
+
+func TestOrchestratorRolloverSeedsLastThreeEdited(t *testing.T) {
+	doc := NewSubtitleDocument("rollover", nil)
+	var mu sync.Mutex
+	var inits []SessionInit
+	var seenBatches []string
+
+	factory := func(_ context.Context, init SessionInit) (DriverSession, error) {
+		mu.Lock()
+		inits = append(inits, init)
+		mu.Unlock()
+		return &scriptedFakeSession{
+			run: func(ctx context.Context, turn DeltaTurn, onTool ToolCallHandler) (TurnMeta, error) {
+				var ops []PatchOp
+				for _, seg := range turn.Segments {
+					polished := "EDITED:" + seg.RawText
+					ops = append(ops, PatchOp{SegID: seg.ID, Op: "replace", DisplayText: &polished, Kind: "polish"})
+					mu.Lock()
+					seenBatches = append(seenBatches, seg.ID)
+					mu.Unlock()
+				}
+				args, _ := json.Marshal(map[string]any{"ops": ops})
+				onTool(ctx, "subtitle_patch", args)
+				return TurnMeta{Driver: "fake", InputTokens: 200}, nil
+			},
+		}, nil
+	}
+
+	orch := NewOrchestrator(doc, factory)
+	defer orch.Close()
+
+	// Run 20 sequential turns within one dictation (> maxSessionTurns = 16).
+	for i := 1; i <= 20; i++ {
+		seg := doc.AddDraft("第"+string(rune('A'+i-1))+"句内容", false)
+		orch.Enqueue(seg.ID)
+		if err := orch.Flush(t.Context(), time.Second); err != nil {
+			t.Fatalf("turn %d flush failed: %v", i, err)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(inits) != 2 {
+		t.Fatalf("expected exactly 2 sessions across 20 turns, got %d", len(inits))
+	}
+	// Session 1 should have no recent_context seed.
+	if strings.Contains(inits[0].DeveloperInstructions, "<recent_context>") {
+		t.Fatalf("initial session should not contain recent_context:\n%s", inits[0].DeveloperInstructions)
+	}
+	// Session 2 (rolled over after turn 16) must contain s14, s15, s16 — and NOT s13.
+	dev2 := inits[1].DeveloperInstructions
+	for _, want := range []string{"<recent_context>", "EDITED:第N句内容", "EDITED:第O句内容", "EDITED:第P句内容"} {
+		if !strings.Contains(dev2, want) {
+			t.Fatalf("rotated session missing seed %q:\n%s", want, dev2)
+		}
+	}
+	if strings.Contains(dev2, "EDITED:第M句内容") {
+		t.Fatalf("rotated session should only carry last 3 edited segments, got:\n%s", dev2)
+	}
+	if len(seenBatches) != 20 {
+		t.Fatalf("expected all 20 segments edited without stopping, got %d", len(seenBatches))
+	}
+}
+
+func TestOrchestratorRecoversAfterTurnTimeout(t *testing.T) {
+	t.Run("cooperative timeout drops wedged session and continues queue", func(t *testing.T) {
+		doc := NewSubtitleDocument("timeout-recover", nil)
+		var sessionSeq atomic.Int32
+		var statusErrs atomic.Int32
+
+		factory := func(_ context.Context, _ SessionInit) (DriverSession, error) {
+			id := sessionSeq.Add(1)
+			return &scriptedFakeSession{
+				run: func(ctx context.Context, turn DeltaTurn, onTool ToolCallHandler) (TurnMeta, error) {
+					if id == 1 {
+						<-ctx.Done()
+						return TurnMeta{Driver: "fake"}, ctx.Err()
+					}
+					var ops []PatchOp
+					for _, seg := range turn.Segments {
+						polished := "RECOVERED:" + seg.RawText
+						ops = append(ops, PatchOp{SegID: seg.ID, Op: "replace", DisplayText: &polished, Kind: "polish"})
+					}
+					args, _ := json.Marshal(map[string]any{"ops": ops})
+					onTool(ctx, "subtitle_patch", args)
+					return TurnMeta{Driver: "fake"}, nil
+				},
+			}, nil
+		}
+
+		orch := NewOrchestrator(doc, factory,
+			WithTurnTimeout(60*time.Millisecond),
+			WithStatusCallback(func(ev StatusEvent) {
+				if errors.Is(ev.Error, context.DeadlineExceeded) {
+					statusErrs.Add(1)
+				}
+			}),
+		)
+		defer orch.Close()
+
+		s1 := doc.AddDraft("第一句会超时", false)
+		s2 := doc.AddDraft("第二句必须继续整理", false)
+		orch.Enqueue(s1.ID)
+		time.Sleep(20 * time.Millisecond)
+		orch.Enqueue(s2.ID)
+
+		if err := orch.Flush(t.Context(), 2*time.Second); err != nil {
+			t.Fatalf("Flush failed after timeout recovery: %v", err)
+		}
+		if statusErrs.Load() == 0 {
+			t.Fatal("expected timeout warning status event")
+		}
+		if sessionSeq.Load() < 2 {
+			t.Fatalf("expected fresh session after timeout, got %d sessions", sessionSeq.Load())
+		}
+		got2, _ := doc.Segment(s2.ID)
+		if got2.State != domain.SegmentEdited || got2.DisplayText != "RECOVERED:第二句必须继续整理" {
+			t.Fatalf("expected s2 edited on recovered session, got %+v", got2)
+		}
+	})
+
+	t.Run("unresponsive driver ignoring ctx still unlocks orchestrator", func(t *testing.T) {
+		doc := NewSubtitleDocument("hung-driver", nil)
+		releaseHang := make(chan struct{})
+		defer close(releaseHang)
+		var sessionSeq atomic.Int32
+
+		factory := func(_ context.Context, _ SessionInit) (DriverSession, error) {
+			id := sessionSeq.Add(1)
+			return &scriptedFakeSession{
+				run: func(ctx context.Context, turn DeltaTurn, onTool ToolCallHandler) (TurnMeta, error) {
+					if id == 1 {
+						// Ignore ctx completely until test finishes!
+						<-releaseHang
+						return TurnMeta{Driver: "fake"}, nil
+					}
+					var ops []PatchOp
+					for _, seg := range turn.Segments {
+						polished := "UNSTUCK:" + seg.RawText
+						ops = append(ops, PatchOp{SegID: seg.ID, Op: "replace", DisplayText: &polished, Kind: "polish"})
+					}
+					args, _ := json.Marshal(map[string]any{"ops": ops})
+					onTool(ctx, "subtitle_patch", args)
+					return TurnMeta{Driver: "fake"}, nil
+				},
+			}, nil
+		}
+
+		orch := NewOrchestrator(doc, factory, WithTurnTimeout(50*time.Millisecond))
+		defer orch.Close()
+
+		s1 := doc.AddDraft("卡死的请求", false)
+		s2 := doc.AddDraft("后续新段落", false)
+		orch.Enqueue(s1.ID)
+		time.Sleep(15 * time.Millisecond)
+		orch.Enqueue(s2.ID)
+
+		if err := orch.Flush(t.Context(), 2*time.Second); err != nil {
+			t.Fatalf("Flush failed after hung driver recovery: %v", err)
+		}
+		got2, _ := doc.Segment(s2.ID)
+		if got2.State != domain.SegmentEdited || got2.DisplayText != "UNSTUCK:后续新段落" {
+			t.Fatalf("expected s2 edited after hung driver dropped, got %+v", got2)
+		}
+	})
 }
