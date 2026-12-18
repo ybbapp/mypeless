@@ -135,10 +135,10 @@ func Open() {
 	plugin := mygo.Native("remoteinput")
 	go remote.managePower(remote.power)
 	offURL := mygo.App.OnOpenURL(func(url string) {
-		switch url {
-		case "mypeless-remote://dictate":
+		switch parseRemoteActionURL(url) {
+		case "dictate":
 			go plugin.Call(context.Background(), "observe", nil, nil)
-		case "mypeless-remote://confirm-dictation":
+		case "confirm-dictation":
 			go plugin.Call(context.Background(), "confirmDictation", nil, nil)
 		default:
 			remote.openPairing(url)
@@ -266,6 +266,20 @@ func Open() {
 		close(remote.power)
 		remote.power = nil
 	})
+}
+
+func parseRemoteActionURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	for _, scheme := range []string{"mypeless-remote://", "mypeless-remote-beta://"} {
+		if strings.HasPrefix(trimmed, scheme) {
+			action := strings.TrimPrefix(trimmed, scheme)
+			if action == "dictate" || action == "confirm-dictation" {
+				return action
+			}
+			return ""
+		}
+	}
+	return ""
 }
 
 func (remote *app) refresh() {

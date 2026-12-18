@@ -4,6 +4,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 unset CGO_ENABLED
 
+channel="${CHANNEL:-stable}"
+case "$channel" in
+    stable|beta) ;;
+    *) echo "Error: invalid CHANNEL=$channel (expected stable or beta)" >&2; exit 2 ;;
+esac
+export CHANNEL="$channel"
+
 device_arg=""
 build_only=0
 no_launch=0
@@ -23,6 +30,11 @@ bundle_id=$(awk -F'"' '/"identifier"[[:space:]]*:/ { print $4; exit }' cmd/mobil
 if [[ -z "$version" || -z "$bundle_id" ]]; then
     echo "Error: failed to read version/identifier from mygo.json" >&2
     exit 1
+fi
+slug="mypeless-remote"
+if [[ "$channel" == "beta" ]]; then
+    bundle_id="${bundle_id%.beta}.beta"
+    slug="mypeless-remote-beta"
 fi
 
 # Resolve connected iOS device UDID and CoreDevice ID.
@@ -271,7 +283,7 @@ else
         exit 1
     fi
     echo "Embedding MypelessKeyboard.appex using $keyboard_profile"
-    ipa="${IOS_OUTPUT_DIR:-build/ios-arm64}/mypeless-remote-${version}-keyboard.ipa"
+    ipa="${IOS_OUTPUT_DIR:-build/ios-arm64}/${slug}-${version}-keyboard.ipa"
     cmd/mobile/build-ios-keyboard.sh "$profile_path" "$keyboard_profile" "$ipa"
     if [[ -z "$ipa" || ! -f "$ipa" ]]; then
         echo "Error: missing built iOS .ipa in build/ios-arm64" >&2
