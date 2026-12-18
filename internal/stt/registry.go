@@ -13,6 +13,7 @@ const TranscriptionTimeout = 2 * time.Minute
 type options struct {
 	client       *http.Client
 	pollInterval time.Duration
+	omlxManager  *OMLXManager
 }
 
 // Option configures cloud speech engines.
@@ -21,6 +22,11 @@ type Option func(*options)
 // WithHTTPClient supplies the HTTP client used for cloud requests.
 func WithHTTPClient(client *http.Client) Option {
 	return func(opts *options) { opts.client = client }
+}
+
+// WithOMLXManager injects a shared managed oMLX lifecycle manager into the oMLX speech engine.
+func WithOMLXManager(manager *OMLXManager) Option {
+	return func(opts *options) { opts.omlxManager = manager }
 }
 
 // WithAssemblyAIPollInterval sets the delay between AssemblyAI status checks.

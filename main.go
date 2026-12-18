@@ -161,6 +161,13 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	engine := cloudsync.NewEngine(store, cloudsync.NewFS(""), secrets, cloudsync.WithProfile(profileStore))
 	agentMgr := agentcli.NewManager()
 	agentRunner := agentMgr.Runner()
+	omlxMgr := stt.NewOMLXManager(secrets)
+	closeOMLXOnEarlyReturn := true
+	defer func() {
+		if closeOMLXOnEarlyReturn {
+			omlxMgr.Close()
+		}
+	}()
 	ctrl := pipeline.NewController(pipeline.Deps{
 		Usage:          store,
 		Pricing:        agentRunner.PricingCatalog(),
@@ -171,7 +178,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		Audio:   phonemic.NewRouterRecorder(localAudio, phoneMic),
 		Hotkeys: hotkey.NewManager(),
 		Native:  bridge,
-		STT:     stt.NewRegistry(secrets),
+		STT:     stt.NewRegistry(secrets, stt.WithOMLXManager(omlxMgr)),
 		LLM: llm.NewOpenAIClient(secrets, llm.WithOMLXMode(func(ctx context.Context) string {
 			current, _ := store.LoadSettings(ctx)
 			return current.STT.OMLXMode
@@ -181,6 +188,11 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 			return setOpenAtLogin(app, enabled)
 		},
 	}, pipeline.WithSyncEngine(engine))
+	omlxMgr.SetManagedNeeded(func() bool {
+		s := ctrl.Snapshot().Settings
+		return s.STT.EffectiveOMLXMode() == domain.OMLXModeManaged && (s.STT.Provider == domain.STTOMLX || s.LLM.Provider == "omlx")
+	})
+	go watchManagedOMLXIntent(ctx, ctrl.Subscribe(ctx), omlxMgr)
 	phoneMic.SetHostVersion(appVersion, hostProtocolVer)
 	phoneMic.SetCompute(ctrl)
 	trials := &trialRouter{reserve: ctrl.ReserveTrialPage, ordinary: phoneDictation(ctrl), send: phoneMic.SendCaption}
@@ -239,13 +251,13 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	localMonitor := audio.NewLevelMonitor()
 	micMonitor := phonemic.NewRouterLevelMonitor(localMonitor, phoneMic)
 	historyPlayer := audio.NewPlayer()
-	omlxMgr := stt.NewOMLXManager(secrets)
 	agentRunner.OnUsage = func(state agentcli.RunState) {
 		event := state.UsageEvent()
 		if _, err := store.RecordUsage(context.WithoutCancel(ctx), event); err != nil {
 			log.Printf("record maintenance usage: %v", err)
 		}
 	}
+	closeOMLXOnEarlyReturn = false
 	app.OnBeforeQuit(func(*mygo.QuitEvent) {
 		agentRunner.Cancel()
 		omlxMgr.Close()
@@ -447,18 +459,37 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	}
 	if speech := ctrl.Snapshot().Settings.STT; speech.Provider == domain.STTOMLX && speech.EffectiveOMLXMode() == domain.OMLXModeManaged {
 		go func() {
-			if !omlxMgr.ManagedConfig().AutoStart {
-				return
-			}
-			status := omlxMgr.Detect(ctx, "", speech.CredentialKey)
-			if status.CLIPath != "" && !status.ManagedRunning {
-				if _, err := omlxMgr.StartManagedServer(ctx); err != nil {
-					log.Printf("auto-start managed oMLX: %v", err)
-				}
+			if _, err := omlxMgr.EnsureRunning(ctx); err != nil &&
+				!errors.Is(err, stt.ErrOMLXAutoStartDisabled) &&
+				!errors.Is(err, stt.ErrOMLXClosed) &&
+				!errors.Is(err, stt.ErrOMLXUserStopped) &&
+				!errors.Is(err, stt.ErrOMLXNotNeeded) {
+				log.Printf("auto-start managed oMLX: %v", err)
 			}
 		}()
 	}
 	return nil
+}
+
+func watchManagedOMLXIntent(ctx context.Context, snapshots <-chan domain.AppSnapshot, mgr *stt.OMLXManager) {
+	if mgr == nil {
+		return
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case snap, ok := <-snapshots:
+			if !ok {
+				return
+			}
+			s := snap.Settings
+			needed := s.STT.EffectiveOMLXMode() == domain.OMLXModeManaged && (s.STT.Provider == domain.STTOMLX || s.LLM.Provider == "omlx")
+			if !needed {
+				mgr.CancelAutoRecovery()
+			}
+		}
+	}
 }
 
 func shouldShowMainWindowOnLaunch(settings domain.Settings) bool {

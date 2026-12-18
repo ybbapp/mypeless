@@ -418,12 +418,10 @@ type appState struct {
 	updateSnap      *mygoui.Signal[updater.UpdateSnapshot]
 	updateDismissed *mygoui.Signal[string]
 
-	lastLibRev             uint64
-	hasLibRev              bool
-	omlxAutoStartAttempted bool
-	omlxUserStopped        bool
-	omlxStartFailed        bool
-	omlxStartErr           string
+	lastLibRev      uint64
+	hasLibRev       bool
+	omlxStartFailed bool
+	omlxStartErr    string
 }
 
 func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptions, uiCtx *mygoui.Context) *appState {

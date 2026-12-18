@@ -43,6 +43,43 @@ type fakeOMLXService struct {
 	afterInstall       *stt.OMLXStatus
 	installGate        chan struct{}
 	onDetect           func(baseURL, credKey string) stt.OMLXStatus
+	events             chan stt.OMLXLifecycleEvent
+	cancelRecoveryCnt  int
+}
+
+func (f *fakeOMLXService) SubscribeStatus(ctx context.Context) <-chan stt.OMLXLifecycleEvent {
+	f.mu.Lock()
+	if f.events == nil {
+		f.events = make(chan stt.OMLXLifecycleEvent, 8)
+	}
+	ch := f.events
+	f.mu.Unlock()
+	out := make(chan stt.OMLXLifecycleEvent, 8)
+	go func() {
+		defer close(out)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev, ok := <-ch:
+				if !ok {
+					return
+				}
+				select {
+				case out <- ev:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+	}()
+	return out
+}
+
+func (f *fakeOMLXService) CancelAutoRecovery() {
+	f.mu.Lock()
+	f.cancelRecoveryCnt++
+	f.mu.Unlock()
 }
 
 func (f *fakeOMLXService) Detect(_ context.Context, baseURL, credKey string) stt.OMLXStatus {
@@ -256,32 +293,38 @@ func TestSettingsOMLXAutoStartsManagedServerAndKeepsDefaultViewMinimal(t *testin
 	}
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1020, 2200)
 
-	// 1. Managed server auto-starts on Tab 0 -> clean 1-line status + link to Tab 1, zero server forms.
-	waitFor(t, tt, "managed server auto-started on Tab 0", func() bool {
+	// 1. Status query (Detect) is strictly read-only and must NOT auto-start as a side effect.
+	waitFor(t, tt, "stopped status shown without side-effect auto-start", func() bool {
 		omlx.mu.Lock()
-		started := omlx.startManagedCalls == 1
+		started := omlx.startManagedCalls
 		omlx.mu.Unlock()
-		return started && tt.HasText("● 本地 AI 就绪 :18765") && tt.HasText("✓ 使用中")
-	})
-	waitFor(t, tt, "AI Config tab shows oMLX engine and repo with collapsed advanced", func() bool {
-		return tt.HasText("本地 AI 引擎 · oMLX") &&
-			tt.HasText("● 运行中 :18765") &&
-			tt.HasText("▸ 高级设置") &&
-			tt.HasText("卸载显存") &&
-			tt.HasText("删除")
+		return started == 0 && tt.HasText("● 已停止") && tt.HasText("▸ 高级设置")
 	})
 	for _, hidden := range []string{"HF 镜像源", "HTTP 代理", "重启", "停止", "复制 AI 安装指令"} {
-		if tt.HasText(hidden) {
+		if tt.HasExactText(hidden) {
 			t.Fatalf("expected %q to be hidden when Advanced Settings is collapsed; texts: %q", hidden, tt.Texts())
 		}
 	}
 
-	// 3. Expand Advanced Settings -> managed server controls, config fields, key controls, and troubleshoot helpers appear.
+	// 2. Expand Advanced Settings and explicitly start the managed server.
 	if err := tt.Click("高级设置"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "advanced settings expanded", func() bool {
-		return tt.HasText("▾ 收起高级设置") &&
+	waitFor(t, tt, "start button visible in advanced settings", func() bool {
+		return tt.HasText("▾ 收起高级设置") && tt.HasText("启动")
+	})
+	if err := tt.Click("启动"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "managed server started explicitly", func() bool {
+		omlx.mu.Lock()
+		started := omlx.startManagedCalls == 1
+		omlx.mu.Unlock()
+		return started && tt.HasText("● 本地 AI 就绪 :18765") && tt.HasText("✓ 使用中") &&
+			tt.HasText("本地 AI 引擎 · oMLX") &&
+			tt.HasText("● 运行中 :18765") &&
+			tt.HasText("卸载显存") &&
+			tt.HasText("删除") &&
 			tt.HasText("PID 43210") &&
 			tt.HasText("••••••••5678") &&
 			tt.HasText("HF 镜像源") &&
@@ -417,7 +460,7 @@ func TestSettingsOMLXAutoStartsManagedServerAndKeepsDefaultViewMinimal(t *testin
 			omlx.downloadCalls[0].arg == "mlx-community/Qwen3-ASR-0.6B-8bit"
 	})
 
-	// 10. Back on Tab 1: Manual stop -> switch to Existing -> switch back to Managed resumes auto-start.
+	// 10. Manual stop -> switch to Existing cancels auto-recovery -> switch back to Managed stays read-only (no side-effect start).
 
 	waitFor(t, tt, "back on AI config tab running", func() bool {
 		return tt.HasText("● 运行中 :18888")
@@ -432,16 +475,19 @@ func TestSettingsOMLXAutoStartsManagedServerAndKeepsDefaultViewMinimal(t *testin
 	if err := tt.Click("已有服务"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "switched to external mode", func() bool {
-		return tt.HasText("地址")
+	waitFor(t, tt, "switched to external mode and cancelled auto-recovery", func() bool {
+		omlx.mu.Lock()
+		cancelled := omlx.cancelRecoveryCnt >= 1
+		omlx.mu.Unlock()
+		return cancelled && tt.HasText("地址")
 	})
 	if err := tt.Click("本机托管"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "switching back to managed resumes auto-start", func() bool {
+	waitFor(t, tt, "switching back to managed stays read-only without side-effect start", func() bool {
 		omlx.mu.Lock()
 		defer omlx.mu.Unlock()
-		return omlx.startManagedCalls == 3 && tt.HasText("● 运行中 :18888")
+		return omlx.startManagedCalls == 2 && tt.HasText("● 已停止")
 	})
 	assertNoReactiveBugs(t, tt)
 }
@@ -471,10 +517,20 @@ func TestSettingsOMLXAutoStartFailureDoesNotLoop(t *testing.T) {
 	opts.OMLX = omlx
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1020, 1400)
 
-	waitFor(t, tt, "auto-start failure badge shown once", func() bool {
+	waitFor(t, tt, "stopped without side-effect start", func() bool {
+		return tt.HasText("● 已停止") && tt.HasText("▸ 高级设置")
+	})
+	if err := tt.Click("高级设置"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "start button visible", func() bool { return tt.HasText("启动") })
+	if err := tt.Click("启动"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "start failure badge shown once", func() bool {
 		return tt.HasText("● 启动失败") && tt.HasText("port 18765 bind failed")
 	})
-	// Refreshing after auto-start failure must not enter a retry loop.
+	// Refreshing after start failure must not enter a retry loop.
 	if err := tt.Click("刷新"); err != nil {
 		t.Fatal(err)
 	}
@@ -483,6 +539,62 @@ func TestSettingsOMLXAutoStartFailureDoesNotLoop(t *testing.T) {
 		defer omlx.mu.Unlock()
 		return omlx.startManagedCalls == 1 && tt.HasText("● 启动失败")
 	})
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestSettingsOMLXCircuitBreakerAndLifecycleSubscription(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	ctrl.snap.Settings.STT = domain.STTConfig{
+		Provider: domain.STTOMLX,
+		OMLXMode: "managed",
+		Model:    "Qwen3-ASR-1.7B-4bit",
+	}
+	mc := stt.OMLXManagedConfig{Port: 18765, ModelDir: "/Users/tester/.omlx/models", IdleTimeoutSeconds: 60, AutoStart: true}
+	events := make(chan stt.OMLXLifecycleEvent, 8)
+	omlx := &fakeOMLXService{
+		managedCfg: mc,
+		events:     events,
+		status: stt.OMLXStatus{
+			SupportedPlatform: true,
+			Installed:         true,
+			CLIPath:           "/Applications/oMLX.app/Contents/MacOS/omlx-cli",
+			ManagedRunning:    true,
+			ManagedPID:        44444,
+			ManagedBaseURL:    "http://127.0.0.1:18765/v1",
+			ManagedConfig:     mc,
+			Running:           true,
+		},
+	}
+
+	opts := newTestOptions(ctrl, PageSettings, nil)
+	opts.OMLX = omlx
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1020, 1400)
+
+	waitFor(t, tt, "initial running status", func() bool {
+		return tt.HasText("● 运行中 :18765")
+	})
+
+	// Simulate manager background exit + circuit breaker open pushed via lifecycle event.
+	omlx.mu.Lock()
+	omlx.status.ManagedRunning = false
+	omlx.status.Running = false
+	omlx.status.ManagedPID = 0
+	omlx.status.AutoRecoveryCircuitOpen = true
+	omlx.status.AutoRecoveryAttempts = 3
+	omlx.mu.Unlock()
+	events <- stt.OMLXLifecycleEvent{Revision: 2, CircuitOpen: true, AutoAttempts: 3, Reason: "circuit_open"}
+
+	waitFor(t, tt, "circuit breaker banner displayed via subscription", func() bool {
+		return tt.HasText("● 已暂停自启") && tt.HasText("5 分钟内已自动启动 3 次，请查看日志或手动启动")
+	})
+
+	// Stale revision <= 2 must be ignored cleanly.
+	events <- stt.OMLXLifecycleEvent{Revision: 1, Running: true, Reason: "stale"}
+	tt.Frame()
+	if !tt.HasText("● 已暂停自启") {
+		t.Fatal("stale lifecycle event overwrote newer UI state")
+	}
 	assertNoReactiveBugs(t, tt)
 }
 

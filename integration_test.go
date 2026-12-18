@@ -17,6 +17,7 @@ import (
 	"time"
 
 	mygoui "github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/cli"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
@@ -414,6 +415,8 @@ func receiveIntegration[T any](t *testing.T, events <-chan T) T {
 func TestSetupOnlineNativeReview(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(fmt.Sprintf("failure=%t", fail), func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
 			app := newIntegrationApp(t, func(req *http.Request) (*http.Response, error) {
 				if fail {
 					return nil, errors.New("offline")
@@ -425,6 +428,10 @@ func TestSetupOnlineNativeReview(t *testing.T) {
 			mustSucceed(t, err)
 			t.Cleanup(server.Close)
 			d := &desktopSetup{ctrl: app.ctrl, store: app.store, secrets: app.secrets, manager: stt.NewOMLXManager(app.secrets), executable: "/Applications/Mypeless.app/Contents/MacOS/Mypeless"}
+			wantLogPath := filepath.Join(buildinfo.DefaultOMLXDir(home), "logs", "mypeless-managed.log")
+			if got := d.manager.ManagedLogPath(); got != wantLogPath {
+				t.Fatalf("ManagedLogPath() = %q, want %q", got, wantLogPath)
+			}
 			t.Cleanup(d.manager.Close)
 			d.SetupCoordinator, err = cli.NewSetupCoordinator(path, d.snapshot)
 			mustSucceed(t, err)

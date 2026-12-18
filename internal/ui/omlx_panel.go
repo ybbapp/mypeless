@@ -49,6 +49,11 @@ func renderOMLXRecommendationCallout(s *appState, lang domain.Language, onSwitch
 	})
 }
 
+type omlxLifecycleSubscriber interface {
+	SubscribeStatus(ctx context.Context) <-chan stt.OMLXLifecycleEvent
+	CancelAutoRecovery()
+}
+
 type omlxPanelController struct {
 	s       *appState
 	lang    domain.Language
@@ -90,6 +95,7 @@ type omlxPanelController struct {
 	agentDiffOpen         *mygoui.Signal[bool]
 
 	lastExternalBaseURL string
+	statusFetchSeq      uint64
 }
 
 func newOMLXPanelController(
@@ -177,6 +183,19 @@ func newOMLXPanelController(
 	})
 
 	if s.opts.OMLX != nil {
+		if sub, ok := s.opts.OMLX.(omlxLifecycleSubscriber); ok {
+			events := sub.SubscribeStatus(panelCtx)
+			s.runAsync(func() {
+				var lastRev uint64
+				for ev := range events {
+					if ev.Revision <= lastRev {
+						continue
+					}
+					lastRev = ev.Revision
+					p.postUI(func() { p.fetchStatus() })
+				}
+			})
+		}
 		p.fetchStatus()
 	}
 	return p
@@ -372,7 +391,6 @@ func (p *omlxPanelController) runManagedUpdate(fn func() (stt.OMLXManagedConfig,
 }
 
 func (p *omlxPanelController) startManaged(auto bool) {
-	p.s.omlxUserStopped = false
 	p.runManagedOp("starting", true, !auto, func() (stt.OMLXManagedConfig, error) {
 		return p.s.opts.OMLX.StartManagedServer(p.s.ctx)
 	}, func(mc stt.OMLXManagedConfig) {
@@ -407,24 +425,33 @@ func (p *omlxPanelController) fetchStatus() {
 		return
 	}
 	mode := p.currentMode()
+	p.statusFetchSeq++
+	seq := p.statusFetchSeq
 	p.s.runAsync(func() {
 		st := p.detectNow(p.s.ctx, mode)
 		p.postUI(func() {
+			if seq < p.statusFetchSeq {
+				return
+			}
 			p.setStatus(st)
 			p.checkingSig.Set(false)
 			if !p.advancedOpen.Peek() || !p.managedFormLoaded {
 				p.applyManagedConfigToForm(st.ManagedConfig)
 			}
 			curMode := p.currentMode()
-			if curMode == omlxModeManaged && omlxCLIReady(st) && !st.ManagedRunning && !st.SystemOMLXDetected && !p.s.omlxUserStopped && !p.s.omlxAutoStartAttempted && p.busyActionSig.Peek() == "" {
-				p.s.omlxAutoStartAttempted = true
-				p.startManaged(true)
-				return
-			}
 			if st.ManagedRunning {
 				p.startFailedSig.Set(false)
 				p.s.omlxStartFailed = false
 				p.s.omlxStartErr = ""
+				if p.actionErrSig.Peek() != "" {
+					p.actionErrSig.Set("")
+				}
+			} else if curMode == omlxModeManaged && st.AutoRecoveryCircuitOpen {
+				attempts := st.AutoRecoveryAttempts
+				if attempts <= 0 {
+					attempts = 3
+				}
+				p.actionErrSig.Set(t(p.s.tr, p.lang, "settings.omlx.circuitBreakerOpen", attempts))
 			} else if p.s.omlxStartFailed {
 				p.startFailedSig.Set(true)
 				if p.actionErrSig.Peek() == "" && p.s.omlxStartErr != "" {
@@ -497,12 +524,14 @@ func (p *omlxPanelController) switchMode(targetMode string) {
 	p.s.omlxStartErr = ""
 	nextIdx, nextURL := 0, ""
 	if targetMode == omlxModeManaged {
-		p.s.omlxUserStopped, p.s.omlxAutoStartAttempted = false, false
 		if p.baseURL != nil && strings.TrimSpace(p.baseURL.Peek()) != "" {
 			p.lastExternalBaseURL = strings.TrimSpace(p.baseURL.Peek())
 		}
 	} else {
 		nextIdx, nextURL = 1, p.lastExternalBaseURL
+		if sub, ok := p.s.opts.OMLX.(omlxLifecycleSubscriber); ok {
+			sub.CancelAutoRecovery()
+		}
 	}
 	p.s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
 		c.STT.OMLXMode = targetMode
@@ -632,7 +661,6 @@ func (p *omlxPanelController) triggerDownload(repoID, displayName string) {
 	credKey := p.omlxCredKeyForDraft()
 	endpoint := omlxActiveEndpoint(mode, p.currentExternalBaseURL(), st, p.loadedManagedCfg.Port)
 	if needAutoStart {
-		p.s.omlxUserStopped = false
 		p.busyActionSig.Set("starting")
 	}
 	p.s.runAsync(func() {
@@ -702,7 +730,6 @@ func (p *omlxPanelController) installSystemAndStart() {
 	if p.busyActionSig.Peek() != "" || p.s.opts.OMLX == nil {
 		return
 	}
-	p.s.omlxUserStopped, p.s.omlxAutoStartAttempted = false, true
 	p.clearTestStatus()
 	p.actionErrSig.Set("")
 	p.startFailedSig.Set(false)
@@ -1421,7 +1448,6 @@ func renderOMLXEngineCard(s *appState, lang domain.Language) {
 									omlxRow(func() {
 										if st.ManagedRunning {
 											rBtn := mygoui.Button(t(s.tr, lang, "settings.omlx.restartManaged")).Label(t(s.tr, lang, "settings.omlx.restartManaged")).OnClick(func() {
-												p.s.omlxUserStopped = false
 												p.runManagedOp("restarting", true, true, func() (stt.OMLXManagedConfig, error) {
 													return s.opts.OMLX.RestartManagedServer(s.ctx)
 												}, func(mc stt.OMLXManagedConfig) {
@@ -1430,7 +1456,6 @@ func renderOMLXEngineCard(s *appState, lang domain.Language) {
 												})
 											})
 											sBtn := mygoui.Button(t(s.tr, lang, "settings.omlx.stopManaged")).Label(t(s.tr, lang, "settings.omlx.stopManaged")).Style(dangerButtonStyle).OnClick(func() {
-												p.s.omlxUserStopped = true
 												p.runManagedOp("stopping", false, true, func() (stt.OMLXManagedConfig, error) {
 													return stt.OMLXManagedConfig{}, s.opts.OMLX.StopManagedServer(s.ctx)
 												}, func(stt.OMLXManagedConfig) { s.toast(t(s.tr, lang, "settings.omlx.serverStopped")) })

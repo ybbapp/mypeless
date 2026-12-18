@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
@@ -66,28 +67,33 @@ type OMLXDownloadTask struct {
 
 // OMLXStatus summarizes local oMLX installation, running state, models, and downloads.
 type OMLXStatus struct {
-	CLIPath                string
-	ManagedRunning         bool
-	ManagedPID             int
-	ManagedBaseURL         string
-	ManagedConfig          OMLXManagedConfig
-	ManagedLogPath         string
-	SystemOMLXDetected     bool
-	SystemOMLXBaseURL      string
-	SystemOMLXHasKey       bool
-	SystemOMLXPortConflict bool
-	SupportedPlatform      bool
-	Installed              bool
-	InstallPath            string
-	Running                bool
-	PortConflict           bool
-	BaseURL                string
-	HasLocalAPIKey         bool
-	NeedsAPIKey            bool
-	STTModels              []OMLXModelInfo
-	AllModels              []OMLXModelInfo
-	Downloads              []OMLXDownloadTask
-	Error                  string
+	CLIPath                 string
+	ManagedRunning          bool
+	ManagedPID              int
+	ManagedBaseURL          string
+	ManagedConfig           OMLXManagedConfig
+	ManagedLogPath          string
+	ManagedUserStopped      bool
+	AutoRecoveryCircuitOpen bool
+	AutoRecoveryAttempts    int
+	AutoRecoveryRecovering  bool
+	AutoRecoveryError       string
+	SystemOMLXDetected      bool
+	SystemOMLXBaseURL       string
+	SystemOMLXHasKey        bool
+	SystemOMLXPortConflict  bool
+	SupportedPlatform       bool
+	Installed               bool
+	InstallPath             string
+	Running                 bool
+	PortConflict            bool
+	BaseURL                 string
+	HasLocalAPIKey          bool
+	NeedsAPIKey             bool
+	STTModels               []OMLXModelInfo
+	AllModels               []OMLXModelInfo
+	Downloads               []OMLXDownloadTask
+	Error                   string
 }
 
 // OMLXProgress reports step-by-step progress during automated installation & setup.
@@ -146,12 +152,32 @@ func OMLXRecommendedModels() []OMLXRecommendedModel {
 
 // OMLXManager detects, launches, installs, and manages models on local oMLX.
 type OMLXManager struct {
-	verified      atomic.Pointer[managedInventory]
-	configMu      sync.Mutex
-	processMu     sync.Mutex
-	child         *os.Process
+	verified  atomic.Pointer[managedInventory]
+	configMu  sync.Mutex
+	processMu sync.Mutex
+
+	stateMu        sync.Mutex
+	activeRun      *managedRun
+	nextGen        uint64
+	closed         bool
+	userStopped    bool
+	intentGen      uint64
+	inflight       *ensureFlight
+	recoveryCancel context.CancelFunc
+	autoAttempts   []time.Time
+	circuitTripped bool
+	circuitNextTry time.Time
+	recovering     bool
+	lastAutoErr    string
+	managedNeeded  func() bool
+	eventRev       uint64
+	subscribers    map[chan OMLXLifecycleEvent]struct{}
+
+	teardownMu      sync.Mutex
+	teardownQueue   []*managedRun
+	teardownRunning bool
+
 	childPID      atomic.Int64
-	exited        chan struct{}
 	lifetime      context.Context
 	cancel        context.CancelFunc
 	secrets       domain.SecretStore
@@ -161,6 +187,22 @@ type OMLXManager struct {
 	macOSMajorFn  func() int
 	detectInstall func(home string) string
 	systemApp     string
+
+	// Injectable seams for zero-host-dependency unit tests.
+	nowFn              func() time.Time
+	afterFn            func(time.Duration) <-chan time.Time
+	jitterFn           func(time.Duration) time.Duration
+	inspectProcessFn   func(pid int) (omlxProcInfo, error)
+	signalProcessFn    func(pid int, sig syscall.Signal) error
+	startProcessFn     func(cli string, args []string, logFile *os.File) (managedProc, error)
+	healthyFn          func(ctx context.Context, cfg OMLXManagedConfig) bool
+	freePortFn         func(start int) (int, error)
+	logf               func(format string, args ...any)
+	healthRecheckDelay time.Duration
+	stopGraceTimeout   time.Duration
+	stopKillTimeout    time.Duration
+	stopPollInterval   time.Duration
+	startupPollPeriod  time.Duration
 }
 
 // NewOMLXManager constructs a local oMLX manager.

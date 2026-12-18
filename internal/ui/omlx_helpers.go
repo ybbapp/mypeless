@@ -333,6 +333,8 @@ func omlxReadyBadgeInfo(tr *i18n.Translator, lang domain.Language, mode string, 
 			return t(tr, lang, "settings.omlx.unsupportedPlatform"), toneDanger
 		case busy == "starting" || busy == "restarting":
 			return t(tr, lang, "settings.omlx.statusStarting"), toneInfo
+		case st.AutoRecoveryRecovering && !st.ManagedRunning:
+			return t(tr, lang, "settings.omlx.statusRecovering"), toneInfo
 		case checking && !st.ManagedRunning && !cliReady:
 			return t(tr, lang, "settings.omlx.statusChecking"), toneNeutral
 		case st.ManagedRunning:
@@ -342,6 +344,8 @@ func omlxReadyBadgeInfo(tr *i18n.Translator, lang domain.Language, mode string, 
 			return t(tr, lang, "settings.omlx.readyStatus"), toneSuccess
 		case !cliReady:
 			return t(tr, lang, "settings.omlx.notInstalledSummary"), toneNeutral
+		case st.AutoRecoveryCircuitOpen:
+			return t(tr, lang, "settings.omlx.statusCircuitOpen"), toneWarning
 		case startFailed:
 			return t(tr, lang, "settings.omlx.statusStartFailed"), toneDanger
 		default:
@@ -488,6 +492,8 @@ func omlxStatusBadgeInfo(tr *i18n.Translator, lang domain.Language, modeIdx int,
 			return t(tr, lang, "settings.omlx.unsupportedPlatform"), toneDanger
 		case busy == "starting" || busy == "restarting":
 			return t(tr, lang, "settings.omlx.statusStarting"), toneInfo
+		case st.AutoRecoveryRecovering && !st.ManagedRunning:
+			return t(tr, lang, "settings.omlx.statusRecovering"), toneInfo
 		case checking && !st.ManagedRunning && !cliReady:
 			return t(tr, lang, "settings.omlx.statusChecking"), toneNeutral
 		case st.ManagedRunning:
@@ -497,6 +503,8 @@ func omlxStatusBadgeInfo(tr *i18n.Translator, lang domain.Language, modeIdx int,
 			return t(tr, lang, "settings.omlx.statusRunning"), toneSuccess
 		case !cliReady:
 			return t(tr, lang, "settings.omlx.statusNotInstalled"), toneInfo
+		case st.AutoRecoveryCircuitOpen:
+			return t(tr, lang, "settings.omlx.statusCircuitOpen"), toneWarning
 		case startFailed:
 			return t(tr, lang, "settings.omlx.statusStartFailed"), toneDanger
 		default:

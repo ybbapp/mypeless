@@ -518,11 +518,15 @@ func TestOMLXConnectionErrors(t *testing.T) {
 
 func TestMatchesManagedOMLXCommand(t *testing.T) {
 	base := "/Users/test/Library/Application Support/Mypeless/omlx"
+	beta := "/Users/test/Library/Application Support/Mypeless Beta/omlx"
 	if !matchesManagedOMLXCommand("/bin/python3 -m omlx.cli serve --headless --base-path "+base+" --model-dir /Users/test/.omlx/models --port 18765", base) {
 		t.Fatal("expected full CLI command to match")
 	}
-	if !matchesManagedOMLXCommand("omlx-server\n", base) {
-		t.Fatal("expected setproctitle omlx-server to match")
+	if matchesManagedOMLXCommand("/bin/python3 -m omlx.cli serve --headless --base-path "+beta+" --model-dir /Users/test/.omlx/models --port 18766", base) {
+		t.Fatal("beta CLI command must not match stable managed directory")
+	}
+	if matchesManagedOMLXCommand("omlx-server\n", base) {
+		t.Fatal("bare setproctitle omlx-server must not match without verified metadata")
 	}
 	if matchesManagedOMLXCommand("/Applications/Safari.app/Contents/MacOS/Safari", base) {
 		t.Fatal("unrelated process must not match")

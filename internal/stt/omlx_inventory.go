@@ -177,7 +177,7 @@ func inspectModels(s domain.Settings) LocalInventory {
 	}
 	v.Installed, v.Configured = InspectManagedOMLX()
 	home, _ := os.UserHomeDir()
-	if filepath.IsAbs(home) {
+	if checkManagedDir(home) == nil {
 		dir := defaultModelDir(home)
 		if cfg, err := readManaged(home); err == nil {
 			dir = cfg.ModelDir

@@ -8,13 +8,17 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/textproto"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
@@ -31,6 +35,7 @@ const (
 type OMLX struct {
 	cloudEngine
 	homeDir        func() (string, error)
+	manager        *OMLXManager
 	streamInterval time.Duration
 }
 
@@ -46,9 +51,14 @@ func newOMLX(secrets domain.SecretStore, opts options) *OMLX {
 		cloned.Timeout = omlxTimeout
 		client = &cloned
 	}
+	homeFn := os.UserHomeDir
+	if opts.omlxManager != nil && opts.omlxManager.homeDir != nil {
+		homeFn = opts.omlxManager.homeDir
+	}
 	return &OMLX{
 		cloudEngine: cloudEngine{domain.STTOMLX, "oMLX (Local)", secrets, client},
-		homeDir:     os.UserHomeDir,
+		homeDir:     homeFn,
+		manager:     opts.omlxManager,
 	}
 }
 
@@ -201,7 +211,24 @@ func (e *OMLX) Transcribe(ctx context.Context, audio domain.AudioBuffer, opts do
 	return e.transcribeWAV(ctx, endpoint, headers, wav, opts)
 }
 
-func (e *OMLX) transcribeWAV(ctx context.Context, endpoint *url.URL, headers http.Header, wav []byte, opts domain.TranscribeOptions) (domain.Transcription, error) {
+func (e *OMLX) isManagedLocalRequest(cfg domain.STTConfig, endpoint *url.URL) bool {
+	return cfg.EffectiveOMLXMode() == domain.OMLXModeManaged &&
+		strings.TrimSpace(cfg.BaseURL) == "" &&
+		endpoint != nil && isLoopback(endpoint)
+}
+
+func isDialConnRefused(err error) bool {
+	if err == nil || !errors.Is(err, syscall.ECONNREFUSED) {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return opErr.Op == "" || opErr.Op == "dial"
+	}
+	return true
+}
+
+func buildTranscriptionMultipart(wav []byte, opts domain.TranscribeOptions) ([]byte, string, string, error) {
 	model := configValue(opts.Config.Model, omlxDefaultModel)
 	var body bytes.Buffer
 	form := multipart.NewWriter(&body)
@@ -210,7 +237,7 @@ func (e *OMLX) transcribeWAV(ctx context.Context, endpoint *url.URL, headers htt
 		"Content-Type":        {"audio/wav"},
 	})
 	if err != nil {
-		return domain.Transcription{}, fmt.Errorf("oMLX: could not encode audio form")
+		return nil, "", "", fmt.Errorf("oMLX: could not encode audio form")
 	}
 	_, _ = part.Write(wav)
 	_ = form.WriteField("model", model)
@@ -225,18 +252,61 @@ func (e *OMLX) transcribeWAV(ctx context.Context, endpoint *url.URL, headers htt
 		_ = form.WriteField("language", lang)
 	}
 	_ = form.Close()
+	return body.Bytes(), form.FormDataContentType(), language, nil
+}
 
-	var result struct {
-		Text     *string `json:"text"`
-		Language string  `json:"language"`
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), &body)
+func (e *OMLX) sendTranscriptionOnce(ctx context.Context, endpoint *url.URL, headers http.Header, payload []byte, contentType string) (*http.Response, bool, error) {
+	var sent atomic.Bool
+	traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn:      func(httptrace.GotConnInfo) { sent.Store(true) },
+		WroteHeaders: func() { sent.Store(true) },
+		WroteRequest: func(httptrace.WroteRequestInfo) { sent.Store(true) },
+	})
+	req, err := http.NewRequestWithContext(traceCtx, http.MethodPost, endpoint.String(), bytes.NewReader(payload))
 	if err != nil {
-		return domain.Transcription{}, fmt.Errorf("oMLX: invalid speech request")
+		return nil, false, fmt.Errorf("oMLX: invalid speech request")
 	}
 	req.Header = headers.Clone()
-	req.Header.Set("Content-Type", form.FormDataContentType())
+	req.Header.Set("Content-Type", contentType)
 	resp, err := e.client.Do(req)
+	return resp, sent.Load(), err
+}
+
+func (e *OMLX) transcribeWAV(ctx context.Context, endpoint *url.URL, headers http.Header, wav []byte, opts domain.TranscribeOptions) (domain.Transcription, error) {
+	payload, contentType, language, err := buildTranscriptionMultipart(wav, opts)
+	if err != nil {
+		return domain.Transcription{}, err
+	}
+
+	resp, sent, err := e.sendTranscriptionOnce(ctx, endpoint, headers, payload, contentType)
+	if err != nil &&
+		ctx.Err() == nil &&
+		!errors.Is(err, context.DeadlineExceeded) &&
+		!sent &&
+		e.manager != nil &&
+		e.isManagedLocalRequest(opts.Config, endpoint) &&
+		isDialConnRefused(err) {
+		if _, recErr := e.manager.EnsureRunning(ctx); recErr != nil {
+			if errors.Is(recErr, ErrOMLXCircuitOpen) {
+				return domain.Transcription{}, recErr
+			}
+			if ctx.Err() != nil {
+				return domain.Transcription{}, ctx.Err()
+			}
+			return domain.Transcription{}, fmt.Errorf("oMLX: could not reach speech service")
+		}
+		base, freshHeaders, connErr := e.connection(ctx, opts.Config)
+		if connErr != nil {
+			return domain.Transcription{}, connErr
+		}
+		freshEndpoint := endpointAt(base, "/v1", openAIRoute, openAIRoute)
+		payload2, contentType2, lang2, buildErr := buildTranscriptionMultipart(wav, opts)
+		if buildErr != nil {
+			return domain.Transcription{}, buildErr
+		}
+		language = lang2
+		resp, _, err = e.sendTranscriptionOnce(ctx, freshEndpoint, freshHeaders, payload2, contentType2)
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return domain.Transcription{}, ctx.Err()
@@ -247,6 +317,11 @@ func (e *OMLX) transcribeWAV(ctx context.Context, endpoint *url.URL, headers htt
 		return domain.Transcription{}, fmt.Errorf("oMLX: could not reach speech service")
 	}
 	defer resp.Body.Close()
+
+	var result struct {
+		Text     *string `json:"text"`
+		Language string  `json:"language"`
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {

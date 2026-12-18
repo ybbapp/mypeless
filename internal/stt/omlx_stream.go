@@ -51,6 +51,7 @@ func (e *OMLX) StartStream(ctx context.Context, opts domain.TranscribeOptions, o
 		return nil, err
 	}
 	endpoint := endpointAt(base, "/v1", openAIRoute, openAIRoute)
+	managed := opts.Config.EffectiveOMLXMode() == domain.OMLXModeManaged && strings.TrimSpace(opts.Config.BaseURL) == ""
 	ctx, stop := context.WithCancel(ctx)
 	session := &omlxStreamSession{
 		ctx: ctx, stop: stop, done: make(chan struct{}), onPartial: onPartial,
@@ -59,7 +60,14 @@ func (e *OMLX) StartStream(ctx context.Context, opts domain.TranscribeOptions, o
 			if err != nil {
 				return domain.Transcription{}, err
 			}
-			return e.transcribeWAV(ctx, endpoint, headers, wav, opts)
+			curEndpoint, curHeaders := endpoint, headers
+			if managed {
+				if freshBase, freshHeaders, connErr := e.connection(ctx, opts.Config); connErr == nil {
+					curEndpoint = endpointAt(freshBase, "/v1", openAIRoute, openAIRoute)
+					curHeaders = freshHeaders
+				}
+			}
+			return e.transcribeWAV(ctx, curEndpoint, curHeaders, wav, opts)
 		},
 	}
 	interval := e.streamInterval

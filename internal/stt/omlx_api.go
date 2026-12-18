@@ -144,6 +144,9 @@ func bearer(key string) http.Header {
 }
 
 func (m *OMLXManager) healthy(ctx context.Context, cfg OMLXManagedConfig) bool {
+	if m.healthyFn != nil {
+		return m.healthyFn(ctx, cfg)
+	}
 	check, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	base, _ := url.Parse(omlxURL(cfg.Port))
@@ -165,6 +168,7 @@ func (m *OMLXManager) Detect(ctx context.Context, baseURL, credKey string) OMLXS
 	}
 	status.ManagedLogPath = m.ManagedLogPath()
 	status.ManagedPID = m.managedPID()
+	m.fillRecoveryStatus(&status)
 	system, key, _ := m.ImportSystemOMLX(ctx)
 	status.SystemOMLXBaseURL = system
 	status.SystemOMLXHasKey = key != ""
