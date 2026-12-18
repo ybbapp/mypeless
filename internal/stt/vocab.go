@@ -26,12 +26,34 @@ type term struct {
 }
 
 type Vocabulary struct {
-	markdown markdownFile
-	mu       sync.Mutex
-	path     string
-	state    VocabularySnapshot
-	deviceID string
-	dirty    bool
+	markdown     markdownFile
+	mu           sync.Mutex
+	path         string
+	state        VocabularySnapshot
+	glossarySnap VocabularySnapshot
+	deviceID     string
+	dirty        bool
+}
+
+func (v *Vocabulary) refreshGlossaryLocked() {
+	v.glossarySnap = v.state.clone()
+}
+
+// RefreshGlossary explicitly publishes the current vocabulary state to the
+// prompt glossary snapshot used for LLM prompt-cache stability.
+func (v *Vocabulary) RefreshGlossary() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.refreshGlossaryLocked()
+}
+
+func (v *Vocabulary) glossarySnapshot() VocabularySnapshot {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.glossarySnap.Terms == nil && v.glossarySnap.Corrections == nil {
+		return VocabularySnapshot{Version: vocabularyVersion, Terms: map[string]term{}, Corrections: map[string]CorrectionEntry{}}
+	}
+	return v.glossarySnap.clone()
 }
 
 func (v *Vocabulary) SetWord(word string, pinned bool) error {
@@ -60,7 +82,11 @@ func (v *Vocabulary) SetWord(word string, pinned bool) error {
 	if pinned && count > maxWords {
 		return domain.ErrInvalidConfig
 	}
-	return v.save(next)
+	if err := v.save(next); err != nil {
+		return err
+	}
+	v.refreshGlossaryLocked()
+	return nil
 }
 
 func ranked(terms map[string]term) []term {
@@ -92,7 +118,7 @@ func (v *Vocabulary) Learn(raw, processed string) error {
 	for _, word := range candidates(raw) {
 		before[word] = true
 	}
-	return v.learn(candidates(processed), extractCorrections(raw, processed), before)
+	return v.learn(candidates(processed), extractCorrections(raw, processed), before, false)
 }
 
 func (v *Vocabulary) LearnExtracted(terms []string, corrections map[string]string) error {
@@ -113,10 +139,10 @@ func (v *Vocabulary) LearnExtracted(terms []string, corrections map[string]strin
 			pairs[from] = to
 		}
 	}
-	return v.learn(accepted, pairs, nil)
+	return v.learn(accepted, pairs, nil, true)
 }
 
-func (v *Vocabulary) learn(words []string, pairs map[string]string, before map[string]bool) error {
+func (v *Vocabulary) learn(words []string, pairs map[string]string, before map[string]bool, refreshGlossary bool) error {
 	if len(words)+len(pairs) == 0 {
 		return nil
 	}
@@ -159,7 +185,13 @@ func (v *Vocabulary) learn(words []string, pairs map[string]string, before map[s
 			delete(next.Terms, strings.ToLower(item.Text))
 		}
 	}
-	return v.save(next)
+	if err := v.save(next); err != nil {
+		return err
+	}
+	if refreshGlossary {
+		v.refreshGlossaryLocked()
+	}
+	return nil
 }
 
 func (v *Vocabulary) active(target domain.ActiveAppContext) []domain.VocabularyWord {

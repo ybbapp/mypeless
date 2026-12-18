@@ -168,6 +168,10 @@ func (v *Vocabulary) syncMarkdown() error {
 	if err != nil {
 		return err
 	}
+	if file.text != "" && string(data) == file.text {
+		file.info = info
+		return nil
+	}
 	words := ParseVocabularyMarkdown(string(data))
 	next := VocabularySnapshot{Version: vocabularyVersion, Terms: map[string]term{}, Corrections: map[string]CorrectionEntry{}}
 	now := time.Now().UnixNano()
@@ -199,6 +203,7 @@ func (v *Vocabulary) syncMarkdown() error {
 	}
 	file.info, file.text = info, string(data)
 	v.state = next
+	v.refreshGlossaryLocked()
 	return nil
 }
 
@@ -230,6 +235,10 @@ func (file *markdownFile) write(next VocabularySnapshot) error {
 		return err
 	}
 	file.text = text
-	file.info = nil
+	if nextInfo, statErr := os.Stat(file.path); statErr == nil {
+		file.info = nextInfo
+	} else {
+		file.info = nil
+	}
 	return nil
 }

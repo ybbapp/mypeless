@@ -329,7 +329,11 @@ func (v *Vocabulary) SetCorrection(from, to string, pinned bool) error {
 		entry.UpdatedAt, entry.DeviceID = max(now, entry.UpdatedAt+1), v.deviceID
 		next.Corrections[from] = entry
 	}
-	return v.save(next)
+	if err := v.save(next); err != nil {
+		return err
+	}
+	v.refreshGlossaryLocked()
+	return nil
 }
 
 func (v *Vocabulary) BlockCorrection(from string) error {
@@ -340,10 +344,17 @@ func (snap VocabularySnapshot) enabled(entry CorrectionEntry) bool {
 	return !entry.Blocked && !snap.Terms[strings.ToLower(entry.To)].Blocked && !snap.Terms[strings.ToLower(entry.From)].Blocked
 }
 
+// PromptGlossary formats the published deterministic glossary snapshot within
+// limit runes. Ordering depends solely on Pinned priority and canonical
+// lexicographical order (never mutable counts or timestamps) so prompt cache
+// prefixes remain byte-identical across dictations.
 func (v *Vocabulary) PromptGlossary(limit int) string {
 	const prefix = "个人词库与纠错偏好："
 	remaining := limit - utf8.RuneCountInString(prefix)
-	snap := v.ExportSnapshot()
+	if remaining <= 0 {
+		return ""
+	}
+	snap := v.glossarySnapshot()
 	var entries []CorrectionEntry
 	for _, entry := range snap.Corrections {
 		if snap.enabled(entry) {
@@ -357,7 +368,29 @@ func (v *Vocabulary) PromptGlossary(limit int) string {
 			}
 			return 1
 		}
-		return cmp.Or(cmp.Compare(right.Count, left.Count), cmp.Compare(right.Last, left.Last), strings.Compare(left.From, right.From))
+		return cmp.Or(
+			strings.Compare(strings.ToLower(left.From), strings.ToLower(right.From)),
+			strings.Compare(left.From, right.From),
+			strings.Compare(left.To, right.To),
+		)
+	})
+	var terms []term
+	for _, item := range snap.Terms {
+		if !item.Blocked && (item.Pinned || item.Count >= 2) {
+			terms = append(terms, item)
+		}
+	}
+	slices.SortFunc(terms, func(left, right term) int {
+		if left.Pinned != right.Pinned {
+			if left.Pinned {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Or(
+			strings.Compare(strings.ToLower(left.Text), strings.ToLower(right.Text)),
+			strings.Compare(left.Text, right.Text),
+		)
 	})
 	var parts []string
 	seen := map[string]bool{}
@@ -372,8 +405,8 @@ func (v *Vocabulary) PromptGlossary(limit int) string {
 	for _, entry := range entries {
 		add(entry.From+"→"+entry.To, entry.To)
 	}
-	for _, item := range ranked(snap.Terms) {
-		if !seen[strings.ToLower(item.Text)] && (item.Pinned || item.Count >= 2) {
+	for _, item := range terms {
+		if !seen[strings.ToLower(item.Text)] {
 			add(item.Text, item.Text)
 		}
 	}

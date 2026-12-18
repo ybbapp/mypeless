@@ -151,6 +151,11 @@ func TestVocabularyCorrectionConfidence(t *testing.T) {
 	if got := vocab.ApplyCorrections("剪切吧"); got != "剪切吧" {
 		t.Fatal(got)
 	}
+	// Learn() must never mutate the published PromptGlossary snapshot.
+	if got := vocab.PromptGlossary(200); got != "" {
+		t.Fatalf("Learn() unexpectedly mutated PromptGlossary snapshot: %q", got)
+	}
+	vocab.RefreshGlossary()
 	const prompt = "个人词库与纠错偏好：剪切吧→剪贴板"
 	limit := utf8.RuneCountInString(prompt)
 	if got := vocab.PromptGlossary(limit); got != prompt {
@@ -172,6 +177,55 @@ func TestVocabularyCorrectionConfidence(t *testing.T) {
 	checkVocab(t, vocab.Learn("剪切吧", "剪贴板"))
 	if vocab.ApplyCorrections("剪切吧") != "剪切吧" || strings.Contains(vocab.PromptGlossary(200), "剪切吧→") {
 		t.Fatal(vocab.ExportSnapshot())
+	}
+}
+
+func TestPromptGlossaryDeterministicSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vocab.json")
+	mdPath := filepath.Join(dir, "vocabulary.md")
+	checkVocab(t, os.WriteFile(mdPath, []byte("# 个人词库\n\n## 固定词表\n- ZetaTool\n- AlphaSDK\n\n## 纠错映射\n- 迈派莱斯 -> Mypeless\n- 威伯 -> WebRTC\n"), 0600))
+
+	vocab := openTestVocabulary(t, path)
+	checkVocab(t, vocab.BindMarkdown(mdPath))
+
+	baseline := vocab.PromptGlossary(560)
+	// Pinned corrections and pinned terms must be sorted strictly lexicographically.
+	wantOrder := "个人词库与纠错偏好：威伯→WebRTC；迈派莱斯→Mypeless；AlphaSDK；ZetaTool"
+	if baseline != wantOrder {
+		t.Fatalf("got %q, want %q", baseline, wantOrder)
+	}
+
+	// Dictation-time Learn() updates counts, timestamps, and auto-learned terms,
+	// and writes vocabulary.md — none of these may perturb the published snapshot.
+	for range 5 {
+		checkVocab(t, vocab.Learn("ZetaTool 威伯 Qwen3-ASR", "ZetaTool WebRTC Qwen3-ASR"))
+		checkVocab(t, vocab.Learn("剪切吧", "剪贴板"))
+	}
+	// Reloading markdown unchanged after our own Learn() write must also keep snapshot intact.
+	checkVocab(t, vocab.SyncFromMarkdown())
+	if afterLearn := vocab.PromptGlossary(560); afterLearn != baseline {
+		t.Fatalf("PromptGlossary changed after Learn():\nbefore=%q\nafter =%q", baseline, afterLearn)
+	}
+
+	// Explicit user edits (Pin / Add / Block) immediately refresh the snapshot.
+	checkVocab(t, vocab.SetWord("BetaLib", true))
+	afterPin := vocab.PromptGlossary(560)
+	if afterPin == baseline || !strings.Contains(afterPin, "AlphaSDK；BetaLib；ZetaTool") {
+		t.Fatalf("expected deterministic refresh after SetWord(pin): %q", afterPin)
+	}
+
+	checkVocab(t, vocab.SetWord("AlphaSDK", false))
+	afterRemove := vocab.PromptGlossary(560)
+	if strings.Contains(afterRemove, "AlphaSDK") {
+		t.Fatalf("expected AlphaSDK removed after SetWord(unpin/block): %q", afterRemove)
+	}
+
+	// Batch extraction (LearnExtracted) refreshes the snapshot cleanly.
+	checkVocab(t, vocab.LearnExtracted([]string{"CursorIDE"}, map[string]string{"webrt": "WebRTC"}))
+	afterBatch := vocab.PromptGlossary(560)
+	if !strings.Contains(afterBatch, "CursorIDE") || !strings.Contains(afterBatch, "webrt→WebRTC") {
+		t.Fatalf("expected batch LearnExtracted terms in glossary: %q", afterBatch)
 	}
 }
 

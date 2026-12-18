@@ -2,10 +2,16 @@ package pipeline
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/profile"
+	"github.com/ybbapp/mypeless/internal/scenes"
+	"github.com/ybbapp/mypeless/internal/stt"
 )
 
 func TestDetectLiveRevision(t *testing.T) {
@@ -68,6 +74,12 @@ func liveTestFixture(t *testing.T) (*Controller, <-chan domain.AppSnapshot, *liv
 		settings.AutoPolish = true
 		settings.LLM = domain.LLMConfig{Provider: "omlx", Model: "test"}
 	})
+	// Disable production live-polish guardrails for fast unit tests of orthogonal
+	// revision/anchoring/cancellation mechanics; guardrails are tested separately
+	// with unmodified NewController defaults below.
+	ctrl.livePolishMinRecording = 0
+	ctrl.livePolishMinRunes = 0
+	ctrl.livePolishMinInterval = 0
 	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
 		t.Fatal(err)
 	}
@@ -114,9 +126,8 @@ func TestLivePauseBoundary(t *testing.T) {
 
 func TestLiveShortPauseAndInFlightCorrection(t *testing.T) {
 	ctrl, sub, client, _, emit := liveTestFixture(t)
-	start := time.Now()
 	emit("明天三点")
-	if req := awaitValue(t, client.requests); req.Delta != "明天三点" || time.Since(start) < 550*time.Millisecond {
+	if req := awaitValue(t, client.requests); req.Delta != "明天三点" {
 		t.Fatal(req)
 	}
 	client.replies <- "明天三点。"
@@ -356,5 +367,156 @@ func TestLiveDeletionAndMarkers(t *testing.T) {
 	}
 	if err := ctrl.CancelRecording(t.Context()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLivePolishShortSpeechDebounceAndStopNoRace(t *testing.T) {
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 18, 20, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	var latest string
+	started := make(chan func(domain.PartialTranscript), 1)
+	engine := &fakeStreamEngine{
+		fakeSTTEngine: &fakeSTTEngine{id: domain.STTAppleSpeech},
+		start: func(_ context.Context, _ domain.TranscribeOptions, partial func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+			started <- partial
+			return &fakeStreamSession{cancel: func() {}, finish: func(context.Context) (domain.Transcription, error) {
+				return domain.Transcription{Text: latest}, nil
+			}}, nil
+		},
+	}
+
+	var polishReqs []domain.PolishRequest
+	var polishMu sync.Mutex
+	client := &liveTestClient{
+		fakePolishClient: &fakePolishClient{polish: func(_ context.Context, req domain.PolishRequest) (string, error) {
+			polishMu.Lock()
+			polishReqs = append(polishReqs, req)
+			polishMu.Unlock()
+			return req.Text, nil
+		}},
+		requests:  make(chan domain.LivePolishRequest, 10),
+		replies:   make(chan string, 4),
+		cancelled: make(chan struct{}),
+	}
+
+	dir := t.TempDir()
+	vocab, err := stt.OpenVocabulary(filepath.Join(dir, "vocab.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vocab.SetWord("Mypeless", true); err != nil {
+		t.Fatal(err)
+	}
+	prof := profile.NewStore(dir)
+	if err := prof.EnsureInitialized("保持原意，技术术语准确。", vocab, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "scenes", "cursor.md"), []byte("---\napps: [Cursor]\nscene: code_comment\n---\n代码注释简洁直接。\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	native := &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Cursor", BundleID: "com.todesktop.230313mzl4w4u92"}}
+	// Use unmodified NewController production guardrails (3.5s, 24 runes, 1.5s).
+	ctrl, sub := dictationFixture(t, Deps{
+		Audio:      &fakeAudio{stopBuf: domain.AudioBuffer{Duration: 6 * time.Second}},
+		Native:     native,
+		Profile:    prof,
+		Vocabulary: vocab,
+		LLM:        client,
+		Clock:      clock,
+	}, engine, func(settings *domain.Settings) {
+		settings.AutoPolish = true
+		settings.DisablePolishFastPath = true
+		settings.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost/v1", Model: "gpt-test"}
+	})
+	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	emitRaw := awaitValue(t, started)
+	emit := func(text string) {
+		latest = text
+		emitRaw(domain.PartialTranscript{Text: text, Language: "zh"})
+	}
+
+	// 1. Short recording (< 3.5s) even with >= 24 runes must NOT trigger live_polish.
+	longFirst := "我们先检查一下服务端缓存命中率为什么一直显示为零点零零的根因"
+	advance(2 * time.Second)
+	emit(longFirst)
+	select {
+	case req := <-client.requests:
+		t.Fatalf("triggered live_polish before 3.5s: %+v", req)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// 2. Recording >= 3.5s with < 24 runes must NOT trigger live_polish.
+	advance(2 * time.Second) // t = 4.0s
+	emit("只有十个字的短语音")
+	select {
+	case req := <-client.requests:
+		t.Fatalf("triggered live_polish with < 24 runes: %+v", req)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// 3. Recording >= 3.5s AND >= 24 runes triggers live_polish #1.
+	emit(longFirst)
+	firstLive := awaitValue(t, client.requests)
+	client.replies <- longFirst + "。"
+	waitForSnapshot(t, sub, func(snap domain.AppSnapshot) bool {
+		return snap.Capsule.PartialText == longFirst+"。"
+	})
+
+	// 4. Within 1.5s minimum interval, even >= 24 new runes must be debounced.
+	secondPart := "然后把系统提示词改造成严格三层前缀结构并加上缓存路由键透传"
+	advance(500 * time.Millisecond)
+	emit(longFirst + secondPart)
+	select {
+	case req := <-client.requests:
+		t.Fatalf("violated 1.5s debounce interval: %+v", req)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// 5. After >= 1.5s elapsed, live_polish #2 fires.
+	advance(1200 * time.Millisecond)
+	emit(longFirst + secondPart + "。")
+	secondLive := awaitValue(t, client.requests)
+
+	// 6. While live_polish #2 is in-flight, new tail text arrives AND user releases PTT (StopRecording).
+	// Stopping must NEVER fire a trailing 3rd live_polish request for `rest != ""`.
+	emit(longFirst + secondPart + "。另外还要把词库异步抽取改成批量合并队列防止频繁打碎缓存前缀")
+	if err := ctrl.StopRecording(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	awaitPhase(t, sub, domain.CapsuleSuccess)
+	select {
+	case req := <-client.requests:
+		t.Fatalf("unexpected trailing live_polish request after stopping: %+v", req)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// 7. Verify PolishLiveDelta and final Polish share 100% byte-identical system prompt and prompt_cache_key.
+	polishMu.Lock()
+	defer polishMu.Unlock()
+	if len(polishReqs) != 1 {
+		t.Fatalf("expected 1 final polish request, got %d", len(polishReqs))
+	}
+	liveSys1, _ := scenes.BuildLivePolishPrompt(firstLive)
+	liveSys2, _ := scenes.BuildLivePolishPrompt(secondLive)
+	finalSys, _ := scenes.BuildPolishPrompt(polishReqs[0])
+	if liveSys1 != finalSys || liveSys2 != finalSys {
+		t.Fatal("live_polish and final polish system prompts are not byte-identical")
+	}
+	if firstLive.PromptCacheKey == "" || firstLive.PromptCacheKey != polishReqs[0].PromptCacheKey || secondLive.PromptCacheKey != polishReqs[0].PromptCacheKey {
+		t.Fatalf("cache keys diverged: live1=%q live2=%q final=%q", firstLive.PromptCacheKey, secondLive.PromptCacheKey, polishReqs[0].PromptCacheKey)
 	}
 }

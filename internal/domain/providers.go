@@ -85,6 +85,13 @@ type STTRegistry interface {
 	Engines() []STTEngine
 }
 
+type PolishSceneRule struct {
+	ID            string
+	SceneID       string
+	Body          string
+	InheritGlobal bool
+}
+
 type PolishRequest struct {
 	PersonalStyleExamples []string
 	RecentContext         string
@@ -93,6 +100,15 @@ type PolishRequest struct {
 	Scene                 Scene
 	App                   ActiveAppContext
 	Instructions          string
+
+	GlobalInstructions string
+	Glossary           string
+	StaticSceneRules   []PolishSceneRule
+	ActiveRuleID       string
+	ActiveRuleOverflow string
+	IgnoreGlobal       bool
+	StructuredPrompt   bool
+	PromptCacheKey     string
 }
 
 type TranslateRequest struct {
@@ -147,6 +163,17 @@ type LivePolishRequest struct {
 	Replace      string // non-empty: replace this span in PrevDraft with Delta, do not append
 	Language     string
 	Instructions string
+
+	Scene              Scene
+	App                ActiveAppContext
+	GlobalInstructions string
+	Glossary           string
+	StaticSceneRules   []PolishSceneRule
+	ActiveRuleID       string
+	ActiveRuleOverflow string
+	IgnoreGlobal       bool
+	StructuredPrompt   bool
+	PromptCacheKey     string
 }
 
 type LivePolishClient interface {

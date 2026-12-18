@@ -67,6 +67,12 @@ func (live *livePolish) request(raw string) domain.LivePolishRequest {
 	return domain.LivePolishRequest{Delta: raw}
 }
 
+const (
+	defaultLivePolishMinRecording = 3500 * time.Millisecond
+	defaultLivePolishMinRunes     = 24
+	defaultLivePolishMinInterval  = 1500 * time.Millisecond
+)
+
 func (c *Controller) startLivePolish(ctx context.Context, rec *recordingSession) {
 	client, ok := c.deps.LLM.(domain.LivePolishClient)
 	if !ok || rec.mode != domain.HotkeyPTT || !rec.settings.AutoPolish || !llmConfigured(rec.settings.LLM) {
@@ -81,7 +87,30 @@ func (c *Controller) runLivePolish(ctx context.Context, rec *recordingSession, c
 	defer c.workersWg.Done()
 	live := rec.live
 	var last time.Time
+	var retryTimer *time.Timer
 	var retry <-chan time.Time
+	stopRetry := func() {
+		if retryTimer != nil {
+			retryTimer.Stop()
+			retryTimer = nil
+		}
+		retry = nil
+	}
+	defer stopRetry()
+	scheduleRetry := func(d time.Duration) {
+		if d <= 0 {
+			d = time.Millisecond
+		}
+		stopRetry()
+		retryTimer = time.NewTimer(d)
+		retry = retryTimer.C
+	}
+
+	c.mu.Lock()
+	target, settings := rec.target, rec.settings
+	c.mu.Unlock()
+	resolved := c.resolvePolishStructured(ctx, target, settings)
+
 	var attempted string
 	for {
 		select {
@@ -90,47 +119,54 @@ func (c *Controller) runLivePolish(ctx context.Context, rec *recordingSession, c
 		case <-live.wake:
 		case <-retry:
 		}
-		retry = nil
+		stopRetry()
 		c.mu.Lock()
-		if c.rec != rec || rec.stopping || ctx.Err() != nil {
+		if c.rec != rec || rec.stopping || rec.cancelled || ctx.Err() != nil {
 			c.mu.Unlock()
 			return
 		}
+		now := c.now()
+		elapsed := now.Sub(rec.startedAt)
 		raw := rec.partial.Text
 		previous := live.draft
-		req := live.request(raw)
-		req.Language, req.Instructions = rec.partial.Language, rec.settings.PolishInstructions
-		paused := c.now().Sub(rec.lastSpeechAt)
+		baseReq := live.request(raw)
+		lang := rec.partial.Language
 		config := rec.settings.LLM
 		c.mu.Unlock()
-		if raw == attempted || (req.Delta == "" && req.Replace == "") {
+
+		if raw == attempted || (baseReq.Delta == "" && baseReq.Replace == "") {
 			continue
 		}
-		interval := 850 * time.Millisecond
-		if correctionSignal(req.Delta) {
-			interval = 350 * time.Millisecond
-		} else if count := meaningfulCount(req.Delta); req.Replace == "" && count < 6 && !(previous != "" && req.PrevDraft == "") {
-			if req.PrevDraft != "" || count < 2 {
-				continue
-			}
-			if remaining := 550*time.Millisecond - paused; remaining > 0 {
-				retry = time.After(remaining)
+		if c.livePolishMinRecording > 0 && elapsed < c.livePolishMinRecording {
+			scheduleRetry(c.livePolishMinRecording - elapsed)
+			continue
+		}
+		if c.livePolishMinRunes > 0 && baseReq.Replace == "" {
+			if utf8.RuneCountInString(strings.TrimSpace(baseReq.Delta)) < c.livePolishMinRunes {
 				continue
 			}
 		}
-		if remaining := interval - time.Since(last); remaining > 0 {
-			retry = time.After(remaining)
-			continue
+		if !last.IsZero() && c.livePolishMinInterval > 0 {
+			if remaining := c.livePolishMinInterval - now.Sub(last); remaining > 0 {
+				scheduleRetry(remaining)
+				continue
+			}
 		}
 		if c.liveBudgetReached(ctx, rec) || c.checkEndpoints(ctx, domain.Settings{LLM: config}) != nil {
 			continue
 		}
 		config = c.resolveLLM(ctx, config)
-		if ctx.Err() != nil {
+		c.mu.Lock()
+		aborted := c.rec != rec || rec.stopping || rec.cancelled || ctx.Err() != nil
+		c.mu.Unlock()
+		if aborted {
 			return
 		}
-		last, attempted = time.Now(), raw
+
+		req := resolved.livePolishRequest(baseReq.PrevDraft, baseReq.Delta, baseReq.Replace, lang, target)
+		last, attempted = c.now(), raw
 		text, err := client.PolishLiveDelta(c.observeUsage(ctx, rec, domain.UsageFeatureLivePolish), config, req)
+		last = c.now()
 		text = strings.TrimSpace(domain.StripPolishMarkers(raw, text))
 		if err != nil || !validLiveDraft(req, text) {
 			continue
@@ -142,7 +178,7 @@ func (c *Controller) runLivePolish(ctx context.Context, rec *recordingSession, c
 		oldSpan, newSpan, revised := detectLiveRevision(baseline, text, req.Delta)
 		c.mu.Lock()
 		rest, stillMatches := splitAfterPrefix(rec.partial.Text, raw)
-		if c.rec == rec && !rec.stopping && ctx.Err() == nil && live.draft == previous && stillMatches {
+		if c.rec == rec && !rec.stopping && !rec.cancelled && ctx.Err() == nil && live.draft == previous && stillMatches {
 			live.appliedRaw, live.draft = raw, text
 			if revised {
 				live.seq++
@@ -150,8 +186,10 @@ func (c *Controller) runLivePolish(ctx context.Context, rec *recordingSession, c
 			}
 			c.applyPartialLocked(rec)
 			c.publishLocked()
-			if rest != "" {
-				live.notify()
+			if rest != "" && !rec.stopping && !rec.cancelled && ctx.Err() == nil {
+				if c.livePolishMinRunes <= 0 || utf8.RuneCountInString(strings.TrimSpace(rest)) >= c.livePolishMinRunes {
+					live.notify()
+				}
 			}
 		}
 		c.mu.Unlock()

@@ -1,0 +1,284 @@
+package pipeline
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/profile"
+	"github.com/ybbapp/mypeless/internal/scenes"
+	"github.com/ybbapp/mypeless/internal/stt"
+)
+
+func TestPipelinePromptCachePrefixInvariance(t *testing.T) {
+	dir := t.TempDir()
+	vocab, err := stt.OpenVocabulary(filepath.Join(dir, "vocab.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vocab.SetWord("Mypeless", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := vocab.SetCorrection("威伯", "WebRTC", true); err != nil {
+		t.Fatal(err)
+	}
+
+	prof := profile.NewStore(dir)
+	if err := prof.EnsureInitialized("保留原意和语气，修正口误与标点，技术术语保持准确。", vocab, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "scenes", "dev_agent.md"), []byte("---\napps: [Herdr, Cursor]\nscene: code_comment\ninherit_global: false\n---\n直接输出简洁技术指令。\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "scenes", "feishu.md"), []byte("---\napps: [飞书]\nscene: social_reply\n---\n自然口语回复。\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var captured []domain.PolishRequest
+	client := &fakePolishClient{
+		polish: func(_ context.Context, req domain.PolishRequest) (string, error) {
+			mu.Lock()
+			captured = append(captured, req)
+			mu.Unlock()
+			return "已处理 " + req.Text, nil
+		},
+	}
+
+	var nextTrans domain.Transcription
+	engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+		return nextTrans, nil
+	}}
+	native := &fakeNative{}
+	ctrl, sub := dictationFixture(t, Deps{
+		Audio:      &fakeAudio{},
+		Native:     native,
+		Profile:    prof,
+		Vocabulary: vocab,
+		LLM:        client,
+	}, engine, func(settings *domain.Settings) {
+		settings.AutoPolish = true
+		settings.UseSelectedText = true
+		settings.DisablePolishFastPath = true
+		settings.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost/v1", Model: "gpt-test"}
+	})
+	// Seed chat history so PersonalStyleExamples is populated on Feishu social_reply.
+	if _, err := ctrl.deps.Store.CreateHistory(t.Context(), domain.HistoryEntry{
+		AppName:       "飞书",
+		BundleID:      "com.electron.lark",
+		SceneID:       string(domain.SceneSocialReply),
+		ProcessedText: "好嘞，收到～",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	runDictation := func(app domain.ActiveAppContext, selected string, text, lang string) domain.PolishRequest {
+		t.Helper()
+		native.mu.Lock()
+		native.activeApp = app
+		native.selected = selected
+		native.mu.Unlock()
+		nextTrans = domain.Transcription{Text: text, Language: lang}
+		if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+			t.Fatal(err)
+		}
+		if err := ctrl.StopRecording(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		awaitPhase(t, sub, domain.CapsuleSuccess)
+		mu.Lock()
+		defer mu.Unlock()
+		return captured[len(captured)-1]
+	}
+
+	// 1. Herdr (en, code_comment, SelectedText present, inherit_global: false)
+	req1 := runDictation(domain.ActiveAppContext{AppName: "Herdr", BundleID: "com.herdr.app", WindowTitle: "main.go"}, "old selected code", "replace old selected code with WebRTC client", "en")
+	// 2. Feishu (zh, social_reply, PersonalStyleExamples present, after dictation #1 called Vocabulary.Learn)
+	req2 := runDictation(domain.ActiveAppContext{AppName: "飞书", BundleID: "com.electron.lark", WindowTitle: "研发群"}, "", "嗯明天下午三点在飞书讨论一下 Mypeless 缓存方案", "zh")
+	// 3. Cursor (empty language, RecentContext follow-up, after dictation #2 called Vocabulary.Learn)
+	req3 := runDictation(domain.ActiveAppContext{AppName: "Cursor", BundleID: "com.todesktop.230313mzl4w4u92", WindowTitle: "scenes.go"}, "", "先检查一下缓存前缀有没有发生变化", "")
+	// Explicit extra Learn() updating counts/timestamps in between.
+	if err := vocab.Learn("Mypeless 威伯 Qwen3-ASR", "Mypeless WebRTC Qwen3-ASR"); err != nil {
+		t.Fatal(err)
+	}
+	req4 := runDictation(domain.ActiveAppContext{AppName: "Cursor", BundleID: "com.todesktop.230313mzl4w4u92", WindowTitle: "scenes.go"}, "", "不对，改成先跑单元测试看看", "")
+
+	sys1, usr1 := scenes.BuildPolishPrompt(req1)
+	sys2, usr2 := scenes.BuildPolishPrompt(req2)
+	sys3, _ := scenes.BuildPolishPrompt(req3)
+	sys4, usr4 := scenes.BuildPolishPrompt(req4)
+
+	if tokens := scenes.EstimateTokens(sys1); tokens < 1024 {
+		t.Fatalf("system prompt estimated tokens = %d (< 1024)", tokens)
+	}
+	for idx, s := range []string{sys2, sys3, sys4} {
+		if s != sys1 {
+			t.Fatalf("dictation #%d system prompt diverged from dictation #1", idx+2)
+		}
+	}
+	if req1.PromptCacheKey == "" || req1.PromptCacheKey != req2.PromptCacheKey || req2.PromptCacheKey != req3.PromptCacheKey || req3.PromptCacheKey != req4.PromptCacheKey {
+		t.Fatalf("prompt_cache_key diverged across dictations: %q %q %q %q", req1.PromptCacheKey, req2.PromptCacheKey, req3.PromptCacheKey, req4.PromptCacheKey)
+	}
+	if !strings.Contains(usr1, "Ignore global instructions: true") || !strings.Contains(usr1, "<selected_text>") {
+		t.Fatalf("expected ignore_global and selected_text in usr1: %s", usr1)
+	}
+	if !strings.Contains(usr2, "<personal_style_examples>") {
+		t.Fatalf("expected personal_style_examples in usr2: %s", usr2)
+	}
+	if !strings.Contains(usr4, "<recent_context>") {
+		t.Fatalf("expected recent_context in usr4: %s", usr4)
+	}
+
+	// Explicit vocabulary edit (Pin) MUST update system prompt and cache key.
+	if err := vocab.SetWord("Anthropic", true); err != nil {
+		t.Fatal(err)
+	}
+	reqAfterVocab := runDictation(domain.ActiveAppContext{AppName: "Cursor", BundleID: "com.todesktop.230313mzl4w4u92"}, "", "测试显式更新词库后的缓存键变化", "zh")
+	sysAfterVocab, _ := scenes.BuildPolishPrompt(reqAfterVocab)
+	if sysAfterVocab == sys1 || reqAfterVocab.PromptCacheKey == req1.PromptCacheKey {
+		t.Fatal("explicit vocab.SetWord did not update system prompt and prompt_cache_key")
+	}
+
+	// Explicit polish.md edit MUST update system prompt and cache key.
+	polishPath := filepath.Join(dir, "polish.md")
+	if err := os.WriteFile(polishPath, []byte("全新的全局润色规范：更加精炼。"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(polishPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+	reqAfterPolish := runDictation(domain.ActiveAppContext{AppName: "Cursor", BundleID: "com.todesktop.230313mzl4w4u92"}, "", "测试修改全局文件后的缓存键变化", "zh")
+	sysAfterPolish, _ := scenes.BuildPolishPrompt(reqAfterPolish)
+	if sysAfterPolish == sysAfterVocab || reqAfterPolish.PromptCacheKey == reqAfterVocab.PromptCacheKey {
+		t.Fatal("editing polish.md did not update system prompt and prompt_cache_key")
+	}
+}
+
+func TestVocabularyBatchIdleTimerAndGracefulShutdown(t *testing.T) {
+	t.Run("idle_timer_flushes_pending_batch", func(t *testing.T) {
+		words, err := stt.OpenVocabulary(filepath.Join(t.TempDir(), "vocab.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		vocab := &observedVocabulary{Vocabulary: words, learned: make(chan error, 1)}
+		calls := make(chan domain.CompletionRequest, 4)
+		client := &fakePolishClient{
+			polish: func(context.Context, domain.PolishRequest) (string, error) { return "Alice uses WebRTC daily", nil },
+			complete: func(_ context.Context, req domain.CompletionRequest) (string, error) {
+				calls <- req
+				return `{"terms":["Alice"],"corrections":[{"from":"webrt","to":"WebRTC"}]}`, nil
+			},
+		}
+		engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+			return domain.Transcription{Text: "Alice uses webrt daily"}, nil
+		}}
+		ctrl, sub := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Cursor"}}, Vocabulary: vocab, LLM: client}, engine, func(settings *domain.Settings) {
+			settings.AutoPolish = true
+			settings.LLM = domain.LLMConfig{Provider: "test", BaseURL: "http://localhost/v1", Model: "test-model"}
+		})
+		ctrl.vocabBatchMaxAge = 60 * time.Millisecond
+		if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+			t.Fatal(err)
+		}
+		if err := ctrl.StopRecording(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		awaitPhase(t, sub, domain.CapsuleSuccess)
+
+		req := awaitValue(t, calls)
+		if !strings.Contains(req.Messages[0].Text, "webrt") {
+			t.Fatal(req)
+		}
+		if err := awaitValue(t, vocab.learned); err != nil {
+			t.Fatal(err)
+		}
+		if got := words.PromptGlossary(560); !strings.Contains(got, "Alice") || !strings.Contains(got, "webrt→WebRTC") {
+			t.Fatalf("expected glossary snapshot refreshed after batch commit, got %q", got)
+		}
+	})
+
+	t.Run("stop_discards_single_and_flushes_two_without_leaks", func(t *testing.T) {
+		for _, count := range []int{1, 2} {
+			t.Run(strings.Repeat("x", count), func(t *testing.T) {
+				beforeG := runtime.NumGoroutine()
+				words, err := stt.OpenVocabulary(filepath.Join(t.TempDir(), "vocab.json"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var mu sync.Mutex
+				callCount := 0
+				client := &fakePolishClient{
+					polish: func(context.Context, domain.PolishRequest) (string, error) { return "Alice checks WebRTC", nil },
+					complete: func(_ context.Context, _ domain.CompletionRequest) (string, error) {
+						mu.Lock()
+						callCount++
+						mu.Unlock()
+						return `{"terms":["Alice"],"corrections":[{"from":"webrt","to":"WebRTC"}]}`, nil
+					},
+				}
+				engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+					return domain.Transcription{Text: "Alice checks webrt"}, nil
+				}}
+				ctrl, sub := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Cursor"}}, Vocabulary: words, LLM: client}, engine, func(settings *domain.Settings) {
+					settings.AutoPolish = true
+					settings.LLM = domain.LLMConfig{Provider: "test", BaseURL: "http://localhost/v1", Model: "test-model"}
+				})
+				for range count {
+					if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+						t.Fatal(err)
+					}
+					if err := ctrl.StopRecording(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					awaitPhase(t, sub, domain.CapsuleSuccess)
+				}
+				if err := ctrl.Stop(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				mu.Lock()
+				gotCalls := callCount
+				mu.Unlock()
+				wantCalls := 0
+				if count >= 2 {
+					wantCalls = 1
+				}
+				if gotCalls != wantCalls {
+					t.Fatalf("count=%d: got %d LLM calls on Stop, want %d", count, gotCalls, wantCalls)
+				}
+				if count >= 2 {
+					snap := words.ExportSnapshot()
+					if snap.Terms["alice"].Text != "Alice" {
+						t.Fatalf("expected Alice learned on Stop flush: %+v", snap)
+					}
+				}
+				// Give runtime a moment to settle and verify no goroutine leak.
+				deadline := time.Now().Add(300 * time.Millisecond)
+				for time.Now().Before(deadline) && runtime.NumGoroutine() > beforeG+4 {
+					time.Sleep(10 * time.Millisecond)
+				}
+				if afterG := runtime.NumGoroutine(); afterG > beforeG+4 {
+					t.Fatalf("possible goroutine leak: before=%d after=%d", beforeG, afterG)
+				}
+			})
+		}
+	})
+
+	t.Run("skips_short_unchanged_dictation_signal", func(t *testing.T) {
+		if hasVocabSignal("好的收到", "好的收到") {
+			t.Fatal("short unchanged dictation should not enqueue")
+		}
+		if !hasVocabSignal("webrt", "WebRTC") {
+			t.Fatal("changed dictation should enqueue")
+		}
+		if !hasVocabSignal("今天下午三点在会议室讨论一下下季度方案", "今天下午三点在会议室讨论一下下季度方案") {
+			t.Fatal("unchanged dictation >= 12 runes should enqueue")
+		}
+	})
+}

@@ -82,6 +82,7 @@ func TestPersonalVocabularyDictation(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		vocab.RefreshGlossary()
 		requests := make(chan domain.PolishRequest, 1)
 		client := &fakePolishClient{polish: func(_ context.Context, req domain.PolishRequest) (string, error) {
 			requests <- req
@@ -255,7 +256,7 @@ func TestBackgroundVocabularyAfterInjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	vocab := &observedVocabulary{Vocabulary: words, learned: make(chan error, 1)}
-	started := make(chan domain.CompletionRequest, 1)
+	started := make(chan domain.CompletionRequest, 4)
 	release := make(chan struct{})
 	client := &fakePolishClient{
 		polish: func(context.Context, domain.PolishRequest) (string, error) { return "Alice will check WebRTC", nil },
@@ -277,15 +278,29 @@ func TestBackgroundVocabularyAfterInjection(t *testing.T) {
 		settings.AutoPolish = true
 		settings.LLM = domain.LLMConfig{Provider: "test", BaseURL: "http://localhost/v1", Model: "test-model"}
 	})
-	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
-		t.Fatal(err)
+	runOnce := func() {
+		t.Helper()
+		if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+			t.Fatal(err)
+		}
+		if err := ctrl.StopRecording(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		awaitPhase(t, sub, domain.CapsuleSuccess)
 	}
-	if err := ctrl.StopRecording(t.Context()); err != nil {
-		t.Fatal(err)
+	// First 5 dictations must queue without firing an LLM vocabulary call.
+	for range 5 {
+		runOnce()
 	}
-	awaitPhase(t, sub, domain.CapsuleSuccess)
+	select {
+	case req := <-started:
+		t.Fatalf("unexpected vocabulary LLM call before batch size 6: %+v", req)
+	case <-time.After(40 * time.Millisecond):
+	}
+	// 6th dictation triggers a single merged batch call.
+	runOnce()
 	req := awaitValue(t, started)
-	if len(native.injections) != 1 || len(req.Messages) != 1 || !strings.Contains(req.Messages[0].Text, "Cursor") || !strings.Contains(req.Messages[0].Text, "webrt") || !strings.Contains(req.Messages[0].Text, "WebRTC") {
+	if len(native.injections) != 6 || len(req.Messages) != 1 || !strings.Contains(req.Messages[0].Text, "Cursor") || !strings.Contains(req.Messages[0].Text, "webrt") || !strings.Contains(req.Messages[0].Text, "WebRTC") {
 		t.Fatal(req, native.injections)
 	}
 	if _, found := words.ExportSnapshot().Terms["alice"]; found {
@@ -296,7 +311,7 @@ func TestBackgroundVocabularyAfterInjection(t *testing.T) {
 		t.Fatal(err)
 	}
 	snap := words.ExportSnapshot()
-	if len(snap.Terms) != 2 || snap.Terms["alice"].Text != "Alice" || snap.Corrections["webrt"].Count != 1 {
+	if len(snap.Terms) != 2 || snap.Terms["alice"].Text != "Alice" || snap.Corrections["webrt"].Count != 6 {
 		t.Fatal(snap)
 	}
 }

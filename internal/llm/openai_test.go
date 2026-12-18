@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/scenes"
 )
 
 type memSecrets struct {
@@ -80,23 +81,58 @@ data: [DONE]
 
 func TestPolishLiveDelta(t *testing.T) {
 	prev := strings.Repeat("检查", 80)
+	var livePayload, polishPayload chatCompletionRequest
 	client := NewOpenAIClient(nil, WithHTTPClient(newHandlerClient(func(writer http.ResponseWriter, req *http.Request) {
 		var payload chatCompletionRequest
 		if err := json.NewDecoder(req.Body).Decode(&payload); err != nil {
 			t.Fatal(err)
 		}
+		if payload.Stream {
+			polishPayload = payload
+			writer.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(writer, "data: {\"choices\":[{\"delta\":{\"content\":\"检查，然后看日志。\"}}]}\n\ndata: [DONE]\n\n")
+			return
+		}
+		livePayload = payload
 		thinking, set := payload.Template["enable_thinking"]
 		if !set || thinking || payload.Temperature == nil || *payload.Temperature != 0 || payload.MaxTokens != 213 || payload.Stream {
 			t.Fatalf("unexpected payload: %+v", payload)
 		}
-		if len(payload.Messages) != 2 || !strings.Contains(payload.Messages[0].Content, "后天上午十点") || payload.Messages[1].Content != "上一稿："+prev+"\n新增：然后看日志" {
+		if len(payload.Messages) != 2 || !strings.Contains(payload.Messages[0].Content, "后天上午十点") || !strings.Contains(payload.Messages[1].Content, "上一稿："+prev+"\n新增：然后看日志") {
 			t.Fatal(payload.Messages)
 		}
 		fmt.Fprint(writer, `{"choices":[{"message":{"content":"<think>hidden</think> 检查，然后看日志。 "}}]}`)
 	})))
-	text, err := client.PolishLiveDelta(t.Context(), domain.LLMConfig{Provider: "omlx", BaseURL: "http://localhost:42001/v1", Model: "test"}, domain.LivePolishRequest{PrevDraft: prev, Delta: "然后看日志"})
+	cfg := domain.LLMConfig{Provider: "omlx", BaseURL: "http://localhost:42001/v1", Model: "test"}
+	sharedRules := []domain.PolishSceneRule{{ID: "scenes/code_comment.md", SceneID: "code_comment", Body: "保留代码标识符。"}}
+	text, err := client.PolishLiveDelta(t.Context(), cfg, domain.LivePolishRequest{
+		PrevDraft:          prev,
+		Delta:              "然后看日志",
+		StructuredPrompt:   true,
+		GlobalInstructions: "保持简洁。",
+		Glossary:           "个人词库与纠错偏好：Mypeless",
+		StaticSceneRules:   sharedRules,
+		Scene:              scenes.DefaultScene(),
+	})
 	if err != nil || text != "检查，然后看日志。" {
 		t.Fatal(text, err)
+	}
+	_, err = client.PolishStream(t.Context(), cfg, domain.PolishRequest{
+		Text:               prev + "然后看日志",
+		StructuredPrompt:   true,
+		GlobalInstructions: "保持简洁。",
+		Glossary:           "个人词库与纠错偏好：Mypeless",
+		StaticSceneRules:   sharedRules,
+		Scene:              scenes.DefaultScene(),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if livePayload.PromptCacheKey == "" || livePayload.PromptCacheKey != polishPayload.PromptCacheKey {
+		t.Fatalf("live key %q != polish key %q", livePayload.PromptCacheKey, polishPayload.PromptCacheKey)
+	}
+	if livePayload.Messages[0].Content != polishPayload.Messages[0].Content {
+		t.Fatal("PolishLiveDelta and PolishStream system prompts are not byte-identical")
 	}
 }
 
@@ -250,7 +286,7 @@ func TestOpenAIClientPolishTranslateCompleteModelsAndTestConnection(t *testing.T
 			w.Header().Set("Content-Type", "application/json")
 			last := req.Messages[len(req.Messages)-1].Content
 			respText := "polished: " + last
-			if strings.Contains(req.Messages[0].Content, "translator") {
+			if strings.Contains(req.Messages[0].Content, "precise, natural translator") {
 				respText = "你好，世界"
 			} else if req.MaxTokens == 1 {
 				respText = "ok"
@@ -482,5 +518,96 @@ func TestOpenAIFailedZeroTokenSkipsUsageEmit(t *testing.T) {
 	}
 	if len(calls) != 0 {
 		t.Fatalf("expected 0 emitted usage events on 0-token failure, got %+v", calls)
+	}
+}
+
+func TestPromptCacheKeyPassthroughAndFallback(t *testing.T) {
+	for _, status := range []int{http.StatusBadRequest, http.StatusUnprocessableEntity} {
+		t.Run(fmt.Sprintf("downgrade_%d", status), func(t *testing.T) {
+			var receivedKeys []string
+			client := NewOpenAIClient(nil, WithHTTPClient(newHandlerClient(func(w http.ResponseWriter, r *http.Request) {
+				var payload chatCompletionRequest
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Fatal(err)
+				}
+				receivedKeys = append(receivedKeys, payload.PromptCacheKey)
+				if payload.PromptCacheKey != "" {
+					w.WriteHeader(status)
+					fmt.Fprint(w, `{"error":{"message":"unknown field: prompt_cache_key"}}`)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"choices":[{"message":{"content":"polished ok"}}],"usage":{"prompt_tokens":1400,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":1280}}}`)
+			})))
+
+			cfg := domain.LLMConfig{Provider: "compatible", BaseURL: "http://localhost:9001/v1", Model: "strict-model"}
+			var calls []domain.LLMCallUsage
+			ctx := domain.WithLLMUsageObserver(t.Context(), func(call domain.LLMCallUsage) { calls = append(calls, call) })
+
+			// First call sends prompt_cache_key -> gets 400/422 -> retries without it and remembers.
+			out, err := client.Polish(ctx, cfg, domain.PolishRequest{Text: "first"})
+			if err != nil || out != "polished ok" {
+				t.Fatalf("first call: out=%q err=%v", out, err)
+			}
+			// Second call to the same baseURL+model must immediately skip prompt_cache_key (only 1 HTTP request).
+			out, err = client.Polish(ctx, cfg, domain.PolishRequest{Text: "second"})
+			if err != nil || out != "polished ok" {
+				t.Fatalf("second call: out=%q err=%v", out, err)
+			}
+
+			if len(receivedKeys) != 3 {
+				t.Fatalf("expected 3 HTTP attempts (fail + retry + skipped), got %d: %v", len(receivedKeys), receivedKeys)
+			}
+			if !strings.HasPrefix(receivedKeys[0], "mypeless:polish:v1:") || receivedKeys[1] != "" || receivedKeys[2] != "" {
+				t.Fatalf("unexpected received prompt_cache_key sequence: %v", receivedKeys)
+			}
+			if len(calls) != 2 || calls[0].CacheReadTokens != 1280 || calls[1].CacheReadTokens != 1280 {
+				t.Fatalf("expected cached_tokens=1280 on both calls, got %+v", calls)
+			}
+
+			// A different model on the same endpoint still tries prompt_cache_key independently.
+			otherModelCfg := cfg
+			otherModelCfg.Model = "other-model"
+			if _, err := client.Polish(ctx, otherModelCfg, domain.PolishRequest{Text: "third"}); err != nil {
+				t.Fatalf("other model call: %v", err)
+			}
+			if len(receivedKeys) != 5 || !strings.HasPrefix(receivedKeys[3], "mypeless:polish:v1:") || receivedKeys[4] != "" {
+				t.Fatalf("expected separate model tracking, got %v", receivedKeys)
+			}
+		})
+	}
+}
+
+func TestPromptCacheKeyConsistentAcrossPolishStream(t *testing.T) {
+	var seenKeys []string
+	var seenSystems []string
+	client := NewOpenAIClient(nil, WithHTTPClient(newHandlerClient(func(w http.ResponseWriter, r *http.Request) {
+		var payload chatCompletionRequest
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		seenKeys = append(seenKeys, payload.PromptCacheKey)
+		seenSystems = append(seenSystems, payload.Messages[0].Content)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":1400,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":1200}}}\n\ndata: [DONE]\n\n")
+	})))
+
+	cfg := domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost:9002/v1", Model: "gpt-cache-test"}
+	var calls []domain.LLMCallUsage
+	ctx := domain.WithLLMUsageObserver(t.Context(), func(call domain.LLMCallUsage) { calls = append(calls, call) })
+
+	for _, req := range []domain.PolishRequest{
+		{StructuredPrompt: true, GlobalInstructions: "保持自然。", Glossary: "个人词库与纠错偏好：Mypeless", App: domain.ActiveAppContext{AppName: "Herdr"}, Language: "en", Text: "first"},
+		{StructuredPrompt: true, GlobalInstructions: "保持自然。", Glossary: "个人词库与纠错偏好：Mypeless", App: domain.ActiveAppContext{AppName: "飞书"}, Language: "zh", Text: "second"},
+	} {
+		if _, err := client.PolishStream(ctx, cfg, req, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(seenKeys) != 2 || seenKeys[0] == "" || seenKeys[0] != seenKeys[1] || seenSystems[0] != seenSystems[1] {
+		t.Fatalf("expected identical prompt_cache_key and system prompt, keys=%v", seenKeys)
+	}
+	if len(calls) != 2 || calls[0].CacheReadTokens != 1200 || calls[1].CacheReadTokens != 1200 {
+		t.Fatalf("expected cached_tokens=1200, got %+v", calls)
 	}
 }

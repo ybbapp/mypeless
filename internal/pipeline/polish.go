@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 	"time"
@@ -103,17 +104,149 @@ type polishAttempt struct {
 
 var errNoDictationModel = errors.New("no dictation AI model available")
 
-func (c *Controller) withGlossary(instructions string) string {
+const polishGlossaryLimit = 560
+
+type resolvedPolish struct {
+	scene              domain.Scene
+	instructions       string
+	globalInstructions string
+	glossary           string
+	staticSceneRules   []domain.PolishSceneRule
+	activeRuleID       string
+	activeRuleOverflow string
+	ignoreGlobal       bool
+}
+
+func (c *Controller) promptGlossary() string {
 	if vocab, ok := c.deps.Vocabulary.(interface{ PromptGlossary(int) string }); ok {
-		if glossary := vocab.PromptGlossary(400); glossary != "" {
-			return joinInstructions(instructions, glossary)
-		}
+		return vocab.PromptGlossary(polishGlossaryLimit)
+	}
+	return ""
+}
+
+func (c *Controller) withGlossary(instructions string) string {
+	if glossary := c.promptGlossary(); glossary != "" {
+		return joinInstructions(instructions, glossary)
 	}
 	return instructions
 }
 
+func (c *Controller) resolvePolishStructured(ctx context.Context, target domain.ActiveAppContext, settings domain.Settings) resolvedPolish {
+	var sceneList []domain.Scene
+	var styleRules []domain.AppStyleRule
+	if c.deps.Store != nil {
+		sceneList, _ = c.deps.Store.ListScenes(ctx)
+		styleRules, _ = c.deps.Store.ListAppStyleRules(ctx)
+	}
+
+	var out resolvedPolish
+	if c.deps.Profile != nil {
+		res := c.deps.Profile.ResolvePolishStructured(target, settings.DefaultSceneID, sceneList, styleRules, settings.ContextAdaptation)
+		out.scene = res.Scene
+		out.staticSceneRules = append(out.staticSceneRules, res.StaticRules...)
+		out.activeRuleID = res.ActiveRuleID
+		out.activeRuleOverflow = strings.TrimSpace(res.Extra)
+		out.ignoreGlobal = res.IgnoreGlobal
+		out.globalInstructions = strings.TrimSpace(res.Global)
+		if out.globalInstructions == "" {
+			out.globalInstructions = strings.TrimSpace(settings.PolishInstructions)
+		}
+		out.instructions = res.Instructions
+		if res.Source == "" {
+			out.instructions = joinInstructions(settings.PolishInstructions, out.instructions)
+		}
+	} else {
+		scene, extra := scenes.Resolve(target, settings.DefaultSceneID, sceneList, styleRules, settings.ContextAdaptation)
+		out.scene = scene
+		out.globalInstructions = strings.TrimSpace(settings.PolishInstructions)
+		out.activeRuleOverflow = strings.TrimSpace(extra)
+		out.instructions = joinInstructions(settings.PolishInstructions, extra)
+	}
+
+	// Include custom non-builtin scenes and enabled DB app style rules in Tier 1
+	// so switching across apps or custom scenes keeps the system prompt prefix stable.
+	for _, s := range sceneList {
+		if s.Builtin || strings.TrimSpace(s.ID) == "" || strings.TrimSpace(s.Prompt) == "" {
+			continue
+		}
+		out.staticSceneRules = append(out.staticSceneRules, domain.PolishSceneRule{
+			ID:            "scene:" + strings.TrimSpace(s.ID),
+			SceneID:       strings.TrimSpace(s.ID),
+			Body:          strings.TrimSpace(s.Prompt),
+			InheritGlobal: true,
+		})
+	}
+	for _, r := range styleRules {
+		body := strings.TrimSpace(r.Instructions)
+		if !r.Enabled || body == "" {
+			continue
+		}
+		ruleID := fmt.Sprintf("apprule:%d", r.ID)
+		out.staticSceneRules = append(out.staticSceneRules, domain.PolishSceneRule{
+			ID:            ruleID,
+			SceneID:       strings.TrimSpace(r.SceneID),
+			Body:          body,
+			InheritGlobal: true,
+		})
+		if out.activeRuleID == "" && out.activeRuleOverflow != "" && out.activeRuleOverflow == body {
+			out.activeRuleID = ruleID
+			out.activeRuleOverflow = ""
+		}
+	}
+
+	out.glossary = c.promptGlossary()
+	if out.glossary != "" {
+		out.instructions = joinInstructions(out.instructions, out.glossary)
+	}
+	return out
+}
+
+func (r resolvedPolish) polishRequest(text, language string, target domain.ActiveAppContext) domain.PolishRequest {
+	req := domain.PolishRequest{
+		Text:               text,
+		Language:           language,
+		Scene:              r.scene,
+		App:                target,
+		Instructions:       r.instructions,
+		GlobalInstructions: r.globalInstructions,
+		Glossary:           r.glossary,
+		StaticSceneRules:   r.staticSceneRules,
+		ActiveRuleID:       r.activeRuleID,
+		ActiveRuleOverflow: r.activeRuleOverflow,
+		IgnoreGlobal:       r.ignoreGlobal,
+		StructuredPrompt:   true,
+	}
+	sys, _ := scenes.BuildPolishPrompt(req)
+	req.PromptCacheKey = scenes.PromptCacheKey(sys)
+	return req
+}
+
+func (r resolvedPolish) livePolishRequest(prevDraft, delta, replace, language string, target domain.ActiveAppContext) domain.LivePolishRequest {
+	req := domain.LivePolishRequest{
+		PrevDraft:          prevDraft,
+		Delta:              delta,
+		Replace:            replace,
+		Language:           language,
+		Instructions:       r.instructions,
+		Scene:              r.scene,
+		App:                target,
+		GlobalInstructions: r.globalInstructions,
+		Glossary:           r.glossary,
+		StaticSceneRules:   r.staticSceneRules,
+		ActiveRuleID:       r.activeRuleID,
+		ActiveRuleOverflow: r.activeRuleOverflow,
+		IgnoreGlobal:       r.ignoreGlobal,
+		StructuredPrompt:   true,
+	}
+	sys, _ := scenes.BuildLivePolishPrompt(req)
+	req.PromptCacheKey = scenes.PromptCacheKey(sys)
+	return req
+}
+
 func (c *Controller) polishDictation(ctx context.Context, procGen uint64, config domain.LLMConfig, req domain.PolishRequest) (string, bool, error) {
-	req.Instructions = c.withGlossary(req.Instructions)
+	if !req.StructuredPrompt {
+		req.Instructions = c.withGlossary(req.Instructions)
+	}
 	return c.runDictationAI(ctx, procGen, config, true, func(ctx context.Context, config domain.LLMConfig, onDelta func(string)) (string, error) {
 		if streaming, ok := c.deps.LLM.(domain.StreamingLLMClient); ok {
 			return streaming.PolishStream(ctx, config, req, onDelta)

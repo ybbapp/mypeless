@@ -68,8 +68,15 @@ type Controller struct {
 	successResetDelay    time.Duration
 	errorResetDelay      time.Duration
 	cancelResetDelay     time.Duration
-	silenceAutoStopDelay time.Duration
-	silenceKeyGuardDelay time.Duration
+	silenceAutoStopDelay   time.Duration
+	silenceKeyGuardDelay   time.Duration
+	livePolishMinRecording time.Duration
+	livePolishMinRunes     int
+	livePolishMinInterval  time.Duration
+	vocabBatchSize         int
+	vocabBatchMaxAge       time.Duration
+	vocabBatchFlushOnStop  int
+	vocabBatch             vocabBatcher
 
 	mu         sync.Mutex
 	snapshot   domain.AppSnapshot
@@ -161,8 +168,14 @@ func NewController(deps Deps, options ...Option) *Controller {
 		successResetDelay:    resetDelay,
 		errorResetDelay:      errorDelay,
 		cancelResetDelay:     cancelDelay,
-		silenceAutoStopDelay: silenceDelay,
-		silenceKeyGuardDelay: keyGuardDelay,
+		silenceAutoStopDelay:   silenceDelay,
+		silenceKeyGuardDelay:   keyGuardDelay,
+		livePolishMinRecording: defaultLivePolishMinRecording,
+		livePolishMinRunes:     defaultLivePolishMinRunes,
+		livePolishMinInterval:  defaultLivePolishMinInterval,
+		vocabBatchSize:         defaultVocabBatchSize,
+		vocabBatchMaxAge:       defaultVocabBatchMaxAge,
+		vocabBatchFlushOnStop:  defaultVocabFlushOnStop,
 		snapshot: domain.AppSnapshot{
 			Revision: 1,
 			Settings: cloneSettings(settings),
@@ -202,6 +215,7 @@ func (c *Controller) Start(ctx context.Context) error {
 	c.mu.Lock()
 	c.stopped = false
 	c.mu.Unlock()
+	c.reopenVocabBatcher()
 	if _, ok := c.deps.Hotkeys.(domain.HotkeyListener); ok && !c.running {
 		c.workersWg.Add(1)
 		go c.watchHotkeys(c.lifeCtx)
@@ -348,6 +362,7 @@ func (c *Controller) Stop(ctx context.Context) error {
 	c.syncRunning = false
 	c.stopping = true
 	c.lifeStop()
+	pendingVocab := c.closeVocabBatcher()
 	c.mu.Lock()
 	c.stopped = true
 	c.cancelTrialLocked()
@@ -368,6 +383,7 @@ func (c *Controller) Stop(ctx context.Context) error {
 		}
 		c.hotkeyWg.Wait()
 		c.workersWg.Wait()
+		c.flushVocabOnStop(ctx, pendingVocab)
 		c.lifeMu.Lock()
 		c.stopping = false
 		c.lifeMu.Unlock()

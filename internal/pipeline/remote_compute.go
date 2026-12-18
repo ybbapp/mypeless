@@ -89,7 +89,8 @@ func (c *Controller) RemoteCompute(ctx context.Context, req domain.ComputeReques
 		return result, domain.ErrNoSpeech
 	}
 	result.FinalText = result.RawText
-	scene, instructions := c.resolvePolish(ctx, target, settings)
+	resolved := c.resolvePolishStructured(ctx, target, settings)
+	scene, instructions := resolved.scene, resolved.instructions
 	result.Scene = scene.ID
 	rec := &recordingSession{settings: settings, target: target, mode: entry.Mode}
 	defer c.finishUsage(rec, 0)
@@ -108,7 +109,7 @@ func (c *Controller) RemoteCompute(ctx context.Context, req domain.ComputeReques
 		}
 		config := c.resolveLLM(ctx, settings.LLM)
 		if config.Model != "" {
-			polish := domain.PolishRequest{Text: result.RawText, Language: entry.Language, Scene: scene, App: target, Instructions: c.withGlossary(instructions)}
+			polish := resolved.polishRequest(result.RawText, entry.Language, target)
 			if settings.ContextAdaptation && scene.Kind == domain.SceneSocialReply {
 				polish.PersonalStyleExamples = c.styleExamples(ctx, target)
 			}

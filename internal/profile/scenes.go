@@ -2,6 +2,7 @@ package profile
 
 import (
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -105,7 +106,21 @@ func (entry rule) match(app domain.ActiveAppContext, scene domain.Scene) int {
 	return 0
 }
 
-func (store *Store) ResolvePolish(app domain.ActiveAppContext, defaultSceneID string, builtinScenes []domain.Scene, dbRules []domain.AppStyleRule, contextAdaptation bool) (domain.Scene, string, string) {
+// PolishResolution separates cache-stable Tier 1 rules from per-request active
+// selection while retaining the legacy combined Instructions string.
+type PolishResolution struct {
+	Scene          domain.Scene
+	Global         string
+	StaticRules    []domain.PolishSceneRule
+	ActiveRuleID   string
+	ActiveRuleBody string
+	Extra          string
+	IgnoreGlobal   bool
+	Source         string
+	Instructions   string
+}
+
+func (store *Store) ResolvePolishStructured(app domain.ActiveAppContext, defaultSceneID string, builtinScenes []domain.Scene, dbRules []domain.AppStyleRule, contextAdaptation bool) PolishResolution {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	_ = store.reload()
@@ -118,22 +133,56 @@ func (store *Store) ResolvePolish(app domain.ActiveAppContext, defaultSceneID st
 			best, chosen = rank, entry
 		}
 	}
-	global, source := store.global, ""
+	staticRules := make([]domain.PolishSceneRule, 0, len(store.rules))
+	for _, entry := range store.rules {
+		body := strings.TrimSpace(entry.body)
+		if body == "" {
+			continue
+		}
+		staticRules = append(staticRules, domain.PolishSceneRule{
+			ID:            "scenes/" + entry.name,
+			SceneID:       entry.scene,
+			Body:          body,
+			InheritGlobal: entry.inherit,
+		})
+	}
+	slices.SortFunc(staticRules, func(left, right domain.PolishSceneRule) int {
+		return strings.Compare(left.ID, right.ID)
+	})
+
+	res := PolishResolution{
+		Scene:       scene,
+		Global:      store.global,
+		StaticRules: staticRules,
+		Extra:       extra,
+	}
+	global := store.global
 	if global != "" {
-		source = "polish.md"
+		res.Source = "polish.md"
 	}
 	if best > 0 {
-		source = "scenes/" + chosen.name
+		res.Source = "scenes/" + chosen.name
+		res.ActiveRuleID = res.Source
+		res.ActiveRuleBody = strings.TrimSpace(chosen.body)
 		if !chosen.inherit {
 			global = ""
+			res.IgnoreGlobal = true
 		}
 		if best > 1 {
 			extra = ""
+			res.Extra = ""
 			if chosen.scene != "" {
 				scene, _ = scenes.Resolve(app, chosen.scene, builtinScenes, nil, false)
+				res.Scene = scene
 			}
 		}
 		extra = strings.TrimSpace(extra + "\n\n" + chosen.body)
 	}
-	return scene, strings.TrimSpace(global + "\n\n" + extra), source
+	res.Instructions = strings.TrimSpace(global + "\n\n" + extra)
+	return res
+}
+
+func (store *Store) ResolvePolish(app domain.ActiveAppContext, defaultSceneID string, builtinScenes []domain.Scene, dbRules []domain.AppStyleRule, contextAdaptation bool) (domain.Scene, string, string) {
+	res := store.ResolvePolishStructured(app, defaultSceneID, builtinScenes, dbRules, contextAdaptation)
+	return res.Scene, res.Instructions, res.Source
 }

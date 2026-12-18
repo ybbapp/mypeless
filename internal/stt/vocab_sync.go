@@ -93,7 +93,12 @@ func OpenVocabulary(path string) (*Vocabulary, error) {
 	if file.LocalDeviceID == "" {
 		file.LocalDeviceID = uuid.NewString()
 	}
-	return &Vocabulary{path: path, state: file.VocabularySnapshot, deviceID: file.LocalDeviceID}, nil
+	return &Vocabulary{
+		path:         path,
+		state:        file.VocabularySnapshot,
+		glossarySnap: file.VocabularySnapshot.clone(),
+		deviceID:     file.LocalDeviceID,
+	}, nil
 }
 
 func writeVocabulary(path string, data localVocabulary) error {
@@ -233,7 +238,11 @@ func (v *Vocabulary) ImportAndMerge(other VocabularySnapshot) error {
 	if !next.Merge(other) && !v.dirty {
 		return nil
 	}
-	return v.save(next)
+	if err := v.save(next); err != nil {
+		return err
+	}
+	v.refreshGlossaryLocked()
+	return nil
 }
 
 func (v *Vocabulary) SyncFile(sharedPath string) error {
