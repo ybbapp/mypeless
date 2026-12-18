@@ -11,13 +11,20 @@
 		A10000020000000000000001 /* WatchViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000020000000000000001 /* WatchViewModel.swift */; };
 		A10000030000000000000001 /* WatchFaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000030000000000000001 /* WatchFaceView.swift */; };
 		A10000040000000000000001 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000040000000000000001 /* SettingsView.swift */; };
-		A10000050000000000000001 /* WatchSettingsStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000050000000000000001 /* WatchSettingsStore.swift */; };
+		A10000050000000000000001 /* WatchDeviceStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000050000000000000001 /* WatchDeviceStore.swift */; };
 		A10000060000000000000001 /* MacDictateClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000060000000000000001 /* MacDictateClient.swift */; };
 		A10000070000000000000001 /* BonjourMacBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000070000000000000001 /* BonjourMacBrowser.swift */; };
 		A10000080000000000000001 /* AudioCaptureService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000080000000000000001 /* AudioCaptureService.swift */; };
 		A10000090000000000000001 /* WristDictationStateMachine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000090000000000000001 /* WristDictationStateMachine.swift */; };
 		A100000A0000000000000001 /* PairingAuth.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000A0000000000000001 /* PairingAuth.swift */; };
 		A100000B0000000000000001 /* AudioPCM.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000B0000000000000001 /* AudioPCM.swift */; };
+		A100000D0000000000000001 /* DeviceProbeEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000D0000000000000001 /* DeviceProbeEngine.swift */; };
+		A100000E0000000000000001 /* WatchConnectivityClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000E0000000000000001 /* WatchConnectivityClient.swift */; };
+		A100000F0000000000000001 /* DeviceSwitcherView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B100000F0000000000000001 /* DeviceSwitcherView.swift */; };
+		A10000100000000000000001 /* SyncedDevice.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000100000000000000001 /* SyncedDevice.swift */; };
+		A10000110000000000000001 /* DeviceMerger.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000110000000000000001 /* DeviceMerger.swift */; };
+		A10000120000000000000001 /* RouteVerifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000120000000000000001 /* RouteVerifier.swift */; };
+		A10000130000000000000001 /* DeviceProbeCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000130000000000000001 /* DeviceProbeCore.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -26,7 +33,7 @@
 		B10000020000000000000001 /* WatchViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchViewModel.swift; sourceTree = "<group>"; };
 		B10000030000000000000001 /* WatchFaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchFaceView.swift; sourceTree = "<group>"; };
 		B10000040000000000000001 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
-		B10000050000000000000001 /* WatchSettingsStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchSettingsStore.swift; sourceTree = "<group>"; };
+		B10000050000000000000001 /* WatchDeviceStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchDeviceStore.swift; sourceTree = "<group>"; };
 		B10000060000000000000001 /* MacDictateClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacDictateClient.swift; sourceTree = "<group>"; };
 		B10000070000000000000001 /* BonjourMacBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BonjourMacBrowser.swift; sourceTree = "<group>"; };
 		B10000080000000000000001 /* AudioCaptureService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioCaptureService.swift; sourceTree = "<group>"; };
@@ -34,6 +41,13 @@
 		B100000A0000000000000001 /* PairingAuth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingAuth.swift; sourceTree = "<group>"; };
 		B100000B0000000000000001 /* AudioPCM.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioPCM.swift; sourceTree = "<group>"; };
 		B100000C0000000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		B100000D0000000000000001 /* DeviceProbeEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceProbeEngine.swift; sourceTree = "<group>"; };
+		B100000E0000000000000001 /* WatchConnectivityClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchConnectivityClient.swift; sourceTree = "<group>"; };
+		B100000F0000000000000001 /* DeviceSwitcherView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceSwitcherView.swift; sourceTree = "<group>"; };
+		B10000100000000000000001 /* SyncedDevice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncedDevice.swift; sourceTree = "<group>"; };
+		B10000110000000000000001 /* DeviceMerger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceMerger.swift; sourceTree = "<group>"; };
+		B10000120000000000000001 /* RouteVerifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RouteVerifier.swift; sourceTree = "<group>"; };
+		B10000130000000000000001 /* DeviceProbeCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceProbeCore.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -72,7 +86,10 @@
 				B10000020000000000000001 /* WatchViewModel.swift */,
 				B10000030000000000000001 /* WatchFaceView.swift */,
 				B10000040000000000000001 /* SettingsView.swift */,
-				B10000050000000000000001 /* WatchSettingsStore.swift */,
+				B100000F0000000000000001 /* DeviceSwitcherView.swift */,
+				B10000050000000000000001 /* WatchDeviceStore.swift */,
+				B100000D0000000000000001 /* DeviceProbeEngine.swift */,
+				B100000E0000000000000001 /* WatchConnectivityClient.swift */,
 				B10000060000000000000001 /* MacDictateClient.swift */,
 				B10000070000000000000001 /* BonjourMacBrowser.swift */,
 				B10000080000000000000001 /* AudioCaptureService.swift */,
@@ -86,6 +103,10 @@
 				B10000090000000000000001 /* WristDictationStateMachine.swift */,
 				B100000A0000000000000001 /* PairingAuth.swift */,
 				B100000B0000000000000001 /* AudioPCM.swift */,
+				B10000100000000000000001 /* SyncedDevice.swift */,
+				B10000110000000000000001 /* DeviceMerger.swift */,
+				B10000120000000000000001 /* RouteVerifier.swift */,
+				B10000130000000000000001 /* DeviceProbeCore.swift */,
 			);
 			path = Core;
 			sourceTree = "<group>";
@@ -173,13 +194,20 @@
 				A10000020000000000000001 /* WatchViewModel.swift in Sources */,
 				A10000030000000000000001 /* WatchFaceView.swift in Sources */,
 				A10000040000000000000001 /* SettingsView.swift in Sources */,
-				A10000050000000000000001 /* WatchSettingsStore.swift in Sources */,
+				A100000F0000000000000001 /* DeviceSwitcherView.swift in Sources */,
+				A10000050000000000000001 /* WatchDeviceStore.swift in Sources */,
+				A100000D0000000000000001 /* DeviceProbeEngine.swift in Sources */,
+				A100000E0000000000000001 /* WatchConnectivityClient.swift in Sources */,
 				A10000060000000000000001 /* MacDictateClient.swift in Sources */,
 				A10000070000000000000001 /* BonjourMacBrowser.swift in Sources */,
 				A10000080000000000000001 /* AudioCaptureService.swift in Sources */,
 				A10000090000000000000001 /* WristDictationStateMachine.swift in Sources */,
 				A100000A0000000000000001 /* PairingAuth.swift in Sources */,
 				A100000B0000000000000001 /* AudioPCM.swift in Sources */,
+				A10000100000000000000001 /* SyncedDevice.swift in Sources */,
+				A10000110000000000000001 /* DeviceMerger.swift in Sources */,
+				A10000120000000000000001 /* RouteVerifier.swift in Sources */,
+				A10000130000000000000001 /* DeviceProbeCore.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -8,45 +8,113 @@ import WatchKit
 
 @MainActor
 final class WatchViewModel: ObservableObject {
-    @Published var settings = WatchSettingsStore()
+    @Published var store = WatchDeviceStore()
+    @Published var probeEngine = DeviceProbeEngine()
     @Published var bonjour = BonjourMacBrowser()
+    @Published var connectivity = WatchConnectivityClient()
 
     @Published private(set) var phase: DictationPhase = .idle
     @Published private(set) var waveform = WaveformLevels(barCount: 9)
     @Published private(set) var elapsedSeconds: Int = 0
-    @Published private(set) var macReachable = false
-    @Published private(set) var macStatusText = "未连接 Mac"
     @Published private(set) var isTestingConnection = false
     @Published var connectionFeedback: String?
-    @Published var selectedPage: Int = 0
+    @Published var connectionSucceeded = false
+    @Published var isSwitcherPresented = false
+    @Published var isSettingsPresented = false
+
+    @Published var manualHost = ""
+    @Published var manualPortText = "19421"
+    @Published var manualName = ""
+    @Published var manualPairingInput = ""
 
     private var machine = WristDictationStateMachine()
     private let audio = AudioCaptureService()
     private let client = MacDictateClient()
     private var tickTask: Task<Void, Never>?
-    private var pingTask: Task<Void, Never>?
     private var wasWristActive = false
-    private var settingsCancellable: AnyCancellable?
-    private var bonjourCancellable: AnyCancellable?
+    private var didSetupCallbacks = false
+    private var switcherOrderSnapshot: [String] = []
+    private var cancellables = Set<AnyCancellable>()
 
     init() {
-        settingsCancellable = settings.objectWillChange.sink { [weak self] _ in
-            self?.objectWillChange.send()
-        }
-        bonjourCancellable = bonjour.objectWillChange.sink { [weak self] _ in
-            self?.objectWillChange.send()
-        }
+        store.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        probeEngine.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        bonjour.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        connectivity.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
         startTickLoop()
     }
 
     deinit {
         tickTask?.cancel()
-        pingTask?.cancel()
+    }
+
+    var selectedDevice: SyncedMacDevice? {
+        store.selectedDevice
+    }
+
+    var switcherDevices: [SyncedMacDevice] {
+        DeviceMerger.sortForSwitcher(
+            store.devices,
+            probeStates: probeEngine.probeStates,
+            preserveOrderIDs: switcherOrderSnapshot
+        )
+    }
+
+    var capsuleText: String {
+        guard let device = selectedDevice else {
+            return "从 iPhone 同步"
+        }
+        let state = probeEngine.state(for: device.id)
+        switch state.status {
+        case .online(_, _, let remoteEnabled, let injectEnabled, _):
+            if remoteEnabled && injectEnabled {
+                return device.shortDisplayName
+            }
+            return "\(device.shortDisplayName) · \(state.permissionShortText)"
+        case .offline(let reason):
+            return "\(device.shortDisplayName) · \(reason)"
+        case .unknown, .probing:
+            return device.shortDisplayName
+        }
+    }
+
+    var capsuleDotColor: Color? {
+        guard let device = selectedDevice else {
+            return nil
+        }
+        let state = probeEngine.state(for: device.id)
+        switch state.status {
+        case .online(_, _, let remoteEnabled, let injectEnabled, _):
+            return (remoteEnabled && injectEnabled) ? .green : .orange
+        case .offline:
+            return .gray
+        case .unknown, .probing:
+            return .white.opacity(0.4)
+        }
+    }
+
+    var isSelectedDeviceOffline: Bool {
+        guard let device = selectedDevice else { return false }
+        return probeEngine.state(for: device.id).isOffline
+    }
+
+    var syncHintText: String? {
+        connectivity.syncFeedback
     }
 
     func handleAppearance() {
+        setupCallbacksIfNeeded()
+        connectivity.activate()
         bonjour.start()
-        refreshConnectionStatus()
+        probeAll(force: false)
     }
 
     func handleWristStateChanged(scenePhase: ScenePhase, isLuminanceReduced: Bool) {
@@ -54,10 +122,13 @@ final class WatchViewModel: ObservableObject {
         defer { wasWristActive = isWristUp }
 
         if isWristUp && !wasWristActive {
-            refreshConnectionStatus()
-            // Do not auto-record while user is configuring Settings.
-            guard selectedPage == 0 else { return }
-            let effects = machine.handle(.wristRaised(at: Date(), autoRecordEnabled: settings.autoRecordOnRaise))
+            // Wake straight into the last selected device; refresh silently in background.
+            probeAll(force: false)
+            if !store.hasDevices {
+                connectivity.requestSync()
+            }
+            guard !isSwitcherPresented && !isSettingsPresented else { return }
+            let effects = machine.handle(.wristRaised(at: Date(), autoRecordEnabled: store.autoRecordOnRaise))
             apply(effects)
         } else if !isWristUp && wasWristActive {
             let effects = machine.handle(.wristLowered(at: Date()))
@@ -75,72 +146,209 @@ final class WatchViewModel: ObservableObject {
         apply(effects)
     }
 
-    func selectDiscoveredMac(_ mac: DiscoveredMac) {
-        settings.select(host: mac.host, port: mac.port, name: mac.name)
-        connectionFeedback = nil
-        refreshConnectionStatus()
+    func openSwitcher() {
+        switcherOrderSnapshot = DeviceMerger.sortForSwitcher(
+            store.devices,
+            probeStates: probeEngine.probeStates,
+            preserveOrderIDs: store.devices.map(\.id)
+        ).map(\.id)
+        isSwitcherPresented = true
+        bonjour.start()
+        if !store.hasDevices {
+            connectivity.requestSync()
+        }
+        probeEngine.startSheetAutoRefresh(
+            devicesProvider: { [weak self] in self?.store.devices ?? [] },
+            deviceID: store.watchClientID
+        ) { [weak self] id, state in
+            self?.handleProbeUpdate(deviceID: id, state: state)
+        }
     }
 
-    func testConnection() {
-        guard !isTestingConnection else { return }
-        isTestingConnection = true
+    func handleSwitcherDismissed() {
+        probeEngine.stopSheetAutoRefresh()
+        switcherOrderSnapshot = []
+    }
+
+    func openSettingsFromSwitcher() {
+        probeEngine.stopSheetAutoRefresh()
+        isSwitcherPresented = false
+        Task { @MainActor in
+            // Wait briefly so watchOS completes dismissing the switcher sheet before presenting Settings.
+            try? await Task.sleep(for: .milliseconds(250))
+            self.prepareManualFormFromSelected()
+            self.isSettingsPresented = true
+        }
+    }
+
+    func selectDeviceFromSwitcher(_ device: SyncedMacDevice) {
+        WKInterfaceDevice.current().play(.click)
+        store.selectDevice(id: device.id)
+        probeEngine.stopSheetAutoRefresh()
+        isSwitcherPresented = false
+        probeEngine.probeDevice(device, deviceID: store.watchClientID) { [weak self] id, state in
+            self?.handleProbeUpdate(deviceID: id, state: state)
+        }
+    }
+
+    func refreshAll() {
+        connectivity.requestSync()
+        bonjour.start()
+        probeAll(force: true)
+    }
+
+    func selectDiscoveredMac(_ mac: DiscoveredMac) {
+        manualHost = mac.host
+        manualPortText = String(mac.port)
+        manualName = mac.name
         connectionFeedback = nil
-        let host = settings.macHost
-        let port = settings.macPort
-        let pairing = settings.pairingInput
+    }
+
+    func saveAndTestManualDevice() {
+        guard !isTestingConnection else { return }
+        connectionFeedback = nil
+        connectionSucceeded = false
+
+        let host = PairingAuth.cleanHost(manualHost)
+        let parsedPort = Int(manualPortText.trimmingCharacters(in: .whitespaces)) ?? 19421
+        let port = (1...65535).contains(parsedPort) ? parsedPort : 19421
+
+        guard !host.isEmpty else {
+            connectionFeedback = "请输入 Mac 地址"
+            return
+        }
+        guard PairingAuth.deriveBearerToken(from: manualPairingInput) != nil else {
+            connectionFeedback = "配对码格式不正确"
+            return
+        }
+
+        isTestingConnection = true
+        let name = manualName
+        let pairing = manualPairingInput
+        let clientID = store.watchClientID
 
         Task {
             defer { isTestingConnection = false }
             do {
-                let info = try await client.ping(host: host, port: port, pairingInput: pairing)
-                settings.macName = info.hostName
-                macReachable = info.remoteEnabled && info.injectEnabled
+                let info = try await client.ping(host: host, port: port, pairingInput: pairing, watchClientID: clientID)
+                let resolvedName = info.hostName.isEmpty ? name : info.hostName
+                guard let saved = store.upsertManualDevice(
+                    host: host,
+                    port: port,
+                    name: resolvedName,
+                    pairingInput: pairing
+                ) else {
+                    connectionFeedback = "保存失败，请检查输入"
+                    return
+                }
+                let endpoint = MacEndpoint(host: host, port: port, isBonjour: false)
+                probeEngine.markOnline(
+                    deviceID: saved.id,
+                    endpoint: endpoint,
+                    hostName: saved.shortDisplayName,
+                    remoteEnabled: info.remoteEnabled,
+                    injectEnabled: info.injectEnabled
+                )
+                manualPairingInput = ""
                 if !info.remoteEnabled {
-                    connectionFeedback = "已连上 \(info.hostName)，但 Mac 已关闭远程控制"
-                    macStatusText = "需开启远程控制"
+                    connectionSucceeded = false
+                    connectionFeedback = "已连上 \(saved.shortDisplayName)，但远程控制已关闭"
                 } else if !info.injectEnabled {
-                    connectionFeedback = "已连上 \(info.hostName)，请开启 Mac 辅助功能"
-                    macStatusText = "需开启辅助功能"
+                    connectionSucceeded = false
+                    connectionFeedback = "已连上 \(saved.shortDisplayName)，请开启辅助功能"
                 } else {
-                    connectionFeedback = "已连上 \(info.hostName)"
-                    macStatusText = "Mac 已连接"
+                    connectionSucceeded = true
+                    connectionFeedback = "已连上 \(saved.shortDisplayName)"
                 }
             } catch let error as MacClientError {
-                macReachable = false
-                macStatusText = "未连接 Mac"
+                connectionSucceeded = false
                 connectionFeedback = error.userMessage
             } catch {
-                macReachable = false
-                macStatusText = "未连接 Mac"
+                connectionSucceeded = false
                 connectionFeedback = "未连上 Mac"
             }
         }
     }
 
-    func refreshConnectionStatus() {
-        pingTask?.cancel()
-        guard settings.isConfigured else {
-            macReachable = false
-            macStatusText = "未连接 Mac"
+    func removeManualDevice(id: String) {
+        store.removeDevice(id: id)
+        probeEngine.removeStates(for: [id])
+    }
+
+    private func setupCallbacksIfNeeded() {
+        guard !didSetupCallbacks else { return }
+        didSetupCallbacks = true
+
+        connectivity.onPayloadReceived = { [weak self] payload in
+            self?.handleSyncPayload(payload)
+        }
+        bonjour.onRecordResolved = { [weak self] record in
+            self?.handleBonjourRecord(record)
+        }
+    }
+
+    private func handleSyncPayload(_ payload: WatchSyncPayload) {
+        let result = store.applySyncPayload(payload, probeStates: probeEngine.probeStates)
+        if !result.removedDeviceIDs.isEmpty {
+            probeEngine.removeStates(for: result.removedDeviceIDs)
+        }
+        if result.changed || !store.devices.isEmpty {
+            probeAll(force: true)
+        }
+    }
+
+    private func handleBonjourRecord(_ record: BonjourTXTRecord) {
+        guard record.endpoint.isValid else { return }
+        if let matchedID = store.applyBonjourRecord(record),
+           let device = store.devices.first(where: { $0.id == matchedID }) {
+            probeEngine.probeDevice(device, deviceID: store.watchClientID) { [weak self] id, state in
+                self?.handleProbeUpdate(deviceID: id, state: state)
+            }
             return
         }
-        let host = settings.macHost
-        let port = settings.macPort
-        let pairing = settings.pairingInput
-        pingTask = Task {
-            do {
-                let info = try await client.ping(host: host, port: port, pairingInput: pairing)
-                guard !Task.isCancelled else { return }
-                if settings.macName.isEmpty {
-                    settings.macName = info.hostName
-                }
-                macReachable = info.remoteEnabled && info.injectEnabled
-                macStatusText = macReachable ? "Mac 已连接" : "Mac 需检查权限"
-            } catch {
-                guard !Task.isCancelled else { return }
-                macReachable = false
-                macStatusText = "未连接 Mac"
+        // Fallback for older Macs without TXT `rid`: identify strictly via `/api/compute/route` HMAC.
+        let candidates = store.devices
+        guard !candidates.isEmpty else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            guard let matched = await self.probeEngine.identifyBonjourEndpoint(record.endpoint, among: candidates) else {
+                return
             }
+            self.store.bindBonjourEndpoint(
+                record.endpoint,
+                channel: record.channel,
+                name: record.host ?? record.serviceName,
+                toDeviceID: matched.id
+            )
+            if let refreshed = self.store.devices.first(where: { $0.id == matched.id }) {
+                self.probeEngine.probeDevice(refreshed, deviceID: self.store.watchClientID) { [weak self] id, state in
+                    self?.handleProbeUpdate(deviceID: id, state: state)
+                }
+            }
+        }
+    }
+
+    private func probeAll(force: Bool) {
+        probeEngine.probeAll(
+            devices: store.devices,
+            deviceID: store.watchClientID,
+            force: force
+        ) { [weak self] id, state in
+            self?.handleProbeUpdate(deviceID: id, state: state)
+        }
+    }
+
+    private func handleProbeUpdate(deviceID: String, state: DeviceProbeState) {
+        if case .online(_, let hostName, _, _, let endpoint) = state.status {
+            store.recordMatchedEndpoint(endpoint, forDeviceID: deviceID, hostName: hostName)
+        }
+    }
+
+    private func prepareManualFormFromSelected() {
+        if manualHost.isEmpty, let endpoint = selectedDevice?.endpoints.first {
+            manualHost = endpoint.host
+            manualPortText = String(endpoint.port)
+            manualName = selectedDevice?.name ?? ""
         }
     }
 
@@ -209,32 +417,55 @@ final class WatchViewModel: ObservableObject {
     }
 
     private func uploadAudio(_ pcmData: Data) {
-        guard settings.isConfigured else {
-            let effects = machine.handle(.sendCompleted(.failure(message: "请先在设置中配对 Mac"), at: Date()))
+        guard let device = selectedDevice else {
+            let effects = machine.handle(.sendCompleted(.failure(message: "请先在手机配对 Mac"), at: Date()))
             apply(effects)
             return
         }
-        let host = settings.macHost
-        let port = settings.macPort
-        let pairing = settings.pairingInput
+        let endpoints = store.orderedEndpoints(for: device)
+        let token = device.computeToken
+        let clientID = store.watchClientID
+        let deviceID = device.id
+        let shortName = device.shortDisplayName
+
         Task {
             do {
-                try await client.dictateAndInject(host: host, port: port, pairingInput: pairing, pcmData: pcmData)
-                macReachable = true
-                macStatusText = "Mac 已连接"
+                let matched = try await client.dictateAndInject(
+                    endpoints: endpoints,
+                    computeToken: token,
+                    watchClientID: clientID,
+                    pcmData: pcmData
+                )
+                store.recordMatchedEndpoint(matched, forDeviceID: deviceID)
+                probeEngine.markOnline(
+                    deviceID: deviceID,
+                    endpoint: matched,
+                    hostName: shortName,
+                    remoteEnabled: true,
+                    injectEnabled: true
+                )
                 let effects = machine.handle(.sendCompleted(.success, at: Date()))
                 apply(effects)
             } catch let error as MacClientError {
-                if error == .unreachable {
-                    macReachable = false
-                    macStatusText = "未连接 Mac"
+                let message: String
+                switch error {
+                case .unreachable, .routeVerificationFailed:
+                    probeEngine.markOffline(deviceID: deviceID, reason: "离线")
+                    message = "\(shortName) 不在线 · 点此切换"
+                case .unauthorized, .invalidToken:
+                    probeEngine.markOffline(deviceID: deviceID, reason: "配对已失效")
+                    message = error.userMessage
+                case .forbidden:
+                    probeEngine.markOffline(deviceID: deviceID, reason: "已被阻止")
+                    message = error.userMessage
+                default:
+                    message = error.userMessage
                 }
-                let effects = machine.handle(.sendCompleted(.failure(message: error.userMessage), at: Date()))
+                let effects = machine.handle(.sendCompleted(.failure(message: message), at: Date()))
                 apply(effects)
             } catch {
-                macReachable = false
-                macStatusText = "未连接 Mac"
-                let effects = machine.handle(.sendCompleted(.failure(message: "未连上 Mac"), at: Date()))
+                probeEngine.markOffline(deviceID: deviceID, reason: "离线")
+                let effects = machine.handle(.sendCompleted(.failure(message: "\(shortName) 不在线 · 点此切换"), at: Date()))
                 apply(effects)
             }
         }

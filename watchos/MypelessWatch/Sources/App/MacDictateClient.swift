@@ -3,119 +3,72 @@ import Foundation
 import MypelessWatchCore
 #endif
 
-struct MacPingInfo: Sendable {
-    let hostName: String
-    let remoteEnabled: Bool
-    let injectEnabled: Bool
-}
-
-enum MacClientError: Error, Sendable {
-    case notConfigured
-    case invalidToken
-    case unauthorized
-    case forbidden
-    case remoteDisabled
-    case permissionRequired
-    case noSpeech
-    case injectFailed
-    case unreachable
-
-    var userMessage: String {
-        switch self {
-        case .notConfigured:
-            return "请先在设置中配对 Mac"
-        case .invalidToken, .unauthorized:
-            return "配对码不正确"
-        case .forbidden:
-            return "Mac 已阻止此设备"
-        case .remoteDisabled:
-            return "Mac 已关闭远程控制"
-        case .permissionRequired:
-            return "请先在 Mac 开启辅助功能"
-        case .noSpeech:
-            return "未检测到说话"
-        case .injectFailed:
-            return "识别成功，但未能上屏"
-        case .unreachable:
-            return "未连上 Mac"
-        }
-    }
-}
-
 struct MacDictateClient: Sendable {
     private let session: URLSession
+    private let probeClient: DeviceProbeClient
 
     init() {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 4
         config.timeoutIntervalForResource = 30
         config.waitsForConnectivity = false
-        self.session = URLSession(configuration: config)
+        let delegate = NoRedirectSessionDelegate()
+        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        self.session = session
+        self.probeClient = DeviceProbeClient(timeout: DeviceProbeClient.defaultTimeout, session: session)
     }
 
-    func ping(host: String, port: Int, pairingInput: String) async throws -> MacPingInfo {
-        guard !PairingAuth.cleanHost(host).isEmpty else {
+    func ping(host: String, port: Int, pairingInput: String, watchClientID: String) async throws -> MacPingInfo {
+        let endpoint = MacEndpoint(host: host, port: port)
+        guard endpoint.isValid else {
             throw MacClientError.notConfigured
         }
         guard let token = PairingAuth.deriveBearerToken(from: pairingInput) else {
             throw MacClientError.invalidToken
         }
-        guard let url = PairingAuth.buildURL(host: host, port: port, path: "/api/compute/ping") else {
-            throw MacClientError.unreachable
-        }
-        var request = URLRequest(url: url, timeoutInterval: 3.5)
-        request.httpMethod = "GET"
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue("watch-phase0", forHTTPHeaderField: "X-Mypeless-Device-ID")
-
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch {
-            throw MacClientError.unreachable
-        }
-        guard let http = response as? HTTPURLResponse else {
-            throw MacClientError.unreachable
-        }
-        switch http.statusCode {
-        case 200:
-            struct Payload: Decodable {
-                let ok: Bool
-                let hostName: String?
-                let remoteEnabled: Bool?
-                let injectEnabled: Bool?
-            }
-            guard let payload = try? JSONDecoder().decode(Payload.self, from: data), payload.ok else {
-                throw MacClientError.unreachable
-            }
-            return MacPingInfo(
-                hostName: (payload.hostName?.isEmpty == false) ? payload.hostName! : PairingAuth.cleanHost(host),
-                remoteEnabled: payload.remoteEnabled ?? true,
-                injectEnabled: payload.injectEnabled ?? true
-            )
-        case 401:
-            throw MacClientError.unauthorized
-        case 403:
-            throw MacClientError.forbidden
-        default:
-            throw MacClientError.unreachable
+        let result = await probeClient.verifyAndPing(
+            endpoint: endpoint,
+            computeToken: token,
+            deviceID: watchClientID,
+            timeout: 2.5
+        )
+        switch result {
+        case .success(let (info, _)):
+            return info
+        case .failure(let error):
+            throw error
         }
     }
 
-    func dictateAndInject(host: String, port: Int, pairingInput: String, pcmData: Data) async throws {
+    func dictateAndInject(
+        endpoints: [MacEndpoint],
+        computeToken: String,
+        watchClientID: String,
+        pcmData: Data
+    ) async throws -> MacEndpoint {
         guard !pcmData.isEmpty else {
             throw MacClientError.noSpeech
         }
-        guard !PairingAuth.cleanHost(host).isEmpty else {
+        let validEndpoints = endpoints.filter(\.isValid)
+        guard !validEndpoints.isEmpty else {
             throw MacClientError.notConfigured
         }
-        guard let token = PairingAuth.deriveBearerToken(from: pairingInput) else {
+        let normalizedToken = computeToken.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard PairingAuth.isValidComputeToken(normalizedToken) else {
             throw MacClientError.invalidToken
         }
+
+        // Security invariant: only send Authorization Bearer / audio after /api/compute/route passes.
+        guard let verifiedEndpoint = await firstVerifiedEndpoint(
+            from: validEndpoints,
+            computeToken: normalizedToken
+        ) else {
+            throw MacClientError.unreachable
+        }
+
         guard let url = PairingAuth.buildURL(
-            host: host,
-            port: port,
+            host: verifiedEndpoint.host,
+            port: verifiedEndpoint.port,
             path: "/api/compute/dictate",
             queryItems: [
                 URLQueryItem(name: "format", value: "pcm16"),
@@ -126,10 +79,11 @@ struct MacDictateClient: Sendable {
         ) else {
             throw MacClientError.unreachable
         }
+
         var request = URLRequest(url: url, timeoutInterval: 25)
         request.httpMethod = "POST"
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        request.setValue("watch-phase0", forHTTPHeaderField: "X-Mypeless-Device-ID")
+        request.setValue("Bearer \(normalizedToken)", forHTTPHeaderField: "Authorization")
+        request.setValue(watchClientID, forHTTPHeaderField: "X-Mypeless-Device-ID")
         request.setValue("audio/pcm", forHTTPHeaderField: "Content-Type")
         request.httpBody = pcmData
 
@@ -154,7 +108,7 @@ struct MacDictateClient: Sendable {
             guard payload?.ok == true else {
                 throw MacClientError.injectFailed
             }
-            return
+            return verifiedEndpoint
         case 401:
             throw MacClientError.unauthorized
         case 403:
@@ -172,6 +126,39 @@ struct MacDictateClient: Sendable {
             throw MacClientError.unreachable
         default:
             throw MacClientError.unreachable
+        }
+    }
+
+    private func firstVerifiedEndpoint(
+        from endpoints: [MacEndpoint],
+        computeToken: String
+    ) async -> MacEndpoint? {
+        if endpoints.count == 1, let only = endpoints.first {
+            let ok = await probeClient.verifyRoute(
+                endpoint: only,
+                computeToken: computeToken,
+                timeout: DeviceProbeClient.defaultTimeout
+            )
+            return ok ? only : nil
+        }
+        return await withTaskGroup(of: MacEndpoint?.self) { group in
+            for endpoint in endpoints {
+                group.addTask {
+                    let ok = await probeClient.verifyRoute(
+                        endpoint: endpoint,
+                        computeToken: computeToken,
+                        timeout: DeviceProbeClient.defaultTimeout
+                    )
+                    return ok ? endpoint : nil
+                }
+            }
+            for await matched in group {
+                if let matched {
+                    group.cancelAll()
+                    return matched
+                }
+            }
+            return nil
         }
     }
 }
