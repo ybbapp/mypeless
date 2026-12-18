@@ -28,6 +28,30 @@ export const MAX_SAVED_HOSTS = 8;
 export const DEFAULT_PAGE_TITLE = 'Mypeless · 局域网遥控与手机麦';
 export const DEFAULT_HOME_TITLE = 'Mypeless';
 
+const WEB_VERSION_BUILD_RE = /^[vV]?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.(\d{8})$/;
+const WEB_VERSION_DISPLAY_RE = /^[vV]?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\s*\((\d{8})\)$/;
+
+export function parseWebVersion(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const match = WEB_VERSION_BUILD_RE.exec(trimmed) || WEB_VERSION_DISPLAY_RE.exec(trimmed);
+  if (!match) return null;
+  return { appVersion: match[1], buildDate: match[2] };
+}
+
+export function formatWebVersion(raw, { includeDate = true } = {}) {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) return '';
+  const parsed = parseWebVersion(trimmed);
+  if (parsed) {
+    return includeDate
+      ? `v${parsed.appVersion} (${parsed.buildDate})`
+      : `v${parsed.appVersion}`;
+  }
+  return `v${trimmed.replace(/^v/i, '')}`;
+}
+
 export function hasWebUpdate(currentVersion, remoteVersion) {
   const cur = typeof currentVersion === 'string' ? currentVersion.trim() : '';
   const rem = typeof remoteVersion === 'string' ? remoteVersion.trim() : '';

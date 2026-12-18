@@ -4342,6 +4342,10 @@ html.oled-blackout .caption-cursor {
   color: var(--muted);
   opacity: 0.82;
   user-select: text;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
 }
 
 .version-footer-drawer {

@@ -52,6 +52,7 @@ import {
   formatHomeScreenTitle,
   formatHostInfo,
   formatPageTitle,
+  formatWebVersion,
   frameLevel,
   fullscreenTipText,
   getActiveClusterHost,
@@ -276,10 +277,11 @@ function renderWebUpdateBanner() {
 }
 
 function renderVersionBadges() {
-  const webLabel = loadedWebVersion ? `v${loadedWebVersion.replace(/^v/i, '')}` : '';
-  if (headerVersionEl && webLabel) {
-    headerVersionEl.textContent = webLabel;
+  const headerLabel = formatWebVersion(loadedWebVersion, { includeDate: false });
+  if (headerVersionEl && headerLabel) {
+    headerVersionEl.textContent = headerLabel;
   }
+  const webLabel = formatWebVersion(loadedWebVersion, { includeDate: true });
   const hostAppVer = phase === 'connected' ? String(session?.peer?.hostInfo?.appVersion ?? '').trim() : '';
   const parts = [];
   if (webLabel) parts.push(`Web ${webLabel}`);
