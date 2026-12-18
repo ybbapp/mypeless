@@ -36,3 +36,12 @@ func TestResolveAgentSilentFallback(t *testing.T) {
 		t.Fatal("empty install list must not invent an agent")
 	}
 }
+
+func TestFindBinaryMissing(t *testing.T) {
+	if got := FindBinary("definitely-nonexistent-mypeless-test-bin-xyz"); got != "" {
+		t.Fatalf("expected empty path for nonexistent binary, got %q", got)
+	}
+	if got := FindBinary(""); got != "" {
+		t.Fatalf("expected empty path for empty name, got %q", got)
+	}
+}

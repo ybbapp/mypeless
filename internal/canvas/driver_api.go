@@ -1,0 +1,224 @@
+package canvas
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"sync"
+	"time"
+
+	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/llm"
+)
+
+const defaultAPIMaxToolSteps = 2
+
+// ToolChatCaller abstracts OpenAIClient.ChatTools for testing and wiring.
+type ToolChatCaller interface {
+	ChatTools(ctx context.Context, config domain.LLMConfig, req llm.ToolChatRequest) (llm.ToolChatResponse, error)
+}
+
+// APISession implements DriverSession over OpenAI-compatible Chat Completions
+// tool calling with prompt_cache_key reuse and redundant-'ok'-turn elimination.
+type APISession struct {
+	caller      ToolChatCaller
+	config      domain.LLMConfig
+	tools       []llm.ToolDefinition
+	cacheKey    string
+	maxSteps    int
+	mu          sync.Mutex
+	messages    []llm.ToolMessage
+	unsupported bool
+	closed      bool
+}
+
+// NewAPISession initializes a multi-turn OpenAI-compatible tool-calling session.
+func NewAPISession(caller ToolChatCaller, config domain.LLMConfig, init SessionInit) *APISession {
+	sysContent := init.BaseInstructions
+	if init.DeveloperInstructions != "" {
+		sysContent += "\n\n" + init.DeveloperInstructions
+	}
+	return &APISession{
+		caller:   caller,
+		config:   config,
+		tools:    ToOpenAITools(init.Tools),
+		cacheKey: BuildCacheKey(init.BaseInstructions, init.DeveloperInstructions),
+		maxSteps: defaultAPIMaxToolSteps,
+		messages: []llm.ToolMessage{
+			{Role: "system", Content: sysContent},
+		},
+	}
+}
+
+// DriverName returns "api".
+func (s *APISession) DriverName() string { return "api" }
+
+// ToolsUnsupported reports whether the remote endpoint rejected tool calling.
+func (s *APISession) ToolsUnsupported() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.unsupported
+}
+
+// RunTurn sends the coalesced <canvas_delta> message, executes returned tool
+// calls synchronously, and exits immediately once all batch segments are
+// applied without conflict (saving a redundant second HTTP round-trip).
+func (s *APISession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolCallHandler) (TurnMeta, error) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return TurnMeta{Driver: "api"}, context.Canceled
+	}
+	if s.unsupported {
+		s.mu.Unlock()
+		return TurnMeta{Driver: "api"}, llm.ErrToolsUnsupported
+	}
+	checkpoint := len(s.messages)
+	s.messages = append(s.messages, llm.ToolMessage{
+		Role:    "user",
+		Content: FormatDeltaEnvelope(turn),
+	})
+	msgs := cloneToolMessages(s.messages)
+	s.mu.Unlock()
+
+	startedAt := time.Now()
+	batchSet := make(map[string]bool, len(turn.Segments))
+	for _, seg := range turn.Segments {
+		batchSet[seg.ID] = true
+	}
+	appliedSet := make(map[string]bool, len(turn.Segments))
+
+	var totalIn, totalCached, totalCacheWrite, totalOut int64
+	earlyExit := false
+	temp := 0.0
+
+	for step := 0; step < s.maxSteps; step++ {
+		resp, err := s.caller.ChatTools(ctx, s.config, llm.ToolChatRequest{
+			Messages:       msgs,
+			Tools:          s.tools,
+			ToolChoice:     "auto",
+			PromptCacheKey: s.cacheKey,
+			Temperature:    &temp,
+		})
+		if err != nil {
+			s.mu.Lock()
+			if errors.Is(err, llm.ErrToolsUnsupported) {
+				s.unsupported = true
+			}
+			// Roll back uncommitted partial turn messages to keep history valid.
+			if checkpoint <= len(s.messages) {
+				s.messages = s.messages[:checkpoint]
+			}
+			s.mu.Unlock()
+			return TurnMeta{
+				Driver:           "api",
+				InputTokens:      totalIn,
+				CachedTokens:     totalCached,
+				CacheWriteTokens: totalCacheWrite,
+				OutputTokens:     totalOut,
+				DurationMS:       time.Since(startedAt).Milliseconds(),
+			}, err
+		}
+
+		totalIn += resp.Usage.InputTokens
+		totalCached += resp.Usage.CacheReadTokens
+		totalCacheWrite += resp.Usage.CacheWriteTokens
+		totalOut += resp.Usage.OutputTokens
+
+		msgs = append(msgs, resp.Message)
+		if len(resp.Message.ToolCalls) == 0 {
+			break
+		}
+
+		needsRetry := false
+		for _, tc := range resp.Message.ToolCalls {
+			rawArgs := json.RawMessage(tc.Function.Arguments)
+			if len(rawArgs) == 0 {
+				rawArgs = json.RawMessage(`{}`)
+			}
+			toolResp, _ := onTool(ctx, tc.Function.Name, rawArgs)
+			if len(toolResp) == 0 {
+				toolResp = json.RawMessage(`{"ok":false}`)
+			}
+			msgs = append(msgs, llm.ToolMessage{
+				Role:       "tool",
+				ToolCallID: tc.ID,
+				Name:       tc.Function.Name,
+				Content:    string(toolResp),
+			})
+			if tc.Function.Name == "subtitle_patch" {
+				recordAppliedSegs(toolResp, appliedSet)
+				if hasRetryablePatchError(toolResp) {
+					needsRetry = true
+				}
+			}
+		}
+
+		// Tail 'ok' elimination: once every segment in this batch is updated with
+		// no retryable conflicts, return immediately without another HTTP turn.
+		if allBatchSegsApplied(batchSet, appliedSet) && !needsRetry {
+			earlyExit = true
+			break
+		}
+	}
+
+	s.mu.Lock()
+	if !s.closed {
+		s.messages = msgs
+	}
+	s.mu.Unlock()
+
+	patched := make([]string, 0, len(appliedSet))
+	for id := range appliedSet {
+		patched = append(patched, id)
+	}
+
+	return TurnMeta{
+		Driver:           "api",
+		EarlyExit:        earlyExit,
+		InputTokens:      totalIn,
+		CachedTokens:     totalCached,
+		CacheWriteTokens: totalCacheWrite,
+		OutputTokens:     totalOut,
+		DurationMS:       time.Since(startedAt).Milliseconds(),
+		PatchedSegIDs:    patched,
+	}, nil
+}
+
+// Interrupt is a no-op for the stateless HTTP API driver (cancellation flows via ctx).
+func (s *APISession) Interrupt() error { return nil }
+
+// Close marks the session closed and releases message history.
+func (s *APISession) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	s.messages = nil
+	s.mu.Unlock()
+	return nil
+}
+
+func hasRetryablePatchError(respJSON json.RawMessage) bool {
+	var parsed PatchResponse
+	if json.Unmarshal(respJSON, &parsed) != nil {
+		return false
+	}
+	for _, r := range parsed.Results {
+		if !r.Applied && (r.Error == ErrCodeRevisionConflict || r.Error == ErrCodeSegmentLiveLocked || r.Error == ErrCodeTruncatedDraft) {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneToolMessages(in []llm.ToolMessage) []llm.ToolMessage {
+	out := make([]llm.ToolMessage, len(in))
+	for i, m := range in {
+		cp := m
+		if len(m.ToolCalls) > 0 {
+			cp.ToolCalls = make([]llm.ToolCall, len(m.ToolCalls))
+			copy(cp.ToolCalls, m.ToolCalls)
+		}
+		out[i] = cp
+	}
+	return out
+}
