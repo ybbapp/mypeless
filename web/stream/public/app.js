@@ -798,6 +798,11 @@ let composerMode = 'voice';
 let composing = false;
 let keyboardOpen = false;
 let voiceCancelArmed = false;
+let vvBaselineHeight = 0;
+let vvLastWidth = 0;
+let imeSeenShrunk = false;
+let pendingAttachPointer = false;
+let pendingAttachTimer = null;
 
 function isKeyboardOpen() {
   return keyboardOpen;
@@ -812,6 +817,7 @@ function syncComposer() {
   kbdInputWrap.dataset.replicatedValue = kbdInput.value;
   if (composerCard) composerCard.dataset.hasDraft = String(hasText);
   if (voiceKbdBtn) {
+    voiceKbdBtn.dataset.hasDraft = String(hasText);
     const kbdLabel = hasText ? '切换到键盘输入（有未发送草稿）' : '切换到键盘输入';
     voiceKbdBtn.setAttribute?.('aria-label', kbdLabel);
     voiceKbdBtn.title = kbdLabel;
@@ -876,12 +882,10 @@ function renderModifiers() {
   syncComposer();
 }
 
-function setComposerMode(mode, { focusInput = false } = {}) {
-  const nextMode = mode === 'keyboard' ? 'keyboard' : 'voice';
-  const isKeyboard = nextMode === 'keyboard';
-  if (isKeyboard && focusInput && !requireControl()) return;
-  composerMode = nextMode;
-  if (composerCard) composerCard.dataset.mode = nextMode;
+function applyComposerModeUI(mode) {
+  const isKeyboard = mode === 'keyboard';
+  composerMode = isKeyboard ? 'keyboard' : 'voice';
+  if (composerCard) composerCard.dataset.mode = composerMode;
   if (typeof voiceDeck !== 'undefined' && voiceDeck) voiceDeck.hidden = isKeyboard;
   if (typeof keyboardDeck !== 'undefined' && keyboardDeck) keyboardDeck.hidden = !isKeyboard;
   if (kbdToolbar) kbdToolbar.hidden = !isKeyboard;
@@ -889,6 +893,13 @@ function setComposerMode(mode, { focusInput = false } = {}) {
   if (isKeyboard && typeof setMicroPanel === 'function') {
     setMicroPanel('none');
   }
+}
+
+function setComposerMode(mode, { focusInput = false } = {}) {
+  const nextMode = mode === 'keyboard' ? 'keyboard' : 'voice';
+  const isKeyboard = nextMode === 'keyboard';
+  if (isKeyboard && focusInput && !requireControl()) return;
+  applyComposerModeUI(nextMode);
   if (isKeyboard) {
     syncComposer();
     if (focusInput) {
@@ -909,14 +920,14 @@ function setKeyboardOpen(open) {
   if (open && !requireControl()) return;
   const next = Boolean(open) && phase === 'connected' && !oledActive && settingsDrawer.hidden;
   if (next && composerMode !== 'keyboard') {
-    composerMode = 'keyboard';
-    if (composerCard) composerCard.dataset.mode = 'keyboard';
-    if (typeof voiceDeck !== 'undefined' && voiceDeck) voiceDeck.hidden = true;
-    if (typeof keyboardDeck !== 'undefined' && keyboardDeck) keyboardDeck.hidden = false;
-    if (kbdToolbar) kbdToolbar.hidden = false;
-    if (microStripEl) microStripEl.hidden = true;
+    applyComposerModeUI('keyboard');
+  } else if (!next && composerMode !== 'voice') {
+    applyComposerModeUI('voice');
   }
   keyboardOpen = next;
+  if (!next) {
+    imeSeenShrunk = false;
+  }
   if (remoteWorkspaceEl) {
     remoteWorkspaceEl.dataset.imeOpen = String(next);
     remoteWorkspaceEl.dataset.kbdOpen = String(next);
@@ -939,6 +950,10 @@ function setKeyboardOpen(open) {
     modifierController.clearAll();
     renderModifiers();
   }
+  if (typeof syncDictationAndCaptionSkip === 'function') {
+    syncDictationAndCaptionSkip();
+  }
+  syncViewportMetrics();
   syncPadSize();
 }
 
@@ -3396,8 +3411,17 @@ if (viewportSheet) {
 
 function syncViewportMetrics() {
   const vv = window.visualViewport;
-  const vvh = Math.max(0, Math.round(vv?.height || window.innerHeight || 0));
+  const winW = Math.max(0, Math.round(window.innerWidth || 0));
+  const winH = Math.max(0, Math.round(window.innerHeight || 0));
+  const vvh = Math.max(0, Math.round(vv?.height || winH || 0));
   const vvt = Math.max(0, Math.round(vv?.offsetTop || 0));
+  if (Math.abs(winW - vvLastWidth) > 20) {
+    vvLastWidth = winW;
+    vvBaselineHeight = Math.max(winH, vvh);
+    imeSeenShrunk = false;
+  } else {
+    vvBaselineHeight = Math.max(vvBaselineHeight, winH, vvh);
+  }
   const watchingScreen = screenSlot?.dataset.visible === 'true';
   const topbarH = remoteTopbarEl?.getBoundingClientRect().height || 46;
   if (viewportSheet && vvh > 0) {
@@ -3415,6 +3439,24 @@ function syncViewportMetrics() {
   }
 }
 
+function handleVisualViewportResize() {
+  syncViewportMetrics();
+  const vv = window.visualViewport;
+  if (vv && keyboardOpen && composerMode === 'keyboard') {
+    const vvh = Math.max(0, Math.round(vv.height || 0));
+    const baseline = Math.max(vvBaselineHeight, Math.round(window.innerHeight || 0));
+    const inset = baseline - vvh;
+    if (inset >= 120) {
+      imeSeenShrunk = true;
+    } else if (imeSeenShrunk && inset < 80) {
+      imeSeenShrunk = false;
+      setComposerMode('voice');
+    }
+  }
+  syncScreenStageAspect();
+  syncPadSize();
+}
+
 function syncPadSize() {
   const { width, height } = trackpadEl.getBoundingClientRect();
   trackpad.setPadSize({ width: width - DEFAULT_EDGE_WIDTH_PX, height });
@@ -3429,11 +3471,7 @@ window.addEventListener('resize', () => {
   syncScreenStageAspect();
   syncPadSize();
 });
-window.visualViewport?.addEventListener('resize', () => {
-  syncViewportMetrics();
-  syncScreenStageAspect();
-  syncPadSize();
-});
+window.visualViewport?.addEventListener('resize', handleVisualViewportResize);
 window.visualViewport?.addEventListener('scroll', syncViewportMetrics);
 if (typeof ResizeObserver === 'function') {
   new ResizeObserver(syncPadSize).observe(trackpadEl);
@@ -3854,7 +3892,11 @@ captionSkipPolishBtn.addEventListener('click', () => {
 
 kbdToggleBtn.addEventListener('click', () => {
   haptics.selectionTick();
-  setKeyboardOpen(!keyboardOpen);
+  if (keyboardOpen || composerMode === 'keyboard') {
+    setComposerMode('voice');
+  } else {
+    setComposerMode('keyboard', { focusInput: true });
+  }
 });
 
 kbdPasteBtn?.addEventListener('click', async () => {
@@ -3946,9 +3988,12 @@ kbdInput.addEventListener('focus', () => {
   }
 });
 
-kbdInput.addEventListener('blur', () => {
-  if (keyboardOpen && document.activeElement !== kbdInput) {
-    setKeyboardOpen(false);
+kbdInput.addEventListener('blur', event => {
+  if (pendingAttachPointer || (typeof kbdAttachBtn !== 'undefined' && kbdAttachBtn && event?.relatedTarget === kbdAttachBtn)) {
+    return;
+  }
+  if ((keyboardOpen || composerMode === 'keyboard') && document.activeElement !== kbdInput) {
+    setComposerMode('voice');
   }
 });
 
@@ -4346,18 +4391,47 @@ window.addEventListener('paste', event => {
   enqueueDroppedFiles(files);
 });
 
+function clearPendingAttachPointer() {
+  pendingAttachPointer = false;
+  if (pendingAttachTimer !== null) {
+    clearTimeout(pendingAttachTimer);
+    pendingAttachTimer = null;
+  }
+}
+
 if (kbdAttachBtn && filePickerInput) {
+  for (const type of ['pointerdown', 'mousedown']) {
+    kbdAttachBtn.addEventListener(type, () => {
+      pendingAttachPointer = true;
+      clearTimeout(pendingAttachTimer);
+      pendingAttachTimer = setTimeout(() => {
+        pendingAttachPointer = false;
+        pendingAttachTimer = null;
+        if ((keyboardOpen || composerMode === 'keyboard') && document.activeElement !== kbdInput) {
+          setComposerMode('voice');
+        }
+      }, 400);
+    });
+  }
+  kbdAttachBtn.addEventListener('pointercancel', clearPendingAttachPointer);
   kbdAttachBtn.addEventListener('click', () => {
+    clearPendingAttachPointer();
     const readiness = getFileDropReadiness();
     if (!readiness.ready) {
       showDropToast(fileDropNotice(readiness.error), 'error', 3200);
+      if ((keyboardOpen || composerMode === 'keyboard') && document.activeElement !== kbdInput) {
+        setComposerMode('voice');
+      }
       return;
     }
     if (dropSending) {
       showDropToast('正在发送文件…', 'info', 1600);
+      if ((keyboardOpen || composerMode === 'keyboard') && document.activeElement !== kbdInput) {
+        setComposerMode('voice');
+      }
       return;
     }
-    setKeyboardOpen(false);
+    setComposerMode('voice');
     filePickerInput.value = '';
     filePickerInput.click();
   });

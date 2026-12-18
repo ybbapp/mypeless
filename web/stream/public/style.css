@@ -3084,7 +3084,7 @@ html.remote-active .page-header {
 }
 
 .micro-row-main {
-  grid-template-columns: repeat(2, 1fr) auto repeat(3, 1fr);
+  grid-template-columns: repeat(2, 1fr) auto repeat(4, 1fr);
 }
 
 #micro-main .micro-btn {
@@ -3122,6 +3122,7 @@ html.remote-active .page-header {
 }
 
 .micro-btn {
+  position: relative;
   appearance: none;
   border: 1px solid var(--key-border);
   background: var(--surface);
@@ -3392,19 +3393,20 @@ html.remote-active .page-header {
 
 .voice-kbd-btn .voice-draft-dot {
   position: absolute;
-  top: 7px;
-  right: 7px;
+  top: 5px;
+  right: 5px;
   width: 7px;
   height: 7px;
   border-radius: 50%;
   background: var(--voice-draft-dot);
-  box-shadow: 0 0 0 1.5px var(--composer-bg);
+  box-shadow: 0 0 0 1.5px var(--surface);
   opacity: 0;
   transform: scale(0.5);
   pointer-events: none;
   transition: opacity 140ms ease-out, transform 140ms ease-out;
 }
 
+.voice-kbd-btn[data-has-draft="true"] .voice-draft-dot,
 .composer-card[data-has-draft="true"] .voice-kbd-btn .voice-draft-dot {
   opacity: 1;
   transform: scale(1);
