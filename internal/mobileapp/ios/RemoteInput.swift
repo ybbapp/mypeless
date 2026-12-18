@@ -265,7 +265,9 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
 
     private func keyboardStatus() -> [String: Any] {
         let list = UserDefaults.standard.stringArray(forKey: "AppleKeyboards") ?? []
-        let enabled = list.contains { $0.contains("com.ybbapp.mypeless.remote.keyboard") }
+        let hostID = Bundle.main.bundleIdentifier ?? "com.ybbapp.mypeless.remote"
+        let keyboardID = hostID.hasSuffix(".keyboard") ? hostID : hostID + ".keyboard"
+        let enabled = list.contains { $0.contains(keyboardID) }
         return ["enabled": enabled, "platform": "ios"]
     }
 

@@ -22,15 +22,58 @@ import (
 const code = "0123456789abcdef0123456789abcdef"
 
 func TestPairing(t *testing.T) {
-	for raw, origin := range map[string]string{code: "https://mypeless.ybbapp.com", "mypeless.ybbapp.com/m#" + code: "https://mypeless.ybbapp.com", "http://192.168.1.1:8080/m#" + code: "http://192.168.1.1:8080"} {
+	for raw, origin := range map[string]string{
+		code:                                   "https://mypeless.ybbapp.com",
+		"mypeless.ybbapp.com/m#" + code:        "https://mypeless.ybbapp.com",
+		"mypeless-beta.ybbapp.com/m#" + code:   "https://mypeless-beta.ybbapp.com",
+		"https://mypeless-beta.ybbapp.com/m#" + code: "https://mypeless-beta.ybbapp.com",
+		"mypeless-remote://pair#" + code:       "https://mypeless.ybbapp.com",
+		"mypeless-remote-beta://pair#" + code:  "https://mypeless.ybbapp.com",
+		"http://192.168.1.1:8080/m#" + code:    "http://192.168.1.1:8080",
+	} {
 		room, err := parsePairing(raw)
 		if err != nil || room.origin != origin || room.code != code || room.endpoint() != "ws"+origin[4:]+"/api/room/3eb1bd439947eb762998e566ccc2e099/ws?role=sender" {
-			t.Fatal(room, err, room.endpoint())
+			t.Fatal(raw, room, err, room.endpoint())
 		}
 	}
 	for _, bad := range []string{"1234", "file:///m#" + code, "https://user@server/m#" + code, strings.Repeat("z", 32)} {
 		if _, err := parsePairing(bad); err == nil {
 			t.Fatal(bad)
+		}
+	}
+}
+
+func TestPairingBetaDefaultBaseURL(t *testing.T) {
+	prev := defaultBaseURL
+	t.Cleanup(func() { defaultBaseURL = prev })
+	defaultBaseURL = "https://mypeless-beta.ybbapp.com"
+
+	for raw, origin := range map[string]string{
+		code:                                   "https://mypeless-beta.ybbapp.com",
+		"mypeless-remote://pair#" + code:       "https://mypeless-beta.ybbapp.com",
+		"mypeless-remote-beta://pair#" + code:  "https://mypeless-beta.ybbapp.com",
+		"https://mypeless.ybbapp.com/m#" + code: "https://mypeless.ybbapp.com",
+		"https://custom.example.com/m#" + code:  "https://custom.example.com",
+	} {
+		room, err := parsePairing(raw)
+		if err != nil || room.origin != origin || room.code != code {
+			t.Fatalf("raw=%q got=(%v, %v) wantOrigin=%q", raw, room, err, origin)
+		}
+	}
+}
+
+func TestParseRemoteActionURL(t *testing.T) {
+	for raw, want := range map[string]string{
+		"mypeless-remote://dictate":                "dictate",
+		"mypeless-remote://confirm-dictation":      "confirm-dictation",
+		"mypeless-remote-beta://dictate":           "dictate",
+		"mypeless-remote-beta://confirm-dictation": "confirm-dictation",
+		"mypeless-remote://pair#" + code:           "",
+		"mypeless-remote-beta://pair#" + code:      "",
+		"https://mypeless-beta.ybbapp.com/m#" + code: "",
+	} {
+		if got := parseRemoteActionURL(raw); got != want {
+			t.Fatalf("parseRemoteActionURL(%q) = %q, want %q", raw, got, want)
 		}
 	}
 }

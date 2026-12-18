@@ -4,6 +4,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 unset CGO_ENABLED
 
+channel="${CHANNEL:-stable}"
+case "$channel" in
+    stable|beta) ;;
+    *) echo "Error: invalid CHANNEL=$channel (expected stable or beta)" >&2; exit 2 ;;
+esac
+
 install_after=0
 # Default is every ABI listed in cmd/mobile/mygo.json (arm64 only). Native
 # libraries are stored compressed (extractNativeLibs) so the sideload APK
@@ -66,13 +72,42 @@ export MYPELESS_IME_XML="$PWD/internal/mobileapp/android/res/xml/mypeless_ime.xm
 export GRADLE_USER_HOME="$PWD/build/mypeless-gradle"
 mkdir -p "$GRADLE_USER_HOME/init.d"
 cp internal/mobileapp/android/ime.gradle "$GRADLE_USER_HOME/init.d/mypeless.gradle"
-go tool mygo build -platform "$platform" -version "$version" ./cmd/mobile
+
+slug="mypeless-remote"
+build_target="./cmd/mobile"
+if [[ "$channel" == "beta" ]]; then
+    slug="mypeless-remote-beta"
+    work=$(mktemp -d "$PWD/cmd/mobile/.android-beta.XXXXXX")
+    trap 'rm -rf "$work"' EXIT
+    ln -s "$PWD/cmd/mobile/main.go" "$work/entry.go"
+    python3 - "$work" <<'PY'
+import json, pathlib, sys
+work = pathlib.Path(sys.argv[1])
+root = work.parent
+config = json.loads((root / 'mygo.json').read_text())
+config['name'] = 'Mypeless Remote Beta'
+config['slug'] = 'mypeless-remote-beta'
+config['identifier'] = 'com.ybbapp.mypeless.remote.beta'
+config['urlSchemes'] = ['mypeless-remote-beta']
+config['out'] = str(pathlib.Path('build').resolve())
+config['icon'] = str((root / config['icon']).resolve())
+(work / 'mygo.json').write_text(json.dumps(config, ensure_ascii=False))
+PY
+    export MYGO_LDFLAGS="${MYGO_LDFLAGS:+$MYGO_LDFLAGS }-X github.com/ybbapp/mypeless/internal/mobileapp.defaultBaseURL=https://mypeless-beta.ybbapp.com"
+    build_target="$work"
+fi
+
+go tool mygo build -platform "$platform" -version "$version" "$build_target"
 
 android_dir="build/android"
-apk="$android_dir/mypeless-remote-${version}.apk"
-aab="$android_dir/mypeless-remote-${version}.aab"
+apk="$android_dir/${slug}-${version}.apk"
+aab="$android_dir/${slug}-${version}.aab"
 if [[ ! -f "$apk" ]]; then
-    apk=$(ls "$android_dir"/*.apk 2>/dev/null | head -n 1 || true)
+    if [[ "$channel" == "beta" ]]; then
+        apk=$(ls "$android_dir"/*beta*.apk 2>/dev/null | head -n 1 || true)
+    else
+        apk=$(ls "$android_dir"/*.apk 2>/dev/null | head -n 1 || true)
+    fi
 fi
 if [[ -z "$apk" || ! -f "$apk" ]]; then
     echo "Error: missing Android APK in $android_dir" >&2

@@ -40,15 +40,18 @@ func mypelessDeviceName() -> String {
 }
 
 enum IMEStore {
-    static let captureBegin = "mypeless.ime.capture.begin" as CFString
-    static let captureEnd = "mypeless.ime.capture.end" as CFString
+    private static let isBeta = (Bundle.main.bundleIdentifier ?? "").split(separator: ".").contains("beta")
+    private static let channelSuffix = isBeta ? ".beta" : ""
+
+    static let captureBegin = ("mypeless.ime.capture.begin" + channelSuffix) as CFString
+    static let captureEnd = ("mypeless.ime.capture.end" + channelSuffix) as CFString
 
     static func notifyCapture(_ active: Bool) {
         CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
             CFNotificationName(active ? captureBegin : captureEnd), nil, nil, true)
     }
 
-    private static let service = "com.ybbapp.mypeless.ime.config"
+    private static let service = "com.ybbapp.mypeless.ime.config" + channelSuffix
     private static let group: String? = {
         let probe: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service + ".prefix", kSecAttrAccount as String: "prefix",
@@ -94,7 +97,7 @@ enum IMEStore {
         return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
 
-    static let resultNotification = "mypeless.ime.result" as CFString
+    static let resultNotification = ("mypeless.ime.result" + channelSuffix) as CFString
 
     static func take(_ account: String, within seconds: TimeInterval) -> [String: Any]? {
         guard let item = load(account), (try? save(nil, account: account)) != nil,

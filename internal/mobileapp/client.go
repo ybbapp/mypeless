@@ -27,15 +27,32 @@ import (
 
 const protocol = "mypeless-lan-v1"
 
+var defaultBaseURL = "https://mypeless.ybbapp.com"
+
+func pairingBaseURL() string {
+	base := strings.TrimRight(strings.TrimSpace(defaultBaseURL), "/")
+	if base == "" {
+		return "https://mypeless.ybbapp.com"
+	}
+	if !strings.Contains(base, "://") {
+		return "https://" + base
+	}
+	return base
+}
+
 type pairing struct{ origin, code string }
 
 func parsePairing(raw string) (pairing, error) {
 	raw = strings.TrimSpace(raw)
-	if strings.HasPrefix(raw, "mypeless-remote://pair#") {
-		raw = "https://mypeless.ybbapp.com/m#" + strings.TrimPrefix(raw, "mypeless-remote://pair#")
+	base := pairingBaseURL()
+	for _, prefix := range []string{"mypeless-remote://pair#", "mypeless-remote-beta://pair#"} {
+		if strings.HasPrefix(raw, prefix) {
+			raw = base + "/m#" + strings.TrimPrefix(raw, prefix)
+			break
+		}
 	}
 	if !strings.Contains(raw, "#") {
-		raw = "mypeless.ybbapp.com/m#" + raw
+		raw = base + "/m#" + raw
 	}
 	if !strings.Contains(raw, "://") {
 		raw = "https://" + raw
