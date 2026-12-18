@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -77,8 +79,13 @@ func TestComputeHTTP(t *testing.T) {
 	}))
 	defer speech.Close()
 	backend.snapshot.Settings.STT = domain.STTConfig{Provider: domain.STTOpenAI, BaseURL: speech.URL}
+	previewPCM := make([]byte, sampleRate*2)
+	for i := range sampleRate {
+		v := int16(0.25 * 32767 * math.Sin(2*math.Pi*440*float64(i)/sampleRate))
+		binary.LittleEndian.PutUint16(previewPCM[i*2:], uint16(v))
+	}
 	for _, format := range []string{"pcm16", "preview-pcm16"} {
-		got := call("dictate?preview=1&format="+format, bearer, "phone", bytes.Repeat([]byte{1, 2}, 16000), 200)
+		got := call("dictate?preview=1&format="+format, bearer, "phone", previewPCM, 200)
 		if got["finalText"] != "实时预览" || got["aiModel"] != nil || backend.last.Audio != nil || got["elapsedMs"].(float64) >= 1200 {
 			t.Fatal(got, backend.last)
 		}
@@ -116,14 +123,19 @@ func TestComputeHTTP(t *testing.T) {
 		if err := service.Start(t.Context(), domain.RecordingOptions{}); err != nil {
 			t.Fatal(err)
 		}
-		service.receivePCM(room, p, nil, bytes.Repeat([]byte{0, 64}, sampleRate))
+		sharedPCM := make([]byte, sampleRate*2)
+		for i := range sampleRate {
+			v := int16(0.5 * math.Sqrt2 * 32767 * math.Sin(2*math.Pi*440*float64(i)/sampleRate))
+			binary.LittleEndian.PutUint16(sharedPCM[i*2:], uint16(v))
+		}
+		service.receivePCM(room, p, nil, sharedPCM)
 		const preview = "shared-dictate?action=preview"
 		const stop = "shared-dictate?action=stop"
 		const cancel = "shared-dictate?action=cancel"
 		call(preview+id, bearer, "other", nil, 404)
 		call(stop+id, bearer, "other", nil, 404)
 		got := call(preview+id, bearer, "phone", nil, 200)
-		if got["text"] != "实时预览" || got["rms"] != 0.5 || backend.last.Audio != nil {
+		if rms, _ := got["rms"].(float64); got["text"] != "实时预览" || math.Abs(rms-0.5) > 0.01 || backend.last.Audio != nil {
 			t.Fatal(got)
 		}
 		if call(preview+id, bearer, "phone", nil, 200)["text"] != "" {
