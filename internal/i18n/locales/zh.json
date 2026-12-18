@@ -45,7 +45,7 @@
   "trial.phonePromo.desc": "拿在手里贴耳随说随停，顺手还能当触控板、看 Mac 桌面",
   "trial.phonePromo.expand": "扫码试试",
   "trial.phonePromo.collapse": "收起",
-  "trial.phonePromo.qrNote": "手机扫一下即连，网页免装或 App 都能用；同一 Wi-Fi 直连，顺手还能控光标、看桌面。",
+  "trial.phonePromo.qrNote": "同一 Wi-Fi 扫码即连，网页或 App 都能用，顺手还能控光标、看桌面。",
   "trial.phonePromo.connectedBar": "已连接：%[1]v · 现在可直接用手机试说",
   "trial.phonePromo.activeInput": "当前话筒：%[1]v",
   "intro.enable": "开启快捷键",

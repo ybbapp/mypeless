@@ -220,6 +220,8 @@ var (
 
 // Vector SVG icons for sidebar navigation and UI accents.
 type appIcons struct {
+	chevronUp, chevronDown *mygoui.SVG
+
 	brand    *mygoui.SVG
 	home     *mygoui.SVG
 	history  *mygoui.SVG
@@ -246,6 +248,8 @@ func getIcons() appIcons {
 			return mygoui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">` + inner + `</svg>`))
 		}
 		iconsSet = appIcons{
+			chevronUp:   parse(`<path d="M5 15L12 8L19 15"/>`),
+			chevronDown: parse(`<path d="M5 9L12 16L19 9"/>`),
 			brand: mygoui.MustParseSVG([]byte(
 				`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none">` +
 					`<path d="M6.5 7.8 10.1 15.4" stroke="#7E8BA0" stroke-width="2.15" stroke-linecap="round"/>` +

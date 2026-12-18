@@ -205,7 +205,7 @@ func renderOnboardingFlow(s *appState, lang domain.Language) {
 			noAgent := mygoui.NewSignal(false)
 			ready := func() bool {
 				st := s.permStatus.Get()
-				micOK := st.Microphone == domain.PermissionGranted || s.audioDevsLoaded.Get() && !hasTrialMic(s.audioDevs.Get())
+				micOK := s.phoneState.Get().Connected || st.Microphone == domain.PermissionGranted || s.audioDevsLoaded.Get() && !hasTrialMic(s.audioDevs.Get())
 				return micOK && (!needsSpeech(s.snap.Get().Settings.STT.Provider) || st.SpeechRecognition == domain.PermissionGranted)
 			}
 			mygoui.ScrollView().Style(style.Grow(1), style.Width(style.Fill)).Children(func() {
@@ -268,6 +268,7 @@ func hasTrialMic(devices []domain.AudioDevice) bool {
 func renderBasicAccess(s *appState, lang domain.Language, network *mygoui.Signal[string]) {
 	label := func(key string) string { return t(s.tr, lang, key) }
 	missing := func() bool { return s.audioDevsLoaded.Get() && !hasTrialMic(s.audioDevs.Get()) }
+	enableAfterGrant := false
 	waiting := mygoui.NewSignal(domain.Permission(""))
 	mygoui.Effect(func() {
 		p := waiting.Get()
@@ -326,7 +327,13 @@ func renderBasicAccess(s *appState, lang domain.Language, network *mygoui.Signal
 							act = s.refreshPermissions
 						}
 						text := t(s.tr, lang, key)
-						mygoui.Button(text).Label(fmt.Sprintf("%s %s", text, title)).Disabled(func() bool { return waiting.Get() == p && state == domain.PermissionNotDetermined }).OnClick(func() { waiting.Set(p); act() })
+						mygoui.Button(text).Label(fmt.Sprintf("%s %s", text, title)).Disabled(func() bool { return waiting.Get() == p && state == domain.PermissionNotDetermined }).OnClick(func() {
+							if p == domain.PermissionAccessibility && (state == domain.PermissionDenied || state == domain.PermissionNotDetermined) {
+								enableAfterGrant = s.snap.Peek().Settings.GlobalDictation == domain.IntentUnselected
+							}
+							waiting.Set(p)
+							act()
+						})
 						mygoui.Show(func() bool { return waiting.Get() == p }, func() { mygoui.Text(t(s.tr, lang, "intro.wait")).Style(mutedTextStyle) })
 					})
 				}
@@ -362,7 +369,7 @@ func renderBasicAccess(s *appState, lang domain.Language, network *mygoui.Signal
 		mygoui.Show(func() bool { return needsSpeech(s.snap.Get().Settings.STT.Provider) }, func() { line(); permission(domain.PermissionSpeechRecognition) })
 		line()
 		permission(domain.PermissionAccessibility)
-		renderShortcutCheck(s, lang, waiting)
+		renderShortcutCheck(s, lang, waiting, &enableAfterGrant)
 		line()
 		mygoui.DynamicOn(missing, func(noMic bool) {
 			desc, tag, tone := "desc", "tagOptional", toneNeutral
@@ -379,7 +386,7 @@ func renderBasicAccess(s *appState, lang domain.Language, network *mygoui.Signal
 				}, func(state string) {
 					switch state {
 					case "connected":
-						mygoui.Text(label(prefix + state)).Style(style.TextColor(currentTokens().Success))
+						mygoui.Text(label(prefix+state)).Style(style.TextColor(currentTokens().Success), style.FontSize(12))
 					case "requested", "blocked":
 						color := currentTokens().Accent
 						if state == "blocked" {
@@ -390,21 +397,23 @@ func renderBasicAccess(s *appState, lang domain.Language, network *mygoui.Signal
 							trialLink(label(prefix+"settings"), func() { s.openPermissionSettings(domain.PermissionLocalNetwork) })
 						})
 					default:
-						if state == "offline" {
-							mygoui.Text(label("trial.phone.noLanTitle")).Style(mutedTextStyle)
-						}
-						mygoui.Button(label(prefix + "enable")).Disabled(func() bool { return state == "checking" || s.opts.WarmLocalNetwork == nil }).OnClick(func() {
-							network.Set("checking")
-							s.connectPhoneMic()
-							s.runAsync(func() {
-								err := s.opts.WarmLocalNetwork(s.ctx)
-								result := "requested"
-								if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
-									result = "blocked"
-								} else if err != nil {
-									result = "offline"
-								}
-								s.post(func() { network.Set(result) })
+						mygoui.Column().Style(style.Align(style.End), style.Gap(4)).Children(func() {
+							if state == "offline" {
+								mygoui.Text(label("trial.phone.noLanTitle")).Style(mutedTextStyle)
+							}
+							mygoui.Button(label(prefix + "enable")).Disabled(func() bool { return state == "checking" || s.opts.WarmLocalNetwork == nil }).OnClick(func() {
+								network.Set("checking")
+								s.connectPhoneMic()
+								s.runAsync(func() {
+									err := s.opts.WarmLocalNetwork(s.ctx)
+									result := "requested"
+									if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+										result = "blocked"
+									} else if err != nil {
+										result = "offline"
+									}
+									s.post(func() { network.Set(result) })
+								})
 							})
 						})
 					}
@@ -414,7 +423,7 @@ func renderBasicAccess(s *appState, lang domain.Language, network *mygoui.Signal
 	})
 }
 
-func renderShortcutCheck(s *appState, lang domain.Language, waiting *mygoui.Signal[domain.Permission]) {
+func renderShortcutCheck(s *appState, lang domain.Language, waiting *mygoui.Signal[domain.Permission], enableAfterGrant *bool) {
 	label := func(key string) string { return t(s.tr, lang, key) }
 	mygoui.DynamicOn(func() string {
 		cfg := s.snap.Get().Settings
@@ -426,6 +435,10 @@ func renderShortcutCheck(s *appState, lang domain.Language, waiting *mygoui.Sign
 		}
 		return "enabled"
 	}, func(mode string) {
+		autoEnable := *enableAfterGrant && mode == "disabled" && s.snap.Peek().Settings.GlobalDictation == domain.IntentUnselected
+		if mode != "" {
+			*enableAfterGrant = false
+		}
 		if mode != "enabled" {
 			s.post(func() { s.shortcutHealthy.Set(false) })
 		}
@@ -437,10 +450,13 @@ func renderShortcutCheck(s *appState, lang domain.Language, waiting *mygoui.Sign
 		busy := mygoui.NewSignal(false)
 		if mode == "disabled" {
 			if enable := s.opts.EnableGlobalShortcut; enable != nil {
-				mygoui.Button(label("intro.enable")).Disabled(busy.Get).OnClick(func() {
+				activate := func() {
+					if ctx.Err() != nil || busy.Peek() {
+						return
+					}
 					busy.Set(true)
 					s.runAsync(func() {
-						err := enable(s.ctx)
+						err := enable(ctx)
 						s.post(func() {
 							if ctx.Err() == nil {
 								busy.Set(false)
@@ -450,6 +466,12 @@ func renderShortcutCheck(s *appState, lang domain.Language, waiting *mygoui.Sign
 							}
 						})
 					})
+				}
+				if autoEnable {
+					s.post(activate)
+				}
+				mygoui.Row().Style(style.Padding(0, 0, 10, 0)).Children(func() {
+					mygoui.Button(label("intro.enable")).Disabled(busy.Get).OnClick(activate)
 				})
 			}
 			return
@@ -460,7 +482,10 @@ func renderShortcutCheck(s *appState, lang domain.Language, waiting *mygoui.Sign
 		}
 		status := mygoui.NewSignal("")
 		var generation int
+		firstProbe := true
 		check := func(retry bool) {
+			initial := firstProbe
+			firstProbe = false
 			generation++
 			id := generation
 			busy.Set(true)
@@ -471,6 +496,9 @@ func renderShortcutCheck(s *appState, lang domain.Language, waiting *mygoui.Sign
 				healthy, err := probe(ctx)
 				// A settings snapshot may arrive just before tap registration finishes.
 				if errors.Is(err, domain.ErrBusy) {
+					if initial && !retry && ctx.Err() == nil && s.opts.RetryGlobalShortcut != nil {
+						s.opts.RetryGlobalShortcut(ctx)
+					}
 					select {
 					case <-ctx.Done():
 						return
@@ -501,7 +529,25 @@ func renderShortcutCheck(s *appState, lang domain.Language, waiting *mygoui.Sign
 			}
 		})
 		watchChange(func() domain.PermissionState { return s.permStatus.Get().InputMonitoring }, func(v domain.PermissionState) { status.Set(""); check(v == domain.PermissionGranted) })
+		watchChange(s.uiCtx.WindowActive().Get, func(active bool) {
+			if active && status.Peek() == "failed" {
+				check(false)
+			}
+		})
 		mygoui.DynamicOn(status.Get, func(v string) {
+			if v == "failed" {
+				// Listener health can change without a new settings snapshot.
+				var poll func()
+				var stop func()
+				poll = func() {
+					if !busy.Peek() {
+						check(false)
+					}
+					stop = s.uiCtx.After(1500*time.Millisecond, poll)
+				}
+				stop = s.uiCtx.After(1500*time.Millisecond, poll)
+				mygoui.OnCleanup(func() { stop() })
+			}
 			switch v {
 			case "access":
 				mygoui.Row().Style(style.Background(currentTokens().CardSubtleBg), style.Radius(8), style.Padding(10, 12), style.Gap(8), style.Align(style.Center)).Children(func() {
@@ -515,10 +561,13 @@ func renderShortcutCheck(s *appState, lang domain.Language, waiting *mygoui.Sign
 					})
 				})
 			case "failed":
-				mygoui.Row().Style(style.Align(style.Center)).Children(func() {
+				mygoui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
 					mygoui.Text(label("intro.probeFailed")).Style(mutedTextStyle)
 					mygoui.Button(label("intro.retry")).Disabled(busy.Get).OnClick(func() { check(true) })
 				})
+			}
+			if v == "access" || v == "failed" {
+				mygoui.Box().Style(style.Height(10))
 			}
 		})
 	})

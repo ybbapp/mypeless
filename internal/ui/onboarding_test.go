@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -294,7 +295,10 @@ func connectTrialPhone(st *domain.PhoneMicState) {
 }
 
 func TestOnboardingV2Screenshots(t *testing.T) {
-	const dir = "/tmp/onboarding-v2-screenshots"
+	dir := os.Getenv("MYPELESS_SCREENSHOT_DIR")
+	if dir == "" {
+		dir = t.TempDir()
+	}
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -557,4 +561,178 @@ func TestOnboardingLaterRequiresExplicitShortcutClick(t *testing.T) {
 	ctrl.setPermissions(st)
 	waitFor(t, tt, "revoked", func() bool { return !tt.HasText("Input Monitoring Needed") })
 	assertNoReactiveBugs(t, tt)
+}
+
+func TestOnboardingGrantShortcutIntent(t *testing.T) {
+	for _, tc := range []struct {
+		button string
+		intent domain.FeatureIntent
+		state  domain.PermissionState
+	}{
+		{"Allow Accessibility", domain.IntentUnselected, domain.PermissionNotDetermined},
+		{"Open System Settings Accessibility", domain.IntentUnselected, domain.PermissionDenied},
+		{"Open System Settings Accessibility", domain.IntentLater, domain.PermissionDenied},
+	} {
+		ctrl := newFakeController(false)
+		ctrl.snap.Settings.GlobalDictation = tc.intent
+		ctrl.snap.Permissions.Accessibility = tc.state
+		opts := newTestOptions(ctrl, PageHome, nil)
+		var enables atomic.Int32
+		opts.EnableGlobalShortcut = func(ctx context.Context) error {
+			enables.Add(1)
+			cfg := ctrl.Snapshot().Settings
+			cfg.GlobalDictation = domain.IntentEnabled
+			return ctrl.UpdateSettings(ctx, cfg)
+		}
+		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
+		advanceOnboardingSplash(t, tt)
+		syncClick(t, tt, tc.button)
+		if tc.state == domain.PermissionDenied {
+			st := ctrl.Snapshot().Permissions
+			st.Accessibility = domain.PermissionGranted
+			ctrl.setPermissions(st)
+		}
+		if tc.intent == domain.IntentLater {
+			waitFor(t, tt, "explicit shortcut action", func() bool { return tt.HasText("Enable Shortcuts") })
+			tt.Advance(3 * time.Second)
+			if enables.Load() != 0 || ctrl.Snapshot().Settings.GlobalDictation != domain.IntentLater {
+				t.Fatal("enabled Later")
+			}
+		} else {
+			waitFor(t, tt, "shortcut enabled", func() bool {
+				return ctrl.Snapshot().Settings.GlobalDictation == domain.IntentEnabled && !tt.HasText("Enable Shortcuts")
+			})
+			tt.Advance(3 * time.Second)
+			if enables.Load() != 1 {
+				t.Fatal(enables.Load())
+			}
+		}
+		assertNoReactiveBugs(t, tt)
+	}
+}
+
+func TestOnboardingShortcutBusyRecovery(t *testing.T) {
+	for _, foreground := range []bool{true, false} {
+		ctrl := newFakeController(false)
+		ctrl.snap.Settings.GlobalDictation = domain.IntentEnabled
+		ctrl.snap.Permissions.Accessibility = domain.PermissionDenied
+		opts := newTestOptions(ctrl, PageHome, nil)
+		var retries atomic.Int32
+		var active atomic.Bool
+		opts.ProbeGlobalShortcut = func(context.Context) (bool, error) {
+			if active.Load() {
+				return true, nil
+			}
+			return false, domain.ErrBusy
+		}
+		opts.RetryGlobalShortcut = func(context.Context) error { retries.Add(1); return nil }
+		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
+		advanceOnboardingSplash(t, tt)
+		syncClick(t, tt, "Open System Settings Accessibility")
+		tt.SetWindowActive(false)
+		st := ctrl.Snapshot().Permissions
+		st.Accessibility = domain.PermissionGranted
+		ctrl.setPermissions(st)
+		tt.Advance(1500 * time.Millisecond)
+		waitFor(t, tt, "registration retry", func() bool { return retries.Load() == 1 && tt.HasText("Shortcut check incomplete") })
+		active.Store(true)
+		if foreground {
+			tt.SetWindowActive(true)
+		} else {
+			tt.Advance(1500 * time.Millisecond)
+		}
+		waitFor(t, tt, "listener active", func() bool { return !tt.HasText("Shortcut check incomplete") })
+		if retries.Load() != 1 {
+			t.Fatal(retries.Load())
+		}
+		assertNoReactiveBugs(t, tt)
+	}
+}
+
+func TestTrialBusyRecovery(t *testing.T) {
+	ctrl := newFakeController(false)
+	opts := newTestOptions(ctrl, PageHome, nil)
+	opts.Trial = trialFake{ctrl}
+	attempts := 0
+	reserved := false
+	opts.MountTrial = func(func(domain.RemoteDictationAction)) (func(string), func(), error) {
+		if reserved {
+			t.Fatal("previous reservation still held")
+		}
+		reserved = true
+		release := func() { reserved = false }
+		attempts++
+		if attempts < 3 {
+			return nil, release, domain.ErrBusy
+		}
+		return func(string) {}, release, nil
+	}
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
+	advanceOnboardingSplash(t, tt)
+	syncClick(t, tt, "Try Dictation")
+	syncClick(t, tt, "Try Again")
+	if attempts != 2 || !reserved {
+		t.Fatal(attempts, reserved)
+	}
+	tt.Advance(time.Second)
+	waitFor(t, tt, "trial after dictation", func() bool { return tt.HasText("Click or hold to speak") })
+	syncClick(t, tt, "Back")
+	if reserved || attempts != 3 {
+		t.Fatal(attempts, reserved)
+	}
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestTrialHotPlugDeniedMic(t *testing.T) {
+	ctrl := newFakeController(false)
+	ctrl.devices = nil
+	ctrl.snap.Permissions.Microphone = domain.PermissionDenied
+	opts := newTestOptions(ctrl, PageHome, nil)
+	opts.Trial = trialFake{ctrl}
+	opts.PhoneMic = newFakePhoneMicService(trialInvite(t))
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
+	advanceOnboardingSplash(t, tt)
+	waitFor(t, tt, "no local mic", func() bool { return tt.HasText("Try Dictation") })
+	syncClick(t, tt, "Try Dictation")
+	ctrl.mu.Lock()
+	ctrl.devices = []domain.AudioDevice{{ID: "usb", Default: true}}
+	ctrl.mu.Unlock()
+	syncClick(t, tt, "Plugged in a mic? Check again")
+	waitFor(t, tt, "denied mic", func() bool { return tt.HasText("Open System Settings") })
+	syncClick(t, tt, "Open System Settings")
+	waitFor(t, tt, "microphone settings", func() bool {
+		ctrl.mu.Lock()
+		defer ctrl.mu.Unlock()
+		return slices.Contains(ctrl.openedPermSettings, domain.PermissionMicrophone)
+	})
+	assertNoReactiveBugs(t, tt)
+}
+
+type trialFailure struct{ err error }
+
+func (f trialFailure) RunTrial(context.Context, domain.STTConfig, string, <-chan struct{}, func([]float32, string)) (string, error) {
+	return "", f.err
+}
+
+func TestTrialConnectedPhoneBypassesDeniedMic(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		text string
+	}{{domain.ErrNoPhoneAudio, "No audio received"}, {domain.ErrNoSpeech, "Try speaking closer"}} {
+		ctrl := newFakeController(false)
+		ctrl.snap.Permissions.Microphone = domain.PermissionDenied
+		opts := newTestOptions(ctrl, PageHome, nil)
+		phone := newFakePhoneMicService(trialInvite(t))
+		opts.PhoneMic = phone
+		opts.Trial = trialFailure{tc.err}
+		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
+		advanceOnboardingSplash(t, tt)
+		waitFor(t, tt, "local mic denied", func() bool { return tt.HasText("Skip for Now") && tt.HasText("Open System Settings") })
+		phone.setState(connectTrialPhone)
+		waitFor(t, tt, "phone ready", func() bool { return tt.HasText("Try Dictation") })
+		syncClick(t, tt, "Try Dictation")
+		syncClick(t, tt, "Click or hold to speak")
+		waitFor(t, tt, tc.text, func() bool { return tt.HasText(tc.text) })
+		assertNoReactiveBugs(t, tt)
+	}
 }

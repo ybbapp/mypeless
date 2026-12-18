@@ -272,7 +272,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		MountTrial:           trials.mount,
 		WarmLocalNetwork:     native.WarmLocalNetwork,
 		EnableGlobalShortcut: func(ctx context.Context) error { return enableShortcut(ctx, ctrl) },
-		RetryGlobalShortcut:  func(ctx context.Context) error { return ctrl.EnsureHotkeys(ctx, false) },
+		RetryGlobalShortcut:  func(ctx context.Context) error { return retryShortcut(ctx, ctrl) },
 		ProbeGlobalShortcut:  func(ctx context.Context) (bool, error) { return probeShortcut(ctx, ctrl) },
 		Setup:                setup,
 		PermissionService:    ui.NewPermissionFlowService(ctrl),

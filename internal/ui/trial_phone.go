@@ -63,7 +63,7 @@ func renderTrialRecheck(s *appState, lang domain.Language, switching *mygoui.Sig
 
 func renderTrialPromo(s *appState, lang domain.Language, expanded, success *mygoui.Signal[bool], lost *mygoui.Signal[string]) {
 	label := func(key string) string { return t(s.tr, lang, "trial.phonePromo."+key) }
-	mygoui.Column().Style(style.Width(style.Fill), style.Padding(10, 16), style.Gap(6), style.Radius(12), style.Background(currentTokens().CardSubtleBg), style.BorderWidth(1), style.Dynamic(func() style.Attr {
+	mygoui.Column().Style(style.Width(style.Fill), style.Padding(10, 16), style.Gap(10), style.Radius(12), style.Background(currentTokens().CardSubtleBg), style.BorderWidth(1), style.Dynamic(func() style.Attr {
 		if success.Get() {
 			return style.BorderColor(style.Palette.Accent.Alpha(.3))
 		}
@@ -94,11 +94,16 @@ func renderTrialPromo(s *appState, lang domain.Language, expanded, success *mygo
 					})
 				})
 				mygoui.DynamicOn(expanded.Get, func(open bool) {
-					key, arrow := "expand", " ▾"
+					key, arrow := "expand", getIcons().chevronDown
 					if open {
-						key, arrow = "collapse", " ▴"
+						key, arrow = "collapse", getIcons().chevronUp
 					}
-					mygoui.Button(label(key)+arrow).Label(label(key)).Style(style.Background(style.Transparent), style.BorderWidth(0), style.TextColor(style.Palette.Accent)).OnClick(func() { expanded.Set(!open) })
+					mygoui.Button("").Label(label(key)).Style(style.Background(style.Transparent), style.BorderWidth(0), style.TextColor(style.Palette.Accent)).OnClick(func() { expanded.Set(!open) }).Children(func() {
+						mygoui.Row().Style(style.Align(style.Center), style.Gap(4)).Children(func() {
+							mygoui.Text(label(key)).Style(style.TextColor(style.Palette.Accent))
+							mygoui.Icon(arrow).Style(style.Width(16), style.Height(16), style.TextColor(style.Palette.Accent))
+						})
+					})
 				})
 			})
 			mygoui.Show(expanded, func() { renderTrialPairing(s, lang, true, lost) })
@@ -106,10 +111,12 @@ func renderTrialPromo(s *appState, lang domain.Language, expanded, success *mygo
 	})
 }
 
+const trialQRSize float32 = 132
+
 func renderTrialPairing(s *appState, lang domain.Language, compact bool, lost *mygoui.Signal[string]) {
 	label := func(key string) string { return t(s.tr, lang, "trial.phone."+key) }
 	msg := func(key string, args ...any) string { return t(s.tr, lang, "phoneMic."+key, args...) }
-	size := float32(128)
+	size := trialQRSize
 	if compact {
 		size = 104
 	}

@@ -12,6 +12,7 @@ var (
 	ErrInvalidConfig      = errors.New("invalid configuration")
 	ErrPermissionRequired = errors.New("permission required")
 	ErrTargetChanged      = errors.New("target application or selection changed")
+	ErrNoPhoneAudio       = errors.New("no phone audio received")
 	ErrNoSpeech           = errors.New("no speech detected")
 )
 

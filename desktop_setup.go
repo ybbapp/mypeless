@@ -65,12 +65,26 @@ func enableShortcut(ctx context.Context, c *pipeline.Controller) error {
 	return c.EditSettings(ctx, func(s *domain.Settings) error { s.GlobalDictation = domain.IntentEnabled; return nil })
 }
 
+func shortcutReady(c *pipeline.Controller) bool {
+	snap := c.Snapshot()
+	return snap.Settings.GlobalDictation == domain.IntentEnabled && len(snap.Settings.Hotkeys.Bindings) > 0 && snap.Permissions.Accessibility == domain.PermissionGranted
+}
+
+func retryShortcut(ctx context.Context, c *pipeline.Controller) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !shortcutReady(c) {
+		return domain.ErrPermissionRequired
+	}
+	return c.EnsureHotkeys(ctx, false)
+}
+
 func probeShortcut(ctx context.Context, c *pipeline.Controller) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	snap := c.Snapshot()
-	if snap.Settings.GlobalDictation != domain.IntentEnabled || len(snap.Settings.Hotkeys.Bindings) == 0 || snap.Permissions.Accessibility != domain.PermissionGranted {
+	if !shortcutReady(c) {
 		return false, domain.ErrPermissionRequired
 	}
 	health := c.HotkeyHealth()

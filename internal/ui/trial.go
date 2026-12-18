@@ -24,6 +24,13 @@ type phasedTrialRunner interface {
 }
 
 func renderTrial(s *appState, lang domain.Language, success *mygoui.Signal[bool]) {
+	attempt := mygoui.NewSignal(0)
+	mygoui.DynamicOn(attempt.Get, func(id int) {
+		renderTrialAttempt(s, lang, success, func() { attempt.Set(id + 1) })
+	})
+}
+
+func renderTrialAttempt(s *appState, lang domain.Language, success *mygoui.Signal[bool], retry func()) {
 	label := func(key string) string { return t(s.tr, lang, key) }
 	runner := s.opts.Trial
 	ctx, cancel := context.WithCancel(s.ctx)
@@ -168,7 +175,7 @@ func renderTrial(s *appState, lang domain.Language, success *mygoui.Signal[bool]
 				case phone && errors.Is(err, domain.ErrNotFound):
 					disconnected.Set("trial.phone.disconnectedDuring")
 					message.Set(label("trial.phone.disconnectedDuring"))
-				case phone && errors.Is(err, domain.ErrNoSpeech):
+				case phone && errors.Is(err, domain.ErrNoPhoneAudio):
 					message.Set(label("trial.phone.noAudio"))
 				case errors.Is(err, domain.ErrBusy):
 					message.Set(label("trial.busy"))
@@ -220,11 +227,24 @@ func renderTrial(s *appState, lang domain.Language, success *mygoui.Signal[bool]
 			})
 		})
 		if err != nil {
-			if release != nil {
-				mygoui.OnCleanup(release)
-			}
 			cancel()
-			onboardingCard(func() { mygoui.Text(label("trial.busy")) })
+			// A busy page reserves the next start. Release before rebuilding,
+			// since the old view may remain mounted during the transition.
+			relinquish := func() {
+				if release != nil {
+					release()
+					release = nil
+				}
+			}
+			mygoui.OnCleanup(relinquish)
+			remount := func() { relinquish(); retry() }
+			if errors.Is(err, domain.ErrBusy) {
+				mygoui.OnCleanup(s.uiCtx.After(time.Second, remount))
+			}
+			onboardingCard(func() {
+				mygoui.Text(label("trial.busy"))
+				mygoui.Button(label("common.retry")).OnClick(remount)
+			})
 			return
 		}
 		publish = send
@@ -318,6 +338,9 @@ func renderTrial(s *appState, lang domain.Language, success *mygoui.Signal[bool]
 									return "confirm"
 								}
 								if !connected() && local() && s.permStatus.Get().Microphone != domain.PermissionGranted {
+									if s.permStatus.Get().Microphone == domain.PermissionDenied {
+										return "settings"
+									}
 									return "permission"
 								}
 								return "record"
@@ -326,14 +349,12 @@ func renderTrial(s *appState, lang domain.Language, success *mygoui.Signal[bool]
 									mygoui.Button(label("trial.phone.confirm")).OnClick(func() { confirmed.Set(domain.TrialTarget(s.snap.Peek().Settings.STT)) })
 									return
 								}
+								if mode == "settings" {
+									mygoui.Button(label("permissions.openSettings")).OnClick(func() { s.openPermissionSettings(domain.PermissionMicrophone) })
+									return
+								}
 								if mode == "permission" {
-									mygoui.Button(label("intro.allow")).OnClick(func() {
-										if s.permStatus.Peek().Microphone == domain.PermissionDenied {
-											s.openPermissionSettings(domain.PermissionMicrophone)
-										} else {
-											s.requestPermission(domain.PermissionMicrophone)
-										}
-									})
+									mygoui.Button(label("intro.allow")).OnClick(func() { s.requestPermission(domain.PermissionMicrophone) })
 									return
 								}
 								renderTrialButton(s, lang, phase, func() { begin(false) }, finish)

@@ -176,6 +176,9 @@ func TestShortcutHealthPreservesLater(t *testing.T) {
 			t.Fatal(ok, err)
 		}
 	}
+	if err := retryShortcut(app.ctx, app.ctrl); err != domain.ErrPermissionRequired {
+		t.Fatal(err)
+	}
 	mustSucceed(t, enableShortcut(app.ctx, app.ctrl))
 	if app.ctrl.Snapshot().Settings.GlobalDictation != domain.IntentEnabled {
 		t.Fatal("explicit enable lost")

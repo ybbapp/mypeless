@@ -884,7 +884,7 @@ func renderPhoneQR(s *appState, label string, size float32) {
 		// The button already provides a white margin. Use the spare quiet
 		// modules for a larger integer pixel pitch on small onboarding codes.
 		inset := 0
-		if size <= 128 && len(matrix) >= 29 && !slices.Contains(matrix[0], true) && len(matrix[4]) > 4 && matrix[4][4] {
+		if size <= trialQRSize && len(matrix) >= 29 && !slices.Contains(matrix[0], true) && len(matrix[4]) > 4 && matrix[4][4] {
 			matrix = matrix[4 : len(matrix)-4]
 			inset = 4
 		}

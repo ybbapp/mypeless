@@ -417,3 +417,30 @@ func TestTrialPreviewAndCompleteTrack(t *testing.T) {
 		t.Fatal(st)
 	}
 }
+
+func TestPhoneTrialEmptyAudioAndTranscript(t *testing.T) {
+	for _, want := range []error{domain.ErrNoPhoneAudio, domain.ErrNoSpeech} {
+		a := newTrialAudio()
+		a.devices = []domain.AudioDevice{{ID: domain.PhoneMicDeviceID, Remote: true}}
+		if want == domain.ErrNoPhoneAudio {
+			a.stopBuf = domain.AudioBuffer{}
+		}
+		c := trialController(t, a, &fakeSTTEngine{fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+			if want == domain.ErrNoPhoneAudio {
+				t.Error("transcribed an empty buffer")
+			}
+			return domain.Transcription{Text: " "}, nil
+		}})
+		id, err := c.StartTrial(t.Context(), domain.TrialOptions{DeviceID: domain.PhoneMicDeviceID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		trialPhase(t, c, id, domain.TrialListening)
+		if err := c.StopTrial(t.Context(), id); err != nil {
+			t.Fatal(err)
+		}
+		if got := trialPhase(t, c, id, domain.TrialError).Err; got != want {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+}

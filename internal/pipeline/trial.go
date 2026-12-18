@@ -288,6 +288,9 @@ func (c *Controller) captureTrial(ctx context.Context, s *trialSession, opts dom
 		return "", err
 	}
 	if len(buf.Samples) == 0 {
+		if phone {
+			return "", domain.ErrNoPhoneAudio
+		}
 		return "", domain.ErrNoSpeech
 	}
 	c.updateTrial(s, domain.TrialTranscribing, nil)
