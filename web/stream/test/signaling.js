@@ -73,7 +73,7 @@ try {
   assert.equal(releaseRes.status, 200, '/api/release');
   const release = await releaseRes.json();
   assert.match(release.tag ?? '', /^v\d+\.\d+\.\d+/, '/api/release tag');
-  assert.match(release.dmg?.name ?? '', /\.dmg$/i, '/api/release dmg');
+  assert.match(release.dmg?.name ?? '', /\.(zip|dmg)$/i, '/api/release macos asset');
 
   for (const path of ['/mic', '/m']) {
     const page = await fetch(new URL(path, base), { redirect: 'manual', signal: AbortSignal.timeout(timeout) });

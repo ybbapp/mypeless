@@ -37,6 +37,11 @@ const sampleGitHubRelease = {
       browser_download_url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.1/SHA256SUMS.txt',
     },
     {
+      name: 'mypeless-0.2.1-arm64.zip',
+      size: 9012345,
+      browser_download_url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.1/mypeless-0.2.1-arm64.zip',
+    },
+    {
       name: 'mypeless-0.2.1-arm64.dmg',
       size: 9123456,
       browser_download_url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.1/mypeless-0.2.1-arm64.dmg',
@@ -72,15 +77,15 @@ test('normalizeReleasePayload extracts trusted multi-platform assets and rejects
     publishedAt: '2026-12-20T08:00:00Z',
     releaseUrl: 'https://github.com/ybbapp/mypeless/releases/tag/v0.2.1',
     dmg: {
-      name: 'mypeless-0.2.1-arm64.dmg',
-      size: 9123456,
-      url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.1/mypeless-0.2.1-arm64.dmg',
+      name: 'mypeless-0.2.1-arm64.zip',
+      size: 9012345,
+      url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.1/mypeless-0.2.1-arm64.zip',
     },
     platforms: {
       macos: {
-        name: 'mypeless-0.2.1-arm64.dmg',
-        size: 9123456,
-        url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.1/mypeless-0.2.1-arm64.dmg',
+        name: 'mypeless-0.2.1-arm64.zip',
+        size: 9012345,
+        url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.1/mypeless-0.2.1-arm64.zip',
       },
       windows: {
         name: 'mypeless-setup-0.2.1-amd64.exe',
@@ -111,13 +116,79 @@ test('normalizeReleasePayload extracts trusted multi-platform assets and rejects
     ...sampleGitHubRelease,
     assets: [
       {
-        name: 'mypeless-0.2.1-arm64.dmg',
+        name: 'mypeless-0.2.1-arm64.zip',
         size: 123,
-        browser_download_url: 'https://evil.example/mypeless-0.2.1-arm64.dmg',
+        browser_download_url: 'https://evil.example/mypeless-0.2.1-arm64.zip',
       },
     ],
   });
   assert.equal(untrusted, null);
+});
+
+test('normalizeReleasePayload prefers zip over dmg, supports zip-only, and falls back to legacy dmg', () => {
+  const both = normalizeReleasePayload({
+    tag_name: 'v0.3.0',
+    assets: [
+      {
+        name: 'mypeless-0.3.0-arm64.dmg',
+        size: 200,
+        browser_download_url: 'https://github.com/ybbapp/mypeless/releases/download/v0.3.0/mypeless-0.3.0-arm64.dmg',
+      },
+      {
+        name: 'mypeless-0.3.0-universal.zip',
+        size: 180,
+        browser_download_url: 'https://github.com/ybbapp/mypeless/releases/download/v0.3.0/mypeless-0.3.0-universal.zip',
+      },
+      {
+        name: 'mypeless-0.3.0-arm64.zip',
+        size: 150,
+        browser_download_url: 'https://github.com/ybbapp/mypeless/releases/download/v0.3.0/mypeless-0.3.0-arm64.zip',
+      },
+    ],
+  });
+  assert.equal(both.platforms.macos.name, 'mypeless-0.3.0-arm64.zip');
+  assert.equal(both.dmg.name, 'mypeless-0.3.0-arm64.zip');
+
+  const zipOnly = normalizeReleasePayload({
+    tag_name: 'v0.3.1',
+    assets: [
+      {
+        name: 'mypeless-0.3.1-arm64.zip',
+        size: 150,
+        browser_download_url: 'https://github.com/ybbapp/mypeless/releases/download/v0.3.1/mypeless-0.3.1-arm64.zip',
+      },
+    ],
+  });
+  assert.equal(zipOnly.platforms.macos.name, 'mypeless-0.3.1-arm64.zip');
+
+  const dmgOnly = normalizeReleasePayload({
+    tag_name: 'v0.2.0',
+    assets: [
+      {
+        name: 'mypeless-0.2.0-arm64.dmg',
+        size: 200,
+        browser_download_url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.0/mypeless-0.2.0-arm64.dmg',
+      },
+    ],
+  });
+  assert.equal(dmgOnly.platforms.macos.name, 'mypeless-0.2.0-arm64.dmg');
+  assert.equal(dmgOnly.dmg.name, 'mypeless-0.2.0-arm64.dmg');
+
+  const macZipZh = getPlatformDownloadInfo(zipOnly, 'macos', 'zh');
+  assert.match(macZipZh.cta, /ZIP/);
+  assert.match(macZipZh.steps[0], /解压/);
+
+  const macZipEn = getPlatformDownloadInfo(zipOnly, 'macos', 'en');
+  assert.match(macZipEn.cta, /ZIP/);
+  assert.match(macZipEn.steps[0], /Unzip/i);
+
+  const macDmgZh = getPlatformDownloadInfo(dmgOnly, 'macos', 'zh');
+  assert.match(macDmgZh.cta, /DMG/);
+  assert.match(macDmgZh.steps[0], /DMG/);
+
+  const macDmgEn = getPlatformDownloadInfo(dmgOnly, 'macos', 'en');
+  assert.match(macDmgEn.cta, /DMG/);
+  assert.match(macDmgEn.steps[0], /DMG/i);
 });
 
 test('GET /api/release returns normalized GitHub release and caches subsequent calls', async () => {
@@ -139,7 +210,8 @@ test('GET /api/release returns normalized GitHub release and caches subsequent c
   assert.match(first.headers.get('Cache-Control') || '', /max-age=300/);
   const body = await first.json();
   assert.equal(body.tag, 'v0.2.1');
-  assert.equal(body.dmg.name, 'mypeless-0.2.1-arm64.dmg');
+  assert.equal(body.dmg.name, 'mypeless-0.2.1-arm64.zip');
+  assert.equal(body.platforms.macos.name, 'mypeless-0.2.1-arm64.zip');
   assert.equal(body.platforms.windows.name, 'mypeless-setup-0.2.1-amd64.exe');
   assert.equal(body.platforms.android.name, 'mypeless-remote-0.2.1.apk');
 
@@ -183,9 +255,9 @@ test('/download routes stream macOS, Windows, and Android binaries with proper h
   };
 
   const cases = [
-    ['/download', 'application/x-apple-diskimage', 'mypeless-0.2.1-arm64.dmg'],
-    ['/download/macos', 'application/x-apple-diskimage', 'mypeless-0.2.1-arm64.dmg'],
-    ['/download/latest', 'application/x-apple-diskimage', 'mypeless-0.2.1-arm64.dmg'],
+    ['/download', 'application/zip', 'mypeless-0.2.1-arm64.zip'],
+    ['/download/macos', 'application/zip', 'mypeless-0.2.1-arm64.zip'],
+    ['/download/latest', 'application/zip', 'mypeless-0.2.1-arm64.zip'],
     ['/download/windows', 'application/vnd.microsoft.portable-executable', 'mypeless-setup-0.2.1-amd64.exe'],
     ['/download/windows/portable', 'application/vnd.microsoft.portable-executable', 'mypeless-win.exe'],
     ['/download/android', 'application/vnd.android.package-archive', 'mypeless-remote-0.2.1.apk'],
@@ -208,7 +280,7 @@ test('/download routes stream macOS, Windows, and Android binaries with proper h
 
   const direct = await worker.fetch(new Request('https://mypeless.ybbapp.com/download/android?direct=1'), env);
   assert.equal(direct.status, 302);
-  assert.equal(direct.headers.get('Location'), sampleGitHubRelease.assets[5].browser_download_url);
+  assert.equal(direct.headers.get('Location'), sampleGitHubRelease.assets[6].browser_download_url);
 
   const failingEnv = {
     FETCH: async url => {
@@ -220,7 +292,36 @@ test('/download routes stream macOS, Windows, and Android binaries with proper h
   };
   const fallbackRedirect = await worker.fetch(new Request('https://mypeless.ybbapp.com/download/windows'), failingEnv);
   assert.equal(fallbackRedirect.status, 302);
-  assert.equal(fallbackRedirect.headers.get('Location'), sampleGitHubRelease.assets[2].browser_download_url);
+  assert.equal(fallbackRedirect.headers.get('Location'), sampleGitHubRelease.assets[3].browser_download_url);
+
+  // Legacy DMG-only release still streams with application/x-apple-diskimage.
+  resetReleaseCache();
+  const legacyRelease = {
+    tag_name: 'v0.2.0',
+    assets: [
+      {
+        name: 'mypeless-0.2.0-arm64.dmg',
+        size: payloadBytes.byteLength,
+        browser_download_url: 'https://github.com/ybbapp/mypeless/releases/download/v0.2.0/mypeless-0.2.0-arm64.dmg',
+      },
+    ],
+  };
+  const legacyEnv = {
+    FETCH: async url => {
+      if (url === GITHUB_LATEST_RELEASE_API) {
+        return new Response(JSON.stringify(legacyRelease), { status: 200 });
+      }
+      return new Response(payloadBytes, {
+        status: 200,
+        headers: { 'Content-Length': String(payloadBytes.byteLength) },
+      });
+    },
+  };
+  const legacyRes = await worker.fetch(new Request('https://mypeless.ybbapp.com/download/macos'), legacyEnv);
+  assert.equal(legacyRes.status, 200);
+  assert.equal(legacyRes.headers.get('Content-Type'), 'application/x-apple-diskimage');
+  assert.equal(legacyRes.headers.get('Content-Disposition'), 'attachment; filename="mypeless-0.2.0-arm64.dmg"');
+  resetReleaseCache();
 
   const postRes = await worker.fetch(new Request('https://mypeless.ybbapp.com/download', { method: 'POST' }), env);
   assert.equal(postRes.status, 405);
@@ -283,7 +384,7 @@ test('getPlatformDownloadInfo provides valid routes and metadata for all platfor
   for (const lang of ['zh', 'en']) {
     const mac = getPlatformDownloadInfo(normalized, 'macos', lang);
     assert.equal(mac.href, '/download/macos');
-    assert.match(mac.specs, /mypeless-0\.2\.1-arm64\.dmg/);
+    assert.match(mac.specs, /mypeless-0\.2\.1-arm64\.zip/);
 
     const win = getPlatformDownloadInfo(normalized, 'windows', lang);
     assert.equal(win.href, '/download/windows');

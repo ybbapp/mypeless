@@ -86,11 +86,12 @@ function selectDownloadAsset(release, target) {
     default: {
       const asset = release?.platforms?.macos || release?.dmg;
       if (!asset) return null;
+      const isDmg = /\.dmg$/i.test(asset.name || '') || /\.dmg(?:$|[?#])/i.test(asset.url || '');
       return {
         asset,
-        contentType: 'application/x-apple-diskimage',
-        fallbackName: 'mypeless-macos.dmg',
-        ext: '.dmg',
+        contentType: isDmg ? 'application/x-apple-diskimage' : 'application/zip',
+        fallbackName: isDmg ? 'mypeless-macos.dmg' : 'mypeless-macos.zip',
+        ext: isDmg ? '.dmg' : '.zip',
       };
     }
   }

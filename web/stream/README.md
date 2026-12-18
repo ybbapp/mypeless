@@ -3,8 +3,8 @@
 `https://mypeless.ybbapp.com` serves both the official Mypeless website + macOS download portal and the pure-LAN phone microphone / Mac remote web app:
 
 - `/` — Official Mypeless product homepage & download portal (`public/index.html`). Legacy mobile bookmarks at `/#<token>` or `/#id=<token>` automatically redirect client-side to `/m#<token>`.
-- `/download` (aliases `/download/macos`, `/download/latest`) — Edge-cached macOS `.dmg` download proxy synced with the latest GitHub Release (`ybbapp/mypeless`), with `?direct=1` and automatic `302` fallback to GitHub Releases.
-- `/api/release` — Cached JSON metadata for the latest GitHub Release (`tag`, `version`, `dmg`, `checksumsUrl`), falling back to built-in metadata if GitHub API is unavailable.
+- `/download` (aliases `/download/macos`, `/download/latest`) — Edge-cached macOS `.zip` download proxy synced with the latest GitHub Release (`ybbapp/mypeless`, falling back to legacy `.dmg` when no `.zip` is published), with `?direct=1` and automatic `302` fallback to GitHub Releases.
+- `/api/release` — Cached JSON metadata for the latest GitHub Release (`tag`, `version`, `platforms`, legacy `dmg` alias, `checksumsUrl`), falling back to built-in metadata if GitHub API is unavailable.
 - `/m` & `/mic` — Pure-LAN WebRTC phone microphone, Mac remote, and desktop preview (`public/mic.html`).
 
 Connect the phone and Mac to the same LAN. Open **Mypeless → 首页 → 局域网手机麦** on your Mac and scan the QR code with the phone camera to connect automatically, or open `/mic` and paste the connection link copied from the Mac app. Grant microphone access when prompted, and add the page to a bookmark or the home screen to reconnect directly next time.

@@ -40,7 +40,7 @@ web-test: ## Run web/stream tests
 
 check-all: check web-test ## Run all Go and web/stream checks
 
-macos: ## Build and sign macOS .app, .dmg, and update archive
+macos: ## Build and sign macOS .app, .zip, and update archive (set BUILD_DMG=1 for .dmg)
 	./scripts/package-macos.sh
 
 macos-beta: ## Build and sign Mypeless Beta
@@ -50,7 +50,7 @@ macos-install-beta: macos-beta ## Install the signed Beta app
 	rm -rf "/Applications/Mypeless Beta.app"
 	ditto "build/darwin-$(ARCH)-beta/Mypeless Beta.app" "/Applications/Mypeless Beta.app"
 
-macos-release: ## Build, Developer ID sign, and notarize macOS .app and .dmg
+macos-release: ## Build, Developer ID sign, and notarize macOS .app and .zip (set BUILD_DMG=1 for .dmg)
 	RELEASE_SIGN=1 NOTARIZE=1 ./scripts/package-macos.sh
 
 macos-install: macos ## Build, sign, and install /Applications/Mypeless.app

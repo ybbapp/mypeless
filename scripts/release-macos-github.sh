@@ -39,7 +39,7 @@ win_manifest="$win_dir/update-windows-amd64.json"
 win_install_ps1="$win_dir/install.ps1"
 win_exe="build/mypeless-win.exe"
 
-for required in "$zip" "$dmg" "$archive" "$manifest" "$win_setup" "$win_archive" "$win_manifest" "$win_install_ps1" "$win_exe"; do
+for required in "$zip" "$archive" "$manifest" "$win_setup" "$win_archive" "$win_manifest" "$win_install_ps1" "$win_exe"; do
     if [[ ! -f "$required" ]]; then
         echo "Error: missing release artifact: $required" >&2
         exit 1
@@ -57,23 +57,28 @@ fi
 if [[ "${NOTARIZE:-0}" == "1" || "${RELEASE_SIGN:-0}" == "1" ]]; then
     app_authority=$(codesign -dvvv "$package_dir/Mypeless.app" 2>&1 | awk -F= '/^Authority=/{print $2; exit}')
     if [[ "$app_authority" != "Developer ID Application:"* ]]; then
-        echo "Error: refusing to publish $dmg signed with \"$app_authority\" (expected Developer ID Application)." >&2
+        echo "Error: refusing to publish $zip signed with \"$app_authority\" (expected Developer ID Application)." >&2
         exit 1
     fi
-    xcrun stapler validate "$dmg"
-    spctl -a -vv --type open "$dmg"
+    xcrun stapler validate "$package_dir/Mypeless.app"
     spctl -a -vv "$package_dir/Mypeless.app"
+    if [[ -f "$dmg" ]]; then
+        xcrun stapler validate "$dmg"
+        spctl -a -vv --type open "$dmg"
+    fi
 fi
 
 binary_assets=(
     "$zip"
-    "$dmg"
     "$archive"
     "$win_setup"
     "$win_archive"
     "$win_install_ps1"
     "$win_exe"
 )
+if [[ -f "$dmg" ]]; then
+    binary_assets+=("$dmg")
+fi
 if [[ -n "$android_apk" && -f "$android_apk" ]]; then
     binary_assets+=("$android_apk")
 fi
@@ -92,15 +97,22 @@ manifest_assets=(
 )
 
 notes_file=$(mktemp)
-trap 'rm -f "$notes_file"' EXIT
+changelog_notes=$(mktemp)
+trap 'rm -f "$notes_file" "$changelog_notes"' EXIT
 awk -v ver="$version" '
     $0 ~ "^## (\\[)?v?" ver "(\\]|$| )" { in_sec = 1; next }
     /^## / && in_sec { exit }
     in_sec { print }
-' CHANGELOG.md > "$notes_file"
-if [[ ! -s "$notes_file" ]]; then
-    printf 'Mypeless %s\n' "$tag" > "$notes_file"
-fi
+' CHANGELOG.md > "$changelog_notes"
+{
+    printf '### macOS 安装\n\n'
+    printf '下载 `%s` 后解压，将 `Mypeless.app` 拖入「应用程序」。\n\n' "$(basename "$zip")"
+    if [[ -s "$changelog_notes" ]]; then
+        cat "$changelog_notes"
+    else
+        printf 'Mypeless %s\n' "$tag"
+    fi
+} > "$notes_file"
 
 if gh release view "$tag" >/dev/null 2>&1; then
     echo "Updating existing release $tag (uploading binaries first, manifests last)..."

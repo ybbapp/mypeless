@@ -209,7 +209,8 @@ export function getPlatformDownloadInfo(release, osKey, lang = 'zh') {
 
     case 'macos':
     default: {
-      const name = macAsset?.name || 'mypeless-0.2.5-arm64.dmg';
+      const name = macAsset?.name || 'mypeless-0.2.5-arm64.zip';
+      const isDmg = /\.dmg$/i.test(name);
       const size = formatBytes(macAsset?.size, '10.7 MB');
       const links = [
         {
@@ -229,16 +230,20 @@ export function getPlatformDownloadInfo(release, osKey, lang = 'zh') {
         os: 'macos',
         label: 'macOS',
         title: `Mypeless ${tag} · macOS`,
-        specs: isEn
-          ? `${name} · ${size} · Apple Silicon · macOS 13+`
-          : `${name} · ${size} · Apple Silicon · macOS 13+`,
+        specs: `${name} · ${size} · Apple Silicon · macOS 13+`,
         heroCta: isEn ? 'Download for macOS' : '下载 macOS 版',
-        cta: isEn ? 'Download DMG' : '下载 macOS DMG',
+        cta: isDmg
+          ? (isEn ? 'Download DMG' : '下载 macOS DMG')
+          : (isEn ? 'Download ZIP' : '下载 macOS ZIP'),
         href: '/download/macos',
         directHref: '/download/macos?direct=1',
-        steps: isEn
-          ? ['Drag into Applications', 'Grant Mic & Accessibility', 'Double-tap Control to speak']
-          : ['拖入「应用程序」', '授予麦克风与辅助权限', '连按 Control 开说'],
+        steps: isDmg
+          ? (isEn
+            ? ['Open DMG, drag to Applications', 'Grant Mic & Accessibility', 'Double-tap Control to speak']
+            : ['打开 DMG 拖入「应用程序」', '授予麦克风与辅助权限', '连按 Control 开说'])
+          : (isEn
+            ? ['Unzip, drag to Applications', 'Grant Mic & Accessibility', 'Double-tap Control to speak']
+            : ['解压后拖入「应用程序」', '授予麦克风与辅助权限', '连按 Control 开说']),
         command: `shasum -a 256 ~/Downloads/${name}`,
         commandLabel: 'SHA-256',
         extraLinks: links,

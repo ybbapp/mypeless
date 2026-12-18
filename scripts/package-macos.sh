@@ -112,6 +112,14 @@ EOF
 load_local_codesign_config
 NOTARIZE="${NOTARIZE:-0}"
 RELEASE_SIGN="${RELEASE_SIGN:-0}"
+BUILD_DMG="${BUILD_DMG:-0}"
+case "$BUILD_DMG" in
+    0|1) ;;
+    *)
+        printf 'Error: invalid BUILD_DMG="%s" (expected 0 or 1).\n' "$BUILD_DMG" >&2
+        exit 1
+        ;;
+esac
 if [[ "$NOTARIZE" == "1" || "$RELEASE_SIGN" == "1" ]]; then
     NOTARIZE=1
     RELEASE_SIGN=1
@@ -231,16 +239,18 @@ if command -v swiftc >/dev/null && [[ ${sdk%%.*} =~ ^[0-9]+$ ]] && (( ${sdk%%.*}
     codesign "${sign_flags[@]}" "$helper"
 fi
 
-# Always re-sign the app (with hardened runtime + timestamp when non-ad-hoc) and
-# rebuild + sign the DMG from the freshly signed app so DMG and App never drift.
+# Always re-sign the app (with hardened runtime + timestamp when non-ad-hoc).
+# Optionally build + sign a DMG from the freshly signed app when BUILD_DMG=1.
 codesign "${sign_flags[@]}" --entitlements entitlements.plist "$app"
 stage=$(mktemp -d)
-ditto "$app" "$stage/$app_name.app"
-ln -s /Applications "$stage/Applications"
-rm -f "$dmg"
-hdiutil create -ov -format UDZO -volname "$app_name" -srcfolder "$stage" "$dmg"
-if [[ "$sign_identity" != "-" ]]; then
-    codesign --force --timestamp --sign "$sign_identity" "$dmg"
+if [[ "$BUILD_DMG" == "1" ]]; then
+    ditto "$app" "$stage/$app_name.app"
+    ln -s /Applications "$stage/Applications"
+    rm -f "$dmg"
+    hdiutil create -ov -format UDZO -volname "$app_name" -srcfolder "$stage" "$dmg"
+    if [[ "$sign_identity" != "-" ]]; then
+        codesign --force --timestamp --sign "$sign_identity" "$dmg"
+    fi
 fi
 
 codesign --verify --deep --strict --verbose=2 "$app"
@@ -272,11 +282,16 @@ if ! codesign -d --entitlements - --xml "$app" 2>/dev/null | grep -q "com.apple.
     printf 'Missing com.apple.security.device.audio-input entitlement on %s\n' "$app" >&2
     exit 1
 fi
-hdiutil verify "$dmg"
+if [[ "$BUILD_DMG" == "1" ]]; then
+    hdiutil verify "$dmg"
+fi
 
 if [[ "$sign_identity" != "-" ]]; then
     spctl_app_out=$(spctl -a -vv "$app" 2>&1 || true)
-    spctl_dmg_out=$(spctl -a -vv --type open "$dmg" 2>&1 || true)
+    spctl_dmg_out=""
+    if [[ "$BUILD_DMG" == "1" ]]; then
+        spctl_dmg_out=$(spctl -a -vv --type open "$dmg" 2>&1 || true)
+    fi
     if printf '%s\n%s\n' "$spctl_app_out" "$spctl_dmg_out" | grep -qiE 'CSSMERR_TP_CERT_REVOKED|revoked'; then
         if [[ "$RELEASE_SIGN" == "1" ]]; then
             printf 'Error: signing certificate is revoked (CSSMERR_TP_CERT_REVOKED):\n%s\n%s\n' "$spctl_app_out" "$spctl_dmg_out" >&2
@@ -287,11 +302,17 @@ if [[ "$sign_identity" != "-" ]]; then
 fi
 
 if [[ "$NOTARIZE" == "1" ]]; then
-    printf 'Submitting %s for notarization (profile: %s)...\n' "$dmg" "$NOTARY_PROFILE"
+    if [[ "$BUILD_DMG" == "1" ]]; then
+        notary_target="$dmg"
+    else
+        notary_target="$stage/$slug-${version}-${arch}-notarize.zip"
+        ditto -c -k --sequesterRsrc --keepParent "$app" "$notary_target"
+    fi
+    printf 'Submitting %s for notarization (profile: %s)...\n' "$notary_target" "$NOTARY_PROFILE"
     notary_log=$(mktemp)
-    if ! xcrun notarytool submit "$dmg" --keychain-profile "$NOTARY_PROFILE" --wait 2>&1 | tee "$notary_log"; then
+    if ! xcrun notarytool submit "$notary_target" --keychain-profile "$NOTARY_PROFILE" --wait 2>&1 | tee "$notary_log"; then
         sub_id=$(awk '/^[[:space:]]*id:[[:space:]]*/{print $2; exit}' "$notary_log")
-        printf 'Error: notarization failed for %s.\n' "$dmg" >&2
+        printf 'Error: notarization failed for %s.\n' "$notary_target" >&2
         if [[ -n "$sub_id" ]]; then
             printf 'Inspect the notarization log with:\n  xcrun notarytool log %s --keychain-profile "%s"\n' "$sub_id" "$NOTARY_PROFILE" >&2
         else
@@ -307,13 +328,15 @@ if [[ "$NOTARIZE" == "1" ]]; then
         fi
         exit 1
     fi
-    # The submitted DMG contains this exact signed app. Attach its ticket
-    # before creating either standalone archive for offline installation.
+    # The submitted archive contains this exact signed app. Attach its ticket
+    # before creating the final standalone archives for offline installation.
     xcrun stapler staple "$app"
     xcrun stapler validate "$app"
-    xcrun stapler staple "$dmg"
-    xcrun stapler validate "$dmg"
-    spctl -a -vv --type open "$dmg"
+    if [[ "$BUILD_DMG" == "1" ]]; then
+        xcrun stapler staple "$dmg"
+        xcrun stapler validate "$dmg"
+        spctl -a -vv --type open "$dmg"
+    fi
     spctl -a -vv "$app"
 fi
 
@@ -352,9 +375,14 @@ if [[ "$CHANNEL" == stable && -n "${MYGO_UPDATER_PRIVATE_KEY:-}" && -f "$update_
 fi
 
 # Distribute the same signed bundle without a disk-image mount.
-ditto -c -k --keepParent "$app" "$stage/$app_name.zip"
+ditto -c -k --sequesterRsrc --keepParent "$app" "$stage/$app_name.zip"
 mv -f "$stage/$app_name.zip" "$zip"
 
 app_bytes=$(find "$app" -type f -exec stat -f '%z' {} + | awk '{ total += $1 } END { printf "%.0f", total }')
 printf '%s: %s bytes\n' "$app" "$app_bytes"
-stat -f '%N: %z bytes' "$dmg" "$zip" "$executable"
+if [[ "$BUILD_DMG" == "1" ]]; then
+    stat -f '%N: %z bytes' "$zip" "$dmg" "$executable"
+else
+    stat -f '%N: %z bytes' "$zip" "$executable"
+fi
+printf 'Primary macOS package: %s\n' "$zip"

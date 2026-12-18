@@ -491,7 +491,7 @@ func TestMacArchivesIncludeNotarizedApp(t *testing.T) {
 	}
 	remaining := string(script)
 	for _, command := range []string{
-		`notarytool submit "$dmg"`,
+		`notarytool submit "$notary_target"`,
 		`stapler staple "$app"`,
 		`stapler validate "$app"`,
 	} {
@@ -501,7 +501,7 @@ func TestMacArchivesIncludeNotarizedApp(t *testing.T) {
 			t.Fatalf("missing or out-of-order packaging step %s", command)
 		}
 	}
-	for _, archive := range []string{`-czf "$update_archive" Mypeless.app`, `ditto -c -k --keepParent "$app"`} {
+	for _, archive := range []string{`-czf "$update_archive" Mypeless.app`, `ditto -c -k --sequesterRsrc --keepParent "$app"`} {
 		if !strings.Contains(remaining, archive) {
 			t.Errorf("archive must follow ticket validation: %s", archive)
 		}

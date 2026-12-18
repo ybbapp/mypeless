@@ -69,7 +69,7 @@ export function isTrustedGitHubUrl(raw) {
   }
 }
 
-export function safeFileName(name, fallback = 'mypeless-macos.dmg', ext = '.dmg') {
+export function safeFileName(name, fallback = 'mypeless-macos.zip', ext = '.zip') {
   if (typeof name !== 'string') return fallback;
   const cleaned = name.replace(/[^a-zA-Z0-9._-]/g, '');
   if (!cleaned || cleaned.startsWith('.')) return fallback;
@@ -94,10 +94,12 @@ export function normalizeReleasePayload(payload) {
   const assets = Array.isArray(payload.assets) ? payload.assets : [];
   const trusted = assets.filter(asset => typeof asset?.name === 'string' && isTrustedGitHubUrl(asset.browser_download_url));
 
-  const dmgAsset =
+  const macAsset =
+    trusted.find(asset => /arm64\.zip$/i.test(asset.name)) ||
+    trusted.find(asset => /\.zip$/i.test(asset.name)) ||
     trusted.find(asset => /arm64\.dmg$/i.test(asset.name)) ||
     trusted.find(asset => /\.dmg$/i.test(asset.name));
-  if (!dmgAsset) return null;
+  if (!macAsset) return null;
 
   const winSetupAsset =
     trusted.find(asset => /setup.*\.exe$/i.test(asset.name)) ||
@@ -111,7 +113,10 @@ export function normalizeReleasePayload(payload) {
     ? payload.html_url
     : `https://github.com/${GITHUB_REPO}/releases/tag/${encodeURIComponent(tag)}`;
 
-  const macos = toAsset(dmgAsset, 'mypeless-macos.dmg', '.dmg');
+  const isDmg = /\.dmg$/i.test(macAsset.name);
+  const macos = isDmg
+    ? toAsset(macAsset, 'mypeless-macos.dmg', '.dmg')
+    : toAsset(macAsset, 'mypeless-macos.zip', '.zip');
   const windowsBase = toAsset(winSetupAsset, 'mypeless-setup.exe', '.exe');
   const windows = windowsBase
     ? {
