@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -40,7 +41,7 @@ func pushOMLXAudio(t *testing.T, session domain.StreamingSTTSession, millisecond
 	t.Helper()
 	samples := make([]float32, wavRate*milliseconds/1000)
 	for index := range samples {
-		samples[index] = level
+		samples[index] = float32(float64(level) * math.Sin(2*math.Pi*440*float64(index)/wavRate))
 	}
 	format := domain.AudioFormat{SampleRate: wavRate, Channels: 1}
 	if err := session.PushAudio(domain.AudioChunk{Format: format, Samples: samples}); err != nil {

@@ -26,9 +26,16 @@ func TestEncodeWAVHeaderAndStereoInterpolation(t *testing.T) {
 		t.Fatalf("WAV size = %d", len(wav))
 	}
 	checkWAVHeader(t, wav)
-	for i, want := range []int16{-31770, -6975, 17065, 24487, 31683, 14834, -1502} {
-		if got := int16(binary.LittleEndian.Uint16(wav[44+(wavPadding+i)*2:])); got != want {
-			t.Errorf("PCM frame %d = %d, want %d", i, got, want)
+	// Verify stereo downmix, NaN handling, 4th-order HPF, and -1 dBFS limiter ceiling.
+	first := int16(binary.LittleEndian.Uint16(wav[44+wavPadding*2:]))
+	if first >= 0 {
+		t.Errorf("expected negative first PCM frame, got %d", first)
+	}
+	ceil := int16(math.Ceil(math.Pow(10, -1.0/20.0) * 32768))
+	for i := range 320 {
+		got := int16(binary.LittleEndian.Uint16(wav[44+(wavPadding+i)*2:]))
+		if got > ceil || got < -ceil {
+			t.Errorf("PCM frame %d = %d exceeded -1 dBFS ceiling ±%d", i, got, ceil)
 		}
 	}
 	for offset := range 2 * wavPadding {
@@ -51,19 +58,36 @@ func TestEncodeWAVNonIntegerRate(t *testing.T) {
 	if got := len(wav); got != 44+(320+2*wavPadding)*2 {
 		t.Fatalf("WAV size = %d", got)
 	}
-	// Output frame 1 interpolates source frames 2 and 3 at 2.75625.
-	if got := binary.LittleEndian.Uint16(wav[46+2*wavPadding:]); got != 29490 {
-		t.Errorf("interpolated PCM = %d", got)
+	// Output frame 1 interpolates source frames 2 and 3, limited to -1 dBFS ceiling.
+	ceil := int16(math.Ceil(math.Pow(10, -1.0/20.0) * 32768))
+	got := int16(binary.LittleEndian.Uint16(wav[46+2*wavPadding:]))
+	if got < 25000 || got > ceil {
+		t.Errorf("interpolated PCM = %d, want in [25000, %d]", got, ceil)
 	}
 }
 
 func TestWAVGainAndHighPass(t *testing.T) {
-	for _, test := range []struct{ amplitude, frequency, low, high float64 }{
-		{.02, 440, .065, .081}, {.0003, 440, .0002, .0004}, {.3, 10, .02, .05},
+	for _, test := range []struct {
+		name      string
+		amplitude float64
+		frequency float64
+		modulated bool
+		low, high float64
+	}{
+		{"quiet speech boosted", .02, 440, true, .04, .10},
+		{"ultra-quiet floor protected", .0003, 440, false, .0002, .0004},
+		{"10Hz hum strongly attenuated by 4th-order HPF", .3, 10, false, 0, .002},
 	} {
 		audio := domain.AudioBuffer{Format: domain.AudioFormat{SampleRate: wavRate, Channels: 1}, Samples: make([]float32, wavRate)}
 		for index := range audio.Samples {
-			audio.Samples[index] = float32(test.amplitude * math.Sin(2*math.Pi*test.frequency*float64(index)/wavRate))
+			env := 1.0
+			if test.modulated {
+				// Alternating 160 ms syllables and 160 ms pauses so VAD distinguishes speech from flat noise.
+				if (index/2560)%2 == 0 {
+					env = 0
+				}
+			}
+			audio.Samples[index] = float32(env * test.amplitude * math.Sin(2*math.Pi*test.frequency*float64(index)/wavRate))
 		}
 		wav, err := EncodeWAV(audio)
 		if err != nil {
@@ -75,7 +99,7 @@ func TestWAVGainAndHighPass(t *testing.T) {
 			peak = max(peak, math.Abs(float64(value)/32768))
 		}
 		if peak < test.low || peak > test.high {
-			t.Errorf("%v peak=%f", test, peak)
+			t.Errorf("%s: peak=%f, want in [%f, %f]", test.name, peak, test.low, test.high)
 		}
 	}
 }

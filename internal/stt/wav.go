@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/ybbapp/mypeless/internal/audio"
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
@@ -17,16 +18,16 @@ const (
 
 // EncodeWAV converts interleaved PCM to mono, 16 kHz, signed 16-bit PCM WAV.
 // The frame count and sample rate determine duration.
-func EncodeWAV(audio domain.AudioBuffer) ([]byte, error) {
-	if len(audio.Samples) == 0 {
+func EncodeWAV(buf domain.AudioBuffer) ([]byte, error) {
+	if len(buf.Samples) == 0 {
 		return nil, domain.ErrNoSpeech
 	}
-	rate, channels := audio.Format.SampleRate, audio.Format.Channels
-	if rate <= 0 || channels <= 0 || len(audio.Samples)%channels != 0 {
+	rate, channels := buf.Format.SampleRate, buf.Format.Channels
+	if rate <= 0 || channels <= 0 || len(buf.Samples)%channels != 0 {
 		return nil, fmt.Errorf("%w: invalid PCM format", domain.ErrInvalidConfig)
 	}
 
-	inputFrames := len(audio.Samples) / channels
+	inputFrames := len(buf.Samples) / channels
 	outputFrames := math.Round(float64(inputFrames) * wavRate / float64(rate))
 	if float64(inputFrames)/float64(rate) < minAudioMS/1000.0 {
 		return nil, domain.ErrNoSpeech
@@ -36,34 +37,34 @@ func EncodeWAV(audio domain.AudioBuffer) ([]byte, error) {
 		return nil, fmt.Errorf("%w: audio exceeds the RIFF size limit", domain.ErrInvalidConfig)
 	}
 
-	filtered := make([]float32, int(outputFrames))
-	const alpha = 1 / (1 + 2*math.Pi*80/wavRate)
-	var previous, high, peak, energy, inputEnergy float64
+	resampled := make([]float32, int(outputFrames))
+	var rawPeak float64
 	for frame := range int(outputFrames) {
 		position := float64(frame) * float64(rate) / wavRate
 		left := min(int(position), inputFrames-1)
 		right := min(left+1, inputFrames-1)
-		first := monoFrame(audio.Samples[left*channels:][:channels])
-		second := monoFrame(audio.Samples[right*channels:][:channels])
+		first := monoFrame(buf.Samples[left*channels:][:channels])
+		second := monoFrame(buf.Samples[right*channels:][:channels])
 		sample := first + (second-first)*(position-float64(left))
-		inputEnergy += sample * sample
-		high = alpha * (high + sample - previous)
-		previous = sample
-		filtered[frame] = float32(high)
-		peak = max(peak, math.Abs(high))
-		energy += high * high
+		resampled[frame] = float32(sample)
+		rawPeak = max(rawPeak, math.Abs(sample))
+	}
+	if rawPeak < 0.5/32768 {
+		return nil, domain.ErrNoSpeech
+	}
+	// Apply 4th-order 80 Hz Butterworth high-pass, speech-aware leveler, and
+	// -1 dBFS limiter strictly to the STT copy. Archived recordings stay raw.
+	processed, _ := audio.ProcessSamples(resampled, wavRate, audio.DefaultDSPParams())
+	var peak float64
+	for _, v := range processed {
+		peak = max(peak, math.Abs(float64(v)))
 	}
 	if peak < 0.5/32768 {
 		return nil, domain.ErrNoSpeech
 	}
-	rms := math.Sqrt(energy / outputFrames)
-	gain := min(1.0, 1/peak)
-	if energy >= .25*inputEnergy && peak >= .008 && rms >= .001 && rms < .06 && peak < .9 {
-		gain = min(4.0, .06/rms, .9/peak)
-	}
-	wav := newWAV(len(filtered) + 2*wavPadding)
-	for frame, value := range filtered {
-		sample := max(-1.0, min(1.0, float64(value)*gain))
+	wav := newWAV(len(processed) + 2*wavPadding)
+	for frame, value := range processed {
+		sample := max(-1.0, min(1.0, float64(value)))
 		scale := 32767.0
 		if sample < 0 {
 			scale = 32768

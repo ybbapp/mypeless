@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -33,7 +34,7 @@ func (testSecrets) Delete(context.Context, string) error      { panic("unexpecte
 func testAudio() domain.AudioBuffer {
 	samples := make([]float32, 480)
 	for i := range samples {
-		samples[i] = .25
+		samples[i] = float32(0.25 * math.Sin(2*math.Pi*440*float64(i)/16000))
 	}
 	return domain.AudioBuffer{Format: domain.AudioFormat{SampleRate: 16000, Channels: 1}, Samples: samples}
 }

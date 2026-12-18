@@ -20,6 +20,7 @@ import (
 
 	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
+	"github.com/ybbapp/mypeless/internal/audio"
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
@@ -275,6 +276,8 @@ type appleSpeechStream struct {
 	task        speechTask
 	opts        domain.TranscribeOptions
 	stopContext func() bool
+	dsp         *audio.DSPProcessor
+	dspRate     int
 
 	resultMu       sync.Mutex
 	endedAt        time.Time
@@ -322,6 +325,13 @@ func (stream *appleSpeechStream) PushAudio(chunk domain.AudioChunk) error {
 			stream.fail(err)
 			return err
 		}
+	}
+	if chunk.Format.Channels == 1 && len(chunk.Samples) > 0 && chunk.Format.SampleRate > 0 {
+		if stream.dsp == nil || stream.dspRate != chunk.Format.SampleRate {
+			stream.dsp = audio.NewDSPProcessor(chunk.Format.SampleRate, audio.DefaultDSPParams())
+			stream.dspRate = chunk.Format.SampleRate
+		}
+		chunk.Samples = stream.dsp.ProcessFloat32(chunk.Samples)
 	}
 	buffer, err := speechPCMBuffer(chunk)
 	if err != nil || buffer == 0 {
