@@ -489,5 +489,6 @@ test('remote modules and app wiring preserve CSP safety and WebRTC input channel
   assert.match(css, /overscroll-behavior:\s*none/);
   assert.match(html, /id="trackpad"/);
   assert.match(html, /id="settings-drawer"/);
-  assert.match(html, /id="kbd-dock"/);
+  assert.match(html, /id="composer-card"/);
+  assert.match(html, /id="kbd-toolbar"/);
 });

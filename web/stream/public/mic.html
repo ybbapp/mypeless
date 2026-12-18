@@ -272,14 +272,14 @@
             </span>
           </div>
           <div class="topbar-actions">
-            <button id="topbar-screen" type="button" class="topbar-btn topbar-screen" aria-pressed="false" aria-label="看桌面" title="看桌面">
+            <button id="topbar-screen" type="button" class="topbar-btn topbar-screen" data-keep-kbd="true" aria-pressed="false" aria-label="看桌面" title="看桌面">
               <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="2" y="3" width="20" height="14" rx="2"/>
                 <line x1="8" y1="21" x2="16" y2="21"/>
                 <line x1="12" y1="17" x2="12" y2="21"/>
               </svg>
             </button>
-            <button id="topbar-mute" type="button" class="topbar-btn topbar-mute" aria-pressed="false" aria-label="暂停静音" title="暂停静音">
+            <button id="topbar-mute" type="button" class="topbar-btn topbar-mute" data-keep-kbd="true" aria-pressed="false" aria-label="暂停静音" title="暂停静音">
               <svg class="icon-mic-on" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="9" y="2.5" width="6" height="11" rx="3"/>
                 <path d="M5 10.5a7 7 0 0 0 14 0"/>
@@ -422,7 +422,7 @@
 
         <!-- Layer 1: Large Immersive Wireless Trackpad -->
         <section class="trackpad-section" aria-label="无线触控板区">
-          <div id="trackpad" class="trackpad" role="application" aria-label="无线触控板，滑动移鼠标，轻点左键，长按左右滑动切换应用，右侧边缘单指垂直滚动" data-touching="false" data-dragging="false" data-scrolling="false" data-edge-scroll="false" data-app-switching="false" data-coasting="false" data-coasting-kind="" data-haptic-cue="" data-haptic-pulse="a" data-host-enter="" data-dpad-enabled="false" data-dpad-cooldown="false" data-active-dir="" data-flash-dir="">
+          <div id="trackpad" class="trackpad" data-keep-kbd="true" role="application" aria-label="无线触控板，滑动移鼠标，轻点左键，长按左右滑动切换应用，右侧边缘单指垂直滚动" data-touching="false" data-dragging="false" data-scrolling="false" data-edge-scroll="false" data-app-switching="false" data-coasting="false" data-coasting-kind="" data-haptic-cue="" data-haptic-pulse="a" data-host-enter="" data-dpad-enabled="false" data-dpad-cooldown="false" data-active-dir="" data-flash-dir="">
             <div class="trackpad-grid" aria-hidden="true"></div>
             <div class="trackpad-fx" aria-hidden="true"></div>
             <div class="trackpad-host-sweep" aria-hidden="true"></div>
@@ -482,14 +482,14 @@
           </div>
         </section>
 
-        <!-- Layer 2: Quick App Switcher, Desktop/Media Strip, Core High-Frequency Actions -->
-        <section class="remote-deck" aria-label="快捷控制区">
+        <!-- Layer 2: Quick App Switcher, Context Shortcut Strip, Unified Composer Card -->
+        <section class="remote-deck" aria-label="快捷控制与输入区">
           <div id="apps-bar" class="apps-bar" aria-label="快捷切换应用">
             <div id="apps-list" class="apps-list" role="list"></div>
             <span id="apps-empty" class="apps-empty">等待电脑同步常用应用…</span>
           </div>
 
-          <div class="micro-strip" id="micro-strip" data-expanded="none" aria-label="快捷工具与折叠控制">
+          <div class="micro-strip" id="micro-strip" data-keep-kbd="true" data-expanded="none" aria-label="快捷工具与折叠控制">
             <div class="micro-row micro-row-sub micro-row-media" id="micro-media" role="group" aria-label="音量与媒体控制" hidden>
               <button type="button" class="micro-btn" data-remote-media="play-pause" aria-label="播放或暂停" title="播放或暂停">
                 <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -589,87 +589,119 @@
                   <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>
                 </svg>
               </button>
-              <button id="kbd-toggle" type="button" class="micro-btn kbd-toggle-btn" aria-expanded="false" aria-controls="kbd-dock" aria-label="呼出虚拟键盘" title="虚拟键盘">
-                <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <rect x="2" y="5" width="20" height="14" rx="2"/>
-                  <line x1="6" y1="9" x2="6.01" y2="9"/>
-                  <line x1="10" y1="9" x2="10.01" y2="9"/>
-                  <line x1="14" y1="9" x2="14.01" y2="9"/>
-                  <line x1="18" y1="9" x2="18.01" y2="9"/>
-                  <line x1="6" y1="13" x2="6.01" y2="13"/>
-                  <line x1="18" y1="13" x2="18.01" y2="13"/>
-                  <line x1="9" y1="15" x2="15" y2="15"/>
-                </svg>
-              </button>
             </div>
           </div>
 
-          <div class="core-actions" id="core-actions" data-dictating="false" aria-label="核心操作">
-            <button id="dictation-cancel-btn" type="button" class="action-btn dictation-cancel-btn" aria-label="取消听写" hidden>
-              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <line x1="18" y1="6" x2="6" y2="18"/>
-                <line x1="6" y1="6" x2="18" y2="18"/>
-              </svg>
-            </button>
-            <button id="dictation-btn" type="button" class="action-btn dictation-btn" data-tone="idle">
-              <svg class="dictation-icon-mic" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="9" y="2.5" width="6" height="11" rx="3"/>
-                <path d="M5 10.5a7 7 0 0 0 14 0"/>
-                <line x1="12" y1="17.5" x2="12" y2="21.5"/>
-              </svg>
-              <span id="dictation-label">语音输入</span>
-            </button>
-            <button id="key-enter" type="button" class="action-btn enter-btn" data-remote-key="enter" aria-label="回车发送" title="回车发送">
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <polyline points="9 10 4 15 9 20"/>
-                <path d="M20 4v7a4 4 0 0 1-4 4H4"/>
-              </svg>
-            </button>
-          </div>
-          <p id="remote-version-footer" class="version-footer" aria-label="当前版本">Web v20261216.1</p>
-        </section>
-
-        <!-- Layer 3: Fallback Native Virtual Keyboard & Multiline Composer -->
-        <section id="kbd-dock" class="kbd-dock" aria-label="虚拟键盘与修饰键" hidden>
-          <div class="kbd-toolbar">
+          <div id="kbd-toolbar" class="kbd-toolbar" data-keep-kbd="true" role="toolbar" aria-label="修饰键与导航快捷键" hidden>
             <div class="kbd-mods" role="group" aria-label="修饰键（点亮单次，双击锁定）">
               <button type="button" class="kbd-mod-btn" data-mod="cmd" data-state="off" aria-pressed="false" aria-label="Command 修饰键">⌘</button>
               <button type="button" class="kbd-mod-btn" data-mod="opt" data-state="off" aria-pressed="false" aria-label="Option 修饰键">⌥</button>
               <button type="button" class="kbd-mod-btn" data-mod="ctrl" data-state="off" aria-pressed="false" aria-label="Control 修饰键">⌃</button>
               <button type="button" class="kbd-mod-btn" data-mod="shift" data-state="off" aria-pressed="false" aria-label="Shift 修饰键">⇧</button>
             </div>
+            <span class="kbd-toolbar-sep" aria-hidden="true"></span>
             <div class="kbd-nav-keys" role="group" aria-label="导航与功能键">
               <button type="button" class="kbd-fn-btn" data-remote-key="tab" aria-label="Tab">Tab</button>
               <button type="button" class="kbd-fn-btn" data-remote-key="escape" aria-label="Escape">Esc</button>
+              <button type="button" class="kbd-fn-btn" data-remote-key="backspace" data-key-repeat="true" aria-label="退格">⌫</button>
               <button type="button" class="kbd-fn-btn" data-remote-key="left" aria-label="左方向键">←</button>
               <button type="button" class="kbd-fn-btn" data-remote-key="up" aria-label="上方向键">↑</button>
               <button type="button" class="kbd-fn-btn" data-remote-key="down" aria-label="下方向键">↓</button>
               <button type="button" class="kbd-fn-btn" data-remote-key="right" aria-label="右方向键">→</button>
             </div>
           </div>
-          <div class="kbd-composer" id="kbd-composer">
-            <label class="sr-only" for="kbd-input">向电脑输入文字或快捷键</label>
+
+          <section id="composer-card" class="composer-card" data-keep-kbd="true" data-kbd-open="false" data-dictating="false" aria-label="输入与语音控制">
+            <label class="sr-only" for="kbd-input">输入文字或指令</label>
             <div class="kbd-input-wrap" id="kbd-input-wrap" data-replicated-value="">
-              <textarea id="kbd-input" class="kbd-input" rows="3" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="enter" placeholder="输入文字发送到电脑，或配合上方 ⌘⌥⌃⇧ 发送快捷键…"></textarea>
+              <textarea id="kbd-input" class="kbd-input" rows="1" data-keep-kbd="false" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="enter" placeholder="输入文字或指令"></textarea>
             </div>
-            <div class="kbd-composer-actions" role="group" aria-label="附件与发送">
-              <button id="kbd-attach-btn" type="button" class="kbd-attach-btn" aria-label="发送图片或文件到电脑输入框" title="发送图片或文件">
-                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
-                </svg>
-              </button>
-              <button id="kbd-send-btn" type="button" class="kbd-send-btn" data-empty="true" disabled aria-label="发送文字到电脑" title="发送（⌘/Ctrl + Enter）">
-                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <line x1="12" y1="19" x2="12" y2="5"/>
-                  <polyline points="6 11 12 5 18 11"/>
-                </svg>
-              </button>
+            <div class="composer-actions" data-keep-kbd="true">
+              <div class="composer-tools" role="group" aria-label="输入工具">
+                <button id="kbd-toggle" type="button" class="composer-tool-btn kbd-toggle-btn" data-keep-kbd="false" aria-expanded="false" aria-controls="kbd-toolbar" aria-label="展开键盘" title="展开键盘">
+                  <svg class="icon-kbd-open" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2" y="5" width="20" height="14" rx="2.5"/>
+                    <line x1="6" y1="9.5" x2="6.01" y2="9.5"/>
+                    <line x1="10" y1="9.5" x2="10.01" y2="9.5"/>
+                    <line x1="14" y1="9.5" x2="14.01" y2="9.5"/>
+                    <line x1="18" y1="9.5" x2="18.01" y2="9.5"/>
+                    <line x1="6" y1="13" x2="6.01" y2="13"/>
+                    <line x1="18" y1="13" x2="18.01" y2="13"/>
+                    <line x1="8.5" y1="15.5" x2="15.5" y2="15.5"/>
+                  </svg>
+                  <svg class="icon-kbd-close" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2" y="3.5" width="20" height="12.5" rx="2.5"/>
+                    <line x1="6" y1="7.5" x2="6.01" y2="7.5"/>
+                    <line x1="10" y1="7.5" x2="10.01" y2="7.5"/>
+                    <line x1="14" y1="7.5" x2="14.01" y2="7.5"/>
+                    <line x1="18" y1="7.5" x2="18.01" y2="7.5"/>
+                    <line x1="8.5" y1="11.5" x2="15.5" y2="11.5"/>
+                    <polyline points="8.5 18.5 12 21.5 15.5 18.5"/>
+                  </svg>
+                </button>
+                <button id="kbd-paste-btn" type="button" class="composer-tool-btn" data-keep-kbd="true" aria-label="粘贴" title="粘贴">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="8" y="2" width="8" height="4" rx="1"/>
+                    <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>
+                    <path d="M9 12h6"/>
+                    <path d="M9 16h4"/>
+                  </svg>
+                </button>
+                <button id="kbd-attach-btn" type="button" class="composer-tool-btn composer-attach-btn" data-keep-kbd="false" data-busy="false" aria-label="传图或文件" title="传图或文件">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/>
+                  </svg>
+                </button>
+              </div>
+              <div class="composer-primary-group" role="group" aria-label="语音与发送">
+                <button id="dictation-cancel-btn" type="button" class="composer-cancel-btn" data-keep-kbd="true" aria-label="取消听写" title="取消听写" hidden>
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="18" y1="6" x2="6" y2="18"/>
+                    <line x1="6" y1="6" x2="18" y2="18"/>
+                  </svg>
+                </button>
+                <button id="dictation-btn" type="button" class="composer-mic-btn" data-keep-kbd="true" data-tone="idle" data-blocked="false" aria-label="语音输入" title="语音输入">
+                  <svg class="dictation-icon-mic" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="9" y="2.5" width="6" height="11" rx="3"/>
+                    <path d="M5 10.5a7 7 0 0 0 14 0"/>
+                    <line x1="12" y1="17.5" x2="12" y2="21.5"/>
+                  </svg>
+                  <svg class="dictation-icon-mic-off" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="2" y1="2" x2="22" y2="22"/>
+                    <path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/>
+                    <path d="M5 10v2a7 7 0 0 0 12 5"/>
+                    <path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/>
+                    <path d="M9 9v3a3 3 0 0 0 5.12 2.12"/>
+                    <line x1="12" y1="19" x2="12" y2="22"/>
+                  </svg>
+                  <svg class="dictation-icon-stop" viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true">
+                    <rect x="4" y="4" width="16" height="16" rx="3"/>
+                  </svg>
+                  <svg class="dictation-icon-spinner" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+                    <path d="M12 3a9 9 0 1 1-9 9"/>
+                  </svg>
+                  <svg class="dictation-icon-skip" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polygon points="5 5 14 12 5 19 5 5" fill="currentColor"/>
+                    <line x1="19" y1="5" x2="19" y2="19"/>
+                  </svg>
+                  <span id="dictation-label" class="sr-only">语音输入</span>
+                </button>
+                <button id="kbd-send-btn" type="button" class="composer-send-btn" data-keep-kbd="true" data-empty="true" aria-label="回车" title="回车">
+                  <svg class="send-icon-enter" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="9 10 4 15 9 20"/>
+                    <path d="M20 4v7a4 4 0 0 1-4 4H4"/>
+                  </svg>
+                  <svg class="send-icon-up" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <line x1="12" y1="19" x2="12" y2="5"/>
+                    <polyline points="6 11 12 5 18 11"/>
+                  </svg>
+                </button>
+              </div>
             </div>
             <input id="file-picker" class="sr-only" type="file" multiple tabindex="-1" aria-hidden="true">
-          </div>
+          </section>
+          <p id="remote-version-footer" class="version-footer" aria-label="当前版本">Web v20261216.1</p>
         </section>
-      </div>
-    </section>
   </main>
 
   <!-- Low-frequency Settings Drawer -->
