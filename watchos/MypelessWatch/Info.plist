@@ -22,7 +22,7 @@
 	<string>1</string>
 	<key>WKApplication</key>
 	<true/>
-	<key>WKRunsIndependentlyOfCompanionApp</key>
+	<key>WKWatchOnly</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>用于抬腕听写并发送到 Mac 上屏。</string>
