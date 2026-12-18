@@ -212,6 +212,12 @@ const microDeleteEl = el('micro-delete');
 const mediaToggleBtn = el('media-toggle');
 const spacesToggleBtn = el('spaces-toggle');
 const composerCard = el('composer-card');
+const voiceDeck = el('voice-deck');
+const keyboardDeck = el('keyboard-deck');
+const voiceAuxBtn = el('voice-aux-btn');
+const voiceMainBtn = el('voice-main-btn');
+const voiceMainLabel = el('voice-main-label');
+const voiceKbdBtn = el('voice-kbd-btn');
 const kbdToolbar = el('kbd-toolbar');
 const dictationBtn = el('dictation-btn');
 const dictationLabel = el('dictation-label');
@@ -507,6 +513,7 @@ function applyControlState(current, { state, notice }) {
   const changed = state.isController !== controlState.isController;
   controlState = state;
   renderControlState();
+  syncDictationAndCaptionSkip();
   if (changed) {
     syncMicrophone(current);
     if (!state.isController) {
@@ -787,16 +794,28 @@ const trackpad = createTrackpadController({
 
 const modifierController = createModifierController();
 const MOD_SYMBOLS = { cmd: '⌘', opt: '⌥', ctrl: '⌃', shift: '⇧' };
+let composerMode = 'voice';
 let composing = false;
 let keyboardOpen = false;
+let voiceCancelArmed = false;
 
 function isKeyboardOpen() {
   return keyboardOpen;
 }
 
+function getComposerMode() {
+  return composerMode;
+}
+
 function syncComposer() {
   const hasText = Boolean(kbdInput.value);
   kbdInputWrap.dataset.replicatedValue = kbdInput.value;
+  if (composerCard) composerCard.dataset.hasDraft = String(hasText);
+  if (voiceKbdBtn) {
+    const kbdLabel = hasText ? '切换到键盘输入（有未发送草稿）' : '切换到键盘输入';
+    voiceKbdBtn.setAttribute?.('aria-label', kbdLabel);
+    voiceKbdBtn.title = kbdLabel;
+  }
   syncViewportMetrics();
   kbdSendBtn.dataset.empty = String(!hasText);
   kbdSendBtn.disabled = composing;
@@ -857,14 +876,52 @@ function renderModifiers() {
   syncComposer();
 }
 
+function setComposerMode(mode, { focusInput = false } = {}) {
+  const nextMode = mode === 'keyboard' ? 'keyboard' : 'voice';
+  const isKeyboard = nextMode === 'keyboard';
+  if (isKeyboard && focusInput && !requireControl()) return;
+  composerMode = nextMode;
+  if (composerCard) composerCard.dataset.mode = nextMode;
+  if (typeof voiceDeck !== 'undefined' && voiceDeck) voiceDeck.hidden = isKeyboard;
+  if (typeof keyboardDeck !== 'undefined' && keyboardDeck) keyboardDeck.hidden = !isKeyboard;
+  if (kbdToolbar) kbdToolbar.hidden = !isKeyboard;
+  if (microStripEl) microStripEl.hidden = isKeyboard;
+  if (isKeyboard && typeof setMicroPanel === 'function') {
+    setMicroPanel('none');
+  }
+  if (isKeyboard) {
+    syncComposer();
+    if (focusInput) {
+      setKeyboardOpen(true);
+    }
+  } else {
+    setKeyboardOpen(false);
+    syncComposer();
+  }
+  if (typeof syncDictationAndCaptionSkip === 'function') {
+    syncDictationAndCaptionSkip();
+  }
+  syncViewportMetrics();
+  syncPadSize();
+}
+
 function setKeyboardOpen(open) {
   if (open && !requireControl()) return;
   const next = Boolean(open) && phase === 'connected' && !oledActive && settingsDrawer.hidden;
+  if (next && composerMode !== 'keyboard') {
+    composerMode = 'keyboard';
+    if (composerCard) composerCard.dataset.mode = 'keyboard';
+    if (typeof voiceDeck !== 'undefined' && voiceDeck) voiceDeck.hidden = true;
+    if (typeof keyboardDeck !== 'undefined' && keyboardDeck) keyboardDeck.hidden = false;
+    if (kbdToolbar) kbdToolbar.hidden = false;
+    if (microStripEl) microStripEl.hidden = true;
+  }
   keyboardOpen = next;
-  if (remoteWorkspaceEl) remoteWorkspaceEl.dataset.kbdOpen = String(next);
+  if (remoteWorkspaceEl) {
+    remoteWorkspaceEl.dataset.imeOpen = String(next);
+    remoteWorkspaceEl.dataset.kbdOpen = String(next);
+  }
   if (composerCard) composerCard.dataset.kbdOpen = String(next);
-  if (kbdToolbar) kbdToolbar.hidden = !next;
-  if (microStripEl) microStripEl.hidden = next;
   if (kbdToggleBtn) {
     kbdToggleBtn.setAttribute('aria-expanded', String(next));
     const toggleLabel = next ? '收起键盘' : '展开键盘';
@@ -1153,19 +1210,74 @@ function syncDictationAndCaptionSkip(vm = lastCaptionVm) {
     canSkipPolish: vm?.canSkipPolish,
   });
   const isDictating = Boolean(dc.showCancel);
+  const isMuted = Boolean(session?.muted);
+  const isRemoteBlocked = !remoteState.enabled || remoteErrorCode === 'disabled' || !controlState.isController;
   if (composerCard) composerCard.dataset.dictating = String(isDictating);
-  dictationBtn.dataset.tone = dc.primary.tone;
-  dictationBtn.dataset.blocked = String(
-    dc.primary.tone === 'idle'
-    && (Boolean(session?.muted) || !remoteState.enabled || remoteErrorCode === 'disabled' || !controlState.isController),
-  );
-  dictationBtn.disabled = dc.primary.disabled;
-  dictationBtn.dataset.action = dc.primary.action ?? '';
-  dictationBtn.setAttribute('aria-label', dc.primary.label);
-  dictationBtn.title = dc.primary.label;
-  dictationLabel.textContent = dc.primary.label;
-  dictationCancelBtn.hidden = !dc.showCancel;
-  captionSkipPolishBtn.hidden = !(captionSlot.dataset.visible === 'true' && dc.showCaptionSkipPolish);
+  if (dictationBtn) {
+    const isIdle = dc.primary.tone === 'idle';
+    const kbdLabel = isIdle ? '切换到语音' : dc.primary.label;
+    dictationBtn.dataset.tone = dc.primary.tone;
+    dictationBtn.dataset.blocked = 'false';
+    dictationBtn.disabled = isIdle ? false : dc.primary.disabled;
+    dictationBtn.dataset.action = isIdle ? 'switch-voice' : (dc.primary.action ?? '');
+    dictationBtn.setAttribute('aria-label', kbdLabel);
+    dictationBtn.title = kbdLabel;
+    if (dictationLabel) dictationLabel.textContent = kbdLabel;
+  }
+  if (dictationCancelBtn) dictationCancelBtn.hidden = !dc.showCancel;
+  if (typeof voiceAuxBtn !== 'undefined' && voiceAuxBtn) {
+    const auxAction = isDictating ? 'cancel' : 'enter';
+    const auxLabel = isDictating ? '取消听写' : '回车';
+    voiceAuxBtn.dataset.modeAction = auxAction;
+    voiceAuxBtn.setAttribute('aria-label', auxLabel);
+    voiceAuxBtn.title = auxLabel;
+  }
+  if (typeof voiceMainBtn !== 'undefined' && voiceMainBtn) {
+    const armed = Boolean(voiceCancelArmed && isDictating);
+    let mainLabel = '轻点说话';
+    let mainAria = '轻点说话';
+    if (armed) {
+      mainLabel = '松手取消';
+      mainAria = '松手取消听写';
+    } else if (dc.primary.tone === 'recording') {
+      mainLabel = '听写中';
+      mainAria = '停止听写';
+    } else if (dc.primary.tone === 'ai') {
+      mainLabel = '跳过润色';
+      mainAria = '跳过润色';
+    } else if (dc.primary.tone === 'busy') {
+      if (vm?.phase === 'injecting') {
+        mainLabel = '上屏中…';
+        mainAria = '上屏中';
+      } else {
+        mainLabel = dc.primary.label;
+        mainAria = dc.primary.label;
+      }
+    } else if (!controlState.isController) {
+      mainLabel = '未获控制';
+      mainAria = '未获控制，轻点请求控制';
+    } else if (!remoteState.enabled || remoteErrorCode === 'disabled') {
+      mainLabel = '麦未就绪';
+      mainAria = '电脑端已关闭手机遥控';
+    } else if (isMuted) {
+      mainLabel = '已静音';
+      mainAria = '已静音，轻点开麦说话';
+    }
+    voiceMainBtn.dataset.cancelArmed = String(armed);
+    voiceMainBtn.dataset.tone = dc.primary.tone;
+    voiceMainBtn.dataset.muted = String(dc.primary.tone === 'idle' && isMuted && !isRemoteBlocked);
+    voiceMainBtn.dataset.blocked = String(dc.primary.tone === 'idle' && isRemoteBlocked);
+    voiceMainBtn.disabled = armed ? false : dc.primary.disabled;
+    voiceMainBtn.dataset.action = dc.primary.action ?? '';
+    voiceMainBtn.setAttribute('aria-label', mainAria);
+    voiceMainBtn.title = mainAria;
+    if (typeof voiceMainLabel !== 'undefined' && voiceMainLabel) {
+      voiceMainLabel.textContent = mainLabel;
+    }
+  }
+  if (captionSkipPolishBtn) {
+    captionSkipPolishBtn.hidden = !(captionSlot.dataset.visible === 'true' && dc.showCaptionSkipPolish);
+  }
 }
 
 function resetRemoteUiState() {
@@ -1253,7 +1365,33 @@ function updateMeterStateText() {
   }
 }
 
+const VOICE_WAVE_WEIGHTS = [0.45, 0.85, 1.0, 0.78, 0.42];
+let lastVoiceWaveKey = '';
+const voiceWaveSheet = typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in document
+  ? new CSSStyleSheet()
+  : null;
+if (voiceWaveSheet) {
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets, voiceWaveSheet];
+}
+
+function updateVoiceWave(level) {
+  if (!voiceWaveSheet) return;
+  const clamped = Math.max(0, Math.min(1, Number(level) || 0));
+  const quantized = clamped <= 0.01 ? 0 : Math.round(clamped * 50) / 50;
+  const key = String(quantized);
+  if (key === lastVoiceWaveKey) return;
+  lastVoiceWaveKey = key;
+  const decls = VOICE_WAVE_WEIGHTS.map((weight, index) => {
+    const scale = quantized === 0
+      ? (0.28 + (index === 2 ? 0.14 : index === 1 || index === 3 ? 0.08 : 0))
+      : Math.min(1, Math.max(0.24, 0.22 + quantized * weight * 0.92));
+    return `--voice-wave-${index + 1}: ${scale.toFixed(3)};`;
+  }).join(' ');
+  voiceWaveSheet.replaceSync(`:root { ${decls} }`);
+}
+
 function drawMeter(level) {
+  updateVoiceWave(level);
   const lit = activeBarCount(level, METER_BARS);
   if (lit === lastLitBars) return;
   lastLitBars = lit;
@@ -2008,6 +2146,7 @@ function render() {
   el('resume-gesture').hidden = !vm.showResumeBanner;
   el('resume-gesture-label').textContent = vm.resumeBannerLabel;
   remoteResumeBanner.hidden = !vm.showResumeBanner;
+  syncDictationAndCaptionSkip();
   remoteResumeLabel.textContent = vm.resumeBannerLabel;
 
   const wakeEl = el('wake');
@@ -2722,7 +2861,10 @@ function stop({ reset = false, clearDraft = reset } = {}) {
   exitBlackout({ resetIdle: false });
   clearIdleTimer();
   setSettingsOpen(false);
-  if (clearDraft) kbdInput.value = '';
+  if (clearDraft) {
+    kbdInput.value = '';
+    if (typeof syncComposer === 'function') syncComposer();
+  }
   setKeyboardOpen(false);
   resetRemoteUiState();
   resetCaptionState();
@@ -3265,7 +3407,7 @@ function syncViewportMetrics() {
     viewportSheet.replaceSync(`:root { --vvh: ${vvh}px; --vvt: ${vvt}px; --composer-max-h: ${maxHeight}px; }`);
   }
   if (remoteWorkspaceEl) {
-    const composerH = composerCard?.getBoundingClientRect().height || 96;
+    const composerH = composerCard?.getBoundingClientRect().height || 102;
     const barH = kbdToolbar && !kbdToolbar.hidden ? 36 : (microStripEl?.getBoundingClientRect().height || 36);
     const availableStage = vvh > 0 ? (vvh - topbarH - composerH - barH - 36) : 300;
     const compactStage = Boolean(watchingScreen && keyboardOpen && availableStage < 220);
@@ -3518,9 +3660,8 @@ remoteWorkspaceEl.addEventListener('click', event => {
   }
 });
 
-dictationBtn.addEventListener('click', () => {
-  if (!requireControl()) return;
-  const action = dictationBtn.dataset.action ?? '';
+function triggerVoiceAction(action) {
+  if (!requireControl()) return false;
   const decision = evaluateDictationClick({
     action,
     remoteEnabled: remoteState.enabled,
@@ -3534,7 +3675,7 @@ dictationBtn.addEventListener('click', () => {
       showTrackpadHud(decision.notice);
     }
     haptics.edgeBump();
-    return;
+    return false;
   }
   if (decision.shouldUnmute && session) {
     setMuted(session, false);
@@ -3544,8 +3685,159 @@ dictationBtn.addEventListener('click', () => {
       haptics.voiceStart();
     } else if (action === 'stop' || action === 'skip-polish') {
       haptics.voiceCommit();
+    } else if (action === 'cancel') {
+      haptics.tapLight();
     }
+    return true;
   }
+  return false;
+}
+
+const VOICE_HOLD_THRESHOLD_MS = 260;
+const VOICE_CANCEL_SLIDE_PX = 56;
+let voicePointerId = null;
+let voicePointerStartY = 0;
+let voiceHoldTimer = null;
+let voiceHoldActive = false;
+let voiceSuppressClick = false;
+
+function clearVoiceHoldTimer() {
+  if (voiceHoldTimer !== null) {
+    clearTimeout(voiceHoldTimer);
+    voiceHoldTimer = null;
+  }
+}
+
+if (voiceMainBtn) {
+  voiceMainBtn.addEventListener('contextmenu', event => {
+    event.preventDefault();
+  });
+  voiceMainBtn.addEventListener('pointerdown', event => {
+    if (event.button !== undefined && event.button !== 0) return;
+    if (voiceMainBtn.disabled) return;
+    clearVoiceHoldTimer();
+    voicePointerId = event.pointerId ?? 'mouse';
+    voicePointerStartY = event.clientY ?? 0;
+    voiceHoldActive = false;
+    voiceCancelArmed = false;
+    voiceSuppressClick = false;
+    voiceMainBtn.dataset.pressed = 'true';
+    if (event.pointerId != null) {
+      try {
+        voiceMainBtn.setPointerCapture?.(event.pointerId);
+      } catch {
+        // Synthetic pointer events may not support capture.
+      }
+    }
+    const action = voiceMainBtn.dataset.action ?? '';
+    if (action === 'start') {
+      voiceHoldTimer = setTimeout(() => {
+        voiceHoldTimer = null;
+        voiceHoldActive = true;
+        if (!triggerVoiceAction('start')) {
+          voiceHoldActive = false;
+        }
+      }, VOICE_HOLD_THRESHOLD_MS);
+    }
+  });
+  voiceMainBtn.addEventListener('pointermove', event => {
+    if (voicePointerId === null) return;
+    if (event.pointerId != null && voicePointerId !== 'mouse' && event.pointerId !== voicePointerId) return;
+    const dy = voicePointerStartY - (event.clientY ?? voicePointerStartY);
+    const phaseNow = lastCaptionVm?.phase ?? 'idle';
+    const canCancelNow = voiceHoldActive
+      || phaseNow === 'listening'
+      || phaseNow === 'transcribing'
+      || (phaseNow === 'polishing' && lastCaptionVm?.canSkipPolish !== false);
+    const nextArmed = Boolean(canCancelNow && dy >= VOICE_CANCEL_SLIDE_PX);
+    if (nextArmed !== voiceCancelArmed) {
+      voiceCancelArmed = nextArmed;
+      if (nextArmed) haptics.selectionTick();
+      syncDictationAndCaptionSkip();
+    }
+  });
+  voiceMainBtn.addEventListener('pointerup', event => {
+    if (voicePointerId === null) return;
+    if (event.pointerId != null && voicePointerId !== 'mouse' && event.pointerId !== voicePointerId) return;
+    clearVoiceHoldTimer();
+    voicePointerId = null;
+    voiceMainBtn.dataset.pressed = 'false';
+    voiceSuppressClick = true;
+    const wasCancelArmed = voiceCancelArmed;
+    const wasHoldActive = voiceHoldActive;
+    voiceCancelArmed = false;
+    voiceHoldActive = false;
+    if (wasCancelArmed) {
+      syncDictationAndCaptionSkip();
+      if (sendControl(buildDictationMessage('cancel'))) {
+        haptics.tapLight();
+      }
+      return;
+    }
+    if (wasHoldActive) {
+      triggerVoiceAction('stop');
+      return;
+    }
+    triggerVoiceAction(voiceMainBtn.dataset.action ?? '');
+  });
+  const handleVoiceCancel = event => {
+    if (voicePointerId === null) return;
+    if (event.pointerId != null && voicePointerId !== 'mouse' && event.pointerId !== voicePointerId) return;
+    clearVoiceHoldTimer();
+    voicePointerId = null;
+    voiceMainBtn.dataset.pressed = 'false';
+    const wasArmed = voiceCancelArmed;
+    voiceCancelArmed = false;
+    voiceHoldActive = false;
+    if (wasArmed) {
+      syncDictationAndCaptionSkip();
+    }
+  };
+  voiceMainBtn.addEventListener('pointercancel', handleVoiceCancel);
+  voiceMainBtn.addEventListener('lostpointercapture', handleVoiceCancel);
+  voiceMainBtn.addEventListener('click', () => {
+    if (voiceSuppressClick) {
+      voiceSuppressClick = false;
+      return;
+    }
+    triggerVoiceAction(voiceMainBtn.dataset.action ?? '');
+  });
+}
+
+if (voiceAuxBtn) {
+  voiceAuxBtn.addEventListener('click', () => {
+    if (voiceAuxBtn.dataset.modeAction === 'cancel') {
+      if (sendControl(buildDictationMessage('cancel'))) {
+        haptics.tapLight();
+      }
+      return;
+    }
+    if (!requireControl()) return;
+    const enterMsg = buildKeyMessage('enter', modifierController.getActiveModifiers());
+    if (enterMsg && sendControl(enterMsg)) {
+      modifierController.consumeOnce();
+      renderModifiers();
+      haptics.impactMedium();
+    }
+  });
+}
+
+if (voiceKbdBtn) {
+  voiceKbdBtn.addEventListener('click', () => {
+    if (!requireControl()) return;
+    haptics.selectionTick();
+    setComposerMode('keyboard', { focusInput: true });
+  });
+}
+
+dictationBtn.addEventListener('click', () => {
+  const action = dictationBtn.dataset.action ?? '';
+  if (composerMode === 'keyboard' && (action === 'switch-voice' || action === 'start' || !action)) {
+    haptics.selectionTick();
+    setComposerMode('voice');
+    return;
+  }
+  triggerVoiceAction(action);
 });
 
 dictationCancelBtn.addEventListener('click', () => {

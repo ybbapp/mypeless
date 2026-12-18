@@ -46,12 +46,16 @@ function composer(canSend = true, { clipboardText = '', clipboardReject = false 
   const wrap = { dataset: {} };
   const workspace = Object.assign(new EventTarget(), { dataset: {} });
   const card = Object.assign(new EventTarget(), {
-    dataset: {},
-    getBoundingClientRect: () => ({ height: 96 }),
+    dataset: { mode: 'voice', kbdOpen: 'false', dictating: 'false', hasDraft: 'false' },
+    getBoundingClientRect: () => ({ height: 102 }),
   });
+  const voiceDeck = { hidden: false };
+  const keyboardDeck = { hidden: true };
+  const voiceKbdBtn = makeBtn();
   const toolbar = { hidden: true };
   const microStrip = {
     hidden: false,
+    dataset: { expanded: 'none' },
     getBoundingClientRect: () => ({ height: 36 }),
   };
   const settingsDrawer = { hidden: true };
@@ -93,8 +97,12 @@ function composer(canSend = true, { clipboardText = '', clipboardReject = false 
     remoteTopbarEl: { getBoundingClientRect: () => ({ height: 44 }) },
     screenSlot: { dataset: { visible: 'false' } },
     composerCard: card,
+    voiceDeck,
+    keyboardDeck,
+    voiceKbdBtn,
     kbdToolbar: toolbar,
     microStripEl: microStrip,
+    setMicroPanel() {},
     settingsDrawer,
     settingsOpenBtn,
     preSettingsOpenBtn,
@@ -144,7 +152,7 @@ function composer(canSend = true, { clipboardText = '', clipboardReject = false 
   );
   const emit = (type, props) => input.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), props));
   return {
-    env, input, button, toggleBtn, pasteBtn, wrap, workspace, card, toolbar,
+    env, input, button, toggleBtn, pasteBtn, wrap, workspace, card, voiceDeck, keyboardDeck, voiceKbdBtn, toolbar,
     microStrip, trackpad, trackpadEl, documentMock, messages, toasts, modifiers, emit,
   };
 }
@@ -238,12 +246,16 @@ test('composer, screen-off and icon toolbar retain labels and safe layout', () =
 });
 
 test('keepKeyboardFocus preserves focus on [data-keep-kbd="true"] and allows attach/input', () => {
-  const { env, input, toggleBtn, workspace, toolbar, microStrip, card } = composer();
+  const { env, input, toggleBtn, workspace, toolbar, microStrip, card, voiceDeck, keyboardDeck } = composer();
   toggleBtn.dispatchEvent(new Event('click'));
   assert.equal(env.isKeyboardOpen(), true);
+  assert.equal(env.getComposerMode(), 'keyboard');
   assert.equal(input.focused, true);
+  assert.equal(voiceDeck.hidden, true);
+  assert.equal(keyboardDeck.hidden, false);
   assert.equal(toolbar.hidden, false);
   assert.equal(microStrip.hidden, true);
+  assert.equal(workspace.dataset.imeOpen, 'true');
   assert.equal(card.dataset.kbdOpen, 'true');
 
   const dispatchDown = (type, keepKbdAttr) => {
@@ -283,10 +295,17 @@ test('keepKeyboardFocus preserves focus on [data-keep-kbd="true"] and allows att
   assert.equal(input.focused, true);
   toggleBtn.dispatchEvent(new Event('click'));
   assert.equal(env.isKeyboardOpen(), false);
+  assert.equal(env.getComposerMode(), 'keyboard');
+  assert.equal(workspace.dataset.imeOpen, 'false');
   assert.equal(input.focused, false);
+  assert.equal(toolbar.hidden, false);
+  assert.equal(microStrip.hidden, true);
+  assert.equal(input.value, '草稿保留');
+  env.setComposerMode('voice');
+  assert.equal(env.getComposerMode(), 'voice');
   assert.equal(toolbar.hidden, true);
   assert.equal(microStrip.hidden, false);
-  assert.equal(input.value, '草稿保留');
+  assert.equal(card.dataset.hasDraft, 'true');
 });
 
 test('toolbar repeat sends the armed modifier and consumes it once', () => {

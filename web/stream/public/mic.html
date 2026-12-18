@@ -251,7 +251,7 @@
       </div>
 
       <!-- Connected Remote Control + Wireless Mic Workspace -->
-      <div id="remote-workspace" class="remote-workspace" hidden>
+      <div id="remote-workspace" class="remote-workspace" data-ime-open="false" hidden>
         <!-- Compact Top Status Bar -->
         <header class="remote-topbar" id="remote-topbar" data-tone="live">
           <div class="topbar-identity">
@@ -611,7 +611,75 @@
             </div>
           </div>
 
-          <section id="composer-card" class="composer-card" data-keep-kbd="true" data-kbd-open="false" data-dictating="false" aria-label="输入与语音控制">
+          <section id="composer-card" class="composer-card" data-mode="voice" data-keep-kbd="true" data-kbd-open="false" data-dictating="false" data-has-draft="false" aria-label="输入与语音控制">
+            <div id="voice-deck" class="voice-deck" data-keep-kbd="true">
+              <button id="voice-aux-btn" type="button" class="voice-side-btn voice-aux-btn" data-mode-action="enter" aria-label="回车" title="回车">
+                <svg class="voice-aux-icon-enter" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="9 10 4 15 9 20"/>
+                  <path d="M20 4v7a4 4 0 0 1-4 4H4"/>
+                </svg>
+                <svg class="voice-aux-icon-cancel" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="18" y1="6" x2="6" y2="18"/>
+                  <line x1="6" y1="6" x2="18" y2="18"/>
+                </svg>
+              </button>
+
+              <button id="voice-main-btn" type="button" class="voice-main-btn" data-tone="idle" data-blocked="false" data-muted="false" data-cancel-armed="false" aria-label="轻点说话" title="轻点说话">
+                <span class="voice-main-visual" aria-hidden="true">
+                  <svg class="voice-icon-mic" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="9" y="2.5" width="6" height="11" rx="3"/>
+                    <path d="M5 10.5a7 7 0 0 0 14 0"/>
+                    <line x1="12" y1="17.5" x2="12" y2="21.5"/>
+                  </svg>
+                  <svg class="voice-icon-mic-off" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="2" y1="2" x2="22" y2="22"/>
+                    <path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/>
+                    <path d="M5 10v2a7 7 0 0 0 12 5"/>
+                    <path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/>
+                    <path d="M9 9v3a3 3 0 0 0 5.12 2.12"/>
+                    <line x1="12" y1="19" x2="12" y2="22"/>
+                  </svg>
+                  <svg class="voice-icon-stop" viewBox="0 0 24 24" width="12" height="12" fill="currentColor">
+                    <rect x="4" y="4" width="16" height="16" rx="3"/>
+                  </svg>
+                  <svg class="voice-icon-cancel" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                    <line x1="18" y1="6" x2="6" y2="18"/>
+                    <line x1="6" y1="6" x2="18" y2="18"/>
+                  </svg>
+                  <svg class="voice-icon-spinner" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                    <path d="M12 3a9 9 0 1 1-9 9"/>
+                  </svg>
+                  <svg class="voice-icon-skip" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polygon points="5 5 14 12 5 19 5 5" fill="currentColor"/>
+                    <line x1="19" y1="5" x2="19" y2="19"/>
+                  </svg>
+                </span>
+                <span id="voice-wave" class="voice-wave" aria-hidden="true">
+                  <span class="voice-wave-bar"></span>
+                  <span class="voice-wave-bar"></span>
+                  <span class="voice-wave-bar"></span>
+                  <span class="voice-wave-bar"></span>
+                  <span class="voice-wave-bar"></span>
+                </span>
+                <span id="voice-main-label" class="voice-main-label">轻点说话</span>
+              </button>
+
+              <button id="voice-kbd-btn" type="button" class="voice-side-btn voice-kbd-btn" aria-label="切换到键盘输入" title="切换到键盘输入">
+                <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="2" y="5" width="20" height="14" rx="2.5"/>
+                  <line x1="6" y1="9.5" x2="6.01" y2="9.5"/>
+                  <line x1="10" y1="9.5" x2="10.01" y2="9.5"/>
+                  <line x1="14" y1="9.5" x2="14.01" y2="9.5"/>
+                  <line x1="18" y1="9.5" x2="18.01" y2="9.5"/>
+                  <line x1="6" y1="13" x2="6.01" y2="13"/>
+                  <line x1="18" y1="13" x2="18.01" y2="13"/>
+                  <line x1="8.5" y1="15.5" x2="15.5" y2="15.5"/>
+                </svg>
+                <span class="voice-draft-dot" aria-hidden="true"></span>
+              </button>
+            </div>
+
+            <div id="keyboard-deck" class="keyboard-deck" data-keep-kbd="true" hidden>
             <label class="sr-only" for="kbd-input">输入文字或指令</label>
             <div class="kbd-input-wrap" id="kbd-input-wrap" data-replicated-value="">
               <textarea id="kbd-input" class="kbd-input" rows="1" data-keep-kbd="false" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="enter" placeholder="输入文字或指令"></textarea>
@@ -658,7 +726,7 @@
                     <line x1="6" y1="6" x2="18" y2="18"/>
                   </svg>
                 </button>
-                <button id="dictation-btn" type="button" class="composer-mic-btn" data-keep-kbd="true" data-tone="idle" data-blocked="false" aria-label="语音输入" title="语音输入">
+                <button id="dictation-btn" type="button" class="composer-mic-btn" data-keep-kbd="true" data-tone="idle" data-blocked="false" aria-label="切换到语音" title="切换到语音">
                   <svg class="dictation-icon-mic" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="9" y="2.5" width="6" height="11" rx="3"/>
                     <path d="M5 10.5a7 7 0 0 0 14 0"/>
@@ -682,7 +750,7 @@
                     <polygon points="5 5 14 12 5 19 5 5" fill="currentColor"/>
                     <line x1="19" y1="5" x2="19" y2="19"/>
                   </svg>
-                  <span id="dictation-label" class="sr-only">语音输入</span>
+                  <span id="dictation-label" class="sr-only">切换到语音</span>
                 </button>
                 <button id="kbd-send-btn" type="button" class="composer-send-btn" data-keep-kbd="true" data-empty="true" aria-label="回车" title="回车">
                   <svg class="send-icon-enter" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -695,6 +763,7 @@
                   </svg>
                 </button>
               </div>
+            </div>
             </div>
             <input id="file-picker" class="sr-only" type="file" multiple tabindex="-1" aria-hidden="true">
           </section>
