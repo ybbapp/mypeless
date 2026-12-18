@@ -101,6 +101,38 @@ func TestComposerContinuousInput(t *testing.T) {
 	check("草稿！", 9)
 }
 
+func TestComposerKeyboardPressAcrossFrames(t *testing.T) {
+	v := render(t, nil)
+	v.click("展开键盘")
+	v.Type("草稿")
+	v.feedback = nil
+	pos := v.bounds("收起键盘").Center()
+	v.FingerDown(pos)
+	v.Advance(80 * time.Millisecond)
+	if !v.Focused("文字") {
+		t.Fatal("lost focus before release")
+	}
+	v.FingerUp(pos)
+	v.Frame()
+	if v.Focused("文字") || v.remote.keyboardOpen.Peek() || v.remote.text.Peek() != "草稿" || !slices.Equal(v.feedback, []string{"selection"}) {
+		t.Fatal(v.Texts(), v.feedback)
+	}
+}
+
+func TestComposerModifiedBackspace(t *testing.T) {
+	v := render(t, nil)
+	v.click("展开键盘")
+	v.click("⌥")
+	v.click("⌫")
+	if v.last().Key != "backspace" || !slices.Equal(v.last().Modifiers, []string{"opt"}) || v.remote.tools != "" || !v.Focused("文字") {
+		t.Fatal(v.last(), v.remote.tools)
+	}
+	v.click("⌫")
+	if len(v.last().Modifiers) != 0 || v.remote.tools != "" {
+		t.Fatal(v.last(), v.remote.tools)
+	}
+}
+
 func TestComposerShortPad(t *testing.T) {
 	v := render(t, func(a *app) { a.pad.directions = true; a.prefs.EdgeArrowsEnabled = true })
 	v.click("展开键盘")
@@ -167,14 +199,21 @@ func TestComposerTouchAndFullscreen(t *testing.T) {
 	v.Type("甲")
 	editor := v.remote.editor
 	for _, name := range []string{"静音", "解除静音", "看桌面", "跟随", "→", "Tab", "Esc"} {
+		if name == "→" {
+			v.Scroll(v.bounds("Tab").Center(), 100, 0)
+			v.Advance(300 * time.Millisecond)
+		}
 		tap(name)
+		if name == "→" && v.last().Key != "right" {
+			t.Fatal("right arrow unreachable after scrolling", v.last())
+		}
 		if !v.Focused("文字") || editor != v.remote.editor {
 			t.Fatal(name, v.Texts())
 		}
 	}
 	field := v.bounds("文字")
 	row := v.bounds("粘贴")
-	for _, p := range []ui.Point{{X: field.Center().X, Y: row.Center().Y}, {X: field.X - 6, Y: row.Center().Y}, {X: field.X, Y: field.Y - 4}, v.bounds("触控板").Center()} {
+	for _, p := range []ui.Point{{X: field.Center().X, Y: row.Center().Y}, {X: field.X - 12, Y: row.Center().Y}, {X: field.X, Y: field.Y - 4}, v.bounds("触控板").Center()} {
 		v.tap(p)
 		if !v.Focused("文字") {
 			t.Fatal("lost focus at", p)

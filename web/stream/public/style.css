@@ -1,4 +1,5 @@
 :root {
+  --composer-max-h: 92px;
   color-scheme: dark;
   --bg: #0b0f14;
   --surface: #141a22;
@@ -1627,6 +1628,11 @@ html.remote-active .page-header {
   min-height: 132px;
 }
 
+.remote-workspace[data-kbd-open="true"] .screen-stage[data-loading="true"],
+.remote-workspace[data-kbd-open="true"] .screen-video {
+  max-height: clamp(132px, calc(var(--vvh, 100dvh) * 0.28), 240px);
+}
+
 .remote-workspace[data-kbd-open="true"] .caption-card {
   padding: 0.45rem 0.65rem 0.4rem;
   gap: 0.25rem;
@@ -3148,6 +3154,8 @@ html.remote-active .page-header {
 
 /* Context Single-Row Keyboard Toolbar (36px) */
 .kbd-toolbar {
+  mask-image: linear-gradient(to right, black calc(100% - 24px), transparent);
+  padding-right: 24px;
   display: flex;
   align-items: center;
   gap: 5px;
@@ -3207,6 +3215,11 @@ html.remote-active .page-header {
   transition: background-color 110ms ease-out, border-color 110ms ease-out, color 110ms ease-out, transform 90ms ease-out;
 }
 
+.kbd-fn-btn[data-remote-key="tab"],
+.kbd-fn-btn[data-remote-key="escape"] {
+  padding-inline: 5px;
+}
+
 .kbd-mod-btn:active,
 .kbd-fn-btn:active {
   transform: scale(0.93);
@@ -3250,7 +3263,6 @@ html.remote-active .page-header {
   grid-template-columns: minmax(0, 1fr);
   --composer-line-h: 1.4;
   --composer-min-h: 28px;
-  --composer-max-h: 92px;
 }
 
 .kbd-input-wrap::after,
@@ -3311,6 +3323,7 @@ html.remote-active .page-header {
 }
 
 .composer-tools {
+  margin-left: -6px;
   gap: 4px;
 }
 

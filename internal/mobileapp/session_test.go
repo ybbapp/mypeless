@@ -455,20 +455,6 @@ func TestMobileWebParityAppsModifiersAndAutoCollapse(t *testing.T) {
 		t.Fatalf("expected shift unlocked on next tap, got %q", view.remote.modifierState("shift"))
 	}
 
-	// Pressing ⌫ opens delete sub-bar immediately on FingerDown without interrupting hold-to-repeat.
-	bkPos := view.bounds("⌫").Center()
-	view.FingerDown(bkPos)
-	view.Frame()
-	if view.remote.tools != "删除" || !view.remote.backspace.active {
-		t.Fatalf("expected ⌫ press to open 删除 immediately and keep repeater active, tools=%q active=%v", view.remote.tools, view.remote.backspace.active)
-	}
-	view.Advance(420 * time.Millisecond)
-	view.FingerUp(bkPos)
-	view.Frame()
-	if view.remote.backspace.active {
-		t.Fatal("expected repeater released on FingerUp")
-	}
-
 	// Caption listening phase offers stop, not quick-commit. Idle still clears recording.
 	view.message(`{"type":"caption","phase":"listening","partialText":"测试字幕","sttModel":"Swift"}`)
 	if view.HasText("立即上屏") || view.HasText("⚡立即上屏") {
@@ -483,8 +469,22 @@ func TestMobileWebParityAppsModifiersAndAutoCollapse(t *testing.T) {
 		t.Fatal("expected recording cleared when caption transitions from active to idle")
 	}
 
-	// Touching the trackpad auto-collapses any open secondary tool tray.
 	view.click("收起键盘")
+	// Pressing ⌫ opens delete sub-bar immediately on FingerDown without interrupting hold-to-repeat.
+	bkPos := view.bounds("⌫").Center()
+	view.FingerDown(bkPos)
+	view.Frame()
+	if view.remote.tools != "删除" || !view.remote.backspace.active {
+		t.Fatalf("expected ⌫ press to open 删除 immediately and keep repeater active, tools=%q active=%v", view.remote.tools, view.remote.backspace.active)
+	}
+	view.Advance(420 * time.Millisecond)
+	view.FingerUp(bkPos)
+	view.Frame()
+	if view.remote.backspace.active {
+		t.Fatal("expected repeater released on FingerUp")
+	}
+
+	// Touching the trackpad auto-collapses any open secondary tool tray.
 	view.click("桌面")
 	if view.remote.tools != "桌面" {
 		t.Fatalf("expected 桌面 tray open, got %q", view.remote.tools)

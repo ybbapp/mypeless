@@ -797,6 +797,7 @@ function isKeyboardOpen() {
 function syncComposer() {
   const hasText = Boolean(kbdInput.value);
   kbdInputWrap.dataset.replicatedValue = kbdInput.value;
+  syncViewportMetrics();
   kbdSendBtn.dataset.empty = String(!hasText);
   kbdSendBtn.disabled = composing;
   const label = hasText ? '发送' : '回车';
@@ -834,7 +835,6 @@ function sendDraft({ withEnter = false } = {}) {
   kbdInput.value = '';
   modifierController.consumeOnce();
   renderModifiers();
-  syncComposer();
   if (withEnter) {
     sendControl(buildKeyMessage('enter', []));
     haptics.impactMedium?.();
@@ -873,17 +873,15 @@ function setKeyboardOpen(open) {
   }
   if (next) {
     kbdInput.focus?.({ preventScroll: true });
+    syncComposer();
   } else {
     if (typeof document !== 'undefined' && document.activeElement === kbdInput) {
       kbdInput.blur?.();
     }
-    if (phase !== 'connected' || !controlState.isController || !session) kbdInput.value = '';
     composing = false;
     modifierController.clearAll();
     renderModifiers();
   }
-  syncComposer();
-  syncViewportMetrics();
   syncPadSize();
 }
 
@@ -1052,7 +1050,11 @@ function screenPointerDistance() {
 
 function applyScreenViewModel(vm) {
   topbarScreenBtn.setAttribute('aria-pressed', String(Boolean(vm.topbarActive)));
-  screenSlot.dataset.visible = String(Boolean(vm.cardVisible));
+  const visible = String(Boolean(vm.cardVisible));
+  if (screenSlot.dataset.visible !== visible) {
+    screenSlot.dataset.visible = visible;
+    if (keyboardOpen) syncViewportMetrics();
+  }
   screenSlot.setAttribute('aria-hidden', String(!vm.cardVisible));
   screenPill.dataset.state = vm.pillState;
   screenPillText.textContent = vm.badgeText;
@@ -2701,7 +2703,7 @@ function openSocket(current) {
   };
 }
 
-function stop({ reset = false } = {}) {
+function stop({ reset = false, clearDraft = reset } = {}) {
   const current = session;
   if (current && screenController.isWatching()) {
     screenController.stopWatch({ sendStop: true, exitPip: true });
@@ -2720,6 +2722,7 @@ function stop({ reset = false } = {}) {
   exitBlackout({ resetIdle: false });
   clearIdleTimer();
   setSettingsOpen(false);
+  if (clearDraft) kbdInput.value = '';
   setKeyboardOpen(false);
   resetRemoteUiState();
   resetCaptionState();
@@ -2743,9 +2746,9 @@ function errorMessageFor(error) {
   }
 }
 
-async function start({ auto = false } = {}) {
+async function start({ auto = false, switchingDevice = false } = {}) {
   if (!id) return;
-  stop({ reset: true });
+  stop({ reset: true, clearDraft: switchingDevice });
   void checkWebUpdate();
   manualDisconnect = false;
   const current = session = {
@@ -2863,7 +2866,7 @@ async function resumeFromGesture() {
 
 function handleDisconnect() {
   manualDisconnect = true;
-  stop({ reset: true });
+  stop({ reset: true, clearDraft: false });
   setStatus(
     'disconnected',
     hasConnectedOnce
@@ -2905,11 +2908,12 @@ function returnToPairingPage() {
 }
 
 function enterPairingSession(targetId) {
+  const switchingDevice = targetId !== id;
   hasConnectedOnce = false;
   manualDisconnect = false;
   history.replaceState(null, '', `/m#${targetId}`);
   showPage({ autoConnect: false });
-  void start({ auto: false });
+  void start({ auto: false, switchingDevice });
 }
 
 savedHostsListEl.addEventListener('click', event => {
@@ -3252,12 +3256,15 @@ function syncViewportMetrics() {
   const vv = window.visualViewport;
   const vvh = Math.max(0, Math.round(vv?.height || window.innerHeight || 0));
   const vvt = Math.max(0, Math.round(vv?.offsetTop || 0));
+  const watchingScreen = screenSlot?.dataset.visible === 'true';
+  const topbarH = remoteTopbarEl?.getBoundingClientRect().height || 46;
   if (viewportSheet && vvh > 0) {
-    viewportSheet.replaceSync(`:root { --vvh: ${vvh}px; --vvt: ${vvt}px; }`);
+    // Reserve the preview (including border), shortcuts, card chrome and outer gaps.
+    const reserved = topbarH + 134 + 36 + 74 + 36;
+    const maxHeight = watchingScreen && keyboardOpen ? Math.max(28, Math.min(92, vvh - reserved)) : 92;
+    viewportSheet.replaceSync(`:root { --vvh: ${vvh}px; --vvt: ${vvt}px; --composer-max-h: ${maxHeight}px; }`);
   }
   if (remoteWorkspaceEl) {
-    const watchingScreen = screenSlot?.dataset.visible === 'true';
-    const topbarH = remoteTopbarEl?.getBoundingClientRect().height || 46;
     const composerH = composerCard?.getBoundingClientRect().height || 96;
     const barH = kbdToolbar && !kbdToolbar.hidden ? 36 : (microStripEl?.getBoundingClientRect().height || 36);
     const availableStage = vvh > 0 ? (vvh - topbarH - composerH - barH - 36) : 300;
@@ -3387,7 +3394,9 @@ function readRepeatPayload(btn) {
   const key = btn?.dataset?.remoteKey ?? '';
   const modsAttr = btn?.dataset?.remoteMods ?? '';
   const mods = modsAttr ? modsAttr.split(',').filter(Boolean) : [];
-  return { key, mods };
+  const inKbdToolbar = Boolean(btn.closest('#kbd-toolbar'));
+  if (inKbdToolbar) mods.push(...modifierController.getActiveModifiers());
+  return { key, mods, inKbdToolbar };
 }
 
 function keepKeyboardFocus(event) {
@@ -3419,10 +3428,15 @@ remoteWorkspaceEl.addEventListener('pointerdown', event => {
       // Synthetic or unsupported pointer capture can safely fall back to window release.
     }
   }
-  if (!backspaceRepeater.start(readRepeatPayload(repeatBtn))) {
+  const payload = readRepeatPayload(repeatBtn);
+  if (!backspaceRepeater.start(payload)) {
     activeRepeatBtn = null;
     activeRepeatPointerId = null;
     return;
+  }
+  if (payload.inKbdToolbar) {
+    modifierController.consumeOnce();
+    renderModifiers();
   }
   if (repeatBtn.dataset.openDeletePanel === 'true' && controlState.isController) {
     setMicroPanel('delete');
@@ -3478,12 +3492,7 @@ remoteWorkspaceEl.addEventListener('click', event => {
       suppressedRepeatClickBtn = null;
       return;
     }
-    const modsAttr = keyBtn.dataset.remoteMods ?? '';
-    const presetMods = modsAttr ? modsAttr.split(',').filter(Boolean) : [];
-    const inKbdToolbar = Boolean(keyBtn.closest('#kbd-toolbar'));
-    const mods = inKbdToolbar
-      ? [...presetMods, ...modifierController.getActiveModifiers()]
-      : presetMods;
+    const { mods, inKbdToolbar } = readRepeatPayload(keyBtn);
     if (sendControl(buildKeyMessage(key, mods))) {
       if (key === 'enter') {
         haptics.impactMedium();
@@ -3608,7 +3617,10 @@ kbdSendBtn.addEventListener('pointerdown', event => {
   }
 });
 kbdSendBtn.addEventListener('pointerup', clearSendLongPress);
-kbdSendBtn.addEventListener('pointercancel', clearSendLongPress);
+kbdSendBtn.addEventListener('pointercancel', () => {
+  clearSendLongPress();
+  sendLongPressFired = false;
+});
 kbdSendBtn.addEventListener('lostpointercapture', clearSendLongPress);
 kbdSendBtn.addEventListener('click', () => {
   if (sendLongPressFired) {
@@ -3883,7 +3895,7 @@ window.addEventListener('hashchange', () => {
 });
 
 window.addEventListener('pagehide', () => {
-  stop({ reset: true });
+  stop({ reset: true, clearDraft: false });
   if (!isNonAutoReconnectPhase(phase)) phase = 'disconnected';
 });
 

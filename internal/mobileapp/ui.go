@@ -853,11 +853,11 @@ func (remote *app) appsBar() {
 	})
 }
 
-func (remote *app) backspaceButton() {
-	remote.repeatKeyButton("main-backspace", "⌫", "backspace", true)
+func (remote *app) backspaceButton(openDeleteTools bool) ui.Element {
+	return remote.repeatKeyButton("main-backspace", "⌫", "backspace", openDeleteTools)
 }
 
-func (remote *app) repeatKeyButton(id, title, key string, openDeleteTools bool, mods ...string) {
+func (remote *app) repeatKeyButton(id, title, key string, openDeleteTools bool, mods ...string) ui.Element {
 	context := ui.Current()
 	btn := ui.Box().Role(ui.RoleButton).Label(title).Style(
 		s.Height(44), s.Grow(1), s.Basis(0), s.Padding(0, 6), s.Background(s.Palette.Surface),
@@ -867,7 +867,8 @@ func (remote *app) repeatKeyButton(id, title, key string, openDeleteTools bool, 
 	if title == "⌫" || title == "⌦" {
 		btn.Style(s.FontSize(18))
 	}
-	if openDeleteTools {
+	mainBackspace := id == "main-backspace"
+	if mainBackspace {
 		btn.Style(s.MinWidth(34), s.Height(34), s.Radius(10))
 		btn.Style(s.Dynamic(func() s.Attr {
 			if remote.toolsSig.Get() == "删除" {
@@ -905,12 +906,14 @@ func (remote *app) repeatKeyButton(id, title, key string, openDeleteTools bool, 
 		switch input.Kind {
 		case ui.PointerPress:
 			remote.repeatPointer = id
-			if openDeleteTools {
+			if mainBackspace {
 				mods = remote.activeModifiers()
 			}
 			remote.pressRepeatKey(context.Now(), id, key, mods...)
-			if openDeleteTools {
+			if mainBackspace {
 				remote.consumeOnceModifiers()
+			}
+			if openDeleteTools {
 				// toolsSig only updates the sub-row above, never unmounting this button.
 				remote.setTools("删除")
 			}
@@ -928,15 +931,18 @@ func (remote *app) repeatKeyButton(id, title, key string, openDeleteTools bool, 
 			remote.repeatPointer = ""
 			return
 		}
-		if openDeleteTools {
+		if mainBackspace {
 			mods = remote.activeModifiers()
 		}
 		remote.sendRepeatKey(key, mods, 1)
-		if openDeleteTools {
+		if mainBackspace {
 			remote.consumeOnceModifiers()
+		}
+		if openDeleteTools {
 			remote.setTools("删除")
 		}
 	})
+	return btn
 }
 
 func (remote *app) trackpad() {
@@ -1271,7 +1277,7 @@ func (a *app) desktopViewport(full bool, stage ui.Reader[ui.Size]) {
 			if v.notice == "" {
 				return
 			}
-			ui.Column().Style(s.Gap(8), s.Padding(18), s.Align(s.Center)).Children(func() {
+			ui.Column().KeepFocus().Style(s.Gap(8), s.Padding(18), s.Align(s.Center)).Children(func() {
 				ui.Text(v.notice).Style(s.TextColor(s.Hex("#ffffff")), s.FontSize(14), s.TextAlign(s.Center))
 				button("重试", a.startScreen).Style(s.Grow(0), s.Basis(36), s.Width(88))
 			})

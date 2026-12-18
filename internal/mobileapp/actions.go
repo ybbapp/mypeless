@@ -7,15 +7,13 @@ import (
 
 func (remote *app) actions() {
 	t := composerStrings(ui.Current())
-	size := ui.Current().Size()
-	// On narrow phones use the side gutters for the strip. Keep all keys
-	// reachable by horizontal scrolling below eleven 34pt targets.
-	strip := s.Dynamic(func() s.Attr {
-		width := size.Get().Width
-		gap := min(float32(5), max(0, (width-375-8)/11))
-		extra := min(float32(12), max(0, (375+11*gap-(width-24))/2))
-		return s.Of(s.Position(s.Absolute), s.Left(-extra), s.Right(-extra), s.Gap(gap))
-	})
+	ctx := ui.Current()
+	shortcut := s.Of(s.Width(34), s.NoShrink(true), s.Grow(0), s.Basis(34), s.Dynamic(func() s.Attr {
+		if ctx.Theme().Dark {
+			return s.Of()
+		}
+		return s.Of(s.BorderWidth(1), s.BorderColor(s.Hex("#0F172A").Alpha(.12)))
+	}))
 	key := func(title, name string, modifiers ...string) {
 		button(title, func() {
 			remote.pad.send(command{Type: "key", Key: name, Modifiers: modifiers})
@@ -61,7 +59,7 @@ func (remote *app) actions() {
 	ui.Column().KeepFocus().Style(s.Width(s.Fill), s.Height(36), s.NoShrink(true)).Children(func() {
 		ui.DynamicOn(remote.keyboardOpen.Get, func(open bool) {
 			if open {
-				ui.Row().Style(strip, s.Height(36), s.Align(s.Center), s.Overflow(s.ScrollX)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Gap(5), s.Height(36), s.Align(s.Center), s.Overflow(s.ScrollX)).Children(func() {
 					for i, mod := range modifierOrder {
 						label := modifierGlyphs[i]
 						watch(remote, func() string { return remote.modifierState(mod) }, func() {
@@ -70,7 +68,7 @@ func (remote *app) actions() {
 							if state == "locked" {
 								title += "·"
 							}
-							btn := button(title, func() { remote.tapModifier(mod) }).Label(label).Style(s.MinWidth(34), s.Height(34), s.Padding(0), s.Radius(10))
+							btn := button(title, func() { remote.tapModifier(mod) }).Label(label).Style(shortcut, s.MinWidth(34), s.Height(34), s.Padding(0), s.Radius(10))
 							switch state {
 							case "locked":
 								btn.Style(s.Background(accent), s.TextColor(s.Hex("#ffffff")))
@@ -79,14 +77,14 @@ func (remote *app) actions() {
 							}
 						})
 					}
-					ui.Box().Style(s.Width(1), s.Height(18), s.Background(s.Palette.TextMuted.Alpha(.4)))
-					kbdKey("Tab", "tab").Style(s.FontSize(13))
-					kbdKey("Esc", "escape").Style(s.FontSize(13))
-					remote.backspaceButton()
-					kbdKey("←", "left")
-					kbdKey("↑", "up")
-					kbdKey("↓", "down")
-					kbdKey("→", "right")
+					ui.Box().Style(s.Width(1), s.NoShrink(true), s.Height(18), s.Background(s.Palette.TextMuted.Alpha(.4)))
+					kbdKey("Tab", "tab").Style(shortcut, s.FontSize(13))
+					kbdKey("Esc", "escape").Style(shortcut, s.FontSize(13))
+					remote.backspaceButton(false).Style(shortcut)
+					kbdKey("←", "left").Style(shortcut)
+					kbdKey("↑", "up").Style(shortcut)
+					kbdKey("↓", "down").Style(shortcut)
+					kbdKey("→", "right").Style(shortcut)
 				})
 
 				return
@@ -94,7 +92,7 @@ func (remote *app) actions() {
 			ui.Row().Style(s.Width(s.Fill), s.Height(36), s.Gap(5), s.Align(s.Center)).Children(func() {
 				toggleIcon("桌面", "spaces")
 				toggleIcon("音量", "volume")
-				remote.backspaceButton()
+				remote.backspaceButton(true)
 				kbdKey("Esc", "escape")
 				iconButton("⌘Z", "undo", s.Palette.Text, func() {
 					remote.pad.send(command{Type: "key", Key: "z", Modifiers: []string{"cmd"}})

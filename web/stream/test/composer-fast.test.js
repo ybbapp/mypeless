@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { buildKeyMessage, buildTextMessages, createModifierController } from '../public/remote.js';
 import { createCaptionInbox } from '../public/caption.js';
-import { handleControlMessage, initialControlState } from '../public/ui-state.js';
+import { createKeyRepeater, handleControlMessage, initialControlState } from '../public/ui-state.js';
 import { allowCandidate, lanSDP } from '../public/lan.js';
 
 const read = name => readFileSync(new URL(`../public/${name}`, import.meta.url), 'utf8');
@@ -123,6 +123,7 @@ function composer(canSend = true, { clipboardText = '', clipboardReject = false 
     showDropToast(text, tone) { toasts.push({ text, tone }); },
     modifierController: modifiers,
     createModifierController: () => modifiers,
+    createKeyRepeater,
     buildKeyMessage,
     buildTextMessages,
     sendControl: message => canSend && messages.push(message),
@@ -136,7 +137,8 @@ function composer(canSend = true, { clipboardText = '', clipboardReject = false 
   runInNewContext(
     section('const modifierController =', 'function renderRemoteBanner') +
     section('function syncViewportMetrics(', 'trackpadEl.addEventListener') +
-    section('function keepKeyboardFocus(', 'remoteWorkspaceEl.addEventListener(\'pointerdown\'') +
+    section('let activeRepeatBtn =', "remoteWorkspaceEl.addEventListener('click'") +
+    section('function stop({ reset', 'function errorMessageFor') +
     section('kbdToggleBtn.addEventListener', 'for (const btn of themeToggleButtons)'),
     env,
   );
@@ -235,7 +237,7 @@ test('composer, screen-off and icon toolbar retain labels and safe layout', () =
   assert.match(css, /\.kbd-input\s*\{[^}]*overflow-y:\s*auto/);
 });
 
-test('keepKeyboardFocus preserves focus on [data-keep-kbd="true"] and allows toggle/attach/input', () => {
+test('keepKeyboardFocus preserves focus on [data-keep-kbd="true"] and allows attach/input', () => {
   const { env, input, toggleBtn, workspace, toolbar, microStrip, card } = composer();
   toggleBtn.dispatchEvent(new Event('click'));
   assert.equal(env.isKeyboardOpen(), true);
@@ -263,14 +265,100 @@ test('keepKeyboardFocus preserves focus on [data-keep-kbd="true"] and allows tog
   assert.equal(dispatchDown('mousedown', 'false'), false);
   assert.equal(dispatchDown('pointerdown', null), false);
 
-  // Explicit close via kbd-toggle preserves draft
+  const html = read('mic.html');
+  const keepAttr = id => html.match(new RegExp('id="' + id + '"[^>]*data-keep-kbd="(true|false)"'))?.[1];
+  for (const id of ['topbar-theme', 'caption-skip-polish', 'screen-card']) {
+    assert.equal(dispatchDown('mousedown', keepAttr(id)), true, id);
+  }
+  for (const id of ['screen-fullscreen-btn', 'screen-pip-btn']) {
+    assert.equal(keepAttr(id), 'false', id);
+  }
+
+  // A browser transfers focus on mousedown unless the capture handler prevents it.
   input.value = '草稿保留';
+  if (!dispatchDown('mousedown', keepAttr('kbd-toggle'))) {
+    input.blur();
+    input.dispatchEvent(new Event('blur'));
+  }
+  assert.equal(input.focused, true);
   toggleBtn.dispatchEvent(new Event('click'));
   assert.equal(env.isKeyboardOpen(), false);
   assert.equal(input.focused, false);
   assert.equal(toolbar.hidden, true);
   assert.equal(microStrip.hidden, false);
   assert.equal(input.value, '草稿保留');
+});
+
+test('toolbar repeat sends the armed modifier and consumes it once', () => {
+  const { workspace, modifiers, messages, toggleBtn } = composer();
+  toggleBtn.dispatchEvent(new Event('click'));
+  const backspace = {
+    dataset: { remoteKey: 'backspace', keyRepeat: 'true' },
+    closest(selector) {
+      return ['[data-key-repeat="true"]', '#kbd-toolbar'].includes(selector) ? this : null;
+    },
+  };
+  for (const mod of ['opt', 'cmd']) {
+    modifiers.tap(mod);
+    const down = new Event('pointerdown', { cancelable: true });
+    Object.defineProperty(down, 'target', { value: backspace });
+    workspace.dispatchEvent(down);
+    workspace.dispatchEvent(new Event('pointerup'));
+    assert.deepEqual(messages.pop(), { type: 'key', key: 'backspace', modifiers: [mod] });
+    assert.deepEqual(modifiers.getActiveModifiers(), []);
+  }
+});
+
+test('draft survives losing control and disconnect, pairing reset clears it', () => {
+  const { env, input, wrap } = composer();
+  env.setKeyboardOpen(true);
+  input.value = '保留';
+  env.controlState.isController = false;
+  env.setKeyboardOpen(false);
+  assert.equal(input.value, '保留');
+  Object.assign(env, {
+    session: null, phase: 'disconnected', renderHostInfo() {}, releaseWakeLock() {},
+    exitBlackout() {}, clearIdleTimer() {}, resetRemoteUiState() {}, resetCaptionState() {}, resetMeter() {},
+  });
+  env.stop();
+  assert.equal(input.value, '保留');
+  env.stop({ reset: true, clearDraft: false });
+  assert.equal(input.value, '保留');
+  env.stop({ reset: true });
+  assert.equal(input.value, '');
+  assert.equal(wrap.dataset.replicatedValue, '');
+});
+
+test('typing recomputes compact preview and caps the editor to the visual viewport', () => {
+  const { env, workspace, card, emit, input } = composer();
+  let css;
+  env.viewportSheet = { replaceSync(value) { css = value; } };
+  env.screenSlot.dataset.visible = 'true';
+  env.window.visualViewport = { height: 450 };
+  env.setKeyboardOpen(true);
+  assert.equal(workspace.dataset.compactStage, 'false');
+  card.getBoundingClientRect = () => ({ height: 164 });
+  input.value = '一\n二\n三\n四';
+  emit('input');
+  assert.equal(workspace.dataset.compactStage, 'true');
+  env.window.visualViewport.height = 377;
+  emit('input');
+  assert.match(css, /--composer-max-h: 53px/);
+  env.window.visualViewport.height = 320;
+  emit('input');
+  assert.match(css, /--composer-max-h: 28px/);
+});
+
+test('cancelled long press allows the next keyboard-activated send', context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const { input, button, messages } = composer();
+  input.value = 'first';
+  button.dispatchEvent(new Event('pointerdown'));
+  context.mock.timers.tick(420);
+  button.dispatchEvent(new Event('pointercancel'));
+  input.value = 'next';
+  button.dispatchEvent(new Event('click'));
+  assert.deepEqual(messages.at(-1), { type: 'text', text: 'next' });
 });
 
 test('paste button inserts clipboard text at cursor and handles empty or denied clipboard', async () => {

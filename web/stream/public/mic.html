@@ -301,7 +301,7 @@
                 <line x1="4" y1="20" x2="20" y2="4"/>
               </svg>
             </button>
-            <button id="topbar-theme" type="button" class="topbar-btn topbar-theme theme-toggle-btn" data-theme-toggle aria-label="切换到浅色主题" title="切换到浅色主题">
+            <button id="topbar-theme" data-keep-kbd="true" type="button" class="topbar-btn topbar-theme theme-toggle-btn" data-theme-toggle aria-label="切换到浅色主题" title="切换到浅色主题">
               <svg class="icon-theme-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="4"/>
                 <path d="M12 2v2"/>
@@ -361,7 +361,7 @@
                 </div>
                 <div class="caption-header-right">
                   <span class="caption-model" id="caption-model" data-kind="none" hidden></span>
-                  <button id="caption-skip-polish" type="button" class="caption-skip-btn" hidden>跳过润色</button>
+                  <button id="caption-skip-polish" data-keep-kbd="true" type="button" class="caption-skip-btn" hidden>跳过润色</button>
                 </div>
               </div>
               <div class="caption-stage" id="caption-stage" data-scrolled="false">
@@ -378,7 +378,7 @@
         <!-- Compact Mac Screen Preview (auto-collapses in system PiP) -->
         <div id="screen-slot" class="screen-slot" data-visible="false" aria-hidden="true">
           <div class="screen-slot-inner">
-            <section class="screen-card" id="screen-card" aria-label="电脑桌面预览">
+            <section class="screen-card" id="screen-card" data-keep-kbd="true" aria-label="电脑桌面预览">
               <div class="screen-stage" id="screen-stage" data-loading="true" tabindex="0" role="group" aria-label="电脑桌面预览，滚轮或双指缩放">
                 <video id="screen-video" class="screen-video" autoplay playsinline muted></video>
                 <div class="screen-overlay-top">
@@ -389,13 +389,13 @@
                   <div class="screen-actions">
                     <button id="screen-zoom-btn" type="button" class="screen-action-btn screen-zoom-btn" aria-pressed="false" data-zoomed="false" title="切换缩放倍数；滚轮或双指可微调">1×</button>
                     <button id="screen-zoom-reset-btn" type="button" class="screen-action-btn" aria-label="重置缩放为 1 倍" title="重置 1×" hidden>1×</button>
-                    <button id="screen-pip-btn" type="button" class="screen-action-btn" aria-label="系统画中画" title="画中画" disabled>
+                    <button id="screen-pip-btn" data-keep-kbd="false" type="button" class="screen-action-btn" aria-label="系统画中画" title="画中画" disabled>
                       <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <rect x="2" y="4" width="20" height="16" rx="2"/>
                         <rect x="11" y="11" width="9" height="7" rx="1.2" fill="currentColor" fill-opacity="0.22"/>
                       </svg>
                     </button>
-                    <button id="screen-fullscreen-btn" type="button" class="screen-action-btn" aria-label="全屏观看" title="全屏" disabled>
+                    <button id="screen-fullscreen-btn" data-keep-kbd="false" type="button" class="screen-action-btn" aria-label="全屏观看" title="全屏" disabled>
                       <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                         <path d="M8 3H5a2 2 0 0 0-2 2v3"/>
                         <path d="M21 8V5a2 2 0 0 0-2-2h-3"/>
@@ -618,7 +618,7 @@
             </div>
             <div class="composer-actions" data-keep-kbd="true">
               <div class="composer-tools" role="group" aria-label="输入工具">
-                <button id="kbd-toggle" type="button" class="composer-tool-btn kbd-toggle-btn" data-keep-kbd="false" aria-expanded="false" aria-controls="kbd-toolbar" aria-label="展开键盘" title="展开键盘">
+                <button id="kbd-toggle" type="button" class="composer-tool-btn kbd-toggle-btn" data-keep-kbd="true" aria-expanded="false" aria-controls="kbd-toolbar" aria-label="展开键盘" title="展开键盘">
                   <svg class="icon-kbd-open" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="2" y="5" width="20" height="14" rx="2.5"/>
                     <line x1="6" y1="9.5" x2="6.01" y2="9.5"/>
@@ -641,10 +641,8 @@
                 </button>
                 <button id="kbd-paste-btn" type="button" class="composer-tool-btn" data-keep-kbd="true" aria-label="粘贴" title="粘贴">
                   <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <rect x="8" y="2" width="8" height="4" rx="1"/>
-                    <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>
-                    <path d="M9 12h6"/>
-                    <path d="M9 16h4"/>
+                    <rect x="4" y="7" width="11" height="14" rx="2"/>
+                    <path d="M9 5Q9 3 11 3H18Q20 3 20 5V15Q20 17 17 17M10 7V12H15"/>
                   </svg>
                 </button>
                 <button id="kbd-attach-btn" type="button" class="composer-tool-btn composer-attach-btn" data-keep-kbd="false" data-busy="false" aria-label="传图或文件" title="传图或文件">

@@ -236,18 +236,31 @@ func (a *app) composer() {
 			pasting = false
 		}
 		// Extend the 44pt targets 2pt past the 40pt artwork.
-		ui.Row().Style(s.AlignSelf(s.Stretch), s.Margin(0, -2, -2, 0), s.Height(44), s.Align(s.Center)).Children(func() {
-			ui.DynamicOn(func() [2]bool { return [2]bool{a.keyboardOpen.Get(), ctx.Theme().Dark} }, func(state [2]bool) {
-				open, dark := state[0], state[1]
-				if open {
-					bg := accent.Alpha(.11)
-					if dark {
-						bg = s.Hex("#5C8AFF").Alpha(.16)
-					}
-					composerButton(t("hide"), "keyboard-down", composerColor(dark, "#7D9EFF", "#3969E9"), bg, func() { a.dismissKeyboard(); a.pad.haptic.Selection() })
-				} else {
-					composerButton(t("show"), "keyboard", composerColor(dark, "#9CA3B4", "#64748B"), s.Transparent, func() { editor.Focus(); a.pad.haptic.Selection() }).KeepFocus()
+		ui.Row().Style(s.AlignSelf(s.Stretch), s.Margin(0, -2, -2, -8), s.Height(44), s.Align(s.Center)).Children(func() {
+			ui.Box().KeepFocus().Role(ui.RoleButton).Label(func() string {
+				if a.keyboardOpen.Get() {
+					return t("hide")
 				}
+				return t("show")
+			}).OnClick(func() {
+				if a.keyboardOpen.Peek() {
+					a.dismissKeyboard()
+				} else {
+					editor.Focus()
+				}
+				a.pad.haptic.Selection()
+			}).Style(composerTarget()).Draw(func(p *ui.Painter, r ui.Rect) {
+				dark := p.Theme().Dark
+				if !a.keyboardOpen.Get() {
+					drawIcon(p, r, "keyboard", composerColor(dark, "#9CA3B4", "#64748B"))
+					return
+				}
+				bg := accent.Alpha(.11)
+				if dark {
+					bg = s.Hex("#5C8AFF").Alpha(.16)
+				}
+				p.Fill(ui.Rect{X: r.X + 2, Y: r.Y + 2, W: 40, H: 40}, bg, 12)
+				drawIcon(p, r, "keyboard-down", composerColor(dark, "#7D9EFF", "#3969E9"))
 			})
 			ui.Row().KeepFocus().Style(s.Grow(1), s.Basis(0), s.Height(44), s.Align(s.Center)).Children(func() {
 				ui.DynamicOn(func() bool { return ctx.Theme().Dark }, func(dark bool) {
@@ -326,9 +339,6 @@ func composerTarget() s.Attr {
 func composerButton(label, icon string, fg, bg s.Color, action func()) ui.Element {
 	return ui.Box().Role(ui.RoleButton).Label(label).OnClick(action).Style(composerTarget()).Draw(func(p *ui.Painter, r ui.Rect) {
 		radius, diameter := float32(20), float32(40)
-		if icon == "keyboard-down" {
-			radius = 12
-		}
 		if icon == "close" {
 			diameter = 32
 			radius = 16
