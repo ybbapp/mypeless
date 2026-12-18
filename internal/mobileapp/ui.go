@@ -835,7 +835,12 @@ func (remote *app) appsBar() {
 		return
 	}
 	limit := min(len(remote.pad.apps), 8)
-	ui.Row().Style(s.Width(s.Fill), s.Height(36), s.Gap(6), s.Align(s.Center), s.Overflow(s.ScrollX), s.NoShrink(true)).Children(func() {
+	ui.Row().Style(s.Width(s.Fill), s.Height(36), s.Gap(6), s.Align(s.Center), s.Overflow(s.ScrollX), s.NoShrink(true), s.Dynamic(func() s.Attr {
+		if remote.toolsSig.Get() != "" {
+			return s.Opacity(0)
+		}
+		return s.Opacity(1)
+	})).Children(func() {
 		for _, item := range remote.pad.apps[:limit] {
 			appItem := item
 			chip := ui.Box().Role(ui.RoleButton).Label(appItem.Name).OnClick(func() {

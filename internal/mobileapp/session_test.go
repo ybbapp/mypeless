@@ -387,21 +387,30 @@ func TestBackspaceHoldRepeat(t *testing.T) {
 		t.Fatal("released repeater must not fire")
 	}
 
-	// Clicking ⌫ in UI sends backspace and opens the expanded delete shortcuts bar.
+	// Quick-tapping ⌫ sends backspace without opening delete subrow; holding >=320ms opens it WITHOUT firing backspace.
 	view := render(t, nil)
 	view.click("⌫")
-	if view.remote.tools != "删除" || !view.HasText("删词") || !view.HasText("删行") || !view.HasText("清空") {
-		t.Fatalf("expected delete shortcut bar to open, tools=%q texts=%v", view.remote.tools, view.Texts())
+	if view.remote.tools != "" || view.last().Key != "backspace" {
+		t.Fatalf("quick tap ⌫ should send backspace without opening subrow: tools=%q msg=%+v", view.remote.tools, view.last())
+	}
+	countBefore := len(view.messages)
+	bkPos := view.bounds("⌫").Center()
+	view.FingerDown(bkPos)
+	view.Advance(toolbarHoldDelay + 20*time.Millisecond)
+	view.FingerUp(bkPos)
+	view.Frame()
+	if view.remote.tools != "删除" || len(view.messages) != countBefore || !view.HasText("⌥⌫") || !view.HasText("⌘⌫") || !view.HasText("⌦") || !view.HasText("清空") {
+		t.Fatalf("expected hold ⌫ to open delete subrow without firing backspace: tools=%q msgs=%d->%d texts=%v", view.remote.tools, countBefore, len(view.messages), view.Texts())
 	}
 	view.click("清空")
-	if n := len(view.messages); n < 3 || view.messages[n-2].Key != "a" || view.messages[n-1].Key != "backspace" {
+	if n := len(view.messages); n < 2 || view.messages[n-2].Key != "a" || view.messages[n-1].Key != "backspace" {
 		t.Fatalf("expected cmd+a then backspace for 清空, got %+v", view.messages)
 	}
 	// Primary row stays visible and close button dismisses sub-row cleanly.
-	view.bounds("桌面")
+	view.bounds("导航")
 	view.bounds("⌫")
-	view.click("✕")
-	if view.remote.tools != "" || view.HasText("删词") {
+	view.click("关闭")
+	if view.remote.tools != "" || view.HasText("⌥⌫") {
 		t.Fatalf("expected delete bar closed, tools=%q texts=%v", view.remote.tools, view.Texts())
 	}
 }
@@ -470,24 +479,34 @@ func TestMobileWebParityAppsModifiersAndAutoCollapse(t *testing.T) {
 	}
 
 	view.click("切换语音")
-	// Pressing ⌫ opens delete sub-bar immediately on FingerDown without interrupting hold-to-repeat.
+	// Long-pressing ⌫ opens delete sub-bar without accidentally firing backspace on release.
 	bkPos := view.bounds("⌫").Center()
+	msgsBefore := len(view.messages)
 	view.FingerDown(bkPos)
+	view.Advance(toolbarHoldDelay + 20*time.Millisecond)
 	view.Frame()
-	if view.remote.tools != "删除" || !view.remote.backspace.active {
-		t.Fatalf("expected ⌫ press to open 删除 immediately and keep repeater active, tools=%q active=%v", view.remote.tools, view.remote.backspace.active)
+	if view.remote.tools != "删除" {
+		t.Fatalf("expected hold ⌫ to open 删除, tools=%q", view.remote.tools)
 	}
-	view.Advance(420 * time.Millisecond)
 	view.FingerUp(bkPos)
+	view.Frame()
+	if len(view.messages) != msgsBefore {
+		t.Fatalf("long press ⌫ release must not fire backspace: before=%d after=%d msgs=%+v", msgsBefore, len(view.messages), view.messages)
+	}
+	// Repeat still works on ⌥⌫ inside the delete sub-row.
+	wordPos := view.bounds("⌥⌫").Center()
+	view.FingerDown(wordPos)
+	view.Advance(keyRepeatDelay + time.Millisecond)
+	view.FingerUp(wordPos)
 	view.Frame()
 	if view.remote.backspace.active {
 		t.Fatal("expected repeater released on FingerUp")
 	}
 
 	// Touching the trackpad auto-collapses any open secondary tool tray.
-	view.click("桌面")
-	if view.remote.tools != "桌面" {
-		t.Fatalf("expected 桌面 tray open, got %q", view.remote.tools)
+	view.click("导航")
+	if view.remote.tools != "导航" {
+		t.Fatalf("expected 导航 tray open, got %q", view.remote.tools)
 	}
 	center := view.bounds("触控板").Center()
 	view.FingerDown(center)
