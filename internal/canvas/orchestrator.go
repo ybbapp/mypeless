@@ -101,9 +101,11 @@ func WithOrchClock(now func() time.Time) OrchestratorOption {
 
 const (
 	defaultTurnTimeout      = 12 * time.Second
+	turnCancelGrace         = 250 * time.Millisecond
 	maxSessionTurns         = 16
 	maxSessionInputTokens   = 8000
 	maxSessionIdleTTL       = 10 * time.Minute
+	maxRolloverSeedSegments = 3
 	defaultFinalFlushBudget = 2200 * time.Millisecond
 )
 
@@ -123,6 +125,7 @@ type Orchestrator struct {
 	sessionModel      string
 	pending           []string
 	pendingSet        map[string]bool
+	inFlightIDs       map[string]bool
 	inFlight          bool
 	finalMode         bool
 	turnsRun          int
@@ -148,6 +151,7 @@ func NewOrchestrator(doc *SubtitleDocument, factory DriverFactory, opts ...Orche
 		now:             time.Now,
 		lastCacheHitPct: -1,
 		pendingSet:      make(map[string]bool),
+		inFlightIDs:     make(map[string]bool),
 		wake:            make(chan struct{}, 1),
 		done:            make(chan struct{}),
 	}
@@ -159,6 +163,16 @@ func NewOrchestrator(doc *SubtitleDocument, factory DriverFactory, opts ...Orche
 	}
 	go o.loop()
 	return o
+}
+
+// IsSegmentInFlight reports whether segID is currently being processed by an active turn.
+func (o *Orchestrator) IsSegmentInFlight(segID string) bool {
+	if segID == "" {
+		return false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.inFlightIDs[segID]
 }
 
 // Enqueue schedules a sealed segment ID for the next coalesced turn.
@@ -463,6 +477,7 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	defer func() {
 		o.mu.Lock()
 		o.inFlight = false
+		clear(o.inFlightIDs)
 		o.turnCancel = nil
 		if len(o.pending) == 0 {
 			o.idle.Broadcast()
@@ -473,12 +488,14 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	epoch := o.doc.Epoch()
 	docVer := o.doc.DocVersion()
 	segs := make([]domain.SubtitleSegment, 0, len(batchIDs))
+	activeBatchIDs := make([]string, 0, len(batchIDs))
 	for _, id := range batchIDs {
 		seg, exists := o.doc.Segment(id)
 		if !exists || seg.State == domain.SegmentListening || seg.State == domain.SegmentCommitted || seg.State == domain.SegmentDeleted {
 			continue
 		}
 		segs = append(segs, seg)
+		activeBatchIDs = append(activeBatchIDs, id)
 	}
 	if len(segs) == 0 {
 		return
@@ -493,6 +510,10 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 		return
 	}
 	o.turnCancel = cancel
+	clear(o.inFlightIDs)
+	for _, id := range activeBatchIDs {
+		o.inFlightIDs[id] = true
+	}
 	sess := o.session
 	rotate := o.shouldRotateLocked(o.now())
 	if rotate {
@@ -552,7 +573,13 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	})
 
 	exec := NewToolExecutor(o.doc, driver)
-	exec.WithBatch(epoch, batchIDs)
+	exec.WithBatch(epoch, activeBatchIDs)
+	guardedExec := func(c context.Context, tool string, args json.RawMessage) (json.RawMessage, bool) {
+		if turnCtx.Err() != nil || c.Err() != nil {
+			return json.RawMessage(`{"ok":false,"error":"turn_expired"}`), false
+		}
+		return exec.Execute(c, tool, args)
+	}
 
 	turn := DeltaTurn{
 		Epoch:      epoch,
@@ -561,7 +588,40 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 		Segments:   segs,
 	}
 
-	meta, err := sess.RunTurn(turnCtx, turn, exec.Execute)
+	type turnOutcome struct {
+		meta TurnMeta
+		err  error
+	}
+	resCh := make(chan turnOutcome, 1)
+	go func() {
+		m, e := sess.RunTurn(turnCtx, turn, guardedExec)
+		resCh <- turnOutcome{meta: m, err: e}
+	}()
+
+	var meta TurnMeta
+	var err error
+	var abandoned bool
+	select {
+	case out := <-resCh:
+		meta, err = out.meta, out.err
+	case <-turnCtx.Done():
+		_ = sess.Interrupt()
+		grace := time.NewTimer(turnCancelGrace)
+		select {
+		case out := <-resCh:
+			grace.Stop()
+			meta, err = out.meta, out.err
+		case <-grace.C:
+			abandoned = true
+			err = turnCtx.Err()
+			go func(s DriverSession) {
+				_ = s.Close()
+			}(sess)
+		}
+	}
+
+	isDeadline := errors.Is(err, context.DeadlineExceeded) || (abandoned && errors.Is(turnCtx.Err(), context.DeadlineExceeded))
+	shouldDropSession := isDeadline || abandoned
 
 	o.mu.Lock()
 	if meta.Model != "" {
@@ -570,19 +630,26 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	if meta.Driver != "" {
 		o.sessionDriver = meta.Driver
 	}
+	lastDriver := o.sessionDriver
 	if !errors.Is(err, context.Canceled) {
-		o.turnsRun++
-		o.lastTurnAt = o.now()
-		if meta.InputTokens > 0 {
-			o.sessionTokens += meta.InputTokens
-			o.lastContextTokens = int(meta.InputTokens)
-			if meta.CachedTokens > 0 {
-				pct := int((meta.CachedTokens*100 + meta.InputTokens/2) / meta.InputTokens)
-				o.lastCacheHitPct = min(100, max(0, pct))
-			} else {
-				o.lastCacheHitPct = -1
+		if !shouldDropSession {
+			o.turnsRun++
+			o.lastTurnAt = o.now()
+			if meta.InputTokens > 0 {
+				o.sessionTokens += meta.InputTokens
+				o.lastContextTokens = int(meta.InputTokens)
+				if meta.CachedTokens > 0 {
+					pct := int((meta.CachedTokens*100 + meta.InputTokens/2) / meta.InputTokens)
+					o.lastCacheHitPct = min(100, max(0, pct))
+				} else {
+					o.lastCacheHitPct = -1
+				}
 			}
 		}
+	}
+	if shouldDropSession && o.session == sess {
+		o.resetSessionStateLocked()
+		o.sessionDriver = lastDriver
 	}
 	if err != nil && !errors.Is(err, context.Canceled) {
 		o.lastErr = err
@@ -591,6 +658,10 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	}
 	doneStatus := o.statusSnapshotLocked(false, "", "")
 	o.mu.Unlock()
+
+	if isDeadline && !abandoned {
+		_ = sess.Close()
+	}
 
 	o.doc.SetAgentStatus(doneStatus)
 	o.emitStatus(StatusEvent{
@@ -602,13 +673,45 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	})
 }
 
-func (o *Orchestrator) buildSessionInit(_ []domain.SubtitleSegment) SessionInit {
+func (o *Orchestrator) buildSessionInit(batch []domain.SubtitleSegment) SessionInit {
 	snap := o.doc.Snapshot()
+	in := o.promptInput
+	if len(in.RecentSegments) == 0 {
+		exclude := make(map[string]bool, len(batch))
+		for _, s := range batch {
+			exclude[s.ID] = true
+		}
+		in.RecentSegments = recentEditedSeed(snap.Segments, exclude, maxRolloverSeedSegments)
+	}
 	return SessionInit{
 		SessionID:             snap.SessionID,
 		BaseInstructions:      BaseInstructions(),
-		DeveloperInstructions: DeveloperInstructions(o.promptInput),
+		DeveloperInstructions: DeveloperInstructions(in),
 		Tools:                 DefaultTools(),
 		VocabTerms:            o.promptInput.VocabWords,
 	}
+}
+
+func recentEditedSeed(segs []domain.SubtitleSegment, exclude map[string]bool, limit int) []domain.SubtitleSegment {
+	if limit <= 0 || len(segs) == 0 {
+		return nil
+	}
+	var out []domain.SubtitleSegment
+	for i := len(segs) - 1; i >= 0 && len(out) < limit; i-- {
+		s := segs[i]
+		if exclude[s.ID] {
+			continue
+		}
+		if s.State != domain.SegmentEdited {
+			continue
+		}
+		if s.DisplayText == "" && s.RawText == "" {
+			continue
+		}
+		out = append(out, s)
+	}
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out
 }

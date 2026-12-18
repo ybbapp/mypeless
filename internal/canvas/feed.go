@@ -12,50 +12,72 @@ import (
 
 // FeedConfig configures segmentation thresholds for FeedPolicy.
 type FeedConfig struct {
-	PauseTimeout       time.Duration // 0 uses adaptive 700ms (CJK) / 800ms (Latin) / 750ms default
-	PauseTimeoutCJK    time.Duration // default 700ms
-	PauseTimeoutLatin  time.Duration // default 800ms
-	PunctTimeout       time.Duration // default 250ms
-	MaxSegmentDuration time.Duration // default 4500ms
-	MaxSegmentRunes    int           // default 45
-	MinTailBufferRunes int           // default 8
+	PauseTimeout       time.Duration // 0 uses adaptive PauseTimeoutCJK/PauseTimeoutLatin/1000ms default
+	PauseTimeoutCJK    time.Duration // default 1000ms
+	PauseTimeoutLatin  time.Duration // default 1000ms
+	ShortPauseTimeout  time.Duration // default 1800ms (for fragments shorter than MinPauseRunes)
+	PunctTimeout       time.Duration // default 650ms
+	MinPunctRunes      int           // default 12 meaningful runes for punctuation fast-seal
+	MinPunctWords      int           // default 6 Latin words for English punctuation fast-seal
+	MinPauseRunes      int           // default 8 meaningful runes for natural pause seal
+	MaxSegmentDuration time.Duration // default 5500ms
+	MaxSegmentRunes    int           // default 48
+	MinTailBufferRunes int           // default 10
 }
 
 func (c FeedConfig) withDefaults() FeedConfig {
 	if c.PauseTimeoutCJK <= 0 {
-		c.PauseTimeoutCJK = 700 * time.Millisecond
+		c.PauseTimeoutCJK = 1000 * time.Millisecond
 	}
 	if c.PauseTimeoutLatin <= 0 {
-		c.PauseTimeoutLatin = 800 * time.Millisecond
+		c.PauseTimeoutLatin = 1000 * time.Millisecond
+	}
+	if c.ShortPauseTimeout <= 0 {
+		c.ShortPauseTimeout = 1800 * time.Millisecond
 	}
 	if c.PunctTimeout <= 0 {
-		c.PunctTimeout = 250 * time.Millisecond
+		c.PunctTimeout = 650 * time.Millisecond
+	}
+	if c.MinPunctRunes <= 0 {
+		c.MinPunctRunes = 12
+	}
+	if c.MinPunctWords <= 0 {
+		c.MinPunctWords = 6
+	}
+	if c.MinPauseRunes <= 0 {
+		c.MinPauseRunes = 8
 	}
 	if c.MaxSegmentDuration <= 0 {
-		c.MaxSegmentDuration = 4500 * time.Millisecond
+		c.MaxSegmentDuration = 5500 * time.Millisecond
 	}
 	if c.MaxSegmentRunes <= 0 {
-		c.MaxSegmentRunes = 45
+		c.MaxSegmentRunes = 48
 	}
 	if c.MinTailBufferRunes <= 0 {
-		c.MinTailBufferRunes = 8
+		c.MinTailBufferRunes = 10
 	}
 	return c
 }
 
 // FeedPolicy converts cumulative streaming STT partial transcripts into sealed
-// SubtitleDocument segments with frozen-anchor deduplication, pause/punctuation
-// sealing, abbreviation protection, and long-clause splitting.
+// SubtitleDocument segments with normalized frozen-anchor deduplication,
+// spoken-clause pause/punctuation sealing, abbreviation protection, and
+// long-clause splitting.
 type FeedPolicy struct {
-	cfg          FeedConfig
-	doc          *SubtitleDocument
-	onSeal       func(domain.SubtitleSegment)
-	frozenText   string
-	frozenRunes  []rune
-	liveSegID    string
-	liveText     string
-	segStartedAt time.Time
-	lastChangeAt time.Time
+	cfg             FeedConfig
+	doc             *SubtitleDocument
+	onSeal          func(domain.SubtitleSegment)
+	canUpdateDraft  func(segID string) bool
+	prevFrozenText  string
+	prevFrozenRunes []rune
+	frozenText      string
+	frozenRunes     []rune
+	lastSealedSegID string
+	lastSealedText  string
+	liveSegID       string
+	liveText        string
+	segStartedAt    time.Time
+	lastChangeAt    time.Time
 }
 
 // NewFeedPolicy creates a FeedPolicy writing into doc and optionally notifying
@@ -68,10 +90,20 @@ func NewFeedPolicy(doc *SubtitleDocument, cfg FeedConfig, onSeal func(domain.Sub
 	}
 }
 
+// SetCanUpdateDraft registers a predicate checked before revising the most
+// recently sealed draft segment in place (e.g., to skip segments already in flight).
+func (f *FeedPolicy) SetCanUpdateDraft(fn func(segID string) bool) {
+	f.canUpdateDraft = fn
+}
+
 // Reset clears internal anchor state (call after SubtitleDocument.Reset).
 func (f *FeedPolicy) Reset() {
+	f.prevFrozenText = ""
+	f.prevFrozenRunes = nil
 	f.frozenText = ""
 	f.frozenRunes = nil
+	f.lastSealedSegID = ""
+	f.lastSealedText = ""
 	f.liveSegID = ""
 	f.liveText = ""
 	f.segStartedAt = time.Time{}
@@ -85,7 +117,9 @@ func (f *FeedPolicy) OnPartial(fullText string, now time.Time) []domain.Subtitle
 	tail = strings.TrimLeftFunc(tail, unicode.IsSpace)
 
 	if tail == "" {
-		// Wait if STT briefly rolled back; don't delete an existing live segment until new text arrives.
+		// If STT only revised the just-sealed draft segment (not yet in flight),
+		// update that draft segment in place instead of creating a duplicate.
+		f.tryUpdateLastDraft(fullText)
 		return nil
 	}
 
@@ -102,10 +136,10 @@ func (f *FeedPolicy) OnPartial(fullText string, now time.Time) []domain.Subtitle
 		}
 	}
 
-	// Check long-clause safety valve (>= 4.5s or >= 45 runes).
+	// Check long-clause safety valve (>= 5.5s or >= 48 runes).
 	var sealed []domain.SubtitleSegment
 	for f.shouldSplitLongClause(f.liveText, now) {
-		prefix, rest, ok := splitAtClauseBoundary(f.liveText, f.cfg.MinTailBufferRunes)
+		prefix, rest, ok := splitAtClauseBoundary(f.liveText, f.cfg.MinTailBufferRunes, f.cfg.MinPauseRunes)
 		if !ok {
 			break
 		}
@@ -118,7 +152,8 @@ func (f *FeedPolicy) OnPartial(fullText string, now time.Time) []domain.Subtitle
 	return sealed
 }
 
-// Tick evaluates time-based sealing rules (punctuation fast-trigger and pause seal).
+// Tick evaluates time-based sealing rules (punctuation fast-trigger, natural
+// pause seal, short-fragment guard, and long-clause duration valve).
 // Returns the newly sealed segment, if any.
 func (f *FeedPolicy) Tick(now time.Time) (domain.SubtitleSegment, bool) {
 	if f.liveSegID == "" {
@@ -135,27 +170,39 @@ func (f *FeedPolicy) Tick(now time.Time) (domain.SubtitleSegment, bool) {
 	}
 
 	idle := now.Sub(f.lastChangeAt)
+	meaningful := meaningfulCount(trimmed)
 
-	// 1. Safe sentence-ending punctuation fast trigger (250ms).
-	if idle >= f.cfg.PunctTimeout && endsWithSafeSentencePunct(trimmed) {
+	// 1. Safe sentence-ending punctuation fast trigger (>= 12 runes or >= 6 English words, stable >= 650ms).
+	if idle >= f.cfg.PunctTimeout && endsWithSafeSentencePunct(trimmed) && f.meetsPunctThreshold(trimmed, meaningful) {
 		seg, err := f.sealCurrent(false)
 		if err == nil {
 			return seg, true
 		}
 	}
 
-	// 2. Adaptive pause seal (700ms CJK / 800ms Latin / explicit PauseTimeout).
-	pauseLimit := f.effectivePauseTimeout(trimmed)
-	if idle >= pauseLimit {
-		seg, err := f.sealCurrent(false)
-		if err == nil {
-			return seg, true
+	// 2. Natural pause seal (>= 8 runes, stable >= 1000ms / adaptive PauseTimeout).
+	if meaningful >= f.cfg.MinPauseRunes {
+		pauseLimit := f.effectivePauseTimeout(trimmed)
+		if idle >= pauseLimit {
+			seg, err := f.sealCurrent(false)
+			if err == nil {
+				return seg, true
+			}
+		}
+	} else {
+		// 3. Short-fragment protection (< 8 runes): stay open in listening tail
+		// until prolonged silence (>= 1800ms) or final Flush.
+		if idle >= f.cfg.ShortPauseTimeout {
+			seg, err := f.sealCurrent(false)
+			if err == nil {
+				return seg, true
+			}
 		}
 	}
 
-	// 3. Long-clause safety valve triggered purely by elapsed duration.
+	// 4. Long-clause safety valve triggered purely by elapsed duration (>= 5.5s).
 	if f.shouldSplitLongClause(f.liveText, now) {
-		if prefix, rest, ok := splitAtClauseBoundary(f.liveText, f.cfg.MinTailBufferRunes); ok {
+		if prefix, rest, ok := splitAtClauseBoundary(f.liveText, f.cfg.MinTailBufferRunes, f.cfg.MinPauseRunes); ok {
 			seg, err := f.sealCurrentWithText(prefix, rest, true, now)
 			if err == nil {
 				return seg, true
@@ -185,7 +232,7 @@ func (f *FeedPolicy) sealCurrent(provisional bool) (domain.SubtitleSegment, erro
 	if err != nil {
 		return domain.SubtitleSegment{}, err
 	}
-	f.advanceFrozenAnchor(text)
+	f.advanceFrozenAnchor(seg.ID, text)
 	f.liveSegID = ""
 	f.liveText = ""
 	f.segStartedAt = time.Time{}
@@ -205,7 +252,7 @@ func (f *FeedPolicy) sealCurrentWithText(prefix, rest string, provisional bool, 
 	if err != nil {
 		return domain.SubtitleSegment{}, err
 	}
-	f.advanceFrozenAnchor(prefix)
+	f.advanceFrozenAnchor(seg.ID, prefix)
 
 	rest = strings.TrimLeftFunc(rest, unicode.IsSpace)
 	if rest != "" {
@@ -227,60 +274,342 @@ func (f *FeedPolicy) sealCurrentWithText(prefix, rest string, provisional bool, 
 	return seg, nil
 }
 
-func (f *FeedPolicy) advanceFrozenAnchor(sealed string) {
+func (f *FeedPolicy) advanceFrozenAnchor(segID, sealed string) {
+	f.prevFrozenText = f.frozenText
+	f.prevFrozenRunes = f.frozenRunes
 	f.frozenText += sealed
 	f.frozenRunes = []rune(f.frozenText)
+	f.lastSealedSegID = segID
+	f.lastSealedText = sealed
+}
+
+func (f *FeedPolicy) tryUpdateLastDraft(fullText string) {
+	if f.liveSegID != "" || f.lastSealedSegID == "" {
+		return
+	}
+	if f.canUpdateDraft != nil && !f.canUpdateDraft(f.lastSealedSegID) {
+		return
+	}
+	fullRunes := []rune(fullText)
+	revised := sliceAfterAnchor(f.prevFrozenRunes, fullRunes)
+	revised = strings.TrimLeftFunc(revised, unicode.IsSpace)
+	if revised == "" || revised == f.lastSealedText {
+		return
+	}
+	if !isDraftRevision(f.lastSealedText, revised) {
+		return
+	}
+	if _, err := f.doc.UpdateDraft(f.lastSealedSegID, revised); err != nil {
+		return
+	}
+	f.lastSealedText = revised
+	f.frozenText = f.prevFrozenText + revised
+	f.frozenRunes = []rune(f.frozenText)
+}
+
+func isDraftRevision(prev, next string) bool {
+	pNorm := normalizeForAnchor([]rune(prev)).norm
+	nNorm := normalizeForAnchor([]rune(next)).norm
+	if len(pNorm) == 0 || len(nNorm) == 0 {
+		return false
+	}
+	if slices.Equal(pNorm, nNorm) {
+		return true
+	}
+	// Guard against accidentally overwriting a draft with a truncated rollback.
+	if len(nNorm) < max(len(pNorm)-2, (len(pNorm)*3)/4) || len(nNorm) > len(pNorm)+4 {
+		return false
+	}
+	maxLen := max(len(pNorm), len(nNorm))
+	lcs := lcsLength(pNorm, nNorm)
+	return lcs*10 >= maxLen*7
 }
 
 func (f *FeedPolicy) sliceAfterFrozenAnchor(fullText string) string {
 	if len(f.frozenRunes) == 0 {
 		return fullText
 	}
-	fullRunes := []rune(fullText)
-	flen := len(f.frozenRunes)
-
-	// 1. Exact rune prefix match (fast path).
-	if len(fullRunes) >= flen && slices.Equal(fullRunes[:flen], f.frozenRunes) {
-		cut := skipTrailingClausePunct(fullRunes, flen)
-		return string(fullRunes[cut:])
-	}
-
-	// 2. Normalized non-punctuation/space prefix mapping (handles STT punctuation jitter).
-	if cut, ok := matchNormalizedAnchor(f.frozenRunes, fullRunes); ok {
-		return string(fullRunes[cut:])
-	}
-
-	// 3. Sliding tail-window anchor match (handles small edits inside earlier prefix).
-	anchorLen := min(8, flen)
-	anchor := f.frozenRunes[flen-anchorLen:]
-	winStart := max(0, flen-anchorLen-12)
-	winEnd := min(len(fullRunes), flen+12)
-	for i := winStart; i+anchorLen <= winEnd; i++ {
-		if slices.Equal(fullRunes[i:i+anchorLen], anchor) {
-			cut := skipTrailingClausePunct(fullRunes, i+anchorLen)
-			return string(fullRunes[cut:])
-		}
-	}
-
-	// 4. Guard against STT rollback/truncation inside already-sealed prefix.
-	lcp := 0
-	for lcp < flen && lcp < len(fullRunes) && fullRunes[lcp] == f.frozenRunes[lcp] {
-		lcp++
-	}
-	if len(fullRunes) <= flen || lcp >= flen-2 {
-		return ""
-	}
-	return string(fullRunes[lcp:])
+	return sliceAfterAnchor(f.frozenRunes, []rune(fullText))
 }
 
-func skipTrailingClausePunct(runes []rune, idx int) int {
-	for idx < len(runes) {
-		r := runes[idx]
-		if unicode.IsSpace(r) || strings.ContainsRune("，。！？；：、,.!?;:…", r) {
-			idx++
+type normText struct {
+	norm    []rune
+	origPos []int
+}
+
+func normalizeForAnchor(runes []rune) normText {
+	out := normText{
+		norm:    make([]rune, 0, len(runes)),
+		origPos: make([]int, 0, len(runes)),
+	}
+	for i, r := range runes {
+		if !isAnchorIgnorable(r) {
+			out.norm = append(out.norm, unicode.ToLower(r))
+			out.origPos = append(out.origPos, i)
+		}
+	}
+	return out
+}
+
+func cutAfterNormIdx(fullRunes []rune, tNorm normText, lastIdx int) string {
+	if lastIdx < 0 {
+		return string(fullRunes)
+	}
+	if lastIdx >= len(tNorm.norm)-1 {
+		return ""
+	}
+	cut := tNorm.origPos[lastIdx] + 1
+	for cut < len(fullRunes) && isAnchorIgnorable(fullRunes[cut]) {
+		cut++
+	}
+	if cut >= len(fullRunes) {
+		return ""
+	}
+	return string(fullRunes[cut:])
+}
+
+func sliceAfterAnchor(frozenRunes, fullRunes []rune) string {
+	if len(frozenRunes) == 0 {
+		return string(fullRunes)
+	}
+	flenRaw := len(frozenRunes)
+
+	// 1. Exact rune prefix match (fast path).
+	if len(fullRunes) >= flenRaw && slices.Equal(fullRunes[:flenRaw], frozenRunes) {
+		cut := skipTrailingIgnorable(fullRunes, flenRaw)
+		return string(fullRunes[cut:])
+	}
+
+	// Normalize away punctuation, whitespace, and case for resilient matching.
+	fNorm := normalizeForAnchor(frozenRunes)
+	tNorm := normalizeForAnchor(fullRunes)
+	flen := len(fNorm.norm)
+	tlen := len(tNorm.norm)
+	if flen == 0 {
+		return string(fullRunes)
+	}
+	if tlen == 0 {
+		return ""
+	}
+
+	// 2. Exact normalized prefix match (handles all punctuation/space jitter).
+	if tlen >= flen && slices.Equal(tNorm.norm[:flen], fNorm.norm) {
+		return cutAfterNormIdx(fullRunes, tNorm, flen-1)
+	}
+
+	// 3. Pure rollback/truncation: fullText is a strict normalized prefix of frozen.
+	if tlen < flen && slices.Equal(fNorm.norm[:tlen], tNorm.norm) {
+		return ""
+	}
+
+	// 4. Normalized sliding tail-window suffix anchor match (handles edits/insertions/deletions earlier in prefix).
+	minAnchor := min(4, flen)
+	maxAnchor := min(16, flen)
+	for k := maxAnchor; k >= minAnchor; k-- {
+		anchor := fNorm.norm[flen-k:]
+		back := 48
+		fwd := 48
+		if k < 6 {
+			back = 16
+			fwd = 16
+		}
+		winStart := max(0, flen-k-back)
+		winEnd := min(tlen, flen+fwd)
+		bestPos := -1
+		bestDist := 0
+		expected := flen - k
+		for i := winStart; i+k <= winEnd; i++ {
+			if slices.Equal(tNorm.norm[i:i+k], anchor) {
+				dist := i - expected
+				if dist < 0 {
+					dist = -dist
+				}
+				if bestPos < 0 || dist < bestDist {
+					bestPos = i
+					bestDist = dist
+				}
+			}
+		}
+		if bestPos >= 0 {
+			return cutAfterNormIdx(fullRunes, tNorm, bestPos+k-1)
+		}
+	}
+
+	// 5. Bounded semi-global alignment (Needleman-Wunsch / LCS) on the tail of frozen.
+	// Handles simultaneous deletions, insertions, and homophone substitutions right at the seam.
+	m := min(48, flen)
+	fTail := fNorm.norm[flen-m:]
+	winStart := max(0, flen-m-20)
+	winEnd := min(tlen, flen+40)
+	if winEnd > winStart {
+		if endIdx, score := alignFrozenTail(fTail, tNorm.norm[winStart:winEnd]); endIdx >= 0 && score >= max(4, (m*3)/4) {
+			return cutAfterNormIdx(fullRunes, tNorm, winStart+endIdx)
+		}
+	}
+
+	// 6. Sliding-window overlap match (handles STT dropping the start of the cumulative transcript).
+	ovStart := max(0, flen-96)
+	fRecent := fNorm.norm[ovStart:]
+	// 6a. Exact suffix-of-frozen == prefix-of-full overlap.
+	maxOv := min(len(fRecent), tlen)
+	minOv := min(4, flen)
+	for k := maxOv; k >= minOv; k-- {
+		if slices.Equal(fRecent[len(fRecent)-k:], tNorm.norm[:k]) {
+			return cutAfterNormIdx(fullRunes, tNorm, k-1)
+		}
+	}
+	// 6b. Monotonic overlapping n-gram blocks (handles dropped prefix + mid-sentence edits).
+	if ovEnd, matched := findMonotonicOverlapEnd(fRecent, tNorm.norm); matched {
+		return cutAfterNormIdx(fullRunes, tNorm, ovEnd)
+	}
+
+	// 7. Rollback/rewrite safety net: NEVER dump frozen text starting at an arbitrary LCP index.
+	lcp := 0
+	for lcp < flen && lcp < tlen && fNorm.norm[lcp] == tNorm.norm[lcp] {
+		lcp++
+	}
+	if tlen <= flen || lcp >= min(4, flen) {
+		return ""
+	}
+	if ngramOverlapRatio(fNorm.norm, tNorm.norm, 3) >= 0.35 {
+		return ""
+	}
+	// Completely disjoint transcript (likely a fresh STT buffer reset).
+	return string(fullRunes)
+}
+
+func alignFrozenTail(fTail, tWin []rune) (lastIdx int, bestScore int) {
+	m := len(fTail)
+	n := len(tWin)
+	if m == 0 || n == 0 {
+		return -1, 0
+	}
+	prev := make([]int, n+1)
+	curr := make([]int, n+1)
+	// Free start gap in tWin: prev[j] = 0 for all j.
+	for i := 1; i <= m; i++ {
+		curr[0] = -2 * i
+		fr := fTail[i-1]
+		for j := 1; j <= n; j++ {
+			diag := prev[j-1]
+			if fr == tWin[j-1] {
+				diag += 2
+			} else {
+				diag -= 1
+			}
+			up := prev[j] - 2
+			left := curr[j-1] - 2
+			best := diag
+			if up > best {
+				best = up
+			}
+			if left > best {
+				best = left
+			}
+			curr[j] = best
+		}
+		prev, curr = curr, prev
+	}
+
+	bestScore = prev[1]
+	bestJ := 1
+	for j := 2; j <= n; j++ {
+		if prev[j] >= bestScore {
+			bestScore = prev[j]
+			bestJ = j
+		}
+	}
+	return bestJ - 1, bestScore
+}
+
+func findMonotonicOverlapEnd(fRecent, tNorm []rune) (endIdx int, ok bool) {
+	const minBlock = 6
+	fl := len(fRecent)
+	tl := len(tNorm)
+	if fl < minBlock || tl < minBlock {
+		return -1, false
+	}
+	searchEnd := min(tl, fl+24)
+	fCursor := 0
+	lastEnd := -1
+	matchedRunes := 0
+	for j := 0; j+minBlock <= searchEnd; {
+		bestLen := 0
+		bestFI := -1
+		for fi := fCursor; fi+minBlock <= fl; fi++ {
+			if fRecent[fi] != tNorm[j] {
+				continue
+			}
+			k := 0
+			for fi+k < fl && j+k < searchEnd && fRecent[fi+k] == tNorm[j+k] {
+				k++
+			}
+			if k >= minBlock && k > bestLen {
+				bestLen = k
+				bestFI = fi
+			}
+		}
+		if bestLen >= minBlock {
+			fCursor = bestFI + bestLen
+			lastEnd = j + bestLen - 1
+			matchedRunes += bestLen
+			j += bestLen
 			continue
 		}
-		break
+		j++
+	}
+	if lastEnd >= 0 && matchedRunes >= minBlock {
+		return lastEnd, true
+	}
+	return -1, false
+}
+
+func ngramOverlapRatio(frozen, target []rune, n int) float64 {
+	if len(frozen) < n || len(target) < n {
+		return 0
+	}
+	set := make(map[string]struct{}, len(frozen)-n+1)
+	for i := 0; i+n <= len(frozen); i++ {
+		set[string(frozen[i:i+n])] = struct{}{}
+	}
+	total := len(target) - n + 1
+	hits := 0
+	for i := 0; i+n <= len(target); i++ {
+		if _, exists := set[string(target[i:i+n])]; exists {
+			hits++
+		}
+	}
+	return float64(hits) / float64(total)
+}
+
+func lcsLength(a, b []rune) int {
+	m := len(a)
+	n := len(b)
+	if m == 0 || n == 0 {
+		return 0
+	}
+	prev := make([]int, n+1)
+	curr := make([]int, n+1)
+	for i := 1; i <= m; i++ {
+		ar := a[i-1]
+		for j := 1; j <= n; j++ {
+			if ar == b[j-1] {
+				curr[j] = prev[j-1] + 1
+			} else if prev[j] >= curr[j-1] {
+				curr[j] = prev[j]
+			} else {
+				curr[j] = curr[j-1]
+			}
+		}
+		prev, curr = curr, prev
+		clear(curr)
+	}
+	return prev[n]
+}
+
+func skipTrailingIgnorable(runes []rune, idx int) int {
+	for idx < len(runes) && isAnchorIgnorable(runes[idx]) {
+		idx++
 	}
 	return idx
 }
@@ -289,43 +618,18 @@ func isAnchorIgnorable(r rune) bool {
 	return unicode.IsSpace(r) || unicode.IsPunct(r)
 }
 
-func matchNormalizedAnchor(frozen, full []rune) (int, bool) {
-	var fNorm []rune
-	for _, r := range frozen {
-		if !isAnchorIgnorable(r) {
-			fNorm = append(fNorm, unicode.ToLower(r))
-		}
+func (f *FeedPolicy) meetsPunctThreshold(trimmed string, meaningful int) bool {
+	if meaningful >= f.cfg.MinPunctRunes {
+		return true
 	}
-	if len(fNorm) == 0 {
-		return 0, false
+	cjk, _ := scriptCounts(trimmed)
+	if cjk == 0 && latinWordCount(trimmed) >= f.cfg.MinPunctWords {
+		return true
 	}
-	matched := 0
-	for i, r := range full {
-		if isAnchorIgnorable(r) {
-			continue
-		}
-		if unicode.ToLower(r) != fNorm[matched] {
-			return 0, false
-		}
-		matched++
-		if matched == len(fNorm) {
-			cut := i + 1
-			// Consume trailing punctuation/space that immediately belongs to the sealed sentence.
-			for cut < len(full) && isAnchorIgnorable(full[cut]) {
-				cut++
-			}
-			return cut, true
-		}
-	}
-	// Full text is still a subset of frozen text (rollback/truncation): emit nothing.
-	return len(full), true
+	return false
 }
 
-func (f *FeedPolicy) effectivePauseTimeout(text string) time.Duration {
-	if f.cfg.PauseTimeout > 0 {
-		return f.cfg.PauseTimeout
-	}
-	var cjk, latin int
+func scriptCounts(text string) (cjk, latin int) {
 	for _, r := range text {
 		switch {
 		case unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r):
@@ -334,13 +638,38 @@ func (f *FeedPolicy) effectivePauseTimeout(text string) time.Duration {
 			latin++
 		}
 	}
+	return cjk, latin
+}
+
+func latinWordCount(text string) int {
+	words := 0
+	inWord := false
+	for _, r := range text {
+		isWord := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '\'' || r == '-'
+		if isWord {
+			if !inWord {
+				words++
+				inWord = true
+			}
+		} else {
+			inWord = false
+		}
+	}
+	return words
+}
+
+func (f *FeedPolicy) effectivePauseTimeout(text string) time.Duration {
+	if f.cfg.PauseTimeout > 0 {
+		return f.cfg.PauseTimeout
+	}
+	cjk, latin := scriptCounts(text)
 	if cjk > 0 && cjk*2 >= latin {
 		return f.cfg.PauseTimeoutCJK
 	}
 	if latin > 0 && cjk == 0 {
 		return f.cfg.PauseTimeoutLatin
 	}
-	return 750 * time.Millisecond
+	return f.cfg.PauseTimeoutCJK
 }
 
 func (f *FeedPolicy) shouldSplitLongClause(text string, now time.Time) bool {
@@ -358,19 +687,25 @@ func (f *FeedPolicy) shouldSplitLongClause(text string, now time.Time) bool {
 	return false
 }
 
-func splitAtClauseBoundary(text string, minTailRunes int) (prefix, rest string, ok bool) {
+func splitAtClauseBoundary(text string, minTailRunes, minPrefixRunes int) (prefix, rest string, ok bool) {
 	runes := []rune(text)
 	n := len(runes)
 	if n <= minTailRunes {
 		return "", "", false
 	}
+	if minPrefixRunes <= 0 {
+		minPrefixRunes = 8
+	}
 	limit := n - minTailRunes
-	for i := limit - 1; i >= 0; i-- {
-		if isClauseDelimiter(runes[i]) {
-			candPrefix := string(runes[:i+1])
-			candRest := strings.TrimLeftFunc(string(runes[i+1:]), unicode.IsSpace)
-			if meaningfulCount(candPrefix) >= 2 && utf8.RuneCountInString(candRest) >= minTailRunes {
-				return candPrefix, candRest, true
+	// Prefer a clause boundary that avoids creating a tiny leading fragment.
+	for _, minPre := range []int{minPrefixRunes, 2} {
+		for i := limit - 1; i >= 0; i-- {
+			if isClauseDelimiter(runes[i]) {
+				candPrefix := string(runes[:i+1])
+				candRest := strings.TrimLeftFunc(string(runes[i+1:]), unicode.IsSpace)
+				if meaningfulCount(candPrefix) >= minPre && utf8.RuneCountInString(candRest) >= minTailRunes {
+					return candPrefix, candRest, true
+				}
 			}
 		}
 	}
