@@ -17,6 +17,7 @@
   "permissions.local_network.requested": "Tap Allow in the system prompt",
   "permissions.local_network.settings": "System Settings",
   "permissions.local_network.connected": "✓ Connected",
+  "permissions.local_network.denied": "Not allowed",
   "permissions.local_network.blocked": "Blocked by macOS",
   "trial.phone.title": "Use Your Phone as a Wireless Mic",
   "trial.phone.subtitle": "No built-in mic detected. Scan to speak from your browser or the Mypeless app.",

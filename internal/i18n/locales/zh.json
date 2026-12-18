@@ -17,6 +17,7 @@
   "permissions.local_network.requested": "请在系统弹窗中点「允许」",
   "permissions.local_network.settings": "系统设置",
   "permissions.local_network.connected": "✓ 已连通",
+  "permissions.local_network.denied": "未开启",
   "permissions.local_network.blocked": "局域网被系统拦截",
   "trial.phone.title": "用手机当这台 Mac 的无线话筒",
   "trial.phone.subtitle": "这台 Mac 没有内置麦克风。用手机扫一下，网页免装或 App 都能直接说。",

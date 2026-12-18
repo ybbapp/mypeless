@@ -292,6 +292,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		Trial:                trialRunner{ctrl},
 		MountTrial:           trials.mount,
 		WarmLocalNetwork:     native.WarmLocalNetwork,
+		ProbeLocalNetwork:    native.ProbeLocalNetwork,
 		EnableGlobalShortcut: func(ctx context.Context) error { return enableShortcut(ctx, ctrl) },
 		RetryGlobalShortcut:  func(ctx context.Context) error { return retryShortcut(ctx, ctrl) },
 		ProbeGlobalShortcut:  func(ctx context.Context) (bool, error) { return probeShortcut(ctx, ctrl) },

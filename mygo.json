@@ -13,6 +13,9 @@
     "minimumSystemVersion": "13.0",
     "entitlements": "entitlements.plist",
     "infoPlist": {
+      "NSBonjourServices": [
+        "_mypeless._tcp"
+      ],
       "NSLocalNetworkUsageDescription": "Mypeless uses your local network to connect your phone as a wireless microphone.",
       "NSMicrophoneUsageDescription": "Mypeless records your voice when you dictate.",
       "NSSpeechRecognitionUsageDescription": "Mypeless uses Apple Speech to turn your recordings into text when you choose it."

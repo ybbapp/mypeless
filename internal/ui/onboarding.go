@@ -372,53 +372,171 @@ func renderBasicAccess(s *appState, lang domain.Language, network *mygoui.Signal
 		renderShortcutCheck(s, lang, waiting, &enableAfterGrant)
 		line()
 		mygoui.DynamicOn(missing, func(noMic bool) {
-			desc, tag, tone := "desc", "tagOptional", toneNeutral
-			if noMic {
-				desc, tag, tone = "descNoMic", "tagRecommended", toneAccent
+			renderLocalNetworkRow(s, lang, network, noMic)
+		})
+	})
+}
+
+func renderLocalNetworkRow(s *appState, lang domain.Language, network *mygoui.Signal[string], noMic bool) {
+	label := func(key string) string { return t(s.tr, lang, key) }
+	desc, tag, tone := "desc", "tagOptional", toneNeutral
+	if noMic {
+		desc, tag, tone = "descNoMic", "tagRecommended", toneAccent
+	}
+	const prefix = "permissions.local_network."
+	ctx, cancel := context.WithCancel(s.ctx)
+	mygoui.OnCleanup(cancel)
+	probing := mygoui.NewSignal(false)
+	var generation int
+
+	isOfflineErr := func(err error) bool {
+		return errors.Is(err, syscall.ENETDOWN) || errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTDOWN)
+	}
+	probe := func(fromClick bool) {
+		if ctx.Err() != nil {
+			return
+		}
+		if s.opts.ProbeLocalNetwork == nil && !fromClick {
+			return
+		}
+		if s.opts.ProbeLocalNetwork == nil && s.opts.WarmLocalNetwork == nil {
+			return
+		}
+		if !fromClick && probing.Peek() {
+			return
+		}
+		generation++
+		id := generation
+		probing.Set(true)
+		if fromClick || network.Peek() == "" {
+			network.Set("checking")
+		}
+		s.runAsync(func() {
+			var warmErr error
+			if fromClick && s.opts.WarmLocalNetwork != nil {
+				warmErr = s.opts.WarmLocalNetwork(ctx)
 			}
-			const prefix = "permissions.local_network."
-			row(label("permissions.local_network"), label(prefix+desc), label(prefix+tag), tone, func() {
-				mygoui.DynamicOn(func() string {
-					if s.phoneState.Get().Connected {
-						return "connected"
+			var st domain.PermissionState
+			var probeErr error
+			if s.opts.ProbeLocalNetwork != nil {
+				st, probeErr = s.opts.ProbeLocalNetwork(ctx)
+			}
+			s.post(func() {
+				if ctx.Err() != nil || generation != id {
+					return
+				}
+				probing.Set(false)
+				if s.opts.ProbeLocalNetwork == nil {
+					result := "requested"
+					if errors.Is(warmErr, syscall.EPERM) || errors.Is(warmErr, syscall.EACCES) {
+						result = "blocked"
+					} else if warmErr != nil {
+						result = "offline"
 					}
-					return network.Get()
-				}, func(state string) {
-					switch state {
-					case "connected":
-						mygoui.Text(label(prefix+state)).Style(style.TextColor(currentTokens().Success), style.FontSize(12))
-					case "requested", "blocked":
-						color := currentTokens().Accent
-						if state == "blocked" {
-							color = currentTokens().Warning
-						}
-						mygoui.Column().Style(style.Align(style.End)).Children(func() {
-							mygoui.Text(label(prefix+state)).Style(style.FontSize(12), style.TextColor(color))
-							trialLink(label(prefix+"settings"), func() { s.openPermissionSettings(domain.PermissionLocalNetwork) })
-						})
-					default:
-						mygoui.Column().Style(style.Align(style.End), style.Gap(4)).Children(func() {
-							if state == "offline" {
-								mygoui.Text(label("trial.phone.noLanTitle")).Style(mutedTextStyle)
-							}
-							mygoui.Button(label(prefix + "enable")).Disabled(func() bool { return state == "checking" || s.opts.WarmLocalNetwork == nil }).OnClick(func() {
-								network.Set("checking")
-								s.connectPhoneMic()
-								s.runAsync(func() {
-									err := s.opts.WarmLocalNetwork(s.ctx)
-									result := "requested"
-									if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
-										result = "blocked"
-									} else if err != nil {
-										result = "offline"
-									}
-									s.post(func() { network.Set(result) })
-								})
-							})
-						})
+					network.Set(result)
+					return
+				}
+				switch st {
+				case domain.PermissionGranted:
+					network.Set("granted")
+				case domain.PermissionDenied:
+					network.Set("denied")
+				case domain.PermissionNotDetermined:
+					if fromClick {
+						network.Set("requested")
+					} else if network.Peek() == "checking" {
+						network.Set("")
 					}
-				})
+				default:
+					if isOfflineErr(probeErr) || isOfflineErr(warmErr) {
+						network.Set("offline")
+					} else if errors.Is(warmErr, syscall.EPERM) || errors.Is(warmErr, syscall.EACCES) {
+						network.Set("blocked")
+					} else if fromClick {
+						network.Set("requested")
+					} else if network.Peek() == "checking" {
+						network.Set("")
+					}
+				}
 			})
+		})
+	}
+
+	if s.opts.ProbeLocalNetwork != nil {
+		s.post(func() {
+			if ctx.Err() == nil && !s.phoneState.Peek().Connected && network.Peek() != "granted" {
+				probe(false)
+			}
+		})
+		mygoui.Effect(func() {
+			if s.phoneState.Get().Connected {
+				return
+			}
+			switch network.Get() {
+			case "requested", "denied", "blocked", "offline":
+				var tick func()
+				var stop func()
+				tick = func() {
+					if ctx.Err() == nil && !s.phoneState.Peek().Connected && network.Peek() != "granted" {
+						probe(false)
+						stop = s.uiCtx.After(1500*time.Millisecond, tick)
+					}
+				}
+				stop = s.uiCtx.After(1500*time.Millisecond, tick)
+				mygoui.OnCleanup(func() { stop() })
+			}
+		})
+		watchChange(s.uiCtx.WindowActive().Get, func(active bool) {
+			if active && !s.phoneState.Peek().Connected && network.Peek() != "granted" {
+				probe(false)
+			}
+		})
+	}
+
+	mygoui.Row().Style(style.MinHeight(56), style.Gap(10), style.Align(style.Center)).Children(func() {
+		mygoui.Column().Style(style.Grow(1), style.Width(0), style.Gap(4)).Children(func() {
+			mygoui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
+				mygoui.Text(label("permissions.local_network")).Style(style.FontWeight(style.Medium))
+				if tag != "" {
+					statusBadge(label(prefix+tag), tone)
+				}
+			})
+			mygoui.Text(label(prefix + desc)).Style(mutedTextStyle)
+		})
+		mygoui.DynamicOn(func() string {
+			if s.phoneState.Get().Connected {
+				return "connected"
+			}
+			return network.Get()
+		}, func(state string) {
+			switch state {
+			case "connected":
+				mygoui.Text(label(prefix+state)).Style(style.TextColor(currentTokens().Success), style.FontSize(12))
+			case "granted":
+				mygoui.Text("✓ "+t(s.tr, lang, "permissions.status.granted")).Style(style.TextColor(currentTokens().Success), style.FontSize(12))
+			case "requested":
+				mygoui.Column().Style(style.Align(style.End)).Children(func() {
+					mygoui.Text(label(prefix+state)).Style(style.FontSize(12), style.TextColor(currentTokens().Accent))
+					trialLink(label(prefix+"settings"), func() { s.openPermissionSettings(domain.PermissionLocalNetwork) })
+				})
+			case "denied", "blocked":
+				mygoui.Column().Style(style.Align(style.End)).Children(func() {
+					mygoui.Text(label(prefix+state)).Style(style.FontSize(12), style.TextColor(currentTokens().Warning))
+					trialLink(label("permissions.openSettings"), func() { s.openPermissionSettings(domain.PermissionLocalNetwork) })
+				})
+			default:
+				mygoui.Column().Style(style.Align(style.End), style.Gap(4)).Children(func() {
+					if state == "offline" {
+						mygoui.Text(label("trial.phone.noLanTitle")).Style(mutedTextStyle)
+					}
+					mygoui.Button(label(prefix + "enable")).Disabled(func() bool {
+						return state == "checking" || (s.opts.WarmLocalNetwork == nil && s.opts.ProbeLocalNetwork == nil)
+					}).OnClick(func() {
+						s.connectPhoneMic()
+						probe(true)
+					})
+				})
+			}
 		})
 	})
 }

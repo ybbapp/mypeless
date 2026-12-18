@@ -736,3 +736,93 @@ func TestTrialConnectedPhoneBypassesDeniedMic(t *testing.T) {
 		assertNoReactiveBugs(t, tt)
 	}
 }
+
+func TestOnboardingLocalNetworkProbe(t *testing.T) {
+	t.Run("already granted on mount", func(t *testing.T) {
+		ctrl := newFakeController(false)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		opts := newTestOptions(ctrl, PageHome, nil)
+		opts.WarmLocalNetwork = func(context.Context) error { return nil }
+		opts.ProbeLocalNetwork = func(context.Context) (domain.PermissionState, error) {
+			return domain.PermissionGranted, nil
+		}
+		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
+		advanceOnboardingSplash(t, tt)
+		waitFor(t, tt, "already granted", func() bool {
+			return tt.HasText("✓ 已授权") && !tt.HasText("请在系统弹窗中点「允许」") && !tt.HasText("开启连接")
+		})
+		assertNoReactiveBugs(t, tt)
+	})
+
+	t.Run("denied then enabled from system settings", func(t *testing.T) {
+		ctrl := newFakeController(false)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		var state atomic.Int32 // 0 = denied, 1 = granted
+		opts := newTestOptions(ctrl, PageHome, nil)
+		opts.ProbeLocalNetwork = func(context.Context) (domain.PermissionState, error) {
+			if state.Load() == 1 {
+				return domain.PermissionGranted, nil
+			}
+			return domain.PermissionDenied, nil
+		}
+		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
+		advanceOnboardingSplash(t, tt)
+		waitFor(t, tt, "denied", func() bool {
+			return tt.HasText("未开启") && tt.HasText("打开系统设置") && !tt.HasText("请在系统弹窗中点「允许」")
+		})
+		tt.SetWindowActive(false)
+		state.Store(1)
+		tt.SetWindowActive(true)
+		waitFor(t, tt, "granted after returning", func() bool {
+			return tt.HasText("✓ 已授权") && !tt.HasText("未开启")
+		})
+		assertNoReactiveBugs(t, tt)
+	})
+
+	t.Run("requested then granted on poll", func(t *testing.T) {
+		ctrl := newFakeController(false)
+		var state atomic.Int32 // 0 = not determined, 1 = granted
+		opts := newTestOptions(ctrl, PageHome, nil)
+		opts.WarmLocalNetwork = func(context.Context) error { return nil }
+		opts.ProbeLocalNetwork = func(context.Context) (domain.PermissionState, error) {
+			if state.Load() == 1 {
+				return domain.PermissionGranted, nil
+			}
+			return domain.PermissionNotDetermined, nil
+		}
+		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
+		advanceOnboardingSplash(t, tt)
+		waitFor(t, tt, "enable visible", func() bool { return tt.HasText("Enable") })
+		syncClick(t, tt, "Enable")
+		waitFor(t, tt, "requested", func() bool { return tt.HasText("Tap Allow in the system prompt") })
+		// Stay in requested through one poll tick, then grant on the next tick.
+		tt.Advance(1500 * time.Millisecond)
+		state.Store(1)
+		tt.Advance(1500 * time.Millisecond)
+		waitFor(t, tt, "granted on poll", func() bool {
+			return tt.HasText("✓ Granted") && !tt.HasText("Tap Allow in the system prompt")
+		})
+		assertNoReactiveBugs(t, tt)
+	})
+
+	t.Run("offline then granted on retry", func(t *testing.T) {
+		ctrl := newFakeController(false)
+		var online atomic.Bool
+		opts := newTestOptions(ctrl, PageHome, nil)
+		opts.ProbeLocalNetwork = func(context.Context) (domain.PermissionState, error) {
+			if online.Load() {
+				return domain.PermissionGranted, nil
+			}
+			return domain.PermissionUnknown, syscall.ENETDOWN
+		}
+		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
+		advanceOnboardingSplash(t, tt)
+		waitFor(t, tt, "offline", func() bool { return tt.HasText("Not connected to Wi-Fi or LAN") })
+		online.Store(true)
+		tt.Advance(1500 * time.Millisecond)
+		waitFor(t, tt, "granted after online", func() bool {
+			return tt.HasText("✓ Granted") && !tt.HasText("Not connected to Wi-Fi or LAN")
+		})
+		assertNoReactiveBugs(t, tt)
+	})
+}
