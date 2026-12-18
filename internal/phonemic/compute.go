@@ -47,9 +47,16 @@ func (s *Service) startCompute(room *pairing, backend ComputeBackend) func() {
 		log.Printf("phone compute listen: %v", err)
 		return func() {}
 	}
+	port := listener.Addr().(*net.TCPAddr).Port
 	s.mu.Lock()
-	room.computePort = listener.Addr().(*net.TCPAddr).Port
+	room.computePort = port
+	host := s.state.HostName
+	advertise := s.advertiseBonjour
 	s.mu.Unlock()
+	stopBonjour := func() {}
+	if advertise != nil {
+		stopBonjour = advertise(host, port)
+	}
 	server := &http.Server{
 		Handler:           s.computeHandler(room, backend),
 		BaseContext:       func(net.Listener) context.Context { return room.ctx },
@@ -62,6 +69,7 @@ func (s *Service) startCompute(room *pairing, backend ComputeBackend) func() {
 		}
 	}()
 	return func() {
+		stopBonjour()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		if server.Shutdown(ctx) != nil {
@@ -85,6 +93,12 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 				w.WriteHeader(status)
 			}
 			_ = out.Encode(map[string]any{"ok": false, "error": http.StatusText(status)})
+		}
+		failCode := func(status int, code string) {
+			if !startedStream {
+				w.WriteHeader(status)
+			}
+			_ = out.Encode(map[string]any{"ok": false, "error": code})
 		}
 		s.mu.Lock()
 		token, host, version := s.state.DeviceID, s.state.HostName, s.appVersion
@@ -133,7 +147,18 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 				return
 			}
 			engine, enabled, configured := backend.ComputeInfo()
-			_ = out.Encode(map[string]any{"ok": true, "hostName": host, "os": runtime.GOOS, "version": version, "sttEngine": engine, "aiEnabled": enabled, "aiConfigured": configured})
+			remoteEnabled, injectEnabled := s.remoteInjectInfo()
+			_ = out.Encode(map[string]any{
+				"ok":            true,
+				"hostName":      host,
+				"os":            runtime.GOOS,
+				"version":       version,
+				"sttEngine":     engine,
+				"aiEnabled":     enabled,
+				"aiConfigured":  configured,
+				"remoteEnabled": remoteEnabled,
+				"injectEnabled": injectEnabled,
+			})
 			return
 		}
 		shared := r.URL.Path == "/api/compute/shared-dictate"
@@ -198,6 +223,7 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			return
 		}
 		var req domain.ComputeRequest
+		inject := false
 		if r.URL.Path == "/api/compute/polish" {
 			req.ExplicitPolish = true
 			if json.Unmarshal(data, &req) != nil || strings.TrimSpace(req.Text) == "" {
@@ -206,6 +232,12 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			}
 		} else {
 			query := r.URL.Query()
+			var ok bool
+			inject, ok = parseBoolQuery(query.Get("inject"))
+			if !ok || (preview && inject) {
+				fail(http.StatusBadRequest)
+				return
+			}
 			format := query.Get("format")
 			// Older hosts reject this format instead of saving interim history.
 			if preview && format == "preview-pcm16" {
@@ -230,6 +262,13 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			fail(http.StatusBadRequest)
 			return
 		}
+		if inject {
+			if _, err := s.checkRemoteInject(); err != nil {
+				status, code := injectErrorResponse(err)
+				failCode(status, code)
+				return
+			}
+		}
 		if preview {
 			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 			defer cancel()
@@ -246,7 +285,38 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 		req.OnDelta = delta
 		result, err := backend.RemoteCompute(ctx, req)
 		if err != nil {
+			if errors.Is(err, domain.ErrNoSpeech) {
+				failCode(http.StatusUnprocessableEntity, "no_speech")
+				return
+			}
 			fail(http.StatusBadGateway)
+			return
+		}
+		if inject {
+			if strings.TrimSpace(result.FinalText) == "" {
+				failCode(http.StatusUnprocessableEntity, "no_speech")
+				return
+			}
+			if err := s.injectRemoteText(ctx, result.FinalText); err != nil {
+				status, code := injectErrorResponse(err)
+				if !startedStream {
+					w.WriteHeader(status)
+				}
+				_ = out.Encode(struct {
+					domain.ComputeResult
+					OK        bool   `json:"ok"`
+					Injected  bool   `json:"injected"`
+					Error     string `json:"error"`
+					ElapsedMS int64  `json:"elapsedMs"`
+				}{result, false, false, code, time.Since(started).Milliseconds()})
+				return
+			}
+			_ = out.Encode(struct {
+				domain.ComputeResult
+				OK        bool  `json:"ok"`
+				Injected  bool  `json:"injected"`
+				ElapsedMS int64 `json:"elapsedMs"`
+			}{result, true, true, time.Since(started).Milliseconds()})
 			return
 		}
 		_ = out.Encode(struct {
@@ -255,6 +325,30 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			ElapsedMS int64 `json:"elapsedMs"`
 		}{result, true, time.Since(started).Milliseconds()})
 	})
+}
+
+func parseBoolQuery(value string) (bool, bool) {
+	switch value {
+	case "", "0", "false":
+		return false, true
+	case "1", "true":
+		return true, true
+	default:
+		return false, false
+	}
+}
+
+func injectErrorResponse(err error) (int, string) {
+	switch {
+	case errors.Is(err, errRemoteDisabled):
+		return http.StatusForbidden, "remote_disabled"
+	case errors.Is(err, domain.ErrPermissionRequired):
+		return http.StatusForbidden, "permission_required"
+	case errors.Is(err, domain.ErrInvalidConfig):
+		return http.StatusServiceUnavailable, "inject_unavailable"
+	default:
+		return http.StatusBadGateway, "inject_failed"
+	}
 }
 
 func computeAudio(data []byte, format string) *domain.AudioBuffer {

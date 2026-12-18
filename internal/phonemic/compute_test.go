@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,7 +69,7 @@ func TestComputeHTTP(t *testing.T) {
 		call(path, bearer, "removed", nil, 403)
 	}
 	info := call("ping", bearer, "phone", nil, 200)
-	if info["hostName"] != "desk" || info["os"] != runtime.GOOS || info["version"] != "1.2" || info["aiEnabled"] != false || info["aiConfigured"] != true || info["sttEngine"] != string(domain.STTAppleSpeech) {
+	if info["hostName"] != "desk" || info["os"] != runtime.GOOS || info["version"] != "1.2" || info["aiEnabled"] != false || info["aiConfigured"] != true || info["sttEngine"] != string(domain.STTAppleSpeech) || info["remoteEnabled"] != false || info["injectEnabled"] != false {
 		t.Fatal(info)
 	}
 	speech := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -195,7 +196,10 @@ func TestComputeHTTP(t *testing.T) {
 }
 
 func TestComputeListenerLifecycle(t *testing.T) {
-	option := func(service *Service) { service.SetCompute(&testCompute{}) }
+	option := func(service *Service) {
+		service.SetCompute(&testCompute{})
+		service.advertiseBonjour = func(string, int) func() { return func() {} }
+	}
 	first := newLoopbackWithKeepalive(t, 25*time.Second, option)
 	second := newLoopbackWithKeepalive(t, 25*time.Second, option)
 	port := func(service *Service) int {
@@ -275,5 +279,160 @@ func TestComputeStreamBeforeFinal(t *testing.T) {
 	backend.release <- struct{}{}
 	if err := decoder.Decode(&final); err != nil || final["ok"] != true || final["finalText"] != "你好。" {
 		t.Fatal(final, err)
+	}
+}
+
+type injectCompute struct {
+	testCompute
+	text string
+	err  error
+}
+
+func (b *injectCompute) RemoteCompute(ctx context.Context, req domain.ComputeRequest) (domain.ComputeResult, error) {
+	b.last = req
+	if b.err != nil {
+		return domain.ComputeResult{}, b.err
+	}
+	return domain.ComputeResult{RawText: b.text, FinalText: b.text, Scene: req.Scene}, ctx.Err()
+}
+
+type fakeInjector struct {
+	fakeRemote
+	injected domain.InjectionRequest
+	err      error
+}
+
+func (f *fakeInjector) InjectText(_ context.Context, req domain.InjectionRequest) (domain.InjectionResult, error) {
+	f.injected = req
+	return domain.InjectionResult{}, f.err
+}
+
+func TestComputeDictateInject(t *testing.T) {
+	service := NewService()
+	room := &pairing{ctx: t.Context()}
+	service.room = room
+	service.state.DeviceID = testCode
+	service.state.HostName = "desk"
+	service.access.list = []Device{{DeviceID: "blocked-watch", Status: Blocked}}
+	backend := &injectCompute{text: "你好世界"}
+	handler := service.computeHandler(room, backend)
+	bearer := fmt.Sprintf("Bearer %x", sha256.Sum256([]byte("mypeless-compute-v1:"+testCode)))
+	pcm := []byte{0, 64, 0, 32}
+	call := func(path, auth, device string, body []byte, status int) map[string]any {
+		t.Helper()
+		method := http.MethodPost
+		if path == "ping" {
+			method = http.MethodGet
+		}
+		req := httptest.NewRequest(method, "/api/compute/"+path, bytes.NewReader(body))
+		req.Header.Set("Authorization", auth)
+		req.Header.Set("X-Mypeless-Device-ID", device)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		var result map[string]any
+		if response.Code != status || json.Unmarshal(response.Body.Bytes(), &result) != nil {
+			t.Fatalf("%s: got %d %s (want %d)", path, response.Code, response.Body.String(), status)
+		}
+		return result
+	}
+
+	call("dictate?format=pcm16&inject=1", "", "watch", pcm, 401)
+	call("dictate?format=pcm16&inject=1", bearer, "blocked-watch", pcm, 403)
+	call("dictate?format=pcm16&inject=maybe", bearer, "watch", pcm, 400)
+	call("dictate?format=pcm16&preview=1&inject=1", bearer, "watch", pcm, 400)
+
+	// Remote disabled rejects before calling RemoteCompute.
+	if got := call("dictate?format=pcm16&inject=1", bearer, "watch", pcm, 403); got["error"] != "remote_disabled" || backend.last.Audio != nil {
+		t.Fatalf("remote disabled: %v", got)
+	}
+	desk := &fakeRemote{calls: make(chan string, 4)}
+	service.SetRemote(desk, nil)
+	service.SetRemoteState(true, false)
+	if info := call("ping", bearer, "watch", nil, 200); info["remoteEnabled"] != true || info["injectEnabled"] != false {
+		t.Fatalf("ping without accessibility: %v", info)
+	}
+	if got := call("dictate?format=pcm16&inject=1", bearer, "watch", pcm, 403); got["error"] != "permission_required" || backend.last.Audio != nil {
+		t.Fatalf("missing accessibility: %v", got)
+	}
+
+	// Success via RemoteDesktop.TypeRemoteText.
+	service.SetRemoteState(true, true)
+	if info := call("ping", bearer, "watch", nil, 200); info["remoteEnabled"] != true || info["injectEnabled"] != true {
+		t.Fatalf("ping ready: %v", info)
+	}
+	got := call("dictate?format=pcm16&inject=1&deviceName=Apple%20Watch&appName=Mypeless%20Watch", bearer, "watch", pcm, 200)
+	if got["ok"] != true || got["injected"] != true || got["finalText"] != "你好世界" {
+		t.Fatalf("inject via TypeRemoteText: %v", got)
+	}
+	select {
+	case typed := <-desk.calls:
+		if typed != "你好世界" {
+			t.Fatalf("unexpected typed text: %q", typed)
+		}
+	default:
+		t.Fatal("expected TypeRemoteText call")
+	}
+	if backend.last.DeviceName != "Apple Watch" || backend.last.AppName != "Mypeless Watch" {
+		t.Fatalf("unexpected request metadata: %+v", backend.last)
+	}
+
+	// No speech maps to 422 no_speech without attempting injection.
+	backend.err = domain.ErrNoSpeech
+	if got := call("dictate?format=pcm16&inject=1", bearer, "watch", pcm, 422); got["error"] != "no_speech" || len(desk.calls) != 0 {
+		t.Fatalf("no speech: %v calls=%d", got, len(desk.calls))
+	}
+
+	// Long text uses InjectText when implemented by the desktop bridge.
+	longText := strings.Repeat("测", 600)
+	backend.err = nil
+	backend.text = longText
+	injector := &fakeInjector{}
+	service.SetRemote(injector, nil)
+	service.SetRemoteState(true, true)
+	got = call("dictate?format=pcm16&inject=true", bearer, "watch", pcm, 200)
+	if got["ok"] != true || got["injected"] != true || injector.injected.Text != longText || !injector.injected.ProtectClipboard || injector.injected.Mode != domain.InjectAtCursor {
+		t.Fatalf("inject via InjectText: %v req=%+v", got, injector.injected)
+	}
+
+	// Injection failure is reported honestly with finalText retained.
+	injector.err = domain.ErrPasteUnconfirmed
+	got = call("dictate?format=pcm16&inject=1", bearer, "watch", pcm, 502)
+	if got["ok"] != false || got["injected"] != false || got["error"] != "inject_failed" || got["finalText"] != longText {
+		t.Fatalf("inject failure: %v", got)
+	}
+}
+
+func TestBonjourTXTRecord(t *testing.T) {
+	tooLong := strings.Repeat("x", 256)
+	raw := encodeTXTRecord([]string{"", "v=1", "host=mac.local", tooLong})
+	want := append([]byte{3}, "v=1"...)
+	want = append(want, 14)
+	want = append(want, "host=mac.local"...)
+	if !bytes.Equal(raw, want) {
+		t.Fatalf("encodeTXTRecord: got %q want %q", raw, want)
+	}
+}
+
+func TestComputeBonjourLifecycle(t *testing.T) {
+	var gotHost string
+	var gotPort int
+	stopped := false
+	svc := NewService(func(s *Service) {
+		s.SetCompute(&testCompute{})
+		s.hostInfo = func() (string, []string) { return "test-mac.local", []string{"127.0.0.1"} }
+		s.advertiseBonjour = func(host string, port int) func() {
+			gotHost, gotPort = host, port
+			return func() { stopped = true }
+		}
+	})
+	room := &pairing{ctx: t.Context()}
+	svc.room = room
+	cleanup := svc.startCompute(room, &testCompute{})
+	if gotHost != "test-mac.local" || gotPort <= 0 || gotPort != room.computePort || stopped {
+		t.Fatalf("unexpected bonjour start: host=%q port=%d roomPort=%d stopped=%v", gotHost, gotPort, room.computePort, stopped)
+	}
+	cleanup()
+	if !stopped {
+		t.Fatal("expected bonjour registration to stop on cleanup")
 	}
 }

@@ -51,6 +51,7 @@ type Service struct {
 	keepaliveInterval    time.Duration
 	controlHandoverDelay time.Duration
 	hostInfo             func() (string, []string)
+	advertiseBonjour     func(hostName string, port int) func()
 
 	lifecycle          sync.Mutex // serializes room replacement and shutdown
 	closed             bool
@@ -98,6 +99,7 @@ func NewService(opts ...Option) *Service {
 		keepaliveInterval:    25 * time.Second,
 		controlHandoverDelay: 3 * time.Second,
 		hostInfo:             localHostInfo,
+		advertiseBonjour:     registerBonjour,
 		closing:              make(chan struct{}),
 		changes:              make(map[chan struct{}]struct{}),
 		devices:              make(map[chan struct{}]struct{}),

@@ -16,6 +16,53 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
+var errRemoteDisabled = errors.New("remote control is disabled")
+
+type textInjector interface {
+	InjectText(context.Context, domain.InjectionRequest) (domain.InjectionResult, error)
+}
+
+func (s *Service) remoteInjectInfo() (remoteEnabled, injectEnabled bool) {
+	remote := &s.remote
+	remote.mu.Lock()
+	defer remote.mu.Unlock()
+	return remote.enabled, remote.enabled && remote.accessibility && remote.desktop != nil
+}
+
+func (s *Service) checkRemoteInject() (domain.RemoteDesktop, error) {
+	remote := &s.remote
+	remote.mu.Lock()
+	desktop, enabled, accessibility := remote.desktop, remote.enabled, remote.accessibility
+	remote.mu.Unlock()
+	if !enabled {
+		return nil, errRemoteDisabled
+	}
+	if !accessibility {
+		return nil, domain.ErrPermissionRequired
+	}
+	if desktop == nil {
+		return nil, domain.ErrInvalidConfig
+	}
+	return desktop, nil
+}
+
+func (s *Service) injectRemoteText(ctx context.Context, text string) error {
+	desktop, err := s.checkRemoteInject()
+	if err != nil {
+		return err
+	}
+	if injector, ok := desktop.(textInjector); ok {
+		_, err = injector.InjectText(ctx, domain.InjectionRequest{
+			Text:             text,
+			Mode:             domain.InjectAtCursor,
+			Method:           domain.OutputAuto,
+			ProtectClipboard: true,
+		})
+		return err
+	}
+	return desktop.TypeRemoteText(ctx, text)
+}
+
 type remoteSession struct {
 	screen                 screenSession
 	mu                     sync.Mutex
