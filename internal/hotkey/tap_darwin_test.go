@@ -82,3 +82,68 @@ func TestEventTapSwallowsOnlyArmedPlainSpace(t *testing.T) {
 		t.Fatalf("Escape did not cancel: %+v", seen)
 	}
 }
+
+func TestEventTapPassesSelfInjectedMarker(t *testing.T) {
+	var userData int64
+	sourcePID := ownPID + 100
+	var code uint16 = escape
+	state := newMatcher(nil)
+	state.active = &binding{mode: domain.HotkeyPTT}
+	state.polishSkipEnabled = true
+	var seen []domain.HotkeyEvent
+	tap := &macTap{
+		api: &tapAPI{
+			flags: func(uintptr) uint64 { return 0 },
+			field: func(_ uintptr, field uint32) int64 {
+				switch field {
+				case cgKeyCode:
+					return int64(code)
+				case cgSourcePID:
+					return sourcePID
+				case cgSourceUserData:
+					return userData
+				}
+				return 0
+			},
+		},
+		handle: func(input keyEvent) bool {
+			event, swallowed := state.match(input)
+			if event.Type != "" {
+				seen = append(seen, event)
+			}
+			return swallowed
+		},
+	}
+	id := tapIDs.Add(1)
+	taps.Store(id, tap)
+	defer taps.Delete(id)
+
+	const event = 42
+	// Marked with Mypeless magic: must pass through even from another PID and armed cancel/skip.
+	userData = domain.InjectedEventMarker
+	for _, key := range []uint16{escape, space} {
+		code = key
+		if got := onCGEvent(0, cgKeyDown, event, id); got != event {
+			t.Fatalf("self-injected key %d down returned %d, want pass-through %d", key, got, event)
+		}
+		if got := onCGEvent(0, cgKeyUp, event, id); got != event {
+			t.Fatalf("self-injected key %d up returned %d, want pass-through %d", key, got, event)
+		}
+	}
+	if len(seen) != 0 {
+		t.Fatalf("self-injected events triggered hotkeys: %+v", seen)
+	}
+
+	// Unmarked (or foreign magic) from another PID: still matched and swallowed.
+	userData = 0x564F5854 // Voxt's marker, not ours
+	code = escape
+	if got := onCGEvent(0, cgKeyDown, event, id); got != 0 {
+		t.Fatalf("foreign marker escape down returned %d, want swallowed 0", got)
+	}
+	if got := onCGEvent(0, cgKeyUp, event, id); got != 0 {
+		t.Fatalf("foreign marker escape up returned %d, want swallowed 0", got)
+	}
+	if len(seen) != 1 || seen[0].Type != domain.HotkeyCancel {
+		t.Fatalf("foreign event = %+v, want cancel", seen)
+	}
+}

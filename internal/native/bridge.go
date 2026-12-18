@@ -44,10 +44,14 @@ type desktop interface {
 }
 
 type bridge struct {
-	platform   func() (desktop, error)
-	pasteDelay time.Duration
-	inject     sync.Mutex
-	restore    *pendingClipboardRestore
+	platform       func() (desktop, error)
+	pasteDelay     time.Duration
+	verifyTimeout  time.Duration
+	verifyInterval time.Duration
+	postPasteDelay time.Duration
+	clockNow       func() time.Time
+	inject         sync.Mutex
+	restore        *pendingClipboardRestore
 }
 
 type pendingClipboardRestore struct {
@@ -58,7 +62,13 @@ type pendingClipboardRestore struct {
 
 // NewNativeBridge creates a bridge to foreground apps and macOS services.
 func NewNativeBridge() domain.NativeBridge {
-	return &bridge{platform: sync.OnceValues(newDesktop), pasteDelay: 250 * time.Millisecond}
+	return &bridge{
+		platform:       sync.OnceValues(newDesktop),
+		pasteDelay:     250 * time.Millisecond,
+		verifyTimeout:  defaultPasteVerifyTimeout,
+		verifyInterval: defaultPasteVerifyInterval,
+		postPasteDelay: defaultPostPasteDelay,
+	}
 }
 
 func (b *bridge) backend(ctx context.Context) (desktop, error) {
@@ -148,6 +158,12 @@ func failedOutput(err error, partial bool) (domain.InjectionResult, error) {
 		key = "errors.permission_required"
 	case errors.Is(err, domain.ErrInvalidConfig):
 		key = "errors.invalid_config"
+	case errors.Is(err, domain.ErrSecureField):
+		key = "errors.secure_field"
+	case errors.Is(err, domain.ErrSecureInput):
+		key = "errors.secure_input"
+	case errors.Is(err, domain.ErrPasteUnconfirmed):
+		key = "errors.paste_unconfirmed"
 	}
 	return domain.InjectionResult{Status: status, Message: domain.Message{Key: key}}, err
 }
@@ -210,7 +226,22 @@ func typeText(ctx context.Context, d desktop, req domain.InjectionRequest) (doma
 	if err := ctx.Err(); err != nil {
 		return failedOutput(err, false)
 	}
+	v, _ := d.(pasteVerifier)
+	if v != nil {
+		target := v.capturePasteTarget(req.Target.ProcessID)
+		defer v.releasePasteTarget(target)
+		if target.secureField {
+			return failedOutput(domain.ErrSecureField, false)
+		}
+	}
 	if err := d.prepare(req); err != nil {
+		if v != nil && isSecureInputDiagnosticErr(err) && v.secureInputEnabled() {
+			return domain.InjectionResult{
+				Status:      domain.OutputFailed,
+				Message:     domain.Message{Key: "errors.secure_input"},
+				SecureInput: true,
+			}, errors.Join(domain.ErrSecureInput, err)
+		}
 		return failedOutput(err, false)
 	}
 	sent := false
@@ -227,6 +258,17 @@ func typeText(ctx context.Context, d desktop, req domain.InjectionRequest) (doma
 			n--
 		}
 		if err := d.typeText(req.Target.ProcessID, units[:n]); err != nil {
+			if v != nil && isSecureInputDiagnosticErr(err) && v.secureInputEnabled() {
+				status := domain.OutputFailed
+				if sent {
+					status = domain.OutputPartial
+				}
+				return domain.InjectionResult{
+					Status:      status,
+					Message:     domain.Message{Key: "errors.secure_input"},
+					SecureInput: true,
+				}, errors.Join(domain.ErrSecureInput, err)
+			}
 			return failedOutput(err, sent)
 		}
 		sent, units = true, units[n:]
@@ -234,7 +276,24 @@ func typeText(ctx context.Context, d desktop, req domain.InjectionRequest) (doma
 	return domain.InjectionResult{Status: domain.OutputInserted}, nil
 }
 
+func isSecureInputDiagnosticErr(err error) bool {
+	return err != nil &&
+		!errors.Is(err, domain.ErrTargetChanged) &&
+		!errors.Is(err, domain.ErrPermissionRequired) &&
+		!errors.Is(err, domain.ErrInvalidConfig) &&
+		!errors.Is(err, context.Canceled)
+}
+
 func (b *bridge) pasteText(ctx context.Context, d desktop, req domain.InjectionRequest) (result domain.InjectionResult, err error) {
+	v, _ := d.(pasteVerifier)
+	var target pasteTarget
+	if v != nil {
+		target = v.capturePasteTarget(req.Target.ProcessID)
+		defer v.releasePasteTarget(target)
+		if target.secureField {
+			return failedOutput(domain.ErrSecureField, false)
+		}
+	}
 	var snapshot clipboardSnapshot
 	var expected *int
 	if req.ProtectClipboard {
@@ -255,12 +314,17 @@ func (b *bridge) pasteText(ctx context.Context, d desktop, req domain.InjectionR
 		b.restore.timer.Stop()
 		b.restore = nil
 	}
+	keepClipboard := false
+	restoreWait := b.pasteDelay
 	if req.ProtectClipboard && change != nil {
 		defer func() {
+			if keepClipboard {
+				return
+			}
 			if err != nil {
 				err = errors.Join(err, d.clipboardRestore(snapshot, *change))
 			} else {
-				b.scheduleClipboardRestore(d, snapshot, *change)
+				b.scheduleClipboardRestoreAfter(d, snapshot, *change, restoreWait)
 			}
 		}()
 	}
@@ -271,6 +335,15 @@ func (b *bridge) pasteText(ctx context.Context, d desktop, req domain.InjectionR
 		return failedOutput(err, false)
 	}
 	if err := d.prepare(req); err != nil {
+		if v != nil && isSecureInputDiagnosticErr(err) && v.secureInputEnabled() {
+			keepClipboard = true
+			return domain.InjectionResult{
+				Status:           domain.OutputCopied,
+				Message:          domain.Message{Key: "errors.secure_input"},
+				PostPasteSkipped: len(req.PostPasteKeys) > 0,
+				SecureInput:      true,
+			}, errors.Join(domain.ErrSecureInput, err)
+		}
 		return failedOutput(err, false)
 	}
 	if _, err := liveTarget(d, req.Target); err != nil {
@@ -282,10 +355,72 @@ func (b *bridge) pasteText(ctx context.Context, d desktop, req domain.InjectionR
 	if err := ctx.Err(); err != nil {
 		return failedOutput(err, false)
 	}
+	secureInput := false
+	if v != nil {
+		secureInput = v.secureInputEnabled()
+	}
 	if err := d.paste(req.Target.ProcessID); err != nil {
+		if v != nil && isSecureInputDiagnosticErr(err) && (secureInput || v.secureInputEnabled()) {
+			keepClipboard = true
+			return domain.InjectionResult{
+				Status:           domain.OutputCopied,
+				Message:          domain.Message{Key: "errors.secure_input"},
+				PostPasteSkipped: len(req.PostPasteKeys) > 0,
+				SecureInput:      true,
+			}, errors.Join(domain.ErrSecureInput, err)
+		}
 		return failedOutput(err, false)
 	}
-	return domain.InjectionResult{Status: domain.OutputInserted}, nil
+	if v == nil {
+		return domain.InjectionResult{Status: domain.OutputInserted}, nil
+	}
+
+	postedAt := b.now()
+	verifyTimeout := req.VerifyTimeout
+	if verifyTimeout <= 0 {
+		verifyTimeout = b.verifyTimeout
+	}
+	if verifyTimeout <= 0 {
+		verifyTimeout = defaultPasteVerifyTimeout
+	}
+	outcome, last, secureInput, elapsed := b.verifyPaste(ctx, v, target, postedAt, verifyTimeout, secureInput)
+	if outcome == pasteCheckUnchanged {
+		keepClipboard = true
+		skipped := len(req.PostPasteKeys) > 0
+		if secureInput {
+			return domain.InjectionResult{
+				Status:           domain.OutputCopied,
+				Message:          domain.Message{Key: "errors.secure_input"},
+				PostPasteSkipped: skipped,
+				SecureInput:      true,
+			}, domain.ErrSecureInput
+		}
+		return domain.InjectionResult{
+			Status:           domain.OutputCopied,
+			Message:          domain.Message{Key: "errors.paste_unconfirmed"},
+			PostPasteSkipped: skipped,
+		}, domain.ErrPasteUnconfirmed
+	}
+
+	if len(req.PostPasteKeys) > 0 {
+		postDelay := b.postPasteDelay
+		if postDelay <= 0 {
+			postDelay = defaultPostPasteDelay
+		}
+		if wait := postDelay - elapsed; wait > 0 {
+			_ = b.sleepCtx(ctx, wait)
+		}
+		for _, k := range req.PostPasteKeys {
+			if err := v.postKeyPress(req.Target.ProcessID, k); err != nil {
+				slog.Warn("could not send post-paste key", "keyCode", k.KeyCode, "error", err)
+			}
+		}
+		elapsed = max(elapsed, b.now().Sub(postedAt))
+	}
+	if req.ProtectClipboard {
+		restoreWait = restoreWaitDuration(target.before, last, elapsed, verifyTimeout, b.pasteDelay)
+	}
+	return domain.InjectionResult{Status: domain.OutputInserted, SecureInput: secureInput}, nil
 }
 
 func (b *bridge) scheduleClipboardRestore(d desktop, snapshot clipboardSnapshot, change int) {

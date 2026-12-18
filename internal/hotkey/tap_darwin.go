@@ -22,6 +22,7 @@ const (
 	cgAutoRepeat      = 8
 	cgKeyCode         = 9
 	cgSourcePID       = 41
+	cgSourceUserData  = 42
 	cgMaskShift       = 1 << 17
 	cgMaskControl     = 1 << 18
 	cgMaskAlternate   = 1 << 19
@@ -209,6 +210,14 @@ func (t *macTap) stop() {
 
 var ownPID = int64(os.Getpid())
 
+func isSelfInjectedEvent(a *tapAPI, event uintptr) bool {
+	if event == 0 {
+		return true
+	}
+	return a.field(event, cgSourceUserData) == domain.InjectedEventMarker ||
+		a.field(event, cgSourcePID) == ownPID
+}
+
 func onCGEvent(_ uintptr, kind uint32, event, id uintptr) uintptr {
 	value, ok := taps.Load(id)
 	if !ok {
@@ -235,7 +244,7 @@ func onCGEvent(_ uintptr, kind uint32, event, id uintptr) uintptr {
 		return event
 	}
 	a := t.api
-	if event == 0 || a.field(event, cgSourcePID) == ownPID {
+	if isSelfInjectedEvent(a, event) {
 		return event
 	}
 	flags := a.flags(event)

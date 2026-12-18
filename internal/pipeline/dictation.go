@@ -776,7 +776,11 @@ func (c *Controller) runDictationPipeline(
 			ProtectClipboard: settings.ProtectClipboard,
 		})
 		outputStatus, outputMessage, outputErr = result.Status, result.Message, err
-		if outputErr != nil && !isCancelled() && procCtx.Err() == nil && strings.TrimSpace(processedText) != "" && c.deps.Native != nil {
+		skipAutoClipboard := errors.Is(outputErr, domain.ErrSecureField) ||
+			errors.Is(outputErr, domain.ErrSecureInput) ||
+			errors.Is(outputErr, domain.ErrPasteUnconfirmed) ||
+			outputStatus == domain.OutputCopied
+		if outputErr != nil && !skipAutoClipboard && !isCancelled() && procCtx.Err() == nil && strings.TrimSpace(processedText) != "" && c.deps.Native != nil {
 			if clipErr := c.deps.Native.ClipboardWrite(procCtx, processedText); clipErr == nil {
 				outputStatus = domain.OutputCopied
 				outputMessage = domain.Message{Key: "history.outputStatus.clipboardFallback"}
@@ -1048,8 +1052,9 @@ func (c *Controller) injectCapsuleText(ctx context.Context, req domain.Injection
 	if err == nil && (result.Status == domain.OutputFailed || result.Status == domain.OutputPartial) {
 		err = errors.New("text output failed")
 	}
+	keepCopiedStatus := errors.Is(err, domain.ErrPasteUnconfirmed) || errors.Is(err, domain.ErrSecureInput)
 	if err != nil {
-		if result.Status != domain.OutputPartial {
+		if result.Status != domain.OutputPartial && !(keepCopiedStatus && result.Status == domain.OutputCopied) {
 			result.Status = domain.OutputFailed
 		}
 		if result.Message.Key == "" {
@@ -1065,6 +1070,12 @@ func mapOutputErrorKey(err error) string {
 		return "capsule.errors.accessibility_required"
 	case errors.Is(err, domain.ErrTargetChanged):
 		return "errors.target_changed"
+	case errors.Is(err, domain.ErrSecureField):
+		return "capsule.errors.secure_field"
+	case errors.Is(err, domain.ErrSecureInput):
+		return "capsule.errors.secure_input"
+	case errors.Is(err, domain.ErrPasteUnconfirmed):
+		return "capsule.errors.paste_unconfirmed"
 	default:
 		return "capsule.errors.output_failed"
 	}

@@ -99,17 +99,32 @@ const (
 	InjectReplaceSelection InjectionMode = "replace"
 )
 
+// InjectedEventMarker tags synthetic CGEvents posted by Mypeless ("MYPL" in ASCII)
+// via kCGEventSourceUserData so the hotkey event tap lets them pass untouched.
+const InjectedEventMarker int64 = 0x4D59504C
+
+// KeyPress describes a synthetic key chord sent after a confirmed paste (for
+// example, Return = 36).
+type KeyPress struct {
+	KeyCode uint16
+	Flags   uint64
+}
+
 type InjectionRequest struct {
 	Target           ActiveAppContext
 	Text             string
 	Mode             InjectionMode
 	Method           OutputMethod
 	ProtectClipboard bool
+	PostPasteKeys    []KeyPress
+	VerifyTimeout    time.Duration // 0 uses the native bridge default (1s)
 }
 
 type InjectionResult struct {
-	Status  OutputStatus
-	Message Message
+	Status           OutputStatus
+	Message          Message
+	PostPasteSkipped bool
+	SecureInput      bool
 }
 
 type Permission string
