@@ -11,6 +11,40 @@ case "$channel" in
 esac
 export CHANNEL="$channel"
 
+include_watch="${INCLUDE_WATCH:-1}"
+case "$include_watch" in
+    0|1) ;;
+    *) echo "Error: invalid INCLUDE_WATCH=$include_watch (expected 0 or 1)" >&2; exit 2 ;;
+esac
+export INCLUDE_WATCH="$include_watch"
+
+allow_prov_updates="${ALLOW_PROVISIONING_UPDATES:-0}"
+case "$allow_prov_updates" in
+    0|1) ;;
+    *) echo "Error: invalid ALLOW_PROVISIONING_UPDATES=$allow_prov_updates (expected 0 or 1)" >&2; exit 2 ;;
+esac
+
+require_unlocked_console() {
+    if ! python3 - <<'PY'
+import plistlib, subprocess, sys
+try:
+    raw = subprocess.check_output(["ioreg", "-n", "Root", "-d1", "-a"], stderr=subprocess.DEVNULL)
+    data = plistlib.loads(raw)
+except Exception:
+    sys.exit(0)
+if data.get("IOConsoleLocked", False):
+    sys.exit(1)
+for user in data.get("IOConsoleUsers", []):
+    if user.get("CGSSessionScreenIsLocked", False):
+        sys.exit(1)
+sys.exit(0)
+PY
+    then
+        echo "错误：检测到 Mac 当前处于锁屏状态（IOConsoleLocked=true）。为避免 Xcode 签名或 -allowProvisioningUpdates 清空账号清单，已中止操作，请先解锁 Mac 屏幕后重试。" >&2
+        exit 1
+    fi
+}
+
 device_arg=""
 build_only=0
 no_launch=0
@@ -26,9 +60,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 version=$(awk -F'"' '/"version"[[:space:]]*:/ { print $4; exit }' mygo.json)
+build_number=$(awk -F'"' '/"buildNumber"[[:space:]]*:/ { print $4; exit }' cmd/mobile/mygo.json)
 bundle_id=$(awk -F'"' '/"identifier"[[:space:]]*:/ { print $4; exit }' cmd/mobile/mygo.json)
-if [[ -z "$version" || -z "$bundle_id" ]]; then
-    echo "Error: failed to read version/identifier from mygo.json" >&2
+if [[ -z "$version" || -z "$build_number" || -z "$bundle_id" ]]; then
+    echo "Error: failed to read version/buildNumber/identifier from mygo.json" >&2
     exit 1
 fi
 slug="mypeless-remote"
@@ -81,6 +116,7 @@ dirs = [
     os.path.expanduser("~/Library/Developer/Xcode/UserData/Provisioning Profiles"),
     os.path.expanduser("~/Library/MobileDevice/Provisioning Profiles"),
 ]
+candidates = []
 for d in dirs:
     for path in glob.glob(os.path.join(d, "*.mobileprovision")):
         try:
@@ -95,12 +131,17 @@ for d in dirs:
             exp = exp.replace(tzinfo=datetime.timezone.utc)
         if exp <= now:
             continue
+        created = data.get("CreationDate")
+        if created is None:
+            created = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+        elif created.tzinfo is None:
+            created = created.replace(tzinfo=datetime.timezone.utc)
         ent = data.get("Entitlements", {})
         app_id = ent.get("application-identifier", "")
         if "." not in app_id:
             continue
         _, suffix = app_id.split(".", 1)
-        matched = (suffix == want_id) or (not want_id.endswith(".keyboard") and suffix.endswith("*") and want_id.startswith(suffix[:-1]))
+        matched = (suffix == want_id) or (not want_id.endswith((".keyboard", ".watchkitapp")) and suffix.endswith("*") and want_id.startswith(suffix[:-1]))
         if not matched:
             continue
         if not ent.get("get-task-allow", False):
@@ -108,9 +149,12 @@ for d in dirs:
         devs = data.get("ProvisionedDevices", [])
         if want_udid and want_udid not in devs:
             continue
-        print(path)
-        sys.exit(0)
-sys.exit(1)
+        candidates.append((exp, created, path))
+if not candidates:
+    sys.exit(1)
+candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+print(candidates[0][2])
+sys.exit(0)
 PY
 }
 
@@ -141,6 +185,7 @@ PY
 refresh_provisioning_profile() {
     local want_id="$1"
     local want_udid="$2"
+    require_unlocked_console
     local team_id
     if ! team_id=$(resolve_team_id); then
         echo "Error: cannot resolve Apple Team ID from APPLE_TEAM_ID or Xcode accounts." >&2
@@ -261,6 +306,36 @@ PBX
     fi
 }
 
+refresh_watch_provisioning_profile() {
+    local watch_id="$1"
+    local companion_id="$2"
+    require_unlocked_console
+    local team_id
+    if ! team_id=$(resolve_team_id); then
+        echo "Error: cannot resolve Apple Team ID from APPLE_TEAM_ID or Xcode accounts." >&2
+        return 1
+    fi
+    echo "Refreshing watchOS development provisioning profile for $watch_id (team $team_id)..."
+    local tmpdir
+    tmpdir=$(mktemp -d)
+    trap 'rm -rf "$tmpdir"' RETURN
+    xcodebuild \
+        -project watchos/MypelessWatch/MypelessWatch.xcodeproj \
+        -scheme MypelessWatch \
+        -destination 'generic/platform=watchOS' \
+        -configuration Release \
+        -derivedDataPath "$tmpdir" \
+        -allowProvisioningUpdates \
+        -allowProvisioningDeviceRegistration \
+        CODE_SIGN_STYLE=Automatic \
+        DEVELOPMENT_TEAM="$team_id" \
+        PRODUCT_BUNDLE_IDENTIFIER="$watch_id" \
+        MYPELESS_COMPANION_BUNDLE_ID="$companion_id" \
+        MARKETING_VERSION="$version" \
+        CURRENT_PROJECT_VERSION="$build_number" \
+        build
+}
+
 if [[ -n "$ipa_arg" ]]; then
     if [[ ! -f "$ipa_arg" ]]; then
         echo "Error: IPA not found: $ipa_arg" >&2
@@ -284,7 +359,26 @@ else
     fi
     echo "Embedding MypelessKeyboard.appex using $keyboard_profile"
     ipa="${IOS_OUTPUT_DIR:-build/ios-arm64}/${slug}-${version}-keyboard.ipa"
-    cmd/mobile/build-ios-keyboard.sh "$profile_path" "$keyboard_profile" "$ipa"
+    if [[ "$include_watch" == "1" ]]; then
+        watch_bundle_id="${bundle_id}.watchkitapp"
+        if ! watch_profile=$(has_valid_profile "$watch_bundle_id" "${WATCH_DEVICE_UDID:-}"); then
+            if [[ "$allow_prov_updates" == "1" ]]; then
+                refresh_watch_provisioning_profile "$watch_bundle_id" "$bundle_id"
+                if ! watch_profile=$(has_valid_profile "$watch_bundle_id" "${WATCH_DEVICE_UDID:-}"); then
+                    echo "Error: watchOS provisioning profile for $watch_bundle_id was not created/refreshed." >&2
+                    exit 1
+                fi
+            else
+                echo "Missing valid watchOS development profile for $watch_bundle_id. Unlock Mac and re-run with ALLOW_PROVISIONING_UPDATES=1 (or sign watchOS target in Xcode), or set INCLUDE_WATCH=0 to build iOS only." >&2
+                exit 1
+            fi
+        fi
+        echo "Embedding MypelessWatch.app ($watch_bundle_id) using $watch_profile"
+        cmd/mobile/build-ios-keyboard.sh "$profile_path" "$keyboard_profile" "$watch_profile" "$ipa"
+    else
+        echo "Skipping MypelessWatch.app (INCLUDE_WATCH=0)"
+        cmd/mobile/build-ios-keyboard.sh "$profile_path" "$keyboard_profile" "$ipa"
+    fi
     if [[ -z "$ipa" || ! -f "$ipa" ]]; then
         echo "Error: missing built iOS .ipa in build/ios-arm64" >&2
         exit 1

@@ -262,7 +262,8 @@
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Info.plist;
 				MARKETING_VERSION = 0.1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = dev.ybbapp.mypeless.watch;
+				MYPELESS_COMPANION_BUNDLE_ID = com.ybbapp.mypeless.remote;
+				PRODUCT_BUNDLE_IDENTIFIER = com.ybbapp.mypeless.remote.watchkitapp;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;
 				SKIP_INSTALL = NO;
@@ -285,7 +286,8 @@
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Info.plist;
 				MARKETING_VERSION = 0.1.0;
-				PRODUCT_BUNDLE_IDENTIFIER = dev.ybbapp.mypeless.watch;
+				MYPELESS_COMPANION_BUNDLE_ID = com.ybbapp.mypeless.remote;
+				PRODUCT_BUNDLE_IDENTIFIER = com.ybbapp.mypeless.remote.watchkitapp;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = watchos;
 				SKIP_INSTALL = NO;
