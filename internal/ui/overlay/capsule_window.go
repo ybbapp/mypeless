@@ -29,6 +29,12 @@ func capsuleNeedsManualCopy(cs domain.CapsuleState) bool {
 // capsuleHasSubtitleArea reports whether the capsule needs vertical space for
 // live streaming subtitles, a polishing draft preview, or streaming AI output.
 func capsuleHasSubtitleArea(cs domain.CapsuleState) bool {
+	if hasCanvasContent(cs.Canvas) {
+		switch cs.Phase {
+		case domain.CapsuleListening, domain.CapsuleTranscribing, domain.CapsulePolishing:
+			return true
+		}
+	}
 	switch cs.Phase {
 	case domain.CapsuleListening, domain.CapsuleTranscribing:
 		return strings.TrimSpace(cs.PartialText) != ""

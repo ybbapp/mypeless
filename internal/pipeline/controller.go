@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ybbapp/mypeless/internal/canvas"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/pricing"
 	"github.com/ybbapp/mypeless/internal/profile"
@@ -40,8 +41,13 @@ type Deps struct {
 	Hotkeys              domain.HotkeyManager
 	Native               domain.NativeBridge
 	STT                  domain.STTRegistry
-	LLM                  domain.LLMClient
-	SaveHistoryAudio     func(ctx context.Context, audio domain.AudioBuffer) (string, error)
+	LLM                     domain.LLMClient
+	CanvasDriverFactory     canvas.DriverFactory
+	CanvasDriverProvider    CanvasDriverProvider
+	CanvasFinalFlushTimeout time.Duration
+	CanvasTickInterval      time.Duration
+	CanvasFeedConfig        canvas.FeedConfig
+	SaveHistoryAudio        func(ctx context.Context, audio domain.AudioBuffer) (string, error)
 	OnOpenAtLoginChanged func(bool) error
 	Clock                func() time.Time
 	SuccessResetDelay    time.Duration
@@ -97,6 +103,11 @@ type Controller struct {
 	polish             *polishAttempt
 	lastDictation      recentDictation
 	resultActionActive bool
+	canvasMu           sync.Mutex
+	canvasRT           *canvasRuntime
+	activeCanvas       *canvasSession
+	canvasProcRec      *recordingSession
+	canvasSkip         *canvasSession
 
 	subMu     sync.Mutex
 	nextSubID uint64
@@ -383,6 +394,7 @@ func (c *Controller) Stop(ctx context.Context) error {
 		}
 		c.hotkeyWg.Wait()
 		c.workersWg.Wait()
+		c.closeCanvasRuntime()
 		c.flushVocabOnStop(ctx, pendingVocab)
 		c.lifeMu.Lock()
 		c.stopping = false
@@ -654,6 +666,9 @@ func (c *Controller) SkipPolish(ctx context.Context) error {
 	if c.procActive && c.polish != nil && c.snapshot.Capsule.CanSkipPolish {
 		c.polish.skipped = true
 		c.polish.cancel()
+		if cs := c.canvasSkip; cs != nil {
+			go cs.interrupt()
+		}
 	}
 	return nil
 }
@@ -1102,6 +1117,9 @@ func cloneCapsuleState(cs domain.CapsuleState) domain.CapsuleState {
 	if cs.LiveRevision != nil {
 		revision := *cs.LiveRevision
 		cs.LiveRevision = &revision
+	}
+	if cs.Canvas != nil {
+		cs.Canvas = cloneSubtitleCanvas(cs.Canvas)
 	}
 	if cs.Levels != nil {
 		levels := make([]float32, len(cs.Levels))

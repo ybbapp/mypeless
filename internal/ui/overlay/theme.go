@@ -96,6 +96,26 @@ var (
 	colorTranscriptOld     = style.LightDark(style.RGBA(15, 23, 42, 0.44), style.RGBA(248, 250, 252, 0.46))
 	colorTranscriptSoftOld = style.LightDark(style.RGBA(51, 65, 85, 0.48), style.RGBA(203, 213, 225, 0.44))
 
+	// Live subtitle canvas tokens (Ceramic Light / Obsidian Dark, contrast >= 4.5:1).
+	colorCanvasRaw                 = style.LightDark(style.RGBA(51, 65, 85, 0.68), style.RGBA(203, 213, 225, 0.66))
+	colorCanvasTextLight           = style.Hex("#0F172A")
+	colorCanvasTextDark            = style.Hex("#F8FAFC")
+	colorCanvasCorrBgLight         = style.RGBA(245, 158, 11, 0.16)
+	colorCanvasCorrBgDark          = style.RGBA(251, 191, 36, 0.20)
+	colorCanvasCorrFgLight         = style.Hex("#92400E")
+	colorCanvasCorrFgDark          = style.Hex("#FDE68A")
+	colorCanvasCorrUnderline       = style.LightDark(style.RGBA(217, 119, 6, 0.55), style.RGBA(251, 191, 36, 0.60))
+	colorCanvasTermFg              = style.LightDark(style.Hex("#3730A3"), style.Hex("#C7D2FE"))
+	colorCanvasTermLineVocab       = style.LightDark(style.RGBA(79, 70, 229, 0.28), style.RGBA(129, 140, 248, 0.34))
+	colorCanvasTermLineInferred    = style.LightDark(style.RGBA(79, 70, 229, 0.20), style.RGBA(129, 140, 248, 0.22))
+	colorCanvasShimmerAccent       = style.LightDark(style.Hex("#4F46E5"), style.Hex("#818CF8"))
+	colorCanvasCueBg               = style.LightDark(style.RGBA(245, 158, 11, 0.11), style.RGBA(251, 191, 36, 0.15))
+	colorCanvasCueBdr              = style.LightDark(style.RGBA(217, 119, 6, 0.24), style.RGBA(251, 191, 36, 0.30))
+	colorCanvasCueFg               = style.LightDark(style.Hex("#92400E"), style.Hex("#FDE68A"))
+	colorCanvasTagBg               = style.LightDark(style.RGBA(79, 70, 229, 0.09), style.RGBA(129, 140, 248, 0.16))
+	colorCanvasTagBdr              = style.LightDark(style.RGBA(79, 70, 229, 0.22), style.RGBA(129, 140, 248, 0.32))
+	colorCanvasTagFg               = style.LightDark(style.Hex("#3730A3"), style.Hex("#C7D2FE"))
+
 	// Recording mode accents and waveform gradients.
 	colorModePTT          = style.LightDark(style.Hex("#EF4444"), style.Hex("#FB7185"))
 	colorModePTTStart     = style.LightDark(style.Hex("#F43F5E"), style.Hex("#FB7185"))
