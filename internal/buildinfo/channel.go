@@ -50,3 +50,25 @@ func DefaultProfileDir() string {
 func DefaultOMLXDir(home string) string {
 	return filepath.Join(home, "Library", "Application Support", DataDirName, "omlx")
 }
+
+// DefaultOmniDir returns the channel-isolated directory for sglang-omni
+// runtimes, configuration, locks, and logs.
+func DefaultOmniDir(home string) string {
+	return filepath.Join(home, "Library", "Application Support", DataDirName, "sglang-omni")
+}
+
+// DefaultModelsDir returns the channel-isolated directory for app-downloaded
+// local speech model weights.
+func DefaultModelsDir(home string) string {
+	return filepath.Join(home, "Library", "Application Support", DataDirName, "models")
+}
+
+// FallbackStableModelsDir returns the stable channel's local model directory
+// for read-only reuse when running on a non-stable channel such as Beta.
+// It returns an empty string on the stable channel.
+func FallbackStableModelsDir(home string) string {
+	if IsBeta() || DataDirName != "Mypeless" {
+		return filepath.Join(home, "Library", "Application Support", "Mypeless", "models")
+	}
+	return ""
+}

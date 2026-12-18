@@ -11,9 +11,11 @@ import (
 const TranscriptionTimeout = 2 * time.Minute
 
 type options struct {
-	client       *http.Client
-	pollInterval time.Duration
-	omlxManager  *OMLXManager
+	client        *http.Client
+	pollInterval  time.Duration
+	omlxManager   *OMLXManager
+	omniManager   *OmniManager
+	omniInstaller *OmniInstaller
 }
 
 // Option configures cloud speech engines.
@@ -27,6 +29,16 @@ func WithHTTPClient(client *http.Client) Option {
 // WithOMLXManager injects a shared managed oMLX lifecycle manager into the oMLX speech engine.
 func WithOMLXManager(manager *OMLXManager) Option {
 	return func(opts *options) { opts.omlxManager = manager }
+}
+
+// WithOmniManager injects a shared managed sglang-omni lifecycle manager into the omni speech engine.
+func WithOmniManager(manager *OmniManager) Option {
+	return func(opts *options) { opts.omniManager = manager }
+}
+
+// WithOmniInstaller injects a shared sglang-omni installer into the omni speech engine.
+func WithOmniInstaller(installer *OmniInstaller) Option {
+	return func(opts *options) { opts.omniInstaller = installer }
 }
 
 // WithAssemblyAIPollInterval sets the delay between AssemblyAI status checks.
@@ -47,6 +59,7 @@ func NewRegistry(secrets domain.SecretStore, opts ...Option) *Registry {
 	config := resolveOptions(opts)
 	return &Registry{engines: []domain.STTEngine{
 		NewAppleSpeech(),
+		newOmni(secrets, config),
 		newOMLX(secrets, config),
 		newOpenAI(secrets, config),
 		newDeepgram(secrets, config),
