@@ -194,7 +194,7 @@ type desktopView struct {
 	zoom                      float64
 	feed                      *screenFeed
 	bitmap                    *ui.Bitmap
-	repaint                   func()
+	surface                   *ui.Element
 	blockUntil                time.Time
 	touching                  bool
 }
@@ -232,8 +232,8 @@ func (a *app) closeScreen() {
 
 func (a *app) screenFailure(code string) {
 	a.stopFeed()
-	if a.desktop.repaint != nil {
-		a.desktop.repaint()
+	if a.desktop.surface != nil {
+		a.desktop.surface.Repaint()
 	}
 	a.desktop.notice = "桌面直播暂不可用，请检查电脑的屏幕录制权限。"
 	if code == "decoder" {
@@ -332,8 +332,8 @@ func (v *desktopView) present(frame *ui.YUVImage) {
 		v.bitmap = ui.NewBitmap(image.NewRGBA(image.Rect(0, 0, 1, 1)))
 	}
 	v.bitmap.UpdateYUV(frame)
-	if v.repaint != nil {
-		v.repaint()
+	if v.surface != nil {
+		v.surface.Repaint()
 	}
 }
 

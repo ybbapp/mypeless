@@ -204,7 +204,7 @@ func TestToolbars(t *testing.T) {
 	if view.HasText("🔊") {
 		t.Fatal("not collapsed")
 	}
-	view.click("⌨")
+	view.click("展开键盘")
 	view.click("文字")
 	view.Type("hello")
 	view.click("发送")
@@ -216,20 +216,20 @@ func TestToolbars(t *testing.T) {
 func TestVoiceAndEnter(t *testing.T) {
 	view := render(t, nil)
 	voice, enter := view.bounds("语音输入"), view.bounds("回车")
-	if voice.Center().Y != enter.Center().Y || voice.H < 55 || voice.W < 140 {
+	if voice.Center().Y != enter.Center().Y || voice.H != 44 || voice.W != 44 || enter.W != 44 || enter.X-voice.X != 48 {
 		t.Fatal(voice, enter)
 	}
 	view.click("语音输入")
 	if view.last().Action != "start" {
 		t.Fatal(view.messages)
 	}
-	view.bounds("取消")
-	view.bounds("停止")
+	view.bounds("取消听写")
+	view.bounds("停止听写")
 	if view.HasText("⚡立即上屏") || view.HasText("立即上屏") {
 		t.Fatal("recording should not offer quick commit")
 	}
-	view.click("停止")
-	if view.last().Action != "stop" || !view.HasText("语音输入") {
+	view.click("停止听写")
+	if view.last().Action != "stop" {
 		t.Fatal(view.messages)
 	}
 	view.click("回车")

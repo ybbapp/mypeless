@@ -369,6 +369,7 @@ func (h *handsetMode) toggle() {
 		return
 	}
 	if !h.GuideAccepted {
+		h.remote.dismissKeyboard()
 		h.open.Set(true)
 		return
 	}

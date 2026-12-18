@@ -9,7 +9,6 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/mobile"
 )
 
 var accent = s.Hex("#3969e9")
@@ -45,6 +44,13 @@ func (remote *app) view() {
 	context := ui.Current()
 	remote.now = context.Now
 	remote.applyTheme(context)
+	safeArea := context.SafeArea()
+	// The system can hide its IME while leaving the text client focused.
+	ui.Watch(func() bool { return safeArea.Get().Bottom > 90 }, func(covered, wasCovered bool) {
+		if wasCovered && !covered {
+			remote.dismissKeyboard()
+		}
+	})
 	if remote.handset != nil {
 		remote.handset.sheet()
 	}
@@ -60,8 +66,9 @@ func (remote *app) view() {
 				}
 				return v.open && (v.full || (bounds.Width > bounds.Height && !v.exitLandscape))
 			}, func(full bool) {
+				remote.dismissKeyboard()
 				if full {
-					remote.desktopViewport(true)
+					remote.desktopViewport(true, nil)
 				} else {
 					remote.content()
 				}
@@ -118,7 +125,13 @@ func (remote *app) applyTheme(context *ui.Context) {
 func (remote *app) content() {
 	context := ui.Current()
 	remote.lastActivity = context.Now()
-	ui.Column().OnTouch(func(ui.Touch) { remote.lastActivity = context.Now() }).Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background), s.Gap(9), s.Padding(12)).Children(func() {
+	ui.Column().OnTouch(func(ui.Touch) { remote.lastActivity = context.Now() }).Style(s.Width(s.Fill), s.Height(s.Fill), s.Dynamic(func() s.Attr {
+		gap, pad := float32(8), float32(10)
+		if remote.keyboardOpen.Get() {
+			gap, pad = 2, 2
+		}
+		return s.Of(s.Background(composerColor(context.Theme().Dark, "#0B0F14", "#F3F6F9")), s.Gap(gap), s.Padding(pad, 12))
+	})).Children(func() {
 		type header struct {
 			connected, reconnecting, settings, recent, dark, hover, control bool
 			host, status, banners                                           string
@@ -145,7 +158,7 @@ func (remote *app) content() {
 				theme = "浅色"
 				themeIcon = "sun"
 			}
-			mobile.TopBar(mobile.TopBarOptions{Title: name, Leading: func() {
+			ui.Row().KeepFocus().Style(s.Width(s.Fill), s.Height(40), s.NoShrink(true), s.Align(s.Center)).Children(func() {
 				iconButton(theme, themeIcon, s.Palette.Text, func() {
 					remote.prefs.Theme = "dark"
 					if context.Theme().Dark {
@@ -154,7 +167,7 @@ func (remote *app) content() {
 					remote.applyTheme(context)
 					remote.savePreferences()
 				}).Style(s.Width(38), s.Basis(38), s.Height(36), s.Grow(0), s.Radius(12))
-			}, Trailing: func() {
+				ui.Text(name).Style(s.Grow(1), s.Basis(0), s.TextAlign(s.Center), s.MaxLines(1), s.FontSize(17), s.FontWeight(s.Semibold))
 				if remote.connected || len(remote.recent) > 0 || remote.settings {
 					label, icon := "设置", "gear"
 					if remote.settings {
@@ -162,6 +175,7 @@ func (remote *app) content() {
 					}
 					iconButton(label, icon, s.Palette.Text, func() {
 						remote.closeScreen()
+						remote.dismissKeyboard()
 						remote.settings = !remote.settings
 						if remote.settings {
 							remote.refreshNativeStatus()
@@ -169,13 +183,15 @@ func (remote *app) content() {
 						remote.refresh()
 					}).Style(s.Width(38), s.Basis(38), s.Height(36), s.Grow(0), s.Radius(12))
 				}
-			}})
+			})
 			if remote.reconnecting {
 				ui.Text("连接中断，正在自动重连…").Style(s.TextColor(accent), s.FontWeight(s.Semibold))
 			}
-			for _, message := range remote.versions.banners(remote.info) {
-				ui.Text(message).Style(s.Width(s.Fill), s.FontSize(14), s.Padding(9), s.Background(s.Hex("#ffdf96")), s.TextColor(s.Hex("#573400")), s.Radius(12))
-			}
+			ui.Show(func() bool { return !remote.keyboardOpen.Get() }, func() {
+				for _, message := range remote.versions.banners(remote.info) {
+					ui.Text(message).Style(s.Width(s.Fill), s.FontSize(14), s.Padding(9), s.Background(s.Hex("#ffdf96")), s.TextColor(s.Hex("#573400")), s.Radius(12))
+				}
+			})
 			if remote.dropHover {
 				title := "松手发送到电脑输入框"
 				sub := "支持 iOS 截图悬浮窗、相册图片与文件（单文件最大 25 MB）"
@@ -195,7 +211,7 @@ func (remote *app) content() {
 				})
 			}
 			if remote.status != "" {
-				ui.Text(remote.status).Style(s.TextColor(s.Palette.TextMuted), s.FontSize(14))
+				ui.Text(remote.status).KeepFocus().Style(s.TextColor(s.Palette.TextMuted), s.Background(s.Palette.Surface), s.FontSize(14), remote.statusPosition(82))
 			}
 		})
 		ui.DynamicOn(func() string {
@@ -231,25 +247,17 @@ func (remote *app) content() {
 				row(func() { button("返回遥控器", func() { remote.choosingHost = false; remote.refresh() }) })
 				remote.devicePicker()
 			case "pad":
-				remote.sessionBar()
-				watch(remote, func() bool { return remote.desktop.open }, func() {
-					if remote.desktop.open {
-						remote.desktopViewport(false)
-					} else {
-						if remote.handset != nil {
-							remote.dynamic(remote.handset.banner)
-						}
-						remote.captionSlot()
-					}
-				})
+				ui.Column().KeepFocus().Style(s.Width(s.Fill), s.NoShrink(true), s.Gap(4)).Children(remote.sessionBar)
+				remote.stage()
 				ui.DynamicOn(func() bool { remote.revision.Get(); return remote.prefs.OLEDAutoBlackout }, func(enabled bool) {
 					if enabled {
 						remote.autoBlackout()
 					}
 				})
-				remote.trackpad()
 				ui.Show(func() bool { remote.revision.Get(); return !remote.reconnecting && remote.hasControl() }, func() {
-					watch(remote, func() [8]application { var apps [8]application; copy(apps[:], remote.pad.apps); return apps }, remote.appsBar)
+					ui.Show(func() bool { return !remote.keyboardOpen.Get() }, func() {
+						watch(remote, func() [8]application { var apps [8]application; copy(apps[:], remote.pad.apps); return apps }, remote.appsBar)
+					})
 					remote.actions()
 				})
 			}
@@ -513,6 +521,7 @@ func (remote *app) preferences() {
 
 func (remote *app) black() {
 	remote.closeScreen()
+	remote.dismissKeyboard()
 	remote.blackout = true
 	remote.refresh()
 }
@@ -532,6 +541,15 @@ func (remote *app) autoBlackout() {
 	}
 	check()
 	ui.OnCleanup(func() { cancel() })
+}
+
+func (remote *app) statusPosition(top float32) s.Attr {
+	return s.Dynamic(func() s.Attr {
+		if remote.keyboardOpen.Get() {
+			return s.Of(s.Position(s.Absolute), s.Top(top), s.Left(12), s.Right(12), s.ZIndex(2), s.MaxLines(1))
+		}
+		return s.Of()
+	})
 }
 
 func (remote *app) sessionBar() {
@@ -559,7 +577,7 @@ func (remote *app) sessionBar() {
 			}).Style(s.Height(36), s.Basis(40), s.Grow(0), s.Background(bg), s.Radius(12))
 		})
 		if len(remote.recent) >= 2 {
-			button("切换设备", func() { remote.closeScreen(); remote.choosingHost = true; remote.refresh() }).Style(s.Height(36), s.Basis(78), s.Grow(0), s.FontSize(13))
+			button("切换设备", func() { remote.dismissKeyboard(); remote.closeScreen(); remote.choosingHost = true; remote.refresh() }).Style(s.Height(36), s.Basis(78), s.Grow(0), s.FontSize(13))
 		}
 		iconButton("省电黑屏", "oled", s.Palette.Text, remote.black).Style(s.Height(36), s.Basis(44), s.Width(44), s.Grow(0), s.Radius(12))
 		watch(remote, func() [2]bool { return [2]bool{remote.hasControl() && !remote.reconnecting, remote.muted} }, func() {
@@ -573,8 +591,10 @@ func (remote *app) sessionBar() {
 		})
 	})
 	blocked := func() string { remote.revision.Get(); return remote.micBlockedText() }
-	ui.Show(func() bool { return remote.window != nil && blocked() != "" }, func() {
-		ui.Box().Style(s.Width(s.Fill), s.Padding(8, 12), s.Radius(12), s.Background(s.Hex("#b45309"))).Children(func() {
+	ui.Show(func() bool {
+		return remote.window != nil && blocked() != "" && (!remote.keyboardOpen.Get() || (!remote.muted && remote.micReason == "denied"))
+	}, func() {
+		ui.Box().Style(s.Width(s.Fill), s.Padding(8, 12), s.Radius(12), s.Background(s.Hex("#b45309")), remote.statusPosition(38)).Children(func() {
 			ui.Text(blocked).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.RGB(255, 255, 255)), s.TextAlign(s.Center), s.MaxLines(2))
 		})
 	})
@@ -620,11 +640,11 @@ func (remote *app) sessionBar() {
 				button("立即让出", func() { remote.pad.send(command{Type: "yield-control"}) })
 			})
 		}
-		remote.hostBar()
+		ui.Show(func() bool { return !remote.keyboardOpen.Get() }, remote.hostBar)
 	})
 }
 
-func (remote *app) captionSlot() {
+func (remote *app) captionSlot(stage ui.Reader[ui.Size]) {
 	loop := ui.OnFrame(func(frame ui.Frame) bool {
 		changed, more := remote.captionAnim.step(frame.Now)
 		if changed {
@@ -632,10 +652,10 @@ func (remote *app) captionSlot() {
 		}
 		return more
 	})
-	remote.wakeCaption = loop.Start
+	remote.captionLoop = loop
 	ui.OnCleanup(func() {
-		if remote.wakeCaption != nil {
-			remote.wakeCaption = nil
+		if remote.captionLoop == loop {
+			remote.captionLoop = nil
 		}
 	})
 	if remote.captionAnim.visible {
@@ -647,20 +667,34 @@ func (remote *app) captionSlot() {
 		return !remote.reconnecting && remote.hasControl() && remote.captionAnim.visible
 	}
 	ui.Show(visible, func() {
-		if remote.desktop.open {
-			ui.DynamicOn(remote.captionTick.Get, func(int) {
-				lines := remote.captionAnim.displayLines()
-				if len(lines) > 2 {
-					lines = lines[len(lines)-2:]
-				}
-				if len(lines) == 0 {
-					lines = []string{remote.captionAnim.badgeLabel()}
-				}
-				ui.Text(strings.Join(lines, "\n")).Style(s.Position(s.Absolute), s.Bottom(6), s.Left(12), s.Right(12), s.MaxLines(2), s.FontSize(14), s.Padding(7), s.Radius(12), s.Background(s.Hex("#081020").Alpha(.74)), s.TextColor(s.Hex("#ffffff")), s.TextAlign(s.Center))
-			})
-		} else {
-			remote.captionBar()
-		}
+		ui.DynamicOn(remote.keyboardOpen.Get, func(open bool) {
+			if remote.desktop.open || open {
+				ui.DynamicOn(remote.captionTick.Get, func(int) {
+					lines := remote.captionAnim.displayLines()
+					if len(lines) > 2 {
+						lines = lines[len(lines)-2:]
+					}
+					if len(lines) == 0 {
+						lines = []string{remote.captionAnim.badgeLabel()}
+					}
+					label := ui.Text(strings.Join(lines, "\n")).KeepFocus().Style(s.MaxLines(2), s.FontSize(14), s.Padding(7), s.Radius(12), s.Background(s.Hex("#081020").Alpha(.74)), s.TextColor(s.Hex("#ffffff")), s.TextAlign(s.Center))
+					label.Style(s.Dynamic(func() s.Attr {
+						if stage == nil {
+							return s.Of(s.Position(s.Absolute), s.Top(48), s.Left(12), s.Right(12))
+						}
+						if remote.desktop.open {
+							return s.Of(s.Position(s.Absolute), s.Bottom(6), s.Left(12), s.Right(12))
+						}
+						if stage.Get().Height < 150 {
+							return s.Of(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0), s.ZIndex(1))
+						}
+						return s.Of(s.Width(s.Fill), s.Height(68), s.NoShrink(true))
+					}))
+				})
+			} else {
+				remote.captionBar()
+			}
+		})
 	})
 }
 
@@ -792,7 +826,7 @@ func (remote *app) hostBar() {
 			label = "体感指向 · 开"
 		}
 		button(label, remote.toggleMotion)
-		button("一键校准", func() { remote.motion.calibrate(); remote.pad.haptic.Selection(); remote.paint() }).Disabled(!remote.motion.enabled)
+		button("一键校准", func() { remote.motion.calibrate(); remote.pad.haptic.Selection(); remote.padLoop.Start() }).Disabled(!remote.motion.enabled)
 	})
 }
 
@@ -819,218 +853,6 @@ func (remote *app) appsBar() {
 	})
 }
 
-func (remote *app) actions() {
-	key := func(title, name string, modifiers ...string) {
-		button(title, func() {
-			remote.pad.send(command{Type: "key", Key: name, Modifiers: modifiers})
-			remote.pad.haptic.Light()
-		})
-	}
-	kbdKey := func(title, name string) ui.Element {
-		return button(title, func() {
-			mods := remote.activeModifiers()
-			remote.pad.send(command{Type: "key", Key: name, Modifiers: mods})
-			remote.pad.haptic.Selection()
-			remote.consumeOnceModifiers()
-		}).Style(s.Height(34))
-	}
-	toggleIcon := func(name, icon string) ui.Element {
-		btn := ui.Box().Role(ui.RoleButton).Label(name).OnClick(func() {
-			if remote.tools == name {
-				remote.setTools("")
-			} else {
-				remote.setTools(name)
-			}
-			remote.pad.haptic.Selection()
-		}).Style(
-			s.Height(44), s.Grow(1), s.Basis(0),
-			s.Background(s.Palette.Surface), s.Radius(15),
-			s.Align(s.Center), s.Justify(s.Center),
-		)
-		btn.Style(s.Dynamic(func() s.Attr {
-			if remote.toolsSig.Get() == name {
-				return s.Background(accent)
-			}
-			return s.Of()
-		}))
-		btn.Draw(func(painter *ui.Painter, rect ui.Rect) {
-			fg := s.Palette.Text
-			if remote.tools == name {
-				fg = s.RGB(255, 255, 255)
-			}
-			drawIcon(painter, rect, icon, fg)
-		})
-		return btn
-	}
-	type toolsView struct {
-		tool         string
-		transferring bool
-		mods         [4]string
-	}
-	watch(remote, func() toolsView {
-		v := toolsView{tool: remote.toolsSig.Get()}
-		if v.tool == "传图/文件" {
-			v.transferring = remote.stopTransfer != nil
-		}
-		if v.tool == "⌨" {
-			for i, m := range modifierOrder {
-				v.mods[i] = remote.modifierState(m)
-			}
-		}
-		return v
-	}, func() {
-		activeTool := remote.tools
-		switch activeTool {
-		case "桌面":
-			row(func() {
-				key("⌃←", "left", "ctrl")
-				key("⌃↑", "up", "ctrl")
-				key("⌃→", "right", "ctrl")
-				iconButton("✕", "close", s.Palette.TextMuted, func() { remote.setTools(""); remote.pad.haptic.Selection() }).Style(s.Basis(44), s.Grow(0))
-			})
-		case "传图/文件":
-			row(func() {
-				if remote.stopTransfer != nil {
-					button("取消发送", func() { remote.finishTransfer(""); remote.refresh() })
-					return
-				}
-				ui.Row().Role(ui.RoleButton).Label("相册").OnClick(func() { remote.transfer(true) }).Style(
-					s.Height(44), s.Grow(1), s.Basis(0), s.Gap(8), s.Background(s.Palette.Surface), s.Radius(15), s.Align(s.Center), s.Justify(s.Center),
-				).Children(func() {
-					ui.Box().Style(s.Width(20), s.Height(20)).Draw(func(p *ui.Painter, r ui.Rect) { drawIcon(p, r, "photo", s.Palette.Text) })
-					ui.Text("相册").Style(s.FontSize(14), s.FontWeight(s.Semibold))
-				})
-				ui.Row().Role(ui.RoleButton).Label("文件").OnClick(func() { remote.transfer(false) }).Style(
-					s.Height(44), s.Grow(1), s.Basis(0), s.Gap(8), s.Background(s.Palette.Surface), s.Radius(15), s.Align(s.Center), s.Justify(s.Center),
-				).Children(func() {
-					ui.Box().Style(s.Width(20), s.Height(20)).Draw(func(p *ui.Painter, r ui.Rect) { drawIcon(p, r, "folder", s.Palette.Text) })
-					ui.Text("文件").Style(s.FontSize(14), s.FontWeight(s.Semibold))
-				})
-				iconButton("返回键盘", "back", s.Palette.TextMuted, func() { remote.setTools("⌨"); remote.pad.haptic.Selection() }).Style(s.Basis(44), s.Grow(0))
-			})
-		case "删除":
-			row(func() {
-				remote.repeatKeyButton("del-word", "删词", "backspace", false, "opt")
-				remote.repeatKeyButton("del-line", "删行", "backspace", false, "cmd")
-				remote.repeatKeyButton("del-fwd", "⌦", "delete", false)
-				button("清空", func() {
-					remote.lastActivity = remote.now()
-					remote.pad.send(command{Type: "key", Key: "a", Modifiers: []string{"cmd"}})
-					remote.pad.send(command{Type: "key", Key: "backspace"})
-					remote.pad.haptic.Medium()
-				}).Style(s.TextColor(s.Hex("#dc2626")))
-				iconButton("✕", "close", s.Palette.TextMuted, func() { remote.setTools(""); remote.pad.haptic.Selection() }).Style(s.Basis(44), s.Grow(0))
-			})
-		case "音量":
-			row(func() {
-				mediaItems := []struct{ label, icon, action string }{
-					{"⏯", "play-pause", "play-pause"},
-					{"🔉", "vol-down", "vol-down"},
-					{"🔊", "vol-up", "vol-up"},
-					{"🔇", "vol-mute", "mute"},
-				}
-				for _, item := range mediaItems {
-					act := item.action
-					iconButton(item.label, item.icon, s.Palette.Text, func() {
-						remote.pad.send(command{Type: "media", Action: act})
-						remote.pad.haptic.Selection()
-					})
-				}
-				iconButton("✕", "close", s.Palette.TextMuted, func() { remote.setTools(""); remote.pad.haptic.Selection() }).Style(s.Basis(44), s.Grow(0))
-			})
-		case "⌨":
-			row(func() {
-				for _, item := range []struct{ label, mod string }{{"⌘", "cmd"}, {"⌥", "opt"}, {"⌃", "ctrl"}, {"⇧", "shift"}} {
-					m := item.mod
-					st := remote.modifierState(m)
-					title := item.label
-					if st == "locked" {
-						title += "·"
-					}
-					btn := ui.Box().Role(ui.RoleButton).Label(item.label).OnClick(func() { remote.tapModifier(m) }).Style(
-						s.Height(34), s.Grow(1), s.Basis(0), s.Background(s.Palette.Surface),
-						s.Radius(11), s.Align(s.Center), s.Justify(s.Center),
-						s.FontSize(15), s.FontWeight(s.Semibold), s.TextAlign(s.Center), s.LineHeight(1.15),
-					)
-					if st == "locked" {
-						btn.Style(s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
-					} else if st == "once" {
-						btn.Style(s.Background(accent.Alpha(0.28)), s.TextColor(accent))
-					}
-					btn.Children(func() {
-						ui.Text(title).Style(s.MaxLines(1), s.TextAlign(s.Center))
-					})
-				}
-				kbdKey("Tab", "tab").Style(s.Height(34), s.FontSize(13))
-				kbdKey("←", "left").Style(s.Height(34))
-				kbdKey("↑", "up").Style(s.Height(34))
-				kbdKey("↓", "down").Style(s.Height(34))
-				kbdKey("→", "right").Style(s.Height(34))
-			})
-			send := remote.sendKeyboard
-			// Sculpted irregular multiline composer with bottom-right carved 📎 + ↑ dock.
-			ui.Box().Style(
-				s.Width(s.Fill), s.Gap(4),
-				s.Background(s.Palette.Surface), s.Radius(22, 22, 24, 22),
-				s.Padding(6, 0, 0, 10), s.NoShrink(true),
-			).Children(func() {
-				ui.TextArea(remote.text).Lines(3, 5).Placeholder("输入文字，或配合上方 ⌘⌥⌃⇧ 发送快捷键…").OnChange(func() { remote.lastActivity = remote.now() }).Label("文字").Style(
-					s.Width(s.Fill), s.MinHeight(58), s.MaxHeight(94), s.Background(s.Transparent), s.BorderWidth(0), s.FontSize(15),
-				)
-				ui.Row().Style(
-					s.AlignSelf(s.End), s.NoShrink(true),
-					s.Gap(6), s.Padding(6, 0, 0, 8), s.Background(s.Palette.Background), s.Radius(22, 0, 0, 0), s.Align(s.Center),
-				).Children(func() {
-					iconButton("传图/文件", "paperclip", s.Palette.Text, func() {
-						remote.setTools("传图/文件")
-						remote.pad.haptic.Selection()
-					}).Style(s.Width(48), s.Height(48), s.Basis(48), s.Grow(0), s.Radius(24), s.Background(s.Palette.Surface))
-					iconButton("发送", "send", s.RGB(255, 255, 255), send).Style(s.Width(48), s.Height(48), s.Basis(48), s.Grow(0), s.Radius(24), s.Background(accent))
-				})
-			})
-		}
-	})
-	row(func() {
-		toggleIcon("桌面", "spaces")
-		toggleIcon("音量", "volume")
-		remote.backspaceButton()
-		key("Esc", "escape")
-		iconButton("⌘Z", "undo", s.Palette.Text, func() {
-			remote.pad.send(command{Type: "key", Key: "z", Modifiers: []string{"cmd"}})
-			remote.pad.haptic.Light()
-		})
-		toggleIcon("⌨", "keyboard")
-	})
-	row(func() {
-		watch(remote, remote.voiceControls, func() {
-			state := remote.voiceControls()
-			if state.recording {
-				iconButton("取消", "close", s.Palette.Text, func() { remote.stopVoice("cancel") }).Style(s.Height(58), s.Radius(20))
-				iconButton("停止", "stop", s.Hex("#dc2626"), func() { remote.stopVoice("stop") }).Style(s.Height(58), s.Radius(20), s.Grow(1.4))
-			} else if state.starting {
-				button("取消录音", func() { remote.stopVoice("cancel") }).Style(s.Height(58), s.Radius(20))
-			} else if state.skip {
-				primary("跳过润色", func() {
-					remote.pad.send(command{Type: "dictation", Action: "skip-polish"})
-					remote.pad.haptic.Success()
-				})
-			} else {
-				ui.Row().Role(ui.RoleButton).Label("语音输入").Disabled(state.busy).OnClick(remote.startVoice).Style(
-					s.Grow(1), s.Basis(0), s.Height(62), s.Gap(8),
-					s.Background(accent), s.Radius(21), s.Align(s.Center), s.Justify(s.Center),
-				).Children(func() {
-					ui.Box().Style(s.Width(20), s.Height(20)).Draw(func(p *ui.Painter, r ui.Rect) { drawIcon(p, r, "mic", s.RGB(255, 255, 255)) })
-					ui.Text("语音输入").Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(s.RGB(255, 255, 255)), s.LineHeight(1.15))
-				})
-			}
-		})
-		iconButton("回车", "enter", s.Palette.Text, func() {
-			remote.pad.send(command{Type: "key", Key: "enter"})
-			remote.pad.haptic.Success()
-		}).Style(s.Height(62), s.Radius(21))
-	})
-}
-
 func (remote *app) backspaceButton() {
 	remote.repeatKeyButton("main-backspace", "⌫", "backspace", true)
 }
@@ -1046,6 +868,7 @@ func (remote *app) repeatKeyButton(id, title, key string, openDeleteTools bool, 
 		btn.Style(s.FontSize(18))
 	}
 	if openDeleteTools {
+		btn.Style(s.MinWidth(34), s.Height(34), s.Radius(10))
 		btn.Style(s.Dynamic(func() s.Attr {
 			if remote.toolsSig.Get() == "删除" {
 				return s.Background(accent)
@@ -1082,8 +905,12 @@ func (remote *app) repeatKeyButton(id, title, key string, openDeleteTools bool, 
 		switch input.Kind {
 		case ui.PointerPress:
 			remote.repeatPointer = id
+			if openDeleteTools {
+				mods = remote.activeModifiers()
+			}
 			remote.pressRepeatKey(context.Now(), id, key, mods...)
 			if openDeleteTools {
+				remote.consumeOnceModifiers()
 				// toolsSig only updates the sub-row above, never unmounting this button.
 				remote.setTools("删除")
 			}
@@ -1101,8 +928,12 @@ func (remote *app) repeatKeyButton(id, title, key string, openDeleteTools bool, 
 			remote.repeatPointer = ""
 			return
 		}
+		if openDeleteTools {
+			mods = remote.activeModifiers()
+		}
 		remote.sendRepeatKey(key, mods, 1)
 		if openDeleteTools {
+			remote.consumeOnceModifiers()
 			remote.setTools("删除")
 		}
 	})
@@ -1112,19 +943,26 @@ func (remote *app) trackpad() {
 	context := ui.Current()
 	pad := &remote.pad
 	if remote.prefs.EdgeArrowsEnabled {
-		watch(remote, func() bool { return pad.directions }, func() {
-			label := "方向键 · 暂停"
-			if pad.directions {
-				label = "方向键 · 开"
-			}
-			row(func() {
-				button(label, func() { pad.directions = !pad.directions; remote.refresh(); remote.paint() }).Style(s.Height(26), s.Basis(98), s.Grow(0), s.FontSize(12))
+		ui.Show(func() bool { return !remote.keyboardOpen.Get() }, func() {
+			watch(remote, func() bool { return pad.directions }, func() {
+				label := "方向键 · 暂停"
+				if pad.directions {
+					label = "方向键 · 开"
+				}
+				row(func() {
+					button(label, func() { pad.directions = !pad.directions; remote.refresh(); remote.padLoop.Start() }).Style(s.Height(26), s.Basis(98), s.Grow(0), s.FontSize(12))
+				})
 			})
 		})
 	}
 	arrowAlpha := float32(.26)
 	var lastFrame time.Time
-	area := ui.Box().Label("触控板").Style(s.Width(s.Fill), s.Grow(1), s.Basis(0), s.Radius(28), s.Background(s.Palette.Surface), s.Overflow(s.Clip))
+	area := ui.Box().KeepFocus().Label("触控板").Style(s.Width(s.Fill), s.Grow(1), s.Basis(0), s.Radius(28), s.Dynamic(func() s.Attr {
+		if context.Theme().Dark {
+			return s.Background(s.Palette.Surface)
+		}
+		return s.Background(s.Hex("#FFFFFF"))
+	}), s.Overflow(s.Clip))
 	loop := ui.OnFrame(func(frame ui.Frame) bool {
 		more := pad.frame(frame.Now)
 		if pad.directions {
@@ -1160,9 +998,11 @@ func (remote *app) trackpad() {
 		area.Repaint()
 		return more || remote.edge != ""
 	})
-	remote.paint = func() { loop.Start(); area.Repaint() }
+	remote.padLoop = loop
 	ui.OnCleanup(func() {
-		remote.paint = nil
+		if remote.padLoop == loop {
+			remote.padLoop = nil
+		}
 		pad.release(context.Now(), true)
 		pad.velocity = point{}
 		pad.released = time.Time{}
@@ -1192,14 +1032,14 @@ func (remote *app) trackpad() {
 		case ui.PointerCancel:
 			pad.release(now, true)
 		}
-		remote.paint()
+		remote.padLoop.Start()
 	})
 	area.Draw(func(painter *ui.Painter, rect ui.Rect) {
 		usableW := max(float32(1), rect.W-padEdgeWidth)
 		center := ui.Point{X: rect.X + usableW/2, Y: rect.Y + rect.H/2}
 
 		ink := s.Palette.TextMuted
-		if pad.directions {
+		if pad.directions && rect.H >= 140 {
 			highlightedDir := pad.activeDir
 			if highlightedDir == "" {
 				highlightedDir = pad.flashDir
@@ -1229,7 +1069,8 @@ func (remote *app) trackpad() {
 			painter.Fill(ui.Rect{X: edgeRect.X + edgeW/2 - 2.5, Y: center.Y - barH/2, W: 5, H: barH}, accent.Alpha(0.78+0.22*t), 2.5)
 		} else {
 			painter.Fill(ui.Rect{X: rect.X + rect.W - padEdgeWidth, Y: rect.Y + 14, W: 1, H: rect.H - 28}, ink.Alpha(.18), 0.5)
-			painter.Fill(ui.Rect{X: rect.X + rect.W - padEdgeWidth/2 - 2, Y: center.Y - 46, W: 4, H: 92}, ink.Alpha(.34), 2)
+			barHeight := min(float32(92), max(0, rect.H-28))
+			painter.Fill(ui.Rect{X: rect.X + rect.W - padEdgeWidth/2 - 2, Y: center.Y - barHeight/2, W: 4, H: barHeight}, ink.Alpha(.34), 2)
 		}
 		hud := ""
 		if pad.dragging {
@@ -1251,7 +1092,7 @@ func (remote *app) trackpad() {
 			}
 		} else if pad.velocity.length() > 0 {
 			painter.FillPath(new(ui.Path).Circle(center.X, center.Y, 8), accent)
-		} else if !pad.switching && hud == "" && rect.H > 140 && !pad.directions {
+		} else if !pad.switching && hud == "" && rect.H >= 120 && !pad.directions {
 			text := "滑动移鼠标 · 轻点左键 · 长按切 App · 右缘滚动"
 			hint := context.ShapeText(text, s.Of(s.FontSize(11), s.TextAlign(s.Center), s.MaxLines(1)), usableW-24)
 			painter.Text(hint, rect.X+(usableW-hint.Width)/2, rect.Y+rect.H-hint.Height-10, ink.Alpha(.55))
@@ -1311,28 +1152,7 @@ func (remote *app) trackpad() {
 	})
 }
 
-func (remote *app) sendKeyboard() {
-	raw := strings.ReplaceAll(remote.text.Peek(), "\x00", "")
-	activeMods := remote.activeModifiers()
-	if len(activeMods) > 0 && len([]rune(raw)) == 1 {
-		ch := strings.ToLower(raw)
-		remote.pad.send(command{Type: "key", Key: ch, Modifiers: activeMods})
-		remote.text.Set("")
-		remote.pad.haptic.Success()
-		remote.consumeOnceModifiers()
-		return
-	}
-	text := []rune(raw)
-	for len(text) > 0 {
-		count := min(len(text), 512)
-		remote.pad.send(command{Type: "text", Text: string(text[:count])})
-		text = text[count:]
-	}
-	remote.text.Set("")
-	remote.pad.haptic.Success()
-}
-
-func (a *app) desktopViewport(full bool) {
+func (a *app) desktopViewport(full bool, stage ui.Reader[ui.Size]) {
 	ctx := ui.Current()
 	size := ctx.Size()
 	v := &a.desktop
@@ -1341,7 +1161,15 @@ func (a *app) desktopViewport(full bool) {
 	if full {
 		box.Style(s.Height(s.Fill))
 	} else {
-		box.Style(s.Radius(17), s.Dynamic(func() s.Attr { return s.Height(s.Percent(100 * ratio.Get())) }))
+		box.Style(s.Radius(17), s.Dynamic(func() s.Attr {
+			if a.keyboardOpen.Get() {
+				if stage.Get().Height < 220 {
+					return s.Height(s.Fill)
+				}
+				return s.Of(s.Height(145), s.NoShrink(true))
+			}
+			return s.Height(s.Percent(100 * ratio.Get()))
+		}))
 	}
 	box.Children(func() {
 		controls := ui.NewSignal(float32(1))
@@ -1369,9 +1197,14 @@ func (a *app) desktopViewport(full bool) {
 			a.screenZoom("zoom", z)
 			reveal()
 		}
-		area := ui.Box().Label("桌面画面").Style(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Bottom(0), s.Right(0))
-		v.repaint = func() { area.Repaint() }
-		ui.OnCleanup(func() { v.repaint = nil; v.touching = false })
+		area := ui.Box().KeepFocus().Label("桌面画面").Style(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Bottom(0), s.Right(0))
+		v.surface = &area
+		ui.OnCleanup(func() {
+			if v.surface == &area {
+				v.surface = nil
+				v.touching = false
+			}
+		})
 		area.Draw(func(p *ui.Painter, r ui.Rect) {
 			if v.bitmap == nil {
 				return
@@ -1443,7 +1276,7 @@ func (a *app) desktopViewport(full bool) {
 				button("重试", a.startScreen).Style(s.Grow(0), s.Basis(36), s.Width(88))
 			})
 		})
-		a.captionSlot()
+		a.captionSlot(stage)
 		if full {
 			a.screenCapsule()
 			return
@@ -1464,14 +1297,19 @@ func (a *app) desktopViewport(full bool) {
 				})
 				button("跟随", func() { zoom(2.2) }).Style(s.Height(34), s.Basis(54), s.Grow(0))
 				ui.Box().Style(s.Grow(1))
-				button("全屏", func() { v.full = true; v.exitLandscape = false; a.refresh() }).Style(s.Height(34), s.Basis(54), s.Grow(0))
+				button("全屏", func() { a.dismissKeyboard(); v.full = true; v.exitLandscape = false; a.refresh() }).Style(s.Height(34), s.Basis(54), s.Grow(0))
 				iconButton("关闭桌面", "close", s.Palette.Text, a.closeScreen).Style(s.Height(34), s.Basis(36), s.Grow(0))
 			})
 		})
 	})
 	if !full {
 		var y, start float32
-		ui.Box().Label("调整画面高度").Style(s.Width(s.Fill), s.Height(12), s.Align(s.Center), s.Justify(s.Center)).OnPointer(func(e ui.PointerEvent) {
+		ui.Box().Label("调整画面高度").Style(s.Dynamic(func() s.Attr {
+			if a.keyboardOpen.Get() {
+				return s.Height(0)
+			}
+			return s.Height(12)
+		}), s.Width(s.Fill), s.Overflow(s.Clip), s.Align(s.Center), s.Justify(s.Center)).OnPointer(func(e ui.PointerEvent) {
 			switch e.Kind {
 			case ui.PointerPress:
 				y = e.Window.Y
@@ -1487,9 +1325,11 @@ func (a *app) fullscreenPad(area ui.Element) {
 	pad := &a.pad
 	ctx := ui.Current()
 	loop := ui.OnFrame(func(frame ui.Frame) bool { return pad.frame(frame.Now) })
-	a.paint = loop.Start
+	a.padLoop = loop
 	ui.OnCleanup(func() {
-		a.paint = nil
+		if a.padLoop == loop {
+			a.padLoop = nil
+		}
 		pad.release(ctx.Now(), true)
 		pad.released = time.Time{}
 		pad.velocity = point{}
@@ -1497,12 +1337,14 @@ func (a *app) fullscreenPad(area ui.Element) {
 	})
 	area.OnPointer(func(e ui.PointerEvent) {
 		now := ctx.Now()
+		a.lastActivity = now
 		if !a.hasControl() || a.reconnecting || now.Before(a.suppressUntil) || a.desktop.blockScroll(now) {
 			return
 		}
 		pos := point{float64(e.X), float64(e.Y)}
 		switch e.Kind {
 		case ui.PointerPress:
+			a.setTools("")
 			bounds := area.Bounds()
 			pad.size = point{float64(bounds.W), float64(bounds.H)}
 			pad.press(pos, now)
@@ -1521,44 +1363,35 @@ func (a *app) fullscreenPad(area ui.Element) {
 
 func (a *app) screenCapsule() {
 	size := ui.Current().Size()
-	left, collapsed, keyboard := ui.NewSignal(false), ui.NewSignal(false), ui.NewSignal(false)
-	ink := s.Hex("#ffffff")
-	ui.Column().Style(s.Position(s.Absolute), s.Padding(5), s.Gap(5), s.Radius(25), s.Background(s.Hex("#101829").Alpha(.78)), s.Dynamic(func() s.Attr {
+	left, collapsed := ui.NewSignal(false), ui.NewSignal(false)
+	// Retain the draggable handle. Sliding the controls out of view keeps
+	// the same editor mounted while the desktop occupies the whole screen.
+	ui.Row().KeepFocus().Style(s.Position(s.Absolute), s.Top(6), s.Background(s.Hex("#101829").Alpha(.8)), s.Radius(20), s.Dynamic(func() s.Attr {
 		if left.Get() {
 			return s.Left(8)
 		}
 		return s.Right(8)
 	})).Children(func() {
-		ui.Box().Role(ui.RoleButton).Label("收起或展开浮控").OnClick(func() { collapsed.Set(!collapsed.Peek()) }).OnPointer(func(e ui.PointerEvent) {
+		ui.Box().Role(ui.RoleButton).Label("收起或展开浮控").OnClick(func() {
+			if !a.keyboardOpen.Peek() {
+				collapsed.Set(!collapsed.Peek())
+			}
+		}).OnPointer(func(e ui.PointerEvent) {
 			if e.Kind == ui.PointerMove {
 				left.Set(e.Window.X < size.Get().Width/2)
 			}
-		}).Style(s.Width(40), s.Height(24), s.Align(s.Center), s.Justify(s.Center)).Children(func() { ui.Text("●").Style(s.TextColor(ink)) })
-		ui.Show(func() bool { return !collapsed.Get() }, func() {
-			key := func(label, icon string, fn func()) {
-				iconButton(label, icon, ink, fn).Style(s.Width(40), s.Basis(40), s.Grow(0), s.Background(s.Transparent))
-			}
-			watch(a, a.voiceControls, func() {
-				state := a.voiceControls()
-				if state.recording || state.starting {
-					key("停止", "stop", func() { a.stopVoice("stop") })
-				} else {
-					key("语音输入", "mic", a.startVoice)
-				}
-			})
-			key("回车", "enter", func() { a.pad.send(command{Type: "key", Key: "enter"}) })
-			key("键盘", "keyboard", func() { keyboard.Set(!keyboard.Peek()) })
-			key("退出全屏", "back", func() {
-				a.desktop.full = false
-				a.desktop.exitLandscape = size.Get().Width > size.Get().Height
-				a.refresh()
-			})
-		})
+		}).Style(s.Width(40), s.Height(40), s.Align(s.Center), s.Justify(s.Center)).Children(func() { ui.Text("●").Style(s.TextColor(s.Hex("#ffffff"))) })
+		iconButton("退出全屏", "back", s.Hex("#ffffff"), func() {
+			a.dismissKeyboard()
+			a.desktop.full = false
+			a.desktop.exitLandscape = size.Get().Width > size.Get().Height
+			a.refresh()
+		}).Style(s.Width(40), s.Basis(40), s.Height(40), s.Grow(0), s.Background(s.Transparent))
 	})
-	ui.Show(keyboard.Get, func() {
-		ui.Row().Style(s.Position(s.Absolute), s.Left(68), s.Right(68), s.Bottom(8), s.Gap(6)).Children(func() {
-			ui.TextArea(a.text).Lines(1, 2).Label("文字").Style(s.Grow(1), s.Basis(0), s.Background(s.Palette.Surface))
-			iconButton("发送", "send", ink, a.sendKeyboard).Style(s.Basis(44), s.Grow(0), s.Background(accent))
-		})
-	})
+	ui.Column().Style(s.Position(s.Absolute), s.Left(10), s.Right(10), s.Bottom(6), s.Gap(4), s.Dynamic(func() s.Attr {
+		if collapsed.Get() && !a.keyboardOpen.Get() {
+			return s.Translate(0, size.Get().Height)
+		}
+		return s.Of()
+	})).Children(a.actions)
 }

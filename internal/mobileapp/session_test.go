@@ -235,8 +235,8 @@ func TestPowerFollowsSessionNotBlackout(t *testing.T) {
 
 func TestFileResultMatchesTransfer(t *testing.T) {
 	view := render(t, nil)
-	view.click("⌨")
-	view.click("传图/文件")
+	view.click("展开键盘")
+	view.click("传图或文件")
 	view.bounds("相册")
 	view.bounds("文件")
 	ctx, cancel := context.WithCancel(t.Context())
@@ -421,14 +421,14 @@ func TestMobileWebParityAppsModifiersAndAutoCollapse(t *testing.T) {
 	}
 
 	// Virtual keyboard supports single-tap once modifier (auto-consumed) and double-tap locked modifier.
-	view.click("⌨")
+	view.click("展开键盘")
 	view.click("⌘")
 	if view.remote.modifierState("cmd") != "once" {
 		t.Fatalf("expected cmd=once after single tap, got %q", view.remote.modifierState("cmd"))
 	}
 	view.click("文字")
 	view.Type("K")
-	view.click("发送")
+	view.Frame()
 	if last := view.last(); last.Type != "key" || last.Key != "k" || !slices.Equal(last.Modifiers, []string{"cmd"}) {
 		t.Fatalf("expected cmd+k combo, got %+v", last)
 	}
@@ -474,7 +474,7 @@ func TestMobileWebParityAppsModifiersAndAutoCollapse(t *testing.T) {
 	if view.HasText("立即上屏") || view.HasText("⚡立即上屏") {
 		t.Fatal("listening caption should not offer quick commit")
 	}
-	view.click("停止")
+	view.click("停止听写")
 	if view.last().Type != "dictation" || view.last().Action != "stop" {
 		t.Fatalf("expected dictation stop, got %+v", view.last())
 	}
@@ -484,6 +484,7 @@ func TestMobileWebParityAppsModifiersAndAutoCollapse(t *testing.T) {
 	}
 
 	// Touching the trackpad auto-collapses any open secondary tool tray.
+	view.click("收起键盘")
 	view.click("桌面")
 	if view.remote.tools != "桌面" {
 		t.Fatalf("expected 桌面 tray open, got %q", view.remote.tools)
@@ -567,7 +568,7 @@ func TestVoiceWaitsForMicAndHonorsCancel(t *testing.T) {
 }
 
 func TestDesktopVoiceActions(t *testing.T) {
-	for label, action := range map[string]string{"停止": "stop", "取消": "cancel"} {
+	for label, action := range map[string]string{"停止听写": "stop", "取消听写": "cancel"} {
 		t.Run(action, func(t *testing.T) {
 			v := render(t, nil)
 			for range 2 {
@@ -592,7 +593,7 @@ func TestPhoneStartDesktopFinish(t *testing.T) {
 			}
 			v.remote.receive(event{Type: "caption", Phase: phase})
 			v.Frame()
-			if _, ok := v.Find("停止"); ok {
+			if _, ok := v.Find("停止听写"); ok {
 				t.Fatal("still recording", phase)
 			}
 			v.remote.startVoice()
@@ -631,17 +632,17 @@ func TestVoiceSendFailureAndRejection(t *testing.T) {
 	v.click("语音输入")
 	v.bounds("语音输入")
 	v.message(`{"type":"caption","phase":"listening"}`)
-	v.click("停止")
-	v.bounds("停止")
+	v.click("停止听写")
+	v.bounds("停止听写")
 	v.remote.pad.send = v.recorder.send
-	v.click("停止")
+	v.click("停止听写")
 	v.message(`{"type":"caption","phase":"listening"}`)
 	v.remote.stopVoice("stop")
 	if len(v.messages) != 1 {
 		t.Fatal(v.messages)
 	}
 	v.message(`{"type":"caption","phase":"listening","rejectedAction":"stop"}`)
-	v.click("取消")
+	v.click("取消听写")
 	if len(v.messages) != 2 || v.last().Action != "cancel" {
 		t.Fatal(v.messages)
 	}
@@ -657,7 +658,7 @@ func TestVoiceControlLossAndReconnect(t *testing.T) {
 	}
 	v.message(`{"type":"control-state","isController":true}`)
 	v.message(`{"type":"caption","phase":"listening"}`)
-	v.bounds("停止")
+	v.bounds("停止听写")
 	v.remote.resetPeer()
 	if v.remote.voiceControls() != (voiceView{}) {
 		t.Fatal("stale recording after reset")

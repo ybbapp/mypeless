@@ -24,6 +24,8 @@ type app struct {
 	link, text                            *ui.Signal[string]
 	revision                              *ui.Signal[int]
 	toolsSig                              *ui.Signal[string]
+	keyboardOpen                          *ui.Signal[bool]
+	editor                                *ui.TextAreaElement
 	pad                                   pad
 	motion                                pointing
 	stopSensors                           func()
@@ -55,13 +57,13 @@ type app struct {
 	micDone                               <-chan struct{}
 	backgrounded                          bool
 	micCancel                             context.CancelFunc
-	paint                                 func()
+	padLoop                               *ui.FrameLoop
 	suppressUntil, deadline, lastActivity time.Time
 	control                               event
 	caption                               event
 	captionAnim                           captionState
 	captionTick                           *ui.Signal[int]
-	wakeCaption                           func()
+	captionLoop                           *ui.FrameLoop
 	prefs                                 preferences
 	room                                  pairing
 	retry                                 *time.Timer
@@ -94,10 +96,11 @@ func newApp(haptic HapticDriver, send func(command) bool) *app {
 	return &app{
 		now: time.Now, prefs: prefs, driver: haptic,
 		link: ui.NewSignal(""), text: ui.NewSignal(""), revision: ui.NewSignal(0),
-		routes:      ui.NewSignal(0),
-		toolsSig:    ui.NewSignal(""),
-		captionTick: ui.NewSignal(0),
-		pad:         pad{haptic: haptic, send: send, screen: point{1920, 1080}, invertScroll: !prefs.NaturalScroll, edgeWidth: padEdgeWidth},
+		routes:       ui.NewSignal(0),
+		toolsSig:     ui.NewSignal(""),
+		keyboardOpen: ui.NewSignal(false),
+		captionTick:  ui.NewSignal(0),
+		pad:          pad{haptic: haptic, send: send, screen: point{1920, 1080}, invertScroll: !prefs.NaturalScroll, edgeWidth: padEdgeWidth},
 	}
 }
 
@@ -124,6 +127,7 @@ func Open() {
 	selected, _ := mygo.Secrets.Get("mobile-ime-host")
 	remote.ime.selected = string(selected)
 	remote.window = mygo.NewWindow(mygo.WindowOptions{Title: "Mypeless Remote", Content: ui.View(remote.view)})
+	remote.window.OnBlur(remote.dismissKeyboard)
 	remote.handset = newHandsetMode(remote)
 	remote.ime.updates = make(chan imeUpdate, 1)
 	go remote.writeIME(remote.ime.updates)
@@ -441,13 +445,11 @@ func (remote *app) disconnect() {
 	remote.connected, remote.connecting, remote.settings = false, false, false
 	remote.syncPower()
 	remote.status = ""
-	remote.setTools("")
-	remote.clearModifiers()
-	remote.text.Set("")
 	remote.refresh()
 }
 
 func (remote *app) resetPeer() {
+	remote.dismissKeyboard()
 	remote.closeScreen()
 	remote.desktop = desktopView{}
 	remote.releaseBackspace()
@@ -629,8 +631,8 @@ func (remote *app) receive(message event) {
 			remote.captionAnim.hideAt = now.Add(1500 * time.Millisecond)
 		}
 		remote.bumpCaption()
-		if remote.wakeCaption != nil {
-			remote.wakeCaption()
+		if remote.captionLoop != nil {
+			remote.captionLoop.Start()
 		}
 		if before != remote.voiceControls() {
 			remote.refresh()
@@ -658,6 +660,7 @@ func (remote *app) receive(message event) {
 		}
 	case "cluster-state":
 		if remote.cluster.ActiveHostID != "" && remote.cluster.ActiveHostID != message.ActiveHostID {
+			remote.dismissKeyboard()
 			remote.closeScreen()
 		}
 		arrange(message.Hosts)
@@ -673,6 +676,7 @@ func (remote *app) receive(message event) {
 			remote.lock()
 		}
 	case "cluster-switch":
+		remote.dismissKeyboard()
 		remote.closeScreen()
 		remote.pad.haptic.Light()
 		remote.cluster.ActiveHostID = message.ToHostID
@@ -694,8 +698,8 @@ func (remote *app) receive(message event) {
 		}
 		remote.transition = time.Time{}
 		remote.impact = true
-		if remote.paint != nil {
-			remote.paint()
+		if remote.padLoop != nil {
+			remote.padLoop.Start()
 		}
 	case "apps":
 		if !remote.pad.switching {
@@ -769,8 +773,8 @@ func (remote *app) toggleMotion() {
 				if id := remote.motion.target(remote.cluster.Hosts, remote.cluster.ActiveHostID, reading.Time); id != "" {
 					remote.switchHost(id, "sensor")
 				}
-				if remote.paint != nil {
-					remote.paint()
+				if remote.padLoop != nil {
+					remote.padLoop.Start()
 				}
 			})
 			if err != nil {
@@ -791,6 +795,7 @@ func (remote *app) toggleMotion() {
 
 func (remote *app) switchHost(id, reason string) {
 	if id != "" && id != remote.cluster.ActiveHostID {
+		remote.dismissKeyboard()
 		remote.pad.send(command{Type: "switch-host", HostID: id, Reason: reason})
 	}
 }
@@ -842,15 +847,16 @@ func (remote *app) showCamera(authorized bool) {
 	remote.refresh()
 }
 
-type voiceView struct{ recording, starting, busy, skip bool }
+type voiceView struct{ recording, starting, busy, skip, cancellable bool }
 
 func (remote *app) voiceControls() voiceView {
 	phase := remote.caption.Phase
 	return voiceView{
-		recording: !remote.pendingStop && (remote.pendingStart || phase == "listening"),
-		starting:  remote.starting,
-		busy:      remote.pendingStop || (isCaptionStreaming(phase) && phase != "listening"),
-		skip:      phase == "polishing" && remote.caption.CanSkipPolish,
+		recording:   !remote.pendingStop && (remote.pendingStart || phase == "listening"),
+		starting:    remote.starting,
+		busy:        remote.pendingStop || (isCaptionStreaming(phase) && phase != "listening"),
+		skip:        phase == "polishing" && remote.caption.CanSkipPolish,
+		cancellable: phase == "polishing" || phase == "transcribing",
 	}
 }
 

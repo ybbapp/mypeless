@@ -97,7 +97,28 @@ func drawIcon(painter *ui.Painter, rect ui.Rect, kind string, color s.Color) {
 		painter.StrokePath(arc, 1.9, color)
 		head := new(ui.Path).MoveTo(cx-3, cy-5.8).LineTo(cx-7, cy-2).LineTo(cx-3, cy+1.8)
 		painter.StrokePath(head, 1.9, color)
-	case "keyboard":
+	case "clipboard-paste":
+		painter.Border(ui.Rect{X: cx - 8, Y: cy - 5, W: 11, H: 14}, color, 1.8, 2)
+		painter.StrokePath(new(ui.Path).MoveTo(cx-3, cy-7).QuadTo(cx-3, cy-9, cx-1, cy-9).LineTo(cx+6, cy-9).QuadTo(cx+8, cy-9, cx+8, cy-7).LineTo(cx+8, cy+3).QuadTo(cx+8, cy+5, cx+5, cy+5), 1.8, color)
+		painter.StrokePath(new(ui.Path).MoveTo(cx-2, cy-5).LineTo(cx-2, cy).LineTo(cx+3, cy), 1.8, color)
+	case "skip":
+		for _, x := range []float32{cx - 7, cx} {
+			painter.StrokePath(new(ui.Path).MoveTo(x, cy-6).LineTo(x+6, cy).LineTo(x, cy+6), 2, color)
+		}
+	case "loading":
+		angle := float64(painter.Now().UnixMilli()%900) * 2 * math.Pi / 900
+		arc := new(ui.Path).MoveTo(cx+9*float32(math.Cos(angle)), cy+9*float32(math.Sin(angle)))
+		for range 36 {
+			angle += math.Pi / 24
+			arc.LineTo(cx+9*float32(math.Cos(angle)), cy+9*float32(math.Sin(angle)))
+		}
+		painter.StrokePath(arc, 2, color)
+		painter.RepaintNext()
+	case "keyboard", "keyboard-down":
+		if kind == "keyboard-down" {
+			painter.StrokePath(new(ui.Path).MoveTo(cx-4, cy+6).LineTo(cx, cy+9).LineTo(cx+4, cy+6), 1.8, color)
+			cy -= 3
+		}
 		painter.Border(ui.Rect{X: cx - 9, Y: cy - 6, W: 18, H: 12}, color, 1.8, 2.6)
 		for _, dx := range []float32{-5, -1.7, 1.7, 5} {
 			painter.Fill(ui.Rect{X: cx + dx - 1, Y: cy - 3.2, W: 2, H: 2}, color, 0.7)

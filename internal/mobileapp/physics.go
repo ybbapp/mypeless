@@ -192,7 +192,7 @@ func (pad *pad) coolArrows(now time.Time, duration time.Duration) {
 
 func (pad *pad) direction(pos point) string {
 	w, h := pad.size.x-padEdgeWidth, pad.size.y
-	if pos.x < 0 || pos.y < 0 || pos.x > w || pos.y > h {
+	if h < 140 || pos.x < 0 || pos.y < 0 || pos.x > w || pos.y > h {
 		return ""
 	}
 	if pos.x >= .22*w && pos.x <= .78*w {

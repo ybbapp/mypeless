@@ -100,6 +100,7 @@ func (remote *app) managePower(states <-chan powerState) {
 }
 
 func (remote *app) hide() {
+	remote.dismissKeyboard()
 	remote.backgrounded = true
 	remote.releaseBackspace()
 	if !remote.prefs.KeepAlive {
@@ -148,6 +149,7 @@ func (remote *app) updateControl(message event, now time.Time) {
 		remote.deadline = now.Add(time.Duration(request.RemainingMS) * time.Millisecond)
 	}
 	if !remote.hasControl() {
+		remote.dismissKeyboard()
 		remote.releaseBackspace()
 		remote.pendingStop = false
 		remote.caption = event{}
@@ -208,8 +210,8 @@ func (remote *app) twoFingers(now time.Time, delta point, tap bool) {
 		remote.pad.coolArrows(now, scrollCooldown)
 		remote.pad.twoFingerScrollUntil = now.Add(360 * time.Millisecond)
 	}
-	if remote.paint != nil {
-		remote.paint()
+	if remote.padLoop != nil {
+		remote.padLoop.Start()
 	}
 }
 

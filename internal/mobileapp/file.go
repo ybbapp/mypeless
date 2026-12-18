@@ -213,6 +213,7 @@ func (remote *app) sendDroppedEntry(entry droppedEntry) {
 }
 
 func (remote *app) transfer(photo bool) {
+	remote.dismissKeyboard()
 	if remote.peer == nil || remote.stopTransfer != nil || !remote.hasControl() {
 		return
 	}

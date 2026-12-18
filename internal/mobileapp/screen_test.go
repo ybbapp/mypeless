@@ -85,7 +85,7 @@ func TestScreenSplit(t *testing.T) {
 	if v.last().Key != "enter" {
 		t.Fatal(v.last())
 	}
-	v.click("键盘")
+	v.click("展开键盘")
 	v.bounds("文字")
 	v.click("退出全屏")
 	v.Resize(844, 390)

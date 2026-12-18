@@ -93,7 +93,7 @@ func TestIMESelectionAndPing(t *testing.T) {
 
 func TestMultilineComposerDock(t *testing.T) {
 	view := render(t, nil)
-	view.click("⌨")
+	view.click("展开键盘")
 	view.click("文字")
 	for range 9 {
 		view.Type("一行")
@@ -101,7 +101,7 @@ func TestMultilineComposerDock(t *testing.T) {
 	}
 	view.Type("末尾")
 	view.Frame()
-	field, attach, send := view.bounds("文字"), view.bounds("传图/文件"), view.bounds("发送")
+	field, attach, send := view.bounds("文字"), view.bounds("传图或文件"), view.bounds("发送")
 	if field.Y+field.H > min(attach.Y, send.Y) || attach.X+attach.W > send.X || attach.W < 44 || send.W < 44 || field.H > 94 {
 		t.Fatal(field, attach, send)
 	}
@@ -113,7 +113,7 @@ func TestMultilineComposerDock(t *testing.T) {
 	if view.last().Text != want || view.remote.text.Peek() != "" {
 		t.Fatal(view.messages)
 	}
-	view.click("传图/文件")
+	view.click("传图或文件")
 	if view.remote.tools != "传图/文件" || len(view.messages) != 1 {
 		t.Fatal(view.remote.tools, view.messages)
 	}
