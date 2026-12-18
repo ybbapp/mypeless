@@ -12,6 +12,89 @@ import (
 	"github.com/ybbapp/mypeless/internal/i18n"
 )
 
+const (
+	voiceHoldDelay     = 260 * time.Millisecond
+	voiceCancelDragMin = float32(56)
+)
+
+var voiceWaveWeights = [5]float32{0.45, 0.85, 1.0, 0.78, 0.42}
+
+type composerLayout struct {
+	height         float32
+	cardRadius     float32
+	btnRadius      float32
+	sideSize       float32
+	gap            float32
+	voicePad       float32
+	voiceRowH      float32
+	kbdPadTop      float32
+	kbdPadRight    float32
+	kbdPadBottom   float32
+	kbdPadLeft     float32
+	kbdRowH        float32
+	kbdMarginLeft  float32
+	kbdMarginRight float32
+	kbdMarginBot   float32
+}
+
+func composerMetrics(sz ui.Size) composerLayout {
+	if sz.Height > 0 && sz.Height < 480 {
+		return composerLayout{
+			height:         80,
+			cardRadius:     20,
+			btnRadius:      14,
+			sideSize:       40,
+			gap:            6,
+			voicePad:       6,
+			voiceRowH:      68,
+			kbdPadTop:      8,
+			kbdPadRight:    10,
+			kbdPadBottom:   6,
+			kbdPadLeft:     14,
+			kbdRowH:        40,
+			kbdMarginLeft:  -6,
+			kbdMarginRight: -2,
+			kbdMarginBot:   -2,
+		}
+	}
+	if sz.Width > 0 && sz.Width <= 350 {
+		return composerLayout{
+			height:         90,
+			cardRadius:     26,
+			btnRadius:      18,
+			sideSize:       40,
+			gap:            6,
+			voicePad:       8,
+			voiceRowH:      74,
+			kbdPadTop:      12,
+			kbdPadRight:    8,
+			kbdPadBottom:   8,
+			kbdPadLeft:     12,
+			kbdRowH:        44,
+			kbdMarginLeft:  -6,
+			kbdMarginRight: -2,
+			kbdMarginBot:   -2,
+		}
+	}
+	return composerLayout{
+		height:         94,
+		cardRadius:     26,
+		btnRadius:      16,
+		sideSize:       44,
+		gap:            8,
+		voicePad:       10,
+		voiceRowH:      74,
+		kbdPadTop:      14,
+		kbdPadRight:    10,
+		kbdPadBottom:   10,
+		kbdPadLeft:     16,
+		kbdRowH:        44,
+		kbdMarginLeft:  -8,
+		kbdMarginRight: -2,
+		kbdMarginBot:   -2,
+	}
+}
+
 func composerStrings(ctx *ui.Context) func(string, ...any) string {
 	lang := domain.Language(ctx.Locale())
 	if lang == "" {
@@ -25,6 +108,35 @@ func composerColor(dark bool, night, day string) s.Color {
 		return s.Hex(night)
 	}
 	return s.Hex(day)
+}
+
+func (a *app) composerModeValue() string {
+	if a.composerMode == nil {
+		return "voice"
+	}
+	if mode := a.composerMode.Get(); mode == "keyboard" {
+		return "keyboard"
+	}
+	return "voice"
+}
+
+func (a *app) setComposerMode(mode string, focusInput bool) {
+	if mode != "keyboard" {
+		mode = "voice"
+	}
+	a.setTools("")
+	if mode == "voice" {
+		a.pendingKeyboardFocus = false
+		a.dismissKeyboard()
+		if a.composerMode != nil {
+			a.composerMode.Set("voice")
+		}
+		return
+	}
+	a.pendingKeyboardFocus = focusInput
+	if a.composerMode != nil {
+		a.composerMode.Set("keyboard")
+	}
 }
 
 func (a *app) dismissKeyboard() {
@@ -60,7 +172,7 @@ var modifierGlyphs = []string{"⌘", "⌥", "⌃", "⇧"}
 
 func (a *app) modifierHint() string {
 	a.revision.Get()
-	if !a.keyboardOpen.Get() {
+	if a.composerModeValue() != "keyboard" && !a.keyboardOpen.Get() {
 		return ""
 	}
 	var hint string
@@ -76,7 +188,7 @@ func (a *app) modifierHint() string {
 // multibyte characters and the caret need not be at the end.
 func (a *app) shortcut(previous string) {
 	mods := a.activeModifiers()
-	if len(mods) == 0 || a.editor.Composing() {
+	if len(mods) == 0 || a.editor == nil || a.editor.Composing() {
 		return
 	}
 	text := []rune(a.text.Peek())
@@ -134,10 +246,17 @@ func (a *app) composer() {
 			a.clearModifiers()
 		}
 	})
-	ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Padding(14, 10, 10, 16)).Children(func() {
-		// Hit-test the card's empty margins behind the editor, never its parent.
-		ui.Box().KeepFocus().OnClick(func() { a.lastActivity = ctx.Now() }).Style(s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Left(0), s.Right(0), s.Radius(26), s.BorderWidth(1), s.Dynamic(func() s.Attr {
+	ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Dynamic(func() s.Attr {
+		m := composerMetrics(size.Get())
+		if a.composerModeValue() == "keyboard" {
+			return s.Of(s.MinHeight(m.height), s.Padding(m.kbdPadTop, m.kbdPadRight, m.kbdPadBottom, m.kbdPadLeft))
+		}
+		return s.Of(s.Height(m.height), s.MinHeight(m.height), s.Padding(m.voicePad), s.Justify(s.Center))
+	})).Children(func() {
+		// Hit-test the card's empty margins behind the deck, never its parent.
+		ui.Box().KeepFocus().OnClick(func() { a.lastActivity = ctx.Now() }).Style(s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Left(0), s.Right(0), s.BorderWidth(1), s.Dynamic(func() s.Attr {
 			dark := ctx.Theme().Dark
+			m := composerMetrics(size.Get())
 			border := composerColor(dark, "#F8FAFC", "#0F172A").Alpha(.11)
 			if a.keyboardOpen.Get() {
 				border = accent.Alpha(.42)
@@ -151,132 +270,537 @@ func (a *app) composer() {
 			} else if a.keyboardOpen.Get() {
 				shadow = s.BoxShadow{Spread: 2, Color: accent.Alpha(.05)}
 			}
-			return s.Of(s.Background(composerColor(dark, "#181C24", "#FFFFFF")), s.BorderColor(border), s.Shadow(shadow))
+			return s.Of(s.Radius(m.cardRadius), s.Background(composerColor(dark, "#181C24", "#FFFFFF")), s.BorderColor(border), s.Shadow(shadow))
 		}))
-		editor := ui.TextAreaBase(a.text).Lines(1, 4).Placeholder(func() string {
-			if mods := a.modifierHint(); mods != "" {
-				return t("armed", mods)
-			}
-			return t("hint")
-		})
-		a.editor = editor
-		// DynamicOn mounts the incoming fullscreen view before disposing the
-		// outgoing one. Each editor needs its own focus binding during that swap.
-		focus := ui.NewSignal(false)
-		ui.Watch(focus.Get, func(open, _ bool) {
-			if a.editor == editor {
-				a.keyboardOpen.Set(open)
+		ui.DynamicOn(a.composerModeValue, func(mode string) {
+			if mode == "keyboard" {
+				a.keyboardDeck(send, size, insets)
+			} else {
+				a.voiceDeck(size)
 			}
 		})
-		ui.Watch(a.keyboardOpen.Get, func(open, _ bool) {
-			if !open && a.editor == editor {
-				focus.Set(false)
+	})
+}
+
+func (a *app) voiceDeck(size ui.Reader[ui.Size]) {
+	ctx := ui.Current()
+	t := composerStrings(ctx)
+	cancelArmedSig := ui.NewSignal(false)
+	var (
+		pressing     bool
+		holding      bool
+		cancelArmed  bool
+		pressStarted bool
+		pressTapOnly bool
+		pointerUsed  bool
+		startY       float32
+		holdCancel   func()
+	)
+	stopHoldTimer := func() {
+		if holdCancel != nil {
+			holdCancel()
+			holdCancel = nil
+		}
+	}
+	ui.OnCleanup(stopHoldTimer)
+
+	cancelVoice := func() {
+		if a.voiceControls().recording || a.starting {
+			a.stopVoice("cancel")
+		} else {
+			a.pad.send(command{Type: "dictation", Action: "cancel"})
+		}
+		a.pad.haptic.Light()
+	}
+	sendEnter := func() {
+		if a.pad.send(command{Type: "key", Key: "enter", Modifiers: a.activeModifiers()}) {
+			a.consumeOnceModifiers()
+			a.pad.haptic.Selection()
+		}
+	}
+
+	voiceStateLabel := func() string {
+		a.revision.Get()
+		if cancelArmedSig.Get() {
+			return t("releaseCancel")
+		}
+		state := a.voiceControls()
+		switch {
+		case state.recording || state.starting:
+			return t("stop")
+		case state.skip:
+			return t("skip")
+		case state.busy:
+			if a.caption.Phase == "injecting" {
+				return t("inserting")
 			}
-		})
-		ui.OnCleanup(func() {
-			if a.editor == editor {
-				a.editor = nil
-			}
-		})
-		pasting := false
-		previous := a.text.Peek()
-		ui.Watch(a.text.Get, func(text, _ string) { previous = text })
-		editor.OnChange(func() {
-			a.lastActivity = ctx.Now()
-			if !pasting {
-				a.shortcut(previous)
-			}
-		}).OnSubmit(send).OnTextKey(func(key ui.TextKey) bool {
-			if key.Key == ui.KeyEnter && key.Mods&ui.Ctrl != 0 {
-				send()
-				return true
-			}
-			return false
-		}).Label(t("field")).FocusBind(focus, true).FocusRing(false).Style(s.Width(s.Fill), s.MinHeight(28), s.FontSize(16), s.LineHeight(1.4), s.Dynamic(func() s.Attr {
-			dark := ctx.Theme().Dark
-			limit := float32(92)
+			return t("transcribing")
+		case a.muted:
+			return t("mutedTap")
+		case !a.hasControl():
+			return t("blockedControl")
+		case a.window != nil && !a.micLive && a.connected && !a.reconnecting:
+			return t("blockedMic")
+		default:
+			return t("talk")
+		}
+	}
+
+	ui.Row().KeepFocus().Style(s.Width(s.Fill), s.Align(s.Center), s.Dynamic(func() s.Attr {
+		m := composerMetrics(size.Get())
+		return s.Of(s.Height(m.voiceRowH), s.Gap(m.gap))
+	})).Children(func() {
+		// Left slot: Enter (idle/busy) morphs to soft red Cancel (recording/transcribing/polishing).
+		leftBtn := ui.Box().KeepFocus().Role(ui.RoleButton).Label(func() string {
 			a.revision.Get()
-			if a.desktop.open && a.keyboardOpen.Get() {
-				in := insets.Get()
-				// Reserve the 40+36 header, 36 shortcuts, 66 card chrome,
-				// 12 outer padding/gaps and 132 video even for four lines.
-				const reserved = 40 + 36 + 36 + 66 + 12 + 132
-				limit = max(28, min(limit, size.Get().Height-in.Top-in.Bottom-reserved))
+			state := a.voiceControls()
+			if state.recording || state.starting || state.cancellable {
+				return t("cancel")
 			}
-			return s.Of(s.MaxHeight(limit), s.TextColor(composerColor(dark, "#F1F5F9", "#0F172A")), s.PlaceholderColor(composerColor(dark, "#7C8698", "#94A3B8")))
-		}))
-		notice := ui.NewSignal("")
-		var cancel func()
-		ui.OnCleanup(func() {
+			return t("return")
+		}).OnClick(func() {
+			a.lastActivity = ctx.Now()
+			state := a.voiceControls()
+			if state.recording || state.starting || state.cancellable {
+				cancelVoice()
+				return
+			}
+			sendEnter()
+		}).Style(s.NoShrink(true), s.Pressed(s.Scale(.92)), ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}), s.Dynamic(func() s.Attr {
+			m := composerMetrics(size.Get())
+			return s.Of(s.Width(m.sideSize), s.Height(m.sideSize))
+		})).Draw(func(p *ui.Painter, r ui.Rect) {
+			dark := p.Theme().Dark
+			state := a.voiceControls()
+			if state.recording || state.starting || state.cancellable {
+				red := composerColor(dark, "#FB7185", "#DC2626")
+				bg := red.Alpha(.14)
+				p.Fill(r, bg, r.W/2)
+				drawIcon(p, r, "close", red)
+				return
+			}
+			ink := composerColor(dark, "#9CA3B4", "#64748B")
+			drawIcon(p, r, "enter", ink)
+		})
+		ui.Watch(a.revision.Get, func(_, _ int) { leftBtn.Repaint() })
+
+		// Center slot: primary voice control (tap <260ms toggle, hold >=260ms PTT, drag up >=56dp cancel).
+		centerBtn := ui.Box().KeepFocus().Role(ui.RoleButton).Label(voiceStateLabel).OnPointer(func(e ui.PointerEvent) {
+			a.lastActivity = ctx.Now()
+			switch e.Kind {
+			case ui.PointerPress:
+				pointerUsed = true
+				stopHoldTimer()
+				state := a.voiceControls()
+				if state.busy && !state.skip && !state.recording && !state.starting {
+					pressing = false
+					return
+				}
+				pressing = true
+				holding = false
+				cancelArmed = false
+				pressStarted = false
+				pressTapOnly = state.recording || state.starting || state.skip
+				cancelArmedSig.Set(false)
+				startY = e.Window.Y
+				if !pressTapOnly {
+					holdCancel = ctx.After(voiceHoldDelay, func() {
+						holdCancel = nil
+						if !pressing || holding {
+							return
+						}
+						holding = true
+						if a.muted {
+							a.setMuted(false)
+						}
+						a.startVoice()
+						pressStarted = a.pendingStart || a.starting || a.voiceControls().recording
+					})
+				}
+			case ui.PointerMove:
+				if !pressing || !holding {
+					return
+				}
+				armed := startY-e.Window.Y >= voiceCancelDragMin
+				if armed != cancelArmed {
+					cancelArmed = armed
+					cancelArmedSig.Set(armed)
+					if armed {
+						a.pad.haptic.Selection()
+					}
+				}
+			case ui.PointerRelease:
+				stopHoldTimer()
+				if !pressing {
+					return
+				}
+				wasHolding := holding
+				wasArmed := cancelArmed
+				wasStarted := pressStarted
+				wasTapOnly := pressTapOnly
+				pressing = false
+				holding = false
+				cancelArmed = false
+				pressStarted = false
+				pressTapOnly = false
+				cancelArmedSig.Set(false)
+
+				if wasTapOnly {
+					state := a.voiceControls()
+					switch {
+					case state.recording:
+						a.stopVoice("stop")
+					case state.starting:
+						cancelVoice()
+					case state.skip:
+						a.pad.send(command{Type: "dictation", Action: "skip-polish"})
+						a.pad.haptic.Success()
+					}
+					return
+				}
+				if !wasHolding {
+					if a.muted {
+						a.setMuted(false)
+					}
+					a.startVoice()
+					return
+				}
+				if wasArmed {
+					cancelVoice()
+				} else if wasStarted || a.voiceControls().recording || a.starting {
+					a.stopVoice("stop")
+				}
+			case ui.PointerCancel:
+				stopHoldTimer()
+				wasHolding := holding
+				wasStarted := pressStarted
+				pressing = false
+				holding = false
+				cancelArmed = false
+				pressStarted = false
+				pressTapOnly = false
+				cancelArmedSig.Set(false)
+				if wasHolding && (wasStarted || a.voiceControls().recording || a.starting) {
+					cancelVoice()
+				}
+			}
+		}).OnClick(func() {
+			if pointerUsed {
+				pointerUsed = false
+				return
+			}
+			a.lastActivity = ctx.Now()
+			state := a.voiceControls()
+			switch {
+			case state.recording:
+				a.stopVoice("stop")
+			case state.starting:
+				cancelVoice()
+			case state.skip:
+				a.pad.send(command{Type: "dictation", Action: "skip-polish"})
+				a.pad.haptic.Success()
+			case state.busy:
+				return
+			default:
+				if a.muted {
+					a.setMuted(false)
+				}
+				a.startVoice()
+			}
+		}).Style(
+			s.Grow(1), s.Basis(0), s.Height(s.Fill),
+			s.Pressed(s.Scale(.975)),
+			ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+		).Draw(func(p *ui.Painter, r ui.Rect) {
+			dark := p.Theme().Dark
+			m := composerMetrics(size.Get())
+			radius := m.btnRadius
+			state := a.voiceControls()
+			armed := cancelArmedSig.Peek()
+
+			btnBg := composerColor(dark, "#242B3A", "#EEF2F7")
+			btnBorder := composerColor(dark, "#F8FAFC", "#0F172A").Alpha(.08)
+			if !dark {
+				btnBorder = s.Hex("#0F172A").Alpha(.07)
+			}
+			btnFg := composerColor(dark, "#F1F5F9", "#0F172A")
+			red := composerColor(dark, "#FB7185", "#DC2626")
+			white := s.Hex("#FFFFFF")
+
+			var iconKind, text string
+			showWave := false
+			showStopSquare := false
+			drawBorder := true
+
+			switch {
+			case armed:
+				btnBg = composerColor(dark, "#E11D48", "#DC2626")
+				btnFg = white
+				drawBorder = false
+				iconKind = "close"
+				text = t("releaseCancel")
+			case state.recording || state.starting:
+				btnBg = composerColor(dark, "#10B981", "#059669")
+				btnFg = white
+				drawBorder = false
+				showStopSquare = true
+				showWave = true
+				text = t("listening")
+				// Soft live halo matching the design spec.
+				p.Fill(ui.Rect{X: r.X - 3, Y: r.Y - 3, W: r.W + 6, H: r.H + 6}, btnBg.Alpha(.20), radius+3)
+			case state.skip:
+				btnBg = composerColor(dark, "#818CF8", "#4F46E5")
+				btnFg = white
+				drawBorder = false
+				iconKind = "skip"
+				text = t("skip")
+			case state.busy:
+				iconKind = "loading"
+				if a.caption.Phase == "injecting" {
+					text = t("inserting")
+				} else {
+					text = t("transcribing")
+				}
+			case a.muted:
+				btnBg = red.Alpha(.14)
+				btnBorder = red.Alpha(.28)
+				btnFg = red
+				iconKind = "mic-off"
+				text = t("mutedTap")
+			case !a.hasControl():
+				btnBorder = red.Alpha(.38)
+				btnFg = red
+				iconKind = "mic-off"
+				text = t("blockedControl")
+			case a.window != nil && !a.micLive && a.connected && !a.reconnecting:
+				btnBg = red.Alpha(.12)
+				btnBorder = red.Alpha(.28)
+				btnFg = red
+				iconKind = "mic-off"
+				text = t("blockedMic")
+			default:
+				iconKind = "mic"
+				text = t("talk")
+			}
+
+			p.Fill(r, btnBg, radius)
+			if drawBorder {
+				p.Border(r, btnBorder, 1, radius)
+			}
+
+			font := s.Of(s.FontSize(15), s.FontWeight(s.Semibold), s.MaxLines(1))
+			layout := ctx.ShapeText(text, font, max(24, r.W-56))
+			const iconSize = float32(20)
+			const gap = float32(8)
+			waveW := float32(0)
+			if showWave {
+				waveW = 5*3 + 4*3 + gap
+			}
+			leadW := iconSize
+			if showStopSquare {
+				leadW = 12
+			}
+			totalW := leadW + gap + waveW + layout.Width
+			x := r.X + (r.W-totalW)/2
+			cy := r.Y + r.H/2
+
+			if showStopSquare {
+				p.Fill(ui.Rect{X: x, Y: cy - 6, W: 12, H: 12}, btnFg, 3)
+				x += 12 + gap
+			} else if iconKind != "" {
+				drawIcon(p, ui.Rect{X: x, Y: cy - iconSize/2, W: iconSize, H: iconSize}, iconKind, btnFg)
+				x += iconSize + gap
+			}
+
+			if showWave {
+				level := float32(0)
+				if a.voiceLevel != nil {
+					level = a.voiceLevel.Peek()
+				}
+				nowSec := float64(p.Now().UnixMilli()%60000) / 1000.0
+				for i, w := range voiceWaveWeights {
+					amp := float32(0)
+					if level > 0.01 {
+						shimmer := float32(0.8 + 0.2*math.Sin(nowSec*8.0+float64(i)*1.1))
+						amp = min(1, level*w*shimmer)
+					} else {
+						amp = float32(0.24+0.62*math.Abs(math.Sin(nowSec*4.2+float64(i)*0.78))) * w
+					}
+					bh := 5 + amp*15
+					p.Fill(ui.Rect{X: x + float32(i)*6, Y: cy - bh/2, W: 3, H: bh}, btnFg, 1.5)
+				}
+				x += waveW
+				p.RepaintNext()
+			}
+
+			p.Text(layout, x, cy-layout.Height/2, btnFg)
+		})
+		ui.Watch(a.revision.Get, func(_, _ int) { centerBtn.Repaint() })
+		ui.Watch(cancelArmedSig.Get, func(_, _ bool) { centerBtn.Repaint() })
+		if a.voiceLevel != nil {
+			ui.Watch(a.voiceLevel.Get, func(_, _ float32) { centerBtn.Repaint() })
+		}
+
+		// Right slot: Keyboard toggle button with 7dp draft badge dot.
+		kbdBtn := ui.Box().KeepFocus().Role(ui.RoleButton).Label(t("show")).OnClick(func() {
+			a.lastActivity = ctx.Now()
+			a.pad.haptic.Selection()
+			a.setComposerMode("keyboard", true)
+		}).Style(s.NoShrink(true), s.Pressed(s.Scale(.92)), ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}), s.Dynamic(func() s.Attr {
+			m := composerMetrics(size.Get())
+			return s.Of(s.Width(m.sideSize), s.Height(m.sideSize))
+		})).Draw(func(p *ui.Painter, r ui.Rect) {
+			dark := p.Theme().Dark
+			ink := composerColor(dark, "#9CA3B4", "#64748B")
+			drawIcon(p, r, "keyboard", ink)
+			if a.text.Peek() != "" {
+				cardBg := composerColor(dark, "#181C24", "#FFFFFF")
+				dotColor := composerColor(dark, "#5B8BFF", "#3969E9")
+				cx := r.X + r.W/2 + 9
+				cy := r.Y + r.H/2 - 6
+				p.FillPath(new(ui.Path).Circle(cx, cy, 5), cardBg)
+				p.FillPath(new(ui.Path).Circle(cx, cy, 3.5), dotColor)
+			}
+		})
+		ui.Watch(func() bool { return a.text.Get() != "" }, func(_, _ bool) { kbdBtn.Repaint() })
+	})
+}
+
+func (a *app) keyboardDeck(send func(), size ui.Reader[ui.Size], insets ui.Reader[ui.Insets]) {
+	ctx := ui.Current()
+	t := composerStrings(ctx)
+	editor := ui.TextAreaBase(a.text).Lines(1, 4).Placeholder(func() string {
+		if mods := a.modifierHint(); mods != "" {
+			return t("armed", mods)
+		}
+		return t("hint")
+	})
+	a.editor = editor
+	// DynamicOn mounts the incoming fullscreen view before disposing the
+	// outgoing one. Each editor needs its own focus binding during that swap.
+	wantFocus := a.pendingKeyboardFocus
+	a.pendingKeyboardFocus = false
+	focus := ui.NewSignal(wantFocus)
+	if wantFocus {
+		end := utf8.RuneCountInString(a.text.Peek())
+		editor.SetTextSelection(end, end)
+	}
+	ui.Watch(focus.Get, func(open, _ bool) {
+		if a.editor == editor {
+			a.keyboardOpen.Set(open)
+		}
+	})
+	ui.Watch(a.keyboardOpen.Get, func(open, _ bool) {
+		if !open && a.editor == editor {
+			focus.Set(false)
+		}
+	})
+	ui.OnCleanup(func() {
+		if a.editor == editor {
+			a.editor = nil
+		}
+	})
+	pasting := false
+	previous := a.text.Peek()
+	ui.Watch(a.text.Get, func(text, _ string) { previous = text })
+	editor.OnChange(func() {
+		a.lastActivity = ctx.Now()
+		if !pasting {
+			a.shortcut(previous)
+		}
+	}).OnSubmit(send).OnTextKey(func(key ui.TextKey) bool {
+		if key.Key == ui.KeyEnter && key.Mods&ui.Ctrl != 0 {
+			send()
+			return true
+		}
+		return false
+	}).Label(t("field")).FocusBind(focus, true).FocusRing(false).Style(s.Width(s.Fill), s.MinHeight(28), s.FontSize(16), s.LineHeight(1.4), s.Dynamic(func() s.Attr {
+		dark := ctx.Theme().Dark
+		limit := float32(92)
+		a.revision.Get()
+		if a.desktop.open && a.keyboardOpen.Get() {
+			in := insets.Get()
+			// Reserve the 40+36 header, 36 shortcuts, 66 card chrome,
+			// 12 outer padding/gaps and 132 video even for four lines.
+			const reserved = 40 + 36 + 36 + 66 + 12 + 132
+			limit = max(28, min(limit, size.Get().Height-in.Top-in.Bottom-reserved))
+		}
+		return s.Of(s.MaxHeight(limit), s.TextColor(composerColor(dark, "#F1F5F9", "#0F172A")), s.PlaceholderColor(composerColor(dark, "#7C8698", "#94A3B8")))
+	}))
+	notice := ui.NewSignal("")
+	var cancel func()
+	ui.OnCleanup(func() {
+		if cancel != nil {
+			cancel()
+		}
+	})
+	paste := func() {
+		if editor.Composing() {
+			return
+		}
+		a.pad.haptic.Selection()
+		value := ctx.Clipboard().Text()
+		if value == "" {
+			notice.Set(t("empty"))
 			if cancel != nil {
 				cancel()
 			}
-		})
-		paste := func() {
-			if editor.Composing() {
-				return
+			cancel = ctx.After(1600*time.Millisecond, func() { notice.Set("") })
+			return
+		}
+		start, end := editor.TextSelection()
+		if !editor.Focused() {
+			start = utf8.RuneCountInString(a.text.Peek())
+			end = start
+		}
+		pasting = true
+		editor.ReplaceText(start, end, value)
+		pasting = false
+	}
+	// Extend the 44pt targets 2pt past the 40pt artwork.
+	ui.Row().Style(s.AlignSelf(s.Stretch), s.Align(s.Center), s.Dynamic(func() s.Attr {
+		m := composerMetrics(size.Get())
+		return s.Of(s.Margin(0, m.kbdMarginRight, m.kbdMarginBot, m.kbdMarginLeft), s.Height(m.kbdRowH))
+	})).Children(func() {
+		ui.Box().KeepFocus().Role(ui.RoleButton).Label(func() string {
+			if a.keyboardOpen.Get() {
+				return t("hide")
+			}
+			return t("show")
+		}).OnClick(func() {
+			if a.keyboardOpen.Peek() {
+				a.dismissKeyboard()
+			} else {
+				editor.Focus()
 			}
 			a.pad.haptic.Selection()
-			value := ctx.Clipboard().Text()
-			if value == "" {
-				notice.Set(t("empty"))
-				if cancel != nil {
-					cancel()
-				}
-				cancel = ctx.After(1600*time.Millisecond, func() { notice.Set("") })
+		}).Style(composerTarget()).Draw(func(p *ui.Painter, r ui.Rect) {
+			dark := p.Theme().Dark
+			if !a.keyboardOpen.Get() {
+				drawIcon(p, r, "keyboard", composerColor(dark, "#9CA3B4", "#64748B"))
 				return
 			}
-			start, end := editor.TextSelection()
-			if !editor.Focused() {
-				start = utf8.RuneCountInString(a.text.Peek())
-				end = start
+			bg := accent.Alpha(.11)
+			if dark {
+				bg = s.Hex("#5C8AFF").Alpha(.16)
 			}
-			pasting = true
-			editor.ReplaceText(start, end, value)
-			pasting = false
-		}
-		// Extend the 44pt targets 2pt past the 40pt artwork.
-		ui.Row().Style(s.AlignSelf(s.Stretch), s.Margin(0, -2, -2, -8), s.Height(44), s.Align(s.Center)).Children(func() {
-			ui.Box().KeepFocus().Role(ui.RoleButton).Label(func() string {
-				if a.keyboardOpen.Get() {
-					return t("hide")
-				}
-				return t("show")
-			}).OnClick(func() {
-				if a.keyboardOpen.Peek() {
-					a.dismissKeyboard()
-				} else {
-					editor.Focus()
-				}
-				a.pad.haptic.Selection()
-			}).Style(composerTarget()).Draw(func(p *ui.Painter, r ui.Rect) {
-				dark := p.Theme().Dark
-				if !a.keyboardOpen.Get() {
-					drawIcon(p, r, "keyboard", composerColor(dark, "#9CA3B4", "#64748B"))
-					return
-				}
-				bg := accent.Alpha(.11)
-				if dark {
-					bg = s.Hex("#5C8AFF").Alpha(.16)
-				}
-				p.Fill(ui.Rect{X: r.X + 2, Y: r.Y + 2, W: 40, H: 40}, bg, 12)
-				drawIcon(p, r, "keyboard-down", composerColor(dark, "#7D9EFF", "#3969E9"))
-			})
-			ui.Row().KeepFocus().Style(s.Grow(1), s.Basis(0), s.Height(44), s.Align(s.Center)).Children(func() {
-				ui.DynamicOn(func() bool { return ctx.Theme().Dark }, func(dark bool) {
-					ink := composerColor(dark, "#9CA3B4", "#64748B")
-					composerButton(t("paste"), "clipboard-paste", ink, s.Transparent, paste)
-					a.attachmentButton(ink)
-					ui.Box().Style(s.Grow(1))
-					a.micButtons(dark)
-					ui.Box().Style(s.Width(4))
-					a.primaryButton(editor, dark, send)
-				})
+			p.Fill(ui.Rect{X: r.X + 2, Y: r.Y + 2, W: 40, H: 40}, bg, 12)
+			drawIcon(p, r, "keyboard-down", composerColor(dark, "#7D9EFF", "#3969E9"))
+		})
+		ui.Row().KeepFocus().Style(s.Grow(1), s.Basis(0), s.Height(44), s.Align(s.Center)).Children(func() {
+			ui.DynamicOn(func() bool { return ctx.Theme().Dark }, func(dark bool) {
+				ink := composerColor(dark, "#9CA3B4", "#64748B")
+				composerButton(t("paste"), "clipboard-paste", ink, s.Transparent, paste)
+				a.attachmentButton(ink)
+				ui.Box().Style(s.Grow(1))
+				a.micButtons(dark)
+				ui.Box().Style(s.Width(4))
+				a.primaryButton(editor, dark, send)
 			})
 		})
-		ui.Show(func() bool { return notice.Get() != "" }, func() {
-			ui.Text(notice.Get).KeepFocus().Style(s.Position(s.Absolute), s.Bottom(s.Percent(100)), s.Translate(0, -44), s.Left(12), s.FontSize(13), s.Padding(6, 10), s.Background(s.Palette.Surface), s.Radius(10))
-		})
+	})
+	ui.Show(func() bool { return notice.Get() != "" }, func() {
+		ui.Text(notice.Get).KeepFocus().Style(s.Position(s.Absolute), s.Bottom(s.Percent(100)), s.Translate(0, -44), s.Left(12), s.FontSize(13), s.Padding(6, 10), s.Background(s.Palette.Surface), s.Radius(10))
 	})
 }
 
@@ -404,16 +928,9 @@ func (a *app) micButtons(dark bool) {
 		case state.busy:
 			composerButton(t("busy"), "loading", ink, ink.Alpha(.08), func() {}).Disabled(true)
 		default:
-			icon := "mic"
-			if a.micBlockedText() != "" {
-				icon = "mic-off"
-				ink = red
-			}
-			composerButton(t("voice"), icon, ink, s.Transparent, func() {
-				if a.muted {
-					a.setMuted(false)
-				}
-				a.startVoice()
+			composerButton(t("switchVoice"), "mic", ink, s.Transparent, func() {
+				a.pad.haptic.Selection()
+				a.setComposerMode("voice", false)
 			})
 		}
 	})

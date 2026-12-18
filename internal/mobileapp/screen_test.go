@@ -81,6 +81,12 @@ func TestScreenSplit(t *testing.T) {
 		t.Fatal("caption changed pad height")
 	}
 	v.click("全屏")
+	v.bounds("取消听写")
+	v.click("停止听写")
+	if v.last().Action != "stop" {
+		t.Fatal(v.last())
+	}
+	v.message(`{"type":"caption","phase":"idle"}`)
 	v.click("回车")
 	if v.last().Key != "enter" {
 		t.Fatal(v.last())

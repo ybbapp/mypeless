@@ -1,6 +1,11 @@
 package mobileapp
 
 import (
+	"encoding/binary"
+	"image/png"
+	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -12,8 +17,8 @@ import (
 func TestComposerContinuousInput(t *testing.T) {
 	v := render(t, nil)
 	a := v.remote
+	v.click("展开键盘")
 	editor := a.editor
-	v.click("文字")
 	check := func(draft string, count int) {
 		t.Helper()
 		v.Frame()
@@ -66,17 +71,22 @@ func TestComposerContinuousInput(t *testing.T) {
 		}
 	}
 	v.Type("草稿")
-	v.click("语音输入")
-	check("草稿", 7)
-	if v.last().Action != "start" {
+	v.click("切换语音")
+	if active, _ := v.TextInputActive(); active || v.Focused("文字") || a.keyboardOpen.Peek() || a.composerModeValue() != "voice" || a.text.Peek() != "草稿" || len(v.messages) != 6 {
+		t.Fatalf("switching to voice should blur, retain draft, and not start dictation: mode=%s text=%q msgs=%+v", a.composerModeValue(), a.text.Peek(), v.messages)
+	}
+	v.click("轻点说话")
+	if v.last().Action != "start" || len(v.messages) != 7 {
 		t.Fatal(v.last())
 	}
 	v.Advance(200 * time.Millisecond)
 	v.click("取消听写")
-	check("草稿", 8)
-	if v.last().Action != "cancel" {
+	if v.last().Action != "cancel" || len(v.messages) != 8 {
 		t.Fatal(v.last())
 	}
+	v.click("展开键盘")
+	editor = a.editor
+	check("草稿", 8)
 	v.tap(v.bounds("触控板").Center())
 	v.Advance(350 * time.Millisecond)
 	v.Type("！")
@@ -195,7 +205,7 @@ func TestComposerCompositionAndRetry(t *testing.T) {
 func TestComposerTouchAndFullscreen(t *testing.T) {
 	v := render(t, func(a *app) { a.desktop.state.Available = true })
 	tap := func(label string) { v.tap(v.bounds(label).Center()) }
-	tap("文字")
+	tap("展开键盘")
 	v.Type("甲")
 	editor := v.remote.editor
 	for _, name := range []string{"静音", "解除静音", "看桌面", "跟随", "→", "Tab", "Esc"} {
@@ -266,7 +276,11 @@ func TestComposerVoiceAndSessionChanges(t *testing.T) {
 	editor := v.remote.editor
 	v.Type("稿")
 	v.click("静音")
-	v.click("语音输入")
+	v.click("切换语音")
+	if v.remote.composerModeValue() != "voice" || !v.remote.muted || len(v.messages) != 1 {
+		t.Fatalf("switchVoice should return to voice without unmuting or starting: mode=%s muted=%v msgs=%+v", v.remote.composerModeValue(), v.remote.muted, v.messages)
+	}
+	v.click("已静音")
 	if v.remote.muted || v.last().Action != "start" {
 		t.Fatal(v.messages)
 	}
@@ -275,12 +289,354 @@ func TestComposerVoiceAndSessionChanges(t *testing.T) {
 	v.bounds("取消听写")
 	v.message(`{"type":"caption","phase":"polishing","canSkipPolish":true}`)
 	v.click("跳过润色")
+	if v.last().Action != "skip-polish" || v.remote.text.Peek() != "稿" {
+		t.Fatal(v.messages, v.Texts())
+	}
+	v.click("展开键盘")
+	editor = v.remote.editor
 	v.Type("件")
-	if v.last().Action != "skip-polish" || v.remote.editor != editor || v.remote.text.Peek() != "稿件" {
+	if v.remote.editor != editor || v.remote.text.Peek() != "稿件" {
 		t.Fatal(v.messages, v.Texts())
 	}
 	v.message(`{"type":"control-state","isController":false}`)
 	if active, _ := v.TextInputActive(); active || v.remote.keyboardOpen.Peek() || v.remote.text.Peek() != "稿件" {
 		t.Fatal(v.Texts())
 	}
+}
+
+func TestVoiceToggleEqualHeightAcrossViewports(t *testing.T) {
+	viewports := []struct {
+		name      string
+		w, h      float32
+		top, bot  float32
+		wantCardH float32
+	}{
+		{name: "standard", w: 390, h: 844, top: 48, bot: 32, wantCardH: 94},
+		{name: "compact", w: 375, h: 667, top: 20, bot: 0, wantCardH: 94},
+		{name: "narrow", w: 320, h: 568, top: 20, bot: 0, wantCardH: 90},
+		{name: "landscape", w: 844, h: 390, top: 0, bot: 21, wantCardH: 80},
+	}
+	abs := func(v float32) float32 {
+		if v < 0 {
+			return -v
+		}
+		return v
+	}
+	var maxDelta float32
+	for _, vp := range viewports {
+		t.Run(vp.name, func(t *testing.T) {
+			v := render(t, nil)
+			v.Resize(vp.w, vp.h)
+			v.SetInsets(vp.top, 0, vp.bot, 0)
+			v.Frame()
+
+			padVoice := v.bounds("触控板")
+			barVoice := v.bounds("桌面")
+			cardHVoice := vp.h - vp.bot - 10 - (barVoice.Y + barVoice.H + (36-barVoice.H)/2 + 8)
+
+			// Switch to keyboard mode without opening the soft IME.
+			v.remote.setComposerMode("keyboard", false)
+			v.Frame()
+
+			padKbd := v.bounds("触控板")
+			barKbd := v.bounds("⌘")
+			cardHKbd := vp.h - vp.bot - 10 - (barKbd.Y + barKbd.H + (36-barKbd.H)/2 + 8)
+
+			deltas := []float32{
+				abs(padKbd.Y - padVoice.Y),
+				abs(padKbd.H - padVoice.H),
+				abs(barKbd.Y - barVoice.Y),
+				abs(barKbd.H - barVoice.H),
+				abs(cardHKbd - cardHVoice),
+			}
+			for _, d := range deltas {
+				if d > maxDelta {
+					maxDelta = d
+				}
+				if d > 2 {
+					t.Fatalf("%s height jump exceeded 2dp: padVoice=%+v padKbd=%+v barVoice=%+v barKbd=%+v cardVoice=%.1f cardKbd=%.1f",
+						vp.name, padVoice, padKbd, barVoice, barKbd, cardHVoice, cardHKbd)
+				}
+			}
+			if abs(cardHVoice-vp.wantCardH) > 2 || abs(cardHKbd-vp.wantCardH) > 2 {
+				t.Fatalf("%s card height voice=%.1f kbd=%.1f want=%.1f", vp.name, cardHVoice, cardHKbd, vp.wantCardH)
+			}
+			t.Logf("%s: padH=%.1f->%.1f barH=%.1f->%.1f cardH=%.1f->%.1f", vp.name, padVoice.H, padKbd.H, barVoice.H, barKbd.H, cardHVoice, cardHKbd)
+		})
+	}
+	t.Logf("max delta across 4 viewports: %.2fdp", maxDelta)
+}
+
+func TestVoiceGesturesTapHoldCancelAndSkip(t *testing.T) {
+	v := render(t, nil)
+
+	// Short tap (< 260ms) toggles start -> stop.
+	pos := v.bounds("轻点说话").Center()
+	v.FingerDown(pos)
+	v.Advance(120 * time.Millisecond)
+	v.FingerUp(pos)
+	v.Frame()
+	if v.last().Action != "start" || len(v.messages) != 1 {
+		t.Fatalf("short tap did not start: %+v", v.messages)
+	}
+	v.bounds("取消听写")
+	if _, found := v.Find("回车"); found {
+		t.Fatal("left slot should hide 回车 while recording")
+	}
+	v.click("停止听写")
+	if v.last().Action != "stop" || len(v.messages) != 2 {
+		t.Fatalf("second tap did not stop: %+v", v.messages)
+	}
+	v.message(`{"type":"caption","phase":"idle"}`)
+
+	// Verify green listening fill is painted after caption phase transition.
+	v.message(`{"type":"caption","phase":"listening","partialText":"测试"}`)
+	v.Frame()
+	btn := v.bounds("停止听写")
+	pxGreen := v.Image().RGBAAt(int(btn.X+16), int(btn.Y+16))
+	if pxGreen.G < 140 || pxGreen.G <= pxGreen.R+40 {
+		t.Fatalf("expected green listening background on voice button, got %+v", pxGreen)
+	}
+	v.message(`{"type":"caption","phase":"idle"}`)
+
+	// Long press (>= 260ms) starts while held, stops on release.
+	pos = v.bounds("轻点说话").Center()
+	v.FingerDown(pos)
+	v.Advance(voiceHoldDelay + 20*time.Millisecond)
+	v.Frame()
+	if v.last().Action != "start" || len(v.messages) != 3 {
+		t.Fatalf("long press did not start at 260ms: %+v", v.messages)
+	}
+	v.FingerUp(pos)
+	v.Frame()
+	if v.last().Action != "stop" || len(v.messages) != 4 {
+		t.Fatalf("long press release did not stop: %+v", v.messages)
+	}
+	v.message(`{"type":"caption","phase":"idle"}`)
+
+	// Long press (>= 260ms) + drag up >= 56dp arms 松手取消 and cancels on release.
+	pos = v.bounds("轻点说话").Center()
+	v.FingerDown(pos)
+	v.Advance(voiceHoldDelay + 20*time.Millisecond)
+	v.Frame()
+	if v.last().Action != "start" || len(v.messages) != 5 {
+		t.Fatalf("cancel drag press did not start: %+v", v.messages)
+	}
+	up := ui.Point{X: pos.X, Y: pos.Y - voiceCancelDragMin - 8}
+	v.FingerMove(up)
+	v.Frame()
+	v.bounds("松手取消")
+	cancelBtn := v.bounds("松手取消")
+	pxRed := v.Image().RGBAAt(int(cancelBtn.X+16), int(cancelBtn.Y+16))
+	if pxRed.R < 180 || pxRed.R <= pxRed.G+60 {
+		t.Fatalf("expected red cancel-armed background on voice button, got %+v", pxRed)
+	}
+	v.FingerUp(up)
+	v.Frame()
+	if v.last().Action != "cancel" || len(v.messages) != 6 {
+		t.Fatalf("drag up release did not cancel: %+v", v.messages)
+	}
+	v.message(`{"type":"caption","phase":"idle"}`)
+
+	// Switching to keyboard while recording keeps recording alive and syncs green stop button.
+	v.click("轻点说话")
+	if v.last().Action != "start" {
+		t.Fatal(v.messages)
+	}
+	v.click("展开键盘")
+	if !v.remote.voiceControls().recording || !v.Focused("文字") {
+		t.Fatalf("switching to keyboard interrupted recording: rec=%v focus=%v", v.remote.voiceControls().recording, v.Focused("文字"))
+	}
+	v.bounds("停止听写")
+	v.click("停止听写")
+	if v.last().Action != "stop" {
+		t.Fatal(v.messages)
+	}
+
+	// Return to voice mode, verify polishing + canSkipPolish shows 跳过润色.
+	v.message(`{"type":"caption","phase":"polishing","canSkipPolish":true}`)
+	v.click("跳过润色")
+	if v.last().Action != "skip-polish" {
+		t.Fatal(v.messages)
+	}
+	v.remote.setComposerMode("voice", false)
+	v.Frame()
+	v.click("跳过润色")
+	if len(v.messages) < 2 || v.last().Action != "skip-polish" {
+		t.Fatal(v.messages)
+	}
+}
+
+func TestVoiceDraftBadgeAndModeSwitch(t *testing.T) {
+	v := render(t, nil)
+	v.remote.prefs.Theme = "dark"
+	v.remote.refresh()
+	v.Frame()
+
+	kbdRect := v.bounds("展开键盘")
+	dotX := int(kbdRect.X + kbdRect.W/2 + 9)
+	dotY := int(kbdRect.Y + kbdRect.H/2 - 6)
+	withoutDraft := v.Image().RGBAAt(dotX, dotY)
+
+	v.click("展开键盘")
+	if !v.Focused("文字") {
+		t.Fatal("展开键盘 should auto-focus editor")
+	}
+	v.Type("未发草稿")
+	v.Frame()
+
+	v.click("收起键盘")
+	if v.remote.composerModeValue() != "keyboard" || v.remote.keyboardOpen.Peek() || v.remote.text.Peek() != "未发草稿" {
+		t.Fatalf("收起键盘 should stay in keyboard mode and keep draft: mode=%s open=%v text=%q",
+			v.remote.composerModeValue(), v.remote.keyboardOpen.Peek(), v.remote.text.Peek())
+	}
+
+	v.click("切换语音")
+	if v.remote.composerModeValue() != "voice" || v.remote.keyboardOpen.Peek() || v.remote.text.Peek() != "未发草稿" || len(v.messages) != 0 {
+		t.Fatalf("切换语音 should return to voice, blur, keep draft, and not start dictation: mode=%s open=%v text=%q msgs=%+v",
+			v.remote.composerModeValue(), v.remote.keyboardOpen.Peek(), v.remote.text.Peek(), v.messages)
+	}
+
+	withDraft := v.Image().RGBAAt(dotX, dotY)
+	if withDraft == withoutDraft || withDraft.B < 200 || withDraft.R > 130 {
+		t.Fatalf("expected blue draft dot at (%d,%d): without=%+v with=%+v", dotX, dotY, withoutDraft, withDraft)
+	}
+}
+
+func TestVoicePCMLevelAndHandsetSync(t *testing.T) {
+	if got := samplePCMLevel(nil); got != 0 {
+		t.Fatalf("empty PCM should return 0, got %v", got)
+	}
+	silent := make([]byte, 128)
+	if got := samplePCMLevel(silent); got != 0 {
+		t.Fatalf("silent PCM should return 0, got %v", got)
+	}
+	loud := make([]byte, 128)
+	for i := range 64 {
+		sample := int16(12000 * math.Sin(float64(i)*0.5))
+		binary.LittleEndian.PutUint16(loud[i*2:], uint16(sample))
+	}
+	level := samplePCMLevel(loud)
+	if level <= 0.4 || level > 1 {
+		t.Fatalf("expected loud PCM level in (0.4, 1], got %v", level)
+	}
+
+	v := render(t, func(a *app) {
+		a.text.Set("保留草稿")
+		a.peer = &client{}
+		a.prefs.KeepAlive = true
+		h := &handsetMode{remote: a, ready: true, open: ui.NewSignal(false)}
+		h.HandsetModeEnabled = true
+		h.saved = h.handsetPreferences
+		h.monitor = func(int, bool) {}
+		h.send = func(string) bool { return true }
+		h.vibrate = func(string) {}
+		h.after = func(time.Duration, func()) func() { return func() {} }
+		h.refresh = a.refresh
+		h.watching, h.available, h.farSeen, h.screenOff, h.automatic = true, true, true, true, true
+		h.gate.micLive = true
+		a.handset = h
+	})
+	now := v.remote.now()
+	v.remote.now = func() time.Time { return now }
+	v.remote.updateVoiceLevel(loud)
+	first := v.remote.voiceLevel.Peek()
+	if first <= 0.4 {
+		t.Fatalf("expected voiceLevel updated, got %v", first)
+	}
+	// Within 60ms, update is throttled.
+	now = now.Add(30 * time.Millisecond)
+	v.remote.updateVoiceLevel(silent)
+	if v.remote.voiceLevel.Peek() != first {
+		t.Fatalf("expected update throttled within 60ms, got %v", v.remote.voiceLevel.Peek())
+	}
+	// After 60ms, update proceeds.
+	now = now.Add(40 * time.Millisecond)
+	v.remote.updateVoiceLevel(silent)
+	if v.remote.voiceLevel.Peek() != 0 {
+		t.Fatalf("expected voiceLevel updated after 60ms, got %v", v.remote.voiceLevel.Peek())
+	}
+
+	// Simulate handset automatic dictation starting.
+	v.message(`{"type":"caption","phase":"listening","partialText":"贴耳听写中"}`)
+	v.bounds("取消听写")
+	v.bounds("停止听写")
+	if v.remote.text.Peek() != "保留草稿" || v.remote.keyboardOpen.Peek() {
+		t.Fatalf("handset dictation should not clear draft or open keyboard: text=%q open=%v", v.remote.text.Peek(), v.remote.keyboardOpen.Peek())
+	}
+}
+
+func TestExportVoiceToggleScreenshots(t *testing.T) {
+	dir := os.Getenv("VOICE_TOGGLE_SCREENSHOTS")
+	if dir == "" {
+		t.Skip("set VOICE_TOGGLE_SCREENSHOTS to export screenshots")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	save := func(v *harness, name string) {
+		t.Helper()
+		f, err := os.Create(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := png.Encode(f, v.Image()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Dark idle voice mode (390x844)
+	v := render(t, func(a *app) {
+		a.prefs.Theme = "dark"
+		a.info.HostName = "Mac Studio"
+		a.pad.apps = []application{
+			{PID: 1, Name: "Safari", Active: true},
+			{PID: 2, Name: "VS Code"},
+			{PID: 3, Name: "Ghostty"},
+		}
+	})
+	v.Frame()
+	save(v, "01-voice-idle-dark.png")
+
+	// 2. Dark listening voice mode with live caption & waveform (390x844)
+	v.remote.voiceLevel.Set(0.78)
+	v.message(`{"type":"caption","phase":"listening","partialText":"请帮我把这段设计稿同步到原生移动端","sttModel":"Qwen3-ASR"}`)
+	v.Advance(520 * time.Millisecond)
+	save(v, "02-voice-listening-caption.png")
+
+	// 3. Light voice mode with draft blue dot (390x844)
+	v3 := render(t, func(a *app) {
+		a.prefs.Theme = "light"
+		a.info.HostName = "Mac Studio"
+		a.text.Set("帮我总结一下今天的会议纪要")
+		a.pad.apps = []application{
+			{PID: 1, Name: "Safari", Active: true},
+			{PID: 2, Name: "Notes"},
+		}
+	})
+	v3.Frame()
+	save(v3, "03-voice-draft-light.png")
+
+	// 4. Dark keyboard open mode with simulated soft keyboard inset (390x844)
+	v4 := render(t, func(a *app) {
+		a.prefs.Theme = "dark"
+		a.info.HostName = "Mac Studio"
+		a.text.Set("下午三点开评审会")
+	})
+	v4.click("展开键盘")
+	v4.SetInsets(48, 0, 310, 0)
+	v4.Advance(160 * time.Millisecond)
+	save(v4, "04-keyboard-open-dark.png")
+
+	// 5. Landscape voice mode (844x390)
+	v5 := render(t, func(a *app) {
+		a.prefs.Theme = "dark"
+		a.info.HostName = "Mac Studio"
+		a.text.Set("待发送")
+	})
+	v5.Resize(844, 390)
+	v5.SetInsets(0, 0, 21, 0)
+	v5.Frame()
+	save(v5, "05-landscape-voice.png")
 }
