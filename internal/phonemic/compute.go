@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/stt"
 )
@@ -51,11 +52,12 @@ func (s *Service) startCompute(room *pairing, backend ComputeBackend) func() {
 	s.mu.Lock()
 	room.computePort = port
 	host := s.state.HostName
+	deviceID := s.state.DeviceID
 	advertise := s.advertiseBonjour
 	s.mu.Unlock()
 	stopBonjour := func() {}
 	if advertise != nil {
-		stopBonjour = advertise(host, port)
+		stopBonjour = advertiseWithMeta(advertise, host, port, bonjourChannel(buildinfo.Channel), bonjourRID(deviceID))
 	}
 	server := &http.Server{
 		Handler:           s.computeHandler(room, backend),

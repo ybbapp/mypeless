@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"github.com/ebitengine/purego"
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 )
 
 type dnsSDAPI struct {
@@ -29,6 +30,14 @@ var loadDNSSDAPI = sync.OnceValues(func() (*dnsSDAPI, error) {
 })
 
 func registerBonjour(hostName string, port int) func() {
+	channel, rid, ok := currentBonjourMeta()
+	if !ok {
+		channel = bonjourChannel(buildinfo.Channel)
+	}
+	return registerBonjourWithMeta(hostName, port, channel, rid)
+}
+
+func registerBonjourWithMeta(hostName string, port int, channel, rid string) func() {
 	if port < 1 || port > 65535 {
 		return func() {}
 	}
@@ -47,7 +56,7 @@ func registerBonjour(hostName string, port int) func() {
 		nameBytes = append([]byte(instance), 0)
 		namePtr = uintptr(unsafe.Pointer(&nameBytes[0]))
 	}
-	txt := encodeTXTRecord(bonjourTXTEntries(hostName))
+	txt := encodeTXTRecord(bonjourTXTEntries(hostName, channel, rid))
 	var txtPtr uintptr
 	if len(txt) > 0 {
 		txtPtr = uintptr(unsafe.Pointer(&txt[0]))
