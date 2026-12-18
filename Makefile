@@ -19,7 +19,7 @@ endif
         macos macos-release macos-install macos-beta macos-install-beta \
         ios-devices ios-build ios-install ios-build-beta ios-install-beta \
         android android-beta android-install windows \
-        web-deploy web-deploy-beta release
+        web-version-sync web-deploy web-deploy-beta release
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -84,10 +84,13 @@ android-install: ## Build and install Android APK via adb
 windows: ## Build Windows executable and installer
 	./scripts/build-windows.sh
 
-web-deploy: ## Deploy web/stream to Cloudflare Workers
+web-version-sync: ## Sync web/stream version from mygo.json and today's build date
+	node scripts/sync-web-version.mjs
+
+web-deploy: web-version-sync ## Deploy web/stream to Cloudflare Workers
 	cd web/stream && npx wrangler deploy
 
-web-deploy-beta: ## Deploy the Beta Worker
+web-deploy-beta: web-version-sync ## Deploy the Beta Worker
 	cd web/stream && npx wrangler deploy --env beta
 
 release: ## Build and publish GitHub Release (macOS + Windows + optional Android)

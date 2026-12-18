@@ -54,6 +54,7 @@ import {
   formatHomeScreenTitle,
   formatHostInfo,
   formatPageTitle,
+  formatWebVersion,
   frameLevel,
   fullscreenTipText,
   getActiveClusterHost,
@@ -70,6 +71,7 @@ import {
   parseHealthPayload,
   parsePairingInput,
   parseSemver,
+  parseWebVersion,
   probeSavedHost,
   probeSavedHosts,
   readAutoBlackoutPref,
@@ -1384,15 +1386,29 @@ test('worker routes / to index.html, /m and /mic to mic.html, and all referenced
     },
   };
 
+  const mygo = JSON.parse(readFileSync(new URL('../../../mygo.json', import.meta.url), 'utf8'));
   const health = await worker.fetch(new Request('https://mypeless.ybbapp.com/api/health'), env);
   assert.equal(health.status, 200);
   const healthData = await health.json();
   assert.equal(healthData.ok, true);
   assert.equal(healthData.service, 'mypeless-stream');
-  assert.match(healthData.version, /^\d{8}\.\d+$/);
+  const parsedWeb = parseWebVersion(healthData.version);
+  assert.ok(parsedWeb, `health version "${healthData.version}" must follow <appVersion>.<YYYYMMDD>`);
+  assert.equal(
+    parsedWeb.appVersion,
+    mygo.version,
+    `web main version "${parsedWeb.appVersion}" must match mygo.json version "${mygo.version}"`,
+  );
   assert.equal(hasWebUpdate(healthData.version, healthData.version), false);
-  assert.equal(hasWebUpdate('20261213.1', healthData.version), true);
+  assert.equal(hasWebUpdate(`${mygo.version}.20261213`, healthData.version), true);
+  assert.equal(hasWebUpdate('0.2.9.20261219', healthData.version), true);
   assert.equal(hasWebUpdate('', healthData.version), false);
+
+  const expectedHeaderLabel = formatWebVersion(healthData.version, { includeDate: false });
+  const expectedFooterLabel = `Web ${formatWebVersion(healthData.version, { includeDate: true })}`;
+  const escapedVersion = healthData.version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escapedHeader = expectedHeaderLabel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escapedFooter = expectedFooterLabel.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
   const home = await worker.fetch(new Request('https://mypeless.ybbapp.com/'), env);
   assert.equal(home.status, 200, '/');
@@ -1408,10 +1424,12 @@ test('worker routes / to index.html, /m and /mic to mic.html, and all referenced
     const body = await res.text();
     assert.match(body, /扫码连接电脑/, path);
     assert.match(body, /在电脑上打开 Mypeless → 首页 → 手机遥控/, path);
-    assert.match(body, new RegExp(`meta name="mypeless-web-version" content="${healthData.version.replace('.', '\\.')}"`), path);
-    assert.match(body, new RegExp(`style\\.css\\?v=${healthData.version.replace('.', '\\.')}`), path);
-    assert.match(body, new RegExp(`app\\.js\\?v=${healthData.version.replace('.', '\\.')}`), path);
-    assert.match(body, new RegExp(`id="header-version"[^>]*>v${healthData.version.replace('.', '\\.')}<`), path);
+    assert.match(body, new RegExp(`meta name="mypeless-web-version" content="${escapedVersion}"`), path);
+    assert.match(body, new RegExp(`style\\.css\\?v=${escapedVersion}`), path);
+    assert.match(body, new RegExp(`app\\.js\\?v=${escapedVersion}`), path);
+    assert.match(body, new RegExp(`id="header-version"[^>]*>${escapedHeader}<`), path);
+    assert.match(body, new RegExp(`id="remote-version-footer"[^>]*>${escapedFooter}<`), path);
+    assert.match(body, new RegExp(`id="drawer-version"[^>]*>${escapedFooter}<`), path);
     assert.match(body, /id="drawer-reload"[^>]*hidden/, `${path} reload button must stay hidden until update detected`);
   }
 
@@ -1532,6 +1550,28 @@ test('cluster protocol parsers and switch-host builder sanitize payloads and hid
     reason: 'manual',
   });
   assert.equal(buildSwitchHostMessage('bad id'), null);
+});
+
+test('parseWebVersion and formatWebVersion handle build-date versions and fallback strings', () => {
+  assert.deepEqual(parseWebVersion('0.3.001.20261219'), {
+    appVersion: '0.3.001',
+    buildDate: '20261219',
+  });
+  assert.deepEqual(parseWebVersion('v0.3.001 (20261219)'), {
+    appVersion: '0.3.001',
+    buildDate: '20261219',
+  });
+  assert.deepEqual(parseWebVersion('0.3.001-beta.1.20261219'), {
+    appVersion: '0.3.001-beta.1',
+    buildDate: '20261219',
+  });
+  assert.equal(parseWebVersion('20261216.1'), null);
+  assert.equal(parseWebVersion(''), null);
+
+  assert.equal(formatWebVersion('0.3.001.20261219'), 'v0.3.001 (20261219)');
+  assert.equal(formatWebVersion('0.3.001.20261219', { includeDate: false }), 'v0.3.001');
+  assert.equal(formatWebVersion('20261216.1'), 'v20261216.1');
+  assert.equal(formatWebVersion(''), '');
 });
 
 test('parseSemver and compareSemver handle versions, v-prefixes, prereleases, and invalid strings', () => {
