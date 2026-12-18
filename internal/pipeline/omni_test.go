@@ -158,3 +158,58 @@ func TestTrialTreatsSGLangOmniAsManagedLocal(t *testing.T) {
 	}
 	t.Fatal("timed out waiting for trial result")
 }
+
+func TestEffectiveStreamOptionsSGLangOmniDefaultChinese(t *testing.T) {
+	cases := []struct {
+		name     string
+		uiLang   domain.Language
+		cfg      domain.STTConfig
+		wantLang string
+	}{
+		{
+			name:     "omni empty stt lang with zh UI defaults to zh",
+			uiLang:   domain.LanguageChinese,
+			cfg:      domain.STTConfig{Provider: domain.STTSGLangOmni},
+			wantLang: "zh",
+		},
+		{
+			name:     "omni explicit en with zh UI respects en",
+			uiLang:   domain.LanguageChinese,
+			cfg:      domain.STTConfig{Provider: domain.STTSGLangOmni, Language: "en"},
+			wantLang: "en",
+		},
+		{
+			name:     "omni explicit auto with zh UI respects auto",
+			uiLang:   domain.LanguageChinese,
+			cfg:      domain.STTConfig{Provider: domain.STTSGLangOmni, Language: "auto"},
+			wantLang: "auto",
+		},
+		{
+			name:     "omni explicit multi-lang list with zh UI keeps empty single lang",
+			uiLang:   domain.LanguageChinese,
+			cfg:      domain.STTConfig{Provider: domain.STTSGLangOmni, Languages: []string{"zh", "en"}},
+			wantLang: "",
+		},
+		{
+			name:     "omni empty stt lang with en UI keeps empty",
+			uiLang:   domain.LanguageEnglish,
+			cfg:      domain.STTConfig{Provider: domain.STTSGLangOmni},
+			wantLang: "",
+		},
+		{
+			name:     "other provider unchanged",
+			uiLang:   domain.LanguageChinese,
+			cfg:      domain.STTConfig{Provider: domain.STTAppleSpeech},
+			wantLang: "",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := domain.Settings{Language: tc.uiLang, STT: tc.cfg}
+			got := effectiveStreamOptions(settings, domain.TranscribeOptions{Config: tc.cfg})
+			if got.Config.Language != tc.wantLang {
+				t.Fatalf("effectiveStreamOptions().Config.Language = %q, want %q", got.Config.Language, tc.wantLang)
+			}
+		})
+	}
+}

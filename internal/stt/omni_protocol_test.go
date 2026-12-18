@@ -298,3 +298,308 @@ func TestOmniEchoTrimming(t *testing.T) {
 		t.Fatalf("cutoff partial term tail: cut=%d found=%v certain=%v", cut, found, certain)
 	}
 }
+
+func TestOmniStreamLong90sPlusWithEarlyPiecesAndRollover(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		wsConnCount    atomic.Int32
+		totalAppends   atomic.Int32
+		gotFinalForms  []map[string]string
+		gotPartials    []domain.PartialTranscript
+		partialUpdated = make(chan domain.PartialTranscript, 64)
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/realtime":
+			connID := wsConnCount.Add(1)
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			localAppends := 0
+			for {
+				_, data, err := conn.Read(r.Context())
+				if err != nil {
+					return
+				}
+				var msg map[string]any
+				if json.Unmarshal(data, &msg) != nil {
+					continue
+				}
+				switch msg["type"] {
+				case "session.update":
+					ack, _ := json.Marshal(map[string]any{
+						"type":       "transcription_session.updated",
+						"session_id": fmt.Sprintf("rt-long-%d", connID),
+					})
+					_ = conn.Write(r.Context(), websocket.MessageText, ack)
+				case "input_audio_buffer.append":
+					localAppends++
+					n := totalAppends.Add(1)
+					// Emit live segment updates throughout the stream.
+					if localAppends == 1 || localAppends%10 == 0 {
+						segText := fmt.Sprintf("段%d词%d", connID, n)
+						seg, _ := json.Marshal(map[string]any{
+							"type":        "transcription.segment",
+							"event_index": localAppends,
+							"segment_id":  localAppends / 300,
+							"text":        segText,
+							"is_final":    false,
+						})
+						_ = conn.Write(r.Context(), websocket.MessageText, seg)
+					}
+					// Simulate server-side error on the first WS after ~30s of audio (300 frames).
+					if connID == 1 && localAppends == 300 {
+						errEv, _ := json.Marshal(map[string]any{
+							"type": "error",
+							"error": map[string]any{
+								"type": "server_error",
+								"code": "realtime_decode_failed",
+							},
+						})
+						_ = conn.Write(r.Context(), websocket.MessageText, errEv)
+						return
+					}
+					// Simulate a temporary slow server stall on the second WS to trigger backpressure recovery.
+					if connID == 2 && localAppends == 50 {
+						time.Sleep(150 * time.Millisecond)
+					}
+				}
+			}
+		case "/v1/audio/transcriptions":
+			if err := r.ParseMultipartForm(64 << 20); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			form := map[string]string{
+				"language":            r.FormValue("language"),
+				"realtime_session":    r.FormValue("realtime_session"),
+				"realtime_piece_end":  r.FormValue("realtime_piece_end"),
+				"guess_auto_language": r.FormValue("guess_auto_language"),
+			}
+			mu.Lock()
+			gotFinalForms = append(gotFinalForms, form)
+			idx := len(gotFinalForms)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(w, "data: {\"type\":\"transcript.text.done\",\"text\":\"片%d\",\"generation_metadata\":{\"generated_token_count\":6,\"language\":\"zh\",\"finish_reason\":\"stop\"}}\n\n", idx)
+			_, _ = fmt.Fprintf(w, "data: [DONE]\n\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	var port int
+	_, _ = fmt.Sscanf(strings.TrimPrefix(srv.URL, "http://127.0.0.1:"), "%d", &port)
+	engine := NewOmni(nil)
+	// Fast reconnect & proactive rollover before 128s cap, using real 20s/10s/15s/25s EarlyPieces math on 96s audio.
+	engine.reconnectInit = 20 * time.Millisecond
+	engine.reconnectMax = 50 * time.Millisecond
+	engine.rolloverBytes = 40 * omniSampleRate * 2 // trigger proactive rollover well inside 96s
+	engine.maxQueuedBytes = 10 * omniSampleRate * 2
+	engine.endpointFn = func(context.Context, string) (*omniLease, error) {
+		return &omniLease{
+			mgr: NewOmniManager(WithOmniManagerHome(func() (string, error) { return t.TempDir(), nil })),
+			ep:  OmniEndpoint{Host: "127.0.0.1", Port: port, ModelID: "Qwen3-ASR-1.7B-4bit", Model: "Qwen3-ASR-1.7B-4bit"},
+		}, nil
+	}
+
+	opts := defaultOmniOpts()
+	opts.Config.Language = "" // verify guess_auto_language is NOT sent even in auto mode
+	session, err := engine.StartStream(context.Background(), opts, func(p domain.PartialTranscript) {
+		mu.Lock()
+		gotPartials = append(gotPartials, p)
+		mu.Unlock()
+		select {
+		case partialUpdated <- p:
+		default:
+		}
+	})
+	if err != nil {
+		t.Fatalf("StartStream: %v", err)
+	}
+
+	// Push 96s of audio (loud speech blocks with 0.4s pauses every 15s) in 100ms chunks.
+	// At ~30s, conn #1 returns an error event -> client must reconnect automatically.
+	// Across >60s -> client must keep emitting live partials including text from post-60s WS connections.
+	loud := makeLoudChunk(0.1, 0.3)
+	silent := makeSilentChunk(0.1)
+	for sec := 0; sec < 96; sec++ {
+		for sub := 0; sub < 10; sub++ {
+			if sec%15 == 14 && sub >= 6 {
+				_ = session.PushAudio(silent)
+			} else {
+				_ = session.PushAudio(loud)
+			}
+			// Give background WS loops/reconnects time to process frames smoothly after the injected error at ~30s.
+			if sec == 30 && sub == 5 {
+				time.Sleep(150 * time.Millisecond)
+			} else if sec == 75 && sub == 5 {
+				time.Sleep(100 * time.Millisecond)
+			} else {
+				time.Sleep(2 * time.Millisecond)
+			}
+		}
+	}
+
+	// Wait briefly for trailing post-60s segment updates.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if wsConnCount.Load() >= 2 && totalAppends.Load() > 650 {
+			mu.Lock()
+			hasPost60 := len(gotPartials) > 0 && strings.Contains(gotPartials[len(gotPartials)-1].Text, "段2")
+			mu.Unlock()
+			if hasPost60 {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Also allow EarlyPieces to catch up before Finish.
+	time.Sleep(150 * time.Millisecond)
+
+	tr, err := session.Finish(context.Background())
+	if err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+
+	mu.Lock()
+	partials := append([]domain.PartialTranscript(nil), gotPartials...)
+	forms := append([]map[string]string(nil), gotFinalForms...)
+	mu.Unlock()
+
+	if wsConnCount.Load() < 2 {
+		t.Fatalf("expected WS reconnect/rollover (>=2 connections), got %d", wsConnCount.Load())
+	}
+	if len(partials) == 0 {
+		t.Fatal("expected live partials during 96s stream, got none")
+	}
+	lastPartial := partials[len(partials)-1].Text
+	if !strings.Contains(lastPartial, "段1词") {
+		t.Fatalf("expected pre-rollover prefix preserved in live partial, got %q", lastPartial)
+	}
+	if !strings.Contains(lastPartial, "段2词") {
+		t.Fatalf("expected post-reconnect live partial updates after 30s/60s, got %q", lastPartial)
+	}
+	if len(forms) < 4 {
+		t.Fatalf("expected multiple EarlyPieces + tail Final (>=4 requests) for 96s audio, got %d", len(forms))
+	}
+	var wantParts []string
+	for i, f := range forms {
+		wantParts = append(wantParts, fmt.Sprintf("片%d", i+1))
+		if f["guess_auto_language"] != "" {
+			t.Fatalf("request %d unexpectedly sent guess_auto_language=%q", i+1, f["guess_auto_language"])
+		}
+	}
+	wantText := strings.Join(wantParts, "")
+	if tr.Text != wantText {
+		t.Fatalf("Finish text = %q, want %q (forms=%d)", tr.Text, wantText, len(forms))
+	}
+}
+
+func TestOmniStreamLanguageHintAndNoGuessAutoLanguage(t *testing.T) {
+	cases := []struct {
+		name     string
+		input    string
+		wantHint string
+	}{
+		{name: "zh hint", input: "zh", wantHint: "zh"},
+		{name: "explicit en", input: "en", wantHint: "en"},
+		{name: "auto empty", input: "", wantHint: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu         sync.Mutex
+				sessionCfg map[string]any
+				finalForm  map[string]string
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/realtime":
+					conn, err := websocket.Accept(w, r, nil)
+					if err != nil {
+						return
+					}
+					defer conn.CloseNow()
+					for {
+						_, data, err := conn.Read(r.Context())
+						if err != nil {
+							return
+						}
+						var msg map[string]any
+						if json.Unmarshal(data, &msg) != nil {
+							continue
+						}
+						if msg["type"] == "session.update" {
+							sess, _ := msg["session"].(map[string]any)
+							mu.Lock()
+							sessionCfg = sess
+							mu.Unlock()
+							ack, _ := json.Marshal(map[string]any{
+								"type":       "transcription_session.updated",
+								"session_id": "rt-lang-1",
+							})
+							_ = conn.Write(r.Context(), websocket.MessageText, ack)
+						}
+					}
+				case "/v1/audio/transcriptions":
+					_ = r.ParseMultipartForm(8 << 20)
+					mu.Lock()
+					finalForm = map[string]string{
+						"language":            r.FormValue("language"),
+						"guess_auto_language": r.FormValue("guess_auto_language"),
+					}
+					mu.Unlock()
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = fmt.Fprintf(w, "data: {\"type\":\"transcript.text.done\",\"text\":\"ok\",\"generation_metadata\":{\"generated_token_count\":2,\"language\":\"zh\",\"finish_reason\":\"stop\"}}\n\n")
+					_, _ = fmt.Fprintf(w, "data: [DONE]\n\n")
+				}
+			}))
+			defer srv.Close()
+
+			var port int
+			_, _ = fmt.Sscanf(strings.TrimPrefix(srv.URL, "http://127.0.0.1:"), "%d", &port)
+			engine := NewOmni(nil)
+			engine.endpointFn = func(context.Context, string) (*omniLease, error) {
+				return &omniLease{
+					mgr: NewOmniManager(WithOmniManagerHome(func() (string, error) { return t.TempDir(), nil })),
+					ep:  OmniEndpoint{Host: "127.0.0.1", Port: port, ModelID: "Qwen3-ASR-0.6B-4bit", Model: "Qwen3-ASR-0.6B-4bit"},
+				}, nil
+			}
+
+			opts := defaultOmniOpts()
+			opts.Config.Language = tc.input
+			session, err := engine.StartStream(context.Background(), opts, nil)
+			if err != nil {
+				t.Fatalf("StartStream: %v", err)
+			}
+			_ = session.PushAudio(makeLoudChunk(0.2, 0.3))
+			if _, err := session.Finish(context.Background()); err != nil {
+				t.Fatalf("Finish: %v", err)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			gotLang, hasLang := sessionCfg["language"]
+			if tc.wantHint == "" {
+				if hasLang && gotLang != "" {
+					t.Fatalf("expected no language in session.update, got %v", gotLang)
+				}
+			} else if gotLang != tc.wantHint {
+				t.Fatalf("session.update language = %v, want %q", gotLang, tc.wantHint)
+			}
+			if finalForm["language"] != tc.wantHint {
+				t.Fatalf("Final language = %q, want %q", finalForm["language"], tc.wantHint)
+			}
+			if finalForm["guess_auto_language"] != "" {
+				t.Fatalf("expected guess_auto_language unset, got %q", finalForm["guess_auto_language"])
+			}
+		})
+	}
+}

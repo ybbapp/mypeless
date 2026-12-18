@@ -5,7 +5,10 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
+	"log"
 	"math"
+	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -18,11 +21,15 @@ import (
 )
 
 const (
-	omniWSConnectTimeout = 10 * time.Second
-	omniFrameBytes       = omniSampleRate / 10 * 2       // 100ms PCM16 mono 16kHz (3200 bytes)
-	omniMaxQueuedBytes   = 30 * omniSampleRate * 2       // 30s preview backlog ceiling
-	omniPauseThreshold   = 0.012                         // ~-38 dBFS RMS for silence cut detection
-	omniPauseWindowMS    = 50                            // 50ms energy window
+	omniWSConnectTimeout   = 10 * time.Second
+	omniFrameBytes         = omniSampleRate / 10 * 2 // 100ms PCM16 mono 16kHz (3200 bytes)
+	omniMaxQueuedBytes     = 30 * omniSampleRate * 2 // 30s preview backlog ceiling
+	omniWSRolloverBytes    = 90 * omniSampleRate * 2 // roll WS before server's 128s final_audio_ cap
+	omniWSOutQueueCap      = 512                     // 51.2s of 100ms frames
+	omniWSReconnectInitial = 200 * time.Millisecond
+	omniWSReconnectMax     = 2 * time.Second
+	omniPauseThreshold     = 0.012 // ~-38 dBFS RMS for silence cut detection
+	omniPauseWindowMS      = 50    // 50ms energy window
 )
 
 type omniRealtimeEvent struct {
@@ -101,15 +108,25 @@ type omniStreamSession struct {
 	planningCtx    context.Context
 	cancelPlanning context.CancelFunc
 
-	conn      *websocket.Conn
-	sessionID string
-	out       chan []byte
-	pieceWake chan struct{}
-	pieceDone chan struct{}
-	readDone  chan struct{}
-	writeDone chan struct{}
+	pieceWake     chan struct{}
+	pieceDone     chan struct{}
+	reconnectWake chan struct{}
+	reconnectDone chan struct{}
 
 	mu              sync.Mutex
+	conn            *websocket.Conn
+	sessionID       string
+	wsGen           uint64
+	wsOut           chan []byte
+	wsCancel        context.CancelFunc
+	wsBaseByte      int    // absolute stream byte offset of current WS session's sample 0
+	wsSentBytes     int    // bytes enqueued to current WS session
+	previewPrefix   string // live text preserved across WS rollovers/reconnects
+	reconnectReason string
+	rolloverWanted  bool
+	nextRolloverAt  time.Time
+	reconnectFailed int
+
 	audio           []byte // PCM16 mono 16kHz retained for unrecognised tail
 	audioStart      int    // absolute byte offset of audio[0]
 	frameBuf        []byte // staging buffer to flush 100ms WS frames
@@ -125,9 +142,72 @@ type omniStreamSession struct {
 	releaseOnce     sync.Once
 }
 
+func dialOmniWS(ctx context.Context, client *http.Client, ep OmniEndpoint, langHint string, bias omniContextBias, reason string) (*websocket.Conn, string, error) {
+	modelName := configValue(ep.Model, ep.ModelID)
+	u := url.URL{
+		Scheme:   "ws",
+		Host:     ep.Host + ":" + strconv.Itoa(ep.Port),
+		Path:     "/v1/realtime",
+		RawQuery: url.Values{"intent": {"transcription"}, "model": {modelName}}.Encode(),
+	}
+	dctx, dcancel := context.WithTimeout(ctx, omniWSConnectTimeout)
+	defer dcancel()
+
+	c, _, err := websocket.Dial(dctx, u.String(), &websocket.DialOptions{HTTPClient: client})
+	if err != nil {
+		log.Printf("sglang-omni realtime dial failed: model=%s lang=%q bias_terms=%d reason=%s err=%v",
+			modelName, langHint, len(bias.terms), reason, err)
+		return nil, "", err
+	}
+	c.SetReadLimit(1 << 20)
+	sessionCfg := map[string]any{
+		"input_audio_format": "pcm16",
+		"turn_detection":     nil,
+		"final_prompt":       bias.context,
+	}
+	if langHint != "" {
+		sessionCfg["language"] = langHint
+	}
+	if werr := writeOmniWSJSON(dctx, c, map[string]any{
+		"type":    "session.update",
+		"session": sessionCfg,
+	}); werr != nil {
+		c.CloseNow()
+		log.Printf("sglang-omni realtime session.update failed: model=%s lang=%q bias_terms=%d reason=%s err=%v",
+			modelName, langHint, len(bias.terms), reason, werr)
+		return nil, "", werr
+	}
+	for {
+		ev, rerr := readOmniWSEvent(dctx, c)
+		if rerr != nil {
+			c.CloseNow()
+			log.Printf("sglang-omni realtime handshake read failed: model=%s lang=%q bias_terms=%d reason=%s err=%v",
+				modelName, langHint, len(bias.terms), reason, rerr)
+			return nil, "", rerr
+		}
+		if ev.Type == "transcription_session.updated" {
+			log.Printf("sglang-omni realtime connected: model=%s lang=%q bias_terms=%d session=%s reason=%s",
+				modelName, langHint, len(bias.terms), ev.SessionID, reason)
+			return c, ev.SessionID, nil
+		}
+		if ev.Type == "error" {
+			code := "error"
+			if ev.Error != nil && ev.Error.Code != "" {
+				code = ev.Error.Code
+			}
+			c.CloseNow()
+			err = fmt.Errorf("sglang-omni: realtime session refused (%s)", code)
+			log.Printf("sglang-omni realtime refused: model=%s lang=%q bias_terms=%d reason=%s code=%s",
+				modelName, langHint, len(bias.terms), reason, code)
+			return nil, "", err
+		}
+	}
+}
+
 // StartStream opens a dual-channel sglang-omni session:
 //   - Realtime WebSocket (/v1/realtime) for low-latency partial transcripts and
-//     KV cache prefill via final_prompt;
+//     KV cache prefill via final_prompt, with automatic rollover/reconnect so
+//     long recordings (>1m) keep streaming smoothly;
 //   - SSE Final (/v1/audio/transcriptions) reusing realtime_session at Finish,
 //     with background EarlyPieces cutting for long recordings (>20s).
 func (e *Omni) StartStream(ctx context.Context, opts domain.TranscribeOptions, onPartial func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
@@ -142,54 +222,7 @@ func (e *Omni) StartStream(ctx context.Context, opts domain.TranscribeOptions, o
 	langHint := omniLanguageHint(cloudLanguage(opts.Config))
 	bias := spec.buildContextBias(opts.ContextualStrings)
 
-	var conn *websocket.Conn
-	sessionID := ""
-	ep := lease.Endpoint()
-	u := url.URL{
-		Scheme:   "ws",
-		Host:     ep.Host + ":" + strconv.Itoa(ep.Port),
-		Path:     "/v1/realtime",
-		RawQuery: url.Values{"intent": {"transcription"}, "model": {configValue(ep.Model, ep.ModelID)}}.Encode(),
-	}
-	dctx, dcancel := context.WithTimeout(ctx, omniWSConnectTimeout)
-	c, _, dialErr := websocket.Dial(dctx, u.String(), &websocket.DialOptions{HTTPClient: e.client})
-	if dialErr == nil {
-		c.SetReadLimit(1 << 20)
-		sessionCfg := map[string]any{
-			"input_audio_format": "pcm16",
-			"turn_detection":     nil,
-			"final_prompt":       bias.context,
-		}
-		if langHint != "" {
-			sessionCfg["language"] = langHint
-		}
-		if werr := writeOmniWSJSON(dctx, c, map[string]any{
-			"type":    "session.update",
-			"session": sessionCfg,
-		}); werr == nil {
-			for {
-				ev, rerr := readOmniWSEvent(dctx, c)
-				if rerr != nil {
-					c.CloseNow()
-					c = nil
-					break
-				}
-				if ev.Type == "transcription_session.updated" {
-					sessionID = ev.SessionID
-					conn = c
-					break
-				}
-				if ev.Type == "error" {
-					c.CloseNow()
-					c = nil
-					break
-				}
-			}
-		} else {
-			c.CloseNow()
-		}
-	}
-	dcancel()
+	conn, sessionID, dialErr := dialOmniWS(ctx, e.client, lease.Endpoint(), langHint, bias, "initial")
 
 	sctx, cancel := context.WithCancel(ctx)
 	pctx, cancelPlanning := context.WithCancel(sctx)
@@ -204,24 +237,200 @@ func (e *Omni) StartStream(ctx context.Context, opts domain.TranscribeOptions, o
 		cancel:         cancel,
 		planningCtx:    pctx,
 		cancelPlanning: cancelPlanning,
-		conn:           conn,
-		sessionID:      sessionID,
-		out:            make(chan []byte, 512),
 		pieceWake:      make(chan struct{}, 1),
 		pieceDone:      make(chan struct{}),
-		readDone:       make(chan struct{}),
-		writeDone:      make(chan struct{}),
-		preview:        conn != nil,
+		reconnectWake:  make(chan struct{}, 1),
+		reconnectDone:  make(chan struct{}),
 	}
 	if conn != nil {
-		go s.writeLoop()
-		go s.readLoop()
-	} else {
-		close(s.readDone)
-		close(s.writeDone)
+		s.attachWSLocked(conn, sessionID, 0, false)
+	} else if dialErr != nil {
+		s.reconnectReason = "initial_failed"
+		select {
+		case s.reconnectWake <- struct{}{}:
+		default:
+		}
 	}
+	go s.reconnectLoop()
 	go s.earlyPiecesLoop()
 	return s, nil
+}
+
+func (s *omniStreamSession) previewTextLocked() string {
+	return joinOmniParts([]string{s.previewPrefix, s.asm.text()})
+}
+
+// attachWSLocked installs a connected WS session and launches its read/write loops.
+// Caller must hold s.mu. Returns any superseded connection and cancel func for closing outside s.mu.
+func (s *omniStreamSession) attachWSLocked(conn *websocket.Conn, sessionID string, baseByte int, keepFrameBuf bool) (*websocket.Conn, context.CancelFunc) {
+	oldConn := s.conn
+	oldCancel := s.wsCancel
+
+	if s.conn != nil {
+		s.previewPrefix = s.previewTextLocked()
+		s.asm = omniAssembler{}
+	}
+	if !keepFrameBuf {
+		s.frameBuf = nil
+	}
+	s.wsGen++
+	gen := s.wsGen
+	wsCtx, wsCancel := context.WithCancel(s.planningCtx)
+	wsOut := make(chan []byte, omniWSOutQueueCap)
+
+	s.conn = conn
+	s.sessionID = sessionID
+	s.wsOut = wsOut
+	s.wsCancel = wsCancel
+	s.wsBaseByte = baseByte
+	s.wsSentBytes = 0
+	s.queued = 0
+	s.preview = true
+	s.rolloverWanted = false
+	s.reconnectReason = ""
+
+	go s.writeLoop(wsCtx, gen, conn, wsOut)
+	go s.readLoop(wsCtx, gen, conn)
+	return oldConn, oldCancel
+}
+
+// dropWSLocked detaches the active WS generation (if gen matches), preserves the
+// accumulated live preview text, and schedules background reconnection.
+// Caller must hold s.mu. Returns the detached conn and cancel func to clean up outside s.mu.
+func (s *omniStreamSession) dropWSLocked(gen uint64, reason string, err error) (*websocket.Conn, context.CancelFunc) {
+	if s.wsGen != gen || s.finished || s.canceled || (!s.preview && s.conn == nil) {
+		return nil, nil
+	}
+	oldConn := s.conn
+	oldCancel := s.wsCancel
+	audioSec := float64(s.audioStart+len(s.audio)) / float64(omniSampleRate*2)
+	queuedBytes := s.queued
+
+	s.previewPrefix = s.previewTextLocked()
+	s.asm = omniAssembler{}
+	s.conn = nil
+	s.sessionID = ""
+	s.wsOut = nil
+	s.wsCancel = nil
+	s.frameBuf = nil
+	s.queued = 0
+	s.wsSentBytes = 0
+	s.preview = false
+	s.rolloverWanted = false
+	s.wsGen++
+
+	if s.planningCtx.Err() == nil {
+		s.reconnectReason = reason
+		select {
+		case s.reconnectWake <- struct{}{}:
+		default:
+		}
+		log.Printf("sglang-omni realtime preview interrupted: model=%s ws_gen=%d reason=%s audio_sec=%.2f queued_bytes=%d err=%v",
+			s.spec.ID, gen, reason, audioSec, queuedBytes, err)
+	}
+	return oldConn, oldCancel
+}
+
+func (s *omniStreamSession) reconnectLoop() {
+	defer close(s.reconnectDone)
+	for {
+		select {
+		case <-s.reconnectWake:
+		case <-s.planningCtx.Done():
+			return
+		}
+		for {
+			s.mu.Lock()
+			if s.finished || s.canceled || s.planningCtx.Err() != nil {
+				s.mu.Unlock()
+				return
+			}
+			rollover := s.rolloverWanted && s.preview
+			if !rollover && s.preview {
+				s.mu.Unlock()
+				break
+			}
+			reason := s.reconnectReason
+			if rollover {
+				reason = "rollover"
+			} else if reason == "" {
+				reason = "reconnect"
+			}
+			failed := s.reconnectFailed
+			lease := s.lease
+			s.mu.Unlock()
+
+			if !rollover && failed > 0 {
+				delay := s.engine.wsReconnectInit()
+				maxDelay := s.engine.wsReconnectMax()
+				for i := 1; i < failed && delay < maxDelay; i++ {
+					delay *= 2
+				}
+				if delay > maxDelay {
+					delay = maxDelay
+				}
+				t := time.NewTimer(delay)
+				select {
+				case <-t.C:
+				case <-s.planningCtx.Done():
+					t.Stop()
+					return
+				}
+			}
+
+			if lease == nil {
+				return
+			}
+			conn, sessionID, err := dialOmniWS(s.planningCtx, s.engine.client, lease.Endpoint(), s.langHint, s.bias, reason)
+			if err != nil {
+				if s.planningCtx.Err() != nil {
+					return
+				}
+				s.mu.Lock()
+				s.reconnectFailed++
+				s.rolloverWanted = false
+				if rollover {
+					s.nextRolloverAt = time.Now().Add(s.engine.wsReconnectMax())
+				}
+				stillDown := !s.preview
+				s.mu.Unlock()
+				if !stillDown {
+					break
+				}
+				continue
+			}
+
+			s.mu.Lock()
+			if s.finished || s.canceled || s.planningCtx.Err() != nil {
+				s.mu.Unlock()
+				conn.CloseNow()
+				return
+			}
+			var baseByte int
+			keepFrameBuf := rollover && s.preview
+			if keepFrameBuf {
+				baseByte = s.audioStart + len(s.audio) - len(s.frameBuf)
+			} else {
+				baseByte = s.audioStart + len(s.audio)
+			}
+			oldConn, oldCancel := s.attachWSLocked(conn, sessionID, baseByte, keepFrameBuf)
+			if rollover {
+				s.reconnectFailed = 0
+			}
+			gen := s.wsGen
+			s.mu.Unlock()
+
+			if oldCancel != nil {
+				oldCancel()
+			}
+			if oldConn != nil {
+				oldConn.CloseNow()
+			}
+			log.Printf("sglang-omni realtime active: model=%s ws_gen=%d session=%s base_sec=%.2f reason=%s",
+				s.spec.ID, gen, sessionID, float64(baseByte)/float64(omniSampleRate*2), reason)
+			break
+		}
+	}
 }
 
 func writeOmniWSJSON(ctx context.Context, c *websocket.Conn, v any) error {
@@ -250,9 +459,12 @@ func (s *omniStreamSession) PushAudio(chunk domain.AudioChunk) error {
 	if len(pcm) == 0 {
 		return nil
 	}
+	var oldConn *websocket.Conn
+	var oldCancel context.CancelFunc
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.finished || s.canceled {
+		s.mu.Unlock()
 		return nil
 	}
 	s.audio = append(s.audio, pcm...)
@@ -261,60 +473,89 @@ func (s *omniStreamSession) PushAudio(chunk domain.AudioChunk) error {
 	default:
 	}
 	if !s.preview {
+		s.mu.Unlock()
 		return nil
 	}
 	s.frameBuf = append(s.frameBuf, pcm...)
 	for len(s.frameBuf) >= omniFrameBytes {
 		frame := append([]byte(nil), s.frameBuf[:omniFrameBytes]...)
 		s.frameBuf = s.frameBuf[omniFrameBytes:]
-		if !s.enqueueFrameLocked(frame) {
+		var ok bool
+		ok, oldConn, oldCancel = s.enqueueFrameLocked(frame)
+		if !ok {
 			break
 		}
+	}
+	s.mu.Unlock()
+
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if oldConn != nil {
+		oldConn.CloseNow()
 	}
 	return nil
 }
 
-func (s *omniStreamSession) enqueueFrameLocked(frame []byte) bool {
-	if s.queued+len(frame) > omniMaxQueuedBytes {
-		s.preview = false
-		return false
+func (s *omniStreamSession) enqueueFrameLocked(frame []byte) (bool, *websocket.Conn, context.CancelFunc) {
+	if s.wsOut == nil || !s.preview {
+		return false, nil, nil
+	}
+	if s.queued+len(frame) > s.engine.wsMaxQueuedBytes() {
+		oldConn, oldCancel := s.dropWSLocked(s.wsGen, "backpressure", nil)
+		return false, oldConn, oldCancel
 	}
 	raw, _ := json.Marshal(map[string]string{
 		"type":  "input_audio_buffer.append",
 		"audio": base64.StdEncoding.EncodeToString(frame),
 	})
 	select {
-	case s.out <- raw:
+	case s.wsOut <- raw:
 		s.queued += len(frame)
-		return true
+		s.wsSentBytes += len(frame)
+		if limit := s.engine.wsRolloverBytes(); limit > 0 && s.wsSentBytes >= limit && !s.rolloverWanted && time.Now().After(s.nextRolloverAt) {
+			s.rolloverWanted = true
+			select {
+			case s.reconnectWake <- struct{}{}:
+			default:
+			}
+		}
+		return true, nil, nil
 	default:
-		s.preview = false
-		return false
+		oldConn, oldCancel := s.dropWSLocked(s.wsGen, "queue_full", nil)
+		return false, oldConn, oldCancel
 	}
 }
 
-func (s *omniStreamSession) writeLoop() {
-	defer close(s.writeDone)
+func (s *omniStreamSession) writeLoop(wsCtx context.Context, gen uint64, conn *websocket.Conn, out <-chan []byte) {
 	for {
 		select {
-		case raw, ok := <-s.out:
+		case raw, ok := <-out:
 			if !ok {
 				return
 			}
 			n := omniAppendAudioBytes(raw)
-			if err := s.conn.Write(s.ctx, websocket.MessageText, raw); err != nil {
+			if err := conn.Write(wsCtx, websocket.MessageText, raw); err != nil {
 				s.mu.Lock()
-				s.preview = false
+				oldConn, oldCancel := s.dropWSLocked(gen, "write_error", err)
 				s.mu.Unlock()
+				if oldCancel != nil {
+					oldCancel()
+				}
+				if oldConn != nil {
+					oldConn.CloseNow()
+				}
 				return
 			}
 			s.mu.Lock()
-			s.queued -= n
-			if s.queued < 0 {
-				s.queued = 0
+			if s.wsGen == gen {
+				s.queued -= n
+				if s.queued < 0 {
+					s.queued = 0
+				}
 			}
 			s.mu.Unlock()
-		case <-s.ctx.Done():
+		case <-wsCtx.Done():
 			return
 		}
 	}
@@ -338,22 +579,33 @@ func omniAppendAudioBytes(msg []byte) int {
 	return n
 }
 
-func (s *omniStreamSession) readLoop() {
-	defer close(s.readDone)
+func (s *omniStreamSession) readLoop(wsCtx context.Context, gen uint64, conn *websocket.Conn) {
 	for {
-		ev, err := readOmniWSEvent(s.ctx, s.conn)
+		ev, err := readOmniWSEvent(wsCtx, conn)
 		if err != nil {
 			s.mu.Lock()
-			s.preview = false
+			oldConn, oldCancel := s.dropWSLocked(gen, "read_error", err)
 			s.mu.Unlock()
+			if oldCancel != nil {
+				oldCancel()
+			}
+			if oldConn != nil {
+				oldConn.CloseNow()
+			}
 			return
 		}
 		switch ev.Type {
 		case "transcription.segment":
 			s.mu.Lock()
-			text, ok := s.asm.apply(ev.Index, ev.Segment, ev.Text, ev.Final)
+			if s.wsGen != gen {
+				s.mu.Unlock()
+				return
+			}
+			_, ok := s.asm.apply(ev.Index, ev.Segment, ev.Text, ev.Final)
+			text := s.previewTextLocked()
 			cb := s.onPartial
 			finished := s.finished
+			s.reconnectFailed = 0
 			s.mu.Unlock()
 			if ok && !finished && cb != nil {
 				cb(domain.PartialTranscript{
@@ -363,10 +615,19 @@ func (s *omniStreamSession) readLoop() {
 				})
 			}
 		case "error":
+			code := "error"
+			if ev.Error != nil && ev.Error.Code != "" {
+				code = ev.Error.Code
+			}
 			s.mu.Lock()
-			s.preview = false
+			oldConn, oldCancel := s.dropWSLocked(gen, "server_error:"+code, nil)
 			s.mu.Unlock()
-			s.conn.CloseNow()
+			if oldCancel != nil {
+				oldCancel()
+			}
+			if oldConn != nil {
+				oldConn.CloseNow()
+			}
 			return
 		}
 	}
@@ -418,19 +679,22 @@ func (s *omniStreamSession) earlyPiecesLoop() {
 		doneCh := make(chan struct{})
 		s.activePieceDone = doneCh
 		var known omniPrior
-		if s.sessionID != "" && s.preview {
+		piecePCM := pending[:cutSamples*2]
+		pieceEndSample := 0
+		if s.sessionID != "" && s.preview && s.wsBaseByte <= start {
 			known.session = s.sessionID
-			if start == 0 && s.langHint != "" {
+			if start == 0 && s.wsBaseByte == 0 && s.langHint != "" {
 				known.text = s.asm.text()
-			} else if start == 0 {
-				known.guessAutoLanguage = true
 			}
+			pieceEndSample = (start + len(piecePCM) - s.wsBaseByte) / 2
 		}
+		pieceIdx := len(s.pieceTexts) + 1
 		leasePtr := &s.lease
 		s.mu.Unlock()
 
-		piecePCM := pending[:cutSamples*2]
-		pieceEndSample := (start + len(piecePCM)) / 2
+		pieceStartSec := float64(start) / float64(omniSampleRate*2)
+		pieceEndSec := float64(start+len(piecePCM)) / float64(omniSampleRate*2)
+		pieceBegin := time.Now()
 		req := omniFinalRequest{
 			pcm:       piecePCM,
 			language:  s.langHint,
@@ -453,6 +717,9 @@ func (s *omniStreamSession) earlyPiecesLoop() {
 				return plainRes.text, nil
 			})
 		}
+
+		log.Printf("sglang-omni early piece: model=%s idx=%d start_sec=%.2f end_sec=%.2f piece_end=%d lang=%q session_reuse=%v guess_auto_lang=%v detected=%q took=%s err=%v",
+			s.spec.ID, pieceIdx, pieceStartSec, pieceEndSec, pieceEndSample, s.langHint, known.session != "", known.guessAutoLanguage, res.language, time.Since(pieceBegin).Round(time.Millisecond), err)
 
 		s.mu.Lock()
 		close(doneCh)
@@ -538,13 +805,14 @@ func (s *omniStreamSession) Finish(ctx context.Context) (domain.Transcription, e
 	if s.preview && len(s.frameBuf) > 0 {
 		frame := append([]byte(nil), s.frameBuf...)
 		s.frameBuf = nil
-		s.enqueueFrameLocked(frame)
+		_, _, _ = s.enqueueFrameLocked(frame)
 	}
 	s.preview = false
 	s.mu.Unlock()
 
 	s.cancelPlanning()
 	<-s.pieceDone
+	<-s.reconnectDone
 	defer s.cleanup()
 
 	s.mu.Lock()
@@ -554,30 +822,35 @@ func (s *omniStreamSession) Finish(ctx context.Context) (domain.Transcription, e
 	tail := append([]byte(nil), s.audio[done-s.audioStart:]...)
 	previewText := s.asm.text()
 	sessionID := s.sessionID
+	wsBaseByte := s.wsBaseByte
 	leasePtr := &s.lease
 	s.mu.Unlock()
 
 	tailText := ""
 	tailLang := ""
+	sessionReused := false
+	var err error
 	if len(tail) > 0 {
 		var known omniPrior
-		known.session = sessionID
-		if done == 0 {
-			if s.langHint != "" {
+		if sessionID != "" && wsBaseByte <= done {
+			known.session = sessionID
+			sessionReused = true
+			if done == 0 && wsBaseByte == 0 && s.langHint != "" {
 				known.text = previewText
-			} else {
-				known.guessAutoLanguage = true
 			}
 		}
-		var err error
 		tailText, tailLang, err = s.engine.transcribeFinal(ctx, leasePtr, s.spec, tail, s.langHint, s.bias, known)
 		if err != nil {
+			log.Printf("sglang-omni stream finish failed: model=%s pieces=%d committed_sec=%.2f tail_sec=%.2f lang=%q session_reuse=%v err=%v",
+				s.spec.ID, len(texts), float64(done)/float64(omniSampleRate*2), float64(len(tail))/float64(omniSampleRate*2), s.langHint, sessionReused, err)
 			return domain.Transcription{}, err
 		}
 	}
 	if lang == "" {
 		lang = configValue(s.langHint, tailLang)
 	}
+	log.Printf("sglang-omni stream finished: model=%s pieces=%d committed_sec=%.2f tail_sec=%.2f lang=%q detected=%q session_reuse=%v guess_auto_lang=false",
+		s.spec.ID, len(texts), float64(done)/float64(omniSampleRate*2), float64(len(tail))/float64(omniSampleRate*2), s.langHint, lang, sessionReused)
 	fullText := joinOmniParts(append(texts, tailText))
 	return transcription(fullText, lang)
 }
@@ -598,8 +871,18 @@ func (s *omniStreamSession) cleanup() {
 	s.releaseOnce.Do(func() {
 		s.cancelPlanning()
 		s.cancel()
-		if s.conn != nil {
-			s.conn.CloseNow()
+		s.mu.Lock()
+		conn := s.conn
+		wsCancel := s.wsCancel
+		s.conn = nil
+		s.wsCancel = nil
+		s.wsOut = nil
+		s.mu.Unlock()
+		if wsCancel != nil {
+			wsCancel()
+		}
+		if conn != nil {
+			conn.CloseNow()
 		}
 		if s.lease != nil {
 			s.lease.Release()
