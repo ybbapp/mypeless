@@ -17,25 +17,145 @@ function section(start, end) {
   return app.slice(from, to);
 }
 
-function composer(canSend = true) {
+function composer(canSend = true, { clipboardText = '', clipboardReject = false } = {}) {
   const messages = [];
-  const input = Object.assign(new EventTarget(), { value: '', focus() {} });
-  const button = Object.assign(new EventTarget(), { dataset: {} });
-  const wrap = { dataset: {} };
-  const modifiers = createModifierController();
-  runInNewContext(section('let composing =', 'function renderModifiers') +
-    section('kbdSendBtn.addEventListener', 'for (const btn of themeToggleButtons)'), {
-    kbdInput: input, kbdSendBtn: button, kbdInputWrap: wrap, kbdModButtons: [],
-    modifierController: modifiers, buildKeyMessage, buildTextMessages,
-    sendControl: message => canSend && messages.push(message),
-    haptics: { selectionTick() {} }, noteRemoteActivity() {}, renderModifiers() {},
+  const toasts = [];
+  const input = Object.assign(new EventTarget(), {
+    value: '',
+    selectionStart: 0,
+    selectionEnd: 0,
+    placeholder: '',
+    focused: false,
+    focus() { this.focused = true; },
+    blur() { this.focused = false; },
+    setRangeText(text, start, end) {
+      this.value = this.value.slice(0, start) + text + this.value.slice(end);
+      this.selectionStart = this.selectionEnd = start + text.length;
+    },
   });
+  const makeBtn = (dataset = {}) => Object.assign(new EventTarget(), {
+    dataset: { ...dataset },
+    attributes: new Map(),
+    setAttribute(k, v) { this.attributes.set(k, v); },
+    getAttribute(k) { return this.attributes.get(k) ?? null; },
+  });
+  const button = makeBtn({ empty: 'true' });
+  button.disabled = false;
+  const toggleBtn = makeBtn();
+  const pasteBtn = makeBtn();
+  const wrap = { dataset: {} };
+  const workspace = Object.assign(new EventTarget(), { dataset: {} });
+  const card = Object.assign(new EventTarget(), {
+    dataset: {},
+    getBoundingClientRect: () => ({ height: 96 }),
+  });
+  const toolbar = { hidden: true };
+  const microStrip = {
+    hidden: false,
+    getBoundingClientRect: () => ({ height: 36 }),
+  };
+  const settingsDrawer = { hidden: true };
+  const settingsOpenBtn = makeBtn();
+  const preSettingsOpenBtn = makeBtn();
+  const settingsCloseBtn = { focus() {} };
+  const trackpad = {
+    dpadEnabled: true,
+    padSize: null,
+    setPadSize(size) { this.padSize = size; },
+    setCardinalDpadEnabled(v) { this.dpadEnabled = Boolean(v); },
+  };
+  const trackpadEl = {
+    dataset: {},
+    getBoundingClientRect: () => ({ width: 360, height: 120 }),
+  };
+  const modifiers = createModifierController();
+  const documentMock = {
+    activeElement: null,
+    adoptedStyleSheets: [],
+  };
+  input.focus = () => {
+    input.focused = true;
+    documentMock.activeElement = input;
+  };
+  input.blur = () => {
+    input.focused = false;
+    if (documentMock.activeElement === input) documentMock.activeElement = null;
+  };
+
+  const env = {
+    kbdInput: input,
+    kbdSendBtn: button,
+    kbdToggleBtn: toggleBtn,
+    kbdPasteBtn: pasteBtn,
+    kbdInputWrap: wrap,
+    kbdModButtons: [],
+    remoteWorkspaceEl: workspace,
+    remoteTopbarEl: { getBoundingClientRect: () => ({ height: 44 }) },
+    screenSlot: { dataset: { visible: 'false' } },
+    composerCard: card,
+    kbdToolbar: toolbar,
+    microStripEl: microStrip,
+    settingsDrawer,
+    settingsOpenBtn,
+    preSettingsOpenBtn,
+    settingsCloseBtn,
+    trackpad,
+    trackpadEl,
+    DEFAULT_EDGE_WIDTH_PX: 28,
+    cardinalDpadEnabled: true,
+    phase: 'connected',
+    oledActive: false,
+    session: { id: 's1' },
+    controlState: { isController: true },
+    requireControl: () => true,
+    syncScreenStageAspect() {},
+    screenController: { setViewportWidth() {} },
+    document: documentMock,
+    window: { innerWidth: 393, innerHeight: 852, addEventListener() {}, visualViewport: null },
+    navigator: {
+      clipboard: {
+        async readText() {
+          if (clipboardReject) throw new Error('NotAllowedError');
+          return clipboardText;
+        },
+      },
+    },
+    showDropToast(text, tone) { toasts.push({ text, tone }); },
+    modifierController: modifiers,
+    createModifierController: () => modifiers,
+    buildKeyMessage,
+    buildTextMessages,
+    sendControl: message => canSend && messages.push(message),
+    haptics: { selectionTick() {}, impactMedium() {} },
+    noteRemoteActivity() {},
+    setTimeout,
+    clearTimeout,
+    viewportSheet: null,
+  };
+
+  runInNewContext(
+    section('const modifierController =', 'function renderRemoteBanner') +
+    section('function syncViewportMetrics(', 'trackpadEl.addEventListener') +
+    section('function keepKeyboardFocus(', 'remoteWorkspaceEl.addEventListener(\'pointerdown\'') +
+    section('kbdToggleBtn.addEventListener', 'for (const btn of themeToggleButtons)'),
+    env,
+  );
   const emit = (type, props) => input.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), props));
-  return { input, button, wrap, messages, modifiers, emit };
+  return {
+    env, input, button, toggleBtn, pasteBtn, wrap, workspace, card, toolbar,
+    microStrip, trackpad, trackpadEl, documentMock, messages, toasts, modifiers, emit,
+  };
 }
 
-test('IME and plain Enter edit locally; click sends all lines once and resets sizing', () => {
+test('IME and plain Enter edit locally; click sends all lines once and resets sizing; empty click sends Enter', () => {
   const { input, button, wrap, messages, emit } = composer();
+  // Empty state: not disabled, sends remote Enter
+  assert.equal(button.disabled, false);
+  assert.equal(button.dataset.empty, 'true');
+  button.dispatchEvent(new Event('click'));
+  assert.deepEqual(messages, [{ type: 'key', key: 'enter', modifiers: [] }]);
+  messages.length = 0;
+
   input.value = '一\n二\n三\n四\n五\n六';
   emit('compositionstart');
   emit('input');
@@ -48,25 +168,33 @@ test('IME and plain Enter edit locally; click sends all lines once and resets si
   assert.ok(emit('keydown', { key: 'Enter' }));
   assert.equal(wrap.dataset.replicatedValue, input.value);
   assert.equal(button.disabled, false);
+  assert.equal(button.dataset.empty, 'false');
   assert.deepEqual(messages, []);
   button.dispatchEvent(new Event('click'));
   button.dispatchEvent(new Event('click'));
-  assert.deepEqual(messages, [{ type: 'text', text: '一\n二\n三\n四\n五\n六' }]);
+  assert.deepEqual(messages, [
+    { type: 'text', text: '一\n二\n三\n四\n五\n六' },
+    { type: 'key', key: 'enter', modifiers: [] },
+  ]);
   assert.equal(input.value, '');
   assert.equal(wrap.dataset.replicatedValue, '');
-  assert.equal(button.disabled, true);
+  assert.equal(button.dataset.empty, 'true');
+  assert.equal(button.disabled, false);
 });
 
 test('armed shortcuts preserve the draft and ignore composition and paste', () => {
-  const { input, modifiers, messages, emit } = composer();
+  const { input, modifiers, messages, emit, env } = composer();
   input.value = '草稿';
   const keys = ['cmd', 'opt', 'ctrl', 'shift'];
   for (const key of keys) modifiers.tap(key);
+  env.renderModifiers();
+  assert.match(input.placeholder, /已按住 ⌘⌥⌃⇧/);
   const insert = { inputType: 'insertText', data: 'K' };
   assert.ok(emit('beforeinput', { ...insert, isComposing: true }));
   assert.ok(emit('beforeinput', { ...insert, inputType: 'insertFromPaste' }));
   assert.equal(emit('beforeinput', insert), false);
   assert.deepEqual(messages, [{ type: 'key', key: 'k', modifiers: keys }]);
+  assert.equal(input.placeholder, '输入文字或指令');
   assert.ok(emit('beforeinput', insert));
   assert.equal(emit('keydown', { key: 'Enter', metaKey: true }), false);
   assert.deepEqual(messages[1], { type: 'text', text: '草稿' });
@@ -93,15 +221,105 @@ test('input-only keyboard removes just the shortcut; rejected send keeps the dra
 test('composer, screen-off and icon toolbar retain labels and safe layout', () => {
   const html = read('mic.html');
   const css = read('style.css');
-  assert.match(html, /<textarea id="kbd-input"[^>]*rows="3"[^>]*enterkeyhint="enter"/);
-  assert.match(html, /kbd-composer-actions[\s\S]*?id="kbd-attach-btn"[\s\S]*?id="kbd-send-btn"/);
-  assert.doesNotMatch(html + app, /kbd-close|topbar-mute-label/);
+  assert.match(html, /<textarea id="kbd-input"[^>]*rows="1"[^>]*enterkeyhint="enter"/);
+  assert.match(html, /id="composer-card"[\s\S]*?id="kbd-toggle"[\s\S]*?id="kbd-paste-btn"[\s\S]*?id="kbd-attach-btn"[\s\S]*?id="dictation-cancel-btn"[\s\S]*?id="dictation-btn"[\s\S]*?id="kbd-send-btn"/);
+  assert.match(html, /id="kbd-toolbar"[\s\S]*?data-remote-key="tab"[\s\S]*?data-remote-key="escape"[\s\S]*?data-remote-key="backspace"[\s\S]*?data-remote-key="left"[\s\S]*?data-remote-key="right"/);
+  assert.doesNotMatch(html + app, /(?<![\w-])kbd-close(?![\w-])|topbar-mute-label|kbd-composer-actions|core-actions/);
   assert.match(html, /id="oled-now"[^>]*>\s*<svg class="icon-oled-off"/);
   const toolbar = html.slice(html.indexOf('id="micro-main"'), html.indexOf('</div>', html.indexOf('id="micro-main"')));
-  assert.equal(toolbar.match(/<button [^>]*aria-label="[^"]+"[^>]*title="[^"]+"[^>]*>\s*<svg/g)?.length, 6);
+  assert.equal(toolbar.match(/<button [^>]*aria-label="[^"]+"[^>]*title="[^"]+"[^>]*>\s*<svg/g)?.length, 5);
   assert.match(css, /content: attr\(data-replicated-value\)/);
-  assert.match(css, /--composer-max-h: calc\(5 \*/);
-  assert.match(css, /\.kbd-input\s*\{[^}]*overflow-y: auto/);
+  assert.match(css, /--composer-max-h:\s*92px/);
+  assert.match(css, /\.composer-card\s*\{[^}]*border-radius:\s*26px/);
+  assert.match(css, /\.composer-card\s*\{[^}]*padding:\s*14px 10px 10px 16px/);
+  assert.match(css, /\.kbd-input\s*\{[^}]*overflow-y:\s*auto/);
+});
+
+test('keepKeyboardFocus preserves focus on [data-keep-kbd="true"] and allows toggle/attach/input', () => {
+  const { env, input, toggleBtn, workspace, toolbar, microStrip, card } = composer();
+  toggleBtn.dispatchEvent(new Event('click'));
+  assert.equal(env.isKeyboardOpen(), true);
+  assert.equal(input.focused, true);
+  assert.equal(toolbar.hidden, false);
+  assert.equal(microStrip.hidden, true);
+  assert.equal(card.dataset.kbdOpen, 'true');
+
+  const dispatchDown = (type, keepKbdAttr) => {
+    const ev = new Event(type, { cancelable: true });
+    Object.defineProperty(ev, 'target', {
+      value: {
+        closest: selector => (selector === '[data-keep-kbd]' && keepKbdAttr !== null
+          ? { dataset: { keepKbd: keepKbdAttr } }
+          : null),
+      },
+    });
+    workspace.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  };
+
+  assert.equal(dispatchDown('pointerdown', 'true'), true);
+  assert.equal(dispatchDown('mousedown', 'true'), true);
+  assert.equal(dispatchDown('pointerdown', 'false'), false);
+  assert.equal(dispatchDown('mousedown', 'false'), false);
+  assert.equal(dispatchDown('pointerdown', null), false);
+
+  // Explicit close via kbd-toggle preserves draft
+  input.value = '草稿保留';
+  toggleBtn.dispatchEvent(new Event('click'));
+  assert.equal(env.isKeyboardOpen(), false);
+  assert.equal(input.focused, false);
+  assert.equal(toolbar.hidden, true);
+  assert.equal(microStrip.hidden, false);
+  assert.equal(input.value, '草稿保留');
+});
+
+test('paste button inserts clipboard text at cursor and handles empty or denied clipboard', async () => {
+  const ok = composer(true, { clipboardText: '粘贴内容' });
+  ok.input.value = '前-后';
+  ok.input.selectionStart = 1;
+  ok.input.selectionEnd = 2;
+  ok.toggleBtn.dispatchEvent(new Event('click'));
+  ok.pasteBtn.dispatchEvent(new Event('click'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ok.input.value, '前粘贴内容后');
+  assert.equal(ok.input.focused, true);
+
+  const empty = composer(true, { clipboardText: '' });
+  empty.pasteBtn.dispatchEvent(new Event('click'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(empty.toasts[0]?.text, '剪贴板没有文字');
+
+  const denied = composer(true, { clipboardReject: true });
+  denied.pasteBtn.dispatchEvent(new Event('click'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(denied.input.focused, true);
+  assert.equal(denied.toasts[0]?.text, '请长按输入框粘贴');
+});
+
+test('long-press send button sends draft plus enter and suppresses duplicate click', async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const { input, button, messages } = composer();
+  input.value = 'hello';
+  button.dispatchEvent(new Event('pointerdown', { cancelable: true }));
+  context.mock.timers.tick(420);
+  button.dispatchEvent(new Event('pointerup'));
+  button.dispatchEvent(new Event('click'));
+  assert.deepEqual(messages, [
+    { type: 'text', text: 'hello' },
+    { type: 'key', key: 'enter', modifiers: [] },
+  ]);
+  assert.equal(input.value, '');
+});
+
+test('syncPadSize suspends cardinal D-pad when keyboardOpen and height < 140px, and restores on close', () => {
+  const { env, toggleBtn, trackpad, trackpadEl } = composer();
+  env.syncPadSize();
+  assert.equal(trackpad.dpadEnabled, true);
+  toggleBtn.dispatchEvent(new Event('click'));
+  assert.equal(trackpad.dpadEnabled, false);
+  assert.equal(trackpadEl.dataset.compactHint, 'false');
+  toggleBtn.dispatchEvent(new Event('click'));
+  assert.equal(trackpad.dpadEnabled, true);
 });
 
 const flush = () => new Promise(resolve => setImmediate(resolve));

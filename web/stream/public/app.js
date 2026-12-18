@@ -211,15 +211,16 @@ const microSpacesEl = el('micro-spaces');
 const microDeleteEl = el('micro-delete');
 const mediaToggleBtn = el('media-toggle');
 const spacesToggleBtn = el('spaces-toggle');
-const coreActionsEl = el('core-actions');
+const composerCard = el('composer-card');
+const kbdToolbar = el('kbd-toolbar');
 const dictationBtn = el('dictation-btn');
 const dictationLabel = el('dictation-label');
 const dictationCancelBtn = el('dictation-cancel-btn');
 
 const kbdToggleBtn = el('kbd-toggle');
+const kbdPasteBtn = el('kbd-paste-btn');
 const kbdSendBtn = el('kbd-send-btn');
 const kbdInputWrap = el('kbd-input-wrap');
-const kbdDock = el('kbd-dock');
 const kbdInput = el('kbd-input');
 const kbdAttachBtn = el('kbd-attach-btn');
 const filePickerInput = el('file-picker');
@@ -785,24 +786,64 @@ const trackpad = createTrackpadController({
 });
 
 const modifierController = createModifierController();
+const MOD_SYMBOLS = { cmd: '⌘', opt: '⌥', ctrl: '⌃', shift: '⇧' };
 let composing = false;
+let keyboardOpen = false;
 
-function syncComposer() {
-  kbdInputWrap.dataset.replicatedValue = kbdInput.value;
-  kbdSendBtn.dataset.empty = String(!kbdInput.value);
-  kbdSendBtn.disabled = composing || !kbdInput.value;
+function isKeyboardOpen() {
+  return keyboardOpen;
 }
 
-function sendDraft() {
-  if (composing || !kbdInput.value) return;
+function syncComposer() {
+  const hasText = Boolean(kbdInput.value);
+  kbdInputWrap.dataset.replicatedValue = kbdInput.value;
+  kbdSendBtn.dataset.empty = String(!hasText);
+  kbdSendBtn.disabled = composing;
+  const label = hasText ? '发送' : '回车';
+  kbdSendBtn.setAttribute?.('aria-label', label);
+  kbdSendBtn.title = hasText ? '发送（长按发送并回车）' : '回车';
+  const activeMods = modifierController.getActiveModifiers();
+  if (activeMods.length > 0) {
+    const armed = activeMods.map(mod => MOD_SYMBOLS[mod] ?? mod).join('');
+    kbdInput.placeholder = `已按住 ${armed} · 输入按键发快捷键`;
+  } else {
+    kbdInput.placeholder = '输入文字或指令';
+  }
+}
+
+function sendDraft({ withEnter = false } = {}) {
+  if (composing) return;
+  if (!kbdInput.value) {
+    const enterMsg = buildKeyMessage('enter', modifierController.getActiveModifiers());
+    if (!enterMsg || !sendControl(enterMsg)) return;
+    modifierController.consumeOnce();
+    renderModifiers();
+    haptics.impactMedium?.();
+    if (isKeyboardOpen()) {
+      kbdInput.focus?.({ preventScroll: true });
+    }
+    return;
+  }
   const messages = buildTextMessages(kbdInput.value);
-  if (!messages.length || !messages.every(sendControl)) return;
+  if (!messages.length || !messages.every(sendControl)) {
+    if (typeof phase !== 'undefined' && phase !== 'connected') {
+      showDropToast?.('连接已断开，草稿已保留', 'error', 2400);
+    }
+    return;
+  }
   kbdInput.value = '';
   modifierController.consumeOnce();
   renderModifiers();
   syncComposer();
-  kbdInput.focus({ preventScroll: true });
-  haptics.selectionTick();
+  if (withEnter) {
+    sendControl(buildKeyMessage('enter', []));
+    haptics.impactMedium?.();
+  } else {
+    haptics.selectionTick();
+  }
+  if (isKeyboardOpen()) {
+    kbdInput.focus?.({ preventScroll: true });
+  }
 }
 
 function renderModifiers() {
@@ -813,30 +854,44 @@ function renderModifiers() {
     btn.dataset.state = state;
     btn.setAttribute('aria-pressed', String(state !== 'off'));
   }
+  syncComposer();
 }
 
 function setKeyboardOpen(open) {
   if (open && !requireControl()) return;
-  const next = Boolean(open) && phase === 'connected';
-  kbdDock.hidden = !next;
-  kbdToggleBtn.setAttribute('aria-expanded', String(next));
-  kbdToggleBtn.title = next ? '收起虚拟键盘' : '呼出虚拟键盘';
-  kbdToggleBtn.setAttribute('aria-label', kbdToggleBtn.title);
+  const next = Boolean(open) && phase === 'connected' && !oledActive && settingsDrawer.hidden;
+  keyboardOpen = next;
+  if (remoteWorkspaceEl) remoteWorkspaceEl.dataset.kbdOpen = String(next);
+  if (composerCard) composerCard.dataset.kbdOpen = String(next);
+  if (kbdToolbar) kbdToolbar.hidden = !next;
+  if (microStripEl) microStripEl.hidden = next;
+  if (kbdToggleBtn) {
+    kbdToggleBtn.setAttribute('aria-expanded', String(next));
+    const toggleLabel = next ? '收起键盘' : '展开键盘';
+    kbdToggleBtn.title = toggleLabel;
+    kbdToggleBtn.setAttribute('aria-label', toggleLabel);
+  }
   if (next) {
     kbdInput.focus?.({ preventScroll: true });
-    kbdDock.scrollIntoView({ block: 'nearest' });
   } else {
-    kbdInput.blur?.();
+    if (typeof document !== 'undefined' && document.activeElement === kbdInput) {
+      kbdInput.blur?.();
+    }
     if (phase !== 'connected' || !controlState.isController || !session) kbdInput.value = '';
     composing = false;
     modifierController.clearAll();
     renderModifiers();
   }
   syncComposer();
+  syncViewportMetrics();
+  syncPadSize();
 }
 
 function setSettingsOpen(open) {
   const next = Boolean(open);
+  if (next) {
+    setKeyboardOpen(false);
+  }
   settingsDrawer.hidden = !next;
   settingsOpenBtn.setAttribute('aria-expanded', String(next));
   preSettingsOpenBtn.setAttribute('aria-expanded', String(next));
@@ -1096,10 +1151,16 @@ function syncDictationAndCaptionSkip(vm = lastCaptionVm) {
     canSkipPolish: vm?.canSkipPolish,
   });
   const isDictating = Boolean(dc.showCancel);
-  coreActionsEl.dataset.dictating = String(isDictating);
+  if (composerCard) composerCard.dataset.dictating = String(isDictating);
   dictationBtn.dataset.tone = dc.primary.tone;
+  dictationBtn.dataset.blocked = String(
+    dc.primary.tone === 'idle'
+    && (Boolean(session?.muted) || !remoteState.enabled || remoteErrorCode === 'disabled' || !controlState.isController),
+  );
   dictationBtn.disabled = dc.primary.disabled;
   dictationBtn.dataset.action = dc.primary.action ?? '';
+  dictationBtn.setAttribute('aria-label', dc.primary.label);
+  dictationBtn.title = dc.primary.label;
   dictationLabel.textContent = dc.primary.label;
   dictationCancelBtn.hidden = !dc.showCancel;
   captionSkipPolishBtn.hidden = !(captionSlot.dataset.visible === 'true' && dc.showCaptionSkipPolish);
@@ -1749,6 +1810,7 @@ function refreshSavedHostProbes() {
         renderSavedHosts();
       }
       if (deviceSwitcherOpen) {
+    setKeyboardOpen(false);
         renderDeviceSwitcher();
       }
     },
@@ -1864,6 +1926,7 @@ function setDeviceSwitcherOpen(open) {
     topbarDeviceBtn.setAttribute('aria-expanded', String(deviceSwitcherOpen));
   }
   if (deviceSwitcherOpen) {
+    setKeyboardOpen(false);
     renderDeviceSwitcher();
     refreshSavedHostProbes();
   }
@@ -2959,6 +3022,7 @@ screenPipBtn.addEventListener('click', () => {
 });
 
 screenFullscreenBtn.addEventListener('click', () => {
+  setKeyboardOpen(false);
   void requestVideoFullscreenSafe(screenStage, screenVideo, document);
 });
 
@@ -3177,16 +3241,51 @@ if (clusterHostsListEl) {
   });
 }
 
+const viewportSheet = typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in document
+  ? new CSSStyleSheet()
+  : null;
+if (viewportSheet) {
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets, viewportSheet];
+}
+
+function syncViewportMetrics() {
+  const vv = window.visualViewport;
+  const vvh = Math.max(0, Math.round(vv?.height || window.innerHeight || 0));
+  const vvt = Math.max(0, Math.round(vv?.offsetTop || 0));
+  if (viewportSheet && vvh > 0) {
+    viewportSheet.replaceSync(`:root { --vvh: ${vvh}px; --vvt: ${vvt}px; }`);
+  }
+  if (remoteWorkspaceEl) {
+    const watchingScreen = screenSlot?.dataset.visible === 'true';
+    const topbarH = remoteTopbarEl?.getBoundingClientRect().height || 46;
+    const composerH = composerCard?.getBoundingClientRect().height || 96;
+    const barH = kbdToolbar && !kbdToolbar.hidden ? 36 : (microStripEl?.getBoundingClientRect().height || 36);
+    const availableStage = vvh > 0 ? (vvh - topbarH - composerH - barH - 36) : 300;
+    const compactStage = Boolean(watchingScreen && keyboardOpen && availableStage < 220);
+    remoteWorkspaceEl.dataset.compactStage = String(compactStage);
+  }
+}
+
 function syncPadSize() {
   const { width, height } = trackpadEl.getBoundingClientRect();
   trackpad.setPadSize({ width: width - DEFAULT_EDGE_WIDTH_PX, height });
+  const suspendDpad = Boolean(keyboardOpen && height > 0 && height < 140);
+  trackpad.setCardinalDpadEnabled(cardinalDpadEnabled && !suspendDpad);
+  trackpadEl.dataset.compactHint = String(height > 0 && height < 120);
 }
 
 window.addEventListener('resize', () => {
   screenController.setViewportWidth(window.innerWidth);
+  syncViewportMetrics();
   syncScreenStageAspect();
   syncPadSize();
 });
+window.visualViewport?.addEventListener('resize', () => {
+  syncViewportMetrics();
+  syncScreenStageAspect();
+  syncPadSize();
+});
+window.visualViewport?.addEventListener('scroll', syncViewportMetrics);
 if (typeof ResizeObserver === 'function') {
   new ResizeObserver(syncPadSize).observe(trackpadEl);
 }
@@ -3291,6 +3390,19 @@ function readRepeatPayload(btn) {
   return { key, mods };
 }
 
+function keepKeyboardFocus(event) {
+  if (!keyboardOpen || document.activeElement !== kbdInput) return;
+  if (event.button !== undefined && event.button !== 0) return;
+  if (event.isPrimary === false || !event.cancelable) return;
+  const target = event.target?.closest?.('[data-keep-kbd]');
+  if (!target || target.dataset.keepKbd !== 'true') return;
+  event.preventDefault();
+}
+
+for (const type of ['pointerdown', 'mousedown']) {
+  remoteWorkspaceEl.addEventListener(type, keepKeyboardFocus, { capture: true, passive: false });
+}
+
 remoteWorkspaceEl.addEventListener('pointerdown', event => {
   const repeatBtn = event.target.closest('[data-key-repeat="true"]');
   if (!repeatBtn) return;
@@ -3368,8 +3480,8 @@ remoteWorkspaceEl.addEventListener('click', event => {
     }
     const modsAttr = keyBtn.dataset.remoteMods ?? '';
     const presetMods = modsAttr ? modsAttr.split(',').filter(Boolean) : [];
-    const inKbdDock = Boolean(keyBtn.closest('#kbd-dock'));
-    const mods = inKbdDock
+    const inKbdToolbar = Boolean(keyBtn.closest('#kbd-toolbar'));
+    const mods = inKbdToolbar
       ? [...presetMods, ...modifierController.getActiveModifiers()]
       : presetMods;
     if (sendControl(buildKeyMessage(key, mods))) {
@@ -3382,7 +3494,7 @@ remoteWorkspaceEl.addEventListener('click', event => {
         setMicroPanel('delete');
       }
     }
-    if (inKbdDock) {
+    if (inKbdToolbar) {
       modifierController.consumeOnce();
       renderModifiers();
     }
@@ -3441,11 +3553,70 @@ captionSkipPolishBtn.addEventListener('click', () => {
 
 kbdToggleBtn.addEventListener('click', () => {
   haptics.selectionTick();
-  setKeyboardOpen(kbdDock.hidden);
+  setKeyboardOpen(!keyboardOpen);
 });
 
-kbdSendBtn.addEventListener('pointerdown', event => event.preventDefault());
-kbdSendBtn.addEventListener('click', sendDraft);
+kbdPasteBtn?.addEventListener('click', async () => {
+  if (!requireControl()) return;
+  try {
+    if (!navigator.clipboard?.readText) {
+      throw new Error('clipboard_unavailable');
+    }
+    const text = await navigator.clipboard.readText();
+    if (!text) {
+      showDropToast('剪贴板没有文字', 'info', 1600);
+      return;
+    }
+    const start = kbdInput.selectionStart ?? kbdInput.value.length;
+    const end = kbdInput.selectionEnd ?? kbdInput.value.length;
+    if (typeof kbdInput.setRangeText === 'function') {
+      kbdInput.setRangeText(text, start, end, 'end');
+    } else {
+      kbdInput.value = kbdInput.value.slice(0, start) + text + kbdInput.value.slice(end);
+    }
+    syncComposer();
+    if (keyboardOpen) {
+      kbdInput.focus?.({ preventScroll: true });
+    }
+    haptics.selectionTick();
+  } catch {
+    kbdInput.focus?.({ preventScroll: true });
+    showDropToast('请长按输入框粘贴', 'info', 2000);
+  }
+});
+
+let sendLongPressTimer = null;
+let sendLongPressFired = false;
+
+function clearSendLongPress() {
+  if (sendLongPressTimer !== null) {
+    clearTimeout(sendLongPressTimer);
+    sendLongPressTimer = null;
+  }
+}
+
+kbdSendBtn.addEventListener('pointerdown', event => {
+  clearSendLongPress();
+  sendLongPressFired = false;
+  if (event.button !== undefined && event.button !== 0) return;
+  if (!composing && kbdInput.value) {
+    sendLongPressTimer = setTimeout(() => {
+      sendLongPressTimer = null;
+      sendLongPressFired = true;
+      sendDraft({ withEnter: true });
+    }, 420);
+  }
+});
+kbdSendBtn.addEventListener('pointerup', clearSendLongPress);
+kbdSendBtn.addEventListener('pointercancel', clearSendLongPress);
+kbdSendBtn.addEventListener('lostpointercapture', clearSendLongPress);
+kbdSendBtn.addEventListener('click', () => {
+  if (sendLongPressFired) {
+    sendLongPressFired = false;
+    return;
+  }
+  sendDraft();
+});
 
 for (const modBtn of kbdModButtons) {
   modBtn.addEventListener('click', () => {
@@ -3454,11 +3625,28 @@ for (const modBtn of kbdModButtons) {
     haptics.selectionTick();
     renderModifiers();
     noteRemoteActivity();
-    if (!kbdDock.hidden) {
+    if (keyboardOpen) {
       kbdInput.focus?.({ preventScroll: true });
     }
   });
 }
+
+kbdInput.addEventListener('focus', () => {
+  if (!controlState.isController) {
+    kbdInput.blur?.();
+    requireControl();
+    return;
+  }
+  if (!keyboardOpen && phase === 'connected' && !oledActive && settingsDrawer.hidden) {
+    setKeyboardOpen(true);
+  }
+});
+
+kbdInput.addEventListener('blur', () => {
+  if (keyboardOpen && document.activeElement !== kbdInput) {
+    setKeyboardOpen(false);
+  }
+});
 
 kbdInput.addEventListener('compositionstart', () => {
   composing = true;
@@ -3768,6 +3956,7 @@ function setDropOverlayVisible(active) {
 async function flushFileDropQueue() {
   if (dropSending) return;
   dropSending = true;
+  if (kbdAttachBtn) kbdAttachBtn.dataset.busy = 'true';
   try {
     while (dropQueue.length > 0) {
       const entry = dropQueue.shift();
@@ -3793,6 +3982,7 @@ async function flushFileDropQueue() {
     }
   } finally {
     dropSending = false;
+    if (kbdAttachBtn) kbdAttachBtn.dataset.busy = 'false';
   }
 }
 
@@ -3859,6 +4049,11 @@ if (kbdAttachBtn && filePickerInput) {
       showDropToast(fileDropNotice(readiness.error), 'error', 3200);
       return;
     }
+    if (dropSending) {
+      showDropToast('正在发送文件…', 'info', 1600);
+      return;
+    }
+    setKeyboardOpen(false);
     filePickerInput.value = '';
     filePickerInput.click();
   });
