@@ -64,6 +64,52 @@ func TestHelperFakeCodexRPC(t *testing.T) {
 		case "initialized":
 
 		case "model/list":
+			if mode == "smart_catalog" {
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      id,
+					"result": map[string]any{
+						"data": []map[string]any{
+							{"id": "text-embedding-3-small", "outputModalities": []string{"embedding"}},
+							{"id": "whisper-1", "inputModalities": []string{"audio"}, "outputModalities": []string{"text"}},
+							{"id": "tts-1", "outputModalities": []string{"audio"}},
+							{"id": "sora-2", "outputModalities": []string{"video"}},
+							{"id": "gpt-image-1", "outputModalities": []string{"image"}},
+							{"id": "dall-e-3"},
+							{"id": "custom-disabled-text", "capabilities": map[string]any{"text": false}},
+							{
+								"id":                     "gpt-5-mini",
+								"defaultReasoningEffort": "medium",
+								"supportedReasoningEfforts": []map[string]any{
+									{"reasoningEffort": "low"},
+									{"reasoningEffort": "medium"},
+									{"reasoningEffort": "high"},
+								},
+							},
+							{
+								"id":                     "gpt-6-luna",
+								"hidden":                 true,
+								"defaultReasoningEffort": "low",
+								"supportedReasoningEfforts": []map[string]any{
+									{"reasoningEffort": "none"},
+									{"reasoningEffort": "low"},
+									{"reasoningEffort": "medium"},
+								},
+							},
+							{
+								"id":                     "my-proxy/custom-default",
+								"isDefault":              true,
+								"defaultReasoningEffort": "medium",
+								"supportedReasoningEfforts": []map[string]any{
+									{"reasoningEffort": "low"},
+									{"reasoningEffort": "medium"},
+								},
+							},
+						},
+					},
+				})
+				continue
+			}
 			write(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      id,
@@ -111,12 +157,19 @@ func TestHelperFakeCodexRPC(t *testing.T) {
 			case "sources_nonempty":
 				sources = []string{"AGENTS.md"}
 			}
+			if reqModel, _ := params["model"].(string); reqModel != "" {
+				recordEvent("thread_model:" + reqModel)
+			}
+			respModel := "fake-gpt-mini"
+			if reqModel, _ := params["model"].(string); reqModel != "" {
+				respModel = reqModel
+			}
 			write(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      id,
 				"result": map[string]any{
 					"thread":               map[string]any{"id": fmt.Sprintf("thr-%d-%d", os.Getpid(), threadSeq)},
-					"model":                "fake-gpt-mini",
+					"model":                respModel,
 					"isolatedDynamicTools": isolated,
 					"instructionSources":   sources,
 				},
@@ -127,6 +180,9 @@ func TestHelperFakeCodexRPC(t *testing.T) {
 			tid, _ := params["threadId"].(string)
 			turnSeq++
 			recordEvent(fmt.Sprintf("turn_start:%d", turnSeq))
+			if eff, _ := params["effort"].(string); eff != "" {
+				recordEvent("turn_effort:" + eff)
+			}
 			write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"turn": map[string]any{"id": fmt.Sprintf("turn-%d", turnSeq)}}})
 
 			switch mode {
@@ -405,6 +461,94 @@ func TestThreadRunTextTurnFailedStatus(t *testing.T) {
 	_, err = thread.RunTextTurn(t.Context(), "hi", nil)
 	if !errors.Is(err, ErrCodexUnavailable) {
 		t.Fatalf("expected ErrCodexUnavailable on failed turn, got %v", err)
+	}
+}
+
+func TestSmartCatalogFilteringScoringAndOverrides(t *testing.T) {
+	pool, report := newFakePool(t, "smart_catalog")
+	defer pool.Close()
+
+	cat, err := pool.ProbeCatalog(t.Context())
+	if err != nil {
+		t.Fatalf("ProbeCatalog failed: %v", err)
+	}
+	if got := readReport(t, report); got != "" {
+		t.Fatalf("ProbeCatalog must not start a turn, got %q", got)
+	}
+	if cat.SelectedModel != "gpt-6-luna" || cat.SelectedDisplayName != "GPT-6 Luna" || cat.SelectedEffort != "none" || !cat.AutoSelected {
+		t.Fatalf("unexpected auto selection: %+v", cat)
+	}
+	if len(cat.Models) != 3 {
+		t.Fatalf("expected 3 text-capable models after filtering non-text models, got %d: %+v", len(cat.Models), cat.Models)
+	}
+	for _, m := range cat.Models {
+		switch m.ID {
+		case "gpt-6-luna", "gpt-5-mini", "my-proxy/custom-default":
+		default:
+			t.Fatalf("non-text model leaked into catalog: %+v", m)
+		}
+	}
+
+	// Explicit override applies per thread without restarting subprocess.
+	tAuto, err := pool.OpenThread(t.Context(), ThreadInit{BaseInstructions: "hi"})
+	if err != nil {
+		t.Fatalf("OpenThread auto failed: %v", err)
+	}
+	pid1 := tAuto.ProcessPID()
+	if tAuto.Model() != "gpt-6-luna" || tAuto.Effort() != "none" {
+		t.Fatalf("auto thread = (%q, %q), want (gpt-6-luna, none)", tAuto.Model(), tAuto.Effort())
+	}
+	_ = tAuto.Close()
+
+	tOverride, err := pool.OpenThread(t.Context(), ThreadInit{
+		BaseInstructions: "hi",
+		Model:            "gpt-5-mini",
+		ReasoningEffort:  "medium",
+	})
+	if err != nil {
+		t.Fatalf("OpenThread override failed: %v", err)
+	}
+	if tOverride.ProcessPID() != pid1 {
+		t.Fatalf("expected persistent subprocess reuse, got pid %d vs %d", tOverride.ProcessPID(), pid1)
+	}
+	if tOverride.Model() != "gpt-5-mini" || tOverride.Effort() != "medium" {
+		t.Fatalf("override thread = (%q, %q), want (gpt-5-mini, medium)", tOverride.Model(), tOverride.Effort())
+	}
+	_ = tOverride.Close()
+
+	// Unsupported explicit effort falls back to lowest supported effort.
+	tFallbackEff, err := pool.OpenThread(t.Context(), ThreadInit{
+		BaseInstructions: "hi",
+		Model:            "my-proxy/custom-default",
+		ReasoningEffort:  "none",
+	})
+	if err != nil {
+		t.Fatalf("OpenThread fallback effort failed: %v", err)
+	}
+	if tFallbackEff.Effort() != "low" {
+		t.Fatalf("expected unsupported effort none to fall back to low, got %q", tFallbackEff.Effort())
+	}
+	_ = tFallbackEff.Close()
+
+	// Third-party/proxy model marked isDefault wins when no known family matches.
+	thirdParty := filterTextModels([]codexModelInfo{
+		{ID: "whisper-large-v3"},
+		{ID: "vendor/other-model"},
+		{ID: "vendor/custom-default", IsDefault: true, DefaultReasoningEffort: "medium"},
+	})
+	tpCat := selectFromCatalog(thirdParty, "", "")
+	if tpCat.SelectedModel != "vendor/custom-default" || !tpCat.AutoSelected || tpCat.SelectedEffort != "medium" {
+		t.Fatalf("unexpected third-party catalog selection: %+v", tpCat)
+	}
+
+	// Fallback picks first non-hidden text-capable model when no family or isDefault matches.
+	fallbackOnly := filterTextModels([]codexModelInfo{
+		{ID: "hidden-exp", Hidden: true},
+		{ID: "visible-alpha"},
+	})
+	fbCat := selectFromCatalog(fallbackOnly, "", "")
+	if fbCat.SelectedModel != "visible-alpha" || !fbCat.AutoSelected {
+		t.Fatalf("unexpected fallback selection: %+v", fbCat)
 	}
 }
 

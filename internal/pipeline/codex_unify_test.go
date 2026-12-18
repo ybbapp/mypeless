@@ -137,3 +137,55 @@ func TestCanvasDriverProviderStrictlyFollowsLLMProvider(t *testing.T) {
 		t.Fatalf("unexpected provider calls: %+v", seen)
 	}
 }
+
+func TestCodexLiveCanvasEnabledByDefaultAndOptOut(t *testing.T) {
+	// Zero-value compatible: old config with LiveCanvas=false gets live calibration automatically on Codex.
+	sCodexDefault := domain.Settings{
+		AutoPolish: true,
+		LiveCanvas: false,
+		LLM:        domain.LLMConfig{Provider: string(domain.LLMCodex)},
+	}
+	if !sCodexDefault.LiveCanvasEnabled() {
+		t.Fatal("expected LiveCanvasEnabled true by default for Codex")
+	}
+
+	// Explicit opt-out disables live calibration for Codex.
+	sCodexOptOut := sCodexDefault
+	sCodexOptOut.CodexDisableLiveCanvas = true
+	if sCodexOptOut.LiveCanvasEnabled() {
+		t.Fatal("expected LiveCanvasEnabled false when CodexDisableLiveCanvas is true")
+	}
+
+	// Third-party providers still require explicit LiveCanvas opt-in.
+	sThirdPartyOff := domain.Settings{
+		AutoPolish: true,
+		LiveCanvas: false,
+		LLM:        domain.LLMConfig{Provider: "openai", BaseURL: "https://api.openai.com/v1", Model: "gpt-4o-mini"},
+	}
+	if sThirdPartyOff.LiveCanvasEnabled() {
+		t.Fatal("expected LiveCanvasEnabled false for third-party when LiveCanvas is false")
+	}
+	sThirdPartyOn := sThirdPartyOff
+	sThirdPartyOn.LiveCanvas = true
+	if !sThirdPartyOn.LiveCanvasEnabled() {
+		t.Fatal("expected LiveCanvasEnabled true for third-party when LiveCanvas is true")
+	}
+
+	// resolveLLM must not pin Codex auto-selection to a stale CachedModel.
+	ctrl := NewController(Deps{})
+	resolved := ctrl.resolveLLM(t.Context(), domain.LLMConfig{
+		Provider:    string(domain.LLMCodex),
+		CachedModel: "stale-old-model",
+	})
+	if resolved.Model != string(domain.LLMCodex) {
+		t.Fatalf("expected codex placeholder for auto-selection, got %q", resolved.Model)
+	}
+	resolvedExplicit := ctrl.resolveLLM(t.Context(), domain.LLMConfig{
+		Provider:    string(domain.LLMCodex),
+		Model:       "gpt-5-mini",
+		CachedModel: "stale-old-model",
+	})
+	if resolvedExplicit.Model != "gpt-5-mini" {
+		t.Fatalf("expected explicit model preserved, got %q", resolvedExplicit.Model)
+	}
+}

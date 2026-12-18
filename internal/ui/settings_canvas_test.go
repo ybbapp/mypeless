@@ -35,7 +35,18 @@ func saveUITestPNG(t *testing.T, view *mygoui.Tester, dir, name string) {
 }
 
 func TestSettingsAIUnifyStatesAndScreenshots(t *testing.T) {
-	const shotDir = "/tmp/ai-unify-screenshots"
+	const shotDir = "/tmp/codex-smart-screenshots"
+	sampleCatalog := codexrpc.ModelCatalog{
+		Models: []codexrpc.ModelOption{
+			{ID: "gpt-6-luna", DisplayName: "GPT-6 Luna", SupportedEfforts: []string{"none", "low", "medium"}, DefaultReasoningEffort: "low"},
+			{ID: "gpt-5.4-mini", DisplayName: "GPT-5.4 Mini", SupportedEfforts: []string{"low", "medium", "high"}, DefaultReasoningEffort: "medium"},
+			{ID: "my-proxy/custom-default", DisplayName: "my-proxy/custom-default", IsDefault: true, SupportedEfforts: []string{"low", "medium"}, DefaultReasoningEffort: "medium"},
+		},
+		SelectedModel:       "gpt-6-luna",
+		SelectedDisplayName: "GPT-6 Luna",
+		SelectedEffort:      "none",
+		AutoSelected:        true,
+	}
 
 	// 0. Off state: pure dictation hint only, no AI service or live canvas controls.
 	{
@@ -45,6 +56,7 @@ func TestSettingsAIUnifyStatesAndScreenshots(t *testing.T) {
 		ctrl.snap.Settings.AutoPolish = false
 		opts := newTestOptions(ctrl, PagePolish, nil)
 		opts.CodexAvailable = func() bool { return true }
+		opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) { return sampleCatalog, nil }
 		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 820)
 		waitFor(t, view, "off state hint", func() bool {
 			return view.HasText("纯听写模式，说完直接上屏。")
@@ -57,31 +69,31 @@ func TestSettingsAIUnifyStatesAndScreenshots(t *testing.T) {
 		assertNoReactiveBugs(t, view)
 	}
 
-	// 1. Light · Codex ready minimal state (zero model / API key inputs).
+	// 1. Light · Codex ready main card (auto-selected GPT-6 Luna + built-in live calibration line, no standalone switch on main card).
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
 		ctrl.snap.Settings.Theme = domain.ThemeLight
 		ctrl.snap.Settings.AutoPolish = true
-		ctrl.snap.Settings.LiveCanvas = true
+		ctrl.snap.Settings.LiveCanvas = false // zero-value compatible: still enabled for Codex
 		ctrl.snap.Settings.LLM = domain.LLMConfig{Provider: string(domain.LLMCodex)}
 		opts := newTestOptions(ctrl, PagePolish, nil)
 		opts.CodexAvailable = func() bool { return true }
+		opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) { return sampleCatalog, nil }
 		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 820)
-		waitFor(t, view, "codex ready minimal", func() bool {
+		waitFor(t, view, "codex ready smart summary", func() bool {
 			return view.HasText("AI 服务") &&
 				view.HasText("Codex（本机 · 免配密钥）") &&
-				view.HasText("复用本机 Codex 配置，无需 API 密钥。") &&
-				view.HasText("实时字幕校准") &&
+				view.HasText("已自动选用 GPT-6 Luna · 默认启用实时字幕校准、专有名词识别与润色") &&
 				view.HasText("高级设置 ▸")
 		})
-		for _, forbidden := range []string{"校准引擎", "当前润色服务", "Space", "获取可用模型", "保存密钥", "LLM 模型", "LLM API Key", "自动快速通道"} {
+		for _, forbidden := range []string{"校准引擎", "当前润色服务", "Space", "获取可用模型", "保存密钥", "LLM 模型", "LLM API Key", "自动快速通道", "停顿后整理口语，标出专有名词与改对的词。"} {
 			if view.HasText(forbidden) {
-				t.Fatalf("codex ready state should not show %q, got %v", forbidden, view.Texts())
+				t.Fatalf("codex main card should not show %q, got %v", forbidden, view.Texts())
 			}
 		}
 		view.Advance(150 * time.Millisecond)
-		saveUITestPNG(t, view, shotDir, "01-codex-ready-light.png")
+		saveUITestPNG(t, view, shotDir, "01-codex-main-light.png")
 
 		// Verify Test Connection shows lightweight "已连接" feedback.
 		if err := view.Click("Test LLM Connection"); err != nil {
@@ -93,11 +105,62 @@ func TestSettingsAIUnifyStatesAndScreenshots(t *testing.T) {
 		assertNoReactiveBugs(t, view)
 	}
 
-	// 2. Dark · Third-party (OpenAI) expanded inline form.
+	// 2. Dark · Codex with Advanced Settings expanded (Model, Reasoning Effort, Live Calibration, Fast Path, Writing options).
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
 		ctrl.snap.Settings.Theme = domain.ThemeDark
+		ctrl.snap.Settings.AutoPolish = true
+		ctrl.snap.Settings.DisablePolishFastPath = false
+		ctrl.snap.Settings.LLM = domain.LLMConfig{Provider: string(domain.LLMCodex)}
+		opts := newTestOptions(ctrl, PagePolish, nil)
+		opts.CodexAvailable = func() bool { return true }
+		opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) { return sampleCatalog, nil }
+		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 960)
+		waitFor(t, view, "codex catalog ready", func() bool {
+			return view.HasText("已自动选用 GPT-6 Luna · 默认启用实时字幕校准、专有名词识别与润色") &&
+				view.HasText("高级设置 ▸")
+		})
+		syncClick(t, view, "高级设置")
+		waitFor(t, view, "codex advanced expanded", func() bool {
+			return view.HasText("高级设置 ▾") &&
+				view.HasText("模型") &&
+				view.HasText("自动推荐（GPT-6 Luna）") &&
+				view.HasText("思考强度") &&
+				view.HasText("自动推荐（不思考）") &&
+				view.HasText("实时字幕校准") &&
+				view.HasText("自动快速通道") &&
+				view.HasText("短文本跳过字数") &&
+				view.HasText("根据当前应用调整写作风格") &&
+				view.HasText("翻译目标语言")
+		})
+		view.Advance(150 * time.Millisecond)
+		saveUITestPNG(t, view, shotDir, "02-codex-advanced-dark.png")
+
+		// Toggling Live Calibration off in Advanced updates the main card summary.
+		syncClick(t, view, "实时字幕校准")
+		waitFor(t, view, "codex summary reflects calibration off", func() bool {
+			return view.HasText("已自动选用 GPT-6 Luna · 实时字幕校准已在高级设置中关闭")
+		})
+		// Picking an explicit model updates the main card summary and saves cleanly.
+		syncClick(t, view, "模型")
+		syncClick(t, view, "GPT-5.4 Mini")
+		waitFor(t, view, "codex explicit model summary", func() bool {
+			return view.HasText("已选用 GPT-5.4 Mini · 实时字幕校准已在高级设置中关闭")
+		})
+		syncClick(t, view, "保存设置")
+		waitFor(t, view, "saved codex overrides", func() bool {
+			s := ctrl.Snapshot().Settings
+			return s.LLM.Model == "gpt-5.4-mini" && s.CodexDisableLiveCanvas
+		})
+		assertNoReactiveBugs(t, view)
+	}
+
+	// 3. Light · Third-party (OpenAI) inline form with Live Calibration switch kept on main card.
+	{
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.Theme = domain.ThemeLight
 		ctrl.snap.Settings.AutoPolish = true
 		ctrl.snap.Settings.LiveCanvas = true
 		ctrl.snap.Settings.LLM = domain.LLMConfig{
@@ -109,13 +172,15 @@ func TestSettingsAIUnifyStatesAndScreenshots(t *testing.T) {
 		ctrl.secrets["llm.api_key"] = []byte("sk-saved-secret")
 		opts := newTestOptions(ctrl, PagePolish, nil)
 		opts.CodexAvailable = func() bool { return true }
+		opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) { return sampleCatalog, nil }
 		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 820)
 		waitFor(t, view, "third-party expanded", func() bool {
 			return view.HasText("OpenAI") &&
 				view.HasText("获取可用模型") &&
 				view.HasText("保存密钥") &&
 				view.HasText("API 密钥已存入系统钥匙串") &&
-				view.HasText("实时字幕校准")
+				view.HasText("实时字幕校准") &&
+				view.HasText("停顿后整理口语，标出专有名词与改对的词。")
 		})
 		for _, forbidden := range []string{"校准引擎", "当前润色服务", "接口地址（Base URL）", "自动快速通道"} {
 			if view.HasText(forbidden) {
@@ -123,35 +188,7 @@ func TestSettingsAIUnifyStatesAndScreenshots(t *testing.T) {
 			}
 		}
 		view.Advance(150 * time.Millisecond)
-		saveUITestPNG(t, view, shotDir, "02-thirdparty-dark.png")
-		assertNoReactiveBugs(t, view)
-	}
-
-	// 3. Light · Advanced Settings expanded (flat, zero box-in-box).
-	{
-		ctrl := newFakeController(true)
-		ctrl.snap.Settings.Language = domain.LanguageChinese
-		ctrl.snap.Settings.Theme = domain.ThemeLight
-		ctrl.snap.Settings.AutoPolish = true
-		ctrl.snap.Settings.LiveCanvas = true
-		ctrl.snap.Settings.DisablePolishFastPath = false
-		ctrl.snap.Settings.LLM = domain.LLMConfig{Provider: string(domain.LLMCodex)}
-		opts := newTestOptions(ctrl, PagePolish, nil)
-		opts.CodexAvailable = func() bool { return true }
-		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 920)
-		waitFor(t, view, "advanced collapsed", func() bool { return view.HasText("高级设置 ▸") })
-		syncClick(t, view, "高级设置")
-		waitFor(t, view, "advanced expanded", func() bool {
-			return view.HasText("高级设置 ▾") &&
-				view.HasText("自动快速通道") &&
-				view.HasText("短文本跳过字数") &&
-				view.HasText("根据当前应用调整写作风格") &&
-				view.HasText("润色时附带当前选中文本") &&
-				view.HasText("自定义润色指令") &&
-				view.HasText("翻译目标语言")
-		})
-		view.Advance(150 * time.Millisecond)
-		saveUITestPNG(t, view, shotDir, "03-advanced-expanded-light.png")
+		saveUITestPNG(t, view, shotDir, "03-thirdparty-light.png")
 		assertNoReactiveBugs(t, view)
 	}
 
@@ -172,9 +209,6 @@ func TestSettingsAIUnifyStatesAndScreenshots(t *testing.T) {
 				view.HasText("未检测到可用的本机 Codex。请先安装并登录，或改用其他服务。") &&
 				view.HasText("切换其他服务")
 		})
-		view.Advance(150 * time.Millisecond)
-		saveUITestPNG(t, view, shotDir, "04-codex-missing-dark.png")
-
 		// Clicking "切换其他服务" switches to OpenAI and never deletes Keychain secret.
 		syncClick(t, view, "切换其他服务")
 		waitFor(t, view, "switched to openai", func() bool {
@@ -208,7 +242,7 @@ func TestSettingsCodexSwitchPreservesKeyAndHomeSummary(t *testing.T) {
 	syncClick(t, view, "AI 服务")
 	syncClick(t, view, "Codex（本机 · 免配密钥）")
 	waitFor(t, view, "switched to codex", func() bool {
-		return view.HasText("复用本机 Codex 配置，无需 API 密钥。") && !view.HasText("保存密钥")
+		return view.HasText("自动选用本机最佳模型 · 默认启用实时字幕校准、专有名词识别与润色") && !view.HasText("保存密钥")
 	})
 
 	// Keychain key is untouched.
@@ -269,6 +303,21 @@ func TestAIUnifyI18nKeysPresent(t *testing.T) {
 		"settings.llmCodexReadyOption",
 		"settings.llmCodexMissingOption",
 		"settings.llmCodexReadyHint",
+		"settings.llmCodexReadyAuto",
+		"settings.llmCodexReadyAutoNoCanvas",
+		"settings.llmCodexReadyCustom",
+		"settings.llmCodexReadyCustomNoCanvas",
+		"settings.llmCodexReadyPending",
+		"settings.llmCodexReadyPendingNoCanvas",
+		"settings.llmCodexAutoOption",
+		"settings.llmCodexAutoPlain",
+		"settings.llmCodexModel",
+		"settings.llmCodexEffort",
+		"settings.llmCodexEffortNone",
+		"settings.llmCodexEffortMinimal",
+		"settings.llmCodexEffortLow",
+		"settings.llmCodexEffortMedium",
+		"settings.llmCodexEffortHigh",
 		"settings.llmCodexMissingHint",
 		"settings.llmCodexSwitchService",
 		"settings.llmCodexConnected",

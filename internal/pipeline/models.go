@@ -124,6 +124,14 @@ func (c *Controller) cacheFirstModel(ctx context.Context, config domain.LLMConfi
 }
 
 func (c *Controller) resolveLLM(ctx context.Context, config domain.LLMConfig) domain.LLMConfig {
+	// For Codex, an empty Model means smart auto-selection; never pin it to a
+	// cached model ID from an earlier probe.
+	if config.IsCodex() {
+		if strings.TrimSpace(config.Model) == "" {
+			config.Model = string(domain.LLMCodex)
+		}
+		return config
+	}
 	latest := func() string {
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -143,9 +151,6 @@ func (c *Controller) resolveLLM(ctx context.Context, config domain.LLMConfig) do
 			}
 		}
 		config.Model = latest()
-	}
-	if config.Model == "" && config.IsCodex() {
-		config.Model = string(domain.LLMCodex)
 	}
 	return config
 }

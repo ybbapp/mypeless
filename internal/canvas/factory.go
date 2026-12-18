@@ -113,7 +113,8 @@ func (r *DriverResolver) Open(ctx context.Context, init SessionInit) (DriverSess
 		return NewAPISession(r.cfg.LLMClient, r.cfg.LLMConfig, init), nil
 
 	case domain.CanvasDriverCodex:
-		sess, err := OpenCodexSession(ctx, r.pool, init)
+		model, effort := codexModelOverride(r.cfg.LLMConfig)
+		sess, err := OpenCodexSessionWithOptions(ctx, r.pool, init, model, effort)
 		if err != nil {
 			r.markCodexCooldown(err)
 			return nil, err
@@ -122,7 +123,8 @@ func (r *DriverResolver) Open(ctx context.Context, init SessionInit) (DriverSess
 
 	default: // auto
 		if !r.CodexInCooldown() && r.codexBinaryPresent() {
-			sess, err := OpenCodexSession(ctx, r.pool, init)
+			model, effort := codexModelOverride(r.cfg.LLMConfig)
+			sess, err := OpenCodexSessionWithOptions(ctx, r.pool, init, model, effort)
 			if err == nil {
 				return sess, nil
 			}
@@ -157,6 +159,21 @@ func (r *DriverResolver) markCodexCooldown(err error) {
 	r.cooldownUntil = r.now().Add(r.cooldown)
 	r.lastCodexErr = err
 	r.mu.Unlock()
+}
+
+func codexModelOverride(cfg domain.LLMConfig) (model, effort string) {
+	if !cfg.IsCodex() {
+		return "", ""
+	}
+	model = strings.TrimSpace(cfg.Model)
+	if strings.EqualFold(model, string(domain.LLMCodex)) {
+		model = ""
+	}
+	effort = strings.TrimSpace(cfg.ReasoningEffort)
+	if strings.EqualFold(effort, "auto") {
+		effort = ""
+	}
+	return model, effort
 }
 
 func isLLMConfigReady(cfg domain.LLMConfig) bool {

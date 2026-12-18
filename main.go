@@ -199,6 +199,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 				return canvas.NewDriverFactory(canvas.FactoryConfig{
 					Driver:     domain.CanvasDriverCodex,
 					CodexPool:  codexPool,
+					LLMConfig:  llmCfg,
 					FindBinary: agentcli.FindBinary,
 				})
 			}
@@ -328,6 +329,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		Profile:              profileSvc,
 		AgentCLI:             ui.NewAgentCLIAdapter(agentMgr, agentRunner),
 		CodexAvailable:       func() bool { return agentcli.FindBinary("codex") != "" },
+		CodexCatalog:         codexPool.ProbeCatalog,
 		CLIExecutable:        cliExecutable,
 		DiagnosticReport:     desktopCLI.DoctorJSON,
 		UsageSummary:         store.UsageSummary,

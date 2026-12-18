@@ -30,8 +30,16 @@ type CodexSession struct {
 	thread *codexrpc.Thread
 }
 
-// OpenCodexSession opens a new isolated ephemeral canvas session from pool.
+// OpenCodexSession opens a new isolated ephemeral canvas session from pool
+// using smart auto-selection for model and reasoning effort.
 func OpenCodexSession(ctx context.Context, pool *CodexPool, init SessionInit) (*CodexSession, error) {
+	return OpenCodexSessionWithOptions(ctx, pool, init, "", "")
+}
+
+// OpenCodexSessionWithOptions opens a new isolated ephemeral canvas session from
+// pool with optional explicit model and reasoning effort overrides (empty uses
+// smart auto-selection).
+func OpenCodexSessionWithOptions(ctx context.Context, pool *CodexPool, init SessionInit, model, effort string) (*CodexSession, error) {
 	if pool == nil {
 		return nil, ErrCodexUnavailable
 	}
@@ -43,6 +51,8 @@ func OpenCodexSession(ctx context.Context, pool *CodexPool, init SessionInit) (*
 		BaseInstructions:      init.BaseInstructions,
 		DeveloperInstructions: init.DeveloperInstructions,
 		Tools:                 tools,
+		Model:                 model,
+		ReasoningEffort:       effort,
 	})
 	if err != nil {
 		return nil, err
