@@ -651,7 +651,7 @@ func TestSettingsOMLXNotInstalledInstallCardWithProgressAndLearnMore(t *testing.
 
 	// Apple Speech callout now recommends sglang-omni; select oMLX via the provider dropdown.
 	waitFor(t, tt, "concise sglang-omni recommendation callout", func() bool {
-		return tt.HasText("sglang-omni · 本地流式语音") &&
+		return tt.HasText("sglang-omni") &&
 			tt.HasText("切换")
 	})
 	if err := tt.Click("服务商"); err != nil {

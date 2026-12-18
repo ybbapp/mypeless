@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"strings"
 
 	"github.com/egoist/mygo/style"
@@ -424,19 +423,9 @@ func renderOmniEngineCard(s *appState, lang domain.Language) {
 	p := newOmniPanelController(s, lang)
 
 	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
-		// Header: Title + runtime tag + lifecycle status badge
+		// Header: Title + lifecycle status badge
 		omlxRow(func() {
-			omlxRow(func() {
-				mygoui.Text(t(s.tr, lang, "settings.omni.engineTitle")).Style(sectionTitleStyle)
-				mygoui.Show(func() bool {
-					inst := p.getInst()
-					return inst.RuntimeInstalled && strings.TrimSpace(inst.RuntimeTag) != ""
-				}, func() {
-					mygoui.Text(func() string {
-						return t(s.tr, lang, "settings.omni.runtimeVersion", p.getInst().RuntimeTag)
-					}).Style(mutedTextStyle)
-				})
-			}, style.Gap(8), style.Wrap(true))
+			mygoui.Text(t(s.tr, lang, "settings.omni.engineTitle")).Style(sectionTitleStyle)
 
 			reactiveStatusBadge(func() string {
 				txt, _ := omniStatusBadgeInfo(s.tr, lang, p.getInst(), p.getStatus(), p.actionBusy.Get())
@@ -551,19 +540,9 @@ func renderOmniEngineCard(s *appState, lang domain.Language) {
 func (p *omniPanelController) renderProgressStrip() {
 	mygoui.Column().Style(omlxAccentBox(10, 12), style.Gap(6)).Children(func() {
 		omlxRow(func() {
-			omlxRow(func() {
-				mygoui.Text(func() string {
-					return omniProgressStageLabel(p.s.tr, p.lang, p.getInst().Progress.Stage)
-				}).Style(style.FontSize(13), style.FontWeight(style.Semibold))
-				mygoui.Show(func() bool {
-					return omniFormatSourceHost(p.getInst().Progress.Source) != ""
-				}, func() {
-					reactiveStatusBadge(func() string {
-						host := omniFormatSourceHost(p.getInst().Progress.Source)
-						return t(p.s.tr, p.lang, "settings.omni.downloadSource", host)
-					}, func() badgeTone { return toneInfo })
-				})
-			}, style.Gap(8), style.Wrap(true))
+			mygoui.Text(func() string {
+				return omniProgressStageLabel(p.s.tr, p.lang, p.getInst().Progress.Stage)
+			}).Style(style.FontSize(13), style.FontWeight(style.Semibold))
 
 			mygoui.Button(t(p.s.tr, p.lang, "settings.omni.cancelDownload")).
 				Label(t(p.s.tr, p.lang, "settings.omni.cancelDownload")).
@@ -595,39 +574,28 @@ func (p *omniPanelController) renderErrorStrip(st stt.OmniStatus) {
 		titleKey = "settings.omni.circuitOpenTitle"
 	}
 	mygoui.Column().Style(
-		style.Padding(10, 12),
+		style.Padding(12, 14),
 		style.Radius(8),
 		style.BorderWidth(1),
 		style.Gap(6),
 		style.Dynamic(func() style.Attr {
 			fg, bg := toneColors(mygoui.Current().Theme().Dark, toneDanger)
-			return style.Of(style.Background(bg), style.BorderColor(fg.Alpha(0.32)))
+			return style.Of(style.Background(bg), style.BorderColor(fg.Alpha(0.24)))
 		}),
 	).Children(func() {
 		mygoui.Text(t(p.s.tr, p.lang, titleKey)).Style(style.FontSize(13), style.FontWeight(style.Semibold), style.Dynamic(func() style.Attr {
 			fg, _ := toneColors(mygoui.Current().Theme().Dark, toneDanger)
 			return style.TextColor(fg)
 		}))
-		reason := ""
-		if isCircuit {
-			reason = t(p.s.tr, p.lang, "settings.omni.circuitOpenDesc")
-		}
-		if detail := strings.TrimSpace(st.LastError); detail != "" {
-			if reason != "" {
-				reason += " " + detail
-			} else {
-				reason = detail
-			}
-		}
-		if reason != "" {
-			mygoui.Text(reason).Style(mutedTextStyle)
-		}
-		if exit := strings.TrimSpace(st.LastExitReason); exit != "" {
-			mygoui.Text(t(p.s.tr, p.lang, "settings.omni.exitReason", exit)).Style(mutedTextStyle)
+		mygoui.Text(t(p.s.tr, p.lang, "settings.omni.circuitOpenDesc")).Style(mutedTextStyle)
+		if friendly := omniFriendlyExitReason(p.s.tr, p.lang, st.LastExitReason, st.LastError); friendly != "" {
+			mygoui.Text(t(p.s.tr, p.lang, "settings.omni.exitReason", friendly)).Style(style.FontSize(12), style.Dynamic(func() style.Attr {
+				return style.TextColor(TokensFor(mygoui.Current().Theme().Dark).TextMuted)
+			}))
 		}
 		omlxRow(func() {
-			mygoui.PrimaryButton(t(p.s.tr, p.lang, "settings.omni.restartAndRecover")).
-				Label(t(p.s.tr, p.lang, "settings.omni.restartAndRecover")).
+			mygoui.PrimaryButton(t(p.s.tr, p.lang, "settings.omni.restartService")).
+				Label(t(p.s.tr, p.lang, "settings.omni.restartService")).
 				Disabled(func() bool { return p.s.opts.Omni == nil || p.actionBusy.Get() != "" }).
 				OnClick(func() { p.restartService(true) })
 			if strings.TrimSpace(st.LogPath) != "" {
@@ -707,6 +675,10 @@ func (p *omniPanelController) renderModelCards() {
 		var b strings.Builder
 		b.WriteString(activeID)
 		b.WriteByte('|')
+		if inst.RuntimeInstalled {
+			b.WriteByte('R')
+		}
+		b.WriteByte('|')
 		if inst.Busy {
 			b.WriteByte('1')
 		}
@@ -721,61 +693,100 @@ func (p *omniPanelController) renderModelCards() {
 		activeID := p.activeModelID(p.s.settingsDraft.Peek().STT, inst)
 		disableDownload := p.s.opts.Omni == nil || inst.Busy || p.actionBusy.Peek() != ""
 
-		mygoui.Column().Style(style.Gap(6)).Children(func() {
-			for _, model := range inst.Models {
+		mygoui.Column().Style(style.Gap(2)).Children(func() {
+			for i, model := range inst.Models {
 				item := model
 				isSelected := strings.EqualFold(activeID, item.Spec.ID)
+				isInUse := inst.RuntimeInstalled && item.Installed && isSelected
 				name := omniFriendlyModelName(item.Spec.ID)
 
-				attrs := []style.Attr{omlxCardBox(isSelected, 9, 12), style.Gap(4)}
-				if item.Installed && !isSelected {
-					attrs = append(attrs, style.Cursor(style.CursorPointer), style.Hover(style.Background(style.Palette.SurfaceHover)))
+				if i > 0 {
+					prevSelected := strings.EqualFold(activeID, inst.Models[i-1].Spec.ID)
+					if !isSelected && !prevSelected {
+						mygoui.Divider()
+					}
 				}
-				card := mygoui.Column().Style(attrs...)
-				if item.Installed {
-					card.Label(name).AccessSelected(isSelected).OnClick(func() {
-						if !isSelected {
-							p.persistModelSelection(item.Spec.ID)
-						}
-					})
+
+				rowAttrs := []style.Attr{
+					style.Direction(style.Horizontal),
+					style.Align(style.Center),
+					style.Justify(style.SpaceBetween),
+					style.Gap(12),
+					style.Padding(10, 12),
+					style.Radius(8),
 				}
-				card.Children(func() {
-					omlxRow(func() {
+				if isSelected {
+					rowAttrs = append(rowAttrs, style.Dynamic(func() style.Attr {
+						tk := TokensFor(mygoui.Current().Theme().Dark)
+						return style.Background(tk.AccentSoft)
+					}))
+				} else if item.Installed {
+					rowAttrs = append(rowAttrs, style.Hover(style.Background(style.Palette.SurfaceHover)))
+				}
+
+				row := mygoui.Row().Style(rowAttrs...)
+				row.Children(func() {
+					leftAttrs := []style.Attr{style.Grow(1), style.Width(0), style.Gap(2)}
+					if item.Installed && !isSelected {
+						leftAttrs = append(leftAttrs, style.Cursor(style.CursorPointer))
+					}
+					left := mygoui.Column().Style(leftAttrs...)
+					if item.Installed {
+						left.Label(name).AccessSelected(isSelected).OnClick(func() {
+							if !isSelected {
+								p.persistModelSelection(item.Spec.ID)
+							}
+						})
+					}
+					left.Children(func() {
 						omlxRow(func() {
 							mygoui.Text(name).Style(style.FontSize(13), style.FontWeight(style.Semibold))
 							if item.Recommended {
 								statusBadge(t(p.s.tr, p.lang, "settings.omni.recommendBadge"), toneAccent)
 							}
 							if item.Installed {
-								switch item.Source {
-								case stt.OmniModelSourceOMLXShared:
-									statusBadge(t(p.s.tr, p.lang, "settings.omni.reusedOMLXBadge"), toneSuccess)
-								case stt.OmniModelSourceProdShared:
-									statusBadge(t(p.s.tr, p.lang, "settings.omni.reusedProdBadge"), toneSuccess)
-								default:
-									statusBadge(t(p.s.tr, p.lang, "settings.omni.installedBadge"), toneSuccess)
+								metaKey := "settings.omni.installedLabel"
+								if item.Source == stt.OmniModelSourceOMLXShared || item.Source == stt.OmniModelSourceProdShared {
+									metaKey = "settings.omni.modelLocalReady"
 								}
+								mygoui.Text(t(p.s.tr, p.lang, metaKey)).Style(style.FontSize(12), style.Dynamic(func() style.Attr {
+									return style.TextColor(TokensFor(mygoui.Current().Theme().Dark).TextMuted)
+								}))
 							} else if item.Spec.SizeBytes > 0 {
-								mygoui.Text(t(p.s.tr, p.lang, "settings.omni.modelSizeApprox", formatOmniBytes(item.Spec.SizeBytes))).Style(mutedTextStyle)
+								mygoui.Text(t(p.s.tr, p.lang, "settings.omni.modelSizeApprox", formatOmniBytes(item.Spec.SizeBytes))).Style(style.FontSize(12), style.Dynamic(func() style.Attr {
+									return style.TextColor(TokensFor(mygoui.Current().Theme().Dark).TextMuted)
+								}))
 							}
 						}, style.Gap(6), style.Wrap(true))
 
-						switch {
-						case item.Installed && isSelected:
-							statusBadge(t(p.s.tr, p.lang, "settings.omni.modelInUse"), toneAccent)
-						case item.Installed:
-							// Entire card is clickable to switch smoothly.
-						default:
-							btn := mygoui.Button(t(p.s.tr, p.lang, "settings.omni.downloadModel")).
-								Label(t(p.s.tr, p.lang, "settings.omni.downloadModel") + " " + name).
-								OnClick(func() { p.ensureAndEnable(item.Spec.ID) })
-							if disableDownload {
-								btn.Disabled(true)
-							}
-						}
-					}, style.Justify(style.SpaceBetween), style.Wrap(true))
+						mygoui.Text(omniModelSpecText(p.s.tr, p.lang, item.Spec.ID)).Style(mutedTextStyle)
+					})
 
-					mygoui.Text(omniModelSpecText(p.s.tr, p.lang, item.Spec.ID)).Style(mutedTextStyle)
+					switch {
+					case isInUse:
+						statusBadge(t(p.s.tr, p.lang, "settings.omni.modelInUse"), toneAccent)
+					case isSelected:
+						mygoui.Text(t(p.s.tr, p.lang, "settings.omni.modelSelected")).Style(
+							style.FontSize(12),
+							style.FontWeight(style.Semibold),
+							style.NoWrap(true),
+							style.Dynamic(func() style.Attr {
+								return style.TextColor(TokensFor(mygoui.Current().Theme().Dark).Accent)
+							}),
+						)
+					case item.Installed:
+						mygoui.Button(t(p.s.tr, p.lang, "settings.omni.useModel")).
+							Label(t(p.s.tr, p.lang, "settings.omni.useModel") + " " + name).
+							Disabled(func() bool { return p.actionBusy.Get() != "" }).
+							OnClick(func() { p.persistModelSelection(item.Spec.ID) })
+					default:
+						btn := mygoui.Button(t(p.s.tr, p.lang, "settings.omni.downloadModel")).
+							Label(t(p.s.tr, p.lang, "settings.omni.downloadModel") + " " + name).
+							OnClick(func() { p.ensureAndEnable(item.Spec.ID) })
+						if disableDownload {
+							btn.Disabled(true)
+						}
+					}
 				})
 			}
 		})
@@ -786,14 +797,21 @@ func (p *omniPanelController) renderAdvancedSettings() {
 	idleOpts := omniIdleTimeoutOptions(p.s.tr, p.lang)
 	mirrorOpts := omniMirrorOptions(p.s.tr, p.lang)
 
-	mygoui.Column().Style(omlxSurfaceBox(12, 14), style.Gap(10)).Children(func() {
+	mygoui.Column().Style(
+		style.Padding(12, 14),
+		style.Radius(8),
+		style.Gap(10),
+		style.Dynamic(func() style.Attr {
+			return style.Background(TokensFor(mygoui.Current().Theme().Dark).CardSubtleBg)
+		}),
+	).Children(func() {
 		omlxRow(func() {
-			mygoui.Text(t(p.s.tr, p.lang, "settings.omni.idleLabel")).Style(smallLabelStyle, style.Width(104))
+			mygoui.Text(t(p.s.tr, p.lang, "settings.omni.idleLabel")).Style(smallLabelStyle, style.Width(116))
 			mygoui.Select(p.idleSelSig, optionLabels(idleOpts)).Label(t(p.s.tr, p.lang, "settings.omni.idleLabel")).Style(style.Grow(1))
 		}, style.Justify(style.SpaceBetween), style.Wrap(true))
 
 		omlxRow(func() {
-			mygoui.Text(t(p.s.tr, p.lang, "settings.omni.mirrorLabel")).Style(smallLabelStyle, style.Width(104))
+			mygoui.Text(t(p.s.tr, p.lang, "settings.omni.mirrorLabel")).Style(smallLabelStyle, style.Width(116))
 			mygoui.Select(p.mirrorSelSig, optionLabels(mirrorOpts)).Label(t(p.s.tr, p.lang, "settings.omni.mirrorLabel")).Style(style.Grow(1))
 		}, style.Justify(style.SpaceBetween), style.Wrap(true))
 
@@ -818,13 +836,18 @@ func (p *omniPanelController) renderAdvancedSettings() {
 						OnClick(p.openLogs)
 				})
 			}, style.Gap(8), style.Wrap(true))
-		}, style.Justify(style.SpaceBetween), style.Wrap(true))
 
-		mygoui.Show(func() bool { return strings.TrimSpace(p.getStatus().LogPath) != "" }, func() {
-			mygoui.Text(func() string {
-				return shortenHomeDir(p.getStatus().LogPath)
-			}).Style(mutedTextStyle)
-		})
+			mygoui.Show(func() bool {
+				inst := p.getInst()
+				return inst.RuntimeInstalled && omniDisplayVersion(inst.RuntimeTag) != ""
+			}, func() {
+				mygoui.Text(func() string {
+					return t(p.s.tr, p.lang, "settings.omni.runtimeVersion", omniDisplayVersion(p.getInst().RuntimeTag))
+				}).Style(style.FontSize(11.5), style.Dynamic(func() style.Attr {
+					return style.TextColor(TokensFor(mygoui.Current().Theme().Dark).TextSubtle)
+				}))
+			})
+		}, style.Justify(style.SpaceBetween), style.Wrap(true))
 	})
 }
 
@@ -884,15 +907,23 @@ func omniProgressDetail(tr *i18n.Translator, lang domain.Language, pr stt.OmniIn
 	return strings.Join(parts, " · ")
 }
 
-func omniFormatSourceHost(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
+func omniDisplayVersion(tag string) string {
+	v := strings.TrimSpace(tag)
+	return strings.TrimPrefix(v, "voxt-")
+}
+
+func omniFriendlyExitReason(tr *i18n.Translator, lang domain.Language, lastExitReason, lastError string) string {
+	combined := strings.ToLower(strings.TrimSpace(lastExitReason + " " + lastError))
+	switch {
+	case strings.Contains(combined, "stall") || strings.Contains(combined, "timeout") || strings.Contains(combined, "timed out"):
+		return t(tr, lang, "settings.omni.exitReasonTimeout")
+	case strings.Contains(combined, "startup") || strings.Contains(combined, "rollback"):
+		return t(tr, lang, "settings.omni.exitReasonStartFailed")
+	case strings.Contains(combined, "abort") || strings.Contains(combined, "sigabrt") || strings.Contains(combined, "sigkill") || strings.Contains(combined, "sigsegv") || strings.Contains(combined, "crash"):
+		return t(tr, lang, "settings.omni.exitReasonAborted")
+	default:
 		return ""
 	}
-	if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
-		return u.Hostname()
-	}
-	return raw
 }
 
 func omniFriendlyModelName(id string) string {

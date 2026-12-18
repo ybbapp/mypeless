@@ -320,10 +320,10 @@ func TestSettingsOmniCalloutInstallProgressCancelAndSwitch(t *testing.T) {
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 960)
 	tt.SetDark(true)
 
-	// 1. Apple Speech recommendation banner highlights sglang-omni with zero-download reuse badge.
+	// 1. Apple Speech recommendation banner highlights sglang-omni with local model badge.
 	waitFor(t, tt, "sglang-omni recommendation banner", func() bool {
-		return tt.HasText("sglang-omni · 本地流式语音") &&
-			tt.HasText("零下载复用") &&
+		return tt.HasText("sglang-omni") &&
+			tt.HasText("已有本地模型") &&
 			tt.HasText("切换")
 	})
 
@@ -331,25 +331,28 @@ func TestSettingsOmniCalloutInstallProgressCancelAndSwitch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 2. Uninstalled state shows reused local model callout and all 4 model cards.
+	// 2. Uninstalled state shows local model callout, "已选" (never "使用中"), explicit "使用" buttons, and all 4 model rows.
 	waitFor(t, tt, "omni uninstalled panel with reused local model", func() bool {
 		return tt.HasText("● 未安装") &&
-			tt.HasText("已复用本地模型 · 仅需下载 ~63 MB 运行时") &&
-			tt.HasText("一键下载并启用") &&
+			tt.HasText("已找到本机模型，只需下载引擎（约 63 MB）") &&
+			tt.HasText("下载并启用") &&
+			tt.HasText("已选") &&
+			!tt.HasText("使用中") &&
+			tt.HasText("使用") &&
 			tt.HasText("Qwen3-ASR 1.7B · 4-bit") &&
 			tt.HasText("Qwen3-ASR 1.7B · 8-bit") &&
 			tt.HasText("Qwen3-ASR 0.6B · 4-bit") &&
 			tt.HasText("Qwen3-ASR 0.6B · 8-bit")
 	})
 
-	// 3. One-click install displays real-time progress bar, speed, mirror host, and Cancel button.
-	if err := tt.Click("一键下载并启用"); err != nil {
+	// 3. One-click install displays real-time progress bar, speed, and Cancel button (without source pill).
+	if err := tt.Click("下载并启用"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "live download progress", func() bool {
-		return tt.HasText("● 下载中...") &&
-			tt.HasText("正在下载运行时...") &&
-			tt.HasText("hf-mirror.com") &&
+		return tt.HasText("● 下载中") &&
+			tt.HasText("正在下载语音引擎...") &&
+			!tt.HasText("hf-mirror.com") &&
 			tt.HasText("取消")
 	})
 
@@ -361,14 +364,14 @@ func TestSettingsOmniCalloutInstallProgressCancelAndSwitch(t *testing.T) {
 		omni.mu.Lock()
 		canceled := omni.cancelCalls == 1
 		omni.mu.Unlock()
-		return canceled && tt.HasText("一键下载并启用") && !tt.HasText("● 下载中...")
+		return canceled && tt.HasText("下载并启用") && !tt.HasText("● 下载中")
 	})
 
-	// 5. Switch smoothly to another reused model (1.7B 8-bit).
+	// 5. Switch smoothly to another ready model (1.7B 8-bit) via explicit "使用" button.
 	omni.mu.Lock()
 	omni.ensureGate = nil
 	omni.mu.Unlock()
-	if err := tt.Click("Qwen3-ASR 1.7B · 8-bit"); err != nil {
+	if err := tt.Click("使用 Qwen3-ASR 1.7B · 8-bit"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "model switched to 1.7B 8-bit", func() bool {
@@ -409,8 +412,11 @@ func TestSettingsOmniCircuitBreakerRecovery(t *testing.T) {
 	tt.SetDark(false)
 
 	waitFor(t, tt, "circuit breaker warning shown", func() bool {
-		return tt.HasText("● 自动恢复已熔断") &&
-			tt.HasText("重启并恢复") &&
+		return tt.HasText("● 已暂停") &&
+			tt.HasText("本地语音引擎已暂停") &&
+			!tt.HasText("unexpected") &&
+			!tt.HasText("熔断") &&
+			tt.HasText("重新启动") &&
 			tt.HasText("打开日志")
 	})
 
@@ -423,7 +429,7 @@ func TestSettingsOmniCircuitBreakerRecovery(t *testing.T) {
 		return len(omni.openLogCalls) == 1
 	})
 
-	if err := tt.Click("重启并恢复"); err != nil {
+	if err := tt.Click("重新启动"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "recovered to running", func() bool {
@@ -480,7 +486,7 @@ func TestOmniUIScreenshots(t *testing.T) {
 	omni1 := newFakeOmniService(false, true)
 	tt1 := newTester(true, omni1)
 	waitFor(t, tt1, "uninstalled ready", func() bool {
-		return tt1.HasText("已复用本地模型 · 仅需下载 ~63 MB 运行时")
+		return tt1.HasText("已找到本机模型，只需下载引擎（约 63 MB）")
 	})
 	save("01-uninstalled-dark.png", tt1)
 
@@ -498,7 +504,7 @@ func TestOmniUIScreenshots(t *testing.T) {
 	}
 	tt2 := newTester(true, omni2)
 	waitFor(t, tt2, "downloading ready", func() bool {
-		return tt2.HasText("正在下载运行时...")
+		return tt2.HasText("正在下载语音引擎...")
 	})
 	save("02-downloading-dark.png", tt2)
 
@@ -511,13 +517,13 @@ func TestOmniUIScreenshots(t *testing.T) {
 	omni3.status.Port = 54321
 	tt3 := newTester(true, omni3)
 	waitFor(t, tt3, "running ready", func() bool {
-		return tt3.HasText("● 运行中") && tt3.HasText("高级设置")
+		return tt3.HasText("● 运行中") && tt3.HasText("高级设置") && tt3.HasText("使用中")
 	})
 	if err := tt3.Click("高级设置"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt3, "advanced expanded", func() bool {
-		return tt3.HasText("空闲自动卸载") && tt3.HasText("下载镜像偏好")
+		return tt3.HasText("空闲自动释放内存") && tt3.HasText("下载线路") && tt3.HasText("引擎版本：v2.2.0") && !tt3.HasText("sglang-omni.log")
 	})
 	tt3.Scroll(mygoui.Point{X: 600, Y: 480}, 0, 900)
 	save("03-ready-reused-dark.png", tt3)
@@ -531,7 +537,7 @@ func TestOmniUIScreenshots(t *testing.T) {
 	omni4.status.LastError = "process aborted (SIGABRT)"
 	tt4 := newTester(false, omni4)
 	waitFor(t, tt4, "circuit open ready", func() bool {
-		return tt4.HasText("● 自动恢复已熔断") && tt4.HasText("重启并恢复")
+		return tt4.HasText("● 已暂停") && tt4.HasText("重新启动") && tt4.HasText("原因：进程异常中止") && !tt4.HasText("SIGABRT") && !tt4.HasText("unexpected")
 	})
 	save("04-circuit-open-light.png", tt4)
 }

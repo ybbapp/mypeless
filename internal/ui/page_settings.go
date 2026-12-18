@@ -313,10 +313,7 @@ func renderSettingsSpeech(s *appState, lang domain.Language, qrExpanded *mygoui.
 			}
 
 			if prov == domain.STTSGLangOmni {
-				mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
-					statusBadge(t(s.tr, lang, "settings.omni.engineBadge"), toneAccent)
-					mygoui.Text(t(s.tr, lang, "settings.omni.engineSummary")).Style(mutedTextStyle, style.Grow(1), style.Width(0))
-				})
+				mygoui.Text(t(s.tr, lang, "settings.omni.engineSummary")).Style(mutedTextStyle)
 				return
 			}
 
