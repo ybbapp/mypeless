@@ -332,6 +332,7 @@ type MainViewOptions struct {
 	// MountTrial installs the page handler and returns a phase publisher and release function.
 	MountTrial           func(func(domain.RemoteDictationAction)) (func(string), func(), error)
 	WarmLocalNetwork     func(context.Context) error
+	ProbeLocalNetwork    func(context.Context) (domain.PermissionState, error)
 	EnableGlobalShortcut func(context.Context) error
 	RetryGlobalShortcut  func(context.Context) error
 	// Read only. Only a confirmed tap creation failure returns false, nil.

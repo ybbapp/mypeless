@@ -6,7 +6,41 @@ import (
 	"slices"
 	"syscall"
 	"testing"
+
+	"github.com/ybbapp/mypeless/internal/domain"
 )
+
+func TestClassifyNWBrowserState(t *testing.T) {
+	cases := []struct {
+		name      string
+		state     int32
+		errDomain int32
+		errCode   int32
+		wantState domain.PermissionState
+		wantDone  bool
+		wantErr   error
+	}{
+		{"ready", nwBrowserStateReady, 0, 0, domain.PermissionGranted, true, nil},
+		{"waiting policy denied", nwBrowserStateWaiting, nwErrorDomainDNS, dnsServiceErrPolicyDenied, domain.PermissionDenied, true, nil},
+		{"failed policy denied", nwBrowserStateFailed, nwErrorDomainDNS, dnsServiceErrPolicyDenied, domain.PermissionDenied, true, nil},
+		{"waiting eperm", nwBrowserStateWaiting, nwErrorDomainPOSIX, int32(syscall.EPERM), domain.PermissionDenied, true, nil},
+		{"failed eacces", nwBrowserStateFailed, nwErrorDomainPOSIX, int32(syscall.EACCES), domain.PermissionDenied, true, nil},
+		{"waiting offline enetdown", nwBrowserStateWaiting, nwErrorDomainPOSIX, int32(syscall.ENETDOWN), domain.PermissionUnknown, true, syscall.ENETDOWN},
+		{"waiting offline enetunreach", nwBrowserStateWaiting, nwErrorDomainPOSIX, int32(syscall.ENETUNREACH), domain.PermissionUnknown, true, syscall.ENETUNREACH},
+		{"waiting transient", nwBrowserStateWaiting, nwErrorDomainDNS, -65537, domain.PermissionUnknown, false, nil},
+		{"cancelled", nwBrowserStateCancelled, 0, 0, domain.PermissionUnknown, false, nil},
+		{"invalid", nwBrowserStateInvalid, 0, 0, domain.PermissionUnknown, false, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err, done := classifyNWBrowserState(tc.state, tc.errDomain, tc.errCode)
+			if got != tc.wantState || done != tc.wantDone || err != tc.wantErr {
+				t.Fatalf("classify(%d, %d, %d) = (%v, %v, %v), want (%v, %v, %v)",
+					tc.state, tc.errDomain, tc.errCode, got, err, done, tc.wantState, tc.wantErr, tc.wantDone)
+			}
+		})
+	}
+}
 
 func TestNetworkAddressFallback(t *testing.T) {
 	dock, wifi := net.Interface{Name: "en0"}, net.Interface{Name: "en1"}
