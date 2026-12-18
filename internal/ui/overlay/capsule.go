@@ -396,6 +396,7 @@ func renderCapsuleListening(
 			textFn:          func() string { return snapSig.Get().Capsule.PartialText },
 			textCol:         func() style.Color { return style.Palette.Text },
 			oldCol:          func() style.Color { return colorTranscriptOld },
+			revealLive:      func() bool { return snapSig.Get().Capsule.Phase == domain.CapsuleListening },
 		})
 	})
 }
@@ -635,6 +636,7 @@ func renderCapsulePolishing(
 				return colorTranscriptSoftOld
 			},
 			showCursor: isStreaming,
+			revealLive: isStreaming,
 			cursorCol: func() style.Color {
 				if isTranslate() {
 					return colorTranslateTagFg
@@ -667,11 +669,16 @@ type transcriptPaneSpec struct {
 	oldCol          func() style.Color
 	showCursor      func() bool
 	cursorCol       func() style.Color
+	revealLive      func() bool
 }
 
 func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
+	textFn := spec.textFn
+	if spec.revealLive != nil {
+		textFn = bindRevealedText(ui.Current(), spec.textFn, spec.revealLive)
+	}
 	linesMemo := ui.NewMemoFunc(func() []string {
-		return wrapTranscriptLines(spec.textFn(), capsuleTranscriptMaxCols)
+		return wrapTranscriptLines(textFn(), capsuleTranscriptMaxCols)
 	}, slices.Equal[[]string])
 
 	highlightRow := ui.NewMemo(func() int {
