@@ -69,6 +69,11 @@ func (s *CodexSession) ThreadID() string { return s.thread.ID() }
 // Model returns the active model reported by thread/start or model/list.
 func (s *CodexSession) Model() string { return s.thread.Model() }
 
+// ModelDisplayName returns the human-readable model label for overlay display.
+func (s *CodexSession) ModelDisplayName() string {
+	return codexrpc.FormatModelDisplayName(s.thread.Model(), "")
+}
+
 // Effort returns the automatically selected lowest reasoning effort.
 func (s *CodexSession) Effort() string { return s.thread.Effort() }
 
@@ -107,6 +112,7 @@ func (s *CodexSession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolC
 	}
 	return TurnMeta{
 		Driver:           "codex",
+		Model:            s.ModelDisplayName(),
 		EarlyExit:        res.EarlyExit,
 		InputTokens:      res.InputTokens,
 		CachedTokens:     res.CachedTokens,

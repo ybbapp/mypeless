@@ -214,6 +214,8 @@ func (f *fakeController) SkipPolish(context.Context) error {
 	return nil
 }
 
+func (f *fakeController) ResetCanvasSession(context.Context) error { return nil }
+
 func (f *fakeController) CopyCapsuleResult(context.Context) error { return domain.ErrNotFound }
 
 func (f *fakeController) InsertCapsuleResultHere(context.Context) error { return domain.ErrNotFound }

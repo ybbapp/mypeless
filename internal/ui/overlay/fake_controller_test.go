@@ -20,8 +20,9 @@ type fakeController struct {
 	startCalls     []domain.HotkeyMode
 	stopCalls      int
 	cancelCalls    int
-	skipPolishCall int
-	cycleLangCall  int
+	skipPolishCall  int
+	resetCanvasCall int
+	cycleLangCall   int
 	copyResultCall int
 	insertHereCall int
 }
@@ -130,6 +131,13 @@ func (f *fakeController) CancelRecording(_ context.Context) error {
 func (f *fakeController) SkipPolish(context.Context) error {
 	f.mu.Lock()
 	f.skipPolishCall++
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeController) ResetCanvasSession(context.Context) error {
+	f.mu.Lock()
+	f.resetCanvasCall++
 	f.mu.Unlock()
 	return nil
 }

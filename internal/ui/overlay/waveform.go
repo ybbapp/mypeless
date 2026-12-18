@@ -330,6 +330,7 @@ const (
 	iconFastForward
 	iconCopy
 	iconInsert
+	iconReset
 )
 
 func drawIcon(kind iconKind, size float32, c style.Color) ui.Element {
@@ -453,6 +454,17 @@ func drawIcon(kind iconKind, size float32, c style.Color) ui.Element {
 			path.MoveTo(x+w*0.42, y+h*0.42).
 				LineTo(x+w*0.22, y+h*0.60).
 				LineTo(x+w*0.42, y+h*0.78)
+			p.StrokePath(&path, strokeW*0.95, col)
+
+		case iconReset:
+			path.MoveTo(x+w*0.24, y+h*0.38).
+				QuadTo(x+w*0.36, y+h*0.14, x+w*0.62, y+h*0.19).
+				QuadTo(x+w*0.86, y+h*0.26, x+w*0.85, y+h*0.54).
+				QuadTo(x+w*0.84, y+h*0.83, x+w*0.54, y+h*0.85).
+				QuadTo(x+w*0.28, y+h*0.86, x+w*0.19, y+h*0.62)
+			path.MoveTo(x+w*0.21, y+h*0.18).
+				LineTo(x+w*0.22, y+h*0.41).
+				LineTo(x+w*0.43, y+h*0.36)
 			p.StrokePath(&path, strokeW*0.95, col)
 		}
 	})

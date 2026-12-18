@@ -34,12 +34,13 @@ type canvasContextKey struct {
 }
 
 type canvasRuntime struct {
-	mu      sync.Mutex
-	doc     *canvas.SubtitleDocument
-	orch    *canvas.Orchestrator
-	lastKey canvasContextKey
-	seq     uint64
-	factory canvas.DriverFactory
+	mu         sync.Mutex
+	doc        *canvas.SubtitleDocument
+	orch       *canvas.Orchestrator
+	lastKey    canvasContextKey
+	seq        uint64
+	factory    canvas.DriverFactory
+	forceReset bool
 }
 
 type canvasSession struct {
@@ -54,14 +55,16 @@ type canvasSession struct {
 	tickDone   chan struct{}
 	epoch      uint64
 	driverName string
+	policy     domain.CodexContextPolicy
 
-	stateMu sync.Mutex
-	skipped bool
-	active  bool
-	reset   bool
-	lastErr error
-	driver  string
-	final   domain.SubtitleCanvas
+	stateMu    sync.Mutex
+	skipped    bool
+	active     bool
+	reset      bool
+	forceReset bool
+	lastErr    error
+	driver     string
+	final      domain.SubtitleCanvas
 }
 
 func (c *Controller) canvasFlushBudget(snap domain.SubtitleCanvas) time.Duration {
@@ -154,6 +157,8 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 		llmKey:    llmKey,
 	}
 
+	policy := rec.settings.EffectiveCodexContextPolicy()
+
 	c.canvasMu.Lock()
 	rt := c.canvasRT
 	if rt == nil {
@@ -165,7 +170,12 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 	rt.mu.Lock()
 	rt.seq++
 	sessionID := fmt.Sprintf("canvas-%d", rt.seq)
-	needRecreate := rt.doc == nil || rt.orch == nil || rt.lastKey != key || c.deps.CanvasDriverProvider != nil
+	needRecreate := rt.doc == nil ||
+		rt.orch == nil ||
+		rt.lastKey != key ||
+		policy == domain.CodexContextPerDictation ||
+		rt.forceReset ||
+		rt.orch.ShouldRotate(c.now())
 	var oldOrch *canvas.Orchestrator
 	var doc *canvas.SubtitleDocument
 	var orch *canvas.Orchestrator
@@ -188,6 +198,7 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 		}
 		epoch = doc.Epoch()
 		orch = canvas.NewOrchestrator(doc, factory,
+			canvas.WithOrchClock(c.now),
 			canvas.WithSessionPrompt(promptIn),
 			canvas.WithStatusCallback(func(ev canvas.StatusEvent) {
 				if ev.Driver != "" {
@@ -209,11 +220,12 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 		rt.orch = orch
 		rt.lastKey = key
 		rt.factory = factory
+		rt.forceReset = false
 	} else {
 		doc = rt.doc
 		orch = rt.orch
 		doc.SetVocab(matcher)
-		epoch = orch.Reset(sessionID)
+		epoch = orch.ResetDocument(sessionID)
 	}
 	rt.mu.Unlock()
 
@@ -233,6 +245,7 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 		orch:       orch,
 		epoch:      epoch,
 		driverName: driverName,
+		policy:     policy,
 		active:     true,
 	}
 	cs.feed = canvas.NewFeedPolicy(doc, c.deps.CanvasFeedConfig, func(seg domain.SubtitleSegment) {
@@ -247,6 +260,12 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 	c.canvasMu.Lock()
 	c.activeCanvas = cs
 	c.canvasMu.Unlock()
+
+	// Seed reused HUD metadata immediately so the capsule stays in sync once speech arrives.
+	if st := orch.AgentStatus(); st.TurnCount > 0 || st.Model != "" {
+		snap := doc.Snapshot()
+		c.snapshot.Capsule.Canvas = cloneSubtitleCanvas(&snap)
+	}
 
 	rec.canvas = cs
 	c.workersWg.Add(1)
@@ -353,6 +372,19 @@ func (cs *canvasSession) isSkipped() bool {
 	return cs.skipped
 }
 
+func (cs *canvasSession) shouldKeepWarm() bool {
+	if cs == nil || cs.orch == nil || cs.policy != domain.CodexContextReuse {
+		return false
+	}
+	cs.stateMu.Lock()
+	forced := cs.forceReset
+	cs.stateMu.Unlock()
+	if forced {
+		return false
+	}
+	return !cs.orch.ShouldRotate(cs.ctrl.now())
+}
+
 func (cs *canvasSession) cancelAndReset() {
 	if cs == nil {
 		return
@@ -369,7 +401,11 @@ func (cs *canvasSession) cancelAndReset() {
 	cs.stopTicker()
 	cs.ctrl.clearActiveCanvas(cs)
 	if cs.orch != nil {
-		cs.orch.Reset("")
+		if cs.shouldKeepWarm() {
+			cs.orch.ResetDocument("")
+		} else {
+			cs.orch.Reset("")
+		}
 	}
 	cs.feedMu.Lock()
 	cs.feed.Reset()
@@ -425,11 +461,56 @@ func (cs *canvasSession) flushAndCommit(ctx context.Context, finalRaw string) (t
 	cs.stateMu.Unlock()
 
 	cs.ctrl.clearActiveCanvas(cs)
-	cs.orch.Reset("")
+	if cs.shouldKeepWarm() {
+		cs.orch.ResetDocument("")
+	} else {
+		cs.orch.Reset("")
+	}
 	cs.feedMu.Lock()
 	cs.feed.Reset()
 	cs.feedMu.Unlock()
 	return text, finalSnap, skipped, edited, driver, flushErr
+}
+
+// ResetCanvasSession closes the warm live-canvas driver thread and clears its
+// HUD metrics so the next turn starts a fresh conversation context. While a
+// recording is active, in-flight subtitle text on screen is preserved.
+func (c *Controller) ResetCanvasSession(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	c.canvasMu.Lock()
+	active := c.activeCanvas
+	rt := c.canvasRT
+	c.canvasMu.Unlock()
+
+	if active != nil && active.orch != nil {
+		active.stateMu.Lock()
+		active.forceReset = true
+		active.stateMu.Unlock()
+		active.orch.ResetSession()
+		return nil
+	}
+	if rt != nil {
+		rt.mu.Lock()
+		rt.forceReset = true
+		orch := rt.orch
+		rt.mu.Unlock()
+		if orch != nil {
+			orch.Reset("")
+		}
+	}
+	c.mu.Lock()
+	if c.snapshot.Capsule.Canvas != nil {
+		cp := cloneSubtitleCanvas(c.snapshot.Capsule.Canvas)
+		cp.AgentStatus.TurnCount = 0
+		cp.AgentStatus.ContextTokens = 0
+		cp.AgentStatus.CacheHitPct = -1
+		c.snapshot.Capsule.Canvas = cp
+		c.publishLocked()
+	}
+	c.mu.Unlock()
+	return nil
 }
 
 func (c *Controller) clearActiveCanvas(cs *canvasSession) {

@@ -84,7 +84,7 @@ func TestSettingsAIUnifyStatesAndScreenshots(t *testing.T) {
 		waitFor(t, view, "codex ready smart summary", func() bool {
 			return view.HasText("AI 服务") &&
 				view.HasText("Codex（本机 · 免配密钥）") &&
-				view.HasText("已自动选用 GPT-6 Luna · 默认启用实时字幕校准、专有名词识别与润色") &&
+				view.HasText("已自动选用 GPT-6 Luna · 同应用持续复用上下文") &&
 				view.HasText("高级设置 ▸")
 		})
 		for _, forbidden := range []string{"校准引擎", "当前润色服务", "Space", "获取可用模型", "保存密钥", "LLM 模型", "LLM API Key", "自动快速通道", "停顿后整理口语，标出专有名词与改对的词。"} {
@@ -118,7 +118,7 @@ func TestSettingsAIUnifyStatesAndScreenshots(t *testing.T) {
 		opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) { return sampleCatalog, nil }
 		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 960)
 		waitFor(t, view, "codex catalog ready", func() bool {
-			return view.HasText("已自动选用 GPT-6 Luna · 默认启用实时字幕校准、专有名词识别与润色") &&
+			return view.HasText("已自动选用 GPT-6 Luna · 同应用持续复用上下文") &&
 				view.HasText("高级设置 ▸")
 		})
 		syncClick(t, view, "高级设置")
@@ -128,14 +128,28 @@ func TestSettingsAIUnifyStatesAndScreenshots(t *testing.T) {
 				view.HasText("自动推荐（GPT-6 Luna）") &&
 				view.HasText("思考强度") &&
 				view.HasText("自动推荐（不思考）") &&
+				view.HasText("上下文策略") &&
+				view.HasText("持续复用（同应用保留，空闲 10 分钟或快满自动新开）") &&
 				view.HasText("实时字幕校准") &&
 				view.HasText("自动快速通道") &&
 				view.HasText("短文本跳过字数") &&
 				view.HasText("根据当前应用调整写作风格") &&
 				view.HasText("翻译目标语言")
 		})
+		for _, forbidden := range []string{"16 轮", "8000", "8,000", "8k"} {
+			if view.HasText(forbidden) {
+				t.Fatalf("advanced settings must not expose numeric tuning control %q", forbidden)
+			}
+		}
 		view.Advance(150 * time.Millisecond)
 		saveUITestPNG(t, view, shotDir, "02-codex-advanced-dark.png")
+
+		// Switching context policy updates main card summary and persists cleanly.
+		syncClick(t, view, "上下文策略")
+		syncClick(t, view, "每次重置（每次听写独立，不保留前文）")
+		waitFor(t, view, "codex summary reflects per_dictation policy", func() bool {
+			return view.HasText("已自动选用 GPT-6 Luna · 每次听写独立会话")
+		})
 
 		// Toggling Live Calibration off in Advanced updates the main card summary.
 		syncClick(t, view, "实时字幕校准")
@@ -151,8 +165,33 @@ func TestSettingsAIUnifyStatesAndScreenshots(t *testing.T) {
 		syncClick(t, view, "保存设置")
 		waitFor(t, view, "saved codex overrides", func() bool {
 			s := ctrl.Snapshot().Settings
-			return s.LLM.Model == "gpt-5.4-mini" && s.CodexDisableLiveCanvas
+			return s.LLM.Model == "gpt-5.4-mini" && s.CodexDisableLiveCanvas && s.CodexContextPolicy == domain.CodexContextPerDictation
 		})
+		assertNoReactiveBugs(t, view)
+	}
+
+	// 2b. Light · Codex Advanced Settings expanded screenshot for context policy review.
+	{
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.Theme = domain.ThemeLight
+		ctrl.snap.Settings.AutoPolish = true
+		ctrl.snap.Settings.LLM = domain.LLMConfig{Provider: string(domain.LLMCodex)}
+		opts := newTestOptions(ctrl, PagePolish, nil)
+		opts.CodexAvailable = func() bool { return true }
+		opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) { return sampleCatalog, nil }
+		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 960)
+		waitFor(t, view, "codex light policy ready", func() bool {
+			return view.HasText("已自动选用 GPT-6 Luna · 同应用持续复用上下文") &&
+				view.HasText("高级设置 ▸")
+		})
+		syncClick(t, view, "高级设置")
+		waitFor(t, view, "codex light advanced expanded", func() bool {
+			return view.HasText("上下文策略") &&
+				view.HasText("持续复用（同应用保留，空闲 10 分钟或快满自动新开）")
+		})
+		view.Advance(150 * time.Millisecond)
+		saveUITestPNG(t, view, "/tmp/codex-hud-screenshots", "03-settings-context-policy-light.png")
 		assertNoReactiveBugs(t, view)
 	}
 
@@ -242,7 +281,7 @@ func TestSettingsCodexSwitchPreservesKeyAndHomeSummary(t *testing.T) {
 	syncClick(t, view, "AI 服务")
 	syncClick(t, view, "Codex（本机 · 免配密钥）")
 	waitFor(t, view, "switched to codex", func() bool {
-		return view.HasText("自动选用本机最佳模型 · 默认启用实时字幕校准、专有名词识别与润色") && !view.HasText("保存密钥")
+		return view.HasText("自动选用本机最佳模型 · 同应用持续复用上下文") && !view.HasText("保存密钥")
 	})
 
 	// Keychain key is untouched.
@@ -318,6 +357,11 @@ func TestAIUnifyI18nKeysPresent(t *testing.T) {
 		"settings.llmCodexEffortLow",
 		"settings.llmCodexEffortMedium",
 		"settings.llmCodexEffortHigh",
+		"settings.llmCodexContextPolicy",
+		"settings.llmCodexContextReuse",
+		"settings.llmCodexContextPerDictation",
+		"settings.llmCodexPolicyTagReuse",
+		"settings.llmCodexPolicyTagFresh",
 		"settings.llmCodexMissingHint",
 		"settings.llmCodexSwitchService",
 		"settings.llmCodexConnected",
@@ -326,6 +370,9 @@ func TestAIUnifyI18nKeysPresent(t *testing.T) {
 		"capsule.canvasTag",
 		"capsule.canvasCalibrating",
 		"capsule.canvasCorrected",
+		"capsule.canvasResetContext",
+		"capsule.canvasTurnOne",
+		"capsule.canvasTurns",
 	}
 	for _, lang := range []domain.Language{domain.LanguageChinese, domain.LanguageEnglish} {
 		for _, k := range keys {

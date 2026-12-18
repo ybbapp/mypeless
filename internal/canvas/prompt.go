@@ -131,7 +131,8 @@ func BaseInstructions() string {
 4. Choose accurate kind values for every op: "correction", "term_fix", "polish", or "delete".
 5. Provide a concise Chinese reason (<= 20 chars) for each op.
 6. Preserve the speaker's natural tone and exact intent. Never invent facts, never over-formalize into stiff prose, and respect minimal punctuation on short clauses.
-7. If a patch op returns revision_conflict, inspect current_rev and current_text (or call subtitle_read) and retry once. Call subtitle_patch directly without preamble; after the tool succeeds, reply with the single token ok.`)
+7. If a patch op returns revision_conflict, inspect current_rev and current_text (or call subtitle_read) and retry once. Call subtitle_patch directly without preamble; after the tool succeeds, reply with the single token ok.
+8. Strictly preserve the speaker's original language (Chinese stays Chinese; mixed Chinese-English keeps Chinese grammar with English proper nouns). NEVER translate subsequent Chinese speech into English because an utterance opens with an English word (such as "OK").`)
 }
 
 // DeveloperInstructions builds the deterministic developer/context prompt

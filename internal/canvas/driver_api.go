@@ -112,6 +112,7 @@ func (s *APISession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolCal
 			s.mu.Unlock()
 			return TurnMeta{
 				Driver:           "api",
+				Model:            s.config.Model,
 				InputTokens:      totalIn,
 				CachedTokens:     totalCached,
 				CacheWriteTokens: totalCacheWrite,
@@ -175,6 +176,7 @@ func (s *APISession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolCal
 
 	return TurnMeta{
 		Driver:           "api",
+		Model:            s.config.Model,
 		EarlyExit:        earlyExit,
 		InputTokens:      totalIn,
 		CachedTokens:     totalCached,
