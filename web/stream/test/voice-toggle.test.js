@@ -134,6 +134,8 @@ function harness({ muted = false, remoteEnabled = true, isController = true } = 
     METER_BARS: 20,
     lastLitBars: -1,
     activeBarCount,
+    syncScreenStageAspect() {},
+    screenController: { setViewportWidth() {} },
     el: () => makeEl(),
     updateMeterStateText() {},
     requireControl: () => env.controlState.isController,
@@ -166,7 +168,8 @@ function harness({ muted = false, remoteEnabled = true, isController = true } = 
     section('const VOICE_WAVE_WEIGHTS =', 'function resetMeter(') +
     section('function syncViewportMetrics(', 'window.addEventListener(\'resize\'') +
     section('function triggerVoiceAction(', 'dictationCancelBtn.addEventListener(') +
-    section('kbdToggleBtn.addEventListener(', 'kbdPasteBtn?.addEventListener('),
+    section('kbdToggleBtn.addEventListener(', 'kbdPasteBtn?.addEventListener(') +
+    section('kbdInput.addEventListener(\'blur\'', 'kbdInput.addEventListener(\'compositionstart\''),
     env,
   );
   env.syncDictationAndCaptionSkip();
@@ -184,7 +187,7 @@ function harness({ muted = false, remoteEnabled = true, isController = true } = 
   };
 }
 
-test('voice mode is default; switch to keyboard focuses input, toggle only hides IME, mic returns to voice with draft badge', () => {
+test('voice mode is default; switch to keyboard focuses input, toggle or blur returns to voice in one step with draft badge', () => {
   const h = harness();
   assert.equal(h.env.getComposerMode(), 'voice');
   assert.equal(h.voiceDeck.hidden, false);
@@ -204,20 +207,38 @@ test('voice mode is default; switch to keyboard focuses input, toggle only hides
   assert.equal(h.kbdInput.focused, true);
   assert.equal(h.workspace.dataset.imeOpen, 'true');
 
-  // Type draft and collapse IME via #kbd-toggle -> stays in keyboard mode
+  // Type draft and collapse IME via #kbd-toggle -> directly returns to voice in one step, draft preserved
   h.kbdInput.value = '保留草稿';
   h.env.syncComposer();
   h.kbdToggleBtn.dispatchEvent(new Event('click'));
-  assert.equal(h.env.getComposerMode(), 'keyboard');
+  assert.equal(h.env.getComposerMode(), 'voice');
   assert.equal(h.env.isKeyboardOpen(), false);
   assert.equal(h.kbdInput.focused, false);
-  assert.equal(h.kbdToolbar.hidden, false);
-  assert.equal(h.microStripEl.hidden, true);
+  assert.equal(h.voiceDeck.hidden, false);
+  assert.equal(h.keyboardDeck.hidden, true);
+  assert.equal(h.kbdToolbar.hidden, true);
+  assert.equal(h.microStripEl.hidden, false);
   assert.equal(h.workspace.dataset.imeOpen, 'false');
   assert.equal(h.kbdInput.value, '保留草稿');
+  assert.equal(h.composerCard.dataset.hasDraft, 'true');
+  assert.equal(h.voiceKbdBtn.dataset.hasDraft, 'true');
+  assert.match(h.voiceKbdBtn.getAttribute('aria-label'), /有未发送草稿/);
+  assert.deepEqual(h.sent, []);
 
-  // Re-open IME, then click idle #dictation-btn -> recommendation A: return to voice, blur, keep draft, no start
-  h.kbdToggleBtn.dispatchEvent(new Event('click'));
+  // Re-open keyboard from toolbar -> draft intact, real blur returns to voice in one step
+  h.voiceKbdBtn.dispatchEvent(new Event('click'));
+  assert.equal(h.env.getComposerMode(), 'keyboard');
+  assert.equal(h.kbdInput.focused, true);
+  assert.equal(h.kbdInput.value, '保留草稿');
+  h.kbdInput.blur();
+  h.kbdInput.dispatchEvent(new Event('blur'));
+  assert.equal(h.env.getComposerMode(), 'voice');
+  assert.equal(h.env.isKeyboardOpen(), false);
+  assert.equal(h.kbdInput.value, '保留草稿');
+  assert.equal(h.voiceKbdBtn.dataset.hasDraft, 'true');
+
+  // Re-open keyboard, then click idle #dictation-btn -> redundant return to voice, blur, keep draft, no start
+  h.voiceKbdBtn.dispatchEvent(new Event('click'));
   assert.equal(h.kbdInput.focused, true);
   h.dictationBtn.dispatchEvent(new Event('click'));
   assert.equal(h.env.getComposerMode(), 'voice');
@@ -229,8 +250,36 @@ test('voice mode is default; switch to keyboard focuses input, toggle only hides
   assert.equal(h.kbdToolbar.hidden, true);
   assert.equal(h.kbdInput.value, '保留草稿');
   assert.equal(h.composerCard.dataset.hasDraft, 'true');
+  assert.equal(h.voiceKbdBtn.dataset.hasDraft, 'true');
   assert.match(h.voiceKbdBtn.getAttribute('aria-label'), /有未发送草稿/);
   assert.deepEqual(h.sent, []);
+});
+
+test('visualViewport soft keyboard close returns to voice mode without false-closing on desktop', () => {
+  const vv = Object.assign(new EventTarget(), { height: 852, offsetTop: 0 });
+  const h = harness();
+  h.env.window.visualViewport = vv;
+  h.env.syncViewportMetrics();
+
+  h.voiceKbdBtn.dispatchEvent(new Event('click'));
+  assert.equal(h.env.getComposerMode(), 'keyboard');
+  // Without prior shrink (desktop Chrome / animation start), resize at full height stays open
+  h.env.handleVisualViewportResize();
+  assert.equal(h.env.getComposerMode(), 'keyboard');
+
+  // Simulate soft keyboard opening then dismissing via OS button without blur
+  h.kbdInput.value = '系统收起草稿';
+  vv.height = 510;
+  h.env.handleVisualViewportResize();
+  assert.equal(h.env.getComposerMode(), 'keyboard');
+
+  vv.height = 852;
+  h.env.handleVisualViewportResize();
+  assert.equal(h.env.getComposerMode(), 'voice');
+  assert.equal(h.env.isKeyboardOpen(), false);
+  assert.equal(h.kbdInput.focused, false);
+  assert.equal(h.kbdInput.value, '系统收起草稿');
+  assert.equal(h.voiceKbdBtn.dataset.hasDraft, 'true');
 });
 
 test('switching to keyboard while listening preserves background dictation and exposes green stop button', () => {
@@ -346,7 +395,11 @@ test('drawMeter drives 5 voice wave CSS variables safely without inline style mu
 
 test('markup and stylesheet enforce tokens, 36px toolbars, equal-height breakpoints, and [data-ime-open] folding', () => {
   assert.match(html, /id="composer-card"[^>]*data-mode="voice"/);
-  assert.match(html, /id="voice-deck"[\s\S]*id="voice-aux-btn"[\s\S]*id="voice-main-btn"[\s\S]*id="voice-kbd-btn"/);
+  const microMainMarkup = html.slice(html.indexOf('id="micro-main"'), html.indexOf('</div>', html.indexOf('id="micro-main"')));
+  assert.match(microMainMarkup, /id="voice-kbd-btn"[\s\S]*class="voice-draft-dot"[\s\S]*id="key-backspace"/);
+  const voiceDeckMarkup = html.slice(html.indexOf('id="voice-deck"'), html.indexOf('id="keyboard-deck"'));
+  assert.match(voiceDeckMarkup, /id="voice-aux-btn"[\s\S]*id="voice-main-btn"/);
+  assert.doesNotMatch(voiceDeckMarkup, /id="voice-kbd-btn"/);
   assert.equal((html.match(/class="voice-wave-bar"/g) ?? []).length, 5);
   assert.match(html, /class="voice-draft-dot"/);
   assert.match(html, /id="remote-workspace"[^>]*data-ime-open="false"/);

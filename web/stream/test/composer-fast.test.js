@@ -237,7 +237,7 @@ test('composer, screen-off and icon toolbar retain labels and safe layout', () =
   assert.doesNotMatch(html + app, /(?<![\w-])kbd-close(?![\w-])|topbar-mute-label|kbd-composer-actions|core-actions/);
   assert.match(html, /id="oled-now"[^>]*>\s*<svg class="icon-oled-off"/);
   const toolbar = html.slice(html.indexOf('id="micro-main"'), html.indexOf('</div>', html.indexOf('id="micro-main"')));
-  assert.equal(toolbar.match(/<button [^>]*aria-label="[^"]+"[^>]*title="[^"]+"[^>]*>\s*<svg/g)?.length, 5);
+  assert.equal(toolbar.match(/<button [^>]*aria-label="[^"]+"[^>]*title="[^"]+"[^>]*>\s*<svg/g)?.length, 6);
   assert.match(css, /content: attr\(data-replicated-value\)/);
   assert.match(css, /--composer-max-h:\s*92px/);
   assert.match(css, /\.composer-card\s*\{[^}]*border-radius:\s*26px/);
@@ -246,7 +246,7 @@ test('composer, screen-off and icon toolbar retain labels and safe layout', () =
 });
 
 test('keepKeyboardFocus preserves focus on [data-keep-kbd="true"] and allows attach/input', () => {
-  const { env, input, toggleBtn, workspace, toolbar, microStrip, card, voiceDeck, keyboardDeck } = composer();
+  const { env, input, toggleBtn, workspace, toolbar, microStrip, card, voiceDeck, keyboardDeck, voiceKbdBtn } = composer();
   toggleBtn.dispatchEvent(new Event('click'));
   assert.equal(env.isKeyboardOpen(), true);
   assert.equal(env.getComposerMode(), 'keyboard');
@@ -295,17 +295,14 @@ test('keepKeyboardFocus preserves focus on [data-keep-kbd="true"] and allows att
   assert.equal(input.focused, true);
   toggleBtn.dispatchEvent(new Event('click'));
   assert.equal(env.isKeyboardOpen(), false);
-  assert.equal(env.getComposerMode(), 'keyboard');
+  assert.equal(env.getComposerMode(), 'voice');
   assert.equal(workspace.dataset.imeOpen, 'false');
   assert.equal(input.focused, false);
-  assert.equal(toolbar.hidden, false);
-  assert.equal(microStrip.hidden, true);
-  assert.equal(input.value, '草稿保留');
-  env.setComposerMode('voice');
-  assert.equal(env.getComposerMode(), 'voice');
   assert.equal(toolbar.hidden, true);
   assert.equal(microStrip.hidden, false);
+  assert.equal(input.value, '草稿保留');
   assert.equal(card.dataset.hasDraft, 'true');
+  assert.equal(voiceKbdBtn.dataset.hasDraft, 'true');
 });
 
 test('toolbar repeat sends the armed modifier and consumes it once', () => {
