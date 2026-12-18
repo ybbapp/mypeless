@@ -162,6 +162,8 @@ type Settings struct {
 	PhoneMicID            string                   `json:"phoneMicId,omitempty"`
 	MaxRecordingDuration  time.Duration            `json:"maxRecordingDuration"` // zero chooses the provider default; JSON nanoseconds
 	AutoPolish            bool                     `json:"autoPolish"`
+	LiveCanvas            bool                     `json:"liveCanvas,omitempty"`
+	LiveCanvasDriver      CanvasDriver             `json:"liveCanvasDriver,omitempty"`
 	DisablePolishFastPath bool                     `json:"disablePolishFastPath,omitempty"` // false enables short-text fast-path skipping AI polish
 	PolishMinChars        int                      `json:"polishMinChars,omitempty"`        // 0 uses DefaultPolishMinChars (20); <0 disables length-based skip (always polish)
 	AutoStopOnSilence     bool                     `json:"autoStopOnSilence,omitempty"`     // false (default) waits for manual stop; true auto-finishes after speech pause

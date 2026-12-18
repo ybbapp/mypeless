@@ -46,7 +46,8 @@ type LiveRevision struct {
 }
 
 type CapsuleState struct {
-	LiveRevision    *LiveRevision `json:"liveRevision,omitempty"`
+	LiveRevision    *LiveRevision   `json:"liveRevision,omitempty"`
+	Canvas          *SubtitleCanvas `json:"canvas,omitempty"`
 	Phase           CapsulePhase
 	Mode            HotkeyMode
 	Levels          []float32 // chronological normalized energies, oldest first

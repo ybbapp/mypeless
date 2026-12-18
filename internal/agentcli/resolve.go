@@ -27,3 +27,10 @@ func ResolveAgent(cfg domain.AgentCLIConfig, syncedPreferred string, installed [
 	next.Provider = installed[0]
 	return next
 }
+
+// FindBinary locates an installed agent CLI executable using the standard
+// search path logic (user bin dirs, Homebrew, npm/bun/volta/cargo, and PATH).
+// Returns an empty string when no executable is found.
+func FindBinary(provider string) string {
+	return NewManager().resolve(provider)
+}
