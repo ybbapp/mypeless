@@ -159,27 +159,37 @@ const (
 	OutputClipboardOnly  OutputMethod = "clipboard_only"
 )
 
+// CodexContextPolicy controls whether the live Codex canvas keeps reusing
+// the same conversation thread across dictations within the same app.
+type CodexContextPolicy string
+
+const (
+	CodexContextReuse        CodexContextPolicy = "reuse"
+	CodexContextPerDictation CodexContextPolicy = "per_dictation"
+)
+
 type Settings struct {
 	GlobalDictation FeatureIntent    `json:"globalDictation"`
 	CostSafety      CostSafetyConfig `json:"costSafety,omitempty"`
 
-	AgentCLI              AgentCLIConfig           `json:"agentCli,omitempty"`
-	ProfileMaintenance    ProfileMaintenanceConfig `json:"profileMaintenance,omitempty"`
-	Sync                  SyncSettings             `json:"sync"`
-	DisablePhoneRemote    bool                     `json:"disablePhoneRemote,omitempty"`
-	Language              Language                 `json:"language"`
-	Theme                 Theme                    `json:"theme"`
-	Hotkeys               HotkeyConfig             `json:"hotkeys"`
-	STT                   STTConfig                `json:"stt"`
-	LLM                   LLMConfig                `json:"llm"`
-	AudioDeviceID         string                   `json:"audioDeviceId,omitempty"`
-	PhoneMicID            string                   `json:"phoneMicId,omitempty"`
-	MaxRecordingDuration  time.Duration            `json:"maxRecordingDuration"` // zero chooses the provider default; JSON nanoseconds
+	AgentCLI               AgentCLIConfig           `json:"agentCli,omitempty"`
+	ProfileMaintenance     ProfileMaintenanceConfig `json:"profileMaintenance,omitempty"`
+	Sync                   SyncSettings             `json:"sync"`
+	DisablePhoneRemote     bool                     `json:"disablePhoneRemote,omitempty"`
+	Language               Language                 `json:"language"`
+	Theme                  Theme                    `json:"theme"`
+	Hotkeys                HotkeyConfig             `json:"hotkeys"`
+	STT                    STTConfig                `json:"stt"`
+	LLM                    LLMConfig                `json:"llm"`
+	AudioDeviceID          string                   `json:"audioDeviceId,omitempty"`
+	PhoneMicID             string                   `json:"phoneMicId,omitempty"`
+	MaxRecordingDuration   time.Duration            `json:"maxRecordingDuration"` // zero chooses the provider default; JSON nanoseconds
 	AutoPolish             bool                     `json:"autoPolish"`
 	LiveCanvas             bool                     `json:"liveCanvas,omitempty"`
 	CodexDisableLiveCanvas bool                     `json:"codexDisableLiveCanvas,omitempty"`
-	LiveCanvasDriver       CanvasDriver             `json:"liveCanvasDriver,omitempty"` // Deprecated: ignored; live canvas follows LLM.Provider.
-	DisablePolishFastPath bool                     `json:"disablePolishFastPath,omitempty"` // false enables short-text fast-path skipping AI polish
+	CodexContextPolicy     CodexContextPolicy       `json:"codexContextPolicy,omitempty"`
+	LiveCanvasDriver       CanvasDriver             `json:"liveCanvasDriver,omitempty"`      // Deprecated: ignored; live canvas follows LLM.Provider.
+	DisablePolishFastPath  bool                     `json:"disablePolishFastPath,omitempty"` // false enables short-text fast-path skipping AI polish
 	PolishMinChars        int                      `json:"polishMinChars,omitempty"`        // 0 uses DefaultPolishMinChars (20); <0 disables length-based skip (always polish)
 	AutoStopOnSilence     bool                     `json:"autoStopOnSilence,omitempty"`     // false (default) waits for manual stop; true auto-finishes after speech pause
 	AutoInject            bool                     `json:"autoInject"`
@@ -211,6 +221,15 @@ func (s Settings) LiveCanvasEnabled() bool {
 		return !s.CodexDisableLiveCanvas
 	}
 	return s.LiveCanvas
+}
+
+// EffectiveCodexContextPolicy resolves the Codex live-canvas context reuse policy.
+// Empty defaults to CodexContextReuse so sessions stay warm within the same app.
+func (s Settings) EffectiveCodexContextPolicy() CodexContextPolicy {
+	if strings.EqualFold(strings.TrimSpace(string(s.CodexContextPolicy)), string(CodexContextPerDictation)) {
+		return CodexContextPerDictation
+	}
+	return CodexContextReuse
 }
 
 // EffectivePolishMinChars returns the resolved minimum character threshold for

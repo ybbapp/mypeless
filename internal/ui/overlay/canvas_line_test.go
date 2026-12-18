@@ -286,3 +286,153 @@ func TestW19CanvasCapsuleFadeAndScreenshots(t *testing.T) {
 	saveW19Shot(t, "04-capsule-terms-light.png", lightTester)
 	assertCleanReactivity(t, lightTester)
 }
+
+func saveCodexHUDShot(t *testing.T, name string, tester *ui.Tester) {
+	t.Helper()
+	const dir = "/tmp/codex-hud-screenshots"
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	img := tester.Image()
+	if img.Bounds().Dx() <= 0 || img.Bounds().Dy() <= 0 {
+		t.Fatalf("%s: empty image", name)
+	}
+	path := filepath.Join(dir, name)
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("create %s: %v", path, err)
+	}
+	if err := png.Encode(f, img); err != nil {
+		_ = f.Close()
+		t.Fatalf("encode %s: %v", path, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close %s: %v", path, err)
+	}
+}
+
+func TestCodexHUDFormattingResetAndScreenshots(t *testing.T) {
+	tr := &i18n.Translator{}
+
+	// 1. Unit checks for HUD label formatting.
+	base := domain.AppSnapshot{
+		Settings: domain.Settings{
+			Language: domain.LanguageChinese,
+			LLM:      domain.LLMConfig{Provider: string(domain.LLMCodex)},
+		},
+		Capsule: domain.CapsuleState{
+			Canvas: &domain.SubtitleCanvas{
+				AgentStatus: domain.AgentCanvasStatus{
+					Driver:        "codex",
+					Model:         "GPT-6 Luna",
+					TurnCount:     0,
+					ContextTokens: 0,
+					CacheHitPct:   -1,
+				},
+			},
+		},
+	}
+	if lbl, canReset, active := formatCodexHUDLabel(tr, domain.LanguageChinese, base); !active || canReset || lbl != "GPT-6 Luna" {
+		t.Fatalf("turn 0 HUD = (%q, %v, %v), want (GPT-6 Luna, false, true)", lbl, canReset, active)
+	}
+
+	base.Capsule.Canvas.AgentStatus.TurnCount = 1
+	base.Capsule.Canvas.AgentStatus.ContextTokens = 920
+	base.Capsule.Canvas.AgentStatus.CacheHitPct = -1
+	if lbl, canReset, active := formatCodexHUDLabel(tr, domain.LanguageChinese, base); !active || !canReset || lbl != "GPT-6 Luna · 1 轮 · 920" {
+		t.Fatalf("turn 1 no-cache zh HUD = (%q, %v, %v)", lbl, canReset, active)
+	}
+	if lbl, canReset, active := formatCodexHUDLabel(tr, domain.LanguageEnglish, base); !active || !canReset || lbl != "GPT-6 Luna · 1 turn · 920" {
+		t.Fatalf("turn 1 no-cache en HUD = (%q, %v, %v)", lbl, canReset, active)
+	}
+
+	base.Capsule.Canvas.AgentStatus.TurnCount = 3
+	base.Capsule.Canvas.AgentStatus.ContextTokens = 1400
+	base.Capsule.Canvas.AgentStatus.CacheHitPct = 96
+	if lbl, canReset, active := formatCodexHUDLabel(tr, domain.LanguageChinese, base); !active || !canReset || lbl != "GPT-6 Luna · 3 轮 · 1.4k · 96%" {
+		t.Fatalf("turn 3 HUD = (%q, %v, %v)", lbl, canReset, active)
+	}
+
+	// 2. Render Dark & Light capsules with real-looking transcript + proper noun underlines + HUD + Reset button.
+	waveLevels := []float32{0.18, 0.34, 0.62, 0.88, 0.96, 0.70, 0.45, 0.82, 0.92, 0.64, 0.38, 0.76, 0.52, 0.30}
+	makeSnap := func(theme domain.Theme) domain.AppSnapshot {
+		s := domain.DefaultSettings()
+		s.Language = domain.LanguageChinese
+		s.Theme = theme
+		s.AutoPolish = true
+		s.LLM = domain.LLMConfig{Provider: string(domain.LLMCodex)}
+		s.HideCapsuleWhenIdle = false
+		return domain.AppSnapshot{
+			Settings: s,
+			Capsule: domain.CapsuleState{
+				Phase:       domain.CapsuleListening,
+				Mode:        domain.HotkeyPTT,
+				Levels:      waveLevels,
+				Duration:    14 * time.Second,
+				Language:    "zh-CN",
+				AudioSource: "local",
+				STTRoute:    "local",
+				AIProvider:  "codex",
+				AIModel:     "GPT-6 Luna",
+				Canvas: &domain.SubtitleCanvas{
+					SessionID:  "hud-1",
+					Epoch:      3,
+					DocVersion: 7,
+					Segments: []domain.SubtitleSegment{
+						{
+							ID:          "s1",
+							RawText:     "今天继续优化 Mypeless 的 Codex 上下文复用策略和缓存命中率。",
+							DisplayText: "今天继续优化 Mypeless 的 Codex 上下文复用策略和缓存命中率。",
+							State:       domain.SegmentEdited,
+							Spans: []domain.CanvasSpan{
+								{Text: "今天继续优化 ", Kind: "text"},
+								{Text: "Mypeless", Kind: "term", Source: domain.TermSourceVocab},
+								{Text: " 的 ", Kind: "text"},
+								{Text: "Codex", Kind: "term", Source: domain.TermSourceInferred},
+								{Text: " 上下文复用策略和缓存命中率。", Kind: "text"},
+							},
+						},
+					},
+					AgentStatus: domain.AgentCanvasStatus{
+						Busy:          true,
+						Driver:        "codex",
+						TargetSeg:     "s1",
+						LabelKey:      "capsule.canvasCalibrating",
+						Model:         "GPT-6 Luna",
+						TurnCount:     3,
+						ContextTokens: 1400,
+						CacheHitPct:   96,
+					},
+				},
+			},
+		}
+	}
+
+	darkCtrl := newFakeController(makeSnap(domain.ThemeDark))
+	darkTester := ui.NewTester(NewCapsuleView(darkCtrl, tr), capsuleWindowWidth, capsuleWindowHeight)
+	waitUntil(t, darkTester, time.Second, func() bool {
+		return darkTester.HasText("校准中") && darkTester.HasText("GPT-6 Luna · 3 轮 · 1.4k · 96%")
+	})
+	darkTester.Advance(300 * time.Millisecond)
+	saveCodexHUDShot(t, "01-capsule-codex-hud-dark.png", darkTester)
+
+	// Clicking the reset icon button triggers ResetCanvasSession().
+	if err := darkTester.Click("重置上下文"); err != nil {
+		t.Fatalf("click 重置上下文: %v", err)
+	}
+	waitUntil(t, darkTester, time.Second, func() bool {
+		darkCtrl.mu.Lock()
+		defer darkCtrl.mu.Unlock()
+		return darkCtrl.resetCanvasCall == 1
+	})
+	assertCleanReactivity(t, darkTester)
+
+	lightCtrl := newFakeController(makeSnap(domain.ThemeLight))
+	lightTester := ui.NewTester(NewCapsuleView(lightCtrl, tr), capsuleWindowWidth, capsuleWindowHeight)
+	waitUntil(t, lightTester, time.Second, func() bool {
+		return lightTester.HasText("校准中") && lightTester.HasText("GPT-6 Luna · 3 轮 · 1.4k · 96%")
+	})
+	lightTester.Advance(300 * time.Millisecond)
+	saveCodexHUDShot(t, "02-capsule-codex-hud-light.png", lightTester)
+	assertCleanReactivity(t, lightTester)
+}

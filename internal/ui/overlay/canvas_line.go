@@ -1,6 +1,7 @@
 package overlay
 
 import (
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -518,10 +519,70 @@ func renderCanvasDivider(busy func() bool) {
 	})
 }
 
+func formatTokenCountCompact(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if n < 1000 {
+		return strconv.Itoa(n)
+	}
+	s := fmt.Sprintf("%.1fk", float64(n)/1000.0)
+	return strings.ReplaceAll(s, ".0k", "k")
+}
+
+// formatCodexHUDLabel formats the compact Codex session indicator shown on the
+// right side of the capsule's secondary metadata row. It hides turn/cache
+// counters before the first completed turn and suppresses fake 0% cache hits
+// when CacheHitPct is negative.
+func formatCodexHUDLabel(tr *i18n.Translator, lang domain.Language, snap domain.AppSnapshot) (label string, canReset bool, active bool) {
+	cv := snap.Capsule.Canvas
+	if cv == nil {
+		return "", false, false
+	}
+	isCodex := strings.EqualFold(strings.TrimSpace(cv.AgentStatus.Driver), string(domain.LLMCodex)) ||
+		(cv.AgentStatus.Driver == "" && snap.Settings.LLM.IsCodex())
+	if !isCodex {
+		return "", false, false
+	}
+
+	model := strings.TrimSpace(cv.AgentStatus.Model)
+	if model == "" {
+		cand := strings.TrimSpace(snap.Capsule.AIModel)
+		if cand != "" && !strings.EqualFold(cand, string(domain.LLMCodex)) {
+			model = cand
+		}
+	}
+
+	if cv.AgentStatus.TurnCount >= 1 {
+		parts := make([]string, 0, 4)
+		if model != "" {
+			parts = append(parts, model)
+		}
+		if cv.AgentStatus.TurnCount == 1 {
+			parts = append(parts, tr.T(lang, "capsule.canvasTurnOne"))
+		} else {
+			parts = append(parts, tr.T(lang, "capsule.canvasTurns", cv.AgentStatus.TurnCount))
+		}
+		if tok := formatTokenCountCompact(cv.AgentStatus.ContextTokens); tok != "" {
+			parts = append(parts, tok)
+		}
+		if cv.AgentStatus.CacheHitPct >= 0 {
+			parts = append(parts, strconv.Itoa(cv.AgentStatus.CacheHitPct)+"%")
+		}
+		return strings.Join(parts, " · "), true, true
+	}
+
+	if model != "" {
+		return model, false, true
+	}
+	return "", false, true
+}
+
 func renderCanvasTranscriptPane(
 	tr *i18n.Translator,
 	snapSig *ui.Signal[domain.AppSnapshot],
 	lang func() domain.Language,
+	onReset func(),
 ) {
 	c := ui.Current()
 	tracker := newCanvasAnimTracker()
@@ -737,10 +798,77 @@ func renderCanvasTranscriptPane(
 				})
 			})
 
+			codexHUDFn := func() (string, bool, bool) {
+				return formatCodexHUDLabel(tr, lang(), snapSig.Get())
+			}
+			ui.Show(func() bool {
+				lbl, _, active := codexHUDFn()
+				return active && lbl != "" && !showCue()
+			}, func() {
+				ui.Row().Style(
+					style.Direction(style.Horizontal),
+					style.Align(style.Center),
+					style.Gap(5),
+					style.Shrink(1),
+				).Children(func() {
+					ui.Row().Style(
+						style.Direction(style.Horizontal),
+						style.Align(style.Center),
+						style.Gap(4),
+						style.Padding(2, 7),
+						style.Radius(999),
+						style.BorderWidth(1),
+						style.Background(colorModelAIBg),
+						style.BorderColor(colorModelAIBdr),
+						style.Shrink(1),
+					).Children(func() {
+						ui.Text(func() string {
+							lbl, _, _ := codexHUDFn()
+							return lbl
+						}).Style(
+							style.FontSize(10.5),
+							style.FontWeight(style.Medium),
+							style.FontFeatures("tnum"),
+							style.TextColor(colorModelAIFg),
+							style.SingleLine(true),
+							style.MaxLines(1),
+							style.MaxWidth(285),
+							style.Ellipsis("…"),
+						)
+					})
+					ui.Show(func() bool {
+						_, canReset, _ := codexHUDFn()
+						return canReset && onReset != nil
+					}, func() {
+						ui.ButtonBase().
+							Label(func() string { return tr.T(lang(), "capsule.canvasResetContext") }).
+							OnClick(onReset).
+							Style(
+								style.Width(20),
+								style.Height(20),
+								style.Radius(10),
+								style.Align(style.Center),
+								style.Justify(style.Center),
+								style.Background(colorChipBg),
+								style.BorderWidth(1),
+								style.BorderColor(colorChipBorder),
+								style.Cursor(style.CursorPointer),
+								style.Hover(style.Background(colorChipHover)),
+								style.Pressed(style.Background(colorChipPressed)),
+								style.NoShrink(true),
+							).
+							Children(func() {
+								drawIcon(iconReset, 10.5, colorModelAIFg)
+							})
+					})
+				})
+			})
+
 			modelFn := func() (string, bool) { return resolveCapsuleModelBadge(snapSig.Get()) }
 			ui.Show(func() bool {
+				_, _, codexActive := codexHUDFn()
 				lbl, _ := modelFn()
-				return lbl != "" && !showCue()
+				return !codexActive && lbl != "" && !showCue()
 			}, func() {
 				capsuleModelBadge(modelFn)
 			})

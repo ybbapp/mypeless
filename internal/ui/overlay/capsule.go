@@ -82,6 +82,12 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 			}()
 		}
 
+		resetCanvasSession := func() {
+			go func() {
+				_ = ctrl.ResetCanvasSession(context.Background())
+			}()
+		}
+
 		// Transparent root canvas anchored at bottom-center with balanced shadow room
 		// so shadows fade naturally without clipping while keeping the window compact.
 		ui.Column().
@@ -144,11 +150,11 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 							case domain.CapsuleIdle:
 								renderCapsuleIdle(tr, snapSig, lang, startRecording)
 							case domain.CapsuleListening:
-								renderCapsuleListening(tr, snapSig, levels, lang, cycleLanguage, cancelRecording)
+								renderCapsuleListening(tr, snapSig, levels, lang, cycleLanguage, cancelRecording, resetCanvasSession)
 							case domain.CapsuleTranscribing:
-								renderCapsuleTranscribing(tr, snapSig, lang, cancelRecording)
+								renderCapsuleTranscribing(tr, snapSig, lang, cancelRecording, resetCanvasSession)
 							case domain.CapsulePolishing:
-								renderCapsulePolishing(tr, snapSig, lang, skipPolish, cancelRecording)
+								renderCapsulePolishing(tr, snapSig, lang, skipPolish, cancelRecording, resetCanvasSession)
 							case domain.CapsuleInjecting:
 								renderCapsuleInjecting(tr, lang)
 							case domain.CapsuleSuccess:
@@ -270,6 +276,7 @@ func renderCapsuleListening(
 	lang func() domain.Language,
 	onCycleLang func(),
 	onCancel func(),
+	onResetCanvas func(),
 ) {
 	modeAccent := func() style.Color {
 		return modeAccentColor(snapSig.Get().Capsule.Mode)
@@ -365,7 +372,7 @@ func renderCapsuleListening(
 			return snapSig.Get().Capsule.Canvas != nil
 		}, func(useCanvas bool) {
 			if useCanvas {
-				renderCanvasTranscriptPane(tr, snapSig, lang)
+				renderCanvasTranscriptPane(tr, snapSig, lang, onResetCanvas)
 				return
 			}
 			timeline, flash, fade := newRevisionTimeline()
@@ -415,6 +422,7 @@ func renderCapsuleTranscribing(
 	snapSig *ui.Signal[domain.AppSnapshot],
 	lang func() domain.Language,
 	onCancel func(),
+	onResetCanvas func(),
 ) {
 	hasPartial := func() bool {
 		cs := snapSig.Get().Capsule
@@ -463,7 +471,7 @@ func renderCapsuleTranscribing(
 			return snapSig.Get().Capsule.Canvas != nil
 		}, func(useCanvas bool) {
 			if useCanvas {
-				renderCanvasTranscriptPane(tr, snapSig, lang)
+				renderCanvasTranscriptPane(tr, snapSig, lang, onResetCanvas)
 				return
 			}
 			renderCapsuleTranscriptPane(transcriptPaneSpec{
@@ -486,6 +494,7 @@ func renderCapsulePolishing(
 	lang func() domain.Language,
 	onSkipPolish func(),
 	onCancel func(),
+	onResetCanvas func(),
 ) {
 	canSkip := func() bool {
 		return snapSig.Get().Capsule.CanSkipPolish
@@ -599,7 +608,7 @@ func renderCapsulePolishing(
 			return snapSig.Get().Capsule.Canvas != nil
 		}, func(useCanvas bool) {
 			if useCanvas {
-				renderCanvasTranscriptPane(tr, snapSig, lang)
+				renderCanvasTranscriptPane(tr, snapSig, lang, onResetCanvas)
 				return
 			}
 			renderCapsuleTranscriptPane(transcriptPaneSpec{

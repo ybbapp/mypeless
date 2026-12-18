@@ -82,12 +82,17 @@ type CanvasDiffEvent struct {
 	TimestampMS int64  `json:"tsMs"`
 }
 
-// AgentCanvasStatus exposes lightweight agent activity to the overlay UI.
+// AgentCanvasStatus exposes lightweight agent activity and live session
+// metrics to the overlay UI. CacheHitPct is -1 when no cache hit data exists.
 type AgentCanvasStatus struct {
-	Busy      bool   `json:"busy"`
-	Driver    string `json:"driver,omitempty"`
-	TargetSeg string `json:"targetSeg,omitempty"`
-	LabelKey  string `json:"labelKey,omitempty"`
+	Busy          bool   `json:"busy"`
+	Driver        string `json:"driver,omitempty"`
+	TargetSeg     string `json:"targetSeg,omitempty"`
+	LabelKey      string `json:"labelKey,omitempty"`
+	Model         string `json:"model,omitempty"`
+	TurnCount     int    `json:"turnCount,omitempty"`
+	ContextTokens int    `json:"contextTokens,omitempty"`
+	CacheHitPct   int    `json:"cacheHitPct,omitempty"`
 }
 
 // SubtitleCanvas is the read-only snapshot published into CapsuleState.

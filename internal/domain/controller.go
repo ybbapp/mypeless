@@ -96,6 +96,7 @@ type Controller interface {
 	CancelRecording(ctx context.Context) error
 
 	SkipPolish(ctx context.Context) error
+	ResetCanvasSession(ctx context.Context) error
 	CycleSTTLanguage(ctx context.Context) error
 	CopyCapsuleResult(ctx context.Context) error
 	InsertCapsuleResultHere(ctx context.Context) error

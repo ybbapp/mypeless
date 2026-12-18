@@ -33,6 +33,7 @@ type ToolCallHandler func(ctx context.Context, tool string, args json.RawMessage
 // TurnMeta summarizes driver execution metadata for observability and fallback.
 type TurnMeta struct {
 	Driver           string
+	Model            string
 	EarlyExit        bool
 	InputTokens      int64
 	CachedTokens     int64
@@ -89,10 +90,20 @@ func WithTurnTimeout(d time.Duration) OrchestratorOption {
 	}
 }
 
+// WithOrchClock overrides the wall clock used for idle TTL checks.
+func WithOrchClock(now func() time.Time) OrchestratorOption {
+	return func(o *Orchestrator) {
+		if now != nil {
+			o.now = now
+		}
+	}
+}
+
 const (
 	defaultTurnTimeout      = 12 * time.Second
 	maxSessionTurns         = 16
 	maxSessionInputTokens   = 8000
+	maxSessionIdleTTL       = 10 * time.Minute
 	defaultFinalFlushBudget = 2200 * time.Millisecond
 )
 
@@ -104,18 +115,24 @@ type Orchestrator struct {
 	promptInput PromptInput
 	turnTimeout time.Duration
 	onStatus    func(StatusEvent)
+	now         func() time.Time
 
-	mu            sync.Mutex
-	session       DriverSession
-	pending       []string
-	pendingSet    map[string]bool
-	inFlight      bool
-	finalMode     bool
-	turnsRun      int
-	sessionTokens int64
-	lastErr       error
-	turnCancel    context.CancelFunc
-	closed        bool
+	mu                sync.Mutex
+	session           DriverSession
+	sessionDriver     string
+	sessionModel      string
+	pending           []string
+	pendingSet        map[string]bool
+	inFlight          bool
+	finalMode         bool
+	turnsRun          int
+	sessionTokens     int64
+	lastContextTokens int
+	lastCacheHitPct   int
+	lastTurnAt        time.Time
+	lastErr           error
+	turnCancel        context.CancelFunc
+	closed            bool
 
 	wake chan struct{}
 	done chan struct{}
@@ -125,12 +142,14 @@ type Orchestrator struct {
 // NewOrchestrator starts a single-flight coalescing orchestrator loop for doc.
 func NewOrchestrator(doc *SubtitleDocument, factory DriverFactory, opts ...OrchestratorOption) *Orchestrator {
 	o := &Orchestrator{
-		doc:         doc,
-		factory:     factory,
-		turnTimeout: defaultTurnTimeout,
-		pendingSet:  make(map[string]bool),
-		wake:        make(chan struct{}, 1),
-		done:        make(chan struct{}),
+		doc:             doc,
+		factory:         factory,
+		turnTimeout:     defaultTurnTimeout,
+		now:             time.Now,
+		lastCacheHitPct: -1,
+		pendingSet:      make(map[string]bool),
+		wake:            make(chan struct{}, 1),
+		done:            make(chan struct{}),
 	}
 	o.idle = sync.NewCond(&o.mu)
 	for _, opt := range opts {
@@ -214,6 +233,7 @@ func (o *Orchestrator) Interrupt() error {
 	o.pending = nil
 	clear(o.pendingSet)
 	o.finalMode = false
+	status := o.statusSnapshotLocked(false, "", "")
 	o.mu.Unlock()
 
 	if cancel != nil {
@@ -223,8 +243,8 @@ func (o *Orchestrator) Interrupt() error {
 	if sess != nil {
 		err = sess.Interrupt()
 	}
-	o.doc.SetAgentStatus(domain.AgentCanvasStatus{Busy: false})
-	o.emitStatus(StatusEvent{Busy: false})
+	o.doc.SetAgentStatus(status)
+	o.emitStatus(StatusEvent{Busy: false, Driver: status.Driver})
 	return err
 }
 
@@ -235,9 +255,7 @@ func (o *Orchestrator) Reset(sessionID string) uint64 {
 
 	o.mu.Lock()
 	sess := o.session
-	o.session = nil
-	o.turnsRun = 0
-	o.sessionTokens = 0
+	o.resetSessionStateLocked()
 	o.lastErr = nil
 	o.mu.Unlock()
 
@@ -245,6 +263,104 @@ func (o *Orchestrator) Reset(sessionID string) uint64 {
 		_ = sess.Close()
 	}
 	return o.doc.Reset(sessionID)
+}
+
+// ResetDocument clears the subtitle document and increments epoch while keeping
+// the underlying driver session and cumulative HUD metrics warm for reuse.
+func (o *Orchestrator) ResetDocument(sessionID string) uint64 {
+	_ = o.Interrupt()
+
+	ep := o.doc.Reset(sessionID)
+	o.mu.Lock()
+	status := o.statusSnapshotLocked(false, "", "")
+	o.mu.Unlock()
+	if status.Driver != "" || status.Model != "" || status.TurnCount > 0 {
+		o.doc.SetAgentStatus(status)
+	}
+	return ep
+}
+
+// ResetSession closes the active driver session and zeroes HUD metrics without
+// wiping in-flight subtitle text on screen.
+func (o *Orchestrator) ResetSession() {
+	o.mu.Lock()
+	cancel := o.turnCancel
+	sess := o.session
+	o.pending = nil
+	clear(o.pendingSet)
+	o.finalMode = false
+	prevDriver := o.sessionDriver
+	prevModel := o.sessionModel
+	o.resetSessionStateLocked()
+	o.sessionDriver = prevDriver
+	o.sessionModel = prevModel
+	o.lastErr = nil
+	status := domain.AgentCanvasStatus{
+		Busy:        false,
+		Driver:      prevDriver,
+		Model:       prevModel,
+		CacheHitPct: -1,
+	}
+	o.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if sess != nil {
+		_ = sess.Interrupt()
+		_ = sess.Close()
+	}
+	o.doc.SetAgentStatus(status)
+	o.emitStatus(StatusEvent{Busy: false, Driver: prevDriver})
+}
+
+func (o *Orchestrator) resetSessionStateLocked() {
+	o.session = nil
+	o.sessionDriver = ""
+	o.sessionModel = ""
+	o.turnsRun = 0
+	o.sessionTokens = 0
+	o.lastContextTokens = 0
+	o.lastCacheHitPct = -1
+	o.lastTurnAt = time.Time{}
+}
+
+func (o *Orchestrator) shouldRotateLocked(now time.Time) bool {
+	if o.session == nil {
+		return false
+	}
+	if o.turnsRun >= maxSessionTurns || o.sessionTokens >= maxSessionInputTokens || o.lastContextTokens >= maxSessionInputTokens {
+		return true
+	}
+	return !o.lastTurnAt.IsZero() && now.Sub(o.lastTurnAt) >= maxSessionIdleTTL
+}
+
+// ShouldRotate reports whether the warm driver session has exceeded turn,
+// token, or idle limits and should be replaced with a fresh thread.
+func (o *Orchestrator) ShouldRotate(now time.Time) bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.shouldRotateLocked(now)
+}
+
+func (o *Orchestrator) statusSnapshotLocked(busy bool, targetSeg, labelKey string) domain.AgentCanvasStatus {
+	return domain.AgentCanvasStatus{
+		Busy:          busy,
+		Driver:        o.sessionDriver,
+		TargetSeg:     targetSeg,
+		LabelKey:      labelKey,
+		Model:         o.sessionModel,
+		TurnCount:     o.turnsRun,
+		ContextTokens: o.lastContextTokens,
+		CacheHitPct:   o.lastCacheHitPct,
+	}
+}
+
+// AgentStatus returns the latest session status and live token/cache metrics.
+func (o *Orchestrator) AgentStatus() domain.AgentCanvasStatus {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.statusSnapshotLocked(o.inFlight, "", "")
 }
 
 // Close shuts down the orchestrator loop and closes any active driver session.
@@ -378,11 +494,9 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	}
 	o.turnCancel = cancel
 	sess := o.session
-	rotate := sess != nil && (o.turnsRun >= maxSessionTurns || o.sessionTokens >= maxSessionInputTokens)
+	rotate := o.shouldRotateLocked(o.now())
 	if rotate {
-		o.session = nil
-		o.turnsRun = 0
-		o.sessionTokens = 0
+		o.resetSessionStateLocked()
 	}
 	o.mu.Unlock()
 
@@ -404,6 +518,10 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 			o.emitStatus(StatusEvent{Busy: false, Error: err})
 			return
 		}
+		initModel := ""
+		if md, ok := created.(interface{ ModelDisplayName() string }); ok {
+			initModel = md.ModelDisplayName()
+		}
 		o.mu.Lock()
 		if o.closed {
 			o.mu.Unlock()
@@ -411,18 +529,21 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 			return
 		}
 		o.session = created
+		o.sessionDriver = created.DriverName()
+		if initModel != "" {
+			o.sessionModel = initModel
+		}
 		sess = created
 		o.mu.Unlock()
 	}
 
 	driver := sess.DriverName()
 	targetSeg := segs[len(segs)-1].ID
-	o.doc.SetAgentStatus(domain.AgentCanvasStatus{
-		Busy:      true,
-		Driver:    driver,
-		TargetSeg: targetSeg,
-		LabelKey:  "capsule.canvasCalibrating",
-	})
+	o.mu.Lock()
+	o.sessionDriver = driver
+	busyStatus := o.statusSnapshotLocked(true, targetSeg, "capsule.canvasCalibrating")
+	o.mu.Unlock()
+	o.doc.SetAgentStatus(busyStatus)
 	o.emitStatus(StatusEvent{
 		Busy:      true,
 		Driver:    driver,
@@ -443,22 +564,38 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	meta, err := sess.RunTurn(turnCtx, turn, exec.Execute)
 
 	o.mu.Lock()
-	o.turnsRun++
-	o.sessionTokens += meta.InputTokens
+	if meta.Model != "" {
+		o.sessionModel = meta.Model
+	}
+	if meta.Driver != "" {
+		o.sessionDriver = meta.Driver
+	}
+	if !errors.Is(err, context.Canceled) {
+		o.turnsRun++
+		o.lastTurnAt = o.now()
+		if meta.InputTokens > 0 {
+			o.sessionTokens += meta.InputTokens
+			o.lastContextTokens = int(meta.InputTokens)
+			if meta.CachedTokens > 0 {
+				pct := int((meta.CachedTokens*100 + meta.InputTokens/2) / meta.InputTokens)
+				o.lastCacheHitPct = min(100, max(0, pct))
+			} else {
+				o.lastCacheHitPct = -1
+			}
+		}
+	}
 	if err != nil && !errors.Is(err, context.Canceled) {
 		o.lastErr = err
 	} else if err == nil {
 		o.lastErr = nil
 	}
+	doneStatus := o.statusSnapshotLocked(false, "", "")
 	o.mu.Unlock()
 
-	o.doc.SetAgentStatus(domain.AgentCanvasStatus{
-		Busy:   false,
-		Driver: driver,
-	})
+	o.doc.SetAgentStatus(doneStatus)
 	o.emitStatus(StatusEvent{
 		Busy:      false,
-		Driver:    driver,
+		Driver:    doneStatus.Driver,
 		TargetSeg: targetSeg,
 		BatchSize: len(segs),
 		Error:     err,

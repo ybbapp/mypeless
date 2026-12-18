@@ -2,6 +2,9 @@ package pipeline
 
 import (
 	"context"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -188,4 +191,247 @@ func TestCodexLiveCanvasEnabledByDefaultAndOptOut(t *testing.T) {
 	if resolvedExplicit.Model != "gpt-5-mini" {
 		t.Fatalf("expected explicit model preserved, got %q", resolvedExplicit.Model)
 	}
+}
+
+func TestCodexPromptPreservesSpeakerLanguage(t *testing.T) {
+	inst := canvas.BaseInstructions()
+	if !strings.Contains(inst, "preserve the speaker's original language") || !strings.Contains(inst, "OK") {
+		t.Fatalf("expected BaseInstructions to guard against cross-language drift on leading English words, got:\n%s", inst)
+	}
+}
+
+func TestCodexContextReuseAndResetPolicies(t *testing.T) {
+	t.Run("reuse keeps same DriverSession across dictations and increments turns & cache", func(t *testing.T) {
+		var factoryCalls atomic.Int32
+		var createdSessions []*fakeCanvasDriverSession
+		var mu sync.Mutex
+		turnSeq := atomic.Int32{}
+
+		nowMu := sync.Mutex{}
+		now := time.Date(2026, 12, 19, 6, 0, 0, 0, time.UTC)
+		getNow := func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return now
+		}
+		advanceNow := func(d time.Duration) {
+			nowMu.Lock()
+			now = now.Add(d)
+			nowMu.Unlock()
+		}
+
+		factory := func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+			factoryCalls.Add(1)
+			sess := &fakeCanvasDriverSession{
+				name: "codex",
+				runTurn: func(ctx context.Context, turn canvas.DeltaTurn, onTool canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+					n := turnSeq.Add(1)
+					cached := int64(0)
+					if n >= 2 {
+						cached = 1344
+					}
+					return canvas.TurnMeta{
+						Driver:       "codex",
+						Model:        "GPT-6 Luna",
+						InputTokens:  1400,
+						CachedTokens: cached,
+					}, nil
+				},
+			}
+			mu.Lock()
+			createdSessions = append(createdSessions, sess)
+			mu.Unlock()
+			return sess, nil
+		}
+
+		native := &fakeNative{activeApp: domain.ActiveAppContext{BundleID: "com.example.editor"}}
+		ctrl, sub, emit := canvasTestFixture(t, factory, nil, native, nil, func(s *domain.Settings) {
+			s.CodexContextPolicy = domain.CodexContextReuse
+			s.LLM = domain.LLMConfig{Provider: string(domain.LLMCodex)}
+		})
+		ctrl.now = getNow
+		ctrl.deps.CanvasDriverProvider = func(domain.LLMConfig) canvas.DriverFactory {
+			return factory
+		}
+		ctrl.deps.CanvasDriverFactory = nil
+
+		// Dictation 1 -> turn 1, CacheHitPct = -1 (no cache hit yet)
+		if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+			t.Fatal(err)
+		}
+		emit("第一段测试内容。")
+		time.Sleep(50 * time.Millisecond)
+		if err := ctrl.StopRecording(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		awaitPhase(t, sub, domain.CapsuleSuccess)
+
+		if got := factoryCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 session after dictation 1, got %d", got)
+		}
+		st1 := ctrl.canvasRT.orch.AgentStatus()
+		if st1.TurnCount != 1 || st1.ContextTokens != 1400 || st1.CacheHitPct != -1 || st1.Model != "GPT-6 Luna" {
+			t.Fatalf("unexpected status after dictation 1: %+v", st1)
+		}
+
+		// Dictation 2 in SAME app within 10 minutes -> reuses exact same DriverSession!
+		advanceNow(2 * time.Minute)
+		if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+			t.Fatal(err)
+		}
+		emit("第二段复用会话。")
+		time.Sleep(50 * time.Millisecond)
+		if err := ctrl.StopRecording(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		awaitPhase(t, sub, domain.CapsuleSuccess)
+
+		if got := factoryCalls.Load(); got != 1 {
+			t.Fatalf("expected SAME DriverSession reused on dictation 2, factoryCalls=%d", got)
+		}
+		st2 := ctrl.canvasRT.orch.AgentStatus()
+		if st2.TurnCount != 2 || st2.ContextTokens != 1400 || st2.CacheHitPct != 96 {
+			t.Fatalf("unexpected status after dictation 2: %+v", st2)
+		}
+
+		// Manual ResetCanvasSession closes old session and zeroes counters.
+		if err := ctrl.ResetCanvasSession(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		stReset := ctrl.canvasRT.orch.AgentStatus()
+		if stReset.TurnCount != 0 || stReset.ContextTokens != 0 || stReset.CacheHitPct != -1 {
+			t.Fatalf("expected zeroed metrics after ResetCanvasSession, got %+v", stReset)
+		}
+		mu.Lock()
+		firstClosed := createdSessions[0].closed.Load()
+		mu.Unlock()
+		if firstClosed == 0 {
+			t.Fatalf("expected first DriverSession closed on manual reset")
+		}
+
+		// Dictation 3 after manual reset creates a fresh session.
+		if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+			t.Fatal(err)
+		}
+		emit("第三段全新会话。")
+		time.Sleep(50 * time.Millisecond)
+		if err := ctrl.StopRecording(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		awaitPhase(t, sub, domain.CapsuleSuccess)
+		if got := factoryCalls.Load(); got != 2 {
+			t.Fatalf("expected fresh session after manual reset, factoryCalls=%d", got)
+		}
+
+		// Dictation 4 in DIFFERENT app rotates to a fresh session.
+		native.activeApp = domain.ActiveAppContext{BundleID: "com.example.browser"}
+		if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+			t.Fatal(err)
+		}
+		emit("第四段切换应用。")
+		time.Sleep(50 * time.Millisecond)
+		if err := ctrl.StopRecording(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		awaitPhase(t, sub, domain.CapsuleSuccess)
+		if got := factoryCalls.Load(); got != 3 {
+			t.Fatalf("expected fresh session on app switch, factoryCalls=%d", got)
+		}
+	})
+
+	t.Run("idle TTL, per_dictation, turn limit, and token limit trigger rotation", func(t *testing.T) {
+		now := time.Date(2026, 12, 19, 6, 0, 0, 0, time.UTC)
+		getNow := func() time.Time { return now }
+
+		// per_dictation always creates a new session.
+		var pdCalls atomic.Int32
+		pdFactory := func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+			pdCalls.Add(1)
+			return &fakeCanvasDriverSession{
+				name: "codex",
+				runTurn: func(context.Context, canvas.DeltaTurn, canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+					return canvas.TurnMeta{Driver: "codex", Model: "GPT-6 Luna", InputTokens: 500, CachedTokens: 0}, nil
+				},
+			}, nil
+		}
+		native := &fakeNative{activeApp: domain.ActiveAppContext{BundleID: "com.example.editor"}}
+		ctrl, sub, emit := canvasTestFixture(t, pdFactory, nil, native, nil, func(s *domain.Settings) {
+			s.CodexContextPolicy = domain.CodexContextPerDictation
+			s.LLM = domain.LLMConfig{Provider: string(domain.LLMCodex)}
+		})
+		ctrl.now = getNow
+
+		for i := range 2 {
+			if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+				t.Fatal(err)
+			}
+			emit("独立会话测试。")
+			time.Sleep(50 * time.Millisecond)
+			if err := ctrl.StopRecording(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			awaitPhase(t, sub, domain.CapsuleSuccess)
+			if int(pdCalls.Load()) != i+1 {
+				t.Fatalf("per_dictation iteration %d: expected %d sessions, got %d", i+1, i+1, pdCalls.Load())
+			}
+		}
+
+		// Token limit (>8000) and turn limit (>=16) and idle TTL (10m) in Orchestrator.
+		var rotCalls atomic.Int32
+		var nextInput atomic.Int64
+		nextInput.Store(200)
+		doc := canvas.NewSubtitleDocument("rot", nil)
+		orch := canvas.NewOrchestrator(doc, func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+			rotCalls.Add(1)
+			return &fakeCanvasDriverSession{
+				name: "codex",
+				runTurn: func(context.Context, canvas.DeltaTurn, canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+					return canvas.TurnMeta{Driver: "codex", Model: "GPT-6 Luna", InputTokens: nextInput.Load(), CachedTokens: 100}, nil
+				},
+			}, nil
+		}, canvas.WithOrchClock(getNow))
+		defer func() { _ = orch.Close() }()
+
+		runOne := func(text string) {
+			seg := doc.AddDraft(text, false)
+			orch.Enqueue(seg.ID)
+			if err := orch.Flush(t.Context(), time.Second); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// 16 turns fit in session 1; turn 17 rotates to session 2.
+		for range 16 {
+			runOne("测试轮次")
+		}
+		if got := rotCalls.Load(); got != 1 {
+			t.Fatalf("expected 1 session for 16 turns, got %d", got)
+		}
+		runOne("第十七轮触发轮换")
+		if got := rotCalls.Load(); got != 2 {
+			t.Fatalf("expected rotation on 17th turn, got %d", got)
+		}
+
+		// Token limit >= 8000 rotates on next turn.
+		nextInput.Store(8200)
+		runOne("大上下文轮次")
+		if got := rotCalls.Load(); got != 2 {
+			t.Fatalf("expected same session for triggering turn, got %d", got)
+		}
+		nextInput.Store(200)
+		runOne("超限后下一轮")
+		if got := rotCalls.Load(); got != 3 {
+			t.Fatalf("expected rotation after 8k tokens, got %d", got)
+		}
+
+		// Idle >= 10 minutes rotates on next turn.
+		now = now.Add(11 * time.Minute)
+		if !orch.ShouldRotate(now) {
+			t.Fatal("expected ShouldRotate true after 11m idle")
+		}
+		runOne("超时后下一轮")
+		if got := rotCalls.Load(); got != 4 {
+			t.Fatalf("expected rotation after idle TTL, got %d", got)
+		}
+	})
 }

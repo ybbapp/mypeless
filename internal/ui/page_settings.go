@@ -460,6 +460,10 @@ func codexDisplayNameForModel(catalog codexrpc.ModelCatalog, modelID string) str
 
 func codexReadySummaryText(tr *i18n.Translator, lang domain.Language, cfg domain.Settings, catalog codexrpc.ModelCatalog) string {
 	canvasOn := !cfg.CodexDisableLiveCanvas
+	policyTag := t(tr, lang, "settings.llmCodexPolicyTagReuse")
+	if cfg.EffectiveCodexContextPolicy() == domain.CodexContextPerDictation {
+		policyTag = t(tr, lang, "settings.llmCodexPolicyTagFresh")
+	}
 	explicitModel := strings.TrimSpace(cfg.LLM.Model)
 	if strings.EqualFold(explicitModel, string(domain.LLMCodex)) {
 		explicitModel = ""
@@ -467,21 +471,28 @@ func codexReadySummaryText(tr *i18n.Translator, lang domain.Language, cfg domain
 	if explicitModel != "" {
 		name := codexDisplayNameForModel(catalog, explicitModel)
 		if canvasOn {
-			return t(tr, lang, "settings.llmCodexReadyCustom", name)
+			return t(tr, lang, "settings.llmCodexReadyCustom", name, policyTag)
 		}
 		return t(tr, lang, "settings.llmCodexReadyCustomNoCanvas", name)
 	}
 	autoName := codexDisplayNameForModel(catalog, "")
 	if autoName != "" {
 		if canvasOn {
-			return t(tr, lang, "settings.llmCodexReadyAuto", autoName)
+			return t(tr, lang, "settings.llmCodexReadyAuto", autoName, policyTag)
 		}
 		return t(tr, lang, "settings.llmCodexReadyAutoNoCanvas", autoName)
 	}
 	if canvasOn {
-		return t(tr, lang, "settings.llmCodexReadyPending")
+		return t(tr, lang, "settings.llmCodexReadyPending", policyTag)
 	}
 	return t(tr, lang, "settings.llmCodexReadyPendingNoCanvas")
+}
+
+func codexContextPolicyOptions(tr *i18n.Translator, lang domain.Language) []selectOption {
+	return []selectOption{
+		{Label: t(tr, lang, "settings.llmCodexContextReuse"), Value: string(domain.CodexContextReuse)},
+		{Label: t(tr, lang, "settings.llmCodexContextPerDictation"), Value: string(domain.CodexContextPerDictation)},
+	}
 }
 
 func codexModelSelectOptions(tr *i18n.Translator, lang domain.Language, catalog codexrpc.ModelCatalog, currentModel string) []selectOption {
@@ -1162,6 +1173,19 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 									}
 								})
 
+								policyOpts := codexContextPolicyOptions(s.tr, lang)
+								policySel := mygoui.NewSignal(labelForOption(policyOpts, string(curDraft.EffectiveCodexContextPolicy())))
+								watchChange(policySel.Get, func(lbl string) {
+									if val, ok := valueForOption(policyOpts, lbl); ok {
+										next := domain.CodexContextPolicy(val)
+										if next == s.settingsDraft.Peek().EffectiveCodexContextPolicy() {
+											return
+										}
+										s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.CodexContextPolicy = next; return c })
+										s.settingsDirty.Set(true)
+									}
+								})
+
 								mygoui.Column().Style(style.Gap(12)).Children(func() {
 									mygoui.Row().Style(
 										style.Direction(style.Horizontal),
@@ -1180,6 +1204,15 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 									).Children(func() {
 										mygoui.Text(t(s.tr, lang, "settings.llmCodexEffort")).Style(style.FontSize(13), style.FontWeight(style.Medium))
 										mygoui.Select(effortSel, optionLabels(effortOpts)).Label(t(s.tr, lang, "settings.llmCodexEffort"))
+									})
+									mygoui.Row().Style(
+										style.Direction(style.Horizontal),
+										style.Align(style.Center),
+										style.Justify(style.SpaceBetween),
+										style.Gap(12),
+									).Children(func() {
+										mygoui.Text(t(s.tr, lang, "settings.llmCodexContextPolicy")).Style(style.FontSize(13), style.FontWeight(style.Medium), style.NoShrink(true))
+										mygoui.Select(policySel, optionLabels(policyOpts)).Label(t(s.tr, lang, "settings.llmCodexContextPolicy"))
 									})
 									settingSwitchRow(
 										t(s.tr, lang, "settings.liveCanvas"),
