@@ -106,6 +106,27 @@ func sttProviderName(tr *i18n.Translator, lang domain.Language, p domain.STTProv
 	}
 }
 
+func sttProviderShortName(tr *i18n.Translator, lang domain.Language, p domain.STTProvider) string {
+	switch p {
+	case domain.STTOMLX:
+		return strings.TrimSpace(t(tr, lang, "providers.sttShort.omlx"))
+	case domain.STTAppleSpeech:
+		return strings.TrimSpace(t(tr, lang, "providers.sttShort.apple_speech"))
+	case domain.STTOpenAI:
+		return strings.TrimSpace(t(tr, lang, "providers.sttShort.openai"))
+	case domain.STTDeepgram:
+		return strings.TrimSpace(t(tr, lang, "providers.sttShort.deepgram"))
+	case domain.STTAssemblyAI:
+		return strings.TrimSpace(t(tr, lang, "providers.sttShort.assemblyai"))
+	case domain.STTAliyun:
+		return strings.TrimSpace(t(tr, lang, "providers.sttShort.aliyun"))
+	case domain.STTVolcengine:
+		return strings.TrimSpace(t(tr, lang, "providers.sttShort.volcengine"))
+	default:
+		return strings.TrimSpace(string(p))
+	}
+}
+
 func outputMethodLabel(tr *i18n.Translator, lang domain.Language, m domain.OutputMethod) string {
 	switch m {
 	case domain.OutputKeyboard:
@@ -253,17 +274,70 @@ func formatTimestamp(tr *i18n.Translator, lang domain.Language, at, now time.Tim
 	if at.IsZero() {
 		return ""
 	}
-	y1, m1, d1 := at.Date()
-	y2, m2, d2 := now.Date()
-	if y1 == y2 && m1 == m2 && d1 == d2 {
-		return fmt.Sprintf("%s %s", t(tr, lang, "history.today"), at.Format("15:04"))
+	if now.IsZero() {
+		now = time.Now()
 	}
-	yesterday := now.AddDate(0, 0, -1)
+	loc := now.Location()
+	if loc == nil {
+		loc = time.Local
+	}
+	localAt := at.In(loc)
+	localNow := now.In(loc)
+
+	y1, m1, d1 := localAt.Date()
+	y2, m2, d2 := localNow.Date()
+	hm := localAt.Format("15:04")
+	if y1 == y2 && m1 == m2 && d1 == d2 {
+		return fmt.Sprintf("%s %s", t(tr, lang, "history.today"), hm)
+	}
+	yesterday := localNow.AddDate(0, 0, -1)
 	yy, ym, yd := yesterday.Date()
 	if y1 == yy && m1 == ym && d1 == yd {
-		return fmt.Sprintf("%s %s", t(tr, lang, "history.yesterday"), at.Format("15:04"))
+		return fmt.Sprintf("%s %s", t(tr, lang, "history.yesterday"), hm)
 	}
-	return at.Format("2006-01-02 15:04")
+	isZH := strings.HasPrefix(strings.ToLower(string(lang)), "zh")
+	if y1 == y2 {
+		if isZH {
+			return t(tr, lang, "history.dateMonthDay", int(m1), d1, hm)
+		}
+		return t(tr, lang, "history.dateMonthDay", localAt.Format("Jan"), d1, hm)
+	}
+	if isZH {
+		return t(tr, lang, "history.dateFull", y1, int(m1), d1, hm)
+	}
+	return t(tr, lang, "history.dateFull", y1, localAt.Format("Jan"), d1, hm)
+}
+
+func formatIntWithCommas(n int) string {
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	s := fmt.Sprintf("%d", n)
+	if len(s) <= 3 {
+		if neg {
+			return "-" + s
+		}
+		return s
+	}
+	var b strings.Builder
+	if neg {
+		b.WriteByte('-')
+	}
+	rem := len(s) % 3
+	if rem > 0 {
+		b.WriteString(s[:rem])
+		if len(s) > rem {
+			b.WriteByte(',')
+		}
+	}
+	for i := rem; i < len(s); i += 3 {
+		if i > rem {
+			b.WriteByte(',')
+		}
+		b.WriteString(s[i : i+3])
+	}
+	return b.String()
 }
 
 func formatHotkeyKeyOnly(b domain.HotkeyBinding) string {

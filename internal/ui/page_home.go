@@ -493,10 +493,20 @@ func renderHomeRecentHistory(s *appState, lang domain.Language) {
 		}, func() {
 			mygoui.Column().Style(style.Gap(8)).Children(func() {
 				mygoui.For(s.recentHistory, func(e domain.HistoryEntry) int64 { return e.ID }, func(entry domain.HistoryEntry) {
-					display := entry.ProcessedText
-					if display == "" {
-						display = entry.RawText
+					polishStatus := entry.EffectivePolishStatus()
+					display := historyDisplayText(entry, polishStatus)
+					metaParts := make([]string, 0, 3)
+					if ts := formatTimestamp(s.tr, lang, entry.CreatedAt, s.opts.Now()); ts != "" {
+						metaParts = append(metaParts, ts)
 					}
+					if appName := strings.TrimSpace(entry.AppName); appName != "" {
+						metaParts = append(metaParts, appName)
+					}
+					if sttShort := sttProviderShortName(s.tr, lang, entry.Provider); sttShort != "" {
+						metaParts = append(metaParts, sttShort)
+					}
+					metaLine := strings.Join(metaParts, " · ")
+
 					mygoui.Row().Style(
 						subtleCardStyle,
 						style.Direction(style.Horizontal),
@@ -505,14 +515,38 @@ func renderHomeRecentHistory(s *appState, lang domain.Language) {
 						style.Gap(12),
 					).Children(func() {
 						mygoui.Column().Style(style.Gap(4), style.Grow(1), style.Width(0)).Children(func() {
-							mygoui.Text(display).Style(style.FontSize(13), style.MaxLines(2))
-							mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
-								mygoui.Text(formatTimestamp(s.tr, lang, entry.CreatedAt, s.opts.Now())).Style(mutedTextStyle)
-								if entry.AppName != "" {
-									statusBadge(entry.AppName, toneNeutral)
+							mygoui.Text(display).Style(style.FontSize(13.5), style.LineHeight(1.45), style.MaxLines(2), style.Ellipsis("…"))
+							mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+								if metaLine != "" {
+									mygoui.Text(metaLine).Style(mutedTextStyle, style.FontFeatures("tnum"))
 								}
-								if name := localizedSceneName(s.tr, lang, entry.SceneID, entry.SceneName); name != "" {
-									statusBadge(name, toneAccent)
+								switch polishStatus {
+								case domain.PolishFailed:
+									renderHistoryPill(historyCardPill{
+										label:    t(s.tr, lang, "history.polishStatus.failedShort"),
+										tone:     toneWarning,
+										dot:      true,
+										bordered: true,
+									})
+								case domain.PolishSkipped:
+									renderHistoryPill(historyCardPill{
+										label: t(s.tr, lang, "history.polishStatus.skipped"),
+										tone:  toneNeutral,
+									})
+								case domain.PolishDone:
+									if entry.Mode == domain.HotkeyTranslate || entry.SceneID == string(domain.SceneTranslation) {
+										renderHistoryPill(historyCardPill{
+											label: t(s.tr, lang, "scenes.builtin.translation"),
+											tone:  toneAccent,
+										})
+									} else if !isDefaultPolishScene(s.tr, entry.SceneID, entry.SceneName) {
+										if name := localizedSceneName(s.tr, lang, entry.SceneID, entry.SceneName); name != "" {
+											renderHistoryPill(historyCardPill{
+												label: name,
+												tone:  toneAccent,
+											})
+										}
+									}
 								}
 							})
 						})

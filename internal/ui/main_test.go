@@ -671,7 +671,9 @@ func TestUsageHistoryBadge(t *testing.T) {
 	ctrl := newFakeController(true)
 	for index := range ctrl.history {
 		entry := &ctrl.history[index]
+		entry.PolishStatus = domain.PolishDone
 		entry.LLMFeature = domain.UsageFeaturePolish
+		entry.LLMModel = "gpt-4o-mini"
 		entry.LLMInputTokens = 800
 		entry.LLMOutputTokens = 40
 		entry.LLMTokensPerSec = 42
@@ -679,9 +681,12 @@ func TestUsageHistoryBadge(t *testing.T) {
 		entry.LLMLocalFree = index == 0
 	}
 	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageHistory, nil)), 1040, 900)
-	waitFor(t, view, "usage badges", func() bool {
-		return view.HasText("Dictation polish · 840 tok · 42 tok/s · Free local") && view.HasText("Dictation polish · 840 tok · 42 tok/s · Est. API $0.0012")
+	waitFor(t, view, "compact footer usage", func() bool {
+		return view.HasText("Apple Speech") && view.HasText("Whisper") && view.HasText("gpt-4o-mini") && view.HasText("$0.0012")
 	})
+	if view.HasText("Unknown") || view.HasText("Est. API") || view.HasText("Free local") || view.HasText("Processed text") {
+		t.Fatalf("unexpected verbose/noisy history text: %q", view.Texts())
+	}
 	assertNoReactiveBugs(t, view)
 }
 

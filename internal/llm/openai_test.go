@@ -463,3 +463,24 @@ func TestOpenAIStreamErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenAIFailedZeroTokenSkipsUsageEmit(t *testing.T) {
+	secrets := &memSecrets{data: map[string][]byte{"k": []byte("secret")}}
+	client := NewOpenAIClient(secrets, WithHTTPClient(newHandlerClient(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		// Stream breaks without sending usage or [DONE].
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")
+	})))
+
+	var calls []domain.LLMCallUsage
+	ctx := domain.WithLLMUsageObserver(t.Context(), func(call domain.LLMCallUsage) {
+		calls = append(calls, call)
+	})
+	cfg := domain.LLMConfig{Provider: "openai", BaseURL: "https://api.example.com/v1", Model: "gpt-test", CredentialKey: "k"}
+	if _, err := client.PolishStream(ctx, cfg, domain.PolishRequest{Text: "hello"}, nil); err == nil {
+		t.Fatal("expected stream error")
+	}
+	if len(calls) != 0 {
+		t.Fatalf("expected 0 emitted usage events on 0-token failure, got %+v", calls)
+	}
+}

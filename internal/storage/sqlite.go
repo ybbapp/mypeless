@@ -239,6 +239,13 @@ var migrations = []migration{
 	}},
 	{version: 6, stmts: usageSchema},
 	{version: 7}, // backfill oMLX mode omitted by clients before v0.2.3
+	{
+		version: 8,
+		stmts: []string{
+			`ALTER TABLE history ADD COLUMN polish_status TEXT NOT NULL DEFAULT '';`,
+			`ALTER TABLE history ADD COLUMN polish_message TEXT NOT NULL DEFAULT '';`,
+		},
+	},
 }
 
 func (s *SQLiteStore) migrate(ctx context.Context) error {
