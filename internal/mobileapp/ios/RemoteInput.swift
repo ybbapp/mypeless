@@ -103,6 +103,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             name: .AVAudioEngineConfigurationChange, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(proximityChanged),
             name: UIDevice.proximityStateDidChangeNotification, object: nil)
+        WatchSync.shared.activate()
     }
 
     @objc private func enteredBackground() {
@@ -583,6 +584,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             case "deviceName": reply(.success(["name": mypelessDeviceName()]))
             case "saveIMEConfig": try saveIMEConfig(args)
             case "loadIMEConfig": return reply(.success(loadIMEConfig()))
+            case "syncWatchDevices": WatchSync.shared.update(args)
             case "keyboardStatus": return reply(.success(keyboardStatus()))
             case "openAppSettings":
                 DispatchQueue.main.async {
