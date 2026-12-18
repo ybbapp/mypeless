@@ -187,11 +187,15 @@ func applyRow(tx *sql.Tx, table string, event Event) error {
 			}
 			value = number
 		default:
+			if len(data[field]) == 0 && (field == "polish_status" || field == "polish_message") {
+				value = ""
+				break
+			}
 			var text string
 			if err := json.Unmarshal(data[field], &text); err != nil {
 				return err
 			}
-			if field == "output_message" && text != "" {
+			if (field == "output_message" || field == "polish_message") && text != "" {
 				var msg domain.Message
 				if json.Unmarshal([]byte(text), &msg) != nil {
 					return domain.ErrInvalidConfig

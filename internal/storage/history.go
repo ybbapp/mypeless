@@ -26,6 +26,10 @@ func (s *SQLiteStore) CreateHistory(ctx context.Context, entry domain.HistoryEnt
 	if err != nil {
 		return domain.HistoryEntry{}, err
 	}
+	polishMsgJSON, err := encodeMessage(entry.PolishMessage)
+	if err != nil {
+		return domain.HistoryEntry{}, err
+	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -37,8 +41,9 @@ func (s *SQLiteStore) CreateHistory(ctx context.Context, entry domain.HistoryEnt
 			sync_id,origin_device_id,sync_epoch,updated_at,
 			created_at, raw_text, processed_text, language, duration_ns,
 			mode, provider, llm_provider, bundle_id, app_name,
-			scene_id, scene_name, output_status, output_message, audio_path
-		) VALUES (?, (SELECT device_id FROM sync_state), (SELECT history_epoch FROM sync_state), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			scene_id, scene_name, output_status, output_message,
+			polish_status, polish_message, audio_path
+		) VALUES (?, (SELECT device_id FROM sync_state), (SELECT history_epoch FROM sync_state), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		newID(), time.Now().UnixNano(),
 		entry.CreatedAt.UTC().UnixNano(),
@@ -55,6 +60,8 @@ func (s *SQLiteStore) CreateHistory(ctx context.Context, entry domain.HistoryEnt
 		entry.SceneName,
 		string(entry.OutputStatus),
 		msgJSON,
+		string(entry.PolishStatus),
+		polishMsgJSON,
 		entry.AudioPath,
 	)
 	if err != nil {
@@ -73,7 +80,8 @@ func (s *SQLiteStore) GetHistory(ctx context.Context, id int64) (domain.HistoryE
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, created_at, raw_text, processed_text, language, duration_ns,
 			mode, provider, llm_provider, bundle_id, app_name,
-			scene_id, scene_name, output_status, output_message, audio_path
+			scene_id, scene_name, output_status, output_message,
+			polish_status, polish_message, audio_path
 		FROM history
 		WHERE id = ?
 	`, id)
@@ -91,6 +99,10 @@ func (s *SQLiteStore) GetHistory(ctx context.Context, id int64) (domain.HistoryE
 // UpdateHistory updates an existing history entry or returns domain.ErrNotFound.
 func (s *SQLiteStore) UpdateHistory(ctx context.Context, entry domain.HistoryEntry) (domain.HistoryEntry, error) {
 	msgJSON, err := encodeMessage(entry.OutputMessage)
+	if err != nil {
+		return domain.HistoryEntry{}, err
+	}
+	polishMsgJSON, err := encodeMessage(entry.PolishMessage)
 	if err != nil {
 		return domain.HistoryEntry{}, err
 	}
@@ -117,6 +129,8 @@ func (s *SQLiteStore) UpdateHistory(ctx context.Context, entry domain.HistoryEnt
 			scene_name = ?,
 			output_status = ?,
 			output_message = ?,
+			polish_status = ?,
+			polish_message = ?,
 			audio_path = ?
 		WHERE id = ?
 	`,
@@ -135,6 +149,8 @@ func (s *SQLiteStore) UpdateHistory(ctx context.Context, entry domain.HistoryEnt
 		entry.SceneName,
 		string(entry.OutputStatus),
 		msgJSON,
+		string(entry.PolishStatus),
+		polishMsgJSON,
 		entry.AudioPath,
 		entry.ID,
 	)
@@ -261,14 +277,15 @@ func (s *SQLiteStore) SearchHistory(ctx context.Context, query domain.HistoryQue
 		WITH page AS (
 		SELECT id, created_at, raw_text, processed_text, language, duration_ns,
 			mode, provider, llm_provider, bundle_id, app_name,
-			scene_id, scene_name, output_status, output_message, audio_path
+			scene_id, scene_name, output_status, output_message,
+			polish_status, polish_message, audio_path
 		FROM history` + where + `
 		ORDER BY created_at DESC, id DESC
 		LIMIT ? OFFSET ?)
 		SELECT page.*, CASE WHEN MIN(feature)=MAX(feature) THEN MIN(feature) ELSE '' END, COALESCE(GROUP_CONCAT(DISTINCT usage.model), ''),
 		COALESCE(SUM(input_tokens),0), COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(output_tokens),0),
 		COALESCE(SUM(duration_ms),0), COALESCE(AVG(NULLIF(tokens_per_sec,0)),0), COALESCE(SUM(cost_usd),0),
-		COALESCE(MIN(local_free),0), COALESCE(MAX(local_free=0 AND pricing_matched=0 AND (cost_usd=0 OR matched_price_id<>'')),0)
+		COALESCE(MIN(local_free),0), COALESCE(MAX(local_free=0 AND pricing_matched=0 AND (input_tokens+output_tokens+cache_read_tokens+cache_write_tokens>0 OR cost_usd>0) AND (cost_usd=0 OR matched_price_id<>'')),0)
 		FROM page LEFT JOIN usage_events usage ON usage.history_id=page.id AND page.id>0
 		GROUP BY page.id ORDER BY page.created_at DESC, page.id DESC`
 
@@ -444,7 +461,7 @@ func scanHistoryRow(row rowScanner, withUsage bool) (domain.HistoryEntry, error)
 	var entry domain.HistoryEntry
 	var createdAtNs int64
 	var durationNs int64
-	var mode, provider, outputStatus, msgJSON string
+	var mode, provider, outputStatus, msgJSON, polishStatus, polishMsgJSON string
 
 	fields := []any{
 		&entry.ID,
@@ -462,6 +479,8 @@ func scanHistoryRow(row rowScanner, withUsage bool) (domain.HistoryEntry, error)
 		&entry.SceneName,
 		&outputStatus,
 		&msgJSON,
+		&polishStatus,
+		&polishMsgJSON,
 		&entry.AudioPath,
 	}
 	if withUsage {
@@ -480,6 +499,12 @@ func scanHistoryRow(row rowScanner, withUsage bool) (domain.HistoryEntry, error)
 	if msgJSON != "" {
 		if err := json.Unmarshal([]byte(msgJSON), &entry.OutputMessage); err != nil {
 			return domain.HistoryEntry{}, fmt.Errorf("decode output message: %w", err)
+		}
+	}
+	entry.PolishStatus = domain.PolishStatus(polishStatus)
+	if polishMsgJSON != "" {
+		if err := json.Unmarshal([]byte(polishMsgJSON), &entry.PolishMessage); err != nil {
+			return domain.HistoryEntry{}, fmt.Errorf("decode polish message: %w", err)
 		}
 	}
 	return entry, nil

@@ -174,7 +174,7 @@ func (s *SQLiteStore) Join(ctx context.Context, vault string) error {
 type entitySpec struct{ kind, key, fields string }
 
 var entities = map[string]entitySpec{
-	"history":         {"history", "sync_id", "origin_device_id,created_at,raw_text,processed_text,language,duration_ns,mode,provider,llm_provider,bundle_id,app_name,scene_id,scene_name,output_status,output_message,updated_at"},
+	"history":         {"history", "sync_id", "origin_device_id,created_at,raw_text,processed_text,language,duration_ns,mode,provider,llm_provider,bundle_id,app_name,scene_id,scene_name,output_status,output_message,polish_status,polish_message,updated_at"},
 	"scenes":          {"scene", "id", "kind,name,description,prompt,builtin,updated_at"},
 	"app_style_rules": {"rule", "sync_id", "bundle_id,app_name,scene_id,instructions,enabled,updated_at"},
 }

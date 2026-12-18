@@ -7,8 +7,11 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net"
+	"net/url"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -651,6 +654,8 @@ func (c *Controller) runDictationPipeline(
 	// 2. Optional translation or AI polish.
 	var llmProvider, sceneID, sceneName string
 	var polishSuccessKey string
+	polishStatus := domain.PolishNone
+	var polishMessage domain.Message
 	llmAvailable := c.deps.LLM != nil && llmConfigured(settings.LLM)
 	direct := false
 
@@ -691,6 +696,7 @@ func (c *Controller) runDictationPipeline(
 			return
 		}
 		processedText = translated
+		polishStatus = domain.PolishDone
 		llmProvider = settings.LLM.Provider
 		sceneID = string(domain.SceneTranslation)
 		sceneName = "Translation"
@@ -700,6 +706,7 @@ func (c *Controller) runDictationPipeline(
 		if shouldFastPathPolish(rawText, mode, resolvedScene, combinedInst, settings, target) {
 			direct = true
 			polishSuccessKey = "capsule.fastPathSuccess"
+			polishStatus = domain.PolishFastPath
 		} else {
 			req := domain.PolishRequest{
 				Text:         processedText,
@@ -721,17 +728,24 @@ func (c *Controller) runDictationPipeline(
 			}
 			if skipped {
 				polishSuccessKey = "capsule.polishSkipped"
+				polishStatus = domain.PolishSkipped
 			} else if err != nil || strings.TrimSpace(polished) == "" {
 				log.Printf("llm polish failed (baseUrl=%s, model=%s): %v", settings.LLM.BaseURL, settings.LLM.Model, err)
 				processedText = rawText
+				polishStatus = domain.PolishFailed
+				polishMessage = domain.Message{Key: mapPolishErrorKey(err)}
 			} else {
 				processedText = strings.TrimSpace(domain.StripPolishMarkers(rawText, polished))
 				if processedText == "" {
 					processedText = rawText
+					polishStatus = domain.PolishFailed
+					polishMessage = domain.Message{Key: "history.polishReason.empty"}
+				} else {
+					polishStatus = domain.PolishDone
+					llmProvider = settings.LLM.Provider
+					sceneID = resolvedScene.ID
+					sceneName = resolvedScene.Name
 				}
-				llmProvider = settings.LLM.Provider
-				sceneID = resolvedScene.ID
-				sceneName = resolvedScene.Name
 			}
 		}
 	} else {
@@ -815,6 +829,8 @@ func (c *Controller) runDictationPipeline(
 			SceneName:     sceneName,
 			OutputStatus:  outputStatus,
 			OutputMessage: outputMessage,
+			PolishStatus:  polishStatus,
+			PolishMessage: polishMessage,
 			AudioPath:     audioPath,
 		}
 		if saved, err := c.deps.Store.CreateHistory(historyCtx, entry); err == nil {
@@ -1043,6 +1059,37 @@ func mapLLMErrorKey(err error) string {
 	default:
 		return "capsule.errors.llm_failed"
 	}
+}
+
+func mapPolishErrorKey(err error) string {
+	if err == nil {
+		return "history.polishReason.empty"
+	}
+	var netErr net.Error
+	if errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout()) {
+		return "history.polishReason.timeout"
+	}
+	switch {
+	case errors.Is(err, llm.ErrUnauthorized):
+		return "history.polishReason.unauthorized"
+	case errors.Is(err, llm.ErrQuotaExceeded):
+		return "history.polishReason.quota"
+	case errors.Is(err, errNoDictationModel):
+		return "history.polishReason.noModel"
+	case errors.Is(err, domain.ErrEndpointApprovalRequired):
+		return "history.polishReason.endpointUnapproved"
+	}
+	var opErr *net.OpError
+	var dnsErr *net.DNSError
+	var urlErr *url.Error
+	if errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.As(err, &opErr) ||
+		errors.As(err, &dnsErr) ||
+		errors.As(err, &urlErr) ||
+		strings.Contains(strings.ToLower(err.Error()), "connection refused") {
+		return "history.polishReason.connection"
+	}
+	return "history.polishReason.unknown"
 }
 
 func (c *Controller) injectCapsuleText(ctx context.Context, req domain.InjectionRequest) (domain.InjectionResult, error) {

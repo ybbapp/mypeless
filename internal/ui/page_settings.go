@@ -982,6 +982,15 @@ func formatMaintenanceTimestamp(tr *i18n.Translator, lang domain.Language, at, n
 	if at.IsZero() {
 		return ""
 	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	loc := now.Location()
+	if loc == nil {
+		loc = time.Local
+	}
+	at = at.In(loc)
+	now = now.In(loc)
 	y1, m1, d1 := at.Date()
 	y2, m2, d2 := now.Date()
 	if y1 == y2 && m1 == m2 && d1 == d2 {

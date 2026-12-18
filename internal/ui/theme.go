@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"strings"
 	"sync"
 
 	"github.com/egoist/mygo/style"
@@ -11,24 +12,28 @@ import (
 // ThemeTokens holds semantic colors and spacing tokens that complement
 // mygo/ui.Theme for Mypeless's layered macOS surfaces and status badges.
 type ThemeTokens struct {
-	WindowBg     style.Color
-	SidebarBg    style.Color
-	CardBg       style.Color
-	CardSubtleBg style.Color
-	Border       style.Color
-	BorderSubtle style.Color
-	Text         style.Color
-	TextMuted    style.Color
-	Accent       style.Color
-	AccentSoft   style.Color
-	Success      style.Color
-	SuccessSoft  style.Color
-	Warning      style.Color
-	WarningSoft  style.Color
-	Danger       style.Color
-	DangerSoft   style.Color
-	Info         style.Color
-	InfoSoft     style.Color
+	WindowBg        style.Color
+	SidebarBg       style.Color
+	CardBg          style.Color
+	CardSubtleBg    style.Color
+	CardHoverBorder style.Color
+	Border          style.Color
+	BorderSubtle    style.Color
+	QuoteBar        style.Color
+	Text            style.Color
+	TextMuted       style.Color
+	TextSubtle      style.Color
+	Accent          style.Color
+	AccentSoft      style.Color
+	Success         style.Color
+	SuccessSoft     style.Color
+	Warning         style.Color
+	WarningSoft     style.Color
+	WarningBorder   style.Color
+	Danger          style.Color
+	DangerSoft      style.Color
+	Info            style.Color
+	InfoSoft        style.Color
 }
 
 var (
@@ -36,45 +41,53 @@ var (
 	darkUITheme  = buildDarkUITheme()
 
 	lightTokens = ThemeTokens{
-		WindowBg:     style.Hex("#F5F7FA"),
-		SidebarBg:    style.Hex("#EEF1F6"),
-		CardBg:       style.Hex("#FFFFFF"),
-		CardSubtleBg: style.Hex("#F8FAFC"),
-		Border:       style.Hex("#E2E6EF"),
-		BorderSubtle: style.Hex("#ECF0F6"),
-		Text:         style.Hex("#0F172A"),
-		TextMuted:    style.Hex("#64748B"),
-		Accent:       style.Hex("#2563EB"),
-		AccentSoft:   style.RGBA(37, 99, 235, 0.10),
-		Success:      style.Hex("#047857"),
-		SuccessSoft:  style.RGBA(16, 185, 129, 0.12),
-		Warning:      style.Hex("#B45309"),
-		WarningSoft:  style.RGBA(217, 119, 6, 0.13),
-		Danger:       style.Hex("#DC2626"),
-		DangerSoft:   style.RGBA(220, 38, 38, 0.11),
-		Info:         style.Hex("#0369A1"),
-		InfoSoft:     style.RGBA(2, 132, 199, 0.11),
+		WindowBg:        style.Hex("#F5F7FA"),
+		SidebarBg:       style.Hex("#EEF1F6"),
+		CardBg:          style.Hex("#FFFFFF"),
+		CardSubtleBg:    style.Hex("#F8FAFC"),
+		CardHoverBorder: style.Hex("#CDD5E3"),
+		Border:          style.Hex("#E2E6EF"),
+		BorderSubtle:    style.Hex("#ECF0F6"),
+		QuoteBar:        style.Hex("#CBD5E1"),
+		Text:            style.Hex("#0F172A"),
+		TextMuted:       style.Hex("#64748B"),
+		TextSubtle:      style.Hex("#94A3B8"),
+		Accent:          style.Hex("#2563EB"),
+		AccentSoft:      style.RGBA(37, 99, 235, 0.10),
+		Success:         style.Hex("#047857"),
+		SuccessSoft:     style.RGBA(16, 185, 129, 0.12),
+		Warning:         style.Hex("#B45309"),
+		WarningSoft:     style.RGBA(217, 119, 6, 0.12),
+		WarningBorder:   style.RGBA(180, 83, 9, 0.22),
+		Danger:          style.Hex("#DC2626"),
+		DangerSoft:      style.RGBA(220, 38, 38, 0.10),
+		Info:            style.Hex("#0369A1"),
+		InfoSoft:        style.RGBA(2, 132, 199, 0.11),
 	}
 
 	darkTokens = ThemeTokens{
-		WindowBg:     style.Hex("#111318"),
-		SidebarBg:    style.Hex("#161920"),
-		CardBg:       style.Hex("#1B1F27"),
-		CardSubtleBg: style.Hex("#161921"),
-		Border:       style.Hex("#2A2F3B"),
-		BorderSubtle: style.Hex("#222630"),
-		Text:         style.Hex("#F8FAFC"),
-		TextMuted:    style.Hex("#94A3B8"),
-		Accent:       style.Hex("#3B82F6"),
-		AccentSoft:   style.RGBA(59, 130, 246, 0.18),
-		Success:      style.Hex("#34D399"),
-		SuccessSoft:  style.RGBA(16, 185, 129, 0.16),
-		Warning:      style.Hex("#FBBF24"),
-		WarningSoft:  style.RGBA(245, 158, 11, 0.16),
-		Danger:       style.Hex("#F87171"),
-		DangerSoft:   style.RGBA(239, 68, 68, 0.16),
-		Info:         style.Hex("#38BDF8"),
-		InfoSoft:     style.RGBA(56, 189, 248, 0.16),
+		WindowBg:        style.Hex("#111318"),
+		SidebarBg:       style.Hex("#161920"),
+		CardBg:          style.Hex("#1B1F27"),
+		CardSubtleBg:    style.Hex("#161921"),
+		CardHoverBorder: style.Hex("#353B4A"),
+		Border:          style.Hex("#2A2F3B"),
+		BorderSubtle:    style.Hex("#222630"),
+		QuoteBar:        style.Hex("#3B4252"),
+		Text:            style.Hex("#F8FAFC"),
+		TextMuted:       style.Hex("#94A3B8"),
+		TextSubtle:      style.Hex("#64748B"),
+		Accent:          style.Hex("#3B82F6"),
+		AccentSoft:      style.RGBA(59, 130, 246, 0.18),
+		Success:         style.Hex("#34D399"),
+		SuccessSoft:     style.RGBA(16, 185, 129, 0.16),
+		Warning:         style.Hex("#FBBF24"),
+		WarningSoft:     style.RGBA(245, 158, 11, 0.15),
+		WarningBorder:   style.RGBA(251, 191, 36, 0.24),
+		Danger:          style.Hex("#F87171"),
+		DangerSoft:      style.RGBA(239, 68, 68, 0.16),
+		Info:            style.Hex("#38BDF8"),
+		InfoSoft:        style.RGBA(56, 189, 248, 0.16),
 	}
 
 	cardElevationShadows = []style.BoxShadow{
@@ -216,25 +229,42 @@ var (
 		style.TextColor(style.Palette.Danger),
 		style.BorderColor(style.Palette.Danger.Alpha(0.45)),
 	)
+
+	quietDangerButtonStyle = style.Of(
+		style.TextColor(style.Palette.TextMuted),
+		style.BorderColor(style.Palette.Border),
+		style.Hover(
+			style.Background(style.LightDark(lightTokens.DangerSoft, darkTokens.DangerSoft)),
+			style.TextColor(style.LightDark(lightTokens.Danger, darkTokens.Danger)),
+			style.BorderColor(style.LightDark(lightTokens.Danger.Alpha(0.35), darkTokens.Danger.Alpha(0.35))),
+		),
+	)
 )
 
 // Vector SVG icons for sidebar navigation and UI accents.
 type appIcons struct {
 	chevronUp, chevronDown *mygoui.SVG
 
-	brand    *mygoui.SVG
-	home     *mygoui.SVG
-	history  *mygoui.SVG
-	scenes   *mygoui.SVG
-	settings *mygoui.SVG
-	mic      *mygoui.SVG
-	sparkle  *mygoui.SVG
-	phone    *mygoui.SVG
-	terminal *mygoui.SVG
-	screen   *mygoui.SVG
-	shield   *mygoui.SVG
-	globe    *mygoui.SVG
-	close    *mygoui.SVG
+	brand       *mygoui.SVG
+	home        *mygoui.SVG
+	history     *mygoui.SVG
+	scenes      *mygoui.SVG
+	settings    *mygoui.SVG
+	mic         *mygoui.SVG
+	sparkle     *mygoui.SVG
+	phone       *mygoui.SVG
+	terminal    *mygoui.SVG
+	screen      *mygoui.SVG
+	shield      *mygoui.SVG
+	globe       *mygoui.SVG
+	close       *mygoui.SVG
+	play        *mygoui.SVG
+	stop        *mygoui.SVG
+	copy        *mygoui.SVG
+	check       *mygoui.SVG
+	trash       *mygoui.SVG
+	alertCircle *mygoui.SVG
+	refresh     *mygoui.SVG
 }
 
 var (
@@ -271,8 +301,15 @@ func getIcons() appIcons {
 			terminal: parse(`<rect x="2" y="4" width="20" height="16" rx="3"/><path d="m6 9 3 3-3 3m6 0h5"/>`),
 			screen:   parse(`<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/>`),
 			shield:   parse(`<path d="M12 3 4.5 6.5v5.2c0 4.6 3.1 8.4 7.5 9.8 4.4-1.4 7.5-5.2 7.5-9.8V6.5L12 3Z"/><path d="m9.2 12.2 1.9 1.9 3.7-3.9"/>`),
-			globe:    parse(`<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a13.5 13.5 0 0 1 0 18"/><path d="M12 3a13.5 13.5 0 0 0 0 18"/>`),
-			close:    parse(`<path d="M18 6 6 18"/><path d="m6 6 12 12"/>`),
+			globe:       parse(`<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a13.5 13.5 0 0 1 0 18"/><path d="M12 3a13.5 13.5 0 0 0 0 18"/>`),
+			close:       parse(`<path d="M18 6 6 18"/><path d="m6 6 12 12"/>`),
+			play:        parse(`<path d="M7 5.2v13.6a.8.8 0 0 0 1.22.68l10.88-6.8a.8.8 0 0 0 0-1.36L8.22 4.52A.8.8 0 0 0 7 5.2Z"/>`),
+			stop:        parse(`<rect x="5" y="5" width="14" height="14" rx="2.5"/>`),
+			copy:        parse(`<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>`),
+			check:       parse(`<path d="M20 6 9 17l-5-5"/>`),
+			trash:       parse(`<path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/>`),
+			alertCircle: parse(`<circle cx="12" cy="12" r="9"/><path d="M12 8v4.5"/><path d="M12 16.5h.01"/>`),
+			refresh:     parse(`<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/>`),
 		}
 	})
 	return iconsSet
@@ -327,6 +364,7 @@ func toneColors(dark bool, tone badgeTone) (fg, bg style.Color) {
 }
 
 func statusBadge(text string, tone badgeTone) {
+	trimmed := strings.TrimSpace(text)
 	mygoui.Box().Style(
 		pillBadgeBaseStyle,
 		style.Dynamic(func() style.Attr {
@@ -334,7 +372,7 @@ func statusBadge(text string, tone badgeTone) {
 			return style.Of(style.Background(bg), style.TextColor(fg))
 		}),
 	).Children(func() {
-		mygoui.Text(text).Style(style.FontSize(11), style.FontWeight(style.Semibold), style.NoWrap(true))
+		mygoui.Text(trimmed).Style(style.FontSize(11), style.FontWeight(style.Semibold), style.NoWrap(true))
 	})
 }
 
@@ -346,6 +384,6 @@ func reactiveStatusBadge(textFn func() string, toneFn func() badgeTone) {
 			return style.Of(style.Background(bg), style.TextColor(fg))
 		}),
 	).Children(func() {
-		mygoui.Text(textFn).Style(style.FontSize(11), style.FontWeight(style.Semibold), style.NoWrap(true))
+		mygoui.Text(func() string { return strings.TrimSpace(textFn()) }).Style(style.FontSize(11), style.FontWeight(style.Semibold), style.NoWrap(true))
 	})
 }

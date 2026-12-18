@@ -55,6 +55,7 @@ func (c *Controller) RemoteCompute(ctx context.Context, req domain.ComputeReques
 	entry := domain.HistoryEntry{
 		Mode: domain.HotkeyPTT, AppName: target.AppName, BundleID: "mobile-ime",
 		OutputStatus: domain.OutputSkipped, OutputMessage: domain.Message{Key: "history.outputStatus.skipped"},
+		PolishStatus: domain.PolishNone,
 	}
 	result.RawText = req.Text
 	if req.Audio != nil {
@@ -93,6 +94,11 @@ func (c *Controller) RemoteCompute(ctx context.Context, req domain.ComputeReques
 	rec := &recordingSession{settings: settings, target: target, mode: entry.Mode}
 	defer c.finishUsage(rec, 0)
 	automatic := c.autoPolishEnabled(settings) && !shouldFastPathPolish(result.RawText, entry.Mode, scene, instructions, settings, target)
+	if req.SkipPolish {
+		entry.PolishStatus = domain.PolishSkipped
+	} else if c.autoPolishEnabled(settings) && !automatic {
+		entry.PolishStatus = domain.PolishFastPath
+	}
 	if req.ExplicitPolish && (c.deps.LLM == nil || !llmConfigured(settings.LLM)) {
 		return result, domain.ErrInvalidConfig
 	}
@@ -120,6 +126,7 @@ func (c *Controller) RemoteCompute(ctx context.Context, req domain.ComputeReques
 			if strings.TrimSpace(text) != "" {
 				result.PolishedText, result.FinalText, result.AIModel = text, text, config.Model
 				entry.LLMProvider = config.Provider
+				entry.PolishStatus = domain.PolishDone
 			}
 		}
 	}

@@ -2,6 +2,7 @@ package domain
 
 import (
 	"context"
+	"strings"
 	"time"
 )
 
@@ -13,6 +14,16 @@ const (
 	OutputSkipped  OutputStatus = "skipped"
 	OutputPartial  OutputStatus = "partial"
 	OutputFailed   OutputStatus = "failed"
+)
+
+type PolishStatus string
+
+const (
+	PolishNone     PolishStatus = "none"      // pure dictation without AI polish
+	PolishFastPath PolishStatus = "fast_path" // short utterance bypassed LLM polish
+	PolishDone     PolishStatus = "polished"  // AI polish or translation succeeded
+	PolishSkipped  PolishStatus = "skipped"   // user skipped AI polish
+	PolishFailed   PolishStatus = "failed"    // AI polish failed/timed out/empty, fell back to raw text
 )
 
 type HistoryEntry struct {
@@ -42,7 +53,27 @@ type HistoryEntry struct {
 	SceneName     string
 	OutputStatus  OutputStatus
 	OutputMessage Message
+	PolishStatus  PolishStatus
+	PolishMessage Message
 	AudioPath     string
+}
+
+// EffectivePolishStatus returns the stored PolishStatus, or derives a compatible
+// status for legacy entries created before polish_status existed.
+func (e HistoryEntry) EffectivePolishStatus() PolishStatus {
+	if e.PolishStatus != "" {
+		return e.PolishStatus
+	}
+	if e.ProcessedText != "" && strings.TrimSpace(e.ProcessedText) != strings.TrimSpace(e.RawText) {
+		return PolishDone
+	}
+	if e.SceneID != "" || e.LLMProvider != "" {
+		return PolishDone
+	}
+	if e.LLMFeature == UsageFeaturePolish && e.LLMInputTokens+e.LLMOutputTokens == 0 && e.SceneID == "" && e.LLMProvider == "" {
+		return PolishFailed
+	}
+	return PolishNone
 }
 
 type HistoryQuery struct {

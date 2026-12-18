@@ -350,7 +350,7 @@ func (c *OpenAIClient) completeChat(ctx context.Context, config domain.LLMConfig
 	return c.requestChat(ctx, config, chatCompletionRequest{Messages: messages, MaxTokens: maxTokens}, nil)
 }
 
-func (c *OpenAIClient) requestChat(ctx context.Context, config domain.LLMConfig, payload chatCompletionRequest, onDelta func(string)) (string, error) {
+func (c *OpenAIClient) requestChat(ctx context.Context, config domain.LLMConfig, payload chatCompletionRequest, onDelta func(string)) (outText string, outErr error) {
 	startedAt := time.Now()
 	if strings.TrimSpace(config.Model) == "" {
 		config.Model = config.CachedModel
@@ -398,6 +398,9 @@ func (c *OpenAIClient) requestChat(ctx context.Context, config domain.LLMConfig,
 	contentType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	call := domain.LLMCallUsage{Provider: config.Provider, Model: payload.Model}
 	defer func() {
+		if outErr != nil && call.InputTokens == 0 && call.OutputTokens == 0 && call.CacheReadTokens == 0 && call.CacheWriteTokens == 0 {
+			return
+		}
 		call.DurationMS = time.Since(startedAt).Milliseconds()
 		call.TokensPerSec = domain.TokenRate(call.OutputTokens, call.DurationMS)
 		domain.EmitLLMUsage(ctx, call)

@@ -64,7 +64,7 @@ func usageTester(test *testing.T, theme domain.Theme) (*mygoui.Tester, *fakeCont
 	}
 	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1050)
 	waitFor(test, view, "transcript cost", func() bool {
-		return view.HasText("Slack") && slices.Contains(view.Texts(), "润色") && view.HasText("听写润色 · 124 tok · 48 tok/s · API 预估 $0.000026")
+		return view.HasText("Slack") && view.HasText("代码注释") && view.HasText("$0.000026")
 	})
 	syncClick(test, view, "用量与费用")
 	waitFor(test, view, "usage summary", func() bool { return view.HasText("近 30 天 API 预估费用 $0.91") })
