@@ -9,7 +9,7 @@ func TestRequirements(t *testing.T) {
 	status := PermissionObservation{DeviceAvailable: true, EngineReady: true}
 	status.Microphone = PermissionGranted
 	status.SpeechRecognition = PermissionDenied
-	for _, engine := range []STTProvider{"", STTAppleSpeech, STTOMLX, STTOpenAI, STTDeepgram, STTAssemblyAI, STTAliyun, STTVolcengine} {
+	for _, engine := range []STTProvider{"", STTAppleSpeech, STTSGLangOmni, STTOMLX, STTOpenAI, STTDeepgram, STTAssemblyAI, STTAliyun, STTVolcengine} {
 		r := Requirements(ActionTrial, engine, "", IntentLater, status, ListenerHealth{})
 		apple := engine == "" || engine == STTAppleSpeech
 		if apple && (r.Next != NextSettings || r.BlockedBy != PermissionSpeechRecognition) || !apple && r.Next != NextReady {

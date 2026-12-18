@@ -4,6 +4,8 @@ package domain
 // A compatible server may also expose its own model IDs.
 func STTModelPresets(p STTProvider) []string {
 	switch p {
+	case STTSGLangOmni:
+		return []string{"Qwen3-ASR-1.7B-4bit", "Qwen3-ASR-1.7B-8bit", "Qwen3-ASR-0.6B-4bit", "Qwen3-ASR-0.6B-8bit"}
 	case STTOMLX:
 		return []string{"Qwen3-ASR-1.7B-4bit", "Qwen3-ASR-0.6B-8bit", "SenseVoiceSmall"}
 	case STTOpenAI:
