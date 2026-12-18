@@ -18,30 +18,39 @@ type macAPI struct {
 	equal        func(uintptr, uintptr) bool
 	typeID       func(uintptr) uintptr
 	stringTypeID func() uintptr
+	numberTypeID func() uintptr
+	numberValue  func(uintptr, uintptr, unsafe.Pointer) bool
 
-	axTrusted        func() bool
-	axRequest        func(uintptr) bool
-	axPromptKey      objc.ID
-	axCreateApp      func(int32) uintptr
-	axTimeout        func(uintptr, float32) int32
-	axCopy           func(uintptr, objc.ID, *uintptr) int32
-	axSet            func(uintptr, objc.ID, uintptr) int32
-	axPerform        func(uintptr, objc.ID) int32
-	cfTrue           uintptr
-	axValueTypeID    func() uintptr
-	axValueDecode    func(uintptr, uint32, *axRange) bool
-	axValueCreate    func(uint32, *axRange) uintptr
-	preflightListen  func() bool
-	preflightScreen  func() bool
-	requestScreen    func() bool
-	requestListen    func() bool
-	createKey        func(uintptr, uint16, bool) uintptr
-	setFlags         func(uintptr, uint64)
-	setUnicode       func(uintptr, uintptr, *uint16)
-	postToPID        func(int32, uintptr)
-	postEvent        func(uint32, uintptr)
-	foundationLoaded bool
-	speechLoaded     bool
+	axTrusted          func() bool
+	axRequest          func(uintptr) bool
+	axPromptKey        objc.ID
+	axCreateApp        func(int32) uintptr
+	axTimeout          func(uintptr, float32) int32
+	axCopy             func(uintptr, objc.ID, *uintptr) int32
+	axSet              func(uintptr, objc.ID, uintptr) int32
+	axPerform          func(uintptr, objc.ID) int32
+	cfTrue             uintptr
+	axValueTypeID      func() uintptr
+	axValueDecode      func(uintptr, uint32, *axRange) bool
+	axValueCreate      func(uint32, *axRange) uintptr
+	axMarkerTypeID     func() uintptr
+	axMarkerStart      func(uintptr) uintptr
+	axMarkerEnd        func(uintptr) uintptr
+	axMarkerBytePtr    func(uintptr) *byte
+	axMarkerLength     func(uintptr) int
+	preflightListen    func() bool
+	preflightScreen    func() bool
+	requestScreen      func() bool
+	requestListen      func() bool
+	createKey          func(uintptr, uint16, bool) uintptr
+	setFlags           func(uintptr, uint64)
+	setInt             func(uintptr, uint32, int64)
+	setUnicode         func(uintptr, uintptr, *uint16)
+	postToPID          func(int32, uintptr)
+	postEvent          func(uint32, uintptr)
+	isSecureEventInput func() bool
+	foundationLoaded   bool
+	speechLoaded       bool
 }
 
 func loadFramework(name string) (uintptr, error) {
@@ -64,6 +73,10 @@ var loadMacAPI = sync.OnceValues(func() (*macAPI, error) {
 	if err != nil {
 		return nil, err
 	}
+	carbon, err := loadFramework("Carbon")
+	if err != nil {
+		return nil, err
+	}
 	promptKey, err := purego.Dlsym(ax, "kAXTrustedCheckOptionPrompt")
 	if err != nil {
 		return nil, err
@@ -82,6 +95,8 @@ var loadMacAPI = sync.OnceValues(func() (*macAPI, error) {
 	purego.RegisterLibFunc(&a.equal, cf, "CFEqual")
 	purego.RegisterLibFunc(&a.typeID, cf, "CFGetTypeID")
 	purego.RegisterLibFunc(&a.stringTypeID, cf, "CFStringGetTypeID")
+	purego.RegisterLibFunc(&a.numberTypeID, cf, "CFNumberGetTypeID")
+	purego.RegisterLibFunc(&a.numberValue, cf, "CFNumberGetValue")
 	purego.RegisterLibFunc(&a.axTrusted, ax, "AXIsProcessTrusted")
 	purego.RegisterLibFunc(&a.axRequest, ax, "AXIsProcessTrustedWithOptions")
 	purego.RegisterLibFunc(&a.axCreateApp, ax, "AXUIElementCreateApplication")
@@ -92,15 +107,22 @@ var loadMacAPI = sync.OnceValues(func() (*macAPI, error) {
 	purego.RegisterLibFunc(&a.axValueTypeID, ax, "AXValueGetTypeID")
 	purego.RegisterLibFunc(&a.axValueDecode, ax, "AXValueGetValue")
 	purego.RegisterLibFunc(&a.axValueCreate, ax, "AXValueCreate")
+	purego.RegisterLibFunc(&a.axMarkerTypeID, ax, "AXTextMarkerRangeGetTypeID")
+	purego.RegisterLibFunc(&a.axMarkerStart, ax, "AXTextMarkerRangeCopyStartMarker")
+	purego.RegisterLibFunc(&a.axMarkerEnd, ax, "AXTextMarkerRangeCopyEndMarker")
+	purego.RegisterLibFunc(&a.axMarkerBytePtr, ax, "AXTextMarkerGetBytePtr")
+	purego.RegisterLibFunc(&a.axMarkerLength, ax, "AXTextMarkerGetLength")
 	purego.RegisterLibFunc(&a.preflightListen, cg, "CGPreflightListenEventAccess")
 	purego.RegisterLibFunc(&a.preflightScreen, cg, "CGPreflightScreenCaptureAccess")
 	purego.RegisterLibFunc(&a.requestScreen, cg, "CGRequestScreenCaptureAccess")
 	purego.RegisterLibFunc(&a.requestListen, cg, "CGRequestListenEventAccess")
 	purego.RegisterLibFunc(&a.createKey, cg, "CGEventCreateKeyboardEvent")
 	purego.RegisterLibFunc(&a.setFlags, cg, "CGEventSetFlags")
+	purego.RegisterLibFunc(&a.setInt, cg, "CGEventSetIntegerValueField")
 	purego.RegisterLibFunc(&a.setUnicode, cg, "CGEventKeyboardSetUnicodeString")
 	purego.RegisterLibFunc(&a.postToPID, cg, "CGEventPostToPid")
 	purego.RegisterLibFunc(&a.postEvent, cg, "CGEventPost")
+	purego.RegisterLibFunc(&a.isSecureEventInput, carbon, "IsSecureEventInputEnabled")
 	return a, nil
 })
 
@@ -163,12 +185,20 @@ func workspace() objc.ID {
 }
 
 const (
-	axRangeType       = 4
-	axSelectedRange   = "AXSelectedTextRange"
-	axSelectedText    = "AXSelectedText"
-	axNoValue         = -25212
-	axUnsupportedAttr = -25205
-	axNotImplemented  = -25208
+	axRangeType               = 4
+	cfNumberSInt64Type        = 4
+	axSelectedRange           = "AXSelectedTextRange"
+	axSelectedText            = "AXSelectedText"
+	axSelectedTextMarkerRange = "AXSelectedTextMarkerRange"
+	axRole                    = "AXRole"
+	axSubrole                 = "AXSubrole"
+	axSecureTextField         = "AXSecureTextField"
+	axEditableAncestor        = "AXEditableAncestor"
+	axValue                   = "AXValue"
+	axNumberOfCharacters      = "AXNumberOfCharacters"
+	axNoValue                 = -25212
+	axUnsupportedAttr         = -25205
+	axNotImplemented          = -25208
 )
 
 type axRange struct{ location, length int }
@@ -417,6 +447,10 @@ func (d *macDesktop) postKey(pid int, key uint16, flags uint64, units []uint16) 
 	defer a.release(up)
 	a.setFlags(down, flags)
 	a.setFlags(up, flags)
+	if a.setInt != nil {
+		a.setInt(down, cgEventSourceUserData, domain.InjectedEventMarker)
+		a.setInt(up, cgEventSourceUserData, domain.InjectedEventMarker)
+	}
 	if len(units) != 0 {
 		a.setUnicode(down, uintptr(len(units)), &units[0])
 		a.setUnicode(up, uintptr(len(units)), &units[0])
@@ -431,4 +465,178 @@ func (d *macDesktop) postKey(pid int, key uint16, flags uint64, units []uint16) 
 		a.postEvent(sessionEventTap, up)
 	}
 	return nil
+}
+
+func (a *macAPI) axStringPresent(element uintptr, attribute string) (string, bool) {
+	ref, status := a.copyAX(element, attribute)
+	if status != 0 || ref == 0 {
+		return "", false
+	}
+	defer a.release(ref)
+	if a.typeID(ref) != a.stringTypeID() {
+		return "", false
+	}
+	return goString(objc.ID(ref)), true
+}
+
+func (a *macAPI) axInt(element uintptr, attribute string) (int, bool) {
+	if a.numberTypeID == nil || a.numberValue == nil {
+		return 0, false
+	}
+	ref, status := a.copyAX(element, attribute)
+	if status != 0 || ref == 0 {
+		return 0, false
+	}
+	defer a.release(ref)
+	if a.typeID(ref) != a.numberTypeID() {
+		return 0, false
+	}
+	var n int64
+	if !a.numberValue(ref, cfNumberSInt64Type, unsafe.Pointer(&n)) || n < 0 {
+		return 0, false
+	}
+	return int(n), true
+}
+
+func (a *macAPI) markerHash(element uintptr) (uint64, bool) {
+	if a.axMarkerTypeID == nil || a.axMarkerStart == nil || a.axMarkerEnd == nil ||
+		a.axMarkerBytePtr == nil || a.axMarkerLength == nil {
+		return 0, false
+	}
+	ref, status := a.copyAX(element, axSelectedTextMarkerRange)
+	if status != 0 || ref == 0 {
+		return 0, false
+	}
+	defer a.release(ref)
+	if a.typeID(ref) != a.axMarkerTypeID() {
+		return 0, false
+	}
+	var parts [][]byte
+	for _, copyFn := range [...]func(uintptr) uintptr{a.axMarkerStart, a.axMarkerEnd} {
+		m := copyFn(ref)
+		if m == 0 {
+			continue
+		}
+		n := a.axMarkerLength(m)
+		var copied []byte
+		if n > 0 {
+			if ptr := a.axMarkerBytePtr(m); ptr != nil {
+				copied = append([]byte(nil), unsafe.Slice(ptr, n)...)
+			}
+		}
+		a.release(m)
+		parts = append(parts, copied)
+	}
+	return digestMarkerParts(parts)
+}
+
+func (a *macAPI) inEditableRegion(element uintptr) bool {
+	ref, status := a.copyAX(element, axEditableAncestor)
+	if status != 0 || ref == 0 {
+		return false
+	}
+	a.release(ref)
+	return true
+}
+
+func (a *macAPI) pasteFieldReading(element uintptr) fieldReading {
+	if element == 0 {
+		return fieldReading{}
+	}
+	var out fieldReading
+	count, hasCount := a.axInt(element, axNumberOfCharacters)
+	if !hasCount || count <= maxPasteValueSampleChars {
+		if value, ok := a.axStringPresent(element, axValue); ok {
+			out.ValueLen = intPtr(utf16Len(value))
+			out.ValueDigest = uint64Ptr(digestString(value))
+		} else if hasCount {
+			out.ValueLen = intPtr(count)
+		}
+	} else {
+		out.ValueLen = intPtr(count)
+	}
+	if r, ok := a.selectionRange(element); ok {
+		out.SelLocation = intPtr(r.location)
+		out.SelLength = intPtr(r.length)
+	}
+	if mh, ok := a.markerHash(element); ok {
+		out.MarkerHash = uint64Ptr(mh)
+	}
+	return out
+}
+
+func (d *macDesktop) secureInputEnabled() bool {
+	if d.api.isSecureEventInput == nil {
+		return false
+	}
+	return d.api.isSecureEventInput()
+}
+
+func (d *macDesktop) capturePasteTarget(pid int) pasteTarget {
+	defer autoreleasePool()()
+	defer runtime.KeepAlive(d)
+	a := d.api
+	if pid <= 0 {
+		app := send[objc.ID](workspace(), "frontmostApplication")
+		pid = int(send[int32](app, "processIdentifier"))
+	}
+	target := pasteTarget{pid: pid}
+	if pid <= 0 || !a.axTrusted() {
+		return target
+	}
+	appRef := a.axCreateApp(int32(pid))
+	if appRef == 0 {
+		return target
+	}
+	defer a.release(appRef)
+	a.axTimeout(appRef, 0.25)
+	elem, status := a.copyAX(appRef, "AXFocusedUIElement")
+	if status != 0 || elem == 0 {
+		return target
+	}
+	a.axTimeout(elem, 0.25)
+	target.element = elem
+	target.role, _ = a.axStringPresent(elem, axRole)
+	target.subrole, _ = a.axStringPresent(elem, axSubrole)
+	target.secureField = target.subrole == axSecureTextField
+	target.editableRegion = a.inEditableRegion(elem)
+	target.before = a.pasteFieldReading(elem)
+	return target
+}
+
+func (d *macDesktop) readPasteField(target pasteTarget) fieldReading {
+	defer autoreleasePool()()
+	defer runtime.KeepAlive(d)
+	return d.api.pasteFieldReading(target.element)
+}
+
+func (d *macDesktop) pasteFocusMoved(target pasteTarget) bool {
+	defer autoreleasePool()()
+	defer runtime.KeepAlive(d)
+	a := d.api
+	if target.element == 0 || target.pid <= 0 || !a.axTrusted() {
+		return false
+	}
+	appRef := a.axCreateApp(int32(target.pid))
+	if appRef == 0 {
+		return false
+	}
+	defer a.release(appRef)
+	a.axTimeout(appRef, 0.25)
+	current, status := a.copyAX(appRef, "AXFocusedUIElement")
+	if status != 0 || current == 0 {
+		return false
+	}
+	defer a.release(current)
+	return !a.equal(current, target.element)
+}
+
+func (d *macDesktop) releasePasteTarget(target pasteTarget) {
+	if target.element != 0 {
+		d.api.release(target.element)
+	}
+}
+
+func (d *macDesktop) postKeyPress(pid int, key domain.KeyPress) error {
+	return d.postKey(pid, key.KeyCode, key.Flags, nil)
 }

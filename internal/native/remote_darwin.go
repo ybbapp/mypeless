@@ -150,6 +150,7 @@ func (desk *macDesktop) postMouse(api *mouseAPI, kind, button uint32, click int6
 	} else {
 		api.setInt(event, 1, click)
 	}
+	api.setInt(event, cgEventSourceUserData, domain.InjectedEventMarker)
 	desk.api.postEvent(0, event)
 	return nil
 }
@@ -236,6 +237,7 @@ func (b *bridge) ScrollWheel(ctx context.Context, dx, dy float64) error {
 			return errEvent
 		}
 		defer desk.api.release(event)
+		api.setInt(event, cgEventSourceUserData, domain.InjectedEventMarker)
 		desk.api.postEvent(0, event)
 		return nil
 	})
@@ -407,6 +409,9 @@ func (b *bridge) SendMediaKey(ctx context.Context, action domain.RemoteMediaActi
 		cg := send[uintptr](event, "CGEvent")
 		if cg == 0 {
 			return errEvent
+		}
+		if desk.api.setInt != nil {
+			desk.api.setInt(cg, cgEventSourceUserData, domain.InjectedEventMarker)
 		}
 		desk.api.postEvent(0, cg)
 	}
