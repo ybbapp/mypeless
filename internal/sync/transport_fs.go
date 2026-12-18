@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/native"
 )
@@ -41,6 +42,9 @@ func (folder *FS) RootPath() string {
 	}
 	if override := os.Getenv("MYPELESS_SYNC_DIR"); override != "" {
 		return override
+	}
+	if buildinfo.IsBeta() {
+		return ""
 	}
 	if path := os.Getenv("MYPELESS_DB_PATH"); path != "" {
 		base, err := os.UserConfigDir()

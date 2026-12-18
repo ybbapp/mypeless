@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/url"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -15,12 +14,12 @@ import (
 
 	qrcode "github.com/skip2/go-qrcode"
 
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
 const (
 	DeviceID       = "phone-webrtc"
-	defaultURL     = "https://mypeless.ybbapp.com"
 	signalProtocol = "mypeless-lan-v1"
 	sampleRate     = 16000
 )
@@ -92,12 +91,8 @@ type pairing struct {
 
 // NewService creates an idle phone microphone receiver.
 func NewService(opts ...Option) *Service {
-	base := os.Getenv("MYPELESS_STREAM_URL")
-	if base == "" {
-		base = defaultURL
-	}
 	s := &Service{
-		base:                 base,
+		base:                 buildinfo.DefaultStreamURL(),
 		machineID:            readMachineID,
 		keepaliveInterval:    25 * time.Second,
 		controlHandoverDelay: 3 * time.Second,

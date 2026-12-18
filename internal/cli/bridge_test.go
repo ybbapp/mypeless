@@ -376,3 +376,15 @@ func TestDesktopWaitsForOfflineWriter(t *testing.T) {
 	}
 	srv.Close()
 }
+
+func TestChannelSockets(t *testing.T) {
+	dir := t.TempDir()
+	stable, err := endpoint(filepath.Join(dir, "Mypeless", "mypeless.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	beta, err := endpoint(filepath.Join(dir, "Mypeless Beta", "mypeless.db"))
+	if err != nil || beta == stable {
+		t.Fatal(stable, beta, err)
+	}
+}

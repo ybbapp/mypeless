@@ -12,6 +12,7 @@ import (
 
 	"github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 	"github.com/ybbapp/mypeless/internal/stt"
@@ -404,7 +405,7 @@ func omlxCredKey(cfg domain.STTConfig) string {
 
 func omlxFormatPort(port int) string {
 	if port <= 0 {
-		return "18765"
+		return buildinfo.OMLXDefaultPort
 	}
 	return fmt.Sprintf("%d", port)
 }

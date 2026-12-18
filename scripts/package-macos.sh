@@ -3,6 +3,18 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 export CGO_ENABLED=0
+CHANNEL="${CHANNEL:-stable}"
+case "$CHANNEL" in
+    stable) ;;
+    beta)
+        if [[ "${ALLOW_ADHOC_SIGN:-0}" == 1 ]]; then
+            echo 'Beta requires a Keychain signing identity.' >&2
+            exit 1
+        fi
+        unset MYGO_UPDATER_PRIVATE_KEY
+        ;;
+    *) echo "Unknown channel: $CHANNEL" >&2; exit 1 ;;
+esac
 
 read_env_var_from_file() {
     local cfg="$1" key="$2"
@@ -108,7 +120,7 @@ fi
 version=$(plutil -extract version raw mygo.json)
 arch=$(go env GOHOSTARCH)
 
-if [[ -z "${MYGO_UPDATER_PRIVATE_KEY:-}" ]]; then
+if [[ "$CHANNEL" == stable && -z "${MYGO_UPDATER_PRIVATE_KEY:-}" ]]; then
     updater_key_file="${XDG_CONFIG_HOME:-$HOME/.config}/mypeless/update-keys/mygo-update.key"
     if [[ -f "$updater_key_file" ]]; then
         MYGO_UPDATER_PRIVATE_KEY="$(cat "$updater_key_file")"
@@ -152,27 +164,59 @@ if [[ "$NOTARIZE" == "1" && -z "${NOTARY_PROFILE:-}" ]]; then
     exit 1
 fi
 
-if [[ "$sign_identity" == "-" ]]; then
+beta_dir=""
+stage=""
+notary_log=""
+cleanup() {
+    if [[ -n "$beta_dir" ]]; then rm -rf "$beta_dir"; fi
+    [[ -n "$stage" ]] && rm -rf "$stage"
+    if [[ -n "$notary_log" ]]; then rm -f "$notary_log"; fi
+}
+trap cleanup EXIT
+
+app_name=Mypeless
+slug=mypeless
+package_dir="build/darwin-${arch}"
+if [[ "$CHANNEL" == beta ]]; then
+    app_name="Mypeless Beta"
+    slug=mypeless-beta
+    bundle_id=dev.ybbapp.mypeless.beta
+    package_dir="${package_dir}-beta"
+    beta_dir=$(mktemp -d)
+    # MyGo discovers mygo.json from its working directory and appends darwin-$arch to out.
+    cp *.go go.mod go.sum entitlements.plist mygo.json "$beta_dir/"
+    rsync -a --exclude '/internal/mobileapp' internal icon "$beta_dir/"
+    (
+        cd "$beta_dir"
+        plutil -replace name -string "$app_name" mygo.json
+        plutil -replace identifier -string "$bundle_id" mygo.json
+        plutil -replace slug -string "$slug" mygo.json
+        plutil -remove updates mygo.json
+        plutil -convert json mygo.json
+        pkg=github.com/ybbapp/mypeless/internal/buildinfo
+        MYGO_LDFLAGS="-X $pkg.Channel=beta -X $pkg.StreamURL=https://mypeless-beta.ybbapp.com"
+        MYGO_LDFLAGS+=" -X $pkg.BundleID=$bundle_id -X '$pkg.AppName=$app_name'"
+        MYGO_LDFLAGS+=" -X '$pkg.DataDirName=$app_name' -X $pkg.ProfileDirName=.mypeless-beta"
+        export MYGO_LDFLAGS="${MYGO_LDFLAGS} -X $pkg.OMLXDefaultPort=18766"
+        go tool mygo build -sign "$sign_identity"
+    )
+    built="$beta_dir/build/darwin-$arch/$app_name.app"
+    [[ $(plutil -extract CFBundleIdentifier raw "$built/Contents/Info.plist") == "$bundle_id" ]]
+    mkdir -p "$package_dir"
+    rm -rf "$package_dir/$app_name.app"
+    mv "$built" "$package_dir/"
+elif [[ "$sign_identity" == "-" ]]; then
     go tool mygo build
 else
     printf 'Signing with identity: %s\n' "$sign_identity"
     go tool mygo build -sign "$sign_identity"
 fi
 
-package_dir="build/darwin-${arch}"
-app="$package_dir/Mypeless.app"
-zip="$package_dir/mypeless-${version}-${arch}.zip"
-dmg="$package_dir/mypeless-${version}-${arch}.dmg"
+app="$package_dir/$app_name.app"
+zip="$package_dir/$slug-${version}-${arch}.zip"
+dmg="$package_dir/$slug-${version}-${arch}.dmg"
 plist="$app/Contents/Info.plist"
 executable="$app/Contents/MacOS/$(plutil -extract CFBundleExecutable raw "$plist")"
-
-stage=""
-notary_log=""
-cleanup() {
-    [[ -n "$stage" ]] && rm -rf "$stage"
-    if [[ -n "$notary_log" ]]; then rm -f "$notary_log"; fi
-}
-trap cleanup EXIT
 
 sign_flags=(--force --sign "$sign_identity")
 if [[ "$sign_identity" != "-" ]]; then
@@ -191,10 +235,10 @@ fi
 # rebuild + sign the DMG from the freshly signed app so DMG and App never drift.
 codesign "${sign_flags[@]}" --entitlements entitlements.plist "$app"
 stage=$(mktemp -d)
-ditto "$app" "$stage/Mypeless.app"
+ditto "$app" "$stage/$app_name.app"
 ln -s /Applications "$stage/Applications"
 rm -f "$dmg"
-hdiutil create -ov -format UDZO -volname Mypeless -srcfolder "$stage" "$dmg"
+hdiutil create -ov -format UDZO -volname "$app_name" -srcfolder "$stage" "$dmg"
 if [[ "$sign_identity" != "-" ]]; then
     codesign --force --timestamp --sign "$sign_identity" "$dmg"
 fi
@@ -302,14 +346,14 @@ otool -L "$executable" | awk '
 
 update_archive="$package_dir/mypeless-${version}-darwin-${arch}.tar.gz"
 update_manifest="$package_dir/update-darwin-${arch}.json"
-if [[ -n "${MYGO_UPDATER_PRIVATE_KEY:-}" && -f "$update_manifest" ]]; then
+if [[ "$CHANNEL" == stable && -n "${MYGO_UPDATER_PRIVATE_KEY:-}" && -f "$update_manifest" ]]; then
     COPYFILE_DISABLE=1 tar -C "$package_dir" -czf "$update_archive" Mypeless.app
     go run scripts/sign-update-manifest.go "$update_manifest" "$update_archive" mygo.json
 fi
 
 # Distribute the same signed bundle without a disk-image mount.
-ditto -c -k --keepParent "$app" "$stage/Mypeless.zip"
-mv -f "$stage/Mypeless.zip" "$zip"
+ditto -c -k --keepParent "$app" "$stage/$app_name.zip"
+mv -f "$stage/$app_name.zip" "$zip"
 
 app_bytes=$(find "$app" -type f -exec stat -f '%z' {} + | awk '{ total += $1 } END { printf "%.0f", total }')
 printf '%s: %s bytes\n' "$app" "$app_bytes"

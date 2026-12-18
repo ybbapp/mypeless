@@ -1453,7 +1453,7 @@ func renderOMLXEngineCard(s *appState, lang domain.Language) {
 						omlxRow(func() {
 							omlxRow(func() {
 								mygoui.Text(t(s.tr, lang, "settings.omlx.managedPort")).Style(smallLabelStyle, style.Width(84))
-								mygoui.TextInput(p.managedPortSig).Placeholder("18765").Label(t(s.tr, lang, "settings.omlx.managedPort")).Style(style.Grow(1))
+								mygoui.TextInput(p.managedPortSig).Placeholder(omlxFormatPort(0)).Label(t(s.tr, lang, "settings.omlx.managedPort")).Style(style.Grow(1))
 							}, style.Grow(1))
 							omlxRow(func() {
 								mygoui.Text(t(s.tr, lang, "settings.omlx.managedIdleTimeout")).Style(smallLabelStyle, style.Width(96))

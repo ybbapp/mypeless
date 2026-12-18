@@ -178,7 +178,7 @@ func inspectModels(s domain.Settings) LocalInventory {
 	v.Installed, v.Configured = InspectManagedOMLX()
 	home, _ := os.UserHomeDir()
 	if filepath.IsAbs(home) {
-		dir := filepath.Join(home, ".omlx", "models")
+		dir := defaultModelDir(home)
 		if cfg, err := readManaged(home); err == nil {
 			dir = cfg.ModelDir
 			v.Running = (&OMLXManager{}).managedPID() > 0

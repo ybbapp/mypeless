@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 )
 
 const DefaultSourceURL = "https://models.dev/api.json"
@@ -32,7 +34,7 @@ type Catalog struct {
 func NewCatalog(path string, client *http.Client) *Catalog {
 	if path == "" {
 		if home, err := os.UserHomeDir(); err == nil {
-			path = filepath.Join(home, "Library", "Application Support", "Mypeless", "pricing-cache.json")
+			path = filepath.Join(home, "Library", "Application Support", buildinfo.DataDirName, "pricing-cache.json")
 		}
 	}
 	if client == nil {

@@ -21,6 +21,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 	"github.com/pion/webrtc/v4"
 
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
@@ -76,7 +77,7 @@ func TestSignalingProxyFallback(t *testing.T) {
 }
 
 func TestPairingCredentials(t *testing.T) {
-	invite, signal, err := pairingURLs(defaultURL, testCode)
+	invite, signal, err := pairingURLs(buildinfo.StreamURL, testCode)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +89,7 @@ func TestPairingCredentials(t *testing.T) {
 		t.Fatal("pairing code escaped the fragment or signaling protocol changed")
 	}
 	for _, code := range []string{"", "a1b2c3d4", strings.ToUpper(testCode), strings.Repeat("x", 32)} {
-		if _, _, err := pairingURLs(defaultURL, code); err == nil {
+		if _, _, err := pairingURLs(buildinfo.StreamURL, code); err == nil {
 			t.Fatal("accepted invalid pairing code")
 		}
 	}
@@ -792,7 +793,7 @@ func TestLiveSignalingHandshake(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Second)
 	defer cancel()
-	svc := NewService(WithBaseURL(defaultURL))
+	svc := NewService(WithBaseURL(buildinfo.StreamURL))
 	defer svc.Close()
 	if err := svc.Connect(""); err != nil {
 		t.Fatal(err)
@@ -898,5 +899,18 @@ func TestSameDeviceReplacementKeepsAudio(t *testing.T) {
 	got, err := svc.Stop(t.Context())
 	if err != nil || !slices.Equal(got.Samples, []float32{.5, .25}) {
 		t.Fatalf("audio %v, %v", got, err)
+	}
+}
+
+func TestBetaPairing(t *testing.T) {
+	t.Setenv("MYPELESS_STREAM_URL", "")
+	original := buildinfo.StreamURL
+	defer func() { buildinfo.StreamURL = original }()
+	buildinfo.StreamURL = "https://mypeless-beta.ybbapp.com"
+	service := NewService()
+	defer service.Close()
+	invite, signal, err := pairingURLs(service.base, testCode)
+	if err != nil || invite != "https://mypeless-beta.ybbapp.com/m#"+testCode || !strings.HasPrefix(signal, "wss://mypeless-beta.ybbapp.com/") {
+		t.Fatal(invite, signal, err)
 	}
 }

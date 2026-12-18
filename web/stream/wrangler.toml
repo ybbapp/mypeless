@@ -20,3 +20,17 @@ new_sqlite_classes = ["Room"]
 
 [observability]
 enabled = false
+
+[env.beta]
+name = "mypeless-stream-beta"
+workers_dev = false
+preview_urls = false
+routes = [{ pattern = "mypeless-beta.ybbapp.com", custom_domain = true }]
+
+[env.beta.assets]
+directory = "./public"
+binding = "ASSETS"
+
+[[env.beta.durable_objects.bindings]]
+name = "ROOMS"
+class_name = "Room"

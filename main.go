@@ -13,6 +13,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/ybbapp/mypeless/internal/agentcli"
 	"github.com/ybbapp/mypeless/internal/audio"
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/cli"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/hotkey"
@@ -39,12 +40,12 @@ const (
 func main() {
 	args := os.Args[1:]
 	if len(args) == 1 && isVersionFlag(args) {
-		fmt.Printf("Mypeless v%s\n", appVersion)
+		fmt.Printf("%s v%s\n", buildinfo.AppName, appVersion)
 		return
 	}
 	if isCLIInvocation(args) {
 		i18n.SetPreferredLanguageSource(native.PreferredLanguages)
-		opts := cli.Options{Version: appVersion, Language: i18n.DetectUILanguage(), DatabasePath: databasePath}
+		opts := cli.Options{Version: appVersion, Language: i18n.DetectUILanguage(), DatabasePath: buildinfo.DefaultDBPath}
 		os.Exit(cli.Run(context.Background(), opts, args, os.Stdout, os.Stderr))
 	}
 	closeLog := setupLogging()
@@ -91,21 +92,10 @@ func run(app *mygo.Application) error {
 	return errors.Join(app.Run(), startupErr)
 }
 
-func databasePath() (string, error) {
-	if path := os.Getenv("MYPELESS_DB_PATH"); path != "" {
-		return path, nil
-	}
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		return "", fmt.Errorf("locate application data directory: %w", err)
-	}
-	return filepath.Join(dir, "Mypeless", "mypeless.db"), nil
-}
-
 func startDesktop(parent context.Context, app *mygo.Application) error {
 	native.InstallSystemProxy()
 	i18n.SetPreferredLanguageSource(native.PreferredLanguages)
-	path, err := databasePath()
+	path, err := buildinfo.DefaultDBPath()
 	if err != nil {
 		return err
 	}
@@ -135,6 +125,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		return fmt.Errorf("recover setup: %w", err)
 	}
 	phoneMic := phonemic.NewService(phonemic.WithSecretStore(secrets),
+		phonemic.WithBaseURL(buildinfo.DefaultStreamURL()),
 		phonemic.WithDeviceStore(filepath.Join(filepath.Dir(path), "phone-devices.json")))
 	phoneMic.SetScreenStreamer(screen.NewStreamer())
 	bridge := native.NewNativeBridge()
@@ -199,14 +190,10 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		go syncPersonalVocabularyLoop(ctx, ctrl, vocabStore)
 	}
 	updateFeed := ui.NewUpdateFeed()
-	streamBaseURL := os.Getenv("MYPELESS_STREAM_URL")
-	if streamBaseURL == "" {
-		streamBaseURL = "https://mypeless.ybbapp.com"
-	}
 	updateMgr := updater.NewManager(updater.Options{
 		CurrentVersion:  appVersion,
 		CurrentProtocol: hostProtocolVer,
-		BaseURL:         streamBaseURL,
+		BaseURL:         buildinfo.DefaultStreamURL(),
 		OnChange: func(snap updater.UpdateSnapshot) {
 			updateFeed.Publish(snap)
 			if snap.Phase == updater.PhaseReadyToRestart && snap.TargetVersion != "" {

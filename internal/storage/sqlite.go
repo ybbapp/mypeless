@@ -19,6 +19,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
@@ -333,7 +334,13 @@ func loadSettings(ctx context.Context, db interface {
 	var raw string
 	err := db.QueryRowContext(ctx, `SELECT data FROM settings WHERE id = 1`).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
-		return domain.DefaultSettings(), nil
+		settings := domain.DefaultSettings()
+		if buildinfo.IsBeta() {
+			settings.GlobalDictation = domain.IntentLater
+			settings.Sync.Enabled = os.Getenv("MYPELESS_SYNC_DIR") != ""
+			settings.STT.OMLXMode = domain.OMLXModeExternal
+		}
+		return settings, nil
 	}
 	if err != nil {
 		return domain.Settings{}, fmt.Errorf("load settings: %w", err)

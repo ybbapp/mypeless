@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/native"
 )
 
@@ -42,8 +43,15 @@ func effectiveMemoryGuard(raw string) string {
 	}
 }
 
+func defaultModelDir(home string) string {
+	if buildinfo.IsBeta() {
+		return filepath.Join(managedDir(home), "models")
+	}
+	return filepath.Join(home, ".omlx/models")
+}
+
 func managedDir(home string) string {
-	return filepath.Join(home, "Library/Application Support/Mypeless/omlx")
+	return buildinfo.DefaultOMLXDir(home)
 }
 func (m *OMLXManager) ManagedLogPath() string {
 	return filepath.Join(managedDir(m.home()), "logs/mypeless-managed.log")
@@ -148,11 +156,15 @@ func (m *OMLXManager) updateConfig(change func(*OMLXManagedConfig)) (OMLXManaged
 	home := m.home()
 	cfg, err := readManaged(home)
 	if os.IsNotExist(err) {
-		port, err := freePort(18765)
+		start, err := strconv.Atoi(buildinfo.OMLXDefaultPort)
 		if err != nil {
 			return cfg, err
 		}
-		cfg = OMLXManagedConfig{Port: port, APIKey: newManagedKey(), ModelDir: filepath.Join(home, ".omlx/models"), IdleTimeoutSeconds: 60, AutoStart: true}
+		port, err := freePort(start)
+		if err != nil {
+			return cfg, err
+		}
+		cfg = OMLXManagedConfig{Port: port, APIKey: newManagedKey(), ModelDir: defaultModelDir(home), IdleTimeoutSeconds: 60, AutoStart: true}
 	} else if err != nil || change == nil {
 		return cfg, err
 	}

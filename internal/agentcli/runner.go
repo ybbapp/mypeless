@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/pricing"
 )
@@ -99,7 +100,7 @@ func NewRunner(manager *Manager) *Runner {
 	runner := &Runner{manager: manager, catalog: pricing.NewCatalog("", nil), timeout: 5 * time.Minute,
 		state: RunState{Status: "idle"}, subs: make(map[chan RunState]struct{}), DiffHook: diffFiles}
 	if manager.home != "" {
-		runner.HistoryPath = filepath.Join(manager.home, "Library", "Application Support", "Mypeless", "agent-maintenance-history.json")
+		runner.HistoryPath = filepath.Join(manager.home, "Library", "Application Support", buildinfo.DataDirName, "agent-maintenance-history.json")
 	}
 	return runner
 }

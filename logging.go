@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 )
 
 const maxLogFileBytes = 2 << 20 // 2 MiB
@@ -43,11 +45,11 @@ func logFilePath() (string, error) {
 		return "", err
 	}
 	if runtime.GOOS == "darwin" {
-		return filepath.Join(home, "Library", "Logs", "Mypeless", "mypeless.log"), nil
+		return filepath.Join(home, "Library", "Logs", buildinfo.DataDirName, "mypeless.log"), nil
 	}
 	dir, err := os.UserConfigDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "Mypeless", "mypeless.log"), nil
+	return filepath.Join(dir, buildinfo.DataDirName, "mypeless.log"), nil
 }

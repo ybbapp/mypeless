@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/stt"
 )
@@ -36,9 +37,7 @@ type Store struct {
 
 func NewStore(dir string) *Store {
 	if dir == "" {
-		if home, err := os.UserHomeDir(); err == nil {
-			dir = filepath.Join(home, ".mypeless")
-		}
+		dir = buildinfo.DefaultProfileDir()
 	}
 	return &Store{dir: dir, summary: Summary{Dir: dir}}
 }
@@ -60,7 +59,7 @@ func (store *Store) EnsureInitialized(polish string, vocab *stt.Vocabulary, rule
 	if vocab != nil {
 		snapshot = vocab.ExportSnapshot()
 	}
-	files := map[string]string{"AGENTS.md": guide, "polish.md": polish, "vocabulary.md": snapshot.Markdown("")}
+	files := map[string]string{"AGENTS.md": maintenanceGuide(), "polish.md": polish, "vocabulary.md": snapshot.Markdown("")}
 	for kind, body := range map[string]string{"code_comment": "保留代码标识符和路径。", "email": "段落清楚，礼貌简洁。", "social_reply": "保持自然口语。", "meeting_notes": "分点整理决定与待办。"} {
 		files["scenes/"+kind+".md"] = "---\nscene: " + kind + "\n---\n" + body + "\n"
 	}

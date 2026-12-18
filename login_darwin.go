@@ -13,9 +13,9 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo"
-)
 
-const loginAgentLabel = "dev.ybbapp.mypeless"
+	"github.com/ybbapp/mypeless/internal/buildinfo"
+)
 
 func setOpenAtLogin(app *mygo.Application, enabled bool) error {
 	if err := app.SetOpenAtLogin(enabled); err == nil {
@@ -46,7 +46,7 @@ func loginAgentPath() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, "Library", "LaunchAgents", loginAgentLabel+".plist"), nil
+	return filepath.Join(home, "Library", "LaunchAgents", buildinfo.LaunchAgentLabel()+".plist"), nil
 }
 
 func currentBundlePath() (string, error) {
@@ -99,7 +99,7 @@ func writeLoginAgent() error {
 	<true/>
 </dict>
 </plist>
-`, loginAgentLabel, escapedBundle.String())
+`, buildinfo.LaunchAgentLabel(), escapedBundle.String())
 	return os.WriteFile(plistPath, []byte(content), 0o644)
 }
 

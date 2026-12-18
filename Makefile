@@ -16,10 +16,10 @@ IOS_FLAGS += --ipa "$(IPA)"
 endif
 
 .PHONY: help check test vet build web-test check-all \
-        macos macos-release macos-install \
+        macos macos-release macos-install macos-beta macos-install-beta \
         ios-devices ios-build ios-install \
         android android-install windows \
-        web-deploy release
+        web-deploy web-deploy-beta release
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-18s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -42,6 +42,13 @@ check-all: check web-test ## Run all Go and web/stream checks
 
 macos: ## Build and sign macOS .app, .dmg, and update archive
 	./scripts/package-macos.sh
+
+macos-beta: ## Build and sign Mypeless Beta
+	CHANNEL=beta ./scripts/package-macos.sh
+
+macos-install-beta: macos-beta ## Install the signed Beta app
+	rm -rf "/Applications/Mypeless Beta.app"
+	ditto "build/darwin-$(ARCH)-beta/Mypeless Beta.app" "/Applications/Mypeless Beta.app"
 
 macos-release: ## Build, Developer ID sign, and notarize macOS .app and .dmg
 	RELEASE_SIGN=1 NOTARIZE=1 ./scripts/package-macos.sh
@@ -70,6 +77,9 @@ windows: ## Build Windows executable and installer
 
 web-deploy: ## Deploy web/stream to Cloudflare Workers
 	cd web/stream && npx wrangler deploy
+
+web-deploy-beta: ## Deploy the Beta Worker
+	cd web/stream && npx wrangler deploy --env beta
 
 release: ## Build and publish GitHub Release (macOS + Windows + optional Android)
 	./scripts/release-macos-github.sh

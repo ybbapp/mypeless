@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/style"
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/agentcli"
+	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 	"github.com/ybbapp/mypeless/internal/profile"
@@ -731,7 +732,7 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 		}
 		return ""
 	}
-	dirBadgeText := "~/.mypeless/"
+	dirBadgeText := "~/" + buildinfo.ProfileDirName + "/"
 	if d := profileDir(); d != "" {
 		dirBadgeText = shortenHomeDir(d)
 		if !strings.HasSuffix(dirBadgeText, "/") {
