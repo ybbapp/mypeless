@@ -200,9 +200,9 @@ func translationLanguageOptions(uiLang domain.Language) []selectOption {
 func sttDefaultModel(p domain.STTProvider) string { return domain.DefaultSTTModel(p) }
 
 func sttModelOptions(p domain.STTProvider) []selectOption {
-	if p == domain.STTOMLX {
+	if p == domain.STTOMLX || p == domain.STTSGLangOmni {
 		return nil
-	} // The local model picker uses installed models.
+	} // Local model pickers use dedicated model cards.
 	var opts []selectOption
 	for _, id := range domain.STTModelPresets(p) {
 		opts = append(opts, selectOption{Label: id, Value: id})
@@ -229,9 +229,11 @@ func isDefaultSTTModel(model string) bool {
 	if trimmed == "" {
 		return true
 	}
-	for _, rec := range domain.STTModelPresets(domain.STTOMLX) {
-		if strings.EqualFold(rec, trimmed) {
-			return true
+	for _, p := range []domain.STTProvider{domain.STTSGLangOmni, domain.STTOMLX} {
+		for _, rec := range domain.STTModelPresets(p) {
+			if strings.EqualFold(rec, trimmed) {
+				return true
+			}
 		}
 	}
 	for _, p := range []domain.STTProvider{domain.STTOpenAI, domain.STTDeepgram, domain.STTAssemblyAI, domain.STTAliyun} {
@@ -251,6 +253,19 @@ func applySTTProviderDefaults(cfg *domain.STTConfig, next domain.STTProvider, ui
 	cfg.Provider = next
 	if next == domain.STTAppleSpeech {
 		cfg.Language = normalizeAppleSpeechLocale(cfg.Language, uiLang)
+		return
+	}
+	if next == domain.STTSGLangOmni {
+		cfg.CredentialKey = ""
+		if prev != next {
+			if isDefaultSTTModel(cfg.Model) {
+				cfg.Model = sttDefaultModel(next)
+			}
+			if prev == domain.STTAppleSpeech {
+				cfg.Language = ""
+			}
+			cfg.BaseURL = ""
+		}
 		return
 	}
 	if cfg.CredentialKey == "" || strings.HasPrefix(cfg.CredentialKey, "stt.") {

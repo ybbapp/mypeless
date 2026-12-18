@@ -37,7 +37,7 @@ func (c *Controller) dictationMetadata(ctx context.Context, settings domain.Sett
 		}
 	}
 	switch settings.STT.Provider {
-	case domain.STTAppleSpeech:
+	case domain.STTAppleSpeech, domain.STTSGLangOmni:
 		state.STTRoute = "local"
 	case domain.STTOMLX:
 		state.STTRoute = "local"
@@ -66,7 +66,7 @@ func sttModelName(config domain.STTConfig) string {
 		return model
 	}
 	switch config.Provider {
-	case domain.STTOMLX:
+	case domain.STTSGLangOmni, domain.STTOMLX:
 		return "Qwen3-ASR-1.7B-4bit"
 	case domain.STTOpenAI:
 		return "whisper-1"

@@ -277,6 +277,7 @@ func (c *Controller) captureTrial(ctx context.Context, s *trialSession, opts dom
 	if err := c.deps.Audio.Start(ctx, domain.RecordingOptions{PhoneControllerID: opts.PhoneControllerID, Trial: phone, DeviceID: device, MaxDuration: opts.MaxDuration}); err != nil {
 		return "", err
 	}
+	warmSTTEngine(engine, cfg)
 	c.listenTrial(ctx, s, opts.MaxDuration, engine, cfg)
 	cleanup, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	buf, err := c.deps.Audio.Stop(cleanup)
@@ -296,7 +297,7 @@ func (c *Controller) captureTrial(ctx context.Context, s *trialSession, opts dom
 	c.updateTrial(s, domain.TrialTranscribing, nil)
 	speech, cancel := context.WithTimeout(ctx, stt.TranscriptionTimeout)
 	defer cancel()
-	managed := cfg.Provider == domain.STTOMLX && cfg.EffectiveOMLXMode() == domain.OMLXModeManaged
+	managed := cfg.Provider == domain.STTSGLangOmni || (cfg.Provider == domain.STTOMLX && cfg.EffectiveOMLXMode() == domain.OMLXModeManaged)
 	local := cfg.Provider == domain.STTAppleSpeech || managed || localLLM(domain.LLMConfig{BaseURL: cfg.BaseURL})
 	if !local && safety.DailyBudgetEnabled && c.deps.Usage != nil {
 		cost, err := c.deps.Usage.TodayCloudCostUSD(speech, c.now().Local())

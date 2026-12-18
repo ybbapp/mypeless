@@ -208,6 +208,22 @@ type OMLXService interface {
 	UnloadModel(ctx context.Context, baseURL, credKey, modelID string) error
 }
 
+// OmniService manages local sglang-omni runtime/model installation and supervised server lifecycle.
+type OmniService interface {
+	InstallerSnapshot() stt.OmniInstallerSnapshot
+	SubscribeInstaller(ctx context.Context) <-chan stt.OmniInstallerSnapshot
+	Status() stt.OmniStatus
+	SubscribeStatus(ctx context.Context) <-chan stt.OmniStatus
+	EnsureAll(ctx context.Context, modelID string) (binaryPath, modelDir string, err error)
+	CancelInstall()
+	SaveConfig(cfg stt.OmniConfig) error
+	Restart(ctx context.Context, modelID string) (stt.OmniEndpoint, error)
+	Stop(ctx context.Context) error
+	ResetCircuit()
+	CancelAutoRecovery()
+	OpenLogFile(path string) error
+}
+
 // ProfileService manages the local ~/.mypeless/ Markdown polish rules and vocabulary directory.
 type ProfileService interface {
 	Dir() string
@@ -326,6 +342,7 @@ type MainViewOptions struct {
 	HistoryAudioPlayer    HistoryAudioPlayer
 	PhoneMic              PhoneMicService
 	OMLX                  OMLXService
+	Omni                  OmniService
 	Profile               ProfileService
 	AgentCLI              AgentCLIService
 	CLIExecutable         string // optional desktop CLI for agent-assisted diagnostics
