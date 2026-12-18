@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptrace"
@@ -40,11 +41,15 @@ type Omni struct {
 	client      *http.Client
 	endpointFn  func(ctx context.Context, modelID string) (*omniLease, error) // optional override for tests
 	stallLimit  time.Duration
-	earlyAfter  time.Duration
-	pieceMin    time.Duration
-	pieceTarget time.Duration
-	pieceMax    time.Duration
-	pauseMin    time.Duration
+	earlyAfter     time.Duration
+	pieceMin       time.Duration
+	pieceTarget    time.Duration
+	pieceMax       time.Duration
+	pauseMin       time.Duration
+	maxQueuedBytes int
+	rolloverBytes  int
+	reconnectInit  time.Duration
+	reconnectMax   time.Duration
 }
 
 var (
@@ -88,6 +93,34 @@ func (e *Omni) stallTimeout() time.Duration {
 		return e.manager.StallTimeout()
 	}
 	return DefaultOmniStallTimeout
+}
+
+func (e *Omni) wsMaxQueuedBytes() int {
+	if e.maxQueuedBytes > 0 {
+		return e.maxQueuedBytes
+	}
+	return omniMaxQueuedBytes
+}
+
+func (e *Omni) wsRolloverBytes() int {
+	if e.rolloverBytes > 0 {
+		return e.rolloverBytes
+	}
+	return omniWSRolloverBytes
+}
+
+func (e *Omni) wsReconnectInit() time.Duration {
+	if e.reconnectInit > 0 {
+		return e.reconnectInit
+	}
+	return omniWSReconnectInitial
+}
+
+func (e *Omni) wsReconnectMax() time.Duration {
+	if e.reconnectMax > 0 {
+		return e.reconnectMax
+	}
+	return omniWSReconnectMax
 }
 
 func (e *Omni) resolveModelSpec(cfg domain.STTConfig) OmniModelSpec {
@@ -227,6 +260,7 @@ func (e *Omni) transcribeFinal(ctx context.Context, leasePtr **omniLease, spec O
 	chunks := splitOmniChunks(pcm)
 	if len(chunks) > 1 {
 		known.text = ""
+		known.session = ""
 		known.guessAutoLanguage = false
 	}
 	parts := make([]string, 0, len(chunks))
@@ -288,8 +322,27 @@ func (e *Omni) doFinalWithRetry(ctx context.Context, leasePtr **omniLease, model
 }
 
 func (e *Omni) doFinalSSE(ctx context.Context, ep OmniEndpoint, r omniFinalRequest) (omniFinalResult, bool, error) {
+	started := time.Now()
 	modelName := configValue(ep.Model, ep.ModelID)
 	body, ctype := buildOmniMultipart(r, modelName)
+	biasLines := 0
+	if r.context != "" {
+		biasLines = strings.Count(r.context, "\n") + 1
+	}
+	guessAuto := r.known.session != "" && r.known.guessAutoLanguage && r.language == "" && r.known.text == ""
+	audioSec := omniPCMDuration(r.pcm).Seconds()
+
+	logFinal := func(status int, res omniFinalResult, err error) {
+		if err != nil {
+			log.Printf("sglang-omni final failed: model=%s audio_sec=%.2f lang=%q bias_terms=%d session_reuse=%v piece_end=%d guess_auto_lang=%v has_guessed_text=%v status=%d took=%s err=%v",
+				modelName, audioSec, r.language, biasLines, r.known.session != "", r.pieceEnd, guessAuto, r.known.text != "", status, time.Since(started).Round(time.Millisecond), err)
+			return
+		}
+		if r.known.session != "" || r.pieceEnd > 0 {
+			log.Printf("sglang-omni final ok: model=%s audio_sec=%.2f lang=%q detected=%q bias_terms=%d session_reuse=%v piece_end=%d guess_auto_lang=%v has_guessed_text=%v tokens=%d cutoff=%v took=%s",
+				modelName, audioSec, r.language, res.language, biasLines, r.known.session != "", r.pieceEnd, guessAuto, r.known.text != "", res.tokens, res.length, time.Since(started).Round(time.Millisecond))
+		}
+	}
 
 	stall := e.stallTimeout()
 	reqCtx, cancel := context.WithCancel(ctx)
@@ -303,6 +356,7 @@ func (e *Omni) doFinalSSE(ctx context.Context, ep OmniEndpoint, r omniFinalReque
 	})
 	httpReq, err := http.NewRequestWithContext(traceCtx, http.MethodPost, ep.BaseURL()+"/v1/audio/transcriptions", body)
 	if err != nil {
+		logFinal(0, omniFinalResult{}, err)
 		return omniFinalResult{}, false, err
 	}
 	httpReq.Header.Set("Content-Type", ctype)
@@ -318,17 +372,21 @@ func (e *Omni) doFinalSSE(ctx context.Context, ep OmniEndpoint, r omniFinalReque
 	if err != nil {
 		if stalled.Load() {
 			e.killStalled(ep.PID, "http_headers_stall")
-			return omniFinalResult{}, sent.Load(), errors.New("sglang-omni: server stalled waiting for response headers")
+			err = errors.New("sglang-omni: server stalled waiting for response headers")
 		}
+		logFinal(0, omniFinalResult{}, err)
 		return omniFinalResult{}, sent.Load(), err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		if detail := extractOMLXErrorDetail(raw); detail != "" {
-			return omniFinalResult{}, true, fmt.Errorf("sglang-omni: HTTP %d: %s", resp.StatusCode, detail)
+			err = fmt.Errorf("sglang-omni: HTTP %d: %s", resp.StatusCode, detail)
+		} else {
+			err = &speechHTTPError{provider: e.Name(), status: resp.StatusCode}
 		}
-		return omniFinalResult{}, true, &speechHTTPError{provider: e.Name(), status: resp.StatusCode}
+		logFinal(resp.StatusCode, omniFinalResult{}, err)
+		return omniFinalResult{}, true, err
 	}
 
 	rd := bufio.NewReaderSize(resp.Body, 64<<10)
@@ -339,14 +397,18 @@ func (e *Omni) doFinalSSE(ctx context.Context, ep OmniEndpoint, r omniFinalReque
 		if err != nil {
 			if stalled.Load() {
 				e.killStalled(ep.PID, "sse_stream_stall")
-				return omniFinalResult{}, true, errors.New("sglang-omni: server stalled during transcription stream")
+				err = errors.New("sglang-omni: server stalled during transcription stream")
+				logFinal(resp.StatusCode, omniFinalResult{}, err)
+				return omniFinalResult{}, true, err
 			}
 			if done != nil && errors.Is(err, io.EOF) {
+				logFinal(resp.StatusCode, *done, nil)
 				return *done, true, nil
 			}
 			if errors.Is(err, io.EOF) {
-				return omniFinalResult{}, true, errors.New("sglang-omni: transcription stream ended before result")
+				err = errors.New("sglang-omni: transcription stream ended before result")
 			}
+			logFinal(resp.StatusCode, omniFinalResult{}, err)
 			return omniFinalResult{}, true, err
 		}
 		payload, ok := strings.CutPrefix(strings.TrimRight(line, "\r\n"), "data:")
@@ -356,12 +418,16 @@ func (e *Omni) doFinalSSE(ctx context.Context, ep OmniEndpoint, r omniFinalReque
 		payload = strings.TrimSpace(payload)
 		if payload == "[DONE]" {
 			if done == nil {
-				return omniFinalResult{}, true, errors.New("sglang-omni: transcription stream ended before result")
+				err = errors.New("sglang-omni: transcription stream ended before result")
+				logFinal(resp.StatusCode, omniFinalResult{}, err)
+				return omniFinalResult{}, true, err
 			}
+			logFinal(resp.StatusCode, *done, nil)
 			return *done, true, nil
 		}
 		evRes, err := parseOmniSSEEvent(payload)
 		if err != nil {
+			logFinal(resp.StatusCode, omniFinalResult{}, err)
 			return omniFinalResult{}, true, err
 		}
 		if evRes != nil {

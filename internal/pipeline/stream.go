@@ -48,14 +48,25 @@ func (s *dictationStream) matches(buf domain.AudioBuffer) bool {
 	return bytes.Equal(s.digest.Sum(nil), digest.Sum(nil))
 }
 
+func effectiveStreamOptions(settings domain.Settings, opts domain.TranscribeOptions) domain.TranscribeOptions {
+	if opts.Config.Provider != domain.STTSGLangOmni {
+		return opts
+	}
+	if strings.TrimSpace(opts.Config.Language) == "" && len(opts.Config.Languages) == 0 && settings.Language == domain.LanguageChinese {
+		opts.Config.Language = "zh"
+	}
+	return opts
+}
+
 func (c *Controller) startDictationStream(rec *recordingSession, engine domain.StreamingSTTEngine, samples <-chan domain.AudioChunk) *dictationStream {
 	ctx, stop := context.WithCancel(context.Background())
 	stream := &dictationStream{digest: sha256.New(), stop: stop, done: make(chan struct{})}
+	streamOpts := effectiveStreamOptions(rec.settings, rec.options)
 	c.workersWg.Add(1)
 	go func() {
 		defer c.workersWg.Done()
 		defer close(stream.done)
-		session, err := engine.StartStream(ctx, rec.options, func(partial domain.PartialTranscript) {
+		session, err := engine.StartStream(ctx, streamOpts, func(partial domain.PartialTranscript) {
 			if strings.TrimSpace(partial.Text) == "" {
 				return
 			}
