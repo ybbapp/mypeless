@@ -39,6 +39,7 @@ type recordingSession struct {
 	stream            *dictationStream
 	partial           domain.PartialTranscript
 	live              *livePolish
+	canvas            *canvasSession
 	autoStopOnSilence bool
 	speechDetected    bool
 	lastSpeechAt      time.Time
@@ -239,7 +240,9 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 	c.snapshot.Capsule = metadata
 	if streaming, ok := engine.(domain.StreamingSTTEngine); ok {
 		if samples := c.deps.Audio.Samples(); samples != nil {
-			c.startLivePolish(levelsCtx, rec)
+			if !c.startLiveCanvas(levelsCtx, rec) {
+				c.startLivePolish(levelsCtx, rec)
+			}
 			rec.stream = c.startDictationStream(rec, streaming, samples)
 		}
 	}
@@ -305,6 +308,7 @@ func (c *Controller) stopRecording(ctx context.Context, expected *recordingSessi
 	}
 	if err != nil {
 		rec.stream.cancel()
+		rec.canvas.cancelAndReset()
 		defer c.finishUsage(rec, 0)
 		log.Printf("audio stop failed (mode=%s): %v", rec.mode, err)
 		c.mu.Lock()
@@ -332,12 +336,18 @@ func (c *Controller) stopRecording(ctx context.Context, expected *recordingSessi
 		c.finishUsage(rec, 0)
 		procCancel()
 		rec.stream.cancel()
+		rec.canvas.cancelAndReset()
 		if rec.cancelled {
 			c.scheduleIdleReset(rec.cancelResetGen, domain.CapsuleCancelled, c.cancelResetDelay)
 		}
 		return nil
 	}
 	c.procActive = true
+	if rec.canvas != nil {
+		c.canvasProcRec = rec
+	} else {
+		c.canvasProcRec = nil
+	}
 	c.procGen++
 	procGen := c.procGen
 	c.procCancel = func() {
@@ -403,6 +413,8 @@ func (c *Controller) cancelRecordingLocked() error {
 	if procActive {
 		mode = c.snapshot.Capsule.Mode
 		c.procActive = false
+		c.canvasProcRec = nil
+		c.canvasSkip = nil
 		c.procGen++
 		c.procCancel = nil
 	}
@@ -426,6 +438,7 @@ func (c *Controller) cancelRecordingLocked() error {
 		c.setRecordingCancelEnabled(false)
 		c.resetHotkeyActive()
 		rec.stream.cancel()
+		rec.canvas.cancelAndReset()
 	}
 	if stopAudio {
 		defer c.finishUsage(rec, 0)
@@ -674,13 +687,16 @@ func (c *Controller) runDictationPipeline(
 		}
 		c.snapshot.Capsule.Language = trans.Language
 	}
-	c.snapshot.Capsule.PartialText = processedText
+	if rec.canvas == nil {
+		c.snapshot.Capsule.PartialText = processedText
+	}
 	c.publishLocked()
 	c.mu.Unlock()
 
 	// 2. Optional translation or AI polish.
 	var llmProvider, sceneID, sceneName string
 	var polishSuccessKey string
+	var canvasLearnSnap domain.SubtitleCanvas
 	polishStatus := domain.PolishNone
 	var polishMessage domain.Message
 	llmAvailable := c.deps.LLM != nil && llmConfigured(settings.LLM)
@@ -727,6 +743,83 @@ func (c *Controller) runDictationPipeline(
 		llmProvider = settings.LLM.Provider
 		sceneID = string(domain.SceneTranslation)
 		sceneName = "Translation"
+	} else if rec.canvas != nil && mode == domain.HotkeyPTT {
+		resolved := c.resolvePolishStructured(procCtx, target, settings)
+		resolvedScene := resolved.scene
+
+		flushCtx, flushCancel := context.WithCancel(procCtx)
+		attempt := &polishAttempt{cancel: flushCancel}
+		c.mu.Lock()
+		if c.procActive && c.procGen == procGen && procCtx.Err() == nil {
+			c.polish = attempt
+			c.canvasSkip = rec.canvas
+			c.snapshot.Capsule.Phase = domain.CapsulePolishing
+			c.snapshot.Capsule.Message = domain.Message{Key: "capsule.polishing"}
+			c.snapshot.Capsule.CanSkipPolish = true
+			if llmConfigured(settings.LLM) {
+				c.snapshot.Capsule.AIModel = effectiveLLMModel(settings.LLM)
+			}
+			c.publishLocked()
+			if c.deps.Hotkeys != nil {
+				c.deps.Hotkeys.SetPolishSkipEnabled(true)
+			}
+		}
+		c.mu.Unlock()
+
+		committedText, finalSnap, skipped, edited, driver, flushErr := rec.canvas.flushAndCommit(flushCtx, rawText)
+		flushCancel()
+		canvasLearnSnap = finalSnap
+		processedText = strings.TrimSpace(committedText)
+		if processedText == "" {
+			processedText = rawText
+		}
+
+		c.mu.Lock()
+		if !skipped {
+			skipped = attempt.skipped
+		}
+		c.polish = nil
+		c.canvasSkip = nil
+		if c.deps.Hotkeys != nil {
+			c.deps.Hotkeys.SetPolishSkipEnabled(false)
+		}
+		if c.procActive && c.procGen == procGen {
+			c.snapshot.Capsule.CanSkipPolish = false
+			c.snapshot.Capsule.PartialText = processedText
+			c.publishLocked()
+		}
+		c.mu.Unlock()
+
+		if isCancelled() {
+			return
+		}
+		switch {
+		case skipped:
+			polishSuccessKey = "capsule.polishSkipped"
+			polishStatus = domain.PolishSkipped
+		case edited:
+			polishStatus = domain.PolishDone
+			if driver != "" {
+				llmProvider = driver
+			} else {
+				llmProvider = settings.LLM.Provider
+			}
+			sceneID = resolvedScene.ID
+			sceneName = resolvedScene.Name
+		case flushErr != nil && !errors.Is(flushErr, context.Canceled):
+			log.Printf("live canvas flush fallback: %v", flushErr)
+			polishStatus = domain.PolishFailed
+			polishMessage = domain.Message{Key: mapPolishErrorKey(flushErr)}
+		default:
+			polishStatus = domain.PolishDone
+			if driver != "" {
+				llmProvider = driver
+			} else {
+				llmProvider = settings.LLM.Provider
+			}
+			sceneID = resolvedScene.ID
+			sceneName = resolvedScene.Name
+		}
 	} else if settings.AutoPolish && llmAvailable {
 		resolved := c.resolvePolishStructured(procCtx, target, settings)
 		resolvedScene, combinedInst := resolved.scene, resolved.instructions
@@ -886,6 +979,8 @@ func (c *Controller) runDictationPipeline(
 		return
 	}
 	c.procActive = false
+	c.canvasProcRec = nil
+	c.canvasSkip = nil
 	c.procCancel = nil
 	if outputErr != nil {
 		resetGen := c.setCapsuleErrorLocked(mode, buf.Duration, mapOutputErrorKey(outputErr))
@@ -918,7 +1013,9 @@ func (c *Controller) runDictationPipeline(
 	c.mu.Unlock()
 
 	c.scheduleIdleReset(resetGen, domain.CapsuleSuccess, c.successResetDelay)
-	if mode == domain.HotkeyPTT && sceneID != "" && sceneID != string(domain.SceneTranslation) && target.SelectedText == "" {
+	if len(canvasLearnSnap.Segments) > 0 && mode == domain.HotkeyPTT && sceneID != string(domain.SceneTranslation) && target.SelectedText == "" {
+		c.learnCanvasVocabularyAsync(canvasLearnSnap)
+	} else if mode == domain.HotkeyPTT && sceneID != "" && sceneID != string(domain.SceneTranslation) && target.SelectedText == "" {
 		c.extractVocabulary(rec, rawText, processedText, target.AppName)
 	}
 }

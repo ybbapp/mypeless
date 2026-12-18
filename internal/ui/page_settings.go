@@ -410,15 +410,49 @@ func renderSettingsSpeech(s *appState, lang domain.Language, qrExpanded *mygoui.
 	})
 }
 
+func liveCanvasDriverOptions(tr *i18n.Translator, lang domain.Language) []selectOption {
+	return []selectOption{
+		{Label: t(tr, lang, "settings.liveCanvasDriverAuto"), Value: string(domain.CanvasDriverAuto)},
+		{Label: t(tr, lang, "settings.liveCanvasDriverCodex"), Value: string(domain.CanvasDriverCodex)},
+		{Label: t(tr, lang, "settings.liveCanvasDriverAPI"), Value: string(domain.CanvasDriverAPI)},
+	}
+}
+
+func isCanvasLLMConfigured(cfg domain.LLMConfig) bool {
+	hasModel := strings.TrimSpace(cfg.Model) != "" || strings.TrimSpace(cfg.CachedModel) != ""
+	hasEndpoint := strings.TrimSpace(cfg.BaseURL) != "" || strings.EqualFold(strings.TrimSpace(cfg.Provider), "omlx")
+	return hasModel && hasEndpoint
+}
+
 func renderSettingsAIPolishBehaviorCard(s *appState, lang domain.Language) {
 	draft := s.settingsDraft.Peek()
 	autoPolish := mygoui.NewSignal(draft.AutoPolish)
+	liveCanvas := mygoui.NewSignal(draft.LiveCanvas)
+	driverOpts := liveCanvasDriverOptions(s.tr, lang)
+	initialDriver := string(draft.LiveCanvasDriver)
+	if initialDriver == "" {
+		initialDriver = string(domain.CanvasDriverAuto)
+	}
+	driverSel := mygoui.NewSignal(labelForOption(driverOpts, initialDriver))
 	fastPathEnabled := mygoui.NewSignal(!draft.DisablePolishFastPath)
 	minCharsSig := mygoui.NewSignal(float64(draft.EffectivePolishMinChars()))
 
 	watchChange(autoPolish.Get, func(v bool) {
 		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.AutoPolish = v; return c })
 		s.settingsDirty.Set(true)
+	})
+	watchChange(liveCanvas.Get, func(v bool) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.LiveCanvas = v; return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(driverSel.Get, func(lbl string) {
+		if val, ok := valueForOption(driverOpts, lbl); ok {
+			s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+				c.LiveCanvasDriver = domain.CanvasDriver(val)
+				return c
+			})
+			s.settingsDirty.Set(true)
+		}
 	})
 	watchChange(fastPathEnabled.Get, func(v bool) {
 		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.DisablePolishFastPath = !v; return c })
@@ -521,6 +555,83 @@ func renderSettingsAIPolishBehaviorCard(s *appState, lang domain.Language) {
 					}),
 				).Children(func() {
 					mygoui.Text(t(s.tr, lang, "settings.aiPolishSenseVoiceLocalWarning")).Style(style.FontSize(12), style.Grow(1), style.Width(0))
+				})
+			})
+
+			// Live subtitle calibration switch + optional driver selector
+			settingSwitchRow(
+				t(s.tr, lang, "settings.liveCanvas"),
+				t(s.tr, lang, "settings.liveCanvasDesc"),
+				liveCanvas,
+			)
+
+			mygoui.Show(liveCanvas, func() {
+				mygoui.Column().Style(subtleCardStyle, style.Padding(8, 12), style.Gap(8)).Children(func() {
+					mygoui.Row().Style(
+						style.Direction(style.Horizontal),
+						style.Align(style.Center),
+						style.Justify(style.SpaceBetween),
+						style.Gap(10),
+					).Children(func() {
+						mygoui.Text(t(s.tr, lang, "settings.liveCanvasDriver")).Style(style.FontSize(12.5), style.FontWeight(style.Medium))
+						mygoui.Select(driverSel, optionLabels(driverOpts)).Label(t(s.tr, lang, "settings.liveCanvasDriver"))
+					})
+
+					hintKey := func() string {
+						codexOK := s.opts.CodexAvailable != nil && s.opts.CodexAvailable()
+						apiOK := isCanvasLLMConfigured(s.settingsDraft.Get().LLM)
+						driver := s.settingsDraft.Get().LiveCanvasDriver
+						if driver == "" {
+							driver = domain.CanvasDriverAuto
+						}
+						switch driver {
+						case domain.CanvasDriverCodex:
+							if !codexOK {
+								if apiOK {
+									return "settings.liveCanvasCodexMissing"
+								}
+								return "settings.liveCanvasAPIMissing"
+							}
+						case domain.CanvasDriverAPI:
+							if !apiOK {
+								return "settings.liveCanvasAPIMissing"
+							}
+						default:
+							if !codexOK && !apiOK {
+								return "settings.liveCanvasAPIMissing"
+							}
+							if !codexOK && apiOK {
+								return "settings.liveCanvasCodexMissing"
+							}
+						}
+						return ""
+					}
+
+					mygoui.Show(func() bool { return hintKey() != "" }, func() {
+						mygoui.Row().Style(
+							style.Direction(style.Horizontal),
+							style.Align(style.Center),
+							style.Padding(7, 10),
+							style.Radius(7),
+							style.BorderWidth(1),
+							style.Gap(6),
+							style.Dynamic(func() style.Attr {
+								tone := toneWarning
+								if hintKey() == "settings.liveCanvasCodexMissing" {
+									tone = toneInfo
+								}
+								fg, bg := toneColors(mygoui.Current().Theme().Dark, tone)
+								return style.Of(style.Background(bg), style.BorderColor(fg.Alpha(0.28)), style.TextColor(fg))
+							}),
+						).Children(func() {
+							mygoui.Text(func() string {
+								if k := hintKey(); k != "" {
+									return t(s.tr, lang, k)
+								}
+								return ""
+							}).Style(style.FontSize(12), style.Grow(1), style.Width(0))
+						})
+					})
 				})
 			})
 

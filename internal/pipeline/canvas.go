@@ -1,0 +1,512 @@
+package pipeline
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/ybbapp/mypeless/internal/canvas"
+	"github.com/ybbapp/mypeless/internal/domain"
+)
+
+const (
+	defaultCanvasFinalFlushTimeout = 2200 * time.Millisecond
+	maxCanvasFinalFlushTimeout     = 3000 * time.Millisecond
+	defaultCanvasTickInterval      = 100 * time.Millisecond
+)
+
+// CanvasDriverProvider resolves a canvas.DriverFactory for the active settings.
+type CanvasDriverProvider func(driver domain.CanvasDriver, llmCfg domain.LLMConfig) canvas.DriverFactory
+
+type canvasContextKey struct {
+	bundleID  string
+	language  string
+	sceneID   string
+	vocabHash string
+	driver    domain.CanvasDriver
+	llmKey    string
+}
+
+type canvasRuntime struct {
+	mu      sync.Mutex
+	doc     *canvas.SubtitleDocument
+	orch    *canvas.Orchestrator
+	lastKey canvasContextKey
+	seq     uint64
+	factory canvas.DriverFactory
+}
+
+type canvasSession struct {
+	ctrl       *Controller
+	rec        *recordingSession
+	runtime    *canvasRuntime
+	doc        *canvas.SubtitleDocument
+	orch       *canvas.Orchestrator
+	feedMu     sync.Mutex
+	feed       *canvas.FeedPolicy
+	tickStop   context.CancelFunc
+	tickDone   chan struct{}
+	epoch      uint64
+	driverName string
+
+	stateMu sync.Mutex
+	skipped bool
+	active  bool
+	reset   bool
+	lastErr error
+	driver  string
+	final   domain.SubtitleCanvas
+}
+
+func (c *Controller) canvasFlushBudget(snap domain.SubtitleCanvas) time.Duration {
+	base := c.deps.CanvasFinalFlushTimeout
+	if base <= 0 {
+		base = defaultCanvasFinalFlushTimeout
+	}
+	if base > maxCanvasFinalFlushTimeout {
+		return maxCanvasFinalFlushTimeout
+	}
+	longCount := 0
+	for _, seg := range snap.Segments {
+		if seg.State == domain.SegmentDeleted || seg.State == domain.SegmentCommitted {
+			continue
+		}
+		if utf8.RuneCountInString(seg.RawText) >= 45 || utf8.RuneCountInString(seg.DisplayText) >= 45 {
+			return maxCanvasFinalFlushTimeout
+		}
+		if seg.State == domain.SegmentDraft {
+			longCount++
+		}
+	}
+	if longCount >= 3 {
+		return maxCanvasFinalFlushTimeout
+	}
+	return base
+}
+
+func (c *Controller) canvasTickInterval() time.Duration {
+	if c.deps.CanvasTickInterval > 0 {
+		return c.deps.CanvasTickInterval
+	}
+	return defaultCanvasTickInterval
+}
+
+func (c *Controller) canvasDriverFactoryFor(settings domain.Settings) canvas.DriverFactory {
+	if c.deps.CanvasDriverProvider != nil {
+		return c.deps.CanvasDriverProvider(settings.LiveCanvasDriver, settings.LLM)
+	}
+	return c.deps.CanvasDriverFactory
+}
+
+func (c *Controller) canvasVocabMatcher() (*canvas.VocabMatcher, string) {
+	if c.deps.Vocabulary == nil {
+		return canvas.NewVocabMatcher(nil), ""
+	}
+	words := c.deps.Vocabulary.Words()
+	matcher := canvas.NewVocabMatcher(words)
+	sorted := matcher.Words()
+	if len(sorted) == 0 {
+		return matcher, ""
+	}
+	h := sha256.New()
+	for _, w := range sorted {
+		h.Write([]byte(w))
+		h.Write([]byte{0})
+	}
+	return matcher, hex.EncodeToString(h.Sum(nil)[:8])
+}
+
+func (c *Controller) canvasPromptInput(target domain.ActiveAppContext, settings domain.Settings, vocabWords []string) (canvas.PromptInput, domain.Scene) {
+	resolved := c.resolvePolishStructured(context.Background(), target, settings)
+	return canvas.PromptInput{
+		UserInstructions: resolved.globalInstructions,
+		VocabWords:       vocabWords,
+		ScenePrompt:      resolved.instructions,
+		AppName:          target.AppName,
+		BundleID:         target.BundleID,
+	}, resolved.scene
+}
+
+func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession) bool {
+	if rec.mode != domain.HotkeyPTT || !rec.settings.AutoPolish || !rec.settings.LiveCanvas {
+		return false
+	}
+	factory := c.canvasDriverFactoryFor(rec.settings)
+	if factory == nil {
+		return false
+	}
+
+	matcher, vocabHash := c.canvasVocabMatcher()
+	promptIn, scene := c.canvasPromptInput(rec.target, rec.settings, matcher.Words())
+	ep := modelEndpoint(rec.settings.LLM)
+	llmKey := ep[0] + "|" + ep[1] + "|" + effectiveLLMModel(rec.settings.LLM)
+	key := canvasContextKey{
+		bundleID:  strings.TrimSpace(rec.target.BundleID),
+		language:  strings.TrimSpace(rec.settings.STT.Language),
+		sceneID:   strings.TrimSpace(scene.ID),
+		vocabHash: vocabHash,
+		driver:    rec.settings.LiveCanvasDriver,
+		llmKey:    llmKey,
+	}
+
+	c.canvasMu.Lock()
+	rt := c.canvasRT
+	if rt == nil {
+		rt = &canvasRuntime{}
+		c.canvasRT = rt
+	}
+	c.canvasMu.Unlock()
+
+	rt.mu.Lock()
+	rt.seq++
+	sessionID := fmt.Sprintf("canvas-%d", rt.seq)
+	needRecreate := rt.doc == nil || rt.orch == nil || rt.lastKey != key || c.deps.CanvasDriverProvider != nil
+	var oldOrch *canvas.Orchestrator
+	var doc *canvas.SubtitleDocument
+	var orch *canvas.Orchestrator
+	var epoch uint64
+	if needRecreate {
+		oldOrch = rt.orch
+		prevEpoch := uint64(0)
+		if rt.doc != nil {
+			prevEpoch = rt.doc.Epoch()
+		}
+		doc = canvas.NewSubtitleDocument(sessionID, matcher,
+			canvas.WithDocClock(c.now),
+			canvas.WithDocChangeListener(func(snap domain.SubtitleCanvas) {
+				c.onCanvasSnapshot(snap)
+			}),
+		)
+		// Advance epoch monotonically past any previous runtime document.
+		for doc.Epoch() <= prevEpoch {
+			doc.Reset(sessionID)
+		}
+		epoch = doc.Epoch()
+		orch = canvas.NewOrchestrator(doc, factory,
+			canvas.WithSessionPrompt(promptIn),
+			canvas.WithStatusCallback(func(ev canvas.StatusEvent) {
+				if ev.Driver != "" {
+					c.canvasMu.Lock()
+					cur := c.activeCanvas
+					c.canvasMu.Unlock()
+					if cur != nil {
+						cur.stateMu.Lock()
+						cur.driver = ev.Driver
+						cur.stateMu.Unlock()
+					}
+				}
+				if ev.Error != nil && !errors.Is(ev.Error, context.Canceled) {
+					log.Printf("live canvas agent turn: %v", ev.Error)
+				}
+			}),
+		)
+		rt.doc = doc
+		rt.orch = orch
+		rt.lastKey = key
+		rt.factory = factory
+	} else {
+		doc = rt.doc
+		orch = rt.orch
+		doc.SetVocab(matcher)
+		epoch = orch.Reset(sessionID)
+	}
+	rt.mu.Unlock()
+
+	if oldOrch != nil {
+		_ = oldOrch.Close()
+	}
+
+	cs := &canvasSession{
+		ctrl:       c,
+		rec:        rec,
+		runtime:    rt,
+		doc:        doc,
+		orch:       orch,
+		epoch:      epoch,
+		driverName: string(rec.settings.LiveCanvasDriver),
+		active:     true,
+	}
+	cs.feed = canvas.NewFeedPolicy(doc, c.deps.CanvasFeedConfig, func(seg domain.SubtitleSegment) {
+		orch.Enqueue(seg.ID)
+	})
+
+	tickCtx, tickStop := context.WithCancel(ctx)
+	cs.tickStop = tickStop
+	cs.tickDone = make(chan struct{})
+
+	// Track the currently active canvas session for document change callbacks.
+	c.canvasMu.Lock()
+	c.activeCanvas = cs
+	c.canvasMu.Unlock()
+
+	rec.canvas = cs
+	c.workersWg.Add(1)
+	go cs.runTickLoop(tickCtx)
+	return true
+}
+
+func (c *Controller) onCanvasSnapshot(snap domain.SubtitleCanvas) {
+	c.canvasMu.Lock()
+	active := c.activeCanvas
+	c.canvasMu.Unlock()
+	if active == nil {
+		return
+	}
+	if snap.Epoch != active.epoch {
+		return
+	}
+	driver := snap.AgentStatus.Driver
+	if driver != "" {
+		active.stateMu.Lock()
+		active.driver = driver
+		active.stateMu.Unlock()
+	}
+	display := canvasDisplayText(snap)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	rec := active.rec
+	isRecording := c.rec == rec && !rec.cancelled
+	isProcessing := c.procActive && c.canvasProcRec == rec
+	if !isRecording && !isProcessing {
+		return
+	}
+	snapCopy := cloneSubtitleCanvas(&snap)
+	c.snapshot.Capsule.Canvas = snapCopy
+	if strings.TrimSpace(display) != "" {
+		c.snapshot.Capsule.PartialText = display
+	}
+	c.publishLocked()
+}
+
+func (cs *canvasSession) runTickLoop(ctx context.Context) {
+	defer cs.ctrl.workersWg.Done()
+	defer close(cs.tickDone)
+	ticker := time.NewTicker(cs.ctrl.canvasTickInterval())
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			cs.feedMu.Lock()
+			_, _ = cs.feed.Tick(cs.ctrl.now())
+			cs.feedMu.Unlock()
+		}
+	}
+}
+
+func (cs *canvasSession) onPartial(fullText string, now time.Time) {
+	if cs == nil {
+		return
+	}
+	cs.stateMu.Lock()
+	active := cs.active
+	cs.stateMu.Unlock()
+	if !active {
+		return
+	}
+	cs.feedMu.Lock()
+	_ = cs.feed.OnPartial(fullText, now)
+	cs.feedMu.Unlock()
+}
+
+func (cs *canvasSession) stopTicker() {
+	if cs == nil {
+		return
+	}
+	if cs.tickStop != nil {
+		cs.tickStop()
+	}
+	if cs.tickDone != nil {
+		<-cs.tickDone
+	}
+}
+
+func (cs *canvasSession) interrupt() {
+	if cs == nil {
+		return
+	}
+	cs.stateMu.Lock()
+	cs.skipped = true
+	cs.stateMu.Unlock()
+	if cs.orch != nil {
+		_ = cs.orch.Interrupt()
+	}
+}
+
+func (cs *canvasSession) isSkipped() bool {
+	if cs == nil {
+		return false
+	}
+	cs.stateMu.Lock()
+	defer cs.stateMu.Unlock()
+	return cs.skipped
+}
+
+func (cs *canvasSession) cancelAndReset() {
+	if cs == nil {
+		return
+	}
+	cs.stateMu.Lock()
+	if cs.reset {
+		cs.stateMu.Unlock()
+		return
+	}
+	cs.active = false
+	cs.reset = true
+	cs.stateMu.Unlock()
+
+	cs.stopTicker()
+	cs.ctrl.clearActiveCanvas(cs)
+	if cs.orch != nil {
+		cs.orch.Reset("")
+	}
+	cs.feedMu.Lock()
+	cs.feed.Reset()
+	cs.feedMu.Unlock()
+}
+
+func (cs *canvasSession) flushAndCommit(ctx context.Context, finalRaw string) (text string, finalSnap domain.SubtitleCanvas, skipped bool, edited bool, driver string, flushErr error) {
+	if cs == nil {
+		return finalRaw, domain.SubtitleCanvas{}, false, false, "", nil
+	}
+	cs.stopTicker()
+
+	// Feed final STT transcript so any trailing words spoken right before release are included.
+	if strings.TrimSpace(finalRaw) != "" {
+		cs.feedMu.Lock()
+		_ = cs.feed.OnPartial(finalRaw, cs.ctrl.now())
+		cs.feedMu.Unlock()
+	}
+	cs.feedMu.Lock()
+	_, _ = cs.feed.Flush()
+	cs.feedMu.Unlock()
+
+	if cs.isSkipped() {
+		_ = cs.orch.Interrupt()
+	} else {
+		budget := cs.ctrl.canvasFlushBudget(cs.doc.Snapshot())
+		flushErr = cs.orch.Flush(ctx, budget)
+		if flushErr != nil {
+			_ = cs.orch.Interrupt()
+		}
+	}
+
+	skipped = cs.isSkipped()
+	text = cs.doc.CommitText()
+	finalSnap = cs.doc.Snapshot()
+	if strings.TrimSpace(text) == "" {
+		text = finalRaw
+	}
+	for _, seg := range finalSnap.Segments {
+		if seg.State == domain.SegmentEdited || (seg.State == domain.SegmentCommitted && seg.DisplayText != seg.RawText) {
+			edited = true
+			break
+		}
+	}
+	cs.stateMu.Lock()
+	driver = cs.driver
+	if driver == "" {
+		driver = finalSnap.AgentStatus.Driver
+	}
+	cs.active = false
+	cs.reset = true
+	cs.lastErr = flushErr
+	cs.stateMu.Unlock()
+
+	cs.ctrl.clearActiveCanvas(cs)
+	cs.orch.Reset("")
+	cs.feedMu.Lock()
+	cs.feed.Reset()
+	cs.feedMu.Unlock()
+	return text, finalSnap, skipped, edited, driver, flushErr
+}
+
+func (c *Controller) clearActiveCanvas(cs *canvasSession) {
+	c.canvasMu.Lock()
+	if c.activeCanvas == cs {
+		c.activeCanvas = nil
+	}
+	c.canvasMu.Unlock()
+}
+
+func (c *Controller) closeCanvasRuntime() {
+	c.canvasMu.Lock()
+	rt := c.canvasRT
+	c.canvasRT = nil
+	c.activeCanvas = nil
+	c.canvasMu.Unlock()
+	if rt != nil && rt.orch != nil {
+		_ = rt.orch.Close()
+	}
+}
+
+func (c *Controller) learnCanvasVocabularyAsync(snap domain.SubtitleCanvas) {
+	learner, ok := c.deps.Vocabulary.(interface {
+		LearnExtracted([]string, map[string]string) error
+	})
+	if !ok || len(snap.Segments) == 0 {
+		return
+	}
+	terms, corrections := canvas.ExtractLearnable(snap.Segments)
+	if len(terms) == 0 && len(corrections) == 0 {
+		return
+	}
+	c.workersWg.Add(1)
+	go func() {
+		defer c.workersWg.Done()
+		if err := learner.LearnExtracted(terms, corrections); err != nil {
+			log.Printf("learn live canvas vocabulary: %v", err)
+		}
+	}()
+}
+
+func canvasDisplayText(snap domain.SubtitleCanvas) string {
+	var b strings.Builder
+	for _, seg := range snap.Segments {
+		if seg.State == domain.SegmentDeleted {
+			continue
+		}
+		if seg.DisplayText != "" {
+			b.WriteString(seg.DisplayText)
+		} else {
+			b.WriteString(seg.RawText)
+		}
+	}
+	return b.String()
+}
+
+func cloneSubtitleCanvas(src *domain.SubtitleCanvas) *domain.SubtitleCanvas {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if len(src.Segments) > 0 {
+		cp.Segments = make([]domain.SubtitleSegment, len(src.Segments))
+		for i, seg := range src.Segments {
+			sc := seg
+			if len(seg.Terms) > 0 {
+				sc.Terms = make([]domain.CanvasTermAnnotation, len(seg.Terms))
+				copy(sc.Terms, seg.Terms)
+			}
+			if len(seg.Spans) > 0 {
+				sc.Spans = make([]domain.CanvasSpan, len(seg.Spans))
+				copy(sc.Spans, seg.Spans)
+			}
+			cp.Segments[i] = sc
+		}
+	}
+	if len(src.RecentDiffs) > 0 {
+		cp.RecentDiffs = make([]domain.CanvasDiffEvent, len(src.RecentDiffs))
+		copy(cp.RecentDiffs, src.RecentDiffs)
+	}
+	return &cp
+}

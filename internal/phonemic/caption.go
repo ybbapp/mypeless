@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/pion/webrtc/v4"
+	"github.com/ybbapp/mypeless/internal/domain"
 )
 
 const captionRunes = 1500
@@ -20,8 +21,9 @@ type CaptionUpdate struct {
 	AIModel       string `json:"aiModel,omitempty"`
 	AIProvider    string `json:"aiProvider,omitempty"`
 	STTModel      string `json:"sttModel,omitempty"`
-	AutoPolish    bool   `json:"autoPolish,omitempty"`
-	CanSkipPolish bool   `json:"canSkipPolish"`
+	AutoPolish    bool                   `json:"autoPolish,omitempty"`
+	CanSkipPolish bool                   `json:"canSkipPolish"`
+	Canvas        *domain.SubtitleCanvas `json:"canvas,omitempty"`
 }
 
 func (s *Service) SendCaption(update CaptionUpdate) error {

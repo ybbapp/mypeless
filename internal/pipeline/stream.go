@@ -59,8 +59,10 @@ func (c *Controller) startDictationStream(rec *recordingSession, engine domain.S
 			if strings.TrimSpace(partial.Text) == "" {
 				return
 			}
+			var canvasTarget *canvasSession
+			var canvasText string
+			var canvasNow time.Time
 			c.mu.Lock()
-			defer c.mu.Unlock()
 			if c.rec == rec && !rec.cancelled && ctx.Err() == nil {
 				changed := partial.Text != rec.partial.Text
 				if changed {
@@ -71,11 +73,24 @@ func (c *Controller) startDictationStream(rec *recordingSession, engine domain.S
 				if language := strings.TrimSpace(partial.Language); language != "" {
 					rec.partial.Language = language
 				}
-				if changed && rec.live != nil && !rec.stopping {
-					c.applyPartialLocked(rec)
-					c.publishLocked()
-					rec.live.notify()
+				if changed && !rec.stopping {
+					if rec.canvas != nil {
+						canvasTarget = rec.canvas
+						canvasText = partial.Text
+						canvasNow = c.now()
+						if language := strings.TrimSpace(partial.Language); language != "" {
+							c.snapshot.Capsule.Language = language
+						}
+					} else if rec.live != nil {
+						c.applyPartialLocked(rec)
+						c.publishLocked()
+						rec.live.notify()
+					}
 				}
+			}
+			c.mu.Unlock()
+			if canvasTarget != nil {
+				canvasTarget.onPartial(canvasText, canvasNow)
 			}
 		})
 		stream.mu.Lock()
@@ -173,6 +188,12 @@ func (s *dictationStream) finish(ctx context.Context, buf domain.AudioBuffer) (d
 }
 
 func (c *Controller) applyPartialLocked(rec *recordingSession) {
+	if rec.canvas != nil {
+		if rec.partial.Language != "" {
+			c.snapshot.Capsule.Language = rec.partial.Language
+		}
+		return
+	}
 	if rec.partial.Text != "" {
 		c.snapshot.Capsule.PartialText = rec.partial.Text
 		if live := rec.live; live != nil && live.draft != "" {

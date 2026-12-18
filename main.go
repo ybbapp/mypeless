@@ -15,6 +15,7 @@ import (
 	"github.com/ybbapp/mypeless/internal/agentcli"
 	"github.com/ybbapp/mypeless/internal/audio"
 	"github.com/ybbapp/mypeless/internal/buildinfo"
+	"github.com/ybbapp/mypeless/internal/canvas"
 	"github.com/ybbapp/mypeless/internal/cli"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/hotkey"
@@ -172,6 +173,11 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 			omlxMgr.Close()
 		}
 	}()
+	llmClient := llm.NewOpenAIClient(secrets, llm.WithOMLXMode(func(ctx context.Context) string {
+		current, _ := store.LoadSettings(ctx)
+		return current.STT.OMLXMode
+	}))
+	canvasPool := canvas.NewCodexPool(canvas.CodexConfig{FindBinary: agentcli.FindBinary})
 	ctrl := pipeline.NewController(pipeline.Deps{
 		Usage:          store,
 		Pricing:        agentRunner.PricingCatalog(),
@@ -183,10 +189,17 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		Hotkeys: hotkey.NewManager(),
 		Native:  bridge,
 		STT:     stt.NewRegistry(secrets, stt.WithOMLXManager(omlxMgr), stt.WithOmniManager(omniMgr), stt.WithOmniInstaller(omniInst)),
-		LLM: llm.NewOpenAIClient(secrets, llm.WithOMLXMode(func(ctx context.Context) string {
-			current, _ := store.LoadSettings(ctx)
-			return current.STT.OMLXMode
-		})),
+		LLM:     llmClient,
+		CanvasDriverProvider: func(driver domain.CanvasDriver, llmCfg domain.LLMConfig) canvas.DriverFactory {
+			return canvas.NewDriverFactory(canvas.FactoryConfig{
+				Driver:      driver,
+				CodexPool:   canvasPool,
+				LLMClient:   llmClient,
+				LLMConfig:   llmCfg,
+				FindBinary:  agentcli.FindBinary,
+				OnFallback:  func(from, to string, reason error) { log.Printf("live canvas driver fallback %s -> %s: %v", from, to, reason) },
+			})
+		},
 		SaveHistoryAudio: historyAudio.Save,
 		OnOpenAtLoginChanged: func(enabled bool) error {
 			return setOpenAtLogin(app, enabled)
@@ -268,6 +281,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	closeOMLXOnEarlyReturn = false
 	app.OnBeforeQuit(func(*mygo.QuitEvent) {
 		agentRunner.Cancel()
+		_ = canvasPool.Close()
 		omniMgr.Close()
 		omlxMgr.Close()
 		micMonitor.Stop()
@@ -305,6 +319,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		Omni:                 &omniServiceAdapter{inst: omniInst, mgr: omniMgr},
 		Profile:              profileSvc,
 		AgentCLI:             ui.NewAgentCLIAdapter(agentMgr, agentRunner),
+		CodexAvailable:       func() bool { return agentcli.FindBinary("codex") != "" },
 		CLIExecutable:        cliExecutable,
 		DiagnosticReport:     desktopCLI.DoctorJSON,
 		UsageSummary:         store.UsageSummary,
@@ -729,6 +744,7 @@ func streamPhoneCaptions(snapshots <-chan domain.AppSnapshot, phoneMic *phonemic
 			STTModel:      state.STTModel,
 			AutoPolish:    snapshot.Settings.AutoPolish,
 			CanSkipPolish: state.CanSkipPolish,
+			Canvas:        state.Canvas,
 		}
 		trials.capsule(update)
 	}

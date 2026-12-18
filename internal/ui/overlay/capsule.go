@@ -281,7 +281,8 @@ func renderCapsuleListening(
 		return snapSig.Get().Capsule.Phase == domain.CapsuleListening
 	}
 	hasPartial := func() bool {
-		return strings.TrimSpace(snapSig.Get().Capsule.PartialText) != ""
+		cs := snapSig.Get().Capsule
+		return strings.TrimSpace(cs.PartialText) != "" || hasCanvasContent(cs.Canvas)
 	}
 
 	// Main control row.
@@ -360,43 +361,51 @@ func renderCapsuleListening(
 
 	// Smooth 3-line rolling live subtitle area when STT emits partial transcripts.
 	ui.Show(hasPartial, func() {
-		timeline, flash, fade := newRevisionTimeline()
-		active := ui.NewSignal(domain.LiveRevision{})
-		var lastSeen uint64
-		ui.Watch(func() domain.LiveRevision {
-			if revision := snapSig.Get().Capsule.LiveRevision; revision != nil {
-				return *revision
+		ui.DynamicOn(func() bool {
+			return snapSig.Get().Capsule.Canvas != nil
+		}, func(useCanvas bool) {
+			if useCanvas {
+				renderCanvasTranscriptPane(tr, snapSig, lang)
+				return
 			}
-			return domain.LiveRevision{}
-		}, func(revision, _ domain.LiveRevision) {
-			if revision.Revision == 0 {
-				timeline.Pause()
-				active.Set(domain.LiveRevision{})
-			} else if revision.Revision > lastSeen && revision.OldText != "" && revision.NewText != "" {
-				lastSeen = revision.Revision
-				active.Set(revision)
-				timeline.Restart()
-			}
-		})
-		renderCapsuleTranscriptPane(transcriptPaneSpec{
-			revisionLabel: func() string {
-				revision := active.Get()
-				if revision.Revision == 0 || fade.Get() <= 0 {
-					return ""
+			timeline, flash, fade := newRevisionTimeline()
+			active := ui.NewSignal(domain.LiveRevision{})
+			var lastSeen uint64
+			ui.Watch(func() domain.LiveRevision {
+				if revision := snapSig.Get().Capsule.LiveRevision; revision != nil {
+					return *revision
 				}
-				return tr.T(lang(), "capsule.liveRevised", revision.OldText, revision.NewText)
-			},
-			revisionOpacity: fade.Get,
-			highlight:       func() (string, float32) { return active.Get().NewText, flash.Get() },
-			tagText:         func() string { return tr.T(lang(), "capsule.liveTranscript") },
-			tagBg:           func() style.Color { return colorLiveTagBg },
-			tagBdr:          func() style.Color { return style.Transparent },
-			tagFg:           func() style.Color { return colorLiveTagText },
-			modelFn:         func() (string, bool) { return resolveCapsuleModelBadge(snapSig.Get()) },
-			textFn:          func() string { return snapSig.Get().Capsule.PartialText },
-			textCol:         func() style.Color { return style.Palette.Text },
-			oldCol:          func() style.Color { return colorTranscriptOld },
-			revealLive:      func() bool { return snapSig.Get().Capsule.Phase == domain.CapsuleListening },
+				return domain.LiveRevision{}
+			}, func(revision, _ domain.LiveRevision) {
+				if revision.Revision == 0 {
+					timeline.Pause()
+					active.Set(domain.LiveRevision{})
+				} else if revision.Revision > lastSeen && revision.OldText != "" && revision.NewText != "" {
+					lastSeen = revision.Revision
+					active.Set(revision)
+					timeline.Restart()
+				}
+			})
+			renderCapsuleTranscriptPane(transcriptPaneSpec{
+				revisionLabel: func() string {
+					revision := active.Get()
+					if revision.Revision == 0 || fade.Get() <= 0 {
+						return ""
+					}
+					return tr.T(lang(), "capsule.liveRevised", revision.OldText, revision.NewText)
+				},
+				revisionOpacity: fade.Get,
+				highlight:       func() (string, float32) { return active.Get().NewText, flash.Get() },
+				tagText:         func() string { return tr.T(lang(), "capsule.liveTranscript") },
+				tagBg:           func() style.Color { return colorLiveTagBg },
+				tagBdr:          func() style.Color { return style.Transparent },
+				tagFg:           func() style.Color { return colorLiveTagText },
+				modelFn:         func() (string, bool) { return resolveCapsuleModelBadge(snapSig.Get()) },
+				textFn:          func() string { return snapSig.Get().Capsule.PartialText },
+				textCol:         func() style.Color { return style.Palette.Text },
+				oldCol:          func() style.Color { return colorTranscriptOld },
+				revealLive:      func() bool { return snapSig.Get().Capsule.Phase == domain.CapsuleListening },
+			})
 		})
 	})
 }
@@ -408,7 +417,8 @@ func renderCapsuleTranscribing(
 	onCancel func(),
 ) {
 	hasPartial := func() bool {
-		return strings.TrimSpace(snapSig.Get().Capsule.PartialText) != ""
+		cs := snapSig.Get().Capsule
+		return strings.TrimSpace(cs.PartialText) != "" || hasCanvasContent(cs.Canvas)
 	}
 
 	ui.Row().Style(
@@ -449,15 +459,23 @@ func renderCapsuleTranscribing(
 
 	// Preserve any live transcript while finalizing transcription to avoid flicker.
 	ui.Show(hasPartial, func() {
-		renderCapsuleTranscriptPane(transcriptPaneSpec{
-			tagText: func() string { return tr.T(lang(), "capsule.liveTranscript") },
-			tagBg:   func() style.Color { return colorChipBg },
-			tagBdr:  func() style.Color { return colorChipBorder },
-			tagFg:   func() style.Color { return style.Palette.TextMuted },
-			modelFn: func() (string, bool) { return resolveCapsuleModelBadge(snapSig.Get()) },
-			textFn:  func() string { return snapSig.Get().Capsule.PartialText },
-			textCol: func() style.Color { return colorTextSoft },
-			oldCol:  func() style.Color { return colorTranscriptSoftOld },
+		ui.DynamicOn(func() bool {
+			return snapSig.Get().Capsule.Canvas != nil
+		}, func(useCanvas bool) {
+			if useCanvas {
+				renderCanvasTranscriptPane(tr, snapSig, lang)
+				return
+			}
+			renderCapsuleTranscriptPane(transcriptPaneSpec{
+				tagText: func() string { return tr.T(lang(), "capsule.liveTranscript") },
+				tagBg:   func() style.Color { return colorChipBg },
+				tagBdr:  func() style.Color { return colorChipBorder },
+				tagFg:   func() style.Color { return style.Palette.TextMuted },
+				modelFn: func() (string, bool) { return resolveCapsuleModelBadge(snapSig.Get()) },
+				textFn:  func() string { return snapSig.Get().Capsule.PartialText },
+				textCol: func() style.Color { return colorTextSoft },
+				oldCol:  func() style.Color { return colorTranscriptSoftOld },
+			})
 		})
 	})
 }
@@ -480,7 +498,7 @@ func renderCapsulePolishing(
 	}
 	hasBody := func() bool {
 		cs := snapSig.Get().Capsule
-		return strings.TrimSpace(cs.PolishedText) != "" || strings.TrimSpace(cs.PartialText) != ""
+		return strings.TrimSpace(cs.PolishedText) != "" || strings.TrimSpace(cs.PartialText) != "" || hasCanvasContent(cs.Canvas)
 	}
 
 	ui.Row().Style(
@@ -577,72 +595,80 @@ func renderCapsulePolishing(
 	// Show raw draft before the first AI token arrives, then switch smoothly to
 	// streaming polished/translated text with a breathing caret.
 	ui.Show(hasBody, func() {
-		renderCapsuleTranscriptPane(transcriptPaneSpec{
-			tagText: func() string {
-				if isStreaming() {
-					if isTranslate() {
-						return tr.T(lang(), "capsule.aiTranslateTag")
+		ui.DynamicOn(func() bool {
+			return snapSig.Get().Capsule.Canvas != nil
+		}, func(useCanvas bool) {
+			if useCanvas {
+				renderCanvasTranscriptPane(tr, snapSig, lang)
+				return
+			}
+			renderCapsuleTranscriptPane(transcriptPaneSpec{
+				tagText: func() string {
+					if isStreaming() {
+						if isTranslate() {
+							return tr.T(lang(), "capsule.aiTranslateTag")
+						}
+						return tr.T(lang(), "capsule.aiPolishTag")
 					}
-					return tr.T(lang(), "capsule.aiPolishTag")
-				}
-				return tr.T(lang(), "capsule.polishDraft")
-			},
-			tagBg: func() style.Color {
-				if isStreaming() {
-					if isTranslate() {
-						return colorTranslateTagBg
+					return tr.T(lang(), "capsule.polishDraft")
+				},
+				tagBg: func() style.Color {
+					if isStreaming() {
+						if isTranslate() {
+							return colorTranslateTagBg
+						}
+						return colorAIStreamTagBg
 					}
-					return colorAIStreamTagBg
-				}
-				return colorDraftTagBg
-			},
-			tagBdr: func() style.Color {
-				if isStreaming() {
-					if isTranslate() {
-						return colorTranslateTagBdr
+					return colorDraftTagBg
+				},
+				tagBdr: func() style.Color {
+					if isStreaming() {
+						if isTranslate() {
+							return colorTranslateTagBdr
+						}
+						return colorAIStreamTagBdr
 					}
-					return colorAIStreamTagBdr
-				}
-				return colorDraftTagBdr
-			},
-			tagFg: func() style.Color {
-				if isStreaming() {
+					return colorDraftTagBdr
+				},
+				tagFg: func() style.Color {
+					if isStreaming() {
+						if isTranslate() {
+							return colorTranslateTagFg
+						}
+						return colorAIStreamTagFg
+					}
+					return colorDraftTagText
+				},
+				tagSparkle: isStreaming,
+				modelFn:    func() (string, bool) { return resolveCapsuleModelBadge(snapSig.Get()) },
+				textFn: func() string {
+					cs := snapSig.Get().Capsule
+					if strings.TrimSpace(cs.PolishedText) != "" {
+						return cs.PolishedText
+					}
+					return cs.PartialText
+				},
+				textCol: func() style.Color {
+					if isStreaming() {
+						return style.Palette.Text
+					}
+					return colorTextSoft
+				},
+				oldCol: func() style.Color {
+					if isStreaming() {
+						return colorTranscriptOld
+					}
+					return colorTranscriptSoftOld
+				},
+				showCursor: isStreaming,
+				revealLive: isStreaming,
+				cursorCol: func() style.Color {
 					if isTranslate() {
 						return colorTranslateTagFg
 					}
-					return colorAIStreamTagFg
-				}
-				return colorDraftTagText
-			},
-			tagSparkle: isStreaming,
-			modelFn:    func() (string, bool) { return resolveCapsuleModelBadge(snapSig.Get()) },
-			textFn: func() string {
-				cs := snapSig.Get().Capsule
-				if strings.TrimSpace(cs.PolishedText) != "" {
-					return cs.PolishedText
-				}
-				return cs.PartialText
-			},
-			textCol: func() style.Color {
-				if isStreaming() {
-					return style.Palette.Text
-				}
-				return colorTextSoft
-			},
-			oldCol: func() style.Color {
-				if isStreaming() {
-					return colorTranscriptOld
-				}
-				return colorTranscriptSoftOld
-			},
-			showCursor: isStreaming,
-			revealLive: isStreaming,
-			cursorCol: func() style.Color {
-				if isTranslate() {
-					return colorTranslateTagFg
-				}
-				return colorPolishAccent
-			},
+					return colorPolishAccent
+				},
+			})
 		})
 	})
 }

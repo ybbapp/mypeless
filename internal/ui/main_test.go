@@ -821,6 +821,8 @@ func TestSettingsUpdateCredentialsAndModels(t *testing.T) {
 	waitFor(t, tt, "models listed", func() bool {
 		return tt.HasText("gpt-4.1") && tt.HasText("claude-sonnet-4")
 	})
+	tt.Scroll(mygoui.Point{X: 600, Y: 400}, 0, 240)
+	tt.Advance(200 * time.Millisecond)
 	if err := tt.Click("gpt-4.1"); err != nil {
 		t.Fatal(err)
 	}
