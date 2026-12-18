@@ -14,6 +14,7 @@ import (
 
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/agentcli"
+	"github.com/ybbapp/mypeless/internal/codexrpc"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 	"github.com/ybbapp/mypeless/internal/phonemic"
@@ -346,8 +347,9 @@ type MainViewOptions struct {
 	Omni                  OmniService
 	Profile               ProfileService
 	AgentCLI              AgentCLIService
-	CodexAvailable        func() bool // optional probe for local codex binary
-	CLIExecutable         string      // optional desktop CLI for agent-assisted diagnostics
+	CodexAvailable        func() bool                                         // optional probe for local codex binary
+	CodexCatalog          func(context.Context) (codexrpc.ModelCatalog, error) // optional probe for local Codex text models & smart selection
+	CLIExecutable         string                                              // optional desktop CLI for agent-assisted diagnostics
 	DiagnosticReport      func(context.Context, domain.Language) string
 	UsageSummary          func(context.Context, time.Time, int) (domain.UsageSummary, error)
 	WatchAudioDevices     func(ctx context.Context) <-chan struct{}

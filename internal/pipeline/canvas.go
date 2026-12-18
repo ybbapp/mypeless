@@ -134,7 +134,7 @@ func (c *Controller) canvasPromptInput(target domain.ActiveAppContext, settings 
 }
 
 func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession) bool {
-	if rec.mode != domain.HotkeyPTT || !rec.settings.AutoPolish || !rec.settings.LiveCanvas {
+	if rec.mode != domain.HotkeyPTT || !rec.settings.AutoPolish || !rec.settings.LiveCanvasEnabled() {
 		return false
 	}
 	factory := c.canvasDriverFactoryFor(rec.settings)
@@ -145,7 +145,7 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 	matcher, vocabHash := c.canvasVocabMatcher()
 	promptIn, scene := c.canvasPromptInput(rec.target, rec.settings, matcher.Words())
 	ep := modelEndpoint(rec.settings.LLM)
-	llmKey := ep[0] + "|" + ep[1] + "|" + effectiveLLMModel(rec.settings.LLM)
+	llmKey := ep[0] + "|" + ep[1] + "|" + effectiveLLMModel(rec.settings.LLM) + "|" + strings.TrimSpace(rec.settings.LLM.ReasoningEffort)
 	key := canvasContextKey{
 		bundleID:  strings.TrimSpace(rec.target.BundleID),
 		language:  strings.TrimSpace(rec.settings.STT.Language),

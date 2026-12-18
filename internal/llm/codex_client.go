@@ -25,16 +25,16 @@ func NewCodexClient(pool *codexrpc.CodexPool) *CodexClient {
 }
 
 // Polish cleans up transcribed text using the resolved scene and context.
-func (c *CodexClient) Polish(ctx context.Context, _ domain.LLMConfig, request domain.PolishRequest) (string, error) {
-	return c.polish(ctx, request, nil)
+func (c *CodexClient) Polish(ctx context.Context, cfg domain.LLMConfig, request domain.PolishRequest) (string, error) {
+	return c.polish(ctx, cfg, request, nil)
 }
 
 // PolishStream cleans up transcribed text with true token-by-token streaming deltas.
-func (c *CodexClient) PolishStream(ctx context.Context, _ domain.LLMConfig, request domain.PolishRequest, onDelta func(string)) (string, error) {
-	return c.polish(ctx, request, onDelta)
+func (c *CodexClient) PolishStream(ctx context.Context, cfg domain.LLMConfig, request domain.PolishRequest, onDelta func(string)) (string, error) {
+	return c.polish(ctx, cfg, request, onDelta)
 }
 
-func (c *CodexClient) polish(ctx context.Context, request domain.PolishRequest, onDelta func(string)) (string, error) {
+func (c *CodexClient) polish(ctx context.Context, cfg domain.LLMConfig, request domain.PolishRequest, onDelta func(string)) (string, error) {
 	sysPrompt, userPrompt := scenes.BuildPolishPrompt(request)
 	if emit := onDelta; emit != nil && !strings.ContainsAny(request.Text, "【】") {
 		onDelta = func(chunk string) {
@@ -43,73 +43,109 @@ func (c *CodexClient) polish(ctx context.Context, request domain.PolishRequest, 
 			}
 		}
 	}
-	text, err := c.runText(ctx, sysPrompt, userPrompt, onDelta)
+	text, err := c.runText(ctx, cfg, sysPrompt, userPrompt, onDelta)
 	return domain.StripPolishMarkers(request.Text, text), err
 }
 
 // Translate translates text into request.TargetLanguage.
-func (c *CodexClient) Translate(ctx context.Context, _ domain.LLMConfig, request domain.TranslateRequest) (string, error) {
-	return c.translate(ctx, request, nil)
+func (c *CodexClient) Translate(ctx context.Context, cfg domain.LLMConfig, request domain.TranslateRequest) (string, error) {
+	return c.translate(ctx, cfg, request, nil)
 }
 
 // TranslateStream translates text with true token-by-token streaming deltas.
-func (c *CodexClient) TranslateStream(ctx context.Context, _ domain.LLMConfig, request domain.TranslateRequest, onDelta func(string)) (string, error) {
-	return c.translate(ctx, request, onDelta)
+func (c *CodexClient) TranslateStream(ctx context.Context, cfg domain.LLMConfig, request domain.TranslateRequest, onDelta func(string)) (string, error) {
+	return c.translate(ctx, cfg, request, onDelta)
 }
 
-func (c *CodexClient) translate(ctx context.Context, request domain.TranslateRequest, onDelta func(string)) (string, error) {
+func (c *CodexClient) translate(ctx context.Context, cfg domain.LLMConfig, request domain.TranslateRequest, onDelta func(string)) (string, error) {
 	sysPrompt, userPrompt, err := buildTranslatePrompt(request)
 	if err != nil {
 		return "", err
 	}
-	return c.runText(ctx, sysPrompt, userPrompt, onDelta)
+	return c.runText(ctx, cfg, sysPrompt, userPrompt, onDelta)
 }
 
 // Complete runs a general non-streaming text completion over an isolated thread.
-func (c *CodexClient) Complete(ctx context.Context, _ domain.LLMConfig, request domain.CompletionRequest) (string, error) {
+func (c *CodexClient) Complete(ctx context.Context, cfg domain.LLMConfig, request domain.CompletionRequest) (string, error) {
 	sysPrompt, userPrompt, err := buildCompletionPrompt(request)
 	if err != nil {
 		return "", err
 	}
-	return c.runText(ctx, sysPrompt, userPrompt, nil)
+	return c.runText(ctx, cfg, sysPrompt, userPrompt, nil)
 }
 
 // TestConnection verifies binary presence, authentication, and strict isolation
 // by opening an empty-tool isolated thread and running a minimal turn.
-func (c *CodexClient) TestConnection(ctx context.Context, _ domain.LLMConfig) error {
-	_, err := c.runText(ctx, "Reply with OK.", "Reply with OK.", nil)
+func (c *CodexClient) TestConnection(ctx context.Context, cfg domain.LLMConfig) error {
+	_, err := c.runText(ctx, cfg, "Reply with OK.", "Reply with OK.", nil)
 	return err
 }
 
-// ListModels probes the local Codex app-server and returns its auto-selected model
-// without triggering an inference turn.
-func (c *CodexClient) ListModels(ctx context.Context, _ domain.LLMConfig) ([]string, error) {
-	if c == nil || c.pool == nil {
-		return nil, codexrpc.ErrCodexUnavailable
-	}
-	callCtx, cancel := withDefaultTimeout(ctx, defaultNonStreamTimeout)
-	defer cancel()
-	model, err := c.pool.ProbeModel(callCtx)
+// ListModels probes the local Codex app-server and returns its filtered
+// text-capable models (with the active/recommended model first) without
+// triggering an inference turn.
+func (c *CodexClient) ListModels(ctx context.Context, cfg domain.LLMConfig) ([]string, error) {
+	cat, err := c.ProbeCatalog(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
-	model = strings.TrimSpace(model)
-	if model == "" {
+	out := make([]string, 0, len(cat.Models)+1)
+	seen := make(map[string]bool, len(cat.Models)+1)
+	if sel := strings.TrimSpace(cat.SelectedModel); sel != "" {
+		out = append(out, sel)
+		seen[strings.ToLower(sel)] = true
+	}
+	for _, m := range cat.Models {
+		id := strings.TrimSpace(m.ID)
+		if id == "" || seen[strings.ToLower(id)] {
+			continue
+		}
+		seen[strings.ToLower(id)] = true
+		out = append(out, id)
+	}
+	if len(out) == 0 {
 		return nil, nil
 	}
-	return []string{model}, nil
+	return out, nil
 }
 
-func (c *CodexClient) runText(ctx context.Context, baseInstructions, prompt string, onDelta func(string)) (string, error) {
+// ProbeCatalog returns the filtered text-capable Codex model catalog evaluated
+// against optional explicit Model/ReasoningEffort overrides in cfg.
+func (c *CodexClient) ProbeCatalog(ctx context.Context, cfg domain.LLMConfig) (codexrpc.ModelCatalog, error) {
+	if c == nil || c.pool == nil {
+		return codexrpc.ModelCatalog{}, codexrpc.ErrCodexUnavailable
+	}
+	callCtx, cancel := withDefaultTimeout(ctx, defaultNonStreamTimeout)
+	defer cancel()
+	model, effort := codexOverrides(cfg)
+	return c.pool.ProbeCatalogWith(callCtx, model, effort)
+}
+
+func codexOverrides(cfg domain.LLMConfig) (model, effort string) {
+	model = strings.TrimSpace(cfg.Model)
+	if strings.EqualFold(model, string(domain.LLMCodex)) {
+		model = ""
+	}
+	effort = strings.TrimSpace(cfg.ReasoningEffort)
+	if strings.EqualFold(effort, "auto") {
+		effort = ""
+	}
+	return model, effort
+}
+
+func (c *CodexClient) runText(ctx context.Context, cfg domain.LLMConfig, baseInstructions, prompt string, onDelta func(string)) (string, error) {
 	if c == nil || c.pool == nil {
 		return "", codexrpc.ErrCodexUnavailable
 	}
 	callCtx, cancel := withDefaultTimeout(ctx, defaultNonStreamTimeout)
 	defer cancel()
 
+	model, effort := codexOverrides(cfg)
 	thread, err := c.pool.OpenThread(callCtx, codexrpc.ThreadInit{
 		BaseInstructions: baseInstructions,
 		Tools:            []codexrpc.ToolSpec{}, // hard no-tools guarantee
+		Model:            model,
+		ReasoningEffort:  effort,
 	})
 	if err != nil {
 		return "", err

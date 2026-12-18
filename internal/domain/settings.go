@@ -125,11 +125,12 @@ const (
 // Codex app-server backend when Provider is LLMCodex. CredentialKey names an
 // item in SecretStore and may be empty for a local endpoint.
 type LLMConfig struct {
-	Provider      string `json:"provider"`
-	BaseURL       string `json:"baseUrl"`
-	Model         string `json:"model"`
-	CachedModel   string `json:"cachedModel,omitempty"`
-	CredentialKey string `json:"credentialKey,omitempty"`
+	Provider        string `json:"provider"`
+	BaseURL         string `json:"baseUrl"`
+	Model           string `json:"model"`
+	CachedModel     string `json:"cachedModel,omitempty"`
+	ReasoningEffort string `json:"reasoningEffort,omitempty"`
+	CredentialKey   string `json:"credentialKey,omitempty"`
 }
 
 // IsCodex reports whether this LLM config selects the local Codex provider.
@@ -174,9 +175,10 @@ type Settings struct {
 	AudioDeviceID         string                   `json:"audioDeviceId,omitempty"`
 	PhoneMicID            string                   `json:"phoneMicId,omitempty"`
 	MaxRecordingDuration  time.Duration            `json:"maxRecordingDuration"` // zero chooses the provider default; JSON nanoseconds
-	AutoPolish            bool                     `json:"autoPolish"`
-	LiveCanvas            bool                     `json:"liveCanvas,omitempty"`
-	LiveCanvasDriver      CanvasDriver             `json:"liveCanvasDriver,omitempty"` // Deprecated: ignored; live canvas follows LLM.Provider.
+	AutoPolish             bool                     `json:"autoPolish"`
+	LiveCanvas             bool                     `json:"liveCanvas,omitempty"`
+	CodexDisableLiveCanvas bool                     `json:"codexDisableLiveCanvas,omitempty"`
+	LiveCanvasDriver       CanvasDriver             `json:"liveCanvasDriver,omitempty"` // Deprecated: ignored; live canvas follows LLM.Provider.
 	DisablePolishFastPath bool                     `json:"disablePolishFastPath,omitempty"` // false enables short-text fast-path skipping AI polish
 	PolishMinChars        int                      `json:"polishMinChars,omitempty"`        // 0 uses DefaultPolishMinChars (20); <0 disables length-based skip (always polish)
 	AutoStopOnSilence     bool                     `json:"autoStopOnSilence,omitempty"`     // false (default) waits for manual stop; true auto-finishes after speech pause
@@ -200,6 +202,16 @@ type Settings struct {
 // DefaultPolishMinChars is the default minimum character count required before
 // AI polish runs. Shorter utterances skip AI polish directly to avoid latency.
 const DefaultPolishMinChars = 20
+
+// LiveCanvasEnabled reports whether live subtitle calibration should run for
+// the active AI service. Codex enables it by default unless explicitly opted
+// out via CodexDisableLiveCanvas; third-party providers opt in via LiveCanvas.
+func (s Settings) LiveCanvasEnabled() bool {
+	if s.LLM.IsCodex() {
+		return !s.CodexDisableLiveCanvas
+	}
+	return s.LiveCanvas
+}
 
 // EffectivePolishMinChars returns the resolved minimum character threshold for
 // AI polish. 0 means never skip based on length (always run AI polish).

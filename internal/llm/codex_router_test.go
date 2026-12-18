@@ -27,6 +27,7 @@ func TestHelperFakeCodexLLM(t *testing.T) {
 	}
 	reader := bufio.NewReader(os.Stdin)
 	seq := 0
+	var lastThreadModel, lastTurnEffort string
 	for {
 		line, err := reader.ReadBytes('\n')
 		if err != nil {
@@ -47,7 +48,9 @@ func TestHelperFakeCodexLLM(t *testing.T) {
 				"id":      id,
 				"result": map[string]any{
 					"data": []map[string]any{
-						{"id": "codex-mini", "supportedReasoningEfforts": []map[string]any{{"reasoningEffort": "none"}}},
+						{"id": "whisper-1", "inputModalities": []string{"audio"}, "outputModalities": []string{"text"}},
+						{"id": "codex-mini", "supportedReasoningEfforts": []map[string]any{{"reasoningEffort": "none"}, {"reasoningEffort": "low"}, {"reasoningEffort": "medium"}}},
+						{"id": "custom-alt", "supportedReasoningEfforts": []map[string]any{{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}}},
 					},
 				},
 			})
@@ -58,13 +61,18 @@ func TestHelperFakeCodexLLM(t *testing.T) {
 				write(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32600, "message": "tools must be empty"}})
 				return
 			}
+			lastThreadModel, _ = params["model"].(string)
+			respModel := lastThreadModel
+			if respModel == "" {
+				respModel = "codex-mini"
+			}
 			seq++
 			write(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      id,
 				"result": map[string]any{
 					"thread":               map[string]any{"id": fmt.Sprintf("t-%d", seq)},
-					"model":                "codex-mini",
+					"model":                respModel,
 					"isolatedDynamicTools": true,
 					"instructionSources":   []string{},
 				},
@@ -72,8 +80,13 @@ func TestHelperFakeCodexLLM(t *testing.T) {
 		case "turn/start":
 			params, _ := req["params"].(map[string]any)
 			tid, _ := params["threadId"].(string)
+			lastTurnEffort, _ = params["effort"].(string)
 			write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
-			for _, delta := range []string{"<thi", "nk>secret</think>", "【Hel", "lo】 World"} {
+			reply := "【Hello】 World"
+			if lastThreadModel != "" && strings.Contains(fmt.Sprint(params["input"]), "meta") {
+				reply = lastThreadModel + "|" + lastTurnEffort
+			}
+			for _, delta := range []string{"<thi", "nk>secret</think>", reply} {
 				write(map[string]any{
 					"jsonrpc": "2.0",
 					"method":  "item/agentMessage/delta",
@@ -148,8 +161,34 @@ func TestCodexClientStreamsAndFiltersThinkingAndMarkers(t *testing.T) {
 	}
 
 	models, err := client.ListModels(t.Context(), cfg)
-	if err != nil || len(models) != 1 || models[0] != "codex-mini" {
+	if err != nil || len(models) != 2 || models[0] != "codex-mini" || models[1] != "custom-alt" {
 		t.Fatalf("ListModels = %v, err = %v", models, err)
+	}
+
+	// Explicit model and effort overrides are forwarded cleanly.
+	overrideCfg := domain.LLMConfig{
+		Provider:        string(domain.LLMCodex),
+		Model:           "custom-alt",
+		ReasoningEffort: "medium",
+	}
+	gotMeta, err := client.Complete(t.Context(), overrideCfg, domain.CompletionRequest{
+		Messages: []domain.CompletionMessage{{Role: domain.CompletionRoleUser, Text: "meta"}},
+	})
+	if err != nil || gotMeta != "custom-alt|medium" {
+		t.Fatalf("override Complete = %q, err = %v (want custom-alt|medium)", gotMeta, err)
+	}
+
+	// Placeholder "codex" model and "auto" effort fall back to smart auto-selection.
+	placeholderCfg := domain.LLMConfig{
+		Provider:        string(domain.LLMCodex),
+		Model:           "codex",
+		ReasoningEffort: "auto",
+	}
+	gotAuto, err := client.Complete(t.Context(), placeholderCfg, domain.CompletionRequest{
+		Messages: []domain.CompletionMessage{{Role: domain.CompletionRoleUser, Text: "meta"}},
+	})
+	if err != nil || gotAuto != "codex-mini|none" {
+		t.Fatalf("placeholder Complete = %q, err = %v (want codex-mini|none)", gotAuto, err)
 	}
 }
 

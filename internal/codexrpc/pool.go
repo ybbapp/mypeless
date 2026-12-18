@@ -97,6 +97,30 @@ type ThreadInit struct {
 	BaseInstructions      string
 	DeveloperInstructions string
 	Tools                 []ToolSpec
+	Model                 string // optional explicit model override; empty uses smart auto-selection
+	ReasoningEffort       string // optional explicit reasoning effort override; empty uses smart auto-selection
+}
+
+// ModelOption describes one text-capable model returned by Codex model/list.
+type ModelOption struct {
+	ID                     string   `json:"id"`
+	DisplayName            string   `json:"displayName,omitempty"`
+	Description            string   `json:"description,omitempty"`
+	DefaultReasoningEffort string   `json:"defaultReasoningEffort,omitempty"`
+	SupportedEfforts       []string `json:"supportedEfforts,omitempty"`
+	IsDefault              bool     `json:"isDefault,omitempty"`
+	Hidden                 bool     `json:"hidden,omitempty"`
+	InputModalities        []string `json:"inputModalities,omitempty"`
+	OutputModalities       []string `json:"outputModalities,omitempty"`
+}
+
+// ModelCatalog summarizes the probed Codex model/list catalog and active selection.
+type ModelCatalog struct {
+	Models              []ModelOption `json:"models,omitempty"`
+	SelectedModel       string        `json:"selectedModel,omitempty"`
+	SelectedDisplayName string        `json:"selectedDisplayName,omitempty"`
+	SelectedEffort      string        `json:"selectedEffort,omitempty"`
+	AutoSelected        bool          `json:"autoSelected,omitempty"`
 }
 
 // TextTurnResult summarizes one streaming or non-streaming text-only turn.
@@ -184,13 +208,39 @@ func (e *rpcError) Error() string {
 	return fmt.Sprintf("rpc error %d: %s", e.Code, e.Message)
 }
 
-type codexModelInfo struct {
-	ID                        string `json:"id"`
-	Model                     string `json:"model"`
-	DefaultReasoningEffort    string `json:"defaultReasoningEffort"`
-	SupportedReasoningEfforts []struct {
+type codexReasoningEffort struct {
+	ReasoningEffort string `json:"reasoningEffort"`
+}
+
+func (e *codexReasoningEffort) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		e.ReasoningEffort = s
+		return nil
+	}
+	var obj struct {
 		ReasoningEffort string `json:"reasoningEffort"`
-	} `json:"supportedReasoningEfforts"`
+	}
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return err
+	}
+	e.ReasoningEffort = obj.ReasoningEffort
+	return nil
+}
+
+type codexModelInfo struct {
+	ID                        string                 `json:"id"`
+	Model                     string                 `json:"model"`
+	DisplayName               string                 `json:"displayName"`
+	Description               string                 `json:"description"`
+	IsDefault                 bool                   `json:"isDefault"`
+	Hidden                    bool                   `json:"hidden"`
+	DefaultReasoningEffort    string                 `json:"defaultReasoningEffort"`
+	SupportedReasoningEfforts []codexReasoningEffort `json:"supportedReasoningEfforts"`
+	InputModalities           []string               `json:"inputModalities"`
+	OutputModalities          []string               `json:"outputModalities"`
+	Modalities                []string               `json:"modalities"`
+	Capabilities              map[string]any         `json:"capabilities"`
 }
 
 type codexTokenCounts struct {
@@ -222,6 +272,8 @@ type codexProcess struct {
 
 	selectedModel  string
 	selectedEffort string
+	models         []ModelOption
+	catalog        ModelCatalog
 
 	doneOnce sync.Once
 	done     chan struct{}
@@ -459,53 +511,343 @@ func (p *codexProcess) call(ctx context.Context, method string, params any) (rpc
 	}
 }
 
-func (p *codexProcess) selectModelAndEffort(ctx context.Context, preferredModel string) (model, effort string, err error) {
+func (p *codexProcess) loadCatalog(ctx context.Context, preferredModel, preferredEffort string) (ModelCatalog, error) {
 	resp, err := p.call(ctx, "model/list", map[string]any{"includeHidden": true})
 	if err != nil {
-		return "", "", err
+		return ModelCatalog{}, err
 	}
 	if resp.Error != nil {
-		return "", "", resp.Error
+		return ModelCatalog{}, resp.Error
 	}
 	var decoded struct {
 		Data []codexModelInfo `json:"data"`
 	}
 	if err := json.Unmarshal(resp.Result, &decoded); err != nil {
-		return "", "", fmt.Errorf("decode model/list: %w", err)
+		return ModelCatalog{}, fmt.Errorf("decode model/list: %w", err)
 	}
-	if len(decoded.Data) == 0 {
-		return preferredModel, "", nil
-	}
-	var chosen codexModelInfo
-	found := false
-	if preferredModel != "" {
-		for _, m := range decoded.Data {
-			id := m.ID
-			if id == "" {
-				id = m.Model
+	options := filterTextModels(decoded.Data)
+	cat := selectFromCatalog(options, preferredModel, preferredEffort)
+	p.models = cat.Models
+	p.catalog = cat
+	return cat, nil
+}
+
+func filterTextModels(raw []codexModelInfo) []ModelOption {
+	seen := make(map[string]bool, len(raw))
+	out := make([]ModelOption, 0, len(raw))
+	for _, m := range raw {
+		if !isTextCapableModel(m) {
+			continue
+		}
+		id := strings.TrimSpace(m.ID)
+		if id == "" {
+			id = strings.TrimSpace(m.Model)
+		}
+		key := strings.ToLower(id)
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		efforts := make([]string, 0, len(m.SupportedReasoningEfforts))
+		seenEff := make(map[string]bool, len(m.SupportedReasoningEfforts))
+		for _, e := range m.SupportedReasoningEfforts {
+			eff := normalizeEffort(e.ReasoningEffort)
+			if eff != "" && !seenEff[eff] {
+				seenEff[eff] = true
+				efforts = append(efforts, eff)
 			}
-			if id == preferredModel {
-				chosen = m
-				found = true
-				break
+		}
+		out = append(out, ModelOption{
+			ID:                     id,
+			DisplayName:            FormatModelDisplayName(id, m.DisplayName),
+			Description:            strings.TrimSpace(m.Description),
+			DefaultReasoningEffort: normalizeEffort(m.DefaultReasoningEffort),
+			SupportedEfforts:       efforts,
+			IsDefault:              m.IsDefault,
+			Hidden:                 m.Hidden,
+			InputModalities:        normalizeModalities(m.InputModalities),
+			OutputModalities:       normalizeModalities(m.OutputModalities),
+		})
+	}
+	return out
+}
+
+func normalizeModalities(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, m := range in {
+		if s := strings.ToLower(strings.TrimSpace(m)); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func containsFold(list []string, target string) bool {
+	for _, item := range list {
+		if strings.EqualFold(strings.TrimSpace(item), target) {
+			return true
+		}
+	}
+	return false
+}
+
+var nonTextSubstrings = []string{
+	"text-embedding",
+	"embedding",
+	"embed-",
+	"whisper",
+	"transcribe",
+	"text-to-speech",
+	"dall-e",
+	"dalle",
+	"gpt-image",
+	"imagen",
+	"sora",
+	"audio-preview",
+	"gpt-audio",
+	"audio-only",
+	"image-gen",
+	"video-gen",
+	"moderation",
+	"rerank",
+}
+
+func hasNonTextToken(id string) bool {
+	low := strings.ToLower(strings.TrimSpace(id))
+	for _, sub := range nonTextSubstrings {
+		if strings.Contains(low, sub) {
+			return true
+		}
+	}
+	tokens := strings.FieldsFunc(low, func(r rune) bool {
+		return r == '-' || r == '_' || r == '/' || r == '.' || r == ':' || r == ' '
+	})
+	for _, tok := range tokens {
+		switch tok {
+		case "tts", "asr", "whisper", "sora", "dalle", "imagen", "realtime", "embedding", "embeddings", "rerank", "moderation", "transcribe", "clip":
+			return true
+		}
+	}
+	return false
+}
+
+func isTextCapableModel(m codexModelInfo) bool {
+	id := strings.TrimSpace(m.ID)
+	if id == "" {
+		id = strings.TrimSpace(m.Model)
+	}
+	if id == "" {
+		return false
+	}
+	outMods := normalizeModalities(m.OutputModalities)
+	allMods := normalizeModalities(m.Modalities)
+	inMods := normalizeModalities(m.InputModalities)
+	if len(outMods) > 0 {
+		if !containsFold(outMods, "text") {
+			return false
+		}
+	} else if len(allMods) > 0 {
+		if !containsFold(allMods, "text") {
+			return false
+		}
+	}
+	if len(inMods) > 0 && !containsFold(inMods, "text") {
+		return false
+	}
+	if len(m.Capabilities) > 0 {
+		textCap, hasTextCap := m.Capabilities["text"].(bool)
+		chatCap, hasChatCap := m.Capabilities["chat"].(bool)
+		if hasTextCap && !textCap {
+			return false
+		}
+		if !hasTextCap && hasChatCap && !chatCap {
+			return false
+		}
+	}
+	if hasNonTextToken(id) {
+		return false
+	}
+	if m.Model != "" && m.Model != id && hasNonTextToken(m.Model) {
+		return false
+	}
+	return true
+}
+
+// FormatModelDisplayName returns a clean human-readable label for a Codex model ID.
+func FormatModelDisplayName(id, displayName string) string {
+	id = strings.TrimSpace(id)
+	dn := strings.TrimSpace(displayName)
+	if dn != "" && !strings.EqualFold(dn, id) {
+		return dn
+	}
+	if id == "" {
+		return ""
+	}
+	// Prettify well-known OpenAI / GPT slugs gently without mangling custom proxy IDs.
+	low := strings.ToLower(id)
+	if strings.HasPrefix(low, "gpt-") || strings.HasPrefix(low, "o1") || strings.HasPrefix(low, "o3") || strings.HasPrefix(low, "o4") {
+		parts := strings.Split(id, "-")
+		out := make([]string, 0, len(parts))
+		for i, part := range parts {
+			lp := strings.ToLower(part)
+			switch lp {
+			case "gpt":
+				out = append(out, "GPT")
+			case "luna", "mini", "nano", "flash", "astra", "codex", "turbo", "pro", "fast", "spark", "lite", "max", "air":
+				out = append(out, strings.ToUpper(lp[:1])+lp[1:])
+			default:
+				// Join version directly onto GPT prefix: "GPT-6 Luna" instead of "GPT 6 Luna".
+				if i == 1 && len(out) == 1 && out[0] == "GPT" {
+					out[0] = "GPT-" + part
+				} else {
+					out = append(out, part)
+				}
+			}
+		}
+		return strings.Join(out, " ")
+	}
+	if dn != "" {
+		return dn
+	}
+	return id
+}
+
+func scoreModelOption(m ModelOption) int {
+	low := strings.ToLower(strings.TrimSpace(m.ID))
+	base := low
+	if idx := strings.LastIndexByte(base, '/'); idx >= 0 {
+		base = base[idx+1:]
+	}
+	score := 100
+	switch {
+	case base == "gpt-6-luna" || strings.HasPrefix(base, "gpt-6-luna-"):
+		score = 1200
+	case strings.Contains(base, "luna") && strings.Contains(base, "gpt-6"):
+		score = 1100
+	case strings.Contains(base, "luna"):
+		score = 1000
+		if strings.Contains(base, "mini") || strings.Contains(base, "flash") || strings.Contains(base, "fast") {
+			score += 50
+		}
+	case strings.HasPrefix(base, "gpt-6") && (strings.Contains(base, "mini") || strings.Contains(base, "nano") || strings.Contains(base, "flash")):
+		score = 880
+	case strings.HasPrefix(base, "gpt-5") && (strings.Contains(base, "mini") || strings.Contains(base, "nano") || strings.Contains(base, "flash")):
+		score = 850
+	case strings.HasPrefix(base, "gpt-6"):
+		score = 800
+		if strings.Contains(base, "pro") || strings.Contains(base, "heavy") {
+			score -= 80
+		}
+	case strings.HasPrefix(base, "gpt-5"):
+		score = 760
+		if strings.Contains(base, "pro") || strings.Contains(base, "heavy") {
+			score -= 80
+		} else if strings.Contains(base, "codex") {
+			score -= 30
+		}
+	case strings.Contains(base, "astra") || strings.Contains(base, "haiku") || strings.Contains(base, "flash"):
+		score = 720
+	case strings.Contains(base, "sonnet") || strings.HasPrefix(base, "gpt-4.1-mini") || strings.HasPrefix(base, "gpt-4o-mini"):
+		score = 680
+	case strings.HasPrefix(base, "gpt-4.1") || strings.HasPrefix(base, "gpt-4o"):
+		score = 640
+	case m.IsDefault:
+		score = 500
+	default:
+		if !m.Hidden {
+			score = 120
+		}
+	}
+	if m.IsDefault && score < 1200 {
+		score += 10
+	}
+	if !m.Hidden && score < 1000 {
+		score += 5
+	}
+	return score
+}
+
+func normalizeEffort(raw string) string {
+	return strings.ToLower(strings.TrimSpace(raw))
+}
+
+func selectEffort(m ModelOption, preferredEffort string) string {
+	pref := normalizeEffort(preferredEffort)
+	if pref != "" && pref != "auto" {
+		if len(m.SupportedEfforts) == 0 || slices.Contains(m.SupportedEfforts, pref) {
+			return pref
+		}
+	}
+	return pickLowestEffort(m.SupportedEfforts, m.DefaultReasoningEffort)
+}
+
+func selectFromCatalog(models []ModelOption, preferredModel, preferredEffort string) ModelCatalog {
+	prefModel := strings.TrimSpace(preferredModel)
+	if strings.EqualFold(prefModel, string(domain.LLMCodex)) {
+		prefModel = ""
+	}
+	prefEffort := normalizeEffort(preferredEffort)
+	if prefEffort == "auto" {
+		prefEffort = ""
+	}
+	if len(models) == 0 {
+		if prefModel == "" {
+			return ModelCatalog{}
+		}
+		return ModelCatalog{
+			SelectedModel:       prefModel,
+			SelectedDisplayName: FormatModelDisplayName(prefModel, ""),
+			SelectedEffort:      prefEffort,
+			AutoSelected:        false,
+		}
+	}
+
+	sorted := slices.Clone(models)
+	slices.SortStableFunc(sorted, func(a, b ModelOption) int {
+		sa, sb := scoreModelOption(a), scoreModelOption(b)
+		if sa != sb {
+			return sb - sa
+		}
+		if a.Hidden != b.Hidden {
+			if !a.Hidden {
+				return -1
+			}
+			return 1
+		}
+		if a.IsDefault != b.IsDefault {
+			if a.IsDefault {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
+
+	if prefModel != "" {
+		for _, m := range sorted {
+			if strings.EqualFold(m.ID, prefModel) {
+				return ModelCatalog{
+					Models:              sorted,
+					SelectedModel:       m.ID,
+					SelectedDisplayName: m.DisplayName,
+					SelectedEffort:      selectEffort(m, prefEffort),
+					AutoSelected:        false,
+				}
 			}
 		}
 	}
-	if !found {
-		chosen = decoded.Data[0]
+
+	chosen := sorted[0]
+	return ModelCatalog{
+		Models:              sorted,
+		SelectedModel:       chosen.ID,
+		SelectedDisplayName: chosen.DisplayName,
+		SelectedEffort:      selectEffort(chosen, prefEffort),
+		AutoSelected:        true,
 	}
-	modelID := chosen.ID
-	if modelID == "" {
-		modelID = chosen.Model
-	}
-	var efforts []string
-	for _, e := range chosen.SupportedReasoningEfforts {
-		if e.ReasoningEffort != "" {
-			efforts = append(efforts, e.ReasoningEffort)
-		}
-	}
-	effort = pickLowestEffort(efforts, chosen.DefaultReasoningEffort)
-	return modelID, effort, nil
 }
 
 func pickLowestEffort(supported []string, fallback string) string {
@@ -516,6 +858,9 @@ func pickLowestEffort(supported []string, fallback string) string {
 		if slices.Contains(supported, cand) {
 			return cand
 		}
+	}
+	if fallback != "" && slices.Contains(supported, fallback) {
+		return fallback
 	}
 	return supported[0]
 }
@@ -610,12 +955,33 @@ func (pool *CodexPool) HasProcess() bool {
 // ProbeModel ensures the persistent subprocess is initialized and returns the
 // automatically selected model ID from model/list without starting a turn.
 func (pool *CodexPool) ProbeModel(ctx context.Context) (string, error) {
-	proc, err := pool.ensureProcess(ctx)
+	cat, err := pool.ProbeCatalog(ctx)
 	if err != nil {
 		return "", err
 	}
+	return cat.SelectedModel, nil
+}
+
+// ProbeCatalog ensures the persistent subprocess is initialized and returns the
+// filtered text-capable model catalog plus smart auto-selection metadata without
+// starting an inference turn.
+func (pool *CodexPool) ProbeCatalog(ctx context.Context) (ModelCatalog, error) {
+	return pool.ProbeCatalogWith(ctx, "", "")
+}
+
+// ProbeCatalogWith evaluates model and effort selection against optional explicit
+// overrides using the probed text-capable model catalog.
+func (pool *CodexPool) ProbeCatalogWith(ctx context.Context, preferredModel, preferredEffort string) (ModelCatalog, error) {
+	proc, err := pool.ensureProcess(ctx)
+	if err != nil {
+		return ModelCatalog{}, err
+	}
 	pool.touchIdle()
-	return proc.selectedModel, nil
+	prefModel := strings.TrimSpace(preferredModel)
+	if prefModel == "" {
+		prefModel = strings.TrimSpace(pool.cfg.PreferredModel)
+	}
+	return selectFromCatalog(proc.models, prefModel, preferredEffort), nil
 }
 
 // OpenThread ensures the persistent process is running and opens a new
@@ -625,6 +991,20 @@ func (pool *CodexPool) OpenThread(ctx context.Context, init ThreadInit) (*Thread
 	proc, err := pool.ensureProcess(ctx)
 	if err != nil {
 		return nil, err
+	}
+
+	prefModel := strings.TrimSpace(init.Model)
+	if prefModel == "" {
+		prefModel = strings.TrimSpace(pool.cfg.PreferredModel)
+	}
+	selection := selectFromCatalog(proc.models, prefModel, init.ReasoningEffort)
+	selectedModel := selection.SelectedModel
+	selectedEffort := selection.SelectedEffort
+	if selectedModel == "" {
+		selectedModel = proc.selectedModel
+	}
+	if selectedEffort == "" {
+		selectedEffort = proc.selectedEffort
 	}
 
 	startCtx, cancel := context.WithTimeout(ctx, pool.cfg.startTimeout())
@@ -644,8 +1024,8 @@ func (pool *CodexPool) OpenThread(ctx context.Context, init ThreadInit) (*Thread
 		"developerInstructions":   init.DeveloperInstructions,
 		"dynamicTools":            tools,
 	}
-	if proc.selectedModel != "" {
-		params["model"] = proc.selectedModel
+	if selectedModel != "" {
+		params["model"] = selectedModel
 	}
 
 	resp, err := proc.call(startCtx, "thread/start", params)
@@ -680,7 +1060,7 @@ func (pool *CodexPool) OpenThread(ctx context.Context, init ThreadInit) (*Thread
 
 	model := result.Model
 	if model == "" {
-		model = proc.selectedModel
+		model = selectedModel
 	}
 	pool.touchIdle()
 
@@ -689,7 +1069,7 @@ func (pool *CodexPool) OpenThread(ctx context.Context, init ThreadInit) (*Thread
 		proc:     proc,
 		threadID: result.Thread.ID,
 		model:    model,
-		effort:   proc.selectedEffort,
+		effort:   selectedEffort,
 	}, nil
 }
 
@@ -720,13 +1100,13 @@ func (pool *CodexPool) ensureProcess(ctx context.Context) (*codexProcess, error)
 		return nil, err
 	}
 
-	model, effort, err := proc.selectModelAndEffort(startCtx, pool.cfg.PreferredModel)
+	cat, err := proc.loadCatalog(startCtx, pool.cfg.PreferredModel, "")
 	if err != nil {
 		_ = proc.close()
 		return nil, wrapCodexErr(err, proc.stderr.String())
 	}
-	proc.selectedModel = model
-	proc.selectedEffort = effort
+	proc.selectedModel = cat.SelectedModel
+	proc.selectedEffort = cat.SelectedEffort
 
 	pool.mu.Lock()
 	if pool.closed {

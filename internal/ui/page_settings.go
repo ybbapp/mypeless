@@ -422,12 +422,141 @@ func formatLLMConnectionError(tr *i18n.Translator, lang domain.Language, err err
 	}
 }
 
+func codexEffortLabel(tr *i18n.Translator, lang domain.Language, effort string) string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "none":
+		return t(tr, lang, "settings.llmCodexEffortNone")
+	case "minimal":
+		return t(tr, lang, "settings.llmCodexEffortMinimal")
+	case "low":
+		return t(tr, lang, "settings.llmCodexEffortLow")
+	case "medium":
+		return t(tr, lang, "settings.llmCodexEffortMedium")
+	case "high":
+		return t(tr, lang, "settings.llmCodexEffortHigh")
+	default:
+		return strings.TrimSpace(effort)
+	}
+}
+
+func codexDisplayNameForModel(catalog codexrpc.ModelCatalog, modelID string) string {
+	id := strings.TrimSpace(modelID)
+	if id == "" || strings.EqualFold(id, string(domain.LLMCodex)) {
+		if dn := strings.TrimSpace(catalog.SelectedDisplayName); dn != "" {
+			return dn
+		}
+		if sm := strings.TrimSpace(catalog.SelectedModel); sm != "" {
+			return codexrpc.FormatModelDisplayName(sm, "")
+		}
+		return ""
+	}
+	for _, m := range catalog.Models {
+		if strings.EqualFold(m.ID, id) {
+			return codexrpc.FormatModelDisplayName(m.ID, m.DisplayName)
+		}
+	}
+	return codexrpc.FormatModelDisplayName(id, "")
+}
+
+func codexReadySummaryText(tr *i18n.Translator, lang domain.Language, cfg domain.Settings, catalog codexrpc.ModelCatalog) string {
+	canvasOn := !cfg.CodexDisableLiveCanvas
+	explicitModel := strings.TrimSpace(cfg.LLM.Model)
+	if strings.EqualFold(explicitModel, string(domain.LLMCodex)) {
+		explicitModel = ""
+	}
+	if explicitModel != "" {
+		name := codexDisplayNameForModel(catalog, explicitModel)
+		if canvasOn {
+			return t(tr, lang, "settings.llmCodexReadyCustom", name)
+		}
+		return t(tr, lang, "settings.llmCodexReadyCustomNoCanvas", name)
+	}
+	autoName := codexDisplayNameForModel(catalog, "")
+	if autoName != "" {
+		if canvasOn {
+			return t(tr, lang, "settings.llmCodexReadyAuto", autoName)
+		}
+		return t(tr, lang, "settings.llmCodexReadyAutoNoCanvas", autoName)
+	}
+	if canvasOn {
+		return t(tr, lang, "settings.llmCodexReadyPending")
+	}
+	return t(tr, lang, "settings.llmCodexReadyPendingNoCanvas")
+}
+
+func codexModelSelectOptions(tr *i18n.Translator, lang domain.Language, catalog codexrpc.ModelCatalog, currentModel string) []selectOption {
+	autoName := codexDisplayNameForModel(catalog, "")
+	autoLabel := t(tr, lang, "settings.llmCodexAutoPlain")
+	if autoName != "" {
+		autoLabel = t(tr, lang, "settings.llmCodexAutoOption", autoName)
+	}
+	opts := []selectOption{{Label: autoLabel, Value: ""}}
+	seen := map[string]bool{}
+	for _, m := range catalog.Models {
+		id := strings.TrimSpace(m.ID)
+		if id == "" || seen[strings.ToLower(id)] {
+			continue
+		}
+		seen[strings.ToLower(id)] = true
+		opts = append(opts, selectOption{
+			Label: codexrpc.FormatModelDisplayName(m.ID, m.DisplayName),
+			Value: id,
+		})
+	}
+	cur := strings.TrimSpace(currentModel)
+	if cur != "" && !strings.EqualFold(cur, string(domain.LLMCodex)) && !seen[strings.ToLower(cur)] {
+		opts = append(opts, selectOption{
+			Label: codexrpc.FormatModelDisplayName(cur, ""),
+			Value: cur,
+		})
+	}
+	return opts
+}
+
+func codexEffortSelectOptions(tr *i18n.Translator, lang domain.Language, catalog codexrpc.ModelCatalog, currentModel string) []selectOption {
+	autoEffort := strings.TrimSpace(catalog.SelectedEffort)
+	curModel := strings.TrimSpace(currentModel)
+	if curModel != "" && !strings.EqualFold(curModel, string(domain.LLMCodex)) {
+		for _, m := range catalog.Models {
+			if strings.EqualFold(m.ID, curModel) {
+				autoEffort = ""
+				for _, cand := range []string{"none", "minimal", "low"} {
+					for _, sup := range m.SupportedEfforts {
+						if strings.EqualFold(sup, cand) {
+							autoEffort = cand
+							break
+						}
+					}
+					if autoEffort != "" {
+						break
+					}
+				}
+				if autoEffort == "" {
+					autoEffort = m.DefaultReasoningEffort
+				}
+				break
+			}
+		}
+	}
+	autoLabel := t(tr, lang, "settings.llmCodexAutoPlain")
+	if autoEffort != "" {
+		autoLabel = t(tr, lang, "settings.llmCodexAutoOption", codexEffortLabel(tr, lang, autoEffort))
+	}
+	return []selectOption{
+		{Label: autoLabel, Value: ""},
+		{Label: t(tr, lang, "settings.llmCodexEffortNone"), Value: "none"},
+		{Label: t(tr, lang, "settings.llmCodexEffortLow"), Value: "low"},
+		{Label: t(tr, lang, "settings.llmCodexEffortMedium"), Value: "medium"},
+	}
+}
+
 func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 	draft := s.settingsDraft.Peek()
 	codexAvailable := s.opts.CodexAvailable != nil && s.opts.CodexAvailable()
 
 	autoPolish := mygoui.NewSignal(draft.AutoPolish)
 	liveCanvas := mygoui.NewSignal(draft.LiveCanvas)
+	codexLiveCanvas := mygoui.NewSignal(!draft.CodexDisableLiveCanvas)
 	fastPathEnabled := mygoui.NewSignal(!draft.DisablePolishFastPath)
 	minCharsSig := mygoui.NewSignal(float64(draft.EffectivePolishMinChars()))
 	advancedOpen := mygoui.NewSignal(false)
@@ -439,12 +568,38 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 	llmTestMsg := mygoui.NewSignal("")
 	llmTestOk := mygoui.NewSignal(false)
 	fetchedModels := mygoui.NewSignalFunc([]string(nil), nil)
+	codexCatalog := mygoui.NewSignalFunc(codexrpc.ModelCatalog{}, func(a, b codexrpc.ModelCatalog) bool { return false })
+	codexCatalogRev := mygoui.NewSignal(0)
+	codexProbed := false
 
 	initPresetID := detectLLMPresetIDForConfig(draft.LLM, lang)
 	selectedPresetID := mygoui.NewSignal(initPresetID)
 	lastThirdParty := domain.LLMConfig{}
 	if !draft.LLM.IsCodex() && (strings.TrimSpace(draft.LLM.Provider) != "" || strings.TrimSpace(draft.LLM.BaseURL) != "") {
 		lastThirdParty = draft.LLM
+	}
+
+	probeCodex := func() {
+		if codexProbed || !codexAvailable || s.opts.CodexCatalog == nil {
+			return
+		}
+		codexProbed = true
+		s.runAsync(func() {
+			ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+			defer cancel()
+			cat, err := s.opts.CodexCatalog(ctx)
+			if err != nil {
+				log.Printf("probe codex catalog: %v", err)
+				return
+			}
+			s.post(func() {
+				codexCatalog.Set(cat)
+				codexCatalogRev.Set(codexCatalogRev.Peek() + 1)
+			})
+		})
+	}
+	if initPresetID == string(domain.LLMCodex) {
+		probeCodex()
 	}
 
 	llmCredKey := draft.LLM.CredentialKey
@@ -464,6 +619,10 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 	})
 	watchChange(liveCanvas.Get, func(v bool) {
 		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.LiveCanvas = v; return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(codexLiveCanvas.Get, func(v bool) {
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.CodexDisableLiveCanvas = !v; return c })
 		s.settingsDirty.Set(true)
 	})
 	watchChange(fastPathEnabled.Get, func(v bool) {
@@ -527,10 +686,12 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 				c.LLM.Provider = string(domain.LLMCodex)
 				c.LLM.BaseURL = ""
 				c.LLM.Model = ""
-				// Keep CredentialKey untouched and never delete Keychain secrets so
-				// switching back to a third-party provider preserves existing config.
+				c.LLM.ReasoningEffort = ""
+				// Keep CredentialKey and LiveCanvas untouched so switching back
+				// to a third-party provider preserves existing config.
 				return c
 			})
+			probeCodex()
 		case p.ID == "omlx":
 			nextModel := ""
 			if lastThirdParty.Provider == "omlx" && strings.TrimSpace(lastThirdParty.Model) != "" {
@@ -542,6 +703,7 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 				c.LLM.Provider = "omlx"
 				c.LLM.BaseURL = ""
 				c.LLM.Model = nextModel
+				c.LLM.ReasoningEffort = ""
 				if c.LLM.CredentialKey == "" && lastThirdParty.CredentialKey != "" {
 					c.LLM.CredentialKey = lastThirdParty.CredentialKey
 				}
@@ -568,6 +730,7 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 				c.LLM.Provider = p.ID
 				c.LLM.BaseURL = nextBaseURL
 				c.LLM.Model = nextModel
+				c.LLM.ReasoningEffort = ""
 				if c.LLM.CredentialKey == "" && lastThirdParty.CredentialKey != "" {
 					c.LLM.CredentialKey = lastThirdParty.CredentialKey
 				}
@@ -594,7 +757,9 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 		if isCodex {
 			cfg.Provider = string(domain.LLMCodex)
 			cfg.BaseURL = ""
-			cfg.Model = ""
+			if strings.EqualFold(strings.TrimSpace(cfg.Model), string(domain.LLMCodex)) {
+				cfg.Model = ""
+			}
 		} else if cfg.Provider != "omlx" && cfg.CredentialKey == "" && hasLLMKey.Peek() {
 			cfg.CredentialKey = llmCredKey
 		}
@@ -693,7 +858,7 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 				mygoui.DynamicOn(selectedPresetID.Get, func(presetID string) {
 					if presetID == string(domain.LLMCodex) {
 						if codexAvailable {
-							// Minimal Codex ready state: one status line + Test Connection button
+							// Minimal Codex ready state: built-in capability summary + Test Connection button
 							mygoui.Row().Style(
 								style.Direction(style.Horizontal),
 								style.Align(style.Center),
@@ -701,7 +866,10 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 								style.Gap(10),
 								style.Wrap(true),
 							).Children(func() {
-								mygoui.Text(t(s.tr, lang, "settings.llmCodexReadyHint")).Style(mutedTextStyle, style.Grow(1), style.Width(0))
+								mygoui.Text(func() string {
+									_ = codexCatalogRev.Get()
+									return codexReadySummaryText(s.tr, lang, s.settingsDraft.Get(), codexCatalog.Peek())
+								}).Style(mutedTextStyle, style.Grow(1), style.Width(0))
 								mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.NoShrink(true)).Children(func() {
 									mygoui.Show(func() bool { return llmTestMsg.Get() != "" && llmTestOk.Get() }, func() {
 										reactiveStatusBadge(llmTestMsg.Get, func() badgeTone { return toneSuccess })
@@ -910,13 +1078,18 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 				})
 			})
 
-			// 2. Live caption calibration switch (unified: follows the single AI service above)
-			mygoui.Divider()
-			settingSwitchRow(
-				t(s.tr, lang, "settings.liveCanvas"),
-				t(s.tr, lang, "settings.liveCanvasDesc"),
-				liveCanvas,
-			)
+			// 2. Live caption calibration switch on main card ONLY for third-party providers.
+			// For Codex, live calibration is a built-in default capability (toggle lives in Advanced).
+			mygoui.Show(func() bool { return selectedPresetID.Get() != string(domain.LLMCodex) }, func() {
+				mygoui.Column().Style(style.Gap(14)).Children(func() {
+					mygoui.Divider()
+					settingSwitchRow(
+						t(s.tr, lang, "settings.liveCanvas"),
+						t(s.tr, lang, "settings.liveCanvasDesc"),
+						liveCanvas,
+					)
+				})
+			})
 
 			// 3. Restrained collapsible Advanced Settings (flat layout, zero box-in-box)
 			mygoui.Divider()
@@ -943,6 +1116,82 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 
 			mygoui.Show(advancedOpen, func() {
 				mygoui.Column().Style(style.Gap(12), style.Padding(2, 0, 0, 0)).Children(func() {
+					if codexAvailable {
+						mygoui.Show(func() bool { return selectedPresetID.Get() == string(domain.LLMCodex) }, func() {
+							mygoui.DynamicOn(func() int { return codexCatalogRev.Get() }, func(int) {
+								cat := codexCatalog.Peek()
+								curDraft := s.settingsDraft.Peek()
+								modelOpts := codexModelSelectOptions(s.tr, lang, cat, curDraft.LLM.Model)
+								curModelVal := strings.TrimSpace(curDraft.LLM.Model)
+								if strings.EqualFold(curModelVal, string(domain.LLMCodex)) {
+									curModelVal = ""
+								}
+								modelSel := mygoui.NewSignal(labelForOption(modelOpts, curModelVal))
+								watchChange(modelSel.Get, func(lbl string) {
+									if val, ok := valueForOption(modelOpts, lbl); ok {
+										cur := strings.TrimSpace(s.settingsDraft.Peek().LLM.Model)
+										if strings.EqualFold(cur, string(domain.LLMCodex)) {
+											cur = ""
+										}
+										if val == cur {
+											return
+										}
+										s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.LLM.Model = val; return c })
+										s.settingsDirty.Set(true)
+										codexCatalogRev.Set(codexCatalogRev.Peek() + 1)
+									}
+								})
+
+								effortOpts := codexEffortSelectOptions(s.tr, lang, cat, curModelVal)
+								curEffortVal := strings.ToLower(strings.TrimSpace(curDraft.LLM.ReasoningEffort))
+								if curEffortVal == "auto" {
+									curEffortVal = ""
+								}
+								effortSel := mygoui.NewSignal(labelForOption(effortOpts, curEffortVal))
+								watchChange(effortSel.Get, func(lbl string) {
+									if val, ok := valueForOption(effortOpts, lbl); ok {
+										cur := strings.ToLower(strings.TrimSpace(s.settingsDraft.Peek().LLM.ReasoningEffort))
+										if cur == "auto" {
+											cur = ""
+										}
+										if val == cur {
+											return
+										}
+										s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.LLM.ReasoningEffort = val; return c })
+										s.settingsDirty.Set(true)
+									}
+								})
+
+								mygoui.Column().Style(style.Gap(12)).Children(func() {
+									mygoui.Row().Style(
+										style.Direction(style.Horizontal),
+										style.Align(style.Center),
+										style.Justify(style.SpaceBetween),
+										style.Gap(12),
+									).Children(func() {
+										mygoui.Text(t(s.tr, lang, "settings.llmCodexModel")).Style(style.FontSize(13), style.FontWeight(style.Medium))
+										mygoui.Select(modelSel, optionLabels(modelOpts)).Label(t(s.tr, lang, "settings.llmCodexModel"))
+									})
+									mygoui.Row().Style(
+										style.Direction(style.Horizontal),
+										style.Align(style.Center),
+										style.Justify(style.SpaceBetween),
+										style.Gap(12),
+									).Children(func() {
+										mygoui.Text(t(s.tr, lang, "settings.llmCodexEffort")).Style(style.FontSize(13), style.FontWeight(style.Medium))
+										mygoui.Select(effortSel, optionLabels(effortOpts)).Label(t(s.tr, lang, "settings.llmCodexEffort"))
+									})
+									settingSwitchRow(
+										t(s.tr, lang, "settings.liveCanvas"),
+										t(s.tr, lang, "settings.liveCanvasDesc"),
+										codexLiveCanvas,
+									)
+									mygoui.Divider()
+								})
+							})
+						})
+					}
+
 					settingSwitchRow(
 						t(s.tr, lang, "settings.polishFastPath"),
 						t(s.tr, lang, "settings.polishFastPathDesc"),
