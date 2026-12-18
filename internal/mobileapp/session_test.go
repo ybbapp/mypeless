@@ -38,7 +38,7 @@ func TestMicBlockedText(t *testing.T) {
 func TestReconnectRetainsSession(t *testing.T) {
 	view := render(t, nil)
 	remote := view.remote
-	view.click("语音输入")
+	view.click("轻点说话")
 	remote.hide()
 	if !remote.pendingStart || !remote.connected {
 		t.Fatal("background stopped voice")
@@ -147,7 +147,7 @@ func TestCaptionsAndMute(t *testing.T) {
 
 func TestBlackoutAndPreferences(t *testing.T) {
 	view := render(t, nil)
-	view.click("语音输入")
+	view.click("轻点说话")
 	view.click("省电黑屏")
 	bounds := view.bounds("轻触唤醒")
 	if bounds.W < 390 || bounds.H < 844 || !view.remote.pendingStart || !view.remote.connected {
@@ -469,7 +469,7 @@ func TestMobileWebParityAppsModifiersAndAutoCollapse(t *testing.T) {
 		t.Fatal("expected recording cleared when caption transitions from active to idle")
 	}
 
-	view.click("收起键盘")
+	view.click("切换语音")
 	// Pressing ⌫ opens delete sub-bar immediately on FingerDown without interrupting hold-to-repeat.
 	bkPos := view.bounds("⌫").Center()
 	view.FingerDown(bkPos)
@@ -587,7 +587,7 @@ func TestPhoneStartDesktopFinish(t *testing.T) {
 	for _, phase := range []string{"transcribing", "polishing", "injecting", "idle", "error", "done"} {
 		t.Run(phase, func(t *testing.T) {
 			v := render(t, nil)
-			v.click("语音输入")
+			v.click("轻点说话")
 			if isCaptionStreaming(phase) {
 				v.message(`{"type":"caption","phase":"listening"}`)
 			}
@@ -629,8 +629,8 @@ func TestDesktopVoiceDuringMicStartup(t *testing.T) {
 func TestVoiceSendFailureAndRejection(t *testing.T) {
 	v := render(t, nil)
 	v.remote.pad.send = func(command) bool { return false }
-	v.click("语音输入")
-	v.bounds("语音输入")
+	v.click("轻点说话")
+	v.bounds("轻点说话")
 	v.message(`{"type":"caption","phase":"listening"}`)
 	v.click("停止听写")
 	v.bounds("停止听写")
@@ -650,7 +650,7 @@ func TestVoiceSendFailureAndRejection(t *testing.T) {
 
 func TestVoiceControlLossAndReconnect(t *testing.T) {
 	v := render(t, nil)
-	v.click("语音输入")
+	v.click("轻点说话")
 	v.message(`{"type":"control-state","isController":false}`)
 	v.message(`{"type":"caption","phase":"listening"}`)
 	if v.remote.voiceControls() != (voiceView{}) || len(v.messages) != 1 {

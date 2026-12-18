@@ -215,16 +215,19 @@ func TestToolbars(t *testing.T) {
 
 func TestVoiceAndEnter(t *testing.T) {
 	view := render(t, nil)
-	voice, enter := view.bounds("语音输入"), view.bounds("回车")
-	if voice.Center().Y != enter.Center().Y || voice.H != 44 || voice.W != 44 || enter.W != 44 || enter.X-voice.X != 48 {
-		t.Fatal(voice, enter)
+	enter, voice, kbd := view.bounds("回车"), view.bounds("轻点说话"), view.bounds("展开键盘")
+	if enter.Center().Y != voice.Center().Y || voice.Center().Y != kbd.Center().Y || enter.W != 44 || enter.H != 44 || kbd.W != 44 || kbd.H != 44 || voice.H != 74 || voice.W <= enter.W*4 {
+		t.Fatal(enter, voice, kbd)
 	}
-	view.click("语音输入")
+	view.click("轻点说话")
 	if view.last().Action != "start" {
 		t.Fatal(view.messages)
 	}
 	view.bounds("取消听写")
 	view.bounds("停止听写")
+	if _, found := view.Find("回车"); found {
+		t.Fatal("recording left slot should morph to cancel, not enter")
+	}
 	if view.HasText("⚡立即上屏") || view.HasText("立即上屏") {
 		t.Fatal("recording should not offer quick commit")
 	}
@@ -233,7 +236,7 @@ func TestVoiceAndEnter(t *testing.T) {
 		t.Fatal(view.messages)
 	}
 	view.click("回车")
-	if view.last().Key != "enter" || !slices.Equal(view.feedback, []string{"light", "success", "success"}) {
+	if view.last().Key != "enter" || !slices.Equal(view.feedback, []string{"light", "success", "selection"}) {
 		t.Fatal(view.recorder)
 	}
 }

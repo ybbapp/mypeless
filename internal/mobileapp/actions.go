@@ -57,7 +57,7 @@ func (remote *app) actions() {
 		return btn
 	}
 	ui.Column().KeepFocus().Style(s.Width(s.Fill), s.Height(36), s.NoShrink(true)).Children(func() {
-		ui.DynamicOn(remote.keyboardOpen.Get, func(open bool) {
+		ui.DynamicOn(func() bool { return remote.composerModeValue() == "keyboard" }, func(open bool) {
 			if open {
 				ui.Row().Style(s.Width(s.Fill), s.Gap(5), s.Height(36), s.Align(s.Center), s.Overflow(s.ScrollX)).Children(func() {
 					for i, mod := range modifierOrder {

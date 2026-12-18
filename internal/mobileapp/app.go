@@ -2,7 +2,9 @@ package mobileapp
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"math"
 	"net"
 	"net/http"
 	"runtime"
@@ -24,6 +26,10 @@ type app struct {
 	link, text                            *ui.Signal[string]
 	revision                              *ui.Signal[int]
 	toolsSig                              *ui.Signal[string]
+	composerMode                          *ui.Signal[string]
+	voiceLevel                            *ui.Signal[float32]
+	voiceLevelAt                          time.Time
+	pendingKeyboardFocus                  bool
 	keyboardOpen                          *ui.Signal[bool]
 	editor                                *ui.TextAreaElement
 	pad                                   pad
@@ -98,6 +104,8 @@ func newApp(haptic HapticDriver, send func(command) bool) *app {
 		link: ui.NewSignal(""), text: ui.NewSignal(""), revision: ui.NewSignal(0),
 		routes:       ui.NewSignal(0),
 		toolsSig:     ui.NewSignal(""),
+		composerMode: ui.NewSignal("voice"),
+		voiceLevel:   ui.NewSignal[float32](0),
 		keyboardOpen: ui.NewSignal(false),
 		captionTick:  ui.NewSignal(0),
 		pad:          pad{haptic: haptic, send: send, screen: point{1920, 1080}, invertScroll: !prefs.NaturalScroll, edgeWidth: padEdgeWidth},
@@ -221,6 +229,7 @@ func Open() {
 				remote.resumeVoice()
 				remote.refresh()
 			}
+			remote.updateVoiceLevel(frame.Data)
 			remote.peer.pcm(frame.Data)
 		}
 	})
@@ -608,6 +617,7 @@ func (remote *app) receive(message event) {
 		if message.Phase != "listening" || message.RejectedAction != "" {
 			remote.pendingStop = false
 			remote.localVoice = false
+			remote.resetVoiceLevel()
 		}
 		if isCaptionStreaming(message.Phase) {
 			remote.starting = false
@@ -1016,6 +1026,7 @@ func (remote *app) micBlockedText() string {
 
 func (remote *app) stopVoice(action string) {
 	remote.starting = false
+	remote.resetVoiceLevel()
 	if remote.hasControl() && remote.voiceControls().recording && remote.pad.send(command{Type: "dictation", Action: action}) {
 		remote.pendingStop = true
 		remote.pendingStart = false
@@ -1029,9 +1040,51 @@ func (remote *app) stopVoice(action string) {
 
 func (remote *app) cleanupVoice() {
 	remote.starting = false
+	remote.resetVoiceLevel()
 	if remote.localVoice && remote.hasControl() {
 		remote.stopVoice("cancel")
 	}
 	remote.pendingStart = false
 	remote.localVoice = false
+}
+
+func samplePCMLevel(pcm []byte) float32 {
+	samples := len(pcm) / 2
+	if samples == 0 {
+		return 0
+	}
+	if samples > 64 {
+		samples = 64
+	}
+	var sum float64
+	for i := range samples {
+		v := float64(int16(binary.LittleEndian.Uint16(pcm[i*2:]))) / 32768.0
+		sum += v * v
+	}
+	rms := math.Sqrt(sum / float64(samples))
+	// Boost quiet mobile speech into a responsive 0..1 visual range.
+	level := rms * 4.5
+	if level > 1 {
+		level = 1
+	}
+	return float32(level)
+}
+
+func (remote *app) updateVoiceLevel(pcm []byte) {
+	if remote.voiceLevel == nil {
+		return
+	}
+	now := remote.now()
+	if !remote.voiceLevelAt.IsZero() && now.Sub(remote.voiceLevelAt) < 60*time.Millisecond {
+		return
+	}
+	remote.voiceLevelAt = now
+	remote.voiceLevel.Set(samplePCMLevel(pcm))
+}
+
+func (remote *app) resetVoiceLevel() {
+	remote.voiceLevelAt = time.Time{}
+	if remote.voiceLevel != nil && remote.voiceLevel.Peek() != 0 {
+		remote.voiceLevel.Set(0)
+	}
 }
