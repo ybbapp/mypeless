@@ -140,6 +140,7 @@ func Open() {
 	remote.ime.updates = make(chan imeUpdate, 1)
 	go remote.writeIME(remote.ime.updates)
 	remote.syncIME()
+	remote.syncWatch()
 	if len(remote.recent) > 0 {
 		remote.link.Set(remote.recent[0])
 		remote.pair()
@@ -383,6 +384,7 @@ func (remote *app) remember(link string) {
 	remote.recent = slices.DeleteFunc(remote.recent, func(value string) bool { return value == link })
 	remote.recent = append([]string{link}, remote.recent[:min(5, len(remote.recent))]...)
 	remote.syncIME()
+	remote.syncWatch()
 	data, _ := json.Marshal(remote.recent)
 	if remote.window != nil {
 		go mygo.Secrets.Set("mobile-recent", data)
@@ -395,6 +397,7 @@ func (remote *app) removeRecent(link string) {
 	if remote.hostsMeta != nil {
 		delete(remote.hostsMeta, link)
 	}
+	remote.syncWatch()
 	if remote.window != nil {
 		recentData, _ := json.Marshal(remote.recent)
 		metaData, _ := json.Marshal(remote.hostsMeta)
@@ -435,6 +438,7 @@ func (remote *app) rememberHostMeta(hostName, rawOS, ip string, localIPs []strin
 	}
 	remote.hostsMeta[link] = meta
 	remote.syncIME()
+	remote.syncWatch()
 	if remote.window != nil {
 		data, _ := json.Marshal(remote.hostsMeta)
 		go mygo.Secrets.Set("mobile-recent-meta", data)
