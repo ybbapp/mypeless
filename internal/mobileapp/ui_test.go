@@ -190,20 +190,133 @@ func TestTouchSwitchApps(t *testing.T) {
 
 func TestToolbars(t *testing.T) {
 	view := render(t, nil)
-	view.click("桌面")
+	hold := func(label string) {
+		pos := view.bounds(label).Center()
+		view.FingerDown(pos)
+		view.Advance(toolbarHoldDelay + 20*time.Millisecond)
+		view.FingerUp(pos)
+		view.Frame()
+	}
+
+	// Verify exact 6-key order: [ ⌨ ] [ ⇅ 导航 ] [ ⌫ ] [ Esc ] [ ⌘Z ] [ ↵ ]
+	labels := []string{"展开键盘", "导航", "⌫", "Esc", "⌘Z", "回车"}
+	rects := make([]ui.Rect, len(labels))
+	for i, lbl := range labels {
+		rects[i] = view.bounds(lbl)
+		if rects[i].H != 34 {
+			t.Fatalf("key %s height=%.1f want 34", lbl, rects[i].H)
+		}
+		if i > 0 {
+			if rects[i].X <= rects[i-1].X+rects[i-1].W {
+				t.Fatalf("key order invalid: %s (%+v) before %s (%+v)", labels[i-1], rects[i-1], lbl, rects[i])
+			}
+			if rects[i].Center().Y != rects[0].Center().Y {
+				t.Fatalf("key %s misaligned vertically: %+v vs %+v", lbl, rects[i], rects[0])
+			}
+		}
+	}
+
+	// Tap 导航 opens and closes navigation subrow without shifting bottom deck.
+	voiceBefore := view.bounds("轻点说话")
+	view.click("导航")
+	view.Advance(160 * time.Millisecond)
+	if view.remote.tools != "导航" {
+		t.Fatalf("expected 导航 subrow open, got %q", view.remote.tools)
+	}
+	if voiceAfter := view.bounds("轻点说话"); voiceAfter != voiceBefore {
+		t.Fatalf("subrow shifted voice deck: before=%+v after=%+v", voiceBefore, voiceAfter)
+	}
+	for _, key := range []string{"←", "↑", "↓", "→", "Tab"} {
+		view.bounds(key)
+	}
+	view.click("→")
+	if view.last().Key != "right" {
+		t.Fatalf("expected right key, got %+v", view.last())
+	}
+	view.click("导航")
+	if view.remote.tools != "" || view.HasText("→") {
+		t.Fatalf("导航 should toggle closed, tools=%q", view.remote.tools)
+	}
+
+	// Hold Esc opens 退出 subrow WITHOUT firing escape on release.
+	countBefore := len(view.messages)
+	hold("Esc")
+	view.Advance(160 * time.Millisecond)
+	if view.remote.tools != "退出" || len(view.messages) != countBefore {
+		t.Fatalf("holding Esc must open 退出 without sending key: tools=%q msgs=%+v", view.remote.tools, view.messages)
+	}
+	view.click("⌃C")
+	if view.last().Key != "c" || !slices.Equal(view.last().Modifiers, []string{"ctrl"}) {
+		t.Fatalf("expected ctrl+c, got %+v", view.last())
+	}
+	view.click("桌面…")
+	view.Advance(160 * time.Millisecond)
 	view.click("⌃↑")
 	if view.last().Key != "up" || !slices.Equal(view.last().Modifiers, []string{"ctrl"}) {
 		t.Fatal(view.messages)
 	}
-	view.click("音量")
+	// Hold Esc while child 桌面 subrow is open closes it cleanly without sending escape.
+	countBefore = len(view.messages)
+	hold("Esc")
+	if view.remote.tools != "" || len(view.messages) != countBefore {
+		t.Fatalf("holding Esc again should close 桌面 without sending key: tools=%q msgs=%+v", view.remote.tools, view.messages)
+	}
+	hold("Esc")
+	view.click("音量…")
+	view.Advance(160 * time.Millisecond)
 	view.click("🔊")
 	if view.last().Action != "vol-up" || view.HasText("⌃↑") {
 		t.Fatal(view.messages, view.Texts())
 	}
-	view.click("音量")
-	if view.HasText("🔊") {
+	view.click("关闭")
+	if view.HasText("🔊") || view.remote.tools != "" {
 		t.Fatal("not collapsed")
 	}
+
+	// Hold ⌘Z opens 撤销 subrow WITHOUT firing cmd+z on release.
+	countBefore = len(view.messages)
+	hold("⌘Z")
+	view.Advance(160 * time.Millisecond)
+	if view.remote.tools != "撤销" || len(view.messages) != countBefore {
+		t.Fatalf("holding ⌘Z must open 撤销 without sending key: tools=%q msgs=%+v", view.remote.tools, view.messages)
+	}
+	for _, key := range []string{"⇧⌘Z", "⌘C", "⌘V", "⌘A"} {
+		view.bounds(key)
+	}
+	view.click("⇧⌘Z")
+	if view.last().Key != "z" || !slices.Equal(view.last().Modifiers, []string{"shift", "cmd"}) {
+		t.Fatalf("expected shift+cmd+z, got %+v", view.last())
+	}
+	view.click("关闭")
+
+	// Quick tap ⌘Z sends cmd+z.
+	view.click("⌘Z")
+	if view.last().Key != "z" || !slices.Equal(view.last().Modifiers, []string{"cmd"}) {
+		t.Fatalf("expected cmd+z on tap, got %+v", view.last())
+	}
+
+	// Hold 回车 opens 回车 subrow WITHOUT firing enter on release.
+	countBefore = len(view.messages)
+	hold("回车")
+	view.Advance(160 * time.Millisecond)
+	if view.remote.tools != "回车" || len(view.messages) != countBefore {
+		t.Fatalf("holding 回车 must open 回车 subrow without sending enter: tools=%q msgs=%+v", view.remote.tools, view.messages)
+	}
+	for _, key := range []string{"⇧↵", "⌘↵", "Tab"} {
+		view.bounds(key)
+	}
+	view.click("⌘↵")
+	if view.last().Key != "enter" || !slices.Equal(view.last().Modifiers, []string{"cmd"}) {
+		t.Fatalf("expected cmd+enter, got %+v", view.last())
+	}
+	view.click("关闭")
+
+	// Quick tap 回车 sends enter.
+	view.click("回车")
+	if view.last().Key != "enter" || len(view.last().Modifiers) != 0 {
+		t.Fatalf("expected enter on tap, got %+v", view.last())
+	}
+
 	view.click("展开键盘")
 	view.click("文字")
 	view.Type("hello")
@@ -216,20 +329,23 @@ func TestToolbars(t *testing.T) {
 func TestVoiceAndEnter(t *testing.T) {
 	view := render(t, nil)
 	enter, voice, kbd, bk := view.bounds("回车"), view.bounds("轻点说话"), view.bounds("展开键盘"), view.bounds("⌫")
-	if enter.Center().Y != voice.Center().Y || enter.W != 44 || enter.H != 44 || voice.H != 74 || voice.W <= enter.W*5 {
-		t.Fatal(enter, voice)
+	// Bottom voice card is 100% pure: full inner width (390 - 2*12 pad - 2*10 voicePad = 346dp).
+	if voice.H != 74 || voice.W < 340 {
+		t.Fatalf("idle voice button should span full card width without left enter button: voice=%+v", voice)
 	}
-	if kbd.Center().Y != bk.Center().Y || kbd.H != 34 || bk.H != 34 || kbd.X+kbd.W > bk.X || bk.X-(kbd.X+kbd.W) > 8 || kbd.Y+kbd.H > voice.Y {
-		t.Fatalf("toolbar keyboard button should sit immediately left of backspace above voice deck: kbd=%+v bk=%+v voice=%+v", kbd, bk, voice)
+	// Enter sits fixed at the far right of the 6-key toolbar above the voice card.
+	if enter.Center().Y != kbd.Center().Y || enter.H != 34 || enter.Y+enter.H > voice.Y || enter.X <= bk.X {
+		t.Fatalf("toolbar enter should sit far right in 6-key row above voice deck: enter=%+v kbd=%+v bk=%+v voice=%+v", enter, kbd, bk, voice)
 	}
 	view.click("轻点说话")
 	if view.last().Action != "start" {
 		t.Fatal(view.messages)
 	}
-	view.bounds("取消听写")
-	view.bounds("停止听写")
-	if _, found := view.Find("回车"); found {
-		t.Fatal("recording left slot should morph to cancel, not enter")
+	view.Advance(220 * time.Millisecond)
+	cancel := view.bounds("取消听写")
+	stop := view.bounds("停止听写")
+	if cancel.X+cancel.W >= stop.X || cancel.W < 43.5 || cancel.H < 43.5 || cancel.W > 44.5 || cancel.H > 44.5 {
+		t.Fatalf("recording state should show left cancel button next to green voice button: cancel=%+v stop=%+v", cancel, stop)
 	}
 	if view.HasText("⚡立即上屏") || view.HasText("立即上屏") {
 		t.Fatal("recording should not offer quick commit")
@@ -239,7 +355,7 @@ func TestVoiceAndEnter(t *testing.T) {
 		t.Fatal(view.messages)
 	}
 	view.click("回车")
-	if view.last().Key != "enter" || !slices.Equal(view.feedback, []string{"light", "success", "selection"}) {
+	if view.last().Key != "enter" || !slices.Equal(view.feedback, []string{"light", "success", "light"}) {
 		t.Fatal(view.recorder)
 	}
 }

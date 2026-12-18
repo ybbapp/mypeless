@@ -344,12 +344,6 @@ func (a *app) voiceDeck(size ui.Reader[ui.Size]) {
 		}
 		a.pad.haptic.Light()
 	}
-	sendEnter := func() {
-		if a.pad.send(command{Type: "key", Key: "enter", Modifiers: a.activeModifiers()}) {
-			a.consumeOnceModifiers()
-			a.pad.haptic.Selection()
-		}
-	}
 
 	voiceStateLabel := func() string {
 		a.revision.Get()
@@ -382,39 +376,36 @@ func (a *app) voiceDeck(size ui.Reader[ui.Size]) {
 		m := composerMetrics(size.Get())
 		return s.Of(s.Height(m.voiceRowH), s.Gap(m.gap))
 	})).Children(func() {
-		// Left slot: Enter (idle/busy) morphs to soft red Cancel (recording/transcribing/polishing).
-		leftBtn := ui.Box().KeepFocus().Role(ui.RoleButton).Label(func() string {
-			a.revision.Get()
+		// Show soft-red Cancel only during active/cancellable voice states; idle voice button fills 100%.
+		watch(a, func() bool {
 			state := a.voiceControls()
-			if state.recording || state.starting || state.cancellable {
-				return t("cancel")
+			return state.recording || state.starting || state.cancellable
+		}, func() {
+			state := a.voiceControls()
+			if !(state.recording || state.starting || state.cancellable) {
+				return
 			}
-			return t("return")
-		}).OnClick(func() {
-			a.lastActivity = ctx.Now()
-			state := a.voiceControls()
-			if state.recording || state.starting || state.cancellable {
+			slide := ui.NewAnimated(0, ui.Animation{Duration: 150 * time.Millisecond})
+			slide.Set(1)
+			ui.Box().KeepFocus().Role(ui.RoleButton).Label(t("cancel")).OnClick(func() {
+				a.lastActivity = ctx.Now()
 				cancelVoice()
-				return
-			}
-			sendEnter()
-		}).Style(s.NoShrink(true), s.Pressed(s.Scale(.92)), ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}), s.Dynamic(func() s.Attr {
-			m := composerMetrics(size.Get())
-			return s.Of(s.Width(m.sideSize), s.Height(m.sideSize))
-		})).Draw(func(p *ui.Painter, r ui.Rect) {
-			dark := p.Theme().Dark
-			state := a.voiceControls()
-			if state.recording || state.starting || state.cancellable {
+			}).Style(
+				s.NoShrink(true),
+				s.Pressed(s.Scale(.92)),
+				ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+				s.Dynamic(func() s.Attr {
+					m := composerMetrics(size.Get())
+					v := slide.Get()
+					return s.Of(s.Width(m.sideSize), s.Height(m.sideSize), s.Translate(-8*(1-v), 0), s.Scale(.78+.22*v))
+				}),
+			).Draw(func(p *ui.Painter, r ui.Rect) {
+				dark := p.Theme().Dark
 				red := composerColor(dark, "#FB7185", "#DC2626")
-				bg := red.Alpha(.14)
-				p.Fill(r, bg, r.W/2)
+				p.Fill(r, red.Alpha(.14), r.W/2)
 				drawIcon(p, r, "close", red)
-				return
-			}
-			ink := composerColor(dark, "#9CA3B4", "#64748B")
-			drawIcon(p, r, "enter", ink)
+			})
 		})
-		ui.Watch(a.revision.Get, func(_, _ int) { leftBtn.Repaint() })
 
 		// Center slot: primary voice control (tap <260ms toggle, hold >=260ms PTT, drag up >=56dp cancel).
 		centerBtn := ui.Box().KeepFocus().Role(ui.RoleButton).Label(voiceStateLabel).OnPointer(func(e ui.PointerEvent) {

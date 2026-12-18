@@ -333,7 +333,7 @@ func TestVoiceToggleEqualHeightAcrossViewports(t *testing.T) {
 			v.Frame()
 
 			padVoice := v.bounds("触控板")
-			barVoice := v.bounds("桌面")
+			barVoice := v.bounds("导航")
 			cardHVoice := vp.h - vp.bot - 10 - (barVoice.Y + barVoice.H + (36-barVoice.H)/2 + 8)
 
 			// Switch to keyboard mode without opening the soft IME.
@@ -382,8 +382,9 @@ func TestVoiceGesturesTapHoldCancelAndSkip(t *testing.T) {
 		t.Fatalf("short tap did not start: %+v", v.messages)
 	}
 	v.bounds("取消听写")
-	if _, found := v.Find("回车"); found {
-		t.Fatal("left slot should hide 回车 while recording")
+	stop := v.bounds("停止听写")
+	if enter := v.bounds("回车"); enter.Y+enter.H > stop.Y {
+		t.Fatalf("enter should live in toolbar above voice card, not inside voice card: enter=%+v stop=%+v", enter, stop)
 	}
 	v.click("停止听写")
 	if v.last().Action != "stop" || len(v.messages) != 2 {
@@ -629,7 +630,7 @@ func TestExportVoiceToggleScreenshots(t *testing.T) {
 	v.Frame()
 	save(v, "01-voice-idle-dark.png")
 
-	// 2. Light voice mode with draft blue dot on toolbar keyboard button (390x844)
+	// 2. Light mode with nav subrow floating above 6-key toolbar + draft blue dot (390x844)
 	v2 := render(t, func(a *app) {
 		a.prefs.Theme = "light"
 		a.info.HostName = "Mac Studio"
@@ -639,23 +640,29 @@ func TestExportVoiceToggleScreenshots(t *testing.T) {
 			{PID: 2, Name: "Notes"},
 		}
 	})
-	v2.Frame()
-	save(v2, "02-voice-draft-light.png")
+	v2.click("导航")
+	v2.Advance(200 * time.Millisecond)
+	save(v2, "02-nav-subrow-light.png")
 
-	// 3. Dark listening voice mode with live caption & waveform (390x844)
+	// 3. Dark mode with enter subrow floating above 6-key toolbar (390x844)
+	v3 := render(t, func(a *app) {
+		a.prefs.Theme = "dark"
+		a.info.HostName = "Mac Studio"
+		a.pad.apps = []application{
+			{PID: 1, Name: "Safari", Active: true},
+			{PID: 2, Name: "VS Code"},
+		}
+	})
+	enterPos := v3.bounds("回车").Center()
+	v3.FingerDown(enterPos)
+	v3.Advance(toolbarHoldDelay + 20*time.Millisecond)
+	v3.FingerUp(enterPos)
+	v3.Advance(200 * time.Millisecond)
+	save(v3, "03-enter-subrow-dark.png")
+
+	// 4. Dark listening voice mode with left red cancel button + live green waveform (390x844)
 	v.remote.voiceLevel.Set(0.78)
 	v.message(`{"type":"caption","phase":"listening","partialText":"请帮我把这段设计稿同步到原生移动端","sttModel":"Qwen3-ASR"}`)
 	v.Advance(520 * time.Millisecond)
-	save(v, "03-voice-listening-dark.png")
-
-	// 4. Dark keyboard open mode with simulated soft keyboard inset (390x844)
-	v4 := render(t, func(a *app) {
-		a.prefs.Theme = "dark"
-		a.info.HostName = "Mac Studio"
-		a.text.Set("下午三点开评审会")
-	})
-	v4.click("展开键盘")
-	v4.SetInsets(48, 0, 310, 0)
-	v4.Advance(160 * time.Millisecond)
-	save(v4, "04-keyboard-open-dark.png")
+	save(v, "04-voice-listening-dark.png")
 }

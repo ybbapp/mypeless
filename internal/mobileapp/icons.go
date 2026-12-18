@@ -66,6 +66,11 @@ func drawIcon(painter *ui.Painter, rect ui.Rect, kind string, color s.Color) {
 		painter.Border(ui.Rect{X: cx - 8.5, Y: cy - 7, W: 7.5, H: 6}, color, 1.7, 1.8)
 		painter.Border(ui.Rect{X: cx + 1, Y: cy - 7, W: 7.5, H: 6}, color, 1.7, 1.8)
 		painter.Border(ui.Rect{X: cx - 8.5, Y: cy + 1, W: 17, H: 6}, color, 1.7, 1.8)
+	case "nav":
+		strokeLine(painter, cx-3.6, cy+5.8, cx-3.6, cy-5.8, 1.8, color)
+		painter.StrokePath(new(ui.Path).MoveTo(cx-6.6, cy-2.8).LineTo(cx-3.6, cy-5.8).LineTo(cx-0.6, cy-2.8), 1.8, color)
+		strokeLine(painter, cx+3.6, cy-5.8, cx+3.6, cy+5.8, 1.8, color)
+		painter.StrokePath(new(ui.Path).MoveTo(cx+0.6, cy+2.8).LineTo(cx+3.6, cy+5.8).LineTo(cx+6.6, cy+2.8), 1.8, color)
 	case "volume", "vol-up", "vol-down", "vol-mute":
 		spk := new(ui.Path).MoveTo(cx-8, cy-2.5).LineTo(cx-4.5, cy-2.5).LineTo(cx-0.5, cy-6.5).LineTo(cx-0.5, cy+6.5).LineTo(cx-4.5, cy+2.5).LineTo(cx-8, cy+2.5).Close()
 		painter.FillPath(spk, color)
