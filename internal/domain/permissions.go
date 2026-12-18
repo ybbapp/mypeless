@@ -76,6 +76,7 @@ const (
 type PermissionObservation struct {
 	PermissionStatus
 	DeviceAvailable, EngineReady bool
+	TrialPhoneMic                bool // Only after matching the explicit remote phone device.
 	AXRequested, ListenRequested bool
 	Checking, Requesting         bool
 }
@@ -95,7 +96,9 @@ func Requirements(action PermissionAction, engine STTProvider, output OutputMeth
 	case ActionMonitor, ActionTrial:
 		r.NeedsDevice = true
 		r.NeedsEngine = action == ActionTrial
-		r.Required = []Permission{PermissionMicrophone}
+		if action != ActionTrial || !status.TrialPhoneMic {
+			r.Required = []Permission{PermissionMicrophone}
+		}
 		if r.NeedsEngine && (engine == "" || engine == STTAppleSpeech) {
 			r.Required = append(r.Required, PermissionSpeechRecognition)
 		}

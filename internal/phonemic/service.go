@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	DeviceID       = "phone-webrtc"
+	DeviceID       = domain.PhoneMicDeviceID
 	signalProtocol = "mypeless-lan-v1"
 	sampleRate     = 16000
 )
@@ -86,6 +86,7 @@ type pairing struct {
 	pendingControl *controlRequest
 	controlDirty   bool
 	replayOnGrant  bool
+	retry          chan struct{}
 	kicks          chan *peer
 }
 
@@ -142,7 +143,15 @@ func (s *Service) Connect(deviceID string) error {
 		return context.Canceled
 	}
 	if s.access.loadErr != nil {
-		return s.connectionError("phoneMic.deviceError", s.access.loadErr)
+		// Retry from a fresh store so a partially parsed file never supplies approvals.
+		var next deviceStore
+		next.load(s.access.path)
+		if next.loadErr != nil {
+			return s.connectionError("phoneMic.deviceError", next.loadErr)
+		}
+		s.mu.Lock()
+		s.access = next
+		s.mu.Unlock()
 	}
 	if deviceID == "" {
 		var err error
@@ -164,9 +173,21 @@ func (s *Service) connectionError(key string, err error) error {
 
 func (s *Service) connect(deviceID string) error {
 	s.mu.Lock()
-	active := s.room != nil && s.room.ctx.Err() == nil && s.state.DeviceID == deviceID
+	current := s.room
+	active := current != nil && current.ctx.Err() == nil && s.state.DeviceID == deviceID
+	if active && (s.state.ErrorKey == "phoneMic.secretError" || s.state.ErrorKey == "phoneMic.deviceError") {
+		s.state.ErrorKey = ""
+		s.notifyLocked()
+	}
+	if active && s.state.Opening {
+		select {
+		case current.retry <- struct{}{}:
+		default:
+		}
+	}
 	s.mu.Unlock()
 	if active {
+		s.refreshInterfaces(current)
 		return nil
 	}
 	invite, signal, err := pairingURLs(s.base, deviceID)
@@ -179,7 +200,7 @@ func (s *Service) connect(deviceID string) error {
 	}
 	s.disconnect()
 	ctx, cancel := context.WithCancel(context.Background())
-	room := &pairing{ctx: ctx, cancel: cancel, done: make(chan struct{}), peers: make(map[string]*peer), kicks: make(chan *peer, 256)}
+	room := &pairing{retry: make(chan struct{}, 1), ctx: ctx, cancel: cancel, done: make(chan struct{}), peers: make(map[string]*peer), kicks: make(chan *peer, 256)}
 	s.mu.Lock()
 	s.room = room
 	s.state.Opening = true
@@ -314,7 +335,7 @@ func (s *Service) setConnectedLocked(connected bool) {
 		s.state.Rate = sampleRate
 	} else {
 		if s.recording != nil {
-			s.recording.finish()
+			s.recording.disconnect()
 		}
 		s.closeMonitorsLocked()
 		s.state.Level = 0

@@ -1,5 +1,11 @@
 package domain
 
+const PhoneMicDeviceID = "phone-webrtc"
+
+func (d AudioDevice) LocalTrialMic() bool {
+	return d.ID != "" && d.ID != PhoneMicDeviceID && !d.Remote && !d.Virtual && !d.Continuity
+}
+
 // PhoneMicState describes a direct, LAN-only phone microphone connection.
 type PhoneMicState struct {
 	ScreenSharing bool

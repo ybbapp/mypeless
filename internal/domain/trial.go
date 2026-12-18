@@ -14,10 +14,11 @@ var ErrTrialBudget = errors.New("trial cloud budget reached")
 const MaxTrialDuration = 15 * time.Second
 
 type TrialOptions struct {
-	Config          STTConfig
-	DeviceID        string
-	MaxDuration     time.Duration
-	ConfirmedTarget string
+	Config            STTConfig
+	DeviceID          string
+	PhoneControllerID string
+	MaxDuration       time.Duration
+	ConfirmedTarget   string
 }
 
 // TrialTarget binds a user's confirmation to the exact non-Apple draft.

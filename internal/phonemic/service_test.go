@@ -914,3 +914,23 @@ func TestBetaPairing(t *testing.T) {
 		t.Fatal(invite, signal, err)
 	}
 }
+func TestPhoneTrialDropsPartialTrackOnControllerChange(t *testing.T) {
+	svc := NewService()
+	first := &peer{deviceID: "one"}
+	room := &pairing{controller: first}
+	svc.room = room
+	svc.setConnectedLocked(true)
+	defer func() { svc.room = nil; svc.Close() }()
+	svc.state.ControllerDeviceID = "one"
+	if err := svc.Start(t.Context(), domain.RecordingOptions{DeviceID: DeviceID, Trial: true, PhoneControllerID: "stale"}); err != domain.ErrNotFound {
+		t.Fatal(err)
+	}
+	if err := svc.Start(t.Context(), domain.RecordingOptions{DeviceID: domain.PhoneMicDeviceID, Trial: true, PhoneControllerID: "one"}); err != nil {
+		t.Fatal(err)
+	}
+	svc.receivePCM(room, first, nil, []byte{0, 64})
+	svc.setControllerLocked(room, &peer{deviceID: "two"})
+	if got, err := svc.Stop(t.Context()); err != domain.ErrNotFound || len(got.Samples) != 0 {
+		t.Fatal(got, err)
+	}
+}

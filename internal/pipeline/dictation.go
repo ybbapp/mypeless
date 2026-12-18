@@ -88,7 +88,7 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 		c.mu.Unlock()
 		return context.Canceled
 	}
-	if c.recStarting != nil || c.rec != nil || c.procActive || c.polish != nil {
+	if c.trialPage || c.recStarting != nil || c.rec != nil || c.procActive || c.polish != nil {
 		c.mu.Unlock()
 		return domain.ErrBusy
 	}

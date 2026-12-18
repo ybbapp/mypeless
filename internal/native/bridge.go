@@ -364,6 +364,7 @@ var privacyPanes = map[domain.Permission]string{
 	domain.PermissionAccessibility:     "Privacy_Accessibility",
 	domain.PermissionInputMonitoring:   "Privacy_ListenEvent",
 	domain.PermissionSpeechRecognition: "Privacy_SpeechRecognition",
+	domain.PermissionLocalNetwork:      "Privacy_LocalNetwork",
 	domain.PermissionScreenRecording:   "Privacy_ScreenCapture",
 }
 

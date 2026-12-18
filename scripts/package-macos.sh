@@ -325,7 +325,7 @@ for key in CFBundleShortVersionString CFBundleVersion; do
     fi
     printf '%s = %s\n' "$key" "$actual"
 done
-for key in NSMicrophoneUsageDescription NSSpeechRecognitionUsageDescription; do
+for key in NSLocalNetworkUsageDescription NSMicrophoneUsageDescription NSSpeechRecognitionUsageDescription; do
     description=$(plutil -extract "$key" raw "$plist")
     if [[ -z "$description" ]]; then
         printf '%s is empty\n' "$key" >&2

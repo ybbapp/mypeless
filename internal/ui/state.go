@@ -313,8 +313,12 @@ type MainViewOptions struct {
 	InitialPage Page
 	Trial       TrialRunner
 	Setup       SetupPrompter
-	// Called only after the user opens global dictation and grants Accessibility.
-	// false, nil requests the Input Monitoring step. Errors offer a retry.
+	// MountTrial installs the page handler and returns a phase publisher and release function.
+	MountTrial           func(func(domain.RemoteDictationAction)) (func(string), func(), error)
+	WarmLocalNetwork     func(context.Context) error
+	EnableGlobalShortcut func(context.Context) error
+	RetryGlobalShortcut  func(context.Context) error
+	// Read only. Only a confirmed tap creation failure returns false, nil.
 	ProbeGlobalShortcut   func(context.Context) (bool, error)
 	Navigator             *Navigator
 	PermissionService     PermissionService
@@ -382,6 +386,7 @@ type appState struct {
 	scenes          *mygoui.Signal[[]domain.Scene]
 	appStyles       *mygoui.Signal[[]domain.AppStyleRule]
 	audioDevs       *mygoui.Signal[[]domain.AudioDevice]
+	audioScanFailed *mygoui.Signal[bool]
 	audioDevsLoaded *mygoui.Signal[bool]
 	audioQuery      atomic.Uint64
 
@@ -496,6 +501,7 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		scenes:              mygoui.NewSignalFunc([]domain.Scene(nil), nil),
 		appStyles:           mygoui.NewSignalFunc([]domain.AppStyleRule(nil), nil),
 		audioDevs:           mygoui.NewSignalFunc([]domain.AudioDevice(nil), nil),
+		audioScanFailed:     mygoui.NewSignal(false),
 		audioDevsLoaded:     mygoui.NewSignal(false),
 		phoneState:          mygoui.NewSignalFunc(domain.PhoneMicState{}, func(a, b domain.PhoneMicState) bool { return reflect.DeepEqual(a, b) }),
 		phoneDevices:        mygoui.NewSignalFunc([]phonemic.Device(nil), slices.Equal[[]phonemic.Device]),
@@ -1012,7 +1018,9 @@ func (s *appState) openPermissionSettings(p domain.Permission) {
 	})
 }
 
-func (s *appState) refreshAudioDevices() {
+func (s *appState) refreshAudioDevices() { s.queryAudioDevices(nil) }
+
+func (s *appState) queryAudioDevices(after func()) {
 	if s.ctrl == nil {
 		s.audioDevsLoaded.Set(true)
 		return
@@ -1024,6 +1032,7 @@ func (s *appState) refreshAudioDevices() {
 			log.Printf("list audio devices: %v", err)
 			s.post(func() {
 				if revision == s.audioQuery.Load() {
+					s.audioScanFailed.Set(true)
 					s.audioDevsLoaded.Set(true)
 				}
 			})
@@ -1033,10 +1042,14 @@ func (s *appState) refreshAudioDevices() {
 			if revision != s.audioQuery.Load() {
 				return
 			}
+			s.audioScanFailed.Set(false)
 			prevPhys := hasPhysicalMic(s.audioDevs.Peek())
 			wasLoaded := s.audioDevsLoaded.Peek()
 			s.audioDevs.Set(devs)
 			s.audioDevsLoaded.Set(true)
+			if after != nil {
+				after()
+			}
 			nowPhys := hasPhysicalMic(devs)
 			if wasLoaded && !prevPhys && nowPhys {
 				lang := s.lang.Peek()
@@ -1045,7 +1058,7 @@ func (s *appState) refreshAudioDevices() {
 						s.toast(trBi(lang, "iPhone Continuity microphone connected: "+dev.Name, "已检测到 iPhone 连续互通麦克风："+dev.Name))
 					} else {
 						name := audioDeviceName(s, lang, dev)
-						s.toast(trBi(lang, "Microphone detected: "+name, "已检测到麦克风："+name))
+						s.toast(t(s.tr, lang, "trial.phone.micFound", name))
 					}
 				}
 			}

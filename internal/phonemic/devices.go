@@ -42,25 +42,28 @@ var errDevice = errors.New("invalid phone device or access state")
 
 func WithDeviceStore(path string) Option {
 	return func(service *Service) {
-		store := &service.access
-		store.path = path
-		data, err := os.ReadFile(path)
-		if errors.Is(err, os.ErrNotExist) {
-			return
-		}
-		var list []Device
-		if err != nil || json.Unmarshal(data, &list) != nil || list == nil {
+		service.access.load(path)
+	}
+}
+
+func (store *deviceStore) load(path string) {
+	store.path = path
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	var list []Device
+	if err != nil || json.Unmarshal(data, &list) != nil || list == nil {
+		store.loadErr = errDevice
+		return
+	}
+	for _, device := range list {
+		if (device.DeviceID != LegacyID && !validDeviceID.MatchString(device.DeviceID)) ||
+			(device.Status != Approved && device.Status != Pending && device.Status != Blocked) || store.find(device.DeviceID) != nil {
 			store.loadErr = errDevice
 			return
 		}
-		for _, device := range list {
-			if (device.DeviceID != LegacyID && !validDeviceID.MatchString(device.DeviceID)) ||
-				(device.Status != Approved && device.Status != Pending && device.Status != Blocked) || store.find(device.DeviceID) != nil {
-				store.loadErr = errDevice
-				return
-			}
-			store.list = append(store.list, device)
-		}
+		store.list = append(store.list, device)
 	}
 }
 

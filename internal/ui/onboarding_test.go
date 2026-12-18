@@ -3,14 +3,21 @@ package ui
 import (
 	"context"
 	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	mygoui "github.com/egoist/mygo/ui"
+	"github.com/skip2/go-qrcode"
 	"github.com/ybbapp/mypeless/internal/agentcli"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
+	"github.com/ybbapp/mypeless/internal/phonemic"
 )
 
 func advanceOnboardingSplash(t *testing.T, tt *mygoui.Tester) {
@@ -105,7 +112,7 @@ func TestOnboardingFlowAndSkip(t *testing.T) {
 	var clip []string
 	tt := mygoui.NewTester(NewMainView(trialFake{ctrl}, &i18n.Translator{}, newTestOptions(ctrl, PageHome, &clip)), 980, 680)
 	advanceOnboardingSplash(t, tt)
-	if tt.HasText("Accessibility") || tt.HasText("Input Monitoring") || tt.HasText("Open System Settings") {
+	if !tt.HasText("Accessibility") || tt.HasText("Input Monitoring") || !tt.HasText("Local Network") {
 		t.Fatal(tt.Texts())
 	}
 	syncClick(t, tt, "Allow Microphone")
@@ -139,7 +146,7 @@ func TestOnboardingLater(t *testing.T) {
 	ctrl.snap.Permissions.Microphone = domain.PermissionDenied
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageHome, nil)), 980, 680)
 	advanceOnboardingSplash(t, tt)
-	if tt.HasText("Allow") || !tt.HasText("Open System Settings") {
+	if tt.HasExactText("Allow") || !tt.HasText("Open System Settings") {
 		t.Fatal(tt.Texts())
 	}
 	syncClick(t, tt, "Set Up Later")
@@ -195,14 +202,22 @@ func TestOnboardingAgent(t *testing.T) {
 
 func TestHoldTrialAndPermissionProbe(t *testing.T) {
 	ctrl := newFakeController(false)
+	ctrl.snap.Settings.GlobalDictation = domain.IntentEnabled
 	ctrl.snap.Permissions.InputMonitoring = domain.PermissionDenied
 	opts := newTestOptions(ctrl, PageHome, nil)
 	opts.Trial = trialFake{ctrl}
-	opts.ProbeGlobalShortcut = func(context.Context) (bool, error) { return true, nil }
+	probed := make(chan struct{}, 1)
+	opts.ProbeGlobalShortcut = func(context.Context) (bool, error) {
+		select {
+		case probed <- struct{}{}:
+		default:
+		}
+		return true, nil
+	}
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 900, 600)
 	advanceOnboardingSplash(t, tt)
-	syncClick(t, tt, "Optional · Dictate in other apps with a shortcut")
-	waitFor(t, tt, "working shortcut", func() bool { return tt.HasText("Dictation in other apps is ready") && !tt.HasText("Input Monitoring") })
+
+	waitFor(t, tt, "working shortcut", func() bool { return len(probed) > 0 && tt.HasText("Accessibility") && !tt.HasText("Input Monitoring") })
 	syncClick(t, tt, "Try Dictation")
 	tt.Frame()
 	button, ok := tt.Find("Click or hold to speak")
@@ -258,4 +273,288 @@ func TestTrialNoMicrophoneActions(t *testing.T) {
 	if !ok || !found || sound.Y != refresh.Y || sound.X+sound.W > refresh.X {
 		t.Fatal(sound, refresh)
 	}
+}
+func trialInvite(t *testing.T) domain.PhoneMicState {
+	t.Helper()
+	invite := "https://stream.example.org/m#0123456789abcdef0123456789abcdef"
+	code, err := qrcode.New(invite, qrcode.Medium)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return domain.PhoneMicState{HostName: "elo.local", LocalIPs: []string{"192.168.1.10"}, Waiting: true, Invite: invite, QR: code.Bitmap()}
+}
+
+func connectTrialPhone(st *domain.PhoneMicState) {
+	st.Connected = true
+	st.Waiting = false
+	st.Control = true
+	st.ControllerName = "iPhone 16"
+	st.ControllerDeviceID = "test-phone"
+	st.Route = "lan"
+}
+
+func TestOnboardingV2Screenshots(t *testing.T) {
+	const dir = "/tmp/onboarding-v2-screenshots"
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		file                  string
+		local, light, compact bool
+	}{
+		{"step1-nomic-dark", false, false, false}, {"step1-hasmic-light", true, true, false}, {"step2-pathA-qr-dark", false, false, false}, {"step2-pathA-connected-dark", false, false, false}, {"step2-pathB-collapsed-dark", true, false, false}, {"step2-pathB-expanded-dark", true, false, false}, {"step2-pathA-qr-light-compact", false, true, true},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			ctrl := newFakeController(false)
+			ctrl.snap.Settings.Language = domain.LanguageChinese
+			ctrl.snap.Settings.Theme = domain.ThemeDark
+			if tc.light {
+				ctrl.snap.Settings.Theme = domain.ThemeLight
+			}
+			if !tc.local {
+				ctrl.devices = nil
+				ctrl.snap.Permissions.Microphone = domain.PermissionDenied
+			}
+			ctrl.snap.Permissions.Accessibility = domain.PermissionDenied
+			opts := newTestOptions(ctrl, PageHome, nil)
+			opts.Trial = trialFake{ctrl}
+			phone := newFakeRotatingPhoneMicService(trialInvite(t))
+			opts.PhoneMic = phone
+			opts.WarmLocalNetwork = func(context.Context) error { return nil }
+			w, h := 980, 680
+			if tc.compact {
+				w, h = 820, 560
+			}
+			tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), float32(w), float32(h))
+			advanceOnboardingSplash(t, tt)
+			waitFor(t, tt, "access", func() bool { return tt.HasText("开始试说") && !tt.HasText("检测中…") })
+			if strings.HasPrefix(tc.file, "step2") {
+				syncClick(t, tt, "开始试说")
+				if tc.local {
+					waitFor(t, tt, "promo", func() bool { return tt.HasText("也可以把手机") })
+					if strings.Contains(tc.file, "expanded") {
+						syncClick(t, tt, "扫码试试")
+					}
+				}
+				if !tc.local || strings.Contains(tc.file, "expanded") {
+					waitFor(t, tt, "invite", func() bool { return tt.HasText("复制链接") })
+				}
+				if strings.Contains(tc.file, "connected") {
+					phone.setState(connectTrialPhone)
+					waitFor(t, tt, "connected", func() bool { return tt.HasText("iPhone 16") })
+				}
+			}
+			tt.MoveTo(mygoui.Point{X: 5, Y: 5})
+			tt.Advance(time.Second)
+			f, err := os.Create(filepath.Join(dir, tc.file+".png"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if err := png.Encode(f, tt.Image()); err != nil {
+				t.Fatal(err)
+			}
+			assertNoReactiveBugs(t, tt)
+		})
+	}
+}
+
+type sourceTrial struct {
+	trialFake
+	inputs chan string
+}
+
+func (f sourceTrial) RunTrial(ctx context.Context, cfg domain.STTConfig, id string, stop <-chan struct{}, preview func([]float32, string)) (string, error) {
+	f.inputs <- id
+	return f.trialFake.RunTrial(ctx, cfg, id, stop, preview)
+}
+
+func TestPhoneTrialBothPaths(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		name := "no mic"
+		if local {
+			name = "with mic"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctrl := newFakeController(false)
+			if !local {
+				ctrl.devices = []domain.AudioDevice{{ID: "continuity", Continuity: true}, {ID: "virtual", Virtual: true}}
+				ctrl.snap.Permissions.Microphone = domain.PermissionDenied
+			}
+			phone := newFakePhoneMicService(domain.PhoneMicState{LocalIPs: []string{"192.168.1.10"}})
+			var clip, phases []string
+			var remote func(domain.RemoteDictationAction)
+			released := false
+			opts := newTestOptions(ctrl, PageHome, &clip)
+			opts.PhoneMic = phone
+			inputs := make(chan string, 4)
+			opts.Trial = sourceTrial{trialFake{ctrl}, inputs}
+			opts.MountTrial = func(fn func(domain.RemoteDictationAction)) (func(string), func(), error) {
+				remote = fn
+				return func(phase string) { phases = append(phases, phase) }, func() { released = true }, nil
+			}
+			tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
+			advanceOnboardingSplash(t, tt)
+			waitFor(t, tt, "permissions", func() bool { return tt.HasText("Try Dictation") && !tt.HasText("Checking…") })
+			syncClick(t, tt, "Try Dictation")
+			if local {
+				syncClick(t, tt, "Try with QR")
+			}
+			waitFor(t, tt, "automatic room", func() bool { return tt.HasText("Copy Link") })
+			if local {
+				syncClick(t, tt, "Hide")
+				if tt.HasText("Copy Link") {
+					t.Fatal(tt.Texts())
+				}
+				syncClick(t, tt, "Try with QR")
+			} else {
+				syncClick(t, tt, "Plugged in a mic? Check again")
+				waitFor(t, tt, "sound settings", func() bool { return tt.HasText("Sound Settings") })
+				syncClick(t, tt, "LAN phone microphone QR code")
+				waitFor(t, tt, "zoom", func() bool { return tt.HasText("Close enlarged QR code") })
+				syncClick(t, tt, "Close enlarged QR code")
+			}
+			phone.setState(func(st *domain.PhoneMicState) { connectTrialPhone(st); st.Muted = true })
+			waitFor(t, tt, "muted", func() bool {
+				return tt.HasText("Phone mic is muted") && tt.HasText("iPhone 16") && !tt.HasText("Copy Link")
+			})
+			syncClick(t, tt, "Unmute")
+			waitFor(t, tt, "unmuted", func() bool { return !tt.HasText("Phone mic is muted") })
+			if local {
+				syncClick(t, tt, "Click or hold to speak")
+			} else {
+				remote(domain.RemoteStart)
+			}
+			waitFor(t, tt, "preview", func() bool { return tt.HasExactText("Tomorrow") })
+			remote(domain.RemoteStart)
+			remote(domain.RemoteQuickCommit)
+			waitFor(t, tt, "success", func() bool { return tt.HasText("Tomorrow at three") && tt.HasText("Next") })
+			if !slices.Equal(phases, []string{"listening", "transcribing", "idle"}) || len(inputs) != 1 || <-inputs != domain.PhoneMicDeviceID || len(clip) > 0 {
+				t.Fatal(phases, clip)
+			}
+			if !local {
+				phone.setState(func(st *domain.PhoneMicState) { st.Connected = false; st.ControllerDeviceID = "" })
+				waitFor(t, tt, "retained result", func() bool { return tt.HasText("Reconnect") && tt.HasText("Tomorrow at three") && tt.HasText("Next") })
+				phone.setState(connectTrialPhone)
+				waitFor(t, tt, "reconnected", func() bool { return tt.HasText("iPhone 16") })
+			}
+			syncClick(t, tt, "Next")
+			remote(domain.RemoteStart)
+			tt.Frame()
+			if !released || !phone.Snapshot().Connected || len(inputs) != 0 || len(ctrl.startedModes) > 0 || len(ctrl.requestedPerms) > 0 || ctrl.Snapshot().Settings.AudioDeviceID == domain.PhoneMicDeviceID {
+				t.Fatal("trial escaped page")
+			}
+			assertNoReactiveBugs(t, tt)
+		})
+	}
+}
+
+func TestOnboardingPermissionStates(t *testing.T) {
+	for _, blocked := range []bool{true, false} {
+		ctrl := newFakeController(false)
+		ctrl.devices = nil
+		ctrl.snap.Permissions.Microphone = domain.PermissionDenied
+		ctrl.snap.Permissions.SpeechRecognition = domain.PermissionDenied
+		ctrl.snap.Permissions.InputMonitoring = domain.PermissionDenied
+		ctrl.snap.Settings.GlobalDictation = domain.IntentEnabled
+		phone := newFakePhoneMicService(trialInvite(t))
+		opts := newTestOptions(ctrl, PageHome, nil)
+		opts.PhoneMic = phone
+		opts.ProbeGlobalShortcut = func(context.Context) (bool, error) {
+			return ctrl.Snapshot().Permissions.InputMonitoring == domain.PermissionGranted, nil
+		}
+		opts.WarmLocalNetwork = func(context.Context) error {
+			if blocked {
+				return syscall.EPERM
+			}
+			return nil
+		}
+		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
+		advanceOnboardingSplash(t, tt)
+		waitFor(t, tt, "AX followup", func() bool { return tt.HasText("Input Monitoring Needed") && tt.HasText("Skip for Now") })
+		syncClick(t, tt, "Enable")
+		want := "Tap Allow in the system prompt"
+		if blocked {
+			want = "Blocked by macOS"
+		}
+		waitFor(t, tt, "network", func() bool { return tt.HasText(want) && !tt.HasText("✓ Connected") })
+		phone.setState(connectTrialPhone)
+		st := ctrl.Snapshot().Permissions
+		st.SpeechRecognition = domain.PermissionGranted
+		st.InputMonitoring = domain.PermissionGranted
+		ctrl.setPermissions(st)
+		waitFor(t, tt, "ready", func() bool {
+			return tt.HasText("✓ Connected") && tt.HasText("Try Dictation") && !tt.HasText("Input Monitoring Needed")
+		})
+		assertNoReactiveBugs(t, tt)
+	}
+}
+
+func TestTrialPairingRecovery(t *testing.T) {
+	ctrl := newFakeController(false)
+	ctrl.devices = nil
+	opts := newTestOptions(ctrl, PageHome, nil)
+	opts.Trial = trialFake{ctrl}
+	phone := &accessPhone{fakePhoneMicService: newFakePhoneMicService(domain.PhoneMicState{Opening: true}), device: phonemic.Device{DeviceID: "old", DeviceName: "Old Phone", Status: phonemic.Pending}}
+	opts.PhoneMic = phone
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
+	advanceOnboardingSplash(t, tt)
+	syncClick(t, tt, "Try Dictation")
+	waitFor(t, tt, "no network", func() bool { return tt.HasText("Not connected to Wi-Fi or LAN") && !tt.HasText("Copy Link") })
+	phone.setState(func(st *domain.PhoneMicState) { st.LocalIPs = []string{"192.168.1.10"} })
+	waitFor(t, tt, "opening", func() bool { return tt.HasText("Preparing connection") })
+	tt.Advance(6 * time.Second)
+	waitFor(t, tt, "timeout", func() bool { return tt.HasText("reach the pairing service") })
+	phone.setState(func(st *domain.PhoneMicState) { st.ErrorKey = "phoneMic.secretError" })
+	waitFor(t, tt, "keychain", func() bool { return tt.HasText("Keychain") })
+	phone.setState(func(st *domain.PhoneMicState) { *st = trialInvite(t) })
+	waitFor(t, tt, "approval", func() bool { return tt.HasText("Approve") })
+	syncClick(t, tt, "Approve")
+	waitFor(t, tt, "approved", func() bool { return !tt.HasText("Approve") })
+	phone.setState(connectTrialPhone)
+	waitFor(t, tt, "connected", func() bool { return tt.HasText("iPhone 16") })
+	syncClick(t, tt, "Click or hold to speak")
+	waitFor(t, tt, "listening", func() bool { return tt.HasExactText("Tomorrow") })
+	phone.setState(func(st *domain.PhoneMicState) { st.Connected = false; st.ControllerDeviceID = "" })
+	waitFor(t, tt, "interrupted", func() bool { return tt.HasText("Scan again") && !tt.HasText("Tomorrow") })
+	ctrl.mu.Lock()
+	ctrl.devices = []domain.AudioDevice{{ID: "usb", Name: "USB Mic"}}
+	ctrl.mu.Unlock()
+	syncClick(t, tt, "Plugged in a mic? Check again")
+	waitFor(t, tt, "hot plug", func() bool { return tt.HasText("Try with QR") && tt.HasText("USB Mic") })
+	phone.setState(connectTrialPhone)
+	waitFor(t, tt, "connected", func() bool { return tt.HasText("iPhone 16") })
+	syncClick(t, tt, "Click or hold to speak")
+	syncClick(t, tt, "Skip Trial")
+	if !phone.Snapshot().Connected {
+		t.Fatal("skip disconnected phone")
+	}
+	assertNoReactiveBugs(t, tt)
+}
+func TestOnboardingLaterRequiresExplicitShortcutClick(t *testing.T) {
+	ctrl := newFakeController(false)
+	ctrl.snap.Settings.GlobalDictation = domain.IntentLater
+	ctrl.snap.Permissions.InputMonitoring = domain.PermissionDenied
+	opts := newTestOptions(ctrl, PageHome, nil)
+	opts.ProbeGlobalShortcut = func(context.Context) (bool, error) { return false, nil }
+	opts.EnableGlobalShortcut = func(ctx context.Context) error {
+		cfg := ctrl.Snapshot().Settings
+		cfg.GlobalDictation = domain.IntentEnabled
+		return ctrl.UpdateSettings(ctx, cfg)
+	}
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
+	advanceOnboardingSplash(t, tt)
+	tt.Advance(3 * time.Second)
+	if ctrl.Snapshot().Settings.GlobalDictation != domain.IntentLater || tt.HasText("Input Monitoring Needed") {
+		t.Fatal(tt.Texts())
+	}
+	syncClick(t, tt, "Enable Shortcuts")
+	waitFor(t, tt, "explicit enable", func() bool {
+		return ctrl.Snapshot().Settings.GlobalDictation == domain.IntentEnabled && tt.HasText("Input Monitoring Needed")
+	})
+	st := ctrl.Snapshot().Permissions
+	st.Accessibility = domain.PermissionDenied
+	ctrl.setPermissions(st)
+	waitFor(t, tt, "revoked", func() bool { return !tt.HasText("Input Monitoring Needed") })
+	assertNoReactiveBugs(t, tt)
 }

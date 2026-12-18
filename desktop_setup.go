@@ -22,7 +22,11 @@ import (
 type trialRunner struct{ domain.TrialController }
 
 func (r trialRunner) RunTrial(ctx context.Context, cfg domain.STTConfig, device string, stop <-chan struct{}, preview func([]float32, string)) (string, error) {
-	id, err := r.StartTrial(ctx, domain.TrialOptions{Config: cfg, DeviceID: device, ConfirmedTarget: domain.TrialTarget(cfg)})
+	return r.RunTrialPhased(ctx, domain.TrialOptions{Config: cfg, DeviceID: device, ConfirmedTarget: domain.TrialTarget(cfg)}, stop, preview, func() {})
+}
+
+func (r trialRunner) RunTrialPhased(ctx context.Context, opts domain.TrialOptions, stop <-chan struct{}, preview func([]float32, string), transcribing func()) (string, error) {
+	id, err := r.StartTrial(ctx, opts)
 	if err != nil {
 		return "", err
 	}
@@ -42,6 +46,8 @@ func (r trialRunner) RunTrial(ctx context.Context, cfg domain.STTConfig, device 
 				return "", context.Canceled
 			}
 			switch state.Phase {
+			case domain.TrialTranscribing:
+				transcribing()
 			case domain.TrialResult:
 				return state.Text, nil
 			case domain.TrialError:
@@ -55,16 +61,29 @@ func (r trialRunner) RunTrial(ctx context.Context, cfg domain.STTConfig, device 
 	}
 }
 
-// Called when the user opens the optional global shortcut setup.
+func enableShortcut(ctx context.Context, c *pipeline.Controller) error {
+	return c.EditSettings(ctx, func(s *domain.Settings) error { s.GlobalDictation = domain.IntentEnabled; return nil })
+}
+
 func probeShortcut(ctx context.Context, c *pipeline.Controller) (bool, error) {
-	if err := c.EditSettings(ctx, func(s *domain.Settings) error { s.GlobalDictation = domain.IntentEnabled; return nil }); err != nil {
+	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	err := c.EnsureHotkeys(ctx, false)
-	if errors.Is(err, domain.TapCreateFailed) || errors.Is(err, domain.ErrPermissionRequired) {
+	snap := c.Snapshot()
+	if snap.Settings.GlobalDictation != domain.IntentEnabled || len(snap.Settings.Hotkeys.Bindings) == 0 || snap.Permissions.Accessibility != domain.PermissionGranted {
+		return false, domain.ErrPermissionRequired
+	}
+	health := c.HotkeyHealth()
+	if health.Active {
+		return true, nil
+	}
+	if health.Failure == domain.TapCreateFailed {
 		return false, nil
 	}
-	return c.HotkeyHealth().Active, err
+	if health.Failure != "" {
+		return false, health.Failure
+	}
+	return false, domain.ErrBusy
 }
 
 type desktopSetup struct {

@@ -82,6 +82,7 @@ type Controller struct {
 	trial              *trialSession
 	trialID            uint64
 	rec                *recordingSession
+	trialPage          bool
 	recStarting        *recordingStart
 	procActive         bool
 	procGen            uint64
@@ -400,7 +401,7 @@ func (c *Controller) runHotkeyLoop(ctx context.Context, events <-chan domain.Hot
 
 func (c *Controller) handleHotkeyEvent(ctx context.Context, ev domain.HotkeyEvent) {
 	c.mu.Lock()
-	trial := false
+	trial := c.trialPage && c.rec == nil && c.recStarting == nil && !c.procActive && c.polish == nil
 	if c.trial != nil {
 		select {
 		case <-c.trial.done:

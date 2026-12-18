@@ -98,3 +98,19 @@ func TestGlobalIntentMigration(t *testing.T) {
 		}
 	}
 }
+func TestPhoneTrialPermissions(t *testing.T) {
+	st := PermissionObservation{DeviceAvailable: true, EngineReady: true, TrialPhoneMic: true, PermissionStatus: PermissionStatus{Microphone: PermissionDenied, SpeechRecognition: PermissionDenied}}
+	check := func(action PermissionAction, provider STTProvider, want Permission) {
+		t.Helper()
+		if got := Requirements(action, provider, "", "", st, ListenerHealth{}).BlockedBy; got != want {
+			t.Fatalf("%s %s blocked by %q, want %q", action, provider, got, want)
+		}
+	}
+	check(ActionMonitor, STTAppleSpeech, PermissionMicrophone)
+	check(ActionTrial, STTAppleSpeech, PermissionSpeechRecognition)
+	check(ActionTrial, STTOpenAI, "")
+	st.SpeechRecognition = PermissionGranted
+	check(ActionTrial, STTAppleSpeech, "")
+	st.TrialPhoneMic = false
+	check(ActionTrial, STTAppleSpeech, PermissionMicrophone)
+}

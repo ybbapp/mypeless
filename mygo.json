@@ -13,6 +13,7 @@
     "minimumSystemVersion": "13.0",
     "entitlements": "entitlements.plist",
     "infoPlist": {
+      "NSLocalNetworkUsageDescription": "用于在同一局域网连接手机并接收手机麦克风音频。",
       "NSMicrophoneUsageDescription": "Mypeless records your voice when you dictate.",
       "NSSpeechRecognitionUsageDescription": "Mypeless uses Apple Speech to turn your recordings into text when you choose it."
     }

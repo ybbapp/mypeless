@@ -21,6 +21,24 @@ type trialSession struct {
 	subs       map[chan domain.TrialState]struct{}
 }
 
+// ReserveTrialPage blocks ordinary dictation even between practice recordings.
+// Call the returned release function whenever non-nil, including a busy page.
+func (c *Controller) ReserveTrialPage() (func(), error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.trialPage {
+		return nil, domain.ErrBusy
+	}
+	c.trialPage = true
+	release := func() { c.mu.Lock(); c.trialPage = false; c.mu.Unlock() }
+	// A pre-existing dictation must keep its stop/cancel route. Reserve the
+	// next start while the page displays the busy state.
+	if c.rec != nil || c.procActive || c.polish != nil || c.recStarting != nil && c.trial == nil {
+		return release, domain.ErrBusy
+	}
+	return release, nil
+}
+
 func (c *Controller) StartTrial(parent context.Context, opts domain.TrialOptions) (uint64, error) {
 	if err := parent.Err(); err != nil {
 		return 0, err
@@ -215,13 +233,34 @@ func (c *Controller) captureTrial(ctx context.Context, s *trialSession, opts dom
 	if err != nil {
 		return "", err
 	}
+	devices, err := c.deps.Audio.ListDevices(ctx)
+	if err != nil {
+		return "", err
+	}
+	phone := opts.DeviceID == domain.PhoneMicDeviceID
+	var device string
+	for _, d := range devices {
+		if opts.DeviceID != "" && d.ID != opts.DeviceID {
+			continue
+		}
+		if (phone && d.Remote) || (!phone && d.LocalTrialMic()) {
+			device = d.ID
+			if d.Default || opts.DeviceID != "" {
+				break
+			}
+		}
+	}
+	// A blank ID would allow the router to capture both inputs.
+	if device == "" {
+		return "", domain.ErrNotFound
+	}
 	if c.deps.Native != nil {
 		perms, err := c.deps.Native.Permissions(ctx)
 		if err != nil {
 			return "", err
 		}
 		req := domain.Requirements(domain.ActionTrial, cfg.Provider, "", "", domain.PermissionObservation{
-			PermissionStatus: perms, DeviceAvailable: true,
+			PermissionStatus: perms, DeviceAvailable: true, TrialPhoneMic: phone,
 		}, domain.ListenerHealth{})
 		if req.BlockedBy != "" {
 			return "", domain.ErrPermissionRequired
@@ -232,34 +271,13 @@ func (c *Controller) captureTrial(ctx context.Context, s *trialSession, opts dom
 			return "", err
 		}
 	}
-	devices, err := c.deps.Audio.ListDevices(ctx)
-	if err != nil {
-		return "", err
-	}
-	// An empty router ID can activate dual capture, including the phone.
-	var device string
-	for _, d := range devices {
-		if d.Remote || d.Continuity || d.ID == "" {
-			continue
-		}
-		if d.ID == opts.DeviceID {
-			device = d.ID
-			break
-		}
-		if device == "" || d.Default {
-			device = d.ID
-		}
-	}
-	if device == "" {
-		return "", domain.ErrNotFound
-	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if err := c.deps.Audio.Start(ctx, domain.RecordingOptions{DeviceID: device, MaxDuration: opts.MaxDuration}); err != nil {
+	if err := c.deps.Audio.Start(ctx, domain.RecordingOptions{PhoneControllerID: opts.PhoneControllerID, Trial: phone, DeviceID: device, MaxDuration: opts.MaxDuration}); err != nil {
 		return "", err
 	}
-	c.listenTrial(ctx, s, opts.MaxDuration)
+	c.listenTrial(ctx, s, opts.MaxDuration, engine, cfg)
 	cleanup, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	buf, err := c.deps.Audio.Stop(cleanup)
 	cancel()
@@ -312,13 +330,32 @@ func (c *Controller) updateTrial(s *trialSession, phase domain.TrialPhase, level
 	}
 }
 
-func (c *Controller) listenTrial(ctx context.Context, s *trialSession, limit time.Duration) {
+func (c *Controller) listenTrial(ctx context.Context, s *trialSession, limit time.Duration, engine domain.STTEngine, cfg domain.STTConfig) {
 	timer := time.NewTimer(limit)
 	defer timer.Stop()
 	ticker := time.NewTicker(levelPublishInterval)
 	defer ticker.Stop()
 	ch := c.deps.Audio.LevelsChannel()
 	c.updateTrial(s, domain.TrialListening, nil)
+	// Preview only on-device. Stop returns the complete track even when the
+	// preview channel drops chunks. Cloud engines receive one request at most.
+	var chunks <-chan domain.AudioChunk
+	var stream domain.StreamingSTTSession
+	if live, ok := engine.(domain.StreamingSTTEngine); ok && cfg.Provider == domain.STTAppleSpeech {
+		preview, err := live.StartStream(ctx, domain.TranscribeOptions{Config: cfg}, func(part domain.PartialTranscript) {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			if c.trial == s && !s.cancelled && s.state.Phase == domain.TrialListening && part.Text != "" {
+				s.state.Text = part.Text
+				s.publish(false)
+			}
+		})
+		if err == nil && preview != nil {
+			stream = preview
+			defer stream.Cancel()
+			chunks = c.deps.Audio.Samples()
+		}
+	}
 	levels := make([]float32, 0, maxWaveformLevels)
 	dirty := false
 	for {
@@ -329,6 +366,10 @@ func (c *Controller) listenTrial(ctx context.Context, s *trialSession, limit tim
 			return
 		case <-timer.C:
 			return
+		case chunk, ok := <-chunks:
+			if !ok || stream.PushAudio(chunk) != nil {
+				chunks = nil
+			}
 		case v, ok := <-ch:
 			if !ok {
 				return

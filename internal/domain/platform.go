@@ -15,8 +15,10 @@ type AudioDevice struct {
 }
 
 type RecordingOptions struct {
-	DeviceID    string // empty selects the system default
-	MaxDuration time.Duration
+	PhoneControllerID string // Bind a phone trial to the controller selected at press time.
+	Trial             bool   // Discard incomplete phone tracks on controller loss.
+	DeviceID          string // empty selects the system default
+	MaxDuration       time.Duration
 }
 
 // AudioFormat describes interleaved, normalized float32 PCM. Frame i starts
@@ -117,6 +119,7 @@ const (
 	PermissionAccessibility     Permission = "accessibility"
 	PermissionInputMonitoring   Permission = "input_monitoring"
 	PermissionSpeechRecognition Permission = "speech_recognition"
+	PermissionLocalNetwork      Permission = "local_network"
 	PermissionScreenRecording   Permission = "screen_recording"
 )
 

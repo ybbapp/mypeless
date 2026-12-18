@@ -20,12 +20,18 @@ var pcmFormat = domain.AudioFormat{SampleRate: sampleRate, Channels: 1}
 const samplePeriod = time.Second / sampleRate
 
 type recording struct {
-	data    []float32
-	samples chan domain.AudioChunk
-	levels  chan float32
-	timer   *time.Timer
-	limit   int
-	done    bool
+	trial, interrupted bool
+	data               []float32
+	samples            chan domain.AudioChunk
+	levels             chan float32
+	timer              *time.Timer
+	limit              int
+	done               bool
+}
+
+func (r *recording) disconnect() {
+	r.interrupted = r.trial
+	r.finish()
 }
 
 func (r *recording) finish() {
@@ -104,10 +110,14 @@ func (s *Service) Start(ctx context.Context, opts domain.RecordingOptions) error
 	if s.recording != nil {
 		return domain.ErrBusy
 	}
+	if opts.Trial && (!s.state.Connected || opts.PhoneControllerID != "" && opts.PhoneControllerID != s.state.ControllerDeviceID) {
+		return domain.ErrNotFound
+	}
 	if !s.state.Connected {
 		return errDisconnected
 	}
 	r := &recording{
+		trial:   opts.Trial,
 		samples: make(chan domain.AudioChunk, 8),
 		levels:  make(chan float32, 8),
 		limit:   -1,
@@ -118,6 +128,16 @@ func (s *Service) Start(ctx context.Context, opts domain.RecordingOptions) error
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			r.finish()
+		})
+	}
+	if opts.Trial {
+		// A connected browser can still be waiting for its own mic permission.
+		time.AfterFunc(3*time.Second, func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if s.recording == r && len(r.data) == 0 {
+				r.finish()
+			}
 		})
 	}
 	s.recording = r
@@ -133,6 +153,9 @@ func (s *Service) Stop(ctx context.Context) (domain.AudioBuffer, error) {
 	}
 	r.finish()
 	s.recording = nil
+	if r.interrupted {
+		return domain.AudioBuffer{}, domain.ErrNotFound
+	}
 	return domain.AudioBuffer{Format: pcmFormat, Samples: r.data, Duration: time.Duration(len(r.data)) * samplePeriod}, ctx.Err()
 }
 

@@ -178,6 +178,13 @@ func (s *Service) run(room *pairing, endpoint, id string) {
 			replaced = true
 			return
 		}
+		s.mu.Lock()
+		if s.room == room && !s.state.Connected {
+			s.state.Opening = true
+			s.state.Waiting = false
+			s.notifyLocked()
+		}
+		s.mu.Unlock()
 		// Never log network errors verbatim: a dial error can contain the invite credential.
 		log.Printf("phonemic: signaling unavailable (close=%d), retrying in %s", websocket.CloseStatus(err), delay)
 		timer := time.NewTimer(delay)
@@ -185,6 +192,10 @@ func (s *Service) run(room *pairing, endpoint, id string) {
 		case <-room.ctx.Done():
 			timer.Stop()
 			return
+		case <-room.retry:
+			timer.Stop()
+			delay = time.Second
+			continue
 		case <-timer.C:
 		}
 		delay = min(2*delay, 10*time.Second)
@@ -648,6 +659,7 @@ func (s *Service) refreshInterfaces(room *pairing) {
 		return
 	}
 	s.state.HostName, s.state.LocalIPs = name, ips
+	s.notifyLocked()
 	s.mu.Unlock()
 	s.refreshHostInfo()
 }

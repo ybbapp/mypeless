@@ -130,6 +130,13 @@ func TestDeviceAccess(t *testing.T) {
 	if broken.Connect(testCode) == nil || broken.Snapshot().ErrorKey != "phoneMic.deviceError" {
 		t.Fatal("invalid store failed open")
 	}
+	if err := os.WriteFile(path, []byte("[]"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Invalid token stops before opening any network connection.
+	if broken.Connect("invalid") == nil || broken.access.loadErr != nil {
+		t.Fatal("repaired store was not reloaded")
+	}
 }
 
 func TestChallengeBindsSignedOffer(t *testing.T) {

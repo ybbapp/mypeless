@@ -183,7 +183,8 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	}, pipeline.WithSyncEngine(engine))
 	phoneMic.SetHostVersion(appVersion, hostProtocolVer)
 	phoneMic.SetCompute(ctrl)
-	phoneMic.SetRemote(bridge.(domain.RemoteDesktop), phoneDictation(ctrl))
+	trials := &trialRouter{reserve: ctrl.ReserveTrialPage, ordinary: phoneDictation(ctrl), send: phoneMic.SendCaption}
+	phoneMic.SetRemote(bridge.(domain.RemoteDesktop), trials.dispatch)
 	syncPhoneRemote(ctrl.Snapshot(), phoneMic)
 	go refreshHostScreen(ctx, bridge, phoneMic)
 	if vocabStore != nil {
@@ -205,7 +206,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		},
 	})
 	updateMgr.Start(ctx)
-	go streamPhoneCaptions(ctrl.Subscribe(ctx), phoneMic)
+	go streamPhoneCaptions(ctrl.Subscribe(ctx), phoneMic, trials)
 	go pollPhoneRemote(ctx, ctrl, phoneMic)
 	app.OnWillQuit(func(*mygo.QuitEvent) {
 		cancel()
@@ -266,20 +267,24 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		desktopCLI.Setup = setup.SetupCoordinator
 	}
 	opts := ui.MainWindowOptions(ctrl, tr, ui.MainViewOptions{
-		Navigator:           navigator,
-		Trial:               trialRunner{ctrl},
-		ProbeGlobalShortcut: func(ctx context.Context) (bool, error) { return probeShortcut(ctx, ctrl) },
-		Setup:               setup,
-		PermissionService:   ui.NewPermissionFlowService(ctrl),
-		MicMonitor:          micMonitor,
-		HistoryAudioPlayer:  historyPlayer,
-		PhoneMic:            phoneMic,
-		OMLX:                omlxMgr,
-		Profile:             profileSvc,
-		AgentCLI:            ui.NewAgentCLIAdapter(agentMgr, agentRunner),
-		CLIExecutable:       cliExecutable,
-		DiagnosticReport:    desktopCLI.DoctorJSON,
-		UsageSummary:        store.UsageSummary,
+		Navigator:            navigator,
+		Trial:                trialRunner{ctrl},
+		MountTrial:           trials.mount,
+		WarmLocalNetwork:     native.WarmLocalNetwork,
+		EnableGlobalShortcut: func(ctx context.Context) error { return enableShortcut(ctx, ctrl) },
+		RetryGlobalShortcut:  func(ctx context.Context) error { return ctrl.EnsureHotkeys(ctx, false) },
+		ProbeGlobalShortcut:  func(ctx context.Context) (bool, error) { return probeShortcut(ctx, ctrl) },
+		Setup:                setup,
+		PermissionService:    ui.NewPermissionFlowService(ctrl),
+		MicMonitor:           micMonitor,
+		HistoryAudioPlayer:   historyPlayer,
+		PhoneMic:             phoneMic,
+		OMLX:                 omlxMgr,
+		Profile:              profileSvc,
+		AgentCLI:             ui.NewAgentCLIAdapter(agentMgr, agentRunner),
+		CLIExecutable:        cliExecutable,
+		DiagnosticReport:     desktopCLI.DoctorJSON,
+		UsageSummary:         store.UsageSummary,
 		WatchAudioDevices: func(watchCtx context.Context) <-chan struct{} {
 			return watchMicrophones(watchCtx, audio.WatchDevices(watchCtx), phoneMic.WatchDevices(watchCtx))
 		},
@@ -583,9 +588,7 @@ func syncPhoneRemote(snapshot domain.AppSnapshot, phoneMic *phonemic.Service) {
 	phoneMic.SetScreenPermission(snapshot.Permissions.ScreenRecording == domain.PermissionGranted)
 }
 
-func streamPhoneCaptions(snapshots <-chan domain.AppSnapshot, phoneMic *phonemic.Service) {
-	var previous phonemic.CaptionUpdate
-	var delivered bool
+func streamPhoneCaptions(snapshots <-chan domain.AppSnapshot, phoneMic *phonemic.Service, trials *trialRouter) {
 	for snapshot := range snapshots {
 		syncPhoneRemote(snapshot, phoneMic)
 		state := snapshot.Capsule
@@ -600,12 +603,7 @@ func streamPhoneCaptions(snapshots <-chan domain.AppSnapshot, phoneMic *phonemic
 			AutoPolish:    snapshot.Settings.AutoPolish,
 			CanSkipPolish: state.CanSkipPolish,
 		}
-		if !delivered || update != previous {
-			delivered = phoneMic.SendCaption(update) == nil
-			if delivered {
-				previous = update
-			}
-		}
+		trials.capsule(update)
 	}
 }
 

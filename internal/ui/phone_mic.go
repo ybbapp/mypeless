@@ -40,7 +40,7 @@ func (s *appState) refreshPhoneState() {
 	if st.ControllerDeviceID != previous.ControllerDeviceID || st.ControllerName != previous.ControllerName {
 		s.refreshAudioDevices()
 	}
-	if st.ControllerDeviceID != previous.ControllerDeviceID {
+	if s.snap.Peek().Settings.OnboardingComplete && st.ControllerDeviceID != previous.ControllerDeviceID {
 		next := s.snap.Peek().Settings
 		switch {
 		case st.Connected && st.ControllerDeviceID != "" && next.AudioDeviceID != phonemic.DeviceID:
@@ -881,6 +881,13 @@ func renderPhoneQR(s *appState, label string, size float32) {
 		if len(matrix) == 0 {
 			return
 		}
+		// The button already provides a white margin. Use the spare quiet
+		// modules for a larger integer pixel pitch on small onboarding codes.
+		inset := 0
+		if size <= 128 && len(matrix) >= 29 && !slices.Contains(matrix[0], true) && len(matrix[4]) > 4 && matrix[4][4] {
+			matrix = matrix[4 : len(matrix)-4]
+			inset = 4
+		}
 		cell := float32(math.Floor(float64(min(rect.W, rect.H) / float32(len(matrix)))))
 		if cell < 1 {
 			cell = 1
@@ -892,7 +899,7 @@ func renderPhoneQR(s *appState, label string, size float32) {
 		for row, modules := range matrix {
 			for col, dark := range modules {
 				if dark {
-					p.Fill(mygoui.Rect{X: x + float32(col)*cell, Y: y + float32(row)*cell, W: cell, H: cell}, ink, 0)
+					p.Fill(mygoui.Rect{X: x + float32(col-inset)*cell, Y: y + float32(row)*cell, W: cell, H: cell}, ink, 0)
 				}
 			}
 		}

@@ -75,7 +75,7 @@ func TestTrialIsolation(t *testing.T) {
 	c := trialController(t, a, engine)
 	before := c.Snapshot()
 	ctx := t.Context()
-	opts := domain.TrialOptions{DeviceID: "phone", MaxDuration: time.Minute, Config: domain.STTConfig{Languages: []string{"zh"}}}
+	opts := domain.TrialOptions{MaxDuration: time.Minute, Config: domain.STTConfig{Languages: []string{"zh"}}}
 	id, err := c.StartTrial(ctx, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -301,5 +301,119 @@ func TestHotkeyIntentAcrossActivation(t *testing.T) {
 	}
 	if err := c.Start(ctx); err != nil || len(listener.attempts) != 2 {
 		t.Fatal(err)
+	}
+}
+
+type phoneTrialNative struct{ trialNative }
+
+func (phoneTrialNative) Permissions(context.Context) (domain.PermissionStatus, error) {
+	return domain.PermissionStatus{Microphone: domain.PermissionDenied, SpeechRecognition: domain.PermissionGranted}, nil
+}
+
+func TestExplicitTrialSource(t *testing.T) {
+	local := domain.AudioDevice{ID: "local", Default: true}
+	phone := domain.AudioDevice{ID: domain.PhoneMicDeviceID, Remote: true}
+	for _, tc := range []struct {
+		name, device string
+		devices      []domain.AudioDevice
+		want         error
+	}{
+		{"phone only", phone.ID, []domain.AudioDevice{phone}, nil},
+		{"phone alongside default", phone.ID, []domain.AudioDevice{local, phone}, nil},
+		{"disconnected", phone.ID, []domain.AudioDevice{local}, domain.ErrNotFound},
+		{"incorrect source", phone.ID, []domain.AudioDevice{{ID: phone.ID}}, domain.ErrNotFound},
+		{"other remote", "other", []domain.AudioDevice{{ID: "other", Remote: true}, local}, domain.ErrNotFound},
+		{"missing local", "gone", []domain.AudioDevice{local}, domain.ErrNotFound},
+		{"default", "", []domain.AudioDevice{local, phone}, domain.ErrPermissionRequired},
+		{"no local", "", []domain.AudioDevice{phone}, domain.ErrNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newTrialAudio()
+			a.devices = tc.devices
+			c := trialController(t, a, &fakeSTTEngine{fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+				return domain.Transcription{Text: "practice"}, nil
+			}})
+			c.deps.Native = phoneTrialNative{}
+			release, err := c.ReserveTrialPage()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			if c.StartRecording(t.Context(), domain.HotkeyPTT) != domain.ErrBusy {
+				t.Fatal("ordinary recording started while idle")
+			}
+			id, err := c.StartTrial(t.Context(), domain.TrialOptions{DeviceID: tc.device})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.want != nil {
+				if got := trialPhase(t, c, id, domain.TrialError); got.Err != tc.want || a.opts.DeviceID != "" {
+					t.Fatal(got, a.opts)
+				}
+				return
+			}
+			trialPhase(t, c, id, domain.TrialListening)
+			if a.opts.DeviceID != phone.ID || !a.opts.Trial {
+				t.Fatal(a.opts)
+			}
+			if err := c.StopTrial(t.Context(), id); err != nil {
+				t.Fatal(err)
+			}
+			if state := trialPhase(t, c, id, domain.TrialResult); state.Text != "practice" {
+				t.Fatal(state)
+			}
+		})
+	}
+}
+func TestTrialPreviewAndCompleteTrack(t *testing.T) {
+	a := newTrialAudio()
+	transcribing := make(chan struct{})
+	finish := make(chan struct{})
+	batch := &fakeSTTEngine{fn: func(ctx context.Context, buf domain.AudioBuffer, _ domain.TranscribeOptions) (domain.Transcription, error) {
+		if !reflect.DeepEqual(buf, a.stopBuf) {
+			t.Error("preview replaced complete track")
+		}
+		close(transcribing)
+		select {
+		case <-finish:
+			return domain.Transcription{Text: "complete"}, nil
+		case <-ctx.Done():
+			return domain.Transcription{}, ctx.Err()
+		}
+	}}
+	c := trialController(t, a, batch)
+	live := &fakeStreamEngine{fakeSTTEngine: batch, start: func(_ context.Context, opts domain.TranscribeOptions, partial func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+		if !opts.Config.RequireOnDevice {
+			t.Error("remote preview")
+		}
+		return &fakeStreamSession{push: func(domain.AudioChunk) error { partial(domain.PartialTranscript{Text: "preview"}); return nil }, cancel: func() {}}, nil
+	}}
+	c.deps.STT = &fakeSTTRegistry{engines: map[domain.STTProvider]domain.STTEngine{domain.STTAppleSpeech: live}}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	id, err := c.StartTrial(ctx, domain.TrialOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	trialPhase(t, c, id, domain.TrialListening)
+	a.samplesCh <- domain.AudioChunk{Samples: []float32{.2}}
+	a.pushLevel(.4)
+	for st := range c.SubscribeTrial(ctx, id) {
+		if st.Text == "preview" && len(st.Levels) == 1 {
+			break
+		}
+	}
+	if err := c.StopTrial(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-transcribing:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	trialPhase(t, c, id, domain.TrialTranscribing)
+	close(finish)
+	if st := trialPhase(t, c, id, domain.TrialResult); st.Text != "complete" {
+		t.Fatal(st)
 	}
 }

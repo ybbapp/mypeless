@@ -76,7 +76,7 @@ func (s *Service) setControllerLocked(room *pairing, next *peer) {
 	if old != nil {
 		// A replacement WebRTC connection for the same device keeps its track.
 		if s.recording != nil && (next == nil || old.deviceID == "" || old.deviceID != next.deviceID) {
-			s.recording.finish()
+			s.recording.disconnect()
 		}
 		old.fileRx.close()
 		s.silenceLocked()

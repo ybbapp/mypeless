@@ -2,7 +2,10 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
+	"syscall"
 	"time"
 
 	"github.com/egoist/mygo/style"
@@ -180,9 +183,10 @@ func (s *appState) finishBasics(after func()) {
 func renderOnboardingFlow(s *appState, lang domain.Language) {
 	label := func(key string) string { return t(s.tr, lang, key) }
 	step := s.onboardingStep
+	network := mygoui.NewSignal("")
 	finish := func() { s.finishBasics(nil) }
 	mygoui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
-		mygoui.Row().DragWindow().Style(style.Height(64), style.Align(style.Center), style.Justify(style.Center), style.Gap(7)).Children(func() {
+		mygoui.Row().DragWindow().Style(style.Height(56), style.Align(style.Center), style.Justify(style.Center), style.Gap(7)).Children(func() {
 			for i := range 3 {
 				mygoui.Box().Style(style.Height(6), style.Radius(3), style.Dynamic(func() style.Attr {
 					if step.Get() == i {
@@ -194,25 +198,29 @@ func renderOnboardingFlow(s *appState, lang domain.Language) {
 					return style.Of(style.Width(6), style.Background(style.Palette.Border))
 				}))
 			}
-			mygoui.Button(label("intro.later")).Style(style.Position(style.Absolute), style.Right(20), style.Top(17), style.Background(style.Transparent), style.BorderWidth(0)).Disabled(s.syncBusy.Get).OnClick(finish)
+			mygoui.Button(label("intro.later")).Style(style.Position(style.Absolute), style.Right(20), style.Top(13), style.Background(style.Transparent), style.BorderWidth(0)).Disabled(s.syncBusy.Get).OnClick(finish)
 		})
 		mygoui.DynamicOn(step.Get, func(index int) {
 			success := mygoui.NewSignal(false)
 			noAgent := mygoui.NewSignal(false)
 			ready := func() bool {
 				st := s.permStatus.Get()
-				return st.Microphone == domain.PermissionGranted && (!needsSpeech(s.settingsDraft.Get().STT.Provider) || st.SpeechRecognition == domain.PermissionGranted)
+				micOK := st.Microphone == domain.PermissionGranted || s.audioDevsLoaded.Get() && !hasTrialMic(s.audioDevs.Get())
+				return micOK && (!needsSpeech(s.snap.Get().Settings.STT.Provider) || st.SpeechRecognition == domain.PermissionGranted)
 			}
 			mygoui.ScrollView().Style(style.Grow(1), style.Width(style.Fill)).Children(func() {
-				mygoui.Column().Style(style.Dynamic(func() style.Attr { return style.MinHeight(max(0, s.uiCtx.Size().Get().Height-120)) }), style.Justify(style.Center), style.Align(style.Center), style.Padding(16)).Children(func() {
-					mygoui.Column().Style(cardStyle, style.Width(style.Fill), style.MaxWidth(560), style.Padding(28), style.Radius(14), style.Gap(18)).Children(func() {
-						mygoui.Text(label([]string{"intro.basic", "trial.title", "setup.title"}[index])).Style(style.FontSize(21), style.FontWeight(style.Semibold))
-						switch index {
-						case 0:
-							renderBasicAccess(s, lang)
-						case 1:
-							renderTrial(s, lang, success)
-						case 2:
+				mygoui.Column().Style(style.Dynamic(func() style.Attr { return style.MinHeight(max(0, s.uiCtx.Size().Get().Height-112)) }), style.Justify(style.Center), style.Align(style.Center), style.Padding(16, 24)).Children(func() {
+					if index == 1 {
+						renderTrial(s, lang, success)
+						return
+					}
+					onboardingCard(func() {
+						if index == 0 {
+							introTitle(label("intro.basic"))
+							mygoui.Text(label("intro.basicSubtitle")).Style(mutedTextStyle)
+							renderBasicAccess(s, lang, network)
+						} else {
+							introTitle(label("setup.title"))
 							renderSetupActions(s, lang, noAgent)
 						}
 					})
@@ -245,8 +253,21 @@ func needsSpeech(provider domain.STTProvider) bool {
 	return provider == "" || provider == domain.STTAppleSpeech
 }
 
-func renderBasicAccess(s *appState, lang domain.Language) {
-	expanded := mygoui.NewSignal(false)
+func onboardingCard(body func()) {
+	mygoui.Column().Style(cardStyle, style.Width(style.Fill), style.MaxWidth(580), style.Padding(24, 28), style.Radius(14), style.Gap(10)).Children(body)
+}
+
+func introTitle(title string) {
+	mygoui.Text(title).Style(style.FontSize(21), style.FontWeight(style.Semibold))
+}
+
+func hasTrialMic(devices []domain.AudioDevice) bool {
+	return slices.ContainsFunc(devices, domain.AudioDevice.LocalTrialMic)
+}
+
+func renderBasicAccess(s *appState, lang domain.Language, network *mygoui.Signal[string]) {
+	label := func(key string) string { return t(s.tr, lang, key) }
+	missing := func() bool { return s.audioDevsLoaded.Get() && !hasTrialMic(s.audioDevs.Get()) }
 	waiting := mygoui.NewSignal(domain.Permission(""))
 	mygoui.Effect(func() {
 		p := waiting.Get()
@@ -258,14 +279,35 @@ func renderBasicAccess(s *appState, lang domain.Language) {
 			mygoui.OnCleanup(func() { cancel() })
 		}
 	})
-	row := func(p domain.Permission) {
-		title := permissionTitle(s.tr, lang, p)
-		mygoui.Row().Style(style.Align(style.Center), style.Gap(10)).Children(func() {
+	line := func() { mygoui.Box().Style(style.Height(1), style.Background(currentTokens().BorderSubtle)) }
+	row := func(title, desc, tag string, tone badgeTone, action func()) {
+		mygoui.Row().Style(style.MinHeight(56), style.Gap(10), style.Align(style.Center)).Children(func() {
 			mygoui.Column().Style(style.Grow(1), style.Width(0), style.Gap(4)).Children(func() {
-				mygoui.Text(title).Style(style.FontWeight(style.Medium))
-				mygoui.Text(permissionDesc(s.tr, lang, p)).Style(mutedTextStyle)
+				mygoui.Row().Style(style.Align(style.Center), style.Gap(6)).Children(func() {
+					mygoui.Text(title).Style(style.FontWeight(style.Medium))
+					if tag != "" {
+						statusBadge(tag, tone)
+					}
+				})
+				mygoui.Text(desc).Style(mutedTextStyle)
 			})
-			mygoui.DynamicOn(func() domain.PermissionState { return permissionStateFromStatus(s.permStatus.Get(), p) }, func(state domain.PermissionState) {
+			action()
+		})
+	}
+	permission := func(p domain.Permission) {
+		title := permissionTitle(s.tr, lang, p)
+		desc := permissionDesc(s.tr, lang, p)
+		if p != domain.PermissionMicrophone {
+			desc = label("permissions." + string(p) + ".onboardingDesc")
+		}
+		row(title, desc, "", toneNeutral, func() {
+			mygoui.DynamicOn(func() domain.PermissionState {
+				state := permissionStateFromStatus(s.permStatus.Get(), p)
+				if p == domain.PermissionAccessibility && state == domain.PermissionNotDetermined && waiting.Get() == p {
+					return domain.PermissionDenied
+				}
+				return state
+			}, func(state domain.PermissionState) {
 				switch state {
 				case domain.PermissionGranted:
 					mygoui.Text("✓ "+t(s.tr, lang, "permissions.status.granted")).Style(style.TextColor(currentTokens().Success), style.FontSize(12))
@@ -291,63 +333,193 @@ func renderBasicAccess(s *appState, lang domain.Language) {
 			})
 		})
 	}
-	row(domain.PermissionMicrophone)
-	mygoui.Show(func() bool { return needsSpeech(s.settingsDraft.Get().STT.Provider) }, func() { row(domain.PermissionSpeechRecognition) })
-	mygoui.Button(t(s.tr, lang, "intro.global")).Style(style.Background(style.Transparent), style.BorderWidth(0)).OnClick(func() { expanded.Set(!expanded.Peek()) })
-	mygoui.Show(expanded, func() {
-		mygoui.DynamicOn(func() bool { return s.permStatus.Get().Accessibility == domain.PermissionGranted }, func(ax bool) {
-			if !ax {
-				row(domain.PermissionAccessibility)
-				return
+	mygoui.Column().Children(func() {
+		mygoui.DynamicOn(func() string {
+			if !s.audioDevsLoaded.Get() {
+				return "checking"
 			}
-			probe := s.opts.ProbeGlobalShortcut
-			if probe == nil {
-				row(domain.PermissionInputMonitoring)
-				return
+			if s.audioScanFailed.Get() {
+				return "error"
 			}
-			ctx, cancel := context.WithCancel(s.ctx)
-			mygoui.OnCleanup(cancel)
-			status := mygoui.NewSignal("checking")
-			check := func() {
-				if status.Peek() != "checking" {
-					status.Set("checking")
-				}
-				s.runAsync(func() {
-					healthy, err := probe(ctx)
-					s.post(func() {
-						if ctx.Err() != nil {
-							return
+			if missing() {
+				return "missing"
+			}
+			return "local"
+		}, func(state string) {
+			p := domain.PermissionMicrophone
+			title := permissionTitle(s.tr, lang, p)
+			switch state {
+			case "checking":
+				row(title, permissionDesc(s.tr, lang, p), "", toneNeutral, func() { mygoui.Text(label("intro.micChecking")).Style(mutedTextStyle) })
+			case "error":
+				row(title, label("intro.micError"), "", toneNeutral, func() { mygoui.Button(label("common.retry")).OnClick(s.refreshAudioDevices) })
+			case "missing":
+				row(title, label("intro.micMissingDesc"), label("intro.micMissingTag"), toneNeutral, func() { mygoui.Text(label("intro.micMissingAction")).Style(mutedTextStyle) })
+			default:
+				permission(p)
+			}
+		})
+		mygoui.Show(func() bool { return needsSpeech(s.snap.Get().Settings.STT.Provider) }, func() { line(); permission(domain.PermissionSpeechRecognition) })
+		line()
+		permission(domain.PermissionAccessibility)
+		renderShortcutCheck(s, lang, waiting)
+		line()
+		mygoui.DynamicOn(missing, func(noMic bool) {
+			desc, tag, tone := "desc", "tagOptional", toneNeutral
+			if noMic {
+				desc, tag, tone = "descNoMic", "tagRecommended", toneAccent
+			}
+			const prefix = "permissions.local_network."
+			row(label("permissions.local_network"), label(prefix+desc), label(prefix+tag), tone, func() {
+				mygoui.DynamicOn(func() string {
+					if s.phoneState.Get().Connected {
+						return "connected"
+					}
+					return network.Get()
+				}, func(state string) {
+					switch state {
+					case "connected":
+						mygoui.Text(label(prefix + state)).Style(style.TextColor(currentTokens().Success))
+					case "requested", "blocked":
+						color := currentTokens().Accent
+						if state == "blocked" {
+							color = currentTokens().Warning
 						}
-						switch {
-						case healthy:
-							s.shortcutHealthy.Set(true)
-							status.Set("ready")
-						case err == nil && s.permStatus.Peek().InputMonitoring != domain.PermissionGranted:
-							status.Set("access")
-						default:
-							status.Set("failed")
+						mygoui.Column().Style(style.Align(style.End)).Children(func() {
+							mygoui.Text(label(prefix+state)).Style(style.FontSize(12), style.TextColor(color))
+							trialLink(label(prefix+"settings"), func() { s.openPermissionSettings(domain.PermissionLocalNetwork) })
+						})
+					default:
+						if state == "offline" {
+							mygoui.Text(label("trial.phone.noLanTitle")).Style(mutedTextStyle)
 						}
+						mygoui.Button(label(prefix + "enable")).Disabled(func() bool { return state == "checking" || s.opts.WarmLocalNetwork == nil }).OnClick(func() {
+							network.Set("checking")
+							s.connectPhoneMic()
+							s.runAsync(func() {
+								err := s.opts.WarmLocalNetwork(s.ctx)
+								result := "requested"
+								if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+									result = "blocked"
+								} else if err != nil {
+									result = "offline"
+								}
+								s.post(func() { network.Set(result) })
+							})
+						})
+					}
+				})
+			})
+		})
+	})
+}
+
+func renderShortcutCheck(s *appState, lang domain.Language, waiting *mygoui.Signal[domain.Permission]) {
+	label := func(key string) string { return t(s.tr, lang, key) }
+	mygoui.DynamicOn(func() string {
+		cfg := s.snap.Get().Settings
+		if s.permStatus.Get().Accessibility != domain.PermissionGranted || len(cfg.Hotkeys.Bindings) == 0 {
+			return ""
+		}
+		if cfg.GlobalDictation != domain.IntentEnabled {
+			return "disabled"
+		}
+		return "enabled"
+	}, func(mode string) {
+		if mode != "enabled" {
+			s.post(func() { s.shortcutHealthy.Set(false) })
+		}
+		if mode == "" {
+			return
+		}
+		ctx, cancel := context.WithCancel(s.ctx)
+		mygoui.OnCleanup(cancel)
+		busy := mygoui.NewSignal(false)
+		if mode == "disabled" {
+			if enable := s.opts.EnableGlobalShortcut; enable != nil {
+				mygoui.Button(label("intro.enable")).Disabled(busy.Get).OnClick(func() {
+					busy.Set(true)
+					s.runAsync(func() {
+						err := enable(s.ctx)
+						s.post(func() {
+							if ctx.Err() == nil {
+								busy.Set(false)
+								if err != nil {
+									s.toastError(label("common.saveFailed"))
+								}
+							}
+						})
 					})
 				})
 			}
-			check()
-			watchChange(func() domain.PermissionState { return s.permStatus.Get().InputMonitoring }, func(v domain.PermissionState) {
-				if v == domain.PermissionGranted {
-					check()
+			return
+		}
+		probe := s.opts.ProbeGlobalShortcut
+		if probe == nil {
+			return
+		}
+		status := mygoui.NewSignal("")
+		var generation int
+		check := func(retry bool) {
+			generation++
+			id := generation
+			busy.Set(true)
+			s.runAsync(func() {
+				if retry && s.opts.RetryGlobalShortcut != nil {
+					s.opts.RetryGlobalShortcut(ctx)
 				}
-			})
-			mygoui.DynamicOn(status.Get, func(v string) {
-				switch v {
-				case "ready":
-					mygoui.Text(t(s.tr, lang, "intro.ready")).Style(style.TextColor(currentTokens().Success))
-				case "access":
-					row(domain.PermissionInputMonitoring)
-				case "failed":
-					mygoui.Button(t(s.tr, lang, "intro.retry")).OnClick(check)
-				default:
-					mygoui.Text(t(s.tr, lang, "settings.healthChecking")).Style(mutedTextStyle)
+				healthy, err := probe(ctx)
+				// A settings snapshot may arrive just before tap registration finishes.
+				if errors.Is(err, domain.ErrBusy) {
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(250 * time.Millisecond):
+						healthy, err = probe(ctx)
+					}
 				}
+				s.post(func() {
+					if ctx.Err() != nil || generation != id {
+						return
+					}
+					busy.Set(false)
+					s.shortcutHealthy.Set(healthy)
+					switch {
+					case healthy:
+						status.Set("ready")
+					case err == nil && s.permStatus.Peek().InputMonitoring != domain.PermissionGranted:
+						status.Set("access")
+					default:
+						status.Set("failed")
+					}
+				})
 			})
+		}
+		s.post(func() {
+			if ctx.Err() == nil {
+				check(false)
+			}
+		})
+		watchChange(func() domain.PermissionState { return s.permStatus.Get().InputMonitoring }, func(v domain.PermissionState) { status.Set(""); check(v == domain.PermissionGranted) })
+		mygoui.DynamicOn(status.Get, func(v string) {
+			switch v {
+			case "access":
+				mygoui.Row().Style(style.Background(currentTokens().CardSubtleBg), style.Radius(8), style.Padding(10, 12), style.Gap(8), style.Align(style.Center)).Children(func() {
+					mygoui.Column().Style(style.Width(0), style.Grow(1)).Children(func() {
+						mygoui.Text(label("permissions.input_monitoring.followupTitle")).Style(style.TextColor(currentTokens().Warning))
+						mygoui.Text(label("permissions.input_monitoring.followupDesc")).Style(mutedTextStyle)
+					})
+					mygoui.Button(label("permissions.openSettings")).OnClick(func() {
+						waiting.Set(domain.PermissionInputMonitoring)
+						s.openPermissionSettings(domain.PermissionInputMonitoring)
+					})
+				})
+			case "failed":
+				mygoui.Row().Style(style.Align(style.Center)).Children(func() {
+					mygoui.Text(label("intro.probeFailed")).Style(mutedTextStyle)
+					mygoui.Button(label("intro.retry")).Disabled(busy.Get).OnClick(func() { check(true) })
+				})
+			}
 		})
 	})
 }

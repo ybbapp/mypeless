@@ -55,7 +55,7 @@ func TestPhoneRemoteSettings(t *testing.T) {
 		updates := make(chan domain.AppSnapshot, 1)
 		updates <- snapshot
 		close(updates)
-		streamPhoneCaptions(updates, service)
+		streamPhoneCaptions(updates, service, &trialRouter{send: service.SendCaption})
 		if service.Snapshot().RemoteEnabled == (encoded == `{"disablePhoneRemote":true}`) {
 			t.Fatal(encoded)
 		}
@@ -103,6 +103,7 @@ func TestCLIInvocationPreservesDesktopLaunch(t *testing.T) {
 func TestTrialReservesRecorderAgainstRemoteStart(t *testing.T) {
 	app := newIntegrationApp(t, func(*http.Request) (*http.Response, error) { return integrationJSON(`{"text":"trial only"}`), nil })
 	mustSucceed(t, app.ctrl.Start(app.ctx))
+	mustSucceed(t, enableShortcut(app.ctx, app.ctrl))
 	healthy, err := probeShortcut(app.ctx, app.ctrl)
 	mustSucceed(t, err)
 	if !healthy || app.ctrl.Snapshot().Settings.GlobalDictation != domain.IntentEnabled {
@@ -123,5 +124,60 @@ func TestTrialReservesRecorderAgainstRemoteStart(t *testing.T) {
 	mustSucceed(t, err)
 	if !previewed || result != "trial only" || len(app.desktop.injections) != 0 || app.ctrl.Snapshot().Capsule.Phase != domain.CapsuleIdle {
 		t.Fatal(result)
+	}
+}
+func TestMountedTrialOwnsCommandsAndCaptions(t *testing.T) {
+	ctrl := new(phoneController)
+	var updates []phonemic.CaptionUpdate
+	var actions []domain.RemoteDictationAction
+	released := false
+	r := trialRouter{ordinary: phoneDictation(ctrl), reserve: func() (func(), error) { return func() { released = true }, nil }, send: func(update phonemic.CaptionUpdate) error { updates = append(updates, update); return nil }}
+	latest := phonemic.CaptionUpdate{Phase: "idle", PartialText: "ordinary"}
+	r.capsule(latest)
+	send, release, err := r.mount(func(a domain.RemoteDictationAction) { actions = append(actions, a) })
+	mustSucceed(t, err)
+	for _, action := range []domain.RemoteDictationAction{domain.RemoteStart, domain.RemoteStop, domain.RemoteQuickCommit, domain.RemoteCancel} {
+		mustSucceed(t, r.dispatch(t.Context(), action))
+		if actions[len(actions)-1] != action {
+			t.Fatal(actions)
+		}
+	}
+	if r.dispatch(t.Context(), domain.RemoteSkipPolish) != domain.ErrBusy || ctrl.command != "" {
+		t.Fatal(ctrl.command)
+	}
+	send("listening")
+	latest.PartialText = "restored"
+	r.capsule(latest)
+	send("transcribing")
+	send("idle")
+	release()
+	send("listening")
+	r.capsule(latest)
+	if !released || len(updates) != 6 || updates[5] != latest {
+		t.Fatal(updates)
+	}
+	for i, phase := range []string{"idle", "listening", "transcribing", "idle"} {
+		if updates[i+1] != (phonemic.CaptionUpdate{Phase: phase}) {
+			t.Fatal(updates)
+		}
+	}
+	mustSucceed(t, r.dispatch(t.Context(), domain.RemoteStart))
+	if ctrl.command != "ptt" {
+		t.Fatal(ctrl.command)
+	}
+}
+
+func TestShortcutHealthPreservesLater(t *testing.T) {
+	app := newIntegrationApp(t, func(*http.Request) (*http.Response, error) { t.Fatal("unexpected network"); return nil, nil })
+	mustSucceed(t, app.ctrl.Start(app.ctx))
+	mustSucceed(t, app.ctrl.EditSettings(app.ctx, func(cfg *domain.Settings) error { cfg.GlobalDictation = domain.IntentLater; return nil }))
+	for range 2 {
+		if ok, err := probeShortcut(app.ctx, app.ctrl); ok || err == nil || app.ctrl.Snapshot().Settings.GlobalDictation != domain.IntentLater {
+			t.Fatal(ok, err)
+		}
+	}
+	mustSucceed(t, enableShortcut(app.ctx, app.ctrl))
+	if app.ctrl.Snapshot().Settings.GlobalDictation != domain.IntentEnabled {
+		t.Fatal("explicit enable lost")
 	}
 }
