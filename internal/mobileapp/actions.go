@@ -92,6 +92,7 @@ func (remote *app) actions() {
 			ui.Row().Style(s.Width(s.Fill), s.Height(36), s.Gap(5), s.Align(s.Center)).Children(func() {
 				toggleIcon("桌面", "spaces")
 				toggleIcon("音量", "volume")
+				remote.keyboardToggleButton()
 				remote.backspaceButton(true)
 				kbdKey("Esc", "escape")
 				iconButton("⌘Z", "undo", s.Palette.Text, func() {
