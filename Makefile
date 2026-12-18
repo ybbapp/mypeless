@@ -17,8 +17,8 @@ endif
 
 .PHONY: help check test vet build web-test check-all \
         macos macos-release macos-install macos-beta macos-install-beta \
-        ios-devices ios-build ios-install \
-        android android-install windows \
+        ios-devices ios-build ios-install ios-build-beta ios-install-beta \
+        android android-beta android-install windows \
         web-deploy web-deploy-beta release
 
 help: ## Show available targets
@@ -66,8 +66,17 @@ ios-build: ## Build signed iOS .ipa only (run on elm; optional DEVICE=...)
 ios-install: ## Install iOS .ipa to connected device (optional IPA=<path> DEVICE=... NO_LAUNCH=1)
 	./scripts/install-ios.sh $(IOS_FLAGS)
 
+ios-build-beta: ## Build signed iOS Beta .ipa only (optional DEVICE=...)
+	CHANNEL=beta ./scripts/install-ios.sh --build-only $(IOS_FLAGS)
+
+ios-install-beta: ## Install iOS Beta .ipa (optional IPA=<path> DEVICE=... NO_LAUNCH=1)
+	CHANNEL=beta ./scripts/install-ios.sh $(IOS_FLAGS)
+
 android: ## Build Android APK (optional ANDROID_PLATFORM=android/arm64)
 	./scripts/build-android.sh
+
+android-beta: ## Build Android Beta APK (optional ANDROID_PLATFORM=android/arm64)
+	CHANNEL=beta ./scripts/build-android.sh
 
 android-install: ## Build and install Android APK via adb
 	./scripts/build-android.sh --install
