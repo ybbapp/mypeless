@@ -250,7 +250,7 @@ func TestHistoryCardStatesAndInteractions(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "navigated to PagePolish", func() bool {
-		return tt.HasText("开启 AI 润色") && tt.HasText("润色模型服务")
+		return tt.HasText("开启 AI 润色") && tt.HasText("AI 服务")
 	})
 
 	assertNoReactiveBugs(t, tt)

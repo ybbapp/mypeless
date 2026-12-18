@@ -24,13 +24,22 @@ func draftSwitch(s *appState, key string, value bool, apply func(*domain.Setting
 
 func renderWritingOptions(s *appState, lang domain.Language) {
 	cfg := s.settingsDraft.Peek()
-	draftSwitch(s, "settings.contextAdaptation", cfg.ContextAdaptation, func(c *domain.Settings, v bool) { c.ContextAdaptation = v })
-	draftSwitch(s, "settings.selectedTextContext", cfg.UseSelectedText, func(c *domain.Settings, v bool) { c.UseSelectedText = v })
+	ctxAdapt := mygoui.NewSignal(cfg.ContextAdaptation)
+	watchChange(ctxAdapt.Get, func(v bool) { s.editDraft(func(c *domain.Settings) { c.ContextAdaptation = v }) })
+	settingSwitchRow(s.TPeek("settings.contextAdaptation"), "", ctxAdapt)
+
+	selText := mygoui.NewSignal(cfg.UseSelectedText)
+	watchChange(selText.Get, func(v bool) { s.editDraft(func(c *domain.Settings) { c.UseSelectedText = v }) })
+	settingSwitchRow(s.TPeek("settings.selectedTextContext"), "", selText)
+
 	instructions := mygoui.NewSignal(cfg.PolishInstructions)
 	watchChange(instructions.Get, func(v string) { s.editDraft(func(c *domain.Settings) { c.PolishInstructions = v }) })
 	title := s.TPeek("settings.customPolishInstructions")
-	mygoui.Text(title).Style(smallLabelStyle)
-	mygoui.TextArea(instructions).Lines(2, 5).Label(title)
+	mygoui.Column().Style(style.Gap(6)).Children(func() {
+		mygoui.Text(title).Style(style.FontSize(13), style.FontWeight(style.Medium))
+		mygoui.TextArea(instructions).Lines(2, 4).Label(title).Style(style.Width(style.Fill))
+	})
+
 	opts := translationLanguageOptions(lang)
 	target := cfg.TranslationLanguage
 	if target == "" && len(cfg.TranslationTargets) > 0 {
@@ -42,9 +51,9 @@ func renderWritingOptions(s *appState, lang domain.Language) {
 			s.editDraft(func(c *domain.Settings) { c.TranslationLanguage = code })
 		}
 	})
-	mygoui.Row().Style(style.Justify(style.SpaceBetween), style.Align(style.Center)).Children(func() {
+	mygoui.Row().Style(style.Justify(style.SpaceBetween), style.Align(style.Center), style.Gap(10)).Children(func() {
 		title := s.TPeek("settings.targetLanguage")
-		mygoui.Text(title)
+		mygoui.Text(title).Style(style.FontSize(13), style.FontWeight(style.Medium))
 		mygoui.Select(selected, optionLabels(opts)).Label(title)
 	})
 }

@@ -426,6 +426,9 @@ func renderHomeConfigCard(s *appState, lang domain.Language) {
 					if !cfg.AutoPolish {
 						return t(s.tr, lang, "home.dictationOnly")
 					}
+					if cfg.LLM.IsCodex() {
+						return trBi(lang, "Codex (Local)", "Codex（本机）")
+					}
 					if model := strings.TrimSpace(cfg.LLM.Model); model != "" {
 						return model
 					}

@@ -301,6 +301,13 @@ type llmPreset struct {
 	Model   string
 }
 
+func codexPresetLabel(uiLang domain.Language, available bool) string {
+	if available {
+		return trBi(uiLang, "Codex (Local · No API key)", "Codex（本机 · 免配密钥）")
+	}
+	return trBi(uiLang, "Codex (Local · Not installed)", "Codex（本机 · 未安装）")
+}
+
 func llmProviderPresets(uiLang domain.Language) []llmPreset {
 	preset := func(id, label string) llmPreset {
 		cfg, _ := domain.LLMPreset(id)
@@ -315,12 +322,21 @@ func llmProviderPresets(uiLang domain.Language) []llmPreset {
 	}
 }
 
+func llmProviderPresetsWithCodex(uiLang domain.Language, codexAvailable bool) []llmPreset {
+	base := llmProviderPresets(uiLang)
+	codex := llmPreset{ID: string(domain.LLMCodex), Label: codexPresetLabel(uiLang, codexAvailable)}
+	if codexAvailable {
+		return append([]llmPreset{codex}, base...)
+	}
+	return append(base, codex)
+}
+
 func llmPresetNeedsBaseURL(presetID string) bool {
 	return presetID == "custom" || presetID == "ollama"
 }
 
 func llmPresetNeedsAPIKey(presetID string) bool {
-	return presetID != "omlx"
+	return presetID != "omlx" && !strings.EqualFold(strings.TrimSpace(presetID), string(domain.LLMCodex))
 }
 
 func detectLLMPresetID(baseURL string, uiLang domain.Language) string {
@@ -335,6 +351,9 @@ func detectLLMPresetID(baseURL string, uiLang domain.Language) string {
 }
 
 func detectLLMPresetIDForConfig(cfg domain.LLMConfig, uiLang domain.Language) string {
+	if cfg.IsCodex() {
+		return string(domain.LLMCodex)
+	}
 	prov := strings.ToLower(strings.TrimSpace(cfg.Provider))
 	if prov == "omlx" {
 		return "omlx"
@@ -351,7 +370,11 @@ func detectLLMPresetIDForConfig(cfg domain.LLMConfig, uiLang domain.Language) st
 }
 
 func llmPresetLabelByID(presetID string, uiLang domain.Language) string {
-	presets := llmProviderPresets(uiLang)
+	return llmPresetLabelByIDWithCodex(presetID, uiLang, false)
+}
+
+func llmPresetLabelByIDWithCodex(presetID string, uiLang domain.Language, codexAvailable bool) string {
+	presets := llmProviderPresetsWithCodex(uiLang, codexAvailable)
 	for _, p := range presets {
 		if strings.EqualFold(p.ID, presetID) {
 			return p.Label
@@ -365,10 +388,17 @@ func detectLLMPresetLabel(baseURL string, uiLang domain.Language) string {
 }
 
 func detectLLMPresetLabelForConfig(cfg domain.LLMConfig, uiLang domain.Language) string {
-	return llmPresetLabelByID(detectLLMPresetIDForConfig(cfg, uiLang), uiLang)
+	return detectLLMPresetLabelForConfigWithCodex(cfg, uiLang, false)
+}
+
+func detectLLMPresetLabelForConfigWithCodex(cfg domain.LLMConfig, uiLang domain.Language, codexAvailable bool) string {
+	return llmPresetLabelByIDWithCodex(detectLLMPresetIDForConfig(cfg, uiLang), uiLang, codexAvailable)
 }
 
 func formatLLMServiceSummary(uiLang domain.Language, cfg domain.LLMConfig) string {
+	if cfg.IsCodex() {
+		return trBi(uiLang, "Codex (Local)", "Codex（本机）")
+	}
 	prov := strings.ToLower(strings.TrimSpace(cfg.Provider))
 	model := strings.TrimSpace(cfg.Model)
 	if model == "" {

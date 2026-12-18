@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -12,6 +13,7 @@ import (
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/agentcli"
 	"github.com/ybbapp/mypeless/internal/buildinfo"
+	"github.com/ybbapp/mypeless/internal/codexrpc"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 	"github.com/ybbapp/mypeless/internal/profile"
@@ -75,8 +77,7 @@ func renderSettingsPage(s *appState, lang domain.Language, page Page) {
 								mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() { renderOutputOptions(s, lang) })
 							}
 						case PagePolish:
-							renderSettingsAIPolishBehaviorCard(s, lang)
-							renderSettingsLLMServiceCard(s, lang)
+							renderSettingsAIPolishCard(s, lang)
 						case PageAgent:
 							renderSettingsAgentCLICard(s, lang)
 
@@ -410,32 +411,52 @@ func renderSettingsSpeech(s *appState, lang domain.Language, qrExpanded *mygoui.
 	})
 }
 
-func liveCanvasDriverOptions(tr *i18n.Translator, lang domain.Language) []selectOption {
-	return []selectOption{
-		{Label: t(tr, lang, "settings.liveCanvasDriverAuto"), Value: string(domain.CanvasDriverAuto)},
-		{Label: t(tr, lang, "settings.liveCanvasDriverCodex"), Value: string(domain.CanvasDriverCodex)},
-		{Label: t(tr, lang, "settings.liveCanvasDriverAPI"), Value: string(domain.CanvasDriverAPI)},
+func formatLLMConnectionError(tr *i18n.Translator, lang domain.Language, err error) string {
+	switch {
+	case errors.Is(err, codexrpc.ErrCodexIsolationFailed):
+		return t(tr, lang, "settings.llmCodexIsolationError")
+	case errors.Is(err, codexrpc.ErrCodexUnavailable):
+		return t(tr, lang, "settings.llmCodexUnavailableError")
+	default:
+		return formatConnectionError(t(tr, lang, "settings.connectionFailed"), err)
 	}
 }
 
-func isCanvasLLMConfigured(cfg domain.LLMConfig) bool {
-	hasModel := strings.TrimSpace(cfg.Model) != "" || strings.TrimSpace(cfg.CachedModel) != ""
-	hasEndpoint := strings.TrimSpace(cfg.BaseURL) != "" || strings.EqualFold(strings.TrimSpace(cfg.Provider), "omlx")
-	return hasModel && hasEndpoint
-}
-
-func renderSettingsAIPolishBehaviorCard(s *appState, lang domain.Language) {
+func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 	draft := s.settingsDraft.Peek()
+	codexAvailable := s.opts.CodexAvailable != nil && s.opts.CodexAvailable()
+
 	autoPolish := mygoui.NewSignal(draft.AutoPolish)
 	liveCanvas := mygoui.NewSignal(draft.LiveCanvas)
-	driverOpts := liveCanvasDriverOptions(s.tr, lang)
-	initialDriver := string(draft.LiveCanvasDriver)
-	if initialDriver == "" {
-		initialDriver = string(domain.CanvasDriverAuto)
-	}
-	driverSel := mygoui.NewSignal(labelForOption(driverOpts, initialDriver))
 	fastPathEnabled := mygoui.NewSignal(!draft.DisablePolishFastPath)
 	minCharsSig := mygoui.NewSignal(float64(draft.EffectivePolishMinChars()))
+	advancedOpen := mygoui.NewSignal(false)
+
+	llmBaseURL := mygoui.NewSignal(draft.LLM.BaseURL)
+	llmModel := mygoui.NewSignal(draft.LLM.Model)
+	llmKeyInput := s.llmKeyDraft
+	hasLLMKey := mygoui.NewSignal(false)
+	llmTestMsg := mygoui.NewSignal("")
+	llmTestOk := mygoui.NewSignal(false)
+	fetchedModels := mygoui.NewSignalFunc([]string(nil), nil)
+
+	initPresetID := detectLLMPresetIDForConfig(draft.LLM, lang)
+	selectedPresetID := mygoui.NewSignal(initPresetID)
+	lastThirdParty := domain.LLMConfig{}
+	if !draft.LLM.IsCodex() && (strings.TrimSpace(draft.LLM.Provider) != "" || strings.TrimSpace(draft.LLM.BaseURL) != "") {
+		lastThirdParty = draft.LLM
+	}
+
+	llmCredKey := draft.LLM.CredentialKey
+	if llmCredKey == "" {
+		llmCredKey = "llm.api_key"
+	}
+	if s.ctrl != nil {
+		s.runAsync(func() {
+			ok, err := s.ctrl.HasCredential(s.ctx, llmCredKey)
+			s.post(func() { hasLLMKey.Set(err == nil && ok) })
+		})
+	}
 
 	watchChange(autoPolish.Get, func(v bool) {
 		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.AutoPolish = v; return c })
@@ -444,15 +465,6 @@ func renderSettingsAIPolishBehaviorCard(s *appState, lang domain.Language) {
 	watchChange(liveCanvas.Get, func(v bool) {
 		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.LiveCanvas = v; return c })
 		s.settingsDirty.Set(true)
-	})
-	watchChange(driverSel.Get, func(lbl string) {
-		if val, ok := valueForOption(driverOpts, lbl); ok {
-			s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
-				c.LiveCanvasDriver = domain.CanvasDriver(val)
-				return c
-			})
-			s.settingsDirty.Set(true)
-		}
 	})
 	watchChange(fastPathEnabled.Get, func(v bool) {
 		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.DisablePolishFastPath = !v; return c })
@@ -466,16 +478,178 @@ func renderSettingsAIPolishBehaviorCard(s *appState, lang domain.Language) {
 		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.PolishMinChars = n; return c })
 		s.settingsDirty.Set(true)
 	})
+	watchChange(llmBaseURL.Get, func(v string) {
+		if selectedPresetID.Peek() == string(domain.LLMCodex) {
+			return
+		}
+		trimmed := strings.TrimSpace(v)
+		lastThirdParty.BaseURL = trimmed
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.LLM.BaseURL = trimmed; return c })
+		s.settingsDirty.Set(true)
+	})
+	watchChange(llmModel.Get, func(v string) {
+		if selectedPresetID.Peek() == string(domain.LLMCodex) {
+			return
+		}
+		trimmed := strings.TrimSpace(v)
+		lastThirdParty.Model = trimmed
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.LLM.Model = trimmed; return c })
+		s.settingsDirty.Set(true)
+	})
+
+	llmPresets := llmProviderPresetsWithCodex(lang, codexAvailable)
+	llmPresetLabels := make([]string, len(llmPresets))
+	for i, p := range llmPresets {
+		llmPresetLabels[i] = p.Label
+	}
+	llmPresetSel := mygoui.NewSignal(detectLLMPresetLabelForConfigWithCodex(draft.LLM, lang, codexAvailable))
+
+	applyPreset := func(p llmPreset) {
+		llmKeyInput.Set("")
+		fetchedModels.Set(nil)
+		llmTestMsg.Set("")
+		llmTestOk.Set(false)
+
+		prevID := selectedPresetID.Peek()
+		if prevID != string(domain.LLMCodex) {
+			cur := s.settingsDraft.Peek().LLM
+			if !cur.IsCodex() {
+				lastThirdParty = cur
+			}
+		}
+
+		selectedPresetID.Set(p.ID)
+		switch {
+		case p.ID == string(domain.LLMCodex):
+			llmBaseURL.Set("")
+			llmModel.Set("")
+			s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+				c.LLM.Provider = string(domain.LLMCodex)
+				c.LLM.BaseURL = ""
+				c.LLM.Model = ""
+				// Keep CredentialKey untouched and never delete Keychain secrets so
+				// switching back to a third-party provider preserves existing config.
+				return c
+			})
+		case p.ID == "omlx":
+			nextModel := ""
+			if lastThirdParty.Provider == "omlx" && strings.TrimSpace(lastThirdParty.Model) != "" {
+				nextModel = lastThirdParty.Model
+			}
+			llmBaseURL.Set("")
+			llmModel.Set(nextModel)
+			s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+				c.LLM.Provider = "omlx"
+				c.LLM.BaseURL = ""
+				c.LLM.Model = nextModel
+				if c.LLM.CredentialKey == "" && lastThirdParty.CredentialKey != "" {
+					c.LLM.CredentialKey = lastThirdParty.CredentialKey
+				}
+				return c
+			})
+		default:
+			nextBaseURL := p.BaseURL
+			nextModel := p.Model
+			restoreSaved := strings.EqualFold(detectLLMPresetIDForConfig(lastThirdParty, lang), p.ID)
+			if restoreSaved {
+				if strings.TrimSpace(lastThirdParty.BaseURL) != "" {
+					nextBaseURL = lastThirdParty.BaseURL
+				}
+				if strings.TrimSpace(lastThirdParty.Model) != "" {
+					nextModel = lastThirdParty.Model
+				}
+			} else if p.ID == "custom" {
+				nextBaseURL = ""
+				nextModel = ""
+			}
+			llmBaseURL.Set(nextBaseURL)
+			llmModel.Set(nextModel)
+			s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+				c.LLM.Provider = p.ID
+				c.LLM.BaseURL = nextBaseURL
+				c.LLM.Model = nextModel
+				if c.LLM.CredentialKey == "" && lastThirdParty.CredentialKey != "" {
+					c.LLM.CredentialKey = lastThirdParty.CredentialKey
+				}
+				return c
+			})
+		}
+		s.settingsDirty.Set(true)
+	}
+
+	watchChange(llmPresetSel.Get, func(lbl string) {
+		for _, p := range llmPresets {
+			if p.Label == lbl {
+				applyPreset(p)
+				break
+			}
+		}
+	})
+
+	runTestConnection := func(isCodex bool) {
+		if s.ctrl == nil {
+			return
+		}
+		cfg := s.settingsDraft.Peek().LLM
+		if isCodex {
+			cfg.Provider = string(domain.LLMCodex)
+			cfg.BaseURL = ""
+			cfg.Model = ""
+		} else if cfg.Provider != "omlx" && cfg.CredentialKey == "" && hasLLMKey.Peek() {
+			cfg.CredentialKey = llmCredKey
+		}
+		llmTestOk.Set(false)
+		llmTestMsg.Set(t(s.tr, lang, "settings.healthChecking"))
+		s.runAsync(func() {
+			err := s.ctrl.TestLLMConnection(context.Background(), cfg)
+			if err != nil {
+				log.Printf("test LLM connection (%s, model=%s): %v", cfg.Provider, cfg.Model, err)
+			}
+			s.post(func() {
+				if err != nil {
+					llmTestOk.Set(false)
+					llmTestMsg.Set(formatLLMConnectionError(s.tr, lang, err))
+				} else {
+					llmTestOk.Set(true)
+					if isCodex {
+						llmTestMsg.Set(t(s.tr, lang, "settings.llmCodexConnected"))
+					} else {
+						llmTestMsg.Set(t(s.tr, lang, "settings.connectionSuccess"))
+					}
+				}
+			})
+		})
+	}
+
+	switchAwayFromCodex := func() {
+		targetID := "openai"
+		if !lastThirdParty.IsCodex() && strings.TrimSpace(lastThirdParty.Provider) != "" {
+			if candidate := detectLLMPresetIDForConfig(lastThirdParty, lang); candidate != string(domain.LLMCodex) {
+				targetID = candidate
+			}
+		}
+		for _, p := range llmPresets {
+			if p.ID == targetID {
+				llmPresetSel.Set(p.Label)
+				return
+			}
+		}
+		for _, p := range llmPresets {
+			if p.ID != string(domain.LLMCodex) {
+				llmPresetSel.Set(p.Label)
+				return
+			}
+		}
+	}
 
 	icons := getIcons()
-	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
-		// Top row: AI Polish + status badge + master switch
+	mygoui.Column().Style(cardStyle, style.Gap(14)).Children(func() {
+		// Header row: icon + "AI Polish" + pure switch (no duplicate status badge or label)
 		mygoui.Row().Style(
 			style.Direction(style.Horizontal),
 			style.Align(style.Center),
 			style.Justify(style.SpaceBetween),
 			style.Gap(10),
-			style.Wrap(true),
 		).Children(func() {
 			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
 				mygoui.Box().Style(
@@ -497,210 +671,327 @@ func renderSettingsAIPolishBehaviorCard(s *appState, lang domain.Language) {
 					mygoui.Icon(icons.sparkle).Style(style.Width(15), style.Height(15))
 				})
 				mygoui.Text(t(s.tr, lang, "settings.aiPolish")).Style(sectionTitleStyle)
-				reactiveStatusBadge(func() string {
-					if autoPolish.Get() {
-						return t(s.tr, lang, "home.enabled")
-					}
-					return t(s.tr, lang, "home.disabled")
-				}, func() badgeTone {
-					if autoPolish.Get() {
-						return toneSuccess
-					}
-					return toneNeutral
-				})
 			})
-			mygoui.Switch(autoPolish, t(s.tr, lang, "settings.enableAiPolish")).Label(t(s.tr, lang, "settings.enableAiPolish"))
+			mygoui.Switch(autoPolish, "").Label(t(s.tr, lang, "settings.enableAiPolish"))
 		})
 
 		mygoui.Show(autoPolish, func() {
-			// Current polish service
-			mygoui.Row().Style(
-				subtleCardStyle,
-				style.Direction(style.Horizontal),
-				style.Align(style.Center),
-				style.Justify(style.SpaceBetween),
-				style.Gap(10),
-				style.Wrap(true),
-			).Children(func() {
-				mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Grow(1), style.Wrap(true)).Children(func() {
-					mygoui.Text(t(s.tr, lang, "settings.aiPolishCurrentService")).Style(smallLabelStyle)
-					mygoui.Text(func() string {
-						summary := formatLLMServiceSummary(lang, s.settingsDraft.Get().LLM)
-						if summary == "" {
-							return t(s.tr, lang, "settings.aiPolishNotConfigured")
-						}
-						return summary
-					}).Style(style.FontSize(13), style.FontWeight(style.Medium))
-				})
+			mygoui.Divider()
 
-			})
-
-			// Conditional real-world pitfall warning: SenseVoiceSmall + local oMLX LLM
-			mygoui.Show(func() bool {
-				cfg := s.settingsDraft.Get()
-				return cfg.STT.Provider == domain.STTOMLX &&
-					strings.EqualFold(strings.TrimSpace(cfg.STT.Model), "SenseVoiceSmall") &&
-					strings.EqualFold(strings.TrimSpace(cfg.LLM.Provider), "omlx")
-			}, func() {
+			// 1. Unified AI Service selector + on-demand provider section
+			mygoui.Column().Style(style.Gap(10)).Children(func() {
 				mygoui.Row().Style(
 					style.Direction(style.Horizontal),
 					style.Align(style.Center),
-					style.Padding(9, 12),
-					style.Radius(8),
-					style.BorderWidth(1),
-					style.Gap(8),
-					style.Dynamic(func() style.Attr {
-						fg, bg := toneColors(mygoui.Current().Theme().Dark, toneWarning)
-						return style.Of(style.Background(bg), style.BorderColor(fg.Alpha(0.32)), style.TextColor(fg))
-					}),
+					style.Justify(style.SpaceBetween),
+					style.Gap(12),
 				).Children(func() {
-					mygoui.Text(t(s.tr, lang, "settings.aiPolishSenseVoiceLocalWarning")).Style(style.FontSize(12), style.Grow(1), style.Width(0))
+					mygoui.Text(t(s.tr, lang, "settings.llmService.provider")).Style(style.FontSize(13.5), style.FontWeight(style.Medium))
+					mygoui.Select(llmPresetSel, llmPresetLabels).Label(t(s.tr, lang, "settings.llmService.provider"))
+				})
+
+				mygoui.DynamicOn(selectedPresetID.Get, func(presetID string) {
+					if presetID == string(domain.LLMCodex) {
+						if codexAvailable {
+							// Minimal Codex ready state: one status line + Test Connection button
+							mygoui.Row().Style(
+								style.Direction(style.Horizontal),
+								style.Align(style.Center),
+								style.Justify(style.SpaceBetween),
+								style.Gap(10),
+								style.Wrap(true),
+							).Children(func() {
+								mygoui.Text(t(s.tr, lang, "settings.llmCodexReadyHint")).Style(mutedTextStyle, style.Grow(1), style.Width(0))
+								mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.NoShrink(true)).Children(func() {
+									mygoui.Show(func() bool { return llmTestMsg.Get() != "" && llmTestOk.Get() }, func() {
+										reactiveStatusBadge(llmTestMsg.Get, func() badgeTone { return toneSuccess })
+									})
+									mygoui.Button(t(s.tr, lang, "onboarding.llm.testButton")).Label("Test LLM Connection").OnClick(func() {
+										runTestConnection(true)
+									})
+								})
+							})
+							mygoui.Show(func() bool { return llmTestMsg.Get() != "" && !llmTestOk.Get() }, func() {
+								mygoui.Text(llmTestMsg.Get).Style(
+									style.FontSize(12),
+									style.Dynamic(func() style.Attr {
+										if llmTestMsg.Get() == t(s.tr, lang, "settings.healthChecking") {
+											return style.TextColor(style.Palette.TextMuted)
+										}
+										fg, _ := toneColors(mygoui.Current().Theme().Dark, toneDanger)
+										return style.TextColor(fg)
+									}),
+								)
+							})
+							return
+						}
+
+						// Codex selected but missing locally: gentle warning line + lightweight Switch button
+						mygoui.Row().Style(
+							style.Direction(style.Horizontal),
+							style.Align(style.Center),
+							style.Justify(style.SpaceBetween),
+							style.Gap(12),
+							style.Wrap(true),
+						).Children(func() {
+							mygoui.Text(t(s.tr, lang, "settings.llmCodexMissingHint")).Style(
+								style.FontSize(12.5),
+								style.Grow(1),
+								style.Width(0),
+								style.Dynamic(func() style.Attr {
+									fg, _ := toneColors(mygoui.Current().Theme().Dark, toneWarning)
+									return style.TextColor(fg)
+								}),
+							)
+							mygoui.Button(t(s.tr, lang, "settings.llmCodexSwitchService")).OnClick(switchAwayFromCodex)
+						})
+						return
+					}
+
+					// Third-party provider inline configuration (zero outer box)
+					mygoui.Column().Style(style.Gap(10)).Children(func() {
+						if presetID == "omlx" {
+							mygoui.Text(t(s.tr, lang, "settings.llmOmlxTip")).Style(mutedTextStyle)
+						}
+
+						if llmPresetNeedsBaseURL(presetID) {
+							mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10)).Children(func() {
+								mygoui.Text(t(s.tr, lang, "settings.baseUrl")).Style(smallLabelStyle, style.Width(104))
+								mygoui.TextInput(llmBaseURL).Placeholder("https://api.openai.com/v1").Label("LLM " + t(s.tr, lang, "settings.baseUrl")).Style(style.Grow(1))
+							})
+						}
+
+						// Model + Fetch Models
+						mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10)).Children(func() {
+							mygoui.Text(t(s.tr, lang, "settings.model")).Style(style.FontSize(13), style.FontWeight(style.Medium), style.Width(104))
+							mygoui.TextInput(llmModel).
+								Placeholder(func() string {
+									return llmModelInputPlaceholder(s, lang)
+								}).
+								Label("LLM " + t(s.tr, lang, "settings.model")).
+								Style(style.Grow(1))
+							mygoui.Button(t(s.tr, lang, "settings.fetchModels")).OnClick(func() {
+								if s.ctrl == nil {
+									return
+								}
+								cfg := s.settingsDraft.Peek().LLM
+								if cfg.Provider != "omlx" && cfg.CredentialKey == "" && hasLLMKey.Peek() {
+									cfg.CredentialKey = llmCredKey
+								}
+								s.runAsync(func() {
+									models, err := s.ctrl.ListLLMModels(context.Background(), cfg)
+									if err != nil {
+										log.Printf("fetch LLM models (%s): %v", cfg.BaseURL, err)
+									}
+									s.post(func() {
+										if err != nil {
+											s.toastError(err.Error())
+											return
+										}
+										fetchedModels.Set(models)
+										s.toast(t(s.tr, lang, "settings.modelsAvailable", len(models)))
+									})
+								})
+							})
+						})
+
+						mygoui.Show(func() bool { return len(fetchedModels.Get()) > 0 }, func() {
+							mygoui.Row().Style(style.Direction(style.Horizontal), style.Wrap(true), style.Gap(6)).Children(func() {
+								mygoui.For(fetchedModels, func(m string) string { return m }, func(m string) {
+									modelName := m
+									mygoui.Button(modelName).Style(style.Padding(3, 10)).OnClick(func() {
+										llmModel.Set(modelName)
+									})
+								})
+							})
+						})
+
+						// API Key (Keychain) — hidden for oMLX and Codex
+						if llmPresetNeedsAPIKey(presetID) {
+							mygoui.Column().Style(style.Gap(6)).Children(func() {
+								mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
+									mygoui.Text(t(s.tr, lang, "settings.apiKey")).Style(style.FontSize(13), style.FontWeight(style.Medium), style.Width(104))
+									mygoui.TextInput(llmKeyInput).Password(true).Placeholder(t(s.tr, lang, "settings.enterApiKey")).Label("LLM " + t(s.tr, lang, "settings.apiKey")).Style(style.Grow(1))
+									mygoui.Button(trBi(lang, "Save Key", "保存密钥")).Label("Save LLM Key").OnClick(func() {
+										val := llmKeyInput.Peek()
+										if val == "" || s.ctrl == nil {
+											return
+										}
+										key := s.settingsDraft.Peek().LLM.CredentialKey
+										if key == "" {
+											key = "llm.api_key"
+											s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.LLM.CredentialKey = key; return c })
+											s.settingsDirty.Set(true)
+										}
+										s.runAsync(func() {
+											err := s.ctrl.SetCredential(s.ctx, key, []byte(val))
+											s.post(func() {
+												if err != nil {
+													s.toastError(t(s.tr, lang, "settings.credentialSaveFailed", err.Error()))
+													return
+												}
+												llmKeyInput.Set("")
+												hasLLMKey.Set(true)
+												s.toast(t(s.tr, lang, "settings.credentialSaved"))
+											})
+										})
+									})
+									mygoui.Show(hasLLMKey, func() {
+										mygoui.Button(t(s.tr, lang, "settings.removeCredential")).Label("Remove LLM Key").Style(dangerButtonStyle).OnClick(func() {
+											if s.ctrl == nil {
+												return
+											}
+											key := s.settingsDraft.Peek().LLM.CredentialKey
+											if key == "" {
+												key = "llm.api_key"
+											}
+											s.runAsync(func() {
+												if err := s.ctrl.DeleteCredential(s.ctx, key); err == nil {
+													s.post(func() { hasLLMKey.Set(false) })
+												}
+											})
+										})
+									})
+								})
+								if presetID == "ollama" {
+									mygoui.Text(t(s.tr, lang, "settings.llmOllamaKeyHint")).Style(mutedTextStyle)
+								}
+							})
+						}
+
+						// Test Connection + Key Status
+						mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10), style.Wrap(true)).Children(func() {
+							mygoui.Button(t(s.tr, lang, "onboarding.llm.testButton")).Label("Test LLM Connection").OnClick(func() {
+								runTestConnection(false)
+							})
+							mygoui.Show(func() bool { return llmPresetNeedsAPIKey(presetID) && hasLLMKey.Get() }, func() {
+								statusBadge(t(s.tr, lang, "settings.credentialSaved"), toneSuccess)
+							})
+							mygoui.Show(func() bool { return llmTestMsg.Get() != "" }, func() {
+								reactiveStatusBadge(llmTestMsg.Get, func() badgeTone {
+									if llmTestOk.Get() {
+										return toneSuccess
+									}
+									return toneDanger
+								})
+							})
+						})
+					})
+				})
+
+				// Lightweight inline warning for SenseVoiceSmall + local oMLX LLM (zero nested box)
+				mygoui.Show(func() bool {
+					cfg := s.settingsDraft.Get()
+					return cfg.STT.Provider == domain.STTOMLX &&
+						strings.EqualFold(strings.TrimSpace(cfg.STT.Model), "SenseVoiceSmall") &&
+						strings.EqualFold(strings.TrimSpace(cfg.LLM.Provider), "omlx")
+				}, func() {
+					mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6)).Children(func() {
+						mygoui.Box().Style(
+							style.Width(6),
+							style.Height(6),
+							style.Radius(3),
+							style.NoShrink(true),
+							style.Dynamic(func() style.Attr {
+								fg, _ := toneColors(mygoui.Current().Theme().Dark, toneWarning)
+								return style.Background(fg)
+							}),
+						)
+						mygoui.Text(t(s.tr, lang, "settings.aiPolishSenseVoiceLocalWarning")).Style(
+							style.FontSize(12),
+							style.Grow(1),
+							style.Width(0),
+							style.Dynamic(func() style.Attr {
+								fg, _ := toneColors(mygoui.Current().Theme().Dark, toneWarning)
+								return style.TextColor(fg)
+							}),
+						)
+					})
 				})
 			})
 
-			// Live subtitle calibration switch + optional driver selector
+			// 2. Live caption calibration switch (unified: follows the single AI service above)
+			mygoui.Divider()
 			settingSwitchRow(
 				t(s.tr, lang, "settings.liveCanvas"),
 				t(s.tr, lang, "settings.liveCanvasDesc"),
 				liveCanvas,
 			)
 
-			mygoui.Show(liveCanvas, func() {
-				mygoui.Column().Style(subtleCardStyle, style.Padding(8, 12), style.Gap(8)).Children(func() {
-					mygoui.Row().Style(
+			// 3. Restrained collapsible Advanced Settings (flat layout, zero box-in-box)
+			mygoui.Divider()
+			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center)).Children(func() {
+				mygoui.ButtonBase().
+					Label(t(s.tr, lang, "settings.advancedPolishSettings")).
+					OnClick(func() { advancedOpen.Set(!advancedOpen.Peek()) }).
+					Style(
 						style.Direction(style.Horizontal),
 						style.Align(style.Center),
-						style.Justify(style.SpaceBetween),
-						style.Gap(10),
-					).Children(func() {
-						mygoui.Text(t(s.tr, lang, "settings.liveCanvasDriver")).Style(style.FontSize(12.5), style.FontWeight(style.Medium))
-						mygoui.Select(driverSel, optionLabels(driverOpts)).Label(t(s.tr, lang, "settings.liveCanvasDriver"))
+						style.Gap(4),
+						style.Padding(2, 0),
+						style.Cursor(style.CursorPointer),
+					).
+					Children(func() {
+						mygoui.Text(func() string {
+							if advancedOpen.Get() {
+								return t(s.tr, lang, "settings.advancedPolishSettings") + " ▾"
+							}
+							return t(s.tr, lang, "settings.advancedPolishSettings") + " ▸"
+						}).Style(style.FontSize(12.5), style.FontWeight(style.Medium), style.TextColor(style.Palette.TextMuted))
 					})
-
-					hintKey := func() string {
-						codexOK := s.opts.CodexAvailable != nil && s.opts.CodexAvailable()
-						apiOK := isCanvasLLMConfigured(s.settingsDraft.Get().LLM)
-						driver := s.settingsDraft.Get().LiveCanvasDriver
-						if driver == "" {
-							driver = domain.CanvasDriverAuto
-						}
-						switch driver {
-						case domain.CanvasDriverCodex:
-							if !codexOK {
-								if apiOK {
-									return "settings.liveCanvasCodexMissing"
-								}
-								return "settings.liveCanvasAPIMissing"
-							}
-						case domain.CanvasDriverAPI:
-							if !apiOK {
-								return "settings.liveCanvasAPIMissing"
-							}
-						default:
-							if !codexOK && !apiOK {
-								return "settings.liveCanvasAPIMissing"
-							}
-							if !codexOK && apiOK {
-								return "settings.liveCanvasCodexMissing"
-							}
-						}
-						return ""
-					}
-
-					mygoui.Show(func() bool { return hintKey() != "" }, func() {
-						mygoui.Row().Style(
-							style.Direction(style.Horizontal),
-							style.Align(style.Center),
-							style.Padding(7, 10),
-							style.Radius(7),
-							style.BorderWidth(1),
-							style.Gap(6),
-							style.Dynamic(func() style.Attr {
-								tone := toneWarning
-								if hintKey() == "settings.liveCanvasCodexMissing" {
-									tone = toneInfo
-								}
-								fg, bg := toneColors(mygoui.Current().Theme().Dark, tone)
-								return style.Of(style.Background(bg), style.BorderColor(fg.Alpha(0.28)), style.TextColor(fg))
-							}),
-						).Children(func() {
-							mygoui.Text(func() string {
-								if k := hintKey(); k != "" {
-									return t(s.tr, lang, k)
-								}
-								return ""
-							}).Style(style.FontSize(12), style.Grow(1), style.Width(0))
-						})
-					})
-				})
 			})
 
-			// Smart fast path switch + min-char threshold slider
-			settingSwitchRow(
-				t(s.tr, lang, "settings.polishFastPath"),
-				t(s.tr, lang, "settings.polishFastPathDesc"),
-				fastPathEnabled,
-			)
+			mygoui.Show(advancedOpen, func() {
+				mygoui.Column().Style(style.Gap(12), style.Padding(2, 0, 0, 0)).Children(func() {
+					settingSwitchRow(
+						t(s.tr, lang, "settings.polishFastPath"),
+						t(s.tr, lang, "settings.polishFastPathDesc"),
+						fastPathEnabled,
+					)
 
-			mygoui.Show(fastPathEnabled, func() {
-				mygoui.Column().Style(subtleCardStyle, style.Padding(8, 12), style.Gap(5)).Children(func() {
-					mygoui.Row().Style(
-						style.Direction(style.Horizontal),
-						style.Align(style.Center),
-						style.Justify(style.SpaceBetween),
-						style.Gap(10),
-					).Children(func() {
-						mygoui.Text(t(s.tr, lang, "settings.polishMinChars")).Style(style.FontSize(12.5), style.FontWeight(style.Medium))
-						reactiveStatusBadge(func() string {
-							n := int(math.Round(minCharsSig.Get()))
-							if n <= 0 {
-								return t(s.tr, lang, "settings.polishMinCharsOff")
-							}
-							return t(s.tr, lang, "settings.polishMinCharsValue", n)
-						}, func() badgeTone {
-							if int(math.Round(minCharsSig.Get())) <= 0 {
-								return toneNeutral
-							}
-							return toneAccent
+					mygoui.Show(fastPathEnabled, func() {
+						mygoui.Column().Style(style.Gap(5)).Children(func() {
+							mygoui.Row().Style(
+								style.Direction(style.Horizontal),
+								style.Align(style.Center),
+								style.Justify(style.SpaceBetween),
+								style.Gap(10),
+							).Children(func() {
+								mygoui.Text(t(s.tr, lang, "settings.polishMinChars")).Style(style.FontSize(13), style.FontWeight(style.Medium))
+								reactiveStatusBadge(func() string {
+									n := int(math.Round(minCharsSig.Get()))
+									if n <= 0 {
+										return t(s.tr, lang, "settings.polishMinCharsOff")
+									}
+									return t(s.tr, lang, "settings.polishMinCharsValue", n)
+								}, func() badgeTone {
+									if int(math.Round(minCharsSig.Get())) <= 0 {
+										return toneNeutral
+									}
+									return toneAccent
+								})
+							})
+							mygoui.StepSlider(minCharsSig, 0, 100, 5).
+								Label(t(s.tr, lang, "settings.polishMinChars")).
+								Style(style.Width(style.Fill))
+							mygoui.Row().Style(
+								style.Direction(style.Horizontal),
+								style.Align(style.Center),
+								style.Justify(style.SpaceBetween),
+							).Children(func() {
+								mygoui.Text(t(s.tr, lang, "settings.polishMinCharsScaleMin")).Style(style.FontSize(10.5), style.TextColor(style.Palette.TextMuted))
+								mygoui.Text(t(s.tr, lang, "settings.polishMinCharsScaleDefault", domain.DefaultPolishMinChars)).Style(style.FontSize(10.5), style.TextColor(style.Palette.TextMuted))
+								mygoui.Text(t(s.tr, lang, "settings.polishMinCharsScaleMax")).Style(style.FontSize(10.5), style.TextColor(style.Palette.TextMuted))
+							})
 						})
 					})
-					mygoui.StepSlider(minCharsSig, 0, 100, 5).
-						Label(t(s.tr, lang, "settings.polishMinChars")).
-						Style(style.Width(style.Fill))
-					mygoui.Row().Style(
-						style.Direction(style.Horizontal),
-						style.Align(style.Center),
-						style.Justify(style.SpaceBetween),
-					).Children(func() {
-						mygoui.Text(t(s.tr, lang, "settings.polishMinCharsScaleMin")).Style(style.FontSize(10.5), style.TextColor(style.Palette.TextMuted))
-						mygoui.Text(t(s.tr, lang, "settings.polishMinCharsScaleDefault", domain.DefaultPolishMinChars)).Style(style.FontSize(10.5), style.TextColor(style.Palette.TextMuted))
-						mygoui.Text(t(s.tr, lang, "settings.polishMinCharsScaleMax")).Style(style.FontSize(10.5), style.TextColor(style.Palette.TextMuted))
-					})
-				})
-			})
 
-			advanced := mygoui.NewSignal(false)
-			mygoui.Button(s.TPeek("settings.advancedPolishSettings")).OnClick(func() { advanced.Set(!advanced.Peek()) })
-			mygoui.Show(advanced, func() { renderWritingOptions(s, lang) })
-			mygoui.Row().Style(
-				style.Direction(style.Horizontal),
-				style.Align(style.Center),
-				style.Padding(9, 12),
-				style.Radius(8),
-				style.BorderWidth(1),
-				style.Gap(8),
-				style.Dynamic(func() style.Attr {
-					fg, bg := toneColors(mygoui.Current().Theme().Dark, toneAccent)
-					return style.Of(style.Background(bg), style.BorderColor(fg.Alpha(0.24)))
-				}),
-			).Children(func() {
-				settingsKeycapBadge("Space")
-				mygoui.Text(t(s.tr, lang, "settings.aiPolishSkipTip")).Style(style.FontSize(12), style.Grow(1), style.Width(0))
+					mygoui.Divider()
+					renderWritingOptions(s, lang)
+				})
 			})
 		}, func() {
-			mygoui.Row().Style(subtleCardStyle, style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10)).Children(func() {
-				mygoui.Text(t(s.tr, lang, "settings.aiPolishOffHint")).Style(mutedTextStyle, style.Grow(1), style.Width(0))
-			})
+			mygoui.Text(t(s.tr, lang, "settings.aiPolishOffHint")).Style(mutedTextStyle)
 		})
 	})
 }
@@ -1265,240 +1556,6 @@ func llmModelInputPlaceholderFor(tr *i18n.Translator, lang domain.Language, draf
 
 func llmModelInputPlaceholder(s *appState, lang domain.Language) string {
 	return llmModelInputPlaceholderFor(s.tr, lang, s.settingsDraft.Get().LLM, s.snap.Get().Settings.LLM)
-}
-
-func renderSettingsLLMServiceCard(s *appState, lang domain.Language) {
-	draft := s.settingsDraft.Peek()
-
-	llmBaseURL := mygoui.NewSignal(draft.LLM.BaseURL)
-	llmModel := mygoui.NewSignal(draft.LLM.Model)
-	llmKeyInput := s.llmKeyDraft
-	hasLLMKey := mygoui.NewSignal(false)
-	llmTestMsg := mygoui.NewSignal("")
-	llmTestOk := mygoui.NewSignal(false)
-	fetchedModels := mygoui.NewSignalFunc([]string(nil), nil)
-
-	initPresetID := detectLLMPresetIDForConfig(draft.LLM, lang)
-	selectedPresetID := mygoui.NewSignal(initPresetID)
-
-	llmCredKey := draft.LLM.CredentialKey
-	if llmCredKey == "" {
-		llmCredKey = "llm.api_key"
-	}
-	if s.ctrl != nil {
-		s.runAsync(func() {
-			ok, err := s.ctrl.HasCredential(s.ctx, llmCredKey)
-			s.post(func() { hasLLMKey.Set(err == nil && ok) })
-		})
-	}
-
-	watchChange(llmBaseURL.Get, func(v string) {
-		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.LLM.BaseURL = strings.TrimSpace(v); return c })
-		s.settingsDirty.Set(true)
-	})
-	watchChange(llmModel.Get, func(v string) {
-		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.LLM.Model = strings.TrimSpace(v); return c })
-		s.settingsDirty.Set(true)
-	})
-
-	llmPresets := llmProviderPresets(lang)
-	llmPresetLabels := make([]string, len(llmPresets))
-	for i, p := range llmPresets {
-		llmPresetLabels[i] = p.Label
-	}
-	llmPresetSel := mygoui.NewSignal(detectLLMPresetLabelForConfig(draft.LLM, lang))
-	watchChange(llmPresetSel.Get, func(lbl string) {
-		llmKeyInput.Set("")
-		fetchedModels.Set(nil)
-		llmTestMsg.Set("")
-		for _, p := range llmPresets {
-			if p.Label == lbl {
-				if p.ID == "omlx" {
-					llmBaseURL.Set("")
-					if isDefaultLLMModel(llmModel.Peek(), lang) {
-						llmModel.Set("")
-					}
-				} else {
-					if p.BaseURL != "" {
-						llmBaseURL.Set(p.BaseURL)
-					}
-					if p.Model != "" && isDefaultLLMModel(llmModel.Peek(), lang) {
-						llmModel.Set(p.Model)
-					}
-				}
-				selectedPresetID.Set(p.ID)
-				s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
-					c.LLM.Provider = p.ID
-					if p.ID == "omlx" {
-						c.LLM.BaseURL = ""
-						c.LLM.CredentialKey = ""
-					}
-					return c
-				})
-				s.settingsDirty.Set(true)
-				break
-			}
-		}
-	})
-
-	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
-		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10)).Children(func() {
-			mygoui.Text(t(s.tr, lang, "settings.llmService.title")).Style(sectionTitleStyle)
-			mygoui.Select(llmPresetSel, llmPresetLabels).Label("LLM " + t(s.tr, lang, "settings.provider"))
-		})
-
-		// Local oMLX LLM selection tip (zero Base URL / API Key needed)
-		mygoui.Show(func() bool { return selectedPresetID.Get() == "omlx" }, func() {
-			mygoui.Text(t(s.tr, lang, "settings.llmOmlxTip")).Style(mutedTextStyle)
-		})
-
-		// Base URL — shown ONLY for Custom or local Ollama
-		mygoui.Show(func() bool { return llmPresetNeedsBaseURL(selectedPresetID.Get()) }, func() {
-			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10)).Children(func() {
-				mygoui.Text(t(s.tr, lang, "settings.baseUrl")).Style(smallLabelStyle, style.Width(116))
-				mygoui.TextInput(llmBaseURL).Placeholder("https://api.openai.com/v1").Label("LLM " + t(s.tr, lang, "settings.baseUrl")).Style(style.Grow(1))
-			})
-		})
-
-		// Model + Fetch Models
-		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10)).Children(func() {
-			mygoui.Text(t(s.tr, lang, "settings.model")).Style(style.FontSize(13), style.FontWeight(style.Medium), style.Width(116))
-			mygoui.TextInput(llmModel).
-				Placeholder(func() string {
-					return llmModelInputPlaceholder(s, lang)
-				}).
-				Label("LLM " + t(s.tr, lang, "settings.model")).
-				Style(style.Grow(1))
-			mygoui.Button(t(s.tr, lang, "settings.fetchModels")).OnClick(func() {
-				if s.ctrl == nil {
-					return
-				}
-				cfg := s.settingsDraft.Peek().LLM
-				if cfg.Provider != "omlx" && cfg.CredentialKey == "" && hasLLMKey.Peek() {
-					cfg.CredentialKey = llmCredKey
-				}
-				s.runAsync(func() {
-					models, err := s.ctrl.ListLLMModels(context.Background(), cfg)
-					if err != nil {
-						log.Printf("fetch LLM models (%s): %v", cfg.BaseURL, err)
-					}
-					s.post(func() {
-						if err != nil {
-							s.toastError(err.Error())
-							return
-						}
-						fetchedModels.Set(models)
-						s.toast(t(s.tr, lang, "settings.modelsAvailable", len(models)))
-					})
-				})
-			})
-		})
-
-		mygoui.Show(func() bool { return len(fetchedModels.Get()) > 0 }, func() {
-			mygoui.Row().Style(style.Direction(style.Horizontal), style.Wrap(true), style.Gap(6)).Children(func() {
-				mygoui.For(fetchedModels, func(m string) string { return m }, func(m string) {
-					modelName := m
-					mygoui.Button(modelName).Style(style.Padding(3, 10)).OnClick(func() {
-						llmModel.Set(modelName)
-					})
-				})
-			})
-		})
-
-		// API Key (Keychain) — hidden for oMLX (reuses Card 1 local oMLX automatically)
-		mygoui.Show(func() bool { return llmPresetNeedsAPIKey(selectedPresetID.Get()) }, func() {
-			mygoui.Column().Style(style.Gap(8)).Children(func() {
-				mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
-					mygoui.Text(t(s.tr, lang, "settings.apiKey")).Style(style.FontSize(13), style.FontWeight(style.Medium), style.Width(116))
-					mygoui.TextInput(llmKeyInput).Password(true).Placeholder(t(s.tr, lang, "settings.enterApiKey")).Label("LLM " + t(s.tr, lang, "settings.apiKey")).Style(style.Grow(1))
-					mygoui.Button(trBi(lang, "Save Key", "保存密钥")).Label("Save LLM Key").OnClick(func() {
-						val := llmKeyInput.Peek()
-						if val == "" || s.ctrl == nil {
-							return
-						}
-						key := s.settingsDraft.Peek().LLM.CredentialKey
-						if key == "" {
-							key = "llm.api_key"
-							s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.LLM.CredentialKey = key; return c })
-							s.settingsDirty.Set(true)
-						}
-						s.runAsync(func() {
-							err := s.ctrl.SetCredential(s.ctx, key, []byte(val))
-							s.post(func() {
-								if err != nil {
-									s.toastError(t(s.tr, lang, "settings.credentialSaveFailed", err.Error()))
-									return
-								}
-								llmKeyInput.Set("")
-								hasLLMKey.Set(true)
-								s.toast(t(s.tr, lang, "settings.credentialSaved"))
-							})
-						})
-					})
-					mygoui.Show(hasLLMKey, func() {
-						mygoui.Button(t(s.tr, lang, "settings.removeCredential")).Label("Remove LLM Key").Style(dangerButtonStyle).OnClick(func() {
-							if s.ctrl == nil {
-								return
-							}
-							key := s.settingsDraft.Peek().LLM.CredentialKey
-							if key == "" {
-								key = "llm.api_key"
-							}
-							s.runAsync(func() {
-								if err := s.ctrl.DeleteCredential(s.ctx, key); err == nil {
-									s.post(func() { hasLLMKey.Set(false) })
-								}
-							})
-						})
-					})
-				})
-
-				mygoui.Show(func() bool { return selectedPresetID.Get() == "ollama" }, func() {
-					mygoui.Text(t(s.tr, lang, "settings.llmOllamaKeyHint")).Style(mutedTextStyle)
-				})
-			})
-		})
-
-		// Test Connection + Key Status
-		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10), style.Wrap(true)).Children(func() {
-			mygoui.Button(t(s.tr, lang, "onboarding.llm.testButton")).Label("Test LLM Connection").OnClick(func() {
-				if s.ctrl == nil {
-					return
-				}
-				cfg := s.settingsDraft.Peek().LLM
-				if cfg.Provider != "omlx" && cfg.CredentialKey == "" && hasLLMKey.Peek() {
-					cfg.CredentialKey = llmCredKey
-				}
-				llmTestMsg.Set(t(s.tr, lang, "settings.healthChecking"))
-				s.runAsync(func() {
-					err := s.ctrl.TestLLMConnection(context.Background(), cfg)
-					if err != nil {
-						log.Printf("test LLM connection (%s, model=%s): %v", cfg.BaseURL, cfg.Model, err)
-					}
-					s.post(func() {
-						if err != nil {
-							llmTestOk.Set(false)
-							llmTestMsg.Set(formatConnectionError(t(s.tr, lang, "settings.connectionFailed"), err))
-						} else {
-							llmTestOk.Set(true)
-							llmTestMsg.Set(t(s.tr, lang, "settings.connectionSuccess"))
-						}
-					})
-				})
-			})
-			mygoui.Show(func() bool { return llmPresetNeedsAPIKey(selectedPresetID.Get()) && hasLLMKey.Get() }, func() {
-				statusBadge(t(s.tr, lang, "settings.credentialSaved"), toneSuccess)
-			})
-			mygoui.Show(func() bool { return llmTestMsg.Get() != "" }, func() {
-				reactiveStatusBadge(llmTestMsg.Get, func() badgeTone {
-					if llmTestOk.Get() {
-						return toneSuccess
-					}
-					return toneDanger
-				})
-			})
-		})
-	})
 }
 
 func renderSettingsCloudSTTKeysCard(s *appState, lang domain.Language) {
