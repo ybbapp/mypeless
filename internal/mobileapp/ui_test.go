@@ -215,9 +215,12 @@ func TestToolbars(t *testing.T) {
 
 func TestVoiceAndEnter(t *testing.T) {
 	view := render(t, nil)
-	enter, voice, kbd := view.bounds("回车"), view.bounds("轻点说话"), view.bounds("展开键盘")
-	if enter.Center().Y != voice.Center().Y || voice.Center().Y != kbd.Center().Y || enter.W != 44 || enter.H != 44 || kbd.W != 44 || kbd.H != 44 || voice.H != 74 || voice.W <= enter.W*4 {
-		t.Fatal(enter, voice, kbd)
+	enter, voice, kbd, bk := view.bounds("回车"), view.bounds("轻点说话"), view.bounds("展开键盘"), view.bounds("⌫")
+	if enter.Center().Y != voice.Center().Y || enter.W != 44 || enter.H != 44 || voice.H != 74 || voice.W <= enter.W*5 {
+		t.Fatal(enter, voice)
+	}
+	if kbd.Center().Y != bk.Center().Y || kbd.H != 34 || bk.H != 34 || kbd.X+kbd.W > bk.X || bk.X-(kbd.X+kbd.W) > 8 || kbd.Y+kbd.H > voice.Y {
+		t.Fatalf("toolbar keyboard button should sit immediately left of backspace above voice deck: kbd=%+v bk=%+v voice=%+v", kbd, bk, voice)
 	}
 	view.click("轻点说话")
 	if view.last().Action != "start" {

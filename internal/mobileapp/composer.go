@@ -140,9 +140,41 @@ func (a *app) setComposerMode(mode string, focusInput bool) {
 }
 
 func (a *app) dismissKeyboard() {
+	a.pendingKeyboardFocus = false
 	a.keyboardOpen.Set(false)
 	a.setTools("")
 	a.clearModifiers()
+	if a.composerMode != nil && a.composerMode.Peek() != "voice" {
+		a.composerMode.Set("voice")
+	}
+}
+
+func (a *app) keyboardToggleButton() ui.Element {
+	ctx := ui.Current()
+	t := composerStrings(ctx)
+	kbdBtn := ui.Box().KeepFocus().Role(ui.RoleButton).Label(t("show")).OnClick(func() {
+		a.lastActivity = ctx.Now()
+		a.pad.haptic.Selection()
+		a.setComposerMode("keyboard", true)
+	}).Style(
+		s.Height(34), s.Grow(1), s.Basis(0), s.MinWidth(34),
+		s.Background(s.Palette.Surface), s.Radius(10),
+		s.Align(s.Center), s.Justify(s.Center),
+		s.Pressed(s.Scale(.94)),
+		ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+	).Draw(func(p *ui.Painter, r ui.Rect) {
+		dark := p.Theme().Dark
+		drawIcon(p, r, "keyboard", s.Palette.Text)
+		if a.text.Peek() != "" {
+			dotColor := composerColor(dark, "#5B8BFF", "#3969E9")
+			cx := r.X + r.W/2 + 9
+			cy := r.Y + r.H/2 - 6
+			p.FillPath(new(ui.Path).Circle(cx, cy, 5), s.Palette.Surface)
+			p.FillPath(new(ui.Path).Circle(cx, cy, 3.5), dotColor)
+		}
+	})
+	ui.Watch(func() bool { return a.text.Get() != "" }, func(_, _ bool) { kbdBtn.Repaint() })
+	return kbdBtn
 }
 
 func (a *app) stage() {
@@ -640,29 +672,6 @@ func (a *app) voiceDeck(size ui.Reader[ui.Size]) {
 		if a.voiceLevel != nil {
 			ui.Watch(a.voiceLevel.Get, func(_, _ float32) { centerBtn.Repaint() })
 		}
-
-		// Right slot: Keyboard toggle button with 7dp draft badge dot.
-		kbdBtn := ui.Box().KeepFocus().Role(ui.RoleButton).Label(t("show")).OnClick(func() {
-			a.lastActivity = ctx.Now()
-			a.pad.haptic.Selection()
-			a.setComposerMode("keyboard", true)
-		}).Style(s.NoShrink(true), s.Pressed(s.Scale(.92)), ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}), s.Dynamic(func() s.Attr {
-			m := composerMetrics(size.Get())
-			return s.Of(s.Width(m.sideSize), s.Height(m.sideSize))
-		})).Draw(func(p *ui.Painter, r ui.Rect) {
-			dark := p.Theme().Dark
-			ink := composerColor(dark, "#9CA3B4", "#64748B")
-			drawIcon(p, r, "keyboard", ink)
-			if a.text.Peek() != "" {
-				cardBg := composerColor(dark, "#181C24", "#FFFFFF")
-				dotColor := composerColor(dark, "#5B8BFF", "#3969E9")
-				cx := r.X + r.W/2 + 9
-				cy := r.Y + r.H/2 - 6
-				p.FillPath(new(ui.Path).Circle(cx, cy, 5), cardBg)
-				p.FillPath(new(ui.Path).Circle(cx, cy, 3.5), dotColor)
-			}
-		})
-		ui.Watch(func() bool { return a.text.Get() != "" }, func(_, _ bool) { kbdBtn.Repaint() })
 	})
 }
 
@@ -685,9 +694,12 @@ func (a *app) keyboardDeck(send func(), size ui.Reader[ui.Size], insets ui.Reade
 		end := utf8.RuneCountInString(a.text.Peek())
 		editor.SetTextSelection(end, end)
 	}
-	ui.Watch(focus.Get, func(open, _ bool) {
+	ui.Watch(focus.Get, func(open, wasOpen bool) {
 		if a.editor == editor {
 			a.keyboardOpen.Set(open)
+			if wasOpen && !open && a.composerMode != nil && a.composerMode.Peek() == "keyboard" {
+				a.dismissKeyboard()
+			}
 		}
 	})
 	ui.Watch(a.keyboardOpen.Get, func(open, _ bool) {

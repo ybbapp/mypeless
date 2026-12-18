@@ -95,19 +95,21 @@ func TestComposerContinuousInput(t *testing.T) {
 		t.Fatal(v.last(), a.tools)
 	}
 	v.click("收起键盘")
-	if active, _ := v.TextInputActive(); active || v.Focused("文字") || a.keyboardOpen.Peek() || a.text.Peek() != "草稿！" {
-		t.Fatal(v.Texts())
+	if active, _ := v.TextInputActive(); active || v.Focused("文字") || a.keyboardOpen.Peek() || a.composerModeValue() != "voice" || a.text.Peek() != "草稿！" {
+		t.Fatalf("dismiss should return to voice, blur, and retain draft: mode=%s open=%v text=%q", a.composerModeValue(), a.keyboardOpen.Peek(), a.text.Peek())
 	}
 	v.click("展开键盘")
+	editor = a.editor
 	check("草稿！", 9)
 	v.SetInsets(48, 0, 310, 0)
 	v.Frame()
 	v.SetInsets(48, 0, 32, 0)
 	v.Frame()
-	if a.keyboardOpen.Peek() || v.Focused("文字") {
-		t.Fatal("IME dismissal left editor active")
+	if a.keyboardOpen.Peek() || v.Focused("文字") || a.composerModeValue() != "voice" || a.text.Peek() != "草稿！" {
+		t.Fatalf("IME dismissal should return to voice, blur, and retain draft: mode=%s open=%v text=%q", a.composerModeValue(), a.keyboardOpen.Peek(), a.text.Peek())
 	}
-	v.click("文字")
+	v.click("展开键盘")
+	editor = a.editor
 	check("草稿！", 9)
 }
 
@@ -124,7 +126,7 @@ func TestComposerKeyboardPressAcrossFrames(t *testing.T) {
 	}
 	v.FingerUp(pos)
 	v.Frame()
-	if v.Focused("文字") || v.remote.keyboardOpen.Peek() || v.remote.text.Peek() != "草稿" || !slices.Equal(v.feedback, []string{"selection"}) {
+	if v.Focused("文字") || v.remote.keyboardOpen.Peek() || v.remote.composerModeValue() != "voice" || v.remote.text.Peek() != "草稿" || !slices.Equal(v.feedback, []string{"selection"}) {
 		t.Fatal(v.Texts(), v.feedback)
 	}
 }
@@ -244,7 +246,7 @@ func TestComposerTouchAndFullscreen(t *testing.T) {
 		t.Fatal(v.Texts(), v.remote.text.Peek())
 	}
 	tap("收起键盘")
-	if v.remote.keyboardOpen.Peek() || v.Focused("文字") {
+	if v.remote.keyboardOpen.Peek() || v.Focused("文字") || v.remote.composerModeValue() != "voice" {
 		t.Fatal("fullscreen keyboard stayed open")
 	}
 	tap("退出全屏")
@@ -486,20 +488,48 @@ func TestVoiceDraftBadgeAndModeSwitch(t *testing.T) {
 	v.Frame()
 
 	v.click("收起键盘")
-	if v.remote.composerModeValue() != "keyboard" || v.remote.keyboardOpen.Peek() || v.remote.text.Peek() != "未发草稿" {
-		t.Fatalf("收起键盘 should stay in keyboard mode and keep draft: mode=%s open=%v text=%q",
-			v.remote.composerModeValue(), v.remote.keyboardOpen.Peek(), v.remote.text.Peek())
-	}
-
-	v.click("切换语音")
-	if v.remote.composerModeValue() != "voice" || v.remote.keyboardOpen.Peek() || v.remote.text.Peek() != "未发草稿" || len(v.messages) != 0 {
-		t.Fatalf("切换语音 should return to voice, blur, keep draft, and not start dictation: mode=%s open=%v text=%q msgs=%+v",
+	if v.remote.composerModeValue() != "voice" || v.remote.keyboardOpen.Peek() || v.Focused("文字") || v.remote.text.Peek() != "未发草稿" || len(v.messages) != 0 {
+		t.Fatalf("收起键盘 should return directly to voice, blur, keep draft, and not start dictation: mode=%s open=%v text=%q msgs=%+v",
 			v.remote.composerModeValue(), v.remote.keyboardOpen.Peek(), v.remote.text.Peek(), v.messages)
 	}
 
 	withDraft := v.Image().RGBAAt(dotX, dotY)
 	if withDraft == withoutDraft || withDraft.B < 200 || withDraft.R > 130 {
 		t.Fatalf("expected blue draft dot at (%d,%d): without=%+v with=%+v", dotX, dotY, withoutDraft, withDraft)
+	}
+
+	// Reopen keyboard and simulate external blur (system focus loss without safeArea change).
+	v.click("展开键盘")
+	if !v.Focused("文字") || v.remote.composerModeValue() != "keyboard" || v.remote.text.Peek() != "未发草稿" {
+		t.Fatalf("展开键盘 should reopen keyboard with draft: mode=%s focus=%v text=%q",
+			v.remote.composerModeValue(), v.Focused("文字"), v.remote.text.Peek())
+	}
+	v.SetFocused(false)
+	v.Frame()
+	if v.remote.composerModeValue() != "voice" || v.remote.keyboardOpen.Peek() || v.Focused("文字") || v.remote.text.Peek() != "未发草稿" {
+		t.Fatalf("external blur should return directly to voice and keep draft: mode=%s open=%v focus=%v text=%q",
+			v.remote.composerModeValue(), v.remote.keyboardOpen.Peek(), v.Focused("文字"), v.remote.text.Peek())
+	}
+	withDraftAfterBlur := v.Image().RGBAAt(dotX, dotY)
+	if withDraftAfterBlur.B < 200 || withDraftAfterBlur.R > 130 {
+		t.Fatalf("expected blue draft dot after external blur at (%d,%d): %+v", dotX, dotY, withDraftAfterBlur)
+	}
+	v.SetFocused(true)
+	v.Frame()
+
+	// Verify 1-step IME safeArea dismissal also returns directly to voice with blue dot intact.
+	v.click("展开键盘")
+	v.SetInsets(48, 0, 310, 0)
+	v.Frame()
+	v.SetInsets(48, 0, 32, 0)
+	v.Frame()
+	if v.remote.composerModeValue() != "voice" || v.remote.keyboardOpen.Peek() || v.Focused("文字") || v.remote.text.Peek() != "未发草稿" {
+		t.Fatalf("IME safeArea dismissal should return directly to voice and keep draft: mode=%s open=%v focus=%v text=%q",
+			v.remote.composerModeValue(), v.remote.keyboardOpen.Peek(), v.Focused("文字"), v.remote.text.Peek())
+	}
+	withDraftAfterIME := v.Image().RGBAAt(dotX, dotY)
+	if withDraftAfterIME.B < 200 || withDraftAfterIME.R > 130 {
+		t.Fatalf("expected blue draft dot after IME dismissal at (%d,%d): %+v", dotX, dotY, withDraftAfterIME)
 	}
 }
 
@@ -599,14 +629,8 @@ func TestExportVoiceToggleScreenshots(t *testing.T) {
 	v.Frame()
 	save(v, "01-voice-idle-dark.png")
 
-	// 2. Dark listening voice mode with live caption & waveform (390x844)
-	v.remote.voiceLevel.Set(0.78)
-	v.message(`{"type":"caption","phase":"listening","partialText":"请帮我把这段设计稿同步到原生移动端","sttModel":"Qwen3-ASR"}`)
-	v.Advance(520 * time.Millisecond)
-	save(v, "02-voice-listening-caption.png")
-
-	// 3. Light voice mode with draft blue dot (390x844)
-	v3 := render(t, func(a *app) {
+	// 2. Light voice mode with draft blue dot on toolbar keyboard button (390x844)
+	v2 := render(t, func(a *app) {
 		a.prefs.Theme = "light"
 		a.info.HostName = "Mac Studio"
 		a.text.Set("帮我总结一下今天的会议纪要")
@@ -615,8 +639,14 @@ func TestExportVoiceToggleScreenshots(t *testing.T) {
 			{PID: 2, Name: "Notes"},
 		}
 	})
-	v3.Frame()
-	save(v3, "03-voice-draft-light.png")
+	v2.Frame()
+	save(v2, "02-voice-draft-light.png")
+
+	// 3. Dark listening voice mode with live caption & waveform (390x844)
+	v.remote.voiceLevel.Set(0.78)
+	v.message(`{"type":"caption","phase":"listening","partialText":"请帮我把这段设计稿同步到原生移动端","sttModel":"Qwen3-ASR"}`)
+	v.Advance(520 * time.Millisecond)
+	save(v, "03-voice-listening-dark.png")
 
 	// 4. Dark keyboard open mode with simulated soft keyboard inset (390x844)
 	v4 := render(t, func(a *app) {
@@ -628,15 +658,4 @@ func TestExportVoiceToggleScreenshots(t *testing.T) {
 	v4.SetInsets(48, 0, 310, 0)
 	v4.Advance(160 * time.Millisecond)
 	save(v4, "04-keyboard-open-dark.png")
-
-	// 5. Landscape voice mode (844x390)
-	v5 := render(t, func(a *app) {
-		a.prefs.Theme = "dark"
-		a.info.HostName = "Mac Studio"
-		a.text.Set("待发送")
-	})
-	v5.Resize(844, 390)
-	v5.SetInsets(0, 0, 21, 0)
-	v5.Frame()
-	save(v5, "05-landscape-voice.png")
 }
