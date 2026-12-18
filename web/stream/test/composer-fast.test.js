@@ -145,7 +145,7 @@ function composer(canSend = true, { clipboardText = '', clipboardReject = false 
   runInNewContext(
     section('const modifierController =', 'function renderRemoteBanner') +
     section('function syncViewportMetrics(', 'trackpadEl.addEventListener') +
-    section('let activeRepeatBtn =', "remoteWorkspaceEl.addEventListener('click'") +
+    section('const MICRO_LONG_PRESS_MS =', "remoteWorkspaceEl.addEventListener('click'") +
     section('function stop({ reset', 'function errorMessageFor') +
     section('kbdToggleBtn.addEventListener', 'for (const btn of themeToggleButtons)'),
     env,
@@ -237,7 +237,8 @@ test('composer, screen-off and icon toolbar retain labels and safe layout', () =
   assert.doesNotMatch(html + app, /(?<![\w-])kbd-close(?![\w-])|topbar-mute-label|kbd-composer-actions|core-actions/);
   assert.match(html, /id="oled-now"[^>]*>\s*<svg class="icon-oled-off"/);
   const toolbar = html.slice(html.indexOf('id="micro-main"'), html.indexOf('</div>', html.indexOf('id="micro-main"')));
-  assert.equal(toolbar.match(/<button [^>]*aria-label="[^"]+"[^>]*title="[^"]+"[^>]*>\s*<svg/g)?.length, 6);
+  const mainIds = [...toolbar.matchAll(/<button[^>]*id="([^"]+)"[^>]*aria-label="[^"]+"[^>]*title="[^"]+"/g)].map(m => m[1]);
+  assert.deepEqual(mainIds, ['voice-kbd-btn', 'nav-toggle', 'key-backspace', 'key-escape', 'key-undo', 'key-enter']);
   assert.match(css, /content: attr\(data-replicated-value\)/);
   assert.match(css, /--composer-max-h:\s*92px/);
   assert.match(css, /\.composer-card\s*\{[^}]*border-radius:\s*26px/);

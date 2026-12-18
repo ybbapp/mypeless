@@ -66,7 +66,9 @@ function harness({ muted = false, remoteEnabled = true, isController = true } = 
   const voiceDeck = makeEl();
   const keyboardDeck = makeEl();
   keyboardDeck.hidden = true;
-  const voiceAuxBtn = makeEl({ modeAction: 'enter' });
+  const voiceAuxBtn = makeEl({ modeAction: 'cancel' });
+  voiceAuxBtn.hidden = true;
+  voiceAuxBtn.disabled = true;
   const voiceMainBtn = makeEl({ tone: 'idle', blocked: 'false', muted: String(muted), cancelArmed: 'false', action: 'start' });
   const voiceMainLabel = makeEl();
   voiceMainLabel.textContent = '轻点说话';
@@ -288,6 +290,7 @@ test('switching to keyboard while listening preserves background dictation and e
   h.env.syncDictationAndCaptionSkip();
   assert.equal(h.voiceMainBtn.dataset.tone, 'recording');
   assert.equal(h.voiceMainLabel.textContent, '听写中');
+  assert.equal(h.voiceAuxBtn.hidden, false);
   assert.equal(h.voiceAuxBtn.dataset.modeAction, 'cancel');
 
   h.voiceKbdBtn.dispatchEvent(new Event('click'));
@@ -349,27 +352,29 @@ test('voice main button supports short tap toggle, >=260ms push-to-talk, and >=5
   assert.deepEqual(h.sent.at(-1), { type: 'dictation', action: 'cancel' });
 });
 
-test('voice aux button sends Enter when idle and cancels dictation when active; muted/polish/blocked states render cleanly', () => {
+test('voice aux button is hidden when idle and cancels dictation when active; muted/polish/blocked states render cleanly', () => {
   const h = harness({ muted: true });
   assert.equal(h.voiceMainBtn.dataset.muted, 'true');
   assert.equal(h.voiceMainLabel.textContent, '已静音');
+  assert.equal(h.voiceAuxBtn.hidden, true);
+  assert.equal(h.voiceAuxBtn.disabled, true);
 
-  // Idle aux button sends enter with armed modifier consumed
-  h.modifiers.tap('cmd');
+  // Clicking hidden idle aux button sends nothing
   h.voiceAuxBtn.dispatchEvent(new Event('click'));
-  assert.deepEqual(h.sent.pop(), { type: 'key', key: 'enter', modifiers: ['cmd'] });
-  assert.deepEqual(h.modifiers.getActiveModifiers(), []);
+  assert.deepEqual(h.sent, []);
 
   // Tapping muted voice main button unmutes and starts dictation
   h.voiceMainBtn.dispatchEvent(new Event('click'));
   assert.equal(h.session.muted, false);
   assert.deepEqual(h.sent.pop(), { type: 'dictation', action: 'start' });
 
-  // Polishing skippable state + cancel aux button
+  // Polishing skippable state + visible red cancel aux button
   h.env.lastCaptionVm = { phase: 'polishing', canSkipPolish: true };
   h.env.syncDictationAndCaptionSkip();
   assert.equal(h.voiceMainBtn.dataset.tone, 'ai');
   assert.equal(h.voiceMainLabel.textContent, '跳过润色');
+  assert.equal(h.voiceAuxBtn.hidden, false);
+  assert.equal(h.voiceAuxBtn.disabled, false);
   assert.equal(h.voiceAuxBtn.dataset.modeAction, 'cancel');
   h.voiceAuxBtn.dispatchEvent(new Event('click'));
   assert.deepEqual(h.sent.pop(), { type: 'dictation', action: 'cancel' });
@@ -378,9 +383,193 @@ test('voice aux button sends Enter when idle and cancels dictation when active; 
   const blocked = harness({ isController: false });
   assert.equal(blocked.voiceMainBtn.dataset.blocked, 'true');
   assert.equal(blocked.voiceMainLabel.textContent, '未获控制');
+  assert.equal(blocked.voiceAuxBtn.hidden, true);
   const disabled = harness({ remoteEnabled: false });
   assert.equal(disabled.voiceMainBtn.dataset.blocked, 'true');
   assert.equal(disabled.voiceMainLabel.textContent, '麦未就绪');
+  assert.equal(disabled.voiceAuxBtn.hidden, true);
+});
+
+test('W14-v4 micro-strip 6-key main row, 5 sub-rows, long-press without misfire, and collapse flows', context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const sent = [];
+  const ticks = [];
+  const workspace = makeEl({ imeOpen: 'false' });
+  const microStripEl = makeEl({ expanded: 'none' });
+  const microMainEl = makeEl();
+  const panels = {
+    media: makeEl(),
+    spaces: makeEl(),
+    nav: makeEl(),
+    delete: makeEl(),
+    system: makeEl(),
+    edit: makeEl(),
+    enter: makeEl(),
+  };
+  for (const p of Object.values(panels)) p.hidden = true;
+  const navToggleBtn = makeEl({ microToggle: 'nav', active: 'false' });
+  const backspaceBtn = makeEl({ remoteKey: 'backspace', longPressPanel: 'delete', active: 'false' });
+  const escapeBtn = makeEl({ remoteKey: 'escape', longPressPanel: 'system', active: 'false' });
+  const undoBtn = makeEl({ remoteKey: 'z', remoteMods: 'cmd', longPressPanel: 'edit', active: 'false' });
+  const enterBtn = makeEl({ remoteKey: 'enter', longPressPanel: 'enter', active: 'false' });
+  enterBtn.id = 'key-enter';
+  const modifiers = createModifierController();
+  const byId = {
+    'micro-strip': microStripEl,
+    'micro-main': microMainEl,
+    'micro-media': panels.media,
+    'micro-spaces': panels.spaces,
+    'micro-nav': panels.nav,
+    'micro-delete': panels.delete,
+    'micro-system': panels.system,
+    'micro-edit': panels.edit,
+    'micro-enter': panels.enter,
+    'nav-toggle': navToggleBtn,
+    'key-backspace': backspaceBtn,
+    'key-escape': escapeBtn,
+    'key-undo': undoBtn,
+    'key-enter': enterBtn,
+  };
+  const env = {
+    remoteWorkspaceEl: workspace,
+    microStripEl,
+    microMainEl,
+    microMediaEl: panels.media,
+    microSpacesEl: panels.spaces,
+    microNavEl: panels.nav,
+    microDeleteEl: panels.delete,
+    microSystemEl: panels.system,
+    microEditEl: panels.edit,
+    microEnterEl: panels.enter,
+    navToggleBtn,
+    backspaceBtn,
+    escapeBtn,
+    undoBtn,
+    enterBtn,
+    window: { addEventListener() {} },
+    keyboardOpen: false,
+    document: { activeElement: null },
+    kbdInput: null,
+    modifierController: modifiers,
+    renderModifiers() {},
+    buildKeyMessage,
+    buildMediaMessage: action => ({ type: 'media', action }),
+    createKeyRepeater: () => ({ start: () => false, stop() {} }),
+    sendControl: msg => { sent.push(msg); return true; },
+    haptics: {
+      selectionTick() { ticks.push('tick'); },
+      impactMedium() { ticks.push('medium'); },
+    },
+    noteRemoteActivity() {},
+    setTimeout,
+    clearTimeout,
+    el: id => byId[id] ?? makeEl(),
+  };
+  runInNewContext(
+    section('const MICRO_PANELS =', 'function syncDictationAndCaptionSkip(') +
+    section('const MICRO_LONG_PRESS_MS =', 'function triggerVoiceAction('),
+    env,
+  );
+
+  const makeTarget = (btn, selectors) => Object.assign(btn, {
+    closest(sel) {
+      return selectors.includes(sel) ? btn : null;
+    },
+  });
+  const dispatchOn = (type, target, props = {}) => {
+    const ev = new Event(type, { cancelable: true });
+    Object.defineProperty(ev, 'target', { value: target });
+    Object.assign(ev, { pointerId: 7, button: 0, clientX: 100, clientY: 600, ...props });
+    workspace.dispatchEvent(ev);
+  };
+
+  // 1) Tap nav toggle -> opens/closes #micro-nav without sending keys
+  const navTarget = makeTarget(navToggleBtn, ['[data-micro-toggle]', '#micro-strip']);
+  dispatchOn('click', navTarget);
+  assert.equal(microStripEl.dataset.expanded, 'nav');
+  assert.equal(panels.nav.hidden, false);
+  assert.equal(microMainEl.hidden, false);
+  assert.equal(navToggleBtn.getAttribute('aria-expanded'), 'true');
+  dispatchOn('click', navTarget);
+  assert.equal(microStripEl.dataset.expanded, 'none');
+  assert.equal(panels.nav.hidden, true);
+  assert.deepEqual(sent, []);
+
+  // 2) Long-press >=320ms on Backspace / Esc / Cmd+Z / Enter opens sub-row and NEVER fires the key
+  const cases = [
+    [backspaceBtn, 'delete'],
+    [escapeBtn, 'system'],
+    [undoBtn, 'edit'],
+    [enterBtn, 'enter'],
+  ];
+  for (const [btn, expectedPanel] of cases) {
+    const target = makeTarget(btn, ['[data-long-press-panel]', '[data-remote-key]', '#micro-strip']);
+    sent.length = 0;
+    dispatchOn('pointerdown', target);
+    context.mock.timers.tick(320);
+    assert.equal(microStripEl.dataset.expanded, expectedPanel);
+    assert.equal(panels[expectedPanel].hidden, false);
+    assert.equal(btn.getAttribute('aria-expanded'), 'true');
+    dispatchOn('pointerup', target);
+    dispatchOn('click', target); // suppressed trailing click
+    assert.deepEqual(sent, [], `${expectedPanel} long-press must not misfire key`);
+
+    // Tap corresponding trigger again while expanded -> collapses without sending key
+    dispatchOn('click', target);
+    assert.equal(microStripEl.dataset.expanded, 'none');
+    assert.equal(panels[expectedPanel].hidden, true);
+    assert.deepEqual(sent, [], `${expectedPanel} collapse tap must not misfire key`);
+  }
+
+  // 3) Short tap (<320ms) sends exact key, and Enter applies & consumes active modifiers
+  modifiers.tap('shift');
+  const enterTarget = makeTarget(enterBtn, ['[data-long-press-panel]', '[data-remote-key]', '#micro-strip']);
+  dispatchOn('pointerdown', enterTarget);
+  context.mock.timers.tick(120);
+  dispatchOn('pointerup', enterTarget);
+  dispatchOn('click', enterTarget);
+  assert.deepEqual(sent, [{ type: 'key', key: 'enter', modifiers: ['shift'] }]);
+  assert.deepEqual(modifiers.getActiveModifiers(), []);
+
+  // 4) Short tap on Backspace / Esc / Undo
+  for (const [btn, expected] of [
+    [backspaceBtn, { type: 'key', key: 'backspace', modifiers: [] }],
+    [escapeBtn, { type: 'key', key: 'escape', modifiers: [] }],
+    [undoBtn, { type: 'key', key: 'z', modifiers: ['cmd'] }],
+  ]) {
+    sent.length = 0;
+    const t = makeTarget(btn, ['[data-long-press-panel]', '[data-remote-key]', '#micro-strip']);
+    dispatchOn('pointerdown', t);
+    context.mock.timers.tick(80);
+    dispatchOn('pointerup', t);
+    dispatchOn('click', t);
+    assert.deepEqual(sent, [expected]);
+  }
+
+  // 5) System -> Media / Spaces chaining, Escape collapses, blank area collapses, close button collapses
+  sent.length = 0;
+  const escTarget = makeTarget(escapeBtn, ['[data-long-press-panel]', '[data-remote-key]', '#micro-strip']);
+  const mediaToggle = makeTarget(makeEl({ microToggle: 'media' }), ['[data-micro-toggle]', '#micro-strip']);
+  const spacesToggle = makeTarget(makeEl({ microToggle: 'spaces' }), ['[data-micro-toggle]', '#micro-strip']);
+  const closeBtn = makeTarget(makeEl(), ['[data-micro-close]', '#micro-strip']);
+  const blankTarget = makeTarget(makeEl(), []);
+  env.setMicroPanel('system');
+  dispatchOn('click', mediaToggle);
+  assert.equal(microStripEl.dataset.expanded, 'media');
+  assert.equal(panels.media.hidden, false);
+  assert.equal(escapeBtn.getAttribute('aria-expanded'), 'true');
+  dispatchOn('click', escTarget);
+  assert.equal(microStripEl.dataset.expanded, 'none');
+  env.setMicroPanel('system');
+  dispatchOn('click', spacesToggle);
+  assert.equal(microStripEl.dataset.expanded, 'spaces');
+  assert.equal(panels.spaces.hidden, false);
+  dispatchOn('click', closeBtn);
+  assert.equal(microStripEl.dataset.expanded, 'none');
+  env.setMicroPanel('edit');
+  dispatchOn('click', blankTarget);
+  assert.equal(microStripEl.dataset.expanded, 'none');
+  assert.deepEqual(sent, []);
 });
 
 test('drawMeter drives 5 voice wave CSS variables safely without inline style mutations', () => {
@@ -396,10 +585,25 @@ test('drawMeter drives 5 voice wave CSS variables safely without inline style mu
 test('markup and stylesheet enforce tokens, 36px toolbars, equal-height breakpoints, and [data-ime-open] folding', () => {
   assert.match(html, /id="composer-card"[^>]*data-mode="voice"/);
   const microMainMarkup = html.slice(html.indexOf('id="micro-main"'), html.indexOf('</div>', html.indexOf('id="micro-main"')));
-  assert.match(microMainMarkup, /id="voice-kbd-btn"[\s\S]*class="voice-draft-dot"[\s\S]*id="key-backspace"/);
+  assert.match(microMainMarkup, /id="voice-kbd-btn"[\s\S]*class="voice-draft-dot"[\s\S]*id="nav-toggle"[\s\S]*id="key-backspace"[\s\S]*id="key-escape"[\s\S]*id="key-undo"[\s\S]*id="key-enter"/);
+  const subNavIdx = html.indexOf('id="micro-nav"');
+  const subDeleteIdx = html.indexOf('id="micro-delete"');
+  const subSystemIdx = html.indexOf('id="micro-system"');
+  const subEditIdx = html.indexOf('id="micro-edit"');
+  const subEnterIdx = html.indexOf('id="micro-enter"');
+  const mainIdx = html.indexOf('id="micro-main"');
+  for (const idx of [subNavIdx, subDeleteIdx, subSystemIdx, subEditIdx, subEnterIdx]) {
+    assert.ok(idx > 0 && idx < mainIdx, 'all 5 new sub-rows must sit above #micro-main');
+  }
+  const navMarkup = html.slice(subNavIdx, subDeleteIdx);
+  assert.equal((navMarkup.match(/data-key-repeat="true"/g) ?? []).length, 4);
+  assert.match(navMarkup, /data-remote-key="tab"/);
   const voiceDeckMarkup = html.slice(html.indexOf('id="voice-deck"'), html.indexOf('id="keyboard-deck"'));
-  assert.match(voiceDeckMarkup, /id="voice-aux-btn"[\s\S]*id="voice-main-btn"/);
-  assert.doesNotMatch(voiceDeckMarkup, /id="voice-kbd-btn"/);
+  assert.match(voiceDeckMarkup, /id="voice-aux-btn"[^>]*hidden disabled[\s\S]*id="voice-main-btn"/);
+  assert.doesNotMatch(voiceDeckMarkup, /voice-aux-icon-enter|id="voice-kbd-btn"/);
+  assert.match(css, /\.micro-row-main\s*\{[^}]*grid-template-columns:\s*repeat\(6,\s*minmax\(0,\s*1fr\)\);/);
+  assert.match(css, /\.micro-has-sub::after\s*\{[^}]*width:\s*3px;[^}]*height:\s*3px;/);
+  assert.match(css, /@media \(max-width:\s*350px\)[\s\S]*\.micro-row-sub \.micro-btn-labeled/);
   assert.equal((html.match(/class="voice-wave-bar"/g) ?? []).length, 5);
   assert.match(html, /class="voice-draft-dot"/);
   assert.match(html, /id="remote-workspace"[^>]*data-ime-open="false"/);

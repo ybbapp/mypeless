@@ -3058,9 +3058,6 @@ html.remote-active .page-header {
 
 .micro-strip {
   width: 100%;
-}
-
-.micro-strip {
   display: flex;
   flex-direction: column;
   gap: 0.32rem;
@@ -3077,6 +3074,18 @@ html.remote-active .page-header {
   border-radius: 13px;
   background: var(--surface-subtle);
   border: 1px solid var(--border);
+  animation: micro-sub-in 130ms cubic-bezier(0.2, 0.9, 0.3, 1) both;
+}
+
+@keyframes micro-sub-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
 }
 
 .micro-row[hidden] {
@@ -3084,7 +3093,7 @@ html.remote-active .page-header {
 }
 
 .micro-row-main {
-  grid-template-columns: repeat(2, 1fr) auto repeat(4, 1fr);
+  grid-template-columns: repeat(6, minmax(0, 1fr));
 }
 
 #micro-main .micro-btn {
@@ -3093,15 +3102,72 @@ html.remote-active .page-header {
 }
 
 .micro-row-media {
-  grid-template-columns: repeat(4, 1fr) 0.72fr;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) 0.72fr;
 }
 
 .micro-row-spaces {
-  grid-template-columns: repeat(3, 1fr) 0.65fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr)) 0.65fr;
+}
+
+.micro-row-nav {
+  grid-template-columns: repeat(4, minmax(0, 1fr)) 1.05fr 0.78fr;
 }
 
 .micro-row-delete {
-  grid-template-columns: repeat(4, 1fr) 0.68fr;
+  grid-template-columns: 1.15fr 1.15fr 1.25fr 0.9fr 0.64fr;
+}
+
+.micro-row-system {
+  grid-template-columns: 1.05fr 1.1fr 1.1fr 0.6fr;
+}
+
+.micro-row-edit {
+  grid-template-columns: 1.3fr 1fr 1fr 1fr 0.62fr;
+}
+
+.micro-row-enter {
+  grid-template-columns: 1.15fr 1.15fr 0.85fr 0.6fr;
+}
+
+.micro-btn-labeled {
+  gap: 0.22rem;
+  padding-inline: 0.2rem;
+}
+
+.micro-btn-icon-label {
+  gap: 0.26rem;
+  padding-inline: 0.24rem;
+}
+
+.micro-keycap {
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.micro-sub-label {
+  font-size: 0.7rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.micro-btn-key {
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.micro-has-sub::after {
+  content: "";
+  position: absolute;
+  right: 4.5px;
+  bottom: 4.5px;
+  width: 3px;
+  height: 3px;
+  border-radius: 999px;
+  background: currentColor;
+  opacity: 0.42;
+  pointer-events: none;
 }
 
 .micro-close-btn {
@@ -3114,13 +3180,6 @@ html.remote-active .page-header {
   color: var(--accent);
 }
 
-.micro-sep {
-  width: 1px;
-  height: 1.25rem;
-  background: var(--border-strong);
-  margin-inline: 0.08rem;
-}
-
 .micro-btn {
   position: relative;
   appearance: none;
@@ -3128,8 +3187,9 @@ html.remote-active .page-header {
   background: var(--surface);
   color: var(--text);
   border-radius: 11px;
-  min-height: 2.45rem;
-  padding: 0.22rem 0.28rem;
+  min-width: 0;
+  min-height: 2.375rem;
+  padding: 0.22rem 0.26rem;
   font: inherit;
   font-size: 0.76rem;
   font-weight: 600;
@@ -3154,12 +3214,14 @@ html.remote-active .page-header {
   color: var(--accent);
 }
 
-.micro-btn:active {
+.micro-btn:active,
+.micro-btn[data-pressed="true"] {
   background: var(--key-bg-active);
   transform: scale(0.94);
 }
 
-[data-key-repeat="true"] {
+[data-key-repeat="true"],
+[data-long-press-panel] {
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
@@ -3363,32 +3425,34 @@ html.remote-active .page-header {
   transform: scale(0.92);
 }
 
-.voice-aux-btn .voice-aux-icon-enter,
-.voice-aux-btn .voice-aux-icon-cancel {
-  position: absolute;
-  transition: opacity 140ms ease-out, transform 140ms ease-out;
-}
-
-.voice-aux-btn[data-mode-action="enter"] .voice-aux-icon-enter,
-.voice-aux-btn[data-mode-action="cancel"] .voice-aux-icon-cancel {
-  opacity: 1;
-  transform: scale(1);
-}
-
-.voice-aux-btn[data-mode-action="enter"] .voice-aux-icon-cancel,
-.voice-aux-btn[data-mode-action="cancel"] .voice-aux-icon-enter {
-  opacity: 0;
-  transform: scale(0.85);
-}
-
-.voice-aux-btn[data-mode-action="cancel"] {
+.voice-aux-btn {
   background: var(--danger-soft);
   border-color: var(--danger-border);
   color: var(--danger);
+  height: 80px;
+  width: 52px;
+  border-radius: 16px;
+  animation: voice-aux-in 150ms cubic-bezier(0.2, 0.9, 0.3, 1) both;
 }
 
-.voice-aux-btn[data-mode-action="cancel"]:active {
+.voice-aux-btn[hidden] {
+  display: none;
+}
+
+.voice-aux-btn:hover,
+.voice-aux-btn:active {
   background: var(--danger-soft-hover);
+}
+
+@keyframes voice-aux-in {
+  from {
+    opacity: 0;
+    transform: translateX(-6px) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+  }
 }
 
 .voice-kbd-btn .voice-draft-dot {
@@ -3840,6 +3904,21 @@ html.remote-active .page-header {
 }
 
 @media (max-width: 350px) {
+  .micro-row-sub .micro-btn-labeled {
+    flex-direction: column;
+    gap: 0;
+    line-height: 1.08;
+    padding-block: 0.18rem;
+  }
+
+  .micro-row-sub .micro-keycap {
+    font-size: 0.65rem;
+  }
+
+  .micro-row-sub .micro-sub-label {
+    font-size: 0.6rem;
+  }
+
   .composer-card {
     min-height: 98px;
     padding: 12px 8px 8px 12px;
@@ -3860,8 +3939,8 @@ html.remote-active .page-header {
   }
 
   .voice-side-btn {
-    width: 40px;
-    height: 40px;
+    width: 44px;
+    height: 80px;
   }
 
   .composer-tools {
@@ -3875,7 +3954,11 @@ html.remote-active .page-header {
   }
 
   .trackpad-section {
-    min-height: 5.5rem;
+    min-height: 3.5rem;
+  }
+
+  .micro-row-sub .micro-btn {
+    min-height: 2.05rem;
   }
 
   .remote-deck {
@@ -3904,6 +3987,12 @@ html.remote-active .page-header {
 
   .voice-main-btn {
     height: 74px;
+    border-radius: 14px;
+  }
+
+  .voice-aux-btn {
+    height: 74px;
+    width: 48px;
     border-radius: 14px;
   }
 
@@ -4294,6 +4383,7 @@ html.oled-blackout .caption-cursor {
   .app-chip,
   .cluster-host-pill,
   .top-notice-dismiss,
+  .micro-row-sub,
   .micro-btn,
   .screen-slot,
   .screen-action-btn,
@@ -4301,8 +4391,7 @@ html.oled-blackout .caption-cursor {
   .voice-deck,
   .keyboard-deck,
   .voice-side-btn,
-  .voice-aux-btn .voice-aux-icon-enter,
-  .voice-aux-btn .voice-aux-icon-cancel,
+  .voice-aux-btn,
   .voice-kbd-btn .voice-draft-dot,
   .voice-main-btn,
   .voice-wave-bar,

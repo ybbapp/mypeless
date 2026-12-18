@@ -209,9 +209,16 @@ const microStripEl = el('micro-strip');
 const microMainEl = el('micro-main');
 const microMediaEl = el('micro-media');
 const microSpacesEl = el('micro-spaces');
+const microNavEl = el('micro-nav');
 const microDeleteEl = el('micro-delete');
-const mediaToggleBtn = el('media-toggle');
-const spacesToggleBtn = el('spaces-toggle');
+const microSystemEl = el('micro-system');
+const microEditEl = el('micro-edit');
+const microEnterEl = el('micro-enter');
+const navToggleBtn = el('nav-toggle');
+const backspaceBtn = el('key-backspace');
+const escapeBtn = el('key-escape');
+const undoBtn = el('key-undo');
+const enterBtn = el('key-enter');
 const composerCard = el('composer-card');
 const voiceDeck = el('voice-deck');
 const keyboardDeck = el('keyboard-deck');
@@ -520,6 +527,7 @@ function applyControlState(current, { state, notice }) {
     syncMicrophone(current);
     if (!state.isController) {
       backspaceRepeater.stop();
+      clearMicroLongPress();
       dropQueue = [];
       inputCoalescer.clear();
       trackpad.forceReleaseDrag();
@@ -1206,19 +1214,29 @@ function resetScreenState() {
   syncScreenZoomUi();
 }
 
+const MICRO_PANELS = new Set(['media', 'spaces', 'nav', 'delete', 'system', 'edit', 'enter']);
+
 function setMicroPanel(panel = 'none') {
-  const next = panel === 'media' || panel === 'spaces' || panel === 'delete' ? panel : 'none';
+  const next = MICRO_PANELS.has(panel) ? panel : 'none';
   microStripEl.dataset.expanded = next;
   microMainEl.hidden = false;
-  microMediaEl.hidden = next !== 'media';
-  microSpacesEl.hidden = next !== 'spaces';
+  if (microMediaEl) microMediaEl.hidden = next !== 'media';
+  if (microSpacesEl) microSpacesEl.hidden = next !== 'spaces';
+  if (microNavEl) microNavEl.hidden = next !== 'nav';
   if (microDeleteEl) microDeleteEl.hidden = next !== 'delete';
-  mediaToggleBtn.setAttribute('aria-expanded', String(next === 'media'));
-  spacesToggleBtn.setAttribute('aria-expanded', String(next === 'spaces'));
+  if (microSystemEl) microSystemEl.hidden = next !== 'system';
+  if (microEditEl) microEditEl.hidden = next !== 'edit';
+  if (microEnterEl) microEnterEl.hidden = next !== 'enter';
+  navToggleBtn?.setAttribute('aria-expanded', String(next === 'nav'));
   backspaceBtn?.setAttribute('aria-expanded', String(next === 'delete'));
-  mediaToggleBtn.dataset.active = next === 'media' ? 'true' : 'false';
-  spacesToggleBtn.dataset.active = next === 'spaces' ? 'true' : 'false';
+  escapeBtn?.setAttribute('aria-expanded', String(next === 'system' || next === 'media' || next === 'spaces'));
+  undoBtn?.setAttribute('aria-expanded', String(next === 'edit'));
+  enterBtn?.setAttribute('aria-expanded', String(next === 'enter'));
+  if (navToggleBtn) navToggleBtn.dataset.active = next === 'nav' ? 'true' : 'false';
   if (backspaceBtn) backspaceBtn.dataset.active = next === 'delete' ? 'true' : 'false';
+  if (escapeBtn) escapeBtn.dataset.active = (next === 'system' || next === 'media' || next === 'spaces') ? 'true' : 'false';
+  if (undoBtn) undoBtn.dataset.active = next === 'edit' ? 'true' : 'false';
+  if (enterBtn) enterBtn.dataset.active = next === 'enter' ? 'true' : 'false';
 }
 
 function syncDictationAndCaptionSkip(vm = lastCaptionVm) {
@@ -1243,11 +1261,11 @@ function syncDictationAndCaptionSkip(vm = lastCaptionVm) {
   }
   if (dictationCancelBtn) dictationCancelBtn.hidden = !dc.showCancel;
   if (typeof voiceAuxBtn !== 'undefined' && voiceAuxBtn) {
-    const auxAction = isDictating ? 'cancel' : 'enter';
-    const auxLabel = isDictating ? '取消听写' : '回车';
-    voiceAuxBtn.dataset.modeAction = auxAction;
-    voiceAuxBtn.setAttribute('aria-label', auxLabel);
-    voiceAuxBtn.title = auxLabel;
+    voiceAuxBtn.hidden = !isDictating;
+    voiceAuxBtn.disabled = !isDictating;
+    voiceAuxBtn.dataset.modeAction = 'cancel';
+    voiceAuxBtn.setAttribute('aria-label', '取消听写');
+    voiceAuxBtn.title = '取消听写';
   }
   if (typeof voiceMainBtn !== 'undefined' && voiceMainBtn) {
     const armed = Boolean(voiceCancelArmed && isDictating);
@@ -1328,6 +1346,7 @@ function resetRemoteUiState() {
   renderAppSwitchOverlay();
   renderClusterBar();
   renderHostCompatBanner();
+  clearMicroLongPress();
   setMicroPanel('none');
   resetScreenState();
   renderRemoteBanner();
@@ -1850,6 +1869,7 @@ function enterBlackout() {
 
   document.documentElement.classList.add('oled-blackout');
   backspaceRepeater.stop();
+  clearMicroLongPress();
   setSettingsOpen(false);
   setKeyboardOpen(false);
   trackpad.forceReleaseDrag();
@@ -3537,10 +3557,35 @@ appsListEl.addEventListener('click', event => {
   }
 });
 
-const backspaceBtn = el('key-backspace');
+const MICRO_LONG_PRESS_MS = 320;
+const MICRO_LONG_PRESS_MOVE_PX = 14;
+let microLongPressTimer = null;
+let microLongPressBtn = null;
+let microLongPressPointerId = null;
+let microLongPressStartX = 0;
+let microLongPressStartY = 0;
+let microLongPressTriggeredBtn = null;
+let suppressedMicroClickBtn = null;
 let activeRepeatBtn = null;
 let activeRepeatPointerId = null;
 let suppressedRepeatClickBtn = null;
+
+function clearMicroLongPress({ cancel = true } = {}) {
+  if (microLongPressTimer !== null) {
+    clearTimeout(microLongPressTimer);
+    microLongPressTimer = null;
+  }
+  const prevBtn = microLongPressBtn;
+  microLongPressBtn = null;
+  microLongPressPointerId = null;
+  if (prevBtn) {
+    prevBtn.dataset.pressed = 'false';
+  }
+  if (cancel) {
+    microLongPressTriggeredBtn = null;
+  }
+}
+
 const backspaceRepeater = createKeyRepeater({
   onFire(payload, { initial, count }) {
     if (!payload?.key) return false;
@@ -3562,14 +3607,11 @@ const backspaceRepeater = createKeyRepeater({
   },
 });
 
-function stopKeyRepeat({ openDeletePanel = false } = {}) {
+function stopKeyRepeat() {
   const prevBtn = activeRepeatBtn;
   activeRepeatPointerId = null;
   backspaceRepeater.stop();
   if (prevBtn) prevBtn.dataset.repeating = 'false';
-  if (openDeletePanel && prevBtn?.dataset.openDeletePanel === 'true' && controlState.isController) {
-    setMicroPanel('delete');
-  }
 }
 
 function readRepeatPayload(btn) {
@@ -3577,8 +3619,9 @@ function readRepeatPayload(btn) {
   const modsAttr = btn?.dataset?.remoteMods ?? '';
   const mods = modsAttr ? modsAttr.split(',').filter(Boolean) : [];
   const inKbdToolbar = Boolean(btn.closest('#kbd-toolbar'));
-  if (inKbdToolbar) mods.push(...modifierController.getActiveModifiers());
-  return { key, mods, inKbdToolbar };
+  const applyModifiers = inKbdToolbar || btn?.id === 'key-enter';
+  if (applyModifiers) mods.push(...modifierController.getActiveModifiers());
+  return { key, mods, applyModifiers };
 }
 
 function keepKeyboardFocus(event) {
@@ -3595,6 +3638,38 @@ for (const type of ['pointerdown', 'mousedown']) {
 }
 
 remoteWorkspaceEl.addEventListener('pointerdown', event => {
+  const lpBtn = event.target.closest('[data-long-press-panel]');
+  if (lpBtn) {
+    if (event.button !== undefined && event.button !== 0) return;
+    clearMicroLongPress();
+    suppressedMicroClickBtn = null;
+    microLongPressBtn = lpBtn;
+    microLongPressPointerId = event.pointerId ?? 'mouse';
+    microLongPressStartX = event.clientX ?? 0;
+    microLongPressStartY = event.clientY ?? 0;
+    lpBtn.dataset.pressed = 'true';
+    if (event.pointerId != null) {
+      try {
+        lpBtn.setPointerCapture?.(event.pointerId);
+      } catch {
+        // Synthetic pointer events may not support capture.
+      }
+    }
+    microLongPressTimer = setTimeout(() => {
+      microLongPressTimer = null;
+      const targetBtn = microLongPressBtn;
+      if (!targetBtn) return;
+      microLongPressTriggeredBtn = targetBtn;
+      suppressedMicroClickBtn = targetBtn;
+      targetBtn.dataset.pressed = 'false';
+      const panel = targetBtn.dataset.longPressPanel;
+      setMicroPanel(microStripEl.dataset.expanded === panel ? 'none' : panel);
+      haptics.selectionTick();
+      noteRemoteActivity();
+    }, MICRO_LONG_PRESS_MS);
+    return;
+  }
+
   const repeatBtn = event.target.closest('[data-key-repeat="true"]');
   if (!repeatBtn) return;
   if (event.button !== undefined && event.button !== 0) return;
@@ -3616,32 +3691,55 @@ remoteWorkspaceEl.addEventListener('pointerdown', event => {
     activeRepeatPointerId = null;
     return;
   }
-  if (payload.inKbdToolbar) {
+  if (payload.applyModifiers) {
     modifierController.consumeOnce();
     renderModifiers();
   }
-  if (repeatBtn.dataset.openDeletePanel === 'true' && controlState.isController) {
-    setMicroPanel('delete');
+});
+
+remoteWorkspaceEl.addEventListener('pointermove', event => {
+  if (!microLongPressBtn || microLongPressTimer === null) return;
+  if (event.pointerId != null && microLongPressPointerId !== 'mouse' && event.pointerId !== microLongPressPointerId) {
+    return;
+  }
+  const dx = (event.clientX ?? microLongPressStartX) - microLongPressStartX;
+  const dy = (event.clientY ?? microLongPressStartY) - microLongPressStartY;
+  if (Math.hypot(dx, dy) > MICRO_LONG_PRESS_MOVE_PX) {
+    const cancelledBtn = microLongPressBtn;
+    clearMicroLongPress();
+    suppressedMicroClickBtn = cancelledBtn;
   }
 });
 
-const handleRepeatEnd = (event, cancelled = false) => {
+const handleRepeatEnd = event => {
+  if (microLongPressBtn) {
+    if (microLongPressPointerId === null || event?.pointerId == null || event.pointerId === microLongPressPointerId) {
+      const triggered = microLongPressTriggeredBtn === microLongPressBtn;
+      clearMicroLongPress({ cancel: !triggered });
+      if (triggered) {
+        microLongPressTriggeredBtn = null;
+      }
+    }
+  }
   if (!activeRepeatBtn) return;
   if (activeRepeatPointerId !== null && event?.pointerId != null && event.pointerId !== activeRepeatPointerId) {
     return;
   }
-  stopKeyRepeat({ openDeletePanel: !cancelled });
+  stopKeyRepeat();
 };
 
-remoteWorkspaceEl.addEventListener('pointerup', event => handleRepeatEnd(event, false));
-remoteWorkspaceEl.addEventListener('pointercancel', event => handleRepeatEnd(event, true));
-remoteWorkspaceEl.addEventListener('lostpointercapture', event => handleRepeatEnd(event, true));
+remoteWorkspaceEl.addEventListener('pointerup', event => handleRepeatEnd(event));
+remoteWorkspaceEl.addEventListener('pointercancel', event => handleRepeatEnd(event));
+remoteWorkspaceEl.addEventListener('lostpointercapture', event => handleRepeatEnd(event));
 remoteWorkspaceEl.addEventListener('contextmenu', event => {
-  if (event.target.closest('[data-key-repeat="true"]')) {
+  if (event.target.closest('[data-key-repeat="true"], [data-long-press-panel]')) {
     event.preventDefault();
   }
 });
-window.addEventListener('blur', () => stopKeyRepeat());
+window.addEventListener('blur', () => {
+  stopKeyRepeat();
+  clearMicroLongPress();
+});
 
 remoteWorkspaceEl.addEventListener('click', event => {
   const toggleBtn = event.target.closest('[data-micro-toggle]');
@@ -3669,23 +3767,32 @@ remoteWorkspaceEl.addEventListener('click', event => {
 
   const keyBtn = event.target.closest('[data-remote-key]');
   if (keyBtn) {
-    const key = keyBtn.dataset.remoteKey;
+    if (keyBtn === suppressedMicroClickBtn) {
+      suppressedMicroClickBtn = null;
+      return;
+    }
     if (keyBtn.dataset.keyRepeat === 'true' && keyBtn === suppressedRepeatClickBtn) {
       suppressedRepeatClickBtn = null;
       return;
     }
-    const { mods, inKbdToolbar } = readRepeatPayload(keyBtn);
+    const lpPanel = keyBtn.dataset.longPressPanel;
+    const expanded = microStripEl.dataset.expanded;
+    if (lpPanel && (expanded === lpPanel || (lpPanel === 'system' && (expanded === 'media' || expanded === 'spaces')))) {
+      setMicroPanel('none');
+      haptics.selectionTick();
+      noteRemoteActivity();
+      return;
+    }
+    const key = keyBtn.dataset.remoteKey;
+    const { mods, applyModifiers } = readRepeatPayload(keyBtn);
     if (sendControl(buildKeyMessage(key, mods))) {
       if (key === 'enter') {
         haptics.impactMedium();
       } else {
         haptics.selectionTick();
       }
-      if (keyBtn.dataset.openDeletePanel === 'true') {
-        setMicroPanel('delete');
-      }
     }
-    if (inKbdToolbar) {
+    if (applyModifiers) {
       modifierController.consumeOnce();
       renderModifiers();
     }
@@ -3697,6 +3804,11 @@ remoteWorkspaceEl.addEventListener('click', event => {
     if (sendControl(buildMediaMessage(mediaBtn.dataset.remoteMedia))) {
       haptics.selectionTick();
     }
+    return;
+  }
+
+  if (microStripEl.dataset.expanded !== 'none' && !event.target.closest('#micro-strip')) {
+    setMicroPanel('none');
   }
 });
 
@@ -3846,18 +3958,9 @@ if (voiceMainBtn) {
 
 if (voiceAuxBtn) {
   voiceAuxBtn.addEventListener('click', () => {
-    if (voiceAuxBtn.dataset.modeAction === 'cancel') {
-      if (sendControl(buildDictationMessage('cancel'))) {
-        haptics.tapLight();
-      }
-      return;
-    }
-    if (!requireControl()) return;
-    const enterMsg = buildKeyMessage('enter', modifierController.getActiveModifiers());
-    if (enterMsg && sendControl(enterMsg)) {
-      modifierController.consumeOnce();
-      renderModifiers();
-      haptics.impactMedium();
+    if (voiceAuxBtn.hidden || voiceAuxBtn.disabled) return;
+    if (sendControl(buildDictationMessage('cancel'))) {
+      haptics.tapLight();
     }
   });
 }
@@ -4157,6 +4260,7 @@ if (media) void listMics().catch(() => {});
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') {
     backspaceRepeater.stop();
+    clearMicroLongPress();
     wakeLockController.handleVisibilityChange(false);
     trackpad.forceReleaseDrag();
     inputCoalescer.clear();
