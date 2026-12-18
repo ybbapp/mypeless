@@ -207,7 +207,7 @@ func TestCodexDriverHandshakeToolCallAndReuse(t *testing.T) {
 		Tools:                 DefaultTools(),
 	}
 
-	sess1, err := pool.OpenSession(t.Context(), init)
+	sess1, err := OpenCodexSession(t.Context(), pool, init)
 	if err != nil {
 		t.Fatalf("OpenSession 1 failed: %v", err)
 	}
@@ -238,20 +238,20 @@ func TestCodexDriverHandshakeToolCallAndReuse(t *testing.T) {
 	if got, _ := doc.Segment(s1.ID); got.DisplayText != "Codex 校准完成" {
 		t.Fatalf("expected document updated via tool callback, got %q", got.DisplayText)
 	}
-	pid1 := sess1.proc.cmd.Process.Pid
+	pid1 := sess1.ProcessPID()
 	_ = sess1.Close()
 
 	// Second session must reuse the exact same app-server PID with a new ephemeral thread.
-	sess2, err := pool.OpenSession(t.Context(), init)
+	sess2, err := OpenCodexSession(t.Context(), pool, init)
 	if err != nil {
 		t.Fatalf("OpenSession 2 failed: %v", err)
 	}
 	defer sess2.Close()
-	if sess2.proc.cmd.Process.Pid != pid1 {
-		t.Fatalf("expected process reuse (pid %d), got %d", pid1, sess2.proc.cmd.Process.Pid)
+	if sess2.ProcessPID() != pid1 {
+		t.Fatalf("expected process reuse (pid %d), got %d", pid1, sess2.ProcessPID())
 	}
-	if sess2.threadID == sess1.threadID {
-		t.Fatalf("expected new ephemeral thread ID per session, both were %q", sess2.threadID)
+	if sess2.ThreadID() == sess1.ThreadID() {
+		t.Fatalf("expected new ephemeral thread ID per session, both were %q", sess2.ThreadID())
 	}
 }
 
@@ -259,7 +259,7 @@ func TestCodexDriverFinalEarlyExit(t *testing.T) {
 	pool := newFakeCodexPool(t, "early_exit")
 	defer pool.Close()
 
-	sess, err := pool.OpenSession(t.Context(), SessionInit{
+	sess, err := OpenCodexSession(t.Context(), pool, SessionInit{
 		SessionID:             "early",
 		BaseInstructions:      BaseInstructions(),
 		DeveloperInstructions: DeveloperInstructions(PromptInput{}),
@@ -339,10 +339,7 @@ func TestCodexDriverIsolationFailureKillsProcessAndFallsBack(t *testing.T) {
 			if !resolver.CodexInCooldown() {
 				t.Fatalf("expected codex in cooldown")
 			}
-			pool.mu.Lock()
-			procNil := pool.proc == nil
-			pool.mu.Unlock()
-			if !procNil {
+			if pool.HasProcess() {
 				t.Fatalf("expected failed codex subprocess to be killed and cleared")
 			}
 		})

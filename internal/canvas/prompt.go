@@ -5,18 +5,14 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/ybbapp/mypeless/internal/codexrpc"
 	"github.com/ybbapp/mypeless/internal/llm"
 	"github.com/ybbapp/mypeless/internal/scenes"
 )
 
 // ToolSpec defines a dynamic tool schema shared identically by the Codex
 // app-server driver and the OpenAI-compatible Chat Completions API driver.
-type ToolSpec struct {
-	Type        string          `json:"type"`
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	InputSchema json.RawMessage `json:"inputSchema"`
-}
+type ToolSpec = codexrpc.ToolSpec
 
 // ToOpenAITools converts ToolSpecs into OpenAI Chat Completions tool definitions.
 func ToOpenAITools(specs []ToolSpec) []llm.ToolDefinition {

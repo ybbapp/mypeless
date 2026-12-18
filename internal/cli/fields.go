@@ -171,7 +171,7 @@ var fields = []field{
 	readOnly("stt.requireOnDevice", "boolean", func(s *settings) any { return s.STT.RequireOnDevice }),
 	readOnly("stt.candidateCount", "integer", func(s *settings) any { return len(s.STT.Languages) }),
 	readOnly("stt.omlxMode", "string", func(s *settings) any { return s.STT.EffectiveOMLXMode() }),
-	selection("llm.provider", "none omlx ollama openai deepseek groq openrouter", llmProvider, setLLMProvider),
+	selection("llm.provider", "none codex omlx ollama openai deepseek groq openrouter", llmProvider, setLLMProvider),
 	selection("llm.model", "auto gpt-4o-mini gpt-4o gpt-4.1-mini deepseek-chat deepseek-reasoner llama-3.3-70b-versatile openai/gpt-4o-mini llama3.2", func(s *settings) string { return auto(s.LLM.Model) }, func(s *settings, v string) { s.LLM.Model = blankAuto(v) }),
 	readOnly("llm.endpoint", "string", func(s *settings) any { return llmEndpoint(s.LLM) }),
 	readOnly("llm.credentialLinked", "boolean", func(s *settings) any { return s.LLM.CredentialKey != "" }),

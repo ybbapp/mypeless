@@ -261,10 +261,10 @@ func (c *OpenAIClient) TranslateStream(ctx context.Context, config domain.LLMCon
 	return c.translate(ctx, config, request, true, onDelta)
 }
 
-func (c *OpenAIClient) translate(ctx context.Context, config domain.LLMConfig, request domain.TranslateRequest, stream bool, onDelta func(string)) (string, error) {
+func buildTranslatePrompt(request domain.TranslateRequest) (sysPrompt, userPrompt string, err error) {
 	targetLang := strings.TrimSpace(request.TargetLanguage)
 	if targetLang == "" {
-		return "", fmt.Errorf("%w: target language is required", domain.ErrInvalidConfig)
+		return "", "", fmt.Errorf("%w: target language is required", domain.ErrInvalidConfig)
 	}
 
 	var sys strings.Builder
@@ -283,10 +283,17 @@ func (c *OpenAIClient) translate(ctx context.Context, config domain.LLMConfig, r
 
 	escaped := strings.ReplaceAll(request.Text, "</text>", "&lt;/text&gt;")
 	usr := "<text>\n" + escaped + "\n</text>"
+	return sys.String(), usr, nil
+}
 
+func (c *OpenAIClient) translate(ctx context.Context, config domain.LLMConfig, request domain.TranslateRequest, stream bool, onDelta func(string)) (string, error) {
+	sysPrompt, usrPrompt, err := buildTranslatePrompt(request)
+	if err != nil {
+		return "", err
+	}
 	messages := []chatMessage{
-		{Role: "system", Content: sys.String()},
-		{Role: "user", Content: usr},
+		{Role: "system", Content: sysPrompt},
+		{Role: "user", Content: usrPrompt},
 	}
 	return c.requestChat(ctx, config, chatCompletionRequest{Messages: messages, Stream: stream}, onDelta)
 }

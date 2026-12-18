@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/ybbapp/mypeless/internal/codexrpc"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/llm"
 	"github.com/ybbapp/mypeless/internal/scenes"
@@ -225,7 +226,7 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 	if modelEndpoint(settings.LLM) == modelEndpoint(c.snapshot.Settings.LLM) {
 		settings.LLM.CachedModel = c.snapshot.Settings.LLM.CachedModel
 		rec.settings.LLM.CachedModel = settings.LLM.CachedModel
-		if llmConfigured(settings.LLM) {
+		if c.llmConfigured(settings.LLM) {
 			metadata.AIModel = effectiveLLMModel(settings.LLM)
 		}
 	}
@@ -699,7 +700,7 @@ func (c *Controller) runDictationPipeline(
 	var canvasLearnSnap domain.SubtitleCanvas
 	polishStatus := domain.PolishNone
 	var polishMessage domain.Message
-	llmAvailable := c.deps.LLM != nil && llmConfigured(settings.LLM)
+	llmAvailable := c.deps.LLM != nil && c.llmConfigured(settings.LLM)
 	direct := false
 
 	if mode == domain.HotkeyTranslate {
@@ -756,7 +757,7 @@ func (c *Controller) runDictationPipeline(
 			c.snapshot.Capsule.Phase = domain.CapsulePolishing
 			c.snapshot.Capsule.Message = domain.Message{Key: "capsule.polishing"}
 			c.snapshot.Capsule.CanSkipPolish = true
-			if llmConfigured(settings.LLM) {
+			if c.llmConfigured(settings.LLM) {
 				c.snapshot.Capsule.AIModel = effectiveLLMModel(settings.LLM)
 			}
 			c.publishLocked()
@@ -1130,6 +1131,10 @@ func mapLLMErrorKey(err error) string {
 	switch {
 	case errors.Is(err, llm.ErrQuotaExceeded):
 		return "capsule.errors.llm_quota_exceeded"
+	case errors.Is(err, codexrpc.ErrCodexIsolationFailed):
+		return "capsule.errors.llm_codex_isolation"
+	case errors.Is(err, codexrpc.ErrCodexUnavailable):
+		return "capsule.errors.llm_codex_unavailable"
 	default:
 		return "capsule.errors.llm_failed"
 	}
@@ -1148,6 +1153,10 @@ func mapPolishErrorKey(err error) string {
 		return "history.polishReason.unauthorized"
 	case errors.Is(err, llm.ErrQuotaExceeded):
 		return "history.polishReason.quota"
+	case errors.Is(err, codexrpc.ErrCodexIsolationFailed):
+		return "history.polishReason.codexIsolation"
+	case errors.Is(err, codexrpc.ErrCodexUnavailable):
+		return "history.polishReason.codexUnavailable"
 	case errors.Is(err, errNoDictationModel):
 		return "history.polishReason.noModel"
 	case errors.Is(err, domain.ErrEndpointApprovalRequired):

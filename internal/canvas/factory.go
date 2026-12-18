@@ -113,7 +113,7 @@ func (r *DriverResolver) Open(ctx context.Context, init SessionInit) (DriverSess
 		return NewAPISession(r.cfg.LLMClient, r.cfg.LLMConfig, init), nil
 
 	case domain.CanvasDriverCodex:
-		sess, err := r.pool.OpenSession(ctx, init)
+		sess, err := OpenCodexSession(ctx, r.pool, init)
 		if err != nil {
 			r.markCodexCooldown(err)
 			return nil, err
@@ -122,7 +122,7 @@ func (r *DriverResolver) Open(ctx context.Context, init SessionInit) (DriverSess
 
 	default: // auto
 		if !r.CodexInCooldown() && r.codexBinaryPresent() {
-			sess, err := r.pool.OpenSession(ctx, init)
+			sess, err := OpenCodexSession(ctx, r.pool, init)
 			if err == nil {
 				return sess, nil
 			}

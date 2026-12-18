@@ -114,14 +114,27 @@ func (cfg *STTConfig) NormalizeLegacyOMLXMode() bool {
 	return true
 }
 
-// LLMConfig identifies an OpenAI-compatible endpoint and model. CredentialKey
-// names an item in SecretStore and may be empty for a local endpoint.
+// LLMProvider identifies the configured AI provider backend.
+type LLMProvider string
+
+const (
+	LLMCodex LLMProvider = "codex"
+)
+
+// LLMConfig identifies an OpenAI-compatible endpoint and model, or a local
+// Codex app-server backend when Provider is LLMCodex. CredentialKey names an
+// item in SecretStore and may be empty for a local endpoint.
 type LLMConfig struct {
 	Provider      string `json:"provider"`
 	BaseURL       string `json:"baseUrl"`
 	Model         string `json:"model"`
 	CachedModel   string `json:"cachedModel,omitempty"`
 	CredentialKey string `json:"credentialKey,omitempty"`
+}
+
+// IsCodex reports whether this LLM config selects the local Codex provider.
+func (c LLMConfig) IsCodex() bool {
+	return strings.EqualFold(strings.TrimSpace(c.Provider), string(LLMCodex))
 }
 
 type HistoryRetention struct {
@@ -163,7 +176,7 @@ type Settings struct {
 	MaxRecordingDuration  time.Duration            `json:"maxRecordingDuration"` // zero chooses the provider default; JSON nanoseconds
 	AutoPolish            bool                     `json:"autoPolish"`
 	LiveCanvas            bool                     `json:"liveCanvas,omitempty"`
-	LiveCanvasDriver      CanvasDriver             `json:"liveCanvasDriver,omitempty"`
+	LiveCanvasDriver      CanvasDriver             `json:"liveCanvasDriver,omitempty"` // Deprecated: ignored; live canvas follows LLM.Provider.
 	DisablePolishFastPath bool                     `json:"disablePolishFastPath,omitempty"` // false enables short-text fast-path skipping AI polish
 	PolishMinChars        int                      `json:"polishMinChars,omitempty"`        // 0 uses DefaultPolishMinChars (20); <0 disables length-based skip (always polish)
 	AutoStopOnSilence     bool                     `json:"autoStopOnSilence,omitempty"`     // false (default) waits for manual stop; true auto-finishes after speech pause

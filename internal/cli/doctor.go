@@ -43,6 +43,9 @@ func speechEndpoint(s domain.STTConfig) string {
 	return "provider_default"
 }
 func llmEndpoint(l domain.LLMConfig) string {
+	if l.IsCodex() {
+		return "loopback"
+	}
 	if l.BaseURL != "" {
 		return endpointKind(l.BaseURL)
 	}

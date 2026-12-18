@@ -75,7 +75,7 @@ func DictationPresetID(b HotkeyBinding) string {
 func LLMPreset(id string) (LLMConfig, bool) {
 	cfg := LLMConfig{Provider: id}
 	switch id {
-	case "omlx", "custom":
+	case string(LLMCodex), "omlx", "custom":
 	case "openai":
 		cfg.BaseURL, cfg.Model = "https://api.openai.com/v1", "gpt-4o-mini"
 	case "deepseek":

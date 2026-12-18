@@ -22,15 +22,14 @@ const (
 	defaultCanvasTickInterval      = 100 * time.Millisecond
 )
 
-// CanvasDriverProvider resolves a canvas.DriverFactory for the active settings.
-type CanvasDriverProvider func(driver domain.CanvasDriver, llmCfg domain.LLMConfig) canvas.DriverFactory
+// CanvasDriverProvider resolves a canvas.DriverFactory for the active LLM provider.
+type CanvasDriverProvider func(llmCfg domain.LLMConfig) canvas.DriverFactory
 
 type canvasContextKey struct {
 	bundleID  string
 	language  string
 	sceneID   string
 	vocabHash string
-	driver    domain.CanvasDriver
 	llmKey    string
 }
 
@@ -100,7 +99,7 @@ func (c *Controller) canvasTickInterval() time.Duration {
 
 func (c *Controller) canvasDriverFactoryFor(settings domain.Settings) canvas.DriverFactory {
 	if c.deps.CanvasDriverProvider != nil {
-		return c.deps.CanvasDriverProvider(settings.LiveCanvasDriver, settings.LLM)
+		return c.deps.CanvasDriverProvider(settings.LLM)
 	}
 	return c.deps.CanvasDriverFactory
 }
@@ -152,7 +151,6 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 		language:  strings.TrimSpace(rec.settings.STT.Language),
 		sceneID:   strings.TrimSpace(scene.ID),
 		vocabHash: vocabHash,
-		driver:    rec.settings.LiveCanvasDriver,
 		llmKey:    llmKey,
 	}
 
@@ -223,6 +221,10 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 		_ = oldOrch.Close()
 	}
 
+	driverName := string(domain.CanvasDriverAPI)
+	if rec.settings.LLM.IsCodex() {
+		driverName = string(domain.CanvasDriverCodex)
+	}
 	cs := &canvasSession{
 		ctrl:       c,
 		rec:        rec,
@@ -230,7 +232,7 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 		doc:        doc,
 		orch:       orch,
 		epoch:      epoch,
-		driverName: string(rec.settings.LiveCanvasDriver),
+		driverName: driverName,
 		active:     true,
 	}
 	cs.feed = canvas.NewFeedPolicy(doc, c.deps.CanvasFeedConfig, func(seg domain.SubtitleSegment) {
