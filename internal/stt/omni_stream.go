@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -113,19 +114,20 @@ type omniStreamSession struct {
 	reconnectWake chan struct{}
 	reconnectDone chan struct{}
 
-	mu              sync.Mutex
-	conn            *websocket.Conn
-	sessionID       string
-	wsGen           uint64
-	wsOut           chan []byte
-	wsCancel        context.CancelFunc
-	wsBaseByte      int    // absolute stream byte offset of current WS session's sample 0
-	wsSentBytes     int    // bytes enqueued to current WS session
-	previewPrefix   string // live text preserved across WS rollovers/reconnects
-	reconnectReason string
-	rolloverWanted  bool
-	nextRolloverAt  time.Time
-	reconnectFailed int
+	mu                sync.Mutex
+	conn              *websocket.Conn
+	sessionID         string
+	wsGen             uint64
+	wsOut             chan []byte
+	wsCancel          context.CancelFunc
+	wsBaseByte        int // absolute stream byte offset of current WS session's sample 0
+	wsReceivedSegment bool
+	wsSentBytes       int    // bytes enqueued to current WS session
+	previewPrefix     string // live text preserved across WS rollovers/reconnects
+	reconnectReason   string
+	rolloverWanted    bool
+	nextRolloverAt    time.Time
+	reconnectFailed   int
 
 	audio           []byte // PCM16 mono 16kHz retained for unrecognised tail
 	audioStart      int    // absolute byte offset of audio[0]
@@ -283,13 +285,28 @@ func (s *omniStreamSession) attachWSLocked(conn *websocket.Conn, sessionID strin
 	s.wsOut = wsOut
 	s.wsCancel = wsCancel
 	s.wsBaseByte = baseByte
+	s.wsReceivedSegment = false
 	s.wsSentBytes = 0
 	s.queued = 0
 	s.preview = true
 	s.rolloverWanted = false
-	s.reconnectReason = ""
 
-	go s.writeLoop(wsCtx, gen, conn, wsOut)
+	// Rescue a silent socket with the retained, unacknowledged audio. Do
+	// not charge replayed frames against the new socket's speech watchdog.
+	replayBytes := 0
+	if !keepFrameBuf && s.reconnectReason == "no_segments" {
+		pending := s.audio[baseByte-s.audioStart:]
+		for len(pending) >= omniFrameBytes {
+			wsOut <- slices.Clone(pending[:omniFrameBytes])
+			pending = pending[omniFrameBytes:]
+			replayBytes += omniFrameBytes
+		}
+		s.frameBuf = slices.Clone(pending)
+		s.queued = replayBytes
+		s.wsSentBytes = replayBytes
+	}
+	s.reconnectReason = ""
+	go s.writeLoop(wsCtx, gen, conn, wsOut, replayBytes)
 	go s.readLoop(wsCtx, gen, conn)
 	return oldConn, oldCancel
 }
@@ -412,6 +429,10 @@ func (s *omniStreamSession) reconnectLoop() {
 				baseByte = s.audioStart + len(s.audio) - len(s.frameBuf)
 			} else {
 				baseByte = s.audioStart + len(s.audio)
+				if s.reconnectReason == "no_segments" {
+					budget := min(s.engine.wsMaxQueuedBytes()/2, omniWSOutQueueCap*omniFrameBytes/2)
+					baseByte = max(s.wsBaseByte, s.audioStart, baseByte-budget/2*2)
+				}
 			}
 			oldConn, oldCancel := s.attachWSLocked(conn, sessionID, baseByte, keepFrameBuf)
 			if rollover {
@@ -505,12 +526,8 @@ func (s *omniStreamSession) enqueueFrameLocked(frame []byte) (bool, *websocket.C
 		oldConn, oldCancel := s.dropWSLocked(s.wsGen, "backpressure", nil)
 		return false, oldConn, oldCancel
 	}
-	raw, _ := json.Marshal(map[string]string{
-		"type":  "input_audio_buffer.append",
-		"audio": base64.StdEncoding.EncodeToString(frame),
-	})
 	select {
-	case s.wsOut <- raw:
+	case s.wsOut <- frame:
 		s.queued += len(frame)
 		s.wsSentBytes += len(frame)
 		if limit := s.engine.wsRolloverBytes(); limit > 0 && s.wsSentBytes >= limit && !s.rolloverWanted && time.Now().After(s.nextRolloverAt) {
@@ -527,14 +544,24 @@ func (s *omniStreamSession) enqueueFrameLocked(frame []byte) (bool, *websocket.C
 	}
 }
 
-func (s *omniStreamSession) writeLoop(wsCtx context.Context, gen uint64, conn *websocket.Conn, out <-chan []byte) {
+func (s *omniStreamSession) writeLoop(wsCtx context.Context, gen uint64, conn *websocket.Conn, out <-chan []byte, replayBytes int) {
+	voicedBytes := 0
 	for {
 		select {
-		case raw, ok := <-out:
+		case frame, ok := <-out:
 			if !ok {
 				return
 			}
-			n := omniAppendAudioBytes(raw)
+			raw, _ := json.Marshal(map[string]string{
+				"type":  "input_audio_buffer.append",
+				"audio": base64.StdEncoding.EncodeToString(frame),
+			})
+			n := len(frame)
+			if replayBytes > 0 {
+				replayBytes -= n
+			} else if omniWindowRMS(frame, 0, n/2) >= 0.002 {
+				voicedBytes += n
+			}
 			if err := conn.Write(wsCtx, websocket.MessageText, raw); err != nil {
 				s.mu.Lock()
 				oldConn, oldCancel := s.dropWSLocked(gen, "write_error", err)
@@ -549,6 +576,18 @@ func (s *omniStreamSession) writeLoop(wsCtx context.Context, gen uint64, conn *w
 			}
 			s.mu.Lock()
 			if s.wsGen == gen {
+				// Count successfully written speech, excluding silence and queue time.
+				if !s.wsReceivedSegment && voicedBytes >= 10*omniSampleRate*2 {
+					oldConn, oldCancel := s.dropWSLocked(gen, "no_segments", nil)
+					s.mu.Unlock()
+					if oldCancel != nil {
+						oldCancel()
+					}
+					if oldConn != nil {
+						oldConn.CloseNow()
+					}
+					return
+				}
 				s.queued -= n
 				if s.queued < 0 {
 					s.queued = 0
@@ -559,24 +598,6 @@ func (s *omniStreamSession) writeLoop(wsCtx context.Context, gen uint64, conn *w
 			return
 		}
 	}
-}
-
-func omniAppendAudioBytes(msg []byte) int {
-	var m struct {
-		Audio string `json:"audio"`
-	}
-	if json.Unmarshal(msg, &m) != nil {
-		return 0
-	}
-	pad := 0
-	for i := len(m.Audio) - 1; i >= 0 && m.Audio[i] == '='; i-- {
-		pad++
-	}
-	n := base64.StdEncoding.DecodedLen(len(m.Audio)) - pad
-	if n < 0 {
-		return 0
-	}
-	return n
 }
 
 func (s *omniStreamSession) readLoop(wsCtx context.Context, gen uint64, conn *websocket.Conn) {
@@ -605,7 +626,10 @@ func (s *omniStreamSession) readLoop(wsCtx context.Context, gen uint64, conn *we
 			text := s.previewTextLocked()
 			cb := s.onPartial
 			finished := s.finished
-			s.reconnectFailed = 0
+			if ok && strings.TrimSpace(ev.Text) != "" {
+				s.wsReceivedSegment = true
+				s.reconnectFailed = 0
+			}
 			s.mu.Unlock()
 			if ok && !finished && cb != nil {
 				cb(domain.PartialTranscript{

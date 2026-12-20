@@ -603,3 +603,86 @@ func TestOmniStreamLanguageHintAndNoGuessAutoLanguage(t *testing.T) {
 		})
 	}
 }
+
+func TestOmniSilentRolloverRecovery(t *testing.T) {
+	var connections atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow()
+		id := connections.Add(1)
+		if _, _, err := conn.Read(r.Context()); err != nil {
+			return
+		}
+		_ = writeOmniWSJSON(r.Context(), conn, map[string]string{"type": "transcription_session.updated", "session_id": fmt.Sprint(id)})
+		for i := 1; ; i++ {
+			if _, _, err := conn.Read(r.Context()); err != nil {
+				return
+			}
+			if id != 2 && i == 1 {
+				_ = writeOmniWSJSON(r.Context(), conn, map[string]any{"type": "transcription.segment", "event_index": 1, "text": fmt.Sprintf("第%d段", id)})
+			}
+		}
+	}))
+	defer srv.Close()
+	var port int
+	_, _ = fmt.Sscanf(strings.TrimPrefix(srv.URL, "http://127.0.0.1:"), "%d", &port)
+	engine := NewOmni(nil)
+	engine.endpointFn = func(context.Context, string) (*omniLease, error) {
+		return &omniLease{mgr: NewOmniManager(WithOmniManagerHome(func() (string, error) { return t.TempDir(), nil })), ep: OmniEndpoint{Host: "127.0.0.1", Port: port, ModelID: "Qwen3-ASR-1.7B-4bit", Model: "Qwen3-ASR-1.7B-4bit"}}, nil
+	}
+	updates := make(chan string, 4)
+	stream, err := engine.StartStream(t.Context(), defaultOmniOpts(), func(p domain.PartialTranscript) { updates <- p.Text })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Cancel()
+	s := stream.(*omniStreamSession)
+	s.mu.Lock()
+	s.wsSentBytes = omniWSRolloverBytes - 2*omniFrameBytes
+	s.mu.Unlock()
+	frame := domain.AudioChunk{Format: domain.AudioFormat{SampleRate: omniSampleRate, Channels: 1}, Samples: make([]float32, omniFrameBytes/2)}
+	for i := range frame.Samples {
+		frame.Samples[i] = .05
+	}
+	push := func() {
+		if err := s.PushAudio(frame); err != nil {
+			t.Fatal(err)
+		}
+	}
+	push()
+	select {
+	case <-updates:
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing initial segment")
+	}
+	push()
+	waitSession := func(id string) {
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			s.mu.Lock()
+			active := s.sessionID
+			s.mu.Unlock()
+			if active == id {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("session %s never attached", id)
+	}
+	waitSession("2")
+	for range 110 {
+		push()
+	}
+	waitSession("3")
+	select {
+	case text := <-updates:
+		if !strings.Contains(text, "第1段") || !strings.Contains(text, "第3段") {
+			t.Fatal(text)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("preview stalled")
+	}
+}
