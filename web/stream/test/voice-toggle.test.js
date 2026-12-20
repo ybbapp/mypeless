@@ -72,6 +72,7 @@ function harness({ muted = false, remoteEnabled = true, isController = true } = 
   const voiceMainBtn = makeEl({ tone: 'idle', blocked: 'false', muted: String(muted), cancelArmed: 'false', action: 'start' });
   const voiceMainLabel = makeEl();
   voiceMainLabel.textContent = '轻点说话';
+  const enterBtn = makeEl({ remoteKey: 'enter', longPressPanel: 'enter', active: 'false' });
   const voiceKbdBtn = makeEl();
   const dictationBtn = makeEl({ tone: 'idle', blocked: 'false', action: 'switch-voice' });
   const dictationLabel = makeEl();
@@ -106,6 +107,7 @@ function harness({ muted = false, remoteEnabled = true, isController = true } = 
     voiceAuxBtn,
     voiceMainBtn,
     voiceMainLabel,
+    enterBtn,
     voiceKbdBtn,
     dictationBtn,
     dictationLabel,
@@ -375,6 +377,8 @@ test('voice aux button is hidden when idle and cancels dictation when active; mu
   assert.equal(h.voiceMainLabel.textContent, '跳过润色');
   assert.equal(h.voiceAuxBtn.hidden, false);
   assert.equal(h.voiceAuxBtn.disabled, false);
+  assert.equal(h.env.enterBtn.hidden, true, 'Enter button must hide during active dictation');
+  assert.equal(h.env.enterBtn.disabled, true, 'Enter button must be disabled during active dictation');
   assert.equal(h.voiceAuxBtn.dataset.modeAction, 'cancel');
   h.voiceAuxBtn.dispatchEvent(new Event('click'));
   assert.deepEqual(h.sent.pop(), { type: 'dictation', action: 'cancel' });
@@ -390,7 +394,7 @@ test('voice aux button is hidden when idle and cancels dictation when active; mu
   assert.equal(disabled.voiceAuxBtn.hidden, true);
 });
 
-test('W14-v4 micro-strip 6-key main row, 5 sub-rows, long-press without misfire, and collapse flows', context => {
+test('W14-v5 micro-strip 5-key main row, bottom-deck large Enter, long-press without misfire, and collapse flows', context => {
   context.mock.timers.enable({ apis: ['setTimeout'] });
   const sent = [];
   const ticks = [];
@@ -582,10 +586,11 @@ test('drawMeter drives 5 voice wave CSS variables safely without inline style mu
   assert.doesNotMatch(app, /\.style\./);
 });
 
-test('markup and stylesheet enforce tokens, 36px toolbars, equal-height breakpoints, and [data-ime-open] folding', () => {
+test('markup and stylesheet enforce W14-v5 5-key strip, dual-key voice deck, floating sub-rows, and equal-height breakpoints', () => {
   assert.match(html, /id="composer-card"[^>]*data-mode="voice"/);
   const microMainMarkup = html.slice(html.indexOf('id="micro-main"'), html.indexOf('</div>', html.indexOf('id="micro-main"')));
-  assert.match(microMainMarkup, /id="voice-kbd-btn"[\s\S]*class="voice-draft-dot"[\s\S]*id="nav-toggle"[\s\S]*id="key-backspace"[\s\S]*id="key-escape"[\s\S]*id="key-undo"[\s\S]*id="key-enter"/);
+  assert.match(microMainMarkup, /id="voice-kbd-btn"[\s\S]*class="voice-draft-dot"[\s\S]*id="nav-toggle"[\s\S]*id="key-backspace"[\s\S]*id="key-escape"[\s\S]*id="key-undo"/);
+  assert.doesNotMatch(microMainMarkup, /id="key-enter"/, 'Enter button must be moved out of #micro-main into #voice-deck');
   const subNavIdx = html.indexOf('id="micro-nav"');
   const subDeleteIdx = html.indexOf('id="micro-delete"');
   const subSystemIdx = html.indexOf('id="micro-system"');
@@ -599,9 +604,12 @@ test('markup and stylesheet enforce tokens, 36px toolbars, equal-height breakpoi
   assert.equal((navMarkup.match(/data-key-repeat="true"/g) ?? []).length, 4);
   assert.match(navMarkup, /data-remote-key="tab"/);
   const voiceDeckMarkup = html.slice(html.indexOf('id="voice-deck"'), html.indexOf('id="keyboard-deck"'));
-  assert.match(voiceDeckMarkup, /id="voice-aux-btn"[^>]*hidden disabled[\s\S]*id="voice-main-btn"/);
+  assert.match(voiceDeckMarkup, /id="voice-aux-btn"[^>]*hidden disabled[\s\S]*id="voice-main-btn"[\s\S]*id="key-enter"[^>]*class="voice-enter-btn micro-has-sub"[^>]*data-remote-key="enter"[^>]*data-long-press-panel="enter"/);
   assert.doesNotMatch(voiceDeckMarkup, /voice-aux-icon-enter|id="voice-kbd-btn"/);
-  assert.match(css, /\.micro-row-main\s*\{[^}]*grid-template-columns:\s*repeat\(6,\s*minmax\(0,\s*1fr\)\);/);
+  assert.match(css, /\.micro-row-main\s*\{[^}]*grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\);/);
+  assert.match(css, /\.micro-row-sub\s*\{[^}]*position:\s*absolute;/);
+  assert.match(css, /\.device-switcher\s*\{[^}]*position:\s*absolute;/);
+  assert.match(css, /\.voice-enter-btn\s*\{[^}]*flex:\s*0\s+0\s+27%;[^}]*min-width:\s*74px;[^}]*max-width:\s*104px;[^}]*height:\s*80px;/);
   assert.match(css, /\.micro-has-sub::after\s*\{[^}]*width:\s*3px;[^}]*height:\s*3px;/);
   assert.match(css, /@media \(max-width:\s*350px\)[\s\S]*\.micro-row-sub \.micro-btn-labeled/);
   assert.equal((html.match(/class="voice-wave-bar"/g) ?? []).length, 5);
@@ -628,4 +636,124 @@ test('markup and stylesheet enforce tokens, 36px toolbars, equal-height breakpoi
   assert.match(css, /@media \(max-height:\s*480px\)[\s\S]*height:\s*88px;/);
   assert.match(css, /\.voice-main-btn\s*\{[^}]*touch-action:\s*none;[^}]*user-select:\s*none;[^}]*-webkit-touch-callout:\s*none;/);
   assert.match(app, /composerCard\?\.getBoundingClientRect\(\)\.height \|\| 102/);
+});
+
+test('W14-v5 unified topbar & pre-connect device switcher dropdown sorts online first, handles cluster hosts, Esc & empty state', () => {
+  const makeNode = (tag = 'div') => {
+    const node = Object.assign(new EventTarget(), {
+      tagName: tag.toUpperCase(),
+      className: '',
+      type: '',
+      textContent: '',
+      hidden: false,
+      dataset: {},
+      children: [],
+      attributes: new Map(),
+      setAttribute(k, v) { this.attributes.set(k, String(v)); },
+      getAttribute(k) { return this.attributes.get(k) ?? null; },
+      appendChild(child) { this.children.push(child); return child; },
+      append(...items) { this.children.push(...items); },
+      replaceChildren(...items) { this.children = [...items]; },
+    });
+    return node;
+  };
+
+  const doc = new EventTarget();
+  doc.createElement = tag => makeNode(tag);
+  doc.createElementNS = (_ns, tag) => makeNode(tag);
+
+  const savedHosts = [
+    { id: 'aaaa1111aaaa1111aaaa1111aaaa1111', deviceName: 'Office Mini', ip: '192.168.1.20', computePort: 8000 },
+    { id: 'bbbb2222bbbb2222bbbb2222bbbb2222', deviceName: 'Local Mac', ip: '127.0.0.1', computePort: 8000 },
+    { id: 'cccc3333cccc3333cccc3333cccc3333', deviceName: 'Studio Pro', ip: '192.168.1.30', computePort: 8000 },
+  ];
+  const probeMap = new Map([
+    ['aaaa1111aaaa1111aaaa1111aaaa1111', { id: 'aaaa1111aaaa1111aaaa1111aaaa1111', status: 'offline', latencyMs: null }],
+    ['bbbb2222bbbb2222bbbb2222bbbb2222', { id: 'bbbb2222bbbb2222bbbb2222bbbb2222', status: 'online', latencyMs: 12 }],
+    ['cccc3333cccc3333cccc3333cccc3333', { id: 'cccc3333cccc3333cccc3333cccc3333', status: 'online', latencyMs: 4 }],
+  ]);
+
+  const topbarDeviceBtn = makeNode('button');
+  const statusPillBtn = makeNode('button');
+  const deviceSwitcherEl = makeNode('div');
+  deviceSwitcherEl.hidden = true;
+  const deviceSwitcherListEl = makeNode('div');
+  const preDeviceSwitcherEl = makeNode('div');
+  preDeviceSwitcherEl.hidden = true;
+  const preDeviceSwitcherListEl = makeNode('div');
+
+  const env = {
+    document: doc,
+    id: 'aaaa1111aaaa1111aaaa1111aaaa1111',
+    phase: 'connected',
+    deviceSwitcherOpen: false,
+    clusterState: {
+      enabled: true,
+      activeHostId: 'mac-2',
+      hosts: [
+        { id: 'mac-1', name: 'Offline Mac', online: false },
+        { id: 'mac-2', name: 'Primary Mac', online: true },
+      ],
+    },
+    topbarDeviceBtn,
+    statusPillBtn,
+    deviceSwitcherEl,
+    deviceSwitcherListEl,
+    preDeviceSwitcherEl,
+    preDeviceSwitcherListEl,
+    savedHostProbeMap: probeMap,
+    safeLocalStorage: () => null,
+    readSavedHosts: () => env._hosts,
+    _hosts: savedHosts,
+    sortSavedHostsWithProbe: (hosts, pMap, currentId) => hosts.slice().sort((a, b) => {
+      if (currentId) {
+        const ac = a.id === currentId ? 0 : 1;
+        const bc = b.id === currentId ? 0 : 1;
+        if (ac !== bc) return ac - bc;
+      }
+      const rank = s => ({ online: 0, unverified: 1, offline: 2 }[s] ?? 1);
+      return rank(pMap.get(a.id)?.status) - rank(pMap.get(b.id)?.status);
+    }),
+    shouldShowClusterBar: cs => Boolean(cs && cs.enabled && cs.hosts.length > 1),
+    formatProbeLabel: p => p?.status === 'online' ? `在线 · ${p.latencyMs}ms` : '未响应',
+    setKeyboardOpen() {},
+    refreshSavedHostProbes() {},
+  };
+
+  runInNewContext(
+    section('function createCheckmarkIcon()', 'function renderHostInfo()'),
+    env,
+  );
+
+  // Connected state opens #device-switcher with cluster hosts (online first) + saved hosts (current & online first, loopback badge)
+  env.setDeviceSwitcherOpen(true);
+  assert.equal(deviceSwitcherEl.hidden, false);
+  assert.equal(preDeviceSwitcherEl.hidden, true);
+  assert.equal(topbarDeviceBtn.getAttribute('aria-expanded'), 'true');
+  assert.equal(statusPillBtn.getAttribute('aria-expanded'), 'false');
+  const options = deviceSwitcherListEl.children.filter(c => c.getAttribute('role') === 'option');
+  assert.equal(options.length, 5);
+  // First 2 are cluster hosts sorted online first
+  assert.equal(options[0].dataset.clusterHostId, 'mac-2');
+  assert.equal(options[0].getAttribute('aria-selected'), 'true');
+  assert.equal(options[1].dataset.clusterHostId, 'mac-1');
+  assert.equal(options[1].dataset.online, 'false');
+  // Next 3 are saved hosts (current, then online, loopback has 本机 badge)
+  assert.equal(options[2].dataset.id, 'aaaa1111aaaa1111aaaa1111aaaa1111');
+  assert.equal(options[2].getAttribute('aria-selected'), 'true');
+  assert.equal(options[3].dataset.id, 'bbbb2222bbbb2222bbbb2222bbbb2222');
+  assert.equal(options[3].children[0].dataset.probe, 'online');
+  const localBadge = options[3].children[1].children[0].children.find(n => n.className === 'device-switcher-badge');
+  assert.equal(localBadge?.textContent, '本机');
+
+  // Disconnected state with zero saved hosts still opens #pre-device-switcher with empty hint
+  env.phase = 'disconnected';
+  env.id = null;
+  env._hosts = [];
+  env.setDeviceSwitcherOpen(true);
+  assert.equal(deviceSwitcherEl.hidden, true);
+  assert.equal(preDeviceSwitcherEl.hidden, false);
+  assert.equal(statusPillBtn.getAttribute('aria-expanded'), 'true');
+  assert.equal(preDeviceSwitcherListEl.children[0].className, 'device-switcher-empty');
+  assert.match(preDeviceSwitcherListEl.children[0].textContent, /暂无已保存/);
 });
