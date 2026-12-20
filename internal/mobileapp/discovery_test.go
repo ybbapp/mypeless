@@ -109,17 +109,31 @@ func TestSwitchPairedRoom(t *testing.T) {
 		remote.room = pairing{"https://example.org", code}
 		current := remote.currentRoomLink()
 		remote.cancel = cancel
+		remote.info.HostName = "Studio"
 		remote.recent = []string{current, target}
 		remote.hostsMeta = map[string]recentHost{current: {HostName: "Studio"}, target: {HostName: "Laptop", ConnectedIP: "10.0.0.2"}}
 	})
-	view.click("切换设备")
+	if _, found := view.Find("切换设备"); found {
+		t.Fatal("redundant 切换设备 button should be removed")
+	}
+	// Click top status capsule to open device dropdown.
+	view.click("已连接 · Studio")
 	view.bounds("探测中…")
+	view.bounds("配对新电脑")
 	view.remote.found = map[string]hostRoute{target: {online: true, latency: 7 * time.Millisecond}}
 	view.remote.routes.Set(1)
 	view.Frame()
 	view.bounds("在线 · 7 ms")
+	// Tapping outside (trackpad area) closes the dropdown cleanly without triggering trackpad click.
+	msgCount := len(view.messages)
+	view.tap(view.bounds("触控板").Center())
+	if view.remote.hostMenuOpen || len(view.messages) != msgCount {
+		t.Fatalf("tapping outside should dismiss dropdown without sending trackpad command: open=%v msgs=%+v", view.remote.hostMenuOpen, view.messages)
+	}
+	// Reopen and switch host immediately.
+	view.click("已连接 · Studio")
 	view.click("Laptop")
-	if ctx.Err() == nil || view.remote.connected || !view.remote.connecting || view.remote.currentRoomLink() != target {
+	if ctx.Err() == nil || view.remote.connected || !view.remote.connecting || view.remote.currentRoomLink() != target || view.remote.hostMenuOpen {
 		t.Fatal("room did not switch")
 	}
 	view.bounds("取消连接")

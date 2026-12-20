@@ -355,8 +355,8 @@ func TestVoiceToggleEqualHeightAcrossViewports(t *testing.T) {
 				if d > maxDelta {
 					maxDelta = d
 				}
-				if d > 2 {
-					t.Fatalf("%s height jump exceeded 2dp: padVoice=%+v padKbd=%+v barVoice=%+v barKbd=%+v cardVoice=%.1f cardKbd=%.1f",
+				if d > 0.001 {
+					t.Fatalf("%s height jump exceeded 0.00dp: padVoice=%+v padKbd=%+v barVoice=%+v barKbd=%+v cardVoice=%.2f cardKbd=%.2f",
 						vp.name, padVoice, padKbd, barVoice, barKbd, cardHVoice, cardHKbd)
 				}
 			}
@@ -382,9 +382,9 @@ func TestVoiceGesturesTapHoldCancelAndSkip(t *testing.T) {
 		t.Fatalf("short tap did not start: %+v", v.messages)
 	}
 	v.bounds("取消听写")
-	stop := v.bounds("停止听写")
-	if enter := v.bounds("回车"); enter.Y+enter.H > stop.Y {
-		t.Fatalf("enter should live in toolbar above voice card, not inside voice card: enter=%+v stop=%+v", enter, stop)
+	v.bounds("停止听写")
+	if _, found := v.Find("回车"); found {
+		t.Fatal("big Enter button must stay hidden during recording to prevent accidental press")
 	}
 	v.click("停止听写")
 	if v.last().Action != "stop" || len(v.messages) != 2 {
@@ -617,52 +617,66 @@ func TestExportVoiceToggleScreenshots(t *testing.T) {
 		}
 	}
 
-	// 1. Dark idle voice mode (390x844)
-	v := render(t, func(a *app) {
-		a.prefs.Theme = "dark"
+	// 1. Dark default idle state: big voice + big Enter + 5-key toolbar (390x844)
+	link1 := "https://example.org/m#" + code
+	link2 := "https://example.org/m#abcdef0123456789abcdef0123456789"
+	link3 := "https://example.org/m#1234567890abcdef1234567890abcdef"
+	setupHosts := func(a *app) {
+		a.room = pairing{origin: "https://example.org", code: code}
 		a.info.HostName = "Mac Studio"
+		a.recent = []string{link1, link2, link3}
+		a.hostsMeta = map[string]recentHost{
+			link1: {HostName: "Mac Studio", OS: "macos", ConnectedIP: "192.168.1.20"},
+			link2: {HostName: "MacBook Pro", OS: "macos", ConnectedIP: "192.168.1.32"},
+			link3: {HostName: "Mac mini", OS: "macos", ConnectedIP: "192.168.1.45"},
+		}
+		a.found = map[string]hostRoute{
+			link1: {online: true, sameSubnet: true, latency: 4 * time.Millisecond},
+			link2: {online: true, sameSubnet: true, latency: 11 * time.Millisecond},
+			link3: {online: false},
+		}
 		a.pad.apps = []application{
 			{PID: 1, Name: "Safari", Active: true},
 			{PID: 2, Name: "VS Code"},
 			{PID: 3, Name: "Ghostty"},
 		}
+	}
+	v := render(t, func(a *app) {
+		a.prefs.Theme = "dark"
+		setupHosts(a)
 	})
 	v.Frame()
-	save(v, "01-voice-idle-dark.png")
+	save(v, "01-dark-default-voice-enter.png")
 
-	// 2. Light mode with nav subrow floating above 6-key toolbar + draft blue dot (390x844)
+	// 2. Top "已连接" status capsule dropdown open (390x844, dark)
 	v2 := render(t, func(a *app) {
-		a.prefs.Theme = "light"
-		a.info.HostName = "Mac Studio"
-		a.text.Set("帮我总结一下今天的会议纪要")
-		a.pad.apps = []application{
-			{PID: 1, Name: "Safari", Active: true},
-			{PID: 2, Name: "Notes"},
-		}
+		a.prefs.Theme = "dark"
+		setupHosts(a)
 	})
-	v2.click("导航")
+	v2.click("已连接 · Mac Studio")
 	v2.Advance(200 * time.Millisecond)
-	save(v2, "02-nav-subrow-light.png")
+	save(v2, "02-host-dropdown-open.png")
 
-	// 3. Dark mode with enter subrow floating above 6-key toolbar (390x844)
+	// 3. Long-press big Enter button opens floating secondary subrow (390x844, dark)
 	v3 := render(t, func(a *app) {
 		a.prefs.Theme = "dark"
-		a.info.HostName = "Mac Studio"
-		a.pad.apps = []application{
-			{PID: 1, Name: "Safari", Active: true},
-			{PID: 2, Name: "VS Code"},
-		}
+		setupHosts(a)
 	})
 	enterPos := v3.bounds("回车").Center()
 	v3.FingerDown(enterPos)
 	v3.Advance(toolbarHoldDelay + 20*time.Millisecond)
 	v3.FingerUp(enterPos)
 	v3.Advance(200 * time.Millisecond)
-	save(v3, "03-enter-subrow-dark.png")
+	save(v3, "03-enter-subrow-open.png")
 
-	// 4. Dark listening voice mode with left red cancel button + live green waveform (390x844)
-	v.remote.voiceLevel.Set(0.78)
-	v.message(`{"type":"caption","phase":"listening","partialText":"请帮我把这段设计稿同步到原生移动端","sttModel":"Qwen3-ASR"}`)
-	v.Advance(520 * time.Millisecond)
-	save(v, "04-voice-listening-dark.png")
+	// 4. Light mode narrow 320x568 viewport with draft blue dot
+	v4 := render(t, func(a *app) {
+		a.prefs.Theme = "light"
+		a.text.Set("草稿保留")
+		setupHosts(a)
+	})
+	v4.Resize(320, 568)
+	v4.SetInsets(20, 0, 0, 0)
+	v4.Advance(200 * time.Millisecond)
+	save(v4, "04-light-narrow-320x568.png")
 }

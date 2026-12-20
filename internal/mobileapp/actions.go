@@ -260,7 +260,7 @@ func (remote *app) actions() {
 				})
 				return
 			}
-			// Voice mode high-frequency 6-key row: [ ⌨ ] [ ⇅ ] [ ⌫ ] [ Esc ] [ ⌘Z ] [ ↵ ]
+			// Voice mode high-frequency 5-key row: [ ⌨ ] [ ⇅ ] [ ⌫· ] [ Esc· ] [ ⌘Z· ]
 			ui.Row().Style(s.Width(s.Fill), s.Height(36), s.Gap(5), s.Align(s.Center)).Children(func() {
 				remote.keyboardToggleButton().Style(s.Dynamic(keyBorder))
 				toggleNav()
@@ -272,9 +272,6 @@ func (remote *app) actions() {
 				})
 				holdKeyButton("⌘Z", "", "撤销", func(tool string) bool { return tool == "撤销" }, func() {
 					sendKey("z", "cmd")
-				})
-				holdKeyButton(t("return"), "enter", "回车", func(tool string) bool { return tool == "回车" }, func() {
-					sendKey("enter")
 				})
 			})
 		})

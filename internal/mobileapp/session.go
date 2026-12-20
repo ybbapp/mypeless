@@ -100,6 +100,7 @@ func (remote *app) managePower(states <-chan powerState) {
 }
 
 func (remote *app) hide() {
+	remote.hostMenuOpen = false
 	remote.dismissKeyboard()
 	remote.backgrounded = true
 	remote.releaseBackspace()

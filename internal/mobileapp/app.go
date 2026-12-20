@@ -43,7 +43,7 @@ type app struct {
 	edge                                  string
 	status, tools                         string
 	dark, settings                        bool
-	manualPair, choosingHost              bool
+	manualPair, hostMenuOpen              bool
 	routes                                *ui.Signal[int]
 	found                                 map[string]hostRoute
 	lastAutoRaw                           string
@@ -454,7 +454,7 @@ func (remote *app) disconnect() {
 	remote.backoff = 0
 	remote.reconnecting, remote.blackout, remote.muted = false, false, false
 	remote.resetPeer()
-	remote.choosingHost = false
+	remote.hostMenuOpen = false
 	remote.connected, remote.connecting, remote.settings = false, false, false
 	remote.syncPower()
 	remote.status = ""
@@ -515,7 +515,7 @@ func (remote *app) openPairing(raw string) {
 	}
 	remote.link.Set(room.origin + "/m#" + room.code)
 	if room == remote.room && (remote.connected || remote.connecting) && !remote.reconnecting {
-		remote.choosingHost = false
+		remote.hostMenuOpen = false
 		remote.refresh()
 		return
 	}
