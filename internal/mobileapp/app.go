@@ -97,7 +97,15 @@ type app struct {
 	keyboardPlatform                      string
 	openSettingsAction                    func(picker bool)
 	showMicModesAction                    func()
+	remoteEnabled                         bool
+	remoteAccessibility                   bool
+	appSwitcher                           bool
 }
+
+func (remote *app) AppSwitcherSupported() bool { return remote.appSwitcher }
+func (remote *app) SystemSwitcherActive() bool { return remote.pad.SystemSwitcherActive }
+func (remote *app) SwitchDirection() int       { return remote.pad.SwitchDirection }
+func (remote *app) SwitchCancelActive() bool   { return remote.pad.SwitchCancelActive }
 
 func newApp(haptic HapticDriver, send func(command) bool) *app {
 	prefs := decodePreferences(nil)
@@ -479,15 +487,21 @@ func (remote *app) resetPeer() {
 	remote.finishTransfer("")
 	remote.cleanupVoice()
 	remote.pendingStop = false
-	remote.control = event{}
-	remote.caption = event{}
-	remote.captionAnim.reset()
-	remote.bumpCaption()
-	remote.pad.release(time.Now(), true)
+	now := time.Now()
+	if remote.now != nil {
+		now = remote.now()
+	}
+	remote.pad.release(now, true)
 	remote.pad.velocity = point{}
 	remote.pad.scrollVelocity = point{}
 	remote.pad.released = time.Time{}
 	remote.pad.apps = nil
+	remote.remoteEnabled, remote.remoteAccessibility, remote.appSwitcher = false, false, false
+	remote.pad.SystemSwitcherSupported = false
+	remote.control = event{}
+	remote.caption = event{}
+	remote.captionAnim.reset()
+	remote.bumpCaption()
 	remote.disarmMic()
 	remote.lock()
 	remote.closeCamera()
@@ -594,7 +608,7 @@ func (remote *app) dial() {
 						remote.packJob(job)
 					}
 				})
-			case "screen-state", "host-info", "cluster-state", "cluster-switch", "apps", "remote-error", "control-state", "caption", "mute", "file-result":
+			case "screen-state", "host-info", "cluster-state", "cluster-switch", "apps", "remote-state", "app-switch-state", "remote-error", "control-state", "caption", "mute", "file-result":
 				post(func() {
 					remote.receive(message)
 					if message.Type != "caption" {
@@ -737,6 +751,16 @@ func (remote *app) receive(message event) {
 		if !remote.pad.switching {
 			remote.pad.apps = message.Items
 		}
+	case "remote-state":
+		remote.remoteEnabled = message.Enabled
+		remote.remoteAccessibility = message.Accessibility
+		remote.appSwitcher = message.AppSwitcher
+		remote.pad.SystemSwitcherSupported = message.AppSwitcher
+		if !message.AppSwitcher && remote.pad.SystemSwitcherActive {
+			remote.pad.cancelSystemSwitch(true)
+		}
+	case "app-switch-state":
+		remote.pad.handleSwitchState(message.SwitchID, message.SwitchState, message.Reason)
 	case "remote-error":
 		if message.Code == "screen_permission_required" || message.Code == "screen_unavailable" {
 			if remote.desktop.open {

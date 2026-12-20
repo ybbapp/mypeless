@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/webrtc/v4"
@@ -43,6 +44,9 @@ func (s *Service) checkRemoteInject() (domain.RemoteDesktop, error) {
 	if desktop == nil {
 		return nil, domain.ErrInvalidConfig
 	}
+	if remote.appSwitch.isActive() {
+		return nil, domain.ErrBusy
+	}
 	return desktop, nil
 }
 
@@ -65,6 +69,8 @@ func (s *Service) injectRemoteText(ctx context.Context, text string) error {
 
 type remoteSession struct {
 	screen                 screenSession
+	controlEpoch           atomic.Uint64
+	appSwitch              appSwitchCoordinator
 	mu                     sync.Mutex
 	desktop                domain.RemoteDesktop
 	dictate                func(context.Context, domain.RemoteDictationAction) error
@@ -81,6 +87,7 @@ func (s *Service) SetRemote(desktop domain.RemoteDesktop, dictate func(context.C
 	defer remote.mu.Unlock()
 	remote.reset()
 	remote.desktop, remote.dictate = desktop, dictate
+	remote.appSwitch.setBackend(desktop)
 	s.syncRemoteLocked(true)
 }
 
@@ -92,6 +99,11 @@ func (s *Service) SetRemoteState(enabled, accessibility bool) {
 		return
 	}
 	if remote.enabled && (!enabled || remote.accessibility && !accessibility) {
+		reason := "disabled"
+		if enabled && !accessibility {
+			reason = "permission_required"
+		}
+		remote.appSwitch.cancelAndNotify(reason, false)
 		remote.release()
 	}
 	remote.enabled, remote.accessibility = enabled, accessibility
@@ -103,6 +115,7 @@ func (s *Service) SetRemoteState(enabled, accessibility bool) {
 }
 
 func (remote *remoteSession) release() {
+	remote.appSwitch.cancelAndNotify("released", false)
 	if remote.desktop != nil && remote.control != nil {
 		_ = remote.desktop.ReleaseMouseButtons(context.Background())
 	}
@@ -110,6 +123,7 @@ func (remote *remoteSession) release() {
 
 func (remote *remoteSession) reset() {
 	remote.appRevision++
+	remote.appSwitch.cancelAndNotify("disconnected", false)
 	remote.release()
 	remote.control = nil
 	remote.apps = nil
@@ -154,7 +168,12 @@ func (s *Service) syncRemoteLocked(changed bool) {
 	}
 	remote.input = input
 	if changed {
-		remote.send(map[string]any{"type": "remote-state", "enabled": remote.enabled, "accessibility": remote.accessibility})
+		remote.send(map[string]any{
+			"type":          "remote-state",
+			"enabled":       remote.enabled,
+			"accessibility": remote.accessibility,
+			"appSwitcher":   remote.appSwitch.available(remote.enabled, remote.accessibility),
+		})
 		s.refreshAppsLocked(current.ctx)
 		s.mu.Lock()
 		snapFn := s.clusterSnapshot
@@ -272,6 +291,10 @@ type remoteCommand struct {
 	DX, DY                      float64
 	Zoom                        float64
 	Follow                      bool
+	SwitchID                    uint32
+	SwitchSeq                   uint32
+	SwitchDelta                 int
+	ControlEpoch                uint64
 }
 
 type fields map[string]jsontext.Value
@@ -360,6 +383,23 @@ func parseControl(data []byte) (remoteCommand, bool) {
 		if _, exists := values["bundleId"]; exists {
 			valid = valid && values.take("bundleId", &msg.BundleID) && !strings.ContainsRune(msg.BundleID, 0)
 		}
+	case "app-switch":
+		if !values.take("id", &msg.SwitchID) || msg.SwitchID == 0 ||
+			!values.take("seq", &msg.SwitchSeq) ||
+			!values.take("action", &msg.Action) {
+			return msg, false
+		}
+		switch msg.Action {
+		case "step":
+			valid = values.take("delta", &msg.SwitchDelta) && msg.SwitchDelta != 0 &&
+				msg.SwitchDelta >= -maxAppSwitchDelta && msg.SwitchDelta <= maxAppSwitchDelta
+		case "begin", "keepalive", "commit", "cancel":
+			if _, exists := values["delta"]; exists {
+				valid = values.take("delta", &msg.SwitchDelta) && msg.SwitchDelta == 0
+			} else {
+				valid = true
+			}
+		}
 	case "switch-host":
 		valid = values.take("hostId", &msg.HostID) && msg.HostID != "" && len(msg.HostID) <= 128 && !strings.ContainsRune(msg.HostID, 0)
 		if _, exists := values["reason"]; exists {
@@ -410,6 +450,32 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 		}
 		return
 	}
+	control := remote.control
+	if msg.Type == "app-switch" {
+		if msg.ControlEpoch != remote.controlEpoch.Load() {
+			sendAppSwitchState(dc, msg.SwitchID, "error", "stale")
+			return
+		}
+		desk, enabled, accessibility := remote.desktop, remote.enabled, remote.accessibility
+		remote.mu.Unlock()
+		committed := remote.appSwitch.handle(sender.ctx, sender, dc, msg.ControlEpoch, enabled, accessibility, msg, func() {
+			if desk != nil {
+				_ = desk.ReleaseMouseButtons(context.Background())
+			}
+		})
+		remote.mu.Lock()
+		if committed && remote.control == control && remote.enabled && sender.ctx.Err() == nil {
+			for _, delay := range []time.Duration{180 * time.Millisecond, 500 * time.Millisecond} {
+				time.AfterFunc(delay, func() {
+					if sender.ctx.Err() == nil {
+						s.RefreshRemoteApps()
+					}
+				})
+			}
+			s.refreshAppsLocked(sender.ctx)
+		}
+		return
+	}
 	if !remote.enabled {
 		remote.send(map[string]string{"type": "remote-error", "code": "disabled"})
 		if msg.Type == "dictation" {
@@ -417,8 +483,8 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 		}
 		return
 	}
-	control := remote.control
 	if msg.Type == "switch-host" {
+		remote.appSwitch.cancelAndNotify("host_switched", false)
 		s.mu.Lock()
 		handler := s.onSwitchHost
 		s.mu.Unlock()
@@ -430,6 +496,9 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 				s.refreshAppsLocked(sender.ctx)
 			}
 		}
+		return
+	}
+	if msg.Type != "dictation" && remote.appSwitch.isActive() {
 		return
 	}
 	err := remote.execute(sender.ctx, msg)

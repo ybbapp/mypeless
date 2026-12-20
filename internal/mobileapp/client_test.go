@@ -141,6 +141,11 @@ func TestWireCommands(t *testing.T) {
 		{command{Type: "dictation", Action: "quick-commit"}, `{"type":"dictation","action":"quick-commit"}`},
 		{command{Type: "activate-app", PID: 7, BundleID: "org.app"}, `{"type":"activate-app","pid":7,"bundleId":"org.app"}`},
 		{command{Type: "switch-host", HostID: "B", Reason: "sensor"}, `{"type":"switch-host","hostId":"B","reason":"sensor"}`},
+		{command{Type: "app-switch", ID: 1, Seq: 1, Action: "begin"}, `{"type":"app-switch","action":"begin","id":1,"seq":1}`},
+		{command{Type: "app-switch", ID: 1, Seq: 2, Action: "step", Delta: -2}, `{"type":"app-switch","action":"step","id":1,"seq":2,"delta":-2}`},
+		{command{Type: "app-switch", ID: 1, Seq: 3, Action: "keepalive"}, `{"type":"app-switch","action":"keepalive","id":1,"seq":3}`},
+		{command{Type: "app-switch", ID: 1, Seq: 4, Action: "commit"}, `{"type":"app-switch","action":"commit","id":1,"seq":4}`},
+		{command{Type: "app-switch", ID: 1, Seq: 4, Action: "cancel"}, `{"type":"app-switch","action":"cancel","id":1,"seq":4}`},
 	} {
 		channel, data := sample.msg.encode()
 		if string(data) != sample.want || (channel == "input") != (len(sample.msg.Type) == 1) {
@@ -161,6 +166,33 @@ func TestHostEvents(t *testing.T) {
 	}
 	if remote.info.HostName != "Mac" || len(remote.info.LocalIPs) != 1 || remote.cluster.ActiveHostID != "B" || *remote.cluster.Hosts[1].AzimuthDeg != 45 || remote.pad.screen.x != 2560 || remote.edge != "right" {
 		t.Fatal(remote)
+	}
+}
+
+func TestAppSwitchAndFileResultEventDecoding(t *testing.T) {
+	var rs event
+	if err := json.Unmarshal([]byte(`{"type":"remote-state","enabled":true,"accessibility":true,"appSwitcher":true}`), &rs); err != nil {
+		t.Fatal(err)
+	}
+	if !rs.Enabled || !rs.Accessibility || !rs.AppSwitcher {
+		t.Fatalf("unexpected remote-state: %+v", rs)
+	}
+
+	var sw event
+	if err := json.Unmarshal([]byte(`{"type":"app-switch-state","id":42,"state":"ended","reason":"timeout"}`), &sw); err != nil {
+		t.Fatal(err)
+	}
+	if sw.Type != "app-switch-state" || sw.SwitchID != 42 || sw.SwitchState != "ended" || sw.Reason != "timeout" || sw.ID != "" {
+		t.Fatalf("unexpected app-switch-state: %+v", sw)
+	}
+
+	// File result with string id must continue decoding cleanly.
+	var fr event
+	if err := json.Unmarshal([]byte(`{"type":"file-result","id":"transfer-abc","ok":true}`), &fr); err != nil {
+		t.Fatal(err)
+	}
+	if fr.Type != "file-result" || fr.ID != "transfer-abc" || !fr.OK {
+		t.Fatalf("unexpected file-result: %+v", fr)
 	}
 }
 
