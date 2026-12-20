@@ -726,7 +726,7 @@ func (m *OMLXManager) signalProcess(pid int, sig syscall.Signal) error {
 	if m.signalProcessFn != nil {
 		return m.signalProcessFn(pid, sig)
 	}
-	return syscall.Kill(pid, sig)
+	return signalOSProcess(pid, sig)
 }
 
 func (m *OMLXManager) sendSignal(targetPID int, gen uint64, reason omlxStopReason, sig syscall.Signal, fn func() error) error {

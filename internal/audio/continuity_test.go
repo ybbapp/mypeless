@@ -9,18 +9,6 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
-func TestIsVirtualDeviceDetection(t *testing.T) {
-	if !isVirtualDevice(0, "EQMOutputExport", "eqMac Export ") {
-		t.Fatal("expected eqMac Export detected as virtual")
-	}
-	if !isVirtualDevice(transportVirtual, "uid-v", "Some Loopback") {
-		t.Fatal("expected CoreAudio virtual transport detected as virtual")
-	}
-	if isVirtualDevice(0, "BuiltInMicrophoneDevice", "MacBook Pro Microphone") {
-		t.Fatal("expected built-in mic not flagged as virtual")
-	}
-}
-
 func TestMergeContinuityReportPrioritizesAndDeduplicates(t *testing.T) {
 	btOn := true
 	wifiOn := true

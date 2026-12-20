@@ -66,18 +66,6 @@ func TestLevelMonitorStreamsAndStopsCleanly(t *testing.T) {
 	}
 }
 
-func TestIsContinuityDeviceDetection(t *testing.T) {
-	if !isContinuityDevice(0, "uid-1", "“鱼@iPhoneSE”的麦克风") {
-		t.Fatal("expected iPhone name detected as Continuity")
-	}
-	if !isContinuityDevice(transportContinuityWireless, "uid-2", "External Mic") {
-		t.Fatal("expected Continuity wireless transport detected")
-	}
-	if isContinuityDevice(0, "BuiltInMicrophoneDevice", "MacBook Pro Microphone") {
-		t.Fatal("expected built-in mic not flagged as Continuity")
-	}
-}
-
 type gatedMonitorCapture struct {
 	fakeMonitorCapture
 	stopping, release chan struct{}

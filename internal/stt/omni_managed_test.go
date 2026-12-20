@@ -109,7 +109,7 @@ func TestOmniManagerLifecycleCrashRecoveryAndShutdown(t *testing.T) {
 
 	// Simulate unexpected mid-flight SIGKILL crash and verify telemetry + single-flight recovery.
 	firstPID := ep.PID
-	if err := syscall.Kill(firstPID, syscall.SIGKILL); err != nil {
+	if err := signalOSProcess(firstPID, syscall.SIGKILL); err != nil {
 		t.Fatalf("kill -9 fake server: %v", err)
 	}
 
