@@ -16,6 +16,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.system.Os
 import android.util.Base64
 import android.view.DragEvent
 import android.view.MotionEvent
@@ -27,6 +28,7 @@ import android.webkit.MimeTypeMap
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.Executors
 import kotlin.math.hypot
 
 class RemoteInput : MyGoPlugin {
@@ -34,6 +36,28 @@ class RemoteInput : MyGoPlugin {
     private var captureCallback: AudioManager.AudioRecordingCallback? = null
     private var keepAlive = false
     private var askedNotifications = false
+
+    private val packQueue = Executors.newSingleThreadExecutor()
+    private val packs by lazy { IMEPackStore(File(PluginHost.context.noBackupFilesDir, "ime"), Os::rename) }
+
+    private fun applyIMEPack(args: JSONObject) {
+        val op = args.getString("op")
+        val source = args.getString("source")
+        val epoch = (args.get("epoch") as String).toULong()
+        if (op != "install") return packs.apply(op, source, epoch)
+        val data = args.getString("data")
+        require(data.length <= (PinyinPack.PERSONAL_LIMIT + 2) / 3 * 4)
+        val bytes = Base64.decode(data, Base64.NO_WRAP)
+        require(Base64.encodeToString(bytes, Base64.NO_WRAP) == data)
+        packs.apply(op, source, epoch, args.get("base") as Int, args.get("rev") as String, args.getString("sha"), bytes)
+    }
+
+    private fun imePackState(): JSONObject {
+        val active = packs.active()
+        val pack = runCatching { packs.read(active) }.getOrNull()
+        return JSONObject().put("source", active.source).put("epoch", active.epoch.toString())
+            .put("base", 1).put("rev", pack?.revision?.toString() ?: "0").put("sha", pack?.sha.orEmpty())
+    }
 
     private fun saveIMEConfig(config: JSONObject) {
         val edit = PluginHost.context.getSharedPreferences("mypeless_ime_config", android.content.Context.MODE_PRIVATE).edit()
@@ -84,6 +108,14 @@ class RemoteInput : MyGoPlugin {
     override fun call(method: String, args: JSONObject, reply: PluginReply) {
         try {
             when (method) {
+                "applyIMEPack", "imePackState" -> return packQueue.execute {
+                    try {
+                        if (method == "applyIMEPack") applyIMEPack(args)
+                        reply.success(imePackState())
+                    } catch (_: Exception) {
+                        reply.failure(PluginFailure(method))
+                    }
+                }
                 "deviceName" -> return reply.success(JSONObject().put("name", mypelessDeviceName(PluginHost.context)))
                 "saveIMEConfig" -> saveIMEConfig(args)
                 "loadIMEConfig" -> return reply.success(loadIMEConfig())
