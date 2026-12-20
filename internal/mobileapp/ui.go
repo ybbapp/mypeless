@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -344,6 +345,7 @@ func (remote *app) content() {
 
 				topIconBtn("设置", "gear", th.Text, th.ControlBg, th.BorderSubtle, func() {
 					remote.closeHostMenu()
+					remote.stopLANDiscovery()
 					remote.closeScreen()
 					remote.dismissKeyboard()
 					remote.settings = true
@@ -489,8 +491,9 @@ func (remote *app) devicePicker() {
 }
 
 func (remote *app) deviceList() {
+	th := remotePalette(ui.Current().Theme().Dark)
 	if len(remote.recent) > 0 {
-		ui.Text("可用设备").Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
+		ui.Text("可用设备").Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(th.TextMuted))
 		ui.DynamicOn(remote.routes.Get, func(int) {
 			for _, link := range remote.sortedHosts() {
 				room, err := parsePairing(link)
@@ -514,22 +517,23 @@ func (remote *app) deviceList() {
 
 				ui.Row().Style(
 					s.Width(s.Fill), s.Padding(12, 12), s.Gap(10),
-					s.Background(s.Palette.Surface), s.Radius(18), s.Align(s.Center), s.NoShrink(true),
+					s.Background(th.StageBg), s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
+					s.Radius(radiusPrimary), s.Align(s.Center), s.NoShrink(true),
 				).Children(func() {
 					ui.Row().Role(ui.RoleButton).Label(title).OnClick(func() {
 						remote.openPairing(link)
 					}).Style(s.Grow(1), s.Basis(0), s.Gap(12), s.Align(s.Center)).Children(func() {
 						osIconBadge(osKind)
 						ui.Column().Style(s.Grow(1), s.Basis(0), s.Gap(3)).Children(func() {
-							ui.Text(title).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.MaxLines(1))
-							statusColor := s.Palette.TextMuted
+							ui.Text(title).Style(s.FontSize(16), s.FontWeight(s.Semibold), s.TextColor(th.Text), s.MaxLines(1))
+							statusColor := th.TextMuted
 							if remote.found[link].online {
-								statusColor = accent
+								statusColor = th.AccentText
 							}
 							ui.Text(remote.hostStatus(link)).Style(s.FontSize(13), s.TextColor(statusColor))
-							ui.Text(subtitle).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.MaxLines(1))
+							ui.Text(subtitle).Style(s.FontSize(12), s.TextColor(th.TextMuted), s.MaxLines(1))
 						})
-						ui.Box().Style(s.Height(30), s.Padding(0, 10), s.Radius(10), s.Background(accent.Alpha(0.14)), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
+						ui.Box().Style(s.Height(30), s.Padding(0, 10), s.Radius(10), s.Background(th.AccentSoft), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
 							action := "连接 ›"
 							if link == remote.currentRoomLink() {
 								if remote.connected {
@@ -538,14 +542,14 @@ func (remote *app) deviceList() {
 									action = "连接中"
 								}
 							}
-							ui.Text(action).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(accent), s.TextAlign(s.Center), s.LineHeight(1.15), s.MaxLines(1))
+							ui.Text(action).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(th.AccentText), s.TextAlign(s.Center), s.LineHeight(1.15), s.MaxLines(1))
 						})
 					})
 					if !remote.connected && !remote.connecting {
 						button("✕", func() {
 							remote.pad.haptic.Selection()
 							remote.removeRecent(link)
-						}).Style(s.Height(30), s.Width(30), s.Basis(30), s.Grow(0), s.Radius(10), s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+						}).Style(s.Height(30), s.Width(30), s.Basis(30), s.Grow(0), s.Radius(10), s.FontSize(12), s.TextColor(th.TextMuted))
 					}
 				})
 			}
@@ -553,7 +557,191 @@ func (remote *app) deviceList() {
 	}
 }
 
+func osPlatformPillLabel(osKind string) string {
+	switch osKind {
+	case "macos":
+		return "Mac"
+	case "windows":
+		return "Windows"
+	case "linux":
+		return "Linux"
+	default:
+		return "电脑"
+	}
+}
+
+func drawRadarIcon(painter *ui.Painter, rect ui.Rect, color s.Color) {
+	cx := rect.X + rect.W/2
+	cy := rect.Y + rect.H/2
+	painter.FillPath(new(ui.Path).Circle(cx, cy, 2.0), color)
+	for _, rad := range []float32{4.8, 7.6} {
+		left := new(ui.Path).MoveTo(cx-rad*0.72, cy-rad*0.72).QuadTo(cx-rad*1.12, cy, cx-rad*0.72, cy+rad*0.72)
+		right := new(ui.Path).MoveTo(cx+rad*0.72, cy-rad*0.72).QuadTo(cx+rad*1.12, cy, cx+rad*0.72, cy+rad*0.72)
+		painter.StrokePath(left, 1.7, color)
+		painter.StrokePath(right, 1.7, color)
+	}
+}
+
+func lanEndpointText(dev lanDevice) string {
+	if dev.Port > 0 && dev.Port != 19421 {
+		return dev.IP + ":" + strconv.Itoa(dev.Port)
+	}
+	return dev.IP
+}
+
+func (remote *app) lanDiscoveryPanel() {
+	ctx := ui.Current()
+	th := remotePalette(ctx.Theme().Dark)
+	devices := remote.lan.devices
+
+	ui.Column().Style(
+		s.Width(s.Fill), s.Padding(14, 14), s.Gap(10),
+		s.Background(th.StageBg), s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
+		s.Radius(radiusStage), s.Shadow(th.ShadowSoft), s.NoShrink(true),
+	).Children(func() {
+		// Header row: scanning status + compact Refresh / Stop pills.
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+			ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(2)).Children(func() {
+				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+					dotColor := th.Accent
+					if len(devices) > 0 {
+						dotColor = th.LiveHold
+					}
+					ui.Box().Style(s.Width(7), s.Height(7), s.Radius(4), s.Background(dotColor), s.NoShrink(true))
+					ui.Text("附近设备").Style(s.FontSize(15.5), s.FontWeight(s.Semibold), s.TextColor(th.Text), s.MaxLines(1))
+				})
+				sub := "正在扫描局域网 · 电脑端也可看见此手机"
+				if len(devices) > 0 {
+					sub = fmt.Sprintf("已发现 %d 台电脑 · 电脑端也可看见此手机", len(devices))
+				}
+				ui.Text(sub).Style(s.FontSize(12), s.TextColor(th.TextMuted), s.LineHeight(1.3), s.MaxLines(2))
+			})
+			ui.Row().Style(s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				ui.Box().Role(ui.RoleButton).Label("刷新查找").OnClick(func() {
+					remote.pad.haptic.Selection()
+					remote.refreshLANDiscovery()
+				}).Style(
+					s.Height(30), s.Padding(0, 10), s.Radius(radiusPill),
+					s.Background(th.ControlActive), s.Align(s.Center), s.Justify(s.Center),
+					s.Pressed(s.Scale(.95)),
+					ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+				).Children(func() {
+					ui.Text("刷新").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(th.Text), s.MaxLines(1))
+				})
+				ui.Box().Role(ui.RoleButton).Label("停止查找").OnClick(func() {
+					remote.pad.haptic.Selection()
+					remote.stopLANDiscovery()
+				}).Style(
+					s.Height(30), s.Padding(0, 10), s.Radius(radiusPill),
+					s.Background(th.ControlActive), s.Align(s.Center), s.Justify(s.Center),
+					s.Pressed(s.Scale(.95)),
+					ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+				).Children(func() {
+					ui.Text("停止").Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(th.TextMuted), s.MaxLines(1))
+				})
+			})
+		})
+
+		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(th.BorderSubtle))
+
+		if len(devices) == 0 {
+			ui.Column().Style(s.Width(s.Fill), s.Padding(14, 8, 10, 8), s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Box().Style(s.Width(24), s.Height(24), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+					drawIcon(p, r, "loading", th.Accent)
+				})
+				ui.Text("暂未发现附近电脑").Style(s.FontSize(14.5), s.FontWeight(s.Semibold), s.TextColor(th.Text), s.TextAlign(s.Center))
+				ui.Text("请确认手机与电脑在同一 Wi-Fi 且电脑已打开 Mypeless。也可使用上方「扫码配对」或下方「手动输入配对链接」。").Style(
+					s.FontSize(12.5), s.TextColor(th.TextMuted), s.TextAlign(s.Center), s.LineHeight(1.4),
+				)
+			})
+			return
+		}
+
+		for i, item := range devices {
+			dev := item
+			if i > 0 {
+				ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(th.BorderSubtle))
+			}
+			pairedLink := remote.lan.pairedLinks[dev.ID]
+			isPaired := pairedLink != ""
+			refreshed := isPaired && remote.lan.refreshedLinks[pairedLink]
+			osKind := normalizeHostOS(dev.OS, dev.Host)
+			displayName := lanDisplayName(dev)
+			rowLabel := "配对 " + displayName
+			if isPaired {
+				rowLabel = "连接 " + displayName
+			}
+
+			endpoint := lanEndpointText(dev)
+			if refreshed {
+				endpoint += " · 地址已刷新"
+			}
+
+			pillLabel := "附近电脑"
+			pillBg := th.AccentSoft
+			pillFg := th.AccentText
+			if isPaired {
+				pillLabel = "已配对"
+				pillBg = th.LiveHold.Alpha(0.14)
+				pillFg = th.LiveHold
+			}
+
+			osPillBg := th.ControlActive
+			osPillFg := th.TextMuted
+			if osKind == "windows" {
+				osPillBg = s.Hex("#0284c7").Alpha(0.14)
+				osPillFg = s.Hex("#0284c7")
+				if th.Dark {
+					osPillFg = s.Hex("#38bdf8")
+				}
+			}
+
+			ui.Row().Role(ui.RoleButton).Label(rowLabel).OnClick(func() {
+				remote.pad.haptic.Selection()
+				remote.selectLANDevice(dev)
+			}).Style(
+				s.Width(s.Fill), s.Padding(6, 2), s.Gap(10),
+				s.Radius(radiusControl), s.Align(s.Center), s.NoShrink(true),
+				s.Pressed(s.Scale(.98)),
+				ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+			).Children(func() {
+				osIconBadge(osKind)
+				ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(4)).Children(func() {
+					ui.Text(displayName).Style(
+						s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(th.Text),
+						s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"),
+					)
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+						ui.Box().Style(
+							s.Padding(1, 6), s.Radius(radiusPill), s.Background(osPillBg),
+							s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+						).Children(func() {
+							ui.Text(osPlatformPillLabel(osKind)).Style(s.FontSize(10.5), s.FontWeight(s.Semibold), s.TextColor(osPillFg), s.MaxLines(1))
+						})
+						addrColor := th.TextMuted
+						if refreshed {
+							addrColor = th.LiveHold
+						}
+						ui.Text(endpoint).Style(
+							s.FontSize(12), s.TextColor(addrColor),
+							s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"), s.Shrink(1),
+						)
+					})
+				})
+				ui.Box().Style(
+					s.Height(28), s.Padding(0, 10), s.Radius(radiusPill),
+					s.Background(pillBg), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+				).Children(func() {
+					ui.Text(pillLabel).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(pillFg), s.MaxLines(1))
+				})
+			})
+		}
+	})
+}
+
 func (remote *app) pairingPage() {
+	ctx := ui.Current()
+	th := remotePalette(ctx.Theme().Dark)
 	if remote.connecting {
 		ui.Text("正在连接电脑…")
 		button("取消连接", remote.disconnect).Style(s.Grow(0), s.Basis(48))
@@ -566,43 +754,108 @@ func (remote *app) pairingPage() {
 		return
 	}
 	ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
-		ui.Column().Style(s.Gap(14), s.Padding(12, 4, 24, 4)).Children(func() {
+		ui.Column().Style(s.Gap(12), s.Padding(12, 4, 24, 4)).Children(func() {
 			ui.Column().Style(s.Gap(4)).Children(func() {
-				ui.Text("连接电脑").Style(s.FontSize(28), s.FontWeight(s.Bold))
-				ui.Text("同一局域网内，点选已保存的电脑或扫码配对。").Style(s.FontSize(14), s.TextColor(s.Palette.TextMuted))
+				ui.Text("连接电脑").Style(s.FontSize(28), s.FontWeight(s.Bold), s.TextColor(th.Text))
+				ui.Text("同一局域网内，点选已保存的电脑、查找附近设备或扫码配对。").Style(s.FontSize(13.5), s.TextColor(th.TextMuted), s.LineHeight(1.35))
 			})
 			if remote.prefs.KeepAlive {
 				tip := "锁屏保持连接 · 断线自动重连"
 				if remote.prefs.CallKitKeepAlive {
 					tip = "通话期间保持连接 · 断线自动重连"
 				}
-				ui.Box().Style(s.Width(s.Fill), s.Padding(10, 12), s.Radius(14), s.Background(s.Palette.Surface), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-					ui.Text(tip).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(accent), s.TextAlign(s.Center))
+				ui.Box().Style(
+					s.Width(s.Fill), s.Padding(9, 12), s.Radius(radiusControl),
+					s.Background(th.StageBg), s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
+					s.Align(s.Center), s.Justify(s.Center),
+				).Children(func() {
+					ui.Text(tip).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(th.AccentText), s.TextAlign(s.Center))
 				})
 			}
-			row(func() { primary("扫码配对", remote.scan) })
+			if remote.lan.guideHost != "" {
+				ui.Column().Style(
+					s.Width(s.Fill), s.Padding(12, 14), s.Gap(5),
+					s.Background(th.AccentSoft), s.BorderWidth(1), s.BorderColor(th.Accent.Alpha(0.28)),
+					s.Radius(radiusSubrow), s.NoShrink(true),
+				).Children(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+						ui.Text("配对「"+remote.lan.guideHost+"」").Style(
+							s.Grow(1), s.Basis(0), s.FontSize(14.5), s.FontWeight(s.Semibold), s.TextColor(th.AccentText),
+							s.MaxLines(1), s.Ellipsis("…"),
+						)
+						ui.Box().Role(ui.RoleButton).Label("关闭配对提示").OnClick(func() {
+							remote.lan.guideHost = ""
+							remote.refresh()
+						}).Style(s.Width(24), s.Height(24), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+							drawIcon(p, r, "close", th.AccentText)
+						})
+					})
+					ui.Text("请在电脑端 Mypeless 打开配对二维码，点击「扫码配对」或下方手动输入 32 位房间码完成授权。").Style(
+						s.FontSize(12.5), s.TextColor(th.Text), s.LineHeight(1.4),
+					)
+				})
+			}
+			row(func() {
+				button("扫码配对", remote.scan).Style(
+					s.Grow(12), s.Basis(0), s.Height(52), s.Radius(radiusPrimary),
+					s.Background(th.Accent), s.TextColor(th.White), s.BorderWidth(0),
+					s.FontSize(15.5), s.FontWeight(s.Semibold),
+				)
+				findBg, findBorder, findFg := th.ControlBg, th.BorderSubtle, th.Text
+				findIcon := th.AccentText
+				if remote.lan.open {
+					findBg, findBorder, findFg = th.AccentSoft, th.Accent.Alpha(0.38), th.AccentText
+					findIcon = th.AccentText
+				}
+				ui.Row().Role(ui.RoleButton).Label("查找设备").OnClick(func() {
+					remote.pad.haptic.Selection()
+					if remote.lan.open {
+						remote.stopLANDiscovery()
+					} else {
+						remote.startLANDiscovery()
+					}
+				}).Style(
+					s.Grow(10), s.Basis(0), s.Height(52), s.Padding(0, 12), s.Gap(7),
+					s.Background(findBg), s.BorderWidth(1), s.BorderColor(findBorder),
+					s.Radius(radiusPrimary), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+					s.Pressed(s.Scale(.96)),
+					ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+				).Children(func() {
+					ui.Box().Style(s.Width(18), s.Height(18), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+						drawRadarIcon(p, r, findIcon)
+					})
+					ui.Text("查找设备").Style(s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(findFg), s.MaxLines(1))
+				})
+			})
+			if remote.lan.open {
+				remote.lanDiscoveryPanel()
+			}
 			remote.deviceList()
 			label := "手动输入配对链接"
 			if remote.manualPair {
 				label = "收起手动输入"
 			}
 			row(func() {
-				button(label, func() { remote.manualPair = !remote.manualPair; remote.refresh() }).Style(s.FontSize(14), s.TextColor(s.Palette.TextMuted))
+				button(label, func() { remote.manualPair = !remote.manualPair; remote.refresh() }).Style(s.FontSize(14), s.TextColor(th.TextMuted))
 			})
 			if remote.manualPair {
-				ui.Column().Style(s.Width(s.Fill), s.Padding(14), s.Gap(10), s.Background(s.Palette.Surface), s.Radius(18), s.NoShrink(true)).Children(func() {
+				ui.Column().Style(
+					s.Width(s.Fill), s.Padding(14), s.Gap(10),
+					s.Background(th.StageBg), s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
+					s.Radius(radiusSubrow), s.NoShrink(true),
+				).Children(func() {
 					autoPair := func() { remote.autoPair(remote.pair) }
 					ui.TextInput(remote.link).OnChange(autoPair).Placeholder("配对链接或 32 位房间码").OnSubmit(remote.pair).Label("房间码").Style(s.Width(s.Fill), s.Height(48))
 					row(func() {
 						button("粘贴", func() {
 							remote.link.Set(ui.Current().Clipboard().Text())
 							autoPair()
-						}).Style(s.Height(42), s.Background(s.Palette.Background))
+						}).Style(s.Height(42), s.Background(th.ControlActive))
 					})
 					row(func() { primary("连接", remote.pair) })
 				})
 			}
-			ui.Text("Mypeless Mobile v"+currentMobileVersion()).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center), s.Width(s.Fill))
+			ui.Text("Mypeless Mobile v"+currentMobileVersion()).Style(s.FontSize(12), s.TextColor(th.TextMuted), s.TextAlign(s.Center), s.Width(s.Fill))
 		})
 	})
 }
@@ -1171,6 +1424,21 @@ func (remote *app) hostDropdown(size ui.Reader[ui.Size]) {
 						})
 					}
 					ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Margin(4, 6), s.Background(dividerColor))
+					ui.Row().KeepFocus().Role(ui.RoleButton).Label("查找设备").OnClick(func() {
+						remote.lastActivity = ctx.Now()
+						remote.pad.haptic.Selection()
+						remote.openLANDiscoveryFromMenu()
+					}).Style(
+						s.Width(s.Fill), s.Height(42), s.Padding(0, 12), s.Gap(8),
+						s.Radius(radiusControl), s.Align(s.Center), s.NoShrink(true),
+						s.Pressed(s.Scale(.98)),
+						ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+					).Children(func() {
+						ui.Box().Style(s.Width(16), s.Height(16), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+							drawRadarIcon(p, r, th.AccentText)
+						})
+						ui.Text("查找设备").Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(th.Text), s.MaxLines(1))
+					})
 					ui.Row().KeepFocus().Role(ui.RoleButton).Label("配对新电脑").OnClick(func() {
 						remote.lastActivity = ctx.Now()
 						remote.hostMenuOpen = false
