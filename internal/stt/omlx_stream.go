@@ -24,6 +24,8 @@ type omlxStreamSession struct {
 	mu               sync.Mutex
 	audio            domain.AudioBuffer
 	baseSample       int
+	committedPrefix  string
+	longest          int
 	lastSpeechSample int
 	noiseFloor       float64
 
@@ -94,18 +96,6 @@ func (session *omlxStreamSession) PushAudio(chunk domain.AudioChunk) error {
 		return domain.ErrInvalidConfig
 	}
 	session.audio.Samples = append(session.audio.Samples, chunk.Samples...)
-	maxBuf := omlxMaxBufferSeconds * rate
-	keep := omlxTrimKeepSeconds * rate
-	if len(session.audio.Samples) > maxBuf && keep > 0 && len(session.audio.Samples) > keep {
-		drop := len(session.audio.Samples) - keep
-		copy(session.audio.Samples, session.audio.Samples[drop:])
-		session.audio.Samples = session.audio.Samples[:keep]
-		session.baseSample += drop
-		if session.previewed < session.baseSample {
-			session.previewed = session.baseSample
-		}
-		session.pruneCheckpointsLocked(session.baseSample)
-	}
 	if len(chunk.Samples) > 0 {
 		var energy float64
 		var peak float32
@@ -161,79 +151,90 @@ func overlapSamples(rate int) int {
 	return rate * omlxOverlapMs / 1000
 }
 
-func (session *omlxStreamSession) pruneCheckpointsLocked(baseSample int) {
-	keepFrom := 0
-	for i, cp := range session.checkpoints {
-		if cp.sample <= baseSample {
-			keepFrom = i
-		} else {
-			break
-		}
-	}
-	if keepFrom > 0 {
-		copy(session.checkpoints, session.checkpoints[keepFrom:])
-		session.checkpoints = session.checkpoints[:len(session.checkpoints)-keepFrom]
-	}
-}
-
-func (session *omlxStreamSession) recordCheckpointLocked(sample, replaceAfter int, text string) {
-	for len(session.checkpoints) > 0 && session.checkpoints[len(session.checkpoints)-1].sample > replaceAfter {
-		session.checkpoints = session.checkpoints[:len(session.checkpoints)-1]
-	}
-	if len(session.checkpoints) > 0 && session.checkpoints[len(session.checkpoints)-1].sample == sample {
-		session.checkpoints[len(session.checkpoints)-1].text = text
+// Only the preview worker advances the base. Slide to an actual checkpoint
+// near 45s. If recognition is behind, retain PCM until catch-up succeeds.
+func (s *omlxStreamSession) trimLocked(rate int) {
+	if len(s.audio.Samples) <= omlxMaxBufferSeconds*rate {
 		return
 	}
-	session.checkpoints = append(session.checkpoints, streamCheckpoint{sample: sample, text: text})
-}
-
-func selectReplayCheckpoint(baseSample, targetStart int, checkpoints []streamCheckpoint) (int, string) {
-	if targetStart <= 0 {
-		return 0, ""
-	}
-	var chosen streamCheckpoint
-	for _, cp := range checkpoints {
-		if cp.sample <= targetStart {
-			chosen = cp
-		} else {
+	target := s.baseSample + omlxTrimKeepSeconds*rate
+	var boundary streamCheckpoint
+	for _, cp := range s.checkpoints {
+		if cp.sample > target {
 			break
 		}
+		if strings.HasPrefix(s.last.Text, cp.text) {
+			boundary = cp
+		}
 	}
-	if chosen.sample < baseSample {
-		return baseSample, chosen.text
+	if boundary.sample <= s.baseSample {
+		return
 	}
-	return chosen.sample, chosen.text
+	drop := boundary.sample - s.baseSample
+	s.committedPrefix = boundary.text
+	s.baseSample = boundary.sample
+	keptSamples := copy(s.audio.Samples, s.audio.Samples[drop:])
+	s.audio.Samples = s.audio.Samples[:keptSamples]
+	kept := s.checkpoints[:0]
+	for _, cp := range s.checkpoints {
+		if cp.sample >= boundary.sample && strings.HasPrefix(cp.text, boundary.text) {
+			kept = append(kept, cp)
+		}
+	}
+	clear(s.checkpoints[len(kept):])
+	s.checkpoints = kept
 }
 
-// computeStreamWindow selects the absolute start sample and the committed prefix
-// for the next transcription request, capping replay windows to omlxMaxReplaySeconds.
-func computeStreamWindow(baseSample, activeEnd, previewed int, forceReplay bool, rate int, currentText string, checkpoints []streamCheckpoint) (start int, prefix string, replay bool) {
-	if forceReplay {
-		maxReplay := omlxMaxReplaySeconds * rate
-		targetStart := baseSample
-		if maxReplay > 0 && activeEnd-maxReplay > targetStart {
-			targetStart = activeEnd - maxReplay
-		}
-		if targetStart == 0 {
-			return 0, "", true
-		}
-		cpStart, cpText := selectReplayCheckpoint(baseSample, targetStart, checkpoints)
-		if cpStart == 0 && baseSample > 0 {
-			cpStart = baseSample
-		}
-		if cpStart > activeEnd {
-			cpStart = baseSample
-		}
-		return cpStart, cpText, true
+// A replay revises its endpoint, not the history it replayed.
+func (s *omlxStreamSession) recordLocked(end int, result domain.Transcription) {
+	s.previewed = end
+	s.last = result
+	s.longest = max(s.longest, utf8.RuneCountInString(result.Text))
+	n := len(s.checkpoints)
+	if n > 0 && s.checkpoints[n-1].sample == end {
+		s.checkpoints = s.checkpoints[:n-1]
 	}
-	start = max(baseSample, previewed-overlapSamples(rate))
-	if start > activeEnd {
-		start = baseSample
+	s.checkpoints = append(s.checkpoints, streamCheckpoint{end, result.Text})
+}
+
+type omlxWindow struct {
+	clip       domain.AudioBuffer
+	start, end int
+	prefix     string
+	replay     bool
+}
+
+func (s *omlxStreamSession) windowLocked(end, rate int, replay bool) omlxWindow {
+	limit := omlxMaxReplaySeconds * rate
+	start := max(s.baseSample, s.previewed-overlapSamples(rate))
+	prefix := s.last.Text
+	if replay || end-start > limit || start == s.baseSample {
+		replay = true
+		start, prefix = s.baseSample, s.committedPrefix
+		for _, cp := range s.checkpoints {
+			if cp.sample > end-limit {
+				break
+			}
+			start, prefix = cp.sample, cp.text
+		}
+		// Sparse checkpoints or a stalled server: cover any backlog in order.
+		if end-start > limit+5*rate {
+			// Prefer the next nearby checkpoint to a very short tail request.
+			for _, cp := range s.checkpoints {
+				if cp.sample > start && cp.sample < end && end-cp.sample <= limit {
+					start, prefix = cp.sample, cp.text
+					break
+				}
+			}
+			if end-start > limit+5*rate {
+				start, prefix = s.previewed, s.last.Text
+				end = min(end, start+limit)
+			}
+		}
 	}
-	if start == 0 {
-		return 0, "", false
-	}
-	return start, currentText, false
+	clip := s.audio
+	clip.Samples = append([]float32(nil), s.audio.Samples[start-s.baseSample:end-s.baseSample]...)
+	return omlxWindow{clip, start, end, prefix, replay}
 }
 
 func firstNonEmpty(a, b string) string {
@@ -243,26 +244,20 @@ func firstNonEmpty(a, b string) string {
 	return b
 }
 
-func mergeStreamResult(start int, prefix string, replay bool, current, next domain.Transcription) (domain.Transcription, string, bool) {
-	if start == 0 {
-		return next, next.Text, true
+func (w omlxWindow) merge(current, next domain.Transcription) (domain.Transcription, string, bool) {
+	addition := strings.TrimSpace(next.Text)
+	if addition == "" {
+		return domain.Transcription{}, "", false
 	}
-	addition, aligned := takeNewText(prefix, next.Text)
-	if aligned {
-		return domain.Transcription{
-			Text:     appendTranscript(prefix, addition),
-			Language: firstNonEmpty(next.Language, current.Language),
-		}, addition, true
+	// Only deduplicate overlapping PCM. Replays start after their checkpoint.
+	if !w.replay {
+		var ok bool
+		addition, ok = takeNewText(w.prefix, addition)
+		if !ok || addition == "" {
+			return domain.Transcription{}, "", false
+		}
 	}
-	if replay {
-		// Bounded replay started at a checkpoint boundary without overlap;
-		// append directly to the committed prefix so we don't loop on forceFromStart.
-		return domain.Transcription{
-			Text:     appendTranscript(prefix, next.Text),
-			Language: firstNonEmpty(next.Language, current.Language),
-		}, next.Text, true
-	}
-	return domain.Transcription{}, "", false
+	return domain.Transcription{Text: appendTranscript(w.prefix, addition), Language: firstNonEmpty(next.Language, current.Language)}, addition, true
 }
 
 func takeNewText(prev, window string) (string, bool) {
@@ -274,7 +269,9 @@ func takeNewText(prev, window string) (string, bool) {
 		return window, true
 	}
 	rest, matched := strings.CutPrefix(window, prev)
-	runes := []rune(prev)
+	// Only the last 16 runes can participate in an overlap.
+	tail := prev[max(0, len(prev)-17*utf8.UTFMax):]
+	runes := []rune(tail)
 	for n := min(len(runes)-1, 16); n >= 2; n-- {
 		if tail, ok := strings.CutPrefix(window, string(runes[len(runes)-n:])); ok {
 			// Multiple possible seams can hide a real repetition. Replay instead.
@@ -316,151 +313,175 @@ func spokenCorrection(text string) bool {
 	return false
 }
 
-func (session *omlxStreamSession) preview(interval time.Duration) {
-	defer close(session.done)
+// If revisions made every old checkpoint incompatible, reconstruct the
+// boundary and the covered tail before releasing any PCM. Only this worker
+// changes checkpoints, so concurrent pushes may safely extend the endpoint.
+func (s *omlxStreamSession) repairBoundary(rate int) error {
+	s.mu.Lock()
+	start, end := s.baseSample, s.previewed
+	boundary := start + omlxTrimKeepSeconds*rate
+	result := domain.Transcription{Text: s.committedPrefix, Language: s.last.Language}
+	s.mu.Unlock()
+	var rebuilt []streamCheckpoint
+	for start < end {
+		stop := min(start+omlxMaxReplaySeconds*rate, end)
+		if start < boundary {
+			stop = min(stop, boundary)
+		}
+		s.mu.Lock()
+		clip := s.audio
+		clip.Samples = append([]float32(nil), clip.Samples[start-s.baseSample:stop-s.baseSample]...)
+		s.mu.Unlock()
+		ctx, cancel := context.WithTimeout(s.ctx, TranscriptionTimeout)
+		part, err := s.transcribe(ctx, clip)
+		cancel()
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(part.Text) == "" {
+			return domain.ErrNoSpeech
+		}
+		result.Text = appendTranscript(result.Text, part.Text)
+		result.Language = firstNonEmpty(part.Language, result.Language)
+		rebuilt = append(rebuilt, streamCheckpoint{stop, result.Text})
+		start = stop
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if TranscriptShrank(s.longest, result.Text) {
+		return domain.ErrNoSpeech
+	}
+	s.checkpoints = rebuilt
+	s.recordLocked(end, result)
+	s.trimLocked(rate)
+	return nil
+}
+
+// A large input gap may contain whole silent windows. Advance only over
+// verified digital silence so the next spoken frame can reach the engine.
+func (s *omlxStreamSession) skipSilenceLocked(end, rate int) {
+	const seconds = omlxMaxReplaySeconds
+	for end-s.previewed > seconds*rate {
+		start := s.previewed - s.baseSample
+		for _, sample := range s.audio.Samples[start : start+seconds*rate] {
+			if sample != 0 {
+				return
+			}
+		}
+		s.recordLocked(s.previewed+seconds*rate, s.last)
+		s.trimLocked(rate)
+	}
+}
+
+func (s *omlxStreamSession) preview(interval time.Duration) {
+	defer close(s.done)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	sent := 0
 	for {
 		select {
-		case <-session.ctx.Done():
+		case <-s.ctx.Done():
 			return
 		case <-ticker.C:
 		}
-		session.mu.Lock()
-		audio := session.audio
-		baseSample := session.baseSample
-		lastSpeech := session.lastSpeechSample
-		replay := session.forceFromStart
-		previewed := session.previewed
-		current := session.last
-		checkpoints := append([]streamCheckpoint(nil), session.checkpoints...)
-		session.mu.Unlock()
-		rate := audio.Format.SampleRate * audio.Format.Channels
-		totalSamples := baseSample + len(audio.Samples)
-		activeEnd := activeAudioEnd(audio, baseSample, lastSpeech)
-		if sent < baseSample {
-			sent = baseSample
+		s.mu.Lock()
+		rate := s.audio.Format.SampleRate * s.audio.Format.Channels
+		s.trimLocked(rate)
+		if len(s.audio.Samples) > omlxMaxBufferSeconds*rate && s.previewed >= s.baseSample+omlxTrimKeepSeconds*rate {
+			s.mu.Unlock()
+			// A failed boundary repair must not block newer previews. Keep
+			// the original PCM and let later checkpoints establish a safe cut.
+			_ = s.repairBoundary(rate)
+			s.mu.Lock()
 		}
-		if lastSpeech == 0 || activeEnd <= baseSample || (!replay && (sent >= activeEnd || totalSamples*2 < rate || (totalSamples-sent)*5 < rate*2)) || session.ctx.Err() != nil {
+		total := s.baseSample + len(s.audio.Samples)
+		end := activeAudioEnd(s.audio, s.baseSample, s.lastSpeechSample)
+		if end <= s.baseSample || (!s.forceFromStart && (end <= s.previewed || total*2 < rate || (total-s.previewed)*5 < rate*2)) {
+			s.mu.Unlock()
 			continue
 		}
-		start, prefixText, isReplay := computeStreamWindow(baseSample, activeEnd, previewed, replay, rate, current.Text, checkpoints)
-		if activeEnd <= start {
+		s.skipSilenceLocked(end, rate)
+		w := s.windowLocked(end, rate, s.forceFromStart)
+		current := s.last
+		s.mu.Unlock()
+		if w.end <= w.start {
 			continue
 		}
-		clip := audio
-		clip.Samples = append([]float32(nil), audio.Samples[start-baseSample:activeEnd-baseSample]...)
 		timeout := 8 * time.Second
-		if isReplay {
+		if w.replay {
 			timeout = TranscriptionTimeout
 		}
-		ctx, cancel := context.WithTimeout(session.ctx, timeout)
-		result, err := session.transcribe(ctx, clip)
+		ctx, cancel := context.WithTimeout(s.ctx, timeout)
+		result, err := s.transcribe(ctx, w.clip)
 		cancel()
-		if err != nil || session.ctx.Err() != nil || strings.TrimSpace(result.Text) == "" {
+		if err != nil || s.ctx.Err() != nil || strings.TrimSpace(result.Text) == "" {
 			continue
 		}
-		merged, addition, aligned := mergeStreamResult(start, prefixText, isReplay, current, result)
-		session.mu.Lock()
-		if !aligned || (start > 0 && !isReplay && addition == "" && lastSpeech > session.previewed) {
-			session.forceFromStart = true
-			session.mu.Unlock()
+		merged, addition, ok := w.merge(current, result)
+		s.mu.Lock()
+		if !ok || TranscriptShrank(s.longest, merged.Text) {
+			s.forceFromStart = true
+			s.mu.Unlock()
 			continue
 		}
-		session.forceFromStart = !isReplay && start > 0 && spokenCorrection(addition)
-		changed := merged.Text != session.last.Text
-		session.last = merged
-		session.previewed = activeEnd
-		replaceAfter := activeEnd - 1
-		if isReplay {
-			replaceAfter = start
-		}
-		session.recordCheckpointLocked(activeEnd, replaceAfter, merged.Text)
-		session.mu.Unlock()
-		sent = activeEnd
-		if changed && session.onPartial != nil {
-			session.onPartial(domain.PartialTranscript{Text: merged.Text, Language: merged.Language})
+		s.forceFromStart = !w.replay && spokenCorrection(addition)
+		s.recordLocked(w.end, merged)
+		s.trimLocked(rate)
+		s.mu.Unlock()
+		if merged.Text != current.Text && s.onPartial != nil {
+			s.onPartial(domain.PartialTranscript{Text: merged.Text, Language: merged.Language})
 		}
 	}
 }
 
-func (session *omlxStreamSession) shutdown() (domain.AudioBuffer, int, int, int, bool, domain.Transcription, []streamCheckpoint) {
-	session.stop()
-	<-session.done
-	session.mu.Lock()
-	defer session.mu.Unlock()
-	audio := session.audio
-	session.audio = domain.AudioBuffer{}
-	checkpoints := append([]streamCheckpoint(nil), session.checkpoints...)
-	session.checkpoints = nil
-	return audio, session.baseSample, session.lastSpeechSample, session.previewed, session.forceFromStart, session.last, checkpoints
+// TranscriptShrank flags a large regression in a cumulative transcript.
+func TranscriptShrank(longest int, text string) bool {
+	return longest >= 48 && utf8.RuneCountInString(text)*3 < longest*2
 }
 
-func (session *omlxStreamSession) Cancel() error {
-	session.shutdown()
+func (s *omlxStreamSession) Cancel() error {
+	s.stop()
+	<-s.done
 	return nil
 }
 
-func (session *omlxStreamSession) Finish(ctx context.Context) (domain.Transcription, error) {
-	audio, baseSample, lastSpeech, previewed, forceFromStart, result, checkpoints := session.shutdown()
-	if lastSpeech == 0 || (len(audio.Samples) == 0 && strings.TrimSpace(result.Text) == "") {
+func (s *omlxStreamSession) Finish(ctx context.Context) (domain.Transcription, error) {
+	s.stop()
+	<-s.done
+	// PushAudio rejects new input after stop. Wait for any in-flight push.
+	s.mu.Lock()
+	rate := s.audio.Format.SampleRate * s.audio.Format.Channels
+	end := s.baseSample + len(s.audio.Samples)
+	s.mu.Unlock()
+	if rate <= 0 || s.lastSpeechSample == 0 || s.previewed < s.baseSample || s.previewed > end {
 		return domain.Transcription{}, domain.ErrNoSpeech
 	}
 	if err := ctx.Err(); err != nil {
 		return domain.Transcription{}, err
 	}
-	if forceFromStart || result.Text == "" || lastSpeech > previewed {
-		rate := audio.Format.SampleRate * audio.Format.Channels
-		maxReplay := omlxMaxReplaySeconds * rate
-		if baseSample == 0 && (maxReplay <= 0 || len(audio.Samples) <= maxReplay) {
-			final, err := session.transcribe(ctx, audio)
-			if err != nil {
-				return domain.Transcription{}, err
-			}
-			result = final
-		} else {
-			end := activeAudioEnd(audio, baseSample, lastSpeech)
-			if end > baseSample {
-				start, prefixText, isReplay := computeStreamWindow(baseSample, end, previewed, forceFromStart, rate, result.Text, checkpoints)
-				if end > start {
-					clip := audio
-					clip.Samples = append([]float32(nil), audio.Samples[start-baseSample:end-baseSample]...)
-					final, err := session.transcribe(ctx, clip)
-					if err != nil {
-						return domain.Transcription{}, err
-					}
-					if strings.TrimSpace(final.Text) != "" {
-						if merged, _, aligned := mergeStreamResult(start, prefixText, isReplay, result, final); aligned {
-							result = merged
-						} else {
-							rStart, rPrefix, _ := computeStreamWindow(baseSample, end, previewed, true, rate, result.Text, checkpoints)
-							if rStart < start && end > rStart {
-								rClip := audio
-								rClip.Samples = append([]float32(nil), audio.Samples[rStart-baseSample:end-baseSample]...)
-								rFinal, rErr := session.transcribe(ctx, rClip)
-								if rErr != nil {
-									return domain.Transcription{}, rErr
-								}
-								if strings.TrimSpace(rFinal.Text) != "" {
-									if rMerged, _, ok := mergeStreamResult(rStart, rPrefix, true, result, rFinal); ok {
-										result = rMerged
-									}
-								}
-							} else {
-								result = domain.Transcription{
-									Text:     appendTranscript(prefixText, final.Text),
-									Language: firstNonEmpty(final.Language, result.Language),
-								}
-							}
-						}
-					}
-				}
-			}
+	for s.previewed < end || s.forceFromStart {
+		s.mu.Lock()
+		s.skipSilenceLocked(end, rate)
+		w := s.windowLocked(end, rate, true)
+		s.mu.Unlock()
+		if w.start > s.previewed || w.end <= w.start {
+			return domain.Transcription{}, domain.ErrNoSpeech
 		}
+		next, err := s.transcribe(ctx, w.clip)
+		if err != nil {
+			return domain.Transcription{}, err
+		}
+		merged, _, ok := w.merge(s.last, next)
+		if !ok || TranscriptShrank(s.longest, merged.Text) || !strings.HasPrefix(merged.Text, s.committedPrefix) {
+			return domain.Transcription{}, domain.ErrNoSpeech
+		}
+		s.recordLocked(w.end, merged)
+		s.forceFromStart = false
 	}
-	if session.onPartial != nil {
-		session.onPartial(domain.PartialTranscript{Text: result.Text, Language: result.Language, Final: true})
+	if s.previewed != end || s.last.Text == "" || TranscriptShrank(s.longest, s.last.Text) || !strings.HasPrefix(s.last.Text, s.committedPrefix) {
+		return domain.Transcription{}, domain.ErrNoSpeech
 	}
-	return result, nil
+	if s.onPartial != nil {
+		s.onPartial(domain.PartialTranscript{Text: s.last.Text, Language: s.last.Language, Final: true})
+	}
+	return s.last, nil
 }

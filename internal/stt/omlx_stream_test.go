@@ -466,3 +466,137 @@ func TestOMLXReplayWindowCappedOnLongAudio(t *testing.T) {
 		}
 	})
 }
+
+func TestOMLXContinuousReplay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		var want, locked string
+		s := &omlxStreamSession{ctx: ctx, stop: stop, done: make(chan struct{}), transcribe: func(_ context.Context, a domain.AudioBuffer) (domain.Transcription, error) {
+			if len(a.Samples) > 26 {
+				t.Errorf("replayed %ds", len(a.Samples))
+			}
+			var b strings.Builder
+			for _, v := range a.Samples {
+				b.WriteRune('一' + rune(v))
+			}
+			return domain.Transcription{Text: b.String()}, nil
+		}}
+		go s.preview(time.Second)
+		for i := 1; i <= 181; i++ {
+			want += string('一' + rune(i))
+			if err := s.PushAudio(domain.AudioChunk{Format: domain.AudioFormat{SampleRate: 1, Channels: 1}, Samples: []float32{float32(i)}}); err != nil {
+				t.Fatal(err)
+			}
+			if i == 181 {
+				break
+			}
+			s.mu.Lock()
+			s.forceFromStart = true
+			s.mu.Unlock()
+			time.Sleep(time.Second)
+			synctest.Wait()
+			if s.last.Text != want || !strings.HasPrefix(s.last.Text, locked) {
+				t.Fatalf("%ds: %q want %q", i, s.last.Text, want)
+			}
+			if i == 24 && len(s.checkpoints) < 24 {
+				t.Errorf("24s lost checkpoints: %d", len(s.checkpoints))
+			}
+			if s.baseSample > 0 {
+				locked = string([]rune(want)[:s.baseSample])
+				if s.committedPrefix != locked {
+					t.Fatal(i, s.committedPrefix)
+				}
+			}
+		}
+		final, err := s.Finish(t.Context())
+		if err != nil || final.Text != want || locked == "" {
+			t.Fatal(final, err)
+		}
+	})
+}
+
+func TestOMLXConcurrentTrim(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	started, release := make(chan struct{}), make(chan struct{})
+	s := &omlxStreamSession{ctx: ctx, stop: stop, done: make(chan struct{}), transcribe: func(_ context.Context, a domain.AudioBuffer) (domain.Transcription, error) {
+		select {
+		case <-started:
+			if a.Samples[0] == .1 {
+				return domain.Transcription{Text: "开场"}, nil
+			}
+			return domain.Transcription{Text: "尾声"}, nil
+		default:
+			close(started)
+		}
+		<-release
+		for _, v := range a.Samples {
+			if v != .1 {
+				t.Error("clip overwritten")
+				break
+			}
+		}
+		return domain.Transcription{Text: "开场"}, nil
+	}}
+	go s.preview(time.Millisecond)
+	push := func(seconds int, value float32) {
+		samples := make([]float32, seconds*wavRate)
+		for i := range samples {
+			samples[i] = value
+		}
+		if err := s.PushAudio(domain.AudioChunk{Format: domain.AudioFormat{SampleRate: wavRate, Channels: 1}, Samples: samples}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	push(20, .1)
+	<-started
+	push(75, .2)
+	close(release)
+	got, err := s.Finish(t.Context())
+	if err != nil || !strings.HasPrefix(got.Text, "开场") {
+		t.Fatal(got, err)
+	}
+}
+
+func TestOMLXRepairBeforeRelease(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	s := &omlxStreamSession{
+		ctx:       ctx,
+		audio:     domain.AudioBuffer{Format: domain.AudioFormat{SampleRate: 1, Channels: 1}, Samples: make([]float32, 91)},
+		previewed: 90,
+		last:      domain.Transcription{Text: strings.Repeat("字", 90)},
+		longest:   90,
+	}
+	s.transcribe = func(context.Context, domain.AudioBuffer) (domain.Transcription, error) {
+		return domain.Transcription{}, domain.ErrNoSpeech
+	}
+	if s.repairBoundary(1) == nil || s.baseSample != 0 || len(s.audio.Samples) != 91 {
+		t.Fatal("released unconfirmed audio")
+	}
+	s.transcribe = func(_ context.Context, clip domain.AudioBuffer) (domain.Transcription, error) {
+		if len(clip.Samples) > 25 {
+			t.Fatal("unbounded replay")
+		}
+		return domain.Transcription{Text: strings.Repeat("字", len(clip.Samples))}, nil
+	}
+	if err := s.repairBoundary(1); err != nil || s.baseSample != 45 || s.committedPrefix != strings.Repeat("字", 45) || len(s.audio.Samples) != 46 {
+		t.Fatal(err, s.baseSample, s.committedPrefix)
+	}
+}
+
+func TestOMLXFinishRejectsIncompleteReplay(t *testing.T) {
+	for _, tail := range []string{"", strings.Repeat("字", 218)} {
+		ctx, stop := context.WithCancel(t.Context())
+		s := &omlxStreamSession{ctx: ctx, stop: stop, done: make(chan struct{}), transcribe: func(context.Context, domain.AudioBuffer) (domain.Transcription, error) {
+			return domain.Transcription{Text: tail}, nil
+		}}
+		pushOMLXAudio(t, s, 1000, .1)
+		s.recordLocked(wavRate-1, domain.Transcription{Text: strings.Repeat("字", 357)})
+		close(s.done)
+		if _, err := s.Finish(t.Context()); err == nil {
+			t.Fatal("accepted incomplete final")
+		}
+	}
+}
