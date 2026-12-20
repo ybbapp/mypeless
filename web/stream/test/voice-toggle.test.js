@@ -850,6 +850,16 @@ test('app.js Cmd+Tab system mode works with empty remoteApps, shows frosted HUD 
   context.mock.timers.tick(600);
   assert.equal(sent.length, 2);
 
+  // 2b) Server error with reason='permission_required' ends system HUD and reports permission hint
+  sent.length = 0;
+  trackpad.pointerDown({ id: 21, x: 160, y: 150, time: 2000, bounds });
+  context.mock.timers.tick(360);
+  assert.equal(trackpadAppSwitcher.dataset.visible, 'true');
+  assert.equal(remoteAppSwitch.handleStateMessage({ type: 'app-switch-state', id: 3, state: 'error', reason: 'permission_required' }), true);
+  assert.equal(trackpadAppSwitcher.dataset.visible, 'false');
+  assert.equal(huds.at(-1), '请在电脑授予辅助功能权限');
+  trackpad.pointerUp({ id: 21, x: 160, y: 150, time: 2400 });
+
   // 3) Fallback when appSwitcher === false uses local remoteApps + activate-app
   sent.length = 0;
   env.remoteState = { enabled: true, accessibility: true, appSwitcher: false };

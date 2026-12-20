@@ -102,10 +102,12 @@ type app struct {
 	appSwitcher                           bool
 }
 
-func (remote *app) AppSwitcherSupported() bool { return remote.appSwitcher }
-func (remote *app) SystemSwitcherActive() bool { return remote.pad.SystemSwitcherActive }
-func (remote *app) SwitchDirection() int       { return remote.pad.SwitchDirection }
-func (remote *app) SwitchCancelActive() bool   { return remote.pad.SwitchCancelActive }
+func (remote *app) AppSwitcherSupported() bool    { return remote.appSwitcher }
+func (remote *app) SystemSwitcherActive() bool    { return remote.pad.SystemSwitcherActive }
+func (remote *app) SwitchDirection() int          { return remote.pad.SwitchDirection }
+func (remote *app) SwitchSteps() int              { return remote.pad.SwitchSteps }
+func (remote *app) SwitchCancelActive() bool      { return remote.pad.SwitchCancelActive }
+func (remote *app) SwitchCancelProgress() float64 { return remote.pad.SwitchCancelProgress }
 
 func newApp(haptic HapticDriver, send func(command) bool) *app {
 	prefs := decodePreferences(nil)
@@ -724,6 +726,9 @@ func (remote *app) receive(message event) {
 	case "cluster-switch":
 		remote.dismissKeyboard()
 		remote.closeScreen()
+		if remote.pad.SystemSwitcherActive || remote.pad.switching || remote.pad.SwitchCancelActive {
+			remote.pad.cancelSystemSwitch(false)
+		}
 		remote.pad.haptic.Light()
 		remote.cluster.ActiveHostID = message.ToHostID
 		remote.edge = message.Edge
@@ -754,13 +759,21 @@ func (remote *app) receive(message event) {
 	case "remote-state":
 		remote.remoteEnabled = message.Enabled
 		remote.remoteAccessibility = message.Accessibility
-		remote.appSwitcher = message.AppSwitcher
-		remote.pad.SystemSwitcherSupported = message.AppSwitcher
-		if !message.AppSwitcher && remote.pad.SystemSwitcherActive {
+		supported := message.AppSwitcher && message.Enabled && message.Accessibility
+		remote.appSwitcher = supported
+		remote.pad.SystemSwitcherSupported = supported
+		if !supported && (remote.pad.SystemSwitcherActive || remote.pad.SwitchCancelActive) {
 			remote.pad.cancelSystemSwitch(true)
+			if remote.padLoop != nil {
+				remote.padLoop.Start()
+			}
 		}
 	case "app-switch-state":
+		wasActive := remote.pad.SystemSwitcherActive || remote.pad.switching
 		remote.pad.handleSwitchState(message.SwitchID, message.SwitchState, message.Reason)
+		if wasActive && !remote.pad.SystemSwitcherActive && remote.padLoop != nil {
+			remote.padLoop.Start()
+		}
 	case "remote-error":
 		if message.Code == "screen_permission_required" || message.Code == "screen_unavailable" {
 			if remote.desktop.open {
@@ -852,6 +865,9 @@ func (remote *app) toggleMotion() {
 func (remote *app) switchHost(id, reason string) {
 	if id != "" && id != remote.cluster.ActiveHostID {
 		remote.dismissKeyboard()
+		if remote.pad.SystemSwitcherActive || remote.pad.switching || remote.pad.SwitchCancelActive {
+			remote.pad.cancelSystemSwitch(true)
+		}
 		remote.pad.send(command{Type: "switch-host", HostID: id, Reason: reason})
 	}
 }

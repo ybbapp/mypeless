@@ -741,12 +741,12 @@ const remoteAppSwitch = createRemoteAppSwitchController({
       renderAppSwitchOverlay();
     }
   },
-  onServerError: () => {
+  onServerError: err => {
     appSwitchActive = false;
     appSwitchMode = 'none';
     appSwitchCancelArmed = false;
     renderAppSwitchOverlay();
-    showTrackpadHud('系统切应用暂不可用');
+    showTrackpadHud(err?.reason === 'permission_required' ? '请在电脑授予辅助功能权限' : '系统切应用暂不可用');
     haptics.edgeBump();
   },
 });

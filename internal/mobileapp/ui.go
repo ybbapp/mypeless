@@ -739,6 +739,11 @@ func (remote *app) black() {
 	remote.hostMenuOpen = false
 	remote.closeScreen()
 	remote.dismissKeyboard()
+	now := time.Now()
+	if remote.now != nil {
+		now = remote.now()
+	}
+	remote.pad.release(now, true)
 	remote.blackout = true
 	remote.refresh()
 }
@@ -1396,6 +1401,10 @@ func (remote *app) trackpad() {
 		now := context.Now()
 		remote.lastActivity = now
 		if remote.reconnecting || !remote.hasControl() || now.Before(remote.suppressUntil) {
+			if input.Kind == ui.PointerRelease || input.Kind == ui.PointerCancel {
+				pad.release(now, true)
+				remote.padLoop.Start()
+			}
 			return
 		}
 		pos := point{float64(input.X), float64(input.Y)}
@@ -1457,7 +1466,7 @@ func (remote *app) trackpad() {
 			painter.Fill(edgeRect, th.Accent.Alpha(0.12+0.12*t), 14)
 			barH := 88 + 52*t
 			painter.Fill(ui.Rect{X: edgeRect.X + edgeRect.W/2 - 2, Y: center.Y - barH/2, W: 4, H: barH}, th.Accent.Alpha(0.78+0.22*t), 2)
-		} else if !pad.switching {
+		} else if !pad.switching && !pad.SwitchCancelActive {
 			// Quiet, minimal right-edge scroll pill with no harsh full-height divider line.
 			barHeight := min(float32(68), max(0, rect.H-36))
 			if barHeight > 12 {
@@ -1484,7 +1493,7 @@ func (remote *app) trackpad() {
 			}
 		} else if pad.velocity.length() > 0 {
 			painter.FillPath(new(ui.Path).Circle(center.X, center.Y, 7), th.Accent)
-		} else if !pad.switching && hud == "" && rect.H >= 120 && !pad.directions && voiceGuideFor(remote).activeKind.Peek() == "" {
+		} else if !pad.switching && !pad.SwitchCancelActive && hud == "" && rect.H >= 120 && !pad.directions && voiceGuideFor(remote).activeKind.Peek() == "" {
 			text := voiceGuideCopy(context, "padHint")
 			hint := context.ShapeText(text, s.Of(s.FontSize(11), s.TextAlign(s.Center), s.MaxLines(1)), usableW-24)
 			painter.Text(hint, rect.X+(usableW-hint.Width)/2, rect.Y+rect.H-hint.Height-11, ink.Alpha(.48))
@@ -1499,12 +1508,7 @@ func (remote *app) trackpad() {
 				painter.FillPath(new(ui.Path).Circle(center.X+float32(math.Sin(radians))*65, center.Y+32-float32(math.Cos(radians))*65, dot), th.Accent)
 			}
 		}
-		if pad.switching && len(pad.apps) > 0 {
-			drawAppSwitcherHUD(painter, context, rect, th, appSwitcherHUDState{
-				apps:  pad.apps,
-				index: pad.index,
-			})
-		}
+		remote.drawPadAppSwitcherOverlay(painter, context, rect)
 		if remote.edge != "" && !remote.transition.IsZero() {
 			progress := float32(painter.Now().Sub(remote.transition).Seconds() / .28)
 			if progress < 1 {
@@ -1529,24 +1533,61 @@ func (remote *app) trackpad() {
 	})
 }
 
-// appSwitcherHUDState represents both the current local MRU switcher state and
-// the upcoming system Cmd+Tab switcher state (stepOffset + cancelArmed).
+// appSwitcherHUDState represents both the macOS system Cmd+Tab switcher state
+// (5-dot step rail + directional arrows + smooth rose-red cancel gradient, never
+// faking system app names) and the local 3-slot MRU fallback state.
 type appSwitcherHUDState struct {
-	apps        []application
-	index       int
-	stepOffset  int
-	cancelArmed bool
+	systemMode     bool
+	apps           []application
+	index          int
+	direction      int
+	steps          int
+	cancelActive   bool
+	cancelProgress float64
+}
+
+func (remote *app) padAppSwitcherHUDState() (appSwitcherHUDState, bool) {
+	pad := &remote.pad
+	if !pad.switching && !pad.SwitchCancelActive {
+		return appSwitcherHUDState{}, false
+	}
+	systemMode := pad.SystemSwitcherActive || (pad.SwitchCancelActive && pad.SystemSwitcherSupported)
+	if !systemMode && len(pad.apps) == 0 {
+		return appSwitcherHUDState{}, false
+	}
+	st := appSwitcherHUDState{
+		systemMode:     systemMode,
+		direction:      pad.SwitchDirection,
+		steps:          pad.SwitchSteps,
+		cancelActive:   pad.SwitchCancelActive,
+		cancelProgress: pad.SwitchCancelProgress,
+	}
+	if !systemMode {
+		st.apps = pad.apps
+		st.index = pad.index
+	}
+	return st, true
+}
+
+func (remote *app) drawPadAppSwitcherOverlay(painter *ui.Painter, ctx *ui.Context, rect ui.Rect) {
+	st, ok := remote.padAppSwitcherHUDState()
+	if !ok {
+		return
+	}
+	th := remotePalette(painter.Theme().Dark)
+	drawAppSwitcherHUD(painter, ctx, rect, th, st)
 }
 
 func drawAppSwitcherHUD(painter *ui.Painter, ctx *ui.Context, rect ui.Rect, th remoteTheme, st appSwitcherHUDState) {
-	ringColor := th.Accent
-	badgeText := th.AccentText
-	pillBg := th.AccentSoft
-	if st.cancelArmed {
-		ringColor = th.Danger
-		badgeText = th.DangerText
-		pillBg = th.DangerSoft
+	cancelP := float32(min(1, max(0, st.cancelProgress)))
+	if st.cancelActive {
+		cancelP = 1
 	}
+	ringColor := th.Accent.MixOklab(th.Danger, cancelP)
+	badgeText := th.AccentText.MixOklab(th.DangerText, cancelP)
+	pillBg := th.AccentSoft.MixOklab(th.DangerSoft, cancelP)
+	cardBg := th.FloatingBg.MixOklab(th.DangerSoft, cancelP*0.28).Alpha(.96)
+
 	// Highlight the trackpad perimeter while switcher mode is active.
 	painter.Border(ui.Rect{X: rect.X + 1, Y: rect.Y + 1, W: rect.W - 2, H: rect.H - 2}, ringColor.Alpha(.72), 1.5, radiusStage-1)
 
@@ -1559,33 +1600,47 @@ func drawAppSwitcherHUD(painter *ui.Painter, ctx *ui.Context, rect ui.Rect, th r
 		H: cardH,
 	}
 	// Frosted floating pill card.
-	painter.Fill(card, th.FloatingBg.Alpha(.96), 18)
+	painter.Fill(card, cardBg, 18)
 	painter.Border(card, ringColor.Alpha(.52), 1.2, 18)
 
 	// Top row: ⌘ Tab keycap badge (left) + index/step counter (right).
 	badgeRect := ui.Rect{X: card.X + 12, Y: card.Y + 10, W: 48, H: 19}
 	painter.Fill(badgeRect, th.ControlBg, 6)
-	painter.Border(badgeRect, th.BorderStrong, 1, 6)
+	painter.Border(badgeRect, th.BorderStrong.MixOklab(th.Danger.Alpha(.45), cancelP), 1, 6)
 	badgeLayout := ctx.ShapeText("⌘ Tab", s.Of(s.FontSize(10.5), s.FontWeight(s.Semibold), s.MaxLines(1)), badgeRect.W-6)
 	painter.Text(badgeLayout, badgeRect.X+(badgeRect.W-badgeLayout.Width)/2, badgeRect.Y+(badgeRect.H-badgeLayout.Height)/2, badgeText)
 
 	counter := ""
-	if len(st.apps) > 0 {
+	counterColor := th.TextMuted
+	if st.systemMode {
+		switch {
+		case st.cancelActive:
+			counter = voiceGuideCopy(ctx, "systemSwitcherCancelled")
+			counterColor = th.DangerText
+		case st.steps > 0:
+			counter = fmt.Sprintf("+%d", st.steps)
+			counterColor = ringColor
+		case st.steps < 0:
+			counter = fmt.Sprintf("%d", st.steps)
+			counterColor = ringColor
+		default:
+			counter = voiceGuideCopy(ctx, "systemSwitcherReady")
+		}
+	} else if len(st.apps) > 0 {
 		idx := ((st.index % len(st.apps)) + len(st.apps)) % len(st.apps)
 		counter = fmt.Sprintf("%d / %d", idx+1, len(st.apps))
-	} else if st.stepOffset > 0 {
-		counter = fmt.Sprintf("+%d", st.stepOffset)
-	} else if st.stepOffset < 0 {
-		counter = fmt.Sprintf("%d", st.stepOffset)
+		if st.cancelActive {
+			counterColor = th.DangerText
+		}
 	}
 	if counter != "" {
-		cntLayout := ctx.ShapeText(counter, s.Of(s.FontSize(11), s.FontWeight(s.Semibold), s.MaxLines(1)), 70)
-		painter.Text(cntLayout, card.X+card.W-12-cntLayout.Width, card.Y+10+(19-cntLayout.Height)/2, th.TextMuted)
+		cntLayout := ctx.ShapeText(counter, s.Of(s.FontSize(11), s.FontWeight(s.Semibold), s.MaxLines(1)), 76)
+		painter.Text(cntLayout, card.X+card.W-12-cntLayout.Width, card.Y+10+(19-cntLayout.Height)/2, counterColor)
 	}
 
-	// Middle row: 3-slot app strip (when MRU list exists) or 5-dot step rail (Cmd+Tab fallback).
+	// Middle row: system Cmd+Tab 5-dot step rail (never faking app names) or local 3-slot MRU strip.
 	midY := card.Y + 48
-	if len(st.apps) > 0 {
+	if !st.systemMode && len(st.apps) > 0 {
 		idx := ((st.index % len(st.apps)) + len(st.apps)) % len(st.apps)
 		curName := st.apps[idx].Name
 		curLayout := ctx.ShapeText(curName, s.Of(s.FontSize(14.5), s.FontWeight(s.Bold), s.MaxLines(1)), card.W*0.52)
@@ -1607,18 +1662,26 @@ func drawAppSwitcherHUD(painter *ui.Painter, ctx *ui.Context, rect ui.Rect, th r
 			}
 		}
 	} else {
-		// List-less Cmd+Tab dynamic 5-dot step rail with directional arrows.
-		activeDot := ((st.stepOffset % 5) + 5) % 5
+		// System Cmd+Tab dynamic 5-dot step rail (starting at center dot) with directional step arrows.
+		activeDot := ((2 + st.steps) % 5 + 5) % 5
 		cx := card.X + card.W/2
-		leftArr := ctx.ShapeText("‹", s.Of(s.FontSize(15), s.FontWeight(s.Semibold), s.MaxLines(1)), 16)
-		rightArr := ctx.ShapeText("›", s.Of(s.FontSize(15), s.FontWeight(s.Semibold), s.MaxLines(1)), 16)
-		painter.Text(leftArr, cx-52-leftArr.Width/2, midY-leftArr.Height/2, th.TextMuted)
-		painter.Text(rightArr, cx+52-rightArr.Width/2, midY-rightArr.Height/2, th.TextMuted)
+		leftCol := th.TextMuted.Alpha(.72)
+		rightCol := th.TextMuted.Alpha(.72)
+		if st.direction < 0 {
+			leftCol = ringColor
+		} else if st.direction > 0 {
+			rightCol = ringColor
+		}
+		leftArr := ctx.ShapeText("‹", s.Of(s.FontSize(16), s.FontWeight(s.Bold), s.MaxLines(1)), 18)
+		rightArr := ctx.ShapeText("›", s.Of(s.FontSize(16), s.FontWeight(s.Bold), s.MaxLines(1)), 18)
+		painter.Text(leftArr, cx-54-leftArr.Width/2, midY-leftArr.Height/2, leftCol)
+		painter.Text(rightArr, cx+54-rightArr.Width/2, midY-rightArr.Height/2, rightCol)
 		for i := range 5 {
 			dx := cx + float32(i-2)*16
 			r := float32(3)
 			col := th.TextMuted.Alpha(.38)
 			if i == activeDot {
+				painter.FillPath(new(ui.Path).Circle(dx, midY, 8.2), ringColor.Alpha(.22))
 				r = 4.8
 				col = ringColor
 			}
@@ -1628,11 +1691,13 @@ func drawAppSwitcherHUD(painter *ui.Painter, ctx *ui.Context, rect ui.Rect, th r
 
 	// Bottom row: spatial gesture hint.
 	hintStr := voiceGuideCopy(ctx, "switcherHint")
-	hintCol := th.TextMuted.Alpha(.85)
-	if st.cancelArmed {
-		hintStr = voiceGuideCopy(ctx, "switcherCancel")
-		hintCol = th.DangerText
+	if st.systemMode {
+		hintStr = voiceGuideCopy(ctx, "systemSwitcherHint")
 	}
+	if st.cancelActive || cancelP >= 0.85 {
+		hintStr = voiceGuideCopy(ctx, "switcherCancel")
+	}
+	hintCol := th.TextMuted.Alpha(.85).MixOklab(th.DangerText, cancelP)
 	hintLayout := ctx.ShapeText(hintStr, s.Of(s.FontSize(10.5), s.FontWeight(s.Medium), s.TextAlign(s.Center), s.MaxLines(1)), card.W-20)
 	painter.Text(hintLayout, card.X+(card.W-hintLayout.Width)/2, card.Y+card.H-hintLayout.Height-8, hintCol)
 }
@@ -1691,15 +1756,18 @@ func (a *app) desktopViewport(full bool, stage ui.Reader[ui.Size]) {
 			}
 		})
 		area.Draw(func(p *ui.Painter, r ui.Rect) {
-			if v.bitmap == nil {
-				return
+			if v.bitmap != nil {
+				z := float32(localZoom.Peek())
+				img := r
+				img.X += float32(pan.x) - img.W*(z-1)/2
+				img.Y += float32(pan.y) - img.H*(z-1)/2
+				img.W *= z
+				img.H *= z
+				p.Image(v.bitmap, img, ui.Contain)
 			}
-			z := float32(localZoom.Peek())
-			r.X += float32(pan.x) - r.W*(z-1)/2
-			r.Y += float32(pan.y) - r.H*(z-1)/2
-			r.W *= z
-			r.H *= z
-			p.Image(v.bitmap, r, ui.Contain)
+			if full {
+				a.drawPadAppSwitcherOverlay(p, ctx, r)
+			}
 		})
 		area.OnPinch(func(p ui.Pinch) {
 			v.blockUntil = ctx.Now().Add(300 * time.Millisecond)
@@ -1809,7 +1877,16 @@ func (a *app) desktopViewport(full bool, stage ui.Reader[ui.Size]) {
 func (a *app) fullscreenPad(area ui.Element) {
 	pad := &a.pad
 	ctx := ui.Current()
-	loop := ui.OnFrame(func(frame ui.Frame) bool { return pad.frame(frame.Now) })
+	hudVisible := false
+	loop := ui.OnFrame(func(frame ui.Frame) bool {
+		more := pad.frame(frame.Now)
+		nowVisible := pad.switching || pad.SwitchCancelActive
+		if nowVisible || hudVisible {
+			hudVisible = nowVisible
+			area.Repaint()
+		}
+		return more
+	})
 	a.padLoop = loop
 	ui.OnCleanup(func() {
 		if a.padLoop == loop {
@@ -1824,6 +1901,14 @@ func (a *app) fullscreenPad(area ui.Element) {
 		now := ctx.Now()
 		a.lastActivity = now
 		if !a.hasControl() || a.reconnecting || now.Before(a.suppressUntil) || a.desktop.blockScroll(now) {
+			if e.Kind == ui.PointerRelease || e.Kind == ui.PointerCancel {
+				pad.release(now, true)
+				if hudVisible {
+					hudVisible = false
+					area.Repaint()
+				}
+				loop.Start()
+			}
 			return
 		}
 		pos := point{float64(e.X), float64(e.Y)}
@@ -1841,6 +1926,10 @@ func (a *app) fullscreenPad(area ui.Element) {
 			}
 		case ui.PointerRelease, ui.PointerCancel:
 			pad.release(now, e.Kind == ui.PointerCancel)
+		}
+		if pad.switching || pad.SwitchCancelActive || hudVisible {
+			hudVisible = pad.switching || pad.SwitchCancelActive
+			area.Repaint()
 		}
 		loop.Start()
 	})

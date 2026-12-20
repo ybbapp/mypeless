@@ -214,7 +214,7 @@ export function buildMediaMessage(action) {
 
 export function buildAppSwitchMessage({ id, seq, action, delta } = {}) {
   if (!Number.isInteger(id) || id < 1 || id > APP_SWITCH_MAX_ID) return null;
-  if (!Number.isInteger(seq) || seq < 1) return null;
+  if (!Number.isInteger(seq) || seq < 1 || seq > APP_SWITCH_MAX_ID) return null;
   if (!APP_SWITCH_ACTIONS.has(action)) return null;
   if (action === 'step') {
     if (!Number.isInteger(delta) || delta === 0 || Math.abs(delta) > APP_SWITCH_MAX_DELTA) {
@@ -228,13 +228,14 @@ export function buildAppSwitchMessage({ id, seq, action, delta } = {}) {
 export function parseAppSwitchStateMessage(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   if (raw.type !== 'app-switch-state') return null;
-  const id = typeof raw.id === 'boolean' ? Number.NaN : Number(raw.id);
-  if (!Number.isInteger(id) || id < 1 || id > APP_SWITCH_MAX_ID) return null;
+  if (typeof raw.id !== 'number' || !Number.isInteger(raw.id) || raw.id < 1 || raw.id > APP_SWITCH_MAX_ID) {
+    return null;
+  }
   if (!APP_SWITCH_STATES.has(raw.state)) return null;
-  const code = typeof raw.code === 'string' ? sanitizeMetaLabel(raw.code, 64) : '';
-  return code
-    ? { type: 'app-switch-state', id, state: raw.state, code }
-    : { type: 'app-switch-state', id, state: raw.state };
+  const reason = typeof raw.reason === 'string' ? sanitizeMetaLabel(raw.reason, 64) : '';
+  return reason
+    ? { type: 'app-switch-state', id: raw.id, state: raw.state, reason }
+    : { type: 'app-switch-state', id: raw.id, state: raw.state };
 }
 
 export function createRemoteAppSwitchController({

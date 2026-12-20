@@ -182,6 +182,9 @@ func TestTouchSwitchApps(t *testing.T) {
 	pos := view.bounds("触控板").Center()
 	view.FingerDown(pos)
 	view.Advance(500 * time.Millisecond)
+	if st, ok := view.remote.padAppSwitcherHUDState(); !ok || st.systemMode || len(st.apps) != 2 {
+		t.Fatalf("expected local 3-slot fallback HUD state, got ok=%v st=%+v", ok, st)
+	}
 	pos.X += 48
 	view.FingerMove(pos)
 	view.Frame()
@@ -189,6 +192,150 @@ func TestTouchSwitchApps(t *testing.T) {
 	if view.last().PID != 2 || view.last().Type != "activate-app" {
 		t.Fatal(view.messages)
 	}
+}
+
+func TestTouchSystemAppSwitcherHUDAndUpwardCancel(t *testing.T) {
+	// 1. System mode with populated pad.apps must NEVER report fake local app names,
+	//    tracks step direction/offset, smoothly gradients to rose-red on upward slide,
+	//    and immediately cancels at >= 56px without committing on release.
+	view := render(t, func(remote *app) {
+		remote.prefs.Theme = "dark"
+		remote.pad.apps = []application{
+			{PID: 1, Name: "Finder", Active: true},
+			{PID: 2, Name: "Safari"},
+			{PID: 3, Name: "Terminal"},
+		}
+		remote.pad.ensureSwitcher().keepaliveInterval = 5 * time.Second
+		remote.pad.ensureSwitcher().coalesceWindow = 0
+	})
+	view.Advance(voiceGuideFirstDuration + 50*time.Millisecond)
+	view.remote.receive(event{Type: "remote-state", Enabled: true, Accessibility: true, AppSwitcher: true})
+	view.Frame()
+
+	padRect := view.bounds("触控板")
+	start := padRect.Center()
+	// Sample pixel on the trackpad perimeter border (drawn by drawAppSwitcherHUD).
+	borderSample := func() (r, g, b uint8) {
+		px := view.Image().RGBAAt(int(padRect.X+padRect.W/2), int(padRect.Y+1))
+		return px.R, px.G, px.B
+	}
+
+	view.FingerDown(start)
+	view.Advance(appSwitchHoldDelay + 20*time.Millisecond)
+	if !view.remote.SystemSwitcherActive() {
+		t.Fatal("expected SystemSwitcherActive after 360ms hold")
+	}
+	st, ok := view.remote.padAppSwitcherHUDState()
+	if !ok || !st.systemMode || len(st.apps) != 0 || st.steps != 0 || st.direction != 0 || st.cancelActive {
+		t.Fatalf("system HUD must hide local apps and bind Wave C state: ok=%v st=%+v", ok, st)
+	}
+	if last := view.last(); last.Type != "app-switch" || last.Action != "begin" || last.ID != 1 || last.Seq != 1 {
+		t.Fatalf("expected app-switch begin, got %+v", last)
+	}
+	blueR, _, blueB := borderSample()
+	if blueB <= blueR {
+		t.Fatalf("expected brand-blue HUD perimeter border in active state, got R=%d B=%d", blueR, blueB)
+	}
+
+	// Step right (+1), then left (-2 -> net -1).
+	pos := ui.Point{X: start.X + float32(appSwitchStepPx), Y: start.Y}
+	view.FingerMove(pos)
+	view.Frame()
+	if view.remote.SwitchDirection() != 1 || view.remote.SwitchSteps() != 1 {
+		t.Fatalf("expected right step (+1), got dir=%d steps=%d", view.remote.SwitchDirection(), view.remote.SwitchSteps())
+	}
+	st, ok = view.remote.padAppSwitcherHUDState()
+	if !ok || !st.systemMode || st.direction != 1 || st.steps != 1 || len(st.apps) != 0 {
+		t.Fatalf("unexpected HUD state after right step: ok=%v st=%+v", ok, st)
+	}
+
+	pos.X -= float32(appSwitchStepPx * 2)
+	view.FingerMove(pos)
+	view.Frame()
+	if view.remote.SwitchDirection() != -1 || view.remote.SwitchSteps() != -1 {
+		t.Fatalf("expected left step (-1), got dir=%d steps=%d", view.remote.SwitchDirection(), view.remote.SwitchSteps())
+	}
+
+	// Slide halfway up (~28px): smooth rose-red gradient before cancel threshold.
+	pos.Y = start.Y - float32(appSwitchCancelUpPx/2)
+	view.FingerMove(pos)
+	view.Frame()
+	if view.remote.SwitchCancelActive() || view.remote.SwitchCancelProgress() < 0.45 || view.remote.SwitchCancelProgress() > 0.55 {
+		t.Fatalf("expected halfway cancel progress, active=%v progress=%v", view.remote.SwitchCancelActive(), view.remote.SwitchCancelProgress())
+	}
+	midR, _, _ := borderSample()
+	if midR <= blueR {
+		t.Fatalf("expected smooth upward gradient toward rose-red: midR=%d blueR=%d", midR, blueR)
+	}
+
+	// Slide past >= 56px: immediate wire cancel + full rose-red HUD kept visible until release.
+	pos.Y = start.Y - float32(appSwitchCancelUpPx+4)
+	view.FingerMove(pos)
+	view.Frame()
+	if !view.remote.SwitchCancelActive() || view.remote.SystemSwitcherActive() || view.remote.SwitchCancelProgress() != 1 {
+		t.Fatalf("expected cancel active after 56px up slide: cancel=%v sys=%v progress=%v",
+			view.remote.SwitchCancelActive(), view.remote.SystemSwitcherActive(), view.remote.SwitchCancelProgress())
+	}
+	st, ok = view.remote.padAppSwitcherHUDState()
+	if !ok || !st.systemMode || !st.cancelActive || st.cancelProgress != 1 || len(st.apps) != 0 {
+		t.Fatalf("expected system rose-red cancel HUD while finger remains down: ok=%v st=%+v", ok, st)
+	}
+	cancelR, _, cancelB := borderSample()
+	if cancelR <= cancelB || cancelR <= midR {
+		t.Fatalf("expected full rose-red border in cancel state, got R=%d B=%d (midR=%d)", cancelR, cancelB, midR)
+	}
+	if last := view.last(); last.Type != "app-switch" || last.Action != "cancel" {
+		t.Fatalf("expected immediate wire cancel, got %+v", last)
+	}
+	msgsAtCancel := len(view.snapshot())
+
+	view.FingerUp(pos)
+	view.Frame()
+	if _, ok := view.remote.padAppSwitcherHUDState(); ok || view.remote.SwitchCancelActive() {
+		t.Fatal("expected HUD cleared on FingerUp after upward cancel")
+	}
+	if len(view.snapshot()) != msgsAtCancel {
+		t.Fatalf("expected no commit or activate-app after upward cancel, got %+v", view.snapshot())
+	}
+
+	// 2. System mode with EMPTY pad.apps commits cleanly (begin -> step -> commit).
+	view.remote.pad.apps = nil
+	before := len(view.snapshot())
+	view.FingerDown(start)
+	view.Advance(appSwitchHoldDelay + 20*time.Millisecond)
+	if !view.remote.SystemSwitcherActive() {
+		t.Fatal("system switcher must activate even when pad.apps is empty")
+	}
+	stepPos := ui.Point{X: start.X + float32(appSwitchStepPx), Y: start.Y}
+	view.FingerMove(stepPos)
+	view.Frame()
+	view.FingerUp(stepPos)
+	view.Frame()
+	got := view.snapshot()[before:]
+	if len(got) != 3 ||
+		got[0].Action != "begin" ||
+		got[1].Action != "step" || got[1].Delta != 1 ||
+		got[2].Action != "commit" {
+		t.Fatalf("expected begin -> step(+1) -> commit, got %+v", got)
+	}
+
+	// 3. Remote app-switch-state ended mid-hold clears SystemSwitcherActive and HUD.
+	view.FingerDown(start)
+	view.Advance(appSwitchHoldDelay + 20*time.Millisecond)
+	if !view.remote.SystemSwitcherActive() {
+		t.Fatal("expected active system switcher before remote ended")
+	}
+	activeID := view.last().ID
+	view.remote.receive(event{Type: "app-switch-state", SwitchID: activeID, SwitchState: "ended", Reason: "timeout"})
+	view.Frame()
+	if view.remote.SystemSwitcherActive() {
+		t.Fatal("expected SystemSwitcherActive false after remote ended")
+	}
+	if _, ok := view.remote.padAppSwitcherHUDState(); ok {
+		t.Fatal("expected HUD dismissed after remote ended")
+	}
+	view.FingerUp(start)
+	view.Frame()
 }
 
 func TestToolbars(t *testing.T) {

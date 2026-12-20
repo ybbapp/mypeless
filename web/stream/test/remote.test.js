@@ -530,23 +530,31 @@ test('remote Cmd+Tab app-switch builders, state parser, keepalive, step coalesci
   });
   assert.equal(buildAppSwitchMessage({ id: 0, seq: 1, action: 'begin' }), null);
   assert.equal(buildAppSwitchMessage({ id: 1, seq: 0, action: 'begin' }), null);
+  assert.equal(buildAppSwitchMessage({ id: 1, seq: 0xFFFFFFFF + 1, action: 'begin' }), null);
   assert.equal(buildAppSwitchMessage({ id: 1, seq: 2, action: 'step', delta: 0 }), null);
   assert.equal(buildAppSwitchMessage({ id: 1, seq: 2, action: 'step', delta: APP_SWITCH_MAX_DELTA + 1 }), null);
   assert.equal(buildAppSwitchMessage({ id: 1, seq: 2, action: 'unknown' }), null);
 
-  // Server app-switch-state parser
+  // Server app-switch-state parser (byte-exact match with Go appSwitchStateMessage: type/id/state/reason)
   assert.deepEqual(parseAppSwitchStateMessage({ type: 'app-switch-state', id: 7, state: 'started' }), {
     type: 'app-switch-state',
     id: 7,
     state: 'started',
   });
-  assert.deepEqual(parseAppSwitchStateMessage({ type: 'app-switch-state', id: 7, state: 'error', code: 'permission_required' }), {
+  assert.deepEqual(parseAppSwitchStateMessage({ type: 'app-switch-state', id: 7, state: 'ended', reason: 'committed' }), {
+    type: 'app-switch-state',
+    id: 7,
+    state: 'ended',
+    reason: 'committed',
+  });
+  assert.deepEqual(parseAppSwitchStateMessage({ type: 'app-switch-state', id: 7, state: 'error', reason: 'permission_required' }), {
     type: 'app-switch-state',
     id: 7,
     state: 'error',
-    code: 'permission_required',
+    reason: 'permission_required',
   });
   assert.equal(parseAppSwitchStateMessage({ type: 'app-switch-state', id: 0, state: 'started' }), null);
+  assert.equal(parseAppSwitchStateMessage({ type: 'app-switch-state', id: '7', state: 'started' }), null);
   assert.equal(parseAppSwitchStateMessage({ type: 'app-switch-state', id: 7, state: 'invalid' }), null);
 
   // Fallback when system appSwitcher capability is false
@@ -610,19 +618,19 @@ test('remote Cmd+Tab app-switch builders, state parser, keepalive, step coalesci
   // Server error stops keepalive and triggers onServerError; stale ids are ignored
   sent.length = 0;
   assert.deepEqual(ctrl.begin(), { started: true, mode: 'system', id: 3 });
-  assert.equal(ctrl.handleStateMessage({ type: 'app-switch-state', id: 2, state: 'error' }), false);
+  assert.equal(ctrl.handleStateMessage({ type: 'app-switch-state', id: 2, state: 'error', reason: 'stale' }), false);
   assert.equal(ctrl.isActive(), true);
-  assert.equal(ctrl.handleStateMessage({ type: 'app-switch-state', id: 3, state: 'error', code: 'busy' }), true);
+  assert.equal(ctrl.handleStateMessage({ type: 'app-switch-state', id: 3, state: 'error', reason: 'busy' }), true);
   assert.equal(ctrl.isActive(), false);
   assert.equal(errors.length, 1);
-  assert.equal(errors[0].code, 'busy');
+  assert.equal(errors[0].reason, 'busy');
   context.mock.timers.tick(APP_SWITCH_KEEPALIVE_MS * 3);
   assert.equal(sent.length, 1);
 
   // Server ended stops keepalive cleanly without firing onServerError
   sent.length = 0;
   assert.deepEqual(ctrl.begin(), { started: true, mode: 'system', id: 4 });
-  assert.equal(ctrl.handleStateMessage({ type: 'app-switch-state', id: 4, state: 'ended' }), true);
+  assert.equal(ctrl.handleStateMessage({ type: 'app-switch-state', id: 4, state: 'ended', reason: 'timeout' }), true);
   assert.equal(ctrl.isActive(), false);
   assert.equal(errors.length, 1);
 

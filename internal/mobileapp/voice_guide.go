@@ -206,6 +206,21 @@ func voiceGuideCopy(ctx *ui.Context, key string) string {
 			return "Slide to pick · Release to switch · ↑ Up to cancel"
 		}
 		return "左右滑选应用 · 松手切换 · ↑上滑取消"
+	case "systemSwitcherHint":
+		if en {
+			return "Release to switch · ↑ Up to cancel"
+		}
+		return "松手切换 · ↑上滑取消"
+	case "systemSwitcherReady":
+		if en {
+			return "Active"
+		}
+		return "已打开"
+	case "systemSwitcherCancelled":
+		if en {
+			return "Cancelled"
+		}
+		return "已取消"
 	case "switcherCancel":
 		if en {
 			return "Release to cancel"
