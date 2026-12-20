@@ -12,7 +12,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 
 /**
- * Single 44dp (36dp landscape) mutually exclusive Top Strip state machine:
+ * Single 44dp (38dp landscape) mutually exclusive Top Strip state machine:
  * - Priority 0: secure (collapsed to GONE by IMEKeyboard)
  * - Priority 1: Spacebar trackpad hint (`← 滑动移动光标 →`)
  * - Priority 2: Voice dictation / AI polish active bar
@@ -216,6 +216,12 @@ internal class TopStrip(
     private var activeSlot: Slot = Slot.IDLE
     private var lastDrawerVisualKey: String = ""
 
+    private val bottomHairline = View(ime).apply {
+        setBackgroundColor(keyboard.hairlineColor)
+        isClickable = false
+        isFocusable = false
+    }
+
     init {
         setBackgroundColor(keyboard.deckBg)
         addView(idleBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
@@ -223,6 +229,19 @@ internal class TopStrip(
         addView(expandedHeader, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(voiceBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(trackpadView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(bottomHairline, LayoutParams(LayoutParams.MATCH_PARENT, 1, Gravity.BOTTOM))
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val resolvedHeight = IMELayoutSpec.resolveHeightMeasureSpec(
+            desiredHeightPx = keyboard.topStripHeight,
+            specMode = MeasureSpec.getMode(heightMeasureSpec),
+            specSize = MeasureSpec.getSize(heightMeasureSpec),
+            modeExactly = MeasureSpec.EXACTLY,
+            modeAtMost = MeasureSpec.AT_MOST
+        )
+        super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(resolvedHeight, MeasureSpec.EXACTLY))
+        setMeasuredDimension(measuredWidth, resolvedHeight)
     }
 
     private fun switchSlot(next: Slot) {

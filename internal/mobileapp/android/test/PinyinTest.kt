@@ -8,7 +8,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
-// Compile with Pinyin{Pack,Decoder,Session}.kt, AssocPack.kt, and IMEPackStore.kt, then pass the testdata/ime directory.
+// Compile with Pinyin{Pack,Decoder,Session}.kt, AssocPack.kt, IMEPackStore.kt, and IMELayoutSpec.kt, then pass the testdata/ime directory.
 private fun ByteArray.rehash(): ByteArray {
     fill(0, 64, 96)
     MessageDigest.getInstance("SHA-256").digest(this).copyInto(this, 64)
@@ -492,7 +492,51 @@ private fun testV2Engine(base: PinyinPack, personalPack: PinyinPack) {
     check(multi.decodeEnglish("foo_bar", 10).isEmpty()) // code identifier protected
 }
 
+private fun testLayoutSpec() {
+    // Locked v2 dp dimensions: Portrait 44 + 222 = 266dp (secure 222dp); Landscape 38 + 170 = 208dp (secure 170dp)
+    check(IMELayoutSpec.topStripDp(landscape = false) == 44)
+    check(IMELayoutSpec.bodyDp(landscape = false) == 222)
+    check(IMELayoutSpec.totalDp(landscape = false, secure = false) == 266)
+    check(IMELayoutSpec.totalDp(landscape = false, secure = true) == 222)
+
+    check(IMELayoutSpec.topStripDp(landscape = true) == 38)
+    check(IMELayoutSpec.bodyDp(landscape = true) == 170)
+    check(IMELayoutSpec.totalDp(landscape = true, secure = false) == 208)
+    check(IMELayoutSpec.totalDp(landscape = true, secure = true) == 170)
+
+    // Verify exact pixel decomposition across screen densities (including OnePlus 7 Pro 420dpi = 2.625)
+    for (density in listOf(1.0f, 1.5f, 2.0f, 2.625f, 2.75f, 3.0f, 3.5f)) {
+        for (landscape in listOf(false, true)) {
+            val top = IMELayoutSpec.topStripHeightPx(landscape, density)
+            val body = IMELayoutSpec.bodyHeightPx(landscape, density)
+            val normal = IMELayoutSpec.totalHeightPx(landscape, secure = false, density = density)
+            val secure = IMELayoutSpec.totalHeightPx(landscape, secure = true, density = density)
+            check(normal == top + body) { "density=$density landscape=$landscape: $normal != $top + $body" }
+            check(secure == body) { "density=$density landscape=$landscape: $secure != $body" }
+            check(normal - secure == top) { "density=$density landscape=$landscape: collapse delta != $top" }
+        }
+    }
+
+    // Regression guard: AT_MOST(screenHeight) MUST return locked keyboard height, never full screen height
+    val modeUnspecified = 0
+    val modeExactly = 1 shl 30
+    val modeAtMost = 2 shl 30
+    val op7PortraitPx = IMELayoutSpec.totalHeightPx(landscape = false, secure = false, density = 2.625f)
+    check(op7PortraitPx == 699) { "Expected 699px (116 + 583) at 420dpi, got $op7PortraitPx" }
+    check(IMELayoutSpec.resolveHeightMeasureSpec(op7PortraitPx, modeAtMost, 2203, modeExactly, modeAtMost) == op7PortraitPx)
+    check(IMELayoutSpec.resolveHeightMeasureSpec(op7PortraitPx, modeUnspecified, 0, modeExactly, modeAtMost) == op7PortraitPx)
+    check(IMELayoutSpec.resolveHeightMeasureSpec(op7PortraitPx, modeAtMost, 400, modeExactly, modeAtMost) == 400)
+    check(IMELayoutSpec.resolveHeightMeasureSpec(op7PortraitPx, modeExactly, op7PortraitPx, modeExactly, modeAtMost) == op7PortraitPx)
+
+    // Insets math: wrap-content window (with nav bar below keyboard) vs fullscreen decor window vs defensive clamp
+    check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 762, keyboardTopInWindowPx = 0, keyboardMeasuredHeightPx = 699, expectedHeightPx = 699) == 0)
+    check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 646, keyboardTopInWindowPx = 0, keyboardMeasuredHeightPx = 583, expectedHeightPx = 583) == 0)
+    check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 2203, keyboardTopInWindowPx = 1441, keyboardMeasuredHeightPx = 699, expectedHeightPx = 699) == 1441)
+    check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 2203, keyboardTopInWindowPx = 0, keyboardMeasuredHeightPx = 2203, expectedHeightPx = 699) == 1504)
+}
+
 fun main(args: Array<String>) {
+    testLayoutSpec()
     val dir = File(args.firstOrNull() ?: "testdata/ime")
     val baseFile = File(dir, "base-sample.pack")
     val base = PinyinPack.open(baseFile, false)
