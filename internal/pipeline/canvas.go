@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	defaultCanvasFinalFlushTimeout = 2200 * time.Millisecond
-	maxCanvasFinalFlushTimeout     = 3000 * time.Millisecond
+	defaultCanvasFinalFlushTimeout = canvas.DefaultFinalFlushBudget
+	maxCanvasFinalFlushTimeout     = 6 * time.Second
 	defaultCanvasTickInterval      = 100 * time.Millisecond
 )
 
@@ -73,7 +73,7 @@ func (c *Controller) canvasFlushBudget(snap domain.SubtitleCanvas) time.Duration
 	if base > maxCanvasFinalFlushTimeout {
 		return maxCanvasFinalFlushTimeout
 	}
-	longCount := 0
+	segmentCount := 0
 	for _, seg := range snap.Segments {
 		if seg.State == domain.SegmentDeleted || seg.State == domain.SegmentCommitted {
 			continue
@@ -81,11 +81,11 @@ func (c *Controller) canvasFlushBudget(snap domain.SubtitleCanvas) time.Duration
 		if utf8.RuneCountInString(seg.RawText) >= 45 || utf8.RuneCountInString(seg.DisplayText) >= 45 {
 			return maxCanvasFinalFlushTimeout
 		}
-		if seg.State == domain.SegmentDraft {
-			longCount++
+		if seg.State == domain.SegmentDraft || seg.State == domain.SegmentEdited {
+			segmentCount++
 		}
 	}
-	if longCount >= 3 {
+	if segmentCount >= 3 {
 		return maxCanvasFinalFlushTimeout
 	}
 	return base
@@ -206,7 +206,7 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 					}
 				}
 				if ev.Error != nil && !errors.Is(ev.Error, context.Canceled) {
-					log.Printf("live canvas agent turn: %v", ev.Error)
+					log.Printf("live canvas agent turn failed error_type=%T", ev.Error)
 				}
 			}),
 		)
@@ -416,6 +416,7 @@ func (cs *canvasSession) flushAndCommit(ctx context.Context, finalRaw string) (t
 	}
 	cs.stopTicker()
 
+	started := time.Now()
 	cs.orch.BeginFinal()
 	// Feed final STT transcript so any trailing words spoken right before release are included.
 	if strings.TrimSpace(finalRaw) != "" {
@@ -440,15 +441,17 @@ func (cs *canvasSession) flushAndCommit(ctx context.Context, finalRaw string) (t
 	skipped = cs.isSkipped()
 	text = cs.doc.CommitText()
 	finalSnap = cs.doc.Snapshot()
-	if strings.TrimSpace(text) == "" {
-		text = finalRaw
-	}
 	for _, seg := range finalSnap.Segments {
-		if seg.State == domain.SegmentEdited || (seg.State == domain.SegmentCommitted && seg.DisplayText != seg.RawText) {
+		if seg.State == domain.SegmentDeleted || seg.State == domain.SegmentEdited || (seg.State == domain.SegmentCommitted && seg.DisplayText != seg.RawText) {
 			edited = true
 			break
 		}
 	}
+	if !edited && strings.TrimSpace(text) == "" {
+		text = finalRaw
+	}
+	log.Printf("live canvas final_applied=%t final_timeout=%t elapsed_ms=%d skipped=%t edited=%t",
+		!skipped && flushErr == nil && cs.orch.FinalApplied(), errors.Is(flushErr, context.DeadlineExceeded), time.Since(started).Milliseconds(), skipped, edited)
 	cs.stateMu.Lock()
 	driver = cs.driver
 	if driver == "" {

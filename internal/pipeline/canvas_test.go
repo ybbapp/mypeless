@@ -421,3 +421,76 @@ func TestLiveCanvasCancelSkipsVocabLearning(t *testing.T) {
 	case <-time.After(80 * time.Millisecond):
 	}
 }
+
+func TestCanvasFinalBudget(t *testing.T) {
+	ctrl := &Controller{}
+	snap := domain.SubtitleCanvas{Segments: []domain.SubtitleSegment{{State: domain.SegmentDraft}}}
+	if got := ctrl.canvasFlushBudget(snap); got != 4500*time.Millisecond {
+		t.Fatal(got)
+	}
+	snap.Segments[0].RawText = strings.Repeat("字", 45)
+	if got := ctrl.canvasFlushBudget(snap); got != 6*time.Second {
+		t.Fatal(got)
+	}
+	snap.Segments[0].RawText = "短句"
+	snap.Segments = append(snap.Segments, domain.SubtitleSegment{State: domain.SegmentEdited}, domain.SubtitleSegment{State: domain.SegmentDraft})
+	if got := ctrl.canvasFlushBudget(snap); got != 6*time.Second {
+		t.Fatal(got)
+	}
+}
+
+func TestCanvasDeleteOnlyIsEdited(t *testing.T) {
+	doc := canvas.NewSubtitleDocument("delete", nil)
+	orch := canvas.NewOrchestrator(doc, func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+		return &fakeCanvasDriverSession{runTurn: func(ctx context.Context, turn canvas.DeltaTurn, tool canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+			id := turn.Segments[0].ID
+			args, _ := json.Marshal(map[string]any{"ops": []canvas.PatchOp{{Op: "delete", SegID: id}}})
+			if _, ok := tool(ctx, "subtitle_patch", args); !ok {
+				return canvas.TurnMeta{}, errors.New("delete failed")
+			}
+			return canvas.TurnMeta{PatchedSegIDs: []string{id}}, nil
+		}}, nil
+	})
+	defer orch.Close()
+	cs := canvasSession{ctrl: &Controller{now: time.Now}, doc: doc, orch: orch, feed: canvas.NewFeedPolicy(doc, canvas.FeedConfig{}, nil)}
+	text, _, _, edited, _, err := cs.flushAndCommit(t.Context(), "刚刚识别成功率很低。撤销上一句")
+	if err != nil || !edited || text != "" {
+		t.Fatalf("edited=%t text=%q err=%v", edited, text, err)
+	}
+}
+
+func TestCanvasFinalTimeoutAfterLiveEdit(t *testing.T) {
+	edited := make(chan struct{}, 1)
+	factory := func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+		return &fakeCanvasDriverSession{runTurn: func(ctx context.Context, turn canvas.DeltaTurn, tool canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+			if turn.Final {
+				<-ctx.Done()
+				return canvas.TurnMeta{}, ctx.Err()
+			}
+			revised := "已经改过的句子。"
+			args, _ := json.Marshal(map[string]any{"ops": []canvas.PatchOp{{Op: "replace", SegID: turn.Segments[0].ID, DisplayText: &revised}}})
+			if _, ok := tool(ctx, "subtitle_patch", args); ok {
+				edited <- struct{}{}
+			}
+			return canvas.TurnMeta{}, nil
+		}}, nil
+	}
+	ctrl, sub, emit := canvasTestFixture(t, factory, nil, &fakeNative{}, nil, nil)
+	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	emit("现在要修改的第一个句子。")
+	awaitValue(t, edited)
+	if err := ctrl.StopRecording(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	awaitPhase(t, sub, domain.CapsuleSuccess)
+	page, err := ctrl.SearchHistory(t.Context(), domain.HistoryQuery{})
+	if err != nil || len(page.Entries) != 1 {
+		t.Fatalf("history=%v err=%v", page, err)
+	}
+	entry := page.Entries[0]
+	if entry.PolishStatus != domain.PolishFailed || entry.PolishMessage.Key != "history.polishReason.timeout" || entry.ProcessedText != "已经改过的句子。" {
+		t.Fatal(entry)
+	}
+}

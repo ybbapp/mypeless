@@ -711,12 +711,17 @@ func isTruncatedDraft(prev, next, kind, reason string) bool {
 		return false
 	}
 	// Legitimate self-corrections or explicit redo reasons may shrink a sentence significantly.
-	if kind == "correction" || kind == "delete" {
+	if kind == "correction" || kind == "delete" || kind == "self_edit" {
 		return false
 	}
 	lowerReason := strings.ToLower(reason)
-	if strings.Contains(reason, "重说") || strings.Contains(reason, "改口") || strings.Contains(reason, "重复") || strings.Contains(lowerReason, "scratch that") || strings.Contains(lowerReason, "self-correct") {
-		return false
+	for _, marker := range []string{
+		"重说", "改口", "重复", "删除", "删掉", "去掉", "清除", "撤销", "自纠",
+		"scratch that", "self-correct", "remove", "delete", "drop", "self_edit", "self-edit", "undo",
+	} {
+		if strings.Contains(lowerReason, marker) {
+			return false
+		}
 	}
 	return true
 }

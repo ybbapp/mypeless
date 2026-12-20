@@ -896,3 +896,76 @@ func TestFinalPassUsesWholeCurrentDraft(t *testing.T) {
 		t.Fatal("missing final protocol")
 	}
 }
+
+func TestSpokenSelfEdit(t *testing.T) {
+	for _, want := range []string{"Never answer questions", "口头自纠", "撤销上一句", "重新整理成列表", "delete the target once", "remove ALL repeated commands", "自然标点断句"} {
+		if !strings.Contains(BaseInstructions(), want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	const raw = "刚刚这个语音输入的识别成功率很低优化了一下，看看现在这个识别的能力到底是什么样的帮我把前面的那个语音识别成功率很低去掉帮我把前面那一段的语音识别成功率删掉语音识别成功率"
+	const revised = "优化了一下，看看现在识别能力怎么样。"
+	for _, reason := range []string{"删除", "删掉", "去掉", "清除", "撤销", "自纠", "Remove", "delete", "drop", "self_edit", "self-edit", "undo"} {
+		doc := NewSubtitleDocument("edit", nil)
+		seg := doc.AddDraft(raw, false)
+		result := doc.ApplyPatch(PatchRequest{Epoch: doc.Epoch(), Ops: []PatchOp{{SegID: seg.ID, Op: "replace", Kind: "polish", Reason: reason, DisplayText: strPtr(revised)}}})
+		if !result.OK || doc.CommitText() != revised {
+			t.Errorf("%s: %+v", reason, result)
+		}
+	}
+	for _, kind := range []string{"correction", "delete", "self_edit"} {
+		if isTruncatedDraft(raw, revised, kind, "") {
+			t.Errorf("rejected %s", kind)
+		}
+	}
+}
+
+func TestBeginFinalPreemptsLiveTurn(t *testing.T) {
+	doc := NewSubtitleDocument("preempt", nil)
+	started := make(chan struct{})
+	cancelled := make(chan struct{})
+	orch := NewOrchestrator(doc, func(context.Context, SessionInit) (DriverSession, error) {
+		return &scriptedFakeSession{run: func(ctx context.Context, turn DeltaTurn, tool ToolCallHandler) (TurnMeta, error) {
+			if !turn.Final {
+				close(started)
+				<-ctx.Done()
+				close(cancelled)
+				// Simulate a driver unwinding for longer than the final budget.
+				time.Sleep(150 * time.Millisecond)
+				return TurnMeta{}, ctx.Err()
+			}
+			if len(turn.Segments) != 2 {
+				return TurnMeta{}, errors.New("incomplete draft")
+			}
+			first, last := turn.Segments[0].ID, turn.Segments[1].ID
+			args := marshalToolJSON(map[string]any{"ops": []PatchOp{
+				{SegID: first, Op: "replace", DisplayText: strPtr("优化了一下。"), Kind: "self_edit"},
+				{SegID: last, Op: "delete"},
+			}})
+			if _, ok := tool(ctx, "subtitle_patch", args); !ok {
+				return TurnMeta{}, errors.New("patch failed")
+			}
+			return TurnMeta{PatchedSegIDs: []string{first, last}}, nil
+		}}, nil
+	})
+	defer orch.Close()
+	orch.Enqueue(doc.AddDraft("识别成功率很低，优化了一下", false).ID)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("missing live turn")
+	}
+	orch.BeginFinal()
+	select {
+	case <-cancelled:
+	case <-time.After(time.Second):
+		t.Fatal("live turn still running before Flush")
+	}
+	doc.AddDraft("把前面的识别成功率很低去掉", false)
+	if err := orch.Flush(t.Context(), 100*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if !orch.FinalApplied() || doc.CommitText() != "优化了一下。" {
+		t.Fatal(doc.Snapshot())
+	}
+}

@@ -804,13 +804,10 @@ func (c *Controller) runDictationPipeline(
 		}
 		c.mu.Unlock()
 
-		committedText, finalSnap, skipped, edited, driver, flushErr := rec.canvas.flushAndCommit(flushCtx, rawText)
+		committedText, finalSnap, skipped, _, driver, flushErr := rec.canvas.flushAndCommit(flushCtx, rawText)
 		flushCancel()
 		canvasLearnSnap = finalSnap
 		processedText = strings.TrimSpace(committedText)
-		if processedText == "" {
-			processedText = rawText
-		}
 
 		c.mu.Lock()
 		if !skipped {
@@ -835,17 +832,7 @@ func (c *Controller) runDictationPipeline(
 		case skipped:
 			polishSuccessKey = "capsule.polishSkipped"
 			polishStatus = domain.PolishSkipped
-		case edited:
-			polishStatus = domain.PolishDone
-			if driver != "" {
-				llmProvider = driver
-			} else {
-				llmProvider = settings.LLM.Provider
-			}
-			sceneID = resolvedScene.ID
-			sceneName = resolvedScene.Name
-		case flushErr != nil && !errors.Is(flushErr, context.Canceled):
-			log.Printf("live canvas flush fallback: %v", flushErr)
+		case flushErr != nil:
 			polishStatus = domain.PolishFailed
 			polishMessage = domain.Message{Key: mapPolishErrorKey(flushErr)}
 		default:
@@ -944,7 +931,7 @@ func (c *Controller) runDictationPipeline(
 	if isCancelled() {
 		return
 	}
-	if settings.AutoInject {
+	if settings.AutoInject && processedText != "" {
 		if !setPhase(domain.CapsuleInjecting, "capsule.injecting") {
 			return
 		}
