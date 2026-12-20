@@ -164,7 +164,7 @@ func Resolve(app domain.ActiveAppContext, defaultSceneID string, scenes []domain
 	}
 
 	targetSceneID := defaultSceneID
-	if matched == nil && (defaultSceneID == "" || defaultSceneID == string(domain.ScenePolish)) && (len(adapt) == 0 || adapt[0]) {
+	if (defaultSceneID == "" || defaultSceneID == string(domain.ScenePolish)) && (len(adapt) == 0 || adapt[0]) {
 		targetSceneID = string(Classify(app))
 	}
 	if matched != nil {
@@ -174,21 +174,22 @@ func Resolve(app domain.ActiveAppContext, defaultSceneID string, scenes []domain
 		}
 	}
 
-	if s, ok := findScene(targetSceneID, scenes); ok {
+	if s, ok := Lookup(targetSceneID, scenes); ok {
 		return s, extraInstructions
 	}
 	if targetSceneID != defaultSceneID {
-		if s, ok := findScene(defaultSceneID, scenes); ok {
+		if s, ok := Lookup(defaultSceneID, scenes); ok {
 			return s, extraInstructions
 		}
 	}
-	if s, ok := findScene(string(domain.ScenePolish), scenes); ok {
+	if s, ok := Lookup(string(domain.ScenePolish), scenes); ok {
 		return s, extraInstructions
 	}
 	return DefaultScene(), extraInstructions
 }
 
-func findScene(id string, scenes []domain.Scene) (domain.Scene, bool) {
+// Lookup resolves registered IDs before trying built-in aliases.
+func Lookup(id string, scenes []domain.Scene) (domain.Scene, bool) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return domain.Scene{}, false
@@ -197,6 +198,10 @@ func findScene(id string, scenes []domain.Scene) (domain.Scene, bool) {
 		if s.ID == id {
 			return s, true
 		}
+	}
+	switch strings.ToLower(id) {
+	case "dev_agent", "technical", "dev", "coding", "engineering":
+		return Lookup(string(domain.SceneCodeComment), scenes)
 	}
 	return BuiltinByID(id)
 }

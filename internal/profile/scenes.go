@@ -171,9 +171,8 @@ func (store *Store) ResolvePolishStructured(app domain.ActiveAppContext, default
 		if best > 1 {
 			extra = ""
 			res.Extra = ""
-			if chosen.scene != "" {
-				scene, _ = scenes.Resolve(app, chosen.scene, builtinScenes, nil, false)
-				res.Scene = scene
+			if override, ok := scenes.Lookup(chosen.scene, builtinScenes); ok {
+				res.Scene = override
 			}
 		}
 		extra = strings.TrimSpace(extra + "\n\n" + chosen.body)
