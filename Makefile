@@ -97,11 +97,13 @@ release: ## Build and publish GitHub Release (macOS + Windows + optional Android
 	./scripts/release-macos-github.sh
 
 .PHONY: ime-fetch ime-build ime-check
-IME_FLAGS = $(if $(IME_INPUT),--input "$(IME_INPUT)") $(if $(IME_DIST),--out "$(IME_DIST)")
-ime-fetch: ## Cache and verify the locked AOSP dictionary
+IME_FLAGS = $(if $(IME_SOURCE),--source="$(IME_SOURCE)") \
+	$(if $(filter 1 true,$(IME_NO_ASSOC)),--no-assoc) $(if $(IME_DOMAIN_URL),--domain-url "$(IME_DOMAIN_URL)") \
+	$(if $(IME_INPUT),--input "$(IME_INPUT)") $(if $(IME_DIST),--out "$(IME_DIST)")
+ime-fetch: ## Cache and verify the locked IME sources
 	$(GO_ENV) go run ./cmd/ime-dict-build --fetch $(IME_FLAGS)
 
-ime-build: ## Generate MPY1 and desktop readings (optional IME_INPUT and IME_DIST)
+ime-build: ## Generate bilingual MPY1, MPA1 and desktop readings (optional IME_INPUT and IME_DIST)
 	$(GO_ENV) go run ./cmd/ime-dict-build $(IME_FLAGS)
 
 ime-check: ## Build twice, compare bytes and check dictionary lookups

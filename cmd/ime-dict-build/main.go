@@ -9,9 +9,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/imepack"
@@ -20,6 +23,7 @@ import (
 const vendorDir = "third_party/aosp-pinyinime"
 
 func digest(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
+
 func publish(dir, name string, data []byte) error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
@@ -95,6 +99,9 @@ func run() error {
 	only := flag.Bool("fetch", false, "only cache the source")
 	check := flag.Bool("check", false, "repeat compilation and verify")
 	out := flag.String("out", os.Getenv("IME_DIST"), "absolute output directory")
+	source := flag.String("source", "modern", "modern or aosp")
+	noAssoc := flag.Bool("no-assoc", false, "omit the independent LGPL model")
+	host := flag.String("domain-url", "https://github.com/ybbapp/mypeless/releases/download/ime-domains", "HTTPS directory for hosted domain packs")
 	flag.Parse()
 	cache, err := os.UserCacheDir()
 	if err != nil {
@@ -102,23 +109,56 @@ func run() error {
 	}
 	cache = filepath.Join(cache, "mypeless", "ime")
 	if *out == "" {
-		*out = filepath.Join(cache, "v1")
+		*out = filepath.Join(cache, "v2")
+		if *source == "aosp" {
+			*out = filepath.Join(cache, "v1")
+		}
 	}
 	if !filepath.IsAbs(*out) {
 		return errors.New("IME_DIST must be absolute")
 	}
 	data, err := fetch(cache, *input)
-	if err != nil || *only {
+	if err != nil {
 		return err
 	}
-	files, err := compile(data)
+	build := compile
+	dirs := []string{"tech-glossary", "wanxiang"}
+	switch *source {
+	case "aosp":
+		dirs = nil
+	case "modern":
+		src := sources{}
+		if err = src.load(cache, "wanxiang"); err != nil {
+			return err
+		}
+		if !*noAssoc {
+			if err = src.load(cache, "libime-lm"); err != nil {
+				return fmt.Errorf("model fetch (use --no-assoc to skip): %w", err)
+			}
+			dirs = append(dirs, "libime-lm")
+		}
+		src["terms"], err = os.ReadFile("third_party/tech-glossary/terms.tsv")
+		if err != nil {
+			return err
+		}
+		build = func(data []byte) (map[string][]byte, error) { return src.build(data, *host) }
+	default:
+		return fmt.Errorf("unknown source %q", *source)
+	}
+	if *only {
+		return nil
+	}
+	files, err := build(data)
 	if err != nil {
 		return err
 	}
 	if *check {
-		again, err := compile(data)
+		again, err := build(data)
 		if err != nil {
 			return err
+		}
+		if len(again) != len(files) {
+			return errors.New("unstable file set")
 		}
 		for name, b := range files {
 			if !bytes.Equal(b, again[name]) {
@@ -132,10 +172,14 @@ func run() error {
 	}
 	decoder := imepack.Decoder{Base: pack}
 	if *check {
-		if len(pack.Words) != 64406 || bytes.Count(files["readings.tsv"], []byte{'\n'}) != 65105 {
-			return errors.New("unexpected AOSP dictionary size")
+		if *source == "aosp" {
+			if len(pack.Words) != 64406 || bytes.Count(files["readings.tsv"], []byte{10}) != 65105 {
+				return errors.New("unexpected AOSP dictionary size")
+			}
+		} else if err = checkModern(files, decoder); err != nil {
+			return err
 		}
-		fmt.Printf("%d words, 65105 rows, SHA-256 %s\n", len(pack.Words), digest(files["base-zh.pack"]))
+		fmt.Printf("double build identical: %d words, SHA-256 %s\n", len(pack.Words), digest(files["base-zh.pack"]))
 		if err := checkRanking(decoder); err != nil {
 			return err
 		}
@@ -146,13 +190,49 @@ func run() error {
 			return err
 		}
 	}
-	for _, name := range []string{"NOTICE", "LICENSE", "CHANGES", "lock.json", "base-zh.pack", "readings.tsv", "manifest.json"} {
+	for _, dir := range dirs {
+		entries, e := os.ReadDir(filepath.Join("third_party", dir))
+		if e != nil {
+			return e
+		}
+		for _, entry := range entries {
+			if entry.Name() == "terms.tsv" {
+				continue
+			}
+			name := dir + "-" + entry.Name()
+			files[name], err = os.ReadFile(filepath.Join("third_party", dir, entry.Name()))
+			if err != nil {
+				return err
+			}
+		}
+	}
+	// Keep existing packaging scripts that copy only NOTICE and LICENSE complete.
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		if strings.HasSuffix(name, "-NOTICE") {
+			files["NOTICE"] = append(append(files["NOTICE"], 10), files[name]...)
+		}
+		if strings.HasSuffix(name, "-LICENSE") || strings.HasSuffix(name, "-MIT") || strings.HasSuffix(name, "-CC0") {
+			files["LICENSE"] = append(append(files["LICENSE"], 10), files[name]...)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		if name == "manifest.json" {
+			continue
+		}
 		if err = publish(*out, name, files[name]); err != nil {
 			return err
 		}
 		fmt.Println(filepath.Join(*out, name), len(files[name]))
 	}
-	return nil
+	for _, name := range []string{"assoc-zh.pack", "base-en.pack", "pack-tech-ai-dev.pack", "pack-tech-semi-ee.pack", "domains-manifest.json"} {
+		if files[name] == nil {
+			if err = os.Remove(filepath.Join(*out, name)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
+	fmt.Println(filepath.Join(*out, "manifest.json"), len(files["manifest.json"]))
+	return publish(*out, "manifest.json", files["manifest.json"])
 }
 
 func main() {

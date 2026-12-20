@@ -1,0 +1,8 @@
+assoc-zh.pack only. Copyright 2022–2026 CSSlayer and libime contributors.
+LGPL-2.1-or-later. See https://github.com/fcitx/libime/blob/edca63e/REUSE.toml
+Mypeless (2026-12-21) extracted, filtered, reranked and quantized bigrams.
+Corresponding editable source: https://download.fcitx-im.org/data/lm_sc.arpa-20260629.tar.zst
+Distribute that source and the matching cmd/ime-dict-build, internal/imepack,
+Makefile and third_party inputs alongside the independent MPA1 derivative.
+Rebuild with make ime-build. Replace assoc-zh.pack by filename, or omit it
+with make ime-build IME_NO_ASSOC=1. MPY1 and TSV contain no model data.

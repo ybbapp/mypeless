@@ -1,0 +1,87 @@
+# domain scope text [syllables]. English keys fold case and omit spaces.
+common	base	微信	wei xin
+common	base	抖音	dou yin
+common	base	小红书	xiao hong shu
+common	base	北京大学	bei jing da xue
+common	base	你好	ni hao
+common	base	北京	bei jing
+common	base	iPhone
+tech-ai-dev	base	GitHub
+tech-ai-dev	base	Docker
+tech-ai-dev	base	Kubernetes
+tech-ai-dev	base	OpenAI
+tech-ai-dev	base	ChatGPT
+tech-ai-dev	base	LLM
+tech-ai-dev	base	CUDA
+tech-ai-dev	base	KV Cache
+tech-ai-dev	base	LoRA
+tech-ai-dev	base	RAG
+tech-ai-dev	base	MoE
+tech-ai-dev	base	AI
+tech-ai-dev	base	AI模型	ai mo xing
+tech-ai-dev	base	大语言模型	da yu yan mo xing
+tech-ai-dev	base	拉取请求	la qu qing qiu
+tech-ai-dev	base	算力	suan li
+tech-ai-dev	base	大模型	da mo xing
+tech-ai-dev	base	多模态	duo mo tai
+tech-ai-dev	base	编译器	bian yi qi
+tech-ai-dev	extra	检索增强生成	jian suo zeng qiang sheng cheng
+tech-ai-dev	extra	混合专家模型	hun he zhuan jia mo xing
+tech-ai-dev	extra	注意力机制	zhu yi li ji zhi
+tech-ai-dev	extra	上下文窗口	shang xia wen chuang kou
+tech-ai-dev	extra	向量数据库	xiang liang shu ju ku
+tech-ai-dev	extra	低秩适配	di zhi shi pei
+tech-ai-dev	extra	推理引擎	tui li yin qing
+tech-ai-dev	extra	梯度下降	ti du xia jiang
+tech-ai-dev	extra	提示词工程	ti shi ci gong cheng
+tech-ai-dev	extra	合并请求	he bing qing qiu
+tech-ai-dev	extra	持续集成	chi xu ji cheng
+tech-ai-dev	extra	容器编排	rong qi bian pai
+tech-ai-dev	extra	代码审查	dai ma shen cha
+tech-ai-dev	extra	滚动更新	gun dong geng xin
+tech-ai-dev	extra	服务网格	fu wu wang ge
+tech-ai-dev	extra	Pod
+tech-ai-dev	extra	PyTorch
+tech-ai-dev	extra	TensorFlow
+tech-ai-dev	extra	Transformer
+tech-ai-dev	extra	Rust
+tech-ai-dev	extra	TypeScript
+tech-ai-dev	extra	Python
+tech-ai-dev	extra	Go语言	go yu yan
+tech-semi-ee	base	CoWoS
+tech-semi-ee	base	HBM
+tech-semi-ee	base	EUV
+tech-semi-ee	base	FinFET
+tech-semi-ee	base	GAA
+tech-semi-ee	base	MOSFET
+tech-semi-ee	base	PCB
+tech-semi-ee	base	BGA
+tech-semi-ee	base	流片	liu pian
+tech-semi-ee	base	光刻胶	guang ke jiao
+tech-semi-ee	base	蚀刻	shi ke
+tech-semi-ee	base	先进封装	xian jin feng zhuang
+tech-semi-ee	base	晶圆	jing yuan
+tech-semi-ee	base	芯片	xin pian
+tech-semi-ee	base	半导体	ban dao ti
+tech-semi-ee	extra	场效应管	chang xiao ying guan
+tech-semi-ee	extra	阻抗匹配	zu kang pi pei
+tech-semi-ee	extra	去耦电容	qu ou dian rong
+tech-semi-ee	extra	运算放大器	yun suan fang da qi
+tech-semi-ee	extra	良率	liang lv
+tech-semi-ee	extra	光刻机	guang ke ji
+tech-semi-ee	extra	极紫外光刻	ji zi wai guang ke
+tech-semi-ee	extra	鳍式晶体管	qi shi jing ti guan
+tech-semi-ee	extra	环绕栅极	huan rao shan ji
+tech-semi-ee	extra	高带宽内存	gao dai kuan nei cun
+tech-semi-ee	extra	硅通孔	gui tong kong
+tech-semi-ee	extra	芯粒	xin li
+tech-semi-ee	extra	印制电路板	yin zhi dian lu ban
+tech-semi-ee	extra	数模转换器	shu mo zhuan huan qi
+tech-semi-ee	extra	时序收敛	shi xu shou lian
+tech-semi-ee	extra	RTL
+tech-semi-ee	extra	SoC
+tech-semi-ee	extra	SPI
+tech-semi-ee	extra	Chiplet
+tech-semi-ee	extra	FPGA
+tech-semi-ee	extra	RISC-V	risc v
+tech-semi-ee	extra	Verilog
