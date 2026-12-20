@@ -411,8 +411,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         preview.textContainerInset = UIEdgeInsets(top: 10, left: 12, bottom: 12, right: 10)
         preview.textContainer.lineFragmentPadding = 0
         preview.textContainer.widthTracksTextView = true
-        preview.contentInsetAdjustmentBehavior = .never
-        preview.insetsLayoutMarginsFromSafeArea = false
+        preview.scrollsToTop = false
+        preview.disableKeyboardScrollEdgeEffects()
         preview.setContentHuggingPriority(UILayoutPriority(rawValue: 1), for: .vertical)
         preview.setContentCompressionResistancePriority(UILayoutPriority(rawValue: 1), for: .vertical)
         preview.font = .systemFont(ofSize: 16, weight: .regular)

@@ -39,9 +39,27 @@ private final class CandidateChip: UIButton {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let vInset: CGFloat = bounds.height > 36 ? 5 : 2
+        let vInset: CGFloat = bounds.height > 36 ? 5 : (bounds.height > 26 ? 2 : 1.5)
         pill.frame = bounds.insetBy(dx: 3, dy: vInset)
         textLabel.frame = bounds.insetBy(dx: 8, dy: 0)
+    }
+}
+
+extension UIScrollView {
+    // Disables iOS 26+ Liquid Glass automatic scroll edge effects (UIScrollEdgeEffect)
+    // and safe-area inset adjustments so compact keyboard scroll views stay crisp.
+    func disableKeyboardScrollEdgeEffects() {
+        contentInsetAdjustmentBehavior = .never
+        automaticallyAdjustsScrollIndicatorInsets = false
+        insetsLayoutMarginsFromSafeArea = false
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            topEdgeEffect.isHidden = true
+            bottomEdgeEffect.isHidden = true
+            leftEdgeEffect.isHidden = true
+            rightEdgeEffect.isHidden = true
+        }
+        #endif
     }
 }
 
@@ -100,7 +118,13 @@ final class CandidateBar: UIView {
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.showsVerticalScrollIndicator = false
         scrollView.alwaysBounceHorizontal = true
+        scrollView.alwaysBounceVertical = false
+        scrollView.scrollsToTop = false
         scrollView.delaysContentTouches = false
+        scrollView.disableKeyboardScrollEdgeEffects()
+        if #available(iOS 17.4, *) {
+            scrollView.bouncesVertically = false
+        }
         scrollView.contentInset = UIEdgeInsets(top: 0, left: 4, bottom: 0, right: 16)
         addSubview(scrollView)
 
@@ -137,6 +161,13 @@ final class CandidateBar: UIView {
     private func updateFadeColors() {
         let bg = Palette.canvas.resolvedColor(with: traitCollection)
         fadeLayer.colors = [bg.withAlphaComponent(0).cgColor, bg.cgColor]
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            updateFadeColors()
+        }
     }
 
     override func traitCollectionDidChange(_ previous: UITraitCollection?) {
@@ -192,7 +223,7 @@ final class CandidateBar: UIView {
         refreshPreedit()
         rebuildChips()
         if genChanged && !isStale {
-            scrollView.setContentOffset(.zero, animated: false)
+            scrollView.setContentOffset(CGPoint(x: -scrollView.contentInset.left, y: 0), animated: false)
         }
         setNeedsLayout()
     }
@@ -314,13 +345,14 @@ final class CandidateBar: UIView {
             return
         }
 
-        let preeditH: CGFloat = isComposing ? (compact ? 11 : 13) : 0
+        let preeditY: CGFloat = compact ? 0.5 : 1
+        let preeditH: CGFloat = isComposing ? (compact ? 11.5 : 13) : 0
         if isComposing {
-            composition.frame = CGRect(x: 10, y: 1, width: max(0, areaW - 14), height: preeditH)
+            composition.frame = CGRect(x: 10, y: preeditY, width: max(0, areaW - 14), height: preeditH)
         }
 
-        let rowY = preeditH
-        let rowH = max(0, height - preeditH)
+        let rowY: CGFloat = isComposing ? (preeditY + preeditH) : 0
+        let rowH = max(0, height - rowY)
         scrollView.frame = CGRect(x: contentLeftX, y: rowY, width: areaW, height: rowH)
 
         var x: CGFloat = 0
@@ -348,13 +380,16 @@ final class CandidateBar: UIView {
         fadeMaskView.isHidden = !showFade
         if showFade {
             fadeMaskView.frame = CGRect(x: rightEdge - fadeW, y: rowY, width: fadeW, height: rowH)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             fadeLayer.frame = fadeMaskView.bounds
+            CATransaction.commit()
         }
     }
 
     private static func preeditText(selected: String, raw: String, limit: Bool,
                                     expanded: Bool, compact: Bool) -> NSAttributedString {
-        let fontSize: CGFloat = expanded ? (compact ? 14 : 15) : (compact ? 10.5 : 11.5)
+        let fontSize: CGFloat = expanded ? (compact ? 14 : 15) : (compact ? 10 : 11)
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byTruncatingHead
         if limit {
