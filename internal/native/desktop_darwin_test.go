@@ -1,8 +1,11 @@
 package native
 
 import (
+	"errors"
+	"slices"
 	"testing"
 
+	"github.com/ebitengine/purego/objc"
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
@@ -94,5 +97,60 @@ func TestPostKeyTagsEventsWithSelfInjectedMarker(t *testing.T) {
 	}
 	if len(posted) != 2 || posted[0] != 101 || posted[1] != 102 {
 		t.Fatalf("posted = %v, want [101 102]", posted)
+	}
+}
+
+func TestPeekActiveAppPreservesSavedFocus(t *testing.T) {
+	if _, err := loadMacAPI(); err != nil {
+		t.Fatal(err)
+	}
+	var nextHandle uintptr = 0x1000
+	var released []uintptr
+	saved := appFocus{
+		pid:        4242,
+		window:     0x100,
+		element:    0x200,
+		selection:  axRange{location: 3, length: 2},
+		knownRange: true,
+		token:      "saved-7",
+	}
+	d := &macDesktop{
+		focus: &focusState{saved: saved, sequence: 7},
+		api: &macAPI{
+			axTrusted:   func() bool { return true },
+			axCreateApp: func(int32) uintptr { nextHandle++; return nextHandle },
+			axTimeout:   func(uintptr, float32) int32 { return 0 },
+			axCopy: func(_ uintptr, _ objc.ID, out *uintptr) int32 {
+				nextHandle++
+				*out = nextHandle
+				return 0
+			},
+			equal:   func(a, b uintptr) bool { return a == b },
+			release: func(ref uintptr) { released = append(released, ref) },
+		},
+	}
+	b := &bridge{platform: func() (desktop, error) { return d, nil }}
+
+	for i := range 2 {
+		got, err := b.PeekActiveApp(t.Context())
+		if errors.Is(err, domain.ErrNotFound) {
+			t.Skip("no frontmost macOS application in this environment")
+		}
+		if err != nil {
+			t.Fatalf("PeekActiveApp #%d error: %v", i+1, err)
+		}
+		if got.TargetToken != "" {
+			t.Fatalf("PeekActiveApp #%d unexpectedly returned token %q for unrelated focus", i+1, got.TargetToken)
+		}
+	}
+
+	if d.focus.saved != saved || d.focus.sequence != 7 {
+		t.Fatalf("saved focus mutated: got saved=%+v seq=%d, want saved=%+v seq=7", d.focus.saved, d.focus.sequence, saved)
+	}
+	if slices.Contains(released, saved.element) || slices.Contains(released, saved.window) {
+		t.Fatalf("PeekActiveApp released saved focus handles: %v", released)
+	}
+	if len(released) != 6 {
+		t.Fatalf("expected 6 temporary AX handles released across 2 peeks, got %d (%v)", len(released), released)
 	}
 }

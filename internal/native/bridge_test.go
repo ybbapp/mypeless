@@ -16,9 +16,10 @@ import (
 
 type fakeDesktop struct {
 	desktop
-	app          domain.ActiveAppContext
-	access       domain.PermissionState
-	prepared     []domain.InjectionMode
+	app             domain.ActiveAppContext
+	access          domain.PermissionState
+	activeCaptures  []bool
+	prepared        []domain.InjectionMode
 	typed        [][]uint16
 	failTypeAt   int
 	pastes       int
@@ -32,7 +33,10 @@ type fakeDesktop struct {
 	transientWrites []bool
 }
 
-func (f *fakeDesktop) activeApp(bool) (domain.ActiveAppContext, error)     { return f.app, nil }
+func (f *fakeDesktop) activeApp(capture bool) (domain.ActiveAppContext, error) {
+	f.activeCaptures = append(f.activeCaptures, capture)
+	return f.app, nil
+}
 func (f *fakeDesktop) permission(domain.Permission) domain.PermissionState { return f.access }
 
 func (f *fakeDesktop) prepare(req domain.InjectionRequest) error {
@@ -303,5 +307,25 @@ func TestClipboardOnlyDoesNotRequireAccessibility(t *testing.T) {
 	if err != nil || res.Status != domain.OutputCopied || f.clip != "keep on clipboard" || f.restoreCalls != 0 || f.pastes != 0 ||
 		!slices.Equal(f.transientWrites, []bool{false}) {
 		t.Fatalf("result = %+v, err = %v, clipboard = %q, transient = %v", res, err, f.clip, f.transientWrites)
+	}
+}
+
+func TestPeekActiveAppUsesReadOnlyCaptureFlag(t *testing.T) {
+	b, f := testBridge()
+	got, err := b.PeekActiveApp(t.Context())
+	if err != nil || got != f.app {
+		t.Fatalf("PeekActiveApp() = (%+v, %v), want (%+v, nil)", got, err, f.app)
+	}
+	if _, err := b.ActiveApp(t.Context()); err != nil {
+		t.Fatalf("ActiveApp() unexpected error: %v", err)
+	}
+	if !slices.Equal(f.activeCaptures, []bool{false, true}) {
+		t.Fatalf("activeApp capture flags = %v, want [false true]", f.activeCaptures)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := b.PeekActiveApp(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled PeekActiveApp() err = %v, want context.Canceled", err)
 	}
 }

@@ -78,12 +78,27 @@ func (b *bridge) backend(ctx context.Context) (desktop, error) {
 	return b.platform()
 }
 
+var (
+	_ domain.ActiveAppPeeker = (*bridge)(nil)
+	_ domain.AppActivator    = (*bridge)(nil)
+)
+
 func (b *bridge) ActiveApp(ctx context.Context) (domain.ActiveAppContext, error) {
 	d, err := b.backend(ctx)
 	if err != nil {
 		return domain.ActiveAppContext{}, err
 	}
 	return d.activeApp(true)
+}
+
+// PeekActiveApp returns the current frontmost application without overwriting
+// the saved focus token captured by ActiveApp.
+func (b *bridge) PeekActiveApp(ctx context.Context) (domain.ActiveAppContext, error) {
+	d, err := b.backend(ctx)
+	if err != nil {
+		return domain.ActiveAppContext{}, err
+	}
+	return d.activeApp(false)
 }
 
 func (b *bridge) SelectedText(ctx context.Context, target domain.ActiveAppContext) (string, error) {
