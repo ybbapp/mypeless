@@ -2,7 +2,7 @@ import UIKit
 
 final class EnglishSuggestions: UIStackView {
     var pick: ((String, String?) -> Void)?
-    private let checker = UITextChecker()
+    private lazy var checker = UITextChecker()
     private var prefix: String?
     private var requested: String?
     private var values = [String]()
@@ -33,6 +33,12 @@ final class EnglishSuggestions: UIStackView {
         let letters = before.suffix(33).reversed().prefix { $0.isASCII && $0.isLetter }
         guard (2...32).contains(letters.count) else { return nil }
         return String(letters.reversed())
+    }
+
+    func cancel() {
+        requested = nil
+        revision += 1
+        display([], prefix: nil)
     }
 
     func update(_ proxy: UITextDocumentProxy, enabled: Bool) {

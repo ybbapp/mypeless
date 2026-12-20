@@ -13,7 +13,7 @@ private enum Page {
 }
 
 private enum Stroke: Equatable {
-    case type(String), shift, page(Page), delete, globe, space, enter
+    case type(String), shift, page(Page), delete, globe, language, space, enter
 }
 
 // The button fills its whole cell. Only the visible keycap is inset.
@@ -53,7 +53,30 @@ private final class Keycap: UIButton {
 
 final class KeyboardGrid: UIView {
     weak var controller: UIInputViewController?
-    var changed: (() -> Void)?
+    var send: ((PinyinSession.Event) -> Void)?
+    private var chinese = true
+    private var secure = false
+    private var composing = false
+    private let bar = CandidateBar()
+
+    func show(_ session: PinyinSession, limit: Bool = false) {
+        let changed = chinese != session.enabled || secure != session.secure
+        chinese = session.enabled
+        secure = session.secure
+        composing = session.composing
+        if changed {
+            shift = .off
+            rebuild()
+        }
+        bar.show(session, limit: limit)
+        if chinese || secure || session.voice { suggestions.cancel() }
+        setNeedsLayout()
+    }
+
+    func suspend() {
+        stopDeleting()
+        suggestions.cancel()
+    }
     private var page = Page.letters
     private enum Shift { case off, once, locked }
     private var shift = Shift.off
@@ -93,7 +116,7 @@ final class KeyboardGrid: UIView {
             key.fill = title == "换行" ? Self.modifier : .systemBlue
             key.setTitleColor(title == "换行" ? .label : .white, for: .normal)
         }
-        suggestions.update(proxy, enabled: page == .letters)
+        if !chinese && !secure { suggestions.update(proxy, enabled: page == .letters) }
     }
 
     func reset() {
@@ -112,9 +135,11 @@ final class KeyboardGrid: UIView {
         stopDeleting()
         rows.joined().forEach { $0.removeFromSuperview() }
         if suggestions.superview == nil {
+            addSubview(bar)
+            bar.send = { [weak self] event in self?.send?(event) }
             addSubview(suggestions)
             suggestions.pick = { [weak self] word, prefix in
-                guard let self, let proxy = self.proxy else { return }
+                guard let self, !self.chinese, let proxy = self.proxy, proxy.isSecureTextEntry != true else { return }
                 if let prefix {
                     guard EnglishSuggestions.prefix(proxy) == prefix else { self.refresh(); return }
                     for _ in prefix { proxy.deleteBackward() }
@@ -123,11 +148,11 @@ final class KeyboardGrid: UIView {
             }
         }
         var layout = page.rows.map { $0.map { Stroke.type(String($0)) } }
-        layout[2].insert(page == .letters ? .shift : .page(page == .numbers ? .symbols : .numbers), at: 0)
+        layout[2].insert(page == .letters ? (chinese ? .type("'") : .shift) : .page(page == .numbers ? .symbols : .numbers), at: 0)
         layout[2].append(.delete)
         var bottom: [Stroke] = [.page(page == .letters ? .numbers : .letters)]
         if globe { bottom.append(.globe) }
-        bottom += [.space, .enter]
+        bottom += [.language, .space, .enter]
         layout.append(bottom)
         rows = layout.map { $0.map(makeKey) }
         updateCase()
@@ -137,8 +162,10 @@ final class KeyboardGrid: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         let width = bounds.width
-        let strip = bounds.height < 165 ? 0 : CGFloat(34)
-        suggestions.isHidden = strip == 0
+        let strip: CGFloat = secure ? 0 : composing ? 50 : 34
+        bar.isHidden = !chinese
+        bar.frame = CGRect(x: 0, y: 0, width: width, height: strip)
+        suggestions.isHidden = chinese || secure
         suggestions.frame = CGRect(x: 0, y: 0, width: width, height: strip)
         let height = (bounds.height - strip) / 4
         for (index, row) in rows.enumerated() {
@@ -148,7 +175,9 @@ final class KeyboardGrid: UIView {
                 let w: CGFloat
                 switch key.stroke {
                 case .enter: w = width * 0.24
-                case .space: w = width * (globe ? 0.5 : 0.58)
+                case .language: w = width * 0.14
+                case .space: w = width * (globe ? 0.36 : 0.44)
+                case .type("'") where page == .letters: w = width * 0.15
                 case .globe: w = width * 0.12
                 case .page where index == 3: w = width * (globe ? 0.14 : 0.18)
                 case .shift, .page, .delete: w = width * 0.15
@@ -172,12 +201,17 @@ final class KeyboardGrid: UIView {
             key.titleLabel?.font = .systemFont(ofSize: page == .letters ? 23 : 21)
         case .page(let target):
             key.setTitle(target == .letters ? "ABC" : target == .numbers ? "123" : "#+=", for: .normal)
+        case .language:
+            key.setTitle(chinese ? "中 / 英" : "英 / 中", for: .normal)
+            key.accessibilityLabel = chinese ? "切换英文" : "切换中文"
+            key.isEnabled = !secure
         case .space:
             key.fill = Self.normal
             key.setTitle("空格", for: .normal)
         case .globe:
             key.accessibilityLabel = "切换键盘"
             key.setImage(UIImage(systemName: "globe"), for: .normal)
+            key.addAction(UIAction { [weak self] _ in self?.send?(.reset) }, for: .touchDown)
             key.addTarget(controller, action: #selector(UIInputViewController.handleInputModeList(from:with:)), for: .allTouchEvents)
             return key
         case .delete:
@@ -207,7 +241,7 @@ final class KeyboardGrid: UIView {
     }
 
     private func press(_ stroke: Stroke) {
-        guard let proxy else { return }
+        guard proxy != nil else { return }
         feedback.selectionChanged()
         if stroke != .shift { lastShift = 0 }
         switch stroke {
@@ -217,20 +251,24 @@ final class KeyboardGrid: UIView {
             lastShift = now
             updateCase()
             return
+        case .language:
+            page = .letters
+            send?(.toggle)
+            rebuild()
         case .page(let target):
+            send?(.numbers)
             page = target
             rebuild()
         case .type(let text):
-            proxy.insertText(shift != .off && text.count == 1 ? text.uppercased() : text)
+            send?(.type(shift != .off && text.count == 1 ? text.uppercased() : text))
             if shift == .once { shift = .off; updateCase() }
         case .space, .enter:
-            proxy.insertText(stroke == .space ? " " : "\n")
+            send?(stroke == .space ? .space : .enter)
             if page != .letters { page = .letters; rebuild() }
-        case .delete: proxy.deleteBackward()
+        case .delete: send?(.delete)
         case .globe: return
         }
         refresh()
-        changed?()
     }
 
     func stopDeleting() {

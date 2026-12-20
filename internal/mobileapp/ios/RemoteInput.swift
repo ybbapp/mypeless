@@ -239,8 +239,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         let session = AVAudioSession.sharedInstance()
         let desiredMode: AVAudioSession.Mode = near ? .voiceChat : .default
         let options: AVAudioSession.CategoryOptions = near
-            ? [.allowBluetooth, .allowBluetoothA2DP]
-            : [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP, .mixWithOthers]
+            ? [.allowBluetoothHFP, .allowBluetoothA2DP]
+            : [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP, .mixWithOthers]
         try session.setCategory(.playAndRecord, mode: desiredMode, options: options)
         try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
         sessionCategory = .playAndRecord
@@ -581,6 +581,23 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     func call(_ method: String, _ args: [String: Any], _ reply: @escaping PluginReply) {
         do {
             switch method {
+            case "applyIMEPack", "imePackState":
+                IMEPackStore.writer.async {
+                    do {
+                        let store = try IMEPackStore()
+                        let state = try store.call(method == "imePackState" ? nil : args)
+                        reply(.success(state))
+                    } catch MPYError.tooLarge {
+                        reply(.failure(PluginFailure("too_large", "共享钥匙串个人词包上限为 48 KiB，已停用个人词库")))
+                    } catch MPYError.stale {
+                        reply(.failure(PluginFailure("stale")))
+                    } catch MPYError.invalid {
+                        reply(.failure(PluginFailure("invalid")))
+                    } catch {
+                        reply(.failure(PluginFailure("unavailable", "个人词库未同步")))
+                    }
+                }
+                return
             case "deviceName": reply(.success(["name": mypelessDeviceName()]))
             case "saveIMEConfig": try saveIMEConfig(args)
             case "loadIMEConfig": return reply(.success(loadIMEConfig()))

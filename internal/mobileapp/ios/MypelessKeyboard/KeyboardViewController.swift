@@ -54,6 +54,34 @@ private final class TranscriptView: UITextView {
     @discardableResult override func becomeFirstResponder() -> Bool { false }
 }
 
+// Actor isolation serializes page-cache access, even when a keystroke cancels a query.
+private actor PinyinWorker {
+    private lazy var base: MPYFile? = Bundle.main.url(forResource: "base-zh", withExtension: "pack").flatMap {
+        try? MPYFile(url: $0, personal: false, bundled: true)
+    }
+    private var personal: MPYFile?
+    private var edit: Int?
+
+    func release(before revision: Int) {
+        if let edit, edit < revision { personal = nil }
+    }
+
+    func query(_ session: PinyinSession, edit: Int, shared: Bool) throws -> [PinyinCandidate] {
+        try Task.checkCancellation()
+        if self.edit != edit || !shared {
+            personal = nil
+            self.edit = edit
+            if shared { personal = try? IMEPackStore().snapshot() }
+        }
+        try Task.checkCancellation()
+        let decoder = PinyinDecoder(base: base, personal: personal)
+        if session.raw.isEmpty {
+            return session.previous.isEmpty ? [] : try decoder.next(session.previous, generation: session.generation)
+        }
+        return try decoder.decode(session.raw, previous: session.previous, generation: session.generation)
+    }
+}
+
 final class KeyboardViewController: UIInputViewController, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     private enum Phase { case idle, opening, recording, processing }
     private var phase = Phase.idle
@@ -95,6 +123,14 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private let actions = UIStackView(), body = UIView(), grid = KeyboardGrid()
     private let microphone = Key(), hideKey = Key(), back = Key()
     private let voicePanel = UIStackView()
+    private let worker = PinyinWorker()
+    private var session = PinyinSession()
+    private var decoding: Task<Void, Never>?
+    private var edit = 0
+    private var document: UUID?
+    private var cursor: String?
+    private var hadAccess = false
+    private var queued = [PinyinSession.Event]()
     private var showingVoice = false
     private var feedbackMessage: String?
     private var keyboardHeight: NSLayoutConstraint!
@@ -131,7 +167,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         keyboardHeight.priority = UILayoutPriority(999)
         keyboardHeight.isActive = true
         grid.controller = self
-        grid.changed = { [weak self] in self?.updatePolish() }
+        grid.send = { [weak self] event in self?.handle(event) }
 
         dot.layer.cornerRadius = 4
         identity.axis = .horizontal
@@ -453,7 +489,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         fallback = false
         showingVoice = false
         feedbackMessage = nil
+        resetTyping()
         grid.reset()
+        if session.enabled { decode() }
         choice = nil
         hosts = []
         if hasFullAccess, let config = IMEStore.load() {
@@ -482,6 +520,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     override func viewWillDisappear(_ animated: Bool) {
         visible = false
+        resetTyping()
+        grid.suspend()
         generation += 1
         discovery?.cancel()
         discovery = nil
@@ -528,8 +568,113 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         refreshTyping()
     }
 
+    private var secure: Bool { textDocumentProxy.isSecureTextEntry == true }
+
+    private func rememberEditor() {
+        hadAccess = hasFullAccess
+        document = textDocumentProxy.documentIdentifier
+        cursor = secure ? nil : fingerprint
+    }
+
+    private var sameEditor: Bool {
+        document == textDocumentProxy.documentIdentifier && session.secure == secure &&
+            hadAccess == hasFullAccess && (secure || cursor == fingerprint)
+    }
+
+    private func cancelTyping() {
+        decoding?.cancel()
+        decoding = nil
+        queued.removeAll()
+        edit += 1
+        Task { [worker, edit] in await worker.release(before: edit) }
+    }
+
+    private func resetTyping() {
+        cancelTyping()
+        _ = session.send(.reset)
+        session.setSecure(secure)
+        rememberEditor()
+        grid.show(session)
+        microphone.isEnabled = !secure
+    }
+
+    private func decode() {
+        decoding?.cancel()
+        let current = session, revision = edit, shared = hasFullAccess
+        decoding = Task { [weak self, worker] in
+            let values = (try? await worker.query(current, edit: revision, shared: shared)) ?? []
+            guard !Task.isCancelled, let self, self.visible, self.edit == revision,
+                  self.session.generation == current.generation else { return }
+            self.decoding = nil
+            guard self.sameEditor, self.hasFullAccess == shared else { self.resetTyping(); return }
+            self.session.receive(values, generation: current.generation)
+            self.grid.show(self.session)
+            let pending = self.queued
+            self.queued = []
+            for event in pending { self.handle(event) }
+        }
+    }
+
+    private func handle(_ event: PinyinSession.Event) {
+        guard visible, !showingVoice else { return }
+        if event == .reset { resetTyping(); return }
+        if !sameEditor {
+            resetTyping()
+            if case .pick = event { return }
+        }
+        // A fast space or punctuation must use the current query, never a previous page.
+        if decoding != nil && session.composing {
+            var wait = !queued.isEmpty
+            switch event {
+            case .space, .toggle, .numbers: wait = true
+            case .type(let s): wait = wait || (s != "'" && s.first?.isLetter != true)
+            default: break
+            }
+            if wait { queued.append(event); return }
+        }
+        let token = session.generation, composing = session.composing
+        let actions = session.send(event)
+        for action in actions {
+            switch action {
+            case .insert(let text): textDocumentProxy.insertText(text)
+            case .delete: textDocumentProxy.deleteBackward()
+            case .limit: break
+            }
+        }
+        rememberEditor()
+        if token != session.generation {
+            decoding?.cancel()
+            decoding = nil
+            if !composing && session.composing { edit += 1 }
+            if session.enabled && (session.composing || !session.previous.isEmpty) { decode() }
+        }
+        grid.show(session, limit: actions.contains(.limit))
+        grid.refresh()
+        updatePolish()
+    }
+
+    private func prepareVoice() -> Bool {
+        guard !secure, visible, view.window != nil else { return false }
+        if !sameEditor { resetTyping(); return false }
+        guard queued.isEmpty else { return false }
+        let proxy = textDocumentProxy
+        guard session.beginVoice(commit: { text in
+            proxy.insertText(text)
+            return true // UITextDocumentProxy has no acknowledgement. Never retry a write.
+        }) else { return false }
+        cancelTyping()
+        grid.suspend()
+        rememberEditor()
+        return true
+    }
+
     private func refreshTyping() {
-        guard visible, phase == .idle else { return }
+        guard visible else { return }
+        if !sameEditor {
+            if showingVoice { reject() }
+            resetTyping()
+        }
+        guard phase == .idle, !showingVoice else { return }
         grid.refresh()
         updatePolish()
         if pending != nil { render() }
@@ -542,10 +687,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     @objc private func hideKeyboard() {
+        resetTyping()
         dismissKeyboard()
     }
 
     @objc private func startVoice() {
+        guard prepareVoice() else { return }
         grid.stopDeleting()
         picker?.removeFromSuperview()
         picker = nil
@@ -556,13 +703,13 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     private func updatePolish() {
-        polishKey.isEnabled = phase == .idle && hasFullAccess && route?.ai == true && pending == nil && polishSource?.isEmpty == false
+        polishKey.isEnabled = !secure && phase == .idle && hasFullAccess && route?.ai == true && pending == nil && (session.composing || polishSource?.isEmpty == false)
         polishKey.alpha = polishKey.isEnabled ? 1 : 0.45
     }
 
     private func render(_ message: String? = nil) {
         showingVoice = showingVoice || phase != .idle || pending != nil
-        if showingVoice { grid.stopDeleting() }
+        if showingVoice { grid.suspend() }
         grid.isHidden = showingVoice
         voicePanel.isHidden = !showingVoice
         microphone.isHidden = showingVoice
@@ -789,12 +936,15 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     @objc private func receive() {
-        guard visible, view.window != nil, phase == .idle, pending == nil,
+        guard visible, !secure, !session.composing, view.window != nil, phase == .idle, pending == nil,
               let item = IMEStore.take("result", within: 300), let text = item["value"] as? String else { return }
         deliver(text, context: item["context"] as? String)
     }
 
     private func deliver(_ text: String, context: String?) {
+        guard !secure, !session.composing else { return }
+        cancelTyping()
+        grid.suspend()
         picker?.removeFromSuperview()
         picker = nil
         pending = text
@@ -802,7 +952,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     @objc private func accept() {
-        guard phase == .idle, let pending, textDocumentProxy.selectedText?.isEmpty != false else { return }
+        guard !secure, phase == .idle, let pending, textDocumentProxy.selectedText?.isEmpty != false else { return }
         textDocumentProxy.insertText(pending)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         reject()
@@ -823,6 +973,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         feedbackMessage = nil
         fallback = false
         pending = nil
+        resetTyping()
         if visible { retry?.invalidate(); refreshRoutes(); grid.refresh() }
         render()
     }
@@ -862,7 +1013,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     @objc private func polish() {
-        guard phase == .idle, pending == nil, route?.ai == true, hasFullAccess else { return }
+        guard phase == .idle, pending == nil, route?.ai == true, hasFullAccess, prepareVoice() else { return }
         picker?.removeFromSuperview(); picker = nil
         generation += 1
         grid.stopDeleting()
@@ -895,7 +1046,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             self.phase = .idle
             self.retry?.invalidate()
             self.refreshRoutes()
-            guard self.hasFullAccess else { self.reject(); return }
+            guard self.hasFullAccess, !self.secure else { self.reject(); return }
             guard let result else { self.fail("请检查电脑连接"); return }
             if let text {
                 guard let context, context == self.fingerprint, text == self.polishSource else {
@@ -956,7 +1107,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     @objc private func dictate() {
-        guard hasFullAccess, !hosts.isEmpty else { reject(); return }
+        guard !secure, hasFullAccess, !hosts.isEmpty else { reject(); return }
         if phase == .recording {
             expiry?.invalidate()
             let pcm = audio, id = sharedID
