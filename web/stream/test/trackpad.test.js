@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DEFAULT_APP_SWITCH_CANCEL_SLIDE_PX,
   DEFAULT_APP_SWITCH_HOLD_MS,
   DEFAULT_APP_SWITCH_STEP_PX,
   DEFAULT_BRAKE_COOLDOWN_MS,
@@ -951,4 +952,75 @@ test('input frame coalescer caps extreme coalesced deltas below host 400px ceili
   assert.equal(sent.length, 1);
   assert.ok(Math.hypot(sent[0].dx, sent[0].dy) <= MAX_COALESCED_DELTA_PX + 0.05);
   assert.ok(Math.abs(sent[0].dx - sent[0].dy) < 0.1, 'clamping preserves vector angle');
+});
+
+test('app-switch gesture uses 360ms hold / 46px step / 56px slide-up cancel and cancels on multi-finger or pointerCancel', () => {
+  assert.equal(DEFAULT_APP_SWITCH_HOLD_MS, 360);
+  assert.equal(DEFAULT_APP_SWITCH_STEP_PX, 46);
+  assert.equal(DEFAULT_APP_SWITCH_CANCEL_SLIDE_PX, 56);
+
+  const sched = createFakeScheduler();
+  const events = [];
+  const states = [];
+  const ctrl = createTrackpadController({
+    onAppSwitchStart: () => events.push(['start']),
+    onAppSwitchStep: (delta, total) => events.push(['step', delta, total]),
+    onAppSwitchCancelArmedChange: armed => events.push(['armed', armed]),
+    onAppSwitchEnd: info => events.push(['end', info]),
+    onStateChange: s => states.push(s),
+    scheduleTimer: sched.scheduleTimer,
+    clearTimer: sched.clearTimer,
+  });
+
+  // 1. Slide up >= 56px arms cancel, blocks steps while armed, release ends with cancelled: true
+  ctrl.pointerDown({ id: 1, x: 160, y: 200, time: 0, bounds: BOUNDS });
+  sched.flushAll();
+  ctrl.pointerMove({ id: 1, x: 160 + 46, y: 200, time: 400 });
+  ctrl.pointerMove({ id: 1, x: 160 + 46, y: 200 - 56, time: 440 });
+  assert.equal(states.at(-1).appSwitchCancelArmed, true);
+  // Horizontal move while cancel-armed does not emit steps
+  ctrl.pointerMove({ id: 1, x: 160 + 160, y: 200 - 60, time: 470 });
+  ctrl.pointerUp({ id: 1, x: 160 + 160, y: 200 - 60, time: 500 });
+  assert.deepEqual(events, [
+    ['start'],
+    ['step', 1, 1],
+    ['armed', true],
+    ['end', { cancelled: true, steps: 1 }],
+  ]);
+
+  // 2. Slide up >= 56px then slide back down < 56px disarms cancel and commits cleanly
+  events.length = 0;
+  ctrl.pointerDown({ id: 2, x: 160, y: 200, time: 1000, bounds: BOUNDS });
+  sched.flushAll();
+  ctrl.pointerMove({ id: 2, x: 160, y: 140, time: 1400 }); // dy = 60 -> armed
+  ctrl.pointerMove({ id: 2, x: 160, y: 180, time: 1450 }); // dy = 20 -> disarmed
+  assert.equal(states.at(-1).appSwitchCancelArmed, false);
+  ctrl.pointerUp({ id: 2, x: 160, y: 180, time: 1500 });
+  assert.deepEqual(events, [
+    ['start'],
+    ['armed', true],
+    ['armed', false],
+    ['end', { cancelled: false, steps: 0 }],
+  ]);
+
+  // 3. Multi-finger intervention immediately cancels app-switch
+  events.length = 0;
+  ctrl.pointerDown({ id: 3, x: 160, y: 200, time: 2000, bounds: BOUNDS });
+  sched.flushAll();
+  ctrl.pointerDown({ id: 4, x: 200, y: 200, time: 2400, bounds: BOUNDS });
+  assert.deepEqual(events, [
+    ['start'],
+    ['end', { cancelled: true, steps: 0 }],
+  ]);
+  ctrl.reset();
+
+  // 4. pointerCancel (e.g. lostpointercapture) immediately cancels app-switch
+  events.length = 0;
+  ctrl.pointerDown({ id: 5, x: 160, y: 200, time: 3000, bounds: BOUNDS });
+  sched.flushAll();
+  ctrl.pointerCancel({ id: 5, x: 160, y: 200, time: 3400 });
+  assert.deepEqual(events, [
+    ['start'],
+    ['end', { cancelled: true, steps: 0 }],
+  ]);
 });

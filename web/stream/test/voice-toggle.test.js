@@ -3,13 +3,18 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import {
+  buildActivateAppMessage,
   buildDictationMessage,
   buildKeyMessage,
+  buildMouseButtonMessage,
+  buildMouseClickMessage,
   createModifierController,
+  createRemoteAppSwitchController,
   deriveDictationControls,
   evaluateDictationClick,
 } from '../public/remote.js';
-import { activeBarCount } from '../public/ui-state.js';
+import { createInputFrameCoalescer, createTrackpadController } from '../public/trackpad.js';
+import { activeBarCount, createVoiceGuideController, getVoiceCopy } from '../public/ui-state.js';
 
 const read = name => readFileSync(new URL(`../public/${name}`, import.meta.url), 'utf8');
 const app = read('app.js');
@@ -38,12 +43,13 @@ function makeEl(dataset = {}) {
   });
 }
 
-function harness({ muted = false, remoteEnabled = true, isController = true } = {}) {
+function harness({ muted = false, remoteEnabled = true, isController = true, storage = null } = {}) {
   const sent = [];
   const hapticsCalls = [];
   const notices = [];
+  const sheets = [];
   let waveCss = '';
-  const fakeWaveSheet = { replaceSync(v) { waveCss = v; } };
+  let progressCss = '';
   const input = Object.assign(new EventTarget(), {
     value: '',
     placeholder: '',
@@ -60,18 +66,31 @@ function harness({ muted = false, remoteEnabled = true, isController = true } = 
   const documentMock = {
     activeElement: null,
     adoptedStyleSheets: [],
+    documentElement: { lang: 'zh-CN' },
   };
   const workspace = makeEl({ imeOpen: 'false', kbdOpen: 'false' });
   const composerCard = makeEl({ mode: 'voice', kbdOpen: 'false', dictating: 'false', hasDraft: 'false' });
+  const voiceGuidePill = makeEl({ visible: 'false' });
+  const voiceGuideText = makeEl();
   const voiceDeck = makeEl();
   const keyboardDeck = makeEl();
   keyboardDeck.hidden = true;
   const voiceAuxBtn = makeEl({ modeAction: 'cancel' });
   voiceAuxBtn.hidden = true;
   voiceAuxBtn.disabled = true;
-  const voiceMainBtn = makeEl({ tone: 'idle', blocked: 'false', muted: String(muted), cancelArmed: 'false', action: 'start' });
+  const voiceMainBtn = makeEl({
+    tone: 'idle',
+    voiceMode: 'idle',
+    blocked: 'false',
+    muted: String(muted),
+    cancelArmed: 'false',
+    guideSettled: 'false',
+    action: 'start',
+  });
   const voiceMainLabel = makeEl();
-  voiceMainLabel.textContent = '轻点说话';
+  voiceMainLabel.textContent = '按住说话';
+  const voiceMainSub = makeEl();
+  voiceMainSub.textContent = '轻点持续听写';
   const enterBtn = makeEl({ remoteKey: 'enter', longPressPanel: 'enter', active: 'false' });
   const voiceKbdBtn = makeEl();
   const dictationBtn = makeEl({ tone: 'idle', blocked: 'false', action: 'switch-voice' });
@@ -89,24 +108,44 @@ function harness({ muted = false, remoteEnabled = true, isController = true } = 
   const microStripEl = makeEl({ expanded: 'none' });
   microStripEl.hidden = false;
   const modifiers = createModifierController();
+  const voiceGuide = createVoiceGuideController({
+    storage,
+    lang: 'zh-CN',
+    onChange(snap) {
+      voiceGuidePill.dataset.visible = String(Boolean(snap.visible));
+      voiceGuidePill.setAttribute('aria-hidden', String(!snap.visible));
+      if (snap.text) voiceGuideText.textContent = snap.text;
+      voiceMainBtn.dataset.guideSettled = String(Boolean(snap.settled));
+    },
+  });
   const session = {
     id: 's1',
     muted,
     peer: { control: { readyState: 'open' } },
   };
   const env = {
-    CSSStyleSheet: class { replaceSync(v) { fakeWaveSheet.replaceSync(v); } },
+    CSSStyleSheet: class {
+      replaceSync(v) {
+        sheets.push(v);
+        if (v.includes('--voice-wave-1')) waveCss = v;
+        if (v.includes('--voice-cancel-progress')) progressCss = v;
+      }
+    },
     document: documentMock,
     window: { innerWidth: 393, innerHeight: 852, visualViewport: null },
     remoteWorkspaceEl: workspace,
     remoteTopbarEl: makeEl(),
     screenSlot: makeEl({ visible: 'false' }),
     composerCard,
+    voiceGuidePill,
+    voiceGuideText,
+    voiceGuide,
     voiceDeck,
     keyboardDeck,
     voiceAuxBtn,
     voiceMainBtn,
     voiceMainLabel,
+    voiceMainSub,
     enterBtn,
     voiceKbdBtn,
     dictationBtn,
@@ -129,7 +168,7 @@ function harness({ muted = false, remoteEnabled = true, isController = true } = 
     phase: 'connected',
     oledActive: false,
     session,
-    remoteState: { enabled: remoteEnabled, accessibility: true },
+    remoteState: { enabled: remoteEnabled, accessibility: true, appSwitcher: false },
     remoteErrorCode: null,
     controlState: { isController },
     lastCaptionVm: { phase: 'idle', canSkipPolish: false },
@@ -138,6 +177,7 @@ function harness({ muted = false, remoteEnabled = true, isController = true } = 
     METER_BARS: 20,
     lastLitBars: -1,
     activeBarCount,
+    getVoiceCopy,
     syncScreenStageAspect() {},
     screenController: { setViewportWidth() {} },
     el: () => makeEl(),
@@ -184,10 +224,12 @@ function harness({ muted = false, remoteEnabled = true, isController = true } = 
   };
   return {
     env, sent, hapticsCalls, notices, session, modifiers,
-    workspace, composerCard, voiceDeck, keyboardDeck, voiceAuxBtn, voiceMainBtn,
-    voiceMainLabel, voiceKbdBtn, dictationBtn, kbdToggleBtn, kbdInput: input, kbdToolbar,
+    workspace, composerCard, voiceGuidePill, voiceGuideText, voiceGuide,
+    voiceDeck, keyboardDeck, voiceAuxBtn, voiceMainBtn,
+    voiceMainLabel, voiceMainSub, voiceKbdBtn, dictationBtn, kbdToggleBtn, kbdInput: input, kbdToolbar,
     microStripEl, pointer,
     getWaveCss: () => waveCss,
+    getProgressCss: () => progressCss,
   };
 }
 
@@ -291,7 +333,9 @@ test('switching to keyboard while listening preserves background dictation and e
   h.env.lastCaptionVm = { phase: 'listening', canSkipPolish: false };
   h.env.syncDictationAndCaptionSkip();
   assert.equal(h.voiceMainBtn.dataset.tone, 'recording');
-  assert.equal(h.voiceMainLabel.textContent, '听写中');
+  assert.equal(h.voiceMainBtn.dataset.voiceMode, 'locked');
+  assert.equal(h.voiceMainLabel.textContent, '轻点结束');
+  assert.equal(h.voiceMainSub.textContent, '持续听写中');
   assert.equal(h.voiceAuxBtn.hidden, false);
   assert.equal(h.voiceAuxBtn.dataset.modeAction, 'cancel');
 
@@ -305,40 +349,67 @@ test('switching to keyboard while listening preserves background dictation and e
   assert.deepEqual(h.sent, [{ type: 'dictation', action: 'stop' }]);
 });
 
-test('voice main button supports short tap toggle, >=260ms push-to-talk, and >=56px slide-up cancel', context => {
+test('voice main button distinguishes idle dual-line, hold-to-talk (hides aux ×, slide-up progress), tap-locked, and micro-bubble guide', context => {
   context.mock.timers.enable({ apis: ['setTimeout'] });
-  const h = harness();
+  const store = new Map();
+  const storage = {
+    getItem: k => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+  };
+  const h = harness({ storage });
 
-  // Short tap (<260ms) starts dictation
+  // Idle state: restrained two-line prompt + one-time intro micro-bubble
+  assert.equal(h.voiceMainBtn.dataset.voiceMode, 'idle');
+  assert.equal(h.voiceMainLabel.textContent, '按住说话');
+  assert.equal(h.voiceMainSub.textContent, '轻点持续听写');
+  assert.equal(h.voiceMainSub.hidden, false);
+  assert.equal(h.voiceGuide.maybeShowIntro({ eligible: true }), true);
+  assert.equal(h.voiceGuidePill.dataset.visible, 'true');
+
+  // Short tap (<260ms) dismisses micro-bubble and starts hands-free locked dictation
   h.pointer('pointerdown');
+  assert.equal(h.voiceGuidePill.dataset.visible, 'false');
   context.mock.timers.tick(120);
   h.pointer('pointerup');
   h.voiceMainBtn.dispatchEvent(new Event('click')); // suppressed trailing click
   assert.deepEqual(h.sent, [{ type: 'dictation', action: 'start' }]);
 
-  // Second short tap while listening stops
+  // Hands-free locked state: teal locked mode, stop prompt, left × cancel visible
   h.env.lastCaptionVm = { phase: 'listening', canSkipPolish: false };
   h.env.syncDictationAndCaptionSkip();
+  assert.equal(h.voiceMainBtn.dataset.voiceMode, 'locked');
+  assert.equal(h.voiceMainLabel.textContent, '轻点结束');
+  assert.equal(h.voiceMainSub.textContent, '持续听写中');
+  assert.equal(h.voiceAuxBtn.hidden, false);
+  assert.equal(h.voiceAuxBtn.disabled, false);
+
+  // Second short tap while locked stops
   h.pointer('pointerdown');
   h.pointer('pointerup');
   assert.deepEqual(h.sent.at(-1), { type: 'dictation', action: 'stop' });
 
-  // Long press (>=260ms) starts, release stops
+  // Long press (>=260ms): hold mode shows 松手发送 / ↑ 上滑取消 and HIDES left × cancel button
   h.sent.length = 0;
   h.env.lastCaptionVm = { phase: 'idle', canSkipPolish: false };
   h.env.syncDictationAndCaptionSkip();
   h.pointer('pointerdown', { clientY: 700 });
   context.mock.timers.tick(260);
   assert.deepEqual(h.sent, [{ type: 'dictation', action: 'start' }]);
+  assert.equal(h.voiceMainBtn.dataset.voiceMode, 'hold');
+  assert.equal(h.voiceMainLabel.textContent, '松手发送');
+  assert.equal(h.voiceMainSub.textContent, '↑ 上滑取消');
+  assert.equal(h.voiceAuxBtn.hidden, true, 'hold mode must hide left × button to avoid thumb shift');
   h.env.lastCaptionVm = { phase: 'listening', canSkipPolish: false };
   h.env.syncDictationAndCaptionSkip();
+  assert.equal(h.voiceMainBtn.dataset.voiceMode, 'hold');
+  assert.equal(h.voiceAuxBtn.hidden, true, 'hold mode keeps left × hidden even after listening caption arrives');
   h.pointer('pointerup', { clientY: 690 });
   assert.deepEqual(h.sent, [
     { type: 'dictation', action: 'start' },
     { type: 'dictation', action: 'stop' },
   ]);
 
-  // Long press + slide up >=56px arms cancel and release sends cancel
+  // Long press + partial slide up updates --voice-cancel-progress; >=56px arms cancel and release cancels
   h.sent.length = 0;
   h.env.lastCaptionVm = { phase: 'idle', canSkipPolish: false };
   h.env.syncDictationAndCaptionSkip();
@@ -346,11 +417,17 @@ test('voice main button supports short tap toggle, >=260ms push-to-talk, and >=5
   context.mock.timers.tick(260);
   h.env.lastCaptionVm = { phase: 'listening', canSkipPolish: false };
   h.env.syncDictationAndCaptionSkip();
+  h.pointer('pointermove', { clientY: 672 }); // dy = 28 -> 0.5 progress
+  assert.match(h.getProgressCss(), /--voice-cancel-progress:\s*0\.500;/);
+  assert.equal(h.voiceMainBtn.dataset.cancelArmed, 'false');
   h.pointer('pointermove', { clientY: 640 }); // dy = 60 >= 56
   assert.equal(h.voiceMainBtn.dataset.cancelArmed, 'true');
+  assert.equal(h.voiceMainBtn.dataset.voiceMode, 'cancel-armed');
   assert.equal(h.voiceMainLabel.textContent, '松手取消');
+  assert.equal(h.voiceAuxBtn.hidden, true);
   h.pointer('pointerup', { clientY: 640 });
   assert.equal(h.voiceMainBtn.dataset.cancelArmed, 'false');
+  assert.match(h.getProgressCss(), /--voice-cancel-progress:\s*0\.000;/);
   assert.deepEqual(h.sent.at(-1), { type: 'dictation', action: 'cancel' });
 });
 
@@ -604,23 +681,38 @@ test('markup and stylesheet enforce W14-v5 5-key strip, dual-key voice deck, flo
   assert.equal((navMarkup.match(/data-key-repeat="true"/g) ?? []).length, 4);
   assert.match(navMarkup, /data-remote-key="tab"/);
   const voiceDeckMarkup = html.slice(html.indexOf('id="voice-deck"'), html.indexOf('id="keyboard-deck"'));
-  assert.match(voiceDeckMarkup, /id="voice-aux-btn"[^>]*hidden disabled[\s\S]*id="voice-main-btn"[\s\S]*id="key-enter"[^>]*class="voice-enter-btn micro-has-sub"[^>]*data-remote-key="enter"[^>]*data-long-press-panel="enter"/);
-  assert.doesNotMatch(voiceDeckMarkup, /voice-aux-icon-enter|id="voice-kbd-btn"/);
+  assert.match(voiceDeckMarkup, /id="voice-aux-btn"[^>]*hidden disabled[\s\S]*id="voice-main-btn"[\s\S]*id="voice-main-label"[\s\S]*id="voice-main-sub"[\s\S]*id="key-enter"[^>]*class="voice-enter-btn micro-has-sub"[^>]*data-remote-key="enter"[^>]*data-long-press-panel="enter"/);
+  assert.doesNotMatch(voiceDeckMarkup, /voice-aux-icon-enter|id="voice-kbd-btn"|voice-enter-label/);
+  assert.match(html, /id="voice-guide-pill"[^>]*data-visible="false"/);
   assert.match(css, /\.micro-row-main\s*\{[^}]*grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\);/);
   assert.match(css, /\.micro-row-sub\s*\{[^}]*position:\s*absolute;/);
   assert.match(css, /\.device-switcher\s*\{[^}]*position:\s*absolute;/);
-  assert.match(css, /\.voice-enter-btn\s*\{[^}]*flex:\s*0\s+0\s+27%;[^}]*min-width:\s*74px;[^}]*max-width:\s*104px;[^}]*height:\s*80px;/);
+  assert.match(css, /\.voice-enter-btn\s*\{[^}]*flex:\s*0\s+0\s+27%;[^}]*min-width:\s*74px;[^}]*max-width:\s*102px;[^}]*height:\s*76px;/);
   assert.match(css, /\.micro-has-sub::after\s*\{[^}]*width:\s*3px;[^}]*height:\s*3px;/);
   assert.match(css, /@media \(max-width:\s*350px\)[\s\S]*\.micro-row-sub \.micro-btn-labeled/);
   assert.equal((html.match(/class="voice-wave-bar"/g) ?? []).length, 5);
   assert.match(html, /class="voice-draft-dot"/);
   assert.match(html, /id="remote-workspace"[^>]*data-ime-open="false"/);
 
+  // Wave A aesthetic invariants: brand blue solid CTA on main voice button, restrained soft-blue active app chip,
+  // borderless apps-bar & topbar-device-btn, frameless voice composer card, unified 4-tier radii.
+  assert.match(css, /--voice-btn-bg:\s*#3b82f6;/);
+  assert.match(css, /--voice-btn-bg:\s*#2563eb;/);
+  assert.match(css, /\.app-chip\[data-active="true"\]\s*\{[^}]*background:\s*var\(--accent-soft\);[^}]*border-color:\s*transparent;/);
+  assert.match(css, /\.apps-bar\s*\{[^}]*background:\s*transparent;[^}]*border:\s*0;[^}]*padding:\s*0;/);
+  assert.match(css, /\.topbar-device-btn\s*\{[^}]*border:\s*1px solid transparent;[^}]*background:\s*transparent;/);
+  assert.match(css, /\.composer-card\[data-mode="voice"\]\s*\{[^}]*height:\s*86px;[^}]*background:\s*transparent;[^}]*border-color:\s*transparent;[^}]*box-shadow:\s*none;/);
+  assert.match(css, /\.voice-main-btn\[data-voice-mode="hold"\]/);
+  assert.match(css, /\.voice-main-btn\[data-voice-mode="locked"\][^}]*animation:\s*voice-locked-halo/);
+
   for (const token of [
     '--voice-btn-bg',
     '--voice-btn-bg-active',
     '--voice-btn-border',
     '--voice-btn-fg',
+    '--voice-enter-bg',
+    '--voice-hold-bg',
+    '--voice-locked-bg',
     '--voice-side-bg-hover',
     '--voice-draft-dot',
   ]) {
@@ -631,11 +723,148 @@ test('markup and stylesheet enforce W14-v5 5-key strip, dual-key voice deck, flo
   assert.match(css, /#micro-main \.micro-btn\s*\{[^}]*height:\s*36px;[^}]*min-height:\s*36px;/);
   assert.match(css, /\.remote-workspace\[data-ime-open="true"\]\s+\.apps-bar/);
   assert.doesNotMatch(css, /\.remote-workspace\[data-kbd-open="true"\]\s+\.apps-bar/);
-  assert.match(css, /\.composer-card\[data-mode="voice"\]\s*\{[^}]*height:\s*102px;/);
-  assert.match(css, /@media \(max-width:\s*350px\)[\s\S]*height:\s*98px;/);
-  assert.match(css, /@media \(max-height:\s*480px\)[\s\S]*height:\s*88px;/);
+  assert.match(css, /@media \(max-width:\s*350px\)[\s\S]*height:\s*82px;/);
+  assert.match(css, /@media \(max-height:\s*480px\)[\s\S]*height:\s*74px;/);
   assert.match(css, /\.voice-main-btn\s*\{[^}]*touch-action:\s*none;[^}]*user-select:\s*none;[^}]*-webkit-touch-callout:\s*none;/);
-  assert.match(app, /composerCard\?\.getBoundingClientRect\(\)\.height \|\| 102/);
+  assert.match(app, /composerCard\?\.getBoundingClientRect\(\)\.height \|\| 86/);
+});
+
+test('app.js Cmd+Tab system mode works with empty remoteApps, shows frosted HUD without fake names, and falls back to activate-app', context => {
+  context.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const sent = [];
+  const huds = [];
+  const trackpadEl = makeEl({ appSwitching: 'false', appSwitchCancel: 'false' });
+  const trackpadAppSwitcher = makeEl({ visible: 'false', mode: 'local', cancelArmed: 'false', dir: '0' });
+  const appSwitchTitleEl = makeEl();
+  const appSwitchCounterEl = makeEl();
+  const appSwitchPrevEl = makeEl();
+  const appSwitchCurrentEl = makeEl();
+  const appSwitchNextEl = makeEl();
+  const appSwitchHintEl = makeEl();
+  const appsListEl = { children: [] };
+  const trackpadDragBadge = makeEl();
+  const trackpadScrollBadge = makeEl();
+
+  const env = {
+    remoteState: { enabled: true, accessibility: true, appSwitcher: true },
+    remoteApps: [],
+    controlState: { isController: true },
+    session: { peer: { input: null } },
+    naturalScrollEnabled: true,
+    cardinalDpadEnabled: false,
+    appSwitchActive: false,
+    appSwitchMode: 'none',
+    appSwitchCancelArmed: false,
+    appSwitchSnapshot: [],
+    appSwitchIndex: 0,
+    appsListEl,
+    trackpadEl,
+    trackpadAppSwitcher,
+    appSwitchTitleEl,
+    appSwitchCounterEl,
+    appSwitchPrevEl,
+    appSwitchCurrentEl,
+    appSwitchNextEl,
+    appSwitchHintEl,
+    trackpadDragBadge,
+    trackpadScrollBadge,
+    ARROW_HUD_LABELS: {},
+    voiceGuide: { dismiss() {} },
+    sendControl: msg => { sent.push(msg); return true; },
+    buildMouseClickMessage,
+    buildMouseButtonMessage,
+    buildKeyMessage,
+    buildActivateAppMessage,
+    createRemoteAppSwitchController,
+    createInputFrameCoalescer,
+    createTrackpadController,
+    flashTrackpadDirection() {},
+    showTrackpadHud: msg => huds.push(msg),
+    noteRemoteActivity() {},
+    haptics: {
+      tapLight() {},
+      impactMedium() {},
+      selectionTick() {},
+      appSwitchStart() {},
+      appSwitchStep() {},
+      dragStart() {},
+      edgeBump() {},
+    },
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  };
+
+  const exportsObj = runInNewContext(
+    section('function syncAppBarSwitchHighlight()', 'const modifierController =') +
+    '; ({ trackpad, remoteAppSwitch });',
+    env,
+  );
+  const { trackpad, remoteAppSwitch } = exportsObj;
+
+  const bounds = { left: 0, top: 0, width: 340, height: 300 };
+
+  // 1) System appSwitcher === true works with EMPTY remoteApps, sends begin -> keepalive -> step -> commit
+  trackpad.pointerDown({ id: 1, x: 160, y: 150, time: 0, bounds });
+  context.mock.timers.tick(360);
+  assert.equal(trackpadAppSwitcher.dataset.visible, 'true');
+  assert.equal(trackpadAppSwitcher.dataset.mode, 'system');
+  assert.equal(appSwitchTitleEl.textContent, '⌘ Tab');
+  assert.equal(appSwitchHintEl.textContent, '松手切换 · ↑ 上滑取消');
+  assert.deepEqual(sent, [{ type: 'app-switch', id: 1, seq: 1, action: 'begin' }]);
+
+  remoteAppSwitch.handleStateMessage({ type: 'app-switch-state', id: 1, state: 'started' });
+  assert.equal(appSwitchCounterEl.textContent, '已打开');
+
+  context.mock.timers.tick(250);
+  assert.deepEqual(sent.at(-1), { type: 'app-switch', id: 1, seq: 2, action: 'keepalive' });
+
+  // Swipe right 1 step (46px) -> shows directional indicator, NEVER fake app name
+  trackpad.pointerMove({ id: 1, x: 160 + 46, y: 150, time: 620 });
+  assert.equal(trackpadAppSwitcher.dataset.dir, '1');
+  assert.equal(appSwitchCounterEl.textContent, '+1');
+  assert.equal(appSwitchCurrentEl.textContent, '→ 下一应用');
+
+  // Release immediately flushes pending step BEFORE commit
+  trackpad.pointerUp({ id: 1, x: 160 + 46, y: 150, time: 630 });
+  assert.deepEqual(sent.slice(-2), [
+    { type: 'app-switch', id: 1, seq: 3, action: 'step', delta: 1 },
+    { type: 'app-switch', id: 1, seq: 4, action: 'commit' },
+  ]);
+  assert.equal(trackpadAppSwitcher.dataset.visible, 'false');
+
+  // 2) System mode slide-up >= 56px arms cancel and release sends cancel (no commit, stops keepalive)
+  sent.length = 0;
+  trackpad.pointerDown({ id: 2, x: 160, y: 150, time: 1000, bounds });
+  context.mock.timers.tick(360);
+  trackpad.pointerMove({ id: 2, x: 160, y: 150 - 60, time: 1400 });
+  assert.equal(trackpadAppSwitcher.dataset.cancelArmed, 'true');
+  assert.equal(trackpadEl.dataset.appSwitchCancel, 'true');
+  assert.equal(appSwitchHintEl.textContent, '松手取消切换');
+  trackpad.pointerUp({ id: 2, x: 160, y: 150 - 60, time: 1450 });
+  assert.deepEqual(sent, [
+    { type: 'app-switch', id: 2, seq: 1, action: 'begin' },
+    { type: 'app-switch', id: 2, seq: 2, action: 'cancel' },
+  ]);
+  context.mock.timers.tick(600);
+  assert.equal(sent.length, 2);
+
+  // 3) Fallback when appSwitcher === false uses local remoteApps + activate-app
+  sent.length = 0;
+  env.remoteState = { enabled: true, accessibility: true, appSwitcher: false };
+  env.remoteApps = [
+    { pid: 10, bundleId: 'com.apple.Safari', name: 'Safari', active: true },
+    { pid: 20, bundleId: 'com.apple.Terminal', name: 'Terminal', active: false },
+  ];
+  trackpad.pointerDown({ id: 3, x: 160, y: 150, time: 3000, bounds });
+  context.mock.timers.tick(360);
+  assert.equal(trackpadAppSwitcher.dataset.mode, 'local');
+  assert.equal(appSwitchCurrentEl.textContent, 'Safari');
+  trackpad.pointerMove({ id: 3, x: 160 + 46, y: 150, time: 3400 });
+  assert.equal(appSwitchCurrentEl.textContent, 'Terminal');
+  trackpad.pointerUp({ id: 3, x: 160 + 46, y: 150, time: 3450 });
+  assert.deepEqual(sent, [{ type: 'activate-app', pid: 20, bundleId: 'com.apple.Terminal' }]);
 });
 
 test('W14-v5 unified topbar & pre-connect device switcher dropdown sorts online first, handles cluster hosts, Esc & empty state', () => {

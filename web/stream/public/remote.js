@@ -39,6 +39,13 @@ const ALLOWED_KEY_SET = new Set([...REMOTE_SPECIAL_KEYS, ...REMOTE_ANSI_KEYS]);
 const DICTATION_ACTIONS = new Set(['start', 'stop', 'cancel', 'skip-polish']);
 const MEDIA_ACTIONS = new Set(['play-pause', 'vol-up', 'vol-down', 'mute']);
 const MOUSE_BUTTONS = new Set(['left', 'right']);
+const APP_SWITCH_ACTIONS = new Set(['begin', 'step', 'keepalive', 'commit', 'cancel']);
+const APP_SWITCH_STATES = new Set(['started', 'ended', 'error']);
+
+export const APP_SWITCH_KEEPALIVE_MS = 250;
+export const APP_SWITCH_STEP_COALESCE_MS = 24;
+export const APP_SWITCH_MAX_DELTA = 16;
+export const APP_SWITCH_MAX_ID = 0xFFFFFFFF;
 
 const BROWSER_KEY_MAP = Object.freeze({
   Enter: 'enter',
@@ -205,6 +212,286 @@ export function buildMediaMessage(action) {
   return { type: 'media', action };
 }
 
+export function buildAppSwitchMessage({ id, seq, action, delta } = {}) {
+  if (!Number.isInteger(id) || id < 1 || id > APP_SWITCH_MAX_ID) return null;
+  if (!Number.isInteger(seq) || seq < 1) return null;
+  if (!APP_SWITCH_ACTIONS.has(action)) return null;
+  if (action === 'step') {
+    if (!Number.isInteger(delta) || delta === 0 || Math.abs(delta) > APP_SWITCH_MAX_DELTA) {
+      return null;
+    }
+    return { type: 'app-switch', id, seq, action, delta };
+  }
+  return { type: 'app-switch', id, seq, action };
+}
+
+export function parseAppSwitchStateMessage(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (raw.type !== 'app-switch-state') return null;
+  const id = typeof raw.id === 'boolean' ? Number.NaN : Number(raw.id);
+  if (!Number.isInteger(id) || id < 1 || id > APP_SWITCH_MAX_ID) return null;
+  if (!APP_SWITCH_STATES.has(raw.state)) return null;
+  const code = typeof raw.code === 'string' ? sanitizeMetaLabel(raw.code, 64) : '';
+  return code
+    ? { type: 'app-switch-state', id, state: raw.state, code }
+    : { type: 'app-switch-state', id, state: raw.state };
+}
+
+export function createRemoteAppSwitchController({
+  sendControl = () => false,
+  isSystemEnabled = () => false,
+  keepaliveMs = APP_SWITCH_KEEPALIVE_MS,
+  stepCoalesceMs = APP_SWITCH_STEP_COALESCE_MS,
+  maxDelta = APP_SWITCH_MAX_DELTA,
+  scheduleTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = id => clearTimeout(id),
+  scheduleInterval = (fn, ms) => setInterval(fn, ms),
+  clearIntervalFn = id => clearInterval(id),
+  onStateChange = () => {},
+  onServerError = () => {},
+} = {}) {
+  const safeKeepaliveMs = Number.isFinite(keepaliveMs) && keepaliveMs > 0
+    ? Math.trunc(keepaliveMs)
+    : APP_SWITCH_KEEPALIVE_MS;
+  const safeCoalesceMs = Number.isFinite(stepCoalesceMs) && stepCoalesceMs >= 0
+    ? Math.trunc(stepCoalesceMs)
+    : APP_SWITCH_STEP_COALESCE_MS;
+  const safeMaxDelta = Number.isInteger(maxDelta) && maxDelta >= 1 && maxDelta <= APP_SWITCH_MAX_DELTA
+    ? maxDelta
+    : APP_SWITCH_MAX_DELTA;
+
+  let nextId = 0;
+  let active = null; // { id, seq, serverState, pendingDelta, totalSteps, lastDir, cancelArmed }
+  let keepaliveTimer = null;
+  let stepTimer = null;
+
+  function clearTimers() {
+    if (keepaliveTimer !== null) {
+      clearIntervalFn(keepaliveTimer);
+      keepaliveTimer = null;
+    }
+    if (stepTimer !== null) {
+      clearTimer(stepTimer);
+      stepTimer = null;
+    }
+  }
+
+  function getSnapshot() {
+    if (!active) {
+      return {
+        active: false,
+        id: 0,
+        serverState: 'idle',
+        totalSteps: 0,
+        lastDir: 0,
+        cancelArmed: false,
+      };
+    }
+    return {
+      active: true,
+      id: active.id,
+      serverState: active.serverState,
+      totalSteps: active.totalSteps,
+      lastDir: active.lastDir,
+      cancelArmed: active.cancelArmed,
+    };
+  }
+
+  function emitState() {
+    onStateChange(getSnapshot());
+  }
+
+  function flushPendingStep({ allowAbort = true } = {}) {
+    if (stepTimer !== null) {
+      clearTimer(stepTimer);
+      stepTimer = null;
+    }
+    if (!active || active.pendingDelta === 0) return true;
+    let remaining = active.pendingDelta;
+    active.pendingDelta = 0;
+    while (remaining !== 0) {
+      const sign = remaining > 0 ? 1 : -1;
+      const chunk = sign * Math.min(Math.abs(remaining), safeMaxDelta);
+      remaining -= chunk;
+      active.seq += 1;
+      const msg = buildAppSwitchMessage({
+        id: active.id,
+        seq: active.seq,
+        action: 'step',
+        delta: chunk,
+      });
+      if (!msg || !sendControl(msg)) {
+        if (allowAbort) {
+          clearTimers();
+          active = null;
+          emitState();
+        }
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function armKeepalive() {
+    clearTimers();
+    keepaliveTimer = scheduleInterval(() => {
+      if (!active) {
+        clearTimers();
+        return;
+      }
+      active.seq += 1;
+      const msg = buildAppSwitchMessage({
+        id: active.id,
+        seq: active.seq,
+        action: 'keepalive',
+      });
+      if (!msg || !sendControl(msg)) {
+        clearTimers();
+        active = null;
+        emitState();
+      }
+    }, safeKeepaliveMs);
+  }
+
+  function cancel({ send = true } = {}) {
+    if (!active) return false;
+    const current = active;
+    clearTimers();
+    active = null;
+    if (send) {
+      current.seq += 1;
+      const msg = buildAppSwitchMessage({
+        id: current.id,
+        seq: current.seq,
+        action: 'cancel',
+      });
+      if (msg) {
+        sendControl(msg);
+      }
+    }
+    emitState();
+    return true;
+  }
+
+  return {
+    begin() {
+      if (!isSystemEnabled()) {
+        return { started: false, mode: 'fallback', id: 0 };
+      }
+      if (active) {
+        cancel({ send: true });
+      }
+      const id = nextId >= APP_SWITCH_MAX_ID ? 1 : nextId + 1;
+      nextId = id;
+      const msg = buildAppSwitchMessage({ id, seq: 1, action: 'begin' });
+      if (!msg || !sendControl(msg)) {
+        return { started: false, mode: 'error', id: 0 };
+      }
+      active = {
+        id,
+        seq: 1,
+        serverState: 'pending',
+        pendingDelta: 0,
+        totalSteps: 0,
+        lastDir: 0,
+        cancelArmed: false,
+      };
+      armKeepalive();
+      emitState();
+      return { started: true, mode: 'system', id };
+    },
+
+    step(delta) {
+      if (!active || !Number.isInteger(delta) || delta === 0) return false;
+      active.totalSteps += delta;
+      active.lastDir = delta > 0 ? 1 : -1;
+      active.pendingDelta += delta;
+      if (safeCoalesceMs === 0) {
+        const ok = flushPendingStep();
+        if (ok) emitState();
+        return ok;
+      }
+      if (stepTimer === null) {
+        stepTimer = scheduleTimer(() => {
+          stepTimer = null;
+          flushPendingStep();
+        }, safeCoalesceMs);
+      }
+      emitState();
+      return true;
+    },
+
+    setCancelArmed(armed) {
+      if (!active) return false;
+      const next = Boolean(armed);
+      if (active.cancelArmed === next) return false;
+      active.cancelArmed = next;
+      emitState();
+      return true;
+    },
+
+    commit() {
+      if (!active) return false;
+      if (keepaliveTimer !== null) {
+        clearIntervalFn(keepaliveTimer);
+        keepaliveTimer = null;
+      }
+      const flushed = flushPendingStep({ allowAbort: true });
+      if (!flushed || !active) return false;
+      const current = active;
+      clearTimers();
+      active = null;
+      current.seq += 1;
+      const msg = buildAppSwitchMessage({
+        id: current.id,
+        seq: current.seq,
+        action: 'commit',
+      });
+      const sent = Boolean(msg && sendControl(msg));
+      emitState();
+      return sent;
+    },
+
+    cancel,
+
+    handleStateMessage(raw) {
+      const parsed = parseAppSwitchStateMessage(raw);
+      if (!parsed) return false;
+      if (!active || parsed.id !== active.id) return false;
+      if (parsed.state === 'started') {
+        active.serverState = 'started';
+        emitState();
+        return true;
+      }
+      if (parsed.state === 'ended') {
+        clearTimers();
+        active = null;
+        emitState();
+        return true;
+      }
+      if (parsed.state === 'error') {
+        clearTimers();
+        active = null;
+        emitState();
+        onServerError(parsed);
+        return true;
+      }
+      return false;
+    },
+
+    resetChannel() {
+      cancel({ send: false });
+      nextId = 0;
+    },
+
+    isActive() {
+      return Boolean(active);
+    },
+
+    getSnapshot,
+  };
+}
+
 export function parseRemoteStateMessage(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   if (raw.type !== 'remote-state') return null;
@@ -212,6 +499,7 @@ export function parseRemoteStateMessage(raw) {
     type: 'remote-state',
     enabled: Boolean(raw.enabled),
     accessibility: Boolean(raw.accessibility),
+    appSwitcher: raw.appSwitcher === true,
   };
 }
 

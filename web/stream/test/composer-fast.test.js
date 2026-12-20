@@ -241,8 +241,8 @@ test('composer, screen-off and icon toolbar retain labels and safe layout', () =
   assert.deepEqual(mainIds, ['voice-kbd-btn', 'nav-toggle', 'key-backspace', 'key-escape', 'key-undo']);
   assert.match(css, /content: attr\(data-replicated-value\)/);
   assert.match(css, /--composer-max-h:\s*92px/);
-  assert.match(css, /\.composer-card\s*\{[^}]*border-radius:\s*26px/);
-  assert.match(css, /\.composer-card\s*\{[^}]*padding:\s*14px 10px 10px 16px/);
+  assert.match(css, /\.composer-card\s*\{[^}]*border-radius:\s*var\(--radius-stage\)/);
+  assert.match(css, /\.composer-card\s*\{[^}]*padding:\s*10px 10px 8px 14px/);
   assert.match(css, /\.kbd-input\s*\{[^}]*overflow-y:\s*auto/);
 });
 
@@ -280,7 +280,7 @@ test('keepKeyboardFocus preserves focus on [data-keep-kbd="true"] and allows att
 
   const html = read('mic.html');
   const keepAttr = id => html.match(new RegExp('id="' + id + '"[^>]*data-keep-kbd="(true|false)"'))?.[1];
-  for (const id of ['topbar-theme', 'caption-skip-polish', 'screen-card']) {
+  for (const id of ['topbar-screen', 'topbar-mute', 'caption-skip-polish', 'screen-card']) {
     assert.equal(dispatchDown('mousedown', keepAttr(id)), true, id);
   }
   for (const id of ['screen-fullscreen-btn', 'screen-pip-btn']) {
