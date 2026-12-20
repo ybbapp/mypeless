@@ -195,7 +195,9 @@ final class CandidateGridPanel: UIView, UICollectionViewDataSource, UICollection
         collectionView.backgroundColor = .clear
         collectionView.alwaysBounceVertical = true
         collectionView.showsVerticalScrollIndicator = true
+        collectionView.scrollsToTop = false
         collectionView.delaysContentTouches = false
+        collectionView.disableKeyboardScrollEdgeEffects()
         collectionView.dataSource = self
         collectionView.delegate = self
         collectionView.register(CandidateGridCell.self, forCellWithReuseIdentifier: CandidateGridCell.reuseID)

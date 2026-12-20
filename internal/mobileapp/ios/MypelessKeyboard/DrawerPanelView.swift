@@ -77,6 +77,8 @@ final class DrawerPanelView: UIView {
         hostScroll.layer.cornerRadius = 12
         hostScroll.layer.cornerCurve = .continuous
         hostScroll.alwaysBounceVertical = true
+        hostScroll.scrollsToTop = false
+        hostScroll.disableKeyboardScrollEdgeEffects()
         addSubview(hostScroll)
     }
 
