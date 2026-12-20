@@ -71,7 +71,7 @@ export MYGO_LDFLAGS="${MYGO_LDFLAGS:+$MYGO_LDFLAGS }-checklinkname=0"
 if [[ -z "${IME_DIST:-}" ]]; then
     ime_cache="${XDG_CACHE_HOME:-$HOME/.cache}"
     if [[ "$(uname -s)" == Darwin ]]; then ime_cache="$HOME/Library/Caches"; fi
-    IME_DIST="$ime_cache/mypeless/ime/v1"
+    IME_DIST="$ime_cache/mypeless/ime/v2"
 fi
 export IME_DIST
 if [[ "${REQUIRE_IME_PACK:-0}" == 1 ]] && grep -q '^ime-check:' Makefile; then
@@ -79,27 +79,31 @@ if [[ "${REQUIRE_IME_PACK:-0}" == 1 ]] && grep -q '^ime-check:' Makefile; then
 fi
 ime_packs_json=""
 if [[ "${REQUIRE_IME_PACK:-0}" == 1 || -f "$IME_DIST/base-zh.pack" || -f "$IME_DIST/base-en.pack" || -f "$IME_DIST/assoc-zh.pack" ]]; then
-    ime_packs_json=$(python3 - "$IME_DIST" "${REQUIRE_IME_PACK:-0}" <<'PY'
+    ime_packs_json=$(python3 - "$IME_DIST" "${REQUIRE_IME_PACK:-0}" "${IME_NO_ASSOC:-0}" <<'PY'
 import hashlib, json, pathlib, sys
 dist = pathlib.Path(sys.argv[1])
 require_pack = sys.argv[2] == '1'
+no_assoc = sys.argv[3] in ('1', 'true')
 limits = {
     'base-zh.pack': (96, 40 * 1024 * 1024, b'MPY1'),
     'base-en.pack': (96, 16 * 1024 * 1024, b'MPY1'),
     'assoc-zh.pack': (64, 16 * 1024 * 1024, b'MPA1'),
 }
+required = {'base-zh.pack', 'base-en.pack'} if require_pack else set()
+if require_pack and not no_assoc:
+    required.add('assoc-zh.pack')
 verified = {}
-base_pack = dist / 'base-zh.pack'
-if require_pack and not base_pack.is_file():
-    sys.exit(f'Missing required IME pack: {base_pack}')
 manifest = dist / 'manifest.json'
 meta = json.loads(manifest.read_bytes()) if manifest.is_file() else None
 if require_pack and meta is None:
     sys.exit(f'Missing IME manifest: {manifest}')
+files = meta.get('files') if isinstance(meta, dict) and isinstance(meta.get('files'), dict) else {}
 
 for name, (min_sz, max_sz, magic) in limits.items():
     pack = dist / name
     if not pack.is_file():
+        if name in required:
+            sys.exit(f'Missing required IME pack: {pack}')
         continue
     sz = pack.stat().st_size
     if not (min_sz <= sz <= max_sz):
@@ -112,7 +116,14 @@ for name, (min_sz, max_sz, magic) in limits.items():
     if name == 'base-zh.pack' and meta is not None:
         expected = dict(format=1, baseVersion=1, bytes=len(data), sha256=sha)
         if any(meta.get(k) != v for k, v in expected.items()):
-            sys.exit('IME manifest mismatch')
+            sys.exit('IME manifest mismatch for base-zh.pack')
+    if meta is not None:
+        entry = files.get(name)
+        if entry is not None:
+            if entry.get('bytes') != len(data) or entry.get('sha256') != sha:
+                sys.exit(f'IME manifest mismatch for {name}')
+        elif name != 'base-zh.pack' and require_pack:
+            sys.exit(f'IME manifest missing entry for {name}')
 
 print(json.dumps(verified))
 PY

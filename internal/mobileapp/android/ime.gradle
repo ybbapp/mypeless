@@ -18,7 +18,7 @@ if (manifestPath && resourcePath && System.getenv('MYPELESS_IME_XML')) {
 def cache = System.getProperty('os.name').startsWith('Mac') ?
     new File(System.getProperty('user.home'), 'Library/Caches') :
     new File(System.getenv('XDG_CACHE_HOME') ?: System.getProperty('user.home') + '/.cache')
-def dist = new File(System.getenv('IME_DIST') ?: new File(cache, 'mypeless/ime/v1').path)
+def dist = new File(System.getenv('IME_DIST') ?: new File(cache, 'mypeless/ime/v2').path)
 gradle.beforeProject { project ->
     project.pluginManager.withPlugin('com.android.application') {
         def android = project.extensions.getByName('android')
@@ -29,7 +29,8 @@ gradle.beforeProject { project ->
             def copyPack = project.tasks.register('copyMypelessImePack', Sync) {
                 from(dist) {
                     include 'base-zh.pack', 'base-en.pack', 'assoc-zh.pack',
-                            'NOTICE', 'LICENSE', 'CHANGES', 'lock.json', 'manifest.json'
+                            'NOTICE', 'LICENSE', 'CHANGES', 'lock.json',
+                            'wanxiang-lock.json', 'libime-lm-lock.json', 'manifest.json'
                     into 'ime'
                 }
                 into assets

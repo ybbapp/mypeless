@@ -85,33 +85,46 @@ xcrun --sdk iphoneos swiftc -sdk "$sdk" -target arm64-apple-ios16.0 -O -swift-ve
     "$src/IMECompute.swift" "$src/MPYFile.swift" "$src/AssocPack.swift" "$src/IMEPackStore.swift" \
     "$src/MypelessKeyboard/"*.swift -o "$appex/MypelessKeyboard"
 
-dist="${IME_DIST:-$HOME/Library/Caches/mypeless/ime/v1}"
-if [[ -z "${IME_DIST:-}" && ! -f "$dist/base-zh.pack" && -f "$HOME/.cache/mypeless/ime/v1/base-zh.pack" ]]; then
-    dist="$HOME/.cache/mypeless/ime/v1"
+dist="${IME_DIST:-$HOME/Library/Caches/mypeless/ime/v2}"
+if [[ -z "${IME_DIST:-}" && ! -f "$dist/base-zh.pack" && -f "$HOME/.cache/mypeless/ime/v2/base-zh.pack" ]]; then
+    dist="$HOME/.cache/mypeless/ime/v2"
 fi
 if [[ "${REQUIRE_IME_PACK:-0}" == 1 ]]; then
-    [[ -f "$dist/manifest.json" && -f "$dist/base-zh.pack" ]] || {
-        echo "Missing IME pack or manifest in $dist. Run make ime-check first." >&2; exit 1;
+    required_packs=(base-zh.pack base-en.pack)
+    if [[ "${IME_NO_ASSOC:-0}" != 1 && "${IME_NO_ASSOC:-}" != true ]]; then
+        required_packs+=(assoc-zh.pack)
+    fi
+    [[ -f "$dist/manifest.json" ]] || {
+        echo "Missing IME manifest in $dist. Run make ime-check first." >&2; exit 1;
     }
+    for pack_name in "${required_packs[@]}"; do
+        [[ -f "$dist/$pack_name" ]] || {
+            echo "Missing required IME pack $dist/$pack_name. Run make ime-check first." >&2; exit 1;
+        }
+    done
     if grep -q '^ime-check:' Makefile; then
         make ime-check IME_DIST="$work/ime-check"
-        cmp "$work/ime-check/base-zh.pack" "$dist/base-zh.pack"
+        for pack_name in "${required_packs[@]}"; do
+            cmp "$work/ime-check/$pack_name" "$dist/$pack_name"
+        done
     fi
 fi
 if [[ -f "$dist/base-zh.pack" || -f "$dist/base-en.pack" || -f "$dist/assoc-zh.pack" ]]; then
     # The signed extension checks only the header and individual accesses.
-    # Fully validate even externally supplied packs before embedding them (up to 40 MiB each).
+    # Fully validate even externally supplied packs before embedding them.
     cat > "$work/main.swift" <<'SWIFT'
 import Foundation
 let kind = CommandLine.arguments[1]
 let path = URL(fileURLWithPath: CommandLine.arguments[2])
+let maxBytes = Int(CommandLine.arguments[3]) ?? MPYFile.maxBaseSize
 do {
     switch kind {
     case "mpy":
         let pack = try MPYFile(url: path, personal: false)
-        guard pack.byteSize <= 40 * 1024 * 1024 else { throw MPYError.tooLarge }
+        guard pack.byteSize <= maxBytes else { throw MPYError.tooLarge }
     case "mpa":
-        _ = try AssocPack(url: path, bundled: false)
+        let assoc = try AssocPack(url: path, bundled: false)
+        guard assoc.byteSize <= maxBytes else { throw MPYError.tooLarge }
     default:
         throw MPYError.invalid
     }
@@ -124,21 +137,8 @@ SWIFT
 fi
 if [[ -f "$dist/base-zh.pack" ]]; then
     cp "$dist/base-zh.pack" "$appex/base-zh.pack"
-    "$work/check-pack" mpy "$appex/base-zh.pack"
-    if [[ -f "$dist/manifest.json" || "${REQUIRE_IME_PACK:-0}" == 1 ]]; then
-        python3 - "$appex/base-zh.pack" "$dist/manifest.json" <<'PY'
-import hashlib, json, pathlib, sys
-pack, manifest = map(pathlib.Path, sys.argv[1:])
-meta = json.loads(manifest.read_text())
-size = pack.stat().st_size
-if size > 40 * 1024 * 1024:
-    sys.exit('base-zh.pack exceeds 40 MiB limit')
-if (meta.get('format'), meta.get('baseVersion'), meta.get('bytes'), meta.get('sha256')) != (
-        1, 1, size, hashlib.sha256(pack.read_bytes()).hexdigest()):
-    sys.exit('Invalid base-zh.pack manifest or SHA-256')
-PY
-    fi
-    for notice in NOTICE LICENSE CHANGES; do
+    "$work/check-pack" mpy "$appex/base-zh.pack" 41943040
+    for notice in NOTICE LICENSE CHANGES lock.json wanxiang-lock.json libime-lm-lock.json; do
         if [[ -f "$dist/$notice" ]]; then cp "$dist/$notice" "$appex/IME-$notice"; fi
     done
 else
@@ -146,11 +146,51 @@ else
 fi
 if [[ -f "$dist/base-en.pack" ]]; then
     cp "$dist/base-en.pack" "$appex/base-en.pack"
-    "$work/check-pack" mpy "$appex/base-en.pack"
+    "$work/check-pack" mpy "$appex/base-en.pack" 16777216
 fi
 if [[ -f "$dist/assoc-zh.pack" ]]; then
     cp "$dist/assoc-zh.pack" "$appex/assoc-zh.pack"
-    "$work/check-pack" mpa "$appex/assoc-zh.pack"
+    "$work/check-pack" mpa "$appex/assoc-zh.pack" 16777216
+fi
+if [[ ( -f "$appex/base-zh.pack" || -f "$appex/base-en.pack" || -f "$appex/assoc-zh.pack" ) && ( -f "$dist/manifest.json" || "${REQUIRE_IME_PACK:-0}" == 1 ) ]]; then
+    python3 - "$appex" "$dist/manifest.json" "${REQUIRE_IME_PACK:-0}" "${IME_NO_ASSOC:-0}" <<'PY'
+import hashlib, json, pathlib, sys
+appex = pathlib.Path(sys.argv[1])
+manifest = pathlib.Path(sys.argv[2])
+require_pack = sys.argv[3] == '1'
+no_assoc = sys.argv[4] in ('1', 'true')
+if not manifest.is_file():
+    sys.exit(f'Missing IME manifest: {manifest}')
+meta = json.loads(manifest.read_text())
+files = meta.get('files') if isinstance(meta.get('files'), dict) else {}
+limits = {
+    'base-zh.pack': 40 * 1024 * 1024,
+    'base-en.pack': 16 * 1024 * 1024,
+    'assoc-zh.pack': 16 * 1024 * 1024,
+}
+required = {'base-zh.pack', 'base-en.pack'} if require_pack else set()
+if require_pack and not no_assoc:
+    required.add('assoc-zh.pack')
+for name, limit in limits.items():
+    pack = appex / name
+    if not pack.is_file():
+        if name in required:
+            sys.exit(f'Missing required embedded IME pack: {name}')
+        continue
+    size = pack.stat().st_size
+    if size > limit:
+        sys.exit(f'{name} exceeds {limit} byte limit')
+    sha = hashlib.sha256(pack.read_bytes()).hexdigest()
+    if name == 'base-zh.pack':
+        if (meta.get('format'), meta.get('baseVersion'), meta.get('bytes'), meta.get('sha256')) != (1, 1, size, sha):
+            sys.exit('Invalid base-zh.pack manifest or SHA-256')
+    entry = files.get(name)
+    if entry is not None:
+        if entry.get('bytes') != size or entry.get('sha256') != sha:
+            sys.exit(f'Manifest mismatch for {name}')
+    elif name != 'base-zh.pack' and require_pack:
+        sys.exit(f'Manifest missing entry for {name}')
+PY
 fi
 if [[ "$include_watch" == "1" ]]; then
     echo "Building MypelessWatch.app ($watch_bundle_id, companion=$host_bundle_id, version=$app_version/$app_build_number)..."

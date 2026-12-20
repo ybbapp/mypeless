@@ -18,13 +18,13 @@ if [[ -z "${MYGO_UPDATER_PRIVATE_KEY:-}" ]]; then
     fi
 fi
 
-make ime-build IME_DIST="$PWD/build/ime-windows"
+make ime-build IME_NO_ASSOC=1 IME_DIST="$PWD/build/ime-windows"
 # MyGo includes platform resources in the installer and update archive.
 ime_dir=cmd/mypeless-win/resources/windows/ime
 mkdir -p "$(dirname "$ime_dir")"
 mkdir "$ime_dir"
-trap 'rm -f "$ime_dir"/{readings.tsv,NOTICE,LICENSE,CHANGES,lock.json}; rmdir "$ime_dir"' EXIT
-cp build/ime-windows/{readings.tsv,NOTICE,LICENSE,CHANGES,lock.json} "$ime_dir"/
+trap 'rm -f "$ime_dir"/{readings.tsv,NOTICE,LICENSE,CHANGES,lock.json,domains-manifest.json,wanxiang-lock.json}; rmdir "$ime_dir"' EXIT
+cp build/ime-windows/{readings.tsv,NOTICE,LICENSE,CHANGES,lock.json,domains-manifest.json,wanxiang-lock.json} "$ime_dir"/
 go tool mygo build -platform windows/amd64 -version "$version" ./cmd/mypeless-win
 
 win_dir="build/windows-amd64"
