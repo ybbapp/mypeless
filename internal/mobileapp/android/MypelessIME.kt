@@ -8,7 +8,9 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -128,7 +130,7 @@ class MypelessIME : InputMethodService() {
                     if (ticket != scan) return@post
                     pending--
                     if (ok) online = (online + route).sortedBy { it.latency }.distinctBy { it.id }
-                    hostButton.text = hostTitle()
+                    updateHostButton()
                     if (hostsVisible) hostList()
                 }
             }
@@ -148,20 +150,43 @@ class MypelessIME : InputMethodService() {
         }
     }
 
+    private fun hostStatusColor(): Int = with(keyboard) {
+        when {
+            activeRoute != null || target() != null -> statusOnline
+            routes.isNotEmpty() && pending > 0 -> statusScanning
+            else -> statusOffline
+        }
+    }
+
+    private fun updateHostButton() {
+        if (!::hostButton.isInitialized) return
+        hostButton.text = hostTitle()
+        hostButton.setCompoundDrawables(keyboard.dotDrawable(hostStatusColor()), null, null, null)
+    }
+
     private fun toolbar() = with(keyboard) {
         toolbar.removeAllViews()
-        hostButton = key(toolbar, hostTitle(), 3f) {
+        val hostEnabled = !busy && result.isEmpty()
+        hostButton = toolbarButton(hostTitle(), 2.65f, pill = true, enabled = hostEnabled) {
             if (hostsVisible) typing() else if (!busy && result.isEmpty()) hostList()
+        }.apply {
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            setPadding(dp(12), 0, dp(10), 0)
+            compoundDrawablePadding = dp(7)
+            setCompoundDrawables(dotDrawable(hostStatusColor()), null, null, null)
         }
-        hostButton.isEnabled = !busy && result.isEmpty()
-        key(toolbar, if (voiceVisible || hostsVisible) "键盘" else "粘贴") {
-            if (voiceVisible || hostsVisible) typing()
+        val returnToKeyboard = voiceVisible || hostsVisible
+        toolbarButton(if (returnToKeyboard) "键盘" else "粘贴", 1.05f,
+            tintText = if (returnToKeyboard) accentText else ink) {
+            if (returnToKeyboard) typing()
             else input.settle { currentInputConnection?.performContextMenuAction(android.R.id.paste) }
         }
-        key(toolbar, "润色") { submit(true) }.isEnabled = !busy && !input.session.secure
-        key(toolbar, if (listening) "停止" else "语音", highlighted = true) {
+        toolbarButton("润色", 1.05f, enabled = !busy && !input.session.secure) { submit(true) }
+        val voiceEnabled = !input.session.secure && (listening || !busy && result.isEmpty())
+        toolbarButton(if (listening) "停止" else "语音", 1.25f,
+            highlighted = !listening, dangerTone = listening, enabled = voiceEnabled) {
             if (listening) stop() else submit(false)
-        }.isEnabled = !input.session.secure && (listening || !busy && result.isEmpty())
+        }
     }
 
     private fun typing() {
@@ -186,26 +211,79 @@ class MypelessIME : InputMethodService() {
         toolbar()
         with(keyboard) {
             clearBody()
-            val header = row()
-            key(header, "自动 · 最低延迟", 2f, highlighted = choice.isEmpty()) { choose("") }
-            key(header, "刷新") {
+            val header = row(height = toolbarHeight)
+            key(header, "自动 · 最低延迟", 2.2f, highlighted = choice.isEmpty()) { choose("") }
+            key(header, "刷新", 1f) {
                 discover()
                 hostList()
             }
-            val list = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-            body.addView(ScrollView(context).apply { addView(list) }, -1, unitHeight * 3)
-            if (routes.isEmpty()) list.addView(label("请先在 Mypeless 中配对电脑"), -1, unitHeight)
+            val list = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(2), dp(4), dp(2), dp(2))
+            }
+            body.addView(ScrollView(context).apply { addView(list) },
+                LinearLayout.LayoutParams(-1, 0, 1f))
+            if (routes.isEmpty()) {
+                list.addView(label("请先在 Mypeless 中配对电脑").apply {
+                    textSize = 14f
+                    setTextColor(secondaryInk)
+                }, -1, unitHeight * 2)
+                return
+            }
             val offline = routes.distinctBy { it.id }.filter { host -> online.none { it.id == host.id } }
             for (host in online + offline) {
-                val delay = if (host in online) host.latency.toString() + " ms" else if (pending > 0) "探测中" else "离线"
-                key(row(list), host.name + "   ·   " + host.ip + "   ·   " + delay,
-                    highlighted = host.id == choice) { choose(host.id) }
+                val isOnline = host in online
+                val isSelected = host.id == choice
+                val statusText = if (isOnline) "${host.latency} ms" else if (pending > 0) "探测中" else "离线"
+                val dotColor = if (isOnline) statusOnline else if (pending > 0) statusScanning else statusOffline
+                val item = LinearLayout(context).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = flatRipple(
+                        fill = if (isSelected) accentSoft else cardBg,
+                        radiusDp = 10,
+                        hInsetDp = 1f,
+                        vInsetDp = 3f,
+                        border = if (isSelected) accent else cardBorder
+                    )
+                    setPadding(dp(13), dp(6), dp(13), dp(6))
+                    setOnClickListener {
+                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        choose(host.id)
+                    }
+                }
+                val title = label(host.name).apply {
+                    gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                    textSize = 14.5f
+                    typeface = mediumTypeface
+                    setSingleLine()
+                    ellipsize = TextUtils.TruncateAt.END
+                    compoundDrawablePadding = dp(8)
+                    setCompoundDrawables(dotDrawable(dotColor), null, null, null)
+                }
+                val ip = label(host.ip).apply {
+                    gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                    textSize = 12f
+                    setTextColor(secondaryInk)
+                    setSingleLine()
+                    setPadding(dp(8), 0, dp(8), 0)
+                }
+                val latency = label(statusText).apply {
+                    gravity = Gravity.CENTER_VERTICAL or Gravity.END
+                    textSize = 12.5f
+                    typeface = mediumTypeface
+                    setTextColor(dotColor)
+                }
+                item.addView(title, LinearLayout.LayoutParams(0, -2, 1f))
+                item.addView(ip, LinearLayout.LayoutParams(-2, -2))
+                item.addView(latency, LinearLayout.LayoutParams(-2, -2))
+                list.addView(item, -1, unitHeight)
             }
         }
     }
 
     private fun show(text: String) {
         preview.text = text
+        preview.setTextColor(if (text == "请说话…") keyboard.secondaryInk else keyboard.ink)
         val view = scroll
         view.post { view.fullScroll(View.FOCUS_DOWN) }
     }
@@ -217,26 +295,52 @@ class MypelessIME : InputMethodService() {
         toolbar()
         with(keyboard) {
             clearBody()
-            body.addView(label(message).apply { textSize = 14f }, -1, unitHeight)
+            val statusColor = when {
+                listening -> danger
+                busy -> accentText
+                result.isNotEmpty() -> statusOnline
+                else -> statusOffline
+            }
+            val header = label(message).apply {
+                textSize = 13.5f
+                typeface = mediumTypeface
+                setTextColor(if (listening || busy) ink else secondaryInk)
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                setPadding(dp(10), 0, dp(10), 0)
+                compoundDrawablePadding = dp(7)
+                setCompoundDrawables(dotDrawable(statusColor), null, null, null)
+            }
+            body.addView(header, -1, dp(if (landscape) 28 else 34))
             preview = label("").apply {
                 gravity = Gravity.START
-                setPadding(dp(12), dp(4), dp(12), dp(4))
+                textSize = 15.5f
+                setLineSpacing(0f, 1.25f)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
             }
-            scroll = ScrollView(context).apply { addView(preview) }
-            body.addView(scroll, -1, unitHeight * 2)
+            scroll = ScrollView(context).apply {
+                isFillViewport = true
+                background = cardDrawable(radiusDp = 12)
+                addView(preview)
+            }
+            body.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f).apply {
+                setMargins(dp(4), dp(2), dp(4), dp(5))
+            })
             show(text)
             val buttons = row()
             key(buttons, "放弃") { typing() }
             when {
-                permissionNeeded -> key(buttons, "麦克风设置", 2f) {
+                permissionNeeded -> key(buttons, "麦克风设置", 2f, highlighted = true) {
                     val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
                     runCatching { startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
                         .onFailure { voice("请打开系统设置 → 应用 → Mypeless → 权限") }
                 }
-                listening -> key(buttons, "停止录音", 2f, highlighted = true) { stop() }
-                busy -> key(buttons, "处理中…", 2f) {}.isEnabled = false
+                listening -> key(buttons, "停止录音", 2f, dangerTone = true) { stop() }
+                busy -> key(buttons, "处理中…", 2f) {}.apply {
+                    isEnabled = false
+                    alpha = 0.45f
+                }
                 result.isNotEmpty() -> key(buttons, if (replace) "替换原文" else "插入", 2f, highlighted = true) { insert() }
-                else -> key(buttons, "选择电脑", 2f) { hostList() }
+                else -> key(buttons, "选择电脑", 2f, highlighted = true) { hostList() }
             }
         }
     }
