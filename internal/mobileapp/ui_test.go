@@ -885,3 +885,150 @@ func TestExportNativeUXScreenshots(t *testing.T) {
 	v10.Advance(voiceGuideFirstDuration + 100*time.Millisecond)
 	save(v10, "10-light-narrow-320x568.png")
 }
+
+func TestLANDiscoveryUIAndScreenshots(t *testing.T) {
+	linkMac := "https://example.org/m#" + code
+	ridMac := watchRouteID(computeToken(code))
+
+	sampleDevicesJSON := []byte(`[
+		{"id":"mac-paired","name":"Studio Mac","host":"Studio Mac","ip":"10.0.0.12","ips":["10.0.0.12"],"port":19421,"os":"darwin","channel":"stable","rid":"` + ridMac + `","announce":true},
+		{"id":"win-nearby","name":"DESKTOP-WIN","host":"DESKTOP-WIN","ip":"10.0.0.35","ips":["10.0.0.35"],"port":19421,"os":"windows","channel":"stable","rid":"aaaaaaaaaaaaaaaa","announce":true},
+		{"id":"mac-nearby","name":"MacBook Air (客厅)","host":"MacBook Air (客厅)","ip":"10.0.0.48","ips":["10.0.0.48"],"port":20421,"os":"darwin","channel":"beta","rid":"bbbbbbbbbbbbbbbb","announce":false}
+	]`)
+
+	newView := func(theme string, width, height float32, setup func(*app)) *harness {
+		v := render(t, func(remote *app) {
+			remote.connected = false
+			remote.prefs.Theme = theme
+			remote.recent = []string{linkMac}
+			remote.hostsMeta = map[string]recentHost{
+				linkMac: {HostName: "Studio Mac", OS: "macos", ConnectedIP: "10.0.0.12", LocalIPs: []string{"10.0.0.12"}, ComputePort: 19421},
+			}
+			remote.lan.nativeControl = func(string) error { return nil }
+			remote.lan.resolveName = func() string { return "iPhone 16 Pro" }
+			if setup != nil {
+				setup(remote)
+			}
+		})
+		if width != 390 || height != 844 {
+			v.Resize(width, height)
+			v.SetInsets(20, 0, 0, 0)
+		}
+		v.Frame()
+		return v
+	}
+
+	// 1. Pairing page discovery flow: empty state -> refresh -> list -> unpaired guide -> paired connect.
+	v := newView("dark", 390, 844, nil)
+	defer v.remote.stopLANDiscovery()
+	v.click("查找设备")
+	v.bounds("附近设备")
+	v.bounds("刷新查找")
+	v.bounds("停止查找")
+	if !v.HasText("暂未发现附近电脑") {
+		t.Fatalf("expected empty discovery copy, got %v", v.Texts())
+	}
+
+	v.remote.handleLANDevices(sampleDevicesJSON)
+	v.Frame()
+	v.bounds("连接 Studio Mac")
+	v.bounds("配对 DESKTOP-WIN")
+	v.bounds("配对 MacBook Air (客厅)")
+	if !v.HasText("Mac") || !v.HasText("Windows") || !v.HasText("已配对") || !v.HasText("附近电脑") || !v.HasText("10.0.0.48:20421") {
+		t.Fatalf("expected platform/status badges and custom port in discovery list: %v", v.Texts())
+	}
+
+	// Clicking unpaired Windows desktop closes discovery and displays target pairing guide without connecting.
+	v.click("配对 DESKTOP-WIN")
+	if v.remote.lan.open || v.remote.connecting || v.remote.connected {
+		t.Fatalf("unpaired click must close discovery without connecting: open=%v connecting=%v", v.remote.lan.open, v.remote.connecting)
+	}
+	if !v.HasText("配对「DESKTOP-WIN」") {
+		t.Fatalf("expected target host pairing guide banner, got %v", v.Texts())
+	}
+
+	// Reopen and tap paired Mac -> connects directly.
+	v.click("查找设备")
+	v.remote.handleLANDevices(sampleDevicesJSON)
+	v.Frame()
+	v.click("连接 Studio Mac")
+	if v.remote.lan.open || !v.remote.connecting || v.remote.currentRoomLink() != linkMac {
+		t.Fatalf("paired click should start connecting directly: open=%v connecting=%v link=%q", v.remote.lan.open, v.remote.connecting, v.remote.currentRoomLink())
+	}
+
+	// 2. Host dropdown entry: connected -> open capsule menu -> "查找设备" -> disconnects & opens discovery panel.
+	vc := render(t, func(remote *app) {
+		remote.connected = true
+		remote.room = pairing{origin: "https://example.org", code: code}
+		remote.info.HostName = "Studio Mac"
+		remote.recent = []string{linkMac}
+		remote.hostsMeta = map[string]recentHost{
+			linkMac: {HostName: "Studio Mac", OS: "macos", ConnectedIP: "10.0.0.12", ComputePort: 19421},
+		}
+		remote.lan.nativeControl = func(string) error { return nil }
+		remote.lan.resolveName = func() string { return "iPhone 16 Pro" }
+	})
+	defer vc.remote.stopLANDiscovery()
+	vc.click("已连接 · Studio Mac")
+	vc.bounds("查找设备")
+	vc.bounds("配对新电脑")
+	vc.click("查找设备")
+	if vc.remote.connected || !vc.remote.lan.open {
+		t.Fatalf("host menu 查找设备 should disconnect and open discovery: connected=%v open=%v", vc.remote.connected, vc.remote.lan.open)
+	}
+	vc.bounds("附近设备")
+
+	// 3. Optional visual inspection screenshots when MYPELESS_DISCOVERY_SHOTS is set.
+	dir := os.Getenv("MYPELESS_DISCOVERY_SHOTS")
+	if dir == "" {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	saveShot := func(h *harness, name string) {
+		h.Frame()
+		f, err := os.Create(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := png.Encode(f, h.Image()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Dark & Light 390x844 and 320x568 with discovered Mac + Windows devices.
+	for _, tc := range []struct {
+		name  string
+		theme string
+		w, h  float32
+	}{
+		{"01-dark-390x844-devices.png", "dark", 390, 844},
+		{"02-light-390x844-devices.png", "light", 390, 844},
+		{"03-dark-320x568-devices.png", "dark", 320, 568},
+		{"04-light-320x568-devices.png", "light", 320, 568},
+	} {
+		shot := newView(tc.theme, tc.w, tc.h, nil)
+		shot.click("查找设备")
+		shot.remote.handleLANDevices(sampleDevicesJSON)
+		shot.remote.lan.refreshedLinks[linkMac] = true
+		shot.remote.refresh()
+		saveShot(shot, tc.name)
+		shot.remote.stopLANDiscovery()
+	}
+
+	// Empty scanning state (dark 390x844) and unpaired host guide state (light 390x844).
+	emptyShot := newView("dark", 390, 844, func(r *app) { r.recent = nil; r.hostsMeta = nil })
+	emptyShot.click("查找设备")
+	saveShot(emptyShot, "05-dark-390x844-empty.png")
+	emptyShot.remote.stopLANDiscovery()
+
+	guideShot := newView("light", 390, 844, nil)
+	guideShot.click("查找设备")
+	guideShot.remote.handleLANDevices(sampleDevicesJSON)
+	guideShot.Frame()
+	guideShot.click("配对 DESKTOP-WIN")
+	saveShot(guideShot, "06-light-390x844-guide.png")
+	guideShot.remote.stopLANDiscovery()
+}

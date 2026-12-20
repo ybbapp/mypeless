@@ -47,6 +47,7 @@ class RemoteInput : MyGoPlugin {
     private val packQueue = Executors.newSingleThreadExecutor()
     private val domainSyncQueue = Executors.newSingleThreadExecutor()
     private val packs by lazy { IMEPackStore(File(PluginHost.context.noBackupFilesDir, "ime"), Os::rename) }
+    private val lanBrowser by lazy { LANBrowser(PluginHost.context) }
 
     private fun applyIMEPack(args: JSONObject) {
         val op = args.getString("op")
@@ -215,6 +216,8 @@ class RemoteInput : MyGoPlugin {
                 "deviceName" -> return reply.success(JSONObject().put("name", mypelessDeviceName(PluginHost.context)))
                 "saveIMEConfig" -> saveIMEConfig(args)
                 "loadIMEConfig" -> return reply.success(loadIMEConfig())
+                "startLANDiscovery" -> lanBrowser.start()
+                "stopLANDiscovery" -> lanBrowser.stop()
                 "keyboardStatus" -> return reply.success(keyboardStatus())
                 "openAppSettings" -> openAppSettings(args.optBoolean("picker"))
                 "micModeStatus", "showMicModes" -> return reply.success(JSONObject().put("supported", false))

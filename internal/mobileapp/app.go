@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"math"
 	"net"
 	"net/http"
@@ -46,6 +47,7 @@ type app struct {
 	status, tools                         string
 	dark, settings                        bool
 	manualPair, hostMenuOpen              bool
+	lan                                   lanDiscoveryState
 	routes                                *ui.Signal[int]
 	found                                 map[string]hostRoute
 	lastAutoRaw                           string
@@ -138,12 +140,7 @@ func Open() {
 	remote.pad.directions = remote.prefs.EdgeArrowsEnabled
 	remote.pad.invertScroll = !remote.prefs.NaturalScroll
 	remote.power = make(chan powerState, 1)
-	if data, err := mygo.Secrets.Get("mobile-recent"); err == nil {
-		_ = json.Unmarshal(data, &remote.recent)
-	}
-	if data, err := mygo.Secrets.Get("mobile-recent-meta"); err == nil {
-		_ = json.Unmarshal(data, &remote.hostsMeta)
-	}
+	watchReady := remote.loadStoredHosts(mygo.Secrets.Get)
 	selected, _ := mygo.Secrets.Get("mobile-ime-host")
 	remote.ime.selected = string(selected)
 	remote.window = mygo.NewWindow(mygo.WindowOptions{Title: "Mypeless Remote", Content: ui.View(remote.view)})
@@ -154,7 +151,9 @@ func Open() {
 	remote.ime.updates = make(chan imeUpdate, 1)
 	go remote.writeIME(remote.ime.updates)
 	remote.syncIME()
-	remote.syncWatch()
+	if watchReady {
+		remote.syncWatch()
+	}
 	if len(remote.recent) > 0 {
 		remote.link.Set(remote.recent[0])
 		remote.pair()
@@ -257,10 +256,17 @@ func Open() {
 			remote.twoFingers(remote.now(), point{gesture.DX, gesture.DY}, gesture.Tap)
 		}
 	})
-	remote.window.OnHide(remote.hideWithScreen)
-	offBackground := plugin.On("background", func([]byte) { remote.hideWithScreen() })
+	offLAN := plugin.On("lanDevices", func(raw []byte) {
+		remote.handleLANDevices(raw)
+	})
+	onHide := func() {
+		remote.stopLANDiscovery()
+		remote.hideWithScreen()
+	}
+	remote.window.OnHide(onHide)
+	offBackground := plugin.On("background", func([]byte) { onHide() })
 	if runtime.GOOS != "ios" {
-		mygo.App.OnDidResignActive(remote.hideWithScreen)
+		mygo.App.OnDidResignActive(onHide)
 	}
 	mygo.App.OnDidBecomeActive(func() {
 		remote.backgrounded = false
@@ -279,6 +285,7 @@ func Open() {
 		close(remote.ime.updates)
 		remote.ime.updates = nil
 		offBackground()
+		offLAN()
 		offAudio()
 		offMic()
 		offTwo()
@@ -290,6 +297,7 @@ func Open() {
 		offDropHover()
 		offDroppedFile()
 		offAudioProfile()
+		remote.stopLANDiscovery()
 		remote.handset.close()
 		remote.disconnect()
 		close(remote.power)
@@ -530,8 +538,35 @@ func (remote *app) autoPair(pair func()) {
 	pair()
 }
 
+func (remote *app) loadStoredHosts(get func(string) ([]byte, error)) bool {
+	if get == nil {
+		return false
+	}
+	recentOK := false
+	if data, err := get("mobile-recent"); err == nil {
+		if json.Unmarshal(data, &remote.recent) == nil {
+			recentOK = true
+		}
+	} else if errors.Is(err, mygo.ErrSecretNotFound) {
+		remote.recent = nil
+		recentOK = true
+	}
+	metaOK := false
+	if data, err := get("mobile-recent-meta"); err == nil {
+		if json.Unmarshal(data, &remote.hostsMeta) == nil {
+			metaOK = true
+		}
+	} else if errors.Is(err, mygo.ErrSecretNotFound) {
+		remote.hostsMeta = nil
+		metaOK = true
+	}
+	return recentOK && metaOK
+}
+
 func (remote *app) openPairing(raw string) {
 	remote.closeCamera()
+	remote.stopLANDiscovery()
+	remote.lan.guideHost = ""
 	room, err := parsePairing(raw)
 	if err != nil {
 		remote.status = err.Error()
@@ -548,12 +583,14 @@ func (remote *app) openPairing(raw string) {
 }
 
 func (remote *app) pair() {
+	remote.stopLANDiscovery()
 	room, err := parsePairing(remote.link.Peek())
 	if err != nil {
 		remote.status = err.Error()
 		remote.refresh()
 		return
 	}
+	remote.lan.guideHost = ""
 	remote.disconnect()
 	remote.manualPair = false
 	remote.versions = requirements{}
@@ -880,6 +917,7 @@ func (remote *app) closeCamera() {
 }
 
 func (remote *app) scan() {
+	remote.stopLANDiscovery()
 	if remote.scanPending {
 		return
 	}

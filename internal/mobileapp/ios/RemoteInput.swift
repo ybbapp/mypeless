@@ -52,8 +52,10 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
 
     private var captureTimer: Timer?
     private var keyboardCapturing = false // protected by routeLock on the audio thread
+    private let lanBrowser = LANBrowser()
 
     deinit {
+        lanBrowser.stop()
         motion.stopAccelerometerUpdates()
         CFNotificationCenterRemoveEveryObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque())
         captureTimer?.invalidate()
@@ -107,6 +109,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     }
 
     @objc private func enteredBackground() {
+        lanBrowser.stop()
         cancelBridge()
         PluginHost.emit("remoteinput", "background")
     }
@@ -632,6 +635,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             case "saveIMEPrefs": try saveIMEPrefs(args)
             case "loadIMEPrefs": return reply(.success(loadIMEPrefs()))
             case "syncWatchDevices": WatchSync.shared.update(args)
+            case "startLANDiscovery": lanBrowser.start()
+            case "stopLANDiscovery": lanBrowser.stop()
             case "keyboardStatus": return reply(.success(keyboardStatus()))
             case "openAppSettings":
                 DispatchQueue.main.async {

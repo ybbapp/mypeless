@@ -13,6 +13,7 @@
     "orientations": ["portrait"],
     "infoPlist": {
       "NSAppTransportSecurity": {"NSAllowsLocalNetworking": true},
+      "NSBonjourServices": ["_mypeless._tcp"],
       "NSCameraUsageDescription": "扫描电脑上的 Mypeless 配对二维码。",
       "NSMicrophoneUsageDescription": "语音输入时将音频直连传输到已配对电脑。",
       "NSLocalNetworkUsageDescription": "通过局域网连接并控制你的电脑。",
