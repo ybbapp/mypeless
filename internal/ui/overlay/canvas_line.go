@@ -9,6 +9,7 @@ import (
 
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/codexrpc"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 )
@@ -534,7 +535,7 @@ func formatTokenCountCompact(n int) string {
 // right side of the capsule's secondary metadata row. It hides turn/cache
 // counters before the first completed turn and suppresses fake 0% cache hits
 // when CacheHitPct is negative.
-func formatCodexHUDLabel(tr *i18n.Translator, lang domain.Language, snap domain.AppSnapshot) (label string, canReset bool, active bool) {
+func formatCodexHUDLabel(tr *i18n.Translator, lang domain.Language, snap domain.AppSnapshot, width float32) (label string, canReset bool, active bool) {
 	cv := snap.Capsule.Canvas
 	if cv == nil {
 		return "", false, false
@@ -545,37 +546,46 @@ func formatCodexHUDLabel(tr *i18n.Translator, lang domain.Language, snap domain.
 		return "", false, false
 	}
 
-	model := strings.TrimSpace(cv.AgentStatus.Model)
-	if model == "" {
-		cand := strings.TrimSpace(snap.Capsule.AIModel)
-		if cand != "" && !strings.EqualFold(cand, string(domain.LLMCodex)) {
-			model = cand
+	status := cv.AgentStatus
+	label = "Codex"
+	for _, candidate := range []string{status.Model, snap.Capsule.AIModel, snap.Settings.LLM.Model, snap.Settings.LLM.CachedModel} {
+		model := strings.TrimSpace(candidate)
+		if model != "" && !strings.EqualFold(model, "codex") {
+			label += " · " + codexrpc.FormatModelDisplayName(model, "")
+			break
 		}
 	}
-
-	if cv.AgentStatus.TurnCount >= 1 {
-		parts := make([]string, 0, 4)
-		if model != "" {
-			parts = append(parts, model)
-		}
-		if cv.AgentStatus.TurnCount == 1 {
-			parts = append(parts, tr.T(lang, "capsule.canvasTurnOne"))
-		} else {
-			parts = append(parts, tr.T(lang, "capsule.canvasTurns", cv.AgentStatus.TurnCount))
-		}
-		if tok := formatTokenCountCompact(cv.AgentStatus.ContextTokens); tok != "" {
-			parts = append(parts, tok)
-		}
-		if cv.AgentStatus.CacheHitPct >= 0 {
-			parts = append(parts, strconv.Itoa(cv.AgentStatus.CacheHitPct)+"%")
-		}
-		return strings.Join(parts, " · "), true, true
+	if status.TurnCount < 1 {
+		return label, false, true
 	}
-
-	if model != "" {
-		return model, false, true
+	turns := tr.T(lang, "capsule.canvasTurns", status.TurnCount)
+	if status.TurnCount == 1 {
+		turns = tr.T(lang, "capsule.canvasTurnOne")
 	}
-	return "", false, true
+	parts := []string{label, turns}
+	if tok := formatTokenCountCompact(status.ContextTokens); tok != "" {
+		parts = append(parts, tok)
+	}
+	compact := label
+	if status.CacheHitPct >= 0 && status.ContextTokens > 0 {
+		pct := strconv.Itoa(status.CacheHitPct) + "%"
+		if status.PreviousUsage {
+			pct = tr.T(lang, "capsule.canvasPreviousUsage", pct)
+		}
+		parts = append(parts, pct)
+		compact += " · " + pct
+	}
+	full := strings.Join(parts, " · ")
+	if width > 0 {
+		cols := 0
+		for _, r := range full {
+			cols += visualRuneWidth(r)
+		}
+		if float32(cols)*5.6 > width {
+			return compact, true, true
+		}
+	}
+	return full, true, true
 }
 
 func renderCanvasTranscriptPane(
@@ -739,8 +749,10 @@ func renderCanvasTranscriptPane(
 			style.Padding(7, 14, 11, 14),
 			style.Gap(6),
 		).Children(func() {
-		// Top metadata row: left live-canvas badge + right correction cue or model badge.
-		ui.Row().Style(
+		// Measure the whole row so collapsing counters cannot change its own budget.
+		row := ui.Row()
+		rowSize := row.Size()
+		row.Style(
 			style.Direction(style.Horizontal),
 			style.Align(style.Center),
 			style.Justify(style.SpaceBetween),
@@ -760,6 +772,9 @@ func renderCanvasTranscriptPane(
 				drawIcon(iconSparkle, 9.5, colorCanvasTagFg)
 				ui.Text(func() string {
 					if isBusy() {
+						if canvasFn().AgentStatus.LabelKey == "capsule.canvasFinalizing" {
+							return tr.T(lang(), "capsule.canvasFinalizing")
+						}
 						return tr.T(lang(), "capsule.canvasCalibrating")
 					}
 					return tr.T(lang(), "capsule.canvasTag")
@@ -773,6 +788,17 @@ func renderCanvasTranscriptPane(
 			})
 
 			showCue := func() bool { return frameMemo.Get().cueText != "" && frameMemo.Get().cueOpacity > 0 }
+			codexHUDFn := func() (string, bool, bool) {
+				width := float32(rowSize.Get().Width)
+				if width <= 0 {
+					width = capsuleWindowWidth
+				}
+				if showCue() {
+					width -= 160
+				}
+				// Reserve the activity badge, spacing, chip padding and reset button.
+				return formatCodexHUDLabel(tr, lang(), snapSig.Get(), min(285, max(1, width-136)))
+			}
 			ui.Show(showCue, func() {
 				ui.Row().Style(
 					style.Padding(2, 7),
@@ -798,18 +824,15 @@ func renderCanvasTranscriptPane(
 				})
 			})
 
-			codexHUDFn := func() (string, bool, bool) {
-				return formatCodexHUDLabel(tr, lang(), snapSig.Get())
-			}
 			ui.Show(func() bool {
 				lbl, _, active := codexHUDFn()
-				return active && lbl != "" && !showCue()
+				return active && lbl != ""
 			}, func() {
 				ui.Row().Style(
 					style.Direction(style.Horizontal),
 					style.Align(style.Center),
 					style.Gap(5),
-					style.Shrink(1),
+					style.NoShrink(true),
 				).Children(func() {
 					ui.Row().Style(
 						style.Direction(style.Horizontal),

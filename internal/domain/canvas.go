@@ -92,7 +92,8 @@ type AgentCanvasStatus struct {
 	Model         string `json:"model,omitempty"`
 	TurnCount     int    `json:"turnCount,omitempty"`
 	ContextTokens int    `json:"contextTokens,omitempty"`
-	CacheHitPct   int    `json:"cacheHitPct,omitempty"`
+	CacheHitPct   int    `json:"cacheHitPct"`
+	PreviousUsage bool   `json:"previousUsage,omitempty"`
 }
 
 // SubtitleCanvas is the read-only snapshot published into CapsuleState.

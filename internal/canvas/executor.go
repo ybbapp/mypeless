@@ -4,24 +4,20 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
-
-	"github.com/ybbapp/mypeless/internal/domain"
 )
 
 // ToolExecutor dispatches dynamic tool calls (subtitle_patch, subtitle_status,
 // subtitle_read) directly against a SubtitleDocument.
 type ToolExecutor struct {
 	doc         *SubtitleDocument
-	driverName  string
 	epoch       uint64
 	batchSegIDs []string
 }
 
 // NewToolExecutor creates a ToolExecutor scoped to doc.
-func NewToolExecutor(doc *SubtitleDocument, driverName string) *ToolExecutor {
+func NewToolExecutor(doc *SubtitleDocument, _ string) *ToolExecutor {
 	return &ToolExecutor{
-		doc:        doc,
-		driverName: driverName,
+		doc: doc,
 	}
 }
 
@@ -70,12 +66,7 @@ func (e *ToolExecutor) Execute(_ context.Context, tool string, rawArgs json.RawM
 		if busy {
 			labelKey = "capsule.canvasCalibrating"
 		}
-		e.doc.SetAgentStatus(domain.AgentCanvasStatus{
-			Busy:      busy,
-			Driver:    e.driverName,
-			TargetSeg: strings.TrimSpace(args.TargetSegID),
-			LabelKey:  labelKey,
-		})
+		e.doc.setActivity(e.epoch, busy, strings.TrimSpace(args.TargetSegID), labelKey)
 		return marshalToolJSON(map[string]any{
 			"ok":          true,
 			"doc_version": e.doc.DocVersion(),

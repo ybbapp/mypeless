@@ -138,6 +138,7 @@ type Orchestrator struct {
 	cumulativeInputTokens int64
 	lastInputTokens       int
 	lastCacheHitPct       int
+	previousUsage         bool
 	lastTurnAt            time.Time
 	lastErr               error
 	turnCancel            context.CancelFunc
@@ -207,6 +208,7 @@ func (o *Orchestrator) BeginFinal() {
 	o.mu.Lock()
 	o.collectingFinal = true
 	o.mu.Unlock()
+	o.doc.setFinalizing(true)
 }
 
 // Flush marks the current queued batch as final and waits up to timeout for
@@ -237,6 +239,7 @@ func (o *Orchestrator) Flush(ctx context.Context, timeout time.Duration) error {
 	}
 	o.finalMode = true
 	o.mu.Unlock()
+	defer o.doc.setFinalizing(false)
 	o.signal()
 
 	finished := make(chan struct{})
@@ -285,6 +288,7 @@ func (o *Orchestrator) Interrupt() error {
 	if sess != nil {
 		err = sess.Interrupt()
 	}
+	o.doc.setFinalizing(false)
 	o.doc.SetAgentStatus(status)
 	o.emitStatus(StatusEvent{Busy: false, Driver: status.Driver})
 	return err
@@ -314,6 +318,8 @@ func (o *Orchestrator) ResetDocument(sessionID string) uint64 {
 
 	ep := o.doc.Reset(sessionID)
 	o.mu.Lock()
+	o.previousUsage = o.lastInputTokens > 0
+	o.turnParent = context.Background()
 	status := o.statusSnapshotLocked(false, "", "")
 	o.mu.Unlock()
 	if status.Driver != "" || status.Model != "" || status.TurnCount > 0 {
@@ -365,6 +371,7 @@ func (o *Orchestrator) resetSessionStateLocked() {
 	o.turnsRun = 0
 	o.cumulativeInputTokens = 0
 	o.lastInputTokens = 0
+	o.previousUsage = false
 	o.lastCacheHitPct = -1
 	o.lastTurnAt = time.Time{}
 }
@@ -410,6 +417,7 @@ func (o *Orchestrator) statusSnapshotLocked(busy bool, targetSeg, labelKey strin
 		TurnCount:     o.turnsRun,
 		ContextTokens: o.lastInputTokens,
 		CacheHitPct:   o.lastCacheHitPct,
+		PreviousUsage: o.previousUsage || (busy && o.lastInputTokens > 0),
 	}
 }
 
@@ -611,7 +619,11 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	targetSeg := segs[len(segs)-1].ID
 	o.mu.Lock()
 	o.sessionDriver = driver
-	busyStatus := o.statusSnapshotLocked(true, targetSeg, "capsule.canvasCalibrating")
+	label := "capsule.canvasCalibrating"
+	if isFinal {
+		label = "capsule.canvasFinalizing"
+	}
+	busyStatus := o.statusSnapshotLocked(true, targetSeg, label)
 	o.mu.Unlock()
 	o.doc.SetAgentStatus(busyStatus)
 	o.emitStatus(StatusEvent{
@@ -684,6 +696,7 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 		if !shouldDropSession {
 			o.turnsRun++
 			o.lastTurnAt = o.now()
+			o.previousUsage = meta.InputTokens <= 0 && o.lastInputTokens > 0
 			if meta.InputTokens > 0 {
 				o.cumulativeInputTokens += meta.InputTokens
 				o.lastInputTokens = int(meta.InputTokens)

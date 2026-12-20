@@ -505,6 +505,7 @@ func (c *Controller) ResetCanvasSession(ctx context.Context) error {
 		cp.AgentStatus.TurnCount = 0
 		cp.AgentStatus.ContextTokens = 0
 		cp.AgentStatus.CacheHitPct = -1
+		cp.AgentStatus.PreviousUsage = false
 		c.snapshot.Capsule.Canvas = cp
 		c.publishLocked()
 	}

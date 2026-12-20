@@ -518,12 +518,22 @@ func TestPromptEscapeAndExecutor(t *testing.T) {
 	exec := NewToolExecutor(doc, "fake")
 	exec.WithBatch(doc.Epoch(), []string{s1.ID})
 
+	before := domain.AgentCanvasStatus{Driver: "codex", Model: "GPT-6 Luna", TurnCount: 3, ContextTokens: 1400, CacheHitPct: 92}
+	doc.SetAgentStatus(before)
 	statusResp, ok := exec.Execute(t.Context(), "subtitle_status", json.RawMessage(`{"phase":"editing","target_seg_id":"s1"}`))
 	if !ok || !strings.Contains(string(statusResp), `"ok":true`) {
 		t.Fatalf("subtitle_status failed: %s", statusResp)
 	}
-	if !doc.Snapshot().AgentStatus.Busy {
-		t.Fatalf("expected busy status")
+	before.Busy = true
+	before.TargetSeg = "s1"
+	before.LabelKey = "capsule.canvasCalibrating"
+	if got := doc.Snapshot().AgentStatus; got != before {
+		t.Fatalf("tool overwrote metrics: %+v", got)
+	}
+	doc.setFinalizing(true)
+	exec.Execute(t.Context(), "subtitle_status", json.RawMessage(`{"phase":"idle"}`))
+	if got := doc.Snapshot().AgentStatus; !got.Busy || got.LabelKey != "capsule.canvasFinalizing" || got.CacheHitPct != 92 {
+		t.Fatal(got)
 	}
 
 	patchResp, ok := exec.Execute(t.Context(), "subtitle_patch", json.RawMessage(`{"ops":[{"seg_id":"s1","op":"replace","display_text":"校准文本","kind":"polish"}]}`))

@@ -125,6 +125,7 @@ type SubtitleDocument struct {
 	entries     map[string]*docEntry
 	recentDiffs []domain.CanvasDiffEvent
 	agentStatus domain.AgentCanvasStatus
+	finalizing  bool
 	vocab       *VocabMatcher
 	now         func() time.Time
 	onChange    func(domain.SubtitleCanvas)
@@ -350,6 +351,34 @@ func (d *SubtitleDocument) SetVocab(vocab *VocabMatcher) {
 	d.mu.Lock()
 	d.vocab = vocab
 	d.mu.Unlock()
+}
+
+// Tool activity is a partial update. Only the orchestrator owns session metrics.
+func (d *SubtitleDocument) setActivity(epoch uint64, busy bool, target, label string) {
+	d.mu.Lock()
+	if epoch != 0 && epoch != d.epoch {
+		d.mu.Unlock()
+		return
+	}
+	prev := d.agentStatus
+	d.agentStatus.Busy = busy
+	d.agentStatus.TargetSeg = target
+	d.agentStatus.LabelKey = label
+	changed := d.agentStatus != prev
+	d.mu.Unlock()
+	if changed {
+		d.emitSnapshot()
+	}
+}
+
+func (d *SubtitleDocument) setFinalizing(active bool) {
+	d.mu.Lock()
+	changed := d.finalizing != active
+	d.finalizing = active
+	d.mu.Unlock()
+	if changed {
+		d.emitSnapshot()
+	}
 }
 
 // SetAgentStatus updates the lightweight agent activity indicator.
@@ -805,13 +834,18 @@ func (d *SubtitleDocument) Snapshot() domain.SubtitleCanvas {
 		diffs = make([]domain.CanvasDiffEvent, len(d.recentDiffs))
 		copy(diffs, d.recentDiffs)
 	}
+	status := d.agentStatus
+	if d.finalizing {
+		status.Busy = true
+		status.LabelKey = "capsule.canvasFinalizing"
+	}
 	return domain.SubtitleCanvas{
 		SessionID:   d.sessionID,
 		Epoch:       d.epoch,
 		DocVersion:  d.docVersion,
 		Segments:    segs,
 		RecentDiffs: diffs,
-		AgentStatus: d.agentStatus,
+		AgentStatus: status,
 	}
 }
 
@@ -864,7 +898,8 @@ func (d *SubtitleDocument) Reset(sessionID string) uint64 {
 	d.order = nil
 	d.entries = make(map[string]*docEntry)
 	d.recentDiffs = nil
-	d.agentStatus = domain.AgentCanvasStatus{}
+	d.finalizing = false
+	d.agentStatus = domain.AgentCanvasStatus{CacheHitPct: -1}
 	ep := d.epoch
 	d.mu.Unlock()
 
