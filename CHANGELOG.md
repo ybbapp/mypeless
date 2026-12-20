@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## [0.3.004]
+
+- **Android 键盘高度修复**：通过 `IMELayoutSpec.kt` 与 `onMeasure`、`onEvaluateFullscreenMode`、`onComputeInsets` 锁定竖屏 266dp / 横屏 208dp，解决键盘占满全屏。
+- **iOS 键盘候选行磨砂修复**：禁用 iOS 26+ Liquid Glass 自动附加在键盘 `UIScrollView` 上的 `UIScrollEdgeEffect`，并修复预编辑行 1pt 重叠。
+- **CLI 对齐 Mac 完整润色流程**：新增 `dictate`、`listen`、`transcribe`，默认走运行中 Mac 应用的完整自动润色管线（含场景、Profile、词表、Codex 与 API），保留 `--no-polish` 和 `--raw`。
+- **Apple Watch 图标与设置页修复**：补齐 1024×1024 不透明 `AppIcon` 与打包守卫；Watch 设置页改为读取 iPhone 同步的设备列表，移除 Bonjour 转圈查找，并双端加固 `WCSession` 同步可靠性。
+- **跨端局域网「查找设备」互发现**：支持 Mac ↔ Windows DNS-SD 注册与浏览，以及 Mac/Windows ↔ iPhone/Android 双向互发现（`NWBrowser`/`NsdManager` + `/api/discovery/announce` 短时局域网报到）；Watch 只读 iPhone 同步。
+
 ## [0.3.003]
 
 - **桌面端修复**：Canvas 支持口头自纠和回溯删除指令并清除口令本身，对齐自然标点断句；松键 `BeginFinal` 会抢占旧中间轮并给予 4.5–6 秒终稿预算；修复 `~/.mypeless/scenes/dev_agent.md` 被静默降级为 `polish` 的问题，补齐 `dev.herdr.app` 等开发工具别名；修复 `scripts/build-windows.sh` IME 资源目录并对齐 `codexrpc` 版本号。
