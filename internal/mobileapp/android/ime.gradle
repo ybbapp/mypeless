@@ -12,3 +12,28 @@ if (manifestPath && resourcePath && System.getenv('MYPELESS_IME_XML')) {
         }
     }
 }
+
+// MyGo regenerates the app project. Register a separate generated assets root
+// so builds without a dictionary cannot pick up a previous build's output.
+def cache = System.getProperty('os.name').startsWith('Mac') ?
+    new File(System.getProperty('user.home'), 'Library/Caches') :
+    new File(System.getenv('XDG_CACHE_HOME') ?: System.getProperty('user.home') + '/.cache')
+def dist = new File(System.getenv('IME_DIST') ?: new File(cache, 'mypeless/ime/v1').path)
+gradle.beforeProject { project ->
+    project.pluginManager.withPlugin('com.android.application') {
+        def android = project.extensions.getByName('android')
+        android.androidResources { noCompress += 'pack' }
+        if (new File(dist, 'base-zh.pack').isFile()) {
+            def assets = project.layout.buildDirectory.dir('generated/mypelessImeAssets')
+            def copyPack = project.tasks.register('copyMypelessImePack', Sync) {
+                from(dist) {
+                    include 'base-zh.pack', 'NOTICE', 'LICENSE', 'CHANGES', 'lock.json'
+                    into 'ime'
+                }
+                into assets
+            }
+            android.sourceSets.getByName('main').assets.srcDir(assets)
+            project.tasks.matching { it.name == 'preBuild' }.configureEach { dependsOn(copyPack) }
+        }
+    }
+}
