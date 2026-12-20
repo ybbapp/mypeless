@@ -18,6 +18,12 @@ if [[ -z "${MYGO_UPDATER_PRIVATE_KEY:-}" ]]; then
     fi
 fi
 
+make ime-build IME_DIST="$PWD/build/ime-windows"
+# MyGo includes platform resources in the installer and update archive.
+mkdir -p resources/windows
+mkdir resources/windows/ime
+trap 'rm -f resources/windows/ime/{readings.tsv,NOTICE,LICENSE,CHANGES,lock.json}; rmdir resources/windows/ime' EXIT
+cp build/ime-windows/{readings.tsv,NOTICE,LICENSE,CHANGES,lock.json} resources/windows/ime/
 go tool mygo build -platform windows/amd64 -version "$version" ./cmd/mypeless-win
 
 win_dir="build/windows-amd64"
@@ -34,6 +40,8 @@ fi
 
 # Preserve standalone portable executable path for direct downloads/callers.
 cp "$win_exe" build/mypeless-win.exe
+mkdir -p build/ime
+cp resources/windows/ime/* build/ime/
 
 if [[ "${REQUIRE_WIN_INSTALLER:-0}" == "1" && ! -f "$win_setup" ]]; then
     echo "Error: missing Windows NSIS setup installer: $win_setup (install makensis)" >&2

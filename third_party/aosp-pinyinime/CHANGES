@@ -1,0 +1,4 @@
+Mypeless derives base-zh.pack and readings.tsv from the Android Open Source
+Project PinyinIME dictionary (see lock.json for the source and revision).
+Changes: UTF-16 to UTF-8 conversion, normalized readings and rounded frequencies,
+merged entries, size limits, generated prefix indexes and word-split associations.
