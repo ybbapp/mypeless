@@ -6,9 +6,13 @@ enum MPYError: Error { case invalid, stale, tooLarge, unavailable }
 
 // Shared by the host installer and the extension. Access on one serial queue.
 final class MPYFile {
+    static let maxBaseSize = 40 * 1024 * 1024
+    static let maxPersonalSize = 128 * 1024
+
     private let fd: Int32
     private let memory: Data?
     private let size: Int
+    var byteSize: Int { size }
     private let pageSize = 16384
     private var pages = [(number: Int, data: Data)]()
     private(set) var words = 0, readings = 0, edges = 0
@@ -22,8 +26,16 @@ final class MPYFile {
     init(url: URL, personal: Bool, bundled: Bool = false) throws {
         memory = nil
         fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        size = Int(lseek(fd, 0, SEEK_END))
-        guard fd >= 0 else { throw MPYError.unavailable }
+        guard fd >= 0 else {
+            size = 0
+            throw MPYError.unavailable
+        }
+        let end = lseek(fd, 0, SEEK_END)
+        guard end >= 0 else {
+            size = 0
+            throw MPYError.unavailable
+        }
+        size = Int(end)
         try validate(personal, full: personal || !bundled)
     }
 
@@ -72,7 +84,7 @@ final class MPYFile {
     }
 
     private func validate(_ personal: Bool, full: Bool) throws {
-        guard (96...(personal ? 131072 : 8388608)).contains(size),
+        guard (96...(personal ? Self.maxPersonalSize : Self.maxBaseSize)).contains(size),
               try bytes(0, 4) == Data("MPY1".utf8), try read(4, 2) == 1,
               try read(6, 1) == (personal ? 1 : 0), try read(7, 1) == 96,
               try read(8) == 1, try read(12) == size,

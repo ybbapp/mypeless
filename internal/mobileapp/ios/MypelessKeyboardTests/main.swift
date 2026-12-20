@@ -1,5 +1,5 @@
 // From internal/mobileapp/ios on macOS:
-// swiftc MPYFile.swift IMEPackStore.swift MypelessKeyboard/Pinyin*.swift MypelessKeyboardTests/main.swift -o /tmp/mpy-tests && /tmp/mpy-tests
+// swiftc MPYFile.swift AssocPack.swift IMEPackStore.swift MypelessKeyboard/Pinyin*.swift MypelessKeyboardTests/main.swift -o /tmp/mpy-tests && /tmp/mpy-tests
 import Foundation
 import CryptoKit
 
@@ -16,8 +16,12 @@ extension Data {
 typealias Row = (text: String, full: String, short: String, freq: Int)
 func pack(_ input: [Row], personal: Bool = false, rev: Int = 1) -> Data {
     let rows = input.sorted { ($0.text, $0.full) < ($1.text, $1.full) }
-    let words = Array(Set(rows.map { $0.text })).sorted()
-    let hasEdge = words.contains("北京") && words.contains("大学") && !personal
+    var wordFreq = [String: Int]()
+    for r in rows where wordFreq[r.text] == nil { wordFreq[r.text] = r.freq }
+    let words = Array(wordFreq.keys).sorted()
+    var wordIndex = [String: Int](minimumCapacity: words.count)
+    for (i, w) in words.enumerated() { wordIndex[w] = i }
+    let hasEdge = wordIndex["北京"] != nil && wordIndex["大学"] != nil && !personal
     let reading = 96 + words.count * 24
     let index = reading + 16 * rows.count
     let edge = index + 16 * rows.count
@@ -38,12 +42,12 @@ func pack(_ input: [Row], personal: Bool = false, rev: Int = 1) -> Data {
         data.put(data.count - pool, at)
         data.put(text.utf8.count, at + 4, 2)
         data.put(personal ? 1 : 0, at + 6, 2)
-        data.put(rows.first { $0.text == text }!.freq, at + 8)
+        data.put(wordFreq[text]!, at + 8)
         data.put(count, at + 12)
         if hasEdge && text == "北京" {
             count = 1
             data.put(1, at + 16, 2)
-            data.put(words.firstIndex(of: "大学")!, edge)
+            data.put(wordIndex["大学"]!, edge)
             data.put(1024, edge + 4, 2)
         }
         data.put(personal ? 768 : 0, at + 18, 2)
@@ -51,7 +55,7 @@ func pack(_ input: [Row], personal: Bool = false, rev: Int = 1) -> Data {
     }
     for (i, item) in rows.enumerated() {
         let at = reading + i * 16
-        data.put(words.firstIndex(of: item.text)!, at)
+        data.put(wordIndex[item.text]!, at)
         data.put(data.count - pool, at + 4)
         data.append(contentsOf: item.full.utf8)
         data.put(data.count - pool, at + 8)
@@ -83,10 +87,13 @@ func check(_ condition: @autoclosure () throws -> Bool, line: UInt = #line) reth
     precondition(ok, "Failed line \(line)")
 }
 
+// MARK: - 1. Baseline MPY1, Decoder & Session Tests
+
 let rows: [Row] = [("你","ni","n",100), ("好","hao","h",100), ("你好","nihao","nh",200),
     ("北","bei","b",30), ("京","jing","j",20), ("北京","beijing","bj",100), ("大学","daxue","dx",100),
     ("北京大学","beijingdaxue","bjdx",1000), ("Go语言","goyuyan","gyy",100),
-    ("重庆","chongqing","cq",50), ("重","zhong","z",20), ("重","chong","c",20)]
+    ("重庆","chongqing","cq",50), ("重","zhong","z",20), ("重","chong","c",20),
+    ("用","yong","y",200), ("模型","moxing","mx",300)]
 let data = pack(rows)
 let base = try MPYFile(data: data, personal: false)
 let decoder = PinyinDecoder(base: base, personal: nil)
@@ -104,14 +111,14 @@ let mixed = PinyinDecoder(base: base, personal: custom)
 try check(mixed.decode("nihao").first?.text == "泥好")
 try check(mixed.next("北京", generation: 1).first?.text == "大学")
 try check(MPYFile(data: pack([], personal: true, rev: 2)).words == 0)
-for offset in [8, 24, 96, 102, 116, 96 + 24 * 11, 96 + 24 * 11 + 16 * 12 + 4] {
+for offset in [8, 24, 96, 102, 116, 96 + 24 * 13, 96 + 24 * 13 + 16 * 14 + 4] {
     var bad = data
     bad.put(0xffffffff, offset)
     bad.seal()
     check((try? MPYFile(data: bad, personal: false)) == nil)
 }
 var reversed = data
-let firstIndex = 96 + 24 * 11 + 16 * 12
+let firstIndex = 96 + 24 * 13 + 16 * 14
 reversed.replaceSubrange(firstIndex..<(firstIndex + 8), with: data[(firstIndex + 8)..<(firstIndex + 16)])
 reversed.seal()
 check((try? MPYFile(data: reversed, personal: false)) == nil)
@@ -119,6 +126,7 @@ var badSHA = data
 badSHA[64] ^= 1
 check((try? MPYFile(data: badSHA, personal: false)) == nil)
 check((try? MPYFile(data: data.dropLast(), personal: false)) == nil)
+
 let many: [Row] = (1...800).map { ("字\($0)", "zi", "z", $0) }
 let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 try pack(many).write(to: url)
@@ -126,6 +134,7 @@ defer { try? FileManager.default.removeItem(at: url) }
 let large = try MPYFile(url: url, personal: false)
 let list = try large.lookup("zi", short: false, complete: true, limit: 32)
 check(list.exact.count == 32 && list.exact.first?.text == "字800" && list.exact.last?.freq == 769)
+
 var session = PinyinSession()
 _ = session.send(.type("z"))
 let values = try PinyinDecoder(base: large, personal: nil).decode("z", generation: session.generation)
@@ -165,9 +174,150 @@ check(session.send(.type("b")) == [.limit] && session.raw.count == 64)
 _ = session.send(.reset)
 check(session.send(.delete) == [.delete])
 check(session.send(.space) == [.insert(" ")])
-print("MPY1, decoder and session tests passed")
+print("MPY1, decoder and session baseline tests passed")
 
-// Optional cross-platform fixtures: pass the M1 commit or merged HEAD as argv[1].
+// MARK: - 2. Expanded Candidate Limit (64 / 100) & Unpaged Selection & Stale Anti-Flash
+
+let largeDecoder = PinyinDecoder(base: large, personal: nil)
+let default32 = try largeDecoder.decode("zi", generation: 1).filter { $0.consumed == 2 }
+let normal64 = try largeDecoder.decode("zi", generation: 1, limit: 64).filter { $0.consumed == 2 }
+let expanded100 = try largeDecoder.decode("zi", generation: 1, limit: 100).filter { $0.consumed == 2 }
+check(default32.count == 32 && default32.contains { $0.text == "字800" })
+check(normal64.count == 64 && normal64.contains { $0.text == "字800" } && normal64.contains { $0.text == "字737" })
+check(expanded100.count == 100 && expanded100.contains { $0.text == "字800" } && expanded100.contains { $0.text == "字701" })
+
+var unpaged = PinyinSession()
+_ = unpaged.send(.type("z"))
+_ = unpaged.send(.type("i"))
+let c100 = try largeDecoder.decode(unpaged.raw, generation: unpaged.generation, limit: 100)
+unpaged.receive(c100, generation: unpaged.generation)
+check(unpaged.candidates.count >= 100 && !unpaged.isStale)
+// Pick 75th candidate directly (index 74, well past old 5-item page lock)
+let picked75 = unpaged.candidates[74].text
+check(unpaged.send(.pickCandidate(74)) == [.insert(picked75)])
+
+// Stale candidate retention prevents white flash between keystrokes while keeping .candidates clean
+_ = unpaged.send(.type("z"))
+unpaged.receive(try largeDecoder.decode("z", generation: unpaged.generation, limit: 64), generation: unpaged.generation)
+check(unpaged.candidates.count >= 64)
+let prevCount = unpaged.candidates.count
+_ = unpaged.send(.type("i"))
+check(unpaged.candidates.isEmpty && unpaged.isStale && unpaged.displayCandidates.count == prevCount)
+unpaged.receive(try largeDecoder.decode("zi", generation: unpaged.generation, limit: 64), generation: unpaged.generation)
+check(!unpaged.isStale && unpaged.candidates.count >= 64 && unpaged.displayCandidates.count == unpaged.candidates.count)
+_ = unpaged.send(.reset)
+check(unpaged.candidates.isEmpty && unpaged.displayCandidates.isEmpty && !unpaged.isStale)
+print("Expanded limit (64/100), unpaged pickCandidate, and stale anti-flash tests passed")
+
+// MARK: - 3. MPY1 40 MiB Capacity Expansion
+
+check(MPYFile.maxBaseSize == 40 * 1024 * 1024)
+check(MPYFile.maxPersonalSize == 128 * 1024)
+// Build a valid base pack > 8.5 MiB (exceeding old 8 MiB ceiling, under new 40 MiB limit)
+let longTextSuffix = String(repeating: "测", count: 40) // 120 bytes UTF-8
+let bigRows: [Row] = (0..<48_000).map { i in
+    let id = String(format: "%05d", i)
+    return ("\(id)\(longTextSuffix)", "ceshi", "cs", i + 1)
+}
+let bigData = pack(bigRows, personal: false)
+check(bigData.count > 8_388_608 && bigData.count < MPYFile.maxBaseSize)
+let bigURL = FileManager.default.temporaryDirectory.appendingPathComponent("big-\(UUID().uuidString).pack")
+try bigData.write(to: bigURL)
+defer { try? FileManager.default.removeItem(at: bigURL) }
+let bigFile = try MPYFile(url: bigURL, personal: false, bundled: true)
+check(bigFile.byteSize == bigData.count && bigFile.words == 48_000)
+let bigHits = try bigFile.lookup("ceshi", short: false, complete: false, limit: 10)
+check(bigHits.exact.count == 10 && bigHits.exact.first?.freq == 48_000)
+print("MPY1 40 MiB capacity test passed (\(bigData.count) bytes)")
+
+// MARK: - 4. MPA1 AssocPack Sidecar & Base Fallback
+
+let assocData = try AssocPack.encode(revision: 1, entries: [
+    ("今天", [("天气", 900), ("下午", 1000), ("晚上", 950)]),
+    ("微信", [("好友", 820), ("群", 1024), ("支付", 920)]),
+    ("手机", [("电量", 780), ("号", 990), ("屏幕", 860)])
+])
+let assocMem = try AssocPack(data: assocData)
+check(assocMem.sources == 3 && assocMem.edges == 9 && assocMem.revision == 1)
+let assocURL = FileManager.default.temporaryDirectory.appendingPathComponent("assoc-\(UUID().uuidString).pack")
+try assocData.write(to: assocURL)
+defer { try? FileManager.default.removeItem(at: assocURL) }
+let assocDisk = try AssocPack(url: assocURL, bundled: false)
+let jtNext = try assocDisk.next("今天")
+check(jtNext.map { $0.text } == ["下午", "晚上", "天气"])
+let wxNext = try assocDisk.next("微信", limit: 2)
+check(wxNext.map { $0.text } == ["群", "支付"])
+try check(assocDisk.next("不存在的词").isEmpty)
+
+// Corrupt MPA1 rejection
+var badAssocSHA = assocData
+badAssocSHA[32] ^= 1
+check((try? AssocPack(data: badAssocSHA)) == nil)
+var badAssocMagic = assocData
+badAssocMagic[0] = 0x58
+check((try? AssocPack(data: badAssocMagic)) == nil)
+check((try? AssocPack(data: assocData.dropLast())) == nil)
+
+// Decoder prefers AssocPack and gracefully falls back to base-zh.pack edges
+let assocDecoder = PinyinDecoder(base: base, personal: nil, assoc: assocDisk)
+try check(assocDecoder.next("微信", generation: 7).map { $0.text } == ["群", "支付", "好友"])
+try check(assocDecoder.next("北京", generation: 7).first?.text == "大学") // falls back to base-zh.pack
+print("MPA1 AssocPack parsing, corruption rejection, and fallback tests passed")
+
+// MARK: - 5. Bilingual English Pack Completion, Typo Correction & Mixed Zh-En Input
+
+let enRows: [Row] = [
+    ("AI", "ai", "ai", 50000),
+    ("ChatGPT", "chatgpt", "chatgpt", 45000),
+    ("Docker", "docker", "docker", 48000),
+    ("GitHub", "github", "github", 60000),
+    ("Kubernetes", "kubernetes", "kubernetes", 30000),
+    ("hello", "hello", "hello", 80000),
+    ("world", "world", "world", 75000)
+]
+let enPack = try MPYFile(data: pack(enRows, personal: false), personal: false)
+let bilingual = PinyinDecoder(base: base, personal: nil, english: enPack, assoc: assocDisk)
+
+// Offline English completion & casing preservation
+let enDock = try bilingual.decodeEnglish("dock")
+check(enDock.first == "Docker")
+let enKube = try bilingual.decodeEnglish("kuber")
+check(enKube.first == "Kubernetes")
+let enCap = try bilingual.decodeEnglish("Hel")
+check(enCap.first == "Hello")
+// 1-edit transposition & deletion typo correction
+let enTypo1 = try bilingual.decodeEnglish("githbu")
+check(enTypo1.contains("GitHub"))
+let enTypo2 = try bilingual.decodeEnglish("dockker")
+check(enTypo2.contains("Docker"))
+
+// Chinese mode seamless mixed input
+let mixGitHub = try bilingual.decode("github")
+check(mixGitHub.first?.text == "GitHub")
+let mixAI = try bilingual.decode("aimoxing")
+check(mixAI.contains { $0.text == "AI模型" && $0.consumed == 8 })
+let mixDocker = try bilingual.decode("yongdocker")
+check(mixDocker.contains { $0.text == "用Docker" && $0.consumed == 10 })
+print("Bilingual English completion, typo correction, and mixed zh-en tests passed")
+
+// MARK: - 6. Multi-Pack Priority (Personal > Domain > Base) & Max 4 Domains
+
+let domainChip = try MPYFile(data: pack([("光刻机", "guangkeji", "gkj", 500), ("你好", "nihao", "nh", 200)], personal: false), personal: false)
+let domainAI = try MPYFile(data: pack([("大模型", "damoxing", "dmx", 500)], personal: false), personal: false)
+let multiDecoder = PinyinDecoder(base: base, personal: custom, english: enPack, assoc: assocDisk, domains: [domainChip, domainAI])
+try check(multiDecoder.decode("gkj").first?.text == "光刻机")
+try check(multiDecoder.decode("damoxing").first?.text == "大模型")
+// Personal pinned word still outranks domain & base
+try check(multiDecoder.decode("nihao").first?.text == "泥好")
+// Domain (+96 bonus) outranks base when personal doesn't override
+let domainOnly = PinyinDecoder(base: base, personal: nil, domains: [
+    try MPYFile(data: pack([("拟好", "nihao", "nh", 200)], personal: false), personal: false)
+])
+try check(domainOnly.decode("nihao").first?.text == "拟好")
+print("Multi-pack priority tests passed")
+
+// MARK: - 7. Optional Cross-Platform M1 Fixtures
+
 if CommandLine.arguments.count >= 2 {
     func fixture(_ name: String) throws -> Data {
         let task = Process(), output = Pipe()
@@ -220,6 +370,8 @@ if CommandLine.arguments.count > 2 {
     }
 }
 
+// MARK: - 8. IMEPackStore Personal + Free-Account Recommended Domain Packs & Atomic Sandbox Install
+
 final class MemoryEnvelope: IMEEnvelopeStorage {
     var bytes: Data?
     var fail = false
@@ -232,10 +384,17 @@ final class MemoryEnvelope: IMEEnvelopeStorage {
 }
 
 let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-defer { try? FileManager.default.removeItem(at: scratch) }
+let freeDomainsDir = FileManager.default.temporaryDirectory.appendingPathComponent("domains-\(UUID().uuidString)")
+defer {
+    try? FileManager.default.removeItem(at: scratch)
+    try? FileManager.default.removeItem(at: freeDomainsDir)
+}
+
 for root in [nil, scratch] {
     let envelope = MemoryEnvelope()
-    let store = IMEPackStore(root: root, keychain: envelope)
+    let manifestEnv = MemoryEnvelope()
+    let domainsOverride: URL? = root == nil ? freeDomainsDir : nil
+    let store = IMEPackStore(root: root, keychain: envelope, manifestKeychain: manifestEnv, domainsRoot: domainsOverride)
     let source = String(repeating: "a", count: 32)
     func install(_ data: Data) throws -> [String: Any] {
         let file = try MPYFile(data: data)
@@ -247,7 +406,10 @@ for root in [nil, scratch] {
     let empty = try install(pack([], personal: true, rev: 3))
     check((try? store.call(first)) == nil)
     _ = try store.call(["op": "select", "source": source, "epoch": "1"])
+    let stampBefore = store.fastStamp()
     _ = try store.call(first)
+    let stampAfter = store.fastStamp()
+    check(stampBefore != stampAfter && stampAfter == store.fastStamp())
     check((try? store.call(conflict)) == nil)
     try check(store.snapshot()?.words == 1)
     if root == nil {
@@ -266,5 +428,46 @@ for root in [nil, scratch] {
     _ = try store.call(["op": "remove", "source": source, "epoch": "2"])
     check((try? store.call(empty)) == nil)
     try check(store.snapshot() == nil)
+
+    // Test op: "recommend" + SHA-256 verified atomic domain pack install + pruning
+    let chipData = pack([("光刻机", "guangkeji", "gkj", 500)], personal: false)
+    let aiData = pack([("大模型", "damoxing", "dmx", 500)], personal: false)
+    let chipSHA = Data(SHA256.hash(data: chipData)).map { String(format: "%02x", $0) }.joined()
+    let aiSHA = Data(SHA256.hash(data: aiData)).map { String(format: "%02x", $0) }.joined()
+
+    let recReply = try store.call([
+        "op": "recommend",
+        "packs": [
+            ["id": "semiconductor", "version": 1, "sha256": chipSHA, "bytes": chipData.count, "url": "/api/ime/domains/semiconductor.pack", "name": "芯片电子"],
+            ["id": "ai-dev", "version": 2, "sha256": aiSHA, "bytes": aiData.count, "url": "https://example.com/ai-dev.pack"]
+        ]
+    ])
+    check(recReply["recommended"] as? Int == 2)
+    let recs = store.recommendedPacks()
+    check(recs.count == 2 && recs[0].id == "semiconductor" && recs[1].id == "ai-dev")
+    // Reject bad SHA or > 4 packs
+    check((try? store.call(["op": "recommend", "packs": [
+        ["id": "bad!", "version": 1, "sha256": chipSHA, "bytes": chipData.count, "url": "/a"]
+    ]])) == nil)
+    check((try? store.call(["op": "recommend", "packs": (1...5).map { i in
+        ["id": "p\(i)", "version": 1, "sha256": chipSHA, "bytes": chipData.count, "url": "/p\(i)"]
+    }])) == nil)
+
+    // Reject tampered SHA on installDomainPack
+    check((try? store.installDomainPack(id: "semiconductor", expectedSHA: aiSHA, data: chipData)) == nil)
+    _ = try store.installDomainPack(id: "semiconductor", expectedSHA: chipSHA, data: chipData)
+    _ = try store.installDomainPack(id: "ai-dev", expectedSHA: aiSHA, data: aiData)
+    check(store.installedDomainSHA(for: "semiconductor") == chipSHA)
+    check(store.installedDomainURLs().map { $0.deletingPathExtension().lastPathComponent } == ["semiconductor", "ai-dev"])
+
+    // Updating recommendations prunes obsolete packs
+    _ = try store.call([
+        "op": "recommend",
+        "packs": [
+            ["id": "ai-dev", "version": 2, "sha256": aiSHA, "bytes": aiData.count, "url": "https://example.com/ai-dev.pack"]
+        ]
+    ])
+    check(store.installedDomainURLs().map { $0.deletingPathExtension().lastPathComponent } == ["ai-dev"])
+    check(store.installedDomainSHA(for: "semiconductor") == nil)
 }
-print("File and simulated Keychain install, rollback, limit and removal passed")
+print("File and simulated Keychain install, rollback, limit, removal and free-account domain packs passed")
