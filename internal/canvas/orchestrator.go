@@ -110,7 +110,7 @@ const (
 	maxSessionInputTokens   = 32000
 	maxSessionIdleTTL       = 10 * time.Minute
 	maxRolloverSeedSegments = 3
-	defaultFinalFlushBudget = 2200 * time.Millisecond
+	DefaultFinalFlushBudget = 4500 * time.Millisecond
 )
 
 // Orchestrator enforces strict single-flight coalesced dispatch (max_in_flight = 1)
@@ -132,6 +132,8 @@ type Orchestrator struct {
 	pendingSet            map[string]bool
 	inFlightIDs           map[string]bool
 	inFlight              bool
+	liveDone              chan struct{}
+	finalApplied          bool
 	finalMode             bool
 	collectingFinal       bool
 	turnsRun              int
@@ -207,8 +209,19 @@ func (o *Orchestrator) Enqueue(segID string) {
 func (o *Orchestrator) BeginFinal() {
 	o.mu.Lock()
 	o.collectingFinal = true
+	o.finalApplied = false
+	if o.liveDone != nil && o.turnCancel != nil {
+		o.turnCancel()
+	}
 	o.mu.Unlock()
 	o.doc.setFinalizing(true)
+}
+
+// FinalApplied reports whether the final turn successfully patched every segment.
+func (o *Orchestrator) FinalApplied() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.finalApplied
 }
 
 // Flush marks the current queued batch as final and waits up to timeout for
@@ -216,17 +229,17 @@ func (o *Orchestrator) BeginFinal() {
 // turn and returns gracefully without losing any text.
 func (o *Orchestrator) Flush(ctx context.Context, timeout time.Duration) error {
 	if timeout <= 0 {
-		timeout = defaultFinalFlushBudget
+		timeout = DefaultFinalFlushBudget
 	}
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
 	o.mu.Lock()
+	var preempted <-chan struct{}
 	if o.closed {
 		o.mu.Unlock()
 		return nil
 	}
 	if o.collectingFinal {
+		o.lastErr = nil
+		preempted = o.liveDone
 		o.pending = nil
 		clear(o.pendingSet)
 		for _, seg := range o.doc.Snapshot().Segments {
@@ -242,6 +255,18 @@ func (o *Orchestrator) Flush(ctx context.Context, timeout time.Duration) error {
 	defer o.doc.setFinalizing(false)
 	o.signal()
 
+	// Keep the bounded cancellation grace outside the final pass budget.
+	if preempted != nil {
+		select {
+		case <-preempted:
+		case <-time.After(turnCancelGrace):
+		case <-ctx.Done():
+			_ = o.Interrupt()
+			return ctx.Err()
+		}
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	finished := make(chan struct{})
 	go func() {
 		o.mu.Lock()
@@ -521,6 +546,9 @@ func (o *Orchestrator) drainBatch() ([]string, bool, bool) {
 	clear(o.pendingSet)
 	isFinal := o.finalMode
 	o.inFlight = true
+	if !isFinal {
+		o.liveDone = make(chan struct{})
+	}
 	return batch, isFinal, true
 }
 
@@ -528,6 +556,10 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	defer func() {
 		o.mu.Lock()
 		o.inFlight = false
+		if o.liveDone != nil {
+			close(o.liveDone)
+			o.liveDone = nil
+		}
 		clear(o.inFlightIDs)
 		o.turnCancel = nil
 		if len(o.pending) == 0 {
@@ -555,7 +587,8 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	o.mu.Lock()
 	turnCtx, cancel := context.WithTimeout(o.turnParent, o.turnTimeout)
 	defer cancel()
-	if o.closed {
+	// BeginFinal can win the lock between drainBatch and context registration.
+	if o.closed || (!isFinal && (o.collectingFinal || o.finalMode)) {
 		o.mu.Unlock()
 		return
 	}
@@ -716,10 +749,15 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 		o.resetSessionStateLocked()
 		o.sessionDriver = lastDriver
 	}
-	if err != nil && !errors.Is(err, context.Canceled) {
+	if isFinal {
+		applied := make(map[string]bool, len(meta.PatchedSegIDs))
+		for _, id := range meta.PatchedSegIDs {
+			applied[id] = true
+		}
+		o.finalApplied = err == nil && allBatchSegsApplied(o.inFlightIDs, applied)
+	}
+	if isFinal || !errors.Is(err, context.Canceled) {
 		o.lastErr = err
-	} else if err == nil {
-		o.lastErr = nil
 	}
 	doneStatus := o.statusSnapshotLocked(false, "", "")
 	o.mu.Unlock()

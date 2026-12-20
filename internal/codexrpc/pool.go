@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/ybbapp/mypeless/internal/agentcli"
 	"github.com/ybbapp/mypeless/internal/domain"
 )
@@ -315,12 +316,20 @@ func startCodexProcess(ctx context.Context, binary string, args []string) (*code
 
 	go p.readLoop(stdout)
 
+	// MyGo embeds the packaged desktop version on both platforms.
+	version := "dev"
+	if mygo.App != nil {
+		if packaged := strings.TrimSpace(mygo.App.Version()); packaged != "" {
+			version = packaged
+		}
+	}
+
 	// 1. initialize
 	initResp, err := p.call(ctx, "initialize", map[string]any{
 		"clientInfo": map[string]any{
 			"name":    "mypeless",
 			"title":   "Mypeless",
-			"version": "0.3.001",
+			"version": version,
 		},
 		"capabilities": map[string]any{
 			"experimentalApi":    true,

@@ -167,7 +167,7 @@ func TestAdaptiveScenes(t *testing.T) {
 	if scene, _ := Resolve(app, "email", nil, nil, true); scene.Kind != domain.SceneEmail {
 		t.Error(scene)
 	}
-	if scene, extra := Resolve(app, "polish", nil, []domain.AppStyleRule{{Enabled: true, AppName: "Slack", Instructions: "brief"}}, true); scene.Kind != domain.ScenePolish || extra != "brief" {
+	if scene, extra := Resolve(app, "polish", nil, []domain.AppStyleRule{{Enabled: true, AppName: "Slack", Instructions: "brief"}}, true); scene.Kind != domain.SceneSocialReply || extra != "brief" {
 		t.Error(scene, extra)
 	}
 }
@@ -360,5 +360,29 @@ func TestBuildPolishPromptDefaultCrosses1024TokensAndHandlesRuleOverflow(t *test
 	}
 	if !strings.Contains(overflowUsr, "Active rule overflow instructions:") || !strings.Contains(overflowUsr, hugeBody) {
 		t.Fatal("oversized active rule did not fall back into user <context>")
+	}
+}
+
+func TestDevelopmentAppsAndSceneAliases(t *testing.T) {
+	for _, name := range []string{"dev.herdr.app", "com.herdr.app", "dev.zed.Zed-Preview", "Zed Preview", "OpenCode", "Android Studio", "Trae", "Kiro", "VSCodium", "Kitty", "Tabby", "Hyper", "Neovide", "cmux", "io.github.zoefix.agentspeed", "Agent Speed"} {
+		app := domain.ActiveAppContext{AppName: name}
+		if strings.Contains(name, ".") {
+			app = domain.ActiveAppContext{BundleID: name}
+		}
+		rule := domain.AppStyleRule{Enabled: true, BundleID: app.BundleID, AppName: app.AppName, Instructions: "保留路径"}
+		scene, extra := Resolve(app, "polish", nil, []domain.AppStyleRule{rule}, true)
+		if scene.Kind != domain.SceneCodeComment || extra != rule.Instructions {
+			t.Errorf("%s: %s %q", name, scene.ID, extra)
+		}
+	}
+	for _, alias := range []string{"dev_agent", "technical", "dev", "coding", "engineering"} {
+		scene, _ := Resolve(domain.ActiveAppContext{}, alias, nil, nil, false)
+		if scene.Kind != domain.SceneCodeComment {
+			t.Errorf("%s: %s", alias, scene.ID)
+		}
+	}
+	custom := domain.Scene{ID: "dev_agent", Prompt: "custom"}
+	if got, ok := Lookup(custom.ID, []domain.Scene{custom}); !ok || got.Prompt != custom.Prompt {
+		t.Fatal(got)
 	}
 }
