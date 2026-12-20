@@ -83,6 +83,12 @@ func renderOutputOptions(s *appState, lang domain.Language) {
 	})
 	draftSwitch(s, "settings.autoInject", cfg.AutoInject, func(c *domain.Settings, v bool) { c.AutoInject = v })
 	draftSwitch(s, "settings.restoreClipboardAfterPaste", cfg.ProtectClipboard, func(c *domain.Settings, v bool) { c.ProtectClipboard = v })
+	draftSwitch(s, "settings.voiceBufferMode", cfg.VoiceBufferMode, func(c *domain.Settings, v bool) { c.VoiceBufferMode = v })
+	mygoui.Show(func() bool { return s.settingsDraft.Get().VoiceBufferMode }, func() {
+		mygoui.Column().Style(style.Padding(0, 0, 0, 18)).Children(func() {
+			draftSwitch(s, "settings.bufferKeepOpenAfterSend", s.settingsDraft.Peek().BufferKeepOpenAfterSend, func(c *domain.Settings, v bool) { c.BufferKeepOpenAfterSend = v })
+		})
+	})
 }
 
 func renderSceneRules(s *appState, lang domain.Language) {
