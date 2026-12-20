@@ -53,12 +53,15 @@ type Service struct {
 	controlHandoverDelay time.Duration
 	hostInfo             func() (string, []string)
 	advertiseBonjour     func(hostName string, port int) func()
+	browseBonjour        func(ctx context.Context, onEvent func(bonjourBrowseEvent))
+	now                  func() time.Time
 
 	lifecycle          sync.Mutex // serializes room replacement and shutdown
 	closed             bool
 	closing            chan struct{}
 	mu                 sync.Mutex // protects the room, snapshot, subscribers and audio
 	room               *pairing
+	discovery          discoveryState
 	state              domain.PhoneMicState
 	changes            map[chan struct{}]struct{}
 	devices            map[chan struct{}]struct{}
@@ -101,6 +104,8 @@ func NewService(opts ...Option) *Service {
 		controlHandoverDelay: 3 * time.Second,
 		hostInfo:             localHostInfo,
 		advertiseBonjour:     registerBonjour,
+		browseBonjour:        browseBonjour,
+		now:                  time.Now,
 		closing:              make(chan struct{}),
 		changes:              make(map[chan struct{}]struct{}),
 		devices:              make(map[chan struct{}]struct{}),
@@ -230,6 +235,7 @@ func (s *Service) Close() {
 	}
 	s.closed = true
 	close(s.closing)
+	s.SetDiscoveryActive(false)
 	s.disconnect()
 	s.mu.Lock()
 	defer s.mu.Unlock()

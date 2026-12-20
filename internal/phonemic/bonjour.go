@@ -3,6 +3,7 @@ package phonemic
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"runtime"
 	"strings"
 	"sync"
 )
@@ -77,6 +78,10 @@ func encodeTXTRecord(entries []string) []byte {
 }
 
 func bonjourTXTEntries(hostName, channel, rid string) []string {
+	return bonjourTXTEntriesForOS(hostName, channel, rid, runtime.GOOS)
+}
+
+func bonjourTXTEntriesForOS(hostName, channel, rid, goos string) []string {
 	entries := []string{"v=1"}
 	appendEntry := func(key, value string) {
 		if value == "" {
@@ -91,5 +96,68 @@ func bonjourTXTEntries(hostName, channel, rid string) []string {
 	appendEntry("host", hostName)
 	appendEntry("ch", channel)
 	appendEntry("rid", rid)
+	appendEntry("os", strings.ToLower(strings.TrimSpace(goos)))
+	appendEntry("role", "desktop")
+	appendEntry("announce", "1")
 	return entries
+}
+
+// decodeTXTRecord parses an RFC 6763 length-prefixed DNS-SD TXT record into
+// lowercase key-value pairs. Truncated or malformed trailing data is ignored.
+func decodeTXTRecord(raw []byte) map[string]string {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make(map[string]string)
+	for i := 0; i < len(raw); {
+		n := int(raw[i])
+		i++
+		if n == 0 {
+			continue
+		}
+		if i+n > len(raw) {
+			break
+		}
+		entry := string(raw[i : i+n])
+		i += n
+		key, val, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		key = strings.ToLower(strings.TrimSpace(key))
+		if key == "" {
+			continue
+		}
+		if _, exists := out[key]; !exists {
+			out[key] = val
+		}
+	}
+	return out
+}
+
+func normalizeBonjourPlatform(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "darwin", "macos", "osx":
+		return "macos"
+	case "windows", "win32", "win":
+		return "windows"
+	case "ios":
+		return "ios"
+	case "android":
+		return "android"
+	default:
+		// Legacy Mypeless desktop TXT records omitted "os" and were macOS-only.
+		return "macos"
+	}
+}
+
+func normalizeBonjourRole(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "mobile":
+		return "mobile"
+	case "desktop", "":
+		return "desktop"
+	default:
+		return "desktop"
+	}
 }

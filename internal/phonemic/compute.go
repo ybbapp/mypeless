@@ -102,6 +102,12 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			}
 			_ = out.Encode(map[string]any{"ok": false, "error": code})
 		}
+		// Foreground mobile discovery announcement runs before Bearer auth
+		// and is strictly restricted to LAN peers while discovery is active.
+		if r.URL.Path == "/api/discovery/announce" {
+			s.handleDiscoveryAnnounce(w, r)
+			return
+		}
 		s.mu.Lock()
 		token, host, version := s.state.DeviceID, s.state.HostName, s.appVersion
 		active := room != nil && s.room == room && room.ctx.Err() == nil && token != ""

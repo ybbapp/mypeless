@@ -14,8 +14,14 @@ import (
 )
 
 type dnsSDAPI struct {
-	register   func(*uintptr, uint32, uint32, uintptr, string, uintptr, uintptr, uint16, uint16, uintptr, uintptr, uintptr) int32
-	deallocate func(uintptr)
+	register      func(*uintptr, uint32, uint32, uintptr, string, uintptr, uintptr, uint16, uint16, uintptr, uintptr, uintptr) int32
+	browse        func(*uintptr, uint32, uint32, string, uintptr, uintptr, uintptr) int32
+	resolve       func(*uintptr, uint32, uint32, string, string, string, uintptr, uintptr) int32
+	getAddrInfo   func(*uintptr, uint32, uint32, uint32, string, uintptr, uintptr) int32
+	processResult func(uintptr) int32
+	sockFD        func(uintptr) int32
+	deallocate    func(uintptr)
+	poll          func(unsafe.Pointer, uint32, int32) int32
 }
 
 var loadDNSSDAPI = sync.OnceValues(func() (*dnsSDAPI, error) {
@@ -25,7 +31,13 @@ var loadDNSSDAPI = sync.OnceValues(func() (*dnsSDAPI, error) {
 	}
 	api := &dnsSDAPI{}
 	purego.RegisterLibFunc(&api.register, sys, "DNSServiceRegister")
+	purego.RegisterLibFunc(&api.browse, sys, "DNSServiceBrowse")
+	purego.RegisterLibFunc(&api.resolve, sys, "DNSServiceResolve")
+	purego.RegisterLibFunc(&api.getAddrInfo, sys, "DNSServiceGetAddrInfo")
+	purego.RegisterLibFunc(&api.processResult, sys, "DNSServiceProcessResult")
+	purego.RegisterLibFunc(&api.sockFD, sys, "DNSServiceRefSockFD")
 	purego.RegisterLibFunc(&api.deallocate, sys, "DNSServiceRefDeallocate")
+	purego.RegisterLibFunc(&api.poll, sys, "poll")
 	return api, nil
 })
 
