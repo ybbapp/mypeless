@@ -1,6 +1,9 @@
 package mobileapp
 
 import (
+	"image/png"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -333,11 +336,11 @@ func TestToolbars(t *testing.T) {
 func TestVoiceAndEnter(t *testing.T) {
 	view := render(t, nil)
 	enter, voice, kbd, bk := view.bounds("回车"), view.bounds("轻点说话"), view.bounds("展开键盘"), view.bounds("⌫")
-	// Bottom voice card: ~73% wide big voice key + ~27% wide big Enter key, both full 74dp height.
+	// Borderless voice deck: ~73% wide big voice key + ~27% wide big Enter key, edge-to-edge aligned (78dp tall).
 	innerW := voice.W + 8 + enter.W
 	voiceRatio := voice.W / (voice.W + enter.W)
 	enterRatio := enter.W / (voice.W + enter.W)
-	if voice.H != 74 || enter.H != 74 || voice.Y != enter.Y || innerW < 340 {
+	if voice.H != 78 || enter.H != 78 || voice.Y != enter.Y || innerW < 360 {
 		t.Fatalf("unexpected voice/enter geometry: voice=%+v enter=%+v innerW=%.1f", voice, enter, innerW)
 	}
 	if voiceRatio < 0.72 || voiceRatio > 0.74 || enterRatio < 0.26 || enterRatio > 0.28 {
@@ -345,6 +348,15 @@ func TestVoiceAndEnter(t *testing.T) {
 	}
 	if enter.X <= voice.X+voice.W || kbd.Center().Y != bk.Center().Y || kbd.Y+kbd.H > voice.Y {
 		t.Fatalf("enter should sit right of voice below 5-key toolbar: enter=%+v voice=%+v kbd=%+v bk=%+v", enter, voice, kbd, bk)
+	}
+	// Verify primary voice CTA is brand blue while Enter key stays neutral.
+	voicePx := view.Image().RGBAAt(int(voice.X+16), int(voice.Y+16))
+	enterPx := view.Image().RGBAAt(int(enter.X+16), int(enter.Y+16))
+	if voicePx.B < 200 || int(voicePx.B) <= int(voicePx.R)+80 {
+		t.Fatalf("expected solid brand-blue voice CTA, got %+v", voicePx)
+	}
+	if int(enterPx.B) > int(enterPx.R)+30 {
+		t.Fatalf("expected neutral Enter key quieter than brand-blue voice CTA, got %+v", enterPx)
 	}
 	view.click("轻点说话")
 	if view.last().Action != "start" {
@@ -354,7 +366,7 @@ func TestVoiceAndEnter(t *testing.T) {
 	cancel := view.bounds("取消听写")
 	stop := view.bounds("停止听写")
 	if cancel.X+cancel.W >= stop.X || cancel.W < 43.5 || cancel.H < 43.5 || cancel.W > 44.5 || cancel.H > 44.5 {
-		t.Fatalf("recording state should show left cancel button next to green voice button: cancel=%+v stop=%+v", cancel, stop)
+		t.Fatalf("recording state should show left cancel button next to teal voice button: cancel=%+v stop=%+v", cancel, stop)
 	}
 	if _, found := view.Find("回车"); found {
 		t.Fatal("big Enter button must be hidden during recording to prevent accidental press")
@@ -401,13 +413,20 @@ func TestClusterControls(t *testing.T) {
 
 func TestThemeAndSettings(t *testing.T) {
 	view := render(t, nil)
+	// Theme switcher lives in Settings now, keeping the single-row top bar uncluttered.
+	if _, found := view.Find("深色"); found {
+		t.Fatal("theme button should be moved into settings")
+	}
+	view.click("设置")
 	before := view.Image().At(15, 200)
 	view.click("深色")
 	if !view.remote.dark || view.Image().At(15, 200) == before {
 		t.Fatal("no theme change")
 	}
 	view.click("浅色")
-	view.click("设置")
+	if view.remote.dark {
+		t.Fatal("failed to switch back to light theme")
+	}
 	view.click("断开连接")
 	view.bounds("扫码配对")
 }
@@ -459,4 +478,263 @@ func TestCaptionBlinkKeepsSkipPolishPressed(t *testing.T) {
 	if view.last().Action != "skip-polish" {
 		t.Fatal("caption animation interrupted skip polish")
 	}
+}
+
+func TestVoiceGuideLifecycle(t *testing.T) {
+	// 1. Auto-dismiss after 3.5s on first entry without blocking interaction.
+	v := render(t, nil)
+	if !v.HasText("按住松手即发 · 轻点持续说话") {
+		t.Fatalf("expected first-launch voice guide bubble, got %v", v.Texts())
+	}
+	v.Advance(voiceGuideFirstDuration + 50*time.Millisecond)
+	if v.HasText("按住松手即发 · 轻点持续说话") {
+		t.Fatal("first-launch voice guide should auto-dismiss after 3.5s")
+	}
+	if !voiceGuideFor(v.remote).prefs.FirstHintSeen {
+		t.Fatal("first-launch guide should be marked seen after timeout")
+	}
+
+	// 2. Immediate dismiss on trackpad touch.
+	v2 := render(t, nil)
+	if !v2.HasText("按住松手即发 · 轻点持续说话") {
+		t.Fatal("expected initial guide bubble")
+	}
+	v2.tap(v2.bounds("触控板").Center())
+	if v2.HasText("按住松手即发 · 轻点持续说话") {
+		t.Fatal("touching trackpad should immediately dismiss guide bubble")
+	}
+
+	// 3. One-time tap nudge after 3 consecutive hold-to-talk sends.
+	v3 := render(t, nil)
+	for i := range 3 {
+		pos := v3.bounds("轻点说话").Center()
+		v3.FingerDown(pos)
+		v3.Advance(voiceHoldDelay + 20*time.Millisecond)
+		v3.FingerUp(pos)
+		v3.Frame()
+		v3.message(`{"type":"caption","phase":"idle"}`)
+		if i < 2 && v3.HasText("轻点一下即可免持持续说话") {
+			t.Fatalf("tap nudge triggered too early at hold #%d", i+1)
+		}
+	}
+	if !v3.HasText("轻点一下即可免持持续说话") {
+		t.Fatalf("expected one-time tap nudge after 3 consecutive holds, got %v", v3.Texts())
+	}
+	v3.Advance(voiceGuideNudgeDuration + 50*time.Millisecond)
+	if v3.HasText("轻点一下即可免持持续说话") {
+		t.Fatal("tap nudge should auto-dismiss after 2.5s")
+	}
+}
+
+func TestVoiceDualModesHoldCancelAndLocked(t *testing.T) {
+	v := render(t, func(a *app) { a.prefs.Theme = "dark" })
+	v.Advance(voiceGuideFirstDuration + 50*time.Millisecond)
+
+	// 1. Hold-to-talk (>= 260ms): emerald green, hides left × cancel button so thumb stays stable.
+	pos := v.bounds("轻点说话").Center()
+	v.FingerDown(pos)
+	v.Advance(voiceHoldDelay + 30*time.Millisecond)
+	v.Frame()
+	if _, found := v.Find("取消听写"); found {
+		t.Fatal("hold-to-talk must NOT pop left cancel button under the holding thumb")
+	}
+	holdRect := v.bounds("停止听写")
+	holdPx := v.Image().RGBAAt(int(holdRect.X+16), int(holdRect.Y+16))
+	if holdPx.G < 150 || holdPx.G <= holdPx.R+80 {
+		t.Fatalf("expected emerald hold-to-talk color, got %+v", holdPx)
+	}
+
+	// 2. Dragging up >= 56dp turns rose-red cancel-armed and cancels on release.
+	up := ui.Point{X: pos.X, Y: pos.Y - voiceCancelDragMin - 10}
+	v.FingerMove(up)
+	v.Frame()
+	cancelRect := v.bounds("松手取消")
+	cancelPx := v.Image().RGBAAt(int(cancelRect.X+16), int(cancelRect.Y+16))
+	if cancelPx.R < 190 || cancelPx.R <= cancelPx.G+100 {
+		t.Fatalf("expected rose-red cancel-armed color, got %+v", cancelPx)
+	}
+	v.FingerUp(up)
+	v.Frame()
+	if v.last().Action != "cancel" {
+		t.Fatalf("expected cancel on drag-up release, got %+v", v.messages)
+	}
+	v.message(`{"type":"caption","phase":"idle"}`)
+
+	// 3. Short tap (< 260ms): teal locked continuous dictation + left × cancel button slides in.
+	pos = v.bounds("轻点说话").Center()
+	v.FingerDown(pos)
+	v.Advance(100 * time.Millisecond)
+	v.FingerUp(pos)
+	v.Advance(200 * time.Millisecond)
+	v.bounds("取消听写")
+	lockedRect := v.bounds("停止听写")
+	lockedPx := v.Image().RGBAAt(int(lockedRect.X+16), int(lockedRect.Y+16))
+	// Teal #0F9D8E has distinctly lower G and closer G/B than emerald #10B981.
+	if lockedPx == holdPx || lockedPx.G < 140 || lockedPx.B < 120 {
+		t.Fatalf("expected distinct teal locked color different from emerald hold=%+v, got locked=%+v", holdPx, lockedPx)
+	}
+	v.click("停止听写")
+	if v.last().Action != "stop" {
+		t.Fatalf("expected stop on locked tap, got %+v", v.messages)
+	}
+}
+
+func TestFloatingSubrowClearsTrackpad(t *testing.T) {
+	v := render(t, func(a *app) {
+		a.pad.apps = []application{
+			{PID: 1, Name: "Safari", Active: true},
+			{PID: 2, Name: "VS Code"},
+		}
+	})
+	pad := v.bounds("触控板")
+	enterPos := v.bounds("回车").Center()
+	v.FingerDown(enterPos)
+	v.Advance(toolbarHoldDelay + 20*time.Millisecond)
+	v.FingerUp(enterPos)
+	v.Advance(180 * time.Millisecond)
+	subKey := v.bounds("⌘↵")
+	subrowTop := subKey.Y - voiceSubrowPadding
+	if subrowTop < pad.Y+pad.H {
+		t.Fatalf("floating subrow collided with trackpad: subrowTop=%.1f < padBottom=%.1f", subrowTop, pad.Y+pad.H)
+	}
+}
+
+func TestVoiceKeyboardEqualHeightNoJump(t *testing.T) {
+	v := render(t, func(a *app) { a.prefs.Theme = "dark" })
+	v.Frame()
+	padVoice := v.bounds("触控板")
+	barVoice := v.bounds("导航")
+	v.remote.setComposerMode("keyboard", false)
+	v.Frame()
+	padKbd := v.bounds("触控板")
+	barKbd := v.bounds("⌘")
+	if padVoice.H != padKbd.H || padVoice.Y != padKbd.Y || barVoice.Y != barKbd.Y {
+		t.Fatalf("mode switch jumped layout: padVoice=%+v padKbd=%+v barVoice=%+v barKbd=%+v", padVoice, padKbd, barVoice, barKbd)
+	}
+}
+
+func TestExportNativeUXScreenshots(t *testing.T) {
+	dir := os.Getenv("NATIVE_UX_SCREENSHOTS")
+	if dir == "" {
+		t.Skip("set NATIVE_UX_SCREENSHOTS to export native UX screenshots")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	save := func(v *harness, name string) {
+		t.Helper()
+		f, err := os.Create(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := png.Encode(f, v.Image()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link1 := "https://example.org/m#" + code
+	link2 := "https://example.org/m#abcdef0123456789abcdef0123456789"
+	link3 := "https://example.org/m#1234567890abcdef1234567890abcdef"
+	setup := func(theme string) func(*app) {
+		return func(a *app) {
+			a.prefs.Theme = theme
+			a.room = pairing{origin: "https://example.org", code: code}
+			a.info.HostName = "Mac Studio"
+			a.recent = []string{link1, link2, link3}
+			a.hostsMeta = map[string]recentHost{
+				link1: {HostName: "Mac Studio", OS: "macos", ConnectedIP: "192.168.1.20"},
+				link2: {HostName: "MacBook Pro", OS: "macos", ConnectedIP: "192.168.1.32"},
+				link3: {HostName: "Mac mini", OS: "macos", ConnectedIP: "192.168.1.45"},
+			}
+			a.found = map[string]hostRoute{
+				link1: {online: true, sameSubnet: true, latency: 4 * time.Millisecond},
+				link2: {online: true, sameSubnet: true, latency: 11 * time.Millisecond},
+				link3: {online: false},
+			}
+			a.pad.apps = []application{
+				{PID: 1, Name: "Safari", Active: true},
+				{PID: 2, Name: "VS Code"},
+				{PID: 3, Name: "Ghostty"},
+			}
+		}
+	}
+
+	// 1. Dark settled main view (after first-launch bubble fades)
+	v1 := render(t, setup("dark"))
+	v1.Advance(voiceGuideFirstDuration + 100*time.Millisecond)
+	save(v1, "01-dark-default-clean.png")
+
+	// 2. Light settled main view
+	v2 := render(t, setup("light"))
+	v2.Advance(voiceGuideFirstDuration + 100*time.Millisecond)
+	save(v2, "02-light-default-clean.png")
+
+	// 3. Dark first-launch non-blocking micro-bubble
+	v3 := render(t, setup("dark"))
+	v3.Advance(220 * time.Millisecond)
+	save(v3, "03-dark-first-guide-bubble.png")
+
+	// 4. Dark hold-to-talk (PTT) active state
+	v4 := render(t, setup("dark"))
+	v4.Advance(voiceGuideFirstDuration + 100*time.Millisecond)
+	v4.remote.voiceLevel.Set(0.72)
+	pos := v4.bounds("轻点说话").Center()
+	v4.FingerDown(pos)
+	v4.Advance(voiceHoldDelay + 40*time.Millisecond)
+	v4.Frame()
+	save(v4, "04-dark-voice-hold-ptt.png")
+
+	// 5. Dark drag-up cancel-armed state
+	up := ui.Point{X: pos.X, Y: pos.Y - voiceCancelDragMin - 8}
+	v4.FingerMove(up)
+	v4.Frame()
+	save(v4, "05-dark-voice-cancel-armed.png")
+	v4.FingerUp(up)
+	v4.Frame()
+
+	// 6. Dark tap-locked continuous dictation state
+	v6 := render(t, setup("dark"))
+	v6.Advance(voiceGuideFirstDuration + 100*time.Millisecond)
+	v6.remote.voiceLevel.Set(0.64)
+	v6.click("轻点说话")
+	v6.Advance(240 * time.Millisecond)
+	save(v6, "06-dark-voice-tap-locked.png")
+
+	// 7. Dark Enter floating subrow open (verify zero collision with trackpad hint)
+	v7 := render(t, setup("dark"))
+	v7.Advance(voiceGuideFirstDuration + 100*time.Millisecond)
+	enterPos := v7.bounds("回车").Center()
+	v7.FingerDown(enterPos)
+	v7.Advance(toolbarHoldDelay + 20*time.Millisecond)
+	v7.FingerUp(enterPos)
+	v7.Advance(200 * time.Millisecond)
+	save(v7, "07-dark-enter-subrow-clear.png")
+
+	// 8. Dark keyboard mode equal-height card
+	v8 := render(t, setup("dark"))
+	v8.Advance(voiceGuideFirstDuration + 100*time.Millisecond)
+	v8.remote.setComposerMode("keyboard", false)
+	v8.Frame()
+	save(v8, "08-dark-keyboard-mode.png")
+
+	// 9. Dark trackpad long-press frosted Cmd+Tab app-switcher HUD
+	v9 := render(t, setup("dark"))
+	v9.Advance(voiceGuideFirstDuration + 100*time.Millisecond)
+	padCenter := v9.bounds("触控板").Center()
+	v9.FingerDown(padCenter)
+	v9.Advance(500 * time.Millisecond)
+	v9.FingerMove(ui.Point{X: padCenter.X + 48, Y: padCenter.Y})
+	v9.Frame()
+	save(v9, "09-dark-trackpad-switcher-hud.png")
+	v9.FingerUp(padCenter)
+
+	// 10. Light narrow 320x568 viewport with draft blue dot
+	v10 := render(t, func(a *app) {
+		setup("light")(a)
+		a.text.Set("草稿保留")
+	})
+	v10.Resize(320, 568)
+	v10.SetInsets(20, 0, 0, 0)
+	v10.Advance(voiceGuideFirstDuration + 100*time.Millisecond)
+	save(v10, "10-light-narrow-320x568.png")
 }
