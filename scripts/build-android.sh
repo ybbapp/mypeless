@@ -77,25 +77,44 @@ export IME_DIST
 if [[ "${REQUIRE_IME_PACK:-0}" == 1 ]] && grep -q '^ime-check:' Makefile; then
     make ime-check
 fi
-ime_sha=""
-if [[ "${REQUIRE_IME_PACK:-0}" == 1 || -f "$IME_DIST/base-zh.pack" ]]; then
-    ime_sha=$(python3 - "$IME_DIST" "${REQUIRE_IME_PACK:-0}" <<'PY'
+ime_packs_json=""
+if [[ "${REQUIRE_IME_PACK:-0}" == 1 || -f "$IME_DIST/base-zh.pack" || -f "$IME_DIST/base-en.pack" || -f "$IME_DIST/assoc-zh.pack" ]]; then
+    ime_packs_json=$(python3 - "$IME_DIST" "${REQUIRE_IME_PACK:-0}" <<'PY'
 import hashlib, json, pathlib, sys
 dist = pathlib.Path(sys.argv[1])
-pack = dist / 'base-zh.pack'
+require_pack = sys.argv[2] == '1'
+limits = {
+    'base-zh.pack': (96, 40 * 1024 * 1024, b'MPY1'),
+    'base-en.pack': (96, 16 * 1024 * 1024, b'MPY1'),
+    'assoc-zh.pack': (64, 16 * 1024 * 1024, b'MPA1'),
+}
+verified = {}
+base_pack = dist / 'base-zh.pack'
+if require_pack and not base_pack.is_file():
+    sys.exit(f'Missing required IME pack: {base_pack}')
 manifest = dist / 'manifest.json'
-if not pack.is_file() or not 96 <= pack.stat().st_size <= 8 * 1024 * 1024:
-    sys.exit(f'Missing or invalid IME pack: {pack}')
-data = pack.read_bytes()
-sha = hashlib.sha256(data).hexdigest()
-if manifest.exists() or sys.argv[2] == '1':
-    if not manifest.is_file():
-        sys.exit(f'Missing IME manifest: {manifest}')
-    meta = json.loads(manifest.read_bytes())
-    expected = dict(format=1, baseVersion=1, bytes=len(data), sha256=sha)
-    if any(meta.get(k) != v for k, v in expected.items()):
-        sys.exit('IME manifest mismatch')
-print(sha)
+meta = json.loads(manifest.read_bytes()) if manifest.is_file() else None
+if require_pack and meta is None:
+    sys.exit(f'Missing IME manifest: {manifest}')
+
+for name, (min_sz, max_sz, magic) in limits.items():
+    pack = dist / name
+    if not pack.is_file():
+        continue
+    sz = pack.stat().st_size
+    if not (min_sz <= sz <= max_sz):
+        sys.exit(f'Invalid IME pack size for {pack}: {sz} (expected {min_sz}..{max_sz})')
+    data = pack.read_bytes()
+    if data[:4] != magic:
+        sys.exit(f'Invalid IME pack magic for {pack}: {data[:4]!r}')
+    sha = hashlib.sha256(data).hexdigest()
+    verified[name] = sha
+    if name == 'base-zh.pack' and meta is not None:
+        expected = dict(format=1, baseVersion=1, bytes=len(data), sha256=sha)
+        if any(meta.get(k) != v for k, v in expected.items()):
+            sys.exit('IME manifest mismatch')
+
+print(json.dumps(verified))
 PY
     )
 fi
@@ -146,13 +165,16 @@ if [[ -z "$apk" || ! -f "$apk" ]]; then
     exit 1
 fi
 
-if [[ -n "$ime_sha" ]]; then
-    python3 - "$apk" "$ime_sha" <<'PY'
-import hashlib, sys, zipfile
+if [[ -n "$ime_packs_json" && "$ime_packs_json" != "{}" ]]; then
+    python3 - "$apk" "$ime_packs_json" <<'PY'
+import hashlib, json, sys, zipfile
+expected = json.loads(sys.argv[2])
 with zipfile.ZipFile(sys.argv[1]) as apk:
-    item = apk.getinfo('assets/ime/base-zh.pack')
-    if item.compress_type != zipfile.ZIP_STORED or hashlib.sha256(apk.read(item)).hexdigest() != sys.argv[2]:
-        sys.exit('APK IME pack compressed or different from IME_DIST')
+    for name, sha in expected.items():
+        asset_path = f'assets/ime/{name}'
+        item = apk.getinfo(asset_path)
+        if item.compress_type != zipfile.ZIP_STORED or hashlib.sha256(apk.read(item)).hexdigest() != sha:
+            sys.exit(f'APK IME pack {asset_path} compressed or different from IME_DIST')
 PY
 fi
 
