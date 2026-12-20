@@ -211,15 +211,49 @@ if [[ "$include_watch" == "1" ]]; then
     watch_built="$watch_derived/build/Release-watchos/MypelessWatch.app"
     [[ -d "$watch_built" ]] || { echo "Missing built MypelessWatch.app at $watch_built" >&2; exit 1; }
     [[ -f "$watch_built/Assets.car" ]] || { echo "Missing compiled Watch Assets.car in $watch_built" >&2; exit 1; }
-    python3 - "$watch_built/Info.plist" "$watch_built/Assets.car" <<'PY'
+    python3 - "$watch_built/Info.plist" "$watch_built/Assets.car" "$watch_bundle_id" "$host_bundle_id" "$app_version" "$app_build_number" <<'PY'
 import json, pathlib, plistlib, subprocess, sys
-info = plistlib.loads(pathlib.Path(sys.argv[1]).read_bytes())
+info_path, car_path, want_watch_id, want_host_id, want_version, want_build = sys.argv[1:7]
+info = plistlib.loads(pathlib.Path(info_path).read_bytes())
+if info.get('CFBundleIdentifier') != want_watch_id:
+    sys.exit(f"MypelessWatch.app CFBundleIdentifier mismatch: {info.get('CFBundleIdentifier')!r} != {want_watch_id!r}")
+if info.get('WKCompanionAppBundleIdentifier') != want_host_id:
+    sys.exit(f"MypelessWatch.app WKCompanionAppBundleIdentifier mismatch: {info.get('WKCompanionAppBundleIdentifier')!r} != {want_host_id!r}")
+if info.get('WKApplication') is not True:
+    sys.exit(f"MypelessWatch.app missing WKApplication=true: {info.get('WKApplication')!r}")
+if info.get('UIDeviceFamily') != [4] or info.get('CFBundleSupportedPlatforms') != ['WatchOS']:
+    sys.exit(f"MypelessWatch.app invalid platform/device family: family={info.get('UIDeviceFamily')!r}, platforms={info.get('CFBundleSupportedPlatforms')!r}")
+if info.get('CFBundleShortVersionString') != want_version or info.get('CFBundleVersion') != want_build:
+    sys.exit(f"MypelessWatch.app version mismatch: {info.get('CFBundleShortVersionString')!r}/{info.get('CFBundleVersion')!r} != {want_version!r}/{want_build!r}")
 primary = info.get('CFBundleIcons', {}).get('CFBundlePrimaryIcon', {})
-if info.get('CFBundleIconName') != 'AppIcon' or primary.get('CFBundleIconName') != 'AppIcon':
-    sys.exit(f"MypelessWatch.app Info.plist missing AppIcon keys: CFBundleIconName={info.get('CFBundleIconName')!r}, CFBundleIcons={info.get('CFBundleIcons')!r}")
-assets = json.loads(subprocess.check_output(['xcrun', 'assetutil', '--info', sys.argv[2]], text=True))
-if not any(a.get('Name') == 'AppIcon' and a.get('AssetType') == 'Icon Image' and a.get('Opaque') is True for a in assets):
-    sys.exit('MypelessWatch.app Assets.car missing opaque AppIcon image')
+if primary.get('CFBundleIconName') != 'AppIcon':
+    sys.exit(f"MypelessWatch.app Info.plist missing CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconName=AppIcon: {info.get('CFBundleIcons')!r}")
+if 'CFBundleIconName' in info:
+    sys.exit(f"MypelessWatch.app Info.plist should not set redundant top-level CFBundleIconName: {info.get('CFBundleIconName')!r}")
+assets = json.loads(subprocess.check_output(['xcrun', 'assetutil', '--info', car_path], text=True))
+icons = [a for a in assets if a.get('Name') == 'AppIcon' and a.get('AssetType') == 'Icon Image']
+if not icons:
+    sys.exit('MypelessWatch.app Assets.car missing AppIcon Icon Image entries')
+if any(a.get('Opaque') is not True for a in icons):
+    sys.exit('MypelessWatch.app Assets.car contains non-opaque AppIcon image')
+found_dims = {(a.get('PixelWidth'), a.get('PixelHeight'), a.get('Scale')) for a in icons}
+required_dims = {
+    (58, 58, 2),      # companionSettings 29x29@2x
+    (87, 87, 3),      # companionSettings 29x29@3x
+    (80, 80, 2),      # appLauncher 38mm 40x40@2x
+    (88, 88, 2),      # appLauncher 40mm 44x44@2x
+    (92, 92, 2),      # appLauncher 41mm 46x46@2x
+    (100, 100, 2),    # appLauncher 44mm 50x50@2x
+    (102, 102, 2),    # appLauncher 45mm 51x51@2x
+    (108, 108, 2),    # appLauncher 49mm 54x54@2x
+    (1024, 1024, 1),  # watch-marketing 1024x1024@1x
+}
+missing_dims = sorted(required_dims - found_dims)
+if missing_dims:
+    sys.exit(f'MypelessWatch.app Assets.car missing required watchOS AppIcon renditions: {missing_dims}')
+multisized_idioms = {a.get('Idiom') for a in assets if a.get('Name') == 'AppIcon' and a.get('AssetType') == 'MultiSized Image'}
+if not {'watch', 'marketing'}.issubset(multisized_idioms):
+    sys.exit(f'MypelessWatch.app Assets.car missing expected MultiSized Image idioms: {multisized_idioms!r}')
 PY
 fi
 if [[ "$channel" == "beta" ]]; then
@@ -238,8 +272,9 @@ if [[ "$include_watch" == "1" ]]; then
     watch_app="${app[0]}/Watch/MypelessWatch.app"
     mkdir -p "${app[0]}/Watch"
     rm -rf "$watch_app"
-    ditto "$watch_built" "$watch_app"
+    ditto --norsrc "$watch_built" "$watch_app"
     cp "$watch_profile" "$watch_app/embedded.mobileprovision"
+    xattr -cr "$watch_app" 2>/dev/null || true
     security cms -D -i "$watch_profile" > "$work/watch-profile.plist"
     python3 - "$work/watch-profile.plist" "$work/watch-entitlements.plist" "$watch_bundle_id" "$identity" <<'PY'
 import hashlib, pathlib, plistlib, sys
@@ -347,6 +382,9 @@ for key in ('application-identifier', 'keychain-access-groups', 'com.apple.secur
 PY
 done
 codesign --verify --strict --deep "${app[0]}"
+if [[ "$include_watch" == "1" ]]; then
+    codesign --verify --strict --deep "${app[0]}/Watch/MypelessWatch.app"
+fi
 mkdir -p "$(dirname "$output")"
 ditto -c -k --norsrc "$work/unpacked" "$output"
 echo "$output"
