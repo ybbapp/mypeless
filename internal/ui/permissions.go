@@ -129,17 +129,6 @@ func (s *permissionFlowService) OpenSettings(ctx context.Context, p domain.Permi
 	return errors.ErrUnsupported
 }
 
-// GuidePermission opens the permissionflow drag-helper guide on macOS for
-// draggable TCC panes such as Accessibility and Input Monitoring.
-func GuidePermission(ctx context.Context, p domain.Permission, opts permissionflow.GuideOptions) (domain.PermissionState, error) {
-	fp, ok := mapFlowPermission(p)
-	if !ok {
-		return domain.PermissionUnknown, errors.ErrUnsupported
-	}
-	st, err := permissionflow.Guide(ctx, fp, opts)
-	return mapFlowStatus(st, err), err
-}
-
 type controllerPermissionService struct {
 	ctrl domain.Controller
 }
