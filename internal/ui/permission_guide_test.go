@@ -1,6 +1,9 @@
 package ui
 
 import (
+	"context"
+	"errors"
+	"sync"
 	"testing"
 
 	mygoui "github.com/egoist/mygo/ui"
@@ -177,4 +180,149 @@ func TestSidebarPermissionAlertDuringUse(t *testing.T) {
 	})
 
 	assertNoReactiveBugs(t, tt)
+}
+
+func TestDragGuideCallbackAndFallback(t *testing.T) {
+	t.Run("permission guide modal invokes guide and onGranted refreshes immediately", func(t *testing.T) {
+		ctrl := newFakeController(true)
+		ctrl.snap.Permissions.Accessibility = domain.PermissionDenied
+		ctrl.snap.Permissions.InputMonitoring = domain.PermissionDenied
+		var (
+			mu         sync.Mutex
+			calledWith []domain.Permission
+			release    = make(chan struct{})
+		)
+		opts := newTestOptions(ctrl, PageHome, nil)
+		opts.GuidePermission = func(_ context.Context, p domain.Permission, onGranted func()) (bool, error) {
+			mu.Lock()
+			calledWith = append(calledWith, p)
+			mu.Unlock()
+			if p == domain.PermissionAccessibility {
+				next := ctrl.Snapshot().Permissions
+				next.Accessibility = domain.PermissionGranted
+				ctrl.mu.Lock()
+				ctrl.snap.Permissions = next
+				ctrl.mu.Unlock()
+				onGranted()
+				<-release
+				return true, nil
+			}
+			return false, nil
+		}
+		defer close(release)
+
+		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
+		syncClick(t, tt, "Fix permissions")
+		waitFor(t, tt, "guide modal on accessibility", func() bool {
+			return tt.HasText("Permission setup") && tt.HasText("Accessibility")
+		})
+
+		checksBefore := ctrl.permChecks
+		if err := tt.Click("Open System Settings Accessibility"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "guide callback invoked and status refreshed before guide returns", func() bool {
+			mu.Lock()
+			gotGuide := len(calledWith) == 1 && calledWith[0] == domain.PermissionAccessibility
+			mu.Unlock()
+			ctrl.mu.Lock()
+			refreshed := ctrl.permChecks > checksBefore
+			opened := len(ctrl.openedPermSettings)
+			ctrl.mu.Unlock()
+			return gotGuide && refreshed && opened == 0 && tt.HasText("Granted")
+		})
+
+		if err := tt.Click("Next"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "guide modal on input monitoring", func() bool {
+			return tt.HasText("Input Monitoring")
+		})
+		if err := tt.Click("Open System Settings Input Monitoring"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "input monitoring guide callback invoked", func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(calledWith) == 2 && calledWith[1] == domain.PermissionInputMonitoring
+		})
+		assertNoReactiveBugs(t, tt)
+	})
+
+	t.Run("onboarding invokes guide for accessibility", func(t *testing.T) {
+		ctrl := newFakeController(false)
+		ctrl.snap.Permissions.Microphone = domain.PermissionGranted
+		ctrl.snap.Permissions.SpeechRecognition = domain.PermissionGranted
+		ctrl.snap.Permissions.Accessibility = domain.PermissionDenied
+		var (
+			mu         sync.Mutex
+			calledWith []domain.Permission
+		)
+		opts := newTestOptions(ctrl, PageHome, nil)
+		opts.GuidePermission = func(_ context.Context, p domain.Permission, _ func()) (bool, error) {
+			mu.Lock()
+			calledWith = append(calledWith, p)
+			mu.Unlock()
+			return false, nil
+		}
+
+		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
+		waitFor(t, tt, "onboarding accessibility open settings button", func() bool {
+			return tt.HasText("Open System Settings")
+		})
+		if err := tt.Click("Open System Settings Accessibility"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "onboarding called guide", func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(calledWith) == 1 && calledWith[0] == domain.PermissionAccessibility
+		})
+		assertNoReactiveBugs(t, tt)
+	})
+
+	t.Run("settings page falls back to OpenSettings on ErrUnsupported", func(t *testing.T) {
+		ctrl := newFakeController(true)
+		ctrl.snap.Permissions.Accessibility = domain.PermissionDenied
+		ctrl.snap.Permissions.InputMonitoring = domain.PermissionDenied
+		var (
+			mu         sync.Mutex
+			guideCalls []domain.Permission
+		)
+		opts := newTestOptions(ctrl, PageSystem, nil)
+		opts.GuidePermission = func(_ context.Context, p domain.Permission, _ func()) (bool, error) {
+			mu.Lock()
+			guideCalls = append(guideCalls, p)
+			mu.Unlock()
+			return false, errors.ErrUnsupported
+		}
+
+		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
+		waitFor(t, tt, "settings basics page", func() bool {
+			return tt.HasText("Shortcuts & General") && tt.HasText("Permissions")
+		})
+		if err := tt.Click("Permissions"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "settings permissions section", func() bool {
+			return tt.HasText("System Permissions")
+		})
+
+		if err := tt.Click("Open System Settings Accessibility"); err != nil {
+			t.Fatal(err)
+		}
+		if err := tt.Click("Open System Settings Input Monitoring"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "ErrUnsupported falls back to OpenSettings", func() bool {
+			mu.Lock()
+			gLen := len(guideCalls)
+			mu.Unlock()
+			ctrl.mu.Lock()
+			oLen := len(ctrl.openedPermSettings)
+			ctrl.mu.Unlock()
+			return gLen == 2 && oLen == 2
+		})
+		assertNoReactiveBugs(t, tt)
+	})
 }

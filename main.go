@@ -321,6 +321,34 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		ProbeGlobalShortcut:  func(ctx context.Context) (bool, error) { return probeShortcut(ctx, ctrl) },
 		Setup:                setup,
 		PermissionService:    ui.NewPermissionFlowService(ctrl),
+		GuidePermission: func(guideCtx context.Context, p domain.Permission, onGranted func()) (bool, error) {
+			lang := ctrl.Snapshot().Settings.Language
+			if lang == "" {
+				lang = i18n.DetectUILanguage()
+			}
+			appName := native.CurrentAppName(buildinfo.AppName)
+			titleKey := "permissions.drag.accessibility.title"
+			permTitleKey := "permissions.accessibility"
+			hint := tr.T(lang, "permissions.drag.hintToggle")
+			if p == domain.PermissionInputMonitoring {
+				titleKey = "permissions.drag.input_monitoring.title"
+				permTitleKey = "permissions.input_monitoring"
+				hint = tr.T(lang, "permissions.drag.hintRestart", appName)
+			}
+			permTitle := tr.T(lang, permTitleKey)
+			return native.ShowPermissionDragGuide(guideCtx, native.PermissionDragGuideOptions{
+				Permission:     p,
+				AppName:        appName,
+				Title:          tr.T(lang, titleKey, appName),
+				Hint:           hint,
+				GrantedTitle:   tr.T(lang, "permissions.drag.granted", permTitle),
+				BackLabel:      tr.T(lang, "permissions.drag.back"),
+				FallbackLabel:  tr.T(lang, "permissions.drag.openSettingsFallback"),
+				HighlightTerms: []string{appName, permTitle},
+				OnGranted:      onGranted,
+				OnOpenSettings: func() error { return bridge.OpenPermissionSettings(guideCtx, p) },
+			})
+		},
 		MicMonitor:           micMonitor,
 		HistoryAudioPlayer:   historyPlayer,
 		PhoneMic:             phoneMic,

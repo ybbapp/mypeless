@@ -340,6 +340,10 @@ type MainViewOptions struct {
 	ProbeGlobalShortcut   func(context.Context) (bool, error)
 	Navigator             *Navigator
 	PermissionService     PermissionService
+	// GuidePermission launches the native drag-to-authorize guide for Accessibility
+	// and Input Monitoring. Returning errors.ErrUnsupported falls back to
+	// PermissionService.OpenSettings.
+	GuidePermission       func(ctx context.Context, p domain.Permission, onGranted func()) (bool, error)
 	MicMonitor            MicLevelMonitor
 	HistoryAudioPlayer    HistoryAudioPlayer
 	PhoneMic              PhoneMicService
@@ -1029,6 +1033,23 @@ func (s *appState) requestPermission(p domain.Permission) {
 }
 
 func (s *appState) openPermissionSettings(p domain.Permission) {
+	if s.opts.GuidePermission != nil && (p == domain.PermissionAccessibility || p == domain.PermissionInputMonitoring) {
+		s.runAsync(func() {
+			granted, err := s.opts.GuidePermission(s.ctx, p, func() {
+				s.refreshPermissions()
+			})
+			if errors.Is(err, errors.ErrUnsupported) {
+				if s.perms != nil {
+					_ = s.perms.OpenSettings(s.ctx, p)
+				}
+				return
+			}
+			if granted || err == nil {
+				s.refreshPermissions()
+			}
+		})
+		return
+	}
 	if s.perms == nil {
 		return
 	}
