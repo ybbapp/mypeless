@@ -28,6 +28,10 @@ func (service *Service) EnableIME(dir string, export func() stt.VocabularySnapsh
 		resources = filepath.Join(resources, "..", "Resources")
 	}
 	compiler := &personal.Compiler{Dir: dir, Table: filepath.Join(resources, "ime", "readings.tsv"), Export: export}
+	catalog := domainCatalog(filepath.Join(resources, "ime", "domains-manifest.json"))
+	compiler.Recommend = func(s stt.VocabularySnapshot) []imepack.Recommendation {
+		return recommendedPacks(s, catalog, time.Now())
+	}
 	service.mu.Lock()
 	service.ime = &imeProvider{compiler.Snapshot, confirmIME}
 	service.mu.Unlock()

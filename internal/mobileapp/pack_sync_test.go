@@ -43,6 +43,8 @@ func TestNativePackContract(t *testing.T) {
 			switch args["op"] {
 			case "select":
 				state = packState{Source: args["source"].(string), Epoch: args["epoch"].(string), Rev: "0"}
+			case "recommend":
+				return nil
 			case "install":
 				state.Base = 1
 				state.Rev = args["rev"].(string)
@@ -112,6 +114,13 @@ func TestNativePackContract(t *testing.T) {
 	if status != "synced" || len(writes) != 3 {
 		t.Fatal("same version")
 	}
+	info.RecommendedPacks = []imepack.Recommendation{{ID: "tech-ai-dev", Rev: "1", Bytes: 500, SHA: sha, URL: "https://example.org/dev.pack"}}
+	h.start(a, false)
+	deliver(a, info)
+	if status != "synced" || len(writes) != 4 || !reflect.DeepEqual(writes[3], map[string]any{"op": "recommend", "epoch": "1", "source": source, "packs": info.RecommendedPacks}) {
+		t.Fatal(writes, status)
+	}
+	info.RecommendedPacks = nil
 	info.SHA = strings.Repeat("a", 64)
 	h.start(a, false)
 	deliver(a, info)
@@ -142,13 +151,13 @@ func TestNativePackContract(t *testing.T) {
 	}
 	h.handle(packJob{peer: b, msg: revoke})
 	frame(b, late, 0, data)
-	if stored.Link != "" || len(writes) != 5 || !reflect.DeepEqual(writes[4], map[string]any{"op": "remove", "source": info.Source, "epoch": "3"}) {
+	if stored.Link != "" || len(writes) != 6 || !reflect.DeepEqual(writes[5], map[string]any{"op": "remove", "source": info.Source, "epoch": "3"}) {
 		t.Fatal(stored, writes)
 	}
 	h.start(a, true)
 	h.deadline = time.Now().Add(-time.Second)
 	deliver(a, info)
-	if h.id != 0 || status != "" || len(writes) != 5 {
+	if h.id != 0 || status != "" || len(writes) != 6 {
 		t.Fatal("old peer timeout")
 	}
 	if _, ok := packMessage([]byte(`{"type":"caption"}`), true); ok {

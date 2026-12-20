@@ -27,11 +27,13 @@ import (
 var unavailable = errors.New("ime unavailable")
 
 type Report struct {
-	Missing   []string
-	Truncated int
+	RecommendedPacks []imepack.Recommendation
+	Missing          []string
+	Truncated        int
 }
 
 type Compiler struct {
+	Recommend  func(stt.VocabularySnapshot) []imepack.Recommendation
 	Dir, Table string
 	Export     func() stt.VocabularySnapshot
 	mu         sync.Mutex
@@ -253,9 +255,13 @@ func (c *Compiler) Snapshot() (string, []byte, Report, error) {
 	} else if !os.IsNotExist(err) {
 		return "", nil, report, unavailable
 	}
-	words, report, err := project(c.Export(), m, over)
+	snapshot := c.Export()
+	words, report, err := project(snapshot, m, over)
 	if err != nil {
 		return "", nil, report, err
+	}
+	if c.Recommend != nil {
+		report.RecommendedPacks = c.Recommend(snapshot)
 	}
 	data, err := imepack.Encode(true, 1, words)
 	if err != nil {

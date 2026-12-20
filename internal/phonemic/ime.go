@@ -193,7 +193,7 @@ func (r *imeRequest) run() {
 			r.fail("denied")
 			return
 		}
-		_ = r.dc.SendText(imepack.Message{Type: "ime-info", ID: msg.ID, Source: source, Format: 1, Base: 1, Rev: rev, Bytes: len(data), SHA: sha}.JSON())
+		_ = r.dc.SendText(imepack.Message{Type: "ime-info", RecommendedPacks: report.RecommendedPacks, ID: msg.ID, Source: source, Format: 1, Base: 1, Rev: rev, Bytes: len(data), SHA: sha}.JSON())
 		return
 	}
 	if msg.Source != source || msg.Base != 1 || msg.Rev != rev || msg.SHA != sha {

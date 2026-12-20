@@ -23,7 +23,9 @@ func TestIMEChannel(t *testing.T) {
 	revokes := make(chan func(), 1)
 	codes := make(chan string, 1)
 	loop.svc.mu.Lock()
-	loop.svc.ime = &imeProvider{snapshot: func() (string, []byte, personal.Report, error) { return source, data, personal.Report{}, nil }, confirm: func(ctx context.Context, code string, _ personal.Report, revoke func()) bool {
+	loop.svc.ime = &imeProvider{snapshot: func() (string, []byte, personal.Report, error) {
+		return source, data, personal.Report{RecommendedPacks: []imepack.Recommendation{{ID: "tech-ai-dev", Rev: "1", SHA: strings.Repeat("a", 64), Bytes: 500, URL: "https://example.org/dev.pack"}}}, nil
+	}, confirm: func(ctx context.Context, code string, _ personal.Report, revoke func()) bool {
 		codes <- code
 		revokes <- revoke
 		return true
@@ -53,7 +55,7 @@ func TestIMEChannel(t *testing.T) {
 		t.Fatal("unapproved")
 	}
 	info := request(imepack.Message{Type: "ime-meta", ID: 2, Format: 1, Base: 1})
-	if info.Type != "ime-info" || info.Bytes != len(data) || receive(t, loop.ctx, codes) != imepack.Code(phone.pc.RemoteDescription().SDP, phone.pc.LocalDescription().SDP) {
+	if len(info.RecommendedPacks) != 1 || info.RecommendedPacks[0].ID != "tech-ai-dev" || info.Type != "ime-info" || info.Bytes != len(data) || receive(t, loop.ctx, codes) != imepack.Code(phone.pc.RemoteDescription().SDP, phone.pc.LocalDescription().SDP) {
 		t.Fatal(info)
 	}
 	get.ID = 3
