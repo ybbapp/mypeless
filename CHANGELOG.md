@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## [0.3.003]
+
+- **桌面端修复**：Canvas 支持口头自纠和回溯删除指令并清除口令本身，对齐自然标点断句；松键 `BeginFinal` 会抢占旧中间轮并给予 4.5–6 秒终稿预算；修复 `~/.mypeless/scenes/dev_agent.md` 被静默降级为 `polish` 的问题，补齐 `dev.herdr.app` 等开发工具别名；修复 `scripts/build-windows.sh` IME 资源目录并对齐 `codexrpc` 版本号。
+- **移动端输入法 v2（iOS 与 Android）**：重写整面多指触摸引擎，开启 Rollover、0ms 声震与键帽气泡，移除主线程每键 SHA-256 瓶颈，Android 消除 Shift 重建视图吞键。键盘改为 44pt/44dp 单栏动态复用（总高分别压至 262pt / 266dp），支持自由滚动候选条与 5 列网格展开并移除左右翻页；新增空格长按 340ms 滑移光标与剪贴板快速粘贴胶囊（iOS 16+ 默认零弹窗 `UIPasteControl`）。
+- **双语科技大词库（`ime/v2`）与动态领域包**：升级至 `base-zh.pack`（309,784 词，含科技配额）、`base-en.pack`（72,373 词，支持英文补全纠错与混输）及 `assoc-zh.pack`（360,000 条跨词 Bigram 联想）；电脑端按习惯推荐领域包清单，通过共享 Keychain 传给 iOS 扩展按需下载，Android 落盘 `noBackupFilesDir`。
+
 ## [0.3.002]
 
 - **长语音流与完整录音重放**：修复 oMLX 重放检查点退化、90 秒滑窗丢前缀和浅拷贝竞态。Omni 换流支持静默重连，Canvas 不再吞尾。历史页新增「播放核对」和「重新识别」，保留完整无损 CAF 录音。

@@ -66,7 +66,6 @@ if (checkOnly) {
     [new RegExp(`/style\\.css\\?v=${escapeRegExp(currentWebVersion)}"`), 'style.css?v='],
     [new RegExp(`/app\\.js\\?v=${escapeRegExp(currentWebVersion)}"`), 'app.js?v='],
     [new RegExp(`id="header-version"[^>]*>${escapeRegExp(expectedHeader)}<`), '#header-version'],
-    [new RegExp(`id="remote-version-footer"[^>]*>${escapeRegExp(expectedFooter)}<`), '#remote-version-footer'],
     [new RegExp(`id="drawer-version"[^>]*>${escapeRegExp(expectedFooter)}<`), '#drawer-version'],
   ];
   for (const [re, label] of checks) {
@@ -114,13 +113,6 @@ nextMicHtml = replaceOnce(
   /(id="header-version"[^>]*>)[^<]+(<\/span>)/,
   `$1${headerLabel}$2`,
   '#header-version',
-  micHtmlPath,
-);
-nextMicHtml = replaceOnce(
-  nextMicHtml,
-  /(id="remote-version-footer"[^>]*>)[^<]+(<\/p>)/,
-  `$1${footerLabel}$2`,
-  '#remote-version-footer',
   micHtmlPath,
 );
 nextMicHtml = replaceOnce(
