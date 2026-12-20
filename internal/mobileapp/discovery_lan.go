@@ -361,7 +361,7 @@ func (remote *app) stopLANDiscovery() {
 		wasOpen   = remote.lan.open
 		cancel    context.CancelFunc
 		sessionID = remote.lan.sessionID
-		name      = remote.lan.deviceName
+		name      string
 		platform  = defaultDiscoveryPlatform(remote.lan.platform, remote.keyboardPlatform)
 		targets   []lanTarget
 		transport = remote.lan.transport

@@ -99,6 +99,13 @@ func (s *Service) DiscoveryActive() bool {
 	return s.discovery.active
 }
 
+// DiscoveryHTTPHandler exposes the service's real HTTP handler for LAN
+// discovery endpoints (such as POST /api/discovery/announce) without binding a
+// fixed port, allowing integration tests to verify desktop-mobile contracts.
+func (s *Service) DiscoveryHTTPHandler() http.Handler {
+	return s.computeHandler(nil, nil)
+}
+
 // SetDiscoveryActive starts or stops active LAN device discovery.
 // Stopping immediately clears discovered peers and stops DNS-SD browsing.
 func (s *Service) SetDiscoveryActive(active bool) {

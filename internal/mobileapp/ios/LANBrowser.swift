@@ -117,7 +117,7 @@ final class LANBrowser: NSObject, NetServiceDelegate {
             guard case .service(let name, let type, let domain, _) = result.endpoint else { continue }
             let key = "\(name)|\(type)|\(domain)"
             let txt = Self.extractTXTDictionary(from: result.metadata)
-            if let role = txt["role"], !role.isEmpty, role != "desktop" {
+            if let role = txt["role"], !role.isEmpty, role.lowercased() != "desktop" {
                 continue
             }
             activeKeys.insert(key)
@@ -202,7 +202,7 @@ final class LANBrowser: NSObject, NetServiceDelegate {
                 txt[k] = v
             }
         }
-        if let role = txt["role"], !role.isEmpty, role != "desktop" {
+        if let role = txt["role"], !role.isEmpty, role.lowercased() != "desktop" {
             if devicesByKey.removeValue(forKey: key) != nil {
                 emitDevices(force: false)
             }

@@ -9,8 +9,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +21,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/ybbapp/mypeless/internal/phonemic"
 )
 
 func TestParseLANDevicesContractAndLegacyDefaults(t *testing.T) {
@@ -463,4 +467,140 @@ func TestLoadStoredHostsWatchSyncSafety(t *testing.T) {
 			t.Fatalf("expected safe load, got safe=%v recent=%v meta=%+v", safe, remote.recent, remote.hostsMeta)
 		}
 	})
+}
+
+func TestLANDiscoveryEndToEndWithPhonemicService(t *testing.T) {
+	svc := phonemic.NewService()
+	defer svc.Close()
+
+	srv := httptest.NewServer(svc.DiscoveryHTTPHandler())
+	defer srv.Close()
+
+	host, portStr, err := net.SplitHostPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("split server addr: %v", err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		t.Fatalf("parse server port: %v", err)
+	}
+
+	// 1. When desktop discovery is inactive, announce returns 200 accepted=false and records nothing.
+	if err := sendLANAnnounce(context.Background(), host, port, lanAnnouncePayload{
+		ID:       newEphemeralSessionID(),
+		Name:     "Inactive Probe",
+		Platform: "ios",
+		Action:   "announce",
+	}, nil); err != nil {
+		t.Fatalf("inactive announce returned unexpected error: %v", err)
+	}
+	if devs := svc.NearbyDevices(); len(devs) != 0 {
+		t.Fatalf("expected no nearby devices while desktop discovery inactive, got %+v", devs)
+	}
+
+	// 2. Enable desktop discovery and drive mobile LAN discovery over real loopback HTTP.
+	svc.SetDiscoveryActive(true)
+	defer svc.SetDiscoveryActive(false)
+
+	remote := newApp(nil, nil)
+	remote.lan.platform = "ios"
+	remote.lan.announceInterval = 100 * time.Millisecond
+	remote.lan.nativeControl = func(string) error { return nil }
+	remote.lan.resolveName = func() string { return "Evan iPhone 16" }
+
+	remote.startLANDiscovery()
+	sessionID := remote.lan.sessionID
+
+	rawDevices, err := json.Marshal([]lanDevice{{
+		ID:       "desktop-loopback",
+		Name:     "Studio Mac",
+		Host:     "Studio Mac.local",
+		IP:       host,
+		IPs:      []string{host},
+		Port:     port,
+		OS:       "darwin",
+		Channel:  "stable",
+		Announce: true,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote.handleLANDevices(rawDevices)
+
+	waitForNearby := func(wantCount int) []phonemic.NearbyDevice {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			var mobiles []phonemic.NearbyDevice
+			for _, d := range svc.NearbyDevices() {
+				if d.Role == "mobile" && d.ID == sessionID {
+					mobiles = append(mobiles, d)
+				}
+			}
+			if len(mobiles) == wantCount {
+				return mobiles
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d matching mobile nearby devices; current=%+v", wantCount, svc.NearbyDevices())
+		return nil
+	}
+
+	mobiles := waitForNearby(1)
+	got := mobiles[0]
+	if got.Name != "Evan iPhone 16" || got.Platform != "ios" || got.Role != "mobile" || got.Verified || !slices.Equal(got.Addresses, []string{host}) {
+		t.Fatalf("unexpected desktop-side mobile nearby record: %+v", got)
+	}
+	if paired := svc.PhoneDevices(); len(paired) != 0 {
+		t.Fatalf("LAN discovery must stay isolated from PhoneDevices: %+v", paired)
+	}
+
+	// 3. Stopping mobile discovery sends a real leave request and clears the desktop entry immediately.
+	remote.stopLANDiscovery()
+	waitForNearby(0)
+
+	// 4. Verify IPv6 bracketed URL handling end-to-end when IPv6 loopback is available.
+	ln6, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	srv6 := &httptest.Server{
+		Listener: ln6,
+		Config:   &http.Server{Handler: svc.DiscoveryHTTPHandler()},
+	}
+	srv6.Start()
+	defer srv6.Close()
+
+	v6Port := ln6.Addr().(*net.TCPAddr).Port
+	v6ID := newEphemeralSessionID()
+	if err := sendLANAnnounce(context.Background(), "::1", v6Port, lanAnnouncePayload{
+		ID:       v6ID,
+		Name:     "Pixel IPv6",
+		Platform: "android",
+		Action:   "announce",
+	}, nil); err != nil {
+		t.Fatalf("IPv6 announce failed: %v", err)
+	}
+	foundV6 := false
+	for _, d := range svc.NearbyDevices() {
+		if d.ID == v6ID && d.Platform == "android" && d.Name == "Pixel IPv6" && slices.Equal(d.Addresses, []string{"::1"}) {
+			foundV6 = true
+		}
+	}
+	if !foundV6 {
+		t.Fatalf("IPv6 announced mobile not found in NearbyDevices: %+v", svc.NearbyDevices())
+	}
+	if err := sendLANAnnounce(context.Background(), "::1", v6Port, lanAnnouncePayload{
+		ID:       v6ID,
+		Name:     "Pixel IPv6",
+		Platform: "android",
+		Action:   "leave",
+	}, nil); err != nil {
+		t.Fatalf("IPv6 leave failed: %v", err)
+	}
+	for _, d := range svc.NearbyDevices() {
+		if d.ID == v6ID {
+			t.Fatalf("IPv6 mobile remained after leave: %+v", d)
+		}
+	}
 }
