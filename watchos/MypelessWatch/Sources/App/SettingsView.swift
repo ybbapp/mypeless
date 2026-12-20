@@ -5,6 +5,15 @@ import SwiftUI
 
 struct SettingsView: View {
     @ObservedObject var viewModel: WatchViewModel
+    @State private var showManualPairing = false
+
+    private var syncedDevices: [SyncedMacDevice] {
+        viewModel.store.devices.filter { $0.source == .iphoneSync }
+    }
+
+    private var manualDevices: [SyncedMacDevice] {
+        viewModel.store.devices.filter { $0.source == .manual }
+    }
 
     var body: some View {
         NavigationStack {
@@ -13,80 +22,14 @@ struct SettingsView: View {
                     Toggle("抬腕自动录音", isOn: $viewModel.store.autoRecordOnRaise)
                 }
 
-                Section("局域网发现") {
-                    if viewModel.bonjour.discovered.isEmpty {
-                        HStack(spacing: 6) {
-                            if viewModel.bonjour.isSearching {
-                                ProgressView()
-                            }
-                            Text(viewModel.bonjour.isSearching ? "正在查找…" : "未发现 Mac")
-                                .foregroundStyle(.secondary)
-                        }
-                    } else {
-                        ForEach(viewModel.bonjour.discovered) { mac in
-                            Button {
-                                viewModel.selectDiscoveredMac(mac)
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(mac.name)
-                                            .font(.body)
-                                            .lineLimit(1)
-                                            .truncationMode(.tail)
-                                        Text("\(mac.host):\(mac.port)")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                    Spacer()
-                                    if viewModel.manualHost == mac.host && viewModel.manualPortText == String(mac.port) {
-                                        Image(systemName: "checkmark")
-                                            .foregroundStyle(.green)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                syncedDevicesSection
 
-                Section("手动添加 Mac") {
-                    TextField("名称（可选）", text: $viewModel.manualName)
-                        .autocorrectionDisabled()
-                    TextField("Mac 地址", text: $viewModel.manualHost)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    TextField("端口（默认 19421）", text: $viewModel.manualPortText)
-                    TextField("配对码或链接", text: $viewModel.manualPairingInput)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                manualPairingSection
 
-                    Button {
-                        viewModel.saveAndTestManualDevice()
-                    } label: {
-                        HStack {
-                            Text("保存并测试")
-                            Spacer()
-                            if viewModel.isTestingConnection {
-                                ProgressView()
-                            }
-                        }
-                    }
-                    .disabled(viewModel.isTestingConnection)
-
-                    if let feedback = viewModel.connectionFeedback {
-                        Text(feedback)
-                            .font(.caption2)
-                            .foregroundStyle(viewModel.connectionSucceeded ? .green : .orange)
-                    }
-                }
-
-                let manualDevices = viewModel.store.devices.filter { $0.source == .manual }
                 if !manualDevices.isEmpty {
                     Section("手动添加的电脑") {
                         ForEach(manualDevices) { device in
-                            Text(device.shortDisplayName)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
+                            deviceRow(device)
                         }
                         .onDelete { offsets in
                             for index in offsets {
@@ -104,8 +47,178 @@ struct SettingsView: View {
             }
             .navigationTitle("设置")
             .onAppear {
-                viewModel.bonjour.start()
+                viewModel.handleSettingsAppeared()
             }
+        }
+    }
+
+    private var syncedDevicesSection: some View {
+        Section("来自 iPhone 的电脑") {
+            if syncedDevices.isEmpty {
+                let emptyMessage = viewModel.store.hasReceivedValidSyncSnapshot
+                    ? "请先在 iPhone 配对电脑"
+                    : "请在 iPhone 打开 Mypeless Remote"
+                Text(emptyMessage)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 2)
+
+                syncNowButton
+
+                if let feedback = viewModel.syncHintText,
+                   !viewModel.connectivity.isSyncing,
+                   feedback != emptyMessage {
+                    Text(feedback)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+            } else {
+                ForEach(syncedDevices) { device in
+                    deviceRow(device)
+                }
+
+                syncNowButton
+
+                if let feedback = viewModel.syncHintText, !viewModel.connectivity.isSyncing {
+                    Text(feedback)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
+            }
+        }
+    }
+
+    private var syncNowButton: some View {
+        Button {
+            viewModel.syncDevicesFromPhone()
+        } label: {
+            HStack {
+                Text("立即同步")
+                Spacer()
+                if viewModel.connectivity.isSyncing {
+                    ProgressView()
+                }
+            }
+        }
+        .disabled(viewModel.connectivity.isSyncing)
+    }
+
+    private var manualPairingSection: some View {
+        Section {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showManualPairing.toggle()
+                }
+            } label: {
+                HStack {
+                    Text("手动配对")
+                    Spacer()
+                    Image(systemName: showManualPairing ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if showManualPairing {
+                TextField("名称（可选）", text: $viewModel.manualName)
+                    .autocorrectionDisabled()
+                TextField("Mac 地址", text: $viewModel.manualHost)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                TextField("端口（默认 19421）", text: $viewModel.manualPortText)
+                TextField("配对码或链接", text: $viewModel.manualPairingInput)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+
+                Button {
+                    viewModel.saveAndTestManualDevice()
+                } label: {
+                    HStack {
+                        Text("保存并测试")
+                        Spacer()
+                        if viewModel.isTestingConnection {
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(viewModel.isTestingConnection)
+
+                if let feedback = viewModel.connectionFeedback {
+                    Text(feedback)
+                        .font(.caption2)
+                        .foregroundStyle(viewModel.connectionSucceeded ? .green : .orange)
+                }
+            }
+        }
+    }
+
+    private func deviceRow(_ device: SyncedMacDevice) -> some View {
+        let state = viewModel.probeEngine.state(for: device.id)
+        let isSelected = device.id == viewModel.selectedDevice?.id
+        return Button {
+            viewModel.selectDevice(device)
+        } label: {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(dotColor(for: state))
+                    .frame(width: 7, height: 7)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(device.shortDisplayName)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Text(statusText(for: state))
+                        .font(.caption2)
+                        .monospacedDigit()
+                        .foregroundStyle(statusColor(for: state))
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.green)
+                }
+            }
+        }
+    }
+
+    private func dotColor(for state: DeviceProbeState) -> Color {
+        switch state.status {
+        case .online(_, _, let remoteEnabled, let injectEnabled, _):
+            return (remoteEnabled && injectEnabled) ? .green : .orange
+        case .offline:
+            return .gray
+        case .unknown, .probing:
+            return .white.opacity(0.35)
+        }
+    }
+
+    private func statusText(for state: DeviceProbeState) -> String {
+        switch state.status {
+        case .online(let latencyMs, _, let remoteEnabled, let injectEnabled, _):
+            if remoteEnabled && injectEnabled {
+                return "在线 · \(latencyMs) ms"
+            }
+            return state.permissionShortText
+        case .offline(let reason):
+            return reason
+        case .unknown, .probing:
+            return "检测中…"
+        }
+    }
+
+    private func statusColor(for state: DeviceProbeState) -> Color {
+        switch state.status {
+        case .online(_, _, let remoteEnabled, let injectEnabled, _):
+            return (remoteEnabled && injectEnabled) ? .secondary : .orange
+        case .offline, .unknown, .probing:
+            return .secondary
         }
     }
 }
