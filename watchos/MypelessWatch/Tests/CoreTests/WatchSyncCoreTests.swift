@@ -97,6 +97,26 @@ struct WatchSyncAuthTests {
         #expect(decoded?.devices.first?.id == rid)
         #expect(decoded?.devices.first?.lastUsedDate == Date(timeIntervalSince1970: 1_734_567_890.123))
     }
+
+    @Test("WatchSyncPayload 区分无 payload 回复与有效空快照")
+    func distinguishMissingPayloadReplyFromValidEmptySnapshot() {
+        // Missing payload reply (e.g. phone cache not yet populated) must return nil.
+        #expect(WatchSyncPayload.decode(applicationContext: [:]) == nil)
+        #expect(WatchSyncPayload.decode(applicationContext: ["version": 1]) == nil)
+        #expect(WatchSyncPayload.decode(applicationContext: ["version": 1, "updatedAt": 1_734_567_900]) == nil)
+
+        // Valid version-1 empty snapshot decodes cleanly with empty devices array.
+        let emptyJSON = #"{"version":1,"updatedAt":1734567900,"devices":[]}"#
+        let validEmpty: [String: Any] = [
+            "version": 1,
+            "updatedAt": 1_734_567_900,
+            "payload": Data(emptyJSON.utf8),
+        ]
+        let decoded = WatchSyncPayload.decode(applicationContext: validEmpty)
+        #expect(decoded != nil)
+        #expect(decoded?.updatedAt == 1_734_567_900)
+        #expect(decoded?.devices.isEmpty == true)
+    }
 }
 
 @Suite("DeviceMerger")

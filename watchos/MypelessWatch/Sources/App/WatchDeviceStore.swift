@@ -56,13 +56,14 @@ private enum KeychainDeviceStorage {
 final class WatchDeviceStore: ObservableObject {
     @Published private(set) var devices: [SyncedMacDevice] = []
     @Published private(set) var lastSelectedDeviceID: String?
+    @Published private(set) var lastSyncUpdatedAt: Double = 0
+    @Published private(set) var hasReceivedValidSyncSnapshot: Bool = false
     @Published var autoRecordOnRaise: Bool {
         didSet { defaults.set(autoRecordOnRaise, forKey: Keys.autoRecordOnRaise) }
     }
 
     let watchClientID: String
     private(set) var matchedEndpoints: [String: MacEndpoint] = [:]
-    private(set) var lastSyncUpdatedAt: Double = 0
 
     private let defaults: UserDefaults
 
@@ -72,6 +73,7 @@ final class WatchDeviceStore: ObservableObject {
         static let matchedEndpoints = "watch.matchedEndpoints"
         static let clientDeviceID = "watch.clientDeviceID"
         static let lastSyncUpdatedAt = "watch.lastSyncUpdatedAt"
+        static let hasReceivedValidSyncSnapshot = "watch.hasReceivedValidSyncSnapshot"
         // Legacy Phase-0 keys migrated once and then deleted (no plaintext secrets in UserDefaults).
         static let legacyMacHost = "watch.macHost"
         static let legacyMacPort = "watch.macPort"
@@ -119,6 +121,9 @@ final class WatchDeviceStore: ObservableObject {
         }
 
         self.devices = loadedDevices
+        self.hasReceivedValidSyncSnapshot = defaults.bool(forKey: Keys.hasReceivedValidSyncSnapshot)
+            || self.lastSyncUpdatedAt > 0
+            || loadedDevices.contains(where: { $0.source == .iphoneSync })
         if lastSelectedDeviceID == nil || !loadedDevices.contains(where: { $0.id == lastSelectedDeviceID }) {
             self.lastSelectedDeviceID = DeviceMerger.resolveSelectedDeviceID(current: nil, devices: loadedDevices)
             persistSelection()
@@ -162,6 +167,10 @@ final class WatchDeviceStore: ObservableObject {
             lastSelectedDeviceID: lastSelectedDeviceID,
             probeStates: probeStates
         )
+        if !hasReceivedValidSyncSnapshot {
+            hasReceivedValidSyncSnapshot = true
+            defaults.set(true, forKey: Keys.hasReceivedValidSyncSnapshot)
+        }
         if payload.updatedAt > lastSyncUpdatedAt {
             lastSyncUpdatedAt = payload.updatedAt
             defaults.set(lastSyncUpdatedAt, forKey: Keys.lastSyncUpdatedAt)

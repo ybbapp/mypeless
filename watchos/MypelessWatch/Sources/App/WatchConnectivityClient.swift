@@ -14,20 +14,22 @@ final class WatchConnectivityClient: NSObject, ObservableObject {
 
     var onPayloadReceived: ((WatchSyncPayload) -> Void)?
 
-    private var hasActivated = false
+    private var isActivating = false
+    private var pendingSyncAfterActivation = false
 
     func activate() {
-        guard !hasActivated else { return }
-        hasActivated = true
         #if canImport(WatchConnectivity)
         guard WCSession.isSupported() else { return }
         let session = WCSession.default
         session.delegate = self
+        guard session.activationState != .activated, !isActivating else { return }
+        isActivating = true
         session.activate()
         #endif
     }
 
     func requestSync() {
+        guard !isSyncing else { return }
         syncFeedback = nil
         #if canImport(WatchConnectivity)
         guard WCSession.isSupported() else {
@@ -35,45 +37,67 @@ final class WatchConnectivityClient: NSObject, ObservableObject {
             return
         }
         let session = WCSession.default
+        session.delegate = self
         if session.activationState != .activated {
-            session.delegate = self
-            session.activate()
+            // Wait for WCSession activation before reading receivedApplicationContext or checking reachability.
+            pendingSyncAfterActivation = true
+            isSyncing = true
+            if !isActivating {
+                isActivating = true
+                session.activate()
+            }
+            return
+        }
+        performActivatedSync(alreadyAbsorbedContext: false)
+        #else
+        syncFeedback = "当前环境不支持手机同步"
+        #endif
+    }
+
+    #if canImport(WatchConnectivity)
+    private func performActivatedSync(alreadyAbsorbedContext: Bool) {
+        let session = WCSession.default
+        guard session.activationState == .activated else {
+            isSyncing = false
+            syncFeedback = "请在 iPhone 打开 Mypeless Remote"
+            return
         }
 
         // First absorb any cached applicationContext pushed while the watch was asleep.
-        let cached = session.receivedApplicationContext
-        if let payload = WatchSyncPayload.decode(applicationContext: cached) {
+        if !alreadyAbsorbedContext,
+           let payload = WatchSyncPayload.decode(applicationContext: session.receivedApplicationContext) {
             onPayloadReceived?(payload)
         }
 
         guard session.isReachable else {
+            isSyncing = false
             syncFeedback = "请在 iPhone 打开 Mypeless Remote"
             return
         }
 
         isSyncing = true
         session.sendMessage(["action": "requestSync"]) { [weak self] reply in
+            // Replies without a valid version-1 payload must NOT be treated as a valid empty snapshot.
+            let decoded = WatchSyncPayload.decode(applicationContext: reply)
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isSyncing = false
-                if let payload = WatchSyncPayload.decode(applicationContext: reply) {
-                    self.syncFeedback = payload.devices.isEmpty ? "手机上还没有已配对的电脑" : nil
+                if let payload = decoded {
+                    self.syncFeedback = nil
                     self.onPayloadReceived?(payload)
                 } else {
-                    self.syncFeedback = "暂无可同步的电脑"
+                    self.syncFeedback = "请在 iPhone 打开 Mypeless Remote"
                 }
             }
         } errorHandler: { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.isSyncing = false
-                self.syncFeedback = "请保持 iPhone 上的 App 打开"
+                self.syncFeedback = "请保持 iPhone 上的 Mypeless Remote 打开"
             }
         }
-        #else
-        syncFeedback = "当前环境不支持手机同步"
-        #endif
     }
+    #endif
 }
 
 #if canImport(WatchConnectivity)
@@ -83,17 +107,35 @@ extension WatchConnectivityClient: WCSessionDelegate {
         activationDidCompleteWith activationState: WCSessionActivationState,
         error: Error?
     ) {
-        guard activationState == .activated else { return }
-        let context = session.receivedApplicationContext
-        let isReachable = session.isReachable
-        if let payload = WatchSyncPayload.decode(applicationContext: context) {
-            Task { @MainActor [weak self] in
-                self?.onPayloadReceived?(payload)
+        let isActivated = (activationState == .activated)
+        let decodedContext: WatchSyncPayload? = isActivated
+            ? WatchSyncPayload.decode(applicationContext: session.receivedApplicationContext)
+            : nil
+        let isReachable: Bool = isActivated ? session.isReachable : false
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isActivating = false
+            let hadPendingSync = self.pendingSyncAfterActivation
+            self.pendingSyncAfterActivation = false
+
+            guard isActivated else {
+                if hadPendingSync {
+                    self.isSyncing = false
+                    self.syncFeedback = "请在 iPhone 打开 Mypeless Remote"
+                }
+                return
             }
-        }
-        if isReachable {
-            Task { @MainActor [weak self] in
-                self?.requestSync()
+
+            if let decodedContext {
+                self.syncFeedback = nil
+                self.onPayloadReceived?(decodedContext)
+            }
+
+            if hadPendingSync {
+                self.performActivatedSync(alreadyAbsorbedContext: true)
+            } else if isReachable {
+                self.performActivatedSync(alreadyAbsorbedContext: true)
             }
         }
     }

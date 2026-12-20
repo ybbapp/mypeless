@@ -181,13 +181,31 @@ final class WatchViewModel: ObservableObject {
         }
     }
 
-    func selectDeviceFromSwitcher(_ device: SyncedMacDevice) {
+    func selectDevice(_ device: SyncedMacDevice) {
         WKInterfaceDevice.current().play(.click)
         store.selectDevice(id: device.id)
-        probeEngine.stopSheetAutoRefresh()
-        isSwitcherPresented = false
         probeEngine.probeDevice(device, deviceID: store.watchClientID) { [weak self] id, state in
             self?.handleProbeUpdate(deviceID: id, state: state)
+        }
+    }
+
+    func selectDeviceFromSwitcher(_ device: SyncedMacDevice) {
+        probeEngine.stopSheetAutoRefresh()
+        isSwitcherPresented = false
+        selectDevice(device)
+    }
+
+    func handleSettingsAppeared() {
+        connectivity.requestSync()
+        if store.hasDevices {
+            probeAll(force: false)
+        }
+    }
+
+    func syncDevicesFromPhone() {
+        connectivity.requestSync()
+        if store.hasDevices {
+            probeAll(force: true)
         }
     }
 
@@ -195,13 +213,6 @@ final class WatchViewModel: ObservableObject {
         connectivity.requestSync()
         bonjour.start()
         probeAll(force: true)
-    }
-
-    func selectDiscoveredMac(_ mac: DiscoveredMac) {
-        manualHost = mac.host
-        manualPortText = String(mac.port)
-        manualName = mac.name
-        connectionFeedback = nil
     }
 
     func saveAndTestManualDevice() {

@@ -210,6 +210,17 @@ if [[ "$include_watch" == "1" ]]; then
         build
     watch_built="$watch_derived/build/Release-watchos/MypelessWatch.app"
     [[ -d "$watch_built" ]] || { echo "Missing built MypelessWatch.app at $watch_built" >&2; exit 1; }
+    [[ -f "$watch_built/Assets.car" ]] || { echo "Missing compiled Watch Assets.car in $watch_built" >&2; exit 1; }
+    python3 - "$watch_built/Info.plist" "$watch_built/Assets.car" <<'PY'
+import json, pathlib, plistlib, subprocess, sys
+info = plistlib.loads(pathlib.Path(sys.argv[1]).read_bytes())
+primary = info.get('CFBundleIcons', {}).get('CFBundlePrimaryIcon', {})
+if info.get('CFBundleIconName') != 'AppIcon' or primary.get('CFBundleIconName') != 'AppIcon':
+    sys.exit(f"MypelessWatch.app Info.plist missing AppIcon keys: CFBundleIconName={info.get('CFBundleIconName')!r}, CFBundleIcons={info.get('CFBundleIcons')!r}")
+assets = json.loads(subprocess.check_output(['xcrun', 'assetutil', '--info', sys.argv[2]], text=True))
+if not any(a.get('Name') == 'AppIcon' and a.get('AssetType') == 'Icon Image' and a.get('Opaque') is True for a in assets):
+    sys.exit('MypelessWatch.app Assets.car missing opaque AppIcon image')
+PY
 fi
 if [[ "$channel" == "beta" ]]; then
     export MYGO_LDFLAGS="${MYGO_LDFLAGS:+$MYGO_LDFLAGS }-X github.com/ybbapp/mypeless/internal/mobileapp.defaultBaseURL=https://mypeless-beta.ybbapp.com"
