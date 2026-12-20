@@ -42,6 +42,7 @@ func WithMachineID(fn func() (string, error)) Option {
 }
 
 type Service struct {
+	ime                  *imeProvider
 	base                 string
 	dropDir              string
 	machineID            func() (string, error)

@@ -33,6 +33,7 @@ type signalMessage struct {
 }
 
 type peer struct {
+	ime              imeSession
 	clientID         string
 	deviceName       string
 	connected, muted bool
@@ -746,7 +747,9 @@ func (s *Service) attachChannel(room *pairing, p *peer, dc *webrtc.DataChannel) 
 	case "control":
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
 			if msg.IsString && len(msg.Data) <= 4096 {
-				s.receiveControl(room, p, dc, msg.Data)
+				if !s.receiveIME(room, p, dc, msg.Data) {
+					s.receiveControl(room, p, dc, msg.Data)
+				}
 			}
 		})
 	case "input":
@@ -824,6 +827,9 @@ func (s *Service) updateMediaStateLocked(room *pairing, p *peer) {
 	connected := ip != "" && pcmOpen && (state == webrtc.PeerConnectionStateConnected ||
 		(state == webrtc.PeerConnectionStateDisconnected && p.connected))
 	controlOpen := channelOpen(p.control)
+	if !connected || !controlOpen || state != webrtc.PeerConnectionStateConnected {
+		p.ime.clear()
+	}
 	if p.connected != connected || p.controlOpen != controlOpen {
 		room.controlDirty = true
 	}

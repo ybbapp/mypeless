@@ -142,6 +142,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	} else {
 		vocabulary = words
 		vocabStore = words
+		phoneMic.EnableIME(filepath.Dir(path), words.ExportSnapshot)
 	}
 	profileStore := profile.NewStore("")
 	settings, settingsErr := store.LoadSettings(ctx)
