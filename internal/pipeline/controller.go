@@ -56,6 +56,7 @@ type Deps struct {
 	BufferFocusPollInterval time.Duration
 	BufferFocusSettleDelay  time.Duration
 	BufferSelfPID           int
+	LoadHistoryAudio        func(context.Context, string) (domain.AudioBuffer, error)
 	SaveHistoryAudio        func(ctx context.Context, audio domain.AudioBuffer) (string, error)
 	OnOpenAtLoginChanged func(bool) error
 	Clock                func() time.Time

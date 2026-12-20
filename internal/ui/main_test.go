@@ -2627,3 +2627,25 @@ func TestAgentSessionMovesBetweenWindows(t *testing.T) {
 	waitFor(t, view, "background", func() bool { return p.Mode() == overlay.ModeHidden })
 	assertNoReactiveBugs(t, view)
 }
+
+type replayController struct{ *fakeController }
+
+func (c replayController) RetranscribeHistory(_ context.Context, id int64) (domain.Transcription, error) {
+	if id != 101 {
+		return domain.Transcription{}, domain.ErrNotFound
+	}
+	return domain.Transcription{Text: "Complete new transcript"}, nil
+}
+func TestHistoryRetranscribe(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.history = []domain.HistoryEntry{{ID: 101, AudioPath: "/tmp/test.caf", RawText: "Original recording", Duration: 10 * time.Minute, CreatedAt: time.Now()}}
+	opts := newTestOptions(ctrl, PageHistory, nil)
+	opts.HistoryAudioPlayer = &fakeHistoryAudioPlayer{}
+	tt := mygoui.NewTester(NewMainView(replayController{ctrl}, &i18n.Translator{}, opts), 780, 640)
+	waitFor(t, tt, "retranscribe button", func() bool { return tt.HasText("Re-transcribe") })
+	if err := tt.Click("Re-transcribe 101"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "both transcripts", func() bool { return tt.HasText("Complete new transcript") && tt.HasText("Original recording") })
+	assertNoReactiveBugs(t, tt)
+}

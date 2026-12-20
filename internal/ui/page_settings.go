@@ -2035,7 +2035,7 @@ func renderSettingsAppearanceCard(s *appState, lang domain.Language) {
 
 		settingSwitchRow(
 			t(s.tr, lang, "settings.saveHistoryAudio"),
-			t(s.tr, lang, "settings.saveHistoryAudioDesc"),
+			t(s.tr, lang, "history.replayStorage"),
 			saveHistoryAudio,
 		)
 	})

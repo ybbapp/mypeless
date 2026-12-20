@@ -224,6 +224,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 			return buffer.NewAPIMerger(openaiClient, openaiClient, llmCfg)
 		},
 		SaveHistoryAudio: historyAudio.Save,
+		LoadHistoryAudio: historyAudio.Load,
 		OnOpenAtLoginChanged: func(enabled bool) error {
 			return setOpenAtLogin(app, enabled)
 		},

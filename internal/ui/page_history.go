@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -368,6 +369,11 @@ func renderHistoryRow(
 	longText := isLongHistoryText(mainText)
 	pills := historyCardPills(s.tr, lang, entry, polishStatus)
 
+	replay, canReplay := s.ctrl.(interface {
+		RetranscribeHistory(context.Context, int64) (domain.Transcription, error)
+	})
+	replayText := mygoui.NewSignal("")
+	replayBusy := mygoui.NewSignal(false)
 	showRaw := mygoui.NewSignal(false)
 	expandedText := mygoui.NewSignal(false)
 	copiedMain := mygoui.NewSignal(false)
@@ -573,6 +579,38 @@ func renderHistoryRow(
 						})
 				}
 
+				if canReplay && entry.AudioPath != "" {
+					mygoui.ButtonBase().
+						Label(fmt.Sprintf("%s %d", t(s.tr, lang, "history.retranscribe"), entry.ID)).
+						Style(style.Height(28), style.Padding(0, 8), style.Radius(7),
+							style.Cursor(style.CursorPointer), style.Hover(style.Background(style.Palette.SurfaceHover))).
+						OnClick(func() {
+							if replayBusy.Peek() {
+								return
+							}
+							replayBusy.Set(true)
+							replayText.Set("")
+							s.runAsync(func() {
+								result, err := replay.RetranscribeHistory(s.ctx, entry.ID)
+								s.post(func() {
+									replayBusy.Set(false)
+									if err != nil || strings.TrimSpace(result.Text) == "" {
+										s.toastError(t(s.tr, lang, "history.retranscribeFailed"))
+										return
+									}
+									replayText.Set(result.Text)
+								})
+							})
+						}).Children(func() {
+						mygoui.Text(func() string {
+							if replayBusy.Get() {
+								return t(s.tr, lang, "history.retranscribeBusy")
+							}
+							return t(s.tr, lang, "history.retranscribe")
+						}).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted), style.NoWrap(true))
+					})
+				}
+
 				// Copy ghost button with 1.5s in-place "✓ Copied" feedback
 				mygoui.ButtonBase().
 					Label(fmt.Sprintf("%s %d", t(s.tr, lang, "common.copy"), entry.ID)).
@@ -653,6 +691,11 @@ func renderHistoryRow(
 						mygoui.Icon(icons.trash).Style(style.Width(14), style.Height(14))
 					})
 			})
+		})
+
+		mygoui.Show(func() bool { return replayText.Get() != "" }, func() {
+			mygoui.Text(t(s.tr, lang, "history.retranscribeResult")).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted))
+			mygoui.Text(replayText.Get).Style(style.Width(style.Fill), style.FontSize(14), style.TextColor(style.Palette.Text))
 		})
 
 		// Layer 2: Hero Text (no "Processed text" heading)
@@ -758,7 +801,7 @@ func renderHistoryRow(
 						).
 						OnClick(func() { s.page.Set(PagePolish) }).
 						Children(func() {
-							mygoui.Text(t(s.tr, lang, "history.checkAISettings") + " ›").Style(
+							mygoui.Text(t(s.tr, lang, "history.checkAISettings")+" ›").Style(
 								style.FontSize(12),
 								style.FontWeight(style.Medium),
 								style.NoWrap(true),

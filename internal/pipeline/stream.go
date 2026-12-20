@@ -11,8 +11,10 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/stt"
 )
 
 type dictationStream struct {
@@ -21,6 +23,7 @@ type dictationStream struct {
 
 	mu      sync.Mutex
 	session domain.StreamingSTTSession
+	longest int
 	pushed  int
 	digest  hash.Hash
 	format  domain.AudioFormat
@@ -70,6 +73,9 @@ func (c *Controller) startDictationStream(rec *recordingSession, engine domain.S
 			if strings.TrimSpace(partial.Text) == "" {
 				return
 			}
+			stream.mu.Lock()
+			stream.longest = max(stream.longest, utf8.RuneCountInString(partial.Text))
+			stream.mu.Unlock()
 			var canvasTarget *canvasSession
 			var canvasText string
 			var canvasNow time.Time
@@ -187,7 +193,10 @@ func (s *dictationStream) finish(ctx context.Context, buf domain.AudioBuffer) (d
 		return domain.Transcription{}, false
 	}
 	trans, err := session.Finish(ctx)
-	if err != nil || strings.TrimSpace(trans.Text) == "" {
+	s.mu.Lock()
+	shrank := stt.TranscriptShrank(s.longest, trans.Text)
+	s.mu.Unlock()
+	if err != nil || shrank || strings.TrimSpace(trans.Text) == "" {
 		s.cancel()
 		return domain.Transcription{}, false
 	}

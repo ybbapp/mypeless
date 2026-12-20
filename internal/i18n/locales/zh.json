@@ -1714,5 +1714,10 @@
   "buffer.mergeFailed": "AI 合并失败，已直接追加原文",
   "buffer.pinToBuffer": "转入缓冲",
   "settings.voiceBufferMode": "发送前先编辑缓冲",
-  "settings.bufferKeepOpenAfterSend": "发送后保留窗口"
+  "settings.bufferKeepOpenAfterSend": "发送后保留窗口",
+  "history.retranscribe": "重新识别",
+  "history.retranscribeBusy": "识别中…",
+  "history.retranscribeFailed": "无法重新识别这条录音",
+  "history.retranscribeResult": "重新识别结果 · 当前语音引擎",
+  "history.replayStorage": "在本机无损保存完整录音，方便回放和重新识别。16 kHz 单声道录音每分钟约占 3.8 MB。"
 }

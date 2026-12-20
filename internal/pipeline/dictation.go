@@ -179,8 +179,7 @@ func (c *Controller) startRecording(ctx context.Context, mode domain.HotkeyMode,
 	c.mu.Unlock()
 
 	err := c.deps.Audio.Start(ctx, domain.RecordingOptions{
-		DeviceID:    settings.AudioDeviceID,
-		MaxDuration: settings.MaxRecordingDuration,
+		DeviceID: settings.AudioDeviceID,
 	})
 	if err != nil {
 		log.Printf("audio start failed (mode=%s, device=%q): %v", mode, settings.AudioDeviceID, err)
@@ -621,7 +620,12 @@ func (c *Controller) runDictationPipeline(
 ) {
 	mode, target, settings := rec.mode, rec.target, rec.settings
 	defer c.finishUsage(rec, 0)
+	var trans domain.Transcription
 	fail := func(key string) {
+		saved := c.saveDictationHistory(procCtx, rec, buf, domain.HistoryEntry{RawText: trans.Text, OutputStatus: domain.OutputFailed, OutputMessage: domain.Message{Key: key}}, true)
+		if saved {
+			c.bumpLibraryRevision()
+		}
 		c.mu.Lock()
 		if !c.procActive || c.procGen != procGen {
 			c.mu.Unlock()
@@ -666,7 +670,6 @@ func (c *Controller) runDictationPipeline(
 	}
 
 	// 1. Speech-to-text transcription.
-	var trans domain.Transcription
 	var streamed bool
 	var err error
 	// Even a quick commit must cover audio recorded after the last partial.
@@ -680,10 +683,12 @@ func (c *Controller) runDictationPipeline(
 	} else {
 		trans, streamed = rec.stream.finish(speechCtx, buf)
 	}
-	if !streamed && !isCancelled() {
-		trans, err = rec.engine.Transcribe(speechCtx, buf, rec.options)
-	}
 	cancelSpeech()
+	if !streamed && !isCancelled() {
+		speechCtx, cancelSpeech = context.WithTimeout(procCtx, stt.TranscriptionTimeout)
+		trans, err = rec.engine.Transcribe(speechCtx, buf, rec.options)
+		cancelSpeech()
+	}
 	if isCancelled() {
 		return
 	}
@@ -699,11 +704,9 @@ func (c *Controller) runDictationPipeline(
 		}
 		rms := math.Sqrt(energy / float64(max(1, len(buf.Samples))))
 		log.Printf("stt transcribe failed (provider=%s, duration=%s, samples=%d, peak=%.5f, rms=%.5f): %v", settings.STT.Provider, buf.Duration, len(buf.Samples), peak, rms, err)
-		if strings.TrimSpace(rec.partial.Text) == "" {
-			fail(mapSTTErrorKey(err))
-			return
-		}
-		trans = domain.Transcription{Text: rec.partial.Text, Language: rec.partial.Language}
+		trans = domain.Transcription{}
+		fail(mapSTTErrorKey(err))
+		return
 	}
 
 	rawText := trans.Text
@@ -924,6 +927,9 @@ func (c *Controller) runDictationPipeline(
 			c.resetGen++
 			c.setCapsuleIdleLocked()
 			c.mu.Unlock()
+			if c.saveDictationHistory(procCtx, rec, buf, domain.HistoryEntry{RawText: rawText, ProcessedText: processedText, Language: trans.Language, OutputStatus: domain.OutputSkipped}, true) {
+				c.bumpLibraryRevision()
+			}
 			c.completeBufferRound(target, processedText, settings, rec.bufferRound)
 			return
 		}
@@ -978,51 +984,18 @@ func (c *Controller) runDictationPipeline(
 			log.Printf("learn vocabulary: %v", err)
 		}
 	}
-	savedHistory := false
-	if c.deps.Store != nil {
-		historyCtx, cancel := context.WithTimeout(context.WithoutCancel(procCtx), 3*time.Second)
-		defer cancel()
-		var audioPath string
-		if c.deps.SaveHistoryAudio != nil && settings.History.SaveAudio() && len(buf.Samples) > 0 {
-			if savedPath, err := c.deps.SaveHistoryAudio(historyCtx, buf); err == nil {
-				audioPath = savedPath
-			} else {
-				log.Printf("dictation history audio save failed: %v", err)
-			}
-		}
-		entry := domain.HistoryEntry{
-			CreatedAt:     c.now(),
-			RawText:       rawText,
-			ProcessedText: processedText,
-			Language:      trans.Language,
-			Duration:      buf.Duration,
-			Mode:          mode,
-			Provider:      settings.STT.Provider,
-			LLMProvider:   llmProvider,
-			BundleID:      target.BundleID,
-			AppName:       target.AppName,
-			SceneID:       sceneID,
-			SceneName:     sceneName,
-			OutputStatus:  outputStatus,
-			OutputMessage: outputMessage,
-			PolishStatus:  polishStatus,
-			PolishMessage: polishMessage,
-			AudioPath:     audioPath,
-		}
-		if saved, err := c.deps.Store.CreateHistory(historyCtx, entry); err == nil {
-			c.finishUsage(rec, saved.ID)
-			c.wakeSync()
-			savedHistory = true
-			if pruner, ok := c.deps.Store.(historyPruner); ok && settings.History.Enabled {
-				_, _ = pruner.PruneHistory(historyCtx, settings.History)
-			}
-		} else {
-			if audioPath != "" {
-				_ = os.Remove(audioPath)
-			}
-			log.Printf("dictation history save failed: %v", err)
-		}
-	}
+	savedHistory := c.saveDictationHistory(procCtx, rec, buf, domain.HistoryEntry{
+		RawText:       rawText,
+		ProcessedText: processedText,
+		Language:      trans.Language,
+		LLMProvider:   llmProvider,
+		SceneID:       sceneID,
+		SceneName:     sceneName,
+		OutputStatus:  outputStatus,
+		OutputMessage: outputMessage,
+		PolishStatus:  polishStatus,
+		PolishMessage: polishMessage,
+	}, false)
 
 	c.mu.Lock()
 	if savedHistory {
@@ -1269,4 +1242,74 @@ func mapOutputErrorKey(err error) string {
 	default:
 		return "capsule.errors.output_failed"
 	}
+}
+
+// Save the recorder's complete track, independent of any preview windows.
+// Failed and buffered rounds only need a separate row when audio exists.
+func (c *Controller) saveDictationHistory(ctx context.Context, rec *recordingSession, buf domain.AudioBuffer, entry domain.HistoryEntry, audioOnly bool) bool {
+	if c.deps.Store == nil {
+		return false
+	}
+	settings := rec.settings
+	entry.CreatedAt = c.now()
+	entry.Duration = buf.Duration
+	entry.Mode = rec.mode
+	entry.Provider = settings.STT.Provider
+	entry.BundleID = rec.target.BundleID
+	entry.AppName = rec.target.AppName
+	ctx = context.WithoutCancel(ctx)
+	if c.deps.SaveHistoryAudio != nil && settings.History.SaveAudio() && len(buf.Samples) > 0 {
+		path, err := c.deps.SaveHistoryAudio(ctx, buf)
+		if err != nil {
+			log.Printf("dictation history audio save failed: %v", err)
+		} else {
+			entry.AudioPath = path
+		}
+	}
+	if audioOnly && entry.AudioPath == "" {
+		return false
+	}
+	historyCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if saved, err := c.deps.Store.CreateHistory(historyCtx, entry); err == nil {
+		c.finishUsage(rec, saved.ID)
+		c.wakeSync()
+
+		if pruner, ok := c.deps.Store.(historyPruner); ok && settings.History.Enabled {
+			_, _ = pruner.PruneHistory(historyCtx, settings.History)
+		}
+	} else {
+		if entry.AudioPath != "" {
+			_ = os.Remove(entry.AudioPath)
+		}
+		log.Printf("dictation history save failed: %v", err)
+		return false
+	}
+
+	return true
+}
+
+// RetranscribeHistory runs the current recognizer on the entire local archive.
+func (c *Controller) RetranscribeHistory(ctx context.Context, id int64) (domain.Transcription, error) {
+	entry, err := c.GetHistory(ctx, id)
+	if err != nil {
+		return domain.Transcription{}, err
+	}
+	if entry.AudioPath == "" || c.deps.LoadHistoryAudio == nil || c.deps.STT == nil {
+		return domain.Transcription{}, domain.ErrInvalidConfig
+	}
+	settings := c.Snapshot().Settings
+	engine, err := c.deps.STT.Engine(settings.STT.Provider)
+	if err != nil {
+		return domain.Transcription{}, err
+	}
+	buf, err := c.deps.LoadHistoryAudio(ctx, entry.AudioPath)
+	if err != nil {
+		return domain.Transcription{}, err
+	}
+	opts := domain.TranscribeOptions{Config: settings.STT}
+	if c.deps.Vocabulary != nil {
+		opts.ContextualStrings = c.deps.Vocabulary.Hints(domain.ActiveAppContext{BundleID: entry.BundleID, AppName: entry.AppName})
+	}
+	return engine.Transcribe(ctx, buf, effectiveStreamOptions(settings, opts))
 }

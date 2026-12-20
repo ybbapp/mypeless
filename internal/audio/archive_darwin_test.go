@@ -5,18 +5,19 @@ package audio
 import (
 	"context"
 	"math"
-	"os"
+	"os/exec"
+
 	"testing"
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
-func TestDarwinM4AArchiveReadableByAVAudioPlayer(t *testing.T) {
+func TestDarwinCAFArchiveReadableByAVAudioPlayer(t *testing.T) {
 	store := NewArchiveStore(t.TempDir())
 	const (
 		rate    = 16000
-		seconds = 10
+		seconds = 125
 	)
 	samples := make([]float32, rate*seconds)
 	for i := range samples {
@@ -32,19 +33,31 @@ func TestDarwinM4AArchiveReadableByAVAudioPlayer(t *testing.T) {
 		t.Fatalf("Save: %v", err)
 	}
 
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatalf("stat: %v", err)
-	}
-	if info.Size() >= 40*1024 {
-		t.Fatalf("10s M4A size = %d bytes, want < 40KB", info.Size())
-	}
-
 	dur, err := probeAudioFileDuration(path)
 	if err != nil {
 		t.Fatalf("probeAudioFileDuration: %v", err)
 	}
-	if dur < 9.5 || dur > 10.5 {
-		t.Fatalf("probed duration = %.3fs, want ~10.0s", dur)
+	if dur < seconds-0.1 || dur > seconds+0.1 {
+		t.Fatalf("probed duration = %.3fs, want ~125s", dur)
+	}
+}
+
+func TestLegacyM4ARetranscriptionInput(t *testing.T) {
+	store := NewArchiveStore(t.TempDir())
+	samples := make([]float32, 16000*3)
+	for i := range samples {
+		samples[i] = float32(0.2 * math.Sin(2*math.Pi*330*float64(i)/16000))
+	}
+	path, err := store.Save(t.Context(), domain.AudioBuffer{Format: domain.AudioFormat{SampleRate: 16000, Channels: 1}, Samples: samples})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := path + ".m4a"
+	if out, err := exec.CommandContext(t.Context(), "/usr/bin/afconvert", "-f", "m4af", "-d", "aac", path, legacy).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	got, err := store.Load(t.Context(), legacy)
+	if err != nil || got.Duration < 2900*time.Millisecond || got.Duration > 3200*time.Millisecond || rms(got.Samples) < 0.05 {
+		t.Fatal(got.Duration, err)
 	}
 }

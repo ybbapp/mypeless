@@ -1714,5 +1714,10 @@
   "buffer.mergeFailed": "AI merge failed; appended raw text",
   "buffer.pinToBuffer": "Pin to buffer",
   "settings.voiceBufferMode": "Edit in buffer before sending",
-  "settings.bufferKeepOpenAfterSend": "Keep window open after sending"
+  "settings.bufferKeepOpenAfterSend": "Keep window open after sending",
+  "history.retranscribe": "Re-transcribe",
+  "history.retranscribeBusy": "Transcribing…",
+  "history.retranscribeFailed": "Couldn’t re-transcribe this recording",
+  "history.retranscribeResult": "New transcript · current speech engine",
+  "history.replayStorage": "Save full recordings losslessly on this device for playback and re-transcription. At 16 kHz mono, each minute uses about 3.8 MB."
 }
