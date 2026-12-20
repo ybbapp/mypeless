@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -368,18 +369,32 @@ func renderHistoryRow(
 	longText := isLongHistoryText(mainText)
 	pills := historyCardPills(s.tr, lang, entry, polishStatus)
 
+	replay, canReplay := s.ctrl.(interface {
+		RetranscribeHistory(context.Context, int64) (domain.Transcription, error)
+	})
+	canRetranscribe := canReplay && entry.AudioPath != ""
+	hasMainText := strings.TrimSpace(mainText) != ""
+	replayText := mygoui.NewSignal("")
+	replayEngine := mygoui.NewSignal("")
+	replayErr := mygoui.NewSignal("")
+	replayBusy := mygoui.NewSignal(false)
+	replayExpanded := mygoui.NewSignal(false)
+	copiedReplay := mygoui.NewSignal(false)
 	showRaw := mygoui.NewSignal(false)
 	expandedText := mygoui.NewSignal(false)
 	copiedMain := mygoui.NewSignal(false)
 	copiedRaw := mygoui.NewSignal(false)
 
-	var cancelMainCopy, cancelRawCopy func()
+	var cancelMainCopy, cancelRawCopy, cancelReplayCopy func()
 	mygoui.OnCleanup(func() {
 		if cancelMainCopy != nil {
 			cancelMainCopy()
 		}
 		if cancelRawCopy != nil {
 			cancelRawCopy()
+		}
+		if cancelReplayCopy != nil {
+			cancelReplayCopy()
 		}
 	})
 
@@ -406,6 +421,47 @@ func renderHistoryRow(
 				copiedRaw.Set(false)
 			})
 		}
+	}
+	triggerCopyReplay := func() {
+		rt := replayText.Peek()
+		if strings.TrimSpace(rt) == "" {
+			return
+		}
+		s.writeClipboard(rt)
+		copiedReplay.Set(true)
+		if cancelReplayCopy != nil {
+			cancelReplayCopy()
+		}
+		if s.uiCtx != nil {
+			cancelReplayCopy = s.uiCtx.After(1500*time.Millisecond, func() {
+				copiedReplay.Set(false)
+			})
+		}
+	}
+	triggerRetranscribe := func() {
+		if !canRetranscribe || replayBusy.Peek() {
+			return
+		}
+		engineName := sttProviderShortName(s.tr, lang, s.snap.Peek().Settings.STT.Provider)
+		replayBusy.Set(true)
+		replayErr.Set("")
+		replayText.Set("")
+		replayEngine.Set("")
+		replayExpanded.Set(false)
+		copiedReplay.Set(false)
+		s.runAsync(func() {
+			result, err := replay.RetranscribeHistory(s.ctx, entry.ID)
+			s.post(func() {
+				replayBusy.Set(false)
+				text := strings.TrimSpace(result.Text)
+				if err != nil || text == "" {
+					replayErr.Set(t(s.tr, lang, "history.retranscribeFailed"))
+					return
+				}
+				replayEngine.Set(engineName)
+				replayText.Set(text)
+			})
+		})
 	}
 
 	// Build Layer 1 pure-text metadata pieces.
@@ -574,56 +630,58 @@ func renderHistoryRow(
 				}
 
 				// Copy ghost button with 1.5s in-place "✓ Copied" feedback
-				mygoui.ButtonBase().
-					Label(fmt.Sprintf("%s %d", t(s.tr, lang, "common.copy"), entry.ID)).
-					Style(
-						style.Direction(style.Horizontal),
-						style.Align(style.Center),
-						style.Gap(5),
-						style.Height(28),
-						style.Padding(0, 8),
-						style.Radius(7),
-						style.Cursor(style.CursorPointer),
-						style.Hover(
-							style.Background(style.Palette.SurfaceHover),
-							style.TextColor(style.Palette.Text),
-						),
-						style.Pressed(style.Background(style.Palette.SurfacePressed)),
-						style.Dynamic(func() style.Attr {
-							tk := TokensFor(mygoui.Current().Theme().Dark)
-							if copiedMain.Get() {
+				if hasMainText {
+					mygoui.ButtonBase().
+						Label(fmt.Sprintf("%s %d", t(s.tr, lang, "common.copy"), entry.ID)).
+						Style(
+							style.Direction(style.Horizontal),
+							style.Align(style.Center),
+							style.Gap(5),
+							style.Height(28),
+							style.Padding(0, 8),
+							style.Radius(7),
+							style.Cursor(style.CursorPointer),
+							style.Hover(
+								style.Background(style.Palette.SurfaceHover),
+								style.TextColor(style.Palette.Text),
+							),
+							style.Pressed(style.Background(style.Palette.SurfacePressed)),
+							style.Dynamic(func() style.Attr {
+								tk := TokensFor(mygoui.Current().Theme().Dark)
+								if copiedMain.Get() {
+									return style.Of(
+										style.Background(tk.SuccessSoft),
+										style.TextColor(tk.Success),
+									)
+								}
 								return style.Of(
-									style.Background(tk.SuccessSoft),
-									style.TextColor(tk.Success),
+									style.Background(style.Transparent),
+									style.TextColor(tk.TextMuted),
 								)
-							}
-							return style.Of(
-								style.Background(style.Transparent),
-								style.TextColor(tk.TextMuted),
+							}),
+						).
+						OnClick(triggerCopyMain).
+						Children(func() {
+							mygoui.DynamicOn(copiedMain.Get, func(copied bool) {
+								if copied {
+									mygoui.Icon(icons.check).Style(style.Width(13), style.Height(13), style.NoShrink(true))
+								} else {
+									mygoui.Icon(icons.copy).Style(style.Width(13), style.Height(13), style.NoShrink(true))
+								}
+							})
+							mygoui.Text(func() string {
+								if copiedMain.Get() {
+									return t(s.tr, lang, "history.copied")
+								}
+								return t(s.tr, lang, "common.copy")
+							}).Style(
+								style.FontSize(12),
+								style.FontWeight(style.Medium),
+								style.NoWrap(true),
+								style.MaxLines(1),
 							)
-						}),
-					).
-					OnClick(triggerCopyMain).
-					Children(func() {
-						mygoui.DynamicOn(copiedMain.Get, func(copied bool) {
-							if copied {
-								mygoui.Icon(icons.check).Style(style.Width(13), style.Height(13), style.NoShrink(true))
-							} else {
-								mygoui.Icon(icons.copy).Style(style.Width(13), style.Height(13), style.NoShrink(true))
-							}
 						})
-						mygoui.Text(func() string {
-							if copiedMain.Get() {
-								return t(s.tr, lang, "history.copied")
-							}
-							return t(s.tr, lang, "common.copy")
-						}).Style(
-							style.FontSize(12),
-							style.FontWeight(style.Medium),
-							style.NoWrap(true),
-							style.MaxLines(1),
-						)
-					})
+				}
 
 				// Minimalist 28x28 trash icon button — red ONLY on hover
 				mygoui.ButtonBase().
@@ -656,9 +714,49 @@ func renderHistoryRow(
 		})
 
 		// Layer 2: Hero Text (no "Processed text" heading)
-		mygoui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
-			if longText {
-				mygoui.Show(expandedText, func() {
+		if hasMainText {
+			mygoui.Column().Style(style.Gap(6), style.Width(style.Fill)).Children(func() {
+				if longText {
+					mygoui.Show(expandedText, func() {
+						mygoui.Text(mainText).Style(
+							style.FontSize(14.5),
+							style.FontWeight(style.Regular),
+							style.LineHeight(1.55),
+							style.TextColor(style.Palette.Text),
+							style.Width(style.Fill),
+						)
+					}, func() {
+						mygoui.Text(mainText).Style(
+							style.FontSize(14.5),
+							style.FontWeight(style.Regular),
+							style.LineHeight(1.55),
+							style.TextColor(style.Palette.Text),
+							style.MaxLines(6),
+							style.Ellipsis("…"),
+							style.Width(style.Fill),
+						)
+					})
+					mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center)).Children(func() {
+						mygoui.ButtonBase().
+							Label(fmt.Sprintf("%s %d", t(s.tr, lang, "history.expandText"), entry.ID)).
+							Style(
+								style.Padding(2, 0),
+								style.Background(style.Transparent),
+								style.TextColor(style.Palette.Accent),
+								style.Cursor(style.CursorPointer),
+								style.Hover(style.Opacity(0.8)),
+							).
+							OnClick(func() { expandedText.Set(!expandedText.Peek()) }).
+							Children(func() {
+								mygoui.Text(func() string {
+									if expandedText.Get() {
+										return t(s.tr, lang, "history.collapseText")
+									}
+									return t(s.tr, lang, "history.expandText")
+								}).Style(style.FontSize(12), style.FontWeight(style.Medium))
+							})
+					})
+				} else {
 					mygoui.Text(mainText).Style(
 						style.FontSize(14.5),
 						style.FontWeight(style.Regular),
@@ -666,47 +764,17 @@ func renderHistoryRow(
 						style.TextColor(style.Palette.Text),
 						style.Width(style.Fill),
 					)
-				}, func() {
-					mygoui.Text(mainText).Style(
-						style.FontSize(14.5),
-						style.FontWeight(style.Regular),
-						style.LineHeight(1.55),
-						style.TextColor(style.Palette.Text),
-						style.MaxLines(6),
-						style.Ellipsis("…"),
-						style.Width(style.Fill),
-					)
-				})
-				mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center)).Children(func() {
-					mygoui.ButtonBase().
-						Label(fmt.Sprintf("%s %d", t(s.tr, lang, "history.expandText"), entry.ID)).
-						Style(
-							style.Padding(2, 0),
-							style.Background(style.Transparent),
-							style.TextColor(style.Palette.Accent),
-							style.Cursor(style.CursorPointer),
-							style.Hover(style.Opacity(0.8)),
-						).
-						OnClick(func() { expandedText.Set(!expandedText.Peek()) }).
-						Children(func() {
-							mygoui.Text(func() string {
-								if expandedText.Get() {
-									return t(s.tr, lang, "history.collapseText")
-								}
-								return t(s.tr, lang, "history.expandText")
-							}).Style(style.FontSize(12), style.FontWeight(style.Medium))
-						})
-				})
-			} else {
-				mygoui.Text(mainText).Style(
-					style.FontSize(14.5),
-					style.FontWeight(style.Regular),
-					style.LineHeight(1.55),
-					style.TextColor(style.Palette.Text),
-					style.Width(style.Fill),
-				)
-			}
-		})
+				}
+			})
+		} else if entry.OutputMessage.Key != "" {
+			mygoui.Text(formatMessage(s.tr, lang, entry.OutputMessage)).Style(
+				style.FontSize(13),
+				style.FontWeight(style.Regular),
+				style.LineHeight(1.5),
+				style.TextColor(style.Palette.TextMuted),
+				style.Width(style.Fill),
+			)
+		}
 
 		// Layer 3a: Polish failure reason bar (2px amber left line, zero nested boxes)
 		if reasonText != "" {
@@ -758,7 +826,7 @@ func renderHistoryRow(
 						).
 						OnClick(func() { s.page.Set(PagePolish) }).
 						Children(func() {
-							mygoui.Text(t(s.tr, lang, "history.checkAISettings") + " ›").Style(
+							mygoui.Text(t(s.tr, lang, "history.checkAISettings")+" ›").Style(
 								style.FontSize(12),
 								style.FontWeight(style.Medium),
 								style.NoWrap(true),
@@ -768,39 +836,102 @@ func renderHistoryRow(
 			})
 		}
 
-		// Layer 3b: Footer row (left on-demand raw toggle, right low-weight technical metadata)
-		if canToggleRaw || hasFooterMeta {
+		// Layer 3b: Footer row (left secondary transcript tools, right low-weight technical metadata)
+		if canToggleRaw || canRetranscribe || hasFooterMeta {
 			mygoui.Row().Style(
 				style.Direction(style.Horizontal),
 				style.Align(style.Center),
 				style.Justify(style.SpaceBetween),
-				style.Gap(12),
+				style.Gap(10),
+				style.Wrap(true),
 				style.Width(style.Fill),
 			).Children(func() {
-				if canToggleRaw {
-					mygoui.ButtonBase().
-						Label(fmt.Sprintf("%s %d", t(s.tr, lang, "history.showRaw"), entry.ID)).
-						Style(
-							style.Padding(2, 0),
-							style.Background(style.Transparent),
-							style.TextColor(style.Palette.TextMuted),
-							style.Cursor(style.CursorPointer),
-							style.Hover(style.TextColor(style.Palette.Text)),
-						).
-						OnClick(func() { showRaw.Set(!showRaw.Peek()) }).
-						Children(func() {
-							mygoui.Text(func() string {
-								if showRaw.Get() {
-									return "▾ " + t(s.tr, lang, "history.hideRaw")
-								}
-								return "▸ " + t(s.tr, lang, "history.showRaw")
-							}).Style(
-								style.FontSize(11.5),
-								style.FontWeight(style.Medium),
-								style.LineHeight(1.3),
-								style.NoWrap(true),
-							)
-						})
+				if canToggleRaw || canRetranscribe {
+					mygoui.Row().Style(
+						style.Direction(style.Horizontal),
+						style.Align(style.Center),
+						style.Gap(8),
+						style.Wrap(true),
+					).Children(func() {
+						if canToggleRaw {
+							mygoui.ButtonBase().
+								Label(fmt.Sprintf("%s %d", t(s.tr, lang, "history.showRaw"), entry.ID)).
+								Style(
+									style.Direction(style.Horizontal),
+									style.Align(style.Center),
+									style.Height(24),
+									style.Padding(0, 4, 0, 0),
+									style.Background(style.Transparent),
+									style.TextColor(style.Palette.TextMuted),
+									style.Cursor(style.CursorPointer),
+									style.Hover(style.TextColor(style.Palette.Text)),
+								).
+								OnClick(func() { showRaw.Set(!showRaw.Peek()) }).
+								Children(func() {
+									mygoui.Text(func() string {
+										if showRaw.Get() {
+											return "▾ " + t(s.tr, lang, "history.hideRaw")
+										}
+										return "▸ " + t(s.tr, lang, "history.showRaw")
+									}).Style(
+										style.FontSize(11.5),
+										style.FontWeight(style.Medium),
+										style.LineHeight(1.3),
+										style.NoWrap(true),
+									)
+								})
+						}
+
+						if canRetranscribe {
+							mygoui.ButtonBase().
+								Label(fmt.Sprintf("%s %d", t(s.tr, lang, "history.retranscribe"), entry.ID)).
+								Style(
+									style.Direction(style.Horizontal),
+									style.Align(style.Center),
+									style.Gap(5),
+									style.Height(24),
+									style.Radius(6),
+									style.BorderWidth(1),
+									style.NoShrink(true),
+									style.Hover(style.TextColor(style.Palette.Text)),
+									style.Dynamic(func() style.Attr {
+										tk := TokensFor(mygoui.Current().Theme().Dark)
+										if replayBusy.Get() {
+											return style.Of(
+												style.Padding(0, 7),
+												style.Background(tk.AccentSoft),
+												style.BorderColor(tk.Accent.Alpha(0.30)),
+												style.TextColor(tk.Accent),
+												style.Cursor(style.CursorDefault),
+											)
+										}
+										return style.Of(
+											style.Padding(0, 4, 0, 0),
+											style.Background(style.Transparent),
+											style.BorderColor(style.Transparent),
+											style.TextColor(tk.TextMuted),
+											style.Cursor(style.CursorPointer),
+										)
+									}),
+								).
+								OnClick(triggerRetranscribe).
+								Children(func() {
+									mygoui.Icon(icons.refresh).Style(style.Width(12), style.Height(12), style.NoShrink(true))
+									mygoui.Text(func() string {
+										if replayBusy.Get() {
+											return t(s.tr, lang, "history.retranscribeBusy")
+										}
+										return t(s.tr, lang, "history.retranscribe")
+									}).Style(
+										style.FontSize(11.5),
+										style.FontWeight(style.Medium),
+										style.LineHeight(1.3),
+										style.NoWrap(true),
+										style.MaxLines(1),
+									)
+								})
+						}
+					})
 				} else {
 					mygoui.Box().Style(style.Grow(1))
 				}
@@ -849,6 +980,265 @@ func renderHistoryRow(
 						}
 					})
 				}
+			})
+		}
+
+		// Layer 3c: Inline re-transcribe error or comparison result (unboxed 2px left bar)
+		if canRetranscribe {
+			mygoui.Show(func() bool { return replayErr.Get() != "" }, func() {
+				mygoui.Row().Style(
+					style.Direction(style.Horizontal),
+					style.Align(style.Center),
+					style.Justify(style.SpaceBetween),
+					style.Gap(10),
+					style.Wrap(true),
+					style.Width(style.Fill),
+					style.BorderWidth(0, 0, 0, 2),
+					style.BorderColor(style.LightDark(lightTokens.Danger, darkTokens.Danger)),
+					style.Padding(2, 0, 2, 10),
+				).Children(func() {
+					mygoui.Row().Style(
+						style.Direction(style.Horizontal),
+						style.Align(style.Center),
+						style.Gap(6),
+						style.Grow(1),
+						style.Width(0),
+					).Children(func() {
+						mygoui.Icon(icons.alertCircle).Style(
+							style.Width(13),
+							style.Height(13),
+							style.NoShrink(true),
+							style.TextColor(style.LightDark(lightTokens.Danger, darkTokens.Danger)),
+						)
+						mygoui.Text(replayErr.Get).Style(
+							style.FontSize(12),
+							style.FontWeight(style.Regular),
+							style.LineHeight(1.45),
+							style.TextColor(style.LightDark(lightTokens.Danger, darkTokens.Danger)),
+							style.Grow(1),
+							style.Width(0),
+						)
+					})
+					mygoui.Row().Style(
+						style.Direction(style.Horizontal),
+						style.Align(style.Center),
+						style.Gap(4),
+						style.NoShrink(true),
+					).Children(func() {
+						mygoui.ButtonBase().
+							Label(fmt.Sprintf("%s %d", t(s.tr, lang, "common.retry"), entry.ID)).
+							Style(
+								style.Height(22),
+								style.Padding(0, 6),
+								style.Radius(5),
+								style.Align(style.Center),
+								style.Justify(style.Center),
+								style.Background(style.Transparent),
+								style.TextColor(style.Palette.Accent),
+								style.Cursor(style.CursorPointer),
+								style.Hover(style.Background(style.Palette.SurfaceHover)),
+							).
+							OnClick(triggerRetranscribe).
+							Children(func() {
+								mygoui.Text(t(s.tr, lang, "common.retry")).Style(
+									style.FontSize(11.5),
+									style.FontWeight(style.Medium),
+									style.NoWrap(true),
+								)
+							})
+						mygoui.ButtonBase().
+							Label(fmt.Sprintf("%s %d", t(s.tr, lang, "common.close"), entry.ID)).
+							Style(
+								style.Width(22),
+								style.Height(22),
+								style.Radius(5),
+								style.Align(style.Center),
+								style.Justify(style.Center),
+								style.Background(style.Transparent),
+								style.TextColor(style.LightDark(lightTokens.TextSubtle, darkTokens.TextSubtle)),
+								style.Cursor(style.CursorPointer),
+								style.Hover(
+									style.Background(style.Palette.SurfaceHover),
+									style.TextColor(style.Palette.Text),
+								),
+							).
+							OnClick(func() { replayErr.Set("") }).
+							Children(func() {
+								mygoui.Icon(icons.close).Style(style.Width(12), style.Height(12))
+							})
+					})
+				})
+			})
+
+			mygoui.Show(func() bool { return replayText.Get() != "" }, func() {
+				mygoui.Column().Style(
+					style.Margin(2, 0, 0, 0),
+					style.BorderWidth(0, 0, 0, 2),
+					style.BorderColor(style.Palette.Accent),
+					style.Padding(3, 0, 3, 10),
+					style.Gap(5),
+					style.Width(style.Fill),
+				).Children(func() {
+					mygoui.Row().Style(
+						style.Direction(style.Horizontal),
+						style.Align(style.Center),
+						style.Justify(style.SpaceBetween),
+						style.Gap(8),
+						style.Width(style.Fill),
+					).Children(func() {
+						mygoui.Text(func() string {
+							title := t(s.tr, lang, "history.retranscribeResult")
+							if eng := strings.TrimSpace(replayEngine.Get()); eng != "" {
+								return title + " · " + eng
+							}
+							return title
+						}).Style(
+							style.FontSize(11.5),
+							style.FontWeight(style.Medium),
+							style.TextColor(style.Palette.Accent),
+							style.SingleLine(true),
+							style.Ellipsis("…"),
+							style.Grow(1),
+							style.Width(0),
+						)
+
+						mygoui.Row().Style(
+							style.Direction(style.Horizontal),
+							style.Align(style.Center),
+							style.Gap(4),
+							style.NoShrink(true),
+						).Children(func() {
+							mygoui.ButtonBase().
+								Label(fmt.Sprintf("%s %s %d", t(s.tr, lang, "common.copy"), t(s.tr, lang, "history.retranscribeResult"), entry.ID)).
+								Style(
+									style.Direction(style.Horizontal),
+									style.Align(style.Center),
+									style.Gap(4),
+									style.Height(22),
+									style.Padding(0, 6),
+									style.Radius(5),
+									style.Cursor(style.CursorPointer),
+									style.Hover(
+										style.Background(style.Palette.SurfaceHover),
+										style.TextColor(style.Palette.Text),
+									),
+									style.Dynamic(func() style.Attr {
+										tk := TokensFor(mygoui.Current().Theme().Dark)
+										if copiedReplay.Get() {
+											return style.Of(
+												style.Background(tk.SuccessSoft),
+												style.TextColor(tk.Success),
+											)
+										}
+										return style.Of(
+											style.Background(style.Transparent),
+											style.TextColor(tk.TextMuted),
+										)
+									}),
+								).
+								OnClick(triggerCopyReplay).
+								Children(func() {
+									mygoui.DynamicOn(copiedReplay.Get, func(copied bool) {
+										if copied {
+											mygoui.Icon(icons.check).Style(style.Width(12), style.Height(12), style.NoShrink(true))
+										} else {
+											mygoui.Icon(icons.copy).Style(style.Width(12), style.Height(12), style.NoShrink(true))
+										}
+									})
+									mygoui.Text(func() string {
+										if copiedReplay.Get() {
+											return t(s.tr, lang, "history.copied")
+										}
+										return t(s.tr, lang, "common.copy")
+									}).Style(
+										style.FontSize(11.5),
+										style.FontWeight(style.Medium),
+										style.NoWrap(true),
+									)
+								})
+
+							mygoui.ButtonBase().
+								Label(fmt.Sprintf("%s %s %d", t(s.tr, lang, "common.close"), t(s.tr, lang, "history.retranscribeResult"), entry.ID)).
+								Style(
+									style.Width(22),
+									style.Height(22),
+									style.Radius(5),
+									style.Align(style.Center),
+									style.Justify(style.Center),
+									style.Background(style.Transparent),
+									style.TextColor(style.LightDark(lightTokens.TextSubtle, darkTokens.TextSubtle)),
+									style.Cursor(style.CursorPointer),
+									style.Hover(
+										style.Background(style.Palette.SurfaceHover),
+										style.TextColor(style.Palette.Text),
+									),
+								).
+								OnClick(func() {
+									replayText.Set("")
+									replayEngine.Set("")
+									replayExpanded.Set(false)
+									copiedReplay.Set(false)
+								}).
+								Children(func() {
+									mygoui.Icon(icons.close).Style(style.Width(12), style.Height(12))
+								})
+						})
+					})
+
+					mygoui.DynamicOn(func() bool { return isLongHistoryText(replayText.Get()) }, func(isLong bool) {
+						if isLong {
+							mygoui.Column().Style(style.Gap(4), style.Width(style.Fill)).Children(func() {
+								mygoui.Show(replayExpanded, func() {
+									mygoui.Text(replayText.Get).Style(
+										style.FontSize(13.5),
+										style.FontWeight(style.Regular),
+										style.LineHeight(1.55),
+										style.TextColor(style.Palette.Text),
+										style.Width(style.Fill),
+									)
+								}, func() {
+									mygoui.Text(replayText.Get).Style(
+										style.FontSize(13.5),
+										style.FontWeight(style.Regular),
+										style.LineHeight(1.55),
+										style.TextColor(style.Palette.Text),
+										style.MaxLines(6),
+										style.Ellipsis("…"),
+										style.Width(style.Fill),
+									)
+								})
+								mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center)).Children(func() {
+									mygoui.ButtonBase().
+										Label(fmt.Sprintf("%s %s %d", t(s.tr, lang, "history.expandText"), t(s.tr, lang, "history.retranscribeResult"), entry.ID)).
+										Style(
+											style.Padding(2, 0),
+											style.Background(style.Transparent),
+											style.TextColor(style.Palette.Accent),
+											style.Cursor(style.CursorPointer),
+											style.Hover(style.Opacity(0.8)),
+										).
+										OnClick(func() { replayExpanded.Set(!replayExpanded.Peek()) }).
+										Children(func() {
+											mygoui.Text(func() string {
+												if replayExpanded.Get() {
+													return t(s.tr, lang, "history.collapseText")
+												}
+												return t(s.tr, lang, "history.expandText")
+											}).Style(style.FontSize(12), style.FontWeight(style.Medium))
+										})
+								})
+							})
+						} else {
+							mygoui.Text(replayText.Get).Style(
+								style.FontSize(13.5),
+								style.FontWeight(style.Regular),
+								style.LineHeight(1.55),
+								style.TextColor(style.Palette.Text),
+								style.Width(style.Fill),
+							)
+						}
+					})
+				})
 			})
 		}
 

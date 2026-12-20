@@ -5,7 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,12 +13,12 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
-func TestArchiveStoreSavesCompactAudio(t *testing.T) {
+func TestArchiveStoreSavesLosslessAudio(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "audio")
 	store := NewArchiveStore(dir)
 
 	// Synthesize 2 seconds of 48 kHz stereo speech-like sine tone to verify
-	// resampling, mono downmix, compression ratio, and readability.
+	// exact float samples and channel order.
 	const (
 		inRate   = 48000
 		channels = 2
@@ -29,7 +29,7 @@ func TestArchiveStoreSavesCompactAudio(t *testing.T) {
 	for i := range frames {
 		v := float32(0.25 * math.Sin(2*math.Pi*440*float64(i)/inRate))
 		samples[i*2] = v
-		samples[i*2+1] = v
+		samples[i*2+1] = -v
 	}
 
 	path, err := store.Save(context.Background(), domain.AudioBuffer{
@@ -52,15 +52,15 @@ func TestArchiveStoreSavesCompactAudio(t *testing.T) {
 		t.Fatalf("archived file is empty")
 	}
 
-	if runtime.GOOS == "darwin" {
-		if filepath.Ext(path) != ".m4a" {
-			t.Fatalf("ext = %q, want .m4a", filepath.Ext(path))
-		}
-		// 2 seconds of 16 kHz 16-bit WAV would be ~64 KB; 24 kbps M4A should be well under 20 KB.
-		if info.Size() >= 20*1024 {
-			t.Fatalf("m4a size = %d bytes, expected compact file < 20KB", info.Size())
-		}
-		t.Logf("2s archived M4A size: %d bytes (%.1f KB/s)", info.Size(), float64(info.Size())/seconds/1024.0)
+	got, err := store.Load(t.Context(), path)
+	if err != nil || got.Format.SampleRate != inRate || got.Format.Channels != channels || !slices.Equal(samples, got.Samples) {
+		t.Fatal(got.Format, len(got.Samples), err)
+	}
+	if err := os.Truncate(path, info.Size()-8); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Load(t.Context(), path); err == nil {
+		t.Fatal("accepted truncated recording")
 	}
 }
 
@@ -74,5 +74,37 @@ func TestArchiveStoreRejectsEmptyOrInvalidBuffer(t *testing.T) {
 		Samples: []float32{0.1, 0.2},
 	}); err == nil {
 		t.Fatal("expected error for invalid sample rate")
+	}
+}
+
+func TestLongArchiveWithDroppedPreview(t *testing.T) {
+	mic := &fakeCapture{}
+	rec := fakeRecorder(mic)
+	if err := rec.Start(t.Context(), domain.RecordingOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// Leave the optional preview queue unread for the whole recording.
+	samples := make([]float32, sampleRate)
+	for second := range 600 {
+		samples[0] = float32(second+1) / 600
+		mic.push(samples)
+	}
+	buf, err := rec.Stop(t.Context())
+	if err != nil || buf.Duration != 10*time.Minute || len(buf.Samples) != 600*sampleRate {
+		t.Fatal(buf.Duration, err)
+	}
+	store := NewArchiveStore(t.TempDir())
+	path, err := store.Save(t.Context(), buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Load(t.Context(), path)
+	if err != nil || !slices.Equal(buf.Samples, got.Samples) {
+		t.Fatal(got.Duration, err)
+	}
+	for second := range 600 {
+		if got.Samples[second*sampleRate] != float32(second+1)/600 {
+			t.Fatal("missing second", second)
+		}
 	}
 }

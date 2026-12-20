@@ -1714,5 +1714,10 @@
   "buffer.mergeFailed": "AI merge failed; appended raw text",
   "buffer.pinToBuffer": "Pin to buffer",
   "settings.voiceBufferMode": "Edit in buffer before sending",
-  "settings.bufferKeepOpenAfterSend": "Keep window open after sending"
+  "settings.bufferKeepOpenAfterSend": "Keep window open after sending",
+  "history.retranscribe": "Re-transcribe",
+  "history.retranscribeBusy": "Transcribing…",
+  "history.retranscribeFailed": "Couldn’t re-transcribe. Check your speech settings and try again.",
+  "history.retranscribeResult": "New transcript",
+  "history.replayStorage": "Keep original recordings on this Mac for playback and re-transcription (~3.8 MB/min)."
 }

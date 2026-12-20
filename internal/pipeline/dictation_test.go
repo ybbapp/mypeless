@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ybbapp/mypeless/internal/audio"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/pricing"
 	"github.com/ybbapp/mypeless/internal/profile"
@@ -789,7 +790,7 @@ func TestStreamingDictationPublishesPartialsAndUsesFinal(t *testing.T) {
 	}
 }
 
-func TestStreamingDictationKeepsPartialAfterBatchFailure(t *testing.T) {
+func TestStreamingDictationRejectsPartialAfterBatchFailure(t *testing.T) {
 	audio := &fakeAudio{stopBuf: domain.AudioBuffer{Samples: []float32{.2, .3}, Duration: time.Second}}
 	ready := make(chan struct{})
 	engine := &fakeStreamEngine{
@@ -802,7 +803,7 @@ func TestStreamingDictationKeepsPartialAfterBatchFailure(t *testing.T) {
 			return &fakeStreamSession{cancel: func() {}}, nil
 		},
 	}
-	ctrl, sub := dictationFixture(t, Deps{Audio: audio, Native: &fakeNative{}}, engine, func(*domain.Settings) {})
+	ctrl, sub := dictationFixture(t, Deps{Audio: audio, Native: &fakeNative{}, SaveHistoryAudio: func(context.Context, domain.AudioBuffer) (string, error) { return "/tmp/failed.caf", nil }}, engine, func(*domain.Settings) {})
 	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
 		t.Fatal(err)
 	}
@@ -810,13 +811,16 @@ func TestStreamingDictationKeepsPartialAfterBatchFailure(t *testing.T) {
 	if err := ctrl.StopRecording(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	awaitPhase(t, sub, domain.CapsuleSuccess)
-	assertDictationHistory(t, ctrl, "kept preview", "kept preview", "")
+	awaitPhase(t, sub, domain.CapsuleError)
+	page, err := ctrl.SearchHistory(t.Context(), domain.HistoryQuery{})
+	if err != nil || len(page.Entries) != 1 || page.Entries[0].AudioPath == "" || page.Entries[0].RawText != "" || page.Entries[0].OutputStatus != domain.OutputFailed {
+		t.Fatal(page, err)
+	}
 }
 
 func TestStreamingDictationFallsBackToFullBuffer(t *testing.T) {
 	streamErr := errors.New("stream unavailable")
-	for _, failure := range []string{"start", "push", "finish", "dropped samples", "different source", "stalled push"} {
+	for _, failure := range []string{"start", "push", "finish", "shrink", "dropped samples", "different source", "stalled push"} {
 		t.Run(failure, func(t *testing.T) {
 			ctx := context.Background()
 			audio := &fakeAudio{stopBuf: domain.AudioBuffer{Samples: []float32{0.2, 0.3}, Duration: time.Second}}
@@ -828,7 +832,10 @@ func TestStreamingDictationFallsBackToFullBuffer(t *testing.T) {
 					calls <- buf
 					return domain.Transcription{Text: "full recording"}, nil
 				}},
-				start: func(streamCtx context.Context, _ domain.TranscribeOptions, _ func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+				start: func(streamCtx context.Context, _ domain.TranscribeOptions, partial func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+					if failure == "shrink" {
+						partial(domain.PartialTranscript{Text: strings.Repeat("字", 357)})
+					}
 					if failure == "start" {
 						return nil, streamErr
 					}
@@ -845,6 +852,9 @@ func TestStreamingDictationFallsBackToFullBuffer(t *testing.T) {
 							return nil
 						},
 						finish: func(context.Context) (domain.Transcription, error) {
+							if failure == "shrink" {
+								return domain.Transcription{Text: strings.Repeat("字", 218)}, nil
+							}
 							if failure != "finish" {
 								t.Error("Finish called on an incomplete stream")
 							}
@@ -1384,4 +1394,40 @@ func TestStreamingPushFailureLogsError(t *testing.T) {
 	if !strings.Contains(logged, "stt stream push failed") || !strings.Contains(logged, "pushed_samples=1600") || !strings.Contains(logged, pushErr.Error()) {
 		t.Fatalf("expected structured push failure log, got: %q", logged)
 	}
+}
+
+func TestTenMinuteHistoryRetranscription(t *testing.T) {
+	archive := audio.NewArchiveStore(t.TempDir())
+	buf := domain.AudioBuffer{Format: domain.AudioFormat{SampleRate: 16000, Channels: 1}, Samples: make([]float32, 16000*600), Duration: 10 * time.Minute}
+	for i := range buf.Samples {
+		buf.Samples[i] = float32(i%997) / 1200
+	}
+	calls := 0
+	engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(_ context.Context, got domain.AudioBuffer, opts domain.TranscribeOptions) (domain.Transcription, error) {
+		calls++
+		if got.Format != buf.Format || got.Duration != buf.Duration || !slices.Equal(got.Samples, buf.Samples) || opts.Config.Provider != domain.STTAppleSpeech {
+			t.Errorf("incomplete recording: %v %d", got.Format, len(got.Samples))
+		}
+		if calls == 1 {
+			return domain.Transcription{Text: "original"}, nil
+		}
+		return domain.Transcription{Text: "replay"}, nil
+	}}
+	ctrl, sub := dictationFixture(t, Deps{Audio: &fakeAudio{stopBuf: buf}, Native: &fakeNative{}, SaveHistoryAudio: archive.Save, LoadHistoryAudio: archive.Load}, engine, func(*domain.Settings) {})
+	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	if err := ctrl.StopRecording(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	awaitPhase(t, sub, domain.CapsuleSuccess)
+	page, err := ctrl.SearchHistory(t.Context(), domain.HistoryQuery{})
+	if err != nil || len(page.Entries) != 1 {
+		t.Fatal(page, err)
+	}
+	result, err := ctrl.RetranscribeHistory(t.Context(), page.Entries[0].ID)
+	if err != nil || result.Text != "replay" || calls != 2 {
+		t.Fatal(result, err, calls)
+	}
+	assertDictationHistory(t, ctrl, "original", "original", "")
 }

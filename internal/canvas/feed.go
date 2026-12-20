@@ -68,6 +68,7 @@ type FeedPolicy struct {
 	doc             *SubtitleDocument
 	onSeal          func(domain.SubtitleSegment)
 	canUpdateDraft  func(segID string) bool
+	lastPartial     string
 	prevFrozenText  string
 	prevFrozenRunes []rune
 	frozenText      string
@@ -98,6 +99,7 @@ func (f *FeedPolicy) SetCanUpdateDraft(fn func(segID string) bool) {
 
 // Reset clears internal anchor state (call after SubtitleDocument.Reset).
 func (f *FeedPolicy) Reset() {
+	f.lastPartial = ""
 	f.prevFrozenText = ""
 	f.prevFrozenRunes = nil
 	f.frozenText = ""
@@ -114,6 +116,14 @@ func (f *FeedPolicy) Reset() {
 // Returns any segments sealed immediately by the long-clause safety valve.
 func (f *FeedPolicy) OnPartial(fullText string, now time.Time) []domain.SubtitleSegment {
 	tail := f.sliceAfterFrozenAnchor(fullText)
+	// A reset may leave too little overlap to locate the frozen boundary.
+	// Preserve the listening text and accept only proven growth on the next update.
+	if tail == "" && f.lastPartial != "" && !strings.HasPrefix(f.frozenText, fullText) {
+		if growth, ok := strings.CutPrefix(fullText, f.lastPartial); ok && growth != "" {
+			tail = f.liveText + growth
+		}
+	}
+	f.lastPartial = fullText
 	tail = strings.TrimLeftFunc(tail, unicode.IsSpace)
 
 	if tail == "" {

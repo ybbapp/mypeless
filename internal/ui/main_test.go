@@ -2627,3 +2627,256 @@ func TestAgentSessionMovesBetweenWindows(t *testing.T) {
 	waitFor(t, view, "background", func() bool { return p.Mode() == overlay.ModeHidden })
 	assertNoReactiveBugs(t, view)
 }
+
+type replayController struct {
+	*fakeController
+	retranscribe func(context.Context, int64) (domain.Transcription, error)
+}
+
+func (c replayController) RetranscribeHistory(ctx context.Context, id int64) (domain.Transcription, error) {
+	if c.retranscribe != nil {
+		return c.retranscribe(ctx, id)
+	}
+	if id != 101 {
+		return domain.Transcription{}, domain.ErrNotFound
+	}
+	return domain.Transcription{Text: "Complete new transcript"}, nil
+}
+
+func TestHistoryRetranscribe(t *testing.T) {
+	longReplay := strings.Repeat("Complete new transcript from the original lossless recording with every sentence preserved cleanly. ", 5)
+	attempts := 0
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.STT.Provider = domain.STTOMLX
+	ctrl.history = []domain.HistoryEntry{
+		{ID: 101, AudioPath: "/tmp/test.caf", RawText: "Original recording", Duration: 10 * time.Minute, CreatedAt: time.Now()},
+	}
+	var copied []string
+	opts := newTestOptions(ctrl, PageHistory, &copied)
+	opts.HistoryAudioPlayer = &fakeHistoryAudioPlayer{}
+	rc := replayController{
+		fakeController: ctrl,
+		retranscribe: func(_ context.Context, id int64) (domain.Transcription, error) {
+			if id != 101 {
+				return domain.Transcription{}, domain.ErrNotFound
+			}
+			attempts++
+			if attempts == 1 {
+				return domain.Transcription{}, fmt.Errorf("engine unavailable")
+			}
+			return domain.Transcription{Text: longReplay}, nil
+		},
+	}
+
+	tt := mygoui.NewTester(NewMainView(rc, &i18n.Translator{}, opts), 780, 680)
+	waitFor(t, tt, "retranscribe button", func() bool { return tt.HasText("Re-transcribe") })
+
+	// First attempt fails -> inline error with Try Again button.
+	if err := tt.Click("Re-transcribe 101"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "inline error", func() bool {
+		return tt.HasText("Couldn’t re-transcribe. Check your speech settings and try again.") && tt.HasText("Try Again")
+	})
+
+	// Retry succeeds -> shows comparison result with engine name while keeping original text.
+	if err := tt.Click("Try Again 101"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "both transcripts", func() bool {
+		return tt.HasText("New transcript · oMLX") && tt.HasText("Original recording") && tt.HasText("Show more")
+	})
+
+	// Copy new transcript while collapsed still copies full text.
+	if err := tt.Click("Copy New transcript 101"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "copied new transcript", func() bool { return len(copied) == 1 && tt.HasText("Copied") })
+	if copied[0] != strings.TrimSpace(longReplay) {
+		t.Fatalf("copied = %q, want full replay text", copied[0])
+	}
+
+	// Dismiss new transcript cleanly.
+	if err := tt.Click("Close New transcript 101"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "dismissed", func() bool { return !tt.HasText("New transcript · oMLX") })
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestHistoryRetranscribeScreenshots(t *testing.T) {
+	outDir := os.Getenv("MYPELESS_RETRANSCRIBE_SHOTS_DIR")
+	if outDir == "" {
+		outDir = t.TempDir()
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cst := time.FixedZone("CST", 8*3600)
+	now := time.Date(2026, 12, 21, 10, 30, 0, 0, cst)
+
+	makeHistory := func() []domain.HistoryEntry {
+		return []domain.HistoryEntry{
+			{
+				ID:            601,
+				CreatedAt:     time.Date(2026, 12, 21, 2, 18, 0, 0, time.UTC),
+				RawText:       "今天我们把长语音流式识别的后半段截断问题查清楚了，但是刚才只录进来了前半句。",
+				ProcessedText: "今天我们把长语音流式识别的后半段截断问题查清楚了，但是刚才只录进来了前半句。",
+				Duration:      6*time.Minute + 42*time.Second,
+				Provider:      domain.STTSGLangOmni,
+				AppName:       "Cursor",
+				OutputStatus:  domain.OutputInserted,
+				PolishStatus:  domain.PolishNone,
+				AudioPath:     "/tmp/audio/601.caf",
+			},
+			{
+				ID:            602,
+				CreatedAt:     time.Date(2026, 12, 21, 2, 5, 0, 0, time.UTC),
+				RawText:       "呃等下发版前记得核对签名证书和历史录音的无损归档路径",
+				ProcessedText: "发版前请核对签名证书与历史录音归档路径。",
+				Duration:      1*time.Minute + 15*time.Second,
+				Provider:      domain.STTOMLX,
+				AppName:       "Visual Studio Code Insiders",
+				SceneID:       string(domain.SceneEmail),
+				SceneName:     "Email",
+				OutputStatus:  domain.OutputInserted,
+				PolishStatus:  domain.PolishDone,
+				LLMModel:      "Qwen3-8B",
+				LLMLocalFree:  true,
+				AudioPath:     "/tmp/audio/602.caf",
+			},
+			{
+				ID:            603,
+				CreatedAt:     time.Date(2026, 12, 21, 1, 40, 0, 0, time.UTC),
+				RawText:       "这段在弱网下试着重新识别一下看报错提示是否清晰。",
+				ProcessedText: "这段在弱网下试着重新识别一下看报错提示是否清晰。",
+				Duration:      38 * time.Second,
+				Provider:      domain.STTOpenAI,
+				AppName:       "Notes",
+				OutputStatus:  domain.OutputInserted,
+				PolishStatus:  domain.PolishFailed,
+				PolishMessage: domain.Message{Key: "history.polishReason.timeout"},
+				AudioPath:     "/tmp/audio/603.caf",
+			},
+		}
+	}
+
+	saveShot := func(t *testing.T, name string, tt *mygoui.Tester) {
+		t.Helper()
+		tt.Advance(150 * time.Millisecond)
+		img := tt.Image()
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, img); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outDir, name), buf.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		assertNoReactiveBugs(t, tt)
+	}
+
+	cases := []struct {
+		name string
+		dark bool
+		w, h float32
+		lang domain.Language
+	}{
+		{name: "retranscribe-dark-980-zh.png", dark: true, w: 980, h: 780, lang: domain.LanguageChinese},
+		{name: "retranscribe-light-980-zh.png", dark: false, w: 980, h: 780, lang: domain.LanguageChinese},
+		{name: "retranscribe-dark-780-narrow-zh.png", dark: true, w: 780, h: 860, lang: domain.LanguageChinese},
+		{name: "retranscribe-dark-780-narrow-en.png", dark: true, w: 780, h: 860, lang: domain.LanguageEnglish},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := newFakeController(true)
+			ctrl.snap.Settings.Language = tc.lang
+			ctrl.snap.Settings.STT.Provider = domain.STTOMLX
+			if tc.dark {
+				ctrl.snap.Settings.Theme = domain.ThemeDark
+			} else {
+				ctrl.snap.Settings.Theme = domain.ThemeLight
+			}
+			ctrl.history = makeHistory()
+
+			busyGate := make(chan struct{})
+			defer close(busyGate)
+
+			rc := replayController{
+				fakeController: ctrl,
+				retranscribe: func(ctx context.Context, id int64) (domain.Transcription, error) {
+					switch id {
+					case 601:
+						return domain.Transcription{
+							Text: "今天我们把长语音流式识别的后半段截断问题查清楚了：当流式终稿明显短于中间预览时，自动回退到完整原录音重新识别，确保十分钟以上的口述也不会丢字漏句。",
+						}, nil
+					case 602:
+						select {
+						case <-busyGate:
+						case <-ctx.Done():
+						}
+						return domain.Transcription{}, context.Canceled
+					default:
+						return domain.Transcription{}, fmt.Errorf("speech engine offline")
+					}
+				},
+			}
+
+			opts := newTestOptions(ctrl, PageHistory, nil)
+			opts.Now = func() time.Time { return now }
+			opts.HistoryAudioPlayer = &fakeHistoryAudioPlayer{}
+
+			var tt *mygoui.Tester
+			if tc.dark {
+				tt = mygoui.NewTesterWith(NewMainView(rc, &i18n.Translator{}, opts), tc.w, tc.h, mygoui.TesterOptions{Dark: true})
+			} else {
+				tt = mygoui.NewTester(NewMainView(rc, &i18n.Translator{}, opts), tc.w, tc.h)
+			}
+
+			retransLabel := "重新识别"
+			playLabel := "播放"
+			busyText := "识别中…"
+			errText := "重新识别失败，请检查语音设置后重试。"
+			if tc.lang == domain.LanguageEnglish {
+				retransLabel = "Re-transcribe"
+				playLabel = "Play"
+				busyText = "Transcribing…"
+				errText = "Couldn’t re-transcribe. Check your speech settings and try again."
+			}
+			waitFor(t, tt, "history rendered", func() bool { return tt.HasText(retransLabel) })
+
+			// Trigger 603 (error) and 602 (busy) before 601 expands the top card.
+			if err := tt.Click(fmt.Sprintf("%s 603", retransLabel)); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, tt, "603 error", func() bool { return tt.HasText(errText) })
+
+			if err := tt.Click(fmt.Sprintf("%s 602", retransLabel)); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, tt, "602 busy", func() bool { return tt.HasText(busyText) })
+
+			if err := tt.Click(fmt.Sprintf("%s 601", playLabel)); err != nil {
+				t.Fatal(err)
+			}
+			if err := tt.Click(fmt.Sprintf("%s 601", retransLabel)); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, tt, "601 retranscribed", func() bool { return tt.HasText("确保十分钟以上的口述也不会丢字漏句") })
+
+			saveShot(t, tc.name, tt)
+		})
+	}
+
+	// Settings -> General screenshot to verify history.replayStorage copy.
+	t.Run("settings-general-audio-dark.png", func(t *testing.T) {
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.Theme = domain.ThemeDark
+		opts := newTestOptions(ctrl, PageSystem, nil)
+		tt := mygoui.NewTesterWith(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 920, mygoui.TesterOptions{Dark: true})
+		waitFor(t, tt, "save history audio setting", func() bool { return tt.HasText("保留历史记录音频") })
+		saveShot(t, "settings-general-audio-dark.png", tt)
+	})
+}
