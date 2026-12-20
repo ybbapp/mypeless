@@ -68,6 +68,38 @@ fi
 # pion/ice -> github.com/wlynxg/anet uses go:linkname net.zoneCache on Android.
 export MYGO_LDFLAGS="${MYGO_LDFLAGS:+$MYGO_LDFLAGS }-checklinkname=0"
 
+if [[ -z "${IME_DIST:-}" ]]; then
+    ime_cache="${XDG_CACHE_HOME:-$HOME/.cache}"
+    if [[ "$(uname -s)" == Darwin ]]; then ime_cache="$HOME/Library/Caches"; fi
+    IME_DIST="$ime_cache/mypeless/ime/v1"
+fi
+export IME_DIST
+if [[ "${REQUIRE_IME_PACK:-0}" == 1 ]] && grep -q '^ime-check:' Makefile; then
+    make ime-check
+fi
+ime_sha=""
+if [[ "${REQUIRE_IME_PACK:-0}" == 1 || -f "$IME_DIST/base-zh.pack" ]]; then
+    ime_sha=$(python3 - "$IME_DIST" "${REQUIRE_IME_PACK:-0}" <<'PY'
+import hashlib, json, pathlib, sys
+dist = pathlib.Path(sys.argv[1])
+pack = dist / 'base-zh.pack'
+manifest = dist / 'manifest.json'
+if not pack.is_file() or not 96 <= pack.stat().st_size <= 8 * 1024 * 1024:
+    sys.exit(f'Missing or invalid IME pack: {pack}')
+data = pack.read_bytes()
+sha = hashlib.sha256(data).hexdigest()
+if manifest.exists() or sys.argv[2] == '1':
+    if not manifest.is_file():
+        sys.exit(f'Missing IME manifest: {manifest}')
+    meta = json.loads(manifest.read_bytes())
+    expected = dict(format=1, baseVersion=1, bytes=len(data), sha256=sha)
+    if any(meta.get(k) != v for k, v in expected.items()):
+        sys.exit('IME manifest mismatch')
+print(sha)
+PY
+    )
+fi
+
 export MYPELESS_IME_XML="$PWD/internal/mobileapp/android/res/xml/mypeless_ime.xml"
 export GRADLE_USER_HOME="$PWD/build/mypeless-gradle"
 mkdir -p "$GRADLE_USER_HOME/init.d"
@@ -112,6 +144,16 @@ fi
 if [[ -z "$apk" || ! -f "$apk" ]]; then
     echo "Error: missing Android APK in $android_dir" >&2
     exit 1
+fi
+
+if [[ -n "$ime_sha" ]]; then
+    python3 - "$apk" "$ime_sha" <<'PY'
+import hashlib, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as apk:
+    item = apk.getinfo('assets/ime/base-zh.pack')
+    if item.compress_type != zipfile.ZIP_STORED or hashlib.sha256(apk.read(item)).hexdigest() != sys.argv[2]:
+        sys.exit('APK IME pack compressed or different from IME_DIST')
+PY
 fi
 
 # Optionally re-sign with persistent local release keystore (never committed to git).
