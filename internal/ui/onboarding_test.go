@@ -782,9 +782,11 @@ func TestOnboardingLocalNetworkProbe(t *testing.T) {
 	t.Run("requested then granted on poll", func(t *testing.T) {
 		ctrl := newFakeController(false)
 		var state atomic.Int32 // 0 = not determined, 1 = granted
+		var probes atomic.Int32
 		opts := newTestOptions(ctrl, PageHome, nil)
 		opts.WarmLocalNetwork = func(context.Context) error { return nil }
 		opts.ProbeLocalNetwork = func(context.Context) (domain.PermissionState, error) {
+			probes.Add(1)
 			if state.Load() == 1 {
 				return domain.PermissionGranted, nil
 			}
@@ -792,6 +794,10 @@ func TestOnboardingLocalNetworkProbe(t *testing.T) {
 		}
 		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
 		advanceOnboardingSplash(t, tt)
+		// Wait for the initial mount probe to complete and post its state reset
+		// so the "Enable" button is no longer disabled in the "checking" state.
+		waitFor(t, tt, "initial probe completed", func() bool { return probes.Load() >= 1 })
+		tt.Advance(20 * time.Millisecond)
 		waitFor(t, tt, "enable visible", func() bool { return tt.HasText("Enable") })
 		syncClick(t, tt, "Enable")
 		waitFor(t, tt, "requested", func() bool { return tt.HasText("Tap Allow in the system prompt") })
