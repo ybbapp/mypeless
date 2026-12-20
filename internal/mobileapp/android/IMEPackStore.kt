@@ -1,14 +1,20 @@
 package dev.mygo
 
 import java.io.File
+import java.net.URI
 import java.nio.ByteBuffer
+import java.security.MessageDigest
 
 internal class IMEPackStore(private val root: File, private val rename: (String, String) -> Unit) {
     companion object {
         const val MAX_DOMAINS = 4
         private val SOURCE_PATTERN = Regex("[0-9a-f]{32}")
-        private val DOMAIN_ID_PATTERN = Regex("[a-z0-9][a-z0-9_-]{0,47}")
+        private val DOMAIN_ID_PATTERN = Regex("[a-z0-9-]{1,64}")
         private val SHA_PATTERN = Regex("[0-9a-f]{64}")
+
+        fun sha256Hex(bytes: ByteArray): String =
+            MessageDigest.getInstance("SHA-256").digest(bytes)
+                .joinToString("") { (it.toInt() and 255).toString(16).padStart(2, '0') }
     }
 
     data class Active(val source: String, val epoch: ULong)
@@ -65,64 +71,75 @@ internal class IMEPackStore(private val root: File, private val rename: (String,
         }.getOrDefault(emptyList())
     }
 
+    private fun validRev(rev: String): Boolean {
+        val value = rev.toULongOrNull() ?: return false
+        return value > 0uL && value.toString() == rev
+    }
+
+    private fun validUrl(url: String): Boolean {
+        if (url.isEmpty() || url.length > 512 || url.any { it.isWhitespace() }) return false
+        val uri = runCatching { URI(url) }.getOrNull() ?: return false
+        return uri.scheme == "https" && !uri.host.isNullOrEmpty() && uri.userInfo == null
+    }
+
     private fun validRecommendation(id: String, rev: String, bytes: Long, sha: String, url: String): Boolean {
         if (!id.matches(DOMAIN_ID_PATTERN)) return false
-        if (rev.isEmpty() || rev.any { it == '\t' || it == '\n' || it == '\r' }) return false
+        if (!validRev(rev)) return false
         if (bytes !in 96L..PinyinPack.DOMAIN_LIMIT.toLong()) return false
         if (!sha.matches(SHA_PATTERN)) return false
-        if (!(url.startsWith("https://") || url.startsWith("http://"))) return false
-        if (url.any { it == '\t' || it == '\n' || it == '\r' || it.isWhitespace() }) return false
+        if (!validUrl(url)) return false
         return true
+    }
+
+    private fun pruneObsoleteDomains(keep: Set<String>) {
+        if (!domainsDir.isDirectory) return
+        domainsDir.listFiles { f -> f.isFile && f.name.endsWith(".pack") }?.forEach { file ->
+            val id = file.name.removeSuffix(".pack")
+            if (id !in keep) file.delete()
+        }
     }
 
     @Synchronized
     fun saveRecommendations(source: String, epoch: ULong, packs: List<DomainRecommendation>) {
-        require(source.isEmpty() || source.matches(SOURCE_PATTERN))
-        require(epoch >= 0uL)
-        val filtered = packs.filter { validRecommendation(it.id, it.rev, it.bytes, it.sha, it.url) }
-            .distinctBy { it.id }
-            .take(MAX_DOMAINS)
-        val body = filtered.joinToString("\n") { "${it.id}\t${it.rev}\t${it.bytes}\t${it.sha}\t${it.url}" }
+        require(source.matches(SOURCE_PATTERN) && epoch > 0uL)
+        require(Active(source, epoch) == active())
+        require(packs.size <= MAX_DOMAINS)
+        val seen = HashSet<String>()
+        for (p in packs) {
+            require(validRecommendation(p.id, p.rev, p.bytes, p.sha, p.url))
+            require(seen.add(p.id))
+        }
+        val body = packs.joinToString("\n") { "${it.id}\t${it.rev}\t${it.bytes}\t${it.sha}\t${it.url}" }
         publish(recommendationsFile, body.encodeToByteArray())
+        pruneObsoleteDomains(seen)
     }
 
     @Synchronized
     fun installDomain(rec: DomainRecommendation, bytes: ByteArray) {
         require(validRecommendation(rec.id, rec.rev, rec.bytes, rec.sha, rec.url))
         require(bytes.size.toLong() == rec.bytes)
-        val pack = PinyinPack(
+        // Per Go wire contract, recommendation sha is the whole-file SHA-256.
+        require(sha256Hex(bytes) == rec.sha)
+        PinyinPack(
             ByteBuffer.wrap(bytes),
             personal = false,
-            maxBytes = PinyinPack.DOMAIN_LIMIT,
-            allowAnyRevision = true
+            maxBytes = PinyinPack.DOMAIN_LIMIT
         )
-        require(pack.sha == rec.sha)
-        if (rec.rev.all { it.isDigit() }) {
-            val expectedRev = rec.rev.toULongOrNull()
-            if (expectedRev != null && expectedRev > 0uL) {
-                require(pack.revision == expectedRev)
-            }
-        }
         publish(domainFile(rec.id), bytes)
     }
 
     fun installedDomainIds(): List<String> {
         if (!domainsDir.isDirectory) return emptyList()
-        val recOrder = recommendations().map { it.id }
         val existing = domainsDir.listFiles { f -> f.isFile && f.name.endsWith(".pack") }
             ?.map { it.name.removeSuffix(".pack") }
             ?.filter { it.matches(DOMAIN_ID_PATTERN) }
             ?.toSet()
             .orEmpty()
-        val ordered = mutableListOf<String>()
-        for (id in recOrder) {
-            if (id in existing) ordered.add(id)
+        if (recommendationsFile.exists()) {
+            val recOrder = recommendations().map { it.id }
+            return recOrder.filter { it in existing }.take(MAX_DOMAINS)
         }
-        for (id in existing.sorted()) {
-            if (ordered.size >= MAX_DOMAINS) break
-            if (id !in ordered) ordered.add(id)
-        }
-        return ordered.take(MAX_DOMAINS)
+        return existing.sorted().take(MAX_DOMAINS)
     }
 
     fun readDomains(): List<PinyinPack> {

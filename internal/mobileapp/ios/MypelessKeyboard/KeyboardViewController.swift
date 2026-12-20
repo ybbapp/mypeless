@@ -142,8 +142,8 @@ private actor PinyinWorker {
         }
         var updated = false
         for pack in recommended {
-            let key = "\(pack.id):\(pack.sha256)"
-            if store.installedDomainSHA(for: pack.id) == pack.sha256 { continue }
+            let key = "\(pack.id):\(pack.sha)"
+            if store.installedDomainSHA(for: pack.id) == pack.sha { continue }
             if failedDomainDownloads.contains(key) || inFlightDomains.contains(key) { continue }
             guard let request = makeDomainRequest(pack: pack, hostConfig: hostConfig) else { continue }
             inFlightDomains.insert(key)
@@ -156,11 +156,11 @@ private actor PinyinWorker {
                 defer { session.finishTasksAndInvalidate() }
                 let (data, response) = try await session.data(for: request)
                 guard (response as? HTTPURLResponse)?.statusCode == 200,
-                      data.count == pack.bytes || (96...MPYFile.maxBaseSize).contains(data.count) else {
+                      data.count == pack.bytes else {
                     failedDomainDownloads.insert(key)
                     continue
                 }
-                try store.installDomainPack(id: pack.id, expectedSHA: pack.sha256, data: data)
+                try store.installDomainPack(id: pack.id, expectedSHA: pack.sha, expectedBytes: pack.bytes, data: data)
                 updated = true
             } catch {
                 failedDomainDownloads.insert(key)

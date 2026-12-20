@@ -96,7 +96,7 @@ internal class AssocPack(buffer: ByteBuffer) {
     private fun edgeRow(id: Int) = edgeTable + id * 8
 
     private fun poolString(offset: Int, length: Int): String {
-        require(offset >= 0 && length in 1..144 && offset.toLong() + length.toLong() <= poolBytes.toLong())
+        require(offset >= 0 && length in 1..65535 && offset.toLong() + length.toLong() <= poolBytes.toLong())
         return bytes(pool + offset, length).decodeToString(throwOnInvalidSequence = true)
     }
 
@@ -106,7 +106,9 @@ internal class AssocPack(buffer: ByteBuffer) {
     }
 
     private fun validate() {
+        bytes(pool, poolBytes).decodeToString(throwOnInvalidSequence = true)
         var previous = ""
+        var edgeCursor = 0
         for (id in 0 until sourcesCount) {
             val row = sourceRow(id)
             val src = sourceText(id)
@@ -114,17 +116,24 @@ internal class AssocPack(buffer: ByteBuffer) {
             previous = src
             val edgeStart = index(row + 6)
             val edgeCount = short(row + 10)
-            require(edgeCount in 0..MAX_EDGES_PER_SOURCE && edgeStart.toLong() + edgeCount.toLong() <= edgesCount.toLong())
+            require(edgeStart == edgeCursor && edgeCount in 1..MAX_EDGES_PER_SOURCE && edgeStart.toLong() + edgeCount.toLong() <= edgesCount.toLong())
             var prevWeight = Int.MAX_VALUE
+            var prevTarget = ""
             val seenTargets = HashSet<String>()
             for (k in 0 until edgeCount) {
                 val eRow = edgeRow(edgeStart + k)
                 val target = poolString(index(eRow), short(eRow + 4))
                 val weight = short(eRow + 6)
                 require(weight in 1..prevWeight && seenTargets.add(target))
+                if (weight == prevWeight) {
+                    require(compareUTF8(prevTarget, target) < 0)
+                }
                 prevWeight = weight
+                prevTarget = target
             }
+            edgeCursor += edgeCount
         }
+        require(edgeCursor == edgesCount)
     }
 
     private fun findSource(value: String): Int {

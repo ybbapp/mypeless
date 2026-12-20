@@ -50,23 +50,24 @@ class RemoteInput : MyGoPlugin {
 
     private fun applyIMEPack(args: JSONObject) {
         val op = args.getString("op")
-        val source = args.optString("source")
-        val epoch = (args.opt("epoch")?.toString() ?: "0").toULong()
+        val source = args.get("source") as String
+        val epochStr = args.get("epoch") as String
+        val epoch = epochStr.toULong()
+        require(epoch > 0uL && epoch.toString() == epochStr)
         if (op == "recommend") {
-            val array = args.optJSONArray("packs")
+            val array = args.getJSONArray("packs")
+            require(array.length() <= IMEPackStore.MAX_DOMAINS)
             val recommendations = mutableListOf<IMEPackStore.DomainRecommendation>()
-            if (array != null) {
-                for (i in 0 until array.length()) {
-                    val item = array.optJSONObject(i) ?: continue
-                    val id = item.optString("id")
-                    val rev = item.opt("rev")?.toString().orEmpty().ifEmpty { "1" }
-                    val bytes = item.optLong("bytes", 0L)
-                    val sha = item.optString("sha")
-                    val url = item.optString("url")
-                    if (id.isNotEmpty() && bytes > 0L && sha.isNotEmpty() && url.isNotEmpty()) {
-                        recommendations.add(IMEPackStore.DomainRecommendation(id, rev, bytes, sha, url))
-                    }
-                }
+            for (i in 0 until array.length()) {
+                val item = array.getJSONObject(i)
+                val id = item.get("id") as String
+                val rev = item.get("rev") as String
+                val rawBytes = item.get("bytes")
+                require(rawBytes is Int || rawBytes is Long)
+                val bytes = (rawBytes as Number).toLong()
+                val sha = item.get("sha") as String
+                val url = item.get("url") as String
+                recommendations.add(IMEPackStore.DomainRecommendation(id, rev, bytes, sha, url))
             }
             packs.apply(op, source, epoch, recommendations = recommendations)
             val saved = packs.recommendations()

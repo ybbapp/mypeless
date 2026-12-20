@@ -59,8 +59,8 @@ internal class PinyinDecoder(
 
     private fun transitionMap(from: String): Map<String, Int> {
         if (from.isEmpty()) return emptyMap()
-        val sidecar = assoc?.next(from).orEmpty()
-        if (sidecar.isNotEmpty()) return sidecar.toMap()
+        // Viterbi decoding uses base-zh.pack bigram weights (1..1024), matching Go/iOS.
+        // MPA1 sidecar weights (up to 65535) are reserved for post-commit next() suggestions.
         return base?.next(from).orEmpty().toMap()
     }
 

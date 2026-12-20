@@ -7,6 +7,8 @@ enum MPYError: Error { case invalid, stale, tooLarge, unavailable }
 // Shared by the host installer and the extension. Access on one serial queue.
 final class MPYFile {
     static let maxBaseSize = 40 * 1024 * 1024
+    static let maxEnglishSize = 16 * 1024 * 1024
+    static let maxDomainSize = 8 * 1024 * 1024
     static let maxPersonalSize = 128 * 1024
 
     private let fd: Int32

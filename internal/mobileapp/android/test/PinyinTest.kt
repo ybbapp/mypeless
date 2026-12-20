@@ -217,35 +217,49 @@ private fun storage(directory: File, personal: ByteArray, empty: ByteArray) {
     check(store.active() == IMEPackStore.Active("", 4uL))
     check(!File(directory, "$source/personal-ime.pack").exists())
 
-    // Test v2 op: "recommend" + dynamic domain pack atomic install & mounting cap (max 4)
+    // Test v2 op: "recommend" (matching Go wire contract: whole-file SHA-256 + decimal catalog rev)
+    store.apply("select", source, 5uL)
     val domainAiBytes = buildMpy1(
         personal = false,
-        revision = 2L,
+        revision = 1L,
         inputWords = listOf(
             BuildWord("大模型", 90000, listOf("damoxing" to "dmx")),
             BuildWord("算力", 85000, listOf("suanli" to "sl"))
         )
     )
-    val domainAiPack = PinyinPack(ByteBuffer.wrap(domainAiBytes), personal = false, maxBytes = PinyinPack.DOMAIN_LIMIT, allowAnyRevision = true)
+    val domainAiPack = PinyinPack(ByteBuffer.wrap(domainAiBytes), personal = false, maxBytes = PinyinPack.DOMAIN_LIMIT)
+    val domainAiWholeSha = IMEPackStore.sha256Hex(domainAiBytes)
+    check(domainAiWholeSha != domainAiPack.sha)
     val domainSemiBytes = buildMpy1(
         personal = false,
-        revision = 3L,
+        revision = 1L,
         inputWords = listOf(
             BuildWord("光刻机", 88000, listOf("guangkeji" to "gkj")),
             BuildWord("先进封装", 86000, listOf("xianjinfengzhuang" to "xjfz"))
         )
     )
-    val domainSemiPack = PinyinPack(ByteBuffer.wrap(domainSemiBytes), personal = false, maxBytes = PinyinPack.DOMAIN_LIMIT, allowAnyRevision = true)
+    val domainSemiWholeSha = IMEPackStore.sha256Hex(domainSemiBytes)
 
-    val recAi = IMEPackStore.DomainRecommendation("tech-ai-dev", "2", domainAiBytes.size.toLong(), domainAiPack.sha, "https://example.com/tech-ai-dev.pack")
-    val recSemi = IMEPackStore.DomainRecommendation("tech-semi-ee", "3", domainSemiBytes.size.toLong(), domainSemiPack.sha, "https://example.com/tech-semi-ee.pack")
+    // Catalog rev ("2", "3") is independent of MPY1 binary header revision (1).
+    val recAi = IMEPackStore.DomainRecommendation("tech-ai-dev", "2", domainAiBytes.size.toLong(), domainAiWholeSha, "https://example.com/pack-tech-ai-dev.pack")
+    val recSemi = IMEPackStore.DomainRecommendation("tech-semi-ee", "3", domainSemiBytes.size.toLong(), domainSemiWholeSha, "https://example.com/pack-tech-semi-ee.pack")
     val badRec = IMEPackStore.DomainRecommendation("../escape", "1", 100L, "0".repeat(64), "https://example.com/bad.pack")
-    val badUrlRec = IMEPackStore.DomainRecommendation("bad-url", "1", 100L, "0".repeat(64), "file:///etc/passwd")
-    store.apply("recommend", source, 5uL, recommendations = listOf(recAi, badRec, badUrlRec, recSemi))
+    val badUrlRec = IMEPackStore.DomainRecommendation("bad-url", "1", 100L, "0".repeat(64), "http://example.com/bad.pack")
+    val badRevRec = IMEPackStore.DomainRecommendation("bad-rev", "01", 100L, "0".repeat(64), "https://example.com/bad.pack")
+
+    // Reject stale epoch, invalid ID, non-https URL, non-canonical rev, or > 4 packs
+    rejected { store.apply("recommend", source, 4uL, recommendations = listOf(recAi)) }
+    rejected { store.apply("recommend", source, 5uL, recommendations = listOf(badRec)) }
+    rejected { store.apply("recommend", source, 5uL, recommendations = listOf(badUrlRec)) }
+    rejected { store.apply("recommend", source, 5uL, recommendations = listOf(badRevRec)) }
+    rejected { store.apply("recommend", source, 5uL, recommendations = (1..5).map { i -> recAi.copy(id = "pack-$i") }) }
+
+    store.apply("recommend", source, 5uL, recommendations = listOf(recAi, recSemi))
     check(store.recommendations() == listOf(recAi, recSemi))
 
-    // Reject wrong sha or wrong byte count
+    // Reject wrong sha, header-only sha, or wrong byte count
     rejected { store.installDomain(recAi.copy(sha = "f".repeat(64)), domainAiBytes) }
+    rejected { store.installDomain(recAi.copy(sha = domainAiPack.sha), domainAiBytes) }
     rejected { store.installDomain(recAi.copy(bytes = domainAiBytes.size.toLong() + 1), domainAiBytes) }
 
     store.installDomain(recAi, domainAiBytes)
@@ -253,6 +267,11 @@ private fun storage(directory: File, personal: ByteArray, empty: ByteArray) {
     check(store.installedDomainIds() == listOf("tech-ai-dev", "tech-semi-ee"))
     check(store.readDomains().size == 2)
     check(store.domainsFingerprint().contains("tech-ai-dev"))
+
+    // Updating recommendations prunes obsolete domain packs
+    store.apply("recommend", source, 5uL, recommendations = listOf(recSemi))
+    check(store.installedDomainIds() == listOf("tech-semi-ee"))
+    check(!store.domainFile("tech-ai-dev").exists())
 }
 
 private fun events(decoder: PinyinDecoder) {
@@ -537,15 +556,103 @@ fun main(args: Array<String>) {
     } finally {
         temp.deleteRecursively()
     }
+    // Also validate Go-generated golden v2 packs (assoc-sample, base-en-sample, domain-tech-sample)
+    val goldenAssoc = AssocPack.open(File(dir, "assoc-sample.pack"))
+    check(goldenAssoc.next("北京") == listOf("天气" to 65000, "大学" to 200))
+    check(goldenAssoc.next("微信") == listOf("群" to 456))
+    val goldenEn = PinyinPack.open(File(dir, "base-en-sample.pack"), false, PinyinPack.ENGLISH_LIMIT)
+    val goldenDomainBytes = File(dir, "domain-tech-sample.pack").readBytes()
+    val goldenDomain = PinyinPack(ByteBuffer.wrap(goldenDomainBytes), false, PinyinPack.DOMAIN_LIMIT)
+    check(IMEPackStore.sha256Hex(goldenDomainBytes) == "3645b13b7e99f931e536f73681392cda26f6b61837dc308a43b2f889cc466c69")
+    val goldenMulti = PinyinDecoder(base, personalPack, domains = listOf(goldenDomain), english = goldenEn, assoc = goldenAssoc)
+    check(goldenMulti.next("北京", 42).first().text == "天气")
+    check(goldenMulti.decode("guangkejiao", 42).first().text == "光刻胶")
+    check(goldenMulti.decode("nihaogithub", 42).first().text == "泥好GitHub")
+    check(goldenMulti.decodeEnglish("gith", 42).first().text == "GitHub")
+    check(goldenMulti.decodeEnglish("githbu", 42).first().text == "GitHub")
+
     if (args.size > 1) {
-        val production = PinyinDecoder(PinyinPack.open(File(args[1]), false), null)
-        for ((key, value) in mapOf("nihao" to "你好", "beijing" to "北京", "bei'jing" to "北京",
-            "bjdx" to "北京大学", "beijingdaxue" to "北京大学", "jintiantianqi" to "今天天气")) {
-            val first = production.decode(key, 1).first()
-            println("$key ${first.text}")
-            check(first.text == value && first.consumed == key.length) { "$key $first" }
+        val target = File(args[1])
+        if (target.isDirectory) {
+            val prodBase = PinyinPack.open(File(target, "base-zh.pack"), false, PinyinPack.BASE_LIMIT)
+            val prodEn = PinyinPack.open(File(target, "base-en.pack"), false, PinyinPack.ENGLISH_LIMIT)
+            val prodAssoc = AssocPack.open(File(target, "assoc-zh.pack"))
+            val prodAiBytes = File(target, "pack-tech-ai-dev.pack").readBytes()
+            val prodSemiBytes = File(target, "pack-tech-semi-ee.pack").readBytes()
+            val prodAi = PinyinPack(ByteBuffer.wrap(prodAiBytes), false, PinyinPack.DOMAIN_LIMIT)
+            val prodSemi = PinyinPack(ByteBuffer.wrap(prodSemiBytes), false, PinyinPack.DOMAIN_LIMIT)
+            check(prodAssoc.edgesCount == 360000)
+
+            // Verify MPA1 real assoc-zh.pack collocations
+            for ((src, expected) in mapOf(
+                "今天" to listOf("天气", "晚上", "下午"),
+                "微信" to listOf("群", "支付", "好友"),
+                "手机" to listOf("号", "屏幕", "电量")
+            )) {
+                val links = prodAssoc.next(src, limit = 5).map { it.first }
+                println("assoc $src -> $links")
+                for (want in expected) {
+                    check(want in links) { "assoc $src missing $want: $links" }
+                }
+            }
+
+            // Verify real v2 bilingual + tech domain packs decoding
+            val production = PinyinDecoder(prodBase, null, domains = listOf(prodAi, prodSemi), english = prodEn, assoc = prodAssoc)
+            for ((query, expected) in listOf(
+                "nihao" to "你好",
+                "bjdx" to "北京大学",
+                "bei'jing" to "北京",
+                "weixin" to "微信",
+                "guangkejiao" to "光刻胶",
+                "liupian" to "流片",
+                "aimoxing" to "AI模型",
+                "cowos" to "CoWoS",
+                "hbm" to "HBM",
+                "github" to "GitHub",
+                "dizhishipei" to "低秩适配",
+                "quoudianrong" to "去耦电容"
+            )) {
+                val choices = production.decode(query, 1, limit = 16)
+                val hitIdx = choices.indexOfFirst { it.text == expected && it.consumed == query.length }
+                println("decode $query -> top=${choices.take(3).map { it.text }} hit=${if (hitIdx >= 0) "#${hitIdx + 1}" else "MISS"}")
+                check(hitIdx in 0..4) { "decode $query missing $expected in top 5: ${choices.take(10).map { it.text }}" }
+            }
+
+            // Verify real pack-tech-*.pack install via IMEPackStore whole-file SHA-256 contract
+            val prodTemp = Files.createTempDirectory("ime-prod-domains").toFile()
+            try {
+                val prodStore = IMEPackStore(prodTemp) { from, to ->
+                    Files.move(File(from).toPath(), File(to).toPath(), StandardCopyOption.ATOMIC_MOVE)
+                }
+                val srcId = "f".repeat(32)
+                prodStore.apply("select", srcId, 1uL)
+                val recAi = IMEPackStore.DomainRecommendation(
+                    "tech-ai-dev", "1", prodAiBytes.size.toLong(), IMEPackStore.sha256Hex(prodAiBytes),
+                    "https://github.com/ybbapp/mypeless/releases/download/ime-domains/pack-tech-ai-dev.pack"
+                )
+                val recSemi = IMEPackStore.DomainRecommendation(
+                    "tech-semi-ee", "1", prodSemiBytes.size.toLong(), IMEPackStore.sha256Hex(prodSemiBytes),
+                    "https://github.com/ybbapp/mypeless/releases/download/ime-domains/pack-tech-semi-ee.pack"
+                )
+                prodStore.apply("recommend", srcId, 1uL, recommendations = listOf(recAi, recSemi))
+                prodStore.installDomain(recAi, prodAiBytes)
+                prodStore.installDomain(recSemi, prodSemiBytes)
+                check(prodStore.installedDomainIds() == listOf("tech-ai-dev", "tech-semi-ee"))
+                check(prodStore.readDomains().size == 2)
+            } finally {
+                prodTemp.deleteRecursively()
+            }
+            println("Real v2 bilingual + assoc + tech domain packs verified")
+        } else {
+            val production = PinyinDecoder(PinyinPack.open(target, false), null)
+            for ((key, value) in mapOf("nihao" to "你好", "beijing" to "北京", "bei'jing" to "北京",
+                "bjdx" to "北京大学", "beijingdaxue" to "北京大学", "jintiantianqi" to "今天天气")) {
+                val first = production.decode(key, 1).first()
+                println("$key ${first.text}")
+                check(first.text == value && first.consumed == key.length) { "$key $first" }
+            }
+            println("Full dictionary checks passed")
         }
-        println("Full dictionary checks passed")
     }
     println("MPY1, MPA1, bilingual multi-pack decoder, session and storage checks passed")
 }

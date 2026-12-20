@@ -232,13 +232,13 @@ print("MPY1 40 MiB capacity test passed (\(bigData.count) bytes)")
 
 // MARK: - 4. MPA1 AssocPack Sidecar & Base Fallback
 
-let assocData = try AssocPack.encode(revision: 1, entries: [
-    ("今天", [("天气", 900), ("下午", 1000), ("晚上", 950)]),
-    ("微信", [("好友", 820), ("群", 1024), ("支付", 920)]),
-    ("手机", [("电量", 780), ("号", 990), ("屏幕", 860)])
+let assocData = try AssocPack.encode(entries: [
+    ("今天", [("天气", 29000), ("下午", 30000), ("晚上", 29500)]),
+    ("微信", [("好友", 28200), ("群", 30240), ("支付", 29200)]),
+    ("手机", [("电量", 27800), ("号", 29900), ("屏幕", 28600)])
 ])
 let assocMem = try AssocPack(data: assocData)
-check(assocMem.sources == 3 && assocMem.edges == 9 && assocMem.revision == 1)
+check(assocMem.sources == 3 && assocMem.edges == 9)
 let assocURL = FileManager.default.temporaryDirectory.appendingPathComponent("assoc-\(UUID().uuidString).pack")
 try assocData.write(to: assocURL)
 defer { try? FileManager.default.removeItem(at: assocURL) }
@@ -316,13 +316,19 @@ let domainOnly = PinyinDecoder(base: base, personal: nil, domains: [
 try check(domainOnly.decode("nihao").first?.text == "拟好")
 print("Multi-pack priority tests passed")
 
-// MARK: - 7. Optional Cross-Platform M1 Fixtures
+// MARK: - 7. Optional Cross-Platform Golden Vectors & Real v2 Pack Verification
 
 if CommandLine.arguments.count >= 2 {
+    let fixtureArg = CommandLine.arguments[1]
     func fixture(_ name: String) throws -> Data {
+        let dirURL = URL(fileURLWithPath: fixtureArg)
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: dirURL.path, isDirectory: &isDir), isDir.boolValue {
+            return try Data(contentsOf: dirURL.appendingPathComponent(name))
+        }
         let task = Process(), output = Pipe()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        task.arguments = ["show", CommandLine.arguments[1] + ":testdata/ime/" + name]
+        task.arguments = ["show", fixtureArg + ":testdata/ime/" + name]
         task.standardOutput = output
         try task.run()
         let data = output.fileHandleForReading.readDataToEndOfFile()
@@ -331,8 +337,13 @@ if CommandLine.arguments.count >= 2 {
         return data
     }
     let bytes = try fixture("base-sample.pack")
-    let go = try PinyinDecoder(base: MPYFile(data: bytes, personal: false),
-                               personal: MPYFile(data: fixture("personal-sample.pack")))
+    let baseGolden = try MPYFile(data: bytes, personal: false)
+    let personalGolden = try MPYFile(data: fixture("personal-sample.pack"))
+    let enGolden = try MPYFile(data: fixture("base-en-sample.pack"), personal: false)
+    let domainGoldenBytes = try fixture("domain-tech-sample.pack")
+    let domainGolden = try MPYFile(data: domainGoldenBytes, personal: false)
+    let assocGolden = try AssocPack(data: fixture("assoc-sample.pack"))
+    let go = PinyinDecoder(base: baseGolden, personal: personalGolden)
     try check(MPYFile(data: fixture("personal-empty.pack")).words == 0)
     let spec = try JSONSerialization.jsonObject(with: fixture("vectors.json")) as! [String: Any]
     for (key, expected) in spec["decode"] as! [String: [[String: Any]]] {
@@ -343,6 +354,22 @@ if CommandLine.arguments.count >= 2 {
             check(value.consumed == want["Consumed"] as? Int && value.generation == want["Generation"] as? Int)
         }
     }
+    // Verify Go-generated MPA1 sidecar golden vector
+    let assocSpec = spec["assocNext"] as! [String: [[String: Any]]]
+    for (src, expected) in assocSpec {
+        let actual = try assocGolden.next(src, limit: 5)
+        check(actual.count == expected.count)
+        for (got, want) in zip(actual, expected) {
+            check(got.text == want["Target"] as? String && got.weight == want["Weight"] as? Int)
+        }
+    }
+    // Verify multi-pack overlay golden vectors
+    let multiGolden = PinyinDecoder(base: baseGolden, personal: personalGolden, english: enGolden, assoc: assocGolden, domains: [domainGolden])
+    try check(multiGolden.next("北京", generation: 42).first?.text == "天气")
+    try check(multiGolden.decode("guangkejiao").first?.text == "光刻胶")
+    try check(multiGolden.decode("nihaogithub").first?.text == "泥好GitHub")
+    try check(multiGolden.decodeEnglish("gith").first == "GitHub")
+    try check(multiGolden.decodeEnglish("githbu").first == "GitHub")
     for (field, offset) in spec["corruptXor255ThenRehashExceptSha"] as! [String: Int] {
         var bad = bytes
         bad[offset] ^= 255
@@ -350,23 +377,89 @@ if CommandLine.arguments.count >= 2 {
         check((try? MPYFile(data: bad, personal: false)) == nil)
     }
     let ops = spec["applyIMEPack"] as! [[String: Any]]
-    let store = IMEPackStore(root: nil, keychain: MemoryEnvelope())
-    _ = try store.call(ops[0])
-    _ = try store.call(ops[1])
+    check(ops.count == 4)
+    let goldenDomainsDir = FileManager.default.temporaryDirectory.appendingPathComponent("golden-domains-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: goldenDomainsDir) }
+    let store = IMEPackStore(root: nil, keychain: MemoryEnvelope(), manifestKeychain: MemoryEnvelope(), domainsRoot: goldenDomainsDir)
+    _ = try store.call(ops[0]) // select
+    _ = try store.call(ops[1]) // recommend
+    let recPacks = store.recommendedPacks()
+    check(recPacks.count == 1 && recPacks[0].id == "tech-semi-ee" && recPacks[0].rev == "1" && recPacks[0].bytes == domainGoldenBytes.count)
+    _ = try store.installDomainPack(id: recPacks[0].id, expectedSHA: recPacks[0].sha, expectedBytes: recPacks[0].bytes, data: domainGoldenBytes)
+    check(store.installedDomainSHA(for: recPacks[0].id) == recPacks[0].sha)
+    _ = try store.call(ops[2]) // install
     try check(NSDictionary(dictionary: store.call(nil)).isEqual(to: spec["imePackState"] as! [String: Any]))
-    _ = try store.call(ops[2])
-    check((try? store.call(ops[1])) == nil)
-    print("M1 binary and JSON vectors passed")
+    _ = try store.call(ops[3]) // remove
+    check((try? store.call(ops[2])) == nil)
+    print("Go golden binary (MPY1 + MPA1 + domain) and JSON vectors passed")
 }
 
 if CommandLine.arguments.count > 2 {
-    let file = URL(fileURLWithPath: CommandLine.arguments[2])
-    let production = try PinyinDecoder(base: MPYFile(url: file, personal: false), personal: nil)
-    for (key, expected) in [("nihao", "你好"), ("beijing", "北京"), ("bei'jing", "北京"),
-                            ("bjdx", "北京大学"), ("beijingdaxue", "北京大学"), ("jintiantianqi", "今天天气")] {
-        let first = try production.decode(key).first
-        print(key, first?.text ?? "")
-        check(first?.text == expected && first?.consumed == key.utf8.count)
+    let target = URL(fileURLWithPath: CommandLine.arguments[2])
+    var isDir: ObjCBool = false
+    FileManager.default.fileExists(atPath: target.path, isDirectory: &isDir)
+    if isDir.boolValue {
+        let baseURL = target.appendingPathComponent("base-zh.pack")
+        let enURL = target.appendingPathComponent("base-en.pack")
+        let assocURL = target.appendingPathComponent("assoc-zh.pack")
+        let aiURL = target.appendingPathComponent("pack-tech-ai-dev.pack")
+        let semiURL = target.appendingPathComponent("pack-tech-semi-ee.pack")
+        let prodBase = try MPYFile(url: baseURL, personal: false, bundled: false)
+        let prodEn = try MPYFile(url: enURL, personal: false, bundled: false)
+        let prodAssoc = try AssocPack(url: assocURL, bundled: false)
+        let prodAI = try MPYFile(url: aiURL, personal: false, bundled: false)
+        let prodSemi = try MPYFile(url: semiURL, personal: false, bundled: false)
+        check(prodBase.words == 309784)
+        check(prodEn.words == 72373)
+        check(prodAssoc.edges == 360000)
+
+        // Verify MPA1 real assoc-zh.pack collocations
+        for (src, expected) in [("今天", ["天气", "晚上", "下午"]),
+                                ("微信", ["群", "支付", "好友"]),
+                                ("手机", ["号", "屏幕", "电量"])] {
+            let links = try prodAssoc.next(src, limit: 5).map { $0.text }
+            print("assoc \(src) -> \(links)")
+            for want in expected {
+                check(links.contains(want))
+            }
+        }
+
+        // Verify real v2 bilingual + tech domain packs decoding
+        let production = PinyinDecoder(base: prodBase, personal: nil, english: prodEn, assoc: prodAssoc, domains: [prodAI, prodSemi])
+        for (key, expected) in [("nihao", "你好"), ("bjdx", "北京大学"), ("bei'jing", "北京"),
+                                ("weixin", "微信"), ("guangkejiao", "光刻胶"), ("liupian", "流片"),
+                                ("aimoxing", "AI模型"), ("cowos", "CoWoS"), ("hbm", "HBM"),
+                                ("github", "GitHub"), ("dizhishipei", "低秩适配"), ("quoudianrong", "去耦电容")] {
+            let choices = try production.decode(key, limit: 16)
+            let hitIndex = choices.firstIndex { $0.text == expected && $0.consumed == key.utf8.count }
+            print("decode \(key) -> top=\(choices.prefix(3).map { $0.text }) hit=\(hitIndex.map { "#\($0 + 1)" } ?? "MISS")")
+            check(hitIndex != nil && hitIndex! < 5)
+        }
+
+        // Verify real domains-manifest.json round-trips through op: "recommend" + installDomainPack
+        let manifestURL = target.appendingPathComponent("domains-manifest.json")
+        let manifestObj = try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as! [String: Any]
+        let prodDomainsDir = FileManager.default.temporaryDirectory.appendingPathComponent("prod-domains-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: prodDomainsDir) }
+        let prodStore = IMEPackStore(root: nil, keychain: MemoryEnvelope(), manifestKeychain: MemoryEnvelope(), domainsRoot: prodDomainsDir)
+        let srcID = String(repeating: "f", count: 32)
+        _ = try prodStore.call(["op": "select", "source": srcID, "epoch": "1"])
+        _ = try prodStore.call(["op": "recommend", "source": srcID, "epoch": "1", "packs": manifestObj["packs"]!])
+        for rec in prodStore.recommendedPacks() {
+            let packData = try Data(contentsOf: target.appendingPathComponent("pack-\(rec.id).pack"))
+            _ = try prodStore.installDomainPack(id: rec.id, expectedSHA: rec.sha, expectedBytes: rec.bytes, data: packData)
+            check(prodStore.installedDomainSHA(for: rec.id) == rec.sha)
+        }
+        check(prodStore.installedDomainURLs().count == 2)
+        print("Real v2 bilingual + assoc + tech domain packs verified")
+    } else {
+        let production = try PinyinDecoder(base: MPYFile(url: target, personal: false), personal: nil)
+        for (key, expected) in [("nihao", "你好"), ("beijing", "北京"), ("bei'jing", "北京"),
+                                ("bjdx", "北京大学"), ("beijingdaxue", "北京大学"), ("jintiantianqi", "今天天气")] {
+            let first = try production.decode(key).first
+            print(key, first?.text ?? "")
+            check(first?.text == expected && first?.consumed == key.utf8.count)
+        }
     }
 }
 
@@ -429,45 +522,61 @@ for root in [nil, scratch] {
     check((try? store.call(empty)) == nil)
     try check(store.snapshot() == nil)
 
-    // Test op: "recommend" + SHA-256 verified atomic domain pack install + pruning
+    // Test op: "recommend" (matching Go wire contract) + whole-file SHA-256 verified atomic domain pack install + pruning
+    _ = try store.call(["op": "select", "source": source, "epoch": "3"])
     let chipData = pack([("光刻机", "guangkeji", "gkj", 500)], personal: false)
     let aiData = pack([("大模型", "damoxing", "dmx", 500)], personal: false)
     let chipSHA = Data(SHA256.hash(data: chipData)).map { String(format: "%02x", $0) }.joined()
     let aiSHA = Data(SHA256.hash(data: aiData)).map { String(format: "%02x", $0) }.joined()
+    let chipHeaderSHA = try MPYFile(data: chipData, personal: false).sha
+    check(chipSHA != chipHeaderSHA)
 
-    let recReply = try store.call([
+    // Reject stale epoch or wrong source on recommend
+    check((try? store.call(["op": "recommend", "source": source, "epoch": "2", "packs": []])) == nil)
+
+    _ = try store.call([
         "op": "recommend",
+        "source": source,
+        "epoch": "3",
         "packs": [
-            ["id": "semiconductor", "version": 1, "sha256": chipSHA, "bytes": chipData.count, "url": "/api/ime/domains/semiconductor.pack", "name": "芯片电子"],
-            ["id": "ai-dev", "version": 2, "sha256": aiSHA, "bytes": aiData.count, "url": "https://example.com/ai-dev.pack"]
+            ["id": "tech-semi-ee", "rev": "1", "sha": chipSHA, "bytes": chipData.count, "url": "https://example.com/pack-tech-semi-ee.pack"],
+            ["id": "tech-ai-dev", "rev": "2", "sha": aiSHA, "bytes": aiData.count, "url": "https://example.com/pack-tech-ai-dev.pack"]
         ]
     ])
-    check(recReply["recommended"] as? Int == 2)
     let recs = store.recommendedPacks()
-    check(recs.count == 2 && recs[0].id == "semiconductor" && recs[1].id == "ai-dev")
-    // Reject bad SHA or > 4 packs
-    check((try? store.call(["op": "recommend", "packs": [
-        ["id": "bad!", "version": 1, "sha256": chipSHA, "bytes": chipData.count, "url": "/a"]
+    check(recs.count == 2 && recs[0].id == "tech-semi-ee" && recs[0].rev == "1" && recs[1].id == "tech-ai-dev" && recs[1].rev == "2")
+    // Reject bad ID, numeric rev, non-https URL, or > 4 packs
+    check((try? store.call(["op": "recommend", "source": source, "epoch": "3", "packs": [
+        ["id": "bad!", "rev": "1", "sha": chipSHA, "bytes": chipData.count, "url": "https://example.com/a.pack"]
     ]])) == nil)
-    check((try? store.call(["op": "recommend", "packs": (1...5).map { i in
-        ["id": "p\(i)", "version": 1, "sha256": chipSHA, "bytes": chipData.count, "url": "/p\(i)"]
+    check((try? store.call(["op": "recommend", "source": source, "epoch": "3", "packs": [
+        ["id": "tech-semi-ee", "rev": 1, "sha": chipSHA, "bytes": chipData.count, "url": "https://example.com/a.pack"]
+    ]])) == nil)
+    check((try? store.call(["op": "recommend", "source": source, "epoch": "3", "packs": [
+        ["id": "tech-semi-ee", "rev": "1", "sha": chipSHA, "bytes": chipData.count, "url": "http://example.com/a.pack"]
+    ]])) == nil)
+    check((try? store.call(["op": "recommend", "source": source, "epoch": "3", "packs": (1...5).map { i in
+        ["id": "p\(i)", "rev": "1", "sha": chipSHA, "bytes": chipData.count, "url": "https://example.com/p\(i).pack"]
     }])) == nil)
 
-    // Reject tampered SHA on installDomainPack
-    check((try? store.installDomainPack(id: "semiconductor", expectedSHA: aiSHA, data: chipData)) == nil)
-    _ = try store.installDomainPack(id: "semiconductor", expectedSHA: chipSHA, data: chipData)
-    _ = try store.installDomainPack(id: "ai-dev", expectedSHA: aiSHA, data: aiData)
-    check(store.installedDomainSHA(for: "semiconductor") == chipSHA)
-    check(store.installedDomainURLs().map { $0.deletingPathExtension().lastPathComponent } == ["semiconductor", "ai-dev"])
+    // Reject tampered SHA or header-only SHA on installDomainPack
+    check((try? store.installDomainPack(id: "tech-semi-ee", expectedSHA: aiSHA, expectedBytes: chipData.count, data: chipData)) == nil)
+    check((try? store.installDomainPack(id: "tech-semi-ee", expectedSHA: chipHeaderSHA, expectedBytes: chipData.count, data: chipData)) == nil)
+    _ = try store.installDomainPack(id: "tech-semi-ee", expectedSHA: chipSHA, expectedBytes: chipData.count, data: chipData)
+    _ = try store.installDomainPack(id: "tech-ai-dev", expectedSHA: aiSHA, expectedBytes: aiData.count, data: aiData)
+    check(store.installedDomainSHA(for: "tech-semi-ee") == chipSHA)
+    check(store.installedDomainURLs().map { $0.deletingPathExtension().lastPathComponent } == ["tech-semi-ee", "tech-ai-dev"])
 
     // Updating recommendations prunes obsolete packs
     _ = try store.call([
         "op": "recommend",
+        "source": source,
+        "epoch": "3",
         "packs": [
-            ["id": "ai-dev", "version": 2, "sha256": aiSHA, "bytes": aiData.count, "url": "https://example.com/ai-dev.pack"]
+            ["id": "tech-ai-dev", "rev": "2", "sha": aiSHA, "bytes": aiData.count, "url": "https://example.com/pack-tech-ai-dev.pack"]
         ]
     ])
-    check(store.installedDomainURLs().map { $0.deletingPathExtension().lastPathComponent } == ["ai-dev"])
-    check(store.installedDomainSHA(for: "semiconductor") == nil)
+    check(store.installedDomainURLs().map { $0.deletingPathExtension().lastPathComponent } == ["tech-ai-dev"])
+    check(store.installedDomainSHA(for: "tech-semi-ee") == nil)
 }
 print("File and simulated Keychain install, rollback, limit, removal and free-account domain packs passed")
