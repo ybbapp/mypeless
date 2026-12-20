@@ -7,7 +7,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
-// Compile with Pinyin*.kt and IMEPackStore.kt, then pass the M1 testdata/ime directory.
+// Compile with Pinyin{Pack,Decoder,Session}.kt and IMEPackStore.kt, then pass the M1 testdata/ime directory.
 private fun ByteArray.rehash(): ByteArray {
     fill(0, 64, 96)
     MessageDigest.getInstance("SHA-256").digest(this).copyInto(this, 64)
@@ -78,6 +78,18 @@ private fun events(decoder: PinyinDecoder) {
     check(s.preview == "北jing")
     s.returnKey()
     check(writes.single() == "北jing")
+    type("bei'jing")
+    s.choose(s.visible.last())
+    query()
+    s.type(" ")
+    check(writes.last() == "北京" && writes.size == 2)
+    query()
+    check(s.visible.isEmpty()) // The last confirmed word was 京.
+    type("beijing")
+    s.type(" ")
+    query()
+    s.backspace()
+    check(writes.last() == "DEL" && s.visible.isEmpty())
     type("ceshi")
     repeat(10) { s.turn(1) }
     check(s.page == 6 && !s.more)
@@ -102,6 +114,9 @@ private fun events(decoder: PinyinDecoder) {
     s.type("。")
     check(writes.takeLast(2) == listOf("泥好", "。"))
     type("nh")
+    ok = false
+    check(!s.settle() && s.composing && !s.toggle())
+    ok = true
     check(s.settle() && writes.last() == "泥好")
     type("ni")
     check(s.toggle() && writes.last() == "你")
@@ -127,6 +142,11 @@ private fun events(decoder: PinyinDecoder) {
     check(overflow && s.raw.length == 64)
     s.type(" ")
     check(writes.last() == "z".repeat(64))
+    type("bei'jing")
+    s.choose(s.visible.last())
+    val count = writes.size
+    s.reset()
+    check(s.preview.isEmpty() && s.previous.isEmpty() && writes.size == count)
     s.reset(true)
     s.type("X")
     check(!s.toggle() && !s.beginVoice() && !s.composing && writes.last() == "X")
@@ -157,6 +177,26 @@ fun main(args: Array<String>) {
     val block = decoder.decode("ceshi", 42)
     check(block.size == 32 && block.first().text == "测试511")
     val bytes = baseFile.readBytes()
+    val offsetFile = Files.createTempFile("apk-asset", ".bin").toFile()
+    try {
+        offsetFile.writeBytes(ByteArray(123) + bytes + ByteArray(13))
+        offsetFile.inputStream().use {
+            val mapped = PinyinPack.map(it.channel, 123, bytes.size.toLong(), false)
+            check(mapped.sha == base.sha)
+            rejected { PinyinPack.map(it.channel, 150, bytes.size.toLong(), false) }
+        }
+    } finally {
+        offsetFile.delete()
+    }
+    // Disable the whole-word reading while preserving the fixture's index order.
+    val split = bytes.clone()
+    val key = "beijingdaxue".encodeToByteArray()
+    val position = split.indices.first { i -> key.indices.all { split[i + it] == key[it] } }
+    split[position + key.lastIndex] = 'f'.code.toByte()
+    val splitBase = PinyinPack(ByteBuffer.wrap(split.rehash()), false)
+    check(splitBase.lookup("beijingdaxue", false).exact.isEmpty())
+    val sentence = PinyinDecoder(splitBase, null).decode("beijingdaxue", 42).first()
+    check(sentence.text == "北京大学" && sentence.last == "大学" && sentence.consumed == 12)
     for (offset in listOf(8, 21356, 102, 96, 120, 27, 40, 65, 29872)) {
         val bad = bytes.clone()
         bad[offset] = bad[offset].toInt().inv().toByte()
@@ -173,6 +213,13 @@ fun main(args: Array<String>) {
         storage(temp, personal, empty)
     } finally {
         temp.deleteRecursively()
+    }
+    if (args.size > 1) {
+        val production = PinyinDecoder(PinyinPack.open(File(args[1]), false), null)
+        for ((key, value) in mapOf("nihao" to "你好", "bjdx" to "北京大学", "beijing" to "北京")) {
+            check(production.decode(key, 1).any { it.text == value }) { key }
+        }
+        println("Full dictionary checks passed")
     }
     println("MPY1, decoder, session and storage checks passed")
 }

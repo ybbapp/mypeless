@@ -43,7 +43,10 @@ internal class PinyinSession(private val commit: (String) -> Boolean, private va
     }
 
     fun accept(ticket: Long, values: List<Candidate>) {
-        if (ticket == generation && chinese && !voice && values.all { it.generation == ticket }) choices = values
+        if (ticket == generation && chinese && !voice && values.all { it.generation == ticket }) {
+            choices = values
+            turn(0)
+        }
     }
 
     fun turn(delta: Int) {

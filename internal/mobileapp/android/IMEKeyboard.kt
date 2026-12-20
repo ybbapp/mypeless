@@ -11,7 +11,6 @@ import android.text.InputType
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
-import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -38,7 +37,7 @@ internal class IMEKeyboard(private val ime: MypelessIME) : LinearLayout(ime) {
     private var repeatCount = 0
     private val repeatDelete = object : Runnable {
         override fun run() {
-            ime.sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+            ime.input.backspace()
             repeatCount++
             postDelayed(this, if (repeatCount > 10) 38L else 85L)
         }
@@ -47,12 +46,15 @@ internal class IMEKeyboard(private val ime: MypelessIME) : LinearLayout(ime) {
     val toolbar = LinearLayout(ime)
     val body = LinearLayout(ime).apply { orientation = VERTICAL }
 
+    val candidates = CandidateBar(this, ime)
+
     init {
         orientation = VERTICAL
         layoutDirection = View.LAYOUT_DIRECTION_LTR
         setBackgroundColor(Color.parseColor(if (dark) "#1D2027" else "#E8EDF4"))
         setPadding(dp(3), dp(3), dp(3), dp(5))
         addView(toolbar, -1, unitHeight)
+        addView(candidates, -1, LayoutParams.WRAP_CONTENT)
         addView(body, -1, unitHeight * 4)
     }
 
@@ -98,14 +100,18 @@ internal class IMEKeyboard(private val ime: MypelessIME) : LinearLayout(ime) {
         lastShift = 0L
     }
 
+    fun renderCandidates() = candidates.render(ime.input.session, page == Page.LETTERS)
+
     fun clearBody() {
         removeCallbacks(repeatDelete)
         body.removeAllViews()
     }
 
     private fun changePage(target: Page) {
-        page = target
-        typing()
+        ime.input.settle {
+            page = target
+            typing()
+        }
     }
 
     private fun toggleShift() {
@@ -117,7 +123,7 @@ internal class IMEKeyboard(private val ime: MypelessIME) : LinearLayout(ime) {
     }
 
     private fun type(text: String) {
-        ime.currentInputConnection?.commitText(text, 1)
+        ime.input.type(text)
         if (shift && !locked) {
             shift = false
             typing()
@@ -125,7 +131,7 @@ internal class IMEKeyboard(private val ime: MypelessIME) : LinearLayout(ime) {
     }
 
     private fun backspace(row: LinearLayout) {
-        val key = key(row, "⌫", 1.5f) { ime.sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL) }
+        val key = key(row, "⌫", 1.5f) { ime.input.backspace() }
         key.contentDescription = "退格"
         key.setOnLongClickListener {
             repeatCount = 0
@@ -143,6 +149,8 @@ internal class IMEKeyboard(private val ime: MypelessIME) : LinearLayout(ime) {
     fun typing() {
         clearBody()
         val letters = page == Page.LETTERS
+        val chinese = letters && ime.input.session.chinese
+        candidates.render(ime.input.session, letters)
         page.rows.forEachIndexed { index, characters ->
             val line = row()
             if (letters && index == 1) {
@@ -151,8 +159,12 @@ internal class IMEKeyboard(private val ime: MypelessIME) : LinearLayout(ime) {
             }
             if (index == 2) {
                 when (page) {
-                    Page.LETTERS -> key(line, if (locked) "⇪" else "⇧", 1.5f, highlighted = shift) { toggleShift() }
-                        .contentDescription = "大写，双击锁定"
+                    Page.LETTERS -> if (chinese) {
+                        key(line, "'", 1.5f) { type("'") }.contentDescription = "隔音符"
+                    } else {
+                        key(line, if (locked) "⇪" else "⇧", 1.5f, highlighted = shift) { toggleShift() }
+                            .contentDescription = "大写，双击锁定"
+                    }
                     Page.NUMBERS -> key(line, "#+=", 1.5f) { changePage(Page.SYMBOLS) }
                     Page.SYMBOLS -> key(line, "123", 1.5f) { changePage(Page.NUMBERS) }
                 }
@@ -167,14 +179,26 @@ internal class IMEKeyboard(private val ime: MypelessIME) : LinearLayout(ime) {
         key(bottom, if (letters) "123" else "ABC", 1.5f) {
             changePage(if (letters) Page.NUMBERS else Page.LETTERS)
         }
+        if (letters && !ime.input.session.secure) {
+            key(bottom, if (chinese) "中" else "英", 1.1f) {
+                ime.input.toggle {
+                    shift = false
+                    locked = false
+                    typing()
+                }
+            }
+        }
         key(bottom, "切换", 1.4f) {
+            ime.input.cancel()
             if (Build.VERSION.SDK_INT < 28 || !ime.switchToNextInputMethod(false)) {
                 ime.getSystemService(InputMethodManager::class.java)?.showInputMethodPicker()
             }
         }
-        key(bottom, ",", control = false) { type(",") }
+        val comma = if (chinese) "，" else ","
+        val period = if (chinese) "。" else "."
+        key(bottom, comma, control = false) { type(comma) }
         key(bottom, "空格", 3.3f, control = false) { type(" ") }.textSize = 14f
-        key(bottom, ".", control = false) { type(".") }
+        key(bottom, period, control = false) { type(period) }
         val options = ime.currentInputEditorInfo?.imeOptions ?: 0
         val action = if (options and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0) 0 else options and EditorInfo.IME_MASK_ACTION
         val title = when (action) {
@@ -187,7 +211,7 @@ internal class IMEKeyboard(private val ime: MypelessIME) : LinearLayout(ime) {
             else -> "换行"
         }
         key(bottom, title, 1.8f, highlighted = true) {
-            if (!ime.sendDefaultEditorAction(true)) ime.sendKeyChar('\n')
+            ime.input.returnKey()
         }
     }
 }

@@ -20,6 +20,12 @@ import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
 class MypelessIME : InputMethodService() {
+    internal val input: PinyinInput = PinyinInput(this) {
+        if (::keyboard.isInitialized) {
+            if (voiceVisible || hostsVisible) keyboard.candidates.visibility = View.GONE
+            else keyboard.renderCandidates()
+        }
+    }
     private val main = Handler(Looper.getMainLooper())
     private val probes = Executors.newFixedThreadPool(8)
     private val prefs by lazy { getSharedPreferences("mypeless_ime_config", MODE_PRIVATE) }
@@ -51,6 +57,24 @@ class MypelessIME : InputMethodService() {
         return keyboard
     }
 
+    override fun onStartInput(info: EditorInfo, restarting: Boolean) {
+        super.onStartInput(info, restarting)
+        clearSession()
+        input.start(info, password(info))
+    }
+
+    override fun onUpdateSelection(oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int,
+                                   candidatesStart: Int, candidatesEnd: Int) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        input.selection(newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+    }
+
+    override fun onFinishInput() {
+        input.finish()
+        clearSession()
+        super.onFinishInput()
+    }
+
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         keyboard.reset(info)
@@ -61,6 +85,7 @@ class MypelessIME : InputMethodService() {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         scan++
+        input.cancel()
         clearSession()
         if (::keyboard.isInitialized) keyboard.clearBody()
         super.onFinishInputView(finishingInput)
@@ -69,6 +94,7 @@ class MypelessIME : InputMethodService() {
     override fun onDestroy() {
         scan++
         clearSession()
+        input.destroy()
         probes.shutdownNow()
         super.onDestroy()
     }
@@ -130,15 +156,16 @@ class MypelessIME : InputMethodService() {
         hostButton.isEnabled = !busy && result.isEmpty()
         key(toolbar, if (voiceVisible || hostsVisible) "键盘" else "粘贴") {
             if (voiceVisible || hostsVisible) typing()
-            else currentInputConnection?.performContextMenuAction(android.R.id.paste)
+            else input.settle { currentInputConnection?.performContextMenuAction(android.R.id.paste) }
         }
-        key(toolbar, "润色") { submit(true) }.isEnabled = !busy
+        key(toolbar, "润色") { submit(true) }.isEnabled = !busy && !input.session.secure
         key(toolbar, if (listening) "停止" else "语音", highlighted = true) {
             if (listening) stop() else submit(false)
-        }.isEnabled = listening || (!busy && result.isEmpty())
+        }.isEnabled = !input.session.secure && (listening || !busy && result.isEmpty())
     }
 
     private fun typing() {
+        if (input.session.voice) input.cancel()
         clearSession()
         hostsVisible = false
         voiceVisible = false
@@ -153,6 +180,7 @@ class MypelessIME : InputMethodService() {
     }
 
     private fun hostList() {
+        keyboard.candidates.visibility = View.GONE
         hostsVisible = true
         voiceVisible = false
         toolbar()
@@ -184,6 +212,7 @@ class MypelessIME : InputMethodService() {
 
     private fun voice(message: String, text: String = result) {
         hostsVisible = false
+        keyboard.candidates.visibility = View.GONE
         voiceVisible = true
         toolbar()
         with(keyboard) {
@@ -227,6 +256,11 @@ class MypelessIME : InputMethodService() {
     }
 
     private fun submit(polish: Boolean) {
+        if (busy) return
+        input.voice { startVoice(polish) }
+    }
+
+    private fun startVoice(polish: Boolean) {
         if (busy) return
         val editor = currentInputEditorInfo ?: return
         if (password(editor)) return voice("密码框不支持远程输入")
