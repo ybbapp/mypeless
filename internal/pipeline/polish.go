@@ -194,6 +194,9 @@ func (c *Controller) resolvePolishStructured(ctx context.Context, target domain.
 		}
 	}
 
+	if out.ignoreGlobal {
+		out.globalInstructions = ""
+	}
 	out.glossary = c.promptGlossary()
 	if out.glossary != "" {
 		out.instructions = joinInstructions(out.instructions, out.glossary)
@@ -201,12 +204,9 @@ func (c *Controller) resolvePolishStructured(ctx context.Context, target domain.
 	return out
 }
 
-func (r resolvedPolish) polishRequest(text, language string, target domain.ActiveAppContext) domain.PolishRequest {
-	req := domain.PolishRequest{
-		Text:               text,
-		Language:           language,
+func (r resolvedPolish) activeInstructions() domain.PolishRequest {
+	return domain.PolishRequest{
 		Scene:              r.scene,
-		App:                target,
 		Instructions:       r.instructions,
 		GlobalInstructions: r.globalInstructions,
 		Glossary:           r.glossary,
@@ -216,6 +216,11 @@ func (r resolvedPolish) polishRequest(text, language string, target domain.Activ
 		IgnoreGlobal:       r.ignoreGlobal,
 		StructuredPrompt:   true,
 	}
+}
+
+func (r resolvedPolish) polishRequest(text, language string, target domain.ActiveAppContext) domain.PolishRequest {
+	req := r.activeInstructions()
+	req.Text, req.Language, req.App = text, language, target
 	sys, _ := scenes.BuildPolishPrompt(req)
 	req.PromptCacheKey = scenes.PromptCacheKey(sys)
 	return req

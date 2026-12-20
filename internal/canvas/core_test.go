@@ -845,3 +845,44 @@ func TestOrchestratorRecoversAfterTurnTimeout(t *testing.T) {
 		}
 	})
 }
+
+func TestFinalPassUsesWholeCurrentDraft(t *testing.T) {
+	doc := NewSubtitleDocument("final", nil)
+	turns := make(chan DeltaTurn, 2)
+	orch := NewOrchestrator(doc, func(context.Context, SessionInit) (DriverSession, error) {
+		return &scriptedFakeSession{run: func(_ context.Context, turn DeltaTurn, _ ToolCallHandler) (TurnMeta, error) {
+			turns <- turn
+			return TurnMeta{}, nil
+		}}, nil
+	})
+	defer orch.Close()
+	first := doc.AddDraft("原句", false)
+	orch.Enqueue(first.ID)
+	select {
+	case live := <-turns:
+		if live.Final {
+			t.Fatal("premature final")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("live turn missing")
+	}
+	doc.ApplyPatch(PatchRequest{Epoch: doc.Epoch(), Ops: []PatchOp{{Op: "replace", SegID: first.ID, DisplayText: strPtr("修正句")}}})
+	orch.BeginFinal()
+	last := doc.AddDraft("补充", false)
+	orch.Enqueue(last.ID)
+	if err := orch.Flush(t.Context(), time.Second); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case final := <-turns:
+		envelope := FormatDeltaEnvelope(final)
+		if !final.Final || len(final.Segments) != 2 || !strings.Contains(envelope, "修正句") || !strings.Contains(envelope, "补充") || strings.Contains(envelope, "原句") {
+			t.Fatal(envelope)
+		}
+	default:
+		t.Fatal("final batch missing")
+	}
+	if !strings.Contains(BaseInstructions(), "whole-draft") || !strings.Contains(BaseInstructions(), "subtitle_patch") {
+		t.Fatal("missing final protocol")
+	}
+}

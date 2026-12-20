@@ -280,6 +280,9 @@ func buildPolishSystemPrompt(req domain.PolishRequest) (string, map[string]bool)
 	if !req.StructuredPrompt && globalInst == "" {
 		globalInst = strings.TrimSpace(req.Instructions)
 	}
+	if req.IgnoreGlobal {
+		globalInst = ""
+	}
 	sys.WriteString("\n\n=== Global User Writing Instructions ===\n")
 	if globalInst != "" {
 		sys.WriteString(globalInst)
@@ -364,13 +367,37 @@ func appendContextBlock(usr *strings.Builder, mode string, req domain.PolishRequ
 	}
 	usr.WriteString("<context>\n")
 	fmt.Fprintf(usr, "Mode: %s\n", escapeTagData(mode))
+	appendActiveGuidance(usr, req, includedRules, sceneID)
+	if lang := sanitizeInline(req.Language); lang != "" {
+		fmt.Fprintf(usr, "Language hint: Keep or output the text in %s unless the dictation clearly switches languages.\n", escapeTagData(lang))
+	}
+	usr.WriteString("</context>\n\n")
+}
+
+// ToolGuidance expands the active rules inline because tool sessions do not
+// carry the single-shot scene catalog. Output formatting belongs to the tool.
+func ToolGuidance(req domain.PolishRequest) string {
+	var b strings.Builder
+	appendActiveGuidance(&b, req, nil, sanitizeInline(req.Scene.ID))
+	var lines []string
+	for _, line := range strings.Split(b.String(), "\n") {
+		rule := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "-"))
+		if strings.HasPrefix(strings.ToLower(rule), "output only ") || strings.HasPrefix(rule, "只输出纯正文") || strings.HasPrefix(rule, "只输出正文") {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
+}
+
+func appendActiveGuidance(usr *strings.Builder, req domain.PolishRequest, includedRules map[string]bool, sceneID string) {
 	fmt.Fprintf(usr, "Active scene: %s\n", escapeTagData(sceneID))
 	activeRuleID := sanitizeInline(req.ActiveRuleID)
 	if activeRuleID != "" {
 		fmt.Fprintf(usr, "Active rule: %s\n", escapeTagData(activeRuleID))
 	}
-	if lang := sanitizeInline(req.Language); lang != "" {
-		fmt.Fprintf(usr, "Language hint: Keep or output the text in %s unless the dictation clearly switches languages.\n", escapeTagData(lang))
+	if name := sanitizeInline(req.Scene.Name); name != "" {
+		fmt.Fprintf(usr, "Scene name: %s\n", escapeTagData(name))
 	}
 	if req.IgnoreGlobal {
 		usr.WriteString("Ignore global instructions: true\n")
@@ -380,7 +407,7 @@ func appendContextBlock(usr *strings.Builder, mode string, req domain.PolishRequ
 
 	// Overflow or ad-hoc custom scene/rule instructions not present in Tier 1.
 	var overflow []string
-	if _, isBuiltin := BuiltinByID(sceneID); !isBuiltin {
+	if builtin, ok := BuiltinByID(sceneID); includedRules == nil || !ok || builtin.Prompt != req.Scene.Prompt {
 		if !includedRules["scene:"+sceneID] && strings.TrimSpace(req.Scene.Prompt) != "" {
 			overflow = append(overflow, strings.TrimSpace(req.Scene.Prompt))
 		}
@@ -390,7 +417,7 @@ func appendContextBlock(usr *strings.Builder, mode string, req domain.PolishRequ
 			overflow = append(overflow, body)
 		}
 	}
-	if extra := strings.TrimSpace(req.ActiveRuleOverflow); extra != "" {
+	if extra := strings.TrimSpace(req.ActiveRuleOverflow); extra != "" && !slices.Contains(overflow, extra) {
 		overflow = append(overflow, extra)
 	}
 	if len(overflow) > 0 {
@@ -398,7 +425,6 @@ func appendContextBlock(usr *strings.Builder, mode string, req domain.PolishRequ
 		usr.WriteString(escapeTagData(strings.Join(overflow, "\n\n")))
 		usr.WriteByte('\n')
 	}
-	usr.WriteString("</context>\n\n")
 }
 
 func findRuleBody(rules []domain.PolishSceneRule, id string) string {

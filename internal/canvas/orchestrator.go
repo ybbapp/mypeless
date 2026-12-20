@@ -133,6 +133,7 @@ type Orchestrator struct {
 	inFlightIDs           map[string]bool
 	inFlight              bool
 	finalMode             bool
+	collectingFinal       bool
 	turnsRun              int
 	cumulativeInputTokens int64
 	lastInputTokens       int
@@ -150,7 +151,8 @@ type Orchestrator struct {
 // NewOrchestrator starts a single-flight coalescing orchestrator loop for doc.
 func NewOrchestrator(doc *SubtitleDocument, factory DriverFactory, opts ...OrchestratorOption) *Orchestrator {
 	o := &Orchestrator{
-		doc: doc, turnParent: context.Background(),
+		doc:             doc,
+		turnParent:      context.Background(),
 		factory:         factory,
 		turnTimeout:     defaultTurnTimeout,
 		now:             time.Now,
@@ -199,6 +201,14 @@ func (o *Orchestrator) Enqueue(segID string) {
 	o.signal()
 }
 
+// BeginFinal holds dispatch while the feed seals the last words. Flush then
+// schedules the complete draft, even if all live batches have already drained.
+func (o *Orchestrator) BeginFinal() {
+	o.mu.Lock()
+	o.collectingFinal = true
+	o.mu.Unlock()
+}
+
 // Flush marks the current queued batch as final and waits up to timeout for
 // all pending and in-flight work to settle. On timeout it interrupts the active
 // turn and returns gracefully without losing any text.
@@ -213,6 +223,17 @@ func (o *Orchestrator) Flush(ctx context.Context, timeout time.Duration) error {
 	if o.closed {
 		o.mu.Unlock()
 		return nil
+	}
+	if o.collectingFinal {
+		o.pending = nil
+		clear(o.pendingSet)
+		for _, seg := range o.doc.Snapshot().Segments {
+			if seg.State == domain.SegmentDraft || seg.State == domain.SegmentEdited {
+				o.pending = append(o.pending, seg.ID)
+				o.pendingSet[seg.ID] = true
+			}
+		}
+		o.collectingFinal = false
 	}
 	o.finalMode = true
 	o.mu.Unlock()
@@ -251,6 +272,8 @@ func (o *Orchestrator) Interrupt() error {
 	sess := o.session
 	o.pending = nil
 	clear(o.pendingSet)
+	o.collectingFinal = false
+	o.idle.Broadcast()
 	o.finalMode = false
 	status := o.statusSnapshotLocked(false, "", "")
 	o.mu.Unlock()
@@ -307,6 +330,8 @@ func (o *Orchestrator) ResetSession() {
 	sess := o.session
 	o.pending = nil
 	clear(o.pendingSet)
+	o.collectingFinal = false
+	o.idle.Broadcast()
 	o.finalMode = false
 	prevDriver := o.sessionDriver
 	prevModel := o.sessionModel
@@ -478,7 +503,7 @@ func (o *Orchestrator) drainBatch() ([]string, bool, bool) {
 	if o.closed {
 		return nil, false, true
 	}
-	if len(o.pending) == 0 {
+	if o.collectingFinal || len(o.pending) == 0 {
 		o.idle.Broadcast()
 		return nil, false, false
 	}

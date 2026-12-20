@@ -262,7 +262,6 @@ func TestCodexContextReuseAndResetPolicies(t *testing.T) {
 			t.Fatal(err)
 		}
 		emit("第一段测试内容。")
-		time.Sleep(50 * time.Millisecond)
 		if err := ctrl.StopRecording(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -282,7 +281,6 @@ func TestCodexContextReuseAndResetPolicies(t *testing.T) {
 			t.Fatal(err)
 		}
 		emit("第二段复用会话。")
-		time.Sleep(50 * time.Millisecond)
 		if err := ctrl.StopRecording(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -316,7 +314,6 @@ func TestCodexContextReuseAndResetPolicies(t *testing.T) {
 			t.Fatal(err)
 		}
 		emit("第三段全新会话。")
-		time.Sleep(50 * time.Millisecond)
 		if err := ctrl.StopRecording(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -331,7 +328,6 @@ func TestCodexContextReuseAndResetPolicies(t *testing.T) {
 			t.Fatal(err)
 		}
 		emit("第四段切换应用。")
-		time.Sleep(50 * time.Millisecond)
 		if err := ctrl.StopRecording(t.Context()); err != nil {
 			t.Fatal(err)
 		}

@@ -2,8 +2,6 @@ package pipeline
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -14,6 +12,7 @@ import (
 
 	"github.com/ybbapp/mypeless/internal/canvas"
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/scenes"
 )
 
 const (
@@ -28,8 +27,7 @@ type CanvasDriverProvider func(llmCfg domain.LLMConfig) canvas.DriverFactory
 type canvasContextKey struct {
 	bundleID  string
 	language  string
-	sceneID   string
-	vocabHash string
+	rulesHash string
 	llmKey    string
 }
 
@@ -107,33 +105,32 @@ func (c *Controller) canvasDriverFactoryFor(settings domain.Settings) canvas.Dri
 	return c.deps.CanvasDriverFactory
 }
 
-func (c *Controller) canvasVocabMatcher() (*canvas.VocabMatcher, string) {
-	if c.deps.Vocabulary == nil {
-		return canvas.NewVocabMatcher(nil), ""
+func (c *Controller) toolPromptInput(target domain.ActiveAppContext, settings domain.Settings) (canvas.PromptInput, *canvas.VocabMatcher) {
+	matcher := canvas.NewVocabMatcher(nil)
+	if c.deps.Vocabulary != nil {
+		matcher = canvas.NewVocabMatcher(c.deps.Vocabulary.Words())
 	}
-	words := c.deps.Vocabulary.Words()
-	matcher := canvas.NewVocabMatcher(words)
-	sorted := matcher.Words()
-	if len(sorted) == 0 {
-		return matcher, ""
-	}
-	h := sha256.New()
-	for _, w := range sorted {
-		h.Write([]byte(w))
-		h.Write([]byte{0})
-	}
-	return matcher, hex.EncodeToString(h.Sum(nil)[:8])
-}
-
-func (c *Controller) canvasPromptInput(target domain.ActiveAppContext, settings domain.Settings, vocabWords []string) (canvas.PromptInput, domain.Scene) {
+	vocabWords := matcher.Words()
 	resolved := c.resolvePolishStructured(context.Background(), target, settings)
+	req := resolved.activeInstructions()
+	guidance := scenes.ToolGuidance(req)
+	if req.Glossary != "" {
+		guidance = joinInstructions(guidance, req.Glossary)
+		var additional []string
+		for _, word := range vocabWords {
+			if !strings.Contains(req.Glossary, word) {
+				additional = append(additional, word)
+			}
+		}
+		vocabWords = additional
+	}
 	return canvas.PromptInput{
-		UserInstructions: resolved.globalInstructions,
+		UserInstructions: req.GlobalInstructions,
 		VocabWords:       vocabWords,
-		ScenePrompt:      resolved.instructions,
+		ScenePrompt:      guidance,
 		AppName:          target.AppName,
 		BundleID:         target.BundleID,
-	}, resolved.scene
+	}, matcher
 }
 
 func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession) bool {
@@ -145,15 +142,13 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 		return false
 	}
 
-	matcher, vocabHash := c.canvasVocabMatcher()
-	promptIn, scene := c.canvasPromptInput(rec.target, rec.settings, matcher.Words())
+	promptIn, matcher := c.toolPromptInput(rec.target, rec.settings)
 	ep := modelEndpoint(rec.settings.LLM)
 	llmKey := ep[0] + "|" + ep[1] + "|" + effectiveLLMModel(rec.settings.LLM) + "|" + strings.TrimSpace(rec.settings.LLM.ReasoningEffort)
 	key := canvasContextKey{
 		bundleID:  strings.TrimSpace(rec.target.BundleID),
 		language:  strings.TrimSpace(rec.settings.STT.Language),
-		sceneID:   strings.TrimSpace(scene.ID),
-		vocabHash: vocabHash,
+		rulesHash: scenes.PromptCacheKey(canvas.DeveloperInstructions(promptIn)),
 		llmKey:    llmKey,
 	}
 
@@ -421,6 +416,7 @@ func (cs *canvasSession) flushAndCommit(ctx context.Context, finalRaw string) (t
 	}
 	cs.stopTicker()
 
+	cs.orch.BeginFinal()
 	// Feed final STT transcript so any trailing words spoken right before release are included.
 	if strings.TrimSpace(finalRaw) != "" {
 		cs.feedMu.Lock()

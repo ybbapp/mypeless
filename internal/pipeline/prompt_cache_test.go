@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ybbapp/mypeless/internal/buffer"
+	"github.com/ybbapp/mypeless/internal/canvas"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/profile"
 	"github.com/ybbapp/mypeless/internal/scenes"
@@ -68,6 +70,26 @@ func TestPipelinePromptCachePrefixInvariance(t *testing.T) {
 		settings.DisablePolishFastPath = true
 		settings.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost/v1", Model: "gpt-test"}
 	})
+	// Both tool routes use the same active rules, with their own output protocol.
+	for _, tc := range []struct {
+		app, scene, style, rule string
+		global                  int
+	}{
+		{"Herdr", "code_comment", "Preserve commands", "直接输出简洁技术指令", 0},
+		{"飞书", "social_reply", "typing casually", "自然口语回复", 1},
+	} {
+		in, _ := ctrl.toolPromptInput(domain.ActiveAppContext{AppName: tc.app}, domain.DefaultSettings())
+		for _, dev := range []string{canvas.DeveloperInstructions(in), buffer.DeveloperInstructions(buffer.PromptInput{ScenePrompt: in.ScenePrompt, Instructions: in.UserInstructions, VocabWords: in.VocabWords})} {
+			for _, want := range []string{tc.scene, tc.style, tc.rule, "威伯→WebRTC", "Scene name:"} {
+				if !strings.Contains(dev, want) {
+					t.Fatalf("missing %q in %s", want, dev)
+				}
+			}
+			if strings.Count(dev, "保留原意和语气") != tc.global || strings.Count(dev, "Mypeless") != 1 || strings.Contains(dev, "Output ONLY") {
+				t.Fatal(dev)
+			}
+		}
+	}
 	// Seed chat history so PersonalStyleExamples is populated on Feishu social_reply.
 	if _, err := ctrl.deps.Store.CreateHistory(t.Context(), domain.HistoryEntry{
 		AppName:       "飞书",
@@ -117,13 +139,16 @@ func TestPipelinePromptCachePrefixInvariance(t *testing.T) {
 	if tokens := scenes.EstimateTokens(sys1); tokens < 1024 {
 		t.Fatalf("system prompt estimated tokens = %d (< 1024)", tokens)
 	}
-	for idx, s := range []string{sys2, sys3, sys4} {
+	for idx, s := range []string{sys3, sys4} {
 		if s != sys1 {
-			t.Fatalf("dictation #%d system prompt diverged from dictation #1", idx+2)
+			t.Fatalf("dictation #%d system prompt diverged from dictation #1", idx+3)
 		}
 	}
-	if req1.PromptCacheKey == "" || req1.PromptCacheKey != req2.PromptCacheKey || req2.PromptCacheKey != req3.PromptCacheKey || req3.PromptCacheKey != req4.PromptCacheKey {
+	if req1.PromptCacheKey == "" || req1.PromptCacheKey == req2.PromptCacheKey || req1.PromptCacheKey != req3.PromptCacheKey || req3.PromptCacheKey != req4.PromptCacheKey {
 		t.Fatalf("prompt_cache_key diverged across dictations: %q %q %q %q", req1.PromptCacheKey, req2.PromptCacheKey, req3.PromptCacheKey, req4.PromptCacheKey)
+	}
+	if strings.Contains(sys1, "保留原意和语气") || !strings.Contains(sys2, "保留原意和语气") {
+		t.Fatal("incorrect global inheritance")
 	}
 	if !strings.Contains(usr1, "Ignore global instructions: true") || !strings.Contains(usr1, "<selected_text>") {
 		t.Fatalf("expected ignore_global and selected_text in usr1: %s", usr1)
@@ -145,7 +170,7 @@ func TestPipelinePromptCachePrefixInvariance(t *testing.T) {
 		t.Fatal("explicit vocab.SetWord did not update system prompt and prompt_cache_key")
 	}
 
-	// Explicit polish.md edit MUST update system prompt and cache key.
+	// Changes to ignored instructions must not invalidate the workflow.
 	polishPath := filepath.Join(dir, "polish.md")
 	if err := os.WriteFile(polishPath, []byte("全新的全局润色规范：更加精炼。"), 0600); err != nil {
 		t.Fatal(err)
@@ -156,8 +181,8 @@ func TestPipelinePromptCachePrefixInvariance(t *testing.T) {
 	}
 	reqAfterPolish := runDictation(domain.ActiveAppContext{AppName: "Cursor", BundleID: "com.todesktop.230313mzl4w4u92"}, "", "测试修改全局文件后的缓存键变化", "zh")
 	sysAfterPolish, _ := scenes.BuildPolishPrompt(reqAfterPolish)
-	if sysAfterPolish == sysAfterVocab || reqAfterPolish.PromptCacheKey == reqAfterVocab.PromptCacheKey {
-		t.Fatal("editing polish.md did not update system prompt and prompt_cache_key")
+	if sysAfterPolish != sysAfterVocab || reqAfterPolish.PromptCacheKey != reqAfterVocab.PromptCacheKey {
+		t.Fatal("editing ignored polish.md changed system prompt and prompt_cache_key")
 	}
 }
 
@@ -281,4 +306,24 @@ func TestVocabularyBatchIdleTimerAndGracefulShutdown(t *testing.T) {
 			t.Fatal("unchanged dictation >= 12 runes should enqueue")
 		}
 	})
+}
+
+func TestToolRuleChangeInvalidatesReuse(t *testing.T) {
+	settings := domain.DefaultSettings()
+	app := domain.ActiveAppContext{AppName: "editor", BundleID: "same"}
+	c := NewController(Deps{})
+	keys := func(rule string) (string, string) {
+		settings.PolishInstructions = rule
+		in, _ := c.toolPromptInput(app, settings)
+		return scenes.PromptCacheKey(canvas.DeveloperInstructions(in)), buffer.DeveloperInstructions(buffer.PromptInput{ScenePrompt: in.ScenePrompt, Instructions: in.UserInstructions})
+	}
+	a, b := keys("简洁")
+	x, y := keys("分段")
+	if a == x || b == y {
+		t.Fatal("rule edit reused stale instructions")
+	}
+	custom := scenes.ToolGuidance(domain.PolishRequest{Scene: domain.Scene{ID: "custom", Name: "复盘", Prompt: "保留结论。\n只输出纯正文"}, ActiveRuleOverflow: "按日期排序"})
+	if !strings.Contains(custom, "保留结论") || !strings.Contains(custom, "按日期排序") || strings.Contains(custom, "只输出") {
+		t.Fatal(custom)
+	}
 }
