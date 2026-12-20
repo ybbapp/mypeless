@@ -12,6 +12,7 @@ type Decoder struct {
 	Base, Personal *Pack
 	Generation     uint64
 }
+
 type Candidate struct {
 	Text, Last         string
 	Consumed           int
@@ -21,10 +22,12 @@ type Candidate struct {
 	Pinned             bool
 	class, freq, bonus int
 }
+
 type item struct {
 	id    uint32
 	chunk []indexRow
 }
+
 type queue struct {
 	p     *Pack
 	items []item
@@ -43,6 +46,7 @@ func (p *Pack) bounds(kind int, key string) (int, int, int) {
 	}
 	return lower(key), lower(key + "\x00"), lower(key + "{")
 }
+
 func (p *Pack) top(kind, lo, hi, n int) []string {
 	list := p.indexes[kind]
 	q := &queue{p: p}
@@ -75,6 +79,7 @@ func (p *Pack) top(kind, lo, hi, n int) []string {
 	}
 	return out
 }
+
 func (p *Pack) find(text string) int {
 	if p != nil {
 		i, ok := slices.BinarySearchFunc(p.Words, text, func(w Word, s string) int { return strings.Compare(w.Text, s) })
@@ -84,6 +89,7 @@ func (p *Pack) find(text string) int {
 	}
 	return -1
 }
+
 func (d Decoder) Next(prev string, k int) []Edge {
 	id := d.Base.find(prev)
 	if id < 0 || k <= 0 {
@@ -92,6 +98,7 @@ func (d Decoder) Next(prev string, k int) []Edge {
 	links := d.Base.Words[id].Edges
 	return slices.Clone(links[:min(len(links), k, 16)])
 }
+
 func (d Decoder) weight(prev, next string) int {
 	id := d.Base.find(prev)
 	if id >= 0 {
@@ -103,6 +110,7 @@ func (d Decoder) weight(prev, next string) int {
 	}
 	return 0
 }
+
 func (d Decoder) candidate(text string, n, class int, prev string) Candidate {
 	c := Candidate{Text: text, Last: text, Consumed: n, Generation: d.Generation, BaseID: d.Base.find(text), PersonalID: d.Personal.find(text), class: class}
 	if c.BaseID >= 0 {
@@ -120,6 +128,7 @@ func (d Decoder) candidate(text string, n, class int, prev string) Candidate {
 	}
 	return c
 }
+
 func (d Decoder) matches(key, prev string, dag bool) ([]Candidate, bool) {
 	limit := 32
 	if dag {
@@ -167,6 +176,7 @@ func (d Decoder) matches(key, prev string, dag bool) ([]Candidate, bool) {
 	}
 	return out, prefix
 }
+
 func (d Decoder) Lookup(raw, prev string) []Candidate {
 	if !Letters(raw) {
 		return nil
@@ -181,9 +191,21 @@ type path struct {
 	back  *path
 }
 
-func order(a, b *path) int {
-	return cmp.Or(b.Score-a.Score, a.count-b.count, strings.Compare(a.Text, b.Text))
+// Materialize only winning paths and ties. Other paths keep a backpointer.
+func (p *path) output() string {
+	if p.count > 1 && p.Text == "" {
+		p.Text = p.back.output() + p.Last
+	}
+	return p.Text
 }
+
+func order(a, b *path) int {
+	if diff := cmp.Or(b.Score-a.Score, a.count-b.count); diff != 0 {
+		return diff
+	}
+	return cmp.Or(strings.Compare(a.output(), b.output()), strings.Compare(a.Last, b.Last))
+}
+
 func beam(paths map[string]*path) []*path {
 	var list []*path
 	for _, p := range paths {
@@ -192,6 +214,7 @@ func beam(paths map[string]*path) []*path {
 	slices.SortFunc(list, order)
 	return list[:min(len(list), 8)]
 }
+
 func (d Decoder) Decode(raw, prev string) []Candidate {
 	if len(raw) == 0 || len(raw) > 64 || !Letters(strings.ReplaceAll(raw, "'", "")) {
 		return nil
@@ -207,13 +230,13 @@ func (d Decoder) Decode(raw, prev string) []Candidate {
 		if len(states) == 0 {
 			continue
 		}
-		if raw[i] == 39 {
+		if raw[i] == '\'' {
 			for _, s := range states {
 				graph[i+1][s.Last] = s
 			}
 			continue
 		}
-		for j := i + 1; j <= len(raw) && raw[j-1] != 39; j++ {
+		for j := i + 1; j <= len(raw) && raw[j-1] != '\''; j++ {
 			words, ok := d.matches(raw[i:j], "", true)
 			if !ok {
 				break
@@ -224,7 +247,9 @@ func (d Decoder) Decode(raw, prev string) []Candidate {
 			for _, word := range words {
 				for _, s := range states {
 					next := &path{word, s.count + 1, s}
-					next.Text = s.Text + word.Text
+					if next.count > 1 {
+						next.Text = ""
+					}
 					next.Consumed = j
 					next.Score += s.Score + d.weight(s.Last, word.Text)
 					if old := graph[j][word.Text]; old == nil || order(next, old) < 0 {
@@ -255,6 +280,7 @@ func (d Decoder) Decode(raw, prev string) []Candidate {
 	}
 	if best := beam(graph[len(raw)]); len(best) > 0 && best[0].count > 0 {
 		c := best[0].Candidate
+		c.Text = best[0].output()
 		c.Consumed = len(raw)
 		add(c)
 	}
@@ -264,7 +290,7 @@ func (d Decoder) Decode(raw, prev string) []Candidate {
 	if longest > 0 {
 		for _, c := range d.Lookup(raw[:longest], prev) {
 			if c.class < 2 {
-				if raw[longest] == 39 {
+				if raw[longest] == '\'' {
 					c.Consumed++
 				}
 				add(c)

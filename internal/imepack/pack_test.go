@@ -19,6 +19,7 @@ func sample(text, key string, freq int) Word {
 	}
 	return Word{Text: text, Freq: freq, Readings: []Reading{r}}
 }
+
 func mustPack(t *testing.T, personal bool, rev uint64, words []Word) ([]byte, *Pack) {
 	t.Helper()
 	b, e := Encode(personal, rev, words)
@@ -31,6 +32,7 @@ func mustPack(t *testing.T, personal bool, rev uint64, words []Word) ([]byte, *P
 	}
 	return b, p
 }
+
 func golden(t *testing.T, name string, b []byte) {
 	t.Helper()
 	file := "../../testdata/ime/" + name
@@ -44,8 +46,19 @@ func golden(t *testing.T, name string, b []byte) {
 		t.Fatal(name, e)
 	}
 }
+
 func TestVectors(t *testing.T) {
-	words := []Word{sample("你", "ni", 300), sample("好", "hao", 200), sample("你好", "ni hao", 900), sample("北", "bei", 70), sample("京", "jing", 90), sample("北京", "bei jing", 700), sample("大学", "da xue", 500), sample("行", "xing", 10), sample("重庆", "zhong qing", 20), sample("泥好", "ni hao", 1), sample("北京大学", "bei jing da xue", 1500)}
+	words := []Word{sample("你", "ni", 300),
+		sample("好", "hao", 200),
+		sample("你好", "ni hao", 900),
+		sample("北", "bei", 70),
+		sample("京", "jing", 90),
+		sample("北京", "bei jing", 700),
+		sample("大学", "da xue", 500),
+		sample("行", "xing", 10),
+		sample("重庆", "zhong qing", 20),
+		sample("泥好", "ni hao", 1),
+		sample("北京大学", "bei jing da xue", 1500)}
 	words[5].Edges = []Edge{{"大学", 1024}}
 	words[7].Readings = append(words[7].Readings, Reading{"hang", "h"})
 	_, split := mustPack(t, false, 1, words[:10])
@@ -56,7 +69,9 @@ func TestVectors(t *testing.T) {
 		words = append(words, sample(fmt.Sprintf("测试%03d", i), "ce shi", i+1))
 	}
 	b, base := mustPack(t, false, 1, words)
-	personal := []Word{sample("重庆", "chong qing", 100), sample("Go语言", "go yu yan", 50), sample("泥好", "ni hao", 1)}
+	personal := []Word{sample("重庆", "chong qing", 100),
+		sample("Go语言", "go yu yan", 50),
+		sample("泥好", "ni hao", 1)}
 	personal[2].Pinned = true
 	p, private := mustPack(t, true, 1, personal)
 	empty, _ := mustPack(t, true, 2, nil)
@@ -101,13 +116,43 @@ func TestVectors(t *testing.T) {
 	if _, e := Parse(b[:len(b)-1]); e == nil {
 		t.Fatal("truncated")
 	}
+	indexStart := Header + 24*len(words) + 16*len(base.rows)
+	swapped := bytes.Clone(b)
+	for i := range 4 {
+		a := indexStart + i
+		swapped[a], swapped[a+8] = swapped[a+8], swapped[a]
+	}
+	clear(swapped[64:96])
+	swappedSum := sha256.Sum256(swapped)
+	copy(swapped[64:], swappedSum[:])
+	if _, err := Parse(swapped); err == nil {
+		t.Fatal("unordered index")
+	}
 	source := "0123456789abcdef0123456789abcdef"
 	sha := hex.EncodeToString(p[64:96])
 	frame := le.AppendUint32([]byte("IMEB"), 2)
 	frame = le.AppendUint32(frame, 0)
 	frame = append(frame, p...)
 	type obj = map[string]any
-	vectors := obj{"decode": results, "next": obj{"北京": d.Next("北京", 16)}, "baseOnly": obj{"nihao": "你好", "nh": "你好"}, "without北京大学": obj{"beijingdaxue": "北京大学", "last": "大学"}, "corruptXor255ThenRehashExceptSha": bad, "truncateBytes": 1, "rpc": []obj{{"type": "ime-meta", "id": 1, "format": 1, "base": 1}, {"type": "ime-info", "id": 1, "source": source, "format": 1, "base": 1, "rev": "1", "bytes": len(p), "sha": sha}, {"type": "ime-get", "id": 2, "source": source, "base": 1, "rev": "1", "sha": sha}, {"binaryBase64": base64.StdEncoding.EncodeToString(frame)}, {"type": "ime-end", "id": 2, "bytes": len(p), "sha": sha}, {"type": "ime-revoke", "id": 0, "source": source}}, "applyIMEPack": []obj{{"op": "select", "source": source, "epoch": "1"}, {"op": "install", "source": source, "epoch": "1", "base": 1, "rev": "1", "sha": sha, "data": base64.StdEncoding.EncodeToString(p)}, {"op": "remove", "source": source, "epoch": "2"}}, "imePackState": obj{"source": source, "epoch": "1", "rev": "1", "base": 1, "sha": sha}}
+	vectors := obj{
+		"decode":               results,
+		"swapUint32ThenRehash": []int{indexStart, indexStart + 8},
+		"editing": []obj{
+			{"keys": "ceshi", "pageSize": 5, "page": 1, "first": d.Decode("ceshi", "")[5].Text},
+			{"keys": "nihaobeijing", "select": "泥好", "consumed": 5, "remaining": "beijing", "backspace": "nihaobeijing"},
+		},
+		"next": obj{"北京": d.Next("北京", 16)}, "baseOnly": obj{"nihao": "你好", "nh": "你好"}, "without北京大学": obj{"beijingdaxue": "北京大学", "last": "大学"},
+		"corruptXor255ThenRehashExceptSha": bad, "truncateBytes": 1,
+		"rpc": []obj{{"type": "ime-meta", "id": 1, "format": 1, "base": 1},
+			{"type": "ime-info", "id": 1, "source": source, "format": 1, "base": 1, "rev": "1", "bytes": len(p), "sha": sha},
+			{"type": "ime-get", "id": 2, "source": source, "base": 1, "rev": "1", "sha": sha}, {"binaryBase64": base64.StdEncoding.EncodeToString(frame)},
+			{"type": "ime-end", "id": 2, "bytes": len(p), "sha": sha},
+			{"type": "ime-revoke", "id": 0, "source": source}},
+		"applyIMEPack": []obj{{"op": "select", "source": source, "epoch": "1"},
+			{"op": "install", "source": source, "epoch": "1", "base": 1, "rev": "1", "sha": sha, "data": base64.StdEncoding.EncodeToString(p)},
+			{"op": "remove", "source": source, "epoch": "2"}},
+		"imePackState": obj{"source": source, "epoch": "1", "rev": "1", "base": 1, "sha": sha},
+	}
 	data, _ := json.MarshalIndent(vectors, "", "  ")
 	golden(t, "vectors.json", append(data, 10))
 	sum := sha256.Sum256(b)

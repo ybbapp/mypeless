@@ -3,9 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
-	"github.com/ybbapp/mypeless/internal/imepack"
 	"testing"
 	"unicode/utf16"
+
+	"github.com/ybbapp/mypeless/internal/imepack"
 )
 
 func TestBuild(t *testing.T) {

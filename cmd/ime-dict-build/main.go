@@ -8,12 +8,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"github.com/ybbapp/mypeless/internal/imepack"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/ybbapp/mypeless/internal/imepack"
 )
 
 const vendorDir = "third_party/aosp-pinyinime"
@@ -34,6 +35,7 @@ func publish(dir, name string, data []byte) error {
 	}
 	return os.Rename(f.Name(), filepath.Join(dir, name))
 }
+
 func fetch(cache, input string) ([]byte, error) {
 	var lock struct{ URL, SHA256 string }
 	raw, err := os.ReadFile(filepath.Join(vendorDir, "lock.json"))
@@ -73,6 +75,7 @@ func fetch(cache, input string) ([]byte, error) {
 	}
 	return data, err
 }
+
 func run() error {
 	input := flag.String("input", "", "offline copy of the locked UTF-16 file")
 	only := flag.Bool("fetch", false, "only cache the source")
@@ -115,6 +118,10 @@ func run() error {
 	}
 	decoder := imepack.Decoder{Base: pack}
 	if *check {
+		if len(pack.Words) != 64406 || bytes.Count(files["readings.tsv"], []byte{'\n'}) != 65105 {
+			return errors.New("unexpected AOSP dictionary size")
+		}
+		fmt.Printf("%d words, 65105 rows, SHA-256 %s\n", len(pack.Words), digest(files["base-zh.pack"]))
 		for key, want := range map[string]string{"nihao": "你好", "bjdx": "北京大学", "beijing": "北京"} {
 			found := false
 			for _, c := range decoder.Lookup(key, "") {
@@ -140,6 +147,7 @@ func run() error {
 	}
 	return nil
 }
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, err)

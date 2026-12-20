@@ -7,10 +7,11 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
-	"golang.org/x/text/unicode/norm"
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -29,6 +30,7 @@ type Edge struct {
 	Target string
 	Weight int
 }
+
 type Word struct {
 	Text     string
 	Freq     int
@@ -36,10 +38,12 @@ type Word struct {
 	Readings []Reading
 	Edges    []Edge
 }
+
 type row struct {
 	word int
 	Reading
 }
+
 type indexRow struct{ ID, Best uint32 }
 type Pack struct {
 	Personal bool
@@ -48,6 +52,7 @@ type Pack struct {
 	rows     []row
 	indexes  [2][]indexRow
 }
+
 type wordRecord struct {
 	Off          uint32
 	Size, Flags  uint16
@@ -55,11 +60,13 @@ type wordRecord struct {
 	Count, Bonus uint16
 	Reserved     uint32
 }
+
 type readingRecord struct {
 	Word, Full, Short uint32
 	F, S              uint8
 	Reserved          uint16
 }
+
 type edgeRecord struct {
 	Target           uint32
 	Weight, Reserved uint16
@@ -68,6 +75,7 @@ type edgeRecord struct {
 func Letters(s string) bool {
 	return len(s) > 0 && len(s) <= 64 && strings.IndexFunc(s, func(c rune) bool { return c < 'a' || c > 'z' }) < 0
 }
+
 func Syllables(parts []string) (Reading, error) {
 	var short strings.Builder
 	for _, part := range parts {
@@ -82,6 +90,7 @@ func Syllables(parts []string) (Reading, error) {
 	}
 	return r, nil
 }
+
 func (p *Pack) bonus(id int) int {
 	if !p.Personal {
 		return 0
@@ -91,16 +100,19 @@ func (p *Pack) bonus(id int) int {
 	}
 	return 256
 }
+
 func (p *Pack) key(id uint32, kind int) string {
 	if kind == 0 {
 		return p.rows[id].Full
 	}
 	return p.rows[id].Short
 }
+
 func (p *Pack) priority(a, b uint32) int {
 	x, y := p.rows[a].word, p.rows[b].word
 	return cmp.Or(p.bonus(y)-p.bonus(x), p.Words[y].Freq-p.Words[x].Freq, x-y, cmp.Compare(a, b))
 }
+
 func (p *Pack) index(kind int) []indexRow {
 	list := make([]indexRow, len(p.rows))
 	for i := range list {
@@ -117,12 +129,30 @@ func (p *Pack) index(kind int) []indexRow {
 	}
 	return list
 }
+
+func (r Reading) valid() bool {
+	if !Letters(r.Full) || !Letters(r.Short) || r.Full[0] != r.Short[0] {
+		return false
+	}
+	// Every subsequent initial must occur in sequence after the first one.
+	full := r.Full[1:]
+	for i := 1; i < len(r.Short); i++ {
+		pos := strings.IndexByte(full, r.Short[i])
+		if pos < 0 {
+			return false
+		}
+		full = full[pos+1:]
+	}
+	return true
+}
+
 func lessEdge(a, b Edge) int { return cmp.Or(b.Weight-a.Weight, strings.Compare(a.Target, b.Target)) }
 func Encode(personal bool, rev uint64, words []Word) ([]byte, error) {
 	p := Pack{Personal: personal, Revision: rev, Words: slices.Clone(words)}
 	slices.SortFunc(p.Words, func(a, b Word) int { return strings.Compare(a.Text, b.Text) })
 	return p.marshal()
 }
+
 func (p *Pack) marshal() ([]byte, error) {
 	limit := MaxBase
 	if p.Personal {
@@ -138,7 +168,9 @@ func (p *Pack) marshal() ([]byte, error) {
 	var readings []readingRecord
 	add := func(s string) uint32 { off := len(pool); pool = append(pool, s...); return uint32(off) }
 	for i, w := range p.Words {
-		if len(w.Text) == 0 || len(w.Text) > 144 || !utf8.ValidString(w.Text) || !norm.NFC.IsNormalString(w.Text) || i > 0 && p.Words[i-1].Text >= w.Text || w.Freq < 1 || w.Freq > 2147483647 || !p.Personal && w.Pinned || len(w.Readings) == 0 || len(w.Edges) > 16 || p.Personal && len(w.Edges) > 0 {
+		if len(w.Text) == 0 || len(w.Text) > 144 || !utf8.ValidString(w.Text) || !norm.NFC.IsNormalString(w.Text) ||
+			i > 0 && p.Words[i-1].Text >= w.Text || w.Freq < 1 || w.Freq > 2147483647 ||
+			!p.Personal && w.Pinned || len(w.Readings) == 0 || len(w.Edges) > 16 || p.Personal && len(w.Edges) > 0 {
 			return nil, invalid
 		}
 		ids[w.Text] = uint32(i)
@@ -153,7 +185,7 @@ func (p *Pack) marshal() ([]byte, error) {
 			return cmp.Or(strings.Compare(a.Full, b.Full), strings.Compare(a.Short, b.Short))
 		})
 		for j, r := range keys {
-			if !Letters(r.Full) || !Letters(r.Short) || len(r.Short) > len(r.Full) || r.Short[0] != r.Full[0] || j > 0 && r == keys[j-1] {
+			if !r.valid() || j > 0 && r == keys[j-1] {
 				return nil, invalid
 			}
 			p.rows = append(p.rows, row{i, r})
@@ -208,6 +240,7 @@ func (p *Pack) marshal() ([]byte, error) {
 	copy(data[64:], sum[:])
 	return data, nil
 }
+
 func Parse(data []byte) (*Pack, error) {
 	if len(data) < Header || len(data) > MaxBase || string(data[:4]) != "MPY1" || data[6] > 1 || data[6] == 1 && len(data) > MaxPersonal {
 		return nil, invalid

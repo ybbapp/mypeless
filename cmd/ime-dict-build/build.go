@@ -7,14 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/ybbapp/mypeless/internal/imepack"
-	"golang.org/x/text/unicode/norm"
 	"math"
 	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/ybbapp/mypeless/internal/imepack"
+	"golang.org/x/text/unicode/norm"
 )
 
 type entry struct {
@@ -72,6 +73,7 @@ func parse(data []byte) ([]entry, error) {
 	})
 	return entries, nil
 }
+
 func dictionary(entries []entry, limit int) []imepack.Word {
 	var words []imepack.Word
 	for _, x := range entries {
@@ -150,6 +152,7 @@ func dictionary(entries []entry, limit int) []imepack.Word {
 	}
 	return words
 }
+
 func compile(data []byte) (map[string][]byte, error) {
 	entries, err := parse(data)
 	if err != nil {

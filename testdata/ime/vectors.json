@@ -609,6 +609,21 @@
       }
     ]
   },
+  "editing": [
+    {
+      "first": "测试516",
+      "keys": "ceshi",
+      "page": 1,
+      "pageSize": 5
+    },
+    {
+      "backspace": "nihaobeijing",
+      "consumed": 5,
+      "keys": "nihaobeijing",
+      "remaining": "beijing",
+      "select": "泥好"
+    }
+  ],
   "imePackState": {
     "base": 1,
     "epoch": "1",
@@ -663,6 +678,10 @@
       "source": "0123456789abcdef0123456789abcdef",
       "type": "ime-revoke"
     }
+  ],
+  "swapUint32ThenRehash": [
+    21352,
+    21360
   ],
   "truncateBytes": 1,
   "without北京大学": {
