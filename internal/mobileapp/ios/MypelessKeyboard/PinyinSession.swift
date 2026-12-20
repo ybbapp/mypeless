@@ -2,7 +2,7 @@ import Foundation
 
 struct PinyinSession {
     enum Event: Equatable {
-        case type(String), delete, space, enter, toggle, numbers, page(Int), pick(Int), reset
+        case type(String), delete, space, enter, toggle, numbers, page(Int), pick(Int), pickCandidate(Int), reset
     }
     enum Action: Equatable { case insert(String), delete, limit }
     private struct Segment { let text: String, keys: String, last: String }
@@ -13,6 +13,7 @@ struct PinyinSession {
     private(set) var generation = 0
     private(set) var page = 0
     private(set) var candidates = [PinyinCandidate]()
+    private(set) var staleCandidates = [PinyinCandidate]()
     private(set) var chinese = true
     private(set) var voice = false
     private(set) var secure = false
@@ -23,13 +24,20 @@ struct PinyinSession {
     var preedit: String { selected + raw }
     var visible: [PinyinCandidate] { Array(candidates.dropFirst(page * 5).prefix(5)) }
     var more: Bool { (page + 1) * 5 < candidates.count }
+    var displayCandidates: [PinyinCandidate] { candidates.isEmpty && composing ? staleCandidates : candidates }
+    var isStale: Bool { candidates.isEmpty && !staleCandidates.isEmpty && composing }
 
     mutating func setSecure(_ value: Bool) {
         if secure != value { clear(); secure = value }
     }
 
-    private mutating func invalidate() {
+    private mutating func invalidate(preserveStale: Bool = true) {
         generation += 1
+        if preserveStale && composing && !candidates.isEmpty {
+            staleCandidates = candidates
+        } else if !preserveStale || !composing {
+            staleCandidates = []
+        }
         candidates = []
         page = 0
     }
@@ -40,7 +48,8 @@ struct PinyinSession {
         recent = last
         undo = false
         voice = false
-        invalidate()
+        staleCandidates = []
+        invalidate(preserveStale: false)
     }
 
     mutating func receive(_ values: [PinyinCandidate], generation token: Int) {
@@ -49,6 +58,7 @@ struct PinyinSession {
             guard value.generation == token else { return false }
             return composing ? value.consumed > 0 && value.consumed <= raw.count : value.consumed == 0
         }
+        staleCandidates = []
         page = 0
     }
 
@@ -69,7 +79,7 @@ struct PinyinSession {
         }
         stack.append(Segment(text: value.text, keys: keys, last: value.last))
         undo = true
-        invalidate()
+        invalidate(preserveStale: true)
         return []
     }
 
@@ -81,6 +91,8 @@ struct PinyinSession {
             page = min(max(0, page + delta), max(0, (candidates.count - 1) / 5))
         case .pick(let index):
             if visible.indices.contains(index) { return choose(visible[index]) }
+        case .pickCandidate(let index):
+            if candidates.indices.contains(index) { return choose(candidates[index]) }
         case .delete:
             guard composing else { clear(); return [.delete] }
             if (undo || raw.isEmpty), let segment = stack.popLast() {
@@ -89,9 +101,9 @@ struct PinyinSession {
             } else if !raw.isEmpty {
                 raw.removeLast()
             }
-            if !composing { clear() } else { invalidate() }
+            if !composing { clear() } else { invalidate(preserveStale: true) }
         case .space, .enter:
-            if event == .space && composing, let first = visible.first { return choose(first) }
+            if event == .space && composing, let first = visible.first ?? candidates.first { return choose(first) }
             let text = composing ? preedit : (event == .space ? " " : "\n")
             clear()
             return [.insert(text)]
@@ -99,7 +111,7 @@ struct PinyinSession {
             guard raw.count + stack.reduce(0, { $0 + $1.keys.count }) < 64 else { return [.limit] }
             raw += text.lowercased()
             undo = false
-            invalidate()
+            invalidate(preserveStale: true)
         case .toggle, .numbers, .type:
             var output = ""
             if composing {

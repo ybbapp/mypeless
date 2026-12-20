@@ -1,16 +1,15 @@
 import UIKit
 
-private final class CandidateButton: UIButton {
+private final class CandidateChip: UIButton {
     let pill = UIView()
     let textLabel = UILabel()
-    let iconView = UIImageView()
     var isPrimary = false { didSet { updateAppearance() } }
-    var horizontalInset: CGFloat = 6
+    var candidateIndex: Int = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         pill.isUserInteractionEnabled = false
-        pill.layer.cornerRadius = 7
+        pill.layer.cornerRadius = 8
         pill.layer.cornerCurve = .continuous
         addSubview(pill)
 
@@ -18,43 +17,14 @@ private final class CandidateButton: UIButton {
         textLabel.textAlignment = .center
         textLabel.textColor = Palette.primary
         textLabel.font = .systemFont(ofSize: 17, weight: .regular)
-        textLabel.adjustsFontSizeToFitWidth = true
-        textLabel.minimumScaleFactor = 0.72
         textLabel.lineBreakMode = .byTruncatingTail
         addSubview(textLabel)
-
-        iconView.isUserInteractionEnabled = false
-        iconView.contentMode = .center
-        addSubview(iconView)
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    var text: String? {
-        get { textLabel.text }
-        set {
-            textLabel.text = newValue
-            textLabel.isHidden = newValue == nil
-        }
-    }
-
     override var isHighlighted: Bool {
         didSet { updateAppearance() }
-    }
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        let vInset: CGFloat = bounds.height > 40 ? 6 : (bounds.height < 30 ? 1.5 : 3)
-        let hInset: CGFloat = iconView.image != nil ? 2 : 3
-        pill.frame = bounds.insetBy(dx: hInset, dy: vInset)
-        textLabel.frame = bounds.insetBy(dx: horizontalInset, dy: 0)
-        iconView.frame = bounds
-    }
-
-    func idealWidth(minimum: CGFloat) -> CGFloat {
-        guard let text, !text.isEmpty else { return minimum }
-        let measured = (text as NSString).size(withAttributes: [.font: textLabel.font as Any]).width
-        return max(minimum, ceil(measured) + horizontalInset * 2 + 6)
     }
 
     func updateAppearance() {
@@ -66,75 +36,226 @@ private final class CandidateButton: UIButton {
             pill.backgroundColor = .clear
         }
     }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let vInset: CGFloat = bounds.height > 36 ? 5 : 2
+        pill.frame = bounds.insetBy(dx: 3, dy: vInset)
+        textLabel.frame = bounds.insetBy(dx: 8, dy: 0)
+    }
 }
 
+// Horizontal free-inertial scrolling candidate bar + fixed 40x44pt right expand/collapse button.
+// Zero left/right pagers; supports stale candidate retention to eliminate typing flicker.
 final class CandidateBar: UIView {
     var send: ((PinyinSession.Event) -> Void)?
+    var onToggleExpand: (() -> Void)?
+    var onBackToToolbar: (() -> Void)?
+
+    private let backButton = UIButton(type: .system)
+    private let backDivider = UIView()
     private let composition = UILabel()
-    private let prevButton = CandidateButton()
-    private let nextButton = CandidateButton()
-    private let slots = (0..<5).map { _ in CandidateButton() }
-    private let dividers = (0..<4).map { _ in UIView() }
-    private let bottomHairline = UIView()
+    private let scrollView = UIScrollView()
+    private let fadeMaskView = UIView()
+    private let fadeLayer = CAGradientLayer()
+    private let expandDivider = UIView()
+    private let expandButton = UIButton(type: .system)
+    private let expandChevron = UIImageView()
     private let feedback = UISelectionFeedbackGenerator()
-    private let punctuation = ["，", "。", "？", "！", "、"]
-    private var slotEvents = [PinyinSession.Event?](repeating: nil, count: 5)
-    private var prevEvent: PinyinSession.Event?
-    private var nextEvent: PinyinSession.Event?
+
+    private var chipPool = [CandidateChip]()
+    private var dividerPool = [UIView]()
+
+    private var candidates = [PinyinCandidate]()
     private var isComposing = false
-    private var isIdlePunctuation = true
-    private var activeCount = 0
-    private var showsPagers = false
-    private var isCompactLayout = false
+    private var isExpanded = false
+    private var isStale = false
+    private var lastGeneration = -1
     private var lastSelected = ""
     private var lastRaw = ""
     private var lastLimit = false
+    private var showExpandButton = false
+    private var isCompactLayout = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        backgroundColor = .clear
+
+        let gridCfg = UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+        backButton.setImage(UIImage(systemName: "square.grid.2x2", withConfiguration: gridCfg), for: .normal)
+        backButton.tintColor = Palette.secondary
+        backButton.accessibilityLabel = "返回工具栏"
+        backButton.isHidden = true
+        backButton.addAction(UIAction { [weak self] _ in self?.onBackToToolbar?() }, for: .touchUpInside)
+        addSubview(backButton)
+
+        backDivider.isUserInteractionEnabled = false
+        backDivider.backgroundColor = Palette.divider
+        backDivider.isHidden = true
+        addSubview(backDivider)
+
         composition.isHidden = true
         addSubview(composition)
 
-        let chevronConfig = UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
-        prevButton.iconView.image = UIImage(systemName: "chevron.left", withConfiguration: chevronConfig)
-        prevButton.accessibilityLabel = "上一页"
-        prevButton.addAction(UIAction { [weak self] _ in
-            guard let self, let event = self.prevEvent else { return }
-            self.feedback.selectionChanged()
-            self.send?(event)
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.alwaysBounceHorizontal = true
+        scrollView.delaysContentTouches = false
+        scrollView.contentInset = UIEdgeInsets(top: 0, left: 4, bottom: 0, right: 16)
+        addSubview(scrollView)
+
+        fadeMaskView.isUserInteractionEnabled = false
+        fadeLayer.startPoint = CGPoint(x: 0, y: 0.5)
+        fadeLayer.endPoint = CGPoint(x: 1, y: 0.5)
+        fadeMaskView.layer.addSublayer(fadeLayer)
+        addSubview(fadeMaskView)
+
+        expandDivider.isUserInteractionEnabled = false
+        expandDivider.backgroundColor = Palette.divider
+        expandDivider.isHidden = true
+        addSubview(expandDivider)
+
+        let chevronCfg = UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+        expandChevron.image = UIImage(systemName: "chevron.down", withConfiguration: chevronCfg)
+        expandChevron.tintColor = Palette.secondary
+        expandChevron.contentMode = .center
+        expandChevron.isUserInteractionEnabled = false
+        expandButton.addSubview(expandChevron)
+        expandButton.accessibilityLabel = "展开候选面板"
+        expandButton.isHidden = true
+        expandButton.addAction(UIAction { [weak self] _ in
+            UIDevice.current.playInputClick()
+            self?.onToggleExpand?()
         }, for: .touchUpInside)
-        addSubview(prevButton)
+        addSubview(expandButton)
 
-        nextButton.iconView.image = UIImage(systemName: "chevron.right", withConfiguration: chevronConfig)
-        nextButton.accessibilityLabel = "下一页"
-        nextButton.addAction(UIAction { [weak self] _ in
-            guard let self, let event = self.nextEvent else { return }
-            self.feedback.selectionChanged()
-            self.send?(event)
-        }, for: .touchUpInside)
-        addSubview(nextButton)
-
-        for (index, button) in slots.enumerated() {
-            button.addAction(UIAction { [weak self] _ in
-                guard let self, let event = self.slotEvents[index] else { return }
-                self.feedback.selectionChanged()
-                self.send?(event)
-            }, for: .touchUpInside)
-            addSubview(button)
-        }
-
-        for divider in dividers {
-            divider.isUserInteractionEnabled = false
-            divider.backgroundColor = Palette.divider
-            addSubview(divider)
-        }
-
-        bottomHairline.isUserInteractionEnabled = false
-        bottomHairline.backgroundColor = Palette.border
-        addSubview(bottomHairline)
+        updateFadeColors()
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    private func updateFadeColors() {
+        let bg = Palette.canvas.resolvedColor(with: traitCollection)
+        fadeLayer.colors = [bg.withAlphaComponent(0).cgColor, bg.cgColor]
+    }
+
+    override func traitCollectionDidChange(_ previous: UITraitCollection?) {
+        super.traitCollectionDidChange(previous)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previous) {
+            updateFadeColors()
+        }
+    }
+
+    func setExpanded(_ expanded: Bool, animated: Bool = true) {
+        guard isExpanded != expanded else { return }
+        isExpanded = expanded
+        expandButton.accessibilityLabel = expanded ? "收起候选面板" : "展开候选面板"
+        scrollView.isHidden = expanded
+        fadeMaskView.isHidden = expanded
+        composition.isHidden = !isComposing && !expanded
+        refreshPreedit()
+
+        let rotate = {
+            self.expandChevron.transform = expanded ? CGAffineTransform(rotationAngle: .pi) : .identity
+        }
+        if animated && !UIAccessibility.isReduceMotionEnabled {
+            UIView.animate(withDuration: 0.18, delay: 0, options: [.beginFromCurrentState, .curveEaseOut], animations: rotate)
+        } else {
+            rotate()
+        }
+        setNeedsLayout()
+    }
+
+    func show(_ session: PinyinSession, limit: Bool, expanded: Bool) {
+        let genChanged = lastGeneration != session.generation
+        lastGeneration = session.generation
+        isComposing = session.composing
+        isStale = session.isStale
+        lastSelected = session.selected
+        lastRaw = session.raw
+        lastLimit = limit
+        let list = session.displayCandidates
+        candidates = list
+
+        if isExpanded != expanded {
+            setExpanded(expanded, animated: true)
+        }
+
+        let showBack = !isComposing && !isExpanded
+        backButton.isHidden = !showBack
+        backDivider.isHidden = !showBack
+        composition.isHidden = !isComposing && !isExpanded
+        scrollView.isHidden = isExpanded
+        fadeMaskView.isHidden = isExpanded
+        scrollView.alpha = isStale ? 0.72 : 1.0
+
+        refreshPreedit()
+        rebuildChips()
+        if genChanged && !isStale {
+            scrollView.setContentOffset(.zero, animated: false)
+        }
+        setNeedsLayout()
+    }
+
+    private func borrowChip(at index: Int) -> CandidateChip {
+        while chipPool.count <= index {
+            let chip = CandidateChip()
+            chip.addAction(UIAction { [weak self, weak chip] _ in
+                guard let self, let chip, !self.isStale else { return }
+                self.feedback.selectionChanged()
+                self.send?(.pickCandidate(chip.candidateIndex))
+            }, for: .touchUpInside)
+            scrollView.addSubview(chip)
+            chipPool.append(chip)
+        }
+        let chip = chipPool[index]
+        chip.isHidden = false
+        return chip
+    }
+
+    private func borrowDivider(at index: Int) -> UIView {
+        while dividerPool.count <= index {
+            let line = UIView()
+            line.isUserInteractionEnabled = false
+            line.backgroundColor = Palette.divider
+            scrollView.addSubview(line)
+            dividerPool.append(line)
+        }
+        let line = dividerPool[index]
+        line.isHidden = false
+        return line
+    }
+
+    private func rebuildChips() {
+        let size: CGFloat = isCompactLayout ? 15.5 : 17
+        for (i, item) in candidates.enumerated() {
+            let chip = borrowChip(at: i)
+            chip.candidateIndex = i
+            let primary = isComposing && i == 0
+            chip.isPrimary = primary
+            chip.textLabel.text = item.text
+            chip.textLabel.font = .systemFont(ofSize: size, weight: primary ? .semibold : .regular)
+            chip.accessibilityLabel = item.text
+            chip.isEnabled = true
+        }
+        for i in candidates.count..<chipPool.count {
+            chipPool[i].isHidden = true
+        }
+    }
+
+    private func refreshPreedit() {
+        guard isComposing || isExpanded else {
+            composition.attributedText = nil
+            return
+        }
+        composition.attributedText = Self.preeditText(
+            selected: lastSelected,
+            raw: lastRaw,
+            limit: lastLimit,
+            expanded: isExpanded,
+            compact: isCompactLayout
+        )
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -142,150 +263,98 @@ final class CandidateBar: UIView {
         let height = bounds.height
         guard width > 0, height > 0 else { return }
 
-        let compact = height < 44
+        let compact = height < 40
         if compact != isCompactLayout {
             isCompactLayout = compact
-            refreshTypography()
+            refreshPreedit()
+            rebuildChips()
         }
-        let top: CGFloat = isComposing ? (compact ? 14 : 16) : 0
-        composition.frame = CGRect(x: 10, y: 0, width: max(0, width - 20), height: top)
 
-        let rowY = top
-        let rowH = max(0, height - top)
         let hairline = 1 / max(traitCollection.displayScale, 2)
-        bottomHairline.frame = CGRect(x: 6, y: height - hairline, width: max(0, width - 12), height: hairline)
+        let expandW: CGFloat = 40
+        let leftBackW: CGFloat = (!isComposing && !isExpanded) ? 36 : 0
 
-        let pagerW: CGFloat = showsPagers ? 34 : 0
-        let outerInset: CGFloat = showsPagers ? 0 : 6
-        prevButton.isHidden = !showsPagers
-        nextButton.isHidden = !showsPagers
-        prevButton.frame = CGRect(x: 0, y: rowY, width: pagerW, height: rowH)
-        nextButton.frame = CGRect(x: width - pagerW, y: rowY, width: pagerW, height: rowH)
-
-        let startX = showsPagers ? pagerW : outerInset
-        let available = max(0, width - startX * 2)
-        let count = activeCount
-
-        var widths = [CGFloat](repeating: 0, count: 5)
-        if count > 0, available > 0 {
-            if isIdlePunctuation {
-                let each = available / CGFloat(count)
-                for i in 0..<count { widths[i] = each }
-            } else {
-                let minSlot = min(44, available / CGFloat(max(count, 1)))
-                let baseSlot = available / 5
-                var ideals = (0..<count).map { slots[$0].idealWidth(minimum: count < 5 ? max(minSlot, baseSlot) : minSlot) }
-                let total = ideals.reduce(0, +)
-                if count == 5 {
-                    if total <= available {
-                        let extra = (available - total) / 5
-                        ideals = ideals.map { $0 + extra }
-                    } else {
-                        let minTotal = minSlot * 5
-                        let flexible = max(0, available - minTotal)
-                        let excess = ideals.map { max(0, $0 - minSlot) }
-                        let excessSum = excess.reduce(0, +)
-                        if excessSum > 0 {
-                            ideals = excess.map { minSlot + flexible * ($0 / excessSum) }
-                        } else {
-                            ideals = [CGFloat](repeating: available / 5, count: 5)
-                        }
-                    }
-                } else if total > available {
-                    let minTotal = minSlot * CGFloat(count)
-                    let flexible = max(0, available - minTotal)
-                    let excess = ideals.map { max(0, $0 - minSlot) }
-                    let excessSum = excess.reduce(0, +)
-                    if excessSum > 0 {
-                        ideals = excess.map { minSlot + flexible * ($0 / excessSum) }
-                    } else {
-                        ideals = [CGFloat](repeating: available / CGFloat(count), count: count)
-                    }
-                }
-                for i in 0..<count { widths[i] = ideals[i] }
-            }
+        if leftBackW > 0 {
+            backButton.frame = CGRect(x: 4, y: 0, width: leftBackW, height: height)
+            let divH: CGFloat = compact ? 15 : 18
+            backDivider.frame = CGRect(x: leftBackW + 4, y: (height - divH) / 2, width: hairline, height: divH)
         }
 
-        var x = startX
-        let dividerH: CGFloat = isComposing ? (compact ? 13 : 16) : (compact ? 15 : 18)
-        let dividerY = rowY + (rowH - dividerH) / 2
-        for i in 0..<5 {
-            let w = widths[i]
-            slots[i].isHidden = w <= 0
-            slots[i].frame = CGRect(x: x, y: rowY, width: w, height: rowH)
+        // Measure total chip widths to determine overflow & expand button visibility
+        let size: CGFloat = compact ? 15.5 : 17
+        var chipWidths = [CGFloat]()
+        chipWidths.reserveCapacity(candidates.count)
+        var totalChipW: CGFloat = 0
+        for (i, item) in candidates.enumerated() {
+            let font = UIFont.systemFont(ofSize: size, weight: (isComposing && i == 0) ? .semibold : .regular)
+            let textW = ceil((item.text as NSString).size(withAttributes: [.font: font]).width)
+            let w = max(44, textW + 24)
+            chipWidths.append(w)
+            totalChipW += w
+        }
+
+        let contentLeftX: CGFloat = leftBackW > 0 ? (leftBackW + 6) : 0
+        let maxAvailWithoutExpand = max(0, width - contentLeftX)
+        showExpandButton = isExpanded || candidates.count > 4 || (totalChipW + 12 > maxAvailWithoutExpand)
+
+        expandButton.isHidden = !showExpandButton
+        expandDivider.isHidden = !showExpandButton
+        if showExpandButton {
+            expandButton.frame = CGRect(x: width - expandW, y: 0, width: expandW, height: height)
+            expandChevron.frame = expandButton.bounds
+            let divH: CGFloat = compact ? 16 : 18
+            expandDivider.frame = CGRect(x: width - expandW, y: (height - divH) / 2, width: hairline, height: divH)
+        }
+
+        let rightEdge = showExpandButton ? (width - expandW) : width
+        let areaW = max(0, rightEdge - contentLeftX)
+
+        if isExpanded {
+            composition.frame = CGRect(x: 12, y: 0, width: max(0, rightEdge - 16), height: height)
+            return
+        }
+
+        let preeditH: CGFloat = isComposing ? (compact ? 11 : 13) : 0
+        if isComposing {
+            composition.frame = CGRect(x: 10, y: 1, width: max(0, areaW - 14), height: preeditH)
+        }
+
+        let rowY = preeditH
+        let rowH = max(0, height - preeditH)
+        scrollView.frame = CGRect(x: contentLeftX, y: rowY, width: areaW, height: rowH)
+
+        var x: CGFloat = 0
+        let divH: CGFloat = isComposing ? (compact ? 12 : 15) : (compact ? 15 : 17)
+        let divY = (rowH - divH) / 2
+        var divCount = 0
+        for i in 0..<candidates.count {
+            let w = chipWidths[i]
+            let chip = chipPool[i]
+            chip.frame = CGRect(x: x, y: 0, width: w, height: rowH)
             x += w
-            if i < 4 {
-                let showDivider = i + 1 < count && !(isComposing && i == 0)
-                dividers[i].isHidden = !showDivider
-                dividers[i].frame = CGRect(x: x - hairline / 2, y: dividerY, width: hairline, height: dividerH)
+            if i + 1 < candidates.count && !(isComposing && i == 0) {
+                let line = borrowDivider(at: divCount)
+                divCount += 1
+                line.frame = CGRect(x: x - hairline / 2, y: divY, width: hairline, height: divH)
             }
         }
-    }
-
-    func show(_ session: PinyinSession, limit: Bool) {
-        isComposing = session.composing
-        lastSelected = session.selected
-        lastRaw = session.raw
-        lastLimit = limit
-        composition.isHidden = !isComposing
-        if isComposing {
-            composition.attributedText = Self.preeditText(selected: lastSelected, raw: lastRaw, limit: lastLimit, compact: isCompactLayout)
-        } else {
-            composition.attributedText = nil
+        for i in divCount..<dividerPool.count {
+            dividerPool[i].isHidden = true
         }
+        scrollView.contentSize = CGSize(width: x, height: rowH)
 
-        let idle = !session.composing && session.candidates.isEmpty
-        isIdlePunctuation = idle
-        let titles = idle ? punctuation : session.visible.map { $0.text }
-        activeCount = min(titles.count, 5)
-
-        let hasPrev = !idle && session.page > 0
-        let hasNext = !idle && session.more
-        showsPagers = hasPrev || hasNext
-        prevEvent = hasPrev ? .page(-1) : nil
-        nextEvent = hasNext ? .page(1) : nil
-        prevButton.isEnabled = hasPrev
-        nextButton.isEnabled = hasNext
-        prevButton.iconView.tintColor = hasPrev ? Palette.primary : Palette.secondary
-        nextButton.iconView.tintColor = hasNext ? Palette.primary : Palette.secondary
-        prevButton.alpha = hasPrev ? 0.85 : 0.24
-        nextButton.alpha = hasNext ? 0.85 : 0.24
-
-        for i in 0..<5 {
-            let button = slots[i]
-            if i < activeCount {
-                let title = titles[i]
-                let primary = session.composing && i == 0
-                button.text = title
-                button.isPrimary = primary
-                button.accessibilityLabel = title
-                slotEvents[i] = idle ? .type(title) : .pick(i)
-                button.isEnabled = true
-            } else {
-                button.text = nil
-                button.isPrimary = false
-                button.accessibilityLabel = nil
-                slotEvents[i] = nil
-                button.isEnabled = false
-            }
-        }
-        refreshTypography()
-        setNeedsLayout()
-    }
-
-    private func refreshTypography() {
-        if isComposing {
-            composition.attributedText = Self.preeditText(selected: lastSelected, raw: lastRaw, limit: lastLimit, compact: isCompactLayout)
-        }
-        let size: CGFloat = isCompactLayout ? (isIdlePunctuation ? 16 : 15.5) : (isIdlePunctuation ? 18 : 17)
-        for i in 0..<activeCount {
-            let primary = isComposing && i == 0
-            slots[i].textLabel.font = .systemFont(ofSize: size, weight: primary ? .semibold : .regular)
+        let fadeW: CGFloat = 16
+        let showFade = !isExpanded && (x + 8 > areaW)
+        fadeMaskView.isHidden = !showFade
+        if showFade {
+            fadeMaskView.frame = CGRect(x: rightEdge - fadeW, y: rowY, width: fadeW, height: rowH)
+            fadeLayer.frame = fadeMaskView.bounds
         }
     }
 
-    private static func preeditText(selected: String, raw: String, limit: Bool, compact: Bool) -> NSAttributedString {
-        let fontSize: CGFloat = compact ? 11.5 : 12.5
+    private static func preeditText(selected: String, raw: String, limit: Bool,
+                                    expanded: Bool, compact: Bool) -> NSAttributedString {
+        let fontSize: CGFloat = expanded ? (compact ? 14 : 15) : (compact ? 10.5 : 11.5)
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byTruncatingHead
         if limit {
@@ -305,8 +374,8 @@ final class CandidateBar: UIView {
         }
         if !raw.isEmpty {
             result.append(NSAttributedString(string: raw, attributes: [
-                .font: UIFont.systemFont(ofSize: fontSize, weight: .regular),
-                .foregroundColor: Palette.secondary,
+                .font: UIFont.systemFont(ofSize: fontSize, weight: expanded ? .medium : .regular),
+                .foregroundColor: expanded ? Palette.primary : Palette.secondary,
                 .kern: 0.25,
                 .paragraphStyle: paragraph
             ]))

@@ -1,5 +1,7 @@
 import Foundation
+import CryptoKit
 import Security
+import Darwin
 
 protocol IMEEnvelopeStorage {
     func read() throws -> Data?
@@ -7,10 +9,25 @@ protocol IMEEnvelopeStorage {
     func remove() throws
 }
 
+struct RecommendedPack: Codable, Equatable {
+    let id: String
+    let version: Int
+    let sha256: String
+    let bytes: Int
+    let url: String
+    let name: String?
+}
+
 #if os(iOS)
 private struct IMEKeychain: IMEEnvelopeStorage {
+    let account: String
+
+    init(account: String = "personal-ime.v1") {
+        self.account = account
+    }
+
     private func query() throws -> [String: Any] {
-        var item = try IMEStore.query("personal-ime.v1")
+        var item = try IMEStore.query(account)
         item[kSecAttrSynchronizable as String] = false
         return item
     }
@@ -46,21 +63,30 @@ private struct IMEKeychain: IMEEnvelopeStorage {
 
 struct IMEPackStore {
     static let writer = DispatchQueue(label: "mypeless.ime.pack.writer", qos: .utility)
+    static let maxDomainPacks = 4
+
     private let root: URL?
+    private let domainsRootOverride: URL?
     private let keychain: IMEEnvelopeStorage
+    private let manifestKeychain: IMEEnvelopeStorage?
     private let files = FileManager.default
     private let limit = 48 * 1024
+    private let manifestLimit = 8 * 1024
 
-    init(root: URL?, keychain: IMEEnvelopeStorage) {
+    init(root: URL?, keychain: IMEEnvelopeStorage, manifestKeychain: IMEEnvelopeStorage? = nil, domainsRoot: URL? = nil) {
         self.root = root
         self.keychain = keychain
+        self.manifestKeychain = manifestKeychain
+        self.domainsRootOverride = domainsRoot
     }
 
     #if os(iOS)
     // Both targets get the same value after checking both embedded profiles.
     // A temporarily inaccessible group must never resurrect a Keychain snapshot.
     init() throws {
-        keychain = IMEKeychain()
+        keychain = IMEKeychain(account: "personal-ime.v1")
+        manifestKeychain = IMEKeychain(account: "recommended-packs.v1")
+        domainsRootOverride = nil
         if let group = Bundle.main.object(forInfoDictionaryKey: "IMEAppGroup") as? String {
             guard let container = files.containerURL(forSecurityApplicationGroupIdentifier: group) else {
                 throw MPYError.unavailable
@@ -69,6 +95,13 @@ struct IMEPackStore {
         } else { root = nil }
     }
     #endif
+
+    var domainsDirectory: URL? {
+        if let domainsRootOverride { return domainsRootOverride }
+        if let root { return root.appendingPathComponent("domains", isDirectory: true) }
+        guard let support = files.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
+        return support.appendingPathComponent("IME/domains", isDirectory: true)
+    }
 
     private struct Active: Codable, Equatable {
         var source = ""
@@ -79,6 +112,16 @@ struct IMEPackStore {
 
     private func valid(_ source: String) -> Bool {
         source.utf8.count == 32 && source.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    static func validPackID(_ id: String) -> Bool {
+        (1...32).contains(id.utf8.count) && id.utf8.allSatisfy { b in
+            (97...122).contains(b) || (48...57).contains(b) || b == 45 || b == 95
+        }
+    }
+
+    static func validSHA256(_ sha: String) -> Bool {
+        sha.utf8.count == 64 && sha.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
     private func read() throws -> Active {
@@ -111,6 +154,32 @@ struct IMEPackStore {
         return try MPYFile(data: data)
     }
 
+    // Lightweight change token used by the keyboard worker to avoid re-hashing
+    // personal-ime.pack on every keystroke or composing session.
+    func fastStamp() -> String {
+        if let root {
+            var stActive = stat()
+            let activePath = root.appendingPathComponent("active").path
+            guard stat(activePath, &stActive) == 0 else { return "none" }
+            let base = "\(stActive.st_ino):\(stActive.st_mtimespec.tv_sec):\(stActive.st_mtimespec.tv_nsec):\(stActive.st_size)"
+            guard let active = try? read(), !active.source.isEmpty, active.blockedRevision == nil else {
+                return "empty:\(base)"
+            }
+            var stPack = stat()
+            let packPath = path(root, active.source).path
+            guard stat(packPath, &stPack) == 0 else { return "missing:\(base)" }
+            return "\(base)|\(active.source):\(stPack.st_ino):\(stPack.st_mtimespec.tv_sec):\(stPack.st_mtimespec.tv_nsec):\(stPack.st_size)"
+        }
+        guard let active = try? read(), !active.source.isEmpty, active.blockedRevision == nil, let data = active.data else {
+            return "kc-none"
+        }
+        let rev: UInt64 = data.count >= 24 ? data[16..<24].withUnsafeBytes {
+            UInt64(littleEndian: $0.loadUnaligned(as: UInt64.self))
+        } : 0
+        let prefixHex = data.count >= 72 ? data[64..<72].map { String(format: "%02x", $0) }.joined() : ""
+        return "kc:\(active.source):\(active.epoch):\(rev):\(data.count):\(prefixHex)"
+    }
+
     // Read-only extension entry point. Recheck selection around the open so a
     // concurrent switch cannot attach a previous source's handle to a new edit.
     func snapshot() throws -> MPYFile? {
@@ -121,7 +190,7 @@ struct IMEPackStore {
         return pack
     }
 
-    private func publish(_ data: Data, at url: URL, pack: Bool = false) throws {
+    private func publish(_ data: Data, at url: URL, pack: Bool = false, personal: Bool = true) throws {
         var directory = url.deletingLastPathComponent()
         var options: Data.WritingOptions = [.withoutOverwriting]
         #if os(iOS)
@@ -137,7 +206,7 @@ struct IMEPackStore {
         let handle = try FileHandle(forWritingTo: temp)
         try handle.synchronize()
         try handle.close()
-        if pack { _ = try MPYFile(url: temp, personal: true) }
+        if pack { _ = try MPYFile(url: temp, personal: personal) }
         guard rename(temp.path, url.path) == 0 else { throw MPYError.unavailable }
     }
 
@@ -155,11 +224,154 @@ struct IMEPackStore {
         if unlink(path(root, source).path) != 0 && errno != ENOENT { throw MPYError.unavailable }
     }
 
+    // MARK: - Recommended Domain Packs (App Group or Free-Account Shared Keychain)
+
+    private func saveRecommended(_ packs: [RecommendedPack]) throws {
+        let data = try JSONEncoder().encode(packs)
+        guard data.count <= manifestLimit else { throw MPYError.tooLarge }
+        if let root {
+            try publish(data, at: root.appendingPathComponent("recommended-packs.json"))
+            return
+        }
+        guard let manifestKeychain else { throw MPYError.unavailable }
+        if packs.isEmpty {
+            try manifestKeychain.remove()
+        } else {
+            try manifestKeychain.write(data)
+        }
+    }
+
+    func recommendedPacks() -> [RecommendedPack] {
+        let data: Data?
+        if let root {
+            data = try? Data(contentsOf: root.appendingPathComponent("recommended-packs.json"))
+        } else {
+            data = try? manifestKeychain?.read()
+        }
+        guard let data, data.count <= manifestLimit,
+              let decoded = try? JSONDecoder().decode([RecommendedPack].self, from: data) else {
+            return []
+        }
+        var seen = Set<String>()
+        var validList = [RecommendedPack]()
+        for item in decoded {
+            guard Self.validPackID(item.id), item.version >= 1,
+                  Self.validSHA256(item.sha256),
+                  (96...MPYFile.maxBaseSize).contains(item.bytes),
+                  !item.url.isEmpty,
+                  seen.insert(item.id).inserted else { continue }
+            validList.append(item)
+            if validList.count == Self.maxDomainPacks { break }
+        }
+        return validList
+    }
+
+    func domainPackURL(for id: String) -> URL? {
+        guard Self.validPackID(id), let dir = domainsDirectory else { return nil }
+        return dir.appendingPathComponent(id + ".pack")
+    }
+
+    private func domainMetaURL(for id: String) -> URL? {
+        guard Self.validPackID(id), let dir = domainsDirectory else { return nil }
+        return dir.appendingPathComponent(id + ".sha")
+    }
+
+    func installedDomainSHA(for id: String) -> String? {
+        guard let metaURL = domainMetaURL(for: id),
+              let packURL = domainPackURL(for: id),
+              files.fileExists(atPath: packURL.path),
+              let raw = try? String(contentsOf: metaURL, encoding: .utf8) else { return nil }
+        let sha = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Self.validSHA256(sha) ? sha : nil
+    }
+
+    @discardableResult
+    func installDomainPack(id: String, expectedSHA: String, data: Data) throws -> URL {
+        guard Self.validPackID(id), Self.validSHA256(expectedSHA),
+              (96...MPYFile.maxBaseSize).contains(data.count),
+              let dest = domainPackURL(for: id),
+              let metaDest = domainMetaURL(for: id) else {
+            throw MPYError.invalid
+        }
+        let rawSHA = Data(SHA256.hash(data: data)).map { String(format: "%02x", $0) }.joined()
+        let parsed = try MPYFile(data: data, personal: false)
+        guard rawSHA == expectedSHA || parsed.sha == expectedSHA else {
+            throw MPYError.invalid
+        }
+        try publish(data, at: dest, pack: true, personal: false)
+        try publish(Data(expectedSHA.utf8), at: metaDest, pack: false)
+        return dest
+    }
+
+    func installedDomainURLs() -> [URL] {
+        guard let dir = domainsDirectory else { return [] }
+        let recommended = recommendedPacks()
+        var urls = [URL]()
+        if !recommended.isEmpty {
+            let keep = Set(recommended.map { $0.id })
+            for item in recommended {
+                if let url = domainPackURL(for: item.id), files.fileExists(atPath: url.path) {
+                    urls.append(url)
+                }
+            }
+            // Prune obsolete packs no longer in the recommended list.
+            if let entries = try? files.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for entry in entries {
+                    let ext = entry.pathExtension
+                    guard ext == "pack" || ext == "sha" else { continue }
+                    let base = entry.deletingPathExtension().lastPathComponent
+                    if !keep.contains(base) {
+                        try? files.removeItem(at: entry)
+                    }
+                }
+            }
+            return Array(urls.prefix(Self.maxDomainPacks))
+        }
+        // If no manifest was pushed yet, pick up any pre-installed domain packs sorted by name.
+        guard let entries = try? files.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+            return []
+        }
+        let packs = entries
+            .filter { $0.pathExtension == "pack" && Self.validPackID($0.deletingPathExtension().lastPathComponent) }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        return Array(packs.prefix(Self.maxDomainPacks))
+    }
+
+    private func parseRecommended(_ args: [String: Any]) throws -> [RecommendedPack] {
+        guard let rawList = (args["packs"] ?? args["recommendedPacks"]) as? [[String: Any]] else {
+            throw MPYError.invalid
+        }
+        guard rawList.count <= Self.maxDomainPacks else { throw MPYError.invalid }
+        var seen = Set<String>()
+        var result = [RecommendedPack]()
+        for item in rawList {
+            guard let id = item["id"] as? String, Self.validPackID(id),
+                  seen.insert(id).inserted,
+                  let version = item["version"] as? Int, version >= 1,
+                  let sha = (item["sha256"] ?? item["sha"]) as? String, Self.validSHA256(sha),
+                  let bytes = item["bytes"] as? Int, (96...MPYFile.maxBaseSize).contains(bytes),
+                  let url = item["url"] as? String, !url.isEmpty else {
+                throw MPYError.invalid
+            }
+            let name = item["name"] as? String
+            result.append(RecommendedPack(id: id, version: version, sha256: sha, bytes: bytes, url: url, name: name))
+        }
+        return result
+    }
+
     // Host only. All operations, including startup reconciliation, share writer.
     func call(_ args: [String: Any]?) throws -> [String: Any] {
         if root != nil { try? keychain.remove() }
         var active = try read()
         if let args {
+            if args["op"] as? String == "recommend" {
+                let list = try parseRecommended(args)
+                try saveRecommended(list)
+                let pack = try load(active)
+                return ["source": active.source, "epoch": String(active.epoch), "base": 1,
+                        "rev": String(pack?.revision ?? 0), "sha": pack?.sha ?? "",
+                        "recommended": list.count]
+            }
             guard let source = args["source"] as? String, valid(source),
                   let decimal = args["epoch"] as? String, let epoch = UInt64(decimal),
                   String(epoch) == decimal, epoch > 0 else { throw MPYError.invalid }
@@ -184,7 +396,7 @@ struct IMEPackStore {
                 guard source == active.source, epoch == active.epoch else { throw MPYError.stale }
                 guard args["base"] as? Int == 1, let encoded = args["data"] as? String,
                       encoded.utf8.count <= 174764, let data = Data(base64Encoded: encoded),
-                      data.count <= 131072 else { throw MPYError.invalid }
+                      data.count <= MPYFile.maxPersonalSize else { throw MPYError.invalid }
                 let incoming = try MPYFile(data: data)
                 guard args["rev"] as? String == String(incoming.revision),
                       args["sha"] as? String == incoming.sha else { throw MPYError.invalid }
@@ -197,7 +409,7 @@ struct IMEPackStore {
                         (incoming.revision == old.revision && incoming.sha == old.sha) else { throw MPYError.stale }
                 }
                 if let root {
-                    try publish(data, at: path(root, source), pack: true)
+                    try publish(data, at: path(root, source), pack: true, personal: true)
                 } else {
                     if data.count > limit {
                         active.blockedRevision = incoming.revision

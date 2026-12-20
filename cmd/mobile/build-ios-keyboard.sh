@@ -82,7 +82,7 @@ watch_bundle_id="${host_bundle_id}.watchkitapp"
 xcrun --sdk iphoneos swiftc -sdk "$sdk" -target arm64-apple-ios16.0 -O -swift-version 5 \
     -application-extension -parse-as-library -module-name MypelessKeyboard \
     -Xlinker -e -Xlinker _NSExtensionMain -Xlinker -rpath -Xlinker @executable_path/../../Frameworks \
-    "$src/IMECompute.swift" "$src/MPYFile.swift" "$src/IMEPackStore.swift" \
+    "$src/IMECompute.swift" "$src/MPYFile.swift" "$src/AssocPack.swift" "$src/IMEPackStore.swift" \
     "$src/MypelessKeyboard/"*.swift -o "$appex/MypelessKeyboard"
 
 dist="${IME_DIST:-$HOME/Library/Caches/mypeless/ime/v1}"
@@ -98,28 +98,43 @@ if [[ "${REQUIRE_IME_PACK:-0}" == 1 ]]; then
         cmp "$work/ime-check/base-zh.pack" "$dist/base-zh.pack"
     fi
 fi
-if [[ -f "$dist/base-zh.pack" ]]; then
-    cp "$dist/base-zh.pack" "$appex/base-zh.pack"
+if [[ -f "$dist/base-zh.pack" || -f "$dist/base-en.pack" || -f "$dist/assoc-zh.pack" ]]; then
     # The signed extension checks only the header and individual accesses.
-    # Fully validate even an externally supplied pack before embedding it.
+    # Fully validate even externally supplied packs before embedding them (up to 40 MiB each).
     cat > "$work/main.swift" <<'SWIFT'
 import Foundation
+let kind = CommandLine.arguments[1]
+let path = URL(fileURLWithPath: CommandLine.arguments[2])
 do {
-    _ = try MPYFile(url: URL(fileURLWithPath: CommandLine.arguments[1]), personal: false)
+    switch kind {
+    case "mpy":
+        let pack = try MPYFile(url: path, personal: false)
+        guard pack.byteSize <= 40 * 1024 * 1024 else { throw MPYError.tooLarge }
+    case "mpa":
+        _ = try AssocPack(url: path, bundled: false)
+    default:
+        throw MPYError.invalid
+    }
 } catch {
-    fputs("Invalid MPY1 base-zh.pack\n", stderr)
+    fputs("Invalid \(kind) pack: \(path.lastPathComponent)\n", stderr)
     exit(1)
 }
 SWIFT
-    xcrun --sdk macosx swiftc -O "$src/MPYFile.swift" "$work/main.swift" -o "$work/check-pack"
-    "$work/check-pack" "$appex/base-zh.pack"
+    xcrun --sdk macosx swiftc -O "$src/MPYFile.swift" "$src/AssocPack.swift" "$work/main.swift" -o "$work/check-pack"
+fi
+if [[ -f "$dist/base-zh.pack" ]]; then
+    cp "$dist/base-zh.pack" "$appex/base-zh.pack"
+    "$work/check-pack" mpy "$appex/base-zh.pack"
     if [[ -f "$dist/manifest.json" || "${REQUIRE_IME_PACK:-0}" == 1 ]]; then
         python3 - "$appex/base-zh.pack" "$dist/manifest.json" <<'PY'
 import hashlib, json, pathlib, sys
 pack, manifest = map(pathlib.Path, sys.argv[1:])
 meta = json.loads(manifest.read_text())
+size = pack.stat().st_size
+if size > 40 * 1024 * 1024:
+    sys.exit('base-zh.pack exceeds 40 MiB limit')
 if (meta.get('format'), meta.get('baseVersion'), meta.get('bytes'), meta.get('sha256')) != (
-        1, 1, pack.stat().st_size, hashlib.sha256(pack.read_bytes()).hexdigest()):
+        1, 1, size, hashlib.sha256(pack.read_bytes()).hexdigest()):
     sys.exit('Invalid base-zh.pack manifest or SHA-256')
 PY
     fi
@@ -128,6 +143,14 @@ PY
     done
 else
     echo "Warning: missing $dist/base-zh.pack. Run make ime-check for offline Chinese input. English and voice remain available." >&2
+fi
+if [[ -f "$dist/base-en.pack" ]]; then
+    cp "$dist/base-en.pack" "$appex/base-en.pack"
+    "$work/check-pack" mpy "$appex/base-en.pack"
+fi
+if [[ -f "$dist/assoc-zh.pack" ]]; then
+    cp "$dist/assoc-zh.pack" "$appex/assoc-zh.pack"
+    "$work/check-pack" mpa "$appex/assoc-zh.pack"
 fi
 if [[ "$include_watch" == "1" ]]; then
     echo "Building MypelessWatch.app ($watch_bundle_id, companion=$host_bundle_id, version=$app_version/$app_build_number)..."
@@ -201,7 +224,9 @@ PY
     codesign --verify --strict --deep "$watch_app"
 fi
 keyboard="${app[0]}/PlugIns/MypelessKeyboard.appex"
-if [[ -f "$appex/base-zh.pack" ]]; then cmp "$appex/base-zh.pack" "$keyboard/base-zh.pack"; fi
+for bundled_pack in base-zh.pack base-en.pack assoc-zh.pack; do
+    if [[ -f "$appex/$bundled_pack" ]]; then cmp "$appex/$bundled_pack" "$keyboard/$bundled_pack"; fi
+done
 security cms -D -i "${app[0]}/embedded.mobileprovision" > "$work/host.plist"
 security cms -D -i "$keyboard/embedded.mobileprovision" > "$work/keyboard.plist"
 ime_group=$(python3 - "$storage" "$channel" "$work/host.plist" "$work/keyboard.plist" <<'PY'

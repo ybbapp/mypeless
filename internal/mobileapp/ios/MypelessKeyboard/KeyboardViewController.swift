@@ -1,5 +1,6 @@
 import CryptoKit
 import UIKit
+import UniformTypeIdentifiers
 import WebKit
 
 enum Palette {
@@ -67,31 +68,136 @@ private final class TranscriptView: UITextView {
     @discardableResult override func becomeFirstResponder() -> Bool { false }
 }
 
-// Actor isolation serializes page-cache access, even when a keystroke cancels a query.
+// Actor isolation serializes page-cache access and keeps personal/domain pack
+// handles cached across words without per-keystroke SHA-256 re-verification.
 private actor PinyinWorker {
     private lazy var base: MPYFile? = Bundle.main.url(forResource: "base-zh", withExtension: "pack").flatMap {
         try? MPYFile(url: $0, personal: false, bundled: true)
     }
+    private lazy var english: MPYFile? = Bundle.main.url(forResource: "base-en", withExtension: "pack").flatMap {
+        try? MPYFile(url: $0, personal: false, bundled: true)
+    }
+    private lazy var assoc: AssocPack? = Bundle.main.url(forResource: "assoc-zh", withExtension: "pack").flatMap {
+        try? AssocPack(url: $0, bundled: true)
+    }
     private var personal: MPYFile?
-    private var edit: Int?
+    private var personalStamp: String = ""
+    private var domains = [MPYFile]()
+    private var domainSignature: String = ""
+    private var failedDomainDownloads = Set<String>()
+    private var inFlightDomains = Set<String>()
 
-    func release(before revision: Int) {
-        if let edit, edit < revision { personal = nil }
+    func refreshPacks(shared: Bool) {
+        if !shared {
+            personal = nil
+            personalStamp = ""
+        } else if let store = try? IMEPackStore() {
+            let stamp = store.fastStamp()
+            if stamp != personalStamp {
+                personalStamp = stamp
+                personal = try? store.snapshot()
+            }
+        }
+        reloadDomains()
     }
 
-    func query(_ session: PinyinSession, edit: Int, shared: Bool) throws -> [PinyinCandidate] {
-        try Task.checkCancellation()
-        if self.edit != edit || !shared {
-            personal = nil
-            self.edit = edit
-            if shared { personal = try? IMEPackStore().snapshot() }
+    func reloadDomains() {
+        guard let store = try? IMEPackStore() else { return }
+        let urls = store.installedDomainURLs()
+        let sig = urls.map { url -> String in
+            let sha = store.installedDomainSHA(for: url.deletingPathExtension().lastPathComponent) ?? ""
+            return url.lastPathComponent + ":" + sha
+        }.joined(separator: "|")
+        guard sig != domainSignature else { return }
+        domainSignature = sig
+        domains = urls.prefix(IMEPackStore.maxDomainPacks).compactMap {
+            try? MPYFile(url: $0, personal: false, bundled: true)
         }
+    }
+
+    func query(_ session: PinyinSession, limit: Int) throws -> [PinyinCandidate] {
         try Task.checkCancellation()
-        let decoder = PinyinDecoder(base: base, personal: personal)
+        let decoder = PinyinDecoder(base: base, personal: personal, english: english, assoc: assoc, domains: domains)
         if session.raw.isEmpty {
             return session.previous.isEmpty ? [] : try decoder.next(session.previous, generation: session.generation)
         }
-        return try decoder.decode(session.raw, previous: session.previous, generation: session.generation)
+        return try decoder.decode(session.raw, previous: session.previous, generation: session.generation, limit: limit)
+    }
+
+    func suggestEnglish(_ word: String) -> [String] {
+        guard english != nil else { return [] }
+        let decoder = PinyinDecoder(base: nil, personal: nil, english: english)
+        return (try? decoder.decodeEnglish(word, limit: 6)) ?? []
+    }
+
+    // Background domain pack sync: works on free Apple developer accounts (no App Group required)
+    // by reading the small recommendedPacks manifest from shared Keychain and caching verified
+    // packs into the keyboard extension's own Application Support/IME/domains/ directory.
+    func syncRecommendedDomains(hostConfig: [String: Any]?) async {
+        guard let store = try? IMEPackStore() else { return }
+        let recommended = store.recommendedPacks()
+        guard !recommended.isEmpty else {
+            reloadDomains()
+            return
+        }
+        var updated = false
+        for pack in recommended {
+            let key = "\(pack.id):\(pack.sha256)"
+            if store.installedDomainSHA(for: pack.id) == pack.sha256 { continue }
+            if failedDomainDownloads.contains(key) || inFlightDomains.contains(key) { continue }
+            guard let request = makeDomainRequest(pack: pack, hostConfig: hostConfig) else { continue }
+            inFlightDomains.insert(key)
+            defer { inFlightDomains.remove(key) }
+            do {
+                let config = URLSessionConfiguration.ephemeral
+                config.timeoutIntervalForRequest = 15
+                config.timeoutIntervalForResource = 45
+                let session = URLSession(configuration: config)
+                defer { session.finishTasksAndInvalidate() }
+                let (data, response) = try await session.data(for: request)
+                guard (response as? HTTPURLResponse)?.statusCode == 200,
+                      data.count == pack.bytes || (96...MPYFile.maxBaseSize).contains(data.count) else {
+                    failedDomainDownloads.insert(key)
+                    continue
+                }
+                try store.installDomainPack(id: pack.id, expectedSHA: pack.sha256, data: data)
+                updated = true
+            } catch {
+                failedDomainDownloads.insert(key)
+            }
+        }
+        if updated {
+            domainSignature = ""
+            reloadDomains()
+        }
+    }
+
+    private func makeDomainRequest(pack: RecommendedPack, hostConfig: [String: Any]?) -> URLRequest? {
+        if pack.url.hasPrefix("https://") || pack.url.hasPrefix("http://") {
+            guard let url = URL(string: pack.url) else { return nil }
+            return URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        }
+        guard pack.url.hasPrefix("/"),
+              let host = hostConfig,
+              let ip = host["ip"] as? String,
+              let port = host["computePort"] as? Int,
+              let token = host["computeToken"] as? String,
+              let device = host["deviceID"] as? String else { return nil }
+        var comps = URLComponents()
+        comps.scheme = "http"
+        comps.host = ip.contains(":") ? "[\(ip)]" : ip
+        comps.port = port
+        if let qIdx = pack.url.firstIndex(of: "?") {
+            comps.path = String(pack.url[..<qIdx])
+            comps.percentEncodedQuery = String(pack.url[pack.url.index(after: qIdx)...])
+        } else {
+            comps.path = pack.url
+        }
+        guard let url = comps.url else { return nil }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        req.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+        req.setValue(device, forHTTPHeaderField: "X-Mypeless-Device-ID")
+        return req
     }
 }
 
@@ -109,10 +215,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var expiry: Timer?
     private var buffered: Data?
     private var reachedLimit = false
-    private let chevron = UIImageView()
-    private var picker: UIScrollView? {
-        didSet { chevron.image = UIImage(systemName: picker == nil ? "chevron.down" : "chevron.up") }
-    }
     private var pending: String?
     private var fallback = false
     private var generation = 0
@@ -131,106 +233,171 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var previewSignature = ""
     private var previewNeedsBottom = false
     private var attention = false
-    private let header = UIStackView(), identity = UIStackView()
+
+    // Unified v2 UI structure
+    private let topStrip = TopStripView()
+    private let body = UIView()
+    private let grid = KeyboardGrid()
+    private let candidateGrid = CandidateGridPanel()
+    private let drawerPanel = DrawerPanelView()
+    private let popupOverlay = KeyPopupView()
+
+    // Voice panel UI (inside body)
     private let previewCard = UIView(), preview = TranscriptView()
-    private let actions = UIStackView(), body = UIView(), grid = KeyboardGrid()
-    private let microphone = Key(), hideKey = Key(), back = Key()
-    private let voicePanel = UIStackView()
-    private let worker = PinyinWorker()
-    private var session = PinyinSession()
-    private var decoding: Task<Void, Never>?
-    private var edit = 0
-    private var document: UUID?
-    private var cursor: String?
-    private var hadAccess = false
-    private var queued = [PinyinSession.Event]()
-    private var showingVoice = false
-    private var feedbackMessage: String?
-    private var keyboardHeight: NSLayoutConstraint!
-    private var toolbarHeight: NSLayoutConstraint!
+    private let actions = UIStackView(), voicePanel = UIStackView()
     private let discard = Key(), insert = Key()
-    private let dot = UIView(), name = UILabel(), status = UILabel()
-    private let statusPill = UIView()
-    private let voice = VoiceKey(), guide = Key(), polishKey = Key()
+    private let voice = VoiceKey(), guide = Key()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private var gradient: CAGradientLayer { voice.gradient }
     private let wave = UIStackView()
     private var heights: [NSLayoutConstraint] = []
     private var previewWidth: CGFloat = 0
 
-    private func toolKey(_ button: Key, _ symbol: String, _ title: String? = nil,
-                         _ label: String, _ action: Selector) {
-        let config = UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
-        button.setImage(UIImage(systemName: symbol, withConfiguration: config), for: .normal)
-        if let title {
-            button.setTitle(" " + title, for: .normal)
-            button.setTitleColor(Palette.primary, for: .normal)
-            button.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
-        }
-        button.accessibilityLabel = label
-        button.isTool = true
-        button.tintColor = button === polishKey ? Palette.indigo : Palette.primary
-        button.normalFill = Palette.surface
-        button.pressedFill = Palette.pressed
-        button.backgroundColor = Palette.surface
-        button.layer.cornerRadius = 11
-        button.layer.cornerCurve = .continuous
-        button.addTarget(self, action: action, for: .touchUpInside)
+    // IME state
+    private let worker = PinyinWorker()
+    private var session = PinyinSession()
+    private var decoding: Task<Void, Never>?
+    private var expansionTask: Task<Void, Never>?
+    private var domainSyncTask: Task<Void, Never>?
+    private var edit = 0
+    private var document: UUID?
+    private var hadAccess = false
+    private var selfEditUntil: TimeInterval = 0
+    private var queued = [PinyinSession.Event]()
+    private var showingVoice = false
+    private var drawerOpen = false
+    private var candidateExpanded = false
+    private var expandedFetched = false
+    private var lastLimitHit = false
+    private var feedbackMessage: String?
+
+    // Clipboard quick-paste state
+    private var clipState: TopStripView.ClipboardDisplay = .none
+    private var clipChangeCount: Int?
+    private var cachedClipPreviewText: String?
+    private let dismissedClipDefaultsKey = "mypeless.ime.dismissedClipChangeCount"
+
+    // Layout constraints
+    private var keyboardHeight: NSLayoutConstraint!
+    private var topStripHeight: NSLayoutConstraint!
+
+    override func loadView() {
+        inputView = KeyboardInputView(frame: .zero, inputViewStyle: .keyboard)
     }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = Palette.canvas
-        keyboardHeight = view.heightAnchor.constraint(equalToConstant: 304)
+        pasteConfiguration = UIPasteConfiguration(acceptableTypeIdentifiers: [
+            UTType.utf8PlainText.identifier,
+            UTType.plainText.identifier
+        ])
+
+        keyboardHeight = view.heightAnchor.constraint(equalToConstant: 262)
         keyboardHeight.priority = UILayoutPriority(999)
         keyboardHeight.isActive = true
+
         grid.controller = self
+        grid.popupOverlay = popupOverlay
         grid.send = { [weak self] event in self?.handle(event) }
+        grid.onCharacterTyped = { [weak self] in self?.dismissClipboardOnTyping() }
+        grid.onTrackpadChanged = { [weak self] active in self?.handleTrackpadChanged(active) }
+        grid.onMoveCursor = { [weak self] dir in self?.moveCursor(by: dir) ?? false }
 
-        dot.layer.cornerRadius = 3.5
-        identity.axis = .horizontal
-        identity.alignment = .center
-        identity.spacing = 7
-        identity.addArrangedSubview(dot)
-        identity.addArrangedSubview(name)
-        chevron.image = UIImage(systemName: "chevron.down")
-        chevron.preferredSymbolConfiguration = .init(pointSize: 11, weight: .semibold)
-        chevron.tintColor = Palette.secondary
-        identity.addArrangedSubview(chevron)
-        header.isAccessibilityElement = true
-        header.accessibilityTraits = .button
-        header.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(toggleHosts)))
-        name.textColor = Palette.primary
-        name.font = .systemFont(ofSize: 13, weight: .semibold)
-        name.lineBreakMode = .byTruncatingTail
-        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        name.widthAnchor.constraint(greaterThanOrEqualToConstant: 0).isActive = true
-        status.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
-        status.textAlignment = .center
-        status.textColor = Palette.secondary
-        status.lineBreakMode = .byTruncatingTail
-        status.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
-        statusPill.backgroundColor = accent.withAlphaComponent(0.14)
-        statusPill.layer.cornerRadius = 8
-        statusPill.layer.cornerCurve = .continuous
-        statusPill.addSubview(status)
-        status.translatesAutoresizingMaskIntoConstraints = false
-        let spacer = UIView()
-        spacer.widthAnchor.constraint(greaterThanOrEqualToConstant: 0).isActive = true
-        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        header.axis = .horizontal
-        header.alignment = .center
-        header.spacing = 8
-        header.backgroundColor = Palette.surface
-        header.layer.cornerRadius = 11
-        header.layer.cornerCurve = .continuous
-        header.isLayoutMarginsRelativeArrangement = true
-        header.directionalLayoutMargins = .init(top: 0, leading: 10, bottom: 0, trailing: 6)
-        header.addArrangedSubview(identity)
-        header.addArrangedSubview(spacer)
-        header.addArrangedSubview(statusPill)
+        topStrip.attachPasteTarget(self)
+        topStrip.onToggleDrawer = { [weak self] in self?.toggleDrawer() }
+        topStrip.onStartVoice = { [weak self] in self?.startVoice() }
+        topStrip.onPolish = { [weak self] in self?.polish() }
+        topStrip.onExitVoice = { [weak self] in self?.reject() }
+        topStrip.onToggleVoiceHosts = { [weak self] in self?.toggleDrawerInVoice() }
+        topStrip.onPastePreview = { [weak self] in self?.pasteCachedPreview() }
+        topStrip.onDismissClipboard = { [weak self] in self?.dismissClipboard() }
+        topStrip.onReturnFromSuggestions = { [weak self] in self?.returnToIdleToolbar() }
+        topStrip.candidateBar.send = { [weak self] event in self?.handle(event) }
+        topStrip.candidateBar.onToggleExpand = { [weak self] in self?.toggleCandidateExpanded() }
+        topStrip.englishSuggestions.offlineSuggest = { [weak self] word in
+            guard let self else { return [] }
+            return await self.worker.suggestEnglish(word)
+        }
+        topStrip.englishSuggestions.pick = { [weak self] word, prefix in
+            self?.applyEnglishSuggestion(word: word, prefix: prefix)
+        }
+        topStrip.englishSuggestions.onAvailabilityChanged = { [weak self] _ in
+            self?.syncTopStripMode()
+        }
 
+        candidateGrid.isHidden = true
+        candidateGrid.onPick = { [weak self] index in
+            self?.handle(.pickCandidate(index))
+        }
+        candidateGrid.onDelete = { [weak self] in
+            self?.handle(.delete)
+        }
+        candidateGrid.onCollapse = { [weak self] in
+            self?.setCandidateExpanded(false)
+        }
+
+        drawerPanel.isHidden = true
+        drawerPanel.attachPasteTarget(self)
+        drawerPanel.onSelectHost = { [weak self] idx in self?.selectHost(idx) }
+        drawerPanel.onPolish = { [weak self] in self?.polishFromDrawer() }
+        drawerPanel.onDismissKeyboard = { [weak self] in self?.hideKeyboard() }
+        drawerPanel.onOpenSettings = { [weak self] in self?.openSettingsPage() }
+
+        setupVoicePanel()
+
+        topStrip.translatesAutoresizingMaskIntoConstraints = false
+        body.translatesAutoresizingMaskIntoConstraints = false
+        popupOverlay.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(topStrip)
+        view.addSubview(body)
+
+        for child in [grid, candidateGrid, drawerPanel] {
+            body.addSubview(child)
+            child.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                child.topAnchor.constraint(equalTo: body.topAnchor),
+                child.bottomAnchor.constraint(equalTo: body.bottomAnchor),
+                child.leadingAnchor.constraint(equalTo: body.leadingAnchor),
+                child.trailingAnchor.constraint(equalTo: body.trailingAnchor)
+            ])
+        }
+        body.addSubview(voicePanel)
+        voicePanel.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            voicePanel.topAnchor.constraint(equalTo: body.topAnchor, constant: 4),
+            voicePanel.bottomAnchor.constraint(equalTo: body.bottomAnchor, constant: -4),
+            voicePanel.leadingAnchor.constraint(equalTo: body.leadingAnchor, constant: 6),
+            voicePanel.trailingAnchor.constraint(equalTo: body.trailingAnchor, constant: -6)
+        ])
+
+        view.addSubview(popupOverlay)
+        let safe = view.safeAreaLayoutGuide
+        topStripHeight = topStrip.heightAnchor.constraint(equalToConstant: 44)
+        NSLayoutConstraint.activate([
+            topStrip.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
+            topStrip.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
+            topStrip.topAnchor.constraint(equalTo: safe.topAnchor),
+            topStripHeight,
+
+            body.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
+            body.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
+            body.topAnchor.constraint(equalTo: topStrip.bottomAnchor),
+            body.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -2),
+
+            popupOverlay.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            popupOverlay.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            popupOverlay.topAnchor.constraint(equalTo: view.topAnchor),
+            popupOverlay.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
+
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(), { _, _, _, _, _ in
+            DispatchQueue.main.async { NotificationCenter.default.post(name: .imeReady, object: nil) }
+        }, IMEStore.resultNotification, nil, .deliverImmediately)
+        NotificationCenter.default.addObserver(self, selector: #selector(receive), name: .imeReady, object: nil)
+    }
+
+    private func setupVoicePanel() {
         previewCard.backgroundColor = Palette.surface
         previewCard.layer.cornerRadius = 16
         previewCard.layer.cornerCurve = .continuous
@@ -271,9 +438,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         insert.layer.cornerRadius = 16
         insert.layer.cornerCurve = .continuous
         insert.addTarget(self, action: #selector(accept), for: .touchUpInside)
+
         discard.setImage(UIImage(systemName: "xmark",
-                                withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)),
-                        for: .normal)
+                                 withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)),
+                         for: .normal)
         discard.setTitle(" 放弃", for: .normal)
         discard.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
         discard.setTitleColor(Palette.secondary, for: .normal)
@@ -298,10 +466,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         voice.titleLabel?.font = .systemFont(ofSize: 16, weight: .semibold)
         voice.clipsToBounds = false
         voice.addTarget(self, action: #selector(dictate), for: .touchUpInside)
+
         spinner.translatesAutoresizingMaskIntoConstraints = false
         spinner.color = .white
         spinner.isUserInteractionEnabled = false
         voice.addSubview(spinner)
+
         wave.translatesAutoresizingMaskIntoConstraints = false
         wave.isUserInteractionEnabled = false
         wave.alignment = .center
@@ -328,22 +498,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         guide.titleLabel?.textAlignment = .center
         guide.addTarget(self, action: #selector(openApp), for: .touchUpInside)
 
-        toolKey(microphone, "mic.fill", nil, "开始语音输入", #selector(startVoice))
-        microphone.tintColor = Palette.adaptive(0x047857, 0x34d399)
-        microphone.normalFill = Palette.micFill
-        microphone.pressedFill = Palette.micPressed
-        microphone.backgroundColor = Palette.micFill
-        toolKey(polishKey, "sparkles", nil, "AI 润色选中或最近文字", #selector(polish))
-        toolKey(hideKey, "keyboard.chevron.compact.down", nil, "收起键盘", #selector(hideKeyboard))
-        toolKey(back, "keyboard", nil, "返回打字", #selector(reject))
-        let toolbar = UIStackView(arrangedSubviews: [header, polishKey, microphone, back, hideKey])
-        toolbar.spacing = 6
-        for button in [polishKey, microphone, back, hideKey] {
-            let width = button.widthAnchor.constraint(equalToConstant: 38)
-            width.priority = UILayoutPriority(999)
-            width.isActive = true
-        }
-
         actions.axis = .horizontal
         actions.alignment = .fill
         actions.spacing = 8
@@ -351,45 +505,19 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         actions.addArrangedSubview(guide)
         actions.addArrangedSubview(voice)
         actions.addArrangedSubview(insert)
+
         voicePanel.axis = .vertical
         voicePanel.spacing = 6
+        voicePanel.isHidden = true
         voicePanel.addArrangedSubview(previewCard)
         voicePanel.addArrangedSubview(actions)
-        for child in [grid, voicePanel] {
-            body.addSubview(child)
-            child.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                child.topAnchor.constraint(equalTo: body.topAnchor),
-                child.bottomAnchor.constraint(equalTo: body.bottomAnchor),
-                child.leadingAnchor.constraint(equalTo: body.leadingAnchor),
-                child.trailingAnchor.constraint(equalTo: body.trailingAnchor)
-            ])
-        }
-        let panel = UIStackView(arrangedSubviews: [toolbar, body])
-        panel.axis = .vertical
-        panel.spacing = 4
-        panel.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(panel)
-        let safe = view.safeAreaLayoutGuide
-        let previewMinimum = previewCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 88)
+
+        let previewMinimum = previewCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 72)
         previewMinimum.priority = UILayoutPriority(rawValue: 250)
-        toolbarHeight = toolbar.heightAnchor.constraint(equalToConstant: 36)
         NSLayoutConstraint.activate([
-            panel.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 4),
-            panel.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -4),
-            panel.topAnchor.constraint(equalTo: safe.topAnchor, constant: 4),
-            panel.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -4),
-            toolbarHeight,
-            actions.heightAnchor.constraint(equalToConstant: 54),
+            actions.heightAnchor.constraint(equalToConstant: 52),
             previewMinimum,
-            dot.widthAnchor.constraint(equalToConstant: 7),
-            dot.heightAnchor.constraint(equalToConstant: 7),
             discard.widthAnchor.constraint(equalToConstant: 72),
-            statusPill.widthAnchor.constraint(lessThanOrEqualTo: header.widthAnchor, multiplier: 0.62),
-            status.leadingAnchor.constraint(equalTo: statusPill.leadingAnchor, constant: 8),
-            status.trailingAnchor.constraint(equalTo: statusPill.trailingAnchor, constant: -8),
-            status.topAnchor.constraint(equalTo: statusPill.topAnchor, constant: 3),
-            status.bottomAnchor.constraint(equalTo: statusPill.bottomAnchor, constant: -3),
             preview.leadingAnchor.constraint(equalTo: previewCard.leadingAnchor, constant: 2),
             preview.trailingAnchor.constraint(equalTo: previewCard.trailingAnchor, constant: -2),
             preview.topAnchor.constraint(equalTo: previewCard.topAnchor, constant: 1),
@@ -405,132 +533,32 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         insert.setContentCompressionResistancePriority(.required, for: .horizontal)
         voice.setContentHuggingPriority(.defaultLow, for: .horizontal)
         voice.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(), { _, _, _, _, _ in
-            DispatchQueue.main.async { NotificationCenter.default.post(name: .imeReady, object: nil) }
-        }, IMEStore.resultNotification, nil, .deliverImmediately)
-        NotificationCenter.default.addObserver(self, selector: #selector(receive), name: .imeReady, object: nil)
     }
 
     deinit {
         CFNotificationCenterRemoveEveryObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque())
     }
 
-    private func refreshRoutes() {
-        guard visible, hasFullAccess, !hosts.isEmpty, discovery == nil else { return }
-        discovery = IMECompute().discover(hosts) { [weak self] endpoints in
-            guard let self, self.visible else { return }
-            self.discovery = nil
-            guard self.hasFullAccess else { self.reject(); return }
-            if self.host == nil || self.phase == .idle {
-                self.routes = endpoints
-                self.host = self.route?.config
-                if self.picker != nil { self.showHosts() }
-                if self.phase == .opening, self.web == nil {
-                    self.beginCapture()
-                } else if self.host != nil, let pcm = self.buffered {
-                    self.buffered = nil
-                    self.expiry?.invalidate()
-                    self.submit(pcm: pcm)
-                } else { self.render() }
-            }
-            self.retry?.invalidate()
-            self.retry = Timer.scheduledTimer(withTimeInterval: self.host == nil ? 1 : 10, repeats: false) { [weak self] _ in
-                guard let self else { return }
-                if self.phase == .idle || self.host == nil { self.refreshRoutes() }
-            }
-        }
-    }
-
-    @objc private func toggleHosts() {
-        guard phase == .idle, pending == nil, !hosts.isEmpty else { return }
-        grid.stopDeleting()
-        if picker != nil { picker?.removeFromSuperview(); picker = nil }
-        else { showHosts() }
-    }
-
-    private func showHosts() {
-        picker?.removeFromSuperview()
-        let list = UIScrollView(frame: body.bounds)
-        list.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        list.layer.cornerRadius = 14
-        list.layer.cornerCurve = .continuous
-        list.backgroundColor = Palette.surface
-        body.addSubview(list)
-        picker = list
-        let rowHeight = 40
-        let hairline = 1 / max(traitCollection.displayScale, 2)
-        for row in 0...hosts.count {
-            let index: Int? = row == 0 ? nil : row - 1
-            let button = UIButton(type: .system)
-            button.frame = CGRect(x: 12, y: row * rowHeight, width: Int(list.bounds.width) - 24, height: rowHeight)
-            button.autoresizingMask = [.flexibleWidth]
-            button.contentHorizontalAlignment = .left
-            button.titleLabel?.lineBreakMode = .byTruncatingTail
-            if row > 0 {
-                let sep = UIView(frame: CGRect(x: 12, y: CGFloat(row * rowHeight), width: max(0, list.bounds.width - 24), height: hairline))
-                sep.autoresizingMask = [.flexibleWidth]
-                sep.backgroundColor = Palette.border
-                list.addSubview(sep)
-            }
-            var title = "自动"
-            var detail = "局域网优先 · 低延迟优先"
-            if let index {
-                title = hosts[index]["hostName"] as? String ?? "电脑"
-                if let r = routes.first(where: { $0.index == index }) {
-                    detail = (r.local ? "局域网" : "远程") + " · \(r.milliseconds) ms" +
-                        (r.ai == nil ? " · AI 未知" : r.ai == true ? " · AI" : " · 未配置 AI")
-                } else { detail = discovery == nil ? "离线" : "探测中" }
-            }
-            let mark = UIImageView(image: UIImage(systemName: "checkmark"))
-            mark.tintColor = Palette.rgb(0x059669)
-            mark.alpha = choice == index ? 1 : 0
-            mark.contentMode = .scaleAspectFit
-            mark.widthAnchor.constraint(equalToConstant: 16).isActive = true
-            let label = UILabel(), meta = UILabel()
-            label.text = title
-            label.font = .systemFont(ofSize: 14, weight: .semibold)
-            label.textColor = Palette.primary
-            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            meta.text = detail
-            meta.font = .systemFont(ofSize: 12)
-            meta.textColor = Palette.secondary
-            let line = UIStackView(arrangedSubviews: [mark, label, meta])
-            line.isUserInteractionEnabled = false
-            line.spacing = 8
-            line.alignment = .center
-            line.frame = button.bounds
-            line.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            button.addSubview(line)
-            button.accessibilityLabel = title + "，" + detail
-            if choice == index { button.accessibilityTraits.insert(.selected) }
-            button.addAction(UIAction { [weak self] _ in
-                guard let self, self.phase == .idle else { return }
-                if let index, let token = self.hosts[index]["computeToken"] as? String {
-                    try? IMEStore.save(["id": Data(SHA256.hash(data: Data(token.utf8))).base64EncodedString()], account: "keyboardChoice")
-                } else { try? IMEStore.save(nil, account: "keyboardChoice") }
-                self.choice = index
-                self.fallback = false
-                self.host = self.route?.config
-                self.toggleHosts()
-                self.render()
-                self.retry?.invalidate()
-                self.refreshRoutes()
-            }, for: .touchUpInside)
-            list.addSubview(button)
-        }
-        list.contentSize = CGSize(width: 0, height: rowHeight * (hosts.count + 1))
-        list.flashScrollIndicators()
-    }
+    // MARK: - Lifecycle & Layout Heights (262pt portrait / 198pt landscape, zero jump)
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         visible = true
         fallback = false
         showingVoice = false
+        drawerOpen = false
+        candidateExpanded = false
+        expandedFetched = false
         feedbackMessage = nil
+
+        grid.prepareHaptics()
         resetTyping()
         grid.reset()
-        if session.enabled { decode() }
+
+        let shared = hasFullAccess
+        Task { [worker] in await worker.refreshPacks(shared: shared) }
+
+        if session.enabled && !session.previous.isEmpty { decode() }
         choice = nil
         hosts = []
         if hasFullAccess, let config = IMEStore.load() {
@@ -547,6 +575,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             }
         }
         refreshRoutes()
+        if hasFullAccess {
+            triggerDomainSync(hostConfig: host)
+        }
+        probeClipboard()
+        updateHeights()
         render()
         DispatchQueue.main.async { [weak self] in self?.receive() }
     }
@@ -561,18 +594,18 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         visible = false
         resetTyping()
         grid.suspend()
+        candidateGrid.stopDeleting()
+        popupOverlay.dismissAll()
         generation += 1
-        discovery?.cancel()
-        discovery = nil
+        discovery?.cancel(); discovery = nil
+        domainSyncTask?.cancel(); domainSyncTask = nil
         retry?.invalidate()
         expiry?.invalidate()
-        submission?.cancel()
-        submission = nil
+        submission?.cancel(); submission = nil
         buffered = nil
         pending = nil
-        picker?.removeFromSuperview()
-        picker = nil
-        grid.stopDeleting()
+        drawerOpen = false
+        candidateExpanded = false
         closeCapture()
         phase = .idle
         liveText = ""
@@ -580,16 +613,23 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         routes = []
         choice = nil
         hosts = []
+        cachedClipPreviewText = nil
         super.viewWillDisappear(animated)
+    }
+
+    private func updateHeights() {
+        let compact = traitCollection.verticalSizeClass == .compact
+        let isSecure = secure
+        let stripH: CGFloat = isSecure ? 0 : (compact ? 36 : 44)
+        let bodyH: CGFloat = compact ? 160 : 216
+        let totalH: CGFloat = stripH + bodyH + 2
+        if topStripHeight.constant != stripH { topStripHeight.constant = stripH }
+        if keyboardHeight.constant != totalH { keyboardHeight.constant = totalH }
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        let compact = traitCollection.verticalSizeClass == .compact
-        let height: CGFloat = compact ? 212 : 304
-        let barHeight: CGFloat = compact ? 32 : 36
-        if keyboardHeight.constant != height { keyboardHeight.constant = height }
-        if toolbarHeight.constant != barHeight { toolbarHeight.constant = barHeight }
+        updateHeights()
         if visible { grid.syncGlobe() }
         if preview.bounds.width > 0, preview.bounds.width != previewWidth {
             previewWidth = preview.bounds.width
@@ -602,71 +642,125 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     override func textDidChange(_ textInput: UITextInput?) {
         super.textDidChange(textInput)
-        refreshTyping()
+        refreshTyping(isSelectionOnly: false)
     }
 
     override func selectionDidChange(_ textInput: UITextInput?) {
         super.selectionDidChange(textInput)
-        refreshTyping()
+        refreshTyping(isSelectionOnly: true)
     }
+
+    // MARK: - Lightweight Editor Tracking (zero per-keystroke SHA-256)
 
     private var secure: Bool { textDocumentProxy.isSecureTextEntry == true }
 
-    private func rememberEditor() {
+    private func rememberDocument() {
         hadAccess = hasFullAccess
         document = textDocumentProxy.documentIdentifier
-        cursor = secure ? nil : fingerprint
     }
 
-    private var sameEditor: Bool {
-        document == textDocumentProxy.documentIdentifier && session.secure == secure &&
-            hadAccess == hasFullAccess && (secure || cursor == fingerprint)
+    private var sameDocument: Bool {
+        document == textDocumentProxy.documentIdentifier &&
+            session.secure == secure &&
+            hadAccess == hasFullAccess
+    }
+
+    // SHA-256 fingerprint is ONLY computed for voice dictation, AI polish, and bridged results.
+    private var fingerprint: String? {
+        let proxy = textDocumentProxy
+        let before = proxy.documentContextBeforeInput, after = proxy.documentContextAfterInput
+        guard before != nil || after != nil || proxy.selectedText?.isEmpty == false,
+              let data = try? JSONEncoder().encode([proxy.documentIdentifier.uuidString, before, after, proxy.selectedText]) else { return nil }
+        return Data(SHA256.hash(data: data)).base64EncodedString()
     }
 
     private func cancelTyping() {
-        decoding?.cancel()
-        decoding = nil
+        decoding?.cancel(); decoding = nil
+        expansionTask?.cancel(); expansionTask = nil
         queued.removeAll()
         edit += 1
-        Task { [worker, edit] in await worker.release(before: edit) }
+        expandedFetched = false
     }
 
     private func resetTyping() {
         cancelTyping()
+        if candidateExpanded { setCandidateExpanded(false, animated: false) }
         _ = session.send(.reset)
         session.setSecure(secure)
-        rememberEditor()
+        rememberDocument()
+        lastLimitHit = false
         grid.show(session)
-        microphone.isEnabled = !secure
-        microphone.alpha = secure ? 0.38 : 1
+        topStrip.candidateBar.show(session, limit: false, expanded: false)
+        topStrip.englishSuggestions.cancel()
+        topStrip.setVoiceEnabled(!secure)
+        if secure {
+            clipState = .none
+            cachedClipPreviewText = nil
+            topStrip.setClipboard(.none)
+        }
+        updateHeights()
+        syncTopStripMode()
         if isViewLoaded { refreshLayers() }
     }
 
-    private func decode() {
-        decoding?.cancel()
+    // MARK: - Two-Stage Decode (limit: 64 normal, limit: 100 on expand)
+
+    private func decode(limit: Int = 64, isExpansion: Bool = false) {
+        if isExpansion {
+            expansionTask?.cancel()
+        } else {
+            decoding?.cancel()
+            expansionTask?.cancel()
+            expansionTask = nil
+            expandedFetched = false
+        }
         let current = session, revision = edit, shared = hasFullAccess
-        decoding = Task { [weak self, worker] in
-            let values = (try? await worker.query(current, edit: revision, shared: shared)) ?? []
+        let task = Task { [weak self, worker] in
+            let values = (try? await worker.query(current, limit: limit)) ?? []
             guard !Task.isCancelled, let self, self.visible, self.edit == revision,
                   self.session.generation == current.generation else { return }
-            self.decoding = nil
-            guard self.sameEditor, self.hasFullAccess == shared else { self.resetTyping(); return }
+            if isExpansion {
+                self.expansionTask = nil
+                self.expandedFetched = true
+            } else {
+                self.decoding = nil
+            }
+            guard self.sameDocument, self.hasFullAccess == shared else { self.resetTyping(); return }
             self.session.receive(values, generation: current.generation)
-            self.grid.show(self.session)
-            let pending = self.queued
-            self.queued = []
-            for event in pending { self.handle(event) }
+            self.topStrip.candidateBar.show(self.session, limit: self.lastLimitHit, expanded: self.candidateExpanded)
+            if self.candidateExpanded {
+                self.candidateGrid.update(candidates: self.session.displayCandidates,
+                                          composing: self.session.composing,
+                                          preserveOffset: isExpansion)
+            }
+            self.syncTopStripMode()
+            if !isExpansion {
+                let pendingEvents = self.queued
+                self.queued = []
+                for event in pendingEvents { self.handle(event) }
+            }
+        }
+        if isExpansion {
+            expansionTask = task
+        } else {
+            decoding = task
         }
     }
 
     private func handle(_ event: PinyinSession.Event) {
         guard visible, !showingVoice else { return }
         if event == .reset { resetTyping(); return }
-        if !sameEditor {
+        if !sameDocument {
             resetTyping()
-            if case .pick = event { return }
+            switch event {
+            case .pick, .pickCandidate: return
+            default: break
+            }
         }
-        // A fast space or punctuation must use the current query, never a previous page.
+        if drawerOpen {
+            setDrawerOpen(false)
+        }
+        // A fast space or punctuation must use the current query, never stale candidates.
         if decoding != nil && session.composing {
             var wait = !queued.isEmpty
             switch event {
@@ -676,101 +770,645 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             }
             if wait { queued.append(event); return }
         }
-        let token = session.generation, composing = session.composing
+        let token = session.generation
+        let wasComposing = session.composing
         let actions = session.send(event)
+        var mutatedProxy = false
         for action in actions {
             switch action {
-            case .insert(let text): textDocumentProxy.insertText(text)
-            case .delete: textDocumentProxy.deleteBackward()
+            case .insert(let text):
+                textDocumentProxy.insertText(text)
+                mutatedProxy = true
+            case .delete:
+                textDocumentProxy.deleteBackward()
+                mutatedProxy = true
             case .limit: break
             }
         }
-        rememberEditor()
-        if token != session.generation {
-            decoding?.cancel()
-            decoding = nil
-            if !composing && session.composing { edit += 1 }
-            if session.enabled && (session.composing || !session.previous.isEmpty) { decode() }
+        if mutatedProxy {
+            selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.14
         }
-        grid.show(session, limit: actions.contains(.limit))
-        grid.refresh()
+        rememberDocument()
+        lastLimitHit = actions.contains(.limit)
+
+        // Auto-collapse expanded candidate panel when a candidate is picked or pinyin becomes empty
+        let picked: Bool
+        switch event {
+        case .pick, .pickCandidate, .toggle, .numbers, .space, .enter: picked = true
+        default: picked = false
+        }
+        if candidateExpanded && (picked || (!session.composing && session.candidates.isEmpty)) {
+            setCandidateExpanded(false)
+        }
+
+        if token != session.generation {
+            decoding?.cancel(); decoding = nil
+            expansionTask?.cancel(); expansionTask = nil
+            expandedFetched = false
+            if !wasComposing && session.composing { edit += 1 }
+            if session.enabled && (session.composing || !session.previous.isEmpty) {
+                decode(limit: candidateExpanded ? 100 : 64, isExpansion: false)
+            }
+        }
+        grid.show(session)
+        topStrip.candidateBar.show(session, limit: lastLimitHit, expanded: candidateExpanded)
+        if candidateExpanded {
+            candidateGrid.update(candidates: session.displayCandidates,
+                                 composing: session.composing,
+                                 preserveOffset: false)
+        }
+        updateEnglishSuggestions()
         updatePolish()
+        syncTopStripMode()
     }
 
-    private func prepareVoice() -> Bool {
-        guard !secure, visible, view.window != nil else { return false }
-        if !sameEditor { resetTyping(); return false }
-        guard queued.isEmpty else { return false }
-        let proxy = textDocumentProxy
-        guard session.beginVoice(commit: { text in
-            proxy.insertText(text)
-            return true // UITextDocumentProxy has no acknowledgement. Never retry a write.
-        }) else { return false }
-        cancelTyping()
-        grid.suspend()
-        rememberEditor()
-        return true
-    }
-
-    private func refreshTyping() {
+    private func refreshTyping(isSelectionOnly: Bool) {
         guard visible else { return }
-        if !sameEditor {
+        // Ignore selectionDidChange while spacebar trackpad is moving cursor!
+        if grid.isTrackpadActive { return }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        if !sameDocument {
             if showingVoice { reject() }
+            resetTyping()
+            probeClipboard()
+        } else if now > selfEditUntil && (session.composing || !session.previous.isEmpty || candidateExpanded) {
+            // External tap / cursor reposition in the host field
             resetTyping()
         }
         guard phase == .idle, !showingVoice else { return }
         grid.refresh()
-        updatePolish()
+        if !isSelectionOnly || now > selfEditUntil {
+            updateEnglishSuggestions()
+            updatePolish()
+            syncTopStripMode()
+        }
         if pending != nil { render() }
     }
+
+    private func updateEnglishSuggestions() {
+        if !session.enabled && !secure && !showingVoice && !drawerOpen && grid.isLettersPage {
+            topStrip.englishSuggestions.update(textDocumentProxy, enabled: true)
+        } else {
+            topStrip.englishSuggestions.cancel()
+        }
+    }
+
+    private func applyEnglishSuggestion(word: String, prefix: String?) {
+        guard !session.enabled, !secure else { return }
+        let proxy = textDocumentProxy
+        if let prefix {
+            guard EnglishSuggestions.prefix(proxy) == prefix else {
+                updateEnglishSuggestions()
+                return
+            }
+            for _ in prefix { proxy.deleteBackward() }
+        }
+        selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.14
+        proxy.insertText(word + " ")
+        topStrip.englishSuggestions.cancel()
+        updatePolish()
+        syncTopStripMode()
+    }
+
+    // MARK: - Candidate Expanded Grid Panel
+
+    private func toggleCandidateExpanded() {
+        setCandidateExpanded(!candidateExpanded)
+    }
+
+    private func setCandidateExpanded(_ expanded: Bool, animated: Bool = true) {
+        guard candidateExpanded != expanded else { return }
+        if expanded && (secure || showingVoice || session.displayCandidates.isEmpty) { return }
+        candidateExpanded = expanded
+        if expanded {
+            setDrawerOpen(false)
+            grid.suspend()
+            candidateGrid.update(candidates: session.displayCandidates,
+                                 composing: session.composing,
+                                 preserveOffset: false)
+            candidateGrid.isHidden = false
+            grid.isHidden = true
+            if animated && !UIAccessibility.isReduceMotionEnabled {
+                candidateGrid.alpha = 0
+                candidateGrid.transform = CGAffineTransform(translationX: 0, y: 6)
+                UIView.animate(withDuration: 0.15, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+                    self.candidateGrid.alpha = 1
+                    self.candidateGrid.transform = .identity
+                }
+            } else {
+                candidateGrid.alpha = 1
+                candidateGrid.transform = .identity
+            }
+            // Two-stage background expansion: 64 -> 100 candidates without blocking open
+            if session.composing && session.candidates.count >= 48 && !expandedFetched {
+                decode(limit: 100, isExpansion: true)
+            }
+        } else {
+            candidateGrid.stopDeleting()
+            candidateGrid.isHidden = true
+            candidateGrid.transform = .identity
+            grid.isHidden = showingVoice || drawerOpen
+        }
+        topStrip.candidateBar.setExpanded(expanded, animated: animated)
+        syncTopStripMode()
+    }
+
+    // MARK: - Spacebar Trackpad
+
+    private func handleTrackpadChanged(_ active: Bool) {
+        if active {
+            if candidateExpanded { setCandidateExpanded(false, animated: false) }
+            if drawerOpen { setDrawerOpen(false) }
+        } else {
+            rememberDocument()
+            updateEnglishSuggestions()
+            updatePolish()
+        }
+        syncTopStripMode()
+    }
+
+    private func moveCursor(by dir: Int) -> Bool {
+        let proxy = textDocumentProxy
+        let beforePrev = proxy.documentContextBeforeInput?.suffix(4)
+        let afterPrev = proxy.documentContextAfterInput?.prefix(4)
+        proxy.adjustTextPosition(byCharacterOffset: dir)
+        let beforeNow = proxy.documentContextBeforeInput?.suffix(4)
+        let afterNow = proxy.documentContextAfterInput?.prefix(4)
+        return beforePrev != beforeNow || afterPrev != afterNow
+    }
+
+    // MARK: - Top Strip Priority State Machine
+
+    private func syncTopStripMode() {
+        if secure {
+            topStrip.setMode(.hidden, animated: false)
+            return
+        }
+        if grid.isTrackpadActive {
+            topStrip.setMode(.trackpad)
+            return
+        }
+        if showingVoice {
+            topStrip.setMode(.voice)
+            return
+        }
+        if candidateExpanded {
+            topStrip.setMode(.candidateExpanded)
+            return
+        }
+        if session.enabled && session.composing {
+            topStrip.setMode(.composing)
+            return
+        }
+        if session.enabled && !session.displayCandidates.isEmpty && !drawerOpen {
+            topStrip.setMode(.association)
+            return
+        }
+        if !session.enabled && topStrip.englishSuggestions.hasSuggestions && !drawerOpen {
+            topStrip.setMode(.englishSuggestions)
+            return
+        }
+        if clipState != .none && !drawerOpen {
+            topStrip.setClipboard(clipState)
+            topStrip.setMode(.clipboard)
+            return
+        }
+        topStrip.setMode(.idle)
+    }
+
+    private func returnToIdleToolbar() {
+        if session.composing { return }
+        _ = session.send(.reset)
+        topStrip.candidateBar.show(session, limit: false, expanded: false)
+        topStrip.englishSuggestions.cancel()
+        syncTopStripMode()
+    }
+
+    // MARK: - Clipboard Quick-Paste (iOS 16+ Zero-Popup Dual-Mode)
+
+    private var lastDismissedClipCount: Int {
+        get { sharedDefaults.integer(forKey: dismissedClipDefaultsKey) }
+        set { sharedDefaults.set(newValue, forKey: dismissedClipDefaultsKey) }
+    }
+
+    private var sharedDefaults: UserDefaults {
+        if let group = Bundle.main.object(forInfoDictionaryKey: "IMEAppGroup") as? String,
+           let suite = UserDefaults(suiteName: group) {
+            return suite
+        }
+        return .standard
+    }
+
+    private var clipboardPreviewEnabled: Bool {
+        if let group = Bundle.main.object(forInfoDictionaryKey: "IMEAppGroup") as? String,
+           let suite = UserDefaults(suiteName: group),
+           suite.object(forKey: "clipboardPreview") != nil {
+            return suite.bool(forKey: "clipboardPreview")
+        }
+        return IMEStore.load("prefs")?["clipboardPreview"] as? Bool == true
+    }
+
+    private func probeClipboard() {
+        guard !secure, hasFullAccess else {
+            clipState = .none
+            cachedClipPreviewText = nil
+            topStrip.setClipboard(.none)
+            syncTopStripMode()
+            return
+        }
+        let pb = UIPasteboard.general
+        let count = pb.changeCount
+        guard count != 0, count != lastDismissedClipCount, pb.hasStrings else {
+            clipState = .none
+            cachedClipPreviewText = nil
+            topStrip.setClipboard(.none)
+            syncTopStripMode()
+            return
+        }
+        clipChangeCount = count
+        if clipboardPreviewEnabled {
+            // Mode 2 (opt-in): read snippet once; if denied/nil, mark dismissed immediately so we never spam prompts.
+            guard let raw = pb.string else {
+                lastDismissedClipCount = count
+                clipState = .none
+                cachedClipPreviewText = nil
+                topStrip.setClipboard(.none)
+                syncTopStripMode()
+                return
+            }
+            let capped = Self.capUTF8(raw, maxBytes: 64 * 1024)
+            let cleaned = capped.replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .replacingOccurrences(of: "\r", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else {
+                lastDismissedClipCount = count
+                clipState = .none
+                cachedClipPreviewText = nil
+                topStrip.setClipboard(.none)
+                syncTopStripMode()
+                return
+            }
+            cachedClipPreviewText = capped
+            let snippet = cleaned.count > 16 ? String(cleaned.prefix(16)) + "…" : cleaned
+            clipState = .preview(snippet: snippet)
+            topStrip.setClipboard(clipState)
+            syncTopStripMode()
+            return
+        }
+
+        // Mode 1 (default, 100% zero system alert): UIPasteControl + silent detectPatterns tag.
+        cachedClipPreviewText = nil
+        clipState = .pasteControl(tag: nil)
+        topStrip.setClipboard(clipState)
+        syncTopStripMode()
+
+        let expectedCount = count
+        let keyPaths: Set<PartialKeyPath<UIPasteboard.DetectedValues>> = [\.probableWebURL, \.number]
+        pb.detectPatterns(for: keyPaths) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, self.visible, !self.secure,
+                      self.clipChangeCount == expectedCount,
+                      case .pasteControl = self.clipState else { return }
+                if case .success(let patterns) = result {
+                    let tag: String? = patterns.contains(\.probableWebURL) ? "网址"
+                        : patterns.contains(\.number) ? "数字" : nil
+                    if let tag {
+                        self.clipState = .pasteControl(tag: tag)
+                        self.topStrip.setClipboard(self.clipState)
+                    }
+                }
+            }
+        }
+    }
+
+    override func paste(itemProviders: [NSItemProvider]) {
+        guard visible, !secure else { return }
+        guard let provider = itemProviders.first(where: { $0.canLoadObject(ofClass: NSString.self) }) else { return }
+        provider.loadObject(ofClass: NSString.self) { [weak self] object, _ in
+            guard let text = object as? String, !text.isEmpty else { return }
+            let safeText = Self.capUTF8(text, maxBytes: 64 * 1024)
+            DispatchQueue.main.async {
+                guard let self, self.visible, !self.secure else { return }
+                self.insertPastedText(safeText)
+            }
+        }
+    }
+
+    private func pasteCachedPreview() {
+        guard visible, !secure, let text = cachedClipPreviewText, !text.isEmpty else {
+            dismissClipboard()
+            return
+        }
+        insertPastedText(text)
+    }
+
+    private func insertPastedText(_ text: String) {
+        if drawerOpen { setDrawerOpen(false) }
+        if candidateExpanded { setCandidateExpanded(false) }
+        if session.composing { _ = session.send(.reset) }
+        selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.14
+        textDocumentProxy.insertText(text)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
+        lastDismissedClipCount = UIPasteboard.general.changeCount
+        clipState = .none
+        cachedClipPreviewText = nil
+        topStrip.setClipboard(.none)
+        rememberDocument()
+        updatePolish()
+        syncTopStripMode()
+    }
+
+    private func dismissClipboard() {
+        if let count = clipChangeCount {
+            lastDismissedClipCount = count
+        } else {
+            lastDismissedClipCount = UIPasteboard.general.changeCount
+        }
+        clipState = .none
+        cachedClipPreviewText = nil
+        topStrip.setClipboard(.none)
+        syncTopStripMode()
+    }
+
+    private func dismissClipboardOnTyping() {
+        guard clipState != .none else { return }
+        dismissClipboard()
+    }
+
+    private static func capUTF8(_ text: String, maxBytes: Int) -> String {
+        guard text.utf8.count > maxBytes else { return text }
+        var bytes = 0
+        var end = text.startIndex
+        for idx in text.indices {
+            let charBytes = text[idx].utf8.count
+            if bytes + charBytes > maxBytes { break }
+            bytes += charBytes
+            end = text.index(after: idx)
+        }
+        return String(text[..<end])
+    }
+
+    // MARK: - Quick Utility Drawer & Host Selection
+
+    private func toggleDrawer() {
+        guard phase == .idle, pending == nil else { return }
+        setDrawerOpen(!drawerOpen)
+    }
+
+    private func toggleDrawerInVoice() {
+        guard phase == .idle, pending == nil, !hosts.isEmpty else { return }
+        setDrawerOpen(!drawerOpen)
+    }
+
+    private func setDrawerOpen(_ open: Bool) {
+        guard drawerOpen != open else { return }
+        drawerOpen = open
+        topStrip.setDrawerOpen(open)
+        if open {
+            if candidateExpanded { setCandidateExpanded(false, animated: false) }
+            grid.suspend()
+            drawerPanel.clearBanner()
+            drawerPanel.setHasFullAccess(hasFullAccess)
+            refreshDrawerHosts()
+            drawerPanel.isHidden = false
+            grid.isHidden = true
+            voicePanel.isHidden = true
+        } else {
+            drawerPanel.isHidden = true
+            grid.isHidden = showingVoice || candidateExpanded
+            voicePanel.isHidden = !showingVoice
+        }
+        syncTopStripMode()
+    }
+
+    private func refreshDrawerHosts() {
+        guard hasFullAccess else {
+            drawerPanel.updateHosts([], emptyHint: "请先在系统设置中开启「允许完全访问」以连接电脑")
+            return
+        }
+        guard !hosts.isEmpty else {
+            drawerPanel.updateHosts([], emptyHint: "尚未配对电脑，轻点打开主 App 设置")
+            return
+        }
+        var rows = [DrawerPanelView.HostRow]()
+        let autoOnline = route != nil
+        rows.append(DrawerPanelView.HostRow(
+            index: nil,
+            title: "自动（局域网优先）",
+            detail: autoOnline ? "已就绪" : (discovery != nil ? "探测中…" : "离线"),
+            dotColor: autoOnline ? Palette.mint : (discovery != nil ? Palette.amber : Palette.rgb(0x94a3b8)),
+            selected: choice == nil
+        ))
+        for (i, item) in hosts.enumerated() {
+            let title = item["hostName"] as? String ?? "电脑"
+            let detail: String
+            let dotColor: UIColor
+            if let r = routes.first(where: { $0.index == i }) {
+                let net = r.local ? "局域网" : "远程"
+                let ai = r.ai == true ? " · AI" : (r.ai == false ? " · 无AI" : "")
+                detail = "\(net) \(r.milliseconds)ms\(ai)"
+                dotColor = Palette.mint
+            } else if discovery != nil {
+                detail = "探测中…"
+                dotColor = Palette.amber
+            } else {
+                detail = "离线"
+                dotColor = Palette.rgb(0x94a3b8)
+            }
+            rows.append(DrawerPanelView.HostRow(
+                index: i, title: title, detail: detail, dotColor: dotColor, selected: choice == i
+            ))
+        }
+        drawerPanel.updateHosts(rows)
+    }
+
+    private func selectHost(_ index: Int?) {
+        guard phase == .idle else { return }
+        if let index, let token = hosts[index]["computeToken"] as? String {
+            try? IMEStore.save(["id": Data(SHA256.hash(data: Data(token.utf8))).base64EncodedString()], account: "keyboardChoice")
+        } else {
+            try? IMEStore.save(nil, account: "keyboardChoice")
+        }
+        choice = index
+        fallback = false
+        host = route?.config
+        setDrawerOpen(false)
+        render()
+        retry?.invalidate()
+        refreshRoutes()
+    }
+
+    private func polishFromDrawer() {
+        if !hasFullAccess {
+            drawerPanel.showBanner("请先开启键盘完全访问权限")
+            return
+        }
+        if hosts.isEmpty || host == nil {
+            drawerPanel.showBanner("当前未连接电脑")
+            return
+        }
+        if route?.ai != true {
+            drawerPanel.showBanner("当前电脑未配置 AI 润色")
+            return
+        }
+        guard polishSource?.isEmpty == false else {
+            drawerPanel.showBanner("请先输入或选中需要润色的文字")
+            return
+        }
+        setDrawerOpen(false)
+        polish()
+    }
+
+    private func openSettingsPage() {
+        guard let url = URL(string: "mypeless-remote://keyboard-settings") else { return }
+        openExternalURL(url)
+    }
+
+    // MARK: - Routes & Dynamic Domain Sync
+
+    private func refreshRoutes() {
+        guard visible, hasFullAccess, !hosts.isEmpty, discovery == nil else { return }
+        updateStatusDot()
+        discovery = IMECompute().discover(hosts) { [weak self] endpoints in
+            guard let self, self.visible else { return }
+            self.discovery = nil
+            guard self.hasFullAccess else { self.reject(); return }
+            if self.host == nil || self.phase == .idle {
+                self.routes = endpoints
+                self.host = self.route?.config
+                if let hostConfig = self.host {
+                    self.triggerDomainSync(hostConfig: hostConfig)
+                }
+                if self.drawerOpen { self.refreshDrawerHosts() }
+                if self.phase == .opening, self.web == nil {
+                    self.beginCapture()
+                } else if self.host != nil, let pcm = self.buffered {
+                    self.buffered = nil
+                    self.expiry?.invalidate()
+                    self.submit(pcm: pcm)
+                } else { self.render() }
+            }
+            self.retry?.invalidate()
+            self.retry = Timer.scheduledTimer(withTimeInterval: self.host == nil ? 1 : 10, repeats: false) { [weak self] _ in
+                guard let self else { return }
+                if self.phase == .idle || self.host == nil { self.refreshRoutes() }
+            }
+        }
+    }
+
+    private func triggerDomainSync(hostConfig: [String: Any]?) {
+        guard hasFullAccess else { return }
+        domainSyncTask?.cancel()
+        domainSyncTask = Task.detached(priority: .utility) { [worker] in
+            await worker.syncRecommendedDomains(hostConfig: hostConfig)
+        }
+    }
+
+    private func updateStatusDot() {
+        let tone: TopStripView.DotTone
+        if !hasFullAccess || hosts.isEmpty {
+            tone = .offline
+        } else if route != nil {
+            tone = .ready
+        } else if discovery != nil {
+            tone = .discovering
+        } else {
+            tone = .offline
+        }
+        topStrip.setStatusDot(tone)
+    }
+
+    // MARK: - Polish & Voice Input
 
     private var polishSource: String? {
         let proxy = textDocumentProxy
         if let selection = proxy.selectedText, !selection.isEmpty { return selection }
-        return proxy.documentContextBeforeInput?.components(separatedBy: .newlines).last
+        guard let before = proxy.documentContextBeforeInput, !before.isEmpty else { return nil }
+        if let nl = before.lastIndex(of: "\n") {
+            let tail = before[before.index(after: nl)...]
+            return tail.isEmpty ? nil : String(tail)
+        }
+        return before
+    }
+
+    private func hasFastPolishContext() -> Bool {
+        let proxy = textDocumentProxy
+        if let selection = proxy.selectedText, !selection.isEmpty { return true }
+        guard let before = proxy.documentContextBeforeInput, let last = before.last else { return false }
+        return last != "\n" && last != "\r"
+    }
+
+    private func updatePolish() {
+        let eligible = !secure && phase == .idle && hasFullAccess && route?.ai == true &&
+            pending == nil && !session.composing && hasFastPolishContext()
+        topStrip.setPolishVisible(eligible, animated: visible)
+    }
+
+    private func prepareVoice() -> Bool {
+        guard !secure, visible, view.window != nil else { return false }
+        if !sameDocument { resetTyping(); return false }
+        guard queued.isEmpty else { return false }
+        let proxy = textDocumentProxy
+        guard session.beginVoice(commit: { text in
+            proxy.insertText(text)
+            return true
+        }) else { return false }
+        cancelTyping()
+        if candidateExpanded { setCandidateExpanded(false, animated: false) }
+        if drawerOpen { setDrawerOpen(false) }
+        grid.suspend()
+        rememberDocument()
+        return true
     }
 
     @objc private func hideKeyboard() {
+        setDrawerOpen(false)
         resetTyping()
         dismissKeyboard()
     }
 
     @objc private func startVoice() {
         guard prepareVoice() else { return }
-        grid.stopDeleting()
-        picker?.removeFromSuperview()
-        picker = nil
         showingVoice = true
         feedbackMessage = nil
         guard hasFullAccess, !hosts.isEmpty else { render(); return }
         dictate()
     }
 
-    private func updatePolish() {
-        polishKey.isEnabled = !secure && phase == .idle && hasFullAccess && route?.ai == true && pending == nil && (session.composing || polishSource?.isEmpty == false)
-        polishKey.alpha = polishKey.isEnabled ? 1 : 0.45
-    }
-
     private func render(_ message: String? = nil) {
         showingVoice = showingVoice || phase != .idle || pending != nil
-        if showingVoice { grid.suspend() }
-        grid.isHidden = showingVoice
-        voicePanel.isHidden = !showingVoice
-        microphone.isHidden = showingVoice
-        polishKey.isHidden = showingVoice
-        back.isHidden = !showingVoice
-        hideKey.isHidden = showingVoice
+        if showingVoice {
+            if candidateExpanded { setCandidateExpanded(false, animated: false) }
+            grid.suspend()
+        }
+        grid.isHidden = showingVoice || drawerOpen || candidateExpanded
+        voicePanel.isHidden = !showingVoice || drawerOpen
+        drawerPanel.isHidden = !drawerOpen
+        candidateGrid.isHidden = !candidateExpanded || showingVoice || drawerOpen
+
         let message = message ?? feedbackMessage
         let recording = phase == .recording
         let waiting = phase == .processing || phase == .opening
         let needsGuide = !hasFullAccess || hosts.isEmpty || (fallback && phase == .idle)
         attention = needsGuide || (!waiting && pending == nil && phase == .idle && message != nil)
+
         let label = (host ?? choice.map { hosts[$0] })?["hostName"] as? String
-        name.text = hosts.isEmpty ? "Mypeless" : (choice == nil ? "自动" + (label.map { " · " + $0 } ?? "") : label ?? "电脑")
-        chevron.isHidden = hosts.isEmpty || phase != .idle
-        status.text = pending != nil ? "待插入" : message ?? statusTitle(recording: recording, needsGuide: needsGuide)
-        header.accessibilityLabel = [name.text, status.text].compactMap { $0 }.joined(separator: "，")
-        status.textColor = attention ? Palette.warning : Palette.secondary
+        let hostTitle = hosts.isEmpty ? "Mypeless" : (choice == nil ? (label ?? "自动") : (label ?? "电脑"))
+        let statusText = pending != nil ? "待插入" : (message ?? statusTitle(recording: recording, needsGuide: needsGuide))
+        let dotColor = attention || (host == nil && phase == .idle) ? Palette.amber : accent
+        topStrip.updateVoiceBar(
+            dotColor: dotColor,
+            status: statusText,
+            statusColor: attention ? Palette.warning : Palette.primary,
+            hostTitle: hostTitle,
+            showHostButton: !hosts.isEmpty && phase == .idle
+        )
+        updateStatusDot()
+        topStrip.setVoiceEnabled(!secure)
+        syncTopStripMode()
+
         guide.setImage(UIImage(systemName: fallback ? "mic.fill" : hasFullAccess ? "desktopcomputer" : "lock.fill"), for: .normal)
         guide.setTitle("  打开主 App", for: .normal)
         guide.accessibilityLabel = !hasFullAccess ? "打开主 App，键盘需完全访问" : host == nil ? "打开主 App 选择电脑" : "打开主 App 录音"
@@ -783,7 +1421,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         voice.alpha = pending == nil || recording ? 1 : 0.45
         guide.isEnabled = pending == nil
         refreshLayers()
-        dot.backgroundColor = attention || (host == nil && phase == .idle) ? Palette.amber : accent
         insert.isHidden = pending == nil
         insert.isEnabled = textDocumentProxy.selectedText?.isEmpty != false
         discard.isHidden = pending == nil && phase == .idle
@@ -941,11 +1578,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        for item in [header, previewCard, guide, discard, microphone, polishKey, back, hideKey] {
+        for item in [previewCard, guide, discard] {
             var border = Palette.border
             if item === guide { border = guideColor.withAlphaComponent(0.55) }
-            if item === microphone && microphone.isEnabled { border = Palette.mint.withAlphaComponent(dark ? 0.28 : 0.30) }
-            if item === polishKey && polishKey.isEnabled { border = Palette.indigo.withAlphaComponent(0.32) }
             if item === previewCard {
                 let tone: UIColor = pending != nil ? Palette.mint : attention ? Palette.amber : phase == .idle ? Palette.border : accent
                 border = phase == .idle && pending == nil && !attention ? Palette.border : tone.withAlphaComponent(0.55)
@@ -957,8 +1592,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             item.layer.shadowOffset = CGSize(width: 0, height: 2)
             item.layer.shadowRadius = item === previewCard ? 5 : 0
         }
-        statusPill.layer.borderWidth = 0
-        statusPill.layer.shadowOpacity = 0
         let end: Int
         switch phase {
         case .idle: end = 0x059669
@@ -968,17 +1601,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         voice.layer.shadowColor = accent.cgColor
         voice.layer.shadowOpacity = dark ? 0.30 : 0.20
         gradient.colors = [accent.cgColor, Palette.rgb(end).cgColor]
-        let statusTone = attention || (phase == .idle && host == nil) ? Palette.amber : accent
-        statusPill.backgroundColor = statusTone.withAlphaComponent(dark ? 0.22 : 0.14)
-    }
-
-    // Only a digest crosses the process boundary. Missing context requires confirmation.
-    private var fingerprint: String? {
-        let proxy = textDocumentProxy
-        let before = proxy.documentContextBeforeInput, after = proxy.documentContextAfterInput
-        guard before != nil || after != nil || proxy.selectedText?.isEmpty == false,
-              let data = try? JSONEncoder().encode([proxy.documentIdentifier.uuidString, before, after, proxy.selectedText]) else { return nil }
-        return Data(SHA256.hash(data: data)).base64EncodedString()
     }
 
     @objc private func receive() {
@@ -991,14 +1613,14 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         guard !secure, !session.composing else { return }
         cancelTyping()
         grid.suspend()
-        picker?.removeFromSuperview()
-        picker = nil
+        setDrawerOpen(false)
         pending = text
         if let context, context == fingerprint, textDocumentProxy.selectedText?.isEmpty != false { accept() } else { render() }
     }
 
     @objc private func accept() {
         guard !secure, phase == .idle, let pending, textDocumentProxy.selectedText?.isEmpty != false else { return }
+        selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.14
         textDocumentProxy.insertText(pending)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         reject()
@@ -1007,14 +1629,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     @objc private func reject() {
         generation += 1
         expiry?.invalidate()
-        submission?.cancel()
-        submission = nil
+        submission?.cancel(); submission = nil
         buffered = nil
         if phase != .idle { closeCapture() }
         phase = .idle
         liveText = ""
-        picker?.removeFromSuperview()
-        picker = nil
+        setDrawerOpen(false)
         showingVoice = false
         feedbackMessage = nil
         fallback = false
@@ -1024,7 +1644,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         render()
     }
 
-    // Keep partial speech in the panel so cancelling never edits the host.
     private func applyTranscript(_ text: String, final: Bool) {
         liveText = text
         if final { deliver(text, context: origin) }
@@ -1060,9 +1679,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     @objc private func polish() {
         guard phase == .idle, pending == nil, route?.ai == true, hasFullAccess, prepareVoice() else { return }
-        picker?.removeFromSuperview(); picker = nil
         generation += 1
-        grid.stopDeleting()
         guard let text = polishSource, !text.isEmpty, fingerprint != nil else {
             fail("请将光标移到文字末尾")
             return
@@ -1078,8 +1695,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let current = generation, context = origin
         phase = .processing
         render(text == nil ? "电脑转写中…" : "AI 润色中…")
-        // Show partial output only in the keyboard. Never delete host text
-        // until the final response arrives and the cursor still matches.
         var draft = ""
         let delta: (String) -> Void = { [weak self] chunk in
             guard let self, self.generation == current, self.phase == .processing else { return }
@@ -1100,6 +1715,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                     return
                 }
                 let proxy = self.textDocumentProxy
+                self.selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.18
                 if proxy.selectedText?.isEmpty != false {
                     for _ in text { proxy.deleteBackward() }
                 }
@@ -1132,7 +1748,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             } catch { route = "confirm-dictation" }
         }
         guard let url = URL(string: "mypeless-remote://" + route) else { return }
-        status.text = "未跳转请手动打开主 App"
+        openExternalURL(url)
+    }
+
+    private func openExternalURL(_ url: URL) {
         guard let extensionContext else { openViaResponder(url); return }
         extensionContext.open(url) { [weak self] opened in
             if !opened { DispatchQueue.main.async { self?.openViaResponder(url) } }
@@ -1175,7 +1794,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             return
         }
         guard phase == .idle, pending == nil else { return }
-        picker?.removeFromSuperview(); picker = nil
+        setDrawerOpen(false)
         generation += 1
         origin = fingerprint
         liveText = ""
@@ -1184,7 +1803,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         phase = .opening
         feedbackMessage = nil
         fallback = false
-        // A tap during initial discovery must still try the shared mic first.
         if host == nil, discovery != nil { render("正在寻找电脑…"); return }
         beginCapture()
     }
@@ -1249,23 +1867,32 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         } else if elapsed >= 60 { stopAtLimit() }
         else {
             requestPreview()
-            status.text = (host == nil ? "缓存中 · " : sharedID == nil ? "录音中 · " : "共享 · ") +
+            let clockText = (host == nil ? "缓存中 · " : sharedID == nil ? "录音中 · " : "共享 · ") +
                 String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
+            let label = (host ?? choice.map { hosts[$0] })?["hostName"] as? String
+            topStrip.updateVoiceBar(
+                dotColor: Palette.coral,
+                status: clockText,
+                statusColor: Palette.primary,
+                hostTitle: label ?? "电脑",
+                showHostButton: false
+            )
         }
     }
 
     private func stopAtLimit() {
         reachedLimit = true
         dictate()
-        if phase == .processing { status.text = buffered == nil ? "已达 60 秒 · 转写中" : "已达 60 秒 · 等待连接" }
+        if phase == .processing {
+            render(buffered == nil ? "已达 60 秒 · 转写中" : "已达 60 秒 · 等待连接")
+        }
     }
 
     private func closeCapture() {
         clock?.invalidate()
         if let sharedID, let host { IMECompute().shared(host, "cancel", id: sharedID) }
         sharedID = nil
-        previewTask?.cancel()
-        previewTask = nil
+        previewTask?.cancel(); previewTask = nil
         let wasCapturing = web != nil
         web?.configuration.userContentController.removeScriptMessageHandler(forName: "capture")
         web?.evaluateJavaScript("window.finish?.()")
@@ -1278,7 +1905,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     private func degrade(_ reason: String = "键盘录音不可用") {
         if phase == .idle { closeCapture(); return }
-        // Keep captured speech available for an explicit tap to send.
         if phase == .recording, !audio.isEmpty, hasFullAccess {
             let saved = audio
             closeCapture()
@@ -1381,7 +2007,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
       sink.gain.value = 0;
       window.__audioRefs = { stream, ctx, source, node, sink };
       let offset = 0, retaining = false;
-      // Skip the block straddling the tap.
       let armed = false;
       window.begin = () => { armed = true; };
       post({ready: true});

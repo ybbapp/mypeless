@@ -464,10 +464,38 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     // MARK: - MyGoPlugin
 
     private func saveIMEConfig(_ config: [String: Any]) throws {
+        if let preview = config["clipboardPreview"] as? Bool {
+            try? saveIMEPrefs(["clipboardPreview": preview])
+        }
         try IMEStore.save((config["ip"] as? String ?? "").isEmpty ? nil : config)
     }
 
     private func loadIMEConfig() -> [String: Any]? { IMEStore.load() }
+
+    private func saveIMEPrefs(_ prefs: [String: Any]) throws {
+        var current = IMEStore.load("prefs") ?? [:]
+        for (k, v) in prefs { current[k] = v }
+        try IMEStore.save(current, account: "prefs")
+        if let group = Bundle.main.object(forInfoDictionaryKey: "IMEAppGroup") as? String,
+           let suite = UserDefaults(suiteName: group),
+           let preview = current["clipboardPreview"] as? Bool {
+            suite.set(preview, forKey: "clipboardPreview")
+        }
+    }
+
+    private func loadIMEPrefs() -> [String: Any] {
+        var prefs = IMEStore.load("prefs") ?? [:]
+        if prefs["clipboardPreview"] == nil,
+           let group = Bundle.main.object(forInfoDictionaryKey: "IMEAppGroup") as? String,
+           let suite = UserDefaults(suiteName: group),
+           suite.object(forKey: "clipboardPreview") != nil {
+            prefs["clipboardPreview"] = suite.bool(forKey: "clipboardPreview")
+        }
+        if prefs["clipboardPreview"] == nil {
+            prefs["clipboardPreview"] = false
+        }
+        return prefs
+    }
 
     @objc private func checkBridge() {
         guard UIApplication.shared.applicationState == .active, bridge == nil,
@@ -601,6 +629,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             case "deviceName": reply(.success(["name": mypelessDeviceName()]))
             case "saveIMEConfig": try saveIMEConfig(args)
             case "loadIMEConfig": return reply(.success(loadIMEConfig()))
+            case "saveIMEPrefs": try saveIMEPrefs(args)
+            case "loadIMEPrefs": return reply(.success(loadIMEPrefs()))
             case "syncWatchDevices": WatchSync.shared.update(args)
             case "keyboardStatus": return reply(.success(keyboardStatus()))
             case "openAppSettings":
