@@ -1,0 +1,672 @@
+{
+  "applyIMEPack": [
+    {
+      "epoch": "1",
+      "op": "select",
+      "source": "0123456789abcdef0123456789abcdef"
+    },
+    {
+      "base": 1,
+      "data": "TVBZMQEAAWABAAAAOAEAAAEAAAAAAAAAAwAAAAMAAAAAAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADhraL2sjzHvW/Dhy2j6AHPemIgjvOGtkIJYkQgaT2uAAAAAAAgAAAAyAAAAAAAAAAAAAAEAAAAACAAAAAYAAQABAAAAAAAAAAAAAAMAAAAADgAAAAYAAABkAAAAAAAAAAAAAAEAAAAAAAAAABQAAAAbAAAABwMAAAEAAAAeAAAAIwAAAAUCAAACAAAAJQAAAC4AAAAJAgAAAgAAAAEAAAAAAAAAAQAAAAEAAAABAAAAAgAAAAEAAAAAAAAAAQAAAAEAAAABAAAAR2/or63oqIDms6Xlpb3ph43luoZnb3l1eWFuZ3l5bmloYW9uaGNob25ncWluZ2Nx",
+      "epoch": "1",
+      "op": "install",
+      "rev": "1",
+      "sha": "386b68bdac8f31ef5bf0e1cb68fa0073de988823bce1ad90825891081a4f6b80",
+      "source": "0123456789abcdef0123456789abcdef"
+    },
+    {
+      "epoch": "2",
+      "op": "remove",
+      "source": "0123456789abcdef0123456789abcdef"
+    }
+  ],
+  "baseOnly": {
+    "nh": "你好",
+    "nihao": "你好"
+  },
+  "corruptXor255ThenRehashExceptSha": {
+    "base": 8,
+    "best": 21356,
+    "flags": 102,
+    "offset": 96,
+    "order": 120,
+    "overflow": 27,
+    "reserved": 40,
+    "sha": 65,
+    "utf8": 29872
+  },
+  "decode": {
+    "bei'jing": [
+      {
+        "Text": "北京",
+        "Last": "京",
+        "Consumed": 8,
+        "Generation": 42,
+        "BaseID": 0,
+        "PersonalID": -1,
+        "Score": -1536,
+        "Pinned": false
+      },
+      {
+        "Text": "北",
+        "Last": "北",
+        "Consumed": 4,
+        "Generation": 42,
+        "BaseID": 3,
+        "PersonalID": -1,
+        "Score": -768,
+        "Pinned": false
+      }
+    ],
+    "beij": [
+      {
+        "Text": "北京",
+        "Last": "京",
+        "Consumed": 4,
+        "Generation": 42,
+        "BaseID": 0,
+        "PersonalID": -1,
+        "Score": -1728,
+        "Pinned": false
+      },
+      {
+        "Text": "北京大学",
+        "Last": "北京大学",
+        "Consumed": 4,
+        "Generation": 42,
+        "BaseID": 5,
+        "PersonalID": -1,
+        "Score": -512,
+        "Pinned": false
+      },
+      {
+        "Text": "北",
+        "Last": "北",
+        "Consumed": 3,
+        "Generation": 42,
+        "BaseID": 3,
+        "PersonalID": -1,
+        "Score": -768,
+        "Pinned": false
+      }
+    ],
+    "bjdx": [
+      {
+        "Text": "北京大学",
+        "Last": "大学",
+        "Consumed": 4,
+        "Generation": 42,
+        "BaseID": 6,
+        "PersonalID": -1,
+        "Score": -576,
+        "Pinned": false
+      },
+      {
+        "Text": "北京",
+        "Last": "北京",
+        "Consumed": 2,
+        "Generation": 42,
+        "BaseID": 4,
+        "PersonalID": -1,
+        "Score": -768,
+        "Pinned": false
+      }
+    ],
+    "ceshi": [
+      {
+        "Text": "测试511",
+        "Last": "测试511",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 520,
+        "PersonalID": -1,
+        "Score": -576,
+        "Pinned": false
+      },
+      {
+        "Text": "测试512",
+        "Last": "测试512",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 521,
+        "PersonalID": -1,
+        "Score": -576,
+        "Pinned": false
+      },
+      {
+        "Text": "测试513",
+        "Last": "测试513",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 522,
+        "PersonalID": -1,
+        "Score": -576,
+        "Pinned": false
+      },
+      {
+        "Text": "测试514",
+        "Last": "测试514",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 523,
+        "PersonalID": -1,
+        "Score": -576,
+        "Pinned": false
+      },
+      {
+        "Text": "测试515",
+        "Last": "测试515",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 524,
+        "PersonalID": -1,
+        "Score": -576,
+        "Pinned": false
+      },
+      {
+        "Text": "测试516",
+        "Last": "测试516",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 525,
+        "PersonalID": -1,
+        "Score": -576,
+        "Pinned": false
+      },
+      {
+        "Text": "测试517",
+        "Last": "测试517",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 526,
+        "PersonalID": -1,
+        "Score": -576,
+        "Pinned": false
+      },
+      {
+        "Text": "测试518",
+        "Last": "测试518",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 527,
+        "PersonalID": -1,
+        "Score": -576,
+        "Pinned": false
+      },
+      {
+        "Text": "测试519",
+        "Last": "测试519",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 528,
+        "PersonalID": -1,
+        "Score": -576,
+        "Pinned": false
+      },
+      {
+        "Text": "测试488",
+        "Last": "测试488",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 497,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      },
+      {
+        "Text": "测试489",
+        "Last": "测试489",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 498,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      },
+      {
+        "Text": "测试490",
+        "Last": "测试490",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 499,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      },
+      {
+        "Text": "测试491",
+        "Last": "测试491",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 500,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      },
+      {
+        "Text": "测试492",
+        "Last": "测试492",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 501,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      },
+      {
+        "Text": "测试493",
+        "Last": "测试493",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 502,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      },
+      {
+        "Text": "测试494",
+        "Last": "测试494",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 503,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      },
+      {
+        "Text": "测试495",
+        "Last": "测试495",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 504,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      },
+      {
+        "Text": "测试496",
+        "Last": "测试496",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 505,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      },
+      {
+        "Text": "测试497",
+        "Last": "测试497",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 506,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      },
+      {
+        "Text": "测试498",
+        "Last": "测试498",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 507,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      },
+      {
+        "Text": "测试499",
+        "Last": "测试499",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 508,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      },
+      {
+        "Text": "测试500",
+        "Last": "测试500",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 509,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      },
+      {
+        "Text": "测试501",
+        "Last": "测试501",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 510,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      },
+      {
+        "Text": "测试502",
+        "Last": "测试502",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 511,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      },
+      {
+        "Text": "测试503",
+        "Last": "测试503",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 512,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      },
+      {
+        "Text": "测试504",
+        "Last": "测试504",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 513,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      },
+      {
+        "Text": "测试505",
+        "Last": "测试505",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 514,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      },
+      {
+        "Text": "测试506",
+        "Last": "测试506",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 515,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      },
+      {
+        "Text": "测试507",
+        "Last": "测试507",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 516,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      },
+      {
+        "Text": "测试508",
+        "Last": "测试508",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 517,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      },
+      {
+        "Text": "测试509",
+        "Last": "测试509",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 518,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      },
+      {
+        "Text": "测试510",
+        "Last": "测试510",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 519,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      }
+    ],
+    "chongqing": [
+      {
+        "Text": "重庆",
+        "Last": "重庆",
+        "Consumed": 9,
+        "Generation": 42,
+        "BaseID": 530,
+        "PersonalID": 2,
+        "Score": -512,
+        "Pinned": false
+      }
+    ],
+    "gyy": [
+      {
+        "Text": "Go语言",
+        "Last": "Go语言",
+        "Consumed": 3,
+        "Generation": 42,
+        "BaseID": -1,
+        "PersonalID": 0,
+        "Score": -768,
+        "Pinned": false
+      }
+    ],
+    "hang": [
+      {
+        "Text": "行",
+        "Last": "行",
+        "Consumed": 4,
+        "Generation": 42,
+        "BaseID": 529,
+        "PersonalID": -1,
+        "Score": -960,
+        "Pinned": false
+      },
+      {
+        "Text": "好",
+        "Last": "好",
+        "Consumed": 1,
+        "Generation": 42,
+        "BaseID": 7,
+        "PersonalID": -1,
+        "Score": -896,
+        "Pinned": false
+      },
+      {
+        "Text": "行",
+        "Last": "行",
+        "Consumed": 1,
+        "Generation": 42,
+        "BaseID": 529,
+        "PersonalID": -1,
+        "Score": -1152,
+        "Pinned": false
+      }
+    ],
+    "nh": [
+      {
+        "Text": "泥好",
+        "Last": "泥好",
+        "Consumed": 2,
+        "Generation": 42,
+        "BaseID": 8,
+        "PersonalID": 1,
+        "Score": -576,
+        "Pinned": true
+      },
+      {
+        "Text": "你好",
+        "Last": "你好",
+        "Consumed": 2,
+        "Generation": 42,
+        "BaseID": 2,
+        "PersonalID": -1,
+        "Score": -768,
+        "Pinned": false
+      },
+      {
+        "Text": "你",
+        "Last": "你",
+        "Consumed": 1,
+        "Generation": 42,
+        "BaseID": 1,
+        "PersonalID": -1,
+        "Score": -832,
+        "Pinned": false
+      }
+    ],
+    "nihao": [
+      {
+        "Text": "泥好",
+        "Last": "泥好",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 8,
+        "PersonalID": 1,
+        "Score": -384,
+        "Pinned": true
+      },
+      {
+        "Text": "你好",
+        "Last": "你好",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 2,
+        "PersonalID": -1,
+        "Score": -576,
+        "Pinned": false
+      },
+      {
+        "Text": "你",
+        "Last": "你",
+        "Consumed": 2,
+        "Generation": 42,
+        "BaseID": 1,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      }
+    ],
+    "nihaobeijing": [
+      {
+        "Text": "泥好北京",
+        "Last": "北京",
+        "Consumed": 12,
+        "Generation": 42,
+        "BaseID": 4,
+        "PersonalID": -1,
+        "Score": -960,
+        "Pinned": false
+      },
+      {
+        "Text": "泥好",
+        "Last": "泥好",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 8,
+        "PersonalID": 1,
+        "Score": -384,
+        "Pinned": true
+      },
+      {
+        "Text": "你好",
+        "Last": "你好",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 2,
+        "PersonalID": -1,
+        "Score": -576,
+        "Pinned": false
+      }
+    ],
+    "xing": [
+      {
+        "Text": "行",
+        "Last": "行",
+        "Consumed": 4,
+        "Generation": 42,
+        "BaseID": 529,
+        "PersonalID": -1,
+        "Score": -960,
+        "Pinned": false
+      },
+      {
+        "Text": "行",
+        "Last": "行",
+        "Consumed": 1,
+        "Generation": 42,
+        "BaseID": 529,
+        "PersonalID": -1,
+        "Score": -1152,
+        "Pinned": false
+      }
+    ]
+  },
+  "imePackState": {
+    "base": 1,
+    "epoch": "1",
+    "rev": "1",
+    "sha": "386b68bdac8f31ef5bf0e1cb68fa0073de988823bce1ad90825891081a4f6b80",
+    "source": "0123456789abcdef0123456789abcdef"
+  },
+  "next": {
+    "北京": [
+      {
+        "Target": "大学",
+        "Weight": 1024
+      }
+    ]
+  },
+  "rpc": [
+    {
+      "base": 1,
+      "format": 1,
+      "id": 1,
+      "type": "ime-meta"
+    },
+    {
+      "base": 1,
+      "bytes": 312,
+      "format": 1,
+      "id": 1,
+      "rev": "1",
+      "sha": "386b68bdac8f31ef5bf0e1cb68fa0073de988823bce1ad90825891081a4f6b80",
+      "source": "0123456789abcdef0123456789abcdef",
+      "type": "ime-info"
+    },
+    {
+      "base": 1,
+      "id": 2,
+      "rev": "1",
+      "sha": "386b68bdac8f31ef5bf0e1cb68fa0073de988823bce1ad90825891081a4f6b80",
+      "source": "0123456789abcdef0123456789abcdef",
+      "type": "ime-get"
+    },
+    {
+      "binaryBase64": "SU1FQgIAAAAAAAAATVBZMQEAAWABAAAAOAEAAAEAAAAAAAAAAwAAAAMAAAAAAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADhraL2sjzHvW/Dhy2j6AHPemIgjvOGtkIJYkQgaT2uAAAAAAAgAAAAyAAAAAAAAAAAAAAEAAAAACAAAAAYAAQABAAAAAAAAAAAAAAMAAAAADgAAAAYAAABkAAAAAAAAAAAAAAEAAAAAAAAAABQAAAAbAAAABwMAAAEAAAAeAAAAIwAAAAUCAAACAAAAJQAAAC4AAAAJAgAAAgAAAAEAAAAAAAAAAQAAAAEAAAABAAAAAgAAAAEAAAAAAAAAAQAAAAEAAAABAAAAR2/or63oqIDms6Xlpb3ph43luoZnb3l1eWFuZ3l5bmloYW9uaGNob25ncWluZ2Nx"
+    },
+    {
+      "bytes": 312,
+      "id": 2,
+      "sha": "386b68bdac8f31ef5bf0e1cb68fa0073de988823bce1ad90825891081a4f6b80",
+      "type": "ime-end"
+    },
+    {
+      "id": 0,
+      "source": "0123456789abcdef0123456789abcdef",
+      "type": "ime-revoke"
+    }
+  ],
+  "truncateBytes": 1,
+  "without北京大学": {
+    "beijingdaxue": "北京大学",
+    "last": "大学"
+  }
+}
