@@ -159,7 +159,10 @@ const captionViewport = el('caption-viewport');
 const captionMeasure = el('caption-measure');
 const captionText = el('caption-text');
 const preConnectEl = el('pre-connect');
-const preSwitchDeviceBtn = el('pre-switch-device');
+const statusPillBtn = el('status-pill');
+const preDeviceSwitcherEl = el('pre-device-switcher');
+const preDeviceSwitcherListEl = el('pre-device-switcher-list');
+const preDeviceSwitcherPairBtn = el('pre-device-switcher-pair');
 const savedHostsSection = el('saved-hosts');
 const savedHostsListEl = el('saved-hosts-list');
 const remoteWorkspaceEl = el('remote-workspace');
@@ -257,8 +260,6 @@ const webUpdateDismissBtn = el('web-update-dismiss');
 const hostCompatBanner = el('host-compat-banner');
 const hostCompatText = el('host-compat-text');
 const hostCompatDismissBtn = el('host-compat-dismiss');
-const clusterBarEl = el('cluster-bar');
-const clusterHostsListEl = el('cluster-hosts-list');
 const headerVersionEl = el('header-version');
 const remoteVersionFooterEl = el('remote-version-footer');
 const drawerVersionEl = el('drawer-version');
@@ -630,38 +631,8 @@ if (hapticsToggle) {
 }
 
 function renderClusterBar() {
-  if (!clusterBarEl || !clusterHostsListEl) return;
-  const visible = shouldShowClusterBar(clusterState);
-  clusterBarEl.hidden = !visible;
-  clusterBarEl.dataset.visible = String(visible);
-  clusterHostsListEl.replaceChildren();
-  if (!visible) return;
-  for (const host of clusterState.hosts) {
-    const active = host.id === clusterState.activeHostId;
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'cluster-host-pill';
-    btn.dataset.hostId = host.id;
-    btn.dataset.os = host.os;
-    btn.dataset.active = String(active);
-    btn.dataset.online = String(host.online);
-    btn.setAttribute('role', 'tab');
-    btn.setAttribute('aria-selected', String(active));
-    btn.setAttribute('aria-disabled', String(!host.online));
-
-    const dot = document.createElement('span');
-    dot.className = 'cluster-host-dot';
-    dot.setAttribute('aria-hidden', 'true');
-
-    const name = document.createElement('span');
-    name.className = 'cluster-host-name';
-    name.textContent = host.name;
-
-    btn.append(dot, name);
-    clusterHostsListEl.appendChild(btn);
-    if (active) {
-      btn.scrollIntoView?.({ block: 'nearest', inline: 'center', behavior: 'smooth' });
-    }
+  if (deviceSwitcherOpen) {
+    renderDeviceSwitcher();
   }
 }
 
@@ -1266,6 +1237,13 @@ function syncDictationAndCaptionSkip(vm = lastCaptionVm) {
     voiceAuxBtn.dataset.modeAction = 'cancel';
     voiceAuxBtn.setAttribute('aria-label', '取消听写');
     voiceAuxBtn.title = '取消听写';
+  }
+  if (typeof enterBtn !== 'undefined' && enterBtn) {
+    enterBtn.hidden = isDictating;
+    enterBtn.disabled = isDictating;
+  }
+  if (isDictating && typeof microStripEl !== 'undefined' && microStripEl?.dataset?.expanded === 'enter' && typeof setMicroPanel === 'function') {
+    setMicroPanel('none');
   }
   if (typeof voiceMainBtn !== 'undefined' && voiceMainBtn) {
     const armed = Boolean(voiceCancelArmed && isDictating);
@@ -1987,7 +1965,6 @@ function refreshSavedHostProbes() {
         renderSavedHosts();
       }
       if (deviceSwitcherOpen) {
-    setKeyboardOpen(false);
         renderDeviceSwitcher();
       }
     },
@@ -2047,63 +2024,170 @@ function renderSavedHosts() {
   }
 }
 
-function renderDeviceSwitcher() {
-  if (!deviceSwitcherEl || !deviceSwitcherListEl) return;
+function createCheckmarkIcon() {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', 'device-switcher-check');
+  svg.setAttribute('viewBox', '0 0 20 20');
+  svg.setAttribute('width', '16');
+  svg.setAttribute('height', '16');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2.3');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('d', 'm4.5 10.5 3.6 3.6 7.4-7.8');
+  svg.appendChild(path);
+  return svg;
+}
+
+function isLoopbackHostIP(ip) {
+  const clean = String(ip ?? '').trim().toLowerCase();
+  return clean === '127.0.0.1' || clean === 'localhost' || clean === '::1';
+}
+
+function populateDeviceSwitcherList(listEl, { includeCluster = false } = {}) {
+  if (!listEl) return;
+  listEl.replaceChildren();
+  const hasCluster = includeCluster && shouldShowClusterBar(clusterState);
+  if (hasCluster) {
+    const sortedCluster = clusterState.hosts.slice().sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return 0;
+    });
+    for (const host of sortedCluster) {
+      const isCurrent = host.id === clusterState.activeHostId;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'device-switcher-item';
+      btn.setAttribute('role', 'option');
+      btn.setAttribute('aria-selected', String(isCurrent));
+      btn.dataset.clusterHostId = host.id;
+      btn.dataset.current = String(isCurrent);
+      btn.dataset.online = String(Boolean(host.online));
+
+      const dot = document.createElement('span');
+      dot.className = 'device-switcher-dot';
+      dot.dataset.probe = host.online ? 'online' : 'offline';
+      dot.setAttribute('aria-hidden', 'true');
+
+      const info = document.createElement('span');
+      info.className = 'device-switcher-item-info';
+
+      const nameRow = document.createElement('span');
+      nameRow.className = 'device-switcher-item-name-row';
+
+      const title = document.createElement('span');
+      title.className = 'device-switcher-item-name';
+      title.textContent = host.name;
+      nameRow.appendChild(title);
+
+      const meta = document.createElement('span');
+      meta.className = 'device-switcher-item-meta';
+      meta.textContent = host.online ? (isCurrent ? '当前主机 · 在线' : '集群主机 · 在线') : '集群主机 · 离线';
+
+      info.append(nameRow, meta);
+      btn.append(dot, info);
+      if (isCurrent) btn.appendChild(createCheckmarkIcon());
+      listEl.appendChild(btn);
+    }
+  }
+
   const rawHosts = readSavedHosts(safeLocalStorage());
   const hosts = sortSavedHostsWithProbe(rawHosts, savedHostProbeMap, id || '');
-  deviceSwitcherListEl.replaceChildren();
+  if (hasCluster && hosts.length > 0) {
+    const sep = document.createElement('div');
+    sep.className = 'device-switcher-sep';
+    sep.setAttribute('role', 'separator');
+    listEl.appendChild(sep);
+  }
   for (const item of hosts) {
     const isCurrent = Boolean(id && item.id === id);
+    const isConnectedCurrent = isCurrent && phase === 'connected';
+    const probe = savedHostProbeMap.get(item.id);
+    const probeState = isConnectedCurrent ? 'online' : (probe?.status ?? 'unverified');
+    const isLocal = isLoopbackHostIP(item.ip);
+
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'device-switcher-item';
-    btn.setAttribute('role', 'listitem');
+    btn.setAttribute('role', 'option');
+    btn.setAttribute('aria-selected', String(isCurrent));
     btn.dataset.id = item.id;
     btn.dataset.current = String(isCurrent);
-    if (isCurrent) {
-      btn.setAttribute('aria-current', 'true');
-    }
+
+    const dot = document.createElement('span');
+    dot.className = 'device-switcher-dot';
+    dot.dataset.probe = probeState;
+    dot.setAttribute('aria-hidden', 'true');
 
     const info = document.createElement('span');
     info.className = 'device-switcher-item-info';
 
+    const nameRow = document.createElement('span');
+    nameRow.className = 'device-switcher-item-name-row';
+
     const title = document.createElement('span');
     title.className = 'device-switcher-item-name';
     title.textContent = item.deviceName;
+    nameRow.appendChild(title);
+
+    if (isLocal) {
+      const badge = document.createElement('span');
+      badge.className = 'device-switcher-badge';
+      badge.textContent = '本机';
+      nameRow.appendChild(badge);
+    }
 
     const meta = document.createElement('span');
     meta.className = 'device-switcher-item-meta';
-    const probe = savedHostProbeMap.get(item.id);
-    const parts = [item.ip && item.ip !== item.deviceName ? item.ip : '', isCurrent ? '当前设备' : formatProbeLabel(probe)].filter(Boolean);
-    meta.textContent = parts.join(' · ');
+    const latencyLabel = probe?.status === 'online' && Number.isFinite(probe.latencyMs) && probe.latencyMs < 1000
+      ? `${probe.latencyMs}ms`
+      : '';
+    const statusLabel = isConnectedCurrent
+      ? (latencyLabel ? `已连接 · ${latencyLabel}` : '已连接')
+      : formatProbeLabel(probe);
+    const ipPart = item.ip && item.ip !== item.deviceName && !isLocal ? item.ip : '';
+    meta.textContent = [statusLabel, ipPart].filter(Boolean).join(' · ');
 
-    info.append(title, meta);
-
-    const action = document.createElement('span');
-    action.className = 'device-switcher-item-action';
-    action.textContent = isCurrent ? '使用中' : '切换';
-
-    btn.append(info, action);
-    deviceSwitcherListEl.appendChild(btn);
+    info.append(nameRow, meta);
+    btn.append(dot, info);
+    if (isCurrent) {
+      btn.appendChild(createCheckmarkIcon());
+    }
+    listEl.appendChild(btn);
   }
-  if (hosts.length === 0) {
+  if (!hasCluster && hosts.length === 0) {
     const empty = document.createElement('p');
     empty.className = 'device-switcher-empty';
-    empty.textContent = '暂无其他已保存设备';
-    deviceSwitcherListEl.appendChild(empty);
+    empty.textContent = '暂无已保存的电脑';
+    listEl.appendChild(empty);
   }
 }
 
+function renderDeviceSwitcher() {
+  populateDeviceSwitcherList(deviceSwitcherListEl, { includeCluster: true });
+  populateDeviceSwitcherList(preDeviceSwitcherListEl, { includeCluster: false });
+}
+
 function setDeviceSwitcherOpen(open) {
-  deviceSwitcherOpen = Boolean(open) && Boolean(id) && phase === 'connected';
+  const isRemoteActive = Boolean(id) && phase === 'connected';
+  deviceSwitcherOpen = Boolean(open);
   if (deviceSwitcherEl) {
-    deviceSwitcherEl.hidden = !deviceSwitcherOpen;
+    deviceSwitcherEl.hidden = !(deviceSwitcherOpen && isRemoteActive);
+  }
+  if (preDeviceSwitcherEl) {
+    preDeviceSwitcherEl.hidden = !(deviceSwitcherOpen && !isRemoteActive);
   }
   if (topbarDeviceBtn) {
-    topbarDeviceBtn.setAttribute('aria-expanded', String(deviceSwitcherOpen));
+    topbarDeviceBtn.setAttribute('aria-expanded', String(deviceSwitcherOpen && isRemoteActive));
+  }
+  if (statusPillBtn) {
+    statusPillBtn.setAttribute('aria-expanded', String(deviceSwitcherOpen && !isRemoteActive));
   }
   if (deviceSwitcherOpen) {
-    setKeyboardOpen(false);
+    if (isRemoteActive) setKeyboardOpen(false);
     renderDeviceSwitcher();
     refreshSavedHostProbes();
   }
@@ -2115,12 +2199,18 @@ function renderHostInfo() {
   const activeClusterHost = phase === 'connected' && shouldShowClusterBar(clusterState)
     ? getActiveClusterHost(clusterState)
     : null;
-  if (activeClusterHost?.name) {
-    topbarHostEl.textContent = activeClusterHost.name;
-  } else {
-    topbarHostEl.textContent = (phase === 'connected' && hostText)
+  const displayName = activeClusterHost?.name
+    ? activeClusterHost.name
+    : (phase === 'connected' && hostText)
       ? hostText.replace(/^已连接电脑：/, '')
       : '已连接电脑';
+  topbarHostEl.textContent = displayName;
+  if (topbarDeviceBtn) {
+    const ariaText = phase === 'connected'
+      ? `已连接：${displayName}，点击切换电脑`
+      : '点击切换电脑';
+    topbarDeviceBtn.setAttribute('aria-label', ariaText);
+    topbarDeviceBtn.title = ariaText;
   }
   renderHostCompatBanner();
 }
@@ -2149,13 +2239,10 @@ function render() {
   screenController.setConnected(isRemoteActive && session?.peer?.control?.readyState === 'open');
   if (!isRemoteActive) {
     setKeyboardOpen(false);
-    setDeviceSwitcherOpen(false);
     trackpad.forceReleaseDrag();
   }
-  if (preSwitchDeviceBtn) {
-    const saved = readSavedHosts(safeLocalStorage());
-    const hasOther = saved.some(item => item.id !== id);
-    preSwitchDeviceBtn.hidden = isRemoteActive || (!hasOther && saved.length === 0);
+  if (deviceSwitcherOpen) {
+    setDeviceSwitcherOpen(true);
   }
 
   el('status-card').dataset.tone = vm.tone;
@@ -3362,25 +3449,55 @@ if (cardinalDpadToggle) {
   });
 }
 
+function handleDeviceSwitcherListClick(event) {
+  const itemBtn = event.target.closest('.device-switcher-item');
+  if (!itemBtn) return;
+  const clusterHostId = itemBtn.dataset.clusterHostId ?? '';
+  if (clusterHostId) {
+    const host = clusterState.hosts.find(item => item.id === clusterHostId);
+    if (!host || !host.online) {
+      haptics.edgeBump();
+      showTrackpadHud('目标主机当前离线');
+      return;
+    }
+    setDeviceSwitcherOpen(false);
+    if (host.id === clusterState.activeHostId) {
+      haptics.selectionTick();
+      return;
+    }
+    if (sendControl(buildSwitchHostMessage(host.id, 'manual'))) {
+      haptics.selectionTick();
+    }
+    return;
+  }
+  const targetId = parsePairingInput(itemBtn.dataset.id ?? '');
+  if (!targetId) return;
+  if (targetId === id && phase === 'connected') {
+    setDeviceSwitcherOpen(false);
+    return;
+  }
+  setDeviceSwitcherOpen(false);
+  enterPairingSession(targetId);
+}
+
 if (topbarDeviceBtn) {
   topbarDeviceBtn.addEventListener('click', () => {
     setDeviceSwitcherOpen(!deviceSwitcherOpen);
   });
 }
 
-if (deviceSwitcherListEl) {
-  deviceSwitcherListEl.addEventListener('click', event => {
-    const itemBtn = event.target.closest('.device-switcher-item');
-    if (!itemBtn) return;
-    const targetId = parsePairingInput(itemBtn.dataset.id ?? '');
-    if (!targetId) return;
-    if (targetId === id) {
-      setDeviceSwitcherOpen(false);
-      return;
-    }
-    setDeviceSwitcherOpen(false);
-    enterPairingSession(targetId);
+if (statusPillBtn) {
+  statusPillBtn.addEventListener('click', () => {
+    setDeviceSwitcherOpen(!deviceSwitcherOpen);
   });
+}
+
+if (deviceSwitcherListEl) {
+  deviceSwitcherListEl.addEventListener('click', handleDeviceSwitcherListClick);
+}
+
+if (preDeviceSwitcherListEl) {
+  preDeviceSwitcherListEl.addEventListener('click', handleDeviceSwitcherListClick);
 }
 
 if (deviceSwitcherPairBtn) {
@@ -3389,38 +3506,24 @@ if (deviceSwitcherPairBtn) {
   });
 }
 
-if (preSwitchDeviceBtn) {
-  preSwitchDeviceBtn.addEventListener('click', () => {
+if (preDeviceSwitcherPairBtn) {
+  preDeviceSwitcherPairBtn.addEventListener('click', () => {
     returnToPairingPage();
   });
 }
+
+document.addEventListener('pointerdown', event => {
+  if (!deviceSwitcherOpen) return;
+  if (event.target?.closest?.('#device-switcher, #topbar-device-btn, #pre-device-switcher, #status-pill')) {
+    return;
+  }
+  setDeviceSwitcherOpen(false);
+}, { capture: true, passive: true });
 
 if (hapticsToggle) {
   hapticsToggle.addEventListener('change', () => {
     const enabled = haptics.setEnabled(hapticsToggle.checked);
     if (enabled) haptics.selectionTick();
-  });
-}
-
-if (clusterHostsListEl) {
-  clusterHostsListEl.addEventListener('click', event => {
-    const pill = event.target.closest('.cluster-host-pill');
-    if (!pill) return;
-    const targetId = pill.dataset.hostId ?? '';
-    if (!targetId) return;
-    const host = clusterState.hosts.find(item => item.id === targetId);
-    if (!host || !host.online) {
-      haptics.edgeBump();
-      showTrackpadHud('目标主机当前离线');
-      return;
-    }
-    if (host.id === clusterState.activeHostId) {
-      haptics.selectionTick();
-      return;
-    }
-    if (sendControl(buildSwitchHostMessage(host.id, 'manual'))) {
-      haptics.selectionTick();
-    }
   });
 }
 
@@ -4232,9 +4335,20 @@ document.addEventListener('keydown', event => {
     wakeFromBlackout(event);
     return;
   }
-  if (event.key === 'Escape' && !settingsDrawer.hidden) {
-    setSettingsOpen(false);
-    return;
+  if (event.key === 'Escape') {
+    if (deviceSwitcherOpen) {
+      event.preventDefault();
+      setDeviceSwitcherOpen(false);
+      return;
+    }
+    if (!settingsDrawer.hidden) {
+      setSettingsOpen(false);
+      return;
+    }
+    if (microStripEl && microStripEl.dataset.expanded !== 'none') {
+      setMicroPanel('none');
+      return;
+    }
   }
   armIdleTimer({ reset: true });
 }, true);

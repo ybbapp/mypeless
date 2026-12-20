@@ -917,9 +917,14 @@ test('public assets stay CSP-safe and preserve LAN-only protocol invariants', ()
   assert.match(signalingTest, /在电脑上打开 Mypeless/);
   assert.match(html, /id="cardinal-dpad"[^>]*role="switch"/);
   assert.doesNotMatch(html, /id="cardinal-dpad"[^>]*\bchecked\b/, 'cardinal dpad must default to unchecked');
-  assert.match(html, /id="topbar-device-btn"/);
+  assert.match(html, /id="topbar-device-btn"[^>]*aria-haspopup="listbox"/);
+  assert.match(html, /id="status-pill"[^>]*aria-haspopup="listbox"/);
   assert.match(html, /id="device-switcher"/);
-  assert.match(html, /id="device-switcher-list"/);
+  assert.match(html, /id="device-switcher-list"[^>]*role="listbox"/);
+  assert.match(html, /id="pre-device-switcher"/);
+  assert.match(html, /id="pre-device-switcher-list"[^>]*role="listbox"/);
+  assert.doesNotMatch(html, /id="pre-switch-device"/, 'redundant pre-connect device switch button must be removed');
+  assert.doesNotMatch(html, /id="cluster-bar"/, 'redundant cluster-bar must be merged into topbar dropdown');
 
   assert.doesNotMatch(html, /配对码/, 'mic.html must not mention 配对码');
   assert.doesNotMatch(html, /32\s*位/, 'mic.html must not mention 32 位');
@@ -958,7 +963,6 @@ test('public assets stay CSP-safe and preserve LAN-only protocol invariants', ()
   assert.doesNotMatch(html, /data-edge-volume|右缘调音量/);
   assert.doesNotMatch(html, /id="trackpad-sensitivity"/, 'manual trackpad sensitivity slider must be removed');
   assert.match(html, /id="haptics-enabled"[^>]*type="checkbox"[^>]*role="switch"[^>]*checked/);
-  assert.match(html, /id="cluster-bar"[^>]*hidden/);
   assert.match(html, /id="web-update-banner"[^>]*hidden/);
   assert.match(html, /id="web-update-reload"/);
   assert.match(html, /id="web-update-dismiss"/);
@@ -992,7 +996,8 @@ test('public assets stay CSP-safe and preserve LAN-only protocol invariants', ()
   assert.doesNotMatch(app, /trackpad-sensitivity/, 'app.js must not bind removed manual sensitivity slider');
   assert.match(app, /web-update-banner/);
   assert.match(app, /host-compat-banner/);
-  assert.match(app, /cluster-bar/);
+  assert.match(app, /populateDeviceSwitcherList/);
+  assert.doesNotMatch(app, /cluster-bar|pre-switch-device/);
   assert.match(app, /fullscreenchange/);
   assert.match(app, /webkitfullscreenchange/);
   assert.match(app, /window\.addEventListener\('focus'/);

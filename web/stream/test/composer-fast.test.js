@@ -238,7 +238,7 @@ test('composer, screen-off and icon toolbar retain labels and safe layout', () =
   assert.match(html, /id="oled-now"[^>]*>\s*<svg class="icon-oled-off"/);
   const toolbar = html.slice(html.indexOf('id="micro-main"'), html.indexOf('</div>', html.indexOf('id="micro-main"')));
   const mainIds = [...toolbar.matchAll(/<button[^>]*id="([^"]+)"[^>]*aria-label="[^"]+"[^>]*title="[^"]+"/g)].map(m => m[1]);
-  assert.deepEqual(mainIds, ['voice-kbd-btn', 'nav-toggle', 'key-backspace', 'key-escape', 'key-undo', 'key-enter']);
+  assert.deepEqual(mainIds, ['voice-kbd-btn', 'nav-toggle', 'key-backspace', 'key-escape', 'key-undo']);
   assert.match(css, /content: attr\(data-replicated-value\)/);
   assert.match(css, /--composer-max-h:\s*92px/);
   assert.match(css, /\.composer-card\s*\{[^}]*border-radius:\s*26px/);
