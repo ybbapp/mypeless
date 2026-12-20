@@ -7,6 +7,11 @@ case "$channel" in
     stable|beta) ;;
     *) echo "Error: invalid CHANNEL=$channel (expected stable or beta)" >&2; exit 2 ;;
 esac
+storage="${IME_STORAGE:-auto}"
+case "$storage" in
+    auto|group|keychain) ;;
+    *) echo "Invalid IME_STORAGE=$storage (expected auto, group or keychain)" >&2; exit 2 ;;
+esac
 include_watch="${INCLUDE_WATCH:-1}"
 case "$include_watch" in
     0|1) ;;
@@ -77,7 +82,53 @@ watch_bundle_id="${host_bundle_id}.watchkitapp"
 xcrun --sdk iphoneos swiftc -sdk "$sdk" -target arm64-apple-ios16.0 -O -swift-version 5 \
     -application-extension -parse-as-library -module-name MypelessKeyboard \
     -Xlinker -e -Xlinker _NSExtensionMain -Xlinker -rpath -Xlinker @executable_path/../../Frameworks \
-    "$src/IMECompute.swift" "$src/MypelessKeyboard/"*.swift -o "$appex/MypelessKeyboard"
+    "$src/IMECompute.swift" "$src/MPYFile.swift" "$src/IMEPackStore.swift" \
+    "$src/MypelessKeyboard/"*.swift -o "$appex/MypelessKeyboard"
+
+dist="${IME_DIST:-$HOME/Library/Caches/mypeless/ime/v1}"
+if [[ -z "${IME_DIST:-}" && ! -f "$dist/base-zh.pack" && -f "$HOME/.cache/mypeless/ime/v1/base-zh.pack" ]]; then
+    dist="$HOME/.cache/mypeless/ime/v1"
+fi
+if [[ "${REQUIRE_IME_PACK:-0}" == 1 ]]; then
+    [[ -f "$dist/manifest.json" && -f "$dist/base-zh.pack" ]] || {
+        echo "Missing IME pack or manifest in $dist. Run make ime-check first." >&2; exit 1;
+    }
+    if grep -q '^ime-check:' Makefile; then
+        make ime-check IME_DIST="$work/ime-check"
+        cmp "$work/ime-check/base-zh.pack" "$dist/base-zh.pack"
+    fi
+fi
+if [[ -f "$dist/base-zh.pack" ]]; then
+    cp "$dist/base-zh.pack" "$appex/base-zh.pack"
+    # The signed extension checks only the header and individual accesses.
+    # Fully validate even an externally supplied pack before embedding it.
+    cat > "$work/main.swift" <<'SWIFT'
+import Foundation
+do {
+    _ = try MPYFile(url: URL(fileURLWithPath: CommandLine.arguments[1]), personal: false)
+} catch {
+    fputs("Invalid MPY1 base-zh.pack\n", stderr)
+    exit(1)
+}
+SWIFT
+    xcrun --sdk macosx swiftc -O "$src/MPYFile.swift" "$work/main.swift" -o "$work/check-pack"
+    "$work/check-pack" "$appex/base-zh.pack"
+    if [[ -f "$dist/manifest.json" || "${REQUIRE_IME_PACK:-0}" == 1 ]]; then
+        python3 - "$appex/base-zh.pack" "$dist/manifest.json" <<'PY'
+import hashlib, json, pathlib, sys
+pack, manifest = map(pathlib.Path, sys.argv[1:])
+meta = json.loads(manifest.read_text())
+if (meta.get('format'), meta.get('baseVersion'), meta.get('bytes'), meta.get('sha256')) != (
+        1, 1, pack.stat().st_size, hashlib.sha256(pack.read_bytes()).hexdigest()):
+    sys.exit('Invalid base-zh.pack manifest or SHA-256')
+PY
+    fi
+    for notice in NOTICE LICENSE CHANGES; do
+        if [[ -f "$dist/$notice" ]]; then cp "$dist/$notice" "$appex/IME-$notice"; fi
+    done
+else
+    echo "Warning: missing $dist/base-zh.pack. Run make ime-check for offline Chinese input. English and voice remain available." >&2
+fi
 if [[ "$include_watch" == "1" ]]; then
     echo "Building MypelessWatch.app ($watch_bundle_id, companion=$host_bundle_id, version=$app_version/$app_build_number)..."
     watch_derived="$work/watch-derived"
@@ -149,19 +200,57 @@ PY
     codesign --force --sign "$identity" --entitlements "$work/watch-entitlements.plist" --generate-entitlement-der "$watch_app"
     codesign --verify --strict --deep "$watch_app"
 fi
-for bundle in "${app[0]}/PlugIns/MypelessKeyboard.appex" "${app[0]}"; do
+keyboard="${app[0]}/PlugIns/MypelessKeyboard.appex"
+if [[ -f "$appex/base-zh.pack" ]]; then cmp "$appex/base-zh.pack" "$keyboard/base-zh.pack"; fi
+security cms -D -i "${app[0]}/embedded.mobileprovision" > "$work/host.plist"
+security cms -D -i "$keyboard/embedded.mobileprovision" > "$work/keyboard.plist"
+ime_group=$(python3 - "$storage" "$channel" "$work/host.plist" "$work/keyboard.plist" <<'PY'
+import pathlib, plistlib, sys
+mode, channel = sys.argv[1:3]
+group = 'group.com.ybbapp.mypeless.ime' + ('.beta' if channel == 'beta' else '')
+profiles = [plistlib.loads(pathlib.Path(p).read_bytes())['Entitlements'] for p in sys.argv[3:]]
+if len({p['application-identifier'].split('.')[0] for p in profiles}) != 1:
+    sys.exit('Host and keyboard must share the same AppIdentifierPrefix')
+if all(group in p.get('com.apple.security.application-groups', []) for p in profiles):
+    if mode != 'keychain':
+        print(group)
+elif mode == 'group':
+    sys.exit('Both profiles must explicitly authorize ' + group)
+PY
+)
+echo "IME storage: ${ime_group:-shared Keychain (48 KiB)}"
+for bundle in "$keyboard" "${app[0]}"; do
     codesign -d --entitlements - --xml "$bundle" > "$work/entitlements.plist"
     security cms -D -i "$bundle/embedded.mobileprovision" > "$work/profile.plist"
-    python3 - "$work/entitlements.plist" "$work/profile.plist" "$channel" <<'PY'
+    python3 - "$work/entitlements.plist" "$work/profile.plist" "$channel" "$ime_group" "$bundle/Info.plist" "$host_bundle_id" <<'PY'
 import pathlib, plistlib, sys
 path = pathlib.Path(sys.argv[1])
 channel = sys.argv[3]
 ent = plistlib.loads(path.read_bytes())
 app = ent['application-identifier']
 prefix = app.split('.')[0]
-is_beta = channel == 'beta' or '.beta' in app.split('.')
+is_beta = 'beta' in app.split('.')[1:]
+group_id, info_path, host = sys.argv[4:7]
+info_path = pathlib.Path(info_path)
+info = plistlib.loads(info_path.read_bytes())
+expected = host + ('.keyboard' if info_path.parent.suffix == '.appex' else '')
+if is_beta != (channel == 'beta') or app != prefix + '.' + expected or info['CFBundleIdentifier'] != expected:
+    sys.exit('Host/keyboard channel or bundle ID mismatch: ' + app)
 shared = prefix + ('.com.ybbapp.mypeless.ime.config.beta' if is_beta else '.com.ybbapp.mypeless.ime.config')
 profile = plistlib.loads(pathlib.Path(sys.argv[2]).read_bytes())['Entitlements']
+identifier = profile['application-identifier']
+if identifier != app and not (identifier.endswith('*') and app.startswith(identifier[:-1])):
+    sys.exit('Profile does not authorize ' + app)
+key = 'com.apple.security.application-groups'
+if group_id:
+    groups = list(dict.fromkeys(ent.get(key, []) + [group_id]))
+    if not all(g in profile.get(key, []) for g in groups):
+        sys.exit('Profile does not authorize required App Groups')
+    ent[key] = groups
+    info['IMEAppGroup'] = group_id
+else:
+    info.pop('IMEAppGroup', None)
+info_path.write_bytes(plistlib.dumps(info))
 allowed = profile.get('keychain-access-groups', [])
 for group in (app, shared):
     if '*' in group or not any(g == group or (g.endswith('*') and group.startswith(g[:-1])) for g in allowed):
@@ -172,6 +261,14 @@ path.write_bytes(plistlib.dumps(ent))
 PY
     codesign --remove-signature "$bundle"
     codesign --sign "$identity" --entitlements "$work/entitlements.plist" --generate-entitlement-der "$bundle"
+    codesign -d --entitlements - --xml "$bundle" > "$work/signed.plist"
+    python3 - "$work/entitlements.plist" "$work/signed.plist" <<'PY'
+import pathlib, plistlib, sys
+expected, signed = [plistlib.loads(pathlib.Path(p).read_bytes()) for p in sys.argv[1:]]
+for key in ('application-identifier', 'keychain-access-groups', 'com.apple.security.application-groups'):
+    if signed.get(key) != expected.get(key):
+        sys.exit('Signed entitlement mismatch: ' + key)
+PY
 done
 codesign --verify --strict --deep "${app[0]}"
 mkdir -p "$(dirname "$output")"

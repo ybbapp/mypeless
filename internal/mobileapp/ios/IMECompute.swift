@@ -65,7 +65,7 @@ enum IMEStore {
         return String(prefix) + "." + service
     }()
 
-    private static func query(_ account: String) throws -> [String: Any] {
+    static func query(_ account: String) throws -> [String: Any] {
         guard let group else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(errSecMissingEntitlement)) }
         return [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
                 kSecAttrAccessGroup as String: group, kSecAttrAccount as String: account]
