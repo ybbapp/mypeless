@@ -130,7 +130,11 @@ func (s *Service) KickDevice(id string) error    { return s.changeDevice(id, Blo
 
 func (s *Service) changeDevice(id, status, requiredFrom string, requireActive bool) error {
 	var detached []*peer
+	var revoke func()
 	defer func() {
+		if revoke != nil {
+			revoke()
+		}
 		for _, current := range detached {
 			s.closePeer(current)
 		}
@@ -162,6 +166,10 @@ func (s *Service) changeDevice(id, status, requiredFrom string, requireActive bo
 	}
 	if status == Blocked {
 		for _, current := range matches {
+			if source := current.ime.source; source != "" && room.controller == current && channelOpen(current.control) {
+				dc := current.control
+				revoke = func() { sendIMERevoke(dc, source) }
+			}
 			s.detachPeerLocked(room, current)
 			sendLatest(room.kicks, current)
 		}

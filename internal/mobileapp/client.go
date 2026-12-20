@@ -23,6 +23,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 	"github.com/egoist/mygo"
 	"github.com/pion/webrtc/v4"
+	"github.com/ybbapp/mypeless/internal/imepack"
 )
 
 const protocol = "mypeless-lan-v1"
@@ -120,6 +121,7 @@ type controlRequest struct {
 	RemainingMS, TotalMS int
 }
 type event struct {
+	pack packJob
 	screenState
 	IsController, IsRequester, Muted, CanSkipPolish, AutoPolish, OK bool
 	ControllerDeviceID, ControllerName, Code, ID, Error             string
@@ -190,6 +192,7 @@ func signedOffer(key ed25519.PrivateKey, challenge, sdp, deviceName string) sign
 }
 
 type client struct {
+	pack                        *packLink
 	video                       atomic.Pointer[screenFeed]
 	control, input, audio, file *webrtc.DataChannel
 }
@@ -483,11 +486,22 @@ func connect(parent context.Context, room pairing, direct directTarget, notify f
 		channel.OnClose(awaitAccess)
 		channel.OnOpen(func() {
 			if peer.control.ReadyState() == webrtc.DataChannelStateOpen && peer.input.ReadyState() == webrtc.DataChannelStateOpen && peer.audio.ReadyState() == webrtc.DataChannelStateOpen {
-				once.Do(func() { timeout.Stop(); opened(peer) })
+				once.Do(func() {
+					timeout.Stop()
+					local, other := connection.LocalDescription(), connection.RemoteDescription()
+					if local != nil && other != nil {
+						peer.pack = &packLink{link: room.origin + "/m#" + room.code, code: imepack.Code(other.SDP, local.SDP), send: peer.control.SendText}
+					}
+					opened(peer)
+				})
 			}
 		})
 	}
 	peer.control.OnMessage(func(data webrtc.DataChannelMessage) {
+		if job, ok := packMessage(data.Data, data.IsString); ok {
+			notify(event{Type: "ime-frame", pack: job})
+			return
+		}
 		var message event
 		if data.IsString && json.Unmarshal(data.Data, &message) == nil {
 			notify(message)

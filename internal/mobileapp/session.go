@@ -150,6 +150,9 @@ func (remote *app) updateControl(message event, now time.Time) {
 		remote.deadline = now.Add(time.Duration(request.RemainingMS) * time.Millisecond)
 	}
 	if !remote.hasControl() {
+		if remote.peer != nil {
+			remote.packJob(packJob{op: "disconnect", peer: remote.peer.pack})
+		}
 		remote.dismissKeyboard()
 		remote.releaseBackspace()
 		remote.pendingStop = false
@@ -164,6 +167,7 @@ func (remote *app) updateControl(message event, now time.Time) {
 		remote.cleanupVoice()
 		remote.finishTransfer("")
 	} else if !hadControl {
+		remote.packRefresh(false)
 		remote.status = ""
 		remote.pad.haptic.Success()
 		remote.setMuted(remote.muted)

@@ -1721,5 +1721,21 @@
   "history.retranscribeBusy": "Transcribing…",
   "history.retranscribeFailed": "Couldn’t re-transcribe. Check your speech settings and try again.",
   "history.retranscribeResult": "New transcript",
-  "history.replayStorage": "Keep original recordings on this Mac for playback and re-transcription (~3.8 MB/min)."
+  "history.replayStorage": "Keep original recordings on this Mac for playback and re-transcription (~3.8 MB/min).",
+  "ime.title": "Personal pinyin dictionary",
+  "ime.code": "Dictionary code %[1]v",
+  "ime.verify": "Compare the code on your phone. Closing this window revokes sharing.",
+  "ime.deny": "Deny",
+  "ime.allow": "Share for this session",
+  "ime.revoke": "Revoke dictionary sharing",
+  "ime.missing": "Missing readings (ime-readings.json) %[1]v",
+  "ime.truncated": "Skipped %[1]v words over the limit",
+  "ime.select": "Verify code and sync from this computer",
+  "ime.remove": "Remove personal dictionary",
+  "ime.update": "Update the app to match the dictionary version",
+  "ime.failed": "Dictionary sync failed. Try again.",
+  "ime.synced": "Personal dictionary synced",
+  "ime.waiting": "Compare the code and approve on your computer",
+  "ime.denied": "This computer has not approved sharing",
+  "ime.unavailable": "Dictionary unavailable. Check readings or run make ime-build."
 }

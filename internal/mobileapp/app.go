@@ -20,6 +20,8 @@ import (
 )
 
 type app struct {
+	packJobs                              chan packJob
+	packStatus                            string
 	handset                               *handsetMode
 	desktop                               desktopView
 	window                                *mygo.Window
@@ -136,6 +138,8 @@ func Open() {
 	remote.ime.selected = string(selected)
 	remote.window = mygo.NewWindow(mygo.WindowOptions{Title: "Mypeless Remote", Content: ui.View(remote.view)})
 	remote.window.OnBlur(remote.dismissKeyboard)
+	remote.packJobs = make(chan packJob, 64)
+	go remote.runPacks()
 	remote.handset = newHandsetMode(remote)
 	remote.ime.updates = make(chan imeUpdate, 1)
 	go remote.writeIME(remote.ime.updates)
@@ -250,6 +254,7 @@ func Open() {
 	}
 	mygo.App.OnDidBecomeActive(func() {
 		remote.backgrounded = false
+		remote.packRefresh(false)
 		remote.refresh()
 		remote.syncPower()
 		remote.syncMic()
@@ -392,6 +397,7 @@ func (remote *app) remember(link string) {
 }
 
 func (remote *app) removeRecent(link string) {
+	remote.packJob(packJob{op: "remove", link: link})
 	remote.recent = slices.DeleteFunc(remote.recent, func(value string) bool { return value == link })
 	remote.syncIME()
 	if remote.hostsMeta != nil {
@@ -462,6 +468,9 @@ func (remote *app) disconnect() {
 }
 
 func (remote *app) resetPeer() {
+	if remote.peer != nil {
+		remote.packJob(packJob{op: "disconnect", peer: remote.peer.pack})
+	}
 	remote.dismissKeyboard()
 	remote.closeScreen()
 	remote.desktop = desktopView{}
@@ -577,6 +586,14 @@ func (remote *app) dial() {
 	go func() {
 		err := connect(ctx, room, direct, func(message event) {
 			switch message.Type {
+			case "ime-frame":
+				post(func() {
+					if remote.peer != nil {
+						job := message.pack
+						job.peer = remote.peer.pack
+						remote.packJob(job)
+					}
+				})
 			case "screen-state", "host-info", "cluster-state", "cluster-switch", "apps", "remote-error", "control-state", "caption", "mute", "file-result":
 				post(func() {
 					remote.receive(message)
@@ -591,6 +608,7 @@ func (remote *app) dial() {
 					remote.remember(room.origin + "/m#" + room.code)
 				}
 				remote.peer, remote.connected, remote.connecting = peer, true, false
+				remote.packRefresh(false)
 				remote.backoff, remote.reconnecting, remote.status = 0, false, ""
 				remote.lastActivity = remote.now()
 				remote.setMuted(remote.muted)

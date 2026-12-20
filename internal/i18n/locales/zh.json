@@ -1721,5 +1721,21 @@
   "history.retranscribeBusy": "识别中…",
   "history.retranscribeFailed": "重新识别失败，请检查语音设置后重试。",
   "history.retranscribeResult": "重新识别结果",
-  "history.replayStorage": "在本机保存原录音，方便回放核对和重新识别，每分钟约占 3.8 MB。"
+  "history.replayStorage": "在本机保存原录音，方便回放核对和重新识别，每分钟约占 3.8 MB。",
+  "ime.title": "个人拼音词库",
+  "ime.code": "词库校验码 %[1]v",
+  "ime.verify": "请核对手机上的校验码。关闭此窗口会撤销本次共享。",
+  "ime.deny": "拒绝",
+  "ime.allow": "允许本次共享",
+  "ime.revoke": "撤销词库共享",
+  "ime.missing": "待补音（ime-readings.json）%[1]v",
+  "ime.truncated": "超出上限，已略过 %[1]v 个词",
+  "ime.select": "核对校验码并同步当前电脑词库",
+  "ime.remove": "移除个人词库",
+  "ime.update": "请更新应用以匹配词库版本",
+  "ime.failed": "个人词库同步失败，请重试",
+  "ime.synced": "个人词库已同步",
+  "ime.waiting": "请在电脑上核对校验码并授权",
+  "ime.denied": "电脑未授权本次词库共享",
+  "ime.unavailable": "词库不可用，请检查注音表或运行 make ime-build"
 }

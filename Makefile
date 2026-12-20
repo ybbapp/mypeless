@@ -95,3 +95,14 @@ web-deploy-beta: web-version-sync ## Deploy the Beta Worker
 
 release: ## Build and publish GitHub Release (macOS + Windows + optional Android)
 	./scripts/release-macos-github.sh
+
+.PHONY: ime-fetch ime-build ime-check
+IME_FLAGS = $(if $(IME_INPUT),--input "$(IME_INPUT)") $(if $(IME_DIST),--out "$(IME_DIST)")
+ime-fetch: ## Cache and verify the locked AOSP dictionary
+	$(GO_ENV) go run ./cmd/ime-dict-build --fetch $(IME_FLAGS)
+
+ime-build: ## Generate MPY1 and desktop readings (optional IME_INPUT and IME_DIST)
+	$(GO_ENV) go run ./cmd/ime-dict-build $(IME_FLAGS)
+
+ime-check: ## Build twice, compare bytes and check dictionary lookups
+	$(GO_ENV) go run ./cmd/ime-dict-build --check $(IME_FLAGS)

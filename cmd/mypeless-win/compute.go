@@ -64,6 +64,9 @@ func startCompute(ctx context.Context, dir string, deps pipeline.Deps) (*pipelin
 	}
 	deps.Profile = profiles
 	deps.Vocabulary = words
+	if service, ok := deps.Audio.(*phonemic.Service); ok {
+		service.EnableIME(dir, words.ExportSnapshot)
+	}
 	ctrl := pipeline.NewController(deps)
 	if err := ctrl.Start(ctx); err != nil {
 		return nil, err

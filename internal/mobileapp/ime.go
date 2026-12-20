@@ -20,6 +20,7 @@ import (
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/i18n"
 )
 
 type imeConfig struct {
@@ -368,6 +369,16 @@ func (remote *app) imeSettings() {
 				button("切换输入法", func() { remote.openKeyboardSettings(true) }).Style(s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
 			}
 		})
+		tr := func(key string, args ...any) string { return i18n.T(i18n.DetectUILanguage(), "ime."+key, args...) }
+		ui.Text(tr("title")).Style(s.FontWeight(s.Semibold))
+		if remote.peer != nil && remote.peer.pack != nil && remote.peer.pack.code != "" && remote.hasControl() {
+			ui.Text(tr("code", remote.peer.pack.code))
+			button(tr("select"), func() { remote.packRefresh(true) })
+		}
+		button(tr("remove"), func() { remote.packJob(packJob{op: "remove"}) })
+		if remote.packStatus != "" {
+			ui.Text(tr(remote.packStatus))
+		}
 		ui.Text("输入法算力主机（仅用于系统键盘）").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
 		selected := remote.imeHost()
 		for _, link := range remote.recent {
