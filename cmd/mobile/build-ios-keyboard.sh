@@ -83,17 +83,18 @@ if [[ "$include_watch" == "1" ]]; then
     watch_derived="$work/watch-derived"
     xcodebuild \
         -project watchos/MypelessWatch/MypelessWatch.xcodeproj \
-        -scheme MypelessWatch \
-        -destination 'generic/platform=watchOS' \
+        -target MypelessWatch \
+        -sdk watchos \
         -configuration Release \
-        -derivedDataPath "$watch_derived" \
+        SYMROOT="$watch_derived/build" \
+        OBJROOT="$watch_derived/obj" \
         CODE_SIGNING_ALLOWED=NO \
         PRODUCT_BUNDLE_IDENTIFIER="$watch_bundle_id" \
         MYPELESS_COMPANION_BUNDLE_ID="$host_bundle_id" \
         MARKETING_VERSION="$app_version" \
         CURRENT_PROJECT_VERSION="$app_build_number" \
         build
-    watch_built="$watch_derived/Build/Products/Release-watchos/MypelessWatch.app"
+    watch_built="$watch_derived/build/Release-watchos/MypelessWatch.app"
     [[ -d "$watch_built" ]] || { echo "Missing built MypelessWatch.app at $watch_built" >&2; exit 1; }
 fi
 if [[ "$channel" == "beta" ]]; then
