@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/egoist/mygo/style"
@@ -31,6 +33,32 @@ type phoneAccess interface {
 	PhoneDevices() []phonemic.Device
 	ApproveDevice(string) error
 	RemoveDevice(string) error
+}
+
+type phoneDiscovery interface {
+	NearbyDevices() []phonemic.NearbyDevice
+	DiscoveryActive() bool
+	SetDiscoveryActive(bool)
+}
+
+func nearbyDevicesEqual(a, b []phonemic.NearbyDevice) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID ||
+			a[i].Name != b[i].Name ||
+			a[i].Platform != b[i].Platform ||
+			a[i].Role != b[i].Role ||
+			a[i].Port != b[i].Port ||
+			a[i].Channel != b[i].Channel ||
+			a[i].RID != b[i].RID ||
+			a[i].Verified != b[i].Verified ||
+			!slices.Equal(a[i].Addresses, b[i].Addresses) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *appState) refreshPhoneState() {
@@ -238,6 +266,46 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool,
 	icons := getIcons()
 	msg := func(key string, args ...any) string { return t(s.tr, lang, "phoneMic."+key, args...) }
 	_, canRotate := s.phoneMicRotator()
+	discovery, hasDiscovery := s.opts.PhoneMic.(phoneDiscovery)
+
+	initialDiscoveryActive := false
+	var initialNearby []phonemic.NearbyDevice
+	if hasDiscovery {
+		initialDiscoveryActive = discovery.DiscoveryActive()
+		initialNearby = discovery.NearbyDevices()
+	}
+	discoveryActive := mygoui.NewSignal(initialDiscoveryActive)
+	nearbyDevices := mygoui.NewSignalFunc(initialNearby, nearbyDevicesEqual)
+	if hasDiscovery {
+		panelCtx, cancelPanel := context.WithCancel(s.ctx)
+		mygoui.OnCleanup(func() {
+			cancelPanel()
+			if discovery.DiscoveryActive() {
+				discovery.SetDiscoveryActive(false)
+			}
+		})
+		if events := s.opts.PhoneMic.Watch(panelCtx); events != nil {
+			go func() {
+				for {
+					select {
+					case <-panelCtx.Done():
+						return
+					case _, ok := <-events:
+						if !ok {
+							return
+						}
+						s.post(func() {
+							if panelCtx.Err() != nil {
+								return
+							}
+							discoveryActive.Set(discovery.DiscoveryActive())
+							nearbyDevices.Set(discovery.NearbyDevices())
+						})
+					}
+				}
+			}()
+		}
+	}
 
 	hasLocalMic := mygoui.NewMemo(func() bool {
 		for _, device := range s.audioDevs.Get() {
@@ -275,7 +343,7 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool,
 	}
 
 	shouldShowBody := func() bool {
-		if alwaysExpanded || expanded.Get() || !hasLocalMic.Get() {
+		if alwaysExpanded || expanded.Get() || !hasLocalMic.Get() || discoveryActive.Get() {
 			return true
 		}
 		for _, device := range s.phoneDevices.Get() {
@@ -402,7 +470,13 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool,
 							}
 							return msg("show")
 						}).Style(style.Padding(4, 10)).OnClick(func() {
-							expanded.Set(!expanded.Peek())
+							next := !expanded.Peek()
+							expanded.Set(next)
+							if !next && hasDiscovery && discovery.DiscoveryActive() {
+								discovery.SetDiscoveryActive(false)
+								discoveryActive.Set(false)
+								nearbyDevices.Set(nil)
+							}
 						})
 					})
 				}
@@ -422,6 +496,10 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool,
 			}, func() {
 				mygoui.Show(func() bool { return !s.phoneState.Get().Connected }, func() { renderPhoneMicDisconnected(s, msg) })
 			})
+
+			if hasDiscovery {
+				renderPhoneDiscoverySection(s, msg, discovery, discoveryActive, nearbyDevices)
+			}
 
 			if access, ok := s.opts.PhoneMic.(phoneAccess); ok {
 				renderPhoneDevices(s, msg, access)
@@ -1043,6 +1121,249 @@ func renderPhoneMicConnected(
 					Style(dangerButtonStyle).
 					Disabled(s.phoneBusy.Get).
 					OnClick(s.disconnectPhoneMic)
+			})
+		})
+	})
+}
+
+func nearbyDeviceRenderKey(dev phonemic.NearbyDevice) string {
+	return dev.ID + "|" + dev.Name + "|" + dev.Platform + "|" + dev.Role + "|" + strconv.Itoa(dev.Port) + "|" + strings.Join(dev.Addresses, ",")
+}
+
+func nearbyPlatformBadge(platform string, msg func(string, ...any) string) (string, badgeTone) {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "windows":
+		return msg("nearbyPlatformWindows"), toneInfo
+	case "ios":
+		return msg("nearbyPlatformIOS"), toneSuccess
+	case "android":
+		return msg("nearbyPlatformAndroid"), toneSuccess
+	default:
+		return msg("nearbyPlatformMacOS"), toneAccent
+	}
+}
+
+func formatNearbyDesktopPrimaryAddress(dev phonemic.NearbyDevice) string {
+	if len(dev.Addresses) == 0 {
+		return ""
+	}
+	if dev.Port > 0 {
+		return net.JoinHostPort(dev.Addresses[0], strconv.Itoa(dev.Port))
+	}
+	return dev.Addresses[0]
+}
+
+func formatNearbyDesktopDisplay(dev phonemic.NearbyDevice, msg func(string, ...any) string) string {
+	primary := formatNearbyDesktopPrimaryAddress(dev)
+	if primary == "" {
+		return msg("nearbyNoAddress")
+	}
+	if len(dev.Addresses) > 1 {
+		return fmt.Sprintf("%s · +%d", primary, len(dev.Addresses)-1)
+	}
+	return primary
+}
+
+func formatNearbyMobileDisplay(dev phonemic.NearbyDevice, msg func(string, ...any) string) string {
+	hint := msg("nearbyMobilePairHint")
+	if len(dev.Addresses) > 0 && strings.TrimSpace(dev.Addresses[0]) != "" {
+		return dev.Addresses[0] + " · " + hint
+	}
+	return hint
+}
+
+func renderPhoneDiscoverySection(
+	s *appState,
+	msg func(string, ...any) string,
+	discovery phoneDiscovery,
+	discoveryActive *mygoui.Signal[bool],
+	nearbyDevices *mygoui.Signal[[]phonemic.NearbyDevice],
+) {
+	icons := getIcons()
+
+	toggle := func(active bool) {
+		discovery.SetDiscoveryActive(active)
+		discoveryActive.Set(discovery.DiscoveryActive())
+		nearbyDevices.Set(discovery.NearbyDevices())
+	}
+
+	mygoui.Column().Style(subtleCardStyle, style.Padding(12, 14), style.Gap(10)).Children(func() {
+		// Header row: icon + title/description + scan/stop toggle
+		mygoui.Row().Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Justify(style.SpaceBetween),
+			style.Gap(10),
+			style.Wrap(true),
+		).Children(func() {
+			mygoui.Row().Style(
+				style.Direction(style.Horizontal),
+				style.Align(style.Center),
+				style.Gap(10),
+				style.Grow(1),
+				style.Width(0),
+			).Children(func() {
+				mygoui.Box().Style(
+					style.Width(28),
+					style.Height(28),
+					style.Radius(8),
+					style.Align(style.Center),
+					style.Justify(style.Center),
+					style.NoShrink(true),
+					style.Dynamic(func() style.Attr {
+						tone := toneNeutral
+						if discoveryActive.Get() {
+							tone = toneAccent
+						}
+						fg, bg := toneColors(mygoui.Current().Theme().Dark, tone)
+						return style.Of(style.Background(bg), style.TextColor(fg))
+					}),
+				).Children(func() {
+					mygoui.Icon(icons.globe).Style(style.Width(15), style.Height(15))
+				})
+
+				mygoui.Column().Style(style.Gap(2), style.Grow(1), style.Width(0)).Children(func() {
+					mygoui.Row().Style(
+						style.Direction(style.Horizontal),
+						style.Align(style.Center),
+						style.Gap(6),
+						style.Wrap(true),
+					).Children(func() {
+						mygoui.Text(msg("discoveryTitle")).Style(style.FontSize(13), style.FontWeight(style.Semibold))
+						mygoui.Show(discoveryActive.Get, func() {
+							statusBadge(msg("discoveryScanning"), toneAccent)
+						})
+						mygoui.Show(func() bool { return discoveryActive.Get() && len(nearbyDevices.Get()) > 0 }, func() {
+							reactiveStatusBadge(func() string {
+								return msg("discoveryCount", len(nearbyDevices.Get()))
+							}, func() badgeTone { return toneNeutral })
+						})
+					})
+
+					mygoui.Text(func() string {
+						if discoveryActive.Get() {
+							return msg("discoveryScanningHint")
+						}
+						return msg("discoveryDesc")
+					}).Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted))
+				})
+			})
+
+			mygoui.Row().Style(style.NoShrink(true)).Children(func() {
+				mygoui.Show(discoveryActive.Get, func() {
+					mygoui.Button(msg("discoveryStop")).
+						Label(msg("discoveryStop")).
+						Style(style.Padding(5, 12)).
+						OnClick(func() { toggle(false) })
+				}, func() {
+					mygoui.Button(msg("discoveryStart")).
+						Label(msg("discoveryStart")).
+						Style(style.Padding(5, 12)).
+						OnClick(func() { toggle(true) })
+				})
+			})
+		})
+
+		// Expanded discovery results area (only mounted while actively scanning)
+		mygoui.Show(discoveryActive.Get, func() {
+			mygoui.Show(func() bool { return len(nearbyDevices.Get()) == 0 }, func() {
+				mygoui.Column().Style(
+					style.Padding(12, 14),
+					style.Radius(9),
+					style.BorderWidth(1),
+					style.BorderColor(style.Palette.Border),
+					style.Background(style.Palette.Surface),
+					style.Gap(3),
+				).Children(func() {
+					mygoui.Text(msg("discoveryEmptyTitle")).Style(style.FontSize(12.5), style.FontWeight(style.Medium))
+					mygoui.Text(msg("discoveryEmptyHint")).Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted))
+				})
+			}, func() {
+				mygoui.Column().Style(style.Gap(8)).Children(func() {
+					mygoui.For(nearbyDevices.Get, nearbyDeviceRenderKey, func(dev phonemic.NearbyDevice) {
+						platformLabel, platformTone := nearbyPlatformBadge(dev.Platform, msg)
+						isMobile := dev.Role == "mobile"
+						devIcon := icons.screen
+						if isMobile {
+							devIcon = icons.phone
+						}
+						primaryAddr := formatNearbyDesktopPrimaryAddress(dev)
+
+						mygoui.Row().Style(
+							style.Direction(style.Horizontal),
+							style.Align(style.Center),
+							style.Justify(style.SpaceBetween),
+							style.Padding(10, 12),
+							style.Radius(9),
+							style.BorderWidth(1),
+							style.BorderColor(style.Palette.Border),
+							style.Background(style.Palette.Surface),
+							style.Gap(10),
+							style.Wrap(true),
+						).Children(func() {
+							mygoui.Row().Style(
+								style.Direction(style.Horizontal),
+								style.Align(style.Center),
+								style.Gap(10),
+								style.Grow(1),
+								style.Width(0),
+							).Children(func() {
+								mygoui.Box().Style(
+									style.Width(28),
+									style.Height(28),
+									style.Radius(8),
+									style.Align(style.Center),
+									style.Justify(style.Center),
+									style.NoShrink(true),
+									style.Dynamic(func() style.Attr {
+										fg, bg := toneColors(mygoui.Current().Theme().Dark, platformTone)
+										return style.Of(style.Background(bg), style.TextColor(fg))
+									}),
+								).Children(func() {
+									mygoui.Icon(devIcon).Style(style.Width(14), style.Height(14))
+								})
+
+								mygoui.Column().Style(style.Gap(3), style.Grow(1), style.Width(0)).Children(func() {
+									mygoui.Row().Style(
+										style.Direction(style.Horizontal),
+										style.Align(style.Center),
+										style.Gap(6),
+										style.Wrap(true),
+									).Children(func() {
+										mygoui.Text(dev.Name).Style(style.FontSize(13), style.FontWeight(style.Medium))
+										statusBadge(platformLabel, platformTone)
+										statusBadge(msg("nearbyUnpaired"), toneNeutral)
+									})
+
+									detail := formatNearbyDesktopDisplay(dev, msg)
+									if isMobile {
+										detail = formatNearbyMobileDisplay(dev, msg)
+									}
+									mygoui.Text(detail).Style(
+										style.FontSize(11.5),
+										style.FontFeatures("tnum"),
+										style.TextColor(style.Palette.TextMuted),
+									)
+								})
+							})
+
+							mygoui.Row().Style(style.NoShrink(true)).Children(func() {
+								if isMobile {
+									mygoui.Button(msg("nearbyCopyInvite")).
+										Label(msg("nearbyCopyInvite") + " · " + dev.Name).
+										Style(style.Padding(4, 10)).
+										Disabled(func() bool { return s.phoneState.Get().Invite == "" }).
+										OnClick(func() { s.copyText(s.phoneState.Peek().Invite) })
+								} else if primaryAddr != "" {
+									mygoui.Button(msg("nearbyCopyAddress")).
+										Label(msg("nearbyCopyAddress") + " · " + dev.Name).
+										Style(style.Padding(4, 10)).
+										OnClick(func() { s.copyText(primaryAddr) })
+								}
+							})
+						})
+					})
+				})
 			})
 		})
 	})

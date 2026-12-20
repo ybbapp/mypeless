@@ -9,8 +9,10 @@ import (
 	"image/png"
 	"log"
 	"math"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -293,10 +295,15 @@ func status(state domain.PhoneMicState) string {
 
 func hostView(service *phonemic.Service, host *computeHost, updateMgr *updater.Manager, updateFeed *appUI.UpdateFeed, ver string) {
 	ctx, cancel := context.WithCancel(context.Background())
-	ui.OnCleanup(cancel)
+	ui.OnCleanup(func() {
+		cancel()
+		service.SetDiscoveryActive(false)
+	})
 	view := ui.Current()
 	events := service.Watch(ctx)
 	state := ui.NewSignalFunc(service.Snapshot(), nil)
+	discoveryActive := ui.NewSignal(service.DiscoveryActive())
+	nearbyDevices := ui.NewSignalFunc(service.NearbyDevices(), nil)
 	updateSnap := ui.NewSignalFunc(updateFeed.Snapshot(), nil)
 	dismissedVersion := ui.NewSignal("")
 	actionError := ui.NewSignal("")
@@ -305,6 +312,8 @@ func hostView(service *phonemic.Service, host *computeHost, updateMgr *updater.M
 			view.Post(func() {
 				if ctx.Err() == nil {
 					state.Set(service.Snapshot())
+					discoveryActive.Set(service.DiscoveryActive())
+					nearbyDevices.Set(service.NearbyDevices())
 				}
 			})
 		}
@@ -375,6 +384,7 @@ func hostView(service *phonemic.Service, host *computeHost, updateMgr *updater.M
 					ui.Button("重连 / Retry").OnClick(func() { run(func() error { service.Disconnect(); return service.Connect("") }) })
 					ui.Button("换码 / New code").OnClick(func() { run(service.Rotate) })
 				})
+				discoveryPanel(service, discoveryActive, nearbyDevices)
 				ui.Text(func() string { return actionError.Get() })
 				ui.DynamicOn(func() phonemic.Device {
 					_ = state.Get()
@@ -434,5 +444,114 @@ func drawQR(matrix [][]bool) {
 				}
 			}
 		}
+	})
+}
+
+type winDiscoveryService interface {
+	DiscoveryActive() bool
+	SetDiscoveryActive(bool)
+	NearbyDevices() []phonemic.NearbyDevice
+}
+
+func formatWinNearbyPlatform(platform string) string {
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "windows":
+		return "Windows"
+	case "ios":
+		return "iOS"
+	case "android":
+		return "Android"
+	default:
+		return "macOS"
+	}
+}
+
+func formatWinNearbyAddress(dev phonemic.NearbyDevice) string {
+	if len(dev.Addresses) == 0 {
+		return "正在解析 / Resolving…"
+	}
+	if dev.Role != "mobile" && dev.Port > 0 {
+		addr := net.JoinHostPort(dev.Addresses[0], strconv.Itoa(dev.Port))
+		if len(dev.Addresses) > 1 {
+			return fmt.Sprintf("%s (+%d)", addr, len(dev.Addresses)-1)
+		}
+		return addr
+	}
+	return dev.Addresses[0]
+}
+
+func discoveryPanel(
+	service winDiscoveryService,
+	active *ui.Signal[bool],
+	nearby *ui.Signal[[]phonemic.NearbyDevice],
+) {
+	toggle := func(next bool) {
+		service.SetDiscoveryActive(next)
+		active.Set(service.DiscoveryActive())
+		nearby.Set(service.NearbyDevices())
+	}
+
+	ui.Column().Style(
+		style.Width(style.Fill),
+		style.Padding(12),
+		style.Gap(8),
+		style.Radius(10),
+		style.BorderWidth(1),
+		style.BorderColor(style.Palette.Border),
+		style.Background(style.Palette.Surface),
+	).Children(func() {
+		ui.Row().Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Justify(style.SpaceBetween),
+			style.Gap(8),
+			style.Wrap(true),
+		).Children(func() {
+			ui.Text(func() string {
+				if active.Get() {
+					return "附近设备 · 扫描中 / Nearby · Scanning"
+				}
+				return "查找附近设备 / Find nearby devices"
+			}).Style(style.FontSize(13), style.FontWeight(style.Semibold))
+
+			ui.Show(active.Get, func() {
+				ui.Button("停止查找 / Stop").
+					Label("停止查找 / Stop").
+					OnClick(func() { toggle(false) })
+			}, func() {
+				ui.Button("查找设备 / Find devices").
+					Label("查找设备 / Find devices").
+					OnClick(func() { toggle(true) })
+			})
+		})
+
+		ui.Show(active.Get, func() {
+			ui.Show(func() bool { return len(nearby.Get()) == 0 }, func() {
+				ui.Text("暂未发现附近设备，请在其他电脑或手机打开 Mypeless / No nearby devices found yet").
+					Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted))
+			}, func() {
+				ui.Column().Style(style.Gap(6)).Children(func() {
+					ui.For(nearby.Get, func(d phonemic.NearbyDevice) string {
+						return d.ID + "|" + d.Name + "|" + d.Platform + "|" + d.Role + "|" + strconv.Itoa(d.Port) + "|" + strings.Join(d.Addresses, ",")
+					}, func(dev phonemic.NearbyDevice) {
+						line := fmt.Sprintf("%s · %s · 未配对 / Not paired", dev.Name, formatWinNearbyPlatform(dev.Platform))
+						sub := formatWinNearbyAddress(dev)
+						if dev.Role == "mobile" {
+							sub += " · 扫码或输入上方配对码 / Scan QR or enter code above"
+						}
+						ui.Column().Style(
+							style.Padding(8, 10),
+							style.Radius(8),
+							style.BorderWidth(1),
+							style.BorderColor(style.Palette.Border),
+							style.Gap(2),
+						).Children(func() {
+							ui.Text(line).Style(style.FontSize(12.5), style.FontWeight(style.Medium))
+							ui.Text(sub).Style(style.FontSize(11.5), style.TextColor(style.Palette.TextMuted))
+						})
+					})
+				})
+			})
+		})
 	})
 }

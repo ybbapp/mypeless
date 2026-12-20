@@ -53,26 +53,66 @@ func TestBonjourChannelDefault(t *testing.T) {
 
 func TestBonjourTXTEntries(t *testing.T) {
 	rid := bonjourRID("device-token-abc")
-	got := bonjourTXTEntries("macbook.local", "beta", rid)
-	want := []string{"v=1", "host=macbook.local", "ch=beta", "rid=" + rid}
+	got := bonjourTXTEntriesForOS("macbook.local", "beta", rid, "darwin")
+	want := []string{"v=1", "host=macbook.local", "ch=beta", "rid=" + rid, "os=darwin", "role=desktop", "announce=1"}
 	if !slices.Equal(got, want) {
-		t.Fatalf("bonjourTXTEntries = %v, want %v", got, want)
+		t.Fatalf("bonjourTXTEntriesForOS(darwin) = %v, want %v", got, want)
 	}
 
-	// Empty optional fields are omitted for backwards compatibility.
-	if got := bonjourTXTEntries("", "", ""); !slices.Equal(got, []string{"v=1"}) {
-		t.Fatalf("empty optionals = %v, want [v=1]", got)
+	gotWin := bonjourTXTEntriesForOS("DESKTOP-WIN.local", "stable", rid, "windows")
+	wantWin := []string{"v=1", "host=DESKTOP-WIN.local", "ch=stable", "rid=" + rid, "os=windows", "role=desktop", "announce=1"}
+	if !slices.Equal(gotWin, wantWin) {
+		t.Fatalf("bonjourTXTEntriesForOS(windows) = %v, want %v", gotWin, wantWin)
 	}
-	if got := bonjourTXTEntries("mac.local", "stable", ""); !slices.Equal(got, []string{"v=1", "host=mac.local", "ch=stable"}) {
+
+	// Empty optional fields are omitted for backwards compatibility, while os/role/announce remain.
+	if got := bonjourTXTEntriesForOS("", "", "", "darwin"); !slices.Equal(got, []string{"v=1", "os=darwin", "role=desktop", "announce=1"}) {
+		t.Fatalf("empty optionals = %v", got)
+	}
+	if got := bonjourTXTEntriesForOS("mac.local", "stable", "", "darwin"); !slices.Equal(got, []string{"v=1", "host=mac.local", "ch=stable", "os=darwin", "role=desktop", "announce=1"}) {
 		t.Fatalf("empty rid = %v", got)
 	}
 
 	// Every returned entry must fit in a single RFC 6763 TXT string (<= 255 bytes).
 	longHost := strings.Repeat("a", 252) // "host=" + 252 bytes = 257 > 255
-	gotLong := bonjourTXTEntries(longHost, "stable", rid)
-	wantLong := []string{"v=1", "ch=stable", "rid=" + rid}
+	gotLong := bonjourTXTEntriesForOS(longHost, "stable", rid, "darwin")
+	wantLong := []string{"v=1", "ch=stable", "rid=" + rid, "os=darwin", "role=desktop", "announce=1"}
 	if !slices.Equal(gotLong, wantLong) {
 		t.Fatalf("oversized host not skipped: got %v, want %v", gotLong, wantLong)
+	}
+
+	// Default helper uses runtime.GOOS and round-trips through encodeTXTRecord/decodeTXTRecord.
+	encoded := encodeTXTRecord(bonjourTXTEntries("studio.local", "stable", rid))
+	decoded := decodeTXTRecord(encoded)
+	if decoded["v"] != "1" || decoded["host"] != "studio.local" || decoded["ch"] != "stable" ||
+		decoded["rid"] != rid || decoded["role"] != "desktop" || decoded["announce"] != "1" || decoded["os"] == "" {
+		t.Fatalf("round-trip decoded TXT unexpected: %+v", decoded)
+	}
+}
+
+func TestDecodeTXTRecordBackwardsCompatibility(t *testing.T) {
+	// Legacy TXT record without os/role/announce must decode cleanly and default to macOS desktop.
+	legacyRaw := encodeTXTRecord([]string{"v=1", "host=oldmac.local", "ch=stable", "rid=0123456789abcdef"})
+	legacy := decodeTXTRecord(legacyRaw)
+	if legacy["v"] != "1" || legacy["host"] != "oldmac.local" || legacy["rid"] != "0123456789abcdef" {
+		t.Fatalf("legacy TXT decode = %+v", legacy)
+	}
+	if got := normalizeBonjourPlatform(legacy["os"]); got != "macos" {
+		t.Fatalf("legacy platform = %q, want macos", got)
+	}
+	if got := normalizeBonjourRole(legacy["role"]); got != "desktop" {
+		t.Fatalf("legacy role = %q, want desktop", got)
+	}
+
+	// Case-insensitive keys, first-value-wins per RFC 6763, and truncated tail safety.
+	mixed := encodeTXTRecord([]string{"OS=Windows", "os=darwin", "ROLE=desktop", "flagonly", "host=pc=1"})
+	mixed = append(mixed, 10, 'b', 'a', 'd') // truncated length-prefixed tail
+	got := decodeTXTRecord(mixed)
+	if got["os"] != "Windows" || got["role"] != "desktop" || got["host"] != "pc=1" {
+		t.Fatalf("mixed TXT decode = %+v", got)
+	}
+	if normalizeBonjourPlatform(got["os"]) != "windows" {
+		t.Fatalf("expected windows platform, got %q", normalizeBonjourPlatform(got["os"]))
 	}
 }
 
