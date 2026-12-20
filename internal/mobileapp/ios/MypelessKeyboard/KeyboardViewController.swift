@@ -12,27 +12,40 @@ enum Palette {
         UIColor { trait in rgb(trait.userInterfaceStyle == .dark ? dark : light) }
     }
 
-    static let canvas = adaptive(0xf4f6f9, 0x0b0f14)
-    static let surface = adaptive(0xffffff, 0x141a22)
-    static let pressed = adaptive(0xe8edf4, 0x1c2430)
-    static let primary = adaptive(0x0f172a, 0xf1f5f9)
-    static let secondary = adaptive(0x64748b, 0x94a3b8)
+    static let canvas = adaptive(0xe5e8ee, 0x16191f)
+    static let surface = adaptive(0xffffff, 0x22262e)
+    static let pressed = adaptive(0xdbe1ea, 0x2e333e)
+    static let primary = adaptive(0x0f172a, 0xf2f4f8)
+    static let secondary = adaptive(0x5c677d, 0x9aa3b2)
     static let border = UIColor { trait in
-        trait.userInterfaceStyle == .dark ? rgb(0xf8fafc).withAlphaComponent(0.10) : rgb(0x0f172a).withAlphaComponent(0.08)
+        trait.userInterfaceStyle == .dark ? rgb(0xffffff).withAlphaComponent(0.09) : rgb(0x0f172a).withAlphaComponent(0.07)
     }
-    static let placeholder = adaptive(0x758399, 0x94a3b8)
-    static let warning = adaptive(0x9a3412, 0xfdba74)
+    static let divider = UIColor { trait in
+        trait.userInterfaceStyle == .dark ? rgb(0xffffff).withAlphaComponent(0.14) : rgb(0x0f172a).withAlphaComponent(0.12)
+    }
+    static let candidatePressed = UIColor { trait in
+        trait.userInterfaceStyle == .dark ? rgb(0xffffff).withAlphaComponent(0.16) : rgb(0x0f172a).withAlphaComponent(0.09)
+    }
+    static let candidatePrimary = UIColor { trait in
+        trait.userInterfaceStyle == .dark ? rgb(0xffffff).withAlphaComponent(0.09) : rgb(0xffffff).withAlphaComponent(0.76)
+    }
+    static let micFill = adaptive(0xebf9f3, 0x1c2e2b)
+    static let micPressed = adaptive(0xd4f2e5, 0x243d38)
+    static let placeholder = adaptive(0x6e7b91, 0x8e98a8)
+    static let warning = adaptive(0xb45309, 0xfdba74)
     static let mint = rgb(0x34d399), coral = rgb(0xfb7185), indigo = rgb(0x818cf8), amber = rgb(0xfbbf24)
 }
 
 private class Key: UIButton {
     var isTool = false
+    var normalFill: UIColor = Palette.surface { didSet { if isTool && !isHighlighted { backgroundColor = normalFill } } }
+    var pressedFill: UIColor = Palette.pressed
     override var isHighlighted: Bool {
         didSet {
-            if isTool { backgroundColor = isHighlighted ? Palette.pressed : Palette.surface }
+            if isTool { backgroundColor = isHighlighted ? pressedFill : normalFill }
             guard !UIAccessibility.isReduceMotionEnabled else { transform = .identity; return }
-            UIView.animate(withDuration: isHighlighted ? 0.10 : 0.24, delay: 0,
-                           usingSpringWithDamping: 0.72, initialSpringVelocity: 0,
+            UIView.animate(withDuration: isHighlighted ? 0.10 : 0.22, delay: 0,
+                           usingSpringWithDamping: 0.76, initialSpringVelocity: 0,
                            options: [.beginFromCurrentState, .allowUserInteraction]) {
                 self.transform = self.isHighlighted ? CGAffineTransform(scaleX: 0.95, y: 0.95) : .identity
             }
@@ -134,6 +147,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var showingVoice = false
     private var feedbackMessage: String?
     private var keyboardHeight: NSLayoutConstraint!
+    private var toolbarHeight: NSLayoutConstraint!
     private let discard = Key(), insert = Key()
     private let dot = UIView(), name = UILabel(), status = UILabel()
     private let statusPill = UIView()
@@ -146,7 +160,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     private func toolKey(_ button: Key, _ symbol: String, _ title: String? = nil,
                          _ label: String, _ action: Selector) {
-        button.setImage(UIImage(systemName: symbol), for: .normal)
+        let config = UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+        button.setImage(UIImage(systemName: symbol, withConfiguration: config), for: .normal)
         if let title {
             button.setTitle(" " + title, for: .normal)
             button.setTitleColor(Palette.primary, for: .normal)
@@ -155,21 +170,24 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         button.accessibilityLabel = label
         button.isTool = true
         button.tintColor = button === polishKey ? Palette.indigo : Palette.primary
+        button.normalFill = Palette.surface
+        button.pressedFill = Palette.pressed
         button.backgroundColor = Palette.surface
-        button.layer.cornerRadius = 14
+        button.layer.cornerRadius = 11
+        button.layer.cornerCurve = .continuous
         button.addTarget(self, action: action, for: .touchUpInside)
     }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = Palette.canvas
-        keyboardHeight = view.heightAnchor.constraint(equalToConstant: 300)
+        keyboardHeight = view.heightAnchor.constraint(equalToConstant: 304)
         keyboardHeight.priority = UILayoutPriority(999)
         keyboardHeight.isActive = true
         grid.controller = self
         grid.send = { [weak self] event in self?.handle(event) }
 
-        dot.layer.cornerRadius = 4
+        dot.layer.cornerRadius = 3.5
         identity.axis = .horizontal
         identity.alignment = .center
         identity.spacing = 7
@@ -193,7 +211,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         status.lineBreakMode = .byTruncatingTail
         status.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         statusPill.backgroundColor = accent.withAlphaComponent(0.14)
-        statusPill.layer.cornerRadius = 10
+        statusPill.layer.cornerRadius = 8
+        statusPill.layer.cornerCurve = .continuous
         statusPill.addSubview(status)
         status.translatesAutoresizingMaskIntoConstraints = false
         let spacer = UIView()
@@ -204,15 +223,17 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         header.alignment = .center
         header.spacing = 8
         header.backgroundColor = Palette.surface
-        header.layer.cornerRadius = 17
+        header.layer.cornerRadius = 11
+        header.layer.cornerCurve = .continuous
         header.isLayoutMarginsRelativeArrangement = true
-        header.directionalLayoutMargins = .init(top: 0, leading: 10, bottom: 0, trailing: 8)
+        header.directionalLayoutMargins = .init(top: 0, leading: 10, bottom: 0, trailing: 6)
         header.addArrangedSubview(identity)
         header.addArrangedSubview(spacer)
         header.addArrangedSubview(statusPill)
 
         previewCard.backgroundColor = Palette.surface
-        previewCard.layer.cornerRadius = 18
+        previewCard.layer.cornerRadius = 16
+        previewCard.layer.cornerCurve = .continuous
         previewCard.clipsToBounds = true
         previewCard.setContentHuggingPriority(.defaultLow, for: .vertical)
         previewCard.setContentCompressionResistancePriority(UILayoutPriority(rawValue: 1), for: .vertical)
@@ -247,7 +268,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         insert.backgroundColor = Palette.mint
         insert.setTitleColor(Palette.rgb(0x042f2e), for: .normal)
         insert.tintColor = Palette.rgb(0x042f2e)
-        insert.layer.cornerRadius = 17
+        insert.layer.cornerRadius = 16
+        insert.layer.cornerCurve = .continuous
         insert.addTarget(self, action: #selector(accept), for: .touchUpInside)
         discard.setImage(UIImage(systemName: "xmark",
                                 withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold)),
@@ -256,13 +278,17 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         discard.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
         discard.setTitleColor(Palette.secondary, for: .normal)
         discard.tintColor = Palette.secondary
+        discard.normalFill = Palette.surface
+        discard.pressedFill = Palette.pressed
         discard.backgroundColor = Palette.surface
-        discard.layer.cornerRadius = 17
+        discard.layer.cornerRadius = 16
+        discard.layer.cornerCurve = .continuous
         discard.isTool = true
         discard.accessibilityLabel = "放弃"
         discard.addTarget(self, action: #selector(reject), for: .touchUpInside)
 
-        voice.layer.cornerRadius = 17
+        voice.layer.cornerRadius = 16
+        voice.layer.cornerCurve = .continuous
         voice.layer.shadowRadius = 14
         voice.layer.shadowOffset = CGSize(width: 0, height: 4)
         gradient.endPoint = CGPoint(x: 0.8, y: 1)
@@ -296,20 +322,24 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         guide.backgroundColor = Palette.surface
         guide.setTitleColor(Palette.primary, for: .normal)
         guide.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
-        guide.layer.cornerRadius = 17
+        guide.layer.cornerRadius = 16
+        guide.layer.cornerCurve = .continuous
         guide.titleLabel?.numberOfLines = 2
         guide.titleLabel?.textAlignment = .center
         guide.addTarget(self, action: #selector(openApp), for: .touchUpInside)
 
         toolKey(microphone, "mic.fill", nil, "开始语音输入", #selector(startVoice))
         microphone.tintColor = Palette.adaptive(0x047857, 0x34d399)
+        microphone.normalFill = Palette.micFill
+        microphone.pressedFill = Palette.micPressed
+        microphone.backgroundColor = Palette.micFill
         toolKey(polishKey, "sparkles", nil, "AI 润色选中或最近文字", #selector(polish))
         toolKey(hideKey, "keyboard.chevron.compact.down", nil, "收起键盘", #selector(hideKeyboard))
         toolKey(back, "keyboard", nil, "返回打字", #selector(reject))
         let toolbar = UIStackView(arrangedSubviews: [header, polishKey, microphone, back, hideKey])
-        toolbar.spacing = 5
+        toolbar.spacing = 6
         for button in [polishKey, microphone, back, hideKey] {
-            let width = button.widthAnchor.constraint(equalToConstant: 42)
+            let width = button.widthAnchor.constraint(equalToConstant: 38)
             width.priority = UILayoutPriority(999)
             width.isActive = true
         }
@@ -337,28 +367,29 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
         let panel = UIStackView(arrangedSubviews: [toolbar, body])
         panel.axis = .vertical
-        panel.spacing = 6
+        panel.spacing = 4
         panel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(panel)
         let safe = view.safeAreaLayoutGuide
         let previewMinimum = previewCard.heightAnchor.constraint(greaterThanOrEqualToConstant: 88)
         previewMinimum.priority = UILayoutPriority(rawValue: 250)
+        toolbarHeight = toolbar.heightAnchor.constraint(equalToConstant: 36)
         NSLayoutConstraint.activate([
             panel.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 4),
             panel.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -4),
-            panel.topAnchor.constraint(equalTo: safe.topAnchor, constant: 6),
-            panel.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -6),
-            toolbar.heightAnchor.constraint(equalToConstant: 38),
+            panel.topAnchor.constraint(equalTo: safe.topAnchor, constant: 4),
+            panel.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -4),
+            toolbarHeight,
             actions.heightAnchor.constraint(equalToConstant: 54),
             previewMinimum,
-            dot.widthAnchor.constraint(equalToConstant: 8),
-            dot.heightAnchor.constraint(equalToConstant: 8),
+            dot.widthAnchor.constraint(equalToConstant: 7),
+            dot.heightAnchor.constraint(equalToConstant: 7),
             discard.widthAnchor.constraint(equalToConstant: 72),
             statusPill.widthAnchor.constraint(lessThanOrEqualTo: header.widthAnchor, multiplier: 0.62),
-            status.leadingAnchor.constraint(equalTo: statusPill.leadingAnchor, constant: 9),
-            status.trailingAnchor.constraint(equalTo: statusPill.trailingAnchor, constant: -9),
-            status.topAnchor.constraint(equalTo: statusPill.topAnchor, constant: 4),
-            status.bottomAnchor.constraint(equalTo: statusPill.bottomAnchor, constant: -4),
+            status.leadingAnchor.constraint(equalTo: statusPill.leadingAnchor, constant: 8),
+            status.trailingAnchor.constraint(equalTo: statusPill.trailingAnchor, constant: -8),
+            status.topAnchor.constraint(equalTo: statusPill.topAnchor, constant: 3),
+            status.bottomAnchor.constraint(equalTo: statusPill.bottomAnchor, constant: -3),
             preview.leadingAnchor.constraint(equalTo: previewCard.leadingAnchor, constant: 2),
             preview.trailingAnchor.constraint(equalTo: previewCard.trailingAnchor, constant: -2),
             preview.topAnchor.constraint(equalTo: previewCard.topAnchor, constant: 1),
@@ -422,17 +453,25 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let list = UIScrollView(frame: body.bounds)
         list.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         list.layer.cornerRadius = 14
+        list.layer.cornerCurve = .continuous
         list.backgroundColor = Palette.surface
         body.addSubview(list)
         picker = list
-        let rowHeight = 36
+        let rowHeight = 40
+        let hairline = 1 / max(traitCollection.displayScale, 2)
         for row in 0...hosts.count {
             let index: Int? = row == 0 ? nil : row - 1
             let button = UIButton(type: .system)
-            button.frame = CGRect(x: 10, y: row * rowHeight, width: Int(list.bounds.width) - 20, height: rowHeight)
+            button.frame = CGRect(x: 12, y: row * rowHeight, width: Int(list.bounds.width) - 24, height: rowHeight)
             button.autoresizingMask = [.flexibleWidth]
             button.contentHorizontalAlignment = .left
             button.titleLabel?.lineBreakMode = .byTruncatingTail
+            if row > 0 {
+                let sep = UIView(frame: CGRect(x: 12, y: CGFloat(row * rowHeight), width: max(0, list.bounds.width - 24), height: hairline))
+                sep.autoresizingMask = [.flexibleWidth]
+                sep.backgroundColor = Palette.border
+                list.addSubview(sep)
+            }
             var title = "自动"
             var detail = "局域网优先 · 低延迟优先"
             if let index {
@@ -546,8 +585,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        let height: CGFloat = traitCollection.verticalSizeClass == .compact ? 206 : 300
+        let compact = traitCollection.verticalSizeClass == .compact
+        let height: CGFloat = compact ? 212 : 304
+        let barHeight: CGFloat = compact ? 32 : 36
         if keyboardHeight.constant != height { keyboardHeight.constant = height }
+        if toolbarHeight.constant != barHeight { toolbarHeight.constant = barHeight }
         if visible { grid.syncGlobe() }
         if preview.bounds.width > 0, preview.bounds.width != previewWidth {
             previewWidth = preview.bounds.width
@@ -596,6 +638,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         rememberEditor()
         grid.show(session)
         microphone.isEnabled = !secure
+        microphone.alpha = secure ? 0.38 : 1
+        if isViewLoaded { refreshLayers() }
     }
 
     private func decode() {
@@ -897,10 +941,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        for item in [header, previewCard, statusPill, guide, discard, microphone, polishKey, back, hideKey] {
+        for item in [header, previewCard, guide, discard, microphone, polishKey, back, hideKey] {
             var border = Palette.border
             if item === guide { border = guideColor.withAlphaComponent(0.55) }
-            if item === polishKey && polishKey.isEnabled { border = Palette.indigo.withAlphaComponent(0.36) }
+            if item === microphone && microphone.isEnabled { border = Palette.mint.withAlphaComponent(dark ? 0.28 : 0.30) }
+            if item === polishKey && polishKey.isEnabled { border = Palette.indigo.withAlphaComponent(0.32) }
             if item === previewCard {
                 let tone: UIColor = pending != nil ? Palette.mint : attention ? Palette.amber : phase == .idle ? Palette.border : accent
                 border = phase == .idle && pending == nil && !attention ? Palette.border : tone.withAlphaComponent(0.55)
@@ -908,11 +953,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             item.layer.borderWidth = item === previewCard && (pending != nil || phase != .idle || attention) ? 1 : 0.5
             item.layer.borderColor = border.resolvedColor(with: traitCollection).cgColor
             item.layer.shadowColor = Palette.rgb(0x0f172a).cgColor
-            item.layer.shadowOpacity = item === previewCard ? (dark ? 0 : 0.04)
-                : item === statusPill || item === header ? 0 : (dark ? 0 : 0.08)
+            item.layer.shadowOpacity = item === previewCard ? (dark ? 0 : 0.04) : 0
             item.layer.shadowOffset = CGSize(width: 0, height: 2)
-            item.layer.shadowRadius = item === previewCard ? 5 : 3
+            item.layer.shadowRadius = item === previewCard ? 5 : 0
         }
+        statusPill.layer.borderWidth = 0
+        statusPill.layer.shadowOpacity = 0
         let end: Int
         switch phase {
         case .idle: end = 0x059669

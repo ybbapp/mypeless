@@ -1,8 +1,47 @@
 import UIKit
 
-final class EnglishSuggestions: UIStackView {
+private final class SuggestionButton: UIButton {
+    let pill = UIView()
+    let textLabel = UILabel()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        pill.isUserInteractionEnabled = false
+        pill.layer.cornerRadius = 7
+        pill.layer.cornerCurve = .continuous
+        addSubview(pill)
+
+        textLabel.isUserInteractionEnabled = false
+        textLabel.textAlignment = .center
+        textLabel.textColor = Palette.primary
+        textLabel.font = .systemFont(ofSize: 16, weight: .regular)
+        textLabel.adjustsFontSizeToFitWidth = true
+        textLabel.minimumScaleFactor = 0.78
+        textLabel.lineBreakMode = .byTruncatingTail
+        addSubview(textLabel)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isHighlighted: Bool {
+        didSet { pill.backgroundColor = isHighlighted && isEnabled ? Palette.candidatePressed : .clear }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let vInset: CGFloat = bounds.height > 40 ? 6 : 3
+        pill.frame = bounds.insetBy(dx: 4, dy: vInset)
+        textLabel.frame = bounds.insetBy(dx: 8, dy: 0)
+    }
+}
+
+final class EnglishSuggestions: UIView {
     var pick: ((String, String?) -> Void)?
     private lazy var checker = UITextChecker()
+    private let buttons = (0..<3).map { _ in SuggestionButton() }
+    private let dividers = (0..<2).map { _ in UIView() }
+    private let bottomHairline = UIView()
+    private let feedback = UISelectionFeedbackGenerator()
     private var prefix: String?
     private var requested: String?
     private var values = [String]()
@@ -10,20 +49,48 @@ final class EnglishSuggestions: UIStackView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        distribution = .fillEqually
-        for i in 0..<3 {
-            let button = UIButton(type: .system)
-            button.tintColor = .label
-            button.titleLabel?.lineBreakMode = .byTruncatingTail
+        for (i, button) in buttons.enumerated() {
             button.addAction(UIAction { [weak self] _ in
                 guard let self, self.values.indices.contains(i) else { return }
+                self.feedback.selectionChanged()
                 self.pick?(self.values[i], self.prefix)
             }, for: .touchUpInside)
-            addArrangedSubview(button)
+            addSubview(button)
         }
+        for divider in dividers {
+            divider.isUserInteractionEnabled = false
+            divider.backgroundColor = Palette.divider
+            addSubview(divider)
+        }
+        bottomHairline.isUserInteractionEnabled = false
+        bottomHairline.backgroundColor = Palette.border
+        addSubview(bottomHairline)
     }
 
-    required init(coder: NSCoder) { fatalError() }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let width = bounds.width
+        let height = bounds.height
+        guard width > 0, height > 0 else { return }
+
+        let hairline = 1 / max(traitCollection.displayScale, 2)
+        bottomHairline.frame = CGRect(x: 6, y: height - hairline, width: max(0, width - 12), height: hairline)
+
+        let inset: CGFloat = 6
+        let slotW = max(0, width - inset * 2) / 3
+        let dividerH: CGFloat = height < 44 ? 15 : 18
+        let dividerY = (height - dividerH) / 2
+        for i in 0..<3 {
+            let x = inset + CGFloat(i) * slotW
+            buttons[i].frame = CGRect(x: x, y: 0, width: slotW, height: height)
+            if i < 2 {
+                dividers[i].isHidden = i + 1 >= values.count
+                dividers[i].frame = CGRect(x: x + slotW - hairline / 2, y: dividerY, width: hairline, height: dividerH)
+            }
+        }
+    }
 
     static func prefix(_ proxy: UITextDocumentProxy) -> String? {
         guard proxy.selectedText?.isEmpty != false,
@@ -46,7 +113,7 @@ final class EnglishSuggestions: UIStackView {
         guard word != requested || values.isEmpty else { return }
         requested = word
         revision += 1
-        display(["，", "。", "？"], prefix: nil)
+        display([",", ".", "?"], prefix: nil)
         guard let word else { return }
         let current = revision
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.065) { [weak self] in
@@ -69,9 +136,13 @@ final class EnglishSuggestions: UIStackView {
     private func display(_ items: [String], prefix: String?) {
         self.prefix = prefix
         values = items
-        for (i, view) in arrangedSubviews.enumerated() {
-            (view as? UIButton)?.setTitle(i < items.count ? items[i] : nil, for: .normal)
-            view.isUserInteractionEnabled = i < items.count
+        for (i, button) in buttons.enumerated() {
+            let value = i < items.count ? items[i] : nil
+            button.textLabel.text = value
+            button.accessibilityLabel = value
+            button.isEnabled = value != nil
+            button.isUserInteractionEnabled = value != nil
         }
+        setNeedsLayout()
     }
 }
