@@ -227,12 +227,18 @@ func (m *CodexMerger) ensureThread(ctx context.Context, sessionID, dev string) (
 		m.mu.Unlock()
 		return nil, false, context.Canceled
 	}
-	needRotate := m.thread == nil ||
-		m.sessionID != sessionID ||
-		m.devKey != dev ||
-		m.turnCount >= m.maxTurns ||
-		(!m.lastUsed.IsZero() && now.Sub(m.lastUsed) >= m.idleTTL)
-	if !needRotate {
+	reason := "start"
+	switch {
+	case m.thread == nil:
+	case m.sessionID != sessionID:
+		reason = "session"
+	case m.devKey != dev:
+		reason = "rules"
+	case m.turnCount >= m.maxTurns:
+		reason = "turn_limit"
+	case !m.lastUsed.IsZero() && now.Sub(m.lastUsed) >= m.idleTTL:
+		reason = "idle"
+	default:
 		th := m.thread
 		m.mu.Unlock()
 		return th, false, nil
@@ -246,7 +252,7 @@ func (m *CodexMerger) ensureThread(ctx context.Context, sessionID, dev string) (
 		_ = old.Close()
 	}
 
-	th, err := m.pool.OpenThread(ctx, codexrpc.ThreadInit{
+	th, err := m.pool.OpenThread(ctx, codexrpc.ThreadInit{RotationReason: reason,
 		BaseInstructions:      BaseInstructions(),
 		DeveloperInstructions: dev,
 		Tools:                 BufferTools(),

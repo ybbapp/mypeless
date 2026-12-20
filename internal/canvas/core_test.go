@@ -678,6 +678,7 @@ func TestOrchestratorRolloverSeedsLastThreeEdited(t *testing.T) {
 	var mu sync.Mutex
 	var inits []SessionInit
 	var seenBatches []string
+	var seed string
 
 	factory := func(_ context.Context, init SessionInit) (DriverSession, error) {
 		mu.Lock()
@@ -691,6 +692,9 @@ func TestOrchestratorRolloverSeedsLastThreeEdited(t *testing.T) {
 					ops = append(ops, PatchOp{SegID: seg.ID, Op: "replace", DisplayText: &polished, Kind: "polish"})
 					mu.Lock()
 					seenBatches = append(seenBatches, seg.ID)
+					if len(turn.RecentSegments) > 0 {
+						seed = FormatDeltaEnvelope(turn)
+					}
 					mu.Unlock()
 				}
 				args, _ := json.Marshal(map[string]any{"ops": ops})
@@ -722,7 +726,10 @@ func TestOrchestratorRolloverSeedsLastThreeEdited(t *testing.T) {
 		t.Fatalf("initial session should not contain recent_context:\n%s", inits[0].DeveloperInstructions)
 	}
 	// Session 2 (rolled over after turn 16) must contain s14, s15, s16 — and NOT s13.
-	dev2 := inits[1].DeveloperInstructions
+	if inits[0].DeveloperInstructions != inits[1].DeveloperInstructions {
+		t.Fatal("rollover changed developer prefix")
+	}
+	dev2 := seed
 	for _, want := range []string{"<recent_context>", "EDITED:第N句内容", "EDITED:第O句内容", "EDITED:第P句内容"} {
 		if !strings.Contains(dev2, want) {
 			t.Fatalf("rotated session missing seed %q:\n%s", want, dev2)

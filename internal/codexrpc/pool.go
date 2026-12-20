@@ -94,6 +94,7 @@ func (c CodexConfig) idleTimeout() time.Duration {
 // ThreadInit supplies immutable per-thread instructions and dynamic tools.
 // Pure-text LLM callers leave Tools empty (encoded as []).
 type ThreadInit struct {
+	RotationReason        string
 	BaseInstructions      string
 	DeveloperInstructions string
 	Tools                 []ToolSpec
@@ -139,13 +140,15 @@ type TextTurnResult struct {
 type ToolTurnOptions struct {
 	Input string
 	// EarlyExit, when returning true after a tool call response has been written,
-	// triggers a best-effort turn/interrupt and returns immediately without waiting
+	// triggers turn/interrupt and a bounded usage drain without waiting
 	// for the trailing assistant confirmation token.
 	EarlyExit func(tool string, respJSON json.RawMessage) bool
 }
 
 // ToolTurnResult summarizes one tool-calling turn.
 type ToolTurnResult struct {
+	CacheUnknown     bool
+	ContextTokens    int64
 	EarlyExit        bool
 	InputTokens      int64
 	CachedTokens     int64
@@ -387,7 +390,7 @@ func (p *codexProcess) dispatch(env rpcEnvelope) {
 		if tid != "" {
 			target = p.turns[tid]
 		}
-		if target == nil && len(p.turns) == 1 {
+		if tid == "" && len(p.turns) == 1 {
 			for _, sink := range p.turns {
 				target = sink
 			}
@@ -421,7 +424,7 @@ func (p *codexProcess) dispatch(env rpcEnvelope) {
 		if tid != "" {
 			target = p.turns[tid]
 		}
-		if target == nil && len(p.turns) == 1 {
+		if tid == "" && len(p.turns) == 1 {
 			for _, sink := range p.turns {
 				target = sink
 			}
@@ -438,9 +441,13 @@ func extractThreadID(raw json.RawMessage) string {
 		return ""
 	}
 	var peek struct {
+		Snake    string `json:"thread_id"`
 		ThreadID string `json:"threadId"`
 	}
 	if json.Unmarshal(raw, &peek) == nil {
+		if peek.ThreadID == "" {
+			return peek.Snake
+		}
 		return peek.ThreadID
 	}
 	return ""
@@ -1065,6 +1072,7 @@ func (pool *CodexPool) OpenThread(ctx context.Context, init ThreadInit) (*Thread
 	pool.touchIdle()
 
 	return &Thread{
+		sequence: threadSequence.Add(1), rotationReason: init.RotationReason,
 		pool:     pool,
 		proc:     proc,
 		threadID: result.Thread.ID,
@@ -1182,14 +1190,18 @@ func (pool *CodexPool) Close() error {
 
 // Thread represents one isolated ephemeral thread over the pooled subprocess.
 type Thread struct {
-	pool      *CodexPool
-	proc      *codexProcess
-	threadID  string
-	model     string
-	effort    string
-	prevTotal codexTokenCounts
-	mu        sync.Mutex
-	closed    bool
+	sequence       uint64
+	turnNumber     int
+	rotationReason string
+	pool           *CodexPool
+	proc           *codexProcess
+	threadID       string
+	model          string
+	effort         string
+	prevTotal      codexTokenCounts
+	usageGap       bool
+	mu             sync.Mutex
+	closed         bool
 }
 
 // ID returns the thread identifier assigned by thread/start.
@@ -1219,7 +1231,7 @@ func (t *Thread) RunTextTurn(ctx context.Context, prompt string, onDelta func(st
 		t.mu.Unlock()
 		return TextTurnResult{}, ErrCodexUnavailable
 	}
-	prevTotal := t.prevTotal
+	usage := turnUsage{baseline: t.prevTotal, gap: t.usageGap}
 	t.mu.Unlock()
 
 	startedAt := time.Now()
@@ -1267,7 +1279,7 @@ func (t *Thread) RunTextTurn(ctx context.Context, prompt string, onDelta func(st
 
 	var text strings.Builder
 	var ttftMS int64
-	latestTotal := prevTotal
+	turnID := eventTurnID(turnResp.Result)
 	var turnErr error
 
 loop:
@@ -1287,6 +1299,12 @@ loop:
 				TTFTMS:     ttftMS,
 			}, ErrCodexUnavailable
 		case env := <-events:
+			if id := eventTurnID(env.Params); id != "" && turnID != "" && id != turnID {
+				if env.Method == "thread/tokenUsage/updated" && usage.gap {
+					usage.reconcile(env.Params)
+				}
+				continue
+			}
 			switch env.Method {
 			case "item/agentMessage/delta":
 				var d struct {
@@ -1312,15 +1330,7 @@ loop:
 				break loop
 
 			case "thread/tokenUsage/updated":
-				var tu struct {
-					TokenUsage struct {
-						Total codexTokenCounts `json:"total"`
-					} `json:"tokenUsage"`
-				}
-				if json.Unmarshal(env.Params, &tu) == nil {
-					latestTotal = tu.TokenUsage.Total
-				}
-
+				usage.update(env.Params)
 			case "turn/completed":
 				turnErr = parseTurnCompletedError(env.Params)
 				break loop
@@ -1329,14 +1339,11 @@ loop:
 	}
 
 	durationMS := time.Since(startedAt).Milliseconds()
-	turnIn := max(0, latestTotal.InputTokens-prevTotal.InputTokens)
-	turnCached := max(0, latestTotal.CachedInputTokens-prevTotal.CachedInputTokens)
-	turnCacheWrite := max(0, latestTotal.CacheWriteInputTokens-prevTotal.CacheWriteInputTokens)
-	turnOut := max(0, latestTotal.OutputTokens-prevTotal.OutputTokens)
-	turnReasoning := max(0, latestTotal.ReasoningOutputTokens-prevTotal.ReasoningOutputTokens)
-
+	counts := usage.delta
+	turnIn, turnCached, turnCacheWrite := counts.InputTokens, counts.CachedInputTokens, counts.CacheWriteInputTokens
+	turnOut, turnReasoning := counts.OutputTokens, counts.ReasoningOutputTokens
 	t.mu.Lock()
-	t.prevTotal = latestTotal
+	t.prevTotal, t.usageGap = usage.baseline, !usage.seen || usage.gap
 	t.mu.Unlock()
 	t.pool.touchIdle()
 
@@ -1376,7 +1383,7 @@ func (t *Thread) RunToolTurn(ctx context.Context, opts ToolTurnOptions, onTool T
 		t.mu.Unlock()
 		return ToolTurnResult{}, ErrCodexUnavailable
 	}
-	prevTotal := t.prevTotal
+	usage := turnUsage{baseline: t.prevTotal, gap: t.usageGap}
 	t.mu.Unlock()
 
 	startedAt := time.Now()
@@ -1422,7 +1429,7 @@ func (t *Thread) RunToolTurn(ctx context.Context, opts ToolTurnOptions, onTool T
 		return ToolTurnResult{DurationMS: time.Since(startedAt).Milliseconds()}, wrapCodexErr(turnResp.Error, t.proc.stderr.String())
 	}
 
-	latestTotal := prevTotal
+	turnID := eventTurnID(turnResp.Result)
 	earlyExit := false
 	var turnErr error
 
@@ -1435,6 +1442,12 @@ loop:
 		case <-t.proc.done:
 			return ToolTurnResult{DurationMS: time.Since(startedAt).Milliseconds()}, ErrCodexUnavailable
 		case env := <-events:
+			if id := eventTurnID(env.Params); id != "" && turnID != "" && id != turnID {
+				if env.Method == "thread/tokenUsage/updated" && usage.gap {
+					usage.reconcile(env.Params)
+				}
+				continue
+			}
 			switch env.Method {
 			case "item/tool/call":
 				var callParams struct {
@@ -1457,22 +1470,19 @@ loop:
 
 				if opts.EarlyExit != nil && opts.EarlyExit(callParams.Tool, respJSON) {
 					earlyExit = true
-					go func() {
-						_ = t.proc.notify("turn/interrupt", map[string]any{"threadId": t.threadID})
-					}()
+					params := map[string]any{"threadId": t.threadID}
+					if turnID != "" {
+						params["turnId"] = turnID
+					}
+					_ = t.proc.notify("turn/interrupt", params)
+					if !usage.seen {
+						usage.drain(ctx, events, turnID)
+					}
 					break loop
 				}
 
 			case "thread/tokenUsage/updated":
-				var tu struct {
-					TokenUsage struct {
-						Total codexTokenCounts `json:"total"`
-					} `json:"tokenUsage"`
-				}
-				if json.Unmarshal(env.Params, &tu) == nil {
-					latestTotal = tu.TokenUsage.Total
-				}
-
+				usage.update(env.Params)
 			case "turn/completed":
 				turnErr = parseTurnCompletedError(env.Params)
 				break loop
@@ -1481,14 +1491,11 @@ loop:
 	}
 
 	durationMS := time.Since(startedAt).Milliseconds()
-	turnIn := max(0, latestTotal.InputTokens-prevTotal.InputTokens)
-	turnCached := max(0, latestTotal.CachedInputTokens-prevTotal.CachedInputTokens)
-	turnCacheWrite := max(0, latestTotal.CacheWriteInputTokens-prevTotal.CacheWriteInputTokens)
-	turnOut := max(0, latestTotal.OutputTokens-prevTotal.OutputTokens)
-	turnReasoning := max(0, latestTotal.ReasoningOutputTokens-prevTotal.ReasoningOutputTokens)
-
+	counts := usage.delta
+	turnIn, turnCached, turnCacheWrite := counts.InputTokens, counts.CachedInputTokens, counts.CacheWriteInputTokens
+	turnOut, turnReasoning := counts.OutputTokens, counts.ReasoningOutputTokens
 	t.mu.Lock()
-	t.prevTotal = latestTotal
+	t.prevTotal, t.usageGap = usage.baseline, !usage.seen || usage.gap
 	t.mu.Unlock()
 	t.pool.touchIdle()
 
@@ -1506,8 +1513,11 @@ loop:
 		})
 	}
 
+	t.logToolUsage(usage, earlyExit)
 	return ToolTurnResult{
+		CacheUnknown:     usage.cacheUnknown,
 		EarlyExit:        earlyExit,
+		ContextTokens:    usage.contextTokens(),
 		InputTokens:      turnIn,
 		CachedTokens:     turnCached,
 		CacheWriteTokens: turnCacheWrite,

@@ -47,7 +47,7 @@ func OpenCodexSessionWithOptions(ctx context.Context, pool *CodexPool, init Sess
 	if tools == nil {
 		tools = []ToolSpec{}
 	}
-	thread, err := pool.OpenThread(ctx, codexrpc.ThreadInit{
+	thread, err := pool.OpenThread(ctx, codexrpc.ThreadInit{RotationReason: init.RotationReason,
 		BaseInstructions:      init.BaseInstructions,
 		DeveloperInstructions: init.DeveloperInstructions,
 		Tools:                 tools,
@@ -111,9 +111,9 @@ func (s *CodexSession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolC
 		patched = append(patched, id)
 	}
 	return TurnMeta{
-		Driver:           "codex",
-		Model:            s.ModelDisplayName(),
-		EarlyExit:        res.EarlyExit,
+		Driver:    "codex",
+		Model:     s.ModelDisplayName(),
+		EarlyExit: res.EarlyExit, ContextTokens: res.ContextTokens, CacheUnknown: res.CacheUnknown,
 		InputTokens:      res.InputTokens,
 		CachedTokens:     res.CachedTokens,
 		CacheWriteTokens: res.CacheWriteTokens,

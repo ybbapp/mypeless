@@ -564,7 +564,9 @@ func (c *Controller) enrichAndRunBufferMerge(
 			c.bufMu.Unlock()
 		}()
 
-		res, err := merger.Merge(mergeCtx, req)
+		usageRec := &recordingSession{settings: settings}
+		defer c.finishUsage(usageRec, 0)
+		res, err := merger.Merge(c.observeUsage(mergeCtx, usageRec, domain.UsageFeaturePolish), req)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
 				return

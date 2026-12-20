@@ -179,19 +179,23 @@ func DeveloperInstructions(in PromptInput) string {
 		}
 	}
 
-	if len(in.RecentSegments) > 0 {
+	appendRecentContext(&b, in.RecentSegments)
+	return strings.TrimSpace(b.String())
+}
+
+func appendRecentContext(b *strings.Builder, segments []domain.SubtitleSegment) {
+	if len(segments) > 0 {
 		b.WriteString("\n## Recent Polished Context (Read-Only)\n<recent_context>\n")
-		for _, seg := range in.RecentSegments {
+		for _, seg := range segments {
 			text := seg.DisplayText
 			if text == "" {
 				text = seg.RawText
 			}
-			fmt.Fprintf(&b, "  <seg id=\"%s\">%s</seg>\n", seg.ID, EscapeXMLSeg(text))
+			fmt.Fprintf(b, "  <seg id=\"%s\">%s</seg>\n", seg.ID, EscapeXMLSeg(text))
 		}
 		b.WriteString("</recent_context>\n")
 	}
 
-	return strings.TrimSpace(b.String())
 }
 
 // BuildCacheKey returns a deterministic prompt_cache_key for API requests.
@@ -218,6 +222,7 @@ func FormatDeltaEnvelope(turn DeltaTurn) string {
 		finalStr = "true"
 	}
 	var b strings.Builder
+	appendRecentContext(&b, turn.RecentSegments)
 	fmt.Fprintf(&b, "<canvas_delta doc_rev=\"%d\" mode=\"draft_edit\" batch_size=\"%d\" final=\"%s\">\n",
 		turn.DocVersion, len(turn.Segments), finalStr)
 	for _, seg := range turn.Segments {

@@ -174,8 +174,7 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 		rt.orch == nil ||
 		rt.lastKey != key ||
 		policy == domain.CodexContextPerDictation ||
-		rt.forceReset ||
-		rt.orch.ShouldRotate(c.now())
+		rt.forceReset
 	var oldOrch *canvas.Orchestrator
 	var doc *canvas.SubtitleDocument
 	var orch *canvas.Orchestrator
@@ -227,6 +226,7 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 		doc.SetVocab(matcher)
 		epoch = orch.ResetDocument(sessionID)
 	}
+	orch.SetTurnContext(c.observeUsage(ctx, rec, domain.UsageFeatureLivePolish))
 	rt.mu.Unlock()
 
 	if oldOrch != nil {
@@ -385,7 +385,7 @@ func (cs *canvasSession) shouldKeepWarm() bool {
 	if forced {
 		return false
 	}
-	return !cs.orch.ShouldRotate(cs.ctrl.now())
+	return true
 }
 
 func (cs *canvasSession) cancelAndReset() {
