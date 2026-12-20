@@ -61,6 +61,9 @@ type command struct {
 }
 
 var commands = []command{
+	{"dictate", "dictate [DURATION] [--no-polish|--raw]", "provider_request", true, ""},
+	{"listen", "listen [DURATION] [--no-polish|--raw]", "provider_request", true, ""},
+	{"transcribe", "transcribe FILE [--no-polish|--raw]", "provider_request", true, ""},
 	{"setup doctor", "setup doctor SID --json", "read", true, ""},
 	{"setup inventory", "setup inventory SID --json", "read", true, ""},
 	{"setup plan", "setup plan SID --dry-run KEY=VALUE ... --json", "preview", true, ""},
@@ -88,6 +91,8 @@ type invocation struct {
 	version      string
 	source       string
 	json, dryRun bool
+	raw          bool
+	duration     time.Duration
 }
 
 func (c invocation) t(key string, args ...any) string {
@@ -112,9 +117,10 @@ type envelope struct {
 
 // Never include a raw snapshot, error or command line in a reply.
 type output struct {
-	Exit   int    `json:"exit"`
-	Body   string `json:"body"`
-	Stderr bool   `json:"stderr,omitempty"`
+	Warning string `json:"warning,omitempty"`
+	Exit    int    `json:"exit"`
+	Body    string `json:"body"`
+	Stderr  bool   `json:"stderr,omitempty"`
 }
 
 func (c invocation) result(data any, text string, issue *problem) output {
@@ -149,9 +155,16 @@ func parse(args []string, lang domain.Language, version string) (invocation, boo
 	c := invocation{lang: lang, version: version, source: "cli", json: slices.Contains(args, "--json")}
 	var words []string
 	help := false
+	polishFlag := false
 	for _, arg := range args {
 		switch arg {
 		case "--json":
+		case "--polish", "--polish=true", "--polish=false", "--raw", "--no-polish":
+			if polishFlag {
+				return c, false
+			}
+			polishFlag = true
+			c.raw = arg != "--polish" && arg != "--polish=true"
 		case "--dry-run":
 			c.dryRun = true
 		case "-h", "--help":
@@ -181,6 +194,9 @@ func parse(args []string, lang domain.Language, version string) (invocation, boo
 		}
 		c.command, c.args = cmd, words[len(parts):]
 	}
+	if polishFlag && !c.speech() {
+		return c, false
+	}
 	if strings.HasPrefix(c.Name, "setup ") {
 		return c, c.validSetup()
 	}
@@ -188,6 +204,16 @@ func parse(args []string, lang domain.Language, version string) (invocation, boo
 		return c, false
 	}
 	switch c.Name {
+	case "dictate", "listen":
+		c.duration = 5 * time.Second
+		if len(c.args) == 0 {
+			return c, true
+		}
+		duration, err := time.ParseDuration(c.args[0])
+		c.duration = duration
+		return c, len(c.args) == 1 && err == nil && duration > 0 && duration <= time.Hour
+	case "transcribe":
+		return c, len(c.args) == 1 && c.args[0] != ""
 	case "help":
 		return c, len(c.args) <= 2
 	case "config get":
@@ -252,7 +278,7 @@ func Run(ctx context.Context, opts Options, args []string, stdout, stderr io.Wri
 	case c.Name == "version":
 		out = c.result(map[string]string{"version": opts.Version}, "Mypeless v"+opts.Version, nil)
 	default:
-		ctx, cancel := context.WithTimeout(ctx, timeout+2*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, c.timeout()+2*time.Second)
 		defer cancel()
 		path, err := opts.DatabasePath()
 		if err != nil || path == "" {
@@ -260,6 +286,9 @@ func Run(ctx context.Context, opts Options, args []string, stdout, stderr io.Wri
 		} else {
 			out = c.dispatch(ctx, path, args)
 		}
+	}
+	if out.Warning != "" {
+		fmt.Fprintln(stderr, out.Warning)
 	}
 	if out.Stderr {
 		stdout = stderr

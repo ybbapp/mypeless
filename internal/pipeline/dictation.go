@@ -25,6 +25,7 @@ import (
 type recordingStart struct{ stop, cancel bool }
 
 type recordingSession struct {
+	cli               *CLIResult
 	usage             usageBatch
 	options           domain.TranscribeOptions
 	mode              domain.HotkeyMode
@@ -892,6 +893,15 @@ func (c *Controller) runDictationPipeline(
 		direct = utf8.RuneCountInString(strings.TrimSpace(rawText)) < settings.EffectivePolishMinChars()
 	}
 
+	if rec.cli != nil {
+		rec.cli.Unavailable = settings.AutoPolish && !llmAvailable
+		if rec.cli.raw || rec.cli.Unavailable {
+			direct = false // Return the literal transcript, including short phrases.
+		}
+		if rec.cli.raw {
+			polishStatus = domain.PolishSkipped
+		}
+	}
 	if direct {
 		if vocab, ok := c.deps.Vocabulary.(interface{ ApplyCorrections(string) string }); ok {
 			processedText = vocab.ApplyCorrections(rawText)
@@ -899,7 +909,9 @@ func (c *Controller) runDictationPipeline(
 	}
 
 	// 2b. Route to persistent editable voice buffer when active.
-	if mode == domain.HotkeyPTT && !isCancelled() {
+	if rec.cli != nil {
+		rec.cli.Text, rec.cli.Status = processedText, polishStatus
+	} else if mode == domain.HotkeyPTT && !isCancelled() {
 		c.mu.Lock()
 		pinned := c.bufPinnedOnce
 		if pinned {

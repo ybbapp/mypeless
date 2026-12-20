@@ -166,9 +166,9 @@ func (s *Server) Serve(ctx context.Context, d Desktop) {
 				s.wg.Go(func() {
 					defer func() { <-slots }()
 					defer conn.Close()
-					ctx, cancel := context.WithTimeout(ctx, timeout)
+					readCtx, cancel := context.WithTimeout(ctx, timeout)
 					defer cancel()
-					stop := context.AfterFunc(ctx, func() { _ = conn.SetReadDeadline(time.Now()) })
+					stop := context.AfterFunc(readCtx, func() { _ = conn.SetReadDeadline(time.Now()) })
 					defer stop()
 					_ = conn.SetDeadline(time.Now().Add(timeout + time.Second))
 					_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -187,7 +187,19 @@ func (s *Server) Serve(ctx context.Context, d Desktop) {
 					if strings.HasPrefix(c.Name, "setup ") && (req.SetupVersion != domain.SetupVersion || setupSocket(c.args[0]) != s.listener.Addr().String() || !setupPeer(conn)) {
 						return
 					}
-					_ = json.NewEncoder(conn).Encode(c.execute(ctx, d, ""))
+					if c.speech() {
+						if !setupPeer(conn) || !stop() {
+							return
+						}
+						// Keep the overall deadline on the socket. Providers use their
+						// normal per-call timeouts when the context has no deadline.
+						_ = conn.SetDeadline(time.Now().Add(c.timeout()))
+						closeOnCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+						defer closeOnCancel()
+						_ = json.NewEncoder(conn).Encode(c.runSpeech(ctx, d, conn))
+						return
+					}
+					_ = json.NewEncoder(conn).Encode(c.execute(readCtx, d, ""))
 				})
 			default:
 				_ = conn.Close()
@@ -242,7 +254,7 @@ func (c invocation) dispatch(ctx context.Context, dbPath string, args []string) 
 		conn, dialErr := dialer.DialContext(ctx, "unix", path)
 		if dialErr == nil {
 			defer conn.Close()
-			if req.SetupVersion != 0 && !setupPeer(conn) {
+			if (req.SetupVersion != 0 || c.speech()) && !setupPeer(conn) {
 				return c.fail("connection")
 			}
 			deadline, _ := ctx.Deadline()
@@ -252,8 +264,15 @@ func (c invocation) dispatch(ctx context.Context, dbPath string, args []string) 
 			var out output
 			// Once sent, even a lost reply may mean the command succeeded. Never
 			// replay a write or provider request against an offline fallback.
-			if json.NewEncoder(conn).Encode(req) != nil ||
-				json.NewDecoder(io.LimitReader(conn, 1<<20)).Decode(&out) != nil || out.Body == "" ||
+			if json.NewEncoder(conn).Encode(req) != nil {
+				return c.fail("connection")
+			}
+			if c.Name == "transcribe" {
+				if err := sendClip(ctx, conn, c.args[0]); err != nil {
+					return c.fail("audio")
+				}
+			}
+			if json.NewDecoder(io.LimitReader(conn, 1<<20)).Decode(&out) != nil || out.Body == "" ||
 				(c.json && (!json.Valid([]byte(out.Body)) || out.Stderr)) {
 				return c.fail("connection")
 			}

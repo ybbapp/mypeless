@@ -1,4 +1,4 @@
-# 用 Mypeless CLI 排查问题
+# Mypeless CLI 听写与排查
 
 **先打开 Mypeless，执行 `doctor --json`。** 它会检查已保存的配置、应用权限、快捷键和麦克风，不录音，也不调用语音或 AI 服务。关闭应用时仍可检查配置，无法实测的项目会标成 `skipped`。
 
@@ -37,7 +37,24 @@ mkdir -p "$HOME/.local/bin"
 ln -s "$mp" "$HOME/.local/bin/mypeless"
 ```
 
-不带参数启动程序会打开桌面应用。带命令启动时不会打开主窗口、另起录音、注册快捷键或启动第二套同步。`MYPELESS_UI_LANG=zh` 或 `en` 可指定本次命令的提示语言。开发时可用 `MYPELESS_DB_PATH` 指定数据库文件，CLI 和桌面应用需要指向同一文件才能联动。
+不带参数启动程序会打开桌面应用。CLI 把听写请求交给运行中的应用，管理命令不会开启录音。`MYPELESS_UI_LANG=zh` 或 `en` 可指定本次命令的提示语言。开发时可用 `MYPELESS_DB_PATH` 指定数据库文件，CLI 和桌面应用需要指向同一文件才能联动。
+
+## 听写与文件转写
+
+保持同一版本的 Mac 应用运行。直接执行听写或转写命令即可得到最终文本，无需再运行润色命令。
+
+```sh
+"$mp" dictate
+"$mp" listen 15s
+"$mp" transcribe meeting.wav
+"$mp" transcribe meeting.wav --raw > transcript.txt
+"$mp" dictate 10s --no-polish --json
+```
+
+- `dictate` 和别名 `listen` 使用应用选定的麦克风，默认录音 5 秒，可指定如 `30s`、`2m` 的时长，最长 1 小时。录音时按 Ctrl-C 可取消。`transcribe FILE` 读取本地音频文件，例如 WAV、M4A 或 Mypeless 归档的 CAF。
+- 默认沿用 Mac 单次听写的语音识别、自动润色、短句跳过、上下文适配和选区设置。应用按前台窗口、场景、`~/.mypeless` 规则和词表生成请求，通过已选的 Codex 或 API 润色。词库学习、历史、音频归档和用量记录沿用应用设置。云端服务可能收到音频或文本并产生费用。
+- `--polish` 和 `--polish=true` 沿用上述设置。`--no-polish`、`--raw` 或 `--polish=false` 只对本次生效，直接返回语音识别原文。已开启自动润色但模型不可用或润色失败时，也返回原文，退出码为 0，原因写入 stderr。
+- 结果只送到 stdout，跳过桌面粘贴和语音缓冲区。`--json` 返回下方的标准对象，`data.text` 为最终文本，`data.polishStatus` 为 `polished`、`fast_path`、`skipped`、`none` 或 `failed`。
 
 ## 常见问题
 
