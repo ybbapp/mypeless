@@ -90,11 +90,16 @@ internal class IMEKeyboard(private val ime: MypelessIME) : FrameLayout(ime) {
     val rippleOnAccent = Color.parseColor(if (dark) "#22000000" else "#2EFFFFFF")
     val mediumTypeface: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
 
-    // Locked v2 dimensions: Portrait 44 + 222 = 266dp; Landscape 36 + 172 = 208dp
-    val topStripHeight = dp(if (landscape) 36 else 44)
-    val unitHeight = dp(if (landscape) 42 else 54)
-    val bodyBottomPad = dp(if (landscape) 4 else 6)
-    val bodyHeight = unitHeight * 4 + bodyBottomPad
+    // Locked v2 dimensions: Portrait 44 + 222 = 266dp; Landscape 38 + 170 = 208dp
+    private val density = resources.displayMetrics.density
+    val topStripHeight = IMELayoutSpec.topStripHeightPx(landscape, density)
+    val unitHeight = IMELayoutSpec.dpToPx(IMELayoutSpec.keyRowDp(landscape), density)
+    val bodyBottomPad = IMELayoutSpec.dpToPx(IMELayoutSpec.bodyBottomPadDp(landscape), density)
+    val bodyHeight = IMELayoutSpec.bodyHeightPx(landscape, density)
+    var secureCollapsed: Boolean = false
+        private set
+    val currentHeightPx: Int
+        get() = IMELayoutSpec.totalHeightPx(landscape, secureCollapsed, density)
 
     private val audioManager: AudioManager? = ime.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
@@ -103,7 +108,6 @@ internal class IMEKeyboard(private val ime: MypelessIME) : FrameLayout(ime) {
         layoutDirection = View.LAYOUT_DIRECTION_LTR
     }
     val topStrip = TopStrip(this, ime)
-    private val dividerLine = hairline()
     private val bodyHost = FrameLayout(ime)
     internal val surface = KeyboardSurface(this, ime)
     val candidateGrid = CandidateGridPanel(this, ime)
@@ -129,15 +133,27 @@ internal class IMEKeyboard(private val ime: MypelessIME) : FrameLayout(ime) {
     init {
         layoutDirection = View.LAYOUT_DIRECTION_LTR
         setBackgroundColor(canvasBg)
-        rootColumn.addView(topStrip, LinearLayout.LayoutParams(-1, topStripHeight))
-        rootColumn.addView(dividerLine, LinearLayout.LayoutParams(-1, 1))
-        bodyHost.addView(surface, LayoutParams(-1, -1))
-        bodyHost.addView(candidateGrid, LayoutParams(-1, -1))
-        bodyHost.addView(drawerPanel, LayoutParams(-1, -1))
-        bodyHost.addView(voicePanel, LayoutParams(-1, -1))
-        rootColumn.addView(bodyHost, LinearLayout.LayoutParams(-1, bodyHeight))
-        addView(rootColumn, LayoutParams(-1, LayoutParams.WRAP_CONTENT))
-        addView(popupOverlay, LayoutParams(-1, LayoutParams.MATCH_PARENT))
+        rootColumn.addView(topStrip, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, topStripHeight))
+        bodyHost.addView(surface, LayoutParams(LayoutParams.MATCH_PARENT, bodyHeight))
+        bodyHost.addView(candidateGrid, LayoutParams(LayoutParams.MATCH_PARENT, bodyHeight))
+        bodyHost.addView(drawerPanel, LayoutParams(LayoutParams.MATCH_PARENT, bodyHeight))
+        bodyHost.addView(voicePanel, LayoutParams(LayoutParams.MATCH_PARENT, bodyHeight))
+        rootColumn.addView(bodyHost, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, bodyHeight))
+        addView(rootColumn, LayoutParams(LayoutParams.MATCH_PARENT, currentHeightPx))
+        addView(popupOverlay, LayoutParams(LayoutParams.MATCH_PARENT, currentHeightPx))
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val resolvedHeight = IMELayoutSpec.resolveHeightMeasureSpec(
+            desiredHeightPx = currentHeightPx,
+            specMode = MeasureSpec.getMode(heightMeasureSpec),
+            specSize = MeasureSpec.getSize(heightMeasureSpec),
+            modeExactly = MeasureSpec.EXACTLY,
+            modeAtMost = MeasureSpec.AT_MOST
+        )
+        val lockedHeightSpec = MeasureSpec.makeMeasureSpec(resolvedHeight, MeasureSpec.EXACTLY)
+        super.onMeasure(widthMeasureSpec, lockedHeightSpec)
+        setMeasuredDimension(measuredWidth, resolvedHeight)
     }
 
     fun dp(value: Int) = (value * resources.displayMetrics.density).roundToInt()
@@ -238,9 +254,31 @@ internal class IMEKeyboard(private val ime: MypelessIME) : FrameLayout(ime) {
     }
 
     fun setSecureCollapsed(secure: Boolean) {
+        val changed = secureCollapsed != secure
+        secureCollapsed = secure
         val vis = if (secure) GONE else VISIBLE
         if (topStrip.visibility != vis) topStrip.visibility = vis
-        if (dividerLine.visibility != vis) dividerLine.visibility = vis
+        if (changed) {
+            syncLockedHeights()
+        }
+    }
+
+    private fun syncLockedHeights() {
+        val h = currentHeightPx
+        (rootColumn.layoutParams as? LayoutParams)?.let {
+            if (it.height != h) {
+                it.height = h
+                rootColumn.layoutParams = it
+            }
+        }
+        (popupOverlay.layoutParams as? LayoutParams)?.let {
+            if (it.height != h) {
+                it.height = h
+                popupOverlay.layoutParams = it
+            }
+        }
+        requestLayout()
+        invalidate()
     }
 
     fun setBodyMode(mode: BodyMode) {
@@ -274,7 +312,7 @@ internal class IMEKeyboard(private val ime: MypelessIME) : FrameLayout(ime) {
 
     fun mapSurfaceRectToRoot(src: RectF, dst: RectF) {
         dst.set(src)
-        val topOffset = if (topStrip.visibility == VISIBLE) topStripHeight + 1 else 0
+        val topOffset = if (secureCollapsed) 0 else topStripHeight
         dst.offset(0f, topOffset.toFloat())
     }
 }
@@ -529,6 +567,18 @@ internal class KeyboardSurface(
         invalidate()
     }
 
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val w = getDefaultSize(suggestedMinimumWidth, widthMeasureSpec)
+        val h = IMELayoutSpec.resolveHeightMeasureSpec(
+            desiredHeightPx = keyboard.bodyHeight,
+            specMode = MeasureSpec.getMode(heightMeasureSpec),
+            specSize = MeasureSpec.getSize(heightMeasureSpec),
+            modeExactly = MeasureSpec.EXACTLY,
+            modeAtMost = MeasureSpec.AT_MOST
+        )
+        setMeasuredDimension(w, h)
+    }
+
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         layoutKeyRects()
@@ -538,7 +588,7 @@ internal class KeyboardSurface(
         val w = width.toFloat()
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
-        val rowH = keyboard.unitHeight.toFloat()
+        val rowH = ((h - keyboard.bodyBottomPad).coerceAtLeast(1f)) / 4f
         val hInset = keyboard.dpf(2.5f)
         val vInset = keyboard.dpf(3.5f)
         val outerEdgeInset = keyboard.dpf(3f)

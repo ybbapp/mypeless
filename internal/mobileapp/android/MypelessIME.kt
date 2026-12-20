@@ -100,6 +100,28 @@ class MypelessIME : InputMethodService() {
         return keyboard
     }
 
+    override fun onEvaluateFullscreenMode(): Boolean = false
+
+    override fun onComputeInsets(outInsets: Insets) {
+        super.onComputeInsets(outInsets)
+        if (!::keyboard.isInitialized || isFullscreenMode) return
+        val decor = window?.window?.decorView ?: return
+        val decorH = decor.height
+        if (decorH <= 0 || !keyboard.isShown || keyboard.height <= 0) return
+        val loc = IntArray(2)
+        keyboard.getLocationInWindow(loc)
+        val top = IMELayoutSpec.computeContentTopInset(
+            decorHeightPx = decorH,
+            keyboardTopInWindowPx = loc[1],
+            keyboardMeasuredHeightPx = keyboard.height,
+            expectedHeightPx = keyboard.currentHeightPx
+        )
+        outInsets.contentTopInsets = top
+        outInsets.visibleTopInsets = top
+        outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_VISIBLE
+        outInsets.touchableRegion.setEmpty()
+    }
+
     override fun onStartInput(info: EditorInfo, restarting: Boolean) {
         super.onStartInput(info, restarting)
         clearSession()

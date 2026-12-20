@@ -17,7 +17,7 @@ import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 /**
- * Expanded full-body candidate panel (occupies fixed bodyHeight = 222dp portrait / 172dp landscape,
+ * Expanded full-body candidate panel (occupies fixed bodyHeight = 222dp portrait / 170dp landscape,
  * zero height jump):
  * - Left: vertically scrolling row-justified flow grid (5 cols portrait / 8 cols landscape,
  *   44dp/row portrait / 38dp/row landscape -> 20-25 / 30+ candidates per screen).
@@ -106,6 +106,18 @@ internal class CandidateGridPanel(
             addView(collapseBtn, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
         }
         addView(rightColumn, LayoutParams(keyboard.dp(52), LayoutParams.MATCH_PARENT))
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val resolvedHeight = IMELayoutSpec.resolveHeightMeasureSpec(
+            desiredHeightPx = keyboard.bodyHeight,
+            specMode = MeasureSpec.getMode(heightMeasureSpec),
+            specSize = MeasureSpec.getSize(heightMeasureSpec),
+            modeExactly = MeasureSpec.EXACTLY,
+            modeAtMost = MeasureSpec.AT_MOST
+        )
+        super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(resolvedHeight, MeasureSpec.EXACTLY))
+        setMeasuredDimension(measuredWidth, resolvedHeight)
     }
 
     fun render(items: List<Candidate>, composing: Boolean, scrollKey: String) {

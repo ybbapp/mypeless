@@ -86,6 +86,18 @@ internal class KeyPopupOverlay(private val keyboard: IMEKeyboard) : View(keyboar
         invalidate()
     }
 
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val w = getDefaultSize(suggestedMinimumWidth, widthMeasureSpec)
+        val h = IMELayoutSpec.resolveHeightMeasureSpec(
+            desiredHeightPx = keyboard.currentHeightPx,
+            specMode = MeasureSpec.getMode(heightMeasureSpec),
+            specSize = MeasureSpec.getSize(heightMeasureSpec),
+            modeExactly = MeasureSpec.EXACTLY,
+            modeAtMost = MeasureSpec.AT_MOST
+        )
+        setMeasuredDimension(w, h)
+    }
+
     override fun onDetachedFromWindow() {
         clearAll()
         super.onDetachedFromWindow()
