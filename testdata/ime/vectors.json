@@ -44,7 +44,7 @@
         "Generation": 42,
         "BaseID": 0,
         "PersonalID": -1,
-        "Score": -1536,
+        "Score": -2304,
         "Pinned": false
       },
       {
@@ -66,7 +66,7 @@
         "Generation": 42,
         "BaseID": 0,
         "PersonalID": -1,
-        "Score": -1728,
+        "Score": -2496,
         "Pinned": false
       },
       {
@@ -93,12 +93,12 @@
     "bjdx": [
       {
         "Text": "北京大学",
-        "Last": "大学",
+        "Last": "北京大学",
         "Consumed": 4,
         "Generation": 42,
-        "BaseID": 6,
+        "BaseID": 5,
         "PersonalID": -1,
-        "Score": -576,
+        "Score": -704,
         "Pinned": false
       },
       {
@@ -562,7 +562,7 @@
         "Generation": 42,
         "BaseID": 4,
         "PersonalID": -1,
-        "Score": -960,
+        "Score": -1728,
         "Pinned": false
       },
       {

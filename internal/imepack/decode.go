@@ -248,6 +248,8 @@ func (d Decoder) Decode(raw, prev string) []Candidate {
 				for _, s := range states {
 					next := &path{word, s.count + 1, s}
 					if next.count > 1 {
+						// Offset strong bigram weights on each additional word.
+						next.Score -= 768
 						next.Text = ""
 					}
 					next.Consumed = j

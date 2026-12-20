@@ -89,7 +89,8 @@ internal class PinyinDecoder(private val base: PinyinPack?, private val personal
                 }
                 for (rank in 0..1) for (entry in groups[rank].orEmpty().take(16)) {
                     for (path in beam) {
-                        val score = path.score + entry.score + weight(path.last, entry.text)
+                        val splitPenalty = if (path.count > 0) 768 else 0
+                        val score = path.score + entry.score + weight(path.last, entry.text) - splitPenalty
                         val old = paths[end][entry.text]
                         if (old != null && old.score > score) continue
                         val candidate = Path(path, entry.text, score)

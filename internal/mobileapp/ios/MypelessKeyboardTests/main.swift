@@ -168,7 +168,7 @@ check(session.send(.space) == [.insert(" ")])
 print("MPY1, decoder and session tests passed")
 
 // Optional cross-platform fixtures: pass the M1 commit or merged HEAD as argv[1].
-if CommandLine.arguments.count == 2 {
+if CommandLine.arguments.count >= 2 {
     func fixture(_ name: String) throws -> Data {
         let task = Process(), output = Pipe()
         task.executableURL = URL(fileURLWithPath: "/usr/bin/git")
@@ -207,6 +207,17 @@ if CommandLine.arguments.count == 2 {
     _ = try store.call(ops[2])
     check((try? store.call(ops[1])) == nil)
     print("M1 binary and JSON vectors passed")
+}
+
+if CommandLine.arguments.count > 2 {
+    let file = URL(fileURLWithPath: CommandLine.arguments[2])
+    let production = try PinyinDecoder(base: MPYFile(url: file, personal: false), personal: nil)
+    for (key, expected) in [("nihao", "你好"), ("beijing", "北京"), ("bei'jing", "北京"),
+                            ("bjdx", "北京大学"), ("beijingdaxue", "北京大学"), ("jintiantianqi", "今天天气")] {
+        let first = try production.decode(key).first
+        print(key, first?.text ?? "")
+        check(first?.text == expected && first?.consumed == key.utf8.count)
+    }
 }
 
 final class MemoryEnvelope: IMEEnvelopeStorage {

@@ -109,7 +109,9 @@ struct PinyinDecoder {
                     for entry in entries.prefix(16) {
                         for (i, path) in paths[start].enumerated() {
                             let weight = transitions[i].first { $0.0 == entry.baseID }?.1 ?? 0
-                            retain(Path(entry.text, score: path.score + entry.score + weight, previous: path), at: end)
+                            let splitPenalty = path.count > 0 ? 768 : 0
+                            let score = path.score + entry.score + weight - splitPenalty
+                            retain(Path(entry.text, score: score, previous: path), at: end)
                         }
                     }
                 }

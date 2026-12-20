@@ -94,6 +94,9 @@ func TestVectors(t *testing.T) {
 		}
 		results[raw] = got
 	}
+	if first := d.Decode("bjdx", "")[0]; first.Last != "北京大学" {
+		t.Fatalf("expected a single word despite the strong 北京 → 大学 transition: %+v", first)
+	}
 	if len(d.Lookup("ceshi", "")) != 32 {
 		t.Fatal("block top")
 	}

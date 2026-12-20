@@ -76,6 +76,20 @@ func fetch(cache, input string) ([]byte, error) {
 	return data, err
 }
 
+func checkRanking(decoder imepack.Decoder) error {
+	for _, test := range []struct{ key, want string }{
+		{"nihao", "你好"}, {"beijing", "北京"}, {"bei'jing", "北京"},
+		{"bjdx", "北京大学"}, {"beijingdaxue", "北京大学"}, {"jintiantianqi", "今天天气"},
+	} {
+		got := decoder.Decode(test.key, "")
+		if len(got) == 0 || got[0].Text != test.want || got[0].Consumed != len(test.key) {
+			return fmt.Errorf("expected %s first for %s, got %v", test.want, test.key, got)
+		}
+		fmt.Println(test.key, got[0].Text)
+	}
+	return nil
+}
+
 func run() error {
 	input := flag.String("input", "", "offline copy of the locked UTF-16 file")
 	only := flag.Bool("fetch", false, "only cache the source")
@@ -122,15 +136,8 @@ func run() error {
 			return errors.New("unexpected AOSP dictionary size")
 		}
 		fmt.Printf("%d words, 65105 rows, SHA-256 %s\n", len(pack.Words), digest(files["base-zh.pack"]))
-		for key, want := range map[string]string{"nihao": "你好", "bjdx": "北京大学", "beijing": "北京"} {
-			found := false
-			for _, c := range decoder.Lookup(key, "") {
-				found = found || c.Text == want
-			}
-			if !found {
-				return fmt.Errorf("missing %s for %s", want, key)
-			}
-			fmt.Println(key, want)
+		if err := checkRanking(decoder); err != nil {
+			return err
 		}
 	}
 	for _, name := range []string{"NOTICE", "LICENSE", "CHANGES", "lock.json"} {

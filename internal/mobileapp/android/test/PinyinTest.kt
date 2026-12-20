@@ -171,7 +171,7 @@ fun main(args: Array<String>) {
         check(item.text == value && item.consumed == key.length && item.generation == 42L) { "$key $item" }
     }
     check(decoder.decode("bei'jing", 42).last().consumed == 4)
-    check(decoder.decode("bjdx", 42).first().last == "大学")
+    check(decoder.decode("bjdx", 42).first().last == "北京大学")
     check(base.next("北京") == listOf("大学" to 1024))
     check(base.lookup("beij", false).prefix.any { it.text == "北京" })
     val block = decoder.decode("ceshi", 42)
@@ -216,8 +216,11 @@ fun main(args: Array<String>) {
     }
     if (args.size > 1) {
         val production = PinyinDecoder(PinyinPack.open(File(args[1]), false), null)
-        for ((key, value) in mapOf("nihao" to "你好", "bjdx" to "北京大学", "beijing" to "北京")) {
-            check(production.decode(key, 1).any { it.text == value }) { key }
+        for ((key, value) in mapOf("nihao" to "你好", "beijing" to "北京", "bei'jing" to "北京",
+            "bjdx" to "北京大学", "beijingdaxue" to "北京大学", "jintiantianqi" to "今天天气")) {
+            val first = production.decode(key, 1).first()
+            println("$key ${first.text}")
+            check(first.text == value && first.consumed == key.length) { "$key $first" }
         }
         println("Full dictionary checks passed")
     }

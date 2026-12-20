@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"os"
+	"path/filepath"
 	"testing"
 	"unicode/utf16"
 
@@ -40,5 +42,23 @@ func TestBuild(t *testing.T) {
 		if _, e := compile(bad); e == nil {
 			t.Fatal("bad UTF-16")
 		}
+	}
+}
+
+func TestBaseRanking(t *testing.T) {
+	dir := os.Getenv("IME_DIST")
+	if dir == "" {
+		t.Skip("set IME_DIST to the output of make ime-check")
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "base-zh.pack"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack, err := imepack.Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := checkRanking(imepack.Decoder{Base: pack}); err != nil {
+		t.Fatal(err)
 	}
 }
