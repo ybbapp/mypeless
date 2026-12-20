@@ -47,7 +47,7 @@ func (snap VocabularySnapshot) valid() bool {
 		return false
 	}
 	for key, item := range snap.Terms {
-		if !validWord(item.Text) || key != strings.ToLower(item.Text) || item.Count < 0 {
+		if !validWord(item.Text) || key != strings.ToLower(item.Text) || item.Count < 0 || item.RejectedBy == "user" && !item.Blocked || len(item.FlagHistoryIDs) > 3 || utf8.RuneCountInString(item.FlagContext) > 160 {
 			return false
 		}
 	}
@@ -115,21 +115,46 @@ func writeVocabulary(path string, data localVocabulary) error {
 }
 
 func (v *Vocabulary) save(next VocabularySnapshot) error {
-	if err := v.markdown.write(next); err != nil {
-		return err
+	return v.persist(next, "", true)
+}
+
+func (v *Vocabulary) persist(next VocabularySnapshot, before string, writeMarkdown bool) error {
+	original := v.markdown.text
+	if writeMarkdown {
+		if err := v.markdown.write(next); err != nil {
+			return err
+		}
 	}
 	if err := writeVocabulary(v.path, localVocabulary{next, v.deviceID}); err != nil {
-		return err
+		return errors.Join(err, v.markdown.replace(original))
+	}
+	if v.feedback != nil && v.feedbackChanged(next, before) {
+		if err := v.feedback.WriteCards(next, before); err != nil {
+			return errors.Join(err, writeVocabulary(v.path, localVocabulary{v.state, v.deviceID}), v.markdown.replace(original))
+		}
+		v.markdown.feedbackInfo, _ = os.Lstat(v.feedback.FeedbackPath())
 	}
 	v.state = next
 	v.dirty = false
 	return nil
 }
 
+func (v *Vocabulary) feedbackChanged(next VocabularySnapshot, before string) bool {
+	if before != "" || v.dirty {
+		return true
+	}
+	cards := next.Cards()
+	if v.markdown.feedbackInfo == nil && len(cards) > 0 {
+		return true
+	}
+	return !reflect.DeepEqual(cards, v.state.Cards())
+}
+
 func (snap VocabularySnapshot) clone() VocabularySnapshot {
 	snap.Terms = maps.Clone(snap.Terms)
 	for key, item := range snap.Terms {
 		item.Aliases = slices.Clone(item.Aliases)
+		item.FlagHistoryIDs = slices.Clone(item.FlagHistoryIDs)
 		snap.Terms[key] = item
 	}
 	snap.Corrections = maps.Clone(snap.Corrections)
@@ -155,7 +180,7 @@ type vocabRevision struct {
 }
 
 func (item term) revision() vocabRevision {
-	return vocabRevision{item.UpdatedAt, item.Blocked, item.Pinned, item.DeviceID, item.Text}
+	return vocabRevision{item.UpdatedAt, item.Blocked, item.Pinned || item.Flagged || item.ClearedAt != 0, item.DeviceID, item.Text}
 }
 
 func (entry CorrectionEntry) revision() vocabRevision {
@@ -178,6 +203,17 @@ func (rev vocabRevision) newer(old vocabRevision) bool {
 	return rev.text > old.text
 }
 
+func (item term) wins(old term) bool {
+	// Only a later explicit restore can lift a user rejection.
+	if item.RejectedBy == "user" && old.RejectedBy != "user" {
+		return item.RejectedAt >= old.RestoredAt
+	}
+	if old.RejectedBy == "user" && item.RejectedBy != "user" {
+		return item.RestoredAt > old.RejectedAt
+	}
+	return item.revision().newer(old.revision())
+}
+
 func (snap *VocabularySnapshot) Merge(other VocabularySnapshot) bool {
 	if !other.valid() {
 		return false
@@ -190,8 +226,9 @@ func (snap *VocabularySnapshot) Merge(other VocabularySnapshot) bool {
 	for key, incoming := range other.Terms {
 		old, exists := snap.Terms[key]
 		winner := old
-		if !exists || incoming.revision().newer(old.revision()) {
+		if !exists || incoming.wins(old) {
 			winner = incoming
+			winner.FlagHistoryIDs = slices.Clone(incoming.FlagHistoryIDs)
 		}
 		winner.Count, winner.Last = max(old.Count, incoming.Count), max(old.Last, incoming.Last)
 		winner.Aliases = unionAliases(old.Aliases, incoming.Aliases)

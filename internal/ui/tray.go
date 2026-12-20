@@ -13,11 +13,13 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
+	"github.com/ybbapp/mypeless/internal/ui/overlay"
 	"github.com/ybbapp/mypeless/internal/updater"
 )
 
 // TrayActions configures callbacks and optional icon overrides for SetupTray.
 type TrayActions struct {
+	Agent            *overlay.AgentPresenter
 	Icon             []byte
 	IconIsTemplate   bool
 	Updater          *updater.Manager
@@ -184,7 +186,13 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 		},
 	}
 
+	agentItem := &mygo.MenuItem{ID: "agent", Label: t(tr, initial.Settings.Language, "agent.tray"), Hidden: true, Click: func(*mygo.MenuItem, *mygo.Window) {
+		if actions.Agent != nil {
+			actions.Agent.Float()
+		}
+	}}
 	menu := mygo.NewMenu([]*mygo.MenuItem{
+		agentItem,
 		statusItem,
 		mygo.Separator(),
 		openItem,
@@ -234,6 +242,19 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	if actions.Agent != nil {
+		states := actions.Agent.Subscribe(ctx)
+		go func() {
+			visible := false
+			for st := range states {
+				running := st.Task.Status == "running"
+				if running != visible {
+					visible = running
+					agentItem.SetVisible(visible)
+				}
+			}
+		}()
+	}
 	if ctrl != nil {
 		ch := ctrl.Subscribe(ctx)
 		go func() {
@@ -254,6 +275,7 @@ func SetupTray(app *mygo.Application, ctrl domain.Controller, tr *i18n.Translato
 					}
 
 					next := computeTrayView(tr, snap)
+					agentItem.SetLabel(t(tr, snap.Settings.Language, "agent.tray"))
 					statusItem.SetLabel(next.StatusLabel)
 					openItem.SetLabel(next.OpenLabel)
 					hideItem.SetLabel(next.HideLabel)

@@ -4,16 +4,17 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
 )
 
-var sections = []string{"固定词表", "纠错映射", "屏蔽词", "自动学习"}
+var sections = []string{"固定词表", "纠错映射", "待排查", "屏蔽词", "自动学习"}
 
 type MarkdownVocabulary struct {
-	Pinned, Blocked, Learned []string
-	Corrections              map[string]string
+	Pinned, Flagged, Blocked, Learned []string
+	Corrections                       map[string]string
 }
 
 func markdownItem(section int, line string) (string, string) {
@@ -62,8 +63,10 @@ func ParseVocabularyMarkdown(text string) MarkdownVocabulary {
 		case 1:
 			result.Corrections[word] = to
 		case 2:
-			result.Blocked = append(result.Blocked, word)
+			result.Flagged = append(result.Flagged, word)
 		case 3:
+			result.Blocked = append(result.Blocked, word)
+		case 4:
 			result.Learned = append(result.Learned, word)
 		}
 	}
@@ -79,8 +82,10 @@ func (snap VocabularySnapshot) Markdown(original string) string {
 		pending[index] = map[string]string{}
 	}
 	for _, item := range snap.Terms {
-		index := 3
+		index := 4
 		if item.Blocked {
+			index = 3
+		} else if item.Flagged {
 			index = 2
 		} else if item.Pinned {
 			index = 0
@@ -134,13 +139,18 @@ func (snap VocabularySnapshot) Markdown(original string) string {
 }
 
 type markdownFile struct {
-	path, text string
-	info       os.FileInfo
+	path, text         string
+	info, feedbackInfo os.FileInfo
 }
 
 func (v *Vocabulary) BindMarkdown(path string) error {
+	return v.BindProfile(path, nil)
+}
+
+func (v *Vocabulary) BindProfile(path string, feedback VocabularyFeedback) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	v.feedback = feedback
 	v.markdown = markdownFile{path: path}
 	return v.syncMarkdown()
 }
@@ -152,7 +162,14 @@ func (v *Vocabulary) SyncFromMarkdown() error {
 }
 
 func (file *markdownFile) unchanged(info os.FileInfo) bool {
-	return file.info != nil && os.SameFile(file.info, info) && file.info.Size() == info.Size() && file.info.ModTime().Equal(info.ModTime())
+	return sameRevision(file.info, info)
+}
+
+func sameRevision(a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return os.SameFile(a, b) && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime())
 }
 
 func (v *Vocabulary) syncMarkdown() error {
@@ -161,8 +178,20 @@ func (v *Vocabulary) syncMarkdown() error {
 		return nil
 	}
 	info, err := os.Stat(file.path)
-	if err != nil || file.unchanged(info) {
+	if err != nil {
 		return err
+	}
+	markdownChanged := !file.unchanged(info)
+	var feedbackInfo os.FileInfo
+	if v.feedback != nil {
+		feedbackInfo, err = os.Lstat(v.feedback.FeedbackPath())
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	feedbackChanged := !sameRevision(file.feedbackInfo, feedbackInfo)
+	if !markdownChanged && !feedbackChanged {
+		return nil
 	}
 	data, err := os.ReadFile(file.path)
 	if err != nil {
@@ -170,25 +199,78 @@ func (v *Vocabulary) syncMarkdown() error {
 	}
 	if file.text != "" && string(data) == file.text {
 		file.info = info
-		return nil
+		if !feedbackChanged {
+			return nil
+		}
+		markdownChanged = false
 	}
 	words := ParseVocabularyMarkdown(string(data))
 	next := VocabularySnapshot{Version: vocabularyVersion, Terms: map[string]term{}, Corrections: map[string]CorrectionEntry{}}
 	now := time.Now().UnixNano()
-	add := func(list []string, pinned, blocked bool) {
+	repair := false
+	previous := v.state.clone()
+	if v.feedback != nil {
+		cards, err := v.feedback.ReadCards()
+		if err != nil {
+			return err
+		}
+		for _, card := range cards {
+			key := strings.ToLower(card.Text)
+			item := previous.Terms[key]
+			if !validWord(card.Text) {
+				continue
+			}
+			if card.RejectedBy == "user" && card.RejectedAt > item.RestoredAt && (item.RejectedBy != "user" || item.RejectedAt < card.RejectedAt) {
+				item.Text, item.Blocked, item.Flagged, item.Pinned = card.Text, true, false, false
+				item.RejectedBy, item.RejectedAt, item.FlagPrevPinned = "user", card.RejectedAt, card.Pinned
+				item.UpdatedAt = card.RejectedAt
+			} else if card.FlaggedAt > item.ClearedAt && !item.Blocked && (!item.Flagged || item.FlagContext == "" || card.FlaggedAt > item.FlaggedAt) {
+				item.Text, item.Flagged, item.FlaggedAt, item.FlagPrevPinned = card.Text, true, card.FlaggedAt, card.Pinned
+				item.FlagContext, item.FlagHistoryIDs = card.FlagContext, card.FlagHistoryIDs
+				item.Pinned, item.UpdatedAt = false, card.FlaggedAt
+			}
+			previous.Terms[key] = item
+			if !markdownChanged && item.Flagged && !containsFold(words.Flagged, item.Text) {
+				words.Flagged = append(words.Flagged, item.Text)
+				repair = true
+			}
+		}
+	}
+	add := func(list []string, pinned, flagged, blocked bool) {
 		for _, word := range list {
 			key := strings.ToLower(word)
-			item := v.state.Terms[key]
-			if item.Text != word || item.Pinned != pinned || item.Blocked != blocked {
-				item.Text, item.Pinned, item.Blocked = word, pinned, blocked
+			item := previous.Terms[key]
+			if item.RejectedBy == "user" {
+				continue
+			}
+			if item.Text != word || item.Pinned != pinned || item.Blocked != blocked || item.Flagged != flagged {
 				item.UpdatedAt, item.DeviceID = max(now, item.UpdatedAt+1), v.deviceID
+				if !item.inactive() {
+					item.FlagPrevPinned = item.Pinned && (flagged || blocked)
+				}
+				switch {
+				case flagged:
+					item.FlaggedAt = item.UpdatedAt
+					item.RejectedAt, item.RejectedBy = 0, ""
+				case blocked:
+					item.RejectedAt, item.RejectedBy = item.UpdatedAt, "agent"
+				case item.inactive():
+					item.clearCard(item.UpdatedAt)
+				}
+				item.Text, item.Pinned, item.Blocked, item.Flagged = word, pinned, blocked, flagged
 			}
 			next.Terms[key] = item
 		}
 	}
-	add(words.Learned, false, false)
-	add(words.Pinned, true, false)
-	add(words.Blocked, false, true)
+	add(words.Learned, false, false, false)
+	add(words.Pinned, true, false, false)
+	add(words.Flagged, false, true, false)
+	add(words.Blocked, false, false, true)
+	for key, item := range previous.Terms {
+		if item.RejectedBy == "user" {
+			next.Terms[key] = item
+		}
+	}
 	for from, entry := range v.state.Corrections {
 		if entry.Blocked {
 			next.Corrections[from] = entry
@@ -201,17 +283,45 @@ func (v *Vocabulary) syncMarkdown() error {
 		}
 		next.Corrections[from] = entry
 	}
-	file.info, file.text = info, string(data)
-	v.state = next
+	before := ""
+	if markdownChanged && file.text != string(data) {
+		before = file.text
+	}
+
+	for _, item := range next.Terms {
+		if item.RejectedBy != "user" {
+			continue
+		}
+		if !slices.Contains(words.Blocked, item.Text) || containsFold(words.Pinned, item.Text) ||
+			containsFold(words.Learned, item.Text) || containsFold(words.Flagged, item.Text) {
+			repair = true
+			break
+		}
+	}
+	file.info, file.text, file.feedbackInfo = info, string(data), feedbackInfo
+	if !repair && reflect.DeepEqual(v.state, next) && before == "" && (feedbackInfo != nil || len(next.Cards()) == 0) {
+		return nil
+	}
+	if err := v.persist(next, before, repair); err != nil {
+		file.info = nil
+		return err
+	}
 	v.refreshGlossaryLocked()
 	return nil
+}
+
+func containsFold(words []string, word string) bool {
+	return slices.ContainsFunc(words, func(w string) bool { return strings.EqualFold(w, word) })
 }
 
 func (file *markdownFile) write(next VocabularySnapshot) error {
 	if file.path == "" {
 		return nil
 	}
-	text := next.Markdown(file.text)
+	return file.replace(next.Markdown(file.text))
+}
+
+func (file *markdownFile) replace(text string) error {
 	if text == file.text {
 		return nil
 	}
@@ -231,14 +341,14 @@ func (file *markdownFile) write(next VocabularySnapshot) error {
 	if !file.unchanged(info) {
 		return errors.New("vocabulary.md changed during update")
 	}
+	newInfo, err := os.Stat(temp.Name())
+	if err != nil {
+		return err
+	}
 	if err = os.Rename(temp.Name(), file.path); err != nil {
 		return err
 	}
 	file.text = text
-	if nextInfo, statErr := os.Stat(file.path); statErr == nil {
-		file.info = nextInfo
-	} else {
-		file.info = nil
-	}
+	file.info = newInfo
 	return nil
 }

@@ -104,7 +104,7 @@ func agentRunForAnchor(state *agentcli.RunState, anchor string) bool {
 }
 
 func renderAnchoredConsole(s *appState, lang domain.Language, run *mygoui.Signal[*agentcli.RunState], anchor string, expanded, diffExpanded *mygoui.Signal[bool]) {
-	mygoui.Show(func() bool { return agentRunForAnchor(run.Get(), anchor) }, func() {
+	mygoui.Show(func() bool { return !s.floating() && agentRunForAnchor(run.Get(), anchor) }, func() {
 		renderAgentConsole(s, lang, run, expanded, diffExpanded)
 	})
 }

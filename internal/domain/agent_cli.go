@@ -16,11 +16,16 @@ func (config AgentCLIConfig) AutoFallback() bool {
 }
 
 type ProfileMaintenanceConfig struct {
-	Enabled        bool   `json:"enabled,omitempty"`
-	Interval       string `json:"interval,omitempty"`
-	ScheduleTime   string `json:"scheduleTime,omitempty"`
-	Weekday        int    `json:"weekday,omitempty"`
-	MinNewEntries  int    `json:"minNewEntries,omitempty"`
-	LastRunAt      int64  `json:"lastRunAt,omitempty"`
-	LastRunSummary string `json:"lastRunSummary,omitempty"`
+	PopupOnSchedule *bool  `json:"popupOnSchedule,omitempty"`
+	Enabled         bool   `json:"enabled,omitempty"`
+	Interval        string `json:"interval,omitempty"`
+	ScheduleTime    string `json:"scheduleTime,omitempty"`
+	Weekday         int    `json:"weekday,omitempty"`
+	MinNewEntries   int    `json:"minNewEntries,omitempty"`
+	LastRunAt       int64  `json:"lastRunAt,omitempty"`
+	LastRunSummary  string `json:"lastRunSummary,omitempty"`
+}
+
+func (config ProfileMaintenanceConfig) ShouldPopupOnSchedule() bool {
+	return config.PopupOnSchedule == nil || *config.PopupOnSchedule
 }

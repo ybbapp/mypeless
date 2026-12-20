@@ -3,6 +3,7 @@ package domain
 import (
 	"context"
 	"strings"
+	"time"
 )
 
 type LLMCallUsage struct {
@@ -30,15 +31,49 @@ type TranscribeOptions struct {
 	ContextualStrings []string
 }
 
+type VocabCard string
+
+const (
+	VocabCardNone   VocabCard = ""
+	VocabCardYellow VocabCard = "yellow"
+	VocabCardRed    VocabCard = "red"
+)
+
+type VocabResolutionItem struct {
+	Word   string `json:"word"`
+	Action string `json:"action"`
+	Target string `json:"target,omitempty"`
+	Note   string `json:"note,omitempty"`
+}
+
+type VocabResolution struct {
+	RunID      string                `json:"runId"`
+	ResolvedAt time.Time             `json:"resolvedAt"`
+	Dismissed  bool                  `json:"dismissed"`
+	Items      []VocabResolutionItem `json:"items"`
+}
+
 type VocabularyWord struct {
-	Text   string
-	Pinned bool
-	Seed   bool
+	Card           VocabCard
+	FlaggedAt      int64
+	FlagHistoryIDs []int64
+	RejectedBy     string
+	FlagContext    string
+	RejectedAt     int64
+	Text           string
+	Pinned         bool
+	Seed           bool
 }
 
 type VocabularyEditor interface {
 	Words() []VocabularyWord
 	SetWord(word string, pinned bool) error
+	FlagWord(word string) error
+	UnflagWord(word string) error
+	RejectWord(word string) error
+	RestoreWord(word string) error
+	ListBlocked() []VocabularyWord
+	LastResolution() *VocabResolution
 }
 
 type Vocabulary interface {
