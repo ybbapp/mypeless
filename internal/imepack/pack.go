@@ -16,7 +16,10 @@ import (
 
 const (
 	Header      = 96
-	MaxBase     = 8 << 20
+	MaxBase     = 40 << 20
+	MaxEnglish  = 16 << 20
+	MaxDomain   = 8 << 20
+	MaxDomains  = 4
 	MaxPersonal = 128 << 10
 	BaseVersion = 1
 	block       = 256

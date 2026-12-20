@@ -6,6 +6,20 @@
       "source": "0123456789abcdef0123456789abcdef"
     },
     {
+      "epoch": "1",
+      "op": "recommend",
+      "packs": [
+        {
+          "id": "tech-semi-ee",
+          "rev": "1",
+          "bytes": 175,
+          "sha": "3645b13b7e99f931e536f73681392cda26f6b61837dc308a43b2f889cc466c69",
+          "url": "https://example.org/pack-tech-semi-ee.pack"
+        }
+      ],
+      "source": "0123456789abcdef0123456789abcdef"
+    },
+    {
       "base": 1,
       "data": "TVBZMQEAAWABAAAAOAEAAAEAAAAAAAAAAwAAAAMAAAAAAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADhraL2sjzHvW/Dhy2j6AHPemIgjvOGtkIJYkQgaT2uAAAAAAAgAAAAyAAAAAAAAAAAAAAEAAAAACAAAAAYAAQABAAAAAAAAAAAAAAMAAAAADgAAAAYAAABkAAAAAAAAAAAAAAEAAAAAAAAAABQAAAAbAAAABwMAAAEAAAAeAAAAIwAAAAUCAAACAAAAJQAAAC4AAAAJAgAAAgAAAAEAAAAAAAAAAQAAAAEAAAABAAAAAgAAAAEAAAAAAAAAAQAAAAEAAAABAAAAR2/or63oqIDms6Xlpb3ph43luoZnb3l1eWFuZ3l5bmloYW9uaGNob25ncWluZ2Nx",
       "epoch": "1",
@@ -20,6 +34,24 @@
       "source": "0123456789abcdef0123456789abcdef"
     }
   ],
+  "assocNext": {
+    "北京": [
+      {
+        "Target": "天气",
+        "Weight": 65000
+      },
+      {
+        "Target": "大学",
+        "Weight": 200
+      }
+    ],
+    "微信": [
+      {
+        "Target": "群",
+        "Weight": 456
+      }
+    ]
+  },
   "baseOnly": {
     "nh": "你好",
     "nihao": "你好"
@@ -631,6 +663,76 @@
     "sha": "386b68bdac8f31ef5bf0e1cb68fa0073de988823bce1ad90825891081a4f6b80",
     "source": "0123456789abcdef0123456789abcdef"
   },
+  "multiDecode": {
+    "gith": [
+      {
+        "Text": "GitHub",
+        "Last": "GitHub",
+        "Consumed": 4,
+        "Generation": 42,
+        "BaseID": -1,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      }
+    ],
+    "githbu": [
+      {
+        "Text": "GitHub",
+        "Last": "GitHub",
+        "Consumed": 6,
+        "Generation": 42,
+        "BaseID": -1,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      }
+    ],
+    "guangkejiao": [
+      {
+        "Text": "光刻胶",
+        "Last": "光刻胶",
+        "Consumed": 11,
+        "Generation": 42,
+        "BaseID": -1,
+        "PersonalID": -1,
+        "Score": -640,
+        "Pinned": false
+      }
+    ],
+    "nihaogithub": [
+      {
+        "Text": "泥好GitHub",
+        "Last": "GitHub",
+        "Consumed": 11,
+        "Generation": 42,
+        "BaseID": -1,
+        "PersonalID": -1,
+        "Score": -1792,
+        "Pinned": false
+      },
+      {
+        "Text": "泥好",
+        "Last": "泥好",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 8,
+        "PersonalID": 1,
+        "Score": -384,
+        "Pinned": true
+      },
+      {
+        "Text": "你好",
+        "Last": "你好",
+        "Consumed": 5,
+        "Generation": 42,
+        "BaseID": 2,
+        "PersonalID": -1,
+        "Score": -576,
+        "Pinned": false
+      }
+    ]
+  },
   "next": {
     "北京": [
       {
@@ -651,6 +753,15 @@
       "bytes": 312,
       "format": 1,
       "id": 1,
+      "recommendedPacks": [
+        {
+          "id": "tech-semi-ee",
+          "rev": "1",
+          "bytes": 175,
+          "sha": "3645b13b7e99f931e536f73681392cda26f6b61837dc308a43b2f889cc466c69",
+          "url": "https://example.org/pack-tech-semi-ee.pack"
+        }
+      ],
       "rev": "1",
       "sha": "386b68bdac8f31ef5bf0e1cb68fa0073de988823bce1ad90825891081a4f6b80",
       "source": "0123456789abcdef0123456789abcdef",
@@ -670,6 +781,15 @@
     {
       "bytes": 312,
       "id": 2,
+      "recommendedPacks": [
+        {
+          "id": "tech-semi-ee",
+          "rev": "1",
+          "bytes": 175,
+          "sha": "3645b13b7e99f931e536f73681392cda26f6b61837dc308a43b2f889cc466c69",
+          "url": "https://example.org/pack-tech-semi-ee.pack"
+        }
+      ],
       "sha": "386b68bdac8f31ef5bf0e1cb68fa0073de988823bce1ad90825891081a4f6b80",
       "type": "ime-end"
     },

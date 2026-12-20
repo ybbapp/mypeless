@@ -11,6 +11,9 @@ import (
 type Decoder struct {
 	Base, Personal *Pack
 	Generation     uint64
+	English        *Pack
+	Domains        []*Pack
+	Assoc          *Assoc
 }
 
 type Candidate struct {
@@ -81,7 +84,7 @@ func (p *Pack) top(kind, lo, hi, n int) []string {
 }
 
 func (p *Pack) find(text string) int {
-	if p != nil {
+	if p != nil && text != "" {
 		i, ok := slices.BinarySearchFunc(p.Words, text, func(w Word, s string) int { return strings.Compare(w.Text, s) })
 		if ok {
 			return i
@@ -91,6 +94,9 @@ func (p *Pack) find(text string) int {
 }
 
 func (d Decoder) Next(prev string, k int) []Edge {
+	if links := d.Assoc.Next(prev, k); len(links) > 0 {
+		return links
+	}
 	id := d.Base.find(prev)
 	if id < 0 || k <= 0 {
 		return nil
@@ -99,8 +105,7 @@ func (d Decoder) Next(prev string, k int) []Edge {
 	return slices.Clone(links[:min(len(links), k, 16)])
 }
 
-func (d Decoder) weight(prev, next string) int {
-	id := d.Base.find(prev)
+func (d Decoder) weight(id int, next string) int {
 	if id >= 0 {
 		for _, e := range d.Base.Words[id].Edges {
 			if e.Target == next {
@@ -116,24 +121,29 @@ func (d Decoder) candidate(text string, n, class int, prev string) Candidate {
 	if c.BaseID >= 0 {
 		c.freq = d.Base.Words[c.BaseID].Freq
 	}
+	for _, p := range d.Domains[:min(len(d.Domains), MaxDomains)] {
+		if id := p.find(text); id >= 0 {
+			c.freq = max(c.freq, p.Words[id].Freq)
+		}
+	}
+	if id := d.English.find(text); id >= 0 {
+		c.freq = max(c.freq, d.English.Words[id].Freq)
+	}
 	if c.PersonalID >= 0 {
 		w := d.Personal.Words[c.PersonalID]
 		c.freq = max(c.freq, w.Freq)
 		c.bonus = d.Personal.bonus(c.PersonalID)
 		c.Pinned = w.Pinned
 	}
-	c.Score = 64*(bits.Len(uint(c.freq))-1) - 1152 + c.bonus + d.weight(prev, text)
+	c.Score = 64*(bits.Len(uint(c.freq))-1) - 1152 + c.bonus + d.weight(d.Base.find(prev), text)
 	if class == 1 {
 		c.Score -= 192
 	}
 	return c
 }
 
-func (d Decoder) matches(key, prev string, dag bool) ([]Candidate, bool) {
-	limit := 32
-	if dag {
-		limit = 16
-	}
+func (d Decoder) matches(key, prev string, dag bool, limit int) ([]Candidate, bool) {
+	packs := append([]*Pack{d.Base, d.Personal, d.English}, d.Domains[:min(len(d.Domains), MaxDomains)]...)
 	prefix := false
 	var out []Candidate
 	seen := map[string]bool{}
@@ -142,16 +152,19 @@ func (d Decoder) matches(key, prev string, dag bool) ([]Candidate, bool) {
 			break
 		}
 		var group []Candidate
-		for _, p := range []*Pack{d.Base, d.Personal} {
+		for _, p := range packs {
 			if p == nil {
 				continue
 			}
 			for kind := range 2 {
-				if class < 2 && kind != class {
+				if class < 2 && kind != class || p == d.English && kind != 0 {
 					continue
 				}
 				lo, mid, hi := p.bounds(kind, key)
 				prefix = prefix || lo < hi
+				if dag && p == d.English && len(key) < 2 {
+					continue
+				}
 				if class == 2 {
 					lo = mid
 				} else {
@@ -181,7 +194,7 @@ func (d Decoder) Lookup(raw, prev string) []Candidate {
 	if !Letters(raw) {
 		return nil
 	}
-	out, _ := d.matches(raw, prev, false)
+	out, _ := d.matches(raw, prev, false, 32)
 	return out
 }
 
@@ -212,18 +225,28 @@ func beam(paths map[string]*path) []*path {
 		list = append(list, p)
 	}
 	slices.SortFunc(list, order)
-	return list[:min(len(list), 8)]
+	return list[:min(len(list), 16)]
 }
 
-func (d Decoder) Decode(raw, prev string) []Candidate {
-	if len(raw) == 0 || len(raw) > 64 || !Letters(strings.ReplaceAll(raw, "'", "")) {
+// Decode limits the visible list independently of the fixed 16-path beam.
+func (d Decoder) Decode(raw, prev string, limits ...int) []Candidate {
+	limit := 32
+	if len(limits) > 0 {
+		limit = min(limits[0], 100)
+		if limit <= 0 {
+			return nil
+		}
+	}
+	original := raw
+	raw = strings.ToLower(raw)
+	if len(raw) != len(original) || len(raw) == 0 || len(raw) > 64 || !Letters(strings.ReplaceAll(raw, "'", "")) {
 		return nil
 	}
 	graph := make([]map[string]*path, len(raw)+1)
 	for i := range graph {
 		graph[i] = map[string]*path{}
 	}
-	graph[0][prev] = &path{Candidate: Candidate{Last: prev}}
+	graph[0][prev] = &path{Candidate: Candidate{Last: prev, BaseID: d.Base.find(prev)}}
 	longest := 0
 	for i := range len(raw) {
 		states := beam(graph[i])
@@ -237,7 +260,7 @@ func (d Decoder) Decode(raw, prev string) []Candidate {
 			continue
 		}
 		for j := i + 1; j <= len(raw) && raw[j-1] != '\''; j++ {
-			words, ok := d.matches(raw[i:j], "", true)
+			words, ok := d.matches(raw[i:j], "", true, 16)
 			if !ok {
 				break
 			}
@@ -246,16 +269,17 @@ func (d Decoder) Decode(raw, prev string) []Candidate {
 			}
 			for _, word := range words {
 				for _, s := range states {
-					next := &path{word, s.count + 1, s}
+					next := path{word, s.count + 1, s}
 					if next.count > 1 {
 						// Offset strong bigram weights on each additional word.
 						next.Score -= 768
 						next.Text = ""
 					}
 					next.Consumed = j
-					next.Score += s.Score + d.weight(s.Last, word.Text)
-					if old := graph[j][word.Text]; old == nil || order(next, old) < 0 {
-						graph[j][word.Text] = next
+					next.Score += s.Score + d.weight(s.BaseID, word.Text)
+					if old := graph[j][word.Text]; old == nil || order(&next, old) < 0 {
+						copyPath := next
+						graph[j][word.Text] = &copyPath
 					}
 				}
 			}
@@ -274,7 +298,10 @@ func (d Decoder) Decode(raw, prev string) []Candidate {
 			out = append(out, c)
 		}
 	}
-	all := d.Lookup(raw, prev)
+	var all []Candidate
+	if Letters(raw) {
+		all, _ = d.matches(raw, prev, false, limit)
+	}
 	for _, c := range all {
 		if c.Pinned && c.class < 2 {
 			add(c)
@@ -286,11 +313,17 @@ func (d Decoder) Decode(raw, prev string) []Candidate {
 		c.Consumed = len(raw)
 		add(c)
 	}
+	if d.English != nil && len(raw) >= 4 && Letters(raw) {
+		for _, c := range d.CompleteEnglish(original, 3) {
+			add(c)
+		}
+	}
 	for _, c := range all {
 		add(c)
 	}
-	if longest > 0 {
-		for _, c := range d.Lookup(raw[:longest], prev) {
+	if longest > 0 && len(out) < limit {
+		partial, _ := d.matches(raw[:longest], prev, false, limit)
+		for _, c := range partial {
 			if c.class < 2 {
 				if raw[longest] == '\'' {
 					c.Consumed++
@@ -300,7 +333,7 @@ func (d Decoder) Decode(raw, prev string) []Candidate {
 		}
 	}
 	if len(out) == 0 {
-		add(Candidate{Text: raw, Consumed: len(raw), Generation: d.Generation, BaseID: -1, PersonalID: -1})
+		add(Candidate{Text: original, Consumed: len(raw), Generation: d.Generation, BaseID: -1, PersonalID: -1})
 	}
-	return out
+	return out[:min(limit, len(out))]
 }
