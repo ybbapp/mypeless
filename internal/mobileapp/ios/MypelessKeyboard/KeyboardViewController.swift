@@ -1,6 +1,5 @@
 import CryptoKit
 import UIKit
-import UniformTypeIdentifiers
 import WebKit
 
 enum Palette {
@@ -274,6 +273,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     // Clipboard quick-paste state
     private var clipState: TopStripView.ClipboardDisplay = .none
     private var clipChangeCount: Int?
+    private var lastProbedClipCount: Int?
     private var cachedClipPreviewText: String?
     private let dismissedClipDefaultsKey = "mypeless.ime.dismissedClipChangeCount"
 
@@ -288,10 +288,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = Palette.canvas
-        pasteConfiguration = UIPasteConfiguration(acceptableTypeIdentifiers: [
-            UTType.utf8PlainText.identifier,
-            UTType.plainText.identifier
-        ])
 
         keyboardHeight = view.heightAnchor.constraint(equalToConstant: 262)
         keyboardHeight.priority = UILayoutPriority(999)
@@ -304,13 +300,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         grid.onTrackpadChanged = { [weak self] active in self?.handleTrackpadChanged(active) }
         grid.onMoveCursor = { [weak self] dir in self?.moveCursor(by: dir) ?? false }
 
-        topStrip.attachPasteTarget(self)
         topStrip.onToggleDrawer = { [weak self] in self?.toggleDrawer() }
         topStrip.onStartVoice = { [weak self] in self?.startVoice() }
         topStrip.onPolish = { [weak self] in self?.polish() }
         topStrip.onExitVoice = { [weak self] in self?.reject() }
         topStrip.onToggleVoiceHosts = { [weak self] in self?.toggleDrawerInVoice() }
-        topStrip.onPastePreview = { [weak self] in self?.pasteCachedPreview() }
+        topStrip.onPasteClipboard = { [weak self] in self?.pasteFromTopStrip() }
         topStrip.onDismissClipboard = { [weak self] in self?.dismissClipboard() }
         topStrip.onReturnFromSuggestions = { [weak self] in self?.returnToIdleToolbar() }
         topStrip.candidateBar.send = { [weak self] event in self?.handle(event) }
@@ -338,8 +333,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
 
         drawerPanel.isHidden = true
-        drawerPanel.attachPasteTarget(self)
         drawerPanel.onSelectHost = { [weak self] idx in self?.selectHost(idx) }
+        drawerPanel.onPaste = { [weak self] in self?.pasteFromDrawer() }
         drawerPanel.onPolish = { [weak self] in self?.polishFromDrawer() }
         drawerPanel.onDismissKeyboard = { [weak self] in self?.hideKeyboard() }
         drawerPanel.onOpenSettings = { [weak self] in self?.openSettingsPage() }
@@ -613,7 +608,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         routes = []
         choice = nil
         hosts = []
-        cachedClipPreviewText = nil
+        lastProbedClipCount = nil
+        clearClipboardDisplay()
         super.viewWillDisappear(animated)
     }
 
@@ -694,9 +690,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         topStrip.englishSuggestions.cancel()
         topStrip.setVoiceEnabled(!secure)
         if secure {
-            clipState = .none
-            cachedClipPreviewText = nil
-            topStrip.setClipboard(.none)
+            clearClipboardDisplay()
         }
         updateHeights()
         syncTopStripMode()
@@ -837,6 +831,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             resetTyping()
         }
         guard phase == .idle, !showingVoice else { return }
+        if now > selfEditUntil && !session.composing && !secure && hasFullAccess {
+            let count = UIPasteboard.general.changeCount
+            if count != lastProbedClipCount && count != lastDismissedClipCount {
+                probeClipboard()
+            }
+        }
         grid.refresh()
         if !isSelectionOnly || now > selfEditUntil {
             updateEnglishSuggestions()
@@ -985,7 +985,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         syncTopStripMode()
     }
 
-    // MARK: - Clipboard Quick-Paste (iOS 16+ Zero-Popup Dual-Mode)
+    // MARK: - Clipboard Quick-Paste (Native Capsule, Zero-Popup Default + Opt-In Preview)
 
     private var lastDismissedClipCount: Int {
         get { sharedDefaults.integer(forKey: dismissedClipDefaultsKey) }
@@ -1009,99 +1009,130 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         return IMEStore.load("prefs")?["clipboardPreview"] as? Bool == true
     }
 
+    private func clearClipboardDisplay() {
+        clipState = .none
+        clipChangeCount = nil
+        cachedClipPreviewText = nil
+        topStrip.setClipboard(.none)
+    }
+
     private func probeClipboard() {
         guard !secure, hasFullAccess else {
-            clipState = .none
-            cachedClipPreviewText = nil
-            topStrip.setClipboard(.none)
+            clearClipboardDisplay()
             syncTopStripMode()
             return
         }
         let pb = UIPasteboard.general
         let count = pb.changeCount
+        lastProbedClipCount = count
         guard count != 0, count != lastDismissedClipCount, pb.hasStrings else {
-            clipState = .none
-            cachedClipPreviewText = nil
-            topStrip.setClipboard(.none)
+            clearClipboardDisplay()
             syncTopStripMode()
             return
         }
         clipChangeCount = count
         if clipboardPreviewEnabled {
-            // Mode 2 (opt-in): read snippet once; if denied/nil, mark dismissed immediately so we never spam prompts.
+            // Opt-in preview mode: read snippet once; if denied/empty, mark dismissed so we never spam prompts.
             guard let raw = pb.string else {
                 lastDismissedClipCount = count
-                clipState = .none
-                cachedClipPreviewText = nil
-                topStrip.setClipboard(.none)
+                clearClipboardDisplay()
                 syncTopStripMode()
                 return
             }
             let capped = Self.capUTF8(raw, maxBytes: 64 * 1024)
-            let cleaned = capped.replacingOccurrences(of: "\r\n", with: " ")
-                .replacingOccurrences(of: "\n", with: " ")
-                .replacingOccurrences(of: "\r", with: " ")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleaned.isEmpty else {
+            guard let snippet = Self.makeClipboardSnippet(capped, maxChars: 14) else {
                 lastDismissedClipCount = count
-                clipState = .none
-                cachedClipPreviewText = nil
-                topStrip.setClipboard(.none)
+                clearClipboardDisplay()
                 syncTopStripMode()
                 return
             }
             cachedClipPreviewText = capped
-            let snippet = cleaned.count > 16 ? String(cleaned.prefix(16)) + "…" : cleaned
             clipState = .preview(snippet: snippet)
             topStrip.setClipboard(clipState)
             syncTopStripMode()
             return
         }
 
-        // Mode 1 (default, 100% zero system alert): UIPasteControl + silent detectPatterns tag.
+        // Default mode (zero system paste alert on appear): native capsule + silent detectPatterns tag.
         cachedClipPreviewText = nil
-        clipState = .pasteControl(tag: nil)
+        clipState = .hint(label: "粘贴剪贴板")
         topStrip.setClipboard(clipState)
         syncTopStripMode()
 
         let expectedCount = count
-        let keyPaths: Set<PartialKeyPath<UIPasteboard.DetectedValues>> = [\.probableWebURL, \.number]
+        let keyPaths: Set<PartialKeyPath<UIPasteboard.DetectedValues>> = [
+            \.probableWebURL, \.emailAddresses, \.phoneNumbers, \.number
+        ]
         pb.detectPatterns(for: keyPaths) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self, self.visible, !self.secure,
                       self.clipChangeCount == expectedCount,
-                      case .pasteControl = self.clipState else { return }
+                      case .hint = self.clipState else { return }
                 if case .success(let patterns) = result {
-                    let tag: String? = patterns.contains(\.probableWebURL) ? "网址"
-                        : patterns.contains(\.number) ? "数字" : nil
-                    if let tag {
-                        self.clipState = .pasteControl(tag: tag)
-                        self.topStrip.setClipboard(self.clipState)
+                    let label: String
+                    if patterns.contains(\.probableWebURL) {
+                        label = "粘贴网址"
+                    } else if patterns.contains(\.emailAddresses) {
+                        label = "粘贴邮箱"
+                    } else if patterns.contains(\.phoneNumbers) {
+                        label = "粘贴号码"
+                    } else if patterns.contains(\.number) {
+                        label = "粘贴数字"
+                    } else {
+                        label = "粘贴剪贴板"
+                    }
+                    let next: TopStripView.ClipboardDisplay = .hint(label: label)
+                    if self.clipState != next {
+                        self.clipState = next
+                        self.topStrip.setClipboard(next)
                     }
                 }
             }
         }
     }
 
-    override func paste(itemProviders: [NSItemProvider]) {
-        guard visible, !secure else { return }
-        guard let provider = itemProviders.first(where: { $0.canLoadObject(ofClass: NSString.self) }) else { return }
-        provider.loadObject(ofClass: NSString.self) { [weak self] object, _ in
-            guard let text = object as? String, !text.isEmpty else { return }
-            let safeText = Self.capUTF8(text, maxBytes: 64 * 1024)
-            DispatchQueue.main.async {
-                guard let self, self.visible, !self.secure else { return }
-                self.insertPastedText(safeText)
-            }
-        }
-    }
-
-    private func pasteCachedPreview() {
-        guard visible, !secure, let text = cachedClipPreviewText, !text.isEmpty else {
+    private func pasteFromTopStrip() {
+        guard visible, !secure, hasFullAccess else {
             dismissClipboard()
             return
         }
-        insertPastedText(text)
+        if case .preview = clipState, let text = cachedClipPreviewText, !text.isEmpty {
+            insertPastedText(text)
+            return
+        }
+        guard let raw = UIPasteboard.general.string else {
+            dismissClipboard()
+            return
+        }
+        let safeText = Self.capUTF8(raw, maxBytes: 64 * 1024)
+        guard !safeText.isEmpty else {
+            dismissClipboard()
+            return
+        }
+        insertPastedText(safeText)
+    }
+
+    private func pasteFromDrawer() {
+        guard visible, !secure else { return }
+        guard hasFullAccess else {
+            drawerPanel.showBanner("开启完全访问后即可一键粘贴")
+            return
+        }
+        let pb = UIPasteboard.general
+        guard pb.hasStrings else {
+            drawerPanel.showBanner("剪贴板暂无可粘贴文字")
+            return
+        }
+        guard let raw = pb.string else {
+            drawerPanel.showBanner("未获取剪贴板权限，请允许粘贴")
+            return
+        }
+        let safeText = Self.capUTF8(raw, maxBytes: 64 * 1024)
+        guard !safeText.isEmpty else {
+            drawerPanel.showBanner("剪贴板暂无可粘贴文字")
+            return
+        }
+        insertPastedText(safeText)
     }
 
     private func insertPastedText(_ text: String) {
@@ -1111,30 +1142,50 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.14
         textDocumentProxy.insertText(text)
         UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
-        lastDismissedClipCount = UIPasteboard.general.changeCount
-        clipState = .none
-        cachedClipPreviewText = nil
-        topStrip.setClipboard(.none)
+        let latestCount = UIPasteboard.general.changeCount
+        lastDismissedClipCount = latestCount
+        lastProbedClipCount = latestCount
+        clearClipboardDisplay()
         rememberDocument()
+        updateEnglishSuggestions()
         updatePolish()
         syncTopStripMode()
     }
 
     private func dismissClipboard() {
-        if let count = clipChangeCount {
-            lastDismissedClipCount = count
-        } else {
-            lastDismissedClipCount = UIPasteboard.general.changeCount
-        }
-        clipState = .none
-        cachedClipPreviewText = nil
-        topStrip.setClipboard(.none)
+        let dismissed = clipChangeCount ?? UIPasteboard.general.changeCount
+        lastDismissedClipCount = dismissed
+        lastProbedClipCount = dismissed
+        clearClipboardDisplay()
         syncTopStripMode()
     }
 
     private func dismissClipboardOnTyping() {
         guard clipState != .none else { return }
         dismissClipboard()
+    }
+
+    private static func makeClipboardSnippet(_ text: String, maxChars: Int = 14) -> String? {
+        var result = ""
+        result.reserveCapacity(maxChars + 1)
+        var pendingSpace = false
+        var count = 0
+        for ch in text {
+            if ch.isWhitespace || ch.isNewline {
+                if count > 0 { pendingSpace = true }
+                continue
+            }
+            if pendingSpace {
+                if count >= maxChars { return result + "…" }
+                result.append(" ")
+                count += 1
+                pendingSpace = false
+            }
+            if count >= maxChars { return result + "…" }
+            result.append(ch)
+            count += 1
+        }
+        return result.isEmpty ? nil : result
     }
 
     private static func capUTF8(_ text: String, maxBytes: Int) -> String {
