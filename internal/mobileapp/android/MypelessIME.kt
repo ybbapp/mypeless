@@ -1,9 +1,14 @@
 package dev.mygo
 
 import android.Manifest
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.inputmethodservice.InputMethodService
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -11,10 +16,11 @@ import android.text.InputType
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InputConnection
-import android.inputmethodservice.InputMethodService
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -22,26 +28,38 @@ import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
 class MypelessIME : InputMethodService() {
+    companion object {
+        private const val CLIP_TTL_MS = 5 * 60 * 1000L
+        private const val CLIP_MAX_CHARS = 65536
+        private const val EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
+    }
+
     internal val input: PinyinInput = PinyinInput(this) {
         if (::keyboard.isInitialized) {
-            if (voiceVisible || hostsVisible) keyboard.candidates.visibility = View.GONE
-            else keyboard.renderCandidates()
+            syncCandidateAndTopStrip()
         }
     }
+
     private val main = Handler(Looper.getMainLooper())
     private val probes = Executors.newFixedThreadPool(8)
     private val prefs by lazy { getSharedPreferences("mypeless_ime_config", MODE_PRIVATE) }
+    private val clipboard by lazy { getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager }
+
     private lateinit var keyboard: IMEKeyboard
-    private lateinit var hostButton: TextView
     private lateinit var preview: TextView
     private lateinit var scroll: ScrollView
+
     private var choice = ""
     private var routes = listOf<ComputeRoute>()
     private var online = listOf<ComputeRoute>()
     private var pending = 0
     @Volatile private var scan = 0
-    private var hostsVisible = false
+
+    private var drawerVisible = false
     private var voiceVisible = false
+    private var candidateExpanded = false
+    private var voiceStatusText = ""
+
     private var generation = 0
     private var recording: IMERecording? = null
     private var busy = false
@@ -54,6 +72,29 @@ class MypelessIME : InputMethodService() {
     private var selected = false
     private var activeRoute: ComputeRoute? = null
 
+    // Clipboard quick-paste state (anti-Android 12+ repeated Toast + Android 13 EXTRA_IS_SENSITIVE masking)
+    private var syntheticClipSeq = 0L
+    private var lastHandledClipKey = 0L
+    private var cachedClipKey = 0L
+    private var cachedClipTimeMs = 0L
+    private var cachedClipText: String? = null
+    private var cachedClipSensitive = false
+    private var clipPromptLabel: String? = null
+    private var clipPromptKey = 0L
+
+    private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
+        syntheticClipSeq++
+        if (::keyboard.isInitialized && !input.session.secure) {
+            inspectClipboardForPrompt()
+            refreshTopStrip()
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        runCatching { clipboard?.addPrimaryClipChangedListener(clipListener) }
+    }
+
     override fun onCreateInputView(): View {
         keyboard = IMEKeyboard(this)
         return keyboard
@@ -62,13 +103,30 @@ class MypelessIME : InputMethodService() {
     override fun onStartInput(info: EditorInfo, restarting: Boolean) {
         super.onStartInput(info, restarting)
         clearSession()
-        input.start(info, password(info))
+        val isSecure = password(info)
+        if (isSecure) {
+            clearSensitiveClipCache()
+        }
+        input.start(info, isSecure)
     }
 
-    override fun onUpdateSelection(oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int,
-                                   candidatesStart: Int, candidatesEnd: Int) {
+    override fun onUpdateSelection(
+        oldSelStart: Int,
+        oldSelEnd: Int,
+        newSelStart: Int,
+        newSelEnd: Int,
+        candidatesStart: Int,
+        candidatesEnd: Int
+    ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         input.selection(newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        if (::keyboard.isInitialized && !keyboard.isTrackpadActive) {
+            if (candidateExpanded && !input.session.composing) {
+                setCandidateExpanded(false)
+            } else if (!voiceVisible && !drawerVisible) {
+                refreshTopStrip()
+            }
+        }
     }
 
     override fun onFinishInput() {
@@ -79,22 +137,36 @@ class MypelessIME : InputMethodService() {
 
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        candidateExpanded = false
+        drawerVisible = false
+        voiceVisible = false
         keyboard.reset(info)
+        keyboard.setSecureCollapsed(input.session.secure)
         choice = prefs.getString("keyboardChoice", "").orEmpty()
+        if (input.session.secure) {
+            clearSensitiveClipCache()
+        } else {
+            inspectClipboardForPrompt()
+        }
         discover()
-        typing()
+        returnToTyping()
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
         scan++
         input.cancel()
         clearSession()
-        if (::keyboard.isInitialized) keyboard.clearBody()
+        candidateExpanded = false
+        drawerVisible = false
+        voiceVisible = false
+        if (::keyboard.isInitialized) keyboard.stopAllRepeats()
         super.onFinishInputView(finishingInput)
     }
 
     override fun onDestroy() {
         scan++
+        runCatching { clipboard?.removePrimaryClipChangedListener(clipListener) }
+        clearSensitiveClipCache()
         clearSession()
         input.destroy()
         probes.shutdownNow()
@@ -130,8 +202,10 @@ class MypelessIME : InputMethodService() {
                     if (ticket != scan) return@post
                     pending--
                     if (ok) online = (online + route).sortedBy { it.latency }.distinctBy { it.id }
-                    updateHostButton()
-                    if (hostsVisible) hostList()
+                    if (::keyboard.isInitialized) {
+                        if (drawerVisible) renderDrawer()
+                        refreshTopStrip()
+                    }
                 }
             }
         }
@@ -139,13 +213,13 @@ class MypelessIME : InputMethodService() {
 
     private fun target() = online.firstOrNull { choice.isEmpty() || it.id == choice }
 
-    private fun hostTitle(): String {
+    private fun hostShortTitle(): String {
         val route = activeRoute ?: target()
         val name = routes.firstOrNull { it.id == choice }?.name
         return when {
-            route != null -> (if (choice.isEmpty()) "自动 · " else "") + route.name + " ▾"
+            route != null -> route.name + " ▾"
             routes.isEmpty() -> "配对电脑 ▾"
-            pending > 0 -> "查找电脑中…"
+            pending > 0 -> "探测中…"
             else -> (name ?: "电脑") + "离线 ▾"
         }
     }
@@ -158,76 +232,458 @@ class MypelessIME : InputMethodService() {
         }
     }
 
-    private fun updateHostButton() {
-        if (!::hostButton.isInitialized) return
-        hostButton.text = hostTitle()
-        hostButton.setCompoundDrawables(keyboard.dotDrawable(hostStatusColor()), null, null, null)
+    // ---- Clipboard quick-paste (zero repeated Android 12+ Toasts, Android 13+ sensitive masking) ----
+
+    private fun clearSensitiveClipCache() {
+        cachedClipText = null
+        cachedClipSensitive = false
+        clipPromptLabel = null
+        clipPromptKey = 0L
     }
 
-    private fun toolbar() = with(keyboard) {
-        toolbar.removeAllViews()
-        val hostEnabled = !busy && result.isEmpty()
-        hostButton = toolbarButton(hostTitle(), 2.65f, pill = true, enabled = hostEnabled) {
-            if (hostsVisible) typing() else if (!busy && result.isEmpty()) hostList()
-        }.apply {
-            gravity = Gravity.CENTER_VERTICAL or Gravity.START
-            setPadding(dp(12), 0, dp(10), 0)
-            compoundDrawablePadding = dp(7)
-            setCompoundDrawables(dotDrawable(hostStatusColor()), null, null, null)
+    private fun clipDescriptionTimestamp(desc: ClipDescription): Long {
+        val ts = if (Build.VERSION.SDK_INT >= 26) desc.timestamp else 0L
+        return if (ts > 0L) ts else syntheticClipSeq
+    }
+
+    private fun isSensitiveClip(desc: ClipDescription): Boolean {
+        return desc.extras?.getBoolean(EXTRA_IS_SENSITIVE, false) == true
+    }
+
+    private fun inspectClipboardForPrompt() {
+        if (input.session.secure) {
+            clearSensitiveClipCache()
+            return
         }
-        val returnToKeyboard = voiceVisible || hostsVisible
-        toolbarButton(if (returnToKeyboard) "键盘" else "粘贴", 1.05f,
-            tintText = if (returnToKeyboard) accentText else ink) {
-            if (returnToKeyboard) typing()
-            else input.settle { currentInputConnection?.performContextMenuAction(android.R.id.paste) }
+        val cm = clipboard ?: return
+        val desc = runCatching { cm.primaryClipDescription }.getOrNull() ?: run {
+            clipPromptLabel = null
+            return
         }
-        toolbarButton("润色", 1.05f, enabled = !busy && !input.session.secure) { submit(true) }
-        val voiceEnabled = !input.session.secure && (listening || !busy && result.isEmpty())
-        toolbarButton(if (listening) "停止" else "语音", 1.25f,
-            highlighted = !listening, dangerTone = listening, enabled = voiceEnabled) {
-            if (listening) stop() else submit(false)
+        val hasTextMime = (0 until desc.mimeTypeCount).any { idx ->
+            val mime = desc.getMimeType(idx)
+            mime.startsWith("text/") || mime == ClipDescription.MIMETYPE_TEXT_PLAIN || mime == ClipDescription.MIMETYPE_TEXT_HTML
+        }
+        if (!hasTextMime) {
+            clipPromptLabel = null
+            return
+        }
+        val key = clipDescriptionTimestamp(desc)
+        if (key == 0L || key == lastHandledClipKey) {
+            clipPromptLabel = null
+            return
+        }
+        val now = System.currentTimeMillis()
+        // Enforce 5-minute TTL using description timestamp when available
+        val realTimestamp = if (Build.VERSION.SDK_INT >= 26) desc.timestamp else 0L
+        if (realTimestamp > 0L && now - realTimestamp > CLIP_TTL_MS) {
+            clipPromptLabel = null
+            return
+        }
+
+        // Android 13+ sensitive content (passwords / OTP): NEVER read or show plaintext before user taps!
+        if (isSensitiveClip(desc)) {
+            cachedClipKey = key
+            cachedClipTimeMs = if (realTimestamp > 0L) realTimestamp else now
+            cachedClipText = null
+            cachedClipSensitive = true
+            clipPromptKey = key
+            clipPromptLabel = "🔒 粘贴敏感内容"
+            return
+        }
+
+        // Reuse in-memory cache for the same timestamp so switching fields never re-reads primaryClip (zero extra Toast!)
+        if (cachedClipKey == key && !cachedClipSensitive && !cachedClipText.isNullOrEmpty()) {
+            if (now - cachedClipTimeMs <= CLIP_TTL_MS) {
+                clipPromptKey = key
+                clipPromptLabel = formatClipSummary(cachedClipText!!)
+                return
+            } else {
+                clipPromptLabel = null
+                return
+            }
+        }
+
+        // Read primaryClip ONCE for this new timestamp
+        val text = runCatching {
+            val clip = cm.primaryClip ?: return@runCatching null
+            if (clip.itemCount <= 0) return@runCatching null
+            clip.getItemAt(0)?.coerceToText(this)?.toString()?.take(CLIP_MAX_CHARS)
+        }.getOrNull()
+
+        if (text.isNullOrBlank()) {
+            lastHandledClipKey = key
+            clipPromptLabel = null
+            return
+        }
+        cachedClipKey = key
+        cachedClipTimeMs = if (realTimestamp > 0L) realTimestamp else now
+        cachedClipText = text
+        cachedClipSensitive = false
+        clipPromptKey = key
+        clipPromptLabel = formatClipSummary(text)
+    }
+
+    private fun formatClipSummary(raw: String): String {
+        val compact = raw.trim().replace(Regex("\\s+"), " ")
+        val summary = if (compact.length > 16) compact.take(16) + "…" else compact
+        return "📋 $summary"
+    }
+
+    internal fun pasteQuickClipboard() {
+        val key = clipPromptKey
+        if (input.session.secure) {
+            clearSensitiveClipCache()
+            refreshTopStrip()
+            return
+        }
+        val textToPaste = if (cachedClipSensitive) {
+            // Read sensitive clipboard ONLY on explicit user tap, then wipe immediately
+            val fresh = runCatching {
+                val clip = clipboard?.primaryClip ?: return@runCatching null
+                if (clip.itemCount <= 0) return@runCatching null
+                clip.getItemAt(0)?.coerceToText(this)?.toString()?.take(CLIP_MAX_CHARS)
+            }.getOrNull()
+            clearSensitiveClipCache()
+            fresh
+        } else {
+            val cached = cachedClipText
+            cachedClipText = null
+            cached
+        }
+        if (key != 0L) lastHandledClipKey = key
+        clipPromptLabel = null
+        clipPromptKey = 0L
+        if (!textToPaste.isNullOrEmpty()) {
+            input.settle {
+                currentInputConnection?.commitText(textToPaste, 1)
+                refreshTopStrip()
+            }
+        } else {
+            refreshTopStrip()
         }
     }
 
-    private fun typing() {
+    internal fun dismissQuickClipboard() {
+        if (clipPromptKey != 0L) lastHandledClipKey = clipPromptKey
+        clearSensitiveClipCache()
+        refreshTopStrip()
+    }
+
+    private fun pasteFromDrawer() {
+        if (input.session.secure) return
+        val text = runCatching {
+            val clip = clipboard?.primaryClip ?: return@runCatching null
+            if (clip.itemCount <= 0) return@runCatching null
+            clip.getItemAt(0)?.coerceToText(this)?.toString()?.take(CLIP_MAX_CHARS)
+        }.getOrNull()
+        returnToTyping()
+        input.settle {
+            val ic = currentInputConnection
+            if (!text.isNullOrEmpty() && ic != null) {
+                ic.commitText(text, 1)
+            } else {
+                ic?.performContextMenuAction(android.R.id.paste)
+            }
+        }
+    }
+
+    // ---- Spacebar Trackpad cursor movement with focus-escape protection ----
+
+    internal fun onTrackpadStateChanged(active: Boolean) {
+        input.setTrackpadActive(active)
+        if (active) {
+            dismissQuickClipboard()
+            keyboard.topStrip.showTrackpad()
+        } else {
+            refreshTopStrip()
+        }
+    }
+
+    internal fun moveCursorByDpad(dir: Int): Boolean {
+        val ic = currentInputConnection ?: return false
+        if (dir < 0) {
+            val beforeText = ic.getTextBeforeCursor(1, 0)
+            if (beforeText.isNullOrEmpty()) {
+                val extracted = runCatching { ic.getExtractedText(ExtractedTextRequest(), 0) }.getOrNull()
+                if (extracted == null || extracted.selectionStart <= 0) {
+                    return false // At text start: prevent DPAD_LEFT from escaping focus to host UI buttons!
+                }
+            }
+            sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_LEFT)
+            return true
+        } else if (dir > 0) {
+            val afterText = ic.getTextAfterCursor(1, 0)
+            if (afterText.isNullOrEmpty()) {
+                val extracted = runCatching { ic.getExtractedText(ExtractedTextRequest(), 0) }.getOrNull()
+                if (extracted == null || extracted.text == null || extracted.selectionEnd >= extracted.text.length) {
+                    return false // At text end: prevent DPAD_RIGHT from escaping focus!
+                }
+            }
+            sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_RIGHT)
+            return true
+        }
+        return false
+    }
+
+    // ---- TopStrip / CandidateGrid / Drawer / Voice coordination ----
+
+    internal fun onUserTypingKey() {
+        if (clipPromptLabel != null) {
+            dismissQuickClipboard()
+        }
+    }
+
+    internal fun onCandidatePicked(item: Candidate) {
+        val wasExpanded = candidateExpanded
+        input.choose(item)
+        if (wasExpanded) {
+            setCandidateExpanded(false)
+        }
+    }
+
+    internal fun onDismissSuggestionsOrDrawer() {
+        input.dismissSuggestions()
+        refreshTopStrip()
+    }
+
+    internal fun setCandidateExpanded(expanded: Boolean) {
+        if (expanded && !input.session.composing && input.session.allChoices.isEmpty()) return
+        candidateExpanded = expanded
+        if (expanded) {
+            drawerVisible = false
+            voiceVisible = false
+            keyboard.setBodyMode(BodyMode.CANDIDATE_GRID)
+            input.requestExpandedChoices()
+        } else if (!drawerVisible && !voiceVisible) {
+            keyboard.setBodyMode(BodyMode.TYPING)
+        }
+        syncCandidateAndTopStrip()
+    }
+
+    internal fun toggleDrawer() {
+        if (drawerVisible) {
+            returnToTyping()
+        } else {
+            openDrawer()
+        }
+    }
+
+    private fun openDrawer() {
+        candidateExpanded = false
+        voiceVisible = false
+        drawerVisible = true
+        keyboard.setBodyMode(BodyMode.DRAWER)
+        renderDrawer()
+        refreshTopStrip()
+    }
+
+    internal fun returnToTyping() {
         if (input.session.voice) input.cancel()
         clearSession()
-        hostsVisible = false
+        candidateExpanded = false
+        drawerVisible = false
         voiceVisible = false
-        toolbar()
-        keyboard.typing()
+        keyboard.setSecureCollapsed(input.session.secure)
+        keyboard.refreshSurfaceInPlace()
+        keyboard.setBodyMode(BodyMode.TYPING)
+        refreshTopStrip()
     }
 
-    private fun choose(id: String) {
+    internal fun triggerVoice() {
+        submit(polish = false)
+    }
+
+    internal fun triggerPolish() {
+        submit(polish = true)
+    }
+
+    private fun canShowInlinePolish(): Boolean {
+        if (input.session.secure || busy) return false
+        if (activeRoute == null && target() == null) return false
+        val ic = currentInputConnection ?: return false
+        val sel = runCatching { ic.getSelectedText(0) }.getOrNull()
+        if (!sel.isNullOrBlank()) return true
+        val prev = runCatching { ic.getTextBeforeCursor(64, 0) }.getOrNull()
+        return !prev.isNullOrBlank()
+    }
+
+    private fun syncCandidateAndTopStrip() {
+        val session = input.session
+        if (candidateExpanded) {
+            val items = session.allChoices
+            if (!session.composing && items.isEmpty()) {
+                candidateExpanded = false
+                if (!drawerVisible && !voiceVisible) {
+                    keyboard.setBodyMode(BodyMode.TYPING)
+                }
+            } else {
+                keyboard.candidateGrid.render(
+                    items = items,
+                    composing = session.composing,
+                    scrollKey = "${session.generation}:${session.composing}"
+                )
+            }
+        }
+        refreshTopStrip()
+    }
+
+    internal fun refreshTopStrip() {
+        if (!::keyboard.isInitialized) return
+        val session = input.session
+        keyboard.setSecureCollapsed(session.secure)
+        if (session.secure) return
+
+        // Priority 1: Trackpad
+        if (keyboard.isTrackpadActive) {
+            keyboard.topStrip.showTrackpad()
+            return
+        }
+
+        // Priority 2: Voice dictation / AI polish
+        if (voiceVisible) {
+            val dotColor = when {
+                listening -> keyboard.danger
+                busy -> keyboard.accentText
+                result.isNotEmpty() -> keyboard.statusOnline
+                else -> keyboard.statusOffline
+            }
+            keyboard.topStrip.showVoice(
+                statusText = voiceStatusText.ifEmpty { "语音输入" },
+                dotColor = dotColor,
+                listening = listening,
+                hostTitle = hostShortTitle(),
+                onStop = { stop() },
+                onHost = { openDrawer() }
+            )
+            return
+        }
+
+        // Priority 3a: Expanded candidate panel
+        if (candidateExpanded) {
+            val header = if (session.composing) session.preview else "联想候选"
+            keyboard.topStrip.showExpandedHeader(header)
+            return
+        }
+
+        // Priority 3b: Chinese composing candidates
+        if (!drawerVisible && keyboard.isLettersPage && session.chinese && session.composing) {
+            keyboard.topStrip.showCandidates(
+                items = session.allChoices,
+                composing = true,
+                previewText = session.preview,
+                barOnly = input.isBarOnly,
+                showLeftDrawerBtn = false,
+                scrollResetKey = "zh:${session.generation}",
+                isEnglishMode = false,
+                allowExpand = true
+            )
+            return
+        }
+
+        // Priority 4: Chinese post-commit associations OR English suggestions
+        if (!drawerVisible && keyboard.isLettersPage) {
+            if (session.chinese && session.allChoices.isNotEmpty()) {
+                keyboard.topStrip.showCandidates(
+                    items = session.allChoices,
+                    composing = false,
+                    previewText = "",
+                    barOnly = false,
+                    showLeftDrawerBtn = true,
+                    scrollResetKey = "assoc:${session.generation}",
+                    isEnglishMode = false,
+                    allowExpand = true
+                )
+                return
+            }
+            if (!session.chinese && input.englishSuggestions.isNotEmpty()) {
+                keyboard.topStrip.showCandidates(
+                    items = input.englishSuggestions,
+                    composing = false,
+                    previewText = "",
+                    barOnly = false,
+                    showLeftDrawerBtn = true,
+                    scrollResetKey = "en:${input.englishSuggestions.firstOrNull()?.generation ?: 0L}",
+                    isEnglishMode = true,
+                    allowExpand = false
+                )
+                return
+            }
+        }
+
+        // Priority 5 & 6: Clipboard quick-paste capsule OR minimal idle toolbar
+        keyboard.topStrip.showIdle(
+            drawerOpen = drawerVisible,
+            statusDotColor = hostStatusColor(),
+            clipLabel = clipPromptLabel,
+            canPolish = canShowInlinePolish()
+        )
+    }
+
+    // ---- Quick Drawer Panel (host switching, paste, AI polish, hide keyboard, settings) ----
+
+    private fun chooseHost(id: String) {
         choice = id
         prefs.edit().putString("keyboardChoice", id).apply()
-        typing()
+        returnToTyping()
     }
 
-    private fun hostList() {
-        keyboard.candidates.visibility = View.GONE
-        hostsVisible = true
-        voiceVisible = false
-        toolbar()
+    private fun openMainAppSettings() {
+        val deepLink = Intent(Intent.ACTION_VIEW, Uri.parse("mypeless-remote://keyboard-settings"))
+            .setPackage(packageName)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val launched = runCatching { startActivity(deepLink) }.isSuccess
+        if (!launched) {
+            val launch = packageManager.getLaunchIntentForPackage(packageName)
+                ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (launch != null) runCatching { startActivity(launch) }
+        }
+    }
+
+    private fun renderDrawer() {
         with(keyboard) {
-            clearBody()
-            val header = row(height = toolbarHeight)
-            key(header, "自动 · 最低延迟", 2.2f, highlighted = choice.isEmpty()) { choose("") }
-            key(header, "刷新", 1f) {
-                discover()
-                hostList()
+            drawerPanel.removeAllViews()
+
+            // Top quick actions row (44dp)
+            val actions = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
             }
+            panelButton(actions, "粘贴") { pasteFromDrawer() }
+            panelButton(actions, "AI 润色") { submit(polish = true) }
+            panelButton(actions, "收起") { requestHideSelf(0) }
+            panelButton(actions, "设置") { openMainAppSettings() }
+            drawerPanel.addView(actions, LinearLayout.LayoutParams(-1, dp(if (landscape) 36 else 44)))
+
+            // Auto / Refresh bar
+            val controls = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(2), 0, dp(2))
+            }
+            panelButton(controls, "自动 · 局域网优先", weight = 2.4f, highlighted = choice.isEmpty()) {
+                chooseHost("")
+            }
+            panelButton(controls, "刷新", weight = 1f) {
+                discover()
+                renderDrawer()
+            }
+            drawerPanel.addView(controls, LinearLayout.LayoutParams(-1, dp(if (landscape) 34 else 40)))
+
+            // Scrollable paired hosts list
             val list = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                setPadding(dp(2), dp(4), dp(2), dp(2))
+                setPadding(dp(2), dp(2), dp(2), dp(2))
             }
-            body.addView(ScrollView(context).apply { addView(list) },
-                LinearLayout.LayoutParams(-1, 0, 1f))
+            drawerPanel.addView(
+                ScrollView(context).apply { addView(list) },
+                LinearLayout.LayoutParams(-1, 0, 1f)
+            )
             if (routes.isEmpty()) {
-                list.addView(label("请先在 Mypeless 中配对电脑").apply {
-                    textSize = 14f
+                list.addView(label("请先在 Mypeless 主 App 中配对电脑").apply {
+                    textSize = 13.5f
                     setTextColor(secondaryInk)
-                }, -1, unitHeight * 2)
+                }, -1, dp(72))
                 return
             }
             val offline = routes.distinctBy { it.id }.filter { host -> online.none { it.id == host.id } }
@@ -245,15 +701,15 @@ class MypelessIME : InputMethodService() {
                         vInsetDp = 3f,
                         border = if (isSelected) accent else cardBorder
                     )
-                    setPadding(dp(13), dp(6), dp(13), dp(6))
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
                     setOnClickListener {
                         performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        choose(host.id)
+                        chooseHost(host.id)
                     }
                 }
                 val title = label(host.name).apply {
                     gravity = Gravity.CENTER_VERTICAL or Gravity.START
-                    textSize = 14.5f
+                    textSize = 14f
                     typeface = mediumTypeface
                     setSingleLine()
                     ellipsize = TextUtils.TruncateAt.END
@@ -269,19 +725,22 @@ class MypelessIME : InputMethodService() {
                 }
                 val latency = label(statusText).apply {
                     gravity = Gravity.CENTER_VERTICAL or Gravity.END
-                    textSize = 12.5f
+                    textSize = 12f
                     typeface = mediumTypeface
                     setTextColor(dotColor)
                 }
                 item.addView(title, LinearLayout.LayoutParams(0, -2, 1f))
                 item.addView(ip, LinearLayout.LayoutParams(-2, -2))
                 item.addView(latency, LinearLayout.LayoutParams(-2, -2))
-                list.addView(item, -1, unitHeight)
+                list.addView(item, -1, dp(if (landscape) 38 else 44))
             }
         }
     }
 
-    private fun show(text: String) {
+    // ---- Voice dictation & AI polish panel (occupies fixed bodyHeight, zero jump) ----
+
+    private fun showVoicePreviewText(text: String) {
+        if (!::preview.isInitialized) return
         preview.text = text
         preview.setTextColor(if (text == "请说话…") keyboard.secondaryInk else keyboard.ink)
         val view = scroll
@@ -289,28 +748,14 @@ class MypelessIME : InputMethodService() {
     }
 
     private fun voice(message: String, text: String = result) {
-        hostsVisible = false
-        keyboard.candidates.visibility = View.GONE
+        drawerVisible = false
+        candidateExpanded = false
         voiceVisible = true
-        toolbar()
+        voiceStatusText = message
+        keyboard.setBodyMode(BodyMode.VOICE)
+        refreshTopStrip()
         with(keyboard) {
-            clearBody()
-            val statusColor = when {
-                listening -> danger
-                busy -> accentText
-                result.isNotEmpty() -> statusOnline
-                else -> statusOffline
-            }
-            val header = label(message).apply {
-                textSize = 13.5f
-                typeface = mediumTypeface
-                setTextColor(if (listening || busy) ink else secondaryInk)
-                gravity = Gravity.CENTER_VERTICAL or Gravity.START
-                setPadding(dp(10), 0, dp(10), 0)
-                compoundDrawablePadding = dp(7)
-                setCompoundDrawables(dotDrawable(statusColor), null, null, null)
-            }
-            body.addView(header, -1, dp(if (landscape) 28 else 34))
+            voicePanel.removeAllViews()
             preview = label("").apply {
                 gravity = Gravity.START
                 textSize = 15.5f
@@ -322,25 +767,29 @@ class MypelessIME : InputMethodService() {
                 background = cardDrawable(radiusDp = 12)
                 addView(preview)
             }
-            body.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f).apply {
-                setMargins(dp(4), dp(2), dp(4), dp(5))
+            voicePanel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f).apply {
+                setMargins(dp(2), dp(2), dp(2), dp(6))
             })
-            show(text)
-            val buttons = row()
-            key(buttons, "放弃") { typing() }
+            showVoicePreviewText(text)
+            val buttons = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            voicePanel.addView(buttons, LinearLayout.LayoutParams(-1, dp(if (landscape) 40 else 48)))
+            panelButton(buttons, "放弃") { returnToTyping() }
             when {
-                permissionNeeded -> key(buttons, "麦克风设置", 2f, highlighted = true) {
+                permissionNeeded -> panelButton(buttons, "麦克风设置", 2f, highlighted = true) {
                     val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
                     runCatching { startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
                         .onFailure { voice("请打开系统设置 → 应用 → Mypeless → 权限") }
                 }
-                listening -> key(buttons, "停止录音", 2f, dangerTone = true) { stop() }
-                busy -> key(buttons, "处理中…", 2f) {}.apply {
+                listening -> panelButton(buttons, "停止录音", 2f, dangerTone = true) { stop() }
+                busy -> panelButton(buttons, "处理中…", 2f) {}.apply {
                     isEnabled = false
                     alpha = 0.45f
                 }
-                result.isNotEmpty() -> key(buttons, if (replace) "替换原文" else "插入", 2f, highlighted = true) { insert() }
-                else -> key(buttons, "选择电脑", 2f, highlighted = true) { hostList() }
+                result.isNotEmpty() -> panelButton(buttons, if (replace) "替换原文" else "插入", 2f, highlighted = true) { insert() }
+                else -> panelButton(buttons, "选择电脑", 2f, highlighted = true) { openDrawer() }
             }
         }
     }
@@ -348,15 +797,17 @@ class MypelessIME : InputMethodService() {
     private fun stop() {
         listening = false
         recording?.stop()
-        voice("正在识别…", preview.text.toString())
+        voice("正在识别…", if (::preview.isInitialized) preview.text.toString() else result)
     }
 
     private fun password(info: EditorInfo): Boolean {
         val kind = info.inputType and (InputType.TYPE_MASK_CLASS or InputType.TYPE_MASK_VARIATION)
-        return kind in listOf(InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
+        return kind in listOf(
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
-            InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD)
+            InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        )
     }
 
     private fun submit(polish: Boolean) {
@@ -378,7 +829,7 @@ class MypelessIME : InputMethodService() {
             replace = polish || selected
             if (polish && before.isBlank()) return voice("请选中文字或把光标放在文字末尾")
         }
-        val input = result.ifEmpty { before }
+        val inputText = result.ifEmpty { before }
         val ticket = ++generation
         fun update(block: () -> Unit) {
             main.post { if (generation == ticket) block() }
@@ -386,22 +837,28 @@ class MypelessIME : InputMethodService() {
         activeRoute = route
         busy = true
         permissionNeeded = false
-        voice(if (polish) "正在润色…" else "正在连接麦克风…", if (polish) input else "")
+        voice(if (polish) "正在润色…" else "正在连接麦克风…", if (polish) inputText else "")
         val phone = mypelessDeviceName(this)
         val app = editor.packageName.orEmpty()
-        val delta: (String) -> Unit = { partial -> update { show(partial) } }
-        val capture = if (polish) null else IMERecording(route, app, phone,
+        val delta: (String) -> Unit = { partial -> update { showVoicePreviewText(partial) } }
+        val capture = if (polish) null else IMERecording(
+            route,
+            app,
+            phone,
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED,
-            started = { shared -> update {
-                listening = true
-                voice(if (shared) "共享麦克风 · 录音中" else "手机麦克风 · 录音中", "请说话…")
-            } },
-            preview = { partial -> update { if (listening) show(partial) } },
+            started = { shared ->
+                update {
+                    listening = true
+                    voice(if (shared) "共享麦克风 · 录音中" else "手机麦克风 · 录音中", "请说话…")
+                }
+            },
+            preview = { partial -> update { if (listening) showVoicePreviewText(partial) } },
             finishing = { update { if (listening) stop() } },
-            delta = delta)
+            delta = delta
+        )
         recording = capture
         thread {
-            val response = runCatching { capture?.run() ?: route.polish(input, app, phone, delta) }
+            val response = runCatching { capture?.run() ?: route.polish(inputText, app, phone, delta) }
             update {
                 recording = null
                 busy = false
@@ -413,11 +870,13 @@ class MypelessIME : InputMethodService() {
                 } else {
                     permissionNeeded = response.exceptionOrNull() is SecurityException
                     if (result.isEmpty()) activeRoute = null
-                    voice(when {
-                        permissionNeeded -> "请在权限中允许 Mypeless 使用麦克风"
-                        polish -> "润色失败，请检查电脑的 AI 设置"
-                        else -> "识别失败，请检查麦克风或电脑连接"
-                    })
+                    voice(
+                        when {
+                            permissionNeeded -> "请在权限中允许 Mypeless 使用麦克风"
+                            polish -> "润色失败，请检查电脑的 AI 设置"
+                            else -> "识别失败，请检查麦克风或电脑连接"
+                        }
+                    )
                 }
             }
         }
@@ -440,6 +899,6 @@ class MypelessIME : InputMethodService() {
         } finally {
             connection.endBatchEdit()
         }
-        typing()
+        returnToTyping()
     }
 }

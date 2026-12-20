@@ -21,20 +21,44 @@ internal fun compareUTF8(left: String, right: String): Int {
     return left.length - right.length
 }
 
-internal class PinyinPack(buffer: ByteBuffer, private val personal: Boolean) {
+internal class PinyinPack(
+    buffer: ByteBuffer,
+    private val personal: Boolean,
+    maxBytes: Int = if (personal) PERSONAL_LIMIT else BASE_LIMIT,
+    allowAnyRevision: Boolean = personal
+) {
     companion object {
         const val PERSONAL_LIMIT = 128 * 1024
-        private const val BASE_LIMIT = 8 * 1024 * 1024
+        const val BASE_LIMIT = 40 * 1024 * 1024
+        const val ENGLISH_LIMIT = 16 * 1024 * 1024
+        const val DOMAIN_LIMIT = 8 * 1024 * 1024
         private const val BLOCK = 256
 
-        fun map(channel: FileChannel, offset: Long, size: Long, personal: Boolean): PinyinPack {
-            require(size in 96L..(if (personal) PERSONAL_LIMIT else BASE_LIMIT).toLong())
+        fun map(
+            channel: FileChannel,
+            offset: Long,
+            size: Long,
+            personal: Boolean,
+            maxBytes: Int = if (personal) PERSONAL_LIMIT else BASE_LIMIT,
+            allowAnyRevision: Boolean = personal
+        ): PinyinPack {
+            require(size in 96L..maxBytes.toLong())
             require(offset >= 0 && offset <= channel.size() - size)
-            return PinyinPack(channel.map(FileChannel.MapMode.READ_ONLY, offset, size), personal)
+            return PinyinPack(
+                channel.map(FileChannel.MapMode.READ_ONLY, offset, size),
+                personal,
+                maxBytes,
+                allowAnyRevision
+            )
         }
 
-        fun open(file: File, personal: Boolean) = RandomAccessFile(file, "r").use {
-            map(it.channel, 0, it.length(), personal)
+        fun open(
+            file: File,
+            personal: Boolean,
+            maxBytes: Int = if (personal) PERSONAL_LIMIT else BASE_LIMIT,
+            allowAnyRevision: Boolean = personal
+        ) = RandomAccessFile(file, "r").use {
+            map(it.channel, 0, it.length(), personal, maxBytes, allowAnyRevision)
         }
     }
 
@@ -64,13 +88,13 @@ internal class PinyinPack(buffer: ByteBuffer, private val personal: Boolean) {
 
     init {
         val size = data.limit()
-        require(size in 96..(if (personal) PERSONAL_LIMIT else BASE_LIMIT))
+        require(size in 96..maxBytes)
         require(String(bytes(0, 4), Charsets.US_ASCII) == "MPY1" && short(4) == 1)
         require(byte(6) == (if (personal) 1 else 0) && byte(7) == 96 && uint(8) == 1L)
         require(uint(12) == size.toLong() && (40 until 64).all { byte(it) == 0 })
         require(96 + 24 * uint(24) + 32 * uint(28) + 8 * uint(32) + uint(36) == size.toLong())
         revision = data.getLong(16).toULong()
-        require(revision > 0uL && (personal || revision == 1uL))
+        require(revision > 0uL && (personal || allowAnyRevision || revision == 1uL))
         val hash = MessageDigest.getInstance("SHA-256")
         hash.update(bytes(0, 64))
         hash.update(ByteArray(32))

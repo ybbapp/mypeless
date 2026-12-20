@@ -1,5 +1,6 @@
 package dev.mygo
 
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -7,14 +8,178 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
-// Compile with Pinyin{Pack,Decoder,Session}.kt and IMEPackStore.kt, then pass the M1 testdata/ime directory.
+// Compile with Pinyin{Pack,Decoder,Session}.kt, AssocPack.kt, and IMEPackStore.kt, then pass the testdata/ime directory.
 private fun ByteArray.rehash(): ByteArray {
     fill(0, 64, 96)
     MessageDigest.getInstance("SHA-256").digest(this).copyInto(this, 64)
     return this
 }
 
+private fun ByteArray.rehashMpa1(): ByteArray {
+    fill(0, 32, 64)
+    MessageDigest.getInstance("SHA-256").digest(this).copyInto(this, 32)
+    return this
+}
+
 private fun rejected(block: () -> Unit) = check(runCatching(block).isFailure)
+
+private data class BuildWord(
+    val text: String,
+    val freq: Int,
+    val readings: List<Pair<String, String>>,
+    val pinned: Boolean = false,
+    val edges: List<Pair<String, Int>> = emptyList()
+)
+
+private fun buildMpy1(personal: Boolean, revision: Long, inputWords: List<BuildWord>): ByteArray {
+    val words = inputWords.sortedWith { a, b -> compareUTF8(a.text, b.text) }
+    val wordIndex = words.withIndex().associate { it.value.text to it.index }
+    val pool = ByteArrayOutputStream()
+    fun addPool(s: String): Pair<Int, Int> {
+        val bytes = s.encodeToByteArray()
+        val off = pool.size()
+        pool.write(bytes)
+        return off to bytes.size
+    }
+
+    data class WordRec(val off: Int, val len: Int, val flags: Int, val freq: Int, val edgeStart: Int, val edgeCount: Int, val bonus: Int)
+    data class ReadingRec(val wordId: Int, val fullOff: Int, val shortOff: Int, val fullLen: Int, val shortLen: Int, val full: String, val short: String)
+    data class EdgeRec(val targetId: Int, val weight: Int)
+
+    val wordRecs = ArrayList<WordRec>(words.size)
+    val readingRecs = ArrayList<ReadingRec>()
+    val edgeRecs = ArrayList<EdgeRec>()
+
+    for (w in words) {
+        val (off, len) = addPool(w.text)
+        val flags = if (personal && w.pinned) 1 else 0
+        val bonus = (if (personal) 256 else 0) + flags * 512
+        wordRecs.add(WordRec(off, len, flags, w.freq, 0, 0, bonus))
+    }
+    for ((wid, w) in words.withIndex()) {
+        val sortedReadings = w.readings.sortedWith(compareBy<Pair<String, String>> { it.first }.thenBy { it.second })
+        for ((full, short) in sortedReadings) {
+            val (fo, fl) = addPool(full)
+            val (so, sl) = addPool(short)
+            readingRecs.add(ReadingRec(wid, fo, so, fl, sl, full, short))
+        }
+        val start = edgeRecs.size
+        val sortedEdges = w.edges.sortedWith(compareByDescending<Pair<String, Int>> { it.second }.thenComparator { a, b -> compareUTF8(a.first, b.first) })
+        for ((target, weight) in sortedEdges) {
+            edgeRecs.add(EdgeRec(wordIndex.getValue(target), weight))
+        }
+        wordRecs[wid] = wordRecs[wid].copy(edgeStart = start, edgeCount = sortedEdges.size)
+    }
+
+    fun priority(a: Int, b: Int): Int {
+        val wa = wordRecs[readingRecs[a].wordId]
+        val wb = wordRecs[readingRecs[b].wordId]
+        if (wb.bonus != wa.bonus) return wb.bonus - wa.bonus
+        if (wb.freq != wa.freq) return wb.freq - wa.freq
+        return a - b
+    }
+
+    fun buildIndex(short: Boolean): List<Pair<Int, Int>> {
+        val ids = readingRecs.indices.sortedWith(compareBy<Int> { if (short) readingRecs[it].short else readingRecs[it].full }.thenBy { it })
+        val out = ArrayList<Pair<Int, Int>>(ids.size)
+        var i = 0
+        while (i < ids.size) {
+            val end = minOf(i + 256, ids.size)
+            var best = ids[i]
+            for (j in i + 1 until end) {
+                if (priority(ids[j], best) < 0) best = ids[j]
+            }
+            for (j in i until end) out.add(ids[j] to best)
+            i = end
+        }
+        return out
+    }
+
+    val fullIdx = buildIndex(false)
+    val shortIdx = buildIndex(true)
+    val poolBytes = pool.toByteArray()
+    val totalSize = 96 + 24 * wordRecs.size + 32 * readingRecs.size + 8 * edgeRecs.size + poolBytes.size
+    val buf = ByteBuffer.allocate(totalSize).order(ByteOrder.LITTLE_ENDIAN)
+    buf.put("MPY1".toByteArray(Charsets.US_ASCII))
+    buf.putShort(1)
+    buf.put(if (personal) 1 else 0)
+    buf.put(96)
+    buf.putInt(1) // baseVersion
+    buf.putInt(totalSize)
+    buf.putLong(revision)
+    buf.putInt(wordRecs.size)
+    buf.putInt(readingRecs.size)
+    buf.putInt(edgeRecs.size)
+    buf.putInt(poolBytes.size)
+    buf.position(96)
+    for (w in wordRecs) {
+        buf.putInt(w.off); buf.putShort(w.len.toShort()); buf.putShort(w.flags.toShort())
+        buf.putInt(w.freq); buf.putInt(w.edgeStart); buf.putShort(w.edgeCount.toShort())
+        buf.putShort(w.bonus.toShort()); buf.putInt(0)
+    }
+    for (r in readingRecs) {
+        buf.putInt(r.wordId); buf.putInt(r.fullOff); buf.putInt(r.shortOff)
+        buf.put(r.fullLen.toByte()); buf.put(r.shortLen.toByte()); buf.putShort(0)
+    }
+    for ((id, best) in fullIdx) { buf.putInt(id); buf.putInt(best) }
+    for ((id, best) in shortIdx) { buf.putInt(id); buf.putInt(best) }
+    for (e in edgeRecs) { buf.putInt(e.targetId); buf.putShort(e.weight.toShort()); buf.putShort(0) }
+    buf.put(poolBytes)
+    return buf.array().rehash()
+}
+
+private fun buildMpa1(sources: Map<String, List<Pair<String, Int>>>): ByteArray {
+    val sortedSources = sources.entries.sortedWith { a, b -> compareUTF8(a.key, b.key) }
+    val pool = ByteArrayOutputStream()
+    val poolCache = LinkedHashMap<String, Pair<Int, Int>>()
+    fun intern(s: String): Pair<Int, Int> = poolCache.getOrPut(s) {
+        val bytes = s.encodeToByteArray()
+        val off = pool.size()
+        pool.write(bytes)
+        off to bytes.size
+    }
+
+    data class SrcRec(val off: Int, val len: Int, val edgeStart: Int, val edgeCount: Int)
+    data class EdgeRec(val off: Int, val len: Int, val weight: Int)
+
+    val srcRecs = ArrayList<SrcRec>(sortedSources.size)
+    val edgeRecs = ArrayList<EdgeRec>()
+    for ((src, targets) in sortedSources) {
+        val (so, sl) = intern(src)
+        val start = edgeRecs.size
+        val ordered = targets.sortedByDescending { it.second }.take(16)
+        for ((tgt, weight) in ordered) {
+            val (to, tl) = intern(tgt)
+            edgeRecs.add(EdgeRec(to, tl, weight))
+        }
+        srcRecs.add(SrcRec(so, sl, start, ordered.size))
+    }
+
+    val poolBytes = pool.toByteArray()
+    val totalSize = 64 + srcRecs.size * 12 + edgeRecs.size * 8 + poolBytes.size
+    val buf = ByteBuffer.allocate(totalSize).order(ByteOrder.LITTLE_ENDIAN)
+    buf.put("MPA1".toByteArray(Charsets.US_ASCII))
+    buf.putShort(1) // format
+    buf.putShort(0) // flags
+    buf.putInt(totalSize)
+    buf.putInt(srcRecs.size)
+    buf.putInt(edgeRecs.size)
+    buf.putInt(poolBytes.size)
+    buf.position(64)
+    for (s in srcRecs) {
+        buf.putInt(s.off)
+        buf.putShort(s.len.toShort())
+        buf.putInt(s.edgeStart)
+        buf.putShort(s.edgeCount.toShort())
+    }
+    for (e in edgeRecs) {
+        buf.putInt(e.off)
+        buf.putShort(e.len.toShort())
+        buf.putShort(e.weight.toShort())
+    }
+    buf.put(poolBytes)
+    return buf.array().rehashMpa1()
+}
 
 private fun storage(directory: File, personal: ByteArray, empty: ByteArray) {
     val source = "0123456789abcdef0123456789abcdef"
@@ -51,6 +216,43 @@ private fun storage(directory: File, personal: ByteArray, empty: ByteArray) {
     rejected { install(empty, 3uL) }
     check(store.active() == IMEPackStore.Active("", 4uL))
     check(!File(directory, "$source/personal-ime.pack").exists())
+
+    // Test v2 op: "recommend" + dynamic domain pack atomic install & mounting cap (max 4)
+    val domainAiBytes = buildMpy1(
+        personal = false,
+        revision = 2L,
+        inputWords = listOf(
+            BuildWord("大模型", 90000, listOf("damoxing" to "dmx")),
+            BuildWord("算力", 85000, listOf("suanli" to "sl"))
+        )
+    )
+    val domainAiPack = PinyinPack(ByteBuffer.wrap(domainAiBytes), personal = false, maxBytes = PinyinPack.DOMAIN_LIMIT, allowAnyRevision = true)
+    val domainSemiBytes = buildMpy1(
+        personal = false,
+        revision = 3L,
+        inputWords = listOf(
+            BuildWord("光刻机", 88000, listOf("guangkeji" to "gkj")),
+            BuildWord("先进封装", 86000, listOf("xianjinfengzhuang" to "xjfz"))
+        )
+    )
+    val domainSemiPack = PinyinPack(ByteBuffer.wrap(domainSemiBytes), personal = false, maxBytes = PinyinPack.DOMAIN_LIMIT, allowAnyRevision = true)
+
+    val recAi = IMEPackStore.DomainRecommendation("tech-ai-dev", "2", domainAiBytes.size.toLong(), domainAiPack.sha, "https://example.com/tech-ai-dev.pack")
+    val recSemi = IMEPackStore.DomainRecommendation("tech-semi-ee", "3", domainSemiBytes.size.toLong(), domainSemiPack.sha, "https://example.com/tech-semi-ee.pack")
+    val badRec = IMEPackStore.DomainRecommendation("../escape", "1", 100L, "0".repeat(64), "https://example.com/bad.pack")
+    val badUrlRec = IMEPackStore.DomainRecommendation("bad-url", "1", 100L, "0".repeat(64), "file:///etc/passwd")
+    store.apply("recommend", source, 5uL, recommendations = listOf(recAi, badRec, badUrlRec, recSemi))
+    check(store.recommendations() == listOf(recAi, recSemi))
+
+    // Reject wrong sha or wrong byte count
+    rejected { store.installDomain(recAi.copy(sha = "f".repeat(64)), domainAiBytes) }
+    rejected { store.installDomain(recAi.copy(bytes = domainAiBytes.size.toLong() + 1), domainAiBytes) }
+
+    store.installDomain(recAi, domainAiBytes)
+    store.installDomain(recSemi, domainSemiBytes)
+    check(store.installedDomainIds() == listOf("tech-ai-dev", "tech-semi-ee"))
+    check(store.readDomains().size == 2)
+    check(store.domainsFingerprint().contains("tech-ai-dev"))
 }
 
 private fun events(decoder: PinyinDecoder) {
@@ -58,13 +260,13 @@ private fun events(decoder: PinyinDecoder) {
     var ok = true
     var overflow = false
     val s = PinyinSession({ if (ok) writes.add(it) else false }, { writes.add("DEL") }, { writes.add("ENTER") }, { overflow = true })
-    fun query() {
-        val choices = if (s.composing) decoder.decode(s.raw, s.generation, s.previous) else decoder.next(s.previous, s.generation)
+    fun query(limit: Int = 32) {
+        val choices = if (s.composing) decoder.decode(s.raw, s.generation, s.previous, limit = limit) else decoder.next(s.previous, s.generation)
         s.accept(s.generation, choices)
     }
-    fun type(keys: String) {
+    fun type(keys: String, limit: Int = 32) {
         keys.forEach { s.type(it.toString()) }
-        query()
+        query(limit)
     }
     type("BEI'jing")
     val old = s.visible.last()
@@ -74,6 +276,8 @@ private fun events(decoder: PinyinDecoder) {
     query()
     s.choose(s.visible.last())
     s.type("a")
+    // Verify anti-flash stale preservation while async decode is in flight
+    check(s.stale && s.allChoices.isNotEmpty())
     s.backspace()
     check(s.preview == "北jing")
     s.returnKey()
@@ -99,6 +303,17 @@ private fun events(decoder: PinyinDecoder) {
     val first = s.visible.first().text
     s.type(" ")
     check(writes.last() == first)
+
+    // v2: Pagination-free selection at arbitrary index (e.g., index 55 of 100 candidates while page == 0)
+    type("ceshi", limit = 100)
+    check(s.page == 0 && s.allChoices.size == 100)
+    val target55 = s.allChoices[55]
+    check(s.choose(target55) && writes.last() == target55.text)
+    type("ceshi", limit = 64)
+    check(s.allChoices.size == 64)
+    val target39 = s.allChoices[39]
+    check(s.chooseAt(39) && writes.last() == target39.text)
+
     type("beijing")
     s.type(" ")
     query()
@@ -152,13 +367,120 @@ private fun events(decoder: PinyinDecoder) {
     check(!s.toggle() && !s.beginVoice() && !s.composing && writes.last() == "X")
 }
 
+private fun testV2Engine(base: PinyinPack, personalPack: PinyinPack) {
+    // 1. MPY1 40 MiB cap constants check
+    check(PinyinPack.BASE_LIMIT == 40 * 1024 * 1024)
+    check(PinyinPack.ENGLISH_LIMIT == 16 * 1024 * 1024)
+    check(PinyinPack.DOMAIN_LIMIT == 8 * 1024 * 1024)
+
+    // 2. limit=64 and limit=100 candidate extraction
+    val plain = PinyinDecoder(base, null)
+    check(plain.decode("ceshi", 1).size == 32)
+    check(plain.decode("ceshi", 1, limit = 64).size == 64)
+    check(plain.decode("ceshi", 1, limit = 100).size == 100)
+    check(plain.decode("ceshi", 1, limit = 100).first().text == "测试511")
+
+    // 3. MPA1 association sidecar parsing, integrity checks, and fallback to base-zh.pack
+    val mpaBytes = buildMpa1(
+        mapOf(
+            "今天" to listOf("天气" to 980, "晚上" to 920, "下午" to 880),
+            "微信" to listOf("群" to 960, "支付" to 910, "好友" to 860),
+            "手机" to listOf("号" to 950, "屏幕" to 900, "电量" to 850)
+        )
+    )
+    val assoc = AssocPack(ByteBuffer.wrap(mpaBytes))
+    check(assoc.sourcesCount == 3 && assoc.edgesCount == 9)
+    check(assoc.next("今天").map { it.first } == listOf("天气", "晚上", "下午"))
+    check(assoc.next("微信", limit = 2).map { it.first } == listOf("群", "支付"))
+    check(assoc.next("未知词").isEmpty())
+
+    // Corrupt MPA1 magic / SHA / payload -> must be rejected
+    rejected { AssocPack(ByteBuffer.wrap(mpaBytes.clone().apply { this[0] = 'X'.code.toByte() })) }
+    rejected { AssocPack(ByteBuffer.wrap(mpaBytes.clone().apply { this[40] = this[40].toInt().inv().toByte() })) }
+    rejected { AssocPack(ByteBuffer.wrap(mpaBytes.copyOf(mpaBytes.size - 1))) }
+
+    // Verify AssocPack file mapping at offset
+    val assocFile = Files.createTempFile("assoc-test", ".pack").toFile()
+    try {
+        assocFile.writeBytes(ByteArray(77) + mpaBytes + ByteArray(11))
+        assocFile.inputStream().use {
+            val mapped = AssocPack.map(it.channel, 77, mpaBytes.size.toLong())
+            check(mapped.sha == assoc.sha && mapped.next("手机").first().first == "号")
+        }
+    } finally {
+        assocFile.delete()
+    }
+
+    // Sidecar takes precedence when present, falls back to base-zh.pack ("北京" -> "大学") when source missing in sidecar
+    val withAssoc = PinyinDecoder(base, personalPack, assoc = assoc)
+    check(withAssoc.next("今天", 9).map { it.text } == listOf("天气", "晚上", "下午"))
+    check(withAssoc.next("北京", 9).map { it.text } == listOf("大学"))
+    val withoutAssoc = PinyinDecoder(base, personalPack, assoc = null)
+    check(withoutAssoc.next("北京", 9).map { it.text } == listOf("大学"))
+    check(withoutAssoc.next("今天", 9).isEmpty())
+
+    // 4. English pack (base-en.pack) completion, spell-correction, and seamless Chinese-mode mixed input
+    val enBytes = buildMpy1(
+        personal = false,
+        revision = 1L,
+        inputWords = listOf(
+            BuildWord("AI", 95000, listOf("ai" to "ai")),
+            BuildWord("ChatGPT", 90000, listOf("chatgpt" to "chatgpt")),
+            BuildWord("Docker", 92000, listOf("docker" to "docker")),
+            BuildWord("GitHub", 98000, listOf("github" to "github")),
+            BuildWord("Kubernetes", 85000, listOf("kubernetes" to "kubernetes")),
+            BuildWord("OpenAI", 89000, listOf("openai" to "openai")),
+            BuildWord("iPhone", 91000, listOf("iphone" to "iphone")),
+            BuildWord("docking", 20000, listOf("docking" to "docking"))
+        )
+    )
+    val enPack = PinyinPack(ByteBuffer.wrap(enBytes), personal = false, maxBytes = PinyinPack.ENGLISH_LIMIT)
+
+    // 5. Multi-pack overlay priority: personal pinned (768) > personal (256) > domain (+64) > base (0)
+    val domainBytes = buildMpy1(
+        personal = false,
+        revision = 1L,
+        inputWords = listOf(
+            BuildWord("你好啊", 50000, listOf("nihao" to "nh")),
+            BuildWord("模型", 95000, listOf("moxing" to "mx")),
+            BuildWord("用", 95000, listOf("yong" to "y")),
+            BuildWord("光刻胶", 90000, listOf("guangkejiao" to "gkj"))
+        )
+    )
+    val domainPack = PinyinPack(ByteBuffer.wrap(domainBytes), personal = false, maxBytes = PinyinPack.DOMAIN_LIMIT, allowAnyRevision = true)
+
+    val multi = PinyinDecoder(base, personalPack, domains = listOf(domainPack), english = enPack, assoc = assoc)
+    // Personal pinned ("泥好") still beats domain ("你好啊") which beats base ("你好")
+    val nhRes = multi.decode("nihao", 7).map { it.text }
+    check(nhRes.first() == "泥好") { "Expected personal pinned first, got $nhRes" }
+    check(nhRes.indexOf("你好啊") in 1 until nhRes.indexOf("你好")) { "Expected domain before base, got $nhRes" }
+    // Domain-only tech word hits #1
+    check(multi.decode("guangkejiao", 7).first().text == "光刻胶")
+
+    // Chinese-mode seamless English & mixed Chinese+English input
+    check(multi.decode("github", 7).first().text == "GitHub")
+    check(multi.decode("docker", 7).first().text == "Docker")
+    check(multi.decode("aimoxing", 7).first().text == "AI模型") { "Got ${multi.decode("aimoxing", 7)}" }
+    check(multi.decode("yongdocker", 7).first().text == "用Docker") { "Got ${multi.decode("yongdocker", 7)}" }
+    // Protect pure Chinese words from English hijacking
+    check(multi.decode("beijing", 7).first().text == "北京")
+
+    // English-mode completion, canonical capitalization, and light edit-distance-1 spell correction
+    check(multi.decodeEnglish("github", 10).first().text == "GitHub")
+    check(multi.decodeEnglish("dock", 10).map { it.text }.take(2) == listOf("Docker", "docking"))
+    check(multi.decodeEnglish("dokcer", 10).first().text == "Docker") // transposition
+    check(multi.decodeEnglish("gihub", 10).first().text == "GitHub") // insertion/missing letter
+    check(multi.decodeEnglish("foo_bar", 10).isEmpty()) // code identifier protected
+}
+
 fun main(args: Array<String>) {
     val dir = File(args.firstOrNull() ?: "testdata/ime")
     val baseFile = File(dir, "base-sample.pack")
     val base = PinyinPack.open(baseFile, false)
     val personal = File(dir, "personal-sample.pack").readBytes()
     val empty = File(dir, "personal-empty.pack").readBytes()
-    val decoder = PinyinDecoder(base, PinyinPack(ByteBuffer.wrap(personal), true))
+    val personalPack = PinyinPack(ByteBuffer.wrap(personal), true)
+    val decoder = PinyinDecoder(base, personalPack)
     val plain = PinyinDecoder(base, null)
     for (key in listOf("nihao", "nh")) {
         check(plain.decode(key, 42).first().text == "你好")
@@ -208,6 +530,7 @@ fun main(args: Array<String>) {
     ByteBuffer.wrap(high).order(ByteOrder.LITTLE_ENDIAN).putLong(16, -1)
     check(PinyinPack(ByteBuffer.wrap(high.rehash()), true).revision == ULong.MAX_VALUE)
     events(decoder)
+    testV2Engine(base, personalPack)
     val temp = Files.createTempDirectory("ime-test").toFile()
     try {
         storage(temp, personal, empty)
@@ -224,5 +547,5 @@ fun main(args: Array<String>) {
         }
         println("Full dictionary checks passed")
     }
-    println("MPY1, decoder, session and storage checks passed")
+    println("MPY1, MPA1, bilingual multi-pack decoder, session and storage checks passed")
 }

@@ -8,6 +8,8 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -25,8 +27,13 @@ import android.view.Window
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.webkit.MimeTypeMap
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.Executors
 import kotlin.math.hypot
@@ -38,12 +45,36 @@ class RemoteInput : MyGoPlugin {
     private var askedNotifications = false
 
     private val packQueue = Executors.newSingleThreadExecutor()
+    private val domainSyncQueue = Executors.newSingleThreadExecutor()
     private val packs by lazy { IMEPackStore(File(PluginHost.context.noBackupFilesDir, "ime"), Os::rename) }
 
     private fun applyIMEPack(args: JSONObject) {
         val op = args.getString("op")
-        val source = args.getString("source")
-        val epoch = (args.get("epoch") as String).toULong()
+        val source = args.optString("source")
+        val epoch = (args.opt("epoch")?.toString() ?: "0").toULong()
+        if (op == "recommend") {
+            val array = args.optJSONArray("packs")
+            val recommendations = mutableListOf<IMEPackStore.DomainRecommendation>()
+            if (array != null) {
+                for (i in 0 until array.length()) {
+                    val item = array.optJSONObject(i) ?: continue
+                    val id = item.optString("id")
+                    val rev = item.opt("rev")?.toString().orEmpty().ifEmpty { "1" }
+                    val bytes = item.optLong("bytes", 0L)
+                    val sha = item.optString("sha")
+                    val url = item.optString("url")
+                    if (id.isNotEmpty() && bytes > 0L && sha.isNotEmpty() && url.isNotEmpty()) {
+                        recommendations.add(IMEPackStore.DomainRecommendation(id, rev, bytes, sha, url))
+                    }
+                }
+            }
+            packs.apply(op, source, epoch, recommendations = recommendations)
+            val saved = packs.recommendations()
+            if (saved.isNotEmpty()) {
+                domainSyncQueue.execute { syncRecommendedDomainsOnWifi(saved) }
+            }
+            return
+        }
         if (op != "install") return packs.apply(op, source, epoch)
         val data = args.getString("data")
         require(data.length <= (PinyinPack.PERSONAL_LIMIT + 2) / 3 * 4)
@@ -52,11 +83,75 @@ class RemoteInput : MyGoPlugin {
         packs.apply(op, source, epoch, args.get("base") as Int, args.get("rev") as String, args.getString("sha"), bytes)
     }
 
+    private fun isOnWifi(): Boolean {
+        val cm = PluginHost.context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+    }
+
+    private fun fileSha256(file: File): String? = runCatching {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(16384)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        md.digest().joinToString("") { "%02x".format(it) }
+    }.getOrNull()
+
+    private fun syncRecommendedDomainsOnWifi(recommendations: List<IMEPackStore.DomainRecommendation>) {
+        if (!isOnWifi()) return
+        for (rec in recommendations.take(IMEPackStore.MAX_DOMAINS)) {
+            if (!isOnWifi()) return
+            val existing = runCatching { packs.domainFile(rec.id) }.getOrNull() ?: continue
+            if (existing.isFile && existing.length() == rec.bytes && fileSha256(existing) == rec.sha) {
+                continue
+            }
+            runCatching {
+                val conn = (URL(rec.url).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = true
+                    useCaches = false
+                    connectTimeout = 8000
+                    readTimeout = 30000
+                }
+                try {
+                    if (conn.responseCode != 200) return@runCatching
+                    val out = ByteArrayOutputStream(rec.bytes.toInt().coerceIn(1024, PinyinPack.DOMAIN_LIMIT))
+                    conn.inputStream.use { input ->
+                        val buf = ByteArray(16384)
+                        var total = 0L
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > PinyinPack.DOMAIN_LIMIT) return@runCatching
+                            out.write(buf, 0, n)
+                        }
+                    }
+                    val bytes = out.toByteArray()
+                    if (bytes.size.toLong() == rec.bytes) {
+                        packs.installDomain(rec, bytes)
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            }
+        }
+    }
+
     private fun imePackState(): JSONObject {
         val active = packs.active()
         val pack = runCatching { packs.read(active) }.getOrNull()
+        val domains = JSONArray().apply {
+            packs.installedDomainIds().forEach { put(it) }
+        }
         return JSONObject().put("source", active.source).put("epoch", active.epoch.toString())
             .put("base", 1).put("rev", pack?.revision?.toString() ?: "0").put("sha", pack?.sha.orEmpty())
+            .put("domains", domains)
     }
 
     private fun saveIMEConfig(config: JSONObject) {
