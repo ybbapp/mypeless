@@ -1,0 +1,289 @@
+package buffer
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/ybbapp/mypeless/internal/codexrpc"
+)
+
+const (
+	defaultMaxThreadTurns = 16
+	defaultThreadIdleTTL  = 10 * time.Minute
+)
+
+// CodexOption configures a CodexMerger.
+type CodexOption func(*CodexMerger)
+
+// WithCodexModel overrides the auto-selected Codex model ID.
+func WithCodexModel(model string) CodexOption {
+	return func(m *CodexMerger) { m.model = model }
+}
+
+// WithCodexEffort overrides the auto-selected Codex reasoning effort.
+func WithCodexEffort(effort string) CodexOption {
+	return func(m *CodexMerger) { m.effort = effort }
+}
+
+// WithCodexClock injects a custom clock for thread idle-TTL tests.
+func WithCodexClock(now func() time.Time) CodexOption {
+	return func(m *CodexMerger) {
+		if now != nil {
+			m.now = now
+		}
+	}
+}
+
+// WithCodexMaxTurns overrides the per-thread rotation limit (default 16).
+func WithCodexMaxTurns(n int) CodexOption {
+	return func(m *CodexMerger) {
+		if n > 0 {
+			m.maxTurns = n
+		}
+	}
+}
+
+// WithCodexIdleTTL overrides the per-thread idle rotation TTL (default 10m).
+func WithCodexIdleTTL(d time.Duration) CodexOption {
+	return func(m *CodexMerger) {
+		if d > 0 {
+			m.idleTTL = d
+		}
+	}
+}
+
+// CodexMerger merges multi-turn voice buffer updates over one ephemeral
+// codexrpc.Thread per SessionID, reusing a shared *codexrpc.CodexPool.
+type CodexMerger struct {
+	pool     *codexrpc.CodexPool
+	model    string
+	effort   string
+	now      func() time.Time
+	maxTurns int
+	idleTTL  time.Duration
+
+	runMu sync.Mutex // serializes turns against the reusable thread
+
+	mu        sync.Mutex
+	sessionID string
+	devKey    string
+	thread    *codexrpc.Thread
+	turnCount int
+	lastUsed  time.Time
+	closed    bool
+}
+
+// NewCodexMerger creates a Codex-backed buffer merger over the shared pool.
+func NewCodexMerger(pool *codexrpc.CodexPool, opts ...CodexOption) *CodexMerger {
+	m := &CodexMerger{
+		pool:     pool,
+		now:      time.Now,
+		maxTurns: defaultMaxThreadTurns,
+		idleTTL:  defaultThreadIdleTTL,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(m)
+		}
+	}
+	return m
+}
+
+// ThreadID returns the active ephemeral thread ID, or "" if none is open.
+func (m *CodexMerger) ThreadID() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.thread == nil {
+		return ""
+	}
+	return m.thread.ID()
+}
+
+// Merge dispatches a single buffer merge turn on the session's ephemeral Codex
+// thread, rotating automatically when SessionID/context changes or after 16
+// turns / 10 minutes idle.
+func (m *CodexMerger) Merge(ctx context.Context, req MergeRequest) (MergeResult, error) {
+	if m.pool == nil {
+		return MergeResult{Driver: "codex"}, codexrpc.ErrCodexUnavailable
+	}
+	if err := ctx.Err(); err != nil {
+		return MergeResult{Driver: "codex"}, err
+	}
+
+	m.runMu.Lock()
+	defer m.runMu.Unlock()
+
+	dev := DeveloperInstructions(PromptInput{
+		AppName:      req.AppName,
+		BundleID:     req.BundleID,
+		VocabWords:   req.VocabWords,
+		ScenePrompt:  req.ScenePrompt,
+		Instructions: req.Instructions,
+	})
+
+	thread, isSeedTurn, err := m.ensureThread(ctx, req.SessionID, dev)
+	if err != nil {
+		return MergeResult{Driver: "codex"}, err
+	}
+
+	var input string
+	if isSeedTurn {
+		input = FormatSeedMergeEnvelope(req)
+	} else {
+		input = FormatMergeEnvelope(req)
+	}
+
+	var (
+		captured  BufferUpdateArgs
+		gotUpdate bool
+	)
+	res, err := thread.RunToolTurn(ctx, codexrpc.ToolTurnOptions{
+		Input: input,
+		EarlyExit: func(tool string, _ json.RawMessage) bool {
+			return tool == ToolBufferUpdate && gotUpdate
+		},
+	}, func(_ context.Context, tool string, args json.RawMessage) (json.RawMessage, bool) {
+		if tool != ToolBufferUpdate {
+			return json.RawMessage(`{"ok":false,"error":"unknown_tool"}`), false
+		}
+		parsed, parseErr := parseBufferUpdate(args)
+		if parseErr != nil {
+			errPayload, _ := json.Marshal(map[string]any{
+				"ok":    false,
+				"error": parseErr.Error(),
+			})
+			return errPayload, false
+		}
+		captured = parsed
+		gotUpdate = true
+		return json.RawMessage(`{"ok":true}`), true
+	})
+
+	m.mu.Lock()
+	if m.thread == thread {
+		if gotUpdate {
+			m.turnCount++
+			m.lastUsed = m.now()
+		} else if errors.Is(err, codexrpc.ErrCodexUnavailable) {
+			_ = m.thread.Close()
+			m.thread = nil
+			m.turnCount = 0
+		}
+	}
+	m.mu.Unlock()
+
+	if !gotUpdate {
+		if err != nil {
+			return MergeResult{
+				Driver:           "codex",
+				Model:            codexrpc.FormatModelDisplayName(thread.Model(), ""),
+				InputTokens:      res.InputTokens,
+				CachedTokens:     res.CachedTokens,
+				CacheWriteTokens: res.CacheWriteTokens,
+				OutputTokens:     res.OutputTokens,
+				DurationMS:       res.DurationMS,
+			}, err
+		}
+		return MergeResult{
+			Driver:     "codex",
+			Model:      codexrpc.FormatModelDisplayName(thread.Model(), ""),
+			DurationMS: res.DurationMS,
+		}, fmt.Errorf("codex buffer merge returned no %s call", ToolBufferUpdate)
+	}
+
+	// If EarlyExit already captured a valid buffer_update, ignore trailing turn errors
+	// caused by our own interrupt.
+	if err != nil && !res.EarlyExit {
+		return MergeResult{
+			Driver:     "codex",
+			Model:      codexrpc.FormatModelDisplayName(thread.Model(), ""),
+			DurationMS: res.DurationMS,
+		}, err
+	}
+
+	return MergeResult{
+		MergedText:       captured.MergedText,
+		Mode:             captured.Mode,
+		Summary:          captured.Summary,
+		Driver:           "codex",
+		Model:            codexrpc.FormatModelDisplayName(thread.Model(), ""),
+		InputTokens:      res.InputTokens,
+		CachedTokens:     res.CachedTokens,
+		CacheWriteTokens: res.CacheWriteTokens,
+		OutputTokens:     res.OutputTokens,
+		DurationMS:       res.DurationMS,
+		EarlyExit:        res.EarlyExit,
+	}, nil
+}
+
+func (m *CodexMerger) ensureThread(ctx context.Context, sessionID, dev string) (*codexrpc.Thread, bool, error) {
+	now := m.now()
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, false, context.Canceled
+	}
+	needRotate := m.thread == nil ||
+		m.sessionID != sessionID ||
+		m.devKey != dev ||
+		m.turnCount >= m.maxTurns ||
+		(!m.lastUsed.IsZero() && now.Sub(m.lastUsed) >= m.idleTTL)
+	if !needRotate {
+		th := m.thread
+		m.mu.Unlock()
+		return th, false, nil
+	}
+	old := m.thread
+	m.thread = nil
+	m.turnCount = 0
+	m.mu.Unlock()
+
+	if old != nil {
+		_ = old.Close()
+	}
+
+	th, err := m.pool.OpenThread(ctx, codexrpc.ThreadInit{
+		BaseInstructions:      BaseInstructions(),
+		DeveloperInstructions: dev,
+		Tools:                 BufferTools(),
+		Model:                 m.model,
+		ReasoningEffort:       m.effort,
+	})
+	if err != nil {
+		return nil, false, err
+	}
+
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = th.Close()
+		return nil, false, context.Canceled
+	}
+	m.thread = th
+	m.sessionID = sessionID
+	m.devKey = dev
+	m.turnCount = 0
+	m.lastUsed = now
+	m.mu.Unlock()
+	return th, true, nil
+}
+
+// Close interrupts and releases the active thread reference while leaving the
+// shared CodexPool subprocess alive for reuse.
+func (m *CodexMerger) Close() error {
+	m.mu.Lock()
+	m.closed = true
+	th := m.thread
+	m.thread = nil
+	m.turnCount = 0
+	m.mu.Unlock()
+	if th != nil {
+		_ = th.Interrupt()
+		return th.Close()
+	}
+	return nil
+}
