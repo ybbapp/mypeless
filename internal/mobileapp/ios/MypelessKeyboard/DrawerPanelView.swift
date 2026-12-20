@@ -1,7 +1,7 @@
 import UIKit
 
 // Quick utility drawer covering the keyboard body area when [⊞·] is tapped.
-// Houses low-frequency actions (paste via UIPasteControl, AI polish, dismiss, settings)
+// Houses low-frequency actions (paste, AI polish, dismiss, settings)
 // and paired host switching without cluttering the daily typing strip.
 final class DrawerPanelView: UIView {
     struct HostRow {
@@ -13,14 +13,13 @@ final class DrawerPanelView: UIView {
     }
 
     var onSelectHost: ((Int?) -> Void)?
+    var onPaste: (() -> Void)?
     var onPolish: (() -> Void)?
     var onDismissKeyboard: (() -> Void)?
     var onOpenSettings: (() -> Void)?
 
     private let actionsRow = UIStackView()
-    private let pasteSlot = UIView()
-    private var pasteControl: UIPasteControl?
-    private let pasteFallbackButton = UIButton(type: .system)
+    private let pasteButton = UIButton(type: .system)
     private let polishButton = UIButton(type: .system)
     private let hideButton = UIButton(type: .system)
     private let settingsButton = UIButton(type: .system)
@@ -28,7 +27,6 @@ final class DrawerPanelView: UIView {
     private let bannerLabel = UILabel()
     private let hostScroll = UIScrollView()
     private var hostButtons = [UIView]()
-    private weak var pasteTarget: UIPasteConfigurationSupporting?
     private var bannerWork: DispatchWorkItem?
 
     override init(frame: CGRect) {
@@ -40,16 +38,9 @@ final class DrawerPanelView: UIView {
         actionsRow.spacing = 6
         addSubview(actionsRow)
 
-        pasteSlot.backgroundColor = Palette.surface
-        pasteSlot.layer.cornerRadius = 11
-        pasteSlot.layer.cornerCurve = .continuous
-        pasteSlot.clipsToBounds = true
-        configureActionButton(pasteFallbackButton, symbol: "doc.on.clipboard", title: "粘贴", tint: Palette.secondary)
-        pasteFallbackButton.addAction(UIAction { [weak self] _ in
-            self?.showBanner("开启完全访问后即可一键粘贴")
-        }, for: .touchUpInside)
-        pasteSlot.addSubview(pasteFallbackButton)
-        actionsRow.addArrangedSubview(pasteSlot)
+        configureActionButton(pasteButton, symbol: "doc.on.clipboard", title: "粘贴", tint: Palette.primary)
+        pasteButton.addAction(UIAction { [weak self] _ in self?.onPaste?() }, for: .touchUpInside)
+        actionsRow.addArrangedSubview(pasteButton)
 
         configureActionButton(polishButton, symbol: "sparkles", title: "AI 润色", tint: Palette.indigo)
         polishButton.addAction(UIAction { [weak self] _ in self?.onPolish?() }, for: .touchUpInside)
@@ -98,27 +89,10 @@ final class DrawerPanelView: UIView {
         button.layer.cornerCurve = .continuous
     }
 
-    func attachPasteTarget(_ target: UIPasteConfigurationSupporting) {
-        pasteTarget = target
-        if pasteControl == nil {
-            let cfg = UIPasteControl.Configuration()
-            cfg.cornerStyle = .medium
-            cfg.displayMode = .iconAndLabel
-            cfg.baseBackgroundColor = Palette.surface
-            cfg.baseForegroundColor = Palette.primary
-            let control = UIPasteControl(configuration: cfg)
-            control.target = target
-            pasteSlot.addSubview(control)
-            pasteControl = control
-        } else {
-            pasteControl?.target = target
-        }
-        setNeedsLayout()
-    }
-
     func setHasFullAccess(_ fullAccess: Bool) {
-        pasteControl?.isHidden = !fullAccess
-        pasteFallbackButton.isHidden = fullAccess
+        let color = fullAccess ? Palette.primary : Palette.secondary
+        pasteButton.tintColor = color
+        pasteButton.setTitleColor(color, for: .normal)
     }
 
     func showBanner(_ message: String) {
@@ -231,8 +205,6 @@ final class DrawerPanelView: UIView {
         let pad: CGFloat = 8
         let actionH: CGFloat = min(40, max(34, h * 0.22))
         actionsRow.frame = CGRect(x: pad, y: 6, width: w - pad * 2, height: actionH)
-        pasteFallbackButton.frame = pasteSlot.bounds
-        pasteControl?.frame = pasteSlot.bounds
 
         var scrollTop = actionsRow.frame.maxY + 8
         if !bannerLabel.isHidden {

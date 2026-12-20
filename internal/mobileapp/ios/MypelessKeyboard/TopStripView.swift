@@ -28,8 +28,17 @@ final class TopStripView: UIView {
 
     enum ClipboardDisplay: Equatable {
         case none
-        case pasteControl(tag: String?)
+        case hint(label: String)
         case preview(snippet: String)
+    }
+
+    private final class CapsuleSegmentButton: UIButton {
+        override var isHighlighted: Bool {
+            didSet {
+                guard oldValue != isHighlighted else { return }
+                backgroundColor = isHighlighted ? Palette.pressed : .clear
+            }
+        }
     }
 
     var onToggleDrawer: (() -> Void)?
@@ -37,7 +46,7 @@ final class TopStripView: UIView {
     var onPolish: (() -> Void)?
     var onExitVoice: (() -> Void)?
     var onToggleVoiceHosts: (() -> Void)?
-    var onPastePreview: (() -> Void)?
+    var onPasteClipboard: (() -> Void)?
     var onDismissClipboard: (() -> Void)?
     var onReturnFromSuggestions: (() -> Void)?
 
@@ -58,12 +67,14 @@ final class TopStripView: UIView {
 
     // Clipboard capsule container (sits centered inside idleContainer)
     private let clipContainer = UIView()
-    private var pasteControl: UIPasteControl?
-    private let clipTagLabel = UILabel()
-    private let clipPreviewButton = UIButton(type: .system)
-    private let clipCloseButton = UIButton(type: .system)
+    private let clipPasteButton = CapsuleSegmentButton(type: .custom)
+    private let clipIconView = UIImageView()
+    private let clipTitleLabel = UILabel()
+    private let clipDivider = UIView()
+    private let clipCloseButton = CapsuleSegmentButton(type: .custom)
+    private let clipCloseIconView = UIImageView()
     private var clipDisplay: ClipboardDisplay = .none
-    private weak var pasteTarget: UIPasteConfigurationSupporting?
+    private var clipLastCompact: Bool?
 
     // English suggestions wrapper (adds left [⊞] button)
     private let englishContainer = UIView()
@@ -149,39 +160,50 @@ final class TopStripView: UIView {
         voiceButton.addAction(UIAction { [weak self] _ in self?.onStartVoice?() }, for: .touchUpInside)
         idleContainer.addSubview(voiceButton)
 
-        // Clipboard capsule area
+        // Clipboard capsule area (pure native UIButton capsule, never UIPasteControl)
         clipContainer.isHidden = true
+        clipContainer.clipsToBounds = true
         clipContainer.backgroundColor = Palette.surface
         clipContainer.layer.cornerRadius = 16
         clipContainer.layer.cornerCurve = .continuous
         clipContainer.layer.borderWidth = 0.5
-        clipContainer.layer.borderColor = Palette.border.cgColor
+        clipContainer.layer.borderColor = Palette.border.resolvedColor(with: traitCollection).cgColor
         idleContainer.addSubview(clipContainer)
 
-        clipTagLabel.font = .systemFont(ofSize: 12, weight: .medium)
-        clipTagLabel.textColor = Palette.secondary
-        clipTagLabel.isUserInteractionEnabled = false
-        clipTagLabel.isHidden = true
-        clipContainer.addSubview(clipTagLabel)
+        clipPasteButton.backgroundColor = .clear
+        clipPasteButton.accessibilityTraits = .button
+        clipPasteButton.addAction(UIAction { [weak self] _ in self?.onPasteClipboard?() }, for: .touchUpInside)
+        clipContainer.addSubview(clipPasteButton)
 
-        clipPreviewButton.tintColor = Palette.primary
-        clipPreviewButton.setTitleColor(Palette.primary, for: .normal)
-        clipPreviewButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
-        clipPreviewButton.titleLabel?.lineBreakMode = .byTruncatingTail
-        clipPreviewButton.contentHorizontalAlignment = .leading
-        clipPreviewButton.setImage(UIImage(systemName: "doc.on.clipboard",
-                                           withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)),
-                                   for: .normal)
-        clipPreviewButton.isHidden = true
-        clipPreviewButton.addAction(UIAction { [weak self] _ in self?.onPastePreview?() }, for: .touchUpInside)
-        clipContainer.addSubview(clipPreviewButton)
+        let clipIconCfg = UIImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
+        clipIconView.image = UIImage(systemName: "doc.on.clipboard", withConfiguration: clipIconCfg)
+        clipIconView.tintColor = Palette.secondary
+        clipIconView.contentMode = .scaleAspectFit
+        clipIconView.isUserInteractionEnabled = false
+        clipPasteButton.addSubview(clipIconView)
 
-        let closeCfg = UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
-        clipCloseButton.setImage(UIImage(systemName: "xmark", withConfiguration: closeCfg), for: .normal)
-        clipCloseButton.tintColor = Palette.secondary
+        clipTitleLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        clipTitleLabel.textColor = Palette.primary
+        clipTitleLabel.lineBreakMode = .byTruncatingTail
+        clipTitleLabel.isUserInteractionEnabled = false
+        clipPasteButton.addSubview(clipTitleLabel)
+
+        clipDivider.backgroundColor = Palette.divider
+        clipDivider.isUserInteractionEnabled = false
+        clipContainer.addSubview(clipDivider)
+
+        clipCloseButton.backgroundColor = .clear
         clipCloseButton.accessibilityLabel = "忽略剪贴板提示"
+        clipCloseButton.accessibilityTraits = .button
         clipCloseButton.addAction(UIAction { [weak self] _ in self?.onDismissClipboard?() }, for: .touchUpInside)
         clipContainer.addSubview(clipCloseButton)
+
+        let closeCfg = UIImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
+        clipCloseIconView.image = UIImage(systemName: "xmark", withConfiguration: closeCfg)
+        clipCloseIconView.tintColor = Palette.secondary
+        clipCloseIconView.contentMode = .center
+        clipCloseIconView.isUserInteractionEnabled = false
+        clipCloseButton.addSubview(clipCloseIconView)
     }
 
     private func setupEnglishContainer() {
@@ -240,28 +262,6 @@ final class TopStripView: UIView {
         voiceContainer.addSubview(voiceHostButton)
     }
 
-    func attachPasteTarget(_ target: UIPasteConfigurationSupporting) {
-        pasteTarget = target
-        ensurePasteControl()
-    }
-
-    private func ensurePasteControl() {
-        guard pasteControl == nil else {
-            pasteControl?.target = pasteTarget
-            return
-        }
-        let cfg = UIPasteControl.Configuration()
-        cfg.cornerStyle = .capsule
-        cfg.displayMode = .iconAndLabel
-        cfg.baseBackgroundColor = Palette.surface
-        cfg.baseForegroundColor = Palette.primary
-        let control = UIPasteControl(configuration: cfg)
-        control.target = pasteTarget
-        clipContainer.insertSubview(control, at: 0)
-        pasteControl = control
-        setNeedsLayout()
-    }
-
     func setDrawerOpen(_ open: Bool) {
         guard drawerOpen != open else { return }
         drawerOpen = open
@@ -307,29 +307,17 @@ final class TopStripView: UIView {
         clipDisplay = display
         switch display {
         case .none:
+            clipTitleLabel.text = nil
+            clipPasteButton.accessibilityLabel = nil
             clipContainer.isHidden = true
-            pasteControl?.isHidden = true
-            clipTagLabel.isHidden = true
-            clipPreviewButton.isHidden = true
-        case .pasteControl(let tag):
-            ensurePasteControl()
-            clipContainer.isHidden = false
-            pasteControl?.isHidden = false
-            clipPreviewButton.isHidden = true
-            if let tag, !tag.isEmpty {
-                clipTagLabel.text = "· " + tag
-                clipTagLabel.isHidden = false
-            } else {
-                clipTagLabel.text = nil
-                clipTagLabel.isHidden = true
-            }
+        case .hint(let label):
+            clipTitleLabel.text = label
+            clipPasteButton.accessibilityLabel = label
+            clipContainer.isHidden = mode != .clipboard
         case .preview(let snippet):
-            clipContainer.isHidden = false
-            pasteControl?.isHidden = true
-            clipTagLabel.isHidden = true
-            clipPreviewButton.isHidden = false
-            clipPreviewButton.setTitle(" " + snippet, for: .normal)
-            clipPreviewButton.accessibilityLabel = "粘贴：" + snippet
+            clipTitleLabel.text = "粘贴“\(snippet)”"
+            clipPasteButton.accessibilityLabel = "粘贴：" + snippet
+            clipContainer.isHidden = mode != .clipboard
         }
         setNeedsLayout()
     }
@@ -431,40 +419,51 @@ final class TopStripView: UIView {
         let polishW: CGFloat = 34
         polishButton.frame = CGRect(x: voiceButton.frame.minX - 6 - polishW, y: btnY, width: polishW, height: btnH)
 
-        // Clipboard capsule centered between drawerButton and right edge
+        // Clipboard capsule centered between drawerButton and right controls
         if !clipContainer.isHidden {
             let leftBound = drawerButton.frame.maxX + 8
             let rightBound = (polishVisible ? polishButton.frame.minX : voiceButton.frame.minX) - 8
-            let maxW = max(100, rightBound - leftBound)
-            let capH: CGFloat = min(32, h - 6)
-            let capY = (h - capH) / 2
-            let closeW: CGFloat = 26
-
-            var desiredW: CGFloat = min(maxW, 190)
-            switch clipDisplay {
-            case .pasteControl(let tag):
-                let pasteSize = pasteControl?.sizeThatFits(CGSize(width: maxW - closeW, height: capH)) ?? CGSize(width: 96, height: capH)
-                let pW = min(max(86, ceil(pasteSize.width) + 4), maxW - closeW - 6)
-                let tagW: CGFloat = (tag?.isEmpty == false) ? ceil((("· " + tag!) as NSString).size(withAttributes: [.font: clipTagLabel.font as Any]).width) + 8 : 0
-                desiredW = min(maxW, pW + tagW + closeW + 6)
-                let capX = leftBound + max(0, (maxW - desiredW) / 2)
-                clipContainer.frame = CGRect(x: capX, y: capY, width: desiredW, height: capH)
-                clipContainer.layer.cornerRadius = capH / 2
-                pasteControl?.frame = CGRect(x: 2, y: 0, width: min(pW, desiredW - closeW - 4), height: capH)
-                if tagW > 0 {
-                    clipTagLabel.frame = CGRect(x: (pasteControl?.frame.maxX ?? 4) + 2, y: 0, width: max(0, desiredW - (pasteControl?.frame.maxX ?? 4) - closeW - 4), height: capH)
+            let maxW = max(0, rightBound - leftBound)
+            if maxW < 84 || clipDisplay == .none {
+                clipContainer.frame = .zero
+            } else {
+                let compact = h < 40
+                if clipLastCompact != compact {
+                    clipLastCompact = compact
+                    clipTitleLabel.font = .systemFont(ofSize: compact ? 12 : 13, weight: .medium)
+                    let iconCfg = UIImage.SymbolConfiguration(pointSize: compact ? 11.5 : 12.5, weight: .medium)
+                    clipIconView.image = UIImage(systemName: "doc.on.clipboard", withConfiguration: iconCfg)
+                    let closeCfg = UIImage.SymbolConfiguration(pointSize: compact ? 10 : 10.5, weight: .semibold)
+                    clipCloseIconView.image = UIImage(systemName: "xmark", withConfiguration: closeCfg)
                 }
-                clipCloseButton.frame = CGRect(x: desiredW - closeW - 2, y: (capH - 24) / 2, width: 24, height: 24)
-            case .preview(let snippet):
-                let textW = ceil(((" " + snippet) as NSString).size(withAttributes: [.font: clipPreviewButton.titleLabel?.font as Any]).width) + 34
-                desiredW = min(maxW, max(120, textW + closeW + 10))
+
+                let capH: CGFloat = min(32, h - 6)
+                let capY = (h - capH) / 2
+                let closeW: CGFloat = compact ? 28 : 30
+                let leadPad: CGFloat = compact ? 10 : 11
+                let iconSize: CGFloat = compact ? 13 : 14
+                let iconGap: CGFloat = 5
+                let trailPad: CGFloat = compact ? 8 : 9
+
+                let titleText = clipTitleLabel.text ?? ""
+                let textW = ceil((titleText as NSString).size(withAttributes: [.font: clipTitleLabel.font as Any]).width)
+                let naturalW = leadPad + iconSize + iconGap + textW + trailPad + hairline + closeW
+                let desiredW = min(maxW, max(min(maxW, 104), naturalW))
                 let capX = leftBound + max(0, (maxW - desiredW) / 2)
+
                 clipContainer.frame = CGRect(x: capX, y: capY, width: desiredW, height: capH)
                 clipContainer.layer.cornerRadius = capH / 2
-                clipPreviewButton.frame = CGRect(x: 10, y: 0, width: max(40, desiredW - closeW - 14), height: capH)
-                clipCloseButton.frame = CGRect(x: desiredW - closeW - 2, y: (capH - 24) / 2, width: 24, height: 24)
-            case .none:
-                break
+
+                let pasteW = max(0, desiredW - closeW - hairline)
+                clipPasteButton.frame = CGRect(x: 0, y: 0, width: pasteW, height: capH)
+                clipIconView.frame = CGRect(x: leadPad, y: (capH - iconSize) / 2, width: iconSize, height: iconSize)
+                let labelX = leadPad + iconSize + iconGap
+                clipTitleLabel.frame = CGRect(x: labelX, y: 0, width: max(0, pasteW - labelX - trailPad), height: capH)
+
+                let divH = max(8, capH - 14)
+                clipDivider.frame = CGRect(x: pasteW, y: (capH - divH) / 2, width: hairline, height: divH)
+                clipCloseButton.frame = CGRect(x: pasteW + hairline, y: 0, width: closeW, height: capH)
+                clipCloseIconView.frame = CGRect(x: -1, y: 0, width: closeW, height: capH)
             }
         }
 
