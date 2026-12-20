@@ -1717,7 +1717,7 @@
   "settings.bufferKeepOpenAfterSend": "发送后保留窗口",
   "history.retranscribe": "重新识别",
   "history.retranscribeBusy": "识别中…",
-  "history.retranscribeFailed": "无法重新识别这条录音",
-  "history.retranscribeResult": "重新识别结果 · 当前语音引擎",
-  "history.replayStorage": "在本机无损保存完整录音，方便回放和重新识别。16 kHz 单声道录音每分钟约占 3.8 MB。"
+  "history.retranscribeFailed": "重新识别失败，请检查语音设置后重试。",
+  "history.retranscribeResult": "重新识别结果",
+  "history.replayStorage": "在本机保存原录音，方便回放核对和重新识别，每分钟约占 3.8 MB。"
 }
