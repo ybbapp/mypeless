@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ybbapp/mypeless/internal/buffer"
 	"github.com/ybbapp/mypeless/internal/canvas"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/pricing"
@@ -48,6 +49,13 @@ type Deps struct {
 	CanvasFinalFlushTimeout time.Duration
 	CanvasTickInterval      time.Duration
 	CanvasFeedConfig        canvas.FeedConfig
+	BufferMerger            buffer.Merger
+	BufferMergerProvider    BufferMergerProvider
+	BufferMergeTimeout      time.Duration
+	BufferFocusWaitTimeout  time.Duration
+	BufferFocusPollInterval time.Duration
+	BufferFocusSettleDelay  time.Duration
+	BufferSelfPID           int
 	SaveHistoryAudio        func(ctx context.Context, audio domain.AudioBuffer) (string, error)
 	OnOpenAtLoginChanged func(bool) error
 	Clock                func() time.Time
@@ -109,6 +117,13 @@ type Controller struct {
 	activeCanvas       *canvasSession
 	canvasProcRec      *recordingSession
 	canvasSkip         *canvasSession
+	bufMu              sync.Mutex
+	buf                *buffer.Session
+	bufMerger          buffer.Merger
+	bufMergerLLMKey    string
+	bufMergeCancel     context.CancelFunc
+	bufMergeCancelGen  uint64
+	bufPinnedOnce      bool
 
 	subMu     sync.Mutex
 	nextSubID uint64
@@ -172,11 +187,13 @@ func NewController(deps Deps, options ...Option) *Controller {
 	}
 
 	lifeCtx, lifeStop := context.WithCancel(context.Background())
+	bufSession := buffer.NewSession(buffer.WithSessionClock(clock))
 	controller := &Controller{
 		lifeCtx:              lifeCtx,
 		lifeStop:             lifeStop,
 		deps:                 deps,
 		now:                  clock,
+		buf:                  bufSession,
 		successResetDelay:    resetDelay,
 		errorResetDelay:      errorDelay,
 		cancelResetDelay:     cancelDelay,
@@ -195,6 +212,7 @@ func NewController(deps Deps, options ...Option) *Controller {
 				Phase:   domain.CapsuleIdle,
 				Message: domain.Message{Key: "capsule.idle"},
 			},
+			Buffer:      bufSession.Snapshot(),
 			Permissions: perms,
 		},
 		subs: make(map[uint64]*subscriber),
@@ -395,6 +413,7 @@ func (c *Controller) Stop(ctx context.Context) error {
 		}
 		c.hotkeyWg.Wait()
 		c.workersWg.Wait()
+		c.closeBufferMerger()
 		c.closeCanvasRuntime()
 		c.flushVocabOnStop(ctx, pendingVocab)
 		c.lifeMu.Lock()
@@ -1085,6 +1104,7 @@ func cloneSnapshot(s domain.AppSnapshot) domain.AppSnapshot {
 	s.Sync.LastErrorArgs = slices.Clone(s.Sync.LastErrorArgs)
 	s.Settings = cloneSettings(s.Settings)
 	s.Capsule = cloneCapsuleState(s.Capsule)
+	s.Buffer = s.Buffer.Clone()
 	return s
 }
 

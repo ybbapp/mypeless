@@ -44,6 +44,7 @@ type recordingSession struct {
 	autoStopOnSilence bool
 	speechDetected    bool
 	lastSpeechAt      time.Time
+	bufferRound       bool
 }
 
 type hotkeyActiveResetter interface {
@@ -107,6 +108,10 @@ func shouldAutoStopOnSilence(settings domain.Settings, mode domain.HotkeyMode) b
 
 // StartRecording begins audio capture for HotkeyPTT or HotkeyTranslate.
 func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode) error {
+	return c.startRecording(ctx, mode, false)
+}
+
+func (c *Controller) startRecording(ctx context.Context, mode domain.HotkeyMode, forceBuffer bool) error {
 	if mode != domain.HotkeyPTT && mode != domain.HotkeyTranslate {
 		return fmt.Errorf("%w: unsupported recording mode %q", domain.ErrInvalidConfig, mode)
 	}
@@ -120,6 +125,10 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 		return context.Canceled
 	}
 	if c.trialPage || c.recStarting != nil || c.rec != nil || c.procActive || c.polish != nil {
+		c.mu.Unlock()
+		return domain.ErrBusy
+	}
+	if mode == domain.HotkeyPTT && (forceBuffer || c.snapshot.Settings.VoiceBufferMode || c.buf.Snapshot().Visible) && c.buf.Snapshot().Phase == domain.BufferMerging {
 		c.mu.Unlock()
 		return domain.ErrBusy
 	}
@@ -217,6 +226,12 @@ func (c *Controller) StartRecording(ctx context.Context, mode domain.HotkeyMode)
 		return context.Canceled
 	}
 	c.rec = rec
+	c.bufPinnedOnce = false
+	if mode == domain.HotkeyPTT && (forceBuffer || settings.VoiceBufferMode || c.buf.Snapshot().Visible) {
+		rec.bufferRound = true
+		c.buf.BeginRecording(target)
+		c.snapshot.Buffer = c.buf.Snapshot()
+	}
 	// Esc wins over a queued release. Never send cancelled audio to a stream.
 	if start.cancel {
 		close(rec.levelsDone)
@@ -321,6 +336,10 @@ func (c *Controller) stopRecording(ctx context.Context, expected *recordingSessi
 			}
 			return err
 		}
+		if rec.bufferRound {
+			c.buf.CancelRecording()
+			c.snapshot.Buffer = c.buf.Snapshot()
+		}
 		resetGen := c.setCapsuleErrorLocked(rec.mode, 0, mapAudioErrorKey(err))
 		c.publishLocked()
 		c.mu.Unlock()
@@ -392,6 +411,13 @@ func (c *Controller) cancelRecordingLocked() error {
 		return nil
 	}
 	if (rec == nil || rec.cancelled) && !procActive {
+		if c.buf.Snapshot().Phase == domain.BufferMerging {
+			c.mu.Unlock()
+			c.cancelActiveBufferMerge()
+			c.buf.CancelRecording()
+			c.publishBuffer()
+			return nil
+		}
 		if c.snapshot.Capsule.NeedsManualCopy {
 			c.resetGen++
 			c.setCapsuleIdleLocked()
@@ -410,6 +436,10 @@ func (c *Controller) cancelRecordingLocked() error {
 		rec.levelsStop()
 		rec.cancelled = true
 		mode = rec.mode
+		if rec.bufferRound {
+			c.buf.CancelRecording()
+			c.snapshot.Buffer = c.buf.Snapshot()
+		}
 	}
 	if procActive {
 		mode = c.snapshot.Capsule.Mode
@@ -599,6 +629,10 @@ func (c *Controller) runDictationPipeline(
 		}
 		c.procActive = false
 		c.procCancel = nil
+		if rec.bufferRound {
+			c.buf.CancelRecording()
+			c.snapshot.Buffer = c.buf.Snapshot()
+		}
 		resetGen := c.setCapsuleErrorLocked(mode, buf.Duration, key)
 		c.publishLocked()
 		c.mu.Unlock()
@@ -872,6 +906,28 @@ func (c *Controller) runDictationPipeline(
 		if vocab, ok := c.deps.Vocabulary.(interface{ ApplyCorrections(string) string }); ok {
 			processedText = vocab.ApplyCorrections(rawText)
 		}
+	}
+
+	// 2b. Route to persistent editable voice buffer when active.
+	if mode == domain.HotkeyPTT && !isCancelled() {
+		c.mu.Lock()
+		pinned := c.bufPinnedOnce
+		if pinned {
+			c.bufPinnedOnce = false
+		}
+		routeToBuffer := rec.bufferRound || pinned || c.buf.Snapshot().Visible || settings.VoiceBufferMode
+		if routeToBuffer && c.procActive && c.procGen == procGen {
+			c.procActive = false
+			c.canvasProcRec = nil
+			c.canvasSkip = nil
+			c.procCancel = nil
+			c.resetGen++
+			c.setCapsuleIdleLocked()
+			c.mu.Unlock()
+			c.completeBufferRound(target, processedText, settings, rec.bufferRound)
+			return
+		}
+		c.mu.Unlock()
 	}
 
 	// 3. Text injection.
