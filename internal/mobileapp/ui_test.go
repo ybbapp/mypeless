@@ -198,8 +198,8 @@ func TestToolbars(t *testing.T) {
 		view.Frame()
 	}
 
-	// Verify exact 6-key order: [ ⌨ ] [ ⇅ 导航 ] [ ⌫ ] [ Esc ] [ ⌘Z ] [ ↵ ]
-	labels := []string{"展开键盘", "导航", "⌫", "Esc", "⌘Z", "回车"}
+	// Verify exact 5-key toolbar order: [ ⌨ ] [ ⇅ 导航 ] [ ⌫· ] [ Esc· ] [ ⌘Z· ]
+	labels := []string{"展开键盘", "导航", "⌫", "Esc", "⌘Z"}
 	rects := make([]ui.Rect, len(labels))
 	for i, lbl := range labels {
 		rects[i] = view.bounds(lbl)
@@ -214,6 +214,10 @@ func TestToolbars(t *testing.T) {
 				t.Fatalf("key %s misaligned vertically: %+v vs %+v", lbl, rects[i], rects[0])
 			}
 		}
+	}
+	// Enter moved down to the bottom bar beside the voice key.
+	if enter := view.bounds("回车"); enter.Y <= rects[0].Y+rects[0].H {
+		t.Fatalf("enter should sit in bottom deck below 5-key toolbar: enter=%+v toolbar=%+v", enter, rects[0])
 	}
 
 	// Tap 导航 opens and closes navigation subrow without shifting bottom deck.
@@ -329,13 +333,18 @@ func TestToolbars(t *testing.T) {
 func TestVoiceAndEnter(t *testing.T) {
 	view := render(t, nil)
 	enter, voice, kbd, bk := view.bounds("回车"), view.bounds("轻点说话"), view.bounds("展开键盘"), view.bounds("⌫")
-	// Bottom voice card is 100% pure: full inner width (390 - 2*12 pad - 2*10 voicePad = 346dp).
-	if voice.H != 74 || voice.W < 340 {
-		t.Fatalf("idle voice button should span full card width without left enter button: voice=%+v", voice)
+	// Bottom voice card: ~73% wide big voice key + ~27% wide big Enter key, both full 74dp height.
+	innerW := voice.W + 8 + enter.W
+	voiceRatio := voice.W / (voice.W + enter.W)
+	enterRatio := enter.W / (voice.W + enter.W)
+	if voice.H != 74 || enter.H != 74 || voice.Y != enter.Y || innerW < 340 {
+		t.Fatalf("unexpected voice/enter geometry: voice=%+v enter=%+v innerW=%.1f", voice, enter, innerW)
 	}
-	// Enter sits fixed at the far right of the 6-key toolbar above the voice card.
-	if enter.Center().Y != kbd.Center().Y || enter.H != 34 || enter.Y+enter.H > voice.Y || enter.X <= bk.X {
-		t.Fatalf("toolbar enter should sit far right in 6-key row above voice deck: enter=%+v kbd=%+v bk=%+v voice=%+v", enter, kbd, bk, voice)
+	if voiceRatio < 0.72 || voiceRatio > 0.74 || enterRatio < 0.26 || enterRatio > 0.28 {
+		t.Fatalf("voice/enter width ratios out of spec: voice=%.3f enter=%.3f", voiceRatio, enterRatio)
+	}
+	if enter.X <= voice.X+voice.W || kbd.Center().Y != bk.Center().Y || kbd.Y+kbd.H > voice.Y {
+		t.Fatalf("enter should sit right of voice below 5-key toolbar: enter=%+v voice=%+v kbd=%+v bk=%+v", enter, voice, kbd, bk)
 	}
 	view.click("轻点说话")
 	if view.last().Action != "start" {
@@ -347,6 +356,9 @@ func TestVoiceAndEnter(t *testing.T) {
 	if cancel.X+cancel.W >= stop.X || cancel.W < 43.5 || cancel.H < 43.5 || cancel.W > 44.5 || cancel.H > 44.5 {
 		t.Fatalf("recording state should show left cancel button next to green voice button: cancel=%+v stop=%+v", cancel, stop)
 	}
+	if _, found := view.Find("回车"); found {
+		t.Fatal("big Enter button must be hidden during recording to prevent accidental press")
+	}
 	if view.HasText("⚡立即上屏") || view.HasText("立即上屏") {
 		t.Fatal("recording should not offer quick commit")
 	}
@@ -354,6 +366,7 @@ func TestVoiceAndEnter(t *testing.T) {
 	if view.last().Action != "stop" {
 		t.Fatal(view.messages)
 	}
+	view.message(`{"type":"caption","phase":"idle"}`)
 	view.click("回车")
 	if view.last().Key != "enter" || !slices.Equal(view.feedback, []string{"light", "success", "light"}) {
 		t.Fatal(view.recorder)
@@ -361,13 +374,19 @@ func TestVoiceAndEnter(t *testing.T) {
 }
 
 func TestClusterControls(t *testing.T) {
+	padHWithoutCluster := render(t, nil).bounds("触控板").H
 	view := render(t, func(remote *app) {
 		remote.receive(event{Type: "cluster-state", Enabled: true, ActiveHostID: "a", Hosts: []host{{ID: "a", Name: "Mac", Online: true}, {ID: "b", Name: "PC", Online: true}}})
 	})
-	view.click("PC")
-	if view.last().HostID != "b" || view.last().Reason != "manual" {
-		t.Fatal(view.messages)
+	if padH := view.bounds("触控板").H; padH != padHWithoutCluster {
+		t.Fatalf("cluster hostBar must be removed to reclaim trackpad height: got=%.1f want=%.1f", padH, padHWithoutCluster)
 	}
+	view.click("已连接")
+	view.click("PC")
+	if view.last().HostID != "b" || view.last().Reason != "manual" || view.remote.hostMenuOpen {
+		t.Fatal(view.messages, view.remote.hostMenuOpen)
+	}
+	view.click("已连接")
 	view.click("体感指向 · 关")
 	view.remote.motion.yaw = 45
 	view.click("一键校准")

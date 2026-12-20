@@ -124,6 +124,7 @@ func (a *app) setComposerMode(mode string, focusInput bool) {
 	if mode != "keyboard" {
 		mode = "voice"
 	}
+	a.closeHostMenu()
 	a.setTools("")
 	if mode == "voice" {
 		a.pendingKeyboardFocus = false
@@ -142,6 +143,7 @@ func (a *app) setComposerMode(mode string, focusInput bool) {
 func (a *app) dismissKeyboard() {
 	a.pendingKeyboardFocus = false
 	a.keyboardOpen.Set(false)
+	a.closeHostMenu()
 	a.setTools("")
 	a.clearModifiers()
 	if a.composerMode != nil && a.composerMode.Peek() != "voice" {
@@ -273,6 +275,7 @@ func (a *app) composer() {
 	send := func() { a.sendKeyboard(t("lost")) }
 	size, insets := ctx.Size(), ctx.SafeArea()
 	ui.Watch(a.keyboardOpen.Get, func(open, _ bool) {
+		a.closeHostMenu()
 		a.setTools("")
 		if !open {
 			a.clearModifiers()
@@ -408,8 +411,12 @@ func (a *app) voiceDeck(size ui.Reader[ui.Size]) {
 		})
 
 		// Center slot: primary voice control (tap <260ms toggle, hold >=260ms PTT, drag up >=56dp cancel).
+		// Shares 73% width with the big Enter button in idle state; fills remaining width during active voice.
 		centerBtn := ui.Box().KeepFocus().Role(ui.RoleButton).Label(voiceStateLabel).OnPointer(func(e ui.PointerEvent) {
 			a.lastActivity = ctx.Now()
+			if e.Kind == ui.PointerPress {
+				a.closeHostMenu()
+			}
 			switch e.Kind {
 			case ui.PointerPress:
 				pointerUsed = true
@@ -531,7 +538,7 @@ func (a *app) voiceDeck(size ui.Reader[ui.Size]) {
 				a.startVoice()
 			}
 		}).Style(
-			s.Grow(1), s.Basis(0), s.Height(s.Fill),
+			s.Grow(73), s.Basis(0), s.Height(s.Fill),
 			s.Pressed(s.Scale(.975)),
 			ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
 		).Draw(func(p *ui.Painter, r ui.Rect) {
@@ -612,7 +619,11 @@ func (a *app) voiceDeck(size ui.Reader[ui.Size]) {
 			}
 
 			font := s.Of(s.FontSize(15), s.FontWeight(s.Semibold), s.MaxLines(1))
-			layout := ctx.ShapeText(text, font, max(24, r.W-56))
+			padReserve := float32(40)
+			if showWave {
+				padReserve = 56
+			}
+			layout := ctx.ShapeText(text, font, max(24, r.W-padReserve))
 			const iconSize = float32(20)
 			const gap = float32(8)
 			waveW := float32(0)
@@ -663,6 +674,111 @@ func (a *app) voiceDeck(size ui.Reader[ui.Size]) {
 		if a.voiceLevel != nil {
 			ui.Watch(a.voiceLevel.Get, func(_, _ float32) { centerBtn.Repaint() })
 		}
+
+		// Right slot: dedicated large Enter key (~27% width, full bottom-bar height) in idle state only.
+		// Hidden during recording/starting/cancellable voice states to prevent accidental Enter presses.
+		watch(a, func() bool {
+			state := a.voiceControls()
+			return state.recording || state.starting || state.cancellable
+		}, func() {
+			state := a.voiceControls()
+			if state.recording || state.starting || state.cancellable {
+				return
+			}
+			var (
+				pressing    bool
+				longPressed bool
+				pointerUsed bool
+				holdCancel  func()
+			)
+			stopEnterHold := func() {
+				if holdCancel != nil {
+					holdCancel()
+					holdCancel = nil
+				}
+			}
+			ui.OnCleanup(stopEnterHold)
+			sendEnter := func() {
+				a.closeHostMenu()
+				a.pad.send(command{Type: "key", Key: "enter"})
+				a.pad.haptic.Light()
+			}
+			enterBtn := ui.Box().KeepFocus().Role(ui.RoleButton).Label(t("return")).OnPointer(func(e ui.PointerEvent) {
+				a.lastActivity = ctx.Now()
+				switch e.Kind {
+				case ui.PointerPress:
+					pointerUsed = true
+					a.closeHostMenu()
+					stopEnterHold()
+					pressing = true
+					longPressed = false
+					holdCancel = ctx.After(toolbarHoldDelay, func() {
+						holdCancel = nil
+						if !pressing {
+							return
+						}
+						longPressed = true
+						if a.tools == "回车" {
+							a.setTools("")
+						} else {
+							a.setTools("回车")
+						}
+						a.pad.haptic.Medium()
+					})
+				case ui.PointerRelease:
+					stopEnterHold()
+					if !pressing {
+						return
+					}
+					wasLong := longPressed
+					pressing = false
+					longPressed = false
+					if !wasLong {
+						sendEnter()
+					}
+				case ui.PointerCancel:
+					stopEnterHold()
+					pressing = false
+					longPressed = false
+				}
+			}).OnClick(func() {
+				if pointerUsed {
+					pointerUsed = false
+					return
+				}
+				a.lastActivity = ctx.Now()
+				sendEnter()
+			}).Style(
+				s.Grow(27), s.Basis(0), s.Height(s.Fill),
+				s.Pressed(s.Scale(.95)),
+				ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+			).Draw(func(p *ui.Painter, r ui.Rect) {
+				dark := p.Theme().Dark
+				m := composerMetrics(size.Get())
+				radius := m.btnRadius
+				active := a.tools == "回车"
+				bg := composerColor(dark, "#2A3346", "#E6ECF5")
+				fg := composerColor(dark, "#F1F5F9", "#0F172A")
+				border := composerColor(dark, "#F8FAFC", "#0F172A").Alpha(.09)
+				if !dark {
+					border = s.Hex("#0F172A").Alpha(.08)
+				}
+				if active {
+					bg = accent
+					fg = s.Hex("#FFFFFF")
+				}
+				p.Fill(r, bg, radius)
+				if !active {
+					p.Border(r, border, 1, radius)
+				}
+				drawIcon(p, r, "enter-lg", fg)
+				if !active {
+					dot := composerColor(dark, "#94A3B8", "#64748B").Alpha(.42)
+					p.FillPath(new(ui.Path).Circle(r.X+r.W-11, r.Y+r.H-11, 2.2), dot)
+				}
+			})
+			ui.Watch(a.toolsSig.Get, func(_, _ string) { enterBtn.Repaint() })
+		})
 	})
 }
 

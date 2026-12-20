@@ -151,6 +151,20 @@ func drawIcon(painter *ui.Painter, rect ui.Rect, kind string, color s.Color) {
 		painter.StrokePath(shaft, 2.2, color)
 		head := new(ui.Path).MoveTo(cx-2.5, cy-2.8).LineTo(cx-7, cy+1.5).LineTo(cx-2.5, cy+5.8)
 		painter.StrokePath(head, 2.2, color)
+	case "enter-lg":
+		shaft := new(ui.Path).MoveTo(cx+10, cy-7.5).LineTo(cx+10, cy+2).LineTo(cx-9, cy+2)
+		painter.StrokePath(shaft, 2.6, color)
+		head := new(ui.Path).MoveTo(cx-3.2, cy-3.8).LineTo(cx-9.5, cy+2).LineTo(cx-3.2, cy+7.8)
+		painter.StrokePath(head, 2.6, color)
+	case "chevron-down":
+		p := new(ui.Path).MoveTo(cx-4.5, cy-2).LineTo(cx, cy+2.5).LineTo(cx+4.5, cy-2)
+		painter.StrokePath(p, 1.9, color)
+	case "check":
+		p := new(ui.Path).MoveTo(cx-5.5, cy+0.4).LineTo(cx-1.6, cy+4.2).LineTo(cx+5.8, cy-3.6)
+		painter.StrokePath(p, 2.2, color)
+	case "plus":
+		strokeLine(painter, cx-5.5, cy, cx+5.5, cy, 2.0, color)
+		strokeLine(painter, cx, cy-5.5, cx, cy+5.5, 2.0, color)
 	case "stop":
 		painter.Fill(ui.Rect{X: cx - 5.5, Y: cy - 5.5, W: 11, H: 11}, color, 2.5)
 	case "close":

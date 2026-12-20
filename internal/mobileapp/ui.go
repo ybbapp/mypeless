@@ -122,9 +122,32 @@ func (remote *app) applyTheme(context *ui.Context) {
 	remote.dark = context.Theme().Dark
 }
 
+func (remote *app) closeHostMenu() {
+	if !remote.hostMenuOpen {
+		return
+	}
+	remote.hostMenuOpen = false
+	remote.refresh()
+}
+
+func (remote *app) toggleHostMenu() {
+	if remote.hostMenuOpen {
+		remote.hostMenuOpen = false
+		remote.pad.haptic.Selection()
+		remote.refresh()
+		return
+	}
+	remote.dismissKeyboard()
+	remote.setTools("")
+	remote.hostMenuOpen = true
+	remote.pad.haptic.Selection()
+	remote.refresh()
+}
+
 func (remote *app) content() {
 	context := ui.Current()
 	remote.lastActivity = context.Now()
+	size := context.Size()
 	ui.Column().OnTouch(func(ui.Touch) { remote.lastActivity = context.Now() }).Style(s.Width(s.Fill), s.Height(s.Fill), s.Dynamic(func() s.Attr {
 		gap, pad := float32(8), float32(10)
 		if remote.keyboardOpen.Get() {
@@ -133,11 +156,11 @@ func (remote *app) content() {
 		return s.Of(s.Background(composerColor(context.Theme().Dark, "#0B0F14", "#F3F6F9")), s.Gap(gap), s.Padding(pad, 12))
 	})).Children(func() {
 		type header struct {
-			connected, reconnecting, settings, recent, dark, hover, control bool
-			host, status, banners                                           string
+			connected, reconnecting, settings, recent, dark, hover, control, menuOpen bool
+			host, status, banners, activeHost, ip                                     string
 		}
 		watch(remote, func() header {
-			return header{remote.connected, remote.reconnecting, remote.settings, len(remote.recent) > 0, context.Theme().Dark, remote.dropHover, remote.hasControl(), remote.info.HostName, remote.status, strings.Join(remote.versions.banners(remote.info), "\x00")}
+			return header{remote.connected, remote.reconnecting, remote.settings, len(remote.recent) > 0, context.Theme().Dark, remote.dropHover, remote.hasControl(), remote.hostMenuOpen, remote.info.HostName, remote.status, strings.Join(remote.versions.banners(remote.info), "\x00"), remote.cluster.ActiveHostID, remote.info.ConnectedIP}
 		}, func() {
 			name := "Mypeless Remote"
 			if remote.connected {
@@ -148,6 +171,8 @@ func (remote *app) content() {
 				if remote.reconnecting {
 					name = "重连中…"
 				}
+			} else if len(remote.recent) > 0 {
+				name = "未连接"
 			}
 			if remote.settings {
 				name = "设置"
@@ -158,7 +183,9 @@ func (remote *app) content() {
 				theme = "浅色"
 				themeIcon = "sun"
 			}
-			ui.Row().KeepFocus().Style(s.Width(s.Fill), s.Height(40), s.NoShrink(true), s.Align(s.Center)).Children(func() {
+			showRight := remote.connected || len(remote.recent) > 0 || remote.settings
+			showCapsule := !remote.settings && (remote.connected || len(remote.recent) > 0)
+			ui.Row().KeepFocus().Style(s.Width(s.Fill), s.Height(40), s.NoShrink(true), s.Align(s.Center), s.Gap(8)).Children(func() {
 				iconButton(theme, themeIcon, s.Palette.Text, func() {
 					remote.prefs.Theme = "dark"
 					if context.Theme().Dark {
@@ -167,13 +194,51 @@ func (remote *app) content() {
 					remote.applyTheme(context)
 					remote.savePreferences()
 				}).Style(s.Width(38), s.Basis(38), s.Height(36), s.Grow(0), s.Radius(12))
-				ui.Text(name).Style(s.Grow(1), s.Basis(0), s.TextAlign(s.Center), s.MaxLines(1), s.FontSize(17), s.FontWeight(s.Semibold))
-				if remote.connected || len(remote.recent) > 0 || remote.settings {
+				ui.Box().KeepFocus().Style(s.Grow(1), s.Basis(0), s.Align(s.Center), s.Justify(s.Center), s.MinWidth(0)).Children(func() {
+					if !showCapsule {
+						ui.Text(name).Style(s.TextAlign(s.Center), s.MaxLines(1), s.FontSize(17), s.FontWeight(s.Semibold))
+						return
+					}
+					dark := context.Theme().Dark
+					dotColor := composerColor(dark, "#94A3B8", "#64748B")
+					if remote.reconnecting {
+						dotColor = composerColor(dark, "#F59E0B", "#D97706")
+					} else if remote.connected {
+						dotColor = composerColor(dark, "#10B981", "#059669")
+					}
+					pillBg := composerColor(dark, "#181C24", "#FFFFFF")
+					pillBorder := composerColor(dark, "#F8FAFC", "#0F172A").Alpha(.11)
+					if remote.hostMenuOpen {
+						pillBorder = accent.Alpha(.50)
+					}
+					rot := float32(0)
+					if remote.hostMenuOpen {
+						rot = 180
+					}
+					ui.Row().KeepFocus().Role(ui.RoleButton).Label(name).OnClick(func() {
+						remote.lastActivity = context.Now()
+						remote.toggleHostMenu()
+					}).Style(
+						s.Height(34), s.Padding(0, 12), s.Gap(6), s.MaxWidth(s.Fill),
+						s.Radius(17), s.Background(pillBg), s.BorderWidth(1), s.BorderColor(pillBorder),
+						s.Align(s.Center), s.Justify(s.Center),
+						s.Pressed(s.Scale(.96)),
+						ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+					).Children(func() {
+						ui.Box().Style(s.Width(7), s.Height(7), s.Radius(4), s.Background(dotColor), s.NoShrink(true))
+						ui.Text(name).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"), s.Shrink(1))
+						ui.Box().Style(s.Width(12), s.Height(12), s.NoShrink(true), s.Rotate(rot)).Draw(func(p *ui.Painter, r ui.Rect) {
+							drawIcon(p, r, "chevron-down", s.Palette.TextMuted)
+						})
+					})
+				})
+				if showRight {
 					label, icon := "设置", "gear"
 					if remote.settings {
 						label, icon = "返回", "back"
 					}
 					iconButton(label, icon, s.Palette.Text, func() {
+						remote.closeHostMenu()
 						remote.closeScreen()
 						remote.dismissKeyboard()
 						remote.settings = !remote.settings
@@ -182,6 +247,8 @@ func (remote *app) content() {
 						}
 						remote.refresh()
 					}).Style(s.Width(38), s.Basis(38), s.Height(36), s.Grow(0), s.Radius(12))
+				} else {
+					ui.Box().Style(s.Width(38), s.Basis(38), s.Height(36), s.Grow(0))
 				}
 			})
 			if remote.reconnecting {
@@ -216,7 +283,7 @@ func (remote *app) content() {
 		})
 		ui.DynamicOn(func() string {
 			remote.revision.Get()
-			if remote.settings || remote.backgrounded || remote.scanner != nil || (remote.connected && !remote.choosingHost) {
+			if remote.settings || remote.backgrounded || remote.scanner != nil || (remote.connected && !remote.hostMenuOpen) {
 				return ""
 			}
 			return strings.Join(remote.recent, "\n")
@@ -231,9 +298,6 @@ func (remote *app) content() {
 				return "settings"
 			}
 			if remote.connected {
-				if remote.choosingHost {
-					return "devices"
-				}
 				return "pad"
 			}
 			return "pair"
@@ -243,9 +307,6 @@ func (remote *app) content() {
 				remote.dynamic(remote.pairingPage)
 			case "settings":
 				ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() { ui.Column().Style(s.Gap(10)).Children(func() { remote.dynamic(remote.preferences) }) })
-			case "devices":
-				row(func() { button("返回遥控器", func() { remote.choosingHost = false; remote.refresh() }) })
-				remote.devicePicker()
 			case "pad":
 				ui.Column().KeepFocus().Style(s.Width(s.Fill), s.NoShrink(true), s.Gap(4)).Children(remote.sessionBar)
 				remote.stage()
@@ -262,6 +323,7 @@ func (remote *app) content() {
 				})
 			}
 		})
+		remote.hostDropdown(size)
 	})
 }
 
@@ -520,6 +582,7 @@ func (remote *app) preferences() {
 }
 
 func (remote *app) black() {
+	remote.hostMenuOpen = false
 	remote.closeScreen()
 	remote.dismissKeyboard()
 	remote.blackout = true
@@ -576,9 +639,6 @@ func (remote *app) sessionBar() {
 				}
 			}).Style(s.Height(36), s.Basis(40), s.Grow(0), s.Background(bg), s.Radius(12))
 		})
-		if len(remote.recent) >= 2 {
-			button("切换设备", func() { remote.dismissKeyboard(); remote.closeScreen(); remote.choosingHost = true; remote.refresh() }).Style(s.Height(36), s.Basis(78), s.Grow(0), s.FontSize(13))
-		}
 		iconButton("省电黑屏", "oled", s.Palette.Text, remote.black).Style(s.Height(36), s.Basis(44), s.Width(44), s.Grow(0), s.Radius(12))
 		watch(remote, func() [2]bool { return [2]bool{remote.hasControl() && !remote.reconnecting, remote.muted} }, func() {
 			if remote.hasControl() && !remote.reconnecting {
@@ -640,7 +700,6 @@ func (remote *app) sessionBar() {
 				button("立即让出", func() { remote.pad.send(command{Type: "yield-control"}) })
 			})
 		}
-		ui.Show(func() bool { return !remote.keyboardOpen.Get() }, remote.hostBar)
 	})
 }
 
@@ -808,25 +867,186 @@ func (remote *app) captionBar() {
 	})
 }
 
-func (remote *app) hostBar() {
-	if !remote.cluster.Enabled || len(remote.cluster.Hosts) < 2 {
-		return
-	}
-	row(func() {
-		for _, item := range remote.cluster.Hosts {
-			chip := button(item.Name, func() { remote.switchHost(item.ID, "manual") }).Disabled(!item.Online)
-			if item.ID == remote.cluster.ActiveHostID {
-				chip.Style(s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
-			}
+func (remote *app) hostDropdown(size ui.Reader[ui.Size]) {
+	ctx := ui.Current()
+	watch(remote, func() bool {
+		return remote.hostMenuOpen && !remote.settings && !remote.blackout
+	}, func() {
+		if !remote.hostMenuOpen || remote.settings || remote.blackout {
+			return
 		}
-	})
-	row(func() {
-		label := "体感指向 · 关"
-		if remote.motion.enabled {
-			label = "体感指向 · 开"
-		}
-		button(label, remote.toggleMotion)
-		button("一键校准", func() { remote.motion.calibrate(); remote.pad.haptic.Selection(); remote.padLoop.Start() }).Disabled(!remote.motion.enabled)
+		ui.Box().KeepFocus().Label("收起设备列表").OnClick(func() {
+			remote.lastActivity = ctx.Now()
+			remote.closeHostMenu()
+		}).Style(
+			s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Left(0), s.Right(0),
+			s.ZIndex(30),
+		)
+		enter := ui.NewAnimated(0, ui.Animation{Duration: 140 * time.Millisecond})
+		enter.Set(1)
+		ui.Column().KeepFocus().Style(
+			s.Position(s.Absolute), s.Top(56), s.Left(12), s.Right(12),
+			s.ZIndex(40), s.Padding(6), s.Radius(18), s.BorderWidth(1), s.Gap(2),
+			s.Dynamic(func() s.Attr {
+				dark := ctx.Theme().Dark
+				bg := composerColor(dark, "#181C24", "#FFFFFF")
+				border := composerColor(dark, "#F8FAFC", "#0F172A").Alpha(.12)
+				shadow := s.BoxShadow{Y: 8, Blur: 24, Color: s.Hex("#0F172A").Alpha(.14)}
+				if dark {
+					shadow = s.BoxShadow{Y: 10, Blur: 28, Color: s.Hex("#000000").Alpha(.48)}
+				}
+				v := enter.Get()
+				maxH := float32(340)
+				if h := size.Get().Height; h > 0 {
+					maxH = max(140, min(maxH, h-90))
+				}
+				return s.Of(s.Background(bg), s.BorderColor(border), s.Shadow(shadow), s.MaxHeight(maxH), s.Opacity(v), s.Translate(0, -6*(1-v)))
+			}),
+		).Children(func() {
+			ui.ScrollView().KeepFocus().Style(s.Width(s.Fill), s.Shrink(1)).Children(func() {
+				ui.Column().KeepFocus().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+					dark := ctx.Theme().Dark
+					dividerColor := composerColor(dark, "#F8FAFC", "#0F172A").Alpha(.08)
+					activeBg := accent.Alpha(.10)
+					if dark {
+						activeBg = accent.Alpha(.16)
+					}
+					if len(remote.recent) == 0 && remote.connected {
+						title := strings.TrimSpace(remote.info.HostName)
+						if title == "" {
+							title = "当前电脑"
+						}
+						dotColor := composerColor(dark, "#10B981", "#059669")
+						ui.Row().KeepFocus().Role(ui.RoleButton).Label(title).OnClick(func() {
+							remote.closeHostMenu()
+						}).Style(s.Width(s.Fill), s.Height(50), s.Padding(0, 12), s.Gap(10), s.Radius(12), s.Background(activeBg), s.Align(s.Center)).Children(func() {
+							ui.Box().Style(s.Width(8), s.Height(8), s.Radius(4), s.Background(dotColor), s.NoShrink(true))
+							ui.Column().Style(s.Grow(1), s.Basis(0), s.Gap(1)).Children(func() {
+								ui.Text(title).Style(s.FontSize(14.5), s.FontWeight(s.Semibold), s.MaxLines(1), s.Ellipsis("…"))
+								statusText := "已连接"
+								if remote.reconnecting {
+									statusText = "重连中…"
+								}
+								ui.Text(statusText).Style(s.FontSize(12), s.TextColor(dotColor), s.MaxLines(1))
+							})
+							ui.Box().Style(s.Width(16), s.Height(16), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+								drawIcon(p, r, "check", accent)
+							})
+						})
+					} else {
+						ui.DynamicOn(remote.routes.Get, func(int) {
+							currentLink := remote.currentRoomLink()
+							for _, link := range remote.sortedHosts() {
+								room, err := parsePairing(link)
+								if err != nil {
+									continue
+								}
+								targetLink := link
+								meta := remote.hostsMeta[link]
+								title := strings.TrimSpace(meta.HostName)
+								if title == "" {
+									title = strings.TrimPrefix(strings.TrimPrefix(room.origin, "https://"), "http://")
+								}
+								isCurrent := remote.connected && link == currentLink
+								route, checked := remote.found[link]
+								dotColor := composerColor(dark, "#94A3B8", "#94A3B8").Alpha(.48)
+								statusColor := s.Palette.TextMuted
+								if route.online || (isCurrent && !remote.reconnecting) {
+									dotColor = composerColor(dark, "#10B981", "#059669")
+									statusColor = dotColor
+								} else if !checked && remote.computeHost(link).IP != "" {
+									dotColor = composerColor(dark, "#F59E0B", "#D97706")
+								}
+								rowBg := s.Transparent
+								if isCurrent {
+									rowBg = activeBg
+								}
+								ui.Row().KeepFocus().Role(ui.RoleButton).Label(title).OnClick(func() {
+									remote.lastActivity = ctx.Now()
+									remote.hostMenuOpen = false
+									if isCurrent && !remote.reconnecting {
+										remote.refresh()
+										return
+									}
+									remote.openPairing(targetLink)
+								}).Style(
+									s.Width(s.Fill), s.Height(50), s.Padding(0, 12), s.Gap(10),
+									s.Radius(12), s.Background(rowBg), s.Align(s.Center), s.NoShrink(true),
+									s.Pressed(s.Scale(.98)),
+									ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+								).Children(func() {
+									ui.Box().Style(s.Width(8), s.Height(8), s.Radius(4), s.Background(dotColor), s.NoShrink(true))
+									ui.Column().Style(s.Grow(1), s.Basis(0), s.Gap(1)).Children(func() {
+										ui.Text(title).Style(s.FontSize(14.5), s.FontWeight(s.Semibold), s.MaxLines(1), s.Ellipsis("…"))
+										ui.Text(remote.hostStatus(targetLink)).Style(s.FontSize(12), s.TextColor(statusColor), s.MaxLines(1))
+									})
+									if isCurrent {
+										ui.Box().Style(s.Width(16), s.Height(16), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+											drawIcon(p, r, "check", accent)
+										})
+									}
+								})
+							}
+						})
+					}
+					if remote.connected && remote.cluster.Enabled && len(remote.cluster.Hosts) >= 2 {
+						ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Margin(4, 6), s.Background(dividerColor))
+						ui.Column().KeepFocus().Style(s.Width(s.Fill), s.Gap(6), s.Padding(4, 6)).Children(func() {
+							row(func() {
+								for _, item := range remote.cluster.Hosts {
+									h := item
+									chip := button(h.Name, func() {
+										remote.hostMenuOpen = false
+										remote.switchHost(h.ID, "manual")
+										remote.refresh()
+									}).Style(s.Height(34), s.FontSize(13), s.Radius(10)).Disabled(!h.Online)
+									if h.ID == remote.cluster.ActiveHostID {
+										chip.Style(s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
+									}
+								}
+							})
+							watch(remote, func() bool { return remote.motion.enabled }, func() {
+								row(func() {
+									label := "体感指向 · 关"
+									if remote.motion.enabled {
+										label = "体感指向 · 开"
+									}
+									button(label, remote.toggleMotion).Style(s.Height(34), s.FontSize(13), s.Radius(10))
+									button("一键校准", func() {
+										remote.motion.calibrate()
+										remote.pad.haptic.Selection()
+										if remote.padLoop != nil {
+											remote.padLoop.Start()
+										}
+									}).Style(s.Height(34), s.FontSize(13), s.Radius(10)).Disabled(!remote.motion.enabled)
+								})
+							})
+						})
+					}
+					ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Margin(4, 6), s.Background(dividerColor))
+					ui.Row().KeepFocus().Role(ui.RoleButton).Label("配对新电脑").OnClick(func() {
+						remote.lastActivity = ctx.Now()
+						remote.hostMenuOpen = false
+						if remote.connected || remote.connecting {
+							remote.disconnect()
+						} else {
+							remote.manualPair = false
+							remote.refresh()
+						}
+					}).Style(
+						s.Width(s.Fill), s.Height(42), s.Padding(0, 12), s.Gap(8),
+						s.Radius(12), s.Align(s.Center), s.NoShrink(true),
+						s.Pressed(s.Scale(.98)),
+						ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+					).Children(func() {
+						ui.Box().Style(s.Width(16), s.Height(16), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+							drawIcon(p, r, "plus", accent)
+						})
+						ui.Text("配对新电脑").Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(accent), s.MaxLines(1))
+					})
+				})
+			})
+		})
 	})
 }
 
@@ -1027,6 +1247,10 @@ func (remote *app) trackpad() {
 		pos := point{float64(input.X), float64(input.Y)}
 		switch input.Kind {
 		case ui.PointerPress:
+			if remote.hostMenuOpen {
+				remote.closeHostMenu()
+				return
+			}
 			if remote.tools != "" {
 				remote.setTools("")
 			}
