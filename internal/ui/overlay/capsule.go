@@ -43,7 +43,20 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 
 		isHidden := func() bool {
 			s := snapSig.Get()
+			if s.Buffer.Visible {
+				return true
+			}
 			return s.Capsule.Phase == domain.CapsuleIdle && s.Settings.HideCapsuleWhenIdle && !capsuleNeedsManualCopy(s.Capsule)
+		}
+
+		bc, _ := ctrl.(domain.BufferController)
+		var pinToBuffer func()
+		if bc != nil {
+			pinToBuffer = func() {
+				go func() {
+					_ = bc.PinDictationToBuffer(context.Background())
+				}()
+			}
 		}
 
 		cancelRecording := func() {
@@ -150,11 +163,11 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 							case domain.CapsuleIdle:
 								renderCapsuleIdle(tr, snapSig, lang, startRecording)
 							case domain.CapsuleListening:
-								renderCapsuleListening(tr, snapSig, levels, lang, cycleLanguage, cancelRecording, resetCanvasSession)
+								renderCapsuleListening(tr, snapSig, levels, lang, cycleLanguage, cancelRecording, resetCanvasSession, pinToBuffer)
 							case domain.CapsuleTranscribing:
-								renderCapsuleTranscribing(tr, snapSig, lang, cancelRecording, resetCanvasSession)
+								renderCapsuleTranscribing(tr, snapSig, lang, cancelRecording, resetCanvasSession, pinToBuffer)
 							case domain.CapsulePolishing:
-								renderCapsulePolishing(tr, snapSig, lang, skipPolish, cancelRecording, resetCanvasSession)
+								renderCapsulePolishing(tr, snapSig, lang, skipPolish, cancelRecording, resetCanvasSession, pinToBuffer)
 							case domain.CapsuleInjecting:
 								renderCapsuleInjecting(tr, lang)
 							case domain.CapsuleSuccess:
@@ -277,6 +290,7 @@ func renderCapsuleListening(
 	onCycleLang func(),
 	onCancel func(),
 	onResetCanvas func(),
+	onPinToBuffer func(),
 ) {
 	modeAccent := func() style.Color {
 		return modeAccentColor(snapSig.Get().Capsule.Mode)
@@ -362,6 +376,9 @@ func renderCapsuleListening(
 		).Children(func() {
 			capsuleLanguageButton(tr, snapSig, lang, onCycleLang)
 			capsuleRoutePill(tr, snapSig, lang)
+			if onPinToBuffer != nil {
+				capsulePinBufferButton(func() string { return tr.T(lang(), "buffer.pinToBuffer") }, onPinToBuffer)
+			}
 			capsuleCancelButton(func() string { return tr.T(lang(), "capsule.cancelRecording") }, onCancel)
 		})
 	})
@@ -423,6 +440,7 @@ func renderCapsuleTranscribing(
 	lang func() domain.Language,
 	onCancel func(),
 	onResetCanvas func(),
+	onPinToBuffer func(),
 ) {
 	hasPartial := func() bool {
 		cs := snapSig.Get().Capsule
@@ -461,6 +479,9 @@ func renderCapsuleTranscribing(
 			style.NoShrink(true),
 		).Children(func() {
 			capsuleRoutePill(tr, snapSig, lang)
+			if onPinToBuffer != nil {
+				capsulePinBufferButton(func() string { return tr.T(lang(), "buffer.pinToBuffer") }, onPinToBuffer)
+			}
 			capsuleCancelButton(func() string { return tr.T(lang(), "capsule.cancelProcessing") }, onCancel)
 		})
 	})
@@ -495,6 +516,7 @@ func renderCapsulePolishing(
 	onSkipPolish func(),
 	onCancel func(),
 	onResetCanvas func(),
+	onPinToBuffer func(),
 ) {
 	canSkip := func() bool {
 		return snapSig.Get().Capsule.CanSkipPolish
@@ -597,6 +619,9 @@ func renderCapsulePolishing(
 					})
 			})
 
+			if onPinToBuffer != nil {
+				capsulePinBufferButton(func() string { return tr.T(lang(), "buffer.pinToBuffer") }, onPinToBuffer)
+			}
 			capsuleCancelButton(func() string { return tr.T(lang(), "capsule.cancelPolishing") }, onCancel)
 		})
 	})
@@ -1386,6 +1411,27 @@ func capsuleRoutePill(
 						return style.TextColor(colorRouteCloudFg)
 					}),
 				)
+		})
+}
+
+func capsulePinBufferButton(label func() string, onClick func()) {
+	ui.ButtonBase().
+		Label(label).
+		OnClick(onClick).
+		Style(
+			style.Width(24),
+			style.Height(24),
+			style.Radius(12),
+			style.Align(style.Center),
+			style.Justify(style.Center),
+			style.Background(colorChipBg),
+			style.Cursor(style.CursorPointer),
+			style.Hover(style.Background(colorChipHover)),
+			style.Pressed(style.Background(colorChipPressed)),
+			style.NoShrink(true),
+		).
+		Children(func() {
+			drawPinIcon(11.5, colorCancelIcon)
 		})
 }
 
