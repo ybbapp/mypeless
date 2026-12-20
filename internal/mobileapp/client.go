@@ -91,6 +91,9 @@ type command struct {
 	BundleID  string   `json:"bundleId,omitempty"`
 	HostID    string   `json:"hostId,omitempty"`
 	Reason    string   `json:"reason,omitempty"`
+	ID        uint32   `json:"id,omitempty"`
+	Seq       uint32   `json:"seq,omitempty"`
+	Delta     int      `json:"delta,omitempty"`
 	DX, DY    float64  `json:"-"`
 }
 
@@ -138,9 +141,47 @@ type event struct {
 	ProtocolVersion                                                 json.Number
 	AppVersion, UpdateReadyVersion                                  string
 	Enabled                                                         bool
+	Accessibility                                                   bool
+	AppSwitcher                                                     bool
+	SwitchID                                                        uint32 `json:"-"`
+	SwitchState                                                     string `json:"-"`
 	ActiveHostID, FromHostID, ToHostID, Edge, Reason                string
 	Hosts                                                           []host
 	Items                                                           []application
+}
+
+func (e *event) UnmarshalJSON(data []byte) error {
+	var peek struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(data, &peek); err != nil {
+		return err
+	}
+	if peek.Type == "app-switch-state" {
+		var msg struct {
+			Type   string `json:"type"`
+			ID     uint32 `json:"id"`
+			State  string `json:"state"`
+			Reason string `json:"reason"`
+		}
+		if err := json.Unmarshal(data, &msg); err != nil {
+			return err
+		}
+		*e = event{
+			Type:        msg.Type,
+			SwitchID:    msg.ID,
+			SwitchState: msg.State,
+			Reason:      msg.Reason,
+		}
+		return nil
+	}
+	type plainEvent event
+	var out plainEvent
+	if err := json.Unmarshal(data, &out); err != nil {
+		return err
+	}
+	*e = event(out)
+	return nil
 }
 
 type signal struct {

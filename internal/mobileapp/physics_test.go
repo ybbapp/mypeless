@@ -3,24 +3,51 @@ package mobileapp
 import (
 	"math"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 )
 
 type recorder struct {
+	mu       sync.Mutex
 	messages []command
 	feedback []string
 }
 
-func (record *recorder) Light()     { record.feedback = append(record.feedback, "light") }
-func (record *recorder) Medium()    { record.feedback = append(record.feedback, "medium") }
-func (record *recorder) Selection() { record.feedback = append(record.feedback, "selection") }
-func (record *recorder) Success()   { record.feedback = append(record.feedback, "success") }
+func (record *recorder) Light() {
+	record.mu.Lock()
+	record.feedback = append(record.feedback, "light")
+	record.mu.Unlock()
+}
+func (record *recorder) Medium() {
+	record.mu.Lock()
+	record.feedback = append(record.feedback, "medium")
+	record.mu.Unlock()
+}
+func (record *recorder) Selection() {
+	record.mu.Lock()
+	record.feedback = append(record.feedback, "selection")
+	record.mu.Unlock()
+}
+func (record *recorder) Success() {
+	record.mu.Lock()
+	record.feedback = append(record.feedback, "success")
+	record.mu.Unlock()
+}
 func (record *recorder) send(message command) bool {
+	record.mu.Lock()
 	record.messages = append(record.messages, message)
+	record.mu.Unlock()
 	return true
 }
+func (record *recorder) snapshot() []command {
+	record.mu.Lock()
+	defer record.mu.Unlock()
+	return slices.Clone(record.messages)
+}
 func (record *recorder) last() command {
+	record.mu.Lock()
+	defer record.mu.Unlock()
 	if len(record.messages) == 0 {
 		return command{}
 	}
@@ -185,12 +212,171 @@ func TestHoldSwitch(t *testing.T) {
 	pad, record := setupPad()
 	pad.apps = []application{{PID: 1, Active: true}, {PID: 2}, {PID: 3}}
 	now := time.Now()
-	pad.press(point{}, now)
-	pad.move(point{90, 0}, now.Add(time.Second))
-	pad.release(now, false)
-	if record.last().PID != 3 || !slices.Equal(record.feedback, []string{"medium", "selection", "selection"}) {
+	pad.press(point{100, 200}, now)
+	// Must not trigger before 360ms.
+	pad.hold(now.Add(359 * time.Millisecond))
+	if pad.switching {
+		t.Fatal("triggered app switch before 360ms")
+	}
+	pad.move(point{192, 200}, now.Add(360*time.Millisecond))
+	pad.release(now.Add(400*time.Millisecond), false)
+	if record.last().Type != "activate-app" || record.last().PID != 3 || !slices.Equal(record.feedback, []string{"medium", "selection", "selection"}) {
 		t.Fatal(record)
 	}
+}
+
+func TestHoldSwitchFallbackUpwardCancel(t *testing.T) {
+	pad, record := setupPad()
+	pad.apps = []application{{PID: 1, Active: true}, {PID: 2}}
+	now := time.Now()
+	pad.press(point{100, 200}, now)
+	pad.hold(now.Add(360 * time.Millisecond))
+	pad.move(point{146, 200}, now.Add(380*time.Millisecond))
+	if !pad.switching || pad.index != 1 || pad.SwitchDirection != 1 {
+		t.Fatalf("unexpected switch state: switching=%v index=%d dir=%d", pad.switching, pad.index, pad.SwitchDirection)
+	}
+	// Slide up >= 56px cancels without sending activate-app.
+	pad.move(point{146, 144}, now.Add(400*time.Millisecond))
+	if !pad.SwitchCancelActive || pad.switching {
+		t.Fatalf("expected cancel active after 56px upward slide: cancel=%v switching=%v", pad.SwitchCancelActive, pad.switching)
+	}
+	pad.release(now.Add(420*time.Millisecond), false)
+	if len(record.snapshot()) != 0 {
+		t.Fatalf("expected no activate-app after upward cancel, got %+v", record.snapshot())
+	}
+}
+
+func TestSystemAppSwitcherGestureCoalesceKeepaliveAndCancel(t *testing.T) {
+	t.Run("works with empty apps list, coalesces rapid steps, flushes before commit", func(t *testing.T) {
+		pad, record := setupPad()
+		pad.SystemSwitcherSupported = true
+		pad.ensureSwitcher().keepaliveInterval = 2 * time.Second
+		pad.ensureSwitcher().coalesceWindow = 32 * time.Millisecond
+		now := time.Unix(10_000, 0)
+
+		pad.press(point{100, 200}, now)
+		pad.hold(now.Add(359 * time.Millisecond))
+		if pad.SystemSwitcherActive || len(record.snapshot()) != 0 {
+			t.Fatal("triggered system switcher before 360ms")
+		}
+		pad.hold(now.Add(360 * time.Millisecond))
+		if !pad.SystemSwitcherActive || !pad.switching {
+			t.Fatal("expected system switcher active at 360ms even with empty apps")
+		}
+		// First step sends immediately (0ms latency).
+		t1 := now.Add(370 * time.Millisecond)
+		pad.move(point{146, 200}, t1)
+		if pad.SwitchDirection != 1 || pad.SwitchSteps != 1 {
+			t.Fatalf("dir=%d steps=%d", pad.SwitchDirection, pad.SwitchSteps)
+		}
+		// Two rapid moves within 32ms coalesce into a single pending delta (+2 - 1 = +1), flushed on commit.
+		pad.move(point{238, 200}, t1.Add(10*time.Millisecond))
+		pad.move(point{192, 200}, t1.Add(20*time.Millisecond))
+		if pad.SwitchDirection != -1 || pad.SwitchSteps != 2 {
+			t.Fatalf("dir=%d steps=%d", pad.SwitchDirection, pad.SwitchSteps)
+		}
+		pad.release(t1.Add(25*time.Millisecond), false)
+		if pad.SystemSwitcherActive || pad.switching {
+			t.Fatal("expected inactive after release")
+		}
+
+		msgs := record.snapshot()
+		want := []command{
+			{Type: "app-switch", ID: 1, Seq: 1, Action: "begin"},
+			{Type: "app-switch", ID: 1, Seq: 2, Action: "step", Delta: 1},
+			{Type: "app-switch", ID: 1, Seq: 3, Action: "step", Delta: 1},
+			{Type: "app-switch", ID: 1, Seq: 4, Action: "commit"},
+		}
+		if !slices.EqualFunc(msgs, want, func(a, b command) bool {
+			return a.Type == b.Type && a.ID == b.ID && a.Seq == b.Seq && a.Action == b.Action && a.Delta == b.Delta
+		}) {
+			t.Fatalf("messages = %+v, want %+v", msgs, want)
+		}
+	})
+
+	t.Run("independent keepalive goroutine ticks without ui.OnFrame", func(t *testing.T) {
+		pad, record := setupPad()
+		pad.SystemSwitcherSupported = true
+		pad.ensureSwitcher().keepaliveInterval = 15 * time.Millisecond
+		now := time.Now()
+
+		pad.press(point{100, 200}, now)
+		pad.hold(now.Add(360 * time.Millisecond))
+		// Do NOT call pad.frame(); wait for at least 2 background keepalives.
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			keepalives := 0
+			for _, m := range record.snapshot() {
+				if m.Type == "app-switch" && m.Action == "keepalive" {
+					keepalives++
+				}
+			}
+			if keepalives >= 2 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		pad.release(now.Add(500*time.Millisecond), false)
+
+		msgs := record.snapshot()
+		keepalives := 0
+		for i, m := range msgs {
+			if m.Seq != uint32(i+1) {
+				t.Fatalf("non-monotonic seq at index %d: %+v", i, msgs)
+			}
+			if m.Action == "keepalive" {
+				keepalives++
+			}
+		}
+		if keepalives < 2 || msgs[len(msgs)-1].Action != "commit" {
+			t.Fatalf("expected >=2 keepalives and commit, got %+v", msgs)
+		}
+	})
+
+	t.Run("upward slide >= 56px immediately stops keepalive and sends cancel", func(t *testing.T) {
+		pad, record := setupPad()
+		pad.SystemSwitcherSupported = true
+		pad.ensureSwitcher().keepaliveInterval = 25 * time.Millisecond
+		now := time.Now()
+
+		pad.press(point{100, 200}, now)
+		pad.hold(now.Add(360 * time.Millisecond))
+		pad.move(point{100, 144}, now.Add(380*time.Millisecond))
+		if !pad.SwitchCancelActive || pad.SystemSwitcherActive {
+			t.Fatalf("expected immediate cancel on 56px up slide: cancel=%v active=%v", pad.SwitchCancelActive, pad.SystemSwitcherActive)
+		}
+		countAtCancel := len(record.snapshot())
+		if last := record.last(); last.Type != "app-switch" || last.Action != "cancel" {
+			t.Fatalf("expected immediate cancel wire command, got %+v", last)
+		}
+		// Keepalive must have stopped; no further messages should arrive during wait or on release.
+		time.Sleep(60 * time.Millisecond)
+		pad.move(point{220, 144}, now.Add(420*time.Millisecond))
+		pad.release(now.Add(450*time.Millisecond), false)
+		if len(record.snapshot()) != countAtCancel {
+			t.Fatalf("unexpected commands after upward cancel: %+v", record.snapshot())
+		}
+	})
+
+	t.Run("remote ended receipt stops keepalive and prevents commit on release", func(t *testing.T) {
+		pad, record := setupPad()
+		pad.SystemSwitcherSupported = true
+		pad.ensureSwitcher().keepaliveInterval = 20 * time.Millisecond
+		now := time.Now()
+
+		pad.press(point{100, 200}, now)
+		pad.hold(now.Add(360 * time.Millisecond))
+		pad.handleSwitchState(1, "ended", "timeout")
+		if pad.SystemSwitcherActive || pad.switching {
+			t.Fatal("expected inactive after remote ended")
+		}
+		count := len(record.snapshot())
+		time.Sleep(50 * time.Millisecond)
+		pad.release(now.Add(450*time.Millisecond), false)
+		if len(record.snapshot()) != count {
+			t.Fatalf("unexpected messages after remote ended: %+v", record.snapshot())
+		}
+	})
 }
 
 func TestScrollAndRightClick(t *testing.T) {

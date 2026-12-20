@@ -73,7 +73,9 @@ func (s *Service) setControllerLocked(room *pairing, next *peer) {
 	if old == next {
 		return
 	}
+	epoch := s.remote.controlEpoch.Add(1)
 	if old != nil {
+		s.remote.appSwitch.cancelForPeer(old, "control_changed", true)
 		old.ime.clear()
 		// A replacement WebRTC connection for the same device keeps its track.
 		if s.recording != nil && (next == nil || old.deviceID == "" || old.deviceID != next.deviceID) {
@@ -84,6 +86,9 @@ func (s *Service) setControllerLocked(room *pairing, next *peer) {
 	}
 	if next == nil || old == nil || old.deviceID != next.deviceID {
 		room.cancelRequest()
+	}
+	if next != nil {
+		next.controlEpoch = epoch
 	}
 	room.controller = next
 	room.replayOnGrant = next != nil

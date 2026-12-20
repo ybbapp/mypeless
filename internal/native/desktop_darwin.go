@@ -39,10 +39,15 @@ type macAPI struct {
 	axMarkerBytePtr    func(uintptr) *byte
 	axMarkerLength     func(uintptr) int
 	preflightListen    func() bool
+	preflightPost      func() bool
 	preflightScreen    func() bool
 	requestScreen      func() bool
 	requestListen      func() bool
+	createSource       func(int32) uintptr
+	sourceFlagsState   func(int32) uint64
 	createKey          func(uintptr, uint16, bool) uintptr
+	getEventType       func(uintptr) uint32
+	setEventType       func(uintptr, uint32)
 	setFlags           func(uintptr, uint64)
 	setInt             func(uintptr, uint32, int64)
 	setUnicode         func(uintptr, uintptr, *uint16)
@@ -113,10 +118,15 @@ var loadMacAPI = sync.OnceValues(func() (*macAPI, error) {
 	purego.RegisterLibFunc(&a.axMarkerBytePtr, ax, "AXTextMarkerGetBytePtr")
 	purego.RegisterLibFunc(&a.axMarkerLength, ax, "AXTextMarkerGetLength")
 	purego.RegisterLibFunc(&a.preflightListen, cg, "CGPreflightListenEventAccess")
+	purego.RegisterLibFunc(&a.preflightPost, cg, "CGPreflightPostEventAccess")
 	purego.RegisterLibFunc(&a.preflightScreen, cg, "CGPreflightScreenCaptureAccess")
 	purego.RegisterLibFunc(&a.requestScreen, cg, "CGRequestScreenCaptureAccess")
 	purego.RegisterLibFunc(&a.requestListen, cg, "CGRequestListenEventAccess")
+	purego.RegisterLibFunc(&a.createSource, cg, "CGEventSourceCreate")
+	purego.RegisterLibFunc(&a.sourceFlagsState, cg, "CGEventSourceFlagsState")
 	purego.RegisterLibFunc(&a.createKey, cg, "CGEventCreateKeyboardEvent")
+	purego.RegisterLibFunc(&a.getEventType, cg, "CGEventGetType")
+	purego.RegisterLibFunc(&a.setEventType, cg, "CGEventSetType")
 	purego.RegisterLibFunc(&a.setFlags, cg, "CGEventSetFlags")
 	purego.RegisterLibFunc(&a.setInt, cg, "CGEventSetIntegerValueField")
 	purego.RegisterLibFunc(&a.setUnicode, cg, "CGEventKeyboardSetUnicodeString")
@@ -127,10 +137,11 @@ var loadMacAPI = sync.OnceValues(func() (*macAPI, error) {
 })
 
 type macDesktop struct {
-	mouse mouseState
-	api   *macAPI
-	focus *focusState
-	board sync.Mutex
+	mouse     mouseState
+	api       *macAPI
+	focus     *focusState
+	appSwitch *appSwitcher
+	board     sync.Mutex
 }
 
 func newDesktop() (desktop, error) {
@@ -138,12 +149,19 @@ func newDesktop() (desktop, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &macDesktop{api: a, focus: &focusState{}}
-	runtime.AddCleanup(d, func(s *focusState) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		a.releaseFocus(s.saved)
-	}, d.focus)
+	d := &macDesktop{api: a, focus: &focusState{}, appSwitch: newMacAppSwitcher(a)}
+	type desktopCleanup struct {
+		focus     *focusState
+		appSwitch *appSwitcher
+	}
+	runtime.AddCleanup(d, func(c desktopCleanup) {
+		if c.appSwitch != nil {
+			_ = c.appSwitch.Cancel()
+		}
+		c.focus.mu.Lock()
+		defer c.focus.mu.Unlock()
+		a.releaseFocus(c.focus.saved)
+	}, desktopCleanup{focus: d.focus, appSwitch: d.appSwitch})
 	return d, nil
 }
 
@@ -431,6 +449,9 @@ func (d *macDesktop) paste(pid int) error {
 }
 
 func (d *macDesktop) postKey(pid int, key uint16, flags uint64, units []uint16) error {
+	if d.appSwitch != nil && d.appSwitch.Active() {
+		return domain.ErrBusy
+	}
 	a := d.api
 	if !a.axTrusted() {
 		return domain.ErrPermissionRequired

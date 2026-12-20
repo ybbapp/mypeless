@@ -109,7 +109,11 @@ func (remote *app) hide() {
 		remote.disarmMic()
 		remote.micReason = "locked"
 	}
-	remote.pad.release(time.Now(), true)
+	now := time.Now()
+	if remote.now != nil {
+		now = remote.now()
+	}
+	remote.pad.release(now, true)
 	remote.pad.velocity = point{}
 	remote.pad.scrollVelocity = point{}
 	remote.pad.released = time.Time{}
@@ -145,6 +149,10 @@ func (remote *app) hasControl() bool { return remote.control.Type == "" || remot
 
 func (remote *app) updateControl(message event, now time.Time) {
 	hadControl := remote.hasControl()
+	losingControl := message.Type != "" && !message.IsController
+	if losingControl {
+		remote.pad.release(now, true)
+	}
 	remote.control = message
 	if request := message.PendingRequest; request != nil {
 		remote.deadline = now.Add(time.Duration(request.RemainingMS) * time.Millisecond)

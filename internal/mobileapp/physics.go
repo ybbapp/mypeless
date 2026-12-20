@@ -2,6 +2,7 @@ package mobileapp
 
 import (
 	"math"
+	"sync"
 	"time"
 )
 
@@ -22,10 +23,341 @@ const (
 	moveCooldown         = 750 * time.Millisecond
 	scrollCooldown       = 600 * time.Millisecond
 	brakeCooldown        = 350 * time.Millisecond
-	arrowBurst           = 1200 * time.Millisecond
-	padEdgeWidth         = 28
-	padEdgeExpandedWidth = 72
+	arrowBurst            = 1200 * time.Millisecond
+	padEdgeWidth          = 28
+	padEdgeExpandedWidth  = 72
+	appSwitchHoldDelay    = 360 * time.Millisecond
+	appSwitchStepPx       = 46.0
+	appSwitchCancelUpPx   = 56.0
+	appSwitchKeepalive    = 250 * time.Millisecond
+	appSwitchStepCoalesce = 32 * time.Millisecond
+	appSwitchMaxStepDelta = 16
 )
+
+type appSwitchClient struct {
+	mu                sync.Mutex
+	sendMu            sync.Mutex
+	active            bool
+	id                uint32
+	seq               uint32
+	pendingDelta      int
+	lastStepSent      time.Time
+	stopCh            chan struct{}
+	doneCh            chan struct{}
+	notifyCh          chan struct{}
+	keepaliveInterval time.Duration
+	coalesceWindow    time.Duration
+	nowFn             func() time.Time
+}
+
+func (c *appSwitchClient) interval() time.Duration {
+	if c.keepaliveInterval > 0 {
+		return c.keepaliveInterval
+	}
+	return appSwitchKeepalive
+}
+
+func (c *appSwitchClient) coalesce() time.Duration {
+	if c.coalesceWindow > 0 {
+		return c.coalesceWindow
+	}
+	return appSwitchStepCoalesce
+}
+
+func (c *appSwitchClient) now() time.Time {
+	if c.nowFn != nil {
+		return c.nowFn()
+	}
+	return time.Now()
+}
+
+func (c *appSwitchClient) drainDeltaLocked(id uint32, now time.Time) []command {
+	if c.pendingDelta == 0 {
+		return nil
+	}
+	var out []command
+	for c.pendingDelta != 0 {
+		delta := c.pendingDelta
+		if delta > appSwitchMaxStepDelta {
+			delta = appSwitchMaxStepDelta
+		} else if delta < -appSwitchMaxStepDelta {
+			delta = -appSwitchMaxStepDelta
+		}
+		c.pendingDelta -= delta
+		c.seq++
+		out = append(out, command{
+			Type:   "app-switch",
+			ID:     id,
+			Seq:    c.seq,
+			Action: "step",
+			Delta:  delta,
+		})
+	}
+	c.lastStepSent = now
+	return out
+}
+
+func (c *appSwitchClient) begin(send func(command) bool, now time.Time) bool {
+	if send == nil {
+		return false
+	}
+	c.cancel(send, true)
+
+	c.sendMu.Lock()
+	c.mu.Lock()
+	c.id++
+	id := c.id
+	c.seq = 1
+	c.pendingDelta = 0
+	c.lastStepSent = time.Time{}
+	c.mu.Unlock()
+
+	ok := send(command{Type: "app-switch", ID: id, Seq: 1, Action: "begin"})
+	if !ok {
+		c.sendMu.Unlock()
+		return false
+	}
+
+	c.mu.Lock()
+	c.active = true
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	notifyCh := make(chan struct{}, 1)
+	c.stopCh = stopCh
+	c.doneCh = doneCh
+	c.notifyCh = notifyCh
+	interval := c.interval()
+	coalesce := c.coalesce()
+	c.mu.Unlock()
+	c.sendMu.Unlock()
+
+	go c.runLoop(id, send, stopCh, doneCh, notifyCh, interval, coalesce)
+	return true
+}
+
+func (c *appSwitchClient) runLoop(
+	id uint32,
+	send func(command) bool,
+	stopCh <-chan struct{},
+	doneCh chan<- struct{},
+	notifyCh <-chan struct{},
+	interval, coalesce time.Duration,
+) {
+	defer close(doneCh)
+	keepalive := time.NewTicker(interval)
+	defer keepalive.Stop()
+	var flushTimer *time.Timer
+	var flushC <-chan time.Time
+	stopFlush := func() {
+		if flushTimer != nil {
+			flushTimer.Stop()
+			flushTimer = nil
+			flushC = nil
+		}
+	}
+	defer stopFlush()
+
+	for {
+		select {
+		case <-stopCh:
+			return
+		case <-notifyCh:
+			if flushTimer == nil {
+				flushTimer = time.NewTimer(coalesce)
+				flushC = flushTimer.C
+			}
+		case <-flushC:
+			stopFlush()
+			if !c.flushPending(id, send) {
+				return
+			}
+		case <-keepalive.C:
+			stopFlush()
+			if !c.tickKeepalive(id, send) {
+				return
+			}
+		}
+	}
+}
+
+func (c *appSwitchClient) flushPending(id uint32, send func(command) bool) bool {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+
+	c.mu.Lock()
+	if !c.active || c.id != id {
+		c.mu.Unlock()
+		return false
+	}
+	cmds := c.drainDeltaLocked(id, c.now())
+	c.mu.Unlock()
+
+	for _, cmd := range cmds {
+		if !send(cmd) {
+			c.deactivateMatching(id)
+			return false
+		}
+	}
+	return true
+}
+
+func (c *appSwitchClient) tickKeepalive(id uint32, send func(command) bool) bool {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+
+	c.mu.Lock()
+	if !c.active || c.id != id {
+		c.mu.Unlock()
+		return false
+	}
+	cmds := c.drainDeltaLocked(id, c.now())
+	if len(cmds) == 0 {
+		c.seq++
+		cmds = []command{{Type: "app-switch", ID: id, Seq: c.seq, Action: "keepalive"}}
+	}
+	c.mu.Unlock()
+
+	for _, cmd := range cmds {
+		if !send(cmd) {
+			c.deactivateMatching(id)
+			return false
+		}
+	}
+	return true
+}
+
+func (c *appSwitchClient) deactivateMatching(id uint32) {
+	c.mu.Lock()
+	if c.active && c.id == id {
+		c.active = false
+		c.pendingDelta = 0
+	}
+	c.mu.Unlock()
+}
+
+func (c *appSwitchClient) step(send func(command) bool, delta int, now time.Time) bool {
+	if delta == 0 || send == nil {
+		return true
+	}
+	c.sendMu.Lock()
+	c.mu.Lock()
+	if !c.active {
+		c.mu.Unlock()
+		c.sendMu.Unlock()
+		return false
+	}
+	id := c.id
+	c.pendingDelta += delta
+	var cmds []command
+	if c.lastStepSent.IsZero() || now.Sub(c.lastStepSent) >= c.coalesce() {
+		cmds = c.drainDeltaLocked(id, now)
+	} else if c.notifyCh != nil {
+		select {
+		case c.notifyCh <- struct{}{}:
+		default:
+		}
+	}
+	c.mu.Unlock()
+
+	ok := true
+	for _, cmd := range cmds {
+		if !send(cmd) {
+			ok = false
+			break
+		}
+	}
+	c.sendMu.Unlock()
+	if !ok {
+		c.cancel(nil, false)
+	}
+	return ok
+}
+
+func (c *appSwitchClient) stopLoop() (id uint32, active bool) {
+	c.mu.Lock()
+	active = c.active
+	id = c.id
+	stopCh := c.stopCh
+	doneCh := c.doneCh
+	c.active = false
+	c.stopCh = nil
+	c.doneCh = nil
+	c.notifyCh = nil
+	if stopCh != nil {
+		close(stopCh)
+	}
+	c.mu.Unlock()
+	if doneCh != nil {
+		<-doneCh
+	}
+	return id, active
+}
+
+func (c *appSwitchClient) commit(send func(command) bool) {
+	id, wasActive := c.stopLoop()
+	if !wasActive || send == nil {
+		return
+	}
+	c.sendMu.Lock()
+	c.mu.Lock()
+	cmds := c.drainDeltaLocked(id, c.now())
+	c.seq++
+	cmds = append(cmds, command{Type: "app-switch", ID: id, Seq: c.seq, Action: "commit"})
+	c.mu.Unlock()
+	for _, cmd := range cmds {
+		if !send(cmd) {
+			break
+		}
+	}
+	c.sendMu.Unlock()
+}
+
+func (c *appSwitchClient) cancel(send func(command) bool, sendWire bool) {
+	id, wasActive := c.stopLoop()
+	c.mu.Lock()
+	c.pendingDelta = 0
+	c.mu.Unlock()
+	if !wasActive || !sendWire || send == nil {
+		return
+	}
+	c.sendMu.Lock()
+	c.mu.Lock()
+	c.seq++
+	seq := c.seq
+	c.mu.Unlock()
+	_ = send(command{Type: "app-switch", ID: id, Seq: seq, Action: "cancel"})
+	c.sendMu.Unlock()
+}
+
+func (c *appSwitchClient) onRemoteEnded(id uint32) bool {
+	c.mu.Lock()
+	if !c.active || (id != 0 && c.id != id) {
+		c.mu.Unlock()
+		return false
+	}
+	stopCh := c.stopCh
+	doneCh := c.doneCh
+	c.active = false
+	c.pendingDelta = 0
+	c.stopCh = nil
+	c.doneCh = nil
+	c.notifyCh = nil
+	if stopCh != nil {
+		close(stopCh)
+	}
+	c.mu.Unlock()
+	if doneCh != nil {
+		<-doneCh
+	}
+	return true
+}
+
+func (c *appSwitchClient) isActive() bool {
+	c.mu.Lock()
+	active := c.active
+	c.mu.Unlock()
+	return active
+}
 
 type pad struct {
 	size, screen, start, last, residual, velocity           point
@@ -43,6 +375,25 @@ type pad struct {
 	index, notch                                            int
 	send                                                    func(command) bool
 	haptic                                                  HapticDriver
+
+	SystemSwitcherSupported bool
+	SystemSwitcherActive    bool
+	SwitchDirection         int
+	SwitchSteps             int
+	SwitchCancelActive      bool
+	SwitchCancelProgress    float64
+
+	switchAnchorX  float64
+	switchStartY   float64
+	switchCanceled bool
+	switcher       *appSwitchClient
+}
+
+func (pad *pad) ensureSwitcher() *appSwitchClient {
+	if pad.switcher == nil {
+		pad.switcher = new(appSwitchClient)
+	}
+	return pad.switcher
 }
 
 func (pad *pad) edgeScrolling() bool { return pad.down && pad.edge && pad.moved }
@@ -94,6 +445,11 @@ func (pad *pad) press(pos point, now time.Time) {
 	}
 	pad.released = time.Time{}
 	pad.down, pad.moved, pad.edge = true, false, pos.x > pad.size.x-padEdgeWidth
+	pad.switchCanceled = false
+	pad.SwitchCancelActive = false
+	pad.SwitchCancelProgress = 0
+	pad.SwitchDirection = 0
+	pad.SwitchSteps = 0
 	pad.activeDir = ""
 	if pad.directions && !pad.edge && !pad.second && !pad.braking && !now.Before(pad.coolUntil) {
 		pad.activeDir = pad.direction(pos)
@@ -108,40 +464,151 @@ func (pad *pad) startDrag() {
 }
 
 func (pad *pad) hold(now time.Time) {
-	if !pad.down || pad.moved || pad.switching || pad.dragging || pad.edge {
+	if !pad.down || pad.moved || pad.switching || pad.dragging || pad.edge || pad.switchCanceled {
 		return
 	}
 	if pad.second && now.Sub(pad.pressed) >= 140*time.Millisecond {
 		pad.startDrag()
-	} else if !pad.second && now.Sub(pad.pressed) >= 450*time.Millisecond && len(pad.apps) > 0 {
-		pad.switching = true
-		pad.index, pad.notch = 0, 0
-		for index, app := range pad.apps {
-			if app.Active {
-				pad.index = index
+	} else if !pad.second && now.Sub(pad.pressed) >= appSwitchHoldDelay {
+		if pad.SystemSwitcherSupported {
+			if !pad.ensureSwitcher().begin(pad.send, now) {
+				return
 			}
+			pad.switching = true
+			pad.SystemSwitcherActive = true
+			pad.SwitchDirection = 0
+			pad.SwitchSteps = 0
+			pad.SwitchCancelActive = false
+			pad.SwitchCancelProgress = 0
+			pad.switchAnchorX = pad.last.x
+			pad.switchStartY = pad.last.y
+			pad.index, pad.notch = 0, 0
+			for index, app := range pad.apps {
+				if app.Active {
+					pad.index = index
+				}
+			}
+			pad.haptic.Medium()
+			return
 		}
-		pad.haptic.Medium()
+		if len(pad.apps) > 0 {
+			pad.switching = true
+			pad.SystemSwitcherActive = false
+			pad.SwitchDirection = 0
+			pad.SwitchSteps = 0
+			pad.SwitchCancelActive = false
+			pad.SwitchCancelProgress = 0
+			pad.switchAnchorX = pad.last.x
+			pad.switchStartY = pad.last.y
+			pad.index, pad.notch = 0, 0
+			for index, app := range pad.apps {
+				if app.Active {
+					pad.index = index
+				}
+			}
+			pad.haptic.Medium()
+		}
 	}
+}
+
+func (pad *pad) cancelSystemSwitch(sendWire bool) {
+	wasSystem := pad.SystemSwitcherActive || (pad.switcher != nil && pad.switcher.isActive())
+	pad.SystemSwitcherActive = false
+	pad.switching = false
+	if pad.down {
+		pad.switchCanceled = true
+	}
+	pad.SwitchCancelActive = false
+	pad.SwitchCancelProgress = 0
+	pad.SwitchDirection = 0
+	pad.SwitchSteps = 0
+	if wasSystem && pad.switcher != nil {
+		pad.switcher.cancel(pad.send, sendWire)
+	}
+}
+
+func (pad *pad) handleSwitchState(id uint32, state, _ string) {
+	if state != "ended" && state != "error" {
+		return
+	}
+	if pad.switcher != nil && pad.switcher.onRemoteEnded(id) {
+		pad.SystemSwitcherActive = false
+		pad.switching = false
+		if pad.down {
+			pad.switchCanceled = true
+		}
+		pad.SwitchCancelActive = false
+		pad.SwitchCancelProgress = 0
+		pad.SwitchDirection = 0
+		pad.SwitchSteps = 0
+	}
+}
+
+func absInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 func (pad *pad) move(pos point, now time.Time) {
 	if !pad.down {
 		return
 	}
+	if pad.switchCanceled {
+		pad.last = pos
+		return
+	}
 	pad.hold(now)
 	travel := pos.sub(pad.start)
 	if pad.switching {
-		target := int(math.Round(travel.x / 44))
-		for target != pad.notch {
-			step := 1
-			if target < pad.notch {
-				step = -1
+		upDy := pad.switchStartY - pos.y
+		pad.SwitchCancelProgress = min(1, max(0, upDy/appSwitchCancelUpPx))
+		if upDy >= appSwitchCancelUpPx {
+			pad.SwitchCancelActive = true
+			pad.SwitchCancelProgress = 1
+			pad.switchCanceled = true
+			pad.switching = false
+			if pad.SystemSwitcherActive {
+				pad.SystemSwitcherActive = false
+				if pad.switcher != nil {
+					pad.switcher.cancel(pad.send, true)
+				}
 			}
-			pad.notch += step
-			pad.index = (pad.index + step + len(pad.apps)) % len(pad.apps)
 			pad.haptic.Selection()
+			pad.last = pos
+			return
 		}
+		delta := int(math.Trunc((pos.x - pad.switchAnchorX) / appSwitchStepPx))
+		if delta != 0 {
+			pad.switchAnchorX += float64(delta) * appSwitchStepPx
+			pad.SwitchSteps += delta
+			if delta > 0 {
+				pad.SwitchDirection = 1
+			} else {
+				pad.SwitchDirection = -1
+			}
+			if pad.SystemSwitcherActive {
+				if len(pad.apps) > 0 {
+					pad.index = ((pad.index+delta)%len(pad.apps) + len(pad.apps)) % len(pad.apps)
+				}
+				for range absInt(delta) {
+					pad.haptic.Selection()
+				}
+				if !pad.ensureSwitcher().step(pad.send, delta, now) {
+					pad.SystemSwitcherActive = false
+					pad.switching = false
+					pad.switchCanceled = true
+				}
+			} else if len(pad.apps) > 0 {
+				pad.notch += delta
+				pad.index = ((pad.index+delta)%len(pad.apps) + len(pad.apps)) % len(pad.apps)
+				for range absInt(delta) {
+					pad.haptic.Selection()
+				}
+			}
+		}
+		pad.last = pos
 		return
 	}
 	distance := travel.length()
@@ -218,26 +685,51 @@ func (pad *pad) direction(pos point) string {
 
 func (pad *pad) release(now time.Time, cancel bool) {
 	if !pad.down {
+		if cancel && (pad.SystemSwitcherActive || (pad.switcher != nil && pad.switcher.isActive())) {
+			pad.cancelSystemSwitch(true)
+		}
 		return
 	}
 	pad.down = false
+	wasSwitching := pad.switching
+	wasSystem := pad.SystemSwitcherActive
+	wasCanceled := pad.switchCanceled
 	switch {
 	case pad.moved && pad.edge:
 		pad.coolArrows(now, scrollCooldown)
-	case pad.dragging || pad.switching || (pad.moved && !now.Before(pad.burstUntil)):
+	case pad.dragging || wasSwitching || wasCanceled || (pad.moved && !now.Before(pad.burstUntil)):
 		pad.coolArrows(now, moveCooldown)
 	case pad.braking:
 		pad.coolArrows(now, brakeCooldown)
 	}
 	key := pad.activeDir
 	pad.activeDir = ""
+	pad.switching = false
+	pad.SystemSwitcherActive = false
+	pad.switchCanceled = false
+	pad.SwitchCancelActive = false
+	pad.SwitchCancelProgress = 0
+	pad.SwitchDirection = 0
+	pad.SwitchSteps = 0
 	switch {
 	case pad.dragging:
 		pad.send(command{Type: "mouse-up", Button: "left"})
+	case wasCanceled:
+	case wasSystem:
+		if pad.switcher != nil {
+			if cancel {
+				pad.switcher.cancel(pad.send, true)
+			} else {
+				pad.switcher.commit(pad.send)
+				pad.haptic.Light()
+			}
+		}
 	case cancel:
-	case pad.switching:
-		app := pad.apps[pad.index]
-		pad.send(command{Type: "activate-app", PID: app.PID, BundleID: app.BundleID})
+	case wasSwitching:
+		if len(pad.apps) > 0 {
+			app := pad.apps[pad.index]
+			pad.send(command{Type: "activate-app", PID: app.PID, BundleID: app.BundleID})
+		}
 	case pad.moved && pad.edge:
 		if now.Sub(pad.movedAt) < 70*time.Millisecond && math.Abs(pad.scrollVelocity.y) > 260 {
 			pad.ticked = now
@@ -268,7 +760,7 @@ func (pad *pad) release(now time.Time, cancel bool) {
 	}
 	pad.velocity = point{}
 	pad.scrollVelocity = point{}
-	pad.dragging, pad.switching = false, false
+	pad.dragging = false
 }
 
 func (pad *pad) twoFingers(delta point, tap bool) {

@@ -54,6 +54,7 @@ type peer struct {
 	fileRx           *fileReceiver
 	limit            inputLimit
 	controlRate      inputLimit
+	controlEpoch     uint64
 	pcmOpen          bool
 	ctx              context.Context
 	cancel           context.CancelFunc
@@ -829,6 +830,9 @@ func (s *Service) updateMediaStateLocked(room *pairing, p *peer) {
 	controlOpen := channelOpen(p.control)
 	if !connected || !controlOpen || state != webrtc.PeerConnectionStateConnected {
 		p.ime.clear()
+		if room.controller == p {
+			s.remote.appSwitch.cancelForPeer(p, "disconnected", true)
+		}
 	}
 	if p.connected != connected || p.controlOpen != controlOpen {
 		room.controlDirty = true
@@ -894,7 +898,11 @@ func (s *Service) receiveControl(room *pairing, p *peer, dc *webrtc.DataChannel,
 			}
 			return
 		}
-		allowed := msg.Type == "mouse-up" || msg.Type == "screen" && msg.Action == "stop" || p.controlRate.allow(time.Now(), 60)
+		exempt := msg.Type == "mouse-up" ||
+			(msg.Type == "screen" && msg.Action == "stop") ||
+			(msg.Type == "app-switch" && (msg.Action == "commit" || msg.Action == "cancel"))
+		allowed := exempt || p.controlRate.allow(time.Now(), 60)
+		msg.ControlEpoch = p.controlEpoch
 		s.mu.Unlock()
 		if !allowed {
 			if msg.Type == "dictation" {

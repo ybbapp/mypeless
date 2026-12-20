@@ -688,3 +688,63 @@ func TestVoiceControlLossAndReconnect(t *testing.T) {
 		}
 	}
 }
+
+func TestAppSwitchSessionLifecycleAndReset(t *testing.T) {
+	record := new(recorder)
+	remote := newApp(record, record.send)
+	now := time.Unix(50_000, 0)
+	remote.now = func() time.Time { return now }
+	remote.connected = true
+	remote.pad.size = point{390, 500}
+	remote.pad.ensureSwitcher().keepaliveInterval = 20 * time.Millisecond
+
+	// remote-state enables appSwitcher.
+	remote.receive(event{Type: "remote-state", Enabled: true, Accessibility: true, AppSwitcher: true})
+	if !remote.AppSwitcherSupported() || !remote.pad.SystemSwitcherSupported {
+		t.Fatal("expected appSwitcher enabled from remote-state")
+	}
+
+	// Start system switch, then trigger two-finger gesture -> immediate cancel.
+	remote.pad.press(point{150, 250}, now)
+	remote.pad.hold(now.Add(360 * time.Millisecond))
+	if !remote.SystemSwitcherActive() {
+		t.Fatal("expected system switcher active")
+	}
+	remote.twoFingers(now.Add(400*time.Millisecond), point{0, 10}, false)
+	if remote.SystemSwitcherActive() {
+		t.Fatal("twoFingers did not cancel system switcher")
+	}
+	msgs := record.snapshot()
+	if !slices.ContainsFunc(msgs, func(c command) bool { return c.Type == "app-switch" && c.Action == "cancel" }) {
+		t.Fatalf("expected app-switch cancel on twoFingers, got %+v", msgs)
+	}
+
+	// Start again, then hide() (background) -> immediate cancel.
+	remote.pad.press(point{150, 250}, now.Add(time.Second))
+	remote.pad.hold(now.Add(1360 * time.Millisecond))
+	remote.hide()
+	if remote.SystemSwitcherActive() || record.last().Type != "app-switch" || record.last().Action != "cancel" {
+		t.Fatalf("hide did not cancel system switcher: active=%v last=%+v", remote.SystemSwitcherActive(), record.last())
+	}
+
+	// Start again, then lose control -> immediate cancel.
+	remote.backgrounded = false
+	remote.pad.press(point{150, 250}, now.Add(2*time.Second))
+	remote.pad.hold(now.Add(2360 * time.Millisecond))
+	remote.updateControl(event{Type: "control-state", IsController: false}, now.Add(2400*time.Millisecond))
+	if remote.SystemSwitcherActive() || record.last().Type != "app-switch" || record.last().Action != "cancel" {
+		t.Fatalf("control loss did not cancel system switcher: active=%v last=%+v", remote.SystemSwitcherActive(), record.last())
+	}
+
+	// Re-acquire control, start again, then resetPeer() -> immediate cancel and appSwitcher cleared!
+	remote.updateControl(event{Type: "control-state", IsController: true}, now.Add(3*time.Second))
+	remote.pad.press(point{150, 250}, now.Add(3*time.Second))
+	remote.pad.hold(now.Add(3360 * time.Millisecond))
+	remote.resetPeer()
+	if remote.AppSwitcherSupported() || remote.pad.SystemSwitcherSupported || remote.SystemSwitcherActive() {
+		t.Fatalf("resetPeer did not clear appSwitcher state: supported=%v active=%v", remote.AppSwitcherSupported(), remote.SystemSwitcherActive())
+	}
+	if record.last().Type != "app-switch" || record.last().Action != "cancel" {
+		t.Fatalf("expected cancel sent during resetPeer, got %+v", record.last())
+	}
+}
