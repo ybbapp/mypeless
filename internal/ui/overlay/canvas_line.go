@@ -24,6 +24,20 @@ const (
 	canvasAnimFrameStep = 33 * time.Millisecond
 )
 
+// Canvas metadata row tokens: keep the left activity badge as the sole accent
+// anchor while rendering Codex session telemetry in calm, two-tier neutral ink.
+var (
+	colorCanvasTagIdleBg   = style.LightDark(style.RGBA(79, 70, 229, 0.055), style.RGBA(129, 140, 248, 0.10))
+	colorCanvasTagIdleBdr  = style.LightDark(style.RGBA(79, 70, 229, 0.14), style.RGBA(129, 140, 248, 0.20))
+	colorCanvasTagIdleFg   = style.LightDark(style.Hex("#4F46E5"), style.Hex("#A5B4FC"))
+	colorCanvasHUDBg       = style.LightDark(style.RGBA(15, 23, 42, 0.036), style.RGBA(255, 255, 255, 0.055))
+	colorCanvasHUDBdr      = style.LightDark(style.RGBA(15, 23, 42, 0.09), style.RGBA(255, 255, 255, 0.11))
+	colorCanvasHUDIdentity = style.LightDark(style.Hex("#334155"), style.Hex("#DCE4F0"))
+	colorCanvasHUDMetric   = style.LightDark(style.Hex("#5B687C"), style.Hex("#94A3B8"))
+	colorCanvasHUDSep      = style.LightDark(style.RGBA(15, 23, 42, 0.34), style.RGBA(255, 255, 255, 0.32))
+	colorCanvasHUDDivider  = style.LightDark(style.RGBA(15, 23, 42, 0.16), style.RGBA(255, 255, 255, 0.18))
+)
+
 func hasCanvasContent(canvas *domain.SubtitleCanvas) bool {
 	if canvas == nil {
 		return false
@@ -531,61 +545,102 @@ func formatTokenCountCompact(n int) string {
 	return strings.ReplaceAll(s, ".0k", "k")
 }
 
-// formatCodexHUDLabel formats the compact Codex session indicator shown on the
-// right side of the capsule's secondary metadata row. It hides turn/cache
-// counters before the first completed turn and suppresses fake 0% cache hits
-// when CacheHitPct is negative.
-func formatCodexHUDLabel(tr *i18n.Translator, lang domain.Language, snap domain.AppSnapshot, width float32) (label string, canReset bool, active bool) {
+type codexHUDData struct {
+	Provider string
+	Model    string
+	Turns    string
+	Tokens   string
+	CachePct string
+	Full     string
+	CanReset bool
+	Active   bool
+}
+
+func (d codexHUDData) hasMetrics() bool {
+	return d.Turns != "" || d.Tokens != "" || d.CachePct != ""
+}
+
+func formatCodexHUD(tr *i18n.Translator, lang domain.Language, snap domain.AppSnapshot, width float32) codexHUDData {
 	cv := snap.Capsule.Canvas
 	if cv == nil {
-		return "", false, false
+		return codexHUDData{}
 	}
 	isCodex := strings.EqualFold(strings.TrimSpace(cv.AgentStatus.Driver), string(domain.LLMCodex)) ||
 		(cv.AgentStatus.Driver == "" && snap.Settings.LLM.IsCodex())
 	if !isCodex {
-		return "", false, false
+		return codexHUDData{}
 	}
 
 	status := cv.AgentStatus
-	label = "Codex"
+	out := codexHUDData{
+		Provider: "Codex",
+		Active:   true,
+	}
+	identity := out.Provider
 	for _, candidate := range []string{status.Model, snap.Capsule.AIModel, snap.Settings.LLM.Model, snap.Settings.LLM.CachedModel} {
 		model := strings.TrimSpace(candidate)
 		if model != "" && !strings.EqualFold(model, "codex") {
-			label += " · " + codexrpc.FormatModelDisplayName(model, "")
+			out.Model = codexrpc.FormatModelDisplayName(model, "")
+			identity += " · " + out.Model
 			break
 		}
 	}
 	if status.TurnCount < 1 {
-		return label, false, true
+		out.Full = identity
+		return out
 	}
+
+	out.CanReset = true
 	turns := tr.T(lang, "capsule.canvasTurns", status.TurnCount)
 	if status.TurnCount == 1 {
 		turns = tr.T(lang, "capsule.canvasTurnOne")
 	}
-	parts := []string{label, turns}
-	if tok := formatTokenCountCompact(status.ContextTokens); tok != "" {
-		parts = append(parts, tok)
-	}
-	compact := label
+	tok := formatTokenCountCompact(status.ContextTokens)
+	var pct string
 	if status.CacheHitPct >= 0 && status.ContextTokens > 0 {
-		pct := strconv.Itoa(status.CacheHitPct) + "%"
+		pct = strconv.Itoa(status.CacheHitPct) + "%"
 		if status.PreviousUsage {
 			pct = tr.T(lang, "capsule.canvasPreviousUsage", pct)
 		}
+	}
+
+	parts := []string{identity, turns}
+	if tok != "" {
+		parts = append(parts, tok)
+	}
+	compact := identity
+	if pct != "" {
 		parts = append(parts, pct)
 		compact += " · " + pct
 	}
 	full := strings.Join(parts, " · ")
+
 	if width > 0 {
 		cols := 0
 		for _, r := range full {
 			cols += visualRuneWidth(r)
 		}
 		if float32(cols)*5.6 > width {
-			return compact, true, true
+			out.CachePct = pct
+			out.Full = compact
+			return out
 		}
 	}
-	return full, true, true
+
+	out.Turns = turns
+	out.Tokens = tok
+	out.CachePct = pct
+	out.Full = full
+	return out
+}
+
+// formatCodexHUDLabel formats the compact Codex session indicator shown on the
+// right side of the capsule's secondary metadata row. It hides turn/cache
+// counters before the first completed turn and suppresses fake 0% cache hits
+// when CacheHitPct is negative.
+func formatCodexHUDLabel(tr *i18n.Translator, lang domain.Language, snap domain.AppSnapshot, width float32) (label string, canReset bool, active bool) {
+	hud := formatCodexHUD(tr, lang, snap, width)
+	return hud.Full, hud.CanReset, hud.Active
 }
 
 func renderCanvasTranscriptPane(
@@ -670,10 +725,12 @@ func renderCanvasTranscriptPane(
 		var cueOp float32
 		if diff, ok := latestCorrectionCue(cv); ok {
 			age := tracker.cueAge(diff.OpSeq, now)
-			if op, still := cueOpacityForAge(age, reduced); still && op > 0 {
-				cueText = tr.T(lang(), "capsule.canvasCorrected", diff.OldText, diff.NewText)
-				cueOp = op
+			if op, still := cueOpacityForAge(age, reduced); still {
 				active = true
+				if op > 0 {
+					cueText = tr.T(lang(), "capsule.canvasCorrected", diff.OldText, diff.NewText)
+					cueOp = op
+				}
 			}
 		}
 
@@ -761,15 +818,32 @@ func renderCanvasTranscriptPane(
 			ui.Row().Style(
 				style.Direction(style.Horizontal),
 				style.Align(style.Center),
+				style.Height(20),
 				style.Gap(4),
-				style.Padding(2, 7),
+				style.Padding(0, 7.5),
 				style.Radius(6),
 				style.BorderWidth(1),
-				style.Background(colorCanvasTagBg),
-				style.BorderColor(colorCanvasTagBdr),
 				style.NoShrink(true),
+				style.Dynamic(func() style.Attr {
+					if isBusy() {
+						return style.Of(
+							style.Background(colorCanvasTagBg),
+							style.BorderColor(colorCanvasTagBdr),
+						)
+					}
+					return style.Of(
+						style.Background(colorCanvasTagIdleBg),
+						style.BorderColor(colorCanvasTagIdleBdr),
+					)
+				}),
 			).Children(func() {
-				drawIcon(iconSparkle, 9.5, colorCanvasTagFg)
+				ui.DynamicOn(isBusy, func(busy bool) {
+					if busy {
+						drawIcon(iconSparkle, 9.5, colorCanvasTagFg)
+						return
+					}
+					drawIcon(iconSparkle, 9.5, colorCanvasTagIdleFg)
+				})
 				ui.Text(func() string {
 					if isBusy() {
 						if canvasFn().AgentStatus.LabelKey == "capsule.canvasFinalizing" {
@@ -781,27 +855,38 @@ func renderCanvasTranscriptPane(
 				}).Style(
 					style.FontSize(10),
 					style.FontWeight(style.Semibold),
-					style.TextColor(colorCanvasTagFg),
 					style.NoWrap(true),
 					style.MaxLines(1),
+					style.Dynamic(func() style.Attr {
+						if isBusy() {
+							return style.TextColor(colorCanvasTagFg)
+						}
+						return style.TextColor(colorCanvasTagIdleFg)
+					}),
 				)
 			})
 
 			showCue := func() bool { return frameMemo.Get().cueText != "" && frameMemo.Get().cueOpacity > 0 }
-			codexHUDFn := func() (string, bool, bool) {
+			codexHUDBudget := func() float32 {
 				width := float32(rowSize.Get().Width)
 				if width <= 0 {
-					width = capsuleWindowWidth
+					// Expanded capsule inner width (MaxWidth 480 minus 14px padding on each side).
+					width = 452
 				}
 				if showCue() {
-					width -= 160
+					width -= 176
 				}
-				// Reserve the activity badge, spacing, chip padding and reset button.
-				return formatCodexHUDLabel(tr, lang(), snapSig.Get(), min(285, max(1, width-136)))
+				// Reserve the activity badge, row gaps, chip padding and reset button.
+				return min(295, max(1, width-134))
 			}
+			codexHUDMemo := ui.NewMemo(func() codexHUDData {
+				return formatCodexHUD(tr, lang(), snapSig.Get(), codexHUDBudget())
+			})
 			ui.Show(showCue, func() {
 				ui.Row().Style(
-					style.Padding(2, 7),
+					style.Align(style.Center),
+					style.Height(20),
+					style.Padding(0, 7.5),
 					style.Radius(999),
 					style.BorderWidth(1),
 					style.Shrink(1),
@@ -825,43 +910,110 @@ func renderCanvasTranscriptPane(
 			})
 
 			ui.Show(func() bool {
-				lbl, _, active := codexHUDFn()
-				return active && lbl != ""
+				hud := codexHUDMemo.Get()
+				return hud.Active && hud.Full != ""
 			}, func() {
+				renderDot := func() {
+					ui.Text("·").Style(
+						style.FontSize(10),
+						style.FontWeight(style.Semibold),
+						style.TextColor(colorCanvasHUDSep),
+						style.NoWrap(true),
+						style.MaxLines(1),
+						style.NoShrink(true),
+					)
+				}
+				renderMetric := func(textFn func() string) {
+					ui.Text(textFn).Style(
+						style.FontSize(10),
+						style.FontWeight(style.Medium),
+						style.FontFeatures("tnum"),
+						style.TextColor(colorCanvasHUDMetric),
+						style.NoWrap(true),
+						style.MaxLines(1),
+						style.NoShrink(true),
+					)
+				}
+
 				ui.Row().Style(
 					style.Direction(style.Horizontal),
 					style.Align(style.Center),
-					style.Gap(5),
-					style.NoShrink(true),
+					style.Gap(4),
+					style.Shrink(1),
 				).Children(func() {
-					ui.Row().Style(
-						style.Direction(style.Horizontal),
-						style.Align(style.Center),
-						style.Gap(4),
-						style.Padding(2, 7),
-						style.Radius(999),
-						style.BorderWidth(1),
-						style.Background(colorModelAIBg),
-						style.BorderColor(colorModelAIBdr),
-						style.Shrink(1),
-					).Children(func() {
-						ui.Text(func() string {
-							lbl, _, _ := codexHUDFn()
-							return lbl
-						}).Style(
+					ui.Row().
+						Label(func() string { return codexHUDMemo.Get().Full }).
+						Style(
+							style.Direction(style.Horizontal),
+							style.Align(style.Center),
+							style.Height(20),
+							style.Gap(4),
+							style.Padding(0, 8.5),
+							style.Radius(999),
+							style.BorderWidth(1),
+							style.Background(colorCanvasHUDBg),
+							style.BorderColor(colorCanvasHUDBdr),
+							style.Shrink(1),
+							style.Dynamic(func() style.Attr {
+								if showCue() {
+									return style.MaxWidth(220)
+								}
+								return style.MaxWidth(320)
+							}),
+						).Children(func() {
+						ui.Text(func() string { return codexHUDMemo.Get().Provider }).Style(
 							style.FontSize(10.5),
 							style.FontWeight(style.Medium),
-							style.FontFeatures("tnum"),
-							style.TextColor(colorModelAIFg),
-							style.SingleLine(true),
+							style.TextColor(colorCanvasHUDIdentity),
+							style.NoWrap(true),
 							style.MaxLines(1),
-							style.MaxWidth(285),
-							style.Ellipsis("…"),
+							style.NoShrink(true),
 						)
+						ui.Show(func() bool { return codexHUDMemo.Get().Model != "" }, func() {
+							renderDot()
+							ui.Text(func() string { return codexHUDMemo.Get().Model }).Style(
+								style.FontSize(10.5),
+								style.FontWeight(style.Medium),
+								style.TextColor(colorCanvasHUDIdentity),
+								style.SingleLine(true),
+								style.MaxLines(1),
+								style.Shrink(1),
+								style.Ellipsis("…"),
+							)
+						})
+						ui.Show(func() bool { return codexHUDMemo.Get().hasMetrics() }, func() {
+							ui.Box().Style(
+								style.Width(1),
+								style.Height(9),
+								style.Margin(0, 2),
+								style.Background(colorCanvasHUDDivider),
+								style.NoShrink(true),
+							)
+							ui.Row().Style(
+								style.Direction(style.Horizontal),
+								style.Align(style.Center),
+								style.Gap(3.5),
+								style.NoShrink(true),
+							).Children(func() {
+								ui.Show(func() bool { return codexHUDMemo.Get().Turns != "" }, func() {
+									renderMetric(func() string { return codexHUDMemo.Get().Turns })
+								})
+								ui.Show(func() bool { return codexHUDMemo.Get().Tokens != "" }, func() {
+									ui.Show(func() bool { return codexHUDMemo.Get().Turns != "" }, renderDot)
+									renderMetric(func() string { return codexHUDMemo.Get().Tokens })
+								})
+								ui.Show(func() bool { return codexHUDMemo.Get().CachePct != "" }, func() {
+									ui.Show(func() bool {
+										h := codexHUDMemo.Get()
+										return h.Turns != "" || h.Tokens != ""
+									}, renderDot)
+									renderMetric(func() string { return codexHUDMemo.Get().CachePct })
+								})
+							})
+						})
 					})
 					ui.Show(func() bool {
-						_, canReset, _ := codexHUDFn()
-						return canReset && onReset != nil
+						return codexHUDMemo.Get().CanReset && onReset != nil
 					}, func() {
 						ui.ButtonBase().
 							Label(func() string { return tr.T(lang(), "capsule.canvasResetContext") }).
@@ -872,16 +1024,16 @@ func renderCanvasTranscriptPane(
 								style.Radius(10),
 								style.Align(style.Center),
 								style.Justify(style.Center),
-								style.Background(colorChipBg),
+								style.Background(colorCanvasHUDBg),
 								style.BorderWidth(1),
-								style.BorderColor(colorChipBorder),
+								style.BorderColor(colorCanvasHUDBdr),
 								style.Cursor(style.CursorPointer),
 								style.Hover(style.Background(colorChipHover)),
 								style.Pressed(style.Background(colorChipPressed)),
 								style.NoShrink(true),
 							).
 							Children(func() {
-								drawIcon(iconReset, 10.5, colorModelAIFg)
+								drawIcon(iconReset, 10, colorCanvasHUDMetric)
 							})
 					})
 				})
@@ -889,9 +1041,8 @@ func renderCanvasTranscriptPane(
 
 			modelFn := func() (string, bool) { return resolveCapsuleModelBadge(snapSig.Get()) }
 			ui.Show(func() bool {
-				_, _, codexActive := codexHUDFn()
 				lbl, _ := modelFn()
-				return !codexActive && lbl != "" && !showCue()
+				return !codexHUDMemo.Get().Active && lbl != "" && !showCue()
 			}, func() {
 				capsuleModelBadge(modelFn)
 			})

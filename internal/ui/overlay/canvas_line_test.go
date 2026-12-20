@@ -455,4 +455,82 @@ func TestCodexHUDFormattingResetAndScreenshots(t *testing.T) {
 	lightTester.Advance(300 * time.Millisecond)
 	saveCodexHUDShot(t, "02-capsule-codex-hud-light.png", lightTester)
 	assertCleanReactivity(t, lightTester)
+
+	// 3. English Polishing + PreviousUsage ("Last 92%") in dark theme.
+	enSnap := makeSnap(domain.ThemeDark)
+	enSnap.Settings.Language = domain.LanguageEnglish
+	enSnap.Capsule.Language = "en-US"
+	enSnap.Capsule.Canvas.Segments = []domain.SubtitleSegment{
+		{
+			ID:          "s1",
+			RawText:     "We tuned Mypeless to reuse the Codex thread context with high cache hits.",
+			DisplayText: "We tuned Mypeless to reuse the Codex thread context with high cache hits.",
+			State:       domain.SegmentEdited,
+			Spans: []domain.CanvasSpan{
+				{Text: "We tuned ", Kind: "text"},
+				{Text: "Mypeless", Kind: "term", Source: domain.TermSourceVocab},
+				{Text: " to reuse the ", Kind: "text"},
+				{Text: "Codex", Kind: "term", Source: domain.TermSourceInferred},
+				{Text: " thread context with high cache hits.", Kind: "text"},
+			},
+		},
+	}
+	enSnap.Capsule.Canvas.AgentStatus.CacheHitPct = 92
+	enSnap.Capsule.Canvas.AgentStatus.PreviousUsage = true
+	enCtrl := newFakeController(enSnap)
+	enTester := ui.NewTester(NewCapsuleView(enCtrl, tr), capsuleWindowWidth, capsuleWindowHeight)
+	waitUntil(t, enTester, time.Second, func() bool {
+		return enTester.HasText("Polishing") && enTester.HasText("Codex · GPT-6 Luna · 3 turns · 1.4k · Last 92%")
+	})
+	enTester.Advance(300 * time.Millisecond)
+	saveCodexHUDShot(t, "03-capsule-codex-hud-en-prev-dark.png", enTester)
+	assertCleanReactivity(t, enTester)
+
+	// 4. Coexistence: Idle tag + amber correction cue + collapsed Codex HUD ("上次 92%") + reset button (light theme).
+	cueSnap := makeSnap(domain.ThemeLight)
+	cueSnap.Capsule.Canvas.AgentStatus.Busy = false
+	cueSnap.Capsule.Canvas.AgentStatus.CacheHitPct = 92
+	cueSnap.Capsule.Canvas.AgentStatus.PreviousUsage = true
+	cueSnap.Capsule.Canvas.Segments = []domain.SubtitleSegment{
+		{
+			ID:          "s1",
+			RawText:     "今天继续优化 Mypeless 的实时绘画缓存命中率。",
+			DisplayText: "今天继续优化 Mypeless 的实时会话缓存命中率。",
+			State:       domain.SegmentEdited,
+			Spans: []domain.CanvasSpan{
+				{Text: "今天继续优化 ", Kind: "text"},
+				{Text: "Mypeless", Kind: "term", Source: domain.TermSourceVocab},
+				{Text: " 的实时", Kind: "text"},
+				{Text: "会话", Kind: "correction", Original: "绘画", OpSeq: 21},
+				{Text: "缓存命中率。", Kind: "text"},
+			},
+		},
+	}
+	cueSnap.Capsule.Canvas.RecentDiffs = []domain.CanvasDiffEvent{
+		{OpSeq: 21, Epoch: 3, SegID: "s1", Op: "replace", Kind: "correction", OldText: "绘画", NewText: "会话"},
+	}
+	cueCtrl := newFakeController(cueSnap)
+	cueTester := ui.NewTester(NewCapsuleView(cueCtrl, tr), capsuleWindowWidth, capsuleWindowHeight)
+	waitUntil(t, cueTester, time.Second, func() bool {
+		return cueTester.HasText("实时校准") && cueTester.HasText("已校准：绘画 → 会话") && cueTester.HasText("Codex · GPT-6 Luna · 上次 92%")
+	})
+	cueTester.Advance(140 * time.Millisecond)
+	saveCodexHUDShot(t, "04-capsule-codex-hud-cue-light.png", cueTester)
+	assertCleanReactivity(t, cueTester)
+
+	// 5. Long model name + high counters collapses cleanly without clipping (dark theme).
+	longSnap := makeSnap(domain.ThemeDark)
+	longSnap.Capsule.Canvas.AgentStatus.LabelKey = "capsule.canvasFinalizing"
+	longSnap.Capsule.Canvas.AgentStatus.Model = "GPT-5.3 Codex Spark"
+	longSnap.Capsule.Canvas.AgentStatus.TurnCount = 12
+	longSnap.Capsule.Canvas.AgentStatus.ContextTokens = 12800
+	longSnap.Capsule.Canvas.AgentStatus.CacheHitPct = 94
+	longCtrl := newFakeController(longSnap)
+	longTester := ui.NewTester(NewCapsuleView(longCtrl, tr), capsuleWindowWidth, capsuleWindowHeight)
+	waitUntil(t, longTester, time.Second, func() bool {
+		return longTester.HasText("整理中") && longTester.HasText("Codex · GPT-5.3 Codex Spark · 12 轮 · 12.8k · 94%")
+	})
+	longTester.Advance(300 * time.Millisecond)
+	saveCodexHUDShot(t, "05-capsule-codex-hud-longmodel-dark.png", longTester)
+	assertCleanReactivity(t, longTester)
 }
