@@ -146,6 +146,10 @@ func drawIcon(painter *ui.Painter, rect ui.Rect, kind string, color s.Color) {
 		painter.Line(cx, cy+6.5, cx, cy-6, 2.2, color)
 		head := new(ui.Path).MoveTo(cx-5, cy-1.5).LineTo(cx, cy-6.5).LineTo(cx+5, cy-1.5)
 		painter.StrokePath(head, 2.2, color)
+	case "arrow-up":
+		painter.Line(cx, cy+4.5, cx, cy-4.2, 1.8, color)
+		head := new(ui.Path).MoveTo(cx-3.4, cy-0.8).LineTo(cx, cy-4.4).LineTo(cx+3.4, cy-0.8)
+		painter.StrokePath(head, 1.8, color)
 	case "enter":
 		shaft := new(ui.Path).MoveTo(cx+7, cy-5.5).LineTo(cx+7, cy+1.5).LineTo(cx-6.5, cy+1.5)
 		painter.StrokePath(shaft, 2.2, color)
