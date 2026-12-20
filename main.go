@@ -14,6 +14,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/ybbapp/mypeless/internal/agentcli"
 	"github.com/ybbapp/mypeless/internal/audio"
+	"github.com/ybbapp/mypeless/internal/buffer"
 	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/canvas"
 	"github.com/ybbapp/mypeless/internal/cli"
@@ -209,6 +210,19 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 				LLMConfig: llmCfg,
 			})
 		},
+		BufferMergerProvider: func(llmCfg domain.LLMConfig) buffer.Merger {
+			if llmCfg.IsCodex() {
+				var opts []buffer.CodexOption
+				if model := strings.TrimSpace(llmCfg.Model); model != "" && !strings.EqualFold(model, string(domain.LLMCodex)) {
+					opts = append(opts, buffer.WithCodexModel(model))
+				}
+				if effort := strings.TrimSpace(llmCfg.ReasoningEffort); effort != "" && !strings.EqualFold(effort, "auto") {
+					opts = append(opts, buffer.WithCodexEffort(effort))
+				}
+				return buffer.NewCodexMerger(codexPool, opts...)
+			}
+			return buffer.NewAPIMerger(openaiClient, openaiClient, llmCfg)
+		},
 		SaveHistoryAudio: historyAudio.Save,
 		OnOpenAtLoginChanged: func(enabled bool) error {
 			return setOpenAtLogin(app, enabled)
@@ -276,6 +290,20 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	}
 	app.OnBeforeQuit(func(*mygo.QuitEvent) { capsule.Close() })
 	capsule.Start(ctx)
+
+	bufferWindow, err := overlay.NewBufferWindow(app, ctrl, tr)
+	if err != nil {
+		return err
+	}
+	if peeker, ok := bridge.(domain.ActiveAppPeeker); ok {
+		bufferWindow.SetActiveAppPeeker(peeker.PeekActiveApp, func(domain.ActiveAppContext) {
+			if err := ctrl.RefreshBufferActiveTarget(ctx); err != nil {
+				log.Printf("refresh buffer active target: %v", err)
+			}
+		})
+	}
+	app.OnBeforeQuit(func(*mygo.QuitEvent) { bufferWindow.Close() })
+	bufferWindow.Start(ctx)
 
 	navigator := &ui.Navigator{}
 	localMonitor := audio.NewLevelMonitor()

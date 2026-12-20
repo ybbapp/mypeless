@@ -321,10 +321,11 @@ refresh_watch_provisioning_profile() {
     trap 'rm -rf "$tmpdir"' RETURN
     xcodebuild \
         -project watchos/MypelessWatch/MypelessWatch.xcodeproj \
-        -scheme MypelessWatch \
-        -destination 'generic/platform=watchOS' \
+        -target MypelessWatch \
+        -sdk watchos \
         -configuration Release \
-        -derivedDataPath "$tmpdir" \
+        SYMROOT="$tmpdir/build" \
+        OBJROOT="$tmpdir/obj" \
         -allowProvisioningUpdates \
         -allowProvisioningDeviceRegistration \
         CODE_SIGN_STYLE=Automatic \

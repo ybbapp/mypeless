@@ -2,6 +2,7 @@ package overlay
 
 import (
 	"github.com/egoist/mygo"
+	"github.com/ybbapp/mypeless/internal/domain"
 	"testing"
 )
 
@@ -32,5 +33,68 @@ func TestCapsulePlacementChangesOnly(t *testing.T) {
 	p.apply(&w, true, 0, 0, screen)
 	if w != (windowCalls{sizes: 1, positions: 3, shows: 2, hides: 1}) {
 		t.Fatalf("transitions: %+v", w)
+	}
+}
+
+func TestCapsuleWindowYieldsWhenBufferVisible(t *testing.T) {
+	cases := []struct {
+		name string
+		snap domain.AppSnapshot
+		want bool
+	}{
+		{
+			name: "idle visible when not hidden",
+			snap: domain.AppSnapshot{
+				Capsule:  domain.CapsuleState{Phase: domain.CapsuleIdle},
+				Settings: domain.Settings{HideCapsuleWhenIdle: false},
+			},
+			want: true,
+		},
+		{
+			name: "idle hidden when buffer visible",
+			snap: domain.AppSnapshot{
+				Capsule:  domain.CapsuleState{Phase: domain.CapsuleIdle},
+				Settings: domain.Settings{HideCapsuleWhenIdle: false},
+				Buffer:   domain.BufferSnapshot{Visible: true, Phase: domain.BufferEditing},
+			},
+			want: false,
+		},
+		{
+			name: "listening hidden when buffer visible",
+			snap: domain.AppSnapshot{
+				Capsule: domain.CapsuleState{Phase: domain.CapsuleListening},
+				Buffer:  domain.BufferSnapshot{Visible: true, Phase: domain.BufferRecording},
+			},
+			want: false,
+		},
+		{
+			name: "manual copy hidden when buffer visible",
+			snap: domain.AppSnapshot{
+				Capsule: domain.CapsuleState{
+					Phase:           domain.CapsuleIdle,
+					NeedsManualCopy: true,
+					ResultText:      "draft",
+				},
+				Settings: domain.Settings{HideCapsuleWhenIdle: true},
+				Buffer:   domain.BufferSnapshot{Visible: true, Phase: domain.BufferEditing},
+			},
+			want: false,
+		},
+		{
+			name: "listening visible when buffer hidden",
+			snap: domain.AppSnapshot{
+				Capsule: domain.CapsuleState{Phase: domain.CapsuleListening},
+				Buffer:  domain.BufferSnapshot{Visible: false, Phase: domain.BufferClosed},
+			},
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldShowCapsuleWindow(tc.snap); got != tc.want {
+				t.Fatalf("shouldShowCapsuleWindow() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

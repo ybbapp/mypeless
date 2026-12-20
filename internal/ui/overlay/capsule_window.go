@@ -231,8 +231,12 @@ func (cw *CapsuleWindow) Start(ctx context.Context) {
 	}()
 }
 
+func shouldShowCapsuleWindow(snap domain.AppSnapshot) bool {
+	return (snap.Capsule.Phase != domain.CapsuleIdle || !snap.Settings.HideCapsuleWhenIdle || capsuleNeedsManualCopy(snap.Capsule)) && !snap.Buffer.Visible
+}
+
 func (cw *CapsuleWindow) syncVisibility(snap domain.AppSnapshot) {
-	shouldShow := snap.Capsule.Phase != domain.CapsuleIdle || !snap.Settings.HideCapsuleWhenIdle || capsuleNeedsManualCopy(snap.Capsule)
+	shouldShow := shouldShowCapsuleWindow(snap)
 	width, height := desiredCapsuleSize(snap.Capsule)
 	cw.present(shouldShow, width, height)
 }
