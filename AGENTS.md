@@ -7,6 +7,8 @@ runtime dependencies out of the app. Use `modernc.org/sqlite` for SQLite.
 The user chooses any remote provider and supplies their own credentials.
 Keep API keys in the system Keychain via `domain.SecretStore`.
 
+For Codex voice editing, follow the [Agent roadmap and engineering invariants](docs/codex-agent-roadmap.md).
+
 ## Wave 2 directory ownership
 
 | Unit | Exclusive directories | Responsibility |

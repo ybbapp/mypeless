@@ -12,6 +12,7 @@ import (
 
 // SessionInit supplies immutable session-scoped prompts and tools to a driver.
 type SessionInit struct {
+	RotationReason        string
 	SessionID             string
 	BaseInstructions      string
 	DeveloperInstructions string
@@ -21,10 +22,11 @@ type SessionInit struct {
 
 // DeltaTurn represents one coalesced batch of sealed segments dispatched to a driver.
 type DeltaTurn struct {
-	Epoch      uint64
-	DocVersion uint64
-	Final      bool
-	Segments   []domain.SubtitleSegment
+	RecentSegments []domain.SubtitleSegment
+	Epoch          uint64
+	DocVersion     uint64
+	Final          bool
+	Segments       []domain.SubtitleSegment
 }
 
 // ToolCallHandler executes a tool callback from a driver against the local document.
@@ -32,6 +34,8 @@ type ToolCallHandler func(ctx context.Context, tool string, args json.RawMessage
 
 // TurnMeta summarizes driver execution metadata for observability and fallback.
 type TurnMeta struct {
+	ContextTokens    int64
+	CacheUnknown     bool
 	Driver           string
 	Model            string
 	EarlyExit        bool
@@ -103,7 +107,7 @@ const (
 	defaultTurnTimeout      = 12 * time.Second
 	turnCancelGrace         = 250 * time.Millisecond
 	maxSessionTurns         = 16
-	maxSessionInputTokens   = 8000
+	maxSessionInputTokens   = 32000
 	maxSessionIdleTTL       = 10 * time.Minute
 	maxRolloverSeedSegments = 3
 	defaultFinalFlushBudget = 2200 * time.Millisecond
@@ -119,23 +123,26 @@ type Orchestrator struct {
 	onStatus    func(StatusEvent)
 	now         func() time.Time
 
-	mu                sync.Mutex
-	session           DriverSession
-	sessionDriver     string
-	sessionModel      string
-	pending           []string
-	pendingSet        map[string]bool
-	inFlightIDs       map[string]bool
-	inFlight          bool
-	finalMode         bool
-	turnsRun          int
-	sessionTokens     int64
-	lastContextTokens int
-	lastCacheHitPct   int
-	lastTurnAt        time.Time
-	lastErr           error
-	turnCancel        context.CancelFunc
-	closed            bool
+	mu                    sync.Mutex
+	session               DriverSession
+	turnParent            context.Context
+	sessionDriver         string
+	sessionModel          string
+	pending               []string
+	pendingSet            map[string]bool
+	inFlightIDs           map[string]bool
+	inFlight              bool
+	finalMode             bool
+	collectingFinal       bool
+	turnsRun              int
+	cumulativeInputTokens int64
+	lastInputTokens       int
+	lastCacheHitPct       int
+	previousUsage         bool
+	lastTurnAt            time.Time
+	lastErr               error
+	turnCancel            context.CancelFunc
+	closed                bool
 
 	wake chan struct{}
 	done chan struct{}
@@ -146,6 +153,7 @@ type Orchestrator struct {
 func NewOrchestrator(doc *SubtitleDocument, factory DriverFactory, opts ...OrchestratorOption) *Orchestrator {
 	o := &Orchestrator{
 		doc:             doc,
+		turnParent:      context.Background(),
 		factory:         factory,
 		turnTimeout:     defaultTurnTimeout,
 		now:             time.Now,
@@ -194,6 +202,15 @@ func (o *Orchestrator) Enqueue(segID string) {
 	o.signal()
 }
 
+// BeginFinal holds dispatch while the feed seals the last words. Flush then
+// schedules the complete draft, even if all live batches have already drained.
+func (o *Orchestrator) BeginFinal() {
+	o.mu.Lock()
+	o.collectingFinal = true
+	o.mu.Unlock()
+	o.doc.setFinalizing(true)
+}
+
 // Flush marks the current queued batch as final and waits up to timeout for
 // all pending and in-flight work to settle. On timeout it interrupts the active
 // turn and returns gracefully without losing any text.
@@ -209,8 +226,20 @@ func (o *Orchestrator) Flush(ctx context.Context, timeout time.Duration) error {
 		o.mu.Unlock()
 		return nil
 	}
+	if o.collectingFinal {
+		o.pending = nil
+		clear(o.pendingSet)
+		for _, seg := range o.doc.Snapshot().Segments {
+			if seg.State == domain.SegmentDraft || seg.State == domain.SegmentEdited {
+				o.pending = append(o.pending, seg.ID)
+				o.pendingSet[seg.ID] = true
+			}
+		}
+		o.collectingFinal = false
+	}
 	o.finalMode = true
 	o.mu.Unlock()
+	defer o.doc.setFinalizing(false)
 	o.signal()
 
 	finished := make(chan struct{})
@@ -246,6 +275,8 @@ func (o *Orchestrator) Interrupt() error {
 	sess := o.session
 	o.pending = nil
 	clear(o.pendingSet)
+	o.collectingFinal = false
+	o.idle.Broadcast()
 	o.finalMode = false
 	status := o.statusSnapshotLocked(false, "", "")
 	o.mu.Unlock()
@@ -257,6 +288,7 @@ func (o *Orchestrator) Interrupt() error {
 	if sess != nil {
 		err = sess.Interrupt()
 	}
+	o.doc.setFinalizing(false)
 	o.doc.SetAgentStatus(status)
 	o.emitStatus(StatusEvent{Busy: false, Driver: status.Driver})
 	return err
@@ -286,6 +318,8 @@ func (o *Orchestrator) ResetDocument(sessionID string) uint64 {
 
 	ep := o.doc.Reset(sessionID)
 	o.mu.Lock()
+	o.previousUsage = o.lastInputTokens > 0
+	o.turnParent = context.Background()
 	status := o.statusSnapshotLocked(false, "", "")
 	o.mu.Unlock()
 	if status.Driver != "" || status.Model != "" || status.TurnCount > 0 {
@@ -302,6 +336,8 @@ func (o *Orchestrator) ResetSession() {
 	sess := o.session
 	o.pending = nil
 	clear(o.pendingSet)
+	o.collectingFinal = false
+	o.idle.Broadcast()
 	o.finalMode = false
 	prevDriver := o.sessionDriver
 	prevModel := o.sessionModel
@@ -333,20 +369,34 @@ func (o *Orchestrator) resetSessionStateLocked() {
 	o.sessionDriver = ""
 	o.sessionModel = ""
 	o.turnsRun = 0
-	o.sessionTokens = 0
-	o.lastContextTokens = 0
+	o.cumulativeInputTokens = 0
+	o.lastInputTokens = 0
+	o.previousUsage = false
 	o.lastCacheHitPct = -1
 	o.lastTurnAt = time.Time{}
 }
 
-func (o *Orchestrator) shouldRotateLocked(now time.Time) bool {
+// SetTurnContext binds usage observation to this recording, even on a warm thread.
+func (o *Orchestrator) SetTurnContext(ctx context.Context) {
+	o.mu.Lock()
+	o.turnParent = context.WithoutCancel(ctx)
+	o.mu.Unlock()
+}
+
+func (o *Orchestrator) rotationReasonLocked(now time.Time) string {
 	if o.session == nil {
-		return false
+		return ""
 	}
-	if o.turnsRun >= maxSessionTurns || o.sessionTokens >= maxSessionInputTokens || o.lastContextTokens >= maxSessionInputTokens {
-		return true
+	if o.turnsRun >= maxSessionTurns {
+		return "turn_limit"
 	}
-	return !o.lastTurnAt.IsZero() && now.Sub(o.lastTurnAt) >= maxSessionIdleTTL
+	if o.lastInputTokens >= maxSessionInputTokens {
+		return "context_limit"
+	}
+	if !o.lastTurnAt.IsZero() && now.Sub(o.lastTurnAt) >= maxSessionIdleTTL {
+		return "idle"
+	}
+	return ""
 }
 
 // ShouldRotate reports whether the warm driver session has exceeded turn,
@@ -354,7 +404,7 @@ func (o *Orchestrator) shouldRotateLocked(now time.Time) bool {
 func (o *Orchestrator) ShouldRotate(now time.Time) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.shouldRotateLocked(now)
+	return o.rotationReasonLocked(now) != ""
 }
 
 func (o *Orchestrator) statusSnapshotLocked(busy bool, targetSeg, labelKey string) domain.AgentCanvasStatus {
@@ -365,8 +415,9 @@ func (o *Orchestrator) statusSnapshotLocked(busy bool, targetSeg, labelKey strin
 		LabelKey:      labelKey,
 		Model:         o.sessionModel,
 		TurnCount:     o.turnsRun,
-		ContextTokens: o.lastContextTokens,
+		ContextTokens: o.lastInputTokens,
 		CacheHitPct:   o.lastCacheHitPct,
+		PreviousUsage: o.previousUsage || (busy && o.lastInputTokens > 0),
 	}
 }
 
@@ -460,7 +511,7 @@ func (o *Orchestrator) drainBatch() ([]string, bool, bool) {
 	if o.closed {
 		return nil, false, true
 	}
-	if len(o.pending) == 0 {
+	if o.collectingFinal || len(o.pending) == 0 {
 		o.idle.Broadcast()
 		return nil, false, false
 	}
@@ -501,10 +552,9 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 		return
 	}
 
-	turnCtx, cancel := context.WithTimeout(context.Background(), o.turnTimeout)
-	defer cancel()
-
 	o.mu.Lock()
+	turnCtx, cancel := context.WithTimeout(o.turnParent, o.turnTimeout)
+	defer cancel()
 	if o.closed {
 		o.mu.Unlock()
 		return
@@ -515,7 +565,8 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 		o.inFlightIDs[id] = true
 	}
 	sess := o.session
-	rotate := o.shouldRotateLocked(o.now())
+	reason := o.rotationReasonLocked(o.now())
+	rotate := reason != ""
 	if rotate {
 		o.resetSessionStateLocked()
 	}
@@ -526,11 +577,17 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 		sess = nil
 	}
 
+	var seed []domain.SubtitleSegment
 	if sess == nil {
 		if o.factory == nil {
 			return
 		}
-		init := o.buildSessionInit(segs)
+		snap := o.doc.Snapshot()
+		init := o.buildSessionInit(snap.SessionID)
+		init.RotationReason = reason
+		o.mu.Lock()
+		seed = recentEditedSeed(snap.Segments, o.inFlightIDs, maxRolloverSeedSegments)
+		o.mu.Unlock()
 		created, err := o.factory(turnCtx, init)
 		if err != nil {
 			o.mu.Lock()
@@ -562,7 +619,11 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	targetSeg := segs[len(segs)-1].ID
 	o.mu.Lock()
 	o.sessionDriver = driver
-	busyStatus := o.statusSnapshotLocked(true, targetSeg, "capsule.canvasCalibrating")
+	label := "capsule.canvasCalibrating"
+	if isFinal {
+		label = "capsule.canvasFinalizing"
+	}
+	busyStatus := o.statusSnapshotLocked(true, targetSeg, label)
 	o.mu.Unlock()
 	o.doc.SetAgentStatus(busyStatus)
 	o.emitStatus(StatusEvent{
@@ -581,7 +642,7 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 		return exec.Execute(c, tool, args)
 	}
 
-	turn := DeltaTurn{
+	turn := DeltaTurn{RecentSegments: seed,
 		Epoch:      epoch,
 		DocVersion: docVer,
 		Final:      isFinal,
@@ -635,10 +696,14 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 		if !shouldDropSession {
 			o.turnsRun++
 			o.lastTurnAt = o.now()
+			o.previousUsage = meta.InputTokens <= 0 && o.lastInputTokens > 0
 			if meta.InputTokens > 0 {
-				o.sessionTokens += meta.InputTokens
-				o.lastContextTokens = int(meta.InputTokens)
-				if meta.CachedTokens > 0 {
+				o.cumulativeInputTokens += meta.InputTokens
+				o.lastInputTokens = int(meta.InputTokens)
+				if meta.ContextTokens > 0 {
+					o.lastInputTokens = int(meta.ContextTokens)
+				}
+				if !meta.CacheUnknown {
 					pct := int((meta.CachedTokens*100 + meta.InputTokens/2) / meta.InputTokens)
 					o.lastCacheHitPct = min(100, max(0, pct))
 				} else {
@@ -673,18 +738,10 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	})
 }
 
-func (o *Orchestrator) buildSessionInit(batch []domain.SubtitleSegment) SessionInit {
-	snap := o.doc.Snapshot()
+func (o *Orchestrator) buildSessionInit(sessionID string) SessionInit {
 	in := o.promptInput
-	if len(in.RecentSegments) == 0 {
-		exclude := make(map[string]bool, len(batch))
-		for _, s := range batch {
-			exclude[s.ID] = true
-		}
-		in.RecentSegments = recentEditedSeed(snap.Segments, exclude, maxRolloverSeedSegments)
-	}
 	return SessionInit{
-		SessionID:             snap.SessionID,
+		SessionID:             sessionID,
 		BaseInstructions:      BaseInstructions(),
 		DeveloperInstructions: DeveloperInstructions(in),
 		Tools:                 DefaultTools(),

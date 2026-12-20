@@ -515,11 +515,10 @@ func (c *Controller) enrichAndRunBufferMerge(
 	target domain.ActiveAppContext,
 	settings domain.Settings,
 ) {
-	matcher, _ := c.canvasVocabMatcher()
-	resolved := c.resolvePolishStructured(context.Background(), target, settings)
-	req.VocabWords = matcher.Words()
-	req.ScenePrompt = resolved.instructions
-	req.Instructions = resolved.globalInstructions
+	in, _ := c.toolPromptInput(target, settings)
+	req.VocabWords = in.VocabWords
+	req.ScenePrompt = in.ScenePrompt
+	req.Instructions = in.UserInstructions
 	if req.AppName == "" {
 		req.AppName = target.AppName
 	}
@@ -564,7 +563,9 @@ func (c *Controller) enrichAndRunBufferMerge(
 			c.bufMu.Unlock()
 		}()
 
-		res, err := merger.Merge(mergeCtx, req)
+		usageRec := &recordingSession{settings: settings}
+		defer c.finishUsage(usageRec, 0)
+		res, err := merger.Merge(c.observeUsage(mergeCtx, usageRec, domain.UsageFeaturePolish), req)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
 				return

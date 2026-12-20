@@ -265,7 +265,11 @@ func TestBuildPolishPromptByteLevelPrefixInvariance(t *testing.T) {
 	for i, tc := range cases {
 		sys, usr := BuildPolishPrompt(tc.req)
 		key := PromptCacheKey(sys)
-		if i == 0 {
+		if tc.req.IgnoreGlobal {
+			if strings.Contains(sys, tc.req.GlobalInstructions) {
+				t.Fatal("ignored global leaked")
+			}
+		} else if i == 1 {
 			baseSys, baseKey = sys, key
 		} else {
 			if sys != baseSys {
@@ -310,13 +314,13 @@ func TestBuildPolishPromptByteLevelPrefixInvariance(t *testing.T) {
 	}
 
 	// Modifying polish.md (GlobalInstructions) or Glossary must rotate both system prompt and key.
-	edited := cases[0].req
+	edited := cases[1].req
 	edited.GlobalInstructions = "新的全局风格要求。"
 	editedSys, _ := BuildPolishPrompt(edited)
 	if editedSys == baseSys || PromptCacheKey(editedSys) == baseKey {
 		t.Fatal("editing GlobalInstructions did not rotate system prompt / cache key")
 	}
-	editedGloss := cases[0].req
+	editedGloss := cases[1].req
 	editedGloss.Glossary = "个人词库与纠错偏好：威伯→WebRTC；Mypeless；Cursor"
 	editedGlossSys, _ := BuildPolishPrompt(editedGloss)
 	if editedGlossSys == baseSys || PromptCacheKey(editedGlossSys) == baseKey {

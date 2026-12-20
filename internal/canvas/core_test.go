@@ -518,12 +518,22 @@ func TestPromptEscapeAndExecutor(t *testing.T) {
 	exec := NewToolExecutor(doc, "fake")
 	exec.WithBatch(doc.Epoch(), []string{s1.ID})
 
+	before := domain.AgentCanvasStatus{Driver: "codex", Model: "GPT-6 Luna", TurnCount: 3, ContextTokens: 1400, CacheHitPct: 92}
+	doc.SetAgentStatus(before)
 	statusResp, ok := exec.Execute(t.Context(), "subtitle_status", json.RawMessage(`{"phase":"editing","target_seg_id":"s1"}`))
 	if !ok || !strings.Contains(string(statusResp), `"ok":true`) {
 		t.Fatalf("subtitle_status failed: %s", statusResp)
 	}
-	if !doc.Snapshot().AgentStatus.Busy {
-		t.Fatalf("expected busy status")
+	before.Busy = true
+	before.TargetSeg = "s1"
+	before.LabelKey = "capsule.canvasCalibrating"
+	if got := doc.Snapshot().AgentStatus; got != before {
+		t.Fatalf("tool overwrote metrics: %+v", got)
+	}
+	doc.setFinalizing(true)
+	exec.Execute(t.Context(), "subtitle_status", json.RawMessage(`{"phase":"idle"}`))
+	if got := doc.Snapshot().AgentStatus; !got.Busy || got.LabelKey != "capsule.canvasFinalizing" || got.CacheHitPct != 92 {
+		t.Fatal(got)
 	}
 
 	patchResp, ok := exec.Execute(t.Context(), "subtitle_patch", json.RawMessage(`{"ops":[{"seg_id":"s1","op":"replace","display_text":"校准文本","kind":"polish"}]}`))
@@ -678,6 +688,7 @@ func TestOrchestratorRolloverSeedsLastThreeEdited(t *testing.T) {
 	var mu sync.Mutex
 	var inits []SessionInit
 	var seenBatches []string
+	var seed string
 
 	factory := func(_ context.Context, init SessionInit) (DriverSession, error) {
 		mu.Lock()
@@ -691,6 +702,9 @@ func TestOrchestratorRolloverSeedsLastThreeEdited(t *testing.T) {
 					ops = append(ops, PatchOp{SegID: seg.ID, Op: "replace", DisplayText: &polished, Kind: "polish"})
 					mu.Lock()
 					seenBatches = append(seenBatches, seg.ID)
+					if len(turn.RecentSegments) > 0 {
+						seed = FormatDeltaEnvelope(turn)
+					}
 					mu.Unlock()
 				}
 				args, _ := json.Marshal(map[string]any{"ops": ops})
@@ -722,7 +736,10 @@ func TestOrchestratorRolloverSeedsLastThreeEdited(t *testing.T) {
 		t.Fatalf("initial session should not contain recent_context:\n%s", inits[0].DeveloperInstructions)
 	}
 	// Session 2 (rolled over after turn 16) must contain s14, s15, s16 — and NOT s13.
-	dev2 := inits[1].DeveloperInstructions
+	if inits[0].DeveloperInstructions != inits[1].DeveloperInstructions {
+		t.Fatal("rollover changed developer prefix")
+	}
+	dev2 := seed
 	for _, want := range []string{"<recent_context>", "EDITED:第N句内容", "EDITED:第O句内容", "EDITED:第P句内容"} {
 		if !strings.Contains(dev2, want) {
 			t.Fatalf("rotated session missing seed %q:\n%s", want, dev2)
@@ -837,4 +854,45 @@ func TestOrchestratorRecoversAfterTurnTimeout(t *testing.T) {
 			t.Fatalf("expected s2 edited after hung driver dropped, got %+v", got2)
 		}
 	})
+}
+
+func TestFinalPassUsesWholeCurrentDraft(t *testing.T) {
+	doc := NewSubtitleDocument("final", nil)
+	turns := make(chan DeltaTurn, 2)
+	orch := NewOrchestrator(doc, func(context.Context, SessionInit) (DriverSession, error) {
+		return &scriptedFakeSession{run: func(_ context.Context, turn DeltaTurn, _ ToolCallHandler) (TurnMeta, error) {
+			turns <- turn
+			return TurnMeta{}, nil
+		}}, nil
+	})
+	defer orch.Close()
+	first := doc.AddDraft("原句", false)
+	orch.Enqueue(first.ID)
+	select {
+	case live := <-turns:
+		if live.Final {
+			t.Fatal("premature final")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("live turn missing")
+	}
+	doc.ApplyPatch(PatchRequest{Epoch: doc.Epoch(), Ops: []PatchOp{{Op: "replace", SegID: first.ID, DisplayText: strPtr("修正句")}}})
+	orch.BeginFinal()
+	last := doc.AddDraft("补充", false)
+	orch.Enqueue(last.ID)
+	if err := orch.Flush(t.Context(), time.Second); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case final := <-turns:
+		envelope := FormatDeltaEnvelope(final)
+		if !final.Final || len(final.Segments) != 2 || !strings.Contains(envelope, "修正句") || !strings.Contains(envelope, "补充") || strings.Contains(envelope, "原句") {
+			t.Fatal(envelope)
+		}
+	default:
+		t.Fatal("final batch missing")
+	}
+	if !strings.Contains(BaseInstructions(), "whole-draft") || !strings.Contains(BaseInstructions(), "subtitle_patch") {
+		t.Fatal("missing final protocol")
+	}
 }

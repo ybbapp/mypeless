@@ -222,6 +222,13 @@ func TestHelperFakeCodexRPC(t *testing.T) {
 					},
 				})
 
+			case "late_usage":
+				write(map[string]any{"id": 7001, "method": "item/tool/call", "params": map[string]any{"threadId": tid, "tool": "patch"}})
+				reader.ReadBytes('\n') // tool reply
+				reader.ReadBytes('\n') // interrupt
+				for _, seq := range []int{turnSeq - 1, turnSeq} {
+					write(map[string]any{"method": "thread/tokenUsage/updated", "params": map[string]any{"thread_id": tid, "turn_id": fmt.Sprintf("turn-%d", seq), "token_usage": map[string]any{"total": map[string]int{"input_tokens": 4000 * seq, "cached_input_tokens": 3000 * seq}, "last": map[string]int{"input_tokens": 3500}}}})
+				}
 			case "unexpected_tool":
 				write(map[string]any{
 					"jsonrpc": "2.0",
@@ -566,4 +573,32 @@ func containsAll(s string, subs ...string) bool {
 		}
 	}
 	return true
+}
+
+func TestEarlyExitUsage(t *testing.T) {
+	pool, _ := newFakePool(t, "late_usage")
+	defer pool.Close()
+	th, err := pool.OpenThread(t.Context(), ThreadInit{Tools: []ToolSpec{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer th.Close()
+	for range 2 {
+		res, err := th.RunToolTurn(t.Context(), ToolTurnOptions{Input: "edit", EarlyExit: func(string, json.RawMessage) bool { return true }}, nil)
+		if err != nil || !res.EarlyExit || res.InputTokens != 4000 || res.CachedTokens != 3000 || res.ContextTokens != 3500 {
+			t.Fatalf("usage %+v err %v", res, err)
+		}
+	}
+}
+func TestUsageFallbackAfterGap(t *testing.T) {
+	u := turnUsage{gap: true}
+	u.update([]byte(`{"tokenUsage":{"total":{"inputTokens":9000},"last":{"inputTokens":3100,"cachedInputTokens":2700}}}`))
+	if u.delta.InputTokens != 3100 || u.delta.CachedInputTokens != 2700 || u.baseline.InputTokens != 9000 {
+		t.Fatal(u)
+	}
+	u = turnUsage{}
+	u.update([]byte(`{"token_usage":{"last":{"input_tokens":42,"output_tokens":5}}}`))
+	if u.delta.InputTokens != 42 || u.delta.OutputTokens != 5 {
+		t.Fatal(u)
+	}
 }

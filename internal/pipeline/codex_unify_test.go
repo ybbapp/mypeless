@@ -8,9 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ybbapp/mypeless/internal/buffer"
 	"github.com/ybbapp/mypeless/internal/canvas"
 	"github.com/ybbapp/mypeless/internal/codexrpc"
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/storage"
 )
 
 func TestCodexLLMConfiguredEndpointAndErrorMapping(t *testing.T) {
@@ -255,12 +257,11 @@ func TestCodexContextReuseAndResetPolicies(t *testing.T) {
 		}
 		ctrl.deps.CanvasDriverFactory = nil
 
-		// Dictation 1 -> turn 1, CacheHitPct = -1 (no cache hit yet)
+		// Dictation 1 -> turn 1, CacheHitPct = 0 (measured miss)
 		if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
 			t.Fatal(err)
 		}
 		emit("第一段测试内容。")
-		time.Sleep(50 * time.Millisecond)
 		if err := ctrl.StopRecording(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -270,7 +271,7 @@ func TestCodexContextReuseAndResetPolicies(t *testing.T) {
 			t.Fatalf("expected 1 session after dictation 1, got %d", got)
 		}
 		st1 := ctrl.canvasRT.orch.AgentStatus()
-		if st1.TurnCount != 1 || st1.ContextTokens != 1400 || st1.CacheHitPct != -1 || st1.Model != "GPT-6 Luna" {
+		if st1.TurnCount != 1 || st1.ContextTokens != 1400 || st1.CacheHitPct != 0 || st1.Model != "GPT-6 Luna" {
 			t.Fatalf("unexpected status after dictation 1: %+v", st1)
 		}
 
@@ -280,7 +281,6 @@ func TestCodexContextReuseAndResetPolicies(t *testing.T) {
 			t.Fatal(err)
 		}
 		emit("第二段复用会话。")
-		time.Sleep(50 * time.Millisecond)
 		if err := ctrl.StopRecording(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -314,7 +314,6 @@ func TestCodexContextReuseAndResetPolicies(t *testing.T) {
 			t.Fatal(err)
 		}
 		emit("第三段全新会话。")
-		time.Sleep(50 * time.Millisecond)
 		if err := ctrl.StopRecording(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -329,7 +328,6 @@ func TestCodexContextReuseAndResetPolicies(t *testing.T) {
 			t.Fatal(err)
 		}
 		emit("第四段切换应用。")
-		time.Sleep(50 * time.Millisecond)
 		if err := ctrl.StopRecording(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -376,10 +374,10 @@ func TestCodexContextReuseAndResetPolicies(t *testing.T) {
 			}
 		}
 
-		// Token limit (>8000) and turn limit (>=16) and idle TTL (10m) in Orchestrator.
+		// Token limit (>32000) and turn limit (>=16) and idle TTL (10m) in Orchestrator.
 		var rotCalls atomic.Int32
 		var nextInput atomic.Int64
-		nextInput.Store(200)
+		nextInput.Store(3800)
 		doc := canvas.NewSubtitleDocument("rot", nil)
 		orch := canvas.NewOrchestrator(doc, func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
 			rotCalls.Add(1)
@@ -412,16 +410,16 @@ func TestCodexContextReuseAndResetPolicies(t *testing.T) {
 			t.Fatalf("expected rotation on 17th turn, got %d", got)
 		}
 
-		// Token limit >= 8000 rotates on next turn.
-		nextInput.Store(8200)
+		// Token limit >= 32000 rotates on next turn.
+		nextInput.Store(32200)
 		runOne("大上下文轮次")
 		if got := rotCalls.Load(); got != 2 {
 			t.Fatalf("expected same session for triggering turn, got %d", got)
 		}
-		nextInput.Store(200)
+		nextInput.Store(3800)
 		runOne("超限后下一轮")
 		if got := rotCalls.Load(); got != 3 {
-			t.Fatalf("expected rotation after 8k tokens, got %d", got)
+			t.Fatalf("expected rotation after 32k tokens, got %d", got)
 		}
 
 		// Idle >= 10 minutes rotates on next turn.
@@ -434,4 +432,51 @@ func TestCodexContextReuseAndResetPolicies(t *testing.T) {
 			t.Fatalf("expected rotation after idle TTL, got %d", got)
 		}
 	})
+}
+
+func TestToolUsageRecorded(t *testing.T) {
+	emitUsage := func(ctx context.Context) {
+		domain.EmitLLMUsage(ctx, domain.LLMCallUsage{Provider: "codex", Model: "test", InputTokens: 3800, CacheReadTokens: 3000, InputIncludesCache: true})
+	}
+	factory := func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+		return &fakeCanvasDriverSession{name: "codex", runTurn: func(ctx context.Context, _ canvas.DeltaTurn, _ canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+			emitUsage(ctx)
+			return canvas.TurnMeta{}, nil
+		}}, nil
+	}
+	ctrl, sub, emit := canvasTestFixture(t, factory, nil, &fakeNative{}, nil, func(s *domain.Settings) { s.CodexContextPolicy = domain.CodexContextReuse })
+	store := ctrl.deps.Store.(*storage.SQLiteStore)
+	ctrl.deps.Usage = store
+	for _, text := range []string{"第一段语音", "第二段语音"} {
+		if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+			t.Fatal(err)
+		}
+		emit(text)
+		if err := ctrl.StopRecording(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		awaitPhase(t, sub, domain.CapsuleSuccess)
+	}
+	summary, err := store.UsageSummary(t.Context(), time.Now(), 10)
+	if err != nil || len(summary.Recent) != 2 || summary.Recent[0].HistoryID == summary.Recent[1].HistoryID {
+		t.Fatal(summary, err)
+	}
+	for _, e := range summary.Recent {
+		if e.Feature != domain.UsageFeatureLivePolish || e.CacheReadTokens != 3000 || e.HistoryID == 0 {
+			t.Fatal(e)
+		}
+	}
+	merger := &fakeBufferMerger{handler: func(ctx context.Context, _ buffer.MergeRequest) (buffer.MergeResult, error) {
+		emitUsage(ctx)
+		return buffer.MergeResult{MergedText: "草稿", Mode: buffer.ModeAppend}, nil
+	}}
+	bc, bs := newTestBufferController(t, true, nil, &fakeBufferNative{}, merger)
+	bc.deps.Usage = bs
+	bc.buf.PinText("原文", domain.ActiveAppContext{})
+	bc.completeBufferRound(domain.ActiveAppContext{}, "补充", domain.DefaultSettings(), true)
+	bc.workersWg.Wait()
+	summary, err = bs.UsageSummary(t.Context(), time.Now(), 1)
+	if err != nil || len(summary.Recent) != 1 || summary.Recent[0].Feature != domain.UsageFeaturePolish || summary.Recent[0].CacheReadTokens != 3000 {
+		t.Fatal(summary, err)
+	}
 }
