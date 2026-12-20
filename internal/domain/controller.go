@@ -3,6 +3,7 @@ package domain
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 )
 
@@ -74,7 +75,28 @@ type AppSnapshot struct {
 	LibraryRevision uint64 // increases on successful history, scene or rule mutations
 	Settings        Settings
 	Capsule         CapsuleState
+	Buffer          BufferSnapshot
 	Permissions     PermissionStatus
+}
+
+// Clone returns a copy of the snapshot with mutable slices and pointers
+// detached from the published value.
+func (s AppSnapshot) Clone() AppSnapshot {
+	s.Buffer = s.Buffer.Clone()
+	if s.Capsule.Levels != nil {
+		s.Capsule.Levels = slices.Clone(s.Capsule.Levels)
+	}
+	if s.Capsule.Message.Args != nil {
+		s.Capsule.Message.Args = slices.Clone(s.Capsule.Message.Args)
+	}
+	if s.Capsule.LiveRevision != nil {
+		rev := *s.Capsule.LiveRevision
+		s.Capsule.LiveRevision = &rev
+	}
+	if s.Sync.LastErrorArgs != nil {
+		s.Sync.LastErrorArgs = slices.Clone(s.Sync.LastErrorArgs)
+	}
+	return s
 }
 
 // Controller is the UI's only application dependency. Commands can be called

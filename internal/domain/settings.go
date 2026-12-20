@@ -192,8 +192,10 @@ type Settings struct {
 	DisablePolishFastPath  bool                     `json:"disablePolishFastPath,omitempty"` // false enables short-text fast-path skipping AI polish
 	PolishMinChars        int                      `json:"polishMinChars,omitempty"`        // 0 uses DefaultPolishMinChars (20); <0 disables length-based skip (always polish)
 	AutoStopOnSilence     bool                     `json:"autoStopOnSilence,omitempty"`     // false (default) waits for manual stop; true auto-finishes after speech pause
-	AutoInject            bool                     `json:"autoInject"`
-	OutputMethod          OutputMethod             `json:"outputMethod"`
+	AutoInject              bool                     `json:"autoInject"`
+	VoiceBufferMode         bool                     `json:"voiceBufferMode,omitempty"`
+	BufferKeepOpenAfterSend bool                     `json:"bufferKeepOpenAfterSend,omitempty"`
+	OutputMethod            OutputMethod             `json:"outputMethod"`
 	ProtectClipboard      bool                     `json:"protectClipboard"`
 	OpenAtLogin           bool                     `json:"openAtLogin"`
 	StartMinimized        bool                     `json:"startMinimized"`

@@ -172,3 +172,15 @@ type NativeBridge interface {
 	ClipboardRead(ctx context.Context) (string, error)
 	ClipboardWrite(ctx context.Context, text string) error
 }
+
+// ActiveAppPeeker reads the frontmost application without overwriting any
+// previously captured focus token.
+type ActiveAppPeeker interface {
+	PeekActiveApp(ctx context.Context) (ActiveAppContext, error)
+}
+
+// AppActivator brings a running application to the foreground by PID and/or
+// bundle identifier.
+type AppActivator interface {
+	ActivateApp(ctx context.Context, pid int, bundleID string) error
+}
