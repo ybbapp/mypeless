@@ -1,0 +1,9 @@
+Mypeless manually curated terminology, readings and weights. References:
+LibrePCB contributors, CC0 1.0 https://github.com/LibrePCB-Libraries/LibrePCB_Base.lplib
+lowRISC/OpenTitan contributors https://github.com/lowRISC/opentitan
+Hugging Face Transformers contributors https://github.com/huggingface/transformers
+Both Apache-2.0 (see ../aosp-pinyinime/LICENSE).
+GitHub Linguist https://github.com/github-linguist/linguist (MIT)
+Kubernetes Authors https://github.com/kubernetes/website (CC BY 4.0, see ../wanxiang/LICENSE)
+Only selected technical terms, with Chinese translations, aliases and ranking
+by Mypeless. No source code or documentation bodies are imported.

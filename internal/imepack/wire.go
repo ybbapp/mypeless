@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -14,16 +16,48 @@ const (
 	Idle  = 10 * time.Second
 )
 
+// Recommendation carries a decimal catalog revision and the whole-file SHA-256.
+type Recommendation struct {
+	ID    string `json:"id"`
+	Rev   string `json:"rev"`
+	Bytes int    `json:"bytes"`
+	SHA   string `json:"sha"`
+	URL   string `json:"url"`
+}
+
+func ValidRecommendations(packs []Recommendation) bool {
+	if len(packs) > MaxDomains {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, p := range packs {
+		u, err := url.Parse(p.URL)
+		rev, e := strconv.ParseUint(p.Rev, 10, 64)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || len(p.URL) > 512 {
+			return false
+		}
+		if e != nil || rev == 0 || strconv.FormatUint(rev, 10) != p.Rev || p.Bytes < Header || p.Bytes > MaxDomain || !Hex(p.SHA, 32) {
+			return false
+		}
+		if seen[p.ID] || len(p.ID) == 0 || len(p.ID) > 64 || strings.Trim(p.ID, "abcdefghijklmnopqrstuvwxyz0123456789-") != "" {
+			return false
+		}
+		seen[p.ID] = true
+	}
+	return true
+}
+
 type Message struct {
-	Type   string `json:"type"`
-	ID     uint32 `json:"id"`
-	Source string `json:"source,omitempty"`
-	Base   int    `json:"base,omitempty"`
-	Format int    `json:"format,omitempty"`
-	Rev    string `json:"rev,omitempty"`
-	SHA    string `json:"sha,omitempty"`
-	Bytes  int    `json:"bytes,omitempty"`
-	Code   string `json:"code,omitempty"`
+	RecommendedPacks []Recommendation `json:"recommendedPacks,omitzero"`
+	Type             string           `json:"type"`
+	ID               uint32           `json:"id"`
+	Source           string           `json:"source,omitempty"`
+	Base             int              `json:"base,omitempty"`
+	Format           int              `json:"format,omitempty"`
+	Rev              string           `json:"rev,omitempty"`
+	SHA              string           `json:"sha,omitempty"`
+	Bytes            int              `json:"bytes,omitempty"`
+	Code             string           `json:"code,omitempty"`
 }
 
 func (m Message) JSON() string { b, _ := json.Marshal(m); return string(b) }

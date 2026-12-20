@@ -240,9 +240,9 @@ if command -v swiftc >/dev/null && [[ ${sdk%%.*} =~ ^[0-9]+$ ]] && (( ${sdk%%.*}
 fi
 
 # Always re-sign the app (with hardened runtime + timestamp when non-ad-hoc).
-if make ime-build IME_DIST="$PWD/build/ime-macos"; then
+if make ime-build IME_NO_ASSOC=1 IME_DIST="$PWD/build/ime-macos"; then
     mkdir -p "$app/Contents/Resources/ime"
-    cp build/ime-macos/{readings.tsv,NOTICE,LICENSE,CHANGES,lock.json} "$app/Contents/Resources/ime/"
+    cp build/ime-macos/{readings.tsv,NOTICE,LICENSE,CHANGES,lock.json,domains-manifest.json,wanxiang-lock.json} "$app/Contents/Resources/ime/"
 elif [[ "$RELEASE_SIGN" == 1 || "$NOTARIZE" == 1 ]]; then
     exit 1
 else

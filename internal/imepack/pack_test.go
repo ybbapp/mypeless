@@ -81,7 +81,7 @@ func TestVectors(t *testing.T) {
 	golden(t, "base-sample.pack", b)
 	golden(t, "personal-sample.pack", p)
 	golden(t, "personal-empty.pack", empty)
-	d := Decoder{base, private, 42}
+	d := Decoder{Base: base, Personal: private, Generation: 42}
 	if links := d.Next("北京", 20); len(links) != 1 || links[0].Target != "大学" {
 		t.Fatal(links)
 	}
@@ -137,7 +137,46 @@ func TestVectors(t *testing.T) {
 	frame = le.AppendUint32(frame, 0)
 	frame = append(frame, p...)
 	type obj = map[string]any
+	for _, limit := range []int{32, 64, 100} {
+		if got := len(d.Decode("ceshi", "", limit)); got != limit {
+			t.Fatal(limit, got)
+		}
+	}
+	english := sample("GitHub", "github", 400)
+	english.Readings[0].Short = "github"
+	en, _ := mustPack(t, false, 1, []Word{english})
+	domain, _ := mustPack(t, false, 1, []Word{sample("光刻胶", "guang ke jiao", 500)})
+	assoc, err := EncodeAssoc(map[string][]Edge{"北京": {{"天气", 65000}, {"大学", 200}}, "微信": {{"群", 456}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	golden(t, "base-en-sample.pack", en)
+	golden(t, "domain-tech-sample.pack", domain)
+	golden(t, "assoc-sample.pack", assoc)
+	multi := d
+	multi.English, err = ParseEnglish(en)
+	if err != nil {
+		t.Fatal(err)
+	}
+	multi.Assoc, err = ParseAssoc(assoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if multi.AddDomain(domain) != nil || multi.Next("北京", 1)[0].Target != "天气" {
+		t.Fatal("overlay")
+	}
+	overlay := obj{}
+	for raw, want := range map[string]string{"gith": "GitHub", "githbu": "GitHub", "guangkejiao": "光刻胶", "nihaogithub": "泥好GitHub"} {
+		got := multi.Decode(raw, "")
+		if len(got) == 0 || got[0].Text != want {
+			t.Fatal(raw, got)
+		}
+		overlay[raw] = got
+	}
+	hash := sha256.Sum256(domain)
+	packs := []Recommendation{{ID: "tech-semi-ee", Rev: "1", Bytes: len(domain), SHA: hex.EncodeToString(hash[:]), URL: "https://example.org/pack-tech-semi-ee.pack"}}
 	vectors := obj{
+		"multiDecode": overlay, "assocNext": obj{"北京": multi.Next("北京", 5), "微信": multi.Next("微信", 5)},
 		"decode":               results,
 		"swapUint32ThenRehash": []int{indexStart, indexStart + 8},
 		"editing": []obj{
@@ -147,11 +186,12 @@ func TestVectors(t *testing.T) {
 		"next": obj{"北京": d.Next("北京", 16)}, "baseOnly": obj{"nihao": "你好", "nh": "你好"}, "without北京大学": obj{"beijingdaxue": "北京大学", "last": "大学"},
 		"corruptXor255ThenRehashExceptSha": bad, "truncateBytes": 1,
 		"rpc": []obj{{"type": "ime-meta", "id": 1, "format": 1, "base": 1},
-			{"type": "ime-info", "id": 1, "source": source, "format": 1, "base": 1, "rev": "1", "bytes": len(p), "sha": sha},
+			{"type": "ime-info", "id": 1, "source": source, "format": 1, "base": 1, "rev": "1", "bytes": len(p), "sha": sha, "recommendedPacks": packs},
 			{"type": "ime-get", "id": 2, "source": source, "base": 1, "rev": "1", "sha": sha}, {"binaryBase64": base64.StdEncoding.EncodeToString(frame)},
-			{"type": "ime-end", "id": 2, "bytes": len(p), "sha": sha},
+			{"type": "ime-end", "id": 2, "bytes": len(p), "sha": sha, "recommendedPacks": packs},
 			{"type": "ime-revoke", "id": 0, "source": source}},
 		"applyIMEPack": []obj{{"op": "select", "source": source, "epoch": "1"},
+			{"op": "recommend", "source": source, "epoch": "1", "packs": packs},
 			{"op": "install", "source": source, "epoch": "1", "base": 1, "rev": "1", "sha": sha, "data": base64.StdEncoding.EncodeToString(p)},
 			{"op": "remove", "source": source, "epoch": "2"}},
 		"imePackState": obj{"source": source, "epoch": "1", "rev": "1", "base": 1, "sha": sha},

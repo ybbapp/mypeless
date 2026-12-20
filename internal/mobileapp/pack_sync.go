@@ -206,6 +206,11 @@ func (h *packSync) accept(m imepack.Message) {
 		h.stop("failed")
 		return
 	}
+	// Recommendations can change independently of the personal revision.
+	// Older native plugins may reject this optional operation.
+	if m.RecommendedPacks != nil && imepack.ValidRecommendations(m.RecommendedPacks) {
+		h.native("applyIMEPack", map[string]any{"op": "recommend", "source": m.Source, "epoch": h.installed.Epoch, "packs": m.RecommendedPacks}, nil)
+	}
 	if rev == old {
 		h.stop("synced")
 		return

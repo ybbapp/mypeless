@@ -1,0 +1,21 @@
+{
+  "commit": "ccfb246dd45ec28bdf487b6d0d68437d6c8ebd76",
+  "files": {
+    "zi": {
+      "url": "https://raw.githubusercontent.com/amzxyz/rime-wanxiang/ccfb246dd45ec28bdf487b6d0d68437d6c8ebd76/dicts/zi.dict.yaml",
+      "sha256": "72d19be950e11a71688b1991534f35ddc9a56fcbf6692baa7524cdf8be478777"
+    },
+    "jichu": {
+      "url": "https://raw.githubusercontent.com/amzxyz/rime-wanxiang/ccfb246dd45ec28bdf487b6d0d68437d6c8ebd76/dicts/jichu.dict.yaml",
+      "sha256": "7c34c8a648745db346fe405fadfad3a42a5b94e8274a938c80e3f4ae65e03ca4"
+    },
+    "en": {
+      "url": "https://raw.githubusercontent.com/amzxyz/rime-wanxiang/ccfb246dd45ec28bdf487b6d0d68437d6c8ebd76/dicts/en.dict.yaml",
+      "sha256": "2511aa0920095cf4f26a7268882ef71bf969b2360bd2fb22f63960370002685d"
+    },
+    "mixed": {
+      "url": "https://raw.githubusercontent.com/amzxyz/rime-wanxiang/ccfb246dd45ec28bdf487b6d0d68437d6c8ebd76/dicts/mixed.dict.yaml",
+      "sha256": "60b97f0b7a74c5bf7854073be9e1a5dd8abc688e22176043a27f18672ecc4280"
+    }
+  }
+}
