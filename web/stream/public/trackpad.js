@@ -10,6 +10,7 @@ export const DEFAULT_DRAG_HOLD_MS = 160;
 export const DEFAULT_TWO_FINGER_TAP_MAX_MS = 280;
 export const DEFAULT_APP_SWITCH_HOLD_MS = 360;
 export const DEFAULT_APP_SWITCH_STEP_PX = 46;
+export const DEFAULT_APP_SWITCH_CANCEL_SLIDE_PX = 56;
 export const DEFAULT_MOVE_COOLDOWN_MS = 750;
 export const DEFAULT_SCROLL_COOLDOWN_MS = 600;
 export const DEFAULT_BRAKE_COOLDOWN_MS = 350;
@@ -368,6 +369,7 @@ export function createTrackpadController({
   onArrowKey = () => {},
   onAppSwitchStart = () => {},
   onAppSwitchStep = () => {},
+  onAppSwitchCancelArmedChange = () => {},
   onAppSwitchEnd = () => {},
   onMouseDown = () => {},
   onMouseUp = () => {},
@@ -392,6 +394,7 @@ export function createTrackpadController({
   twoFingerTapMaxMs = DEFAULT_TWO_FINGER_TAP_MAX_MS,
   appSwitchHoldMs = DEFAULT_APP_SWITCH_HOLD_MS,
   appSwitchStepPx = DEFAULT_APP_SWITCH_STEP_PX,
+  appSwitchCancelSlidePx = DEFAULT_APP_SWITCH_CANCEL_SLIDE_PX,
   moveDeadzonePx = DEFAULT_MOVE_DEADZONE_PX,
   scheduleTimer,
   clearTimer,
@@ -460,7 +463,9 @@ export function createTrackpadController({
   let dragHoldTimer = null;
   let appSwitchTimer = null;
   let appSwitchAnchorX = 0;
+  let appSwitchAnchorY = 0;
   let appSwitchSteps = 0;
+  let appSwitchCancelArmed = false;
 
   let twoFingerStartTime = 0;
   let twoFingerStartMidX = 0;
@@ -772,6 +777,7 @@ export function createTrackpadController({
     if (mode === 'app-switch') {
       const steps = appSwitchSteps;
       appSwitchSteps = 0;
+      appSwitchCancelArmed = false;
       mode = 'idle';
       onAppSwitchEnd({ cancelled: true, steps });
       return true;
@@ -793,6 +799,7 @@ export function createTrackpadController({
       scrolling: (mode === 'two-finger' && twoFingerMoved) || mode === 'edge-scroll',
       edgeScroll: mode === 'edge-scroll',
       appSwitching: mode === 'app-switch',
+      appSwitchCancelArmed: mode === 'app-switch' && appSwitchCancelArmed,
       coasting: coastKind !== null,
       coastingKind: coastKind,
       activeDir: mode === 'tap-candidate' ? activeDir : null,
@@ -835,7 +842,9 @@ export function createTrackpadController({
     mode = 'app-switch';
     activeDir = null;
     appSwitchAnchorX = lastX;
+    appSwitchAnchorY = lastY;
     appSwitchSteps = 0;
+    appSwitchCancelArmed = false;
     resetMoveVelocity();
     onAppSwitchStart();
     emitState();
@@ -928,12 +937,14 @@ export function createTrackpadController({
 
     if (mode === 'app-switch') {
       const totalSteps = appSwitchSteps;
+      const wasCancelArmed = appSwitchCancelArmed;
       appSwitchSteps = 0;
+      appSwitchCancelArmed = false;
       mode = 'idle';
       dpadBurstUntil = -Infinity;
       armDpadCooldown(time + resolvedMoveCooldownMs, time);
       resetMoveVelocity();
-      onAppSwitchEnd({ cancelled, steps: totalSteps });
+      onAppSwitchEnd({ cancelled: cancelled || wasCancelArmed, steps: totalSteps });
       emitState();
       return;
     }
@@ -1232,6 +1243,20 @@ export function createTrackpadController({
       }
 
       if (mode === 'app-switch') {
+        const cancelThreshold = Number.isFinite(appSwitchCancelSlidePx) && appSwitchCancelSlidePx > 0
+          ? appSwitchCancelSlidePx
+          : DEFAULT_APP_SWITCH_CANCEL_SLIDE_PX;
+        const upwardDy = appSwitchAnchorY - y;
+        const nextCancelArmed = upwardDy >= cancelThreshold;
+        if (nextCancelArmed !== appSwitchCancelArmed) {
+          appSwitchCancelArmed = nextCancelArmed;
+          if (!nextCancelArmed) {
+            appSwitchAnchorX = x;
+          }
+          onAppSwitchCancelArmedChange(appSwitchCancelArmed);
+          emitState();
+        }
+        if (appSwitchCancelArmed) return;
         const stepPx = Math.max(12, appSwitchStepPx);
         const stepDelta = Math.trunc((x - appSwitchAnchorX) / stepPx);
         if (stepDelta !== 0) {

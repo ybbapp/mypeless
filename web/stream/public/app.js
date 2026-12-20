@@ -39,6 +39,7 @@ import {
   computePixelShift,
   createBlackoutFullscreenController,
   createKeyRepeater,
+  createVoiceGuideController,
   createWakeLockController,
   deriveBlackoutState,
   deriveControlBanner,
@@ -56,6 +57,7 @@ import {
   frameLevel,
   fullscreenTipText,
   getActiveClusterHost,
+  getVoiceCopy,
   handleControlMessage,
   hasWebUpdate,
   initialControlState,
@@ -102,10 +104,12 @@ import {
   buildMouseButtonMessage,
   buildMouseClickMessage,
   createModifierController,
+  createRemoteAppSwitchController,
   deriveDictationControls,
   deriveRemoteBanner,
   evaluateDictationClick,
   isPeerHealthy,
+  parseAppSwitchStateMessage,
   parseAppsMessage,
   parseRemoteErrorMessage,
   parseRemoteStateMessage,
@@ -198,6 +202,7 @@ const trackpadHintTextEl = el('trackpad-hint-text');
 const trackpadDragBadge = el('trackpad-drag-badge');
 const trackpadScrollBadge = el('trackpad-scroll-badge');
 const trackpadAppSwitcher = el('trackpad-app-switcher');
+const appSwitchTitleEl = el('appswitch-title');
 const appSwitchCounterEl = el('appswitch-counter');
 const appSwitchPrevEl = el('appswitch-prev');
 const appSwitchCurrentEl = el('appswitch-current');
@@ -223,11 +228,14 @@ const escapeBtn = el('key-escape');
 const undoBtn = el('key-undo');
 const enterBtn = el('key-enter');
 const composerCard = el('composer-card');
+const voiceGuidePill = el('voice-guide-pill');
+const voiceGuideText = el('voice-guide-text');
 const voiceDeck = el('voice-deck');
 const keyboardDeck = el('keyboard-deck');
 const voiceAuxBtn = el('voice-aux-btn');
 const voiceMainBtn = el('voice-main-btn');
 const voiceMainLabel = el('voice-main-label');
+const voiceMainSub = el('voice-main-sub');
 const voiceKbdBtn = el('voice-kbd-btn');
 const kbdToolbar = el('kbd-toolbar');
 const dictationBtn = el('dictation-btn');
@@ -388,7 +396,7 @@ let oledShiftSeed = 0;
 let oledShiftStep = 0;
 let suppressClicksUntil = 0;
 let prefersReducedMotion = Boolean(reducedMotionQuery?.matches);
-let remoteState = { enabled: true, accessibility: true };
+let remoteState = { enabled: true, accessibility: true, appSwitcher: false };
 let remoteErrorCode = null;
 let controlState = initialControlState();
 let controlTimer = null;
@@ -399,6 +407,8 @@ let trackpadDirFlashTimer = null;
 let trackpadVisualCueTimer = null;
 let trackpadHostEnterTimer = null;
 let appSwitchActive = false;
+let appSwitchMode = 'none'; // 'none' | 'system' | 'local'
+let appSwitchCancelArmed = false;
 let appSwitchSnapshot = [];
 let appSwitchIndex = 0;
 const captionController = createCaptionController();
@@ -531,6 +541,7 @@ function applyControlState(current, { state, notice }) {
       clearMicroLongPress();
       dropQueue = [];
       inputCoalescer.clear();
+      remoteAppSwitch.cancel({ send: false });
       trackpad.forceReleaseDrag();
       setKeyboardOpen(false);
       resetCaptionState();
@@ -643,7 +654,7 @@ function applyClusterHostScreen(host) {
 }
 
 function syncAppBarSwitchHighlight() {
-  const target = appSwitchActive ? appSwitchSnapshot[appSwitchIndex] ?? null : null;
+  const target = (appSwitchActive && appSwitchMode === 'local') ? appSwitchSnapshot[appSwitchIndex] ?? null : null;
   for (const chip of appsListEl.children) {
     const matched = Boolean(target && Number(chip.dataset.pid) === target.pid && chip.dataset.bundleId === target.bundleId);
     chip.dataset.switching = String(matched);
@@ -654,12 +665,47 @@ function syncAppBarSwitchHighlight() {
 }
 
 function renderAppSwitchOverlay() {
-  trackpadAppSwitcher.dataset.visible = String(appSwitchActive);
-  trackpadAppSwitcher.setAttribute('aria-hidden', String(!appSwitchActive));
-  if (!appSwitchActive) {
+  const visible = appSwitchActive && (appSwitchMode === 'system' || appSwitchMode === 'local');
+  trackpadAppSwitcher.dataset.visible = String(visible);
+  trackpadAppSwitcher.setAttribute('aria-hidden', String(!visible));
+  trackpadAppSwitcher.dataset.mode = appSwitchMode === 'system' ? 'system' : 'local';
+  trackpadAppSwitcher.dataset.cancelArmed = String(Boolean(visible && appSwitchCancelArmed));
+  if (!visible) {
+    trackpadAppSwitcher.dataset.dir = '0';
     syncAppBarSwitchHighlight();
     return;
   }
+  if (appSwitchMode === 'system') {
+    const snap = remoteAppSwitch.getSnapshot();
+    trackpadAppSwitcher.dataset.dir = String(snap.lastDir || 0);
+    if (appSwitchTitleEl) appSwitchTitleEl.textContent = '⌘ Tab';
+    if (snap.totalSteps > 0) {
+      appSwitchCounterEl.textContent = `+${snap.totalSteps}`;
+    } else if (snap.totalSteps < 0) {
+      appSwitchCounterEl.textContent = String(snap.totalSteps);
+    } else {
+      appSwitchCounterEl.textContent = snap.serverState === 'started' ? '已打开' : '启动中…';
+    }
+    appSwitchPrevEl.textContent = '‹ 左滑';
+    appSwitchNextEl.textContent = '右滑 ›';
+    if (appSwitchCancelArmed) {
+      appSwitchCurrentEl.textContent = '松手取消';
+      appSwitchHintEl.textContent = '松手取消切换';
+    } else {
+      if (snap.lastDir > 0) {
+        appSwitchCurrentEl.textContent = '→ 下一应用';
+      } else if (snap.lastDir < 0) {
+        appSwitchCurrentEl.textContent = '← 上一应用';
+      } else {
+        appSwitchCurrentEl.textContent = '⌘ Tab';
+      }
+      appSwitchHintEl.textContent = '松手切换 · ↑ 上滑取消';
+    }
+    syncAppBarSwitchHighlight();
+    return;
+  }
+  trackpadAppSwitcher.dataset.dir = '0';
+  if (appSwitchTitleEl) appSwitchTitleEl.textContent = '切换应用';
   const total = appSwitchSnapshot.length;
   if (total === 0) {
     appSwitchCounterEl.textContent = '0 / 0';
@@ -674,11 +720,36 @@ function renderAppSwitchOverlay() {
   appSwitchIndex = idx;
   appSwitchCounterEl.textContent = `${idx + 1} / ${total}`;
   appSwitchPrevEl.textContent = idx > 0 ? appSwitchSnapshot[idx - 1].name : '';
-  appSwitchCurrentEl.textContent = appSwitchSnapshot[idx].name;
+  appSwitchCurrentEl.textContent = appSwitchCancelArmed ? '松手取消' : appSwitchSnapshot[idx].name;
   appSwitchNextEl.textContent = idx + 1 < total ? appSwitchSnapshot[idx + 1].name : '';
-  appSwitchHintEl.textContent = idx === 0 ? '向右滑动切换上一个 App · 松手确认' : '左右滑动选择 · 松手切换到此 App';
+  appSwitchHintEl.textContent = appSwitchCancelArmed
+    ? '松手取消切换'
+    : (idx === 0 ? '向右滑动选应用 · ↑ 上滑取消' : '松手切换 · ↑ 上滑取消');
   syncAppBarSwitchHighlight();
 }
+
+const remoteAppSwitch = createRemoteAppSwitchController({
+  sendControl,
+  isSystemEnabled: () => Boolean(remoteState.enabled && remoteState.accessibility && remoteState.appSwitcher),
+  onStateChange: () => {
+    if (appSwitchMode === 'system') {
+      if (!remoteAppSwitch.isActive()) {
+        appSwitchActive = false;
+        appSwitchMode = 'none';
+        appSwitchCancelArmed = false;
+      }
+      renderAppSwitchOverlay();
+    }
+  },
+  onServerError: () => {
+    appSwitchActive = false;
+    appSwitchMode = 'none';
+    appSwitchCancelArmed = false;
+    renderAppSwitchOverlay();
+    showTrackpadHud('系统切应用暂不可用');
+    haptics.edgeBump();
+  },
+});
 
 const inputCoalescer = createInputFrameCoalescer({
   getChannel: () => controlState.isController ? session?.peer?.input ?? null : null,
@@ -713,14 +784,39 @@ const trackpad = createTrackpadController({
   },
   onAppSwitchStart: () => {
     if (!remoteState.enabled) return;
+    voiceGuide?.dismiss?.();
+    appSwitchCancelArmed = false;
+    if (remoteState.appSwitcher && remoteState.accessibility) {
+      const res = remoteAppSwitch.begin();
+      if (res.started) {
+        appSwitchActive = true;
+        appSwitchMode = 'system';
+        renderAppSwitchOverlay();
+        haptics.appSwitchStart();
+      } else {
+        appSwitchActive = false;
+        appSwitchMode = 'none';
+        renderAppSwitchOverlay();
+        haptics.edgeBump();
+      }
+      return;
+    }
     appSwitchActive = true;
+    appSwitchMode = 'local';
     appSwitchSnapshot = remoteApps.slice();
     appSwitchIndex = 0;
     renderAppSwitchOverlay();
     haptics.appSwitchStart();
   },
   onAppSwitchStep: delta => {
-    if (!appSwitchActive || appSwitchSnapshot.length === 0) return;
+    if (!appSwitchActive || delta === 0) return;
+    if (appSwitchMode === 'system') {
+      if (remoteAppSwitch.step(delta)) {
+        haptics.appSwitchStep();
+      }
+      return;
+    }
+    if (appSwitchSnapshot.length === 0) return;
     const nextIdx = Math.max(0, Math.min(appSwitchSnapshot.length - 1, appSwitchIndex + delta));
     if (nextIdx !== appSwitchIndex) {
       appSwitchIndex = nextIdx;
@@ -730,15 +826,42 @@ const trackpad = createTrackpadController({
       haptics.edgeBump();
     }
   },
+  onAppSwitchCancelArmedChange: armed => {
+    if (!appSwitchActive) return;
+    appSwitchCancelArmed = Boolean(armed);
+    if (appSwitchMode === 'system') {
+      remoteAppSwitch.setCancelArmed(appSwitchCancelArmed);
+    }
+    renderAppSwitchOverlay();
+    if (appSwitchCancelArmed) {
+      haptics.selectionTick();
+    }
+  },
   onAppSwitchEnd: ({ cancelled }) => {
     const wasActive = appSwitchActive;
-    const target = wasActive ? appSwitchSnapshot[appSwitchIndex] ?? null : null;
+    const prevMode = appSwitchMode;
+    const target = wasActive && prevMode === 'local' ? appSwitchSnapshot[appSwitchIndex] ?? null : null;
     const pickedIndex = appSwitchIndex;
     appSwitchActive = false;
+    appSwitchMode = 'none';
+    appSwitchCancelArmed = false;
     appSwitchSnapshot = [];
     appSwitchIndex = 0;
     renderAppSwitchOverlay();
-    if (!wasActive || cancelled || !remoteState.enabled || !target) return;
+    if (!wasActive) {
+      if (remoteAppSwitch.isActive()) remoteAppSwitch.cancel({ send: true });
+      return;
+    }
+    if (prevMode === 'system') {
+      if (cancelled || !remoteState.enabled) {
+        remoteAppSwitch.cancel({ send: true });
+        haptics.tapLight();
+      } else if (remoteAppSwitch.commit()) {
+        haptics.impactMedium();
+      }
+      return;
+    }
+    if (cancelled || !remoteState.enabled || !target) return;
     if (pickedIndex === 0 && target.active) return;
     sendControl(buildActivateAppMessage(target.pid, target.bundleId));
     showTrackpadHud(`切换至 ${target.name}`);
@@ -761,6 +884,7 @@ const trackpad = createTrackpadController({
     trackpadEl.dataset.scrolling = String(Boolean(state.scrolling));
     trackpadEl.dataset.edgeScroll = String(Boolean(state.edgeScroll));
     trackpadEl.dataset.appSwitching = String(Boolean(state.appSwitching));
+    trackpadEl.dataset.appSwitchCancel = String(Boolean(state.appSwitchCancelArmed));
     trackpadEl.dataset.coasting = String(Boolean(state.coasting));
     trackpadEl.dataset.coastingKind = state.coastingKind ?? '';
     trackpadEl.dataset.dpadEnabled = String(Boolean(state.cardinalDpadEnabled));
@@ -778,7 +902,9 @@ const MOD_SYMBOLS = { cmd: '⌘', opt: '⌥', ctrl: '⌃', shift: '⇧' };
 let composerMode = 'voice';
 let composing = false;
 let keyboardOpen = false;
+let voiceHoldActive = false;
 let voiceCancelArmed = false;
+let voiceSlideProgress = 0;
 let vvBaselineHeight = 0;
 let vvLastWidth = 0;
 let imeSeenShrunk = false;
@@ -871,6 +997,9 @@ function applyComposerModeUI(mode) {
   if (typeof keyboardDeck !== 'undefined' && keyboardDeck) keyboardDeck.hidden = !isKeyboard;
   if (kbdToolbar) kbdToolbar.hidden = !isKeyboard;
   if (microStripEl) microStripEl.hidden = isKeyboard;
+  if (isKeyboard && typeof voiceGuide !== 'undefined' && voiceGuide) {
+    voiceGuide.dismiss();
+  }
   if (isKeyboard && typeof setMicroPanel === 'function') {
     setMicroPanel('none');
   }
@@ -1215,9 +1344,13 @@ function syncDictationAndCaptionSkip(vm = lastCaptionVm) {
     captionPhase: vm?.phase ?? 'idle',
     canSkipPolish: vm?.canSkipPolish,
   });
-  const isDictating = Boolean(dc.showCancel);
+  const isHoldRecording = Boolean(voiceHoldActive);
+  const isDictating = Boolean(dc.showCancel || isHoldRecording);
+  const isLockedRecording = Boolean(!isHoldRecording && dc.primary.tone === 'recording');
   const isMuted = Boolean(session?.muted);
   const isRemoteBlocked = !remoteState.enabled || remoteErrorCode === 'disabled' || !controlState.isController;
+  const armed = Boolean(voiceCancelArmed && isDictating);
+  const showAuxCancel = Boolean(dc.showCancel && !isHoldRecording && !armed);
   if (composerCard) composerCard.dataset.dictating = String(isDictating);
   if (dictationBtn) {
     const isIdle = dc.primary.tone === 'idle';
@@ -1232,8 +1365,8 @@ function syncDictationAndCaptionSkip(vm = lastCaptionVm) {
   }
   if (dictationCancelBtn) dictationCancelBtn.hidden = !dc.showCancel;
   if (typeof voiceAuxBtn !== 'undefined' && voiceAuxBtn) {
-    voiceAuxBtn.hidden = !isDictating;
-    voiceAuxBtn.disabled = !isDictating;
+    voiceAuxBtn.hidden = !showAuxCancel;
+    voiceAuxBtn.disabled = !showAuxCancel;
     voiceAuxBtn.dataset.modeAction = 'cancel';
     voiceAuxBtn.setAttribute('aria-label', '取消听写');
     voiceAuxBtn.title = '取消听写';
@@ -1246,19 +1379,50 @@ function syncDictationAndCaptionSkip(vm = lastCaptionVm) {
     setMicroPanel('none');
   }
   if (typeof voiceMainBtn !== 'undefined' && voiceMainBtn) {
-    const armed = Boolean(voiceCancelArmed && isDictating);
-    let mainLabel = '轻点说话';
-    let mainAria = '轻点说话';
+    const copy = typeof getVoiceCopy === 'function'
+      ? getVoiceCopy(document?.documentElement?.lang || 'zh')
+      : {
+          idleTitle: '按住说话',
+          idleSub: '轻点持续听写',
+          idleAria: '按住说话，或轻点持续听写',
+          holdTitle: '松手发送',
+          holdSub: '↑ 上滑取消',
+          holdAria: '松手发送，上滑取消',
+          lockedTitle: '轻点结束',
+          lockedSub: '持续听写中',
+          lockedAria: '持续听写中，轻点结束',
+          cancelArmedTitle: '松手取消',
+          cancelArmedAria: '松手取消听写',
+          mutedTitle: '已静音',
+          mutedSub: '轻点开麦说话',
+          mutedAria: '已静音，轻点开麦说话',
+        };
+    let voiceMode = 'idle';
+    let mainLabel = copy.idleTitle;
+    let subLabel = copy.idleSub;
+    let mainAria = copy.idleAria;
     if (armed) {
-      mainLabel = '松手取消';
-      mainAria = '松手取消听写';
-    } else if (dc.primary.tone === 'recording') {
-      mainLabel = '听写中';
-      mainAria = '停止听写';
+      voiceMode = 'cancel-armed';
+      mainLabel = copy.cancelArmedTitle;
+      subLabel = '';
+      mainAria = copy.cancelArmedAria;
+    } else if (isHoldRecording) {
+      voiceMode = 'hold';
+      mainLabel = copy.holdTitle;
+      subLabel = copy.holdSub;
+      mainAria = copy.holdAria;
+    } else if (isLockedRecording) {
+      voiceMode = 'locked';
+      mainLabel = copy.lockedTitle;
+      subLabel = copy.lockedSub;
+      mainAria = copy.lockedAria;
     } else if (dc.primary.tone === 'ai') {
+      voiceMode = 'ai';
       mainLabel = '跳过润色';
+      subLabel = '';
       mainAria = '跳过润色';
     } else if (dc.primary.tone === 'busy') {
+      voiceMode = 'busy';
       if (vm?.phase === 'injecting') {
         mainLabel = '上屏中…';
         mainAria = '上屏中';
@@ -1266,26 +1430,38 @@ function syncDictationAndCaptionSkip(vm = lastCaptionVm) {
         mainLabel = dc.primary.label;
         mainAria = dc.primary.label;
       }
+      subLabel = '';
     } else if (!controlState.isController) {
+      voiceMode = 'idle';
       mainLabel = '未获控制';
+      subLabel = '';
       mainAria = '未获控制，轻点请求控制';
     } else if (!remoteState.enabled || remoteErrorCode === 'disabled') {
+      voiceMode = 'idle';
       mainLabel = '麦未就绪';
+      subLabel = '';
       mainAria = '电脑端已关闭手机遥控';
     } else if (isMuted) {
-      mainLabel = '已静音';
-      mainAria = '已静音，轻点开麦说话';
+      voiceMode = 'idle';
+      mainLabel = copy.mutedTitle;
+      subLabel = copy.mutedSub;
+      mainAria = copy.mutedAria;
     }
+    voiceMainBtn.dataset.voiceMode = voiceMode;
     voiceMainBtn.dataset.cancelArmed = String(armed);
-    voiceMainBtn.dataset.tone = dc.primary.tone;
-    voiceMainBtn.dataset.muted = String(dc.primary.tone === 'idle' && isMuted && !isRemoteBlocked);
-    voiceMainBtn.dataset.blocked = String(dc.primary.tone === 'idle' && isRemoteBlocked);
-    voiceMainBtn.disabled = armed ? false : dc.primary.disabled;
-    voiceMainBtn.dataset.action = dc.primary.action ?? '';
+    voiceMainBtn.dataset.tone = isHoldRecording ? 'recording' : dc.primary.tone;
+    voiceMainBtn.dataset.muted = String(voiceMode === 'idle' && isMuted && !isRemoteBlocked);
+    voiceMainBtn.dataset.blocked = String(voiceMode === 'idle' && isRemoteBlocked);
+    voiceMainBtn.disabled = (armed || isHoldRecording) ? false : dc.primary.disabled;
+    voiceMainBtn.dataset.action = isHoldRecording ? 'stop' : (dc.primary.action ?? '');
     voiceMainBtn.setAttribute('aria-label', mainAria);
     voiceMainBtn.title = mainAria;
     if (typeof voiceMainLabel !== 'undefined' && voiceMainLabel) {
       voiceMainLabel.textContent = mainLabel;
+    }
+    if (typeof voiceMainSub !== 'undefined' && voiceMainSub) {
+      voiceMainSub.textContent = subLabel;
+      voiceMainSub.hidden = !subLabel;
     }
   }
   if (captionSkipPolishBtn) {
@@ -1297,9 +1473,11 @@ function resetRemoteUiState() {
   controlState = initialControlState();
   renderControlState();
   inputCoalescer.clear();
+  remoteAppSwitch?.cancel?.({ send: false });
+  remoteAppSwitch?.resetChannel?.();
   trackpad.forceReleaseDrag();
   trackpad.setHostScreen(DEFAULT_HOST_SCREEN);
-  remoteState = { enabled: true, accessibility: true };
+  remoteState = { enabled: true, accessibility: true, appSwitcher: false };
   remoteErrorCode = null;
   remoteApps = [];
   clusterState = { enabled: false, activeHostId: '', hosts: [] };
@@ -1318,9 +1496,16 @@ function resetRemoteUiState() {
   trackpadEl.dataset.hostEnter = '';
   trackpadEl.dataset.coasting = 'false';
   trackpadEl.dataset.coastingKind = '';
+  trackpadEl.dataset.appSwitchCancel = 'false';
   appSwitchActive = false;
+  appSwitchMode = 'none';
+  appSwitchCancelArmed = false;
   appSwitchSnapshot = [];
   appSwitchIndex = 0;
+  voiceHoldActive = false;
+  voiceCancelArmed = false;
+  setVoiceCancelProgress?.(0);
+  voiceGuide?.dismiss?.();
   renderAppSwitchOverlay();
   renderClusterBar();
   renderHostCompatBanner();
@@ -1381,11 +1566,29 @@ function updateMeterStateText() {
 
 const VOICE_WAVE_WEIGHTS = [0.45, 0.85, 1.0, 0.78, 0.42];
 let lastVoiceWaveKey = '';
+let lastVoiceProgressKey = '';
 const voiceWaveSheet = typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in document
+  ? new CSSStyleSheet()
+  : null;
+const voiceProgressSheet = typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in document
   ? new CSSStyleSheet()
   : null;
 if (voiceWaveSheet) {
   document.adoptedStyleSheets = [...document.adoptedStyleSheets, voiceWaveSheet];
+}
+if (voiceProgressSheet) {
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets, voiceProgressSheet];
+}
+
+function setVoiceCancelProgress(progress) {
+  const clamped = Math.max(0, Math.min(1, Number(progress) || 0));
+  const quantized = clamped <= 0.01 ? 0 : Math.round(clamped * 40) / 40;
+  voiceSlideProgress = quantized;
+  if (!voiceProgressSheet) return;
+  const key = quantized.toFixed(3);
+  if (key === lastVoiceProgressKey) return;
+  lastVoiceProgressKey = key;
+  voiceProgressSheet.replaceSync(`:root { --voice-cancel-progress: ${key}; }`);
 }
 
 function updateVoiceWave(level) {
@@ -1850,6 +2053,8 @@ function enterBlackout() {
   clearMicroLongPress();
   setSettingsOpen(false);
   setKeyboardOpen(false);
+  voiceGuide?.dismiss?.();
+  remoteAppSwitch.cancel({ send: true });
   trackpad.forceReleaseDrag();
   applyThemeColor(true);
   oledOverlay.dataset.active = 'true';
@@ -2215,6 +2420,27 @@ function renderHostInfo() {
   renderHostCompatBanner();
 }
 
+function renderVoiceGuide(snap = voiceGuide?.getSnapshot?.()) {
+  if (!snap) return;
+  if (voiceGuidePill) {
+    voiceGuidePill.dataset.visible = String(Boolean(snap.visible));
+    voiceGuidePill.setAttribute('aria-hidden', String(!snap.visible));
+  }
+  if (voiceGuideText && snap.text) {
+    voiceGuideText.textContent = snap.text;
+  }
+  if (voiceMainBtn) {
+    voiceMainBtn.dataset.guideSettled = String(Boolean(snap.settled));
+  }
+}
+
+const voiceGuide = createVoiceGuideController({
+  storage: safeLocalStorage(),
+  lang: document.documentElement?.lang || 'zh',
+  onChange: renderVoiceGuide,
+});
+renderVoiceGuide();
+
 function render() {
   const vm = deriveViewModel({
     phase,
@@ -2239,7 +2465,11 @@ function render() {
   screenController.setConnected(isRemoteActive && session?.peer?.control?.readyState === 'open');
   if (!isRemoteActive) {
     setKeyboardOpen(false);
+    voiceGuide.dismiss();
+    remoteAppSwitch.cancel({ send: false });
     trackpad.forceReleaseDrag();
+  } else if (composerMode === 'voice' && !oledActive && !voiceHoldActive && (lastCaptionVm?.phase ?? 'idle') === 'idle') {
+    voiceGuide.maybeShowIntro({ eligible: true });
   }
   if (deviceSwitcherOpen) {
     setDeviceSwitcherOpen(true);
@@ -2673,6 +2903,7 @@ function preparePeer(current, includeVideo = true) {
     peer.hostInfo = null;
     peer.hostText = '';
     peer.selectedRemoteIP = '';
+    if (typeof remoteAppSwitch !== 'undefined' && remoteAppSwitch) remoteAppSwitch.cancel({ send: false });
     renderHostInfo();
     resetRemoteUiState();
     resetCaptionState();
@@ -2682,6 +2913,7 @@ function preparePeer(current, includeVideo = true) {
     if (current.peer !== peer) return;
     peer.inputBroken = true;
     inputCoalescer.clear();
+    if (typeof remoteAppSwitch !== 'undefined' && remoteAppSwitch) remoteAppSwitch.cancel({ send: true });
     trackpad.forceReleaseDrag();
     if (pcm.readyState === 'open') {
       retryPeer(current, peer, 1000);
@@ -2696,6 +2928,7 @@ function preparePeer(current, includeVideo = true) {
   control.onclose = () => {
     if (current.peer !== peer) return;
     peer.inputBroken = true;
+    if (typeof remoteAppSwitch !== 'undefined' && remoteAppSwitch) remoteAppSwitch.cancel({ send: false });
     retryPeer(current, peer, 1000);
   };
   control.onmessage = ({ data }) => {
@@ -2751,15 +2984,22 @@ function preparePeer(current, includeVideo = true) {
           showTrackpadHud(screenErr.notice);
         }
       }
+      if (message.type === 'app-switch-state' && typeof remoteAppSwitch !== 'undefined' && remoteAppSwitch) {
+        remoteAppSwitch.handleStateMessage(message);
+      }
       const nextRemoteState = parseRemoteStateMessage(message);
       if (nextRemoteState) {
         remoteState = {
           enabled: nextRemoteState.enabled,
           accessibility: nextRemoteState.accessibility,
+          appSwitcher: Boolean(nextRemoteState.appSwitcher),
         };
         remoteErrorCode = null;
         if (!remoteState.enabled || !remoteState.accessibility) {
+          if (typeof remoteAppSwitch !== 'undefined' && remoteAppSwitch) remoteAppSwitch.cancel({ send: true });
           trackpad.forceReleaseDrag();
+        } else if (!remoteState.appSwitcher && typeof remoteAppSwitch !== 'undefined' && remoteAppSwitch?.isActive?.()) {
+          remoteAppSwitch.cancel({ send: true });
         }
         screenController.setRemoteEnabled(nextRemoteState.enabled);
         if (!nextRemoteState.enabled) {
@@ -2968,6 +3208,9 @@ function openSocket(current) {
 
 function stop({ reset = false, clearDraft = reset } = {}) {
   const current = session;
+  if (typeof remoteAppSwitch !== 'undefined' && remoteAppSwitch?.isActive?.()) {
+    remoteAppSwitch.cancel({ send: true });
+  }
   if (current && screenController.isWatching()) {
     screenController.stopWatch({ sendStop: true, exitPip: true });
   }
@@ -3556,7 +3799,7 @@ function syncViewportMetrics() {
     viewportSheet.replaceSync(`:root { --vvh: ${vvh}px; --vvt: ${vvt}px; --composer-max-h: ${maxHeight}px; }`);
   }
   if (remoteWorkspaceEl) {
-    const composerH = composerCard?.getBoundingClientRect().height || 102;
+    const composerH = composerCard?.getBoundingClientRect().height || 86;
     const barH = kbdToolbar && !kbdToolbar.hidden ? 36 : (microStripEl?.getBoundingClientRect().height || 36);
     const availableStage = vvh > 0 ? (vvh - topbarH - composerH - barH - 36) : 300;
     const compactStage = Boolean(watchingScreen && keyboardOpen && availableStage < 220);
@@ -3605,6 +3848,7 @@ if (typeof ResizeObserver === 'function') {
 trackpadEl.addEventListener('pointerdown', event => {
   if (!requireControl()) return;
   if (event.button !== undefined && event.button !== 0 && event.pointerType === 'mouse') return;
+  voiceGuide?.dismiss?.();
   if (microStripEl.dataset.expanded !== 'none') {
     setMicroPanel('none');
   }
@@ -3642,6 +3886,15 @@ trackpadEl.addEventListener('pointerup', event => {
 });
 
 trackpadEl.addEventListener('pointercancel', event => {
+  trackpad.pointerCancel({
+    id: event.pointerId,
+    x: event.clientX,
+    y: event.clientY,
+    time: event.timeStamp,
+  });
+});
+
+trackpadEl.addEventListener('lostpointercapture', event => {
   trackpad.pointerCancel({
     id: event.pointerId,
     x: event.clientX,
@@ -3842,6 +4095,8 @@ remoteWorkspaceEl.addEventListener('contextmenu', event => {
 window.addEventListener('blur', () => {
   stopKeyRepeat();
   clearMicroLongPress();
+  if (typeof remoteAppSwitch !== 'undefined' && remoteAppSwitch) remoteAppSwitch.cancel({ send: true });
+  if (typeof trackpad !== 'undefined' && trackpad?.forceReleaseDrag) trackpad.forceReleaseDrag();
 });
 
 remoteWorkspaceEl.addEventListener('click', event => {
@@ -3953,7 +4208,6 @@ const VOICE_CANCEL_SLIDE_PX = 56;
 let voicePointerId = null;
 let voicePointerStartY = 0;
 let voiceHoldTimer = null;
-let voiceHoldActive = false;
 let voiceSuppressClick = false;
 
 function clearVoiceHoldTimer() {
@@ -3970,11 +4224,13 @@ if (voiceMainBtn) {
   voiceMainBtn.addEventListener('pointerdown', event => {
     if (event.button !== undefined && event.button !== 0) return;
     if (voiceMainBtn.disabled) return;
+    if (typeof voiceGuide !== 'undefined' && voiceGuide) voiceGuide.dismiss();
     clearVoiceHoldTimer();
     voicePointerId = event.pointerId ?? 'mouse';
     voicePointerStartY = event.clientY ?? 0;
     voiceHoldActive = false;
     voiceCancelArmed = false;
+    setVoiceCancelProgress?.(0);
     voiceSuppressClick = false;
     voiceMainBtn.dataset.pressed = 'true';
     if (event.pointerId != null) {
@@ -3992,6 +4248,7 @@ if (voiceMainBtn) {
         if (!triggerVoiceAction('start')) {
           voiceHoldActive = false;
         }
+        syncDictationAndCaptionSkip();
       }, VOICE_HOLD_THRESHOLD_MS);
     }
   });
@@ -4004,6 +4261,7 @@ if (voiceMainBtn) {
       || phaseNow === 'listening'
       || phaseNow === 'transcribing'
       || (phaseNow === 'polishing' && lastCaptionVm?.canSkipPolish !== false);
+    setVoiceCancelProgress?.(canCancelNow ? dy / VOICE_CANCEL_SLIDE_PX : 0);
     const nextArmed = Boolean(canCancelNow && dy >= VOICE_CANCEL_SLIDE_PX);
     if (nextArmed !== voiceCancelArmed) {
       voiceCancelArmed = nextArmed;
@@ -4022,6 +4280,7 @@ if (voiceMainBtn) {
     const wasHoldActive = voiceHoldActive;
     voiceCancelArmed = false;
     voiceHoldActive = false;
+    setVoiceCancelProgress?.(0);
     if (wasCancelArmed) {
       syncDictationAndCaptionSkip();
       if (sendControl(buildDictationMessage('cancel'))) {
@@ -4030,10 +4289,16 @@ if (voiceMainBtn) {
       return;
     }
     if (wasHoldActive) {
-      triggerVoiceAction('stop');
+      syncDictationAndCaptionSkip();
+      if (triggerVoiceAction('stop') && typeof voiceGuide !== 'undefined' && voiceGuide) {
+        voiceGuide.recordUsage('hold', { canShowNudge: composerMode === 'voice' && !oledActive });
+      }
       return;
     }
-    triggerVoiceAction(voiceMainBtn.dataset.action ?? '');
+    const action = voiceMainBtn.dataset.action ?? '';
+    if (triggerVoiceAction(action) && action === 'start' && typeof voiceGuide !== 'undefined' && voiceGuide) {
+      voiceGuide.recordUsage('tap');
+    }
   });
   const handleVoiceCancel = event => {
     if (voicePointerId === null) return;
@@ -4042,9 +4307,11 @@ if (voiceMainBtn) {
     voicePointerId = null;
     voiceMainBtn.dataset.pressed = 'false';
     const wasArmed = voiceCancelArmed;
+    const wasHold = voiceHoldActive;
     voiceCancelArmed = false;
     voiceHoldActive = false;
-    if (wasArmed) {
+    setVoiceCancelProgress?.(0);
+    if (wasArmed || wasHold) {
       syncDictationAndCaptionSkip();
     }
   };
@@ -4055,7 +4322,11 @@ if (voiceMainBtn) {
       voiceSuppressClick = false;
       return;
     }
-    triggerVoiceAction(voiceMainBtn.dataset.action ?? '');
+    if (typeof voiceGuide !== 'undefined' && voiceGuide) voiceGuide.dismiss();
+    const action = voiceMainBtn.dataset.action ?? '';
+    if (triggerVoiceAction(action) && action === 'start' && typeof voiceGuide !== 'undefined' && voiceGuide) {
+      voiceGuide.recordUsage('tap');
+    }
   });
 }
 
@@ -4376,6 +4647,7 @@ document.addEventListener('visibilitychange', () => {
     backspaceRepeater.stop();
     clearMicroLongPress();
     wakeLockController.handleVisibilityChange(false);
+    remoteAppSwitch.cancel({ send: true });
     trackpad.forceReleaseDrag();
     inputCoalescer.clear();
     exitBlackout({ resetIdle: false });

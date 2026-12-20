@@ -8,9 +8,12 @@ export const OLED_PREF_KEY = 'mypeless.oledAutoBlackout';
 export const WAKE_PREF_KEY = 'mypeless.keepAwake';
 export const THEME_PREF_KEY = 'mypeless.theme';
 export const DEFAULT_THEME = 'auto';
-export const THEME_COLOR_DARK = '#0b0f14';
-export const THEME_COLOR_LIGHT = '#f3f6f9';
+export const THEME_COLOR_DARK = '#090c11';
+export const THEME_COLOR_LIGHT = '#f2f5f9';
 export const THEME_COLOR_BLACKOUT = '#000000';
+export const VOICE_GUIDE_KEY = 'mypeless.voiceGuide';
+export const VOICE_GUIDE_DURATION_MS = 3500;
+export const VOICE_GUIDE_NUDGE_DURATION_MS = 2500;
 export const WAKE_RETRY_DELAYS_MS = [400, 1500];
 export const WAKE_STABLE_HOLD_MS = 5_000;
 export const WAKE_DISABLED_NOTICE = '已手动关闭：自动锁屏后，系统可能会暂停收音';
@@ -1879,4 +1882,204 @@ export function sortSavedHostsWithProbe(hosts, probeMap = null, currentId = '') 
       return a.index - b.index;
     })
     .map(entry => entry.host);
+}
+
+const VOICE_COPY_MAP = Object.freeze({
+  zh: Object.freeze({
+    idleTitle: '按住说话',
+    idleSub: '轻点持续听写',
+    idleAria: '按住说话，或轻点持续听写',
+    holdTitle: '松手发送',
+    holdSub: '↑ 上滑取消',
+    holdAria: '松手发送，上滑取消',
+    lockedTitle: '轻点结束',
+    lockedSub: '持续听写中',
+    lockedAria: '持续听写中，轻点结束',
+    cancelArmedTitle: '松手取消',
+    cancelArmedAria: '松手取消听写',
+    mutedTitle: '已静音',
+    mutedSub: '轻点开麦说话',
+    mutedAria: '已静音，轻点开麦说话',
+    guideIntro: '按住松手即发 · 轻点持续说话',
+    guideTapNudge: '轻点一下即可免持持续说话',
+  }),
+  en: Object.freeze({
+    idleTitle: 'Hold to talk',
+    idleSub: 'Tap for hands-free',
+    idleAria: 'Hold to talk, or tap for hands-free',
+    holdTitle: 'Release to send',
+    holdSub: '↑ Slide up to cancel',
+    holdAria: 'Release to send, slide up to cancel',
+    lockedTitle: 'Tap to stop',
+    lockedSub: 'Hands-free listening',
+    lockedAria: 'Hands-free listening, tap to stop',
+    cancelArmedTitle: 'Release to cancel',
+    cancelArmedAria: 'Release to cancel dictation',
+    mutedTitle: 'Muted',
+    mutedSub: 'Tap to unmute',
+    mutedAria: 'Muted, tap to unmute and talk',
+    guideIntro: 'Hold to send · Tap for hands-free',
+    guideTapNudge: 'Tap once for hands-free',
+  }),
+});
+
+export function getVoiceCopy(lang = 'zh') {
+  const isEn = typeof lang === 'string' && lang.trim().toLowerCase().startsWith('en');
+  return isEn ? VOICE_COPY_MAP.en : VOICE_COPY_MAP.zh;
+}
+
+function normalizeGuideCount(value) {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(99, Math.trunc(value)));
+}
+
+export function readVoiceGuideState(storage) {
+  const fallback = { seen: false, holdCount: 0, tapCount: 0, tapNudgeSeen: false };
+  try {
+    const raw = storage?.getItem?.(VOICE_GUIDE_KEY);
+    if (!raw) return fallback;
+    if (raw === '1' || raw === 'true') {
+      return { ...fallback, seen: true };
+    }
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return fallback;
+    return {
+      seen: Boolean(parsed.seen),
+      holdCount: normalizeGuideCount(Number(parsed.holdCount)),
+      tapCount: normalizeGuideCount(Number(parsed.tapCount)),
+      tapNudgeSeen: Boolean(parsed.tapNudgeSeen),
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function writeVoiceGuideState(storage, state) {
+  try {
+    if (!storage?.setItem) return false;
+    const payload = {
+      seen: Boolean(state?.seen),
+      holdCount: normalizeGuideCount(Number(state?.holdCount)),
+      tapCount: normalizeGuideCount(Number(state?.tapCount)),
+      tapNudgeSeen: Boolean(state?.tapNudgeSeen),
+    };
+    storage.setItem(VOICE_GUIDE_KEY, JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function createVoiceGuideController({
+  storage = null,
+  lang = 'zh',
+  introMs = VOICE_GUIDE_DURATION_MS,
+  nudgeMs = VOICE_GUIDE_NUDGE_DURATION_MS,
+  scheduleTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = id => clearTimeout(id),
+  onChange = () => {},
+} = {}) {
+  const copy = getVoiceCopy(lang);
+  const safeIntroMs = Number.isFinite(introMs) && introMs > 0 ? Math.trunc(introMs) : VOICE_GUIDE_DURATION_MS;
+  const safeNudgeMs = Number.isFinite(nudgeMs) && nudgeMs > 0 ? Math.trunc(nudgeMs) : VOICE_GUIDE_NUDGE_DURATION_MS;
+  let state = readVoiceGuideState(storage);
+  let visible = false;
+  let kind = 'none'; // 'none' | 'intro' | 'nudge'
+  let text = '';
+  let hideTimer = null;
+
+  function clearHideTimer() {
+    if (hideTimer !== null) {
+      clearTimer(hideTimer);
+      hideTimer = null;
+    }
+  }
+
+  function isSettled() {
+    return state.holdCount >= 2 && state.tapCount >= 2;
+  }
+
+  function getSnapshot() {
+    return {
+      visible,
+      kind,
+      text,
+      settled: isSettled(),
+      seen: state.seen,
+      holdCount: state.holdCount,
+      tapCount: state.tapCount,
+      tapNudgeSeen: state.tapNudgeSeen,
+    };
+  }
+
+  function emit() {
+    onChange(getSnapshot());
+  }
+
+  function show(nextKind, nextText, durationMs) {
+    clearHideTimer();
+    visible = true;
+    kind = nextKind;
+    text = nextText;
+    emit();
+    hideTimer = scheduleTimer(() => {
+      hideTimer = null;
+      visible = false;
+      kind = 'none';
+      text = '';
+      emit();
+    }, durationMs);
+  }
+
+  function dismiss() {
+    if (!visible && hideTimer === null) return false;
+    clearHideTimer();
+    visible = false;
+    kind = 'none';
+    text = '';
+    emit();
+    return true;
+  }
+
+  return {
+    maybeShowIntro({ eligible = true } = {}) {
+      if (!eligible || state.seen || visible) return false;
+      state = { ...state, seen: true };
+      writeVoiceGuideState(storage, state);
+      show('intro', copy.guideIntro, safeIntroMs);
+      return true;
+    },
+
+    dismiss,
+
+    recordUsage(mode, { canShowNudge = true } = {}) {
+      if (mode === 'hold') {
+        state = {
+          ...state,
+          seen: true,
+          holdCount: normalizeGuideCount(state.holdCount + 1),
+        };
+        if (canShowNudge && state.holdCount >= 3 && state.tapCount === 0 && !state.tapNudgeSeen) {
+          state = { ...state, tapNudgeSeen: true };
+          writeVoiceGuideState(storage, state);
+          show('nudge', copy.guideTapNudge, safeNudgeMs);
+        } else {
+          writeVoiceGuideState(storage, state);
+          emit();
+        }
+      } else if (mode === 'tap') {
+        state = {
+          ...state,
+          seen: true,
+          tapCount: normalizeGuideCount(state.tapCount + 1),
+        };
+        writeVoiceGuideState(storage, state);
+        emit();
+      }
+      return getSnapshot();
+    },
+
+    isSettled,
+    getSnapshot,
+  };
 }

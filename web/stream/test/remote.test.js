@@ -6,6 +6,8 @@ import {
   parseCaptionMessage,
 } from '../public/caption.js';
 import {
+  APP_SWITCH_KEEPALIVE_MS,
+  APP_SWITCH_MAX_DELTA,
   CARDINAL_DPAD_KEY,
   COMPOSITION_DEDUP_MS,
   MODIFIER_DOUBLE_TAP_MS,
@@ -16,6 +18,7 @@ import {
   REMOTE_TEXT_MAX_RUNES,
   TRACKPAD_SENSITIVITY_KEY,
   buildActivateAppMessage,
+  buildAppSwitchMessage,
   buildDictationMessage,
   buildKeyMessage,
   buildMediaMessage,
@@ -23,6 +26,7 @@ import {
   buildMouseClickMessage,
   buildTextMessages,
   createModifierController,
+  createRemoteAppSwitchController,
   createVirtualKeyboardController,
   deriveDictationControls,
   deriveRemoteBanner,
@@ -30,6 +34,7 @@ import {
   isPeerHealthy,
   isValidRemoteKey,
   normalizeKeyName,
+  parseAppSwitchStateMessage,
   parseAppsMessage,
   parseRemoteErrorMessage,
   parseRemoteStateMessage,
@@ -150,6 +155,19 @@ test('Mac->Phone remote-state, remote-error, and apps messages sanitize untruste
     type: 'remote-state',
     enabled: true,
     accessibility: false,
+    appSwitcher: false,
+  });
+  assert.deepEqual(parseRemoteStateMessage({ type: 'remote-state', enabled: true, accessibility: true, appSwitcher: true }), {
+    type: 'remote-state',
+    enabled: true,
+    accessibility: true,
+    appSwitcher: true,
+  });
+  assert.deepEqual(parseRemoteStateMessage({ type: 'remote-state', enabled: true, accessibility: true, appSwitcher: 'yes' }), {
+    type: 'remote-state',
+    enabled: true,
+    accessibility: true,
+    appSwitcher: false,
   });
   assert.equal(parseRemoteStateMessage({ type: 'other' }), null);
 
@@ -491,4 +509,127 @@ test('remote modules and app wiring preserve CSP safety and WebRTC input channel
   assert.match(html, /id="settings-drawer"/);
   assert.match(html, /id="composer-card"/);
   assert.match(html, /id="kbd-toolbar"/);
+});
+
+test('remote Cmd+Tab app-switch builders, state parser, keepalive, step coalescing, commit flush, cancel, and fallback', context => {
+  context.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+
+  // Strict schema validation on app-switch messages
+  assert.deepEqual(buildAppSwitchMessage({ id: 1, seq: 1, action: 'begin' }), {
+    type: 'app-switch',
+    id: 1,
+    seq: 1,
+    action: 'begin',
+  });
+  assert.deepEqual(buildAppSwitchMessage({ id: 1, seq: 2, action: 'step', delta: -2 }), {
+    type: 'app-switch',
+    id: 1,
+    seq: 2,
+    action: 'step',
+    delta: -2,
+  });
+  assert.equal(buildAppSwitchMessage({ id: 0, seq: 1, action: 'begin' }), null);
+  assert.equal(buildAppSwitchMessage({ id: 1, seq: 0, action: 'begin' }), null);
+  assert.equal(buildAppSwitchMessage({ id: 1, seq: 2, action: 'step', delta: 0 }), null);
+  assert.equal(buildAppSwitchMessage({ id: 1, seq: 2, action: 'step', delta: APP_SWITCH_MAX_DELTA + 1 }), null);
+  assert.equal(buildAppSwitchMessage({ id: 1, seq: 2, action: 'unknown' }), null);
+
+  // Server app-switch-state parser
+  assert.deepEqual(parseAppSwitchStateMessage({ type: 'app-switch-state', id: 7, state: 'started' }), {
+    type: 'app-switch-state',
+    id: 7,
+    state: 'started',
+  });
+  assert.deepEqual(parseAppSwitchStateMessage({ type: 'app-switch-state', id: 7, state: 'error', code: 'permission_required' }), {
+    type: 'app-switch-state',
+    id: 7,
+    state: 'error',
+    code: 'permission_required',
+  });
+  assert.equal(parseAppSwitchStateMessage({ type: 'app-switch-state', id: 0, state: 'started' }), null);
+  assert.equal(parseAppSwitchStateMessage({ type: 'app-switch-state', id: 7, state: 'invalid' }), null);
+
+  // Fallback when system appSwitcher capability is false
+  const sent = [];
+  let systemEnabled = false;
+  const errors = [];
+  const snapshots = [];
+  const ctrl = createRemoteAppSwitchController({
+    sendControl: msg => { sent.push(msg); return true; },
+    isSystemEnabled: () => systemEnabled,
+    onStateChange: snap => snapshots.push(snap),
+    onServerError: err => errors.push(err),
+  });
+  assert.deepEqual(ctrl.begin(), { started: false, mode: 'fallback', id: 0 });
+  assert.deepEqual(sent, []);
+
+  // System mode: begin -> 250ms keepalive -> coalesced steps -> flush before commit
+  systemEnabled = true;
+  assert.deepEqual(ctrl.begin(), { started: true, mode: 'system', id: 1 });
+  assert.deepEqual(sent, [{ type: 'app-switch', id: 1, seq: 1, action: 'begin' }]);
+  assert.equal(ctrl.handleStateMessage({ type: 'app-switch-state', id: 1, state: 'started' }), true);
+  assert.equal(ctrl.getSnapshot().serverState, 'started');
+
+  // 250ms keepalive fires while holding still
+  context.mock.timers.tick(APP_SWITCH_KEEPALIVE_MS);
+  assert.deepEqual(sent.at(-1), { type: 'app-switch', id: 1, seq: 2, action: 'keepalive' });
+
+  // Rapid horizontal steps within coalesce window merge into one step message
+  ctrl.step(1);
+  ctrl.step(1);
+  context.mock.timers.tick(30);
+  assert.deepEqual(sent.at(-1), { type: 'app-switch', id: 1, seq: 3, action: 'step', delta: 2 });
+
+  // Pending step right before release is flushed BEFORE commit
+  ctrl.step(-1);
+  assert.equal(ctrl.commit(), true);
+  assert.deepEqual(sent.slice(-2), [
+    { type: 'app-switch', id: 1, seq: 4, action: 'step', delta: -1 },
+    { type: 'app-switch', id: 1, seq: 5, action: 'commit' },
+  ]);
+  assert.equal(ctrl.isActive(), false);
+  // Keepalive stops after commit
+  const countAfterCommit = sent.length;
+  context.mock.timers.tick(APP_SWITCH_KEEPALIVE_MS * 3);
+  assert.equal(sent.length, countAfterCommit);
+
+  // Second gesture increments monotonic u32 id; cancel stops keepalive & drops un-sent step
+  sent.length = 0;
+  assert.deepEqual(ctrl.begin(), { started: true, mode: 'system', id: 2 });
+  ctrl.step(1);
+  ctrl.setCancelArmed(true);
+  assert.equal(ctrl.getSnapshot().cancelArmed, true);
+  assert.equal(ctrl.cancel({ send: true }), true);
+  assert.deepEqual(sent, [
+    { type: 'app-switch', id: 2, seq: 1, action: 'begin' },
+    { type: 'app-switch', id: 2, seq: 2, action: 'cancel' },
+  ]);
+  context.mock.timers.tick(APP_SWITCH_KEEPALIVE_MS * 3);
+  assert.equal(sent.length, 2);
+
+  // Server error stops keepalive and triggers onServerError; stale ids are ignored
+  sent.length = 0;
+  assert.deepEqual(ctrl.begin(), { started: true, mode: 'system', id: 3 });
+  assert.equal(ctrl.handleStateMessage({ type: 'app-switch-state', id: 2, state: 'error' }), false);
+  assert.equal(ctrl.isActive(), true);
+  assert.equal(ctrl.handleStateMessage({ type: 'app-switch-state', id: 3, state: 'error', code: 'busy' }), true);
+  assert.equal(ctrl.isActive(), false);
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].code, 'busy');
+  context.mock.timers.tick(APP_SWITCH_KEEPALIVE_MS * 3);
+  assert.equal(sent.length, 1);
+
+  // Server ended stops keepalive cleanly without firing onServerError
+  sent.length = 0;
+  assert.deepEqual(ctrl.begin(), { started: true, mode: 'system', id: 4 });
+  assert.equal(ctrl.handleStateMessage({ type: 'app-switch-state', id: 4, state: 'ended' }), true);
+  assert.equal(ctrl.isActive(), false);
+  assert.equal(errors.length, 1);
+
+  // Channel reset stops keepalive and resets monotonic id back to 1
+  assert.deepEqual(ctrl.begin(), { started: true, mode: 'system', id: 5 });
+  ctrl.resetChannel();
+  assert.equal(ctrl.isActive(), false);
+  assert.deepEqual(ctrl.begin(), { started: true, mode: 'system', id: 1 });
+  ctrl.cancel({ send: false });
 });

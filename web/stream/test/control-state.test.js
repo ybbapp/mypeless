@@ -119,7 +119,7 @@ test('control UI uses theme tokens, keeps OLED black and avoids unsafe DOM write
   }
   assert.match(read('mic.html'), /id="control-banner"[\s\S]*id="control-action"[\s\S]*id="trackpad"/);
   assert.match(read('style.css'), /\.control-banner\s*\{[^}]*var\(--accent-soft\)[^}]*var\(--text\)/);
-  for (const [theme, color] of [['dark', '#0b0f14'], ['light', '#f3f6f9']]) {
+  for (const [theme, color] of [['dark', '#090c11'], ['light', '#f2f5f9']]) {
     assert.equal(themeColorForState({ theme }), color);
     assert.equal(themeColorForState({ theme, blackout: true }), '#000000');
   }

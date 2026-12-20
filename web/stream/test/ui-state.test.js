@@ -23,6 +23,9 @@ import {
   THEME_COLOR_DARK,
   THEME_COLOR_LIGHT,
   THEME_PREF_KEY,
+  VOICE_GUIDE_DURATION_MS,
+  VOICE_GUIDE_KEY,
+  VOICE_GUIDE_NUDGE_DURATION_MS,
   WAKE_DISABLED_NOTICE,
   WAKE_PREF_KEY,
   WAKE_RETRY_DELAYS_MS,
@@ -34,6 +37,7 @@ import {
   computePixelShift,
   createBlackoutFullscreenController,
   createKeyRepeater,
+  createVoiceGuideController,
   createWakeLockController,
   KEY_REPEAT_INITIAL_DELAY_MS,
   KEY_REPEAT_STAGE1_INTERVAL_MS,
@@ -59,6 +63,7 @@ import {
   fullscreenTipText,
   getActiveClusterHost,
   getFullscreenElement,
+  getVoiceCopy,
   hasWebUpdate,
   isFullscreenActive,
   isFullscreenSupported,
@@ -78,6 +83,7 @@ import {
   readKeepAwakePref,
   readSavedHosts,
   readThemePref,
+  readVoiceGuideState,
   removeSavedHost,
   renderConnectedHost,
   requestFullscreenSafe,
@@ -92,6 +98,7 @@ import {
   writeAutoBlackoutPref,
   writeKeepAwakePref,
   writeThemePref,
+  writeVoiceGuideState,
 } from '../public/ui-state.js';
 
 test('host-info formats the hostname and the first valid LAN IPv4 address', () => {
@@ -957,7 +964,8 @@ test('public assets stay CSP-safe and preserve LAN-only protocol invariants', ()
   assert.match(html, /id="wake-retry"/);
   assert.match(html, /id="wake-disabled-note"/);
   assert.match(html, /id="header-theme"[^>]*data-theme-toggle/);
-  assert.match(html, /id="topbar-theme"[^>]*data-theme-toggle/);
+  assert.match(html, /id="drawer-theme"[^>]*data-theme-toggle/);
+  assert.doesNotMatch(html, /id="topbar-theme"/, 'low-frequency theme toggle must move from topbar into settings drawer');
   assert.match(html, /data-edge-scroll="false"/);
   assert.match(html, /右缘单指滚动/);
   assert.doesNotMatch(html, /data-edge-volume|右缘调音量/);
@@ -1433,7 +1441,7 @@ test('worker routes / to index.html, /m and /mic to mic.html, and all referenced
     assert.match(body, new RegExp(`style\\.css\\?v=${escapedVersion}`), path);
     assert.match(body, new RegExp(`app\\.js\\?v=${escapedVersion}`), path);
     assert.match(body, new RegExp(`id="header-version"[^>]*>${escapedHeader}<`), path);
-    assert.match(body, new RegExp(`id="remote-version-footer"[^>]*>${escapedFooter}<`), path);
+    assert.doesNotMatch(body, /id="remote-version-footer"/, `${path} must not mount permanent bottom version footer`);
     assert.match(body, new RegExp(`id="drawer-version"[^>]*>${escapedFooter}<`), path);
     assert.match(body, /id="drawer-reload"[^>]*hidden/, `${path} reload button must stay hidden until update detected`);
   }
@@ -1875,4 +1883,60 @@ test('saved host LAN probing degrades gracefully under HTTPS mixed content and s
     idA,
   );
   assert.deepEqual(sorted.map(item => item.id), [idA, idB, idC]);
+});
+
+test('voice guide controller shows one-time 3.5s intro, dismisses on touch, persists in localStorage, and nudges tap once', context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const store = new Map();
+  const storage = {
+    getItem: k => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+  };
+
+  assert.equal(getVoiceCopy('zh-CN').idleTitle, '按住说话');
+  assert.equal(getVoiceCopy('zh-CN').idleSub, '轻点持续听写');
+  assert.equal(getVoiceCopy('en-US').idleTitle, 'Hold to talk');
+  assert.equal(getVoiceCopy('en-US').idleSub, 'Tap for hands-free');
+
+  const guide = createVoiceGuideController({ storage, lang: 'zh-CN' });
+  assert.equal(guide.maybeShowIntro({ eligible: true }), true);
+  assert.equal(guide.getSnapshot().visible, true);
+  assert.equal(guide.getSnapshot().kind, 'intro');
+  assert.equal(guide.getSnapshot().text, '按住松手即发 · 轻点持续说话');
+  assert.equal(readVoiceGuideState(storage).seen, true);
+
+  context.mock.timers.tick(VOICE_GUIDE_DURATION_MS);
+  assert.equal(guide.getSnapshot().visible, false);
+  assert.equal(guide.maybeShowIntro({ eligible: true }), false);
+
+  const reloaded = createVoiceGuideController({ storage, lang: 'zh-CN' });
+  assert.equal(reloaded.maybeShowIntro({ eligible: true }), false);
+
+  store.clear();
+  const guide2 = createVoiceGuideController({ storage, lang: 'zh-CN' });
+  assert.equal(guide2.maybeShowIntro({ eligible: true }), true);
+  assert.equal(guide2.dismiss(), true);
+  assert.equal(guide2.getSnapshot().visible, false);
+
+  guide2.recordUsage('hold');
+  guide2.recordUsage('hold');
+  assert.equal(guide2.getSnapshot().visible, false);
+  guide2.recordUsage('hold');
+  assert.equal(guide2.getSnapshot().visible, true);
+  assert.equal(guide2.getSnapshot().kind, 'nudge');
+  assert.equal(guide2.getSnapshot().text, '轻点一下即可免持持续说话');
+  context.mock.timers.tick(VOICE_GUIDE_NUDGE_DURATION_MS);
+  assert.equal(guide2.getSnapshot().visible, false);
+
+  guide2.recordUsage('hold');
+  assert.equal(guide2.getSnapshot().visible, false);
+  guide2.recordUsage('tap');
+  assert.equal(guide2.isSettled(), false);
+  guide2.recordUsage('tap');
+  assert.equal(guide2.isSettled(), true);
+
+  const broken = { getItem() { throw new Error('denied'); }, setItem() { throw new Error('quota'); } };
+  assert.equal(readVoiceGuideState(broken).seen, false);
+  assert.equal(writeVoiceGuideState(broken, { seen: true }), false);
+  assert.equal(VOICE_GUIDE_KEY, 'mypeless.voiceGuide');
 });

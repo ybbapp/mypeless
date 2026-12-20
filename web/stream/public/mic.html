@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="referrer" content="no-referrer">
-  <meta name="theme-color" content="#0b0f14">
+  <meta name="theme-color" content="#090c11">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Mypeless">
@@ -314,22 +314,6 @@
                 <line x1="4" y1="20" x2="20" y2="4"/>
               </svg>
             </button>
-            <button id="topbar-theme" data-keep-kbd="true" type="button" class="topbar-btn topbar-theme theme-toggle-btn" data-theme-toggle aria-label="切换到浅色主题" title="切换到浅色主题">
-              <svg class="icon-theme-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="12" cy="12" r="4"/>
-                <path d="M12 2v2"/>
-                <path d="M12 20v2"/>
-                <path d="m4.93 4.93 1.41 1.41"/>
-                <path d="m17.66 17.66 1.41 1.41"/>
-                <path d="M2 12h2"/>
-                <path d="M20 12h2"/>
-                <path d="m6.34 17.66-1.41 1.41"/>
-                <path d="m19.07 4.93-1.41 1.41"/>
-              </svg>
-              <svg class="icon-theme-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
-              </svg>
-            </button>
             <button id="settings-open" type="button" class="icon-btn" aria-label="打开设置" title="打开设置" aria-expanded="false" aria-controls="settings-drawer">
               <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="3"/>
@@ -434,7 +418,7 @@
 
         <!-- Layer 1: Large Immersive Wireless Trackpad -->
         <section class="trackpad-section" aria-label="无线触控板区">
-          <div id="trackpad" class="trackpad" data-keep-kbd="true" role="application" aria-label="无线触控板，滑动移鼠标，轻点左键，长按左右滑动切换应用，右侧边缘单指垂直滚动" data-touching="false" data-dragging="false" data-scrolling="false" data-edge-scroll="false" data-app-switching="false" data-coasting="false" data-coasting-kind="" data-haptic-cue="" data-haptic-pulse="a" data-host-enter="" data-dpad-enabled="false" data-dpad-cooldown="false" data-active-dir="" data-flash-dir="">
+          <div id="trackpad" class="trackpad" data-keep-kbd="true" role="application" aria-label="无线触控板，滑动移鼠标，轻点左键，长按左右滑动切换应用，右侧边缘单指垂直滚动" data-touching="false" data-dragging="false" data-scrolling="false" data-edge-scroll="false" data-app-switching="false" data-app-switch-cancel="false" data-coasting="false" data-coasting-kind="" data-haptic-cue="" data-haptic-pulse="a" data-host-enter="" data-dpad-enabled="false" data-dpad-cooldown="false" data-active-dir="" data-flash-dir="">
             <div class="trackpad-grid" aria-hidden="true"></div>
             <div class="trackpad-fx" aria-hidden="true"></div>
             <div class="trackpad-host-sweep" aria-hidden="true"></div>
@@ -469,9 +453,9 @@
               <span id="trackpad-scroll-badge" class="trackpad-pill trackpad-pill-scroll" hidden>双指滚动</span>
             </div>
 
-            <div id="trackpad-app-switcher" class="trackpad-app-switcher" data-visible="false" aria-hidden="true">
+            <div id="trackpad-app-switcher" class="trackpad-app-switcher" data-visible="false" data-mode="local" data-cancel-armed="false" data-dir="0" aria-hidden="true">
               <div class="appswitch-head">
-                <span class="appswitch-title">切换应用</span>
+                <span id="appswitch-title" class="appswitch-title">切换应用</span>
                 <span id="appswitch-counter" class="appswitch-counter"></span>
               </div>
               <div class="appswitch-strip">
@@ -479,7 +463,7 @@
                 <span id="appswitch-current" class="appswitch-slot appswitch-slot-active"></span>
                 <span id="appswitch-next" class="appswitch-slot appswitch-slot-side"></span>
               </div>
-              <span id="appswitch-hint" class="appswitch-hint">左右滑动选择 · 松手切换</span>
+              <span id="appswitch-hint" class="appswitch-hint">松手切换 · ↑ 上滑取消</span>
             </div>
 
             <div id="trackpad-hud" class="trackpad-hud" data-visible="false" role="status" aria-live="polite"></div>
@@ -489,7 +473,7 @@
             </div>
 
             <div class="trackpad-hint" aria-hidden="true">
-              <span id="trackpad-hint-text">滑动移鼠标 · 轻点左键 · 长按切 App · 右缘单指滚动</span>
+              <span id="trackpad-hint-text">轻点左键 · 长按滑切应用 · 右缘单指滚动</span>
             </div>
           </div>
         </section>
@@ -701,6 +685,9 @@
           </div>
 
           <section id="composer-card" class="composer-card" data-mode="voice" data-keep-kbd="true" data-kbd-open="false" data-dictating="false" data-has-draft="false" aria-label="输入与语音控制">
+            <div id="voice-guide-pill" class="voice-guide-pill" data-visible="false" role="status" aria-live="polite" aria-hidden="true">
+              <span id="voice-guide-text" class="voice-guide-text">按住松手即发 · 轻点持续说话</span>
+            </div>
             <div id="voice-deck" class="voice-deck" data-keep-kbd="true">
               <button id="voice-aux-btn" type="button" class="voice-side-btn voice-aux-btn" data-mode-action="cancel" aria-label="取消听写" title="取消听写" hidden disabled>
                 <svg class="voice-aux-icon-cancel" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -709,7 +696,7 @@
                 </svg>
               </button>
 
-              <button id="voice-main-btn" type="button" class="voice-main-btn" data-tone="idle" data-blocked="false" data-muted="false" data-cancel-armed="false" aria-label="轻点说话" title="轻点说话">
+              <button id="voice-main-btn" type="button" class="voice-main-btn" data-tone="idle" data-voice-mode="idle" data-blocked="false" data-muted="false" data-cancel-armed="false" data-guide-settled="false" aria-label="按住说话，或轻点持续听写" title="按住说话，或轻点持续听写">
                 <span class="voice-main-visual" aria-hidden="true">
                   <svg class="voice-icon-mic" viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                     <rect x="9" y="2.5" width="6" height="11" rx="3"/>
@@ -724,7 +711,7 @@
                     <path d="M9 9v3a3 3 0 0 0 5.12 2.12"/>
                     <line x1="12" y1="19" x2="12" y2="22"/>
                   </svg>
-                  <svg class="voice-icon-stop" viewBox="0 0 24 24" width="12" height="12" fill="currentColor">
+                  <svg class="voice-icon-stop" viewBox="0 0 24 24" width="13" height="13" fill="currentColor">
                     <rect x="4" y="4" width="16" height="16" rx="3"/>
                   </svg>
                   <svg class="voice-icon-cancel" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
@@ -746,15 +733,17 @@
                   <span class="voice-wave-bar"></span>
                   <span class="voice-wave-bar"></span>
                 </span>
-                <span id="voice-main-label" class="voice-main-label">轻点说话</span>
+                <span class="voice-main-copy">
+                  <span id="voice-main-label" class="voice-main-label">按住说话</span>
+                  <span id="voice-main-sub" class="voice-main-sub">轻点持续听写</span>
+                </span>
               </button>
 
               <button id="key-enter" type="button" class="voice-enter-btn micro-has-sub" data-remote-key="enter" data-long-press-panel="enter" aria-expanded="false" aria-controls="micro-enter" aria-label="回车（长按展开换行与提交）" title="回车 · 长按更多">
-                <svg class="voice-enter-icon" viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <svg class="voice-enter-icon" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <polyline points="9 10 4 15 9 20"/>
                   <path d="M20 4v7a4 4 0 0 1-4 4H4"/>
                 </svg>
-                <span class="voice-enter-label" aria-hidden="true">回车</span>
               </button>
             </div>
 
@@ -846,7 +835,6 @@
             </div>
             <input id="file-picker" class="sr-only" type="file" multiple tabindex="-1" aria-hidden="true">
           </section>
-          <p id="remote-version-footer" class="version-footer" aria-label="当前版本">Web v0.3.002 (20261221)</p>
         </section>
   </main>
 
@@ -865,6 +853,32 @@
       </div>
 
       <div class="drawer-body">
+        <section class="card settings-card" aria-label="外观设置">
+          <div class="drawer-theme-row">
+            <div class="switch-copy">
+              <span class="setting-title">界面外观</span>
+              <span class="setting-desc">可跟随系统自动切换，或固定为浅色 / 深色</span>
+            </div>
+            <button id="drawer-theme" type="button" class="theme-toggle-btn theme-toggle-pill drawer-theme-btn" data-theme-toggle aria-label="切换到浅色主题" title="切换到浅色主题">
+              <svg class="icon-theme-sun" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="4"/>
+                <path d="M12 2v2"/>
+                <path d="M12 20v2"/>
+                <path d="m4.93 4.93 1.41 1.41"/>
+                <path d="m17.66 17.66 1.41 1.41"/>
+                <path d="M2 12h2"/>
+                <path d="M20 12h2"/>
+                <path d="m6.34 17.66-1.41 1.41"/>
+                <path d="m19.07 4.93-1.41 1.41"/>
+              </svg>
+              <svg class="icon-theme-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+              </svg>
+              <span class="theme-toggle-label">自动</span>
+            </button>
+          </div>
+        </section>
+
         <section class="card settings-card" aria-label="触控板设置">
           <label class="switch-row" for="natural-scroll">
             <span class="switch-copy">
