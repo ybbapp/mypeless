@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/imepack"
 )
 
@@ -51,6 +52,8 @@ type packSync struct {
 	data              []byte
 	deadline          time.Time
 	explicit, retried bool
+	uploadID          uint32
+	pending           []domain.IMELearnEntry
 }
 
 func decimal(n uint64) string { return strconv.FormatUint(n, 10) }
@@ -123,6 +126,8 @@ func (h *packSync) change(op, link, source string) bool {
 }
 
 func (h *packSync) stop(status string) {
+	h.uploadID = 0
+	h.pending = nil
 	h.id = 0
 	h.data = nil
 	h.info = imepack.Message{}
@@ -220,7 +225,7 @@ func (h *packSync) accept(m imepack.Message) {
 		h.native("applyIMEPack", map[string]any{"op": "recommend", "source": m.Source, "epoch": h.installed.Epoch, "packs": m.RecommendedPacks}, nil)
 	}
 	if rev == old {
-		h.stop("synced")
+		h.synced(m)
 		return
 	}
 	h.info = m
@@ -243,7 +248,32 @@ func (h *packSync) finish(m imepack.Message) {
 	h.installed.Rev = info.Rev
 	h.installed.SHA = info.SHA
 	h.installed.Base = 1
+	h.synced(info)
+}
+
+// Keep uploads separate from download status. Missing acknowledgements
+// leave the batch pending for the next refresh.
+func (h *packSync) synced(info imepack.Message) {
 	h.stop("synced")
+	if info.Code != domain.IMELearnCapability || h.peer.next == ^uint32(0) {
+		return
+	}
+	var batch struct{ Entries []domain.IMELearnEntry }
+	if !h.native("imeLearnPending", map[string]any{"limit": domain.IMELearnLimit}, &batch) || len(batch.Entries) == 0 || len(batch.Entries) > domain.IMELearnLimit {
+		return
+	}
+	for _, e := range batch.Entries {
+		if !e.Valid() || e.Count < 2 {
+			return
+		}
+	}
+	h.peer.next++
+	data, err := json.Marshal(map[string]any{"type": "ime-learn", "id": h.peer.next, "source": info.Source, "entries": batch.Entries})
+	if err == nil && len(data) <= 4096 && h.peer.send(string(data)) == nil {
+		h.uploadID = h.peer.next
+		h.pending = batch.Entries
+		h.deadline = time.Now().Add(imepack.Idle)
+	}
 }
 
 func (h *packSync) handle(j packJob) {
@@ -274,6 +304,14 @@ func (h *packSync) handle(j packJob) {
 	m := j.msg
 	if m.Type == "ime-revoke" && m.ID == 0 && m.Source != "" && m.Source == h.binding.Source && j.peer.link == h.binding.Link {
 		h.remove()
+		return
+	}
+	if h.uploadID != 0 && m.ID == h.uploadID {
+		if m.Type == "ime-learned" && m.Source == h.binding.Source && j.peer.link == h.binding.Link && time.Now().Before(h.deadline) {
+			h.native("imeLearnMark", map[string]any{"entries": h.pending}, nil)
+		}
+		h.uploadID = 0
+		h.pending = nil
 		return
 	}
 	if h.id == 0 {

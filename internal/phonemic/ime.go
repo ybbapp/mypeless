@@ -3,10 +3,12 @@ package phonemic
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"strconv"
 	"time"
 
 	"github.com/pion/webrtc/v4"
+	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/imepack"
 	"github.com/ybbapp/mypeless/internal/imepack/personal"
 )
@@ -71,13 +73,15 @@ func (s *Service) receiveIME(room *pairing, p *peer, dc *webrtc.DataChannel, dat
 	switch {
 	case !req.activeLocked():
 		code = "denied"
-	case msg.Type != "ime-meta" && msg.Type != "ime-get" || msg.Type == "ime-meta" && (msg.Format != 1 || msg.Base != 1):
+	case msg.Type != "ime-meta" && msg.Type != "ime-get" && msg.Type != "ime-learn":
+		code = "unsupported"
+	case msg.Type == "ime-meta" && (msg.Format != 1 || msg.Base != 1):
 		code = "unsupported"
 	case s.ime == nil:
 		code = "unavailable"
 	case p.ime.busy:
 		code = "busy"
-	case msg.Type == "ime-get" && (msg.Source == "" || msg.Source != p.ime.source):
+	case msg.Type != "ime-meta" && (msg.Source == "" || msg.Source != p.ime.source):
 		code = "denied"
 	default:
 		p.ime.busy = true
@@ -85,6 +89,8 @@ func (s *Service) receiveIME(room *pairing, p *peer, dc *webrtc.DataChannel, dat
 	s.mu.Unlock()
 	if code != "" {
 		go req.fail(code)
+	} else if msg.Type == "ime-learn" {
+		go req.learn(data)
 	} else {
 		go req.run()
 	}
@@ -181,6 +187,45 @@ func sendChunks(ctx context.Context, dc imeSender, id uint32, data []byte, allow
 	}
 	return allowed()
 }
+
+func (r *imeRequest) learner() domain.IMELearner {
+	r.s.mu.Lock()
+	defer r.s.mu.Unlock()
+	device := r.s.access.find(r.p.deviceID)
+	if !r.activeLocked() || device == nil || device.Status != Approved || r.p.ime.source == "" {
+		return nil
+	}
+	learner, _ := r.s.compute.(domain.IMELearner)
+	return learner
+}
+
+func (r *imeRequest) learn(data []byte) {
+	defer func() { r.s.mu.Lock(); r.p.ime.busy = false; r.s.mu.Unlock() }()
+	var body struct{ Entries []domain.IMELearnEntry }
+	if json.Unmarshal(data, &body) != nil || len(body.Entries) == 0 || len(body.Entries) > domain.IMELearnLimit {
+		r.fail("invalid")
+		return
+	}
+	for _, e := range body.Entries {
+		if !e.Valid() {
+			r.fail("invalid")
+			return
+		}
+	}
+	learner := r.learner()
+	if learner == nil || !r.allowed(r.msg.Source) {
+		r.fail("denied")
+		return
+	}
+	if learner.LearnIME(r.p.ctx, body.Entries) != nil {
+		r.fail("unavailable")
+		return
+	}
+	if r.allowed(r.msg.Source) {
+		_ = r.dc.SendText(imepack.Message{Type: "ime-learned", ID: r.msg.ID, Source: r.msg.Source}.JSON())
+	}
+}
+
 func (r *imeRequest) run() {
 	defer func() { r.s.mu.Lock(); r.p.ime.busy = false; r.s.mu.Unlock() }()
 	source, data, report, err := r.provider.snapshot()
@@ -202,7 +247,11 @@ func (r *imeRequest) run() {
 			r.fail("denied")
 			return
 		}
-		_ = r.dc.SendText(imepack.Message{Type: "ime-info", RecommendedPacks: report.RecommendedPacks, ID: msg.ID, Source: source, Format: 1, Base: 1, Rev: rev, Bytes: len(data), SHA: sha}.JSON())
+		capability := ""
+		if r.learner() != nil {
+			capability = domain.IMELearnCapability
+		}
+		_ = r.dc.SendText(imepack.Message{Type: "ime-info", Code: capability, RecommendedPacks: report.RecommendedPacks, ID: msg.ID, Source: source, Format: 1, Base: 1, Rev: rev, Bytes: len(data), SHA: sha}.JSON())
 		return
 	}
 	if msg.Source != source || msg.Base != 1 || msg.Rev != rev || msg.SHA != sha {

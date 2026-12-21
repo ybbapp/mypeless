@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/pion/webrtc/v4"
+	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/imepack"
 	"github.com/ybbapp/mypeless/internal/imepack/personal"
 	"github.com/ybbapp/mypeless/internal/stt"
@@ -258,5 +259,59 @@ func TestIMEChunks(t *testing.T) {
 	}
 	if _, ok := imepack.AppendFrame(nil, c.frames[1], 1, len(data)); ok {
 		t.Fatal("gap")
+	}
+}
+
+type imeBackend struct {
+	testCompute
+	calls atomic.Int32
+}
+
+func (b *imeBackend) LearnIME(_ context.Context, entries []domain.IMELearnEntry) error {
+	if len(entries) != 1 || entries[0].Text != "爬山" {
+		return domain.ErrInvalidConfig
+	}
+	b.calls.Add(1)
+	return nil
+}
+
+func TestIMELearnControl(t *testing.T) {
+	loop := newLoopbackWithKeepalive(t, 25*time.Second)
+	backend := &imeBackend{}
+	loop.svc.SetCompute(backend)
+	data, err := os.ReadFile("../../testdata/ime/personal-sample.pack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := strings.Repeat("ab", 16)
+	loop.svc.mu.Lock()
+	loop.svc.ime = &imeProvider{snapshot: func() (string, []byte, personal.Report, error) { return source, data, personal.Report{}, nil }}
+	loop.svc.mu.Unlock()
+	phone := loop.joinPhone(t, "one", "a")
+	phone.wait(t, 1, "a", "")
+	messages, _ := attachIMEClient(phone)
+	send := func(id int, text string) imepack.Message {
+		body, _ := json.Marshal(map[string]any{"type": "ime-learn", "id": id, "source": source, "entries": []domain.IMELearnEntry{{Text: text, Count: 2, LastUsedAt: 1}}})
+		phone.send(t, string(body))
+		return receive(t, loop.ctx, messages)
+	}
+	if got := send(1, "爬山"); got.Code != "denied" {
+		t.Fatal(got)
+	}
+	info := requestIME(t, loop.ctx, phone, messages, imepack.Message{Type: "ime-meta", ID: 2, Format: 1, Base: 1})
+	if info.Code != domain.IMELearnCapability {
+		t.Fatal(info)
+	}
+	if got := send(3, "山"); got.Code != "invalid" {
+		t.Fatal(got)
+	}
+	if got := send(4, "爬山"); got.Type != "ime-learned" || got.ID != 4 || got.Source != source {
+		t.Fatal(got)
+	}
+	loop.svc.mu.Lock()
+	loop.svc.access.find("a").Status = Blocked
+	loop.svc.mu.Unlock()
+	if got := send(5, "爬山"); got.Code != "denied" || backend.calls.Load() != 1 {
+		t.Fatal(got)
 	}
 }

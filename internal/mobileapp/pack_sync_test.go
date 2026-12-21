@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/imepack"
 )
 
@@ -283,5 +284,61 @@ func TestNativePackContract(t *testing.T) {
 	}
 	if _, ok := packMessage([]byte(`{"type":"caption"}`), true); ok {
 		t.Fatal("caption diverted")
+	}
+}
+
+func TestIMELearnAck(t *testing.T) {
+	source := strings.Repeat("ab", 16)
+	entry := domain.IMELearnEntry{Text: "爬山", Count: 2, LastUsedAt: 1}
+	marks, sends := 0, 0
+	peer := &packLink{link: "pc", send: func(data string) error {
+		var msg struct {
+			Type, Source string
+			Entries      []domain.IMELearnEntry
+		}
+		if json.Unmarshal([]byte(data), &msg) != nil || msg.Type != "ime-learn" || msg.Source != source || len(msg.Entries) != 1 || msg.Entries[0] != entry {
+			t.Fatal(data)
+		}
+		sends++
+		return nil
+	}}
+	h := packSync{peer: peer, binding: packBinding{Link: "pc", Source: source}, status: func(s string) {
+		if s != "synced" {
+			t.Fatal(s)
+		}
+	}, call: func(_ context.Context, method string, in, out any) error {
+		switch method {
+		case "imeLearnPending":
+			data, _ := json.Marshal(map[string]any{"entries": []domain.IMELearnEntry{entry}})
+			return json.Unmarshal(data, out)
+		case "imeLearnMark":
+			if !reflect.DeepEqual(in, map[string]any{"entries": []domain.IMELearnEntry{entry}}) {
+				t.Fatal(in)
+			}
+			marks++
+		default:
+			t.Fatal(method)
+		}
+		return nil
+	}}
+	info := imepack.Message{Source: source}
+	h.synced(info)
+	if sends != 0 {
+		t.Fatal("legacy peer")
+	}
+	info.Code = domain.IMELearnCapability
+	h.synced(info)
+	h.handle(packJob{peer: peer, msg: imepack.Message{Type: "ime-error", ID: 1, Code: "unsupported"}})
+	h.synced(info)
+	ack := packJob{peer: peer, msg: imepack.Message{Type: "ime-learned", ID: 1, Source: source}}
+	h.handle(ack)
+	if sends != 2 || marks != 0 {
+		t.Fatal(sends, marks)
+	}
+	ack.msg.ID = 2
+	h.handle(ack)
+	h.handle(ack)
+	if marks != 1 {
+		t.Fatal(marks)
 	}
 }
