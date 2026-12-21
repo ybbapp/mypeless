@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -397,9 +398,228 @@ func TestComputeDictateInject(t *testing.T) {
 	// Injection failure is reported honestly with finalText retained.
 	injector.err = domain.ErrPasteUnconfirmed
 	got = call("dictate?format=pcm16&inject=1", bearer, "watch", pcm, 502)
-	if got["ok"] != false || got["injected"] != false || got["error"] != "inject_failed" || got["finalText"] != longText {
+	if got["ok"] != false || got["injected"] != false || got["copied"] != false || got["error"] != "inject_failed" || got["finalText"] != longText {
 		t.Fatalf("inject failure: %v", got)
 	}
+}
+
+type fakeClipboardInjector struct {
+	fakeInjector
+	clipboard string
+	clipErr   error
+}
+
+func (f *fakeClipboardInjector) ClipboardWrite(_ context.Context, text string) error {
+	if f.clipErr != nil {
+		return f.clipErr
+	}
+	f.clipboard = text
+	return nil
+}
+
+type watchFullBackend struct {
+	testCompute
+	begun     []string
+	cancelled []string
+	lastReq   domain.ComputeRequest
+	text      string
+	outcome   domain.RemoteInjectOutcome
+	err       error
+	useInject bool
+}
+
+func (b *watchFullBackend) BeginRemoteDictationCapsule(deviceName, sessionID string) {
+	b.begun = append(b.begun, deviceName+"|"+sessionID)
+}
+
+func (b *watchFullBackend) CancelRemoteDictationCapsule(sessionID string) {
+	b.cancelled = append(b.cancelled, sessionID)
+}
+
+func (b *watchFullBackend) RemoteComputeWithInject(
+	ctx context.Context,
+	req domain.ComputeRequest,
+	inject func(context.Context, string) (domain.InjectionResult, error),
+) (domain.ComputeResult, domain.RemoteInjectOutcome, error) {
+	b.lastReq = req
+	if b.err != nil {
+		return domain.ComputeResult{}, domain.RemoteInjectOutcome{}, b.err
+	}
+	res := domain.ComputeResult{RawText: b.text, FinalText: b.text, Scene: req.Scene, STTModel: "Apple Speech"}
+	if b.useInject && inject != nil {
+		_, err := inject(ctx, res.FinalText)
+		if err == nil {
+			return res, domain.RemoteInjectOutcome{Injected: true}, nil
+		}
+		return res, domain.RemoteInjectOutcome{Err: err}, nil
+	}
+	return res, b.outcome, nil
+}
+
+func TestComputeWatchStateHTTP(t *testing.T) {
+	service := NewService()
+	room := &pairing{ctx: t.Context()}
+	service.room = room
+	service.state.DeviceID = testCode
+	service.access.list = []Device{{DeviceID: "blocked-watch", Status: Blocked}}
+	backend := &watchFullBackend{}
+	handler := service.computeHandler(room, backend)
+	bearer := fmt.Sprintf("Bearer %x", sha256.Sum256([]byte("mypeless-compute-v1:"+testCode)))
+
+	do := func(method, auth, device, body string, wantStatus int) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(method, "/api/compute/watch-state", strings.NewReader(body))
+		req.Header.Set("Authorization", auth)
+		req.Header.Set("X-Mypeless-Device-ID", device)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		var out map[string]any
+		if rec.Code != wantStatus || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
+			t.Fatalf("%s %s: got %d %s (want %d)", method, body, rec.Code, rec.Body.String(), wantStatus)
+		}
+		return out
+	}
+
+	// Auth, blocked device, method, and payload validation.
+	do(http.MethodPost, "", "watch", `{"state":"listening"}`, 401)
+	do(http.MethodPost, bearer, "blocked-watch", `{"state":"listening"}`, 403)
+	do(http.MethodGet, bearer, "watch", "", 405)
+	do(http.MethodPost, bearer, "watch", `not-json`, 400)
+	do(http.MethodPost, bearer, "watch", `{"state":"unknown"}`, 400)
+	do(http.MethodPost, bearer, "watch", `{}`, 400)
+
+	// Remote disabled & accessibility permission checks.
+	if got := do(http.MethodPost, bearer, "watch", `{"state":"listening","deviceName":"Apple Watch","sessionId":"s1"}`, 403); got["error"] != "remote_disabled" {
+		t.Fatalf("remote disabled: %v", got)
+	}
+	desk := &fakeRemote{calls: make(chan string, 2)}
+	service.SetRemote(desk, nil)
+	service.SetRemoteState(true, false)
+	if got := do(http.MethodPost, bearer, "watch", `{"state":"listening","deviceName":"Apple Watch","sessionId":"s1"}`, 403); got["error"] != "permission_required" {
+		t.Fatalf("permission required: %v", got)
+	}
+	if len(backend.begun) != 0 || len(backend.cancelled) != 0 {
+		t.Fatalf("unexpected notifier calls before ready: begun=%v cancelled=%v", backend.begun, backend.cancelled)
+	}
+
+	// Ready: listening -> BeginRemoteDictationCapsule, cancelled -> CancelRemoteDictationCapsule.
+	service.SetRemoteState(true, true)
+	if got := do(http.MethodPost, bearer, "watch", `{"state":"listening","deviceName":"Apple Watch","sessionId":"s1"}`, 200); got["ok"] != true {
+		t.Fatalf("listening: %v", got)
+	}
+	if got := do(http.MethodPost, bearer, "watch", `{"state":"cancelled","deviceName":"Apple Watch","sessionId":"s1"}`, 200); got["ok"] != true {
+		t.Fatalf("cancelled: %v", got)
+	}
+	if len(backend.begun) != 1 || backend.begun[0] != "Apple Watch|s1" {
+		t.Fatalf("begun = %v", backend.begun)
+	}
+	if len(backend.cancelled) != 1 || backend.cancelled[0] != "s1" {
+		t.Fatalf("cancelled = %v", backend.cancelled)
+	}
+}
+
+func TestComputeDictateInjectCopiedFallbackAndRemoteInjectBackend(t *testing.T) {
+	service := NewService()
+	room := &pairing{ctx: t.Context()}
+	service.room = room
+	service.state.DeviceID = testCode
+	bearer := fmt.Sprintf("Bearer %x", sha256.Sum256([]byte("mypeless-compute-v1:"+testCode)))
+	pcm := []byte{0, 64, 0, 32}
+
+	t.Run("mock_backend_with_clipboard_fallback", func(t *testing.T) {
+		backend := &injectCompute{text: "兜底复制内容"}
+		clipDesk := &fakeClipboardInjector{}
+		service.SetRemote(clipDesk, nil)
+		service.SetRemoteState(true, true)
+		handler := service.computeHandler(room, backend)
+
+		call := func(path string, wantStatus int) map[string]any {
+			t.Helper()
+			req := httptest.NewRequest(http.MethodPost, "/api/compute/"+path, bytes.NewReader(pcm))
+			req.Header.Set("Authorization", bearer)
+			req.Header.Set("X-Mypeless-Device-ID", "watch")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			var out map[string]any
+			if rec.Code != wantStatus || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
+				t.Fatalf("%s: got %d %s (want %d)", path, rec.Code, rec.Body.String(), wantStatus)
+			}
+			return out
+		}
+
+		// Inject success -> 200 ok=true, injected=true, copied=false.
+		got := call("dictate?format=pcm16&inject=1", 200)
+		if got["ok"] != true || got["injected"] != true || got["copied"] != false || got["finalText"] != "兜底复制内容" {
+			t.Fatalf("inject success: %v", got)
+		}
+
+		// Paste unconfirmed + clipboard fallback succeeds -> 200 ok=true, injected=false, copied=true.
+		clipDesk.err = domain.ErrPasteUnconfirmed
+		got = call("dictate?format=pcm16&inject=1", 200)
+		if got["ok"] != true || got["injected"] != false || got["copied"] != true || got["finalText"] != "兜底复制内容" || clipDesk.clipboard != "兜底复制内容" {
+			t.Fatalf("copied fallback: %v clipboard=%q", got, clipDesk.clipboard)
+		}
+
+		// Secure field must NOT copy -> 502 ok=false, injected=false, copied=false.
+		clipDesk.clipboard = "preserved"
+		clipDesk.err = domain.ErrSecureField
+		got = call("dictate?format=pcm16&inject=1", 502)
+		if got["ok"] != false || got["injected"] != false || got["copied"] != false || got["error"] != "inject_failed" || clipDesk.clipboard != "preserved" {
+			t.Fatalf("secure field: %v clipboard=%q", got, clipDesk.clipboard)
+		}
+
+		// Clipboard write error -> 502 ok=false, injected=false, copied=false.
+		clipDesk.err = domain.ErrPasteUnconfirmed
+		clipDesk.clipErr = errors.New("clipboard unavailable")
+		got = call("dictate?format=pcm16&inject=1", 502)
+		if got["ok"] != false || got["injected"] != false || got["copied"] != false || got["error"] != "inject_failed" {
+			t.Fatalf("clipboard failure: %v", got)
+		}
+	})
+
+	t.Run("remote_inject_backend_session_and_inject0_isolation", func(t *testing.T) {
+		backend := &watchFullBackend{text: "手表全链路测试"}
+		desk := &fakeInjector{}
+		service.SetRemote(desk, nil)
+		service.SetRemoteState(true, true)
+		handler := service.computeHandler(room, backend)
+
+		call := func(path string, wantStatus int) map[string]any {
+			t.Helper()
+			req := httptest.NewRequest(http.MethodPost, "/api/compute/"+path, bytes.NewReader(pcm))
+			req.Header.Set("Authorization", bearer)
+			req.Header.Set("X-Mypeless-Device-ID", "watch")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			var out map[string]any
+			if rec.Code != wantStatus || json.Unmarshal(rec.Body.Bytes(), &out) != nil {
+				t.Fatalf("%s: got %d %s (want %d)", path, rec.Code, rec.Body.String(), wantStatus)
+			}
+			return out
+		}
+
+		// inject=1 forwards sessionId and returns ok=true, injected=true, copied=false.
+		backend.useInject = true
+		got := call("dictate?format=pcm16&inject=1&sessionId=watch-sess-9&deviceName=Apple%20Watch", 200)
+		if got["ok"] != true || got["injected"] != true || got["copied"] != false || backend.lastReq.SessionID != "watch-sess-9" {
+			t.Fatalf("inject=1 success: %v req=%+v", got, backend.lastReq)
+		}
+
+		// inject=1 copied fallback -> 200 ok=true, injected=false, copied=true.
+		backend.useInject = false
+		backend.outcome = domain.RemoteInjectOutcome{Injected: false, Copied: true, Err: domain.ErrPasteUnconfirmed}
+		got = call("dictate?format=pcm16&inject=1&sessionId=watch-sess-10", 200)
+		if got["ok"] != true || got["injected"] != false || got["copied"] != true || got["finalText"] != "手表全链路测试" {
+			t.Fatalf("inject=1 copied: %v", got)
+		}
+
+		// inject=0 uses plain RemoteCompute (no injected/copied fields, zero regression).
+		backend.lastReq = domain.ComputeRequest{}
+		got = call("dictate?format=pcm16&inject=0", 200)
+		if got["ok"] != true || got["finalText"] != "final" || got["injected"] != nil || got["copied"] != nil || backend.lastReq.Audio != nil {
+			t.Fatalf("inject=0 regression: %v lastInjectReq=%+v", got, backend.lastReq)
+		}
+	})
 }
 
 func TestBonjourTXTRecord(t *testing.T) {

@@ -368,8 +368,11 @@ func formatRouteBadge(tr *i18n.Translator, uiLang domain.Language, snap domain.A
 	}
 
 	micLabel := tr.T(uiLang, "capsule.route.localMic")
-	if audioSrc == "lan" {
+	switch audioSrc {
+	case "lan":
 		micLabel = tr.T(uiLang, "capsule.route.lanMic")
+	case "watch":
+		micLabel = tr.T(uiLang, "capsule.route.watchMic")
 	}
 
 	sttLabel := tr.T(uiLang, "capsule.route.localSTT")

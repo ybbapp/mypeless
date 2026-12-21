@@ -1083,3 +1083,34 @@ func TestCapsuleModelBadgesAndLongNameTruncation(t *testing.T) {
 
 	assertCleanReactivity(t, tester)
 }
+
+func TestCapsuleWatchListeningDisplay(t *testing.T) {
+	settings := domain.DefaultSettings()
+	settings.Language = domain.LanguageChinese
+	settings.Theme = domain.ThemeLight
+
+	ctrl := newFakeController(domain.AppSnapshot{
+		Settings: settings,
+		Capsule: domain.CapsuleState{
+			Phase:       domain.CapsuleListening,
+			Mode:        domain.HotkeyPTT,
+			Message:     domain.Message{Key: "capsule.watchListening", Args: []any{"Apple Watch"}},
+			AudioSource: "watch",
+			STTRoute:    "local",
+		},
+	})
+
+	tester := ui.NewTester(NewCapsuleView(ctrl, &i18n.Translator{}), capsuleWindowWidth, capsuleWindowHeight)
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("Apple Watch 聆听中…") && tester.HasText("手表 · 本地识别")
+	})
+
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Settings.Language = domain.LanguageEnglish
+	})
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("Apple Watch listening…") && tester.HasText("Watch · On-device")
+	})
+
+	assertCleanReactivity(t, tester)
+}

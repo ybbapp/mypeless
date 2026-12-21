@@ -17,10 +17,14 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
-var errRemoteDisabled = errors.New("remote control is disabled")
+var errRemoteDisabled = domain.ErrRemoteDisabled
 
 type textInjector interface {
 	InjectText(context.Context, domain.InjectionRequest) (domain.InjectionResult, error)
+}
+
+type clipboardWriter interface {
+	ClipboardWrite(context.Context, string) error
 }
 
 func (s *Service) remoteInjectInfo() (remoteEnabled, injectEnabled bool) {
@@ -50,21 +54,39 @@ func (s *Service) checkRemoteInject() (domain.RemoteDesktop, error) {
 	return desktop, nil
 }
 
-func (s *Service) injectRemoteText(ctx context.Context, text string) error {
+func (s *Service) injectRemoteTextResult(ctx context.Context, text string) (domain.InjectionResult, error) {
 	desktop, err := s.checkRemoteInject()
 	if err != nil {
-		return err
+		return domain.InjectionResult{}, err
 	}
 	if injector, ok := desktop.(textInjector); ok {
-		_, err = injector.InjectText(ctx, domain.InjectionRequest{
+		return injector.InjectText(ctx, domain.InjectionRequest{
 			Text:             text,
 			Mode:             domain.InjectAtCursor,
 			Method:           domain.OutputAuto,
 			ProtectClipboard: true,
 		})
-		return err
 	}
-	return desktop.TypeRemoteText(ctx, text)
+	if err := desktop.TypeRemoteText(ctx, text); err != nil {
+		return domain.InjectionResult{}, err
+	}
+	return domain.InjectionResult{Status: domain.OutputInserted}, nil
+}
+
+func (s *Service) copyRemoteFallback(ctx context.Context, text string) bool {
+	s.remote.mu.Lock()
+	desktop := s.remote.desktop
+	s.remote.mu.Unlock()
+	writer, ok := desktop.(clipboardWriter)
+	if !ok {
+		return false
+	}
+	return writer.ClipboardWrite(ctx, text) == nil
+}
+
+func (s *Service) injectRemoteText(ctx context.Context, text string) error {
+	_, err := s.injectRemoteTextResult(ctx, text)
+	return err
 }
 
 type remoteSession struct {

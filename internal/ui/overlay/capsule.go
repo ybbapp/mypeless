@@ -355,6 +355,9 @@ func renderCapsuleListening(
 	showReturnApp := func() bool {
 		return onReturnToApp != nil && snapSig.Get().Capsule.FocusDrifted
 	}
+	isWatchListening := func() bool {
+		return snapSig.Get().Capsule.Message.Key == "capsule.watchListening"
+	}
 
 	// Main control row.
 	ui.Row().Style(
@@ -365,48 +368,74 @@ func renderCapsuleListening(
 		style.Padding(0, 10, 0, 13),
 		style.Gap(8),
 	).Children(func() {
-		// Left cluster: pulse dot + spectrum waveform + tabular timer.
-		ui.Row().Style(
-			style.Direction(style.Horizontal),
-			style.Align(style.Center),
-			style.Gap(8),
-			style.NoShrink(true),
-		).Children(func() {
-			audible := ui.NewMemo(func() bool {
-				if !isListening() {
-					return false
-				}
-				for _, level := range levels.Get() {
-					if level > 0.01 {
-						return true
+		// Left cluster: either watch source indicator or local waveform + timer.
+		ui.DynamicOn(isWatchListening, func(watch bool) {
+			if watch {
+				ui.Row().Style(
+					style.Direction(style.Horizontal),
+					style.Align(style.Center),
+					style.Gap(8),
+					style.Shrink(1),
+				).Children(func() {
+					PulseDot(modeAccent, func() bool { return isListening() })
+					ui.Text(func() string {
+						s := snapSig.Get()
+						return translateMessage(tr, lang(), s.Capsule.Message, "capsule.listening")
+					}).Style(
+						style.FontSize(13),
+						style.FontWeight(style.Semibold),
+						style.TextColor(style.Palette.Text),
+						style.SingleLine(true),
+						style.MaxLines(1),
+						style.MaxWidth(230),
+						style.Ellipsis("…"),
+					)
+				})
+				return
+			}
+
+			ui.Row().Style(
+				style.Direction(style.Horizontal),
+				style.Align(style.Center),
+				style.Gap(8),
+				style.NoShrink(true),
+			).Children(func() {
+				audible := ui.NewMemo(func() bool {
+					if !isListening() {
+						return false
 					}
-				}
-				return false
-			})
+					for _, level := range levels.Get() {
+						if level > 0.01 {
+							return true
+						}
+					}
+					return false
+				})
 
-			PulseDot(modeAccent, audible.Get)
-			WaveformView(
-				levels.Get,
-				isListening,
-				modeGrad,
-			)
-
-			ui.Text(func() string {
-				return formatDurationMMSS(snapSig.Get().Capsule.Duration)
-			}).
-				Label(func() string {
-					return tr.T(lang(), "capsule.duration", formatDurationMMSS(snapSig.Get().Capsule.Duration))
-				}).
-				Style(
-					style.FontSize(12),
-					style.FontWeight(style.Semibold),
-					style.FontFeatures("tnum"),
-					style.TextColor(style.Palette.Text),
-					style.NoWrap(true),
-					style.MaxLines(1),
-					style.MinWidth(38),
-					style.TextAlign(style.End),
+				PulseDot(modeAccent, audible.Get)
+				WaveformView(
+					levels.Get,
+					isListening,
+					modeGrad,
 				)
+
+				ui.Text(func() string {
+					return formatDurationMMSS(snapSig.Get().Capsule.Duration)
+				}).
+					Label(func() string {
+						return tr.T(lang(), "capsule.duration", formatDurationMMSS(snapSig.Get().Capsule.Duration))
+					}).
+					Style(
+						style.FontSize(12),
+						style.FontWeight(style.Semibold),
+						style.FontFeatures("tnum"),
+						style.TextColor(style.Palette.Text),
+						style.NoWrap(true),
+						style.MaxLines(1),
+						style.MinWidth(38),
+						style.TextAlign(style.End),
+					)
+			})
 		})
 
 		// Subtle hairline separator.
@@ -424,7 +453,9 @@ func renderCapsuleListening(
 			style.Gap(6),
 			style.NoShrink(true),
 		).Children(func() {
-			capsuleLanguageButton(tr, snapSig, lang, onCycleLang)
+			ui.Show(func() bool { return !isWatchListening() }, func() {
+				capsuleLanguageButton(tr, snapSig, lang, onCycleLang)
+			})
 			ui.Show(showReturnApp, func() {
 				capsuleReturnAppButton(tr, snapSig, lang, onReturnToApp)
 			})
@@ -435,7 +466,9 @@ func renderCapsuleListening(
 				capsuleListeningStagePill(tr, snapSig, stageElapsed, lang)
 			})
 			if onPinToBuffer != nil {
-				capsulePinBufferButton(func() string { return tr.T(lang(), "buffer.pinToBuffer") }, onPinToBuffer)
+				ui.Show(func() bool { return !isWatchListening() }, func() {
+					capsulePinBufferButton(func() string { return tr.T(lang(), "buffer.pinToBuffer") }, onPinToBuffer)
+				})
 			}
 			capsuleCancelButton(func() string { return tr.T(lang(), "capsule.cancelRecording") }, onCancel)
 		})
