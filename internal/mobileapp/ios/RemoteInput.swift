@@ -512,9 +512,27 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
 
     // MARK: - MyGoPlugin
 
+    private static func normalizeKeyboardHeight(_ raw: Any?) -> String? {
+        guard let str = raw as? String else { return nil }
+        let normalized = str.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch normalized {
+        case "compact", "standard", "tall", "extra":
+            return normalized
+        default:
+            return nil
+        }
+    }
+
     private func saveIMEConfig(_ config: [String: Any]) throws {
+        var prefUpdates = [String: Any]()
         if let preview = config["clipboardPreview"] as? Bool {
-            try? saveIMEPrefs(["clipboardPreview": preview])
+            prefUpdates["clipboardPreview"] = preview
+        }
+        if let height = Self.normalizeKeyboardHeight(config["keyboardHeight"]) {
+            prefUpdates["keyboardHeight"] = height
+        }
+        if !prefUpdates.isEmpty {
+            try? saveIMEPrefs(prefUpdates)
         }
         try IMEStore.save((config["ip"] as? String ?? "").isEmpty ? nil : config)
     }
@@ -523,26 +541,41 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
 
     private func saveIMEPrefs(_ prefs: [String: Any]) throws {
         var current = IMEStore.load("prefs") ?? [:]
-        for (k, v) in prefs { current[k] = v }
+        for (k, v) in prefs {
+            if k == "keyboardHeight" {
+                current[k] = Self.normalizeKeyboardHeight(v) ?? "standard"
+            } else {
+                current[k] = v
+            }
+        }
         try IMEStore.save(current, account: "prefs")
         if let group = Bundle.main.object(forInfoDictionaryKey: "IMEAppGroup") as? String,
-           let suite = UserDefaults(suiteName: group),
-           let preview = current["clipboardPreview"] as? Bool {
-            suite.set(preview, forKey: "clipboardPreview")
+           let suite = UserDefaults(suiteName: group) {
+            if let preview = current["clipboardPreview"] as? Bool {
+                suite.set(preview, forKey: "clipboardPreview")
+            }
+            if let height = Self.normalizeKeyboardHeight(current["keyboardHeight"]) {
+                suite.set(height, forKey: "keyboardHeight")
+            }
         }
     }
 
     private func loadIMEPrefs() -> [String: Any] {
         var prefs = IMEStore.load("prefs") ?? [:]
-        if prefs["clipboardPreview"] == nil,
-           let group = Bundle.main.object(forInfoDictionaryKey: "IMEAppGroup") as? String,
-           let suite = UserDefaults(suiteName: group),
+        let suite: UserDefaults? = (Bundle.main.object(forInfoDictionaryKey: "IMEAppGroup") as? String)
+            .flatMap { UserDefaults(suiteName: $0) }
+        if prefs["clipboardPreview"] == nil, let suite,
            suite.object(forKey: "clipboardPreview") != nil {
             prefs["clipboardPreview"] = suite.bool(forKey: "clipboardPreview")
         }
         if prefs["clipboardPreview"] == nil {
             prefs["clipboardPreview"] = false
         }
+        if Self.normalizeKeyboardHeight(prefs["keyboardHeight"]) == nil, let suite,
+           let fromGroup = Self.normalizeKeyboardHeight(suite.string(forKey: "keyboardHeight")) {
+            prefs["keyboardHeight"] = fromGroup
+        }
+        prefs["keyboardHeight"] = Self.normalizeKeyboardHeight(prefs["keyboardHeight"]) ?? "standard"
         return prefs
     }
 

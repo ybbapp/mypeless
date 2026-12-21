@@ -11,6 +11,8 @@ private final class CandidateChip: UIButton {
         pill.isUserInteractionEnabled = false
         pill.layer.cornerRadius = 8
         pill.layer.cornerCurve = .continuous
+        pill.layer.borderWidth = 0.5
+        pill.layer.borderColor = UIColor.clear.cgColor
         addSubview(pill)
 
         textLabel.isUserInteractionEnabled = false
@@ -27,13 +29,23 @@ private final class CandidateChip: UIButton {
         didSet { updateAppearance() }
     }
 
+    override func traitCollectionDidChange(_ previous: UITraitCollection?) {
+        super.traitCollectionDidChange(previous)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previous) {
+            updateAppearance()
+        }
+    }
+
     func updateAppearance() {
         if isHighlighted && isEnabled {
             pill.backgroundColor = Palette.candidatePressed
+            pill.layer.borderColor = UIColor.clear.cgColor
         } else if isPrimary {
             pill.backgroundColor = Palette.candidatePrimary
+            pill.layer.borderColor = Palette.cardBorder.resolvedColor(with: traitCollection).cgColor
         } else {
             pill.backgroundColor = .clear
+            pill.layer.borderColor = UIColor.clear.cgColor
         }
     }
 
@@ -73,8 +85,8 @@ final class CandidateBar: UIView {
     private let backButton = UIButton(type: .system)
     private let backDivider = UIView()
     private let composition = UILabel()
+    private let scrollClipView = UIView()
     private let scrollView = UIScrollView()
-    private let fadeMaskView = UIView()
     private let fadeLayer = CAGradientLayer()
     private let expandDivider = UIView()
     private let expandButton = UIButton(type: .system)
@@ -112,6 +124,11 @@ final class CandidateBar: UIView {
         composition.isHidden = true
         addSubview(composition)
 
+        scrollClipView.backgroundColor = .clear
+        scrollClipView.clipsToBounds = true
+        addSubview(scrollClipView)
+
+        scrollView.backgroundColor = .clear
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.showsVerticalScrollIndicator = false
         scrollView.alwaysBounceHorizontal = true
@@ -123,13 +140,11 @@ final class CandidateBar: UIView {
             scrollView.bouncesVertically = false
         }
         scrollView.contentInset = UIEdgeInsets(top: 0, left: 4, bottom: 0, right: 16)
-        addSubview(scrollView)
+        scrollClipView.addSubview(scrollView)
 
-        fadeMaskView.isUserInteractionEnabled = false
         fadeLayer.startPoint = CGPoint(x: 0, y: 0.5)
         fadeLayer.endPoint = CGPoint(x: 1, y: 0.5)
-        fadeMaskView.layer.addSublayer(fadeLayer)
-        addSubview(fadeMaskView)
+        fadeLayer.colors = [UIColor.black.cgColor, UIColor.black.cgColor, UIColor.clear.cgColor]
 
         expandDivider.isUserInteractionEnabled = false
         expandDivider.backgroundColor = Palette.divider
@@ -150,7 +165,6 @@ final class CandidateBar: UIView {
         }, for: .touchUpInside)
         addSubview(expandButton)
 
-        updateFadeColors()
         updateBackIcon()
     }
 
@@ -161,15 +175,9 @@ final class CandidateBar: UIView {
         backButton.setImage(MypelessGlyphs.brandMark(size: isCompactLayout ? 16 : 18, dark: dark), for: .normal)
     }
 
-    private func updateFadeColors() {
-        let bg = Palette.canvas.resolvedColor(with: traitCollection)
-        fadeLayer.colors = [bg.withAlphaComponent(0).cgColor, bg.cgColor]
-    }
-
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window != nil {
-            updateFadeColors()
             updateBackIcon()
         }
     }
@@ -177,7 +185,6 @@ final class CandidateBar: UIView {
     override func traitCollectionDidChange(_ previous: UITraitCollection?) {
         super.traitCollectionDidChange(previous)
         if traitCollection.hasDifferentColorAppearance(comparedTo: previous) {
-            updateFadeColors()
             updateBackIcon()
         }
     }
@@ -186,8 +193,7 @@ final class CandidateBar: UIView {
         guard isExpanded != expanded else { return }
         isExpanded = expanded
         expandButton.accessibilityLabel = expanded ? "收起候选面板" : "展开候选面板"
-        scrollView.isHidden = expanded
-        fadeMaskView.isHidden = expanded
+        scrollClipView.isHidden = expanded
         composition.isHidden = !isComposing && !expanded
         refreshPreedit()
 
@@ -221,8 +227,7 @@ final class CandidateBar: UIView {
         backButton.isHidden = !showBack
         backDivider.isHidden = !showBack
         composition.isHidden = !isComposing && !isExpanded
-        scrollView.isHidden = isExpanded
-        fadeMaskView.isHidden = isExpanded
+        scrollClipView.isHidden = isExpanded
         scrollView.alpha = isStale ? 0.72 : 1.0
 
         refreshPreedit()
@@ -359,7 +364,8 @@ final class CandidateBar: UIView {
 
         let rowY: CGFloat = isComposing ? (preeditY + preeditH) : 0
         let rowH = max(0, height - rowY)
-        scrollView.frame = CGRect(x: contentLeftX, y: rowY, width: areaW, height: rowH)
+        scrollClipView.frame = CGRect(x: contentLeftX, y: rowY, width: areaW, height: rowH)
+        scrollView.frame = scrollClipView.bounds
 
         var x: CGFloat = 0
         let divH: CGFloat = isComposing ? (compact ? 12 : 15) : (compact ? 15 : 17)
@@ -382,14 +388,17 @@ final class CandidateBar: UIView {
         scrollView.contentSize = CGSize(width: x, height: rowH)
 
         let fadeW: CGFloat = 16
-        let showFade = !isExpanded && (x + 8 > areaW)
-        fadeMaskView.isHidden = !showFade
+        let showFade = !isExpanded && areaW > fadeW && (x + 8 > areaW)
         if showFade {
-            fadeMaskView.frame = CGRect(x: rightEdge - fadeW, y: rowY, width: fadeW, height: rowH)
+            let fadeStart = max(0, (areaW - fadeW) / areaW)
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            fadeLayer.frame = fadeMaskView.bounds
+            fadeLayer.frame = scrollClipView.bounds
+            fadeLayer.locations = [0, NSNumber(value: Double(fadeStart)), 1]
             CATransaction.commit()
+            scrollClipView.layer.mask = fadeLayer
+        } else {
+            scrollClipView.layer.mask = nil
         }
     }
 

@@ -89,7 +89,7 @@ final class TopStripView: UIView {
             let dark = traitCollection.userInterfaceStyle == .dark
             backgroundColor = isHighlighted ? pressedFill : normalFill
             layer.shadowColor = (dark ? UIColor.black : Palette.rgb(0x0f172a)).cgColor
-            layer.shadowOpacity = dark ? 0.30 : 0.07
+            layer.shadowOpacity = dark ? 0.14 : 0.07
         }
 
         private func updateBorder() {
@@ -102,7 +102,7 @@ final class TopStripView: UIView {
         override var isHighlighted: Bool {
             didSet {
                 guard oldValue != isHighlighted else { return }
-                backgroundColor = isHighlighted ? Palette.pressed : .clear
+                backgroundColor = isHighlighted ? Palette.capsulePressed : .clear
             }
         }
     }
@@ -133,7 +133,7 @@ final class TopStripView: UIView {
             super.init(frame: frame)
             isHidden = true
             clipsToBounds = true
-            backgroundColor = Palette.surface
+            backgroundColor = Palette.capsuleSurface
             layer.cornerRadius = 17
             layer.cornerCurve = .continuous
             layer.borderWidth = 0.5
@@ -253,7 +253,7 @@ final class TopStripView: UIView {
             secondaryButton.isHidden = !hasSecondary
             secondaryDivider.isHidden = !hasSecondary
 
-            let capH: CGFloat = min(34, stripHeight - 6)
+            let capH: CGFloat = min(36, stripHeight - 8)
             let capY = (stripHeight - capH) / 2
             let closeW: CGFloat = compact ? 28 : 30
             let leadPad: CGFloat = hasSecondary ? (compact ? 9 : 10) : (compact ? 10 : 11)
@@ -405,6 +405,7 @@ final class TopStripView: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
+        isOpaque = false
         setupTrackpad()
         setupIdleAndClipboard()
         setupDrawerBar()
@@ -446,10 +447,12 @@ final class TopStripView: UIView {
         drawerButton.addSubview(drawerIconView)
 
         statusDot.isUserInteractionEnabled = false
-        statusDot.layer.cornerRadius = 3
-        statusDot.layer.borderWidth = 1.2
-        statusDot.layer.borderColor = Palette.canvas.resolvedColor(with: traitCollection).cgColor
+        statusDot.layer.cornerRadius = 3.25
+        statusDot.layer.borderWidth = 0.5
+        statusDot.layer.shadowOffset = .zero
+        statusDot.layer.shadowRadius = 2.5
         statusDot.backgroundColor = DotTone.offline.color
+        updateStatusDotAppearance()
         drawerButton.addSubview(statusDot)
 
         polishButton.accessibilityLabel = "AI 润色"
@@ -602,10 +605,17 @@ final class TopStripView: UIView {
         voiceContainer.addSubview(voiceHostButton)
     }
 
+    private func updateStatusDotAppearance() {
+        let dark = traitCollection.userInterfaceStyle == .dark
+        statusDot.layer.borderColor = UIColor.white.withAlphaComponent(dark ? 0.30 : 0.85).cgColor
+        statusDot.layer.shadowColor = (statusDot.backgroundColor ?? DotTone.offline.color).cgColor
+        statusDot.layer.shadowOpacity = dark ? 0.55 : 0.25
+    }
+
     override func traitCollectionDidChange(_ previous: UITraitCollection?) {
         super.traitCollectionDidChange(previous)
         if traitCollection.hasDifferentColorAppearance(comparedTo: previous) {
-            statusDot.layer.borderColor = Palette.canvas.resolvedColor(with: traitCollection).cgColor
+            updateStatusDotAppearance()
             lastGlyphKey = nil
             setNeedsLayout()
         }
@@ -613,6 +623,7 @@ final class TopStripView: UIView {
 
     func setStatusDot(_ tone: DotTone) {
         statusDot.backgroundColor = tone.color
+        updateStatusDotAppearance()
     }
 
     func updateDrawerHost(title: String, dotTone: DotTone, hostsActive: Bool) {
@@ -847,9 +858,9 @@ final class TopStripView: UIView {
         englishContainer.frame = bounds
         voiceContainer.frame = bounds
 
-        // Common Squircle button metrics (34x34 r=10 portrait; 30x30 r=9 landscape)
+        // Common Squircle button metrics (34-36pt portrait; 30pt landscape)
         let padX: CGFloat = 10
-        let btnSize: CGFloat = compact ? min(30, h - 4) : min(34, h - 8)
+        let btnSize: CGFloat = compact ? min(30, h - 4) : min(36, h - 10)
         let btnY = (h - btnSize) / 2
         let iconSquircleRadius: CGFloat = compact ? 9 : 10
         let pillSquircleRadius: CGFloat = compact ? 9.5 : 11

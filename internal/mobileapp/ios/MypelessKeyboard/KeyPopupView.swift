@@ -39,18 +39,21 @@ final class KeyPopupView: UIView {
 
         func updateColors() {
             let dark = traitCollection.userInterfaceStyle == .dark
-            let fill = Palette.adaptive(0xffffff, 0x2e3849).resolvedColor(with: traitCollection)
-            let stroke = (dark ? UIColor.white.withAlphaComponent(0.14) : Palette.rgb(0x0f172a).withAlphaComponent(0.08))
+            let fill = (dark ? Palette.rgb(0x2d3748, alpha: 0.96) : Palette.rgb(0xffffff, alpha: 0.98))
+                .resolvedColor(with: traitCollection)
+            let stroke = (dark ? UIColor.white.withAlphaComponent(0.16) : Palette.rgb(0x0f172a).withAlphaComponent(0.08))
             shapeLayer.fillColor = fill.cgColor
             shapeLayer.strokeColor = stroke.cgColor
-            shapeLayer.shadowOpacity = dark ? 0.38 : 0.16
+            shapeLayer.shadowOpacity = dark ? 0.30 : 0.16
         }
 
         func configure(text: String, keyFrame: CGRect, containerWidth: CGFloat) {
             let keyW = max(16, keyFrame.width)
             let keyH = max(24, keyFrame.height)
             let baseInsetX: CGFloat = keyW < 32 ? 1.8 : 2.8
-            let baseInsetY: CGFloat = keyH < 40 ? 2.5 : 4.2
+            let baseInsetY: CGFloat = keyH < 51
+                ? max(2.4, min(3.6, keyH * 0.07))
+                : max(4.2, min(6.2, keyH / 11.8))
             let baseRect = keyFrame.insetBy(dx: baseInsetX, dy: baseInsetY)
 
             let headW = max(keyW * 1.38, 44)

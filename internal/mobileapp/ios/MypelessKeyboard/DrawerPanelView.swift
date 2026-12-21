@@ -148,10 +148,10 @@ final class DrawerPanelView: UIView {
 
         private func updateVisuals() {
             let dark = traitCollection.userInterfaceStyle == .dark
-            backgroundColor = isHighlighted ? Palette.pressed : Palette.surface
+            backgroundColor = isHighlighted ? Palette.cardPressed : Palette.cardSurface
             layer.shadowColor = (dark ? UIColor.black : Palette.rgb(0x0f172a)).cgColor
-            layer.shadowOpacity = dark ? 0.26 : 0.06
-            let border = isAccentActive ? Palette.blueAccent.withAlphaComponent(0.60) : Palette.border
+            layer.shadowOpacity = dark ? 0.14 : 0.06
+            let border = isAccentActive ? Palette.blueAccent.withAlphaComponent(0.60) : Palette.cardBorder
             layer.borderColor = border.resolvedColor(with: traitCollection).cgColor
 
             let effectiveTone: BadgeTone = isAccentActive ? .blue : badgeTone
@@ -223,7 +223,8 @@ final class DrawerPanelView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = Palette.canvas
+        backgroundColor = .clear
+        isOpaque = false
         setupGrid()
         setupSubPages()
         setupBanner()
@@ -293,6 +294,8 @@ final class DrawerPanelView: UIView {
         hostScroll.backgroundColor = Palette.surface
         hostScroll.layer.cornerRadius = 14
         hostScroll.layer.cornerCurve = .continuous
+        hostScroll.layer.borderWidth = 0.5
+        hostScroll.layer.borderColor = Palette.cardBorder.resolvedColor(with: traitCollection).cgColor
         hostScroll.alwaysBounceVertical = true
         hostScroll.scrollsToTop = false
         hostScroll.disableKeyboardScrollEdgeEffects()
@@ -301,6 +304,8 @@ final class DrawerPanelView: UIView {
         phrasesScroll.backgroundColor = Palette.surface
         phrasesScroll.layer.cornerRadius = 14
         phrasesScroll.layer.cornerCurve = .continuous
+        phrasesScroll.layer.borderWidth = 0.5
+        phrasesScroll.layer.borderColor = Palette.cardBorder.resolvedColor(with: traitCollection).cgColor
         phrasesScroll.alwaysBounceVertical = true
         phrasesScroll.scrollsToTop = false
         phrasesScroll.disableKeyboardScrollEdgeEffects()
@@ -322,7 +327,7 @@ final class DrawerPanelView: UIView {
         bannerLabel.numberOfLines = 2
         bannerLabel.adjustsFontSizeToFitWidth = true
         bannerLabel.minimumScaleFactor = 0.85
-        bannerLabel.backgroundColor = Palette.surface
+        bannerLabel.backgroundColor = Palette.bannerSurface
         bannerLabel.layer.cornerRadius = 10
         bannerLabel.layer.cornerCurve = .continuous
         bannerLabel.layer.borderWidth = 0.5
@@ -335,6 +340,9 @@ final class DrawerPanelView: UIView {
     override func traitCollectionDidChange(_ previous: UITraitCollection?) {
         super.traitCollectionDidChange(previous)
         if traitCollection.hasDifferentColorAppearance(comparedTo: previous) {
+            let border = Palette.cardBorder.resolvedColor(with: traitCollection).cgColor
+            hostScroll.layer.borderColor = border
+            phrasesScroll.layer.borderColor = border
             lastIconSignature = nil
             setNeedsLayout()
         }
@@ -570,7 +578,7 @@ final class DrawerPanelView: UIView {
             shortcutBadge.font = .systemFont(ofSize: 11.5, weight: .medium)
             shortcutBadge.textColor = Palette.secondary
             shortcutBadge.textAlignment = .center
-            shortcutBadge.backgroundColor = Palette.canvas
+            shortcutBadge.backgroundColor = Palette.slateBadge
             shortcutBadge.layer.cornerRadius = 6
             shortcutBadge.layer.cornerCurve = .continuous
             shortcutBadge.clipsToBounds = true
@@ -594,7 +602,7 @@ final class DrawerPanelView: UIView {
         let h = bounds.height
         guard w > 0, h > 0 else { return }
 
-        let compact = h < 185
+        let compact = h < 205
         updateCardGlyphsIfNeeded(compact: compact)
 
         gridContainer.frame = bounds

@@ -1208,5 +1208,46 @@ do {
     check(DrawerWorkbenchSpec.hostPillTitle(hasFullAccess: true, hasHosts: true, hostName: "Mac Studio", state: .ready) == "Mac Studio · 在线")
     check(DrawerWorkbenchSpec.hostPillTitle(hasFullAccess: true, hasHosts: true, hostName: "Mac Studio", state: .discovering) == "Mac Studio · 连接中")
     check(DrawerWorkbenchSpec.hostPillTitle(hasFullAccess: true, hasHosts: true, hostName: nil, state: .offline) == "电脑 · 离线")
+
+    // 12.7 KeyboardHeightPreset parsing & 4-tier portrait/landscape/secure layout metrics
+    check(KeyboardHeightPreset.defaultPreset == .standard)
+    check(KeyboardHeightPreset.allCases == [.compact, .standard, .tall, .extra])
+    check(KeyboardHeightPreset.parse(nil) == .standard)
+    check(KeyboardHeightPreset.parse("") == .standard)
+    check(KeyboardHeightPreset.parse("unknown") == .standard)
+    check(KeyboardHeightPreset.parse("compact") == .compact)
+    check(KeyboardHeightPreset.parse("standard") == .standard)
+    check(KeyboardHeightPreset.parse(" TALL \n") == .tall)
+    check(KeyboardHeightPreset.parse("EXTRA") == .extra)
+
+    let portraitExpectations: [(KeyboardHeightPreset, CGFloat, CGFloat, CGFloat, CGFloat)] = [
+        (.compact, 2, 44, 216, 262),
+        (.standard, 6, 46, 240, 292),
+        (.tall, 6, 46, 264, 316),
+        (.extra, 6, 46, 288, 340)
+    ]
+    for (preset, wantTop, wantStrip, wantBody, wantTotal) in portraitExpectations {
+        let normal = preset.metrics(isCompactHeight: false, isSecure: false)
+        check(normal.topInset == wantTop && normal.stripHeight == wantStrip &&
+              normal.bodyHeight == wantBody && normal.totalHeight == wantTotal)
+        let secure = preset.metrics(isCompactHeight: false, isSecure: true)
+        check(secure.topInset == wantTop && secure.stripHeight == 0 &&
+              secure.bodyHeight == wantBody && secure.totalHeight == wantTotal - wantStrip)
+    }
+
+    let landscapeExpectations: [(KeyboardHeightPreset, CGFloat, CGFloat, CGFloat, CGFloat)] = [
+        (.compact, 0, 36, 162, 198),
+        (.standard, 0, 38, 174, 212),
+        (.tall, 0, 38, 186, 224),
+        (.extra, 0, 38, 198, 236)
+    ]
+    for (preset, wantTop, wantStrip, wantBody, wantTotal) in landscapeExpectations {
+        let normal = preset.metrics(isCompactHeight: true, isSecure: false)
+        check(normal.topInset == wantTop && normal.stripHeight == wantStrip &&
+              normal.bodyHeight == wantBody && normal.totalHeight == wantTotal)
+        let secure = preset.metrics(isCompactHeight: true, isSecure: true)
+        check(secure.topInset == wantTop && secure.stripHeight == 0 &&
+              secure.bodyHeight == wantBody && secure.totalHeight == wantTotal - wantStrip)
+    }
 }
 print("KeyboardLayoutSpec v3 tests passed")

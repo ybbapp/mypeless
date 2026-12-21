@@ -42,6 +42,79 @@ enum OneHandedMode: Int, Equatable, Sendable {
     }
 }
 
+// 4-tier adjustable keyboard height preset synced with host app preferences.
+// Portrait total heights: compact 262pt, standard 292pt (default), tall 316pt, extra 340pt.
+// Landscape total heights: compact 198pt, standard 212pt, tall 224pt, extra 236pt.
+enum KeyboardHeightPreset: String, CaseIterable, Equatable, Sendable {
+    case compact
+    case standard
+    case tall
+    case extra
+
+    static let defaultPreset: KeyboardHeightPreset = .standard
+
+    struct Metrics: Equatable, Sendable {
+        let topInset: CGFloat
+        let stripHeight: CGFloat
+        let bodyHeight: CGFloat
+
+        var totalHeight: CGFloat { topInset + stripHeight + bodyHeight }
+    }
+
+    static func parse(_ raw: String?) -> KeyboardHeightPreset {
+        guard let raw else { return defaultPreset }
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return KeyboardHeightPreset(rawValue: normalized) ?? defaultPreset
+    }
+
+    func metrics(isCompactHeight: Bool, isSecure: Bool) -> Metrics {
+        let topInset: CGFloat
+        let baseStrip: CGFloat
+        let bodyHeight: CGFloat
+        if isCompactHeight {
+            topInset = 0
+            switch self {
+            case .compact:
+                baseStrip = 36
+                bodyHeight = 162
+            case .standard:
+                baseStrip = 38
+                bodyHeight = 174
+            case .tall:
+                baseStrip = 38
+                bodyHeight = 186
+            case .extra:
+                baseStrip = 38
+                bodyHeight = 198
+            }
+        } else {
+            switch self {
+            case .compact:
+                topInset = 2
+                baseStrip = 44
+                bodyHeight = 216
+            case .standard:
+                topInset = 6
+                baseStrip = 46
+                bodyHeight = 240
+            case .tall:
+                topInset = 6
+                baseStrip = 46
+                bodyHeight = 264
+            case .extra:
+                topInset = 6
+                baseStrip = 46
+                bodyHeight = 288
+            }
+        }
+        return Metrics(
+            topInset: topInset,
+            stripHeight: isSecure ? 0 : baseStrip,
+            bodyHeight: bodyHeight
+        )
+    }
+}
+
 // Pure metadata for the deduplicated 2x3 Mypeless workbench drawer & top strip.
 enum DrawerCardID: String, CaseIterable, Equatable, Sendable {
     case clipboard
