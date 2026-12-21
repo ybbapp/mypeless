@@ -42,6 +42,7 @@ const (
 	turnEventBufferSize      = 256
 	turnInterruptCallTimeout = 200 * time.Millisecond
 	turnSettleGrace          = 200 * time.Millisecond
+	earlyExitSettleGrace     = 500 * time.Millisecond
 )
 
 // ToolSpec defines a dynamic tool schema sent in thread/start dynamicTools.
@@ -1773,7 +1774,11 @@ func (t *Thread) interruptAndDrain(events <-chan rpcEnvelope, turnID string, usa
 		return false
 	}
 
-	timer := time.NewTimer(turnSettleGrace)
+	grace := turnSettleGrace
+	if collectUsage {
+		grace = earlyExitSettleGrace
+	}
+	timer := time.NewTimer(grace)
 	defer timer.Stop()
 
 	for {

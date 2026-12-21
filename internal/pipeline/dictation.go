@@ -917,148 +917,247 @@ func (c *Controller) runDictationPipeline(
 		resolved := c.resolvePolishStructured(procCtx, target, settings)
 		resolvedScene := resolved.scene
 
-		flushCtx, flushCancel := context.WithCancel(procCtx)
-		attempt := &polishAttempt{cancel: flushCancel}
-		c.mu.Lock()
-		if c.procActive && c.procGen == procGen && procCtx.Err() == nil {
-			c.polish = attempt
-			c.canvasSkip = rec.canvas
-			c.snapshot.Capsule.Phase = domain.CapsulePolishing
-			c.snapshot.Capsule.Message = domain.Message{Key: "capsule.polishing"}
-			c.snapshot.Capsule.CanSkipPolish = true
-			if c.llmConfigured(settings.LLM) {
-				c.snapshot.Capsule.AIModel = effectiveLLMModel(settings.LLM)
-			}
-			c.setCapsuleStageLocked(domain.StageCanvasFinalizing, llmStageDetail(settings.LLM, rec.canvas.currentDriver()))
-			c.publishLocked()
-			if c.deps.Hotkeys != nil {
-				c.deps.Hotkeys.SetPolishSkipEnabled(true)
-			}
-		}
-		c.mu.Unlock()
-
-		res := rec.canvas.flushAndCommit(flushCtx, rawText)
-		flushCancel()
-		canvasLearnSnap = res.finalSnap
-		processedText = strings.TrimSpace(res.text)
-
-		c.mu.Lock()
-		skipped := res.skipped
-		if !skipped {
-			skipped = attempt.skipped
-		}
-		c.polish = nil
-		c.canvasSkip = nil
-		if c.deps.Hotkeys != nil {
-			c.deps.Hotkeys.SetPolishSkipEnabled(false)
-		}
-		if c.procActive && c.procGen == procGen {
-			c.snapshot.Capsule.CanSkipPolish = false
-			c.snapshot.Capsule.PartialText = processedText
-			c.publishLocked()
-		}
-		c.mu.Unlock()
-
-		if isCancelled() {
-			return
-		}
-		switch {
-		case skipped:
-			polishSuccessKey = "capsule.polishSkipped"
-			polishStatus = domain.PolishSkipped
-		case (res.flushErr != nil || !res.finalApplied) && llmAvailable:
-			fallbackInput := strings.TrimSpace(rawText)
-			if res.hasSelfEdit {
-				fallbackInput = processedText
-			} else if fallbackInput == "" {
-				fallbackInput = processedText
-			}
-			if fallbackInput == "" {
-				if res.flushErr != nil {
-					polishStatus = domain.PolishFailed
-					polishMessage = domain.Message{Key: mapPolishErrorKey(res.flushErr)}
-				} else {
-					polishStatus = domain.PolishDone
-					if res.driver != "" {
-						llmProvider = res.driver
-					} else {
-						llmProvider = settings.LLM.Provider
-					}
-					sceneID = resolvedScene.ID
-					sceneName = resolvedScene.Name
-				}
-				break
-			}
+		if directRes, ok := rec.canvas.tryZeroLatencyCommit(rawText, settings, target); ok {
+			canvasLearnSnap = directRes.finalSnap
+			processedText = strings.TrimSpace(directRes.text)
 			c.mu.Lock()
 			if c.procActive && c.procGen == procGen {
-				c.snapshot.Capsule.Canvas = nil
-				c.snapshot.Capsule.PartialText = fallbackInput
+				c.snapshot.Capsule.CanSkipPolish = false
+				c.snapshot.Capsule.PartialText = processedText
 				c.publishLocked()
 			}
 			c.mu.Unlock()
-
-			req := resolved.polishRequest(fallbackInput, trans.Language, target)
-			if settings.ContextAdaptation {
-				if resolvedScene.Kind == domain.SceneSocialReply {
-					req.PersonalStyleExamples = c.styleExamples(procCtx, target)
-				}
-				req.RecentContext = c.recentContext(target, rawText)
-			}
-			usageCtx := c.observeUsage(procCtx, rec, domain.UsageFeaturePolish)
-			polished, fbSkipped, fbErr := c.polishDictation(usageCtx, procGen, settings.LLM, req)
-			if isCancelled() {
-				return
-			}
-			if fbSkipped {
-				if !res.hasSelfEdit && processedText == "" {
-					processedText = fallbackInput
-				}
-				polishSuccessKey = "capsule.polishSkipped"
-				polishStatus = domain.PolishSkipped
-			} else if fbErr != nil || strings.TrimSpace(polished) == "" {
-				log.Printf("live canvas fallback polish failed (baseUrl=%s, model=%s): %v", settings.LLM.BaseURL, settings.LLM.Model, fbErr)
-				if !res.hasSelfEdit && processedText == "" {
-					processedText = fallbackInput
-				}
-				polishStatus = domain.PolishFailed
-				errForKey := fbErr
-				if errForKey == nil {
-					errForKey = res.flushErr
-				}
-				polishMessage = domain.Message{Key: mapPolishErrorKey(errForKey)}
-			} else {
-				cleaned := strings.TrimSpace(domain.StripPolishMarkers(fallbackInput, polished))
-				if cleaned == "" {
-					if !res.hasSelfEdit && processedText == "" {
-						processedText = fallbackInput
-					}
-					polishStatus = domain.PolishFailed
-					polishMessage = domain.Message{Key: "history.polishReason.empty"}
-				} else {
-					processedText = cleaned
-					canvasLearnSnap = domain.SubtitleCanvas{}
-					polishStatus = domain.PolishDone
-					if cand := c.activeLLMCandidate(settings.LLM); strings.TrimSpace(cand.Provider) != "" {
-						llmProvider = cand.Provider
-					} else {
-						llmProvider = settings.LLM.Provider
-					}
-					sceneID = resolvedScene.ID
-					sceneName = resolvedScene.Name
-				}
-			}
-		case res.flushErr != nil:
-			polishStatus = domain.PolishFailed
-			polishMessage = domain.Message{Key: mapPolishErrorKey(res.flushErr)}
-		default:
 			polishStatus = domain.PolishDone
-			if res.driver != "" {
-				llmProvider = res.driver
+			if directRes.driver != "" {
+				llmProvider = directRes.driver
 			} else {
 				llmProvider = settings.LLM.Provider
 			}
 			sceneID = resolvedScene.ID
 			sceneName = resolvedScene.Name
+		} else if llmAvailable && !rec.canvas.needsCanvasFinal(rawText) {
+			skipped, fallbackText := rec.canvas.abortForDirectPolish(rawText)
+			if isCancelled() {
+				return
+			}
+			if skipped {
+				processedText = strings.TrimSpace(fallbackText)
+				if processedText == "" {
+					processedText = rawText
+				}
+				c.mu.Lock()
+				if c.procActive && c.procGen == procGen {
+					c.snapshot.Capsule.CanSkipPolish = false
+					c.snapshot.Capsule.PartialText = processedText
+					c.publishLocked()
+				}
+				c.mu.Unlock()
+				polishSuccessKey = "capsule.polishSkipped"
+				polishStatus = domain.PolishSkipped
+			} else if shouldFastPathPolish(rawText, mode, resolvedScene, resolved.instructions, settings, target) {
+				c.mu.Lock()
+				if c.procActive && c.procGen == procGen {
+					c.snapshot.Capsule.Canvas = nil
+					c.snapshot.Capsule.PartialText = rawText
+					c.publishLocked()
+				}
+				c.mu.Unlock()
+				direct = true
+				polishSuccessKey = "capsule.fastPathSuccess"
+				polishStatus = domain.PolishFastPath
+			} else {
+				c.mu.Lock()
+				if c.procActive && c.procGen == procGen {
+					c.snapshot.Capsule.Canvas = nil
+					c.snapshot.Capsule.PartialText = rawText
+					c.publishLocked()
+				}
+				c.mu.Unlock()
+
+				req := resolved.polishRequest(rawText, trans.Language, target)
+				if settings.ContextAdaptation {
+					if resolvedScene.Kind == domain.SceneSocialReply {
+						req.PersonalStyleExamples = c.styleExamples(procCtx, target)
+					}
+					req.RecentContext = c.recentContext(target, rawText)
+				}
+				usageCtx := c.observeUsage(procCtx, rec, domain.UsageFeaturePolish)
+				polished, directSkipped, directErr := c.polishDictation(usageCtx, procGen, settings.LLM, req)
+				if isCancelled() {
+					return
+				}
+				if directSkipped {
+					processedText = rawText
+					polishSuccessKey = "capsule.polishSkipped"
+					polishStatus = domain.PolishSkipped
+				} else if directErr != nil || strings.TrimSpace(polished) == "" {
+					log.Printf("live canvas direct polish failed (baseUrl=%s, model=%s): %v", settings.LLM.BaseURL, settings.LLM.Model, directErr)
+					processedText = rawText
+					polishStatus = domain.PolishFailed
+					polishMessage = domain.Message{Key: mapPolishErrorKey(directErr)}
+				} else {
+					cleaned := strings.TrimSpace(domain.StripPolishMarkers(rawText, polished))
+					if cleaned == "" {
+						processedText = rawText
+						polishStatus = domain.PolishFailed
+						polishMessage = domain.Message{Key: "history.polishReason.empty"}
+					} else {
+						processedText = cleaned
+						polishStatus = domain.PolishDone
+						if cand := c.activeLLMCandidate(settings.LLM); strings.TrimSpace(cand.Provider) != "" {
+							llmProvider = cand.Provider
+						} else {
+							llmProvider = settings.LLM.Provider
+						}
+						sceneID = resolvedScene.ID
+						sceneName = resolvedScene.Name
+					}
+				}
+			}
+		} else {
+			flushCtx, flushCancel := context.WithCancel(procCtx)
+			attempt := &polishAttempt{cancel: flushCancel}
+			c.mu.Lock()
+			if c.procActive && c.procGen == procGen && procCtx.Err() == nil {
+				c.polish = attempt
+				c.canvasSkip = rec.canvas
+				c.snapshot.Capsule.Phase = domain.CapsulePolishing
+				c.snapshot.Capsule.Message = domain.Message{Key: "capsule.polishing"}
+				c.snapshot.Capsule.CanSkipPolish = true
+				if c.llmConfigured(settings.LLM) {
+					c.snapshot.Capsule.AIModel = effectiveLLMModel(settings.LLM)
+				}
+				c.setCapsuleStageLocked(domain.StageCanvasFinalizing, llmStageDetail(settings.LLM, rec.canvas.currentDriver()))
+				c.publishLocked()
+				if c.deps.Hotkeys != nil {
+					c.deps.Hotkeys.SetPolishSkipEnabled(true)
+				}
+			}
+			c.mu.Unlock()
+
+			res := rec.canvas.flushAndCommit(flushCtx, rawText)
+			flushCancel()
+			canvasLearnSnap = res.finalSnap
+			processedText = strings.TrimSpace(res.text)
+
+			c.mu.Lock()
+			skipped := res.skipped
+			if !skipped {
+				skipped = attempt.skipped
+			}
+			c.polish = nil
+			c.canvasSkip = nil
+			if c.deps.Hotkeys != nil {
+				c.deps.Hotkeys.SetPolishSkipEnabled(false)
+			}
+			if c.procActive && c.procGen == procGen {
+				c.snapshot.Capsule.CanSkipPolish = false
+				c.snapshot.Capsule.PartialText = processedText
+				c.publishLocked()
+			}
+			c.mu.Unlock()
+
+			if isCancelled() {
+				return
+			}
+			switch {
+			case skipped:
+				polishSuccessKey = "capsule.polishSkipped"
+				polishStatus = domain.PolishSkipped
+			case (res.flushErr != nil || !res.finalApplied) && llmAvailable:
+				fallbackInput := strings.TrimSpace(rawText)
+				if res.hasSelfEdit {
+					fallbackInput = processedText
+				} else if fallbackInput == "" {
+					fallbackInput = processedText
+				}
+				if fallbackInput == "" {
+					if res.flushErr != nil {
+						polishStatus = domain.PolishFailed
+						polishMessage = domain.Message{Key: mapPolishErrorKey(res.flushErr)}
+					} else {
+						polishStatus = domain.PolishDone
+						if res.driver != "" {
+							llmProvider = res.driver
+						} else {
+							llmProvider = settings.LLM.Provider
+						}
+						sceneID = resolvedScene.ID
+						sceneName = resolvedScene.Name
+					}
+					break
+				}
+				c.mu.Lock()
+				if c.procActive && c.procGen == procGen {
+					c.snapshot.Capsule.Canvas = nil
+					c.snapshot.Capsule.PartialText = fallbackInput
+					c.publishLocked()
+				}
+				c.mu.Unlock()
+
+				req := resolved.polishRequest(fallbackInput, trans.Language, target)
+				if settings.ContextAdaptation {
+					if resolvedScene.Kind == domain.SceneSocialReply {
+						req.PersonalStyleExamples = c.styleExamples(procCtx, target)
+					}
+					req.RecentContext = c.recentContext(target, rawText)
+				}
+				usageCtx := c.observeUsage(procCtx, rec, domain.UsageFeaturePolish)
+				polished, fbSkipped, fbErr := c.polishDictation(usageCtx, procGen, settings.LLM, req)
+				if isCancelled() {
+					return
+				}
+				if fbSkipped {
+					if !res.hasSelfEdit && processedText == "" {
+						processedText = fallbackInput
+					}
+					polishSuccessKey = "capsule.polishSkipped"
+					polishStatus = domain.PolishSkipped
+				} else if fbErr != nil || strings.TrimSpace(polished) == "" {
+					log.Printf("live canvas fallback polish failed (baseUrl=%s, model=%s): %v", settings.LLM.BaseURL, settings.LLM.Model, fbErr)
+					if !res.hasSelfEdit && processedText == "" {
+						processedText = fallbackInput
+					}
+					polishStatus = domain.PolishFailed
+					errForKey := fbErr
+					if errForKey == nil {
+						errForKey = res.flushErr
+					}
+					polishMessage = domain.Message{Key: mapPolishErrorKey(errForKey)}
+				} else {
+					cleaned := strings.TrimSpace(domain.StripPolishMarkers(fallbackInput, polished))
+					if cleaned == "" {
+						if !res.hasSelfEdit && processedText == "" {
+							processedText = fallbackInput
+						}
+						polishStatus = domain.PolishFailed
+						polishMessage = domain.Message{Key: "history.polishReason.empty"}
+					} else {
+						processedText = cleaned
+						canvasLearnSnap = domain.SubtitleCanvas{}
+						polishStatus = domain.PolishDone
+						if cand := c.activeLLMCandidate(settings.LLM); strings.TrimSpace(cand.Provider) != "" {
+							llmProvider = cand.Provider
+						} else {
+							llmProvider = settings.LLM.Provider
+						}
+						sceneID = resolvedScene.ID
+						sceneName = resolvedScene.Name
+					}
+				}
+			case res.flushErr != nil:
+				polishStatus = domain.PolishFailed
+				polishMessage = domain.Message{Key: mapPolishErrorKey(res.flushErr)}
+			default:
+				polishStatus = domain.PolishDone
+				if res.driver != "" {
+					llmProvider = res.driver
+				} else {
+					llmProvider = settings.LLM.Provider
+				}
+				sceneID = resolvedScene.ID
+				sceneName = resolvedScene.Name
+			}
 		}
 	} else if settings.AutoPolish && llmAvailable {
 		resolved := c.resolvePolishStructured(procCtx, target, settings)

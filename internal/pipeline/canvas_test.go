@@ -487,7 +487,9 @@ func TestCanvasFinalTimeoutAfterLiveEdit(t *testing.T) {
 			return canvas.TurnMeta{}, nil
 		}}, nil
 	}
-	ctrl, sub, emit := canvasTestFixture(t, factory, nil, &fakeNative{}, nil, nil)
+	ctrl, sub, emit := canvasTestFixture(t, factory, nil, &fakeNative{}, nil, func(s *domain.Settings) {
+		s.DisablePolishFastPath = true
+	})
 	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
 		t.Fatal(err)
 	}
@@ -646,7 +648,7 @@ func TestLiveCanvasSkipNeverTriggersFallbackPolish(t *testing.T) {
 	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
 		t.Fatal(err)
 	}
-	emit("用户主动按空格跳过不能触发兜底")
+	emit("把前面删掉，用户主动按空格跳过不能触发兜底")
 	if err := ctrl.StopRecording(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -659,7 +661,7 @@ func TestLiveCanvasSkipNeverTriggersFallbackPolish(t *testing.T) {
 	if polishCalls.Load() != 0 {
 		t.Fatalf("expected zero fallback polish calls when skipped, got %d", polishCalls.Load())
 	}
-	if len(native.injections) != 1 || native.injections[0].Text != "用户主动按空格跳过不能触发兜底" {
+	if len(native.injections) != 1 || native.injections[0].Text != "把前面删掉，用户主动按空格跳过不能触发兜底" {
 		t.Fatalf("unexpected skipped text: %+v", native.injections)
 	}
 	page, err := ctrl.SearchHistory(t.Context(), domain.HistoryQuery{})
@@ -767,5 +769,250 @@ func TestLiveCanvasFallbackPolishFailureMarksFailedAndDeliversText(t *testing.T)
 	entry := page.Entries[0]
 	if entry.PolishStatus != domain.PolishFailed || entry.PolishMessage.Key != "history.polishReason.timeout" {
 		t.Fatalf("expected PolishFailed timeout, got %+v", entry)
+	}
+}
+
+func TestLiveCanvasReleaseRouting_NonSelfEditDirectPolishVsSelfEditCanvas(t *testing.T) {
+	t.Run("non-self-edit long utterance skips Canvas final and routes straight to pure-text polish", func(t *testing.T) {
+		var finalCanvasTurns atomic.Int32
+		var polishCalls atomic.Int32
+		var seenPolishText string
+
+		factory := func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+			return &fakeCanvasDriverSession{
+				name: "codex",
+				runTurn: func(ctx context.Context, turn canvas.DeltaTurn, tool canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+					if turn.Final {
+						finalCanvasTurns.Add(1)
+					}
+					revised := "实时字幕：" + turn.Segments[0].RawText
+					args, _ := json.Marshal(map[string]any{"ops": []canvas.PatchOp{{
+						Op:          "replace",
+						SegID:       turn.Segments[0].ID,
+						DisplayText: &revised,
+						Kind:        "polish",
+					}}})
+					tool(ctx, "subtitle_patch", args)
+					return canvas.TurnMeta{Driver: "codex"}, nil
+				},
+			}, nil
+		}
+		formatted := "把现在这个自建逻辑改成备选方案。\n\n恢复之前直接使用官方 SDK 的版本。"
+		client := &fakePolishClient{
+			polish: func(_ context.Context, req domain.PolishRequest) (string, error) {
+				polishCalls.Add(1)
+				seenPolishText = req.Text
+				return formatted, nil
+			},
+		}
+		native := &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Herdr", BundleID: "dev.herdr.app"}}
+		ctrl, sub, emit := canvasTestFixture(t, factory, nil, native, client, func(s *domain.Settings) {
+			s.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost:1234/v1", Model: "gpt-fast"}
+		})
+
+		// Real-world engineering dictation containing "改成" in normal requirement context (NOT a spoken self-edit!).
+		raw := "把现在这个自建逻辑改成备选方案，可能不会上线，但可以保留用于简单对比。现在需要找回之前那一版，直接使用官方 SDK。"
+		if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+			t.Fatal(err)
+		}
+		emit(raw)
+		time.Sleep(70 * time.Millisecond)
+		if err := ctrl.StopRecording(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		awaitPhase(t, sub, domain.CapsuleSuccess)
+
+		if finalCanvasTurns.Load() != 0 {
+			t.Fatalf("expected Canvas final turn skipped for non-self-edit, got %d", finalCanvasTurns.Load())
+		}
+		if polishCalls.Load() != 1 || seenPolishText != raw {
+			t.Fatalf("expected direct pure-text polish with raw text, calls=%d text=%q", polishCalls.Load(), seenPolishText)
+		}
+		if len(native.injections) != 1 || native.injections[0].Text != formatted {
+			t.Fatalf("unexpected injected text: %+v", native.injections)
+		}
+	})
+
+	t.Run("tail self-edit command routes to Canvas final instead of skipping", func(t *testing.T) {
+		var finalCanvasTurns atomic.Int32
+		var polishCalls atomic.Int32
+
+		factory := func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+			return &fakeCanvasDriverSession{
+				name: "codex",
+				runTurn: func(ctx context.Context, turn canvas.DeltaTurn, tool canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+					if turn.Final {
+						finalCanvasTurns.Add(1)
+					}
+					revised := "只保留最终内容。"
+					ops := []canvas.PatchOp{{
+						Op:          "replace",
+						SegID:       turn.Segments[0].ID,
+						DisplayText: &revised,
+						Kind:        "self_edit",
+					}}
+					for _, seg := range turn.Segments[1:] {
+						ops = append(ops, canvas.PatchOp{Op: "delete", SegID: seg.ID})
+					}
+					args, _ := json.Marshal(map[string]any{"ops": ops})
+					tool(ctx, "subtitle_patch", args)
+					return canvas.TurnMeta{Driver: "codex"}, nil
+				},
+			}, nil
+		}
+		client := &fakePolishClient{
+			polish: func(_ context.Context, req domain.PolishRequest) (string, error) {
+				polishCalls.Add(1)
+				return "SHOULD_NOT_BYPASS_CANVAS", nil
+			},
+		}
+		native := &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Herdr"}}
+		ctrl, sub, emit := canvasTestFixture(t, factory, nil, native, client, func(s *domain.Settings) {
+			s.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost:1234/v1", Model: "gpt-fast"}
+		})
+
+		if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+			t.Fatal(err)
+		}
+		emit("先测试一段废话，把前面那句删掉，只保留最终内容。")
+		if err := ctrl.StopRecording(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		awaitPhase(t, sub, domain.CapsuleSuccess)
+
+		if finalCanvasTurns.Load() != 1 {
+			t.Fatalf("expected Canvas final turn to run for tail self-edit, got %d", finalCanvasTurns.Load())
+		}
+		if polishCalls.Load() != 0 {
+			t.Fatalf("expected 0 direct polish calls when Canvas final succeeded, got %d", polishCalls.Load())
+		}
+		if len(native.injections) != 1 || native.injections[0].Text != "只保留最终内容。" {
+			t.Fatalf("unexpected injected text: %+v", native.injections)
+		}
+	})
+}
+
+func TestLiveCanvasZeroLatencyShortCommit(t *testing.T) {
+	liveDone := make(chan struct{}, 2)
+	var finalCanvasTurns atomic.Int32
+	var polishCalls atomic.Int32
+
+	factory := func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+		return &fakeCanvasDriverSession{
+			name: "codex",
+			runTurn: func(ctx context.Context, turn canvas.DeltaTurn, tool canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+				if turn.Final {
+					finalCanvasTurns.Add(1)
+				}
+				revised := "检查一下 SDK 状态。"
+				args, _ := json.Marshal(map[string]any{"ops": []canvas.PatchOp{{
+					Op:          "replace",
+					SegID:       turn.Segments[0].ID,
+					DisplayText: &revised,
+					Kind:        "term_fix",
+				}}})
+				if _, ok := tool(ctx, "subtitle_patch", args); ok && !turn.Final {
+					select {
+					case liveDone <- struct{}{}:
+					default:
+					}
+				}
+				return canvas.TurnMeta{Driver: "codex"}, nil
+			},
+		}, nil
+	}
+	client := &fakePolishClient{
+		polish: func(_ context.Context, req domain.PolishRequest) (string, error) {
+			polishCalls.Add(1)
+			return "POLISHED:" + req.Text, nil
+		},
+	}
+	native := &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Herdr"}}
+	ctrl, sub, emit := canvasTestFixture(t, factory, nil, native, client, func(s *domain.Settings) {
+		s.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost:1234/v1", Model: "gpt-fast"}
+	})
+
+	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	emit("检查一下 s d k 状态。")
+	awaitValue(t, liveDone)
+	if err := ctrl.StopRecording(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	awaitPhase(t, sub, domain.CapsuleSuccess)
+
+	if finalCanvasTurns.Load() != 0 || polishCalls.Load() != 0 {
+		t.Fatalf("expected 0ms direct commit with zero final Canvas and zero polish calls, got canvas=%d polish=%d", finalCanvasTurns.Load(), polishCalls.Load())
+	}
+	if len(native.injections) != 1 || native.injections[0].Text != "检查一下 SDK 状态。" {
+		t.Fatalf("unexpected injected text: %+v", native.injections)
+	}
+}
+
+func TestVocabOnDemandRecallAndCanvasNoDuplication(t *testing.T) {
+	vocab, err := stt.OpenVocabulary(filepath.Join(t.TempDir(), "vocab.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Populate > 50 long words and > 30 long corrections so core floor saturates rune budget
+	// and target terms sort past the compact core floor.
+	for i := range 35 {
+		word := string(rune('A'+i%26)) + "aaLongCoreTerm" + string(rune('0'+i%10)) + string(rune('a'+i/10))
+		if err := vocab.SetWord(word, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 25 {
+		from := "aa长纠错原词" + string(rune('a'+i))
+		to := "aa长纠错正词" + string(rune('a'+i))
+		if err := vocab.SetCorrection(from, to, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Late-alphabetical targets outside the Top-25/Top-20 core floor.
+	for _, w := range []string{"SDK", "Mypeless", "空中云汇", "合养宠物", "JSBridge"} {
+		if err := vocab.SetWord(w, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := vocab.SetCorrection("g s bridge", "JSBridge", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := vocab.SetCorrection("软加载", "懒加载", true); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Spaced acronym "s d k" recalls "SDK"; alias/correction "g s bridge" recalls "JSBridge";
+	//    CJK homophone bigram "空中云会" recalls "空中云汇"; "合养宠物" and "软加载" recalled on demand.
+	recalled := RecallPolishGlossary(vocab, "帮我看看 s d k 还有 g s bridge 在空中云会上的合养宠物和软加载问题")
+	for _, want := range []string{"SDK", "g s bridge→JSBridge", "空中云汇", "合养宠物", "软加载→懒加载"} {
+		if !strings.Contains(recalled, want) {
+			t.Fatalf("expected on-demand recall of %q in:\n%s", want, recalled)
+		}
+	}
+
+	// 2. Short ASCII acronym boundary check: "said" must NOT falsely match "AI".
+	if recallMatchesText("he said hello", "hesaidhello", "AI") {
+		t.Fatal("said must not falsely match AI")
+	}
+	if !recallMatchesText("use s d k now", "usesdknow", "SDK") {
+		t.Fatal("spaced 's d k' should match SDK")
+	}
+
+	// 3. Canvas prompt caps vocab words <= 40, corrections <= 25, and never duplicates between ScenePrompt and VocabWords.
+	ctrl := NewController(Deps{Vocabulary: vocab})
+	in, matcher := ctrl.toolPromptInput(domain.ActiveAppContext{AppName: "Herdr"}, domain.DefaultSettings())
+	if len(in.VocabWords) > canvasCoreTermsLimit {
+		t.Fatalf("expected canvas vocabWords capped at %d, got %d", canvasCoreTermsLimit, len(in.VocabWords))
+	}
+	// Local matcher still holds the full vocabulary for deterministic highlighting.
+	if len(matcher.Words()) < 40 {
+		t.Fatalf("expected full VocabMatcher preserved locally, got %d words", len(matcher.Words()))
+	}
+	for _, w := range in.VocabWords {
+		if strings.Contains(in.ScenePrompt, "→"+w) {
+			t.Fatalf("word %q duplicated between ScenePrompt corrections and VocabWords", w)
+		}
 	}
 }

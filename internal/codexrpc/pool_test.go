@@ -268,7 +268,7 @@ func TestHelperFakeCodexRPC(t *testing.T) {
 					},
 				})
 
-			case "early_exit_settles":
+			case "early_exit_settles", "early_exit_slow_settles":
 				turnID := fmt.Sprintf("turn-%d", turnSeq)
 				if turnSeq == 1 {
 					write(map[string]any{
@@ -384,8 +384,11 @@ func TestHelperFakeCodexRPC(t *testing.T) {
 			turnID, _ := params["turnId"].(string)
 			hasID := id != nil
 			recordEvent(fmt.Sprintf("turn_interrupt id=%t threadId=%s turnId=%s", hasID, tid, turnID))
-			if mode == "early_exit_settles" || mode == "interrupt_settles" {
+			if mode == "early_exit_settles" || mode == "early_exit_slow_settles" || mode == "interrupt_settles" {
 				if hasID && tid != "" && turnID != "" {
+					if mode == "early_exit_slow_settles" {
+						time.Sleep(280 * time.Millisecond)
+					}
 					write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
 					write(map[string]any{
 						"jsonrpc": "2.0",
@@ -918,5 +921,36 @@ func TestFormatModelDisplayNameStripsVendorPrefix(t *testing.T) {
 		if got := FormatModelDisplayName(tc.id, tc.displayName); got != tc.want {
 			t.Errorf("FormatModelDisplayName(%q, %q) = %q, want %q", tc.id, tc.displayName, got, tc.want)
 		}
+	}
+}
+
+func TestEarlyExitSettlesWithinExtendedGrace(t *testing.T) {
+	pool, _ := newFakePool(t, "early_exit_slow_settles")
+	defer pool.Close()
+
+	th, err := pool.OpenThread(t.Context(), ThreadInit{Tools: []ToolSpec{}})
+	if err != nil {
+		t.Fatalf("OpenThread failed: %v", err)
+	}
+	defer th.Close()
+
+	res, err := th.RunToolTurn(t.Context(), ToolTurnOptions{
+		Input:       "live",
+		RejectDirty: true,
+		EarlyExit:   func(string, json.RawMessage) bool { return true },
+	}, func(context.Context, string, json.RawMessage) (json.RawMessage, bool) {
+		return json.RawMessage(`{"ok":true}`), true
+	})
+	if err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+	if !res.EarlyExit {
+		t.Fatalf("expected EarlyExit=true, got %+v", res)
+	}
+	if th.Dirty() || !th.Healthy() {
+		t.Fatalf("expected clean healthy warm thread when turn/completed arrives at 280ms (<500ms earlyExitSettleGrace), dirty=%v healthy=%v", th.Dirty(), th.Healthy())
+	}
+	if _, err := th.RunToolTurn(t.Context(), ToolTurnOptions{Input: "next", RejectDirty: true}, nil); err != nil {
+		t.Fatalf("expected warm thread reuse on turn 2, got %v", err)
 	}
 }

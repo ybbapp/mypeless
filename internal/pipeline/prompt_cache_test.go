@@ -136,8 +136,11 @@ func TestPipelinePromptCachePrefixInvariance(t *testing.T) {
 	sys3, _ := scenes.BuildPolishPrompt(req3)
 	sys4, usr4 := scenes.BuildPolishPrompt(req4)
 
-	if tokens := scenes.EstimateTokens(sys1); tokens < 1024 {
-		t.Fatalf("system prompt estimated tokens = %d (< 1024)", tokens)
+	if tokens := scenes.EstimateTokens(sys1); tokens < 150 || tokens > 1100 {
+		t.Fatalf("slim single-scene system prompt estimated tokens = %d, want [150, 1100]", tokens)
+	}
+	if strings.Contains(sys1, "自然口语回复") || strings.Contains(sys1, "executive writing assistant") {
+		t.Fatalf("inactive scenes leaked into sys1:\n%s", sys1)
 	}
 	for idx, s := range []string{sys3, sys4} {
 		if s != sys1 {

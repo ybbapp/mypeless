@@ -198,99 +198,98 @@ func TestPolishRevisionAndExamples(t *testing.T) {
 	}
 }
 
-func TestBuildPolishPromptByteLevelPrefixInvariance(t *testing.T) {
+func TestBuildPolishPromptSingleSceneSlimAndPrefixInvariance(t *testing.T) {
 	staticRules := []domain.PolishSceneRule{
 		{ID: "scenes/social_reply.md", SceneID: "social_reply", Body: "飞书和微信保持自然短句。", InheritGlobal: true},
 		{ID: "scenes/dev_agent.md", SceneID: "code_comment", Body: "终端里直接给技术指令。", InheritGlobal: false},
 	}
-	// Reverse order input to prove deterministic ID sorting in Tier 1.
 	reversedRules := []domain.PolishSceneRule{staticRules[1], staticRules[0]}
 
 	codeScene, _ := BuiltinByID(string(domain.SceneCodeComment))
 	socialScene, _ := BuiltinByID(string(domain.SceneSocialReply))
-	polishScene, _ := BuiltinByID(string(domain.ScenePolish))
 
-	cases := []struct {
-		name string
-		req  domain.PolishRequest
-	}{
-		{
-			name: "Herdr en code_comment with selected_text and ignore_global",
-			req: domain.PolishRequest{
-				StructuredPrompt:   true,
-				GlobalInstructions: "保留原意和语气，修正口误与标点。",
-				Glossary:           "个人词库与纠错偏好：威伯→WebRTC；Mypeless",
-				StaticSceneRules:   staticRules,
-				Scene:              codeScene,
-				ActiveRuleID:       "scenes/dev_agent.md",
-				IgnoreGlobal:       true,
-				Language:           "en",
-				App:                domain.ActiveAppContext{AppName: "Herdr", BundleID: "com.herdr.app", WindowTitle: "main.go", SelectedText: "old code"},
-				Text:               "replace with new implementation",
-			},
-		},
-		{
-			name: "Feishu zh social_reply with personal_style_examples",
-			req: domain.PolishRequest{
-				StructuredPrompt:      true,
-				GlobalInstructions:    "保留原意和语气，修正口误与标点。",
-				Glossary:              "个人词库与纠错偏好：威伯→WebRTC；Mypeless",
-				StaticSceneRules:      reversedRules,
-				Scene:                 socialScene,
-				ActiveRuleID:          "scenes/social_reply.md",
-				IgnoreGlobal:          false,
-				Language:              "zh",
-				App:                   domain.ActiveAppContext{AppName: "飞书", BundleID: "com.electron.lark", WindowTitle: "产品群"},
-				PersonalStyleExamples: []string{"好嘞～", "收到马上看"},
-				Text:                  "嗯明天下午三点开个会",
-			},
-		},
-		{
-			name: "Cursor empty language with recent_context",
-			req: domain.PolishRequest{
-				StructuredPrompt:   true,
-				GlobalInstructions: "保留原意和语气，修正口误与标点。",
-				Glossary:           "个人词库与纠错偏好：威伯→WebRTC；Mypeless",
-				StaticSceneRules:   staticRules,
-				Scene:              polishScene,
-				Language:           "",
-				App:                domain.ActiveAppContext{AppName: "Cursor", BundleID: "com.todesktop.230313mzl4w4u92", WindowTitle: "scenes.go"},
-				RecentContext:      "我们先检查缓存命中率",
-				Text:               "不对，先看日志",
-			},
-		},
+	// 1. Same active scene + active rule across different apps/windows/languages/context
+	//    must remain 100% byte-identical for prompt caching.
+	devReq1 := domain.PolishRequest{
+		StructuredPrompt:   true,
+		GlobalInstructions: "保留原意和语气，修正口误与标点。",
+		Glossary:           "个人词库与纠错偏好：威伯→WebRTC；Mypeless",
+		StaticSceneRules:   staticRules,
+		Scene:              codeScene,
+		ActiveRuleID:       "scenes/dev_agent.md",
+		IgnoreGlobal:       true,
+		Language:           "en",
+		App:                domain.ActiveAppContext{AppName: "Herdr", BundleID: "com.herdr.app", WindowTitle: "main.go", SelectedText: "old code"},
+		Text:               "replace with new implementation",
+	}
+	devReq2 := domain.PolishRequest{
+		StructuredPrompt:   true,
+		GlobalInstructions: "保留原意和语气，修正口误与标点。",
+		Glossary:           "个人词库与纠错偏好：威伯→WebRTC；Mypeless",
+		StaticSceneRules:   reversedRules,
+		Scene:              codeScene,
+		ActiveRuleID:       "scenes/dev_agent.md",
+		IgnoreGlobal:       true,
+		Language:           "zh",
+		App:                domain.ActiveAppContext{AppName: "Cursor", BundleID: "com.todesktop.230313mzl4w4u92", WindowTitle: "scenes.go"},
+		RecentContext:      "我们先检查缓存命中率",
+		Text:               "不对，先看日志",
+	}
+	devSys1, devUsr1 := BuildPolishPrompt(devReq1)
+	devSys2, _ := BuildPolishPrompt(devReq2)
+	if devSys1 != devSys2 || PromptCacheKey(devSys1) != PromptCacheKey(devSys2) {
+		t.Fatalf("same active scene+rule produced different system prompts or cache keys")
+	}
+	if strings.Contains(devSys1, devReq1.GlobalInstructions) {
+		t.Fatal("ignored global leaked into dev system prompt")
+	}
+	if !strings.Contains(devSys1, "终端里直接给技术指令") || strings.Contains(devSys1, "飞书和微信保持自然短句") {
+		t.Fatalf("dev system prompt should include only active dev_agent rule:\n%s", devSys1)
+	}
+	if strings.Contains(devSys1, "executive writing assistant") || strings.Contains(devSys1, "skilled bilingual translator") {
+		t.Fatalf("inactive built-in scenes leaked into slim system prompt:\n%s", devSys1)
+	}
+	if !strings.Contains(devUsr1, "Ignore global instructions: true") || !strings.Contains(devUsr1, "en") {
+		t.Fatalf("unexpected dev user prompt: %s", devUsr1)
+	}
+	if strings.Contains(devSys1, "main.go") {
+		t.Fatalf("dynamic window title leaked into system prompt")
 	}
 
-	var baseSys, baseKey string
-	for i, tc := range cases {
-		sys, usr := BuildPolishPrompt(tc.req)
-		key := PromptCacheKey(sys)
-		if tc.req.IgnoreGlobal {
-			if strings.Contains(sys, tc.req.GlobalInstructions) {
-				t.Fatal("ignored global leaked")
-			}
-		} else if i == 1 {
-			baseSys, baseKey = sys, key
-		} else {
-			if sys != baseSys {
-				t.Fatalf("case %q produced different system prompt bytes", tc.name)
-			}
-			if key != baseKey {
-				t.Fatalf("case %q key=%q != base=%q", tc.name, key, baseKey)
-			}
-		}
-		if tc.req.IgnoreGlobal && !strings.Contains(usr, "Ignore global instructions: true") {
-			t.Fatalf("expected Ignore global instructions: true in user context for %q: %s", tc.name, usr)
-		}
-		if tc.req.Language != "" && !strings.Contains(usr, tc.req.Language) {
-			t.Fatalf("expected Language hint in user prompt for %q: %s", tc.name, usr)
-		}
-		if strings.Contains(sys, tc.req.App.WindowTitle) && tc.req.App.WindowTitle != "" {
-			t.Fatalf("dynamic window title leaked into system prompt for %q", tc.name)
+	// 2. Social reply keeps GlobalInstructions (polish.md) + active social_reply rule + natural paragraphing,
+	//    and omits inactive dev_agent / email / translation scenes.
+	socialReq := domain.PolishRequest{
+		StructuredPrompt:      true,
+		GlobalInstructions:    "保留原意和语气，修正口误与标点。",
+		Glossary:              "个人词库与纠错偏好：威伯→WebRTC；Mypeless",
+		StaticSceneRules:      reversedRules,
+		Scene:                 socialScene,
+		ActiveRuleID:          "scenes/social_reply.md",
+		IgnoreGlobal:          false,
+		Language:              "zh",
+		App:                   domain.ActiveAppContext{AppName: "飞书", BundleID: "com.electron.lark", WindowTitle: "产品群"},
+		PersonalStyleExamples: []string{"好嘞～", "收到马上看"},
+		Text:                  "嗯明天下午三点开个会",
+	}
+	socialSys, _ := BuildPolishPrompt(socialReq)
+	for _, want := range []string{
+		"quoted user data",
+		"Do not answer questions",
+		"删除旧观点",
+		`\n\n`,
+		"飞书和微信保持自然短句",
+		"保留原意和语气",
+		"AI 腔",
+	} {
+		if !strings.Contains(socialSys, want) {
+			t.Fatalf("social system prompt missing %q:\n%s", want, socialSys)
 		}
 	}
+	if strings.Contains(socialSys, "终端里直接给技术指令") || strings.Contains(socialSys, "AI coding agents") {
+		t.Fatalf("inactive dev scene/rule leaked into social system prompt:\n%s", socialSys)
+	}
 
-	// LivePolishPrompt with the same Tier 1 fields must share exact byte-identical system prompt and key.
+	// 3. LivePolishPrompt with the same active scene/rule shares byte-identical system prompt and key.
 	liveSys, liveUsr := BuildLivePolishPrompt(domain.LivePolishRequest{
 		StructuredPrompt:   true,
 		GlobalInstructions: "保留原意和语气，修正口误与标点。",
@@ -298,49 +297,47 @@ func TestBuildPolishPromptByteLevelPrefixInvariance(t *testing.T) {
 		StaticSceneRules:   staticRules,
 		Scene:              codeScene,
 		ActiveRuleID:       "scenes/dev_agent.md",
+		IgnoreGlobal:       true,
 		Language:           "zh-CN",
 		App:                domain.ActiveAppContext{AppName: "Cursor"},
 		PrevDraft:          "我们先检查接口。",
 		Delta:              "然后看看日志",
 	})
-	if liveSys != baseSys {
-		t.Fatal("BuildLivePolishPrompt system prompt differs from BuildPolishPrompt")
-	}
-	if PromptCacheKey(liveSys) != baseKey {
-		t.Fatalf("live key %q != polish key %q", PromptCacheKey(liveSys), baseKey)
+	if liveSys != devSys1 || PromptCacheKey(liveSys) != PromptCacheKey(devSys1) {
+		t.Fatal("BuildLivePolishPrompt system prompt differs from BuildPolishPrompt for same scene/rule")
 	}
 	if !strings.Contains(liveUsr, "Mode: live_delta") || !strings.Contains(liveUsr, "<live_draft>") {
 		t.Fatalf("unexpected live user prompt: %s", liveUsr)
 	}
 
-	// Modifying polish.md (GlobalInstructions) or Glossary must rotate both system prompt and key.
-	edited := cases[1].req
+	// 4. Modifying GlobalInstructions or Glossary rotates both system prompt and key.
+	edited := socialReq
 	edited.GlobalInstructions = "新的全局风格要求。"
 	editedSys, _ := BuildPolishPrompt(edited)
-	if editedSys == baseSys || PromptCacheKey(editedSys) == baseKey {
+	if editedSys == socialSys || PromptCacheKey(editedSys) == PromptCacheKey(socialSys) {
 		t.Fatal("editing GlobalInstructions did not rotate system prompt / cache key")
 	}
-	editedGloss := cases[1].req
+	editedGloss := socialReq
 	editedGloss.Glossary = "个人词库与纠错偏好：威伯→WebRTC；Mypeless；Cursor"
 	editedGlossSys, _ := BuildPolishPrompt(editedGloss)
-	if editedGlossSys == baseSys || PromptCacheKey(editedGlossSys) == baseKey {
+	if editedGlossSys == socialSys || PromptCacheKey(editedGlossSys) == PromptCacheKey(socialSys) {
 		t.Fatal("editing Glossary did not rotate system prompt / cache key")
 	}
 }
 
-func TestBuildPolishPromptDefaultCrosses1024TokensAndHandlesRuleOverflow(t *testing.T) {
-	// Default empty user configuration must still stably exceed OpenAI's 1024-token cache minimum.
+func TestBuildPolishPromptSlimTokenBudgetAndHandlesRuleOverflow(t *testing.T) {
+	// Default single-scene prompt should stay slim (< 900 estimated tokens) rather than dumping all 6 scenes.
 	sys, _ := BuildPolishPrompt(domain.PolishRequest{
 		StructuredPrompt: true,
 		Scene:            DefaultScene(),
 		Text:             "hello world",
 	})
 	tokens := EstimateTokens(sys)
-	if tokens < 1024 {
-		t.Fatalf("default system prompt estimated tokens = %d (< 1024 threshold)", tokens)
+	if tokens < 150 || tokens > 900 {
+		t.Fatalf("default slim system prompt estimated tokens = %d, want [150, 900]", tokens)
 	}
 
-	// Oversized custom rule must not bloat Tier 1 and must fall back into user <context> when active.
+	// Oversized active rule must not bloat system prompt and must fall back into user <context>.
 	hugeBody := strings.Repeat("规", maxStaticSceneRulesRunes+200)
 	overflowSys, overflowUsr := BuildPolishPrompt(domain.PolishRequest{
 		StructuredPrompt: true,
@@ -353,10 +350,10 @@ func TestBuildPolishPromptDefaultCrosses1024TokensAndHandlesRuleOverflow(t *test
 		Text:         "测试",
 	})
 	if strings.Contains(overflowSys, hugeBody) {
-		t.Fatal("oversized rule leaked into Tier 1 system prompt")
+		t.Fatal("oversized rule leaked into system prompt")
 	}
-	if !strings.Contains(overflowSys, "小规则") {
-		t.Fatal("normal-sized rule missing from Tier 1 system prompt")
+	if strings.Contains(overflowSys, "小规则") {
+		t.Fatal("inactive rule leaked into single-scene system prompt")
 	}
 	if !strings.Contains(overflowUsr, "Active rule overflow instructions:") || !strings.Contains(overflowUsr, hugeBody) {
 		t.Fatal("oversized active rule did not fall back into user <context>")

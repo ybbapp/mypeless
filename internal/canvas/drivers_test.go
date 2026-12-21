@@ -278,8 +278,11 @@ func TestCodexDriverHandshakeToolCallAndReuse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunTurn failed: %v", err)
 	}
-	if meta.Driver != "codex" || meta.InputTokens != 100 || meta.CachedTokens != 80 || meta.OutputTokens != 20 {
+	if meta.Driver != "codex" || !meta.EarlyExit || meta.InputTokens != 100 || meta.CachedTokens != 80 || meta.OutputTokens != 20 {
 		t.Fatalf("unexpected TurnMeta: %+v", meta)
+	}
+	if sess1.Dirty() || !sess1.Healthy() {
+		t.Fatalf("expected clean healthy thread after live early exit, dirty=%v healthy=%v", sess1.Dirty(), sess1.Healthy())
 	}
 	if len(usageCalls) != 1 || usageCalls[0].Provider != "codex" {
 		t.Fatalf("expected codex usage emission, got %+v", usageCalls)
@@ -302,6 +305,125 @@ func TestCodexDriverHandshakeToolCallAndReuse(t *testing.T) {
 	if sess2.ThreadID() == sess1.ThreadID() {
 		t.Fatalf("expected new ephemeral thread ID per session, both were %q", sess2.ThreadID())
 	}
+}
+
+func TestDefaultToolsSingleSlimContract(t *testing.T) {
+	tools := DefaultTools()
+	if len(tools) != 1 {
+		t.Fatalf("expected exactly 1 slim tool in DefaultTools(), got %d: %+v", len(tools), tools)
+	}
+	if tools[0].Name != "subtitle_patch" {
+		t.Fatalf("expected subtitle_patch, got %q", tools[0].Name)
+	}
+	schema := string(tools[0].InputSchema)
+	for _, forbidden := range []string{`"reason"`, `"terms"`, `subtitle_status`, `subtitle_read`} {
+		if strings.Contains(schema, forbidden) {
+			t.Fatalf("slim subtitle_patch schema should omit %s: %s", forbidden, schema)
+		}
+	}
+	inst := BaseInstructions()
+	for _, forbidden := range []string{"subtitle_status", "subtitle_read", "terms[]"} {
+		if strings.Contains(inst, forbidden) {
+			t.Fatalf("slim BaseInstructions should not mention %s:\n%s", forbidden, inst)
+		}
+	}
+
+	// PatchOp remains backward-compatible if legacy callers/tests pass reason or terms.
+	var op PatchOp
+	raw := `{"seg_id":"s1","op":"replace","display_text":"SDK 测试","kind":"term_fix","reason":"兼容测试","terms":[{"text":"SDK","kind":"term","source":"vocab"}]}`
+	if err := json.Unmarshal([]byte(raw), &op); err != nil {
+		t.Fatalf("legacy PatchOp unmarshal failed: %v", err)
+	}
+	if op.Reason != "兼容测试" || len(op.Terms) != 1 || op.Terms[0].Text != "SDK" {
+		t.Fatalf("unexpected legacy PatchOp: %+v", op)
+	}
+}
+
+func TestCodexDriverLiveEarlyExit(t *testing.T) {
+	t.Run("live turn exits early immediately after clean subtitle_patch", func(t *testing.T) {
+		pool := newFakeCodexPool(t, "early_exit")
+		defer pool.Close()
+
+		sess, err := OpenCodexSession(t.Context(), pool, SessionInit{
+			SessionID:             "live-early",
+			BaseInstructions:      BaseInstructions(),
+			DeveloperInstructions: DeveloperInstructions(PromptInput{}),
+			Tools:                 DefaultTools(),
+		})
+		if err != nil {
+			t.Fatalf("OpenSession failed: %v", err)
+		}
+		defer sess.Close()
+
+		doc := NewSubtitleDocument("live-early", nil)
+		s1 := doc.AddDraft("原始实时句", false)
+		exec := NewToolExecutor(doc, "codex")
+		exec.WithBatch(doc.Epoch(), []string{s1.ID})
+
+		start := time.Now()
+		meta, err := sess.RunTurn(t.Context(), DeltaTurn{
+			Epoch:      doc.Epoch(),
+			DocVersion: doc.DocVersion(),
+			Final:      false,
+			Segments:   []domain.SubtitleSegment{s1},
+		}, exec.Execute)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("RunTurn live failed: %v", err)
+		}
+		if !meta.EarlyExit {
+			t.Fatalf("expected EarlyExit=true on live (Final=false) turn")
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("expected early exit before 5s delayed turn/completed, took %v", elapsed)
+		}
+		if got, _ := doc.Segment(s1.ID); got.DisplayText != "Codex 校准完成" {
+			t.Fatalf("expected updated live text, got %q", got.DisplayText)
+		}
+	})
+
+	t.Run("live turn with revision_conflict retries before EarlyExit", func(t *testing.T) {
+		pool := newFakeCodexPool(t, "early_exit_conflict_retry")
+		defer pool.Close()
+
+		sess, err := OpenCodexSession(t.Context(), pool, SessionInit{
+			SessionID:             "live-conflict",
+			BaseInstructions:      BaseInstructions(),
+			DeveloperInstructions: DeveloperInstructions(PromptInput{}),
+			Tools:                 DefaultTools(),
+		})
+		if err != nil {
+			t.Fatalf("OpenSession failed: %v", err)
+		}
+		defer sess.Close()
+
+		doc := NewSubtitleDocument("live-conflict", nil)
+		s1 := doc.AddDraft("原始实时冲突句", false)
+		exec := NewToolExecutor(doc, "codex")
+		exec.WithBatch(doc.Epoch(), []string{s1.ID})
+
+		var patchCalls atomic.Int32
+		meta, err := sess.RunTurn(t.Context(), DeltaTurn{
+			Epoch:      doc.Epoch(),
+			DocVersion: doc.DocVersion(),
+			Final:      false,
+			Segments:   []domain.SubtitleSegment{s1},
+		}, func(ctx context.Context, tool string, args json.RawMessage) (json.RawMessage, bool) {
+			if tool == "subtitle_patch" {
+				patchCalls.Add(1)
+			}
+			return exec.Execute(ctx, tool, args)
+		})
+		if err != nil {
+			t.Fatalf("RunTurn live retry failed: %v", err)
+		}
+		if patchCalls.Load() != 2 || !meta.EarlyExit {
+			t.Fatalf("expected 2 patch calls with EarlyExit=true, got calls=%d early=%v", patchCalls.Load(), meta.EarlyExit)
+		}
+		if got, _ := doc.Segment(s1.ID); got.DisplayText != "冲突重试成功" {
+			t.Fatalf("expected retried live text, got %q", got.DisplayText)
+		}
+	})
 }
 
 func TestCodexDriverFinalEarlyExit(t *testing.T) {
