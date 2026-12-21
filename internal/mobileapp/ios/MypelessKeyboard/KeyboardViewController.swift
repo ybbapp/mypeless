@@ -275,7 +275,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var clipChangeCount: Int?
     private var lastProbedClipCount: Int?
     private var cachedClipPreviewText: String?
+    private var clipDetectedPatterns: InputFieldProfile.ClipboardPatterns?
     private let dismissedClipDefaultsKey = "mypeless.ime.dismissedClipChangeCount"
+
+    // Smart input field profile & AutoFill quick-switch state
+    private var fieldProfile = InputFieldProfile()
+    private var autofillDismissedInDocument = false
 
     // Layout constraints
     private var keyboardHeight: NSLayoutConstraint!
@@ -307,6 +312,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         topStrip.onToggleVoiceHosts = { [weak self] in self?.toggleDrawerInVoice() }
         topStrip.onPasteClipboard = { [weak self] in self?.pasteFromTopStrip() }
         topStrip.onDismissClipboard = { [weak self] in self?.dismissClipboard() }
+        topStrip.onSwitchForAutofill = { [weak self] in self?.switchToSystemKeyboardForAutofill() }
+        topStrip.onDismissAutofill = { [weak self] in self?.dismissAutofillPrompt() }
         topStrip.onReturnFromSuggestions = { [weak self] in self?.returnToIdleToolbar() }
         topStrip.candidateBar.send = { [weak self] event in self?.handle(event) }
         topStrip.candidateBar.onToggleExpand = { [weak self] in self?.toggleCandidateExpanded() }
@@ -547,8 +554,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         feedbackMessage = nil
 
         grid.prepareHaptics()
-        resetTyping()
-        grid.reset()
+        resetTyping(newField: true)
+        grid.reset(preferredLayout: fieldProfile.preferredLayout)
 
         let shared = hasFullAccess
         Task { [worker] in await worker.refreshPacks(shared: shared) }
@@ -581,6 +588,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        let latestProfile = InputFieldProfile(proxy: textDocumentProxy)
+        if latestProfile != fieldProfile {
+            applyFieldProfile(forceReset: true)
+            grid.show(session)
+            syncTopStripMode()
+        }
         grid.refresh()
         receive()
     }
@@ -609,6 +622,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         choice = nil
         hosts = []
         lastProbedClipCount = nil
+        autofillDismissedInDocument = false
         clearClipboardDisplay()
         super.viewWillDisappear(animated)
     }
@@ -678,11 +692,38 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         expandedFetched = false
     }
 
-    private func resetTyping() {
+    private func applyFieldProfile(forceReset: Bool) {
+        let next = InputFieldProfile(proxy: textDocumentProxy)
+        let profileChanged = next != fieldProfile
+        let autofillChanged = next.autofill != fieldProfile.autofill
+        fieldProfile = next
+
+        if forceReset || autofillChanged {
+            autofillDismissedInDocument = false
+        }
+
+        session.setFieldForcesEnglish(next.forcesEnglish, resetManualOverride: forceReset || profileChanged)
+        topStrip.setAutofill(next.autofill)
+
+        if forceReset || profileChanged {
+            grid.applyPreferredLayout(next.preferredLayout)
+        }
+
+        if let patterns = clipDetectedPatterns, case .hint = clipState {
+            let updated: TopStripView.ClipboardDisplay = .hint(label: fieldProfile.clipboardHintLabel(for: patterns))
+            if clipState != updated {
+                clipState = updated
+                topStrip.setClipboard(updated)
+            }
+        }
+    }
+
+    private func resetTyping(newField: Bool = false) {
         cancelTyping()
         if candidateExpanded { setCandidateExpanded(false, animated: false) }
         _ = session.send(.reset)
         session.setSecure(secure)
+        applyFieldProfile(forceReset: newField)
         rememberDocument()
         lastLimitHit = false
         grid.show(session)
@@ -745,7 +786,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         guard visible, !showingVoice else { return }
         if event == .reset { resetTyping(); return }
         if !sameDocument {
-            resetTyping()
+            resetTyping(newField: true)
             switch event {
             case .pick, .pickCandidate: return
             default: break
@@ -822,13 +863,14 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         if grid.isTrackpadActive { return }
 
         let now = ProcessInfo.processInfo.systemUptime
-        if !sameDocument {
+        let latestProfile = InputFieldProfile(proxy: textDocumentProxy)
+        if !sameDocument || latestProfile != fieldProfile {
             if showingVoice { reject() }
-            resetTyping()
+            resetTyping(newField: true)
             probeClipboard()
         } else if now > selfEditUntil && (session.composing || !session.previous.isEmpty || candidateExpanded) {
             // External tap / cursor reposition in the host field
-            resetTyping()
+            resetTyping(newField: false)
         }
         guard phase == .idle, !showingVoice else { return }
         if now > selfEditUntil && !session.composing && !secure && hasFullAccess {
@@ -974,7 +1016,26 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             topStrip.setMode(.clipboard)
             return
         }
+        if let prompt = fieldProfile.autofill, !autofillDismissedInDocument && !drawerOpen {
+            topStrip.setAutofill(prompt)
+            topStrip.setMode(.autofill)
+            return
+        }
         topStrip.setMode(.idle)
+    }
+
+    private func switchToSystemKeyboardForAutofill() {
+        guard visible, !secure else { return }
+        UIDevice.current.playInputClick()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.55)
+        grid.suspend()
+        if session.composing { _ = session.send(.reset) }
+        advanceToNextInputMode()
+    }
+
+    private func dismissAutofillPrompt() {
+        autofillDismissedInDocument = true
+        syncTopStripMode()
     }
 
     private func returnToIdleToolbar() {
@@ -1013,6 +1074,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         clipState = .none
         clipChangeCount = nil
         cachedClipPreviewText = nil
+        clipDetectedPatterns = nil
         topStrip.setClipboard(.none)
     }
 
@@ -1055,6 +1117,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
         // Default mode (zero system paste alert on appear): native capsule + silent detectPatterns tag.
         cachedClipPreviewText = nil
+        clipDetectedPatterns = nil
         clipState = .hint(label: "粘贴剪贴板")
         topStrip.setClipboard(clipState)
         syncTopStripMode()
@@ -1068,19 +1131,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 guard let self, self.visible, !self.secure,
                       self.clipChangeCount == expectedCount,
                       case .hint = self.clipState else { return }
-                if case .success(let patterns) = result {
-                    let label: String
-                    if patterns.contains(\.probableWebURL) {
-                        label = "粘贴网址"
-                    } else if patterns.contains(\.emailAddresses) {
-                        label = "粘贴邮箱"
-                    } else if patterns.contains(\.phoneNumbers) {
-                        label = "粘贴号码"
-                    } else if patterns.contains(\.number) {
-                        label = "粘贴数字"
-                    } else {
-                        label = "粘贴剪贴板"
-                    }
+                if case .success(let detected) = result {
+                    let patterns = InputFieldProfile.clipboardPatterns(from: detected)
+                    self.clipDetectedPatterns = patterns
+                    let label = self.fieldProfile.clipboardHintLabel(for: patterns)
                     let next: TopStripView.ClipboardDisplay = .hint(label: label)
                     if self.clipState != next {
                         self.clipState = next

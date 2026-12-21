@@ -1,19 +1,28 @@
 import UIKit
 
-private enum KeyPage {
-    case letters, numbers, symbols
+private enum KeyPage: Equatable {
+    case letters
+    case numbers
+    case symbols
+    case numpad(InputFieldProfile.NumpadAccessory)
 
     var rows: [String] {
         switch self {
         case .letters: return ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
         case .numbers: return ["1234567890", "-/:;()$&@\"", ".,?!'"]
         case .symbols: return ["[]{}#%^*+=", "_\\|~<>€£¥•", "，。！？、“”：（）"]
+        case .numpad: return ["123", "456", "789"]
         }
+    }
+
+    var isNumpad: Bool {
+        if case .numpad = self { return true }
+        return false
     }
 }
 
 private enum KeyStroke: Equatable {
-    case type(String), shift, page(KeyPage), delete, globe, language, space, enter
+    case type(String), shift, page(KeyPage), phoneSymbols, delete, globe, language, space, enter
 
     var showsPopup: Bool {
         if case .type = self { return true }
@@ -76,6 +85,7 @@ private final class KeyCellView: UIView {
     func resetContent() {
         isPressed = false
         isEnabledCell = true
+        isAccessibilityElement = true
         titleLabel.attributedText = nil
         titleLabel.text = nil
         titleLabel.textColor = .label
@@ -285,6 +295,7 @@ final class KeyboardGrid: UIView {
     }
 
     var isLettersPage: Bool { page == .letters }
+    var isNumpadPage: Bool { page.isNumpad }
 
     func show(_ session: PinyinSession) {
         let changed = chinese != session.enabled || secure != session.secure
@@ -299,6 +310,21 @@ final class KeyboardGrid: UIView {
         if changed || composingChanged {
             updateReturnKey()
         }
+    }
+
+    func applyPreferredLayout(_ layout: InputFieldProfile.PreferredLayout) {
+        let target: KeyPage
+        switch layout {
+        case .letters: target = .letters
+        case .numbers: target = .numbers
+        case .numpad(let accessory): target = .numpad(accessory)
+        }
+        guard page != target || rows.isEmpty else { return }
+        cancelAllTouches()
+        lastShift = 0
+        shift = .off
+        page = target
+        configureLayout()
     }
 
     func suspend() {
@@ -328,11 +354,15 @@ final class KeyboardGrid: UIView {
         updateReturnKey()
     }
 
-    func reset() {
+    func reset(preferredLayout: InputFieldProfile.PreferredLayout = .letters) {
         cancelAllTouches()
         lastShift = 0
         shift = .off
-        page = .letters
+        switch preferredLayout {
+        case .letters: page = .letters
+        case .numbers: page = .numbers
+        case .numpad(let accessory): page = .numpad(accessory)
+        }
         configureLayout()
         refresh()
     }
@@ -361,12 +391,26 @@ final class KeyboardGrid: UIView {
     private func configureLayout() {
         stopDeleting()
         var layout = page.rows.map { $0.map { KeyStroke.type(String($0)) } }
-        layout[2].insert(page == .letters ? (chinese ? .type("'") : .shift) : .page(page == .numbers ? .symbols : .numbers), at: 0)
-        layout[2].append(.delete)
-        var bottom: [KeyStroke] = [.page(page == .letters ? .numbers : .letters)]
-        if globe { bottom.append(.globe) }
-        bottom += [.language, .space, .enter]
-        layout.append(bottom)
+        switch page {
+        case .numpad(let accessory):
+            var bottom = [KeyStroke]()
+            if globe { bottom.append(.globe) }
+            bottom.append(.page(.letters))
+            switch accessory {
+            case .letters: break
+            case .decimal: bottom.append(.type("."))
+            case .phoneSymbols: bottom.append(.phoneSymbols)
+            }
+            bottom += [.type("0"), .delete, .enter]
+            layout.append(bottom)
+        case .letters, .numbers, .symbols:
+            layout[2].insert(page == .letters ? (chinese ? .type("'") : .shift) : .page(page == .numbers ? .symbols : .numbers), at: 0)
+            layout[2].append(.delete)
+            var bottom: [KeyStroke] = [.page(page == .letters ? .numbers : .letters)]
+            if globe { bottom.append(.globe) }
+            bottom += [.language, .space, .enter]
+            layout.append(bottom)
+        }
 
         var poolIndex = 0
         rows = layout.map { rowStrokes in
@@ -404,13 +448,29 @@ final class KeyboardGrid: UIView {
             cell.fill = Self.normal
             cell.pressedFill = Self.normalPressed
             cell.titleLabel.text = text
-            cell.titleLabel.font = .systemFont(ofSize: page == .letters ? 22.5 : 20.5, weight: .regular)
-            cell.accessibilityLabel = text
+            if page.isNumpad {
+                let compact = bounds.height > 0 && bounds.height < 185
+                cell.titleLabel.font = text == "."
+                    ? .systemFont(ofSize: compact ? 22 : 26, weight: .medium)
+                    : .systemFont(ofSize: compact ? 21 : 25, weight: .regular)
+            } else {
+                cell.titleLabel.font = .systemFont(ofSize: page == .letters ? 22.5 : 20.5, weight: .regular)
+            }
+            cell.accessibilityLabel = text == "." ? "小数点" : text
         case .page(let target):
-            let title = target == .letters ? "ABC" : target == .numbers ? "123" : "#+="
+            let title: String
+            switch target {
+            case .letters: title = "ABC"
+            case .numbers, .numpad: title = "123"
+            case .symbols: title = "#+="
+            }
             cell.titleLabel.text = title
             cell.titleLabel.font = .systemFont(ofSize: 15, weight: .medium)
-            cell.accessibilityLabel = title
+            cell.accessibilityLabel = target == .letters ? "切换字母键盘" : title
+        case .phoneSymbols:
+            cell.titleLabel.text = "+*#"
+            cell.titleLabel.font = .systemFont(ofSize: 15, weight: .medium)
+            cell.accessibilityLabel = "电话符号"
         case .language:
             cell.titleLabel.attributedText = Self.languageTitle(chinese: chinese)
             cell.accessibilityLabel = chinese ? "切换英文" : "切换中文"
@@ -466,26 +526,13 @@ final class KeyboardGrid: UIView {
             key.accessibilityLabel = "确认"
             return
         }
-        let title: String
-        switch proxy?.returnKeyType ?? .default {
-        case .send: title = "发送"
-        case .search, .google, .yahoo: title = "搜索"
-        case .go: title = "前往"
-        case .next: title = "下一项"
-        case .done: title = "完成"
-        case .join: title = "加入"
-        case .route: title = "路线"
-        case .continue: title = "继续"
-        case .emergencyCall: title = "紧急呼叫"
-        default: title = "换行"
-        }
-        let isAction = title != "换行"
-        key.titleLabel.text = title
-        key.titleLabel.font = .systemFont(ofSize: 15.5, weight: isAction ? .medium : .regular)
-        key.fill = isAction ? Self.action : Self.modifier
-        key.pressedFill = isAction ? Self.actionPressed : Self.modifierPressed
-        key.titleLabel.textColor = isAction ? .white : .label
-        key.accessibilityLabel = title
+        let display = InputFieldProfile.returnKeyDisplay(for: proxy?.returnKeyType ?? .default)
+        key.titleLabel.text = display.title
+        key.titleLabel.font = .systemFont(ofSize: 15.5, weight: display.isAction ? .medium : .regular)
+        key.fill = display.isAction ? Self.action : Self.modifier
+        key.pressedFill = display.isAction ? Self.actionPressed : Self.modifierPressed
+        key.titleLabel.textColor = display.isAction ? .white : .label
+        key.accessibilityLabel = display.title
     }
 
     private static func languageTitle(chinese: Bool) -> NSAttributedString {
@@ -509,6 +556,11 @@ final class KeyboardGrid: UIView {
         guard width > 0, height > 0, !rows.isEmpty else { return }
 
         let rowH = height / 4
+        if case .numpad = page {
+            layoutNumpad(width: width, height: height, rowH: rowH)
+            return
+        }
+
         for (index, row) in rows.enumerated() {
             let inset = (index == 1 && page == .letters) ? width * 0.05 : 0
             var x = inset
@@ -521,7 +573,7 @@ final class KeyboardGrid: UIView {
                 case .type("'") where page == .letters: w = width * 0.15
                 case .globe: w = width * 0.12
                 case .page where index == 3: w = width * (globe ? 0.14 : 0.18)
-                case .shift, .page, .delete: w = width * 0.15
+                case .shift, .page, .delete, .phoneSymbols: w = width * 0.15
                 default:
                     w = index == 2
                         ? width * 0.7 / CGFloat(max(1, row.count - 2))
@@ -534,6 +586,73 @@ final class KeyboardGrid: UIView {
                 }
                 x += w
             }
+        }
+    }
+
+    private func layoutNumpad(width: CGFloat, height: CGFloat, rowH: CGFloat) {
+        let colW = width / 3
+        let compact = height < 185
+        let digitFont = UIFont.systemFont(ofSize: compact ? 21 : 25, weight: .regular)
+        let dotFont = UIFont.systemFont(ofSize: compact ? 22 : 26, weight: .medium)
+
+        for index in 0..<min(3, rows.count) {
+            let row = rows[index]
+            let y = CGFloat(index) * rowH
+            for (col, cell) in row.enumerated() {
+                let x = CGFloat(col) * colW
+                let w = (col == row.count - 1) ? max(0, width - x) : colW
+                cell.frame = CGRect(x: x, y: y, width: w, height: rowH)
+                cell.titleLabel.font = digitFont
+            }
+        }
+
+        guard rows.count >= 4 else { return }
+        let bottom = rows[3]
+        let y = 3 * rowH
+        // Bottom row aligns "0" directly under columns 2/5/8 (center third: [colW .. 2*colW]).
+        // Left third holds ABC (+ globe / decimal / +*# as needed); right third holds ⌫ + Return.
+        guard let zeroIdx = bottom.firstIndex(where: { $0.stroke == .type("0") }) else { return }
+        let leftCells = Array(bottom[..<zeroIdx])
+        let zeroCell = bottom[zeroIdx]
+        let rightCells = Array(bottom[(zeroIdx + 1)...])
+
+        // Left third [0 .. colW]
+        var x: CGFloat = 0
+        if leftCells.count == 1 {
+            leftCells[0].frame = CGRect(x: 0, y: y, width: colW, height: rowH)
+        } else if leftCells.count == 2 {
+            let firstW: CGFloat = leftCells[0].stroke == .globe ? colW * 0.44 : colW * 0.47
+            leftCells[0].frame = CGRect(x: 0, y: y, width: firstW, height: rowH)
+            leftCells[1].frame = CGRect(x: firstW, y: y, width: colW - firstW, height: rowH)
+        } else if leftCells.count >= 3 {
+            let eachW = colW / CGFloat(leftCells.count)
+            for (i, cell) in leftCells.enumerated() {
+                let w = (i == leftCells.count - 1) ? (colW - x) : eachW
+                cell.frame = CGRect(x: x, y: y, width: w, height: rowH)
+                x += w
+            }
+        }
+        for cell in leftCells {
+            if cell.stroke == .globe {
+                globeButton.frame = cell.frame
+            } else if cell.stroke == .type(".") {
+                cell.titleLabel.font = dotFont
+            }
+        }
+
+        // Center third [colW .. 2*colW]
+        zeroCell.frame = CGRect(x: colW, y: y, width: colW, height: rowH)
+        zeroCell.titleLabel.font = digitFont
+
+        // Right third [2*colW .. width]: ⌫ (46%) + Return (54%)
+        let rightStart = colW * 2
+        let rightTotal = max(0, width - rightStart)
+        if rightCells.count == 2 {
+            let delW = rightTotal * 0.46
+            rightCells[0].frame = CGRect(x: rightStart, y: y, width: delW, height: rowH)
+            rightCells[1].frame = CGRect(x: rightStart + delW, y: y, width: max(0, rightTotal - delW), height: rowH)
+        } else if let only = rightCells.first {
+            only.frame = CGRect(x: rightStart, y: y, width: rightTotal, height: rowH)
         }
     }
 
@@ -563,7 +682,7 @@ final class KeyboardGrid: UIView {
         }
 
         // Row 2 letter/modifier boundary tolerance: expand outer letters ('z', 'm') by 3pt into adjacent modifiers.
-        if rowIndex == 2 && row.count >= 4 {
+        if rowIndex == 2 && !page.isNumpad && row.count >= 4 {
             let leftMod = row[0]
             let firstLetter = row[1]
             if case .type(let s) = firstLetter.stroke, s != "'",
@@ -743,7 +862,7 @@ final class KeyboardGrid: UIView {
     }
 
     private func showPopupIfNeeded(for id: ObjectIdentifier, cell: KeyCellView) {
-        guard cell.stroke.showsPopup, let overlay = popupOverlay,
+        guard !page.isNumpad, cell.stroke.showsPopup, let overlay = popupOverlay,
               let text = cell.titleLabel.text, !text.isEmpty else { return }
         let frameInOverlay = convert(cell.frame, to: overlay)
         overlay.show(for: id, text: text, keyFrame: frameInOverlay)
@@ -923,6 +1042,10 @@ final class KeyboardGrid: UIView {
             send?(.numbers)
             page = target
             configureLayout()
+        case .phoneSymbols:
+            send?(.numbers)
+            page = .symbols
+            configureLayout()
         case .type(let text):
             onCharacterTyped?()
             send?(.type(shift != .off && text.count == 1 ? text.uppercased() : text))
@@ -930,11 +1053,11 @@ final class KeyboardGrid: UIView {
         case .space:
             onCharacterTyped?()
             send?(.space)
-            if page != .letters { page = .letters; configureLayout() }
+            if page == .numbers || page == .symbols { page = .letters; configureLayout() }
         case .enter:
             onCharacterTyped?()
             send?(.enter)
-            if page != .letters { page = .letters; configureLayout() }
+            if page == .numbers || page == .symbols { page = .letters; configureLayout() }
         case .delete:
             send?(.delete)
         case .globe:

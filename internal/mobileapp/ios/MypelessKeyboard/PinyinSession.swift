@@ -15,9 +15,16 @@ struct PinyinSession {
     private(set) var candidates = [PinyinCandidate]()
     private(set) var staleCandidates = [PinyinCandidate]()
     private(set) var chinese = true
+    private(set) var fieldForcesEnglish = false
+    private var fieldLanguageOverride: Bool?
     private(set) var voice = false
     private(set) var secure = false
-    var enabled: Bool { chinese && !secure && !voice }
+    var effectiveChinese: Bool {
+        guard !secure else { return false }
+        if fieldForcesEnglish { return fieldLanguageOverride ?? false }
+        return chinese
+    }
+    var enabled: Bool { effectiveChinese && !voice }
     var previous: String { stack.last?.last ?? recent }
     var composing: Bool { !raw.isEmpty || !stack.isEmpty }
     var selected: String { stack.map { $0.text }.joined() }
@@ -29,6 +36,17 @@ struct PinyinSession {
 
     mutating func setSecure(_ value: Bool) {
         if secure != value { clear(); secure = value }
+    }
+
+    mutating func setFieldForcesEnglish(_ value: Bool, resetManualOverride: Bool = true) {
+        let wasEnabled = enabled
+        fieldForcesEnglish = value
+        if !value || resetManualOverride {
+            fieldLanguageOverride = nil
+        }
+        if wasEnabled != enabled {
+            clear()
+        }
     }
 
     private mutating func invalidate(preserveStale: Bool = true) {
@@ -119,7 +137,13 @@ struct PinyinSession {
                 output = selected + (best?.text ?? raw)
             }
             if case .type(let text) = event { output += text }
-            if event == .toggle && !secure { chinese.toggle() }
+            if event == .toggle && !secure {
+                if fieldForcesEnglish {
+                    fieldLanguageOverride = !effectiveChinese
+                } else {
+                    chinese.toggle()
+                }
+            }
             clear()
             return output.isEmpty ? [] : [.insert(output)]
         case .reset: break

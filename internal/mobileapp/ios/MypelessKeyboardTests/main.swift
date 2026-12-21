@@ -1,5 +1,5 @@
 // From internal/mobileapp/ios on macOS:
-// swiftc MPYFile.swift AssocPack.swift IMEPackStore.swift MypelessKeyboard/Pinyin*.swift MypelessKeyboardTests/main.swift -o /tmp/mpy-tests && /tmp/mpy-tests
+// swiftc MPYFile.swift AssocPack.swift IMEPackStore.swift MypelessKeyboard/Pinyin*.swift MypelessKeyboard/InputFieldProfile.swift MypelessKeyboardTests/main.swift -o /tmp/mpy-tests && /tmp/mpy-tests
 import Foundation
 import CryptoKit
 
@@ -580,3 +580,138 @@ for root in [nil, scratch] {
     check(store.installedDomainSHA(for: "tech-semi-ee") == nil)
 }
 print("File and simulated Keychain install, rollback, limit, removal and free-account domain packs passed")
+
+// MARK: - 9. InputFieldProfile: AutoFill Prompts, Numpad/Numbers Layout, Temporary English & Return Keys
+
+// 9.1 AutoFill prompt classification (non-password + misconfigured non-secure password fields)
+let otpProfile = InputFieldProfile(keyboardKind: .default, contentKind: .oneTimeCode)
+check(otpProfile.autofill?.kind == .oneTimeCode)
+check(otpProfile.autofill?.symbolName == "lock.shield")
+check(otpProfile.autofill?.fullTitle == "验证码 · 切系统填充")
+check(otpProfile.autofill?.compactTitle == "系统填充")
+check(otpProfile.preferredLayout == .numpad(.letters))
+check(otpProfile.forcesEnglish && otpProfile.isOneTimeCode)
+
+for accountContent: InputFieldProfile.ContentKind in [.username, .password, .newPassword] {
+    let p = InputFieldProfile(keyboardKind: .default, contentKind: accountContent, isSecure: false)
+    check(p.autofill?.kind == .account)
+    check(p.autofill?.symbolName == "key.fill")
+    check(p.autofill?.fullTitle == "自动填充 · 切系统键盘")
+    check(p.autofill?.compactTitle == "自动填充")
+    check(p.forcesEnglish)
+    check(p.preferredLayout == .letters)
+}
+
+let emailProfile = InputFieldProfile(keyboardKind: .default, contentKind: .emailAddress)
+check(emailProfile.autofill?.kind == .email && emailProfile.autofill?.fullTitle == "自动填充")
+check(emailProfile.autofill?.symbolName == "key.fill" && emailProfile.forcesEnglish && emailProfile.preferredLayout == .letters)
+
+let phoneProfile = InputFieldProfile(keyboardKind: .default, contentKind: .telephoneNumber)
+check(phoneProfile.autofill?.kind == .telephone && phoneProfile.autofill?.fullTitle == "自动填充")
+check(phoneProfile.preferredLayout == .numpad(.phoneSymbols) && phoneProfile.forcesEnglish)
+
+let ccNum = InputFieldProfile(keyboardKind: .default, contentKind: .creditCardNumber)
+check(ccNum.autofill?.kind == .creditCard && ccNum.preferredLayout == .numpad(.letters) && ccNum.forcesEnglish)
+
+let ccCvv = InputFieldProfile(keyboardKind: .default, contentKind: .creditCardSecurityCode)
+check(ccCvv.autofill?.kind == .creditCard && ccCvv.preferredLayout == .numpad(.letters) && ccCvv.forcesEnglish)
+
+let ccName = InputFieldProfile(keyboardKind: .default, contentKind: .creditCardName)
+check(ccName.autofill?.kind == .creditCard && ccName.preferredLayout == .letters)
+
+let ccExp = InputFieldProfile(keyboardKind: .numbersAndPunctuation, contentKind: .creditCardExpiration)
+check(ccExp.autofill?.kind == .creditCard && ccExp.preferredLayout == .numbers && ccExp.forcesEnglish)
+
+// Secure fields suppress autofill capsule (system handles them) while still honoring numeric pad layout
+let securePwd = InputFieldProfile(keyboardKind: .default, contentKind: .password, isSecure: true)
+check(securePwd.autofill == nil && securePwd.forcesEnglish && securePwd.preferredLayout == .letters)
+let securePin = InputFieldProfile(keyboardKind: .numberPad, contentKind: .none, isSecure: true)
+check(securePin.autofill == nil && securePin.forcesEnglish && securePin.preferredLayout == .numpad(.letters))
+
+// Plain & URL fields do not show autofill capsule
+let plainField = InputFieldProfile()
+check(plainField.autofill == nil && !plainField.forcesEnglish && plainField.preferredLayout == .letters)
+let urlField = InputFieldProfile(keyboardKind: .url, contentKind: .url)
+check(urlField.autofill == nil && urlField.forcesEnglish && urlField.preferredLayout == .letters)
+
+// 9.2 Numpad / numbers / letters layout selection
+check(InputFieldProfile(keyboardKind: .numberPad).preferredLayout == .numpad(.letters))
+check(InputFieldProfile(keyboardKind: .asciiCapableNumberPad).preferredLayout == .numpad(.letters))
+check(InputFieldProfile(keyboardKind: .decimalPad).preferredLayout == .numpad(.decimal))
+check(InputFieldProfile(keyboardKind: .phonePad).preferredLayout == .numpad(.phoneSymbols))
+check(InputFieldProfile(keyboardKind: .numbersAndPunctuation).preferredLayout == .numbers)
+check(!InputFieldProfile(keyboardKind: .numbersAndPunctuation).forcesEnglish)
+check(InputFieldProfile(keyboardKind: .decimalPad, contentKind: .oneTimeCode).preferredLayout == .numpad(.decimal))
+check(InputFieldProfile(keyboardKind: .phonePad, contentKind: .oneTimeCode).preferredLayout == .numpad(.phoneSymbols))
+
+for kb: InputFieldProfile.KeyboardKind in [.emailAddress, .url, .asciiCapable, .twitter, .webSearch] {
+    let p = InputFieldProfile(keyboardKind: kb)
+    check(p.preferredLayout == .letters && p.forcesEnglish)
+}
+
+// 9.3 Temporary English override never overwrites user's Chinese/English preference
+var prefSession = PinyinSession()
+check(prefSession.chinese && prefSession.enabled)
+prefSession.setFieldForcesEnglish(true)
+check(prefSession.chinese && !prefSession.enabled)
+check(prefSession.send(.type("a")) == [.insert("a")])
+// Returning to normal field restores Chinese preference
+prefSession.setFieldForcesEnglish(false)
+check(prefSession.chinese && prefSession.enabled)
+check(prefSession.send(.type("n")).isEmpty && prefSession.raw == "n")
+_ = prefSession.send(.reset)
+
+// User manually toggling to Chinese inside a forced-English field (e.g. Safari webSearch) does not corrupt preference
+prefSession.setFieldForcesEnglish(true)
+check(!prefSession.enabled)
+_ = prefSession.send(.toggle)
+check(prefSession.enabled && prefSession.chinese)
+// Moving to another forced-English field resets manual override back to English
+prefSession.setFieldForcesEnglish(true, resetManualOverride: true)
+check(!prefSession.enabled && prefSession.chinese)
+// Leaving back to normal field restores Chinese
+prefSession.setFieldForcesEnglish(false)
+check(prefSession.enabled && prefSession.chinese)
+
+// User who prefers English keeps English after leaving a forced-English field (even after manual toggle inside it)
+_ = prefSession.send(.toggle)
+check(!prefSession.chinese && !prefSession.enabled)
+prefSession.setFieldForcesEnglish(true)
+_ = prefSession.send(.toggle)
+check(prefSession.enabled && !prefSession.chinese)
+prefSession.setFieldForcesEnglish(false)
+check(!prefSession.enabled && !prefSession.chinese)
+
+// 9.4 OTP vs general clipboard hint label mapping
+check(otpProfile.clipboardHintLabel(for: [.number]) == "粘贴验证码")
+check(otpProfile.clipboardHintLabel(for: [.number, .phoneNumber]) == "粘贴验证码")
+check(otpProfile.clipboardHintLabel(for: [.webURL]) == "粘贴网址")
+check(otpProfile.clipboardHintLabel(for: [.emailAddress]) == "粘贴邮箱")
+check(otpProfile.clipboardHintLabel(for: []) == "粘贴剪贴板")
+
+check(plainField.clipboardHintLabel(for: [.number]) == "粘贴数字")
+check(plainField.clipboardHintLabel(for: [.phoneNumber]) == "粘贴号码")
+check(plainField.clipboardHintLabel(for: [.emailAddress]) == "粘贴邮箱")
+check(plainField.clipboardHintLabel(for: [.webURL]) == "粘贴网址")
+check(plainField.clipboardHintLabel(for: []) == "粘贴剪贴板")
+
+// 9.5 Return key display mapping
+let expectedReturns: [(InputFieldProfile.ReturnKeyKind, String, Bool)] = [
+    (.go, "前往", true),
+    (.search, "搜索", true),
+    (.google, "搜索", true),
+    (.yahoo, "搜索", true),
+    (.send, "发送", true),
+    (.done, "完成", true),
+    (.next, "下一项", true),
+    (.join, "加入", true),
+    (.continue, "继续", true),
+    (.route, "路线", true),
+    (.emergencyCall, "紧急呼叫", true),
+    (.default, "换行", false)
+]
+for (kind, wantTitle, wantAction) in expectedReturns {
+    let got = InputFieldProfile.returnKeyDisplay(for: kind)
+    check(got.title == wantTitle && got.isAction == wantAction)
+}
+print("InputFieldProfile autofill, numpad, temporary English override, OTP clipboard, and return key tests passed")
