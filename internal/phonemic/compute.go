@@ -53,6 +53,14 @@ type RemoteInjectBackend interface {
 	) (domain.ComputeResult, domain.RemoteInjectOutcome, error)
 }
 
+// RemotePreviewBackend is an optional ComputeBackend extension that runs live
+// preview transcription through the host controller's configured STT registry
+// (including managed local sglang-omni and resolved provider plugins) without
+// persisting history, mutating the desktop capsule, or running LLM polish.
+type RemotePreviewBackend interface {
+	RemotePreviewTranscribe(ctx context.Context, audio domain.AudioBuffer) (string, error)
+}
+
 // RemoteStreamBackend is an optional ComputeBackend extension that drives the
 // full live desktop dictation pipeline from a streamed PCM16 audio channel.
 type RemoteStreamBackend interface {
@@ -67,6 +75,7 @@ type RemoteStreamBackend interface {
 }
 
 const (
+	previewTranscribeTimeout = 8 * time.Second
 	watchDedupTTL            = 2 * time.Minute
 	watchStreamIdleTimeout   = 15 * time.Second
 	watchStreamMaxListenTime = 70 * time.Second
@@ -224,7 +233,7 @@ func (s *Service) startCompute(room *pairing, backend ComputeBackend) func() {
 func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Handler {
 	finals := make(chan struct{}, 2)
 	previews := make(chan struct{}, 1)
-	speech := previewTranscriber{engines: stt.NewRegistry(s.secrets)}
+	speech := previewTranscriber{secrets: s.secrets}
 	dedup := newWatchSessionDedup(watchDedupTTL)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
@@ -474,12 +483,19 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			}
 		}
 		if preview {
-			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(r.Context(), previewTranscribeTimeout)
 			defer cancel()
 			text, err := speech.transcribe(ctx, backend, *req.Audio)
 			if err != nil {
-				fail(http.StatusBadGateway)
-				return
+				if errors.Is(err, domain.ErrNoSpeech) {
+					text = ""
+				} else {
+					if !errors.Is(err, context.Canceled) {
+						log.Printf("phone compute dictate preview: %v", err)
+					}
+					fail(http.StatusBadGateway)
+					return
+				}
 			}
 			_ = out.Encode(map[string]any{"ok": true, "rawText": text, "finalText": text, "elapsedMs": time.Since(started).Milliseconds()})
 			return
@@ -667,6 +683,7 @@ func computeAudio(data []byte, format string) *domain.AudioBuffer {
 // The single preview slot serializes access. Reuse a successful endpoint
 // check for one recording window, since some providers test with real audio.
 type previewTranscriber struct {
+	secrets domain.SecretStore
 	engines domain.STTRegistry
 	checked domain.STTConfig
 	expires time.Time
@@ -674,11 +691,18 @@ type previewTranscriber struct {
 
 // RemoteCompute persists even unpolished text. Keep previews entirely outside it.
 func (p *previewTranscriber) transcribe(ctx context.Context, backend ComputeBackend, audio domain.AudioBuffer) (string, error) {
+	if preview, ok := backend.(RemotePreviewBackend); ok {
+		return preview.RemotePreviewTranscribe(ctx, audio)
+	}
 	source, ok := backend.(interface{ Snapshot() domain.AppSnapshot })
 	if !ok {
 		return "", domain.ErrInvalidConfig
 	}
-	cfg := source.Snapshot().Settings.STT
+	snap := source.Snapshot()
+	cfg, err := snap.Settings.ResolveSTT(snap.Settings.STT)
+	if err != nil {
+		return "", err
+	}
 	// Custom remote addresses need the controller's endpoint approval check.
 	checked := cfg.Provider == p.checked.Provider && cfg.BaseURL == p.checked.BaseURL &&
 		cfg.CredentialKey == p.checked.CredentialKey && time.Now().Before(p.expires)
@@ -699,6 +723,9 @@ func (p *previewTranscriber) transcribe(ctx context.Context, backend ComputeBack
 			}
 			p.checked, p.expires = cfg, time.Now().Add(time.Minute)
 		}
+	}
+	if p.engines == nil {
+		p.engines = stt.NewRegistry(p.secrets)
 	}
 	engine, err := p.engines.Engine(cfg.Provider)
 	if err != nil {
@@ -805,9 +832,13 @@ func (s *Service) sharedResult(r *http.Request, room *pairing, backend ComputeBa
 	if preview {
 		var text string
 		if fresh {
-			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(r.Context(), previewTranscribeTimeout)
 			defer cancel()
-			text, _ = speech.transcribe(ctx, backend, audio)
+			var err error
+			text, err = speech.transcribe(ctx, backend, audio)
+			if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, domain.ErrNoSpeech) {
+				log.Printf("phone compute shared preview: %v", err)
+			}
 		}
 		return map[string]any{"ok": true, "text": text, "rms": level, "active": active}, 200
 	}

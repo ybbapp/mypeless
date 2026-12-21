@@ -26,6 +26,7 @@ var (
 	_ phonemic.ComputeBackend        = (*Controller)(nil)
 	_ phonemic.RemoteCapsuleNotifier = (*Controller)(nil)
 	_ phonemic.RemoteInjectBackend   = (*Controller)(nil)
+	_ phonemic.RemotePreviewBackend  = (*Controller)(nil)
 	_ phonemic.RemoteStreamBackend   = (*Controller)(nil)
 )
 
@@ -927,4 +928,182 @@ func TestRemoteStreamDuringLocalRecordingDoesNotInterfere(t *testing.T) {
 	if err := ctrl.CancelRecording(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestRemotePreviewTranscribeUsesControllerSTTAndSkipsHistory(t *testing.T) {
+	t.Run("sglang_omni_during_local_recording", func(t *testing.T) {
+		dir := t.TempDir()
+		words, err := stt.OpenVocabulary(filepath.Join(dir, "vocab.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := words.SetWord("Mypeless", true); err != nil {
+			t.Fatal(err)
+		}
+		var gotOpts domain.TranscribeOptions
+		var gotDuration time.Duration
+		engine := &fakeSTTEngine{
+			id: domain.STTSGLangOmni,
+			fn: func(_ context.Context, audio domain.AudioBuffer, opts domain.TranscribeOptions) (domain.Transcription, error) {
+				gotDuration = audio.Duration
+				gotOpts = opts
+				return domain.Transcription{Text: "本地实时预览字幕", Language: "zh"}, nil
+			},
+		}
+		llmCalls := 0
+		client := &fakePolishClient{polish: func(context.Context, domain.PolishRequest) (string, error) {
+			llmCalls++
+			return "should-not-run", nil
+		}}
+		native := &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Notes"}, clipboard: "original"}
+		ctrl, _ := dictationFixture(t, Deps{
+			Audio:      &fakeAudio{},
+			Native:     native,
+			Vocabulary: words,
+			LLM:        client,
+		}, engine, func(settings *domain.Settings) {
+			settings.STT = domain.STTConfig{
+				Provider: domain.STTSGLangOmni,
+				Model:    "Qwen3-ASR-0.6B-8bit",
+				Language: "zh",
+			}
+			settings.AutoPolish = true
+			settings.DisablePolishFastPath = true
+			settings.LLM = domain.LLMConfig{Provider: "omlx", Model: "qwen3-8b"}
+		})
+
+		if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+			t.Fatal(err)
+		}
+		before := ctrl.Snapshot()
+
+		text, err := ctrl.RemotePreviewTranscribe(t.Context(), domain.AudioBuffer{
+			Format:   domain.AudioFormat{SampleRate: 16000, Channels: 1},
+			Samples:  []float32{0.1, -0.1, 0.2, -0.2},
+			Duration: 1500 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatalf("RemotePreviewTranscribe(sglang_omni): %v", err)
+		}
+		if text != "本地实时预览字幕" {
+			t.Fatalf("preview text = %q, want 本地实时预览字幕", text)
+		}
+		if gotDuration != 1500*time.Millisecond || gotOpts.Config.Provider != domain.STTSGLangOmni || gotOpts.Config.Model != "Qwen3-ASR-0.6B-8bit" || gotOpts.Config.Language != "zh" {
+			t.Fatalf("unexpected transcribe args: duration=%s opts=%+v", gotDuration, gotOpts)
+		}
+		if !slices.Contains(gotOpts.ContextualStrings, "Mypeless") {
+			t.Fatalf("missing vocabulary hints: %v", gotOpts.ContextualStrings)
+		}
+		if llmCalls != 0 {
+			t.Fatalf("preview must not invoke LLM polish, got %d calls", llmCalls)
+		}
+
+		page, err := ctrl.SearchHistory(t.Context(), domain.HistoryQuery{Limit: 10})
+		if err != nil || len(page.Entries) != 0 {
+			t.Fatalf("preview must not write history: page=%+v err=%v", page, err)
+		}
+		after := ctrl.Snapshot()
+		if after.LibraryRevision != before.LibraryRevision || after.Capsule.Phase != before.Capsule.Phase || after.Capsule.PartialText != before.Capsule.PartialText {
+			t.Fatalf("preview disturbed desktop state: before=%+v after=%+v", before.Capsule, after.Capsule)
+		}
+		if err := ctrl.CancelRecording(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("provider_plugin_resolution_and_endpoint_approval", func(t *testing.T) {
+		var gotOpts domain.TranscribeOptions
+		sttCalls := 0
+		engine := &fakeSTTEngine{
+			id: domain.STTOpenAI,
+			fn: func(_ context.Context, _ domain.AudioBuffer, opts domain.TranscribeOptions) (domain.Transcription, error) {
+				sttCalls++
+				gotOpts = opts
+				return domain.Transcription{Text: "插件供应商实时预览", Language: "en"}, nil
+			},
+		}
+		llmCalls := 0
+		client := &fakePolishClient{polish: func(context.Context, domain.PolishRequest) (string, error) {
+			llmCalls++
+			return "should-not-run", nil
+		}}
+		ctrl, _ := dictationFixture(t, Deps{
+			Audio:  &fakeAudio{},
+			Native: &fakeNative{},
+			LLM:    client,
+		}, engine, func(settings *domain.Settings) {
+			settings.AutoPolish = true
+			settings.DisablePolishFastPath = true
+			settings.LLM = domain.LLMConfig{Provider: "omlx", Model: "qwen3-8b"}
+		})
+
+		pluginProfile := domain.ProviderProfile{
+			ID:              "groq-plugin",
+			PluginID:        "groq",
+			Name:            "Groq STT",
+			Protocol:        domain.ProtocolOpenAICompatible,
+			BaseURL:         "https://api.example.invalid/v1",
+			CredentialKey:   "provider.groq-plugin.api_key",
+			Capabilities:    []string{"stt"},
+			Enabled:         true,
+			RequiresAPIKey:  true,
+			DefaultSTTModel: "whisper-large-v3-turbo",
+			CustomHeaders:   map[string]string{"X-Trace": "preview"},
+		}
+		// Simulate an unapproved synced plugin provider (unresolved STT fields).
+		ctrl.mu.Lock()
+		ctrl.snapshot.Settings.Providers = []domain.ProviderProfile{pluginProfile}
+		ctrl.snapshot.Settings.STT = domain.STTConfig{
+			ProviderID: "groq-plugin",
+			Language:   "en",
+		}
+		ctrl.mu.Unlock()
+
+		audio := domain.AudioBuffer{
+			Format:   domain.AudioFormat{SampleRate: 16000, Channels: 1},
+			Samples:  []float32{0.2, -0.2},
+			Duration: time.Second,
+		}
+		before := ctrl.Snapshot()
+
+		// Unapproved non-loopback custom endpoint must be blocked before calling STT.
+		if _, err := ctrl.RemotePreviewTranscribe(t.Context(), audio); !errors.Is(err, domain.ErrEndpointApprovalRequired) {
+			t.Fatalf("expected ErrEndpointApprovalRequired before approval, got %v", err)
+		}
+		if sttCalls != 0 {
+			t.Fatalf("engine called despite unapproved endpoint: %d", sttCalls)
+		}
+
+		// Save/approve via UpdateSettings, then verify resolved plugin config & zero side effects.
+		approved := ctrl.Snapshot().Settings
+		if err := ctrl.UpdateSettings(t.Context(), approved); err != nil {
+			t.Fatalf("UpdateSettings: %v", err)
+		}
+		before = ctrl.Snapshot()
+		text, err := ctrl.RemotePreviewTranscribe(t.Context(), audio)
+		if err != nil {
+			t.Fatalf("RemotePreviewTranscribe(plugin): %v", err)
+		}
+		if text != "插件供应商实时预览" || sttCalls != 1 || llmCalls != 0 {
+			t.Fatalf("unexpected result: text=%q sttCalls=%d llmCalls=%d", text, sttCalls, llmCalls)
+		}
+		if gotOpts.Config.Provider != domain.STTOpenAI ||
+			gotOpts.Config.ProviderID != "groq-plugin" ||
+			gotOpts.Config.BaseURL != "https://api.example.invalid/v1" ||
+			gotOpts.Config.CredentialKey != "provider.groq-plugin.api_key" ||
+			gotOpts.Config.Model != "whisper-large-v3-turbo" ||
+			gotOpts.Config.Language != "en" ||
+			gotOpts.Config.ProviderOptions.CustomHeaders["X-Trace"] != "preview" {
+			t.Fatalf("plugin STT config not resolved properly: %+v", gotOpts.Config)
+		}
+
+		page, err := ctrl.SearchHistory(t.Context(), domain.HistoryQuery{Limit: 10})
+		if err != nil || len(page.Entries) != 0 {
+			t.Fatalf("plugin preview wrote history: page=%+v err=%v", page, err)
+		}
+		after := ctrl.Snapshot()
+		if after.LibraryRevision != before.LibraryRevision || after.Capsule.Phase != domain.CapsuleIdle {
+			t.Fatalf("plugin preview disturbed desktop state: beforeRev=%d afterRev=%d capsule=%+v", before.LibraryRevision, after.LibraryRevision, after.Capsule)
+		}
+	})
 }

@@ -1015,3 +1015,128 @@ func TestComputeWatchStreamWSAndSessionDedup(t *testing.T) {
 		t.Fatalf("cached replay triggered extra injection: calls=%d deskQueue=%d", backend.injectCalls.Load(), len(desk.calls))
 	}
 }
+
+type previewRemoteBackend struct {
+	testCompute
+	mu           sync.Mutex
+	previewCalls int
+	lastAudio    domain.AudioBuffer
+	previewText  string
+	previewErr   error
+}
+
+func (b *previewRemoteBackend) RemotePreviewTranscribe(_ context.Context, audio domain.AudioBuffer) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.previewCalls++
+	b.lastAudio = audio
+	return b.previewText, b.previewErr
+}
+
+func TestSharedDictatePreviewAndDictatePreviewUseRemotePreviewBackend(t *testing.T) {
+	service := NewService()
+	room := &pairing{ctx: t.Context()}
+	service.room = room
+	service.state.DeviceID = testCode
+	service.state.HostName = "desk"
+
+	// Configure sglang_omni in snapshot so an isolated stt.NewRegistry without
+	// OmniManager would fail with ErrOmniNotInstalled if RemotePreviewBackend
+	// were bypassed.
+	backend := &previewRemoteBackend{
+		testCompute: testCompute{
+			snapshot: domain.AppSnapshot{
+				Settings: domain.Settings{
+					STT: domain.STTConfig{Provider: domain.STTSGLangOmni, Model: "Qwen3-ASR-0.6B-8bit"},
+				},
+			},
+		},
+		previewText: "共享麦实时字幕",
+	}
+	handler := service.computeHandler(room, backend)
+	bearer := fmt.Sprintf("Bearer %x", sha256.Sum256([]byte("mypeless-compute-v1:"+testCode)))
+
+	call := func(path string, body []byte, wantStatus int) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/compute/"+path, bytes.NewReader(body))
+		req.Header.Set("Authorization", bearer)
+		req.Header.Set("X-Mypeless-Device-ID", "phone")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		var result map[string]any
+		if rec.Code != wantStatus || json.Unmarshal(rec.Body.Bytes(), &result) != nil {
+			t.Fatalf("%s: got %d %s (want %d)", path, rec.Code, rec.Body.String(), wantStatus)
+		}
+		return result
+	}
+
+	// 1. Shared mic path: /api/compute/shared-dictate?action=preview
+	p := &peer{deviceID: "phone", connected: true, pcmOpen: true}
+	room.controller = p
+	service.state.Connected = true
+	service.state.Muted = false
+	service.receivePCM(room, p, nil, []byte{0, 64})
+
+	startRes := call("shared-dictate?action=start", nil, 200)
+	sessionID, _ := startRes["sessionId"].(string)
+	if startRes["shared"] != true || sessionID == "" {
+		t.Fatalf("shared start failed: %v", startRes)
+	}
+	pcm := make([]byte, sampleRate*2)
+	for i := range sampleRate {
+		v := int16(0.3 * 32767 * math.Sin(2*math.Pi*440*float64(i)/sampleRate))
+		binary.LittleEndian.PutUint16(pcm[i*2:], uint16(v))
+	}
+	service.receivePCM(room, p, nil, pcm)
+
+	sharedPrev := call("shared-dictate?action=preview&sessionId="+sessionID, nil, 200)
+	if sharedPrev["ok"] != true || sharedPrev["text"] != "共享麦实时字幕" || sharedPrev["active"] != true {
+		t.Fatalf("shared preview = %v", sharedPrev)
+	}
+	if backend.last.Audio != nil || backend.previewCalls != 1 || len(backend.lastAudio.Samples) != sampleRate {
+		t.Fatalf("shared preview did not use RemotePreviewBackend cleanly: calls=%d samples=%d remoteLast=%+v", backend.previewCalls, len(backend.lastAudio.Samples), backend.last)
+	}
+
+	// Shared preview error returns empty text while keeping session alive (no crash/502).
+	service.receivePCM(room, p, nil, pcm[:3200])
+	backend.mu.Lock()
+	backend.previewText = ""
+	backend.previewErr = errors.New("temporary omni timeout")
+	backend.mu.Unlock()
+	sharedErrRes := call("shared-dictate?action=preview&sessionId="+sessionID, nil, 200)
+	if sharedErrRes["ok"] != true || sharedErrRes["text"] != "" || sharedErrRes["active"] != true {
+		t.Fatalf("shared preview transient error response = %v", sharedErrRes)
+	}
+	call("shared-dictate?action=cancel&sessionId="+sessionID, nil, 200)
+
+	// 2. Background mic path: /api/compute/dictate?preview=1 (both preview-pcm16 and pcm16)
+	backend.mu.Lock()
+	backend.previewText = "后台麦实时字幕"
+	backend.previewErr = nil
+	backend.mu.Unlock()
+	for _, format := range []string{"preview-pcm16", "pcm16"} {
+		res := call("dictate?preview=1&format="+format, pcm, 200)
+		if res["ok"] != true || res["rawText"] != "后台麦实时字幕" || res["finalText"] != "后台麦实时字幕" || backend.last.Audio != nil {
+			t.Fatalf("dictate preview (%s) = %v remoteLast=%+v", format, res, backend.last)
+		}
+	}
+
+	// Leading silence (ErrNoSpeech) returns 200 with empty preview text rather than 502.
+	backend.mu.Lock()
+	backend.previewText = ""
+	backend.previewErr = domain.ErrNoSpeech
+	backend.mu.Unlock()
+	silentRes := call("dictate?preview=1&format=preview-pcm16", pcm, 200)
+	if silentRes["ok"] != true || silentRes["rawText"] != "" || silentRes["finalText"] != "" {
+		t.Fatalf("dictate preview ErrNoSpeech = %v", silentRes)
+	}
+
+	// Non-silence error surfaces as 502 Bad Gateway for dictate?preview=1.
+	backend.mu.Lock()
+	backend.previewErr = errors.New("omni crashed")
+	backend.mu.Unlock()
+	errRes := call("dictate?preview=1&format=preview-pcm16", pcm, 502)
+	if errRes["ok"] != false {
+		t.Fatalf("dictate preview error = %v", errRes)
+	}
+}

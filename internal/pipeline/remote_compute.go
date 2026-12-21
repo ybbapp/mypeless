@@ -23,6 +23,47 @@ func (c *Controller) KeyboardHints() []string {
 	return c.deps.Vocabulary.Hints(domain.ActiveAppContext{AppName: "Mypeless Keyboard"})
 }
 
+// RemotePreviewTranscribe runs lightweight, side-effect-free live preview
+// transcription for phone keyboard shared-mic and background-mic sessions.
+// It uses the controller's live STT registry (carrying OmniManager /
+// OmniInstaller) and resolves provider plugins via Settings.ResolveSTT without
+// persisting history, modifying the desktop capsule, or running LLM polish.
+func (c *Controller) RemotePreviewTranscribe(ctx context.Context, audio domain.AudioBuffer) (string, error) {
+	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return "", context.Canceled
+	}
+	c.workersWg.Add(1)
+	defer c.workersWg.Done()
+	settings := cloneSettings(c.snapshot.Settings)
+	c.mu.Unlock()
+
+	if c.deps.STT == nil {
+		return "", domain.ErrInvalidConfig
+	}
+	cfg, err := settings.ResolveSTT(settings.STT)
+	if err != nil {
+		return "", err
+	}
+	if err := c.checkEndpoints(ctx, domain.Settings{STT: cfg}); err != nil {
+		return "", err
+	}
+	engine, err := c.deps.STT.Engine(cfg.Provider)
+	if err != nil {
+		return "", err
+	}
+	opts := domain.TranscribeOptions{
+		Config:            cfg,
+		ContextualStrings: c.KeyboardHints(),
+	}
+	result, err := engine.Transcribe(ctx, audio, opts)
+	if err != nil {
+		return "", err
+	}
+	return result.Text, nil
+}
+
 func (c *Controller) ComputeInfo() (domain.STTProvider, bool, bool) {
 	settings := c.Snapshot().Settings
 	return settings.STT.Provider, c.autoPolishEnabled(settings), c.deps.LLM != nil && c.llmConfigured(settings.LLM)
