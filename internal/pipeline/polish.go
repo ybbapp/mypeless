@@ -260,14 +260,69 @@ func (c *Controller) polishDictation(ctx context.Context, procGen uint64, config
 	})
 }
 
+func (c *Controller) hasRunnableLLM(config domain.LLMConfig) bool {
+	if strings.TrimSpace(config.Model) != "" {
+		return true
+	}
+	for _, cand := range config.Candidates() {
+		if cand.IsCodex() {
+			if c.deps.CodexAvailable == nil || c.deps.CodexAvailable() {
+				return true
+			}
+			continue
+		}
+		if strings.TrimSpace(cand.Model) != "" || strings.TrimSpace(cand.CachedModel) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Controller) activeDisplayModel(config domain.LLMConfig) string {
+	candidates := config.Candidates()
+	if len(candidates) == 0 {
+		return strings.TrimSpace(config.Model)
+	}
+	cooldowns := c.ModelCooldowns()
+	if len(cooldowns) > 0 {
+		cooling := make(map[string]struct{}, len(cooldowns))
+		for _, cd := range cooldowns {
+			cooling[cd.Key] = struct{}{}
+		}
+		for _, cand := range candidates {
+			if _, busy := cooling[cand.CanonicalKey()]; !busy {
+				if m := effectiveLLMModel(cand); m != "" {
+					return m
+				}
+				if cand.IsCodex() {
+					return string(domain.LLMCodex)
+				}
+			}
+		}
+	}
+	if m := effectiveLLMModel(config); m != "" {
+		return m
+	}
+	for _, cand := range candidates {
+		if m := effectiveLLMModel(cand); m != "" {
+			return m
+		}
+		if cand.IsCodex() {
+			return string(domain.LLMCodex)
+		}
+	}
+	return ""
+}
+
 func (c *Controller) runDictationAI(ctx context.Context, procGen uint64, config domain.LLMConfig, skippable bool, request func(context.Context, domain.LLMConfig, func(string)) (string, error)) (text string, skipped bool, err error) {
 	if err = c.checkEndpoints(ctx, domain.Settings{LLM: config}); err != nil {
 		return "", false, err
 	}
 	config = c.resolveLLM(ctx, config)
-	if config.Model == "" {
+	if !c.hasRunnableLLM(config) {
 		return "", false, errNoDictationModel
 	}
+	displayModel := c.activeDisplayModel(config)
 	polishCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	attempt := &polishAttempt{cancel: cancel}
@@ -305,7 +360,7 @@ func (c *Controller) runDictationAI(ctx context.Context, procGen uint64, config 
 	c.snapshot.Capsule.Phase = domain.CapsulePolishing
 	c.snapshot.Capsule.Message = domain.Message{Key: "capsule.polishing"}
 	c.snapshot.Capsule.CanSkipPolish = skippable
-	c.snapshot.Capsule.AIModel = config.Model
+	c.snapshot.Capsule.AIModel = displayModel
 	c.publishLocked()
 	c.mu.Unlock()
 

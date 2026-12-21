@@ -121,21 +121,129 @@ const (
 	LLMCodex LLMProvider = "codex"
 )
 
+// DefaultFallbackCooldownSeconds is used when an upstream API failure does not
+// provide a retry-after window and FallbackCooldownSeconds is unset (<= 0).
+const DefaultFallbackCooldownSeconds = 300
+
+// LLMModelCooldown describes an active temporary cooldown for a model candidate.
+type LLMModelCooldown struct {
+	Key       string
+	Provider  string
+	BaseURL   string
+	Model     string
+	Until     time.Time
+	Remaining time.Duration
+	FromAPI   bool
+	Reason    string
+}
+
 // LLMConfig identifies an OpenAI-compatible endpoint and model, or a local
 // Codex app-server backend when Provider is LLMCodex. CredentialKey names an
 // item in SecretStore and may be empty for a local endpoint.
 type LLMConfig struct {
-	Provider        string `json:"provider"`
-	BaseURL         string `json:"baseUrl"`
-	Model           string `json:"model"`
-	CachedModel     string `json:"cachedModel,omitempty"`
-	ReasoningEffort string `json:"reasoningEffort,omitempty"`
-	CredentialKey   string `json:"credentialKey,omitempty"`
+	Provider                string      `json:"provider"`
+	BaseURL                 string      `json:"baseUrl"`
+	Model                   string      `json:"model"`
+	CachedModel             string      `json:"cachedModel,omitempty"`
+	ReasoningEffort         string      `json:"reasoningEffort,omitempty"`
+	CredentialKey           string      `json:"credentialKey,omitempty"`
+	Fallbacks               []LLMConfig `json:"fallbacks,omitempty"`
+	FallbackCooldownSeconds int         `json:"fallbackCooldownSeconds,omitempty"`
 }
 
 // IsCodex reports whether this LLM config selects the local Codex provider.
 func (c LLMConfig) IsCodex() bool {
 	return strings.EqualFold(strings.TrimSpace(c.Provider), string(LLMCodex))
+}
+
+// EffectiveFallbackCooldown returns the default cooldown duration used when
+// an upstream API error does not report a retry window.
+func (c LLMConfig) EffectiveFallbackCooldown() time.Duration {
+	if c.FallbackCooldownSeconds <= 0 {
+		return DefaultFallbackCooldownSeconds * time.Second
+	}
+	return time.Duration(c.FallbackCooldownSeconds) * time.Second
+}
+
+// Clone returns a copy of LLMConfig with Fallbacks deep-copied and any nested
+// Fallbacks stripped to prevent recursion.
+func (c LLMConfig) Clone() LLMConfig {
+	if c.Fallbacks != nil {
+		out := make([]LLMConfig, len(c.Fallbacks))
+		for i, fb := range c.Fallbacks {
+			fb.Fallbacks = nil
+			fb.FallbackCooldownSeconds = 0
+			out[i] = fb
+		}
+		c.Fallbacks = out
+	}
+	return c
+}
+
+// CanonicalKey returns the normalized model identity "provider|baseURL|model"
+// used for candidate deduplication and cooldown tracking.
+func (c LLMConfig) CanonicalKey() string {
+	provider := strings.ToLower(strings.TrimSpace(c.Provider))
+	baseURL := ""
+	if !c.IsCodex() {
+		baseURL = strings.TrimRight(strings.ToLower(strings.TrimSpace(c.BaseURL)), "/")
+	}
+	model := strings.TrimSpace(c.Model)
+	if model == "" {
+		model = strings.TrimSpace(c.CachedModel)
+	}
+	if c.IsCodex() && strings.EqualFold(model, string(LLMCodex)) {
+		model = ""
+	}
+	return provider + "|" + baseURL + "|" + strings.ToLower(model)
+}
+
+func (c LLMConfig) isConfiguredCandidate(primary bool) bool {
+	if c.IsCodex() {
+		return true
+	}
+	isOMLX := strings.EqualFold(strings.TrimSpace(c.Provider), "omlx")
+	if isOMLX {
+		if primary {
+			return true
+		}
+		return strings.TrimSpace(c.Model) != "" || strings.TrimSpace(c.CachedModel) != "" || strings.TrimSpace(c.BaseURL) != ""
+	}
+	if strings.TrimSpace(c.BaseURL) == "" {
+		return false
+	}
+	if primary {
+		return true
+	}
+	return strings.TrimSpace(c.Model) != "" || strings.TrimSpace(c.CachedModel) != ""
+}
+
+// Candidates returns the deduplicated, configured ordered candidate chain
+// starting with the primary model (#1) followed by valid fallbacks (#2, #3...).
+// Nested Fallbacks inside any candidate are ignored and stripped.
+func (c LLMConfig) Candidates() []LLMConfig {
+	out := make([]LLMConfig, 0, 1+len(c.Fallbacks))
+	seen := make(map[string]struct{}, 1+len(c.Fallbacks))
+
+	appendIfValid := func(cand LLMConfig, primary bool) {
+		cand.Fallbacks = nil
+		cand.FallbackCooldownSeconds = 0
+		if !cand.isConfiguredCandidate(primary) {
+			return
+		}
+		key := cand.CanonicalKey()
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, cand)
+	}
+
+	appendIfValid(c, true)
+	for _, fb := range c.Fallbacks {
+		appendIfValid(fb, false)
+	}
+	return out
 }
 
 type HistoryRetention struct {

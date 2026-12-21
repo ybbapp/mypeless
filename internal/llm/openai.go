@@ -54,13 +54,30 @@ func WithHTTPClient(client *http.Client) Option {
 	}
 }
 
+// WithClock injects a custom clock for deterministic cooldown timestamp parsing.
+func WithClock(clock func() time.Time) Option {
+	return func(c *OpenAIClient) {
+		if clock != nil {
+			c.now = clock
+		}
+	}
+}
+
 // OpenAIClient implements domain.LLMClient against OpenAI-compatible HTTP APIs.
 type OpenAIClient struct {
 	omlxMode                  func(context.Context) string
 	secrets                   domain.SecretStore
 	httpClient                *http.Client
+	now                       func() time.Time
 	cacheKeyMu                sync.RWMutex
 	unsupportedPromptCacheKey map[string]bool
+}
+
+func (c *OpenAIClient) clock() time.Time {
+	if c != nil && c.now != nil {
+		return c.now()
+	}
+	return time.Now()
 }
 
 func promptCacheEndpointKey(baseURL, model string) string {
@@ -348,7 +365,7 @@ func (c *OpenAIClient) ListModels(ctx context.Context, config domain.LLMConfig) 
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, parseHTTPError(resp, apiKey)
+		return nil, parseHTTPErrorAt(resp, apiKey, c.clock())
 	}
 
 	var decoded modelsResponse
@@ -461,7 +478,7 @@ func (c *OpenAIClient) requestChat(ctx context.Context, config domain.LLMConfig,
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", parseHTTPError(resp, apiKey)
+		return "", parseHTTPErrorAt(resp, apiKey, c.clock())
 	}
 
 	contentType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
@@ -650,7 +667,7 @@ func (c *OpenAIClient) prepareConfig(ctx context.Context, config domain.LLMConfi
 	if rawBase == "" {
 		return "", "", false, fmt.Errorf("%w: base URL is required", domain.ErrInvalidConfig)
 	}
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
+	if err != nil || parsed.User != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" {
 		return "", "", false, fmt.Errorf("%w: invalid base URL", domain.ErrInvalidConfig)
 	}
 	baseURL = strings.TrimRight(rawBase, "/")
@@ -685,10 +702,26 @@ func (c *OpenAIClient) preferManaged(ctx context.Context, managed stt.OMLXManage
 	return true
 }
 
+func defaultLLMCredentialSlot(provider string) string {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "openai", "deepseek", "openrouter", "gemini", "groq":
+		return "llm." + strings.ToLower(strings.TrimSpace(provider))
+	default:
+		return ""
+	}
+}
+
 func (c *OpenAIClient) credential(ctx context.Context, config domain.LLMConfig, isLocal bool) (string, error) {
 	credKey := strings.TrimSpace(config.CredentialKey)
 	if credKey == "" {
 		if !isLocal {
+			if slot := defaultLLMCredentialSlot(config.Provider); slot != "" && c.secrets != nil {
+				if rawKey, err := c.secrets.Get(ctx, slot); err == nil {
+					if apiKey := strings.TrimSpace(string(rawKey)); apiKey != "" {
+						return apiKey, nil
+					}
+				}
+			}
 			return "", fmt.Errorf("%w: credential key is required for remote endpoint", domain.ErrInvalidConfig)
 		}
 		return "", nil
@@ -742,16 +775,41 @@ func withDefaultTimeout(ctx context.Context, d time.Duration) (context.Context, 
 }
 
 func parseHTTPError(resp *http.Response, apiKey string) error {
+	return parseHTTPErrorAt(resp, apiKey, time.Now())
+}
+
+func parseHTTPErrorAt(resp *http.Response, apiKey string, now time.Time) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBodyBytes))
+	rawBody := string(body)
+	retryAfter, fromAPI := parseRetryAfterFromResponse(resp.Header, rawBody, now)
+
 	var env apiErrorEnvelope
+	var baseErr error
 	if len(body) > 0 && json.Unmarshal(body, &env) == nil && env.Error != nil {
-		return mapAPIError(resp.StatusCode, env.Error, apiKey)
+		msg := redactSecret(strings.TrimSpace(env.Error.Message), apiKey)
+		if msg == "" {
+			msg = http.StatusText(resp.StatusCode)
+		}
+		if !fromAPI {
+			if d, ok := parseRetryAfterFromText(env.Error.Message); ok {
+				retryAfter, fromAPI = clampAPICooldown(d), true
+			}
+		}
+		baseErr = mapStatusErr(resp.StatusCode, msg)
+	} else {
+		msg := redactSecret(strings.TrimSpace(rawBody), apiKey)
+		if msg == "" {
+			msg = http.StatusText(resp.StatusCode)
+		}
+		baseErr = mapStatusErr(resp.StatusCode, msg)
 	}
-	msg := redactSecret(strings.TrimSpace(string(body)), apiKey)
-	if msg == "" {
-		msg = http.StatusText(resp.StatusCode)
+	return &ProviderError{
+		Err:        baseErr,
+		StatusCode: resp.StatusCode,
+		RetryAfter: retryAfter,
+		FromAPI:    fromAPI,
+		Reason:     statusReason(resp.StatusCode),
 	}
-	return mapStatusErr(resp.StatusCode, msg)
 }
 
 func mapAPIError(status int, payload *apiErrorPayload, apiKey string) error {
@@ -759,14 +817,25 @@ func mapAPIError(status int, payload *apiErrorPayload, apiKey string) error {
 	if msg == "" {
 		msg = http.StatusText(status)
 	}
-	return mapStatusErr(status, msg)
+	baseErr := mapStatusErr(status, msg)
+	retryAfter, fromAPI := parseRetryAfterFromText(payload.Message)
+	if fromAPI {
+		retryAfter = clampAPICooldown(retryAfter)
+	}
+	return &ProviderError{
+		Err:        baseErr,
+		StatusCode: status,
+		RetryAfter: retryAfter,
+		FromAPI:    fromAPI,
+		Reason:     statusReason(status),
+	}
 }
 
 func mapStatusErr(status int, msg string) error {
 	switch status {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return fmt.Errorf("%w: HTTP %d: %s", ErrUnauthorized, status, msg)
-	case http.StatusTooManyRequests:
+	case http.StatusTooManyRequests, http.StatusPaymentRequired:
 		return fmt.Errorf("%w: HTTP %d: %s", ErrQuotaExceeded, status, msg)
 	default:
 		return fmt.Errorf("%w: HTTP %d: %s", ErrUpstream, status, msg)
