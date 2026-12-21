@@ -537,6 +537,7 @@ internal class KeyboardSurface(
         override fun run() {
             if (deletePointerId < 0) return
             performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            ime.dismissVoiceRevertOffer()
             ime.input.backspace()
             deleteRepeatCount++
             val nextDelay = if (deleteRepeatCount >= 8) 40L else 85L
@@ -1515,6 +1516,7 @@ internal class KeyboardSurface(
             }
             KeyKind.BACKSPACE -> {
                 lastSingleSpaceMs = 0L
+                ime.dismissVoiceRevertOffer()
                 ime.input.backspace()
                 syncComposingLeftKeyInPlace()
                 refreshAutoCapitalize()

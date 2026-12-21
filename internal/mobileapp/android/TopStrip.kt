@@ -104,44 +104,67 @@ internal class TopStrip(
         visibility = GONE
     }
 
-    // Slot 2: Voice status bar
-    private val voiceBackBtn = keyboard.label("← 键盘").apply {
-        textSize = 13f
-        typeface = keyboard.mediumTypeface
-        setTextColor(keyboard.accentText)
-        background = keyboard.flatRipple(radiusDp = 10, hInsetDp = 2f, vInsetDp = 4f)
-        setPadding(keyboard.dp(8), 0, keyboard.dp(8), 0)
+    // Slot 2: Unified Desktop-Capsule Voice status bar
+    private val voiceCancelBtn = ImageView(ime).apply {
+        scaleType = ImageView.ScaleType.CENTER
+        contentDescription = "取消语音返回键盘"
+        setImageDrawable(CloseXDrawable(keyboard.secondaryInk, keyboard.dpf(1f)))
+        background = squircleBg()
         setOnClickListener {
             performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             keyboard.playKeySound()
-            ime.returnToTyping()
+            ime.cancelVoiceAndReturn()
         }
     }
+    private val voiceStageDot = View(ime)
     private val voiceStatusLabel = keyboard.label("").apply {
         gravity = Gravity.CENTER_VERTICAL or Gravity.START
-        textSize = 13f
+        textSize = if (keyboard.landscape) 12f else 12.5f
         typeface = keyboard.mediumTypeface
         setSingleLine()
         ellipsize = TextUtils.TruncateAt.END
-        compoundDrawablePadding = keyboard.dp(6)
-        setPadding(keyboard.dp(6), 0, keyboard.dp(6), 0)
+    }
+    private val voiceTimerLabel = keyboard.label("").apply {
+        gravity = Gravity.CENTER_VERTICAL or Gravity.START
+        textSize = if (keyboard.landscape) 11f else 11.5f
+        typeface = keyboard.mediumTypeface
+        setTextColor(keyboard.secondaryInk)
+        setSingleLine()
+        fontFeatureSettings = "tnum"
+        visibility = GONE
+    }
+    private val voiceCenterGroup = LinearLayout(ime).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(keyboard.dp(8), 0, keyboard.dp(6), 0)
+        addView(voiceStageDot, LinearLayout.LayoutParams(keyboard.dp(7), keyboard.dp(7)).apply {
+            marginEnd = keyboard.dp(6)
+        })
+        addView(voiceStatusLabel, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, 1f).apply {
+            width = 0
+        })
+        addView(voiceTimerLabel, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            marginStart = keyboard.dp(6)
+        })
     }
     private val voiceActionBtn = keyboard.label("").apply {
-        textSize = 12.5f
+        textSize = if (keyboard.landscape) 11.5f else 12.5f
         typeface = keyboard.mediumTypeface
         setSingleLine()
         ellipsize = TextUtils.TruncateAt.END
-        setPadding(keyboard.dp(10), 0, keyboard.dp(10), 0)
+        setPadding(keyboard.dp(11), 0, keyboard.dp(11), 0)
     }
     private val voiceBar = LinearLayout(ime).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(keyboard.dp(6), 0, keyboard.dp(6), 0)
+        setPadding(keyboard.dp(8), 0, keyboard.dp(8), 0)
         visibility = GONE
-        addView(voiceBackBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
-        addView(voiceStatusLabel, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
-        addView(voiceActionBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+        addView(voiceCancelBtn, LinearLayout.LayoutParams(squircleSizePx, squircleSizePx))
+        addView(voiceCenterGroup, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        addView(voiceActionBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, squircleSizePx))
     }
+    private var lastVoiceActionStyle: Int = -1
+    private var lastVoiceDotColor: Int = Int.MIN_VALUE
 
     // Slot 2b: Drawer top bar ([⌃] + [💻 <主机名> · 在线 ● ▾] + [⚙])
     private val drawerBackBtn = ImageView(ime).apply {
@@ -524,9 +547,35 @@ internal class TopStrip(
         addView(clipDismissBtn, LinearLayout.LayoutParams(keyboard.dp(30), LayoutParams.MATCH_PARENT))
     }
 
+    // 6-second post-polish lightweight revert capsule (`✦ 已润色 · 用原稿`)
+    private val revertCapsule = keyboard.label("✦ 已润色 · 用原稿").apply {
+        gravity = Gravity.CENTER
+        textSize = if (keyboard.landscape) 12f else 12.5f
+        typeface = keyboard.mediumTypeface
+        setTextColor(keyboard.indigoInk)
+        setSingleLine()
+        ellipsize = TextUtils.TruncateAt.END
+        contentDescription = "换用原稿"
+        background = capsuleBg(fill = keyboard.indigoBg, border = keyboard.indigoBorder, borderWidthDp = 0.75f)
+        setPadding(keyboard.dp(12), 0, keyboard.dp(12), 0)
+        visibility = GONE
+        setOnClickListener {
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            keyboard.playKeySound(AudioManager.FX_KEYPRESS_STANDARD)
+            ime.revertPolishedToRaw()
+        }
+    }
+
     private val centerSlot = FrameLayout(ime).apply {
         addView(
             clipCapsule,
+            LayoutParams(LayoutParams.WRAP_CONTENT, squircleSizePx, Gravity.CENTER).apply {
+                marginStart = keyboard.dp(6)
+                marginEnd = keyboard.dp(6)
+            }
+        )
+        addView(
+            revertCapsule,
             LayoutParams(LayoutParams.WRAP_CONTENT, squircleSizePx, Gravity.CENTER).apply {
                 marginStart = keyboard.dp(6)
                 marginEnd = keyboard.dp(6)
@@ -740,38 +789,93 @@ internal class TopStrip(
         }
     }
 
-    fun showVoice(statusText: String, dotColor: Int, listening: Boolean, hostTitle: String, onStop: () -> Unit, onHost: () -> Unit) {
+    fun showVoice(
+        phase: VoicePhase,
+        statusText: String,
+        dotColor: Int,
+        elapsedText: String,
+        canSkipPolish: Boolean,
+        hostTitle: String,
+        onStop: () -> Unit,
+        onSkipPolish: () -> Unit,
+        onHost: () -> Unit
+    ) {
         switchSlot(Slot.VOICE)
+        if (lastVoiceDotColor != dotColor) {
+            lastVoiceDotColor = dotColor
+            voiceStageDot.background = keyboard.dotDrawable(dotColor, 7)
+        }
         voiceStatusLabel.text = statusText
-        voiceStatusLabel.setTextColor(if (listening) keyboard.ink else keyboard.secondaryInk)
-        voiceStatusLabel.setCompoundDrawables(keyboard.dotDrawable(dotColor, 7), null, null, null)
-        if (listening) {
-            voiceActionBtn.text = "停止"
-            voiceActionBtn.setTextColor(keyboard.dangerOn)
-            voiceActionBtn.background = keyboard.flatRipple(
-                fill = keyboard.danger,
-                radiusDp = 14,
-                hInsetDp = 2f,
-                vInsetDp = 6f,
-                ripple = keyboard.rippleOnAccent
-            )
-            voiceActionBtn.setOnClickListener {
-                voiceActionBtn.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                onStop()
+        voiceStatusLabel.setTextColor(
+            when (phase) {
+                VoicePhase.POLISHING -> keyboard.indigoInk
+                VoicePhase.LISTENING, VoicePhase.TRANSCRIBING, VoicePhase.RECOVERY -> keyboard.ink
+                else -> keyboard.secondaryInk
             }
-        } else {
-            voiceActionBtn.text = hostTitle
-            voiceActionBtn.setTextColor(keyboard.ink)
-            voiceActionBtn.background = keyboard.flatRipple(
-                fill = keyboard.cardBg,
-                radiusDp = 14,
-                hInsetDp = 2f,
-                vInsetDp = 6f,
-                border = keyboard.cardBorder
-            )
-            voiceActionBtn.setOnClickListener {
-                voiceActionBtn.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                onHost()
+        )
+        if (elapsedText.isNotEmpty()) {
+            voiceTimerLabel.text = elapsedText
+            if (voiceTimerLabel.visibility != VISIBLE) voiceTimerLabel.visibility = VISIBLE
+        } else if (voiceTimerLabel.visibility != GONE) {
+            voiceTimerLabel.visibility = GONE
+        }
+
+        val actionStyle = when {
+            phase == VoicePhase.LISTENING -> 1
+            phase == VoicePhase.POLISHING && canSkipPolish -> 2
+            else -> 3
+        }
+        when (actionStyle) {
+            1 -> {
+                voiceActionBtn.text = "停止"
+                voiceActionBtn.contentDescription = "停止录音"
+                if (lastVoiceActionStyle != 1) {
+                    lastVoiceActionStyle = 1
+                    voiceActionBtn.setTextColor(keyboard.dangerOn)
+                    voiceActionBtn.background = capsuleBg(
+                        fill = keyboard.danger,
+                        border = Color.TRANSPARENT,
+                        borderWidthDp = 0f
+                    )
+                }
+                voiceActionBtn.setOnClickListener {
+                    voiceActionBtn.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    onStop()
+                }
+            }
+            2 -> {
+                voiceActionBtn.text = "跳过润色"
+                voiceActionBtn.contentDescription = "跳过润色并直接上屏"
+                if (lastVoiceActionStyle != 2) {
+                    lastVoiceActionStyle = 2
+                    voiceActionBtn.setTextColor(keyboard.indigoInk)
+                    voiceActionBtn.background = capsuleBg(
+                        fill = keyboard.indigoBg,
+                        border = keyboard.indigoBorder,
+                        borderWidthDp = 0.75f
+                    )
+                }
+                voiceActionBtn.setOnClickListener {
+                    voiceActionBtn.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    onSkipPolish()
+                }
+            }
+            else -> {
+                voiceActionBtn.text = hostTitle
+                voiceActionBtn.contentDescription = "切换算力电脑"
+                if (lastVoiceActionStyle != 3) {
+                    lastVoiceActionStyle = 3
+                    voiceActionBtn.setTextColor(keyboard.ink)
+                    voiceActionBtn.background = capsuleBg(
+                        fill = keyboard.cardBg,
+                        border = keyboard.cardBorder,
+                        borderWidthDp = 0.5f
+                    )
+                }
+                voiceActionBtn.setOnClickListener {
+                    voiceActionBtn.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    onHost()
+                }
             }
         }
     }
@@ -841,7 +945,8 @@ internal class TopStrip(
         statusDotColor: Int,
         clipLabel: String?,
         clipExtractedUrl: String? = null,
-        canPolish: Boolean
+        canPolish: Boolean,
+        revertLabel: String? = null
     ) {
         switchSlot(Slot.IDLE)
         if (statusDotColor != lastDrawerDotColor) {
@@ -849,7 +954,19 @@ internal class TopStrip(
             drawerToggleBtn.setImageDrawable(brandMarkDrawable(statusDotColor))
         }
         val narrowScreen = resources.configuration.screenWidthDp in 1..329
-        if (clipLabel != null) {
+        if (revertLabel != null) {
+            clipCapsule.visibility = GONE
+            revertCapsule.text = revertLabel
+            if (revertCapsule.visibility != VISIBLE) {
+                revertCapsule.visibility = VISIBLE
+                revertCapsule.animate().cancel()
+                revertCapsule.alpha = 0f
+                revertCapsule.animate().alpha(1f).setDuration(140L).start()
+            }
+            setVoiceCompact(true)
+            polishBtn.visibility = GONE
+        } else if (clipLabel != null) {
+            revertCapsule.visibility = GONE
             val isDualLink = !clipExtractedUrl.isNullOrEmpty()
             clipTextView.visibility = if (isDualLink) GONE else VISIBLE
             clipLinkBtn.visibility = if (isDualLink) VISIBLE else GONE
@@ -863,6 +980,7 @@ internal class TopStrip(
             setVoiceCompact(true)
             polishBtn.visibility = GONE
         } else {
+            revertCapsule.visibility = GONE
             clipCapsule.visibility = GONE
             setVoiceCompact(narrowScreen)
             val targetPolishVis = if (canPolish) VISIBLE else GONE

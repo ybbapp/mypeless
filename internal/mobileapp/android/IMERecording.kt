@@ -15,10 +15,11 @@ internal class IMERecording(
     private val app: String,
     private val phone: String,
     private val canRecord: Boolean,
+    private val cancelHandle: ComputeCancelHandle,
     private val started: (Boolean) -> Unit,
     private val preview: (String) -> Unit,
     private val finishing: () -> Unit,
-    private val delta: (String) -> Unit
+    private val onEvent: (VoiceStreamEvent) -> Unit
 ) {
     private val stopped = CountDownLatch(1)
     private val previewing = AtomicBoolean()
@@ -28,10 +29,11 @@ internal class IMERecording(
 
     fun cancel() {
         cancelled = true
+        cancelHandle.cancel()
         stop()
     }
 
-    fun run(): String {
+    fun run(): VoiceFinalResult {
         val shared = runCatching { route.shared("start") }.getOrNull()
         if (shared?.optBoolean("shared") == true) {
             val id = shared.getString("sessionId")
@@ -45,20 +47,20 @@ internal class IMERecording(
                         response.optString("text")
                     }
                 }
-                check(!cancelled)
+                check(!cancelled && !cancelHandle.cancelled)
                 finishing()
-                return route.shared("stop", id, delta).getString("text")
+                return route.sharedStop(id, cancelHandle, onEvent)
             } catch (error: Exception) {
                 runCatching { route.shared("cancel", id) }
                 throw error
             }
         }
-        check(!cancelled)
+        check(!cancelled && !cancelHandle.cancelled)
         if (!canRecord) throw SecurityException()
         val audio = capture()
-        check(!cancelled && audio.isNotEmpty())
+        check(!cancelled && !cancelHandle.cancelled && audio.isNotEmpty())
         finishing()
-        return route.dictate(audio, app, phone, delta)
+        return route.dictateStream(audio, app, phone, cancelHandle, onEvent)
     }
 
     // A slow preview may skip snapshots, never block AudioRecord.read or queue stale audio.
@@ -66,9 +68,9 @@ internal class IMERecording(
         if (!previewing.compareAndSet(false, true)) return
         thread {
             try {
-                if (stopped.count != 0L) {
+                if (stopped.count != 0L && !cancelled) {
                     val text = runCatching(fetch).getOrNull()
-                    if (!text.isNullOrBlank() && stopped.count != 0L) preview(text)
+                    if (!text.isNullOrBlank() && stopped.count != 0L && !cancelled) preview(text)
                 }
             } finally {
                 previewing.set(false)
@@ -94,7 +96,7 @@ internal class IMERecording(
                 bytes.write(buffer, 0, count)
                 if (bytes.size() >= nextPreview && !previewing.get()) {
                     val snapshot = bytes.toByteArray()
-                    requestPreview { route.dictate(snapshot, app, phone) }
+                    requestPreview { route.dictatePreview(snapshot, app, phone) }
                     nextPreview = bytes.size() + 38400
                 }
             }
