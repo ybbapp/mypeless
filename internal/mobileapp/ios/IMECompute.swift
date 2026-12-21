@@ -106,16 +106,51 @@ enum IMEStore {
     }
 }
 
-// Probe in parallel, then submit audio/text exactly once. All completions run
-// on the main queue, including cancellation from the keyboard.
+// Probe in parallel, then submit audio/text exactly once. Lock-protected so
+// background discovery can register probes safely while the main queue cancels.
 final class IMERouteTask {
-    var probes: [URLSessionDataTask] = []
-    var selected: URLSessionDataTask?
-    var finished = false
+    private let lock = NSLock()
+    private var _probes: [URLSessionDataTask] = []
+    private var _selected: URLSessionDataTask?
+    private var _finished = false
+
+    var probes: [URLSessionDataTask] {
+        get { lock.lock(); defer { lock.unlock() }; return _probes }
+        set { lock.lock(); _probes = newValue; lock.unlock() }
+    }
+
+    var selected: URLSessionDataTask? {
+        get { lock.lock(); defer { lock.unlock() }; return _selected }
+        set { lock.lock(); _selected = newValue; lock.unlock() }
+    }
+
+    var finished: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _finished }
+        set { lock.lock(); _finished = newValue; lock.unlock() }
+    }
+
+    @discardableResult
+    func addProbe(_ task: URLSessionDataTask) -> Bool {
+        lock.lock()
+        if _finished {
+            lock.unlock()
+            task.cancel()
+            return false
+        }
+        _probes.append(task)
+        lock.unlock()
+        return true
+    }
+
     func cancel() {
-        finished = true
-        probes.forEach { $0.cancel() }
-        selected?.cancel()
+        lock.lock()
+        _finished = true
+        let tasks = _probes
+        let current = _selected
+        _probes.removeAll()
+        lock.unlock()
+        tasks.forEach { $0.cancel() }
+        current?.cancel()
     }
 }
 
@@ -388,66 +423,94 @@ struct IMEEndpoint {
 
 extension IMECompute {
     // No bearer or device identity leaves the phone before a fresh proof.
+    // All network callbacks, JSON parsing, and getifaddrs(onLink) run on a
+    // dedicated background OperationQueue; only the final sorted summary
+    // dispatches back to DispatchQueue.main.
     func discover(_ hosts: [[String: Any]], done: @escaping ([IMEEndpoint]) -> Void) -> IMERouteTask {
         let batch = IMERouteTask()
-        let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: .main)
+        let queue = OperationQueue()
+        queue.name = "mypeless.ime.discover"
+        queue.qualityOfService = .utility
+        queue.maxConcurrentOperationCount = 1
+        let session = URLSession(configuration: .ephemeral, delegate: self, delegateQueue: queue)
         let group = DispatchGroup()
+        let resultsLock = NSLock()
         var results = [IMEEndpoint]()
-        for (index, config) in hosts.enumerated() {
-            guard let token = config["computeToken"] as? String, !token.isEmpty,
-                  let device = config["deviceID"] as? String, !device.isEmpty,
-                  let port = config["computePort"] as? Int, (1...65535).contains(port),
-                  let primary = config["ip"] as? String else { continue }
-            for ip in Set((config["ips"] as? [String] ?? []) + [primary]) {
-                var addr = in6_addr()
-                guard inet_pton(AF_INET, ip, &addr) == 1 || inet_pton(AF_INET6, ip, &addr) == 1 else { continue }
-                var url = URLComponents()
-                url.scheme = "http"
-                url.host = ip.contains(":") ? "[\(ip)]" : ip
-                url.port = port
-                url.path = "/api/compute/route"
-                guard let endpoint = url.url else { continue }
-                url.path = "/api/compute/ping"
-                guard let ping = url.url else { continue }
-                let nonce = UUID().uuidString
-                let proof = Data(HMAC<SHA256>.authenticationCode(for: Data(("mypeless-route:" + nonce).utf8),
-                    using: SymmetricKey(data: Data(token.utf8)))).base64EncodedString()
-                var probe = URLRequest(url: endpoint, timeoutInterval: 1.5)
-                probe.setValue(nonce, forHTTPHeaderField: "X-Mypeless-Nonce")
-                group.enter()
-                let start = ProcessInfo.processInfo.systemUptime
-                let task = session.dataTask(with: probe) { _, response, _ in
-                    defer { group.leave() }
-                    guard !batch.finished, let http = response as? HTTPURLResponse, http.statusCode == 204,
-                          http.value(forHTTPHeaderField: "X-Mypeless-Proof") == proof else { return }
-                    var request = URLRequest(url: ping, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
-                    request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-                    request.setValue(device, forHTTPHeaderField: "X-Mypeless-Device-ID")
-                    group.enter()
-                    let check = session.dataTask(with: request) { data, response, _ in
+        group.enter()
+        queue.addOperation {
+            defer { group.leave() }
+            guard !batch.finished else { return }
+            for (index, config) in hosts.enumerated() {
+                guard !batch.finished else { break }
+                guard let token = config["computeToken"] as? String, !token.isEmpty,
+                      let device = config["deviceID"] as? String, !device.isEmpty,
+                      let port = config["computePort"] as? Int, (1...65535).contains(port),
+                      let primary = config["ip"] as? String else { continue }
+                for ip in Set((config["ips"] as? [String] ?? []) + [primary]) {
+                    guard !batch.finished else { break }
+                    var addr = in6_addr()
+                    guard inet_pton(AF_INET, ip, &addr) == 1 || inet_pton(AF_INET6, ip, &addr) == 1 else { continue }
+                    var url = URLComponents()
+                    url.scheme = "http"
+                    url.host = ip.contains(":") ? "[\(ip)]" : ip
+                    url.port = port
+                    url.path = "/api/compute/route"
+                    guard let endpoint = url.url else { continue }
+                    url.path = "/api/compute/ping"
+                    guard let ping = url.url else { continue }
+                    let nonce = UUID().uuidString
+                    let proof = Data(HMAC<SHA256>.authenticationCode(for: Data(("mypeless-route:" + nonce).utf8),
+                        using: SymmetricKey(data: Data(token.utf8)))).base64EncodedString()
+                    var probe = URLRequest(url: endpoint, timeoutInterval: 1.5)
+                    probe.setValue(nonce, forHTTPHeaderField: "X-Mypeless-Nonce")
+                    let start = ProcessInfo.processInfo.systemUptime
+                    let task = session.dataTask(with: probe) { _, response, _ in
                         defer { group.leave() }
-                        guard !batch.finished, (response as? HTTPURLResponse)?.statusCode == 200,
-                              let data, data.count <= 8192,
-                              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                              json["ok"] as? Bool == true else { return }
-                        let ai = json["aiConfigured"] as? Bool
-                        var target = config
-                        target["ip"] = ip
-                        target["ips"] = [ip]
-                        target["verifyRoute"] = true
-                        let ms = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
-                        results.append(IMEEndpoint(index: index, config: target, local: IMEEndpoint.onLink(ip), milliseconds: ms, ai: ai))
+                        guard !batch.finished, let http = response as? HTTPURLResponse, http.statusCode == 204,
+                              http.value(forHTTPHeaderField: "X-Mypeless-Proof") == proof else { return }
+                        var request = URLRequest(url: ping, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 2)
+                        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+                        request.setValue(device, forHTTPHeaderField: "X-Mypeless-Device-ID")
+                        let check = session.dataTask(with: request) { data, response, _ in
+                            defer { group.leave() }
+                            guard !batch.finished, (response as? HTTPURLResponse)?.statusCode == 200,
+                                  let data, data.count <= 8192,
+                                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                                  json["ok"] as? Bool == true else { return }
+                            let ai = json["aiConfigured"] as? Bool
+                            var target = config
+                            target["ip"] = ip
+                            target["ips"] = [ip]
+                            target["verifyRoute"] = true
+                            let ms = Int((ProcessInfo.processInfo.systemUptime - start) * 1000)
+                            let found = IMEEndpoint(index: index, config: target, local: IMEEndpoint.onLink(ip), milliseconds: ms, ai: ai)
+                            resultsLock.lock()
+                            results.append(found)
+                            resultsLock.unlock()
+                        }
+                        group.enter()
+                        if batch.addProbe(check) {
+                            check.resume()
+                        } else {
+                            group.leave()
+                        }
                     }
-                    batch.probes.append(check)
-                    check.resume()
+                    group.enter()
+                    if batch.addProbe(task) {
+                        task.resume()
+                    } else {
+                        group.leave()
+                    }
                 }
-                batch.probes.append(task)
-                task.resume()
             }
         }
         group.notify(queue: .main) {
             session.finishTasksAndInvalidate()
-            if !batch.finished { done(results.sorted { $0.precedes($1) }) }
+            guard !batch.finished else { return }
+            resultsLock.lock()
+            let sorted = results.sorted { $0.precedes($1) }
+            resultsLock.unlock()
+            done(sorted)
         }
         return batch
     }
