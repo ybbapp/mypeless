@@ -14,6 +14,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private let motion = CMMotionManager()
     private var handsetEpoch = 0
     private var practice = false
+    private var backgrounded = false
     private var posture = ""
     private var lastCallReady: Bool?
     private var isNear = false
@@ -56,6 +57,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
 
     deinit {
         lanBrowser.stop()
+        motion.stopDeviceMotionUpdates()
         motion.stopAccelerometerUpdates()
         CFNotificationCenterRemoveEveryObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque())
         captureTimer?.invalidate()
@@ -97,7 +99,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                     DispatchQueue.main.async { [weak remote] in remote?.keyboardCapture(active) }
                 }, event, nil, .deliverImmediately)
         }
-        NotificationCenter.default.addObserver(self, selector: #selector(checkBridge), name: UIApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(becameActive), name: UIApplication.didBecomeActiveNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(enteredBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(interruption(_:)),
             name: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance())
@@ -108,9 +110,17 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         WatchSync.shared.activate()
     }
 
+    @objc private func becameActive() {
+        backgrounded = false
+        syncProximityMonitoring()
+        checkBridge()
+    }
+
     @objc private func enteredBackground() {
+        backgrounded = true
         lanBrowser.stop()
         cancelBridge()
+        syncProximityMonitoring()
         PluginHost.emit("remoteinput", "background")
     }
 
@@ -124,7 +134,27 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     }
 
     private var monitoringHandset: Bool {
-        handsetEpoch != 0 && (practice || lastCallReady == true)
+        handsetEpoch != 0 && (practice || lastCallReady == true || !backgrounded)
+    }
+
+    private func stopHandsetMotion() {
+        motion.stopDeviceMotionUpdates()
+        motion.stopAccelerometerUpdates()
+        posture = ""
+    }
+
+    // CoreMotion gravity points downward toward Earth (in units of g):
+    //   faceDown   : screen faces ground       -> g.z >  0.82
+    //   upsideDown : top edge faces ground     -> g.y >  0.70
+    //   flat       : screen up / low tilt      -> abs(g.z) > 0.82 && g.y > -0.48
+    //   raised     : ~38°-85° upright to mouth -> g.y <= -0.62, g.z in [-0.80, 0.20], |g.x| <= 0.45
+    //   upright    : other upright angles
+    private func classifyGravity(x: Double, y: Double, z: Double) -> String {
+        if z > 0.82 { return "faceDown" }
+        if y > 0.70 { return "upsideDown" }
+        if abs(z) > 0.82 && y > -0.48 { return "flat" }
+        if y <= -0.62 && z >= -0.80 && z <= 0.20 && abs(x) <= 0.45 { return "raised" }
+        return "upright"
     }
 
     private func syncProximityMonitoring() {
@@ -133,28 +163,44 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         if device.isProximityMonitoringEnabled != wanted {
             device.isProximityMonitoringEnabled = wanted
         }
-        let available = device.isProximityMonitoringEnabled
-        if wanted {
-            PluginHost.emit("remoteinput", "proximityAvailable", ["epoch": handsetEpoch,
-                "available": available, "screenOff": available])
+        let proximityAvailable = device.isProximityMonitoringEnabled
+        let raiseAvailable = motion.isDeviceMotionAvailable || motion.isAccelerometerAvailable
+        let available = proximityAvailable || raiseAvailable
+        if monitoringHandset {
+            PluginHost.emit("remoteinput", "proximityAvailable", [
+                "epoch": handsetEpoch,
+                "available": available,
+                "proximityAvailable": proximityAvailable,
+                "raiseAvailable": raiseAvailable,
+                "screenOff": proximityAvailable,
+            ])
         }
         if monitoringHandset && available {
-            if !motion.isAccelerometerAvailable {
+            if !raiseAvailable {
                 sendPosture("upright")
+            } else if motion.isDeviceMotionAvailable {
+                if !motion.isDeviceMotionActive {
+                    motion.deviceMotionUpdateInterval = 0.05
+                    let epoch = handsetEpoch
+                    motion.startDeviceMotionUpdates(to: .main) { [weak self] sample, _ in
+                        guard let self, self.monitoringHandset, self.handsetEpoch == epoch,
+                              let g = sample?.gravity else { return }
+                        self.sendPosture(self.classifyGravity(x: g.x, y: g.y, z: g.z))
+                    }
+                }
             } else if !motion.isAccelerometerActive {
-                motion.accelerometerUpdateInterval = 0.2
+                motion.accelerometerUpdateInterval = 0.05
                 let epoch = handsetEpoch
                 motion.startAccelerometerUpdates(to: .main) { [weak self] sample, _ in
                     guard let self, self.monitoringHandset, self.handsetEpoch == epoch,
                           let a = sample?.acceleration else { return }
-                    self.sendPosture(a.z > 0.85 ? "faceDown" : a.y > 0.75 ? "upsideDown" : "upright")
+                    self.sendPosture(self.classifyGravity(x: a.x, y: a.y, z: a.z))
                 }
             }
         } else {
-            motion.stopAccelerometerUpdates()
-            posture = ""
+            stopHandsetMotion()
         }
-        if available {
+        if proximityAvailable {
             proximityChanged()
         } else if isNear {
             isNear = false
@@ -656,8 +702,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                 }
                 return reply(.success(micModeStatus()))
             case "handset":
-                motion.stopAccelerometerUpdates()
-                posture = ""
+                stopHandsetMotion()
                 handsetEpoch = args["epoch"] as? Int ?? 0
                 practice = args["practice"] as? Bool == true
                 syncProximityMonitoring()

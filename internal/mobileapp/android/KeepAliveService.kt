@@ -16,6 +16,8 @@ import android.hardware.SensorManager
 import android.os.Build
 import android.os.PowerManager
 import org.json.JSONObject
+import kotlin.math.abs
+import kotlin.math.sqrt
 
 class KeepAliveService : Service() {
     private var wake: PowerManager.WakeLock? = null
@@ -73,7 +75,10 @@ class KeepAliveService : Service() {
 }
 
 // Service, plugin calls and sensor callbacks all run on the main looper.
-internal class HandsetSensors private constructor(private val epoch: Int) : SensorEventListener {
+internal class HandsetSensors private constructor(
+    private val epoch: Int,
+    private val practice: Boolean,
+) : SensorEventListener {
     companion object {
         private var foregroundMic = false
         private var capturing = false
@@ -82,7 +87,6 @@ internal class HandsetSensors private constructor(private val epoch: Int) : Sens
 
         fun serviceReady(value: Boolean) {
             foregroundMic = value
-            if (!value) configure(0, false)
             reportReady()
         }
 
@@ -93,28 +97,47 @@ internal class HandsetSensors private constructor(private val epoch: Int) : Sens
 
         private fun reportReady() {
             val active = foregroundMic && capturing
-            if (active == ready) return
-            ready = active
-            if (!ready) configure(0, false)
-            PluginHost.emit("remoteinput", "keepAliveReady", JSONObject().put("ready", ready))
+            if (active != ready) {
+                ready = active
+                PluginHost.emit("remoteinput", "keepAliveReady", JSONObject().put("ready", ready))
+            }
+            // Only stop sensors on keep-alive loss when the UI is actually in background.
+            val activeSensors = current
+            if (!ready && activeSensors != null && !activeSensors.practice && PluginHost.activity == null) {
+                configure(0, false)
+            }
         }
 
         fun configure(epoch: Int, practice: Boolean) {
             current?.close()
             current = null
-            if (epoch == 0 || (!ready && !practice)) return
-            val sensors = HandsetSensors(epoch)
+            if (epoch == 0) return
+            if (!practice && !ready && PluginHost.activity == null) return
+            val sensors = HandsetSensors(epoch, practice)
             current = sensors
             val available = runCatching { sensors.start() }.getOrDefault(false)
-            if (!available) sensors.close()
-            sensors.emit("proximityAvailable", JSONObject().put("available", available)
-                .put("screenOff", sensors.screenLock?.isHeld == true))
+            if (!available) {
+                sensors.close()
+                current = null
+            }
+            sensors.emit(
+                "proximityAvailable",
+                JSONObject()
+                    .put("available", available)
+                    .put("proximityAvailable", sensors.proximityAvailable)
+                    .put("raiseAvailable", sensors.raiseAvailable)
+                    .put("screenOff", sensors.screenLock?.isHeld == true)
+            )
         }
     }
 
     private val manager = PluginHost.context.getSystemService(SensorManager::class.java)
     private var screenLock: PowerManager.WakeLock? = null
+    private var proximityAvailable = false
+    private var raiseAvailable = false
     private var posture = ""
+    private val gravity = FloatArray(3)
+    private var gravityInit = false
 
     private fun emit(name: String, data: JSONObject) {
         PluginHost.emit("remoteinput", name, data.put("epoch", epoch))
@@ -123,21 +146,27 @@ internal class HandsetSensors private constructor(private val epoch: Int) : Sens
     private fun start(): Boolean {
         val sensors = manager ?: return false
         val proximity = sensors.getDefaultSensor(Sensor.TYPE_PROXIMITY, true)
-            ?: sensors.getDefaultSensor(Sensor.TYPE_PROXIMITY, false) ?: return false
-        if (proximity.maximumRange <= 0 || !sensors.registerListener(this, proximity, SensorManager.SENSOR_DELAY_NORMAL)) return false
-        val acceleration = sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-        if (acceleration == null || !sensors.registerListener(this, acceleration, 200_000)) {
-            reportPosture("upright")
-        }
-        runCatching {
-            val power = PluginHost.context.getSystemService(PowerManager::class.java)
-            val level = PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK
-            if (power?.isWakeLockLevelSupported(level) == true) {
-                screenLock = power.newWakeLock(level, "Mypeless:Handset")
-                screenLock?.acquire()
+            ?: sensors.getDefaultSensor(Sensor.TYPE_PROXIMITY, false)
+        if (proximity != null && proximity.maximumRange > 0 &&
+            sensors.registerListener(this, proximity, SensorManager.SENSOR_DELAY_NORMAL)
+        ) {
+            proximityAvailable = true
+            runCatching {
+                val power = PluginHost.context.getSystemService(PowerManager::class.java)
+                val level = PowerManager.PROXIMITY_SCREEN_OFF_WAKE_LOCK
+                if (power?.isWakeLockLevelSupported(level) == true) {
+                    screenLock = power.newWakeLock(level, "Mypeless:Handset")
+                    screenLock?.acquire()
+                }
             }
         }
-        return true
+        val acceleration = sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        if (acceleration != null && sensors.registerListener(this, acceleration, 50_000)) {
+            raiseAvailable = true
+        } else if (proximityAvailable) {
+            reportPosture("upright")
+        }
+        return proximityAvailable || raiseAvailable
     }
 
     private fun close() {
@@ -161,11 +190,39 @@ internal class HandsetSensors private constructor(private val epoch: Int) : Sens
                 val near = event.values[0] < minOf(5f, event.sensor.maximumRange)
                 emit("proximity", JSONObject().put("near", near))
             }
-            Sensor.TYPE_ACCELEROMETER -> reportPosture(when {
-                event.values[2] < -0.85f * SensorManager.GRAVITY_EARTH -> "faceDown"
-                event.values[1] < -0.75f * SensorManager.GRAVITY_EARTH -> "upsideDown"
-                else -> "upright"
-            })
+            Sensor.TYPE_ACCELEROMETER -> {
+                if (!gravityInit) {
+                    gravity[0] = event.values[0]
+                    gravity[1] = event.values[1]
+                    gravity[2] = event.values[2]
+                    gravityInit = true
+                } else {
+                    val alpha = 0.65f
+                    gravity[0] = alpha * gravity[0] + (1f - alpha) * event.values[0]
+                    gravity[1] = alpha * gravity[1] + (1f - alpha) * event.values[1]
+                    gravity[2] = alpha * gravity[2] + (1f - alpha) * event.values[2]
+                }
+                val norm = sqrt(gravity[0] * gravity[0] + gravity[1] * gravity[1] + gravity[2] * gravity[2])
+                if (norm < 1f) return
+                val gx = gravity[0] / norm
+                val gy = gravity[1] / norm
+                val gz = gravity[2] / norm
+                // Android accelerometer measures upward reaction force:
+                //   faceDown   : screen faces ground       -> gz < -0.82
+                //   upsideDown : top edge faces ground     -> gy < -0.70
+                //   flat       : screen up / low tilt      -> abs(gz) > 0.82 && gy < 0.48
+                //   raised     : ~38°-85° upright to mouth -> gy >= 0.62, gz in [-0.20, 0.80], |gx| <= 0.45
+                //   upright    : other upright angles
+                reportPosture(
+                    when {
+                        gz < -0.82f -> "faceDown"
+                        gy < -0.70f -> "upsideDown"
+                        abs(gz) > 0.82f && gy < 0.48f -> "flat"
+                        gy >= 0.62f && gz in -0.20f..0.80f && abs(gx) <= 0.45f -> "raised"
+                        else -> "upright"
+                    }
+                )
+            }
         }
     }
 }

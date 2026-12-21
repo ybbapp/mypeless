@@ -276,23 +276,30 @@ func (remote *app) content() {
 					watch(remote, h.buttonLabel, func() {
 						label := h.buttonLabel()
 						if !h.HandsetModeEnabled {
-							topIconBtn(label, "phone-wave", th.TextMuted, th.ControlBg, th.BorderSubtle, func() {
+							ui.Box().KeepFocus().Role(ui.RoleButton).Label(label).OnClick(func() {
 								remote.lastActivity = context.Now()
 								h.toggle()
+							}).Style(
+								s.Width(36), s.Basis(36), s.Height(36), s.Grow(0), s.NoShrink(true),
+								s.Radius(radiusControl), s.Background(th.ControlBg),
+								s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
+								s.Align(s.Center), s.Justify(s.Center),
+								s.Pressed(s.Scale(.93)),
+								ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+							).Draw(func(p *ui.Painter, r ui.Rect) {
+								drawRaiseIcon(p, r, th.TextMuted)
 							})
 							return
 						}
-						short := "暂停"
+						short, state := h.topStatus()
 						bg, border, fg := th.ControlBg, th.BorderSubtle, th.TextMuted
-						switch {
-						case h.gate.muted:
-							short = "静音"
-						case h.automatic && !h.gate.practice:
-							short = "听写"
+						switch state {
+						case "live":
 							bg, border, fg = th.LiveLocked, s.Transparent, th.White
-						case h.watching && h.available && h.gate.micLive && h.farSeen && !h.gate.practice:
-							short = "待命"
-							bg, border, fg = th.LiveLocked, s.Transparent, th.White
+						case "arming":
+							bg, border, fg = th.AccentSoft, th.Accent.Alpha(0.45), th.AccentText
+						case "ready":
+							bg, border, fg = th.SuccessSoft, th.LiveLocked.Alpha(0.35), th.SuccessText
 						}
 						ui.Row().KeepFocus().Role(ui.RoleButton).Label(label).OnClick(func() {
 							remote.lastActivity = context.Now()
@@ -306,7 +313,7 @@ func (remote *app) content() {
 							ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
 						).Children(func() {
 							ui.Box().Style(s.Width(16), s.Height(16), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
-								drawIcon(p, r, "phone-wave", fg)
+								drawRaiseIcon(p, r, fg)
 							})
 							ui.Text(short).Style(s.FontSize(12.5), s.FontWeight(s.Semibold), s.TextColor(fg), s.MaxLines(1))
 						})
@@ -976,7 +983,12 @@ func (remote *app) preferences() {
 					s.Background(cardControlBg(th)), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
 				)
 				if h.HandsetModeEnabled {
-					btn.Style(s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText))
+					_, state := h.topStatus()
+					if state == "live" || state == "ready" {
+						btn.Style(s.Background(th.SuccessSoft), s.BorderColor(th.LiveLocked.Alpha(0.35)), s.TextColor(th.SuccessText))
+					} else {
+						btn.Style(s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText))
+					}
 				}
 			})
 		}

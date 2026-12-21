@@ -266,7 +266,7 @@ func TestComposerClipboardAndSheet(t *testing.T) {
 		t.Fatal(v.Texts())
 	}
 	v.Type("草稿")
-	v.click("话筒模式")
+	v.click("抬手即说")
 	if active, _ := v.TextInputActive(); active || v.remote.keyboardOpen.Peek() || !v.remote.handset.open.Peek() || v.remote.text.Peek() != "草稿" {
 		t.Fatal(v.Texts())
 	}
