@@ -411,7 +411,7 @@ func (c *Controller) runRemoteCompute(
 			return result, outcome, err
 		}
 		entry.Language, entry.Duration, entry.Provider = trans.Language, req.Audio.Duration, settings.STT.Provider
-		result.RawText, result.STTModel = trans.Text, sttModelName(settings.STT)
+		result.RawText, result.STTModel = strings.TrimSpace(trans.Text), sttModelName(settings.STT)
 		if result.STTModel == "" {
 			result.STTModel = sttEngine.Name()
 		}
@@ -419,6 +419,9 @@ func (c *Controller) runRemoteCompute(
 	if strings.TrimSpace(result.RawText) == "" {
 		failRemoteCapsule(mapSTTErrorKey(domain.ErrNoSpeech))
 		return result, outcome, domain.ErrNoSpeech
+	}
+	if req.Audio != nil && req.OnTranscribed != nil {
+		req.OnTranscribed(result.RawText)
 	}
 	result.FinalText = result.RawText
 
@@ -509,12 +512,22 @@ func (c *Controller) runRemoteCompute(
 						c.mu.Unlock()
 					}
 				}
+				result.AIModel = domain.FormatModelWithProvider(activeCand.Provider, displayModel, "", true)
+				if req.OnPolishing != nil {
+					req.OnPolishing(result.AIModel)
+				}
+				if err := ctx.Err(); err != nil {
+					return result, outcome, err
+				}
 				var text string
 				var err error
 				if streaming, ok := c.deps.LLM.(domain.StreamingLLMClient); ok && onDelta != nil {
 					text, err = streaming.PolishStream(usageCtx, config, polish, onDelta)
 				} else {
 					text, err = c.deps.LLM.Polish(usageCtx, config, polish)
+				}
+				if err := ctx.Err(); err != nil {
+					return result, outcome, err
 				}
 				if err != nil {
 					if !withInject || req.ExplicitPolish {
@@ -531,11 +544,8 @@ func (c *Controller) runRemoteCompute(
 							cleaned = stripped
 						}
 					}
-					aiModel := config.Model
-					if aiModel == "" {
-						aiModel = displayModel
-					}
-					result.PolishedText, result.FinalText, result.AIModel = cleaned, cleaned, aiModel
+					result.PolishedText, result.FinalText = cleaned, cleaned
+					result.Polished = true
 					entry.LLMProvider = config.Provider
 					entry.PolishStatus = domain.PolishDone
 				}
@@ -1694,6 +1704,7 @@ func (c *Controller) finishRemoteStreamPipeline(
 	result.FinalText = processedText
 	result.Scene = sceneID
 	if polishStatus == domain.PolishDone {
+		result.Polished = true
 		result.PolishedText = processedText
 		result.AIModel = c.activeDisplayModel(settings.LLM)
 		if result.AIModel == "" {

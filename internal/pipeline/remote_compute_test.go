@@ -75,7 +75,7 @@ func TestRemoteComputeDuringDesktopRecording(t *testing.T) {
 	}
 	for range 3 {
 		result, err := ctrl.RemoteCompute(t.Context(), domain.ComputeRequest{AppName: "WeChat", Scene: "chat", Audio: &domain.AudioBuffer{Duration: time.Second}})
-		if err != nil || result.RawText != raw || result.PolishedText != corrected || result.FinalText != corrected || result.AIModel != "model" || result.STTModel != "Apple Speech" {
+		if err != nil || result.RawText != raw || result.PolishedText != corrected || result.FinalText != corrected || result.AIModel != "model · oMLX" || result.STTModel != "Apple Speech" {
 			t.Fatal(result, err)
 		}
 	}
@@ -1106,4 +1106,63 @@ func TestRemotePreviewTranscribeUsesControllerSTTAndSkipsHistory(t *testing.T) {
 			t.Fatalf("plugin preview disturbed desktop state: beforeRev=%d afterRev=%d capsule=%+v", before.LibraryRevision, after.LibraryRevision, after.Capsule)
 		}
 	})
+}
+
+func TestRemoteComputePhases(t *testing.T) {
+	const model = "GPT-6 Luna · Codex"
+	engine := &fakeSTTEngine{id: domain.STTAppleSpeech, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+		return domain.Transcription{Text: " 原稿 "}, nil
+	}}
+	var events []string
+	stub := &streamingAIStub{stream: func(ctx context.Context, _ domain.LLMConfig, text, target string, delta func(string)) (string, error) {
+		events = append(events, "request")
+		delta("成稿")
+		return "成稿", nil
+	}}
+	ctrl, _ := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: &fakeNative{}, LLM: stub}, engine, func(settings *domain.Settings) {
+		settings.AutoPolish = true
+		settings.DisablePolishFastPath = true
+		settings.LLM = domain.LLMConfig{Provider: "codex", Model: "gpt-6-luna"}
+	})
+	req := domain.ComputeRequest{
+		Audio:         &domain.AudioBuffer{Duration: time.Second},
+		OnTranscribed: func(raw string) { events = append(events, "raw:"+raw) },
+		OnPolishing:   func(name string) { events = append(events, "model:"+name) },
+		OnDelta:       func(chunk string) { events = append(events, "delta:"+chunk) },
+	}
+	result, err := ctrl.RemoteCompute(t.Context(), req)
+	if err != nil || !slices.Equal(events, []string{"raw:原稿", "model:" + model, "request", "delta:成稿"}) {
+		t.Fatal(events, err)
+	}
+	if !result.Polished || result.RawText != "原稿" || result.FinalText != "成稿" || result.AIModel != model {
+		t.Fatal(events, result, err)
+	}
+	events = nil
+	req.SkipPolish = true
+	result, err = ctrl.RemoteCompute(t.Context(), req)
+	if err != nil || !slices.Equal(events, []string{"raw:原稿"}) || result.Polished || result.AIModel != "" || result.FinalText != "原稿" {
+		t.Fatal(events, result, err)
+	}
+}
+
+func TestRemoteComputeCancelPolishing(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stub := &streamingAIStub{stream: func(llmCtx context.Context, _ domain.LLMConfig, text, target string, delta func(string)) (string, error) {
+		delta("首字")
+		select {
+		case <-llmCtx.Done():
+			return "", llmCtx.Err()
+		case <-time.After(time.Second):
+			t.Fatal("LLM still running after cancellation")
+			return "", nil
+		}
+	}}
+	ctrl, _ := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: &fakeNative{}, LLM: stub}, &fakeSTTEngine{id: domain.STTAppleSpeech}, func(settings *domain.Settings) {
+		settings.LLM = domain.LLMConfig{Provider: "omlx", Model: "model"}
+	})
+	result, err := ctrl.RemoteCompute(ctx, domain.ComputeRequest{Text: "原稿", ExplicitPolish: true, OnDelta: func(string) { cancel() }})
+	if !errors.Is(err, context.Canceled) || result.Polished {
+		t.Fatal(result, err)
+	}
 }

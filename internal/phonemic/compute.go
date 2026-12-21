@@ -175,6 +175,7 @@ func (d *watchSessionDedup) finish(sessionID string, entry *watchDedupEntry, res
 }
 
 type computeInjectResponse struct {
+	Text string `json:"text,omitempty"`
 	domain.ComputeResult
 	OK        bool   `json:"ok"`
 	Injected  bool   `json:"injected"`
@@ -240,19 +241,33 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		out := json.NewEncoder(w)
-		startedStream := false
-		fail := func(status int) {
-			if !startedStream {
-				w.WriteHeader(status)
+		var writeMu sync.Mutex
+		var streaming, startedStream, finished bool
+		// A zero status denotes an intermediate NDJSON event.
+		write := func(status int, body any) {
+			writeMu.Lock()
+			defer writeMu.Unlock()
+			if finished || r.Context().Err() != nil {
+				return
 			}
-			_ = out.Encode(map[string]any{"ok": false, "error": http.StatusText(status)})
+			finished = status != 0
+			if !startedStream {
+				if streaming && (status == 0 || status == http.StatusOK) {
+					w.Header().Set("Content-Type", "application/x-ndjson")
+					startedStream = true
+				} else if status != http.StatusOK {
+					w.WriteHeader(status)
+				}
+			}
+			_ = out.Encode(body)
+			if startedStream {
+				_ = http.NewResponseController(w).Flush()
+			}
 		}
 		failCode := func(status int, code string) {
-			if !startedStream {
-				w.WriteHeader(status)
-			}
-			_ = out.Encode(map[string]any{"ok": false, "error": code})
+			write(status, map[string]any{"ok": false, "error": code})
 		}
+		fail := func(status int) { failCode(status, http.StatusText(status)) }
 		// Foreground mobile discovery announcement runs before Bearer auth
 		// and is strictly restricted to LAN peers while discovery is active.
 		if r.URL.Path == "/api/discovery/announce" {
@@ -387,7 +402,7 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 				fail(status)
 				return
 			}
-			_ = out.Encode(response)
+			write(status, response)
 			return
 		}
 		slots := finals
@@ -401,24 +416,22 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			fail(http.StatusTooManyRequests)
 			return
 		}
-		var delta func(string)
-		if r.Header.Get("Accept") == "application/x-ndjson" && !preview {
-			delta = func(chunk string) {
-				if !startedStream {
-					w.Header().Set("Content-Type", "application/x-ndjson")
-					startedStream = true
-				}
-				_ = out.Encode(map[string]string{"delta": chunk})
-				_ = http.NewResponseController(w).Flush()
+		var req domain.ComputeRequest
+		streaming = r.Header.Get("Accept") == "application/x-ndjson" && !preview && (!shared || action == "stop")
+		if streaming {
+			req.OnDelta = func(chunk string) { write(0, map[string]string{"delta": chunk}) }
+			if r.URL.Path != "/api/compute/polish" {
+				req.OnTranscribed = func(rawText string) { write(0, map[string]string{"phase": "transcribing", "rawText": rawText}) }
+				req.OnPolishing = func(aiModel string) { write(0, map[string]string{"phase": "polishing", "aiModel": aiModel}) }
 			}
 		}
 		if shared {
-			response, status := s.sharedResult(r, room, backend, &speech, delta)
+			response, status := s.sharedResult(r, room, backend, &speech, req)
 			if status != 200 {
 				fail(status)
 				return
 			}
-			_ = out.Encode(response)
+			write(status, response)
 			return
 		}
 		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, computeLimit))
@@ -431,7 +444,6 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			fail(http.StatusBadRequest)
 			return
 		}
-		var req domain.ComputeRequest
 		inject := false
 		if r.URL.Path == "/api/compute/polish" {
 			req.ExplicitPolish = true
@@ -502,7 +514,7 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 85*time.Second)
 		defer cancel()
-		req.OnDelta = delta
+
 		if inject {
 			var result domain.ComputeResult
 			var outcome domain.RemoteInjectOutcome
@@ -565,38 +577,20 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 				fail(http.StatusBadGateway)
 				return
 			}
-			if outcome.Injected {
-				_ = out.Encode(computeInjectResponse{
-					ComputeResult: result,
-					OK:            true,
-					Injected:      true,
-					Copied:        false,
-					ElapsedMS:     time.Since(started).Milliseconds(),
-				})
-				return
-			}
-			if outcome.Copied {
-				_ = out.Encode(computeInjectResponse{
-					ComputeResult: result,
-					OK:            true,
-					Injected:      false,
-					Copied:        true,
-					ElapsedMS:     time.Since(started).Milliseconds(),
-				})
-				return
-			}
-			status, code := injectErrorResponse(outcome.Err)
-			if !startedStream {
-				w.WriteHeader(status)
-			}
-			_ = out.Encode(computeInjectResponse{
+			response := computeInjectResponse{
 				ComputeResult: result,
-				OK:            false,
-				Injected:      false,
-				Copied:        false,
-				Error:         code,
+				OK:            outcome.Injected || outcome.Copied,
+				Injected:      outcome.Injected,
+				Copied:        outcome.Copied,
 				ElapsedMS:     time.Since(started).Milliseconds(),
-			})
+			}
+			status := http.StatusOK
+			if response.OK {
+				response.Text = result.FinalText
+			} else {
+				status, response.Error = injectErrorResponse(outcome.Err)
+			}
+			write(status, response)
 			return
 		}
 		result, err := backend.RemoteCompute(ctx, req)
@@ -608,11 +602,12 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			fail(http.StatusBadGateway)
 			return
 		}
-		_ = out.Encode(struct {
+		write(http.StatusOK, struct {
 			domain.ComputeResult
-			OK        bool  `json:"ok"`
-			ElapsedMS int64 `json:"elapsedMs"`
-		}{result, true, time.Since(started).Milliseconds()})
+			Text      string `json:"text"`
+			OK        bool   `json:"ok"`
+			ElapsedMS int64  `json:"elapsedMs"`
+		}{result, result.FinalText, true, time.Since(started).Milliseconds()})
 	})
 }
 
@@ -804,7 +799,7 @@ func (s *Service) sharedControl(room *pairing, device, action, id string) (map[s
 	return map[string]any{"ok": true, "shared": true, "sessionId": c.id}, 200
 }
 
-func (s *Service) sharedResult(r *http.Request, room *pairing, backend ComputeBackend, speech *previewTranscriber, delta func(string)) (map[string]any, int) {
+func (s *Service) sharedResult(r *http.Request, room *pairing, backend ComputeBackend, speech *previewTranscriber, req domain.ComputeRequest) (map[string]any, int) {
 	q := r.URL.Query()
 	preview := q.Get("action") == "preview"
 	if !preview && q.Get("action") != "stop" {
@@ -847,11 +842,15 @@ func (s *Service) sharedResult(r *http.Request, room *pairing, backend ComputeBa
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 85*time.Second)
 	defer cancel()
-	result, err := backend.RemoteCompute(ctx, domain.ComputeRequest{OnDelta: delta, Audio: &audio, AppName: "Mypeless Keyboard", Scene: "auto"})
+	req.Audio, req.AppName, req.Scene = &audio, "Mypeless Keyboard", "auto"
+	result, err := backend.RemoteCompute(ctx, req)
 	if err != nil {
 		return nil, http.StatusBadGateway
 	}
-	return map[string]any{"ok": true, "text": result.FinalText}, 200
+	return map[string]any{
+		"ok": true, "text": result.FinalText,
+		"rawText": result.RawText, "aiModel": result.AIModel, "polished": result.Polished,
+	}, 200
 }
 
 type watchStreamResultMessage struct {

@@ -1140,3 +1140,107 @@ func TestSharedDictatePreviewAndDictatePreviewUseRemotePreviewBackend(t *testing
 		t.Fatalf("dictate preview error = %v", errRes)
 	}
 }
+
+type phaseCompute struct{ testCompute }
+
+func (*phaseCompute) RemoteCompute(ctx context.Context, req domain.ComputeRequest) (domain.ComputeResult, error) {
+	result := domain.ComputeResult{RawText: "原稿", FinalText: "成稿", AIModel: "GPT-4o Mini · OpenAI", Polished: true}
+	if req.OnTranscribed != nil {
+		req.OnTranscribed(result.RawText)
+	}
+	if req.OnPolishing != nil {
+		req.OnPolishing(result.AIModel)
+	}
+	if req.OnDelta != nil {
+		req.OnDelta(result.FinalText)
+	}
+	return result, ctx.Err()
+}
+
+type phaseRecorder struct {
+	*httptest.ResponseRecorder
+	flushes []int
+}
+
+func (r *phaseRecorder) Flush() {
+	r.flushes = append(r.flushes, r.Body.Len())
+	r.ResponseRecorder.Flush()
+}
+
+func TestComputeDictationPhases(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("shared=%t/stream=%t", shared, stream), func(t *testing.T) {
+				s := NewService()
+				room := &pairing{ctx: t.Context()}
+				s.room = room
+				s.state.DeviceID = testCode
+				handler := s.computeHandler(room, &phaseCompute{})
+				pcm := []byte{0, 64, 0, 64}
+				path := "dictate?format=pcm16"
+				if shared {
+					p := &peer{deviceID: "phone", connected: true, pcmOpen: true}
+					room.controller = p
+					s.state.Connected = true
+					s.state.Muted = false
+					s.receivePCM(room, p, nil, pcm)
+					start, status := s.sharedControl(room, "phone", "start", "")
+					if status != 200 || start["shared"] != true {
+						t.Fatal(start, status)
+					}
+					s.receivePCM(room, p, nil, pcm)
+					path = "shared-dictate?action=stop&sessionId=" + start["sessionId"].(string)
+					pcm = nil
+				}
+				req := httptest.NewRequest(http.MethodPost, "/api/compute/"+path, bytes.NewReader(pcm))
+				req.Header.Set("Authorization", fmt.Sprintf("Bearer %x", sha256.Sum256([]byte("mypeless-compute-v1:"+testCode))))
+				req.Header.Set("X-Mypeless-Device-ID", "phone")
+				if stream {
+					req.Header.Set("Accept", "application/x-ndjson")
+				}
+				rec := &phaseRecorder{ResponseRecorder: httptest.NewRecorder()}
+				handler.ServeHTTP(rec, req)
+				lines := strings.Split(strings.TrimSuffix(rec.Body.String(), "\n"), "\n")
+				const model = "GPT-4o Mini · OpenAI"
+				if stream {
+					if rec.Header().Get("Content-Type") != "application/x-ndjson" || len(lines) != 4 || len(rec.flushes) != 4 {
+						t.Fatal(rec.Body, rec.flushes)
+					}
+					var legacyText, legacyDelta string
+					offset := 0
+					for i, line := range lines {
+						offset += len(line) + 1
+						var legacy struct{ Delta, Text string }
+						if rec.flushes[i] != offset || json.Unmarshal([]byte(line), &legacy) != nil {
+							t.Fatal(i, line, rec.flushes)
+						}
+						legacyDelta += legacy.Delta
+						legacyText += legacy.Text
+					}
+					if legacyDelta != "成稿" || legacyText != "成稿" {
+						t.Fatal(legacyDelta, legacyText)
+					}
+					var raw, polish, delta map[string]string
+					if json.Unmarshal([]byte(lines[0]), &raw) != nil || raw["phase"] != "transcribing" || raw["rawText"] != "原稿" ||
+						json.Unmarshal([]byte(lines[1]), &polish) != nil || polish["phase"] != "polishing" || polish["aiModel"] != model ||
+						json.Unmarshal([]byte(lines[2]), &delta) != nil || delta["delta"] != "成稿" {
+						t.Fatal(lines)
+					}
+				} else if len(lines) != 1 || rec.Header().Get("Content-Type") != "application/json" {
+					t.Fatal(rec.Body)
+				}
+				var final map[string]any
+				if rec.Code != 200 || json.Unmarshal([]byte(lines[len(lines)-1]), &final) != nil {
+					t.Fatal(rec.Code, rec.Body)
+				}
+				if final["ok"] != true || final["text"] != "成稿" ||
+					final["rawText"] != "原稿" || final["aiModel"] != model || final["polished"] != true {
+					t.Fatal(final)
+				}
+				if !shared && final["finalText"] != "成稿" {
+					t.Fatal(rec.Body)
+				}
+			})
+		}
+	}
+}
