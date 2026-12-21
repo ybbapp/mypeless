@@ -27,7 +27,7 @@ import android.widget.inline.InlineContentView
 import kotlin.math.roundToInt
 
 /**
- * Single 44dp (38dp landscape) mutually exclusive Top Strip state machine:
+ * Single 48dp default (44dp compact / 38dp landscape) mutually exclusive Top Strip state machine:
  * - Priority 0: secure without inline autofill (collapsed to GONE by IMEKeyboard);
  *               secure WITH inline autofill temporarily expands ONLY the secure autofill strip
  *               (strictly hiding drawer, voice, AI polish, clipboard, and pinyin).
@@ -554,7 +554,8 @@ internal class TopStrip(
     }
 
     init {
-        setBackgroundColor(keyboard.deckBg)
+        setBackgroundColor(Color.TRANSPARENT)
+        setPadding(0, keyboard.topStripTopPad, 0, 0)
         addView(idleBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(drawerBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(candidateBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))

@@ -6,6 +6,7 @@ import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
@@ -13,6 +14,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.InsetDrawable
+import android.graphics.drawable.LayerDrawable
 import android.graphics.drawable.RippleDrawable
 import android.media.AudioManager
 import android.os.Build
@@ -23,6 +25,7 @@ import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.widget.FrameLayout
@@ -46,7 +49,10 @@ internal enum class BodyMode {
     VOICE
 }
 
-internal class IMEKeyboard(private val ime: MypelessIME) : FrameLayout(ime) {
+internal class IMEKeyboard(
+    private val ime: MypelessIME,
+    val heightPreset: KeyboardHeightPreset = KeyboardHeightPreset.DEFAULT
+) : FrameLayout(ime) {
     val dark = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
     val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
@@ -105,16 +111,18 @@ internal class IMEKeyboard(private val ime: MypelessIME) : FrameLayout(ime) {
     val rippleOnAccent = Color.parseColor(if (dark) "#22000000" else "#2EFFFFFF")
     val mediumTypeface: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
 
-    // Locked dimensions: Portrait 44 + 222 = 266dp; Landscape 38 + 170 = 208dp
+    // Locked dimensions per active KeyboardHeightPreset (default STANDARD: Portrait 48 + 248 = 296dp; Landscape 38 + 182 = 220dp)
     private val density = resources.displayMetrics.density
-    val topStripHeight = IMELayoutSpec.topStripHeightPx(landscape, density)
-    val unitHeight = IMELayoutSpec.dpToPx(IMELayoutSpec.keyRowDp(landscape), density)
-    val bodyBottomPad = IMELayoutSpec.dpToPx(IMELayoutSpec.bodyBottomPadDp(landscape), density)
-    val bodyHeight = IMELayoutSpec.bodyHeightPx(landscape, density)
+    val topStripHeight = IMELayoutSpec.topStripHeightPx(landscape, density, heightPreset)
+    val topStripTopPad = IMELayoutSpec.dpToPx(IMELayoutSpec.topStripTopPadDp(landscape, heightPreset), density)
+    val unitHeight = IMELayoutSpec.dpToPx(IMELayoutSpec.keyRowDp(landscape, heightPreset), density)
+    val keyVerticalInsetPx = dpf(IMELayoutSpec.keyVerticalInsetDp(landscape, heightPreset))
+    val bodyBottomPad = IMELayoutSpec.dpToPx(IMELayoutSpec.bodyBottomPadDp(landscape, heightPreset), density)
+    val bodyHeight = IMELayoutSpec.bodyHeightPx(landscape, density, heightPreset)
     var secureCollapsed: Boolean = false
         private set
     val currentHeightPx: Int
-        get() = IMELayoutSpec.totalHeightPx(landscape, secureCollapsed, density)
+        get() = IMELayoutSpec.totalHeightPx(landscape, secureCollapsed, density, preset = heightPreset)
 
     private val audioManager: AudioManager? = ime.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
 
@@ -148,7 +156,38 @@ internal class IMEKeyboard(private val ime: MypelessIME) : FrameLayout(ime) {
 
     init {
         layoutDirection = View.LAYOUT_DIRECTION_LTR
-        setBackgroundColor(canvasBg)
+        // Subtle top-only rounded edge + soft top feather for seamless immersion (bottom stays flush with nav bar)
+        val topRadiusPx = dpf(IMELayoutSpec.KEYBOARD_TOP_CORNER_RADIUS_DP.toFloat())
+        val topRadii = floatArrayOf(
+            topRadiusPx, topRadiusPx,
+            topRadiusPx, topRadiusPx,
+            0f, 0f,
+            0f, 0f
+        )
+        val baseBg = GradientDrawable().apply {
+            setColor(canvasBg)
+            cornerRadii = topRadii
+        }
+        val topSheen = GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            intArrayOf(
+                Color.parseColor(if (dark) "#10F8FAFC" else "#48FFFFFF"),
+                Color.TRANSPARENT
+            )
+        ).apply {
+            cornerRadii = topRadii
+        }
+        background = LayerDrawable(arrayOf(baseBg, topSheen)).apply {
+            setLayerGravity(1, Gravity.TOP or Gravity.FILL_HORIZONTAL)
+            setLayerHeight(1, dp(8))
+        }
+        outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                val r = topRadiusPx.roundToInt().coerceAtLeast(0)
+                outline.setRoundRect(0, 0, view.width, view.height + r, topRadiusPx)
+            }
+        }
+        clipToOutline = true
         rootColumn.addView(topStrip, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, topStripHeight))
         bodyHost.addView(surface, LayoutParams(LayoutParams.MATCH_PARENT, bodyHeight))
         bodyHost.addView(candidateGrid, LayoutParams(LayoutParams.MATCH_PARENT, bodyHeight))
@@ -350,6 +389,13 @@ internal class IMEKeyboard(private val ime: MypelessIME) : FrameLayout(ime) {
         surface.cancelActiveTouches()
         candidateGrid.stopDeleteRepeat()
         popupOverlay.clearAll()
+    }
+
+    fun cleanup() {
+        stopAllRepeats()
+        surface.cleanup()
+        topStrip.clearInlineAutofill()
+        candidateGrid.animate().cancel()
     }
 
     fun mapSurfaceRectToRoot(src: RectF, dst: RectF) {
@@ -874,7 +920,7 @@ internal class KeyboardSurface(
 
         val rowH = ((h - keyboard.bodyBottomPad).coerceAtLeast(1f)) / 4f
         val hInset = keyboard.dpf(if (span.active) 2.0f else 2.5f)
-        val vInset = keyboard.dpf(3.5f)
+        val vInset = keyboard.keyVerticalInsetPx
         val outerEdgeInset = keyboard.dpf(3f)
         val expandTolerance = keyboard.dpf(3f)
         val letters = page == KeyboardPage.LETTERS
@@ -1311,6 +1357,12 @@ internal class KeyboardSurface(
         activePointers.clear()
         keyboard.popupOverlay.clearAll()
         invalidate()
+    }
+
+    fun cleanup() {
+        cancelActiveTouches()
+        trackpadAnimator?.cancel()
+        trackpadAnimator = null
     }
 
     private fun commitKey(key: KeySpec, track: PointerTrack? = null) {

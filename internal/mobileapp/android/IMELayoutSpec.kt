@@ -3,6 +3,94 @@ package dev.mygo
 import kotlin.math.roundToInt
 
 /**
+ * 4-level keyboard height presets aligned 1:1 with iOS and Go main-app settings.
+ * Default is [STANDARD] for a more spacious, uncrowded typing rhythm.
+ */
+internal enum class KeyboardHeightPreset(
+    val prefValue: String,
+    val portraitTopStripDp: Int,
+    val portraitKeyRowDp: Int,
+    val portraitBodyBottomPadDp: Int,
+    val portraitKeyVInsetDp: Float,
+    val portraitTopStripTopPadDp: Int,
+    val landscapeTopStripDp: Int,
+    val landscapeKeyRowDp: Int,
+    val landscapeBodyBottomPadDp: Int,
+    val landscapeKeyVInsetDp: Float,
+    val landscapeTopStripTopPadDp: Int
+) {
+    COMPACT(
+        prefValue = "compact",
+        portraitTopStripDp = 44,
+        portraitKeyRowDp = 54,
+        portraitBodyBottomPadDp = 6,
+        portraitKeyVInsetDp = 3.5f,
+        portraitTopStripTopPadDp = 4,
+        landscapeTopStripDp = 38,
+        landscapeKeyRowDp = 42,
+        landscapeBodyBottomPadDp = 2,
+        landscapeKeyVInsetDp = 3.0f,
+        landscapeTopStripTopPadDp = 2
+    ),
+    STANDARD(
+        prefValue = "standard",
+        portraitTopStripDp = 48,
+        portraitKeyRowDp = 60,
+        portraitBodyBottomPadDp = 8,
+        portraitKeyVInsetDp = 4.75f,
+        portraitTopStripTopPadDp = 5,
+        landscapeTopStripDp = 38,
+        landscapeKeyRowDp = 45,
+        landscapeBodyBottomPadDp = 2,
+        landscapeKeyVInsetDp = 3.25f,
+        landscapeTopStripTopPadDp = 2
+    ),
+    TALL(
+        prefValue = "tall",
+        portraitTopStripDp = 48,
+        portraitKeyRowDp = 66,
+        portraitBodyBottomPadDp = 8,
+        portraitKeyVInsetDp = 5.25f,
+        portraitTopStripTopPadDp = 5,
+        landscapeTopStripDp = 38,
+        landscapeKeyRowDp = 48,
+        landscapeBodyBottomPadDp = 2,
+        landscapeKeyVInsetDp = 3.5f,
+        landscapeTopStripTopPadDp = 2
+    ),
+    EXTRA(
+        prefValue = "extra",
+        portraitTopStripDp = 48,
+        portraitKeyRowDp = 72,
+        portraitBodyBottomPadDp = 8,
+        portraitKeyVInsetDp = 5.75f,
+        portraitTopStripTopPadDp = 5,
+        landscapeTopStripDp = 38,
+        landscapeKeyRowDp = 51,
+        landscapeBodyBottomPadDp = 2,
+        landscapeKeyVInsetDp = 3.75f,
+        landscapeTopStripTopPadDp = 2
+    );
+
+    val portraitBodyDp: Int get() = portraitKeyRowDp * 4 + portraitBodyBottomPadDp
+    val portraitTotalDp: Int get() = portraitTopStripDp + portraitBodyDp
+    val landscapeBodyDp: Int get() = landscapeKeyRowDp * 4 + landscapeBodyBottomPadDp
+    val landscapeTotalDp: Int get() = landscapeTopStripDp + landscapeBodyDp
+
+    companion object {
+        val DEFAULT: KeyboardHeightPreset = STANDARD
+
+        fun fromPref(value: String?): KeyboardHeightPreset = when (value?.trim()?.lowercase()) {
+            COMPACT.prefValue -> COMPACT
+            STANDARD.prefValue -> STANDARD
+            TALL.prefValue -> TALL
+            EXTRA.prefValue -> EXTRA
+            else -> DEFAULT
+        }
+    }
+}
+
+/**
  * Pure Kotlin layout height contract for Mypeless Android IME.
  *
  * Kept free of android.* dependencies so JVM unit tests (PinyinTest.kt) can
@@ -10,17 +98,21 @@ import kotlin.math.roundToInt
  * InputMethodService inset math without a device or Robolectric.
  */
 internal object IMELayoutSpec {
-    const val PORTRAIT_TOP_STRIP_DP = 44
-    const val PORTRAIT_KEY_ROW_DP = 54
-    const val PORTRAIT_BODY_BOTTOM_PAD_DP = 6
-    const val PORTRAIT_BODY_DP = PORTRAIT_KEY_ROW_DP * 4 + PORTRAIT_BODY_BOTTOM_PAD_DP // 222dp
-    const val PORTRAIT_TOTAL_DP = PORTRAIT_TOP_STRIP_DP + PORTRAIT_BODY_DP // 266dp
+    // Default (STANDARD) locked dimensions: Portrait 48 + 248 = 296dp; Landscape 38 + 182 = 220dp
+    const val PORTRAIT_TOP_STRIP_DP = 48
+    const val PORTRAIT_KEY_ROW_DP = 60
+    const val PORTRAIT_BODY_BOTTOM_PAD_DP = 8
+    const val PORTRAIT_BODY_DP = PORTRAIT_KEY_ROW_DP * 4 + PORTRAIT_BODY_BOTTOM_PAD_DP // 248dp
+    const val PORTRAIT_TOTAL_DP = PORTRAIT_TOP_STRIP_DP + PORTRAIT_BODY_DP // 296dp
 
     const val LANDSCAPE_TOP_STRIP_DP = 38
-    const val LANDSCAPE_KEY_ROW_DP = 42
+    const val LANDSCAPE_KEY_ROW_DP = 45
     const val LANDSCAPE_BODY_BOTTOM_PAD_DP = 2
-    const val LANDSCAPE_BODY_DP = LANDSCAPE_KEY_ROW_DP * 4 + LANDSCAPE_BODY_BOTTOM_PAD_DP // 170dp
-    const val LANDSCAPE_TOTAL_DP = LANDSCAPE_TOP_STRIP_DP + LANDSCAPE_BODY_DP // 208dp
+    const val LANDSCAPE_BODY_DP = LANDSCAPE_KEY_ROW_DP * 4 + LANDSCAPE_BODY_BOTTOM_PAD_DP // 182dp
+    const val LANDSCAPE_TOTAL_DP = LANDSCAPE_TOP_STRIP_DP + LANDSCAPE_BODY_DP // 220dp
+
+    // Subtle top edge corner radius for seamless transition into host app content
+    const val KEYBOARD_TOP_CORNER_RADIUS_DP = 12
 
     // Inline Autofill chip geometry inside TopStrip (API 30+)
     const val PORTRAIT_INLINE_CHIP_HEIGHT_DP = 34
@@ -43,42 +135,72 @@ internal object IMELayoutSpec {
     fun squircleRadiusDp(landscape: Boolean): Int =
         if (landscape) LANDSCAPE_SQUIRCLE_RADIUS_DP else PORTRAIT_SQUIRCLE_RADIUS_DP
 
-    fun topStripDp(landscape: Boolean): Int =
-        if (landscape) LANDSCAPE_TOP_STRIP_DP else PORTRAIT_TOP_STRIP_DP
+    fun topStripDp(
+        landscape: Boolean,
+        preset: KeyboardHeightPreset = KeyboardHeightPreset.DEFAULT
+    ): Int = if (landscape) preset.landscapeTopStripDp else preset.portraitTopStripDp
 
-    fun keyRowDp(landscape: Boolean): Int =
-        if (landscape) LANDSCAPE_KEY_ROW_DP else PORTRAIT_KEY_ROW_DP
+    fun topStripTopPadDp(
+        landscape: Boolean,
+        preset: KeyboardHeightPreset = KeyboardHeightPreset.DEFAULT
+    ): Int = if (landscape) preset.landscapeTopStripTopPadDp else preset.portraitTopStripTopPadDp
 
-    fun bodyBottomPadDp(landscape: Boolean): Int =
-        if (landscape) LANDSCAPE_BODY_BOTTOM_PAD_DP else PORTRAIT_BODY_BOTTOM_PAD_DP
+    fun keyRowDp(
+        landscape: Boolean,
+        preset: KeyboardHeightPreset = KeyboardHeightPreset.DEFAULT
+    ): Int = if (landscape) preset.landscapeKeyRowDp else preset.portraitKeyRowDp
 
-    fun bodyDp(landscape: Boolean): Int =
-        if (landscape) LANDSCAPE_BODY_DP else PORTRAIT_BODY_DP
+    fun keyVerticalInsetDp(
+        landscape: Boolean,
+        preset: KeyboardHeightPreset = KeyboardHeightPreset.DEFAULT
+    ): Float = if (landscape) preset.landscapeKeyVInsetDp else preset.portraitKeyVInsetDp
+
+    fun bodyBottomPadDp(
+        landscape: Boolean,
+        preset: KeyboardHeightPreset = KeyboardHeightPreset.DEFAULT
+    ): Int = if (landscape) preset.landscapeBodyBottomPadDp else preset.portraitBodyBottomPadDp
+
+    fun bodyDp(
+        landscape: Boolean,
+        preset: KeyboardHeightPreset = KeyboardHeightPreset.DEFAULT
+    ): Int = if (landscape) preset.landscapeBodyDp else preset.portraitBodyDp
 
     fun shouldCollapseTopStrip(secure: Boolean, hasInlineAutofill: Boolean): Boolean =
         secure && !hasInlineAutofill
 
-    fun totalDp(landscape: Boolean, secure: Boolean, hasInlineAutofill: Boolean = false): Int =
-        if (shouldCollapseTopStrip(secure, hasInlineAutofill)) bodyDp(landscape)
-        else topStripDp(landscape) + bodyDp(landscape)
+    fun totalDp(
+        landscape: Boolean,
+        secure: Boolean,
+        hasInlineAutofill: Boolean = false,
+        preset: KeyboardHeightPreset = KeyboardHeightPreset.DEFAULT
+    ): Int =
+        if (shouldCollapseTopStrip(secure, hasInlineAutofill)) bodyDp(landscape, preset)
+        else topStripDp(landscape, preset) + bodyDp(landscape, preset)
 
     fun dpToPx(dp: Int, density: Float): Int =
         (dp * density).roundToInt().coerceAtLeast(0)
 
-    fun topStripHeightPx(landscape: Boolean, density: Float): Int =
-        dpToPx(topStripDp(landscape), density)
+    fun topStripHeightPx(
+        landscape: Boolean,
+        density: Float,
+        preset: KeyboardHeightPreset = KeyboardHeightPreset.DEFAULT
+    ): Int = dpToPx(topStripDp(landscape, preset), density)
 
-    fun bodyHeightPx(landscape: Boolean, density: Float): Int =
-        dpToPx(bodyDp(landscape), density)
+    fun bodyHeightPx(
+        landscape: Boolean,
+        density: Float,
+        preset: KeyboardHeightPreset = KeyboardHeightPreset.DEFAULT
+    ): Int = dpToPx(bodyDp(landscape, preset), density)
 
     fun totalHeightPx(
         landscape: Boolean,
         secure: Boolean,
         density: Float,
-        hasInlineAutofill: Boolean = false
+        hasInlineAutofill: Boolean = false,
+        preset: KeyboardHeightPreset = KeyboardHeightPreset.DEFAULT
     ): Int =
-        if (shouldCollapseTopStrip(secure, hasInlineAutofill)) bodyHeightPx(landscape, density)
-        else topStripHeightPx(landscape, density) + bodyHeightPx(landscape, density)
+        if (shouldCollapseTopStrip(secure, hasInlineAutofill)) bodyHeightPx(landscape, density, preset)
+        else topStripHeightPx(landscape, density, preset) + bodyHeightPx(landscape, density, preset)
 
     fun inlineChipHeightDp(landscape: Boolean): Int =
         if (landscape) LANDSCAPE_INLINE_CHIP_HEIGHT_DP else PORTRAIT_INLINE_CHIP_HEIGHT_DP

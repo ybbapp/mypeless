@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Color
 import android.inputmethodservice.InputMethodService
 import android.net.Uri
 import android.os.Build
@@ -22,6 +23,8 @@ import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InlineSuggestionsRequest
@@ -51,6 +54,7 @@ class MypelessIME : InputMethodService() {
     private val main = Handler(Looper.getMainLooper())
     private val probes = Executors.newFixedThreadPool(8)
     private val prefs by lazy { getSharedPreferences("mypeless_ime_config", MODE_PRIVATE) }
+    private val imePrefs by lazy { getSharedPreferences("mypeless_ime_prefs", MODE_PRIVATE) }
     private val clipboard by lazy { getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager }
 
     private lateinit var keyboard: IMEKeyboard
@@ -125,9 +129,84 @@ class MypelessIME : InputMethodService() {
         runCatching { clipboard?.addPrimaryClipChangedListener(clipListener) }
     }
 
+    private fun readKeyboardHeightPreset(): KeyboardHeightPreset =
+        KeyboardHeightPreset.fromPref(imePrefs.getString("keyboardHeight", null))
+
+    private fun ensureKeyboardUpToDate() {
+        val desiredPreset = readKeyboardHeightPreset()
+        val currentDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        val currentLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        if (!::keyboard.isInitialized ||
+            keyboard.heightPreset != desiredPreset ||
+            keyboard.dark != currentDark ||
+            keyboard.landscape != currentLandscape
+        ) {
+            if (::keyboard.isInitialized) {
+                keyboard.cleanup()
+            }
+            keyboard = IMEKeyboard(this, desiredPreset)
+            setInputView(keyboard)
+        }
+    }
+
+    private fun syncImeWindowSystemBars() {
+        val win = window?.window ?: return
+        val dark = if (::keyboard.isInitialized) {
+            keyboard.dark
+        } else {
+            (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+        }
+        val navColor = if (::keyboard.isInitialized) {
+            keyboard.canvasBg
+        } else {
+            Color.parseColor(if (dark) "#0E1219" else "#ECEFF4")
+        }
+        runCatching {
+            win.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+            @Suppress("DEPRECATION")
+            win.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION)
+            @Suppress("DEPRECATION")
+            win.navigationBarColor = navColor
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                win.navigationBarDividerColor = Color.TRANSPARENT
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                win.isNavigationBarContrastEnforced = false
+            }
+            val decor = win.decorView
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val appearance = if (dark) 0 else WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                win.insetsController?.setSystemBarsAppearance(
+                    appearance,
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                @Suppress("DEPRECATION")
+                var flags = decor.systemUiVisibility
+                @Suppress("DEPRECATION")
+                flags = if (dark) {
+                    flags and View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
+                } else {
+                    flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                }
+                @Suppress("DEPRECATION")
+                decor.systemUiVisibility = flags
+            }
+        }
+    }
+
     override fun onCreateInputView(): View {
-        keyboard = IMEKeyboard(this)
+        if (::keyboard.isInitialized) {
+            keyboard.cleanup()
+        }
+        keyboard = IMEKeyboard(this, readKeyboardHeightPreset())
+        syncImeWindowSystemBars()
         return keyboard
+    }
+
+    override fun onWindowShown() {
+        super.onWindowShown()
+        syncImeWindowSystemBars()
     }
 
     override fun onEvaluateFullscreenMode(): Boolean = false
@@ -266,6 +345,8 @@ class MypelessIME : InputMethodService() {
 
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        ensureKeyboardUpToDate()
+        syncImeWindowSystemBars()
         candidateExpanded = false
         drawerVisible = false
         drawerSubPage = DrawerSubPage.GRID

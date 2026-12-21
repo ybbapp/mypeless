@@ -172,6 +172,29 @@ class RemoteInput : MyGoPlugin {
 
     private fun loadIMEConfig() = readIMEConfig(PluginHost.context)
 
+    private fun saveIMEPrefs(args: JSONObject) {
+        val prefs = PluginHost.context.getSharedPreferences("mypeless_ime_prefs", Context.MODE_PRIVATE)
+        val edit = prefs.edit()
+        if (args.has("keyboardHeight") && !args.isNull("keyboardHeight")) {
+            val normalized = KeyboardHeightPreset.fromPref(args.optString("keyboardHeight")).prefValue
+            edit.putString("keyboardHeight", normalized)
+        }
+        if (args.has("clipboardPreview") && !args.isNull("clipboardPreview")) {
+            edit.putBoolean("clipboardPreview", args.optBoolean("clipboardPreview"))
+        }
+        edit.apply()
+    }
+
+    private fun loadIMEPrefs(): JSONObject {
+        val prefs = PluginHost.context.getSharedPreferences("mypeless_ime_prefs", Context.MODE_PRIVATE)
+        val height = KeyboardHeightPreset.fromPref(prefs.getString("keyboardHeight", null)).prefValue
+        val out = JSONObject().put("keyboardHeight", height)
+        if (prefs.contains("clipboardPreview")) {
+            out.put("clipboardPreview", prefs.getBoolean("clipboardPreview", false))
+        }
+        return out
+    }
+
     private fun keyboardStatus(): JSONObject {
         val imm = PluginHost.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         val enabled = imm?.enabledInputMethodList?.any { it.serviceName.contains("MypelessIME") } == true
@@ -247,6 +270,8 @@ class RemoteInput : MyGoPlugin {
                 "deviceName" -> return reply.success(JSONObject().put("name", mypelessDeviceName(PluginHost.context)))
                 "saveIMEConfig" -> saveIMEConfig(args)
                 "loadIMEConfig" -> return reply.success(loadIMEConfig())
+                "saveIMEPrefs" -> saveIMEPrefs(args)
+                "loadIMEPrefs" -> return reply.success(loadIMEPrefs())
                 "startLANDiscovery" -> lanBrowser.start()
                 "stopLANDiscovery" -> lanBrowser.stop()
                 "keyboardStatus" -> return reply.success(keyboardStatus())
