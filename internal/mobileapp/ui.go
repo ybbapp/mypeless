@@ -53,6 +53,10 @@ func (remote *app) view() {
 	context := ui.Current()
 	remote.now = context.Now
 	remote.applyTheme(context)
+	ui.Watch(func() bool { return context.Theme().Dark }, func(dark, _ bool) {
+		remote.dark = dark
+		remote.syncSystemBars(dark)
+	})
 	safeArea := context.SafeArea()
 	// The system can hide its IME while leaving the text client focused.
 	ui.Watch(func() bool { return safeArea.Get().Bottom > 90 }, func(covered, wasCovered bool) {
@@ -120,15 +124,17 @@ func (remote *app) view() {
 }
 
 func (remote *app) applyTheme(context *ui.Context) {
+	light, dark := slateUITheme(false), slateUITheme(true)
 	switch remote.prefs.Theme {
 	case "dark":
-		context.SetTheme(ui.DarkTheme())
+		context.SetTheme(dark)
 	case "light":
-		context.SetTheme(ui.LightTheme())
+		context.SetTheme(light)
 	default:
-		context.SetTheme(nil)
+		context.SetThemes(light, dark)
 	}
 	remote.dark = context.Theme().Dark
+	remote.syncSystemBars(remote.dark)
 }
 
 func (remote *app) closeHostMenu() {
@@ -408,7 +414,11 @@ func (remote *app) content() {
 			case "pair":
 				remote.dynamic(remote.pairingPage)
 			case "settings":
-				ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() { ui.Column().Style(s.Gap(8)).Children(func() { remote.dynamic(remote.preferences) }) })
+				ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(10), s.Padding(0, 0, 20, 0)).Children(func() {
+						remote.dynamic(remote.preferences)
+					})
+				})
 			case "pad":
 				if remote.hasControl() && !remote.reconnecting {
 					voiceGuideFor(remote).maybeShowFirst(context)
@@ -907,85 +917,145 @@ func (remote *app) preferences() {
 	remote.themePicker()
 	if !remote.connected {
 		remote.imeSettings()
+		ui.Text("Mypeless Mobile v"+currentMobileVersion()).Style(s.Width(s.Fill), s.Padding(4, 0, 0, 0), s.FontSize(12), s.TextColor(th.TextMuted), s.TextAlign(s.Center))
 		return
 	}
-	ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
-		ui.Column().Style(s.Grow(1), s.Basis(0), s.Gap(2)).Children(func() {
-			ui.Text(remote.info.HostName).Style(s.FontSize(19), s.FontWeight(s.Bold), s.TextColor(th.Text), s.MaxLines(1))
-			ui.Text(remote.info.ConnectedIP+" · v"+currentMobileVersion()+" / "+remote.info.AppVersion).Style(s.FontSize(12), s.TextColor(th.TextMuted), s.MaxLines(1))
+	ui.Row().Style(
+		s.Width(s.Fill), s.Padding(10, 14), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8),
+		s.Background(th.Surface), s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
+		s.Radius(radiusCard), s.NoShrink(true),
+	).Children(func() {
+		ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(2)).Children(func() {
+			hostTitle := strings.TrimSpace(remote.info.HostName)
+			if hostTitle == "" {
+				hostTitle = "已连接电脑"
+			}
+			ui.Text(hostTitle).Style(s.FontSize(17), s.FontWeight(s.Bold), s.TextColor(th.Text), s.MaxLines(1), s.Ellipsis("…"))
+			metaParts := []string{}
+			if ip := strings.TrimSpace(remote.info.ConnectedIP); ip != "" {
+				metaParts = append(metaParts, ip)
+			}
+			ver := "v" + currentMobileVersion()
+			if remote.info.AppVersion != "" {
+				ver += " / " + remote.info.AppVersion
+			}
+			metaParts = append(metaParts, ver)
+			ui.Text(strings.Join(metaParts, " · ")).Style(s.FontSize(12), s.TextColor(th.TextMuted), s.MaxLines(1), s.Ellipsis("…"))
 		})
-		button("断开连接", remote.disconnect).Style(s.Height(34), s.Basis(86), s.Grow(0), s.Radius(radiusControl), s.FontSize(13))
+		button("断开连接", remote.disconnect).Style(
+			s.Height(34), s.Basis(82), s.Grow(0), s.NoShrink(true),
+			s.Radius(radiusControl), s.FontSize(13),
+			s.Background(th.DangerSoft), s.BorderColor(th.Danger.Alpha(0.28)), s.TextColor(th.DangerText),
+		)
 	})
+
 	toggleBtn := func(label string, setting *bool) {
 		state := "关"
 		if *setting {
 			state = "开"
 		}
-		btn := button(label+" · "+state, func() { *setting = !*setting; remote.savePreferences() }).Style(s.Height(36), s.FontSize(13), s.Radius(radiusControl))
+		btn := button(label+" · "+state, func() { *setting = !*setting; remote.savePreferences() }).Style(
+			s.Height(35), s.FontSize(13), s.Radius(radiusControl), s.NoShrink(true),
+			s.Background(cardControlBg(th)), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
+		)
 		if *setting {
 			btn.Style(s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText))
 		}
 	}
-	if remote.handset != nil {
-		h := remote.handset
+
+	ui.Column().Style(
+		s.Width(s.Fill), s.Padding(11, 14), s.Gap(7),
+		s.Background(th.Surface), s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
+		s.Radius(radiusCard), s.NoShrink(true),
+	).Children(func() {
+		if remote.handset != nil {
+			h := remote.handset
+			row(func() {
+				btn := button(h.buttonLabel(), h.toggle).Style(
+					s.Height(35), s.FontSize(13), s.Radius(radiusControl), s.NoShrink(true),
+					s.Background(cardControlBg(th)), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
+				)
+				if h.HandsetModeEnabled {
+					btn.Style(s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText))
+				}
+			})
+		}
 		row(func() {
-			btn := button(h.buttonLabel(), h.toggle).Style(s.Height(36), s.FontSize(13), s.Radius(radiusControl))
-			if h.HandsetModeEnabled {
-				btn.Style(s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText))
-			}
+			toggleBtn("后台保持连接", &remote.prefs.KeepAlive)
+			toggleBtn("通过通话保持连接", &remote.prefs.CallKitKeepAlive)
 		})
-	}
-	row(func() {
-		toggleBtn("后台保持连接", &remote.prefs.KeepAlive)
-		toggleBtn("通过通话保持连接", &remote.prefs.CallKitKeepAlive)
+		row(func() {
+			toggleBtn("贴耳息屏收音", &remote.prefs.ProximityAudio)
+			toggleBtn("屏幕常亮", &remote.prefs.KeepScreenOn)
+		})
+		row(func() {
+			toggleBtn("触控板边缘方向键", &remote.prefs.EdgeArrowsEnabled)
+		})
+		ui.Text("开启后，静置轻点四边发送方向键；刚滑完鼠标时自动防误触。").Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.LineHeight(1.35))
+		row(func() {
+			toggleBtn("自然滚动", &remote.prefs.NaturalScroll)
+			toggleBtn("触感反馈", &remote.prefs.HapticsEnabled)
+		})
+		row(func() {
+			toggleBtn("30 秒无操作自动黑屏", &remote.prefs.OLEDAutoBlackout)
+			button("省电黑屏", remote.black).Style(
+				s.Height(35), s.Basis(88), s.Grow(0), s.NoShrink(true),
+				s.FontSize(13), s.Radius(radiusControl),
+				s.Background(cardControlBg(th)), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
+			)
+		})
 	})
-	row(func() {
-		toggleBtn("贴耳息屏收音", &remote.prefs.ProximityAudio)
-		toggleBtn("屏幕常亮", &remote.prefs.KeepScreenOn)
-	})
-	row(func() {
-		toggleBtn("触控板边缘方向键", &remote.prefs.EdgeArrowsEnabled)
-	})
-	ui.Text("开启后，静置轻点四边发送方向键；刚滑完鼠标时自动防误触").Style(s.FontSize(12), s.TextColor(th.TextMuted))
-	row(func() {
-		toggleBtn("自然滚动", &remote.prefs.NaturalScroll)
-		toggleBtn("触感反馈", &remote.prefs.HapticsEnabled)
-	})
-	row(func() {
-		toggleBtn("30 秒无操作自动黑屏", &remote.prefs.OLEDAutoBlackout)
-		button("省电黑屏", remote.black).Style(s.Height(36), s.Basis(96), s.Grow(0), s.FontSize(13), s.Radius(radiusControl))
-	})
+
 	if remote.micModeSupported {
-		ui.Row().Style(s.Width(s.Fill), s.Padding(10, 12), s.Gap(8), s.Background(th.ControlBg), s.BorderWidth(1), s.BorderColor(th.BorderSubtle), s.Radius(radiusSubrow), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+		ui.Row().Style(
+			s.Width(s.Fill), s.Padding(10, 12), s.Gap(8),
+			s.Background(th.Surface), s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
+			s.Radius(radiusCard), s.Align(s.Center), s.NoShrink(true),
+		).Children(func() {
 			profileText := "开放远场"
 			if remote.audioProfile == "earpiece" {
 				profileText = "贴耳近场"
 			}
-			ui.Column().Style(s.Grow(1), s.Basis(0), s.Gap(2)).Children(func() {
-				ui.Text("苹果麦克风收音模式 · "+micModeDisplayLabel(remote.micModePreferred)).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(th.Text), s.MaxLines(1))
-				ui.Text("当前："+profileText+" · 可切标准 / 语音突显 / 宽谱").Style(s.FontSize(12), s.TextColor(th.TextMuted), s.MaxLines(1))
+			ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(2)).Children(func() {
+				ui.Text("苹果麦克风收音模式 · "+micModeDisplayLabel(remote.micModePreferred)).Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(th.Text), s.MaxLines(1), s.Ellipsis("…"))
+				ui.Text(profileText+" · 标准 / 语音突显 / 宽谱").Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.MaxLines(1), s.Ellipsis("…"))
 			})
-			button("调整苹果收音模式", remote.showSystemMicModes).Style(s.Height(36), s.Basis(126), s.Grow(0), s.Radius(radiusControl), s.FontSize(12), s.Background(th.ControlActive))
+			button("调整苹果收音模式", remote.showSystemMicModes).Style(
+				s.Height(34), s.Basis(110), s.Grow(0), s.NoShrink(true), s.Padding(0, 6),
+				s.Radius(radiusControl), s.FontSize(12),
+				s.Background(cardControlBg(th)), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
+			)
 		})
 	}
+
 	remote.imeSettings()
-	ui.Text("贴耳自动息屏并切近场收音，拿开自动亮屏并切回开放拾音，保持电脑端实时逐字字幕。").Style(s.TextColor(th.TextMuted), s.FontSize(12))
-	names, ids := make([]string, len(remote.control.Devices)), make([]string, len(remote.control.Devices))
-	for i, device := range remote.control.Devices {
-		names[i], ids[i] = device.DeviceName, device.DeviceID
+	ui.Text("贴耳自动息屏并切近场收音，拿开自动亮屏并恢复开放拾音。").Style(s.FontSize(12), s.TextColor(th.TextMuted), s.LineHeight(1.4))
+
+	if len(remote.control.Devices) > 0 {
+		settingsCard(th, func() {
+			ui.Text("在线设备").Style(s.FontSize(15), s.FontWeight(s.Bold), s.TextColor(th.Text))
+			names, ids := make([]string, len(remote.control.Devices)), make([]string, len(remote.control.Devices))
+			for i, device := range remote.control.Devices {
+				names[i], ids[i] = device.DeviceName, device.DeviceID
+			}
+			labels := formatDeviceNames(names, ids)
+			for i := range remote.control.Devices {
+				name := names[i]
+				if name == "" {
+					name = ids[i]
+				}
+				label := labels[i]
+				if label == "" {
+					label = name
+				}
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.NoShrink(true)).Children(func() {
+					ui.Box().Style(s.Width(7), s.Height(7), s.Radius(4), s.Background(th.Success), s.NoShrink(true))
+					ui.Text(label).Style(s.FontSize(13.5), s.TextColor(th.Text), s.MaxLines(1), s.Ellipsis("…"))
+				})
+			}
+		})
 	}
-	labels := formatDeviceNames(names, ids)
-	for i := range remote.control.Devices {
-		name := names[i]
-		if name == "" {
-			name = ids[i]
-		}
-		label := labels[i]
-		if label == "" {
-			label = name
-		}
-		ui.Text("●  " + label).Style(s.FontSize(13), s.TextColor(th.Text))
-	}
+	ui.Text("Mypeless Mobile v"+currentMobileVersion()).Style(s.Width(s.Fill), s.Padding(4, 0, 0, 0), s.FontSize(12), s.TextColor(th.TextMuted), s.TextAlign(s.Center))
 }
 
 func (remote *app) black() {

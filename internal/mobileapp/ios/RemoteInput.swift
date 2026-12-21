@@ -672,6 +672,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                 default: UINotificationFeedbackGenerator().notificationOccurred(.warning)
                 }
             case "observe": observe()
+            case "setSystemBarTheme": break
             case "confirmDictation": confirmDictation()
             case "keepScreenOn": UIApplication.shared.isIdleTimerDisabled = args["enabled"] as? Bool == true
             case "keepAlive":

@@ -15,12 +15,12 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/ybbapp/mypeless/internal/i18n"
 )
 
 type imeConfig struct {
@@ -333,76 +333,282 @@ func micModeDisplayLabel(mode string) string {
 	}
 }
 
+func settingsCard(th remoteTheme, content func()) {
+	ui.Column().Style(
+		s.Width(s.Fill), s.Padding(13, 14), s.Gap(9),
+		s.Background(th.Surface),
+		s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
+		s.Radius(radiusCard), s.NoShrink(true),
+	).Children(content)
+}
+
+func imePackStatusMessage(status string) (text, tone string) {
+	switch status {
+	case "synced":
+		return "个人词库已同步", "success"
+	case "waiting":
+		return "请在电脑上核对校验码并授权", "pending"
+	case "denied":
+		return "电脑未授权本次词库共享", "warning"
+	case "update":
+		return "请更新应用以匹配词库版本", "warning"
+	case "unavailable":
+		return "电脑端词库暂不可用，请检查注音表", "danger"
+	case "failed":
+		return "个人词库同步失败，请重试", "danger"
+	default:
+		return status, "muted"
+	}
+}
+
+func imeStatusSemantic(status string, th remoteTheme) (fg, bg, border s.Color, hint string) {
+	switch {
+	case strings.HasPrefix(status, "已连通"):
+		return th.SuccessText, th.SuccessSoft, th.Success.Alpha(0.28), ""
+	case status == "测试中…":
+		return th.TextMuted, cardControlBg(th), th.BorderSubtle, ""
+	default:
+		return th.DangerText, th.DangerSoft, th.Danger.Alpha(0.30), "可点「查找局域网电脑」刷新电脑局域网 IP 后重试"
+	}
+}
+
+func imeHostDisplay(meta recentHost, computed imeConfig) (name, osLabel, ipLabel string) {
+	name = strings.TrimSpace(meta.HostName)
+	if name == "" {
+		name = "未命名电脑"
+	}
+	osLabel = osDisplayLabel(normalizeHostOS(meta.OS, meta.HostName))
+	ip := strings.TrimSpace(meta.ConnectedIP)
+	if ip == "" {
+		ip = strings.TrimSpace(computed.IP)
+	}
+	if ip == "" {
+		ipLabel = "暂无局域网地址"
+	} else {
+		ipLabel = ip
+	}
+	return name, osLabel, ipLabel
+}
+
+func (remote *app) openLANDiscoveryFromSettings() {
+	remote.settings = false
+	remote.hostMenuOpen = false
+	if remote.connected || remote.connecting {
+		remote.disconnect()
+	}
+	remote.manualPair = false
+	remote.startLANDiscovery()
+}
+
 func (remote *app) imeSettings() {
-	ui.Column().Style(s.Width(s.Fill), s.Padding(14), s.Gap(10), s.Background(s.Palette.Surface), s.Radius(18), s.NoShrink(true)).Children(func() {
-		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
-			ui.Text("系统语音输入法").Style(s.FontSize(16), s.FontWeight(s.Bold))
+	th := remotePalette(ui.Current().Theme().Dark)
+	ctrlBg := cardControlBg(th)
+
+	// Card 1: 系统语音输入法
+	settingsCard(th, func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+			ui.Text("系统语音输入法").Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(th.Text))
 			if remote.keyboardKnown {
 				badgeText := "尚未开启"
-				badgeBg := s.Hex("#d97706")
+				badgeBg := th.WarningSoft
+				badgeBorder := th.Warning.Alpha(0.32)
+				badgeFg := th.WarningText
 				if remote.keyboardEnabled {
 					badgeText = "✓ 已启用"
-					badgeBg = s.Hex("#16a34a")
+					badgeBg = th.SuccessSoft
+					badgeBorder = th.Success.Alpha(0.32)
+					badgeFg = th.SuccessText
 				}
-				ui.Box().Style(s.Padding(3, 9), s.Background(badgeBg), s.Radius(9)).Children(func() {
-					ui.Text(badgeText).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.RGB(255, 255, 255)))
+				ui.Box().Style(
+					s.Padding(3, 10), s.Background(badgeBg),
+					s.BorderWidth(1), s.BorderColor(badgeBorder),
+					s.Radius(radiusPill), s.NoShrink(true),
+				).Children(func() {
+					ui.Text(badgeText).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(badgeFg), s.MaxLines(1))
 				})
 			}
 		})
 		if remote.keyboardPlatform == "android" {
-			ui.Text("1. 前往系统输入法设置勾选「Mypeless 语音输入法」\n2. 在任意输入框切换到 Mypeless 即可调用电脑算力").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.4))
+			ui.Text("1. 在系统输入法设置勾选「Mypeless 语音输入法」\n2. 切换到 Mypeless 即可调用电脑算力").Style(s.FontSize(13), s.TextColor(th.TextMuted), s.LineHeight(1.4))
 		} else {
-			ui.Text("1. 点下方按钮直达「设置 → Mypeless Remote → 键盘」\n2. 打开「Mypeless 键盘」与「允许完全访问」即可在任意 App 调用电脑算力").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.LineHeight(1.4))
+			ui.Text("1. 点下方按钮前往「设置 → Mypeless Remote → 键盘」\n2. 开启「Mypeless 键盘」与「允许完全访问」").Style(s.FontSize(13), s.TextColor(th.TextMuted), s.LineHeight(1.4))
 		}
-		ctaLabel := "一键前往开启键盘 →"
-		if remote.keyboardEnabled {
-			ctaLabel = "检查键盘与完全访问设置"
-		}
-		row(func() {
-			btn := button(ctaLabel, func() { remote.openKeyboardSettings(false) })
-			if !remote.keyboardEnabled {
-				btn.Style(s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
-			} else {
-				btn.Style(s.Background(s.Palette.Background))
+		ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+			if remote.keyboardPlatform == "android" {
+				if !remote.keyboardEnabled {
+					button("前往开启输入法 →", func() { remote.openKeyboardSettings(false) }).Style(
+						s.Height(40), s.NoShrink(true), s.Radius(radiusControl), s.FontSize(14),
+						s.Background(th.Accent), s.BorderWidth(0), s.TextColor(th.White),
+					)
+					return
+				}
+				button("系统输入法设置", func() { remote.openKeyboardSettings(false) }).Style(
+					s.Height(40), s.NoShrink(true), s.Radius(radiusControl), s.FontSize(13.5),
+					s.Background(ctrlBg), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
+				)
+				button("切换输入法", func() { remote.openKeyboardSettings(true) }).Style(
+					s.Height(40), s.NoShrink(true), s.Radius(radiusControl), s.FontSize(13.5),
+					s.Background(th.Accent), s.BorderWidth(0), s.TextColor(th.White),
+				)
+				return
 			}
-			if remote.keyboardPlatform == "android" && remote.keyboardEnabled {
-				button("切换输入法", func() { remote.openKeyboardSettings(true) }).Style(s.Background(accent), s.TextColor(s.RGB(255, 255, 255)))
+			ctaLabel := "一键前往开启键盘 →"
+			if remote.keyboardEnabled {
+				ctaLabel = "检查键盘与完全访问设置"
+			}
+			btn := button(ctaLabel, func() { remote.openKeyboardSettings(false) }).Style(
+				s.Height(40), s.NoShrink(true), s.Radius(radiusControl), s.FontSize(14),
+			)
+			if !remote.keyboardEnabled {
+				btn.Style(s.Background(th.Accent), s.BorderWidth(0), s.TextColor(th.White))
+			} else {
+				btn.Style(s.Background(ctrlBg), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text))
 			}
 		})
-		tr := func(key string, args ...any) string { return i18n.T(i18n.DetectUILanguage(), "ime."+key, args...) }
-		ui.Text(tr("title")).Style(s.FontWeight(s.Semibold))
+	})
+
+	// Card 2: 个人拼音词库
+	settingsCard(th, func() {
+		ui.Text("个人拼音词库").Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(th.Text))
+		ui.Text("从已连接的电脑同步常用词到系统键盘，仅保存在本机。").Style(s.FontSize(13), s.TextColor(th.TextMuted), s.LineHeight(1.4))
 		if remote.peer != nil && remote.peer.pack != nil && remote.peer.pack.code != "" && remote.hasControl() {
-			ui.Text(tr("code", remote.peer.pack.code))
-			button(tr("select"), func() { remote.packRefresh(true) })
+			ui.Row().Style(
+				s.Width(s.Fill), s.Padding(10, 12), s.Gap(8),
+				s.Background(ctrlBg), s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
+				s.Radius(radiusControl), s.Align(s.Center), s.Justify(s.SpaceBetween), s.NoShrink(true),
+			).Children(func() {
+				ui.Text("词库校验码").Style(s.FontSize(13), s.TextColor(th.TextMuted))
+				ui.Text(remote.peer.pack.code).Style(s.FontSize(14), s.FontWeight(s.Bold), s.TextColor(th.Text))
+			})
+			ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				button("核对并同步电脑词库", func() { remote.packRefresh(true) }).Style(
+					s.Height(40), s.NoShrink(true), s.Radius(radiusControl), s.FontSize(13.5),
+					s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText),
+				)
+			})
 		}
-		button(tr("remove"), func() { remote.packJob(packJob{op: "remove"}) })
+		ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+			button("清除个人词库", func() { remote.packJob(packJob{op: "remove"}) }).Style(
+				s.Height(38), s.NoShrink(true), s.Radius(radiusControl), s.FontSize(13.5),
+				s.Background(ctrlBg), s.BorderColor(th.BorderSubtle), s.TextColor(th.DangerText),
+			)
+		})
 		if remote.packStatus != "" {
-			ui.Text(tr(remote.packStatus))
-		}
-		ui.Text("输入法算力主机（仅用于系统键盘）").Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(s.Palette.TextMuted))
-		selected := remote.imeHost()
-		for _, link := range remote.recent {
-			meta := remote.hostsMeta[link]
-			label := meta.HostName + " · " + meta.OS + " · " + meta.ConnectedIP
-			if selected == link {
-				label = "✓ " + label
+			msg, tone := imePackStatusMessage(remote.packStatus)
+			fg, bg, border := th.TextMuted, ctrlBg, th.BorderSubtle
+			switch tone {
+			case "success":
+				fg, bg, border = th.SuccessText, th.SuccessSoft, th.Success.Alpha(0.28)
+			case "pending":
+				fg, bg, border = th.AccentText, th.AccentSoft, th.Accent.Alpha(0.28)
+			case "warning":
+				fg, bg, border = th.WarningText, th.WarningSoft, th.Warning.Alpha(0.28)
+			case "danger":
+				fg, bg, border = th.DangerText, th.DangerSoft, th.Danger.Alpha(0.30)
 			}
-			row(func() {
-				button(label, func() { remote.ime.selected = link; remote.syncIME(); remote.refresh() }).Style(s.Background(s.Palette.Background)).Disabled(remote.computeHost(link).IP == "")
+			ui.Box().Style(
+				s.Width(s.Fill), s.Padding(9, 12), s.Radius(radiusControl),
+				s.Background(bg), s.BorderWidth(1), s.BorderColor(border), s.NoShrink(true),
+			).Children(func() {
+				ui.Text(msg).Style(s.FontSize(12.5), s.FontWeight(s.Medium), s.TextColor(fg), s.LineHeight(1.35))
+			})
+		}
+	})
+
+	// Card 3: 输入法算力主机
+	settingsCard(th, func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8)).Children(func() {
+			ui.Text("输入法算力主机").Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(th.Text))
+			ui.Text("仅用于系统键盘").Style(s.FontSize(12), s.TextColor(th.TextMuted), s.MaxLines(1))
+		})
+		selected := remote.imeHost()
+		if len(remote.recent) > 0 {
+			ui.Column().Style(s.Width(s.Fill), s.Gap(8), s.NoShrink(true)).Children(func() {
+				for _, item := range remote.recent {
+					link := item
+					meta := remote.hostsMeta[link]
+					computed := remote.computeHost(link)
+					hostName, osLabel, ipLabel := imeHostDisplay(meta, computed)
+					isSelected := selected == link
+					accessibleLabel := hostName + " · " + osLabel + " · " + ipLabel
+					if isSelected {
+						accessibleLabel = "✓ " + accessibleLabel
+					}
+					rowBg, rowBorder := ctrlBg, th.BorderSubtle
+					titleFg, subFg := th.Text, th.TextMuted
+					if isSelected {
+						rowBg = th.AccentSoft
+						rowBorder = th.Accent.Alpha(0.35)
+						titleFg = th.AccentText
+						subFg = th.AccentText.Alpha(0.84)
+					}
+					ui.Row().Role(ui.RoleButton).Label(accessibleLabel).Disabled(computed.IP == "").OnClick(func() {
+						remote.ime.selected = link
+						remote.syncIME()
+						remote.refresh()
+					}).Style(
+						s.Width(s.Fill), s.Padding(8, 12), s.Gap(8),
+						s.Background(rowBg), s.BorderWidth(1), s.BorderColor(rowBorder),
+						s.Radius(radiusControl), s.Align(s.Center), s.NoShrink(true),
+						s.Pressed(s.Scale(.98)),
+						ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+					).Children(func() {
+						ui.Column().Style(s.Grow(1), s.Basis(0), s.MinWidth(0), s.Gap(2)).Children(func() {
+							ui.Text(hostName).Style(
+								s.FontSize(14.5), s.FontWeight(s.Semibold), s.TextColor(titleFg),
+								s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"),
+							)
+							ui.Text(osLabel+" · "+ipLabel).Style(
+								s.FontSize(12.5), s.TextColor(subFg),
+								s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"),
+							)
+						})
+						if isSelected {
+							ui.Box().Style(
+								s.Padding(3, 8), s.Radius(radiusPill),
+								s.Background(th.Accent.Alpha(0.18)), s.NoShrink(true),
+							).Children(func() {
+								ui.Text("✓ 当前").Style(s.FontSize(11.5), s.FontWeight(s.Semibold), s.TextColor(th.AccentText), s.MaxLines(1))
+							})
+						}
+					})
+				}
 			})
 		}
 		config := remote.computeHost(selected)
 		if config.IP == "" {
-			ui.Text("请先连接局域网内的电脑").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted))
+			ui.Text("请先连接局域网内的电脑，或查找附近设备刷新地址").Style(s.FontSize(12.5), s.TextColor(th.TextMuted), s.LineHeight(1.4))
 		}
-		row(func() {
-			button("测试算力连接", func() { remote.testIME(config) }).Style(s.Background(s.Palette.Background)).Disabled(config.IP == "" || remote.ime.status == "测试中…")
+		ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+			button("测试算力连接", func() { remote.testIME(config) }).Style(
+				s.Height(40), s.NoShrink(true), s.Radius(radiusControl), s.FontSize(13.5),
+				s.Background(ctrlBg), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
+			).Disabled(config.IP == "" || remote.ime.status == "测试中…")
+			button("查找局域网电脑", func() { remote.openLANDiscoveryFromSettings() }).Style(
+				s.Height(40), s.NoShrink(true), s.Radius(radiusControl), s.FontSize(13.5),
+				s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText),
+			)
 		})
 		if remote.ime.status != "" {
-			ui.Text(remote.ime.status).Style(s.FontSize(13), s.TextColor(accent))
+			fg, bg, border, hint := imeStatusSemantic(remote.ime.status, th)
+			ui.Column().Style(
+				s.Width(s.Fill), s.Padding(10, 12), s.Gap(3),
+				s.Radius(radiusControl), s.Background(bg),
+				s.BorderWidth(1), s.BorderColor(border), s.NoShrink(true),
+			).Children(func() {
+				ui.Text(remote.ime.status).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(fg), s.LineHeight(1.35))
+				if hint != "" {
+					ui.Text(hint).Style(s.FontSize(12), s.TextColor(th.TextMuted), s.LineHeight(1.35))
+				}
+			})
 		}
 		if remote.ime.warning != "" {
-			ui.Text(remote.ime.warning).Style(s.FontSize(13), s.TextColor(s.Hex("#dc2626")))
+			ui.Box().Style(
+				s.Width(s.Fill), s.Padding(10, 12), s.Radius(radiusControl),
+				s.Background(th.DangerSoft), s.BorderWidth(1), s.BorderColor(th.Danger.Alpha(0.30)), s.NoShrink(true),
+			).Children(func() {
+				ui.Text(remote.ime.warning).Style(s.FontSize(13), s.FontWeight(s.Medium), s.TextColor(th.DangerText), s.LineHeight(1.35))
+			})
 		}
 	})
 }

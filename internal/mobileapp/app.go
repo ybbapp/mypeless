@@ -46,6 +46,7 @@ type app struct {
 	edge                                  string
 	status, tools                         string
 	dark, settings                        bool
+	systemBarSynced, systemBarDark        bool
 	manualPair, hostMenuOpen              bool
 	lan                                   lanDiscoveryState
 	routes                                *ui.Signal[int]
@@ -110,6 +111,28 @@ func (remote *app) SwitchDirection() int          { return remote.pad.SwitchDire
 func (remote *app) SwitchSteps() int              { return remote.pad.SwitchSteps }
 func (remote *app) SwitchCancelActive() bool      { return remote.pad.SwitchCancelActive }
 func (remote *app) SwitchCancelProgress() float64 { return remote.pad.SwitchCancelProgress }
+
+func (remote *app) syncSystemBars(dark bool) {
+	if remote.window == nil {
+		return
+	}
+	if remote.systemBarSynced && remote.systemBarDark == dark {
+		return
+	}
+	remote.systemBarSynced = true
+	remote.systemBarDark = dark
+	style := mygo.BarStyleDark
+	bg := "#F2F5F9"
+	if dark {
+		style = mygo.BarStyleLight
+		bg = "#090C11"
+	}
+	mygo.SystemBars.SetStyle(style)
+	go mygo.Native("remoteinput").Call(context.Background(), "setSystemBarTheme", map[string]any{
+		"dark": dark,
+		"bg":   bg,
+	}, nil)
+}
 
 func newApp(haptic HapticDriver, send func(command) bool) *app {
 	prefs := decodePreferences(nil)
