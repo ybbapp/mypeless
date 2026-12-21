@@ -289,6 +289,76 @@ func TestMobileSettingsAndroidCopyLayoutAndSemantics(t *testing.T) {
 	view.bounds("附近设备")
 }
 
+func TestPersonalDictionarySettingsCard(t *testing.T) {
+	link1 := "https://example.org/m#" + code
+	packPeer := &packLink{link: link1, code: "8429-1735"}
+	jobs := make(chan packJob, 4)
+	view := render(t, func(remote *app) {
+		remote.connected = true
+		remote.settings = true
+		remote.packJobs = jobs
+		remote.peer = &client{pack: packPeer}
+		remote.packStatus = "synced"
+	})
+
+	// Verification code and manual code-comparison copy must be completely absent.
+	if view.HasText("词库校验码") || view.HasText("8429-1735") || view.HasText("核对并同步电脑词库") {
+		t.Fatalf("obsolete verification code UI still visible: %v", view.Texts())
+	}
+	view.bounds("个人拼音词库")
+	view.bounds("连接电脑后自动同步个人常用词到系统键盘，仅保存在本机。")
+	view.bounds("已同步电脑个人词库")
+
+	syncBtn := view.bounds("立即同步")
+	clearBtn := view.bounds("清除个人词库")
+	if syncBtn.X+syncBtn.W >= clearBtn.X {
+		t.Fatalf("expected 立即同步 and 清除个人词库 side-by-side: sync=%+v clear=%+v", syncBtn, clearBtn)
+	}
+
+	view.click("立即同步")
+	select {
+	case job := <-jobs:
+		if job.op != "select" || job.peer != packPeer {
+			t.Fatalf("unexpected sync job: %+v", job)
+		}
+	default:
+		t.Fatal("clicking 立即同步 did not enqueue select job")
+	}
+
+	view.click("清除个人词库")
+	select {
+	case job := <-jobs:
+		if job.op != "remove" {
+			t.Fatalf("unexpected clear job: %+v", job)
+		}
+	default:
+		t.Fatal("clicking 清除个人词库 did not enqueue remove job")
+	}
+
+	for status, want := range map[string]string{
+		"syncing": "正在同步个人词库…",
+		"failed":  "同步失败，请稍后重试",
+		"denied":  "请升级电脑端后重试",
+	} {
+		view.remote.packStatus = status
+		view.remote.refresh()
+		view.Frame()
+		view.bounds(want)
+		if view.HasText("等待电脑确认") || view.HasText("未授权") || view.HasText("核对校验码") {
+			t.Fatalf("obsolete approval copy leaked for status %q: %v", status, view.Texts())
+		}
+	}
+
+	// Without control, 立即同步 is hidden while 清除个人词库 stays available.
+	view.remote.control = event{Type: "control-state", IsController: false}
+	view.remote.refresh()
+	view.Frame()
+	if view.HasText("立即同步") {
+		t.Fatalf("立即同步 should be hidden without control: %v", view.Texts())
+	}
+	view.bounds("清除个人词库")
+}
+
 func TestExportMobileSettingsScreenshots(t *testing.T) {
 	dir := os.Getenv("MYPELESS_SETTINGS_SHOTS")
 	if dir == "" {
@@ -351,7 +421,7 @@ func TestExportMobileSettingsScreenshots(t *testing.T) {
 		r.ime.status = "已连通 · STT Whisper · AI 开"
 	})
 
-	// 03: iOS dark 390x844 (connected state with iOS copy + mic mode + dictionary sync code)
+	// 03: iOS dark 390x844 (connected state with iOS copy + mic mode + synced dictionary)
 	renderShot("03-ios-dark-390x844.png", 390, 844, func(r *app) {
 		r.connected = true
 		r.prefs.Theme = "dark"
@@ -392,7 +462,7 @@ func TestExportMobileSettingsScreenshots(t *testing.T) {
 		r.prefs.NaturalScroll = true
 		r.prefs.HapticsEnabled = true
 		r.peer = &client{pack: &packLink{link: link1, code: "5190-4283"}}
-		r.packStatus = "waiting"
+		r.packStatus = "syncing"
 		r.control.Devices = []connectedDevice{
 			{DeviceID: "dev-1", DeviceName: "Pixel 9 Pro"},
 			{DeviceID: "dev-2", DeviceName: "iPad mini"},
