@@ -493,25 +493,93 @@ private fun testV2Engine(base: PinyinPack, personalPack: PinyinPack) {
 }
 
 private fun testLayoutSpec() {
-    // Locked v2 dp dimensions: Portrait 44 + 222 = 266dp (secure collapsed 222dp, secure+autofill 266dp);
-    // Landscape 38 + 170 = 208dp (secure collapsed 170dp, secure+autofill 208dp)
-    check(IMELayoutSpec.topStripDp(landscape = false) == 44)
-    check(IMELayoutSpec.bodyDp(landscape = false) == 222)
-    check(IMELayoutSpec.totalDp(landscape = false, secure = false) == 266)
-    check(IMELayoutSpec.totalDp(landscape = false, secure = false, hasInlineAutofill = true) == 266)
-    check(IMELayoutSpec.totalDp(landscape = false, secure = true, hasInlineAutofill = false) == 222)
-    check(IMELayoutSpec.totalDp(landscape = false, secure = true, hasInlineAutofill = true) == 266)
+    // 1. KeyboardHeightPreset parsing & default contract (aligned 1:1 with iOS & Go settings)
+    check(KeyboardHeightPreset.DEFAULT == KeyboardHeightPreset.STANDARD)
+    check(KeyboardHeightPreset.fromPref(null) == KeyboardHeightPreset.STANDARD)
+    check(KeyboardHeightPreset.fromPref("") == KeyboardHeightPreset.STANDARD)
+    check(KeyboardHeightPreset.fromPref("unknown") == KeyboardHeightPreset.STANDARD)
+    check(KeyboardHeightPreset.fromPref("compact") == KeyboardHeightPreset.COMPACT)
+    check(KeyboardHeightPreset.fromPref("COMPACT") == KeyboardHeightPreset.COMPACT)
+    check(KeyboardHeightPreset.fromPref(" standard ") == KeyboardHeightPreset.STANDARD)
+    check(KeyboardHeightPreset.fromPref("tall") == KeyboardHeightPreset.TALL)
+    check(KeyboardHeightPreset.fromPref("extra") == KeyboardHeightPreset.EXTRA)
+    check(KeyboardHeightPreset.values().map { it.prefValue } == listOf("compact", "standard", "tall", "extra"))
+
+    // 2. Exact 4-level portrait & landscape dp geometry + secure collapse / autofill expand
+    data class HeightExpectation(
+        val preset: KeyboardHeightPreset,
+        val pStrip: Int,
+        val pBody: Int,
+        val pTotal: Int,
+        val lStrip: Int,
+        val lBody: Int,
+        val lTotal: Int
+    )
+    val expectations = listOf(
+        HeightExpectation(KeyboardHeightPreset.COMPACT, 44, 222, 266, 38, 170, 208),
+        HeightExpectation(KeyboardHeightPreset.STANDARD, 48, 248, 296, 38, 182, 220),
+        HeightExpectation(KeyboardHeightPreset.TALL, 48, 272, 320, 38, 194, 232),
+        HeightExpectation(KeyboardHeightPreset.EXTRA, 48, 296, 344, 38, 206, 244)
+    )
+    for (exp in expectations) {
+        val p = exp.preset
+        check(p.portraitTopStripDp == exp.pStrip && p.portraitBodyDp == exp.pBody && p.portraitTotalDp == exp.pTotal) {
+            "Portrait mismatch for $p"
+        }
+        check(p.landscapeTopStripDp == exp.lStrip && p.landscapeBodyDp == exp.lBody && p.landscapeTotalDp == exp.lTotal) {
+            "Landscape mismatch for $p"
+        }
+        check(IMELayoutSpec.topStripDp(landscape = false, preset = p) == exp.pStrip)
+        check(IMELayoutSpec.bodyDp(landscape = false, preset = p) == exp.pBody)
+        check(IMELayoutSpec.totalDp(landscape = false, secure = false, preset = p) == exp.pTotal)
+        check(IMELayoutSpec.totalDp(landscape = false, secure = false, hasInlineAutofill = true, preset = p) == exp.pTotal)
+        check(IMELayoutSpec.totalDp(landscape = false, secure = true, hasInlineAutofill = false, preset = p) == exp.pBody)
+        check(IMELayoutSpec.totalDp(landscape = false, secure = true, hasInlineAutofill = true, preset = p) == exp.pTotal)
+
+        check(IMELayoutSpec.topStripDp(landscape = true, preset = p) == exp.lStrip)
+        check(IMELayoutSpec.bodyDp(landscape = true, preset = p) == exp.lBody)
+        check(IMELayoutSpec.totalDp(landscape = true, secure = false, preset = p) == exp.lTotal)
+        check(IMELayoutSpec.totalDp(landscape = true, secure = false, hasInlineAutofill = true, preset = p) == exp.lTotal)
+        check(IMELayoutSpec.totalDp(landscape = true, secure = true, hasInlineAutofill = false, preset = p) == exp.lBody)
+        check(IMELayoutSpec.totalDp(landscape = true, secure = true, hasInlineAutofill = true, preset = p) == exp.lTotal)
+
+        // TopStrip breathing top padding (4..6dp in portrait) and spacious vertical row spacing
+        check(IMELayoutSpec.topStripTopPadDp(landscape = false, preset = p) in 4..6)
+        check(IMELayoutSpec.keyRowDp(landscape = false, preset = p) * 4 + IMELayoutSpec.bodyBottomPadDp(landscape = false, preset = p) == exp.pBody)
+        check(IMELayoutSpec.keyRowDp(landscape = true, preset = p) * 4 + IMELayoutSpec.bodyBottomPadDp(landscape = true, preset = p) == exp.lBody)
+    }
+
+    // Standard default checks (omitting preset parameter resolves to STANDARD)
+    check(IMELayoutSpec.topStripDp(landscape = false) == 48)
+    check(IMELayoutSpec.bodyDp(landscape = false) == 248)
+    check(IMELayoutSpec.totalDp(landscape = false, secure = false) == 296)
+    check(IMELayoutSpec.totalDp(landscape = false, secure = false, hasInlineAutofill = true) == 296)
+    check(IMELayoutSpec.totalDp(landscape = false, secure = true, hasInlineAutofill = false) == 248)
+    check(IMELayoutSpec.totalDp(landscape = false, secure = true, hasInlineAutofill = true) == 296)
     check(IMELayoutSpec.shouldCollapseTopStrip(secure = true, hasInlineAutofill = false))
     check(!IMELayoutSpec.shouldCollapseTopStrip(secure = true, hasInlineAutofill = true))
     check(!IMELayoutSpec.shouldCollapseTopStrip(secure = false, hasInlineAutofill = false))
     check(!IMELayoutSpec.shouldCollapseTopStrip(secure = false, hasInlineAutofill = true))
 
     check(IMELayoutSpec.topStripDp(landscape = true) == 38)
-    check(IMELayoutSpec.bodyDp(landscape = true) == 170)
-    check(IMELayoutSpec.totalDp(landscape = true, secure = false) == 208)
-    check(IMELayoutSpec.totalDp(landscape = true, secure = false, hasInlineAutofill = true) == 208)
-    check(IMELayoutSpec.totalDp(landscape = true, secure = true, hasInlineAutofill = false) == 170)
-    check(IMELayoutSpec.totalDp(landscape = true, secure = true, hasInlineAutofill = true) == 208)
+    check(IMELayoutSpec.bodyDp(landscape = true) == 182)
+    check(IMELayoutSpec.totalDp(landscape = true, secure = false) == 220)
+    check(IMELayoutSpec.totalDp(landscape = true, secure = false, hasInlineAutofill = true) == 220)
+    check(IMELayoutSpec.totalDp(landscape = true, secure = true, hasInlineAutofill = false) == 182)
+    check(IMELayoutSpec.totalDp(landscape = true, secure = true, hasInlineAutofill = true) == 220)
+
+    // Verify breathing rhythm: standard row gap is 9..10dp and monotonically expands across presets
+    val standardRowGapDp = IMELayoutSpec.keyVerticalInsetDp(landscape = false, preset = KeyboardHeightPreset.STANDARD) * 2f
+    check(standardRowGapDp in 9.0f..10.0f) { "Expected standard row gap in 9..10dp, got $standardRowGapDp" }
+    check(
+        IMELayoutSpec.keyVerticalInsetDp(false, KeyboardHeightPreset.COMPACT) <
+            IMELayoutSpec.keyVerticalInsetDp(false, KeyboardHeightPreset.STANDARD) &&
+            IMELayoutSpec.keyVerticalInsetDp(false, KeyboardHeightPreset.STANDARD) <
+            IMELayoutSpec.keyVerticalInsetDp(false, KeyboardHeightPreset.TALL) &&
+            IMELayoutSpec.keyVerticalInsetDp(false, KeyboardHeightPreset.TALL) <
+            IMELayoutSpec.keyVerticalInsetDp(false, KeyboardHeightPreset.EXTRA)
+    )
+    check(IMELayoutSpec.KEYBOARD_TOP_CORNER_RADIUS_DP in 8..16)
 
     // Inline Autofill chip spec geometry
     check(IMELayoutSpec.inlineChipHeightDp(landscape = false) == 34)
@@ -519,30 +587,33 @@ private fun testLayoutSpec() {
     check(IMELayoutSpec.INLINE_CHIP_MIN_WIDTH_DP == 68)
     check(IMELayoutSpec.INLINE_MAX_SUGGESTION_COUNT == 6)
 
-    // Verify exact pixel decomposition across screen densities (including OnePlus 7 Pro 420dpi = 2.625)
-    for (density in listOf(1.0f, 1.5f, 2.0f, 2.625f, 2.75f, 3.0f, 3.5f)) {
-        for (landscape in listOf(false, true)) {
-            val top = IMELayoutSpec.topStripHeightPx(landscape, density)
-            val body = IMELayoutSpec.bodyHeightPx(landscape, density)
-            val normal = IMELayoutSpec.totalHeightPx(landscape, secure = false, density = density)
-            val secureCollapsed = IMELayoutSpec.totalHeightPx(landscape, secure = true, density = density, hasInlineAutofill = false)
-            val secureAutofill = IMELayoutSpec.totalHeightPx(landscape, secure = true, density = density, hasInlineAutofill = true)
-            check(normal == top + body) { "density=$density landscape=$landscape: $normal != $top + $body" }
-            check(secureCollapsed == body) { "density=$density landscape=$landscape: $secureCollapsed != $body" }
-            check(secureAutofill == top + body) { "density=$density landscape=$landscape: $secureAutofill != $top + $body" }
-            check(normal - secureCollapsed == top) { "density=$density landscape=$landscape: collapse delta != $top" }
-            check(secureAutofill - secureCollapsed == top) { "density=$density landscape=$landscape: autofill expand delta != $top" }
+    // Verify exact pixel decomposition across screen densities and all 4 presets (including OnePlus 7 Pro 420dpi = 2.625)
+    for (preset in KeyboardHeightPreset.values()) {
+        for (density in listOf(1.0f, 1.5f, 2.0f, 2.625f, 2.75f, 3.0f, 3.5f)) {
+            for (landscape in listOf(false, true)) {
+                val top = IMELayoutSpec.topStripHeightPx(landscape, density, preset)
+                val body = IMELayoutSpec.bodyHeightPx(landscape, density, preset)
+                val normal = IMELayoutSpec.totalHeightPx(landscape, secure = false, density = density, preset = preset)
+                val secureCollapsed = IMELayoutSpec.totalHeightPx(landscape, secure = true, density = density, hasInlineAutofill = false, preset = preset)
+                val secureAutofill = IMELayoutSpec.totalHeightPx(landscape, secure = true, density = density, hasInlineAutofill = true, preset = preset)
+                check(normal == top + body) { "preset=$preset density=$density landscape=$landscape: $normal != $top + $body" }
+                check(secureCollapsed == body) { "preset=$preset density=$density landscape=$landscape: $secureCollapsed != $body" }
+                check(secureAutofill == top + body) { "preset=$preset density=$density landscape=$landscape: $secureAutofill != $top + $body" }
+                check(normal - secureCollapsed == top) { "preset=$preset density=$density landscape=$landscape: collapse delta != $top" }
+                check(secureAutofill - secureCollapsed == top) { "preset=$preset density=$density landscape=$landscape: autofill expand delta != $top" }
 
-            val chipH = IMELayoutSpec.inlineChipHeightPx(landscape, density)
-            check(chipH in 1 until top) { "chip height $chipH must fit inside TopStrip $top" }
-            val minW = IMELayoutSpec.inlineChipMinWidthPx(density)
-            val screenW = IMELayoutSpec.dpToPx(if (landscape) 800 else 412, density)
-            val maxNormal = IMELayoutSpec.inlineChipMaxWidthPx(screenW, secure = false, density = density)
-            val maxSecure = IMELayoutSpec.inlineChipMaxWidthPx(screenW, secure = true, density = density)
-            check(maxNormal in minW until screenW)
-            check(maxSecure in maxNormal until screenW)
-            // Narrow-screen lower clamp guard: max width is never < min width
-            check(IMELayoutSpec.inlineChipMaxWidthPx(screenWidthPx = 100, secure = false, density = density) == minW)
+                val chipH = IMELayoutSpec.inlineChipHeightPx(landscape, density)
+                val innerTop = top - IMELayoutSpec.dpToPx(IMELayoutSpec.topStripTopPadDp(landscape, preset), density)
+                check(chipH in 1 until innerTop) { "chip height $chipH must fit inside TopStrip inner height $innerTop" }
+                val minW = IMELayoutSpec.inlineChipMinWidthPx(density)
+                val screenW = IMELayoutSpec.dpToPx(if (landscape) 800 else 412, density)
+                val maxNormal = IMELayoutSpec.inlineChipMaxWidthPx(screenW, secure = false, density = density)
+                val maxSecure = IMELayoutSpec.inlineChipMaxWidthPx(screenW, secure = true, density = density)
+                check(maxNormal in minW until screenW)
+                check(maxSecure in maxNormal until screenW)
+                // Narrow-screen lower clamp guard: max width is never < min width
+                check(IMELayoutSpec.inlineChipMaxWidthPx(screenWidthPx = 100, secure = false, density = density) == minW)
+            }
         }
     }
 
@@ -550,25 +621,29 @@ private fun testLayoutSpec() {
     val modeUnspecified = 0
     val modeExactly = 1 shl 30
     val modeAtMost = 2 shl 30
-    val op7PortraitPx = IMELayoutSpec.totalHeightPx(landscape = false, secure = false, density = 2.625f)
-    val op7SecureCollapsedPx = IMELayoutSpec.totalHeightPx(landscape = false, secure = true, density = 2.625f, hasInlineAutofill = false)
-    val op7SecureAutofillPx = IMELayoutSpec.totalHeightPx(landscape = false, secure = true, density = 2.625f, hasInlineAutofill = true)
-    check(op7PortraitPx == 699) { "Expected 699px (116 + 583) at 420dpi, got $op7PortraitPx" }
-    check(op7SecureCollapsedPx == 583) { "Expected 583px collapsed secure height at 420dpi, got $op7SecureCollapsedPx" }
-    check(op7SecureAutofillPx == 699) { "Expected 699px expanded secure+autofill height at 420dpi, got $op7SecureAutofillPx" }
-    check(IMELayoutSpec.resolveHeightMeasureSpec(op7PortraitPx, modeAtMost, 2203, modeExactly, modeAtMost) == op7PortraitPx)
-    check(IMELayoutSpec.resolveHeightMeasureSpec(op7SecureCollapsedPx, modeAtMost, 2203, modeExactly, modeAtMost) == op7SecureCollapsedPx)
-    check(IMELayoutSpec.resolveHeightMeasureSpec(op7SecureAutofillPx, modeAtMost, 2203, modeExactly, modeAtMost) == op7SecureAutofillPx)
-    check(IMELayoutSpec.resolveHeightMeasureSpec(op7PortraitPx, modeUnspecified, 0, modeExactly, modeAtMost) == op7PortraitPx)
-    check(IMELayoutSpec.resolveHeightMeasureSpec(op7PortraitPx, modeAtMost, 400, modeExactly, modeAtMost) == 400)
-    check(IMELayoutSpec.resolveHeightMeasureSpec(op7PortraitPx, modeExactly, op7PortraitPx, modeExactly, modeAtMost) == op7PortraitPx)
+    val op7StandardPx = IMELayoutSpec.totalHeightPx(landscape = false, secure = false, density = 2.625f)
+    val op7StandardSecureCollapsedPx = IMELayoutSpec.totalHeightPx(landscape = false, secure = true, density = 2.625f, hasInlineAutofill = false)
+    val op7StandardSecureAutofillPx = IMELayoutSpec.totalHeightPx(landscape = false, secure = true, density = 2.625f, hasInlineAutofill = true)
+    check(op7StandardPx == 777) { "Expected 777px (126 + 651) for STANDARD at 420dpi, got $op7StandardPx" }
+    check(op7StandardSecureCollapsedPx == 651) { "Expected 651px collapsed secure height for STANDARD at 420dpi, got $op7StandardSecureCollapsedPx" }
+    check(op7StandardSecureAutofillPx == 777) { "Expected 777px expanded secure+autofill height for STANDARD at 420dpi, got $op7StandardSecureAutofillPx" }
+    check(IMELayoutSpec.totalHeightPx(landscape = false, secure = false, density = 2.625f, preset = KeyboardHeightPreset.COMPACT) == 699)
+    check(IMELayoutSpec.totalHeightPx(landscape = false, secure = false, density = 2.625f, preset = KeyboardHeightPreset.TALL) == 840)
+    check(IMELayoutSpec.totalHeightPx(landscape = false, secure = false, density = 2.625f, preset = KeyboardHeightPreset.EXTRA) == 903)
+
+    check(IMELayoutSpec.resolveHeightMeasureSpec(op7StandardPx, modeAtMost, 2203, modeExactly, modeAtMost) == op7StandardPx)
+    check(IMELayoutSpec.resolveHeightMeasureSpec(op7StandardSecureCollapsedPx, modeAtMost, 2203, modeExactly, modeAtMost) == op7StandardSecureCollapsedPx)
+    check(IMELayoutSpec.resolveHeightMeasureSpec(op7StandardSecureAutofillPx, modeAtMost, 2203, modeExactly, modeAtMost) == op7StandardSecureAutofillPx)
+    check(IMELayoutSpec.resolveHeightMeasureSpec(op7StandardPx, modeUnspecified, 0, modeExactly, modeAtMost) == op7StandardPx)
+    check(IMELayoutSpec.resolveHeightMeasureSpec(op7StandardPx, modeAtMost, 400, modeExactly, modeAtMost) == 400)
+    check(IMELayoutSpec.resolveHeightMeasureSpec(op7StandardPx, modeExactly, op7StandardPx, modeExactly, modeAtMost) == op7StandardPx)
 
     // Insets math: wrap-content window (with nav bar below keyboard) vs fullscreen decor window vs defensive clamp
-    check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 762, keyboardTopInWindowPx = 0, keyboardMeasuredHeightPx = 699, expectedHeightPx = 699) == 0)
-    check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 646, keyboardTopInWindowPx = 0, keyboardMeasuredHeightPx = 583, expectedHeightPx = 583) == 0)
-    check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 2203, keyboardTopInWindowPx = 1441, keyboardMeasuredHeightPx = 699, expectedHeightPx = 699) == 1441)
-    check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 2203, keyboardTopInWindowPx = 1557, keyboardMeasuredHeightPx = 583, expectedHeightPx = 583) == 1557)
-    check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 2203, keyboardTopInWindowPx = 0, keyboardMeasuredHeightPx = 2203, expectedHeightPx = 699) == 1504)
+    check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 840, keyboardTopInWindowPx = 0, keyboardMeasuredHeightPx = 777, expectedHeightPx = 777) == 0)
+    check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 714, keyboardTopInWindowPx = 0, keyboardMeasuredHeightPx = 651, expectedHeightPx = 651) == 0)
+    check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 2203, keyboardTopInWindowPx = 1363, keyboardMeasuredHeightPx = 777, expectedHeightPx = 777) == 1363)
+    check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 2203, keyboardTopInWindowPx = 1489, keyboardMeasuredHeightPx = 651, expectedHeightPx = 651) == 1489)
+    check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 2203, keyboardTopInWindowPx = 0, keyboardMeasuredHeightPx = 2203, expectedHeightPx = 777) == 1426)
 }
 
 private fun testInputFieldProfile() {
@@ -978,11 +1053,17 @@ private fun testKeyboardV3Spec(decoder: PinyinDecoder) {
         check(rightSpan.active && rightSpan.railLeftPx == 0f && rightSpan.railRightPx == rightSpan.contentLeftPx && rightSpan.contentRightPx == screenW)
         check(rightSpan.contentWidthPx == leftSpan.contentWidthPx && rightSpan.railWidthPx == leftSpan.railWidthPx)
 
-        // Height lock regression invariant: one-handed never alters locked keyboard heights
-        check(IMELayoutSpec.totalDp(landscape = false, secure = false) == 266)
-        check(IMELayoutSpec.totalDp(landscape = true, secure = false) == 208)
-        check(IMELayoutSpec.totalDp(landscape = false, secure = true, hasInlineAutofill = false) == 222)
-        check(IMELayoutSpec.totalDp(landscape = false, secure = true, hasInlineAutofill = true) == 266)
+        // Height lock regression invariant: one-handed never alters locked keyboard heights across all 4 presets
+        check(IMELayoutSpec.totalDp(landscape = false, secure = false) == 296)
+        check(IMELayoutSpec.totalDp(landscape = true, secure = false) == 220)
+        check(IMELayoutSpec.totalDp(landscape = false, secure = true, hasInlineAutofill = false) == 248)
+        check(IMELayoutSpec.totalDp(landscape = false, secure = true, hasInlineAutofill = true) == 296)
+        for (preset in KeyboardHeightPreset.values()) {
+            check(IMELayoutSpec.totalDp(landscape = false, secure = false, preset = preset) == preset.portraitTotalDp)
+            check(IMELayoutSpec.totalDp(landscape = true, secure = false, preset = preset) == preset.landscapeTotalDp)
+            check(IMELayoutSpec.totalDp(landscape = false, secure = true, hasInlineAutofill = false, preset = preset) == preset.portraitBodyDp)
+            check(IMELayoutSpec.totalDp(landscape = false, secure = true, hasInlineAutofill = true, preset = preset) == preset.portraitTotalDp)
+        }
     }
 
     // 6. TopStrip Squircle geometry & deduplicated 2x3 drawer tool deck invariants

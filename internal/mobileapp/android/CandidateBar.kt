@@ -109,7 +109,7 @@ internal class CandidateBar(
     init {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setBackgroundColor(keyboard.deckBg)
+        setBackgroundColor(Color.TRANSPARENT)
 
         addView(drawerBtn, LayoutParams(keyboard.dp(36), LayoutParams.MATCH_PARENT))
         addView(leftDivider, LayoutParams(1, keyboard.dp(18)))
