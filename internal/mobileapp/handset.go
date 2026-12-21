@@ -11,6 +11,19 @@ import (
 	"github.com/egoist/mygo/ui/mobile"
 )
 
+const (
+	proximityStartDelay   = 250 * time.Millisecond
+	proximityStopDelay    = 300 * time.Millisecond
+	raiseHoldDelay        = 220 * time.Millisecond
+	raiseArmWindow        = 1800 * time.Millisecond
+	raiseVoiceHold        = 160 * time.Millisecond
+	raiseLowerDelay       = 300 * time.Millisecond
+	raiseSilenceDelay     = 1400 * time.Millisecond
+	minHandsetDuration    = 450 * time.Millisecond
+	raiseVoiceThreshold   = float32(0.07)
+	raiseSilenceThreshold = float32(0.045)
+)
+
 type handsetPreferences struct {
 	HandsetModeEnabled bool
 	GuideAccepted      bool
@@ -23,32 +36,45 @@ type handsetGate struct {
 }
 
 type handsetEvent struct {
-	Epoch                       int
-	Ready, Available, ScreenOff bool
-	Near                        *bool
-	Posture                     string
+	Epoch                              int
+	Ready, Available, ScreenOff        bool
+	ProximityAvailable, RaiseAvailable *bool
+	Near                               *bool
+	Posture                            string
+}
+
+func isLoweredPosture(posture string) bool {
+	return posture == "flat" || posture == "faceDown" || posture == "upsideDown"
+}
+
+func isUprightPosture(posture string) bool {
+	return posture == "upright" || posture == "raised"
 }
 
 // Call all methods and timer callbacks on the UI thread. Epochs fence off
 // both queued native samples and deadlines from a previous connection.
 type handsetController struct {
 	handsetPreferences
-	gate                                  handsetGate
-	epoch                                 int
-	watching, known, available, screenOff bool
-	farSeen, near, automatic              bool
-	posture                               string
-	started                               time.Time
-	pending                               func()
-	timerID                               int
-	awaitingResult, celebrating           bool
-	practiced                             bool
-	now                                   func() time.Time
-	after                                 func(time.Duration, func()) func()
-	monitor                               func(epoch int, practice bool)
-	send                                  func(string) bool
-	vibrate                               func(string)
-	refresh                               func()
+	gate                                       handsetGate
+	epoch                                      int
+	watching, known, available, screenOff      bool
+	proximityAvailable, raiseAvailable         bool
+	farSeen, near, loweredSeen                 bool
+	arming, automatic, raiseTriggered          bool
+	posture                                    string
+	started                                    time.Time
+	voiceAboveSince, silenceSince, lowerSince  time.Time
+	pending                                    func()
+	timerID                                    int
+	timerDeadline                              time.Time
+	awaitingResult, celebrating                bool
+	practiced                                  bool
+	now                                        func() time.Time
+	after                                      func(time.Duration, func()) func()
+	monitor                                    func(epoch int, practice bool)
+	send                                       func(string) bool
+	vibrate                                    func(string)
+	refresh                                    func()
 }
 
 func (h *handsetController) update(g handsetGate) {
@@ -64,9 +90,14 @@ func (h *handsetController) update(g handsetGate) {
 		h.practiced = false
 		h.epoch++
 		h.watching = wanted
-		h.farSeen, h.near, h.known, h.available, h.posture = false, false, false, false, ""
+		h.farSeen, h.near, h.loweredSeen = false, false, false
+		h.known, h.available, h.screenOff = false, false, false
+		h.proximityAvailable, h.raiseAvailable = false, false
+		h.arming, h.posture = false, ""
+		h.voiceAboveSince, h.silenceSince, h.lowerSince = time.Time{}, time.Time{}, time.Time{}
 		if h.automatic {
 			h.automatic = false
+			h.raiseTriggered = false
 			if !previous.practice && !g.manual {
 				h.send("cancel")
 			}
@@ -78,14 +109,18 @@ func (h *handsetController) update(g handsetGate) {
 			h.monitor(0, false)
 		}
 	}
-	h.debounce()
+	h.reschedule()
 }
 
 // The manual button or a terminal desktop caption already ended this round.
 func (h *handsetController) ended() {
 	h.clearTimer()
 	h.automatic = false
+	h.raiseTriggered = false
+	h.arming = false
+	h.voiceAboveSince, h.silenceSince, h.lowerSince = time.Time{}, time.Time{}, time.Time{}
 	h.farSeen = !h.near
+	h.loweredSeen = isLoweredPosture(h.posture)
 }
 
 func (h *handsetController) sample(name string, e handsetEvent) {
@@ -94,17 +129,35 @@ func (h *handsetController) sample(name string, e handsetEvent) {
 	}
 	switch name {
 	case "proximityAvailable":
-		h.known, h.available, h.screenOff = true, e.Available, e.ScreenOff
-		if !e.Available {
+		prox := e.Available
+		if e.ProximityAvailable != nil {
+			prox = *e.ProximityAvailable
+		}
+		raise := e.Available
+		if e.RaiseAvailable != nil {
+			raise = *e.RaiseAvailable
+		}
+		h.known = true
+		h.proximityAvailable = prox
+		h.raiseAvailable = raise
+		h.available = e.Available || prox || raise
+		h.screenOff = e.ScreenOff
+		if !h.available {
 			if h.automatic {
 				h.finish("cancel")
 			}
+			h.arming = false
 			h.farSeen = false
+			h.loweredSeen = false
+			h.voiceAboveSince = time.Time{}
 		}
 	case "posture":
 		h.posture = e.Posture
+		if isLoweredPosture(e.Posture) && !h.automatic {
+			h.loweredSeen = true
+		}
 	case "proximity":
-		if e.Near == nil || !h.available {
+		if e.Near == nil || !h.proximityAvailable {
 			return
 		}
 		h.near = *e.Near
@@ -112,70 +165,278 @@ func (h *handsetController) sample(name string, e handsetEvent) {
 			h.farSeen = true
 		}
 	}
-	h.debounce()
+	h.reschedule()
 	h.refresh()
+}
+
+// audioLevel feeds live microphone energy (0..1) into the Raise-to-Speak VAD.
+func (h *handsetController) audioLevel(level float32, now time.Time) {
+	if !h.watching {
+		return
+	}
+	if h.arming && !h.automatic {
+		if h.near || (!h.gate.practice && !h.gate.micLive) {
+			h.voiceAboveSince = time.Time{}
+			return
+		}
+		if level >= raiseVoiceThreshold {
+			if h.voiceAboveSince.IsZero() {
+				h.voiceAboveSince = now
+				return
+			}
+			if now.Sub(h.voiceAboveSince) >= raiseVoiceHold {
+				h.clearTimer()
+				h.arming = false
+				h.voiceAboveSince = time.Time{}
+				h.loweredSeen = false
+				h.awaitingResult = false
+				h.started = now
+				h.automatic = true
+				h.raiseTriggered = true
+				h.silenceSince = time.Time{}
+				h.lowerSince = time.Time{}
+				if h.gate.practice || h.send("start") {
+					h.vibrate("start")
+				} else {
+					h.automatic = false
+					h.raiseTriggered = false
+					h.vibrate("cancel")
+				}
+				h.refresh()
+			}
+		} else {
+			h.voiceAboveSince = time.Time{}
+		}
+		return
+	}
+	if h.automatic && h.raiseTriggered {
+		if level >= raiseSilenceThreshold {
+			if !h.silenceSince.IsZero() {
+				h.silenceSince = time.Time{}
+				h.reschedule()
+			}
+		} else {
+			if h.silenceSince.IsZero() {
+				h.silenceSince = now
+				h.reschedule()
+			} else if now.Sub(h.silenceSince) >= raiseSilenceDelay {
+				h.clearTimer()
+				action := "stop"
+				if now.Sub(h.started) < minHandsetDuration {
+					action = "cancel"
+				}
+				h.finish(action)
+				h.refresh()
+			}
+		}
+	}
 }
 
 func (h *handsetController) clearTimer() {
 	if h.pending != nil {
 		h.pending()
 		h.pending = nil
+		h.timerDeadline = time.Time{}
 		h.timerID++
 	}
 }
 
-func (h *handsetController) debounce() {
-	delay := 250 * time.Millisecond
-	if h.automatic {
-		if h.near {
-			h.clearTimer()
-			return
-		}
-		delay = 300 * time.Millisecond
-	} else {
-		// A blocked gesture needs a fresh far edge, even if the phone rotates.
-		if h.near && h.posture != "" && h.posture != "upright" {
-			h.farSeen = false
-		}
-		if !h.available || !h.farSeen || !h.near || h.posture != "upright" || (!h.gate.practice && !h.gate.micLive) {
-			h.clearTimer()
-			return
-		}
+func (h *handsetController) currentTime() time.Time {
+	if h.now != nil {
+		return h.now()
 	}
+	return time.Now()
+}
+
+func (h *handsetController) scheduleOnce(delay time.Duration, fn func()) {
 	if h.pending != nil {
 		return
 	}
+	h.scheduleExact(delay, fn)
+}
+
+func (h *handsetController) scheduleExact(delay time.Duration, fn func()) {
+	h.clearTimer()
 	h.timerID++
 	id := h.timerID
+	h.timerDeadline = h.currentTime().Add(delay)
 	h.pending = h.after(delay, func() {
 		if id != h.timerID {
 			return
 		}
 		h.pending = nil
-		if h.automatic {
-			action := "stop"
-			if h.now().Sub(h.started) < 450*time.Millisecond {
-				action = "cancel"
+		h.timerDeadline = time.Time{}
+		fn()
+		h.refresh()
+	})
+}
+
+func (h *handsetController) scheduleAt(deadline time.Time, fn func()) {
+	if h.pending != nil && h.timerDeadline.Equal(deadline) {
+		return
+	}
+	delay := deadline.Sub(h.currentTime())
+	if delay < 0 {
+		delay = 0
+	}
+	h.scheduleExact(delay, fn)
+}
+
+func (h *handsetController) reschedule() {
+	if !h.watching {
+		h.clearTimer()
+		return
+	}
+
+	if h.automatic {
+		if !h.raiseTriggered {
+			// Proximity-triggered recording: end 300ms after moving away from ear.
+			if h.near {
+				h.clearTimer()
+				return
 			}
-			h.finish(action)
+			h.scheduleOnce(proximityStopDelay, func() {
+				action := "stop"
+				if h.currentTime().Sub(h.started) < minHandsetDuration {
+					action = "cancel"
+				}
+				h.finish(action)
+			})
+			return
+		}
+
+		// Raise-triggered recording: end on 300ms lowered OR 1.4s silence pause.
+		now := h.currentTime()
+		var deadline time.Time
+		if isLoweredPosture(h.posture) {
+			if h.lowerSince.IsZero() {
+				h.lowerSince = now
+			}
+			d := h.lowerSince.Add(raiseLowerDelay)
+			if !d.After(now) {
+				h.clearTimer()
+				action := "stop"
+				if now.Sub(h.started) < minHandsetDuration {
+					action = "cancel"
+				}
+				h.finish(action)
+				return
+			}
+			deadline = d
 		} else {
+			h.lowerSince = time.Time{}
+		}
+		if !h.silenceSince.IsZero() {
+			d := h.silenceSince.Add(raiseSilenceDelay)
+			if !d.After(now) {
+				h.clearTimer()
+				action := "stop"
+				if now.Sub(h.started) < minHandsetDuration {
+					action = "cancel"
+				}
+				h.finish(action)
+				return
+			}
+			if deadline.IsZero() || d.Before(deadline) {
+				deadline = d
+			}
+		}
+		if deadline.IsZero() {
+			h.clearTimer()
+			return
+		}
+		h.scheduleAt(deadline, func() {
+			now := h.currentTime()
+			lowerDone := !h.lowerSince.IsZero() && now.Sub(h.lowerSince) >= raiseLowerDelay
+			silenceDone := !h.silenceSince.IsZero() && now.Sub(h.silenceSince) >= raiseSilenceDelay
+			if lowerDone || silenceDone {
+				action := "stop"
+				if now.Sub(h.started) < minHandsetDuration {
+					action = "cancel"
+				}
+				h.finish(action)
+				return
+			}
+			h.reschedule()
+		})
+		return
+	}
+
+	// Proximity ear trigger (preserved alongside Raise-to-Speak).
+	if h.near && h.posture != "" && !isUprightPosture(h.posture) {
+		h.farSeen = false
+	}
+	proxReady := h.proximityAvailable && h.farSeen && h.near && isUprightPosture(h.posture) && (h.gate.practice || h.gate.micLive)
+	if proxReady {
+		if h.arming {
+			h.arming = false
+			h.voiceAboveSince = time.Time{}
+			h.clearTimer()
+		}
+		h.scheduleOnce(proximityStartDelay, func() {
 			h.awaitingResult = false
-			h.started = h.now()
+			h.started = h.currentTime()
 			h.farSeen = false
 			h.automatic = true
+			h.raiseTriggered = false
 			if h.gate.practice || h.send("start") {
 				h.vibrate("start")
 			} else {
 				h.automatic = false
 				h.vibrate("cancel")
 			}
+		})
+		return
+	}
+
+	if h.near {
+		if h.arming {
+			h.arming = false
+			h.voiceAboveSince = time.Time{}
 		}
-		h.refresh()
+		h.clearTimer()
+		return
+	}
+
+	// Raise-to-Speak silent arming window (1.8s waiting for speech onset).
+	if h.arming {
+		if !h.raiseAvailable || isLoweredPosture(h.posture) || (!h.gate.practice && !h.gate.micLive) {
+			h.arming = false
+			h.voiceAboveSince = time.Time{}
+			h.clearTimer()
+		}
+		return
+	}
+
+	// Idle: require prior lowered posture, then 220ms stable "raised" before arming.
+	raiseReady := h.raiseAvailable && h.loweredSeen && h.posture == "raised" && (h.gate.practice || h.gate.micLive)
+	if !raiseReady {
+		h.clearTimer()
+		return
+	}
+	h.scheduleOnce(raiseHoldDelay, func() {
+		if !h.watching || h.automatic || h.near || h.posture != "raised" || (!h.gate.practice && !h.gate.micLive) {
+			return
+		}
+		h.arming = true
+		h.loweredSeen = false
+		h.voiceAboveSince = time.Time{}
+		h.scheduleExact(raiseArmWindow, func() {
+			if !h.arming || h.automatic {
+				return
+			}
+			h.arming = false
+			h.voiceAboveSince = time.Time{}
+		})
 	})
 }
 
 func (h *handsetController) finish(action string) {
 	h.automatic = false
+	h.raiseTriggered = false
+	h.arming = false
+	h.voiceAboveSince, h.silenceSince, h.lowerSince = time.Time{}, time.Time{}, time.Time{}
+	h.loweredSeen = isLoweredPosture(h.posture)
 	if h.gate.practice {
 		h.practiced = action == "stop"
 	} else {
@@ -206,29 +467,52 @@ func (h *handsetController) hint() string {
 	case !h.HandsetModeEnabled && !h.gate.practice:
 		return ""
 	case h.gate.muted && !h.gate.practice:
-		return "话筒模式 · 已静音"
+		return "抬手即说 · 已静音"
 	case h.celebrating && !h.gate.practice:
-		return "✓ 已上屏，以后随时贴耳就能说"
+		return "✓ 已上屏，抬手开口或贴耳就能说"
 	case !h.watching:
-		return "话筒模式 · 已暂停"
+		return "抬手即说 · 已暂停"
 	case h.known && !h.available:
-		return "这台手机无法感应贴耳，请用按钮听写"
+		return "当前设备无法感应姿态或贴耳，请用按钮听写"
 	case h.gate.practice && h.automatic:
-		return "已感应贴耳，拿开试试"
+		return "已触发开始 · 放下手机或拿开试试"
+	case h.gate.practice && h.arming:
+		return "已抬起 · 开口说一句试试"
 	case h.gate.practice && h.practiced:
-		return "✓ 已感应拿开 · 演练完成"
+		return "✓ 演练完成，随时可用"
 	case h.gate.practice:
-		return "贴耳试一下 · 仅演练，不发送文字"
+		return "抬到嘴边开口，或贴近耳边试试 · 不发送文字"
+	case h.arming:
+		return "已抬起 · 请开口说话"
 	case h.automatic || h.awaitingResult || h.FirstSuccess:
 		return ""
-	case !h.farSeen:
-		return "请先拿开手机，再贴近耳边"
-	case !h.screenOff:
-		return "可以贴耳说话 · 此设备不会自动息屏"
 	case !h.gate.micLive:
 		return "正在准备麦克风"
+	case h.raiseAvailable && !h.loweredSeen && (!h.proximityAvailable || !h.farSeen):
+		return "先放下手机，再抬到嘴边开口即说"
+	case h.proximityAvailable && !h.raiseAvailable && !h.farSeen:
+		return "请先拿开手机，再贴近耳边"
+	case h.proximityAvailable && !h.raiseAvailable && !h.screenOff:
+		return "可以贴耳说话 · 此设备不会自动息屏"
 	default:
-		return "已待命 · 把手机贴近耳边说一句试试"
+		return "已待命 · 抬到嘴边开口即说，或贴近耳边"
+	}
+}
+
+func (h *handsetController) topStatus() (short, state string) {
+	switch {
+	case !h.HandsetModeEnabled:
+		return "", "off"
+	case h.gate.muted:
+		return "静音", "muted"
+	case h.automatic && !h.gate.practice:
+		return "听写中", "live"
+	case h.arming && !h.gate.practice:
+		return "等开口", "arming"
+	case h.watching && h.available && h.gate.micLive && !h.gate.practice:
+		return "待命", "ready"
+	default:
+		return "暂停", "paused"
 	}
 }
 
@@ -328,9 +612,10 @@ func (h *handsetMode) sync() {
 		h.practice = false
 		h.update(handsetGate{})
 	}
+	ready := !r.backgrounded || (h.ready && r.prefs.KeepAlive && !r.powerFailed)
 	voice := r.voiceControls()
 	if h.automatic && !h.gate.practice && !voice.recording {
-		if !r.hasControl() || r.muted || !h.ready {
+		if !r.hasControl() || r.muted || !ready {
 			h.vibrate("cancel")
 		}
 		h.ended()
@@ -340,14 +625,14 @@ func (h *handsetMode) sync() {
 	}
 	h.update(handsetGate{
 		connected: r.connected && !r.reconnecting && r.peer != nil, control: r.hasControl(), muted: r.muted,
-		ready: h.ready && r.prefs.KeepAlive && !r.powerFailed, micLive: r.micLive && r.acceptPCM(),
+		ready: ready, micLive: r.micLive && r.acceptPCM(),
 		manual: voice.starting || (voice.recording && (!h.automatic || h.gate.practice)),
 		busy:   voice.busy, practice: h.practice,
 	})
 	if h.saved != h.handsetPreferences {
 		raw, _ := json.Marshal(h.handsetPreferences)
 		if mygo.Secrets.Set("mobile-handset", raw) != nil {
-			r.status = "话筒模式设置未能保存"
+			r.status = "抬手即说设置未能保存"
 		}
 		h.saved = h.handsetPreferences
 	}
@@ -377,14 +662,16 @@ func (h *handsetMode) toggle() {
 }
 
 func (h *handsetMode) buttonLabel() string {
-	label := "话筒模式"
-	switch {
-	case !h.HandsetModeEnabled:
-	case h.gate.muted:
+	label := "抬手即说"
+	switch _, state := h.topStatus(); state {
+	case "off":
+	case "muted":
 		label += " · 已静音"
-	case h.automatic && !h.gate.practice:
+	case "live":
 		label += " · 听写中"
-	case h.watching && h.available && h.gate.micLive && h.farSeen && !h.gate.practice:
+	case "arming":
+		label += " · 等开口"
+	case "ready":
 		label += " · 待命"
 	default:
 		label += " · 已暂停"
@@ -394,23 +681,31 @@ func (h *handsetMode) buttonLabel() string {
 
 func (h *handsetMode) button() {
 	watch(h.remote, h.buttonLabel, func() {
+		th := remotePalette(ui.Current().Theme().Dark)
 		label := h.buttonLabel()
-		fg, bg := s.Palette.TextMuted, s.Palette.Surface
-		if label == "话筒模式 · 待命" || label == "话筒模式 · 听写中" {
-			fg, bg = s.Hex("#ffffff"), s.Hex("#087954")
+		_, state := h.topStatus()
+		fg, bg := th.TextMuted, th.ControlBg
+		switch state {
+		case "live":
+			fg, bg = th.White, th.LiveLocked
+		case "arming":
+			fg, bg = th.AccentText, th.AccentSoft
+		case "ready":
+			fg, bg = th.SuccessText, th.SuccessSoft
 		}
 		ui.Row().Role(ui.RoleButton).Label(label).OnClick(h.toggle).Style(
-			s.Grow(1), s.Basis(0), s.Height(36), s.Padding(0, 6), s.Gap(4), s.Background(bg), s.Radius(18), s.Align(s.Center), s.Justify(s.Center),
+			s.Grow(1), s.Basis(0), s.Height(36), s.Padding(0, 8), s.Gap(4), s.Background(bg), s.Radius(18), s.Align(s.Center), s.Justify(s.Center),
 		).Children(func() {
-			ui.Box().Style(s.Width(18), s.Height(18)).Draw(func(p *ui.Painter, r ui.Rect) { drawIcon(p, r, "phone-wave", fg) })
+			ui.Box().Style(s.Width(18), s.Height(18)).Draw(func(p *ui.Painter, r ui.Rect) { drawRaiseIcon(p, r, fg) })
 			ui.Text(label).Style(s.TextColor(fg), s.FontSize(13), s.MaxLines(1), s.FontWeight(s.Semibold))
 		})
 	})
 }
 
 func (h *handsetMode) sheet() {
-	mobile.Sheet(h.open, mobile.SheetOptions{Label: "话筒模式", Detents: []float32{0.55, 0.92}, NoDismiss: true}, func() {
-		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1)).Children(func() {
+	mobile.Sheet(h.open, mobile.SheetOptions{Label: "抬手即说", Detents: []float32{0.58, 0.92}, NoDismiss: true}, func() {
+		th := remotePalette(ui.Current().Theme().Dark)
+		ui.ScrollView().Style(s.Width(s.Fill), s.Grow(1), s.Background(th.Canvas)).Children(func() {
 			h.remote.dynamic(func() {
 				hint := ""
 				if h.practice {
@@ -423,56 +718,112 @@ func (h *handsetMode) sheet() {
 }
 
 func (h *handsetMode) banner() {
-	if hint := h.hint(); hint != "" {
-		ui.Text(hint).Style(s.Width(s.Fill), s.TextAlign(s.Center), s.FontSize(14), s.TextColor(s.Palette.Text), s.Padding(10), s.Background(s.Palette.Surface), s.Radius(14))
+	hint := h.hint()
+	if hint == "" {
+		return
 	}
+	th := remotePalette(ui.Current().Theme().Dark)
+	bg, border, fg := th.Surface, th.BorderSubtle, th.Text
+	if h.arming && !h.gate.practice {
+		bg, border, fg = th.AccentSoft, th.Accent.Alpha(0.32), th.AccentText
+	} else if h.celebrating && !h.gate.practice {
+		bg, border, fg = th.SuccessSoft, th.Success.Alpha(0.32), th.SuccessText
+	}
+	ui.Text(hint).Style(
+		s.Width(s.Fill), s.TextAlign(s.Center), s.FontSize(13.5), s.FontWeight(s.Medium),
+		s.TextColor(fg), s.Padding(9, 12), s.Background(bg),
+		s.BorderWidth(1), s.BorderColor(border), s.Radius(radiusControl),
+	)
+}
+
+// drawRaiseIcon draws a clean upright smartphone with speech waves, replacing
+// the confusing rotary telephone icon in the top bar.
+func drawRaiseIcon(p *ui.Painter, r ui.Rect, color s.Color) {
+	cx := r.X + r.W/2
+	cy := r.Y + r.H/2
+	p.Border(ui.Rect{X: cx - 7.2, Y: cy - 6.5, W: 8.2, H: 13}, color, 1.6, 2.2)
+	p.Line(cx-4.6, cy+4.0, cx-1.6, cy+4.0, 1.4, color)
+	w1 := new(ui.Path).MoveTo(cx+2.6, cy-3.2).QuadTo(cx+5.0, cy-0.8, cx+2.6, cy+1.6)
+	w2 := new(ui.Path).MoveTo(cx+4.8, cy-5.2).QuadTo(cx+7.8, cy-0.8, cx+4.8, cy+3.6)
+	p.StrokePath(w1, 1.5, color)
+	p.StrokePath(w2, 1.5, color)
 }
 
 func handsetGuide(hint string, enable, decline, practice func()) {
-	ui.Column().Style(s.Width(s.Fill), s.Padding(12, 18), s.Gap(10), s.Align(s.Center), s.TextColor(s.Palette.Text)).Children(func() {
-		ui.Text("话筒模式").Style(s.FontSize(22), s.FontWeight(s.Bold))
-		ui.Text("贴耳即说，拿开即上屏").Style(s.FontSize(15), s.TextColor(s.Palette.TextMuted))
-		row(func() {
-			handsetPanel(true, "贴近 · 开始", "轻震两下再说话")
-			ui.Text("→").Style(s.FontSize(21))
-			handsetPanel(false, "拿开 · 上屏", "震一下，发送到电脑")
+	th := remotePalette(ui.Current().Theme().Dark)
+	ui.Column().Style(s.Width(s.Fill), s.Padding(16, 18, 20, 18), s.Gap(12), s.Align(s.Center), s.Background(th.Canvas), s.TextColor(th.Text)).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(4), s.Align(s.Center)).Children(func() {
+			ui.Text("抬手即说").Style(s.FontSize(22), s.FontWeight(s.Bold), s.TextColor(th.Text))
+			ui.Text("抬到嘴边开口即说，或贴近耳边自动开始").Style(s.FontSize(14), s.TextColor(th.TextMuted), s.TextAlign(s.Center))
 		})
-		ui.Text("贴耳时屏幕可能变黑。连接时声音可能持续传到电脑，点静音可停传。").Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.Width(s.Fill))
+		ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+			handsetPanel(true, "抬起开口 · 开始", "开口自动锁定并轻震")
+			ui.Text("→").Style(s.FontSize(18), s.FontWeight(s.Semibold), s.TextColor(th.TextMuted), s.NoShrink(true))
+			handsetPanel(false, "放下或停顿 · 上屏", "放下或静音自动发送")
+		})
+		ui.Text("抬起不说话会自动退出，不误录；点静音可随时停传。").Style(
+			s.FontSize(12.5), s.LineHeight(1.4), s.TextColor(th.TextMuted), s.TextAlign(s.Center), s.Width(s.Fill),
+		)
 		trial := "试一下"
 		if hint != "" {
 			trial = "结束演练"
-			ui.Text(hint).Style(s.FontSize(14))
+			ui.Text(hint).Style(
+				s.Width(s.Fill), s.TextAlign(s.Center), s.FontSize(13.5), s.FontWeight(s.Medium),
+				s.TextColor(th.Text), s.Padding(8, 12), s.Background(th.Surface),
+				s.BorderWidth(1), s.BorderColor(th.BorderSubtle), s.Radius(radiusControl),
+			)
 		}
 		row(func() {
-			button(trial, practice)
-			button("开启话筒模式", enable).Style(s.Grow(2), s.Background(s.Hex("#087954")), s.TextColor(s.Hex("#ffffff")))
+			button(trial, practice).Style(
+				s.Background(th.ControlBg), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
+			)
+			button("开启抬手即说", enable).Style(
+				s.Grow(2), s.Background(th.LiveLocked), s.BorderWidth(0), s.TextColor(th.White),
+			)
 		})
-		row(func() { button("暂不开启", decline).Style(s.Background(s.Palette.Background)) })
+		row(func() {
+			button("暂不开启", decline).Style(
+				s.Height(38), s.Background(s.Transparent), s.BorderWidth(0), s.TextColor(th.TextMuted),
+			)
+		})
 	})
 }
 
-func handsetPanel(near bool, title, detail string) {
-	ui.Column().Style(s.Grow(1), s.Basis(0), s.Padding(10, 2), s.Gap(4), s.Align(s.Center), s.Background(s.Palette.Surface), s.Radius(18)).Children(func() {
-		ui.Box().Style(s.Width(90), s.Height(62)).Draw(func(p *ui.Painter, r ui.Rect) {
-			x, y := r.X+45, r.Y+31
-			ink := s.Palette.Text
-			mint := s.Hex("#19b585")
-			p.Border(ui.Rect{X: x - 25, Y: y - 17, W: 22, H: 39}, ink, 2, 5)
-			p.Line(x-18, y+17, x-10, y+17, 2, ink)
-			if near {
-				ear := new(ui.Path).MoveTo(x+9, y-8).CubeTo(x+10, y-30, x+44, y-20, x+29, y+1).QuadTo(x+25, y+5, x+24, y+13).CubeTo(x+23, y+21, x+12, y+20, x+12, y+11)
-				p.StrokePath(ear, 2, ink)
-				p.StrokePath(new(ui.Path).MoveTo(x+16, y-7).CubeTo(x+19, y-17, x+32, y-7, x+19, y+2), 2, ink)
-				for _, dx := range []float32{1, 6} {
-					p.StrokePath(new(ui.Path).MoveTo(x+dx, y-5).QuadTo(x+dx+4, y, x+dx, y+5), 2, mint)
+func handsetPanel(raise bool, title, detail string) {
+	th := remotePalette(ui.Current().Theme().Dark)
+	ui.Column().Style(
+		s.Grow(1), s.Basis(0), s.Padding(12, 10), s.Gap(6), s.Align(s.Center),
+		s.Background(th.Surface), s.BorderWidth(1), s.BorderColor(th.BorderSubtle), s.Radius(radiusSubrow),
+	).Children(func() {
+		ui.Box().Style(s.Width(92), s.Height(58)).Draw(func(p *ui.Painter, r ui.Rect) {
+			x, y := r.X+r.W/2, r.Y+r.H/2
+			ink := th.Text
+			muted := th.TextMuted
+			live := th.LiveLocked
+			if raise {
+				// Upright smartphone raised toward speech waves.
+				p.Border(ui.Rect{X: x - 26, Y: y - 18, W: 22, H: 36}, ink, 2, 5)
+				p.Line(x-19, y+13, x-11, y+13, 1.8, muted)
+				// Subtle upward motion arrow below-left.
+				p.StrokePath(new(ui.Path).MoveTo(x-33, y+10).LineTo(x-33, y-6).MoveTo(x-37, y-2).LineTo(x-33, y-6).LineTo(x-29, y-2), 1.8, live)
+				// Voice wave arcs toward mouth.
+				for _, dx := range []float32{3, 9, 15} {
+					h := 5 + (dx-3)*0.55
+					p.StrokePath(new(ui.Path).MoveTo(x+dx, y-h).QuadTo(x+dx+5, y, x+dx, y+h), 2, live)
 				}
 			} else {
-				p.Border(ui.Rect{X: x + 3, Y: y - 24, W: 32, H: 20}, mint, 2, 6)
-				p.Line(x+10, y-14, x+28, y-14, 2, mint)
-				p.StrokePath(new(ui.Path).MoveTo(x+8, y+19).LineTo(x+23, y+4).LineTo(x+23, y+14).MoveTo(x+23, y+4).LineTo(x+13, y+4), 2, ink)
+				// Lowered phone sending text bubble to desktop.
+				p.Border(ui.Rect{X: x - 34, Y: y + 4, W: 30, H: 14}, ink, 2, 4)
+				p.Line(x-24, y+11, x-14, y+11, 1.8, muted)
+				// Desktop caption bubble with checkmark/send line.
+				p.Border(ui.Rect{X: x + 2, Y: y - 20, W: 32, H: 20}, live, 2, 6)
+				p.Line(x+9, y-12, x+27, y-12, 2, live)
+				p.Line(x+9, y-6, x+21, y-6, 2, muted)
+				// Send trajectory arrow.
+				p.StrokePath(new(ui.Path).MoveTo(x-10, y).QuadTo(x-4, y-8, x+1, y-8), 1.8, ink)
 			}
 		})
-		ui.Text(title).Style(s.FontSize(16), s.FontWeight(s.Semibold))
-		ui.Text(detail).Style(s.FontSize(12), s.TextColor(s.Palette.TextMuted))
+		ui.Text(title).Style(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(th.Text), s.TextAlign(s.Center), s.MaxLines(1))
+		ui.Text(detail).Style(s.FontSize(11.5), s.TextColor(th.TextMuted), s.TextAlign(s.Center), s.MaxLines(1))
 	})
 }

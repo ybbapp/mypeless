@@ -1194,15 +1194,19 @@ func samplePCMLevel(pcm []byte) float32 {
 }
 
 func (remote *app) updateVoiceLevel(pcm []byte) {
+	now := remote.now()
+	level := samplePCMLevel(pcm)
+	if remote.handset != nil {
+		remote.handset.audioLevel(level, now)
+	}
 	if remote.voiceLevel == nil {
 		return
 	}
-	now := remote.now()
 	if !remote.voiceLevelAt.IsZero() && now.Sub(remote.voiceLevelAt) < 60*time.Millisecond {
 		return
 	}
 	remote.voiceLevelAt = now
-	remote.voiceLevel.Set(samplePCMLevel(pcm))
+	remote.voiceLevel.Set(level)
 }
 
 func (remote *app) resetVoiceLevel() {

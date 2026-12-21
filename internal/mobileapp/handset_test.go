@@ -1,6 +1,9 @@
 package mobileapp
 
 import (
+	"image/png"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -18,6 +21,7 @@ type handsetFixture struct {
 
 func newHandsetFixture() *handsetFixture {
 	f := &handsetFixture{}
+	f.clock = time.Date(2026, 12, 21, 9, 0, 0, 0, time.UTC)
 	f.now = func() time.Time { return f.clock }
 	f.after = func(d time.Duration, run func()) func() {
 		f.deadline, f.fire = f.clock.Add(d), run
@@ -33,7 +37,7 @@ func newHandsetFixture() *handsetFixture {
 
 func (f *handsetFixture) advance(ms int) {
 	end := f.clock.Add(time.Duration(ms) * time.Millisecond)
-	if f.fire != nil && !end.Before(f.deadline) {
+	for f.fire != nil && !end.Before(f.deadline) {
 		run := f.fire
 		f.clock, f.fire = f.deadline, nil
 		run()
@@ -49,12 +53,28 @@ func (f *handsetFixture) pose(value string) {
 	f.sample("posture", handsetEvent{Epoch: f.monitored, Posture: value})
 }
 
+func (f *handsetFixture) level(v float32) {
+	f.audioLevel(v, f.clock)
+}
+
 func (f *handsetFixture) arm() {
 	f.HandsetModeEnabled = true
 	f.update(f.gate)
 	f.sample("proximityAvailable", handsetEvent{Epoch: f.monitored, Available: true, ScreenOff: true})
 	f.pose("upright")
 	f.proximity(false)
+}
+
+func (f *handsetFixture) armRaiseOnly() {
+	f.HandsetModeEnabled = true
+	f.update(f.gate)
+	prox, raise := false, true
+	f.sample("proximityAvailable", handsetEvent{
+		Epoch:              f.monitored,
+		Available:          true,
+		ProximityAvailable: &prox,
+		RaiseAvailable:     &raise,
+	})
 }
 
 func (f *handsetFixture) check(t *testing.T, want ...string) {
@@ -211,7 +231,7 @@ func TestHandsetPracticeAndMissingSensor(t *testing.T) {
 	f := newHandsetFixture()
 	f.update(handsetGate{practice: true})
 	f.sample("proximityAvailable", handsetEvent{Epoch: f.monitored})
-	if f.hint() != "这台手机无法感应贴耳，请用按钮听写" {
+	if f.hint() != "当前设备无法感应姿态或贴耳，请用按钮听写" {
 		t.Fatal(f.hint())
 	}
 	f.sample("proximityAvailable", handsetEvent{Epoch: f.monitored, Available: true})
@@ -229,14 +249,14 @@ func TestHandsetPracticeAndMissingSensor(t *testing.T) {
 func TestHandsetGuide(t *testing.T) {
 	var actions []string
 	click := func(label string) func() { return func() { actions = append(actions, label) } }
-	view := ui.NewTester(func() { handsetGuide("", click("开启话筒模式"), click("暂不开启"), click("试一下")) }, 390, 410)
+	view := ui.NewTester(func() { handsetGuide("", click("开启抬手即说"), click("暂不开启"), click("试一下")) }, 390, 440)
 	view.Frame()
-	for _, label := range []string{"贴近 · 开始", "拿开 · 上屏"} {
+	for _, label := range []string{"抬起开口 · 开始", "放下或停顿 · 上屏"} {
 		if !slices.Contains(view.Texts(), label) {
 			t.Fatal(view.Texts())
 		}
 	}
-	want := []string{"试一下", "开启话筒模式", "暂不开启"}
+	want := []string{"试一下", "开启抬手即说", "暂不开启"}
 	for _, label := range want {
 		if err := view.Click(label); err != nil {
 			t.Fatal(err, view.Texts())
@@ -301,7 +321,7 @@ func TestHandsetSheet(t *testing.T) {
 	if _, ok := view.Find("看桌面"); !ok {
 		t.Fatal(view.Texts())
 	}
-	for _, label := range []string{"话筒模式", "试一下", "结束演练", "暂不开启"} {
+	for _, label := range []string{"抬手即说", "试一下", "结束演练", "暂不开启"} {
 		if err := view.Click(label); err != nil {
 			t.Fatal(err, view.Texts())
 		}
@@ -357,7 +377,8 @@ func handsetDesktopView(t *testing.T, muted bool) *harness {
 		h.HandsetModeEnabled = true
 		h.gate.muted = muted
 		h.gate.micLive = !muted
-		h.watching, h.available, h.farSeen, h.screenOff = true, true, true, true
+		h.watching, h.available, h.proximityAvailable, h.raiseAvailable = true, true, true, true
+		h.farSeen, h.loweredSeen, h.screenOff = true, true, true
 		r.handset = h
 	})
 }
@@ -379,7 +400,6 @@ func TestHandsetToolbarAboveDesktop(t *testing.T) {
 			}
 			return count
 		}
-		// When muted the toolbar itself also says “话筒模式 · 已静音”.
 		live := countHint()
 		view.remote.desktop.open = false
 		view.remote.revision.Set(view.remote.revision.Peek() + 1)
@@ -387,5 +407,276 @@ func TestHandsetToolbarAboveDesktop(t *testing.T) {
 		if countHint() != live+1 {
 			t.Fatal("expected exactly one additional hint after closing video", live, view.Texts())
 		}
+	}
+}
+
+func TestRaiseToSpeakSilentTimeout(t *testing.T) {
+	f := newHandsetFixture()
+	f.armRaiseOnly()
+
+	// Starting already raised without a prior lowered posture must not arm.
+	f.pose("raised")
+	f.advance(500)
+	if f.arming || f.automatic {
+		t.Fatal("should require lowered posture first")
+	}
+
+	// Lower -> raise stable 220ms -> enter silent 1.8s arming window.
+	f.pose("flat")
+	f.pose("raised")
+	f.advance(219)
+	if f.arming {
+		t.Fatal("armed too early")
+	}
+	f.advance(1)
+	if !f.arming || f.automatic {
+		t.Fatal("expected arming after 220ms raised")
+	}
+	if short, state := f.topStatus(); short != "等开口" || state != "arming" {
+		t.Fatalf("unexpected arming status: %q %q", short, state)
+	}
+	f.check(t)
+
+	// Short noise spike (<160ms) must not trigger recording.
+	f.level(0.18)
+	f.advance(100)
+	f.level(0.18)
+	f.advance(20)
+	f.level(0.01)
+	if f.automatic {
+		t.Fatal("short noise spike should not trigger start")
+	}
+
+	// Remain silent until 1.8s arming window expires: silent exit, zero vibration.
+	f.advance(1680)
+	if f.arming || f.automatic {
+		t.Fatal("arming window should expire silently after 1.8s")
+	}
+	f.check(t)
+
+	// Continuing to hold raised must not re-arm in a loop.
+	f.advance(1000)
+	f.level(0.25)
+	f.advance(300)
+	f.level(0.25)
+	if f.arming || f.automatic {
+		t.Fatal("should not re-arm without lowering first")
+	}
+	f.check(t)
+}
+
+func TestRaiseToSpeakVoiceStartAndLowerStop(t *testing.T) {
+	f := newHandsetFixture()
+	f.armRaiseOnly()
+
+	f.pose("flat")
+	f.pose("raised")
+	f.advance(220)
+	if !f.arming {
+		t.Fatal("expected arming")
+	}
+
+	// Sustained voice above VAD threshold for 160ms locks recording.
+	f.level(0.12)
+	f.advance(80)
+	f.level(0.16)
+	if f.automatic {
+		t.Fatal("started before 160ms sustained speech")
+	}
+	f.advance(80)
+	f.level(0.14)
+	if !f.automatic || !f.raiseTriggered || f.arming {
+		t.Fatal("expected raise-triggered recording to start")
+	}
+	f.check(t, "start")
+
+	// Speak for 500ms, then lower phone to flat for 300ms -> stop.
+	f.advance(500)
+	f.level(0.15)
+	f.pose("flat")
+	f.advance(299)
+	f.check(t, "start")
+	f.advance(1)
+	f.check(t, "start", "stop")
+	if f.automatic || f.raiseTriggered {
+		t.Fatal("recording should have ended")
+	}
+
+	// Short raise recording (<450ms total) cancels instead of stopping.
+	f.pose("raised")
+	f.advance(220)
+	f.level(0.15)
+	f.advance(160)
+	f.level(0.15)
+	f.check(t, "start", "stop", "start")
+	f.advance(100)
+	f.pose("flat")
+	f.advance(300)
+	f.check(t, "start", "stop", "start", "cancel")
+}
+
+func TestRaiseToSpeakSilenceAutoStop(t *testing.T) {
+	f := newHandsetFixture()
+	f.armRaiseOnly()
+
+	f.pose("flat")
+	f.pose("raised")
+	f.advance(220)
+	f.level(0.18)
+	f.advance(160)
+	f.level(0.18)
+	f.check(t, "start")
+
+	// Speaking continues; brief 900ms pause followed by more speech keeps recording.
+	f.advance(400)
+	f.level(0.01)
+	f.advance(900)
+	f.level(0.01)
+	f.check(t, "start")
+	f.level(0.14)
+	f.advance(200)
+	f.level(0.12)
+
+	// Sustained 1.4s natural silence ends dictation automatically.
+	f.level(0.01)
+	f.advance(1399)
+	f.check(t, "start")
+	f.advance(1)
+	f.check(t, "start", "stop")
+	if f.automatic || f.arming {
+		t.Fatal("should exit cleanly after silence stop")
+	}
+}
+
+func TestRaiseToSpeakBlockedPostures(t *testing.T) {
+	for _, blocked := range []string{"faceDown", "upsideDown"} {
+		t.Run(blocked, func(t *testing.T) {
+			f := newHandsetFixture()
+			f.armRaiseOnly()
+			f.pose(blocked)
+			f.advance(500)
+			f.level(0.30)
+			f.advance(200)
+			f.level(0.30)
+			if f.arming || f.automatic {
+				t.Fatalf("posture %q must never trigger", blocked)
+			}
+			f.check(t)
+		})
+	}
+}
+
+func TestRaiseToSpeakManualTakeoverAndForegroundReady(t *testing.T) {
+	// Foreground connection must NOT block on keepAliveReady / KeepAlive pref.
+	r := newApp(silentHaptics{}, nil)
+	r.connected = true
+	r.peer = &client{}
+	r.prefs.KeepAlive = false
+	r.micLive = true
+	r.micAuthorized = true
+	r.micCancel = func() {}
+	r.window = nil // simulate headless without native window
+	h := &handsetMode{remote: r, ready: false, open: ui.NewSignal(false)}
+	h.monitor = func(int, bool) {}
+	h.vibrate = func(string) {}
+	h.after = func(time.Duration, func()) func() { return func() {} }
+	h.refresh = r.refresh
+	h.HandsetModeEnabled = true
+	h.saved = h.handsetPreferences
+	r.handset = h
+	h.sync()
+	if !h.watching || !h.gate.ready {
+		t.Fatalf("foreground raise-to-speak should not block on keepAliveReady: watching=%v ready=%v", h.watching, h.gate.ready)
+	}
+	prox, raise := false, true
+	h.sample("proximityAvailable", handsetEvent{Epoch: h.epoch, Available: true, ProximityAvailable: &prox, RaiseAvailable: &raise})
+	h.gate.micLive = true
+	if short, state := h.topStatus(); short != "待命" || state != "ready" {
+		t.Fatalf("expected accelerometer-only foreground status 待命, got %q (%q)", short, state)
+	}
+
+	// Entering arming, then tapping manual voice button cancels arming cleanly.
+	f := newHandsetFixture()
+	f.armRaiseOnly()
+	f.pose("flat")
+	f.pose("raised")
+	f.advance(220)
+	if !f.arming {
+		t.Fatal("expected arming")
+	}
+	manual := f.gate
+	manual.manual = true
+	f.update(manual)
+	if f.arming || f.watching || f.automatic {
+		t.Fatal("manual voice button must cancel raise arming cleanly")
+	}
+	f.check(t)
+
+	// Backgrounding without keepAlive must stop sensors to protect battery.
+	r.backgrounded = true
+	h.sync()
+	if h.watching || h.gate.ready {
+		t.Fatal("background without keepAlive must stop sensor watching")
+	}
+}
+
+func TestExportRaiseToSpeakGuideScreenshots(t *testing.T) {
+	dir := os.Getenv("RAISE_TO_SPEAK_SCREENSHOTS")
+	if dir == "" {
+		t.Skip("set RAISE_TO_SPEAK_SCREENSHOTS to export screenshots")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	saveTester := func(tester *ui.Tester, name string) {
+		t.Helper()
+		f, err := os.Create(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := png.Encode(f, tester.Image()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		dark bool
+	}{
+		{"guide-dark.png", true},
+		{"guide-light.png", false},
+	} {
+		tester := ui.NewTester(func() {
+			ui.Current().SetTheme(slateUITheme(tc.dark))
+			handsetGuide("", func() {}, func() {}, func() {})
+		}, 390, 440)
+		tester.Frame()
+		saveTester(tester, tc.name)
+	}
+
+	for _, tc := range []struct {
+		name string
+		dark bool
+	}{
+		{"topbar-dark.png", true},
+		{"topbar-light.png", false},
+	} {
+		view := render(t, func(r *app) {
+			if tc.dark {
+				r.prefs.Theme = "dark"
+			} else {
+				r.prefs.Theme = "light"
+			}
+			r.info.HostName = "MacBook Pro"
+			r.desktop.state.Available = true
+			h := &handsetMode{remote: r, open: ui.NewSignal(false)}
+			h.HandsetModeEnabled = true
+			h.watching, h.available, h.raiseAvailable, h.loweredSeen = true, true, true, true
+			h.gate.micLive = true
+			r.handset = h
+		})
+		view.Frame()
+		saveTester(view.Tester, tc.name)
 	}
 }
