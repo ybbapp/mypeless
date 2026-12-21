@@ -118,10 +118,10 @@ internal object InlineAutofillSpec {
     ): Bundle {
         fun px(dp: Int) = IMELayoutSpec.dpToPx(dp, density)
 
-        // Slate palette matching IMEKeyboard.kt dark/light tokens
-        val chipBgFallback = Color.parseColor(if (dark) "#252A35" else "#FFFFFF")
-        val titleColor = Color.parseColor(if (dark) "#F2F4F8" else "#161B26")
-        val subtitleColor = Color.parseColor(if (dark) "#99A2B3" else "#5E687B")
+        // Slate palette matching IMEKeyboard.kt v3 dark/light tokens
+        val chipBgFallback = Color.parseColor(if (dark) "#242B37" else "#FFFFFF")
+        val titleColor = Color.parseColor(if (dark) "#F2F4F8" else "#141820")
+        val subtitleColor = Color.parseColor(if (dark) "#96A0B2" else "#5E6778")
 
         val bgResName = if (dark) "mypeless_inline_chip_bg_dark" else "mypeless_inline_chip_bg_light"
         val bgResId = context.resources.getIdentifier(bgResName, "drawable", context.packageName)

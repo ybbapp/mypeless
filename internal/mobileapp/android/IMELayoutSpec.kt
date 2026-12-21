@@ -124,4 +124,201 @@ internal object IMELayoutSpec {
         val clampedTop = (kbBottom - expected).coerceIn(0, decorHeightPx)
         return maxOf(kbTop, clampedTop)
     }
+
+    // One-handed compact keyboard horizontal layout (locked height unchanged)
+    const val ONE_HANDED_RAIL_RATIO = 0.20f
+    const val ONE_HANDED_RAIL_MIN_DP = 56
+    const val ONE_HANDED_RAIL_MAX_DP = 96
+    const val ONE_HANDED_MIN_KEYBOARD_DP = 220
+
+    fun computeOneHandedSpan(
+        totalWidthPx: Float,
+        mode: OneHandedMode,
+        density: Float
+    ): OneHandedSpan {
+        if (totalWidthPx <= 0f || mode == OneHandedMode.NORMAL) {
+            return OneHandedSpan(
+                contentLeftPx = 0f,
+                contentRightPx = totalWidthPx.coerceAtLeast(0f),
+                railLeftPx = 0f,
+                railRightPx = 0f,
+                active = false
+            )
+        }
+        val minRail = dpToPx(ONE_HANDED_RAIL_MIN_DP, density).toFloat()
+        val maxRail = dpToPx(ONE_HANDED_RAIL_MAX_DP, density).toFloat()
+        val minKb = dpToPx(ONE_HANDED_MIN_KEYBOARD_DP, density).toFloat()
+        val desiredRail = (totalWidthPx * ONE_HANDED_RAIL_RATIO).coerceIn(minRail, maxRail)
+        val maxAllowedRail = (totalWidthPx - minKb).coerceAtLeast(totalWidthPx * 0.16f)
+        val railW = minOf(desiredRail, maxAllowedRail).coerceIn(0f, totalWidthPx * 0.30f).roundToInt().toFloat()
+        return when (mode) {
+            OneHandedMode.LEFT -> OneHandedSpan(
+                contentLeftPx = 0f,
+                contentRightPx = totalWidthPx - railW,
+                railLeftPx = totalWidthPx - railW,
+                railRightPx = totalWidthPx,
+                active = true
+            )
+            OneHandedMode.RIGHT -> OneHandedSpan(
+                contentLeftPx = railW,
+                contentRightPx = totalWidthPx,
+                railLeftPx = 0f,
+                railRightPx = railW,
+                active = true
+            )
+            OneHandedMode.NORMAL -> OneHandedSpan(0f, totalWidthPx, 0f, 0f, false)
+        }
+    }
+}
+
+internal enum class OneHandedMode(val prefValue: String, val label: String) {
+    NORMAL("normal", "单手模式"),
+    LEFT("left", "左手模式"),
+    RIGHT("right", "右手模式");
+
+    fun next(): OneHandedMode = when (this) {
+        NORMAL -> LEFT
+        LEFT -> RIGHT
+        RIGHT -> NORMAL
+    }
+
+    fun flipped(): OneHandedMode = when (this) {
+        LEFT -> RIGHT
+        RIGHT -> LEFT
+        NORMAL -> NORMAL
+    }
+
+    companion object {
+        fun fromPref(value: String?): OneHandedMode = when (value) {
+            LEFT.prefValue -> LEFT
+            RIGHT.prefValue -> RIGHT
+            else -> NORMAL
+        }
+    }
+}
+
+internal data class OneHandedSpan(
+    val contentLeftPx: Float,
+    val contentRightPx: Float,
+    val railLeftPx: Float,
+    val railRightPx: Float,
+    val active: Boolean
+) {
+    val contentWidthPx: Float get() = (contentRightPx - contentLeftPx).coerceAtLeast(0f)
+    val railWidthPx: Float get() = (railRightPx - railLeftPx).coerceAtLeast(0f)
+}
+
+internal data class CompoundPunctuation(
+    val primary: String,
+    val secondary: String
+)
+
+/**
+ * Pure Kotlin keyboard v3 layout, compound punctuation swipe-up, and English typing
+ * ergonomics rules (shared between Android IME runtime and JVM PinyinTest.kt).
+ */
+internal object IMEKeyboardLayoutSpec {
+    const val COMPOUND_SWIPE_UP_THRESHOLD_DP = 16f
+    const val DOUBLE_SPACE_PERIOD_MS = 400L
+
+    private val LETTERS_ROWS = listOf(
+        listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p"),
+        listOf("a", "s", "d", "f", "g", "h", "j", "k", "l"),
+        listOf("z", "x", "c", "v", "b", "n", "m")
+    )
+
+    private val ZH_NUMBERS_ROWS = listOf(
+        listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
+        listOf("-", "/", "：", "；", "（", "）", "￥", "@", "“", "”"),
+        listOf("，", "。", "？", "！", "、")
+    )
+
+    private val EN_NUMBERS_ROWS = listOf(
+        listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
+        listOf("-", "/", ":", ";", "(", ")", "$", "&", "@", "\""),
+        listOf(".", ",", "?", "!", "'")
+    )
+
+    private val ZH_SYMBOLS_ROWS = listOf(
+        listOf("[", "]", "{", "}", "#", "%", "^", "*", "+", "="),
+        listOf("_", "\\", "|", "~", "<", ">", "€", "£", "¥", "•"),
+        listOf("《", "》", "【", "】", "「", "」", "……", "—", "·")
+    )
+
+    private val EN_SYMBOLS_ROWS = listOf(
+        listOf("[", "]", "{", "}", "#", "%", "^", "*", "+", "="),
+        listOf("_", "\\", "|", "~", "<", ">", "€", "£", "¥", "•"),
+        listOf(".", ",", "?", "!", "'")
+    )
+
+    fun lettersRows(): List<List<String>> = LETTERS_ROWS
+
+    fun numbersRows(chinese: Boolean): List<List<String>> =
+        if (chinese) ZH_NUMBERS_ROWS else EN_NUMBERS_ROWS
+
+    fun symbolsRows(chinese: Boolean): List<List<String>> =
+        if (chinese) ZH_SYMBOLS_ROWS else EN_SYMBOLS_ROWS
+
+    fun compoundPunctuation(chinese: Boolean): CompoundPunctuation =
+        if (chinese) CompoundPunctuation(primary = "，", secondary = "。")
+        else CompoundPunctuation(primary = ",", secondary = ".")
+
+    fun isCompoundSwipeUp(dyPx: Float, density: Float): Boolean {
+        if (density <= 0f) return false
+        return dyPx <= -(COMPOUND_SWIPE_UP_THRESHOLD_DP * density)
+    }
+
+    fun resolveCompoundPunctuation(chinese: Boolean, dyPx: Float, density: Float): String {
+        val punct = compoundPunctuation(chinese)
+        return if (isCompoundSwipeUp(dyPx, density)) punct.secondary else punct.primary
+    }
+
+    /**
+     * Left key on Row 2 in LETTERS page:
+     * - Clean symmetric Shift (`⇧`) in English AND in Chinese idle (!composing),
+     *   allowing single-tap uppercase English initials in Chinese mode.
+     * - Automatically switches to syllable separator `'` ONLY while Chinese pinyin is composing.
+     */
+    fun shouldShowApostropheLeftKey(chinese: Boolean, composing: Boolean): Boolean =
+        chinese && composing
+
+    fun allowsEnglishAssist(
+        chinese: Boolean,
+        profile: InputFieldProfile,
+        composing: Boolean
+    ): Boolean = !chinese && !composing && !profile.secure && !profile.forceAsciiEnglish && !profile.disablePinyin
+
+    /**
+     * Sentence-start auto-capitalization in English mode (non-email/URI/password):
+     * triggers at start of field, start of new line, or after `. ` / `! ` / `? `.
+     */
+    fun shouldAutoCapitalize(textBeforeCursor: CharSequence?): Boolean {
+        if (textBeforeCursor.isNullOrEmpty()) return true
+        var i = textBeforeCursor.length - 1
+        val last = textBeforeCursor[i]
+        if (last == '\n' || last == '\r') return true
+        if (last != ' ' && last != '\t') return false
+        while (i >= 0 && (textBeforeCursor[i] == ' ' || textBeforeCursor[i] == '\t')) {
+            i--
+        }
+        if (i < 0) return true
+        val prev = textBeforeCursor[i]
+        return prev == '\n' || prev == '\r' || prev == '.' || prev == '!' || prev == '?'
+    }
+
+    /**
+     * Double-space period replacement in English mode (non-email/URI/password, not composing):
+     * two spaces within 400ms when the preceding character before the first space is alphanumeric.
+     */
+    fun shouldConvertDoubleSpaceToPeriod(
+        elapsedMs: Long,
+        textBeforeCursor: CharSequence?
+    ): Boolean {
+        if (elapsedMs !in 0L..DOUBLE_SPACE_PERIOD_MS) return false
+        if (textBeforeCursor == null || textBeforeCursor.length < 2) return false
+        val len = textBeforeCursor.length
+        if (textBeforeCursor[len - 1] != ' ') return false
+        val beforeSpace = textBeforeCursor[len - 2]
+        return beforeSpace.isLetterOrDigit()
+    }
 }

@@ -862,6 +862,130 @@ private fun testClipboardLinkExtractor() {
     }
 }
 
+private fun testKeyboardV3Spec(decoder: PinyinDecoder) {
+    // 1. Language-aware 123 (NUMBERS) and #+= (SYMBOLS) pages
+    check(IMEKeyboardLayoutSpec.lettersRows().map { it.joinToString("") } ==
+        listOf("qwertyuiop", "asdfghjkl", "zxcvbnm"))
+
+    check(IMEKeyboardLayoutSpec.numbersRows(chinese = true).map { it.joinToString("") } ==
+        listOf("1234567890", "-/：；（）￥@“”", "，。？！、"))
+    check(IMEKeyboardLayoutSpec.numbersRows(chinese = false).map { it.joinToString("") } ==
+        listOf("1234567890", "-/:;()$&@\"", ".,?!'"))
+
+    val zhSymbols = IMEKeyboardLayoutSpec.symbolsRows(chinese = true)
+    check(zhSymbols.map { it.joinToString("") } ==
+        listOf("[]{}#%^*+=", "_\\|~<>€£¥•", "《》【】「」……—·"))
+    check("……" in zhSymbols[2] && zhSymbols[2].size == 9) { "Expected single ellipsis token '……' in $zhSymbols" }
+    check(IMEKeyboardLayoutSpec.symbolsRows(chinese = false).map { it.joinToString("") } ==
+        listOf("[]{}#%^*+=", "_\\|~<>€£¥•", ".,?!'"))
+
+    // 2. Row 2 left key: symmetric Shift in English & Chinese idle; `'` ONLY when Chinese composing
+    check(!IMEKeyboardLayoutSpec.shouldShowApostropheLeftKey(chinese = false, composing = false))
+    check(!IMEKeyboardLayoutSpec.shouldShowApostropheLeftKey(chinese = false, composing = true))
+    check(!IMEKeyboardLayoutSpec.shouldShowApostropheLeftKey(chinese = true, composing = false))
+    check(IMEKeyboardLayoutSpec.shouldShowApostropheLeftKey(chinese = true, composing = true))
+
+    // 3. Compound punctuation `[，/。]` / `[,/.]` tap vs swipe-up (`dy <= -16dp`)
+    check(IMEKeyboardLayoutSpec.COMPOUND_SWIPE_UP_THRESHOLD_DP == 16f)
+    check(IMEKeyboardLayoutSpec.compoundPunctuation(chinese = true) == CompoundPunctuation("，", "。"))
+    check(IMEKeyboardLayoutSpec.compoundPunctuation(chinese = false) == CompoundPunctuation(",", "."))
+    for (density in listOf(1.0f, 2.0f, 2.625f, 3.0f, 3.5f)) {
+        val thresholdPx = 16f * density
+        // Tap / slight drag below threshold -> primary (comma)
+        check(!IMEKeyboardLayoutSpec.isCompoundSwipeUp(0f, density))
+        check(!IMEKeyboardLayoutSpec.isCompoundSwipeUp(10f * density, density))
+        check(!IMEKeyboardLayoutSpec.isCompoundSwipeUp(-(thresholdPx - 0.5f), density))
+        check(IMEKeyboardLayoutSpec.resolveCompoundPunctuation(chinese = true, dyPx = 0f, density = density) == "，")
+        check(IMEKeyboardLayoutSpec.resolveCompoundPunctuation(chinese = false, dyPx = -(thresholdPx - 0.5f), density = density) == ",")
+        // Swipe up at or beyond -16dp -> secondary (period)
+        check(IMEKeyboardLayoutSpec.isCompoundSwipeUp(-thresholdPx, density))
+        check(IMEKeyboardLayoutSpec.isCompoundSwipeUp(-40f * density, density))
+        check(IMEKeyboardLayoutSpec.resolveCompoundPunctuation(chinese = true, dyPx = -thresholdPx, density = density) == "。")
+        check(IMEKeyboardLayoutSpec.resolveCompoundPunctuation(chinese = false, dyPx = -24f * density, density = density) == ".")
+    }
+    // Composing + compound punctuation settles #1 candidate first then appends chosen punctuation
+    val writes = mutableListOf<String>()
+    val s = PinyinSession({ writes.add(it); true }, {}, {}, {})
+    "nihao".forEach { s.type(it.toString()) }
+    s.accept(s.generation, decoder.decode(s.raw, s.generation))
+    check(IMEKeyboardLayoutSpec.shouldShowApostropheLeftKey(s.chinese, s.composing))
+    s.type(IMEKeyboardLayoutSpec.resolveCompoundPunctuation(chinese = true, dyPx = 0f, density = 3f))
+    check(writes.takeLast(2) == listOf("泥好", "，"))
+    check(!IMEKeyboardLayoutSpec.shouldShowApostropheLeftKey(s.chinese, s.composing))
+    "beijing".forEach { s.type(it.toString()) }
+    s.accept(s.generation, decoder.decode(s.raw, s.generation))
+    s.type(IMEKeyboardLayoutSpec.resolveCompoundPunctuation(chinese = true, dyPx = -60f, density = 3f))
+    check(writes.takeLast(2) == listOf("北京", "。"))
+
+    // 4. English typing ergonomics: eligibility, auto-capitalization, double-space period
+    val normalProfile = InputFieldProfile.classify(InputFieldProfile.TYPE_CLASS_TEXT)
+    val emailProfile = InputFieldProfile.classify(InputFieldProfile.TYPE_CLASS_TEXT or InputFieldProfile.TYPE_TEXT_VARIATION_EMAIL_ADDRESS)
+    val uriProfile = InputFieldProfile.classify(InputFieldProfile.TYPE_CLASS_TEXT or InputFieldProfile.TYPE_TEXT_VARIATION_URI)
+    val passProfile = InputFieldProfile.classify(InputFieldProfile.TYPE_CLASS_TEXT or InputFieldProfile.TYPE_TEXT_VARIATION_PASSWORD)
+    val numProfile = InputFieldProfile.classify(InputFieldProfile.TYPE_CLASS_NUMBER)
+
+    check(IMEKeyboardLayoutSpec.allowsEnglishAssist(chinese = false, profile = normalProfile, composing = false))
+    check(!IMEKeyboardLayoutSpec.allowsEnglishAssist(chinese = true, profile = normalProfile, composing = false))
+    check(!IMEKeyboardLayoutSpec.allowsEnglishAssist(chinese = false, profile = normalProfile, composing = true))
+    check(!IMEKeyboardLayoutSpec.allowsEnglishAssist(chinese = false, profile = emailProfile, composing = false))
+    check(!IMEKeyboardLayoutSpec.allowsEnglishAssist(chinese = false, profile = uriProfile, composing = false))
+    check(!IMEKeyboardLayoutSpec.allowsEnglishAssist(chinese = false, profile = passProfile, composing = false))
+    check(!IMEKeyboardLayoutSpec.allowsEnglishAssist(chinese = false, profile = numProfile, composing = false))
+
+    for (capInput in listOf(null, "", "   ", "\n", "line 1\n", "line 1\n  ", "Hello. ", "Hi! ", "Really? ", "Wait.  ")) {
+        check(IMEKeyboardLayoutSpec.shouldAutoCapitalize(capInput)) { "Expected auto-cap for [$capInput]" }
+    }
+    for (noCapInput in listOf("Hello", "Hello ", "Hello.", "Hi!", "Really?", "a, ", "a: ", "example.com", "foo_bar ")) {
+        check(!IMEKeyboardLayoutSpec.shouldAutoCapitalize(noCapInput)) { "Unexpected auto-cap for [$noCapInput]" }
+    }
+
+    check(IMEKeyboardLayoutSpec.DOUBLE_SPACE_PERIOD_MS == 400L)
+    check(IMEKeyboardLayoutSpec.shouldConvertDoubleSpaceToPeriod(120L, "hello "))
+    check(IMEKeyboardLayoutSpec.shouldConvertDoubleSpaceToPeriod(400L, "word "))
+    check(IMEKeyboardLayoutSpec.shouldConvertDoubleSpaceToPeriod(0L, "9 "))
+    check(!IMEKeyboardLayoutSpec.shouldConvertDoubleSpaceToPeriod(401L, "hello "))
+    check(!IMEKeyboardLayoutSpec.shouldConvertDoubleSpaceToPeriod(-1L, "hello "))
+    check(!IMEKeyboardLayoutSpec.shouldConvertDoubleSpaceToPeriod(100L, "hello"))
+    check(!IMEKeyboardLayoutSpec.shouldConvertDoubleSpaceToPeriod(100L, "hello. "))
+    check(!IMEKeyboardLayoutSpec.shouldConvertDoubleSpaceToPeriod(100L, "hello, "))
+    check(!IMEKeyboardLayoutSpec.shouldConvertDoubleSpaceToPeriod(100L, "  "))
+    check(!IMEKeyboardLayoutSpec.shouldConvertDoubleSpaceToPeriod(100L, " "))
+    check(!IMEKeyboardLayoutSpec.shouldConvertDoubleSpaceToPeriod(100L, ""))
+    check(!IMEKeyboardLayoutSpec.shouldConvertDoubleSpaceToPeriod(100L, null))
+
+    // 5. One-handed mode state transitions, horizontal span geometry, and locked-height invariance
+    check(OneHandedMode.NORMAL.next() == OneHandedMode.LEFT)
+    check(OneHandedMode.LEFT.next() == OneHandedMode.RIGHT)
+    check(OneHandedMode.RIGHT.next() == OneHandedMode.NORMAL)
+    check(OneHandedMode.LEFT.flipped() == OneHandedMode.RIGHT)
+    check(OneHandedMode.RIGHT.flipped() == OneHandedMode.LEFT)
+    check(OneHandedMode.NORMAL.flipped() == OneHandedMode.NORMAL)
+    check(OneHandedMode.fromPref("left") == OneHandedMode.LEFT)
+    check(OneHandedMode.fromPref("right") == OneHandedMode.RIGHT)
+    check(OneHandedMode.fromPref("normal") == OneHandedMode.NORMAL)
+    check(OneHandedMode.fromPref(null) == OneHandedMode.NORMAL)
+
+    for (density in listOf(2.0f, 2.625f, 3.0f)) {
+        val screenW = IMELayoutSpec.dpToPx(412, density).toFloat()
+        val normalSpan = IMELayoutSpec.computeOneHandedSpan(screenW, OneHandedMode.NORMAL, density)
+        check(!normalSpan.active && normalSpan.contentLeftPx == 0f && normalSpan.contentRightPx == screenW && normalSpan.railWidthPx == 0f)
+
+        val leftSpan = IMELayoutSpec.computeOneHandedSpan(screenW, OneHandedMode.LEFT, density)
+        check(leftSpan.active && leftSpan.contentLeftPx == 0f && leftSpan.contentRightPx == leftSpan.railLeftPx && leftSpan.railRightPx == screenW)
+        check(leftSpan.contentWidthPx > leftSpan.railWidthPx && leftSpan.railWidthPx >= IMELayoutSpec.dpToPx(56, density))
+
+        val rightSpan = IMELayoutSpec.computeOneHandedSpan(screenW, OneHandedMode.RIGHT, density)
+        check(rightSpan.active && rightSpan.railLeftPx == 0f && rightSpan.railRightPx == rightSpan.contentLeftPx && rightSpan.contentRightPx == screenW)
+        check(rightSpan.contentWidthPx == leftSpan.contentWidthPx && rightSpan.railWidthPx == leftSpan.railWidthPx)
+
+        // Height lock regression invariant: one-handed never alters locked keyboard heights
+        check(IMELayoutSpec.totalDp(landscape = false, secure = false) == 266)
+        check(IMELayoutSpec.totalDp(landscape = true, secure = false) == 208)
+        check(IMELayoutSpec.totalDp(landscape = false, secure = true, hasInlineAutofill = false) == 222)
+        check(IMELayoutSpec.totalDp(landscape = false, secure = true, hasInlineAutofill = true) == 266)
+    }
+}
+
 fun main(args: Array<String>) {
     testLayoutSpec()
     testInputFieldProfile()
@@ -873,6 +997,7 @@ fun main(args: Array<String>) {
     val empty = File(dir, "personal-empty.pack").readBytes()
     val personalPack = PinyinPack(ByteBuffer.wrap(personal), true)
     val decoder = PinyinDecoder(base, personalPack)
+    testKeyboardV3Spec(decoder)
     val plain = PinyinDecoder(base, null)
     for (key in listOf("nihao", "nh")) {
         check(plain.decode(key, 42).first().text == "你好")

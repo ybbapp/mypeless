@@ -441,6 +441,60 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
         event(text != "'" && text.firstOrNull()?.isLetter() != true) { session.type(text) }
     }
 
+    /**
+     * Commits text directly to the editor without entering Chinese pinyin composing
+     * (used for single-tap Shift uppercase English initials while in Chinese idle mode).
+     */
+    fun commitDirect(text: String) {
+        if (text.isEmpty()) return
+        clearEnglishSuggestions(notify = false)
+        event {
+            if (!session.voice && !session.composing) {
+                commit(text)
+                session.reset()
+            } else {
+                session.type(text)
+            }
+        }
+    }
+
+    fun textBeforeCursor(maxChars: Int = 16): CharSequence? {
+        val connection = editor ?: ime.currentInputConnection ?: return null
+        if (connection !== ime.currentInputConnection) return null
+        return runCatching { connection.getTextBeforeCursor(maxChars, 0) }.getOrNull()
+    }
+
+    /**
+     * Replaces a trailing single space after an alphanumeric character with ". "
+     * when double-space period triggers in English mode.
+     */
+    fun replaceTrailingSpaceWithPeriod(): Boolean {
+        val connection = editor ?: ime.currentInputConnection ?: return false
+        if (connection !== ime.currentInputConnection || session.composing || session.voice) return false
+        val before = runCatching { connection.getTextBeforeCursor(2, 0) }.getOrNull() ?: return false
+        if (before.length < 2 || before[before.length - 1] != ' ' || !before[before.length - 2].isLetterOrDigit()) {
+            return false
+        }
+        clearEnglishSuggestions(notify = false)
+        connection.beginBatchEdit()
+        return try {
+            val deleted = connection.deleteSurroundingText(1, 0)
+            if (!deleted) return false
+            val committed = connection.commitText(". ", 1)
+            if (!committed) {
+                connection.commitText(" ", 1)
+                false
+            } else {
+                val baseCursor = if (cursor >= 1) cursor - 1 else -1
+                expect(baseCursor, 2, false)
+                render()
+                true
+            }
+        } finally {
+            connection.endBatchEdit()
+        }
+    }
+
     fun backspace() {
         if (!session.chinese) {
             event { session.backspace() }
