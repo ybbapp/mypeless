@@ -24,7 +24,8 @@ func RecoveryCode() string {
 }
 
 type SyncSettings struct {
-	Enabled bool `json:"enabled"`
+	LANPeerID string `json:"lanPeerID,omitempty"`
+	Enabled   bool   `json:"enabled"`
 }
 
 type SyncState string

@@ -16,6 +16,10 @@ import (
 )
 
 type Engine struct {
+	cloud         Transport
+	env           domain.LocalEnvProbe
+	peers         sync.Map
+	sharing       bool
 	profile       ProfileSyncStore
 	cycleMu       sync.Mutex
 	cycle         context.Context
@@ -36,7 +40,7 @@ type Engine struct {
 type Option func(*Engine)
 
 func NewEngine(store *storage.SQLiteStore, transport Transport, secrets domain.SecretStore, options ...Option) *Engine {
-	engine := &Engine{store: store, transport: transport, secrets: secrets, wake: make(chan struct{}, 1)}
+	engine := &Engine{store: store, cloud: transport, transport: transport, secrets: secrets, wake: make(chan struct{}, 1)}
 	for _, option := range options {
 		if option != nil {
 			option(engine)
@@ -174,6 +178,10 @@ func (engine *Engine) run(ctx context.Context, pass string, create bool) (err er
 	defer finish()
 	engine.mu.Lock()
 	defer engine.mu.Unlock()
+	return engine.runLocked(ctx, generation, pass, create, false)
+}
+
+func (engine *Engine) runLocked(ctx context.Context, generation uint64, pass string, create, reuse bool) (err error) {
 	settings, err := engine.store.LoadSettings(ctx)
 	if err != nil {
 		return err
@@ -188,7 +196,8 @@ func (engine *Engine) run(ctx context.Context, pass string, create bool) (err er
 	status.Enabled = settings.Sync.Enabled
 	status.LastErrorKey = ""
 	status.PendingDownloads = 0
-	if !settings.Sync.Enabled {
+	localShare := engine.sharing && engine.transport != engine.cloud
+	if !settings.Sync.Enabled && !reuse && !localShare {
 		status.State = domain.SyncDisabled
 		engine.publish(ctx, generation, false)
 		if pass != "" {
@@ -239,6 +248,14 @@ func (engine *Engine) run(ctx context.Context, pass string, create bool) (err er
 		}
 		engine.publish(ctx, generation, changed)
 	}()
+	if !reuse && settings.Sync.LANPeerID != "" {
+		if _, ok := engine.transport.(*lanClient); !ok {
+			if err = engine.resumeLAN(ctx, settings.Sync.LANPeerID); err != nil {
+				return err
+			}
+			status.RootPath = engine.transport.RootPath()
+		}
+	}
 	files, err := engine.transport.List(ctx)
 	if err != nil {
 		return err
@@ -273,7 +290,11 @@ func (engine *Engine) run(ctx context.Context, pass string, create bool) (err er
 			canonical = manifest.VaultID
 		}
 	}
-	if canonical == "" || info.Vault != "" && !vaults[info.Vault] {
+	if canonical == "" && reuse {
+		return ErrUnavailable
+	}
+	_, pullingLAN := engine.transport.(*lanClient)
+	if canonical == "" || !pullingLAN && info.Vault != "" && !vaults[info.Vault] {
 		if status.PendingDownloads > 0 {
 			return ErrDownloading
 		}
@@ -296,8 +317,11 @@ func (engine *Engine) run(ctx context.Context, pass string, create bool) (err er
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	if err = engine.store.Join(ctx, canonical); err != nil {
-		return err
+	// A read-only LAN pull must not rotate an existing local writer into another vault.
+	if !pullingLAN || info.Vault == "" {
+		if err = engine.store.Join(ctx, canonical); err != nil {
+			return err
+		}
 	}
 	info, err = engine.store.SyncInfo(ctx)
 	if err != nil {
@@ -402,6 +426,17 @@ func (engine *Engine) run(ctx context.Context, pass string, create bool) (err er
 			firstErr = err
 		}
 	}
+	if client, lan := engine.transport.(*lanClient); lan {
+		if firstErr == nil && engine.profile != nil && status.CredentialState == domain.CredentialSyncNotConfigured {
+			applied, pullErr := client.pullVocabulary(ctx, engine.profile)
+			changed = changed || applied
+			return pullErr
+		}
+		return firstErr
+	}
+	if reuse {
+		return firstErr
+	}
 	for {
 		more, lookup := engine.store.PublishNext(ctx, func(seq int64, event storage.Event) error {
 			if strings.HasPrefix(event.Kind, "profile_") && event.Kind != "profile_sealed" {
@@ -411,7 +446,7 @@ func (engine *Engine) run(ctx context.Context, pass string, create bool) (err er
 			if lookup != nil {
 				return lookup
 			}
-			if !current.Sync.Enabled {
+			if !current.Sync.Enabled && !localShare {
 				status.Enabled = false
 				return nil
 			}
@@ -434,9 +469,12 @@ func (engine *Engine) run(ctx context.Context, pass string, create bool) (err er
 		if lookup != nil {
 			return lookup
 		}
-		if !more || !status.Enabled {
+		if !more || !status.Enabled && !localShare {
 			break
 		}
+	}
+	if folder, ok := engine.transport.(*FS); ok && firstErr == nil && status.Enabled && folder == engine.cloud {
+		firstErr = engine.publishSummary(ctx)
 	}
 	return firstErr
 }
