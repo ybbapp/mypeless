@@ -13,15 +13,19 @@ import (
 )
 
 const (
-	capsuleWindowWidth        = 520
-	capsuleCompactHeight      = 84
-	capsuleWindowHeight       = 200
-	capsuleManualCopyHeight   = 200
-	capsuleScreenBottomMargin = 10
+	capsuleWindowWidth         = 520
+	capsuleCompactHeight       = 78
+	capsuleSubtitle1LineHeight = 138
+	capsuleSubtitle2LineHeight = 160
+	capsuleSubtitle3LineHeight = 182
+	capsuleWindowHeight        = capsuleSubtitle3LineHeight
+	capsuleRecovery1LineHeight = 140
+	capsuleManualCopyHeight    = 160
+	capsuleScreenBottomMargin  = 10
 )
 
 // capsuleNeedsManualCopy reports whether the capsule should present the
-// interactive manual-copy popover after target window focus changed.
+// interactive recovery bar after output could not be inserted automatically.
 func capsuleNeedsManualCopy(cs domain.CapsuleState) bool {
 	return cs.NeedsManualCopy && strings.TrimSpace(cs.ResultText) != ""
 }
@@ -45,14 +49,55 @@ func capsuleHasSubtitleArea(cs domain.CapsuleState) bool {
 	}
 }
 
+func capsuleSubtitleLineCount(cs domain.CapsuleState) int {
+	if !capsuleHasSubtitleArea(cs) {
+		return 0
+	}
+	var count int
+	if cs.Canvas != nil && hasCanvasContent(cs.Canvas) {
+		count = len(wrapCanvasSpans(flattenCanvasSpans(cs.Canvas), capsuleTranscriptMaxCols))
+	} else {
+		text := cs.PartialText
+		if cs.Phase == domain.CapsulePolishing && strings.TrimSpace(cs.PolishedText) != "" {
+			text = cs.PolishedText
+		}
+		count = len(wrapTranscriptLines(text, capsuleTranscriptMaxCols))
+	}
+	if count <= 1 {
+		return 1
+	}
+	return min(count, capsuleTranscriptMaxLines)
+}
+
+func capsuleRecoveryLineCount(cs domain.CapsuleState) int {
+	preview := formatManualCopyPreview(cs.ResultText)
+	if preview == "" {
+		return 1
+	}
+	n := len(wrapTranscriptLines(preview, 56))
+	if n <= 1 {
+		return 1
+	}
+	return 2
+}
+
 func desiredCapsuleSize(cs domain.CapsuleState) (width, height int) {
 	if capsuleNeedsManualCopy(cs) {
+		if capsuleRecoveryLineCount(cs) <= 1 {
+			return capsuleWindowWidth, capsuleRecovery1LineHeight
+		}
 		return capsuleWindowWidth, capsuleManualCopyHeight
 	}
-	if capsuleHasSubtitleArea(cs) {
-		return capsuleWindowWidth, capsuleWindowHeight
+	switch capsuleSubtitleLineCount(cs) {
+	case 1:
+		return capsuleWindowWidth, capsuleSubtitle1LineHeight
+	case 2:
+		return capsuleWindowWidth, capsuleSubtitle2LineHeight
+	case 3:
+		return capsuleWindowWidth, capsuleSubtitle3LineHeight
+	default:
+		return capsuleWindowWidth, capsuleCompactHeight
 	}
-	return capsuleWindowWidth, capsuleCompactHeight
 }
 
 // CapsuleWindowOptions returns the MyGo window configuration for the floating Capsule.

@@ -661,6 +661,35 @@ func (b *bridge) ActivateApp(ctx context.Context, pid int, bundle string) error 
 	return nil
 }
 
+func (b *bridge) ActivateProcess(ctx context.Context, pid int) error {
+	if pid <= 0 {
+		return domain.ErrInvalidConfig
+	}
+	backend, err := b.backend(ctx)
+	if err != nil {
+		return err
+	}
+	desk, ok := backend.(*macDesktop)
+	if !ok {
+		return errors.ErrUnsupported
+	}
+	defer autoreleasePool()()
+	app := send[objc.ID](class("NSRunningApplication"), "runningApplicationWithProcessIdentifier:", int32(pid))
+	if app == 0 || send[bool](app, "isTerminated") {
+		return domain.ErrNotFound
+	}
+	if send[bool](app, "isHidden") {
+		send[bool](app, "unhide")
+	}
+	axOK := desk.api.activateAX(int32(pid))
+	appOK := send[bool](app, "activateWithOptions:", 1<<0|1<<1)
+	if !axOK && !appOK {
+		return domain.ErrTargetChanged
+	}
+	macAppOrder.touch(pid)
+	return nil
+}
+
 func activationConfig() objc.ID {
 	config := send[objc.ID](class("NSWorkspaceOpenConfiguration"), "configuration")
 	send[objc.ID](config, "setActivates:", true)

@@ -41,17 +41,25 @@ var (
 	colorPillCancelBg   = style.LightDark(style.RGBA(248, 249, 251, 0.96), style.RGBA(26, 29, 37, 0.94))
 	colorPillCancelBdr  = style.LightDark(style.RGBA(15, 23, 42, 0.10), style.RGBA(255, 255, 255, 0.12))
 
-	// Manual-copy floating popover (warm amber reminder on frosted glass).
+	// Recovery bar (calm neutral frosted glass, soft status accent).
 	colorPillManualBg      = style.LightDark(style.RGBA(255, 255, 255, 0.97), style.RGBA(22, 24, 32, 0.95))
-	colorPillManualBdr     = style.LightDark(style.RGBA(217, 119, 6, 0.28), style.RGBA(251, 191, 36, 0.34))
-	colorManualIconBg      = style.LightDark(style.RGBA(245, 158, 11, 0.14), style.RGBA(251, 191, 36, 0.18))
+	colorPillManualBdr     = style.LightDark(style.RGBA(15, 23, 42, 0.12), style.RGBA(255, 255, 255, 0.14))
+	colorRecoveryCheckBg   = style.LightDark(style.RGBA(16, 185, 129, 0.12), style.RGBA(52, 211, 153, 0.16))
+	colorRecoveryCheckFg   = style.LightDark(style.Hex("#059669"), style.Hex("#6EE7B7"))
 	colorManualIconFg      = style.LightDark(style.Hex("#D97706"), style.Hex("#FBBF24"))
-	colorManualPreviewBg   = style.LightDark(style.RGBA(15, 23, 42, 0.035), style.RGBA(255, 255, 255, 0.055))
-	colorManualPreviewBdr  = style.LightDark(style.RGBA(15, 23, 42, 0.07), style.RGBA(255, 255, 255, 0.09))
+	colorManualPreviewBg   = style.LightDark(style.RGBA(15, 23, 42, 0.032), style.RGBA(255, 255, 255, 0.05))
+	colorManualPreviewBdr  = style.LightDark(style.RGBA(15, 23, 42, 0.065), style.RGBA(255, 255, 255, 0.085))
 	colorPrimaryBtnBg      = style.LightDark(style.Hex("#2563EB"), style.Hex("#3B82F6"))
 	colorPrimaryBtnHover   = style.LightDark(style.Hex("#1D4ED8"), style.Hex("#60A5FA"))
 	colorPrimaryBtnPressed = style.LightDark(style.Hex("#1E40AF"), style.Hex("#2563EB"))
 	colorPrimaryBtnText    = style.Hex("#FFFFFF")
+
+	// Return-to-target-app pill shown when another window steals focus mid-dictation.
+	colorReturnBtnBg      = style.LightDark(style.RGBA(37, 99, 235, 0.10), style.RGBA(96, 165, 250, 0.16))
+	colorReturnBtnHover   = style.LightDark(style.RGBA(37, 99, 235, 0.16), style.RGBA(96, 165, 250, 0.24))
+	colorReturnBtnPressed = style.LightDark(style.RGBA(37, 99, 235, 0.22), style.RGBA(96, 165, 250, 0.30))
+	colorReturnBtnBorder  = style.LightDark(style.RGBA(37, 99, 235, 0.24), style.RGBA(96, 165, 250, 0.30))
+	colorReturnBtnFg      = style.LightDark(style.Hex("#1D4ED8"), style.Hex("#93C5FD"))
 
 	// Internal hairlines, keycaps, and subtle translucent pills.
 	colorDivider      = style.LightDark(style.RGBA(15, 23, 42, 0.08), style.RGBA(255, 255, 255, 0.09))
@@ -134,8 +142,8 @@ var (
 	// Layered elevation + inner specular rim for macOS Dynamic Island craft.
 	capsuleElevationShadows = []style.BoxShadow{
 		{X: 0, Y: 1, Blur: 0, Spread: 0, Color: colorSpecularTopInset, Inset: true},
-		{X: 0, Y: 1.5, Blur: 4, Spread: 0, Color: style.LightDark(style.RGBA(15, 23, 42, 0.08), style.RGBA(0, 0, 0, 0.24))},
-		{X: 0, Y: 6, Blur: 16, Spread: -2, Color: style.LightDark(style.RGBA(15, 23, 42, 0.14), style.RGBA(0, 0, 0, 0.34))},
+		{X: 0, Y: 1.5, Blur: 3.5, Spread: 0, Color: style.LightDark(style.RGBA(15, 23, 42, 0.08), style.RGBA(0, 0, 0, 0.24))},
+		{X: 0, Y: 4, Blur: 11, Spread: -2, Color: style.LightDark(style.RGBA(15, 23, 42, 0.14), style.RGBA(0, 0, 0, 0.34))},
 	}
 
 	keycapShadow = style.BoxShadow{

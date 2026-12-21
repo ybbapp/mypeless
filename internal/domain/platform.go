@@ -184,3 +184,8 @@ type ActiveAppPeeker interface {
 type AppActivator interface {
 	ActivateApp(ctx context.Context, pid int, bundleID string) error
 }
+
+// ProcessActivator brings a running process to the foreground by PID.
+type ProcessActivator interface {
+	ActivateProcess(ctx context.Context, pid int) error
+}

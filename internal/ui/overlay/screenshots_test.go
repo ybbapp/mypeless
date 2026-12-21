@@ -361,22 +361,53 @@ func TestOverlayScreenshots(t *testing.T) {
 		},
 	}, capsuleCompactHeight, "Check STT key")
 
-	// 8. Manual-copy floating popover when target window switched (Dark & Light)
+	// 8. Sleek recovery bar (Dark & Light, both single-window and drifted original app)
 	renderShot("capsule-manual-copy-dark", domain.AppSnapshot{
 		Settings: zhDark,
 		Capsule: domain.CapsuleState{
-			Phase:           domain.CapsuleSuccess,
-			NeedsManualCopy: true,
-			ResultText:      "刚才讨论的新版语音输入发布节奏已经整理好了，今天先把灵动岛浮窗、双击按住热键和局域网手机麦稳定版合并上线，明天再统一回归测试。",
+			Phase:             domain.CapsuleError,
+			NeedsManualCopy:   true,
+			CopiedToClipboard: true,
+			ResultText:        "刚才讨论的新版语音输入发布节奏已经整理好了，今天先把灵动岛浮窗和恢复条打磨上线。",
 		},
-	}, capsuleManualCopyHeight, "窗口已切换 · 已存入历史")
+	}, capsuleManualCopyHeight, "已复制 · ⌘V 粘贴")
 
 	renderShot("capsule-manual-copy-light", domain.AppSnapshot{
 		Settings: zhLight,
 		Capsule: domain.CapsuleState{
-			Phase:           domain.CapsuleSuccess,
-			NeedsManualCopy: true,
-			ResultText:      "刚才讨论的新版语音输入发布节奏已经整理好了，今天先把灵动岛浮窗、双击按住热键和局域网手机麦稳定版合并上线，明天再统一回归测试。",
+			Phase:             domain.CapsuleError,
+			NeedsManualCopy:   true,
+			CopiedToClipboard: true,
+			FocusDrifted:      true,
+			ReturnAppName:     "Herdr",
+			ResultText:        "刚才讨论的新版语音输入发布节奏已经整理好了，今天先把灵动岛浮窗和恢复条打磨上线。",
 		},
-	}, capsuleManualCopyHeight, "窗口已切换 · 已存入历史")
+	}, capsuleManualCopyHeight, "插回 Herdr")
+
+	// 9. Focus drifted during listening with one-click return pill (Dark & Light)
+	renderShot("capsule-focus-drift-dark", domain.AppSnapshot{
+		Settings: zhDark,
+		Capsule: domain.CapsuleState{
+			Phase:         domain.CapsuleListening,
+			Mode:          domain.HotkeyPTT,
+			Levels:        waveLevels,
+			Duration:      16 * time.Second,
+			Language:      "zh-CN",
+			FocusDrifted:  true,
+			ReturnAppName: "Herdr",
+		},
+	}, capsuleCompactHeight, "回到 Herdr")
+
+	renderShot("capsule-focus-drift-light", domain.AppSnapshot{
+		Settings: enLight,
+		Capsule: domain.CapsuleState{
+			Phase:         domain.CapsuleListening,
+			Mode:          domain.HotkeyPTT,
+			Levels:        waveLevels,
+			Duration:      16 * time.Second,
+			Language:      "en-US",
+			FocusDrifted:  true,
+			ReturnAppName: "Cursor",
+		},
+	}, capsuleCompactHeight, "Back to Cursor")
 }

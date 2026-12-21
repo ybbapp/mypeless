@@ -3,6 +3,7 @@
 package native
 
 import (
+	"errors"
 	"math"
 	"slices"
 	"strings"
@@ -177,6 +178,20 @@ func TestActivateAX(t *testing.T) {
 	}
 	if !api.activateAX(42) || !slices.Equal(calls, []string{"AXFrontmost", "AXMainWindow", "AXRaise"}) || !slices.Equal(released, []uintptr{43, 42}) {
 		t.Fatal(calls, released)
+	}
+}
+
+func TestActivateProcessValidation(t *testing.T) {
+	ctx := t.Context()
+	b := &bridge{platform: func() (desktop, error) { return &macDesktop{api: &macAPI{axTrusted: func() bool { return false }}}, nil }}
+	if err := b.ActivateProcess(ctx, 0); !errors.Is(err, domain.ErrInvalidConfig) {
+		t.Fatalf("ActivateProcess(0) = %v, want ErrInvalidConfig", err)
+	}
+	if err := b.ActivateProcess(ctx, -1); !errors.Is(err, domain.ErrInvalidConfig) {
+		t.Fatalf("ActivateProcess(-1) = %v, want ErrInvalidConfig", err)
+	}
+	if err := b.ActivateProcess(ctx, 99999999); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("ActivateProcess(missing) = %v, want ErrNotFound", err)
 	}
 }
 

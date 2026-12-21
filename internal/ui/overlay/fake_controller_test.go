@@ -17,14 +17,16 @@ type fakeController struct {
 	subs    map[int]chan domain.AppSnapshot
 	nextSub int
 
-	startCalls     []domain.HotkeyMode
-	stopCalls      int
-	cancelCalls    int
-	skipPolishCall  int
-	resetCanvasCall int
-	cycleLangCall   int
-	copyResultCall int
-	insertHereCall int
+	startCalls           []domain.HotkeyMode
+	stopCalls            int
+	cancelCalls          int
+	skipPolishCall       int
+	resetCanvasCall      int
+	cycleLangCall        int
+	copyResultCall       int
+	insertHereCall       int
+	returnTargetCall     int
+	insertOriginalCall   int
 }
 
 func newFakeController(initial domain.AppSnapshot) *fakeController {
@@ -156,6 +158,20 @@ func (f *fakeController) InsertCapsuleResultHere(context.Context) error {
 	return nil
 }
 
+func (f *fakeController) ReturnToTargetApp(context.Context) error {
+	f.mu.Lock()
+	f.returnTargetCall++
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeController) InsertCapsuleResultIntoOriginal(context.Context) error {
+	f.mu.Lock()
+	f.insertOriginalCall++
+	f.mu.Unlock()
+	return nil
+}
+
 func (f *fakeController) CycleSTTLanguage(context.Context) error {
 	f.mu.Lock()
 	f.cycleLangCall++
@@ -270,6 +286,18 @@ func (f *fakeController) InsertHereCalls() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.insertHereCall
+}
+
+func (f *fakeController) ReturnTargetCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.returnTargetCall
+}
+
+func (f *fakeController) InsertOriginalCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.insertOriginalCall
 }
 
 func waitUntil(t *testing.T, tester *ui.Tester, timeout time.Duration, cond func() bool) {

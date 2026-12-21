@@ -18,16 +18,20 @@ import (
 )
 
 const (
-	defaultSuccessResetDelay    = 1500 * time.Millisecond
-	defaultErrorResetDelay      = 3000 * time.Millisecond
-	defaultCancelResetDelay     = 1200 * time.Millisecond
-	defaultSilenceAutoStopDelay = 1600 * time.Millisecond
-	defaultSilenceKeyGuardDelay = 350 * time.Millisecond
-	maxWaveformLevels           = 40
-	levelPublishInterval        = 50 * time.Millisecond
+	defaultSuccessResetDelay      = 1500 * time.Millisecond
+	defaultErrorResetDelay        = 3000 * time.Millisecond
+	defaultCancelResetDelay       = 1200 * time.Millisecond
+	defaultSilenceAutoStopDelay   = 1600 * time.Millisecond
+	defaultSilenceKeyGuardDelay   = 350 * time.Millisecond
+	defaultFocusDriftPollInterval = 400 * time.Millisecond
+	maxWaveformLevels             = 40
+	levelPublishInterval          = 50 * time.Millisecond
 )
 
-var _ domain.Controller = (*Controller)(nil)
+var (
+	_ domain.Controller            = (*Controller)(nil)
+	_ domain.FocusReturnController = (*Controller)(nil)
+)
 
 // Deps injects external ports and optional runtime hooks into Controller.
 type Deps struct {
@@ -59,12 +63,13 @@ type Deps struct {
 	LoadHistoryAudio        func(context.Context, string) (domain.AudioBuffer, error)
 	SaveHistoryAudio        func(ctx context.Context, audio domain.AudioBuffer) (string, error)
 	OnOpenAtLoginChanged func(bool) error
-	Clock                func() time.Time
-	SuccessResetDelay    time.Duration
-	ErrorResetDelay      time.Duration
-	CancelResetDelay     time.Duration
-	SilenceAutoStopDelay time.Duration
-	SilenceKeyGuardDelay time.Duration
+	Clock                  func() time.Time
+	SuccessResetDelay      time.Duration
+	ErrorResetDelay        time.Duration
+	CancelResetDelay       time.Duration
+	SilenceAutoStopDelay   time.Duration
+	SilenceKeyGuardDelay   time.Duration
+	FocusDriftPollInterval time.Duration
 }
 
 type subscriber struct {
@@ -86,6 +91,7 @@ type Controller struct {
 	cancelResetDelay     time.Duration
 	silenceAutoStopDelay   time.Duration
 	silenceKeyGuardDelay   time.Duration
+	focusDriftPollInterval time.Duration
 	livePolishMinRecording time.Duration
 	livePolishMinRunes     int
 	livePolishMinInterval  time.Duration
@@ -110,6 +116,8 @@ type Controller struct {
 	procActive         bool
 	procGen            uint64
 	procCancel         context.CancelFunc
+	procTarget         domain.ActiveAppContext
+	capsuleTarget      domain.ActiveAppContext
 	polish             *polishAttempt
 	lastDictation      recentDictation
 	resultActionActive bool
@@ -172,6 +180,10 @@ func NewController(deps Deps, options ...Option) *Controller {
 	} else if keyGuardDelay == 0 && deps.SilenceAutoStopDelay <= 0 {
 		keyGuardDelay = defaultSilenceKeyGuardDelay
 	}
+	focusDriftInterval := deps.FocusDriftPollInterval
+	if focusDriftInterval <= 0 {
+		focusDriftInterval = defaultFocusDriftPollInterval
+	}
 
 	settings := domain.DefaultSettings()
 	if deps.Store != nil {
@@ -200,6 +212,7 @@ func NewController(deps Deps, options ...Option) *Controller {
 		cancelResetDelay:     cancelDelay,
 		silenceAutoStopDelay:   silenceDelay,
 		silenceKeyGuardDelay:   keyGuardDelay,
+		focusDriftPollInterval: focusDriftInterval,
 		livePolishMinRecording: defaultLivePolishMinRecording,
 		livePolishMinRunes:     defaultLivePolishMinRunes,
 		livePolishMinInterval:  defaultLivePolishMinInterval,
@@ -707,6 +720,109 @@ func (c *Controller) InsertCapsuleResultHere(ctx context.Context) error {
 	})
 }
 
+// ReturnToTargetApp brings the original dictation target app back to the
+// foreground without interrupting an active recording or processing turn.
+func (c *Controller) ReturnToTargetApp(ctx context.Context) error {
+	c.mu.Lock()
+	if c.stopped {
+		c.mu.Unlock()
+		return context.Canceled
+	}
+	var target domain.ActiveAppContext
+	switch {
+	case c.rec != nil:
+		target = c.rec.target
+	case c.procActive:
+		target = c.procTarget
+	case c.snapshot.Capsule.NeedsManualCopy:
+		target = c.capsuleTarget
+	default:
+		c.mu.Unlock()
+		return domain.ErrNotFound
+	}
+	if target.ProcessID <= 0 && target.BundleID == "" {
+		c.mu.Unlock()
+		return domain.ErrNotFound
+	}
+	if c.deps.Native == nil {
+		c.mu.Unlock()
+		return domain.ErrInvalidConfig
+	}
+	c.mu.Unlock()
+
+	if err := c.activateTarget(ctx, target); err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	if !c.stopped && c.snapshot.Capsule.FocusDrifted && (c.rec != nil || c.procActive) {
+		c.snapshot.Capsule.FocusDrifted = false
+		c.publishLocked()
+	}
+	c.mu.Unlock()
+	return nil
+}
+
+// InsertCapsuleResultIntoOriginal activates the original dictation target app,
+// waits briefly for focus to settle, and injects the recovered capsule text.
+func (c *Controller) InsertCapsuleResultIntoOriginal(ctx context.Context) error {
+	c.mu.Lock()
+	target := c.capsuleTarget
+	c.mu.Unlock()
+	if target.ProcessID <= 0 && target.BundleID == "" {
+		return domain.ErrNotFound
+	}
+	return c.useCapsuleResult("capsule.success", func(req domain.InjectionRequest) error {
+		if err := c.activateTarget(ctx, target); err != nil {
+			return err
+		}
+		if !c.waitForFrontmost(ctx, target) {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return domain.ErrTargetChanged
+		}
+		if delay := c.bufferFocusSettleDelay(); delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			}
+		}
+		injectTarget := domain.ActiveAppContext{
+			ProcessID: target.ProcessID,
+			BundleID:  target.BundleID,
+			AppName:   target.AppName,
+		}
+		if actual, err := c.deps.Native.ActiveApp(ctx); err == nil && sameAppContext(actual, target) {
+			injectTarget = actual
+		}
+		req.Target = injectTarget
+		_, err := c.injectCapsuleText(ctx, req)
+		return err
+	})
+}
+
+func (c *Controller) activateTarget(ctx context.Context, target domain.ActiveAppContext) error {
+	if c.deps.Native == nil {
+		return domain.ErrInvalidConfig
+	}
+	if target.ProcessID > 0 {
+		if pa, ok := c.deps.Native.(domain.ProcessActivator); ok {
+			err := pa.ActivateProcess(ctx, target.ProcessID)
+			if !errors.Is(err, errors.ErrUnsupported) {
+				return err
+			}
+		}
+	}
+	if aa, ok := c.deps.Native.(domain.AppActivator); ok {
+		return aa.ActivateApp(ctx, target.ProcessID, target.BundleID)
+	}
+	return errors.ErrUnsupported
+}
+
 func (c *Controller) useCapsuleResult(successKey string, action func(domain.InjectionRequest) error) error {
 	c.mu.Lock()
 	if c.snapshot.Capsule.ResultText == "" {
@@ -746,8 +862,12 @@ func (c *Controller) useCapsuleResult(successKey string, action func(domain.Inje
 	}
 	c.resetGen++
 	gen = c.resetGen
+	c.capsuleTarget = domain.ActiveAppContext{}
 	c.snapshot.Capsule.ResultText = ""
 	c.snapshot.Capsule.NeedsManualCopy = false
+	c.snapshot.Capsule.CopiedToClipboard = false
+	c.snapshot.Capsule.FocusDrifted = false
+	c.snapshot.Capsule.ReturnAppName = ""
 	c.snapshot.Capsule.Phase = domain.CapsuleSuccess
 	c.snapshot.Capsule.Message = domain.Message{Key: successKey}
 	c.publishLocked()

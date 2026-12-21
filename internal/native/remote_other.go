@@ -35,3 +35,4 @@ func (*bridge) ListRunningApps(context.Context) ([]domain.RemoteAppInfo, error) 
 	return nil, errors.ErrUnsupported
 }
 func (*bridge) ActivateApp(context.Context, int, string) error { return errors.ErrUnsupported }
+func (*bridge) ActivateProcess(context.Context, int) error       { return errors.ErrUnsupported }

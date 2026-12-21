@@ -85,6 +85,22 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 			}
 		}
 
+		frc, _ := ctrl.(domain.FocusReturnController)
+		var returnToTargetApp func()
+		var insertResultOriginal func()
+		if frc != nil {
+			returnToTargetApp = func() {
+				go func() {
+					_ = frc.ReturnToTargetApp(context.Background())
+				}()
+			}
+			insertResultOriginal = func() {
+				go func() {
+					_ = frc.InsertCapsuleResultIntoOriginal(context.Background())
+				}()
+			}
+		}
+
 		cancelRecording := func() {
 			go func() {
 				_ = ctrl.CancelRecording(context.Background())
@@ -127,15 +143,15 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 			}()
 		}
 
-		// Transparent root canvas anchored at bottom-center with balanced shadow room
-		// so shadows fade naturally without clipping while keeping the window compact.
+		// Transparent root canvas anchored at bottom-center with tight shadow room
+		// so the window hugs the pill and never blocks inputs underneath.
 		ui.Column().
 			Style(
 				style.Width(style.Fill),
 				style.Height(style.Fill),
 				style.Align(style.Center),
 				style.Justify(style.End),
-				style.Padding(12, 20, 22, 20),
+				style.Padding(8, 14, 15, 14),
 			).
 			Children(func() {
 				ui.Column().
@@ -182,18 +198,18 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 							}
 						}, func(key capsuleRenderKey) {
 							if key.manualCopy {
-								renderCapsuleManualCopy(tr, snapSig, lang, copyResult, insertResultHere, cancelRecording)
+								renderCapsuleManualCopy(tr, snapSig, lang, copyResult, insertResultHere, insertResultOriginal, cancelRecording)
 								return
 							}
 							switch key.phase {
 							case domain.CapsuleIdle:
 								renderCapsuleIdle(tr, snapSig, lang, startRecording)
 							case domain.CapsuleListening:
-								renderCapsuleListening(tr, snapSig, levels, stageElapsed, lang, cycleLanguage, cancelRecording, resetCanvasSession, pinToBuffer)
+								renderCapsuleListening(tr, snapSig, levels, stageElapsed, lang, cycleLanguage, cancelRecording, resetCanvasSession, pinToBuffer, returnToTargetApp)
 							case domain.CapsuleTranscribing:
 								renderCapsuleTranscribing(tr, snapSig, stageElapsed, lang, cancelRecording, resetCanvasSession, pinToBuffer)
 							case domain.CapsulePolishing:
-								renderCapsulePolishing(tr, snapSig, stageElapsed, lang, skipPolish, cancelRecording, resetCanvasSession, pinToBuffer)
+								renderCapsulePolishing(tr, snapSig, stageElapsed, lang, skipPolish, cancelRecording, resetCanvasSession, pinToBuffer, returnToTargetApp)
 							case domain.CapsuleInjecting:
 								renderCapsuleInjecting(tr, snapSig, stageElapsed, lang)
 							case domain.CapsuleSuccess:
@@ -318,6 +334,7 @@ func renderCapsuleListening(
 	onCancel func(),
 	onResetCanvas func(),
 	onPinToBuffer func(),
+	onReturnToApp func(),
 ) {
 	modeAccent := func() style.Color {
 		return modeAccentColor(snapSig.Get().Capsule.Mode)
@@ -334,6 +351,9 @@ func renderCapsuleListening(
 	}
 	hasListeningStage := func() bool {
 		return isListeningHintStage(snapSig.Get().Capsule.Stage)
+	}
+	showReturnApp := func() bool {
+		return onReturnToApp != nil && snapSig.Get().Capsule.FocusDrifted
 	}
 
 	// Main control row.
@@ -397,7 +417,7 @@ func renderCapsuleListening(
 			style.NoShrink(true),
 		)
 
-		// Right cluster: quick language chip + enterprise route pill (or amber STT hint) + cancel button.
+		// Right cluster: quick language chip + return-to-app / route / STT hint + cancel button.
 		ui.Row().Style(
 			style.Direction(style.Horizontal),
 			style.Align(style.Center),
@@ -405,10 +425,13 @@ func renderCapsuleListening(
 			style.NoShrink(true),
 		).Children(func() {
 			capsuleLanguageButton(tr, snapSig, lang, onCycleLang)
-			ui.Show(func() bool { return !hasListeningStage() }, func() {
+			ui.Show(showReturnApp, func() {
+				capsuleReturnAppButton(tr, snapSig, lang, onReturnToApp)
+			})
+			ui.Show(func() bool { return !showReturnApp() && !hasListeningStage() }, func() {
 				capsuleRoutePill(tr, snapSig, lang)
 			})
-			ui.Show(hasListeningStage, func() {
+			ui.Show(func() bool { return !showReturnApp() && hasListeningStage() }, func() {
 				capsuleListeningStagePill(tr, snapSig, stageElapsed, lang)
 			})
 			if onPinToBuffer != nil {
@@ -611,9 +634,13 @@ func renderCapsulePolishing(
 	onCancel func(),
 	onResetCanvas func(),
 	onPinToBuffer func(),
+	onReturnToApp func(),
 ) {
 	canSkip := func() bool {
 		return snapSig.Get().Capsule.CanSkipPolish
+	}
+	showReturnApp := func() bool {
+		return onReturnToApp != nil && snapSig.Get().Capsule.FocusDrifted
 	}
 	isTranslate := func() bool {
 		return snapSig.Get().Capsule.Mode == domain.HotkeyTranslate
@@ -722,13 +749,16 @@ func renderCapsulePolishing(
 			capsuleStageElapsedBadge(tr, stageElapsed, lang)
 		})
 
-		// Right: clickable Space skip-polish chip + cancel button.
+		// Right: optional return-to-app pill + Space skip-polish chip + cancel button.
 		ui.Row().Style(
 			style.Direction(style.Horizontal),
 			style.Align(style.Center),
 			style.Gap(6),
 			style.NoShrink(true),
 		).Children(func() {
+			ui.Show(showReturnApp, func() {
+				capsuleReturnAppButton(tr, snapSig, lang, onReturnToApp)
+			})
 			ui.Show(canSkip, func() {
 				ui.ButtonBase().
 					Label(func() string { return tr.T(lang(), "capsule.skipPolishHint") }).
@@ -1775,44 +1805,145 @@ func formatManualCopyPreview(raw string) string {
 	return strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
 }
 
+type recoveryTitleKind uint8
+
+const (
+	recoveryTitleCopied recoveryTitleKind = iota
+	recoveryTitleSecureField
+	recoveryTitlePending
+)
+
+func classifyRecoveryTitle(cs domain.CapsuleState) recoveryTitleKind {
+	if cs.Message.Key == "capsule.errors.secure_field" {
+		return recoveryTitleSecureField
+	}
+	if cs.CopiedToClipboard {
+		return recoveryTitleCopied
+	}
+	return recoveryTitlePending
+}
+
+func formatRecoveryTitle(tr *i18n.Translator, lang domain.Language, cs domain.CapsuleState) string {
+	switch classifyRecoveryTitle(cs) {
+	case recoveryTitleSecureField:
+		return tr.T(lang, "capsule.errors.secure_field")
+	case recoveryTitleCopied:
+		return tr.T(lang, "capsule.recoveryCopied")
+	default:
+		return tr.T(lang, "capsule.recoveryPending")
+	}
+}
+
+func formatReturnAppLabel(tr *i18n.Translator, lang domain.Language, appName string) string {
+	name := strings.TrimSpace(appName)
+	if name == "" {
+		return tr.T(lang, "capsule.returnToOriginalApp")
+	}
+	return tr.T(lang, "capsule.returnToApp", name)
+}
+
+func capsuleReturnAppButton(
+	tr *i18n.Translator,
+	snapSig *ui.Signal[domain.AppSnapshot],
+	lang func() domain.Language,
+	onClick func(),
+) {
+	labelFn := func() string {
+		return formatReturnAppLabel(tr, lang(), snapSig.Get().Capsule.ReturnAppName)
+	}
+	ui.ButtonBase().
+		Label(labelFn).
+		OnClick(onClick).
+		Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Gap(4),
+			style.Padding(3, 8),
+			style.Radius(999),
+			style.Background(colorReturnBtnBg),
+			style.BorderWidth(1),
+			style.BorderColor(colorReturnBtnBorder),
+			style.Cursor(style.CursorPointer),
+			style.Hover(style.Background(colorReturnBtnHover)),
+			style.Pressed(style.Background(colorReturnBtnPressed)),
+			style.NoShrink(true),
+		).
+		Children(func() {
+			drawIcon(iconReturn, 11, colorReturnBtnFg)
+			ui.Text(labelFn).
+				Style(
+					style.FontSize(11),
+					style.FontWeight(style.Semibold),
+					style.TextColor(colorReturnBtnFg),
+					style.SingleLine(true),
+					style.MaxLines(1),
+					style.MaxWidth(104),
+					style.Ellipsis("…"),
+				)
+		})
+}
+
 func renderCapsuleManualCopy(
 	tr *i18n.Translator,
 	snapSig *ui.Signal[domain.AppSnapshot],
 	lang func() domain.Language,
 	onCopy func(),
-	onInsert func(),
+	onInsertHere func(),
+	onInsertOriginal func(),
 	onClose func(),
 ) {
-	// Top row: gentle reminder emblem + short title + close button.
+	titleKind := func() recoveryTitleKind {
+		return classifyRecoveryTitle(snapSig.Get().Capsule)
+	}
+	hasOriginalTarget := func() bool {
+		cs := snapSig.Get().Capsule
+		return onInsertOriginal != nil && cs.FocusDrifted && strings.TrimSpace(cs.ReturnAppName) != ""
+	}
+
+	// Single crisp header: soft status micro-icon + short title + minimal close button.
 	ui.Row().Style(
 		style.Direction(style.Horizontal),
 		style.Align(style.Center),
 		style.Justify(style.SpaceBetween),
-		style.Padding(8, 10, 6, 13),
+		style.Padding(7, 10, 6, 12),
 		style.Gap(8),
 	).Children(func() {
 		ui.Row().Style(
 			style.Direction(style.Horizontal),
 			style.Align(style.Center),
-			style.Gap(8),
+			style.Gap(7),
 			style.Grow(1),
 			style.Width(0),
 		).Children(func() {
 			ui.Box().Style(
-				style.Width(22),
-				style.Height(22),
-				style.Radius(11),
+				style.Width(18),
+				style.Height(18),
+				style.Radius(9),
 				style.Align(style.Center),
 				style.Justify(style.Center),
-				style.Background(colorManualIconBg),
 				style.NoShrink(true),
+				style.Dynamic(func() style.Attr {
+					if titleKind() == recoveryTitleCopied {
+						return style.Background(colorRecoveryCheckBg)
+					}
+					return style.Background(colorChipBg)
+				}),
 			).Children(func() {
-				drawIcon(iconAlert, 12.5, colorManualIconFg)
+				ui.DynamicOn(titleKind, func(kind recoveryTitleKind) {
+					switch kind {
+					case recoveryTitleCopied:
+						drawIcon(iconCheck, 10.5, colorRecoveryCheckFg)
+					case recoveryTitleSecureField:
+						drawIcon(iconShield, 11, style.Palette.TextMuted)
+					default:
+						drawIcon(iconCopy, 10.5, style.Palette.TextMuted)
+					}
+				})
 			})
 
 			ui.Text(func() string {
 				s := snapSig.Get()
-				return translateMessage(tr, s.Settings.Language, s.Capsule.Message, "capsule.targetChangedTitle")
+				return formatRecoveryTitle(tr, lang(), s.Capsule)
 			}).Style(
 				style.FontSize(12.5),
 				style.FontWeight(style.Semibold),
@@ -1831,18 +1962,18 @@ func renderCapsuleManualCopy(
 	// Subtle internal hairline divider.
 	ui.Box().Style(
 		style.Height(1),
-		style.Margin(0, 13),
+		style.Margin(0, 12),
 		style.Background(colorDivider),
 	)
 
-	// Middle: full text preview (up to 3 crisp wrapped lines with trailing ellipsis).
+	// Compact preview (at most 2 clean lines on a light neutral surface).
 	ui.Box().Style(
-		style.Padding(7, 13, 7, 13),
+		style.Padding(6, 12, 6, 12),
 		style.Align(style.Stretch),
 	).Children(func() {
 		ui.Box().Style(
-			style.Padding(6, 10),
-			style.Radius(10),
+			style.Padding(5, 9),
+			style.Radius(8),
 			style.Background(colorManualPreviewBg),
 			style.BorderWidth(1),
 			style.BorderColor(colorManualPreviewBdr),
@@ -1854,79 +1985,154 @@ func renderCapsuleManualCopy(
 				style.FontSize(12.5),
 				style.LineHeight(1.36),
 				style.TextColor(style.Palette.Text),
-				style.MaxLines(3),
+				style.MaxLines(2),
 				style.Ellipsis("…"),
 			)
 		})
 	})
 
-	// Bottom action row: primary "Copy text" + secondary "Insert here".
+	// Clean action row: quiet Copy on the left, primary Insert on the right.
 	ui.Row().Style(
 		style.Direction(style.Horizontal),
 		style.Align(style.Center),
-		style.Justify(style.End),
-		style.Padding(0, 13, 9, 13),
+		style.Justify(style.SpaceBetween),
+		style.Padding(0, 12, 8, 12),
 		style.Gap(8),
 	).Children(func() {
+		// Quiet utility button in case the clipboard gets overwritten.
 		ui.ButtonBase().
-			Label(func() string { return tr.T(lang(), "capsule.copyResult") }).
+			Label(func() string { return tr.T(lang(), "common.copy") }).
 			OnClick(onCopy).
 			Style(
 				style.Direction(style.Horizontal),
 				style.Align(style.Center),
 				style.Justify(style.Center),
-				style.Height(29),
-				style.Padding(0, 13),
-				style.Gap(6),
-				style.Radius(9),
-				style.Background(colorPrimaryBtnBg),
+				style.Height(28),
+				style.Padding(0, 9),
+				style.Gap(5),
+				style.Radius(8),
+				style.Background(style.Transparent),
 				style.Cursor(style.CursorPointer),
-				style.Hover(style.Background(colorPrimaryBtnHover)),
-				style.Pressed(style.Background(colorPrimaryBtnPressed)),
+				style.Hover(style.Background(colorChipBg)),
+				style.Pressed(style.Background(colorChipHover)),
 				style.NoShrink(true),
 			).
 			Children(func() {
-				drawIcon(iconCopy, 12.5, colorPrimaryBtnText)
-				ui.Text(func() string { return tr.T(lang(), "capsule.copyResult") }).
+				drawIcon(iconCopy, 11.5, style.Palette.TextMuted)
+				ui.Text(func() string { return tr.T(lang(), "common.copy") }).
 					Style(
-						style.FontSize(12),
-						style.FontWeight(style.Semibold),
-						style.TextColor(colorPrimaryBtnText),
+						style.FontSize(11.5),
+						style.FontWeight(style.Medium),
+						style.TextColor(style.Palette.TextMuted),
 						style.NoWrap(true),
 						style.MaxLines(1),
 					)
 			})
 
-		ui.ButtonBase().
-			Label(func() string { return tr.T(lang(), "capsule.insertHere") }).
-			OnClick(onInsert).
-			Style(
-				style.Direction(style.Horizontal),
-				style.Align(style.Center),
-				style.Justify(style.Center),
-				style.Height(29),
-				style.Padding(0, 12),
-				style.Gap(6),
-				style.Radius(9),
-				style.Background(colorChipBg),
-				style.BorderWidth(1),
-				style.BorderColor(colorChipBorder),
-				style.Cursor(style.CursorPointer),
-				style.Hover(style.Background(colorChipHover)),
-				style.Pressed(style.Background(colorChipPressed)),
-				style.NoShrink(true),
-			).
-			Children(func() {
-				drawIcon(iconInsert, 12.5, style.Palette.Text)
-				ui.Text(func() string { return tr.T(lang(), "capsule.insertHere") }).
-					Style(
-						style.FontSize(12),
-						style.FontWeight(style.Medium),
-						style.TextColor(style.Palette.Text),
-						style.NoWrap(true),
-						style.MaxLines(1),
-					)
-			})
+		ui.DynamicOn(hasOriginalTarget, func(canReturn bool) {
+			if canReturn {
+				insertOriginalLabel := func() string {
+					return tr.T(lang(), "capsule.insertBackToApp", strings.TrimSpace(snapSig.Get().Capsule.ReturnAppName))
+				}
+				ui.Row().Style(
+					style.Direction(style.Horizontal),
+					style.Align(style.Center),
+					style.Gap(6),
+					style.NoShrink(true),
+				).Children(func() {
+					ui.ButtonBase().
+						Label(func() string { return tr.T(lang(), "capsule.insertCurrentShort") }).
+						OnClick(onInsertHere).
+						Style(
+							style.Direction(style.Horizontal),
+							style.Align(style.Center),
+							style.Justify(style.Center),
+							style.Height(28),
+							style.Padding(0, 11),
+							style.Gap(5),
+							style.Radius(8),
+							style.Background(colorChipBg),
+							style.BorderWidth(1),
+							style.BorderColor(colorChipBorder),
+							style.Cursor(style.CursorPointer),
+							style.Hover(style.Background(colorChipHover)),
+							style.Pressed(style.Background(colorChipPressed)),
+							style.NoShrink(true),
+						).
+						Children(func() {
+							ui.Text(func() string { return tr.T(lang(), "capsule.insertCurrentShort") }).
+								Style(
+									style.FontSize(12),
+									style.FontWeight(style.Medium),
+									style.TextColor(style.Palette.Text),
+									style.NoWrap(true),
+									style.MaxLines(1),
+								)
+						})
+
+					ui.ButtonBase().
+						Label(insertOriginalLabel).
+						OnClick(onInsertOriginal).
+						Style(
+							style.Direction(style.Horizontal),
+							style.Align(style.Center),
+							style.Justify(style.Center),
+							style.Height(28),
+							style.Padding(0, 12),
+							style.Gap(5),
+							style.Radius(8),
+							style.Background(colorPrimaryBtnBg),
+							style.Cursor(style.CursorPointer),
+							style.Hover(style.Background(colorPrimaryBtnHover)),
+							style.Pressed(style.Background(colorPrimaryBtnPressed)),
+							style.NoShrink(true),
+						).
+						Children(func() {
+							drawIcon(iconReturn, 12, colorPrimaryBtnText)
+							ui.Text(insertOriginalLabel).
+								Style(
+									style.FontSize(12),
+									style.FontWeight(style.Semibold),
+									style.TextColor(colorPrimaryBtnText),
+									style.SingleLine(true),
+									style.MaxLines(1),
+									style.MaxWidth(156),
+									style.Ellipsis("…"),
+								)
+						})
+				})
+				return
+			}
+
+			ui.ButtonBase().
+				Label(func() string { return tr.T(lang(), "capsule.insertHere") }).
+				OnClick(onInsertHere).
+				Style(
+					style.Direction(style.Horizontal),
+					style.Align(style.Center),
+					style.Justify(style.Center),
+					style.Height(28),
+					style.Padding(0, 13),
+					style.Gap(5),
+					style.Radius(8),
+					style.Background(colorPrimaryBtnBg),
+					style.Cursor(style.CursorPointer),
+					style.Hover(style.Background(colorPrimaryBtnHover)),
+					style.Pressed(style.Background(colorPrimaryBtnPressed)),
+					style.NoShrink(true),
+				).
+				Children(func() {
+					drawIcon(iconInsert, 12, colorPrimaryBtnText)
+					ui.Text(func() string { return tr.T(lang(), "capsule.insertHere") }).
+						Style(
+							style.FontSize(12),
+							style.FontWeight(style.Semibold),
+							style.TextColor(colorPrimaryBtnText),
+							style.NoWrap(true),
+							style.MaxLines(1),
+						)
+				})
+		})
 	})
 }
 

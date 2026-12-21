@@ -78,11 +78,14 @@ type CapsuleState struct {
 	AIModel         string
 	AIProvider      string
 	STTModel        string
-	NeedsManualCopy bool
-	CanSkipPolish   bool   // true during CapsulePolishing
-	Language        string // effective recognition language (e.g. "auto", "zh-CN", "en-US")
-	AudioSource     string // "local" or "lan"
-	STTRoute        string // "local" or "cloud"
+	NeedsManualCopy   bool
+	CopiedToClipboard bool
+	FocusDrifted      bool
+	ReturnAppName     string
+	CanSkipPolish     bool   // true during CapsulePolishing
+	Language          string // effective recognition language (e.g. "auto", "zh-CN", "en-US")
+	AudioSource       string // "local" or "lan"
+	STTRoute          string // "local" or "cloud"
 }
 
 // AppSnapshot is a read-only point-in-time view safe to share with both windows.
@@ -159,4 +162,11 @@ type Controller interface {
 	SceneStore
 	ResetScene(ctx context.Context, id string) error
 	AppStyleStore
+}
+
+// FocusReturnController defines optional commands for returning focus to the
+// original dictation target app or inserting a recovered result back into it.
+type FocusReturnController interface {
+	ReturnToTargetApp(ctx context.Context) error
+	InsertCapsuleResultIntoOriginal(ctx context.Context) error
 }

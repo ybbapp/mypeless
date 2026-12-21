@@ -316,9 +316,13 @@ func (c *Controller) startRecording(ctx context.Context, mode domain.HotkeyMode,
 		metadata.STTModel = engine.Name()
 	}
 	c.resetGen++
+	c.capsuleTarget = domain.ActiveAppContext{}
 	metadata.Phase = domain.CapsuleListening
 	metadata.Mode = mode
 	metadata.Message = domain.Message{Key: "capsule.listening"}
+	if isValidExternalApp(target, c.bufferSelfPID()) {
+		metadata.ReturnAppName = targetAppDisplayName(target)
+	}
 	c.snapshot.Capsule = metadata
 	if streaming, ok := engine.(domain.StreamingSTTEngine); ok {
 		if samples := c.deps.Audio.Samples(); samples != nil {
@@ -428,6 +432,7 @@ func (c *Controller) stopRecording(ctx context.Context, expected *recordingSessi
 		return nil
 	}
 	c.procActive = true
+	c.procTarget = rec.target
 	if rec.canvas != nil {
 		c.canvasProcRec = rec
 	} else {
@@ -510,11 +515,13 @@ func (c *Controller) cancelRecordingLocked() error {
 	if procActive {
 		mode = c.snapshot.Capsule.Mode
 		c.procActive = false
+		c.procTarget = domain.ActiveAppContext{}
 		c.canvasProcRec = nil
 		c.canvasSkip = nil
 		c.procGen++
 		c.procCancel = nil
 	}
+	c.capsuleTarget = domain.ActiveAppContext{}
 	c.resetGen++
 	resetGen := c.resetGen
 	if rec != nil {
@@ -567,11 +574,40 @@ func (c *Controller) runLevelsLoop(ctx context.Context, rec *recordingSession, l
 
 	dirty := false
 	lastPublish := time.Time{}
+	lastFocusCheck := time.Time{}
 	noiseFloor := float32(0.012)
 	consecutiveSpeech := 0
 	autoStopped := false
 	var voiceWaitSince time.Time
 	var lastVoiceAt time.Time
+
+	checkFocusDrift := func(now time.Time) {
+		if rec.target.ProcessID <= 0 || isSelfApp(rec.target, c.bufferSelfPID()) {
+			return
+		}
+		peeker, ok := c.deps.Native.(domain.ActiveAppPeeker)
+		if !ok {
+			return
+		}
+		if !lastFocusCheck.IsZero() && now.Sub(lastFocusCheck) < c.focusDriftPollInterval {
+			return
+		}
+		lastFocusCheck = now
+		actual, err := peeker.PeekActiveApp(ctx)
+		if err != nil || actual.ProcessID <= 0 {
+			return
+		}
+		drifted := actual.ProcessID != rec.target.ProcessID
+		c.mu.Lock()
+		if c.rec == rec && !rec.stopping && !rec.cancelled && c.snapshot.Capsule.FocusDrifted != drifted {
+			c.snapshot.Capsule.FocusDrifted = drifted
+			if drifted {
+				c.snapshot.Capsule.ReturnAppName = targetAppDisplayName(rec.target)
+			}
+			c.publishLocked()
+		}
+		c.mu.Unlock()
+	}
 
 	updateSTTWaiting := func(now time.Time) {
 		if rec.stream == nil || !rec.stream.isConnected() {
@@ -718,6 +754,7 @@ func (c *Controller) runLevelsLoop(ctx context.Context, rec *recordingSession, l
 			now := c.now()
 			maybeAutoStop(now)
 			updateSTTWaiting(now)
+			checkFocusDrift(now)
 			if dirty || now.Sub(lastPublish) >= 2*levelPublishInterval {
 				publish()
 			}
@@ -733,8 +770,20 @@ func (c *Controller) runDictationPipeline(
 ) {
 	mode, target, settings := rec.mode, rec.target, rec.settings
 	defer c.finishUsage(rec, 0)
+	focusWatchCtx, stopFocusWatch := context.WithCancel(procCtx)
+	defer stopFocusWatch()
+	if target.ProcessID > 0 && !isSelfApp(target, c.bufferSelfPID()) {
+		if peeker, ok := c.deps.Native.(domain.ActiveAppPeeker); ok {
+			c.workersWg.Add(1)
+			go func() {
+				defer c.workersWg.Done()
+				c.watchProcFocusDrift(focusWatchCtx, procGen, target, peeker)
+			}()
+		}
+	}
 	var trans domain.Transcription
 	fail := func(key string) {
+		stopFocusWatch()
 		saved := c.saveDictationHistory(procCtx, rec, buf, domain.HistoryEntry{RawText: trans.Text, OutputStatus: domain.OutputFailed, OutputMessage: domain.Message{Key: key}}, true)
 		if saved {
 			c.bumpLibraryRevision()
@@ -745,6 +794,7 @@ func (c *Controller) runDictationPipeline(
 			return
 		}
 		c.procActive = false
+		c.procTarget = domain.ActiveAppContext{}
 		c.procCancel = nil
 		if rec.bufferRound {
 			c.buf.CancelRecording()
@@ -1232,7 +1282,9 @@ func (c *Controller) runDictationPipeline(
 		}
 		routeToBuffer := rec.bufferRound || pinned || c.buf.Snapshot().Visible || settings.VoiceBufferMode
 		if routeToBuffer && c.procActive && c.procGen == procGen {
+			stopFocusWatch()
 			c.procActive = false
+			c.procTarget = domain.ActiveAppContext{}
 			c.canvasProcRec = nil
 			c.canvasSkip = nil
 			c.procCancel = nil
@@ -1249,10 +1301,14 @@ func (c *Controller) runDictationPipeline(
 	}
 
 	// 3. Text injection.
+	stopFocusWatch()
 	outputStatus := domain.OutputSkipped
 	outputMessage := domain.Message{Key: "history.outputStatus.skipped"}
 	var outputErr error
-	copiedFallback := false
+	copiedToClipboard := false
+	injectTarget := target
+	var observedFrontmost domain.ActiveAppContext
+	hasObservedFrontmost := false
 	if isCancelled() {
 		return
 	}
@@ -1272,17 +1328,67 @@ func (c *Controller) runDictationPipeline(
 			ProtectClipboard: settings.ProtectClipboard,
 		})
 		outputStatus, outputMessage, outputErr = result.Status, result.Message, err
-		skipAutoClipboard := errors.Is(outputErr, domain.ErrSecureField) ||
-			errors.Is(outputErr, domain.ErrSecureInput) ||
-			errors.Is(outputErr, domain.ErrPasteUnconfirmed) ||
-			outputStatus == domain.OutputCopied
-		if outputErr != nil && !skipAutoClipboard && !isCancelled() && procCtx.Err() == nil && strings.TrimSpace(processedText) != "" && c.deps.Native != nil {
-			if clipErr := c.deps.Native.ClipboardWrite(procCtx, processedText); clipErr == nil {
-				outputStatus = domain.OutputCopied
-				outputMessage = domain.Message{Key: "history.outputStatus.clipboardFallback"}
-				outputErr = nil
-				copiedFallback = true
+
+		// For normal dictation (InjectAtCursor), follow a newly focused external
+		// window instead of giving up into a clipboard-only dead end.
+		if injectionMode == domain.InjectAtCursor &&
+			errors.Is(outputErr, domain.ErrTargetChanged) &&
+			outputStatus != domain.OutputPartial &&
+			c.deps.Native != nil &&
+			!isCancelled() &&
+			procCtx.Err() == nil {
+			if actual, appErr := c.deps.Native.ActiveApp(procCtx); appErr == nil {
+				observedFrontmost = actual
+				hasObservedFrontmost = true
+				if isValidExternalApp(actual, c.bufferSelfPID()) {
+					retryResult, retryErr := c.injectCapsuleText(procCtx, domain.InjectionRequest{
+						Target:           actual,
+						Text:             processedText,
+						Mode:             domain.InjectAtCursor,
+						Method:           settings.OutputMethod,
+						ProtectClipboard: settings.ProtectClipboard,
+					})
+					outputStatus, outputMessage, outputErr = retryResult.Status, retryResult.Message, retryErr
+					if outputErr == nil {
+						injectTarget = actual
+					}
+				}
 			}
+		}
+
+		if outputErr != nil && !isCancelled() && procCtx.Err() == nil && strings.TrimSpace(processedText) != "" {
+			if outputStatus == domain.OutputCopied {
+				copiedToClipboard = true
+			} else if !errors.Is(outputErr, domain.ErrSecureField) && c.deps.Native != nil {
+				if clipErr := c.deps.Native.ClipboardWrite(procCtx, processedText); clipErr == nil {
+					outputStatus = domain.OutputCopied
+					outputMessage = domain.Message{Key: "history.outputStatus.clipboardFallback"}
+					copiedToClipboard = true
+				}
+			}
+		}
+	}
+
+	var recoveryTarget domain.ActiveAppContext
+	var recoveryReturnApp string
+	recoveryDrifted := false
+	if outputErr != nil && strings.TrimSpace(processedText) != "" && isValidExternalApp(target, c.bufferSelfPID()) {
+		if !hasObservedFrontmost {
+			if front, ok := c.tryPeekActiveApp(procCtx); ok {
+				observedFrontmost = front
+				hasObservedFrontmost = true
+			}
+		}
+		drifted := false
+		if hasObservedFrontmost && (observedFrontmost.ProcessID > 0 || strings.TrimSpace(observedFrontmost.BundleID) != "") {
+			drifted = !sameAppContext(observedFrontmost, target)
+		} else if errors.Is(outputErr, domain.ErrTargetChanged) {
+			drifted = true
+		}
+		if drifted && (target.ProcessID > 0 || strings.TrimSpace(target.BundleID) != "") {
+			recoveryTarget = target
+			recoveryReturnApp = targetAppDisplayName(target)
+			recoveryDrifted = true
 		}
 	}
 
@@ -1303,6 +1409,8 @@ func (c *Controller) runDictationPipeline(
 		LLMProvider:   llmProvider,
 		SceneID:       sceneID,
 		SceneName:     sceneName,
+		BundleID:      injectTarget.BundleID,
+		AppName:       injectTarget.AppName,
 		OutputStatus:  outputStatus,
 		OutputMessage: outputMessage,
 		PolishStatus:  polishStatus,
@@ -1321,6 +1429,7 @@ func (c *Controller) runDictationPipeline(
 		return
 	}
 	c.procActive = false
+	c.procTarget = domain.ActiveAppContext{}
 	c.canvasProcRec = nil
 	c.canvasSkip = nil
 	c.procCancel = nil
@@ -1328,6 +1437,10 @@ func (c *Controller) runDictationPipeline(
 		resetGen := c.setCapsuleErrorLocked(mode, buf.Duration, mapOutputErrorKey(outputErr))
 		c.snapshot.Capsule.ResultText = processedText
 		c.snapshot.Capsule.NeedsManualCopy = strings.TrimSpace(processedText) != ""
+		c.snapshot.Capsule.CopiedToClipboard = copiedToClipboard
+		c.snapshot.Capsule.FocusDrifted = recoveryDrifted
+		c.snapshot.Capsule.ReturnAppName = recoveryReturnApp
+		c.capsuleTarget = recoveryTarget
 		needsManualCopy := c.snapshot.Capsule.NeedsManualCopy
 		c.publishLocked()
 		c.mu.Unlock()
@@ -1338,15 +1451,17 @@ func (c *Controller) runDictationPipeline(
 	}
 	c.resetGen++
 	resetGen := c.resetGen
+	c.capsuleTarget = domain.ActiveAppContext{}
 	c.snapshot.Capsule.Phase = domain.CapsuleSuccess
+	c.snapshot.Capsule.FocusDrifted = false
+	c.snapshot.Capsule.ReturnAppName = ""
+	c.snapshot.Capsule.CopiedToClipboard = false
 	c.setCapsuleStageLocked(domain.StageNone, "")
 	c.lastDictation = recentDictation{}
 	if settings.ContextAdaptation && outputStatus == domain.OutputInserted && mode == domain.HotkeyPTT && utf8.RuneCountInString(processedText) <= 1500 {
-		c.lastDictation = recentDictation{appName: target.AppName, bundleID: target.BundleID, windowTitle: target.WindowTitle, text: processedText, at: c.now()}
+		c.lastDictation = recentDictation{appName: injectTarget.AppName, bundleID: injectTarget.BundleID, windowTitle: injectTarget.WindowTitle, text: processedText, at: c.now()}
 	}
 	switch {
-	case copiedFallback:
-		c.snapshot.Capsule.Message = domain.Message{Key: "capsule.copied"}
 	case polishSuccessKey != "" && (outputStatus == domain.OutputInserted || outputStatus == domain.OutputCopied):
 		c.snapshot.Capsule.Message = domain.Message{Key: polishSuccessKey}
 	default:
@@ -1388,11 +1503,70 @@ func (c *Controller) scheduleIdleReset(resetGen uint64, phase domain.CapsulePhas
 }
 
 func (c *Controller) setCapsuleIdleLocked() {
+	c.capsuleTarget = domain.ActiveAppContext{}
 	c.snapshot.Capsule = domain.CapsuleState{
 		Phase:   domain.CapsuleIdle,
 		Message: domain.Message{Key: "capsule.idle"},
 	}
 	c.publishLocked()
+}
+
+func (c *Controller) watchProcFocusDrift(ctx context.Context, procGen uint64, target domain.ActiveAppContext, peeker domain.ActiveAppPeeker) {
+	ticker := time.NewTicker(c.focusDriftPollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			actual, err := peeker.PeekActiveApp(ctx)
+			if err != nil || actual.ProcessID <= 0 {
+				continue
+			}
+			drifted := actual.ProcessID != target.ProcessID
+			c.mu.Lock()
+			if !c.procActive || c.procGen != procGen {
+				c.mu.Unlock()
+				return
+			}
+			if c.snapshot.Capsule.FocusDrifted != drifted {
+				c.snapshot.Capsule.FocusDrifted = drifted
+				if drifted {
+					c.snapshot.Capsule.ReturnAppName = targetAppDisplayName(target)
+				}
+				c.publishLocked()
+			}
+			c.mu.Unlock()
+		}
+	}
+}
+
+func isSelfApp(app domain.ActiveAppContext, selfPID int) bool {
+	if app.ProcessID > 0 && selfPID > 0 && app.ProcessID == selfPID {
+		return true
+	}
+	b := strings.ToLower(strings.TrimSpace(app.BundleID))
+	return b == "dev.ybbapp.mypeless" || b == "dev.ybbapp.mypeless.beta"
+}
+
+func isValidExternalApp(app domain.ActiveAppContext, selfPID int) bool {
+	if app.ProcessID <= 0 && strings.TrimSpace(app.BundleID) == "" {
+		return false
+	}
+	return !isSelfApp(app, selfPID)
+}
+
+func targetAppDisplayName(app domain.ActiveAppContext) string {
+	if name := strings.TrimSpace(app.AppName); name != "" {
+		return name
+	}
+	if b := strings.TrimSpace(app.BundleID); b != "" {
+		if idx := strings.LastIndex(b, "."); idx >= 0 && idx+1 < len(b) {
+			return b[idx+1:]
+		}
+		return b
+	}
+	return ""
 }
 
 func (c *Controller) doneChan() <-chan struct{} {
@@ -1568,8 +1742,12 @@ func (c *Controller) saveDictationHistory(ctx context.Context, rec *recordingSes
 	entry.Duration = buf.Duration
 	entry.Mode = rec.mode
 	entry.Provider = settings.STT.Provider
-	entry.BundleID = rec.target.BundleID
-	entry.AppName = rec.target.AppName
+	if entry.BundleID == "" {
+		entry.BundleID = rec.target.BundleID
+	}
+	if entry.AppName == "" {
+		entry.AppName = rec.target.AppName
+	}
 	ctx = context.WithoutCancel(ctx)
 	if c.deps.SaveHistoryAudio != nil && settings.History.SaveAudio() && len(buf.Samples) > 0 {
 		path, err := c.deps.SaveHistoryAudio(ctx, buf)

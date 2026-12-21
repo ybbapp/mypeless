@@ -528,9 +528,9 @@ func TestFailedDictationAutoCopiesToClipboard(t *testing.T) {
 			if err := ctrl.StopRecording(ctx); err != nil {
 				t.Fatal(err)
 			}
-			got := awaitPhase(t, sub, domain.CapsuleSuccess)
-			if got.Message.Key != "capsule.copied" || got.NeedsManualCopy || got.ResultText != "" {
-				t.Fatalf("capsule after clipboard fallback = %+v", got)
+			got := awaitPhase(t, sub, domain.CapsuleError)
+			if !got.NeedsManualCopy || !got.CopiedToClipboard || got.ResultText != tc.wantText {
+				t.Fatalf("capsule after clipboard fallback = %+v, want recovery bar with CopiedToClipboard and text %q", got, tc.wantText)
 			}
 			if clip, err := native.ClipboardRead(ctx); err != nil || clip != tc.wantText {
 				t.Fatalf("clipboard = %q, err = %v, want %q", clip, err, tc.wantText)
@@ -545,6 +545,9 @@ func TestFailedDictationAutoCopiesToClipboard(t *testing.T) {
 			entry := page.Entries[0]
 			if entry.ProcessedText != tc.wantText || entry.OutputStatus != domain.OutputCopied || entry.OutputMessage.Key != "history.outputStatus.clipboardFallback" {
 				t.Fatalf("fallback history entry = %+v", entry)
+			}
+			if err := ctrl.CancelRecording(ctx); err != nil {
+				t.Fatal(err)
 			}
 			awaitPhase(t, sub, domain.CapsuleIdle)
 		})

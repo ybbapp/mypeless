@@ -79,8 +79,9 @@ func (b *bridge) backend(ctx context.Context) (desktop, error) {
 }
 
 var (
-	_ domain.ActiveAppPeeker = (*bridge)(nil)
-	_ domain.AppActivator    = (*bridge)(nil)
+	_ domain.ActiveAppPeeker  = (*bridge)(nil)
+	_ domain.AppActivator     = (*bridge)(nil)
+	_ domain.ProcessActivator = (*bridge)(nil)
 )
 
 func (b *bridge) ActiveApp(ctx context.Context) (domain.ActiveAppContext, error) {

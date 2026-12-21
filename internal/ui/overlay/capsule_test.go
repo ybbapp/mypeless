@@ -258,9 +258,9 @@ func TestCapsuleLiveSubtitlesSkipPolishAndCycleLanguage(t *testing.T) {
 			tester.HasText("中文")
 	})
 
-	// Verify desired window height expands for subtitle and compacts without it.
-	if _, h := desiredCapsuleSize(ctrl.Snapshot().Capsule); h != capsuleWindowHeight {
-		t.Fatalf("expected expanded height %d, got %d", capsuleWindowHeight, h)
+	// Verify desired window height fits 1-line subtitle tightly and compacts without it.
+	if _, h := desiredCapsuleSize(ctrl.Snapshot().Capsule); h != capsuleSubtitle1LineHeight {
+		t.Fatalf("expected 1-line subtitle height %d, got %d", capsuleSubtitle1LineHeight, h)
 	}
 	if _, h := desiredCapsuleSize(domain.CapsuleState{Phase: domain.CapsuleIdle}); h != capsuleCompactHeight {
 		t.Fatalf("expected compact height %d, got %d", capsuleCompactHeight, h)
@@ -567,14 +567,15 @@ func TestCapsuleManualCopyPopoverInteractions(t *testing.T) {
 	ctrl := newFakeController(domain.AppSnapshot{
 		Settings: settings,
 		Capsule: domain.CapsuleState{
-			Phase:           domain.CapsuleIdle,
-			NeedsManualCopy: true,
-			ResultText:      sampleText,
+			Phase:             domain.CapsuleIdle,
+			NeedsManualCopy:   true,
+			CopiedToClipboard: true,
+			ResultText:        sampleText,
 		},
 	})
 
 	if w, h := desiredCapsuleSize(ctrl.Snapshot().Capsule); w != capsuleWindowWidth || h != capsuleManualCopyHeight {
-		t.Fatalf("expected manual copy size %dx%d, got %dx%d", capsuleWindowWidth, capsuleManualCopyHeight, w, h)
+		t.Fatalf("expected 2-line recovery size %dx%d, got %dx%d", capsuleWindowWidth, capsuleManualCopyHeight, w, h)
 	}
 
 	tester := ui.NewTesterWith(
@@ -584,16 +585,16 @@ func TestCapsuleManualCopyPopoverInteractions(t *testing.T) {
 		ui.TesterOptions{Dark: true},
 	)
 
-	// Even with Phase=CapsuleIdle & HideCapsuleWhenIdle=true, manual-copy popover stays visible.
+	// Even with Phase=CapsuleIdle & HideCapsuleWhenIdle=true, recovery bar stays visible.
 	waitUntil(t, tester, time.Second, func() bool {
-		return tester.HasText("窗口已切换 · 已存入历史") &&
+		return tester.HasText("已复制 · ⌘V 粘贴") &&
 			tester.HasText(sampleText) &&
-			tester.HasText("复制文本") &&
+			tester.HasText("复制") &&
 			tester.HasText("插入当前窗口")
 	})
 
-	// Click "复制文本" -> calls CopyCapsuleResult.
-	if err := tester.Click("复制文本"); err != nil {
+	// Click "复制" -> calls CopyCapsuleResult.
+	if err := tester.Click("复制"); err != nil {
 		t.Fatalf("click copy result: %v", err)
 	}
 	waitCond(t, time.Second, func() bool {
@@ -606,6 +607,38 @@ func TestCapsuleManualCopyPopoverInteractions(t *testing.T) {
 	}
 	waitCond(t, time.Second, func() bool {
 		return ctrl.InsertHereCalls() == 1
+	})
+
+	// When original target drifted, primary button becomes "插回 Herdr" + secondary "插入当前".
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Capsule.FocusDrifted = true
+		s.Capsule.ReturnAppName = "Herdr"
+	})
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("插回 Herdr") && tester.HasText("插入当前")
+	})
+	if err := tester.Click("插回 Herdr"); err != nil {
+		t.Fatalf("click insert into original: %v", err)
+	}
+	waitCond(t, time.Second, func() bool {
+		return ctrl.InsertOriginalCalls() == 1
+	})
+	if err := tester.Click("插入当前"); err != nil {
+		t.Fatalf("click insert current short: %v", err)
+	}
+	waitCond(t, time.Second, func() bool {
+		return ctrl.InsertHereCalls() == 2
+	})
+
+	// Password field skipped state renders clean non-copied title.
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Capsule.CopiedToClipboard = false
+		s.Capsule.FocusDrifted = false
+		s.Capsule.ReturnAppName = ""
+		s.Capsule.Message = domain.Message{Key: "capsule.errors.secure_field"}
+	})
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("密码框已跳过")
 	})
 
 	// Click close button -> calls CancelRecording.
@@ -626,6 +659,154 @@ func TestCapsuleManualCopyPopoverInteractions(t *testing.T) {
 	})
 	waitUntil(t, tester, time.Second, func() bool {
 		return tester.HasExactText("Copied to clipboard")
+	})
+
+	assertCleanReactivity(t, tester)
+}
+
+func TestCapsuleDesiredSizeDynamicFit(t *testing.T) {
+	cases := []struct {
+		name string
+		cs   domain.CapsuleState
+		want int
+	}{
+		{
+			name: "compact idle",
+			cs:   domain.CapsuleState{Phase: domain.CapsuleIdle},
+			want: capsuleCompactHeight,
+		},
+		{
+			name: "compact listening without subtitle",
+			cs:   domain.CapsuleState{Phase: domain.CapsuleListening},
+			want: capsuleCompactHeight,
+		},
+		{
+			name: "1-line subtitle",
+			cs:   domain.CapsuleState{Phase: domain.CapsuleListening, PartialText: "今天下午三点开评审会"},
+			want: capsuleSubtitle1LineHeight,
+		},
+		{
+			name: "2-line subtitle",
+			cs:   domain.CapsuleState{Phase: domain.CapsuleListening, PartialText: "第一行内容\n第二行内容"},
+			want: capsuleSubtitle2LineHeight,
+		},
+		{
+			name: "3-line subtitle",
+			cs:   domain.CapsuleState{Phase: domain.CapsulePolishing, PolishedText: "第一行\n第二行\n第三行"},
+			want: capsuleSubtitle3LineHeight,
+		},
+		{
+			name: "4-line subtitle caps at 3-line height",
+			cs:   domain.CapsuleState{Phase: domain.CapsulePolishing, PolishedText: "第一行\n第二行\n第三行\n第四行"},
+			want: capsuleSubtitle3LineHeight,
+		},
+		{
+			name: "1-line recovery bar",
+			cs: domain.CapsuleState{
+				Phase:             domain.CapsuleError,
+				NeedsManualCopy:   true,
+				CopiedToClipboard: true,
+				ResultText:        "短句恢复内容",
+			},
+			want: capsuleRecovery1LineHeight,
+		},
+		{
+			name: "2-line recovery bar",
+			cs: domain.CapsuleState{
+				Phase:             domain.CapsuleError,
+				NeedsManualCopy:   true,
+				CopiedToClipboard: true,
+				ResultText:        "刚才讨论的发布计划已经同步到文档里，下午三点前我们再确认一遍灰度名单和回滚预案。",
+			},
+			want: capsuleManualCopyHeight,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, h := desiredCapsuleSize(tc.cs)
+			if w != capsuleWindowWidth || h != tc.want {
+				t.Fatalf("desiredCapsuleSize() = %dx%d, want %dx%d", w, h, capsuleWindowWidth, tc.want)
+			}
+			// Also verify rendering at exact dynamic height does not clip shadows.
+			settings := domain.DefaultSettings()
+			settings.Language = domain.LanguageChinese
+			settings.Theme = domain.ThemeDark
+			settings.HideCapsuleWhenIdle = false
+			ctrl := newFakeController(domain.AppSnapshot{Settings: settings, Capsule: tc.cs})
+			tester := ui.NewTesterWith(NewCapsuleView(ctrl, &i18n.Translator{}), float32(w), float32(h), ui.TesterOptions{Dark: true})
+			tester.Advance(60 * time.Millisecond)
+			img := tester.Image()
+			b := img.Bounds()
+			var maxEdgeA uint8
+			for x := b.Min.X; x < b.Max.X; x++ {
+				maxEdgeA = max(maxEdgeA, img.RGBAAt(x, b.Min.Y).A, img.RGBAAt(x, b.Max.Y-1).A)
+			}
+			for y := b.Min.Y; y < b.Max.Y; y++ {
+				maxEdgeA = max(maxEdgeA, img.RGBAAt(b.Min.X, y).A, img.RGBAAt(b.Max.X-1, y).A)
+			}
+			if maxEdgeA > 4 {
+				t.Fatalf("%s: shadow clipped at dynamic height %d (maxEdgeA=%d > 4)", tc.name, h, maxEdgeA)
+			}
+		})
+	}
+}
+
+func TestCapsuleFocusDriftReturnButton(t *testing.T) {
+	settings := domain.DefaultSettings()
+	settings.Language = domain.LanguageChinese
+	settings.Theme = domain.ThemeDark
+
+	ctrl := newFakeController(domain.AppSnapshot{
+		Settings: settings,
+		Capsule: domain.CapsuleState{
+			Phase:         domain.CapsuleListening,
+			Mode:          domain.HotkeyPTT,
+			Levels:        []float32{0.3, 0.7, 0.5},
+			Duration:      5 * time.Second,
+			AudioSource:   "local",
+			STTRoute:      "local",
+			FocusDrifted:  true,
+			ReturnAppName: "Herdr",
+		},
+	})
+
+	tester := ui.NewTesterWith(NewCapsuleView(ctrl, &i18n.Translator{}), capsuleWindowWidth, capsuleCompactHeight, ui.TesterOptions{Dark: true})
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("回到 Herdr")
+	})
+
+	if err := tester.Click("回到 Herdr"); err != nil {
+		t.Fatalf("click return to app during listening: %v", err)
+	}
+	waitCond(t, time.Second, func() bool {
+		return ctrl.ReturnTargetCalls() == 1
+	})
+
+	// Clearing FocusDrifted hides the return button and restores the route pill.
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Capsule.FocusDrifted = false
+	})
+	waitUntil(t, tester, time.Second, func() bool {
+		return !tester.HasText("回到 Herdr") && tester.HasText("本机 · 本地识别")
+	})
+
+	// Polishing with FocusDrifted in English shows "Back to Cursor".
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Settings.Language = domain.LanguageEnglish
+		s.Capsule.Phase = domain.CapsulePolishing
+		s.Capsule.CanSkipPolish = true
+		s.Capsule.FocusDrifted = true
+		s.Capsule.ReturnAppName = "Cursor"
+	})
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("Back to Cursor")
+	})
+	if err := tester.Click("Back to Cursor"); err != nil {
+		t.Fatalf("click return to app during polishing: %v", err)
+	}
+	waitCond(t, time.Second, func() bool {
+		return ctrl.ReturnTargetCalls() == 2
 	})
 
 	assertCleanReactivity(t, tester)
@@ -773,7 +954,7 @@ func TestCapsulePolishingStreamingTranslateAndSkip(t *testing.T) {
 			tester.HasText("Let's roll out this release gradually")
 	})
 
-	// 4. capsuleHasSubtitleArea expands when only PolishedText is present.
+	// 4. capsuleHasSubtitleArea expands tightly when only PolishedText is present.
 	onlyPolished := domain.CapsuleState{
 		Phase:        domain.CapsulePolishing,
 		PolishedText: "Polished output",
@@ -781,8 +962,8 @@ func TestCapsulePolishingStreamingTranslateAndSkip(t *testing.T) {
 	if !capsuleHasSubtitleArea(onlyPolished) {
 		t.Fatal("expected capsuleHasSubtitleArea=true when PolishedText is non-empty")
 	}
-	if _, h := desiredCapsuleSize(onlyPolished); h != capsuleWindowHeight {
-		t.Fatalf("expected expanded height %d for PolishedText, got %d", capsuleWindowHeight, h)
+	if _, h := desiredCapsuleSize(onlyPolished); h != capsuleSubtitle1LineHeight {
+		t.Fatalf("expected 1-line subtitle height %d for PolishedText, got %d", capsuleSubtitle1LineHeight, h)
 	}
 
 	assertCleanReactivity(t, tester)

@@ -43,7 +43,10 @@ func capsulePhaseLabel(tr *i18n.Translator, lang domain.Language, cs domain.Caps
 		return formatMessage(tr, lang, cs.Message)
 	}
 	if cs.NeedsManualCopy && strings.TrimSpace(cs.ResultText) != "" {
-		return t(tr, lang, "capsule.targetChangedTitle")
+		if cs.CopiedToClipboard {
+			return t(tr, lang, "capsule.recoveryCopied")
+		}
+		return t(tr, lang, "capsule.recoveryPending")
 	}
 	switch cs.Phase {
 	case domain.CapsuleListening:

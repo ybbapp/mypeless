@@ -215,3 +215,10 @@ func (host *bridge) ActivateApp(ctx context.Context, pid int, bundle string) err
 	}
 	return nil
 }
+
+func (host *bridge) ActivateProcess(ctx context.Context, pid int) error {
+	if pid <= 0 {
+		return domain.ErrInvalidConfig
+	}
+	return host.ActivateApp(ctx, pid, "")
+}
