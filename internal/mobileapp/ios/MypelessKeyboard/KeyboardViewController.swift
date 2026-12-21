@@ -275,6 +275,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var clipChangeCount: Int?
     private var lastProbedClipCount: Int?
     private var cachedClipPreviewText: String?
+    private var cachedExtractedLink: ExtractedLink?
     private var clipDetectedPatterns: InputFieldProfile.ClipboardPatterns?
     private let dismissedClipDefaultsKey = "mypeless.ime.dismissedClipChangeCount"
 
@@ -311,6 +312,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         topStrip.onExitVoice = { [weak self] in self?.reject() }
         topStrip.onToggleVoiceHosts = { [weak self] in self?.toggleDrawerInVoice() }
         topStrip.onPasteClipboard = { [weak self] in self?.pasteFromTopStrip() }
+        topStrip.onPasteClipboardLink = { [weak self] in self?.pasteLinkFromTopStrip() }
         topStrip.onDismissClipboard = { [weak self] in self?.dismissClipboard() }
         topStrip.onSwitchForAutofill = { [weak self] in self?.switchToSystemKeyboardForAutofill() }
         topStrip.onDismissAutofill = { [weak self] in self?.dismissAutofillPrompt() }
@@ -709,8 +711,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             grid.applyPreferredLayout(next.preferredLayout)
         }
 
-        if let patterns = clipDetectedPatterns, case .hint = clipState {
-            let updated: TopStripView.ClipboardDisplay = .hint(label: fieldProfile.clipboardHintLabel(for: patterns))
+        if let patterns = clipDetectedPatterns, cachedClipPreviewText == nil, clipState != .none {
+            let updated = clipboardHintDisplay(for: patterns)
             if clipState != updated {
                 clipState = updated
                 topStrip.setClipboard(updated)
@@ -1074,8 +1076,21 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         clipState = .none
         clipChangeCount = nil
         cachedClipPreviewText = nil
+        cachedExtractedLink = nil
         clipDetectedPatterns = nil
         topStrip.setClipboard(.none)
+    }
+
+    private func clipboardHintDisplay(for patterns: InputFieldProfile.ClipboardPatterns) -> TopStripView.ClipboardDisplay {
+        if patterns.contains(.webURL) {
+            return .linkExtract(
+                preferredTitles: ["仅粘链接"],
+                compactTitles: ["粘链接"],
+                secondaryTitle: "原文",
+                accessibilityLabel: "仅粘贴剪贴板中的链接"
+            )
+        }
+        return .hint(label: fieldProfile.clipboardHintLabel(for: patterns))
     }
 
     private func probeClipboard() {
@@ -1102,6 +1117,27 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 return
             }
             let capped = Self.capUTF8(raw, maxBytes: 64 * 1024)
+            if let extracted = ClipboardLinkExtractor.extract(capped) {
+                cachedClipPreviewText = capped
+                cachedExtractedLink = extracted
+                clipDetectedPatterns = nil
+                if extracted.isPureURL {
+                    clipState = .pureLink(summary: extracted.shortSummary(maxChars: 22))
+                } else {
+                    let host = extracted.displayHost
+                    let preferred = host.isEmpty ? ["仅粘链接"] : ["仅粘链接 · \(host)", "仅粘链接"]
+                    let compact = host.isEmpty ? ["粘链接"] : ["粘链接 · \(host)", "粘链接"]
+                    clipState = .linkExtract(
+                        preferredTitles: preferred,
+                        compactTitles: compact,
+                        secondaryTitle: "原文",
+                        accessibilityLabel: host.isEmpty ? "仅粘贴链接" : "仅粘贴链接：\(host)"
+                    )
+                }
+                topStrip.setClipboard(clipState)
+                syncTopStripMode()
+                return
+            }
             guard let snippet = Self.makeClipboardSnippet(capped, maxChars: 14) else {
                 lastDismissedClipCount = count
                 clearClipboardDisplay()
@@ -1109,6 +1145,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 return
             }
             cachedClipPreviewText = capped
+            cachedExtractedLink = nil
+            clipDetectedPatterns = nil
             clipState = .preview(snippet: snippet)
             topStrip.setClipboard(clipState)
             syncTopStripMode()
@@ -1117,6 +1155,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
         // Default mode (zero system paste alert on appear): native capsule + silent detectPatterns tag.
         cachedClipPreviewText = nil
+        cachedExtractedLink = nil
         clipDetectedPatterns = nil
         clipState = .hint(label: "粘贴剪贴板")
         topStrip.setClipboard(clipState)
@@ -1130,12 +1169,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             DispatchQueue.main.async {
                 guard let self, self.visible, !self.secure,
                       self.clipChangeCount == expectedCount,
-                      case .hint = self.clipState else { return }
+                      self.cachedClipPreviewText == nil,
+                      self.clipState != .none else { return }
                 if case .success(let detected) = result {
                     let patterns = InputFieldProfile.clipboardPatterns(from: detected)
                     self.clipDetectedPatterns = patterns
-                    let label = self.fieldProfile.clipboardHintLabel(for: patterns)
-                    let next: TopStripView.ClipboardDisplay = .hint(label: label)
+                    let next = self.clipboardHintDisplay(for: patterns)
                     if self.clipState != next {
                         self.clipState = next
                         self.topStrip.setClipboard(next)
@@ -1145,12 +1184,37 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
     }
 
+    private func pasteLinkFromTopStrip() {
+        guard visible, !secure, hasFullAccess else {
+            dismissClipboard()
+            return
+        }
+        if let cached = cachedExtractedLink, !cached.url.isEmpty {
+            insertPastedText(cached.url)
+            return
+        }
+        guard let raw = UIPasteboard.general.string else {
+            dismissClipboard()
+            return
+        }
+        let safeText = Self.capUTF8(raw, maxBytes: 64 * 1024)
+        guard !safeText.isEmpty else {
+            dismissClipboard()
+            return
+        }
+        if let extracted = ClipboardLinkExtractor.extract(safeText) {
+            insertPastedText(extracted.url)
+        } else {
+            insertPastedText(safeText)
+        }
+    }
+
     private func pasteFromTopStrip() {
         guard visible, !secure, hasFullAccess else {
             dismissClipboard()
             return
         }
-        if case .preview = clipState, let text = cachedClipPreviewText, !text.isEmpty {
+        if let text = cachedClipPreviewText, !text.isEmpty {
             insertPastedText(text)
             return
         }

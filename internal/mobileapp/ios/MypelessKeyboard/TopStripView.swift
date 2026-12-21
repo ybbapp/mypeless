@@ -31,6 +31,8 @@ final class TopStripView: UIView {
         case none
         case hint(label: String)
         case preview(snippet: String)
+        case linkExtract(preferredTitles: [String], compactTitles: [String], secondaryTitle: String, accessibilityLabel: String)
+        case pureLink(summary: String)
     }
 
     private final class CapsuleSegmentButton: UIButton {
@@ -44,18 +46,23 @@ final class TopStripView: UIView {
 
     private final class CenterCapsuleView: UIView {
         var onPrimaryTap: (() -> Void)?
+        var onSecondaryTap: (() -> Void)?
         var onDismissTap: (() -> Void)?
 
         private let primaryButton = CapsuleSegmentButton(type: .custom)
         private let iconView = UIImageView()
         private let titleLabel = UILabel()
+        private let secondaryDivider = UIView()
+        private let secondaryButton = CapsuleSegmentButton(type: .custom)
+        private let secondaryLabel = UILabel()
         private let divider = UIView()
         private let closeButton = CapsuleSegmentButton(type: .custom)
         private let closeIconView = UIImageView()
 
         private var symbolName = ""
-        private var fullTitle = ""
-        private var compactTitle = ""
+        private var preferredTitles: [String] = []
+        private var compactTitles: [String] = []
+        private var secondaryTitle: String?
         private var lastCompact: Bool?
         private var lastSymbolName = ""
 
@@ -84,6 +91,24 @@ final class TopStripView: UIView {
             titleLabel.isUserInteractionEnabled = false
             primaryButton.addSubview(titleLabel)
 
+            secondaryDivider.backgroundColor = Palette.divider
+            secondaryDivider.isUserInteractionEnabled = false
+            secondaryDivider.isHidden = true
+            addSubview(secondaryDivider)
+
+            secondaryButton.backgroundColor = .clear
+            secondaryButton.accessibilityTraits = .button
+            secondaryButton.isHidden = true
+            secondaryButton.addAction(UIAction { [weak self] _ in self?.onSecondaryTap?() }, for: .touchUpInside)
+            addSubview(secondaryButton)
+
+            secondaryLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
+            secondaryLabel.textColor = Palette.secondary
+            secondaryLabel.textAlignment = .center
+            secondaryLabel.lineBreakMode = .byClipping
+            secondaryLabel.isUserInteractionEnabled = false
+            secondaryButton.addSubview(secondaryLabel)
+
             divider.backgroundColor = Palette.divider
             divider.isUserInteractionEnabled = false
             addSubview(divider)
@@ -103,15 +128,19 @@ final class TopStripView: UIView {
 
         func configure(symbolName: String,
                        iconTint: UIColor,
-                       fullTitle: String,
-                       compactTitle: String,
+                       preferredTitles: [String],
+                       compactTitles: [String],
+                       secondaryTitle: String? = nil,
                        accessibilityLabel: String,
+                       secondaryAccessibilityLabel: String? = nil,
                        closeAccessibilityLabel: String) {
             self.symbolName = symbolName
-            self.fullTitle = fullTitle
-            self.compactTitle = compactTitle
+            self.preferredTitles = preferredTitles
+            self.compactTitles = compactTitles
+            self.secondaryTitle = secondaryTitle
             iconView.tintColor = iconTint
             primaryButton.accessibilityLabel = accessibilityLabel
+            secondaryButton.accessibilityLabel = secondaryAccessibilityLabel
             closeButton.accessibilityLabel = closeAccessibilityLabel
             lastSymbolName = ""
             setNeedsLayout()
@@ -119,10 +148,15 @@ final class TopStripView: UIView {
 
         func clear() {
             symbolName = ""
-            fullTitle = ""
-            compactTitle = ""
+            preferredTitles = []
+            compactTitles = []
+            secondaryTitle = nil
             titleLabel.text = nil
+            secondaryLabel.text = nil
             primaryButton.accessibilityLabel = nil
+            secondaryButton.accessibilityLabel = nil
+            secondaryButton.isHidden = true
+            secondaryDivider.isHidden = true
             isHidden = true
         }
 
@@ -135,7 +169,7 @@ final class TopStripView: UIView {
 
         func layout(leftBound: CGFloat, rightBound: CGFloat, stripHeight: CGFloat, hairline: CGFloat) {
             let maxW = max(0, rightBound - leftBound)
-            guard maxW >= 84, !fullTitle.isEmpty else {
+            guard maxW >= 84, let firstPreferred = preferredTitles.first, !firstPreferred.isEmpty else {
                 frame = .zero
                 return
             }
@@ -145,32 +179,66 @@ final class TopStripView: UIView {
                 lastCompact = compact
                 lastSymbolName = symbolName
                 titleLabel.font = .systemFont(ofSize: compact ? 12 : 13, weight: .medium)
+                secondaryLabel.font = .systemFont(ofSize: compact ? 11.5 : 12.5, weight: .medium)
                 let iconCfg = UIImage.SymbolConfiguration(pointSize: compact ? 11.5 : 12.5, weight: .medium)
                 iconView.image = UIImage(systemName: symbolName, withConfiguration: iconCfg)
                 let closeCfg = UIImage.SymbolConfiguration(pointSize: compact ? 10 : 10.5, weight: .semibold)
                 closeIconView.image = UIImage(systemName: "xmark", withConfiguration: closeCfg)
             }
 
+            let hasSecondary = !(secondaryTitle?.isEmpty ?? true)
+            secondaryButton.isHidden = !hasSecondary
+            secondaryDivider.isHidden = !hasSecondary
+
             let capH: CGFloat = min(32, stripHeight - 6)
             let capY = (stripHeight - capH) / 2
             let closeW: CGFloat = compact ? 28 : 30
-            let leadPad: CGFloat = compact ? 10 : 11
+            let leadPad: CGFloat = hasSecondary ? (compact ? 9 : 10) : (compact ? 10 : 11)
             let iconSize: CGFloat = compact ? 13 : 14
-            let iconGap: CGFloat = 5
-            let trailPad: CGFloat = compact ? 8 : 9
-            let chromeW = leadPad + iconSize + iconGap + trailPad + hairline + closeW
+            let iconGap: CGFloat = hasSecondary ? 4.5 : 5
+            let trailPad: CGFloat = hasSecondary ? (compact ? 7 : 8) : (compact ? 8 : 9)
+
+            var secW: CGFloat = 0
+            if hasSecondary, let secText = secondaryTitle {
+                if secondaryLabel.text != secText {
+                    secondaryLabel.text = secText
+                }
+                let secFont = secondaryLabel.font as Any
+                let secTextW = ceil((secText as NSString).size(withAttributes: [.font: secFont]).width)
+                let secPad: CGFloat = compact ? 8 : 9
+                secW = max(compact ? 38 : 42, secTextW + secPad * 2)
+            }
+
+            let secondaryChromeW: CGFloat = hasSecondary ? (hairline + secW) : 0
+            let chromeW = leadPad + iconSize + iconGap + trailPad + secondaryChromeW + hairline + closeW
 
             let font = titleLabel.font as Any
-            let fullTextW = ceil((fullTitle as NSString).size(withAttributes: [.font: font]).width)
-            let useCompactCopy = compact || (chromeW + fullTextW > maxW)
-            let shownTitle = (useCompactCopy && !compactTitle.isEmpty) ? compactTitle : fullTitle
+            func measure(_ text: String) -> CGFloat {
+                ceil((text as NSString).size(withAttributes: [.font: font]).width)
+            }
+
+            let candidates: [String]
+            if compact {
+                candidates = compactTitles.isEmpty ? preferredTitles : compactTitles
+            } else {
+                candidates = preferredTitles + compactTitles.filter { !preferredTitles.contains($0) }
+            }
+
+            var shownTitle = candidates.last ?? firstPreferred
+            var shownTextW = measure(shownTitle)
+            for candidate in candidates where !candidate.isEmpty {
+                let w = measure(candidate)
+                if chromeW + w <= maxW {
+                    shownTitle = candidate
+                    shownTextW = w
+                    break
+                }
+            }
+
             if titleLabel.text != shownTitle {
                 titleLabel.text = shownTitle
             }
 
-            let shownTextW = shownTitle == fullTitle
-                ? fullTextW
-                : ceil((shownTitle as NSString).size(withAttributes: [.font: font]).width)
             let naturalW = chromeW + shownTextW
             let desiredW = min(maxW, max(min(maxW, 100), naturalW))
             let capX = leftBound + max(0, (maxW - desiredW) / 2)
@@ -178,15 +246,27 @@ final class TopStripView: UIView {
             frame = CGRect(x: capX, y: capY, width: desiredW, height: capH)
             layer.cornerRadius = capH / 2
 
-            let mainW = max(0, desiredW - closeW - hairline)
+            let mainW = max(0, desiredW - closeW - hairline - secondaryChromeW)
             primaryButton.frame = CGRect(x: 0, y: 0, width: mainW, height: capH)
             iconView.frame = CGRect(x: leadPad, y: (capH - iconSize) / 2, width: iconSize, height: iconSize)
             let labelX = leadPad + iconSize + iconGap
             titleLabel.frame = CGRect(x: labelX, y: 0, width: max(0, mainW - labelX - trailPad), height: capH)
 
             let divH = max(8, capH - 14)
-            divider.frame = CGRect(x: mainW, y: (capH - divH) / 2, width: hairline, height: divH)
-            closeButton.frame = CGRect(x: mainW + hairline, y: 0, width: closeW, height: capH)
+            let divY = (capH - divH) / 2
+            var cursorX = mainW
+
+            if hasSecondary {
+                secondaryDivider.frame = CGRect(x: cursorX, y: divY, width: hairline, height: divH)
+                cursorX += hairline
+                secondaryButton.frame = CGRect(x: cursorX, y: 0, width: secW, height: capH)
+                secondaryLabel.frame = secondaryButton.bounds
+                cursorX += secW
+            }
+
+            divider.frame = CGRect(x: cursorX, y: divY, width: hairline, height: divH)
+            cursorX += hairline
+            closeButton.frame = CGRect(x: cursorX, y: 0, width: closeW, height: capH)
             closeIconView.frame = CGRect(x: -1, y: 0, width: closeW, height: capH)
         }
     }
@@ -197,6 +277,7 @@ final class TopStripView: UIView {
     var onExitVoice: (() -> Void)?
     var onToggleVoiceHosts: (() -> Void)?
     var onPasteClipboard: (() -> Void)?
+    var onPasteClipboardLink: (() -> Void)?
     var onDismissClipboard: (() -> Void)?
     var onSwitchForAutofill: (() -> Void)?
     var onDismissAutofill: (() -> Void)?
@@ -308,7 +389,18 @@ final class TopStripView: UIView {
         idleContainer.addSubview(voiceButton)
 
         // Clipboard capsule (pure native UIButton capsule, never UIPasteControl)
-        clipCapsule.onPrimaryTap = { [weak self] in self?.onPasteClipboard?() }
+        clipCapsule.onPrimaryTap = { [weak self] in
+            guard let self else { return }
+            switch self.clipDisplay {
+            case .linkExtract, .pureLink:
+                self.onPasteClipboardLink?()
+            case .hint, .preview:
+                self.onPasteClipboard?()
+            case .none:
+                break
+            }
+        }
+        clipCapsule.onSecondaryTap = { [weak self] in self?.onPasteClipboard?() }
         clipCapsule.onDismissTap = { [weak self] in self?.onDismissClipboard?() }
         idleContainer.addSubview(clipCapsule)
 
@@ -424,8 +516,8 @@ final class TopStripView: UIView {
             clipCapsule.configure(
                 symbolName: "doc.on.clipboard",
                 iconTint: Palette.secondary,
-                fullTitle: label,
-                compactTitle: label,
+                preferredTitles: [label],
+                compactTitles: [label],
                 accessibilityLabel: label,
                 closeAccessibilityLabel: "忽略剪贴板提示"
             )
@@ -435,9 +527,31 @@ final class TopStripView: UIView {
             clipCapsule.configure(
                 symbolName: "doc.on.clipboard",
                 iconTint: Palette.secondary,
-                fullTitle: title,
-                compactTitle: title,
+                preferredTitles: [title],
+                compactTitles: [title],
                 accessibilityLabel: "粘贴：" + snippet,
+                closeAccessibilityLabel: "忽略剪贴板提示"
+            )
+            clipCapsule.isHidden = mode != .clipboard
+        case .linkExtract(let preferredTitles, let compactTitles, let secondaryTitle, let accessibilityLabel):
+            clipCapsule.configure(
+                symbolName: "link",
+                iconTint: Palette.indigo,
+                preferredTitles: preferredTitles,
+                compactTitles: compactTitles,
+                secondaryTitle: secondaryTitle,
+                accessibilityLabel: accessibilityLabel,
+                secondaryAccessibilityLabel: "粘贴剪贴板原文",
+                closeAccessibilityLabel: "忽略剪贴板提示"
+            )
+            clipCapsule.isHidden = mode != .clipboard
+        case .pureLink(let summary):
+            clipCapsule.configure(
+                symbolName: "link",
+                iconTint: Palette.indigo,
+                preferredTitles: [summary],
+                compactTitles: [summary],
+                accessibilityLabel: "粘贴链接：" + summary,
                 closeAccessibilityLabel: "忽略剪贴板提示"
             )
             clipCapsule.isHidden = mode != .clipboard
@@ -452,8 +566,8 @@ final class TopStripView: UIView {
             autofillCapsule.configure(
                 symbolName: prompt.symbolName,
                 iconTint: Palette.adaptive(0x4f46e5, 0x818cf8),
-                fullTitle: prompt.fullTitle,
-                compactTitle: prompt.compactTitle,
+                preferredTitles: [prompt.fullTitle],
+                compactTitles: [prompt.compactTitle],
                 accessibilityLabel: prompt.accessibilityLabel,
                 closeAccessibilityLabel: "忽略自动填充提示"
             )
