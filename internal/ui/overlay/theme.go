@@ -104,6 +104,33 @@ var (
 	colorTranscriptOld     = style.LightDark(style.RGBA(15, 23, 42, 0.44), style.RGBA(248, 250, 252, 0.46))
 	colorTranscriptSoftOld = style.LightDark(style.RGBA(51, 65, 85, 0.48), style.RGBA(203, 213, 225, 0.44))
 
+	// Typewriter paper sheet tokens: warm porcelain archival paper in light mode
+	// and lifted deep-slate paper with delicate top rim in dark mode.
+	colorPaperBg           = style.LightDark(style.RGBA(248, 246, 240, 0.96), style.RGBA(29, 33, 45, 0.94))
+	colorPaperEditBg       = style.LightDark(style.RGBA(255, 255, 255, 0.98), style.RGBA(24, 28, 39, 0.98))
+	colorPaperBorder       = style.LightDark(style.RGBA(15, 23, 42, 0.085), style.RGBA(255, 255, 255, 0.095))
+	colorPaperEditBorder   = style.LightDark(style.RGBA(37, 99, 235, 0.34), style.RGBA(96, 165, 250, 0.44))
+	colorPaperTopHighlight = style.LightDark(style.RGBA(255, 255, 255, 0.90), style.RGBA(255, 255, 255, 0.08))
+	colorPaperText         = style.LightDark(style.Hex("#334155"), style.Hex("#CBD5E1"))
+	colorPaperMetaFg       = style.LightDark(style.RGBA(71, 85, 105, 0.78), style.RGBA(148, 163, 184, 0.80))
+	colorPaperEditDot      = style.LightDark(style.Hex("#2563EB"), style.Hex("#60A5FA"))
+	colorPaperEditFg       = style.LightDark(style.Hex("#1D4ED8"), style.Hex("#93C5FD"))
+	colorPaperDoneBg       = style.LightDark(style.RGBA(37, 99, 235, 0.10), style.RGBA(96, 165, 250, 0.16))
+	colorPaperDoneHover    = style.LightDark(style.RGBA(37, 99, 235, 0.16), style.RGBA(96, 165, 250, 0.24))
+	colorPaperDonePressed  = style.LightDark(style.RGBA(37, 99, 235, 0.22), style.RGBA(96, 165, 250, 0.30))
+	colorPaperDoneBorder   = style.LightDark(style.RGBA(37, 99, 235, 0.24), style.RGBA(96, 165, 250, 0.32))
+	colorPaperDoneFg       = style.LightDark(style.Hex("#1D4ED8"), style.Hex("#93C5FD"))
+	colorPaperJumpBg       = style.LightDark(style.RGBA(15, 23, 42, 0.055), style.RGBA(255, 255, 255, 0.085))
+	colorPaperJumpHover    = style.LightDark(style.RGBA(15, 23, 42, 0.10), style.RGBA(255, 255, 255, 0.15))
+	colorPaperJumpPressed  = style.LightDark(style.RGBA(15, 23, 42, 0.14), style.RGBA(255, 255, 255, 0.20))
+	colorPaperJumpBorder   = style.LightDark(style.RGBA(15, 23, 42, 0.10), style.RGBA(255, 255, 255, 0.14))
+	colorPaperJumpFg       = style.LightDark(style.Hex("#475569"), style.Hex("#CBD5E1"))
+	colorPaperHairline     = style.LightDark(style.RGBA(15, 23, 42, 0.06), style.RGBA(255, 255, 255, 0.07))
+
+	paperTopHighlightShadow = []style.BoxShadow{
+		{X: 0, Y: 1, Blur: 0, Spread: 0, Color: colorPaperTopHighlight, Inset: true},
+	}
+
 	// Live subtitle canvas tokens (Ceramic Light / Obsidian Dark, contrast >= 4.5:1).
 	colorCanvasRaw                 = style.LightDark(style.RGBA(51, 65, 85, 0.68), style.RGBA(203, 213, 225, 0.66))
 	colorCanvasTextLight           = style.Hex("#0F172A")

@@ -43,8 +43,12 @@ type capsuleRenderKey struct {
 }
 
 // NewCapsuleView builds the reactive MyGo UI view for the floating Capsule.
-func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
+func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator, hooks ...CapsuleViewHooks) func() {
 	tr = translatorOrDefault(tr)
+	var h CapsuleViewHooks
+	if len(hooks) > 0 {
+		h = hooks[0]
+	}
 
 	return func() {
 		c := ui.Current()
@@ -52,11 +56,34 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 
 		snapSig, levels := subscribeSnapshots(c, ctrl)
 		stageElapsed := bindStageElapsed(c, snapSig)
+		paperState := newPaperEditState(c, ctrl, h)
 
 		ui.Watch(func() domain.Theme {
 			return snapSig.Get().Settings.Theme
 		}, func(theme, _ domain.Theme) {
 			applyOverlayTheme(c, theme)
+		})
+
+		ui.Watch(func() domain.CapsulePhase {
+			return snapSig.Get().Capsule.Phase
+		}, func(phase, _ domain.CapsulePhase) {
+			paperState.handlePhaseTransition(phase)
+		})
+
+		type canvasSessionKey struct {
+			sessionID string
+			epoch     uint64
+		}
+		ui.Watch(func() canvasSessionKey {
+			cv := snapSig.Get().Capsule.Canvas
+			if cv == nil {
+				return canvasSessionKey{}
+			}
+			return canvasSessionKey{sessionID: cv.SessionID, epoch: cv.Epoch}
+		}, func(cur, prev canvasSessionKey) {
+			if cur != prev && (prev.sessionID != "" || prev.epoch != 0) {
+				paperState.resetSession()
+			}
 		})
 
 		lang := func() domain.Language {
@@ -205,11 +232,11 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 							case domain.CapsuleIdle:
 								renderCapsuleIdle(tr, snapSig, lang, startRecording)
 							case domain.CapsuleListening:
-								renderCapsuleListening(tr, snapSig, levels, stageElapsed, lang, cycleLanguage, cancelRecording, resetCanvasSession, pinToBuffer, returnToTargetApp)
+								renderCapsuleListening(tr, snapSig, levels, stageElapsed, paperState, lang, cycleLanguage, cancelRecording, resetCanvasSession, pinToBuffer, returnToTargetApp)
 							case domain.CapsuleTranscribing:
-								renderCapsuleTranscribing(tr, snapSig, stageElapsed, lang, cancelRecording, resetCanvasSession, pinToBuffer)
+								renderCapsuleTranscribing(tr, snapSig, stageElapsed, paperState, lang, cancelRecording, resetCanvasSession, pinToBuffer)
 							case domain.CapsulePolishing:
-								renderCapsulePolishing(tr, snapSig, stageElapsed, lang, skipPolish, cancelRecording, resetCanvasSession, pinToBuffer, returnToTargetApp)
+								renderCapsulePolishing(tr, snapSig, stageElapsed, paperState, lang, skipPolish, cancelRecording, resetCanvasSession, pinToBuffer, returnToTargetApp)
 							case domain.CapsuleInjecting:
 								renderCapsuleInjecting(tr, snapSig, stageElapsed, lang)
 							case domain.CapsuleSuccess:
@@ -329,6 +356,7 @@ func renderCapsuleListening(
 	snapSig *ui.Signal[domain.AppSnapshot],
 	levels *ui.Signal[[]float32],
 	stageElapsed func() time.Duration,
+	paperState *paperEditState,
 	lang func() domain.Language,
 	onCycleLang func(),
 	onCancel func(),
@@ -474,13 +502,13 @@ func renderCapsuleListening(
 		})
 	})
 
-	// Smooth 3-line rolling live subtitle area when STT emits partial transcripts.
+	// Typewriter paper + 3-line rolling live subtitle area when STT emits partial transcripts.
 	ui.Show(hasPartial, func() {
 		ui.DynamicOn(func() bool {
 			return snapSig.Get().Capsule.Canvas != nil
 		}, func(useCanvas bool) {
 			if useCanvas {
-				renderCanvasTranscriptPane(tr, snapSig, lang, onResetCanvas)
+				renderCanvasTranscriptPane(tr, snapSig, paperState, lang, onResetCanvas)
 				return
 			}
 			timeline, flash, fade := newRevisionTimeline()
@@ -502,6 +530,10 @@ func renderCapsuleListening(
 				}
 			})
 			renderCapsuleTranscriptPane(transcriptPaneSpec{
+				tr:              tr,
+				lang:            lang,
+				paperState:      paperState,
+				paperEditable:   func() bool { return canEditCapsulePaper(snapSig.Get().Capsule) },
 				revisionLabel: func() string {
 					revision := active.Get()
 					if revision.Revision == 0 || fade.Get() <= 0 {
@@ -529,6 +561,7 @@ func renderCapsuleTranscribing(
 	tr *i18n.Translator,
 	snapSig *ui.Signal[domain.AppSnapshot],
 	stageElapsed func() time.Duration,
+	paperState *paperEditState,
 	lang func() domain.Language,
 	onCancel func(),
 	onResetCanvas func(),
@@ -641,18 +674,22 @@ func renderCapsuleTranscribing(
 			return snapSig.Get().Capsule.Canvas != nil
 		}, func(useCanvas bool) {
 			if useCanvas {
-				renderCanvasTranscriptPane(tr, snapSig, lang, onResetCanvas)
+				renderCanvasTranscriptPane(tr, snapSig, paperState, lang, onResetCanvas)
 				return
 			}
 			renderCapsuleTranscriptPane(transcriptPaneSpec{
-				tagText: func() string { return tr.T(lang(), "capsule.liveTranscript") },
-				tagBg:   func() style.Color { return colorChipBg },
-				tagBdr:  func() style.Color { return colorChipBorder },
-				tagFg:   func() style.Color { return style.Palette.TextMuted },
-				modelFitFn: func(maxW float32) (string, bool) { return resolveCapsuleModelBadgeFit(snapSig.Get(), maxW) },
-				textFn:  func() string { return snapSig.Get().Capsule.PartialText },
-				textCol: func() style.Color { return colorTextSoft },
-				oldCol:  func() style.Color { return colorTranscriptSoftOld },
+				tr:            tr,
+				lang:          lang,
+				paperState:    paperState,
+				paperEditable: func() bool { return false },
+				tagText:       func() string { return tr.T(lang(), "capsule.liveTranscript") },
+				tagBg:         func() style.Color { return colorChipBg },
+				tagBdr:        func() style.Color { return colorChipBorder },
+				tagFg:         func() style.Color { return style.Palette.TextMuted },
+				modelFitFn:    func(maxW float32) (string, bool) { return resolveCapsuleModelBadgeFit(snapSig.Get(), maxW) },
+				textFn:        func() string { return snapSig.Get().Capsule.PartialText },
+				textCol:       func() style.Color { return colorTextSoft },
+				oldCol:        func() style.Color { return colorTranscriptSoftOld },
 			})
 		})
 	})
@@ -662,6 +699,7 @@ func renderCapsulePolishing(
 	tr *i18n.Translator,
 	snapSig *ui.Signal[domain.AppSnapshot],
 	stageElapsed func() time.Duration,
+	paperState *paperEditState,
 	lang func() domain.Language,
 	onSkipPolish func(),
 	onCancel func(),
@@ -854,10 +892,14 @@ func renderCapsulePolishing(
 			return snapSig.Get().Capsule.Canvas != nil
 		}, func(useCanvas bool) {
 			if useCanvas {
-				renderCanvasTranscriptPane(tr, snapSig, lang, onResetCanvas)
+				renderCanvasTranscriptPane(tr, snapSig, paperState, lang, onResetCanvas)
 				return
 			}
 			renderCapsuleTranscriptPane(transcriptPaneSpec{
+				tr:            tr,
+				lang:          lang,
+				paperState:    paperState,
+				paperEditable: func() bool { return false },
 				tagText: func() string {
 					if isStreaming() {
 						if isTranslate() {
@@ -936,6 +978,10 @@ func newRevisionTimeline() (*ui.Timeline, *ui.Memo[float32], *ui.Memo[float32]) 
 }
 
 type transcriptPaneSpec struct {
+	tr              *i18n.Translator
+	lang            func() domain.Language
+	paperState      *paperEditState
+	paperEditable   func() bool
 	revisionLabel   func() string
 	revisionOpacity func() float32
 	highlight       func() (string, float32)
@@ -955,13 +1001,70 @@ type transcriptPaneSpec struct {
 }
 
 func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
-	textFn := spec.textFn
-	if spec.revealLive != nil {
-		textFn = bindRevealedText(ui.Current(), spec.textFn, spec.revealLive)
+	rawTextFn := spec.textFn
+	pe := spec.paperState
+	if pe != nil {
+		pe.setLatestDocSource(rawTextFn)
+		ui.Watch(rawTextFn, func(doc, _ string) {
+			pe.reconcileBackendDoc(doc)
+		})
 	}
-	linesMemo := ui.NewMemoFunc(func() []string {
-		return wrapTranscriptLines(textFn(), capsuleTranscriptMaxCols)
+
+	effectiveTextFn := rawTextFn
+	if pe != nil {
+		effectiveTextFn = func() string {
+			return pe.effectiveText(rawTextFn())
+		}
+	}
+
+	textFn := effectiveTextFn
+	if spec.revealLive != nil {
+		revealActive := spec.revealLive
+		if pe != nil {
+			revealActive = func() bool {
+				return spec.revealLive() && !pe.editing.Get() && !pe.hasPendingCommit
+			}
+		}
+		textFn = bindRevealedText(ui.Current(), effectiveTextFn, revealActive)
+	}
+
+	docViewMemo := ui.NewMemoFunc(func() domain.TypewriterDocumentView {
+		return domain.SplitTypewriterDocument(textFn(), capsuleTranscriptMaxCols, capsuleTranscriptMaxLines)
+	}, func(a, b domain.TypewriterDocumentView) bool {
+		return a.FullText == b.FullText &&
+			a.PaperActive == b.PaperActive &&
+			a.TotalLines == b.TotalLines &&
+			a.SplitByte == b.SplitByte &&
+			slices.Equal(a.PaperLines, b.PaperLines) &&
+			slices.Equal(a.CarriageLines, b.CarriageLines)
+	})
+
+	// Bottom 3-line live carriage: while editing the upper paper sheet, live
+	// speech tail keeps updating seamlessly below without disturbing editDraft.
+	carriageLinesMemo := ui.NewMemoFunc(func() []string {
+		if pe != nil && pe.editing.Get() {
+			tail := pe.effectiveLiveTail(rawTextFn())
+			tailView := domain.SplitTypewriterDocument(tail, capsuleTranscriptMaxCols, capsuleTranscriptMaxLines)
+			out := make([]string, len(tailView.CarriageLines))
+			for i, l := range tailView.CarriageLines {
+				out[i] = l.Text
+			}
+			return out
+		}
+		lines := docViewMemo.Get().CarriageLines
+		out := make([]string, len(lines))
+		for i, l := range lines {
+			out[i] = l.Text
+		}
+		return out
 	}, slices.Equal[[]string])
+
+	showPaper := func() bool {
+		if pe != nil && pe.editing.Get() {
+			return true
+		}
+		return docViewMemo.Get().PaperActive
+	}
 
 	highlightRow := ui.NewMemo(func() int {
 		if spec.highlight == nil {
@@ -971,8 +1074,8 @@ func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
 		if text == "" || opacity <= 0 {
 			return -1
 		}
-		lines := linesMemo.Get()
-		for line := len(lines) - 1; line >= max(0, len(lines)-capsuleTranscriptMaxLines); line-- {
+		lines := carriageLinesMemo.Get()
+		for line := len(lines) - 1; line >= 0; line-- {
 			if strings.Contains(lines[line], text) {
 				return line
 			}
@@ -981,21 +1084,13 @@ func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
 	})
 
 	lineIndices := ui.NewMemoFunc(func() []int {
-		n := len(linesMemo.Get())
+		n := len(carriageLinesMemo.Get())
 		out := make([]int, n)
 		for i := range n {
 			out[i] = i
 		}
 		return out
 	}, slices.Equal[[]int])
-
-	scrollY := ui.AnimateTo(func() float32 {
-		n := len(linesMemo.Get())
-		if n <= capsuleTranscriptMaxLines {
-			return 0
-		}
-		return float32(n-capsuleTranscriptMaxLines) * (capsuleTranscriptLineH + capsuleTranscriptLineGap)
-	}, ui.Smooth)
 
 	// Subtle internal hairline divider.
 	ui.Box().Style(
@@ -1095,14 +1190,50 @@ func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
 			}
 		})
 
-		// Smoothly scrolling 3-line subtitle viewport: all wrapped lines stay
-		// mounted in monotonic order inside an Overflow(Hidden) container and
-		// glide upward one line at a time via TranslateY as new lines arrive.
+		// Upper Typewriter Paper Sheet (only shown when total lines > 3).
+		if pe != nil {
+			ui.Show(showPaper, func() {
+				editableFn := spec.paperEditable
+				if editableFn == nil {
+					editableFn = func() bool { return false }
+				}
+				langFn := spec.lang
+				if langFn == nil {
+					langFn = func() domain.Language { return domain.LanguageEnglish }
+				}
+				renderTypewriterPaperSheet(typewriterPaperSheetSpec{
+					tr:       spec.tr,
+					lang:     langFn,
+					state:    pe,
+					editable: editableFn,
+					lineCount: func() int {
+						if pe.editing.Get() {
+							n := len(domain.WrapTypewriterLines(pe.editDraft.Get(), capsuleTranscriptMaxCols))
+							if n < 1 {
+								return 1
+							}
+							return n
+						}
+						return len(docViewMemo.Get().PaperLines)
+					},
+					viewFn: func() domain.TypewriterDocumentView {
+						return domain.SplitTypewriterDocument(effectiveTextFn(), capsuleTranscriptMaxCols, capsuleTranscriptMaxLines)
+					},
+					renderContent: func() {
+						renderPlainPaperLines(func() []domain.TypewriterLine {
+							return docViewMemo.Get().PaperLines
+						})
+					},
+				})
+			})
+		}
+
+		// Bottom Live 3-Line Carriage viewport (always <= 3 lines, crisp active ink).
 		ui.Box().Style(
 			style.Overflow(style.Clip),
 			style.Align(style.Stretch),
 			style.Dynamic(func() style.Attr {
-				n := min(len(linesMemo.Get()), capsuleTranscriptMaxLines)
+				n := min(len(carriageLinesMemo.Get()), capsuleTranscriptMaxLines)
 				if n <= 0 {
 					return style.Height(0)
 				}
@@ -1112,9 +1243,6 @@ func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
 			ui.Column().Style(
 				style.Align(style.Stretch),
 				style.Gap(capsuleTranscriptLineGap),
-				style.Dynamic(func() style.Attr {
-					return style.Translate(0, -scrollY.Get())
-				}),
 			).Children(func() {
 				ui.For(lineIndices, func(idx int) int { return idx }, func(idx int) {
 					ui.Row().Style(
@@ -1132,7 +1260,7 @@ func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
 						style.Gap(2),
 					).Children(func() {
 						ui.Text(func() string {
-							lines := linesMemo.Get()
+							lines := carriageLinesMemo.Get()
 							if idx < len(lines) {
 								return lines[idx]
 							}
@@ -1145,10 +1273,6 @@ func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
 							style.Ellipsis("…"),
 							style.Shrink(1),
 							style.Dynamic(func() style.Attr {
-								lines := linesMemo.Get()
-								if len(lines) > capsuleTranscriptMaxLines && idx <= len(lines)-capsuleTranscriptMaxLines {
-									return style.TextColor(spec.oldCol())
-								}
 								return style.TextColor(spec.textCol())
 							}),
 						)
@@ -1158,7 +1282,7 @@ func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
 								if !spec.showCursor() {
 									return false
 								}
-								lines := linesMemo.Get()
+								lines := carriageLinesMemo.Get()
 								return len(lines) > 0 && idx == len(lines)-1
 							}, func() {
 								StreamingCursor(spec.cursorCol)

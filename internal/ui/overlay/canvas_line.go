@@ -689,6 +689,7 @@ func formatCodexHUDLabel(tr *i18n.Translator, lang domain.Language, snap domain.
 func renderCanvasTranscriptPane(
 	tr *i18n.Translator,
 	snapSig *ui.Signal[domain.AppSnapshot],
+	paperState *paperEditState,
 	lang func() domain.Language,
 	onReset func(),
 ) {
@@ -716,6 +717,17 @@ func renderCanvasTranscriptPane(
 
 	canvasFn := func() *domain.SubtitleCanvas {
 		return snapSig.Get().Capsule.Canvas
+	}
+	rawPlainFn := func() string {
+		return canvasPlainText(snapSig.Get().Capsule.Canvas)
+	}
+	if paperState != nil {
+		paperState.setLatestDocSource(func() string {
+			return canvasPlainText(snapSig.Peek().Capsule.Canvas)
+		})
+		ui.Watch(rawPlainFn, func(doc, _ string) {
+			paperState.reconcileBackendDoc(doc)
+		})
 	}
 	isFinalizingStage := func() bool {
 		return snapSig.Get().Capsule.Stage == domain.StageCanvasFinalizing
@@ -815,8 +827,87 @@ func renderCanvasTranscriptPane(
 		}
 	})
 
-	lineIndices := ui.NewMemoFunc(func() []int {
+	// Partition the unified canvas lines into upper Paper Sheet (lines[:split])
+	// and bottom Live 3-Line Carriage (lines[split:]) with zero duplication.
+	// While an edit or optimistic pending commit is active, derive plain lines
+	// from paperState so user edits are protected and never flicker.
+	usePlainOverride := func() bool {
+		if paperState == nil {
+			return false
+		}
+		_ = paperState.overrideRev.Get()
+		if paperState.editing.Get() {
+			return true
+		}
+		if paperState.hasPendingCommit {
+			raw := domain.NormalizeTypewriterText(rawPlainFn())
+			pending := domain.NormalizeTypewriterText(paperState.pendingPaper)
+			if raw == paperState.pendingEditedText || (pending != "" && strings.HasPrefix(raw, pending)) {
+				return false
+			}
+			return true
+		}
+		return false
+	}
+
+	overrideViewMemo := ui.NewMemoFunc(func() domain.TypewriterDocumentView {
+		if paperState == nil {
+			return domain.TypewriterDocumentView{}
+		}
+		return domain.SplitTypewriterDocument(paperState.effectiveText(rawPlainFn()), capsuleTranscriptMaxCols, capsuleTranscriptMaxLines)
+	}, func(a, b domain.TypewriterDocumentView) bool {
+		return a.FullText == b.FullText &&
+			a.PaperActive == b.PaperActive &&
+			a.TotalLines == b.TotalLines &&
+			a.SplitByte == b.SplitByte
+	})
+
+	showPaper := func() bool {
+		if paperState != nil && paperState.editing.Get() {
+			return true
+		}
+		if usePlainOverride() {
+			return overrideViewMemo.Get().PaperActive
+		}
+		return len(frameMemo.Get().lines) > capsuleTranscriptMaxLines
+	}
+
+	paperCanvasLineIndices := ui.NewMemoFunc(func() []int {
 		n := len(frameMemo.Get().lines)
+		if n <= capsuleTranscriptMaxLines {
+			return nil
+		}
+		count := n - capsuleTranscriptMaxLines
+		out := make([]int, count)
+		for i := range count {
+			out[i] = i
+		}
+		return out
+	}, func(a, b []int) bool {
+		if len(a) != len(b) {
+			return false
+		}
+		for i := range a {
+			if a[i] != b[i] {
+				return false
+			}
+		}
+		return true
+	})
+
+	carriageLineCount := func() int {
+		if usePlainOverride() {
+			if paperState != nil && paperState.editing.Get() {
+				tail := paperState.effectiveLiveTail(rawPlainFn())
+				return len(domain.SplitTypewriterDocument(tail, capsuleTranscriptMaxCols, capsuleTranscriptMaxLines).CarriageLines)
+			}
+			return len(overrideViewMemo.Get().CarriageLines)
+		}
+		return min(len(frameMemo.Get().lines), capsuleTranscriptMaxLines)
+	}
+
+	carriageIndices := ui.NewMemoFunc(func() []int {
+		n := carriageLineCount()
 		out := make([]int, n)
 		for i := range n {
 			out[i] = i
@@ -834,19 +925,16 @@ func renderCanvasTranscriptPane(
 		return true
 	})
 
-	scrollY := ui.AnimateTo(func() float32 {
-		n := len(frameMemo.Get().lines)
-		if n <= capsuleTranscriptMaxLines {
-			return 0
-		}
-		return float32(n-capsuleTranscriptMaxLines) * (capsuleTranscriptLineH + capsuleTranscriptLineGap)
-	}, ui.Smooth)
-
 	// Hairline divider with optional 1.5px micro-shimmer while Agent is busy.
 	renderCanvasDivider(isBusy)
 
 	ui.Column().
-		Label(func() string { return frameMemo.Get().plainText }).
+		Label(func() string {
+			if paperState != nil {
+				return paperState.effectiveText(rawPlainFn())
+			}
+			return frameMemo.Get().plainText
+		}).
 		Style(
 			style.Align(style.Stretch),
 			style.Padding(7, 14, 11, 14),
@@ -1103,36 +1191,202 @@ func renderCanvasTranscriptPane(
 			})
 		})
 
-		// Clipped 3-line rolling viewport with fixed 20px row height.
+		// Upper Typewriter Paper Sheet (only mounted when total lines > 3).
+		if paperState != nil {
+			ui.Show(showPaper, func() {
+				renderTypewriterPaperSheet(typewriterPaperSheetSpec{
+					tr:       tr,
+					lang:     lang,
+					state:    paperState,
+					editable: func() bool { return canEditCapsulePaper(snapSig.Get().Capsule) },
+					lineCount: func() int {
+						if paperState.editing.Get() {
+							n := len(domain.WrapTypewriterLines(paperState.editDraft.Get(), capsuleTranscriptMaxCols))
+							if n < 1 {
+								return 1
+							}
+							return n
+						}
+						if usePlainOverride() {
+							return len(overrideViewMemo.Get().PaperLines)
+						}
+						return max(0, len(frameMemo.Get().lines)-capsuleTranscriptMaxLines)
+					},
+					viewFn: func() domain.TypewriterDocumentView {
+						return domain.SplitTypewriterDocument(paperState.effectiveText(rawPlainFn()), capsuleTranscriptMaxCols, capsuleTranscriptMaxLines)
+					},
+					renderContent: func() {
+						ui.DynamicOn(usePlainOverride, func(plain bool) {
+							if plain {
+								renderPlainPaperLines(func() []domain.TypewriterLine {
+									return overrideViewMemo.Get().PaperLines
+								})
+								return
+							}
+							ui.For(paperCanvasLineIndices, func(idx int) int { return idx }, func(idx int) {
+								renderCanvasPaperLine(func() []domain.CanvasSpan {
+									lines := frameMemo.Get().lines
+									split := len(lines) - capsuleTranscriptMaxLines
+									if idx < split {
+										return lines[idx]
+									}
+									return nil
+								})
+							})
+						})
+					},
+				})
+			})
+		}
+
+		// Bottom Live 3-Line Carriage viewport (always <= 3 lines, crisp active ink).
 		ui.Box().Style(
 			style.Overflow(style.Clip),
 			style.Align(style.Stretch),
 			style.Dynamic(func() style.Attr {
-				n := min(len(frameMemo.Get().lines), capsuleTranscriptMaxLines)
+				n := min(carriageLineCount(), capsuleTranscriptMaxLines)
 				if n <= 0 {
 					return style.Height(0)
 				}
 				return style.Height(float32(n)*capsuleTranscriptLineH + float32(n-1)*capsuleTranscriptLineGap)
 			}),
 		).Children(func() {
-			ui.Column().Style(
-				style.Align(style.Stretch),
-				style.Gap(capsuleTranscriptLineGap),
-				style.Dynamic(func() style.Attr {
-					return style.Translate(0, -scrollY.Get())
-				}),
-			).Children(func() {
-				ui.For(lineIndices, func(idx int) int { return idx }, func(idx int) {
-					renderCanvasLine(c, animTick.Get, func() ([]domain.CanvasSpan, bool) {
-						lines := frameMemo.Get().lines
-						if idx >= len(lines) {
-							return nil, false
-						}
-						isOld := len(lines) > capsuleTranscriptMaxLines && idx <= len(lines)-capsuleTranscriptMaxLines
-						return lines[idx], isOld
-					}, tracker, func() bool { return reduceMotion })
+			ui.DynamicOn(usePlainOverride, func(plain bool) {
+				if plain {
+					ui.Column().Style(
+						style.Align(style.Stretch),
+						style.Gap(capsuleTranscriptLineGap),
+					).Children(func() {
+						ui.For(carriageIndices, func(idx int) int { return idx }, func(idx int) {
+							ui.Row().Style(
+								style.Direction(style.Horizontal),
+								style.Align(style.Center),
+								style.Height(capsuleTranscriptLineH),
+								style.NoShrink(true),
+							).Children(func() {
+								ui.Text(func() string {
+									var lines []domain.TypewriterLine
+									if paperState != nil && paperState.editing.Get() {
+										tail := paperState.effectiveLiveTail(rawPlainFn())
+										lines = domain.SplitTypewriterDocument(tail, capsuleTranscriptMaxCols, capsuleTranscriptMaxLines).CarriageLines
+									} else {
+										lines = overrideViewMemo.Get().CarriageLines
+									}
+									if idx < len(lines) {
+										return lines[idx].Text
+									}
+									return ""
+								}).Style(
+									style.FontSize(13.5),
+									style.LineHeight(1.38),
+									style.TextColor(style.Palette.Text),
+									style.SingleLine(true),
+									style.MaxLines(1),
+									style.Ellipsis("…"),
+									style.Shrink(1),
+								)
+							})
+						})
+					})
+					return
+				}
+
+				ui.Column().Style(
+					style.Align(style.Stretch),
+					style.Gap(capsuleTranscriptLineGap),
+				).Children(func() {
+					ui.For(carriageIndices, func(idx int) int { return idx }, func(idx int) {
+						renderCanvasLine(c, animTick.Get, func() ([]domain.CanvasSpan, bool) {
+							lines := frameMemo.Get().lines
+							start := max(0, len(lines)-capsuleTranscriptMaxLines)
+							lineIdx := start + idx
+							if lineIdx >= len(lines) {
+								return nil, false
+							}
+							return lines[lineIdx], false
+						}, tracker, func() bool { return reduceMotion })
+					})
 				})
 			})
+		})
+	})
+}
+
+func renderCanvasPaperLine(lineFn func() []domain.CanvasSpan) {
+	spansMemo := ui.NewMemoFunc(func() []indexedCanvasSpan {
+		spans := lineFn()
+		out := make([]indexedCanvasSpan, len(spans))
+		for i, sp := range spans {
+			out[i] = indexedCanvasSpan{idx: i, span: sp}
+		}
+		return out
+	}, func(a, b []indexedCanvasSpan) bool {
+		if len(a) != len(b) {
+			return false
+		}
+		for i := range a {
+			if a[i].idx != b[i].idx || a[i].span != b[i].span {
+				return false
+			}
+		}
+		return true
+	})
+
+	ui.Row().Style(
+		style.Direction(style.Horizontal),
+		style.Align(style.Center),
+		style.Height(capsulePaperLineH-1),
+		style.Gap(0),
+		style.NoShrink(true),
+	).Children(func() {
+		ui.For(spansMemo, func(it indexedCanvasSpan) string {
+			return it.span.Kind + ":" + string(it.span.Source) + ":" + strconv.Itoa(it.idx)
+		}, func(it indexedCanvasSpan) {
+			spanAt := func() domain.CanvasSpan {
+				spans := lineFn()
+				if it.idx >= len(spans) {
+					return domain.CanvasSpan{}
+				}
+				return spans[it.idx]
+			}
+			spanText := func() string {
+				return renderSpanDisplayText(spanAt().Text)
+			}
+			if it.span.Kind == "term" {
+				el := ui.Box().Style(
+					style.Align(style.Center),
+					style.Justify(style.Center),
+				)
+				el.Draw(func(p *ui.Painter, r ui.Rect) {
+					if r.W <= 0 || r.H <= 0 {
+						return
+					}
+					sp := spanAt()
+					lineToken := colorCanvasTermLineVocab
+					if sp.Source == domain.TermSourceInferred {
+						lineToken = colorCanvasTermLineInferred
+					}
+					col := p.Theme().Resolve(lineToken).Alpha(0.75)
+					p.Fill(ui.Rect{X: r.X + 0.5, Y: r.Y + r.H - 1.5, W: max(0, r.W-1), H: 1}, col, 0.5)
+				})
+				el.Children(func() {
+					ui.Text(spanText).Style(
+						style.FontSize(13),
+						style.LineHeight(1.48),
+						style.TextColor(colorCanvasTermFg),
+						style.SingleLine(true),
+						style.MaxLines(1),
+					)
+				})
+				return
+			}
+			ui.Text(spanText).Style(
+				style.FontSize(13),
+				style.LineHeight(1.48),
+				style.TextColor(colorPaperText),
+				style.SingleLine(true),
+				style.MaxLines(1),
+			)
 		})
 	})
 }

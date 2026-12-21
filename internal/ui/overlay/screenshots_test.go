@@ -210,7 +210,7 @@ func TestOverlayScreenshots(t *testing.T) {
 			AIModel:     "gpt-4o-mini",
 			STTModel:    "Apple Speech",
 		},
-	}, capsuleWindowHeight, "GPT-4o Mini · OpenAI")
+	}, capsuleTypewriterMaxHeight, "GPT-4o Mini · OpenAI")
 
 	renderShot("capsule-listening-3line-scrolled-light", domain.AppSnapshot{
 		Settings: enLightAI,
@@ -227,7 +227,7 @@ func TestOverlayScreenshots(t *testing.T) {
 			AIModel:     "deepseek-chat",
 			STTModel:    "whisper-1",
 		},
-	}, capsuleWindowHeight, "DeepSeek Chat · DeepSeek")
+	}, capsuleTypewriterMaxHeight, "DeepSeek Chat · DeepSeek")
 
 	// 4. Transcribing (retaining PartialText)
 	renderShot("capsule-transcribing-dark", domain.AppSnapshot{
@@ -263,7 +263,7 @@ func TestOverlayScreenshots(t *testing.T) {
 		},
 	}, capsuleWindowHeight, "Skip polish")
 
-	// 5b. Polishing AI Streaming Output + 3-line rolling + Model Badge + Cursor (Dark & Light)
+	// 5b. Polishing AI Streaming Output + Typewriter Paper + Model Badge + Cursor (Dark & Light)
 	renderShot("capsule-polishing-stream-dark", domain.AppSnapshot{
 		Settings: zhDarkAI,
 		Capsule: domain.CapsuleState{
@@ -275,7 +275,7 @@ func TestOverlayScreenshots(t *testing.T) {
 			AIProvider:    "deepseek",
 			AIModel:       "deepseek-chat",
 		},
-	}, capsuleWindowHeight, "AI 润色")
+	}, capsuleTypewriterMaxHeight, "AI 润色")
 
 	renderShot("capsule-polishing-stream-light", domain.AppSnapshot{
 		Settings: zhLightAI,
@@ -288,7 +288,7 @@ func TestOverlayScreenshots(t *testing.T) {
 			AIProvider:    "deepseek",
 			AIModel:       "deepseek-chat",
 		},
-	}, capsuleWindowHeight, "AI 润色")
+	}, capsuleTypewriterMaxHeight, "AI 润色")
 
 	// 5c. Translating AI Streaming Output + Long Model Name Ellipsis (Dark & Light)
 	renderShot("capsule-translating-stream-dark", domain.AppSnapshot{
@@ -410,4 +410,213 @@ func TestOverlayScreenshots(t *testing.T) {
 			ReturnAppName: "Cursor",
 		},
 	}, capsuleCompactHeight, "Back to Cursor")
+}
+
+const typewriterScreenshotDir = "/tmp/mypeless-typewriter-shots"
+
+func TestTypewriterPaperScreenshots(t *testing.T) {
+	if err := os.MkdirAll(typewriterScreenshotDir, 0o755); err != nil {
+		t.Fatalf("create typewriter screenshot dir: %v", err)
+	}
+
+	saveShot := func(name string, tester *ui.Tester) {
+		t.Helper()
+		img := tester.Image()
+		b := img.Bounds()
+		if b.Dx() <= 0 || b.Dy() <= 0 {
+			t.Fatalf("%s: empty image bounds %v", name, b)
+		}
+		// Verify transparent window perimeter (no hard-clipped shadows or layout overflow).
+		var maxEdgeA uint8
+		for x := b.Min.X; x < b.Max.X; x++ {
+			maxEdgeA = max(maxEdgeA, img.RGBAAt(x, b.Min.Y).A, img.RGBAAt(x, b.Max.Y-1).A)
+		}
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			maxEdgeA = max(maxEdgeA, img.RGBAAt(b.Min.X, y).A, img.RGBAAt(b.Max.X-1, y).A)
+		}
+		if maxEdgeA > 4 {
+			t.Fatalf("%s: shadow or content clipped at window edge (maxEdgeA=%d > 4)", name, maxEdgeA)
+		}
+
+		path := filepath.Join(typewriterScreenshotDir, name+".png")
+		f, err := os.Create(path)
+		if err != nil {
+			t.Fatalf("%s: create png: %v", name, err)
+		}
+		if err := png.Encode(f, img); err != nil {
+			_ = f.Close()
+			t.Fatalf("%s: encode png: %v", name, err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("%s: close png: %v", name, err)
+		}
+	}
+
+	zhDark := domain.DefaultSettings()
+	zhDark.Language = domain.LanguageChinese
+	zhDark.Theme = domain.ThemeDark
+	zhDark.AutoPolish = true
+	zhDark.LiveCanvas = true
+	zhDark.HideCapsuleWhenIdle = false
+
+	zhLight := zhDark
+	zhLight.Theme = domain.ThemeLight
+
+	enLight := zhLight
+	enLight.Language = domain.LanguageEnglish
+
+	waveLevels := []float32{0.18, 0.34, 0.62, 0.88, 0.96, 0.70, 0.45, 0.82, 0.92, 0.64, 0.38, 0.76, 0.52, 0.30}
+
+	longCanvas := &domain.SubtitleCanvas{
+		SessionID:  "tw-shot-1",
+		Epoch:      1,
+		DocVersion: 12,
+		Segments: []domain.SubtitleSegment{
+			{
+				ID:          "s1",
+				DisplayText: "先同步一下今天的需求评审结论：我们为 Mypeless 的长段语音输入设计了「打字机纸页」悬浮窗。\n当口述不超过三行时，胶囊保持极简紧凑形态，不增加任何额外视觉负担。\n一旦内容超过三行，旧句子会像真实打字机的纸张一样，从底部三行滚筒区平滑送入上方纸页区。\n上方纸页区采用更柔和的纸张层级与 1.48 舒适行高，随着口述从下往上自然生长，窗口底部锚点始终稳稳固定。\n达到最大高度上限后，纸页区自动贴底滚动，也支持随时用滚轮向上翻阅前面已经产出的文字。\n如果用户发现前面某个词识别不准，点击纸页区就能直接原地修改，完全不会打断正在进行的录音。",
+				State:       domain.SegmentEdited,
+				Spans: []domain.CanvasSpan{
+					{Text: "先同步一下今天的需求评审结论：我们为 ", Kind: "text"},
+					{Text: "Mypeless", Kind: "term", Source: domain.TermSourceVocab},
+					{Text: " 的长段语音输入设计了「打字机纸页」悬浮窗。\n当口述不超过三行时，胶囊保持极简紧凑形态，不增加任何额外视觉负担。\n一旦内容超过三行，旧句子会像真实打字机的纸张一样，从底部三行滚筒区平滑送入上方纸页区。\n上方纸页区采用更柔和的纸张层级与 1.48 舒适行高，随着口述从下往上自然生长，窗口底部锚点始终稳稳固定。\n达到最大高度上限后，纸页区自动贴底滚动，也支持随时用滚轮向上翻阅前面已经产出的文字。\n如果用户发现前面某个词识别不准，点击纸页区就能直接原地修改，完全不会打断正在进行的录音。", Kind: "text"},
+				},
+			},
+			{
+				ID:          "s2",
+				DisplayText: "\n传给 Codex 和目标应用的始终是同一份连续统一的文稿，\n让你在连续说话两三分钟的时候，随时清楚如果现在立刻结束，\n最终会输出哪些完整且校准好的文字。",
+				State:       domain.SegmentListening,
+				Spans: []domain.CanvasSpan{
+					{Text: "\n传给 ", Kind: "text"},
+					{Text: "Codex", Kind: "term", Source: domain.TermSourceVocab},
+					{Text: " 和目标应用的始终是同一份连续统一的文稿，\n让你在连续说话两三分钟的时候，随时清楚如果现在立刻结束，\n最终会输出哪些完整且校准好的文字。", Kind: "raw"},
+				},
+			},
+		},
+		AgentStatus: domain.AgentCanvasStatus{
+			Busy:          false,
+			Driver:        "codex",
+			Model:         "gpt-6-luna",
+			TurnCount:     3,
+			ContextTokens: 1680,
+			CacheHitPct:   95,
+		},
+	}
+
+	// 1. Compact 3-line baseline (Dark) — zero paper sheet overhead.
+	compactSnap := domain.AppSnapshot{
+		Settings: zhDark,
+		Capsule: domain.CapsuleState{
+			Phase:       domain.CapsuleListening,
+			Mode:        domain.HotkeyPTT,
+			Levels:      waveLevels,
+			Duration:    12 * time.Second,
+			Language:    "zh-CN",
+			AudioSource: "local",
+			STTRoute:    "local",
+			STTModel:    "Apple Speech",
+			PartialText: "第一行短文本保持极简紧凑胶囊。\n第二行没有任何额外纸页高度。\n第三行结束后才平滑吐出纸页。",
+		},
+	}
+	_, compactH := desiredCapsuleSize(compactSnap.Capsule)
+	compactTester := ui.NewTesterWith(NewCapsuleView(newFakePaperController(compactSnap), &i18n.Translator{}), capsuleWindowWidth, float32(compactH), ui.TesterOptions{Dark: true})
+	waitUntil(t, compactTester, time.Second, func() bool { return compactTester.HasText("第三行结束后才平滑吐出纸页。") })
+	compactTester.Advance(120 * time.Millisecond)
+	saveShot("01-typewriter-compact-3line-dark", compactTester)
+	assertCleanReactivity(t, compactTester)
+
+	// 2. Expanded Typewriter Paper (Dark, Live Canvas)
+	darkPaperSnap := domain.AppSnapshot{
+		Settings: zhDark,
+		Capsule: domain.CapsuleState{
+			Phase:       domain.CapsuleListening,
+			Mode:        domain.HotkeyPTT,
+			Levels:      waveLevels,
+			Duration:    128 * time.Second,
+			Language:    "zh-CN",
+			AudioSource: "local",
+			STTRoute:    "local",
+			AIProvider:  "codex",
+			AIModel:     "gpt-6-luna",
+			Canvas:      longCanvas,
+		},
+	}
+	_, paperH := desiredCapsuleSize(darkPaperSnap.Capsule)
+	darkTester := ui.NewTesterWith(NewCapsuleView(newFakePaperController(darkPaperSnap), &i18n.Translator{}), capsuleWindowWidth, float32(paperH), ui.TesterOptions{Dark: true})
+	waitUntil(t, darkTester, time.Second, func() bool {
+		return darkTester.HasText("纸页 · 点击可编辑") && darkTester.HasText("最终会输出哪些完整且校准好的文字。")
+	})
+	darkTester.Advance(160 * time.Millisecond)
+	saveShot("02-typewriter-paper-dark", darkTester)
+	assertCleanReactivity(t, darkTester)
+
+	// 3. Expanded Typewriter Paper (Light, Live Canvas)
+	lightPaperSnap := darkPaperSnap
+	lightPaperSnap.Settings = zhLight
+	lightTester := ui.NewTesterWith(NewCapsuleView(newFakePaperController(lightPaperSnap), &i18n.Translator{}), capsuleWindowWidth, float32(paperH), ui.TesterOptions{Dark: false})
+	waitUntil(t, lightTester, time.Second, func() bool {
+		return lightTester.HasText("纸页 · 点击可编辑") && lightTester.HasText("最终会输出哪些完整且校准好的文字。")
+	})
+	lightTester.Advance(160 * time.Millisecond)
+	saveShot("03-typewriter-paper-light", lightTester)
+	assertCleanReactivity(t, lightTester)
+
+	// 4. Scrolled-up Typewriter Paper showing "↓ 回到底部" (Dark)
+	scrollRect, ok := darkTester.Find("编辑上文")
+	if !ok {
+		t.Fatalf("missing paper scroll view for scrolled screenshot")
+	}
+	darkTester.Scroll(ui.Point{X: scrollRect.X + scrollRect.W/2, Y: scrollRect.Y + scrollRect.H/2}, 0, -140)
+	darkTester.Frame()
+	waitUntil(t, darkTester, time.Second, func() bool { return darkTester.HasText("回到底部") })
+	darkTester.Advance(100 * time.Millisecond)
+	saveShot("04-typewriter-paper-scrolled-dark", darkTester)
+	assertCleanReactivity(t, darkTester)
+
+	// 5. Active Editing State (Dark)
+	editDarkTester := ui.NewTesterWith(NewCapsuleView(newFakePaperController(darkPaperSnap), &i18n.Translator{}), capsuleWindowWidth, float32(paperH), ui.TesterOptions{Dark: true})
+	waitUntil(t, editDarkTester, time.Second, func() bool { return editDarkTester.HasText("纸页 · 点击可编辑") })
+	if err := editDarkTester.Click("编辑上文"); err != nil {
+		t.Fatalf("enter dark edit mode: %v", err)
+	}
+	waitUntil(t, editDarkTester, time.Second, func() bool { return editDarkTester.HasText("编辑中 · 录音继续") && editDarkTester.HasText("完成") })
+	editDarkTester.Advance(120 * time.Millisecond)
+	saveShot("05-typewriter-paper-editing-dark", editDarkTester)
+	assertCleanReactivity(t, editDarkTester)
+
+	// 6. Active Editing State (Light)
+	editLightTester := ui.NewTesterWith(NewCapsuleView(newFakePaperController(lightPaperSnap), &i18n.Translator{}), capsuleWindowWidth, float32(paperH), ui.TesterOptions{Dark: false})
+	waitUntil(t, editLightTester, time.Second, func() bool { return editLightTester.HasText("纸页 · 点击可编辑") })
+	if err := editLightTester.Click("编辑上文"); err != nil {
+		t.Fatalf("enter light edit mode: %v", err)
+	}
+	waitUntil(t, editLightTester, time.Second, func() bool { return editLightTester.HasText("编辑中 · 录音继续") && editLightTester.HasText("完成") })
+	editLightTester.Advance(120 * time.Millisecond)
+	saveShot("06-typewriter-paper-editing-light", editLightTester)
+	assertCleanReactivity(t, editLightTester)
+
+	// 7. English Long Dictation (Light)
+	enPaperSnap := domain.AppSnapshot{
+		Settings: enLight,
+		Capsule: domain.CapsuleState{
+			Phase:       domain.CapsuleListening,
+			Mode:        domain.HotkeyPTT,
+			Levels:      waveLevels,
+			Duration:    94 * time.Second,
+			Language:    "en-US",
+			AudioSource: "local",
+			STTRoute:    "cloud",
+			AIProvider:  "openai",
+			AIModel:     "gpt-4o-mini",
+			PartialText: "During longer two- or three-minute voice dictations, seeing only three lines makes it hard to remember what you already said.\nWith the typewriter paper capsule, short dictations stay compact while longer paragraphs feed smoothly upward out of the bottom three-line live carriage.\nThe window stays firmly anchored at the bottom edge so your eyes never lose the live line.\nClick anywhere on the upper paper sheet to make quick inline edits while your microphone keeps recording.\nEverything stays one unified document when sent to your editor or coding agent.",
+		},
+	}
+	_, enPaperH := desiredCapsuleSize(enPaperSnap.Capsule)
+	enTester := ui.NewTesterWith(NewCapsuleView(newFakePaperController(enPaperSnap), &i18n.Translator{}), capsuleWindowWidth, float32(enPaperH), ui.TesterOptions{Dark: false})
+	waitUntil(t, enTester, time.Second, func() bool {
+		return enTester.HasText("Paper · Click to edit") && enTester.HasText("coding agent.")
+	})
+	enTester.Advance(140 * time.Millisecond)
+	saveShot("07-typewriter-paper-english-light", enTester)
+	assertCleanReactivity(t, enTester)
 }
