@@ -51,7 +51,7 @@ private final class CandidateChip: UIButton {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let vInset: CGFloat = bounds.height > 36 ? 5 : (bounds.height > 26 ? 2 : 1.5)
+        let vInset: CGFloat = bounds.height > 36 ? 5 : (bounds.height > 26 ? 3 : 1.5)
         pill.frame = bounds.insetBy(dx: 3, dy: vInset)
         textLabel.frame = bounds.insetBy(dx: 8, dy: 0)
     }
@@ -104,8 +104,17 @@ final class CandidateBar: UIView {
     private var lastSelected = ""
     private var lastRaw = ""
     private var lastLimit = false
+    private var showInlinePreedit = false
     private var showExpandButton = false
     private var isCompactLayout = false
+
+    private var showsPreeditStrip: Bool {
+        !isExpanded && isComposing && (showInlinePreedit || lastLimit)
+    }
+
+    private var showsCompositionLabel: Bool {
+        isExpanded || showsPreeditStrip
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -194,7 +203,7 @@ final class CandidateBar: UIView {
         isExpanded = expanded
         expandButton.accessibilityLabel = expanded ? "收起候选面板" : "展开候选面板"
         scrollClipView.isHidden = expanded
-        composition.isHidden = !isComposing && !expanded
+        composition.isHidden = !showsCompositionLabel
         refreshPreedit()
 
         let rotate = {
@@ -208,7 +217,7 @@ final class CandidateBar: UIView {
         setNeedsLayout()
     }
 
-    func show(_ session: PinyinSession, limit: Bool, expanded: Bool) {
+    func show(_ session: PinyinSession, limit: Bool, expanded: Bool, showInlinePreedit: Bool = false) {
         let genChanged = lastGeneration != session.generation
         lastGeneration = session.generation
         isComposing = session.composing
@@ -216,6 +225,7 @@ final class CandidateBar: UIView {
         lastSelected = session.selected
         lastRaw = session.raw
         lastLimit = limit
+        self.showInlinePreedit = showInlinePreedit
         let list = session.displayCandidates
         candidates = list
 
@@ -226,7 +236,7 @@ final class CandidateBar: UIView {
         let showBack = !isComposing && !isExpanded
         backButton.isHidden = !showBack
         backDivider.isHidden = !showBack
-        composition.isHidden = !isComposing && !isExpanded
+        composition.isHidden = !showsCompositionLabel
         scrollClipView.isHidden = isExpanded
         scrollView.alpha = isStale ? 0.72 : 1.0
 
@@ -285,7 +295,7 @@ final class CandidateBar: UIView {
     }
 
     private func refreshPreedit() {
-        guard isComposing || isExpanded else {
+        guard showsCompositionLabel else {
             composition.attributedText = nil
             return
         }
@@ -324,13 +334,15 @@ final class CandidateBar: UIView {
 
         // Measure total chip widths to determine overflow & expand button visibility
         let size: CGFloat = compact ? 15.5 : 17
+        let chipMinW: CGFloat = showsPreeditStrip ? 44 : 48
+        let chipPadW: CGFloat = showsPreeditStrip ? 24 : 28
         var chipWidths = [CGFloat]()
         chipWidths.reserveCapacity(candidates.count)
         var totalChipW: CGFloat = 0
         for (i, item) in candidates.enumerated() {
             let font = UIFont.systemFont(ofSize: size, weight: (isComposing && i == 0) ? .semibold : .regular)
             let textW = ceil((item.text as NSString).size(withAttributes: [.font: font]).width)
-            let w = max(44, textW + 24)
+            let w = max(chipMinW, textW + chipPadW)
             chipWidths.append(w)
             totalChipW += w
         }
@@ -357,18 +369,18 @@ final class CandidateBar: UIView {
         }
 
         let preeditY: CGFloat = compact ? 0.5 : 1
-        let preeditH: CGFloat = isComposing ? (compact ? 11.5 : 13) : 0
-        if isComposing {
+        let preeditH: CGFloat = showsPreeditStrip ? (compact ? 11.5 : 13) : 0
+        if showsPreeditStrip {
             composition.frame = CGRect(x: 10, y: preeditY, width: max(0, areaW - 14), height: preeditH)
         }
 
-        let rowY: CGFloat = isComposing ? (preeditY + preeditH) : 0
+        let rowY: CGFloat = showsPreeditStrip ? (preeditY + preeditH) : 0
         let rowH = max(0, height - rowY)
         scrollClipView.frame = CGRect(x: contentLeftX, y: rowY, width: areaW, height: rowH)
         scrollView.frame = scrollClipView.bounds
 
         var x: CGFloat = 0
-        let divH: CGFloat = isComposing ? (compact ? 12 : 15) : (compact ? 15 : 17)
+        let divH: CGFloat = showsPreeditStrip ? (compact ? 12 : 15) : (compact ? 15 : 17)
         let divY = (rowH - divH) / 2
         var divCount = 0
         for i in 0..<candidates.count {

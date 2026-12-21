@@ -1255,6 +1255,105 @@ fun main(args: Array<String>) {
     check(goldenMulti.decodeEnglish("gith", 42).first().text == "GitHub")
     check(goldenMulti.decodeEnglish("githbu", 42).first().text == "GitHub")
 
+    // Verify inline composing text lifecycle (setComposingText / atomic commitText / empty backspace / field switch)
+    run {
+        var committed = StringBuilder()
+        var composingSpan = ""
+        var finishCalls = 0
+        var activeDocId = 1
+        var crossDocWrites = 0
+        var composingActive = false
+        var lastComposingText = ""
+        var composingDocId = -1
+
+        fun setComposingText(text: String, expectedDoc: Int) {
+            if (expectedDoc != activeDocId) crossDocWrites++
+            composingSpan = text
+            composingActive = text.isNotEmpty()
+            lastComposingText = text
+            composingDocId = if (composingActive) expectedDoc else -1
+        }
+
+        fun commitText(text: String, expectedDoc: Int): Boolean {
+            if (expectedDoc != activeDocId) crossDocWrites++
+            // InputConnection.commitText atomically replaces composing span
+            composingSpan = ""
+            composingActive = false
+            lastComposingText = ""
+            composingDocId = -1
+            committed.append(text)
+            return true
+        }
+
+        fun clearComposing(erase: Boolean) {
+            if (!composingActive) {
+                lastComposingText = ""
+                composingDocId = -1
+                return
+            }
+            val targetDoc = composingDocId
+            composingActive = false
+            lastComposingText = ""
+            composingDocId = -1
+            if (erase && targetDoc == activeDocId) {
+                composingSpan = ""
+                finishCalls++
+            }
+        }
+
+        val s = PinyinSession(
+            commit = { text -> commitText(text, activeDocId) },
+            delete = { if (committed.isNotEmpty()) committed.deleteCharAt(committed.length - 1) },
+            enter = { committed.append('\n') },
+            overflow = {}
+        )
+
+        fun syncComposing() {
+            if (s.composing && !s.secure && !s.voice) {
+                val preedit = s.preview
+                if (!composingActive || lastComposingText != preedit || composingDocId != activeDocId) {
+                    setComposingText(preedit, activeDocId)
+                }
+            } else if (composingActive) {
+                clearComposing(erase = true)
+            }
+        }
+
+        for (c in "nihao") {
+            s.type(c.toString())
+            syncComposing()
+        }
+        s.accept(s.generation, plain.decode(s.raw, s.generation, s.previous))
+        check(composingActive && composingSpan == "nihao" && committed.isEmpty())
+
+        // Partial candidate pick updates inline composing span to "你hao"
+        val partial = s.allChoices.first { it.text == "你" && it.consumed == 2 }
+        check(s.choose(partial))
+        syncComposing()
+        check(composingActive && composingSpan == "你hao" && committed.isEmpty())
+
+        // Backspace undoes partial pick and then empties composing span cleanly
+        s.backspace(); syncComposing()
+        check(composingActive && composingSpan == "nihao")
+        repeat(5) { s.backspace(); syncComposing() }
+        check(!composingActive && composingSpan.isEmpty() && finishCalls == 1 && committed.isEmpty())
+
+        // Commit replaces composing span atomically (zero double-write)
+        for (c in "nihao") { s.type(c.toString()); syncComposing() }
+        s.accept(s.generation, plain.decode(s.raw, s.generation, s.previous))
+        s.type(" ")
+        syncComposing()
+        check(!composingActive && composingSpan.isEmpty() && committed.toString() == "你好")
+
+        // Switching input field resets local tracking without polluting the new field
+        for (c in "beij") { s.type(c.toString()); syncComposing() }
+        check(composingActive && composingSpan == "beij")
+        activeDocId = 2
+        clearComposing(erase = false)
+        s.reset()
+        check(!composingActive && lastComposingText.isEmpty() && crossDocWrites == 0)
+    }
+
     if (args.size > 1) {
         val target = File(args[1])
         if (target.isDirectory) {

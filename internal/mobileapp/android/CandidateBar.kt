@@ -162,17 +162,18 @@ internal class CandidateBar(
     ) {
         drawerBtn.visibility = if (showLeftDrawerBtn) VISIBLE else GONE
         leftDivider.visibility = if (showLeftDrawerBtn) VISIBLE else GONE
-        preview.text = previewText
-        preview.visibility = if (composing && showPreeditRow && previewText.isNotEmpty()) VISIBLE else GONE
+        val showPreedit = composing && showPreeditRow && previewText.isNotEmpty()
+        preview.text = if (showPreedit) previewText else ""
+        preview.visibility = if (showPreedit) VISIBLE else GONE
 
-        val renderKey = "$scrollResetKey|${items.size}|${items.firstOrNull()?.text.orEmpty()}|$composing|$isEnglishMode"
+        val renderKey = "$scrollResetKey|${items.size}|${items.firstOrNull()?.text.orEmpty()}|$composing|$isEnglishMode|$showPreedit"
         if (renderKey != lastRenderedKey) {
             lastRenderedKey = renderKey
             strip.removeAllViews()
-            val minW = keyboard.dp(44)
-            val hPad = keyboard.dp(12)
-            val vInset = if (preview.visibility == VISIBLE) 2f else 5f
-            val divHeight = keyboard.dp(if (preview.visibility == VISIBLE) 13 else 16)
+            val minW = keyboard.dp(if (showPreedit) 44 else 48)
+            val hPad = keyboard.dp(if (showPreedit) 12 else 14)
+            val vInset = if (showPreedit) 2f else 5f
+            val divHeight = keyboard.dp(if (showPreedit) 13 else 16)
 
             items.forEachIndexed { idx, item ->
                 if (idx > 0) {
@@ -186,13 +187,13 @@ internal class CandidateBar(
                 cell.text = item.text
                 cell.minWidth = minW
                 cell.textSize = when {
-                    preview.visibility == VISIBLE -> if (item.text.length > 5) 14f else 15.5f
+                    showPreedit -> if (item.text.length > 5) 14f else 15.5f
                     item.text.length > 6 -> 15f
                     else -> 17f
                 }
                 cell.typeface = if (isPrimary) keyboard.mediumTypeface else Typeface.DEFAULT
                 cell.setTextColor(if (isPrimary) keyboard.accentText else keyboard.ink)
-                val bgKey = if (isPrimary) "P:$vInset" else "N:$vInset"
+                val bgKey = if (isPrimary) "P:$vInset:$hPad" else "N:$vInset:$hPad"
                 if (cell.tag != bgKey) {
                     cell.tag = bgKey
                     cell.background = if (isPrimary) {

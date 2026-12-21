@@ -407,6 +407,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var document: UUID?
     private var hadAccess = false
     private var selfEditUntil: TimeInterval = 0
+    private var markedTextActive = false
+    private var lastMarkedText = ""
     private var queued = [PinyinSession.Event]()
     private var showingVoice = false
     private var drawerOpen = false
@@ -1129,6 +1131,47 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         expandedFetched = false
     }
 
+    private func resetMarkedTextTracking() {
+        markedTextActive = false
+        lastMarkedText = ""
+    }
+
+    private func syncMarkedText() {
+        if session.composing && !secure && !showingVoice && session.enabled {
+            let preedit = session.preedit
+            guard !preedit.isEmpty else {
+                clearMarkedText(commit: false)
+                return
+            }
+            if !markedTextActive || lastMarkedText != preedit {
+                selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.22
+                let cursor = (preedit as NSString).length
+                textDocumentProxy.setMarkedText(preedit, selectedRange: NSRange(location: cursor, length: 0))
+                markedTextActive = true
+                lastMarkedText = preedit
+            }
+        } else if markedTextActive {
+            clearMarkedText(commit: false)
+        }
+    }
+
+    private func clearMarkedText(commit: Bool) {
+        guard markedTextActive else {
+            lastMarkedText = ""
+            return
+        }
+        let text = lastMarkedText
+        markedTextActive = false
+        lastMarkedText = ""
+        guard sameDocument else { return }
+        selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.22
+        textDocumentProxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
+        textDocumentProxy.unmarkText()
+        if commit && !text.isEmpty {
+            textDocumentProxy.insertText(text)
+        }
+    }
+
     private func applyFieldProfile(forceReset: Bool) {
         let next = InputFieldProfile(proxy: textDocumentProxy)
         let profileChanged = next != fieldProfile
@@ -1157,8 +1200,13 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
     }
 
-    private func resetTyping(newField: Bool = false) {
+    private func resetTyping(newField: Bool = false, clearProxyMarkedText: Bool = true) {
         cancelTyping()
+        if clearProxyMarkedText && !newField {
+            clearMarkedText(commit: false)
+        } else {
+            resetMarkedTextTracking()
+        }
         if candidateExpanded { setCandidateExpanded(false, animated: false) }
         _ = session.send(.reset)
         session.setSecure(secure)
@@ -1265,16 +1313,24 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         for action in actions {
             switch action {
             case .insert(let text):
+                if markedTextActive {
+                    clearMarkedText(commit: false)
+                }
+                selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.22
                 textDocumentProxy.insertText(text)
                 mutatedProxy = true
             case .delete:
+                if markedTextActive {
+                    clearMarkedText(commit: false)
+                }
                 textDocumentProxy.deleteBackward()
                 mutatedProxy = true
             case .limit: break
             }
         }
+        syncMarkedText()
         if mutatedProxy {
-            selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.14
+            selfEditUntil = max(selfEditUntil, ProcessInfo.processInfo.systemUptime + 0.22)
         }
         rememberDocument()
         lastLimitHit = actions.contains(.limit)
@@ -1324,15 +1380,16 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let latestProfile = InputFieldProfile(proxy: textDocumentProxy)
         if !sameDocument {
             if showingVoice { reject() }
-            resetTyping(newField: true)
+            resetTyping(newField: true, clearProxyMarkedText: false)
             scheduleDeferredClipboardProbe(appearGeneration: appearGeneration)
         } else if latestProfile != fieldProfile && !session.composing && queued.isEmpty {
             if showingVoice { reject() }
-            resetTyping(newField: true)
+            resetTyping(newField: true, clearProxyMarkedText: false)
             scheduleDeferredClipboardProbe(appearGeneration: appearGeneration)
-        } else if now > selfEditUntil && (session.composing || !session.previous.isEmpty || candidateExpanded) {
-            // External tap / cursor reposition in the host field
-            resetTyping(newField: false)
+        } else if now > selfEditUntil && (session.composing || !session.previous.isEmpty || candidateExpanded || markedTextActive) {
+            // External tap / cursor reposition in the host field.
+            // Host app has usually already unmarked the text; only reset local state without deleting host text.
+            resetTyping(newField: false, clearProxyMarkedText: false)
         }
         guard phase == .idle, !showingVoice else { return }
         if initialClipboardProbeArmed && now > selfEditUntil && !session.composing && queued.isEmpty && !secure && hasFullAccess {
@@ -1531,12 +1588,19 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         topStrip.setMode(.idle)
     }
 
+    override func advanceToNextInputMode() {
+        if markedTextActive {
+            clearMarkedText(commit: false)
+        }
+        super.advanceToNextInputMode()
+    }
+
     private func switchToSystemKeyboardForAutofill() {
         guard visible, !secure else { return }
         UIDevice.current.playInputClick()
         UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.55)
         grid.suspend()
-        if session.composing { _ = session.send(.reset) }
+        resetTyping()
         advanceToNextInputMode()
     }
 
@@ -1772,8 +1836,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         guard visible, !secure, !text.isEmpty else { return }
         if drawerOpen { setDrawerOpen(false) }
         if candidateExpanded { setCandidateExpanded(false) }
+        if markedTextActive { clearMarkedText(commit: false) }
         if session.composing { _ = session.send(.reset) }
-        selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.14
+        selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.22
         textDocumentProxy.insertText(text)
         UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
         rememberDocument()
@@ -1786,8 +1851,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private func insertPastedText(_ text: String) {
         if drawerOpen { setDrawerOpen(false) }
         if candidateExpanded { setCandidateExpanded(false) }
+        if markedTextActive { clearMarkedText(commit: false) }
         if session.composing { _ = session.send(.reset) }
-        selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.14
+        selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.22
         textDocumentProxy.insertText(text)
         UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
         let latestCount = UIPasteboard.general.changeCount
@@ -2172,13 +2238,20 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     private func prepareVoice() -> Bool {
         guard !secure, visible, view.window != nil else { return false }
-        if !sameDocument { resetTyping(); return false }
+        if !sameDocument { resetTyping(newField: true, clearProxyMarkedText: false); return false }
         guard queued.isEmpty else { return false }
         let proxy = textDocumentProxy
         guard session.beginVoice(commit: { text in
+            if self.markedTextActive {
+                self.clearMarkedText(commit: false)
+            }
+            self.selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.22
             proxy.insertText(text)
             return true
         }) else { return false }
+        if markedTextActive {
+            clearMarkedText(commit: false)
+        }
         cancelTyping()
         if candidateExpanded { setCandidateExpanded(false, animated: false) }
         if drawerOpen { setDrawerOpen(false) }

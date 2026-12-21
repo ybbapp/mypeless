@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
 import android.util.Size
@@ -43,6 +44,7 @@ class MypelessIME : InputMethodService() {
         private const val CLIP_TTL_MS = 5 * 60 * 1000L
         private const val CLIP_MAX_CHARS = 65536
         private const val EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
+        private const val SELF_COMPOSING_GUARD_MS = 220L
     }
 
     internal val input: PinyinInput = PinyinInput(this) {
@@ -94,6 +96,12 @@ class MypelessIME : InputMethodService() {
 
     // Current input field classification (recomputed per EditorInfo, never mutating preferChinese)
     private var currentProfile: InputFieldProfile = InputFieldProfile.classify(0)
+
+    // Inline composing text tracking & onUpdateSelection self-edit protection
+    private var composingActive = false
+    private var lastComposingText = ""
+    private var composingConnection: InputConnection? = null
+    private var selfComposingUntilMs = 0L
 
     // Android 11+ (API 30+) Inline Autofill state with monotonic generation guard
     private var inlineSessionId = 0L
@@ -233,6 +241,8 @@ class MypelessIME : InputMethodService() {
 
     override fun onStartInput(info: EditorInfo, restarting: Boolean) {
         super.onStartInput(info, restarting)
+        // Switching to a new input field: reset local composing flags only, never pollute the new editor.
+        resetComposingTracking()
         clearSession()
         inlineSessionId++
         clearInlineSuggestions(refresh = false)
@@ -325,7 +335,25 @@ class MypelessIME : InputMethodService() {
         candidatesEnd: Int
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
-        input.selection(newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        val now = SystemClock.uptimeMillis()
+        val matchesActiveComposing = composingActive &&
+            newSelStart == newSelEnd &&
+            candidatesStart >= 0 &&
+            candidatesEnd == newSelEnd &&
+            (candidatesEnd - candidatesStart) == lastComposingText.length
+        val isSelfComposingGuard = composingActive &&
+            newSelStart == newSelEnd &&
+            (now <= selfComposingUntilMs || matchesActiveComposing)
+
+        if (!isSelfComposingGuard) {
+            if (composingActive) {
+                // External tap / cursor reposition after self-edit window:
+                // reset local tracking and composing session without deleting host text.
+                resetComposingTracking()
+                input.cancel(erase = false)
+            }
+            input.selection(newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+        }
         if (::keyboard.isInitialized && !keyboard.isTrackpadActive) {
             if (candidateExpanded && !input.session.composing) {
                 setCandidateExpanded(false)
@@ -338,6 +366,7 @@ class MypelessIME : InputMethodService() {
 
     override fun onFinishInput() {
         clearInlineSuggestions(refresh = false)
+        clearComposingText(erase = true)
         input.finish()
         clearSession()
         super.onFinishInput()
@@ -373,6 +402,7 @@ class MypelessIME : InputMethodService() {
     override fun onFinishInputView(finishingInput: Boolean) {
         scan++
         clearInlineSuggestions(refresh = false)
+        clearComposingText(erase = true)
         input.cancel()
         clearSession()
         candidateExpanded = false
@@ -603,6 +633,7 @@ class MypelessIME : InputMethodService() {
         if (!textToPaste.isNullOrEmpty()) {
             input.settle {
                 currentInputConnection?.commitText(textToPaste, 1)
+                resetComposingTracking()
                 refreshTopStrip()
             }
         } else {
@@ -627,6 +658,7 @@ class MypelessIME : InputMethodService() {
         if (!urlToPaste.isNullOrEmpty()) {
             input.settle {
                 currentInputConnection?.commitText(urlToPaste, 1)
+                resetComposingTracking()
                 refreshTopStrip()
             }
         } else {
@@ -652,6 +684,7 @@ class MypelessIME : InputMethodService() {
             val ic = currentInputConnection
             if (!text.isNullOrEmpty() && ic != null) {
                 ic.commitText(text, 1)
+                resetComposingTracking()
             } else {
                 ic?.performContextMenuAction(android.R.id.paste)
             }
@@ -771,6 +804,7 @@ class MypelessIME : InputMethodService() {
     }
 
     internal fun showSystemImePicker() {
+        clearComposingText(erase = true)
         input.cancel()
         val imm = getSystemService(InputMethodManager::class.java)
         if (imm != null) {
@@ -813,7 +847,65 @@ class MypelessIME : InputMethodService() {
         return !prev.isNullOrBlank()
     }
 
+    private fun resetComposingTracking() {
+        composingActive = false
+        lastComposingText = ""
+        composingConnection = null
+        selfComposingUntilMs = 0L
+    }
+
+    private fun syncComposingText() {
+        val session = input.session
+        val ic = currentInputConnection
+        if (session.composing && !session.secure && !voiceVisible && !input.isBarOnly && ic != null) {
+            val preedit = session.preview
+            if (preedit.isEmpty()) {
+                clearComposingText(erase = true)
+                return
+            }
+            if (!composingActive || lastComposingText != preedit || composingConnection !== ic) {
+                selfComposingUntilMs = SystemClock.uptimeMillis() + SELF_COMPOSING_GUARD_MS
+                val applied = runCatching { ic.setComposingText(preedit, 1) }.getOrDefault(false)
+                if (applied) {
+                    composingActive = true
+                    lastComposingText = preedit
+                    composingConnection = ic
+                } else {
+                    resetComposingTracking()
+                }
+            }
+        } else if (composingActive) {
+            // Composing ended via commitText (atomic span replacement) or PinyinInput clearSpan/cancel:
+            // synchronize local tracking state cleanly.
+            composingActive = false
+            lastComposingText = ""
+            composingConnection = null
+        }
+    }
+
+    private fun clearComposingText(erase: Boolean) {
+        if (!composingActive) {
+            lastComposingText = ""
+            composingConnection = null
+            return
+        }
+        val targetConnection = composingConnection
+        composingActive = false
+        lastComposingText = ""
+        composingConnection = null
+        if (!erase) return
+        val ic = currentInputConnection
+        if (ic != null && ic === targetConnection) {
+            selfComposingUntilMs = SystemClock.uptimeMillis() + SELF_COMPOSING_GUARD_MS
+            runCatching {
+                ic.setComposingText("", 1)
+                ic.finishComposingText()
+            }
+        }
+    }
+
     private fun syncCandidateAndTopStrip() {
+        syncComposingText()
         val session = input.session
         // Clear stale inline autofill views immediately once Chinese pinyin composing begins
         if (session.composing && inlineViews.isNotEmpty()) {
@@ -903,7 +995,7 @@ class MypelessIME : InputMethodService() {
                 items = session.allChoices,
                 composing = true,
                 previewText = session.preview,
-                barOnly = input.isBarOnly,
+                barOnly = input.isBarOnly && !composingActive,
                 showLeftDrawerBtn = false,
                 scrollResetKey = "zh:${session.generation}",
                 isEnglishMode = false,
@@ -1192,6 +1284,8 @@ class MypelessIME : InputMethodService() {
                         badgeFill = tileSlateBg,
                         addStartMargin = addStartMargin
                     ) {
+                        clearComposingText(erase = true)
+                        input.cancel()
                         requestHideSelf(0)
                     }
                 }
@@ -1292,6 +1386,7 @@ class MypelessIME : InputMethodService() {
                     returnToTyping()
                     input.settle {
                         currentInputConnection?.commitText(mixedUrl, 1)
+                        resetComposingTracking()
                         refreshTopStrip()
                     }
                 }
@@ -1551,6 +1646,7 @@ class MypelessIME : InputMethodService() {
                 if (delete) connection.commitText(before, 1)
                 return voice("当前应用不支持插入")
             }
+            resetComposingTracking()
         } finally {
             connection.endBatchEdit()
         }
