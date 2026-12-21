@@ -188,9 +188,9 @@ func TestOmniStreamDualChannelAndEarlyPieces(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	tr, err := session.Finish(context.Background())
-	if err != nil {
-		t.Fatalf("Finish: %v", err)
+	tr, incremental, err := session.(domain.IncrementalStreamingSTTSession).FinishIncremental(context.Background())
+	if err != nil || !incremental {
+		t.Fatalf("incremental=%v, err=%v", incremental, err)
 	}
 	if tr.Text != "第一段第二段" {
 		t.Fatalf("joined text = %q, want %q", tr.Text, "第一段第二段")

@@ -11,7 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
+
 	"testing"
 	"time"
 
@@ -109,7 +109,11 @@ func TestOmniManagerLifecycleCrashRecoveryAndShutdown(t *testing.T) {
 
 	// Simulate unexpected mid-flight SIGKILL crash and verify telemetry + single-flight recovery.
 	firstPID := ep.PID
-	if err := signalOSProcess(firstPID, syscall.SIGKILL); err != nil {
+	proc, err := os.FindProcess(firstPID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := proc.Kill(); err != nil {
 		t.Fatalf("kill -9 fake server: %v", err)
 	}
 

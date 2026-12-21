@@ -105,7 +105,6 @@ type desktopSetup struct {
 	ctrl       *pipeline.Controller
 	store      *storage.SQLiteStore
 	secrets    domain.SecretStore
-	manager    *stt.OMLXManager
 	executable string
 	mu         sync.Mutex
 	scenes     []string
@@ -134,9 +133,6 @@ func (d *desktopSetup) snapshot() domain.SetupSnapshot {
 	inv := stt.LocalInventory{Models: d.models}
 	ids := d.scenes
 	d.mu.Unlock()
-	if healthy, models, known := d.manager.VerifiedOMLX(); known {
-		inv.MergeVerifiedModels(healthy, models)
-	}
 	base := domain.SetupSnapshot{Settings: app.Settings, SceneIDs: ids, ModelCapabilities: map[string]string{}}
 	for _, m := range inv.Models {
 		base.ModelCapabilities[m.ID] = m.Capability

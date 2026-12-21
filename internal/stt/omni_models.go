@@ -255,3 +255,8 @@ func (s OmniModelSpec) buildContextBias(hints []string) omniContextBias {
 		terms:   terms,
 	}
 }
+
+func TranscriptShrank(longest int, text string) bool {
+	return longest >= 48 && utf8.RuneCountInString(text)*3 < longest*2
+}
+func RecommendedOmniModelForHost() string { return RecommendOmniModel(detectTotalRAMBytes(), nil) }

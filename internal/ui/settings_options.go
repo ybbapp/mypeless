@@ -200,7 +200,7 @@ func translationLanguageOptions(uiLang domain.Language) []selectOption {
 func sttDefaultModel(p domain.STTProvider) string { return domain.DefaultSTTModel(p) }
 
 func sttModelOptions(p domain.STTProvider) []selectOption {
-	if p == domain.STTOMLX || p == domain.STTSGLangOmni {
+	if p == domain.STTSGLangOmni {
 		return nil
 	} // Local model pickers use dedicated model cards.
 	var opts []selectOption
@@ -229,7 +229,7 @@ func isDefaultSTTModel(model string) bool {
 	if trimmed == "" {
 		return true
 	}
-	for _, p := range []domain.STTProvider{domain.STTSGLangOmni, domain.STTOMLX} {
+	for _, p := range []domain.STTProvider{domain.STTSGLangOmni} {
 		for _, rec := range domain.STTModelPresets(p) {
 			if strings.EqualFold(rec, trimmed) {
 				return true
@@ -250,6 +250,13 @@ func isDefaultSTTModel(model string) bool {
 // users do not need to manually fill technical parameters.
 func applySTTProviderDefaults(cfg *domain.STTConfig, next domain.STTProvider, uiLang domain.Language) {
 	prev := cfg.Provider
+	if prev != next && cfg.ProviderID != "" {
+		cfg.ProviderID = ""
+		cfg.ProviderOptions = domain.ProviderOptions{}
+		cfg.BaseURL = ""
+		cfg.CredentialKey = ""
+		cfg.Model = ""
+	}
 	cfg.Provider = next
 	if next == domain.STTAppleSpeech {
 		cfg.Language = normalizeAppleSpeechLocale(cfg.Language, uiLang)
@@ -283,9 +290,6 @@ func applySTTProviderDefaults(cfg *domain.STTConfig, next domain.STTProvider, ui
 		// Clear BaseURL when switching away from another provider's default URL.
 		cfg.BaseURL = ""
 	}
-	if next == domain.STTOMLX && strings.TrimSpace(cfg.OMLXMode) == "" {
-		cfg.OMLXMode = "managed"
-	}
 	if next == domain.STTAliyun && strings.TrimSpace(cfg.Region) == "" {
 		cfg.Region = "cn-beijing"
 	}
@@ -314,7 +318,6 @@ func llmProviderPresets(uiLang domain.Language) []llmPreset {
 		return llmPreset{ID: id, Label: label, BaseURL: cfg.BaseURL, Model: cfg.Model}
 	}
 	return []llmPreset{
-		preset("omlx", trBi(uiLang, "oMLX (Local AI)", "oMLX（本地 AI）")),
 		preset("openai", "OpenAI"), preset("deepseek", "DeepSeek"),
 		preset("groq", "Groq"), preset("openrouter", "OpenRouter"),
 		preset("ollama", trBi(uiLang, "Ollama (Local)", "Ollama（本地免密钥）")),
@@ -336,7 +339,7 @@ func llmPresetNeedsBaseURL(presetID string) bool {
 }
 
 func llmPresetNeedsAPIKey(presetID string) bool {
-	return presetID != "omlx" && !strings.EqualFold(strings.TrimSpace(presetID), string(domain.LLMCodex))
+	return !strings.EqualFold(strings.TrimSpace(presetID), string(domain.LLMCodex))
 }
 
 func detectLLMPresetID(baseURL string, uiLang domain.Language) string {
@@ -355,9 +358,6 @@ func detectLLMPresetIDForConfig(cfg domain.LLMConfig, uiLang domain.Language) st
 		return string(domain.LLMCodex)
 	}
 	prov := strings.ToLower(strings.TrimSpace(cfg.Provider))
-	if prov == "omlx" {
-		return "omlx"
-	}
 	if strings.TrimSpace(cfg.BaseURL) != "" {
 		return detectLLMPresetID(cfg.BaseURL, uiLang)
 	}

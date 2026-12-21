@@ -25,9 +25,9 @@ func renderLocalSTTRecommendationCallout(s *appState, lang domain.Language, onSw
 		})
 	}
 	mygoui.Column().Style(style.Gap(4)).Children(func() {
-		omlxRow(func() {
+		omniRow(func() {
 			mygoui.Column().Style(style.Grow(1), style.Width(0), style.Gap(2)).Children(func() {
-				omlxRow(func() {
+				omniRow(func() {
 					mygoui.Text(t(s.tr, lang, "settings.omni.recommendTitle")).Style(style.FontSize(13), style.FontWeight(style.Semibold))
 					reactiveStatusBadge(func() string {
 						if hasReused.Get() {
@@ -424,7 +424,7 @@ func renderOmniEngineCard(s *appState, lang domain.Language) {
 
 	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
 		// Header: Title + lifecycle status badge
-		omlxRow(func() {
+		omniRow(func() {
 			mygoui.Text(t(s.tr, lang, "settings.omni.engineTitle")).Style(sectionTitleStyle)
 
 			reactiveStatusBadge(func() string {
@@ -494,7 +494,7 @@ func renderOmniEngineCard(s *appState, lang domain.Language) {
 			}
 		})
 
-		omlxRow(func() {
+		omniRow(func() {
 			mygoui.Text(t(s.tr, lang, "settings.omni.modelSection")).Style(style.FontSize(13), style.FontWeight(style.Semibold))
 			mygoui.Select(langSel, optionLabels(langOpts)).Label(t(s.tr, lang, "settings.sttLanguage"))
 		}, style.Justify(style.SpaceBetween), style.Wrap(true))
@@ -504,7 +504,7 @@ func renderOmniEngineCard(s *appState, lang domain.Language) {
 		mygoui.Divider()
 
 		// Bottom bar: Advanced toggle + Test Connection
-		omlxRow(func() {
+		omniRow(func() {
 			mygoui.Button(func() string {
 				if p.advancedOpen.Get() {
 					return t(s.tr, lang, "settings.omni.advancedHide")
@@ -514,7 +514,7 @@ func renderOmniEngineCard(s *appState, lang domain.Language) {
 				p.advancedOpen.Set(!p.advancedOpen.Peek())
 			})
 
-			omlxRow(func() {
+			omniRow(func() {
 				mygoui.Show(func() bool { return p.testMsg.Get() != "" }, func() {
 					reactiveStatusBadge(p.testMsg.Get, func() badgeTone {
 						if p.testOk.Get() {
@@ -538,8 +538,8 @@ func renderOmniEngineCard(s *appState, lang domain.Language) {
 }
 
 func (p *omniPanelController) renderProgressStrip() {
-	mygoui.Column().Style(omlxAccentBox(10, 12), style.Gap(6)).Children(func() {
-		omlxRow(func() {
+	mygoui.Column().Style(omniAccentBox(10, 12), style.Gap(6)).Children(func() {
+		omniRow(func() {
 			mygoui.Text(func() string {
 				return omniProgressStageLabel(p.s.tr, p.lang, p.getInst().Progress.Stage)
 			}).Style(style.FontSize(13), style.FontWeight(style.Semibold))
@@ -593,7 +593,7 @@ func (p *omniPanelController) renderErrorStrip(st stt.OmniStatus) {
 				return style.TextColor(TokensFor(mygoui.Current().Theme().Dark).TextMuted)
 			}))
 		}
-		omlxRow(func() {
+		omniRow(func() {
 			mygoui.PrimaryButton(t(p.s.tr, p.lang, "settings.omni.restartService")).
 				Label(t(p.s.tr, p.lang, "settings.omni.restartService")).
 				Disabled(func() bool { return p.s.opts.Omni == nil || p.actionBusy.Get() != "" }).
@@ -622,7 +622,7 @@ func (p *omniPanelController) renderSimpleErrorStrip(errText, logPath string) {
 			fg, _ := toneColors(mygoui.Current().Theme().Dark, toneDanger)
 			return style.TextColor(fg)
 		}))
-		omlxRow(func() {
+		omniRow(func() {
 			mygoui.Button(t(p.s.tr, p.lang, "common.retry")).
 				OnClick(func() {
 					activeID := p.activeModelID(p.s.settingsDraft.Peek().STT, p.peekInst())
@@ -654,8 +654,8 @@ func (p *omniPanelController) renderInstallStrip(inst stt.OmniInstallerSnapshot,
 		hint = t(p.s.tr, p.lang, "settings.omni.installModelOnlyHint")
 	}
 
-	mygoui.Column().Style(omlxAccentBox(10, 12), style.Gap(8)).Children(func() {
-		omlxRow(func() {
+	mygoui.Column().Style(omniAccentBox(10, 12), style.Gap(8)).Children(func() {
+		omniRow(func() {
 			mygoui.Column().Style(style.Grow(1), style.Width(0), style.Gap(3)).Children(func() {
 				mygoui.Text(title).Style(style.FontSize(13), style.FontWeight(style.Semibold))
 				mygoui.Text(hint).Style(mutedTextStyle)
@@ -739,7 +739,7 @@ func (p *omniPanelController) renderModelCards() {
 						})
 					}
 					left.Children(func() {
-						omlxRow(func() {
+						omniRow(func() {
 							mygoui.Text(name).Style(style.FontSize(13), style.FontWeight(style.Semibold))
 							if item.Recommended {
 								statusBadge(t(p.s.tr, p.lang, "settings.omni.recommendBadge"), toneAccent)
@@ -805,20 +805,20 @@ func (p *omniPanelController) renderAdvancedSettings() {
 			return style.Background(TokensFor(mygoui.Current().Theme().Dark).CardSubtleBg)
 		}),
 	).Children(func() {
-		omlxRow(func() {
+		omniRow(func() {
 			mygoui.Text(t(p.s.tr, p.lang, "settings.omni.idleLabel")).Style(smallLabelStyle, style.Width(116))
 			mygoui.Select(p.idleSelSig, optionLabels(idleOpts)).Label(t(p.s.tr, p.lang, "settings.omni.idleLabel")).Style(style.Grow(1))
 		}, style.Justify(style.SpaceBetween), style.Wrap(true))
 
-		omlxRow(func() {
+		omniRow(func() {
 			mygoui.Text(t(p.s.tr, p.lang, "settings.omni.mirrorLabel")).Style(smallLabelStyle, style.Width(116))
 			mygoui.Select(p.mirrorSelSig, optionLabels(mirrorOpts)).Label(t(p.s.tr, p.lang, "settings.omni.mirrorLabel")).Style(style.Grow(1))
 		}, style.Justify(style.SpaceBetween), style.Wrap(true))
 
 		mygoui.Divider()
 
-		omlxRow(func() {
-			omlxRow(func() {
+		omniRow(func() {
+			omniRow(func() {
 				mygoui.Button(t(p.s.tr, p.lang, "settings.omni.restartService")).
 					Label(t(p.s.tr, p.lang, "settings.omni.restartService")).
 					Disabled(func() bool { return p.s.opts.Omni == nil || p.actionBusy.Get() != "" || !p.getInst().RuntimeInstalled }).
@@ -1038,4 +1038,16 @@ func formatOmniBytes(n int64) string {
 	default:
 		return fmt.Sprintf("%d B", n)
 	}
+}
+
+func omniRow(fn func(), attrs ...style.Attr) {
+	base := []style.Attr{style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)}
+	mygoui.Row().Style(append(base, attrs...)...).Children(fn)
+}
+
+func omniAccentBox(padV, padH float32) style.Attr {
+	return style.Of(style.Padding(padV, padH), style.Radius(8), style.BorderWidth(1), style.Dynamic(func() style.Attr {
+		tk := TokensFor(mygoui.Current().Theme().Dark)
+		return style.Of(style.Background(tk.AccentSoft), style.BorderColor(tk.Accent.Alpha(0.28)))
+	}))
 }

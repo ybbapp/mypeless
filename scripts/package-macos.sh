@@ -205,7 +205,7 @@ if [[ "$CHANNEL" == beta ]]; then
         MYGO_LDFLAGS="-X $pkg.Channel=beta -X $pkg.StreamURL=https://mypeless-beta.ybbapp.com"
         MYGO_LDFLAGS+=" -X $pkg.BundleID=$bundle_id -X '$pkg.AppName=$app_name'"
         MYGO_LDFLAGS+=" -X '$pkg.DataDirName=$app_name' -X $pkg.ProfileDirName=.mypeless-beta"
-        export MYGO_LDFLAGS="${MYGO_LDFLAGS} -X $pkg.OMLXDefaultPort=18766"
+        export MYGO_LDFLAGS
         go tool mygo build -sign "$sign_identity"
     )
     built="$beta_dir/build/darwin-$arch/$app_name.app"

@@ -17,7 +17,6 @@ import (
 	"time"
 
 	mygoui "github.com/egoist/mygo/ui"
-	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/cli"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
@@ -427,15 +426,10 @@ func TestSetupOnlineNativeReview(t *testing.T) {
 			server, err := cli.Listen(path)
 			mustSucceed(t, err)
 			t.Cleanup(server.Close)
-			d := &desktopSetup{ctrl: app.ctrl, store: app.store, secrets: app.secrets, manager: stt.NewOMLXManager(app.secrets), executable: "/Applications/Mypeless.app/Contents/MacOS/Mypeless"}
-			wantLogPath := filepath.Join(buildinfo.DefaultOMLXDir(home), "logs", "mypeless-managed.log")
-			if got := d.manager.ManagedLogPath(); got != wantLogPath {
-				t.Fatalf("ManagedLogPath() = %q, want %q", got, wantLogPath)
-			}
-			t.Cleanup(d.manager.Close)
+			d := &desktopSetup{ctrl: app.ctrl, store: app.store, secrets: app.secrets, executable: "/Applications/Mypeless.app/Contents/MacOS/Mypeless"}
 			d.SetupCoordinator, err = cli.NewSetupCoordinator(path, d.snapshot)
 			mustSucceed(t, err)
-			server.Serve(app.ctx, cli.Desktop{Controller: app.ctrl, Store: app.store, Setup: d.SetupCoordinator, VerifiedOMLX: d.manager.VerifiedOMLX})
+			server.Serve(app.ctx, cli.Desktop{Controller: app.ctrl, Store: app.store, Setup: d.SetupCoordinator})
 			prompt, err := d.SetupPrompt(app.ctx, domain.LanguageEnglish)
 			mustSucceed(t, err)
 			sid := regexp.MustCompile("[a-f0-9]{32}[.][a-f0-9]{32}").FindString(prompt)

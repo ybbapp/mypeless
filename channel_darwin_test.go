@@ -13,7 +13,7 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/profile"
 	"github.com/ybbapp/mypeless/internal/storage"
-	"github.com/ybbapp/mypeless/internal/stt"
+
 	cloudsync "github.com/ybbapp/mypeless/internal/sync"
 )
 
@@ -46,7 +46,7 @@ func TestBetaDesktopIsolation(t *testing.T) {
 		t.Fatal(store.AudioDir())
 	}
 	settings, err := store.LoadSettings(t.Context())
-	if err != nil || settings.OpenAtLogin || settings.GlobalDictation != domain.IntentLater || settings.Sync.Enabled || settings.STT.EffectiveOMLXMode() != domain.OMLXModeExternal {
+	if err != nil || settings.OpenAtLogin || settings.GlobalDictation != domain.IntentLater || settings.Sync.Enabled {
 		t.Fatalf("unexpected beta defaults: %+v %v", settings, err)
 	}
 	settings.GlobalDictation = domain.IntentEnabled
@@ -70,9 +70,6 @@ func TestBetaDesktopIsolation(t *testing.T) {
 		t.Fatal(label, err)
 	}
 	if path := agentcli.NewManager().Runner().HistoryPath; path != filepath.Join(dir, "agent-maintenance-history.json") {
-		t.Fatal(path)
-	}
-	if path := (&stt.OMLXManager{}).ManagedLogPath(); path != filepath.Join(dir, "omlx/logs/mypeless-managed.log") {
 		t.Fatal(path)
 	}
 	rules := profile.NewStore("")

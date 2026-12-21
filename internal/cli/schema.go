@@ -35,13 +35,12 @@ func setupFields() []setupField {
 	}
 	add("stt.provider", "", "")
 	add("llm.provider", "enum", "", append(slices.Clone(lookup("llm.provider").Values), "custom")...)
-	add("stt.omlxMode", "enum", "omlx", "managed", "external")
-	add("stt.baseURL", "url", "openai omlx")
-	add("llm.baseURL", "url", "custom ollama omlx")
+	add("stt.baseURL", "url", "openai")
+	add("llm.baseURL", "url", "custom ollama")
 	add("stt.region", "enum", "aliyun", "cn-beijing", "ap-southeast-1")
 	add("stt.resourceID", "enum", "volcengine", "volc.seedasr.auc", "volc.bigasr.auc_turbo")
 	add("stt.model", "model", speechProviders)
-	add("llm.model", "model", "omlx ollama custom openai deepseek groq openrouter")
+	add("llm.model", "model", "anthropic gemini lmstudio ollama custom openai deepseek groq openrouter")
 	add("stt.language", "", "")
 	add("stt.languages", "csv", "", lookup("stt.language").Values[1:]...)
 	add("stt.requireOnDevice", "boolean", "apple_speech")
@@ -69,16 +68,16 @@ func setupSchema() any {
 		"limits": map[string]any{
 			"argumentBytes": 512, "modelBytes": 128, "maxLanguages": 8,
 			"remoteHTTPSOnly": true, "remotePort": 443, "httpLoopbackOnly": true,
-			"paths": setupPaths, "externalOMLXRequiresURL": true,
-			"sharedOMLXRoute": true, "autoPolishRequiresLLM": true,
-			"managedChanges":    "separate_native_review",
-			"modelTypes":        "match_provider_or_discovered_capability",
-			"customRequiresURL": true, "ollamaLoopbackOnly": true,
+			"paths":                 setupPaths,
+			"autoPolishRequiresLLM": true,
+			"managedChanges":        "separate_native_review",
+			"modelTypes":            "match_provider_or_discovered_capability",
+			"customRequiresURL":     true, "ollamaLoopbackOnly": true,
 		},
 	}
 }
 
-var setupPaths = []string{"", "/v1", "/api/v1", "/openai/v1"}
+var setupPaths = []string{"", "/v1", "/api/v1", "/openai/v1", "/v1beta/openai"}
 var hostLabel = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 var sceneID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,96}$`)
 
@@ -223,15 +222,7 @@ func applyProposal(base domain.SetupSnapshot, values map[string]string) (setting
 			if s.LLM.Provider != v || (v != "custom" && proposalValue(s, "llm.provider") != v) {
 				s.LLM, _ = domain.LLMPreset(v)
 			}
-		case "stt.omlxMode":
-			s.STT.OMLXMode = v
-			if v == "managed" {
-				s.STT.BaseURL = ""
-			}
 		case "stt.baseURL":
-			if s.STT.Provider == domain.STTOMLX && s.STT.EffectiveOMLXMode() != "external" {
-				return s, false
-			}
 			s.STT.BaseURL = v
 		case "llm.baseURL":
 			s.LLM.BaseURL = v
@@ -259,15 +250,11 @@ func applyProposal(base domain.SetupSnapshot, values map[string]string) (setting
 			}
 			if service == "stt" {
 				s.STT.Model = v
-				discovered := provider == "omlx" && base.ModelCapabilities[v] == "stt"
 				compatible := provider == "openai" && s.STT.BaseURL != "" && !slices.Contains(lookup("stt.model").Values, v)
-				if !discovered && !compatible && validateEdit(&s, map[string]string{f.Key: v}) != "" {
+				if !compatible && validateEdit(&s, map[string]string{f.Key: v}) != "" {
 					return s, false
 				}
 			} else {
-				if provider == "omlx" && v != "" && base.ModelCapabilities[v] != "llm" {
-					return s, false
-				}
 				s.LLM.Model = v
 			}
 		default:
@@ -276,20 +263,9 @@ func applyProposal(base domain.SetupSnapshot, values map[string]string) (setting
 			}
 		}
 	}
-	external := s.STT.EffectiveOMLXMode() == domain.OMLXModeExternal
-	if s.STT.Provider == domain.STTOMLX && external != (s.STT.BaseURL != "") {
-		return s, false
-	}
 	switch s.LLM.Provider {
 	case string(domain.LLMCodex):
 		// Local Codex uses no BaseURL.
-	case "omlx":
-		if external && (s.STT.Provider != domain.STTOMLX || s.LLM.BaseURL != s.STT.BaseURL) {
-			return s, false
-		}
-		if !external && s.LLM.BaseURL != "" {
-			return s, false
-		}
 	case "custom":
 		if s.LLM.BaseURL == "" {
 			return s, false
@@ -315,12 +291,13 @@ func applyProposal(base domain.SetupSnapshot, values map[string]string) (setting
 		}
 	}
 	old := base.Settings
-	modeChanged := old.STT.EffectiveOMLXMode() != s.STT.EffectiveOMLXMode()
-	if old.STT.Provider != s.STT.Provider || old.STT.BaseURL != s.STT.BaseURL || modeChanged ||
+	if old.STT.Provider != s.STT.Provider || old.STT.BaseURL != s.STT.BaseURL ||
 		old.STT.Region != s.STT.Region || old.STT.ResourceID != s.STT.ResourceID {
+		s.STT.ProviderID = ""
 		s.STT.CredentialKey = ""
 	}
-	if old.LLM.Provider != s.LLM.Provider || old.LLM.BaseURL != s.LLM.BaseURL || s.LLM.Provider == "omlx" && modeChanged {
+	if old.LLM.Provider != s.LLM.Provider || old.LLM.BaseURL != s.LLM.BaseURL {
+		s.LLM.ProviderID = ""
 		s.LLM.CredentialKey = ""
 		s.LLM.CachedModel = ""
 	}
@@ -347,7 +324,7 @@ func proposalValue(s settings, k string) any {
 	case "llm.model":
 		return auto(s.LLM.Model)
 	case "llm.provider":
-		if s.LLM.Provider == "omlx" || s.LLM.Provider == "ollama" || s.LLM.IsCodex() {
+		if s.LLM.Provider == "ollama" || s.LLM.IsCodex() {
 			return s.LLM.Provider
 		}
 		return llmProvider(&s)
@@ -422,9 +399,6 @@ func preview(base domain.SetupSnapshot, next settings, values map[string]string)
 		if next.STT.CredentialKey == "" {
 			p.Dependencies = append(p.Dependencies, "stt_key")
 		}
-	}
-	if next.STT.Provider == domain.STTOMLX || next.LLM.Provider == "omlx" {
-		p.Dependencies = append(p.Dependencies, "verify_omlx_and_models")
 	}
 	return p
 }

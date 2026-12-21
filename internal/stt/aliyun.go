@@ -84,7 +84,7 @@ func (e *Aliyun) recognize(ctx context.Context, wav []byte, opts domain.Transcri
 		} `json:"output"`
 	}
 	endpoint := endpointAt(base, "/api/v1", aliyunRoute, aliyunRoute)
-	if err := e.jsonRequest(ctx, http.MethodPost, endpoint, authHeader("Bearer "+key), request, &result); err != nil {
+	if err := e.jsonRequest(ctx, http.MethodPost, endpoint, authHeader("Bearer "+key, opts.Config), request, &result); err != nil {
 		return domain.Transcription{}, err
 	}
 	if result.Code != "" || result.Output == nil {

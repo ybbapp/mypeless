@@ -158,7 +158,12 @@ func (s *SQLiteStore) configureAndMigrate(ctx context.Context) error {
 	if err := s.migrate(ctx); err != nil {
 		return err
 	}
-	return s.write(ctx, backfillSync)
+	return s.write(ctx, func(tx *sql.Tx) error {
+		if err := migrateProviderSettings(ctx, tx); err != nil {
+			return err
+		}
+		return backfillSync(tx)
+	})
 }
 
 type migration struct {
@@ -238,7 +243,7 @@ var migrations = []migration{
 		`CREATE TABLE IF NOT EXISTS sync_profile_files(rel_path TEXT PRIMARY KEY, sha256 TEXT NOT NULL DEFAULT '', deleted INTEGER NOT NULL DEFAULT 0)`,
 	}},
 	{version: 6, stmts: usageSchema},
-	{version: 7}, // backfill oMLX mode omitted by clients before v0.2.3
+	{version: 7}, // Historical mode backfill superseded by migrateProviderSettings.
 	{
 		version: 8,
 		stmts: []string{
@@ -280,12 +285,6 @@ func (s *SQLiteStore) migrate(ctx context.Context) error {
 		}
 		if m.version == 3 {
 			if err := initializeSync(tx); err != nil {
-				tx.Rollback()
-				return err
-			}
-		}
-		if m.version == 7 {
-			if err = migrateLegacyOMLXMode(ctx, tx); err != nil {
 				tx.Rollback()
 				return err
 			}
@@ -345,7 +344,6 @@ func loadSettings(ctx context.Context, db interface {
 		if buildinfo.IsBeta() {
 			settings.GlobalDictation = domain.IntentLater
 			settings.Sync.Enabled = os.Getenv("MYPELESS_SYNC_DIR") != ""
-			settings.STT.OMLXMode = domain.OMLXModeExternal
 		}
 		return settings, nil
 	}
@@ -356,6 +354,10 @@ func loadSettings(ctx context.Context, db interface {
 	var settings domain.Settings
 	if err := json.Unmarshal([]byte(raw), &settings); err != nil {
 		return domain.Settings{}, fmt.Errorf("decode settings: %w", err)
+	}
+	detachMissingProfiles(&settings)
+	if err := settings.ResolveProviders(); err != nil {
+		return domain.Settings{}, fmt.Errorf("resolve providers: %w", err)
 	}
 	settings.Hotkeys.Bindings = slices.DeleteFunc(settings.Hotkeys.Bindings, func(binding domain.HotkeyBinding) bool {
 		return binding.Mode == "ask"
@@ -369,6 +371,9 @@ func (s *SQLiteStore) SaveSettings(ctx context.Context, settings domain.Settings
 }
 
 func (s *SQLiteStore) saveChecked(ctx context.Context, expected *domain.Settings, settings domain.Settings) error {
+	if err := settings.ResolveProviders(); err != nil {
+		return err
+	}
 	return s.write(ctx, func(tx *sql.Tx) error {
 		prev, err := loadSettings(ctx, tx)
 		if err != nil {
@@ -380,33 +385,35 @@ func (s *SQLiteStore) saveChecked(ctx context.Context, expected *domain.Settings
 		if err = recordSettings(tx, prev, settings, false); err != nil {
 			return err
 		}
+		// A locally saved profile can be tested before it becomes the active route.
+		if !reflect.DeepEqual(prev.Providers, settings.Providers) {
+			for _, p := range settings.Providers {
+				if !p.Enabled || slices.ContainsFunc(prev.Providers, func(old domain.ProviderProfile) bool { return reflect.DeepEqual(old, p) }) {
+					continue
+				}
+				var route domain.Settings
+				if slices.Contains(p.Capabilities, "stt") {
+					route.STT, err = settings.ResolveSTT(domain.STTConfig{ProviderID: p.ID})
+					if err != nil {
+						return err
+					}
+				}
+				if slices.Contains(p.Capabilities, "llm") {
+					route.LLM, err = settings.ResolveLLM(domain.LLMConfig{ProviderID: p.ID})
+					if err != nil {
+						return err
+					}
+				}
+				if err = approveEndpoints(tx, domain.Settings{}, route); err != nil {
+					return err
+				}
+			}
+		}
 		if err = approveEndpoints(tx, prev, settings); err != nil {
 			return err
 		}
 		return saveSettings(ctx, tx, settings)
 	})
-}
-
-// migrateLegacyOMLXMode persists the managed/external route for oMLX settings
-// saved before omlxMode existed. Empty mode and an empty endpoint mean managed;
-// an explicit endpoint without a mode means external.
-func migrateLegacyOMLXMode(ctx context.Context, tx *sql.Tx) error {
-	var raw string
-	err := tx.QueryRowContext(ctx, `SELECT data FROM settings WHERE id = 1`).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	var settings domain.Settings
-	if err = json.Unmarshal([]byte(raw), &settings); err != nil {
-		return fmt.Errorf("decode settings: %w", err)
-	}
-	if !settings.STT.NormalizeLegacyOMLXMode() {
-		return nil
-	}
-	return saveSettings(ctx, tx, settings)
 }
 
 func saveSettings(ctx context.Context, tx *sql.Tx, settings domain.Settings) error {

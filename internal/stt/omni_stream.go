@@ -819,10 +819,16 @@ func omniWindowRMS(pcm []byte, startSample, count int) float64 {
 }
 
 func (s *omniStreamSession) Finish(ctx context.Context) (domain.Transcription, error) {
+	result, _, err := s.FinishIncremental(ctx)
+	return result, err
+}
+
+// Only committed early pieces skip a full decode. A tail-only final already covers the recording.
+func (s *omniStreamSession) FinishIncremental(ctx context.Context) (domain.Transcription, bool, error) {
 	s.mu.Lock()
 	if s.finished {
 		s.mu.Unlock()
-		return domain.Transcription{}, domain.ErrNoSpeech
+		return domain.Transcription{}, false, domain.ErrNoSpeech
 	}
 	s.finished = true
 	// Flush any remaining sub-100ms frame to the preview socket before closing.
@@ -867,7 +873,7 @@ func (s *omniStreamSession) Finish(ctx context.Context) (domain.Transcription, e
 		if err != nil {
 			log.Printf("sglang-omni stream finish failed: model=%s pieces=%d committed_sec=%.2f tail_sec=%.2f lang=%q session_reuse=%v err=%v",
 				s.spec.ID, len(texts), float64(done)/float64(omniSampleRate*2), float64(len(tail))/float64(omniSampleRate*2), s.langHint, sessionReused, err)
-			return domain.Transcription{}, err
+			return domain.Transcription{}, false, err
 		}
 	}
 	if lang == "" {
@@ -876,7 +882,8 @@ func (s *omniStreamSession) Finish(ctx context.Context) (domain.Transcription, e
 	log.Printf("sglang-omni stream finished: model=%s pieces=%d committed_sec=%.2f tail_sec=%.2f lang=%q detected=%q session_reuse=%v guess_auto_lang=false",
 		s.spec.ID, len(texts), float64(done)/float64(omniSampleRate*2), float64(len(tail))/float64(omniSampleRate*2), s.langHint, lang, sessionReused)
 	fullText := joinOmniParts(append(texts, tailText))
-	return transcription(fullText, lang)
+	result, err := transcription(fullText, lang)
+	return result, done > 0 && err == nil, err
 }
 
 func (s *omniStreamSession) Cancel() error {

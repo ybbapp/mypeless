@@ -203,24 +203,6 @@ type ContinuityScanReport struct {
 	Devices          []ContinuityDevice
 }
 
-// OMLXService manages local oMLX detection, managed server lifecycle, system install/import, and model operations.
-type OMLXService interface {
-	Detect(ctx context.Context, baseURL, credKey string) stt.OMLXStatus
-	ManagedConfig() stt.OMLXManagedConfig
-	SaveManagedConfig(cfg stt.OMLXManagedConfig) (stt.OMLXManagedConfig, error)
-	RegenerateManagedAPIKey() (stt.OMLXManagedConfig, error)
-	StartManagedServer(ctx context.Context) (stt.OMLXManagedConfig, error)
-	StopManagedServer(ctx context.Context) error
-	RestartManagedServer(ctx context.Context) (stt.OMLXManagedConfig, error)
-	InstallSystemOMLX(ctx context.Context, onProgress func(stt.OMLXProgress)) error
-	ImportSystemOMLX(ctx context.Context) (baseURL, apiKey string, err error)
-	DownloadModel(ctx context.Context, baseURL, credKey, repoID string) error
-	CancelDownload(ctx context.Context, baseURL, credKey, taskID string) error
-	RetryDownload(ctx context.Context, baseURL, credKey, taskID string) error
-	DeleteModel(ctx context.Context, baseURL, credKey, modelName string) error
-	UnloadModel(ctx context.Context, baseURL, credKey, modelID string) error
-}
-
 // OmniService manages local sglang-omni runtime/model installation and supervised server lifecycle.
 type OmniService interface {
 	InstallerSnapshot() stt.OmniInstallerSnapshot
@@ -361,7 +343,6 @@ type MainViewOptions struct {
 	MicMonitor            MicLevelMonitor
 	HistoryAudioPlayer    HistoryAudioPlayer
 	PhoneMic              PhoneMicService
-	OMLX                  OMLXService
 	Omni                  OmniService
 	Profile               ProfileService
 	AgentCLI              AgentCLIService
@@ -463,10 +444,8 @@ type appState struct {
 	updateSnap      *mygoui.Signal[updater.UpdateSnapshot]
 	updateDismissed *mygoui.Signal[string]
 
-	lastLibRev      uint64
-	hasLibRev       bool
-	omlxStartFailed bool
-	omlxStartErr    string
+	lastLibRev uint64
+	hasLibRev  bool
 }
 
 func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptions, uiCtx *mygoui.Context) *appState {

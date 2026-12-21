@@ -37,7 +37,7 @@ func speechEndpoint(s domain.STTConfig) string {
 	if s.BaseURL != "" {
 		return endpointKind(s.BaseURL)
 	}
-	if s.Provider == domain.STTOMLX {
+	if s.Provider == domain.STTSGLangOmni {
 		return "loopback"
 	}
 	return "provider_default"
@@ -48,9 +48,6 @@ func llmEndpoint(l domain.LLMConfig) string {
 	}
 	if l.BaseURL != "" {
 		return endpointKind(l.BaseURL)
-	}
-	if l.Provider == "omlx" {
-		return "loopback"
 	}
 	return "unset"
 }
@@ -216,22 +213,15 @@ func (r *report) providers(ctx context.Context, s settings, d Desktop) {
 	} else {
 		r.provider(ctx, "llm", s, d)
 	}
-	if s.STT.Provider == domain.STTOMLX && s.STT.EffectiveOMLXMode() == domain.OMLXModeManaged && s.STT.BaseURL == "" {
-		installed, configured := stt.InspectManagedOMLX()
-		switch {
-		case !installed:
-			r.add("omlx.managed", "fail", "omlx_missing")
-		case !configured:
-			r.add("omlx.managed", "fail", "omlx_config")
-		default:
-			r.add("omlx.managed", "pass", "omlx_ready")
-		}
-	}
 }
 
 func (r *report) provider(ctx context.Context, group string, s settings, d Desktop) {
 	kind, slot, want := llmEndpoint(s.LLM), s.LLM.CredentialKey, "llm.api_key"
 	required := kind != "loopback"
+	if s.LLM.ProviderID != "" {
+		required = s.LLM.RequiresAPIKey
+		want = slot
+	}
 	target := settings{LLM: s.LLM}
 	if group == "stt" {
 		if lookup("stt.provider").read(&s) == "custom" {
@@ -248,7 +238,11 @@ func (r *report) provider(ctx context.Context, group string, s settings, d Deskt
 		if s.STT.BaseURL == "" && s.STT.Model != "" && slices.Contains(lookup("stt.model").Values, s.STT.Model) && !slices.Contains(domain.STTModelPresets(s.STT.Provider), s.STT.Model) {
 			r.add("stt.model", "warn", "model_mismatch", "config", "reset", "stt.model", "--dry-run")
 		}
-		required = s.STT.Provider != domain.STTOMLX && !(s.STT.Provider == domain.STTOpenAI && kind == "loopback")
+		required = s.STT.Provider != domain.STTSGLangOmni && !(s.STT.Provider == domain.STTOpenAI && kind == "loopback")
+		if s.STT.ProviderID != "" {
+			required = s.STT.RequiresAPIKey
+			want = slot
+		}
 		target = settings{STT: s.STT}
 	}
 	switch kind {
@@ -303,7 +297,7 @@ func (c invocation) testProvider(ctx context.Context, s settings, d Desktop) out
 		if kind := speechEndpoint(s.STT); kind == "invalid" || kind == "insecure" {
 			return c.fail("provider_config")
 		}
-		if s.STT.Provider != domain.STTAppleSpeech && s.STT.CredentialKey != "" && s.STT.CredentialKey != "stt."+string(s.STT.Provider) {
+		if s.STT.ProviderID == "" && s.STT.Provider != domain.STTAppleSpeech && s.STT.CredentialKey != "" && s.STT.CredentialKey != "stt."+string(s.STT.Provider) {
 			return c.fail("provider_config")
 		}
 		err = d.Controller.TestSTTConnection(ctx, s.STT)
@@ -311,7 +305,7 @@ func (c invocation) testProvider(ctx context.Context, s settings, d Desktop) out
 		if kind := llmEndpoint(s.LLM); kind == "unset" || kind == "invalid" || kind == "insecure" {
 			return c.fail("provider_config")
 		}
-		if s.LLM.CredentialKey != "" && s.LLM.CredentialKey != "llm.api_key" {
+		if s.LLM.ProviderID == "" && s.LLM.CredentialKey != "" && s.LLM.CredentialKey != "llm.api_key" {
 			return c.fail("provider_config")
 		}
 		err = d.Controller.TestLLMConnection(ctx, s.LLM)

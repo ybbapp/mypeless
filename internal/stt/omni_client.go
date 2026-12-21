@@ -36,11 +36,11 @@ var omniLoopbackClient = &http.Client{
 // Omni implements domain.STTEngine and domain.StreamingSTTEngine against a
 // managed local sglang-omni qwen3_asr_server process.
 type Omni struct {
-	manager     *OmniManager
-	installer   *OmniInstaller
-	client      *http.Client
-	endpointFn  func(ctx context.Context, modelID string) (*omniLease, error) // optional override for tests
-	stallLimit  time.Duration
+	manager        *OmniManager
+	installer      *OmniInstaller
+	client         *http.Client
+	endpointFn     func(ctx context.Context, modelID string) (*omniLease, error) // optional override for tests
+	stallLimit     time.Duration
 	earlyAfter     time.Duration
 	pieceMin       time.Duration
 	pieceTarget    time.Duration
@@ -380,7 +380,7 @@ func (e *Omni) doFinalSSE(ctx context.Context, ep OmniEndpoint, r omniFinalReque
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		if detail := extractOMLXErrorDetail(raw); detail != "" {
+		if detail := extractOmniErrorDetail(raw); detail != "" {
 			err = fmt.Errorf("sglang-omni: HTTP %d: %s", resp.StatusCode, detail)
 		} else {
 			err = &speechHTTPError{provider: e.Name(), status: resp.StatusCode}

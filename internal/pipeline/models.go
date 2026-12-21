@@ -24,7 +24,7 @@ func (c *Controller) llmCandidateConfigured(config domain.LLMConfig) bool {
 	if config.IsCodex() {
 		return c.deps.CodexAvailable == nil || c.deps.CodexAvailable()
 	}
-	return strings.TrimSpace(config.BaseURL) != "" || strings.EqualFold(strings.TrimSpace(config.Provider), "omlx")
+	return strings.TrimSpace(config.BaseURL) != ""
 }
 
 func (c *Controller) llmConfigured(config domain.LLMConfig) bool {
@@ -44,10 +44,7 @@ func modelEndpoint(config domain.LLMConfig) [2]string {
 	if config.IsCodex() {
 		return [2]string{"codex:local", ""}
 	}
-	if strings.TrimSpace(config.BaseURL) == "" && strings.EqualFold(strings.TrimSpace(config.Provider), "omlx") {
-		return [2]string{"omlx:auto", config.CredentialKey}
-	}
-	return [2]string{strings.TrimRight(strings.TrimSpace(config.BaseURL), "/"), config.CredentialKey}
+	return [2]string{strings.TrimRight(strings.TrimSpace(config.BaseURL), "/") + "#" + config.ProviderID, config.CredentialKey}
 }
 
 func effectiveLLMModel(config domain.LLMConfig) string {

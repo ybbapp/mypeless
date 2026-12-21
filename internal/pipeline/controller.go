@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"sync"
@@ -638,7 +639,9 @@ func (c *Controller) UpdateSettingsDraft(ctx context.Context, base, next domain.
 }
 
 func (c *Controller) updateSettingsLocked(ctx context.Context, settings domain.Settings) error {
-
+	if err := settings.ResolveProviders(); err != nil {
+		return err
+	}
 	if c.deps.Store == nil {
 		return fmt.Errorf("%w: store unavailable", domain.ErrInvalidConfig)
 	}
@@ -977,6 +980,10 @@ func (c *Controller) DeleteCredential(ctx context.Context, key string) error {
 
 // TestSTTConnection tests connectivity for the selected STT provider config.
 func (c *Controller) TestSTTConnection(ctx context.Context, config domain.STTConfig) error {
+	config, err := c.Snapshot().Settings.ResolveSTT(config)
+	if err != nil {
+		return err
+	}
 	if err := c.checkEndpoints(ctx, domain.Settings{STT: config}); err != nil {
 		return err
 	}
@@ -992,6 +999,10 @@ func (c *Controller) TestSTTConnection(ctx context.Context, config domain.STTCon
 
 // TestLLMConnection tests connectivity for the given LLM config.
 func (c *Controller) TestLLMConnection(ctx context.Context, config domain.LLMConfig) error {
+	config, err := c.Snapshot().Settings.ResolveLLM(config)
+	if err != nil {
+		return err
+	}
 	if err := c.checkEndpoints(ctx, domain.Settings{LLM: config}); err != nil {
 		return err
 	}
@@ -1005,6 +1016,10 @@ func (c *Controller) TestLLMConnection(ctx context.Context, config domain.LLMCon
 
 // ListLLMModels lists available models for the given LLM config.
 func (c *Controller) ListLLMModels(ctx context.Context, config domain.LLMConfig) ([]string, error) {
+	config, err := c.Snapshot().Settings.ResolveLLM(config)
+	if err != nil {
+		return nil, err
+	}
 	if err := c.checkEndpoints(ctx, domain.Settings{LLM: config}); err != nil {
 		return nil, err
 	}
@@ -1277,6 +1292,8 @@ func cloneSettings(s domain.Settings) domain.Settings {
 	if enabled := s.AgentCLI.FallbackEnabled; enabled != nil {
 		s.AgentCLI.FallbackEnabled = new(*enabled)
 	}
+	s.Providers = domain.CloneProviders(s.Providers)
+	s.STT.CustomHeaders = maps.Clone(s.STT.CustomHeaders)
 	s.STT.Languages = slices.Clone(s.STT.Languages)
 	s.LLM = s.LLM.Clone()
 	if s.Hotkeys.Bindings != nil {

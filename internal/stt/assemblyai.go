@@ -51,7 +51,7 @@ func (e *AssemblyAI) connection(ctx context.Context, config domain.STTConfig) (*
 	if err != nil {
 		return nil, nil, err
 	}
-	return base, authHeader(key), nil
+	return base, authHeader(key, config), nil
 }
 
 type assemblyTranscript struct {

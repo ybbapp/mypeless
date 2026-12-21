@@ -81,8 +81,11 @@ func isLoopback(endpoint *url.URL) bool {
 	return strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") || net.ParseIP(host).IsLoopback()
 }
 
-func authHeader(value string) http.Header {
+func authHeader(value string, cfg domain.STTConfig) http.Header {
 	header := make(http.Header)
+	for k, v := range cfg.CustomHeaders {
+		header.Set(k, v)
+	}
 	if value != "" {
 		header.Set("Authorization", value)
 	}

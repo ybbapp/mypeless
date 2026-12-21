@@ -78,8 +78,7 @@ func TestLLMConfigCandidatesAndBackwardCompat(t *testing.T) {
 			{Provider: "codex"},
 			// Duplicate Codex fallback with placeholder "codex" model -> deduped
 			{Provider: "codex", Model: "codex"},
-			// Valid oMLX fallback (empty baseURL allowed)
-			{Provider: "omlx", Model: "Qwen3.5-4B"},
+			{Provider: "custom", BaseURL: "http://localhost:8000", Model: "Qwen3.5-4B"},
 		},
 		FallbackCooldownSeconds: 120,
 	}
@@ -90,7 +89,7 @@ func TestLLMConfigCandidatesAndBackwardCompat(t *testing.T) {
 	if len(cands) != 4 {
 		t.Fatalf("len(Candidates) = %d, want 4: %+v", len(cands), cands)
 	}
-	if cands[0].Provider != "OpenAI" || cands[1].Provider != "deepseek" || cands[2].Provider != "codex" || cands[3].Provider != "omlx" {
+	if cands[0].Provider != "OpenAI" || cands[1].Provider != "deepseek" || cands[2].Provider != "codex" || cands[3].Provider != "custom" {
 		t.Fatalf("unexpected candidate order: %+v", cands)
 	}
 	for i, c := range cands {

@@ -11,6 +11,7 @@ import (
 )
 
 type fakeController struct {
+	domain.ProviderCommands
 	domain.SyncCommands
 	mu      sync.Mutex
 	snap    domain.AppSnapshot

@@ -36,14 +36,18 @@ func (e *OpenAI) connection(ctx context.Context, config domain.STTConfig) (*url.
 	if err != nil {
 		return nil, nil, err
 	}
-	key, err := e.credential(ctx, config, isLoopback(base))
+	optional := isLoopback(base)
+	if config.ProviderID != "" {
+		optional = !config.RequiresAPIKey
+	}
+	key, err := e.credential(ctx, config, optional)
 	if err != nil {
 		return nil, nil, err
 	}
 	if key == "" {
-		return base, authHeader(""), nil
+		return base, authHeader("", config), nil
 	}
-	return base, authHeader("Bearer " + key), nil
+	return base, authHeader("Bearer "+key, config), nil
 }
 
 func (e *OpenAI) Transcribe(ctx context.Context, audio domain.AudioBuffer, opts domain.TranscribeOptions) (domain.Transcription, error) {
@@ -101,7 +105,7 @@ func (e *OpenAI) TestConnection(ctx context.Context, config domain.STTConfig) er
 	if err != nil {
 		return err
 	}
-	err = e.jsonRequest(ctx, http.MethodGet, endpointAt(base, "", openAIRoute, "/models"), headers, nil, nil)
+	err = e.jsonRequest(ctx, http.MethodGet, endpointAt(base, "", openAIRoute, configValue(config.ModelsEndpoint, "/models")), headers, nil, nil)
 	var status *speechHTTPError
 	if !errors.As(err, &status) || (status.status != http.StatusNotFound && status.status != http.StatusMethodNotAllowed && status.status != http.StatusNotImplemented) {
 		return err

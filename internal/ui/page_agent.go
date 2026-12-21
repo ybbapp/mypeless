@@ -3,6 +3,8 @@ package ui
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -427,4 +429,23 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 			return
 		}
 	})
+}
+
+func shortenHomeDir(path string) string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return ""
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		cleanHome := filepath.Clean(home)
+		cleanPath := filepath.Clean(trimmed)
+		if cleanPath == cleanHome {
+			return "~"
+		}
+		prefix := cleanHome + string(filepath.Separator)
+		if strings.HasPrefix(cleanPath, prefix) {
+			return "~/" + strings.TrimPrefix(cleanPath, prefix)
+		}
+	}
+	return trimmed
 }

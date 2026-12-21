@@ -69,47 +69,6 @@ func TestSQLiteStoreSettingsAndWAL(t *testing.T) {
 	}
 }
 
-func TestMigrateLegacyOMLXMode(t *testing.T) {
-	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "mypeless.db")
-	store, err := NewSQLiteStore(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacy := []struct {
-		data string
-		mode string
-	}{
-		{`{"stt":{"provider":"omlx","model":"SenseVoiceSmall","credentialKey":"stt.omlx","requireOnDevice":false}}`, domain.OMLXModeManaged},
-		{`{"stt":{"provider":"omlx","baseUrl":"http://127.0.0.1:8000/v1","credentialKey":"stt.omlx","requireOnDevice":false}}`, domain.OMLXModeExternal},
-		{`{"stt":{"provider":"omlx","omlxMode":"external","requireOnDevice":false}}`, domain.OMLXModeExternal},
-		{`{"stt":{"provider":"apple_speech","language":"zh-CN","requireOnDevice":false}}`, ""},
-	}
-	for _, item := range legacy {
-		if _, err = store.db.ExecContext(ctx, `INSERT INTO settings (id, data, updated_at) VALUES (1, ?, 1) ON CONFLICT(id) DO UPDATE SET data = excluded.data`, item.data); err != nil {
-			t.Fatal(err)
-		}
-		if _, err = store.db.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = 7`); err != nil {
-			t.Fatal(err)
-		}
-		if err = store.Close(); err != nil {
-			t.Fatal(err)
-		}
-		store, err = NewSQLiteStore(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := store.LoadSettings(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got.STT.OMLXMode != item.mode {
-			t.Fatalf("omlxMode = %q, want %q for %s", got.STT.OMLXMode, item.mode, item.data)
-		}
-	}
-	store.Close()
-}
-
 func TestHistoryStoreCRUDOrderingSearchStatsAndPrune(t *testing.T) {
 	ctx := context.Background()
 	store, err := NewSQLiteStore(":memory:")

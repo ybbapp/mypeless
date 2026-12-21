@@ -13,7 +13,6 @@ const TranscriptionTimeout = 2 * time.Minute
 type options struct {
 	client        *http.Client
 	pollInterval  time.Duration
-	omlxManager   *OMLXManager
 	omniManager   *OmniManager
 	omniInstaller *OmniInstaller
 }
@@ -24,11 +23,6 @@ type Option func(*options)
 // WithHTTPClient supplies the HTTP client used for cloud requests.
 func WithHTTPClient(client *http.Client) Option {
 	return func(opts *options) { opts.client = client }
-}
-
-// WithOMLXManager injects a shared managed oMLX lifecycle manager into the oMLX speech engine.
-func WithOMLXManager(manager *OMLXManager) Option {
-	return func(opts *options) { opts.omlxManager = manager }
 }
 
 // WithOmniManager injects a shared managed sglang-omni lifecycle manager into the omni speech engine.
@@ -57,16 +51,18 @@ var _ domain.STTRegistry = (*Registry)(nil)
 // NewRegistry registers the built-in speech engines in display order.
 func NewRegistry(secrets domain.SecretStore, opts ...Option) *Registry {
 	config := resolveOptions(opts)
-	return &Registry{engines: []domain.STTEngine{
+	engines := []domain.STTEngine{
 		NewAppleSpeech(),
-		newOmni(secrets, config),
-		newOMLX(secrets, config),
 		newOpenAI(secrets, config),
 		newDeepgram(secrets, config),
 		newAssemblyAI(secrets, config),
 		newAliyun(secrets, config),
 		newVolcengine(secrets, config),
-	}}
+	}
+	if domain.OmniSupported() {
+		engines = append([]domain.STTEngine{newOmni(secrets, config)}, engines...)
+	}
+	return &Registry{engines: engines}
 }
 
 func (r *Registry) Engine(provider domain.STTProvider) (domain.STTEngine, error) {

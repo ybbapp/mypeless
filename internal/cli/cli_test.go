@@ -302,7 +302,7 @@ func TestSpeechPresetsAndMismatchDiagnosis(t *testing.T) {
 		if p == "apple_speech" && (got.STT.CredentialKey != "" || got.STT.Language != "zh-CN" || !got.STT.RequireOnDevice) {
 			t.Fatal(got.STT)
 		}
-		if p != "apple_speech" && got.STT.CredentialKey != "stt."+p {
+		if p != "apple_speech" && p != "sglang_omni" && got.STT.CredentialKey != "stt."+p {
 			t.Fatal(got.STT)
 		}
 		for _, m := range domain.STTModelPresets(got.STT.Provider) {

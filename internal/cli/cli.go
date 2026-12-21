@@ -12,7 +12,6 @@ import (
 
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
-	"github.com/ybbapp/mypeless/internal/stt"
 )
 
 const (
@@ -45,11 +44,9 @@ type Desktop struct {
 		TestSTTConnection(context.Context, domain.STTConfig) error
 		TestLLMConnection(context.Context, domain.LLMConfig) error
 	}
-	// VerifiedOMLX reads an already authenticated, in-memory snapshot only.
-	VerifiedOMLX func() (healthy bool, models []stt.OMLXModelInfo, known bool)
-	Setup        *SetupCoordinator
-	Store        settingsStore
-	Version      string
+	Setup   *SetupCoordinator
+	Store   settingsStore
+	Version string
 }
 
 type command struct {

@@ -103,6 +103,11 @@ func (e *Volcengine) recognize(ctx context.Context, wav []byte, opts domain.Tran
 		return domain.Transcription{}, err
 	}
 	headers, uid, err := volcAuth(credential)
+	if err == nil {
+		for k, v := range opts.Config.CustomHeaders {
+			headers.Set(k, v)
+		}
+	}
 	if err != nil {
 		return domain.Transcription{}, err
 	}

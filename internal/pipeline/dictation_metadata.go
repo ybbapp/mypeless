@@ -53,14 +53,6 @@ func sttRouteForConfig(cfg domain.STTConfig) string {
 	switch cfg.Provider {
 	case domain.STTAppleSpeech, domain.STTSGLangOmni:
 		return "local"
-	case domain.STTOMLX:
-		if endpoint, err := url.Parse(strings.TrimSpace(cfg.BaseURL)); err == nil && endpoint.Hostname() != "" {
-			host := endpoint.Hostname()
-			if !strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback() {
-				return "cloud"
-			}
-		}
-		return "local"
 	case domain.STTOpenAI:
 		if endpoint, err := url.Parse(strings.TrimSpace(cfg.BaseURL)); err == nil {
 			host := endpoint.Hostname()
@@ -80,7 +72,7 @@ func sttModelName(config domain.STTConfig) string {
 		return model
 	}
 	switch config.Provider {
-	case domain.STTSGLangOmni, domain.STTOMLX:
+	case domain.STTSGLangOmni:
 		return "Qwen3-ASR-1.7B-4bit"
 	case domain.STTOpenAI:
 		return "whisper-1"

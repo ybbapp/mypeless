@@ -31,7 +31,6 @@ func TestChatToolsRoundTripAndUsage(t *testing.T) {
 	var seenAuth string
 	var seenCacheKey string
 	var seenToolCount int
-	var seenThinking any
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/chat/completions" {
@@ -47,9 +46,6 @@ func TestChatToolsRoundTripAndUsage(t *testing.T) {
 		}
 		if tools, ok := body["tools"].([]any); ok {
 			seenToolCount = len(tools)
-		}
-		if tpl, ok := body["chat_template_kwargs"].(map[string]any); ok {
-			seenThinking = tpl["enable_thinking"]
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
@@ -85,7 +81,7 @@ func TestChatToolsRoundTripAndUsage(t *testing.T) {
 	})
 
 	resp, err := client.ChatTools(ctx, domain.LLMConfig{
-		Provider:      "omlx",
+		Provider:      "custom",
 		BaseURL:       srv.URL + "/v1",
 		Model:         "qwen-test",
 		CredentialKey: "k",
@@ -112,9 +108,6 @@ func TestChatToolsRoundTripAndUsage(t *testing.T) {
 	}
 	if seenToolCount != 1 {
 		t.Fatalf("expected 1 tool, got %d", seenToolCount)
-	}
-	if seenThinking != false {
-		t.Fatalf("expected omlx enable_thinking=false, got %v", seenThinking)
 	}
 	if len(resp.Message.ToolCalls) != 1 || resp.Message.ToolCalls[0].Function.Name != "subtitle_patch" {
 		t.Fatalf("unexpected tool calls: %+v", resp.Message.ToolCalls)

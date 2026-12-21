@@ -98,7 +98,7 @@ func setSpeechProvider(s *settings, id string) {
 	// Dropping the previous endpoint is essential: a custom server must never
 	// receive a different provider's audio and credentials after a switch.
 	cfg := domain.STTConfig{Provider: next, RequireOnDevice: true, Model: domain.DefaultSTTModel(next), Languages: s.STT.Languages}
-	if next != domain.STTAppleSpeech {
+	if next != domain.STTAppleSpeech && next != domain.STTSGLangOmni {
 		cfg.CredentialKey = "stt." + id
 	}
 	switch next {
@@ -107,8 +107,6 @@ func setSpeechProvider(s *settings, id string) {
 		if s.Language == domain.LanguageChinese {
 			cfg.Language = "zh-CN"
 		}
-	case domain.STTOMLX:
-		cfg.OMLXMode = domain.OMLXModeManaged
 	case domain.STTAliyun:
 		cfg.Region = "cn-beijing"
 	case domain.STTVolcengine:
@@ -147,7 +145,13 @@ func blankAuto(v string) string {
 	return v
 }
 
-const speechProviders = "apple_speech omlx openai deepgram assemblyai aliyun volcengine"
+var speechProviders = func() string {
+	providers := "apple_speech openai deepgram assemblyai aliyun volcengine"
+	if domain.OmniSupported() {
+		return "sglang_omni " + providers
+	}
+	return providers
+}()
 
 func speechModels() string {
 	names := []string{"auto"}
@@ -170,8 +174,7 @@ var fields = []field{
 	readOnly("stt.credentialLinked", "boolean", func(s *settings) any { return s.STT.Provider != domain.STTAppleSpeech && s.STT.CredentialKey != "" }),
 	readOnly("stt.requireOnDevice", "boolean", func(s *settings) any { return s.STT.RequireOnDevice }),
 	readOnly("stt.candidateCount", "integer", func(s *settings) any { return len(s.STT.Languages) }),
-	readOnly("stt.omlxMode", "string", func(s *settings) any { return s.STT.EffectiveOMLXMode() }),
-	selection("llm.provider", "none codex omlx ollama openai deepseek groq openrouter", llmProvider, setLLMProvider),
+	selection("llm.provider", "none codex anthropic gemini lmstudio ollama openai deepseek groq openrouter", llmProvider, setLLMProvider),
 	selection("llm.model", "auto gpt-4o-mini gpt-4o gpt-4.1-mini deepseek-chat deepseek-reasoner llama-3.3-70b-versatile openai/gpt-4o-mini llama3.2", func(s *settings) string { return auto(s.LLM.Model) }, func(s *settings, v string) { s.LLM.Model = blankAuto(v) }),
 	readOnly("llm.endpoint", "string", func(s *settings) any { return llmEndpoint(s.LLM) }),
 	readOnly("llm.credentialLinked", "boolean", func(s *settings) any { return s.LLM.CredentialKey != "" }),

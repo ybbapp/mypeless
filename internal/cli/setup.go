@@ -270,7 +270,7 @@ func (q *SetupCoordinator) Confirm(ctx context.Context, sid, id string, executor
 			rollback = domain.SetupRestoreAll
 			if service == "stt" {
 				q.state.Tests.LLM = "skipped"
-			} else if v.STT.Provider != domain.STTOMLX || v.LLM.Provider != "omlx" {
+			} else {
 				rollback = domain.SetupRestoreLLM
 			}
 			q.publish("restoring", "test_failed", "")
@@ -368,11 +368,6 @@ func (c invocation) executeSetup(ctx context.Context, d Desktop) output {
 		var data any
 		if c.Name == "setup inventory" {
 			inventory := q.inventory(ctx, s)
-			if d.VerifiedOMLX != nil {
-				if healthy, models, known := d.VerifiedOMLX(); known {
-					inventory.MergeVerifiedModels(healthy, models)
-				}
-			}
 			data = inventory
 		} else {
 			data = c.setupDoctor(ctx, d, s, state, q.instance)
@@ -393,7 +388,7 @@ func (c invocation) setupDoctor(ctx context.Context, d Desktop, s settings, stat
 		r.Checks[i].Next = nil
 	}
 	summary := map[string]any{}
-	for _, key := range []string{"stt.provider", "stt.language", "stt.requireOnDevice", "stt.endpoint", "stt.omlxMode", "stt.model",
+	for _, key := range []string{"stt.provider", "stt.language", "stt.requireOnDevice", "stt.endpoint", "stt.model",
 		"llm.provider", "llm.endpoint", "llm.model", "autoPolish"} {
 		summary[key] = lookup(key).read(&s)
 	}

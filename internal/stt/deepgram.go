@@ -33,7 +33,7 @@ func (e *Deepgram) connection(ctx context.Context, config domain.STTConfig, rout
 	if err != nil {
 		return nil, nil, err
 	}
-	return endpointAt(base, "/v1", "/listen", route), authHeader("Token " + key), nil
+	return endpointAt(base, "/v1", "/listen", route), authHeader("Token "+key, config), nil
 }
 
 func (e *Deepgram) Transcribe(ctx context.Context, audio domain.AudioBuffer, opts domain.TranscribeOptions) (domain.Transcription, error) {

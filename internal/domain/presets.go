@@ -1,13 +1,13 @@
 package domain
 
+import "slices"
+
 // STTModelPresets lists the supported built-in choices in display order.
 // A compatible server may also expose its own model IDs.
 func STTModelPresets(p STTProvider) []string {
 	switch p {
 	case STTSGLangOmni:
 		return []string{"Qwen3-ASR-1.7B-4bit", "Qwen3-ASR-1.7B-8bit", "Qwen3-ASR-0.6B-4bit", "Qwen3-ASR-0.6B-8bit"}
-	case STTOMLX:
-		return []string{"Qwen3-ASR-1.7B-4bit", "Qwen3-ASR-0.6B-8bit", "SenseVoiceSmall"}
 	case STTOpenAI:
 		return []string{"whisper-1", "gpt-4o-mini-transcribe", "gpt-4o-transcribe"}
 	case STTDeepgram:
@@ -73,21 +73,13 @@ func DictationPresetID(b HotkeyBinding) string {
 // LLMPreset returns the built-in endpoint and initial model without attaching
 // any existing Keychain item to a different service.
 func LLMPreset(id string) (LLMConfig, bool) {
-	cfg := LLMConfig{Provider: id}
-	switch id {
-	case string(LLMCodex), "omlx", "custom":
-	case "openai":
-		cfg.BaseURL, cfg.Model = "https://api.openai.com/v1", "gpt-4o-mini"
-	case "deepseek":
-		cfg.BaseURL, cfg.Model = "https://api.deepseek.com/v1", "deepseek-chat"
-	case "groq":
-		cfg.BaseURL, cfg.Model = "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"
-	case "openrouter":
-		cfg.BaseURL, cfg.Model = "https://openrouter.ai/api/v1", "openai/gpt-4o-mini"
-	case "ollama":
-		cfg.BaseURL, cfg.Model = "http://127.0.0.1:11434/v1", "llama3.2"
-	default:
-		return LLMConfig{}, false
+	if id == string(LLMCodex) {
+		return LLMConfig{Provider: id}, true
 	}
-	return cfg, true
+	for _, m := range BuiltinProviderPlugins() {
+		if m.ID == id && slices.Contains(m.Capabilities, "llm") {
+			return LLMConfig{Provider: id, BaseURL: m.BaseURL, Model: m.DefaultLLMModel}, true
+		}
+	}
+	return LLMConfig{}, false
 }

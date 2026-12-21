@@ -42,6 +42,10 @@ func FormatProviderDisplayName(raw string) string {
 		return "Groq"
 	case "ollama":
 		return "Ollama"
+	case "sglang_omni":
+		return "sglang-omni"
+	case "lmstudio":
+		return "LM Studio"
 	case "omlx":
 		return "oMLX"
 	case "happeny":

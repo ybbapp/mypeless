@@ -123,6 +123,7 @@ func (s AppSnapshot) Clone() AppSnapshot {
 // Controller is the UI's only application dependency. Commands can be called
 // from worker goroutines. Successful library changes publish a new snapshot.
 type Controller interface {
+	ProviderCommands
 	SyncCommands
 	// Snapshot returns immediately. Subscribe emits the current snapshot
 	// first and closes on context cancellation. Slow readers can skip

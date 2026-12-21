@@ -4,7 +4,9 @@ package domain
 
 import (
 	"encoding/json"
+	"maps"
 	"reflect"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -63,7 +65,7 @@ type STTProvider string
 const (
 	STTAppleSpeech STTProvider = "apple_speech"
 	STTSGLangOmni  STTProvider = "sglang_omni" // local managed sglang-omni (qwen3_asr_server)
-	STTOMLX        STTProvider = "omlx"        // local open-source MLX speech models via oMLX
+	STTOMLX        STTProvider = "omlx"        // Legacy settings and history only.
 	STTOpenAI      STTProvider = "openai"      // Whisper or a compatible endpoint, including localhost
 	STTDeepgram    STTProvider = "deepgram"
 	STTAssemblyAI  STTProvider = "assemblyai"
@@ -77,6 +79,8 @@ const (
 )
 
 type STTConfig struct {
+	ProviderID      string `json:"providerId,omitempty"`
+	ProviderOptions `json:"-"`
 	OMLXMode        string      `json:"omlxMode,omitempty"`
 	Provider        STTProvider `json:"provider"`
 	Model           string      `json:"model,omitempty"`
@@ -102,16 +106,6 @@ func (cfg STTConfig) EffectiveOMLXMode() string {
 		return OMLXModeExternal
 	}
 	return OMLXModeManaged
-}
-
-// NormalizeLegacyOMLXMode backfills omlxMode for provider=omlx rows written
-// before the field existed. It does not change an explicit mode.
-func (cfg *STTConfig) NormalizeLegacyOMLXMode() bool {
-	if cfg == nil || cfg.Provider != STTOMLX || strings.TrimSpace(cfg.OMLXMode) != "" {
-		return false
-	}
-	cfg.OMLXMode = cfg.EffectiveOMLXMode()
-	return true
 }
 
 // LLMProvider identifies the configured AI provider backend.
@@ -141,6 +135,8 @@ type LLMModelCooldown struct {
 // Codex app-server backend when Provider is LLMCodex. CredentialKey names an
 // item in SecretStore and may be empty for a local endpoint.
 type LLMConfig struct {
+	ProviderID              string `json:"providerId,omitempty"`
+	ProviderOptions         `json:"-"`
 	Provider                string      `json:"provider"`
 	BaseURL                 string      `json:"baseUrl"`
 	Model                   string      `json:"model"`
@@ -168,9 +164,11 @@ func (c LLMConfig) EffectiveFallbackCooldown() time.Duration {
 // Clone returns a copy of LLMConfig with Fallbacks deep-copied and any nested
 // Fallbacks stripped to prevent recursion.
 func (c LLMConfig) Clone() LLMConfig {
+	c.CustomHeaders = maps.Clone(c.CustomHeaders)
 	if c.Fallbacks != nil {
 		out := make([]LLMConfig, len(c.Fallbacks))
 		for i, fb := range c.Fallbacks {
+			fb.CustomHeaders = maps.Clone(fb.CustomHeaders)
 			fb.Fallbacks = nil
 			fb.FallbackCooldownSeconds = 0
 			out[i] = fb
@@ -198,19 +196,15 @@ func (c LLMConfig) CanonicalKey() string {
 			model = strings.TrimSpace(c.CachedModel)
 		}
 	}
+	if c.ProviderID != "" {
+		provider += "#" + c.ProviderID
+	}
 	return provider + "|" + baseURL + "|" + strings.ToLower(model)
 }
 
 func (c LLMConfig) isConfiguredCandidate(primary bool) bool {
 	if c.IsCodex() {
 		return true
-	}
-	isOMLX := strings.EqualFold(strings.TrimSpace(c.Provider), "omlx")
-	if isOMLX {
-		if primary {
-			return true
-		}
-		return strings.TrimSpace(c.Model) != "" || strings.TrimSpace(c.CachedModel) != "" || strings.TrimSpace(c.BaseURL) != ""
 	}
 	if strings.TrimSpace(c.BaseURL) == "" {
 		return false
@@ -280,6 +274,8 @@ const (
 )
 
 type Settings struct {
+	Providers       []ProviderProfile `json:"providers,omitempty"`
+	MigrationNotice string            `json:"migrationNotice,omitempty"`
 	GlobalDictation FeatureIntent    `json:"globalDictation"`
 	CostSafety      CostSafetyConfig `json:"costSafety,omitempty"`
 
@@ -376,10 +372,21 @@ func (settings *Settings) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func OmniSupported() bool { return runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" }
+
+// DesktopSTT selects the local runtime only for native Apple Silicon desktops.
+func DesktopSTT() STTConfig {
+	if OmniSupported() {
+		return STTConfig{Provider: STTSGLangOmni, RequireOnDevice: true}
+	}
+	return STTConfig{Provider: STTAppleSpeech, RequireOnDevice: true}
+}
+
 // DefaultSettings returns independent settings for a new installation.
 // Apple Speech initially requires on-device recognition. Cloud STT and an LLM
 // only run after the user configures them.
 func DefaultSettings() Settings {
+
 	return Settings{
 		GlobalDictation: IntentUnselected,
 		CostSafety:      CostSafetyConfig{DailyBudgetUSD: 1},

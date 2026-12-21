@@ -127,7 +127,7 @@ func TestSetupBoundaries(t *testing.T) {
 			t.Error(addr)
 		}
 	}
-	for _, args := range [][]string{{"llm.model=../bad"}, {"llm.model=x\nbad"}, {"stt.model=bad\x00"}, {"stt.language=en", "stt.language=zh"}, {"stt.languages=zh,zh"}, {"stt.model=" + strings.Repeat("x", 513)}} {
+	for _, args := range [][]string{{"stt.provider=omlx"}, {"stt.omlxMode=external"}, {"llm.model=../bad"}, {"llm.model=x\nbad"}, {"stt.model=bad\x00"}, {"stt.language=en", "stt.language=zh"}, {"stt.languages=zh,zh"}, {"stt.model=" + strings.Repeat("x", 513)}} {
 		if _, ok := proposalArgs(args); ok {
 			t.Error(args)
 		}
@@ -136,7 +136,7 @@ func TestSetupBoundaries(t *testing.T) {
 		runCLI(t, opts, 2, append([]string{"setup", "--json"}, args...)...)
 	}
 	base := domain.SetupSnapshot{Settings: domain.DefaultSettings(), ModelCapabilities: map[string]string{"speech": "stt", "chat": "llm"}}
-	for _, args := range []string{"stt.provider=omlx stt.model=chat", "llm.provider=ollama llm.model=speech", "stt.omlxMode=external stt.provider=omlx", "stt.provider=apple_speech stt.baseURL=https://example.com", "llm.provider=custom", "llm.provider=none autoPolish=true", "defaultSceneID=missing", "stt.provider=deepgram stt.model=whisper-1"} {
+	for _, args := range []string{"stt.provider=openai stt.model=chat", "llm.provider=ollama llm.model=speech", "stt.provider=apple_speech stt.baseURL=https://example.com", "llm.provider=custom", "llm.provider=none autoPolish=true", "defaultSceneID=missing", "stt.provider=deepgram stt.model=whisper-1"} {
 		values, ok := proposalArgs(strings.Fields(args))
 		if !ok {
 			t.Fatal(args)
@@ -219,13 +219,12 @@ func TestSetupWireRequest(t *testing.T) {
 
 func TestSetupRoutesAndImplicitChanges(t *testing.T) {
 	s := domain.DefaultSettings()
-	s.STT = domain.STTConfig{Provider: domain.STTOMLX, BaseURL: "http://127.0.0.1:7777/v1", CredentialKey: "PRIVATE", Model: "PRIVATE"}
-	s.LLM = domain.LLMConfig{Provider: "omlx", BaseURL: s.STT.BaseURL, CredentialKey: "PRIVATE", CachedModel: "PRIVATE"}
+	s.STT = domain.STTConfig{Provider: domain.STTOpenAI, BaseURL: "http://127.0.0.1:7777/v1", CredentialKey: "PRIVATE", Model: "PRIVATE"}
+	s.LLM = domain.LLMConfig{Provider: "custom", BaseURL: s.STT.BaseURL, CredentialKey: "PRIVATE", CachedModel: "PRIVATE"}
 	s.AutoPolish = true
 	base := domain.SetupSnapshot{Settings: s, SceneIDs: []string{"polish", "email"}, ModelCapabilities: map[string]string{"speech": "stt", "chat": "llm"}}
 	for _, args := range []string{
 		"stt.provider=apple_speech llm.provider=none",
-		"stt.model=speech stt.omlxMode=managed llm.provider=none",
 		"stt.model=speech llm.model=chat defaultSceneID=email",
 		"stt.region=ap-southeast-1 stt.provider=aliyun llm.provider=none",
 		"stt.requireOnDevice=false stt.provider=apple_speech llm.provider=none",

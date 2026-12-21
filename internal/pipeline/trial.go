@@ -46,6 +46,13 @@ func (c *Controller) StartTrial(parent context.Context, opts domain.TrialOptions
 	if c.deps.Audio == nil || c.deps.STT == nil {
 		return 0, domain.ErrInvalidConfig
 	}
+	if opts.Config.ProviderID != "" {
+		config, err := c.Snapshot().Settings.ResolveSTT(opts.Config)
+		if err != nil {
+			return 0, err
+		}
+		opts.Config = config
+	}
 	opts.Config.Languages = slices.Clone(opts.Config.Languages)
 	if opts.Config.Provider == "" || opts.Config.Provider == domain.STTAppleSpeech {
 		opts.Config.Provider = domain.STTAppleSpeech
@@ -297,7 +304,7 @@ func (c *Controller) captureTrial(ctx context.Context, s *trialSession, opts dom
 	c.updateTrial(s, domain.TrialTranscribing, nil)
 	speech, cancel := context.WithTimeout(ctx, stt.TranscriptionTimeout)
 	defer cancel()
-	managed := cfg.Provider == domain.STTSGLangOmni || (cfg.Provider == domain.STTOMLX && cfg.EffectiveOMLXMode() == domain.OMLXModeManaged)
+	managed := cfg.Provider == domain.STTSGLangOmni
 	local := cfg.Provider == domain.STTAppleSpeech || managed || localLLM(domain.LLMConfig{BaseURL: cfg.BaseURL})
 	if !local && safety.DailyBudgetEnabled && c.deps.Usage != nil {
 		cost, err := c.deps.Usage.TodayCloudCostUSD(speech, c.now().Local())

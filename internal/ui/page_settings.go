@@ -232,13 +232,14 @@ func renderSettingsSpeech(s *appState, lang domain.Language, qrExpanded *mygoui.
 	// Card 2: Speech-to-Text (Engine + Language + Model only; zero server/key forms)
 	providers := []domain.STTProvider{
 		domain.STTAppleSpeech,
-		domain.STTSGLangOmni,
-		domain.STTOMLX,
 		domain.STTOpenAI,
 		domain.STTDeepgram,
 		domain.STTAssemblyAI,
 		domain.STTAliyun,
 		domain.STTVolcengine,
+	}
+	if domain.OmniSupported() {
+		providers = append([]domain.STTProvider{domain.STTSGLangOmni}, providers...)
 	}
 	provNames := make([]string, len(providers))
 	for i, p := range providers {
@@ -300,20 +301,17 @@ func renderSettingsSpeech(s *appState, lang domain.Language, qrExpanded *mygoui.
 					mygoui.Divider()
 					settingSwitchRow(t(s.tr, lang, "settings.onDeviceOnly"), t(s.tr, lang, "settings.onDeviceOnlyHint"), sttOnDeviceSig)
 					mygoui.Divider()
-					renderLocalSTTRecommendationCallout(s, lang, func() {
-						provSelected.Set(sttProviderName(s.tr, lang, domain.STTSGLangOmni))
-					})
+					if domain.OmniSupported() {
+						renderLocalSTTRecommendationCallout(s, lang, func() {
+							provSelected.Set(sttProviderName(s.tr, lang, domain.STTSGLangOmni))
+						})
+					}
 				})
 				return
 			}
 
-			if prov == domain.STTSGLangOmni {
+			if prov == domain.STTSGLangOmni && domain.OmniSupported() {
 				mygoui.Text(t(s.tr, lang, "settings.omni.engineSummary")).Style(mutedTextStyle)
-				return
-			}
-
-			if prov == domain.STTOMLX {
-
 				return
 			}
 
@@ -395,10 +393,8 @@ func renderSettingsSpeech(s *appState, lang domain.Language, qrExpanded *mygoui.
 		})
 	})
 	mygoui.DynamicOn(func() domain.STTProvider { return s.settingsDraft.Get().STT.Provider }, func(provider domain.STTProvider) {
-		if provider == domain.STTSGLangOmni {
+		if provider == domain.STTSGLangOmni && domain.OmniSupported() {
 			renderOmniEngineCard(s, lang)
-		} else if provider == domain.STTOMLX {
-			renderOMLXEngineCard(s, lang)
 		} else if isCloudSTTProvider(provider) {
 			renderSettingsCloudSTTKeysCard(s, lang)
 		}
@@ -773,6 +769,7 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 			llmBaseURL.Set("")
 			llmModel.Set("")
 			s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+				c.LLM.ProviderID = ""
 				c.LLM.Provider = string(domain.LLMCodex)
 				c.LLM.BaseURL = ""
 				c.LLM.Model = ""
@@ -782,23 +779,6 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 				return c
 			})
 			probeCodex()
-		case p.ID == "omlx":
-			nextModel := ""
-			if lastThirdParty.Provider == "omlx" && strings.TrimSpace(lastThirdParty.Model) != "" {
-				nextModel = lastThirdParty.Model
-			}
-			llmBaseURL.Set("")
-			llmModel.Set(nextModel)
-			s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
-				c.LLM.Provider = "omlx"
-				c.LLM.BaseURL = ""
-				c.LLM.Model = nextModel
-				c.LLM.ReasoningEffort = ""
-				if c.LLM.CredentialKey == "" && lastThirdParty.CredentialKey != "" {
-					c.LLM.CredentialKey = lastThirdParty.CredentialKey
-				}
-				return c
-			})
 		default:
 			nextBaseURL := p.BaseURL
 			nextModel := p.Model
@@ -817,6 +797,7 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 			llmBaseURL.Set(nextBaseURL)
 			llmModel.Set(nextModel)
 			s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+				c.LLM.ProviderID = ""
 				c.LLM.Provider = p.ID
 				c.LLM.BaseURL = nextBaseURL
 				c.LLM.Model = nextModel
@@ -850,7 +831,7 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 			if strings.EqualFold(strings.TrimSpace(cfg.Model), string(domain.LLMCodex)) {
 				cfg.Model = ""
 			}
-		} else if cfg.Provider != "omlx" && cfg.CredentialKey == "" && hasLLMKey.Peek() {
+		} else if cfg.CredentialKey == "" && hasLLMKey.Peek() {
 			cfg.CredentialKey = llmCredKey
 		}
 		llmTestOk.Set(false)
@@ -1013,9 +994,6 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 
 					// Third-party provider inline configuration (zero outer box)
 					mygoui.Column().Style(style.Gap(10)).Children(func() {
-						if presetID == "omlx" {
-							mygoui.Text(t(s.tr, lang, "settings.llmOmlxTip")).Style(mutedTextStyle)
-						}
 
 						if llmPresetNeedsBaseURL(presetID) {
 							mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10)).Children(func() {
@@ -1038,7 +1016,7 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 									return
 								}
 								cfg := s.settingsDraft.Peek().LLM
-								if cfg.Provider != "omlx" && cfg.CredentialKey == "" && hasLLMKey.Peek() {
+								if cfg.CredentialKey == "" && hasLLMKey.Peek() {
 									cfg.CredentialKey = llmCredKey
 								}
 								s.runAsync(func() {
@@ -1069,7 +1047,7 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 							})
 						})
 
-						// API Key (Keychain) — hidden for oMLX and Codex
+						// API Key (Keychain) — hidden for Codex
 						if llmPresetNeedsAPIKey(presetID) {
 							mygoui.Column().Style(style.Gap(6)).Children(func() {
 								mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
@@ -1142,35 +1120,6 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 					})
 				})
 
-				// Lightweight inline warning for SenseVoiceSmall + local oMLX LLM (zero nested box)
-				mygoui.Show(func() bool {
-					cfg := s.settingsDraft.Get()
-					return cfg.STT.Provider == domain.STTOMLX &&
-						strings.EqualFold(strings.TrimSpace(cfg.STT.Model), "SenseVoiceSmall") &&
-						strings.EqualFold(strings.TrimSpace(cfg.LLM.Provider), "omlx")
-				}, func() {
-					mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6)).Children(func() {
-						mygoui.Box().Style(
-							style.Width(6),
-							style.Height(6),
-							style.Radius(3),
-							style.NoShrink(true),
-							style.Dynamic(func() style.Attr {
-								fg, _ := toneColors(mygoui.Current().Theme().Dark, toneWarning)
-								return style.Background(fg)
-							}),
-						)
-						mygoui.Text(t(s.tr, lang, "settings.aiPolishSenseVoiceLocalWarning")).Style(
-							style.FontSize(12),
-							style.Grow(1),
-							style.Width(0),
-							style.Dynamic(func() style.Attr {
-								fg, _ := toneColors(mygoui.Current().Theme().Dark, toneWarning)
-								return style.TextColor(fg)
-							}),
-						)
-					})
-				})
 			})
 
 			// 2. Fallback models & priority failover
@@ -1381,7 +1330,6 @@ func fallbackLLMPresets(lang domain.Language, codexAvailable bool) []llmPreset {
 	}
 	return []llmPreset{
 		{ID: string(domain.LLMCodex), Label: codexLbl},
-		{ID: "omlx", Label: "oMLX", Model: "Qwen3.5-4B"},
 		{ID: "openai", Label: "OpenAI", BaseURL: "https://api.openai.com/v1", Model: "gpt-4o-mini"},
 		{ID: "deepseek", Label: "DeepSeek", BaseURL: "https://api.deepseek.com/v1", Model: "deepseek-chat"},
 		{ID: "openrouter", Label: "OpenRouter", BaseURL: "https://openrouter.ai/api/v1", Model: "openai/gpt-4o-mini"},
@@ -1396,7 +1344,7 @@ func detectFallbackPresetID(cfg domain.LLMConfig) string {
 	}
 	prov := strings.ToLower(strings.TrimSpace(cfg.Provider))
 	switch prov {
-	case "omlx", "openai", "deepseek", "openrouter", "gemini":
+	case "openai", "deepseek", "openrouter", "gemini":
 		return prov
 	}
 	normURL := strings.TrimRight(strings.ToLower(strings.TrimSpace(cfg.BaseURL)), "/")
@@ -1540,7 +1488,7 @@ func nextDefaultFallbackPreset(presets []llmPreset, primary domain.LLMConfig, ex
 	for _, fb := range existing {
 		used[strings.ToLower(strings.TrimSpace(detectFallbackPresetID(fb)))] = true
 	}
-	order := []string{"deepseek", "openai", "openrouter", "gemini", "omlx", string(domain.LLMCodex), "custom"}
+	order := []string{"deepseek", "openai", "openrouter", "gemini", string(domain.LLMCodex), "custom"}
 	for _, id := range order {
 		if id == string(domain.LLMCodex) && !codexAvailable {
 			continue
@@ -1757,7 +1705,7 @@ func renderSettingsAIFallbackSection(
 						if hasCDCtrl {
 							key := cd.Key
 							mygoui.Button(t(s.tr, lang, "settings.aiFallbackRecoverNow")).
-								Label(t(s.tr, lang, "settings.aiFallbackRecoverNow") + " " + formatCooldownModelName(cd)).
+								Label(t(s.tr, lang, "settings.aiFallbackRecoverNow")+" "+formatCooldownModelName(cd)).
 								Style(style.Padding(3, 10), style.NoShrink(true)).
 								OnClick(func() {
 									cdCtrl.ClearModelCooldown(key)
@@ -2115,15 +2063,12 @@ func renderSettingsAIFallbackSection(
 							renderMoveRemoveButtons()
 						})
 
-						// Optional secondary details: BaseURL for Custom, tip for oMLX, compact Keychain slot for remote providers
+						// Optional secondary details: BaseURL for Custom, compact Keychain slot for remote providers
 						if presetID == "custom" {
 							mygoui.TextInput(urlSig).
 								Placeholder("https://api.example.com/v1").
 								Label(t(s.tr, lang, "settings.aiFallbackBaseURLLabel", rank)).
 								Style(style.Width(style.Fill))
-						}
-						if presetID == "omlx" {
-							mygoui.Text(t(s.tr, lang, "settings.aiFallbackOmlxHint")).Style(mutedTextStyle, style.Width(style.Fill))
 						}
 						if needsKey {
 							mygoui.Show(func() bool { return hasKey.Get() && !editingKey.Get() }, func() {

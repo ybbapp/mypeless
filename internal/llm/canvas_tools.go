@@ -76,7 +76,6 @@ type toolChatPayload struct {
 	Tools          []ToolDefinition `json:"tools,omitempty"`
 	ToolChoice     any              `json:"tool_choice,omitempty"`
 	Temperature    *float64         `json:"temperature,omitempty"`
-	Template       map[string]bool  `json:"chat_template_kwargs,omitempty"`
 	PromptCacheKey string           `json:"prompt_cache_key,omitempty"`
 	MaxTokens      int              `json:"max_tokens,omitempty"`
 }
@@ -103,13 +102,16 @@ func isToolsUnsupportedError(lower string) bool {
 
 // ChatTools sends a single non-streaming OpenAI-compatible Chat Completions
 // request with tool definitions, reusing credential resolution, /v1 fallback,
-// prompt_cache_key auto-degradation, oMLX thinking suppression, and usage emission.
+// prompt_cache_key auto-degradation, and usage emission.
 func (c *OpenAIClient) ChatTools(ctx context.Context, config domain.LLMConfig, req ToolChatRequest) (outResp ToolChatResponse, outErr error) {
+	if anthropic(config) {
+		return ToolChatResponse{}, ErrToolsUnsupported
+	}
 	startedAt := time.Now()
 	if strings.TrimSpace(config.Model) == "" {
 		config.Model = config.CachedModel
 	}
-	baseURL, apiKey, omlx, err := c.prepareConfig(ctx, config, true)
+	baseURL, apiKey, err := c.prepareConfig(ctx, config, true)
 	if err != nil {
 		return ToolChatResponse{}, err
 	}
@@ -126,9 +128,6 @@ func (c *OpenAIClient) ChatTools(ctx context.Context, config domain.LLMConfig, r
 		PromptCacheKey: strings.TrimSpace(req.PromptCacheKey),
 		MaxTokens:      req.MaxTokens,
 	}
-	if omlx {
-		payload.Template = map[string]bool{"enable_thinking": false}
-	}
 	if payload.PromptCacheKey != "" && c.promptCacheKeyUnsupported(baseURL, payload.Model) {
 		payload.PromptCacheKey = ""
 	}
@@ -138,7 +137,7 @@ func (c *OpenAIClient) ChatTools(ctx context.Context, config domain.LLMConfig, r
 		if err != nil {
 			return nil, err
 		}
-		return c.doWithV1Fallback(callCtx, http.MethodPost, baseURL, "/chat/completions", "application/json", apiKey, bodyBytes)
+		return c.doWithV1Fallback(callCtx, config, http.MethodPost, baseURL, "/chat/completions", "application/json", apiKey, bodyBytes)
 	}
 
 	resp, err := send()

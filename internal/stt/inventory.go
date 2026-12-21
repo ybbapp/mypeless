@@ -2,12 +2,10 @@ package stt
 
 import (
 	"context"
-	"encoding/json"
 	"net"
 	"net/url"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -38,10 +36,6 @@ type LocalInventory struct {
 	FreeSpace     string              `json:"freeGiB"`
 	AppleLanguage string              `json:"appleLanguage"`
 	AppleOnDevice string              `json:"appleOnDevice"`
-	Installed     bool                `json:"omlxInstalled"`
-	Configured    bool                `json:"omlxConfigured"`
-	Running       bool                `json:"omlxRunning"`
-	Health        string              `json:"omlxHealth"`
 	Models        []InventoryModel    `json:"models"`
 	Recommended   []InventoryModel    `json:"recommended"`
 	Endpoints     []InventoryEndpoint `json:"endpoints"`
@@ -59,91 +53,6 @@ func ValidModelID(id string) bool {
 		}
 	}
 	return true
-}
-
-func inventoryModel(info OMLXModelInfo) InventoryModel {
-	m := InventoryModel{ID: info.ID, Capability: "unknown", State: "downloaded"}
-	if info.Loaded {
-		m.State = "loaded"
-	}
-	switch strings.ToLower(info.ModelType) {
-	case "audio_stt", "whisper", "qwen3_asr", "sensevoice":
-		m.Capability = "stt"
-	case "llm", "vlm", "text", "llama", "qwen2", "qwen3", "mistral", "gemma":
-		m.Capability = "llm"
-	default:
-		for _, r := range OMLXRecommendedModels() {
-			if r.ID == info.ID || r.RepoID == info.ID {
-				m.Capability = "stt"
-			}
-		}
-	}
-	return m
-}
-
-// MergeVerifiedModels consumes a desktop-owned snapshot of the managed server.
-// A PID or port alone is insufficient to authorize an API request.
-func (v *LocalInventory) MergeVerifiedModels(healthy bool, models []OMLXModelInfo) {
-	v.Health = "unhealthy"
-	if !healthy {
-		return
-	}
-	v.Health = "healthy"
-	v.Running = true
-	v.Models = []InventoryModel{}
-	for _, m := range models[:min(len(models), 256)] {
-		if ValidModelID(m.ID) && len(m.ModelType) <= 64 {
-			v.Models = append(v.Models, inventoryModel(m))
-		}
-	}
-}
-
-func (v *LocalInventory) scanModels(dir string) {
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return
-	}
-	defer root.Close()
-	f, err := root.Open(".")
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	entries, _ := f.ReadDir(256)
-	for _, e := range entries {
-		if !e.IsDir() || !ValidModelID(e.Name()) {
-			continue
-		}
-		name := filepath.Join(e.Name(), "config.json")
-		stat, err := root.Lstat(name)
-		if err != nil || !stat.Mode().IsRegular() || stat.Size() > 256<<10 {
-			continue
-		}
-		raw, err := root.ReadFile(name)
-		var meta struct {
-			Type string `json:"model_type"`
-		}
-		if err != nil || json.Unmarshal(raw, &meta) != nil || len(meta.Type) > 64 {
-			continue
-		}
-		m := inventoryModel(OMLXModelInfo{ID: e.Name(), ModelType: meta.Type})
-		m.State = "unknown"
-		folder, err := root.Open(e.Name())
-		if err != nil {
-			continue
-		}
-		files, _ := folder.ReadDir(256)
-		folder.Close()
-		for _, file := range files {
-			if strings.HasSuffix(file.Name(), ".safetensors") {
-				if info, err := file.Info(); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
-					m.State = "downloaded"
-					break
-				}
-			}
-		}
-		v.Models = append(v.Models, m)
-	}
 }
 
 func (v *LocalInventory) addEndpoint(service, kind, raw, model string) {
@@ -172,23 +81,20 @@ func InspectLocalInventory(ctx context.Context, s domain.Settings) LocalInventor
 func inspectModels(s domain.Settings) LocalInventory {
 	v := LocalInventory{
 		Architecture: runtime.GOARCH, Memory: "unknown", FreeSpace: "unknown",
-		AppleLanguage: "auto", AppleOnDevice: "unknown", Health: "unknown",
+		AppleLanguage: "auto", AppleOnDevice: "unknown",
 		Models: []InventoryModel{}, Endpoints: []InventoryEndpoint{},
 	}
-	v.Installed, v.Configured = InspectManagedOMLX()
-	home, _ := os.UserHomeDir()
-	if checkManagedDir(home) == nil {
-		dir := defaultModelDir(home)
-		if cfg, err := readManaged(home); err == nil {
-			dir = cfg.ModelDir
-			v.Running = (&OMLXManager{}).managedPID() > 0
+	if domain.OmniSupported() {
+		for _, m := range NewOmniInstaller().ScanModels() {
+			item := InventoryModel{ID: m.Spec.ID, Capability: "stt", State: "unknown"}
+			if m.Installed {
+				item.State = "downloaded"
+				v.Models = append(v.Models, item)
+			}
+			v.Recommended = append(v.Recommended, item)
 		}
-		v.scanModels(dir)
 	}
-	for _, r := range OMLXRecommendedModels() {
-		v.Recommended = append(v.Recommended, InventoryModel{r.ID, "stt", "unknown", r.SizeLabel})
-	}
-	if s.STT.Provider == domain.STTOpenAI || s.STT.Provider == domain.STTOMLX {
+	if s.STT.Provider == domain.STTOpenAI {
 		v.addEndpoint("stt", "compatible", s.STT.BaseURL, s.STT.Model)
 	}
 	kind := "compatible"

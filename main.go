@@ -149,10 +149,11 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	if settingsErr == nil {
 		if stored, err := store.HasSettings(ctx); err != nil {
 			log.Printf("check saved settings: %v", err)
-		} else if next := i18n.ApplyInstallLanguage(settings, stored); next.Language != settings.Language {
-			settings = next
+		} else if !stored {
+			settings = i18n.ApplyInstallLanguage(settings, false)
+			settings.STT = domain.DesktopSTT()
 			if err := store.SaveSettings(ctx, settings); err != nil {
-				log.Printf("persist system language: %v", err)
+				log.Printf("persist desktop defaults: %v", err)
 			}
 		}
 	}
@@ -166,20 +167,15 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	engine := cloudsync.NewEngine(store, cloudsync.NewFS(""), secrets, cloudsync.WithProfile(profileStore))
 	agentMgr := agentcli.NewManager()
 	agentRunner := agentMgr.Runner()
-	omlxMgr := stt.NewOMLXManager(secrets)
 	omniInst := stt.NewOmniInstaller()
 	omniMgr := stt.NewOmniManager(stt.WithOmniManagerInstaller(omniInst))
-	closeOMLXOnEarlyReturn := true
+	closeOmniOnEarlyReturn := true
 	defer func() {
-		if closeOMLXOnEarlyReturn {
+		if closeOmniOnEarlyReturn {
 			omniMgr.Close()
-			omlxMgr.Close()
 		}
 	}()
-	openaiClient := llm.NewOpenAIClient(secrets, llm.WithOMLXMode(func(ctx context.Context) string {
-		current, _ := store.LoadSettings(ctx)
-		return current.STT.OMLXMode
-	}))
+	openaiClient := llm.NewOpenAIClient(secrets)
 	codexPool := codexrpc.NewCodexPool(codexrpc.CodexConfig{FindBinary: agentcli.FindBinary})
 	codexClient := llm.NewCodexClient(codexPool)
 	llmClient := llm.NewRouterClient(openaiClient, codexClient)
@@ -193,7 +189,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		Audio:          phonemic.NewRouterRecorder(localAudio, phoneMic),
 		Hotkeys:        hotkey.NewManager(),
 		Native:         bridge,
-		STT:            stt.NewRegistry(secrets, stt.WithOMLXManager(omlxMgr), stt.WithOmniManager(omniMgr), stt.WithOmniInstaller(omniInst)),
+		STT:            stt.NewRegistry(secrets, stt.WithOmniManager(omniMgr), stt.WithOmniInstaller(omniInst)),
 		LLM:            llmClient,
 		CodexAvailable: codexPool.Available,
 		CanvasDriverProvider: func(llmCfg domain.LLMConfig) canvas.DriverFactory {
@@ -230,14 +226,9 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 			return setOpenAtLogin(app, enabled)
 		},
 	}, pipeline.WithSyncEngine(engine))
-	omlxMgr.SetManagedNeeded(func() bool {
-		s := ctrl.Snapshot().Settings
-		return s.STT.EffectiveOMLXMode() == domain.OMLXModeManaged && (s.STT.Provider == domain.STTOMLX || s.LLM.Provider == "omlx")
-	})
 	omniMgr.SetManagedNeeded(func() bool {
 		return ctrl.Snapshot().Settings.STT.Provider == domain.STTSGLangOmni
 	})
-	go watchManagedOMLXIntent(ctx, ctrl.Subscribe(ctx), omlxMgr)
 	go watchManagedOmniIntent(ctx, ctrl.Subscribe(ctx), omniMgr)
 	phoneMic.SetHostVersion(appVersion, hostProtocolVer)
 	phoneMic.SetCompute(ctrl)
@@ -333,12 +324,11 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 			log.Printf("record maintenance usage: %v", err)
 		}
 	}
-	closeOMLXOnEarlyReturn = false
+	closeOmniOnEarlyReturn = false
 	app.OnBeforeQuit(func(*mygo.QuitEvent) {
 		agentRunner.Cancel()
 		_ = codexPool.Close()
 		omniMgr.Close()
-		omlxMgr.Close()
 		micMonitor.Stop()
 		historyPlayer.Stop()
 	})
@@ -347,8 +337,8 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		profileSvc = profileStore
 	}
 	cliExecutable, _ := os.Executable()
-	setup := &desktopSetup{ctrl: ctrl, store: store, secrets: secrets, manager: omlxMgr, executable: cliExecutable}
-	desktopCLI := cli.Desktop{Controller: ctrl, Store: store, Version: appVersion, VerifiedOMLX: omlxMgr.VerifiedOMLX}
+	setup := &desktopSetup{ctrl: ctrl, store: store, secrets: secrets, executable: cliExecutable}
+	desktopCLI := cli.Desktop{Controller: ctrl, Store: store, Version: appVersion}
 	if server != nil {
 		setup.SetupCoordinator, err = cli.NewSetupCoordinator(path, setup.snapshot)
 		if err != nil {
@@ -399,7 +389,6 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 		MicMonitor:         micMonitor,
 		HistoryAudioPlayer: historyPlayer,
 		PhoneMic:           phoneMic,
-		OMLX:               omlxMgr,
 		Omni:               &omniServiceAdapter{inst: omniInst, mgr: omniMgr},
 		Profile:            profileSvc,
 		AgentCLI:           ui.NewAgentCLIAdapter(agentMgr, agentRunner),
@@ -594,39 +583,7 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	if shouldShowMainWindowOnLaunch(ctrl.Snapshot().Settings) {
 		showMain()
 	}
-	if speech := ctrl.Snapshot().Settings.STT; speech.Provider == domain.STTOMLX && speech.EffectiveOMLXMode() == domain.OMLXModeManaged {
-		go func() {
-			if _, err := omlxMgr.EnsureRunning(ctx); err != nil &&
-				!errors.Is(err, stt.ErrOMLXAutoStartDisabled) &&
-				!errors.Is(err, stt.ErrOMLXClosed) &&
-				!errors.Is(err, stt.ErrOMLXUserStopped) &&
-				!errors.Is(err, stt.ErrOMLXNotNeeded) {
-				log.Printf("auto-start managed oMLX: %v", err)
-			}
-		}()
-	}
 	return nil
-}
-
-func watchManagedOMLXIntent(ctx context.Context, snapshots <-chan domain.AppSnapshot, mgr *stt.OMLXManager) {
-	if mgr == nil {
-		return
-	}
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case snap, ok := <-snapshots:
-			if !ok {
-				return
-			}
-			s := snap.Settings
-			needed := s.STT.EffectiveOMLXMode() == domain.OMLXModeManaged && (s.STT.Provider == domain.STTOMLX || s.LLM.Provider == "omlx")
-			if !needed {
-				mgr.CancelAutoRecovery()
-			}
-		}
-	}
 }
 
 func watchManagedOmniIntent(ctx context.Context, snapshots <-chan domain.AppSnapshot, mgr *stt.OmniManager) {

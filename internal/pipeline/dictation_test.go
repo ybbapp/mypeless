@@ -445,6 +445,10 @@ func dictationFixture(t *testing.T, deps Deps, engine domain.STTEngine, configur
 	settings.AutoInject = true
 	settings.AutoPolish = false
 	configure(&settings)
+	// Legacy fixtures represent a local compatible server. Give the fake an explicit endpoint.
+	if settings.LLM.Provider == "omlx" && settings.LLM.BaseURL == "" {
+		settings.LLM.BaseURL = "http://127.0.0.1:8000/v1"
+	}
 	if err := ctrl.UpdateSettings(context.Background(), settings); err != nil {
 		t.Fatal(err)
 	}
@@ -1363,7 +1367,7 @@ func TestStreamingPushFailureLogsError(t *testing.T) {
 	samples := make([]float32, 1600) // 0.1s
 	audio := &fakeAudio{stopBuf: domain.AudioBuffer{Format: format, Samples: samples, Duration: 100 * time.Millisecond}}
 	engine := &fakeStreamEngine{
-		fakeSTTEngine: &fakeSTTEngine{id: domain.STTOMLX, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+		fakeSTTEngine: &fakeSTTEngine{id: domain.STTSGLangOmni, fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
 			return domain.Transcription{Text: "fallback full text"}, nil
 		}},
 		start: func(context.Context, domain.TranscribeOptions, func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
@@ -1538,7 +1542,7 @@ func TestIncrementalFinishHighQualityStreamZeroReplay(t *testing.T) {
 	var batchCalls, finishCalls, finishIncCalls atomic.Int32
 	engine := &fakeStreamEngine{
 		fakeSTTEngine: &fakeSTTEngine{
-			id: domain.STTOMLX,
+			id: domain.STTSGLangOmni,
 			fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
 				batchCalls.Add(1)
 				return domain.Transcription{Text: "unexpected batch"}, nil
@@ -1579,7 +1583,7 @@ func TestIncrementalFinishHighQualityStreamZeroReplay(t *testing.T) {
 
 	native := &fakeNative{}
 	ctrl, sub := dictationFixture(t, Deps{Audio: audioRec, Native: native, LLM: llmStub}, engine, func(s *domain.Settings) {
-		s.STT = domain.STTConfig{Provider: domain.STTOMLX, Model: "Qwen3-ASR"}
+		s.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Model: "Qwen3-ASR"}
 		s.AutoPolish = true
 		s.DisablePolishFastPath = true
 		s.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost/v1", Model: "gpt-4o-mini"}
@@ -1640,7 +1644,7 @@ func TestPolishModelRequestsFullAudioReplay(t *testing.T) {
 			batchRelease := make(chan struct{})
 			engine := &fakeStreamEngine{
 				fakeSTTEngine: &fakeSTTEngine{
-					id: domain.STTOMLX,
+					id: domain.STTSGLangOmni,
 					fn: func(_ context.Context, gotBuf domain.AudioBuffer, _ domain.TranscribeOptions) (domain.Transcription, error) {
 						batchCalls.Add(1)
 						if len(gotBuf.Samples) != len(stopBuf.Samples) {
@@ -1701,7 +1705,7 @@ func TestPolishModelRequestsFullAudioReplay(t *testing.T) {
 
 			native := &fakeNative{}
 			ctrl, sub := dictationFixture(t, Deps{Audio: audioRec, Native: native, LLM: llmStub}, engine, func(s *domain.Settings) {
-				s.STT = domain.STTConfig{Provider: domain.STTOMLX, Model: "Qwen3-ASR"}
+				s.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Model: "Qwen3-ASR"}
 				s.AutoPolish = true
 				s.DisablePolishFastPath = true
 				s.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost/v1", Model: "gpt-4o-mini"}
@@ -1746,7 +1750,7 @@ func TestPolishModelRequestsFullAudioReplay(t *testing.T) {
 			fb := waitForSnapshot(t, filteredSub, func(s domain.AppSnapshot) bool {
 				return s.Capsule.Phase == domain.CapsuleTranscribing && s.Capsule.Stage == domain.StageSTTFallback
 			}).Capsule
-			if fb.StageDetail != "oMLX" || fb.PartialText != "" || fb.PolishedText != "" {
+			if fb.StageDetail != "Omni" || fb.PartialText != "" || fb.PolishedText != "" {
 				t.Fatalf("unexpected StageSTTFallback capsule state: %+v", fb)
 			}
 			close(batchRelease)
@@ -1821,7 +1825,7 @@ func TestAutoPolishDisabledUsesConservativeFinish(t *testing.T) {
 	var finishCalls, finishIncCalls atomic.Int32
 	engine := &fakeStreamEngine{
 		fakeSTTEngine: &fakeSTTEngine{
-			id: domain.STTOMLX,
+			id: domain.STTSGLangOmni,
 			fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
 				t.Error("unexpected batch Transcribe")
 				return domain.Transcription{}, nil
@@ -1847,7 +1851,7 @@ func TestAutoPolishDisabledUsesConservativeFinish(t *testing.T) {
 
 	native := &fakeNative{}
 	ctrl, sub := dictationFixture(t, Deps{Audio: audioRec, Native: native}, engine, func(s *domain.Settings) {
-		s.STT = domain.STTConfig{Provider: domain.STTOMLX, Model: "Qwen3-ASR"}
+		s.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Model: "Qwen3-ASR"}
 		s.AutoPolish = false
 	})
 
@@ -1885,7 +1889,7 @@ func TestLiveCanvasDirectPolishSupportsFullASRReplay(t *testing.T) {
 	var emitPartial func(domain.PartialTranscript)
 	engine := &fakeStreamEngine{
 		fakeSTTEngine: &fakeSTTEngine{
-			id: domain.STTOMLX,
+			id: domain.STTSGLangOmni,
 			fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
 				batchCalls.Add(1)
 				return domain.Transcription{Text: "请把画布直接润色路径也接入整段重识别机制", Language: "zh"}, nil
@@ -1946,7 +1950,7 @@ func TestLiveCanvasDirectPolishSupportsFullASRReplay(t *testing.T) {
 		LLM:                 llmStub,
 		CanvasDriverFactory: factory,
 	}, engine, func(s *domain.Settings) {
-		s.STT = domain.STTConfig{Provider: domain.STTOMLX, Model: "Qwen3-ASR"}
+		s.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Model: "Qwen3-ASR"}
 		s.AutoPolish = true
 		s.LiveCanvas = true
 		s.DisablePolishFastPath = true
