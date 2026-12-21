@@ -138,6 +138,7 @@ type PolishRequest struct {
 
 	GlobalInstructions string
 	Glossary           string
+	RecalledGlossary   string
 	StaticSceneRules   []PolishSceneRule
 	ActiveRuleID       string
 	ActiveRuleOverflow string

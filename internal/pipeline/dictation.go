@@ -967,7 +967,7 @@ func (c *Controller) runDictationPipeline(
 		resolved := c.resolvePolishStructured(procCtx, target, settings)
 		resolvedScene := resolved.scene
 
-		if directRes, ok := rec.canvas.tryZeroLatencyCommit(rawText, settings, target); ok {
+		if directRes, ok := rec.canvas.tryZeroLatencyCommit(rawText, settings, target, resolvedScene); ok {
 			canvasLearnSnap = directRes.finalSnap
 			processedText = strings.TrimSpace(directRes.text)
 			c.mu.Lock()

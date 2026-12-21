@@ -1016,3 +1016,407 @@ func TestVocabOnDemandRecallAndCanvasNoDuplication(t *testing.T) {
 		}
 	}
 }
+
+type slowInterruptDriverSession struct {
+	name             string
+	interruptDelay   time.Duration
+	turnStarted      chan struct{}
+	interruptEntered chan struct{}
+	interruptDone    chan struct{}
+	closed           atomic.Int32
+}
+
+func (s *slowInterruptDriverSession) RunTurn(ctx context.Context, _ canvas.DeltaTurn, _ canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+	select {
+	case s.turnStarted <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	return canvas.TurnMeta{Driver: s.name}, ctx.Err()
+}
+
+func (s *slowInterruptDriverSession) Interrupt() error {
+	select {
+	case s.interruptEntered <- struct{}{}:
+	default:
+	}
+	time.Sleep(s.interruptDelay)
+	select {
+	case s.interruptDone <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (s *slowInterruptDriverSession) Close() error {
+	s.closed.Add(1)
+	return nil
+}
+
+func (s *slowInterruptDriverSession) DriverName() string {
+	return s.name
+}
+
+func TestAbortForDirectPolishAsyncCleanupDoesNotBlockAndCoordinatesNextStart(t *testing.T) {
+	sess := &slowInterruptDriverSession{
+		name:             "codex",
+		interruptDelay:   200 * time.Millisecond,
+		turnStarted:      make(chan struct{}, 2),
+		interruptEntered: make(chan struct{}, 2),
+		interruptDone:    make(chan struct{}, 2),
+	}
+	factory := func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+		return sess, nil
+	}
+	native := &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Herdr", BundleID: "dev.herdr.app"}}
+	ctrl, _, emit := canvasTestFixture(t, factory, nil, native, nil, func(s *domain.Settings) {
+		s.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost:1234/v1", Model: "gpt-fast"}
+	})
+
+	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	emit("这是一句正在实时校准的长句，松键时不能被慢中断阻塞。")
+	awaitValue(t, sess.turnStarted)
+
+	ctrl.mu.Lock()
+	rec := ctrl.rec
+	ctrl.mu.Unlock()
+	if rec == nil || rec.canvas == nil {
+		t.Fatal("expected active canvas session")
+	}
+
+	// abortForDirectPolish must return immediately (< 30ms) even while Interrupt blocks for 200ms.
+	start := time.Now()
+	skipped, _ := rec.canvas.abortForDirectPolish("这是一句正在实时校准的长句，松键时不能被慢中断阻塞。")
+	elapsed := time.Since(start)
+	if skipped {
+		t.Fatal("expected skipped=false")
+	}
+	if elapsed >= 30*time.Millisecond {
+		t.Fatalf("abortForDirectPolish blocked for %v, want < 30ms (interrupt takes 200ms)", elapsed)
+	}
+
+	// Active canvas must already be cleared so stale snapshots cannot pollute Polishing UI.
+	ctrl.canvasMu.Lock()
+	activeAfterAbort := ctrl.activeCanvas
+	ctrl.canvasMu.Unlock()
+	if activeAfterAbort != nil {
+		t.Fatal("expected activeCanvas cleared synchronously by abortForDirectPolish")
+	}
+
+	// Wait until the background async reset has entered Interrupt().
+	awaitValue(t, sess.interruptEntered)
+
+	// Starting a new Live Canvas immediately while the previous async reset is still in flight
+	// MUST safely wait for the previous async reset to finish before reusing the runtime.
+	nextRec := &recordingSession{
+		mode:     domain.HotkeyPTT,
+		target:   native.activeApp,
+		settings: ctrl.Snapshot().Settings,
+	}
+	startNext := time.Now()
+	ok := ctrl.startLiveCanvas(t.Context(), nextRec)
+	nextElapsed := time.Since(startNext)
+	if !ok {
+		t.Fatal("expected subsequent startLiveCanvas to succeed")
+	}
+	select {
+	case <-sess.interruptDone:
+	default:
+		t.Fatal("startLiveCanvas returned before previous async reset finished Interrupt")
+	}
+	if nextElapsed < 100*time.Millisecond {
+		t.Fatalf("expected startLiveCanvas to wait for in-flight 200ms async reset, returned in %v", nextElapsed)
+	}
+
+	nextRec.canvas.cancelAndReset()
+	if err := ctrl.CancelRecording(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTryZeroLatencyCommitMediumUtteranceAndFallbacks(t *testing.T) {
+	t.Run("medium_single_intent_multi_segment_commits_in_0ms", func(t *testing.T) {
+		liveEdited := make(chan string, 4)
+		var finalCanvasTurns atomic.Int32
+		var polishCalls atomic.Int32
+
+		factory := func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+			return &fakeCanvasDriverSession{
+				name: "codex",
+				runTurn: func(ctx context.Context, turn canvas.DeltaTurn, tool canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+					if turn.Final {
+						finalCanvasTurns.Add(1)
+					}
+					ops := make([]canvas.PatchOp, 0, len(turn.Segments))
+					for _, seg := range turn.Segments {
+						revised := strings.ReplaceAll(seg.RawText, "s d k", "SDK")
+						ops = append(ops, canvas.PatchOp{
+							Op:          "replace",
+							SegID:       seg.ID,
+							DisplayText: &revised,
+							Kind:        "polish",
+						})
+					}
+					args, _ := json.Marshal(map[string]any{"ops": ops})
+					if _, ok := tool(ctx, "subtitle_patch", args); ok && !turn.Final {
+						for _, seg := range turn.Segments {
+							liveEdited <- seg.ID
+						}
+					}
+					return canvas.TurnMeta{Driver: "codex"}, nil
+				},
+			}, nil
+		}
+		client := &fakePolishClient{
+			polish: func(_ context.Context, req domain.PolishRequest) (string, error) {
+				polishCalls.Add(1)
+				return "SHOULD_NOT_POLISH:" + req.Text, nil
+			},
+		}
+		native := &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Herdr", BundleID: "dev.herdr.app"}}
+		ctrl, sub, emit := canvasTestFixture(t, factory, nil, native, client, func(s *domain.Settings) {
+			s.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost:1234/v1", Model: "gpt-fast"}
+		})
+
+		// ~42 runes (between 15 and 60 runes), split across two segments via punctuation pause.
+		part1 := "帮我检查一下这个 s d k 初始化流程，"
+		full := part1 + "确认在 macOS 下面不会因为重复注册导致崩溃。"
+		if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+			t.Fatal(err)
+		}
+		emit(part1)
+		awaitValue(t, liveEdited)
+		emit(full)
+		awaitValue(t, liveEdited)
+
+		if err := ctrl.StopRecording(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		awaitPhase(t, sub, domain.CapsuleSuccess)
+
+		if finalCanvasTurns.Load() != 0 || polishCalls.Load() != 0 {
+			t.Fatalf("expected 0ms zero-latency commit for medium single-intent utterance, got canvasFinal=%d polish=%d", finalCanvasTurns.Load(), polishCalls.Load())
+		}
+		want := "帮我检查一下这个 SDK 初始化流程，确认在 macOS 下面不会因为重复注册导致崩溃。"
+		if len(native.injections) != 1 || native.injections[0].Text != want {
+			t.Fatalf("unexpected injected text: %+v, want %q", native.injections, want)
+		}
+	})
+
+	t.Run("fallback_guards_for_multipoint_selfedit_trailing_words_scenes_and_length", func(t *testing.T) {
+		codeScene := domain.Scene{ID: string(domain.SceneCodeComment), Kind: domain.SceneCodeComment}
+		emailScene := domain.Scene{ID: string(domain.SceneEmail), Kind: domain.SceneEmail}
+		meetingScene := domain.Scene{ID: string(domain.SceneMeetingNotes), Kind: domain.SceneMeetingNotes}
+		translateScene := domain.Scene{ID: string(domain.SceneTranslation), Kind: domain.SceneTranslation}
+
+		cases := []struct {
+			name         string
+			segRaw       string
+			segDisp      string
+			segState     domain.SegmentState
+			selfEdit     bool
+			finalRaw     string
+			scene        domain.Scene
+			selectedText string
+			disableFast  bool
+			wantCommit   bool
+		}{
+			{
+				name:       "30_rune_clean_code_scene_commits",
+				segRaw:     "请帮我检查一下缓存前缀在并发调用时的稳定性表现如何。",
+				segDisp:    "请帮我检查一下缓存前缀在并发调用时的稳定性表现如何。",
+				segState:   domain.SegmentEdited,
+				finalRaw:   "请帮我检查一下缓存前缀在并发调用时的稳定性表现如何。",
+				scene:      codeScene,
+				wantCommit: true,
+			},
+			{
+				name:       "version_number_1_2_is_not_multipoint",
+				segRaw:     "帮我把依赖升级到 v1.2 版本然后跑一下单测。",
+				segDisp:    "帮我把依赖升级到 v1.2 版本，然后跑一下单测。",
+				segState:   domain.SegmentEdited,
+				finalRaw:   "帮我把依赖升级到 v1.2 版本然后跑一下单测。",
+				scene:      codeScene,
+				wantCommit: true,
+			},
+			{
+				name:       "multipoint_lingwai_falls_back",
+				segRaw:     "先修一下缓存问题，另外把日志级别调低一点。",
+				segDisp:    "先修一下缓存问题，另外把日志级别调低一点。",
+				segState:   domain.SegmentEdited,
+				finalRaw:   "先修一下缓存问题，另外把日志级别调低一点。",
+				scene:      codeScene,
+				wantCommit: false,
+			},
+			{
+				name:       "multipoint_numbered_list_falls_back",
+				segRaw:     "1.检查缓存命中率 2.检查线程释放情况",
+				segDisp:    "1. 检查缓存命中率 2. 检查线程释放情况",
+				segState:   domain.SegmentEdited,
+				finalRaw:   "1.检查缓存命中率 2.检查线程释放情况",
+				scene:      codeScene,
+				wantCommit: false,
+			},
+			{
+				name:       "multipoint_qici_falls_back",
+				segRaw:     "先把接口限流打开，其次把超时缩短到三秒。",
+				segDisp:    "先把接口限流打开，其次把超时缩短到三秒。",
+				segState:   domain.SegmentEdited,
+				finalRaw:   "先把接口限流打开，其次把超时缩短到三秒。",
+				scene:      codeScene,
+				wantCommit: false,
+			},
+			{
+				name:       "multipoint_haiyoujiushi_falls_back",
+				segRaw:     "今天先把编译错误修掉，还有就是补一个单测。",
+				segDisp:    "今天先把编译错误修掉，还有就是补一个单测。",
+				segState:   domain.SegmentEdited,
+				finalRaw:   "今天先把编译错误修掉，还有就是补一个单测。",
+				scene:      codeScene,
+				wantCommit: false,
+			},
+			{
+				name:       "self_edit_doc_flag_falls_back",
+				segRaw:     "帮我检查一下缓存逻辑有没有问题。",
+				segDisp:    "帮我检查一下缓存逻辑有没有问题。",
+				segState:   domain.SegmentEdited,
+				selfEdit:   true,
+				finalRaw:   "帮我检查一下缓存逻辑有没有问题。",
+				scene:      codeScene,
+				wantCommit: false,
+			},
+			{
+				name:       "spoken_revision_falls_back",
+				segRaw:     "明天下午三点开会不对改成四点开会。",
+				segDisp:    "明天下午四点开会。",
+				segState:   domain.SegmentEdited,
+				finalRaw:   "明天下午三点开会不对改成四点开会。",
+				scene:      codeScene,
+				wantCommit: false,
+			},
+			{
+				name:       "uncovered_trailing_words_falls_back",
+				segRaw:     "帮我检查一下缓存前缀的稳定性",
+				segDisp:    "帮我检查一下缓存前缀的稳定性",
+				segState:   domain.SegmentEdited,
+				finalRaw:   "帮我检查一下缓存前缀的稳定性以及耗时。",
+				scene:      codeScene,
+				wantCommit: false,
+			},
+			{
+				name:       "residual_draft_falls_back",
+				segRaw:     "帮我检查一下缓存逻辑。",
+				segDisp:    "帮我检查一下缓存逻辑。",
+				segState:   domain.SegmentDraft,
+				finalRaw:   "帮我检查一下缓存逻辑。",
+				scene:      codeScene,
+				wantCommit: false,
+			},
+			{
+				name:       "email_scene_falls_back",
+				segRaw:     "麻烦确认一下下周三的项目评审时间。",
+				segDisp:    "麻烦确认一下下周三的项目评审时间。",
+				segState:   domain.SegmentEdited,
+				finalRaw:   "麻烦确认一下下周三的项目评审时间。",
+				scene:      emailScene,
+				wantCommit: false,
+			},
+			{
+				name:       "meeting_notes_scene_falls_back",
+				segRaw:     "今天同步了客户端发布节奏和灰度计划。",
+				segDisp:    "今天同步了客户端发布节奏和灰度计划。",
+				segState:   domain.SegmentEdited,
+				finalRaw:   "今天同步了客户端发布节奏和灰度计划。",
+				scene:      meetingScene,
+				wantCommit: false,
+			},
+			{
+				name:       "translation_scene_falls_back",
+				segRaw:     "请把这句话翻译成自然一点的英文。",
+				segDisp:    "请把这句话翻译成自然一点的英文。",
+				segState:   domain.SegmentEdited,
+				finalRaw:   "请把这句话翻译成自然一点的英文。",
+				scene:      translateScene,
+				wantCommit: false,
+			},
+			{
+				name:       "over_65_runes_falls_back",
+				segRaw:     strings.Repeat("测", 66),
+				segDisp:    strings.Repeat("测", 66),
+				segState:   domain.SegmentEdited,
+				finalRaw:   strings.Repeat("测", 66),
+				scene:      codeScene,
+				wantCommit: false,
+			},
+			{
+				name:         "selected_text_falls_back",
+				segRaw:       "润色这段选中内容。",
+				segDisp:      "润色这段选中内容。",
+				segState:     domain.SegmentEdited,
+				finalRaw:     "润色这段选中内容。",
+				scene:        codeScene,
+				selectedText: "old text",
+				wantCommit:   false,
+			},
+			{
+				name:        "disable_fast_path_falls_back",
+				segRaw:      "检查一下缓存命中率。",
+				segDisp:     "检查一下缓存命中率。",
+				segState:    domain.SegmentEdited,
+				finalRaw:    "检查一下缓存命中率。",
+				scene:       codeScene,
+				disableFast: true,
+				wantCommit:  false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				doc := canvas.NewSubtitleDocument("test-zero", nil)
+				seg := doc.AppendListening(tc.segRaw)
+				if _, err := doc.SealDraft(seg.ID, false); err != nil {
+					t.Fatalf("SealDraft failed: %v", err)
+				}
+				if tc.segState == domain.SegmentEdited {
+					kind := "polish"
+					if tc.selfEdit {
+						kind = "self_edit"
+					}
+					disp := tc.segDisp
+					resp := doc.ApplyPatch(canvas.PatchRequest{
+						Epoch: doc.Epoch(),
+						Ops: []canvas.PatchOp{{
+							Op:          "replace",
+							SegID:       seg.ID,
+							DisplayText: &disp,
+							Kind:        kind,
+						}},
+					})
+					if !resp.OK {
+						t.Fatalf("ApplyPatch failed: %+v", resp)
+					}
+				}
+				ctrl := NewController(Deps{})
+				cs := &canvasSession{
+					ctrl:   ctrl,
+					doc:    doc,
+					feed:   canvas.NewFeedPolicy(doc, canvas.FeedConfig{}, nil),
+					active: true,
+				}
+				settings := domain.DefaultSettings()
+				settings.DisablePolishFastPath = tc.disableFast
+				target := domain.ActiveAppContext{SelectedText: tc.selectedText}
+				res, got := cs.tryZeroLatencyCommit(tc.finalRaw, settings, target, tc.scene)
+				ctrl.workersWg.Wait()
+				if got != tc.wantCommit {
+					t.Fatalf("tryZeroLatencyCommit() = %v, want %v (res=%+v)", got, tc.wantCommit, res)
+				}
+				if tc.wantCommit && res.text != tc.segDisp {
+					t.Fatalf("got committed text %q, want %q", res.text, tc.segDisp)
+				}
+			})
+		}
+	})
+}

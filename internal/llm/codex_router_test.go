@@ -27,7 +27,7 @@ func TestHelperFakeCodexLLM(t *testing.T) {
 	}
 	reader := bufio.NewReader(os.Stdin)
 	seq := 0
-	var lastThreadModel, lastTurnEffort string
+	threadModels := make(map[string]string)
 	for {
 		line, err := reader.ReadBytes('\n')
 		if err != nil {
@@ -61,17 +61,19 @@ func TestHelperFakeCodexLLM(t *testing.T) {
 				write(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32600, "message": "tools must be empty"}})
 				return
 			}
-			lastThreadModel, _ = params["model"].(string)
-			respModel := lastThreadModel
+			reqModel, _ := params["model"].(string)
+			respModel := reqModel
 			if respModel == "" {
 				respModel = "codex-mini"
 			}
 			seq++
+			tid := fmt.Sprintf("t-%d", seq)
+			threadModels[tid] = reqModel
 			write(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      id,
 				"result": map[string]any{
-					"thread":               map[string]any{"id": fmt.Sprintf("t-%d", seq)},
+					"thread":               map[string]any{"id": tid},
 					"model":                respModel,
 					"isolatedDynamicTools": true,
 					"instructionSources":   []string{},
@@ -80,11 +82,11 @@ func TestHelperFakeCodexLLM(t *testing.T) {
 		case "turn/start":
 			params, _ := req["params"].(map[string]any)
 			tid, _ := params["threadId"].(string)
-			lastTurnEffort, _ = params["effort"].(string)
+			turnEffort, _ := params["effort"].(string)
 			write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
 			reply := "【Hello】 World"
-			if lastThreadModel != "" && strings.Contains(fmt.Sprint(params["input"]), "meta") {
-				reply = lastThreadModel + "|" + lastTurnEffort
+			if tm := threadModels[tid]; tm != "" && strings.Contains(fmt.Sprint(params["input"]), "meta") {
+				reply = tm + "|" + turnEffort
 			}
 			for _, delta := range []string{"<thi", "nk>secret</think>", reply} {
 				write(map[string]any{

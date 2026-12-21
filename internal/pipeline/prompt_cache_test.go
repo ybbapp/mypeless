@@ -330,3 +330,96 @@ func TestToolRuleChangeInvalidatesReuse(t *testing.T) {
 		t.Fatal(custom)
 	}
 }
+
+func TestStaticGlossaryPrefixInvarianceWithDynamicRecall(t *testing.T) {
+	vocab, err := stt.OpenVocabulary(filepath.Join(t.TempDir(), "vocab.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Saturate core floor (20 corrections + 25 terms) so target recall words fall outside static core.
+	for i := range 25 {
+		from := "aa核心原词" + string(rune('a'+i))
+		to := "aa核心正词" + string(rune('a'+i))
+		if err := vocab.SetCorrection(from, to, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 30 {
+		word := "AaCoreTerm" + string(rune('0'+i%10)) + string(rune('a'+i/10))
+		if err := vocab.SetWord(word, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Late-sorting entries outside the static core floor.
+	for _, w := range []string{"SDK", "空中云汇", "合养宠物", "JSBridge"} {
+		if err := vocab.SetWord(w, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := vocab.SetCorrection("g s bridge", "JSBridge", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := vocab.SetCorrection("软加载", "懒加载", true); err != nil {
+		t.Fatal(err)
+	}
+
+	ctrl := NewController(Deps{Vocabulary: vocab})
+	settings := domain.DefaultSettings()
+	settings.PolishInstructions = "保留原意和语气。"
+	app := domain.ActiveAppContext{AppName: "Herdr", BundleID: "dev.herdr.app"}
+	resolved := ctrl.resolvePolishStructured(t.Context(), app, settings)
+
+	// Two distinct utterances hitting completely different dynamic recall sets.
+	reqA := resolved.polishRequest("检查一下空中云汇的 g s bridge 初始化", "zh-CN", app)
+	reqB := resolved.polishRequest("看看合养宠物页面的软加载和 s d k 问题", "zh-CN", app)
+	// Utterance hitting NO extra vocabulary outside static core.
+	reqNoExtra := resolved.polishRequest("今天下午三点开会确认发布时间", "zh-CN", app)
+	// Live polish request in the same scene must share identical system prompt & cache key.
+	liveReq := resolved.livePolishRequest("检查一下", "初始化", "", "zh-CN", app)
+
+	sysA, usrA := scenes.BuildPolishPrompt(reqA)
+	sysB, usrB := scenes.BuildPolishPrompt(reqB)
+	sysNoExtra, usrNoExtra := scenes.BuildPolishPrompt(reqNoExtra)
+	sysLive, _ := scenes.BuildLivePolishPrompt(liveReq)
+
+	if sysA != sysB || sysA != sysNoExtra || sysA != sysLive {
+		t.Fatalf("system prompts diverged across utterances or live polish")
+	}
+	if reqA.PromptCacheKey == "" || reqA.PromptCacheKey != reqB.PromptCacheKey ||
+		reqA.PromptCacheKey != reqNoExtra.PromptCacheKey || reqA.PromptCacheKey != liveReq.PromptCacheKey {
+		t.Fatalf("PromptCacheKey diverged: A=%q B=%q noExtra=%q live=%q",
+			reqA.PromptCacheKey, reqB.PromptCacheKey, reqNoExtra.PromptCacheKey, liveReq.PromptCacheKey)
+	}
+
+	// Dynamic recalled terms must appear in user <recalled_vocabulary> before <transcript>, NOT in systemPrompt.
+	if strings.Contains(sysA, "空中云汇") || strings.Contains(sysA, "g s bridge") || strings.Contains(sysB, "合养宠物") || strings.Contains(sysB, "软加载") {
+		t.Fatal("dynamic recalled vocabulary leaked into static system prompt")
+	}
+	for _, want := range []string{"<recalled_vocabulary>", "g s bridge→JSBridge", "空中云汇"} {
+		if !strings.Contains(usrA, want) {
+			t.Fatalf("usrA missing %q:\n%s", want, usrA)
+		}
+	}
+	if strings.Index(usrA, "<recalled_vocabulary>") >= strings.Index(usrA, "<transcript>") {
+		t.Fatalf("expected <recalled_vocabulary> before <transcript> in usrA:\n%s", usrA)
+	}
+	for _, want := range []string{"<recalled_vocabulary>", "软加载→懒加载", "合养宠物", "SDK"} {
+		if !strings.Contains(usrB, want) {
+			t.Fatalf("usrB missing %q:\n%s", want, usrB)
+		}
+	}
+	if strings.Contains(usrNoExtra, "<recalled_vocabulary>") {
+		t.Fatalf("expected <recalled_vocabulary> omitted when no extra terms matched:\n%s", usrNoExtra)
+	}
+
+	// Editing a static core entry MUST rotate systemPrompt and PromptCacheKey.
+	if err := vocab.SetWord("00TopPriorityCoreTerm", true); err != nil {
+		t.Fatal(err)
+	}
+	resolvedAfter := ctrl.resolvePolishStructured(t.Context(), app, settings)
+	reqAfter := resolvedAfter.polishRequest("检查一下空中云汇的 g s bridge 初始化", "zh-CN", app)
+	sysAfter, _ := scenes.BuildPolishPrompt(reqAfter)
+	if sysAfter == sysA || reqAfter.PromptCacheKey == reqA.PromptCacheKey {
+		t.Fatal("editing static core vocabulary did not rotate systemPrompt / PromptCacheKey")
+	}
+}

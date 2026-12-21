@@ -16,10 +16,11 @@ const (
 	vocabGlossaryParseLimit             = 16384
 	polishCoreTermsLimit                = 25
 	polishCoreCorrectionsLimit          = 20
-	polishExtraRecalledTermsLimit       = 20
-	polishExtraRecalledCorrectionsLimit = 15
-	polishRecalledGlossaryRuneLimit     = 720
-	canvasCoreTermsLimit                = 40
+	polishExtraRecalledTermsLimit        = 20
+	polishExtraRecalledCorrectionsLimit  = 15
+	polishRecalledGlossaryRuneLimit      = 720
+	polishExtraRecalledGlossaryRuneLimit = 480
+	canvasCoreTermsLimit                 = 40
 	canvasCoreCorrectionsLimit          = 25
 	canvasCorrectionsRuneLimit          = 360
 )
@@ -146,6 +147,86 @@ func sortVocabTerms(terms []vocabTerm) {
 	})
 }
 
+// StaticPolishGlossary builds a deterministic, snapshot-stable core glossary
+// depending solely on v (never on per-utterance text). Keeping it in the system
+// prompt preserves byte-identical prefixes and KV cache hits across utterances
+// and between BuildPolishPrompt and BuildLivePolishPrompt.
+func StaticPolishGlossary(v domain.Vocabulary) string {
+	staticCore, _ := SplitPolishGlossary(v, "")
+	return staticCore
+}
+
+// SplitPolishGlossary separates the vocabulary into:
+//   - staticCore: snapshot-stable core glossary for the system prompt (identical
+//     for every utterance under the same vocabulary snapshot), and
+//   - dynamicExtra: only the per-utterance recalled corrections/terms matched by
+//     rawText that are not already covered by staticCore, placed in the user
+//     message's <recalled_vocabulary> block. Empty when nothing extra matched.
+func SplitPolishGlossary(v domain.Vocabulary, rawText string) (staticCore, dynamicExtra string) {
+	if v == nil {
+		return "", ""
+	}
+	if pg, ok := v.(interface{ PromptGlossary(int) string }); ok {
+		raw := strings.TrimSpace(pg.PromptGlossary(vocabGlossaryParseLimit))
+		if raw != "" && !strings.HasPrefix(raw, glossaryPrefix) {
+			if utf8.RuneCountInString(raw) <= polishRecalledGlossaryRuneLimit {
+				return raw, ""
+			}
+			return string([]rune(raw)[:polishRecalledGlossaryRuneLimit]), ""
+		}
+	}
+	cat := extractVocabCatalog(v)
+	if len(cat.corrections) == 0 && len(cat.terms) == 0 {
+		return "", ""
+	}
+
+	coreCorr := cat.corrections[:min(len(cat.corrections), polishCoreCorrectionsLimit)]
+	coreTerms := cat.terms[:min(len(cat.terms), polishCoreTermsLimit)]
+	_, _, coreRuleFrom, coreTargets, staticCore := selectBudgetedGlossary(
+		nil, nil, coreCorr, coreTerms, polishRecalledGlossaryRuneLimit, glossaryPrefix,
+	)
+
+	rawLower := strings.ToLower(strings.TrimSpace(rawText))
+	if rawLower == "" {
+		return staticCore, ""
+	}
+	rawCompact := compactVocabKey(rawLower)
+
+	var extraCorr []vocabRule
+	for _, c := range cat.corrections {
+		if len(extraCorr) >= polishExtraRecalledCorrectionsLimit {
+			break
+		}
+		if coreRuleFrom[strings.ToLower(c.from)] {
+			continue
+		}
+		if recallMatchesText(rawLower, rawCompact, c.from) || recallMatchesText(rawLower, rawCompact, c.to) {
+			extraCorr = append(extraCorr, c)
+		}
+	}
+
+	var extraTerms []vocabTerm
+	for _, t := range cat.terms {
+		if len(extraTerms) >= polishExtraRecalledTermsLimit {
+			break
+		}
+		if coreTargets[strings.ToLower(t.text)] {
+			continue
+		}
+		if termMatchesText(rawLower, rawCompact, t) {
+			extraTerms = append(extraTerms, t)
+		}
+	}
+	if len(extraCorr) == 0 && len(extraTerms) == 0 {
+		return staticCore, ""
+	}
+
+	_, _, _, _, dynamicExtra = selectBudgetedGlossary(
+		extraCorr, extraTerms, nil, nil, polishExtraRecalledGlossaryRuneLimit, "",
+	)
+	return staticCore, dynamicExtra
+}
+
 // RecallPolishGlossary builds a bounded, deterministic glossary string tailored
 // to rawText: it guarantees any corrections, terms, aliases, or spaced acronyms
 // (e.g. "s d k" -> "SDK") matching rawText are included first within budget,
@@ -195,13 +276,14 @@ func RecallPolishGlossary(v domain.Vocabulary, rawText string) string {
 		}
 	}
 
-	return formatBudgetedGlossary(matchedCorr, matchedTerms, coreCorr, coreTerms, polishRecalledGlossaryRuneLimit)
+	_, _, _, _, formatted := selectBudgetedGlossary(matchedCorr, matchedTerms, coreCorr, coreTerms, polishRecalledGlossaryRuneLimit, glossaryPrefix)
+	return formatted
 }
 
-func formatBudgetedGlossary(matchedRules []vocabRule, matchedTerms []vocabTerm, coreRules []vocabRule, coreTerms []vocabTerm, runeLimit int) string {
-	remaining := runeLimit - utf8.RuneCountInString(glossaryPrefix)
+func selectBudgetedGlossary(matchedRules []vocabRule, matchedTerms []vocabTerm, coreRules []vocabRule, coreTerms []vocabTerm, runeLimit int, prefix string) ([]vocabRule, []vocabTerm, map[string]bool, map[string]bool, string) {
+	remaining := runeLimit - utf8.RuneCountInString(prefix)
 	if remaining <= 0 {
-		return ""
+		return nil, nil, nil, nil, ""
 	}
 
 	var chosenRules []vocabRule
@@ -253,7 +335,7 @@ func formatBudgetedGlossary(matchedRules []vocabRule, matchedTerms []vocabTerm, 
 	}
 
 	if len(chosenRules) == 0 && len(chosenTerms) == 0 {
-		return ""
+		return nil, nil, seenRuleFrom, seenTargets, ""
 	}
 	sortVocabRules(chosenRules)
 	sortVocabTerms(chosenTerms)
@@ -265,7 +347,7 @@ func formatBudgetedGlossary(matchedRules []vocabRule, matchedTerms []vocabTerm, 
 	for _, t := range chosenTerms {
 		parts = append(parts, t.text)
 	}
-	return glossaryPrefix + strings.Join(parts, "；")
+	return chosenRules, chosenTerms, seenRuleFrom, seenTargets, prefix + strings.Join(parts, "；")
 }
 
 // CanvasVocabPrompt selects bounded, non-overlapping corrections and core words

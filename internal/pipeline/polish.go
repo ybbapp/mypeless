@@ -119,7 +119,7 @@ type resolvedPolish struct {
 }
 
 func (c *Controller) promptGlossary() string {
-	return RecallPolishGlossary(c.deps.Vocabulary, "")
+	return StaticPolishGlossary(c.deps.Vocabulary)
 }
 
 func (c *Controller) recallGlossary(rawText string) string {
@@ -225,7 +225,9 @@ func (r resolvedPolish) polishRequest(text, language string, target domain.Activ
 	req := r.activeInstructions()
 	req.Text, req.Language, req.App = text, language, target
 	if r.vocab != nil {
-		req.Glossary = RecallPolishGlossary(r.vocab, text)
+		staticCore, dynamicExtra := SplitPolishGlossary(r.vocab, text)
+		req.Glossary = staticCore
+		req.RecalledGlossary = dynamicExtra
 	}
 	sys, _ := scenes.BuildPolishPrompt(req)
 	req.PromptCacheKey = scenes.PromptCacheKey(sys)

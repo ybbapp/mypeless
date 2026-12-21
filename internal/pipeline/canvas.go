@@ -21,6 +21,7 @@ const (
 	defaultCanvasFinalFlushTimeout = canvas.DefaultFinalFlushBudget
 	maxCanvasFinalFlushTimeout     = 10 * time.Second
 	defaultCanvasTickInterval      = 100 * time.Millisecond
+	zeroLatencyCommitMaxRunes      = 65
 )
 
 // CanvasDriverProvider resolves a canvas.DriverFactory for the active LLM provider.
@@ -34,13 +35,28 @@ type canvasContextKey struct {
 }
 
 type canvasRuntime struct {
-	mu         sync.Mutex
-	doc        *canvas.SubtitleDocument
-	orch       *canvas.Orchestrator
-	lastKey    canvasContextKey
-	seq        uint64
-	factory    canvas.DriverFactory
-	forceReset bool
+	mu           sync.Mutex
+	doc          *canvas.SubtitleDocument
+	orch         *canvas.Orchestrator
+	lastKey      canvasContextKey
+	seq          uint64
+	factory      canvas.DriverFactory
+	forceReset   bool
+	pendingReset chan struct{}
+}
+
+// lockAfterPendingReset acquires rt.mu only once any in-flight async canvas
+// reset has completed, preventing races when starting a new session or closing.
+func (rt *canvasRuntime) lockAfterPendingReset() {
+	for {
+		rt.mu.Lock()
+		done := rt.pendingReset
+		if done == nil {
+			return
+		}
+		rt.mu.Unlock()
+		<-done
+	}
 }
 
 type canvasSession struct {
@@ -161,7 +177,7 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 	}
 	c.canvasMu.Unlock()
 
-	rt.mu.Lock()
+	rt.lockAfterPendingReset()
 	rt.seq++
 	sessionID := fmt.Sprintf("canvas-%d", rt.seq)
 	needRecreate := rt.doc == nil ||
@@ -423,11 +439,67 @@ func (cs *canvasSession) cancelAndReset() {
 	cs.feedMu.Unlock()
 }
 
+func (cs *canvasSession) resetAsync() {
+	if cs == nil {
+		return
+	}
+	orch := cs.orch
+	keepWarm := cs.shouldKeepWarm()
+	rt := cs.runtime
+
+	var prevDone chan struct{}
+	done := make(chan struct{})
+	if rt != nil {
+		rt.mu.Lock()
+		prevDone = rt.pendingReset
+		rt.pendingReset = done
+		rt.mu.Unlock()
+	}
+
+	run := func() {
+		defer func() {
+			if rt != nil {
+				rt.mu.Lock()
+				if rt.pendingReset == done {
+					rt.pendingReset = nil
+				}
+				rt.mu.Unlock()
+			}
+			close(done)
+		}()
+		if prevDone != nil {
+			<-prevDone
+		}
+		if orch != nil {
+			if keepWarm {
+				orch.ResetDocument("")
+			} else {
+				orch.Reset("")
+			}
+		}
+		cs.feedMu.Lock()
+		if cs.feed != nil {
+			cs.feed.Reset()
+		}
+		cs.feedMu.Unlock()
+	}
+
+	if cs.ctrl != nil {
+		cs.ctrl.workersWg.Add(1)
+		go func() {
+			defer cs.ctrl.workersWg.Done()
+			run()
+		}()
+		return
+	}
+	go run()
+}
+
 var (
 	spokenSelfEditStrongRe = regexp.MustCompile(`(?i)把前面|把刚才|把上一句|把上一段|把上面那|前面那个|前面那句|前面这段|前面一段|刚才说的|刚才那句|刚才那个|上一句不算|上一段不算|不算|撤回|撤销|重说|重新说|重新整理|整理成列表|改成列表|全删|全去掉|\b(?:scratch that|undo that|delete the previous|remove the previous|start over|never mind)\b`)
 	spokenSelfEditRevRe    = regexp.MustCompile(`(?:不对|错了|算了|不是|口误|说错了).{0,8}(?:改成|改为|换成|删掉|删除|去掉|不用)`)
 	spokenSelfEditTailRe   = regexp.MustCompile(`(?:把.{0,12}(?:删掉|去掉))|(?:(?:这句|这段|那个|那段|刚才|前面).{0,6}(?:删掉|删除|去掉|改成|改为|换成|不要))|(?:删掉吧|去掉吧|撤掉|不要了)`)
-	multiPointCueRe        = regexp.MustCompile(`(?:第一.{1,20}第二)|(?:1[\.、].{1,20}2[\.、])|\n`)
+	multiPointCueRe        = regexp.MustCompile(`另外|还有就是|其次|第二|最后|顺便|除此之外|一方面|另一方面|(?:^|[^\d\.])[12][\.、](?:[^\d]|$)|\n`)
 )
 
 // hasSpokenSelfEditIntent detects spoken backtracking/self-edit commands
@@ -470,55 +542,75 @@ func (cs *canvasSession) needsCanvasFinal(finalRaw string) bool {
 	return cs.doc.HasSelfEdit() || hasSpokenSelfEditIntent(finalRaw)
 }
 
-// tryZeroLatencyCommit immediately commits a short utterance when live Canvas
-// has already edited and covered all of finalRaw with no self-edits or
-// multi-point formatting needs.
-func (cs *canvasSession) tryZeroLatencyCommit(finalRaw string, settings domain.Settings, target domain.ActiveAppContext) (canvasCommitResult, bool) {
+func zeroLatencySegmentsReady(snap domain.SubtitleCanvas, rawNorm string) bool {
+	if rawNorm == "" {
+		return false
+	}
+	var rawConcat strings.Builder
+	activeCount := 0
+	for _, seg := range snap.Segments {
+		if seg.State == domain.SegmentDeleted {
+			continue
+		}
+		if seg.State != domain.SegmentEdited || strings.TrimSpace(seg.DisplayText) == "" {
+			return false
+		}
+		activeCount++
+		rawConcat.WriteString(seg.RawText)
+	}
+	if activeCount == 0 {
+		return false
+	}
+	return normalizeCoverageText(rawConcat.String()) == rawNorm
+}
+
+// tryZeroLatencyCommit immediately commits a clean single-intent utterance
+// (up to 65 runes) when live Canvas has already edited and covered 100% of
+// finalRaw with no self-edits, multi-point cues, or structural reformatting scene.
+func (cs *canvasSession) tryZeroLatencyCommit(finalRaw string, settings domain.Settings, target domain.ActiveAppContext, scene domain.Scene) (canvasCommitResult, bool) {
 	if cs == nil || cs.doc == nil || cs.isSkipped() {
 		return canvasCommitResult{}, false
 	}
 	if settings.DisablePolishFastPath {
 		return canvasCommitResult{}, false
 	}
-	minChars := settings.EffectivePolishMinChars()
-	trimmed := strings.TrimSpace(finalRaw)
-	if minChars <= 0 || trimmed == "" || utf8.RuneCountInString(trimmed) >= minChars {
+	if strings.TrimSpace(target.SelectedText) != "" {
 		return canvasCommitResult{}, false
 	}
-	if settings.UseSelectedText && strings.TrimSpace(target.SelectedText) != "" {
+	switch scene.Kind {
+	case domain.SceneEmail, domain.SceneMeetingNotes, domain.SceneTranslation:
+		return canvasCommitResult{}, false
+	}
+	switch scene.ID {
+	case string(domain.SceneEmail), string(domain.SceneMeetingNotes), string(domain.SceneTranslation):
+		return canvasCommitResult{}, false
+	}
+	trimmed := strings.TrimSpace(finalRaw)
+	runes := utf8.RuneCountInString(trimmed)
+	if trimmed == "" || runes > zeroLatencyCommitMaxRunes {
 		return canvasCommitResult{}, false
 	}
 	if cs.doc.HasSelfEdit() || hasSpokenSelfEditIntent(trimmed) || revision.MatchString(trimmed) || multiPointCueRe.MatchString(trimmed) {
 		return canvasCommitResult{}, false
 	}
 
-	snap := cs.doc.Snapshot()
-	var active []domain.SubtitleSegment
-	for _, seg := range snap.Segments {
-		if seg.State == domain.SegmentDeleted {
-			continue
-		}
-		active = append(active, seg)
-	}
-	if len(active) != 1 || active[0].State != domain.SegmentEdited {
-		return canvasCommitResult{}, false
-	}
-	if strings.TrimSpace(active[0].DisplayText) == "" {
-		return canvasCommitResult{}, false
-	}
 	rawNorm := normalizeCoverageText(trimmed)
-	segNorm := normalizeCoverageText(active[0].RawText)
-	if rawNorm == "" || rawNorm != segNorm {
+	if !zeroLatencySegmentsReady(cs.doc.Snapshot(), rawNorm) {
 		return canvasCommitResult{}, false
 	}
 
 	cs.stopTicker()
+	// Re-verify after stopping the ticker in case a new Draft segment arrived concurrently.
+	if !zeroLatencySegmentsReady(cs.doc.Snapshot(), rawNorm) {
+		return canvasCommitResult{}, false
+	}
 	text := strings.TrimSpace(cs.doc.CommitText())
 	if text == "" {
 		return canvasCommitResult{}, false
 	}
 	finalSnap := cs.doc.Snapshot()
 	cs.stateMu.Lock()
+	alreadyReset := cs.reset
 	driver := cs.driver
 	if driver == "" {
 		driver = finalSnap.AgentStatus.Driver
@@ -528,16 +620,11 @@ func (cs *canvasSession) tryZeroLatencyCommit(finalRaw string, settings domain.S
 	cs.stateMu.Unlock()
 
 	cs.ctrl.clearActiveCanvas(cs)
-	if cs.shouldKeepWarm() {
-		cs.orch.ResetDocument("")
-	} else {
-		cs.orch.Reset("")
+	if !alreadyReset {
+		cs.resetAsync()
 	}
-	cs.feedMu.Lock()
-	cs.feed.Reset()
-	cs.feedMu.Unlock()
 
-	log.Printf("live canvas final_route=zero_latency_commit runes=%d", utf8.RuneCountInString(trimmed))
+	log.Printf("live canvas final_route=zero_latency_commit runes=%d", runes)
 	return canvasCommitResult{
 		text:         text,
 		finalSnap:    finalSnap,
@@ -547,9 +634,9 @@ func (cs *canvasSession) tryZeroLatencyCommit(finalRaw string, settings domain.S
 	}, true
 }
 
-// abortForDirectPolish cleanly stops live Canvas, interrupts any in-flight live
-// turn while safely reclaiming/recycling the warm thread, and hands release-key
-// finalization directly to slim pure-text polishDictation.
+// abortForDirectPolish cleanly stops live Canvas and schedules asynchronous
+// interrupt/reset so release-key finalization immediately starts slim pure-text
+// polishDictation without blocking on live turn settle.
 func (cs *canvasSession) abortForDirectPolish(finalRaw string) (skipped bool, fallbackText string) {
 	if cs == nil {
 		return false, finalRaw
@@ -564,21 +651,15 @@ func (cs *canvasSession) abortForDirectPolish(finalRaw string) (skipped bool, fa
 	}
 
 	cs.stateMu.Lock()
+	alreadyReset := cs.reset
 	cs.active = false
 	cs.reset = true
 	cs.stateMu.Unlock()
 
 	cs.ctrl.clearActiveCanvas(cs)
-	if cs.orch != nil {
-		if cs.shouldKeepWarm() {
-			cs.orch.ResetDocument("")
-		} else {
-			cs.orch.Reset("")
-		}
+	if !alreadyReset {
+		cs.resetAsync()
 	}
-	cs.feedMu.Lock()
-	cs.feed.Reset()
-	cs.feedMu.Unlock()
 	log.Printf("live canvas final_route=direct_polish skipped=%t runes=%d", skipped, utf8.RuneCountInString(strings.TrimSpace(finalRaw)))
 	return skipped, fallbackText
 }
@@ -691,7 +772,7 @@ func (c *Controller) ResetCanvasSession(ctx context.Context) error {
 		return nil
 	}
 	if rt != nil {
-		rt.mu.Lock()
+		rt.lockAfterPendingReset()
 		rt.forceReset = true
 		orch := rt.orch
 		rt.mu.Unlock()
@@ -727,8 +808,15 @@ func (c *Controller) closeCanvasRuntime() {
 	c.canvasRT = nil
 	c.activeCanvas = nil
 	c.canvasMu.Unlock()
-	if rt != nil && rt.orch != nil {
-		_ = rt.orch.Close()
+	if rt != nil {
+		rt.lockAfterPendingReset()
+		orch := rt.orch
+		rt.orch = nil
+		rt.doc = nil
+		rt.mu.Unlock()
+		if orch != nil {
+			_ = orch.Close()
+		}
 	}
 }
 
