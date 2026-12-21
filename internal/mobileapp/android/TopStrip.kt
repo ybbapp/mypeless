@@ -33,12 +33,13 @@ import kotlin.math.roundToInt
  *               (strictly hiding drawer, voice, AI polish, clipboard, and pinyin).
  * - Priority 1: Spacebar trackpad hint (`← 滑动移动光标 →`)
  * - Priority 2: Voice dictation / AI polish active bar
+ * - Priority 2b: Drawer open top bar (`[⌃]` + `[💻 <主机名> · 在线 ●]` + `[⚙]`)
  * - Priority 3a: Expanded candidate panel header (full-width Preedit + `⌃`)
  * - Priority 3b: Composing candidates (horizontal scroll + optional 13dp Preedit + `⌄`)
  * - Priority 3c: Android 11+ Inline Autofill strip (Bitwarden / Google / system / OTP)
  * - Priority 4: Associations / English suggestions (`[⊞]` + horizontal scroll + optional `⌄`)
- * - Priority 5: Clipboard quick-paste capsule (`[⊞·]` + `[ 📋 ... × ]` + `[🎤]`)
- * - Priority 6: Minimal idle toolbar (`[⊞·]` + clean space + conditional `[✨]` + `[🎤]`)
+ * - Priority 5: Clipboard quick-paste capsule (`[◯·]` + `[ 🔗 仅粘链接 | 原文 | × ]` + `[🎙]`)
+ * - Priority 6: Airy floating idle toolbar (`[◯·]` + clean space + `[ 🎙 语音输入 ]` + conditional `[✨]`)
  */
 internal class TopStrip(
     private val keyboard: IMEKeyboard,
@@ -46,12 +47,25 @@ internal class TopStrip(
 ) : FrameLayout(ime) {
     private enum class Slot {
         IDLE,
+        DRAWER,
         CANDIDATES,
         EXPANDED_HEADER,
         INLINE_AUTOFILL,
         VOICE,
         TRACKPAD
     }
+
+    private val pillHeightPx = keyboard.dp(if (keyboard.landscape) 30 else 34)
+    private val pillRadiusDp = if (keyboard.landscape) 15 else 17
+
+    private fun floatingCircleBg(fill: Int = keyboard.cardBg, border: Int = keyboard.cardBorder): Drawable =
+        keyboard.flatRipple(
+            fill = fill,
+            radiusDp = pillRadiusDp,
+            hInsetDp = 0f,
+            vInsetDp = 0f,
+            border = border
+        )
 
     // Slot 1: Trackpad hint
     private val trackpadView = keyboard.label("← 滑动移动光标 →").apply {
@@ -100,6 +114,81 @@ internal class TopStrip(
         addView(voiceActionBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
     }
 
+    // Slot 2b: Drawer top bar ([⌃] + [💻 <主机名> · 在线 ●] + [⚙])
+    private val drawerBackBtn = ImageView(ime).apply {
+        scaleType = ImageView.ScaleType.CENTER
+        contentDescription = "返回键盘"
+        setImageDrawable(ChevronVerticalDrawable(up = true, keyboard.ink, keyboard.dpf(1f)))
+        background = floatingCircleBg()
+        setOnClickListener {
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            keyboard.playKeySound()
+            ime.returnToTyping()
+        }
+    }
+    private val drawerHostIcon = ImageView(ime).apply {
+        scaleType = ImageView.ScaleType.CENTER
+        setImageDrawable(LaptopGlyphDrawable(keyboard.secondaryInk, keyboard.dpf(1f)))
+    }
+    private val drawerHostLabel = keyboard.label("").apply {
+        gravity = Gravity.CENTER_VERTICAL or Gravity.START
+        textSize = if (keyboard.landscape) 12f else 12.5f
+        typeface = keyboard.mediumTypeface
+        setTextColor(keyboard.ink)
+        setSingleLine()
+        ellipsize = TextUtils.TruncateAt.END
+    }
+    private val drawerHostDot = View(ime)
+    private val drawerHostPill = LinearLayout(ime).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        contentDescription = "切换算力电脑"
+        background = floatingCircleBg()
+        setPadding(keyboard.dp(11), 0, keyboard.dp(11), 0)
+        addView(drawerHostIcon, LinearLayout.LayoutParams(keyboard.dp(16), keyboard.dp(16)).apply {
+            marginEnd = keyboard.dp(6)
+        })
+        addView(drawerHostLabel, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, 1f))
+        addView(drawerHostDot, LinearLayout.LayoutParams(keyboard.dp(7), keyboard.dp(7)).apply {
+            marginStart = keyboard.dp(6)
+        })
+        setOnClickListener {
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            keyboard.playKeySound()
+            ime.toggleDrawerHostPicker()
+        }
+    }
+    private val drawerCenterSlot = FrameLayout(ime).apply {
+        addView(
+            drawerHostPill,
+            LayoutParams(LayoutParams.WRAP_CONTENT, pillHeightPx, Gravity.CENTER).apply {
+                marginStart = keyboard.dp(8)
+                marginEnd = keyboard.dp(8)
+            }
+        )
+    }
+    private val drawerSettingsBtn = ImageView(ime).apply {
+        scaleType = ImageView.ScaleType.CENTER
+        contentDescription = "键盘设置"
+        setImageDrawable(SettingsGearDrawable(keyboard.ink, keyboard.dpf(1f)))
+        background = floatingCircleBg()
+        setOnClickListener {
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            keyboard.playKeySound()
+            ime.openMainAppSettings()
+        }
+    }
+    private val drawerBar = LinearLayout(ime).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(keyboard.dp(8), 0, keyboard.dp(8), 0)
+        visibility = GONE
+        addView(drawerBackBtn, LinearLayout.LayoutParams(pillHeightPx, pillHeightPx))
+        addView(drawerCenterSlot, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        addView(drawerSettingsBtn, LinearLayout.LayoutParams(pillHeightPx, pillHeightPx))
+    }
+    private var lastDrawerPillActive = false
+
     // Slot 3a: Expanded candidate header (enlarged Preedit + right fixed 40x44dp `⌃`)
     private val expandedPreedit = keyboard.label("").apply {
         gravity = Gravity.CENTER_VERTICAL or Gravity.START
@@ -137,7 +226,7 @@ internal class TopStrip(
     private val inlineDrawerBtn = ImageView(ime).apply {
         scaleType = ImageView.ScaleType.CENTER
         contentDescription = "快捷功能与主机"
-        background = keyboard.flatRipple(radiusDp = 10, hInsetDp = 0f, vInsetDp = 4f)
+        background = floatingCircleBg()
         setOnClickListener {
             performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             keyboard.playKeySound()
@@ -189,12 +278,7 @@ internal class TopStrip(
         scaleType = ImageView.ScaleType.CENTER
         contentDescription = "语音输入"
         setImageDrawable(MicDrawable(keyboard.micInk, keyboard.dpf(1f)))
-        background = keyboard.flatRipple(
-            fill = keyboard.micFill,
-            radiusDp = 17,
-            hInsetDp = 0f,
-            vInsetDp = 5f
-        )
+        background = floatingCircleBg()
         setOnClickListener {
             performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             keyboard.playKeySound()
@@ -204,20 +288,20 @@ internal class TopStrip(
     private val inlineAutofillBar = LinearLayout(ime).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(keyboard.dp(6), 0, keyboard.dp(6), 0)
+        setPadding(keyboard.dp(8), 0, keyboard.dp(8), 0)
         visibility = GONE
-        addView(inlineDrawerBtn, LinearLayout.LayoutParams(keyboard.dp(36), LayoutParams.MATCH_PARENT))
+        addView(inlineDrawerBtn, LinearLayout.LayoutParams(pillHeightPx, pillHeightPx))
         addView(inlineScroll, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
-        addView(inlineMicBtn, LinearLayout.LayoutParams(keyboard.dp(38), LayoutParams.MATCH_PARENT))
+        addView(inlineMicBtn, LinearLayout.LayoutParams(pillHeightPx, pillHeightPx))
     }
     private var lastInlineViews: List<View> = emptyList()
     private var lastInlineDrawerColor: Int = Int.MIN_VALUE
 
-    // Slot 5 / 6: Minimal Idle Toolbar + Optional Clipboard Quick-Paste Capsule
+    // Slot 5 / 6: Airy Floating Idle Toolbar + Optional Clipboard Quick-Paste Capsule
     private val drawerToggleBtn = ImageView(ime).apply {
         scaleType = ImageView.ScaleType.CENTER
         contentDescription = "快捷功能与主机"
-        background = keyboard.flatRipple(radiusDp = 10, hInsetDp = 0f, vInsetDp = 4f)
+        background = floatingCircleBg()
         setOnClickListener {
             performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             keyboard.playKeySound()
@@ -261,7 +345,7 @@ internal class TopStrip(
         ellipsize = TextUtils.TruncateAt.END
         background = clipSegmentRipple(
             fill = Color.TRANSPARENT,
-            radiiDp = floatArrayOf(15f, 15f, 0f, 0f, 0f, 0f, 15f, 15f),
+            radiiDp = floatArrayOf(16f, 16f, 0f, 0f, 0f, 0f, 16f, 16f),
             insetLeftDp = 1f
         )
         setPadding(keyboard.dp(11), 0, keyboard.dp(6), 0)
@@ -287,7 +371,7 @@ internal class TopStrip(
         )
         background = clipSegmentRipple(
             fill = keyboard.accentSoft,
-            radiiDp = floatArrayOf(15f, 15f, 0f, 0f, 0f, 0f, 15f, 15f),
+            radiiDp = floatArrayOf(16f, 16f, 0f, 0f, 0f, 0f, 16f, 16f),
             insetLeftDp = 1f
         )
         setPadding(keyboard.dp(11), 0, keyboard.dp(10), 0)
@@ -332,7 +416,7 @@ internal class TopStrip(
         setPadding(0, 0, keyboard.dp(2), 0)
         background = clipSegmentRipple(
             fill = Color.TRANSPARENT,
-            radiiDp = floatArrayOf(0f, 0f, 15f, 15f, 15f, 15f, 0f, 0f),
+            radiiDp = floatArrayOf(0f, 0f, 16f, 16f, 16f, 16f, 0f, 0f),
             insetRightDp = 1f
         )
         setOnClickListener {
@@ -343,7 +427,7 @@ internal class TopStrip(
     private val clipCapsule = LinearLayout(ime).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        background = keyboard.cardDrawable(fill = keyboard.cardBg, border = keyboard.cardBorder, radiusDp = 16)
+        background = keyboard.cardDrawable(fill = keyboard.cardBg, border = keyboard.cardBorder, radiusDp = pillRadiusDp)
         clipToOutline = true
         visibility = GONE
         addView(clipTextView, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
@@ -357,18 +441,47 @@ internal class TopStrip(
     private val centerSlot = FrameLayout(ime).apply {
         addView(
             clipCapsule,
-            LayoutParams(LayoutParams.WRAP_CONTENT, keyboard.dp(32), Gravity.CENTER).apply {
+            LayoutParams(LayoutParams.WRAP_CONTENT, pillHeightPx, Gravity.CENTER).apply {
                 marginStart = keyboard.dp(6)
                 marginEnd = keyboard.dp(6)
             }
         )
     }
 
+    // Floating `🎙 语音输入` capsule — smoothly collapses into a compact circle when clipboard is visible
+    private val voiceMicIcon = ImageView(ime).apply {
+        scaleType = ImageView.ScaleType.CENTER
+        setImageDrawable(MicDrawable(keyboard.secondaryInk, keyboard.dpf(1f)))
+    }
+    private val voicePillLabel = keyboard.label("语音输入").apply {
+        textSize = if (keyboard.landscape) 12f else 13f
+        typeface = keyboard.mediumTypeface
+        setTextColor(keyboard.secondaryInk)
+        setSingleLine()
+    }
+    private val voicePillBtn = LinearLayout(ime).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER
+        contentDescription = "语音输入"
+        background = floatingCircleBg()
+        setPadding(keyboard.dp(11), 0, keyboard.dp(13), 0)
+        addView(voiceMicIcon, LinearLayout.LayoutParams(keyboard.dp(18), keyboard.dp(18)))
+        addView(voicePillLabel, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+            marginStart = keyboard.dp(5)
+        })
+        setOnClickListener {
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            keyboard.playKeySound()
+            ime.triggerVoice()
+        }
+    }
+    private var voiceCompactMode = false
+
     private val polishBtn = ImageView(ime).apply {
         scaleType = ImageView.ScaleType.CENTER
         contentDescription = "AI 润色"
         setImageDrawable(SparklesDrawable(keyboard.indigo, keyboard.dpf(1f)))
-        background = keyboard.flatRipple(radiusDp = 10, hInsetDp = 0f, vInsetDp = 4f)
+        background = floatingCircleBg()
         visibility = GONE
         setOnClickListener {
             performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
@@ -377,47 +490,32 @@ internal class TopStrip(
         }
     }
 
-    private val micBtn = ImageView(ime).apply {
-        scaleType = ImageView.ScaleType.CENTER
-        contentDescription = "语音输入"
-        setImageDrawable(MicDrawable(keyboard.micInk, keyboard.dpf(1f)))
-        background = keyboard.flatRipple(
-            fill = keyboard.micFill,
-            radiusDp = 17,
-            hInsetDp = 0f,
-            vInsetDp = 5f
-        )
-        setOnClickListener {
-            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-            keyboard.playKeySound()
-            ime.triggerVoice()
-        }
-    }
-
     private val idleBar = LinearLayout(ime).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(keyboard.dp(6), 0, keyboard.dp(6), 0)
-        addView(drawerToggleBtn, LinearLayout.LayoutParams(keyboard.dp(36), LayoutParams.MATCH_PARENT))
+        setPadding(keyboard.dp(8), 0, keyboard.dp(8), 0)
+        addView(drawerToggleBtn, LinearLayout.LayoutParams(pillHeightPx, pillHeightPx))
         addView(centerSlot, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
-        addView(polishBtn, LinearLayout.LayoutParams(keyboard.dp(34), LayoutParams.MATCH_PARENT).apply {
-            marginEnd = keyboard.dp(4)
+        addView(voicePillBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, pillHeightPx))
+        addView(polishBtn, LinearLayout.LayoutParams(pillHeightPx, pillHeightPx).apply {
+            marginStart = keyboard.dp(6)
         })
-        addView(micBtn, LinearLayout.LayoutParams(keyboard.dp(38), LayoutParams.MATCH_PARENT))
     }
 
     private var activeSlot: Slot = Slot.IDLE
-    private var lastDrawerVisualKey: String = ""
+    private var lastDrawerDotColor: Int = Int.MIN_VALUE
 
     private val bottomHairline = View(ime).apply {
         setBackgroundColor(keyboard.hairlineColor)
         isClickable = false
         isFocusable = false
+        visibility = GONE
     }
 
     init {
         setBackgroundColor(keyboard.deckBg)
         addView(idleBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(drawerBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(candidateBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(expandedHeader, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(inlineAutofillBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
@@ -442,11 +540,16 @@ internal class TopStrip(
         if (activeSlot == next) return
         activeSlot = next
         idleBar.visibility = if (next == Slot.IDLE) VISIBLE else GONE
+        drawerBar.visibility = if (next == Slot.DRAWER) VISIBLE else GONE
         candidateBar.visibility = if (next == Slot.CANDIDATES) VISIBLE else GONE
         expandedHeader.visibility = if (next == Slot.EXPANDED_HEADER) VISIBLE else GONE
         inlineAutofillBar.visibility = if (next == Slot.INLINE_AUTOFILL) VISIBLE else GONE
         voiceBar.visibility = if (next == Slot.VOICE) VISIBLE else GONE
         trackpadView.visibility = if (next == Slot.TRACKPAD) VISIBLE else GONE
+        bottomHairline.visibility = when (next) {
+            Slot.CANDIDATES, Slot.EXPANDED_HEADER, Slot.VOICE -> VISIBLE
+            else -> GONE
+        }
 
         // Never apply translucent alpha animation to InlineContentView (SurfaceView composition safety)
         if (next == Slot.INLINE_AUTOFILL) {
@@ -458,6 +561,7 @@ internal class TopStrip(
 
         val target = when (next) {
             Slot.IDLE -> idleBar
+            Slot.DRAWER -> drawerBar
             Slot.CANDIDATES -> candidateBar
             Slot.EXPANDED_HEADER -> expandedHeader
             Slot.INLINE_AUTOFILL -> inlineAutofillBar
@@ -475,7 +579,9 @@ internal class TopStrip(
         inlineMicBtn.visibility = if (secure) GONE else VISIBLE
         if (!secure && lastInlineDrawerColor != statusDotColor) {
             lastInlineDrawerColor = statusDotColor
-            inlineDrawerBtn.setImageDrawable(GridDrawerDrawable(keyboard.secondaryInk, statusDotColor, keyboard.dpf(1f)))
+            inlineDrawerBtn.setImageDrawable(
+                GridDrawerDrawable(keyboard.micInk, statusDotColor, keyboard.dpf(1f))
+            )
         }
 
         val unchanged = views.size == lastInlineViews.size &&
@@ -508,6 +614,24 @@ internal class TopStrip(
 
     fun showTrackpad() {
         switchSlot(Slot.TRACKPAD)
+    }
+
+    fun showDrawer(hostLabel: String, statusDotColor: Int, hostPickerActive: Boolean) {
+        switchSlot(Slot.DRAWER)
+        drawerHostLabel.text = hostLabel
+        drawerHostDot.background = keyboard.dotDrawable(statusDotColor, 7)
+        if (hostPickerActive != lastDrawerPillActive) {
+            lastDrawerPillActive = hostPickerActive
+            drawerHostPill.background = if (hostPickerActive) {
+                floatingCircleBg(fill = keyboard.accentSoft, border = keyboard.accent)
+            } else {
+                floatingCircleBg()
+            }
+            drawerHostLabel.setTextColor(if (hostPickerActive) keyboard.accentText else keyboard.ink)
+            drawerHostIcon.setImageDrawable(
+                LaptopGlyphDrawable(if (hostPickerActive) keyboard.accentText else keyboard.secondaryInk, keyboard.dpf(1f))
+            )
+        }
     }
 
     fun showVoice(statusText: String, dotColor: Int, listening: Boolean, hostTitle: String, onStop: () -> Unit, onHost: () -> Unit) {
@@ -574,26 +698,37 @@ internal class TopStrip(
         )
     }
 
+    private fun setVoiceCompact(compact: Boolean) {
+        if (voiceCompactMode == compact) return
+        voiceCompactMode = compact
+        voicePillLabel.visibility = if (compact) GONE else VISIBLE
+        val lp = voicePillBtn.layoutParams as? LinearLayout.LayoutParams ?: return
+        if (compact) {
+            lp.width = pillHeightPx
+            voicePillBtn.setPadding(0, 0, 0, 0)
+            voiceMicIcon.setImageDrawable(MicDrawable(keyboard.micInk, keyboard.dpf(1f)))
+        } else {
+            lp.width = LayoutParams.WRAP_CONTENT
+            voicePillBtn.setPadding(keyboard.dp(11), 0, keyboard.dp(13), 0)
+            voiceMicIcon.setImageDrawable(MicDrawable(keyboard.secondaryInk, keyboard.dpf(1f)))
+        }
+        voicePillBtn.layoutParams = lp
+    }
+
     fun showIdle(
-        drawerOpen: Boolean,
         statusDotColor: Int,
         clipLabel: String?,
         clipExtractedUrl: String? = null,
         canPolish: Boolean
     ) {
         switchSlot(Slot.IDLE)
-        val drawerKey = "$drawerOpen:$statusDotColor"
-        if (drawerKey != lastDrawerVisualKey) {
-            lastDrawerVisualKey = drawerKey
-            if (drawerOpen) {
-                drawerToggleBtn.setImageDrawable(KeyboardReturnDrawable(keyboard.accentText, keyboard.dpf(1f)))
-                drawerToggleBtn.contentDescription = "返回打字键盘"
-            } else {
-                drawerToggleBtn.setImageDrawable(GridDrawerDrawable(keyboard.secondaryInk, statusDotColor, keyboard.dpf(1f)))
-                drawerToggleBtn.contentDescription = "快捷功能与主机"
-            }
+        if (statusDotColor != lastDrawerDotColor) {
+            lastDrawerDotColor = statusDotColor
+            drawerToggleBtn.setImageDrawable(
+                GridDrawerDrawable(keyboard.micInk, statusDotColor, keyboard.dpf(1f))
+            )
         }
-        if (clipLabel != null && !drawerOpen) {
+        if (clipLabel != null) {
             val isDualLink = !clipExtractedUrl.isNullOrEmpty()
             clipTextView.visibility = if (isDualLink) GONE else VISIBLE
             clipLinkBtn.visibility = if (isDualLink) VISIBLE else GONE
@@ -604,10 +739,12 @@ internal class TopStrip(
                 clipTextView.text = clipLabel
             }
             clipCapsule.visibility = VISIBLE
+            setVoiceCompact(true)
             polishBtn.visibility = GONE
         } else {
             clipCapsule.visibility = GONE
-            val targetPolishVis = if (canPolish && !drawerOpen) VISIBLE else GONE
+            setVoiceCompact(false)
+            val targetPolishVis = if (canPolish) VISIBLE else GONE
             if (polishBtn.visibility != targetPolishVis) {
                 polishBtn.visibility = targetPolishVis
                 if (targetPolishVis == VISIBLE) {
@@ -665,5 +802,59 @@ internal class LinkGlyphDrawable(private val baseColor: Int, private val density
         canvas.drawLine(cx - 2.3f * d, cy, cx + 2.3f * d, cy, paint)
 
         canvas.restore()
+    }
+}
+
+internal class LaptopGlyphDrawable(private val baseColor: Int, private val density: Float, sizeDp: Int = 16) :
+    VectorGlyphDrawable((sizeDp * density).roundToInt()) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = baseColor
+        style = Paint.Style.STROKE
+        strokeWidth = 1.55f * density
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val rect = RectF()
+
+    override fun draw(canvas: Canvas) {
+        paint.color = baseColor
+        paint.alpha = currentAlpha
+        val cx = bounds.exactCenterX()
+        val cy = bounds.exactCenterY()
+        val s = minOf(bounds.width(), bounds.height()) / 16f
+        rect.set(cx - 5.6f * s, cy - 4.4f * s, cx + 5.6f * s, cy + 2.8f * s)
+        canvas.drawRoundRect(rect, 1.3f * s, 1.3f * s, paint)
+        canvas.drawLine(cx - 7.0f * s, cy + 5.0f * s, cx + 7.0f * s, cy + 5.0f * s, paint)
+    }
+}
+
+internal class SettingsGearDrawable(private val baseColor: Int, private val density: Float) :
+    VectorGlyphDrawable((18 * density).roundToInt()) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = baseColor
+        style = Paint.Style.STROKE
+        strokeWidth = 1.55f * density
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = baseColor
+        style = Paint.Style.FILL
+    }
+
+    override fun draw(canvas: Canvas) {
+        paint.color = baseColor
+        paint.alpha = currentAlpha
+        fill.color = baseColor
+        fill.alpha = currentAlpha
+        val cx = bounds.exactCenterX()
+        val cy = bounds.exactCenterY()
+        val d = density
+        // Clean modern 2-slider settings icon (aligned with screenshot 2 right button)
+        val y1 = cy - 3.2f * d
+        val y2 = cy + 3.2f * d
+        canvas.drawLine(cx - 6.5f * d, y1, cx + 6.5f * d, y1, paint)
+        canvas.drawLine(cx - 6.5f * d, y2, cx + 6.5f * d, y2, paint)
+        canvas.drawCircle(cx - 2.3f * d, y1, 2.0f * d, fill)
+        canvas.drawCircle(cx + 2.3f * d, y2, 2.0f * d, fill)
     }
 }

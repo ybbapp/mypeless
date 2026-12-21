@@ -27,6 +27,8 @@ import android.view.inputmethod.ExtractedTextRequest
 import android.view.inputmethod.InlineSuggestionsRequest
 import android.view.inputmethod.InlineSuggestionsResponse
 import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodManager
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -61,10 +63,18 @@ class MypelessIME : InputMethodService() {
     private var pending = 0
     @Volatile private var scan = 0
 
+    private enum class DrawerSubPage {
+        GRID,
+        HOSTS,
+        CLIPBOARD
+    }
+
     private var drawerVisible = false
+    private var drawerSubPage = DrawerSubPage.GRID
     private var voiceVisible = false
     private var candidateExpanded = false
     private var voiceStatusText = ""
+    private var oneHandedMode: OneHandedMode = OneHandedMode.NORMAL
 
     private var generation = 0
     private var recording: IMERecording? = null
@@ -238,6 +248,7 @@ class MypelessIME : InputMethodService() {
             if (candidateExpanded && !input.session.composing) {
                 setCandidateExpanded(false)
             } else if (!voiceVisible && !drawerVisible) {
+                keyboard.syncAutoCapitalizeOnSelectionMove()
                 refreshTopStrip()
             }
         }
@@ -254,12 +265,14 @@ class MypelessIME : InputMethodService() {
         super.onStartInputView(info, restarting)
         candidateExpanded = false
         drawerVisible = false
+        drawerSubPage = DrawerSubPage.GRID
         voiceVisible = false
         currentProfile = InputFieldProfile.classify(info.inputType)
+        oneHandedMode = OneHandedMode.fromPref(prefs.getString("oneHandedMode", null))
         if (restarting || inlineViewsSessionId != inlineSessionId) {
             clearInlineSuggestions(refresh = false)
         }
-        keyboard.reset(info, currentProfile)
+        keyboard.reset(info, currentProfile, oneHandedMode)
         keyboard.setSecureCollapsed(
             IMELayoutSpec.shouldCollapseTopStrip(input.session.secure, inlineViews.isNotEmpty())
         )
@@ -344,6 +357,17 @@ class MypelessIME : InputMethodService() {
             routes.isEmpty() -> "配对电脑 ▾"
             pending > 0 -> "探测中…"
             else -> (name ?: "电脑") + "离线 ▾"
+        }
+    }
+
+    private fun drawerHostPillTitle(): String {
+        val route = activeRoute ?: target()
+        val name = routes.firstOrNull { it.id == choice }?.name
+        return when {
+            route != null -> "${route.name} · 在线"
+            routes.isEmpty() -> "未配对电脑"
+            pending > 0 -> "探测电脑中…"
+            else -> "${name ?: "电脑"} · 离线"
         }
     }
 
@@ -627,17 +651,49 @@ class MypelessIME : InputMethodService() {
         if (drawerVisible) {
             returnToTyping()
         } else {
-            openDrawer()
+            openDrawer(DrawerSubPage.GRID)
         }
     }
 
-    private fun openDrawer() {
+    internal fun toggleDrawerHostPicker() {
+        if (!drawerVisible) {
+            openDrawer(DrawerSubPage.HOSTS)
+            return
+        }
+        drawerSubPage = if (drawerSubPage == DrawerSubPage.HOSTS) DrawerSubPage.GRID else DrawerSubPage.HOSTS
+        renderDrawer()
+        refreshTopStrip()
+    }
+
+    private fun openDrawer(subPage: DrawerSubPage = DrawerSubPage.GRID) {
         candidateExpanded = false
         voiceVisible = false
         drawerVisible = true
+        drawerSubPage = subPage
         keyboard.setBodyMode(BodyMode.DRAWER)
         renderDrawer()
         refreshTopStrip()
+    }
+
+    internal fun setOneHandedMode(mode: OneHandedMode) {
+        oneHandedMode = mode
+        prefs.edit().putString("oneHandedMode", mode.prefValue).apply()
+        if (::keyboard.isInitialized) {
+            keyboard.setOneHandedMode(mode)
+            if (drawerVisible) {
+                returnToTyping()
+            }
+        }
+    }
+
+    internal fun showSystemImePicker() {
+        input.cancel()
+        val imm = getSystemService(InputMethodManager::class.java)
+        if (imm != null) {
+            imm.showInputMethodPicker()
+        } else if (Build.VERSION.SDK_INT >= 28) {
+            switchToNextInputMethod(false)
+        }
     }
 
     internal fun returnToTyping() {
@@ -645,6 +701,7 @@ class MypelessIME : InputMethodService() {
         clearSession()
         candidateExpanded = false
         drawerVisible = false
+        drawerSubPage = DrawerSubPage.GRID
         voiceVisible = false
         keyboard.setSecureCollapsed(
             IMELayoutSpec.shouldCollapseTopStrip(input.session.secure, inlineViews.isNotEmpty())
@@ -678,6 +735,7 @@ class MypelessIME : InputMethodService() {
         if (session.composing && inlineViews.isNotEmpty()) {
             clearInlineSuggestions(refresh = false)
         }
+        keyboard.syncComposingState()
         if (candidateExpanded) {
             val items = session.allChoices
             if (!session.composing && items.isEmpty()) {
@@ -733,7 +791,17 @@ class MypelessIME : InputMethodService() {
                 listening = listening,
                 hostTitle = hostShortTitle(),
                 onStop = { stop() },
-                onHost = { openDrawer() }
+                onHost = { openDrawer(DrawerSubPage.HOSTS) }
+            )
+            return
+        }
+
+        // Priority 2b: Drawer top bar ([⌃] + [💻 <主机名> · 在线 ●] + [⚙])
+        if (drawerVisible) {
+            keyboard.topStrip.showDrawer(
+                hostLabel = drawerHostPillTitle(),
+                statusDotColor = hostStatusColor(),
+                hostPickerActive = drawerSubPage == DrawerSubPage.HOSTS
             )
             return
         }
@@ -798,7 +866,6 @@ class MypelessIME : InputMethodService() {
 
         // Priority 5 & 6: Clipboard quick-paste capsule OR minimal idle toolbar
         keyboard.topStrip.showIdle(
-            drawerOpen = drawerVisible,
             statusDotColor = hostStatusColor(),
             clipLabel = clipPromptLabel,
             clipExtractedUrl = clipPromptExtractedUrl,
@@ -806,7 +873,7 @@ class MypelessIME : InputMethodService() {
         )
     }
 
-    // ---- Quick Drawer Panel (host switching, paste, AI polish, hide keyboard, settings) ----
+    // ---- Quick Drawer Panel (2×4 large card grid + host picker + clipboard sheet) ----
 
     private fun chooseHost(id: String) {
         choice = id
@@ -814,7 +881,7 @@ class MypelessIME : InputMethodService() {
         returnToTyping()
     }
 
-    private fun openMainAppSettings() {
+    internal fun openMainAppSettings() {
         val deepLink = Intent(Intent.ACTION_VIEW, Uri.parse("mypeless-remote://keyboard-settings"))
             .setPackage(packageName)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -827,34 +894,234 @@ class MypelessIME : InputMethodService() {
     }
 
     private fun renderDrawer() {
+        when (drawerSubPage) {
+            DrawerSubPage.GRID -> renderDrawerGrid()
+            DrawerSubPage.HOSTS -> renderDrawerHosts()
+            DrawerSubPage.CLIPBOARD -> renderDrawerClipboard()
+        }
+    }
+
+    private fun renderDrawerGrid() {
         with(keyboard) {
             drawerPanel.removeAllViews()
+            val gap = dp(if (landscape) 6 else 8)
+            val iconSizeDp = if (landscape) 20 else 23
 
-            // Top quick actions row (44dp)
+            fun addCard(
+                row: LinearLayout,
+                title: String,
+                icon: android.graphics.drawable.Drawable,
+                active: Boolean = false,
+                addStartMargin: Boolean = false,
+                onClick: () -> Unit
+            ) {
+                val card = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    background = flatRipple(
+                        fill = if (active) accentSoft else cardBg,
+                        radiusDp = 14,
+                        hInsetDp = 0f,
+                        vInsetDp = 0f,
+                        border = if (active) accent else cardBorder
+                    )
+                    setPadding(dp(4), dp(6), dp(4), dp(6))
+                    setOnClickListener {
+                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                        playKeySound()
+                        onClick()
+                    }
+                }
+                val iconView = ImageView(context).apply {
+                    scaleType = ImageView.ScaleType.CENTER
+                    setImageDrawable(icon)
+                }
+                val textView = label(title).apply {
+                    textSize = if (landscape) 11f else 12f
+                    typeface = mediumTypeface
+                    setTextColor(if (active) accentText else secondaryInk)
+                    setSingleLine()
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                card.addView(iconView, LinearLayout.LayoutParams(dp(iconSizeDp + 4), dp(iconSizeDp + 4)))
+                card.addView(textView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(if (landscape) 3 else 6)
+                })
+                row.addView(card, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                    if (addStartMargin) marginStart = gap
+                })
+            }
+
+            // Row 1: 语音转文字, AI 润色, 剪贴板, 切换电脑
+            val row1 = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            addCard(row1, "语音转文字", MicDrawable(ink, dpf(1f), iconSizeDp)) {
+                submit(polish = false)
+            }
+            addCard(row1, "AI 润色", SparklesDrawable(indigo, dpf(1f), iconSizeDp), addStartMargin = true) {
+                submit(polish = true)
+            }
+            addCard(row1, "剪贴板", ClipboardCardDrawable(ink, dpf(1f), iconSizeDp), addStartMargin = true) {
+                drawerSubPage = DrawerSubPage.CLIPBOARD
+                renderDrawer()
+                refreshTopStrip()
+            }
+            addCard(row1, "切换电脑", LaptopGlyphDrawable(ink, dpf(1f), iconSizeDp), addStartMargin = true) {
+                drawerSubPage = DrawerSubPage.HOSTS
+                renderDrawer()
+                refreshTopStrip()
+            }
+            drawerPanel.addView(row1, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+            // Row 2: 单手模式, 数字键盘, 切换输入法, 收起键盘
+            val row2 = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val oneHandActive = oneHandedMode != OneHandedMode.NORMAL
+            addCard(
+                row2,
+                oneHandedMode.label,
+                OneHandedCardDrawable(if (oneHandActive) accentText else ink, dpf(1f), iconSizeDp),
+                active = oneHandActive
+            ) {
+                setOneHandedMode(oneHandedMode.next())
+            }
+            val numpadActive = isNumpadPage
+            addCard(
+                row2,
+                "数字键盘",
+                NumpadCardDrawable(if (numpadActive) accentText else ink, dpf(1f), iconSizeDp),
+                active = numpadActive,
+                addStartMargin = true
+            ) {
+                returnToTyping()
+                openNumpad()
+            }
+            addCard(row2, "切换输入法", GlobeDrawable(ink, dpf(1f), iconSizeDp), addStartMargin = true) {
+                showSystemImePicker()
+            }
+            addCard(row2, "收起键盘", KeyboardHideCardDrawable(ink, dpf(1f), iconSizeDp), addStartMargin = true) {
+                requestHideSelf(0)
+            }
+            drawerPanel.addView(row2, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                topMargin = gap
+            })
+        }
+    }
+
+    private fun renderDrawerClipboard() {
+        with(keyboard) {
+            drawerPanel.removeAllViews()
+            val cm = clipboard
+            val desc = runCatching { cm?.primaryClipDescription }.getOrNull()
+            val isSensitive = desc != null && isSensitiveClip(desc)
+            val clipText: String? = if (input.session.secure || isSensitive) {
+                null
+            } else {
+                runCatching {
+                    val clip = cm?.primaryClip ?: return@runCatching null
+                    if (clip.itemCount <= 0) return@runCatching null
+                    clip.getItemAt(0)?.coerceToText(this@MypelessIME)?.toString()?.take(CLIP_MAX_CHARS)
+                }.getOrNull()?.takeIf { it.isNotBlank() }
+            }
+            val extracted = clipText?.let { ClipboardLinkExtractor.extract(it) }
+            val mixedUrl = if (extracted != null && !extracted.isPureUrl) extracted.url else null
+
+            val previewCard = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                background = cardDrawable(fill = cardBg, border = cardBorder, radiusDp = 14)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            }
+            val headerText = when {
+                isSensitive -> "剪贴板 · 敏感内容"
+                mixedUrl != null -> "已识别分享链接"
+                clipText != null -> "剪贴板内容"
+                else -> "剪贴板为空"
+            }
+            previewCard.addView(label(headerText).apply {
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                textSize = 12f
+                typeface = mediumTypeface
+                setTextColor(if (mixedUrl != null) accentText else secondaryInk)
+            }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+            val bodyPreview = when {
+                isSensitive -> "🔒 系统已隐藏敏感内容，点击下方按钮后直接粘贴"
+                mixedUrl != null -> "$mixedUrl\n\n原文：${clipText.orEmpty().trim().replace(Regex("\\s+"), " ").take(120)}"
+                clipText != null -> clipText.trim().take(240)
+                else -> "复制文字或分享链接后，可在此一键粘贴或提取纯链接"
+            }
+            val previewScroll = ScrollView(context).apply {
+                addView(label(bodyPreview).apply {
+                    gravity = Gravity.START
+                    textSize = 13.5f
+                    setLineSpacing(0f, 1.2f)
+                    setTextColor(if (clipText != null || isSensitive) ink else secondaryInk)
+                })
+            }
+            previewCard.addView(previewScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                topMargin = dp(4)
+            })
+            drawerPanel.addView(previewCard, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+                bottomMargin = dp(6)
+            })
+
             val actions = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            panelButton(actions, "粘贴") { pasteFromDrawer() }
-            panelButton(actions, "AI 润色") { submit(polish = true) }
-            panelButton(actions, "收起") { requestHideSelf(0) }
-            panelButton(actions, "设置") { openMainAppSettings() }
-            drawerPanel.addView(actions, LinearLayout.LayoutParams(-1, dp(if (landscape) 36 else 44)))
+            panelButton(actions, "← 返回", weight = 1f) {
+                drawerSubPage = DrawerSubPage.GRID
+                renderDrawer()
+                refreshTopStrip()
+            }
+            if (mixedUrl != null) {
+                panelButton(actions, "仅粘链接", weight = 1.6f, highlighted = true) {
+                    returnToTyping()
+                    input.settle {
+                        currentInputConnection?.commitText(mixedUrl, 1)
+                        refreshTopStrip()
+                    }
+                }
+                panelButton(actions, "粘贴原文", weight = 1.2f) {
+                    pasteFromDrawer()
+                }
+            } else {
+                val pasteTitle = if (isSensitive) "粘贴敏感内容" else "一键粘贴"
+                panelButton(actions, pasteTitle, weight = 2f, highlighted = clipText != null || isSensitive) {
+                    pasteFromDrawer()
+                }
+            }
+            drawerPanel.addView(actions, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(if (landscape) 36 else 44)))
+        }
+    }
 
-            // Auto / Refresh bar
+    private fun renderDrawerHosts() {
+        with(keyboard) {
+            drawerPanel.removeAllViews()
+
+            // Back + Auto / Refresh bar
             val controls = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(2), 0, dp(2))
+                setPadding(0, 0, 0, dp(4))
             }
-            panelButton(controls, "自动 · 局域网优先", weight = 2.4f, highlighted = choice.isEmpty()) {
+            panelButton(controls, "← 返回", weight = 1f) {
+                drawerSubPage = DrawerSubPage.GRID
+                renderDrawer()
+                refreshTopStrip()
+            }
+            panelButton(controls, "自动 · 局域网优先", weight = 2.1f, highlighted = choice.isEmpty()) {
                 chooseHost("")
             }
-            panelButton(controls, "刷新", weight = 1f) {
+            panelButton(controls, "刷新", weight = 0.9f) {
                 discover()
                 renderDrawer()
             }
-            drawerPanel.addView(controls, LinearLayout.LayoutParams(-1, dp(if (landscape) 34 else 40)))
+            drawerPanel.addView(controls, LinearLayout.LayoutParams(-1, dp(if (landscape) 34 else 42)))
 
             // Scrollable paired hosts list
             val list = LinearLayout(context).apply {
@@ -882,7 +1149,7 @@ class MypelessIME : InputMethodService() {
                     gravity = Gravity.CENTER_VERTICAL
                     background = flatRipple(
                         fill = if (isSelected) accentSoft else cardBg,
-                        radiusDp = 10,
+                        radiusDp = 12,
                         hInsetDp = 1f,
                         vInsetDp = 3f,
                         border = if (isSelected) accent else cardBorder
@@ -975,7 +1242,7 @@ class MypelessIME : InputMethodService() {
                     alpha = 0.45f
                 }
                 result.isNotEmpty() -> panelButton(buttons, if (replace) "替换原文" else "插入", 2f, highlighted = true) { insert() }
-                else -> panelButton(buttons, "选择电脑", 2f, highlighted = true) { openDrawer() }
+                else -> panelButton(buttons, "选择电脑", 2f, highlighted = true) { openDrawer(DrawerSubPage.HOSTS) }
             }
         }
     }
