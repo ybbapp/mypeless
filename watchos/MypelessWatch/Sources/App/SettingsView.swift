@@ -22,6 +22,8 @@ struct SettingsView: View {
                     Toggle("抬腕自动录音", isOn: $viewModel.store.autoRecordOnRaise)
                 }
 
+                watchFaceSection
+
                 syncedDevicesSection
 
                 manualPairingSection
@@ -48,6 +50,58 @@ struct SettingsView: View {
             .navigationTitle("设置")
             .onAppear {
                 viewModel.handleSettingsAppeared()
+            }
+        }
+    }
+
+    private var watchFaceSection: some View {
+        Section("表盘与组件") {
+            Picker("表盘样式", selection: $viewModel.faceConfig.style) {
+                ForEach(WatchFaceStyle.allCases) { style in
+                    Text(style.displayName).tag(style)
+                }
+            }
+
+            Picker("主题色", selection: $viewModel.faceConfig.accent) {
+                ForEach(WatchFaceAccent.allCases) { accent in
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(accent.color)
+                            .frame(width: 9, height: 9)
+                        Text(accent.displayName)
+                    }
+                    .tag(accent)
+                }
+            }
+
+            Picker("中部宽组件", selection: $viewModel.faceConfig.middleSlot) {
+                ForEach(MiddleComplicationSlot.allCases) { slot in
+                    Text(slot.displayName).tag(slot)
+                }
+            }
+
+            Picker("左下圆环", selection: $viewModel.faceConfig.bottomLeft) {
+                ForEach(CircularComplicationSlot.allCases) { slot in
+                    Text(slot.displayName).tag(slot)
+                }
+            }
+
+            Picker("中下圆环", selection: $viewModel.faceConfig.bottomCenter) {
+                ForEach(CircularComplicationSlot.allCases) { slot in
+                    Text(slot.displayName).tag(slot)
+                }
+            }
+
+            Picker("右下圆环", selection: $viewModel.faceConfig.bottomRight) {
+                ForEach(CircularComplicationSlot.allCases) { slot in
+                    Text(slot.displayName).tag(slot)
+                }
+            }
+
+            Picker("世界时钟", selection: $viewModel.faceConfig.worldClockCity) {
+                ForEach(WorldClockCity.allCases) { city in
+                    Text(city.displayName).tag(city)
+                }
             }
         }
     }

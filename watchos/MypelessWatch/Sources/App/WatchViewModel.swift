@@ -13,14 +13,24 @@ final class WatchViewModel: ObservableObject {
     @Published var bonjour = BonjourMacBrowser()
     @Published var connectivity = WatchConnectivityClient()
 
+    @Published var faceConfig: WatchFaceConfig {
+        didSet { faceConfig.save() }
+    }
+    @Published private(set) var dailyStats: WatchDailyStats
+    @Published private(set) var countdownTimer: WatchCountdownTimer
+    @Published private(set) var batteryLevel: Float = -1
+    @Published private(set) var batteryState: WKInterfaceDeviceBatteryState = .unknown
+
     @Published private(set) var phase: DictationPhase = .idle
     @Published private(set) var waveform = WaveformLevels(barCount: 9)
     @Published private(set) var elapsedSeconds: Int = 0
+    @Published private(set) var lastDictateOutcome: WatchDictateOutcome?
     @Published private(set) var isTestingConnection = false
     @Published var connectionFeedback: String?
     @Published var connectionSucceeded = false
     @Published var isSwitcherPresented = false
     @Published var isSettingsPresented = false
+    @Published var isFaceCustomizerPresented = false
 
     @Published var manualHost = ""
     @Published var manualPortText = "19421"
@@ -30,13 +40,24 @@ final class WatchViewModel: ObservableObject {
     private var machine = WristDictationStateMachine()
     private let audio = AudioCaptureService()
     private let client = MacDictateClient()
+    private var activeSessionID = ""
     private var tickTask: Task<Void, Never>?
+    private var tickCounter = 0
     private var wasWristActive = false
     private var didSetupCallbacks = false
     private var switcherOrderSnapshot: [String] = []
     private var cancellables = Set<AnyCancellable>()
 
     init() {
+        self.faceConfig = WatchFaceConfig.load()
+        self.dailyStats = WatchDailyStats.load()
+        self.countdownTimer = WatchCountdownTimer.load()
+
+        let device = WKInterfaceDevice.current()
+        device.isBatteryMonitoringEnabled = true
+        self.batteryLevel = device.batteryLevel
+        self.batteryState = device.batteryState
+
         store.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
@@ -58,6 +79,10 @@ final class WatchViewModel: ObservableObject {
 
     var selectedDevice: SyncedMacDevice? {
         store.selectedDevice
+    }
+
+    var selectedDeviceProbeState: DeviceProbeState {
+        probeEngine.state(for: selectedDevice?.id)
     }
 
     var switcherDevices: [SyncedMacDevice] {
@@ -110,8 +135,23 @@ final class WatchViewModel: ObservableObject {
         connectivity.syncFeedback
     }
 
+    var batteryPercent: Int? {
+        guard batteryLevel >= 0 else { return nil }
+        return min(100, max(0, Int((batteryLevel * 100).rounded())))
+    }
+
+    var isBatteryCharging: Bool {
+        batteryState == .charging || batteryState == .full
+    }
+
+    func stats(at date: Date) -> WatchDailyStats {
+        dailyStats.normalized(for: date)
+    }
+
     func handleAppearance() {
         setupCallbacksIfNeeded()
+        refreshBatteryState()
+        rollOverDailyStatsIfNeeded(at: Date())
         connectivity.activate()
         bonjour.start()
         probeAll(force: false)
@@ -122,12 +162,14 @@ final class WatchViewModel: ObservableObject {
         defer { wasWristActive = isWristUp }
 
         if isWristUp && !wasWristActive {
+            refreshBatteryState()
+            rollOverDailyStatsIfNeeded(at: Date())
             // Wake straight into the last selected device; refresh silently in background.
             probeAll(force: false)
             if !store.hasDevices {
                 connectivity.requestSync()
             }
-            guard !isSwitcherPresented && !isSettingsPresented else { return }
+            guard !isSwitcherPresented && !isSettingsPresented && !isFaceCustomizerPresented else { return }
             let effects = machine.handle(.wristRaised(at: Date(), autoRecordEnabled: store.autoRecordOnRaise))
             apply(effects)
         } else if !isWristUp && wasWristActive {
@@ -145,6 +187,50 @@ final class WatchViewModel: ObservableObject {
         let effects = machine.handle(.manualCancel(at: Date()))
         apply(effects)
     }
+
+    func openFaceCustomizer() {
+        WKInterfaceDevice.current().play(.click)
+        isFaceCustomizerPresented = true
+    }
+
+    func openSettingsFromCustomizer() {
+        isFaceCustomizerPresented = false
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(220))
+            self.prepareManualFormFromSelected()
+            self.isSettingsPresented = true
+        }
+    }
+
+    // MARK: - Countdown Timer Controls
+
+    func startTimer(minutes: Int) {
+        WKInterfaceDevice.current().play(.click)
+        countdownTimer.start(minutes: minutes, at: Date())
+        countdownTimer.save()
+    }
+
+    func toggleTimerPauseResume() {
+        WKInterfaceDevice.current().play(.click)
+        let now = Date()
+        switch countdownTimer.state {
+        case .running:
+            countdownTimer.pause(at: now)
+        case .paused:
+            countdownTimer.resume(at: now)
+        case .idle, .finished:
+            countdownTimer.start(minutes: 5, at: now)
+        }
+        countdownTimer.save()
+    }
+
+    func resetTimer() {
+        WKInterfaceDevice.current().play(.click)
+        countdownTimer.reset()
+        countdownTimer.save()
+    }
+
+    // MARK: - Switcher & Settings
 
     func openSwitcher() {
         switcherOrderSnapshot = DeviceMerger.sortForSwitcher(
@@ -363,6 +449,46 @@ final class WatchViewModel: ObservableObject {
         }
     }
 
+    private func refreshBatteryState() {
+        let device = WKInterfaceDevice.current()
+        if !device.isBatteryMonitoringEnabled {
+            device.isBatteryMonitoringEnabled = true
+        }
+        let level = device.batteryLevel
+        let state = device.batteryState
+        if level != batteryLevel {
+            batteryLevel = level
+        }
+        if state != batteryState {
+            batteryState = state
+        }
+    }
+
+    private func rollOverDailyStatsIfNeeded(at date: Date) {
+        if dailyStats.resetIfNeeded(for: date) {
+            dailyStats.save()
+        }
+    }
+
+    private func notifyMacWatchState(_ state: String, sessionID: String) {
+        guard !sessionID.isEmpty, let device = selectedDevice else { return }
+        let endpoints = store.orderedEndpoints(for: device)
+        let verifiedEndpoint = probeEngine.state(for: device.id).matchedEndpoint
+        let token = device.computeToken
+        let clientID = store.watchClientID
+        let dictateClient = client
+        Task.detached(priority: .userInitiated) {
+            await dictateClient.notifyWatchState(
+                endpoints: endpoints,
+                computeToken: token,
+                watchClientID: clientID,
+                state: state,
+                sessionID: sessionID,
+                verifiedEndpoint: verifiedEndpoint
+            )
+        }
+    }
+
     private func apply(_ effects: [DictationEffect]) {
         phase = machine.phase
         for effect in effects {
@@ -370,6 +496,10 @@ final class WatchViewModel: ObservableObject {
             case .startRecording:
                 waveform.reset()
                 elapsedSeconds = 0
+                lastDictateOutcome = nil
+                let sessionID = UUID().uuidString
+                activeSessionID = sessionID
+                notifyMacWatchState("listening", sessionID: sessionID)
                 beginAudioCapture()
             case .speechLocked:
                 break
@@ -377,10 +507,15 @@ final class WatchViewModel: ObservableObject {
                 audio.cancel()
                 waveform.reset()
                 elapsedSeconds = 0
+                let cancelledSession = activeSessionID
+                activeSessionID = ""
+                notifyMacWatchState("cancelled", sessionID: cancelledSession)
             case .finishAndSend:
                 let pcmData = audio.stop()
                 waveform.reset()
-                uploadAudio(pcmData)
+                let sessionID = activeSessionID.isEmpty ? UUID().uuidString : activeSessionID
+                activeSessionID = ""
+                uploadAudio(pcmData, sessionID: sessionID)
             case .hapticStart:
                 WKInterfaceDevice.current().play(.start)
             case .hapticStop:
@@ -400,6 +535,9 @@ final class WatchViewModel: ObservableObject {
             guard let self else { return }
             let granted = await self.audio.requestPermission()
             guard granted else {
+                let cancelledSession = self.activeSessionID
+                self.activeSessionID = ""
+                self.notifyMacWatchState("cancelled", sessionID: cancelledSession)
                 let effects = self.machine.handle(.sendCompleted(.failure(message: "请允许麦克风权限"), at: Date()))
                 self.apply(effects)
                 return
@@ -413,6 +551,9 @@ final class WatchViewModel: ObservableObject {
                     }
                 }
             } catch {
+                let cancelledSession = self.activeSessionID
+                self.activeSessionID = ""
+                self.notifyMacWatchState("cancelled", sessionID: cancelledSession)
                 let effects = self.machine.handle(.sendCompleted(.failure(message: "无法开启麦克风"), at: Date()))
                 self.apply(effects)
             }
@@ -427,37 +568,59 @@ final class WatchViewModel: ObservableObject {
         }
     }
 
-    private func uploadAudio(_ pcmData: Data) {
+    private func uploadAudio(_ pcmData: Data, sessionID: String) {
         guard let device = selectedDevice else {
             let effects = machine.handle(.sendCompleted(.failure(message: "请先在手机配对 Mac"), at: Date()))
             apply(effects)
             return
         }
+        guard !pcmData.isEmpty else {
+            notifyMacWatchState("cancelled", sessionID: sessionID)
+            let effects = machine.handle(.sendCompleted(.failure(message: MacClientError.noSpeech.userMessage), at: Date()))
+            apply(effects)
+            return
+        }
+
         let endpoints = store.orderedEndpoints(for: device)
         let token = device.computeToken
         let clientID = store.watchClientID
         let deviceID = device.id
         let shortName = device.shortDisplayName
+        let existingInjectEnabled: Bool = {
+            if case .online(_, _, _, let injectEnabled, _) = probeEngine.state(for: deviceID).status {
+                return injectEnabled
+            }
+            return true
+        }()
 
         Task {
             do {
-                let matched = try await client.dictateAndInject(
+                let outcome = try await client.dictateAndInject(
                     endpoints: endpoints,
                     computeToken: token,
                     watchClientID: clientID,
+                    sessionID: sessionID,
                     pcmData: pcmData
                 )
-                store.recordMatchedEndpoint(matched, forDeviceID: deviceID)
+                lastDictateOutcome = outcome
+                let now = Date()
+                dailyStats.record(text: outcome.finalText, at: now)
+                dailyStats.save()
+
+                store.recordMatchedEndpoint(outcome.endpoint, forDeviceID: deviceID)
                 probeEngine.markOnline(
                     deviceID: deviceID,
-                    endpoint: matched,
+                    endpoint: outcome.endpoint,
                     hostName: shortName,
                     remoteEnabled: true,
-                    injectEnabled: true
+                    injectEnabled: outcome.injected ? true : existingInjectEnabled
                 )
-                let effects = machine.handle(.sendCompleted(.success, at: Date()))
+                let effects = machine.handle(.sendCompleted(.success, at: now))
                 apply(effects)
             } catch let error as MacClientError {
+                if error == .noSpeech {
+                    notifyMacWatchState("cancelled", sessionID: sessionID)
+                }
                 let message: String
                 switch error {
                 case .unreachable, .routeVerificationFailed:
@@ -488,11 +651,20 @@ final class WatchViewModel: ObservableObject {
                 try? await Task.sleep(for: .milliseconds(150))
                 guard let self else { return }
                 let now = Date()
+                self.tickCounter &+= 1
                 if let startedAt = self.machine.activeStartDate {
                     let secs = max(0, Int(now.timeIntervalSince(startedAt)))
                     if secs != self.elapsedSeconds {
                         self.elapsedSeconds = secs
                     }
+                }
+                if self.countdownTimer.checkCompletion(at: now) {
+                    self.countdownTimer.save()
+                    WKInterfaceDevice.current().play(.notification)
+                }
+                if self.tickCounter % 30 == 0 {
+                    self.refreshBatteryState()
+                    self.rollOverDailyStatsIfNeeded(at: now)
                 }
                 let effects = self.machine.handle(.tick(at: now))
                 if !effects.isEmpty {
