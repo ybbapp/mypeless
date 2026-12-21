@@ -1813,3 +1813,75 @@ func TestHarnessHistoryAcrossRecordings(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestLivePaperEditThroughInjection(t *testing.T) {
+	for _, live := range []bool{true, false} {
+		t.Run(fmt.Sprint("canvas=", live), func(t *testing.T) {
+			ctx := t.Context()
+			turns := make(chan string, 8)
+			factory := func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+				return &fakeCanvasDriverSession{runTurn: func(_ context.Context, turn canvas.DeltaTurn, _ canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+					turns <- canvas.FormatDeltaEnvelope(turn)
+					return canvas.TurnMeta{}, nil
+				}}, nil
+			}
+			polished := make(chan string, 4)
+			client := &fakePolishClient{polish: func(_ context.Context, req domain.PolishRequest) (string, error) {
+				polished <- req.Text
+				return "旧稿", nil
+			}}
+			native := &fakeNative{activeApp: domain.ActiveAppContext{BundleID: "com.example.editor"}}
+			ctrl, sub, emit := canvasTestFixture(t, factory, nil, native, client, func(s *domain.Settings) {
+				s.LiveCanvas = live
+				s.DisablePolishFastPath = true
+			})
+			if err := ctrl.ApplyLivePaperEdit(ctx, "idle"); !errors.Is(err, domain.ErrNotFound) {
+				t.Fatal(err)
+			}
+			if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+				t.Fatal(err)
+			}
+			emit("旧稿")
+			if err := ctrl.ApplyLivePaperEdit(ctx, "第一次改稿"); err != nil {
+				t.Fatal(err)
+			}
+			emit("旧稿继续")
+			if got := ctrl.Snapshot().Capsule.PartialText; got != "第一次改稿继续" {
+				t.Fatal(got)
+			}
+			const edited = "第二次改稿\n继续"
+			if err := ctrl.ApplyLivePaperEdit(ctx, edited); err != nil {
+				t.Fatal(err)
+			}
+			if got := ctrl.Snapshot().Capsule.PartialText; got != edited {
+				t.Fatal(got)
+			}
+			emit("旧稿继续 追加一段新内容")
+			const want = edited + " 追加一段新内容"
+			snap := ctrl.Snapshot().Capsule
+			if snap.PartialText != want || live && (snap.Canvas == nil || canvasDisplayText(*snap.Canvas) != want) {
+				t.Fatalf("partial=%q canvas=%+v", snap.PartialText, snap.Canvas)
+			}
+			if err := ctrl.StopRecording(ctx); err != nil {
+				t.Fatal(err)
+			}
+			awaitPhase(t, sub, domain.CapsuleSuccess)
+			if len(native.injections) != 1 || native.injections[0].Text != want {
+				t.Fatalf("injections=%+v", native.injections)
+			}
+			if live {
+				found := false
+				for len(turns) > 0 {
+					if prompt := <-turns; strings.Contains(prompt, edited) && strings.Contains(prompt, "追加一段新内容") {
+						found = true
+					}
+				}
+				if !found || len(polished) > 0 {
+					t.Fatal("missing edited context or unprotected fallback")
+				}
+			} else if len(polished) != 1 || <-polished != want {
+				t.Fatal("wrong input to polish")
+			}
+		})
+	}
+}

@@ -1728,3 +1728,34 @@ func TestPromptMultiLineFormattingAndCommitPreservesNewlines(t *testing.T) {
 		t.Fatalf("expected genuine truncation to remain blocked")
 	}
 }
+
+func TestPaperEditLocksUnifiedDocument(t *testing.T) {
+	doc := NewSubtitleDocument("paper", nil)
+	old := doc.AddDraft("旧稿", false)
+	doc.AppendListening("尾巴")
+	rev := doc.DocVersion()
+	const edited = "用户修改\n尾巴"
+	doc.ApplyUserEdit(edited)
+	read := doc.Read(ReadRequest{})
+	if read.DocVersion <= rev || len(read.Segments) != 1 || read.Segments[0].DisplayText != edited {
+		t.Fatal(read)
+	}
+	id := read.Segments[0].ID
+	next := doc.AddDraft("继续", false)
+	for _, op := range []PatchOp{
+		{SegID: old.ID, Op: "replace", DisplayText: strPtr("旧稿")},
+		{SegID: id, Op: "delete"},
+		{SegID: next.ID, Op: "merge", MergeIntoSegID: id},
+	} {
+		if resp := doc.ApplyPatch(PatchRequest{Epoch: doc.Epoch(), Ops: []PatchOp{op}}); resp.OK {
+			t.Fatal(resp)
+		}
+	}
+	if got := doc.CommitText(); got != edited+"继续" {
+		t.Fatal(got)
+	}
+	doc.ApplyUserEdit("")
+	if got := doc.CommitText(); got != "" {
+		t.Fatal(got)
+	}
+}

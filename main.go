@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -164,10 +166,11 @@ func startDesktop(parent context.Context, app *mygo.Application) error {
 	} else if err := profileStore.EnsureInitialized(settings.PolishInstructions, vocabStore, rules); err != nil {
 		log.Printf("profile unavailable: %v", err)
 	}
-	engine := cloudsync.NewEngine(store, cloudsync.NewFS(""), secrets, cloudsync.WithProfile(profileStore))
+	omniInst := stt.NewOmniInstaller()
+	probe := localEnvProbe{ctx, secrets, omniInst}
+	engine := desktopSync{cloudsync.NewEngine(store, cloudsync.NewFS(""), secrets, cloudsync.WithProfile(profileStore), cloudsync.WithLocalEnvProbe(probe)), probe}
 	agentMgr := agentcli.NewManager()
 	agentRunner := agentMgr.Runner()
-	omniInst := stt.NewOmniInstaller()
 	omniMgr := stt.NewOmniManager(stt.WithOmniManagerInstaller(omniInst))
 	closeOmniOnEarlyReturn := true
 	defer func() {
@@ -872,4 +875,62 @@ func watchMicrophones(ctx context.Context, local, phone <-chan struct{}) <-chan 
 		}
 	}()
 	return out
+}
+
+type desktopSync struct {
+	*cloudsync.Engine
+	probe localEnvProbe
+}
+
+func (s desktopSync) StartLANShare(ctx context.Context) (string, time.Time, func(), error) {
+	share, err := s.Engine.StartLANShare(ctx)
+	if err != nil {
+		return "", time.Time{}, nil, err
+	}
+	return share.Code, share.ExpiresAt, share.Close, nil
+}
+
+func (s desktopSync) DetectLocalDepGaps(ctx context.Context, settings domain.Settings) []domain.LocalDepGap {
+	s.probe.ctx = ctx
+	return cloudsync.DetectLocalDepGaps(settings, s.probe)
+}
+
+type localEnvProbe struct {
+	ctx     context.Context
+	secrets domain.SecretStore
+	omni    *stt.OmniInstaller
+}
+
+func (p localEnvProbe) Platform() (string, string) { return runtime.GOOS, runtime.GOARCH }
+func (p localEnvProbe) MemoryGB() int {
+	if runtime.GOOS != "darwin" {
+		return 0
+	}
+	data, err := exec.CommandContext(p.ctx, "/usr/sbin/sysctl", "-n", "hw.memsize").Output()
+	if err != nil {
+		return 0
+	}
+	totalRAMBytes, _ := strconv.ParseUint(strings.TrimSpace(string(data)), 10, 64)
+	return int(totalRAMBytes >> 30)
+}
+func (p localEnvProbe) HasOmniRuntime() bool { return p.omni.RuntimeInstalled() }
+func (p localEnvProbe) HasOmniModel(model string) bool {
+	if model == "" {
+		model = p.omni.RecommendedModel()
+	}
+	_, ok := p.omni.ResolveModel(model)
+	return ok
+}
+func (p localEnvProbe) CodexReady() bool {
+	path := agentcli.FindBinary("codex")
+	if path == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(p.ctx, 3*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, path, "login", "status").Run() == nil
+}
+func (p localEnvProbe) HasAPIKey(slot string) bool {
+	key, err := p.secrets.Get(p.ctx, slot)
+	return err == nil && len(key) > 0
 }

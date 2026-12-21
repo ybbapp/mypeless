@@ -10,10 +10,12 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
 
+	"github.com/ybbapp/mypeless/internal/canvas"
 	"github.com/ybbapp/mypeless/internal/codexrpc"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/llm"
@@ -29,7 +31,94 @@ const (
 // Each startup owns its pending commands until the recording is published.
 type recordingStart struct{ stop, cancel bool }
 
+type paperEdit struct {
+	raw, text   string
+	startedTail bool
+}
+
+func (e *paperEdit) tail(full string) string {
+	return canvas.TailAfterUserEdit(e.raw, full)
+}
+
+// Serialize a full ASR frame (including its publication) with a paper edit.
+// Keep the original frame for aligning the next edit, even if its length changed.
+type paperStream struct {
+	domain.StreamingSTTEngine
+	rec *recordingSession
+}
+
+func (s paperStream) StartStream(ctx context.Context, opts domain.TranscribeOptions, publish func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+	return s.StreamingSTTEngine.StartStream(ctx, opts, func(frame domain.PartialTranscript) {
+		if strings.TrimSpace(frame.Text) == "" {
+			return
+		}
+		rec := s.rec
+		rec.paperMu.Lock()
+		defer rec.paperMu.Unlock()
+		rec.lastRaw = frame.Text
+		if rec.paper != nil && rec.canvas == nil {
+			frame.Text = rec.paper.text + rec.paper.tail(frame.Text)
+		}
+		publish(frame)
+	})
+}
+
+var _ domain.LivePaperEditController = (*Controller)(nil)
+
+func (c *Controller) ApplyLivePaperEdit(ctx context.Context, editedFullText string) error {
+	c.mu.Lock()
+	rec := c.rec
+	c.mu.Unlock()
+	if rec == nil {
+		return domain.ErrNotFound
+	}
+	rec.paperMu.Lock()
+	defer rec.paperMu.Unlock()
+	if rec.canvas != nil {
+		rec.canvas.feedMu.Lock()
+		defer rec.canvas.feedMu.Unlock()
+	}
+	c.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return err
+	}
+	if c.stopped || c.rec != rec || rec.stopping || rec.cancelled {
+		c.mu.Unlock()
+		return domain.ErrNotFound
+	}
+	raw := rec.lastRaw
+	if raw == "" {
+		raw = rec.partial.Text
+	}
+	rec.paper = &paperEdit{raw: raw, text: editedFullText}
+	c.snapshot.Capsule.LiveRevision = nil
+	if cs := rec.canvas; cs != nil {
+		c.mu.Unlock() // ApplyUserEdit publishes through onCanvasSnapshot.
+		cs.feed.Reset()
+		cs.doc.ApplyUserEdit(editedFullText)
+		return nil
+	}
+	if rec.stopLive != nil {
+		rec.stopLive()
+	}
+	// Keep immediate streaming publications enabled without accepting a pending AI draft.
+	if rec.live == nil {
+		rec.live = &livePolish{}
+	}
+	rec.live.draft = ""
+	rec.partial.Text = editedFullText
+	c.snapshot.Capsule.PartialText = editedFullText
+	c.publishLocked()
+	c.mu.Unlock()
+	return nil
+}
+
 type recordingSession struct {
+	paperMu           sync.Mutex
+	lastRaw           string
+	paper             *paperEdit
+	stopLive          context.CancelFunc
 	cli               *CLIResult
 	usage             usageBatch
 	options           domain.TranscribeOptions
@@ -328,9 +417,11 @@ func (c *Controller) startRecording(ctx context.Context, mode domain.HotkeyMode,
 	if streaming, ok := engine.(domain.StreamingSTTEngine); ok {
 		if samples := c.deps.Audio.Samples(); samples != nil {
 			if !c.startLiveCanvas(levelsCtx, rec) {
-				c.startLivePolish(levelsCtx, rec)
+				liveCtx, stopLive := context.WithCancel(levelsCtx)
+				rec.stopLive = stopLive
+				c.startLivePolish(liveCtx, rec)
 			}
-			rec.stream = c.startDictationStream(rec, streaming, samples)
+			rec.stream = c.startDictationStream(rec, paperStream{streaming, rec}, samples)
 		}
 	}
 	c.setRecordingCancelEnabled(true)
@@ -854,7 +945,7 @@ func (c *Controller) runDictationPipeline(
 	var triedStream bool
 	var err error
 	llmAvailable := c.deps.LLM != nil && c.llmConfigured(settings.LLM)
-	canLLMJudge := mode == domain.HotkeyPTT && settings.AutoPolish && llmAvailable && !(settings.UseSelectedText && strings.TrimSpace(target.SelectedText) != "")
+	canLLMJudge := rec.paper == nil && mode == domain.HotkeyPTT && settings.AutoPolish && llmAvailable && !(settings.UseSelectedText && strings.TrimSpace(target.SelectedText) != "")
 	// Even a quick commit must cover audio recorded after the last partial.
 	if rec.engine == nil {
 		fail("capsule.errors.stt_not_configured")
@@ -897,6 +988,9 @@ func (c *Controller) runDictationPipeline(
 	}
 
 	rawText := trans.Text
+	if rec.paper != nil && rec.canvas == nil {
+		rawText = rec.paper.text + rec.paper.tail(rawText)
+	}
 	processedText := rawText
 	c.mu.Lock()
 	if !c.procActive || c.procGen != procGen {
@@ -1158,7 +1252,10 @@ func (c *Controller) runDictationPipeline(
 			res := rec.canvas.flushAndCommit(flushCtx, rawText)
 			flushCancel()
 			canvasLearnSnap = res.finalSnap
-			processedText = strings.TrimSpace(res.text)
+			processedText = res.text
+			if rec.paper == nil {
+				processedText = strings.TrimSpace(processedText)
+			}
 
 			c.mu.Lock()
 			skipped := res.skipped
@@ -1184,7 +1281,7 @@ func (c *Controller) runDictationPipeline(
 			case skipped:
 				polishSuccessKey = "capsule.polishSkipped"
 				polishStatus = domain.PolishSkipped
-			case (res.flushErr != nil || !res.finalApplied) && llmAvailable:
+			case rec.paper == nil && (res.flushErr != nil || !res.finalApplied) && llmAvailable:
 				fallbackInput := strings.TrimSpace(rawText)
 				if res.hasSelfEdit {
 					fallbackInput = processedText
@@ -1328,7 +1425,12 @@ func (c *Controller) runDictationPipeline(
 			polishStatus = domain.PolishSkipped
 		}
 	}
-	if direct {
+	if rec.paper != nil && mode == domain.HotkeyPTT && rec.canvas == nil && !strings.HasPrefix(processedText, rec.paper.text) {
+		// A whole-text polish must not undo the user's correction.
+		processedText = rawText
+		polishStatus = domain.PolishSkipped
+	}
+	if direct && rec.paper == nil {
 		if vocab, ok := c.deps.Vocabulary.(interface{ ApplyCorrections(string) string }); ok {
 			processedText = vocab.ApplyCorrections(rawText)
 		}

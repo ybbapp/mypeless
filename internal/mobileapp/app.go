@@ -183,7 +183,7 @@ func Open() {
 	go remote.managePower(remote.power)
 	offURL := mygo.App.OnOpenURL(func(url string) {
 		remote.handleOpenURL(url, func(method string) {
-			go plugin.Call(context.Background(), method, nil, nil)
+			go plugin.Call(context.Background(), method, remoteActionArgs(method, url), nil)
 		})
 	})
 	offPower := plugin.On("powerError", func([]byte) { remote.powerFailed = true; remote.refresh() })
@@ -331,7 +331,7 @@ func parseRemoteActionURL(raw string) string {
 			}
 			action = strings.Trim(action, "/")
 			switch action {
-			case "dictate", "confirm-dictation":
+			case "dictate", "confirm-dictation", "voice-arm":
 				return action
 			case "keyboard-settings", "settings":
 				return "keyboard-settings"
@@ -355,8 +355,20 @@ func (remote *app) openSettingsPage() {
 	remote.refresh()
 }
 
+// HostVoiceBridge parses the original URL, including optional start=1.
+func remoteActionArgs(method, raw string) any {
+	if method == "voiceArm" {
+		return map[string]string{"url": raw}
+	}
+	return nil
+}
+
 func (remote *app) handleOpenURL(raw string, callNative func(method string)) {
 	switch parseRemoteActionURL(raw) {
+	case "voice-arm":
+		if callNative != nil {
+			callNative("voiceArm")
+		}
 	case "dictate":
 		if callNative != nil {
 			callNative("observe")

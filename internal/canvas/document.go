@@ -1,6 +1,7 @@
 package canvas
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -181,6 +182,73 @@ func (d *SubtitleDocument) HasSelfEdit() bool {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	return d.hasSelfEdit
+}
+
+// ApplyUserEdit replaces the whole visible document with a locked baseline.
+// Never recycle IDs within an epoch: pending tool calls may still refer to them.
+func (d *SubtitleDocument) ApplyUserEdit(text string) {
+	d.mu.Lock()
+	d.nextID++
+	d.docVersion++
+	d.hasSelfEdit = true
+	d.recentDiffs = nil
+	seg := domain.SubtitleSegment{
+		ID: fmt.Sprintf("s%d", d.nextID), RawText: text, DisplayText: text,
+		State: domain.SegmentCommitted, Revision: 1, UpdatedAtMS: d.nowMS(),
+	}
+	seg.Spans = BuildSpans(seg, d.vocab, nil)
+	d.entries = map[string]*docEntry{seg.ID: {seg: seg}}
+	d.order = []string{seg.ID}
+	d.mu.Unlock()
+	d.emitSnapshot()
+}
+
+// TailAfterUserEdit aligns cumulative speech against the original ASR frame,
+// preserving exact separators when the recognizer simply appended speech.
+func TailAfterUserEdit(base, full string) string {
+	if tail, ok := strings.CutPrefix(full, base); ok {
+		return tail
+	}
+	return sliceAfterAnchor([]rune(base), []rune(full))
+}
+
+// WithPaperContext keeps warm sessions aware of user edits that replaced
+// earlier segment IDs. Supply the current text outside the editable batch.
+func (d *SubtitleDocument) WithPaperContext(driver DriverSession) DriverSession {
+	return paperDriver{driver, d}
+}
+
+type paperDriver struct {
+	DriverSession
+	doc *SubtitleDocument
+}
+
+func (p paperDriver) Dirty() bool { return sessionDirty(p.DriverSession) }
+func (p paperDriver) ModelDisplayName() string {
+	if model, ok := p.DriverSession.(interface{ ModelDisplayName() string }); ok {
+		return model.ModelDisplayName()
+	}
+	return ""
+}
+
+func (p paperDriver) RunTurn(ctx context.Context, turn DeltaTurn, tool ToolCallHandler) (TurnMeta, error) {
+	d := p.doc
+	d.mu.RLock()
+	if d.epoch == turn.Epoch && len(d.order) > 0 && d.entries[d.order[0]].seg.State == domain.SegmentCommitted {
+		batch := make(map[string]bool, len(turn.Segments))
+		for _, seg := range turn.Segments {
+			batch[seg.ID] = true
+		}
+		turn.RecentSegments = nil
+		for _, id := range d.order {
+			seg := d.entries[id].seg
+			if !batch[id] && seg.State != domain.SegmentDeleted {
+				turn.RecentSegments = append(turn.RecentSegments, cloneSegment(seg))
+			}
+		}
+	}
+	d.mu.RUnlock()
+	return p.DriverSession.RunTurn(ctx, turn, tool)
 }
 
 // AppendListening creates a new listening tail segment and returns its copy.

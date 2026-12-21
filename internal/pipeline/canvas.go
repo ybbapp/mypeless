@@ -215,7 +215,14 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 			doc.Reset(sessionID)
 		}
 		epoch = doc.Epoch()
-		orch = canvas.NewOrchestrator(doc, factory,
+		withPaper := func(ctx context.Context, init canvas.SessionInit) (canvas.DriverSession, error) {
+			driver, err := factory(ctx, init)
+			if err != nil || driver == nil {
+				return driver, err
+			}
+			return doc.WithPaperContext(driver), nil
+		}
+		orch = canvas.NewOrchestrator(doc, withPaper,
 			canvas.WithOrchClock(c.now),
 			canvas.WithSessionPrompt(promptIn),
 			canvas.WithStatusCallback(func(ev canvas.StatusEvent) {
@@ -322,11 +329,12 @@ func (c *Controller) onCanvasSnapshot(snap domain.SubtitleCanvas) {
 	if !isRecording && !isProcessing {
 		return
 	}
+	if prev := c.snapshot.Capsule.Canvas; prev != nil && prev.Epoch == snap.Epoch && prev.DocVersion > snap.DocVersion {
+		return
+	}
 	snapCopy := cloneSubtitleCanvas(&snap)
 	c.snapshot.Capsule.Canvas = snapCopy
-	if strings.TrimSpace(display) != "" {
-		c.snapshot.Capsule.PartialText = display
-	}
+	c.snapshot.Capsule.PartialText = display
 	c.publishLocked()
 }
 
@@ -358,8 +366,27 @@ func (cs *canvasSession) onPartial(fullText string, now time.Time) {
 		return
 	}
 	cs.feedMu.Lock()
+	fullText = cs.paperTail(fullText)
 	_ = cs.feed.OnPartial(fullText, now)
 	cs.feedMu.Unlock()
+}
+
+// Called under feedMu. FeedPolicy trims leading whitespace, so retain the
+// first separator at the end of the locked text before feeding new speech.
+func (cs *canvasSession) paperTail(full string) string {
+	if cs.rec == nil || cs.rec.paper == nil {
+		return full
+	}
+	edit := cs.rec.paper
+	tail := edit.tail(full)
+	if !edit.startedTail && strings.TrimSpace(tail) != "" {
+		edit.startedTail = true
+		sep := tail[:len(tail)-len(strings.TrimLeftFunc(tail, unicode.IsSpace))]
+		if sep != "" && edit.text != "" {
+			cs.doc.ApplyUserEdit(edit.text + sep)
+		}
+	}
+	return tail
 }
 
 func (cs *canvasSession) stopTicker() {
@@ -687,6 +714,7 @@ func (cs *canvasSession) flushAndCommit(ctx context.Context, finalRaw string) ca
 	// Feed final STT transcript safely so trailing words are included without duplicating frozen text.
 	if strings.TrimSpace(finalRaw) != "" {
 		cs.feedMu.Lock()
+		finalRaw = cs.paperTail(finalRaw)
 		_ = cs.feed.OnFinal(finalRaw, cs.ctrl.now())
 		cs.feedMu.Unlock()
 	}
@@ -716,7 +744,7 @@ func (cs *canvasSession) flushAndCommit(ctx context.Context, finalRaw string) ca
 			break
 		}
 	}
-	if !edited && strings.TrimSpace(text) == "" {
+	if !edited && !hasSelfEdit && strings.TrimSpace(text) == "" {
 		text = finalRaw
 	}
 	finalApplied := !skipped && flushErr == nil && cs.orch.FinalApplied()
