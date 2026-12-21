@@ -111,6 +111,7 @@ type resolvedPolish struct {
 	instructions       string
 	globalInstructions string
 	glossary           string
+	vocab              domain.Vocabulary
 	staticSceneRules   []domain.PolishSceneRule
 	activeRuleID       string
 	activeRuleOverflow string
@@ -118,10 +119,11 @@ type resolvedPolish struct {
 }
 
 func (c *Controller) promptGlossary() string {
-	if vocab, ok := c.deps.Vocabulary.(interface{ PromptGlossary(int) string }); ok {
-		return vocab.PromptGlossary(polishGlossaryLimit)
-	}
-	return ""
+	return RecallPolishGlossary(c.deps.Vocabulary, "")
+}
+
+func (c *Controller) recallGlossary(rawText string) string {
+	return RecallPolishGlossary(c.deps.Vocabulary, rawText)
 }
 
 func (c *Controller) withGlossary(instructions string) string {
@@ -197,6 +199,7 @@ func (c *Controller) resolvePolishStructured(ctx context.Context, target domain.
 	if out.ignoreGlobal {
 		out.globalInstructions = ""
 	}
+	out.vocab = c.deps.Vocabulary
 	out.glossary = c.promptGlossary()
 	if out.glossary != "" {
 		out.instructions = joinInstructions(out.instructions, out.glossary)
@@ -221,6 +224,9 @@ func (r resolvedPolish) activeInstructions() domain.PolishRequest {
 func (r resolvedPolish) polishRequest(text, language string, target domain.ActiveAppContext) domain.PolishRequest {
 	req := r.activeInstructions()
 	req.Text, req.Language, req.App = text, language, target
+	if r.vocab != nil {
+		req.Glossary = RecallPolishGlossary(r.vocab, text)
+	}
 	sys, _ := scenes.BuildPolishPrompt(req)
 	req.PromptCacheKey = scenes.PromptCacheKey(sys)
 	return req

@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/ybbapp/mypeless/internal/canvas"
@@ -114,19 +116,12 @@ func (c *Controller) toolPromptInput(target domain.ActiveAppContext, settings do
 	if c.deps.Vocabulary != nil {
 		matcher = canvas.NewVocabMatcher(c.deps.Vocabulary.Words())
 	}
-	vocabWords := matcher.Words()
 	resolved := c.resolvePolishStructured(context.Background(), target, settings)
 	req := resolved.activeInstructions()
 	guidance := scenes.ToolGuidance(req)
-	if req.Glossary != "" {
-		guidance = joinInstructions(guidance, req.Glossary)
-		var additional []string
-		for _, word := range vocabWords {
-			if !strings.Contains(req.Glossary, word) {
-				additional = append(additional, word)
-			}
-		}
-		vocabWords = additional
+	corrNote, vocabWords := CanvasVocabPrompt(c.deps.Vocabulary)
+	if corrNote != "" {
+		guidance = joinInstructions(guidance, corrNote)
 	}
 	return canvas.PromptInput{
 		UserInstructions: req.GlobalInstructions,
@@ -426,6 +421,166 @@ func (cs *canvasSession) cancelAndReset() {
 	cs.feedMu.Lock()
 	cs.feed.Reset()
 	cs.feedMu.Unlock()
+}
+
+var (
+	spokenSelfEditStrongRe = regexp.MustCompile(`(?i)把前面|把刚才|把上一句|把上一段|把上面那|前面那个|前面那句|前面这段|前面一段|刚才说的|刚才那句|刚才那个|上一句不算|上一段不算|不算|撤回|撤销|重说|重新说|重新整理|整理成列表|改成列表|全删|全去掉|\b(?:scratch that|undo that|delete the previous|remove the previous|start over|never mind)\b`)
+	spokenSelfEditRevRe    = regexp.MustCompile(`(?:不对|错了|算了|不是|口误|说错了).{0,8}(?:改成|改为|换成|删掉|删除|去掉|不用)`)
+	spokenSelfEditTailRe   = regexp.MustCompile(`(?:把.{0,12}(?:删掉|去掉))|(?:(?:这句|这段|那个|那段|刚才|前面).{0,6}(?:删掉|删除|去掉|改成|改为|换成|不要))|(?:删掉吧|去掉吧|撤掉|不要了)`)
+	multiPointCueRe        = regexp.MustCompile(`(?:第一.{1,20}第二)|(?:1[\.、].{1,20}2[\.、])|\n`)
+)
+
+// hasSpokenSelfEditIntent detects spoken backtracking/self-edit commands
+// (including trailing clauses not yet processed by a live Canvas turn) while
+// avoiding false positives on normal engineering requirements like "把逻辑改成备选方案".
+func hasSpokenSelfEditIntent(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	if spokenSelfEditStrongRe.MatchString(trimmed) || spokenSelfEditRevRe.MatchString(trimmed) {
+		return true
+	}
+	runes := []rune(trimmed)
+	tail := trimmed
+	if len(runes) > 28 {
+		tail = string(runes[len(runes)-28:])
+	}
+	return spokenSelfEditTailRe.MatchString(tail)
+}
+
+func normalizeCoverageText(text string) string {
+	var b strings.Builder
+	b.Grow(len(text))
+	for _, r := range text {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(unicode.ToLower(r))
+		}
+	}
+	return b.String()
+}
+
+// needsCanvasFinal reports whether release-key finalization should stay on the
+// Canvas tool session (because a live self-edit occurred or the final utterance
+// contains spoken self-edit / backtracking commands).
+func (cs *canvasSession) needsCanvasFinal(finalRaw string) bool {
+	if cs == nil || cs.doc == nil {
+		return false
+	}
+	return cs.doc.HasSelfEdit() || hasSpokenSelfEditIntent(finalRaw)
+}
+
+// tryZeroLatencyCommit immediately commits a short utterance when live Canvas
+// has already edited and covered all of finalRaw with no self-edits or
+// multi-point formatting needs.
+func (cs *canvasSession) tryZeroLatencyCommit(finalRaw string, settings domain.Settings, target domain.ActiveAppContext) (canvasCommitResult, bool) {
+	if cs == nil || cs.doc == nil || cs.isSkipped() {
+		return canvasCommitResult{}, false
+	}
+	if settings.DisablePolishFastPath {
+		return canvasCommitResult{}, false
+	}
+	minChars := settings.EffectivePolishMinChars()
+	trimmed := strings.TrimSpace(finalRaw)
+	if minChars <= 0 || trimmed == "" || utf8.RuneCountInString(trimmed) >= minChars {
+		return canvasCommitResult{}, false
+	}
+	if settings.UseSelectedText && strings.TrimSpace(target.SelectedText) != "" {
+		return canvasCommitResult{}, false
+	}
+	if cs.doc.HasSelfEdit() || hasSpokenSelfEditIntent(trimmed) || revision.MatchString(trimmed) || multiPointCueRe.MatchString(trimmed) {
+		return canvasCommitResult{}, false
+	}
+
+	snap := cs.doc.Snapshot()
+	var active []domain.SubtitleSegment
+	for _, seg := range snap.Segments {
+		if seg.State == domain.SegmentDeleted {
+			continue
+		}
+		active = append(active, seg)
+	}
+	if len(active) != 1 || active[0].State != domain.SegmentEdited {
+		return canvasCommitResult{}, false
+	}
+	if strings.TrimSpace(active[0].DisplayText) == "" {
+		return canvasCommitResult{}, false
+	}
+	rawNorm := normalizeCoverageText(trimmed)
+	segNorm := normalizeCoverageText(active[0].RawText)
+	if rawNorm == "" || rawNorm != segNorm {
+		return canvasCommitResult{}, false
+	}
+
+	cs.stopTicker()
+	text := strings.TrimSpace(cs.doc.CommitText())
+	if text == "" {
+		return canvasCommitResult{}, false
+	}
+	finalSnap := cs.doc.Snapshot()
+	cs.stateMu.Lock()
+	driver := cs.driver
+	if driver == "" {
+		driver = finalSnap.AgentStatus.Driver
+	}
+	cs.active = false
+	cs.reset = true
+	cs.stateMu.Unlock()
+
+	cs.ctrl.clearActiveCanvas(cs)
+	if cs.shouldKeepWarm() {
+		cs.orch.ResetDocument("")
+	} else {
+		cs.orch.Reset("")
+	}
+	cs.feedMu.Lock()
+	cs.feed.Reset()
+	cs.feedMu.Unlock()
+
+	log.Printf("live canvas final_route=zero_latency_commit runes=%d", utf8.RuneCountInString(trimmed))
+	return canvasCommitResult{
+		text:         text,
+		finalSnap:    finalSnap,
+		edited:       true,
+		finalApplied: true,
+		driver:       driver,
+	}, true
+}
+
+// abortForDirectPolish cleanly stops live Canvas, interrupts any in-flight live
+// turn while safely reclaiming/recycling the warm thread, and hands release-key
+// finalization directly to slim pure-text polishDictation.
+func (cs *canvasSession) abortForDirectPolish(finalRaw string) (skipped bool, fallbackText string) {
+	if cs == nil {
+		return false, finalRaw
+	}
+	cs.stopTicker()
+	skipped = cs.isSkipped()
+	fallbackText = finalRaw
+	if skipped && cs.doc != nil {
+		if committed := strings.TrimSpace(cs.doc.CommitText()); committed != "" {
+			fallbackText = committed
+		}
+	}
+
+	cs.stateMu.Lock()
+	cs.active = false
+	cs.reset = true
+	cs.stateMu.Unlock()
+
+	cs.ctrl.clearActiveCanvas(cs)
+	if cs.orch != nil {
+		if cs.shouldKeepWarm() {
+			cs.orch.ResetDocument("")
+		} else {
+			cs.orch.Reset("")
+		}
+	}
+	cs.feedMu.Lock()
+	cs.feed.Reset()
+	cs.feedMu.Unlock()
+	log.Printf("live canvas final_route=direct_polish skipped=%t runes=%d", skipped, utf8.RuneCountInString(strings.TrimSpace(finalRaw)))
+	return skipped, fallbackText
 }
 
 type canvasCommitResult struct {
