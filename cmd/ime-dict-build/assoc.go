@@ -17,7 +17,30 @@ import (
 // Boost reviewed collocations only when the model contains the actual pair.
 var reviewed = map[string][]string{"今天": {"天气", "晚上", "下午"}, "微信": {"群", "支付", "好友"}, "手机": {"号", "屏幕", "电量"}}
 
-func associations(data []byte, words []imepack.Word) ([]byte, error) {
+type lmBigram struct {
+	from, to uint32
+	prob     float32
+}
+
+type languageModel struct {
+	tokens   []string
+	index    map[string]uint32
+	unigrams []float32
+	bigrams  []lmBigram
+}
+
+func (lm *languageModel) unigramProb(text string) (float32, bool) {
+	if lm == nil {
+		return 0, false
+	}
+	id, ok := lm.index[text]
+	if !ok {
+		return 0, false
+	}
+	return lm.unigrams[id], true
+}
+
+func loadLanguageModel(data []byte) (*languageModel, error) {
 	z, err := zstd.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
@@ -31,18 +54,12 @@ func associations(data []byte, words []imepack.Word) ([]byte, error) {
 	if h.Name != "lm_sc.arpa" {
 		return nil, fmt.Errorf("unexpected model %s", h.Name)
 	}
-	vocab := map[string]int{}
-	for i, w := range words {
-		if han(w.Text) {
-			vocab[w.Text] = i
-		}
+	lm := &languageModel{
+		tokens:   make([]string, 0, 280000),
+		index:    make(map[string]uint32, 280000),
+		unigrams: make([]float32, 0, 280000),
+		bigrams:  make([]lmBigram, 0, 4800000),
 	}
-	type pair struct {
-		from, to int
-		score    float64
-	}
-	scores := make([]float64, len(words))
-	var pairs []pair
 	scan := bufio.NewScanner(tr)
 	section := 0
 	for scan.Scan() {
@@ -66,40 +83,87 @@ func associations(data []byte, words []imepack.Word) ([]byte, error) {
 		if len(f) <= section {
 			continue
 		}
-		from, ok := vocab[f[1]]
-		if !ok {
-			continue
-		}
 		prob, err := strconv.ParseFloat(f[0], 64)
 		if err != nil {
 			return nil, err
 		}
 		if section == 1 {
-			scores[from] = prob
+			text := f[1]
+			if !han(text) {
+				continue
+			}
+			if _, exists := lm.index[text]; !exists {
+				lm.index[text] = uint32(len(lm.tokens))
+				lm.tokens = append(lm.tokens, text)
+				lm.unigrams = append(lm.unigrams, float32(prob))
+			}
 			continue
 		}
-		to, ok := vocab[f[2]]
-		if !ok || scores[from] == 0 || scores[to] == 0 {
+		from, okFrom := lm.index[f[1]]
+		to, okTo := lm.index[f[2]]
+		if !okFrom || !okTo {
 			continue
 		}
-		switch f[2] {
-		case "了", "着", "过", "吗", "啊", "呢", "吧", "也", "都", "和", "在", "有", "我", "他", "你", "这", "那":
-			continue
-		case "的", "是", "就":
-			prob -= 3
-		}
-		// Rank by conditional probability, bounded specificity and source popularity.
-		score := prob + min(1.2, -0.25*scores[to]) + 0.45*scores[from]
-		if rank := slices.Index(reviewed[f[1]], f[2]); rank >= 0 {
-			score = 10 - float64(rank)
-		}
-		pairs = append(pairs, pair{from, to, score})
+		lm.bigrams = append(lm.bigrams, lmBigram{from: from, to: to, prob: float32(prob)})
 	}
 	if err = scan.Err(); err != nil {
 		return nil, err
 	}
 	if section != 3 {
 		return nil, fmt.Errorf("incomplete ARPA")
+	}
+	return lm, nil
+}
+
+func associations(data []byte, words []imepack.Word) ([]byte, error) {
+	lm, err := loadLanguageModel(data)
+	if err != nil {
+		return nil, err
+	}
+	return associationsFromLM(lm, words)
+}
+
+func associationsFromLM(lm *languageModel, words []imepack.Word) ([]byte, error) {
+	vocab := make(map[string]int, len(words))
+	for i, w := range words {
+		if han(w.Text) {
+			vocab[w.Text] = i
+		}
+	}
+	lmToWord := make([]int, len(lm.tokens))
+	for i, tok := range lm.tokens {
+		if wid, ok := vocab[tok]; ok {
+			lmToWord[i] = wid
+		} else {
+			lmToWord[i] = -1
+		}
+	}
+	type pair struct {
+		from, to int
+		score    float64
+	}
+	var pairs []pair
+	for _, b := range lm.bigrams {
+		from := lmToWord[b.from]
+		to := lmToWord[b.to]
+		if from < 0 || to < 0 {
+			continue
+		}
+		srcText := lm.tokens[b.from]
+		dstText := lm.tokens[b.to]
+		prob := float64(b.prob)
+		switch dstText {
+		case "了", "着", "过", "吗", "啊", "呢", "吧", "也", "都", "和", "在", "有", "我", "他", "你", "这", "那":
+			continue
+		case "的", "是", "就":
+			prob -= 3
+		}
+		// Rank by conditional probability, bounded specificity and source popularity.
+		score := prob + min(1.2, -0.25*float64(lm.unigrams[b.to])) + 0.45*float64(lm.unigrams[b.from])
+		if rank := slices.Index(reviewed[srcText], dstText); rank >= 0 {
+			score = 10 - float64(rank)
+		}
+		pairs = append(pairs, pair{from, to, score})
 	}
 	slices.SortFunc(pairs, func(a, b pair) int { return cmp.Or(cmp.Compare(b.score, a.score), a.from-b.from, a.to-b.to) })
 	out := map[string][]imepack.Edge{}
