@@ -143,10 +143,12 @@ private final class KeyCellView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let compact = bounds.height < 44
+        let compact = bounds.height < 51
         let dx: CGFloat = bounds.width < 32 ? 1.8 : 2.8
-        let dy: CGFloat = compact ? 2.4 : 3.8
-        let radius: CGFloat = compact ? 6.5 : 8.0
+        let dy: CGFloat = compact
+            ? max(2.4, min(3.6, bounds.height * 0.07))
+            : max(4.2, min(6.2, bounds.height / 11.8))
+        let radius: CGFloat = compact ? 6.5 : (bounds.height >= 64 ? 9.0 : 8.5)
         face.frame = bounds.insetBy(dx: dx, dy: dy)
         face.layer.cornerRadius = radius
         face.layer.shadowPath = UIBezierPath(roundedRect: face.bounds, cornerRadius: radius).cgPath
@@ -224,11 +226,11 @@ private final class KeyCellView: UIView {
     private func updateSurfaceDetails() {
         let dark = traitCollection.userInterfaceStyle == .dark
         face.layer.shadowColor = (dark ? UIColor.black : Palette.rgb(0x0f172a)).cgColor
-        face.layer.shadowOpacity = dark ? 0.36 : 0.12
+        face.layer.shadowOpacity = dark ? 0.18 : 0.12
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         topHighlight.isHidden = !(dark && isLetterCap)
-        topHighlight.backgroundColor = UIColor.white.withAlphaComponent(0.11).cgColor
+        topHighlight.backgroundColor = UIColor.white.withAlphaComponent(0.10).cgColor
         CATransaction.commit()
     }
 }
@@ -268,10 +270,12 @@ private final class GlobeKeyButton: UIButton {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let compact = bounds.height < 44
+        let compact = bounds.height < 51
         let dx: CGFloat = bounds.width < 32 ? 1.8 : 2.8
-        let dy: CGFloat = compact ? 2.4 : 3.8
-        let radius: CGFloat = compact ? 6.5 : 8.0
+        let dy: CGFloat = compact
+            ? max(2.4, min(3.6, bounds.height * 0.07))
+            : max(4.2, min(6.2, bounds.height / 11.8))
+        let radius: CGFloat = compact ? 6.5 : (bounds.height >= 64 ? 9.0 : 8.5)
         face.frame = bounds.insetBy(dx: dx, dy: dy)
         face.layer.cornerRadius = radius
         face.layer.shadowPath = UIBezierPath(roundedRect: face.bounds, cornerRadius: radius).cgPath
@@ -292,7 +296,7 @@ private final class GlobeKeyButton: UIButton {
     private func updateShadow() {
         let dark = traitCollection.userInterfaceStyle == .dark
         face.layer.shadowColor = (dark ? UIColor.black : Palette.rgb(0x0f172a)).cgColor
-        face.layer.shadowOpacity = dark ? 0.36 : 0.12
+        face.layer.shadowOpacity = dark ? 0.18 : 0.12
     }
 }
 
@@ -372,18 +376,38 @@ final class KeyboardGrid: UIView {
 
     private var proxy: UITextDocumentProxy? { controller?.textDocumentProxy }
 
-    // Precision Slate keycap palette (aligned with main app theme.go):
-    // Light: #FFFFFF keycaps + #D8DFE9 modifiers + #2563EB return action
-    // Dark:  #232B38 keycaps (top highlight edge) + #161C27 modifiers + #3B82F6 return action
-    private static let modifier = Palette.adaptive(0xd8dfe9, 0x161c27)
-    private static let modifierPressed = Palette.adaptive(0xffffff, 0x262f3f)
-    private static let normal = Palette.adaptive(0xffffff, 0x232b38)
-    private static let normalPressed = Palette.adaptive(0xdce4ee, 0x313b4d)
-    private static let action = Palette.adaptive(0x2563eb, 0x3b82f6)
-    private static let actionPressed = Palette.adaptive(0x1d4ed8, 0x2563eb)
+    // Native Liquid Glass translucent keycap palette:
+    // Dark:  white/20% letter caps (+ white/10% top sheen), white/10% modifiers, translucent blue return
+    // Light: white/92% letter caps, cool-slate/9% modifiers, crisp blue return
+    private static let modifier = Palette.adaptiveColor(
+        light: UIColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.09),
+        dark: UIColor.white.withAlphaComponent(0.10)
+    )
+    private static let modifierPressed = Palette.adaptiveColor(
+        light: UIColor.white.withAlphaComponent(0.92),
+        dark: UIColor.white.withAlphaComponent(0.22)
+    )
+    private static let normal = Palette.adaptiveColor(
+        light: UIColor.white.withAlphaComponent(0.92),
+        dark: UIColor.white.withAlphaComponent(0.20)
+    )
+    private static let normalPressed = Palette.adaptiveColor(
+        light: UIColor(red: 0.86, green: 0.90, blue: 0.95, alpha: 0.94),
+        dark: UIColor.white.withAlphaComponent(0.34)
+    )
+    private static let action = Palette.adaptiveColor(
+        light: Palette.rgb(0x2563eb, alpha: 0.94),
+        dark: Palette.rgb(0x3b82f6, alpha: 0.92)
+    )
+    private static let actionPressed = Palette.adaptiveColor(
+        light: Palette.rgb(0x1d4ed8, alpha: 0.96),
+        dark: Palette.rgb(0x2563eb, alpha: 0.96)
+    )
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
         isMultipleTouchEnabled = true
         isExclusiveTouch = false
         globeButton.fill = Self.modifier
@@ -617,7 +641,8 @@ final class KeyboardGrid: UIView {
         cell.titleLabel.textColor = Palette.primary
         cell.isHidden = (stroke == .globe) // Globe slot is rendered by real globeButton
 
-        let compact = bounds.height > 0 && bounds.height < 185
+        let compact = bounds.height > 0 && bounds.height < 205
+        let extraTall = bounds.height >= 275
         switch stroke {
         case .type("'") where page == .letters:
             cell.titleLabel.text = "'"
@@ -630,18 +655,18 @@ final class KeyboardGrid: UIView {
             cell.titleLabel.text = text
             if page.isNumpad {
                 cell.titleLabel.font = text == "."
-                    ? .systemFont(ofSize: compact ? 22 : 26, weight: .semibold)
-                    : .systemFont(ofSize: compact ? 21 : 25, weight: .medium)
+                    ? .systemFont(ofSize: compact ? 22 : (extraTall ? 27 : 26), weight: .semibold)
+                    : .systemFont(ofSize: compact ? 21 : (extraTall ? 26.5 : 25), weight: .medium)
             } else {
-                let letterSize: CGFloat = compact ? 19.5 : 22
-                let symSize: CGFloat = compact ? 18 : 20
+                let letterSize: CGFloat = compact ? 19.5 : (extraTall ? 24 : 22.5)
+                let symSize: CGFloat = compact ? 18 : (extraTall ? 21 : 20)
                 cell.titleLabel.font = .systemFont(ofSize: page == .letters ? letterSize : symSize, weight: .medium)
             }
             cell.accessibilityLabel = text == "." ? "小数点" : text
         case .compoundPunctuation:
-            cell.fill = Self.normal
-            cell.pressedFill = Self.normalPressed
-            cell.isLetterCap = true
+            cell.fill = Self.modifier
+            cell.pressedFill = Self.modifierPressed
+            cell.isLetterCap = false
             cell.isCompoundKey = true
             let primary = KeyboardLayoutSpec.compoundPrimary(chinese: chinese)
             let secondary = KeyboardLayoutSpec.compoundSecondary(chinese: chinese)
@@ -663,9 +688,9 @@ final class KeyboardGrid: UIView {
             cell.titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
             cell.accessibilityLabel = "电话符号"
         case .language:
-            cell.fill = Self.normal
-            cell.pressedFill = Self.normalPressed
-            cell.isLetterCap = true
+            cell.fill = Self.modifier
+            cell.pressedFill = Self.modifierPressed
+            cell.isLetterCap = false
             cell.titleLabel.attributedText = Self.languageTitle(chinese: chinese)
             cell.accessibilityLabel = chinese ? "切换英文" : "切换中文"
             cell.isEnabledCell = !secure
@@ -690,7 +715,7 @@ final class KeyboardGrid: UIView {
 
     private func updateCase() {
         guard page == .letters else { return }
-        let compact = bounds.height > 0 && bounds.height < 185
+        let compact = bounds.height > 0 && bounds.height < 205
         let shiftConfig = UIImage.SymbolConfiguration(pointSize: compact ? 15.5 : 17, weight: .medium)
         for row in rows {
             for cell in row {
@@ -765,9 +790,10 @@ final class KeyboardGrid: UIView {
             return
         }
 
-        let compact = height < 185
-        let letterFont = UIFont.systemFont(ofSize: compact ? 19.5 : 22, weight: .medium)
-        let symFont = UIFont.systemFont(ofSize: compact ? 18 : 20, weight: .medium)
+        let compact = height < 205
+        let extraTall = height >= 275
+        let letterFont = UIFont.systemFont(ofSize: compact ? 19.5 : (extraTall ? 24 : 22.5), weight: .medium)
+        let symFont = UIFont.systemFont(ofSize: compact ? 18 : (extraTall ? 21 : 20), weight: .medium)
 
         for (index, row) in rows.enumerated() {
             let inset = (index == 1 && page == .letters) ? width * 0.05 : 0
@@ -804,9 +830,10 @@ final class KeyboardGrid: UIView {
 
     private func layoutNumpad(width: CGFloat, height: CGFloat, rowH: CGFloat) {
         let colW = width / 3
-        let compact = height < 185
-        let digitFont = UIFont.systemFont(ofSize: compact ? 21 : 25, weight: .medium)
-        let dotFont = UIFont.systemFont(ofSize: compact ? 22 : 26, weight: .semibold)
+        let compact = height < 205
+        let extraTall = height >= 275
+        let digitFont = UIFont.systemFont(ofSize: compact ? 21 : (extraTall ? 26.5 : 25), weight: .medium)
+        let dotFont = UIFont.systemFont(ofSize: compact ? 22 : (extraTall ? 27 : 26), weight: .semibold)
 
         for index in 0..<min(3, rows.count) {
             let row = rows[index]
@@ -1189,7 +1216,7 @@ final class KeyboardGrid: UIView {
             vx = abs(point.x - oldest.x) / CGFloat(now - oldest.time)
         }
 
-        let baseStep: CGFloat = bounds.height < 185 ? 11.0 : 9.0
+        let baseStep: CGFloat = bounds.height < 205 ? 11.0 : 9.0
         let accel = max(0, vx - 350) / 140
         let step = min(baseStep, max(5.0, baseStep - accel))
 

@@ -8,6 +8,8 @@ final class KeyboardInputView: UIInputView, UIInputViewAudioFeedback {
     override init(frame: CGRect, inputViewStyle: UIInputView.Style) {
         super.init(frame: frame, inputViewStyle: inputViewStyle)
         allowsSelfSizing = true
+        backgroundColor = .clear
+        isOpaque = false
     }
 
     required init?(coder: NSCoder) { fatalError() }

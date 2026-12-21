@@ -190,7 +190,8 @@ final class CandidateGridPanel: UIView, UICollectionViewDataSource, UICollection
     override init(frame: CGRect) {
         collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
         super.init(frame: frame)
-        backgroundColor = Palette.canvas
+        backgroundColor = .clear
+        isOpaque = false
 
         collectionView.backgroundColor = .clear
         collectionView.alwaysBounceVertical = true
@@ -203,7 +204,7 @@ final class CandidateGridPanel: UIView, UICollectionViewDataSource, UICollection
         collectionView.register(CandidateGridCell.self, forCellWithReuseIdentifier: CandidateGridCell.reuseID)
         addSubview(collectionView)
 
-        sideBar.backgroundColor = Palette.canvas
+        sideBar.backgroundColor = .clear
         addSubview(sideBar)
 
         sideDivider.backgroundColor = Palette.divider
@@ -302,7 +303,7 @@ final class CandidateGridPanel: UIView, UICollectionViewDataSource, UICollection
         let h = bounds.height
         guard w > 0, h > 0 else { return }
 
-        let compact = h < 185
+        let compact = h < 205
         if layout.isCompact != compact {
             layout.isCompact = compact
             layout.invalidateLayout()

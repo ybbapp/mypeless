@@ -3,18 +3,21 @@ import UIKit
 private final class SuggestionButton: UIButton {
     let pill = UIView()
     let textLabel = UILabel()
+    var hasValue = false { didSet { updateAppearance() } }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         pill.isUserInteractionEnabled = false
-        pill.layer.cornerRadius = 8
+        pill.layer.cornerRadius = 9
         pill.layer.cornerCurve = .continuous
+        pill.layer.borderWidth = 0.5
+        pill.layer.borderColor = UIColor.clear.cgColor
         addSubview(pill)
 
         textLabel.isUserInteractionEnabled = false
         textLabel.textAlignment = .center
         textLabel.textColor = Palette.primary
-        textLabel.font = .systemFont(ofSize: 16, weight: .regular)
+        textLabel.font = .systemFont(ofSize: 15.5, weight: .medium)
         textLabel.adjustsFontSizeToFitWidth = true
         textLabel.minimumScaleFactor = 0.78
         textLabel.lineBreakMode = .byTruncatingTail
@@ -24,13 +27,30 @@ private final class SuggestionButton: UIButton {
     required init?(coder: NSCoder) { fatalError() }
 
     override var isHighlighted: Bool {
-        didSet { pill.backgroundColor = isHighlighted && isEnabled ? Palette.candidatePressed : .clear }
+        didSet { updateAppearance() }
+    }
+
+    override func traitCollectionDidChange(_ previous: UITraitCollection?) {
+        super.traitCollectionDidChange(previous)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previous) {
+            updateAppearance()
+        }
+    }
+
+    func updateAppearance() {
+        guard hasValue else {
+            pill.backgroundColor = .clear
+            pill.layer.borderColor = UIColor.clear.cgColor
+            return
+        }
+        pill.backgroundColor = (isHighlighted && isEnabled) ? Palette.capsulePressed : Palette.capsuleSurface
+        pill.layer.borderColor = Palette.cardBorder.resolvedColor(with: traitCollection).cgColor
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let vInset: CGFloat = bounds.height > 36 ? 5 : 2.5
-        pill.frame = bounds.insetBy(dx: 4, dy: vInset)
+        let vInset: CGFloat = bounds.height > 36 ? 5 : 3
+        pill.frame = bounds.insetBy(dx: 3.5, dy: vInset)
         textLabel.frame = bounds.insetBy(dx: 8, dy: 0)
     }
 }
@@ -58,6 +78,7 @@ final class EnglishSuggestions: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        backgroundColor = .clear
         for (i, button) in buttons.enumerated() {
             button.addAction(UIAction { [weak self] _ in
                 guard let self, self.values.indices.contains(i) else { return }
@@ -69,6 +90,7 @@ final class EnglishSuggestions: UIView {
         for divider in dividers {
             divider.isUserInteractionEnabled = false
             divider.backgroundColor = Palette.divider
+            divider.isHidden = true
             addSubview(divider)
         }
     }
@@ -90,7 +112,7 @@ final class EnglishSuggestions: UIView {
             let x = inset + CGFloat(i) * slotW
             buttons[i].frame = CGRect(x: x, y: 0, width: slotW, height: height)
             if i < 2 {
-                dividers[i].isHidden = i + 1 >= values.count
+                dividers[i].isHidden = true
                 dividers[i].frame = CGRect(x: x + slotW - hairline / 2, y: dividerY, width: hairline, height: dividerH)
             }
         }
@@ -199,6 +221,7 @@ final class EnglishSuggestions: UIView {
             button.accessibilityLabel = value
             button.isEnabled = value != nil
             button.isUserInteractionEnabled = value != nil
+            button.hasValue = value != nil
         }
         setNeedsLayout()
         let nowHas = !values.isEmpty

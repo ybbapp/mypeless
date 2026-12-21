@@ -3,60 +3,119 @@ import UIKit
 import WebKit
 
 enum Palette {
-    static func rgb(_ value: Int) -> UIColor {
+    static func rgb(_ value: Int, alpha: CGFloat = 1) -> UIColor {
         UIColor(red: CGFloat(value >> 16) / 255, green: CGFloat((value >> 8) & 255) / 255,
-                blue: CGFloat(value & 255) / 255, alpha: 1)
+                blue: CGFloat(value & 255) / 255, alpha: alpha)
     }
 
     static func adaptive(_ light: Int, _ dark: Int) -> UIColor {
         UIColor { trait in rgb(trait.userInterfaceStyle == .dark ? dark : light) }
     }
 
-    // Precision Slate x Mint Wave palette (aligned with main app theme.go)
-    static let canvas = adaptive(0xeceff4, 0x0e1219)
-    static let surface = adaptive(0xffffff, 0x232b38)
-    static let pressed = adaptive(0xdce4ee, 0x313b4d)
-    static let primary = adaptive(0x0f172a, 0xf1f5f9)
-    static let secondary = adaptive(0x64748b, 0x94a3b8)
-    static let border = UIColor { trait in
-        trait.userInterfaceStyle == .dark ? rgb(0xf8fafc).withAlphaComponent(0.09) : rgb(0x0f172a).withAlphaComponent(0.08)
+    static func adaptiveColor(light: UIColor, dark: UIColor) -> UIColor {
+        UIColor { trait in trait.userInterfaceStyle == .dark ? dark : light }
     }
-    static let divider = UIColor { trait in
-        trait.userInterfaceStyle == .dark ? rgb(0xf8fafc).withAlphaComponent(0.14) : rgb(0x0f172a).withAlphaComponent(0.12)
-    }
-    static let candidatePressed = UIColor { trait in
-        trait.userInterfaceStyle == .dark ? rgb(0xf8fafc).withAlphaComponent(0.16) : rgb(0x0f172a).withAlphaComponent(0.09)
-    }
-    static let candidatePrimary = UIColor { trait in
-        trait.userInterfaceStyle == .dark ? rgb(0xf8fafc).withAlphaComponent(0.09) : rgb(0xffffff).withAlphaComponent(0.80)
-    }
+
+    // Native Liquid Glass translucent palette (aligned with iOS 26 system keyboard chrome)
+    static let canvas: UIColor = .clear
+    static let surface = adaptiveColor(
+        light: UIColor.white.withAlphaComponent(0.88),
+        dark: UIColor.white.withAlphaComponent(0.14)
+    )
+    static let pressed = adaptiveColor(
+        light: UIColor(red: 0.86, green: 0.90, blue: 0.95, alpha: 0.92),
+        dark: UIColor.white.withAlphaComponent(0.26)
+    )
+    static let cardSurface = adaptiveColor(
+        light: UIColor.white.withAlphaComponent(0.86),
+        dark: UIColor.white.withAlphaComponent(0.13)
+    )
+    static let cardPressed = adaptiveColor(
+        light: UIColor(red: 0.86, green: 0.90, blue: 0.95, alpha: 0.92),
+        dark: UIColor.white.withAlphaComponent(0.24)
+    )
+    static let cardBorder = adaptiveColor(
+        light: UIColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.08),
+        dark: UIColor.white.withAlphaComponent(0.12)
+    )
+    static let capsuleSurface = adaptiveColor(
+        light: UIColor.white.withAlphaComponent(0.90),
+        dark: UIColor.white.withAlphaComponent(0.16)
+    )
+    static let capsulePressed = adaptiveColor(
+        light: UIColor(red: 0.86, green: 0.90, blue: 0.95, alpha: 0.94),
+        dark: UIColor.white.withAlphaComponent(0.28)
+    )
+    static let bannerSurface = adaptiveColor(
+        light: UIColor.white.withAlphaComponent(0.94),
+        dark: UIColor(red: 0.10, green: 0.13, blue: 0.19, alpha: 0.88)
+    )
+
+    static let primary = adaptive(0x0f172a, 0xf8fafc)
+    static let secondary = adaptiveColor(
+        light: rgb(0x475569),
+        dark: UIColor.white.withAlphaComponent(0.72)
+    )
+    static let border = adaptiveColor(
+        light: UIColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.08),
+        dark: UIColor.white.withAlphaComponent(0.14)
+    )
+    static let divider = adaptiveColor(
+        light: UIColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.12),
+        dark: UIColor.white.withAlphaComponent(0.16)
+    )
+    static let candidatePressed = adaptiveColor(
+        light: UIColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.10),
+        dark: UIColor.white.withAlphaComponent(0.28)
+    )
+    static let candidatePrimary = capsuleSurface
 
     // Mypeless Mint Wave signature tokens (Voice CTA & Teal accents)
-    static let mintSoft = adaptive(0xe4f6f1, 0x112a27)
-    static let mintSoftPressed = adaptive(0xd0efe6, 0x173a35)
-    static let mintSoftBorder = UIColor { trait in
-        trait.userInterfaceStyle == .dark ? rgb(0x2dd4bf).withAlphaComponent(0.30) : rgb(0x0d9488).withAlphaComponent(0.26)
-    }
-    static let mintIcon = adaptive(0x0f766e, 0x2dd4bf)
-    static let mintText = adaptive(0x0f766e, 0xdcfdf7)
+    static let mintSoft = adaptiveColor(
+        light: UIColor(red: 0.86, green: 0.96, blue: 0.93, alpha: 0.88),
+        dark: UIColor(red: 0.08, green: 0.24, blue: 0.21, alpha: 0.72)
+    )
+    static let mintSoftPressed = adaptiveColor(
+        light: UIColor(red: 0.78, green: 0.93, blue: 0.89, alpha: 0.96),
+        dark: UIColor(red: 0.11, green: 0.31, blue: 0.27, alpha: 0.86)
+    )
+    static let mintSoftBorder = adaptiveColor(
+        light: rgb(0x0d9488, alpha: 0.28),
+        dark: rgb(0x2dd4bf, alpha: 0.38)
+    )
+    static let mintIcon = adaptive(0x0f766e, 0x5eead4)
+    static let mintText = adaptive(0x0f766e, 0xecfefa)
 
     // Mypeless Indigo signature tokens (AI Polish & Active Host switcher)
-    static let indigoSoft = adaptive(0xeaeffe, 0x1b2036)
-    static let indigoSoftPressed = adaptive(0xdce4fc, 0x252c49)
-    static let indigoSoftBorder = UIColor { trait in
-        trait.userInterfaceStyle == .dark ? rgb(0x818cf8).withAlphaComponent(0.30) : rgb(0x4f46e5).withAlphaComponent(0.24)
-    }
+    static let indigoSoft = adaptiveColor(
+        light: UIColor(red: 0.92, green: 0.94, blue: 1.0, alpha: 0.88),
+        dark: UIColor(red: 0.14, green: 0.17, blue: 0.32, alpha: 0.72)
+    )
+    static let indigoSoftPressed = adaptiveColor(
+        light: UIColor(red: 0.85, green: 0.89, blue: 0.99, alpha: 0.96),
+        dark: UIColor(red: 0.19, green: 0.23, blue: 0.42, alpha: 0.86)
+    )
+    static let indigoSoftBorder = adaptiveColor(
+        light: rgb(0x4f46e5, alpha: 0.24),
+        dark: rgb(0x818cf8, alpha: 0.38)
+    )
     static let indigoIcon = adaptive(0x4338ca, 0xa5b4fc)
     static let indigoAccent = adaptive(0x4f46e5, 0x818cf8)
 
     // Precision Slate & Blue utility badge tokens
-    static let slateBadge = adaptive(0xf1f5f9, 0x181f2b)
-    static let blueSoft = adaptive(0xe8f0fe, 0x172540)
+    static let slateBadge = adaptiveColor(
+        light: UIColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.06),
+        dark: UIColor.white.withAlphaComponent(0.10)
+    )
+    static let blueSoft = adaptiveColor(
+        light: UIColor(red: 0.90, green: 0.94, blue: 1.0, alpha: 0.88),
+        dark: UIColor(red: 0.14, green: 0.26, blue: 0.48, alpha: 0.68)
+    )
     static let blueAccent = adaptive(0x2563eb, 0x3b82f6)
 
     static let micFill = mintSoft
     static let micPressed = mintSoftPressed
-    static let placeholder = adaptive(0x64748b, 0x94a3b8)
+    static let placeholder = secondary
     static let warning = adaptive(0xb45309, 0xfdba74)
     static let mint = rgb(0x34d399), coral = rgb(0xfb7185), indigo = rgb(0x818cf8), amber = rgb(0xfbbf24)
 }
@@ -327,8 +386,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var oneHandedMode: OneHandedMode = .off
     private let oneHandedDefaultsKey = "mypeless.ime.oneHandedMode"
 
+    // Adjustable 4-tier keyboard height preset (synced with host app prefs)
+    private var heightPreset: KeyboardHeightPreset = .defaultPreset
+
     // Layout constraints
     private var keyboardHeight: NSLayoutConstraint!
+    private var topStripTop: NSLayoutConstraint!
     private var topStripHeight: NSLayoutConstraint!
 
     override func loadView() {
@@ -337,9 +400,17 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = Palette.canvas
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        body.backgroundColor = .clear
+        body.isOpaque = false
 
-        keyboardHeight = view.heightAnchor.constraint(equalToConstant: 262)
+        heightPreset = loadHeightPreset()
+        let initialMetrics = heightPreset.metrics(
+            isCompactHeight: traitCollection.verticalSizeClass == .compact,
+            isSecure: secure
+        )
+        keyboardHeight = view.heightAnchor.constraint(equalToConstant: initialMetrics.totalHeight)
         keyboardHeight.priority = UILayoutPriority(999)
         keyboardHeight.isActive = true
 
@@ -436,17 +507,18 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
         view.addSubview(popupOverlay)
         let safe = view.safeAreaLayoutGuide
-        topStripHeight = topStrip.heightAnchor.constraint(equalToConstant: 44)
+        topStripTop = topStrip.topAnchor.constraint(equalTo: safe.topAnchor, constant: initialMetrics.topInset)
+        topStripHeight = topStrip.heightAnchor.constraint(equalToConstant: initialMetrics.stripHeight)
         NSLayoutConstraint.activate([
             topStrip.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
             topStrip.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
-            topStrip.topAnchor.constraint(equalTo: safe.topAnchor),
+            topStripTop,
             topStripHeight,
 
             body.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
             body.trailingAnchor.constraint(equalTo: safe.trailingAnchor),
             body.topAnchor.constraint(equalTo: topStrip.bottomAnchor),
-            body.bottomAnchor.constraint(equalTo: safe.bottomAnchor, constant: -2),
+            body.bottomAnchor.constraint(equalTo: safe.bottomAnchor),
 
             popupOverlay.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             popupOverlay.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -603,7 +675,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         CFNotificationCenterRemoveEveryObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque())
     }
 
-    // MARK: - Lifecycle & Layout Heights (262pt portrait / 198pt landscape, zero jump)
+    // MARK: - Lifecycle & Adjustable 4-Tier Layout Heights (zero jump across modes)
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
@@ -615,6 +687,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         expandedFetched = false
         feedbackMessage = nil
 
+        heightPreset = loadHeightPreset()
         oneHandedMode = OneHandedMode(rawValue: sharedDefaults.integer(forKey: oneHandedDefaultsKey)) ?? .off
 
         grid.prepareHaptics()
@@ -691,14 +764,46 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         super.viewWillDisappear(animated)
     }
 
+    private func loadHeightPreset() -> KeyboardHeightPreset {
+        if let group = Bundle.main.object(forInfoDictionaryKey: "IMEAppGroup") as? String,
+           let suite = UserDefaults(suiteName: group),
+           let raw = suite.string(forKey: "keyboardHeight") {
+            return KeyboardHeightPreset.parse(raw)
+        }
+        if let raw = IMEStore.load("prefs")?["keyboardHeight"] as? String {
+            return KeyboardHeightPreset.parse(raw)
+        }
+        return .defaultPreset
+    }
+
     private func updateHeights() {
         let compact = traitCollection.verticalSizeClass == .compact
-        let isSecure = secure
-        let stripH: CGFloat = isSecure ? 0 : (compact ? 36 : 44)
-        let bodyH: CGFloat = compact ? 160 : 216
-        let totalH: CGFloat = stripH + bodyH + 2
-        if topStripHeight.constant != stripH { topStripHeight.constant = stripH }
-        if keyboardHeight.constant != totalH { keyboardHeight.constant = totalH }
+        let metrics = heightPreset.metrics(isCompactHeight: compact, isSecure: secure)
+        var changed = false
+        if topStripTop.constant != metrics.topInset {
+            topStripTop.constant = metrics.topInset
+            changed = true
+        }
+        if topStripHeight.constant != metrics.stripHeight {
+            topStripHeight.constant = metrics.stripHeight
+            changed = true
+        }
+        if keyboardHeight.constant != metrics.totalHeight {
+            keyboardHeight.constant = metrics.totalHeight
+            changed = true
+        }
+        if changed {
+            layoutKeyboard()
+        }
+    }
+
+    private func layoutKeyboard() {
+        layoutOneHanded()
+        topStrip.setNeedsLayout()
+        grid.setNeedsLayout()
+        drawerPanel.setNeedsLayout()
+        candidateGrid.setNeedsLayout()
+        view.setNeedsLayout()
     }
 
     override func viewDidLayoutSubviews() {
