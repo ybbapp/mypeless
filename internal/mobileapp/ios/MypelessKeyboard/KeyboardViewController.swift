@@ -85,6 +85,11 @@ private actor PinyinWorker {
     private var domainSignature: String = ""
     private var failedDomainDownloads = Set<String>()
     private var inFlightDomains = Set<String>()
+    private var lexicon = SupplementaryLexicon.empty
+
+    func setLexicon(_ value: SupplementaryLexicon) {
+        lexicon = value
+    }
 
     func refreshPacks(shared: Bool) {
         if !shared {
@@ -120,7 +125,13 @@ private actor PinyinWorker {
         if session.raw.isEmpty {
             return session.previous.isEmpty ? [] : try decoder.next(session.previous, generation: session.generation)
         }
-        return try decoder.decode(session.raw, previous: session.previous, generation: session.generation, limit: limit)
+        let decoded = try decoder.decode(session.raw, previous: session.previous, generation: session.generation, limit: limit)
+        return lexicon.mergeChineseCandidates(
+            raw: session.raw,
+            decoded: decoded,
+            generation: session.generation,
+            secure: session.secure
+        )
     }
 
     func suggestEnglish(_ word: String) -> [String] {
@@ -254,6 +265,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     // IME state
     private let worker = PinyinWorker()
+    private var lexiconStore = SupplementaryLexicon.empty
     private var session = PinyinSession()
     private var decoding: Task<Void, Never>?
     private var expansionTask: Task<Void, Never>?
@@ -322,6 +334,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         topStrip.englishSuggestions.offlineSuggest = { [weak self] word in
             guard let self else { return [] }
             return await self.worker.suggestEnglish(word)
+        }
+        topStrip.englishSuggestions.lexiconLookup = { [weak self] word in
+            guard let self else { return .empty }
+            return self.lexiconStore.match(word, secure: self.secure)
         }
         topStrip.englishSuggestions.pick = { [weak self] word, prefix in
             self?.applyEnglishSuggestion(word: word, prefix: prefix)
@@ -399,6 +415,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             DispatchQueue.main.async { NotificationCenter.default.post(name: .imeReady, object: nil) }
         }, IMEStore.resultNotification, nil, .deliverImmediately)
         NotificationCenter.default.addObserver(self, selector: #selector(receive), name: .imeReady, object: nil)
+        loadSupplementaryLexicon()
     }
 
     private func setupVoicePanel() {
@@ -890,9 +907,30 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         if pending != nil { render() }
     }
 
-    private func updateEnglishSuggestions() {
+    private func loadSupplementaryLexicon() {
+        let worker = self.worker
+        requestSupplementaryLexicon { [weak self] lexicon in
+            let items = SupplementaryLexicon.extractItems(from: lexicon)
+            Task.detached(priority: .utility) { [weak self] in
+                let built = SupplementaryLexicon(items: items)
+                await worker.setLexicon(built)
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    self.lexiconStore = built
+                    guard self.visible, !self.secure, !self.showingVoice else { return }
+                    if self.session.enabled && self.session.composing {
+                        self.decode(limit: self.candidateExpanded ? 100 : 64, isExpansion: false)
+                    } else if !self.session.enabled && !self.drawerOpen && self.grid.isLettersPage {
+                        self.updateEnglishSuggestions(force: true)
+                    }
+                }
+            }
+        }
+    }
+
+    private func updateEnglishSuggestions(force: Bool = false) {
         if !session.enabled && !secure && !showingVoice && !drawerOpen && grid.isLettersPage {
-            topStrip.englishSuggestions.update(textDocumentProxy, enabled: true)
+            topStrip.englishSuggestions.update(textDocumentProxy, enabled: true, force: force)
         } else {
             topStrip.englishSuggestions.cancel()
         }
@@ -902,14 +940,15 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         guard !session.enabled, !secure else { return }
         let proxy = textDocumentProxy
         if let prefix {
-            guard EnglishSuggestions.prefix(proxy) == prefix else {
+            guard EnglishSuggestions.wordPrefix(proxy) == prefix else {
                 updateEnglishSuggestions()
                 return
             }
             for _ in prefix { proxy.deleteBackward() }
         }
         selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.14
-        proxy.insertText(word + " ")
+        let appendSpace = word.allSatisfy(\.isASCII) && !word.contains("@") && !word.contains("://")
+        proxy.insertText(appendSpace ? (word + " ") : word)
         topStrip.englishSuggestions.cancel()
         updatePolish()
         syncTopStripMode()

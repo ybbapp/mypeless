@@ -1,5 +1,5 @@
 // From internal/mobileapp/ios on macOS:
-// swiftc MPYFile.swift AssocPack.swift IMEPackStore.swift MypelessKeyboard/Pinyin*.swift MypelessKeyboard/InputFieldProfile.swift MypelessKeyboard/ClipboardLinkExtractor.swift MypelessKeyboardTests/main.swift -o /tmp/mpy-tests && /tmp/mpy-tests
+// swiftc MPYFile.swift AssocPack.swift IMEPackStore.swift MypelessKeyboard/Pinyin*.swift MypelessKeyboard/InputFieldProfile.swift MypelessKeyboard/ClipboardLinkExtractor.swift MypelessKeyboard/SupplementaryLexicon.swift MypelessKeyboardTests/main.swift -o /tmp/mpy-tests && /tmp/mpy-tests
 import Foundation
 import CryptoKit
 
@@ -883,3 +883,195 @@ do {
     check(gotHead == ExtractedLink(url: "https://b23.tv/head01", isPureURL: false, displayHost: "b23.tv"))
 }
 print("ClipboardLinkExtractor tests passed")
+
+// MARK: - 11. SupplementaryLexicon: Text Replacement, Contacts, Security, Caps & Chinese/English Merge
+
+do {
+    let lex = SupplementaryLexicon(items: [
+        // Category 1: System Text Replacement shortcuts
+        LexiconItem(userInput: "yx", documentText: "evlic@example.com"),
+        LexiconItem(userInput: "yxdz", documentText: "北京市朝阳区建国路88号"),
+        LexiconItem(userInput: "yxgz", documentText: "work@company.com"),
+        LexiconItem(userInput: "yx3", documentText: "third@company.com"),
+        LexiconItem(userInput: "dz", documentText: "北京市朝阳区建国路88号"),
+        LexiconItem(userInput: "omw", documentText: "On my way!"),
+        LexiconItem(userInput: "omw2", documentText: "On my way soon!"),
+        LexiconItem(userInput: "omw3", documentText: "On my way home!"),
+        LexiconItem(userInput: "nh", documentText: "你好"),
+        LexiconItem(userInput: "nihaoma", documentText: "你好呀最近怎么样"),
+        // System-provided mapping for a Chinese contact
+        LexiconItem(userInput: "zs", documentText: "张三"),
+        // Category 2: Contacts / system supplementary words
+        LexiconItem(userInput: "evlic", documentText: "evlic"),
+        LexiconItem(userInput: "Evlic", documentText: "Evlic"),
+        LexiconItem(userInput: "TensorRT", documentText: "TensorRT"),
+        LexiconItem(userInput: "O'Brien", documentText: "O'Brien"),
+        // Pure Chinese contact (same userInput & documentText) - must NOT fabricate fake pinyin
+        LexiconItem(userInput: "李四", documentText: "李四"),
+        // Duplicate text replacement (different userInput casing) - must deduplicate
+        LexiconItem(userInput: "YX", documentText: "evlic@example.com")
+    ])
+
+    // 11.1 Exact Text Replacement (case-insensitive) & prefix cap (max 2)
+    let yxLower = lex.match("yx")
+    check(yxLower.exactReplacements == ["evlic@example.com"])
+    check(yxLower.prefixReplacements.count == 2)
+    check(yxLower.prefixReplacements == ["third@company.com", "北京市朝阳区建国路88号"])
+    let yxUpper = lex.match("YX")
+    check(yxUpper == yxLower)
+
+    let omwMixed = lex.match("OmW")
+    check(omwMixed.exactReplacements == ["On my way!"])
+    check(omwMixed.prefixReplacements == ["On my way soon!", "On my way home!"])
+
+    let dzHit = lex.match("dz")
+    check(dzHit.exactReplacements == ["北京市朝阳区建国路88号"])
+
+    // Prefix matching requires >= 2 chars (1-char input must not spam prefixes)
+    let singleChar = lex.match("y")
+    check(singleChar.exactReplacements.isEmpty && singleChar.prefixReplacements.isEmpty && singleChar.supplementaryWords.isEmpty)
+
+    let omPrefix = lex.match("om")
+    check(omPrefix.exactReplacements.isEmpty)
+    check(omPrefix.prefixReplacements == ["On my way!", "On my way soon!"])
+
+    // 11.2 Contacts / ASCII supplementary words & no fake pinyin for pure CJK contacts
+    let evlHit = lex.match("evl")
+    check(evlHit.supplementaryWords == ["Evlic"]) // prefers cased "Evlic" over lowercase "evlic"
+    let evlicHit = lex.match("evlic")
+    check(evlicHit.supplementaryWords == ["Evlic"])
+    let tensorHit = lex.match("tens")
+    check(tensorHit.supplementaryWords == ["TensorRT"])
+    // Pure Chinese contact "李四" must not produce fabricated pinyin hits
+    check(lex.match("ls").isEmpty)
+    check(lex.match("lisi").isEmpty)
+    // System-provided mapping "zs -> 张三" hits via userInput index
+    check(lex.match("zs").exactReplacements == ["张三"])
+
+    // 11.3 English suggestion merging (pinned exact replacement, prefix, contacts, dedup)
+    let enOMW = lex.mergeEnglishSuggestions(word: "omw", baseSuggestions: ["own", "On my way!", "owe"], limit: 3)
+    check(enOMW == ["On my way!", "On my way soon!", "On my way home!"])
+    let enOMWUpper = lex.mergeEnglishSuggestions(word: "OMW", baseSuggestions: ["OWN"], limit: 3)
+    check(enOMWUpper == ["On my way!", "On my way soon!", "On my way home!"])
+    // Exact replacement with base suggestions deduplication (no competing prefix shortcuts)
+    let enDZDedup = lex.mergeEnglishSuggestions(word: "dz", baseSuggestions: ["北京市朝阳区建国路88号", "dozen", "doze"], limit: 3)
+    check(enDZDedup == ["北京市朝阳区建国路88号", "dozen", "doze"])
+    let enYX = lex.mergeEnglishSuggestions(word: "yx", baseSuggestions: [], limit: 3)
+    check(enYX == ["evlic@example.com", "third@company.com", "北京市朝阳区建国路88号"])
+    let enContactExact = lex.mergeEnglishSuggestions(word: "evlic", baseSuggestions: ["evils", "evict"], limit: 3)
+    check(enContactExact == ["Evlic", "evils", "evict"])
+    // When user already typed exact cased "Evlic", don't suggest "Evlic" again
+    let enContactSameCase = lex.mergeEnglishSuggestions(word: "Evlic", baseSuggestions: ["evils"], limit: 3)
+    check(enContactSameCase == ["evils"])
+    let enContactPrefix = lex.mergeEnglishSuggestions(word: "evl", baseSuggestions: ["evening", "event"], limit: 3)
+    check(enContactPrefix == ["evening", "Evlic", "event"])
+    let enContactOnly = lex.mergeEnglishSuggestions(word: "tens", baseSuggestions: [], limit: 3)
+    check(enContactOnly == ["TensorRT"])
+
+    // 11.4 Chinese composing merge: exact replacement pinned to #0, dedup, consumed == raw.count, Space commits
+    let nhDecoded = try decoder.decode("nh", generation: 11)
+    check(nhDecoded.contains { $0.text == "你好" })
+    let nhMerged = lex.mergeChineseCandidates(raw: "nh", decoded: nhDecoded, generation: 11)
+    check(nhMerged.first?.text == "你好" && nhMerged.first?.consumed == 2)
+    // Must not duplicate "你好"
+    check(nhMerged.filter { $0.text == "你好" }.count == 1)
+
+    // Exact shortcut overrides pinyin candidates at slot 0 and commits full replacement on Space
+    var lexSession = PinyinSession()
+    _ = lexSession.send(.type("y"))
+    _ = lexSession.send(.type("x"))
+    let yxDecoded = try decoder.decode(lexSession.raw, generation: lexSession.generation)
+    let yxMerged = lex.mergeChineseCandidates(raw: lexSession.raw, decoded: yxDecoded, generation: lexSession.generation, secure: lexSession.secure)
+    check(yxMerged.first?.text == "evlic@example.com")
+    check(yxMerged.first?.consumed == lexSession.raw.count)
+    lexSession.receive(yxMerged, generation: lexSession.generation)
+    check(lexSession.candidates.first?.text == "evlic@example.com")
+    check(lexSession.send(.space) == [.insert("evlic@example.com")])
+
+    // Prefix-only replacement does not hijack Space when a whole Chinese word exists ("nihao" -> "你好" stays #0)
+    let nihaoDecoded = try decoder.decode("nihao", generation: 12)
+    let nihaoMerged = lex.mergeChineseCandidates(raw: "nihao", decoded: nihaoDecoded, generation: 12)
+    check(nihaoMerged.first?.text == "你好")
+    check(nihaoMerged.count >= 2 && nihaoMerged[1].text == "你好呀最近怎么样" && nihaoMerged[1].consumed == 5)
+
+    // Non-pinyin Latin prefix ("om") promotes prefix replacement ahead of raw fallback
+    let omDecoded = try decoder.decode("om", generation: 13)
+    let omMerged = lex.mergeChineseCandidates(raw: "om", decoded: omDecoded, generation: 13)
+    check(omMerged.first?.text == "On my way!" && omMerged.first?.consumed == 2)
+
+    // Mixed zh-en contact completion in Chinese composing mode ("evlic" -> "Evlic" at #0, consumed == 5)
+    let evlicDecoded = try decoder.decode("evlic", generation: 14)
+    let evlicMerged = lex.mergeChineseCandidates(raw: "evlic", decoded: evlicDecoded, generation: 14)
+    check(evlicMerged.first?.text == "Evlic" && evlicMerged.first?.consumed == 5)
+
+    // Composing with prior selected segment + shortcut commits combined text
+    var comboSession = PinyinSession()
+    for c in "niyx" { _ = comboSession.send(.type(String(c))) }
+    comboSession.receive(try decoder.decode(comboSession.raw, generation: comboSession.generation), generation: comboSession.generation)
+    let pickNi = comboSession.visible.firstIndex { $0.text == "你" && $0.consumed == 2 }!
+    _ = comboSession.send(.pick(pickNi)) // selected == "你", raw == "yx"
+    check(comboSession.selected == "你" && comboSession.raw == "yx")
+    let tailDecoded = try decoder.decode(comboSession.raw, generation: comboSession.generation)
+    let tailMerged = lex.mergeChineseCandidates(raw: comboSession.raw, decoded: tailDecoded, generation: comboSession.generation)
+    comboSession.receive(tailMerged, generation: comboSession.generation)
+    check(comboSession.send(.space) == [.insert("你evlic@example.com")])
+
+    // 11.5 Security (secure == true) MUST NEVER return any lexicon candidates
+    check(lex.match("yx", secure: true).isEmpty)
+    check(lex.match("omw", secure: true).isEmpty)
+    check(lex.match("evl", secure: true).isEmpty)
+    let secureChinese = lex.mergeChineseCandidates(raw: "yx", decoded: yxDecoded, generation: 20, secure: true)
+    check(secureChinese.map(\.text) == yxDecoded.map(\.text))
+    check(!secureChinese.contains { $0.text == "evlic@example.com" })
+    let secureEnglish = lex.mergeEnglishSuggestions(word: "yx", baseSuggestions: ["yes"], limit: 3, secure: true)
+    check(secureEnglish == ["yes"])
+    check(lex.mergeEnglishSuggestions(word: "yx", baseSuggestions: [], limit: 3, secure: true).isEmpty)
+
+    // 11.6 Empty, whitespace, control-char, and > 256-byte abnormal entries are filtered
+    let over256 = String(repeating: "a", count: 257)
+    let exact256 = String(repeating: "b", count: 256)
+    let dirty = SupplementaryLexicon(items: [
+        LexiconItem(userInput: "", documentText: "empty"),
+        LexiconItem(userInput: "   ", documentText: "spaces"),
+        LexiconItem(userInput: "ok", documentText: ""),
+        LexiconItem(userInput: "ok2", documentText: "  \n\t "),
+        LexiconItem(userInput: "bad\nkey", documentText: "newline"),
+        LexiconItem(userInput: "bad\0key", documentText: "nul"),
+        LexiconItem(userInput: "nuldoc", documentText: "abc\0def"),
+        LexiconItem(userInput: over256, documentText: "short"),
+        LexiconItem(userInput: "longdoc", documentText: over256),
+        LexiconItem(userInput: "edge256", documentText: exact256)
+    ])
+    check(dirty.count == 1 && dirty.replacementCount == 1 && dirty.wordCount == 0)
+    check(dirty.match("").isEmpty)
+    check(dirty.match("   ").isEmpty)
+    check(dirty.match(over256).isEmpty)
+    check(dirty.match("longdoc").isEmpty)
+    check(dirty.match("edge256").exactReplacements == [exact256])
+
+    // 11.7 Memory cap protection (<= 2,000 entries) & Text Replacement priority over huge contacts list
+    var hugeItems = [LexiconItem]()
+    for i in 0..<2_500 {
+        let name = String(format: "Contact%04d", i)
+        hugeItems.append(LexiconItem(userInput: name, documentText: name))
+    }
+    hugeItems.append(LexiconItem(userInput: "myShortcut", documentText: "preserved@example.com"))
+    let capped = SupplementaryLexicon(items: hugeItems)
+    check(capped.count == SupplementaryLexicon.maxEntries)
+    check(capped.replacementCount == 1)
+    check(capped.wordCount == SupplementaryLexicon.maxEntries - 1)
+    // Replacement placed after 2,500 contacts is still preserved!
+    check(capped.match("myshortcut").exactReplacements == ["preserved@example.com"])
+
+    // Also cap when replacements themselves exceed 2,000
+    let manyReplacements = (0..<2_300).map { i in
+        LexiconItem(userInput: "k\(i)", documentText: "val\(i)")
+    }
+    let cappedReps = SupplementaryLexicon(items: manyReplacements)
+    check(cappedReps.count == SupplementaryLexicon.maxEntries)
+    check(cappedReps.replacementCount == SupplementaryLexicon.maxEntries)
+    check(cappedReps.wordCount == 0)
+    check(cappedReps.match("k0").exactReplacements == ["val0"])
+    check(cappedReps.match("k2299").isEmpty)
+}
+print("SupplementaryLexicon tests passed")

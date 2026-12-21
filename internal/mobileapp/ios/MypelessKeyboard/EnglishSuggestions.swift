@@ -36,10 +36,11 @@ private final class SuggestionButton: UIButton {
 }
 
 // Embedded inside TopStripView when English mode has an active word prefix (>= 2 letters).
-// Runs UITextChecker off the main thread and blends with offline base-en.pack suggestions.
+// Runs UITextChecker off the main thread and blends with offline base-en.pack & SupplementaryLexicon.
 final class EnglishSuggestions: UIView {
     var pick: ((String, String?) -> Void)?
     var offlineSuggest: ((String) async -> [String])?
+    var lexiconLookup: ((String) -> LexiconMatches)?
     var onAvailabilityChanged: ((Bool) -> Void)?
 
     private static let checkerQueue = DispatchQueue(label: "mypeless.ime.english.checker", qos: .userInitiated)
@@ -95,14 +96,19 @@ final class EnglishSuggestions: UIView {
         }
     }
 
-    static func prefix(_ proxy: UITextDocumentProxy) -> String? {
-        guard proxy.selectedText?.isEmpty != false,
-              proxy.autocorrectionType != .no, proxy.spellCheckingType != .no,
+    static func wordPrefix(_ proxy: UITextDocumentProxy) -> String? {
+        guard proxy.isSecureTextEntry != true,
+              proxy.selectedText?.isEmpty != false,
               proxy.documentContextAfterInput?.first?.isLetter != true,
               let before = proxy.documentContextBeforeInput else { return nil }
         let letters = before.suffix(33).reversed().prefix { $0.isASCII && $0.isLetter }
         guard (2...32).contains(letters.count) else { return nil }
         return String(letters.reversed())
+    }
+
+    static func prefix(_ proxy: UITextDocumentProxy) -> String? {
+        guard proxy.autocorrectionType != .no, proxy.spellCheckingType != .no else { return nil }
+        return wordPrefix(proxy)
     }
 
     func cancel() {
@@ -113,15 +119,34 @@ final class EnglishSuggestions: UIView {
         display([], prefix: nil)
     }
 
-    func update(_ proxy: UITextDocumentProxy, enabled: Bool) {
-        let word = enabled ? Self.prefix(proxy) : nil
-        guard word != requested else { return }
+    func update(_ proxy: UITextDocumentProxy, enabled: Bool, force: Bool = false) {
+        let allowSpelling = proxy.autocorrectionType != .no && proxy.spellCheckingType != .no
+        let word = enabled ? Self.wordPrefix(proxy) : nil
+        guard force || word != requested else { return }
         requested = word
         revision += 1
         task?.cancel()
         task = nil
         guard let word else {
             display([], prefix: nil)
+            return
+        }
+        let lexMatches = lexiconLookup?(word) ?? .empty
+        if !allowSpelling {
+            // Even when autocorrection/spellcheck is disabled (e.g. email fields), still offer
+            // explicit Text Replacement shortcuts (like "yx" -> email) without spellcheck noise.
+            let shortcutOnly = LexiconMatches(
+                exactReplacements: lexMatches.exactReplacements,
+                prefixReplacements: lexMatches.prefixReplacements,
+                supplementaryWords: []
+            )
+            let choices = SupplementaryLexicon.mergeEnglishSuggestions(
+                word: word,
+                matches: shortcutOnly,
+                baseSuggestions: [],
+                limit: 3
+            )
+            display(choices, prefix: choices.isEmpty ? nil : word)
             return
         }
         let current = revision
@@ -151,13 +176,12 @@ final class EnglishSuggestions: UIView {
                 }
             }
             guard !Task.isCancelled else { return }
-            var finalChoices = [String]()
-            for item in packChoices + systemChoices {
-                if item != word && !finalChoices.contains(item) {
-                    finalChoices.append(item)
-                }
-                if finalChoices.count == 3 { break }
-            }
+            let finalChoices = SupplementaryLexicon.mergeEnglishSuggestions(
+                word: word,
+                matches: lexMatches,
+                baseSuggestions: packChoices + systemChoices,
+                limit: 3
+            )
             await MainActor.run { [weak self] in
                 guard let self, self.revision == current else { return }
                 self.display(finalChoices, prefix: finalChoices.isEmpty ? nil : word)
