@@ -19,7 +19,6 @@ import android.graphics.drawable.RippleDrawable
 import android.media.AudioManager
 import android.os.Build
 import android.os.SystemClock
-import android.text.InputType
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -40,7 +39,8 @@ import kotlin.math.sqrt
 internal enum class KeyboardPage(val rows: List<String>) {
     LETTERS(listOf("qwertyuiop", "asdfghjkl", "zxcvbnm")),
     NUMBERS(listOf("1234567890", "-/:;()@&\"'", ".,?!#%+")),
-    SYMBOLS(listOf("[]{}<>^*_~", "，。？！、；：“”￥", "|=\\$€…·"))
+    SYMBOLS(listOf("[]{}<>^*_~", "，。？！、；：“”￥", "|=\\$€…·")),
+    NUMPAD(emptyList())
 }
 
 internal enum class BodyMode {
@@ -248,8 +248,8 @@ internal class IMEKeyboard(private val ime: MypelessIME) : FrameLayout(ime) {
         return btn
     }
 
-    fun reset(info: EditorInfo) {
-        surface.reset(info)
+    fun reset(info: EditorInfo, profile: InputFieldProfile) {
+        surface.reset(info, profile)
         setBodyMode(BodyMode.TYPING)
     }
 
@@ -353,11 +353,12 @@ internal class KeyboardSurface(
         val weight: Float,
         val control: Boolean,
         var highlighted: Boolean = false,
+        val allowPopup: Boolean = true,
         val visualRect: RectF = RectF(),
         val hitRect: RectF = RectF()
     ) {
         val isChar: Boolean get() = kind == KeyKind.CHAR || kind == KeyKind.APOSTROPHE
-        val showsPopup: Boolean get() = kind == KeyKind.CHAR
+        val showsPopup: Boolean get() = kind == KeyKind.CHAR && allowPopup
     }
 
     private data class PointerTrack(
@@ -375,12 +376,14 @@ internal class KeyboardSurface(
 
     var page: KeyboardPage = KeyboardPage.LETTERS
         private set
+    private var profile: InputFieldProfile = InputFieldProfile.classify(0)
     private var shift = false
     private var locked = false
     private var lastShiftMs = 0L
     private var enterTitle = "换行"
     private var lastChinese = true
     private var lastSecure = false
+    private var lastDisablePinyin = false
 
     private val keys = ArrayList<KeySpec>(40)
     private val activePointers = LinkedHashMap<Int, PointerTrack>(4)
@@ -452,11 +455,13 @@ internal class KeyboardSurface(
         rebuildKeySpecs()
     }
 
-    fun reset(info: EditorInfo) {
+    fun reset(info: EditorInfo, fieldProfile: InputFieldProfile) {
         cancelActiveTouches()
-        page = when (info.inputType and InputType.TYPE_MASK_CLASS) {
-            InputType.TYPE_CLASS_NUMBER, InputType.TYPE_CLASS_PHONE, InputType.TYPE_CLASS_DATETIME -> KeyboardPage.NUMBERS
-            else -> KeyboardPage.LETTERS
+        profile = fieldProfile
+        page = if (fieldProfile.initialMode == InitialKeyboardMode.NUMPAD) {
+            KeyboardPage.NUMPAD
+        } else {
+            KeyboardPage.LETTERS
         }
         shift = false
         locked = false
@@ -468,8 +473,9 @@ internal class KeyboardSurface(
     fun syncLanguageAndAction() {
         val chinese = ime.input.session.chinese
         val secure = ime.input.session.secure
+        val disablePinyin = profile.disablePinyin
         val nextEnter = resolveEnterTitle(ime.currentInputEditorInfo)
-        if (chinese != lastChinese || secure != lastSecure || nextEnter != enterTitle) {
+        if (chinese != lastChinese || secure != lastSecure || disablePinyin != lastDisablePinyin || nextEnter != enterTitle) {
             enterTitle = nextEnter
             rebuildKeySpecs()
         } else {
@@ -515,9 +521,57 @@ internal class KeyboardSurface(
         val letters = page == KeyboardPage.LETTERS
         val chinese = letters && ime.input.session.chinese
         val secure = ime.input.session.secure
+        val disablePinyin = profile.disablePinyin
         lastChinese = ime.input.session.chinese
         lastSecure = secure
+        lastDisablePinyin = disablePinyin
         var id = 0
+
+        if (page == KeyboardPage.NUMPAD) {
+            val variant = profile.numpadVariant ?: NumpadVariant.NUMBER
+            val rightRow1 = when (variant) {
+                NumpadVariant.DATETIME -> "/"
+                else -> "+"
+            }
+            val rightRow2 = when (variant) {
+                NumpadVariant.PHONE -> "*"
+                NumpadVariant.DATETIME -> ":"
+                NumpadVariant.NUMBER -> "-"
+            }
+            val bottomSymbol = when (variant) {
+                NumpadVariant.PHONE -> "#"
+                NumpadVariant.DATETIME -> "-"
+                NumpadVariant.NUMBER -> "."
+            }
+
+            // Clean 3x4 large-button digit pad + right action column (strictly 4 rows = locked bodyHeight)
+            val digitW = 1.25f
+            val sideW = 1.15f
+            // Row 0: 1 2 3 ⌫
+            for (d in listOf("1", "2", "3")) {
+                keys.add(KeySpec(id++, KeyKind.CHAR, d, d, 0, digitW, control = false, allowPopup = false))
+            }
+            keys.add(KeySpec(id++, KeyKind.BACKSPACE, "", "", 0, sideW, control = true, allowPopup = false))
+            // Row 1: 4 5 6 (+ or /)
+            for (d in listOf("4", "5", "6")) {
+                keys.add(KeySpec(id++, KeyKind.CHAR, d, d, 1, digitW, control = false, allowPopup = false))
+            }
+            keys.add(KeySpec(id++, KeyKind.CHAR, rightRow1, rightRow1, 1, sideW, control = true, allowPopup = false))
+            // Row 2: 7 8 9 (- or * or :)
+            for (d in listOf("7", "8", "9")) {
+                keys.add(KeySpec(id++, KeyKind.CHAR, d, d, 2, digitW, control = false, allowPopup = false))
+            }
+            keys.add(KeySpec(id++, KeyKind.CHAR, rightRow2, rightRow2, 2, sideW, control = true, allowPopup = false))
+            // Row 3: ABC 0 (. or # or -) Return
+            keys.add(KeySpec(id++, KeyKind.PAGE_LETTERS, "", "ABC", 3, digitW, control = true, allowPopup = false))
+            keys.add(KeySpec(id++, KeyKind.CHAR, "0", "0", 3, digitW, control = false, allowPopup = false))
+            keys.add(KeySpec(id++, KeyKind.CHAR, bottomSymbol, bottomSymbol, 3, digitW, control = false, allowPopup = false))
+            keys.add(KeySpec(id++, KeyKind.RETURN, "\n", enterTitle, 3, sideW, control = true, highlighted = true, allowPopup = false))
+
+            layoutKeyRects()
+            invalidate()
+            return
+        }
 
         page.rows.forEachIndexed { rowIdx, chars ->
             if (rowIdx == 2) {
@@ -529,6 +583,7 @@ internal class KeyboardSurface(
                     }
                     KeyboardPage.NUMBERS -> keys.add(KeySpec(id++, KeyKind.PAGE_SYMBOLS, "", "#+=", rowIdx, 1.48f, control = true))
                     KeyboardPage.SYMBOLS -> keys.add(KeySpec(id++, KeyKind.PAGE_NUMBERS, "", "123", rowIdx, 1.48f, control = true))
+                    KeyboardPage.NUMPAD -> Unit
                 }
             }
             for (ch in chars) {
@@ -552,7 +607,7 @@ internal class KeyboardSurface(
                 control = true
             )
         )
-        if (letters && !secure) {
+        if (letters && !secure && !disablePinyin) {
             keys.add(KeySpec(id++, KeyKind.LANG_TOGGLE, "", if (chinese) "中/英" else "英/中", 3, 1.38f, control = true))
         }
         keys.add(KeySpec(id++, KeyKind.GLOBE, "", "", 3, 1.08f, control = true))
@@ -623,7 +678,7 @@ internal class KeyboardSurface(
             }
 
             // Expand letter hit boxes 3dp toward adjacent function keys on row 2 (z/' and m/delete)
-            if (rowIdx == 2 && rowKeys.size >= 3) {
+            if (page != KeyboardPage.NUMPAD && rowIdx == 2 && rowKeys.size >= 3) {
                 val leftFn = rowKeys.first()
                 val firstLetter = rowKeys[1]
                 val lastLetter = rowKeys[rowKeys.lastIndex - 1]
@@ -974,7 +1029,7 @@ internal class KeyboardSurface(
                 updateCaseInPlace()
             }
             KeyKind.BACKSPACE -> ime.input.backspace()
-            KeyKind.PAGE_NUMBERS -> changePage(KeyboardPage.NUMBERS)
+            KeyKind.PAGE_NUMBERS -> changePage(if (page == KeyboardPage.LETTERS && profile.numericField) KeyboardPage.NUMPAD else KeyboardPage.NUMBERS)
             KeyKind.PAGE_LETTERS -> changePage(KeyboardPage.LETTERS)
             KeyKind.PAGE_SYMBOLS -> changePage(KeyboardPage.SYMBOLS)
             KeyKind.LANG_TOGGLE -> {
@@ -1068,6 +1123,8 @@ internal class KeyboardSurface(
                     }
                     textPaint.textSize = keyboard.spf(
                         when {
+                            page == KeyboardPage.NUMPAD && !key.control -> if (keyboard.landscape) 20.5f else 24f
+                            page == KeyboardPage.NUMPAD && key.kind == KeyKind.CHAR -> if (keyboard.landscape) 18f else 21f
                             key.kind == KeyKind.SPACE -> 13.5f
                             key.kind == KeyKind.RETURN -> 14f
                             key.kind == KeyKind.APOSTROPHE -> 22f

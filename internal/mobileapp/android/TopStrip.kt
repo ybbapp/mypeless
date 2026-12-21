@@ -1,23 +1,31 @@
 package dev.mygo
 
 import android.graphics.Color
+import android.graphics.Rect
 import android.media.AudioManager
+import android.os.Build
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.View
+import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.inline.InlineContentView
 
 /**
  * Single 44dp (38dp landscape) mutually exclusive Top Strip state machine:
- * - Priority 0: secure (collapsed to GONE by IMEKeyboard)
+ * - Priority 0: secure without inline autofill (collapsed to GONE by IMEKeyboard);
+ *               secure WITH inline autofill temporarily expands ONLY the secure autofill strip
+ *               (strictly hiding drawer, voice, AI polish, clipboard, and pinyin).
  * - Priority 1: Spacebar trackpad hint (`← 滑动移动光标 →`)
  * - Priority 2: Voice dictation / AI polish active bar
  * - Priority 3a: Expanded candidate panel header (full-width Preedit + `⌃`)
  * - Priority 3b: Composing candidates (horizontal scroll + optional 13dp Preedit + `⌄`)
+ * - Priority 3c: Android 11+ Inline Autofill strip (Bitwarden / Google / system / OTP)
  * - Priority 4: Associations / English suggestions (`[⊞]` + horizontal scroll + optional `⌄`)
  * - Priority 5: Clipboard quick-paste capsule (`[⊞·]` + `[ 📋 ... × ]` + `[🎤]`)
  * - Priority 6: Minimal idle toolbar (`[⊞·]` + clean space + conditional `[✨]` + `[🎤]`)
@@ -30,6 +38,7 @@ internal class TopStrip(
         IDLE,
         CANDIDATES,
         EXPANDED_HEADER,
+        INLINE_AUTOFILL,
         VOICE,
         TRACKPAD
     }
@@ -113,6 +122,86 @@ internal class TopStrip(
 
     // Slot 3b / 4: Horizontal scrolling CandidateBar
     val candidateBar = CandidateBar(keyboard, ime).apply { visibility = GONE }
+
+    // Slot 3c: Android 11+ Inline Autofill strip (hardware-accelerated SurfaceView-safe container)
+    private val inlineDrawerBtn = ImageView(ime).apply {
+        scaleType = ImageView.ScaleType.CENTER
+        contentDescription = "快捷功能与主机"
+        background = keyboard.flatRipple(radiusDp = 10, hInsetDp = 0f, vInsetDp = 4f)
+        setOnClickListener {
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            keyboard.playKeySound()
+            ime.toggleDrawer()
+        }
+    }
+    private val inlineStrip = LinearLayout(ime).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(keyboard.dp(4), 0, keyboard.dp(4), 0)
+    }
+    private val inlineScroll = object : HorizontalScrollView(ime) {
+        init {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = OVER_SCROLL_ALWAYS
+            isFillViewport = false
+            addView(inlineStrip, FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+        }
+
+        override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+            super.onLayout(changed, l, t, r, b)
+            updateInlineClipBounds()
+        }
+
+        override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
+            super.onScrollChanged(l, t, oldl, oldt)
+            updateInlineClipBounds()
+        }
+
+        fun updateInlineClipBounds() {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+            val viewLeft = scrollX
+            val viewRight = scrollX + width
+            for (i in 0 until inlineStrip.childCount) {
+                val child = inlineStrip.getChildAt(i)
+                if (child is InlineContentView) {
+                    val clipLeft = (viewLeft - child.left).coerceIn(0, child.width)
+                    val clipRight = (viewRight - child.left).coerceIn(0, child.width)
+                    child.clipBounds = when {
+                        clipLeft <= 0 && clipRight >= child.width -> null
+                        clipRight > clipLeft -> Rect(clipLeft, 0, clipRight, child.height)
+                        else -> Rect(0, 0, 0, 0)
+                    }
+                }
+            }
+        }
+    }
+    private val inlineMicBtn = ImageView(ime).apply {
+        scaleType = ImageView.ScaleType.CENTER
+        contentDescription = "语音输入"
+        setImageDrawable(MicDrawable(keyboard.micInk, keyboard.dpf(1f)))
+        background = keyboard.flatRipple(
+            fill = keyboard.micFill,
+            radiusDp = 17,
+            hInsetDp = 0f,
+            vInsetDp = 5f
+        )
+        setOnClickListener {
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            keyboard.playKeySound()
+            ime.triggerVoice()
+        }
+    }
+    private val inlineAutofillBar = LinearLayout(ime).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(keyboard.dp(6), 0, keyboard.dp(6), 0)
+        visibility = GONE
+        addView(inlineDrawerBtn, LinearLayout.LayoutParams(keyboard.dp(36), LayoutParams.MATCH_PARENT))
+        addView(inlineScroll, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        addView(inlineMicBtn, LinearLayout.LayoutParams(keyboard.dp(38), LayoutParams.MATCH_PARENT))
+    }
+    private var lastInlineViews: List<View> = emptyList()
+    private var lastInlineDrawerColor: Int = Int.MIN_VALUE
 
     // Slot 5 / 6: Minimal Idle Toolbar + Optional Clipboard Quick-Paste Capsule
     private val drawerToggleBtn = ImageView(ime).apply {
@@ -227,6 +316,7 @@ internal class TopStrip(
         addView(idleBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(candidateBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(expandedHeader, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(inlineAutofillBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(voiceBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(trackpadView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(bottomHairline, LayoutParams(LayoutParams.MATCH_PARENT, 1, Gravity.BOTTOM))
@@ -250,19 +340,66 @@ internal class TopStrip(
         idleBar.visibility = if (next == Slot.IDLE) VISIBLE else GONE
         candidateBar.visibility = if (next == Slot.CANDIDATES) VISIBLE else GONE
         expandedHeader.visibility = if (next == Slot.EXPANDED_HEADER) VISIBLE else GONE
+        inlineAutofillBar.visibility = if (next == Slot.INLINE_AUTOFILL) VISIBLE else GONE
         voiceBar.visibility = if (next == Slot.VOICE) VISIBLE else GONE
         trackpadView.visibility = if (next == Slot.TRACKPAD) VISIBLE else GONE
+
+        // Never apply translucent alpha animation to InlineContentView (SurfaceView composition safety)
+        if (next == Slot.INLINE_AUTOFILL) {
+            inlineAutofillBar.animate().cancel()
+            inlineAutofillBar.alpha = 1f
+            inlineScroll.post { inlineScroll.updateInlineClipBounds() }
+            return
+        }
 
         val target = when (next) {
             Slot.IDLE -> idleBar
             Slot.CANDIDATES -> candidateBar
             Slot.EXPANDED_HEADER -> expandedHeader
+            Slot.INLINE_AUTOFILL -> inlineAutofillBar
             Slot.VOICE -> voiceBar
             Slot.TRACKPAD -> trackpadView
         }
         target.animate().cancel()
         target.alpha = 0.25f
         target.animate().alpha(1f).setDuration(120L).start()
+    }
+
+    fun showInlineAutofill(views: List<View>, secure: Boolean, statusDotColor: Int) {
+        // In secure password fields, strictly hide drawer and voice controls
+        inlineDrawerBtn.visibility = if (secure) GONE else VISIBLE
+        inlineMicBtn.visibility = if (secure) GONE else VISIBLE
+        if (!secure && lastInlineDrawerColor != statusDotColor) {
+            lastInlineDrawerColor = statusDotColor
+            inlineDrawerBtn.setImageDrawable(GridDrawerDrawable(keyboard.secondaryInk, statusDotColor, keyboard.dpf(1f)))
+        }
+
+        val unchanged = views.size == lastInlineViews.size &&
+            views.indices.all { views[it] === lastInlineViews[it] }
+        if (!unchanged) {
+            inlineStrip.removeAllViews()
+            lastInlineViews = views.toList()
+            val chipH = IMELayoutSpec.inlineChipHeightPx(keyboard.landscape, resources.displayMetrics.density)
+            val gap = keyboard.dp(6)
+            views.forEachIndexed { idx, view ->
+                (view.parent as? ViewGroup)?.removeView(view)
+                val lp = LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, chipH).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    if (idx > 0) marginStart = gap
+                }
+                inlineStrip.addView(view, lp)
+            }
+            inlineScroll.scrollTo(0, 0)
+            inlineScroll.post { inlineScroll.updateInlineClipBounds() }
+        }
+        switchSlot(Slot.INLINE_AUTOFILL)
+    }
+
+    fun clearInlineAutofill() {
+        if (lastInlineViews.isEmpty() && inlineStrip.childCount == 0) return
+        lastInlineViews = emptyList()
+        inlineStrip.removeAllViews()
+        inlineScroll.scrollTo(0, 0)
     }
 
     fun showTrackpad() {
