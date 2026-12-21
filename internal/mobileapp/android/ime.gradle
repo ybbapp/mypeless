@@ -4,9 +4,18 @@ if (manifestPath && resourcePath && System.getenv('MYPELESS_IME_XML')) {
     def manifest = new File(manifestPath)
     def xml = manifest.getText('UTF-8')
     if (xml.contains('dev.mygo.MypelessIME')) {
+        def imeXmlFile = new File(System.getenv('MYPELESS_IME_XML'))
         def target = new File(resourcePath, 'xml/mypeless_ime.xml')
         target.parentFile.mkdirs()
-        target.bytes = new File(System.getenv('MYPELESS_IME_XML')).bytes
+        target.bytes = imeXmlFile.bytes
+        def drawableSrc = new File(imeXmlFile.parentFile.parentFile, 'drawable')
+        if (drawableSrc.isDirectory()) {
+            def drawableDst = new File(resourcePath, 'drawable')
+            drawableDst.mkdirs()
+            drawableSrc.listFiles()?.findAll { it.isFile() && it.name.endsWith('.xml') }?.each { src ->
+                new File(drawableDst, src.name).bytes = src.bytes
+            }
+        }
         if (!xml.contains('android:usesCleartextTraffic=')) {
             manifest.setText(xml.replace('<application', '<application android:usesCleartextTraffic="true" android:allowBackup="false"'), 'UTF-8')
         }

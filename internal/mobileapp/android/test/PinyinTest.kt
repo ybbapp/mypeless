@@ -8,7 +8,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
-// Compile with Pinyin{Pack,Decoder,Session}.kt, AssocPack.kt, IMEPackStore.kt, and IMELayoutSpec.kt, then pass the testdata/ime directory.
+// Compile with Pinyin{Pack,Decoder,Session}.kt, AssocPack.kt, IMEPackStore.kt, IMELayoutSpec.kt, and InputFieldProfile.kt, then pass the testdata/ime directory.
 private fun ByteArray.rehash(): ByteArray {
     fill(0, 64, 96)
     MessageDigest.getInstance("SHA-256").digest(this).copyInto(this, 64)
@@ -493,16 +493,31 @@ private fun testV2Engine(base: PinyinPack, personalPack: PinyinPack) {
 }
 
 private fun testLayoutSpec() {
-    // Locked v2 dp dimensions: Portrait 44 + 222 = 266dp (secure 222dp); Landscape 38 + 170 = 208dp (secure 170dp)
+    // Locked v2 dp dimensions: Portrait 44 + 222 = 266dp (secure collapsed 222dp, secure+autofill 266dp);
+    // Landscape 38 + 170 = 208dp (secure collapsed 170dp, secure+autofill 208dp)
     check(IMELayoutSpec.topStripDp(landscape = false) == 44)
     check(IMELayoutSpec.bodyDp(landscape = false) == 222)
     check(IMELayoutSpec.totalDp(landscape = false, secure = false) == 266)
-    check(IMELayoutSpec.totalDp(landscape = false, secure = true) == 222)
+    check(IMELayoutSpec.totalDp(landscape = false, secure = false, hasInlineAutofill = true) == 266)
+    check(IMELayoutSpec.totalDp(landscape = false, secure = true, hasInlineAutofill = false) == 222)
+    check(IMELayoutSpec.totalDp(landscape = false, secure = true, hasInlineAutofill = true) == 266)
+    check(IMELayoutSpec.shouldCollapseTopStrip(secure = true, hasInlineAutofill = false))
+    check(!IMELayoutSpec.shouldCollapseTopStrip(secure = true, hasInlineAutofill = true))
+    check(!IMELayoutSpec.shouldCollapseTopStrip(secure = false, hasInlineAutofill = false))
+    check(!IMELayoutSpec.shouldCollapseTopStrip(secure = false, hasInlineAutofill = true))
 
     check(IMELayoutSpec.topStripDp(landscape = true) == 38)
     check(IMELayoutSpec.bodyDp(landscape = true) == 170)
     check(IMELayoutSpec.totalDp(landscape = true, secure = false) == 208)
-    check(IMELayoutSpec.totalDp(landscape = true, secure = true) == 170)
+    check(IMELayoutSpec.totalDp(landscape = true, secure = false, hasInlineAutofill = true) == 208)
+    check(IMELayoutSpec.totalDp(landscape = true, secure = true, hasInlineAutofill = false) == 170)
+    check(IMELayoutSpec.totalDp(landscape = true, secure = true, hasInlineAutofill = true) == 208)
+
+    // Inline Autofill chip spec geometry
+    check(IMELayoutSpec.inlineChipHeightDp(landscape = false) == 34)
+    check(IMELayoutSpec.inlineChipHeightDp(landscape = true) == 28)
+    check(IMELayoutSpec.INLINE_CHIP_MIN_WIDTH_DP == 68)
+    check(IMELayoutSpec.INLINE_MAX_SUGGESTION_COUNT == 6)
 
     // Verify exact pixel decomposition across screen densities (including OnePlus 7 Pro 420dpi = 2.625)
     for (density in listOf(1.0f, 1.5f, 2.0f, 2.625f, 2.75f, 3.0f, 3.5f)) {
@@ -510,10 +525,24 @@ private fun testLayoutSpec() {
             val top = IMELayoutSpec.topStripHeightPx(landscape, density)
             val body = IMELayoutSpec.bodyHeightPx(landscape, density)
             val normal = IMELayoutSpec.totalHeightPx(landscape, secure = false, density = density)
-            val secure = IMELayoutSpec.totalHeightPx(landscape, secure = true, density = density)
+            val secureCollapsed = IMELayoutSpec.totalHeightPx(landscape, secure = true, density = density, hasInlineAutofill = false)
+            val secureAutofill = IMELayoutSpec.totalHeightPx(landscape, secure = true, density = density, hasInlineAutofill = true)
             check(normal == top + body) { "density=$density landscape=$landscape: $normal != $top + $body" }
-            check(secure == body) { "density=$density landscape=$landscape: $secure != $body" }
-            check(normal - secure == top) { "density=$density landscape=$landscape: collapse delta != $top" }
+            check(secureCollapsed == body) { "density=$density landscape=$landscape: $secureCollapsed != $body" }
+            check(secureAutofill == top + body) { "density=$density landscape=$landscape: $secureAutofill != $top + $body" }
+            check(normal - secureCollapsed == top) { "density=$density landscape=$landscape: collapse delta != $top" }
+            check(secureAutofill - secureCollapsed == top) { "density=$density landscape=$landscape: autofill expand delta != $top" }
+
+            val chipH = IMELayoutSpec.inlineChipHeightPx(landscape, density)
+            check(chipH in 1 until top) { "chip height $chipH must fit inside TopStrip $top" }
+            val minW = IMELayoutSpec.inlineChipMinWidthPx(density)
+            val screenW = IMELayoutSpec.dpToPx(if (landscape) 800 else 412, density)
+            val maxNormal = IMELayoutSpec.inlineChipMaxWidthPx(screenW, secure = false, density = density)
+            val maxSecure = IMELayoutSpec.inlineChipMaxWidthPx(screenW, secure = true, density = density)
+            check(maxNormal in minW until screenW)
+            check(maxSecure in maxNormal until screenW)
+            // Narrow-screen lower clamp guard: max width is never < min width
+            check(IMELayoutSpec.inlineChipMaxWidthPx(screenWidthPx = 100, secure = false, density = density) == minW)
         }
     }
 
@@ -522,8 +551,14 @@ private fun testLayoutSpec() {
     val modeExactly = 1 shl 30
     val modeAtMost = 2 shl 30
     val op7PortraitPx = IMELayoutSpec.totalHeightPx(landscape = false, secure = false, density = 2.625f)
+    val op7SecureCollapsedPx = IMELayoutSpec.totalHeightPx(landscape = false, secure = true, density = 2.625f, hasInlineAutofill = false)
+    val op7SecureAutofillPx = IMELayoutSpec.totalHeightPx(landscape = false, secure = true, density = 2.625f, hasInlineAutofill = true)
     check(op7PortraitPx == 699) { "Expected 699px (116 + 583) at 420dpi, got $op7PortraitPx" }
+    check(op7SecureCollapsedPx == 583) { "Expected 583px collapsed secure height at 420dpi, got $op7SecureCollapsedPx" }
+    check(op7SecureAutofillPx == 699) { "Expected 699px expanded secure+autofill height at 420dpi, got $op7SecureAutofillPx" }
     check(IMELayoutSpec.resolveHeightMeasureSpec(op7PortraitPx, modeAtMost, 2203, modeExactly, modeAtMost) == op7PortraitPx)
+    check(IMELayoutSpec.resolveHeightMeasureSpec(op7SecureCollapsedPx, modeAtMost, 2203, modeExactly, modeAtMost) == op7SecureCollapsedPx)
+    check(IMELayoutSpec.resolveHeightMeasureSpec(op7SecureAutofillPx, modeAtMost, 2203, modeExactly, modeAtMost) == op7SecureAutofillPx)
     check(IMELayoutSpec.resolveHeightMeasureSpec(op7PortraitPx, modeUnspecified, 0, modeExactly, modeAtMost) == op7PortraitPx)
     check(IMELayoutSpec.resolveHeightMeasureSpec(op7PortraitPx, modeAtMost, 400, modeExactly, modeAtMost) == 400)
     check(IMELayoutSpec.resolveHeightMeasureSpec(op7PortraitPx, modeExactly, op7PortraitPx, modeExactly, modeAtMost) == op7PortraitPx)
@@ -532,11 +567,143 @@ private fun testLayoutSpec() {
     check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 762, keyboardTopInWindowPx = 0, keyboardMeasuredHeightPx = 699, expectedHeightPx = 699) == 0)
     check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 646, keyboardTopInWindowPx = 0, keyboardMeasuredHeightPx = 583, expectedHeightPx = 583) == 0)
     check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 2203, keyboardTopInWindowPx = 1441, keyboardMeasuredHeightPx = 699, expectedHeightPx = 699) == 1441)
+    check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 2203, keyboardTopInWindowPx = 1557, keyboardMeasuredHeightPx = 583, expectedHeightPx = 583) == 1557)
     check(IMELayoutSpec.computeContentTopInset(decorHeightPx = 2203, keyboardTopInWindowPx = 0, keyboardMeasuredHeightPx = 2203, expectedHeightPx = 699) == 1504)
+}
+
+private fun testInputFieldProfile() {
+    val flagDecimal = 0x00002000
+    val flagSigned = 0x00001000
+    val flagMultiLine = 0x00020000
+    val varEmailSubject = 0x00000030
+    val varDate = 0x00000010
+    val varTime = 0x00000020
+
+    // 1. Plain / normal text fields -> LETTERS, preserve preferChinese, persist toggle
+    for (inputType in listOf(
+        0,
+        InputFieldProfile.TYPE_CLASS_TEXT,
+        InputFieldProfile.TYPE_CLASS_TEXT or flagMultiLine,
+        InputFieldProfile.TYPE_CLASS_TEXT or varEmailSubject
+    )) {
+        val p = InputFieldProfile.classify(inputType)
+        check(!p.secure && !p.numericField && !p.forceAsciiEnglish && !p.disablePinyin) { "inputType=$inputType -> $p" }
+        check(p.initialMode == InitialKeyboardMode.LETTERS && p.numpadVariant == null)
+        check(p.effectiveChinese(preferChinese = true))
+        check(!p.effectiveChinese(preferChinese = false))
+        check(p.shouldPersistLanguageToggle())
+    }
+
+    // 2. Number / Phone / Datetime fields -> NUMPAD, disablePinyin, temporary English without mutating preference
+    for ((inputType, expectedVariant) in listOf(
+        InputFieldProfile.TYPE_CLASS_NUMBER to NumpadVariant.NUMBER,
+        (InputFieldProfile.TYPE_CLASS_NUMBER or flagDecimal or flagSigned) to NumpadVariant.NUMBER,
+        InputFieldProfile.TYPE_CLASS_PHONE to NumpadVariant.PHONE,
+        InputFieldProfile.TYPE_CLASS_DATETIME to NumpadVariant.DATETIME,
+        (InputFieldProfile.TYPE_CLASS_DATETIME or varDate) to NumpadVariant.DATETIME,
+        (InputFieldProfile.TYPE_CLASS_DATETIME or varTime) to NumpadVariant.DATETIME
+    )) {
+        val p = InputFieldProfile.classify(inputType)
+        check(!p.secure && p.numericField && p.forceAsciiEnglish && p.disablePinyin) { "inputType=$inputType -> $p" }
+        check(p.initialMode == InitialKeyboardMode.NUMPAD && p.numpadVariant == expectedVariant)
+        check(!p.effectiveChinese(preferChinese = true))
+        check(!p.effectiveChinese(preferChinese = false))
+        check(!p.shouldPersistLanguageToggle())
+    }
+
+    // 3. Numeric PIN password -> BOTH secure AND NUMPAD
+    val numPin = InputFieldProfile.classify(
+        InputFieldProfile.TYPE_CLASS_NUMBER or InputFieldProfile.TYPE_NUMBER_VARIATION_PASSWORD
+    )
+    check(numPin.secure && numPin.numericField && numPin.disablePinyin && numPin.forceAsciiEnglish)
+    check(numPin.initialMode == InitialKeyboardMode.NUMPAD && numPin.numpadVariant == NumpadVariant.NUMBER)
+    check(!numPin.effectiveChinese(preferChinese = true))
+    check(!numPin.shouldPersistLanguageToggle())
+
+    // 4. Text passwords -> secure LETTERS, temporary English
+    for (variation in listOf(
+        InputFieldProfile.TYPE_TEXT_VARIATION_PASSWORD,
+        InputFieldProfile.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
+        InputFieldProfile.TYPE_TEXT_VARIATION_WEB_PASSWORD
+    )) {
+        val p = InputFieldProfile.classify(InputFieldProfile.TYPE_CLASS_TEXT or variation)
+        check(p.secure && !p.numericField && p.forceAsciiEnglish && p.disablePinyin) { "var=$variation -> $p" }
+        check(p.initialMode == InitialKeyboardMode.LETTERS && p.numpadVariant == null)
+        check(!p.effectiveChinese(preferChinese = true))
+        check(!p.shouldPersistLanguageToggle())
+    }
+
+    // 5. Email & URI fields -> LETTERS, non-secure, temporary English, non-persistent toggle
+    for (variation in listOf(
+        InputFieldProfile.TYPE_TEXT_VARIATION_EMAIL_ADDRESS,
+        InputFieldProfile.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS,
+        InputFieldProfile.TYPE_TEXT_VARIATION_URI
+    )) {
+        val p = InputFieldProfile.classify(InputFieldProfile.TYPE_CLASS_TEXT or variation)
+        check(!p.secure && !p.numericField && p.forceAsciiEnglish && !p.disablePinyin) { "var=$variation -> $p" }
+        check(p.initialMode == InitialKeyboardMode.LETTERS && p.numpadVariant == null)
+        check(!p.effectiveChinese(preferChinese = true))
+        check(!p.effectiveChinese(preferChinese = false))
+        check(!p.shouldPersistLanguageToggle())
+    }
+
+    // 6. End-to-end preference preservation across field switches with PinyinSession
+    var preferChinese = true
+    val writes = mutableListOf<String>()
+    val session = PinyinSession({ writes.add(it); true }, {}, {}, {})
+    fun enterField(inputType: Int): InputFieldProfile {
+        val p = InputFieldProfile.classify(inputType)
+        session.reset(password = p.secure, zh = p.effectiveChinese(preferChinese))
+        return p
+    }
+    fun manualToggle(profile: InputFieldProfile) {
+        if (profile.disablePinyin) return
+        if (session.toggle() && profile.shouldPersistLanguageToggle()) {
+            preferChinese = session.chinese
+        }
+    }
+
+    // Start in normal text (Chinese) -> Email (temp English) -> Password (temp English) -> Number (temp English) -> Normal text (restores Chinese!)
+    var active = enterField(InputFieldProfile.TYPE_CLASS_TEXT)
+    check(session.chinese && preferChinese)
+    active = enterField(InputFieldProfile.TYPE_CLASS_TEXT or InputFieldProfile.TYPE_TEXT_VARIATION_EMAIL_ADDRESS)
+    check(!session.chinese && preferChinese)
+    // Even if user manually toggles in URI/Email bar, preferChinese stays intact
+    manualToggle(active)
+    check(session.chinese && preferChinese)
+    active = enterField(InputFieldProfile.TYPE_CLASS_TEXT or InputFieldProfile.TYPE_TEXT_VARIATION_URI)
+    check(!session.chinese && preferChinese)
+    active = enterField(InputFieldProfile.TYPE_CLASS_TEXT or InputFieldProfile.TYPE_TEXT_VARIATION_PASSWORD)
+    check(!session.chinese && session.secure && preferChinese)
+    active = enterField(InputFieldProfile.TYPE_CLASS_NUMBER)
+    check(!session.chinese && !session.secure && preferChinese)
+    active = enterField(InputFieldProfile.TYPE_CLASS_TEXT)
+    check(session.chinese && !session.secure && preferChinese)
+
+    // User explicitly switches to English in normal text -> persisted across subsequent email/number hops
+    manualToggle(active)
+    check(!session.chinese && !preferChinese)
+    enterField(InputFieldProfile.TYPE_CLASS_TEXT or InputFieldProfile.TYPE_TEXT_VARIATION_EMAIL_ADDRESS)
+    check(!session.chinese && !preferChinese)
+    enterField(InputFieldProfile.TYPE_CLASS_TEXT)
+    check(!session.chinese && !preferChinese)
+
+    // 7. OTP clipboard prompt classification & formatting (non-sensitive only)
+    for (code in listOf("1234", "847291", "123 456", "123-456", "12345678")) {
+        check(InputFieldProfile.isLikelyOtpCode(code)) { "Expected OTP: $code" }
+    }
+    for (nonCode in listOf("", "123", "123456789", "12a456", "hello", "1234-5678-9012")) {
+        check(!InputFieldProfile.isLikelyOtpCode(nonCode)) { "Expected non-OTP: $nonCode" }
+    }
+    check(InputFieldProfile.formatClipboardPrompt(" 847291 ", numericField = true) == "📋 粘贴验证码 847291")
+    check(InputFieldProfile.formatClipboardPrompt("123-456", numericField = true) == "📋 粘贴验证码 123-456")
+    check(InputFieldProfile.formatClipboardPrompt("847291", numericField = false) == "📋 847291")
+    check(InputFieldProfile.formatClipboardPrompt("hello world", numericField = true) == "📋 hello world")
 }
 
 fun main(args: Array<String>) {
     testLayoutSpec()
+    testInputFieldProfile()
     val dir = File(args.firstOrNull() ?: "testdata/ime")
     val baseFile = File(dir, "base-sample.pack")
     val base = PinyinPack.open(baseFile, false)

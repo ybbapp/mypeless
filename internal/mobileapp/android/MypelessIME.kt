@@ -1,25 +1,31 @@
 package dev.mygo
 
 import android.Manifest
+import android.annotation.TargetApi
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
-import android.text.InputType
 import android.text.TextUtils
+import android.util.Size
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.ExtractedTextRequest
+import android.view.inputmethod.InlineSuggestionsRequest
+import android.view.inputmethod.InlineSuggestionsResponse
 import android.view.inputmethod.InputConnection
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -71,6 +77,15 @@ class MypelessIME : InputMethodService() {
     private var replace = false
     private var selected = false
     private var activeRoute: ComputeRoute? = null
+
+    // Current input field classification (recomputed per EditorInfo, never mutating preferChinese)
+    private var currentProfile: InputFieldProfile = InputFieldProfile.classify(0)
+
+    // Android 11+ (API 30+) Inline Autofill state with monotonic generation guard
+    private var inlineSessionId = 0L
+    private var inlineGeneration = 0L
+    private var inlineViewsSessionId = -1L
+    private var inlineViews: List<View> = emptyList()
 
     // Clipboard quick-paste state (anti-Android 12+ repeated Toast + Android 13 EXTRA_IS_SENSITIVE masking)
     private var syntheticClipSeq = 0L
@@ -125,11 +140,86 @@ class MypelessIME : InputMethodService() {
     override fun onStartInput(info: EditorInfo, restarting: Boolean) {
         super.onStartInput(info, restarting)
         clearSession()
-        val isSecure = password(info)
-        if (isSecure) {
+        inlineSessionId++
+        clearInlineSuggestions(refresh = false)
+        currentProfile = InputFieldProfile.classify(info.inputType)
+        if (currentProfile.secure) {
             clearSensitiveClipCache()
         }
-        input.start(info, isSecure)
+        input.start(info, currentProfile)
+    }
+
+    @TargetApi(Build.VERSION_CODES.R)
+    override fun onCreateInlineSuggestionsRequest(uiExtras: Bundle): InlineSuggestionsRequest? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val isSecure = currentInputEditorInfo?.let { InputFieldProfile.classify(it.inputType).secure }
+            ?: currentProfile.secure
+        return InlineAutofillSpec.createRequest(this, uiExtras, secure = isSecure)
+    }
+
+    @TargetApi(Build.VERSION_CODES.R)
+    override fun onInlineSuggestionsResponse(response: InlineSuggestionsResponse): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
+        val gen = ++inlineGeneration
+        val sessionId = inlineSessionId
+        val suggestions = response.inlineSuggestions
+        if (suggestions.isEmpty()) {
+            inlineViews = emptyList()
+            inlineViewsSessionId = -1L
+            if (::keyboard.isInitialized) {
+                keyboard.topStrip.clearInlineAutofill()
+                refreshTopStrip()
+            }
+            return true
+        }
+
+        val dm = resources.displayMetrics
+        val landscape = if (::keyboard.isInitialized) keyboard.landscape
+        else resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        val chipHeightPx = IMELayoutSpec.inlineChipHeightPx(landscape, dm.density)
+        val chipSize = Size(ViewGroup.LayoutParams.WRAP_CONTENT, chipHeightPx)
+        val slots = arrayOfNulls<View>(suggestions.size)
+        var remaining = suggestions.size
+
+        fun publishProgress() {
+            if (gen != inlineGeneration || sessionId != inlineSessionId) return
+            val ordered = slots.filterNotNull()
+            if (ordered.isNotEmpty() || remaining <= 0) {
+                inlineViews = ordered
+                inlineViewsSessionId = if (ordered.isNotEmpty()) sessionId else -1L
+                if (::keyboard.isInitialized) {
+                    if (ordered.isEmpty()) keyboard.topStrip.clearInlineAutofill()
+                    refreshTopStrip()
+                }
+            }
+        }
+
+        suggestions.forEachIndexed { idx, suggestion ->
+            val invoked = runCatching {
+                suggestion.inflate(this, chipSize, mainExecutor) { view ->
+                    if (gen != inlineGeneration || sessionId != inlineSessionId) return@inflate
+                    slots[idx] = view
+                    remaining--
+                    publishProgress()
+                }
+            }.isSuccess
+            if (!invoked) {
+                remaining--
+                publishProgress()
+            }
+        }
+        return true
+    }
+
+    private fun clearInlineSuggestions(refresh: Boolean) {
+        inlineGeneration++
+        val hadViews = inlineViews.isNotEmpty()
+        inlineViews = emptyList()
+        inlineViewsSessionId = -1L
+        if (::keyboard.isInitialized) {
+            keyboard.topStrip.clearInlineAutofill()
+            if (refresh && hadViews) refreshTopStrip()
+        }
     }
 
     override fun onUpdateSelection(
@@ -152,6 +242,7 @@ class MypelessIME : InputMethodService() {
     }
 
     override fun onFinishInput() {
+        clearInlineSuggestions(refresh = false)
         input.finish()
         clearSession()
         super.onFinishInput()
@@ -162,8 +253,14 @@ class MypelessIME : InputMethodService() {
         candidateExpanded = false
         drawerVisible = false
         voiceVisible = false
-        keyboard.reset(info)
-        keyboard.setSecureCollapsed(input.session.secure)
+        currentProfile = InputFieldProfile.classify(info.inputType)
+        if (restarting || inlineViewsSessionId != inlineSessionId) {
+            clearInlineSuggestions(refresh = false)
+        }
+        keyboard.reset(info, currentProfile)
+        keyboard.setSecureCollapsed(
+            IMELayoutSpec.shouldCollapseTopStrip(input.session.secure, inlineViews.isNotEmpty())
+        )
         choice = prefs.getString("keyboardChoice", "").orEmpty()
         if (input.session.secure) {
             clearSensitiveClipCache()
@@ -176,6 +273,7 @@ class MypelessIME : InputMethodService() {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         scan++
+        clearInlineSuggestions(refresh = false)
         input.cancel()
         clearSession()
         candidateExpanded = false
@@ -187,6 +285,7 @@ class MypelessIME : InputMethodService() {
 
     override fun onDestroy() {
         scan++
+        clearInlineSuggestions(refresh = false)
         runCatching { clipboard?.removePrimaryClipChangedListener(clipListener) }
         clearSensitiveClipCache()
         clearSession()
@@ -346,11 +445,8 @@ class MypelessIME : InputMethodService() {
         clipPromptLabel = formatClipSummary(text)
     }
 
-    private fun formatClipSummary(raw: String): String {
-        val compact = raw.trim().replace(Regex("\\s+"), " ")
-        val summary = if (compact.length > 16) compact.take(16) + "…" else compact
-        return "📋 $summary"
-    }
+    private fun formatClipSummary(raw: String): String =
+        InputFieldProfile.formatClipboardPrompt(raw, currentProfile.numericField)
 
     internal fun pasteQuickClipboard() {
         val key = clipPromptKey
@@ -506,7 +602,9 @@ class MypelessIME : InputMethodService() {
         candidateExpanded = false
         drawerVisible = false
         voiceVisible = false
-        keyboard.setSecureCollapsed(input.session.secure)
+        keyboard.setSecureCollapsed(
+            IMELayoutSpec.shouldCollapseTopStrip(input.session.secure, inlineViews.isNotEmpty())
+        )
         keyboard.refreshSurfaceInPlace()
         keyboard.setBodyMode(BodyMode.TYPING)
         refreshTopStrip()
@@ -532,6 +630,10 @@ class MypelessIME : InputMethodService() {
 
     private fun syncCandidateAndTopStrip() {
         val session = input.session
+        // Clear stale inline autofill views immediately once Chinese pinyin composing begins
+        if (session.composing && inlineViews.isNotEmpty()) {
+            clearInlineSuggestions(refresh = false)
+        }
         if (candidateExpanded) {
             val items = session.allChoices
             if (!session.composing && items.isEmpty()) {
@@ -553,8 +655,19 @@ class MypelessIME : InputMethodService() {
     internal fun refreshTopStrip() {
         if (!::keyboard.isInitialized) return
         val session = input.session
-        keyboard.setSecureCollapsed(session.secure)
-        if (session.secure) return
+        val hasInline = inlineViews.isNotEmpty()
+        val collapsed = IMELayoutSpec.shouldCollapseTopStrip(session.secure, hasInline)
+        keyboard.setSecureCollapsed(collapsed)
+        if (collapsed) {
+            keyboard.topStrip.clearInlineAutofill()
+            return
+        }
+
+        // Priority 0b: Password field with active system/Bitwarden Inline Autofill -> show ONLY secure autofill chips
+        if (session.secure) {
+            keyboard.topStrip.showInlineAutofill(inlineViews, secure = true, statusDotColor = hostStatusColor())
+            return
+        }
 
         // Priority 1: Trackpad
         if (keyboard.isTrackpadActive) {
@@ -600,6 +713,12 @@ class MypelessIME : InputMethodService() {
                 isEnglishMode = false,
                 allowExpand = true
             )
+            return
+        }
+
+        // Priority 3c: Android 11+ Inline Autofill strip (Bitwarden / Google / system / SMS OTP)
+        if (!drawerVisible && hasInline) {
+            keyboard.topStrip.showInlineAutofill(inlineViews, secure = false, statusDotColor = hostStatusColor())
             return
         }
 
@@ -822,15 +941,8 @@ class MypelessIME : InputMethodService() {
         voice("正在识别…", if (::preview.isInitialized) preview.text.toString() else result)
     }
 
-    private fun password(info: EditorInfo): Boolean {
-        val kind = info.inputType and (InputType.TYPE_MASK_CLASS or InputType.TYPE_MASK_VARIATION)
-        return kind in listOf(
-            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD,
-            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD,
-            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD,
-            InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
-        )
-    }
+    private fun password(info: EditorInfo): Boolean =
+        InputFieldProfile.classify(info.inputType).secure
 
     private fun submit(polish: Boolean) {
         if (busy) return

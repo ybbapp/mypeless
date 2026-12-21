@@ -80,6 +80,7 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
     }
 
     private var preferChinese = true
+    private var currentProfile = InputFieldProfile.classify(0)
     private var task: Future<*>? = null
     private var englishTask: Future<*>? = null
     private var expandedTask: Future<*>? = null
@@ -108,17 +109,18 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
         { Toast.makeText(ime, "拼音最多 64 键", Toast.LENGTH_SHORT).show() }
     )
 
-    fun start(info: EditorInfo, secure: Boolean) {
+    fun start(info: EditorInfo, profile: InputFieldProfile) {
         cancel(false)
+        currentProfile = profile
         editor = ime.currentInputConnection
         cursor = minOf(info.initialSelStart, info.initialSelEnd)
         barOnly = false
         trackpadActive = false
         expandedFetched = false
         clearEnglishSuggestions(notify = false)
-        session.reset(secure, preferChinese)
+        session.reset(profile.secure, profile.effectiveChinese(preferChinese))
         worker.execute {
-            if (!secure) {
+            if (!profile.secure && !profile.disablePinyin) {
                 decoderOnWorker() // warm up packs off the first keystroke
             }
         }
@@ -333,7 +335,7 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
     }
 
     private fun updateEnglishSuggestions(typedText: String? = null, deleted: Boolean = false) {
-        if (session.chinese || session.secure || session.voice) {
+        if (session.chinese || session.secure || session.voice || currentProfile.forceAsciiEnglish) {
             clearEnglishSuggestions(notify = false)
             return
         }
@@ -465,9 +467,12 @@ internal class PinyinInput(private val ime: MypelessIME, private val render: () 
     }
 
     fun toggle(after: () -> Unit) = event(true) {
+        if (currentProfile.disablePinyin) return@event
         clearEnglishSuggestions(notify = false)
         if (session.toggle()) {
-            preferChinese = session.chinese
+            if (currentProfile.shouldPersistLanguageToggle()) {
+                preferChinese = session.chinese
+            }
             after()
         }
     }

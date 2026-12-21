@@ -22,6 +22,14 @@ internal object IMELayoutSpec {
     const val LANDSCAPE_BODY_DP = LANDSCAPE_KEY_ROW_DP * 4 + LANDSCAPE_BODY_BOTTOM_PAD_DP // 170dp
     const val LANDSCAPE_TOTAL_DP = LANDSCAPE_TOP_STRIP_DP + LANDSCAPE_BODY_DP // 208dp
 
+    // Inline Autofill chip geometry inside TopStrip (API 30+)
+    const val PORTRAIT_INLINE_CHIP_HEIGHT_DP = 34
+    const val LANDSCAPE_INLINE_CHIP_HEIGHT_DP = 28
+    const val INLINE_CHIP_MIN_WIDTH_DP = 68
+    const val INLINE_MAX_SUGGESTION_COUNT = 6
+    const val INLINE_NORMAL_RESERVED_CHROME_DP = 90 // [drawer 36dp] + [mic 38dp] + [horizontal paddings 16dp]
+    const val INLINE_SECURE_RESERVED_CHROME_DP = 16 // horizontal paddings only
+
     fun topStripDp(landscape: Boolean): Int =
         if (landscape) LANDSCAPE_TOP_STRIP_DP else PORTRAIT_TOP_STRIP_DP
 
@@ -34,8 +42,12 @@ internal object IMELayoutSpec {
     fun bodyDp(landscape: Boolean): Int =
         if (landscape) LANDSCAPE_BODY_DP else PORTRAIT_BODY_DP
 
-    fun totalDp(landscape: Boolean, secure: Boolean): Int =
-        if (secure) bodyDp(landscape) else topStripDp(landscape) + bodyDp(landscape)
+    fun shouldCollapseTopStrip(secure: Boolean, hasInlineAutofill: Boolean): Boolean =
+        secure && !hasInlineAutofill
+
+    fun totalDp(landscape: Boolean, secure: Boolean, hasInlineAutofill: Boolean = false): Int =
+        if (shouldCollapseTopStrip(secure, hasInlineAutofill)) bodyDp(landscape)
+        else topStripDp(landscape) + bodyDp(landscape)
 
     fun dpToPx(dp: Int, density: Float): Int =
         (dp * density).roundToInt().coerceAtLeast(0)
@@ -46,9 +58,30 @@ internal object IMELayoutSpec {
     fun bodyHeightPx(landscape: Boolean, density: Float): Int =
         dpToPx(bodyDp(landscape), density)
 
-    fun totalHeightPx(landscape: Boolean, secure: Boolean, density: Float): Int =
-        if (secure) bodyHeightPx(landscape, density)
+    fun totalHeightPx(
+        landscape: Boolean,
+        secure: Boolean,
+        density: Float,
+        hasInlineAutofill: Boolean = false
+    ): Int =
+        if (shouldCollapseTopStrip(secure, hasInlineAutofill)) bodyHeightPx(landscape, density)
         else topStripHeightPx(landscape, density) + bodyHeightPx(landscape, density)
+
+    fun inlineChipHeightDp(landscape: Boolean): Int =
+        if (landscape) LANDSCAPE_INLINE_CHIP_HEIGHT_DP else PORTRAIT_INLINE_CHIP_HEIGHT_DP
+
+    fun inlineChipHeightPx(landscape: Boolean, density: Float): Int =
+        dpToPx(inlineChipHeightDp(landscape), density)
+
+    fun inlineChipMinWidthPx(density: Float): Int =
+        dpToPx(INLINE_CHIP_MIN_WIDTH_DP, density)
+
+    fun inlineChipMaxWidthPx(screenWidthPx: Int, secure: Boolean, density: Float): Int {
+        val minW = inlineChipMinWidthPx(density)
+        val reservedDp = if (secure) INLINE_SECURE_RESERVED_CHROME_DP else INLINE_NORMAL_RESERVED_CHROME_DP
+        val available = screenWidthPx - dpToPx(reservedDp, density)
+        return available.coerceAtLeast(minW)
+    }
 
     /**
      * Resolves a locked desired height against a MeasureSpec without falling back
