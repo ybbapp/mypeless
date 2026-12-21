@@ -28,8 +28,18 @@ internal class CandidateBar(
     private val drawerBtn = ImageView(ime).apply {
         scaleType = ImageView.ScaleType.CENTER
         contentDescription = "返回工具栏"
-        background = keyboard.flatRipple(radiusDp = 8, hInsetDp = 2f, vInsetDp = 5f)
-        setImageDrawable(GridDrawerDrawable(keyboard.secondaryInk, null, keyboard.dpf(1f)))
+        background = keyboard.flatRipple(radiusDp = 9, hInsetDp = 2f, vInsetDp = 5f)
+        setImageDrawable(
+            MypelessBrandMarkDrawable(
+                primaryColor = keyboard.brandPrimary,
+                secondaryColor = keyboard.brandSecondary,
+                waveColor = keyboard.brandWave,
+                statusDotColor = null,
+                ringColor = keyboard.deckBg,
+                density = keyboard.dpf(1f),
+                sizeDp = 20
+            )
+        )
         setOnClickListener {
             performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             keyboard.playKeySound()
