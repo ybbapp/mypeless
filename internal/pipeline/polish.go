@@ -306,6 +306,7 @@ func (c *Controller) runDictationAI(ctx context.Context, procGen uint64, config 
 	c.snapshot.Capsule.Message = domain.Message{Key: "capsule.polishing"}
 	c.snapshot.Capsule.CanSkipPolish = skippable
 	c.snapshot.Capsule.AIModel = config.Model
+	c.setCapsuleStageLocked(domain.StageAIWaiting, llmStageDetail(config, ""))
 	c.publishLocked()
 	c.mu.Unlock()
 
@@ -346,10 +347,20 @@ func (c *Controller) publishAIDelta(ctx context.Context, procGen uint64, attempt
 		return
 	}
 	attempt.text.WriteString(delta)
+	enteredStreaming := false
+	if c.snapshot.Capsule.Stage == domain.StageAIWaiting {
+		c.setCapsuleStageLocked(domain.StageAIStreaming, c.snapshot.Capsule.StageDetail)
+		enteredStreaming = true
+	}
 	if attempt.timer != nil {
+		if enteredStreaming {
+			attempt.timer.Stop()
+			attempt.timer = nil
+			publish()
+		}
 		return
 	}
-	if delay := interval - time.Since(attempt.last); delay > 0 {
+	if delay := interval - time.Since(attempt.last); delay > 0 && !enteredStreaming {
 		attempt.timer = time.AfterFunc(delay, func() {
 			c.mu.Lock()
 			defer c.mu.Unlock()

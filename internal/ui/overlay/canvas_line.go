@@ -674,9 +674,12 @@ func renderCanvasTranscriptPane(
 	canvasFn := func() *domain.SubtitleCanvas {
 		return snapSig.Get().Capsule.Canvas
 	}
+	isFinalizingStage := func() bool {
+		return snapSig.Get().Capsule.Stage == domain.StageCanvasFinalizing
+	}
 	isBusy := func() bool {
 		cv := canvasFn()
-		return cv != nil && cv.AgentStatus.Busy
+		return (cv != nil && cv.AgentStatus.Busy) || isFinalizingStage()
 	}
 	reduceMotion := false
 	motionProbe := ui.Box().Style(style.Width(0), style.Height(0))
@@ -846,7 +849,8 @@ func renderCanvasTranscriptPane(
 				})
 				ui.Text(func() string {
 					if isBusy() {
-						if canvasFn().AgentStatus.LabelKey == "capsule.canvasFinalizing" {
+						cv := canvasFn()
+						if isFinalizingStage() || (cv != nil && cv.AgentStatus.LabelKey == "capsule.canvasFinalizing") {
 							return tr.T(lang(), "capsule.canvasFinalizing")
 						}
 						return tr.T(lang(), "capsule.canvasCalibrating")
