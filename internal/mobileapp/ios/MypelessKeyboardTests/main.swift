@@ -1,5 +1,5 @@
 // From internal/mobileapp/ios on macOS:
-// swiftc MPYFile.swift AssocPack.swift IMEPackStore.swift MypelessKeyboard/Pinyin*.swift MypelessKeyboard/InputFieldProfile.swift MypelessKeyboardTests/main.swift -o /tmp/mpy-tests && /tmp/mpy-tests
+// swiftc MPYFile.swift AssocPack.swift IMEPackStore.swift MypelessKeyboard/Pinyin*.swift MypelessKeyboard/InputFieldProfile.swift MypelessKeyboard/ClipboardLinkExtractor.swift MypelessKeyboardTests/main.swift -o /tmp/mpy-tests && /tmp/mpy-tests
 import Foundation
 import CryptoKit
 
@@ -715,3 +715,171 @@ for (kind, wantTitle, wantAction) in expectedReturns {
     check(got.title == wantTitle && got.isAction == wantAction)
 }
 print("InputFieldProfile autofill, numpad, temporary English override, OTP clipboard, and return key tests passed")
+
+// MARK: - 10. ClipboardLinkExtractor: Real-World Share Snippets, Balanced Parens, Pure vs Mixed, Security & Boundaries
+
+// 10.1 Xiaohongshu / Douyin / Bilibili / Taobao / Weibo / Zhihu / WeChat / YouTube / X / GitHub
+do {
+    let xhs = ClipboardLinkExtractor.extract("78 某某发布了小红书笔记，快来看吧！😆 http://xhslink.com/a/abc123 复制本条信息，打开【小红书】App查看精彩内容！")
+    check(xhs == ExtractedLink(url: "http://xhslink.com/a/abc123", isPureURL: false, displayHost: "xhslink.com"))
+
+    let xhsGlued = ClipboardLinkExtractor.extract("78标题😆http://xhslink.com/o/1a2B3c复制本条信息，打开【小红书】")
+    check(xhsGlued == ExtractedLink(url: "http://xhslink.com/o/1a2B3c", isPureURL: false, displayHost: "xhslink.com"))
+
+    let douyin = ClipboardLinkExtractor.extract("6.48 复制打开抖音 https://v.douyin.com/iAbCdEf/ 09/12")
+    check(douyin == ExtractedLink(url: "https://v.douyin.com/iAbCdEf/", isPureURL: false, displayHost: "v.douyin.com"))
+
+    let douyinGlued = ClipboardLinkExtractor.extract("复制此链接https://v.douyin.com/iAbCdEf/打开抖音")
+    check(douyinGlued == ExtractedLink(url: "https://v.douyin.com/iAbCdEf/", isPureURL: false, displayHost: "v.douyin.com"))
+
+    let bili = ClipboardLinkExtractor.extract("【视频标题】 https://b23.tv/xyz789")
+    check(bili == ExtractedLink(url: "https://b23.tv/xyz789", isPureURL: false, displayHost: "b23.tv"))
+
+    let biliWWW = ClipboardLinkExtractor.extract("【合集】https://www.bilibili.com/video/BV1xx411c7mD/?p=2")
+    check(biliWWW == ExtractedLink(url: "https://www.bilibili.com/video/BV1xx411c7mD/?p=2", isPureURL: false, displayHost: "bilibili.com"))
+
+    let taobao = ClipboardLinkExtractor.extract("79￥ CZ0001 xYzAbCd123￥ https://m.tb.cn/h.g5aBcDe?tk=AbCdEf  淘口令商品标题")
+    check(taobao == ExtractedLink(url: "https://m.tb.cn/h.g5aBcDe?tk=AbCdEf", isPureURL: false, displayHost: "m.tb.cn"))
+
+    let zhihu = ClipboardLinkExtractor.extract("【如何评价 Swift 6？- 知乎】https://www.zhihu.com/question/123456/answer/789012")
+    check(zhihu == ExtractedLink(url: "https://www.zhihu.com/question/123456/answer/789012", isPureURL: false, displayHost: "zhihu.com"))
+
+    let weibo = ClipboardLinkExtractor.extract("分享微博：https://weibo.com/123456/AbCdEf，太精彩了！")
+    check(weibo == ExtractedLink(url: "https://weibo.com/123456/AbCdEf", isPureURL: false, displayHost: "weibo.com"))
+
+    let wechat = ClipboardLinkExtractor.extract("《深度长文》https://mp.weixin.qq.com/s/AbCdEf123456_789-0！")
+    check(wechat == ExtractedLink(url: "https://mp.weixin.qq.com/s/AbCdEf123456_789-0", isPureURL: false, displayHost: "mp.weixin.qq.com"))
+
+    let yt = ClipboardLinkExtractor.extract("Watch this: https://youtu.be/dQw4w9WgXcQ?t=42.")
+    check(yt == ExtractedLink(url: "https://youtu.be/dQw4w9WgXcQ?t=42", isPureURL: false, displayHost: "youtu.be"))
+
+    let xPost = ClipboardLinkExtractor.extract("Post on X — https://x.com/swiftlang/status/1234567890")
+    check(xPost == ExtractedLink(url: "https://x.com/swiftlang/status/1234567890", isPureURL: false, displayHost: "x.com"))
+
+    let gh = ClipboardLinkExtractor.extract("Repo: https://github.com/apple/swift/pull/1234#issuecomment-5678;")
+    check(gh == ExtractedLink(url: "https://github.com/apple/swift/pull/1234#issuecomment-5678", isPureURL: false, displayHost: "github.com"))
+}
+
+// 10.2 Balanced parentheses/brackets & fullwidth/ASCII trailing punctuation stripping
+do {
+    let parensInCN = ClipboardLinkExtractor.extract("推荐文章（https://example.com/a(b)/c?k=1&v=2#sec）快看！")
+    check(parensInCN == ExtractedLink(url: "https://example.com/a(b)/c?k=1&v=2#sec", isPureURL: false, displayHost: "example.com"))
+
+    let wikiPure = ClipboardLinkExtractor.extract("https://en.wikipedia.org/wiki/Swift_(programming_language)")
+    check(wikiPure == ExtractedLink(url: "https://en.wikipedia.org/wiki/Swift_(programming_language)", isPureURL: true, displayHost: "en.wikipedia.org"))
+
+    let wikiWrapped = ClipboardLinkExtractor.extract("See (https://en.wikipedia.org/wiki/Swift_(programming_language)).")
+    check(wikiWrapped == ExtractedLink(url: "https://en.wikipedia.org/wiki/Swift_(programming_language)", isPureURL: false, displayHost: "en.wikipedia.org"))
+
+    let mdLink = ClipboardLinkExtractor.extract("[Swift](https://swift.org/documentation/)")
+    check(mdLink == ExtractedLink(url: "https://swift.org/documentation/", isPureURL: false, displayHost: "swift.org"))
+
+    let bracketQuery = ClipboardLinkExtractor.extract("API: [https://example.com/api?a[0]=1&a[1]=2]")
+    check(bracketQuery == ExtractedLink(url: "https://example.com/api?a[0]=1&a[1]=2", isPureURL: false, displayHost: "example.com"))
+
+    let wrappers: [String] = [
+        "【https://example.com/p】",
+        "《https://example.com/p》",
+        "「https://example.com/p」",
+        "“https://example.com/p”",
+        "‘https://example.com/p’",
+        "\"https://example.com/p\"",
+        "'https://example.com/p'",
+        "<https://example.com/p>",
+        "[https://example.com/p]",
+        "(https://example.com/p)",
+        "https://example.com/p，",
+        "https://example.com/p。",
+        "https://example.com/p！",
+        "https://example.com/p？",
+        "https://example.com/p；",
+        "https://example.com/p：",
+        "https://example.com/p、",
+        "https://example.com/p...!",
+        "https://example.com/p?,;:"
+    ]
+    for sample in wrappers {
+        let got = ClipboardLinkExtractor.extract(sample)
+        check(got == ExtractedLink(url: "https://example.com/p", isPureURL: false, displayHost: "example.com"))
+    }
+}
+
+// 10.3 Multiple links take first valid; invalid leading http:// skipped cleanly
+do {
+    let multi = ClipboardLinkExtractor.extract("主链接 https://b23.tv/first123 备用 https://xhslink.com/second456")
+    check(multi == ExtractedLink(url: "https://b23.tv/first123", isPureURL: false, displayHost: "b23.tv"))
+
+    let skipBad = ClipboardLinkExtractor.extract("示例 http:// 无效，真正地址 https://github.com/apple/swift")
+    check(skipBad == ExtractedLink(url: "https://github.com/apple/swift", isPureURL: false, displayHost: "github.com"))
+
+    let nestedScheme = ClipboardLinkExtractor.extract("http://https://b23.tv/real999")
+    check(nestedScheme == ExtractedLink(url: "https://b23.tv/real999", isPureURL: false, displayHost: "b23.tv"))
+}
+
+// 10.4 Pure URL detection, whitespace trimming, scheme casing, IP/localhost, shortSummary
+do {
+    let pure = ClipboardLinkExtractor.extract("  https://b23.tv/xyz789 \n\t ")
+    check(pure == ExtractedLink(url: "https://b23.tv/xyz789", isPureURL: true, displayHost: "b23.tv"))
+    check(pure?.shortSummary(maxChars: 22) == "b23.tv/xyz789")
+
+    let upperScheme = ClipboardLinkExtractor.extract("HTTPS://WWW.Example.com/")
+    check(upperScheme == ExtractedLink(url: "https://WWW.Example.com/", isPureURL: true, displayHost: "example.com"))
+    check(upperScheme?.shortSummary(maxChars: 22) == "Example.com")
+
+    let longSummary = ExtractedLink(url: "https://www.github.com/apple/swift-evolution/blob/main/README.md",
+                                    isPureURL: true,
+                                    displayHost: "github.com").shortSummary(maxChars: 20)
+    check(longSummary == "github.com/apple/sw…")
+
+    let ipv4 = ClipboardLinkExtractor.extract("本地服务 http://192.168.1.10:8080/status")
+    check(ipv4 == ExtractedLink(url: "http://192.168.1.10:8080/status", isPureURL: false, displayHost: "192.168.1.10"))
+
+    let ipv6 = ClipboardLinkExtractor.extract("http://[::1]:8080/health")
+    check(ipv6?.url == "http://[::1]:8080/health" && ipv6?.isPureURL == true)
+
+    let local = ClipboardLinkExtractor.extract("http://localhost:3000/api")
+    check(local == ExtractedLink(url: "http://localhost:3000/api", isPureURL: true, displayHost: "localhost"))
+}
+
+// 10.5 Rejection of non-HTTP schemes, bare domains, plain text, malformed hosts
+do {
+    let rejected: [String] = [
+        "",
+        "   \n\t  ",
+        "这是一段普通的中文分享文案，没有任何链接",
+        "123456",
+        "javascript:alert(1)",
+        "JAVASCRIPT:window.open('https://evil.com')",
+        "vbscript:msgbox(1)",
+        "data:text/html,<a href='https://evil.com'>x</a>",
+        "file:///Users/test/secret.txt",
+        "file:///http://example.com/a",
+        "ftp://example.com/archive.zip",
+        "mailto:test@example.com",
+        "example.com/path/to/page",
+        "www.bilibili.com/video/BV1xx",
+        "foohttp://example.com/test",
+        "myhttps://example.com/test",
+        "http://",
+        "https://",
+        "http://localhost-invalid",
+        "https://.example.com",
+        "https://example..com",
+        "https://example.c",
+        "http://999.999.999.999/test"
+    ]
+    for sample in rejected {
+        check(ClipboardLinkExtractor.extract(sample) == nil)
+    }
+}
+
+// 10.6 Overlong text boundary (> 256 KiB)
+do {
+    let padding = String(repeating: "测", count: 100_000) // 300,000 UTF-8 bytes (> 256 KiB)
+    check(ClipboardLinkExtractor.extract(padding) == nil)
+
+    let headLink = "分享：https://b23.tv/head01 " + padding
+    let gotHead = ClipboardLinkExtractor.extract(headLink)
+    check(gotHead == ExtractedLink(url: "https://b23.tv/head01", isPureURL: false, displayHost: "b23.tv"))
+}
+print("ClipboardLinkExtractor tests passed")
