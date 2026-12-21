@@ -183,7 +183,7 @@ func TestPhoneComputeAndDictation(t *testing.T) {
 	const want = "Please send the meeting notes to the team tomorrow morning."
 	var backend phonemic.ComputeBackend = ctrl
 	result, err := backend.RemoteCompute(ctx, domain.ComputeRequest{Audio: &audio})
-	if err != nil || result.FinalText != want || result.RawText == want || result.AIModel != cfg.Model {
+	if err != nil || result.FinalText != want || result.RawText == want || result.AIModel != domain.FormatModelWithProvider(cfg.Provider, cfg.Model, "", true) {
 		t.Fatalf("keyboard: %+v, %v", result, err)
 	}
 	if len(desk.inserted) != 0 {

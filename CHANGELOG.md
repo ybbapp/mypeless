@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## [0.3.102]
+
+- **修复 `sglang-omni` 与插件供应商实时字幕预览与静音 502**：共享麦/后台麦实时预览 STT 改为统一走控制器路由，修复 `sglang-omni` 与供应商插件下实时字幕预览消失及开头静音 502 问题。
+- **扩展 Mac NDJSON 阶段协议与跳过润色**：输出 `transcribing` / `rawText` / `polishing` / `aiModel` / `polished` 阶段事件，支持跳过润色时即时取消 LLM 请求。
+- **iOS 与 Android 手机键盘方案 B 内联语音流**：说话与润色期间通过原生内联 `markedText` / `composingText` 平滑逐字跳入目标输入框；语音顶栏对齐电脑胶囊，展示阶段色点、正式模型徽标、0ms 一键跳过润色、6 秒「已润色 · 用原稿」微条与切框/选区冲突清爽恢复条。
+
 ## [0.3.101]
 
 - **Apple Watch WebSocket 实时流式推送**：手表开麦后实时流式推送 PCM，驱动完整桌面声浪、流式字幕、Live Canvas 与打字机纸页，并支持去重与降级兜底。
