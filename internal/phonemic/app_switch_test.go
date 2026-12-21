@@ -464,3 +464,50 @@ func TestAppSwitchPeerDisconnectedCancelsImmediately(t *testing.T) {
 		t.Fatalf("expected exactly 1 backend cancel, got %d", desk.cancelCount.Load())
 	}
 }
+
+func TestAppSwitchRapidInterleavedKeepaliveAndSteps(t *testing.T) {
+	desk := newFakeSwitcherRemote()
+	svc := NewService()
+	svc.SetRemote(desk, nil)
+	svc.SetRemoteState(true, true)
+
+	p := &peer{clientID: "p1", deviceID: "d1", connected: true, controlOpen: true, controlEpoch: 1}
+	svc.remote.controlEpoch.Store(1)
+
+	seq := uint32(1)
+	send := func(action string, delta int) bool {
+		committed := svc.remote.appSwitch.handle(context.Background(), p, nil, 1, true, true, remoteCommand{
+			Type:         "app-switch",
+			Action:       action,
+			SwitchID:     1,
+			SwitchSeq:    seq,
+			SwitchDelta:  delta,
+			ControlEpoch: 1,
+		}, nil)
+		seq++
+		return committed
+	}
+
+	send("begin", 0)
+	var want []string
+	want = append(want, "begin")
+	deltas := []int{1, 1, -1, 2, -2, 1}
+	for _, d := range deltas {
+		send("keepalive", 0)
+		want = append(want, "keepalive")
+		send("step", d)
+		want = append(want, fmt.Sprintf("step:%d", d))
+	}
+	if !send("commit", 0) {
+		t.Fatal("expected commit to succeed after interleaved keepalives and steps")
+	}
+	want = append(want, "commit")
+
+	var got []string
+	for range want {
+		got = append(got, <-desk.switchCalls)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("calls = %v, want %v", got, want)
+	}
+}

@@ -377,6 +377,58 @@ func TestSystemAppSwitcherGestureCoalesceKeepaliveAndCancel(t *testing.T) {
 			t.Fatalf("unexpected messages after remote ended: %+v", record.snapshot())
 		}
 	})
+
+	t.Run("system switcher initializes index to second MRU app and wraps cleanly with concurrent keepalive", func(t *testing.T) {
+		pad, record := setupPad()
+		pad.SystemSwitcherSupported = true
+		pad.apps = []application{
+			{PID: 1, Name: "Finder", Active: true},
+			{PID: 2, Name: "Safari"},
+			{PID: 3, Name: "Terminal"},
+		}
+		pad.ensureSwitcher().keepaliveInterval = 15 * time.Millisecond
+		pad.ensureSwitcher().coalesceWindow = 10 * time.Millisecond
+		now := time.Now()
+
+		pad.press(point{100, 200}, now)
+		pad.hold(now.Add(360 * time.Millisecond))
+		if !pad.SystemSwitcherActive || pad.index != 1 {
+			t.Fatalf("expected initial system switcher index=1 (Safari), got active=%v index=%d", pad.SystemSwitcherActive, pad.index)
+		}
+		// Wait briefly for keepalives, then swipe right twice (wrap to 0) and left once (back to 2).
+		time.Sleep(35 * time.Millisecond)
+		t1 := now.Add(400 * time.Millisecond)
+		pad.move(point{146, 200}, t1)
+		if pad.index != 2 {
+			t.Fatalf("expected index=2 (Terminal) after +1 step, got %d", pad.index)
+		}
+		pad.move(point{192, 200}, t1.Add(20*time.Millisecond))
+		if pad.index != 0 {
+			t.Fatalf("expected index=0 (Finder) after wraparound, got %d", pad.index)
+		}
+		pad.move(point{146, 200}, t1.Add(40*time.Millisecond))
+		if pad.index != 2 {
+			t.Fatalf("expected index=2 (Terminal) after -1 step, got %d", pad.index)
+		}
+		pad.release(t1.Add(50*time.Millisecond), false)
+
+		msgs := record.snapshot()
+		if len(msgs) < 4 || msgs[0].Action != "begin" || msgs[len(msgs)-1].Action != "commit" {
+			t.Fatalf("unexpected wire messages: %+v", msgs)
+		}
+		stepSum := 0
+		for i, m := range msgs {
+			if m.Seq != uint32(i+1) {
+				t.Fatalf("non-monotonic seq at %d: %+v", i, msgs)
+			}
+			if m.Action == "step" {
+				stepSum += m.Delta
+			}
+		}
+		if stepSum != 1 {
+			t.Fatalf("net step delta = %d, want 1 (msgs=%+v)", stepSum, msgs)
+		}
+	})
 }
 
 func TestScrollAndRightClick(t *testing.T) {

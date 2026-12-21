@@ -860,6 +860,48 @@ test('app.js Cmd+Tab system mode works with empty remoteApps, shows frosted HUD 
   assert.equal(huds.at(-1), '请在电脑授予辅助功能权限');
   trackpad.pointerUp({ id: 21, x: 160, y: 150, time: 2400 });
 
+  // 2c) System mode WITH populated remoteApps displays 3-slot MRU app titles starting at 2nd MRU app
+  sent.length = 0;
+  env.remoteState = { enabled: true, accessibility: true, appSwitcher: true };
+  env.remoteApps = [
+    { pid: 10, bundleId: 'com.apple.finder', name: 'Finder', active: true },
+    { pid: 20, bundleId: 'com.apple.Safari', name: 'Safari', active: false },
+    { pid: 30, bundleId: 'com.apple.Terminal', name: 'Terminal', active: false },
+  ];
+  trackpad.pointerDown({ id: 22, x: 160, y: 150, time: 2500, bounds });
+  context.mock.timers.tick(360);
+  assert.equal(trackpadAppSwitcher.dataset.visible, 'true');
+  assert.equal(trackpadAppSwitcher.dataset.mode, 'system');
+  assert.equal(appSwitchTitleEl.textContent, '⌘ Tab');
+  assert.equal(appSwitchCounterEl.textContent, '2 / 3');
+  assert.equal(appSwitchPrevEl.textContent, '‹ Finder');
+  assert.equal(appSwitchCurrentEl.textContent, 'Safari');
+  assert.equal(appSwitchNextEl.textContent, 'Terminal ›');
+
+  // Swipe right (+1 -> Terminal), right (+1 -> wrap to Finder), left (-1 -> Terminal)
+  trackpad.pointerMove({ id: 22, x: 160 + 46, y: 150, time: 2880 });
+  assert.equal(appSwitchCounterEl.textContent, '3 / 3');
+  assert.equal(appSwitchPrevEl.textContent, '‹ Safari');
+  assert.equal(appSwitchCurrentEl.textContent, 'Terminal');
+  assert.equal(appSwitchNextEl.textContent, 'Finder ›');
+
+  trackpad.pointerMove({ id: 22, x: 160 + 92, y: 150, time: 2900 });
+  assert.equal(appSwitchCounterEl.textContent, '1 / 3');
+  assert.equal(appSwitchPrevEl.textContent, '‹ Terminal');
+  assert.equal(appSwitchCurrentEl.textContent, 'Finder');
+  assert.equal(appSwitchNextEl.textContent, 'Safari ›');
+
+  trackpad.pointerMove({ id: 22, x: 160 + 46, y: 150, time: 2920 });
+  assert.equal(appSwitchCounterEl.textContent, '3 / 3');
+  assert.equal(appSwitchCurrentEl.textContent, 'Terminal');
+
+  // Upward cancel shows cancel text while preserving neighbor titles
+  trackpad.pointerMove({ id: 22, x: 160 + 46, y: 150 - 60, time: 2940 });
+  assert.equal(appSwitchCurrentEl.textContent, '松手取消');
+  assert.equal(appSwitchHintEl.textContent, '松手取消切换');
+  trackpad.pointerUp({ id: 22, x: 160 + 46, y: 150 - 60, time: 2960 });
+  assert.equal(trackpadAppSwitcher.dataset.visible, 'false');
+
   // 3) Fallback when appSwitcher === false uses local remoteApps + activate-app
   sent.length = 0;
   env.remoteState = { enabled: true, accessibility: true, appSwitcher: false };
