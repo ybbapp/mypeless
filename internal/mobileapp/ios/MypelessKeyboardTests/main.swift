@@ -479,12 +479,26 @@ if CommandLine.arguments.count > 2 {
                                 ("buhaoyis", "不好意思"), ("niihao", "你好"), ("kyei", "可以"),
                                 ("woken", "我们"), ("xihuna", "喜欢"), ("yingagi", "应该"),
                                 ("nihoa", "你好"), ("shenne", "什么"), ("wommen", "我们"),
-                                ("zende", "真的"), ("zenmeyan", "怎么样"), ("jvede", "觉得")] {
+                                ("zende", "真的"), ("zenmeyan", "怎么样"), ("jvede", "觉得"),
+                                // Multi-syllable / sentence-level local typo tolerance
+                                ("jintaintianqi", "今天天气"), ("jintaintianqizhenhao", "今天天气真好"),
+                                ("jintiantianqizenhao", "今天天气真好"), ("womnedouhenxihuan", "我们都很喜欢"),
+                                ("wommendouhenxihuan", "我们都很喜欢"), ("zhegesihou", "这个时候"),
+                                ("kyeima", "可以吗"), ("jintizntianqi", "今天天气"),
+                                ("womemdouqu", "我们都去"), ("niihaoma", "你好吗"),
+                                ("mingtinwanshang", "明天晚上")] {
             let choices = try production.decode(key, limit: 16)
             let hitIndex = choices.firstIndex { $0.text == expected && $0.consumed == key.utf8.count }
             print("decode \(key) -> top=\(choices.prefix(5).map { "\($0.text)(\($0.consumed))" }) hit=\(hitIndex.map { "#\($0 + 1)" } ?? "MISS")")
             check(hitIndex != nil && hitIndex! < 5)
         }
+
+        // Verify cursor-context association longest-match (4/3/2/1 chars) on real assoc-zh.pack
+        let ctxLinks = try production.nextForContext("我觉得今天", generation: 7, extra: ["自定义词"])
+        check(ctxLinks.first?.text == "自定义词")
+        check(ctxLinks.contains { $0.text == "天气" } && ctxLinks.contains { $0.text == "晚上" })
+        let ctxWechat = try production.nextForContext("请发微信", generation: 8)
+        check(ctxWechat.contains { $0.text == "群" } && ctxWechat.contains { $0.text == "支付" })
         // Verify polyphone & 2-letter English/Traditional anti-hijack on real v2 packs
         for (key, first, forbid) in [
             ("di", "地", ["的", "di", "提"]),
@@ -1701,3 +1715,201 @@ do {
     check(HostVoiceBridgeSpec.stateNotification(isBeta: true) == "mypeless.ime.voice.state.beta")
 }
 print("HostVoiceBridgeSpec armed heartbeat & URL routing tests passed")
+
+// MARK: - 16. CandidateBar Expand Button Hit-Zone, Zero Overlap & CandidateScrollView Verification
+
+do {
+    // Portrait 390x46 composing with >4 candidates: expand button must be >=44x44pt with zero overlap against scrollClipView
+    let gPortrait = CandidateBarLayoutSpec.compute(
+        barWidth: 390, barHeight: 46, leftBackWidth: 0,
+        isComposing: true, isExpanded: false, candidateCount: 12, totalChipWidth: 680
+    )
+    check(gPortrait.showExpandButton)
+    check(gPortrait.expandButtonFrame.width >= 44 && gPortrait.expandButtonFrame.height >= 44)
+    check(gPortrait.expandHitRect.width >= 52 && gPortrait.expandHitRect.height >= 54)
+    check(gPortrait.scrollClipFrame.maxX <= gPortrait.expandButtonFrame.minX)
+    check(!gPortrait.scrollClipFrame.intersects(gPortrait.expandButtonFrame))
+
+    // Compact landscape 667x36: hitOutset extends vertical target to >=48pt (>=44pt HIG)
+    let gLandscape = CandidateBarLayoutSpec.compute(
+        barWidth: 667, barHeight: 36, leftBackWidth: 0,
+        isComposing: true, isExpanded: false, candidateCount: 8, totalChipWidth: 420
+    )
+    check(gLandscape.showExpandButton)
+    check(gLandscape.expandHitRect.width >= 52 && gLandscape.expandHitRect.height >= 48)
+    check(gLandscape.scrollClipFrame.maxX <= gLandscape.expandButtonFrame.minX)
+
+    // Expanded mode keeps collapse button visible & unobstructed
+    let gExpanded = CandidateBarLayoutSpec.compute(
+        barWidth: 390, barHeight: 46, leftBackWidth: 0,
+        isComposing: true, isExpanded: true, candidateCount: 2, totalChipWidth: 100
+    )
+    check(gExpanded.showExpandButton)
+    check(gExpanded.expandButtonFrame.width >= 44)
+
+    // Association mode hides expand button so persistent quick-voice button is never crowded
+    let gAssoc = CandidateBarLayoutSpec.compute(
+        barWidth: 340, barHeight: 46, leftBackWidth: 36,
+        isComposing: false, isExpanded: false, candidateCount: 10, totalChipWidth: 500
+    )
+    check(!gAssoc.showExpandButton)
+    check(gAssoc.expandButtonFrame == .zero)
+
+    // Verify CandidateBar.swift implements CandidateScrollView touchesShouldCancel(in:) == true and zero stale alpha dim
+    let cbPath = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("MypelessKeyboard/CandidateBar.swift")
+    let cbSource = try String(contentsOf: cbPath, encoding: .utf8)
+    check(cbSource.contains("final class CandidateScrollView: UIScrollView"))
+    check(cbSource.contains("override func touchesShouldCancel(in view: UIView) -> Bool"))
+    check(cbSource.contains("canCancelContentTouches = true"))
+    check(cbSource.contains("delaysContentTouches = false"))
+    check(!cbSource.contains("0.72"))
+    check(!cbSource.contains("UIPasteControl"))
+}
+print("CandidateBar expand hit-zone, zero-overlap & CandidateScrollView tests passed")
+
+// MARK: - 17. Context Association Extraction, Partial-Pick Continuous Input & Chaining
+
+do {
+    // 17.1 documentContextBeforeInput Han tail & 4/3/2/1 longest-match suffix extraction
+    check(ContextAssociationSpec.extractHanTail(from: nil) == "")
+    check(ContextAssociationSpec.extractHanTail(from: "") == "")
+    check(ContextAssociationSpec.extractHanTail(from: "hello ") == "")
+    check(ContextAssociationSpec.extractHanTail(from: "北京，") == "")
+    check(ContextAssociationSpec.extractHanTail(from: "hello 北京") == "北京")
+    check(ContextAssociationSpec.extractHanTail(from: "我觉得今天北京") == "今天北京")
+    check(ContextAssociationSpec.suffixQueries(from: "我觉得今天北京") == ["今天北京", "天北京", "北京", "京"])
+    check(ContextAssociationSpec.suffixQueries(from: "北京") == ["北京", "京"])
+
+    // 17.2 Cursor reposition behind existing Chinese word triggers assoc & chaining & seamless next-word typing
+    let assocData = try AssocPack.encode(entries: [
+        (source: "北京", targets: [("大学", 5000), ("时间", 3000)]),
+        (source: "大学", targets: [("生", 4000), ("毕业", 2500)]),
+        (source: "今天", targets: [("天气", 4500), ("晚上", 4000)])
+    ])
+    let assocPack = try AssocPack(data: assocData)
+    let ctxRows: [Row] = [
+        ("今", "jin", "j", 100), ("天", "tian", "t", 100), ("今天", "jintian", "jt", 80000),
+        ("晚", "wan", "w", 100), ("上", "shang", "s", 100), ("晚上", "wanshang", "ws", 70000),
+        ("北", "bei", "b", 100), ("京", "jing", "j", 100), ("北京", "beijing", "bj", 80000),
+        ("大学", "daxue", "dx", 70000), ("生", "sheng", "s", 50000),
+        ("天气", "tianqi", "tq", 70000), ("你", "ni", "n", 100), ("好", "hao", "h", 100), ("你好", "nihao", "nh", 80000)
+    ]
+    let ctxBase = try MPYFile(data: pack(ctxRows), personal: false)
+    let ctxDecoder = PinyinDecoder(base: ctxBase, personal: nil, assoc: assocPack)
+
+    // Move cursor after "我觉得北京" -> extracts "觉得北京" -> hits "北京" -> ["大学", "时间"]
+    var s = PinyinSession()
+    let tail = ContextAssociationSpec.extractHanTail(from: "我觉得北京")
+    check(tail == "觉得北京")
+    check(s.setContextPrevious(tail))
+    let firstAssoc = try ctxDecoder.nextForContext(s.previous, generation: s.generation)
+    check(firstAssoc.map(\.text) == ["大学", "时间"])
+    s.receive(firstAssoc, generation: s.generation)
+    check(!s.composing && s.candidates.count == 2)
+
+    // Pick association "大学" -> inserts "大学", records lastCommit, chains assoc for "大学" -> ["生", "毕业"]
+    check(s.send(.pickCandidate(0)) == [.insert("大学")])
+    check(s.lastCommit?.text == "大学" && s.lastCommit?.isAssociation == true)
+    check(s.previous == "大学")
+    let chainedAssoc = try ctxDecoder.nextForContext(s.previous, generation: s.generation)
+    check(chainedAssoc.map(\.text) == ["生", "毕业"])
+    s.receive(chainedAssoc, generation: s.generation)
+
+    // Immediately start typing next word "nihao" without resetting or dropping first letter!
+    for ch in "nihao" {
+        check(s.send(.type(String(ch))).isEmpty)
+    }
+    check(s.composing && s.raw == "nihao")
+    s.receive(try ctxDecoder.decode(s.raw, previous: s.previous, generation: s.generation), generation: s.generation)
+    check(s.candidates.first?.text == "你好")
+    check(s.send(.pickCandidate(0)) == [.insert("你好")])
+
+    // 17.3 Multi-syllable partial pick ("jintianwanshang" -> pick "今天" -> "今天wanshang" -> pick "晚上" -> "今天晚上")
+    for ch in "jintianwanshang" {
+        check(s.send(.type(String(ch))).isEmpty)
+    }
+    let longCands = try ctxDecoder.decode(s.raw, previous: s.previous, generation: s.generation)
+    s.receive(longCands, generation: s.generation)
+    let jtIdx = s.candidates.firstIndex { $0.text == "今天" && $0.consumed == 7 }!
+    check(s.send(.pickCandidate(jtIdx)).isEmpty)
+    check(s.composing && s.selected == "今天" && s.raw == "wanshang" && s.preedit == "今天wanshang")
+    let remCands = try ctxDecoder.decode(s.raw, previous: s.previous, generation: s.generation)
+    s.receive(remCands, generation: s.generation)
+    check(s.candidates.first?.text == "晚上")
+    check(s.send(.pickCandidate(0)) == [.insert("今天晚上")])
+    check(!s.composing && s.previous == "晚上")
+    // Immediately type next word "nihao" right after full multi-syllable commit
+    for ch in "nihao" { _ = s.send(.type(String(ch))) }
+    check(s.composing && s.raw == "nihao")
+}
+print("Context association, partial-pick & continuous input tests passed")
+
+// MARK: - 18. Fast-Typing Mistouch Guard & Drag-Out Cancel Tests
+
+do {
+    let keyBounds = CGRect(x: 0, y: 0, width: 44, height: 54)
+    // Edge/top graze on 中/英 within 180ms of letter tap while composing -> suppressed!
+    check(TypingMistouchSpec.shouldSuppressBottomSwitchTap(
+        pointInKey: CGPoint(x: 5, y: 8), keyBounds: keyBounds, elapsedSinceLastLetter: 0.08, composing: true
+    ))
+    check(TypingMistouchSpec.shouldSuppressBottomSwitchTap(
+        pointInKey: CGPoint(x: 22, y: 10), keyBounds: keyBounds, elapsedSinceLastLetter: 0.12, composing: true
+    ))
+    // Deliberate centered tap within guard window -> allowed
+    check(!TypingMistouchSpec.shouldSuppressBottomSwitchTap(
+        pointInKey: CGPoint(x: 22, y: 34), keyBounds: keyBounds, elapsedSinceLastLetter: 0.12, composing: true
+    ))
+    // Any tap after 180ms guard window -> always allowed
+    check(!TypingMistouchSpec.shouldSuppressBottomSwitchTap(
+        pointInKey: CGPoint(x: 4, y: 4), keyBounds: keyBounds, elapsedSinceLastLetter: 0.20, composing: true
+    ))
+
+    // Drag-out cancel: small micro-slide (<58pt) stays active; large drag (>58pt) or outside bounds cancels
+    let gridBounds = CGRect(x: 0, y: 0, width: 390, height: 240)
+    check(!TypingMistouchSpec.shouldCancelCharacterByDragOut(
+        startPoint: CGPoint(x: 100, y: 100), currentPoint: CGPoint(x: 120, y: 108), keyWidth: 38, gridBounds: gridBounds
+    ))
+    check(TypingMistouchSpec.shouldCancelCharacterByDragOut(
+        startPoint: CGPoint(x: 100, y: 100), currentPoint: CGPoint(x: 175, y: 100), keyWidth: 38, gridBounds: gridBounds
+    ))
+    check(TypingMistouchSpec.shouldCancelCharacterByDragOut(
+        startPoint: CGPoint(x: 100, y: 20), currentPoint: CGPoint(x: 100, y: -30), keyWidth: 38, gridBounds: gridBounds
+    ))
+}
+print("Fast-typing mistouch guard & drag-out cancel tests passed")
+
+// MARK: - 19. Multi-Syllable Sentence Typo Tolerance (Synthetic)
+
+do {
+    let typoRows: [Row] = [
+        ("今天", "jintian", "jt", 80000), ("天气", "tianqi", "tq", 70000), ("真好", "zhenhao", "zh", 50000),
+        ("我们", "women", "wm", 90000), ("都", "dou", "d", 60000), ("喜欢", "xihuan", "xh", 65000),
+        ("这个", "zhege", "zg", 90000), ("时候", "shihou", "sh", 75000), ("四", "si", "s", 20000), ("后", "hou", "h", 20000),
+        ("可以", "keyi", "ky", 85000), ("吗", "ma", "m", 60000),
+        ("进", "jin", "j", 10000), ("太", "tai", "t", 10000), ("那", "na", "n", 10000),
+        ("我", "wo", "w", 40000), ("肯", "ken", "k", 8000), ("去", "qu", "q", 40000),
+        ("怎", "zen", "z", 9000), ("好", "hao", "h", 30000),
+        ("北京大学", "beijingdaxue", "bjdx", 50000)
+    ]
+    let typoBase = try MPYFile(data: pack(typoRows), personal: false)
+    let typoDecoder = PinyinDecoder(base: typoBase, personal: nil)
+    for (query, want) in [
+        ("jintaintianqi", "今天天气"),
+        ("jintizntianqi", "今天天气"),
+        ("jintiantianqizenhao", "今天天气真好"),
+        ("jintaintianqizenhao", "今天天气真好"),
+        ("womnedouxihuan", "我们都喜欢"),
+        ("wommendouxihuan", "我们都喜欢"),
+        ("zhegesihou", "这个时候"),
+        ("kyeima", "可以吗"),
+        ("wokenqu", "我们去"),
+        ("bjdx", "北京大学")
+    ] {
+        let got = try typoDecoder.decode(query, limit: 16)
+        check(got.first?.text == want && got.first?.consumed == query.utf8.count)
+    }
+}
+print("Multi-syllable sentence typo tolerance tests passed")

@@ -5,6 +5,12 @@ struct PinyinSession {
         case type(String), delete, space, enter, toggle, numbers, page(Int), pick(Int), pickCandidate(Int), reset
     }
     enum Action: Equatable { case insert(String), delete, limit }
+    struct CommittedWord: Equatable {
+        let text: String
+        let keys: String
+        let previous: String
+        let isAssociation: Bool
+    }
     private struct Segment { let text: String, keys: String, last: String }
     private var stack = [Segment]()
     private var undo = false
@@ -14,6 +20,7 @@ struct PinyinSession {
     private(set) var page = 0
     private(set) var candidates = [PinyinCandidate]()
     private(set) var staleCandidates = [PinyinCandidate]()
+    private(set) var lastCommit: CommittedWord?
     private(set) var chinese = true
     private(set) var fieldForcesEnglish = false
     private var fieldLanguageOverride: Bool?
@@ -49,6 +56,21 @@ struct PinyinSession {
         }
     }
 
+    // Seeds cursor-context association when idle (not composing) without altering raw/stack.
+    // Returns true if the association context changed and a new assoc query should be issued.
+    @discardableResult
+    mutating func setContextPrevious(_ value: String) -> Bool {
+        guard enabled, !composing else { return false }
+        if recent == value && (!value.isEmpty || candidates.isEmpty) {
+            return false
+        }
+        recent = value
+        lastCommit = nil
+        staleCandidates = []
+        invalidate(preserveStale: false)
+        return true
+    }
+
     private mutating func invalidate(preserveStale: Bool = true) {
         generation += 1
         if preserveStale && composing && !candidates.isEmpty {
@@ -82,19 +104,31 @@ struct PinyinSession {
 
     mutating func beginVoice(commit: (String) -> Bool) -> Bool {
         guard !secure, !composing || commit(preedit) else { return false }
+        lastCommit = nil
         clear()
         voice = true
         return true
     }
 
     private mutating func choose(_ value: PinyinCandidate) -> [Action] {
-        let keys = String(raw.prefix(value.consumed))
-        raw.removeFirst(value.consumed)
+        let wasComposing = composing
+        let prevContext = previous
+        let consumed = min(value.consumed, raw.count)
+        let keys = String(raw.prefix(consumed))
+        raw.removeFirst(consumed)
         if raw.isEmpty {
+            let fullKeys = stack.map(\.keys).joined() + keys
             let text = selected + value.text
-            clear(value.last)
+            lastCommit = CommittedWord(
+                text: text,
+                keys: fullKeys,
+                previous: prevContext,
+                isAssociation: !wasComposing
+            )
+            clear(value.last.isEmpty ? value.text : value.last)
             return [.insert(text)]
         }
+        lastCommit = nil
         stack.append(Segment(text: value.text, keys: keys, last: value.last))
         undo = true
         invalidate(preserveStale: true)
@@ -102,6 +136,7 @@ struct PinyinSession {
     }
 
     mutating func send(_ event: Event) -> [Action] {
+        lastCommit = nil
         if event == .reset { clear(); return [] }
         guard !voice else { return [] }
         switch event {
@@ -132,11 +167,21 @@ struct PinyinSession {
             invalidate(preserveStale: true)
         case .toggle, .numbers, .type:
             var output = ""
+            var commitLast = ""
             if composing {
                 let best = candidates.first { $0.consumed == raw.count && !$0.last.isEmpty }
-                output = selected + (best?.text ?? raw)
+                let resolved = best?.text ?? raw
+                output = selected + resolved
+                if let best {
+                    let fullKeys = stack.map(\.keys).joined() + raw
+                    lastCommit = CommittedWord(text: output, keys: fullKeys, previous: previous, isAssociation: false)
+                    commitLast = best.last
+                }
             }
-            if case .type(let text) = event { output += text }
+            if case .type(let text) = event {
+                output += text
+                commitLast = ""
+            }
             if event == .toggle && !secure {
                 if fieldForcesEnglish {
                     fieldLanguageOverride = !effectiveChinese
@@ -144,7 +189,7 @@ struct PinyinSession {
                     chinese.toggle()
                 }
             }
-            clear()
+            clear(commitLast)
             return output.isEmpty ? [] : [.insert(output)]
         case .reset: break
         }

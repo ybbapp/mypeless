@@ -320,6 +320,7 @@ final class KeyboardGrid: UIView {
     private var autoShiftActive = false
     private var lastShift: TimeInterval = 0
     private var lastEnglishSpaceTime: TimeInterval = 0
+    private var lastLetterKeyTime: TimeInterval = 0
     private var globe = false
 
     // Pooled views to avoid view tree destruction on page/language changes
@@ -331,10 +332,13 @@ final class KeyboardGrid: UIView {
     // Multi-touch tracking state
     private final class TouchTrack {
         let id: ObjectIdentifier
+        let initialCell: KeyCellView
+        let initialStroke: KeyStroke
         var cell: KeyCellView?
         var stroke: KeyStroke
         let startPoint: CGPoint
         var committed = false
+        var cancelledByDragOut = false
         var isTrackpad = false
         var compoundSwipedUp = false
         var deleteHoldTimer: Timer?
@@ -345,6 +349,8 @@ final class KeyboardGrid: UIView {
 
         init(id: ObjectIdentifier, cell: KeyCellView, stroke: KeyStroke, startPoint: CGPoint) {
             self.id = id
+            self.initialCell = cell
+            self.initialStroke = stroke
             self.cell = cell
             self.stroke = stroke
             self.startPoint = startPoint
@@ -930,10 +936,37 @@ final class KeyboardGrid: UIView {
             }
         }
 
-        for cell in row {
-            if x >= cell.frame.minX && x <= cell.frame.maxX {
+        // For letter rows (0..2), resolve inter-key gaps cleanly to the nearest letter center
+        // so tapping a key seam never drops or jumps across rows.
+        if page == .letters && rowIndex <= 2 {
+            var directHit: KeyCellView?
+            for cell in row where x >= cell.frame.minX && x <= cell.frame.maxX {
                 if cell.stroke == .globe { return nil }
-                return cell.isEnabledCell ? cell : nil
+                directHit = cell.isEnabledCell ? cell : nil
+                break
+            }
+            if let directHit {
+                // If landing in the narrow visual gap outside face.frame between two adjacent
+                // character caps in the same row, pick whichever letter center is closer.
+                if case .type = directHit.stroke,
+                   !directHit.face.frame.contains(convert(point, to: directHit)) {
+                    let sameRowChars = row.filter {
+                        if case .type = $0.stroke { return $0.isEnabledCell }
+                        return false
+                    }
+                    if let nearest = sameRowChars.min(by: { abs($0.frame.midX - x) < abs($1.frame.midX - x) }),
+                       abs(nearest.frame.midX - x) <= nearest.frame.width * 0.65 {
+                        return nearest
+                    }
+                }
+                return directHit
+            }
+        } else {
+            for cell in row {
+                if x >= cell.frame.minX && x <= cell.frame.maxX {
+                    if cell.stroke == .globe { return nil }
+                    return cell.isEnabledCell ? cell : nil
+                }
             }
         }
         if let nearest = row.filter({ $0.stroke != .globe && $0.isEnabledCell })
@@ -943,17 +976,50 @@ final class KeyboardGrid: UIView {
         return nil
     }
 
+    private func isProtectedBottomSwitch(_ stroke: KeyStroke) -> Bool {
+        switch stroke {
+        case .language:
+            return true
+        case .page(.numbers), .page(.symbols), .phoneSymbols:
+            return page == .letters
+        default:
+            return false
+        }
+    }
+
+    private static func isCharacterStroke(_ stroke: KeyStroke) -> Bool {
+        if case .type = stroke { return true }
+        return false
+    }
+
     // MARK: - Whole-Surface Multi-Touch Engine (Rollover + 0ms Feedback + Swipe-Up Punctuation + Trackpad)
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard !isTrackpadActive else { return }
+        let now = ProcessInfo.processInfo.systemUptime
         for touch in touches {
             let point = touch.location(in: self)
             guard let target = cell(at: point) else { continue }
+
+            // Fast-typing mistouch guard (<180ms after last letter tap): suppress accidental thumb
+            // grazes on the edge/top of bottom-row switch keys (中/英, 123) while composing or burst typing.
+            if isProtectedBottomSwitch(target.stroke) {
+                let elapsed = lastLetterKeyTime > 0 ? (now - lastLetterKeyTime) : .greatestFiniteMagnitude
+                let localPoint = convert(point, to: target)
+                if TypingMistouchSpec.shouldSuppressBottomSwitchTap(
+                    pointInKey: localPoint,
+                    keyBounds: target.bounds,
+                    elapsedSinceLastLetter: elapsed,
+                    composing: composing
+                ) {
+                    continue
+                }
+            }
+
             let id = ObjectIdentifier(touch)
 
             // Rollover: if another finger is holding a character, compound punctuation, or space key, commit it immediately!
-            for other in activeTouches.values where !other.committed && !other.isTrackpad {
+            for other in activeTouches.values where !other.committed && !other.cancelledByDragOut && !other.isTrackpad {
                 if other.stroke.isRolloverEligible, let otherCell = other.cell {
                     other.cancelTimers()
                     other.committed = true
@@ -994,36 +1060,33 @@ final class KeyboardGrid: UIView {
                 continue
             }
 
-            if track.committed { continue }
+            if track.committed || track.cancelledByDragOut { continue }
 
             // Compound punctuation key: upward swipe switches preview & commit from ","/"，" to "."/"。"
             if track.stroke == .compoundPunctuation, let compCell = track.cell {
                 let dy = point.y - track.startPoint.y
                 let dx = abs(point.x - track.startPoint.x)
-                if point.y < -58 {
+                if point.y < -58 || dx > max(56, compCell.bounds.width * 1.45) {
                     compCell.isPressed = false
                     compCell.isCompoundSwipedUp = false
                     track.cell = nil
+                    track.cancelledByDragOut = true
                     popupOverlay?.dismiss(for: id, dwell: false)
                     continue
                 }
-                if !track.compoundSwipedUp && dx > max(34, compCell.bounds.width * 0.95) && dy > -10 {
-                    // Clear horizontal drift onto neighbor: fall through to retarget
-                } else {
-                    let resolved = KeyboardLayoutSpec.resolveCompoundPunctuation(
-                        chinese: chinese,
-                        dy: dy,
-                        currentlySwiped: track.compoundSwipedUp
-                    )
-                    if resolved.swipedUp != track.compoundSwipedUp {
-                        track.compoundSwipedUp = resolved.swipedUp
-                        compCell.isCompoundSwipedUp = resolved.swipedUp
-                        selectionFeedback.selectionChanged()
-                        selectionFeedback.prepare()
-                        showPopupIfNeeded(for: id, cell: compCell, overrideText: resolved.text)
-                    }
-                    continue
+                let resolved = KeyboardLayoutSpec.resolveCompoundPunctuation(
+                    chinese: chinese,
+                    dy: dy,
+                    currentlySwiped: track.compoundSwipedUp
+                )
+                if resolved.swipedUp != track.compoundSwipedUp {
+                    track.compoundSwipedUp = resolved.swipedUp
+                    compCell.isCompoundSwipedUp = resolved.swipedUp
+                    selectionFeedback.selectionChanged()
+                    selectionFeedback.prepare()
+                    showPopupIfNeeded(for: id, cell: compCell, overrideText: resolved.text)
                 }
+                continue
             }
 
             if track.spaceHoldTimer != nil {
@@ -1036,37 +1099,63 @@ final class KeyboardGrid: UIView {
                 }
             }
 
-            if track.stroke == .delete {
-                if point.y < -36 {
+            if track.initialStroke == .delete {
+                if point.y < -24 || !track.initialCell.frame.insetBy(dx: -18, dy: -18).contains(point) {
                     track.cancelTimers()
                     track.cell?.isPressed = false
                     track.cell = nil
+                    track.cancelledByDragOut = true
                 }
                 continue
             }
 
-            if point.y < -36 {
+            // Character keys: allow gentle micro-slide onto an adjacent character key,
+            // cancel completely on drag-out past cancel threshold or off onto a non-character key!
+            if Self.isCharacterStroke(track.initialStroke) {
+                if TypingMistouchSpec.shouldCancelCharacterByDragOut(
+                    startPoint: track.startPoint,
+                    currentPoint: point,
+                    keyWidth: track.initialCell.bounds.width,
+                    gridBounds: bounds
+                ) {
+                    track.cell?.isPressed = false
+                    track.cell = nil
+                    track.cancelledByDragOut = true
+                    popupOverlay?.dismiss(for: id, dwell: false)
+                    continue
+                }
+                if let nextCell = cell(at: point) {
+                    if Self.isCharacterStroke(nextCell.stroke) {
+                        if nextCell !== track.cell {
+                            track.cell?.isPressed = false
+                            track.cell = nextCell
+                            track.stroke = nextCell.stroke
+                            nextCell.isPressed = true
+                            showPopupIfNeeded(for: id, cell: nextCell)
+                        }
+                    } else {
+                        // Never allow a character touch to slide down onto 中/英, 123, Enter, etc.
+                        track.cell?.isPressed = false
+                        track.cell = nil
+                        popupOverlay?.dismiss(for: id, dwell: false)
+                    }
+                }
+                continue
+            }
+
+            // Non-character keys (中/英, 123, Space, Shift, Enter): dragging outside the key cancels it cleanly.
+            let slopRect = track.initialCell.frame.insetBy(dx: -14, dy: -14)
+            let inside = point.y >= -24 && slopRect.contains(point)
+            if inside {
+                if track.cell !== track.initialCell {
+                    track.cell = track.initialCell
+                    track.stroke = track.initialStroke
+                    track.initialCell.isPressed = true
+                }
+            } else {
                 track.cell?.isPressed = false
-                track.cell?.isCompoundSwipedUp = false
                 track.cell = nil
                 popupOverlay?.dismiss(for: id, dwell: false)
-                continue
-            }
-
-            if let nextCell = cell(at: point), nextCell !== track.cell {
-                track.cell?.isPressed = false
-                track.cell?.isCompoundSwipedUp = false
-                track.compoundSwipedUp = false
-                track.cell = nextCell
-                track.stroke = nextCell.stroke
-                nextCell.isPressed = true
-                if nextCell.stroke == .compoundPunctuation {
-                    showPopupIfNeeded(for: id, cell: nextCell, overrideText: KeyboardLayoutSpec.compoundPrimary(chinese: chinese))
-                } else if nextCell.stroke.showsPopup {
-                    showPopupIfNeeded(for: id, cell: nextCell)
-                } else {
-                    popupOverlay?.dismiss(for: id, dwell: false)
-                }
             }
         }
     }
@@ -1086,7 +1175,7 @@ final class KeyboardGrid: UIView {
             finalCell?.isPressed = false
             finalCell?.isCompoundSwipedUp = false
 
-            if !track.committed, let stroke = finalCell?.stroke {
+            if !track.committed && !track.cancelledByDragOut, let stroke = finalCell?.stroke {
                 if stroke == .delete && track.deleteFiredDuringHold {
                     popupOverlay?.dismiss(for: id, dwell: false)
                 } else {
@@ -1329,6 +1418,9 @@ final class KeyboardGrid: UIView {
             syncAutoCapitalization()
         case .type(let text):
             onCharacterTyped?()
+            if page == .letters && text.count == 1 && text.first?.isLetter == true {
+                lastLetterKeyTime = ProcessInfo.processInfo.systemUptime
+            }
             let out = (shift != .off && text.count == 1) ? text.uppercased() : text
             send?(.type(out))
             if shift == .once { shift = .off; autoShiftActive = false; updateCase() }

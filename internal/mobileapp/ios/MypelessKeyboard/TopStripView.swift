@@ -956,9 +956,15 @@ final class TopStripView: UIView {
     }
 
     private func applyMode(_ next: Mode, animated: Bool) {
+        let prev = stateMachine.mode
+        // Switching directly into or within candidate bar modes during typing must be crisp
+        // and immediate so keystrokes never trigger a crossfade flicker.
+        let suppressFade = (next == .composing || next == .candidateExpanded) ||
+            (TopStripStateMachine.visibleSlots(for: prev).contains(.candidate) &&
+             TopStripStateMachine.visibleSlots(for: next).contains(.candidate))
         let tx = stateMachine.transition(
             to: next,
-            animated: animated && !UIAccessibility.isReduceMotionEnabled
+            animated: animated && !suppressFade && !UIAccessibility.isReduceMotionEnabled
         )
         applyTransition(tx, slots: slotViews())
     }
@@ -967,6 +973,7 @@ final class TopStripView: UIView {
         if tx.isStripHidden {
             for (_, v) in slots {
                 v.layer.removeAllAnimations()
+                v.isUserInteractionEnabled = false
             }
             isHidden = true
             bottomHairline.isHidden = true
@@ -979,6 +986,9 @@ final class TopStripView: UIView {
         if tx.animated {
             for (slot, v) in slots {
                 let visible = tx.visibleSlots.contains(slot)
+                // Immediately disable hit-testing on outgoing slots (especially quickVoiceContainer
+                // which overlaps the right expandButton zone in candidateBar) before fade-out finishes.
+                v.isUserInteractionEnabled = visible
                 if visible && v.isHidden {
                     v.alpha = 0
                     v.isHidden = false
@@ -997,11 +1007,15 @@ final class TopStripView: UIView {
                 }
             }
         } else {
-            for (slot, v) in slots {
-                v.layer.removeAllAnimations()
-                let visible = tx.visibleSlots.contains(slot)
-                v.isHidden = !visible
-                v.alpha = visible ? 1 : 0
+            UIView.performWithoutAnimation {
+                for (slot, v) in slots {
+                    v.layer.removeAllAnimations()
+                    let visible = tx.visibleSlots.contains(slot)
+                    v.isUserInteractionEnabled = visible
+                    v.isHidden = !visible
+                    v.alpha = visible ? 1 : 0
+                }
+                self.layoutIfNeeded()
             }
         }
     }

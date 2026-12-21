@@ -3,8 +3,15 @@ import UIKit
 private final class CandidateChip: UIButton {
     let pill = UIView()
     let textLabel = UILabel()
-    var isPrimary = false { didSet { updateAppearance() } }
+    var isPrimary = false {
+        didSet {
+            if oldValue != isPrimary { updateAppearance() }
+        }
+    }
     var candidateIndex: Int = 0
+    private var cachedText: String?
+    private var cachedFontSize: CGFloat = 0
+    private var cachedPrimaryWeight = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -26,7 +33,9 @@ private final class CandidateChip: UIButton {
     required init?(coder: NSCoder) { fatalError() }
 
     override var isHighlighted: Bool {
-        didSet { updateAppearance() }
+        didSet {
+            if oldValue != isHighlighted { updateAppearance() }
+        }
     }
 
     override func traitCollectionDidChange(_ previous: UITraitCollection?) {
@@ -36,7 +45,29 @@ private final class CandidateChip: UIButton {
         }
     }
 
+    func configure(text: String, index: Int, primary: Bool, fontSize: CGFloat) {
+        candidateIndex = index
+        if isPrimary != primary {
+            isPrimary = primary
+        }
+        if cachedText != text {
+            cachedText = text
+            textLabel.text = text
+            accessibilityLabel = text
+        }
+        if cachedFontSize != fontSize || cachedPrimaryWeight != primary {
+            cachedFontSize = fontSize
+            cachedPrimaryWeight = primary
+            textLabel.font = .systemFont(ofSize: fontSize, weight: primary ? .semibold : .regular)
+        }
+        if !isEnabled {
+            isEnabled = true
+        }
+    }
+
     func updateAppearance() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         if isHighlighted && isEnabled {
             pill.backgroundColor = Palette.candidatePressed
             pill.layer.borderColor = UIColor.clear.cgColor
@@ -47,13 +78,76 @@ private final class CandidateChip: UIButton {
             pill.backgroundColor = .clear
             pill.layer.borderColor = UIColor.clear.cgColor
         }
+        CATransaction.commit()
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
         let vInset: CGFloat = bounds.height > 36 ? 5 : (bounds.height > 26 ? 3 : 1.5)
-        pill.frame = bounds.insetBy(dx: 3, dy: vInset)
-        textLabel.frame = bounds.insetBy(dx: 8, dy: 0)
+        let targetPill = bounds.insetBy(dx: 3, dy: vInset)
+        let targetLabel = bounds.insetBy(dx: 8, dy: 0)
+        if pill.frame != targetPill {
+            pill.frame = targetPill
+        }
+        if textLabel.frame != targetLabel {
+            textLabel.frame = targetLabel
+        }
+    }
+}
+
+// Custom scroll view that cancels touches on UIButton candidate chips as soon as a horizontal
+// pan begins, so starting a drag anywhere on a candidate chip scrolls smoothly like native iOS.
+final class CandidateScrollView: UIScrollView {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        canCancelContentTouches = true
+        delaysContentTouches = false
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func touchesShouldCancel(in view: UIView) -> Bool {
+        true
+    }
+}
+
+// Dedicated expand/collapse toggle button with >=44x44pt effective touch target (via hitOutset)
+// and clear pressed highlight so rapid taps never miss or feel dead.
+private final class CandidateExpandButton: UIButton {
+    let highlightPill = UIView()
+    var hitOutset = UIEdgeInsets(top: -6, left: -8, bottom: -6, right: -4)
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        highlightPill.isUserInteractionEnabled = false
+        highlightPill.layer.cornerRadius = 9
+        highlightPill.layer.cornerCurve = .continuous
+        highlightPill.backgroundColor = .clear
+        addSubview(highlightPill)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isHighlighted: Bool {
+        didSet {
+            guard oldValue != isHighlighted else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            highlightPill.backgroundColor = isHighlighted ? Palette.candidatePressed : .clear
+            CATransaction.commit()
+        }
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        guard isEnabled, !isHidden, alpha > 0.01 else { return false }
+        return bounds.inset(by: hitOutset).contains(point)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let vInset: CGFloat = bounds.height < 40 ? 3 : 5
+        highlightPill.frame = bounds.insetBy(dx: 4, dy: vInset)
+        sendSubviewToBack(highlightPill)
     }
 }
 
@@ -75,8 +169,8 @@ extension UIScrollView {
     }
 }
 
-// Horizontal free-inertial scrolling candidate bar + fixed 40x44pt right expand/collapse button.
-// Zero left/right pagers; supports stale candidate retention to eliminate typing flicker.
+// Horizontal free-inertial scrolling candidate bar + fixed >=44pt right expand/collapse button.
+// Zero left/right pagers; in-place chip pool reuse & zero-alpha-flicker stale retention.
 final class CandidateBar: UIView {
     var send: ((PinyinSession.Event) -> Void)?
     var onToggleExpand: (() -> Void)?
@@ -86,21 +180,24 @@ final class CandidateBar: UIView {
     private let backDivider = UIView()
     private let composition = UILabel()
     private let scrollClipView = UIView()
-    private let scrollView = UIScrollView()
+    let scrollView = CandidateScrollView()
     private let fadeLayer = CAGradientLayer()
     private let expandDivider = UIView()
-    private let expandButton = UIButton(type: .system)
+    private let expandButton = CandidateExpandButton(type: .custom)
     private let expandChevron = UIImageView()
     private let feedback = UISelectionFeedbackGenerator()
+    private let expandImpact = UIImpactFeedbackGenerator(style: .light)
 
     private var chipPool = [CandidateChip]()
     private var dividerPool = [UIView]()
 
     private var candidates = [PinyinCandidate]()
+    private var renderedTexts = [String]()
+    private var renderedComposing = false
     private var isComposing = false
     private var isExpanded = false
     private var isStale = false
-    private var lastGeneration = -1
+    private var lastFreshGeneration = -1
     private var lastSelected = ""
     private var lastRaw = ""
     private var lastLimit = false
@@ -139,11 +236,13 @@ final class CandidateBar: UIView {
         addSubview(scrollClipView)
 
         scrollView.backgroundColor = .clear
+        scrollView.isScrollEnabled = true
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.showsVerticalScrollIndicator = false
         scrollView.alwaysBounceHorizontal = true
         scrollView.alwaysBounceVertical = false
         scrollView.scrollsToTop = false
+        scrollView.canCancelContentTouches = true
         scrollView.delaysContentTouches = false
         scrollView.disableKeyboardScrollEdgeEffects()
         if #available(iOS 17.4, *) {
@@ -161,7 +260,7 @@ final class CandidateBar: UIView {
         expandDivider.isHidden = true
         addSubview(expandDivider)
 
-        let chevronCfg = UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
+        let chevronCfg = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
         expandChevron.image = UIImage(systemName: "chevron.down", withConfiguration: chevronCfg)
         expandChevron.tintColor = Palette.secondary
         expandChevron.contentMode = .center
@@ -170,15 +269,32 @@ final class CandidateBar: UIView {
         expandButton.accessibilityLabel = "展开候选面板"
         expandButton.isHidden = true
         expandButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
             UIDevice.current.playInputClick()
-            self?.onToggleExpand?()
+            self.expandImpact.impactOccurred(intensity: 0.55)
+            self.expandImpact.prepare()
+            self.onToggleExpand?()
         }, for: .touchUpInside)
         addSubview(expandButton)
+        bringSubviewToFront(expandButton)
 
         updateBackIcon()
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden, isUserInteractionEnabled, alpha > 0.01 else { return nil }
+        // Prioritize expand/collapse toggle button (including its expanded hitOutset) so
+        // scrollClipView or fade edge can never steal taps meant for the right button.
+        if !expandButton.isHidden && expandButton.isUserInteractionEnabled && expandButton.alpha > 0.01 {
+            let local = convert(point, to: expandButton)
+            if expandButton.point(inside: local, with: event) {
+                return expandButton
+            }
+        }
+        return super.hitTest(point, with: event)
+    }
 
     private func updateBackIcon() {
         let dark = traitCollection.userInterfaceStyle == .dark
@@ -189,6 +305,7 @@ final class CandidateBar: UIView {
         super.didMoveToWindow()
         if window != nil {
             updateBackIcon()
+            expandImpact.prepare()
         }
     }
 
@@ -230,34 +347,54 @@ final class CandidateBar: UIView {
     }
 
     func show(_ session: PinyinSession, limit: Bool, expanded: Bool, showInlinePreedit: Bool = false) {
-        let genChanged = lastGeneration != session.generation
-        lastGeneration = session.generation
+        let prevComposing = isComposing
+        let prevPreedit = showsPreeditStrip
         isComposing = session.composing
         isStale = session.isStale
         lastSelected = session.selected
         lastRaw = session.raw
         lastLimit = limit
         self.showInlinePreedit = showInlinePreedit
+
         let list = session.displayCandidates
-        candidates = list
+        let freshResult = !isStale && (lastFreshGeneration != session.generation)
+        if freshResult {
+            lastFreshGeneration = session.generation
+        }
 
         if isExpanded != expanded {
             setExpanded(expanded, animated: true)
         }
 
         let showBack = !isComposing && !isExpanded
-        backButton.isHidden = !showBack
-        backDivider.isHidden = !showBack
-        composition.isHidden = !showsCompositionLabel
-        scrollClipView.isHidden = isExpanded
-        scrollView.alpha = isStale ? 0.72 : 1.0
+        if backButton.isHidden != !showBack { backButton.isHidden = !showBack }
+        if backDivider.isHidden != !showBack { backDivider.isHidden = !showBack }
+        if composition.isHidden != !showsCompositionLabel { composition.isHidden = !showsCompositionLabel }
+        if scrollClipView.isHidden != isExpanded { scrollClipView.isHidden = isExpanded }
+        // Keep full opacity during async decode — never strobe alpha on every keystroke.
+        if scrollView.alpha != 1.0 { scrollView.alpha = 1.0 }
 
         refreshPreedit()
-        rebuildChips()
-        if genChanged && !isStale {
-            scrollView.setContentOffset(CGPoint(x: -scrollView.contentInset.left, y: 0), animated: false)
+
+        let nextTexts = list.map(\.text)
+        let chipsChanged = nextTexts != renderedTexts || isComposing != renderedComposing || prevPreedit != showsPreeditStrip || prevComposing != isComposing
+        candidates = list
+        if chipsChanged {
+            renderedTexts = nextTexts
+            renderedComposing = isComposing
+            UIView.performWithoutAnimation {
+                rebuildChips()
+                setNeedsLayout()
+                layoutIfNeeded()
+                if freshResult {
+                    scrollView.setContentOffset(CGPoint(x: -scrollView.contentInset.left, y: 0), animated: false)
+                }
+            }
+        } else if freshResult && !list.isEmpty {
+            UIView.performWithoutAnimation {
+                scrollView.setContentOffset(CGPoint(x: -scrollView.contentInset.left, y: 0), animated: false)
+            }
         }
-        setNeedsLayout()
     }
 
     private func borrowChip(at index: Int) -> CandidateChip {
@@ -272,7 +409,7 @@ final class CandidateBar: UIView {
             chipPool.append(chip)
         }
         let chip = chipPool[index]
-        chip.isHidden = false
+        if chip.isHidden { chip.isHidden = false }
         return chip
     }
 
@@ -285,7 +422,7 @@ final class CandidateBar: UIView {
             dividerPool.append(line)
         }
         let line = dividerPool[index]
-        line.isHidden = false
+        if line.isHidden { line.isHidden = false }
         return line
     }
 
@@ -293,22 +430,19 @@ final class CandidateBar: UIView {
         let size: CGFloat = isCompactLayout ? 15.5 : 17
         for (i, item) in candidates.enumerated() {
             let chip = borrowChip(at: i)
-            chip.candidateIndex = i
             let primary = isComposing && i == 0
-            chip.isPrimary = primary
-            chip.textLabel.text = item.text
-            chip.textLabel.font = .systemFont(ofSize: size, weight: primary ? .semibold : .regular)
-            chip.accessibilityLabel = item.text
-            chip.isEnabled = true
+            chip.configure(text: item.text, index: i, primary: primary, fontSize: size)
         }
         for i in candidates.count..<chipPool.count {
-            chipPool[i].isHidden = true
+            if !chipPool[i].isHidden {
+                chipPool[i].isHidden = true
+            }
         }
     }
 
     private func refreshPreedit() {
         guard showsCompositionLabel else {
-            composition.attributedText = nil
+            if composition.attributedText != nil { composition.attributedText = nil }
             return
         }
         composition.attributedText = Self.preeditText(
@@ -334,8 +468,11 @@ final class CandidateBar: UIView {
             rebuildChips()
         }
 
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
         let hairline = 1 / max(traitCollection.displayScale, 2)
-        let expandW: CGFloat = 40
         let leftBackW: CGFloat = (!isComposing && !isExpanded) ? 36 : 0
 
         if leftBackW > 0 {
@@ -359,23 +496,30 @@ final class CandidateBar: UIView {
             totalChipW += w
         }
 
-        let contentLeftX: CGFloat = leftBackW > 0 ? (leftBackW + 6) : 0
-        let maxAvailWithoutExpand = max(0, width - contentLeftX)
-        // Reserve expand/collapse chevron for composing & expanded modes; association mode
-        // pins the persistent quick-voice button on the right without squeezing candidates.
-        showExpandButton = isExpanded || (isComposing && (candidates.count > 4 || (totalChipW + 12 > maxAvailWithoutExpand)))
+        let geom = CandidateBarLayoutSpec.compute(
+            barWidth: width,
+            barHeight: height,
+            leftBackWidth: leftBackW,
+            isComposing: isComposing,
+            isExpanded: isExpanded,
+            candidateCount: candidates.count,
+            totalChipWidth: totalChipW
+        )
+        showExpandButton = geom.showExpandButton
 
         expandButton.isHidden = !showExpandButton
         expandDivider.isHidden = !showExpandButton
         if showExpandButton {
-            expandButton.frame = CGRect(x: width - expandW, y: 0, width: expandW, height: height)
+            expandButton.frame = geom.expandButtonFrame
             expandChevron.frame = expandButton.bounds
             let divH: CGFloat = compact ? 16 : 18
-            expandDivider.frame = CGRect(x: width - expandW, y: (height - divH) / 2, width: hairline, height: divH)
+            expandDivider.frame = CGRect(x: geom.expandButtonFrame.minX, y: (height - divH) / 2, width: hairline, height: divH)
+            bringSubviewToFront(expandButton)
         }
 
-        let rightEdge = showExpandButton ? (width - expandW) : width
-        let areaW = max(0, rightEdge - contentLeftX)
+        let contentLeftX = geom.scrollClipFrame.minX
+        let areaW = geom.scrollClipFrame.width
+        let rightEdge = geom.scrollClipFrame.maxX
 
         if isExpanded {
             composition.frame = CGRect(x: 12, y: 0, width: max(0, rightEdge - 16), height: height)
@@ -400,28 +544,36 @@ final class CandidateBar: UIView {
         for i in 0..<candidates.count {
             let w = chipWidths[i]
             let chip = chipPool[i]
-            chip.frame = CGRect(x: x, y: 0, width: w, height: rowH)
+            let targetFrame = CGRect(x: x, y: 0, width: w, height: rowH)
+            if chip.frame != targetFrame {
+                chip.frame = targetFrame
+            }
             x += w
             if i + 1 < candidates.count && !(isComposing && i == 0) {
                 let line = borrowDivider(at: divCount)
                 divCount += 1
-                line.frame = CGRect(x: x - hairline / 2, y: divY, width: hairline, height: divH)
+                let lineFrame = CGRect(x: x - hairline / 2, y: divY, width: hairline, height: divH)
+                if line.frame != lineFrame {
+                    line.frame = lineFrame
+                }
             }
         }
         for i in divCount..<dividerPool.count {
-            dividerPool[i].isHidden = true
+            if !dividerPool[i].isHidden {
+                dividerPool[i].isHidden = true
+            }
         }
-        scrollView.contentSize = CGSize(width: x, height: rowH)
+        let targetContentSize = CGSize(width: x, height: rowH)
+        if scrollView.contentSize != targetContentSize {
+            scrollView.contentSize = targetContentSize
+        }
 
         let fadeW: CGFloat = 16
         let showFade = !isExpanded && areaW > fadeW && (x + 8 > areaW)
         if showFade {
             let fadeStart = max(0, (areaW - fadeW) / areaW)
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
             fadeLayer.frame = scrollClipView.bounds
             fadeLayer.locations = [0, NSNumber(value: Double(fadeStart)), 1]
-            CATransaction.commit()
             scrollClipView.layer.mask = fadeLayer
         } else {
             scrollClipView.layer.mask = nil

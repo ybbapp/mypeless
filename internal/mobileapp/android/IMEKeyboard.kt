@@ -464,6 +464,7 @@ internal class KeyboardSurface(
         var lastY: Float,
         var lastTimeMs: Long,
         var committed: Boolean = false,
+        var cancelledByDragOut: Boolean = false,
         var movedTooFarForHold: Boolean = false,
         var compoundSwipedUp: Boolean = false
     )
@@ -476,6 +477,7 @@ internal class KeyboardSurface(
     private var locked = false
     private var lastShiftMs = 0L
     private var lastSingleSpaceMs = 0L
+    private var lastLetterKeyMs = 0L
     private var enterTitle = "换行"
     private var lastChinese = true
     private var lastSecure = false
@@ -995,10 +997,54 @@ internal class KeyboardSurface(
         if (keys.isEmpty() || width <= 0 || height <= 0) return null
         val clampedX = x.coerceIn(0f, width - 0.5f)
         val clampedY = y.coerceIn(0f, height - 0.5f)
+        var hit: KeySpec? = null
         for (key in keys) {
-            if (key.hitRect.contains(clampedX, clampedY)) return key
+            if (key.hitRect.contains(clampedX, clampedY)) {
+                hit = key
+                break
+            }
         }
-        return null
+        if (hit != null) {
+            // Smooth inter-key gap attribution inside letter rows: when tapping the visual gap
+            // outside visualRect between adjacent letters on the same row, resolve to nearest center.
+            if (page == KeyboardPage.LETTERS && hit.row in 0..2 && hit.isChar && !hit.visualRect.contains(clampedX, clampedY)) {
+                var best = hit
+                var bestDist = abs(hit.visualRect.centerX() - clampedX)
+                for (k in keys) {
+                    if (k.row == hit.row && k.isChar) {
+                        val d = abs(k.visualRect.centerX() - clampedX)
+                        if (d < bestDist) {
+                            bestDist = d
+                            best = k
+                        }
+                    }
+                }
+                return best
+            }
+            return hit
+        }
+        // Same-row nearest-key fallback within the active span so seam taps never drop.
+        val rowH = ((height - keyboard.bodyBottomPad).coerceAtLeast(1)).toFloat() / 4f
+        val rowIdx = (clampedY / rowH).toInt().coerceIn(0, 3)
+        return keys.filter { it.row == rowIdx }
+            .minByOrNull { abs(it.hitRect.centerX() - clampedX) }
+    }
+
+    private fun shouldSuppressFastTypingSwitch(key: KeySpec, x: Float, y: Float, nowMs: Long): Boolean {
+        val isSwitch = key.kind == KeyKind.LANG_TOGGLE ||
+            (page == KeyboardPage.LETTERS && (key.kind == KeyKind.PAGE_NUMBERS || key.kind == KeyKind.PAGE_SYMBOLS))
+        if (!isSwitch) return false
+        val elapsed = if (lastLetterKeyMs > 0L) nowMs - lastLetterKeyMs else Long.MAX_VALUE
+        if (elapsed !in 0L until 180L) return false
+        val r = key.hitRect
+        if (r.width() <= 0f || r.height() <= 0f) return false
+        val nx = (x - r.left) / r.width()
+        val ny = (y - r.top) / r.height()
+        return if (ime.input.session.composing) {
+            nx < 0.24f || nx > 0.76f || ny < 0.34f
+        } else {
+            nx < 0.18f || nx > 0.82f || ny < 0.24f
+        }
     }
 
     private fun activeCompoundSwipeTrack(key: KeySpec): PointerTrack? {
@@ -1035,12 +1081,15 @@ internal class KeyboardSurface(
                 val y = event.getY(actionIndex)
                 if (trackpadActive) return true // Ignore secondary fingers while gliding cursor
                 val key = hitTest(x, y) ?: return true
+                if (shouldSuppressFastTypingSwitch(key, x, y, SystemClock.uptimeMillis())) {
+                    return true
+                }
 
                 // Two-finger Rollover: immediately commit any other held char/punct/space key so fast thumb alternation never drops keys!
                 if (activePointers.isNotEmpty()) {
                     for (other in activePointers.values) {
                         val otherKey = other.currentKey
-                        if (!other.committed && otherKey != null &&
+                        if (!other.committed && !other.cancelledByDragOut && otherKey != null &&
                             (otherKey.isChar || otherKey.kind == KeyKind.COMPOUND_PUNCT || otherKey.kind == KeyKind.SPACE)
                         ) {
                             if (other.pointerId == trackpadPointerId) {
@@ -1112,7 +1161,9 @@ internal class KeyboardSurface(
                     }
                     return true
                 }
-                val cancelTop = -keyboard.dpf(36f)
+                val cancelTop = -keyboard.dpf(24f)
+                val cancelBottom = height + keyboard.dpf(16f)
+                val cancelSide = keyboard.dpf(12f)
                 val holdSlop = keyboard.dpf(12f)
                 val density = resources.displayMetrics.density
                 var changed = false
@@ -1124,7 +1175,7 @@ internal class KeyboardSurface(
                     track.lastX = x
                     track.lastY = y
                     track.lastTimeMs = event.eventTime
-                    if (track.committed) continue
+                    if (track.committed || track.cancelledByDragOut) continue
 
                     if (track.startKey.kind == KeyKind.SPACE && pid == trackpadPointerId) {
                         if (hypot((x - track.downX).toDouble(), (y - track.downY).toDouble()) > holdSlop) {
@@ -1142,10 +1193,11 @@ internal class KeyboardSurface(
                         }
                     }
 
-                    // Dragged far above keyboard into TopStrip -> cancel key cleanly
-                    if (y < cancelTop) {
+                    // Dragged outside keyboard bounds -> cancel key cleanly
+                    if (y < cancelTop || y > cancelBottom || x < -cancelSide || x > width + cancelSide) {
                         if (track.currentKey != null) {
                             track.currentKey = null
+                            track.cancelledByDragOut = true
                             keyboard.popupOverlay.dismiss(pid, dwellMs = 0L)
                             changed = true
                         }
@@ -1155,6 +1207,14 @@ internal class KeyboardSurface(
                     // Compound punctuation `[，/。]`: upward swipe flips live between `，` and `。` without retargeting away
                     if (track.startKey.kind == KeyKind.COMPOUND_PUNCT) {
                         val dy = y - track.downY
+                        val dx = abs(x - track.downX)
+                        if (dx > maxOf(keyboard.dpf(56f), track.startKey.hitRect.width() * 1.45f)) {
+                            track.currentKey = null
+                            track.cancelledByDragOut = true
+                            keyboard.popupOverlay.dismiss(pid, dwellMs = 0L)
+                            changed = true
+                            continue
+                        }
                         val swipedUp = IMEKeyboardLayoutSpec.isCompoundSwipeUp(dy, density)
                         if (track.currentKey !== track.startKey || track.compoundSwipedUp != swipedUp) {
                             track.currentKey = track.startKey
@@ -1167,17 +1227,33 @@ internal class KeyboardSurface(
                         continue
                     }
 
-                    // Micro-slide retargeting for character keys
+                    // Character keys: micro-slide retargeting within drag-out threshold; sliding far cancels cleanly!
                     if (track.startKey.isChar) {
+                        val cancelDist = maxOf(keyboard.dpf(58f), track.startKey.hitRect.width() * 1.65f)
+                        val dist = hypot((x - track.downX).toDouble(), (y - track.downY).toDouble())
+                        if (dist > cancelDist) {
+                            track.currentKey = null
+                            track.cancelledByDragOut = true
+                            keyboard.popupOverlay.dismiss(pid, dwellMs = 0L)
+                            changed = true
+                            continue
+                        }
                         val hovered = hitTest(x, y)
-                        if (hovered != null && hovered.isChar && hovered !== track.currentKey) {
-                            track.currentKey = hovered
-                            if (hovered.showsPopup) {
-                                keyboard.mapSurfaceRectToRoot(hovered.visualRect, tmpRect)
-                                keyboard.popupOverlay.show(pid, tmpRect, hovered.label)
-                            } else {
-                                keyboard.popupOverlay.dismiss(pid, dwellMs = 0L)
+                        if (hovered != null && hovered.isChar) {
+                            if (hovered !== track.currentKey) {
+                                track.currentKey = hovered
+                                if (hovered.showsPopup) {
+                                    keyboard.mapSurfaceRectToRoot(hovered.visualRect, tmpRect)
+                                    keyboard.popupOverlay.show(pid, tmpRect, hovered.label)
+                                } else {
+                                    keyboard.popupOverlay.dismiss(pid, dwellMs = 0L)
+                                }
+                                changed = true
                             }
+                        } else if (track.currentKey != null) {
+                            // Never retarget a character press onto a bottom-row switch key.
+                            track.currentKey = null
+                            keyboard.popupOverlay.dismiss(pid, dwellMs = 0L)
                             changed = true
                         }
                     } else if (track.startKey.kind == KeyKind.SPACE) {
@@ -1186,10 +1262,7 @@ internal class KeyboardSurface(
                             track.currentKey = hovered
                             changed = true
                         }
-                    } else if (track.startKey.kind == KeyKind.LANG_TOGGLE ||
-                        track.startKey.kind == KeyKind.ONE_HAND_EXPAND ||
-                        track.startKey.kind == KeyKind.ONE_HAND_FLIP
-                    ) {
+                    } else {
                         val hovered = hitTest(x, y)
                         val target = if (hovered === track.startKey) hovered else null
                         if (target !== track.currentKey) {
@@ -1228,7 +1301,7 @@ internal class KeyboardSurface(
                     } else {
                         keyboard.popupOverlay.dismiss(pointerId, dwellMs = 0L)
                     }
-                    if (!track.committed && key != null && !trackpadActive) {
+                    if (!track.committed && !track.cancelledByDragOut && key != null && !trackpadActive) {
                         commitKey(key, track)
                     }
                 }
@@ -1370,6 +1443,11 @@ internal class KeyboardSurface(
         when (key.kind) {
             KeyKind.CHAR, KeyKind.APOSTROPHE -> {
                 lastSingleSpaceMs = 0L
+                if (page == KeyboardPage.LETTERS && key.kind == KeyKind.CHAR &&
+                    key.value.length == 1 && key.value[0].isLetter()
+                ) {
+                    lastLetterKeyMs = SystemClock.uptimeMillis()
+                }
                 ime.onUserTypingKey()
                 val directShiftedEnglish = page == KeyboardPage.LETTERS &&
                     session.chinese &&

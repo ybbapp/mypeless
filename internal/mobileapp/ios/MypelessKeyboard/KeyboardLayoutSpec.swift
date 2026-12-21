@@ -434,7 +434,7 @@ struct TopStripStateMachine: Equatable, Sendable {
             for slot in TopStripSlot.allCases {
                 guard let obs = observations[slot] else { continue }
                 if active.contains(slot) {
-                    if obs.isHidden || obs.alpha < 0.99 {
+                    if obs.isHidden || (!modeAnimationInFlight && obs.alpha < 0.99) {
                         anomaly = true
                         break
                     }
@@ -544,5 +544,149 @@ enum HostVoiceBridgeSpec {
             $0.name == "start" && ($0.value == "1" || $0.value?.lowercased() == "true")
         }) == true
         return (true, autoStart)
+    }
+}
+
+// MARK: - Candidate Bar Layout & Expand Button Hit-Target Spec
+
+struct CandidateBarLayoutGeometry: Equatable, Sendable {
+    let showExpandButton: Bool
+    let scrollClipFrame: CGRect
+    let expandButtonFrame: CGRect
+    let expandHitRect: CGRect
+}
+
+enum CandidateBarLayoutSpec {
+    static let expandButtonWidth: CGFloat = 44
+    static let expandHitOutsetLeft: CGFloat = 8
+    static let expandHitOutsetRight: CGFloat = 4
+    static let expandHitOutsetVertical: CGFloat = 6
+
+    static func compute(
+        barWidth: CGFloat,
+        barHeight: CGFloat,
+        leftBackWidth: CGFloat,
+        isComposing: Bool,
+        isExpanded: Bool,
+        candidateCount: Int,
+        totalChipWidth: CGFloat
+    ) -> CandidateBarLayoutGeometry {
+        let contentLeftX: CGFloat = leftBackWidth > 0 ? (leftBackWidth + 6) : 0
+        let maxAvailWithoutExpand = max(0, barWidth - contentLeftX)
+        let showExpand = isExpanded || (isComposing && (candidateCount > 4 || (totalChipWidth + 12 > maxAvailWithoutExpand)))
+        let expandW = min(expandButtonWidth, barWidth)
+        let rightEdge = showExpand ? max(contentLeftX, barWidth - expandW) : barWidth
+        let scrollClip = CGRect(x: contentLeftX, y: 0, width: max(0, rightEdge - contentLeftX), height: barHeight)
+        let expandFrame = showExpand
+            ? CGRect(x: barWidth - expandW, y: 0, width: expandW, height: barHeight)
+            : .zero
+        let expandHit = showExpand
+            ? CGRect(
+                x: expandFrame.minX - expandHitOutsetLeft,
+                y: expandFrame.minY - expandHitOutsetVertical,
+                width: expandFrame.width + expandHitOutsetLeft + expandHitOutsetRight,
+                height: expandFrame.height + expandHitOutsetVertical * 2
+            )
+            : .zero
+        return CandidateBarLayoutGeometry(
+            showExpandButton: showExpand,
+            scrollClipFrame: scrollClip,
+            expandButtonFrame: expandFrame,
+            expandHitRect: expandHit
+        )
+    }
+}
+
+// MARK: - Cursor Context Association Extraction Spec
+
+enum ContextAssociationSpec {
+    static func isHanScalar(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        return (0x4E00...0x9FFF).contains(v) ||
+            (0x3400...0x4DBF).contains(v) ||
+            (0xF900...0xFAFF).contains(v) ||
+            (0x20000...0x2FA1F).contains(v)
+    }
+
+    // Extracts up to `maxChars` consecutive Han characters immediately preceding the cursor.
+    // Returns "" when the cursor does not immediately follow a Chinese character.
+    static func extractHanTail(from beforeInput: String?, maxChars: Int = 4) -> String {
+        guard let beforeInput, !beforeInput.isEmpty, maxChars > 0 else { return "" }
+        var chars = [Character]()
+        chars.reserveCapacity(maxChars)
+        for ch in beforeInput.reversed() {
+            guard ch.unicodeScalars.count == 1,
+                  let scalar = ch.unicodeScalars.first,
+                  isHanScalar(scalar) else {
+                break
+            }
+            chars.append(ch)
+            if chars.count >= maxChars { break }
+        }
+        guard !chars.isEmpty else { return "" }
+        return String(chars.reversed())
+    }
+
+    // Returns longest-to-shortest suffix candidates (4/3/2/1 chars) for assoc lookup.
+    static func suffixQueries(from beforeInput: String?, maxChars: Int = 4) -> [String] {
+        let tail = extractHanTail(from: beforeInput, maxChars: maxChars)
+        guard !tail.isEmpty else { return [] }
+        let chars = Array(tail)
+        var out = [String]()
+        out.reserveCapacity(chars.count)
+        for start in 0..<chars.count {
+            out.append(String(chars[start...]))
+        }
+        return out
+    }
+}
+
+// MARK: - Anti-Mistouch Guard & Drag-Out Cancel Spec
+
+enum TypingMistouchSpec {
+    static let fastTypingGuardWindow: TimeInterval = 0.18
+    static let dragOutCancelMinDistance: CGFloat = 58
+    static let dragOutCancelWidthMultiplier: CGFloat = 1.65
+
+    // Protects bottom-row switch keys (中/英, 123) from accidental thumb grazes during fast
+    // continuous letter typing (<180ms since last letter key). Within the guard window, edge/top
+    // grazes are suppressed while deliberate centered taps still pass through.
+    static func shouldSuppressBottomSwitchTap(
+        pointInKey: CGPoint,
+        keyBounds: CGRect,
+        elapsedSinceLastLetter: TimeInterval,
+        composing: Bool
+    ) -> Bool {
+        guard elapsedSinceLastLetter >= 0, elapsedSinceLastLetter < fastTypingGuardWindow else {
+            return false
+        }
+        guard keyBounds.width > 0, keyBounds.height > 0 else { return false }
+        let nx = (pointInKey.x - keyBounds.minX) / keyBounds.width
+        let ny = (pointInKey.y - keyBounds.minY) / keyBounds.height
+        // While actively composing pinyin within 180ms of a letter tap, require a very deliberate
+        // lower-center hit to avoid wiping in-progress pinyin on a stray thumb brush.
+        if composing {
+            return nx < 0.24 || nx > 0.76 || ny < 0.34
+        }
+        // Outside composing but still within fast-typing burst, guard the top & side borders.
+        return nx < 0.18 || nx > 0.82 || ny < 0.24
+    }
+
+    // Cancels a held character key when the finger slides well past micro-adjustment range
+    // so users can abort a mistapped key by sliding off before lifting.
+    static func shouldCancelCharacterByDragOut(
+        startPoint: CGPoint,
+        currentPoint: CGPoint,
+        keyWidth: CGFloat,
+        gridBounds: CGRect
+    ) -> Bool {
+        if currentPoint.y < -24 || currentPoint.y > gridBounds.height + 16 {
+            return true
+        }
+        if currentPoint.x < -12 || currentPoint.x > gridBounds.width + 12 {
+            return true
+        }
+        let threshold = max(dragOutCancelMinDistance, keyWidth * dragOutCancelWidthMultiplier)
+        return hypot(currentPoint.x - startPoint.x, currentPoint.y - startPoint.y) > threshold
     }
 }

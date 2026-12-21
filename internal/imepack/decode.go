@@ -533,8 +533,558 @@ func (d Decoder) Lookup(raw, prev string) []Candidate {
 
 type path struct {
 	Candidate
-	count int
-	back  *path
+	count       int
+	keyStart    int
+	keyEnd      int
+	midShort    bool
+	hasMidShort bool
+	back        *path
+}
+
+var validPinyinSyllables = map[string]bool{
+	"a": true, "ai": true, "an": true, "ang": true, "ao": true,
+	"ba": true, "bai": true, "ban": true, "bang": true, "bao": true, "bei": true, "ben": true, "beng": true, "bi": true, "bian": true, "biao": true, "bie": true, "bin": true, "bing": true, "bo": true, "bu": true,
+	"ca": true, "cai": true, "can": true, "cang": true, "cao": true, "ce": true, "cei": true, "cen": true, "ceng": true, "cha": true, "chai": true, "chan": true, "chang": true, "chao": true, "che": true, "chen": true, "cheng": true, "chi": true, "chong": true, "chou": true, "chu": true, "chua": true, "chuai": true, "chuan": true, "chuang": true, "chui": true, "chun": true, "chuo": true, "ci": true, "cong": true, "cou": true, "cu": true, "cuan": true, "cui": true, "cun": true, "cuo": true,
+	"da": true, "dai": true, "dan": true, "dang": true, "dao": true, "de": true, "dei": true, "den": true, "deng": true, "di": true, "dia": true, "dian": true, "diao": true, "die": true, "ding": true, "diu": true, "dong": true, "dou": true, "du": true, "duan": true, "dui": true, "dun": true, "duo": true,
+	"e": true, "ei": true, "en": true, "eng": true, "er": true,
+	"fa": true, "fan": true, "fang": true, "fei": true, "fen": true, "feng": true, "fiao": true, "fo": true, "fou": true, "fu": true,
+	"ga": true, "gai": true, "gan": true, "gang": true, "gao": true, "ge": true, "gei": true, "gen": true, "geng": true, "gong": true, "gou": true, "gu": true, "gua": true, "guai": true, "guan": true, "guang": true, "gui": true, "gun": true, "guo": true,
+	"ha": true, "hai": true, "han": true, "hang": true, "hao": true, "he": true, "hei": true, "hen": true, "heng": true, "hong": true, "hou": true, "hu": true, "hua": true, "huai": true, "huan": true, "huang": true, "hui": true, "hun": true, "huo": true,
+	"ji": true, "jia": true, "jian": true, "jiang": true, "jiao": true, "jie": true, "jin": true, "jing": true, "jiong": true, "jiu": true, "ju": true, "juan": true, "jue": true, "jun": true,
+	"ka": true, "kai": true, "kan": true, "kang": true, "kao": true, "ke": true, "kei": true, "ken": true, "keng": true, "kong": true, "kou": true, "ku": true, "kua": true, "kuai": true, "kuan": true, "kuang": true, "kui": true, "kun": true, "kuo": true,
+	"la": true, "lai": true, "lan": true, "lang": true, "lao": true, "le": true, "lei": true, "leng": true, "li": true, "lia": true, "lian": true, "liang": true, "liao": true, "lie": true, "lin": true, "ling": true, "liu": true, "lo": true, "long": true, "lou": true, "lu": true, "luan": true, "lue": true, "lun": true, "luo": true, "lv": true, "lve": true,
+	"ma": true, "mai": true, "man": true, "mang": true, "mao": true, "me": true, "mei": true, "men": true, "meng": true, "mi": true, "mian": true, "miao": true, "mie": true, "min": true, "ming": true, "miu": true, "mo": true, "mou": true, "mu": true,
+	"na": true, "nai": true, "nan": true, "nang": true, "nao": true, "ne": true, "nei": true, "nen": true, "neng": true, "ni": true, "nian": true, "niang": true, "niao": true, "nie": true, "nin": true, "ning": true, "niu": true, "nong": true, "nou": true, "nu": true, "nuan": true, "nue": true, "nun": true, "nuo": true, "nv": true, "nve": true,
+	"o": true, "ou": true,
+	"pa": true, "pai": true, "pan": true, "pang": true, "pao": true, "pei": true, "pen": true, "peng": true, "pi": true, "pian": true, "piao": true, "pie": true, "pin": true, "ping": true, "po": true, "pou": true, "pu": true,
+	"qi": true, "qia": true, "qian": true, "qiang": true, "qiao": true, "qie": true, "qin": true, "qing": true, "qiong": true, "qiu": true, "qu": true, "quan": true, "que": true, "qun": true,
+	"ran": true, "rang": true, "rao": true, "re": true, "ren": true, "reng": true, "ri": true, "rong": true, "rou": true, "ru": true, "rua": true, "ruan": true, "rui": true, "run": true, "ruo": true,
+	"sa": true, "sai": true, "san": true, "sang": true, "sao": true, "se": true, "sen": true, "seng": true, "sha": true, "shai": true, "shan": true, "shang": true, "shao": true, "she": true, "shei": true, "shen": true, "sheng": true, "shi": true, "shou": true, "shu": true, "shua": true, "shuai": true, "shuan": true, "shuang": true, "shui": true, "shun": true, "shuo": true, "si": true, "song": true, "sou": true, "su": true, "suan": true, "sui": true, "sun": true, "suo": true,
+	"ta": true, "tai": true, "tan": true, "tang": true, "tao": true, "te": true, "tei": true, "teng": true, "ti": true, "tian": true, "tiao": true, "tie": true, "ting": true, "tong": true, "tou": true, "tu": true, "tuan": true, "tui": true, "tun": true, "tuo": true,
+	"wa": true, "wai": true, "wan": true, "wang": true, "wei": true, "wen": true, "weng": true, "wo": true, "wu": true,
+	"xi": true, "xia": true, "xian": true, "xiang": true, "xiao": true, "xie": true, "xin": true, "xing": true, "xiong": true, "xiu": true, "xu": true, "xuan": true, "xue": true, "xun": true,
+	"ya": true, "yan": true, "yang": true, "yao": true, "ye": true, "yi": true, "yin": true, "ying": true, "yo": true, "yong": true, "you": true, "yu": true, "yuan": true, "yue": true, "yun": true,
+	"za": true, "zai": true, "zan": true, "zang": true, "zao": true, "ze": true, "zei": true, "zen": true, "zeng": true, "zha": true, "zhai": true, "zhan": true, "zhang": true, "zhao": true, "zhe": true, "zhei": true, "zhen": true, "zheng": true, "zhi": true, "zhong": true, "zhou": true, "zhu": true, "zhua": true, "zhuai": true, "zhuan": true, "zhuang": true, "zhui": true, "zhun": true, "zhuo": true, "zi": true, "zong": true, "zou": true, "zu": true, "zuan": true, "zui": true, "zun": true, "zuo": true,
+}
+
+func pinyinSegmentMetrics(s string) (syllables int, fwdReach int, bwdReach int) {
+	n := len(s)
+	if n == 0 {
+		return 0, 0, 0
+	}
+	const inf = 1 << 20
+	dp := make([]int, n+1)
+	for i := 1; i <= n; i++ {
+		dp[i] = inf
+	}
+	for i := 0; i < n; i++ {
+		if dp[i] >= inf {
+			continue
+		}
+		if i > fwdReach {
+			fwdReach = i
+		}
+		maxL := min(6, n-i)
+		for l := 1; l <= maxL; l++ {
+			if validPinyinSyllables[s[i:i+l]] {
+				if dp[i]+1 < dp[i+l] {
+					dp[i+l] = dp[i] + 1
+				}
+			}
+		}
+	}
+	if dp[n] < inf {
+		return dp[n], n, 0
+	}
+	for i := n; i >= 0; i-- {
+		if dp[i] < inf {
+			fwdReach = i
+			break
+		}
+	}
+	bdp := make([]bool, n+1)
+	bdp[n] = true
+	bwdReach = n
+	for i := n - 1; i >= 0; i-- {
+		maxL := min(6, n-i)
+		for l := 1; l <= maxL; l++ {
+			if bdp[i+l] && validPinyinSyllables[s[i:i+l]] {
+				bdp[i] = true
+				bwdReach = i
+				break
+			}
+		}
+	}
+	return -1, fwdReach, bwdReach
+}
+
+func isQWERTYNeighbor(a, b byte) bool {
+	if a < 'a' || a > 'z' || b < 'a' || b > 'z' {
+		return false
+	}
+	return strings.IndexByte(qwertyNeighbors[a-'a'], b) >= 0
+}
+
+type sentenceVariant struct {
+	key       string
+	penalty   int
+	syllables int
+	phonetic  bool
+}
+
+func generateSentencePhoneticVariants(raw string) []sentenceVariant {
+	n := len(raw)
+	if n < 4 || n > 32 {
+		return nil
+	}
+	var out []sentenceVariant
+	seen := map[string]int{raw: 0}
+	add := func(s string, penalty int) {
+		if len(s) == 0 || len(s) > 36 {
+			return
+		}
+		if prev, ok := seen[s]; ok && prev <= penalty {
+			return
+		}
+		syl, _, _ := pinyinSegmentMetrics(s)
+		if syl <= 0 {
+			return
+		}
+		seen[s] = penalty
+		out = append(out, sentenceVariant{key: s, penalty: penalty, syllables: syl, phonetic: true})
+	}
+
+	// 1. j/q/x/y + v -> u
+	if strings.ContainsRune(raw, 'v') {
+		b := []byte(raw)
+		changed := false
+		for i := 1; i < len(b); i++ {
+			if b[i] == 'v' && (b[i-1] == 'j' || b[i-1] == 'q' || b[i-1] == 'x' || b[i-1] == 'y') {
+				b[i] = 'u'
+				changed = true
+			}
+		}
+		if changed {
+			add(string(b), 160)
+		}
+	}
+
+	// 2. Flat / retroflex initials (z<->zh, c<->ch, s<->sh) across entire sentence
+	for i := 0; i < n; i++ {
+		c := raw[i]
+		if c != 'z' && c != 'c' && c != 's' {
+			continue
+		}
+		if i > 0 {
+			p := raw[i-1]
+			if !isPinyinVowel(p) && p != 'n' && p != 'g' {
+				continue
+			}
+		}
+		if i+1 < n && raw[i+1] == 'h' {
+			add(raw[:i+1]+raw[i+2:], 160)
+		} else if i+1 < n && isPinyinVowel(raw[i+1]) {
+			add(raw[:i+1]+"h"+raw[i+1:], 160)
+		}
+	}
+
+	// 3. Front / back nasals (an<->ang, en<->eng, in<->ing), merged ng+v (yingai->yinggai), in->ian
+	for i := 0; i+1 < n; i++ {
+		if raw[i+1] != 'n' || (raw[i] != 'a' && raw[i] != 'e' && raw[i] != 'i' && raw[i] != 'o') {
+			continue
+		}
+		if i+2 < n && raw[i+2] == 'g' {
+			if i+3 < n && (raw[i+3] == 'a' || raw[i+3] == 'e' || raw[i+3] == 'o' || raw[i+3] == 'u') {
+				add(raw[:i+3]+"g"+raw[i+3:], 160)
+			}
+			if raw[i] != 'o' {
+				add(raw[:i+2]+raw[i+3:], 160)
+			}
+		} else if i+2 == n || !isPinyinVowel(raw[i+2]) {
+			if raw[i] != 'o' {
+				add(raw[:i+2]+"g"+raw[i+2:], 160)
+				if raw[i] == 'i' {
+					add(raw[:i+1]+"an"+raw[i+2:], 192)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func generateWindowTypoVariants(raw string, lo, hi int, maxSyllables int) []sentenceVariant {
+	n := len(raw)
+	if n < 4 || n > 32 {
+		return nil
+	}
+	lo = max(0, lo)
+	hi = min(n, hi)
+	if lo >= hi {
+		return nil
+	}
+	var out []sentenceVariant
+	seen := map[string]int{raw: 0}
+	add := func(s string, penalty int, phonetic bool) {
+		if len(s) == 0 || len(s) > 36 {
+			return
+		}
+		if prev, ok := seen[s]; ok && prev <= penalty {
+			return
+		}
+		syl, _, _ := pinyinSegmentMetrics(s)
+		if syl <= 0 {
+			return
+		}
+		if maxSyllables > 0 && syl > maxSyllables {
+			return
+		}
+		seen[s] = penalty
+		out = append(out, sentenceVariant{key: s, penalty: penalty, syllables: syl, phonetic: phonetic})
+	}
+
+	// 1. Double-tap deduplication (niihaoa->nihaoa, wommendou->womendou)
+	for i := lo; i < hi && i+1 < n; i++ {
+		if raw[i] == raw[i+1] {
+			add(raw[:i]+raw[i+1:], 192, false)
+		}
+	}
+
+	// 2. Adjacent transposition (jintaintianqi->jintiantianqi, womnedou->womendou, kyeima->keyima)
+	for i := lo; i < hi && i+1 < n; i++ {
+		if raw[i] != raw[i+1] {
+			add(raw[:i]+raw[i+1:i+2]+raw[i:i+1]+raw[i+2:], 224, false)
+		}
+	}
+
+	// 3. Fat-finger extra neighbor deletion (jintiaentianqi->jintiantianqi)
+	for i := lo; i < hi; i++ {
+		isDupOrNeighbor := (i > 0 && (raw[i] == raw[i-1] || isQWERTYNeighbor(raw[i], raw[i-1]))) ||
+			(i+1 < n && (raw[i] == raw[i+1] || isQWERTYNeighbor(raw[i], raw[i+1])))
+		if isDupOrNeighbor {
+			add(raw[:i]+raw[i+1:], 240, false)
+		}
+	}
+
+	// 4. Missing vowel / nasal / h insertion (only when input is unsegmentable, or at trailing end).
+	if maxSyllables == 0 {
+		insertChars := []byte{'a', 'e', 'i', 'o', 'u', 'n', 'g', 'h'}
+		for i := lo; i <= hi; i++ {
+			for _, ch := range insertChars {
+				add(raw[:i]+string(ch)+raw[i:], 256, false)
+			}
+		}
+	}
+
+	// 5. QWERTY neighbor substitution (jintizntianqi->jintiantianqi, womemdou->womendou, wokenqu->womenqu)
+	for i := lo; i < hi; i++ {
+		c := raw[i]
+		if c < 'a' || c > 'z' {
+			continue
+		}
+		neighbors := qwertyNeighbors[c-'a']
+		for j := range len(neighbors) {
+			add(raw[:i]+neighbors[j:j+1]+raw[i+1:], 300, false)
+		}
+	}
+	return out
+}
+
+func (d Decoder) viterbiChineseOnly(raw, prev string) *path {
+	n := len(raw)
+	if n == 0 || n > 40 {
+		return nil
+	}
+	packs := make([]*Pack, 0, 2+MaxDomains)
+	if d.Base != nil {
+		packs = append(packs, d.Base)
+	}
+	if d.Personal != nil {
+		packs = append(packs, d.Personal)
+	}
+	for _, p := range d.Domains[:min(len(d.Domains), MaxDomains)] {
+		if p != nil {
+			packs = append(packs, p)
+		}
+	}
+	if len(packs) == 0 {
+		return nil
+	}
+	graph := make([]map[string]*path, n+1)
+	for i := range graph {
+		graph[i] = map[string]*path{}
+	}
+	graph[0][prev] = &path{Candidate: Candidate{Last: prev, BaseID: d.Base.find(prev)}}
+	for i := range n {
+		states := beam(graph[i])
+		if len(states) > 4 {
+			states = states[:4]
+		}
+		if len(states) == 0 {
+			continue
+		}
+		for j := i + 1; j <= n; j++ {
+			key := raw[i:j]
+			hasPrefix := false
+			seen := map[string]bool{}
+			var words []Candidate
+			for _, p := range packs {
+				lo, mid, hi := p.bounds(0, key)
+				if lo < hi {
+					hasPrefix = true
+				}
+				if lo < mid {
+					for _, text := range p.top(0, lo, mid, 6) {
+						if !containsHan(text) || seen[text] {
+							continue
+						}
+						seen[text] = true
+						words = append(words, d.candidate(text, j-i, 0, ""))
+					}
+				}
+			}
+			if !hasPrefix {
+				break
+			}
+			for _, word := range words {
+				for _, s := range states {
+					next := path{Candidate: word, count: s.count + 1, keyStart: i, keyEnd: j, back: s}
+					if next.count > 1 {
+						next.Score -= 768
+						next.Text = ""
+					}
+					next.Consumed = j
+					next.Score += s.Score + d.weight(s.BaseID, word.Text)
+					if old := graph[j][word.Text]; old == nil || order(&next, old) < 0 {
+						copyPath := next
+						graph[j][word.Text] = &copyPath
+					}
+				}
+			}
+		}
+	}
+	bestPaths := beam(graph[n])
+	if len(bestPaths) > 0 && bestPaths[0].count > 0 {
+		return bestPaths[0]
+	}
+	return nil
+}
+
+type repairedSentence struct {
+	candidate Candidate
+	score     int
+	count     int
+	phonetic  bool
+}
+
+func (d Decoder) repairSentence(raw, prev string, bestPath *path, hasPrefixCompletions bool) []repairedSentence {
+	n := len(raw)
+	if n < 4 || n > 32 || strings.ContainsRune(raw, '\'') {
+		return nil
+	}
+	// Do not rewrite active prefix completions while the user is mid-typing a word (e.g. "beij" -> "北京").
+	if hasPrefixCompletions && bestPath != nil && !bestPath.hasMidShort {
+		return nil
+	}
+	syl, fwd, bwd := pinyinSegmentMetrics(raw)
+	broken := bestPath == nil || bestPath.hasMidShort || syl < 0
+
+	var variants []sentenceVariant
+	if broken {
+		lo := max(0, min(fwd, bwd)-3)
+		hi := min(n, max(fwd, bwd)+3)
+		if bestPath != nil && bestPath.hasMidShort {
+			// Also include first midShort segment span in case fwd/bwd differed.
+			for cur := bestPath; cur != nil && cur.count > 0; cur = cur.back {
+				if cur.midShort {
+					lo = min(lo, max(0, cur.keyStart-3))
+					hi = max(hi, min(n, cur.keyEnd+3))
+				}
+			}
+		}
+		variants = append(variants, generateSentencePhoneticVariants(raw)...)
+		variants = append(variants, generateWindowTypoVariants(raw, lo, hi, 0)...)
+		// If 1 edit didn't yield a valid segmentation (e.g., 2 typos in a long sentence),
+		// greedily fix the first broken spot and repair the remaining spot once.
+		if len(variants) == 0 && n >= 8 {
+			bestSeed := ""
+			bestSeedReach := fwd
+			bestSeedPenalty := 0
+			trySeed := func(cand string, pen int) {
+				_, r, _ := pinyinSegmentMetrics(cand)
+				if r > bestSeedReach {
+					bestSeedReach = r
+					bestSeed = cand
+					bestSeedPenalty = pen
+				}
+			}
+			for i := lo; i < hi && i+1 < n; i++ {
+				if raw[i] == raw[i+1] {
+					trySeed(raw[:i]+raw[i+1:], 192)
+				} else {
+					trySeed(raw[:i]+raw[i+1:i+2]+raw[i:i+1]+raw[i+2:], 224)
+				}
+			}
+			for i := lo; i < hi; i++ {
+				c := raw[i]
+				if c >= 'a' && c <= 'z' {
+					neighbors := qwertyNeighbors[c-'a']
+					for j := range len(neighbors) {
+						trySeed(raw[:i]+neighbors[j:j+1]+raw[i+1:], 300)
+					}
+				}
+			}
+			if bestSeed != "" {
+				_, f2, b2 := pinyinSegmentMetrics(bestSeed)
+				lo2 := max(0, min(f2, b2)-3)
+				hi2 := min(len(bestSeed), max(f2, b2)+3)
+				for _, v := range generateSentencePhoneticVariants(bestSeed) {
+					v.penalty += bestSeedPenalty
+					variants = append(variants, v)
+				}
+				for _, v := range generateWindowTypoVariants(bestSeed, lo2, hi2, 0) {
+					v.penalty += bestSeedPenalty
+					variants = append(variants, v)
+				}
+			}
+		}
+	} else if bestPath.count >= 2 {
+		// Sentence segmented into valid syllables but may have a phonetic slip (zhegesihou)
+		// or fragmented single-char segments (jintiaentianqi / wokenqu).
+		variants = append(variants, generateSentencePhoneticVariants(raw)...)
+		weakLo, weakHi := n, 0
+		for cur := bestPath; cur != nil && cur.count > 0; cur = cur.back {
+			if len([]rune(cur.Last)) == 1 {
+				weakLo = min(weakLo, cur.keyStart)
+				weakHi = max(weakHi, cur.keyEnd)
+			}
+		}
+		if weakLo < weakHi && (weakHi-weakLo) <= 10 {
+			variants = append(variants, generateWindowTypoVariants(raw, max(0, weakLo-2), min(n, weakHi+2), syl)...)
+		}
+	}
+
+	if len(variants) == 0 {
+		return nil
+	}
+	// Deduplicate by key keeping lowest penalty, then cap Viterbi evaluations to 8 for <4ms latency.
+	// Favor fewer syllables alongside lower edit penalty so 1-char insertions that add a spurious
+	// syllable (e.g. womemdouqu -> womemodouqu) never starve same-length neighbor fixes (womendouqu).
+	bestByKey := map[string]sentenceVariant{}
+	for _, v := range variants {
+		if old, ok := bestByKey[v.key]; !ok || v.penalty < old.penalty {
+			bestByKey[v.key] = v
+		}
+	}
+	unique := make([]sentenceVariant, 0, len(bestByKey))
+	for _, v := range bestByKey {
+		unique = append(unique, v)
+	}
+	rankKey := func(v sentenceVariant) int {
+		return v.penalty + v.syllables*96
+	}
+	slices.SortFunc(unique, func(a, b sentenceVariant) int {
+		return cmp.Or(rankKey(a)-rankKey(b), a.penalty-b.penalty, strings.Compare(a.key, b.key))
+	})
+	if len(unique) > 8 {
+		unique = unique[:8]
+	}
+
+	resultsByText := map[string]repairedSentence{}
+	var bestBrokenCandidateKey string
+	var bestBrokenCandidatePenalty int
+	var bestBrokenCandidatePath *path
+	for _, v := range unique {
+		p := d.viterbiChineseOnly(v.key, prev)
+		if p == nil || p.count == 0 {
+			continue
+		}
+		text := p.output()
+		if !containsHan(text) || len([]rune(text)) < 2 {
+			continue
+		}
+		adjScore := p.Score - v.penalty
+		if broken && (bestBrokenCandidatePath == nil || adjScore > bestBrokenCandidatePath.Score-bestBrokenCandidatePenalty) {
+			bestBrokenCandidateKey = v.key
+			bestBrokenCandidatePenalty = v.penalty
+			bestBrokenCandidatePath = p
+		}
+		if bestPath != nil && !bestPath.hasMidShort && syl > 0 {
+			// Strict quality gate when original parse was already clean:
+			// only keep if it genuinely reduces word fragmentation and beats original score,
+			// or is a pure phonetic fix with clear score margin.
+			if p.count < bestPath.count {
+				if adjScore <= bestPath.Score {
+					continue
+				}
+			} else if v.phonetic {
+				if adjScore <= bestPath.Score+128 {
+					continue
+				}
+			} else {
+				continue
+			}
+		}
+		cand := Candidate{
+			Text:       text,
+			Last:       p.Last,
+			Consumed:   n,
+			Generation: d.Generation,
+			BaseID:     p.BaseID,
+			PersonalID: p.PersonalID,
+			Score:      adjScore,
+		}
+		if old, ok := resultsByText[text]; !ok || adjScore > old.score {
+			resultsByText[text] = repairedSentence{candidate: cand, score: adjScore, count: p.count, phonetic: v.phonetic}
+		}
+	}
+	// If a broken sentence still has a phonetic slip after fixing its typo (e.g. jintaintianqizenhao),
+	// try up to 2 phonetic refinements on the winning repaired key.
+	if broken && bestBrokenCandidatePath != nil && bestBrokenCandidatePath.count >= 3 {
+		phon := generateSentencePhoneticVariants(bestBrokenCandidateKey)
+		if len(phon) > 2 {
+			phon = phon[:2]
+		}
+		for _, pv := range phon {
+			p := d.viterbiChineseOnly(pv.key, prev)
+			if p == nil || p.count == 0 || p.count >= bestBrokenCandidatePath.count {
+				continue
+			}
+			text := p.output()
+			if !containsHan(text) {
+				continue
+			}
+			adjScore := p.Score - (bestBrokenCandidatePenalty + pv.penalty)
+			if adjScore <= bestBrokenCandidatePath.Score-bestBrokenCandidatePenalty {
+				continue
+			}
+			cand := Candidate{
+				Text:       text,
+				Last:       p.Last,
+				Consumed:   n,
+				Generation: d.Generation,
+				BaseID:     p.BaseID,
+				PersonalID: p.PersonalID,
+				Score:      adjScore,
+			}
+			if old, ok := resultsByText[text]; !ok || adjScore > old.score {
+				resultsByText[text] = repairedSentence{candidate: cand, score: adjScore, count: p.count, phonetic: true}
+			}
+		}
+	}
+	if len(resultsByText) == 0 {
+		return nil
+	}
+	out := make([]repairedSentence, 0, len(resultsByText))
+	for _, r := range resultsByText {
+		out = append(out, r)
+	}
+	slices.SortFunc(out, func(a, b repairedSentence) int {
+		return cmp.Or(b.score-a.score, a.count-b.count, strings.Compare(a.candidate.Text, b.candidate.Text))
+	})
+	if len(out) > 3 {
+		out = out[:3]
+	}
+	return out
 }
 
 // Materialize only winning paths and ties. Other paths keep a backpointer.
@@ -601,9 +1151,19 @@ func (d Decoder) Decode(raw, prev string, limits ...int) []Candidate {
 				longest = j
 			}
 			for _, word := range words {
+				isOneLetterMidShort := word.class == 1 && j-i == 1 && j < len(raw)
+				isMidShort := word.class == 1 && j < len(raw)
 				for _, s := range states {
-					next := path{word, s.count + 1, s}
-					if word.class == 1 && j-i == 1 && j < len(raw) {
+					next := path{
+						Candidate:   word,
+						count:       s.count + 1,
+						keyStart:    i,
+						keyEnd:      j,
+						midShort:    isMidShort,
+						hasMidShort: s.hasMidShort || isMidShort,
+						back:        s,
+					}
+					if isOneLetterMidShort {
 						// Strongly discourage splitting full-pinyin syllables into 1-letter
 						// mid-sentence abbreviations (e.g. zhenhao -> z+he+n+hao).
 						next.Score -= 576
@@ -687,12 +1247,26 @@ func (d Decoder) Decode(raw, prev string, limits ...int) []Candidate {
 	promoteFuzzy := !hasExactZhFull && len(fuzzy) > 0 && (bestPath == nil ||
 		(bestPath.count >= 2 && fuzzy[0].Score > bestPath.Score) ||
 		(bestPath.count == 1 && !containsHan(bestPath.output()) && !hasUpperASCII(bestPath.output()) && fuzzy[0].Score > bestPath.Score))
+
+	var sentenceRepairs []repairedSentence
+	if !hasPinned && !hasExactZhFull && !hasExactBrandedEn && !promoteFuzzy && Letters(raw) && len(raw) >= 4 && len(raw) <= 32 {
+		if bestPath == nil || bestPath.hasMidShort || bestPath.count >= 2 {
+			sentenceRepairs = d.repairSentence(raw, prev, bestPath, len(all) > 0)
+		}
+	}
+	promoteSentenceRepair := len(sentenceRepairs) > 0 && (bestPath == nil || bestPath.hasMidShort || sentenceRepairs[0].score > bestPath.Score)
+
 	if promoteFuzzy {
 		for _, c := range fuzzy {
 			add(c)
 		}
 	}
-	promoteEnComplete := !hasExactZhFull && !promoteFuzzy && len(enComplete) > 0 && hasUpperASCII(enComplete[0].Text) &&
+	if promoteSentenceRepair {
+		for _, r := range sentenceRepairs {
+			add(r.candidate)
+		}
+	}
+	promoteEnComplete := !hasExactZhFull && !promoteFuzzy && !promoteSentenceRepair && len(enComplete) > 0 && hasUpperASCII(enComplete[0].Text) &&
 		(bestPath == nil || (bestPath.count >= 2 && hasASCIILetter(bestPath.output())))
 	if promoteEnComplete {
 		for _, c := range enComplete {
@@ -704,6 +1278,11 @@ func (d Decoder) Decode(raw, prev string, limits ...int) []Candidate {
 		c.Text = bestPath.output()
 		c.Consumed = len(raw)
 		add(c)
+	}
+	if !promoteSentenceRepair && len(sentenceRepairs) > 0 {
+		for _, r := range sentenceRepairs {
+			add(r.candidate)
+		}
 	}
 	if !promoteFuzzy && !hasExactZhFull {
 		for _, c := range fuzzy {
