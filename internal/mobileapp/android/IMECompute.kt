@@ -13,6 +13,40 @@ import java.util.Base64
 import java.util.UUID
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+import kotlin.concurrent.thread
+
+internal class ComputeCancelHandle {
+    @Volatile
+    var cancelled: Boolean = false
+        private set
+
+    @Volatile
+    private var activeConnection: HttpURLConnection? = null
+
+    fun attach(connection: HttpURLConnection) {
+        activeConnection = connection
+        if (cancelled) {
+            runCatching { connection.disconnect() }
+        }
+    }
+
+    fun detach(connection: HttpURLConnection) {
+        if (activeConnection === connection) {
+            activeConnection = null
+        }
+    }
+
+    fun cancel() {
+        cancelled = true
+        val conn = activeConnection
+        activeConnection = null
+        if (conn != null) {
+            thread(isDaemon = true, name = "mypeless-http-cancel") {
+                runCatching { conn.disconnect() }
+            }
+        }
+    }
+}
 
 internal fun readIMEConfig(context: Context): JSONObject? {
     val raw = context.getSharedPreferences("mypeless_ime_config", Context.MODE_PRIVATE)
@@ -85,40 +119,104 @@ internal class ComputeRoute(val name: String, val ip: String, private val port: 
 
     fun discover() {
         val start = System.nanoTime()
-        request("ping", timeout = 2000)
+        requestJson("ping", timeout = 2000)
         latency = (System.nanoTime() - start) / 1_000_000
     }
 
-    fun shared(action: String, session: String = "", delta: ((String) -> Unit)? = null): JSONObject {
+    fun shared(action: String, session: String = ""): JSONObject {
         val query = "action=$action&sessionId=" + Uri.encode(session)
         val timeout = when (action) {
             "stop" -> 90000
             "preview" -> 6000
             else -> 3000
         }
-        return request("shared-dictate?$query", ByteArray(0), timeout, delta)
+        return requestJson("shared-dictate?$query", ByteArray(0), timeout)
     }
 
-    fun dictate(audio: ByteArray, app: String, phone: String, delta: ((String) -> Unit)? = null): String {
-        val format = if (delta == null) "preview-pcm16&preview=1" else "pcm16"
-        val query = "format=$format&scene=auto&appName=" + Uri.encode(app) + "&deviceName=" + Uri.encode(phone)
-        return request("dictate?$query", audio, if (delta == null) 6000 else 90000, delta).getString("finalText")
+    fun sharedStop(
+        session: String,
+        cancelHandle: ComputeCancelHandle? = null,
+        onEvent: (VoiceStreamEvent) -> Unit
+    ): VoiceFinalResult {
+        val query = "action=stop&sessionId=" + Uri.encode(session)
+        return requestStream("shared-dictate?$query", ByteArray(0), 90000, cancelHandle, onEvent)
     }
 
-    fun polish(text: String, app: String, phone: String, delta: (String) -> Unit): String {
+    fun dictatePreview(audio: ByteArray, app: String, phone: String): String {
+        val query = "format=preview-pcm16&preview=1&scene=auto&appName=" + Uri.encode(app) + "&deviceName=" + Uri.encode(phone)
+        val json = requestJson("dictate?$query", audio, 6000)
+        return json.optString("text").ifBlank { json.optString("finalText") }
+    }
+
+    fun dictateStream(
+        audio: ByteArray,
+        app: String,
+        phone: String,
+        cancelHandle: ComputeCancelHandle? = null,
+        onEvent: (VoiceStreamEvent) -> Unit
+    ): VoiceFinalResult {
+        val query = "format=pcm16&scene=auto&appName=" + Uri.encode(app) + "&deviceName=" + Uri.encode(phone)
+        return requestStream("dictate?$query", audio, 90000, cancelHandle, onEvent)
+    }
+
+    fun polishStream(
+        text: String,
+        app: String,
+        phone: String,
+        cancelHandle: ComputeCancelHandle? = null,
+        onEvent: (VoiceStreamEvent) -> Unit
+    ): VoiceFinalResult {
         val body = JSONObject().put("text", text).put("scene", "auto").put("appName", app)
             .put("deviceName", phone).toString().toByteArray()
-        return request("polish", body, 90000, delta).getString("finalText")
+        return requestStream("polish", body, 90000, cancelHandle, onEvent)
     }
 
-    private fun request(path: String, body: ByteArray? = null, timeout: Int,
-                        delta: ((String) -> Unit)? = null): JSONObject {
+    private fun requestJson(path: String, body: ByteArray? = null, timeout: Int): JSONObject {
         verify()
         val http = open(path, timeout)
         try {
             http.setRequestProperty("Authorization", "Bearer $token")
             http.setRequestProperty("X-Mypeless-Device-ID", device)
-            if (delta != null) http.setRequestProperty("Accept", "application/x-ndjson")
+            if (body != null) {
+                http.requestMethod = "POST"
+                http.doOutput = true
+                http.setFixedLengthStreamingMode(body.size)
+                val type = if (path == "polish") "application/json" else "application/octet-stream"
+                http.setRequestProperty("Content-Type", type)
+                http.outputStream.use { it.write(body) }
+            }
+            check(http.responseCode == 200)
+            http.inputStream.bufferedReader().use { reader ->
+                while (true) {
+                    val line = reader.readLine() ?: error("Incomplete response")
+                    if (line.isBlank()) continue
+                    val event = JSONObject(line)
+                    if (event.has("delta") || event.has("phase")) continue
+                    check(event.getBoolean("ok"))
+                    return event
+                }
+            }
+        } finally {
+            http.disconnect()
+        }
+    }
+
+    private fun requestStream(
+        path: String,
+        body: ByteArray? = null,
+        timeout: Int,
+        cancelHandle: ComputeCancelHandle? = null,
+        onEvent: (VoiceStreamEvent) -> Unit
+    ): VoiceFinalResult {
+        check(cancelHandle?.cancelled != true) { "Cancelled" }
+        verify()
+        check(cancelHandle?.cancelled != true) { "Cancelled" }
+        val http = open(path, timeout)
+        cancelHandle?.attach(http)
+        try {
+            http.setRequestProperty("Authorization", "Bearer $token")
+            http.setRequestProperty("X-Mypeless-Device-ID", device)
+            http.setRequestProperty("Accept", "application/x-ndjson")
             if (body != null) {
                 http.requestMethod = "POST"
                 http.doOutput = true
@@ -130,20 +228,44 @@ internal class ComputeRoute(val name: String, val ip: String, private val port: 
             check(http.responseCode == 200)
             http.inputStream.bufferedReader().use { reader ->
                 val partial = StringBuilder()
+                var lastRawText = ""
+                var lastAiModel = ""
                 while (true) {
+                    check(cancelHandle?.cancelled != true) { "Cancelled" }
                     val line = reader.readLine() ?: error("Incomplete response")
                     if (line.isBlank()) continue
-                    val event = JSONObject(line)
-                    if (event.has("delta")) {
-                        partial.append(event.getString("delta"))
-                        delta?.invoke(partial.toString())
-                    } else {
-                        check(event.getBoolean("ok"))
-                        return event
+                    when (val event = VoiceNdjsonParser.parseLine(line)) {
+                        is VoiceStreamEvent.PhaseTranscribing -> {
+                            if (event.rawText.isNotBlank()) lastRawText = event.rawText
+                            onEvent(event)
+                        }
+                        is VoiceStreamEvent.PhasePolishing -> {
+                            if (event.aiModel.isNotBlank()) lastAiModel = event.aiModel
+                            partial.setLength(0)
+                            onEvent(event)
+                        }
+                        is VoiceStreamEvent.Delta -> {
+                            partial.append(event.chunk)
+                            onEvent(event)
+                        }
+                        is VoiceStreamEvent.Completed -> {
+                            check(event.ok) { event.error.ifBlank { "Request failed" } }
+                            val finalText = event.text.ifBlank { partial.toString() }
+                            val finalRaw = event.rawText.ifBlank { lastRawText }
+                            val finalModel = event.aiModel.ifBlank { lastAiModel }
+                            return VoiceFinalResult(
+                                text = finalText,
+                                rawText = finalRaw,
+                                aiModel = finalModel,
+                                polished = event.polished
+                            )
+                        }
+                        VoiceStreamEvent.Ignored -> Unit
                     }
                 }
             }
         } finally {
+            cancelHandle?.detach(http)
             http.disconnect()
         }
     }

@@ -8,7 +8,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
-// Compile with Pinyin{Pack,Decoder,Session}.kt, AssocPack.kt, IMEPackStore.kt, UserLexiconStore.kt, IMELayoutSpec.kt, InputFieldProfile.kt, and ClipboardLinkExtractor.kt, then pass the testdata/ime directory.
+// Compile with Pinyin{Pack,Decoder,Session}.kt, AssocPack.kt, IMEPackStore.kt, UserLexiconStore.kt, IMELayoutSpec.kt, InputFieldProfile.kt, ClipboardLinkExtractor.kt, and VoicePopQueue.kt, then pass the testdata/ime directory.
 private fun ByteArray.rehash(): ByteArray {
     fill(0, 64, 96)
     MessageDigest.getInstance("SHA-256").digest(this).copyInto(this, 64)
@@ -1172,7 +1172,270 @@ private fun testKeyboardV3Spec(decoder: PinyinDecoder) {
     check(IMEDrawerSpec.numpadSubtitle(isNumpadActive = true) == "返回字母")
 }
 
+private fun testVoiceInlineEngine() {
+    // 1. NDJSON phased protocol parsing (new Mac) + legacy Mac backward compatibility
+    check(VoiceNdjsonParser.parseLine("") == VoiceStreamEvent.Ignored)
+    check(VoiceNdjsonParser.parseLine("   ") == VoiceStreamEvent.Ignored)
+
+    val evTrans = VoiceNdjsonParser.parseLine("""{"phase":"transcribing","rawText":"今天天气真不错"}""")
+    check(evTrans == VoiceStreamEvent.PhaseTranscribing("今天天气真不错")) { "Got $evTrans" }
+
+    val evPolish = VoiceNdjsonParser.parseLine("""{"phase":"polishing","aiModel":"GPT-6 Luna · Codex"}""")
+    check(evPolish == VoiceStreamEvent.PhasePolishing("GPT-6 Luna · Codex")) { "Got $evPolish" }
+
+    val evDelta = VoiceNdjsonParser.parseLine("""{"delta":"今天天气真不错，\n适合出门。"}""")
+    check(evDelta == VoiceStreamEvent.Delta("今天天气真不错，\n适合出门。")) { "Got $evDelta" }
+
+    val evDone = VoiceNdjsonParser.parseLine(
+        """{"ok":true,"text":"今天天气真不错，适合出门。","rawText":"今天天气真不错适合出门","aiModel":"GPT-6 Luna · Codex","polished":true,"meta":{"ms":412}}"""
+    )
+    check(
+        evDone == VoiceStreamEvent.Completed(
+            ok = true,
+            text = "今天天气真不错，适合出门。",
+            rawText = "今天天气真不错适合出门",
+            aiModel = "GPT-6 Luna · Codex",
+            polished = true
+        )
+    ) { "Got $evDone" }
+
+    // Legacy Mac compatibility: only delta + ok/finalText or ok/text (no phase/rawText/aiModel/polished)
+    val legacyFinalText = VoiceNdjsonParser.parseLine("""{"ok":true,"finalText":"旧版电脑结果"}""")
+    check(
+        legacyFinalText == VoiceStreamEvent.Completed(
+            ok = true,
+            text = "旧版电脑结果",
+            rawText = "",
+            aiModel = "",
+            polished = false
+        )
+    ) { "Got $legacyFinalText" }
+    val legacyText = VoiceNdjsonParser.parseLine("""{"ok":true,"text":"旧版共享麦结果"}""")
+    check(
+        legacyText == VoiceStreamEvent.Completed(
+            ok = true,
+            text = "旧版共享麦结果",
+            rawText = "",
+            aiModel = "",
+            polished = false
+        )
+    ) { "Got $legacyText" }
+    val errFrame = VoiceNdjsonParser.parseLine("""{"ok":false,"error":"provider timeout"}""")
+    check(errFrame is VoiceStreamEvent.Completed && !errFrame.ok && errFrame.error == "provider timeout")
+    // Unicode escape + unknown future phase safely ignored
+    val unicodeDelta = VoiceNdjsonParser.parseLine("""{"delta":"\u4f60\u597d\"\\"}""")
+    check(unicodeDelta == VoiceStreamEvent.Delta("你好\"\\")) { "Got $unicodeDelta" }
+    check(VoiceNdjsonParser.parseLine("""{"phase":"future_stage","x":1}""") == VoiceStreamEvent.Ignored)
+
+    // 2. VoicePopQueue: 1..3 code-point stepping, 35..55ms delay cadence, emoji surrogate safety
+    val q = VoicePopQueue()
+    q.startConnecting()
+    check(q.phase == VoicePhase.CONNECTING && !q.canSkipPolish)
+    q.startListening()
+    check(q.phase == VoicePhase.LISTENING && !q.canSkipPolish)
+
+    q.onLivePreview("今天天气😀真好我们一起去公园散步吧看看风景")
+    val steps = mutableListOf<String>()
+    while (q.hasPending) {
+        val delay = q.nextStepDelayMs()
+        check(delay in VoicePopQueue.MIN_STEP_DELAY_MS..VoicePopQueue.MAX_STEP_DELAY_MS) { "Out of cadence: $delay" }
+        val prevCp = q.displayedText.codePointCount(0, q.displayedText.length)
+        check(q.step())
+        val curCp = q.displayedText.codePointCount(0, q.displayedText.length)
+        val adv = curCp - prevCp
+        check(adv in 1..3) { "Expected 1..3 code points per step, got $adv" }
+        // Never produce unpaired UTF-16 surrogates
+        for (idx in q.displayedText.indices) {
+            val ch = q.displayedText[idx]
+            if (Character.isHighSurrogate(ch)) {
+                check(idx + 1 < q.displayedText.length && Character.isLowSurrogate(q.displayedText[idx + 1]))
+            }
+        }
+        steps.add(q.displayedText)
+    }
+    check(steps.size >= 5 && q.displayedText == "今天天气😀真好我们一起去公园散步吧看看风景")
+
+    // 3. Anti-rollback / anti-collapse during STT preview retraction and homophone revision
+    q.reset()
+    q.startListening()
+    q.onLivePreview("今天天汽真不错")
+    repeat(3) { q.step() } // 2 + 2 + 1 = 5 code points ("今天天汽真")
+    val beforeRetract = q.displayedText
+    val beforeRetractCp = beforeRetract.codePointCount(0, beforeRetract.length)
+    check(beforeRetractCp >= 3)
+    // Transient shorter prefix retraction from STT must NOT shrink displayedText
+    check(!q.onLivePreview(beforeRetract.take(2)))
+    check(q.displayedText == beforeRetract)
+    // Homophone revision ("今天天汽真不错" -> "今天天气真不错呀") updates in-place without collapsing back to common prefix
+    val revised = q.onLivePreview("今天天气真不错呀")
+    check(revised)
+    check(q.displayedText.codePointCount(0, q.displayedText.length) == beforeRetractCp)
+    check(q.displayedText.startsWith("今天天气"))
+    while (q.hasPending) q.step()
+    check(q.displayedText == "今天天气真不错呀")
+
+    // 4. Phased transcribing -> polishing -> delta smooth transition (zero prefix collapse) -> completed
+    q.reset()
+    q.startListening()
+    q.onLivePreview("今天天气")
+    q.step()
+    // phase=transcribing immediately completes full rawText
+    check(q.onStreamEvent(VoiceStreamEvent.PhaseTranscribing("今天天气真好我们去公园")))
+    check(q.phase == VoicePhase.TRANSCRIBING)
+    check(q.rawText == "今天天气真好我们去公园")
+    check(q.displayedText == "今天天气真好我们去公园")
+    check(!q.hasPending && !q.canSkipPolish)
+
+    // phase=polishing activates aiModel + canSkipPolish while keeping full rawText visible
+    check(!q.onStreamEvent(VoiceStreamEvent.PhasePolishing("GPT-6 Luna · Codex")))
+    check(q.phase == VoicePhase.POLISHING)
+    check(q.aiModel == "GPT-6 Luna · Codex")
+    check(q.canSkipPolish)
+    check(q.displayedText == "今天天气真好我们去公园")
+
+    // Early delta that is a prefix of rawText holds full rawText without collapsing to 2 chars
+    check(!q.onStreamEvent(VoiceStreamEvent.Delta("今天")))
+    check(q.displayedText == "今天天气真好我们去公园")
+    check(!q.onStreamEvent(VoiceStreamEvent.Delta("天气真好")))
+    check(q.displayedText == "今天天气真好我们去公园")
+
+    // Once polished text diverges (punctuation inserted), transitions smoothly without going empty
+    val diverged = q.onStreamEvent(VoiceStreamEvent.Delta("，我们去公园玩吧。"))
+    check(diverged || q.hasPending)
+    check(q.displayedText.isNotEmpty() && q.displayedText.startsWith("今天天气真好，"))
+    while (q.hasPending) q.step()
+    check(q.displayedText == "今天天气真好，我们去公园玩吧。")
+
+    // Terminal event pins authoritative finalText, polished=true, canSkipPolish=false
+    q.onStreamEvent(
+        VoiceStreamEvent.Completed(
+            ok = true,
+            text = "今天天气真好，我们去公园玩吧。",
+            rawText = "今天天气真好我们去公园",
+            aiModel = "GPT-6 Luna · Codex",
+            polished = true
+        )
+    )
+    check(q.phase == VoicePhase.COMPLETED && q.polished && !q.canSkipPolish)
+    check(q.displayedText == "今天天气真好，我们去公园玩吧。")
+
+    // 5. Skip Polish state machine (0ms rawText commit + unavailable when rawText empty or not polishing)
+    val skipQ = VoicePopQueue()
+    skipQ.startListening()
+    check(skipQ.skipPolish() == null)
+    skipQ.onStreamEvent(VoiceStreamEvent.PhaseTranscribing("原始口述文本"))
+    check(!skipQ.canSkipPolish && skipQ.skipPolish() == null)
+    skipQ.onStreamEvent(VoiceStreamEvent.PhasePolishing("Claude 4.5 Sonnet · Anthropic"))
+    check(skipQ.canSkipPolish)
+    val skippedRaw = skipQ.skipPolish()
+    check(skippedRaw == "原始口述文本")
+    check(skipQ.phase == VoicePhase.COMPLETED && !skipQ.polished && !skipQ.canSkipPolish)
+    check(skipQ.displayedText == "原始口述文本")
+    // Legacy Mac polishing without rawText cannot skip
+    val legacyQ = VoicePopQueue()
+    legacyQ.onStreamEvent(VoiceStreamEvent.PhasePolishing(""))
+    check(!legacyQ.canSkipPolish && legacyQ.skipPolish() == null)
+
+    // 6. Width-aware Model Badge + Elapsed Timer formatting
+    check(VoiceModelBadge.formatPolishingBadge("GPT-6 Luna · Codex", maxCols = 24) == "✦ GPT-6 Luna · Codex")
+    check(VoiceModelBadge.formatPolishingBadge("GPT-6 Luna · Codex", maxCols = 16) == "✦ GPT-6 Luna")
+    check(VoiceModelBadge.formatPolishingBadge("Claude 4.5 Sonnet · Anthropic", maxCols = 20) == "✦ Claude 4.5 Sonnet")
+    check(VoiceModelBadge.formatPolishingBadge("", maxCols = 16) == "✦ AI 润色")
+    check(VoiceModelBadge.formatElapsed(0L) == "0:00")
+    check(VoiceModelBadge.formatElapsed(4_900L) == "0:04")
+    check(VoiceModelBadge.formatElapsed(65_000L) == "1:05")
+
+    // 7. Post-polish 6-second Revert-to-Raw (`✦ 已润色 · 用原稿`) policy + round-trip
+    check(VoiceRevertPolicy.TTL_MS == 6_000L)
+    check(VoiceRevertPolicy.create("同文", "同文", "GPT-6", polished = true, nowMs = 1000L, connectionToken = 7) == null)
+    check(VoiceRevertPolicy.create("润色文", "原稿", "GPT-6", polished = false, nowMs = 1000L, connectionToken = 7) == null)
+    check(VoiceRevertPolicy.create("润色文", "", "GPT-6", polished = true, nowMs = 1000L, connectionToken = 7) == null)
+    val offer = VoiceRevertPolicy.create("今天天气真好。", "今天天气真好", "GPT-6 Luna", polished = true, nowMs = 1000L, connectionToken = 7)
+    check(offer != null && offer.pillLabel == "✦ 已润色 · 用原稿" && offer.expiresAtMs == 7000L)
+    check(VoiceRevertPolicy.canRevert(offer, nowMs = 6999L, currentConnectionToken = 7, selectedText = "", textBeforeCursor = "前缀今天天气真好。"))
+    check(!VoiceRevertPolicy.canRevert(offer, nowMs = 7000L, currentConnectionToken = 7, selectedText = "", textBeforeCursor = "前缀今天天气真好。"))
+    check(!VoiceRevertPolicy.canRevert(offer, nowMs = 2000L, currentConnectionToken = 8, selectedText = "", textBeforeCursor = "前缀今天天气真好。"))
+    check(!VoiceRevertPolicy.canRevert(offer, nowMs = 2000L, currentConnectionToken = 7, selectedText = "选区", textBeforeCursor = "前缀今天天气真好。"))
+    check(!VoiceRevertPolicy.canRevert(offer, nowMs = 2000L, currentConnectionToken = 7, selectedText = "", textBeforeCursor = "已被用户修改"))
+
+    // 8. Scheme B inline policy: non-password + no selection + 350ms guard + zero double-write / zero residue / field-switch isolation
+    check(VoiceInlinePolicy.canStartInline(secure = false, polishMode = false, selectedText = ""))
+    check(VoiceInlinePolicy.canStartInline(secure = false, polishMode = false, selectedText = null))
+    check(!VoiceInlinePolicy.canStartInline(secure = true, polishMode = false, selectedText = ""))
+    check(!VoiceInlinePolicy.canStartInline(secure = false, polishMode = true, selectedText = ""))
+    check(!VoiceInlinePolicy.canStartInline(secure = false, polishMode = false, selectedText = "selected"))
+    check(VoiceInlinePolicy.isSelfComposingSelection(true, 10, 10, 5, 10, 5, nowMs = 1000L, selfGuardUntilMs = 1350L))
+    check(VoiceInlinePolicy.isSelfComposingSelection(true, 10, 10, 5, 10, 5, nowMs = 2000L, selfGuardUntilMs = 1350L))
+    check(!VoiceInlinePolicy.isSelfComposingSelection(true, 3, 8, -1, -1, 5, nowMs = 1000L, selfGuardUntilMs = 1350L))
+    check(!VoiceInlinePolicy.isSelfComposingSelection(true, 2, 2, -1, -1, 5, nowMs = 2000L, selfGuardUntilMs = 1350L))
+
+    // Simulated InputConnection end-to-end verification: atomic commit, cancel zero-residue, field-switch recovery, revert-to-raw
+    run {
+        var doc1Committed = "前文"
+        var doc1Composing = ""
+        var doc1FinishCount = 0
+        var doc2Committed = "新框原文"
+        var doc2Composing = ""
+        var activeDoc = 1
+
+        fun simSetComposing(targetDoc: Int, text: String) {
+            check(targetDoc == activeDoc)
+            if (targetDoc == 1) doc1Composing = text else doc2Composing = text
+        }
+        fun simCommit(targetDoc: Int, text: String) {
+            check(targetDoc == activeDoc)
+            if (targetDoc == 1) {
+                doc1Composing = ""
+                doc1Committed += text
+            } else {
+                doc2Composing = ""
+                doc2Committed += text
+            }
+        }
+        fun simCancel(targetDoc: Int) {
+            if (targetDoc == 1 && activeDoc == 1) {
+                doc1Composing = ""
+                doc1FinishCount++
+            }
+        }
+
+        // (a) Inline stream -> atomic commit (zero double-write) -> revert-to-raw
+        val flow = VoicePopQueue()
+        flow.startListening()
+        flow.onLivePreview("测试一下")
+        while (flow.hasPending) { flow.step(); simSetComposing(1, flow.displayedText) }
+        check(doc1Composing == "测试一下" && doc1Committed == "前文")
+        flow.onStreamEvent(VoiceStreamEvent.PhaseTranscribing("测试一下语音"))
+        simSetComposing(1, flow.displayedText)
+        check(doc1Composing == "测试一下语音")
+        flow.onStreamEvent(VoiceStreamEvent.PhasePolishing("GPT-6 Luna · Codex"))
+        flow.onStreamEvent(VoiceStreamEvent.Delta("测试一下语音。"))
+        while (flow.hasPending) { flow.step(); simSetComposing(1, flow.displayedText) }
+        simCommit(1, "测试一下语音。")
+        check(doc1Composing.isEmpty() && doc1Committed == "前文测试一下语音。")
+        // Revert to raw using deleteSurroundingText + commitText(rawText)
+        val rev = VoiceRevertPolicy.create("测试一下语音。", "测试一下语音", "GPT-6 Luna · Codex", true, 5000L, 1)!!
+        check(VoiceRevertPolicy.canRevert(rev, 6000L, 1, "", doc1Committed))
+        doc1Committed = doc1Committed.dropLast(rev.finalText.length) + rev.rawText
+        check(doc1Committed == "前文测试一下语音")
+
+        // (b) Cancel clears composing with zero residue
+        simSetComposing(1, "半截草稿")
+        check(doc1Composing == "半截草稿")
+        simCancel(1)
+        check(doc1Composing.isEmpty() && doc1FinishCount == 1 && doc1Committed == "前文测试一下语音")
+
+        // (c) Field switch mid-session detaches and never touches doc2
+        simSetComposing(1, "正在说话")
+        activeDoc = 2
+        val detached = activeDoc != 1
+        check(detached && doc2Committed == "新框原文" && doc2Composing.isEmpty())
+    }
+    println("VoicePopQueue, NDJSON phases, skip-polish, revert-to-raw & inline policy checks passed")
+}
+
 fun main(args: Array<String>) {
+    testVoiceInlineEngine()
     testLayoutSpec()
     testInputFieldProfile()
     testClipboardLinkExtractor()

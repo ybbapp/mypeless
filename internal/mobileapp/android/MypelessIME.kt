@@ -2,6 +2,7 @@ package dev.mygo
 
 import android.Manifest
 import android.annotation.TargetApi
+import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
@@ -36,6 +37,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 
@@ -134,6 +136,7 @@ class MypelessIME : InputMethodService() {
 
     private var generation = 0
     private var recording: IMERecording? = null
+    private var voiceCancelHandle: ComputeCancelHandle? = null
     private var busy = false
     private var listening = false
     private var permissionNeeded = false
@@ -143,6 +146,56 @@ class MypelessIME : InputMethodService() {
     private var replace = false
     private var selected = false
     private var activeRoute: ComputeRoute? = null
+
+    // Scheme B inline voice streaming state + post-polish revert offer
+    private val voiceQueue = VoicePopQueue()
+    private var voiceInlineMode = false
+    private var voiceInlineDetached = false
+    private var voiceComposingActive = false
+    private var lastVoiceComposingText = ""
+    private var voiceComposingConnection: InputConnection? = null
+    private var voiceSharedMic = false
+    private var voicePolishMode = false
+    private var voiceDetachReason = ""
+    private var voiceStageStartedAtMs = 0L
+    private var voicePopScheduled = false
+    private var voiceRevertOffer: VoiceRevertOffer? = null
+    private var lastVoicePanelSignature = ""
+    private var voiceMirrorLabel: TextView? = null
+    private var voiceHeroLabel: TextView? = null
+    private var voiceSubLabel: TextView? = null
+
+    private val hasActiveVoiceFlow: Boolean
+        get() = voiceVisible && (listening || busy || result.isNotEmpty())
+
+    private val voicePopRunnable: Runnable = object : Runnable {
+        override fun run() {
+            voicePopScheduled = false
+            if (!voiceVisible || (!busy && !listening)) return
+            if (voiceQueue.step()) {
+                pushVoiceCaptionToEditorOrPanel()
+            }
+            if (voiceQueue.hasPending) {
+                voicePopScheduled = true
+                main.postDelayed(this, voiceQueue.nextStepDelayMs())
+            }
+        }
+    }
+
+    private val voiceTimerRunnable: Runnable = object : Runnable {
+        override fun run() {
+            if (!voiceVisible || (!busy && !listening)) return
+            refreshTopStrip()
+            main.postDelayed(this, 250L)
+        }
+    }
+
+    private val voiceRevertExpiryRunnable = Runnable {
+        if (voiceRevertOffer != null) {
+            voiceRevertOffer = null
+            refreshTopStrip()
+        }
+    }
 
     // Current input field classification (recomputed per EditorInfo, never mutating preferChinese)
     private var currentProfile: InputFieldProfile = InputFieldProfile.classify(0)
@@ -326,14 +379,31 @@ class MypelessIME : InputMethodService() {
         // Switching to a new input field: reset local composing flags only, never pollute the new editor.
         resetComposingTracking()
         clearContextAssociations(clearDismissed = true)
-        clearSession()
+        dismissVoiceRevertOffer(refresh = false)
         inlineSessionId++
         clearInlineSuggestions(refresh = false)
         currentProfile = InputFieldProfile.classify(info.inputType)
         if (currentProfile.secure) {
             clearSensitiveClipCache()
         }
+        val preserveVoice = hasActiveVoiceFlow && !currentProfile.secure
+        if (preserveVoice) {
+            // Safely detach inline composing when field changes so we never write to the new editor.
+            if (!restarting || currentInputConnection !== source) {
+                voiceInlineDetached = true
+                if (voiceDetachReason.isEmpty()) voiceDetachReason = "已切换输入框"
+                voiceComposingActive = false
+                lastVoiceComposingText = ""
+                voiceComposingConnection = null
+                source = null
+            }
+        } else {
+            clearSession()
+        }
         input.start(info, currentProfile)
+        if (preserveVoice) {
+            input.session.beginVoice()
+        }
     }
 
     @TargetApi(Build.VERSION_CODES.R)
@@ -419,6 +489,26 @@ class MypelessIME : InputMethodService() {
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         val now = SystemClock.uptimeMillis()
+
+        // Guard inline voice composing against self-edit selection callbacks (350ms window + span match)
+        if (voiceComposingActive) {
+            val isSelfVoiceGuard = VoiceInlinePolicy.isSelfComposingSelection(
+                composingActive = true,
+                newSelStart = newSelStart,
+                newSelEnd = newSelEnd,
+                candidatesStart = candidatesStart,
+                candidatesEnd = candidatesEnd,
+                lastComposingLength = lastVoiceComposingText.length,
+                nowMs = now,
+                selfGuardUntilMs = selfComposingUntilMs
+            )
+            if (!isSelfVoiceGuard) {
+                val reason = if (newSelStart != newSelEnd) "存在选区冲突" else "光标已移动"
+                detachVoiceInline(reason)
+            }
+            return
+        }
+
         val matchesActiveComposing = composingActive &&
             newSelStart == newSelEnd &&
             candidatesStart >= 0 &&
@@ -434,6 +524,9 @@ class MypelessIME : InputMethodService() {
                 // reset local tracking and composing session without deleting host text.
                 resetComposingTracking()
                 input.cancel(erase = false)
+            }
+            if (voiceRevertOffer != null && now > selfComposingUntilMs) {
+                dismissVoiceRevertOffer(refresh = false)
             }
             input.selection(newSelStart, newSelEnd, candidatesStart, candidatesEnd)
         }
@@ -453,8 +546,18 @@ class MypelessIME : InputMethodService() {
     override fun onFinishInput() {
         clearInlineSuggestions(refresh = false)
         clearComposingText(erase = true)
-        input.finish()
-        clearSession()
+        dismissVoiceRevertOffer(refresh = false)
+        if (hasActiveVoiceFlow) {
+            // Erase unfinished inline draft on the leaving editor before detaching.
+            clearVoiceComposingSpan(erase = true)
+            voiceInlineDetached = true
+            if (voiceDetachReason.isEmpty()) voiceDetachReason = "已切换输入框"
+            source = null
+            input.finish()
+        } else {
+            input.finish()
+            clearSession()
+        }
         super.onFinishInput()
     }
 
@@ -465,7 +568,6 @@ class MypelessIME : InputMethodService() {
         candidateExpanded = false
         drawerVisible = false
         drawerSubPage = DrawerSubPage.GRID
-        voiceVisible = false
         currentProfile = InputFieldProfile.classify(info.inputType)
         oneHandedMode = OneHandedMode.fromPref(prefs.getString("oneHandedMode", null))
         if (restarting || inlineViewsSessionId != inlineSessionId) {
@@ -482,25 +584,54 @@ class MypelessIME : InputMethodService() {
             inspectClipboardForPrompt()
         }
         discover()
-        returnToTyping()
-        refreshContextAssociations()
+        if (hasActiveVoiceFlow && !currentProfile.secure) {
+            voiceVisible = true
+            keyboard.setBodyMode(BodyMode.VOICE)
+            lastVoicePanelSignature = ""
+            renderVoicePanel()
+            refreshTopStrip()
+        } else {
+            voiceVisible = false
+            returnToTyping()
+            refreshContextAssociations()
+        }
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
         scan++
         clearInlineSuggestions(refresh = false)
         clearComposingText(erase = true)
-        input.cancel()
-        clearSession()
+        dismissVoiceRevertOffer(refresh = false)
+        if (finishingInput) {
+            clearVoiceComposingSpan(erase = true)
+            if (listening) {
+                // Privacy: never keep microphone capturing when keyboard is dismissed.
+                clearSession()
+                voiceVisible = false
+            } else if (hasActiveVoiceFlow) {
+                voiceInlineDetached = true
+                if (voiceDetachReason.isEmpty()) voiceDetachReason = "已切换输入框"
+                source = null
+            } else {
+                clearSession()
+                voiceVisible = false
+            }
+        }
+        if (!hasActiveVoiceFlow) {
+            input.cancel()
+            voiceVisible = false
+        }
         candidateExpanded = false
         drawerVisible = false
-        voiceVisible = false
         if (::keyboard.isInitialized) keyboard.stopAllRepeats()
         super.onFinishInputView(finishingInput)
     }
 
     override fun onDestroy() {
         scan++
+        stopVoiceTimers()
+        main.removeCallbacks(voiceRevertExpiryRunnable)
+        voiceRevertOffer = null
         clearInlineSuggestions(refresh = false)
         runCatching { clipboard?.removePrimaryClipChangedListener(clipListener) }
         clearSensitiveClipCache()
@@ -513,10 +644,44 @@ class MypelessIME : InputMethodService() {
         super.onDestroy()
     }
 
+    private fun stopVoiceTimers() {
+        voicePopScheduled = false
+        main.removeCallbacks(voicePopRunnable)
+        main.removeCallbacks(voiceTimerRunnable)
+    }
+
+    private fun startVoiceTimer() {
+        voiceStageStartedAtMs = SystemClock.uptimeMillis()
+        main.removeCallbacks(voiceTimerRunnable)
+        main.postDelayed(voiceTimerRunnable, 250L)
+    }
+
+    private fun scheduleVoicePopIfNeeded() {
+        if (!voicePopScheduled && voiceQueue.hasPending && voiceVisible && (busy || listening)) {
+            voicePopScheduled = true
+            main.postDelayed(voicePopRunnable, voiceQueue.nextStepDelayMs())
+        }
+    }
+
     private fun clearSession() {
         generation++
+        stopVoiceTimers()
         recording?.cancel()
         recording = null
+        voiceCancelHandle?.cancel()
+        voiceCancelHandle = null
+        clearVoiceComposingSpan(erase = true)
+        voiceQueue.reset()
+        voiceInlineMode = false
+        voiceInlineDetached = false
+        voiceSharedMic = false
+        voicePolishMode = false
+        voiceDetachReason = ""
+        voiceStageStartedAtMs = 0L
+        lastVoicePanelSignature = ""
+        voiceMirrorLabel = null
+        voiceHeroLabel = null
+        voiceSubLabel = null
         source = null
         activeRoute = null
         busy = false
@@ -788,6 +953,7 @@ class MypelessIME : InputMethodService() {
         if (active) {
             clearContextAssociations(clearDismissed = false)
             dismissQuickClipboard()
+            dismissVoiceRevertOffer(refresh = false)
             keyboard.topStrip.showTrackpad()
         } else {
             refreshContextAssociations()
@@ -823,7 +989,47 @@ class MypelessIME : InputMethodService() {
 
     // ---- TopStrip / CandidateGrid / Drawer / Voice coordination ----
 
+    internal fun dismissVoiceRevertOffer(refresh: Boolean = true) {
+        main.removeCallbacks(voiceRevertExpiryRunnable)
+        if (voiceRevertOffer != null) {
+            voiceRevertOffer = null
+            if (refresh) refreshTopStrip()
+        }
+    }
+
+    internal fun revertPolishedToRaw() {
+        val offer = voiceRevertOffer ?: return
+        dismissVoiceRevertOffer(refresh = false)
+        val ic = currentInputConnection
+        val now = SystemClock.uptimeMillis()
+        val sel = ic?.let { runCatching { it.getSelectedText(0)?.toString() }.getOrNull() }
+        val beforeText = ic?.let { runCatching { it.getTextBeforeCursor(offer.finalText.length, 0)?.toString() }.getOrNull() }
+        if (ic != null && VoiceRevertPolicy.canRevert(
+                offer = offer,
+                nowMs = now,
+                currentConnectionToken = System.identityHashCode(ic),
+                selectedText = sel,
+                textBeforeCursor = beforeText
+            )
+        ) {
+            selfComposingUntilMs = now + SELF_COMPOSING_GUARD_MS
+            ic.beginBatchEdit()
+            try {
+                if (ic.deleteSurroundingText(offer.finalText.length, 0)) {
+                    if (!ic.commitText(offer.rawText, 1)) {
+                        ic.commitText(offer.finalText, 1)
+                    }
+                }
+            } finally {
+                ic.endBatchEdit()
+            }
+            resetComposingTracking()
+        }
+        refreshTopStrip()
+    }
+
     internal fun onUserTypingKey() {
+        dismissVoiceRevertOffer(refresh = false)
         if (!input.session.composing) {
             preComposeContextTail = lastContextAssocTail.ifEmpty {
                 if (!input.session.secure) {
@@ -843,6 +1049,7 @@ class MypelessIME : InputMethodService() {
     }
 
     internal fun onCandidatePicked(item: Candidate) {
+        dismissVoiceRevertOffer(refresh = false)
         val wasExpanded = candidateExpanded
         val prevContext = input.session.previous.ifEmpty { lastContextAssocTail }
         val inSession = input.session.composing || input.session.allChoices.any { it == item }
@@ -983,6 +1190,7 @@ class MypelessIME : InputMethodService() {
     }
 
     private fun openDrawer(subPage: DrawerSubPage = DrawerSubPage.GRID) {
+        dismissVoiceRevertOffer(refresh = false)
         candidateExpanded = false
         voiceVisible = false
         drawerVisible = true
@@ -1014,6 +1222,10 @@ class MypelessIME : InputMethodService() {
         }
     }
 
+    internal fun cancelVoiceAndReturn() {
+        returnToTyping()
+    }
+
     internal fun returnToTyping() {
         if (input.session.voice) input.cancel()
         clearSession()
@@ -1030,10 +1242,12 @@ class MypelessIME : InputMethodService() {
     }
 
     internal fun triggerVoice() {
+        dismissVoiceRevertOffer(refresh = false)
         submit(polish = false)
     }
 
     internal fun triggerPolish() {
+        dismissVoiceRevertOffer(refresh = false)
         submit(polish = true)
     }
 
@@ -1057,7 +1271,7 @@ class MypelessIME : InputMethodService() {
     private fun syncComposingText() {
         val session = input.session
         val ic = currentInputConnection
-        if (session.composing && !session.secure && !voiceVisible && !input.isBarOnly && ic != null) {
+        if (session.composing && !session.secure && !voiceVisible && !voiceComposingActive && !input.isBarOnly && ic != null) {
             val preedit = session.preview
             if (preedit.isEmpty()) {
                 clearComposingText(erase = true)
@@ -1153,20 +1367,58 @@ class MypelessIME : InputMethodService() {
             return
         }
 
-        // Priority 2: Voice dictation / AI polish
+        // Priority 2: Voice dictation / AI polish (Unified Desktop Capsule strip)
         if (voiceVisible) {
-            val dotColor = when {
-                listening -> keyboard.danger
-                busy -> keyboard.accentText
-                result.isNotEmpty() -> keyboard.statusOnline
+            val phase = voiceQueue.phase
+            val dotColor = when (phase) {
+                VoicePhase.LISTENING -> keyboard.danger
+                VoicePhase.CONNECTING -> keyboard.statusScanning
+                VoicePhase.TRANSCRIBING -> keyboard.accentText
+                VoicePhase.POLISHING -> keyboard.indigo
+                VoicePhase.RECOVERY, VoicePhase.COMPLETED -> keyboard.statusOnline
                 else -> keyboard.statusOffline
             }
+            val canSkip = voiceQueue.canSkipPolish && busy
+            val screenWidthDp = resources.configuration.screenWidthDp
+            val modelMaxCols = when {
+                canSkip && screenWidthDp in 1..389 -> 15
+                canSkip -> 20
+                screenWidthDp in 1..389 -> 20
+                else -> 28
+            }
+            val routeName = (activeRoute ?: target())?.name.orEmpty()
+            val statusLabel = when (phase) {
+                VoicePhase.POLISHING -> VoiceModelBadge.formatPolishingBadge(voiceQueue.aiModel, modelMaxCols)
+                VoicePhase.LISTENING -> when {
+                    voiceSharedMic && routeName.isNotEmpty() -> "共享麦 · $routeName"
+                    routeName.isNotEmpty() -> "录音中 · $routeName"
+                    else -> "录音中"
+                }
+                VoicePhase.TRANSCRIBING -> if (routeName.isNotEmpty()) "识别中 · $routeName" else "识别中…"
+                VoicePhase.CONNECTING -> "连接中…"
+                VoicePhase.RECOVERY -> when {
+                    voicePolishMode -> "润色预览"
+                    voiceDetachReason.isNotEmpty() -> "$voiceDetachReason · 待插入"
+                    else -> "转写完成 · 待插入"
+                }
+                else -> voiceStatusText.ifEmpty { "语音输入" }
+            }
+            val showTimer = (listening || busy) && voiceStageStartedAtMs > 0L &&
+                (phase == VoicePhase.LISTENING || phase == VoicePhase.TRANSCRIBING || phase == VoicePhase.POLISHING)
+            val elapsedText = if (showTimer) {
+                VoiceModelBadge.formatElapsed(SystemClock.uptimeMillis() - voiceStageStartedAtMs)
+            } else {
+                ""
+            }
             keyboard.topStrip.showVoice(
-                statusText = voiceStatusText.ifEmpty { "语音输入" },
+                phase = phase,
+                statusText = statusLabel,
                 dotColor = dotColor,
-                listening = listening,
+                elapsedText = elapsedText,
+                canSkipPolish = canSkip,
                 hostTitle = hostShortTitle(),
                 onStop = { stop() },
+                onSkipPolish = { skipPolish() },
                 onHost = { openDrawer(DrawerSubPage.HOSTS) }
             )
             return
@@ -1209,6 +1461,22 @@ class MypelessIME : InputMethodService() {
         // Priority 3c: Android 11+ Inline Autofill strip (Bitwarden / Google / system / SMS OTP)
         if (!drawerVisible && hasInline) {
             keyboard.topStrip.showInlineAutofill(inlineViews, secure = false, statusDotColor = hostStatusColor())
+            return
+        }
+
+        // Priority 3d: 6-second post-polish lightweight revert pill (`✦ 已润色 · 用原稿`)
+        val activeRevert = voiceRevertOffer?.takeUnless { it.isExpired(SystemClock.uptimeMillis()) }
+        if (voiceRevertOffer != null && activeRevert == null) {
+            voiceRevertOffer = null
+        }
+        if (!drawerVisible && activeRevert != null) {
+            keyboard.topStrip.showIdle(
+                statusDotColor = hostStatusColor(),
+                clipLabel = null,
+                clipExtractedUrl = null,
+                canPolish = false,
+                revertLabel = activeRevert.pillLabel
+            )
             return
         }
 
@@ -1709,67 +1977,293 @@ class MypelessIME : InputMethodService() {
         }
     }
 
-    // ---- Voice dictation & AI polish panel (occupies fixed bodyHeight, zero jump) ----
+    // ---- Scheme B Inline Voice Caption + Unified Recovery Bar (occupies fixed bodyHeight, zero jump) ----
+
+    private fun clearVoiceComposingSpan(erase: Boolean) {
+        if (!voiceComposingActive) {
+            lastVoiceComposingText = ""
+            voiceComposingConnection = null
+            return
+        }
+        val targetConn = voiceComposingConnection
+        voiceComposingActive = false
+        lastVoiceComposingText = ""
+        voiceComposingConnection = null
+        if (!erase) return
+        val ic = currentInputConnection
+        if (ic != null && ic === targetConn) {
+            selfComposingUntilMs = SystemClock.uptimeMillis() + SELF_COMPOSING_GUARD_MS
+            runCatching {
+                ic.setComposingText("", 1)
+                ic.finishComposingText()
+            }
+        }
+    }
+
+    private fun detachVoiceInline(reason: String) {
+        if (voiceInlineDetached) return
+        voiceInlineDetached = true
+        voiceDetachReason = reason
+        voiceComposingActive = false
+        lastVoiceComposingText = ""
+        voiceComposingConnection = null
+        source = null
+        lastVoicePanelSignature = ""
+        if (voiceVisible) {
+            renderVoicePanel()
+            refreshTopStrip()
+        }
+    }
+
+    private fun pushVoiceCaptionToEditorOrPanel() {
+        val text = voiceQueue.displayedText
+        if (voiceInlineMode && !voiceInlineDetached && !voicePolishMode) {
+            val ic = currentInputConnection
+            val hasSelectionConflict = ic != null &&
+                !runCatching { ic.getSelectedText(0) }.getOrNull().isNullOrEmpty()
+            if (ic == null || ic !== source || currentProfile.secure || hasSelectionConflict) {
+                detachVoiceInline(if (hasSelectionConflict) "存在选区冲突" else "已切换输入框")
+                showVoicePreviewText(text)
+                return
+            }
+            if (text.isNotEmpty() && (!voiceComposingActive || lastVoiceComposingText != text || voiceComposingConnection !== ic)) {
+                selfComposingUntilMs = SystemClock.uptimeMillis() + SELF_COMPOSING_GUARD_MS
+                val applied = runCatching { ic.setComposingText(text, 1) }.getOrDefault(false)
+                if (applied) {
+                    voiceComposingActive = true
+                    lastVoiceComposingText = text
+                    voiceComposingConnection = ic
+                } else {
+                    detachVoiceInline("当前应用不支持内联字幕")
+                    showVoicePreviewText(text)
+                    return
+                }
+            }
+            updateInlineStageLabels()
+        } else {
+            showVoicePreviewText(text)
+        }
+    }
+
+    private fun updateInlineStageLabels() {
+        val hero = voiceHeroLabel
+        val sub = voiceSubLabel
+        val mirror = voiceMirrorLabel
+        if (hero == null || sub == null) return
+        val phase = voiceQueue.phase
+        val routeName = (activeRoute ?: target())?.name.orEmpty()
+        hero.text = when (phase) {
+            VoicePhase.CONNECTING -> "正在连接麦克风…"
+            VoicePhase.LISTENING -> if (voiceSharedMic) "共享麦克风 · 正在聆听" else "正在聆听 · 请说话"
+            VoicePhase.TRANSCRIBING -> "语音识别完成，整理中…"
+            VoicePhase.POLISHING -> VoiceModelBadge.formatPolishingBadge(voiceQueue.aiModel, 28)
+            else -> voiceStatusText.ifEmpty { "语音输入" }
+        }
+        hero.setTextColor(if (phase == VoicePhase.POLISHING) keyboard.indigoInk else keyboard.ink)
+        sub.text = when (phase) {
+            VoicePhase.LISTENING -> "字幕逐字实时写入上方输入框" + if (routeName.isNotEmpty()) " · $routeName" else ""
+            VoicePhase.TRANSCRIBING -> "完整原稿已写入输入框"
+            VoicePhase.POLISHING -> if (voiceQueue.canSkipPolish) "润色文本正平滑过渡 · 可随时跳过润色" else "正在流式润色…"
+            else -> routeName
+        }
+        if (mirror != null) {
+            val caption = voiceQueue.displayedText
+            mirror.text = if (caption.isNotEmpty()) caption else "请直接说话，文字将实时出现在输入框中"
+            mirror.setTextColor(if (caption.isNotEmpty()) keyboard.secondaryInk else keyboard.statusOffline)
+        }
+    }
 
     private fun showVoicePreviewText(text: String) {
         if (!::preview.isInitialized) return
-        preview.text = text
-        preview.setTextColor(if (text == "请说话…") keyboard.secondaryInk else keyboard.ink)
+        val display = if (text.isEmpty() && listening) "请说话…" else text
+        preview.text = display
+        preview.setTextColor(if (display == "请说话…") keyboard.secondaryInk else keyboard.ink)
         val view = scroll
         view.post { view.fullScroll(View.FOCUS_DOWN) }
     }
 
-    private fun voice(message: String, text: String = result) {
+    private fun renderVoicePanel() {
+        if (!::keyboard.isInitialized) return
         drawerVisible = false
         candidateExpanded = false
         voiceVisible = true
-        voiceStatusText = message
         keyboard.setBodyMode(BodyMode.VOICE)
-        refreshTopStrip()
+
+        val phase = voiceQueue.phase
+        val isActiveInline = voiceInlineMode && !voiceInlineDetached && !voicePolishMode &&
+            (listening || busy) && !permissionNeeded
+        val isRecovery = !listening && !busy && !permissionNeeded && result.isNotEmpty()
+        val sig = "$isActiveInline|$isRecovery|$listening|$busy|$permissionNeeded|${voiceQueue.canSkipPolish}|$replace|$voicePolishMode|${phase.name}"
+        if (sig == lastVoicePanelSignature) {
+            if (isActiveInline) updateInlineStageLabels() else showVoicePreviewText(result.ifEmpty { voiceQueue.displayedText })
+            refreshTopStrip()
+            return
+        }
+        lastVoicePanelSignature = sig
+
         with(keyboard) {
             voicePanel.removeAllViews()
-            preview = label("").apply {
-                gravity = Gravity.START
-                textSize = 15.5f
-                setLineSpacing(0f, 1.25f)
-                setPadding(dp(12), dp(10), dp(12), dp(10))
-            }
-            scroll = ScrollView(context).apply {
-                isFillViewport = true
-                background = cardDrawable(radiusDp = 12)
-                addView(preview)
-            }
-            voicePanel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f).apply {
-                setMargins(dp(2), dp(2), dp(2), dp(6))
-            })
-            showVoicePreviewText(text)
-            val buttons = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            voicePanel.addView(buttons, LinearLayout.LayoutParams(-1, dp(if (landscape) 40 else 48)))
-            panelButton(buttons, "放弃") { returnToTyping() }
-            when {
-                permissionNeeded -> panelButton(buttons, "麦克风设置", 2f, highlighted = true) {
-                    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
-                    runCatching { startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-                        .onFailure { voice("请打开系统设置 → 应用 → Mypeless → 权限") }
+            voiceHeroLabel = null
+            voiceSubLabel = null
+            voiceMirrorLabel = null
+
+            if (isActiveInline) {
+                // Clean, calm stage card while captions stream live inside the target app's input field
+                val stageCard = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER
+                    background = cardDrawable(
+                        fill = cardBg,
+                        border = if (phase == VoicePhase.POLISHING) indigoBorder else cardBorder,
+                        radiusDp = 14
+                    )
+                    setPadding(dp(16), dp(if (landscape) 8 else 14), dp(16), dp(if (landscape) 8 else 14))
                 }
-                listening -> panelButton(buttons, "停止录音", 2f, dangerTone = true) { stop() }
-                busy -> panelButton(buttons, "处理中…", 2f) {}.apply {
-                    isEnabled = false
-                    alpha = 0.45f
+                val hero = label("").apply {
+                    textSize = if (landscape) 14f else 15.5f
+                    typeface = mediumTypeface
+                    setSingleLine()
+                    ellipsize = TextUtils.TruncateAt.END
                 }
-                result.isNotEmpty() -> panelButton(buttons, if (replace) "替换原文" else "插入", 2f, highlighted = true) { insert() }
-                else -> panelButton(buttons, "选择电脑", 2f, highlighted = true) { openDrawer(DrawerSubPage.HOSTS) }
+                val sub = label("").apply {
+                    textSize = if (landscape) 11.5f else 12.5f
+                    setTextColor(secondaryInk)
+                    setSingleLine()
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                val mirror = label("").apply {
+                    textSize = if (landscape) 12f else 13f
+                    setTextColor(secondaryInk)
+                    maxLines = if (landscape) 1 else 2
+                    ellipsize = TextUtils.TruncateAt.START
+                    gravity = Gravity.CENTER
+                }
+                voiceHeroLabel = hero
+                voiceSubLabel = sub
+                voiceMirrorLabel = mirror
+                stageCard.addView(hero, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+                stageCard.addView(sub, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(4)
+                })
+                stageCard.addView(mirror, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(if (landscape) 6 else 10)
+                })
+                voicePanel.addView(stageCard, LinearLayout.LayoutParams(-1, 0, 1f).apply {
+                    setMargins(dp(2), dp(2), dp(2), dp(6))
+                })
+                updateInlineStageLabels()
+
+                val buttons = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                voicePanel.addView(buttons, LinearLayout.LayoutParams(-1, dp(if (landscape) 40 else 48)))
+                panelButton(buttons, "取消", weight = 1f) { cancelVoiceAndReturn() }
+                when {
+                    listening -> panelButton(buttons, "停止说话", weight = 2f, dangerTone = true) { stop() }
+                    voiceQueue.canSkipPolish -> panelButton(buttons, "跳过润色 · 直接上屏", weight = 2f, highlighted = true) { skipPolish() }
+                    else -> panelButton(buttons, if (phase == VoicePhase.POLISHING) "正在润色…" else "正在识别…", weight = 2f) {}.apply {
+                        isEnabled = false
+                        alpha = 0.45f
+                    }
+                }
+            } else {
+                // Recovery / Detached / Standalone Polish / Error preview card + Clean Recovery Bar
+                preview = label("").apply {
+                    gravity = Gravity.START
+                    textSize = if (landscape) 14f else 15f
+                    setLineSpacing(0f, 1.25f)
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                }
+                scroll = ScrollView(context).apply {
+                    isFillViewport = true
+                    background = cardDrawable(radiusDp = 12)
+                    addView(preview)
+                }
+                voicePanel.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f).apply {
+                    setMargins(dp(2), dp(2), dp(2), dp(6))
+                })
+                showVoicePreviewText(result.ifEmpty { voiceQueue.displayedText })
+
+                val buttons = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                voicePanel.addView(buttons, LinearLayout.LayoutParams(-1, dp(if (landscape) 40 else 48)))
+                when {
+                    permissionNeeded -> {
+                        panelButton(buttons, "放弃", weight = 1f) { returnToTyping() }
+                        panelButton(buttons, "麦克风设置", weight = 2f, highlighted = true) {
+                            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+                            runCatching { startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                                .onFailure { voice("请打开系统设置 → 应用 → Mypeless → 权限") }
+                        }
+                    }
+                    listening -> {
+                        panelButton(buttons, "取消", weight = 1f) { cancelVoiceAndReturn() }
+                        panelButton(buttons, "停止录音", weight = 2f, dangerTone = true) { stop() }
+                    }
+                    busy -> {
+                        panelButton(buttons, "取消", weight = 1f) { cancelVoiceAndReturn() }
+                        if (voiceQueue.canSkipPolish) {
+                            panelButton(buttons, "跳过润色", weight = 2f, highlighted = true) { skipPolish() }
+                        } else {
+                            panelButton(buttons, if (phase == VoicePhase.POLISHING) "正在润色…" else "处理中…", weight = 2f) {}.apply {
+                                isEnabled = false
+                                alpha = 0.45f
+                            }
+                        }
+                    }
+                    isRecovery -> {
+                        // Clean Recovery Bar: Primary「插入」(or「替换原文」) + Secondary「复制」+「放弃」
+                        val primaryTitle = if (voicePolishMode && replace) "替换原文" else "插入"
+                        panelButton(buttons, primaryTitle, weight = 1.6f, highlighted = true) { insertRecoveryResult() }
+                        panelButton(buttons, "复制", weight = 1.0f) { copyVoiceResult() }
+                        panelButton(buttons, "放弃", weight = 0.85f) { returnToTyping() }
+                    }
+                    else -> {
+                        panelButton(buttons, "放弃", weight = 1f) { returnToTyping() }
+                        panelButton(buttons, "选择电脑", weight = 2f, highlighted = true) { openDrawer(DrawerSubPage.HOSTS) }
+                    }
+                }
             }
         }
+        refreshTopStrip()
+    }
+
+    private fun voice(message: String, text: String = result) {
+        voiceStatusText = message
+        if (text.isNotEmpty() && result.isEmpty()) {
+            voiceQueue.markRecovery(text)
+        } else if (result.isEmpty() && !busy && !listening) {
+            voiceQueue.markError()
+        }
+        lastVoicePanelSignature = ""
+        renderVoicePanel()
     }
 
     private fun stop() {
         listening = false
         recording?.stop()
-        voice("正在识别…", if (::preview.isInitialized) preview.text.toString() else result)
+        if (voiceQueue.phase == VoicePhase.LISTENING || voiceQueue.phase == VoicePhase.CONNECTING) {
+            voiceQueue.onStreamEvent(VoiceStreamEvent.PhaseTranscribing(""))
+        }
+        voiceStatusText = "正在识别…"
+        lastVoicePanelSignature = ""
+        renderVoicePanel()
+    }
+
+    private fun skipPolish() {
+        val raw = voiceQueue.skipPolish() ?: return
+        generation++
+        stopVoiceTimers()
+        voiceCancelHandle?.cancel()
+        voiceCancelHandle = null
+        recording?.cancel()
+        recording = null
+        busy = false
+        listening = false
+        handleVoiceCompletion(VoiceFinalResult(text = raw, rawText = raw, aiModel = "", polished = false))
     }
 
     private fun password(info: EditorInfo): Boolean =
@@ -1786,55 +2280,124 @@ class MypelessIME : InputMethodService() {
         if (password(editor)) return voice("密码框不支持远程输入")
         val connection = currentInputConnection ?: return
         val route = activeRoute ?: target() ?: return voice("请先选择在线电脑")
+
+        dismissVoiceRevertOffer(refresh = false)
+        val selection = runCatching { connection.getSelectedText(0)?.toString().orEmpty() }.getOrDefault("")
         if (result.isEmpty()) {
             source = connection
-            val selection = connection.getSelectedText(0)?.toString().orEmpty()
             selected = selection.isNotEmpty()
             before = if (selected) selection else connection.getTextBeforeCursor(2048, 0)?.toString().orEmpty()
             replace = polish || selected
             if (polish && before.isBlank()) return voice("请选中文字或把光标放在文字末尾")
         }
+
         val inputText = result.ifEmpty { before }
         val ticket = ++generation
         fun update(block: () -> Unit) {
             main.post { if (generation == ticket) block() }
         }
+
         activeRoute = route
         busy = true
         permissionNeeded = false
-        voice(if (polish) "正在润色…" else "正在连接麦克风…", if (polish) inputText else "")
+        voicePolishMode = polish
+        voiceSharedMic = false
+        voiceDetachReason = ""
+        voiceInlineMode = VoiceInlinePolicy.canStartInline(
+            secure = false,
+            polishMode = polish,
+            selectedText = selection
+        )
+        voiceInlineDetached = !voiceInlineMode
+        if (!voiceInlineMode && !polish && selected) {
+            voiceDetachReason = "存在选区"
+        }
+
+        val cancelHandle = ComputeCancelHandle()
+        voiceCancelHandle = cancelHandle
+
+        if (polish) {
+            voiceQueue.startDirectPolish(inputText)
+        } else {
+            voiceQueue.startConnecting()
+        }
+        startVoiceTimer()
+        lastVoicePanelSignature = ""
+        renderVoicePanel()
+
         val phone = mypelessDeviceName(this)
         val app = editor.packageName.orEmpty()
-        val delta: (String) -> Unit = { partial -> update { showVoicePreviewText(partial) } }
+        val onStreamEvent: (VoiceStreamEvent) -> Unit = { event ->
+            update {
+                val prevPhase = voiceQueue.phase
+                val immediateChanged = voiceQueue.onStreamEvent(event)
+                if (event is VoiceStreamEvent.PhaseTranscribing || event is VoiceStreamEvent.PhasePolishing) {
+                    if (prevPhase != voiceQueue.phase) {
+                        voiceStageStartedAtMs = SystemClock.uptimeMillis()
+                        lastVoicePanelSignature = ""
+                        renderVoicePanel()
+                    } else {
+                        refreshTopStrip()
+                    }
+                }
+                if (immediateChanged) {
+                    pushVoiceCaptionToEditorOrPanel()
+                }
+                scheduleVoicePopIfNeeded()
+            }
+        }
+
         val capture = if (polish) null else IMERecording(
-            route,
-            app,
-            phone,
-            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED,
+            route = route,
+            app = app,
+            phone = phone,
+            canRecord = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED,
+            cancelHandle = cancelHandle,
             started = { shared ->
                 update {
                     listening = true
-                    voice(if (shared) "共享麦克风 · 录音中" else "手机麦克风 · 录音中", "请说话…")
+                    voiceSharedMic = shared
+                    voiceQueue.startListening()
+                    startVoiceTimer()
+                    lastVoicePanelSignature = ""
+                    renderVoicePanel()
                 }
             },
-            preview = { partial -> update { if (listening) showVoicePreviewText(partial) } },
-            finishing = { update { if (listening) stop() } },
-            delta = delta
+            preview = { partial ->
+                update {
+                    if (listening) {
+                        val immediate = voiceQueue.onLivePreview(partial)
+                        if (immediate) pushVoiceCaptionToEditorOrPanel()
+                        scheduleVoicePopIfNeeded()
+                    }
+                }
+            },
+            finishing = {
+                update {
+                    if (listening) stop()
+                }
+            },
+            onEvent = onStreamEvent
         )
         recording = capture
-        thread {
-            val response = runCatching { capture?.run() ?: route.polish(inputText, app, phone, delta) }
+        thread(name = "mypeless-voice-stream") {
+            val response = runCatching {
+                capture?.run() ?: route.polishStream(inputText, app, phone, cancelHandle, onStreamEvent)
+            }
             update {
                 recording = null
+                voiceCancelHandle = null
                 busy = false
                 listening = false
-                val text = response.getOrNull()
-                if (!text.isNullOrBlank()) {
-                    result = text
-                    voice(if (polish) "润色预览" else "转写预览")
+                stopVoiceTimers()
+                val finalRes = response.getOrNull()
+                if (finalRes != null && finalRes.text.isNotBlank()) {
+                    handleVoiceCompletion(finalRes)
                 } else {
+                    clearVoiceComposingSpan(erase = true)
                     permissionNeeded = response.exceptionOrNull() is SecurityException
                     if (result.isEmpty()) activeRoute = null
+                    voiceQueue.markError()
                     voice(
                         when {
                             permissionNeeded -> "请在权限中允许 Mypeless 使用麦克风"
@@ -1847,24 +2410,127 @@ class MypelessIME : InputMethodService() {
         }
     }
 
-    private fun insert() {
-        val connection = currentInputConnection ?: return
-        val selection = connection.getSelectedText(0)?.toString().orEmpty()
-        val matches = if (selected) selection == before else selection.isEmpty() &&
-            connection.getTextBeforeCursor(2048, 0)?.toString().orEmpty() == before
-        if (connection !== source || !matches) return voice("光标或文字已改变，请恢复后重试")
-        connection.beginBatchEdit()
-        try {
-            val delete = replace && !selected
-            if (delete && !connection.deleteSurroundingText(before.length, 0)) return voice("当前应用不支持替换")
-            if (!connection.commitText(result, 1)) {
-                if (delete) connection.commitText(before, 1)
-                return voice("当前应用不支持插入")
+    private fun handleVoiceCompletion(finalRes: VoiceFinalResult) {
+        stopVoiceTimers()
+        val finalText = finalRes.text
+        val rawText = finalRes.rawText.ifBlank { voiceQueue.rawText }
+        val aiModel = finalRes.aiModel.ifBlank { voiceQueue.aiModel }
+        val polished = finalRes.polished
+        voiceQueue.onStreamEvent(
+            VoiceStreamEvent.Completed(
+                ok = true,
+                text = finalText,
+                rawText = rawText,
+                aiModel = aiModel,
+                polished = polished
+            )
+        )
+
+        if (voiceInlineMode && !voiceInlineDetached && !voicePolishMode) {
+            val ic = currentInputConnection
+            val hasSelectionConflict = ic != null &&
+                !runCatching { ic.getSelectedText(0) }.getOrNull().isNullOrEmpty()
+            if (ic != null && ic === source && !currentProfile.secure && !hasSelectionConflict) {
+                selfComposingUntilMs = SystemClock.uptimeMillis() + SELF_COMPOSING_GUARD_MS
+                val committed = runCatching { ic.commitText(finalText, 1) }.getOrDefault(false)
+                if (committed) {
+                    voiceComposingActive = false
+                    lastVoiceComposingText = ""
+                    voiceComposingConnection = null
+                    val offer = VoiceRevertPolicy.create(
+                        finalText = finalText,
+                        rawText = rawText,
+                        aiModel = aiModel,
+                        polished = polished,
+                        nowMs = SystemClock.uptimeMillis(),
+                        connectionToken = System.identityHashCode(ic)
+                    )
+                    returnToTyping()
+                    if (offer != null) {
+                        voiceRevertOffer = offer
+                        main.removeCallbacks(voiceRevertExpiryRunnable)
+                        main.postDelayed(voiceRevertExpiryRunnable, VoiceRevertPolicy.TTL_MS)
+                        refreshTopStrip()
+                    }
+                    return
+                }
             }
-            resetComposingTracking()
-        } finally {
-            connection.endBatchEdit()
+            // Connection changed, selection conflicted, or commit failed: never pollute new box; show recovery bar.
+            clearVoiceComposingSpan(erase = true)
+            voiceInlineDetached = true
+            if (voiceDetachReason.isEmpty()) {
+                voiceDetachReason = if (hasSelectionConflict) "存在选区冲突" else "已切换输入框"
+            }
+        }
+
+        // Detached / Selection-conflict / Direct Polish -> Clean Recovery Bar (插入 + 复制 + 放弃)
+        result = finalText
+        voiceQueue.markRecovery(finalText)
+        lastVoicePanelSignature = ""
+        renderVoicePanel()
+    }
+
+    private fun copyVoiceResult() {
+        val text = result
+        if (text.isNotEmpty()) {
+            runCatching {
+                clipboard?.setPrimaryClip(ClipData.newPlainText("Mypeless", text))
+                // Suppress redundant quick-paste prompt for the text the user just explicitly copied.
+                val desc = clipboard?.primaryClipDescription
+                if (desc != null) {
+                    lastHandledClipKey = clipDescriptionTimestamp(desc)
+                }
+                clearSensitiveClipCache()
+            }
+            Toast.makeText(this, "已复制到剪贴板", Toast.LENGTH_SHORT).show()
         }
         returnToTyping()
+    }
+
+    private fun insertRecoveryResult() {
+        val connection = currentInputConnection ?: return
+        if (currentProfile.secure) return voice("密码框不支持远程输入")
+
+        if (voicePolishMode && replace) {
+            val selection = connection.getSelectedText(0)?.toString().orEmpty()
+            val matches = if (selected) selection == before else selection.isEmpty() &&
+                connection.getTextBeforeCursor(2048, 0)?.toString().orEmpty() == before
+            if (connection !== source || !matches) return voice("光标或文字已改变，可点击复制或重试")
+            connection.beginBatchEdit()
+            try {
+                val delete = !selected
+                if (delete && !connection.deleteSurroundingText(before.length, 0)) return voice("当前应用不支持替换")
+                if (!connection.commitText(result, 1)) {
+                    if (delete) connection.commitText(before, 1)
+                    return voice("当前应用不支持插入")
+                }
+                resetComposingTracking()
+            } finally {
+                connection.endBatchEdit()
+            }
+            returnToTyping()
+            return
+        }
+
+        val now = SystemClock.uptimeMillis()
+        selfComposingUntilMs = now + SELF_COMPOSING_GUARD_MS
+        val committed = runCatching { connection.commitText(result, 1) }.getOrDefault(false)
+        if (!committed) return voice("当前应用不支持插入，可点击复制")
+        val offer = VoiceRevertPolicy.create(
+            finalText = result,
+            rawText = voiceQueue.rawText,
+            aiModel = voiceQueue.aiModel,
+            polished = voiceQueue.polished,
+            nowMs = now,
+            connectionToken = System.identityHashCode(connection)
+        )
+        resetComposingTracking()
+        returnToTyping()
+        if (offer != null) {
+            voiceRevertOffer = offer
+            main.removeCallbacks(voiceRevertExpiryRunnable)
+            main.postDelayed(voiceRevertExpiryRunnable, VoiceRevertPolicy.TTL_MS)
+            refreshTopStrip()
+        }
     }
 }
