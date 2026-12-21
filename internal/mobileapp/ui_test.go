@@ -570,9 +570,15 @@ func TestThemeAndSettings(t *testing.T) {
 	if !view.remote.dark || view.Image().At(15, 200) == before {
 		t.Fatal("no theme change")
 	}
+	if px := view.Image().RGBAAt(10, 10); px.R != 0x09 || px.G != 0x0c || px.B != 0x11 {
+		t.Fatalf("expected Slate dark status bar canvas #090C11, got #%02x%02x%02x", px.R, px.G, px.B)
+	}
 	view.click("浅色")
 	if view.remote.dark {
 		t.Fatal("failed to switch back to light theme")
+	}
+	if px := view.Image().RGBAAt(10, 10); px.R != 0xf2 || px.G != 0xf5 || px.B != 0xf9 {
+		t.Fatalf("expected Slate light status bar canvas #F2F5F9, got #%02x%02x%02x", px.R, px.G, px.B)
 	}
 	view.click("断开连接")
 	view.bounds("扫码配对")

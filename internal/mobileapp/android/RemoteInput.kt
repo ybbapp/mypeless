@@ -3,6 +3,7 @@ package dev.mygo
 import android.Manifest
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
@@ -27,6 +28,7 @@ import android.view.Window
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.webkit.MimeTypeMap
+import androidx.core.view.WindowCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -43,6 +45,8 @@ class RemoteInput : MyGoPlugin {
     private var captureCallback: AudioManager.AudioRecordingCallback? = null
     private var keepAlive = false
     private var askedNotifications = false
+    private var systemBarDark: Boolean? = null
+    private var systemBarColor: Int? = null
 
     private val packQueue = Executors.newSingleThreadExecutor()
     private val domainSyncQueue = Executors.newSingleThreadExecutor()
@@ -202,6 +206,33 @@ class RemoteInput : MyGoPlugin {
         vibrator.vibrate(effect)
     }
 
+    private fun applySystemBarTheme() {
+        val dark = systemBarDark ?: return
+        val color = systemBarColor ?: if (dark) 0xFF090C11.toInt() else 0xFFF2F5F9.toInt()
+        Handler(Looper.getMainLooper()).post {
+            val activity = PluginHost.activity ?: return@post
+            val window = activity.window ?: return@post
+            window.decorView.setBackgroundColor(color)
+            activity.findViewById<View>(android.R.id.content)?.let { content ->
+                content.setBackgroundColor(color)
+                (content as? android.view.ViewGroup)?.getChildAt(0)?.setBackgroundColor(color)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                window.isStatusBarContrastEnforced = false
+                window.isNavigationBarContrastEnforced = false
+            }
+            if (Build.VERSION.SDK_INT < 35) {
+                @Suppress("DEPRECATION")
+                window.statusBarColor = color
+                @Suppress("DEPRECATION")
+                window.navigationBarColor = color
+            }
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            controller.isAppearanceLightStatusBars = !dark
+            controller.isAppearanceLightNavigationBars = !dark
+        }
+    }
+
     override fun call(method: String, args: JSONObject, reply: PluginReply) {
         try {
             when (method) {
@@ -226,6 +257,16 @@ class RemoteInput : MyGoPlugin {
                     val original = window.callback
                     if (original != null && original !is Observer) window.callback = Observer(original)
                     installDropListener(activity, window.decorView)
+                    applySystemBarTheme()
+                }
+                "setSystemBarTheme" -> {
+                    val dark = args.optBoolean("dark")
+                    val bgHex = args.optString("bg")
+                    systemBarDark = dark
+                    systemBarColor = runCatching {
+                        if (bgHex.isNotEmpty()) Color.parseColor(bgHex) else null
+                    }.getOrNull() ?: if (dark) 0xFF090C11.toInt() else 0xFFF2F5F9.toInt()
+                    applySystemBarTheme()
                 }
                 "keepAlive" -> {
                     keepAlive = args.optBoolean("enabled")
