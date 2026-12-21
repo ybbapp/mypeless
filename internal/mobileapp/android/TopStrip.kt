@@ -1,7 +1,16 @@
 package dev.mygo
 
+import android.content.res.ColorStateList
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.drawable.Drawable
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
+import android.graphics.drawable.RippleDrawable
 import android.media.AudioManager
 import android.os.Build
 import android.text.TextUtils
@@ -15,6 +24,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.inline.InlineContentView
+import kotlin.math.roundToInt
 
 /**
  * Single 44dp (38dp landscape) mutually exclusive Top Strip state machine:
@@ -215,6 +225,33 @@ internal class TopStrip(
         }
     }
 
+    private fun clipSegmentRipple(
+        fill: Int,
+        radiiDp: FloatArray,
+        insetLeftDp: Float = 0f,
+        insetTopDp: Float = 1f,
+        insetRightDp: Float = 0f,
+        insetBottomDp: Float = 1f
+    ): Drawable {
+        val radiiPx = FloatArray(8) { i -> keyboard.dpf(radiiDp[i]) }
+        val content = GradientDrawable().apply {
+            cornerRadii = radiiPx
+            setColor(fill)
+        }
+        val mask = GradientDrawable().apply {
+            cornerRadii = radiiPx
+            setColor(Color.WHITE)
+        }
+        val ripple = RippleDrawable(ColorStateList.valueOf(keyboard.rippleNeutral), content, mask)
+        return InsetDrawable(
+            ripple,
+            keyboard.dpf(insetLeftDp).roundToInt(),
+            keyboard.dpf(insetTopDp).roundToInt(),
+            keyboard.dpf(insetRightDp).roundToInt(),
+            keyboard.dpf(insetBottomDp).roundToInt()
+        )
+    }
+
     private val clipTextView = keyboard.label("").apply {
         gravity = Gravity.CENTER_VERTICAL or Gravity.START
         textSize = 12.5f
@@ -222,18 +259,82 @@ internal class TopStrip(
         setTextColor(keyboard.ink)
         setSingleLine()
         ellipsize = TextUtils.TruncateAt.END
-        setPadding(keyboard.dp(10), 0, keyboard.dp(4), 0)
+        background = clipSegmentRipple(
+            fill = Color.TRANSPARENT,
+            radiiDp = floatArrayOf(15f, 15f, 0f, 0f, 0f, 0f, 15f, 15f),
+            insetLeftDp = 1f
+        )
+        setPadding(keyboard.dp(11), 0, keyboard.dp(6), 0)
         setOnClickListener {
             performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             keyboard.playKeySound(AudioManager.FX_KEYPRESS_STANDARD)
             ime.pasteQuickClipboard()
         }
     }
+    private val clipLinkBtn = keyboard.label("仅粘链接").apply {
+        gravity = Gravity.CENTER
+        textSize = 12.5f
+        typeface = keyboard.mediumTypeface
+        setTextColor(keyboard.accentText)
+        setSingleLine()
+        contentDescription = "仅粘贴链接"
+        compoundDrawablePadding = keyboard.dp(5)
+        setCompoundDrawablesRelativeWithIntrinsicBounds(
+            LinkGlyphDrawable(keyboard.accentText, keyboard.dpf(1f)),
+            null,
+            null,
+            null
+        )
+        background = clipSegmentRipple(
+            fill = keyboard.accentSoft,
+            radiiDp = floatArrayOf(15f, 15f, 0f, 0f, 0f, 0f, 15f, 15f),
+            insetLeftDp = 1f
+        )
+        setPadding(keyboard.dp(11), 0, keyboard.dp(10), 0)
+        visibility = GONE
+        setOnClickListener {
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            keyboard.playKeySound(AudioManager.FX_KEYPRESS_STANDARD)
+            ime.pasteQuickClipboardLink()
+        }
+    }
+    private val clipDivider1 = View(ime).apply {
+        setBackgroundColor(keyboard.hairlineColor)
+        visibility = GONE
+    }
+    private val clipOriginalBtn = keyboard.label("原文").apply {
+        gravity = Gravity.CENTER
+        textSize = 12.5f
+        typeface = keyboard.mediumTypeface
+        setTextColor(keyboard.secondaryInk)
+        setSingleLine()
+        contentDescription = "粘贴完整剪贴板原文"
+        background = clipSegmentRipple(
+            fill = Color.TRANSPARENT,
+            radiiDp = FloatArray(8)
+        )
+        setPadding(keyboard.dp(10), 0, keyboard.dp(10), 0)
+        visibility = GONE
+        setOnClickListener {
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            keyboard.playKeySound(AudioManager.FX_KEYPRESS_STANDARD)
+            ime.pasteQuickClipboard()
+        }
+    }
+    private val clipDivider2 = View(ime).apply {
+        setBackgroundColor(keyboard.hairlineColor)
+        visibility = GONE
+    }
     private val clipDismissBtn = ImageView(ime).apply {
         scaleType = ImageView.ScaleType.CENTER
         contentDescription = "忽略剪贴板提示"
         setImageDrawable(CloseXDrawable(keyboard.secondaryInk, keyboard.dpf(1f)))
-        background = keyboard.flatRipple(radiusDp = 12, hInsetDp = 0f, vInsetDp = 0f)
+        setPadding(0, 0, keyboard.dp(2), 0)
+        background = clipSegmentRipple(
+            fill = Color.TRANSPARENT,
+            radiiDp = floatArrayOf(0f, 0f, 15f, 15f, 15f, 15f, 0f, 0f),
+            insetRightDp = 1f
+        )
         setOnClickListener {
             performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
             ime.dismissQuickClipboard()
@@ -243,11 +344,14 @@ internal class TopStrip(
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         background = keyboard.cardDrawable(fill = keyboard.cardBg, border = keyboard.cardBorder, radiusDp = 16)
+        clipToOutline = true
         visibility = GONE
         addView(clipTextView, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
-        addView(clipDismissBtn, LinearLayout.LayoutParams(keyboard.dp(26), keyboard.dp(26)).apply {
-            marginEnd = keyboard.dp(4)
-        })
+        addView(clipLinkBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+        addView(clipDivider1, LinearLayout.LayoutParams(1, keyboard.dp(16)))
+        addView(clipOriginalBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
+        addView(clipDivider2, LinearLayout.LayoutParams(1, keyboard.dp(16)))
+        addView(clipDismissBtn, LinearLayout.LayoutParams(keyboard.dp(30), LayoutParams.MATCH_PARENT))
     }
 
     private val centerSlot = FrameLayout(ime).apply {
@@ -474,6 +578,7 @@ internal class TopStrip(
         drawerOpen: Boolean,
         statusDotColor: Int,
         clipLabel: String?,
+        clipExtractedUrl: String? = null,
         canPolish: Boolean
     ) {
         switchSlot(Slot.IDLE)
@@ -489,7 +594,15 @@ internal class TopStrip(
             }
         }
         if (clipLabel != null && !drawerOpen) {
-            clipTextView.text = clipLabel
+            val isDualLink = !clipExtractedUrl.isNullOrEmpty()
+            clipTextView.visibility = if (isDualLink) GONE else VISIBLE
+            clipLinkBtn.visibility = if (isDualLink) VISIBLE else GONE
+            clipDivider1.visibility = if (isDualLink) VISIBLE else GONE
+            clipOriginalBtn.visibility = if (isDualLink) VISIBLE else GONE
+            clipDivider2.visibility = if (isDualLink) VISIBLE else GONE
+            if (!isDualLink) {
+                clipTextView.text = clipLabel
+            }
             clipCapsule.visibility = VISIBLE
             polishBtn.visibility = GONE
         } else {
@@ -504,5 +617,53 @@ internal class TopStrip(
                 }
             }
         }
+    }
+}
+
+internal class LinkGlyphDrawable(private val baseColor: Int, private val density: Float) :
+    VectorGlyphDrawable((15 * density).roundToInt()) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = baseColor
+        style = Paint.Style.STROKE
+        strokeWidth = 1.55f * density
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val path = Path()
+    private val arc = RectF()
+
+    override fun draw(canvas: Canvas) {
+        paint.color = baseColor
+        paint.alpha = currentAlpha
+        val cx = bounds.exactCenterX()
+        val cy = bounds.exactCenterY()
+        val d = density
+        val r = 2.2f * d
+
+        canvas.save()
+        canvas.rotate(-45f, cx, cy)
+
+        // Left link loop (open on right)
+        path.reset()
+        path.moveTo(cx - 1.4f * d, cy - r)
+        path.lineTo(cx - 3.6f * d, cy - r)
+        arc.set(cx - 3.6f * d - r, cy - r, cx - 3.6f * d + r, cy + r)
+        path.arcTo(arc, -90f, -180f, false)
+        path.lineTo(cx - 1.4f * d, cy + r)
+        canvas.drawPath(path, paint)
+
+        // Right link loop (open on left)
+        path.reset()
+        path.moveTo(cx + 1.4f * d, cy - r)
+        path.lineTo(cx + 3.6f * d, cy - r)
+        arc.set(cx + 3.6f * d - r, cy - r, cx + 3.6f * d + r, cy + r)
+        path.arcTo(arc, -90f, 180f, false)
+        path.lineTo(cx + 1.4f * d, cy + r)
+        canvas.drawPath(path, paint)
+
+        // Center connector bar
+        canvas.drawLine(cx - 2.3f * d, cy, cx + 2.3f * d, cy, paint)
+
+        canvas.restore()
     }
 }

@@ -93,8 +93,10 @@ class MypelessIME : InputMethodService() {
     private var cachedClipKey = 0L
     private var cachedClipTimeMs = 0L
     private var cachedClipText: String? = null
+    private var cachedClipExtractedUrl: String? = null
     private var cachedClipSensitive = false
     private var clipPromptLabel: String? = null
+    private var clipPromptExtractedUrl: String? = null
     private var clipPromptKey = 0L
 
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
@@ -357,8 +359,10 @@ class MypelessIME : InputMethodService() {
 
     private fun clearSensitiveClipCache() {
         cachedClipText = null
+        cachedClipExtractedUrl = null
         cachedClipSensitive = false
         clipPromptLabel = null
+        clipPromptExtractedUrl = null
         clipPromptKey = 0L
     }
 
@@ -379,6 +383,7 @@ class MypelessIME : InputMethodService() {
         val cm = clipboard ?: return
         val desc = runCatching { cm.primaryClipDescription }.getOrNull() ?: run {
             clipPromptLabel = null
+            clipPromptExtractedUrl = null
             return
         }
         val hasTextMime = (0 until desc.mimeTypeCount).any { idx ->
@@ -387,11 +392,13 @@ class MypelessIME : InputMethodService() {
         }
         if (!hasTextMime) {
             clipPromptLabel = null
+            clipPromptExtractedUrl = null
             return
         }
         val key = clipDescriptionTimestamp(desc)
         if (key == 0L || key == lastHandledClipKey) {
             clipPromptLabel = null
+            clipPromptExtractedUrl = null
             return
         }
         val now = System.currentTimeMillis()
@@ -399,6 +406,7 @@ class MypelessIME : InputMethodService() {
         val realTimestamp = if (Build.VERSION.SDK_INT >= 26) desc.timestamp else 0L
         if (realTimestamp > 0L && now - realTimestamp > CLIP_TTL_MS) {
             clipPromptLabel = null
+            clipPromptExtractedUrl = null
             return
         }
 
@@ -407,9 +415,11 @@ class MypelessIME : InputMethodService() {
             cachedClipKey = key
             cachedClipTimeMs = if (realTimestamp > 0L) realTimestamp else now
             cachedClipText = null
+            cachedClipExtractedUrl = null
             cachedClipSensitive = true
             clipPromptKey = key
             clipPromptLabel = "🔒 粘贴敏感内容"
+            clipPromptExtractedUrl = null
             return
         }
 
@@ -418,9 +428,11 @@ class MypelessIME : InputMethodService() {
             if (now - cachedClipTimeMs <= CLIP_TTL_MS) {
                 clipPromptKey = key
                 clipPromptLabel = formatClipSummary(cachedClipText!!)
+                clipPromptExtractedUrl = cachedClipExtractedUrl
                 return
             } else {
                 clipPromptLabel = null
+                clipPromptExtractedUrl = null
                 return
             }
         }
@@ -435,14 +447,20 @@ class MypelessIME : InputMethodService() {
         if (text.isNullOrBlank()) {
             lastHandledClipKey = key
             clipPromptLabel = null
+            clipPromptExtractedUrl = null
             return
         }
+        val extracted = ClipboardLinkExtractor.extract(text)
+        val mixedLinkUrl = if (extracted != null && !extracted.isPureUrl) extracted.url else null
+
         cachedClipKey = key
         cachedClipTimeMs = if (realTimestamp > 0L) realTimestamp else now
         cachedClipText = text
+        cachedClipExtractedUrl = mixedLinkUrl
         cachedClipSensitive = false
         clipPromptKey = key
         clipPromptLabel = formatClipSummary(text)
+        clipPromptExtractedUrl = mixedLinkUrl
     }
 
     private fun formatClipSummary(raw: String): String =
@@ -467,14 +485,40 @@ class MypelessIME : InputMethodService() {
         } else {
             val cached = cachedClipText
             cachedClipText = null
+            cachedClipExtractedUrl = null
             cached
         }
         if (key != 0L) lastHandledClipKey = key
         clipPromptLabel = null
+        clipPromptExtractedUrl = null
         clipPromptKey = 0L
         if (!textToPaste.isNullOrEmpty()) {
             input.settle {
                 currentInputConnection?.commitText(textToPaste, 1)
+                refreshTopStrip()
+            }
+        } else {
+            refreshTopStrip()
+        }
+    }
+
+    internal fun pasteQuickClipboardLink() {
+        val key = clipPromptKey
+        if (input.session.secure || cachedClipSensitive) {
+            clearSensitiveClipCache()
+            refreshTopStrip()
+            return
+        }
+        val urlToPaste = clipPromptExtractedUrl ?: cachedClipExtractedUrl
+        cachedClipText = null
+        cachedClipExtractedUrl = null
+        if (key != 0L) lastHandledClipKey = key
+        clipPromptLabel = null
+        clipPromptExtractedUrl = null
+        clipPromptKey = 0L
+        if (!urlToPaste.isNullOrEmpty()) {
+            input.settle {
+                currentInputConnection?.commitText(urlToPaste, 1)
                 refreshTopStrip()
             }
         } else {
@@ -757,6 +801,7 @@ class MypelessIME : InputMethodService() {
             drawerOpen = drawerVisible,
             statusDotColor = hostStatusColor(),
             clipLabel = clipPromptLabel,
+            clipExtractedUrl = clipPromptExtractedUrl,
             canPolish = canShowInlinePolish()
         )
     }
