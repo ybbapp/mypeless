@@ -499,9 +499,12 @@ struct WatchFaceView: View {
                                 .font(.system(size: 16, weight: .semibold, design: .rounded))
                                 .monospacedDigit()
                                 .foregroundStyle(.white)
-                            Text("正在聆听")
+                            Text(viewModel.livePartialText.isEmpty ? "正在聆听" : viewModel.livePartialText)
                                 .font(.system(size: 12, weight: .regular))
-                                .foregroundStyle(.white.opacity(0.68))
+                                .foregroundStyle(.white.opacity(viewModel.livePartialText.isEmpty ? 0.68 : 0.88))
+                                .lineLimit(1)
+                                .truncationMode(.head)
+                                .padding(.horizontal, 6)
                         }
                     }
                     .frame(maxWidth: .infinity)

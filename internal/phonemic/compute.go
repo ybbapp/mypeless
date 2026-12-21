@@ -17,10 +17,12 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/stt"
@@ -49,6 +51,118 @@ type RemoteInjectBackend interface {
 		req domain.ComputeRequest,
 		inject func(context.Context, string) (domain.InjectionResult, error),
 	) (domain.ComputeResult, domain.RemoteInjectOutcome, error)
+}
+
+// RemoteStreamBackend is an optional ComputeBackend extension that drives the
+// full live desktop dictation pipeline from a streamed PCM16 audio channel.
+type RemoteStreamBackend interface {
+	RunRemoteStream(
+		ctx context.Context,
+		req domain.ComputeRequest,
+		audioFormat domain.AudioFormat,
+		chunks <-chan []byte,
+		onPartial func(string),
+		inject func(context.Context, string) (domain.InjectionResult, error),
+	) (domain.ComputeResult, domain.RemoteInjectOutcome, error)
+}
+
+const (
+	watchDedupTTL            = 2 * time.Minute
+	watchStreamIdleTimeout   = 15 * time.Second
+	watchStreamMaxListenTime = 70 * time.Second
+)
+
+type watchDedupEntry struct {
+	done      chan struct{}
+	result    domain.ComputeResult
+	outcome   domain.RemoteInjectOutcome
+	err       error
+	committed bool
+	expiresAt time.Time
+}
+
+type watchSessionDedup struct {
+	mu      sync.Mutex
+	entries map[string]*watchDedupEntry
+	ttl     time.Duration
+}
+
+func newWatchSessionDedup(ttl time.Duration) *watchSessionDedup {
+	if ttl <= 0 {
+		ttl = watchDedupTTL
+	}
+	return &watchSessionDedup{
+		entries: make(map[string]*watchDedupEntry),
+		ttl:     ttl,
+	}
+}
+
+func (d *watchSessionDedup) pruneLocked(now time.Time) {
+	for id, entry := range d.entries {
+		select {
+		case <-entry.done:
+			if now.After(entry.expiresAt) {
+				delete(d.entries, id)
+			}
+		default:
+		}
+	}
+}
+
+func (d *watchSessionDedup) peekCommitted(sessionID string) (*watchDedupEntry, bool) {
+	if sessionID == "" {
+		return nil, false
+	}
+	now := time.Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.pruneLocked(now)
+	entry, ok := d.entries[sessionID]
+	if !ok {
+		return nil, false
+	}
+	select {
+	case <-entry.done:
+		if entry.committed {
+			return entry, true
+		}
+	default:
+	}
+	return nil, false
+}
+
+func (d *watchSessionDedup) begin(sessionID string) (*watchDedupEntry, bool) {
+	if sessionID == "" {
+		return nil, true
+	}
+	now := time.Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.pruneLocked(now)
+	if existing, ok := d.entries[sessionID]; ok {
+		return existing, false
+	}
+	entry := &watchDedupEntry{done: make(chan struct{})}
+	d.entries[sessionID] = entry
+	return entry, true
+}
+
+func (d *watchSessionDedup) finish(sessionID string, entry *watchDedupEntry, res domain.ComputeResult, outcome domain.RemoteInjectOutcome, err error) {
+	if entry == nil {
+		return
+	}
+	d.mu.Lock()
+	entry.result = res
+	entry.outcome = outcome
+	entry.err = err
+	if err == nil {
+		entry.committed = true
+		entry.expiresAt = time.Now().Add(d.ttl)
+	} else if sessionID != "" && d.entries[sessionID] == entry {
+		delete(d.entries, sessionID)
+	}
+	close(entry.done)
+	d.mu.Unlock()
 }
 
 type computeInjectResponse struct {
@@ -111,6 +225,7 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 	finals := make(chan struct{}, 2)
 	previews := make(chan struct{}, 1)
 	speech := previewTranscriber{engines: stt.NewRegistry(s.secrets)}
+	dedup := newWatchSessionDedup(watchDedupTTL)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		started := time.Now()
 		w.Header().Set("Content-Type", "application/json")
@@ -240,6 +355,10 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 				}
 			}
 			_ = out.Encode(map[string]any{"ok": true})
+			return
+		}
+		if r.URL.Path == "/api/compute/watch-stream" {
+			s.handleWatchStream(room, backend, dedup, w, r, started)
 			return
 		}
 		shared := r.URL.Path == "/api/compute/shared-dictate"
@@ -372,33 +491,56 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			var result domain.ComputeResult
 			var outcome domain.RemoteInjectOutcome
 			var err error
-			if injectBackend, ok := backend.(RemoteInjectBackend); ok {
-				result, outcome, err = injectBackend.RemoteComputeWithInject(ctx, req, s.injectRemoteTextResult)
-			} else {
-				result, err = backend.RemoteCompute(ctx, req)
-				if err == nil && strings.TrimSpace(result.FinalText) == "" {
-					err = domain.ErrNoSpeech
+			runInject := func() (domain.ComputeResult, domain.RemoteInjectOutcome, error) {
+				if injectBackend, ok := backend.(RemoteInjectBackend); ok {
+					return injectBackend.RemoteComputeWithInject(ctx, req, s.injectRemoteTextResult)
 				}
-				if err == nil {
-					injectRes, injectErr := s.injectRemoteTextResult(ctx, result.FinalText)
+				res, runErr := backend.RemoteCompute(ctx, req)
+				if runErr == nil && strings.TrimSpace(res.FinalText) == "" {
+					runErr = domain.ErrNoSpeech
+				}
+				var outOutcome domain.RemoteInjectOutcome
+				if runErr == nil {
+					injectRes, injectErr := s.injectRemoteTextResult(ctx, res.FinalText)
 					if injectErr == nil && (injectRes.Status == domain.OutputFailed || injectRes.Status == domain.OutputPartial) {
 						injectErr = errors.New("text output failed")
 					}
 					switch {
 					case injectErr == nil:
-						outcome.Injected = true
+						outOutcome.Injected = true
 					case errors.Is(injectErr, errRemoteDisabled) || errors.Is(injectErr, domain.ErrPermissionRequired) || errors.Is(injectErr, domain.ErrInvalidConfig):
-						outcome.Err = injectErr
+						outOutcome.Err = injectErr
 					default:
-						outcome.Err = injectErr
+						outOutcome.Err = injectErr
 						if injectRes.Status == domain.OutputCopied {
-							outcome.Copied = true
+							outOutcome.Copied = true
 						} else if !errors.Is(injectErr, domain.ErrSecureField) {
-							outcome.Copied = s.copyRemoteFallback(ctx, result.FinalText)
+							outOutcome.Copied = s.copyRemoteFallback(ctx, res.FinalText)
 						}
 					}
 				}
+				return res, outOutcome, runErr
 			}
+			for {
+				entry, leader := dedup.begin(req.SessionID)
+				if leader {
+					result, outcome, err = runInject()
+					dedup.finish(req.SessionID, entry, result, outcome, err)
+					break
+				}
+				select {
+				case <-entry.done:
+					if entry.committed {
+						result, outcome, err = entry.result, entry.outcome, nil
+						goto injectDone
+					}
+					// Previous attempt did not commit (e.g. cancelled/errored before inject); retry as leader.
+				case <-ctx.Done():
+					err = ctx.Err()
+					goto injectDone
+				}
+			}
+		injectDone:
 			if err != nil {
 				if errors.Is(err, domain.ErrNoSpeech) {
 					failCode(http.StatusUnprocessableEntity, "no_speech")
@@ -679,4 +821,496 @@ func (s *Service) sharedResult(r *http.Request, room *pairing, backend ComputeBa
 		return nil, http.StatusBadGateway
 	}
 	return map[string]any{"ok": true, "text": result.FinalText}, 200
+}
+
+type watchStreamResultMessage struct {
+	Type string `json:"type"`
+	computeInjectResponse
+}
+
+func buildWatchStreamResult(res domain.ComputeResult, outcome domain.RemoteInjectOutcome, err error, started time.Time) watchStreamResultMessage {
+	elapsed := time.Since(started).Milliseconds()
+	if err != nil {
+		code := "stt_failed"
+		switch {
+		case errors.Is(err, domain.ErrNoSpeech):
+			code = "no_speech"
+		case errors.Is(err, context.Canceled):
+			code = "cancelled"
+		case errors.Is(err, errRemoteDisabled), errors.Is(err, domain.ErrPermissionRequired), errors.Is(err, domain.ErrInvalidConfig):
+			_, code = injectErrorResponse(err)
+		}
+		return watchStreamResultMessage{
+			Type: "result",
+			computeInjectResponse: computeInjectResponse{
+				ComputeResult: res,
+				OK:            false,
+				Injected:      false,
+				Copied:        false,
+				Error:         code,
+				ElapsedMS:     elapsed,
+			},
+		}
+	}
+	if outcome.Injected {
+		return watchStreamResultMessage{
+			Type: "result",
+			computeInjectResponse: computeInjectResponse{
+				ComputeResult: res,
+				OK:            true,
+				Injected:      true,
+				Copied:        false,
+				ElapsedMS:     elapsed,
+			},
+		}
+	}
+	if outcome.Copied {
+		return watchStreamResultMessage{
+			Type: "result",
+			computeInjectResponse: computeInjectResponse{
+				ComputeResult: res,
+				OK:            true,
+				Injected:      false,
+				Copied:        true,
+				ElapsedMS:     elapsed,
+			},
+		}
+	}
+	_, code := injectErrorResponse(outcome.Err)
+	return watchStreamResultMessage{
+		Type: "result",
+		computeInjectResponse: computeInjectResponse{
+			ComputeResult: res,
+			OK:            false,
+			Injected:      false,
+			Copied:        false,
+			Error:         code,
+			ElapsedMS:     elapsed,
+		},
+	}
+}
+
+func decodePCMBuffer(data []byte, format domain.AudioFormat) *domain.AudioBuffer {
+	channels := format.Channels
+	rate := format.SampleRate
+	if rate < 8000 || rate > 192000 || channels < 1 || channels > 2 || len(data) == 0 || len(data)%(2*channels) != 0 {
+		return nil
+	}
+	samples := make([]float32, len(data)/2)
+	for i := range samples {
+		samples[i] = float32(int16(binary.LittleEndian.Uint16(data[i*2:]))) / 32768
+	}
+	return &domain.AudioBuffer{
+		Format:   format,
+		Samples:  samples,
+		Duration: time.Duration(len(samples)/channels) * time.Second / time.Duration(rate),
+	}
+}
+
+func (s *Service) handleWatchStream(
+	room *pairing,
+	backend ComputeBackend,
+	dedup *watchSessionDedup,
+	w http.ResponseWriter,
+	r *http.Request,
+	started time.Time,
+) {
+	out := json.NewEncoder(w)
+	fail := func(status int, code string) {
+		w.WriteHeader(status)
+		_ = out.Encode(map[string]any{"ok": false, "error": code})
+	}
+	if r.Method != http.MethodGet {
+		fail(http.StatusMethodNotAllowed, http.StatusText(http.StatusMethodNotAllowed))
+		return
+	}
+	query := r.URL.Query()
+	sampleRate := 16000
+	if raw := strings.TrimSpace(query.Get("sampleRate")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 8000 || v > 192000 {
+			fail(http.StatusBadRequest, http.StatusText(http.StatusBadRequest))
+			return
+		}
+		sampleRate = v
+	}
+	channels := 1
+	if raw := strings.TrimSpace(query.Get("channels")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 || v > 2 {
+			fail(http.StatusBadRequest, http.StatusText(http.StatusBadRequest))
+			return
+		}
+		channels = v
+	}
+	scene := strings.TrimSpace(query.Get("scene"))
+	switch scene {
+	case "", "auto", "chat", "code":
+	default:
+		fail(http.StatusBadRequest, http.StatusText(http.StatusBadRequest))
+		return
+	}
+	skip := strings.TrimSpace(query.Get("skipPolish"))
+	if skip != "" && skip != "true" && skip != "false" {
+		fail(http.StatusBadRequest, http.StatusText(http.StatusBadRequest))
+		return
+	}
+	if _, err := s.checkRemoteInject(); err != nil {
+		status, code := injectErrorResponse(err)
+		fail(status, code)
+		return
+	}
+
+	deviceName := strings.TrimSpace(query.Get("deviceName"))
+	if deviceName == "" {
+		deviceName = "Apple Watch"
+	}
+	appName := strings.TrimSpace(query.Get("appName"))
+	if appName == "" {
+		appName = "Mypeless Watch"
+	}
+	req := domain.ComputeRequest{
+		SessionID:  strings.TrimSpace(query.Get("sessionId")),
+		DeviceName: deviceName,
+		AppName:    appName,
+		Scene:      scene,
+		SkipPolish: skip == "true",
+	}
+	audioFormat := domain.AudioFormat{SampleRate: sampleRate, Channels: channels}
+
+	ws, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		return
+	}
+	ws.SetReadLimit(256 << 10)
+
+	var writeMu sync.Mutex
+	writeJSON := func(v any) error {
+		payload, mErr := json.Marshal(v)
+		if mErr != nil {
+			return mErr
+		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		wctx, wcancel := context.WithTimeout(room.ctx, 3*time.Second)
+		defer wcancel()
+		return ws.Write(wctx, websocket.MessageText, payload)
+	}
+
+	// If this sessionId already committed (e.g. reconnect after drop), return cached result immediately.
+	if cached, ok := dedup.peekCommitted(req.SessionID); ok {
+		_ = writeJSON(buildWatchStreamResult(cached.result, cached.outcome, nil, started))
+		_ = ws.Close(websocket.StatusNormalClosure, "done")
+		return
+	}
+
+	streamCtx, cancelStream := context.WithCancel(room.ctx)
+	chunks := make(chan []byte, 256)
+	var chunksClosed bool
+	closeChunks := func() {
+		if !chunksClosed {
+			chunksClosed = true
+			close(chunks)
+		}
+	}
+
+	partialCh := make(chan string, 1)
+	partialStop := make(chan struct{})
+	partialDone := make(chan struct{})
+	var partialsStopped bool
+	stopPartials := func() {
+		if !partialsStopped {
+			partialsStopped = true
+			close(partialStop)
+			<-partialDone
+		}
+	}
+	go func() {
+		defer close(partialDone)
+		for {
+			select {
+			case <-partialStop:
+				return
+			case text := <-partialCh:
+				_ = writeJSON(map[string]any{"type": "partial", "text": text})
+			}
+		}
+	}()
+	emitPartial := func(text string) {
+		select {
+		case partialCh <- text:
+		default:
+			select {
+			case <-partialCh:
+			default:
+			}
+			select {
+			case partialCh <- text:
+			default:
+			}
+		}
+	}
+
+	var (
+		backendRes  domain.ComputeResult
+		backendOut  domain.RemoteInjectOutcome
+		backendErr  error
+		backendDone = make(chan struct{})
+	)
+	go func() {
+		defer close(backendDone)
+		if sb, ok := backend.(RemoteStreamBackend); ok {
+			backendRes, backendOut, backendErr = sb.RunRemoteStream(
+				streamCtx,
+				req,
+				audioFormat,
+				chunks,
+				emitPartial,
+				s.injectRemoteTextResult,
+			)
+			return
+		}
+		// Fallback for mock ComputeBackend implementations that do not implement RemoteStreamBackend.
+		var rawPCM []byte
+	collect:
+		for {
+			select {
+			case <-streamCtx.Done():
+				backendErr = streamCtx.Err()
+				return
+			case frame, ok := <-chunks:
+				if !ok {
+					break collect
+				}
+				if len(rawPCM)+len(frame) <= computeLimit {
+					rawPCM = append(rawPCM, frame...)
+				}
+			}
+		}
+		if streamCtx.Err() != nil {
+			backendErr = streamCtx.Err()
+			return
+		}
+		audio := decodePCMBuffer(rawPCM, audioFormat)
+		if audio == nil {
+			backendErr = domain.ErrNoSpeech
+			return
+		}
+		reqCopy := req
+		reqCopy.Audio = audio
+		if injectBackend, ok := backend.(RemoteInjectBackend); ok {
+			backendRes, backendOut, backendErr = injectBackend.RemoteComputeWithInject(streamCtx, reqCopy, s.injectRemoteTextResult)
+			return
+		}
+		res, runErr := backend.RemoteCompute(streamCtx, reqCopy)
+		if runErr == nil && strings.TrimSpace(res.FinalText) == "" {
+			runErr = domain.ErrNoSpeech
+		}
+		var outOutcome domain.RemoteInjectOutcome
+		if runErr == nil {
+			injectRes, injectErr := s.injectRemoteTextResult(streamCtx, res.FinalText)
+			if injectErr == nil && (injectRes.Status == domain.OutputFailed || injectRes.Status == domain.OutputPartial) {
+				injectErr = errors.New("text output failed")
+			}
+			switch {
+			case injectErr == nil:
+				outOutcome.Injected = true
+			case errors.Is(injectErr, errRemoteDisabled) || errors.Is(injectErr, domain.ErrPermissionRequired) || errors.Is(injectErr, domain.ErrInvalidConfig):
+				outOutcome.Err = injectErr
+			default:
+				outOutcome.Err = injectErr
+				if injectRes.Status == domain.OutputCopied {
+					outOutcome.Copied = true
+				} else if !errors.Is(injectErr, domain.ErrSecureField) {
+					outOutcome.Copied = s.copyRemoteFallback(streamCtx, res.FinalText)
+				}
+			}
+		}
+		backendRes, backendOut, backendErr = res, outOutcome, runErr
+	}()
+
+	type wsFrame struct {
+		msgType websocket.MessageType
+		data    []byte
+	}
+	readCtx, cancelRead := context.WithCancel(room.ctx)
+	incoming := make(chan wsFrame, 8)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		defer close(incoming)
+		for {
+			msgType, data, rErr := ws.Read(readCtx)
+			if rErr != nil {
+				return
+			}
+			select {
+			case incoming <- wsFrame{msgType: msgType, data: data}:
+			case <-readCtx.Done():
+				return
+			}
+		}
+	}()
+
+	cleanupWS := func(normal bool) {
+		cancelRead()
+		if normal {
+			_ = ws.Close(websocket.StatusNormalClosure, "done")
+		} else {
+			_ = ws.CloseNow()
+		}
+		<-readDone
+	}
+
+	if err := writeJSON(map[string]any{"type": "ready", "sessionId": req.SessionID}); err != nil {
+		cancelStream()
+		closeChunks()
+		<-backendDone
+		stopPartials()
+		cleanupWS(false)
+		return
+	}
+
+	idle := time.NewTimer(watchStreamIdleTimeout)
+	defer idle.Stop()
+	maxListen := time.NewTimer(watchStreamMaxListenTime)
+	defer maxListen.Stop()
+
+	totalBytes := 0
+	stoppedByClient := false
+
+listenLoop:
+	for {
+		select {
+		case <-room.ctx.Done():
+			break listenLoop
+		case <-idle.C:
+			break listenLoop
+		case <-maxListen.C:
+			break listenLoop
+		case <-backendDone:
+			// Backend terminated while still listening (e.g. desktop user pressed Esc / clicked Cancel, or startup error).
+			stopPartials()
+			if errors.Is(backendErr, context.Canceled) {
+				_ = writeJSON(map[string]any{"type": "cancelled"})
+			} else {
+				_ = writeJSON(buildWatchStreamResult(backendRes, backendOut, backendErr, started))
+			}
+			cancelStream()
+			closeChunks()
+			cleanupWS(true)
+			return
+		case frame, ok := <-incoming:
+			if !ok {
+				// Unexpected disconnect before client sent "stop" -> silent cancel.
+				break listenLoop
+			}
+			if !idle.Stop() {
+				select {
+				case <-idle.C:
+				default:
+				}
+			}
+			idle.Reset(watchStreamIdleTimeout)
+
+			switch frame.msgType {
+			case websocket.MessageBinary:
+				if len(frame.data) == 0 || len(frame.data)%(2*channels) != 0 {
+					continue
+				}
+				if totalBytes+len(frame.data) > computeLimit {
+					continue
+				}
+				totalBytes += len(frame.data)
+				select {
+				case chunks <- frame.data:
+				case <-streamCtx.Done():
+				case <-backendDone:
+				}
+			case websocket.MessageText:
+				var ctrl struct {
+					Type string `json:"type"`
+				}
+				if json.Unmarshal(frame.data, &ctrl) != nil {
+					continue
+				}
+				switch ctrl.Type {
+				case "ping":
+					_ = writeJSON(map[string]any{"type": "pong"})
+				case "cancel":
+					cancelStream()
+					closeChunks()
+					<-backendDone
+					stopPartials()
+					_ = writeJSON(map[string]any{"type": "cancelled"})
+					cleanupWS(true)
+					return
+				case "stop":
+					stoppedByClient = true
+					break listenLoop
+				}
+			}
+		}
+	}
+
+	if !stoppedByClient {
+		cancelStream()
+		closeChunks()
+		<-backendDone
+		stopPartials()
+		cleanupWS(false)
+		return
+	}
+
+	// Client sent "stop": stop forwarding partials, guard finalization with sessionId dedup,
+	// and keep finalization decoupled from WS socket drops so text still injects cleanly.
+	stopPartials()
+
+	entry, leader := dedup.begin(req.SessionID)
+	if leader {
+		closeChunks()
+		stopTimer := time.AfterFunc(85*time.Second, cancelStream)
+		finalDone := make(chan struct{})
+		go func() {
+			defer close(finalDone)
+			defer stopTimer.Stop()
+			defer cancelStream()
+			<-backendDone
+			dedup.finish(req.SessionID, entry, backendRes, backendOut, backendErr)
+		}()
+		select {
+		case <-finalDone:
+			_ = writeJSON(buildWatchStreamResult(backendRes, backendOut, backendErr, started))
+			cleanupWS(true)
+		case <-readDone:
+			// Client disconnected after "stop": finalization continues in background and populates dedup.
+			cleanupWS(false)
+		case <-room.ctx.Done():
+			cleanupWS(false)
+		}
+		return
+	}
+
+	// Another request with the same sessionId is already finalizing or committed.
+	cancelStream()
+	closeChunks()
+	go func() { <-backendDone }()
+
+	select {
+	case <-entry.done:
+		var res domain.ComputeResult
+		var outOutcome domain.RemoteInjectOutcome
+		var resErr error
+		if entry.committed {
+			res, outOutcome, resErr = entry.result, entry.outcome, nil
+		} else {
+			res, outOutcome, resErr = entry.result, entry.outcome, entry.err
+		}
+		_ = writeJSON(buildWatchStreamResult(res, outOutcome, resErr, started))
+		cleanupWS(true)
+	case <-readDone:
+		cleanupWS(false)
+	case <-room.ctx.Done():
+		cleanupWS(false)
+	}
 }

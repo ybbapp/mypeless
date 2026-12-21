@@ -2,14 +2,20 @@ package pipeline
 
 import (
 	"context"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ybbapp/mypeless/internal/canvas"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/phonemic"
 	"github.com/ybbapp/mypeless/internal/profile"
@@ -20,6 +26,7 @@ var (
 	_ phonemic.ComputeBackend        = (*Controller)(nil)
 	_ phonemic.RemoteCapsuleNotifier = (*Controller)(nil)
 	_ phonemic.RemoteInjectBackend   = (*Controller)(nil)
+	_ phonemic.RemoteStreamBackend   = (*Controller)(nil)
 )
 
 func TestRemoteComputeDuringDesktopRecording(t *testing.T) {
@@ -496,6 +503,426 @@ func TestRemoteComputeWithInjectDuringLocalRecordingDoesNotInterfere(t *testing.
 	page, err := ctrl.SearchHistory(t.Context(), domain.HistoryQuery{Limit: 10})
 	if err != nil || len(page.Entries) != 1 || page.Entries[0].OutputStatus != domain.OutputInserted {
 		t.Fatalf("unexpected history: %+v err=%v", page, err)
+	}
+	if err := ctrl.CancelRecording(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type watchStreamingSTTEngine struct {
+	id                 domain.STTProvider
+	partials           []string
+	finalText          string
+	language           string
+	batchCalls         atomic.Int32
+	incrementalCalls   atomic.Int32
+	pushedChunks       atomic.Int32
+	onFirstPush        chan struct{}
+	firstPushOnce      sync.Once
+}
+
+func (e *watchStreamingSTTEngine) ID() domain.STTProvider       { return e.id }
+func (e *watchStreamingSTTEngine) Name() string                 { return "Watch Stream STT" }
+func (e *watchStreamingSTTEngine) RequiresAPIKey() bool         { return false }
+func (e *watchStreamingSTTEngine) SupportedLanguages() []string { return []string{"zh", "en"} }
+func (e *watchStreamingSTTEngine) TestConnection(context.Context, domain.STTConfig) error {
+	return nil
+}
+func (e *watchStreamingSTTEngine) Transcribe(_ context.Context, _ domain.AudioBuffer, _ domain.TranscribeOptions) (domain.Transcription, error) {
+	e.batchCalls.Add(1)
+	return domain.Transcription{Text: e.finalText, Language: e.language}, nil
+}
+
+func (e *watchStreamingSTTEngine) StartStream(_ context.Context, _ domain.TranscribeOptions, publish func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+	return &watchStreamingSTTSession{engine: e, publish: publish}, nil
+}
+
+type watchStreamingSTTSession struct {
+	engine  *watchStreamingSTTEngine
+	publish func(domain.PartialTranscript)
+	idx     int
+}
+
+func (s *watchStreamingSTTSession) PushAudio(_ domain.AudioChunk) error {
+	s.engine.pushedChunks.Add(1)
+	if s.idx < len(s.engine.partials) {
+		text := s.engine.partials[s.idx]
+		s.idx++
+		s.publish(domain.PartialTranscript{Text: text, Language: s.engine.language})
+	}
+	if s.engine.onFirstPush != nil {
+		s.engine.firstPushOnce.Do(func() { close(s.engine.onFirstPush) })
+	}
+	return nil
+}
+
+func (s *watchStreamingSTTSession) Finish(_ context.Context) (domain.Transcription, error) {
+	return domain.Transcription{Text: s.engine.finalText, Language: s.engine.language}, nil
+}
+
+func (s *watchStreamingSTTSession) FinishIncremental(_ context.Context) (domain.Transcription, bool, error) {
+	s.engine.incrementalCalls.Add(1)
+	return domain.Transcription{Text: s.engine.finalText, Language: s.engine.language}, true, nil
+}
+
+func (s *watchStreamingSTTSession) Cancel() error { return nil }
+
+func makeSinePCM16(sampleRate, count int, amplitude float64) []byte {
+	out := make([]byte, count*2)
+	for i := range count {
+		v := int16(amplitude * 32767 * math.Sin(2*math.Pi*440*float64(i)/float64(sampleRate)))
+		binary.LittleEndian.PutUint16(out[i*2:], uint16(v))
+	}
+	return out
+}
+
+func TestRemoteStreamLiveWaveformPartialsPolishAndInject(t *testing.T) {
+	firstPush := make(chan struct{})
+	engine := &watchStreamingSTTEngine{
+		id:          domain.STTSGLangOmni,
+		partials:    []string{"今天", "今天天气不错"},
+		finalText:   "今天天气不错",
+		language:    "zh",
+		onFirstPush: firstPush,
+	}
+	llmStub := &streamingAIStub{
+		stream: func(_ context.Context, _ domain.LLMConfig, _, _ string, delta func(string)) (string, error) {
+			delta("今天天气")
+			delta("真不错。")
+			return "今天天气真不错。", nil
+		},
+	}
+	native := &fakeNative{
+		activeApp: domain.ActiveAppContext{AppName: "Notes", BundleID: "com.apple.Notes", ProcessID: 888},
+	}
+	ctrl, sub := dictationFixture(t, Deps{
+		Audio:             &fakeAudio{},
+		Native:            native,
+		LLM:               llmStub,
+		SuccessResetDelay: 60 * time.Millisecond,
+	}, engine, func(settings *domain.Settings) {
+		settings.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Model: "Qwen3-ASR"}
+		settings.AutoPolish = true
+		settings.DisablePolishFastPath = true
+		settings.LLM = domain.LLMConfig{Provider: "omlx", Model: "qwen3-8b"}
+	})
+
+	chunks := make(chan []byte, 8)
+	var watchPartialsMu sync.Mutex
+	var watchPartials []string
+	var injectedText string
+
+	type streamOut struct {
+		res     domain.ComputeResult
+		outcome domain.RemoteInjectOutcome
+		err     error
+	}
+	done := make(chan streamOut, 1)
+	go func() {
+		res, outcome, err := ctrl.RunRemoteStream(
+			t.Context(),
+			domain.ComputeRequest{
+				DeviceName: "Apple Watch",
+				AppName:    "Mypeless Watch",
+				SessionID:  "watch-stream-1",
+			},
+			domain.AudioFormat{SampleRate: 16000, Channels: 1},
+			chunks,
+			func(text string) {
+				watchPartialsMu.Lock()
+				watchPartials = append(watchPartials, text)
+				watchPartialsMu.Unlock()
+			},
+			func(_ context.Context, text string) (domain.InjectionResult, error) {
+				injectedText = text
+				return domain.InjectionResult{Status: domain.OutputInserted}, nil
+			},
+		)
+		done <- streamOut{res, outcome, err}
+	}()
+
+	// Desktop capsule enters normal listening mode (not passive watchListening) with watchMic route.
+	cs := awaitPhase(t, sub, domain.CapsuleListening)
+	if cs.Message.Key != "capsule.listening" || cs.AudioSource != "watch" || cs.Mode != domain.HotkeyPTT {
+		t.Fatalf("listening capsule = %+v", cs)
+	}
+
+	// Push audible 120ms PCM frames -> live waveform levels + live streaming partials.
+	pcm1 := makeSinePCM16(16000, 1920, 0.35)
+	pcm2 := makeSinePCM16(16000, 1920, 0.45)
+	chunks <- pcm1
+	<-firstPush
+	chunks <- pcm2
+
+	deadline := time.Now().Add(2 * time.Second)
+	sawLevels := false
+	sawPartial := false
+	for time.Now().Before(deadline) {
+		snap := ctrl.Snapshot().Capsule
+		if len(snap.Levels) > 0 && slices.Max(snap.Levels) > 0.1 {
+			sawLevels = true
+		}
+		if snap.PartialText == "今天天气不错" {
+			sawPartial = true
+		}
+		if sawLevels && sawPartial {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !sawLevels || !sawPartial {
+		t.Fatalf("expected live levels and partial text, got capsule=%+v", ctrl.Snapshot().Capsule)
+	}
+
+	// Watch sends stop -> close chunks.
+	close(chunks)
+	out := <-done
+	if out.err != nil || !out.outcome.Injected || out.outcome.Copied || out.res.RawText != "今天天气不错" || out.res.FinalText != "今天天气真不错。" || injectedText != "今天天气真不错。" {
+		t.Fatalf("unexpected stream outcome: %+v injected=%q", out, injectedText)
+	}
+	if engine.incrementalCalls.Load() != 1 || engine.batchCalls.Load() != 0 {
+		t.Fatalf("expected FinishIncremental without batch fallback: inc=%d batch=%d", engine.incrementalCalls.Load(), engine.batchCalls.Load())
+	}
+
+	watchPartialsMu.Lock()
+	gotPartials := slices.Clone(watchPartials)
+	watchPartialsMu.Unlock()
+	if !slices.Contains(gotPartials, "今天") || !slices.Contains(gotPartials, "今天天气不错") {
+		t.Fatalf("expected watch partial callbacks, got %v", gotPartials)
+	}
+
+	// Capsule resets cleanly to Idle and preserves single history write.
+	awaitPhase(t, sub, domain.CapsuleIdle)
+	page, err := ctrl.SearchHistory(t.Context(), domain.HistoryQuery{Limit: 10})
+	if err != nil || len(page.Entries) != 1 {
+		t.Fatalf("history = %+v err=%v", page, err)
+	}
+	entry := page.Entries[0]
+	if entry.OutputStatus != domain.OutputInserted || entry.RawText != "今天天气不错" || entry.ProcessedText != "今天天气真不错。" || entry.PolishStatus != domain.PolishDone || entry.AppName != "Notes" {
+		t.Fatalf("unexpected history entry: %+v", entry)
+	}
+}
+
+func TestRemoteStreamWithLiveCanvasAndPaperEdit(t *testing.T) {
+	firstPush := make(chan struct{})
+	engine := &watchStreamingSTTEngine{
+		id:          domain.STTSGLangOmni,
+		partials:    []string{"我想测试实时画布"},
+		finalText:   "我想测试实时画布",
+		language:    "zh",
+		onFirstPush: firstPush,
+	}
+	driver := &fakeCanvasDriverSession{
+		name: "api",
+		runTurn: func(ctx context.Context, turn canvas.DeltaTurn, onTool canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+			if len(turn.Segments) > 0 {
+				seg := turn.Segments[0]
+				args, _ := json.Marshal(map[string]any{
+					"ops": []map[string]any{{
+						"seg_id":       seg.ID,
+						"op":           "replace",
+						"display_text": "我想测试实时画布。",
+					}},
+				})
+				_, _ = onTool(ctx, "edit_subtitle_canvas", args)
+			}
+			return canvas.TurnMeta{Driver: "api"}, nil
+		},
+	}
+	native := &fakeNative{
+		activeApp: domain.ActiveAppContext{AppName: "Notes", BundleID: "com.apple.Notes", ProcessID: 512},
+	}
+	ctrl, sub := dictationFixture(t, Deps{
+		Audio:  &fakeAudio{},
+		Native: native,
+		LLM:    &fakePolishClient{},
+		CanvasDriverFactory: func(_ context.Context, _ canvas.SessionInit) (canvas.DriverSession, error) {
+			return driver, nil
+		},
+		CanvasTickInterval: 20 * time.Millisecond,
+		SuccessResetDelay:  50 * time.Millisecond,
+	}, engine, func(settings *domain.Settings) {
+		settings.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Model: "Qwen3-ASR"}
+		settings.AutoPolish = true
+		settings.LiveCanvas = true
+		settings.LLM = domain.LLMConfig{Provider: "omlx", Model: "qwen3-8b"}
+	})
+
+	chunks := make(chan []byte, 4)
+	type streamOut struct {
+		res     domain.ComputeResult
+		outcome domain.RemoteInjectOutcome
+		err     error
+	}
+	done := make(chan streamOut, 1)
+	go func() {
+		res, outcome, err := ctrl.RunRemoteStream(
+			t.Context(),
+			domain.ComputeRequest{DeviceName: "Apple Watch", SessionID: "watch-canvas-1"},
+			domain.AudioFormat{SampleRate: 16000, Channels: 1},
+			chunks,
+			nil,
+			func(_ context.Context, text string) (domain.InjectionResult, error) {
+				return domain.InjectionResult{Status: domain.OutputInserted}, nil
+			},
+		)
+		done <- streamOut{res, outcome, err}
+	}()
+
+	awaitPhase(t, sub, domain.CapsuleListening)
+	chunks <- makeSinePCM16(16000, 1920, 0.3)
+	<-firstPush
+
+	deadline := time.Now().Add(2 * time.Second)
+	sawCanvas := false
+	for time.Now().Before(deadline) {
+		if cSnap := ctrl.Snapshot().Capsule.Canvas; cSnap != nil && len(cSnap.Segments) > 0 {
+			sawCanvas = true
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if !sawCanvas {
+		t.Fatalf("expected Live Canvas to activate during Watch stream, capsule=%+v", ctrl.Snapshot().Capsule)
+	}
+
+	// User edits typewriter paper live on desktop during Watch stream.
+	if err := ctrl.ApplyLivePaperEdit(t.Context(), "手动修改后的实时画布"); err != nil {
+		t.Fatalf("ApplyLivePaperEdit: %v", err)
+	}
+
+	close(chunks)
+	out := <-done
+	if out.err != nil || !out.outcome.Injected || !strings.Contains(out.res.FinalText, "手动修改后的实时画布") {
+		t.Fatalf("unexpected canvas paper edit outcome: %+v", out)
+	}
+	awaitPhase(t, sub, domain.CapsuleIdle)
+}
+
+func TestRemoteStreamSilentCancelDesktopCancelAndRecoveryBar(t *testing.T) {
+	t.Run("watch_silent_cancel_reclaims_capsule_to_idle", func(t *testing.T) {
+		engine := &watchStreamingSTTEngine{id: domain.STTSGLangOmni, finalText: "不应注入", language: "zh"}
+		ctrl, sub := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: &fakeNative{}}, engine, func(settings *domain.Settings) {
+			settings.STT = domain.STTConfig{Provider: domain.STTSGLangOmni}
+		})
+
+		ctx, cancel := context.WithCancel(t.Context())
+		chunks := make(chan []byte, 4)
+		injected := false
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := ctrl.RunRemoteStream(ctx, domain.ComputeRequest{DeviceName: "Apple Watch", SessionID: "s-cancel"}, domain.AudioFormat{SampleRate: 16000, Channels: 1}, chunks, nil, func(context.Context, string) (domain.InjectionResult, error) {
+				injected = true
+				return domain.InjectionResult{Status: domain.OutputInserted}, nil
+			})
+			done <- err
+		}()
+
+		awaitPhase(t, sub, domain.CapsuleListening)
+		cancel()
+		err := <-done
+		if !errors.Is(err, context.Canceled) || injected {
+			t.Fatalf("expected canceled without inject: err=%v injected=%v", err, injected)
+		}
+		awaitPhase(t, sub, domain.CapsuleIdle)
+		page, _ := ctrl.SearchHistory(t.Context(), domain.HistoryQuery{Limit: 5})
+		if len(page.Entries) != 0 {
+			t.Fatalf("cancelled stream must not write history: %+v", page.Entries)
+		}
+	})
+
+	t.Run("desktop_cancel_stops_watch_stream", func(t *testing.T) {
+		engine := &watchStreamingSTTEngine{id: domain.STTSGLangOmni, finalText: "桌面取消", language: "zh"}
+		ctrl, sub := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: &fakeNative{}, CancelResetDelay: 40 * time.Millisecond}, engine, func(settings *domain.Settings) {
+			settings.STT = domain.STTConfig{Provider: domain.STTSGLangOmni}
+		})
+
+		chunks := make(chan []byte, 4)
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := ctrl.RunRemoteStream(t.Context(), domain.ComputeRequest{DeviceName: "Apple Watch", SessionID: "s-desk-cancel"}, domain.AudioFormat{SampleRate: 16000, Channels: 1}, chunks, nil, nil)
+			done <- err
+		}()
+
+		awaitPhase(t, sub, domain.CapsuleListening)
+		if err := ctrl.CancelRecording(t.Context()); err != nil {
+			t.Fatalf("CancelRecording: %v", err)
+		}
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled on desktop cancel, got %v", err)
+		}
+		awaitPhase(t, sub, domain.CapsuleIdle)
+	})
+
+	t.Run("inject_failure_copies_and_shows_recovery_bar", func(t *testing.T) {
+		native := &fakeNative{
+			activeApp: domain.ActiveAppContext{AppName: "Safari", BundleID: "com.apple.Safari", ProcessID: 321},
+			clipboard: "old",
+		}
+		engine := &watchStreamingSTTEngine{id: domain.STTSGLangOmni, finalText: "流式恢复条测试", language: "zh"}
+		ctrl, sub := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: native, SuccessResetDelay: 30 * time.Millisecond}, engine, func(settings *domain.Settings) {
+			settings.STT = domain.STTConfig{Provider: domain.STTSGLangOmni}
+		})
+
+		chunks := make(chan []byte, 2)
+		chunks <- makeSinePCM16(16000, 1920, 0.2)
+		close(chunks)
+
+		res, outcome, err := ctrl.RunRemoteStream(
+			t.Context(),
+			domain.ComputeRequest{DeviceName: "Apple Watch", SessionID: "s-recover"},
+			domain.AudioFormat{SampleRate: 16000, Channels: 1},
+			chunks,
+			nil,
+			func(context.Context, string) (domain.InjectionResult, error) {
+				return domain.InjectionResult{Status: domain.OutputFailed}, domain.ErrPasteUnconfirmed
+			},
+		)
+		if err != nil || outcome.Injected || !outcome.Copied || res.FinalText != "流式恢复条测试" {
+			t.Fatalf("unexpected recovery outcome: res=%+v outcome=%+v err=%v", res, outcome, err)
+		}
+		snap := ctrl.Snapshot().Capsule
+		if snap.Phase != domain.CapsuleError || !snap.NeedsManualCopy || !snap.CopiedToClipboard || snap.ResultText != "流式恢复条测试" {
+			t.Fatalf("expected recovery bar, got %+v", snap)
+		}
+		if err := ctrl.InsertCapsuleResultHere(t.Context()); err != nil {
+			t.Fatalf("InsertCapsuleResultHere: %v", err)
+		}
+		awaitPhase(t, sub, domain.CapsuleIdle)
+	})
+}
+
+func TestRemoteStreamDuringLocalRecordingDoesNotInterfere(t *testing.T) {
+	native := &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Notes", BundleID: "com.apple.Notes", ProcessID: 44}}
+	engine := &watchStreamingSTTEngine{id: domain.STTSGLangOmni, finalText: "并发流式手表", language: "zh"}
+	ctrl, _ := dictationFixture(t, Deps{Audio: &fakeAudio{}, Native: native}, engine, func(settings *domain.Settings) {
+		settings.STT = domain.STTConfig{Provider: domain.STTSGLangOmni}
+	})
+
+	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	before := ctrl.Snapshot().Capsule
+
+	chunks := make(chan []byte, 2)
+	chunks <- makeSinePCM16(16000, 1920, 0.25)
+	close(chunks)
+	res, outcome, err := ctrl.RunRemoteStream(
+		t.Context(),
+		domain.ComputeRequest{DeviceName: "Apple Watch", SessionID: "s-concurrent"},
+		domain.AudioFormat{SampleRate: 16000, Channels: 1},
+		chunks,
+		nil,
+		func(context.Context, string) (domain.InjectionResult, error) {
+			return domain.InjectionResult{Status: domain.OutputInserted}, nil
+		},
+	)
+	if err != nil || !outcome.Injected || res.FinalText != "并发流式手表" {
+		t.Fatalf("concurrent stream failed: res=%+v outcome=%+v err=%v", res, outcome, err)
+	}
+	after := ctrl.Snapshot().Capsule
+	if after.Phase != before.Phase || after.Message.Key != before.Message.Key || after.AudioSource != before.AudioSource {
+		t.Fatalf("concurrent watch stream mutated local capsule: before=%+v after=%+v", before, after)
 	}
 	if err := ctrl.CancelRecording(t.Context()); err != nil {
 		t.Fatal(err)

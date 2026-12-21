@@ -13,9 +13,12 @@ import (
 	"net/http/httptest"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/stt"
 )
@@ -654,5 +657,361 @@ func TestComputeBonjourLifecycle(t *testing.T) {
 	cleanup()
 	if !stopped {
 		t.Fatal("expected bonjour registration to stop on cleanup")
+	}
+}
+
+type watchStreamMockBackend struct {
+	watchFullBackend
+	mu           sync.Mutex
+	streamCalls  atomic.Int32
+	injectCalls  atomic.Int32
+	receivedPCM  []byte
+	partials     []string
+	resultText   string
+	blockFinal   chan struct{}
+	finalEntered chan struct{}
+	cancelSeen   chan struct{}
+	outcome      domain.RemoteInjectOutcome
+	streamErr    error
+}
+
+func (b *watchStreamMockBackend) RemoteComputeWithInject(
+	ctx context.Context,
+	req domain.ComputeRequest,
+	inject func(context.Context, string) (domain.InjectionResult, error),
+) (domain.ComputeResult, domain.RemoteInjectOutcome, error) {
+	b.injectCalls.Add(1)
+	b.mu.Lock()
+	text := b.resultText
+	outcome := b.outcome
+	b.mu.Unlock()
+	if text == "" {
+		text = "fallback-text"
+	}
+	if !outcome.Injected && !outcome.Copied && outcome.Err == nil {
+		outcome.Injected = true
+	}
+	if inject != nil && outcome.Injected {
+		if _, err := inject(ctx, text); err != nil {
+			return domain.ComputeResult{RawText: text, FinalText: text}, domain.RemoteInjectOutcome{Err: err}, nil
+		}
+	}
+	return domain.ComputeResult{RawText: text, FinalText: text, STTModel: "Apple Speech"}, outcome, nil
+}
+
+func (b *watchStreamMockBackend) RunRemoteStream(
+	ctx context.Context,
+	req domain.ComputeRequest,
+	audioFormat domain.AudioFormat,
+	chunks <-chan []byte,
+	onPartial func(string),
+	inject func(context.Context, string) (domain.InjectionResult, error),
+) (domain.ComputeResult, domain.RemoteInjectOutcome, error) {
+	b.streamCalls.Add(1)
+	b.mu.Lock()
+	partials := append([]string(nil), b.partials...)
+	blockFinal := b.blockFinal
+	finalEntered := b.finalEntered
+	cancelSeen := b.cancelSeen
+	text := b.resultText
+	outcome := b.outcome
+	streamErr := b.streamErr
+	b.mu.Unlock()
+
+	var collected []byte
+	partialIdx := 0
+readLoop:
+	for {
+		select {
+		case <-ctx.Done():
+			if cancelSeen != nil {
+				select {
+				case cancelSeen <- struct{}{}:
+				default:
+				}
+			}
+			return domain.ComputeResult{}, domain.RemoteInjectOutcome{}, ctx.Err()
+		case frame, ok := <-chunks:
+			if !ok {
+				break readLoop
+			}
+			collected = append(collected, frame...)
+			if onPartial != nil && partialIdx < len(partials) {
+				onPartial(partials[partialIdx])
+				partialIdx++
+			}
+		}
+	}
+	if ctx.Err() != nil {
+		if cancelSeen != nil {
+			select {
+			case cancelSeen <- struct{}{}:
+			default:
+			}
+		}
+		return domain.ComputeResult{}, domain.RemoteInjectOutcome{}, ctx.Err()
+	}
+	b.mu.Lock()
+	b.receivedPCM = append([]byte(nil), collected...)
+	b.mu.Unlock()
+
+	if finalEntered != nil {
+		select {
+		case finalEntered <- struct{}{}:
+		default:
+		}
+	}
+	if blockFinal != nil {
+		select {
+		case <-blockFinal:
+		case <-ctx.Done():
+			return domain.ComputeResult{}, domain.RemoteInjectOutcome{}, ctx.Err()
+		}
+	}
+	if streamErr != nil {
+		return domain.ComputeResult{}, domain.RemoteInjectOutcome{}, streamErr
+	}
+	if len(collected) == 0 {
+		return domain.ComputeResult{}, domain.RemoteInjectOutcome{}, domain.ErrNoSpeech
+	}
+	b.injectCalls.Add(1)
+	if !outcome.Injected && !outcome.Copied && outcome.Err == nil {
+		outcome.Injected = true
+	}
+	if inject != nil && outcome.Injected {
+		if _, err := inject(ctx, text); err != nil {
+			return domain.ComputeResult{RawText: text, FinalText: text}, domain.RemoteInjectOutcome{Err: err}, nil
+		}
+	}
+	return domain.ComputeResult{RawText: text, FinalText: text, STTModel: "Apple Speech"}, outcome, nil
+}
+
+func TestComputeWatchStreamWSAndSessionDedup(t *testing.T) {
+	service := NewService()
+	room := &pairing{ctx: t.Context()}
+	service.room = room
+	service.state.DeviceID = testCode
+	service.access.list = []Device{{DeviceID: "blocked-watch", Status: Blocked}}
+	backend := &watchStreamMockBackend{
+		partials:   []string{"你好", "你好世界"},
+		resultText: "你好世界",
+	}
+	server := httptest.NewServer(service.computeHandler(room, backend))
+	defer server.Close()
+
+	bearer := fmt.Sprintf("Bearer %x", sha256.Sum256([]byte("mypeless-compute-v1:"+testCode)))
+	wsBase := "ws" + strings.TrimPrefix(server.URL, "http") + "/api/compute/watch-stream"
+
+	// 1. Pre-upgrade HTTP auth, method, query & remote-permission checks.
+	checkHTTP := func(method, path, auth, device string, wantStatus int, wantErr string) {
+		t.Helper()
+		req, _ := http.NewRequest(method, server.URL+"/api/compute/"+path, nil)
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		if device != "" {
+			req.Header.Set("X-Mypeless-Device-ID", device)
+		}
+		res, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var body map[string]any
+		_ = json.NewDecoder(res.Body).Decode(&body)
+		if res.StatusCode != wantStatus || (wantErr != "" && body["error"] != wantErr) {
+			t.Fatalf("%s %s: got %d %v (want %d %q)", method, path, res.StatusCode, body, wantStatus, wantErr)
+		}
+	}
+	checkHTTP(http.MethodGet, "watch-stream", "", "watch-1", 401, "")
+	checkHTTP(http.MethodGet, "watch-stream", bearer, "blocked-watch", 403, "")
+	checkHTTP(http.MethodPost, "watch-stream", bearer, "watch-1", 405, "")
+	checkHTTP(http.MethodGet, "watch-stream?sampleRate=100", bearer, "watch-1", 400, "")
+	checkHTTP(http.MethodGet, "watch-stream?scene=invalid", bearer, "watch-1", 400, "")
+	checkHTTP(http.MethodGet, "watch-stream", bearer, "watch-1", 403, "remote_disabled")
+
+	desk := &fakeRemote{calls: make(chan string, 16)}
+	service.SetRemote(desk, nil)
+	service.SetRemoteState(true, false)
+	checkHTTP(http.MethodGet, "watch-stream", bearer, "watch-1", 403, "permission_required")
+	service.SetRemoteState(true, true)
+
+	dialWS := func(query string) *websocket.Conn {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		hdr := http.Header{
+			"Authorization":        []string{bearer},
+			"X-Mypeless-Device-ID": []string{"watch-1"},
+		}
+		ws, _, err := websocket.Dial(ctx, wsBase+"?"+query, &websocket.DialOptions{HTTPHeader: hdr})
+		if err != nil {
+			t.Fatalf("ws dial %s: %v", query, err)
+		}
+		return ws
+	}
+	readEvent := func(ws *websocket.Conn) map[string]any {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		_, data, err := ws.Read(ctx)
+		if err != nil {
+			t.Fatalf("ws read: %v", err)
+		}
+		var ev map[string]any
+		if err := json.Unmarshal(data, &ev); err != nil {
+			t.Fatalf("ws unmarshal %s: %v", data, err)
+		}
+		return ev
+	}
+
+	// 2. Happy path: ready -> PCM binary chunks -> live partials -> ping/pong -> stop -> result.
+	ws := dialWS("sessionId=sess-happy&sampleRate=16000&channels=1&deviceName=Apple%20Watch")
+	if ev := readEvent(ws); ev["type"] != "ready" || ev["sessionId"] != "sess-happy" {
+		t.Fatalf("unexpected ready event: %v", ev)
+	}
+	pcm := []byte{0, 32, 0, 64, 0, 16, 0, 48}
+	if err := ws.Write(t.Context(), websocket.MessageBinary, pcm); err != nil {
+		t.Fatal(err)
+	}
+	if ev := readEvent(ws); ev["type"] != "partial" || ev["text"] != "你好" {
+		t.Fatalf("expected first partial, got %v", ev)
+	}
+	if err := ws.Write(t.Context(), websocket.MessageText, []byte(`{"type":"ping"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if ev := readEvent(ws); ev["type"] != "pong" {
+		t.Fatalf("expected pong, got %v", ev)
+	}
+	if err := ws.Write(t.Context(), websocket.MessageBinary, pcm); err != nil {
+		t.Fatal(err)
+	}
+	if ev := readEvent(ws); ev["type"] != "partial" || ev["text"] != "你好世界" {
+		t.Fatalf("expected second partial, got %v", ev)
+	}
+	if err := ws.Write(t.Context(), websocket.MessageText, []byte(`{"type":"stop"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if ev := readEvent(ws); ev["type"] != "result" || ev["ok"] != true || ev["injected"] != true || ev["copied"] != false || ev["finalText"] != "你好世界" {
+		t.Fatalf("unexpected final result: %v", ev)
+	}
+	_ = ws.Close(websocket.StatusNormalClosure, "")
+	if typed := <-desk.calls; typed != "你好世界" {
+		t.Fatalf("typed = %q", typed)
+	}
+
+	// 3. Explicit cancel: sends cancelled and never injects.
+	cancelSeen := make(chan struct{}, 1)
+	backend.mu.Lock()
+	backend.cancelSeen = cancelSeen
+	backend.mu.Unlock()
+	wsCancel := dialWS("sessionId=sess-cancel&sampleRate=16000&channels=1")
+	_ = readEvent(wsCancel) // ready
+	if err := wsCancel.Write(t.Context(), websocket.MessageText, []byte(`{"type":"cancel"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if ev := readEvent(wsCancel); ev["type"] != "cancelled" {
+		t.Fatalf("expected cancelled event, got %v", ev)
+	}
+	_ = wsCancel.Close(websocket.StatusNormalClosure, "")
+	select {
+	case <-cancelSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("backend did not observe cancel")
+	}
+
+	// 4. Unexpected disconnect BEFORE stop -> cancels stream cleanly, does NOT commit dedup,
+	//    and HTTP fallback with the same sessionId succeeds cleanly (injects ONCE).
+	wsDrop := dialWS("sessionId=sess-drop-before&sampleRate=16000&channels=1")
+	_ = readEvent(wsDrop) // ready
+	_ = wsDrop.Write(t.Context(), websocket.MessageBinary, pcm)
+	_ = wsDrop.CloseNow()
+	select {
+	case <-cancelSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("backend did not cancel after pre-stop disconnect")
+	}
+	beforeCalls := backend.injectCalls.Load()
+	httpFallback := func(sessionID string) map[string]any {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, server.URL+"/api/compute/dictate?format=pcm16&inject=1&sessionId="+sessionID, bytes.NewReader(pcm))
+		req.Header.Set("Authorization", bearer)
+		req.Header.Set("X-Mypeless-Device-ID", "watch-1")
+		res, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out map[string]any
+		if res.StatusCode != 200 || json.NewDecoder(res.Body).Decode(&out) != nil {
+			t.Fatalf("fallback %s: status=%d out=%v", sessionID, res.StatusCode, out)
+		}
+		return out
+	}
+	got := httpFallback("sess-drop-before")
+	if got["ok"] != true || got["injected"] != true || got["finalText"] != "你好世界" || backend.injectCalls.Load() != beforeCalls+1 {
+		t.Fatalf("pre-stop fallback failed: %v calls=%d", got, backend.injectCalls.Load())
+	}
+	<-desk.calls
+
+	// 5. Disconnect AFTER stop while finalization is still in-flight ->
+	//    Mac keeps finalizing, HTTP fallback with same sessionId waits & coalesces,
+	//    and subsequent HTTP/WS retries replay cached result with ZERO duplicate typing!
+	blockFinal := make(chan struct{})
+	finalEntered := make(chan struct{}, 1)
+	backend.mu.Lock()
+	backend.blockFinal = blockFinal
+	backend.finalEntered = finalEntered
+	backend.resultText = "去重成功"
+	backend.mu.Unlock()
+
+	callsBeforeDedup := backend.injectCalls.Load()
+	wsDedup := dialWS("sessionId=sess-dedup-1&sampleRate=16000&channels=1")
+	_ = readEvent(wsDedup) // ready
+	if err := wsDedup.Write(t.Context(), websocket.MessageBinary, pcm); err != nil {
+		t.Fatal(err)
+	}
+	if err := wsDedup.Write(t.Context(), websocket.MessageText, []byte(`{"type":"stop"}`)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-finalEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("backend did not enter finalization after stop")
+	}
+	// Simulate sudden Wi-Fi drop AFTER stop before Mac returns result.
+	_ = wsDedup.CloseNow()
+
+	fallbackDone := make(chan map[string]any, 1)
+	go func() {
+		fallbackDone <- httpFallback("sess-dedup-1")
+	}()
+	// Brief pause so HTTP fallback joins the in-flight dedup entry before we release.
+	time.Sleep(40 * time.Millisecond)
+	close(blockFinal)
+
+	coalesced := <-fallbackDone
+	if coalesced["ok"] != true || coalesced["injected"] != true || coalesced["finalText"] != "去重成功" {
+		t.Fatalf("coalesced fallback result = %v", coalesced)
+	}
+	if backend.injectCalls.Load() != callsBeforeDedup+1 {
+		t.Fatalf("duplicate injection occurred! calls=%d want %d", backend.injectCalls.Load(), callsBeforeDedup+1)
+	}
+	if typed := <-desk.calls; typed != "去重成功" {
+		t.Fatalf("typed = %q", typed)
+	}
+
+	// Additional HTTP retry AND WS reconnect with same committed sessionId must replay cache without re-injecting.
+	replayed := httpFallback("sess-dedup-1")
+	if replayed["ok"] != true || replayed["finalText"] != "去重成功" {
+		t.Fatalf("cached HTTP replay = %v", replayed)
+	}
+	wsReplay := dialWS("sessionId=sess-dedup-1&sampleRate=16000&channels=1")
+	if ev := readEvent(wsReplay); ev["type"] != "result" || ev["ok"] != true || ev["finalText"] != "去重成功" {
+		t.Fatalf("cached WS replay = %v", ev)
+	}
+	_ = wsReplay.Close(websocket.StatusNormalClosure, "")
+	if backend.injectCalls.Load() != callsBeforeDedup+1 || len(desk.calls) != 0 {
+		t.Fatalf("cached replay triggered extra injection: calls=%d deskQueue=%d", backend.injectCalls.Load(), len(desk.calls))
 	}
 }

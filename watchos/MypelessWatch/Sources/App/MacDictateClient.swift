@@ -10,9 +10,57 @@ struct WatchDictateOutcome: Equatable, Sendable {
     let copied: Bool
 }
 
+private final class URLSessionWatchStreamSocket: WatchStreamSocket, @unchecked Sendable {
+    private let task: URLSessionWebSocketTask
+    private let lock = NSLock()
+    private var preloadedMessage: WatchStreamSocketMessage?
+
+    init(task: URLSessionWebSocketTask, preloadedMessage: WatchStreamSocketMessage? = nil) {
+        self.task = task
+        self.preloadedMessage = preloadedMessage
+    }
+
+    func send(_ message: WatchStreamSocketMessage) async throws {
+        switch message {
+        case .binary(let data):
+            try await task.send(.data(data))
+        case .text(let text):
+            try await task.send(.string(text))
+        }
+    }
+
+    func receive() async throws -> WatchStreamSocketMessage {
+        if let buffered = takePreloadedMessage() {
+            return buffered
+        }
+        let raw = try await task.receive()
+        switch raw {
+        case .data(let data):
+            return .binary(data)
+        case .string(let text):
+            return .text(text)
+        @unknown default:
+            return .text("")
+        }
+    }
+
+    private func takePreloadedMessage() -> WatchStreamSocketMessage? {
+        lock.withLock {
+            let buffered = preloadedMessage
+            preloadedMessage = nil
+            return buffered
+        }
+    }
+
+    func close() async {
+        task.cancel(with: .normalClosure, reason: nil)
+    }
+}
+
 struct MacDictateClient: Sendable {
     private let session: URLSession
     private let notifySession: URLSession
+    private let streamSession: URLSession
     private let probeClient: DeviceProbeClient
 
     init() {
@@ -30,6 +78,123 @@ struct MacDictateClient: Sendable {
         notifyConfig.timeoutIntervalForResource = 2.0
         notifyConfig.waitsForConnectivity = false
         self.notifySession = URLSession(configuration: notifyConfig, delegate: NoRedirectSessionDelegate(), delegateQueue: nil)
+
+        let wsConfig = URLSessionConfiguration.ephemeral
+        wsConfig.timeoutIntervalForRequest = 10
+        wsConfig.timeoutIntervalForResource = 120
+        wsConfig.waitsForConnectivity = false
+        self.streamSession = URLSession(configuration: wsConfig, delegate: NoRedirectSessionDelegate(), delegateQueue: nil)
+    }
+
+    func makeLiveStreamSession(
+        endpoints: [MacEndpoint],
+        computeToken: String,
+        watchClientID: String,
+        sessionID: String,
+        verifiedEndpoint: MacEndpoint? = nil,
+        onPartial: (@Sendable (String) -> Void)? = nil,
+        onFallbackActivated: (@Sendable () -> Void)? = nil,
+        onServerCancelled: (@Sendable () -> Void)? = nil
+    ) -> WatchLiveStreamSession {
+        let client = self
+        return WatchLiveStreamSession(
+            sessionID: sessionID,
+            connector: {
+                await client.connectWatchStream(
+                    endpoints: endpoints,
+                    computeToken: computeToken,
+                    watchClientID: watchClientID,
+                    sessionID: sessionID,
+                    verifiedEndpoint: verifiedEndpoint
+                )
+            },
+            onPartial: onPartial,
+            onFallbackActivated: onFallbackActivated,
+            onServerCancelled: onServerCancelled
+        )
+    }
+
+    private func connectWatchStream(
+        endpoints: [MacEndpoint],
+        computeToken: String,
+        watchClientID: String,
+        sessionID: String,
+        verifiedEndpoint: MacEndpoint?
+    ) async -> (MacEndpoint, any WatchStreamSocket)? {
+        let normalizedToken = computeToken.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard PairingAuth.isValidComputeToken(normalizedToken) else { return nil }
+
+        // Security invariant: always verify /api/compute/route HMAC before sending Bearer token.
+        var matchedEndpoint: MacEndpoint?
+        if let preferred = verifiedEndpoint, preferred.isValid {
+            if await probeClient.verifyRoute(endpoint: preferred, computeToken: normalizedToken, timeout: 0.9) {
+                matchedEndpoint = preferred
+            }
+        }
+        if matchedEndpoint == nil {
+            let validEndpoints = endpoints.filter(\.isValid)
+            guard !validEndpoints.isEmpty else { return nil }
+            matchedEndpoint = await firstVerifiedEndpoint(
+                from: validEndpoints,
+                computeToken: normalizedToken,
+                timeout: DeviceProbeClient.defaultTimeout
+            )
+        }
+        guard let endpoint = matchedEndpoint,
+              let wsURL = WatchStreamProtocol.buildWebSocketURL(
+                  endpoint: endpoint,
+                  sessionID: sessionID
+              ) else {
+            return nil
+        }
+
+        var request = URLRequest(url: wsURL, timeoutInterval: 2.5)
+        request.setValue("Bearer \(normalizedToken)", forHTTPHeaderField: "Authorization")
+        request.setValue(watchClientID, forHTTPHeaderField: "X-Mypeless-Device-ID")
+
+        let task = streamSession.webSocketTask(with: request)
+        task.maximumMessageSize = 256 * 1024
+        task.resume()
+
+        // Confirm WebSocket upgrade succeeded by awaiting the server's immediate "ready" (or cached "result") frame.
+        let handshake: WatchStreamSocketMessage? = await withTaskGroup(of: WatchStreamSocketMessage?.self) { group in
+            group.addTask {
+                do {
+                    let msg = try await task.receive()
+                    switch msg {
+                    case .string(let text):
+                        return .text(text)
+                    case .data(let data):
+                        return .binary(data)
+                    @unknown default:
+                        return nil
+                    }
+                } catch {
+                    return nil
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(for: .milliseconds(2500))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+
+        guard case .text(let rawText) = handshake else {
+            task.cancel(with: .goingAway, reason: nil)
+            return nil
+        }
+        switch WatchStreamServerEvent.decode(text: rawText) {
+        case .ready:
+            return (endpoint, URLSessionWatchStreamSocket(task: task))
+        case .result, .partial, .cancelled:
+            return (endpoint, URLSessionWatchStreamSocket(task: task, preloadedMessage: .text(rawText)))
+        default:
+            task.cancel(with: .goingAway, reason: nil)
+            return nil
+        }
     }
 
     func ping(host: String, port: Int, pairingInput: String, watchClientID: String) async throws -> MacPingInfo {

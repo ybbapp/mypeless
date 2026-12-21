@@ -28,6 +28,7 @@
 		A10000140000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B10000140000000000000001 /* Assets.xcassets */; };
 		A10000150000000000000001 /* WatchFaceConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000150000000000000001 /* WatchFaceConfig.swift */; };
 		A10000160000000000000001 /* WatchComplicationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000160000000000000001 /* WatchComplicationsView.swift */; };
+		A10000170000000000000001 /* WatchStreamProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000170000000000000001 /* WatchStreamProtocol.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -54,6 +55,7 @@
 		B10000140000000000000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		B10000150000000000000001 /* WatchFaceConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchFaceConfig.swift; sourceTree = "<group>"; };
 		B10000160000000000000001 /* WatchComplicationsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchComplicationsView.swift; sourceTree = "<group>"; };
+		B10000170000000000000001 /* WatchStreamProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchStreamProtocol.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -116,6 +118,7 @@
 				B10000120000000000000001 /* RouteVerifier.swift */,
 				B10000130000000000000001 /* DeviceProbeCore.swift */,
 				B10000150000000000000001 /* WatchFaceConfig.swift */,
+				B10000170000000000000001 /* WatchStreamProtocol.swift */,
 			);
 			path = Core;
 			sourceTree = "<group>";
@@ -220,6 +223,7 @@
 				A10000120000000000000001 /* RouteVerifier.swift in Sources */,
 				A10000130000000000000001 /* DeviceProbeCore.swift in Sources */,
 				A10000150000000000000001 /* WatchFaceConfig.swift in Sources */,
+				A10000170000000000000001 /* WatchStreamProtocol.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -24,6 +24,7 @@ final class WatchViewModel: ObservableObject {
     @Published private(set) var phase: DictationPhase = .idle
     @Published private(set) var waveform = WaveformLevels(barCount: 9)
     @Published private(set) var elapsedSeconds: Int = 0
+    @Published private(set) var livePartialText: String = ""
     @Published private(set) var lastDictateOutcome: WatchDictateOutcome?
     @Published private(set) var isTestingConnection = false
     @Published var connectionFeedback: String?
@@ -41,6 +42,8 @@ final class WatchViewModel: ObservableObject {
     private let audio = AudioCaptureService()
     private let client = MacDictateClient()
     private var activeSessionID = ""
+    private var activeStream: WatchLiveStreamSession?
+    private var activeStreamUsedLegacyState = false
     private var tickTask: Task<Void, Never>?
     private var tickCounter = 0
     private var wasWristActive = false
@@ -496,26 +499,43 @@ final class WatchViewModel: ObservableObject {
             case .startRecording:
                 waveform.reset()
                 elapsedSeconds = 0
+                livePartialText = ""
                 lastDictateOutcome = nil
+                activeStreamUsedLegacyState = false
                 let sessionID = UUID().uuidString
                 activeSessionID = sessionID
-                notifyMacWatchState("listening", sessionID: sessionID)
-                beginAudioCapture()
+                let stream = startLiveStreamIfAvailable(sessionID: sessionID)
+                activeStream = stream
+                beginAudioCapture(stream: stream)
             case .speechLocked:
                 break
             case .cancelRecordingSilent, .cancelRecording:
                 audio.cancel()
                 waveform.reset()
                 elapsedSeconds = 0
+                livePartialText = ""
+                let stream = activeStream
+                let usedLegacy = activeStreamUsedLegacyState
                 let cancelledSession = activeSessionID
+                activeStream = nil
+                activeStreamUsedLegacyState = false
                 activeSessionID = ""
-                notifyMacWatchState("cancelled", sessionID: cancelledSession)
+                if let stream {
+                    Task { await stream.cancel() }
+                }
+                if usedLegacy || stream == nil {
+                    notifyMacWatchState("cancelled", sessionID: cancelledSession)
+                }
             case .finishAndSend:
-                let pcmData = audio.stop()
+                let capture = audio.stop()
                 waveform.reset()
+                let stream = activeStream
+                let usedLegacy = activeStreamUsedLegacyState
                 let sessionID = activeSessionID.isEmpty ? UUID().uuidString : activeSessionID
+                activeStream = nil
+                activeStreamUsedLegacyState = false
                 activeSessionID = ""
-                uploadAudio(pcmData, sessionID: sessionID)
+                finishDictation(stream: stream, capture: capture, sessionID: sessionID, usedLegacyState: usedLegacy)
             case .hapticStart:
                 WKInterfaceDevice.current().play(.start)
             case .hapticStop:
@@ -526,18 +546,64 @@ final class WatchViewModel: ObservableObject {
                 WKInterfaceDevice.current().play(.failure)
             case .returnedToIdle:
                 elapsedSeconds = 0
+                livePartialText = ""
             }
         }
     }
 
-    private func beginAudioCapture() {
+    private func startLiveStreamIfAvailable(sessionID: String) -> WatchLiveStreamSession? {
+        guard let device = selectedDevice else { return nil }
+        let endpoints = store.orderedEndpoints(for: device)
+        let verifiedEndpoint = probeEngine.state(for: device.id).matchedEndpoint
+        return client.makeLiveStreamSession(
+            endpoints: endpoints,
+            computeToken: device.computeToken,
+            watchClientID: store.watchClientID,
+            sessionID: sessionID,
+            verifiedEndpoint: verifiedEndpoint,
+            onPartial: { [weak self] text in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeSessionID == sessionID, self.machine.isListening else { return }
+                    self.livePartialText = text
+                }
+            },
+            onFallbackActivated: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeSessionID == sessionID, self.machine.isListening else { return }
+                    self.activeStreamUsedLegacyState = true
+                    self.notifyMacWatchState("listening", sessionID: sessionID)
+                }
+            },
+            onServerCancelled: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeSessionID == sessionID, self.machine.isListening else { return }
+                    self.activeStream = nil
+                    self.activeStreamUsedLegacyState = false
+                    self.activeSessionID = ""
+                    let effects = self.machine.handle(.manualCancel(at: Date()))
+                    self.apply(effects)
+                }
+            }
+        )
+    }
+
+    private func beginAudioCapture(stream: WatchLiveStreamSession?) {
         Task { [weak self] in
             guard let self else { return }
             let granted = await self.audio.requestPermission()
             guard granted else {
+                let cancelledStream = self.activeStream
+                let usedLegacy = self.activeStreamUsedLegacyState
                 let cancelledSession = self.activeSessionID
+                self.activeStream = nil
+                self.activeStreamUsedLegacyState = false
                 self.activeSessionID = ""
-                self.notifyMacWatchState("cancelled", sessionID: cancelledSession)
+                if let cancelledStream {
+                    await cancelledStream.cancel()
+                }
+                if usedLegacy || cancelledStream == nil {
+                    self.notifyMacWatchState("cancelled", sessionID: cancelledSession)
+                }
                 let effects = self.machine.handle(.sendCompleted(.failure(message: "请允许麦克风权限"), at: Date()))
                 self.apply(effects)
                 return
@@ -545,15 +611,32 @@ final class WatchViewModel: ObservableObject {
             // User may have lowered wrist or cancelled while awaiting permission.
             guard self.machine.isListening else { return }
             do {
-                try self.audio.start { [weak self] rms in
-                    Task { @MainActor in
-                        self?.handleAudioLevel(rms)
+                try self.audio.start(
+                    onLevel: { [weak self] rms in
+                        Task { @MainActor in
+                            self?.handleAudioLevel(rms)
+                        }
+                    },
+                    onPCMChunk: { chunk in
+                        guard let stream else { return }
+                        Task {
+                            await stream.pushPCM(chunk)
+                        }
                     }
-                }
+                )
             } catch {
+                let cancelledStream = self.activeStream
+                let usedLegacy = self.activeStreamUsedLegacyState
                 let cancelledSession = self.activeSessionID
+                self.activeStream = nil
+                self.activeStreamUsedLegacyState = false
                 self.activeSessionID = ""
-                self.notifyMacWatchState("cancelled", sessionID: cancelledSession)
+                if let cancelledStream {
+                    await cancelledStream.cancel()
+                }
+                if usedLegacy || cancelledStream == nil {
+                    self.notifyMacWatchState("cancelled", sessionID: cancelledSession)
+                }
                 let effects = self.machine.handle(.sendCompleted(.failure(message: "无法开启麦克风"), at: Date()))
                 self.apply(effects)
             }
@@ -568,14 +651,27 @@ final class WatchViewModel: ObservableObject {
         }
     }
 
-    private func uploadAudio(_ pcmData: Data, sessionID: String) {
+    private func finishDictation(
+        stream: WatchLiveStreamSession?,
+        capture: AudioCaptureStopResult,
+        sessionID: String,
+        usedLegacyState: Bool
+    ) {
         guard let device = selectedDevice else {
+            if let stream {
+                Task { await stream.cancel() }
+            }
             let effects = machine.handle(.sendCompleted(.failure(message: "请先在手机配对 Mac"), at: Date()))
             apply(effects)
             return
         }
-        guard !pcmData.isEmpty else {
-            notifyMacWatchState("cancelled", sessionID: sessionID)
+        guard !capture.fullPCM.isEmpty else {
+            if let stream {
+                Task { await stream.cancel() }
+            }
+            if usedLegacyState || stream == nil {
+                notifyMacWatchState("cancelled", sessionID: sessionID)
+            }
             let effects = machine.handle(.sendCompleted(.failure(message: MacClientError.noSpeech.userMessage), at: Date()))
             apply(effects)
             return
@@ -594,55 +690,106 @@ final class WatchViewModel: ObservableObject {
         }()
 
         Task {
+            if let stream {
+                let result = await stream.finish(trailingPCM: capture.trailingChunk)
+                switch result {
+                case .completed(let streamOutcome):
+                    let outcome = WatchDictateOutcome(
+                        endpoint: streamOutcome.endpoint,
+                        finalText: streamOutcome.finalText,
+                        injected: streamOutcome.injected,
+                        copied: streamOutcome.copied
+                    )
+                    completeDictationSuccess(
+                        outcome: outcome,
+                        deviceID: deviceID,
+                        shortName: shortName,
+                        existingInjectEnabled: existingInjectEnabled
+                    )
+                    return
+                case .failed(let error):
+                    if error == .noSpeech && usedLegacyState {
+                        notifyMacWatchState("cancelled", sessionID: sessionID)
+                    }
+                    completeDictationError(error, deviceID: deviceID, shortName: shortName)
+                    return
+                case .cancelled:
+                    let effects = machine.handle(.sendCompleted(.failure(message: "已取消"), at: Date()))
+                    apply(effects)
+                    return
+                case .fallbackRequired:
+                    break
+                }
+            }
+
+            // Smooth HTTP fallback using the exact same sessionID (deduplicated on Mac) and full local PCM buffer.
             do {
                 let outcome = try await client.dictateAndInject(
                     endpoints: endpoints,
                     computeToken: token,
                     watchClientID: clientID,
                     sessionID: sessionID,
-                    pcmData: pcmData
+                    pcmData: capture.fullPCM
                 )
-                lastDictateOutcome = outcome
-                let now = Date()
-                dailyStats.record(text: outcome.finalText, at: now)
-                dailyStats.save()
-
-                store.recordMatchedEndpoint(outcome.endpoint, forDeviceID: deviceID)
-                probeEngine.markOnline(
+                completeDictationSuccess(
+                    outcome: outcome,
                     deviceID: deviceID,
-                    endpoint: outcome.endpoint,
-                    hostName: shortName,
-                    remoteEnabled: true,
-                    injectEnabled: outcome.injected ? true : existingInjectEnabled
+                    shortName: shortName,
+                    existingInjectEnabled: existingInjectEnabled
                 )
-                let effects = machine.handle(.sendCompleted(.success, at: now))
-                apply(effects)
             } catch let error as MacClientError {
                 if error == .noSpeech {
                     notifyMacWatchState("cancelled", sessionID: sessionID)
                 }
-                let message: String
-                switch error {
-                case .unreachable, .routeVerificationFailed:
-                    probeEngine.markOffline(deviceID: deviceID, reason: "离线")
-                    message = "\(shortName) 不在线 · 点此切换"
-                case .unauthorized, .invalidToken:
-                    probeEngine.markOffline(deviceID: deviceID, reason: "配对已失效")
-                    message = error.userMessage
-                case .forbidden:
-                    probeEngine.markOffline(deviceID: deviceID, reason: "已被阻止")
-                    message = error.userMessage
-                default:
-                    message = error.userMessage
-                }
-                let effects = machine.handle(.sendCompleted(.failure(message: message), at: Date()))
-                apply(effects)
+                completeDictationError(error, deviceID: deviceID, shortName: shortName)
             } catch {
                 probeEngine.markOffline(deviceID: deviceID, reason: "离线")
                 let effects = machine.handle(.sendCompleted(.failure(message: "\(shortName) 不在线 · 点此切换"), at: Date()))
                 apply(effects)
             }
         }
+    }
+
+    private func completeDictationSuccess(
+        outcome: WatchDictateOutcome,
+        deviceID: String,
+        shortName: String,
+        existingInjectEnabled: Bool
+    ) {
+        lastDictateOutcome = outcome
+        let now = Date()
+        dailyStats.record(text: outcome.finalText, at: now)
+        dailyStats.save()
+
+        store.recordMatchedEndpoint(outcome.endpoint, forDeviceID: deviceID)
+        probeEngine.markOnline(
+            deviceID: deviceID,
+            endpoint: outcome.endpoint,
+            hostName: shortName,
+            remoteEnabled: true,
+            injectEnabled: outcome.injected ? true : existingInjectEnabled
+        )
+        let effects = machine.handle(.sendCompleted(.success, at: now))
+        apply(effects)
+    }
+
+    private func completeDictationError(_ error: MacClientError, deviceID: String, shortName: String) {
+        let message: String
+        switch error {
+        case .unreachable, .routeVerificationFailed:
+            probeEngine.markOffline(deviceID: deviceID, reason: "离线")
+            message = "\(shortName) 不在线 · 点此切换"
+        case .unauthorized, .invalidToken:
+            probeEngine.markOffline(deviceID: deviceID, reason: "配对已失效")
+            message = error.userMessage
+        case .forbidden:
+            probeEngine.markOffline(deviceID: deviceID, reason: "已被阻止")
+            message = error.userMessage
+        default:
+            message = error.userMessage
+        }
+        let effects = machine.handle(.sendCompleted(.failure(message: message), at: Date()))
+        apply(effects)
     }
 
     private func startTickLoop() {

@@ -9,14 +9,21 @@ enum AudioCaptureError: Error {
     case unavailable
 }
 
+struct AudioCaptureStopResult: Sendable {
+    let fullPCM: Data
+    let trailingChunk: Data?
+}
+
 final class AudioCaptureService: @unchecked Sendable {
     private let queue = DispatchQueue(label: "dev.ybbapp.mypeless.watch.audio")
     private var engine: AVAudioEngine?
     private var converter: AVAudioConverter?
     private var outputFormat: AVAudioFormat?
     private var samples: [Int16] = []
+    private var chunker = WatchPCMChunker()
     private var isCapturing = false
     private var levelHandler: (@Sendable (Float) -> Void)?
+    private var pcmChunkHandler: (@Sendable (Data) -> Void)?
 
     func requestPermission() async -> Bool {
         await withCheckedContinuation { continuation in
@@ -26,7 +33,10 @@ final class AudioCaptureService: @unchecked Sendable {
         }
     }
 
-    func start(onLevel: @escaping @Sendable (Float) -> Void) throws {
+    func start(
+        onLevel: @escaping @Sendable (Float) -> Void,
+        onPCMChunk: (@Sendable (Data) -> Void)? = nil
+    ) throws {
         var thrownError: Error?
         queue.sync {
             stopLocked()
@@ -51,9 +61,11 @@ final class AudioCaptureService: @unchecked Sendable {
                 }
 
                 self.samples.removeAll(keepingCapacity: true)
+                self.chunker.reset()
                 self.outputFormat = targetFormat
                 self.converter = converter
                 self.levelHandler = onLevel
+                self.pcmChunkHandler = onPCMChunk
                 self.engine = engine
                 self.isCapturing = true
 
@@ -72,14 +84,16 @@ final class AudioCaptureService: @unchecked Sendable {
         }
     }
 
-    func stop() -> Data {
-        var result = Data()
+    func stop() -> AudioCaptureStopResult {
+        var full = Data()
+        var trailing: Data?
         queue.sync {
             let captured = self.samples
+            trailing = self.chunker.flush()
             stopLocked()
-            result = AudioPCM.encodeLittleEndian(captured)
+            full = AudioPCM.encodeLittleEndian(captured)
         }
-        return result
+        return AudioCaptureStopResult(fullPCM: full, trailingChunk: trailing)
     }
 
     func cancel() {
@@ -91,6 +105,7 @@ final class AudioCaptureService: @unchecked Sendable {
     private func stopLocked() {
         isCapturing = false
         levelHandler = nil
+        pcmChunkHandler = nil
         if let engine {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
@@ -98,6 +113,7 @@ final class AudioCaptureService: @unchecked Sendable {
         engine = nil
         converter = nil
         outputFormat = nil
+        chunker.reset()
         samples.removeAll(keepingCapacity: false)
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
@@ -127,11 +143,18 @@ final class AudioCaptureService: @unchecked Sendable {
         let chunk = Array(UnsafeBufferPointer(start: pointer, count: frameCount))
         let rms = AudioPCM.rms(samples: chunk)
         let handler = self.levelHandler
+        let pcmHandler = self.pcmChunkHandler
         queue.async { [weak self] in
             guard let self, self.isCapturing else { return }
             let remaining = Int(AudioPCM.sampleRate * 60) - self.samples.count
             if remaining > 0 {
-                self.samples.append(contentsOf: chunk.prefix(remaining))
+                let accepted = Array(chunk.prefix(remaining))
+                self.samples.append(contentsOf: accepted)
+                if let pcmHandler {
+                    for frame in self.chunker.append(accepted) {
+                        pcmHandler(frame)
+                    }
+                }
             }
             handler?(rms)
         }
