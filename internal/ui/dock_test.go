@@ -32,7 +32,7 @@ func TestDockPriorityAndPopover(t *testing.T) {
 	ctrl.setPermissions(granted)
 	waitFor(t, tt, "sync", func() bool { return tt.HasText("Review synced servers") && !tt.HasText("Permissions needed") })
 	syncClick(t, tt, "Review")
-	waitFor(t, tt, "review page", func() bool { return tt.HasText("Sync & About") })
+	waitFor(t, tt, "review page", func() bool { return tt.HasText("Sync & Devices") })
 	opts.UpdateFeed.Publish(updater.UpdateSnapshot{Phase: updater.PhaseUpdateRequired, Incompatible: true, TargetVersion: "3"})
 	waitFor(t, tt, "incompatible", func() bool { return tt.HasText("Update to v3") && !tt.HasText("Review synced servers") })
 	assertNoReactiveBugs(t, tt)

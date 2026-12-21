@@ -91,7 +91,7 @@ func TestSyncSettings(test *testing.T) {
 		waitFor(test, view, text, func() bool { return view.HasExactText(text) })
 	}
 	click("Shortcuts & System")
-	click("Sync & About")
+	click("Sync & Devices")
 	visible("Submitted to iCloud Drive")
 	click("Enable iCloud Sync")
 	visible("Off")
@@ -168,7 +168,6 @@ func TestSyncHistoryRefresh(test *testing.T) {
 func TestSyncSettingsPreserveDraft(test *testing.T) {
 	ctrl := newFakeController(true)
 	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageSettings, nil)), 980, 960)
-	syncClick(test, view, "AI Polish & Models")
 	syncClick(test, view, "LLM Model")
 	view.KeyPress(mygoui.Super, mygoui.KeyA)
 	view.KeyPress(0, mygoui.KeyBackspace)
@@ -179,7 +178,7 @@ func TestSyncSettingsPreserveDraft(test *testing.T) {
 	ctrl.publishLocked(true)
 	ctrl.mu.Unlock()
 	syncClick(test, view, "Shortcuts & System")
-	syncClick(test, view, "Sync & About")
+	syncClick(test, view, "Sync & Devices")
 	waitFor(test, view, "remote update", func() bool { return view.HasText("Syncing…") })
 	syncClick(test, view, "Save Settings")
 	waitFor(test, view, "merged settings", func() bool {
@@ -190,21 +189,36 @@ func TestSyncSettingsPreserveDraft(test *testing.T) {
 
 func TestSyncRefreshPreservesPendingKey(test *testing.T) {
 	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Providers = []domain.ProviderProfile{
+		{
+			ID:              "openai",
+			PluginID:        "openai",
+			Name:            "OpenAI",
+			Protocol:        domain.ProtocolOpenAICompatible,
+			BaseURL:         "https://api.openai.com/v1",
+			CredentialKey:   "provider.openai.api_key",
+			Capabilities:    []string{"llm", "stt"},
+			Enabled:         true,
+			RequiresAPIKey:  true,
+			DefaultLLMModel: "gpt-4o-mini",
+		},
+	}
 	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageSettings, nil)), 980, 960)
-	syncClick(test, view, "AI Polish & Models")
-	syncClick(test, view, "LLM API Key")
+	syncClick(test, view, "API Providers")
+	syncClick(test, view, "Edit OpenAI")
+	syncClick(test, view, "API Key openai")
 	view.Type("pending-key")
 	ctrl.mu.Lock()
 	ctrl.snap.Settings.Theme = domain.ThemeDark
 	ctrl.publishLocked(true)
 	ctrl.mu.Unlock()
 	waitFor(test, view, "remote theme synced while preserving pending key", func() bool {
-		return ctrl.Snapshot().Settings.Theme == domain.ThemeDark && view.HasText("Save LLM Key")
+		return ctrl.Snapshot().Settings.Theme == domain.ThemeDark && view.HasText("Save Key openai")
 	})
-	syncClick(test, view, "Save LLM Key")
+	syncClick(test, view, "Save Key openai")
 	waitFor(test, view, "pending key saved", func() bool {
 		ctrl.mu.Lock()
 		defer ctrl.mu.Unlock()
-		return string(ctrl.secrets["llm.api_key"]) == "pending-key"
+		return string(ctrl.secrets["provider.openai.api_key"]) == "pending-key"
 	})
 }

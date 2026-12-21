@@ -265,7 +265,7 @@ func renderSettingsAgentCLICard(s *appState, lang domain.Language) {
 					return tone
 				})
 			})
-			mygoui.Button(t(s.tr, lang, "settings.omlx.refresh")).Label(s.TPeek("accessibility.refreshAgent")).OnClick(func() { detectAsync(true) })
+			mygoui.Button(t(s.tr, lang, "common.refresh")).Label(s.TPeek("accessibility.refreshAgent")).OnClick(func() { detectAsync(true) })
 		})
 
 		mygoui.DynamicOn(detSig.Get, func(det *agentcli.Detection) {

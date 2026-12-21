@@ -258,10 +258,8 @@ func TestAgentDiagnostics(t *testing.T) {
 	svc := &fakeAgentCLIService{launchRes: agentcli.LaunchResult{Launched: true, AgentProvider: "codex"}}
 	opts.AgentCLI = svc
 	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 2200)
-	if err := view.Click("AI 助手"); err != nil {
-		t.Fatal(err)
-	}
-	syncClick(t, view, "定时与助手")
+	syncClick(t, view, "本地与引擎")
+	syncClick(t, view, "Agent CLI 高级参数")
 	waitFor(t, view, "diagnostics available", func() bool { return view.HasText("让 AI 检查配置") })
 	if err := view.Click("复制脱敏报告"); err != nil {
 		t.Fatal(err)
@@ -540,12 +538,11 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 			return copied && opened && tt.HasText("已复制维护指令并打开词库目录。")
 		})
 
-		// Switch to Tab 1 -> neutral "未检测到" badge, never an error.
-		if err := tt.Click("定时与助手"); err != nil {
-			t.Fatal(err)
-		}
+		// Switch to Config Center -> Local Engines -> neutral "未检测到" badge, never an error.
+		syncClick(t, tt, "定时与助手")
+		syncClick(t, tt, "管理本地 Agent ›")
 		waitFor(t, tt, "agent CLI shows neutral not detected", func() bool {
-			return tt.HasText("本机 AI 助手") && tt.HasText("未检测到可用") && tt.HasText("未找到本机助手。") && !tt.HasText("支持但未安装")
+			return tt.HasText("本地 Agent") && tt.HasText("未检测到") && tt.HasText("未找到本机助手。") && !tt.HasText("支持但未安装")
 		})
 		assertNoReactiveBugs(t, tt)
 	}
@@ -565,7 +562,7 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 		}
 		var clip []string
 		var clipMu sync.Mutex
-		opts := newTestOptions(ctrl, PageAgent, nil)
+		opts := newTestOptions(ctrl, PageSettings, nil)
 		opts.AgentCLI = agentSvc
 		opts.ClipboardWriter = func(s string) {
 			clipMu.Lock()
@@ -574,11 +571,9 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 		}
 		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1800)
 
-		if err := tt.Click("定时与助手"); err != nil {
-			t.Fatal(err)
-		}
+		syncClick(t, tt, "本地与引擎")
 		waitFor(t, tt, "missing configured shows gentle fallback notice", func() bool {
-			return tt.HasText("已选工具未检测到（将自动复制指令）")
+			return tt.HasText("本地 Agent") && tt.HasText("测试启动")
 		})
 		if err := tt.Click("测试启动"); err != nil {
 			t.Fatal(err)
@@ -630,10 +625,10 @@ func TestSettingsV2AgentCLIZeroErrorAndGracefulFallback(t *testing.T) {
 func TestSettingsV2PricingSource(t *testing.T) {
 	ctrl := newFakeController(true)
 	ctrl.snap.Settings.Language = domain.LanguageChinese
-	opts := newTestOptions(ctrl, PageAgent, nil)
+	opts := newTestOptions(ctrl, PageSettings, nil)
 	opts.AgentCLI = &fakeAgentCLIService{}
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1060, 2200)
-	for _, label := range []string{"定时与助手", "Agent CLI 高级参数"} {
+	for _, label := range []string{"本地与引擎", "Agent CLI 高级参数"} {
 		if err := tt.Click(label); err != nil {
 			t.Fatal(err)
 		}
@@ -988,10 +983,9 @@ func TestSettingsV2ScheduledMaintenanceAndLaunchMode(t *testing.T) {
 		return !pm.ShouldPopupOnSchedule() && pm.Enabled && pm.Interval == "weekly" && pm.Weekday == 2
 	})
 
-	// 2. Tab 1 AI Config: Launch Mode defaults to In-app and hides Launch Terminal dropdown.
-	if err := tt.Click("AI 助手"); err != nil {
-		t.Fatal(err)
-	}
+	// 2. Config Center -> Local Engines -> Advanced: Launch Mode defaults to In-app and hides Launch Terminal dropdown.
+	syncClick(t, tt, "管理本地 Agent ›")
+	syncClick(t, tt, "Agent CLI 高级参数")
 	waitFor(t, tt, "launch mode defaults to in-app and hides terminal picker", func() bool {
 		return tt.HasText("运行方式") &&
 			tt.HasText("应用内执行（默认，显示进度）") &&
@@ -1051,12 +1045,10 @@ func TestAgentTestLaunchStaysOnAgentCard(t *testing.T) {
 		},
 		launchRes: agentcli.LaunchResult{Launched: true, AgentProvider: "codex"},
 	}
-	opts := newTestOptions(ctrl, PageAgent, nil)
+	opts := newTestOptions(ctrl, PageSettings, nil)
 	opts.AgentCLI = agentSvc
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1060, 2200)
-	if err := tt.Click("定时与助手"); err != nil {
-		t.Fatal(err)
-	}
+	syncClick(t, tt, "本地与引擎")
 	waitFor(t, tt, "test launch button", func() bool { return tt.HasText("测试启动") && !tt.HasText("支持但未安装") })
 	if err := tt.Click("测试启动"); err != nil {
 		t.Fatal(err)
@@ -1100,9 +1092,8 @@ func TestAgentTestLaunchStaysOnAgentCard(t *testing.T) {
 	waitFor(t, tt, "maintenance console stays in rules card", func() bool {
 		return tt.HasText("maintenance-anchor-ready") && tt.HasText("立即整理词库")
 	})
-	if err := tt.Click("定时与助手"); err != nil {
-		t.Fatal(err)
-	}
+	syncClick(t, tt, "配置中心")
+	syncClick(t, tt, "本地与引擎")
 	waitFor(t, tt, "maintenance console does not jump to agent card", func() bool {
 		return tt.HasText("测试启动") && !tt.HasText("maintenance-anchor-ready")
 	})

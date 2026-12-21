@@ -3,8 +3,6 @@ package ui
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -44,7 +42,12 @@ func (s *appState) bindAgent() {
 func renderAgentPage(s *appState, lang domain.Language, index int) {
 	if index == 1 {
 		renderSchedule(s, lang)
-		renderSettingsAgentCLICard(s, lang)
+		hRow(func() {
+			mygoui.Text(t(s.tr, lang, "settings.localAgent.title")).Style(mutedTextStyle, style.Grow(1), style.Width(0))
+			mygoui.Button(t(s.tr, lang, "settings.localAgent.manageLink")).
+				Style(style.NoShrink(true)).
+				OnClick(func() { s.openConfigCenter(1, "") })
+		}, cardStyle, style.Width(style.Fill), style.Justify(style.SpaceBetween))
 		renderSettingsProfileAndVocabCard(s, lang)
 		return
 	}
@@ -429,23 +432,4 @@ func renderSettingsProfileAndVocabCard(s *appState, lang domain.Language) {
 			return
 		}
 	})
-}
-
-func shortenHomeDir(path string) string {
-	trimmed := strings.TrimSpace(path)
-	if trimmed == "" {
-		return ""
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		cleanHome := filepath.Clean(home)
-		cleanPath := filepath.Clean(trimmed)
-		if cleanPath == cleanHome {
-			return "~"
-		}
-		prefix := cleanHome + string(filepath.Separator)
-		if strings.HasPrefix(cleanPath, prefix) {
-			return "~/" + strings.TrimPrefix(cleanPath, prefix)
-		}
-	}
-	return trimmed
 }

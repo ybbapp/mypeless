@@ -18,11 +18,44 @@ import (
 	"github.com/ybbapp/mypeless/internal/updater"
 )
 
+// renderHarnessHistoryHook renders the Agent Sessions tab (index 1) of PageHistory.
+// Concurrent unit-w2-ui-harness-history overrides this in harness_history.go's init().
+var renderHarnessHistoryHook = func(s *appState, lang domain.Language) {
+	mygoui.Column().Style(style.Width(style.Fill), style.Padding(20, 24)).Children(func() {
+		mygoui.Text(t(s.tr, lang, "history.harness.emptyTitle")).Style(mutedTextStyle)
+	})
+}
+
+func renderMigrationNoticeBanner(s *appState, lang domain.Language) {
+	mygoui.Show(func() bool {
+		return !s.migrationNoticeDismissed.Get() && strings.TrimSpace(s.snap.Get().Settings.MigrationNotice) != ""
+	}, func() {
+		mygoui.Column().Style(infoBox(12, 14), style.Width(style.Fill), style.Gap(6)).Children(func() {
+			hRow(func() {
+				mygoui.Column().Style(style.Grow(1), style.Width(0), style.Gap(3)).Children(func() {
+					mygoui.Text(t(s.tr, lang, "settings.migration.title")).Style(style.FontSize(13), style.FontWeight(style.Semibold), style.Width(style.Fill))
+					mygoui.Text(func() string { return strings.TrimSpace(s.snap.Get().Settings.MigrationNotice) }).Style(mutedTextStyle, style.Width(style.Fill))
+				})
+				mygoui.Button(t(s.tr, lang, "settings.migration.dismiss")).
+					Style(style.NoShrink(true)).
+					OnClick(s.dismissMigrationNotice)
+			}, style.Justify(style.SpaceBetween))
+		})
+	})
+}
+
 func renderSettingsPage(s *appState, lang domain.Language, page Page) {
 	label := func(key string) string { return t(s.tr, lang, key) }
+	if page == PagePolish {
+		page = PageSettings
+	}
 	tab := mygoui.NewSignal(0)
 	qrExpanded := mygoui.NewSignal(false)
 	mygoui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+		if page == PageSettings {
+			tab = s.configTab
+			mygoui.Tabs(tab, label("settings.tab.capabilities"), label("settings.tab.local"), label("settings.tab.providers")).Style(style.Padding(8, 24))
+		}
 		if page == PageAgent {
 			tab = s.agentTab
 			mygoui.Tabs(tab, label("agent.session"), label("agent.schedule")).Style(style.Padding(8, 24))
@@ -32,11 +65,15 @@ func renderSettingsPage(s *appState, lang domain.Language, page Page) {
 			mygoui.Tabs(tab, label("nav.general"), label("nav.permissions"), label("nav.sync")).Style(style.Padding(8, 24))
 		}
 		if page == PageHistory {
-			mygoui.Tabs(tab, label("nav.records"), label("usage.title")).Style(style.Padding(8, 24))
+			mygoui.Tabs(tab, label("nav.records"), label("nav.harnessHistory"), label("usage.title")).Style(style.Padding(8, 24))
 		}
 		mygoui.DynamicOn(tab.Get, func(index int) {
 			if page == PageHistory && index == 0 {
 				renderHistoryPage(s, lang)
+				return
+			}
+			if page == PageHistory && index == 1 {
+				renderHarnessHistoryHook(s, lang)
 				return
 			}
 			mygoui.ScrollView().Style(style.Width(style.Fill), style.Grow(1)).Children(func() {
@@ -46,7 +83,7 @@ func renderSettingsPage(s *appState, lang domain.Language, page Page) {
 							mygoui.Text(func() string {
 								settings := s.snap.Get().Settings
 								return t(s.tr, lang, "sync.endpointPending", settings.STT.BaseURL, settings.LLM.BaseURL)
-							}).Style(mutedTextStyle)
+							}).Style(mutedTextStyle, style.Width(style.Fill))
 							mygoui.Button(t(s.tr, lang, "sync.approve")).OnClick(func() {
 								reviewed := s.snap.Peek().Settings
 								if controller, ok := s.ctrl.(interface {
@@ -57,6 +94,7 @@ func renderSettingsPage(s *appState, lang domain.Language, page Page) {
 							})
 						})
 						renderSyncCard(s, lang)
+						renderLANPairingCard(s, lang)
 						renderSettingsAboutCard(s, lang)
 						return
 					}
@@ -76,17 +114,28 @@ func renderSettingsPage(s *appState, lang domain.Language, page Page) {
 							} else {
 								renderSettingsPrimaryHotkeyCard(s, lang)
 								renderSettingsAppearanceCard(s, lang)
-								mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() { renderOutputOptions(s, lang) })
+								mygoui.Column().Style(cardStyle, style.Width(style.Fill), style.Gap(12)).Children(func() { renderOutputOptions(s, lang) })
 							}
-						case PagePolish:
-							renderSettingsAIPolishCard(s, lang)
 						case PageAgent:
 							renderAgentPage(s, lang, index)
 						case PageScenes:
 							renderSettingsProfileAndVocabCard(s, lang)
 							renderSceneRules(s, lang)
 						default:
-							renderSettingsSpeech(s, lang, qrExpanded)
+							renderMigrationNoticeBanner(s, lang)
+							renderSyncMissingBanner(s, lang)
+							switch index {
+							case 1:
+								if domain.OmniSupported() {
+									renderOmniEngineCard(s, lang)
+								}
+								renderLocalAgentCard(s, lang)
+							case 2:
+								renderConfigProvidersTab(s, lang)
+							default:
+								renderSettingsSpeech(s, lang, qrExpanded)
+								renderSettingsAIPolishCard(s, lang)
+							}
 						}
 					})
 				})
@@ -128,7 +177,7 @@ func renderSavePill(s *appState, lang domain.Language) {
 }
 
 func soundCard(s *appState, target string) mygoui.Element {
-	card := mygoui.Column().Style(cardStyle, style.Gap(12))
+	card := mygoui.Column().Style(cardStyle, style.Width(style.Fill), style.Gap(12))
 	if s.soundTarget == target {
 		s.soundTarget = ""
 		card.ScrollIntoView(mygoui.ScrollIntoViewOptions{Align: style.Start})
@@ -142,6 +191,88 @@ func soundCard(s *appState, target string) mygoui.Element {
 		}))
 	}
 	return card
+}
+
+type sttEngineChoice struct {
+	Label      string
+	Provider   domain.STTProvider
+	ProviderID string
+	Profile    *domain.ProviderProfile
+}
+
+func buildSTTEngineChoices(s *appState, lang domain.Language, cur domain.STTConfig, providers []domain.ProviderProfile) []sttEngineChoice {
+	var out []sttEngineChoice
+	if domain.OmniSupported() {
+		out = append(out, sttEngineChoice{
+			Label:    sttProviderName(s.tr, lang, domain.STTSGLangOmni),
+			Provider: domain.STTSGLangOmni,
+		})
+	}
+	out = append(out, sttEngineChoice{
+		Label:    sttProviderName(s.tr, lang, domain.STTAppleSpeech),
+		Provider: domain.STTAppleSpeech,
+	})
+	matchedCur := cur.Provider == "" || cur.Provider == domain.STTAppleSpeech || (cur.Provider == domain.STTSGLangOmni && domain.OmniSupported())
+	for _, p := range providers {
+		if !p.Enabled || !providerHasCapability(p, "stt") {
+			continue
+		}
+		cp := p
+		prov := domain.STTProvider(p.Protocol)
+		if p.Protocol == domain.ProtocolOpenAICompatible {
+			prov = domain.STTOpenAI
+		}
+		out = append(out, sttEngineChoice{
+			Label:      p.Name,
+			Provider:   prov,
+			ProviderID: p.ID,
+			Profile:    &cp,
+		})
+		if cur.ProviderID != "" && cur.ProviderID == p.ID {
+			matchedCur = true
+		}
+	}
+	if !matchedCur && cur.Provider != "" {
+		out = append(out, sttEngineChoice{
+			Label:    sttProviderName(s.tr, lang, cur.Provider),
+			Provider: cur.Provider,
+		})
+	}
+	return out
+}
+
+func currentSTTEngineLabel(choices []sttEngineChoice, cur domain.STTConfig) string {
+	if cur.ProviderID != "" {
+		for _, ch := range choices {
+			if ch.ProviderID == cur.ProviderID {
+				return ch.Label
+			}
+		}
+	}
+	target := cur.Provider
+	if target == "" {
+		target = domain.STTAppleSpeech
+	}
+	for _, ch := range choices {
+		if ch.ProviderID == "" && ch.Provider == target {
+			return ch.Label
+		}
+	}
+	if len(choices) > 0 {
+		return choices[0].Label
+	}
+	return ""
+}
+
+func sttEngineRouteBadge(s *appState, lang domain.Language, cfg domain.STTConfig) (string, badgeTone) {
+	switch {
+	case cfg.Provider == domain.STTSGLangOmni:
+		return t(s.tr, lang, "settings.capabilities.routeLocalStream"), toneSuccess
+	case cfg.Provider == "" || cfg.Provider == domain.STTAppleSpeech:
+		return t(s.tr, lang, "settings.capabilities.routeSystemOffline"), toneSuccess
+	default:
+		return t(s.tr, lang, "settings.capabilities.routeCloudAPI"), toneInfo
+	}
 }
 
 func renderSettingsSpeech(s *appState, lang domain.Language, qrExpanded *mygoui.Signal[bool]) {
@@ -195,7 +326,7 @@ func renderSettingsSpeech(s *appState, lang domain.Language, qrExpanded *mygoui.
 
 	// Card 1: Minimal Microphone Card
 	soundCard(s, "mic").Children(func() {
-		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10)).Children(func() {
+		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10), style.Wrap(true)).Children(func() {
 			mygoui.Text(t(s.tr, lang, "settings.audioInput")).Style(sectionTitleStyle)
 			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.NoShrink(true)).Children(func() {
 				mygoui.Select(devSelected, devOptions).Label(t(s.tr, lang, "settings.audioInput"))
@@ -229,175 +360,295 @@ func renderSettingsSpeech(s *appState, lang domain.Language, qrExpanded *mygoui.
 
 	renderPhoneMicPanel(s, lang, true, qrExpanded)
 
-	// Card 2: Speech-to-Text (Engine + Language + Model only; zero server/key forms)
-	providers := []domain.STTProvider{
-		domain.STTAppleSpeech,
-		domain.STTOpenAI,
-		domain.STTDeepgram,
-		domain.STTAssemblyAI,
-		domain.STTAliyun,
-		domain.STTVolcengine,
-	}
-	if domain.OmniSupported() {
-		providers = append([]domain.STTProvider{domain.STTSGLangOmni}, providers...)
-	}
-	provNames := make([]string, len(providers))
-	for i, p := range providers {
-		provNames[i] = sttProviderName(s.tr, lang, p)
-	}
-	provSelected := mygoui.NewSignal(sttProviderName(s.tr, lang, draft.STT.Provider))
+	// Card 2: Speech Recognition (pure selector: zero API Key inputs, zero BaseURL inputs)
 	sttOnDeviceSig := mygoui.NewSignal(draft.STT.RequireOnDevice)
-
-	watchChange(provSelected.Get, func(name string) {
-		for i, n := range provNames {
-			if n == name {
-				p := providers[i]
-				s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
-					applySTTProviderDefaults(&cfg.STT, p, lang)
-					return cfg
-				})
-				s.sttKeyDraft.Set("")
-				s.settingsDirty.Set(true)
-
-				break
-			}
-		}
-	})
 	watchChange(sttOnDeviceSig.Get, func(v bool) {
 		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.RequireOnDevice = v; return c })
 		s.settingsDirty.Set(true)
 	})
 
 	soundCard(s, "engine").Children(func() {
-		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10)).Children(func() {
-			mygoui.Text(t(s.tr, lang, "settings.speechToText")).Style(sectionTitleStyle)
-			mygoui.Select(provSelected, provNames).Label(t(s.tr, lang, "settings.provider"))
-		})
+		mygoui.DynamicOn(func() string {
+			providers := s.listProviders()
+			var b strings.Builder
+			fmt.Fprintf(&b, "%d|", s.providersRev.Get())
+			for _, p := range providers {
+				if p.Enabled && providerHasCapability(p, "stt") {
+					fmt.Fprintf(&b, "%s:%s;", p.ID, p.Name)
+				}
+			}
+			return b.String()
+		}, func(_ string) {
+			curSTT := s.settingsDraft.Peek().STT
+			providers := s.peekProviders()
+			choices := buildSTTEngineChoices(s, lang, curSTT, providers)
+			labels := make([]string, len(choices))
+			for i, ch := range choices {
+				labels[i] = ch.Label
+			}
+			provSelected := mygoui.NewSignal(currentSTTEngineLabel(choices, curSTT))
+			hasCloudSTT := false
+			for _, p := range providers {
+				if p.Enabled && providerHasCapability(p, "stt") {
+					hasCloudSTT = true
+					break
+				}
+			}
 
-		mygoui.DynamicOn(func() domain.STTProvider { return s.settingsDraft.Get().STT.Provider }, func(prov domain.STTProvider) {
-			if prov == domain.STTAppleSpeech || prov == "" {
-				appleLangs := appleSpeechLanguageOptions(lang)
-				curLoc := normalizeAppleSpeechLocale(s.settingsDraft.Peek().STT.Language, lang)
-				appleLangSel := mygoui.NewSignal(labelForOption(appleLangs, curLoc))
-				watchChange(appleLangSel.Get, func(lbl string) {
-					if val, ok := valueForOption(appleLangs, lbl); ok {
+			watchChange(provSelected.Get, func(lbl string) {
+				for _, ch := range choices {
+					if ch.Label != lbl {
+						continue
+					}
+					s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
+						if ch.Profile != nil {
+							p := *ch.Profile
+							cfg.STT.ProviderID = p.ID
+							cfg.STT.Provider = ch.Provider
+							cfg.STT.BaseURL = p.BaseURL
+							cfg.STT.CredentialKey = providerCredentialKey(p)
+							cfg.STT.Model = p.DefaultSTTModel
+							if cfg.STT.Model == "" {
+								cfg.STT.Model = sttDefaultModel(ch.Provider)
+							}
+							if cfg.STT.Provider == domain.STTAliyun && strings.TrimSpace(cfg.STT.Region) == "" {
+								cfg.STT.Region = "cn-beijing"
+							}
+							if cfg.STT.Provider == domain.STTVolcengine && strings.TrimSpace(cfg.STT.ResourceID) == "" {
+								cfg.STT.ResourceID = "volc.seedasr.auc"
+							}
+						} else {
+							applySTTProviderDefaults(&cfg.STT, ch.Provider, lang)
+						}
+						return cfg
+					})
+					s.settingsDirty.Set(true)
+					break
+				}
+			})
+
+			// Header row: title + transparent route badge + engine selector
+			hRow(func() {
+				hRow(func() {
+					mygoui.Text(t(s.tr, lang, "settings.speechToText")).Style(sectionTitleStyle)
+					reactiveStatusBadge(func() string {
+						lbl, _ := sttEngineRouteBadge(s, lang, s.settingsDraft.Get().STT)
+						return lbl
+					}, func() badgeTone {
+						_, tone := sttEngineRouteBadge(s, lang, s.settingsDraft.Get().STT)
+						return tone
+					})
+				}, style.Gap(8), style.Wrap(true))
+
+				mygoui.Select(provSelected, labels).Label(t(s.tr, lang, "settings.provider"))
+			}, style.Justify(style.SpaceBetween), style.Wrap(true))
+
+			mygoui.DynamicOn(func() string {
+				st := s.settingsDraft.Get().STT
+				return string(st.Provider) + "|" + st.ProviderID
+			}, func(_ string) {
+				st := s.settingsDraft.Peek().STT
+				prov := st.Provider
+
+				if prov == domain.STTAppleSpeech || prov == "" {
+					appleLangs := appleSpeechLanguageOptions(lang)
+					curLoc := normalizeAppleSpeechLocale(st.Language, lang)
+					appleLangSel := mygoui.NewSignal(labelForOption(appleLangs, curLoc))
+					watchChange(appleLangSel.Get, func(lbl string) {
+						if val, ok := valueForOption(appleLangs, lbl); ok {
+							s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.Language = val; return c })
+							s.settingsDirty.Set(true)
+						}
+					})
+
+					mygoui.Column().Style(style.Width(style.Fill), style.Gap(10)).Children(func() {
+						mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
+							statusBadge(t(s.tr, lang, "settings.sttAppleBadge"), toneSuccess)
+							mygoui.Text(t(s.tr, lang, "settings.sttAppleSummary")).Style(mutedTextStyle, style.Grow(1), style.Width(0))
+						})
+						mygoui.Divider()
+						mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10), style.Wrap(true)).Children(func() {
+							mygoui.Text(t(s.tr, lang, "settings.sttLanguage")).Style(smallLabelStyle)
+							mygoui.Select(appleLangSel, optionLabels(appleLangs)).Label(t(s.tr, lang, "settings.sttLanguage"))
+						})
+						mygoui.Divider()
+						renderSTTQuickLanguagesSection(s, lang)
+						mygoui.Divider()
+						settingSwitchRow(t(s.tr, lang, "settings.onDeviceOnly"), t(s.tr, lang, "settings.onDeviceOnlyHint"), sttOnDeviceSig)
+						if domain.OmniSupported() {
+							mygoui.Divider()
+							renderLocalSTTRecommendationCallout(s, lang, func() {
+								provSelected.Set(sttProviderName(s.tr, lang, domain.STTSGLangOmni))
+							})
+						}
+					})
+					return
+				}
+
+				if prov == domain.STTSGLangOmni && domain.OmniSupported() {
+					renderTab0OmniSummary(s, lang)
+					return
+				}
+
+				// Cloud STT provider selector options (zero API Key inputs, zero BaseURL inputs)
+				cloudLangs := cloudSTTLanguageOptions(lang)
+				cloudLangSel := mygoui.NewSignal(labelForOption(cloudLangs, st.Language))
+				watchChange(cloudLangSel.Get, func(lbl string) {
+					if val, ok := valueForOption(cloudLangs, lbl); ok {
 						s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.Language = val; return c })
 						s.settingsDirty.Set(true)
 					}
 				})
 
-				mygoui.Column().Style(style.Gap(10)).Children(func() {
-					mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
-						statusBadge(t(s.tr, lang, "settings.sttAppleBadge"), toneSuccess)
-						mygoui.Text(t(s.tr, lang, "settings.sttAppleSummary")).Style(mutedTextStyle, style.Grow(1), style.Width(0))
-					})
-					mygoui.Divider()
-					mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10)).Children(func() {
+				mygoui.Divider()
+				mygoui.Column().Style(style.Width(style.Fill), style.Gap(10)).Children(func() {
+					mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10), style.Wrap(true)).Children(func() {
 						mygoui.Text(t(s.tr, lang, "settings.sttLanguage")).Style(smallLabelStyle)
-						mygoui.Select(appleLangSel, optionLabels(appleLangs)).Label(t(s.tr, lang, "settings.sttLanguage"))
+						mygoui.Select(cloudLangSel, optionLabels(cloudLangs)).Label(t(s.tr, lang, "settings.sttLanguage"))
 					})
-					mygoui.Divider()
-					renderSTTQuickLanguagesSection(s, lang)
-					mygoui.Divider()
-					settingSwitchRow(t(s.tr, lang, "settings.onDeviceOnly"), t(s.tr, lang, "settings.onDeviceOnlyHint"), sttOnDeviceSig)
-					mygoui.Divider()
-					if domain.OmniSupported() {
-						renderLocalSTTRecommendationCallout(s, lang, func() {
-							provSelected.Set(sttProviderName(s.tr, lang, domain.STTSGLangOmni))
+
+					if modelOpts := sttModelOptions(prov); len(modelOpts) > 0 {
+						curModel := st.Model
+						if strings.TrimSpace(curModel) == "" {
+							curModel = sttDefaultModel(prov)
+						}
+						modelSel := mygoui.NewSignal(labelForOption(modelOpts, curModel))
+						watchChange(modelSel.Get, func(lbl string) {
+							if val, ok := valueForOption(modelOpts, lbl); ok {
+								s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.Model = val; return c })
+								s.settingsDirty.Set(true)
+							}
+						})
+						mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10), style.Wrap(true)).Children(func() {
+							mygoui.Text(t(s.tr, lang, "settings.model")).Style(smallLabelStyle)
+							mygoui.Select(modelSel, optionLabels(modelOpts)).Label("STT " + t(s.tr, lang, "settings.model"))
 						})
 					}
+
+					if prov == domain.STTAliyun {
+						regionOpts := aliyunRegionOptions(lang)
+						curRegion := st.Region
+						if strings.TrimSpace(curRegion) == "" {
+							curRegion = "cn-beijing"
+						}
+						regionSel := mygoui.NewSignal(labelForOption(regionOpts, curRegion))
+						watchChange(regionSel.Get, func(lbl string) {
+							if val, ok := valueForOption(regionOpts, lbl); ok {
+								s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.Region = val; return c })
+								s.settingsDirty.Set(true)
+							}
+						})
+						mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10), style.Wrap(true)).Children(func() {
+							mygoui.Text(t(s.tr, lang, "settings.aliyunQwenRegion")).Style(smallLabelStyle)
+							mygoui.Select(regionSel, optionLabels(regionOpts)).Label(t(s.tr, lang, "settings.aliyunQwenRegion"))
+						})
+					}
+
+					if prov == domain.STTVolcengine {
+						resOpts := volcengineResourceOptions(lang)
+						curRes := st.ResourceID
+						if strings.TrimSpace(curRes) == "" {
+							curRes = "volc.seedasr.auc"
+						}
+						resSel := mygoui.NewSignal(labelForOption(resOpts, curRes))
+						watchChange(resSel.Get, func(lbl string) {
+							if val, ok := valueForOption(resOpts, lbl); ok {
+								s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.ResourceID = val; return c })
+								s.settingsDirty.Set(true)
+							}
+						})
+						mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10), style.Wrap(true)).Children(func() {
+							mygoui.Text(t(s.tr, lang, "settings.volcengineResourceId")).Style(smallLabelStyle)
+							mygoui.Select(resSel, optionLabels(resOpts)).Label(t(s.tr, lang, "settings.volcengineResourceId"))
+						})
+					}
+
+					// Quiet link to API Providers tab for key/endpoint edits
+					hRow(func() {
+						mygoui.Text(t(s.tr, lang, "settings.capabilities.keyManagedHint")).Style(mutedTextStyle, style.Grow(1), style.Width(0))
+						mygoui.Button(t(s.tr, lang, "settings.capabilities.editProvider")).
+							Style(style.NoShrink(true)).
+							OnClick(func() {
+								if st.ProviderID != "" {
+									s.openProviderEdit(st.ProviderID)
+								} else {
+									s.openConfigCenter(2, "")
+								}
+							})
+					}, style.Justify(style.SpaceBetween), style.Wrap(true))
 				})
-				return
-			}
-
-			if prov == domain.STTSGLangOmni && domain.OmniSupported() {
-				mygoui.Text(t(s.tr, lang, "settings.omni.engineSummary")).Style(mutedTextStyle)
-				return
-			}
-
-			cloudLangs := cloudSTTLanguageOptions(lang)
-			cloudLangSel := mygoui.NewSignal(labelForOption(cloudLangs, s.settingsDraft.Peek().STT.Language))
-			watchChange(cloudLangSel.Get, func(lbl string) {
-				if val, ok := valueForOption(cloudLangs, lbl); ok {
-					s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.Language = val; return c })
-					s.settingsDirty.Set(true)
-				}
 			})
 
-			mygoui.Column().Style(subtleCardStyle, style.Gap(10)).Children(func() {
-				// Language (defaults to auto multilingual / mixed CN-EN)
-				mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10)).Children(func() {
-					mygoui.Text(t(s.tr, lang, "settings.sttLanguage")).Style(smallLabelStyle)
-					mygoui.Select(cloudLangSel, optionLabels(cloudLangs)).Label(t(s.tr, lang, "settings.sttLanguage"))
-				})
-
-				// Model
-				if modelOpts := sttModelOptions(prov); len(modelOpts) > 0 {
-					curModel := s.settingsDraft.Peek().STT.Model
-					if strings.TrimSpace(curModel) == "" {
-						curModel = sttDefaultModel(prov)
-					}
-					modelSel := mygoui.NewSignal(labelForOption(modelOpts, curModel))
-					watchChange(modelSel.Get, func(lbl string) {
-						if val, ok := valueForOption(modelOpts, lbl); ok {
-							s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.Model = val; return c })
-							s.settingsDirty.Set(true)
-						}
-					})
-					mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10)).Children(func() {
-						mygoui.Text(t(s.tr, lang, "settings.model")).Style(smallLabelStyle)
-						mygoui.Select(modelSel, optionLabels(modelOpts)).Label("STT " + t(s.tr, lang, "settings.model"))
-					})
-				}
-
-				// Provider-specific required selector: Aliyun region / Volcengine resource ID
-				if prov == domain.STTAliyun {
-					regionOpts := aliyunRegionOptions(lang)
-					curRegion := s.settingsDraft.Peek().STT.Region
-					if strings.TrimSpace(curRegion) == "" {
-						curRegion = "cn-beijing"
-					}
-					regionSel := mygoui.NewSignal(labelForOption(regionOpts, curRegion))
-					watchChange(regionSel.Get, func(lbl string) {
-						if val, ok := valueForOption(regionOpts, lbl); ok {
-							s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.Region = val; return c })
-							s.settingsDirty.Set(true)
-						}
-					})
-					mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10)).Children(func() {
-						mygoui.Text(t(s.tr, lang, "settings.aliyunQwenRegion")).Style(smallLabelStyle)
-						mygoui.Select(regionSel, optionLabels(regionOpts)).Label(t(s.tr, lang, "settings.aliyunQwenRegion"))
-					})
-				}
-
-				if prov == domain.STTVolcengine {
-					resOpts := volcengineResourceOptions(lang)
-					curRes := s.settingsDraft.Peek().STT.ResourceID
-					if strings.TrimSpace(curRes) == "" {
-						curRes = "volc.seedasr.auc"
-					}
-					resSel := mygoui.NewSignal(labelForOption(resOpts, curRes))
-					watchChange(resSel.Get, func(lbl string) {
-						if val, ok := valueForOption(resOpts, lbl); ok {
-							s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.ResourceID = val; return c })
-							s.settingsDirty.Set(true)
-						}
-					})
-					mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(10)).Children(func() {
-						mygoui.Text(t(s.tr, lang, "settings.volcengineResourceId")).Style(smallLabelStyle)
-						mygoui.Select(resSel, optionLabels(resOpts)).Label(t(s.tr, lang, "settings.volcengineResourceId"))
-					})
-				}
-
-			})
+			if !hasCloudSTT {
+				mygoui.Divider()
+				hRow(func() {
+					mygoui.Text(t(s.tr, lang, "settings.capabilities.wantCloudSTT")).Style(mutedTextStyle, style.Grow(1), style.Width(0))
+					mygoui.Button(t(s.tr, lang, "settings.capabilities.addProviderLink")).
+						Style(style.NoShrink(true)).
+						OnClick(func() { s.openConfigCenter(2, "") })
+				}, style.Justify(style.SpaceBetween), style.Wrap(true))
+			}
 		})
 	})
-	mygoui.DynamicOn(func() domain.STTProvider { return s.settingsDraft.Get().STT.Provider }, func(provider domain.STTProvider) {
-		if provider == domain.STTSGLangOmni && domain.OmniSupported() {
-			renderOmniEngineCard(s, lang)
-		} else if isCloudSTTProvider(provider) {
-			renderSettingsCloudSTTKeysCard(s, lang)
+}
+
+func renderTab0OmniSummary(s *appState, lang domain.Language) {
+	p := newOmniPanelController(s, lang)
+	langOpts := omniLanguageOptions(s.tr, lang)
+	langSel := mygoui.NewSignal(labelForOption(langOpts, s.settingsDraft.Peek().STT.Language))
+	watchChange(langSel.Get, func(lbl string) {
+		if val, ok := valueForOption(langOpts, lbl); ok {
+			s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.STT.Language = val; return c })
+			s.settingsDirty.Set(true)
 		}
+	})
+
+	mygoui.Divider()
+	mygoui.Column().Style(style.Width(style.Fill), style.Gap(10)).Children(func() {
+		// Compact status summary + "Manage Models ›"
+		hRow(func() {
+			hRow(func() {
+				mygoui.Text(func() string {
+					activeID := p.activeModelID(s.settingsDraft.Get().STT, p.getInst())
+					return t(s.tr, lang, "settings.capabilities.currentModel", omniFriendlyModelName(activeID))
+				}).Style(style.FontSize(13), style.FontWeight(style.Medium))
+				reactiveStatusBadge(func() string {
+					txt, _ := omniStatusBadgeInfo(s.tr, lang, p.getInst(), p.getStatus(), p.actionBusy.Get())
+					return txt
+				}, func() badgeTone {
+					_, tone := omniStatusBadgeInfo(s.tr, lang, p.getInst(), p.getStatus(), p.actionBusy.Get())
+					return tone
+				})
+			}, style.Grow(1), style.Width(0), style.Wrap(true))
+
+			mygoui.Button(t(s.tr, lang, "settings.capabilities.manageModels")).
+				Style(style.NoShrink(true)).
+				OnClick(func() { s.openConfigCenter(1, "") })
+		}, style.Justify(style.SpaceBetween), style.Wrap(true))
+
+		// Inline compact install/progress strip if not installed or currently downloading
+		mygoui.DynamicOn(func() string {
+			inst := p.getInst()
+			activeID := p.activeModelID(s.settingsDraft.Get().STT, inst)
+			activeModel, found := p.findModel(inst, activeID)
+			return fmt.Sprintf("%t|%t|%t|%s", inst.RuntimeInstalled, inst.Busy, found && activeModel.Installed, activeID)
+		}, func(_ string) {
+			inst := p.peekInst()
+			activeID := p.activeModelID(s.settingsDraft.Peek().STT, inst)
+			activeModel, found := p.findModel(inst, activeID)
+			if inst.Busy {
+				p.renderProgressStrip()
+				return
+			}
+			if !inst.RuntimeInstalled || !(found && activeModel.Installed) {
+				p.renderInstallStrip(inst, activeID, activeModel, found && activeModel.Installed)
+			}
+		})
+
+		hRow(func() {
+			mygoui.Text(t(s.tr, lang, "settings.sttLanguage")).Style(smallLabelStyle)
+			mygoui.Select(langSel, optionLabels(langOpts)).Label(t(s.tr, lang, "settings.sttLanguage"))
+		}, style.Justify(style.SpaceBetween), style.Wrap(true))
 	})
 }
 
@@ -628,6 +879,137 @@ func codexEffortSelectOptions(tr *i18n.Translator, lang domain.Language, catalog
 	}
 }
 
+type llmSourceChoice struct {
+	Key        string // "codex", "provider:<id>", or "legacy:<provider>"
+	Label      string
+	IsCodex    bool
+	ProviderID string
+	Profile    *domain.ProviderProfile
+	LegacyCfg  *domain.LLMConfig
+}
+
+func buildLLMSourceChoices(lang domain.Language, codexAvailable bool, cur domain.LLMConfig, providers []domain.ProviderProfile, compactCodex bool) []llmSourceChoice {
+	var out []llmSourceChoice
+	codexLabel := codexPresetLabel(lang, codexAvailable)
+	if compactCodex {
+		codexLabel = "Codex"
+		if !codexAvailable {
+			codexLabel = trBi(lang, "Codex (Missing)", "Codex（未安装）")
+		}
+	}
+	codexChoice := llmSourceChoice{
+		Key:     "codex",
+		Label:   codexLabel,
+		IsCodex: true,
+	}
+	if codexAvailable {
+		out = append(out, codexChoice)
+	}
+	matchedCur := cur.IsCodex() || (strings.TrimSpace(cur.Provider) == "" && strings.TrimSpace(cur.BaseURL) == "" && strings.TrimSpace(cur.ProviderID) == "")
+	for _, p := range providers {
+		if !p.Enabled || !providerHasCapability(p, "llm") {
+			continue
+		}
+		cp := p
+		out = append(out, llmSourceChoice{
+			Key:        "provider:" + p.ID,
+			Label:      p.Name,
+			ProviderID: p.ID,
+			Profile:    &cp,
+		})
+		if cur.ProviderID != "" && cur.ProviderID == p.ID {
+			matchedCur = true
+		} else if cur.ProviderID == "" && !cur.IsCodex() && strings.EqualFold(strings.TrimSpace(cur.Provider), p.PluginID) && strings.EqualFold(strings.TrimRight(cur.BaseURL, "/"), strings.TrimRight(p.BaseURL, "/")) {
+			matchedCur = true
+		}
+	}
+	if !matchedCur {
+		cp := cur
+		lbl := domain.FormatProviderDisplayName(cur.Provider)
+		if lbl == "" {
+			lbl = providerShortHost(cur.BaseURL)
+		}
+		if lbl == "" {
+			lbl = trBi(lang, "Custom Endpoint", "自定义端点")
+		}
+		out = append(out, llmSourceChoice{
+			Key:       "legacy:" + strings.ToLower(strings.TrimSpace(cur.Provider)),
+			Label:     lbl,
+			LegacyCfg: &cp,
+		})
+	}
+	if !codexAvailable {
+		out = append(out, codexChoice)
+	}
+	return out
+}
+
+func matchLLMSourceChoice(choices []llmSourceChoice, cfg domain.LLMConfig) llmSourceChoice {
+	if cfg.IsCodex() {
+		for _, ch := range choices {
+			if ch.IsCodex {
+				return ch
+			}
+		}
+	}
+	if cfg.ProviderID != "" {
+		for _, ch := range choices {
+			if ch.ProviderID == cfg.ProviderID {
+				return ch
+			}
+		}
+	}
+	for _, ch := range choices {
+		if ch.Profile != nil && strings.EqualFold(strings.TrimSpace(cfg.Provider), ch.Profile.PluginID) &&
+			(strings.TrimSpace(cfg.BaseURL) == "" || strings.EqualFold(strings.TrimRight(cfg.BaseURL, "/"), strings.TrimRight(ch.Profile.BaseURL, "/"))) {
+			return ch
+		}
+	}
+	for _, ch := range choices {
+		if ch.LegacyCfg != nil {
+			return ch
+		}
+	}
+	if len(choices) > 0 {
+		return choices[0]
+	}
+	return llmSourceChoice{}
+}
+
+func applyLLMSourceChoice(dst *domain.LLMConfig, ch llmSourceChoice) {
+	if ch.IsCodex {
+		dst.ProviderID = ""
+		dst.Provider = string(domain.LLMCodex)
+		dst.BaseURL = ""
+		dst.Model = ""
+		dst.ReasoningEffort = ""
+		return
+	}
+	if ch.Profile != nil {
+		p := *ch.Profile
+		dst.ProviderID = p.ID
+		dst.Provider = "custom"
+		if p.Protocol == domain.ProtocolAnthropic {
+			dst.Provider = "anthropic"
+		} else if p.PluginID != "" && p.PluginID != "custom" {
+			dst.Provider = p.PluginID
+		}
+		dst.BaseURL = p.BaseURL
+		dst.CredentialKey = providerCredentialKey(p)
+		dst.Model = p.DefaultLLMModel
+		dst.ReasoningEffort = ""
+		return
+	}
+	if ch.LegacyCfg != nil {
+		dst.ProviderID = ch.LegacyCfg.ProviderID
+		dst.Provider = ch.LegacyCfg.Provider
+		dst.BaseURL = ch.LegacyCfg.BaseURL
+		dst.CredentialKey = ch.LegacyCfg.CredentialKey
+		dst.Model = ch.LegacyCfg.Model
+		dst.ReasoningEffort = ""
+	}
+}
+
 func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 	draft := s.settingsDraft.Peek()
 	codexAvailable := s.opts.CodexAvailable != nil && s.opts.CodexAvailable()
@@ -639,23 +1021,12 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 	minCharsSig := mygoui.NewSignal(float64(draft.EffectivePolishMinChars()))
 	advancedOpen := mygoui.NewSignal(false)
 
-	llmBaseURL := mygoui.NewSignal(draft.LLM.BaseURL)
-	llmModel := mygoui.NewSignal(draft.LLM.Model)
-	llmKeyInput := s.llmKeyDraft
-	hasLLMKey := mygoui.NewSignal(false)
 	llmTestMsg := mygoui.NewSignal("")
 	llmTestOk := mygoui.NewSignal(false)
 	fetchedModels := mygoui.NewSignalFunc([]string(nil), nil)
 	codexCatalog := mygoui.NewSignalFunc(codexrpc.ModelCatalog{}, func(a, b codexrpc.ModelCatalog) bool { return false })
 	codexCatalogRev := mygoui.NewSignal(0)
 	codexProbed := false
-
-	initPresetID := detectLLMPresetIDForConfig(draft.LLM, lang)
-	selectedPresetID := mygoui.NewSignal(initPresetID)
-	lastThirdParty := domain.LLMConfig{}
-	if !draft.LLM.IsCodex() && (strings.TrimSpace(draft.LLM.Provider) != "" || strings.TrimSpace(draft.LLM.BaseURL) != "") {
-		lastThirdParty = draft.LLM
-	}
 
 	probeCodex := func() {
 		if codexProbed || !codexAvailable || s.opts.CodexCatalog == nil {
@@ -684,19 +1055,8 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 		}
 		return false
 	}
-	if initPresetID == string(domain.LLMCodex) || hasCodexFallback(draft.LLM.Fallbacks) {
+	if draft.LLM.IsCodex() || hasCodexFallback(draft.LLM.Fallbacks) {
 		probeCodex()
-	}
-
-	llmCredKey := draft.LLM.CredentialKey
-	if llmCredKey == "" {
-		llmCredKey = "llm.api_key"
-	}
-	if s.ctrl != nil {
-		s.runAsync(func() {
-			ok, err := s.ctrl.HasCredential(s.ctx, llmCredKey)
-			s.post(func() { hasLLMKey.Set(err == nil && ok) })
-		})
 	}
 
 	watchChange(autoPolish.Get, func(v bool) {
@@ -723,102 +1083,6 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.PolishMinChars = n; return c })
 		s.settingsDirty.Set(true)
 	})
-	watchChange(llmBaseURL.Get, func(v string) {
-		if selectedPresetID.Peek() == string(domain.LLMCodex) {
-			return
-		}
-		trimmed := strings.TrimSpace(v)
-		lastThirdParty.BaseURL = trimmed
-		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.LLM.BaseURL = trimmed; return c })
-		s.settingsDirty.Set(true)
-	})
-	watchChange(llmModel.Get, func(v string) {
-		if selectedPresetID.Peek() == string(domain.LLMCodex) {
-			return
-		}
-		trimmed := strings.TrimSpace(v)
-		lastThirdParty.Model = trimmed
-		s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.LLM.Model = trimmed; return c })
-		s.settingsDirty.Set(true)
-	})
-
-	llmPresets := llmProviderPresetsWithCodex(lang, codexAvailable)
-	llmPresetLabels := make([]string, len(llmPresets))
-	for i, p := range llmPresets {
-		llmPresetLabels[i] = p.Label
-	}
-	llmPresetSel := mygoui.NewSignal(detectLLMPresetLabelForConfigWithCodex(draft.LLM, lang, codexAvailable))
-
-	applyPreset := func(p llmPreset) {
-		llmKeyInput.Set("")
-		fetchedModels.Set(nil)
-		llmTestMsg.Set("")
-		llmTestOk.Set(false)
-
-		prevID := selectedPresetID.Peek()
-		if prevID != string(domain.LLMCodex) {
-			cur := s.settingsDraft.Peek().LLM
-			if !cur.IsCodex() {
-				lastThirdParty = cur
-			}
-		}
-
-		selectedPresetID.Set(p.ID)
-		switch {
-		case p.ID == string(domain.LLMCodex):
-			llmBaseURL.Set("")
-			llmModel.Set("")
-			s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
-				c.LLM.ProviderID = ""
-				c.LLM.Provider = string(domain.LLMCodex)
-				c.LLM.BaseURL = ""
-				c.LLM.Model = ""
-				c.LLM.ReasoningEffort = ""
-				// Keep CredentialKey and LiveCanvas untouched so switching back
-				// to a third-party provider preserves existing config.
-				return c
-			})
-			probeCodex()
-		default:
-			nextBaseURL := p.BaseURL
-			nextModel := p.Model
-			restoreSaved := strings.EqualFold(detectLLMPresetIDForConfig(lastThirdParty, lang), p.ID)
-			if restoreSaved {
-				if strings.TrimSpace(lastThirdParty.BaseURL) != "" {
-					nextBaseURL = lastThirdParty.BaseURL
-				}
-				if strings.TrimSpace(lastThirdParty.Model) != "" {
-					nextModel = lastThirdParty.Model
-				}
-			} else if p.ID == "custom" {
-				nextBaseURL = ""
-				nextModel = ""
-			}
-			llmBaseURL.Set(nextBaseURL)
-			llmModel.Set(nextModel)
-			s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
-				c.LLM.ProviderID = ""
-				c.LLM.Provider = p.ID
-				c.LLM.BaseURL = nextBaseURL
-				c.LLM.Model = nextModel
-				c.LLM.ReasoningEffort = ""
-				if c.LLM.CredentialKey == "" && lastThirdParty.CredentialKey != "" {
-					c.LLM.CredentialKey = lastThirdParty.CredentialKey
-				}
-				return c
-			})
-		}
-		s.settingsDirty.Set(true)
-	}
-
-	watchChange(llmPresetSel.Get, func(lbl string) {
-		for _, p := range llmPresets {
-			if p.Label == lbl {
-				applyPreset(p)
-				break
-			}
-		}
-	})
 
 	runTestConnection := func(isCodex bool) {
 		if s.ctrl == nil {
@@ -831,8 +1095,6 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 			if strings.EqualFold(strings.TrimSpace(cfg.Model), string(domain.LLMCodex)) {
 				cfg.Model = ""
 			}
-		} else if cfg.CredentialKey == "" && hasLLMKey.Peek() {
-			cfg.CredentialKey = llmCredKey
 		}
 		llmTestOk.Set(false)
 		llmTestMsg.Set(t(s.tr, lang, "settings.healthChecking"))
@@ -857,30 +1119,9 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 		})
 	}
 
-	switchAwayFromCodex := func() {
-		targetID := "openai"
-		if !lastThirdParty.IsCodex() && strings.TrimSpace(lastThirdParty.Provider) != "" {
-			if candidate := detectLLMPresetIDForConfig(lastThirdParty, lang); candidate != string(domain.LLMCodex) {
-				targetID = candidate
-			}
-		}
-		for _, p := range llmPresets {
-			if p.ID == targetID {
-				llmPresetSel.Set(p.Label)
-				return
-			}
-		}
-		for _, p := range llmPresets {
-			if p.ID != string(domain.LLMCodex) {
-				llmPresetSel.Set(p.Label)
-				return
-			}
-		}
-	}
-
 	icons := getIcons()
-	mygoui.Column().Style(cardStyle, style.Width(style.Fill), style.Gap(14)).Children(func() {
-		// Header row: icon + "AI Polish" + pure switch (no duplicate status badge or label)
+	soundCard(s, "polish").Children(func() {
+		// Header row: icon + "AI Polish" + switch
 		mygoui.Row().Style(
 			style.Direction(style.Horizontal),
 			style.Align(style.Center),
@@ -914,34 +1155,104 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 		mygoui.Show(autoPolish, func() {
 			mygoui.Divider()
 
-			// 1. Unified AI Service selector + on-demand provider section
-			mygoui.Column().Style(style.Gap(10)).Children(func() {
-				mygoui.Row().Style(
-					style.Direction(style.Horizontal),
-					style.Align(style.Center),
-					style.Justify(style.SpaceBetween),
-					style.Gap(12),
-				).Children(func() {
-					mygoui.Text(t(s.tr, lang, "settings.llmService.provider")).Style(style.FontSize(13.5), style.FontWeight(style.Medium))
-					mygoui.Select(llmPresetSel, llmPresetLabels).Label(t(s.tr, lang, "settings.llmService.provider"))
+			// 1. Pure primary service & model selector (ZERO URL inputs, ZERO API Key inputs)
+			mygoui.DynamicOn(func() string {
+				providers := s.listProviders()
+				cur := s.settingsDraft.Get().LLM
+				var b strings.Builder
+				fmt.Fprintf(&b, "%d|%s|%s|", s.providersRev.Get(), cur.Provider, cur.ProviderID)
+				for _, p := range providers {
+					if p.Enabled && providerHasCapability(p, "llm") {
+						fmt.Fprintf(&b, "%s:%s:%s;", p.ID, p.Name, p.DefaultLLMModel)
+					}
+				}
+				return b.String()
+			}, func(_ string) {
+				curLLM := s.settingsDraft.Peek().LLM
+				providers := s.peekProviders()
+				hasAnyLLMProvider := false
+				for _, p := range providers {
+					if p.Enabled && providerHasCapability(p, "llm") {
+						hasAnyLLMProvider = true
+						break
+					}
+				}
+				hasLegacyConfigured := !curLLM.IsCodex() && (strings.TrimSpace(curLLM.Provider) != "" || strings.TrimSpace(curLLM.BaseURL) != "")
+
+				if !codexAvailable && !hasAnyLLMProvider && !hasLegacyConfigured {
+					mygoui.Column().Style(subtleCardStyle, style.Width(style.Fill), style.Gap(8)).Children(func() {
+						mygoui.Text(t(s.tr, lang, "settings.capabilities.noPolishTitle")).Style(style.FontSize(13.5), style.FontWeight(style.Semibold), style.Width(style.Fill))
+						mygoui.Text(t(s.tr, lang, "settings.capabilities.noPolishHint")).Style(mutedTextStyle, style.Width(style.Fill))
+						hRow(func() {
+							mygoui.Button(t(s.tr, lang, "settings.capabilities.installCodexLink")).OnClick(func() { s.openConfigCenter(1, "") })
+							mygoui.PrimaryButton(t(s.tr, lang, "settings.capabilities.addProviderLink")).OnClick(func() { s.openAddProviderDialog("") })
+						}, style.Wrap(true))
+					})
+					return
+				}
+
+				choices := buildLLMSourceChoices(lang, codexAvailable, curLLM, providers, false)
+				choiceLabels := make([]string, len(choices))
+				for i, ch := range choices {
+					choiceLabels[i] = ch.Label
+				}
+				activeChoice := matchLLMSourceChoice(choices, curLLM)
+				sourceSel := mygoui.NewSignal(activeChoice.Label)
+				llmModelSig := mygoui.NewSignal(curLLM.Model)
+
+				watchChange(sourceSel.Get, func(lbl string) {
+					for _, ch := range choices {
+						if ch.Label != lbl {
+							continue
+						}
+						fetchedModels.Set(nil)
+						llmTestMsg.Set("")
+						llmTestOk.Set(false)
+						s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+							applyLLMSourceChoice(&c.LLM, ch)
+							return c
+						})
+						if ch.IsCodex {
+							probeCodex()
+						}
+						s.settingsDirty.Set(true)
+						break
+					}
+				})
+				watchChange(llmModelSig.Get, func(v string) {
+					if s.settingsDraft.Peek().LLM.IsCodex() {
+						return
+					}
+					trimmed := strings.TrimSpace(v)
+					if trimmed == s.settingsDraft.Peek().LLM.Model {
+						return
+					}
+					s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.LLM.Model = trimmed; return c })
+					s.settingsDirty.Set(true)
 				})
 
-				mygoui.DynamicOn(selectedPresetID.Get, func(presetID string) {
-					if presetID == string(domain.LLMCodex) {
+				mygoui.Column().Style(style.Width(style.Fill), style.Gap(10)).Children(func() {
+					// Row 1: Service Source + "+ Add" shortcut
+					hRow(func() {
+						mygoui.Text(t(s.tr, lang, "settings.llmService.provider")).Style(style.FontSize(13.5), style.FontWeight(style.Medium))
+						hRow(func() {
+							mygoui.Select(sourceSel, choiceLabels).Label(t(s.tr, lang, "settings.llmService.provider"))
+							mygoui.Button(t(s.tr, lang, "settings.capabilities.addShort")).
+								Label(t(s.tr, lang, "settings.providers.add")).
+								Style(style.NoShrink(true)).
+								OnClick(func() { s.openAddProviderDialog("") })
+						}, style.NoShrink(true))
+					}, style.Justify(style.SpaceBetween), style.Wrap(true))
+
+					if activeChoice.IsCodex {
 						if codexAvailable {
-							// Minimal Codex ready state: built-in capability summary + Test Connection button
-							mygoui.Row().Style(
-								style.Direction(style.Horizontal),
-								style.Align(style.Center),
-								style.Justify(style.SpaceBetween),
-								style.Gap(10),
-								style.Wrap(true),
-							).Children(func() {
+							hRow(func() {
 								mygoui.Text(func() string {
 									_ = codexCatalogRev.Get()
 									return codexReadySummaryText(s.tr, lang, s.settingsDraft.Get(), codexCatalog.Peek())
 								}).Style(mutedTextStyle, style.Grow(1), style.Width(0))
-								mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.NoShrink(true)).Children(func() {
+
+								hRow(func() {
 									mygoui.Show(func() bool { return llmTestMsg.Get() != "" && llmTestOk.Get() }, func() {
 										reactiveStatusBadge(llmTestMsg.Get, func() badgeTone { return toneSuccess })
 									})
@@ -953,11 +1264,13 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 									mygoui.Button(t(s.tr, lang, "onboarding.llm.testButton")).Label("Test LLM Connection").OnClick(func() {
 										runTestConnection(true)
 									})
-								})
-							})
+								}, style.NoShrink(true))
+							}, style.Justify(style.SpaceBetween), style.Wrap(true))
+
 							mygoui.Show(func() bool { return llmTestMsg.Get() != "" && !llmTestOk.Get() }, func() {
 								mygoui.Text(llmTestMsg.Get).Style(
 									style.FontSize(12),
+									style.Width(style.Fill),
 									style.Dynamic(func() style.Attr {
 										if llmTestMsg.Get() == t(s.tr, lang, "settings.healthChecking") {
 											return style.TextColor(style.Palette.TextMuted)
@@ -970,14 +1283,8 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 							return
 						}
 
-						// Codex selected but missing locally: gentle warning line + lightweight Switch button
-						mygoui.Row().Style(
-							style.Direction(style.Horizontal),
-							style.Align(style.Center),
-							style.Justify(style.SpaceBetween),
-							style.Gap(12),
-							style.Wrap(true),
-						).Children(func() {
+						// Codex selected but not installed locally
+						hRow(func() {
 							mygoui.Text(t(s.tr, lang, "settings.llmCodexMissingHint")).Style(
 								style.FontSize(12.5),
 								style.Grow(1),
@@ -987,38 +1294,37 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 									return style.TextColor(fg)
 								}),
 							)
-							mygoui.Button(t(s.tr, lang, "settings.llmCodexSwitchService")).OnClick(switchAwayFromCodex)
-						})
+							hRow(func() {
+								mygoui.Button(t(s.tr, lang, "settings.capabilities.goLocalAgent")).OnClick(func() { s.openConfigCenter(1, "") })
+								if hasAnyLLMProvider {
+									mygoui.Button(t(s.tr, lang, "settings.llmCodexSwitchService")).OnClick(func() {
+										for _, ch := range choices {
+											if !ch.IsCodex {
+												sourceSel.Set(ch.Label)
+												return
+											}
+										}
+									})
+								}
+							}, style.NoShrink(true))
+						}, style.Justify(style.SpaceBetween), style.Wrap(true))
 						return
 					}
 
-					// Third-party provider inline configuration (zero outer box)
-					mygoui.Column().Style(style.Gap(10)).Children(func() {
-
-						if llmPresetNeedsBaseURL(presetID) {
-							mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10)).Children(func() {
-								mygoui.Text(t(s.tr, lang, "settings.baseUrl")).Style(smallLabelStyle, style.Width(104))
-								mygoui.TextInput(llmBaseURL).Placeholder("https://api.openai.com/v1").Label("LLM " + t(s.tr, lang, "settings.baseUrl")).Style(style.Grow(1))
-							})
-						}
-
-						// Model + Fetch Models
-						mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10)).Children(func() {
-							mygoui.Text(t(s.tr, lang, "settings.model")).Style(style.FontSize(13), style.FontWeight(style.Medium), style.Width(104))
-							mygoui.TextInput(llmModel).
-								Placeholder(func() string {
-									return llmModelInputPlaceholder(s, lang)
-								}).
-								Label("LLM " + t(s.tr, lang, "settings.model")).
-								Style(style.Grow(1))
-							mygoui.Button(t(s.tr, lang, "settings.fetchModels")).OnClick(func() {
+					// Cloud / API Provider selected: Model input + Refresh Models + active channel micro-line + Test (ZERO BaseURL, ZERO API Key)
+					hRow(func() {
+						mygoui.Text(t(s.tr, lang, "settings.model")).Style(style.FontSize(13), style.FontWeight(style.Medium), style.Width(96), style.NoShrink(true))
+						mygoui.TextInput(llmModelSig).
+							Placeholder(func() string { return llmModelInputPlaceholder(s, lang) }).
+							Label("LLM "+t(s.tr, lang, "settings.model")).
+							Style(style.Grow(1), style.Width(0))
+						mygoui.Button(t(s.tr, lang, "settings.fetchModels")).
+							Style(style.NoShrink(true)).
+							OnClick(func() {
 								if s.ctrl == nil {
 									return
 								}
 								cfg := s.settingsDraft.Peek().LLM
-								if cfg.CredentialKey == "" && hasLLMKey.Peek() {
-									cfg.CredentialKey = llmCredKey
-								}
 								s.runAsync(func() {
 									models, err := s.ctrl.ListLLMModels(context.Background(), cfg)
 									if err != nil {
@@ -1034,79 +1340,40 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 									})
 								})
 							})
-						})
+					}, style.Wrap(true))
 
-						mygoui.Show(func() bool { return len(fetchedModels.Get()) > 0 }, func() {
-							mygoui.Row().Style(style.Direction(style.Horizontal), style.Wrap(true), style.Gap(6)).Children(func() {
-								mygoui.For(fetchedModels, func(m string) string { return m }, func(m string) {
-									modelName := m
-									mygoui.Button(modelName).Style(style.Padding(3, 10)).OnClick(func() {
-										llmModel.Set(modelName)
-									})
+					mygoui.Show(func() bool { return len(fetchedModels.Get()) > 0 }, func() {
+						mygoui.Row().Style(style.Direction(style.Horizontal), style.Wrap(true), style.Gap(6), style.Width(style.Fill)).Children(func() {
+							mygoui.For(fetchedModels, func(m string) string { return m }, func(m string) {
+								modelName := m
+								mygoui.Button(modelName).Style(style.Padding(3, 10)).OnClick(func() {
+									llmModelSig.Set(modelName)
 								})
 							})
 						})
+					})
 
-						// API Key (Keychain) — hidden for Codex
-						if llmPresetNeedsAPIKey(presetID) {
-							mygoui.Column().Style(style.Gap(6)).Children(func() {
-								mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
-									mygoui.Text(t(s.tr, lang, "settings.apiKey")).Style(style.FontSize(13), style.FontWeight(style.Medium), style.Width(104))
-									mygoui.TextInput(llmKeyInput).Password(true).Placeholder(t(s.tr, lang, "settings.enterApiKey")).Label("LLM " + t(s.tr, lang, "settings.apiKey")).Style(style.Grow(1))
-									mygoui.Button(trBi(lang, "Save Key", "保存密钥")).Label("Save LLM Key").OnClick(func() {
-										val := llmKeyInput.Peek()
-										if val == "" || s.ctrl == nil {
-											return
-										}
-										key := s.settingsDraft.Peek().LLM.CredentialKey
-										if key == "" {
-											key = "llm.api_key"
-											s.settingsDraft.Update(func(c domain.Settings) domain.Settings { c.LLM.CredentialKey = key; return c })
-											s.settingsDirty.Set(true)
-										}
-										s.runAsync(func() {
-											err := s.ctrl.SetCredential(s.ctx, key, []byte(val))
-											s.post(func() {
-												if err != nil {
-													s.toastError(t(s.tr, lang, "settings.credentialSaveFailed", err.Error()))
-													return
-												}
-												llmKeyInput.Set("")
-												hasLLMKey.Set(true)
-												s.toast(t(s.tr, lang, "settings.credentialSaved"))
-											})
-										})
-									})
-									mygoui.Show(hasLLMKey, func() {
-										mygoui.Button(t(s.tr, lang, "settings.removeCredential")).Label("Remove LLM Key").Style(dangerButtonStyle).OnClick(func() {
-											if s.ctrl == nil {
-												return
-											}
-											key := s.settingsDraft.Peek().LLM.CredentialKey
-											if key == "" {
-												key = "llm.api_key"
-											}
-											s.runAsync(func() {
-												if err := s.ctrl.DeleteCredential(s.ctx, key); err == nil {
-													s.post(func() { hasLLMKey.Set(false) })
-												}
-											})
-										})
-									})
+					// Active channel summary + Edit Provider + Test Connection
+					hRow(func() {
+						mygoui.Text(func() string {
+							m := strings.TrimSpace(s.settingsDraft.Get().LLM.Model)
+							if m != "" {
+								return t(s.tr, lang, "settings.capabilities.channelCloudModel", activeChoice.Label, m)
+							}
+							return t(s.tr, lang, "settings.capabilities.channelCloud", activeChoice.Label)
+						}).Style(mutedTextStyle, style.Grow(1), style.Width(0))
+
+						hRow(func() {
+							mygoui.Button(t(s.tr, lang, "settings.capabilities.editProvider")).
+								OnClick(func() {
+									if activeChoice.ProviderID != "" {
+										s.openProviderEdit(activeChoice.ProviderID)
+									} else {
+										s.openConfigCenter(2, "")
+									}
 								})
-								if presetID == "ollama" {
-									mygoui.Text(t(s.tr, lang, "settings.llmOllamaKeyHint")).Style(mutedTextStyle)
-								}
-							})
-						}
-
-						// Test Connection + Key Status
-						mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10), style.Wrap(true)).Children(func() {
 							mygoui.Button(t(s.tr, lang, "onboarding.llm.testButton")).Label("Test LLM Connection").OnClick(func() {
 								runTestConnection(false)
-							})
-							mygoui.Show(func() bool { return llmPresetNeedsAPIKey(presetID) && hasLLMKey.Get() }, func() {
-								statusBadge(t(s.tr, lang, "settings.credentialSaved"), toneSuccess)
 							})
 							mygoui.Show(func() bool { return llmTestMsg.Get() != "" }, func() {
 								reactiveStatusBadge(llmTestMsg.Get, func() badgeTone {
@@ -1116,20 +1383,18 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 									return toneDanger
 								})
 							})
-						})
-					})
+						}, style.NoShrink(true), style.Wrap(true))
+					}, style.Justify(style.SpaceBetween), style.Wrap(true))
 				})
-
 			})
 
-			// 2. Fallback models & priority failover
+			// 2. Single-line Fallback models & priority failover
 			mygoui.Divider()
 			renderSettingsAIFallbackSection(s, lang, codexAvailable, codexCatalog, codexCatalogRev, probeCodex)
 
-			// 3. Live caption calibration switch on main card ONLY for third-party providers.
-			// For Codex, live calibration is a built-in default capability (toggle lives in Advanced).
-			mygoui.Show(func() bool { return selectedPresetID.Get() != string(domain.LLMCodex) }, func() {
-				mygoui.Column().Style(style.Gap(14)).Children(func() {
+			// 3. Live caption calibration switch on main card for non-Codex providers
+			mygoui.Show(func() bool { return !s.settingsDraft.Get().LLM.IsCodex() }, func() {
+				mygoui.Column().Style(style.Width(style.Fill), style.Gap(14)).Children(func() {
 					mygoui.Divider()
 					settingSwitchRow(
 						t(s.tr, lang, "settings.liveCanvas"),
@@ -1139,7 +1404,7 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 				})
 			})
 
-			// 3. Restrained collapsible Advanced Settings (flat layout, zero box-in-box)
+			// 4. Collapsible Advanced Polish Settings
 			mygoui.Divider()
 			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center)).Children(func() {
 				mygoui.ButtonBase().
@@ -1163,9 +1428,9 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 			})
 
 			mygoui.Show(advancedOpen, func() {
-				mygoui.Column().Style(style.Gap(12), style.Padding(2, 0, 0, 0)).Children(func() {
+				mygoui.Column().Style(style.Width(style.Fill), style.Gap(12), style.Padding(2, 0, 0, 0)).Children(func() {
 					if codexAvailable {
-						mygoui.Show(func() bool { return selectedPresetID.Get() == string(domain.LLMCodex) }, func() {
+						mygoui.Show(func() bool { return s.settingsDraft.Get().LLM.IsCodex() }, func() {
 							mygoui.DynamicOn(func() int { return codexCatalogRev.Get() }, func(int) {
 								cat := codexCatalog.Peek()
 								curDraft := s.settingsDraft.Peek()
@@ -1223,12 +1488,13 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 									}
 								})
 
-								mygoui.Column().Style(style.Gap(12)).Children(func() {
+								mygoui.Column().Style(style.Width(style.Fill), style.Gap(12)).Children(func() {
 									mygoui.Row().Style(
 										style.Direction(style.Horizontal),
 										style.Align(style.Center),
 										style.Justify(style.SpaceBetween),
 										style.Gap(12),
+										style.Wrap(true),
 									).Children(func() {
 										mygoui.Text(t(s.tr, lang, "settings.llmCodexModel")).Style(style.FontSize(13), style.FontWeight(style.Medium))
 										mygoui.Select(modelSel, optionLabels(modelOpts)).Label(t(s.tr, lang, "settings.llmCodexModel"))
@@ -1238,6 +1504,7 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 										style.Align(style.Center),
 										style.Justify(style.SpaceBetween),
 										style.Gap(12),
+										style.Wrap(true),
 									).Children(func() {
 										mygoui.Text(t(s.tr, lang, "settings.llmCodexEffort")).Style(style.FontSize(13), style.FontWeight(style.Medium))
 										mygoui.Select(effortSel, optionLabels(effortOpts)).Label(t(s.tr, lang, "settings.llmCodexEffort"))
@@ -1247,6 +1514,7 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 										style.Align(style.Center),
 										style.Justify(style.SpaceBetween),
 										style.Gap(12),
+										style.Wrap(true),
 									).Children(func() {
 										mygoui.Text(t(s.tr, lang, "settings.llmCodexContextPolicy")).Style(style.FontSize(13), style.FontWeight(style.Medium), style.NoShrink(true))
 										mygoui.Select(policySel, optionLabels(policyOpts)).Label(t(s.tr, lang, "settings.llmCodexContextPolicy"))
@@ -1269,7 +1537,7 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 					)
 
 					mygoui.Show(fastPathEnabled, func() {
-						mygoui.Column().Style(style.Gap(5)).Children(func() {
+						mygoui.Column().Style(style.Width(style.Fill), style.Gap(5)).Children(func() {
 							mygoui.Row().Style(
 								style.Direction(style.Horizontal),
 								style.Align(style.Center),
@@ -1310,7 +1578,7 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 				})
 			})
 		}, func() {
-			mygoui.Text(t(s.tr, lang, "settings.aiPolishOffHint")).Style(mutedTextStyle)
+			mygoui.Text(t(s.tr, lang, "settings.aiPolishOffHint")).Style(mutedTextStyle, style.Width(style.Fill))
 		})
 	})
 }
@@ -1321,124 +1589,6 @@ type llmCooldownController interface {
 	ModelCooldowns() []domain.LLMModelCooldown
 	ClearModelCooldown(key string)
 	ClearAllModelCooldowns()
-}
-
-func fallbackLLMPresets(lang domain.Language, codexAvailable bool) []llmPreset {
-	codexLbl := "Codex"
-	if !codexAvailable {
-		codexLbl = trBi(lang, "Codex (Missing)", "Codex（未安装）")
-	}
-	return []llmPreset{
-		{ID: string(domain.LLMCodex), Label: codexLbl},
-		{ID: "openai", Label: "OpenAI", BaseURL: "https://api.openai.com/v1", Model: "gpt-4o-mini"},
-		{ID: "deepseek", Label: "DeepSeek", BaseURL: "https://api.deepseek.com/v1", Model: "deepseek-chat"},
-		{ID: "openrouter", Label: "OpenRouter", BaseURL: "https://openrouter.ai/api/v1", Model: "openai/gpt-4o-mini"},
-		{ID: "gemini", Label: "Gemini", BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", Model: "gemini-2.5-flash"},
-		{ID: "custom", Label: trBi(lang, "Custom", "自定义")},
-	}
-}
-
-func detectFallbackPresetID(cfg domain.LLMConfig) string {
-	if cfg.IsCodex() {
-		return string(domain.LLMCodex)
-	}
-	prov := strings.ToLower(strings.TrimSpace(cfg.Provider))
-	switch prov {
-	case "openai", "deepseek", "openrouter", "gemini":
-		return prov
-	}
-	normURL := strings.TrimRight(strings.ToLower(strings.TrimSpace(cfg.BaseURL)), "/")
-	switch {
-	case strings.Contains(normURL, "api.openai.com"):
-		return "openai"
-	case strings.Contains(normURL, "api.deepseek.com"):
-		return "deepseek"
-	case strings.Contains(normURL, "openrouter.ai"):
-		return "openrouter"
-	case strings.Contains(normURL, "generativelanguage.googleapis.com"):
-		return "gemini"
-	default:
-		return "custom"
-	}
-}
-
-func fallbackPresetByID(presets []llmPreset, id string) llmPreset {
-	for _, p := range presets {
-		if strings.EqualFold(p.ID, id) {
-			return p
-		}
-	}
-	return presets[len(presets)-1]
-}
-
-func fallbackCredentialSlot(fb, primary domain.LLMConfig, idx int) string {
-	if k := strings.TrimSpace(fb.CredentialKey); k != "" {
-		return k
-	}
-	pid := detectFallbackPresetID(fb)
-	if !llmPresetNeedsAPIKey(pid) {
-		return ""
-	}
-	if strings.EqualFold(strings.TrimSpace(primary.Provider), pid) && strings.TrimSpace(primary.CredentialKey) != "" {
-		return strings.TrimSpace(primary.CredentialKey)
-	}
-	if pid == "custom" {
-		return fmt.Sprintf("llm.fallback.%d", idx+2)
-	}
-	return "llm." + pid
-}
-
-func fallbackSaveCredentialSlot(fb, primary domain.LLMConfig, existing []domain.LLMConfig, idx int) string {
-	slot := fallbackCredentialSlot(fb, primary, idx)
-	rank := idx + 2
-	shared := slot == ""
-	if !shared {
-		primarySlot := strings.TrimSpace(primary.CredentialKey)
-		if primarySlot == "" && llmPresetNeedsAPIKey(detectFallbackPresetID(primary)) {
-			primarySlot = "llm.api_key"
-		}
-		if primarySlot != "" && strings.EqualFold(primarySlot, slot) {
-			shared = true
-		}
-	}
-	if !shared {
-		for j, other := range existing {
-			if j == idx {
-				continue
-			}
-			otherSlot := fallbackCredentialSlot(other, primary, j)
-			if otherSlot != "" && strings.EqualFold(otherSlot, slot) {
-				shared = true
-				break
-			}
-		}
-	}
-	if !shared {
-		return slot
-	}
-	used := map[string]bool{}
-	if k := strings.TrimSpace(primary.CredentialKey); k != "" {
-		used[strings.ToLower(k)] = true
-	}
-	for j, other := range existing {
-		if j == idx {
-			continue
-		}
-		if k := fallbackCredentialSlot(other, primary, j); k != "" {
-			used[strings.ToLower(k)] = true
-		}
-	}
-	base := fmt.Sprintf("llm.fallback.%d", rank)
-	if !used[strings.ToLower(base)] {
-		return base
-	}
-	for n := 2; n <= 16; n++ {
-		cand := fmt.Sprintf("llm.fallback.%d.%d", rank, n)
-		if !used[strings.ToLower(cand)] {
-			return cand
-		}
-	}
-	return base
 }
 
 func pickDistinctCodexFallbackModel(catalog codexrpc.ModelCatalog, primary domain.LLMConfig, existing []domain.LLMConfig, skipIdx int) string {
@@ -1481,23 +1631,38 @@ func pickDistinctCodexFallbackModel(catalog codexrpc.ModelCatalog, primary domai
 	return ""
 }
 
-func nextDefaultFallbackPreset(presets []llmPreset, primary domain.LLMConfig, existing []domain.LLMConfig, codexAvailable bool) llmPreset {
-	used := map[string]bool{
-		strings.ToLower(strings.TrimSpace(detectFallbackPresetID(primary))): true,
+func nextDefaultFallbackChoice(choices []llmSourceChoice, primary domain.LLMConfig, existing []domain.LLMConfig, codexAvailable bool) llmSourceChoice {
+	used := map[string]bool{}
+	mark := func(cfg domain.LLMConfig) {
+		if cfg.IsCodex() {
+			used["codex"] = true
+			return
+		}
+		if cfg.ProviderID != "" {
+			used["provider:"+cfg.ProviderID] = true
+		}
 	}
+	mark(primary)
 	for _, fb := range existing {
-		used[strings.ToLower(strings.TrimSpace(detectFallbackPresetID(fb)))] = true
+		mark(fb)
 	}
-	order := []string{"deepseek", "openai", "openrouter", "gemini", string(domain.LLMCodex), "custom"}
-	for _, id := range order {
-		if id == string(domain.LLMCodex) && !codexAvailable {
+	for _, ch := range choices {
+		if ch.IsCodex && !codexAvailable {
 			continue
 		}
-		if !used[id] {
-			return fallbackPresetByID(presets, id)
+		if !used[ch.Key] {
+			return ch
 		}
 	}
-	return fallbackPresetByID(presets, "custom")
+	for _, ch := range choices {
+		if !ch.IsCodex || codexAvailable {
+			return ch
+		}
+	}
+	if len(choices) > 0 {
+		return choices[0]
+	}
+	return llmSourceChoice{Key: "codex", IsCodex: true}
 }
 
 func fallbackCooldownOptions(tr *i18n.Translator, lang domain.Language) []selectOption {
@@ -1629,11 +1794,6 @@ func renderSettingsAIFallbackSection(
 	})
 
 	fallbackRev := mygoui.NewSignal(0)
-	presets := fallbackLLMPresets(lang, codexAvailable)
-	presetLabels := make([]string, len(presets))
-	for i, p := range presets {
-		presetLabels[i] = p.Label
-	}
 
 	mygoui.Column().Style(style.Width(style.Fill), style.Gap(10)).Children(func() {
 		// Section header + default cooldown selector
@@ -1654,23 +1814,13 @@ func renderSettingsAIFallbackSection(
 
 		mygoui.Text(t(s.tr, lang, "settings.aiFallbackDesc")).Style(mutedTextStyle, style.Width(style.Fill))
 
-		// Active cooldown amber status strip (only visible when at least one model is cooling down)
+		// Active cooldown amber status strip
 		mygoui.DynamicOn(cooldownRev.Get, func(int) {
 			active := cooldownsSig.Peek()
 			if len(active) == 0 {
 				return
 			}
-			mygoui.Column().Style(
-				style.Width(style.Fill),
-				style.Padding(10, 12),
-				style.Radius(8),
-				style.BorderWidth(1),
-				style.Gap(8),
-				style.Dynamic(func() style.Attr {
-					tk := TokensFor(mygoui.Current().Theme().Dark)
-					return style.Of(style.Background(tk.WarningSoft), style.BorderColor(tk.WarningBorder))
-				}),
-			).Children(func() {
+			mygoui.Column().Style(warningBox(10, 12), style.Width(style.Fill), style.Gap(8)).Children(func() {
 				for _, item := range active {
 					cd := item
 					sourceKey := "settings.aiFallbackSourceDefault"
@@ -1699,7 +1849,7 @@ func renderSettingsAIFallbackSection(
 								}),
 							)
 							mygoui.Text(formatCooldownModelName(cd)).Style(style.FontSize(12.5), style.FontWeight(style.Medium))
-							mygoui.Text(t(s.tr, lang, "settings.aiFallbackCooldownActive", formatCooldownRemaining(s.tr, lang, cd.Remaining))).Style(mutedTextStyle)
+							mygoui.Text(t(s.tr, lang, "settings.aiFallbackCooldownActive", formatCooldownRemaining(s.tr, lang, cd.Remaining))).Style(mutedTextStyle, style.FontFeatures("tnum"))
 							statusBadge(t(s.tr, lang, sourceKey), sourceTone)
 						})
 						if hasCDCtrl {
@@ -1719,10 +1869,14 @@ func renderSettingsAIFallbackSection(
 			})
 		})
 
-		// Ordered fallback list (#2, #3...) + Add button
-		mygoui.DynamicOn(fallbackRev.Get, func(int) {
+		// Ordered single-line fallback rows (#2 ~ #4) — ZERO BaseURL inputs, ZERO API Key inputs
+		mygoui.DynamicOn(func() string {
+			providers := s.listProviders()
+			return fmt.Sprintf("%d|%d|%d", fallbackRev.Get(), s.providersRev.Get(), len(providers))
+		}, func(_ string) {
 			curLLM := s.settingsDraft.Peek().LLM
 			fallbacks := curLLM.Fallbacks
+			providers := s.peekProviders()
 			if codexAvailable && probeCodex != nil {
 				for _, fb := range fallbacks {
 					if fb.IsCodex() {
@@ -1731,68 +1885,46 @@ func renderSettingsAIFallbackSection(
 					}
 				}
 			}
+
 			mygoui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
 				for i := range fallbacks {
 					idx := i
 					rank := i + 2
 					fb := fallbacks[idx]
-					presetID := detectFallbackPresetID(fb)
-					preset := fallbackPresetByID(presets, presetID)
-
-					provSel := mygoui.NewSignal(preset.Label)
-					modelSig := mygoui.NewSignal(fb.Model)
-					urlSig := mygoui.NewSignal(fb.BaseURL)
-					keyDraft := mygoui.NewSignal("")
-					hasKey := mygoui.NewSignal(false)
-					editingKey := mygoui.NewSignal(false)
-
-					credSlot := fallbackCredentialSlot(fb, curLLM, idx)
-					needsKey := llmPresetNeedsAPIKey(presetID)
-					if needsKey && credSlot != "" && s.ctrl != nil {
-						slot := credSlot
-						s.runAsync(func() {
-							ok, err := s.ctrl.HasCredential(s.ctx, slot)
-							s.post(func() { hasKey.Set(err == nil && ok) })
-						})
+					choices := buildLLMSourceChoices(lang, codexAvailable, fb, providers, true)
+					choiceLabels := make([]string, len(choices))
+					for j, ch := range choices {
+						choiceLabels[j] = ch.Label
 					}
+					activeChoice := matchLLMSourceChoice(choices, fb)
+					provSel := mygoui.NewSignal(activeChoice.Label)
+					modelSig := mygoui.NewSignal(fb.Model)
 
 					watchChange(provSel.Get, func(lbl string) {
-						var chosen llmPreset
-						found := false
-						for _, p := range presets {
-							if p.Label == lbl {
-								chosen = p
-								found = true
-								break
+						for _, ch := range choices {
+							if ch.Label != lbl {
+								continue
 							}
-						}
-						if !found {
-							return
-						}
-						if chosen.ID == string(domain.LLMCodex) && codexAvailable && probeCodex != nil {
-							probeCodex()
-						}
-						s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
-							if idx >= len(c.LLM.Fallbacks) {
+							if ch.IsCodex && codexAvailable && probeCodex != nil {
+								probeCodex()
+							}
+							s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+								if idx >= len(c.LLM.Fallbacks) {
+									return c
+								}
+								var next domain.LLMConfig
+								applyLLMSourceChoice(&next, ch)
+								if ch.IsCodex && codexCatalog != nil {
+									next.Model = pickDistinctCodexFallbackModel(codexCatalog.Peek(), c.LLM, c.LLM.Fallbacks, idx)
+								}
+								c.LLM.Fallbacks = append([]domain.LLMConfig(nil), c.LLM.Fallbacks...)
+								c.LLM.Fallbacks[idx] = next
 								return c
-							}
-							next := domain.LLMConfig{
-								Provider: chosen.ID,
-								BaseURL:  chosen.BaseURL,
-								Model:    chosen.Model,
-							}
-							if chosen.ID == string(domain.LLMCodex) && codexCatalog != nil {
-								next.Model = pickDistinctCodexFallbackModel(codexCatalog.Peek(), c.LLM, c.LLM.Fallbacks, idx)
-							}
-							if llmPresetNeedsAPIKey(chosen.ID) {
-								next.CredentialKey = fallbackCredentialSlot(next, c.LLM, idx)
-							}
-							c.LLM.Fallbacks = append([]domain.LLMConfig(nil), c.LLM.Fallbacks...)
-							c.LLM.Fallbacks[idx] = next
-							return c
-						})
-						s.settingsDirty.Set(true)
-						fallbackRev.Set(fallbackRev.Peek() + 1)
+							})
+							s.settingsDirty.Set(true)
+							fallbackRev.Set(fallbackRev.Peek() + 1)
+							break
+						}
 					})
 
 					watchChange(modelSig.Get, func(v string) {
@@ -1803,19 +1935,6 @@ func renderSettingsAIFallbackSection(
 							}
 							c.LLM.Fallbacks = append([]domain.LLMConfig(nil), c.LLM.Fallbacks...)
 							c.LLM.Fallbacks[idx].Model = trimmed
-							return c
-						})
-						s.settingsDirty.Set(true)
-					})
-
-					watchChange(urlSig.Get, func(v string) {
-						trimmed := strings.TrimSpace(v)
-						s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
-							if idx >= len(c.LLM.Fallbacks) || c.LLM.Fallbacks[idx].BaseURL == trimmed {
-								return c
-							}
-							c.LLM.Fallbacks = append([]domain.LLMConfig(nil), c.LLM.Fallbacks...)
-							c.LLM.Fallbacks[idx].BaseURL = trimmed
 							return c
 						})
 						s.settingsDirty.Set(true)
@@ -1883,8 +2002,8 @@ func renderSettingsAIFallbackSection(
 						})
 					}
 
-					mygoui.Column().Style(subtleCardStyle, style.Width(style.Fill), style.Padding(10, 12), style.Gap(8)).Children(func() {
-						if presetID == string(domain.LLMCodex) {
+					mygoui.Column().Style(subtleCardStyle, style.Width(style.Fill), style.Padding(8, 10), style.Gap(6)).Children(func() {
+						if activeChoice.IsCodex {
 							if codexAvailable {
 								slotRev := mygoui.NewSignal(0)
 								mygoui.DynamicOn(func() int {
@@ -1913,27 +2032,16 @@ func renderSettingsAIFallbackSection(
 										if !ok {
 											return
 										}
-										changed := false
 										s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
 											if idx >= len(c.LLM.Fallbacks) {
 												return c
 											}
-											cur := strings.TrimSpace(c.LLM.Fallbacks[idx].Model)
-											if strings.EqualFold(cur, string(domain.LLMCodex)) {
-												cur = ""
-											}
-											if cur == val {
-												return c
-											}
-											changed = true
 											c.LLM.Fallbacks = append([]domain.LLMConfig(nil), c.LLM.Fallbacks...)
 											c.LLM.Fallbacks[idx].Model = val
 											return c
 										})
-										if changed {
-											s.settingsDirty.Set(true)
-											slotRev.Set(slotRev.Peek() + 1)
-										}
+										s.settingsDirty.Set(true)
+										slotRev.Set(slotRev.Peek() + 1)
 									})
 
 									effortOpts := codexEffortSelectOptions(s.tr, lang, cat, curModelVal)
@@ -1947,220 +2055,104 @@ func renderSettingsAIFallbackSection(
 										if !ok {
 											return
 										}
-										changed := false
 										s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
 											if idx >= len(c.LLM.Fallbacks) {
 												return c
 											}
-											cur := strings.ToLower(strings.TrimSpace(c.LLM.Fallbacks[idx].ReasoningEffort))
-											if cur == "auto" {
-												cur = ""
-											}
-											if cur == val {
-												return c
-											}
-											changed = true
 											c.LLM.Fallbacks = append([]domain.LLMConfig(nil), c.LLM.Fallbacks...)
 											c.LLM.Fallbacks[idx].ReasoningEffort = val
 											return c
 										})
-										if changed {
-											s.settingsDirty.Set(true)
-										}
+										s.settingsDirty.Set(true)
 									})
 
-									mygoui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
-										// Row 1: #rank + Provider + Codex model selector + Up/Down/Remove
-										mygoui.Row().Style(
-											style.Width(style.Fill),
-											style.Direction(style.Horizontal),
-											style.Align(style.Center),
-											style.Gap(8),
-										).Children(func() {
-											statusBadge(fmt.Sprintf("#%d", rank), toneAccent)
-											mygoui.Select(provSel, presetLabels).Label(t(s.tr, lang, "settings.aiFallbackProviderLabel", rank))
-											mygoui.Select(codexModelSel, optionLabels(modelOpts)).
-												Label(t(s.tr, lang, "settings.aiFallbackModelLabel", rank)).
-												Style(style.Grow(1), style.MinWidth(0))
-											renderMoveRemoveButtons()
-										})
-										// Row 2: Reasoning effort selector + compact no-API-key note
-										mygoui.Row().Style(
-											style.Width(style.Fill),
-											style.Direction(style.Horizontal),
-											style.Align(style.Center),
-											style.Justify(style.SpaceBetween),
-											style.Gap(8),
-											style.Wrap(true),
-										).Children(func() {
-											mygoui.Row().Style(
-												style.Direction(style.Horizontal),
-												style.Align(style.Center),
-												style.Gap(8),
-												style.Wrap(true),
-											).Children(func() {
-												mygoui.Text(t(s.tr, lang, "settings.llmCodexEffort")).Style(smallLabelStyle)
-												mygoui.Select(codexEffortSel, optionLabels(effortOpts)).
-													Label(t(s.tr, lang, "settings.aiFallbackEffortLabel", rank))
-											})
-											mygoui.Text(t(s.tr, lang, "settings.aiFallbackCodexNoKey")).Style(mutedTextStyle)
-										})
+									mygoui.Row().Style(style.Width(style.Fill), style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
+										statusBadge(fmt.Sprintf("#%d", rank), toneAccent)
+										mygoui.Select(provSel, choiceLabels).Label(t(s.tr, lang, "settings.aiFallbackProviderLabel", rank))
+										mygoui.Select(codexModelSel, optionLabels(modelOpts)).
+											Label(t(s.tr, lang, "settings.aiFallbackModelLabel", rank)).
+											Style(style.Grow(1), style.MinWidth(140))
+										mygoui.Select(codexEffortSel, optionLabels(effortOpts)).
+											Label(t(s.tr, lang, "settings.aiFallbackEffortLabel", rank))
+										renderMoveRemoveButtons()
 									})
 								})
 							} else {
-								// Local Codex not installed: keep provider switchable + clear amber warning
-								mygoui.Row().Style(
-									style.Width(style.Fill),
-									style.Direction(style.Horizontal),
-									style.Align(style.Center),
-									style.Justify(style.SpaceBetween),
-									style.Gap(8),
-									style.Wrap(true),
-								).Children(func() {
-									mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
+								mygoui.Row().Style(style.Width(style.Fill), style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(8), style.Wrap(true)).Children(func() {
+									hRow(func() {
 										statusBadge(fmt.Sprintf("#%d", rank), toneAccent)
-										mygoui.Select(provSel, presetLabels).Label(t(s.tr, lang, "settings.aiFallbackProviderLabel", rank))
+										mygoui.Select(provSel, choiceLabels).Label(t(s.tr, lang, "settings.aiFallbackProviderLabel", rank))
 									})
 									renderMoveRemoveButtons()
 								})
-								mygoui.Row().Style(style.Width(style.Fill), style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6)).Children(func() {
-									mygoui.Box().Style(
-										style.Width(6),
-										style.Height(6),
-										style.Radius(3),
-										style.NoShrink(true),
-										style.Dynamic(func() style.Attr {
-											fg, _ := toneColors(mygoui.Current().Theme().Dark, toneWarning)
-											return style.Background(fg)
-										}),
-									)
-									mygoui.Text(t(s.tr, lang, "settings.aiFallbackCodexMissing")).Style(
-										style.FontSize(12),
-										style.Grow(1),
-										style.Width(0),
-										style.Dynamic(func() style.Attr {
-											fg, _ := toneColors(mygoui.Current().Theme().Dark, toneWarning)
-											return style.TextColor(fg)
-										}),
-									)
-								})
+								mygoui.Text(t(s.tr, lang, "settings.aiFallbackCodexMissing")).Style(
+									style.FontSize(12),
+									style.Width(style.Fill),
+									style.Dynamic(func() style.Attr {
+										fg, _ := toneColors(mygoui.Current().Theme().Dark, toneWarning)
+										return style.TextColor(fg)
+									}),
+								)
 							}
 							return
 						}
 
-						// Non-Codex primary row: #rank badge + Provider + Model + Up/Down/Remove
-						mygoui.Row().Style(style.Width(style.Fill), style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
+						// Single-line API provider fallback row (ZERO BaseURL, ZERO API Key)
+						mygoui.Row().Style(style.Width(style.Fill), style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Wrap(true)).Children(func() {
 							statusBadge(fmt.Sprintf("#%d", rank), toneAccent)
-							mygoui.Select(provSel, presetLabels).Label(t(s.tr, lang, "settings.aiFallbackProviderLabel", rank))
-							phModel := preset.Model
-							if phModel == "" {
-								phModel = "gpt-4o-mini"
+							mygoui.Select(provSel, choiceLabels).Label(t(s.tr, lang, "settings.aiFallbackProviderLabel", rank))
+							phModel := "gpt-4o-mini"
+							if activeChoice.Profile != nil && activeChoice.Profile.DefaultLLMModel != "" {
+								phModel = activeChoice.Profile.DefaultLLMModel
 							}
 							mygoui.TextInput(modelSig).
 								Placeholder(t(s.tr, lang, "settings.aiFallbackModelPlaceholder", phModel)).
 								Label(t(s.tr, lang, "settings.aiFallbackModelLabel", rank)).
-								Style(style.Grow(1))
+								Style(style.Grow(1), style.MinWidth(140))
 							renderMoveRemoveButtons()
 						})
-
-						// Optional secondary details: BaseURL for Custom, compact Keychain slot for remote providers
-						if presetID == "custom" {
-							mygoui.TextInput(urlSig).
-								Placeholder("https://api.example.com/v1").
-								Label(t(s.tr, lang, "settings.aiFallbackBaseURLLabel", rank)).
-								Style(style.Width(style.Fill))
-						}
-						if needsKey {
-							mygoui.Show(func() bool { return hasKey.Get() && !editingKey.Get() }, func() {
-								mygoui.Row().Style(style.Width(style.Fill), style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(8)).Children(func() {
-									statusBadge(t(s.tr, lang, "settings.aiFallbackKeySaved"), toneSuccess)
-									mygoui.Button(t(s.tr, lang, "settings.aiFallbackKeyChange")).
-										Label(t(s.tr, lang, "settings.aiFallbackKeyChange") + fmt.Sprintf(" #%d", rank)).
-										Style(style.Padding(2, 8)).
-										OnClick(func() { editingKey.Set(true) })
-								})
-							}, func() {
-								mygoui.Row().Style(style.Width(style.Fill), style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
-									mygoui.TextInput(keyDraft).
-										Password(true).
-										Placeholder(t(s.tr, lang, "settings.aiFallbackKeyPlaceholder")).
-										Label(t(s.tr, lang, "settings.aiFallbackAPIKeyLabel", rank)).
-										Style(style.Grow(1))
-									mygoui.Button(t(s.tr, lang, "settings.aiFallbackKeySave")).
-										Label(t(s.tr, lang, "settings.aiFallbackKeySave") + fmt.Sprintf(" #%d", rank)).
-										Style(style.Padding(4, 10)).
-										OnClick(func() {
-											val := strings.TrimSpace(keyDraft.Peek())
-											if val == "" || s.ctrl == nil {
-												return
-											}
-											var slot string
-											s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
-												if idx >= len(c.LLM.Fallbacks) {
-													return c
-												}
-												slot = fallbackSaveCredentialSlot(c.LLM.Fallbacks[idx], c.LLM, c.LLM.Fallbacks, idx)
-												c.LLM.Fallbacks = append([]domain.LLMConfig(nil), c.LLM.Fallbacks...)
-												c.LLM.Fallbacks[idx].CredentialKey = slot
-												return c
-											})
-											if slot == "" {
-												slot = fmt.Sprintf("llm.fallback.%d", rank)
-											}
-											s.settingsDirty.Set(true)
-											s.runAsync(func() {
-												err := s.ctrl.SetCredential(s.ctx, slot, []byte(val))
-												s.post(func() {
-													if err != nil {
-														s.toastError(t(s.tr, lang, "settings.credentialSaveFailed", err.Error()))
-														return
-													}
-													keyDraft.Set("")
-													hasKey.Set(true)
-													editingKey.Set(false)
-													s.toast(t(s.tr, lang, "settings.credentialSaved"))
-												})
-											})
-										})
-								})
-							})
-						}
 					})
 				}
 
 				if len(fallbacks) < maxFallbackModels {
-					mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center)).Children(func() {
-						mygoui.Button(t(s.tr, lang, "settings.aiFallbackAdd")).OnClick(func() {
-							var addedCodex bool
-							s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
-								if len(c.LLM.Fallbacks) >= maxFallbackModels {
-									return c
-								}
-								chosen := nextDefaultFallbackPreset(presets, c.LLM, c.LLM.Fallbacks, codexAvailable)
-								fb := domain.LLMConfig{
-									Provider: chosen.ID,
-									BaseURL:  chosen.BaseURL,
-									Model:    chosen.Model,
-								}
-								if chosen.ID == string(domain.LLMCodex) {
-									addedCodex = true
-									if codexCatalog != nil {
-										fb.Model = pickDistinctCodexFallbackModel(codexCatalog.Peek(), c.LLM, c.LLM.Fallbacks, -1)
+					baseChoices := buildLLMSourceChoices(lang, codexAvailable, domain.LLMConfig{}, providers, true)
+					hasUsable := codexAvailable
+					for _, p := range providers {
+						if p.Enabled && providerHasCapability(p, "llm") {
+							hasUsable = true
+							break
+						}
+					}
+					hRow(func() {
+						if hasUsable {
+							mygoui.Button(t(s.tr, lang, "settings.aiFallbackAdd")).OnClick(func() {
+								var addedCodex bool
+								s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+									if len(c.LLM.Fallbacks) >= maxFallbackModels {
+										return c
 									}
+									chosen := nextDefaultFallbackChoice(baseChoices, c.LLM, c.LLM.Fallbacks, codexAvailable)
+									var fb domain.LLMConfig
+									applyLLMSourceChoice(&fb, chosen)
+									if chosen.IsCodex {
+										addedCodex = true
+										if codexCatalog != nil {
+											fb.Model = pickDistinctCodexFallbackModel(codexCatalog.Peek(), c.LLM, c.LLM.Fallbacks, -1)
+										}
+									}
+									c.LLM.Fallbacks = append(append([]domain.LLMConfig(nil), c.LLM.Fallbacks...), fb)
+									return c
+								})
+								if addedCodex && codexAvailable && probeCodex != nil {
+									probeCodex()
 								}
-								if llmPresetNeedsAPIKey(chosen.ID) {
-									fb.CredentialKey = fallbackCredentialSlot(fb, c.LLM, len(c.LLM.Fallbacks))
-								}
-								c.LLM.Fallbacks = append(append([]domain.LLMConfig(nil), c.LLM.Fallbacks...), fb)
-								return c
+								s.settingsDirty.Set(true)
+								fallbackRev.Set(fallbackRev.Peek() + 1)
 							})
-							if addedCodex && codexAvailable && probeCodex != nil {
-								probeCodex()
-							}
-							s.settingsDirty.Set(true)
-							fallbackRev.Set(fallbackRev.Peek() + 1)
-						})
-					})
+						}
+						mygoui.Button(t(s.tr, lang, "settings.capabilities.addProviderLink")).
+							OnClick(func() { s.openAddProviderDialog("") })
+					}, style.Gap(8), style.Wrap(true))
 				} else {
 					mygoui.Text(t(s.tr, lang, "settings.aiFallbackMaxHint")).Style(mutedTextStyle, style.Width(style.Fill))
 				}
@@ -2303,147 +2295,6 @@ func llmModelInputPlaceholderFor(tr *i18n.Translator, lang domain.Language, draf
 
 func llmModelInputPlaceholder(s *appState, lang domain.Language) string {
 	return llmModelInputPlaceholderFor(s.tr, lang, s.settingsDraft.Get().LLM, s.snap.Get().Settings.LLM)
-}
-
-func renderSettingsCloudSTTKeysCard(s *appState, lang domain.Language) {
-	draft := s.settingsDraft.Peek()
-	provider := draft.STT.Provider
-	initBaseURL := ""
-	if draft.STT.Provider == domain.STTOpenAI {
-		initBaseURL = draft.STT.BaseURL
-	}
-	sttBaseURLSig := mygoui.NewSignal(initBaseURL)
-	sttKeyInput := s.sttKeyDraft
-	hasSTTKey := mygoui.NewSignal(false)
-	sttTestMsg := mygoui.NewSignal("")
-	sttTestOk := mygoui.NewSignal(false)
-
-	credKeyFor := func(p domain.STTProvider) string {
-		cur := s.settingsDraft.Peek().STT
-		if cur.Provider == p && strings.TrimSpace(cur.CredentialKey) != "" {
-			return cur.CredentialKey
-		}
-		return "stt." + string(p)
-	}
-	checkKey := func(p domain.STTProvider) {
-		if s.ctrl == nil {
-			hasSTTKey.Set(false)
-			return
-		}
-		key := credKeyFor(p)
-		s.runAsync(func() {
-			ok, err := s.ctrl.HasCredential(s.ctx, key)
-			s.post(func() { hasSTTKey.Set(err == nil && ok) })
-		})
-	}
-	checkKey(provider)
-	watchChange(sttBaseURLSig.Get, func(v string) {
-		trimmed := strings.TrimSpace(v)
-		s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
-			if c.STT.Provider == domain.STTOpenAI {
-				c.STT.BaseURL = trimmed
-			}
-			return c
-		})
-		s.settingsDirty.Set(true)
-		sttTestMsg.Set("")
-	})
-
-	mygoui.Column().Style(cardStyle, style.Gap(12)).Children(func() {
-		mygoui.Row().Style(style.Gap(8)).Children(func() {
-			mygoui.Text(t(s.tr, lang, "settings.cloudSttKeys.title")).Style(sectionTitleStyle)
-			mygoui.Show(hasSTTKey, func() {
-				statusBadge(t(s.tr, lang, "settings.credentialSaved"), toneSuccess)
-			})
-		})
-
-		mygoui.Show(func() bool { return provider == domain.STTVolcengine }, func() {
-			mygoui.Text(t(s.tr, lang, "settings.volcengineSttKeyHint")).Style(mutedTextStyle)
-		})
-
-		// API Key row
-		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
-			mygoui.Text(t(s.tr, lang, "settings.apiKey")).Style(smallLabelStyle, style.Width(116))
-			mygoui.TextInput(sttKeyInput).Password(true).Placeholder(t(s.tr, lang, "settings.enterApiKey")).Label("STT " + t(s.tr, lang, "settings.apiKey")).Style(style.Grow(1))
-			mygoui.Button(trBi(lang, "Save Key", "保存密钥")).Label("Save STT Key").OnClick(func() {
-				val := sttKeyInput.Peek()
-				if val == "" || s.ctrl == nil {
-					return
-				}
-				key := credKeyFor(provider)
-				s.runAsync(func() {
-					err := s.ctrl.SetCredential(s.ctx, key, []byte(val))
-					s.post(func() {
-						if err != nil {
-							s.toastError(t(s.tr, lang, "settings.credentialSaveFailed", err.Error()))
-							return
-						}
-						sttKeyInput.Set("")
-						hasSTTKey.Set(true)
-						s.toast(t(s.tr, lang, "settings.credentialSaved"))
-					})
-				})
-			})
-			mygoui.Show(hasSTTKey, func() {
-				mygoui.Button(t(s.tr, lang, "settings.removeCredential")).Label("Remove STT Key").Style(dangerButtonStyle).OnClick(func() {
-					if s.ctrl == nil {
-						return
-					}
-					key := credKeyFor(provider)
-					s.runAsync(func() {
-						if err := s.ctrl.DeleteCredential(s.ctx, key); err == nil {
-							s.post(func() { hasSTTKey.Set(false) })
-						}
-					})
-				})
-			})
-		})
-
-		// Optional Base URL for OpenAI-compatible proxy/self-hosted
-		mygoui.Show(func() bool { return provider == domain.STTOpenAI }, func() {
-			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
-				mygoui.Text(t(s.tr, lang, "settings.sttCustomBaseUrlOptional")).Style(smallLabelStyle, style.Width(116))
-				mygoui.TextInput(sttBaseURLSig).
-					Placeholder(t(s.tr, lang, "settings.sttCustomBaseUrlPlaceholder")).
-					Label("STT " + t(s.tr, lang, "settings.baseUrl")).
-					Style(style.Grow(1))
-			})
-		})
-
-		// Test Connection & status
-		mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(10), style.Wrap(true)).Children(func() {
-			mygoui.Button(t(s.tr, lang, "onboarding.stt.testButton")).Label("Test Cloud STT Connection").OnClick(func() {
-				if s.ctrl == nil {
-					return
-				}
-				cfg := s.settingsDraft.Peek().STT
-				sttTestMsg.Set(t(s.tr, lang, "settings.healthChecking"))
-				s.runAsync(func() {
-					err := s.ctrl.TestSTTConnection(context.Background(), cfg)
-					if err != nil {
-						log.Printf("test STT connection (%s): %v", cfg.Provider, err)
-					}
-					s.post(func() {
-						if err != nil {
-							sttTestOk.Set(false)
-							sttTestMsg.Set(formatConnectionError(t(s.tr, lang, "settings.connectionFailed"), err))
-						} else {
-							sttTestOk.Set(true)
-							sttTestMsg.Set(t(s.tr, lang, "settings.connectionSuccess"))
-						}
-					})
-				})
-			})
-			mygoui.Show(func() bool { return sttTestMsg.Get() != "" }, func() {
-				reactiveStatusBadge(sttTestMsg.Get, func() badgeTone {
-					if sttTestOk.Get() {
-						return toneSuccess
-					}
-					return toneDanger
-				})
-			})
-		})
-	})
 }
 
 func renderSettingsAboutCard(s *appState, lang domain.Language) {

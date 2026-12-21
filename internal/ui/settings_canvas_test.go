@@ -80,7 +80,7 @@ func TestSettingsAIUnifyStatesAndScreenshots(t *testing.T) {
 		opts := newTestOptions(ctrl, PagePolish, nil)
 		opts.CodexAvailable = func() bool { return true }
 		opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) { return sampleCatalog, nil }
-		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 820)
+		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1280)
 		waitFor(t, view, "codex ready smart summary", func() bool {
 			return view.HasText("AI 服务") &&
 				view.HasText("Codex（本机 · 免配密钥）") &&
@@ -116,7 +116,7 @@ func TestSettingsAIUnifyStatesAndScreenshots(t *testing.T) {
 		opts := newTestOptions(ctrl, PagePolish, nil)
 		opts.CodexAvailable = func() bool { return true }
 		opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) { return sampleCatalog, nil }
-		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 960)
+		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1400)
 		waitFor(t, view, "codex catalog ready", func() bool {
 			return view.HasText("已自动选用 GPT-6 Luna · 同应用持续复用上下文") &&
 				view.HasText("高级设置 ▸")
@@ -180,7 +180,7 @@ func TestSettingsAIUnifyStatesAndScreenshots(t *testing.T) {
 		opts := newTestOptions(ctrl, PagePolish, nil)
 		opts.CodexAvailable = func() bool { return true }
 		opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) { return sampleCatalog, nil }
-		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 960)
+		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1400)
 		waitFor(t, view, "codex light policy ready", func() bool {
 			return view.HasText("已自动选用 GPT-6 Luna · 同应用持续复用上下文") &&
 				view.HasText("高级设置 ▸")
@@ -195,33 +195,41 @@ func TestSettingsAIUnifyStatesAndScreenshots(t *testing.T) {
 		assertNoReactiveBugs(t, view)
 	}
 
-	// 3. Light · Third-party (OpenAI) inline form with Live Calibration switch kept on main card.
+	// 3. Light · Third-party (OpenAI) pure selector on Tab 0 with zero inline API Key / BaseURL forms.
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
 		ctrl.snap.Settings.Theme = domain.ThemeLight
 		ctrl.snap.Settings.AutoPolish = true
 		ctrl.snap.Settings.LiveCanvas = true
+		ctrl.snap.Settings.Providers = []domain.ProviderProfile{
+			{
+				ID: "openai", PluginID: "openai", Name: "OpenAI",
+				Protocol: domain.ProtocolOpenAICompatible, BaseURL: "https://api.openai.com/v1",
+				CredentialKey: "provider.openai.api_key", Capabilities: []string{"llm", "stt"},
+				Enabled: true, RequiresAPIKey: true, DefaultLLMModel: "gpt-4o-mini",
+			},
+		}
 		ctrl.snap.Settings.LLM = domain.LLMConfig{
+			ProviderID:    "openai",
 			Provider:      "openai",
 			BaseURL:       "https://api.openai.com/v1",
 			Model:         "gpt-4o-mini",
-			CredentialKey: "llm.api_key",
+			CredentialKey: "provider.openai.api_key",
 		}
-		ctrl.secrets["llm.api_key"] = []byte("sk-saved-secret")
+		ctrl.secrets["provider.openai.api_key"] = []byte("sk-saved-secret")
 		opts := newTestOptions(ctrl, PagePolish, nil)
 		opts.CodexAvailable = func() bool { return true }
 		opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) { return sampleCatalog, nil }
-		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 820)
-		waitFor(t, view, "third-party expanded", func() bool {
+		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1280)
+		waitFor(t, view, "third-party selector without duplicate key boxes", func() bool {
 			return view.HasText("OpenAI") &&
 				view.HasText("获取可用模型") &&
-				view.HasText("保存密钥") &&
-				view.HasText("API 密钥已存入系统钥匙串") &&
+				view.HasText("编辑该供应商 ›") &&
 				view.HasText("实时字幕校准") &&
 				view.HasText("停顿后整理口语，标出专有名词与改对的词。")
 		})
-		for _, forbidden := range []string{"校准引擎", "当前润色服务", "接口地址（Base URL）", "自动快速通道"} {
+		for _, forbidden := range []string{"校准引擎", "当前润色服务", "接口地址（Base URL）", "自动快速通道", "保存密钥"} {
 			if view.HasText(forbidden) {
 				t.Fatalf("openai state should not show %q, got %v", forbidden, view.Texts())
 			}
@@ -238,11 +246,19 @@ func TestSettingsAIUnifyStatesAndScreenshots(t *testing.T) {
 		ctrl.snap.Settings.Theme = domain.ThemeDark
 		ctrl.snap.Settings.AutoPolish = true
 		ctrl.snap.Settings.LiveCanvas = true
+		ctrl.snap.Settings.Providers = []domain.ProviderProfile{
+			{
+				ID: "openai", PluginID: "openai", Name: "OpenAI",
+				Protocol: domain.ProtocolOpenAICompatible, BaseURL: "https://api.openai.com/v1",
+				CredentialKey: "provider.openai.api_key", Capabilities: []string{"llm"},
+				Enabled: true, RequiresAPIKey: true, DefaultLLMModel: "gpt-4o-mini",
+			},
+		}
 		ctrl.snap.Settings.LLM = domain.LLMConfig{Provider: string(domain.LLMCodex)}
-		ctrl.secrets["llm.api_key"] = []byte("sk-keep-me")
+		ctrl.secrets["provider.openai.api_key"] = []byte("sk-keep-me")
 		opts := newTestOptions(ctrl, PagePolish, nil)
 		opts.CodexAvailable = func() bool { return false }
-		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 820)
+		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1280)
 		waitFor(t, view, "codex missing warning", func() bool {
 			return view.HasText("Codex（本机 · 未安装）") &&
 				view.HasText("未检测到可用的本机 Codex。请先安装并登录，或改用其他服务。") &&
@@ -251,9 +267,9 @@ func TestSettingsAIUnifyStatesAndScreenshots(t *testing.T) {
 		// Clicking "切换其他服务" switches to OpenAI and never deletes Keychain secret.
 		syncClick(t, view, "切换其他服务")
 		waitFor(t, view, "switched to openai", func() bool {
-			return view.HasText("OpenAI") && view.HasText("获取可用模型") && view.HasText("保存密钥")
+			return view.HasText("OpenAI") && view.HasText("获取可用模型") && view.HasText("编辑该供应商 ›")
 		})
-		ok, err := ctrl.HasCredential(context.Background(), "llm.api_key")
+		ok, err := ctrl.HasCredential(context.Background(), "provider.openai.api_key")
 		if err != nil || !ok {
 			t.Fatalf("expected Keychain secret preserved after switching, ok=%v err=%v", ok, err)
 		}
@@ -266,17 +282,26 @@ func TestSettingsCodexSwitchPreservesKeyAndHomeSummary(t *testing.T) {
 	ctrl := newFakeController(true)
 	ctrl.snap.Settings.Language = domain.LanguageChinese
 	ctrl.snap.Settings.AutoPolish = true
+	ctrl.snap.Settings.Providers = []domain.ProviderProfile{
+		{
+			ID: "openai", PluginID: "openai", Name: "OpenAI",
+			Protocol: domain.ProtocolOpenAICompatible, BaseURL: "https://api.openai.com/v1",
+			CredentialKey: "provider.openai.api_key", Capabilities: []string{"llm"},
+			Enabled: true, RequiresAPIKey: true, DefaultLLMModel: "gpt-4.1-mini",
+		},
+	}
 	ctrl.snap.Settings.LLM = domain.LLMConfig{
+		ProviderID:    "openai",
 		Provider:      "openai",
 		BaseURL:       "https://api.openai.com/v1",
 		Model:         "gpt-4.1-mini",
-		CredentialKey: "llm.api_key",
+		CredentialKey: "provider.openai.api_key",
 	}
-	ctrl.secrets["llm.api_key"] = []byte("sk-original")
+	ctrl.secrets["provider.openai.api_key"] = []byte("sk-original")
 	opts := newTestOptions(ctrl, PagePolish, nil)
 	opts.CodexAvailable = func() bool { return true }
-	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 820)
-	waitFor(t, view, "openai ready", func() bool { return view.HasText("API 密钥已存入系统钥匙串") })
+	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1280)
+	waitFor(t, view, "openai ready", func() bool { return view.HasText("OpenAI") && view.HasText("编辑该供应商 ›") })
 
 	syncClick(t, view, "AI 服务")
 	syncClick(t, view, "Codex（本机 · 免配密钥）")
@@ -285,16 +310,16 @@ func TestSettingsCodexSwitchPreservesKeyAndHomeSummary(t *testing.T) {
 	})
 
 	// Keychain key is untouched.
-	ok, _ := ctrl.HasCredential(context.Background(), "llm.api_key")
+	ok, _ := ctrl.HasCredential(context.Background(), "provider.openai.api_key")
 	if !ok {
-		t.Fatal("expected llm.api_key to remain in Keychain when switching to Codex")
+		t.Fatal("expected provider.openai.api_key to remain in Keychain when switching to Codex")
 	}
 
 	// Switch back to OpenAI -> key and model restored.
 	syncClick(t, view, "AI 服务")
 	syncClick(t, view, "OpenAI")
 	waitFor(t, view, "restored openai", func() bool {
-		return view.HasText("API 密钥已存入系统钥匙串") && view.HasText("OpenAI")
+		return view.HasText("OpenAI") && view.HasText("编辑该供应商 ›")
 	})
 	syncClick(t, view, "保存设置")
 	waitFor(t, view, "saved restored openai config", func() bool {
