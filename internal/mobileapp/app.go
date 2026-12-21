@@ -158,10 +158,7 @@ func Open() {
 		return false
 	}
 	data, _ := mygo.Secrets.Get("mobile-prefs")
-	remote.prefs = decodePreferences(data)
-	remote.applyHaptics()
-	remote.pad.directions = remote.prefs.EdgeArrowsEnabled
-	remote.pad.invertScroll = !remote.prefs.NaturalScroll
+	remote.loadPreferences(data)
 	remote.power = make(chan powerState, 1)
 	watchReady := remote.loadStoredHosts(mygo.Secrets.Get)
 	selected, _ := mygo.Secrets.Get("mobile-ime-host")
@@ -174,6 +171,7 @@ func Open() {
 	remote.ime.updates = make(chan imeUpdate, 1)
 	go remote.writeIME(remote.ime.updates)
 	remote.syncIME()
+	remote.syncIMEPrefs()
 	if watchReady {
 		remote.syncWatch()
 	}

@@ -301,6 +301,9 @@ func TestPersonalDictionarySettingsCard(t *testing.T) {
 		remote.packStatus = "synced"
 	})
 
+	view.Scroll(ui.Point{X: 195, Y: 500}, 0, 240)
+	view.Frame()
+
 	// Verification code and manual code-comparison copy must be completely absent.
 	if view.HasText("词库校验码") || view.HasText("8429-1735") || view.HasText("核对并同步电脑词库") {
 		t.Fatalf("obsolete verification code UI still visible: %v", view.Texts())
@@ -357,6 +360,110 @@ func TestPersonalDictionarySettingsCard(t *testing.T) {
 		t.Fatalf("立即同步 should be hidden without control: %v", view.Texts())
 	}
 	view.bounds("清除个人词库")
+}
+
+func TestKeyboardHeightPreferenceAndPicker(t *testing.T) {
+	// Default value is "standard" and unknown/empty values fall back to "standard".
+	if got := decodePreferences(nil).KeyboardHeight; got != "standard" {
+		t.Fatalf("expected default keyboardHeight %q, got %q", "standard", got)
+	}
+	for _, raw := range []string{"", " ", "unknown", "huge", "xl"} {
+		if got := normalizeKeyboardHeight(raw); got != "standard" {
+			t.Fatalf("normalizeKeyboardHeight(%q) = %q, want standard", raw, got)
+		}
+		data := []byte(`{"keyboardHeight":"` + raw + `"}`)
+		if got := decodePreferences(data).KeyboardHeight; got != "standard" {
+			t.Fatalf("decodePreferences(%s).KeyboardHeight = %q, want standard", data, got)
+		}
+	}
+	for _, valid := range []string{"compact", "standard", "tall", "extra"} {
+		data := []byte(`{"keyboardHeight":"` + valid + `"}`)
+		if got := decodePreferences(data).KeyboardHeight; got != valid {
+			t.Fatalf("decodePreferences(%s).KeyboardHeight = %q, want %q", data, got, valid)
+		}
+	}
+
+	var synced []string
+	view := render(t, func(remote *app) {
+		remote.connected = false
+		remote.settings = true
+		remote.keyboardKnown = true
+		remote.keyboardEnabled = true
+		remote.keyboardPlatform = "ios"
+		remote.ime.savePrefs = func(payload map[string]any) {
+			if height, ok := payload["keyboardHeight"].(string); ok {
+				synced = append(synced, height)
+			}
+		}
+	})
+
+	// loadPreferences normalizes invalid values and triggers saveIMEPrefs sync.
+	view.remote.loadPreferences([]byte(`{"keyboardHeight":"invalid"}`))
+	if view.remote.prefs.KeyboardHeight != "standard" {
+		t.Fatalf("expected loadPreferences fallback to standard, got %q", view.remote.prefs.KeyboardHeight)
+	}
+	if len(synced) != 1 || synced[0] != "standard" {
+		t.Fatalf("expected saveIMEPrefs sync with standard on loadPreferences, got %v", synced)
+	}
+
+	view.Frame()
+	titleRect := view.bounds("键盘高度")
+	view.bounds("标准 · 默认")
+	dictTitle := view.bounds("个人拼音词库")
+	if titleRect.Y+titleRect.H >= dictTitle.Y {
+		t.Fatalf("keyboard height picker overlapped next card: title=%+v dict=%+v", titleRect, dictTitle)
+	}
+
+	// Clicking each of the 4 height tiers updates prefs, status copy, and triggers saveIMEPrefs.
+	synced = nil
+	steps := []struct {
+		buttonLabel string
+		wantPref    string
+		wantStatus  string
+	}{
+		{"紧凑", "compact", "紧凑"},
+		{"加高", "tall", "加高"},
+		{"特高", "extra", "特高"},
+		{"标准", "standard", "标准 · 默认"},
+	}
+	for _, step := range steps {
+		view.click(step.buttonLabel)
+		if view.remote.prefs.KeyboardHeight != step.wantPref {
+			t.Fatalf("after clicking %q: prefs.KeyboardHeight = %q, want %q", step.buttonLabel, view.remote.prefs.KeyboardHeight, step.wantPref)
+		}
+		if !view.HasText(step.wantStatus) {
+			t.Fatalf("after clicking %q: expected status %q in texts %v", step.buttonLabel, step.wantStatus, view.Texts())
+		}
+	}
+	wantSynced := []string{"compact", "tall", "extra", "standard"}
+	if len(synced) != len(wantSynced) {
+		t.Fatalf("synced payloads = %v, want %v", synced, wantSynced)
+	}
+	for i := range wantSynced {
+		if synced[i] != wantSynced[i] {
+			t.Fatalf("synced[%d] = %q, want %q (all=%v)", i, synced[i], wantSynced[i], synced)
+		}
+	}
+
+	// Verify 4 segment buttons stay laid out side-by-side without collapsing or overlapping Card 2.
+	compactRect := view.bounds("紧凑")
+	standardRect := view.bounds("标准")
+	tallRect := view.bounds("加高")
+	extraRect := view.bounds("特高")
+	if compactRect.H < 24 || compactRect.X+compactRect.W >= standardRect.X || standardRect.X+standardRect.W >= tallRect.X || tallRect.X+tallRect.W >= extraRect.X {
+		t.Fatalf("unexpected 4-segment layout: compact=%+v standard=%+v tall=%+v extra=%+v", compactRect, standardRect, tallRect, extraRect)
+	}
+	if extraRect.Y+extraRect.H >= dictTitle.Y {
+		t.Fatalf("segment picker overlapped Card 2: extra=%+v dict=%+v", extraRect, dictTitle)
+	}
+
+	// Manually corrupting prefs.KeyboardHeight and calling syncIMEPrefs falls back to "standard".
+	synced = nil
+	view.remote.prefs.KeyboardHeight = "bogus"
+	view.remote.syncIMEPrefs()
+	if view.remote.prefs.KeyboardHeight != "standard" || len(synced) != 1 || synced[0] != "standard" {
+		t.Fatalf("expected syncIMEPrefs fallback to standard, pref=%q synced=%v", view.remote.prefs.KeyboardHeight, synced)
+	}
 }
 
 func TestExportMobileSettingsScreenshots(t *testing.T) {

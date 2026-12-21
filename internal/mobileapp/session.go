@@ -5,14 +5,38 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
 )
 
+const (
+	keyboardHeightCompact  = "compact"
+	keyboardHeightStandard = "standard"
+	keyboardHeightTall     = "tall"
+	keyboardHeightExtra    = "extra"
+)
+
+func normalizeKeyboardHeight(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case keyboardHeightCompact:
+		return keyboardHeightCompact
+	case keyboardHeightStandard:
+		return keyboardHeightStandard
+	case keyboardHeightTall:
+		return keyboardHeightTall
+	case keyboardHeightExtra:
+		return keyboardHeightExtra
+	default:
+		return keyboardHeightStandard
+	}
+}
+
 type preferences struct {
 	EdgeArrowsEnabled bool   `json:"edgeArrowsEnabled"`
 	Theme             string `json:"theme"`
+	KeyboardHeight    string `json:"keyboardHeight,omitempty"`
 	KeepAlive         bool   `json:"keepAlive"`
 	CallKitKeepAlive  bool   `json:"callKitKeepAlive"`
 	ProximityAudio    bool   `json:"proximityAudio"`
@@ -23,7 +47,7 @@ type preferences struct {
 }
 
 func decodePreferences(data []byte) preferences {
-	defaults := preferences{Theme: "auto", KeepAlive: true, CallKitKeepAlive: true, ProximityAudio: true, KeepScreenOn: true, HapticsEnabled: true, NaturalScroll: true}
+	defaults := preferences{Theme: "auto", KeyboardHeight: keyboardHeightStandard, KeepAlive: true, CallKitKeepAlive: true, ProximityAudio: true, KeepScreenOn: true, HapticsEnabled: true, NaturalScroll: true}
 	prefs := defaults
 	if json.Unmarshal(data, &prefs) != nil {
 		return defaults
@@ -31,6 +55,7 @@ func decodePreferences(data []byte) preferences {
 	if prefs.Theme != "dark" && prefs.Theme != "light" {
 		prefs.Theme = "auto"
 	}
+	prefs.KeyboardHeight = normalizeKeyboardHeight(prefs.KeyboardHeight)
 	return prefs
 }
 
@@ -48,7 +73,16 @@ func (remote *app) applyHaptics() {
 	}
 }
 
+func (remote *app) loadPreferences(data []byte) {
+	remote.prefs = decodePreferences(data)
+	remote.applyHaptics()
+	remote.pad.directions = remote.prefs.EdgeArrowsEnabled
+	remote.pad.invertScroll = !remote.prefs.NaturalScroll
+	remote.syncIMEPrefs()
+}
+
 func (remote *app) savePreferences() {
+	remote.prefs.KeyboardHeight = normalizeKeyboardHeight(remote.prefs.KeyboardHeight)
 	remote.applyHaptics()
 	remote.pad.directions = remote.prefs.EdgeArrowsEnabled
 	remote.pad.invertScroll = !remote.prefs.NaturalScroll

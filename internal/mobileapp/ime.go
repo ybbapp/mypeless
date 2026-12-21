@@ -44,6 +44,7 @@ type imeState struct {
 	updates                   chan imeUpdate
 	revision                  int
 	probe                     func(imeConfig, func(string))
+	savePrefs                 func(map[string]any)
 }
 
 func computePort(port int) int {
@@ -115,6 +116,90 @@ func (config *imeConfig) identify() error {
 		config.DeviceID = hex.EncodeToString(key.Public().(ed25519.PublicKey)[:16])
 	}
 	return err
+}
+
+func (remote *app) syncIMEPrefs() {
+	height := normalizeKeyboardHeight(remote.prefs.KeyboardHeight)
+	remote.prefs.KeyboardHeight = height
+	payload := map[string]any{"keyboardHeight": height}
+	if remote.ime.savePrefs != nil {
+		remote.ime.savePrefs(payload)
+		return
+	}
+	if remote.window == nil {
+		return
+	}
+	go func() {
+		_ = mygo.Native("remoteinput").Call(context.Background(), "saveIMEPrefs", payload, nil)
+	}()
+}
+
+func (remote *app) setKeyboardHeight(height string) {
+	remote.prefs.KeyboardHeight = normalizeKeyboardHeight(height)
+	if remote.pad.haptic != nil {
+		remote.pad.haptic.Selection()
+	}
+	remote.syncIMEPrefs()
+	remote.savePreferences()
+}
+
+func keyboardHeightStatusLabel(height string) string {
+	switch normalizeKeyboardHeight(height) {
+	case keyboardHeightCompact:
+		return "紧凑"
+	case keyboardHeightTall:
+		return "加高"
+	case keyboardHeightExtra:
+		return "特高"
+	default:
+		return "标准 · 默认"
+	}
+}
+
+func (remote *app) keyboardHeightPicker(th remoteTheme) {
+	current := normalizeKeyboardHeight(remote.prefs.KeyboardHeight)
+	ctrlBg := cardControlBg(th)
+	ui.Box().Style(
+		s.Width(s.Fill), s.Height(1),
+		s.Background(th.BorderSubtle), s.NoShrink(true),
+	)
+	ui.Column().Style(s.Width(s.Fill), s.Gap(7), s.NoShrink(true)).Children(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.SpaceBetween), s.Gap(8), s.NoShrink(true)).Children(func() {
+			ui.Text("键盘高度").Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(th.Text), s.MaxLines(1))
+			ui.Text(keyboardHeightStatusLabel(current)).Style(s.FontSize(12), s.TextColor(th.TextMuted), s.MaxLines(1))
+		})
+		ui.Row().Style(
+			s.Width(s.Fill), s.Height(36), s.Padding(3), s.Gap(4), s.NoShrink(true),
+			s.Background(ctrlBg), s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
+			s.Radius(radiusControl), s.Align(s.Center),
+		).Children(func() {
+			for _, opt := range []struct{ key, label string }{
+				{keyboardHeightCompact, "紧凑"},
+				{keyboardHeightStandard, "标准"},
+				{keyboardHeightTall, "加高"},
+				{keyboardHeightExtra, "特高"},
+			} {
+				k := opt.key
+				selected := current == k
+				bg := s.Transparent
+				fg := th.TextMuted
+				if selected {
+					bg = th.AccentSoft
+					fg = th.AccentText
+				}
+				ui.Box().Role(ui.RoleButton).Label(opt.label).OnClick(func() {
+					remote.setKeyboardHeight(k)
+				}).Style(
+					s.Grow(1), s.Basis(0), s.Height(28), s.Radius(9),
+					s.Background(bg), s.Align(s.Center), s.Justify(s.Center),
+					s.Pressed(s.Scale(.96)),
+					ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+				).Children(func() {
+					ui.Text(opt.label).Style(s.FontSize(13), s.FontWeight(s.Semibold), s.TextColor(fg), s.MaxLines(1))
+				})
+			}
+		})
+	})
 }
 
 func (remote *app) writeIME(updates <-chan imeUpdate) {
@@ -465,6 +550,7 @@ func (remote *app) imeSettings() {
 				btn.Style(s.Background(ctrlBg), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text))
 			}
 		})
+		remote.keyboardHeightPicker(th)
 	})
 
 	// Card 2: 个人拼音词库
