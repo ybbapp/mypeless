@@ -154,6 +154,36 @@ final class IMERouteTask {
     }
 }
 
+enum IMEStreamEvent {
+    case phase(name: String, rawText: String?, aiModel: String?)
+    case delta(String)
+}
+
+struct IMEStreamResult {
+    let text: String
+    let rawText: String?
+    let aiModel: String?
+    let polished: Bool
+    let rawJSON: [String: Any]
+
+    static func parse(from json: [String: Any], fallbackRawText: String?, fallbackAIModel: String?, sawDelta: Bool) -> IMEStreamResult? {
+        let finalText = (json["finalText"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let plainText = (json["text"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        guard let resolved = finalText ?? plainText else { return nil }
+        let raw = (json["rawText"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? fallbackRawText
+        let model = (json["aiModel"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? fallbackAIModel
+        let polished: Bool
+        if let explicit = json["polished"] as? Bool {
+            polished = explicit
+        } else if let raw, !raw.isEmpty {
+            polished = sawDelta && raw != resolved
+        } else {
+            polished = false
+        }
+        return IMEStreamResult(text: resolved, rawText: raw, aiModel: model, polished: polished, rawJSON: json)
+    }
+}
+
 final class IMECompute: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
@@ -163,8 +193,31 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
     @discardableResult func send(_ config: [String: Any], text: String? = nil, audio: Data? = nil, preview: Bool = false,
                                  delta: ((String) -> Void)? = nil, done: @escaping (String?) -> Void) -> IMERouteTask? {
         request(config, text: text, audio: audio, preview: preview, delta: delta) { json in
-            guard let result = json?["finalText"] as? String, !result.isEmpty else { done(nil); return }
+            let result = (json?["finalText"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? (json?["text"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             done(result)
+        }
+    }
+
+    @discardableResult func sendStream(_ config: [String: Any], text: String? = nil, audio: Data? = nil,
+                                       onEvent: ((IMEStreamEvent) -> Void)? = nil,
+                                       done: @escaping (IMEStreamResult?) -> Void) -> IMERouteTask? {
+        var latestRaw: String?
+        var latestModel: String?
+        var sawDelta = false
+        let wrappedEvent: (IMEStreamEvent) -> Void = { event in
+            switch event {
+            case .phase(_, let rawText, let aiModel):
+                if let rawText, !rawText.isEmpty { latestRaw = rawText }
+                if let aiModel, !aiModel.isEmpty { latestModel = aiModel }
+            case .delta:
+                sawDelta = true
+            }
+            onEvent?(event)
+        }
+        return request(config, text: text, audio: audio, preview: false, onEvent: wrappedEvent) { json in
+            guard let json else { done(nil); return }
+            done(IMEStreamResult.parse(from: json, fallbackRawText: latestRaw, fallbackAIModel: latestModel, sawDelta: sawDelta))
         }
     }
 
@@ -173,9 +226,33 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
         request(config, preview: action == "preview", action: action, id: id, delta: delta, done: done)
     }
 
+    @discardableResult func sharedStream(_ config: [String: Any], _ action: String, id: String? = nil,
+                                         onEvent: ((IMEStreamEvent) -> Void)? = nil,
+                                         done: @escaping (IMEStreamResult?) -> Void) -> IMERouteTask? {
+        var latestRaw: String?
+        var latestModel: String?
+        var sawDelta = false
+        let wrappedEvent: (IMEStreamEvent) -> Void = { event in
+            switch event {
+            case .phase(_, let rawText, let aiModel):
+                if let rawText, !rawText.isEmpty { latestRaw = rawText }
+                if let aiModel, !aiModel.isEmpty { latestModel = aiModel }
+            case .delta:
+                sawDelta = true
+            }
+            onEvent?(event)
+        }
+        return request(config, preview: action == "preview", action: action, id: id, onEvent: wrappedEvent) { json in
+            guard let json else { done(nil); return }
+            done(IMEStreamResult.parse(from: json, fallbackRawText: latestRaw, fallbackAIModel: latestModel, sawDelta: sawDelta))
+        }
+    }
+
     private func request(_ config: [String: Any], text: String? = nil, audio: Data? = nil, preview: Bool,
                          action: String? = nil, id: String? = nil,
-                         delta: ((String) -> Void)? = nil, done: @escaping ([String: Any]?) -> Void) -> IMERouteTask? {
+                         delta: ((String) -> Void)? = nil,
+                         onEvent: ((IMEStreamEvent) -> Void)? = nil,
+                         done: @escaping ([String: Any]?) -> Void) -> IMERouteTask? {
         let route = IMERouteTask()
         func submit(_ ip: String) {
             guard !route.finished else { return }
@@ -185,7 +262,7 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
             var target = config
             target["ip"] = ip
             route.selected = self.submit(target, text: text, audio: audio, preview: preview,
-                                         action: action, id: id, delta: delta, done: done)
+                                         action: action, id: id, delta: delta, onEvent: onEvent, done: done)
         }
         guard let primary = config["ip"] as? String, let port = config["computePort"] as? Int,
               let token = config["computeToken"] as? String else { done(nil); return nil }
@@ -232,7 +309,9 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
 
     private func submit(_ config: [String: Any], text: String? = nil, audio: Data? = nil, preview: Bool,
                          action: String? = nil, id: String? = nil,
-                         delta: ((String) -> Void)? = nil, done: @escaping ([String: Any]?) -> Void) -> URLSessionDataTask? {
+                         delta: ((String) -> Void)? = nil,
+                         onEvent: ((IMEStreamEvent) -> Void)? = nil,
+                         done: @escaping ([String: Any]?) -> Void) -> URLSessionDataTask? {
         guard let ip = config["ip"] as? String, let port = config["computePort"] as? Int,
               let token = config["computeToken"] as? String, let device = config["deviceID"] as? String else { done(nil); return nil }
         var url = URLComponents()
@@ -263,9 +342,9 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
             payload["text"] = text
             request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
         }
-        if let delta {
+        if delta != nil || onEvent != nil {
             request.setValue("application/x-ndjson", forHTTPHeaderField: "Accept")
-            let receiver = IMEStream(delta: delta, done: done)
+            let receiver = IMEStream(delta: delta, onEvent: onEvent, done: done)
             let session = URLSession(configuration: .ephemeral, delegate: receiver, delegateQueue: .main)
             let task = session.dataTask(with: request)
             task.resume()
@@ -285,17 +364,20 @@ final class IMECompute: NSObject, URLSessionTaskDelegate {
     }
 }
 
-// Keep UTF-8 bytes until a complete JSON line arrives. Older Macs return a
-// single JSON object, sometimes without a trailing newline.
+// Keep UTF-8 bytes until a complete JSON line arrives. Supports NDJSON phase
+// events (transcribing / polishing), delta chunks, and terminal ok payloads.
+// Older Macs return delta + ok or a single JSON object without trailing newline.
 private final class IMEStream: NSObject, URLSessionDataDelegate {
     private var buffer = Data()
     private var result: [String: Any]?
     private var invalid = false
-    private let delta: (String) -> Void
+    private let delta: ((String) -> Void)?
+    private let onEvent: ((IMEStreamEvent) -> Void)?
     private let done: ([String: Any]?) -> Void
 
-    init(delta: @escaping (String) -> Void, done: @escaping ([String: Any]?) -> Void) {
+    init(delta: ((String) -> Void)?, onEvent: ((IMEStreamEvent) -> Void)?, done: @escaping ([String: Any]?) -> Void) {
         self.delta = delta
+        self.onEvent = onEvent
         self.done = done
     }
 
@@ -314,13 +396,27 @@ private final class IMEStream: NSObject, URLSessionDataDelegate {
 
     private func consume(_ line: Data) {
         guard !invalid, !line.isEmpty else { return }
-        guard result == nil, let json = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else {
+        var slice = line
+        while let last = slice.last, last == 13 || last == 32 || last == 9 {
+            slice = slice.dropLast()
+        }
+        guard !slice.isEmpty else { return }
+        guard result == nil, let json = (try? JSONSerialization.jsonObject(with: slice)) as? [String: Any] else {
             invalid = true
             return
         }
-        if let chunk = json["delta"] as? String { delta(chunk) }
-        else if json["ok"] as? Bool == true { result = json }
-        else { invalid = true }
+        if let ok = json["ok"] as? Bool {
+            if ok { result = json } else { invalid = true }
+        } else if let chunk = json["delta"] as? String {
+            delta?(chunk)
+            onEvent?(.delta(chunk))
+        } else if let phase = json["phase"] as? String, !phase.isEmpty {
+            let rawText = (json["rawText"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let aiModel = (json["aiModel"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            onEvent?(.phase(name: phase, rawText: rawText, aiModel: aiModel))
+        } else {
+            invalid = true
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
