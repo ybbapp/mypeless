@@ -8,7 +8,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
-// Compile with Pinyin{Pack,Decoder,Session}.kt, AssocPack.kt, IMEPackStore.kt, IMELayoutSpec.kt, and InputFieldProfile.kt, then pass the testdata/ime directory.
+// Compile with Pinyin{Pack,Decoder,Session}.kt, AssocPack.kt, IMEPackStore.kt, IMELayoutSpec.kt, InputFieldProfile.kt, and ClipboardLinkExtractor.kt, then pass the testdata/ime directory.
 private fun ByteArray.rehash(): ByteArray {
     fill(0, 64, 96)
     MessageDigest.getInstance("SHA-256").digest(this).copyInto(this, 64)
@@ -701,9 +701,171 @@ private fun testInputFieldProfile() {
     check(InputFieldProfile.formatClipboardPrompt("hello world", numericField = true) == "📋 hello world")
 }
 
+private fun testClipboardLinkExtractor() {
+    // 1. Real-world Chinese & global app share templates (mixed text -> !isPureUrl)
+    val mixedCases = listOf(
+        // 小红书
+        "87 某某某发布了一篇小红书笔记，快来看吧！ 😆 abcDEF123 😆 http://xhslink.com/a/1234567890 复制本条信息，打开【小红书】App查看精彩内容！" to
+            "http://xhslink.com/a/1234567890",
+        "周末去哪儿玩？http://xhslink.com/o/AbCd123，复制打开小红书" to
+            "http://xhslink.com/o/AbCd123",
+        "看这篇笔记https://www.xiaohongshu.com/explore/65a1b2c3?xsec_token=abc_123&xsec_source=pc_feed！" to
+            "https://www.xiaohongshu.com/explore/65a1b2c3?xsec_token=abc_123&xsec_source=pc_feed",
+        // 抖音
+        "6.82 复制打开抖音，看看【某某的作品】太好笑了 https://v.douyin.com/iRNB1234/ 02/15 d@n.qE sRe:/" to
+            "https://v.douyin.com/iRNB1234/",
+        "9.15 p@q.rS 05/20 看看这个视频 https://v.douyin.com/abc_XYZ-123/复制此链接，打开Dou音搜索" to
+            "https://v.douyin.com/abc_XYZ-123/",
+        // B站
+        "【震惊！原来还可以这样】 https://b23.tv/AbCdEfG" to
+            "https://b23.tv/AbCdEfG",
+        "【测试视频（完整版）】https://www.bilibili.com/video/BV1xx411c7mD/?share_source=copy_web&vd_source=12345" to
+            "https://www.bilibili.com/video/BV1xx411c7mD/?share_source=copy_web&vd_source=12345",
+        // 淘宝
+        "【淘宝】https://m.tb.cn/h.5AbCdEf?tk=1a2b3c CZ0001 「超好用手机壳」 点击链接直接打开" to
+            "https://m.tb.cn/h.5AbCdEf?tk=1a2b3c",
+        // 微博
+        "分享@某某的微博: 今天的晚霞真好看 https://m.weibo.cn/status/1234567890?sourceType=weixin" to
+            "https://m.weibo.cn/status/1234567890?sourceType=weixin",
+        // 知乎
+        "如何评价这件事？ - 某答主的回答 - 知乎 https://www.zhihu.com/question/12345678/answer/87654321" to
+            "https://www.zhihu.com/question/12345678/answer/87654321",
+        // YouTube
+        "Amazing Video Title - YouTube https://youtu.be/dQw4w9WgXcQ?si=abcdef12345" to
+            "https://youtu.be/dQw4w9WgXcQ?si=abcdef12345",
+        // X / Twitter
+        "Check this post by @user: https://x.com/user/status/1234567890123456789?s=20" to
+            "https://x.com/user/status/1234567890123456789?s=20",
+        // GitHub
+        "Check out my repo (v2.0): https://github.com/owner/repo/pull/123#issuecomment-456" to
+            "https://github.com/owner/repo/pull/123#issuecomment-456",
+        // 新闻客户端
+        "突发新闻：重大进展！（来源：某日报）https://news.example.com/article/2026/12/21?id=99。" to
+            "https://news.example.com/article/2026/12/21?id=99"
+    )
+    for ((input, expectedUrl) in mixedCases) {
+        val res = ClipboardLinkExtractor.extract(input)
+        check(res == ExtractedLink(expectedUrl, isPureUrl = false)) {
+            "Mixed share extract mismatch for [$input]: got $res, expected $expectedUrl"
+        }
+    }
+
+    // 2. Trailing Chinese/English punctuation & wrapper stripping
+    val wrapperCases = listOf(
+        "参考（https://example.com/a）" to "https://example.com/a",
+        "参考(https://example.com/a)" to "https://example.com/a",
+        "【https://example.com/a】" to "https://example.com/a",
+        "[https://example.com/a]" to "https://example.com/a",
+        "《https://example.com/a》" to "https://example.com/a",
+        "<https://example.com/a>" to "https://example.com/a",
+        "列表：https://example.com/a、下一个" to "https://example.com/a",
+        "请看https://example.com/a，谢谢" to "https://example.com/a",
+        "详情见https://example.com/a。" to "https://example.com/a",
+        "太棒了https://example.com/a！" to "https://example.com/a",
+        "真的吗https://example.com/a？" to "https://example.com/a",
+        "见https://example.com/a；另附说明" to "https://example.com/a",
+        "链接https://example.com/a：点击打开" to "https://example.com/a",
+        "“https://example.com/a”" to "https://example.com/a",
+        "‘https://example.com/a’" to "https://example.com/a",
+        "\"https://example.com/a\"" to "https://example.com/a",
+        "'https://example.com/a'" to "https://example.com/a",
+        "See https://example.com/a, then continue." to "https://example.com/a",
+        "See https://example.com/a..." to "https://example.com/a",
+        "Link:https://example.com/a?!" to "https://example.com/a"
+    )
+    for ((input, expectedUrl) in wrapperCases) {
+        val res = ClipboardLinkExtractor.extract(input)
+        check(res == ExtractedLink(expectedUrl, isPureUrl = false)) {
+            "Wrapper strip mismatch for [$input]: got $res, expected $expectedUrl"
+        }
+    }
+
+    // 3. Wikipedia & nested balanced parentheses inside URL vs unmatched outer parentheses
+    val balancedCases = listOf(
+        "Wikipedia: https://en.wikipedia.org/wiki/Foo_(bar)" to
+            ExtractedLink("https://en.wikipedia.org/wiki/Foo_(bar)", isPureUrl = false),
+        "(https://en.wikipedia.org/wiki/Foo_(bar))" to
+            ExtractedLink("https://en.wikipedia.org/wiki/Foo_(bar)", isPureUrl = false),
+        "[Foo](https://en.wikipedia.org/wiki/Foo_(bar))." to
+            ExtractedLink("https://en.wikipedia.org/wiki/Foo_(bar)", isPureUrl = false),
+        "（https://en.wikipedia.org/wiki/Foo_(bar)_(baz)）" to
+            ExtractedLink("https://en.wikipedia.org/wiki/Foo_(bar)_(baz)", isPureUrl = false),
+        "https://en.wikipedia.org/wiki/Foo_(bar)" to
+            ExtractedLink("https://en.wikipedia.org/wiki/Foo_(bar)", isPureUrl = true),
+        "API: https://example.com/v1?ids=[1,2]!" to
+            ExtractedLink("https://example.com/v1?ids=[1,2]", isPureUrl = false)
+    )
+    for ((input, expected) in balancedCases) {
+        val res = ClipboardLinkExtractor.extract(input)
+        check(res == expected) {
+            "Balanced parens mismatch for [$input]: got $res, expected $expected"
+        }
+    }
+
+    // 4. Pure URL vs mixed text discrimination (including surrounding whitespace & uppercase scheme)
+    for ((input, expectedUrl) in listOf(
+        "https://github.com/owner/repo" to "https://github.com/owner/repo",
+        "  https://github.com/owner/repo \n" to "https://github.com/owner/repo",
+        "http://localhost:8080/health" to "http://localhost:8080/health",
+        "http://192.168.1.10:3000/api" to "http://192.168.1.10:3000/api",
+        "HTTPS://b23.tv/AbCdEf" to "https://b23.tv/AbCdEf"
+    )) {
+        val res = ClipboardLinkExtractor.extract(input)
+        check(res == ExtractedLink(expectedUrl, isPureUrl = true)) {
+            "Pure URL mismatch for [$input]: got $res"
+        }
+    }
+    check(ClipboardLinkExtractor.extract("https://github.com/owner/repo.") ==
+        ExtractedLink("https://github.com/owner/repo", isPureUrl = false))
+
+    // 5. Multiple links -> always extract the first valid http/https link
+    check(
+        ClipboardLinkExtractor.extract("先看 https://b23.tv/First1 再看 https://xhslink.com/a/Second2") ==
+            ExtractedLink("https://b23.tv/First1", isPureUrl = false)
+    )
+    check(
+        ClipboardLinkExtractor.extract("https://a.example.com/1 https://b.example.com/2") ==
+            ExtractedLink("https://a.example.com/1", isPureUrl = false)
+    )
+    check(
+        ClipboardLinkExtractor.extract("无效示例 http:// 后面才是真链接 https://github.com/org/repo") ==
+            ExtractedLink("https://github.com/org/repo", isPureUrl = false)
+    )
+
+    // 6. Non-http/https schemes & invalid / empty / plain text -> strictly rejected (null)
+    val rejectedCases = listOf(
+        null,
+        "",
+        "   \n\t  ",
+        "普通中文文本，没有任何网址",
+        "847291",
+        "javascript:alert(1)",
+        "javascript:window.open('https://evil.example.com')",
+        "JAVASCRIPT:void('https://evil.example.com')",
+        "file:///Users/test/secret.txt",
+        "file:///tmp/https://example.com/a",
+        "data:text/html,<a href='https://example.com'>x</a>",
+        "vbscript:msgbox('https://example.com')",
+        "ftp://ftp.example.com/file.zip",
+        "mailto:test@example.com",
+        "tel:+8613800138000",
+        "mypeless-remote://keyboard-settings",
+        "foohttp://example.com/embedded",
+        "http://",
+        "https://...",
+        "https://not-a-domain",
+        "https://a.b"
+    )
+    for (input in rejectedCases) {
+        val res = ClipboardLinkExtractor.extract(input)
+        check(res == null) { "Expected null for [$input], got $res" }
+    }
+}
+
 fun main(args: Array<String>) {
     testLayoutSpec()
     testInputFieldProfile()
+    testClipboardLinkExtractor()
     val dir = File(args.firstOrNull() ?: "testdata/ime")
     val baseFile = File(dir, "base-sample.pack")
     val base = PinyinPack.open(baseFile, false)
