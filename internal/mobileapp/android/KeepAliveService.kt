@@ -208,17 +208,23 @@ internal class HandsetSensors private constructor(
                 val gy = gravity[1] / norm
                 val gz = gravity[2] / norm
                 // Android accelerometer measures upward reaction force:
-                //   faceDown   : screen faces ground       -> gz < -0.82
-                //   upsideDown : top edge faces ground     -> gy < -0.70
-                //   flat       : screen up / low tilt      -> abs(gz) > 0.82 && gy < 0.48
-                //   raised     : ~38°-85° upright to mouth -> gy >= 0.62, gz in [-0.20, 0.80], |gx| <= 0.45
+                //   faceDown   : screen faces ground / desk        -> gz < -0.80
+                //   upsideDown : top edge faces ground / pocket    -> gy < -0.68
+                //   flat       : desk or resting in hand (0°–44°)  -> gz > 0.70 && gy < 0.70
+                //   raised     : held up to mouth/chin (48°–118°)  -> gy >= 0.74, gz in [-0.48, 0.70], |gx| <= 0.62
+                //                with hysteresis (down to ~38°) while already raised
                 //   upright    : other upright angles
                 reportPosture(
                     when {
-                        gz < -0.82f -> "faceDown"
-                        gy < -0.70f -> "upsideDown"
-                        abs(gz) > 0.82f && gy < 0.48f -> "flat"
-                        gy >= 0.62f && gz in -0.20f..0.80f && abs(gx) <= 0.45f -> "raised"
+                        gz < -0.80f -> "faceDown"
+                        gy < -0.68f -> "upsideDown"
+                        posture == "raised" -> when {
+                            gy >= 0.61f && gz in -0.56f..0.80f && abs(gx) <= 0.70f -> "raised"
+                            gz > 0.75f && gy < 0.62f -> "flat"
+                            else -> "upright"
+                        }
+                        gz > 0.70f && gy < 0.70f -> "flat"
+                        gy >= 0.74f && gz in -0.48f..0.70f && abs(gx) <= 0.62f -> "raised"
                         else -> "upright"
                     }
                 )

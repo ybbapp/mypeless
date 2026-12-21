@@ -163,11 +163,11 @@ func Open() {
 	watchReady := remote.loadStoredHosts(mygo.Secrets.Get)
 	selected, _ := mygo.Secrets.Get("mobile-ime-host")
 	remote.ime.selected = string(selected)
+	remote.handset = newHandsetMode(remote)
 	remote.window = mygo.NewWindow(mygo.WindowOptions{Title: "Mypeless Remote", Content: ui.View(remote.view)})
 	remote.window.OnBlur(remote.dismissKeyboard)
 	remote.packJobs = make(chan packJob, 64)
 	go remote.runPacks()
-	remote.handset = newHandsetMode(remote)
 	remote.ime.updates = make(chan imeUpdate, 1)
 	go remote.writeIME(remote.ime.updates)
 	remote.syncIME()
@@ -1217,9 +1217,6 @@ func samplePCMLevel(pcm []byte) float32 {
 	samples := len(pcm) / 2
 	if samples == 0 {
 		return 0
-	}
-	if samples > 64 {
-		samples = 64
 	}
 	var sum float64
 	for i := range samples {

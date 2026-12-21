@@ -471,7 +471,18 @@ func (h *handsetController) hint() string {
 	case h.celebrating && !h.gate.practice:
 		return "✓ 已上屏，抬手开口或贴耳就能说"
 	case !h.watching:
-		return "抬手即说 · 已暂停"
+		switch {
+		case !h.gate.connected:
+			return "抬手即说 · 等待连接电脑"
+		case !h.gate.control:
+			return "抬手即说 · 当前未持有控制权"
+		case !h.gate.ready:
+			return "抬手即说 · 后台待命未就绪"
+		case h.gate.busy:
+			return ""
+		default:
+			return "抬手即说 · 已暂停"
+		}
 	case h.known && !h.available:
 		return "当前设备无法感应姿态或贴耳，请用按钮听写"
 	case h.gate.practice && h.automatic:
@@ -536,9 +547,13 @@ func newHandsetMode(r *app) *handsetMode {
 		}
 	}
 	h.handsetPreferences = h.saved
-	h.now, h.refresh = r.now, r.refresh
+	h.now = func() time.Time { return r.now() }
+	h.refresh = r.refresh
 	h.after = func(d time.Duration, run func()) func() {
 		timer := time.AfterFunc(d, func() {
+			if r.window == nil {
+				return
+			}
 			r.window.Update(func() {
 				if !h.closed {
 					run()
@@ -549,9 +564,10 @@ func newHandsetMode(r *app) *handsetMode {
 	}
 	plugin := mygo.Native("remoteinput")
 	h.monitor = func(epoch int, practice bool) {
+		prox := r.prefs.ProximityAudio
 		r.queueMic(func() {
-			err := plugin.Call(context.Background(), "handset", map[string]any{"epoch": epoch, "practice": practice}, nil)
-			if err != nil && epoch != 0 {
+			err := plugin.Call(context.Background(), "handset", map[string]any{"epoch": epoch, "practice": practice, "proximity": prox}, nil)
+			if err != nil && epoch != 0 && r.window != nil {
 				r.window.Update(func() { h.sample("proximityAvailable", handsetEvent{Epoch: epoch}) })
 			}
 		})
@@ -639,15 +655,22 @@ func (h *handsetMode) sync() {
 }
 
 func (h *handsetMode) enable() {
+	firstAccept := !h.GuideAccepted
 	h.open.Set(false)
 	h.practice = false
 	h.GuideAccepted, h.HandsetModeEnabled = true, true
 	r := h.remote
-	r.prefs.KeepAlive, r.prefs.CallKitKeepAlive, r.prefs.ProximityAudio = true, true, true
+	r.prefs.KeepAlive, r.prefs.CallKitKeepAlive = true, true
+	if firstAccept {
+		r.prefs.ProximityAudio = true
+	}
 	r.savePreferences()
 }
 
 func (h *handsetMode) toggle() {
+	if h.remote != nil && h.remote.pad.haptic != nil {
+		h.remote.pad.haptic.Selection()
+	}
 	if h.HandsetModeEnabled {
 		h.HandsetModeEnabled = false
 		h.refresh()
@@ -656,6 +679,9 @@ func (h *handsetMode) toggle() {
 	if !h.GuideAccepted {
 		h.remote.dismissKeyboard()
 		h.open.Set(true)
+		if h.refresh != nil {
+			h.refresh()
+		}
 		return
 	}
 	h.enable()

@@ -64,9 +64,11 @@ func (remote *app) view() {
 			remote.dismissKeyboard()
 		}
 	})
-	if remote.handset != nil {
-		remote.handset.sheet()
-	}
+	watch(remote, func() bool { return remote.handset != nil }, func() {
+		if remote.handset != nil {
+			remote.handset.sheet()
+		}
+	})
 	ui.DynamicOn(func() bool { remote.revision.Get(); return remote.blackout }, func(black bool) {
 		if !black {
 			size := context.Size()
@@ -287,12 +289,12 @@ func (remote *app) content() {
 								s.Pressed(s.Scale(.93)),
 								ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
 							).Draw(func(p *ui.Painter, r ui.Rect) {
-								drawRaiseIcon(p, r, th.TextMuted)
+								drawRaiseIcon(p, r, th.Text)
 							})
 							return
 						}
 						short, state := h.topStatus()
-						bg, border, fg := th.ControlBg, th.BorderSubtle, th.TextMuted
+						bg, border, fg := th.AccentSoft, th.Accent.Alpha(0.32), th.AccentText
 						switch state {
 						case "live":
 							bg, border, fg = th.LiveLocked, s.Transparent, th.White
@@ -300,6 +302,8 @@ func (remote *app) content() {
 							bg, border, fg = th.AccentSoft, th.Accent.Alpha(0.45), th.AccentText
 						case "ready":
 							bg, border, fg = th.SuccessSoft, th.LiveLocked.Alpha(0.35), th.SuccessText
+						case "muted":
+							bg, border, fg = th.WarningSoft, th.Warning.Alpha(0.38), th.WarningText
 						}
 						ui.Row().KeepFocus().Role(ui.RoleButton).Label(label).OnClick(func() {
 							remote.lastActivity = context.Now()
@@ -1217,40 +1221,67 @@ func (remote *app) captionSlot(stage ui.Reader[ui.Size]) {
 	ui.Show(visible, func() {
 		ui.DynamicOn(remote.keyboardOpen.Get, func(open bool) {
 			if remote.desktop.open || open {
-				ui.DynamicOn(remote.captionTick.Get, func(int) {
-					lines := remote.captionAnim.displayLines()
+				ctx := ui.Current()
+				compactCols := ui.NewMemoFunc(func() int {
+					var w float32
+					if stage != nil {
+						w = stage.Get().Width
+					}
+					if w <= 0 {
+						w = ctx.Size().Get().Width - 24
+					}
+					return captionColsForWidth(w - 24)
+				}, func(a, b int) bool { return a == b })
+				compactLines := ui.NewMemoFunc(func() []string {
+					remote.captionTick.Get()
+					lines := remote.captionAnim.baseLinesForCols(compactCols.Get())
 					if len(lines) > 2 {
 						lines = lines[len(lines)-2:]
 					}
 					if len(lines) == 0 {
 						lines = []string{remote.captionAnim.badgeLabel()}
 					}
-					label := ui.Text(strings.Join(lines, "\n")).KeepFocus().Style(s.MaxLines(2), s.FontSize(14), s.Padding(7), s.Radius(12), s.Background(s.Hex("#081020").Alpha(.74)), s.TextColor(s.Hex("#ffffff")), s.TextAlign(s.Center))
-					label.Style(s.Dynamic(func() s.Attr {
-						if stage == nil {
-							return s.Of(s.Position(s.Absolute), s.Top(48), s.Left(12), s.Right(12))
-						}
-						if remote.desktop.open {
-							return s.Of(s.Position(s.Absolute), s.Bottom(6), s.Left(12), s.Right(12))
-						}
-						if stage.Get().Height < 150 {
-							return s.Of(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0), s.ZIndex(1))
-						}
-						return s.Of(s.Width(s.Fill), s.Height(68), s.NoShrink(true))
-					}))
-				})
+					return lines
+				}, slices.Equal[[]string])
+				label := ui.Text(func() string {
+					return strings.Join(compactLines.Get(), "\n")
+				}).KeepFocus().Style(s.MaxLines(2), s.FontSize(14), s.LineHeight(1.3), s.Padding(7, 10), s.Radius(12), s.Background(s.Hex("#081020").Alpha(.74)), s.TextColor(s.Hex("#ffffff")), s.TextAlign(s.Center))
+				label.Style(s.Dynamic(func() s.Attr {
+					if stage == nil {
+						return s.Of(s.Position(s.Absolute), s.Top(48), s.Left(12), s.Right(12))
+					}
+					if remote.desktop.open {
+						return s.Of(s.Position(s.Absolute), s.Bottom(6), s.Left(12), s.Right(12))
+					}
+					if stage.Get().Height < 150 {
+						return s.Of(s.Position(s.Absolute), s.Top(0), s.Left(0), s.Right(0), s.ZIndex(1))
+					}
+					return s.Of(s.Width(s.Fill), s.Height(68), s.NoShrink(true))
+				}))
 			} else {
-				remote.captionBar()
+				remote.captionBar(stage)
 			}
 		})
 	})
 }
 
-func (remote *app) captionBar() {
+func (remote *app) captionBar(stage ui.Reader[ui.Size]) {
 	ctx := ui.Current()
+	colsMemo := ui.NewMemoFunc(func() int {
+		var w float32
+		if stage != nil {
+			w = stage.Get().Width
+		}
+		if w <= 0 {
+			w = ctx.Size().Get().Width - 24
+		}
+		// Subtract captionBar horizontal padding (12*2) + border (1*2).
+		return captionColsForWidth(w - 26)
+	}, func(a, b int) bool { return a == b })
+
 	linesMemo := ui.NewMemoFunc(func() []string {
 		remote.captionTick.Get()
-		return remote.captionAnim.displayLines()
+		return remote.captionAnim.baseLinesForCols(colsMemo.Get())
 	}, slices.Equal[[]string])
 
 	lineIndices := ui.NewMemoFunc(func() []int {
@@ -1270,7 +1301,7 @@ func (remote *app) captionBar() {
 		return float32(n-captionMaxLines) * (captionLineH + captionLineGap)
 	}, ui.Smooth)
 
-	ui.Column().Style(s.Width(s.Fill), s.Padding(10, 12), s.Background(slateControlBg), s.BorderWidth(1), s.BorderColor(slateBorderSubtle), s.Radius(radiusSubrow), s.Gap(6), s.NoShrink(true)).Children(func() {
+	ui.Column().Label("实时字幕栏").Style(s.Width(s.Fill), s.Padding(10, 12), s.Background(slateControlBg), s.BorderWidth(1), s.BorderColor(slateBorderSubtle), s.Radius(radiusSubrow), s.Gap(6), s.NoShrink(true)).Children(func() {
 
 		cap := &remote.captionAnim
 		badgeBg := s.Dynamic(func() s.Attr {
@@ -1289,7 +1320,7 @@ func (remote *app) captionBar() {
 			}
 			return s.Background(badgeBg)
 		})
-		row(func() {
+		ui.Row().Style(s.Width(s.Fill), s.Height(28), s.Gap(6), s.Align(s.Center), s.NoShrink(true)).Children(func() {
 			ui.Box().Style(s.Height(26), s.Padding(0, 9), badgeBg, s.Radius(9), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
 				ui.Text(func() string { remote.captionTick.Get(); return cap.badgeLabel() }).Style(s.FontSize(12), s.FontWeight(s.Semibold), s.TextColor(s.RGB(255, 255, 255)), s.TextAlign(s.Center), s.LineHeight(1.15), s.MaxLines(1))
 			})
@@ -1302,18 +1333,14 @@ func (remote *app) captionBar() {
 			})
 		})
 		// Smoothly scrolling 3-line subtitle viewport matching macOS capsule:
-		// lines wrap deterministically and glide upward one line at a time via TranslateY.
-		ui.Box().Style(
+		// fixed viewport height eliminates vertical container jumping during streaming,
+		// ASR revisions, and phase transitions; lines glide upward via TranslateY.
+		ui.Box().Label("实时字幕区域").Style(
 			s.Width(s.Fill),
+			s.Height(captionViewportH),
 			s.Overflow(s.Clip),
 			s.Align(s.Stretch),
-			s.Dynamic(func() s.Attr {
-				n := min(len(linesMemo.Get()), captionMaxLines)
-				if n <= 0 {
-					return s.Height(0)
-				}
-				return s.Height(float32(n)*captionLineH + float32(n-1)*captionLineGap)
-			}),
+			s.NoShrink(true),
 		).Children(func() {
 			ui.Column().Style(
 				s.Width(s.Fill),
@@ -1349,6 +1376,21 @@ func (remote *app) captionBar() {
 									return s.TextColor(s.Palette.TextMuted)
 								}
 								return s.TextColor(s.Palette.Text)
+							}),
+						)
+						ui.Box().Style(
+							s.Width(2.5),
+							s.Height(15),
+							s.Margin(0, 0, 0, 4),
+							s.Radius(1.25),
+							s.NoShrink(true),
+							s.Dynamic(func() s.Attr {
+								remote.captionTick.Get()
+								lines := linesMemo.Get()
+								if idx == len(lines)-1 && remote.captionAnim.isCursorVisible() {
+									return s.Of(s.Background(s.Palette.Accent), s.Opacity(1))
+								}
+								return s.Of(s.Background(s.Palette.Accent), s.Opacity(0))
 							}),
 						)
 					})

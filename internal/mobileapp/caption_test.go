@@ -152,3 +152,86 @@ func TestCaptionModelLabelFormalAndNarrowCompact(t *testing.T) {
 		t.Fatalf("tight budget mobile modelLabel = %q, want %q", got, "✦ GPT-6 Luna")
 	}
 }
+
+func TestCaptionInPlaceRevisionDoesNotCollapseLines(t *testing.T) {
+	var st captionState
+	now := time.Unix(5000, 0)
+	initial := "第一句测试实时字幕换行效果确保超过三行以后第四行平滑往上滚动继续补充更多文字内容"
+	st.receive(event{Type: "caption", Phase: "listening", PartialText: initial}, now)
+	// Advance until all initial runes are displayed.
+	for i := 0; i < 200 && len(st.displayed) < len(st.target); i++ {
+		now = now.Add(40 * time.Millisecond)
+		st.step(now)
+	}
+	linesBefore := st.baseLinesForCols(28)
+	if len(linesBefore) < 3 {
+		t.Fatalf("expected >=3 lines before revision, got %d: %q", len(linesBefore), linesBefore)
+	}
+
+	// ASR inserts a comma near the start and appends new words: must revise in place
+	// without rewinding displayed back to char 7 and collapsing lines to 1.
+	revised := "第一句测试实时，字幕换行效果确保超过三行以后第四行平滑往上滚动继续补充更多文字内容并且保持稳定"
+	st.receive(event{Type: "caption", Phase: "listening", PartialText: revised}, now)
+	if len(st.displayed) < len([]rune(initial)) {
+		t.Fatalf("ASR revision rewound displayed from %d to %d runes (%q)",
+			len([]rune(initial)), len(st.displayed), string(st.displayed))
+	}
+	linesAfter := st.baseLinesForCols(28)
+	if len(linesAfter) < len(linesBefore) {
+		t.Fatalf("ASR revision collapsed lines from %d to %d: before=%q after=%q",
+			len(linesBefore), len(linesAfter), linesBefore, linesAfter)
+	}
+}
+
+func TestCaptionStreamingWordLookaheadNoLineTeleport(t *testing.T) {
+	var st captionState
+	now := time.Unix(6000, 0)
+	// Line 0 fits 24 cols ("测试实时字幕稳定性 " = 19 cols); "MypelessKeyboard" (16 cols)
+	// won't fit on line 0, so even its very first popped character 'M' must start on line 1.
+	st.receive(event{Type: "caption", Phase: "listening", PartialText: "测试实时字幕稳定性 MypelessKeyboard 功能"}, now)
+	var stableLine0 string
+	for i := 0; i < 120 && len(st.displayed) < len(st.target); i++ {
+		now = now.Add(40 * time.Millisecond)
+		st.step(now)
+		lines := st.baseLinesForCols(24)
+		if len(lines) >= 2 {
+			if stableLine0 == "" {
+				stableLine0 = lines[0]
+			} else if lines[0] != stableLine0 {
+				t.Fatalf("earlier line reflowed during streaming pop: got %q want %q (displayed=%q)",
+					lines[0], stableLine0, string(st.displayed))
+			}
+			if strings.Contains(lines[0], "M") {
+				t.Fatalf("English word started on line 0 before wrapping to line 1: %q", lines)
+			}
+		}
+	}
+	if stableLine0 != "测试实时字幕稳定性" {
+		t.Fatalf("expected stable line 0 = %q, got %q", "测试实时字幕稳定性", stableLine0)
+	}
+}
+
+func TestCaptionBaseLinesUnaffectedByCursorBlinkAndWidthBudget(t *testing.T) {
+	var st captionState
+	now := time.Unix(7000, 0)
+	st.receive(event{Type: "caption", Phase: "listening", PartialText: "实时字幕光标闪烁测试"}, now)
+	for i := 0; i < 40 && len(st.displayed) < len(st.target); i++ {
+		now = now.Add(40 * time.Millisecond)
+		st.step(now)
+	}
+	onLines := st.baseLinesForCols(captionColsForWidth(340))
+	if !st.isCursorVisible() {
+		t.Fatal("expected cursor visible initially")
+	}
+	changed, _ := st.step(now.Add(captionCursorBlink))
+	if !changed || st.isCursorVisible() {
+		t.Fatal("expected cursor to blink off")
+	}
+	offLines := st.baseLinesForCols(captionColsForWidth(340))
+	if strings.Join(onLines, "\n") != strings.Join(offLines, "\n") {
+		t.Fatalf("cursor blink mutated base lines: on=%q off=%q", onLines, offLines)
+	}
+	if narrow, wide := captionColsForWidth(270), captionColsForWidth(340); narrow >= wide || narrow < captionMinCols || wide > captionMaxCols {
+		t.Fatalf("unexpected width column budgets: narrow=%d wide=%d", narrow, wide)
+	}
+}

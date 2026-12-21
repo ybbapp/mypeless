@@ -620,6 +620,80 @@ func TestRaiseToSpeakManualTakeoverAndForegroundReady(t *testing.T) {
 	}
 }
 
+func TestHandsetSheetMountsWhenAssignedAfterViewInit(t *testing.T) {
+	// Regression test for iOS startup race: even if remote.view() mounts before
+	// remote.handset is initialized, mounting the sheet reactively ensures the
+	// first tap on the handset button opens the guide sheet and enables mode.
+	r := newApp(silentHaptics{}, nil)
+	r.connected = true
+	r.peer = &client{}
+	view := ui.NewTester(r.view, 390, 844)
+	view.Frame()
+
+	h := &handsetMode{remote: r, open: ui.NewSignal(false)}
+	h.monitor = func(int, bool) {}
+	h.vibrate = func(string) {}
+	h.after = func(time.Duration, func()) func() { return func() {} }
+	h.refresh = r.refresh
+	h.now = func() time.Time { return r.now() }
+	r.handset = h
+	r.refresh()
+	view.Frame()
+
+	if err := view.Click("抬手即说"); err != nil {
+		t.Fatalf("handset button should be clickable: %v (texts=%v)", err, view.Texts())
+	}
+	for range 35 {
+		view.Advance(16 * time.Millisecond)
+	}
+	if !h.open.Peek() || !slices.Contains(view.Texts(), "开启抬手即说") {
+		t.Fatalf("expected guide sheet opened on tap, open=%v texts=%v", h.open.Peek(), view.Texts())
+	}
+	if err := view.Click("开启抬手即说"); err != nil {
+		t.Fatalf("expected enable button clickable in sheet: %v", err)
+	}
+	for range 35 {
+		view.Advance(16 * time.Millisecond)
+	}
+	if !h.HandsetModeEnabled || !h.GuideAccepted || h.open.Peek() {
+		t.Fatalf("expected handset enabled after guide accept: enabled=%v accepted=%v open=%v",
+			h.HandsetModeEnabled, h.GuideAccepted, h.open.Peek())
+	}
+}
+
+func TestHandsetButtonUnreadyFeedbackAndFullPCMLevel(t *testing.T) {
+	// Unready states (reconnecting, no control, muted) must still show actionable hints.
+	f := newHandsetFixture()
+	f.HandsetModeEnabled = true
+	f.update(handsetGate{connected: false, control: true, ready: true})
+	if got := f.hint(); got != "抬手即说 · 等待连接电脑" {
+		t.Fatalf("disconnected hint = %q", got)
+	}
+	f.update(handsetGate{connected: true, control: false, ready: true})
+	if got := f.hint(); got != "抬手即说 · 当前未持有控制权" {
+		t.Fatalf("no-control hint = %q", got)
+	}
+	f.update(handsetGate{connected: true, control: true, muted: true, ready: true})
+	if got := f.hint(); got != "抬手即说 · 已静音" {
+		t.Fatalf("muted hint = %q", got)
+	}
+
+	// Speech occurring after the first 64 samples (e.g. inside a 100ms iOS 16kHz buffer)
+	// must be detected by samplePCMLevel instead of truncated at sample 64.
+	buf := make([]byte, 1600*2)
+	for i := 400; i < 1200; i++ {
+		s := int16(9000)
+		if i%2 == 1 {
+			s = -9000
+		}
+		buf[i*2] = byte(s)
+		buf[i*2+1] = byte(s >> 8)
+	}
+	if lvl := samplePCMLevel(buf); lvl < raiseVoiceThreshold {
+		t.Fatalf("expected full-buffer speech energy >= %v, got %v", raiseVoiceThreshold, lvl)
+	}
+}
+
 func TestExportRaiseToSpeakGuideScreenshots(t *testing.T) {
 	dir := os.Getenv("RAISE_TO_SPEAK_SCREENSHOTS")
 	if dir == "" {
