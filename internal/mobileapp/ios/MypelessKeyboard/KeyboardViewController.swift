@@ -151,8 +151,9 @@ private final class TranscriptView: UITextView {
     @discardableResult override func becomeFirstResponder() -> Bool { false }
 }
 
-// Actor isolation serializes page-cache access and keeps personal/domain pack
-// handles cached across words without per-keystroke SHA-256 re-verification.
+// Actor isolation serializes page-cache access and keeps bundled/external pack
+// handles cached across words. Only pure local decode/prewarm and O(1) pointer
+// swaps run on this actor — never Keychain IPC, SHA-256 verification, or network I/O.
 private actor PinyinWorker {
     private lazy var base: MPYFile? = Bundle.main.url(forResource: "base-zh", withExtension: "pack").flatMap {
         try? MPYFile(url: $0, personal: false, bundled: true)
@@ -164,42 +165,27 @@ private actor PinyinWorker {
         try? AssocPack(url: $0, bundled: true)
     }
     private var personal: MPYFile?
-    private var personalStamp: String = ""
     private var domains = [MPYFile]()
-    private var domainSignature: String = ""
-    private var failedDomainDownloads = Set<String>()
-    private var inFlightDomains = Set<String>()
     private var lexicon = SupplementaryLexicon.empty
+
+    func prewarmBundledPacks() {
+        _ = base
+        _ = english
+        _ = assoc
+    }
 
     func setLexicon(_ value: SupplementaryLexicon) {
         lexicon = value
     }
 
-    func refreshPacks(shared: Bool) {
-        if !shared {
-            personal = nil
-            personalStamp = ""
-        } else if let store = try? IMEPackStore() {
-            let stamp = store.fastStamp()
-            if stamp != personalStamp {
-                personalStamp = stamp
-                personal = try? store.snapshot()
-            }
+    // O(1) non-blocking atomic handle swap (<0.01ms); Keychain reads, disk checks,
+    // SHA-256 verification, and domain pack downloads all execute off-actor.
+    func installExternalPacks(personal: MPYFile?? = nil, domains: [MPYFile]? = nil) {
+        if let personal {
+            self.personal = personal
         }
-        reloadDomains()
-    }
-
-    func reloadDomains() {
-        guard let store = try? IMEPackStore() else { return }
-        let urls = store.installedDomainURLs()
-        let sig = urls.map { url -> String in
-            let sha = store.installedDomainSHA(for: url.deletingPathExtension().lastPathComponent) ?? ""
-            return url.lastPathComponent + ":" + sha
-        }.joined(separator: "|")
-        guard sig != domainSignature else { return }
-        domainSignature = sig
-        domains = urls.prefix(IMEPackStore.maxDomainPacks).compactMap {
-            try? MPYFile(url: $0, personal: false, bundled: true)
+        if let domains {
+            self.domains = domains
         }
     }
 
@@ -223,19 +209,54 @@ private actor PinyinWorker {
         let decoder = PinyinDecoder(base: nil, personal: nil, english: english)
         return (try? decoder.decodeEnglish(word, limit: 6)) ?? []
     }
+}
+
+// Isolated background coordinator for all Keychain IPC (IMEPackStore), disk
+// pack verification, and recommended domain downloads so PinyinWorker.query is
+// never head-of-line blocked during keyboard startup or remote sync.
+private actor ExternalPackLoader {
+    private var personalStamp: String = ""
+    private var domainSignature: String = ""
+    private var failedDomainDownloads = Set<String>()
+    private var inFlightDomains = Set<String>()
+
+    func refreshPacks(shared: Bool, into worker: PinyinWorker) async {
+        guard !Task.isCancelled else { return }
+        var personalUpdate: MPYFile?? = nil
+        if !shared {
+            if !personalStamp.isEmpty {
+                personalStamp = ""
+                personalUpdate = .some(nil)
+            }
+        } else if let store = try? IMEPackStore() {
+            let stamp = store.fastStamp()
+            if stamp != personalStamp {
+                let loaded = try? store.snapshot()
+                personalStamp = stamp
+                personalUpdate = .some(loaded)
+            }
+        }
+        let domainsUpdate = loadChangedDomains(force: false)
+        if personalUpdate != nil || domainsUpdate != nil {
+            await worker.installExternalPacks(personal: personalUpdate, domains: domainsUpdate)
+        }
+    }
 
     // Background domain pack sync: works on free Apple developer accounts (no App Group required)
     // by reading the small recommendedPacks manifest from shared Keychain and caching verified
     // packs into the keyboard extension's own Application Support/IME/domains/ directory.
-    func syncRecommendedDomains(hostConfig: [String: Any]?) async {
-        guard let store = try? IMEPackStore() else { return }
+    func syncRecommendedDomains(hostConfig: [String: Any]?, into worker: PinyinWorker) async {
+        guard !Task.isCancelled, let store = try? IMEPackStore() else { return }
         let recommended = store.recommendedPacks()
         guard !recommended.isEmpty else {
-            reloadDomains()
+            if let domains = loadChangedDomains(force: false) {
+                await worker.installExternalPacks(domains: domains)
+            }
             return
         }
         var updated = false
         for pack in recommended {
+            if Task.isCancelled { break }
             let key = "\(pack.id):\(pack.sha)"
             if store.installedDomainSHA(for: pack.id) == pack.sha { continue }
             if failedDomainDownloads.contains(key) || inFlightDomains.contains(key) { continue }
@@ -257,12 +278,28 @@ private actor PinyinWorker {
                 try store.installDomainPack(id: pack.id, expectedSHA: pack.sha, expectedBytes: pack.bytes, data: data)
                 updated = true
             } catch {
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                    break
+                }
                 failedDomainDownloads.insert(key)
             }
         }
-        if updated {
-            domainSignature = ""
-            reloadDomains()
+        if updated, let domains = loadChangedDomains(force: true) {
+            await worker.installExternalPacks(domains: domains)
+        }
+    }
+
+    private func loadChangedDomains(force: Bool) -> [MPYFile]? {
+        guard let store = try? IMEPackStore() else { return nil }
+        let urls = store.installedDomainURLs()
+        let sig = urls.map { url -> String in
+            let sha = store.installedDomainSHA(for: url.deletingPathExtension().lastPathComponent) ?? ""
+            return url.lastPathComponent + ":" + sha
+        }.joined(separator: "|")
+        guard force || sig != domainSignature else { return nil }
+        domainSignature = sig
+        return urls.prefix(IMEPackStore.maxDomainPacks).compactMap {
+            try? MPYFile(url: $0, personal: false, bundled: true)
         }
     }
 
@@ -352,11 +389,20 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     // IME state
     private let worker = PinyinWorker()
+    private let packLoader = ExternalPackLoader()
+    private let storeQueue = DispatchQueue(label: "mypeless.ime.store", qos: .utility, target: .global(qos: .utility))
     private var lexiconStore = SupplementaryLexicon.empty
     private var session = PinyinSession()
     private var decoding: Task<Void, Never>?
     private var expansionTask: Task<Void, Never>?
+    private var packRefreshTask: Task<Void, Never>?
     private var domainSyncTask: Task<Void, Never>?
+    private var domainSyncHostKey: String?
+    private var activeDecodeID = 0
+    private var decodeWatchdog: DispatchWorkItem?
+    private var appearGeneration = 0
+    private var receivingResult = false
+    private var receiveQueued = false
     private var edit = 0
     private var document: UUID?
     private var hadAccess = false
@@ -373,6 +419,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var clipState: TopStripView.ClipboardDisplay = .none
     private var clipChangeCount: Int?
     private var lastProbedClipCount: Int?
+    private var initialClipboardProbeArmed = false
     private var cachedClipPreviewText: String?
     private var cachedExtractedLink: ExtractedLink?
     private var clipDetectedPatterns: InputFieldProfile.ClipboardPatterns?
@@ -386,8 +433,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var oneHandedMode: OneHandedMode = .off
     private let oneHandedDefaultsKey = "mypeless.ime.oneHandedMode"
 
-    // Adjustable 4-tier keyboard height preset (synced with host app prefs)
+    // Adjustable 4-tier keyboard height preset & clipboard preview (fast local mirror cache; synced async from Keychain)
     private var heightPreset: KeyboardHeightPreset = .defaultPreset
+    private var pendingHeightSync = false
+    private var clipboardPreviewPref = false
+    private let cachedHeightPresetKey = "mypeless.ime.cached.keyboardHeight"
+    private let cachedClipboardPreviewKey = "mypeless.ime.cached.clipboardPreview"
 
     // Layout constraints
     private var keyboardHeight: NSLayoutConstraint!
@@ -405,7 +456,13 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         body.backgroundColor = .clear
         body.isOpaque = false
 
-        heightPreset = loadHeightPreset()
+        heightPreset = loadCachedHeightPreset()
+        clipboardPreviewPref = loadCachedClipboardPreview()
+        // Immediately prewarm bundled local dictionaries (pure mmap/pread, zero Keychain/network)
+        // so the very first keystroke hits warm handles.
+        Task(priority: .userInitiated) { [worker] in
+            await worker.prewarmBundledPacks()
+        }
         let initialMetrics = heightPreset.metrics(
             isCompactHeight: traitCollection.verticalSizeClass == .compact,
             isSecure: secure
@@ -679,6 +736,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        appearGeneration += 1
+        let currentAppear = appearGeneration
         visible = true
         fallback = false
         showingVoice = false
@@ -686,64 +745,69 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         candidateExpanded = false
         expandedFetched = false
         feedbackMessage = nil
+        initialClipboardProbeArmed = false
+        pendingHeightSync = false
 
-        heightPreset = loadHeightPreset()
+        heightPreset = loadCachedHeightPreset()
+        clipboardPreviewPref = loadCachedClipboardPreview()
         oneHandedMode = OneHandedMode(rawValue: sharedDefaults.integer(forKey: oneHandedDefaultsKey)) ?? .off
 
         grid.prepareHaptics()
         resetTyping(newField: true)
         grid.reset(preferredLayout: fieldProfile.preferredLayout)
-
-        let shared = hasFullAccess
-        Task { [worker] in await worker.refreshPacks(shared: shared) }
+        // Shield initial slide-up transition from spurious host selectionDidChange wiping first keystroke.
+        selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.12
 
         if session.enabled && !session.previous.isEmpty { decode() }
         choice = nil
         hosts = []
-        if hasFullAccess, let config = IMEStore.load() {
-            hosts = (config["hosts"] as? [[String: Any]] ?? [config]).map {
-                var item = $0
-                item["deviceID"] = config["deviceID"]
-                return item
-            }
-            if let id = IMEStore.load("keyboardChoice")?["id"] as? String {
-                choice = hosts.firstIndex {
-                    guard let token = $0["computeToken"] as? String else { return false }
-                    return Data(SHA256.hash(data: Data(token.utf8))).base64EncodedString() == id
-                }
-            }
-        }
-        refreshRoutes()
-        if hasFullAccess {
-            triggerDomainSync(hostConfig: host)
-        }
-        probeClipboard()
+        host = nil
+        routes = []
+
         updateHeights()
         render()
-        DispatchQueue.main.async { [weak self] in self?.receive() }
+
+        let shared = hasFullAccess
+        packRefreshTask?.cancel()
+        packRefreshTask = Task.detached(priority: .utility) { [packLoader, worker] in
+            await packLoader.refreshPacks(shared: shared, into: worker)
+        }
+        loadAsyncStoreState(appearGeneration: currentAppear, fullAccess: shared)
+        scheduleDeferredClipboardProbe(appearGeneration: currentAppear)
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        let latestProfile = InputFieldProfile(proxy: textDocumentProxy)
-        if latestProfile != fieldProfile {
-            applyFieldProfile(forceReset: true)
-            grid.show(session)
-            syncTopStripMode()
+        if !session.composing && queued.isEmpty {
+            let latestProfile = InputFieldProfile(proxy: textDocumentProxy)
+            if latestProfile != fieldProfile {
+                applyFieldProfile(forceReset: true)
+                grid.show(session)
+                syncTopStripMode()
+            }
+            grid.refresh()
+            receive()
+        } else {
+            grid.syncGlobe()
         }
-        grid.refresh()
-        receive()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         visible = false
+        appearGeneration += 1
         resetTyping()
         grid.suspend()
         candidateGrid.stopDeleting()
         popupOverlay.dismissAll()
         generation += 1
         discovery?.cancel(); discovery = nil
+        packRefreshTask?.cancel(); packRefreshTask = nil
         domainSyncTask?.cancel(); domainSyncTask = nil
+        domainSyncHostKey = nil
+        receivingResult = false
+        receiveQueued = false
+        initialClipboardProbeArmed = false
+        pendingHeightSync = false
         retry?.invalidate()
         expiry?.invalidate()
         submission?.cancel(); submission = nil
@@ -764,16 +828,103 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         super.viewWillDisappear(animated)
     }
 
-    private func loadHeightPreset() -> KeyboardHeightPreset {
+    private func loadCachedHeightPreset() -> KeyboardHeightPreset {
         if let group = Bundle.main.object(forInfoDictionaryKey: "IMEAppGroup") as? String,
            let suite = UserDefaults(suiteName: group),
            let raw = suite.string(forKey: "keyboardHeight") {
             return KeyboardHeightPreset.parse(raw)
         }
-        if let raw = IMEStore.load("prefs")?["keyboardHeight"] as? String {
+        if let raw = UserDefaults.standard.string(forKey: cachedHeightPresetKey) {
             return KeyboardHeightPreset.parse(raw)
         }
         return .defaultPreset
+    }
+
+    private func loadCachedClipboardPreview() -> Bool {
+        if let group = Bundle.main.object(forInfoDictionaryKey: "IMEAppGroup") as? String,
+           let suite = UserDefaults(suiteName: group),
+           suite.object(forKey: "clipboardPreview") != nil {
+            return suite.bool(forKey: "clipboardPreview")
+        }
+        return UserDefaults.standard.bool(forKey: cachedClipboardPreviewKey)
+    }
+
+    private func loadAsyncStoreState(appearGeneration: Int, fullAccess: Bool) {
+        storeQueue.async { [weak self] in
+            let prefs = IMEStore.load("prefs")
+            var loadedHosts = [[String: Any]]()
+            var loadedChoice: Int?
+            if fullAccess, let config = IMEStore.load() {
+                loadedHosts = (config["hosts"] as? [[String: Any]] ?? [config]).map {
+                    var item = $0
+                    item["deviceID"] = config["deviceID"]
+                    return item
+                }
+                if let id = IMEStore.load("keyboardChoice")?["id"] as? String {
+                    loadedChoice = loadedHosts.firstIndex {
+                        guard let token = $0["computeToken"] as? String else { return false }
+                        return Data(SHA256.hash(data: Data(token.utf8))).base64EncodedString() == id
+                    }
+                }
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.visible, self.appearGeneration == appearGeneration else { return }
+
+                if let rawHeight = prefs?["keyboardHeight"] as? String {
+                    let parsed = KeyboardHeightPreset.parse(rawHeight)
+                    UserDefaults.standard.set(parsed.rawValue, forKey: self.cachedHeightPresetKey)
+                    if parsed != self.heightPreset {
+                        self.heightPreset = parsed
+                        if !self.session.composing && self.queued.isEmpty {
+                            self.updateHeights()
+                        } else {
+                            self.pendingHeightSync = true
+                        }
+                    }
+                }
+
+                if let previewVal = prefs?["clipboardPreview"] as? Bool {
+                    UserDefaults.standard.set(previewVal, forKey: self.cachedClipboardPreviewKey)
+                    let changed = previewVal != self.clipboardPreviewPref
+                    self.clipboardPreviewPref = previewVal
+                    if changed && self.initialClipboardProbeArmed &&
+                        !self.session.composing && self.queued.isEmpty &&
+                        !self.secure && self.hasFullAccess &&
+                        self.phase == .idle && !self.showingVoice {
+                        self.probeClipboard()
+                    }
+                }
+
+                if fullAccess && self.hasFullAccess {
+                    self.hosts = loadedHosts
+                    self.choice = loadedChoice
+                    self.refreshRoutes()
+                    self.triggerDomainSync(hostConfig: self.host)
+                    if self.phase == .idle && !self.showingVoice {
+                        self.updateStatusDot()
+                        self.updatePolish()
+                        if self.drawerOpen {
+                            self.refreshDrawerHosts()
+                        }
+                    } else {
+                        self.render()
+                    }
+                }
+
+                self.receive()
+            }
+        }
+    }
+
+    private func scheduleDeferredClipboardProbe(appearGeneration: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            guard let self, self.visible, self.appearGeneration == appearGeneration else { return }
+            self.initialClipboardProbeArmed = true
+            guard !self.session.composing, self.queued.isEmpty,
+                  !self.secure, self.hasFullAccess,
+                  self.phase == .idle, !self.showingVoice else { return }
+            self.probeClipboard()
+        }
     }
 
     private func updateHeights() {
@@ -945,8 +1096,33 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         return Data(SHA256.hash(data: data)).base64EncodedString()
     }
 
+    private func cancelDecodeWatchdog() {
+        decodeWatchdog?.cancel()
+        decodeWatchdog = nil
+    }
+
+    private func armDecodeWatchdogIfNeeded() {
+        guard decoding != nil, !queued.isEmpty, decodeWatchdog == nil else { return }
+        let expectedDecodeID = activeDecodeID
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.decodeWatchdog = nil
+            guard self.visible, self.activeDecodeID == expectedDecodeID,
+                  self.decoding != nil, !self.queued.isEmpty else { return }
+            // Safety valve: never allow queued keystrokes to stall indefinitely if worker is delayed.
+            self.decoding?.cancel()
+            self.decoding = nil
+            let pendingEvents = self.queued
+            self.queued = []
+            for event in pendingEvents { self.handle(event) }
+        }
+        decodeWatchdog = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: item)
+    }
+
     private func cancelTyping() {
         decoding?.cancel(); decoding = nil
+        cancelDecodeWatchdog()
         expansionTask?.cancel(); expansionTask = nil
         queued.removeAll()
         edit += 1
@@ -996,6 +1172,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         if secure {
             clearClipboardDisplay()
         }
+        pendingHeightSync = false
         updateHeights()
         syncTopStripMode()
         if isViewLoaded { refreshLayers() }
@@ -1008,20 +1185,26 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             expansionTask?.cancel()
         } else {
             decoding?.cancel()
+            cancelDecodeWatchdog()
             expansionTask?.cancel()
             expansionTask = nil
             expandedFetched = false
+            activeDecodeID += 1
         }
-        let current = session, revision = edit, shared = hasFullAccess
-        let task = Task { [weak self, worker] in
+        let current = session, revision = edit, shared = hasFullAccess, decodeID = activeDecodeID
+        let priority: TaskPriority = isExpansion ? .utility : .userInitiated
+        let task = Task(priority: priority) { [weak self, worker] in
             let values = (try? await worker.query(current, limit: limit)) ?? []
-            guard !Task.isCancelled, let self, self.visible, self.edit == revision,
+            guard let self else { return }
+            if !isExpansion && self.activeDecodeID == decodeID {
+                self.decoding = nil
+                self.cancelDecodeWatchdog()
+            }
+            guard !Task.isCancelled, self.visible, self.edit == revision,
                   self.session.generation == current.generation else { return }
             if isExpansion {
                 self.expansionTask = nil
                 self.expandedFetched = true
-            } else {
-                self.decoding = nil
             }
             guard self.sameDocument, self.hasFullAccess == shared else { self.resetTyping(); return }
             self.session.receive(values, generation: current.generation)
@@ -1042,6 +1225,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             expansionTask = task
         } else {
             decoding = task
+            if !queued.isEmpty {
+                armDecodeWatchdogIfNeeded()
+            }
         }
     }
 
@@ -1066,7 +1252,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             case .type(let s): wait = wait || (s != "'" && s.first?.isLetter != true)
             default: break
             }
-            if wait { queued.append(event); return }
+            if wait {
+                queued.append(event)
+                armDecodeWatchdogIfNeeded()
+                return
+            }
         }
         let token = session.generation
         let wasComposing = session.composing
@@ -1101,6 +1291,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
         if token != session.generation {
             decoding?.cancel(); decoding = nil
+            cancelDecodeWatchdog()
             expansionTask?.cancel(); expansionTask = nil
             expandedFetched = false
             if !wasComposing && session.composing { edit += 1 }
@@ -1117,6 +1308,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
         updateEnglishSuggestions()
         updatePolish()
+        if pendingHeightSync && !session.composing && queued.isEmpty {
+            pendingHeightSync = false
+            updateHeights()
+        }
         syncTopStripMode()
     }
 
@@ -1127,16 +1322,20 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
         let now = ProcessInfo.processInfo.systemUptime
         let latestProfile = InputFieldProfile(proxy: textDocumentProxy)
-        if !sameDocument || latestProfile != fieldProfile {
+        if !sameDocument {
             if showingVoice { reject() }
             resetTyping(newField: true)
-            probeClipboard()
+            scheduleDeferredClipboardProbe(appearGeneration: appearGeneration)
+        } else if latestProfile != fieldProfile && !session.composing && queued.isEmpty {
+            if showingVoice { reject() }
+            resetTyping(newField: true)
+            scheduleDeferredClipboardProbe(appearGeneration: appearGeneration)
         } else if now > selfEditUntil && (session.composing || !session.previous.isEmpty || candidateExpanded) {
             // External tap / cursor reposition in the host field
             resetTyping(newField: false)
         }
         guard phase == .idle, !showingVoice else { return }
-        if now > selfEditUntil && !session.composing && !secure && hasFullAccess {
+        if initialClipboardProbeArmed && now > selfEditUntil && !session.composing && queued.isEmpty && !secure && hasFullAccess {
             let count = UIPasteboard.general.changeCount
             if count != lastProbedClipCount && count != lastDismissedClipCount {
                 probeClipboard()
@@ -1166,7 +1365,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                         self.refreshDrawerCardState()
                     }
                     guard self.visible, !self.secure, !self.showingVoice else { return }
-                    if self.session.enabled && self.session.composing {
+                    if self.session.enabled && self.session.composing && self.queued.isEmpty {
                         self.decode(limit: self.candidateExpanded ? 100 : 64, isExpansion: false)
                     } else if !self.session.enabled && !self.drawerOpen && self.grid.isLettersPage {
                         self.updateEnglishSuggestions(force: true)
@@ -1375,7 +1574,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
            suite.object(forKey: "clipboardPreview") != nil {
             return suite.bool(forKey: "clipboardPreview")
         }
-        return IMEStore.load("prefs")?["clipboardPreview"] as? Bool == true
+        return clipboardPreviewPref
     }
 
     private func clearClipboardDisplay() {
@@ -1405,6 +1604,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             syncTopStripMode()
             return
         }
+        guard !session.composing, queued.isEmpty else { return }
         let pb = UIPasteboard.general
         let count = pb.changeCount
         lastProbedClipCount = count
@@ -1793,16 +1993,25 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     private func selectHost(_ index: Int?) {
         guard phase == .idle else { return }
+        let payload: [String: Any]?
         if let index, let token = hosts[index]["computeToken"] as? String {
-            try? IMEStore.save(["id": Data(SHA256.hash(data: Data(token.utf8))).base64EncodedString()], account: "keyboardChoice")
+            payload = ["id": Data(SHA256.hash(data: Data(token.utf8))).base64EncodedString()]
         } else {
-            try? IMEStore.save(nil, account: "keyboardChoice")
+            payload = nil
+        }
+        storeQueue.async {
+            try? IMEStore.save(payload, account: "keyboardChoice")
         }
         choice = index
         fallback = false
         host = route?.config
         setDrawerOpen(false)
-        render()
+        if showingVoice {
+            render()
+        } else {
+            updateStatusDot()
+            updatePolish()
+        }
         retry?.invalidate()
         refreshRoutes()
     }
@@ -1864,18 +2073,36 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 if let hostConfig = self.host {
                     self.triggerDomainSync(hostConfig: hostConfig)
                 }
-                if self.drawerOpen {
-                    self.refreshDrawerHosts()
-                    self.refreshDrawerCardState()
-                    self.refreshDrawerTopStrip()
-                }
                 if self.phase == .opening, self.web == nil {
+                    if self.drawerOpen {
+                        self.refreshDrawerHosts()
+                        self.refreshDrawerCardState()
+                        self.refreshDrawerTopStrip()
+                    }
                     self.beginCapture()
                 } else if self.host != nil, let pcm = self.buffered {
+                    if self.drawerOpen {
+                        self.refreshDrawerHosts()
+                        self.refreshDrawerCardState()
+                        self.refreshDrawerTopStrip()
+                    }
                     self.buffered = nil
                     self.expiry?.invalidate()
                     self.submit(pcm: pcm)
-                } else { self.render() }
+                } else if self.phase == .idle && !self.showingVoice {
+                    self.updateStatusDot()
+                    self.updatePolish()
+                    if self.drawerOpen {
+                        self.refreshDrawerHosts()
+                    }
+                } else {
+                    if self.drawerOpen {
+                        self.refreshDrawerHosts()
+                        self.refreshDrawerCardState()
+                        self.refreshDrawerTopStrip()
+                    }
+                    self.render()
+                }
             }
             self.retry?.invalidate()
             self.retry = Timer.scheduledTimer(withTimeInterval: self.host == nil ? 1 : 10, repeats: false) { [weak self] _ in
@@ -1887,9 +2114,24 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     private func triggerDomainSync(hostConfig: [String: Any]?) {
         guard hasFullAccess else { return }
+        let key: String
+        if let ip = hostConfig?["ip"] as? String, let port = hostConfig?["computePort"] as? Int {
+            key = "\(ip):\(port)"
+        } else {
+            key = "none"
+        }
+        if domainSyncTask != nil && domainSyncHostKey == key {
+            return
+        }
         domainSyncTask?.cancel()
-        domainSyncTask = Task.detached(priority: .utility) { [worker] in
-            await worker.syncRecommendedDomains(hostConfig: hostConfig)
+        domainSyncHostKey = key
+        let currentAppear = appearGeneration
+        domainSyncTask = Task.detached(priority: .utility) { [weak self, packLoader, worker] in
+            await packLoader.syncRecommendedDomains(hostConfig: hostConfig, into: worker)
+            await MainActor.run { [weak self] in
+                guard let self, self.appearGeneration == currentAppear, self.domainSyncHostKey == key else { return }
+                self.domainSyncTask = nil
+            }
         }
     }
 
@@ -2187,9 +2429,32 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     @objc private func receive() {
-        guard visible, !secure, !session.composing, view.window != nil, phase == .idle, pending == nil,
-              let item = IMEStore.take("result", within: 300), let text = item["value"] as? String else { return }
-        deliver(text, context: item["context"] as? String)
+        guard visible, !secure, !session.composing, queued.isEmpty,
+              view.window != nil, phase == .idle, pending == nil else { return }
+        if receivingResult {
+            receiveQueued = true
+            return
+        }
+        let currentAppear = appearGeneration
+        receivingResult = true
+        receiveQueued = false
+        storeQueue.async { [weak self] in
+            let item = IMEStore.take("result", within: 300)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.receivingResult = false
+                let shouldRetry = self.receiveQueued
+                self.receiveQueued = false
+                guard self.visible, self.appearGeneration == currentAppear,
+                      !self.secure, !self.session.composing, self.queued.isEmpty,
+                      self.view.window != nil, self.phase == .idle, self.pending == nil else { return }
+                if let text = item?["value"] as? String {
+                    self.deliver(text, context: item?["context"] as? String)
+                } else if shouldRetry {
+                    self.receive()
+                }
+            }
+        }
     }
 
     private func deliver(_ text: String, context: String?) {
