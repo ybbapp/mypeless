@@ -106,20 +106,10 @@ func (u *turnUsage) contextTokens() int64 {
 
 var threadSequence atomic.Uint64
 
-func (t *Thread) logToolUsage(u turnUsage, early bool) {
-	t.turnNumber++
-	reason := "reuse"
-	if t.turnNumber == 1 {
-		switch t.rotationReason {
-		case "idle", "turn_limit", "context_limit", "rules", "session", "reset", "dirty", "timeout", "interrupt":
-			reason = t.rotationReason
-		default:
-			reason = "start"
-		}
-	}
+func (h *turnHistory) logUsage(u turnUsage, early bool) {
 	pct := int64(-1)
 	if u.delta.InputTokens > 0 && !u.cacheUnknown {
 		pct = min(100, (100*u.delta.CachedInputTokens+u.delta.InputTokens/2)/u.delta.InputTokens)
 	}
-	log.Printf("codex thread=%d turn=%d rotation_reason=%s input_tokens=%d cached_input_tokens=%d cache_hit_pct=%d early_exit=%t", t.sequence, t.turnNumber, reason, u.delta.InputTokens, u.delta.CachedInputTokens, pct, early)
+	log.Printf("codex thread=%d turn=%d rotation_reason=%s input_tokens=%d cached_input_tokens=%d cache_hit_pct=%d early_exit=%t", h.thread.sequence, h.turn.TurnIndex, h.turn.RotationReason, u.delta.InputTokens, u.delta.CachedInputTokens, pct, early)
 }

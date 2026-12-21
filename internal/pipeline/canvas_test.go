@@ -20,6 +20,7 @@ import (
 	"github.com/ybbapp/mypeless/internal/codexrpc"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/llm"
+	"github.com/ybbapp/mypeless/internal/storage"
 	"github.com/ybbapp/mypeless/internal/stt"
 )
 
@@ -1763,5 +1764,52 @@ func TestRouterThirdPartyToCodexAndCodexToCodexPassesModelAndEffort(t *testing.T
 	gotFallbackOnly, err := router.Polish(t.Context(), cfg2.Fallbacks[0], domain.PolishRequest{Text: "hello"})
 	if err != nil || gotFallbackOnly != "gpt-5.4-mini|low" {
 		t.Fatalf("fallback codex Polish = %q, err = %v (want gpt-5.4-mini|low)", gotFallbackOnly, err)
+	}
+}
+
+func TestHarnessHistoryAcrossRecordings(t *testing.T) {
+	t.Setenv("MYPELESS_FAKE_CODEX_FALLBACK", "1")
+	pool := codexrpc.NewCodexPool(codexrpc.CodexConfig{BinaryPath: os.Args[0], Args: []string{"-test.run=^TestHelperFakeCodexFallbackRouter$"}})
+	defer pool.Close()
+	store, err := storage.NewSQLiteStore(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctrl := &Controller{deps: Deps{Store: store}}
+	ctx := t.Context()
+	thread, err := pool.OpenThread(ctx, codexrpc.ThreadInit{Model: "gpt-6-luna", ReasoningEffort: "none"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, app := range []string{"Editor", "Browser"} {
+		rec := &recordingSession{target: domain.ActiveAppContext{AppName: app}}
+		observed := ctrl.observeUsage(ctx, rec, domain.UsageFeaturePolish)
+		if _, err := thread.RunTextTurn(observed, "<context>Active scene: plain</context><transcript>one &amp; two</transcript>", nil); err != nil {
+			t.Fatal(err)
+		}
+		ctrl.finishUsage(rec, int64(i+1))
+	}
+	thread.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		sessions, err := ctrl.ListHarnessSessions(ctx, 10, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		turns, err := ctrl.GetHarnessSessionTurns(ctx, thread.ID())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(sessions) == 1 && sessions[0].TurnCount == 2 && !sessions[0].EndedAt.IsZero() && len(turns) == 2 && turns[0].DictationID == 1 && turns[1].DictationID == 2 {
+			if turns[0].RotationReason != "cold_start" || turns[1].RotationReason != "reuse" || turns[1].AppName != "Browser" || turns[0].RawInput != "one & two" || turns[1].OutputText != "gpt-6-luna|none" || turns[0].SceneID != "plain" {
+				t.Fatalf("history %+v", turns)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("history delivery timed out: %+v %+v", sessions, turns)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

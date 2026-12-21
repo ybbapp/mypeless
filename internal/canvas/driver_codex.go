@@ -3,6 +3,7 @@ package canvas
 import (
 	"context"
 	"encoding/json"
+	"strings"
 
 	"github.com/ybbapp/mypeless/internal/codexrpc"
 )
@@ -103,15 +104,26 @@ func (s *CodexSession) Healthy() bool {
 // tracks token usage, and exits early on both live and final turns once
 // subtitle_patch cleanly applies changes (skipping the tail 'ok' round-trip).
 func (s *CodexSession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolCallHandler) (TurnMeta, error) {
+	var raw strings.Builder
 	batchSet := make(map[string]bool, len(turn.Segments))
 	for _, seg := range turn.Segments {
 		batchSet[seg.ID] = true
+		raw.WriteString(seg.RawText)
 	}
 	appliedSet := make(map[string]bool, len(turn.Segments))
 
+	kind := "live_canvas"
+	if turn.Final {
+		kind = "final_canvas"
+	}
 	res, err := s.thread.RunToolTurn(ctx, codexrpc.ToolTurnOptions{
-		Input:       FormatDeltaEnvelope(turn),
-		RejectDirty: true,
+		Input:          FormatDeltaEnvelope(turn),
+		Kind:           kind,
+		RawInput:       raw.String(),
+		ContextSummary: turn.Context,
+		SceneID:        turn.SceneID,
+		OutputText:     turn.outputText,
+		RejectDirty:    true,
 		EarlyExit: func(tool string, respJSON json.RawMessage) bool {
 			if tool == "subtitle_patch" {
 				return shouldEarlyExitPatch(respJSON, batchSet, appliedSet)

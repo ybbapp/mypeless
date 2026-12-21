@@ -28,8 +28,6 @@ const (
 type CanvasDriverProvider func(llmCfg domain.LLMConfig) canvas.DriverFactory
 
 type canvasContextKey struct {
-	bundleID  string
-	language  string
 	rulesHash string
 	llmKey    string
 }
@@ -73,14 +71,13 @@ type canvasSession struct {
 	driverName string
 	policy     domain.CodexContextPolicy
 
-	stateMu    sync.Mutex
-	skipped    bool
-	active     bool
-	reset      bool
-	forceReset bool
-	lastErr    error
-	driver     string
-	final      domain.SubtitleCanvas
+	stateMu sync.Mutex
+	skipped bool
+	active  bool
+	reset   bool
+	lastErr error
+	driver  string
+	final   domain.SubtitleCanvas
 }
 
 func (c *Controller) canvasFlushBudget(snap domain.SubtitleCanvas) time.Duration {
@@ -144,6 +141,7 @@ func (c *Controller) toolPromptInput(target domain.ActiveAppContext, settings do
 		guidance = joinInstructions(guidance, corrNote)
 	}
 	return canvas.PromptInput{
+		SceneID:          req.Scene.ID,
 		UserInstructions: req.GlobalInstructions,
 		VocabWords:       vocabWords,
 		ScenePrompt:      guidance,
@@ -163,13 +161,13 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 	}
 
 	promptIn, matcher := c.toolPromptInput(rec.target, rec.settings)
-	ep := modelEndpoint(activeLLM)
-	llmKey := activeLLM.CanonicalKey() + "|" + ep[0] + "|" + ep[1] + "|" + strings.TrimSpace(activeLLM.ReasoningEffort)
+	effort := strings.ToLower(strings.TrimSpace(activeLLM.ReasoningEffort))
+	if effort == "auto" {
+		effort = ""
+	}
 	key := canvasContextKey{
-		bundleID:  strings.TrimSpace(rec.target.BundleID),
-		language:  strings.TrimSpace(rec.settings.STT.Language),
-		rulesHash: scenes.PromptCacheKey(canvas.DeveloperInstructions(promptIn)),
-		llmKey:    llmKey,
+		llmKey:    activeLLM.CanonicalKey() + "|" + effort,
+		rulesHash: scenes.PromptCacheKey(strings.TrimSpace(promptIn.UserInstructions)),
 	}
 
 	policy := rec.settings.EffectiveCodexContextPolicy()
@@ -194,7 +192,13 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 	var doc *canvas.SubtitleDocument
 	var orch *canvas.Orchestrator
 	var epoch uint64
+	reason := ""
 	if needRecreate {
+		if rt.forceReset {
+			reason = "manual_reset"
+		} else if rt.orch != nil && rt.lastKey != key {
+			reason = "config_changed"
+		}
 		oldOrch = rt.orch
 		prevEpoch := uint64(0)
 		if rt.doc != nil {
@@ -241,6 +245,7 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 		doc.SetVocab(matcher)
 		epoch = orch.ResetDocument(sessionID)
 	}
+	orch.SetPrompt(promptIn, reason)
 	orch.SetTurnContext(c.observeUsage(ctx, rec, domain.UsageFeatureLivePolish))
 	rt.mu.Unlock()
 
@@ -405,16 +410,7 @@ func (cs *canvasSession) isSkipped() bool {
 }
 
 func (cs *canvasSession) shouldKeepWarm() bool {
-	if cs == nil || cs.orch == nil || cs.policy != domain.CodexContextReuse {
-		return false
-	}
-	cs.stateMu.Lock()
-	forced := cs.forceReset
-	cs.stateMu.Unlock()
-	if forced {
-		return false
-	}
-	return true
+	return cs != nil && cs.orch != nil && cs.policy == domain.CodexContextReuse
 }
 
 func (cs *canvasSession) cancelAndReset() {
@@ -770,9 +766,6 @@ func (c *Controller) ResetCanvasSession(ctx context.Context) error {
 	c.canvasMu.Unlock()
 
 	if active != nil && active.orch != nil {
-		active.stateMu.Lock()
-		active.forceReset = true
-		active.stateMu.Unlock()
 		active.orch.ResetSession()
 		return nil
 	}
@@ -885,4 +878,32 @@ func cloneSubtitleCanvas(src *domain.SubtitleCanvas) *domain.SubtitleCanvas {
 		copy(cp.RecentDiffs, src.RecentDiffs)
 	}
 	return &cp
+}
+
+var _ domain.HarnessHistoryReader = (*Controller)(nil)
+
+func (c *Controller) ListHarnessSessions(ctx context.Context, limit, offset int) ([]domain.HarnessSession, error) {
+	reader, ok := c.deps.Store.(domain.HarnessHistoryReader)
+	if !ok {
+		return nil, domain.ErrInvalidConfig
+	}
+	return reader.ListHarnessSessions(ctx, limit, offset)
+}
+
+func (c *Controller) GetHarnessSessionTurns(ctx context.Context, sessionID string) ([]domain.HarnessTurn, error) {
+	reader, ok := c.deps.Store.(domain.HarnessHistoryReader)
+	if !ok {
+		return nil, domain.ErrInvalidConfig
+	}
+	return reader.GetHarnessSessionTurns(ctx, sessionID)
+}
+
+func linkHarnessTurns(store domain.HarnessHistoryStore, turns []string, id int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, turn := range turns {
+		if err := store.LinkHarnessTurn(ctx, turn, id); err != nil {
+			log.Printf("link harness turn: %T", err)
+		}
+	}
 }

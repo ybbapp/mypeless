@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ybbapp/mypeless/internal/codexrpc"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/pricing"
 )
@@ -19,10 +20,11 @@ type UsageStore interface {
 }
 
 type usageBatch struct {
-	mu        sync.Mutex
-	events    []*pendingUsage
-	finished  bool
-	historyID int64
+	mu           sync.Mutex
+	events       []*pendingUsage
+	finished     bool
+	historyID    int64
+	harnessTurns []string
 }
 
 type pendingUsage struct {
@@ -64,6 +66,20 @@ func (c *Controller) liveBudgetReached(ctx context.Context, rec *recordingSessio
 }
 
 func (c *Controller) observeUsage(ctx context.Context, rec *recordingSession, feature domain.UsageFeature) context.Context {
+	if store, ok := c.deps.Store.(domain.HarnessHistoryStore); ok && feature != domain.UsageFeatureConnection {
+		ctx = codexrpc.WithHistory(ctx, store, rec.target.AppName, feature, func(turnID string) {
+			batch := &rec.usage
+			batch.mu.Lock()
+			id := batch.historyID
+			if !batch.finished {
+				batch.harnessTurns = append(batch.harnessTurns, turnID)
+			}
+			batch.mu.Unlock()
+			if id > 0 {
+				linkHarnessTurns(store, []string{turnID}, id)
+			}
+		})
+	}
 	if c.deps.Usage == nil {
 		return ctx
 	}
@@ -144,9 +160,14 @@ func (c *Controller) finishUsage(rec *recordingSession, id int64) {
 	}
 	batch.finished = true
 	batch.historyID = id
+	turns := batch.harnessTurns
+	batch.harnessTurns = nil
 	events := batch.events
 	batch.events = nil
 	batch.mu.Unlock()
+	if id > 0 && len(turns) > 0 {
+		go linkHarnessTurns(c.deps.Store.(domain.HarnessHistoryStore), turns, id)
+	}
 	c.priceUsage(rec, events)
 	for _, item := range events {
 		item.event.HistoryID = id

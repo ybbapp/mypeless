@@ -3,8 +3,8 @@ package buffer
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"html"
 	"sync"
 	"time"
 
@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	defaultMaxThreadTurns = 16
-	defaultThreadIdleTTL  = 10 * time.Minute
+	defaultMaxThreadTurns = codexrpc.MaxSessionTurns
+	defaultThreadIdleTTL  = codexrpc.MaxSessionIdleTTL
 )
 
 // CodexOption configures a CodexMerger.
@@ -38,7 +38,7 @@ func WithCodexClock(now func() time.Time) CodexOption {
 	}
 }
 
-// WithCodexMaxTurns overrides the per-thread rotation limit (default 16).
+// WithCodexMaxTurns overrides the per-thread rotation limit (default 128).
 func WithCodexMaxTurns(n int) CodexOption {
 	return func(m *CodexMerger) {
 		if n > 0 {
@@ -47,7 +47,7 @@ func WithCodexMaxTurns(n int) CodexOption {
 	}
 }
 
-// WithCodexIdleTTL overrides the per-thread idle rotation TTL (default 10m).
+// WithCodexIdleTTL overrides the per-thread idle rotation TTL (default 60m).
 func WithCodexIdleTTL(d time.Duration) CodexOption {
 	return func(m *CodexMerger) {
 		if d > 0 {
@@ -73,6 +73,7 @@ type CodexMerger struct {
 	devKey    string
 	thread    *codexrpc.Thread
 	turnCount int
+	lastInput int64
 	lastUsed  time.Time
 	closed    bool
 }
@@ -104,8 +105,7 @@ func (m *CodexMerger) ThreadID() string {
 }
 
 // Merge dispatches a single buffer merge turn on the session's ephemeral Codex
-// thread, rotating automatically when SessionID/context changes or after 16
-// turns / 10 minutes idle.
+// thread, reseeding the draft after a rotation.
 func (m *CodexMerger) Merge(ctx context.Context, req MergeRequest) (MergeResult, error) {
 	if m.pool == nil {
 		return MergeResult{Driver: "codex"}, codexrpc.ErrCodexUnavailable
@@ -117,12 +117,16 @@ func (m *CodexMerger) Merge(ctx context.Context, req MergeRequest) (MergeResult,
 	m.runMu.Lock()
 	defer m.runMu.Unlock()
 
-	dev := DeveloperInstructions(PromptInput{
-		AppName:      req.AppName,
-		BundleID:     req.BundleID,
-		VocabWords:   req.VocabWords,
-		ScenePrompt:  req.ScenePrompt,
-		Instructions: req.Instructions,
+	dev := DeveloperInstructions(PromptInput{Instructions: req.Instructions})
+	if req.AppName == "" {
+		req.AppName = req.BundleID
+		req.BundleID = ""
+	}
+	guidance := DeveloperInstructions(PromptInput{
+		AppName:     req.AppName,
+		BundleID:    req.BundleID,
+		VocabWords:  req.VocabWords,
+		ScenePrompt: req.ScenePrompt,
 	})
 
 	thread, isSeedTurn, err := m.ensureThread(ctx, req.SessionID, dev)
@@ -137,12 +141,15 @@ func (m *CodexMerger) Merge(ctx context.Context, req MergeRequest) (MergeResult,
 		input = FormatMergeEnvelope(req)
 	}
 
+	input = "<context>\n" + html.EscapeString(guidance) + "\n</context>\n" + input
 	var (
 		captured  BufferUpdateArgs
 		gotUpdate bool
 	)
 	res, err := thread.RunToolTurn(ctx, codexrpc.ToolTurnOptions{
-		Input: input,
+		Input: input, RejectDirty: true,
+		Kind: "buffer_merge", RawInput: req.NewSpeech, ContextSummary: guidance, AppName: req.AppName,
+		OutputText: func() string { return captured.MergedText },
 		EarlyExit: func(tool string, _ json.RawMessage) bool {
 			return tool == ToolBufferUpdate && gotUpdate
 		},
@@ -165,13 +172,12 @@ func (m *CodexMerger) Merge(ctx context.Context, req MergeRequest) (MergeResult,
 
 	m.mu.Lock()
 	if m.thread == thread {
-		if gotUpdate {
-			m.turnCount++
-			m.lastUsed = m.now()
-		} else if errors.Is(err, codexrpc.ErrCodexUnavailable) {
-			_ = m.thread.Close()
-			m.thread = nil
-			m.turnCount = 0
+		m.turnCount++
+		m.lastUsed = m.now()
+		if res.ContextTokens > 0 {
+			m.lastInput = res.ContextTokens
+		} else if res.InputTokens > 0 {
+			m.lastInput = res.InputTokens
 		}
 	}
 	m.mu.Unlock()
@@ -227,18 +233,23 @@ func (m *CodexMerger) ensureThread(ctx context.Context, sessionID, dev string) (
 		m.mu.Unlock()
 		return nil, false, context.Canceled
 	}
-	reason := "start"
+	reason := "cold_start"
 	switch {
 	case m.thread == nil:
 	case m.sessionID != sessionID:
-		reason = "session"
+		reason = "manual_reset"
 	case m.devKey != dev:
-		reason = "rules"
+		reason = "config_changed"
 	case m.turnCount >= m.maxTurns:
 		reason = "turn_limit"
 	case !m.lastUsed.IsZero() && now.Sub(m.lastUsed) >= m.idleTTL:
-		reason = "idle"
+		reason = "idle_expired"
+	case !m.thread.Healthy():
+		reason = "error_recovery"
+	case m.lastInput >= codexrpc.MaxSessionInputTokens:
+		reason = "token_limit"
 	default:
+		m.lastUsed = now
 		th := m.thread
 		m.mu.Unlock()
 		return th, false, nil
@@ -253,7 +264,7 @@ func (m *CodexMerger) ensureThread(ctx context.Context, sessionID, dev string) (
 	}
 
 	th, err := m.pool.OpenThread(ctx, codexrpc.ThreadInit{RotationReason: reason,
-		BaseInstructions:      BaseInstructions(),
+		BaseInstructions:      BaseInstructions() + "\nUse only this turn’s <context> for scene, vocabulary and application guidance.",
 		DeveloperInstructions: dev,
 		Tools:                 BufferTools(),
 		Model:                 m.model,
@@ -273,6 +284,7 @@ func (m *CodexMerger) ensureThread(ctx context.Context, sessionID, dev string) (
 	m.sessionID = sessionID
 	m.devKey = dev
 	m.turnCount = 0
+	m.lastInput = 0
 	m.lastUsed = now
 	m.mu.Unlock()
 	return th, true, nil

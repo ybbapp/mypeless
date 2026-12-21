@@ -246,6 +246,7 @@ var migrations = []migration{
 			`ALTER TABLE history ADD COLUMN polish_message TEXT NOT NULL DEFAULT '';`,
 		},
 	},
+	{version: 9, stmts: harnessSchema},
 }
 
 func (s *SQLiteStore) migrate(ctx context.Context) error {

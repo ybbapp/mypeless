@@ -3,6 +3,7 @@ package canvas
 import (
 	"encoding/json"
 	"fmt"
+	"html"
 	"strings"
 
 	"github.com/ybbapp/mypeless/internal/codexrpc"
@@ -48,6 +49,7 @@ func DefaultTools() []ToolSpec {
 
 // PromptInput collects the deterministic context baked into session instructions.
 type PromptInput struct {
+	SceneID          string
 	UserInstructions string
 	VocabWords       []string
 	ScenePrompt      string
@@ -68,7 +70,8 @@ Rules:
    - final="false" (live): light and fast—fix homophones, restore misheard/spaced English terms (e.g. a p i -> API), strip obvious fillers/stutters on new segments. Do NOT reflow structure.
    - final="true" (whole-draft): apply Active Scene Guidance across all <seg> items. Merge fragmented segments (op: "merge" with merge_into_seg_id) or remove duplicates (op: "delete"). Format multi-point drafts with paragraph breaks (\n\n), bullets (- ), or numbered lists (1. ).
 4. Call subtitle_patch directly with one batched ops[] array covering all needed edits (no preamble; reply ok after success). Choose kind from: correction, term_fix, polish, delete, self_edit. On revision_conflict, retry once using current_rev.
-5. Keep natural tone, intent, and punctuation (自然标点断句). Strictly preserve the speaker's original language (never translate Chinese into English because an utterance opens with "OK").`)
+5. Use only the current <context> for app, vocabulary and scene guidance, superseding earlier contexts.
+6. Keep natural tone, intent, and punctuation (自然标点断句). Strictly preserve the speaker's original language (never translate Chinese into English because an utterance opens with "OK").`)
 }
 
 // DeveloperInstructions builds the deterministic developer/context prompt
@@ -85,13 +88,20 @@ func DeveloperInstructions(in PromptInput) string {
 		b.WriteByte('\n')
 	}
 
+	b.WriteString(turnContext(in))
+	appendRecentContext(&b, in.RecentSegments)
+	return strings.TrimSpace(b.String())
+}
+
+func turnContext(in PromptInput) string {
+	var b strings.Builder
 	if scene := strings.TrimSpace(in.ScenePrompt); scene != "" {
 		b.WriteString("\n## Active Scene Guidance\n")
 		b.WriteString(scene)
 		b.WriteByte('\n')
 	}
 
-	if app := strings.TrimSpace(in.AppName); app != "" {
+	if app := strings.TrimSpace(in.AppName); app != "" || in.BundleID != "" {
 		b.WriteString("\n## Target Application\n")
 		b.WriteString(app)
 		if bid := strings.TrimSpace(in.BundleID); bid != "" {
@@ -114,7 +124,6 @@ func DeveloperInstructions(in PromptInput) string {
 		}
 	}
 
-	appendRecentContext(&b, in.RecentSegments)
 	return strings.TrimSpace(b.String())
 }
 
@@ -157,6 +166,9 @@ func FormatDeltaEnvelope(turn DeltaTurn) string {
 		finalStr = "true"
 	}
 	var b strings.Builder
+	if turn.Context != "" {
+		fmt.Fprintf(&b, "<context>\n%s\n</context>\n", html.EscapeString(turn.Context))
+	}
 	appendRecentContext(&b, turn.RecentSegments)
 	fmt.Fprintf(&b, "<canvas_delta doc_rev=\"%d\" mode=\"draft_edit\" batch_size=\"%d\" final=\"%s\">\n",
 		turn.DocVersion, len(turn.Segments), finalStr)

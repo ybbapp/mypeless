@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/ybbapp/mypeless/internal/codexrpc"
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
@@ -22,6 +24,9 @@ type SessionInit struct {
 
 // DeltaTurn represents one coalesced batch of sealed segments dispatched to a driver.
 type DeltaTurn struct {
+	SceneID        string
+	outputText     func() string
+	Context        string
 	RecentSegments []domain.SubtitleSegment
 	Epoch          uint64
 	DocVersion     uint64
@@ -106,9 +111,6 @@ func WithOrchClock(now func() time.Time) OrchestratorOption {
 const (
 	defaultTurnTimeout      = 12 * time.Second
 	turnCancelGrace         = 300 * time.Millisecond
-	maxSessionTurns         = 16
-	maxSessionInputTokens   = 32000
-	maxSessionIdleTTL       = 10 * time.Minute
 	maxRolloverSeedSegments = 3
 	DefaultFinalFlushBudget = 4500 * time.Millisecond
 )
@@ -275,7 +277,7 @@ func (o *Orchestrator) Flush(ctx context.Context, timeout time.Duration) error {
 		case <-preempted:
 		case <-time.After(turnCancelGrace + 50*time.Millisecond):
 		case <-ctx.Done():
-			_ = o.interruptAndDrop("interrupt")
+			_ = o.interruptAndDrop("error_recovery")
 			return ctx.Err()
 		}
 	}
@@ -299,11 +301,7 @@ func (o *Orchestrator) Flush(ctx context.Context, timeout time.Duration) error {
 		o.mu.Unlock()
 		return err
 	case <-waitCtx.Done():
-		reason := "timeout"
-		if errors.Is(waitCtx.Err(), context.Canceled) {
-			reason = "interrupt"
-		}
-		_ = o.interruptAndDrop(reason)
+		_ = o.interruptAndDrop("error_recovery")
 		return waitCtx.Err()
 	}
 }
@@ -315,7 +313,6 @@ func (o *Orchestrator) Interrupt() error {
 	o.mu.Lock()
 	cancel := o.turnCancel
 	sess := o.session
-	wasInFlight := o.inFlight || cancel != nil
 	o.pending = nil
 	clear(o.pendingSet)
 	o.collectingFinal = false
@@ -334,10 +331,7 @@ func (o *Orchestrator) Interrupt() error {
 
 	dropDirty := sess != nil && (err != nil || sessionDirty(sess))
 	if dropDirty {
-		reason := "dirty"
-		if wasInFlight {
-			reason = "interrupt"
-		}
+		reason := "error_recovery"
 		o.mu.Lock()
 		if o.session == sess {
 			prevDriver := o.sessionDriver
@@ -440,6 +434,7 @@ func (o *Orchestrator) ResetSession() {
 	o.resetSessionStateLocked()
 	o.sessionDriver = prevDriver
 	o.sessionModel = prevModel
+	o.nextRotationReason = "manual_reset"
 	o.lastErr = nil
 	status := domain.AgentCanvasStatus{
 		Busy:        false,
@@ -479,21 +474,30 @@ func (o *Orchestrator) SetTurnContext(ctx context.Context) {
 	o.mu.Unlock()
 }
 
+func (o *Orchestrator) SetPrompt(in PromptInput, reason string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.promptInput = in
+	if reason != "" {
+		o.nextRotationReason = reason
+	}
+}
+
 func (o *Orchestrator) rotationReasonLocked(now time.Time) string {
 	if o.session == nil {
 		return ""
 	}
-	if sessionDirty(o.session) {
-		return "dirty"
+	if !o.lastTurnAt.IsZero() && now.Sub(o.lastTurnAt) >= codexrpc.MaxSessionIdleTTL {
+		return "idle_expired"
 	}
-	if o.turnsRun >= maxSessionTurns {
+	if sessionDirty(o.session) {
+		return "error_recovery"
+	}
+	if o.turnsRun >= codexrpc.MaxSessionTurns {
 		return "turn_limit"
 	}
-	if o.lastInputTokens >= maxSessionInputTokens {
-		return "context_limit"
-	}
-	if !o.lastTurnAt.IsZero() && now.Sub(o.lastTurnAt) >= maxSessionIdleTTL {
-		return "idle"
+	if o.lastInputTokens >= codexrpc.MaxSessionInputTokens {
+		return "token_limit"
 	}
 	return ""
 }
@@ -503,7 +507,7 @@ func (o *Orchestrator) rotationReasonLocked(now time.Time) string {
 func (o *Orchestrator) ShouldRotate(now time.Time) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.rotationReasonLocked(now) != ""
+	return !o.inFlight && o.rotationReasonLocked(now) != ""
 }
 
 func (o *Orchestrator) statusSnapshotLocked(busy bool, targetSeg, labelKey string) domain.AgentCanvasStatus {
@@ -679,8 +683,13 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	}
 	if sess == nil && reason == "" {
 		reason = o.nextRotationReason
+		if reason == "" {
+			reason = "cold_start"
+		}
 	}
 	o.nextRotationReason = ""
+	o.lastTurnAt = o.now()
+	prompt := o.promptInput
 	o.mu.Unlock()
 
 	if rotate && sess != nil {
@@ -694,7 +703,7 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 			return
 		}
 		snap := o.doc.Snapshot()
-		init := o.buildSessionInit(snap.SessionID)
+		init := buildSessionInit(snap.SessionID, prompt)
 		init.RotationReason = reason
 		o.mu.Lock()
 		seed = recentEditedSeed(snap.Segments, o.inFlightIDs, maxRolloverSeedSegments)
@@ -702,6 +711,7 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 		created, err := o.factory(turnCtx, init)
 		if err != nil {
 			o.mu.Lock()
+			o.nextRotationReason = "error_recovery"
 			o.lastErr = err
 			o.mu.Unlock()
 			o.emitStatus(StatusEvent{Busy: false, Error: err})
@@ -765,11 +775,33 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 		return resp, ok
 	}
 
-	turn := DeltaTurn{RecentSegments: seed,
-		Epoch:      epoch,
-		DocVersion: docVer,
-		Final:      isFinal,
-		Segments:   segs,
+	outputText := func() string {
+		if o.doc.Epoch() != epoch {
+			return ""
+		}
+		var text strings.Builder
+		for _, id := range activeBatchIDs {
+			seg, ok := o.doc.Segment(id)
+			if !ok || seg.State == domain.SegmentDeleted {
+				continue
+			}
+			if seg.DisplayText != "" {
+				text.WriteString(seg.DisplayText)
+			} else {
+				text.WriteString(seg.RawText)
+			}
+		}
+		return text.String()
+	}
+	turn := DeltaTurn{
+		Context:        turnContext(prompt),
+		SceneID:        prompt.SceneID,
+		outputText:     outputText,
+		RecentSegments: seed,
+		Epoch:          epoch,
+		DocVersion:     docVer,
+		Final:          isFinal,
+		Segments:       segs,
 	}
 
 	type turnOutcome struct {
@@ -811,6 +843,7 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	o.mu.Lock()
 	stillCurrent := o.session == sess
 	if stillCurrent {
+		o.lastTurnAt = o.now()
 		if meta.Model != "" {
 			o.sessionModel = meta.Model
 		}
@@ -822,7 +855,6 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	if stillCurrent && !errors.Is(err, context.Canceled) {
 		if !shouldDropSession {
 			o.turnsRun++
-			o.lastTurnAt = o.now()
 			o.previousUsage = meta.InputTokens <= 0 && o.lastInputTokens > 0
 			if meta.InputTokens > 0 {
 				o.cumulativeInputTokens += meta.InputTokens
@@ -842,11 +874,7 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	if shouldDropSession && stillCurrent {
 		o.resetSessionStateLocked()
 		o.sessionDriver = lastDriver
-		if isDeadline {
-			o.nextRotationReason = "timeout"
-		} else {
-			o.nextRotationReason = "dirty"
-		}
+		o.nextRotationReason = "error_recovery"
 	}
 	if isFinal {
 		patchMu.Lock()
@@ -881,14 +909,13 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	})
 }
 
-func (o *Orchestrator) buildSessionInit(sessionID string) SessionInit {
-	in := o.promptInput
+func buildSessionInit(sessionID string, in PromptInput) SessionInit {
 	return SessionInit{
 		SessionID:             sessionID,
 		BaseInstructions:      BaseInstructions(),
-		DeveloperInstructions: DeveloperInstructions(in),
+		DeveloperInstructions: DeveloperInstructions(PromptInput{UserInstructions: in.UserInstructions}),
 		Tools:                 DefaultTools(),
-		VocabTerms:            o.promptInput.VocabWords,
+		VocabTerms:            in.VocabWords,
 	}
 }
 
