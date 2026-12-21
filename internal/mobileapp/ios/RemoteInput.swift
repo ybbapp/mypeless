@@ -1280,6 +1280,7 @@ private final class HostVoiceBridge {
     private static let startNotification = ("mypeless.ime.voice.start" + channelSuffix) as CFString
     private static let stopNotification = ("mypeless.ime.voice.stop" + channelSuffix) as CFString
     private static let cancelNotification = ("mypeless.ime.voice.cancel" + channelSuffix) as CFString
+    private static let skipPolishNotification = ("mypeless.ime.voice.skipPolish" + channelSuffix) as CFString
     private static let stateNotification = ("mypeless.ime.voice.state" + channelSuffix) as CFString
 
     private static let armedAccount = "voiceArmed"
@@ -1314,6 +1315,9 @@ private final class HostVoiceBridge {
     private var isForegroundAutoStart = false
     private var recordStartedAt = Date()
     private var liveText = ""
+    private var currentRawText = ""
+    private var currentAIModel = ""
+    private var currentPolishedDraft = ""
     private var previewBytesSent = 0
     private var lastPreviewAt = Date.distantPast
     private var previewTask: IMERouteTask?
@@ -1367,7 +1371,7 @@ private final class HostVoiceBridge {
         observing = true
         let center = CFNotificationCenterGetDarwinNotifyCenter()
         let observer = Unmanaged.passUnretained(self).toOpaque()
-        for event in [Self.startNotification, Self.stopNotification, Self.cancelNotification] {
+        for event in [Self.startNotification, Self.stopNotification, Self.cancelNotification, Self.skipPolishNotification] {
             CFNotificationCenterAddObserver(center, observer, { _, obs, name, _, _ in
                 guard let obs, let name else { return }
                 let bridge = Unmanaged<HostVoiceBridge>.fromOpaque(obs).takeUnretainedValue()
@@ -1453,6 +1457,9 @@ private final class HostVoiceBridge {
         activeContext = ""
         isForegroundAutoStart = false
         liveText = ""
+        currentRawText = ""
+        currentAIModel = ""
+        currentPolishedDraft = ""
         audioLock.withLock {
             recordingFlag = false
             pcmBuffer.removeAll(keepingCapacity: false)
@@ -1666,6 +1673,10 @@ private final class HostVoiceBridge {
                     guard self.activeSessionID != nil,
                           sid.isEmpty || sid == self.activeSessionID else { return }
                     self.stopSession(sendToCompute: false)
+                } else if rawName == (Self.skipPolishNotification as String) {
+                    guard self.activeSessionID != nil,
+                          sid.isEmpty || sid == self.activeSessionID else { return }
+                    self.skipPolishSession()
                 }
             }
         }
@@ -1706,6 +1717,9 @@ private final class HostVoiceBridge {
         isForegroundAutoStart = foregroundAutoStart
         recordStartedAt = Date()
         liveText = ""
+        currentRawText = ""
+        currentAIModel = ""
+        currentPolishedDraft = ""
         previewBytesSent = 0
         lastPreviewAt = Date()
 
@@ -1790,6 +1804,9 @@ private final class HostVoiceBridge {
             activeContext = ""
             isForegroundAutoStart = false
             liveText = ""
+            currentRawText = ""
+            currentAIModel = ""
+            currentPolishedDraft = ""
             publishVoiceState(sessionID: sid, phase: "cancelled", rms: 0, text: "", final: false,
                               error: "", context: context)
             refreshCardUI()
@@ -1800,6 +1817,9 @@ private final class HostVoiceBridge {
             activeSessionID = nil
             activeConfig = nil
             isForegroundAutoStart = false
+            currentRawText = ""
+            currentAIModel = ""
+            currentPolishedDraft = ""
             publishVoiceState(sessionID: sid, phase: "error", rms: 0, text: "", final: false,
                               error: "未收到声音，请重试", context: context)
             refreshCardUI()
@@ -1809,45 +1829,86 @@ private final class HostVoiceBridge {
         guard let config else {
             activeSessionID = nil
             isForegroundAutoStart = false
+            currentRawText = ""
+            currentAIModel = ""
+            currentPolishedDraft = ""
             publishVoiceState(sessionID: sid, phase: "error", rms: 0, text: "", final: false,
                               error: "未连接电脑，请检查配对状态", context: context)
             refreshCardUI()
             return
         }
 
-        publishVoiceState(sessionID: sid, phase: "processing", rms: 0, text: liveText, final: false,
-                          error: "", context: context)
+        currentRawText = liveText
+        currentAIModel = ""
+        currentPolishedDraft = ""
+        publishVoiceState(sessionID: sid, phase: "transcribing", rms: 0, text: liveText, final: false,
+                          error: "", context: context, rawText: liveText, aiModel: "", polished: false)
         refreshCardUI(overrideSubtitle: "电脑正在转写与润色…")
 
-        var draft = ""
         var lastDeltaPublish = Date.distantPast
-        submitTask = IMECompute().send(config, audio: audioData, delta: { [weak self] chunk in
+        submitTask = IMECompute().sendStream(config, audio: audioData, onEvent: { [weak self] event in
             guard let self, self.activeSessionID == sid else { return }
-            draft += chunk
-            let nowDate = Date()
-            if nowDate.timeIntervalSince(lastDeltaPublish) >= 0.14 {
-                lastDeltaPublish = nowDate
-                self.publishVoiceState(sessionID: sid, phase: "processing", rms: 0, text: draft,
-                                       final: false, error: "", context: context)
+            switch event {
+            case .phase(let name, let rawText, let aiModel):
+                if let rawText, !rawText.isEmpty {
+                    self.currentRawText = rawText
+                }
+                if let aiModel, !aiModel.isEmpty {
+                    self.currentAIModel = aiModel
+                }
+                if name == "transcribing" {
+                    let display = self.currentRawText.isEmpty ? self.liveText : self.currentRawText
+                    self.publishVoiceState(sessionID: sid, phase: "transcribing", rms: 0, text: display,
+                                           final: false, error: "", context: context,
+                                           rawText: self.currentRawText, aiModel: self.currentAIModel, polished: false)
+                    self.refreshCardUI(overrideSubtitle: "语音转写完成，准备润色…")
+                } else if name == "polishing" {
+                    let display = self.currentPolishedDraft.isEmpty ? self.currentRawText : self.currentPolishedDraft
+                    self.publishVoiceState(sessionID: sid, phase: "polishing", rms: 0, text: display,
+                                           final: false, error: "", context: context,
+                                           rawText: self.currentRawText, aiModel: self.currentAIModel, polished: false)
+                    let modelTip = self.currentAIModel.isEmpty ? "AI 正在润色…" : "✦ \(self.currentAIModel) 正在润色…"
+                    self.refreshCardUI(overrideSubtitle: modelTip)
+                }
+            case .delta(let chunk):
+                let wasEmpty = self.currentPolishedDraft.isEmpty
+                self.currentPolishedDraft += chunk
+                let nowDate = Date()
+                if wasEmpty || nowDate.timeIntervalSince(lastDeltaPublish) >= 0.10 {
+                    lastDeltaPublish = nowDate
+                    self.publishVoiceState(sessionID: sid, phase: "polishing", rms: 0, text: self.currentPolishedDraft,
+                                           final: false, error: "", context: context,
+                                           rawText: self.currentRawText, aiModel: self.currentAIModel, polished: false)
+                }
             }
         }, done: { [weak self] result in
             guard let self, self.activeSessionID == sid else { return }
+            let fallbackRaw = self.currentRawText.isEmpty ? self.liveText : self.currentRawText
+            let fallbackModel = self.currentAIModel
             self.submitTask = nil
             self.activeSessionID = nil
             self.activeConfig = nil
             self.activeContext = ""
             self.isForegroundAutoStart = false
             self.liveText = ""
-            guard let result, !result.isEmpty else {
+            self.currentRawText = ""
+            self.currentAIModel = ""
+            self.currentPolishedDraft = ""
+            guard let result, !result.text.isEmpty else {
                 self.publishVoiceState(sessionID: sid, phase: "error", rms: 0, text: "", final: false,
                                        error: "请检查电脑连接", context: context)
                 self.refreshCardUI(overrideSubtitle: "转写失败，请检查电脑连接后重试")
                 return
             }
+            let rawText = result.rawText ?? fallbackRaw
+            let aiModel = result.aiModel ?? fallbackModel
             if foreground {
                 self.storeQueue.async {
                     try? IMEStore.save([
-                        "value": result,
+                        "value": result.text,
+                        "rawText": rawText,
+                        "aiModel": aiModel,
+                        "polished": result.polished,
                         "context": context,
                         "time": Date().timeIntervalSince1970
                     ], account: "result")
@@ -1859,11 +1920,58 @@ private final class HostVoiceBridge {
                 }
                 self.refreshCardUI(overrideSubtitle: "已写回 · 点击左上角返回原应用，后续可免跳转说话")
             } else {
-                self.publishVoiceState(sessionID: sid, phase: "done", rms: 0, text: result, final: true,
-                                       error: "", context: context)
+                self.publishVoiceState(sessionID: sid, phase: "done", rms: 0, text: result.text, final: true,
+                                       error: "", context: context, rawText: rawText, aiModel: aiModel, polished: result.polished)
                 self.refreshCardUI()
             }
         })
+    }
+
+    private func skipPolishSession() {
+        guard let sid = activeSessionID else { return }
+        let raw = currentRawText.isEmpty ? liveText : currentRawText
+        let model = currentAIModel
+        let context = activeContext
+        let foreground = isForegroundAutoStart
+        stopTelemetryAndLimits()
+        previewTask?.cancel(); previewTask = nil
+        submitTask?.cancel(); submitTask = nil
+        activeSessionID = nil
+        activeConfig = nil
+        activeContext = ""
+        isForegroundAutoStart = false
+        liveText = ""
+        currentRawText = ""
+        currentAIModel = ""
+        currentPolishedDraft = ""
+        guard !raw.isEmpty else {
+            publishVoiceState(sessionID: sid, phase: "cancelled", rms: 0, text: "", final: false,
+                              error: "", context: context)
+            refreshCardUI()
+            return
+        }
+        if foreground {
+            storeQueue.async {
+                try? IMEStore.save([
+                    "value": raw,
+                    "rawText": raw,
+                    "aiModel": model,
+                    "polished": false,
+                    "context": context,
+                    "time": Date().timeIntervalSince1970
+                ], account: "result")
+                CFNotificationCenterPostNotification(
+                    CFNotificationCenterGetDarwinNotifyCenter(),
+                    CFNotificationName(IMEStore.resultNotification),
+                    nil, nil, true
+                )
+            }
+            refreshCardUI(overrideSubtitle: "已跳过润色并写回原稿")
+        } else {
+            publishVoiceState(sessionID: sid, phase: "done", rms: 0, text: raw, final: true,
+                              error: "", context: context, rawText: raw, aiModel: model, polished: false)
+            refreshCardUI()
+        }
     }
 
     private func stopTelemetryAndLimits() {
@@ -1893,7 +2001,8 @@ private final class HostVoiceBridge {
     }
 
     private func publishVoiceState(sessionID: String, phase: String, rms: Double, text: String,
-                                   final: Bool, error: String, context: String) {
+                                   final: Bool, error: String, context: String,
+                                   rawText: String = "", aiModel: String = "", polished: Bool = false) {
         stateSeq &+= 1
         let seq = stateSeq
         let elapsed = isRecording ? max(0, Date().timeIntervalSince(recordStartedAt)) : 0
@@ -1902,6 +2011,9 @@ private final class HostVoiceBridge {
             "phase": phase,
             "rms": rms,
             "text": text,
+            "rawText": rawText,
+            "aiModel": aiModel,
+            "polished": polished,
             "final": final,
             "error": error,
             "context": context,

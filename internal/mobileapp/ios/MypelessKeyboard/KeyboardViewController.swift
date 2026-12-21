@@ -377,6 +377,7 @@ final class KeyboardViewController: UIInputViewController {
     private var buffered: Data?
     private var reachedLimit = false
     private var pending: String?
+    private var pendingMeta: (rawText: String?, aiModel: String?, polished: Bool)?
     private var fallback = false
     private var needsVoiceArm = false
     private var hostVoiceArmed = false
@@ -403,6 +404,16 @@ final class KeyboardViewController: UIInputViewController {
     private var previewNeedsBottom = false
     private var attention = false
 
+    // Scheme B inline voice caption state (markedText + pop queue + post-polish revert)
+    private var voicePopQueue = VoicePopQueue()
+    private var voicePopTimer: Timer?
+    private var inlineTracker = InlineVoiceEditTracker()
+    private var voiceMarkedActive: Bool { inlineTracker.markedActive }
+    private var lastVoiceMarkedText: String { inlineTracker.lastMarkedText }
+    private var revertToRawState: RevertToRawState?
+    private var revertExpiryTimer: Timer?
+    private var textPolishActive = false
+
     // Unified v3 UI structure
     private let topStrip = TopStripView()
     private let body = UIView()
@@ -417,7 +428,7 @@ final class KeyboardViewController: UIInputViewController {
     // Voice panel UI (inside body)
     private let previewCard = UIView(), preview = TranscriptView()
     private let actions = UIStackView(), voicePanel = UIStackView()
-    private let discard = Key(), insert = Key()
+    private let discard = Key(), copyRecovery = Key(), insert = Key()
     private let voice = VoiceKey(), guide = Key()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private var gradient: CAGradientLayer { voice.gradient }
@@ -528,7 +539,10 @@ final class KeyboardViewController: UIInputViewController {
         grid.controller = self
         grid.popupOverlay = popupOverlay
         grid.send = { [weak self] event in self?.handle(event) }
-        grid.onCharacterTyped = { [weak self] in self?.dismissClipboardOnTyping() }
+        grid.onCharacterTyped = { [weak self] in
+            self?.dismissClipboardOnTyping()
+            self?.dismissRevertToRaw()
+        }
         grid.onDoubleSpacePeriod = { [weak self] in self?.insertDoubleSpacePeriod() }
         grid.onTrackpadChanged = { [weak self] active in self?.handleTrackpadChanged(active) }
         grid.onMoveCursor = { [weak self] dir in self?.moveCursor(by: dir) ?? false }
@@ -540,6 +554,9 @@ final class KeyboardViewController: UIInputViewController {
         topStrip.onPolish = { [weak self] in self?.polish() }
         topStrip.onExitVoice = { [weak self] in self?.reject() }
         topStrip.onToggleVoiceHosts = { [weak self] in self?.toggleDrawerInVoice() }
+        topStrip.onSkipPolish = { [weak self] in self?.skipPolish() }
+        topStrip.onRevertToRaw = { [weak self] in self?.applyRevertToRaw() }
+        topStrip.onDismissRevertToRaw = { [weak self] in self?.dismissRevertToRaw() }
         topStrip.onPasteClipboard = { [weak self] in self?.pasteFromTopStrip() }
         topStrip.onPasteClipboardLink = { [weak self] in self?.pasteLinkFromTopStrip() }
         topStrip.onDismissClipboard = { [weak self] in self?.dismissClipboard() }
@@ -706,6 +723,23 @@ final class KeyboardViewController: UIInputViewController {
         discard.accessibilityLabel = "放弃"
         discard.addTarget(self, action: #selector(reject), for: .touchUpInside)
 
+        copyRecovery.setImage(UIImage(systemName: "doc.on.doc",
+                                      withConfiguration: UIImage.SymbolConfiguration(pointSize: 13.5, weight: .semibold)),
+                              for: .normal)
+        copyRecovery.setTitle(" 复制", for: .normal)
+        copyRecovery.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        copyRecovery.setTitleColor(Palette.primary, for: .normal)
+        copyRecovery.tintColor = Palette.primary
+        copyRecovery.normalFill = Palette.surface
+        copyRecovery.pressedFill = Palette.pressed
+        copyRecovery.backgroundColor = Palette.surface
+        copyRecovery.layer.cornerRadius = 16
+        copyRecovery.layer.cornerCurve = .continuous
+        copyRecovery.isTool = true
+        copyRecovery.isHidden = true
+        copyRecovery.accessibilityLabel = "复制识别内容"
+        copyRecovery.addTarget(self, action: #selector(copyPendingText), for: .touchUpInside)
+
         voice.layer.cornerRadius = 16
         voice.layer.cornerCurve = .continuous
         voice.layer.shadowRadius = 14
@@ -753,6 +787,7 @@ final class KeyboardViewController: UIInputViewController {
         actions.alignment = .fill
         actions.spacing = 8
         actions.addArrangedSubview(discard)
+        actions.addArrangedSubview(copyRecovery)
         actions.addArrangedSubview(guide)
         actions.addArrangedSubview(voice)
         actions.addArrangedSubview(insert)
@@ -769,6 +804,7 @@ final class KeyboardViewController: UIInputViewController {
             actions.heightAnchor.constraint(equalToConstant: 52),
             previewMinimum,
             discard.widthAnchor.constraint(equalToConstant: 72),
+            copyRecovery.widthAnchor.constraint(equalToConstant: 76),
             preview.leadingAnchor.constraint(equalTo: previewCard.leadingAnchor, constant: 2),
             preview.trailingAnchor.constraint(equalTo: previewCard.trailingAnchor, constant: -2),
             preview.topAnchor.constraint(equalTo: previewCard.topAnchor, constant: 1),
@@ -780,7 +816,9 @@ final class KeyboardViewController: UIInputViewController {
         ])
         discard.setContentHuggingPriority(.required, for: .horizontal)
         discard.setContentCompressionResistancePriority(.required, for: .horizontal)
-        insert.setContentHuggingPriority(.required, for: .horizontal)
+        copyRecovery.setContentHuggingPriority(.required, for: .horizontal)
+        copyRecovery.setContentCompressionResistancePriority(.required, for: .horizontal)
+        insert.setContentHuggingPriority(.defaultLow, for: .horizontal)
         insert.setContentCompressionResistancePriority(.required, for: .horizontal)
         voice.setContentHuggingPriority(.defaultLow, for: .horizontal)
         voice.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -875,8 +913,14 @@ final class KeyboardViewController: UIInputViewController {
         fetchingHostVoiceState = false
         hostVoiceStateQueued = false
         submission?.cancel(); submission = nil
+        voicePopTimer?.invalidate(); voicePopTimer = nil
+        voicePopQueue.reset()
+        inlineTracker.reset()
+        dismissRevertToRaw(syncStrip: false)
         buffered = nil
         pending = nil
+        pendingMeta = nil
+        textPolishActive = false
         drawerOpen = false
         candidateExpanded = false
         closeCapture()
@@ -1171,6 +1215,31 @@ final class KeyboardViewController: UIInputViewController {
         return Data(SHA256.hash(data: data)).base64EncodedString()
     }
 
+    // Always-present document + cursor fingerprint for voice inline tracking (works in empty fields too).
+    private func voiceFingerprint(beforeOverride: String?? = nil) -> String {
+        let proxy = textDocumentProxy
+        let before = (beforeOverride ?? proxy.documentContextBeforeInput) ?? ""
+        let after = proxy.documentContextAfterInput ?? ""
+        let selected = proxy.selectedText ?? ""
+        let data = (try? JSONEncoder().encode([proxy.documentIdentifier.uuidString, before, after, selected])) ?? Data()
+        return Data(SHA256.hash(data: data)).base64EncodedString()
+    }
+
+    private func matchesVoiceOrigin() -> Bool {
+        guard let origin else { return false }
+        if voiceFingerprint() == origin || fingerprint == origin { return true }
+        guard inlineTracker.markedActive else { return false }
+        let proxy = textDocumentProxy
+        guard let before = proxy.documentContextBeforeInput else { return false }
+        for candidate in [inlineTracker.lastMarkedText, inlineTracker.previousMarkedText] where !candidate.isEmpty {
+            guard before.hasSuffix(candidate) else { continue }
+            let stripped = String(before.dropLast(candidate.count))
+            if voiceFingerprint(beforeOverride: .some(stripped)) == origin { return true }
+            if stripped.isEmpty, voiceFingerprint(beforeOverride: .some(nil)) == origin { return true }
+        }
+        return false
+    }
+
     private func cancelDecodeWatchdog() {
         decodeWatchdog?.cancel()
         decodeWatchdog = nil
@@ -1407,6 +1476,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func handle(_ event: PinyinSession.Event) {
         guard visible, !showingVoice else { return }
+        dismissRevertToRaw(syncStrip: false)
         if event == .reset { resetTyping(); return }
         if !sameDocument {
             resetTyping(newField: true)
@@ -1569,12 +1639,57 @@ final class KeyboardViewController: UIInputViewController {
 
         let now = ProcessInfo.processInfo.systemUptime
         let latestProfile = InputFieldProfile(proxy: textDocumentProxy)
+
+        // Protect active inline voice dictation/polishing from host async selectionDidChange
+        // callbacks triggered by setMarkedText, and never wipe a new field on document switch.
+        if phase != .idle || voiceMarkedActive {
+            if !sameDocument {
+                dismissRevertToRaw(syncStrip: false)
+                inlineTracker.handleExternalChange(
+                    sameDocument: false,
+                    matchesOrigin: false,
+                    hasSelection: false,
+                    withinSelfEditWindow: false
+                )
+                rememberDocument()
+                applyFieldProfile(forceReset: true)
+                render()
+                return
+            }
+            if now <= selfEditUntil {
+                return
+            }
+            let wasEligible = inlineTracker.inlineEligible
+            inlineTracker.handleExternalChange(
+                sameDocument: true,
+                matchesOrigin: matchesVoiceOrigin(),
+                hasSelection: textDocumentProxy.selectedText?.isEmpty == false,
+                withinSelfEditWindow: false
+            )
+            if wasEligible && !inlineTracker.inlineEligible {
+                render()
+            }
+            return
+        }
+
+        if pending != nil {
+            if !sameDocument {
+                dismissRevertToRaw(syncStrip: false)
+                rememberDocument()
+                applyFieldProfile(forceReset: true)
+            }
+            render()
+            return
+        }
+
         if !sameDocument {
+            dismissRevertToRaw(syncStrip: false)
             if showingVoice { reject() }
             resetTyping(newField: true, clearProxyMarkedText: false)
             syncContextAssociation(allowDuringSelfEdit: true)
             scheduleDeferredClipboardProbe(appearGeneration: appearGeneration)
         } else if latestProfile != fieldProfile && !session.composing && queued.isEmpty {
+            dismissRevertToRaw(syncStrip: false)
             if showingVoice { reject() }
             resetTyping(newField: true, clearProxyMarkedText: false)
             syncContextAssociation(allowDuringSelfEdit: true)
@@ -1589,6 +1704,17 @@ final class KeyboardViewController: UIInputViewController {
                 !hasSelection && before.hasSuffix(lastMarkedText)
             if !stillOnMarkedText {
                 resetTyping(newField: false, clearProxyMarkedText: false)
+            }
+        }
+        if let revert = revertToRawState, now > selfEditUntil {
+            let stillValid = revert.resolveRevert(
+                currentDocumentID: textDocumentProxy.documentIdentifier,
+                beforeInput: textDocumentProxy.documentContextBeforeInput,
+                hasSelection: textDocumentProxy.selectedText?.isEmpty == false,
+                now: now
+            ) != nil
+            if !stillValid {
+                dismissRevertToRaw(syncStrip: false)
             }
         }
         guard phase == .idle, !showingVoice else { return }
@@ -1645,6 +1771,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func applyEnglishSuggestion(word: String, prefix: String?) {
         guard !session.enabled, !secure else { return }
+        dismissRevertToRaw(syncStrip: false)
         let proxy = textDocumentProxy
         if let prefix {
             guard EnglishSuggestions.wordPrefix(proxy) == prefix else {
@@ -1664,6 +1791,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func insertDoubleSpacePeriod() {
         guard visible, !secure, !session.enabled, !session.composing else { return }
+        dismissRevertToRaw(syncStrip: false)
         selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.14
         textDocumentProxy.deleteBackward()
         textDocumentProxy.insertText(". ")
@@ -1777,6 +1905,11 @@ final class KeyboardViewController: UIInputViewController {
         }
         if !session.enabled && topStrip.englishSuggestions.hasSuggestions && !drawerOpen {
             topStrip.setMode(.englishSuggestions)
+            return
+        }
+        if revertToRawState != nil && !drawerOpen {
+            topStrip.setRevertToRawVisible(true)
+            topStrip.setMode(.idle)
             return
         }
         if clipState != .none && !drawerOpen {
@@ -2041,6 +2174,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func insertCommonPhrase(_ text: String) {
         guard visible, !secure, !text.isEmpty else { return }
+        dismissRevertToRaw(syncStrip: false)
         if drawerOpen { setDrawerOpen(false) }
         if candidateExpanded { setCandidateExpanded(false) }
         if markedTextActive { clearMarkedText(commit: false) }
@@ -2056,6 +2190,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func insertPastedText(_ text: String) {
+        dismissRevertToRaw(syncStrip: false)
         if drawerOpen { setDrawerOpen(false) }
         if candidateExpanded { setCandidateExpanded(false) }
         if markedTextActive { clearMarkedText(commit: false) }
@@ -2477,6 +2612,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     @objc private func startVoice() {
+        dismissRevertToRaw(syncStrip: false)
         guard prepareVoice() else { return }
         showingVoice = true
         feedbackMessage = nil
@@ -2504,27 +2640,45 @@ final class KeyboardViewController: UIInputViewController {
 
         let label = (host ?? choice.map { hosts[$0] })?["hostName"] as? String
         let hostTitle = hosts.isEmpty ? "Mypeless" : (choice == nil ? (label ?? "自动") : (label ?? "电脑"))
-        let statusText = pending != nil ? "待插入" : (message ?? statusTitle(recording: recording, needsGuide: needsGuide))
+
+        let isPolishing = phase == .processing && voicePopQueue.stage == .polishing
+        let showSkipPolish = isPolishing && !textPolishActive && voicePopQueue.canSkipPolish
+        let statusText: String
+        let showSparkLead: Bool
+        if pending != nil {
+            statusText = "待插入"
+            showSparkLead = false
+        } else if isPolishing {
+            let badge = VoicePopQueue.formatModelBadge(voicePopQueue.aiModel, maxCols: showSkipPolish ? 16 : 22)
+            statusText = badge.isEmpty ? "✦ AI 润色中" : badge
+            showSparkLead = true
+        } else {
+            statusText = message ?? statusTitle(recording: recording, needsGuide: needsGuide)
+            showSparkLead = false
+        }
         let dotColor = attention || (host == nil && phase == .idle) ? Palette.amber : accent
         topStrip.updateVoiceBar(
             dotColor: dotColor,
             status: statusText,
             statusColor: attention ? Palette.warning : Palette.primary,
             hostTitle: hostTitle,
-            showHostButton: !hosts.isEmpty && phase == .idle
+            showHostButton: !hosts.isEmpty && phase == .idle && pending == nil,
+            showSkipPolish: showSkipPolish,
+            showSparkLead: showSparkLead
         )
         updateStatusDot()
         topStrip.setVoiceEnabled(!secure)
         topStrip.setVoiceArmed(hostVoiceArmed && hasFullAccess && !secure)
         syncTopStripMode()
 
+        let isRecoveryBar = pending != nil
         let guideIconName = needsVoiceArm ? "waveform.circle.fill" : (fallback ? "mic.fill" : hasFullAccess ? "desktopcomputer" : "lock.fill")
         let guideTitle = needsVoiceArm ? "  激活后台语音" : "  打开主 App"
         guide.setImage(UIImage(systemName: guideIconName), for: .normal)
         guide.setTitle(guideTitle, for: .normal)
         guide.accessibilityLabel = !hasFullAccess ? "打开主 App，键盘需完全访问" : hosts.isEmpty ? "打开主 App 配对电脑" : needsVoiceArm ? "前往主 App 激活后台语音通道" : "打开主 App 录音"
-        guide.isHidden = !needsGuide
-        voice.isHidden = needsGuide
+        guide.isHidden = !needsGuide || isRecoveryBar
+        voice.isHidden = needsGuide || isRecoveryBar
         wave.isHidden = !recording || (hostBridgeSessionID == nil && sharedID == nil)
         if !recording { heights.forEach { $0.constant = 5 } }
         updatePolish()
@@ -2532,9 +2686,11 @@ final class KeyboardViewController: UIInputViewController {
         voice.alpha = pending == nil || recording ? 1 : 0.45
         guide.isEnabled = pending == nil
         refreshLayers()
-        insert.isHidden = pending == nil
+        insert.isHidden = !isRecoveryBar
         insert.isEnabled = textDocumentProxy.selectedText?.isEmpty != false
-        discard.isHidden = pending == nil && phase == .idle
+        copyRecovery.isHidden = !isRecoveryBar
+        copyRecovery.isEnabled = isRecoveryBar
+        discard.isHidden = !isRecoveryBar && phase == .idle
         discard.setTitle(phase == .idle ? " 放弃" : " 取消", for: .normal)
         discard.accessibilityLabel = phase == .idle ? "放弃" : "取消"
         let interrupted = recording && hostBridgeSessionID == nil && sharedID == nil && !audio.isEmpty
@@ -2554,9 +2710,21 @@ final class KeyboardViewController: UIInputViewController {
     private func statusTitle(recording: Bool, needsGuide: Bool) -> String {
         if needsVoiceArm && phase == .idle { return "需激活后台语音" }
         if needsGuide { return "需要设置" }
-        if recording { return "录音中 · " + (sharedID != nil ? "共享" : "后台麦") }
+        if recording {
+            let elapsed = max(0, Int(Date().timeIntervalSince(started)))
+            let clock = String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
+            return (sharedID != nil ? "共享 · " : "后台麦 · ") + clock
+        }
         if phase == .opening { return "正在连接" }
-        if phase == .processing { return buffered == nil ? "正在处理" : "等待连接" }
+        if phase == .processing {
+            if buffered != nil { return "等待连接" }
+            if voicePopQueue.stage == .transcribing { return "语音转写中…" }
+            if voicePopQueue.stage == .polishing {
+                let badge = VoicePopQueue.formatModelBadge(voicePopQueue.aiModel, maxCols: voicePopQueue.canSkipPolish ? 16 : 22)
+                return badge.isEmpty ? "✦ AI 润色中" : badge
+            }
+            return "正在处理"
+        }
         guard let route else { return discovery != nil ? "探测中…" : "离线" }
         return route.ai == nil ? "AI 状态未知" : route.ai == true ? "已就绪 · AI" : "就绪 · 未配置 AI"
     }
@@ -2570,8 +2738,28 @@ final class KeyboardViewController: UIInputViewController {
             setPreview(textDocumentProxy.selectedText?.isEmpty == false ? "请先取消选区，再点插入。\n" + pending : pending, tone: .final)
             return
         }
-        if !liveText.isEmpty, phase != .idle {
-            setPreview(liveText, tone: phase == .recording ? .live : .preview)
+        // When Scheme B inline markedText is actively streaming into the host input box,
+        // keep the keyboard voice card clean and non-duplicative.
+        if !textPolishActive, (phase == .recording || phase == .processing), inlineTracker.inlineEligible {
+            let hasDisplayed = !voicePopQueue.displayedText.isEmpty || inlineTracker.markedActive
+            if phase == .processing {
+                if voicePopQueue.stage == .polishing {
+                    let tip = hasDisplayed ? "正在输入框内实时润色…" : "AI 正在润色…"
+                    setPreview(tip, tone: .placeholder)
+                } else {
+                    let tip = hasDisplayed ? "正在补全识别原稿…" : "电脑正在转写…"
+                    setPreview(tip, tone: .placeholder)
+                }
+                return
+            }
+            if phase == .recording && hasDisplayed {
+                setPreview("正在输入框内实时出字…", tone: .placeholder)
+                return
+            }
+        }
+        let activeDisplay = !voicePopQueue.displayedText.isEmpty ? voicePopQueue.displayedText : liveText
+        if !activeDisplay.isEmpty, phase != .idle {
+            setPreview(activeDisplay, tone: phase == .recording ? .live : .preview)
             return
         }
         if let message, !waiting, phase == .idle {
@@ -2585,13 +2773,12 @@ final class KeyboardViewController: UIInputViewController {
                         : "当前麦克风暂不可用，可轻点下方按钮前往主 App 激活后台语音。", tone: .placeholder)
             return
         }
-        if recording, liveText.isEmpty, let message, !Self.isClock(message) {
+        if recording, activeDisplay.isEmpty, let message, !Self.isClock(message) {
             setPreview(message, tone: .feedback)
             return
         }
         if recording {
-            setPreview(liveText.isEmpty ? "正在聆听，请开始说话…" : liveText,
-                       tone: liveText.isEmpty ? .placeholder : .live)
+            setPreview("正在聆听，请开始说话…", tone: .placeholder)
             return
         }
         if phase == .opening {
@@ -2646,7 +2833,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private static func isClock(_ message: String) -> Bool {
-        ["共享音频", "缓存中 · ", "录音中 · ", "共享 · "].contains(where: message.hasPrefix) || (message.count == 5 && message.dropFirst(2).first == ":")
+        ["共享音频", "缓存中 · ", "录音中 · ", "共享 · ", "后台麦 · "].contains(where: message.hasPrefix) || (message.count == 5 && message.dropFirst(2).first == ":")
     }
 
     private func scrollPreviewToBottom() {
@@ -2687,7 +2874,7 @@ final class KeyboardViewController: UIInputViewController {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        for item in [previewCard, guide, discard] {
+        for item in [previewCard, guide, discard, copyRecovery] {
             var border = Palette.border
             if item === guide { border = guideColor.withAlphaComponent(0.55) }
             if item === previewCard {
@@ -2733,7 +2920,11 @@ final class KeyboardViewController: UIInputViewController {
                       !self.secure, !self.session.composing, self.queued.isEmpty,
                       self.view.window != nil, self.phase == .idle, self.pending == nil else { return }
                 if let text = item?["value"] as? String {
-                    self.deliver(text, context: item?["context"] as? String)
+                    let rawText = (item?["rawText"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                    let aiModel = (item?["aiModel"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                    let polished = item?["polished"] as? Bool ?? false
+                    self.deliver(text, context: item?["context"] as? String,
+                                 rawText: rawText, aiModel: aiModel, polished: polished)
                 } else if shouldRetry {
                     self.receive()
                 }
@@ -2741,19 +2932,248 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    private func deliver(_ text: String, context: String?) {
+    // MARK: - Scheme B Inline Voice Pop Queue, Atomic Delivery, Skip Polish & Revert-to-Raw
+
+    private func beginInlineVoiceSession() {
+        voicePopTimer?.invalidate(); voicePopTimer = nil
+        let now = ProcessInfo.processInfo.systemUptime
+        voicePopQueue.beginListening(now: now)
+        inlineTracker.beginSession(
+            originFingerprint: origin,
+            originDocumentID: textDocumentProxy.documentIdentifier,
+            isSecure: secure,
+            hasSelection: textDocumentProxy.selectedText?.isEmpty == false
+        )
+    }
+
+    private func executeProxyActions(_ actions: [InlineVoiceProxyAction]) {
+        guard !actions.isEmpty else { return }
+        selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.35
+        for action in actions {
+            switch action {
+            case .setMarkedText(let text):
+                let len = (text as NSString).length
+                textDocumentProxy.setMarkedText(text, selectedRange: NSRange(location: len, length: 0))
+            case .clearMarkedText:
+                textDocumentProxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
+                textDocumentProxy.unmarkText()
+            case .insertText(let text):
+                textDocumentProxy.insertText(text)
+            }
+        }
+    }
+
+    private func applyInlineMarkedTextIfEligible(_ displayed: String) {
+        guard !textPolishActive else { return }
+        let action = inlineTracker.updateInlinePreview(
+            displayed,
+            isSecure: secure,
+            currentDocumentID: textDocumentProxy.documentIdentifier,
+            matchesOrigin: matchesVoiceOrigin(),
+            hasSelection: textDocumentProxy.selectedText?.isEmpty == false
+        )
+        if let action {
+            executeProxyActions([action])
+        }
+    }
+
+    private func driveVoicePopStep() {
+        voicePopTimer?.invalidate(); voicePopTimer = nil
+        let now = ProcessInfo.processInfo.systemUptime
+        let step = voicePopQueue.step(now: now)
+        let displayed = voicePopQueue.displayedText
+        liveText = displayed
+        if !textPolishActive {
+            applyInlineMarkedTextIfEligible(displayed)
+        }
+        if step.changed || !displayed.isEmpty {
+            updatePreview(feedbackMessage,
+                          recording: phase == .recording,
+                          waiting: phase == .processing || phase == .opening,
+                          needsGuide: false)
+        }
+        if let delay = step.nextDelay {
+            voicePopTimer = Timer.scheduledTimer(withTimeInterval: max(0.016, delay), repeats: false) { [weak self] _ in
+                self?.driveVoicePopStep()
+            }
+        }
+    }
+
+    private func armRevertToRaw(finalText: String, rawText: String?, aiModel: String?, polished: Bool) {
+        dismissRevertToRaw(syncStrip: false)
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let state = RevertToRawState.make(
+            finalText: finalText,
+            rawText: rawText,
+            polished: polished,
+            aiModel: aiModel,
+            documentID: textDocumentProxy.documentIdentifier,
+            now: now
+        ) else { return }
+        revertToRawState = state
+        topStrip.setRevertToRawVisible(true)
+        revertExpiryTimer = Timer.scheduledTimer(withTimeInterval: RevertToRawState.displayDuration, repeats: false) { [weak self] _ in
+            self?.dismissRevertToRaw()
+        }
+    }
+
+    private func dismissRevertToRaw(syncStrip: Bool = true) {
+        revertExpiryTimer?.invalidate(); revertExpiryTimer = nil
+        let hadState = revertToRawState != nil
+        revertToRawState = nil
+        topStrip.setRevertToRawVisible(false)
+        if syncStrip && hadState {
+            syncTopStripMode()
+        }
+    }
+
+    private func applyRevertToRaw() {
+        guard visible, !secure, phase == .idle, let state = revertToRawState else {
+            dismissRevertToRaw()
+            return
+        }
+        let resolved = state.resolveRevert(
+            currentDocumentID: textDocumentProxy.documentIdentifier,
+            beforeInput: textDocumentProxy.documentContextBeforeInput,
+            hasSelection: textDocumentProxy.selectedText?.isEmpty == false,
+            now: ProcessInfo.processInfo.systemUptime
+        )
+        dismissRevertToRaw(syncStrip: false)
+        if let resolved {
+            selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.35
+            for _ in 0..<resolved.deleteCount {
+                textDocumentProxy.deleteBackward()
+            }
+            textDocumentProxy.insertText(resolved.replacement)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            rememberDocument()
+        }
+        updatePolish()
+        syncTopStripMode()
+    }
+
+    private func skipPolish() {
+        guard phase == .processing, !textPolishActive,
+              let raw = voicePopQueue.skipPolish(), !raw.isEmpty else { return }
+        let model = voicePopQueue.aiModel
+        generation += 1
+        voicePopTimer?.invalidate(); voicePopTimer = nil
+        submission?.cancel(); submission = nil
+        hostProcessingTimeout?.invalidate(); hostProcessingTimeout = nil
+        if let sid = hostBridgeSessionID {
+            hostBridgeSessionID = nil
+            hostBridgeDeliveredSessionID = sid
+            let cmd: [String: Any] = [
+                "action": "skipPolish",
+                "sessionId": sid,
+                "time": Date().timeIntervalSince1970
+            ]
+            let skipNotif = HostVoiceBridgeSpec.skipPolishNotification(isBeta: Self.isBetaChannel) as CFString
+            storeQueue.async {
+                try? IMEStore.save(cmd, account: HostVoiceBridgeSpec.commandAccount)
+                CFNotificationCenterPostNotification(
+                    CFNotificationCenterGetDarwinNotifyCenter(),
+                    CFNotificationName(skipNotif),
+                    nil, nil, true
+                )
+            }
+        }
+        phase = .idle
+        finishVoiceDelivery(finalText: raw, rawText: raw, aiModel: model.isEmpty ? nil : model, polished: false)
+    }
+
+    private func closeVoicePanelAfterCommit(keepRevertState: Bool) {
+        generation += 1
+        expiry?.invalidate()
+        voicePopTimer?.invalidate(); voicePopTimer = nil
+        submission?.cancel(); submission = nil
+        buffered = nil
+        if phase != .idle { closeCapture() }
+        phase = .idle
+        liveText = ""
+        textPolishActive = false
+        voicePopQueue.reset()
+        inlineTracker.reset()
+        setDrawerOpen(false)
+        showingVoice = false
+        feedbackMessage = nil
+        fallback = false
+        needsVoiceArm = false
+        pending = nil
+        pendingMeta = nil
+        if !keepRevertState {
+            dismissRevertToRaw(syncStrip: false)
+        }
+        resetTyping()
+        if visible { retry?.invalidate(); refreshRoutes(); grid.refresh() }
+        render()
+    }
+
+    private func finishVoiceDelivery(finalText: String, rawText: String?, aiModel: String?, polished: Bool) {
+        voicePopTimer?.invalidate(); voicePopTimer = nil
         guard !secure, !session.composing else { return }
         cancelTyping()
         grid.suspend()
         setDrawerOpen(false)
-        pending = text
-        if let context, context == fingerprint, textDocumentProxy.selectedText?.isEmpty != false { accept() } else { render() }
+        voicePopQueue.finish(finalText: finalText, rawText: rawText, aiModel: aiModel)
+        let outcome = inlineTracker.commit(
+            finalText: finalText,
+            isSecure: secure,
+            currentDocumentID: textDocumentProxy.documentIdentifier,
+            matchesOrigin: matchesVoiceOrigin(),
+            hasSelection: textDocumentProxy.selectedText?.isEmpty == false
+        )
+        switch outcome {
+        case .committedInline(let actions):
+            executeProxyActions(actions)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            armRevertToRaw(finalText: finalText, rawText: rawText, aiModel: aiModel, polished: polished)
+            closeVoicePanelAfterCommit(keepRevertState: revertToRawState != nil)
+        case .fallbackRecoveryBar(let text):
+            pending = text
+            pendingMeta = (rawText, aiModel, polished)
+            showingVoice = true
+            phase = .idle
+            render()
+        }
+    }
+
+    private func deliver(_ text: String, context: String?,
+                         rawText: String? = nil, aiModel: String? = nil, polished: Bool = false) {
+        guard !secure, !session.composing else { return }
+        cancelTyping()
+        grid.suspend()
+        setDrawerOpen(false)
+        let sameContext = context != nil && (context == fingerprint || context == voiceFingerprint())
+        if sameContext, textDocumentProxy.selectedText?.isEmpty != false {
+            selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.35
+            textDocumentProxy.insertText(text)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            armRevertToRaw(finalText: text, rawText: rawText, aiModel: aiModel, polished: polished)
+            closeVoicePanelAfterCommit(keepRevertState: revertToRawState != nil)
+        } else {
+            pending = text
+            pendingMeta = (rawText, aiModel, polished)
+            render()
+        }
     }
 
     @objc private func accept() {
         guard !secure, phase == .idle, let pending, textDocumentProxy.selectedText?.isEmpty != false else { return }
-        selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.14
+        let meta = pendingMeta
+        selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.35
         textDocumentProxy.insertText(pending)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        armRevertToRaw(finalText: pending, rawText: meta?.rawText, aiModel: meta?.aiModel, polished: meta?.polished ?? false)
+        closeVoicePanelAfterCommit(keepRevertState: revertToRawState != nil)
+    }
+
+    @objc private func copyPendingText() {
+        guard let text = pending, !text.isEmpty else { return }
+        UIPasteboard.general.string = text
+        let count = UIPasteboard.general.changeCount
+        lastDismissedClipCount = count
+        lastProbedClipCount = count
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         reject()
     }
@@ -2761,26 +3181,42 @@ final class KeyboardViewController: UIInputViewController {
     @objc private func reject() {
         generation += 1
         expiry?.invalidate()
+        voicePopTimer?.invalidate(); voicePopTimer = nil
         submission?.cancel(); submission = nil
         buffered = nil
+        let clearActions = inlineTracker.cancel(
+            currentDocumentID: textDocumentProxy.documentIdentifier,
+            matchesOrigin: matchesVoiceOrigin(),
+            hasSelection: textDocumentProxy.selectedText?.isEmpty == false
+        )
+        executeProxyActions(clearActions)
+        voicePopQueue.reset()
         if phase != .idle { closeCapture() }
         phase = .idle
         liveText = ""
+        textPolishActive = false
         setDrawerOpen(false)
         showingVoice = false
         feedbackMessage = nil
         fallback = false
         needsVoiceArm = false
         pending = nil
+        pendingMeta = nil
+        dismissRevertToRaw(syncStrip: false)
         resetTyping()
         if visible { retry?.invalidate(); refreshRoutes(); grid.refresh() }
         render()
     }
 
-    private func applyTranscript(_ text: String, final: Bool) {
-        liveText = text
-        if final { deliver(text, context: origin) }
-        else { setPreview(text, tone: .live) }
+    private func applyTranscript(_ text: String, final: Bool,
+                                 rawText: String? = nil, aiModel: String? = nil, polished: Bool = false) {
+        if final {
+            finishVoiceDelivery(finalText: text, rawText: rawText, aiModel: aiModel, polished: polished)
+            return
+        }
+        guard !text.isEmpty else { return }
+        voicePopQueue.updateLiveTranscript(text, now: ProcessInfo.processInfo.systemUptime)
+        driveVoicePopStep()
     }
 
     private func requestPreview() {
@@ -2799,6 +3235,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     @objc private func polish() {
+        dismissRevertToRaw(syncStrip: false)
         guard phase == .idle, pending == nil, route?.ai == true, hasFullAccess, prepareVoice() else { return }
         generation += 1
         guard let text = polishSource, !text.isEmpty, fingerprint != nil else {
@@ -2807,6 +3244,9 @@ final class KeyboardViewController: UIInputViewController {
         }
         liveText = ""
         origin = fingerprint
+        inlineTracker.reset()
+        voicePopQueue.reset()
+        textPolishActive = true
         submit(text: text)
     }
 
@@ -2814,46 +3254,95 @@ final class KeyboardViewController: UIInputViewController {
         guard let host, hasFullAccess else { fail("请检查完全访问权限"); return }
         generation += 1
         let current = generation, context = origin
+        let isTextPolish = text != nil
+        textPolishActive = isTextPolish
         phase = .processing
-        render(text == nil ? "电脑转写中…" : "AI 润色中…")
-        var draft = ""
-        let delta: (String) -> Void = { [weak self] chunk in
-            guard let self, self.generation == current, self.phase == .processing else { return }
-            draft += chunk
-            self.setPreview(draft, tone: .preview)
+        if isTextPolish {
+            voicePopQueue.enterPolishing(aiModel: nil, now: ProcessInfo.processInfo.systemUptime)
+            render("AI 润色中…")
+        } else {
+            voicePopQueue.enterTranscribing(rawText: nil, now: ProcessInfo.processInfo.systemUptime)
+            render()
         }
-        let complete: (String?) -> Void = { [weak self] result in
+        var polishDraft = ""
+        let handleEvent: (IMEStreamEvent) -> Void = { [weak self] event in
+            guard let self, self.generation == current, self.phase == .processing else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            switch event {
+            case .phase(let name, let rawText, let aiModel):
+                if isTextPolish {
+                    if name == "polishing" {
+                        self.voicePopQueue.enterPolishing(aiModel: aiModel, now: now)
+                        self.render()
+                    }
+                    return
+                }
+                if name == "transcribing" {
+                    self.voicePopQueue.enterTranscribing(rawText: rawText, now: now)
+                    self.driveVoicePopStep()
+                    self.render()
+                } else if name == "polishing" {
+                    self.voicePopQueue.enterPolishing(aiModel: aiModel, now: now)
+                    self.driveVoicePopStep()
+                    self.render()
+                }
+            case .delta(let chunk):
+                if isTextPolish {
+                    polishDraft += chunk
+                    self.setPreview(polishDraft, tone: .preview)
+                } else {
+                    self.voicePopQueue.appendPolishDelta(chunk, now: now)
+                    self.driveVoicePopStep()
+                    self.render()
+                }
+            }
+        }
+        let complete: (IMEStreamResult?) -> Void = { [weak self] result in
             guard let self, self.generation == current else { return }
             self.submission = nil
+            self.voicePopTimer?.invalidate(); self.voicePopTimer = nil
             self.phase = .idle
             self.retry?.invalidate()
             self.refreshRoutes()
             guard self.hasFullAccess, !self.secure else { self.reject(); return }
-            guard let result else { self.fail("请检查电脑连接"); return }
+            guard let result, !result.text.isEmpty else { self.fail("请检查电脑连接"); return }
             if let text {
                 guard let context, context == self.fingerprint, text == self.polishSource else {
                     self.fail("光标已变，未替换")
                     return
                 }
                 let proxy = self.textDocumentProxy
-                self.selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.18
+                self.selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.25
                 if proxy.selectedText?.isEmpty != false {
                     for _ in text { proxy.deleteBackward() }
                 }
-                proxy.insertText(result)
-                self.reject()
-            } else { self.applyTranscript(result, final: true) }
+                proxy.insertText(result.text)
+                self.armRevertToRaw(finalText: result.text, rawText: text, aiModel: result.aiModel, polished: result.text != text)
+                self.closeVoicePanelAfterCommit(keepRevertState: self.revertToRawState != nil)
+            } else {
+                let raw = result.rawText ?? (self.voicePopQueue.rawText.isEmpty ? nil : self.voicePopQueue.rawText)
+                let model = result.aiModel ?? (self.voicePopQueue.aiModel.isEmpty ? nil : self.voicePopQueue.aiModel)
+                self.finishVoiceDelivery(finalText: result.text, rawText: raw, aiModel: model, polished: result.polished)
+            }
         }
         if let shared {
-            submission = IMECompute().shared(host, "stop", id: shared, delta: delta) { response in
-                guard let text = response?["text"] as? String, !text.isEmpty else { complete(nil); return }
-                complete(text)
-            }
-        } else { submission = IMECompute().send(host, text: text, audio: pcm, delta: delta, done: complete) }
+            submission = IMECompute().sharedStream(host, "stop", id: shared, onEvent: handleEvent, done: complete)
+        } else {
+            submission = IMECompute().sendStream(host, text: text, audio: pcm, onEvent: handleEvent, done: complete)
+        }
     }
 
     private func fail(_ reason: String) {
         UINotificationFeedbackGenerator().notificationOccurred(.error)
+        voicePopTimer?.invalidate(); voicePopTimer = nil
+        let clearActions = inlineTracker.cancel(
+            currentDocumentID: textDocumentProxy.documentIdentifier,
+            matchesOrigin: matchesVoiceOrigin(),
+            hasSelection: textDocumentProxy.selectedText?.isEmpty == false
+        )
+        executeProxyActions(clearActions)
+        voicePopQueue.reset()
+        textPolishActive = false
         phase = .idle
         showingVoice = true
         feedbackMessage = reason
@@ -3000,11 +3489,14 @@ final class KeyboardViewController: UIInputViewController {
         }
         guard phase == .idle, pending == nil else { return }
         setDrawerOpen(false)
+        dismissRevertToRaw(syncStrip: false)
         generation += 1
-        origin = fingerprint
+        origin = voiceFingerprint()
         liveText = ""
+        textPolishActive = false
         reachedLimit = false
         previewBytes = 0
+        beginInlineVoiceSession()
         phase = .opening
         feedbackMessage = nil
         fallback = false
@@ -3042,7 +3534,7 @@ final class KeyboardViewController: UIInputViewController {
             self.phase = .recording
             self.clock = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-            self.render("共享音频 · 00:00")
+            self.render("共享 · 00:00")
         })
     }
 
@@ -3107,7 +3599,8 @@ final class KeyboardViewController: UIInputViewController {
         clock?.invalidate(); clock = nil
         hostStartAckTimer?.invalidate(); hostStartAckTimer = nil
         phase = .processing
-        render("电脑转写中…")
+        voicePopQueue.enterTranscribing(rawText: nil, now: ProcessInfo.processInfo.systemUptime)
+        render()
 
         let cmd: [String: Any] = [
             "action": "stop",
@@ -3201,8 +3694,12 @@ final class KeyboardViewController: UIInputViewController {
         lastHostBridgeSeq = seq
 
         let text = state["text"] as? String ?? ""
+        let rawText = (state["rawText"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let aiModel = (state["aiModel"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        let polished = state["polished"] as? Bool ?? false
         let rms = state["rms"] as? Double ?? 0
         let err = state["error"] as? String ?? ""
+        let now = ProcessInfo.processInfo.systemUptime
 
         switch statePhase {
         case "recording":
@@ -3214,7 +3711,7 @@ final class KeyboardViewController: UIInputViewController {
                 clock?.invalidate()
                 clock = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                render("录音中 · 00:00")
+                render("后台麦 · 00:00")
             }
             if phase == .recording {
                 updateWave(rms)
@@ -3222,16 +3719,26 @@ final class KeyboardViewController: UIInputViewController {
                     applyTranscript(text, final: false)
                 }
             }
-        case "processing":
+        case "transcribing", "processing":
             hostStartAckTimer?.invalidate(); hostStartAckTimer = nil
             clock?.invalidate(); clock = nil
             phase = .processing
-            if !text.isEmpty {
-                liveText = text
-                setPreview(text, tone: .preview)
-            } else {
-                render("电脑转写中…")
+            voicePopQueue.enterTranscribing(rawText: rawText ?? (text.isEmpty ? nil : text), now: now)
+            driveVoicePopStep()
+            render()
+        case "polishing":
+            hostStartAckTimer?.invalidate(); hostStartAckTimer = nil
+            clock?.invalidate(); clock = nil
+            phase = .processing
+            if let rawText, !rawText.isEmpty, rawText != voicePopQueue.rawText {
+                voicePopQueue.enterTranscribing(rawText: rawText, now: now)
             }
+            voicePopQueue.enterPolishing(aiModel: aiModel, now: now)
+            if !text.isEmpty, text != rawText {
+                voicePopQueue.updatePolishedDraft(text, now: now)
+            }
+            driveVoicePopStep()
+            render()
         case "done":
             hostStartAckTimer?.invalidate(); hostStartAckTimer = nil
             hostProcessingTimeout?.invalidate(); hostProcessingTimeout = nil
@@ -3241,7 +3748,9 @@ final class KeyboardViewController: UIInputViewController {
             guard hostBridgeDeliveredSessionID != sid else { return }
             hostBridgeDeliveredSessionID = sid
             if !text.isEmpty {
-                applyTranscript(text, final: true)
+                let resolvedRaw = rawText ?? (voicePopQueue.rawText.isEmpty ? nil : voicePopQueue.rawText)
+                let resolvedModel = aiModel ?? (voicePopQueue.aiModel.isEmpty ? nil : voicePopQueue.aiModel)
+                applyTranscript(text, final: true, rawText: resolvedRaw, aiModel: resolvedModel, polished: polished)
             } else {
                 fail("未识别到语音内容")
             }
@@ -3290,7 +3799,7 @@ final class KeyboardViewController: UIInputViewController {
             if sharedID != nil {
                 requestPreview()
             }
-            let clockText = (sharedID != nil ? "共享 · " : "录音中 · ") +
+            let clockText = (sharedID != nil ? "共享 · " : "后台麦 · ") +
                 String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
             let label = (host ?? choice.map { hosts[$0] })?["hostName"] as? String
             topStrip.updateVoiceBar(
@@ -3298,7 +3807,9 @@ final class KeyboardViewController: UIInputViewController {
                 status: clockText,
                 statusColor: Palette.primary,
                 hostTitle: label ?? "电脑",
-                showHostButton: false
+                showHostButton: false,
+                showSkipPolish: false,
+                showSparkLead: false
             )
         }
     }

@@ -336,6 +336,9 @@ final class TopStripView: UIView {
     var onPolish: (() -> Void)?
     var onExitVoice: (() -> Void)?
     var onToggleVoiceHosts: (() -> Void)?
+    var onSkipPolish: (() -> Void)?
+    var onRevertToRaw: (() -> Void)?
+    var onDismissRevertToRaw: (() -> Void)?
     var onPasteClipboard: (() -> Void)?
     var onPasteClipboardLink: (() -> Void)?
     var onDismissClipboard: (() -> Void)?
@@ -389,8 +392,10 @@ final class TopStripView: UIView {
     // Center capsules (sit centered inside idleContainer, mutually exclusive)
     private let clipCapsule = CenterCapsuleView()
     private let autofillCapsule = CenterCapsuleView()
+    private let revertCapsule = CenterCapsuleView()
     private var clipDisplay: ClipboardDisplay = .none
     private var autofillPrompt: InputFieldProfile.AutofillPrompt?
+    private var revertToRawVisible = false
 
     // English suggestions wrapper (adds left [⊞] button)
     private let englishContainer = UIView()
@@ -403,6 +408,8 @@ final class TopStripView: UIView {
     private let voiceDot = UIView()
     private let voiceStatusLabel = UILabel()
     private let voiceHostButton = UIButton(type: .system)
+    private let voiceSkipPolishButton = ElevatedPillButton(type: .custom)
+    private var voiceShowSparkLead = false
 
     private let bottomHairline = UIView()
     private var polishVisible: Bool { stateMachine.polishVisible }
@@ -523,6 +530,11 @@ final class TopStripView: UIView {
         autofillCapsule.onPrimaryTap = { [weak self] in self?.onSwitchForAutofill?() }
         autofillCapsule.onDismissTap = { [weak self] in self?.onDismissAutofill?() }
         idleContainer.addSubview(autofillCapsule)
+
+        // Post-polish "✦ 已润色 · 用原稿" micro-pill
+        revertCapsule.onPrimaryTap = { [weak self] in self?.onRevertToRaw?() }
+        revertCapsule.onDismissTap = { [weak self] in self?.onDismissRevertToRaw?() }
+        idleContainer.addSubview(revertCapsule)
     }
 
     private func setupDrawerBar() {
@@ -656,6 +668,19 @@ final class TopStripView: UIView {
         voiceHostButton.titleLabel?.lineBreakMode = .byTruncatingTail
         voiceHostButton.addAction(UIAction { [weak self] _ in self?.onToggleVoiceHosts?() }, for: .touchUpInside)
         voiceContainer.addSubview(voiceHostButton)
+
+        voiceSkipPolishButton.setTitle("跳过润色", for: .normal)
+        voiceSkipPolishButton.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .semibold)
+        voiceSkipPolishButton.setTitleColor(Palette.indigoIcon, for: .normal)
+        voiceSkipPolishButton.normalFill = Palette.indigoSoft
+        voiceSkipPolishButton.pressedFill = Palette.indigoSoftPressed
+        voiceSkipPolishButton.defaultBorderColor = Palette.indigoSoftBorder
+        voiceSkipPolishButton.squircleRadius = 11
+        voiceSkipPolishButton.accessibilityLabel = "跳过润色，立即使用识别原稿"
+        voiceSkipPolishButton.isHidden = true
+        voiceSkipPolishButton.hitOutset = UIEdgeInsets(top: -4, left: -4, bottom: -4, right: -4)
+        voiceSkipPolishButton.addAction(UIAction { [weak self] _ in self?.onSkipPolish?() }, for: .touchUpInside)
+        voiceContainer.addSubview(voiceSkipPolishButton)
     }
 
     private func updateStatusDotAppearance() {
@@ -889,13 +914,56 @@ final class TopStripView: UIView {
         setNeedsLayout()
     }
 
+    func setRevertToRawVisible(_ visible: Bool) {
+        if revertToRawVisible == visible {
+            let shouldShow = mode == .idle && revertToRawVisible
+            if revertCapsule.isHidden == shouldShow || (shouldShow && revertCapsule.alpha < 0.99) {
+                revertCapsule.layer.removeAllAnimations()
+                revertCapsule.isHidden = !shouldShow
+                revertCapsule.alpha = 1
+                setNeedsLayout()
+            }
+            return
+        }
+        revertToRawVisible = visible
+        if visible {
+            revertCapsule.configure(
+                symbolName: "sparkles",
+                iconTint: Palette.indigoIcon,
+                preferredTitles: ["已润色 · 用原稿", "用原稿"],
+                compactTitles: ["用原稿"],
+                accessibilityLabel: "已润色，轻点换用原稿",
+                closeAccessibilityLabel: "关闭换用原稿提示"
+            )
+            revertCapsule.alpha = 1
+            revertCapsule.isHidden = mode != .idle
+        } else {
+            revertCapsule.clear()
+        }
+        setNeedsLayout()
+    }
+
     func updateVoiceBar(dotColor: UIColor, status: String, statusColor: UIColor,
-                        hostTitle: String, showHostButton: Bool) {
+                        hostTitle: String, showHostButton: Bool,
+                        showSkipPolish: Bool = false, showSparkLead: Bool = false) {
+        voiceShowSparkLead = showSparkLead
         voiceDot.backgroundColor = dotColor
-        voiceStatusLabel.text = status
-        voiceStatusLabel.textColor = statusColor
+        voiceDot.isHidden = showSparkLead
+        if showSparkLead && status.hasPrefix("✦") {
+            let attr = NSMutableAttributedString(string: status, attributes: [
+                .font: voiceStatusLabel.font as Any,
+                .foregroundColor: statusColor
+            ])
+            attr.addAttribute(.foregroundColor, value: Palette.indigoAccent, range: NSRange(location: 0, length: 1))
+            voiceStatusLabel.attributedText = attr
+        } else {
+            voiceStatusLabel.attributedText = nil
+            voiceStatusLabel.text = status
+            voiceStatusLabel.textColor = statusColor
+        }
         voiceHostButton.setTitle(hostTitle + " ▾", for: .normal)
-        voiceHostButton.isHidden = !showHostButton
+        voiceHostButton.isHidden = !showHostButton || showSkipPolish
+        voiceSkipPolishButton.isHidden = !showSkipPolish
         setNeedsLayout()
     }
 
@@ -952,6 +1020,11 @@ final class TopStripView: UIView {
         if autofillCapsule.isHidden == showAutofill || (showAutofill && autofillCapsule.alpha < 0.99) {
             autofillCapsule.isHidden = !showAutofill
             autofillCapsule.alpha = 1
+        }
+        let showRevert = current == .idle && revertToRawVisible
+        if revertCapsule.isHidden == showRevert || (showRevert && revertCapsule.alpha < 0.99) {
+            revertCapsule.isHidden = !showRevert
+            revertCapsule.alpha = 1
         }
     }
 
@@ -1101,7 +1174,7 @@ final class TopStripView: UIView {
         statusDot.layer.cornerRadius = dotSize / 2
         statusDot.frame = CGRect(x: btnSize - dotSize + 1.0, y: -1.0, width: dotSize, height: dotSize)
 
-        let hasCenterCapsule = !clipCapsule.isHidden || !autofillCapsule.isHidden
+        let hasCenterCapsule = !clipCapsule.isHidden || !autofillCapsule.isHidden || !revertCapsule.isHidden
         let rightEdge = w - padX
         polishButton.squircleRadius = iconSquircleRadius
         polishButton.frame = CGRect(x: rightEdge - btnSize, y: btnY, width: btnSize, height: btnSize)
@@ -1141,6 +1214,9 @@ final class TopStripView: UIView {
         }
         if !autofillCapsule.isHidden {
             autofillCapsule.layout(leftBound: leftBound, rightBound: rightBound, stripHeight: h, hairline: hairline)
+        }
+        if !revertCapsule.isHidden {
+            revertCapsule.layout(leftBound: leftBound, rightBound: rightBound, stripHeight: h, hairline: hairline)
         }
 
         // 2. Drawer header strip: [⌃]  [💻 Host · 在线 ● ▾]  [⚙]
@@ -1198,17 +1274,35 @@ final class TopStripView: UIView {
         let vBtnH = min(32, h - 6)
         let vBtnY = (h - vBtnH) / 2
         voiceBackButton.frame = CGRect(x: vPad, y: vBtnY, width: 68, height: vBtnH)
-        let hostW: CGFloat = voiceHostButton.isHidden ? 0 : min(118, max(72, w * 0.28))
-        if !voiceHostButton.isHidden {
-            voiceHostButton.frame = CGRect(x: w - vPad - hostW, y: vBtnY, width: hostW, height: vBtnH)
+        let rightButtonW: CGFloat
+        if !voiceSkipPolishButton.isHidden {
+            let skipText = voiceSkipPolishButton.title(for: .normal) ?? "跳过润色"
+            let skipFont = voiceSkipPolishButton.titleLabel?.font ?? .systemFont(ofSize: 12.5, weight: .semibold)
+            let measured = ceil((skipText as NSString).size(withAttributes: [.font: skipFont]).width) + 18
+            rightButtonW = min(90, max(66, measured))
+            voiceSkipPolishButton.squircleRadius = compact ? 9.5 : 11
+            voiceSkipPolishButton.frame = CGRect(x: w - vPad - rightButtonW, y: vBtnY, width: rightButtonW, height: vBtnH)
+        } else if !voiceHostButton.isHidden {
+            rightButtonW = min(118, max(72, w * 0.28))
+            voiceHostButton.frame = CGRect(x: w - vPad - rightButtonW, y: vBtnY, width: rightButtonW, height: vBtnH)
+        } else {
+            rightButtonW = 0
         }
         let midLeft = voiceBackButton.frame.maxX + 8
-        let midRight = (voiceHostButton.isHidden ? w - vPad : voiceHostButton.frame.minX - 8)
+        let midRight = rightButtonW > 0 ? (w - vPad - rightButtonW - 8) : (w - vPad)
         let midW = max(40, midRight - midLeft)
-        let textW = min(midW - 14, ceil(((voiceStatusLabel.text ?? "") as NSString).size(withAttributes: [.font: voiceStatusLabel.font as Any]).width) + 4)
-        let totalMidW = textW + 13
+        let statusStr = voiceStatusLabel.attributedText?.string ?? voiceStatusLabel.text ?? ""
+        let dotSpace: CGFloat = voiceShowSparkLead ? 0 : 13
+        let textW = min(midW - dotSpace, ceil((statusStr as NSString).size(withAttributes: [.font: voiceStatusLabel.font as Any]).width) + 4)
+        let totalMidW = textW + dotSpace
         let midStart = midLeft + max(0, (midW - totalMidW) / 2)
-        voiceDot.frame = CGRect(x: midStart, y: (h - 7) / 2, width: 7, height: 7)
-        voiceStatusLabel.frame = CGRect(x: midStart + 13, y: 0, width: max(20, midRight - (midStart + 13)), height: h)
+        if voiceShowSparkLead {
+            voiceDot.isHidden = true
+            voiceStatusLabel.frame = CGRect(x: midStart, y: 0, width: max(20, midRight - midStart), height: h)
+        } else {
+            voiceDot.isHidden = false
+            voiceDot.frame = CGRect(x: midStart, y: (h - 7) / 2, width: 7, height: 7)
+            voiceStatusLabel.frame = CGRect(x: midStart + 13, y: 0, width: max(20, midRight - (midStart + 13)), height: h)
+        }
     }
 }

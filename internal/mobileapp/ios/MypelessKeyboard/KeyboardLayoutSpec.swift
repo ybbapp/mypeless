@@ -513,6 +513,10 @@ enum HostVoiceBridgeSpec {
         notificationName("mypeless.ime.voice.cancel", isBeta: isBeta)
     }
 
+    static func skipPolishNotification(isBeta: Bool) -> String {
+        notificationName("mypeless.ime.voice.skipPolish", isBeta: isBeta)
+    }
+
     static func stateNotification(isBeta: Bool) -> String {
         notificationName("mypeless.ime.voice.state", isBeta: isBeta)
     }
@@ -688,5 +692,542 @@ enum TypingMistouchSpec {
         }
         let threshold = max(dragOutCancelMinDistance, keyWidth * dragOutCancelWidthMultiplier)
         return hypot(currentPoint.x - startPoint.x, currentPoint.y - startPoint.y) > threshold
+    }
+}
+
+// MARK: - Inline Voice Streaming Pop Queue, NDJSON Parser, MarkedText & Revert-to-Raw Specs
+
+enum VoiceStage: String, Equatable, Sendable {
+    case idle
+    case listening
+    case transcribing
+    case polishing
+    case done
+}
+
+// Smooth character-by-character pop-in queue aligned with desktop/Remote caption.go.
+// Never collapses displayed text to zero on in-place ASR/polish revisions, and adapts
+// pop cadence (1~3 chars per 35~50ms, faster on backlog) so words pop naturally.
+struct VoicePopQueue: Equatable, Sendable {
+    private(set) var stage: VoiceStage = .idle
+    private(set) var rawText: String = ""
+    private(set) var polishedDraft: String = ""
+    private(set) var aiModel: String = ""
+    private(set) var targetChars: [Character] = []
+    private(set) var displayedChars: [Character] = []
+    private(set) var nextStepAt: TimeInterval = 0
+
+    var targetText: String { String(targetChars) }
+    var displayedText: String { String(displayedChars) }
+    var hasPendingChars: Bool { displayedChars.count < targetChars.count }
+    var canSkipPolish: Bool { stage == .polishing && !rawText.isEmpty }
+    var hasPolishedDraft: Bool { !polishedDraft.isEmpty }
+
+    static func computePopStep(remaining: Int) -> (count: Int, delay: TimeInterval) {
+        switch remaining {
+        case ...0:
+            return (0, 0)
+        case 1...5:
+            return (1, 0.048)
+        case 6...14:
+            return (1, 0.038)
+        case 15...28:
+            return (2, 0.036)
+        case 29...56:
+            return (3, 0.035)
+        default:
+            let n = min(remaining, max(3, (remaining + 14) / 15))
+            return (n, 0.035)
+        }
+    }
+
+    static func commonPrefixCount(_ a: [Character], _ b: [Character]) -> Int {
+        let limit = min(a.count, b.count)
+        var i = 0
+        while i < limit && a[i] == b[i] {
+            i += 1
+        }
+        return i
+    }
+
+    static func visualColumns(_ text: String) -> Int {
+        var cols = 0
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (0x1100...0x115F).contains(v) ||
+                ((0x2E80...0xA4CF).contains(v) && v != 0x303F) ||
+                (0xAC00...0xD7A3).contains(v) ||
+                (0xF900...0xFAFF).contains(v) ||
+                (0xFE10...0xFE6F).contains(v) ||
+                (0xFF00...0xFF60).contains(v) ||
+                (0xFFE0...0xFFE6).contains(v) ||
+                (0x1F300...0x1FAFF).contains(v) ||
+                (0x20000...0x3FFFD).contains(v) {
+                cols += 2
+            } else {
+                cols += 1
+            }
+        }
+        return cols
+    }
+
+    // Formats formal AI model badge with "✦ " prefix, omitting " · <Provider>" when budget is tight.
+    static func formatModelBadge(_ rawModel: String, maxCols: Int = 22) -> String {
+        let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let full = "✦ " + trimmed
+        guard maxCols > 0, visualColumns(full) > maxCols else { return full }
+        if let dotRange = trimmed.range(of: " · ") {
+            let modelOnly = String(trimmed[..<dotRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !modelOnly.isEmpty {
+                return "✦ " + modelOnly
+            }
+        }
+        if let slashIdx = trimmed.lastIndex(of: "/") {
+            let after = String(trimmed[trimmed.index(after: slashIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !after.isEmpty {
+                return "✦ " + after
+            }
+        }
+        return full
+    }
+
+    mutating func reset() {
+        stage = .idle
+        rawText = ""
+        polishedDraft = ""
+        aiModel = ""
+        targetChars = []
+        displayedChars = []
+        nextStepAt = 0
+    }
+
+    mutating func beginListening(now: TimeInterval) {
+        reset()
+        stage = .listening
+        _ = now
+    }
+
+    mutating func updateLiveTranscript(_ text: String, now: TimeInterval) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if stage == .idle { stage = .listening }
+        rawText = trimmed
+        setTarget(trimmed, now: now)
+    }
+
+    mutating func enterTranscribing(rawText: String?, now: TimeInterval) {
+        stage = .transcribing
+        if let raw = rawText?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            self.rawText = raw
+            setTarget(raw, now: now)
+        }
+    }
+
+    mutating func enterPolishing(aiModel: String?, now: TimeInterval) {
+        stage = .polishing
+        if let model = aiModel?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
+            self.aiModel = model
+        }
+        // Keep existing recognized text visible during the brief handoff before first delta arrives.
+        _ = now
+    }
+
+    mutating func appendPolishDelta(_ chunk: String, now: TimeInterval) {
+        guard !chunk.isEmpty else { return }
+        if stage != .polishing { stage = .polishing }
+        polishedDraft += chunk
+        let trimmed = polishedDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            setTarget(trimmed, now: now)
+        }
+    }
+
+    mutating func updatePolishedDraft(_ fullDraft: String, now: TimeInterval) {
+        if stage != .polishing { stage = .polishing }
+        polishedDraft = fullDraft
+        let trimmed = fullDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            setTarget(trimmed, now: now)
+        }
+    }
+
+    @discardableResult
+    mutating func skipPolish() -> String? {
+        guard canSkipPolish else { return nil }
+        stage = .done
+        let raw = rawText
+        targetChars = Array(raw)
+        displayedChars = targetChars
+        nextStepAt = 0
+        return raw
+    }
+
+    mutating func finish(finalText: String, rawText: String?, aiModel: String?) {
+        stage = .done
+        if let raw = rawText?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            self.rawText = raw
+        }
+        if let model = aiModel?.trimmingCharacters(in: .whitespacesAndNewlines), !model.isEmpty {
+            self.aiModel = model
+        }
+        targetChars = Array(finalText)
+        displayedChars = targetChars
+        nextStepAt = 0
+    }
+
+    private mutating func setTarget(_ next: String, now: TimeInterval) {
+        let nextChars = Array(next)
+        let prefix = Self.commonPrefixCount(displayedChars, nextChars)
+        if prefix < displayedChars.count {
+            // In-place revision (e.g. ASR homophone fix or polish rewriting earlier phrase):
+            // preserve displayed length instead of rewinding to 0/prefix so text never flickers.
+            let keep = min(displayedChars.count, nextChars.count)
+            displayedChars = Array(nextChars.prefix(keep))
+        }
+        targetChars = nextChars
+        if displayedChars.count < targetChars.count {
+            if nextStepAt == 0 {
+                nextStepAt = now
+            }
+        } else {
+            nextStepAt = 0
+        }
+    }
+
+    // Advances the pop queue at `now`. Returns whether displayedText changed and the
+    // delay until the next step (nil when caught up).
+    mutating func step(now: TimeInterval) -> (changed: Bool, nextDelay: TimeInterval?) {
+        let remaining = targetChars.count - displayedChars.count
+        guard remaining > 0 else {
+            nextStepAt = 0
+            return (false, nil)
+        }
+        if nextStepAt > now {
+            return (false, nextStepAt - now)
+        }
+        let (count, delay) = Self.computePopStep(remaining: remaining)
+        guard count > 0 else {
+            nextStepAt = 0
+            return (false, nil)
+        }
+        let nextEnd = min(targetChars.count, displayedChars.count + count)
+        displayedChars.append(contentsOf: targetChars[displayedChars.count..<nextEnd])
+        if displayedChars.count < targetChars.count {
+            nextStepAt = now + delay
+            return (true, delay)
+        } else {
+            nextStepAt = 0
+            return (true, nil)
+        }
+    }
+}
+
+// Pure NDJSON line parser matching /api/compute/dictate & /api/compute/shared-dictate?action=stop.
+// 100% backward compatible with older Macs emitting only delta + ok/text or a single JSON object.
+struct InlineVoiceNDJSONResult: Equatable, Sendable {
+    let text: String
+    let rawText: String?
+    let aiModel: String?
+    let polished: Bool
+}
+
+enum InlineVoiceNDJSONEvent: Equatable, Sendable {
+    case phase(name: String, rawText: String?, aiModel: String?)
+    case delta(String)
+    case terminal(InlineVoiceNDJSONResult)
+}
+
+struct InlineVoiceNDJSONParser {
+    private var buffer = Data()
+    private(set) var invalid = false
+    private(set) var terminalResult: InlineVoiceNDJSONResult?
+    private(set) var latestRawText: String?
+    private(set) var latestAIModel: String?
+    private var sawDelta = false
+
+    mutating func feed(_ data: Data) -> [InlineVoiceNDJSONEvent] {
+        buffer.append(data)
+        var events = [InlineVoiceNDJSONEvent]()
+        while let end = buffer.firstIndex(of: 10) {
+            if let ev = consumeLine(buffer[..<end]) {
+                events.append(ev)
+            }
+            buffer.removeSubrange(...end)
+        }
+        return events
+    }
+
+    mutating func finish() -> [InlineVoiceNDJSONEvent] {
+        var events = [InlineVoiceNDJSONEvent]()
+        if !buffer.isEmpty {
+            if let ev = consumeLine(buffer) {
+                events.append(ev)
+            }
+            buffer.removeAll()
+        }
+        return events
+    }
+
+    private mutating func consumeLine(_ line: Data) -> InlineVoiceNDJSONEvent? {
+        guard !invalid, !line.isEmpty else { return nil }
+        var slice = line
+        while let last = slice.last, last == 13 || last == 32 || last == 9 {
+            slice = slice.dropLast()
+        }
+        guard !slice.isEmpty else { return nil }
+        guard terminalResult == nil,
+              let json = (try? JSONSerialization.jsonObject(with: slice)) as? [String: Any] else {
+            invalid = true
+            return nil
+        }
+        if let ok = json["ok"] as? Bool {
+            guard ok else {
+                invalid = true
+                return nil
+            }
+            let finalText = (json["finalText"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let plainText = (json["text"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            guard let resolved = finalText ?? plainText else {
+                invalid = true
+                return nil
+            }
+            let raw = (json["rawText"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? latestRawText
+            let model = (json["aiModel"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? latestAIModel
+            let polished: Bool
+            if let explicit = json["polished"] as? Bool {
+                polished = explicit
+            } else if let raw, !raw.isEmpty {
+                polished = sawDelta && raw != resolved
+            } else {
+                polished = false
+            }
+            let res = InlineVoiceNDJSONResult(text: resolved, rawText: raw, aiModel: model, polished: polished)
+            terminalResult = res
+            return .terminal(res)
+        }
+        if let chunk = json["delta"] as? String {
+            sawDelta = true
+            return .delta(chunk)
+        }
+        if let phase = json["phase"] as? String, !phase.isEmpty {
+            let raw = (json["rawText"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let model = (json["aiModel"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            if let raw { latestRawText = raw }
+            if let model { latestAIModel = model }
+            return .phase(name: phase, rawText: raw, aiModel: model)
+        }
+        invalid = true
+        return nil
+    }
+}
+
+// Pure state machine for Scheme B inline setMarkedText lifecycle:
+// guarantees zero double-write on commit, zero residue on cancel, and zero corruption
+// when the user switches input fields or creates a selection mid-dictation.
+enum InlineVoiceProxyAction: Equatable, Sendable {
+    case setMarkedText(String)
+    case clearMarkedText
+    case insertText(String)
+}
+
+enum InlineVoiceCommitOutcome: Equatable, Sendable {
+    case committedInline(actions: [InlineVoiceProxyAction])
+    case fallbackRecoveryBar(text: String)
+}
+
+struct InlineVoiceEditTracker: Equatable, Sendable {
+    private(set) var originFingerprint: String?
+    private(set) var originDocumentID: UUID?
+    private(set) var inlineEligible: Bool = false
+    private(set) var markedActive: Bool = false
+    private(set) var lastMarkedText: String = ""
+    private(set) var previousMarkedText: String = ""
+
+    mutating func reset() {
+        originFingerprint = nil
+        originDocumentID = nil
+        inlineEligible = false
+        markedActive = false
+        lastMarkedText = ""
+        previousMarkedText = ""
+    }
+
+    mutating func beginSession(
+        originFingerprint: String?,
+        originDocumentID: UUID?,
+        isSecure: Bool,
+        hasSelection: Bool
+    ) {
+        self.originFingerprint = originFingerprint
+        self.originDocumentID = originDocumentID
+        self.markedActive = false
+        self.lastMarkedText = ""
+        self.previousMarkedText = ""
+        self.inlineEligible = !isSecure && originFingerprint != nil && !hasSelection
+    }
+
+    mutating func updateInlinePreview(
+        _ displayed: String,
+        isSecure: Bool,
+        currentDocumentID: UUID?,
+        matchesOrigin: Bool,
+        hasSelection: Bool
+    ) -> InlineVoiceProxyAction? {
+        guard inlineEligible else { return nil }
+        if isSecure || currentDocumentID != originDocumentID {
+            // Document switched or became secure: reset local state ONLY, never delete new field text.
+            inlineEligible = false
+            markedActive = false
+            lastMarkedText = ""
+            previousMarkedText = ""
+            return nil
+        }
+        if hasSelection || !matchesOrigin {
+            inlineEligible = false
+            markedActive = false
+            lastMarkedText = ""
+            previousMarkedText = ""
+            return nil
+        }
+        guard !displayed.isEmpty else {
+            if markedActive {
+                previousMarkedText = lastMarkedText
+                markedActive = false
+                lastMarkedText = ""
+                return .clearMarkedText
+            }
+            return nil
+        }
+        if markedActive && lastMarkedText == displayed {
+            return nil
+        }
+        previousMarkedText = lastMarkedText
+        markedActive = true
+        lastMarkedText = displayed
+        return .setMarkedText(displayed)
+    }
+
+    // Atomic final delivery: always clears markedText before insertText (zero double-write),
+    // or falls back to recovery bar when document/origin/selection diverged.
+    mutating func commit(
+        finalText: String,
+        isSecure: Bool,
+        currentDocumentID: UUID?,
+        matchesOrigin: Bool,
+        hasSelection: Bool
+    ) -> InlineVoiceCommitOutcome {
+        let wasMarked = markedActive
+        let sameDoc = (originDocumentID == nil || currentDocumentID == originDocumentID)
+        inlineEligible = false
+        markedActive = false
+        lastMarkedText = ""
+        previousMarkedText = ""
+        guard !isSecure, sameDoc, matchesOrigin, !hasSelection else {
+            return .fallbackRecoveryBar(text: finalText)
+        }
+        if wasMarked {
+            return .committedInline(actions: [.clearMarkedText, .insertText(finalText)])
+        }
+        return .committedInline(actions: [.insertText(finalText)])
+    }
+
+    mutating func cancel(
+        currentDocumentID: UUID?,
+        matchesOrigin: Bool,
+        hasSelection: Bool
+    ) -> [InlineVoiceProxyAction] {
+        let wasMarked = markedActive
+        let sameDoc = (originDocumentID != nil && currentDocumentID == originDocumentID)
+        reset()
+        if wasMarked && sameDoc && matchesOrigin && !hasSelection {
+            return [.clearMarkedText]
+        }
+        return []
+    }
+
+    // Handles external textDidChange / selectionDidChange callbacks while voice is active.
+    // Never clears host text; only drops local inline tracking if user switched documents
+    // or manually moved cursor/selection outside our own self-edit window.
+    mutating func handleExternalChange(
+        sameDocument: Bool,
+        matchesOrigin: Bool,
+        hasSelection: Bool,
+        withinSelfEditWindow: Bool
+    ) {
+        if !sameDocument {
+            inlineEligible = false
+            markedActive = false
+            lastMarkedText = ""
+            return
+        }
+        if withinSelfEditWindow {
+            return
+        }
+        if hasSelection || !matchesOrigin {
+            inlineEligible = false
+            markedActive = false
+            lastMarkedText = ""
+        }
+    }
+}
+
+// Lightweight post-polish "✦ 已润色 · 用原稿" micro-pill state machine (6s expiry, dismiss on next key).
+struct RevertToRawState: Equatable, Sendable {
+    static let displayDuration: TimeInterval = 6.0
+
+    let finalText: String
+    let rawText: String
+    let aiModel: String
+    let documentID: UUID?
+    let expiresAt: TimeInterval
+
+    static func make(
+        finalText: String,
+        rawText: String?,
+        polished: Bool,
+        aiModel: String?,
+        documentID: UUID?,
+        now: TimeInterval
+    ) -> RevertToRawState? {
+        guard polished, !finalText.isEmpty,
+              let raw = rawText?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty, raw != finalText else {
+            return nil
+        }
+        return RevertToRawState(
+            finalText: finalText,
+            rawText: raw,
+            aiModel: aiModel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            documentID: documentID,
+            expiresAt: now + displayDuration
+        )
+    }
+
+    func isExpired(now: TimeInterval) -> Bool {
+        now >= expiresAt
+    }
+
+    // Safely verifies document + cursor tail before returning exact deleteBackward count & rawText.
+    func resolveRevert(
+        currentDocumentID: UUID?,
+        beforeInput: String?,
+        hasSelection: Bool,
+        now: TimeInterval
+    ) -> (deleteCount: Int, replacement: String)? {
+        guard !isExpired(now: now),
+              !hasSelection,
+              currentDocumentID == documentID else {
+            return nil
+        }
+        if let before = beforeInput, !before.isEmpty {
+            if before.count >= finalText.count {
+                guard before.hasSuffix(finalText) else { return nil }
+            } else {
+                // UITextDocumentProxy may truncate very long beforeInput to trailing context.
+                guard finalText.hasSuffix(before) else { return nil }
+            }
+        }
+        return (finalText.count, rawText)
     }
 }

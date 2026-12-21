@@ -2040,3 +2040,247 @@ do {
     check(afterSyncRestart.pendingSyncEntries(limit: 16).isEmpty)
 }
 print("UserLexiconStore end-to-end learning, boost, association & sync tests passed")
+
+// MARK: - 21. Scheme B Inline Voice: VoicePopQueue, NDJSON Phases, Skip Polish, Inline MarkedText & Revert-to-Raw
+
+do {
+    // 21.1 VoicePopQueue character-by-character stepping, backlog catch-up & non-collapsing revisions
+    var q = VoicePopQueue()
+    var now: TimeInterval = 100.0
+    q.beginListening(now: now)
+    check(q.stage == .listening && !q.canSkipPolish && q.displayedText.isEmpty)
+
+    q.updateLiveTranscript("今天天奇", now: now)
+    check(q.targetText == "今天天奇" && q.rawText == "今天天奇")
+    // Step 1: 1 char pops immediately
+    let s1 = q.step(now: now)
+    check(s1.changed && q.displayedText == "今" && s1.nextDelay != nil)
+    // Calling before nextStepAt does not prematurely pop
+    let sEarly = q.step(now: now + 0.01)
+    check(!sEarly.changed && q.displayedText == "今" && sEarly.nextDelay != nil)
+    // Step 2 & 3 advance one character at a time
+    now += s1.nextDelay!
+    let s2 = q.step(now: now)
+    check(s2.changed && q.displayedText == "今天")
+    now += s2.nextDelay!
+    let s3 = q.step(now: now)
+    check(s3.changed && q.displayedText == "今天天")
+    now += s3.nextDelay!
+    let s4 = q.step(now: now)
+    check(s4.changed && q.displayedText == "今天天奇" && s4.nextDelay == nil)
+
+    // In-place ASR revision ("今天天奇" -> "今天天气真好") MUST NOT collapse displayed length to 0 or 3!
+    q.updateLiveTranscript("今天天气真好", now: now)
+    check(q.displayedText == "今天天气" && q.displayedText.count == 4 && q.targetText == "今天天气真好")
+    let s5 = q.step(now: now)
+    check(s5.changed && q.displayedText == "今天天气真")
+    now += s5.nextDelay!
+    let s6 = q.step(now: now)
+    check(s6.changed && q.displayedText == "今天天气真好" && s6.nextDelay == nil)
+
+    // Backlog acceleration: large jump pops multiple chars per step and catches up cleanly
+    let longText = String(repeating: "测", count: 80)
+    q.enterTranscribing(rawText: longText, now: now)
+    let (batchCount, batchDelay) = VoicePopQueue.computePopStep(remaining: 74)
+    check(batchCount >= 3 && batchDelay >= 0.030 && batchDelay <= 0.055)
+
+    // Model badge formatting omits provider suffix when narrow budget (e.g. skip-polish visible)
+    check(VoicePopQueue.formatModelBadge("GPT-6 Luna · Codex", maxCols: 24) == "✦ GPT-6 Luna · Codex")
+    check(VoicePopQueue.formatModelBadge("GPT-6 Luna · Codex", maxCols: 16) == "✦ GPT-6 Luna")
+    check(VoicePopQueue.formatModelBadge("openai/gpt-5-mini", maxCols: 14) == "✦ gpt-5-mini")
+    check(VoicePopQueue.formatModelBadge("   ", maxCols: 16) == "")
+
+    // 21.2 Polishing phase + skipPolish falls back immediately to rawText
+    var skipQ = VoicePopQueue()
+    skipQ.beginListening(now: 10.0)
+    skipQ.enterTranscribing(rawText: "帮我订明天下午三点的会议室", now: 11.0)
+    check(!skipQ.canSkipPolish)
+    skipQ.enterPolishing(aiModel: "GPT-6 Luna · Codex", now: 11.5)
+    check(skipQ.stage == .polishing && skipQ.canSkipPolish && skipQ.aiModel == "GPT-6 Luna · Codex")
+    skipQ.appendPolishDelta("请帮我预订", now: 11.7)
+    check(skipQ.canSkipPolish && skipQ.hasPolishedDraft)
+    let skipped = skipQ.skipPolish()
+    check(skipped == "帮我订明天下午三点的会议室")
+    check(skipQ.stage == .done && skipQ.displayedText == "帮我订明天下午三点的会议室" && !skipQ.canSkipPolish)
+
+    // HostVoiceBridgeSpec skipPolish Darwin notification channel isolation
+    check(HostVoiceBridgeSpec.skipPolishNotification(isBeta: false) == "mypeless.ime.voice.skipPolish")
+    check(HostVoiceBridgeSpec.skipPolishNotification(isBeta: true) == "mypeless.ime.voice.skipPolish.beta")
+
+    // 21.3 NDJSON phase parser: full new protocol (chunked across TCP boundaries) + legacy Mac compatibility
+    var parser = InlineVoiceNDJSONParser()
+    let streamPayload = """
+    {"phase":"transcribing","rawText":"明天开会记得带电脑"}\r
+    {"phase":"polishing","aiModel":"GPT-6 Luna · Codex"}
+    {"delta":"明天开会，"}
+    {"delta":"记得带电脑。"}
+    {"ok":true,"text":"明天开会，记得带电脑。","rawText":"明天开会记得带电脑","aiModel":"GPT-6 Luna · Codex","polished":true}
+    """
+    let rawBytes = Data(streamPayload.utf8)
+    var collected = [InlineVoiceNDJSONEvent]()
+    // Feed in awkward 7-byte slices to verify UTF-8 / line buffering
+    var offset = 0
+    while offset < rawBytes.count {
+        let end = min(rawBytes.count, offset + 7)
+        collected.append(contentsOf: parser.feed(rawBytes[offset..<end]))
+        offset = end
+    }
+    collected.append(contentsOf: parser.finish())
+    check(!parser.invalid && collected.count == 5)
+    check(collected[0] == .phase(name: "transcribing", rawText: "明天开会记得带电脑", aiModel: nil))
+    check(collected[1] == .phase(name: "polishing", rawText: nil, aiModel: "GPT-6 Luna · Codex"))
+    check(collected[2] == .delta("明天开会，"))
+    check(collected[3] == .delta("记得带电脑。"))
+    check(collected[4] == .terminal(InlineVoiceNDJSONResult(
+        text: "明天开会，记得带电脑。",
+        rawText: "明天开会记得带电脑",
+        aiModel: "GPT-6 Luna · Codex",
+        polished: true
+    )))
+
+    // Legacy Mac: delta + ok/finalText (no phase lines, no trailing newline)
+    var legacy1 = InlineVoiceNDJSONParser()
+    let legacyStream = "{\"delta\":\"你好\"}\n{\"ok\":true,\"finalText\":\"你好！\"}"
+    let legacyEvents = legacy1.feed(Data(legacyStream.utf8)) + legacy1.finish()
+    check(!legacy1.invalid && legacyEvents.count == 2)
+    check(legacyEvents[0] == .delta("你好"))
+    check(legacyEvents[1] == .terminal(InlineVoiceNDJSONResult(text: "你好！", rawText: nil, aiModel: nil, polished: false)))
+
+    // Legacy Mac: single JSON object without newline and with only "text"
+    var legacy2 = InlineVoiceNDJSONParser()
+    let singleEvents = legacy2.feed(Data("{\"ok\":true,\"text\":\"纯原稿\"}".utf8)) + legacy2.finish()
+    check(!legacy2.invalid && singleEvents.count == 1)
+    check(legacy2.terminalResult == InlineVoiceNDJSONResult(text: "纯原稿", rawText: nil, aiModel: nil, polished: false))
+
+    // 21.4 InlineVoiceEditTracker: setMarkedText streaming -> atomic commit (zero double-write) & cancel (zero residue)
+    final class FakeTextProxy {
+        var committed = ""
+        var marked = ""
+        var totalText: String { committed + marked }
+        func apply(_ actions: [InlineVoiceProxyAction]) {
+            for a in actions {
+                switch a {
+                case .setMarkedText(let s): marked = s
+                case .clearMarkedText: marked = ""
+                case .insertText(let s): committed += s
+                }
+            }
+        }
+    }
+
+    let docA = UUID()
+    let docB = UUID()
+    let proxyA = FakeTextProxy()
+    proxyA.committed = "前文："
+
+    var tracker = InlineVoiceEditTracker()
+    tracker.beginSession(originFingerprint: "fp-A", originDocumentID: docA, isSecure: false, hasSelection: false)
+    check(tracker.inlineEligible && !tracker.markedActive)
+
+    // Stream inline marked text step by step
+    if let a1 = tracker.updateInlinePreview("你好", isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: false) {
+        proxyA.apply([a1])
+    }
+    check(tracker.markedActive && proxyA.marked == "你好" && proxyA.totalText == "前文：你好")
+    // Redundant identical text emits nil (no jitter)
+    check(tracker.updateInlinePreview("你好", isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: false) == nil)
+    if let a2 = tracker.updateInlinePreview("你好世界", isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: false) {
+        proxyA.apply([a2])
+    }
+    check(tracker.previousMarkedText == "你好" && tracker.lastMarkedText == "你好世界" && proxyA.marked == "你好世界")
+
+    // Self-edit async selectionDidChange within window MUST preserve markedActive & inlineEligible!
+    tracker.handleExternalChange(sameDocument: true, matchesOrigin: false, hasSelection: false, withinSelfEditWindow: true)
+    check(tracker.markedActive && tracker.inlineEligible)
+
+    // Atomic commit MUST clear markedText BEFORE insertText so there is ZERO double-write!
+    let commitOutcome = tracker.commit(finalText: "你好，世界！", isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: false)
+    guard case .committedInline(let commitActions) = commitOutcome else {
+        fatalError("Expected committedInline")
+    }
+    check(commitActions == [.clearMarkedText, .insertText("你好，世界！")])
+    proxyA.apply(commitActions)
+    check(proxyA.marked.isEmpty && proxyA.committed == "前文：你好，世界！" && proxyA.totalText == "前文：你好，世界！")
+    check(!tracker.markedActive)
+
+    // Cancel clears markedText cleanly with zero residue
+    let proxyCancel = FakeTextProxy()
+    proxyCancel.committed = "原有"
+    var cancelTracker = InlineVoiceEditTracker()
+    cancelTracker.beginSession(originFingerprint: "fp-C", originDocumentID: docA, isSecure: false, hasSelection: false)
+    if let a = cancelTracker.updateInlinePreview("临时字幕", isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: false) {
+        proxyCancel.apply([a])
+    }
+    check(proxyCancel.totalText == "原有临时字幕")
+    let cancelActions = cancelTracker.cancel(currentDocumentID: docA, matchesOrigin: true, hasSelection: false)
+    check(cancelActions == [.clearMarkedText])
+    proxyCancel.apply(cancelActions)
+    check(proxyCancel.marked.isEmpty && proxyCancel.totalText == "原有")
+
+    // 21.5 Document switch & selection conflict fall back to recovery bar without touching new field!
+    var switchTracker = InlineVoiceEditTracker()
+    switchTracker.beginSession(originFingerprint: "fp-A", originDocumentID: docA, isSecure: false, hasSelection: false)
+    _ = switchTracker.updateInlinePreview("正在说", isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: false)
+    check(switchTracker.markedActive)
+    // User switches to docB mid-recording: ONLY local markedActive resets; zero proxy writes on docB!
+    switchTracker.handleExternalChange(sameDocument: false, matchesOrigin: false, hasSelection: false, withinSelfEditWindow: false)
+    check(!switchTracker.markedActive && !switchTracker.inlineEligible)
+    check(switchTracker.updateInlinePreview("正在说话", isSecure: false, currentDocumentID: docB, matchesOrigin: false, hasSelection: false) == nil)
+    // Cancel on docB returns empty actions (never deletes docB text)
+    check(switchTracker.cancel(currentDocumentID: docB, matchesOrigin: false, hasSelection: false).isEmpty)
+
+    // Switching right before commit falls back cleanly to recovery bar
+    var commitSwitchTracker = InlineVoiceEditTracker()
+    commitSwitchTracker.beginSession(originFingerprint: "fp-A", originDocumentID: docA, isSecure: false, hasSelection: false)
+    _ = commitSwitchTracker.updateInlinePreview("草稿", isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: false)
+    let fallbackOutcome = commitSwitchTracker.commit(finalText: "最终润色稿", isSecure: false, currentDocumentID: docB, matchesOrigin: false, hasSelection: false)
+    check(fallbackOutcome == .fallbackRecoveryBar(text: "最终润色稿"))
+
+    // Non-empty selection in same document also falls back to recovery bar
+    var selTracker = InlineVoiceEditTracker()
+    selTracker.beginSession(originFingerprint: "fp-A", originDocumentID: docA, isSecure: false, hasSelection: true)
+    check(!selTracker.inlineEligible)
+    let selOutcome = selTracker.commit(finalText: "最终文本", isSecure: false, currentDocumentID: docA, matchesOrigin: true, hasSelection: true)
+    check(selOutcome == .fallbackRecoveryBar(text: "最终文本"))
+
+    // 21.6 RevertToRawState ("✦ 已润色 · 用原稿") state machine
+    let t0: TimeInterval = 500.0
+    // Not created when unpolished, empty raw, or identical to final
+    check(RevertToRawState.make(finalText: "你好", rawText: "你好", polished: true, aiModel: "GPT-6 Luna", documentID: docA, now: t0) == nil)
+    check(RevertToRawState.make(finalText: "你好！", rawText: "你好", polished: false, aiModel: "GPT-6 Luna", documentID: docA, now: t0) == nil)
+    check(RevertToRawState.make(finalText: "你好！", rawText: "", polished: true, aiModel: "GPT-6 Luna", documentID: docA, now: t0) == nil)
+
+    let revert = RevertToRawState.make(finalText: "你好，世界！", rawText: "你好世界", polished: true, aiModel: "GPT-6 Luna", documentID: docA, now: t0)!
+    check(!revert.isExpired(now: t0 + 5.9))
+    check(revert.isExpired(now: t0 + 6.0))
+    // Valid revert within 6s on same doc with matching suffix
+    let resolved = revert.resolveRevert(currentDocumentID: docA, beforeInput: "前文你好，世界！", hasSelection: false, now: t0 + 2.0)
+    check(resolved?.deleteCount == "你好，世界！".count && resolved?.replacement == "你好世界")
+    // Rejects wrong document, active selection, moved cursor, or expired window
+    check(revert.resolveRevert(currentDocumentID: docB, beforeInput: "前文你好，世界！", hasSelection: false, now: t0 + 2.0) == nil)
+    check(revert.resolveRevert(currentDocumentID: docA, beforeInput: "前文你好，世界！", hasSelection: true, now: t0 + 2.0) == nil)
+    check(revert.resolveRevert(currentDocumentID: docA, beforeInput: "已经移动光标", hasSelection: false, now: t0 + 2.0) == nil)
+    check(revert.resolveRevert(currentDocumentID: docA, beforeInput: "前文你好，世界！", hasSelection: false, now: t0 + 6.1) == nil)
+
+    // Verify no UIPasteControl introduced anywhere in MypelessKeyboard
+    let kbdDir = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("MypelessKeyboard")
+    let files = try FileManager.default.contentsOfDirectory(at: kbdDir, includingPropertiesForKeys: nil)
+    var scrollEdgeCount = 0
+    for f in files where f.pathExtension == "swift" {
+        let src = try String(contentsOf: f, encoding: .utf8)
+        let nonCommentLines = src.split(separator: "\n", omittingEmptySubsequences: false)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+            .joined(separator: "\n")
+        check(!nonCommentLines.contains("UIPasteControl"))
+        var searchRange = nonCommentLines.startIndex..<nonCommentLines.endIndex
+        while let r = nonCommentLines.range(of: ".disableKeyboardScrollEdgeEffects()", range: searchRange) {
+            scrollEdgeCount += 1
+            searchRange = r.upperBound..<nonCommentLines.endIndex
+        }
+    }
+    check(scrollEdgeCount == 5)
+}
+print("Scheme B inline voice (VoicePopQueue, NDJSON phases, skip polish, inline markedText, recovery bar & revert-to-raw) tests passed")
