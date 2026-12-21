@@ -1485,3 +1485,219 @@ do {
     check(h.proxy.clearBeforeInsertViolations == 0)
 }
 print("Inline marked text state machine tests passed")
+
+// MARK: - 14. TopStripStateMachine Animation Race & Self-Healing + Quick Voice Visibility
+
+do {
+    // Simulated UIView slot table driven by TopStripStateMachine
+    final class FakeSlotView {
+        var isHidden: Bool
+        var alpha: CGFloat
+        init(isHidden: Bool, alpha: CGFloat) {
+            self.isHidden = isHidden
+            self.alpha = alpha
+        }
+    }
+
+    var sm = TopStripStateMachine()
+    var stripHidden = false
+    var views: [TopStripSlot: FakeSlotView] = [:]
+    for slot in TopStripSlot.allCases {
+        views[slot] = FakeSlotView(isHidden: slot != .idle, alpha: slot == .idle ? 1 : 0)
+    }
+
+    func apply(_ tx: TopStripModeTransition) -> (() -> Void)? {
+        if tx.isStripHidden {
+            stripHidden = true
+            return nil
+        }
+        stripHidden = false
+        if tx.animated {
+            for slot in TopStripSlot.allCases {
+                let v = views[slot]!
+                let visible = tx.visibleSlots.contains(slot)
+                if visible && v.isHidden {
+                    v.alpha = 0
+                    v.isHidden = false
+                }
+                v.alpha = visible ? 1 : 0
+            }
+            let gen = tx.generation
+            return {
+                guard let toHide = sm.finishModeAnimation(generation: gen) else { return }
+                for slot in toHide {
+                    views[slot]!.isHidden = true
+                }
+            }
+        } else {
+            for slot in TopStripSlot.allCases {
+                let v = views[slot]!
+                let visible = tx.visibleSlots.contains(slot)
+                v.isHidden = !visible
+                v.alpha = visible ? 1 : 0
+            }
+            return nil
+        }
+    }
+
+    func snapshot() -> [TopStripSlot: TopStripSlotObservation] {
+        var out = [TopStripSlot: TopStripSlotObservation]()
+        for (slot, v) in views {
+            out[slot] = TopStripSlotObservation(isHidden: v.isHidden, alpha: v.alpha)
+        }
+        return out
+    }
+
+    // 14.1 Core P0 regression: rapid idle -> composing -> idle within 140ms.
+    // Old composing completion arrives AFTER switching back to idle and MUST NOT hide idle!
+    let staleComposingCompletion = apply(sm.transition(to: .composing, animated: true))
+    check(staleComposingCompletion != nil)
+    check(sm.mode == .composing && !views[.candidate]!.isHidden)
+
+    let idleCompletion = apply(sm.transition(to: .idle, animated: true))
+    check(idleCompletion != nil)
+    check(sm.mode == .idle && !views[.idle]!.isHidden && views[.idle]!.alpha == 1)
+
+    // Interrupted composing animation finishes FIRST (the exact P0 bug trigger!)
+    staleComposingCompletion?()
+    check(!views[.idle]!.isHidden && views[.idle]!.alpha == 1)
+
+    // Current idle animation finishes next
+    idleCompletion?()
+    check(!views[.idle]!.isHidden && views[.idle]!.alpha == 1)
+    check(views[.candidate]!.isHidden)
+
+    // 14.2 High-frequency multi-hop burst with out-of-order delayed completions
+    var pendingCompletions = [() -> Void]()
+    let burst: [TopStripMode] = [
+        .composing, .association, .composing, .idle,
+        .englishSuggestions, .idle, .composing, .idle, .association, .idle
+    ]
+    for next in burst {
+        if let done = apply(sm.transition(to: next, animated: true)) {
+            pendingCompletions.append(done)
+        }
+    }
+    // Fire all stale completions in reverse order BEFORE the final completion
+    let finalDone = pendingCompletions.removeLast()
+    for stale in pendingCompletions.reversed() {
+        stale()
+        check(!views[.idle]!.isHidden && views[.idle]!.alpha == 1)
+    }
+    finalDone()
+    check(sm.mode == .idle && !views[.idle]!.isHidden && views[.idle]!.alpha == 1)
+    for slot in TopStripSlot.allCases where slot != .idle {
+        check(views[slot]!.isHidden)
+    }
+
+    // 14.3 Idempotent self-healing reconcileVisibility() when mode == next
+    // Simulate corrupted hidden idleContainer or half-faded alpha
+    views[.idle]!.isHidden = true
+    views[.idle]!.alpha = 0.0
+    let healed1 = sm.reconcileIfNeeded(stripHidden: stripHidden, observations: snapshot())
+    check(healed1 != nil && !healed1!.animated && healed1!.visibleSlots == [.idle])
+    _ = apply(healed1!)
+    check(!views[.idle]!.isHidden && views[.idle]!.alpha == 1)
+
+    views[.idle]!.alpha = 0.45
+    let healed2 = sm.reconcileIfNeeded(stripHidden: stripHidden, observations: snapshot())
+    check(healed2 != nil)
+    _ = apply(healed2!)
+    check(!views[.idle]!.isHidden && views[.idle]!.alpha == 1)
+
+    // Healthy state requires zero reconciliation
+    check(sm.reconcileIfNeeded(stripHidden: stripHidden, observations: snapshot()) == nil)
+
+    // Hidden transition invalidates in-flight animation
+    let beforeHidden = apply(sm.transition(to: .composing, animated: true))
+    _ = apply(sm.transition(to: .hidden, animated: false))
+    check(stripHidden)
+    beforeHidden?() // stale, must be ignored
+    check(sm.mode == .hidden && stripHidden)
+    _ = apply(sm.transition(to: .idle, animated: false))
+    check(!stripHidden && !views[.idle]!.isHidden && views[.idle]!.alpha == 1)
+
+    // 14.4 Polish button rapid true -> false -> true completion race & self-healing
+    var polishHidden = true
+    var polishAlpha: CGFloat = 0
+    let p1 = sm.beginPolishTransition(visible: true, animated: true)
+    polishHidden = false; polishAlpha = 1
+    let p2 = sm.beginPolishTransition(visible: false, animated: true)
+    polishAlpha = 0
+    let p3 = sm.beginPolishTransition(visible: true, animated: true)
+    polishHidden = false; polishAlpha = 1
+    // Stale p2 (hide) completion must return false and NOT hide polish button!
+    check(!sm.finishPolishAnimation(generation: p1.generation))
+    check(!sm.finishPolishAnimation(generation: p2.generation))
+    check(!sm.finishPolishAnimation(generation: p3.generation))
+    check(!polishHidden && polishAlpha == 1)
+    // Corrupted polish button heals cleanly
+    polishHidden = true
+    check(sm.needsPolishReconcile(isHidden: polishHidden, alpha: polishAlpha))
+
+    // 14.5 Quick voice button appears ONLY in .association & .englishSuggestions (never .composing)
+    let allModes: [TopStripMode] = [
+        .hidden, .trackpad, .voice, .drawer, .candidateExpanded,
+        .composing, .association, .englishSuggestions, .clipboard, .autofill, .idle
+    ]
+    for m in allModes {
+        let slots = TopStripStateMachine.visibleSlots(for: m)
+        let expectQuickVoice = (m == .association || m == .englishSuggestions)
+        check(m.showsQuickVoiceButton == expectQuickVoice)
+        check(slots.contains(.quickVoice) == expectQuickVoice)
+    }
+    check(TopStripStateMachine.visibleSlots(for: .association) == [.candidate, .quickVoice])
+    check(TopStripStateMachine.visibleSlots(for: .englishSuggestions) == [.english, .quickVoice])
+    check(TopStripStateMachine.visibleSlots(for: .composing) == [.candidate])
+    check(TopStripStateMachine.visibleSlots(for: .candidateExpanded) == [.candidate])
+}
+print("TopStripStateMachine animation race, self-healing & quick voice tests passed")
+
+// MARK: - 15. HostVoiceBridgeSpec Armed Heartbeat & URL Routing Tests
+
+do {
+    let now: TimeInterval = 1_760_000_000
+    check(HostVoiceBridgeSpec.idleArmTimeoutSeconds == 900)
+    check(HostVoiceBridgeSpec.isArmed(payload: [
+        "armed": true,
+        "armedUntil": now + 900,
+        "heartbeat": now - 10
+    ], now: now))
+    // Expired 15-minute window
+    check(!HostVoiceBridgeSpec.isArmed(payload: [
+        "armed": true,
+        "armedUntil": now - 1,
+        "heartbeat": now - 5
+    ], now: now))
+    // Stale heartbeat (host process suspended/terminated by iOS)
+    check(!HostVoiceBridgeSpec.isArmed(payload: [
+        "armed": true,
+        "armedUntil": now + 600,
+        "heartbeat": now - 46
+    ], now: now))
+    // Explicit disarm or missing payload
+    check(!HostVoiceBridgeSpec.isArmed(payload: [
+        "armed": false,
+        "armedUntil": now + 600,
+        "heartbeat": now
+    ], now: now))
+    check(!HostVoiceBridgeSpec.isArmed(payload: nil, now: now))
+
+    // URL parsing
+    check(HostVoiceBridgeSpec.parseArmURL("mypeless-remote://voice-arm") == (true, false))
+    check(HostVoiceBridgeSpec.parseArmURL("mypeless-remote-beta://voice-arm") == (true, false))
+    check(HostVoiceBridgeSpec.parseArmURL("mypeless-remote://voice-arm?start=1") == (true, true))
+    check(HostVoiceBridgeSpec.parseArmURL("mypeless-remote-beta://voice-arm?start=true") == (true, true))
+    check(HostVoiceBridgeSpec.parseArmURL("mypeless-remote://voice-arm?start=0") == (true, false))
+    check(HostVoiceBridgeSpec.parseArmURL("mypeless-remote://dictate") == (false, false))
+    check(HostVoiceBridgeSpec.parseArmURL("https://example.com/voice-arm") == (false, false))
+
+    // Channel-isolated Darwin notification names
+    check(HostVoiceBridgeSpec.startNotification(isBeta: false) == "mypeless.ime.voice.start")
+    check(HostVoiceBridgeSpec.stopNotification(isBeta: false) == "mypeless.ime.voice.stop")
+    check(HostVoiceBridgeSpec.cancelNotification(isBeta: false) == "mypeless.ime.voice.cancel")
+    check(HostVoiceBridgeSpec.stateNotification(isBeta: false) == "mypeless.ime.voice.state")
+    check(HostVoiceBridgeSpec.startNotification(isBeta: true) == "mypeless.ime.voice.start.beta")
+    check(HostVoiceBridgeSpec.stateNotification(isBeta: true) == "mypeless.ime.voice.state.beta")
+}
+print("HostVoiceBridgeSpec armed heartbeat & URL routing tests passed")

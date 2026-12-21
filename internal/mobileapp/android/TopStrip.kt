@@ -255,8 +255,53 @@ internal class TopStrip(
         addView(collapseBtn, LinearLayout.LayoutParams(keyboard.dp(40), LayoutParams.MATCH_PARENT))
     }
 
-    // Slot 3b / 4: Horizontal scrolling CandidateBar
-    val candidateBar = CandidateBar(keyboard, ime).apply { visibility = GONE }
+    // Slot 3b / 4: Horizontal scrolling CandidateBar + persistent circular quick-voice button in association & English suggestion modes
+    val candidateBar = CandidateBar(keyboard, ime)
+    private val quickVoiceCircleDp = if (keyboard.landscape) 32 else 34
+    private val quickVoiceCirclePx = keyboard.dp(quickVoiceCircleDp)
+    private val candidateQuickVoiceDivider = View(ime).apply {
+        setBackgroundColor(keyboard.hairlineColor)
+        visibility = GONE
+    }
+    private val candidateQuickVoiceBtn = ImageView(ime).apply {
+        scaleType = ImageView.ScaleType.CENTER
+        isClickable = false
+        isFocusable = false
+        setImageDrawable(WaveformPulseDrawable(keyboard.voiceMintIcon, keyboard.dpf(1f)))
+        background = keyboard.cardDrawable(
+            fill = keyboard.voiceMintBg,
+            border = keyboard.voiceMintBorder,
+            radiusDp = quickVoiceCircleDp / 2,
+            borderWidthDp = 0.5f
+        )
+    }
+    private val candidateQuickVoiceHost = FrameLayout(ime).apply {
+        contentDescription = "语音输入"
+        background = keyboard.flatRipple(
+            fill = Color.TRANSPARENT,
+            radiusDp = quickVoiceCircleDp / 2,
+            hInsetDp = 4f,
+            vInsetDp = 4f
+        )
+        addView(
+            candidateQuickVoiceBtn,
+            LayoutParams(quickVoiceCirclePx, quickVoiceCirclePx, Gravity.CENTER)
+        )
+        visibility = GONE
+        setOnClickListener {
+            performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+            keyboard.playKeySound()
+            ime.triggerVoice()
+        }
+    }
+    private val candidateSlotRow = LinearLayout(ime).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        visibility = GONE
+        addView(candidateBar, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
+        addView(candidateQuickVoiceDivider, LinearLayout.LayoutParams(1, keyboard.dp(18)))
+        addView(candidateQuickVoiceHost, LinearLayout.LayoutParams(quickVoiceCirclePx + keyboard.dp(12), LayoutParams.MATCH_PARENT))
+    }
 
     // Slot 3c: Android 11+ Inline Autofill strip (hardware-accelerated SurfaceView-safe container)
     private val inlineDrawerBtn = ImageView(ime).apply {
@@ -558,7 +603,7 @@ internal class TopStrip(
         setPadding(0, keyboard.topStripTopPad, 0, 0)
         addView(idleBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(drawerBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        addView(candidateBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        addView(candidateSlotRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(expandedHeader, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(inlineAutofillBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(voiceBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
@@ -578,12 +623,30 @@ internal class TopStrip(
         setMeasuredDimension(measuredWidth, resolvedHeight)
     }
 
+    private fun slotView(slot: Slot): View = when (slot) {
+        Slot.IDLE -> idleBar
+        Slot.DRAWER -> drawerBar
+        Slot.CANDIDATES -> candidateSlotRow
+        Slot.EXPANDED_HEADER -> expandedHeader
+        Slot.INLINE_AUTOFILL -> inlineAutofillBar
+        Slot.VOICE -> voiceBar
+        Slot.TRACKPAD -> trackpadView
+    }
+
     private fun switchSlot(next: Slot) {
-        if (activeSlot == next) return
+        if (activeSlot == next) {
+            val target = slotView(next)
+            if (target.visibility != VISIBLE || target.alpha < 0.99f) {
+                target.animate().cancel()
+                target.visibility = VISIBLE
+                target.alpha = 1f
+            }
+            return
+        }
         activeSlot = next
         idleBar.visibility = if (next == Slot.IDLE) VISIBLE else GONE
         drawerBar.visibility = if (next == Slot.DRAWER) VISIBLE else GONE
-        candidateBar.visibility = if (next == Slot.CANDIDATES) VISIBLE else GONE
+        candidateSlotRow.visibility = if (next == Slot.CANDIDATES) VISIBLE else GONE
         expandedHeader.visibility = if (next == Slot.EXPANDED_HEADER) VISIBLE else GONE
         inlineAutofillBar.visibility = if (next == Slot.INLINE_AUTOFILL) VISIBLE else GONE
         voiceBar.visibility = if (next == Slot.VOICE) VISIBLE else GONE
@@ -601,15 +664,7 @@ internal class TopStrip(
             return
         }
 
-        val target = when (next) {
-            Slot.IDLE -> idleBar
-            Slot.DRAWER -> drawerBar
-            Slot.CANDIDATES -> candidateBar
-            Slot.EXPANDED_HEADER -> expandedHeader
-            Slot.INLINE_AUTOFILL -> inlineAutofillBar
-            Slot.VOICE -> voiceBar
-            Slot.TRACKPAD -> trackpadView
-        }
+        val target = slotView(next)
         target.animate().cancel()
         target.alpha = 0.25f
         target.animate().alpha(1f).setDuration(120L).start()
@@ -733,6 +788,11 @@ internal class TopStrip(
         allowExpand: Boolean
     ) {
         switchSlot(Slot.CANDIDATES)
+        // Pin compact circular voice button on the right in association & English suggestion modes
+        // without affecting Pinyin composing's expand/collapse chevron.
+        val showQuickVoice = !composing
+        candidateQuickVoiceDivider.visibility = if (showQuickVoice) VISIBLE else GONE
+        candidateQuickVoiceHost.visibility = if (showQuickVoice) VISIBLE else GONE
         candidateBar.render(
             items = items,
             composing = composing,
@@ -741,7 +801,7 @@ internal class TopStrip(
             showLeftDrawerBtn = showLeftDrawerBtn,
             scrollResetKey = scrollResetKey,
             isEnglishMode = isEnglishMode,
-            allowExpand = allowExpand
+            allowExpand = if (composing) allowExpand else false
         )
     }
 

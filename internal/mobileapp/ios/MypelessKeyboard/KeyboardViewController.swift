@@ -1,6 +1,5 @@
 import CryptoKit
 import UIKit
-import WebKit
 
 enum Palette {
     static func rgb(_ value: Int, alpha: CGFloat = 1) -> UIColor {
@@ -332,7 +331,7 @@ private actor ExternalPackLoader {
     }
 }
 
-final class KeyboardViewController: UIInputViewController, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
+final class KeyboardViewController: UIInputViewController {
     private enum Phase { case idle, opening, recording, processing }
     private var phase = Phase.idle
     private var host: [String: Any]?
@@ -348,6 +347,15 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var reachedLimit = false
     private var pending: String?
     private var fallback = false
+    private var needsVoiceArm = false
+    private var hostVoiceArmed = false
+    private var hostBridgeSessionID: String?
+    private var lastHostBridgeSeq = -1
+    private var hostBridgeDeliveredSessionID: String?
+    private var hostStartAckTimer: Timer?
+    private var hostProcessingTimeout: Timer?
+    private var fetchingHostVoiceState = false
+    private var hostVoiceStateQueued = false
     private var generation = 0
     private var origin: String?
     private var liveText = ""
@@ -355,7 +363,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var previewTask: IMERouteTask?
     private var previewBytes = 0
     private var lastPreview = Date()
-    private var web: WKWebView?
     private var audio = Data()
     private var clock: Timer?
     private var started = Date()
@@ -588,7 +595,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(), { _, _, _, _, _ in
             DispatchQueue.main.async { NotificationCenter.default.post(name: .imeReady, object: nil) }
         }, IMEStore.resultNotification, nil, .deliverImmediately)
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(), { _, _, _, _, _ in
+            DispatchQueue.main.async { NotificationCenter.default.post(name: .imeHostVoiceState, object: nil) }
+        }, HostVoiceBridgeSpec.stateNotification(isBeta: Self.isBetaChannel) as CFString, nil, .deliverImmediately)
         NotificationCenter.default.addObserver(self, selector: #selector(receive), name: .imeReady, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleHostVoiceStateNotification), name: .imeHostVoiceState, object: nil)
         loadSupplementaryLexicon()
     }
 
@@ -742,6 +753,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let currentAppear = appearGeneration
         visible = true
         fallback = false
+        needsVoiceArm = false
         showingVoice = false
         drawerOpen = false
         candidateExpanded = false
@@ -812,6 +824,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         pendingHeightSync = false
         retry?.invalidate()
         expiry?.invalidate()
+        hostStartAckTimer?.invalidate(); hostStartAckTimer = nil
+        hostProcessingTimeout?.invalidate(); hostProcessingTimeout = nil
+        fetchingHostVoiceState = false
+        hostVoiceStateQueued = false
         submission?.cancel(); submission = nil
         buffered = nil
         pending = nil
@@ -819,6 +835,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         candidateExpanded = false
         closeCapture()
         phase = .idle
+        needsVoiceArm = false
         liveText = ""
         host = nil
         routes = []
@@ -856,6 +873,13 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             let prefs = IMEStore.load("prefs")
             var loadedHosts = [[String: Any]]()
             var loadedChoice: Int?
+            var armed = false
+            if fullAccess {
+                armed = HostVoiceBridgeSpec.isArmed(
+                    payload: IMEStore.load(HostVoiceBridgeSpec.armedAccount),
+                    now: Date().timeIntervalSince1970
+                )
+            }
             if fullAccess, let config = IMEStore.load() {
                 loadedHosts = (config["hosts"] as? [[String: Any]] ?? [config]).map {
                     var item = $0
@@ -871,6 +895,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.visible, self.appearGeneration == appearGeneration else { return }
+
+                self.hostVoiceArmed = armed
+                self.topStrip.setVoiceArmed(armed)
 
                 if let rawHeight = prefs?["keyboardHeight"] as? String {
                     let parsed = KeyboardHeightPreset.parse(rawHeight)
@@ -2103,9 +2130,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         polish()
     }
 
+    private static let isBetaChannel: Bool = {
+        (Bundle.main.bundleIdentifier ?? "").split(separator: ".").contains("beta")
+    }()
+
     private static let hostAppScheme: String = {
-        let isBeta = (Bundle.main.bundleIdentifier ?? "").split(separator: ".").contains("beta")
-        return isBeta ? "mypeless-remote-beta" : "mypeless-remote"
+        isBetaChannel ? "mypeless-remote-beta" : "mypeless-remote"
     }()
 
     private func openSettingsPage() {
@@ -2139,7 +2169,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 if let hostConfig = self.host {
                     self.triggerDomainSync(hostConfig: hostConfig)
                 }
-                if self.phase == .opening, self.web == nil {
+                if self.phase == .opening, self.hostBridgeSessionID == nil, self.sharedID == nil {
                     if self.drawerOpen {
                         self.refreshDrawerHosts()
                         self.refreshDrawerCardState()
@@ -2289,7 +2319,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let message = message ?? feedbackMessage
         let recording = phase == .recording
         let waiting = phase == .processing || phase == .opening
-        let needsGuide = !hasFullAccess || hosts.isEmpty || (fallback && phase == .idle)
+        let needsGuide = !hasFullAccess || hosts.isEmpty || ((fallback || needsVoiceArm) && phase == .idle)
         attention = needsGuide || (!waiting && pending == nil && phase == .idle && message != nil)
 
         let label = (host ?? choice.map { hosts[$0] })?["hostName"] as? String
@@ -2305,14 +2335,17 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         )
         updateStatusDot()
         topStrip.setVoiceEnabled(!secure)
+        topStrip.setVoiceArmed(hostVoiceArmed && hasFullAccess && !secure)
         syncTopStripMode()
 
-        guide.setImage(UIImage(systemName: fallback ? "mic.fill" : hasFullAccess ? "desktopcomputer" : "lock.fill"), for: .normal)
-        guide.setTitle("  打开主 App", for: .normal)
-        guide.accessibilityLabel = !hasFullAccess ? "打开主 App，键盘需完全访问" : host == nil ? "打开主 App 选择电脑" : "打开主 App 录音"
+        let guideIconName = needsVoiceArm ? "waveform.circle.fill" : (fallback ? "mic.fill" : hasFullAccess ? "desktopcomputer" : "lock.fill")
+        let guideTitle = needsVoiceArm ? "  激活后台语音" : "  打开主 App"
+        guide.setImage(UIImage(systemName: guideIconName), for: .normal)
+        guide.setTitle(guideTitle, for: .normal)
+        guide.accessibilityLabel = !hasFullAccess ? "打开主 App，键盘需完全访问" : hosts.isEmpty ? "打开主 App 配对电脑" : needsVoiceArm ? "前往主 App 激活后台语音通道" : "打开主 App 录音"
         guide.isHidden = !needsGuide
         voice.isHidden = needsGuide
-        wave.isHidden = !recording || (web == nil && sharedID == nil)
+        wave.isHidden = !recording || (hostBridgeSessionID == nil && sharedID == nil)
         if !recording { heights.forEach { $0.constant = 5 } }
         updatePolish()
         voice.isEnabled = recording || (!waiting && pending == nil)
@@ -2324,7 +2357,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         discard.isHidden = pending == nil && phase == .idle
         discard.setTitle(phase == .idle ? " 放弃" : " 取消", for: .normal)
         discard.accessibilityLabel = phase == .idle ? "放弃" : "取消"
-        let interrupted = recording && web == nil && sharedID == nil && !audio.isEmpty
+        let interrupted = recording && hostBridgeSessionID == nil && sharedID == nil && !audio.isEmpty
         let send = interrupted && host != nil
         let symbol = UIImage(systemName: send ? "paperplane.fill" : recording ? "stop.fill" : "mic.fill",
                              withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .semibold))
@@ -2339,11 +2372,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     private func statusTitle(recording: Bool, needsGuide: Bool) -> String {
+        if needsVoiceArm && phase == .idle { return "需激活后台语音" }
         if needsGuide { return "需要设置" }
-        if recording { return "录音中 · " + (sharedID == nil ? "本机" : "共享") }
+        if recording { return "录音中 · " + (sharedID != nil ? "共享" : "后台麦") }
         if phase == .opening { return "正在连接" }
         if phase == .processing { return buffered == nil ? "正在处理" : "等待连接" }
-        guard let route else { return discovery != nil ? "探测中…" : "离线 · 可缓存" }
+        guard let route else { return discovery != nil ? "探测中…" : "离线" }
         return route.ai == nil ? "AI 状态未知" : route.ai == true ? "已就绪 · AI" : "就绪 · 未配置 AI"
     }
 
@@ -2366,12 +2400,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
         if needsGuide {
             setPreview(!hasFullAccess ? "开启完全访问后，本键盘即可直接语音输入，并在原输入框安全预览与替换文字。"
-                        : host == nil ? "请先打开主 App 并选择一台电脑，再返回键盘开始语音输入。"
-                        : "本机录音暂不可用，可点按主操作打开主 App 录音。", tone: .placeholder)
-            return
-        }
-        if recording && host == nil && web != nil {
-            setPreview("正在本机缓存，最多录音 60 秒。连接后自动转写。", tone: .placeholder)
+                        : hosts.isEmpty ? "请先打开主 App 并配对一台电脑，再返回键盘开始语音输入。"
+                        : needsVoiceArm ? "首次使用需前往 Mypeless Remote 激活一次后台麦克风，激活后 15 分钟内免跳转秒开语音。"
+                        : "当前麦克风暂不可用，可轻点下方按钮前往主 App 激活后台语音。", tone: .placeholder)
             return
         }
         if recording, liveText.isEmpty, let message, !Self.isClock(message) {
@@ -2384,14 +2415,14 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             return
         }
         if phase == .opening {
-            setPreview(message ?? "正在连接电脑…", tone: .placeholder)
+            setPreview(message ?? "正在连接语音通道…", tone: .placeholder)
             return
         }
         if phase == .processing {
             setPreview(message ?? "正在处理…", tone: .placeholder)
             return
         }
-        setPreview(message ?? "轻点「听写」开始说话",
+        setPreview(message ?? (hostVoiceArmed ? "后台语音已就绪，轻点「听写」立即说话" : "轻点「听写」开始说话"),
                    tone: message == nil ? .placeholder : .feedback)
     }
 
@@ -2471,7 +2502,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     private func refreshLayers() {
         let dark = traitCollection.userInterfaceStyle == .dark
-        let guideColor = fallback ? Palette.mint : Palette.amber
+        let guideColor = (fallback || needsVoiceArm) ? Palette.mint : Palette.amber
         guide.tintColor = guideColor
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -2559,6 +2590,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         showingVoice = false
         feedbackMessage = nil
         fallback = false
+        needsVoiceArm = false
         pending = nil
         resetTyping()
         if visible { retry?.invalidate(); refreshRoutes(); grid.refresh() }
@@ -2572,30 +2604,18 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     private func requestPreview() {
-        let current = generation
-        guard previewTask == nil, let host,
-              Date().timeIntervalSince(lastPreview) >= (sharedID == nil ? 1.2 : 1) else { return }
-        if let id = sharedID {
-            lastPreview = Date()
-            previewTask = IMECompute().shared(host, "preview", id: id, done: { [weak self] result in
-                guard let self, self.sharedID == id, self.phase == .recording else { return }
-                self.previewTask = nil
-                guard let result, self.hasFullAccess else { return }
-                self.lastChunk = Date()
-                self.updateWave(result["rms"] as? Double ?? 0)
-                if let text = result["text"] as? String, !text.isEmpty { self.applyTranscript(text, final: false) }
-                if result["active"] as? Bool == false { self.dictate() }
-            })
-            return
-        }
-        guard audio.count > previewBytes, let page = web else { return }
-        previewBytes = audio.count
+        guard previewTask == nil, let host, let id = sharedID,
+              Date().timeIntervalSince(lastPreview) >= 1 else { return }
         lastPreview = Date()
-        previewTask = IMECompute().send(host, audio: audio, preview: true) { [weak self, weak page] text in
-            guard let self, self.generation == current, let page, self.web === page, self.phase == .recording else { return }
+        previewTask = IMECompute().shared(host, "preview", id: id, done: { [weak self] result in
+            guard let self, self.sharedID == id, self.phase == .recording else { return }
             self.previewTask = nil
-            if let text, self.hasFullAccess { self.applyTranscript(text, final: false) }
-        }
+            guard let result, self.hasFullAccess else { return }
+            self.lastChunk = Date()
+            self.updateWave(result["rms"] as? Double ?? 0)
+            if let text = result["text"] as? String, !text.isEmpty { self.applyTranscript(text, final: false) }
+            if result["active"] as? Bool == false { self.dictate() }
+        })
     }
 
     @objc private func polish() {
@@ -2666,18 +2686,50 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             render()
             return
         }
-        var route = "confirm-dictation"
-        if let device = host?["deviceID"] as? String, let token = host?["computeToken"] as? String {
-            do {
-                try IMEStore.save(["value": device, "target": token, "context": fingerprint ?? "", "time": Date().timeIntervalSince1970], account: "request")
-                route = "dictate"
-            } catch { route = "confirm-dictation" }
+        if needsVoiceArm || !hosts.isEmpty {
+            openVoiceArm()
+            return
         }
-        guard let url = URL(string: "\(Self.hostAppScheme)://" + route) else { return }
+        guard let url = URL(string: "\(Self.hostAppScheme)://confirm-dictation") else { return }
         openExternalURL(url) { [weak self] opened in
             guard let self, !opened, self.visible else { return }
             self.feedbackMessage = "请切换到「Mypeless Remote」App 继续操作"
             self.render()
+        }
+    }
+
+    private func selectedHostConfig() -> [String: Any]? {
+        if let host { return host }
+        if let choice, hosts.indices.contains(choice) { return hosts[choice] }
+        return hosts.first
+    }
+
+    private func openVoiceArm(autoStart: Bool = false) {
+        guard hasFullAccess else {
+            feedbackMessage = "请先打开「Mypeless Remote」App 并在系统设置中开启完全访问"
+            render()
+            return
+        }
+        let targetConfig = selectedHostConfig()
+        var payload: [String: Any] = [
+            "mode": HostVoiceBridgeSpec.armRequestMode,
+            "autoStart": autoStart,
+            "context": fingerprint ?? "",
+            "time": Date().timeIntervalSince1970
+        ]
+        if let device = targetConfig?["deviceID"] as? String { payload["value"] = device }
+        if let token = targetConfig?["computeToken"] as? String { payload["target"] = token }
+        try? IMEStore.save(payload, account: "request")
+
+        let query = autoStart ? "?start=1" : ""
+        guard let url = URL(string: "\(Self.hostAppScheme)://voice-arm\(query)") else { return }
+        openExternalURL(url) { [weak self] opened in
+            guard let self, self.visible else { return }
+            if !opened {
+                self.needsVoiceArm = true
+                self.feedbackMessage = "请轻点下方按钮，或手动切换到「Mypeless Remote」激活后台语音"
+                self.render()
+            }
         }
     }
 
@@ -2744,6 +2796,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         guard !secure, hasFullAccess, !hosts.isEmpty else { reject(); return }
         if phase == .recording {
             expiry?.invalidate()
+            if let sid = hostBridgeSessionID {
+                stopHostVoiceRecording(sessionID: sid)
+                return
+            }
             let pcm = audio, id = sharedID
             sharedID = nil
             closeCapture()
@@ -2772,13 +2828,21 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         phase = .opening
         feedbackMessage = nil
         fallback = false
+        needsVoiceArm = false
         if host == nil, discovery != nil { render("正在寻找电脑…"); return }
         beginCapture()
     }
 
+    // 3-tier priority voice capture:
+    // Priority 1: Mac WebRTC shared mic (shared-dictate) if already live.
+    // Priority 2: Host app armed background AVAudioEngine via Darwin notifications (zero jump, zero WKWebView).
+    // Priority 3: One-time jump to mypeless-remote://voice-arm to arm the background channel.
     private func beginCapture() {
-        guard let host else { beginLocalCapture(); return }
-        render("正在连接电脑…")
+        guard let host else {
+            beginHostOrArmCapture(autoOpenArm: true)
+            return
+        }
+        render("正在连接语音通道…")
         let current = generation
         IMECompute().shared(host, "start", done: { [weak self] result in
             let id = result?["sessionId"] as? String
@@ -2788,7 +2852,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 return
             }
             guard result?["shared"] as? Bool == true, let id, !id.isEmpty else {
-                self.beginLocalCapture()
+                self.beginHostOrArmCapture(autoOpenArm: true)
                 return
             }
             self.sharedID = id
@@ -2802,25 +2866,229 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         })
     }
 
-    private func beginLocalCapture() {
-        render("正在打开麦克风…")
-        IMEStore.notifyCapture(true)
-        let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
-        config.allowsInlineMediaPlayback = true
-        config.mediaTypesRequiringUserActionForPlayback = []
-        config.userContentController.add(self, name: "capture")
-        let page = WKWebView(frame: CGRect(x: 0, y: 0, width: 1, height: 1), configuration: config)
-        page.alpha = 0.01
-        page.isUserInteractionEnabled = false
-        page.accessibilityElementsHidden = true
-        page.navigationDelegate = self
-        page.uiDelegate = self
-        view.addSubview(page)
-        web = page
-        page.loadHTMLString(Self.capturePage, baseURL: URL(string: "https://localhost/"))
+    private func beginHostOrArmCapture(autoOpenArm: Bool) {
+        let current = generation
+        storeQueue.async { [weak self] in
+            let armedPayload = IMEStore.load(HostVoiceBridgeSpec.armedAccount)
+            let armed = HostVoiceBridgeSpec.isArmed(payload: armedPayload, now: Date().timeIntervalSince1970)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.visible, self.generation == current, self.phase == .opening else { return }
+                self.hostVoiceArmed = armed
+                self.topStrip.setVoiceArmed(armed && self.hasFullAccess && !self.secure)
+                if armed {
+                    self.startHostVoiceRecording()
+                } else {
+                    self.promptVoiceArm(autoOpen: autoOpenArm, reason: nil)
+                }
+            }
+        }
+    }
+
+    private func startHostVoiceRecording() {
+        let sid = UUID().uuidString
+        let current = generation
+        let targetConfig = selectedHostConfig()
+        var cmd: [String: Any] = [
+            "action": "start",
+            "sessionId": sid,
+            "context": origin ?? "",
+            "time": Date().timeIntervalSince1970
+        ]
+        if let token = targetConfig?["computeToken"] as? String { cmd["target"] = token }
+        if let device = targetConfig?["deviceID"] as? String { cmd["deviceID"] = device }
+
+        hostBridgeSessionID = sid
+        lastHostBridgeSeq = -1
         started = Date()
-        clock = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
+        lastChunk = started
+        render("正在启动后台麦…")
+
+        let startNotif = HostVoiceBridgeSpec.startNotification(isBeta: Self.isBetaChannel) as CFString
+        storeQueue.async {
+            try? IMEStore.save(cmd, account: HostVoiceBridgeSpec.commandAccount)
+            CFNotificationCenterPostNotification(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                CFNotificationName(startNotif),
+                nil, nil, true
+            )
+        }
+
+        hostStartAckTimer?.invalidate()
+        hostStartAckTimer = Timer.scheduledTimer(withTimeInterval: HostVoiceBridgeSpec.startAckTimeoutSeconds, repeats: false) { [weak self] _ in
+            guard let self, self.generation == current, self.hostBridgeSessionID == sid, self.phase == .opening else { return }
+            self.hostBridgeSessionID = nil
+            self.hostVoiceArmed = false
+            self.topStrip.setVoiceArmed(false)
+            self.promptVoiceArm(autoOpen: false, reason: "后台语音通道已休眠，轻点下方按钮一键重新激活")
+        }
+    }
+
+    private func stopHostVoiceRecording(sessionID: String) {
+        clock?.invalidate(); clock = nil
+        hostStartAckTimer?.invalidate(); hostStartAckTimer = nil
+        phase = .processing
+        render("电脑转写中…")
+
+        let cmd: [String: Any] = [
+            "action": "stop",
+            "sessionId": sessionID,
+            "time": Date().timeIntervalSince1970
+        ]
+        let stopNotif = HostVoiceBridgeSpec.stopNotification(isBeta: Self.isBetaChannel) as CFString
+        storeQueue.async {
+            try? IMEStore.save(cmd, account: HostVoiceBridgeSpec.commandAccount)
+            CFNotificationCenterPostNotification(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                CFNotificationName(stopNotif),
+                nil, nil, true
+            )
+        }
+
+        let current = generation
+        hostProcessingTimeout?.invalidate()
+        hostProcessingTimeout = Timer.scheduledTimer(withTimeInterval: 45, repeats: false) { [weak self] _ in
+            guard let self, self.generation == current, self.hostBridgeSessionID == sessionID, self.phase == .processing else { return }
+            self.hostBridgeSessionID = nil
+            self.fail("转写超时，请检查电脑连接")
+        }
+    }
+
+    private func promptVoiceArm(autoOpen: Bool, reason: String?) {
+        closeCapture()
+        phase = .idle
+        needsVoiceArm = true
+        showingVoice = true
+        feedbackMessage = reason
+        render(reason)
+        if autoOpen {
+            openVoiceArm(autoStart: false)
+        }
+    }
+
+    @objc private func handleHostVoiceStateNotification() {
+        guard visible, !secure, hasFullAccess else { return }
+        if fetchingHostVoiceState {
+            hostVoiceStateQueued = true
+            return
+        }
+        let currentAppear = appearGeneration
+        fetchingHostVoiceState = true
+        hostVoiceStateQueued = false
+        storeQueue.async { [weak self] in
+            let armedPayload = IMEStore.load(HostVoiceBridgeSpec.armedAccount)
+            let statePayload = IMEStore.load(HostVoiceBridgeSpec.stateAccount)
+            let armed = HostVoiceBridgeSpec.isArmed(payload: armedPayload, now: Date().timeIntervalSince1970)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.fetchingHostVoiceState = false
+                let retryAgain = self.hostVoiceStateQueued
+                self.hostVoiceStateQueued = false
+                guard self.visible, self.appearGeneration == currentAppear else { return }
+                self.applyHostVoiceUpdate(armed: armed, state: statePayload)
+                if retryAgain {
+                    self.handleHostVoiceStateNotification()
+                }
+            }
+        }
+    }
+
+    private func applyHostVoiceUpdate(armed: Bool, state: [String: Any]?) {
+        if hostVoiceArmed != armed {
+            hostVoiceArmed = armed
+            topStrip.setVoiceArmed(armed && hasFullAccess && !secure)
+            if armed && needsVoiceArm && phase == .idle {
+                needsVoiceArm = false
+                feedbackMessage = nil
+                render()
+            }
+        }
+        guard let sid = hostBridgeSessionID, let state else { return }
+        let stateSid = state["sessionId"] as? String ?? ""
+        let statePhase = state["phase"] as? String ?? ""
+        if statePhase == "disarmed" {
+            hostStartAckTimer?.invalidate(); hostStartAckTimer = nil
+            hostProcessingTimeout?.invalidate(); hostProcessingTimeout = nil
+            clock?.invalidate(); clock = nil
+            hostBridgeSessionID = nil
+            hostVoiceArmed = false
+            topStrip.setVoiceArmed(false)
+            promptVoiceArm(autoOpen: false, reason: "后台语音通道已停止，轻点重新激活")
+            return
+        }
+        guard stateSid == sid else { return }
+        let seq = state["seq"] as? Int ?? 0
+        guard seq >= lastHostBridgeSeq else { return }
+        lastHostBridgeSeq = seq
+
+        let text = state["text"] as? String ?? ""
+        let rms = state["rms"] as? Double ?? 0
+        let err = state["error"] as? String ?? ""
+
+        switch statePhase {
+        case "recording":
+            hostStartAckTimer?.invalidate(); hostStartAckTimer = nil
+            lastChunk = Date()
+            if phase == .opening {
+                phase = .recording
+                started = lastChunk
+                clock?.invalidate()
+                clock = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                render("录音中 · 00:00")
+            }
+            if phase == .recording {
+                updateWave(rms)
+                if !text.isEmpty {
+                    applyTranscript(text, final: false)
+                }
+            }
+        case "processing":
+            hostStartAckTimer?.invalidate(); hostStartAckTimer = nil
+            clock?.invalidate(); clock = nil
+            phase = .processing
+            if !text.isEmpty {
+                liveText = text
+                setPreview(text, tone: .preview)
+            } else {
+                render("电脑转写中…")
+            }
+        case "done":
+            hostStartAckTimer?.invalidate(); hostStartAckTimer = nil
+            hostProcessingTimeout?.invalidate(); hostProcessingTimeout = nil
+            clock?.invalidate(); clock = nil
+            hostBridgeSessionID = nil
+            phase = .idle
+            guard hostBridgeDeliveredSessionID != sid else { return }
+            hostBridgeDeliveredSessionID = sid
+            if !text.isEmpty {
+                applyTranscript(text, final: true)
+            } else {
+                fail("未识别到语音内容")
+            }
+        case "error":
+            hostStartAckTimer?.invalidate(); hostStartAckTimer = nil
+            hostProcessingTimeout?.invalidate(); hostProcessingTimeout = nil
+            clock?.invalidate(); clock = nil
+            hostBridgeSessionID = nil
+            if err == "not_armed" || err == "disarmed" {
+                hostVoiceArmed = false
+                topStrip.setVoiceArmed(false)
+                promptVoiceArm(autoOpen: false, reason: "后台语音通道已休眠，轻点激活后即可免跳转使用")
+            } else {
+                fail(err.isEmpty ? "语音处理失败，请重试" : err)
+            }
+        case "cancelled":
+            hostStartAckTimer?.invalidate(); hostStartAckTimer = nil
+            hostProcessingTimeout?.invalidate(); hostProcessingTimeout = nil
+            clock?.invalidate(); clock = nil
+            hostBridgeSessionID = nil
+            if phase != .idle {
+                phase = .idle
+                render()
+            }
+        default:
+            break
+        }
     }
 
     private func tick() {
@@ -2828,15 +3096,21 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         if !hasFullAccess { reject(); closeCapture(); return }
         guard phase == .recording || phase == .opening else { return }
         if phase == .opening {
-            if elapsed >= 15 { degrade("麦克风启动超时") }
+            if elapsed >= 10 {
+                promptVoiceArm(autoOpen: false, reason: "连接语音通道超时，请重新激活后台语音")
+            }
         } else if sharedID != nil && Date().timeIntervalSince(lastChunk) > 9 {
             dictate()
-        } else if (sharedID == nil && Date().timeIntervalSince(lastChunk) > 6) || !hasFullAccess {
-            degrade("录音流中断")
+        } else if hostBridgeSessionID != nil && Date().timeIntervalSince(lastChunk) > 10 {
+            hostVoiceArmed = false
+            topStrip.setVoiceArmed(false)
+            promptVoiceArm(autoOpen: false, reason: "后台语音流已中断，轻点重新激活")
         } else if elapsed >= 60 { stopAtLimit() }
         else {
-            requestPreview()
-            let clockText = (host == nil ? "缓存中 · " : sharedID == nil ? "录音中 · " : "共享 · ") +
+            if sharedID != nil {
+                requestPreview()
+            }
+            let clockText = (sharedID != nil ? "共享 · " : "录音中 · ") +
                 String(format: "%02d:%02d", elapsed / 60, elapsed % 60)
             let label = (host ?? choice.map { hosts[$0] })?["hostName"] as? String
             topStrip.updateVoiceBar(
@@ -2858,73 +3132,30 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     private func closeCapture() {
-        clock?.invalidate()
+        clock?.invalidate(); clock = nil
+        hostStartAckTimer?.invalidate(); hostStartAckTimer = nil
+        hostProcessingTimeout?.invalidate(); hostProcessingTimeout = nil
         if let sharedID, let host { IMECompute().shared(host, "cancel", id: sharedID) }
         sharedID = nil
+        if let sid = hostBridgeSessionID {
+            hostBridgeSessionID = nil
+            let cmd: [String: Any] = [
+                "action": "cancel",
+                "sessionId": sid,
+                "time": Date().timeIntervalSince1970
+            ]
+            let cancelNotif = HostVoiceBridgeSpec.cancelNotification(isBeta: Self.isBetaChannel) as CFString
+            storeQueue.async {
+                try? IMEStore.save(cmd, account: HostVoiceBridgeSpec.commandAccount)
+                CFNotificationCenterPostNotification(
+                    CFNotificationCenterGetDarwinNotifyCenter(),
+                    CFNotificationName(cancelNotif),
+                    nil, nil, true
+                )
+            }
+        }
         previewTask?.cancel(); previewTask = nil
-        let wasCapturing = web != nil
-        web?.configuration.userContentController.removeScriptMessageHandler(forName: "capture")
-        web?.evaluateJavaScript("window.finish?.()")
-        web?.stopLoading()
-        web?.removeFromSuperview()
-        web = nil
-        if wasCapturing { IMEStore.notifyCapture(false) }
         audio = Data()
-    }
-
-    private func degrade(_ reason: String = "键盘录音不可用") {
-        if phase == .idle { closeCapture(); return }
-        if phase == .recording, !audio.isEmpty, hasFullAccess {
-            let saved = audio
-            closeCapture()
-            audio = saved
-            expiry = Timer.scheduledTimer(withTimeInterval: 30, repeats: false) { [weak self] _ in self?.reject() }
-            render(host == nil ? "录音中断，点停止后等待连接" : "录音中断，轻点发送已录部分")
-            return
-        }
-        closeCapture()
-        fallback = true
-        fail(reason)
-    }
-
-    @available(iOS 15.0, *)
-    func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
-                 initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
-                 decisionHandler: @escaping (WKPermissionDecision) -> Void) {
-        decisionHandler(webView === web && visible && frame.isMainFrame && origin.protocol == "https" && origin.host == "localhost" && hasFullAccess && type == .microphone ? .grant : .deny)
-    }
-
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        if webView === web { degrade() }
-    }
-
-    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let web, message.webView === web, message.frameInfo.isMainFrame else { return }
-        guard hasFullAccess, let chunk = message.body as? [String: Any] else { degrade(); return }
-        if let err = chunk["error"] as? String {
-            degrade(err.contains("NotAllowed") ? "麦克风权限被拒，请在设置中允许" : "键盘录音不可用 (\(err))")
-            return
-        }
-        if chunk["ready"] as? Bool == true {
-            if phase == .opening { web.evaluateJavaScript("window.begin()") }
-            return
-        }
-        guard phase == .opening || phase == .recording else { return }
-        guard let encoded = chunk["pcm"] as? String,
-              let bytes = Data(base64Encoded: encoded), !bytes.isEmpty, bytes.count.isMultiple(of: 2),
-              let rms = chunk["rms"] as? Double, rms.isFinite else { degrade(); return }
-        lastChunk = Date()
-        if phase == .opening {
-            phase = .recording
-            started = lastChunk
-            lastPreview = lastChunk
-            IMEStore.notifyCapture(true)
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-            render("00:00")
-        }
-        audio.append(bytes.prefix(60 * 32000 - audio.count))
-        updateWave(rms)
-        if audio.count >= 60 * 32000 { stopAtLimit() }
     }
 
     private func updateWave(_ rms: Double) {
@@ -2936,81 +3167,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
         UIView.animate(withDuration: 0.08, delay: 0, options: .beginFromCurrentState) { self.wave.layoutIfNeeded() }
     }
-
-    // No external resources. WebKit may deny capture even with Full Access.
-    private static let capturePage = """
-    <!doctype html><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'">
-    <script>
-    const post = value => window.webkit.messageHandlers.capture.postMessage(value);
-    let stream, ctx, source, node, sink, ended = false;
-    window.finish = () => {
-      ended = true;
-      source?.disconnect();
-      node?.disconnect();
-      sink?.disconnect();
-      stream?.getTracks().forEach(t => t.stop());
-      ctx?.close();
-      window.__audioRefs = null;
-    };
-    window.onpagehide = finish;
-    const fail = e => { if (!ended) { finish(); post({error: String(e?.name || e?.message || e || 'unknown')}); } };
-    window.onerror = (_, __, ___, ____, e) => fail(e || 'script');
-    (async () => {
-      if (!navigator.mediaDevices?.getUserMedia) return fail('no-mediaDevices');
-      stream = await navigator.mediaDevices.getUserMedia({audio:true});
-      if (ended) return finish();
-      stream.getAudioTracks()[0].onended = () => fail('ended');
-      const AC = window.AudioContext || window.webkitAudioContext;
-      ctx = new AC();
-      const resume = () => {
-        if (!ended && (ctx.state === 'suspended' || ctx.state === 'interrupted')) ctx.resume().catch(fail);
-      };
-      ctx.onstatechange = resume;
-      stream.getAudioTracks()[0].onunmute = resume;
-      document.onvisibilitychange = () => { if (!document.hidden) resume(); };
-      const srcRate = ctx.sampleRate || 48000;
-      const ratio = srcRate / 16000;
-      source = ctx.createMediaStreamSource(stream);
-      node = ctx.createScriptProcessor(2048, 1, 1);
-      sink = ctx.createGain();
-      sink.gain.value = 0;
-      window.__audioRefs = { stream, ctx, source, node, sink };
-      let offset = 0, retaining = false;
-      let armed = false;
-      window.begin = () => { armed = true; };
-      post({ready: true});
-      node.onaudioprocess = e => {
-        if (ended) return;
-        if (!retaining) { retaining = armed; return; }
-        const input = e.inputBuffer.getChannelData(0);
-        const outLen = Math.ceil((input.length - offset) / ratio);
-        const pcm = new DataView(new ArrayBuffer(outLen * 2));
-        let power = 0;
-        for (let i = 0; i < outLen; i++) {
-          const pos = offset + i * ratio;
-          const idx = Math.floor(pos);
-          const frac = pos - idx;
-          const a = input[idx] || 0;
-          const b = input[Math.min(idx + 1, input.length - 1)] ?? a;
-          const s = a + (b - a) * frac;
-          power += s * s;
-          pcm.setInt16(i * 2, Math.max(-32768, Math.min(32767, Math.round(s * 32768))), true);
-        }
-        offset = Math.max(0, offset + outLen * ratio - input.length);
-        const u8 = new Uint8Array(pcm.buffer);
-        let bin = '';
-        for (let i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode(...u8.subarray(i, i + 0x8000));
-        post({pcm: btoa(bin), rms: Math.sqrt(power / outLen)});
-      };
-      source.connect(node);
-      node.connect(sink);
-      sink.connect(ctx.destination);
-      await ctx.resume();
-    })().catch(fail);
-    </script>
-    """
 }
 
 private extension Notification.Name {
     static let imeReady = Notification.Name("mypeless.ime.result")
+    static let imeHostVoiceState = Notification.Name("mypeless.ime.voice.state")
 }

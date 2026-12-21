@@ -54,8 +54,10 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private var captureTimer: Timer?
     private var keyboardCapturing = false // protected by routeLock on the audio thread
     private let lanBrowser = LANBrowser()
+    private lazy var hostVoiceBridge = HostVoiceBridge(owner: self)
 
     deinit {
+        hostVoiceBridge.shutdown()
         lanBrowser.stop()
         motion.stopDeviceMotionUpdates()
         motion.stopAccelerometerUpdates()
@@ -107,6 +109,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             name: .AVAudioEngineConfigurationChange, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(proximityChanged),
             name: UIDevice.proximityStateDidChangeNotification, object: nil)
+        hostVoiceBridge.startObserving()
         WatchSync.shared.activate()
     }
 
@@ -114,6 +117,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         backgrounded = false
         syncProximityMonitoring()
         checkBridge()
+        hostVoiceBridge.handleDidBecomeActive()
     }
 
     @objc private func enteredBackground() {
@@ -239,6 +243,10 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         guard let changed = note.object as? AVAudioEngine else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.interrupted, !changed.isRunning else { return }
+            if self.hostVoiceBridge.owns(changed) {
+                self.hostVoiceBridge.handleConfigurationChange()
+                return
+            }
             if changed === self.engine {
                 self.releaseEngine()
             } else if !self.borrowedTap, !self.bridgePaused, self.bridge?.owns(changed) == true {
@@ -500,6 +508,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             guard let self else { return }
             self.interrupted = kind == .began
             self.reportCallReady()
+            self.hostVoiceBridge.handleInterruption(began: self.interrupted)
             if self.interrupted {
                 self.pauseBridge()
                 self.releaseEngine()
@@ -581,10 +590,26 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
 
     @objc private func checkBridge() {
         guard UIApplication.shared.applicationState == .active, bridge == nil,
-              IMEStore.load("request") != nil else { return }
+              let pending = IMEStore.load("request") else { return }
+        let mode = pending["mode"] as? String
+        if mode == "voice-arm" {
+            guard let root = PluginHost.window?.rootViewController, root.viewIfLoaded?.window != nil else {
+                if let time = pending["time"] as? Double, Date().timeIntervalSince1970 - time < 90 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in self?.checkBridge() }
+                }
+                return
+            }
+            guard let request = IMEStore.take("request", within: 90) else { return }
+            let selected = resolveHostConfig(preferredToken: request["target"] as? String,
+                                             expectedDeviceID: request["value"] as? String)
+            let autoStart = request["autoStart"] as? Bool == true
+            let context = request["context"] as? String ?? ""
+            hostVoiceBridge.arm(config: selected, autoStart: autoStart, context: context)
+            return
+        }
         guard let root = PluginHost.window?.rootViewController, root.viewIfLoaded?.window != nil,
               root.presentedViewController == nil else {
-            if let time = IMEStore.load("request")?["time"] as? Double, Date().timeIntervalSince1970 - time < 90 {
+            if let time = pending["time"] as? Double, Date().timeIntervalSince1970 - time < 90 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.checkBridge() }
             }
             return
@@ -599,6 +624,35 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         selected["verifyRoute"] = true
         if selected["ips"] == nil, let ip = selected["ip"] as? String { selected["ips"] = [ip] }
         startBridge(root, config: selected, context: request["context"] as? String ?? "")
+    }
+
+    fileprivate func resolveHostConfig(preferredToken: String?, expectedDeviceID: String? = nil) -> [String: Any]? {
+        guard let config = loadIMEConfig() else { return nil }
+        let device = config["deviceID"] as? String
+        if let expectedDeviceID, !expectedDeviceID.isEmpty, let device, expectedDeviceID != device {
+            return nil
+        }
+        let hostList = config["hosts"] as? [[String: Any]] ?? [config]
+        var selected: [String: Any]?
+        if let preferredToken, !preferredToken.isEmpty {
+            selected = hostList.first(where: { $0["computeToken"] as? String == preferredToken })
+        }
+        if selected == nil {
+            selected = hostList.first
+        }
+        guard var target = selected else { return nil }
+        if let device { target["deviceID"] = device }
+        target["verifyRoute"] = true
+        if target["ips"] == nil, let ip = target["ip"] as? String { target["ips"] = [ip] }
+        return target
+    }
+
+    fileprivate var canHostBridgeDeactivateAudioSession: Bool {
+        !recording && !keepAlive && activeCallUUID == nil && bridge == nil && !keyboardCapturing
+    }
+
+    fileprivate var hasLiveRemoteInputTap: Bool {
+        tapped && engine?.isRunning == true && !interrupted
     }
 
     // A URL alone cannot authorize recording. If the keyboard could not write
@@ -752,6 +806,18 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             case "observe": observe()
             case "setSystemBarTheme": break
             case "confirmDictation": confirmDictation()
+            case "voiceArm":
+                let urlArg = args["url"] as? String ?? ""
+                let parsed = HostVoiceBridge.parseArmURL(urlArg)
+                let autoStart = (args["start"] as? Bool == true) || parsed.autoStart
+                let preferredToken = args["target"] as? String
+                let context = args["context"] as? String ?? ""
+                let config = resolveHostConfig(preferredToken: preferredToken)
+                hostVoiceBridge.arm(config: config, autoStart: autoStart, context: context)
+            case "voiceDisarm":
+                hostVoiceBridge.disarm(reason: "user")
+            case "voiceBridgeStatus":
+                return reply(.success(hostVoiceBridge.statusPayload()))
             case "keepScreenOn": UIApplication.shared.isIdleTimerDisabled = args["enabled"] as? Bool == true
             case "keepAlive":
                 keepAlive = args["enabled"] as? Bool == true
@@ -1018,7 +1084,9 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         if !recording && !keepAlive {
             guard engine != nil else { return }
             releaseEngine()
-            try session.setActive(false, options: .notifyOthersOnDeactivation)
+            if !hostVoiceBridge.isArmed {
+                try session.setActive(false, options: .notifyOthersOnDeactivation)
+            }
             return
         }
         guard !interrupted else { return }
@@ -1059,8 +1127,885 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         try IMERecorder.installTap(audio) { [weak self] data in
             guard let self, !self.routeLock.withLock({ self.keyboardCapturing }) else { return }
             if let recorder = self.bridge { recorder.append(data); return }
+            if self.hostVoiceBridge.consumeBorrowedPCM(data) { return }
             PluginHost.emit("remoteinput", "pcm", ["data": data.base64EncodedString()])
         }
         tapped = true
+    }
+}
+
+// MARK: - Lightweight Background Voice Engine (HostVoiceBridge)
+// Keeps a low-power .playAndRecord AVAudioSession + silent AVAudioEngine armed in background
+// for up to 15 minutes of inactivity so the iOS keyboard extension can start/stop/cancel
+// native microphone dictation via Darwin notifications with zero app switching and zero WKWebView.
+private final class HostVoiceBridge {
+    private static let isBeta = (Bundle.main.bundleIdentifier ?? "").split(separator: ".").contains("beta")
+    private static let channelSuffix = isBeta ? ".beta" : ""
+    private static let startNotification = ("mypeless.ime.voice.start" + channelSuffix) as CFString
+    private static let stopNotification = ("mypeless.ime.voice.stop" + channelSuffix) as CFString
+    private static let cancelNotification = ("mypeless.ime.voice.cancel" + channelSuffix) as CFString
+    private static let stateNotification = ("mypeless.ime.voice.state" + channelSuffix) as CFString
+
+    private static let armedAccount = "voiceArmed"
+    private static let commandAccount = "voiceCmd"
+    private static let stateAccount = "voiceState"
+
+    private static let idleTimeoutSeconds: TimeInterval = 15 * 60
+    private static let heartbeatIntervalSeconds: TimeInterval = 15
+    private static let maxRecordBytes = 60 * 32000
+
+    private weak var owner: RemoteInput?
+    private let storeQueue = DispatchQueue(label: "mypeless.host.voice.store", qos: .userInitiated)
+    private let audioLock = NSLock()
+
+    private(set) var isArmed = false
+    private(set) var armedUntil: TimeInterval = 0
+    private var armedAt: TimeInterval = 0
+
+    private var recordingFlag = false
+    private var pcmBuffer = Data()
+    private var latestRMS: Double = 0
+
+    private var engine: AVAudioEngine?
+    private var tapped = false
+    private var borrowedFromOwner = false
+    private var observing = false
+
+    private var activeSessionID: String?
+    private var activeConfig: [String: Any]?
+    private var defaultConfig: [String: Any]?
+    private var activeContext = ""
+    private var isForegroundAutoStart = false
+    private var recordStartedAt = Date()
+    private var liveText = ""
+    private var previewBytesSent = 0
+    private var lastPreviewAt = Date.distantPast
+    private var previewTask: IMERouteTask?
+    private var submitTask: IMERouteTask?
+    private var stateSeq = 0
+
+    private var heartbeatTimer: Timer?
+    private var telemetryTimer: Timer?
+    private var maxDurationTimer: Timer?
+    private var statusCard: HostVoiceStatusCard?
+
+    var isRecording: Bool {
+        audioLock.withLock { recordingFlag }
+    }
+
+    init(owner: RemoteInput) {
+        self.owner = owner
+    }
+
+    func owns(_ candidate: AVAudioEngine) -> Bool {
+        engine === candidate
+    }
+
+    static func parseArmURL(_ raw: String) -> (matched: Bool, autoStart: Bool) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "mypeless-remote" || scheme == "mypeless-remote-beta" else {
+            return (false, false)
+        }
+        let host = (comps.host ?? "").lowercased()
+        let path = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        let action = host.isEmpty ? path : host
+        guard action == "voice-arm" else { return (false, false) }
+        let autoStart = comps.queryItems?.contains(where: {
+            $0.name == "start" && ($0.value == "1" || $0.value?.lowercased() == "true")
+        }) == true
+        return (true, autoStart)
+    }
+
+    func statusPayload() -> [String: Any] {
+        [
+            "armed": isArmed,
+            "armedUntil": armedUntil,
+            "recording": isRecording
+        ]
+    }
+
+    func startObserving() {
+        guard !observing else { return }
+        observing = true
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        let observer = Unmanaged.passUnretained(self).toOpaque()
+        for event in [Self.startNotification, Self.stopNotification, Self.cancelNotification] {
+            CFNotificationCenterAddObserver(center, observer, { _, obs, name, _, _ in
+                guard let obs, let name else { return }
+                let bridge = Unmanaged<HostVoiceBridge>.fromOpaque(obs).takeUnretainedValue()
+                let raw = name.rawValue as String
+                DispatchQueue.main.async { [weak bridge] in
+                    bridge?.handleDarwinCommand(raw)
+                }
+            }, event, nil, .deliverImmediately)
+        }
+        // Clear any stale armed record left over from a previous terminated process.
+        persistArmedState(armed: false, armedAt: 0, armedUntil: 0, notify: false)
+    }
+
+    func shutdown() {
+        if observing {
+            observing = false
+            CFNotificationCenterRemoveEveryObserver(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                Unmanaged.passUnretained(self).toOpaque()
+            )
+        }
+        disarm(reason: "shutdown", notifyKeyboard: false)
+    }
+
+    func handleDidBecomeActive() {
+        if isArmed {
+            refreshCardUI()
+        }
+    }
+
+    func arm(config: [String: Any]?, autoStart: Bool, context: String) {
+        if let config {
+            defaultConfig = config
+        }
+        AVAudioSession.sharedInstance().requestRecordPermission { [weak self] allowed in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard allowed else {
+                    self.publishVoiceState(sessionID: "", phase: "error", rms: 0, text: "", final: false,
+                                           error: "请在系统设置中允许 Mypeless Remote 访问麦克风", context: context)
+                    self.presentFailureAlert("请在「设置 -> Mypeless Remote」中开启麦克风权限，再返回键盘重试。")
+                    return
+                }
+                do {
+                    try self.startArmedEngineIfNeeded()
+                } catch {
+                    self.disarm(reason: "audio_error")
+                    self.presentFailureAlert("无法激活后台麦克风通道，请关闭其他占用录音的应用后重试。")
+                    return
+                }
+                let now = Date().timeIntervalSince1970
+                self.isArmed = true
+                self.armedAt = now
+                self.armedUntil = now + Self.idleTimeoutSeconds
+                self.persistArmedState(armed: true, armedAt: now, armedUntil: self.armedUntil, notify: true)
+                self.startHeartbeatTimer()
+                self.showStatusCard()
+                if autoStart {
+                    let sid = "fg-\(UUID().uuidString)"
+                    self.beginSession(sessionID: sid,
+                                      config: config ?? self.defaultConfig ?? self.owner?.resolveHostConfig(preferredToken: nil),
+                                      context: context,
+                                      foregroundAutoStart: true)
+                } else {
+                    self.refreshCardUI()
+                }
+            }
+        }
+    }
+
+    func disarm(reason: String, notifyKeyboard: Bool = true) {
+        let wasArmed = isArmed
+        let activeSid = activeSessionID
+        isArmed = false
+        armedUntil = 0
+        armedAt = 0
+        heartbeatTimer?.invalidate(); heartbeatTimer = nil
+        stopTelemetryAndLimits()
+        previewTask?.cancel(); previewTask = nil
+        submitTask?.cancel(); submitTask = nil
+        activeSessionID = nil
+        activeConfig = nil
+        activeContext = ""
+        isForegroundAutoStart = false
+        liveText = ""
+        audioLock.withLock {
+            recordingFlag = false
+            pcmBuffer.removeAll(keepingCapacity: false)
+            latestRMS = 0
+        }
+        stopArmedEngine()
+        dismissStatusCard()
+        if wasArmed || notifyKeyboard {
+            persistArmedState(armed: false, armedAt: 0, armedUntil: 0, notify: false)
+            if notifyKeyboard {
+                publishVoiceState(sessionID: activeSid ?? "",
+                                  phase: "disarmed",
+                                  rms: 0,
+                                  text: "",
+                                  final: false,
+                                  error: reason,
+                                  context: "")
+            }
+        }
+    }
+
+    func handleInterruption(began: Bool) {
+        guard isArmed else { return }
+        if began {
+            if isRecording {
+                stopSession(sendToCompute: true)
+            }
+            stopArmedEngine(deactivateSession: false)
+            refreshCardUI()
+        } else {
+            guard Date().timeIntervalSince1970 < armedUntil else {
+                disarm(reason: "idle_timeout")
+                return
+            }
+            do {
+                try startArmedEngineIfNeeded()
+                refreshCardUI()
+            } catch {
+                disarm(reason: "interrupted")
+            }
+        }
+    }
+
+    func handleConfigurationChange() {
+        guard isArmed else { return }
+        let wasRecording = isRecording
+        stopArmedEngine(deactivateSession: false)
+        do {
+            try startArmedEngineIfNeeded()
+            if wasRecording {
+                audioLock.withLock { recordingFlag = true }
+            }
+        } catch {
+            disarm(reason: "route_error")
+        }
+    }
+
+    // Called on CoreAudio render thread when RemoteInput already owns the live AVAudioEngine tap.
+    func consumeBorrowedPCM(_ data: Data) -> Bool {
+        guard borrowedFromOwner else { return false }
+        let active = audioLock.withLock { recordingFlag }
+        guard active else { return false }
+        appendPCM(data)
+        return true
+    }
+
+    private func startArmedEngineIfNeeded() throws {
+        if owner?.hasLiveRemoteInputTap == true {
+            borrowedFromOwner = true
+            return
+        }
+        borrowedFromOwner = false
+        if let existing = engine, existing.isRunning, tapped {
+            return
+        }
+        stopArmedEngine(deactivateSession: false)
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(
+            .playAndRecord,
+            mode: .default,
+            options: [.allowBluetoothHFP, .mixWithOthers, .defaultToSpeaker]
+        )
+        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+        try session.setActive(true)
+        guard session.isInputAvailable else { throw CocoaError(.featureUnsupported) }
+
+        let audio = AVAudioEngine()
+        // Ultra-low-power silent source keeps the background audio pipeline warm across apps.
+        let silence = AVAudioSourceNode { silent, _, _, buffers in
+            silent.pointee = true
+            for buffer in UnsafeMutableAudioBufferListPointer(buffers) {
+                if let bytes = buffer.mData { memset(bytes, 0, Int(buffer.mDataByteSize)) }
+            }
+            return noErr
+        }
+        audio.attach(silence)
+        audio.connect(silence, to: audio.mainMixerNode, format: nil)
+
+        let input = audio.inputNode
+        let sourceFormat = input.outputFormat(forBus: 0)
+        guard sourceFormat.sampleRate > 0, sourceFormat.channelCount > 0,
+              let targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false),
+              let converter = AVAudioConverter(from: sourceFormat, to: targetFormat) else {
+            throw CocoaError(.featureUnsupported)
+        }
+        input.installTap(onBus: 0, bufferSize: 1024, format: sourceFormat) { [weak self] buffer, _ in
+            guard let self else { return }
+            let isRec = self.audioLock.withLock { self.recordingFlag }
+            guard isRec else { return }
+            let frames = AVAudioFrameCount(ceil(Double(buffer.frameLength) * 16000 / sourceFormat.sampleRate)) + 32
+            guard let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: frames) else { return }
+            var supplied = false
+            let result = converter.convert(to: output, error: nil) { _, status in
+                if supplied { status.pointee = .noDataNow; return nil }
+                supplied = true
+                status.pointee = .haveData
+                return buffer
+            }
+            guard result != .error, output.frameLength > 0, let samples = output.int16ChannelData else { return }
+            let data = Data(bytes: samples[0], count: Int(output.frameLength) * 2)
+            self.appendPCM(data)
+        }
+        tapped = true
+        audio.prepare()
+        try audio.start()
+        engine = audio
+    }
+
+    private func stopArmedEngine(deactivateSession: Bool = true) {
+        borrowedFromOwner = false
+        if tapped {
+            engine?.inputNode.removeTap(onBus: 0)
+            tapped = false
+        }
+        engine?.stop()
+        engine = nil
+        if deactivateSession, owner?.canHostBridgeDeactivateAudioSession == true {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
+    private func appendPCM(_ data: Data) {
+        let rms = Self.computeRMS(pcm16: data)
+        audioLock.lock()
+        if recordingFlag {
+            let remaining = Self.maxRecordBytes - pcmBuffer.count
+            if remaining > 0 {
+                pcmBuffer.append(data.prefix(remaining))
+            }
+            latestRMS = rms
+        }
+        audioLock.unlock()
+    }
+
+    private static func computeRMS(pcm16: Data) -> Double {
+        let sampleCount = pcm16.count / 2
+        guard sampleCount > 0 else { return 0 }
+        var sumSq: Double = 0
+        pcm16.withUnsafeBytes { raw in
+            let ptr = raw.bindMemory(to: Int16.self)
+            for i in 0..<sampleCount {
+                let s = Double(ptr[i]) / 32768.0
+                sumSq += s * s
+            }
+        }
+        return sqrt(sumSq / Double(sampleCount))
+    }
+
+    private func startHeartbeatTimer() {
+        heartbeatTimer?.invalidate()
+        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: Self.heartbeatIntervalSeconds, repeats: true) { [weak self] _ in
+            guard let self, self.isArmed else { return }
+            let now = Date().timeIntervalSince1970
+            if self.isRecording || self.submitTask != nil {
+                self.armedUntil = max(self.armedUntil, now + Self.idleTimeoutSeconds)
+            } else if now >= self.armedUntil {
+                self.disarm(reason: "idle_timeout")
+                return
+            }
+            self.persistArmedState(armed: true, armedAt: self.armedAt, armedUntil: self.armedUntil, notify: false)
+            self.refreshCardUI()
+        }
+    }
+
+    private func handleDarwinCommand(_ rawName: String) {
+        storeQueue.async { [weak self] in
+            let cmd = IMEStore.load(Self.commandAccount)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let sid = cmd?["sessionId"] as? String ?? ""
+                if rawName == (Self.startNotification as String) {
+                    guard self.isArmed else {
+                        self.publishVoiceState(sessionID: sid, phase: "error", rms: 0, text: "", final: false,
+                                               error: "not_armed", context: "")
+                        return
+                    }
+                    let token = cmd?["target"] as? String
+                    let deviceID = cmd?["deviceID"] as? String
+                    let context = cmd?["context"] as? String ?? ""
+                    let config = self.owner?.resolveHostConfig(preferredToken: token, expectedDeviceID: deviceID)
+                        ?? self.defaultConfig
+                    self.beginSession(sessionID: sid.isEmpty ? UUID().uuidString : sid,
+                                      config: config,
+                                      context: context,
+                                      foregroundAutoStart: false)
+                } else if rawName == (Self.stopNotification as String) {
+                    guard self.activeSessionID != nil,
+                          sid.isEmpty || sid == self.activeSessionID else { return }
+                    self.stopSession(sendToCompute: true)
+                } else if rawName == (Self.cancelNotification as String) {
+                    guard self.activeSessionID != nil,
+                          sid.isEmpty || sid == self.activeSessionID else { return }
+                    self.stopSession(sendToCompute: false)
+                }
+            }
+        }
+    }
+
+    private func beginSession(sessionID: String, config: [String: Any]?, context: String, foregroundAutoStart: Bool) {
+        guard isArmed else {
+            publishVoiceState(sessionID: sessionID, phase: "error", rms: 0, text: "", final: false,
+                              error: "not_armed", context: context)
+            return
+        }
+        guard let config else {
+            publishVoiceState(sessionID: sessionID, phase: "error", rms: 0, text: "", final: false,
+                              error: "未配对电脑，请先在 Mypeless Remote 配对", context: context)
+            return
+        }
+        do {
+            try startArmedEngineIfNeeded()
+        } catch {
+            disarm(reason: "audio_error")
+            publishVoiceState(sessionID: sessionID, phase: "error", rms: 0, text: "", final: false,
+                              error: "not_armed", context: context)
+            return
+        }
+
+        // Cancel any previous in-flight session cleanly while remaining armed.
+        stopTelemetryAndLimits()
+        previewTask?.cancel(); previewTask = nil
+        submitTask?.cancel(); submitTask = nil
+
+        let now = Date().timeIntervalSince1970
+        armedUntil = now + Self.idleTimeoutSeconds
+        persistArmedState(armed: true, armedAt: armedAt, armedUntil: armedUntil, notify: false)
+
+        activeSessionID = sessionID
+        activeConfig = config
+        activeContext = context
+        isForegroundAutoStart = foregroundAutoStart
+        recordStartedAt = Date()
+        liveText = ""
+        previewBytesSent = 0
+        lastPreviewAt = Date()
+
+        audioLock.withLock {
+            pcmBuffer.removeAll(keepingCapacity: true)
+            latestRMS = 0
+            recordingFlag = true
+        }
+
+        publishVoiceState(sessionID: sessionID, phase: "recording", rms: 0, text: "", final: false,
+                          error: "", context: context)
+        refreshCardUI()
+
+        telemetryTimer = Timer.scheduledTimer(withTimeInterval: 0.18, repeats: true) { [weak self] _ in
+            self?.tickRecordingTelemetry()
+        }
+        maxDurationTimer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: false) { [weak self] _ in
+            guard let self, self.activeSessionID == sessionID, self.isRecording else { return }
+            self.stopSession(sendToCompute: true)
+        }
+    }
+
+    private func tickRecordingTelemetry() {
+        guard let sid = activeSessionID, isRecording else { return }
+        let (rms, byteCount) = audioLock.withLock { (latestRMS, pcmBuffer.count) }
+        publishVoiceState(sessionID: sid, phase: "recording", rms: rms, text: liveText, final: false,
+                          error: "", context: activeContext)
+        if byteCount >= Self.maxRecordBytes {
+            stopSession(sendToCompute: true)
+            return
+        }
+        requestLivePreviewIfDue(sessionID: sid)
+    }
+
+    private func requestLivePreviewIfDue(sessionID: String) {
+        guard previewTask == nil, let config = activeConfig,
+              Date().timeIntervalSince(lastPreviewAt) >= 1.2 else { return }
+        let snapshot: Data = audioLock.withLock {
+            guard pcmBuffer.count > previewBytesSent else { return Data() }
+            previewBytesSent = pcmBuffer.count
+            return pcmBuffer
+        }
+        guard !snapshot.isEmpty else { return }
+        lastPreviewAt = Date()
+        previewTask = IMECompute().send(config, audio: snapshot, preview: true) { [weak self] text in
+            guard let self, self.activeSessionID == sessionID else { return }
+            self.previewTask = nil
+            guard self.isRecording, let text, !text.isEmpty else { return }
+            self.liveText = text
+            let rms = self.audioLock.withLock { self.latestRMS }
+            self.publishVoiceState(sessionID: sessionID, phase: "recording", rms: rms, text: text,
+                                   final: false, error: "", context: self.activeContext)
+        }
+    }
+
+    private func stopSession(sendToCompute: Bool) {
+        guard let sid = activeSessionID else { return }
+        let config = activeConfig
+        let context = activeContext
+        let foreground = isForegroundAutoStart
+        stopTelemetryAndLimits()
+        previewTask?.cancel(); previewTask = nil
+        submitTask?.cancel(); submitTask = nil
+
+        let audioData: Data = audioLock.withLock {
+            recordingFlag = false
+            let copy = pcmBuffer
+            pcmBuffer.removeAll(keepingCapacity: true)
+            latestRMS = 0
+            return copy
+        }
+
+        let now = Date().timeIntervalSince1970
+        if isArmed {
+            armedUntil = now + Self.idleTimeoutSeconds
+            persistArmedState(armed: true, armedAt: armedAt, armedUntil: armedUntil, notify: false)
+        }
+
+        guard sendToCompute else {
+            activeSessionID = nil
+            activeConfig = nil
+            activeContext = ""
+            isForegroundAutoStart = false
+            liveText = ""
+            publishVoiceState(sessionID: sid, phase: "cancelled", rms: 0, text: "", final: false,
+                              error: "", context: context)
+            refreshCardUI()
+            return
+        }
+
+        guard !audioData.isEmpty else {
+            activeSessionID = nil
+            activeConfig = nil
+            isForegroundAutoStart = false
+            publishVoiceState(sessionID: sid, phase: "error", rms: 0, text: "", final: false,
+                              error: "未收到声音，请重试", context: context)
+            refreshCardUI()
+            return
+        }
+
+        guard let config else {
+            activeSessionID = nil
+            isForegroundAutoStart = false
+            publishVoiceState(sessionID: sid, phase: "error", rms: 0, text: "", final: false,
+                              error: "未连接电脑，请检查配对状态", context: context)
+            refreshCardUI()
+            return
+        }
+
+        publishVoiceState(sessionID: sid, phase: "processing", rms: 0, text: liveText, final: false,
+                          error: "", context: context)
+        refreshCardUI(overrideSubtitle: "电脑正在转写与润色…")
+
+        var draft = ""
+        var lastDeltaPublish = Date.distantPast
+        submitTask = IMECompute().send(config, audio: audioData, delta: { [weak self] chunk in
+            guard let self, self.activeSessionID == sid else { return }
+            draft += chunk
+            let nowDate = Date()
+            if nowDate.timeIntervalSince(lastDeltaPublish) >= 0.14 {
+                lastDeltaPublish = nowDate
+                self.publishVoiceState(sessionID: sid, phase: "processing", rms: 0, text: draft,
+                                       final: false, error: "", context: context)
+            }
+        }, done: { [weak self] result in
+            guard let self, self.activeSessionID == sid else { return }
+            self.submitTask = nil
+            self.activeSessionID = nil
+            self.activeConfig = nil
+            self.activeContext = ""
+            self.isForegroundAutoStart = false
+            self.liveText = ""
+            guard let result, !result.isEmpty else {
+                self.publishVoiceState(sessionID: sid, phase: "error", rms: 0, text: "", final: false,
+                                       error: "请检查电脑连接", context: context)
+                self.refreshCardUI(overrideSubtitle: "转写失败，请检查电脑连接后重试")
+                return
+            }
+            if foreground {
+                self.storeQueue.async {
+                    try? IMEStore.save([
+                        "value": result,
+                        "context": context,
+                        "time": Date().timeIntervalSince1970
+                    ], account: "result")
+                    CFNotificationCenterPostNotification(
+                        CFNotificationCenterGetDarwinNotifyCenter(),
+                        CFNotificationName(IMEStore.resultNotification),
+                        nil, nil, true
+                    )
+                }
+                self.refreshCardUI(overrideSubtitle: "已写回 · 点击左上角返回原应用，后续可免跳转说话")
+            } else {
+                self.publishVoiceState(sessionID: sid, phase: "done", rms: 0, text: result, final: true,
+                                       error: "", context: context)
+                self.refreshCardUI()
+            }
+        })
+    }
+
+    private func stopTelemetryAndLimits() {
+        telemetryTimer?.invalidate(); telemetryTimer = nil
+        maxDurationTimer?.invalidate(); maxDurationTimer = nil
+    }
+
+    private func persistArmedState(armed: Bool, armedAt: TimeInterval, armedUntil: TimeInterval, notify: Bool) {
+        let now = Date().timeIntervalSince1970
+        let payload: [String: Any] = [
+            "armed": armed,
+            "armedAt": armedAt,
+            "armedUntil": armedUntil,
+            "heartbeat": armed ? now : 0,
+            "pid": Int(ProcessInfo.processInfo.processIdentifier)
+        ]
+        storeQueue.async {
+            try? IMEStore.save(payload, account: Self.armedAccount)
+            if notify {
+                CFNotificationCenterPostNotification(
+                    CFNotificationCenterGetDarwinNotifyCenter(),
+                    CFNotificationName(Self.stateNotification),
+                    nil, nil, true
+                )
+            }
+        }
+    }
+
+    private func publishVoiceState(sessionID: String, phase: String, rms: Double, text: String,
+                                   final: Bool, error: String, context: String) {
+        stateSeq &+= 1
+        let seq = stateSeq
+        let elapsed = isRecording ? max(0, Date().timeIntervalSince(recordStartedAt)) : 0
+        let payload: [String: Any] = [
+            "sessionId": sessionID,
+            "phase": phase,
+            "rms": rms,
+            "text": text,
+            "final": final,
+            "error": error,
+            "context": context,
+            "elapsed": elapsed,
+            "seq": seq,
+            "time": Date().timeIntervalSince1970
+        ]
+        storeQueue.async {
+            try? IMEStore.save(payload, account: Self.stateAccount)
+            CFNotificationCenterPostNotification(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                CFNotificationName(Self.stateNotification),
+                nil, nil, true
+            )
+        }
+    }
+
+    // MARK: - Foreground Armed Status Card
+
+    private func showStatusCard() {
+        guard UIApplication.shared.applicationState == .active,
+              let window = PluginHost.window else { return }
+        if let existing = statusCard {
+            existing.superview?.bringSubviewToFront(existing)
+            refreshCardUI()
+            return
+        }
+        let card = HostVoiceStatusCard()
+        card.onStopArming = { [weak self] in self?.disarm(reason: "user") }
+        card.onStopForegroundRecording = { [weak self] in self?.stopSession(sendToCompute: true) }
+        card.onDismissCard = { [weak self] in self?.dismissStatusCard() }
+        card.translatesAutoresizingMaskIntoConstraints = false
+        window.addSubview(card)
+        let safe = window.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            card.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 16),
+            card.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -16),
+            card.topAnchor.constraint(equalTo: safe.topAnchor, constant: 14)
+        ])
+        card.alpha = 0
+        card.transform = CGAffineTransform(translationX: 0, y: -12)
+        UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut]) {
+            card.alpha = 1
+            card.transform = .identity
+        }
+        statusCard = card
+        refreshCardUI()
+    }
+
+    private func refreshCardUI(overrideSubtitle: String? = nil) {
+        guard let card = statusCard else { return }
+        let remainMin = max(1, Int(ceil(max(0, armedUntil - Date().timeIntervalSince1970) / 60.0)))
+        if isRecording && isForegroundAutoStart {
+            card.update(
+                title: "正在聆听…",
+                subtitle: overrideSubtitle ?? "说完轻点「停止并写回」，之后切回原应用可免跳转说话",
+                badge: "录音中",
+                recording: true,
+                showFinishButton: true
+            )
+        } else if isRecording {
+            card.update(
+                title: "后台键盘语音录音中",
+                subtitle: overrideSubtitle ?? "正在为键盘实时采集声音并转写",
+                badge: "录音中",
+                recording: true,
+                showFinishButton: false
+            )
+        } else if submitTask != nil {
+            card.update(
+                title: "正在转写语音…",
+                subtitle: overrideSubtitle ?? "转写完成后将自动传回键盘",
+                badge: "处理中",
+                recording: false,
+                showFinishButton: false
+            )
+        } else {
+            card.update(
+                title: "后台语音通道已就绪",
+                subtitle: overrideSubtitle ?? "语音通道已就绪 · 点击左上角返回原应用，或直接切回继续说话",
+                badge: "剩余 \(remainMin) 分钟自动休眠",
+                recording: false,
+                showFinishButton: false
+            )
+        }
+    }
+
+    private func dismissStatusCard() {
+        guard let card = statusCard else { return }
+        statusCard = nil
+        UIView.animate(withDuration: 0.16, animations: {
+            card.alpha = 0
+            card.transform = CGAffineTransform(translationX: 0, y: -8)
+        }, completion: { _ in
+            card.removeFromSuperview()
+        })
+    }
+
+    private func presentFailureAlert(_ message: String) {
+        guard UIApplication.shared.applicationState == .active else { return }
+        let alert = UIAlertController(title: "后台语音通道", message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "好", style: .default))
+        PluginHost.window?.rootViewController?.present(alert, animated: true)
+    }
+}
+
+private final class HostVoiceStatusCard: UIView {
+    var onStopArming: (() -> Void)?
+    var onStopForegroundRecording: (() -> Void)?
+    var onDismissCard: (() -> Void)?
+
+    private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+    private let dot = UIView()
+    private let titleLabel = UILabel()
+    private let badgeLabel = UILabel()
+    private let closeButton = UIButton(type: .system)
+    private let subtitleLabel = UILabel()
+    private let finishButton = UIButton(type: .system)
+    private let stopButton = UIButton(type: .system)
+    private let actionStack = UIStackView()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        layer.cornerRadius = 18
+        layer.cornerCurve = .continuous
+        layer.shadowColor = UIColor.black.cgColor
+        layer.shadowOpacity = 0.16
+        layer.shadowRadius = 16
+        layer.shadowOffset = CGSize(width: 0, height: 6)
+
+        blurView.layer.cornerRadius = 18
+        blurView.layer.cornerCurve = .continuous
+        blurView.clipsToBounds = true
+        blurView.layer.borderWidth = 0.5
+        blurView.layer.borderColor = UIColor.separator.cgColor
+        blurView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(blurView)
+
+        dot.backgroundColor = UIColor(red: 0.20, green: 0.83, blue: 0.60, alpha: 1)
+        dot.layer.cornerRadius = 4.5
+        dot.translatesAutoresizingMaskIntoConstraints = false
+
+        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        titleLabel.textColor = .label
+        titleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        badgeLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        badgeLabel.textColor = UIColor(red: 0.06, green: 0.46, blue: 0.43, alpha: 1)
+        badgeLabel.backgroundColor = UIColor(red: 0.20, green: 0.83, blue: 0.60, alpha: 0.16)
+        badgeLabel.layer.cornerRadius = 8
+        badgeLabel.layer.masksToBounds = true
+        badgeLabel.textAlignment = .center
+        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let closeCfg = UIImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        closeButton.setImage(UIImage(systemName: "xmark", withConfiguration: closeCfg), for: .normal)
+        closeButton.tintColor = .secondaryLabel
+        closeButton.accessibilityLabel = "收起提示卡"
+        closeButton.translatesAutoresizingMaskIntoConstraints = false
+        closeButton.addAction(UIAction { [weak self] _ in self?.onDismissCard?() }, for: .touchUpInside)
+
+        subtitleLabel.font = .systemFont(ofSize: 13.5, weight: .regular)
+        subtitleLabel.textColor = .secondaryLabel
+        subtitleLabel.numberOfLines = 0
+        subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        finishButton.setTitle("停止并写回", for: .normal)
+        finishButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        finishButton.setTitleColor(UIColor(red: 0.02, green: 0.18, blue: 0.18, alpha: 1), for: .normal)
+        finishButton.backgroundColor = UIColor(red: 0.20, green: 0.83, blue: 0.60, alpha: 1)
+        finishButton.layer.cornerRadius = 11
+        finishButton.layer.cornerCurve = .continuous
+        finishButton.isHidden = true
+        finishButton.addAction(UIAction { [weak self] _ in self?.onStopForegroundRecording?() }, for: .touchUpInside)
+
+        stopButton.setTitle("立即停止", for: .normal)
+        stopButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        stopButton.setTitleColor(.systemRed, for: .normal)
+        stopButton.backgroundColor = UIColor.systemRed.withAlphaComponent(0.12)
+        stopButton.layer.cornerRadius = 11
+        stopButton.layer.cornerCurve = .continuous
+        stopButton.addAction(UIAction { [weak self] _ in self?.onStopArming?() }, for: .touchUpInside)
+
+        actionStack.axis = .horizontal
+        actionStack.spacing = 8
+        actionStack.distribution = .fillEqually
+        actionStack.translatesAutoresizingMaskIntoConstraints = false
+        actionStack.addArrangedSubview(finishButton)
+        actionStack.addArrangedSubview(stopButton)
+
+        let content = blurView.contentView
+        for sub in [dot, titleLabel, badgeLabel, closeButton, subtitleLabel, actionStack] {
+            content.addSubview(sub)
+        }
+
+        NSLayoutConstraint.activate([
+            blurView.topAnchor.constraint(equalTo: topAnchor),
+            blurView.bottomAnchor.constraint(equalTo: bottomAnchor),
+            blurView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            blurView.trailingAnchor.constraint(equalTo: trailingAnchor),
+
+            dot.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            dot.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+            dot.widthAnchor.constraint(equalToConstant: 9),
+            dot.heightAnchor.constraint(equalToConstant: 9),
+
+            titleLabel.topAnchor.constraint(equalTo: content.topAnchor, constant: 14),
+            titleLabel.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 8),
+
+            badgeLabel.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+            badgeLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 8),
+            badgeLabel.heightAnchor.constraint(equalToConstant: 20),
+
+            closeButton.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+            closeButton.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -10),
+            closeButton.widthAnchor.constraint(equalToConstant: 28),
+            closeButton.heightAnchor.constraint(equalToConstant: 28),
+            badgeLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -6),
+
+            subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 8),
+            subtitleLabel.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            subtitleLabel.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+
+            actionStack.topAnchor.constraint(equalTo: subtitleLabel.bottomAnchor, constant: 12),
+            actionStack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
+            actionStack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+            actionStack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -14),
+            actionStack.heightAnchor.constraint(equalToConstant: 38)
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(title: String, subtitle: String, badge: String, recording: Bool, showFinishButton: Bool) {
+        titleLabel.text = title
+        subtitleLabel.text = subtitle
+        badgeLabel.text = "  \(badge)  "
+        dot.backgroundColor = recording
+            ? UIColor(red: 0.98, green: 0.44, blue: 0.52, alpha: 1)
+            : UIColor(red: 0.20, green: 0.83, blue: 0.60, alpha: 1)
+        finishButton.isHidden = !showFinishButton
     }
 }
