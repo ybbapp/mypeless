@@ -1318,3 +1318,170 @@ do {
     }
 }
 print("KeyboardLayoutSpec v3 tests passed")
+
+// MARK: - 13. Inline Marked Text State Machine (Zero Double-Write & Safe Cleanup)
+
+do {
+    // Mirrors KeyboardViewController's marked-text contract against a fake host document.
+    final class FakeMarkedProxy {
+        var docID = UUID()
+        var committed = ""
+        var marked: String?
+        var markedCursorUTF16 = 0
+        var unmarkCount = 0
+        var clearBeforeInsertViolations = 0
+        var crossDocWrites = 0
+
+        func setMarkedText(_ text: String, cursorUTF16: Int, expectedDoc: UUID) {
+            if expectedDoc != docID { crossDocWrites += 1 }
+            marked = text.isEmpty ? nil : text
+            markedCursorUTF16 = cursorUTF16
+        }
+
+        func unmarkText(expectedDoc: UUID) {
+            if expectedDoc != docID { crossDocWrites += 1 }
+            unmarkCount += 1
+            if let m = marked {
+                committed += m
+                marked = nil
+            }
+        }
+
+        func insertText(_ text: String, expectedDoc: UUID) {
+            if expectedDoc != docID { crossDocWrites += 1 }
+            if marked != nil { clearBeforeInsertViolations += 1 }
+            committed += text
+        }
+
+        func deleteBackward(expectedDoc: UUID) {
+            if expectedDoc != docID { crossDocWrites += 1 }
+            if !committed.isEmpty { committed.removeLast() }
+        }
+    }
+
+    final class InlineHarness {
+        let proxy = FakeMarkedProxy()
+        var session = PinyinSession()
+        var document: UUID
+        var markedTextActive = false
+        var lastMarkedText = ""
+        let decoder: PinyinDecoder
+
+        init(decoder: PinyinDecoder) {
+            self.decoder = decoder
+            self.document = proxy.docID
+        }
+
+        var sameDocument: Bool { document == proxy.docID }
+
+        func clearMarkedText(commit: Bool) {
+            guard markedTextActive else { lastMarkedText = ""; return }
+            let text = lastMarkedText
+            markedTextActive = false
+            lastMarkedText = ""
+            guard sameDocument else { return }
+            proxy.setMarkedText("", cursorUTF16: 0, expectedDoc: document)
+            proxy.unmarkText(expectedDoc: document)
+            if commit && !text.isEmpty {
+                proxy.insertText(text, expectedDoc: document)
+            }
+        }
+
+        func syncMarkedText() {
+            if session.composing && !session.secure && session.enabled {
+                let preedit = session.preedit
+                guard !preedit.isEmpty else { clearMarkedText(commit: false); return }
+                if !markedTextActive || lastMarkedText != preedit {
+                    let cursor = (preedit as NSString).length
+                    proxy.setMarkedText(preedit, cursorUTF16: cursor, expectedDoc: document)
+                    markedTextActive = true
+                    lastMarkedText = preedit
+                }
+            } else if markedTextActive {
+                clearMarkedText(commit: false)
+            }
+        }
+
+        func send(_ event: PinyinSession.Event, decodeNow: Bool = true) throws {
+            let actions = session.send(event)
+            for action in actions {
+                switch action {
+                case .insert(let text):
+                    if markedTextActive { clearMarkedText(commit: false) }
+                    proxy.insertText(text, expectedDoc: document)
+                case .delete:
+                    if markedTextActive { clearMarkedText(commit: false) }
+                    proxy.deleteBackward(expectedDoc: document)
+                case .limit: break
+                }
+            }
+            syncMarkedText()
+            if decodeNow && session.enabled && session.composing {
+                session.receive(try decoder.decode(session.raw, previous: session.previous, generation: session.generation),
+                                generation: session.generation)
+            }
+        }
+
+        func beginVoice() -> Bool {
+            guard session.beginVoice(commit: { text in
+                if self.markedTextActive { self.clearMarkedText(commit: false) }
+                self.proxy.insertText(text, expectedDoc: self.document)
+                return true
+            }) else { return false }
+            if markedTextActive { clearMarkedText(commit: false) }
+            return true
+        }
+
+        func switchToNewField() {
+            proxy.docID = UUID()
+            // Never touch the new document; only clear local flags.
+            clearMarkedText(commit: false)
+            _ = session.send(.reset)
+            document = proxy.docID
+        }
+    }
+
+    let h = InlineHarness(decoder: decoder)
+
+    // 1) Progressive composing + partial pick ("你hao") + UTF-16 cursor + undo + backspace to empty
+    for ch in "nihao" { try h.send(.type(String(ch))) }
+    check(h.markedTextActive && h.lastMarkedText == "nihao" && h.proxy.marked == "nihao" && h.proxy.markedCursorUTF16 == 5)
+    check(h.proxy.committed.isEmpty)
+
+    let niIdx = h.session.candidates.firstIndex { $0.text == "你" && $0.consumed == 2 }!
+    try h.send(.pickCandidate(niIdx))
+    check(h.markedTextActive && h.lastMarkedText == "你hao" && h.proxy.marked == "你hao" && h.proxy.markedCursorUTF16 == 4)
+
+    try h.send(.delete) // undo "你" -> "nihao"
+    check(h.markedTextActive && h.lastMarkedText == "nihao" && h.proxy.marked == "nihao")
+    for _ in 0..<5 { try h.send(.delete) } // backspace to empty
+    check(!h.markedTextActive && h.lastMarkedText.isEmpty && h.proxy.marked == nil && h.proxy.committed.isEmpty)
+
+    // 2) Candidate pick, space, enter, punctuation, toggle, numbers: zero double-write
+    for ch in "nihao" { try h.send(.type(String(ch))) }
+    try h.send(.space)
+    check(!h.markedTextActive && h.proxy.marked == nil && h.proxy.committed == "你好")
+
+    for ch in "nihao" { try h.send(.type(String(ch))) }
+    try h.send(.type("，"))
+    check(!h.markedTextActive && h.proxy.marked == nil && h.proxy.committed == "你好你好，")
+
+    for ch in "nihao" { try h.send(.type(String(ch))) }
+    try h.send(.enter)
+    check(!h.markedTextActive && h.proxy.marked == nil && h.proxy.committed == "你好你好，nihao")
+
+    // 3) beginVoice commits preedit once without double-write
+    for ch in "ni" { try h.send(.type(String(ch))) }
+    check(h.markedTextActive && h.proxy.marked == "ni")
+    check(h.beginVoice())
+    check(!h.markedTextActive && h.proxy.marked == nil && h.proxy.committed == "你好你好，nihaoni")
+    _ = h.session.send(.reset)
+
+    // 4) Switching to a new field never writes clear/unmark into the new document
+    for ch in "beij" { try h.send(.type(String(ch))) }
+    check(h.markedTextActive && h.proxy.marked == "beij")
+    h.switchToNewField()
+    check(!h.markedTextActive && h.lastMarkedText.isEmpty && h.proxy.crossDocWrites == 0)
+    check(h.proxy.clearBeforeInsertViolations == 0)
+}
+print("Inline marked text state machine tests passed")
