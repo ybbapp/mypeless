@@ -291,6 +291,12 @@ func (c *Controller) activeLLMCandidate(config domain.LLMConfig) domain.LLMConfi
 	if len(candidates) == 0 {
 		return config
 	}
+	candRunnable := func(cand domain.LLMConfig) bool {
+		if cand.IsCodex() {
+			return c.deps.CodexAvailable == nil || c.deps.CodexAvailable()
+		}
+		return effectiveLLMModel(cand) != ""
+	}
 	cooldowns := c.ModelCooldowns()
 	if len(cooldowns) > 0 {
 		cooling := make(map[string]time.Time, len(cooldowns))
@@ -299,7 +305,7 @@ func (c *Controller) activeLLMCandidate(config domain.LLMConfig) domain.LLMConfi
 		}
 		for _, cand := range candidates {
 			if _, busy := cooling[cand.CanonicalKey()]; !busy {
-				if effectiveLLMModel(cand) != "" || cand.IsCodex() {
+				if candRunnable(cand) {
 					return cand
 				}
 			}
@@ -310,7 +316,7 @@ func (c *Controller) activeLLMCandidate(config domain.LLMConfig) domain.LLMConfi
 		var bestUntil time.Time
 		found := false
 		for _, cand := range candidates {
-			if effectiveLLMModel(cand) == "" && !cand.IsCodex() {
+			if !candRunnable(cand) {
 				continue
 			}
 			until := cooling[cand.CanonicalKey()]
@@ -324,11 +330,11 @@ func (c *Controller) activeLLMCandidate(config domain.LLMConfig) domain.LLMConfi
 			return best
 		}
 	}
-	if effectiveLLMModel(config) != "" || config.IsCodex() {
+	if candRunnable(config) {
 		return config
 	}
 	for _, cand := range candidates {
-		if effectiveLLMModel(cand) != "" || cand.IsCodex() {
+		if candRunnable(cand) {
 			return cand
 		}
 	}
@@ -337,11 +343,14 @@ func (c *Controller) activeLLMCandidate(config domain.LLMConfig) domain.LLMConfi
 
 func (c *Controller) activeDisplayModel(config domain.LLMConfig) string {
 	cand := c.activeLLMCandidate(config)
+	if cand.IsCodex() {
+		if m := strings.TrimSpace(cand.Model); m != "" && !strings.EqualFold(m, string(domain.LLMCodex)) {
+			return m
+		}
+		return string(domain.LLMCodex)
+	}
 	if m := effectiveLLMModel(cand); m != "" {
 		return m
-	}
-	if cand.IsCodex() {
-		return string(domain.LLMCodex)
 	}
 	return ""
 }

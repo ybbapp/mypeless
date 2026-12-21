@@ -1,9 +1,14 @@
 package pipeline
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -12,7 +17,9 @@ import (
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/canvas"
+	"github.com/ybbapp/mypeless/internal/codexrpc"
 	"github.com/ybbapp/mypeless/internal/domain"
+	"github.com/ybbapp/mypeless/internal/llm"
 	"github.com/ybbapp/mypeless/internal/stt"
 )
 
@@ -1419,4 +1426,342 @@ func TestTryZeroLatencyCommitMediumUtteranceAndFallbacks(t *testing.T) {
 			})
 		}
 	})
+}
+
+type fakeCooldownLLM struct {
+	*fakePolishClient
+	mu        sync.Mutex
+	cooldowns []domain.LLMModelCooldown
+}
+
+func (f *fakeCooldownLLM) ModelCooldowns() []domain.LLMModelCooldown {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]domain.LLMModelCooldown, len(f.cooldowns))
+	copy(out, f.cooldowns)
+	return out
+}
+
+func (f *fakeCooldownLLM) ClearModelCooldown(key string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	next := f.cooldowns[:0]
+	for _, cd := range f.cooldowns {
+		if cd.Key != key {
+			next = append(next, cd)
+		}
+	}
+	f.cooldowns = next
+}
+
+func (f *fakeCooldownLLM) ClearAllModelCooldowns() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cooldowns = nil
+}
+
+func TestLiveCanvasFollowsActiveLLMCandidateOnCooldown(t *testing.T) {
+	var mu sync.Mutex
+	var seenConfigs []domain.LLMConfig
+	var factoryCreates atomic.Int32
+
+	cdLLM := &fakeCooldownLLM{
+		fakePolishClient: &fakePolishClient{
+			polish: func(_ context.Context, req domain.PolishRequest) (string, error) {
+				return req.Text, nil
+			},
+		},
+	}
+
+	ctrl := NewController(Deps{
+		LLM:            cdLLM,
+		CodexAvailable: func() bool { return true },
+		CanvasDriverProvider: func(llmCfg domain.LLMConfig) canvas.DriverFactory {
+			mu.Lock()
+			seenConfigs = append(seenConfigs, llmCfg)
+			mu.Unlock()
+			return func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+				factoryCreates.Add(1)
+				name := "api"
+				if llmCfg.IsCodex() {
+					name = "codex"
+				}
+				return &fakeCanvasDriverSession{name: name}, nil
+			}
+		},
+	})
+	defer func() { _ = ctrl.Stop(context.Background()) }()
+
+	primaryCodex := domain.LLMConfig{
+		Provider:        string(domain.LLMCodex),
+		Model:           "gpt-6-luna",
+		ReasoningEffort: "none",
+		Fallbacks: []domain.LLMConfig{
+			{
+				Provider:        string(domain.LLMCodex),
+				Model:           "gpt-5.4-mini",
+				ReasoningEffort: "low",
+			},
+			{
+				Provider:      "deepseek",
+				BaseURL:       "https://api.deepseek.com/v1",
+				Model:         "deepseek-chat",
+				CredentialKey: "llm.deepseek",
+			},
+		},
+	}
+	settings := domain.DefaultSettings()
+	settings.AutoPolish = true
+	settings.LLM = primaryCodex
+
+	startOne := func(s domain.Settings) *canvasSession {
+		rec := &recordingSession{
+			mode:     domain.HotkeyPTT,
+			settings: s,
+			target:   domain.ActiveAppContext{BundleID: "com.example.editor"},
+		}
+		if !ctrl.startLiveCanvas(t.Context(), rec) {
+			t.Fatal("startLiveCanvas returned false")
+		}
+		cs := rec.canvas
+		cs.cancelAndReset()
+		return cs
+	}
+
+	// 1. No cooldown -> uses primary Codex (gpt-6-luna).
+	cs1 := startOne(settings)
+	if cs1.driverName != string(domain.CanvasDriverCodex) {
+		t.Fatalf("cs1.driverName = %q, want codex", cs1.driverName)
+	}
+
+	// 2. Primary Codex cooling down -> switches Live Canvas to #2 Codex (gpt-5.4-mini, low).
+	cdLLM.mu.Lock()
+	cdLLM.cooldowns = []domain.LLMModelCooldown{{
+		Key:      primaryCodex.CanonicalKey(),
+		Provider: string(domain.LLMCodex),
+		Model:    "gpt-6-luna",
+		Until:    time.Now().Add(time.Minute),
+	}}
+	cdLLM.mu.Unlock()
+	cs2 := startOne(settings)
+	if cs2.driverName != string(domain.CanvasDriverCodex) {
+		t.Fatalf("cs2.driverName = %q, want codex", cs2.driverName)
+	}
+	if cs2.orch == cs1.orch {
+		t.Fatal("expected new canvas orchestrator when switching from primary Codex to fallback Codex model")
+	}
+
+	// 3. Both Codex models cooling down -> switches Live Canvas to #3 DeepSeek API.
+	cdLLM.mu.Lock()
+	cdLLM.cooldowns = append(cdLLM.cooldowns, domain.LLMModelCooldown{
+		Key:      primaryCodex.Fallbacks[0].CanonicalKey(),
+		Provider: string(domain.LLMCodex),
+		Model:    "gpt-5.4-mini",
+		Until:    time.Now().Add(2 * time.Minute),
+	})
+	cdLLM.mu.Unlock()
+	cs3 := startOne(settings)
+	if cs3.driverName != string(domain.CanvasDriverAPI) {
+		t.Fatalf("cs3.driverName = %q, want api", cs3.driverName)
+	}
+	if cs3.orch == cs2.orch {
+		t.Fatal("expected new canvas orchestrator when switching from Codex to API fallback")
+	}
+
+	// 4. Primary recovers -> switches Live Canvas back to #1 Codex (gpt-6-luna).
+	cdLLM.ClearAllModelCooldowns()
+	cs4 := startOne(settings)
+	if cs4.driverName != string(domain.CanvasDriverCodex) {
+		t.Fatalf("cs4.driverName = %q, want codex", cs4.driverName)
+	}
+
+	// 5. Third-party primary (LiveCanvas=true) cooling down -> switches to Codex fallback model.
+	thirdParty := domain.DefaultSettings()
+	thirdParty.AutoPolish = true
+	thirdParty.LiveCanvas = true
+	thirdParty.LLM = domain.LLMConfig{
+		Provider: "openai",
+		BaseURL:  "https://api.openai.com/v1",
+		Model:    "gpt-4.1",
+		Fallbacks: []domain.LLMConfig{
+			{Provider: string(domain.LLMCodex), Model: "gpt-5.3-codex", ReasoningEffort: "medium"},
+		},
+	}
+	cdLLM.mu.Lock()
+	cdLLM.cooldowns = []domain.LLMModelCooldown{{
+		Key:      thirdParty.LLM.CanonicalKey(),
+		Provider: "openai",
+		Model:    "gpt-4.1",
+		Until:    time.Now().Add(time.Minute),
+	}}
+	cdLLM.mu.Unlock()
+	cs5 := startOne(thirdParty)
+	if cs5.driverName != string(domain.CanvasDriverCodex) {
+		t.Fatalf("cs5.driverName = %q, want codex", cs5.driverName)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenConfigs) != 5 {
+		t.Fatalf("seenConfigs len = %d, want 5: %+v", len(seenConfigs), seenConfigs)
+	}
+	if !seenConfigs[0].IsCodex() || seenConfigs[0].Model != "gpt-6-luna" {
+		t.Fatalf("seenConfigs[0] = %+v, want codex gpt-6-luna", seenConfigs[0])
+	}
+	if !seenConfigs[1].IsCodex() || seenConfigs[1].Model != "gpt-5.4-mini" || seenConfigs[1].ReasoningEffort != "low" {
+		t.Fatalf("seenConfigs[1] = %+v, want codex gpt-5.4-mini low", seenConfigs[1])
+	}
+	if seenConfigs[2].Provider != "deepseek" || seenConfigs[2].Model != "deepseek-chat" {
+		t.Fatalf("seenConfigs[2] = %+v, want deepseek deepseek-chat", seenConfigs[2])
+	}
+	if !seenConfigs[3].IsCodex() || seenConfigs[3].Model != "gpt-6-luna" {
+		t.Fatalf("seenConfigs[3] = %+v, want recovered codex gpt-6-luna", seenConfigs[3])
+	}
+	if !seenConfigs[4].IsCodex() || seenConfigs[4].Model != "gpt-5.3-codex" || seenConfigs[4].ReasoningEffort != "medium" {
+		t.Fatalf("seenConfigs[4] = %+v, want codex gpt-5.3-codex medium", seenConfigs[4])
+	}
+}
+
+func TestHelperFakeCodexFallbackRouter(t *testing.T) {
+	if os.Getenv("MYPELESS_FAKE_CODEX_FALLBACK") == "" {
+		return
+	}
+	write := func(v any) {
+		data, _ := json.Marshal(v)
+		_, _ = fmt.Fprintf(os.Stdout, "%s\n", data)
+	}
+	reader := bufio.NewReader(os.Stdin)
+	seq := 0
+	threadMeta := make(map[string]string)
+	for {
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req map[string]any
+		if json.Unmarshal(line, &req) != nil {
+			continue
+		}
+		method, _ := req["method"].(string)
+		id := req["id"]
+		switch method {
+		case "initialize":
+			write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
+		case "model/list":
+			write(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      id,
+				"result": map[string]any{
+					"data": []map[string]any{
+						{"id": "gpt-6-luna", "supportedReasoningEfforts": []map[string]any{{"reasoningEffort": "none"}, {"reasoningEffort": "low"}}},
+						{"id": "gpt-5.4-mini", "supportedReasoningEfforts": []map[string]any{{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}, {"reasoningEffort": "high"}}},
+					},
+				},
+			})
+		case "thread/start":
+			params, _ := req["params"].(map[string]any)
+			reqModel, _ := params["model"].(string)
+			respModel := reqModel
+			if respModel == "" {
+				respModel = "gpt-6-luna"
+			}
+			seq++
+			tid := fmt.Sprintf("tf-%d", seq)
+			threadMeta[tid] = respModel
+			write(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      id,
+				"result": map[string]any{
+					"thread":               map[string]any{"id": tid},
+					"model":                respModel,
+					"isolatedDynamicTools": true,
+					"instructionSources":   []string{},
+				},
+			})
+		case "turn/start":
+			params, _ := req["params"].(map[string]any)
+			tid, _ := params["threadId"].(string)
+			effort, _ := params["effort"].(string)
+			write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
+			reply := threadMeta[tid] + "|" + effort
+			write(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "item/agentMessage/delta",
+				"params":  map[string]any{"threadId": tid, "delta": reply},
+			})
+			write(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "turn/completed",
+				"params":  map[string]any{"threadId": tid, "turn": map[string]any{"status": "completed"}},
+			})
+		}
+	}
+}
+
+func TestRouterThirdPartyToCodexAndCodexToCodexPassesModelAndEffort(t *testing.T) {
+	t.Setenv("MYPELESS_FAKE_CODEX_FALLBACK", "1")
+	pool := codexrpc.NewCodexPool(codexrpc.CodexConfig{
+		BinaryPath:   os.Args[0],
+		Args:         []string{"-test.run=^TestHelperFakeCodexFallbackRouter$"},
+		StartTimeout: 3 * time.Second,
+		IdleTimeout:  30 * time.Second,
+	})
+	defer pool.Close()
+
+	// Failing OpenAI primary server returning 429.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limited"}}`))
+	}))
+	defer srv.Close()
+
+	openaiClient := llm.NewOpenAIClient(nil, llm.WithHTTPClient(srv.Client()))
+	codexClient := llm.NewCodexClient(pool)
+	defer codexClient.Close()
+	router := llm.NewRouterClient(openaiClient, codexClient)
+
+	// 1. Third-party primary fails -> falls back to Codex with explicit model & effort.
+	cfg1 := domain.LLMConfig{
+		Provider: "openai",
+		BaseURL:  srv.URL + "/v1",
+		Model:    "gpt-4.1",
+		Fallbacks: []domain.LLMConfig{
+			{
+				Provider:        string(domain.LLMCodex),
+				Model:           "gpt-5.4-mini",
+				ReasoningEffort: "high",
+			},
+		},
+	}
+	got, err := router.Polish(t.Context(), cfg1, domain.PolishRequest{Text: "hello world"})
+	if err != nil {
+		t.Fatalf("Polish third-party->codex failed: %v", err)
+	}
+	if got != "gpt-5.4-mini|high" {
+		t.Fatalf("got %q, want %q", got, "gpt-5.4-mini|high")
+	}
+
+	// 2. Primary Codex (model A) vs Fallback Codex (model B, effort low):
+	// both candidates have distinct CanonicalKey() and each passes its own Model & ReasoningEffort.
+	cfg2 := domain.LLMConfig{
+		Provider:        string(domain.LLMCodex),
+		Model:           "gpt-6-luna",
+		ReasoningEffort: "none",
+		Fallbacks: []domain.LLMConfig{
+			{
+				Provider:        string(domain.LLMCodex),
+				Model:           "gpt-5.4-mini",
+				ReasoningEffort: "low",
+			},
+		},
+	}
+	gotPrimary, err := router.Polish(t.Context(), cfg2, domain.PolishRequest{Text: "hello"})
+	if err != nil || gotPrimary != "gpt-6-luna|none" {
+		t.Fatalf("primary codex Polish = %q, err = %v (want gpt-6-luna|none)", gotPrimary, err)
+	}
+	gotFallbackOnly, err := router.Polish(t.Context(), cfg2.Fallbacks[0], domain.PolishRequest{Text: "hello"})
+	if err != nil || gotFallbackOnly != "gpt-5.4-mini|low" {
+		t.Fatalf("fallback codex Polish = %q, err = %v (want gpt-5.4-mini|low)", gotFallbackOnly, err)
+	}
 }
