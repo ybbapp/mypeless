@@ -65,10 +65,19 @@ func (c *Controller) startDictationStream(rec *recordingSession, engine domain.S
 	ctx, stop := context.WithCancel(context.Background())
 	stream := &dictationStream{digest: sha256.New(), stop: stop, done: make(chan struct{})}
 	streamOpts := effectiveStreamOptions(rec.settings, rec.options)
+	c.setCapsuleStageLocked(domain.StageSTTConnecting, sttStageDetail(rec.settings.STT, rec.engine))
 	c.workersWg.Add(1)
 	go func() {
 		defer c.workersWg.Done()
 		defer close(stream.done)
+		clearConnecting := func() {
+			c.mu.Lock()
+			if c.rec == rec && !rec.stopping && !rec.cancelled && c.snapshot.Capsule.Stage == domain.StageSTTConnecting {
+				c.setCapsuleStageLocked(domain.StageNone, "")
+				c.publishLocked()
+			}
+			c.mu.Unlock()
+		}
 		session, err := engine.StartStream(ctx, streamOpts, func(partial domain.PartialTranscript) {
 			if strings.TrimSpace(partial.Text) == "" {
 				return
@@ -83,14 +92,21 @@ func (c *Controller) startDictationStream(rec *recordingSession, engine domain.S
 			if c.rec == rec && !rec.cancelled && ctx.Err() == nil {
 				changed := partial.Text != rec.partial.Text
 				if changed {
+					now := c.now()
 					rec.partial.Text = partial.Text
 					rec.speechDetected = true
-					rec.lastSpeechAt = c.now()
+					rec.lastSpeechAt = now
+					rec.lastPartialAt = now
 				}
 				if language := strings.TrimSpace(partial.Language); language != "" {
 					rec.partial.Language = language
 				}
 				if changed && !rec.stopping {
+					clearedStage := false
+					if c.snapshot.Capsule.Stage == domain.StageSTTWaiting || c.snapshot.Capsule.Stage == domain.StageSTTConnecting {
+						c.setCapsuleStageLocked(domain.StageNone, "")
+						clearedStage = true
+					}
 					if rec.canvas != nil {
 						canvasTarget = rec.canvas
 						canvasText = partial.Text
@@ -98,10 +114,16 @@ func (c *Controller) startDictationStream(rec *recordingSession, engine domain.S
 						if language := strings.TrimSpace(partial.Language); language != "" {
 							c.snapshot.Capsule.Language = language
 						}
+						if clearedStage {
+							c.publishLocked()
+						}
 					} else if rec.live != nil {
 						c.applyPartialLocked(rec)
 						c.publishLocked()
 						rec.live.notify()
+					} else if clearedStage {
+						c.applyPartialLocked(rec)
+						c.publishLocked()
 					}
 				}
 			}
@@ -116,10 +138,12 @@ func (c *Controller) startDictationStream(rec *recordingSession, engine domain.S
 			if session != nil {
 				_ = session.Cancel()
 			}
+			clearConnecting()
 			return
 		}
 		stream.session = session
 		stream.mu.Unlock()
+		clearConnecting()
 
 		for ctx.Err() == nil {
 			select {
@@ -154,6 +178,16 @@ func (c *Controller) startDictationStream(rec *recordingSession, engine domain.S
 		}
 	}()
 	return stream
+}
+
+func (s *dictationStream) isConnected() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	ok := s.session != nil
+	s.mu.Unlock()
+	return ok
 }
 
 func (s *dictationStream) cancel() {

@@ -21,6 +21,11 @@ import (
 	"github.com/ybbapp/mypeless/internal/stt"
 )
 
+const (
+	sttWaitingThreshold = 2500 * time.Millisecond
+	sttWaitingIdleReset = 2000 * time.Millisecond
+)
+
 // Each startup owns its pending commands until the recording is published.
 type recordingStart struct{ stop, cancel bool }
 
@@ -45,7 +50,94 @@ type recordingSession struct {
 	autoStopOnSilence bool
 	speechDetected    bool
 	lastSpeechAt      time.Time
+	lastPartialAt     time.Time
 	bufferRound       bool
+}
+
+func sttStageDetail(cfg domain.STTConfig, engine domain.STTEngine) string {
+	switch cfg.Provider {
+	case domain.STTOMLX:
+		return "oMLX"
+	case domain.STTSGLangOmni:
+		return "Omni"
+	case domain.STTAppleSpeech:
+		return "Apple Speech"
+	case domain.STTOpenAI:
+		return "OpenAI"
+	case domain.STTDeepgram:
+		return "Deepgram"
+	case domain.STTAssemblyAI:
+		return "AssemblyAI"
+	case domain.STTAliyun:
+		return "Aliyun"
+	case domain.STTVolcengine:
+		return "Volcengine"
+	}
+	if engine != nil {
+		if name := strings.TrimSpace(engine.Name()); name != "" {
+			return name
+		}
+	}
+	return ""
+}
+
+func llmStageDetail(cfg domain.LLMConfig, driver string) string {
+	if strings.EqualFold(strings.TrimSpace(driver), string(domain.LLMCodex)) || cfg.IsCodex() {
+		return "Codex"
+	}
+	if model := strings.TrimSpace(cfg.Model); model != "" {
+		if idx := strings.LastIndex(model, "/"); idx >= 0 && idx+1 < len(model) {
+			model = model[idx+1:]
+		}
+		if len(model) > 22 {
+			model = model[:22]
+		}
+		return model
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.Provider)) {
+	case "openai":
+		return "OpenAI"
+	case "deepseek":
+		return "DeepSeek"
+	case "groq":
+		return "Groq"
+	case "openrouter":
+		return "OpenRouter"
+	case "ollama":
+		return "Ollama"
+	case "anthropic", "claude":
+		return "Claude"
+	case "gemini":
+		return "Gemini"
+	case "qwen":
+		return "Qwen"
+	case "doubao":
+		return "Doubao"
+	case "zhipu":
+		return "Zhipu"
+	case "moonshot":
+		return "Kimi"
+	case "siliconflow":
+		return "SiliconFlow"
+	}
+	return ""
+}
+
+func (c *Controller) setCapsuleStageLocked(stage domain.CapsuleStage, detail string) {
+	c.setCapsuleStageAtLocked(stage, detail, c.now())
+}
+
+func (c *Controller) setCapsuleStageAtLocked(stage domain.CapsuleStage, detail string, startedAt time.Time) {
+	if c.snapshot.Capsule.Stage == stage && c.snapshot.Capsule.StageDetail == detail {
+		return
+	}
+	c.snapshot.Capsule.Stage = stage
+	c.snapshot.Capsule.StageDetail = detail
+	if stage == domain.StageNone {
+		c.snapshot.Capsule.StageStartedAt = time.Time{}
+	} else {
+		c.snapshot.Capsule.StageStartedAt = startedAt
+	}
 }
 
 type hotkeyActiveResetter interface {
@@ -299,10 +391,9 @@ func (c *Controller) stopRecording(ctx context.Context, expected *recordingSessi
 	}
 	rec.stopping = true
 	rec.levelsStop()
-	if c.snapshot.Capsule.LiveRevision != nil {
-		c.snapshot.Capsule.LiveRevision = nil
-		c.publishLocked()
-	}
+	c.snapshot.Capsule.LiveRevision = nil
+	c.setCapsuleStageLocked(domain.StageStoppingAudio, "")
+	c.publishLocked()
 	c.workersWg.Add(1)
 	defer c.workersWg.Done()
 	c.mu.Unlock()
@@ -379,6 +470,7 @@ func (c *Controller) stopRecording(ctx context.Context, expected *recordingSessi
 	c.snapshot.Capsule.Phase = domain.CapsuleTranscribing
 	c.snapshot.Capsule.Duration = buf.Duration
 	c.snapshot.Capsule.Message = domain.Message{Key: "capsule.transcribing"}
+	c.setCapsuleStageLocked(domain.StageSTTFinalizing, sttStageDetail(rec.settings.STT, rec.engine))
 	c.publishLocked()
 	c.mu.Unlock()
 
@@ -504,6 +596,44 @@ func (c *Controller) runLevelsLoop(ctx context.Context, rec *recordingSession, l
 	noiseFloor := float32(0.012)
 	consecutiveSpeech := 0
 	autoStopped := false
+	var voiceWaitSince time.Time
+	var lastVoiceAt time.Time
+
+	updateSTTWaiting := func(now time.Time) {
+		if rec.stream == nil || !rec.stream.isConnected() {
+			return
+		}
+		c.mu.Lock()
+		if c.rec != rec || rec.stopping || rec.cancelled {
+			c.mu.Unlock()
+			return
+		}
+		lastPartial := rec.lastPartialAt
+		stage := c.snapshot.Capsule.Stage
+		if !lastPartial.IsZero() && !voiceWaitSince.IsZero() && !lastPartial.Before(voiceWaitSince) {
+			voiceWaitSince = time.Time{}
+			if stage == domain.StageSTTWaiting {
+				c.setCapsuleStageLocked(domain.StageNone, "")
+				c.publishLocked()
+			}
+			c.mu.Unlock()
+			return
+		}
+		if voiceWaitSince.IsZero() {
+			c.mu.Unlock()
+			return
+		}
+		if !lastVoiceAt.IsZero() && now.Sub(lastVoiceAt) > sttWaitingIdleReset && stage != domain.StageSTTWaiting {
+			voiceWaitSince = time.Time{}
+			c.mu.Unlock()
+			return
+		}
+		if stage == domain.StageNone && now.Sub(voiceWaitSince) >= sttWaitingThreshold {
+			c.setCapsuleStageAtLocked(domain.StageSTTWaiting, sttStageDetail(rec.settings.STT, rec.engine), voiceWaitSince)
+			c.publishLocked()
+		}
+		c.mu.Unlock()
+	}
 
 	maybeAutoStop := func(now time.Time) {
 		if levelsCh == nil || !rec.autoStopOnSilence || autoStopped {
@@ -562,6 +692,12 @@ func (c *Controller) runLevelsLoop(ctx context.Context, rec *recordingSession, l
 				lvl = 1
 			}
 			now := c.now()
+			if rec.stream != nil && lvl >= 0.04 {
+				if voiceWaitSince.IsZero() {
+					voiceWaitSince = now
+				}
+				lastVoiceAt = now
+			}
 			if rec.autoStopOnSilence {
 				speechThresh := max(float32(0.045), noiseFloor*3.0)
 				activeThresh := max(float32(0.028), noiseFloor*2.2)
@@ -597,6 +733,7 @@ func (c *Controller) runLevelsLoop(ctx context.Context, rec *recordingSession, l
 				levels = append(levels, lvl)
 			}
 			dirty = true
+			updateSTTWaiting(now)
 			if lastPublish.IsZero() || now.Sub(lastPublish) >= levelPublishInterval {
 				publish()
 			}
@@ -606,6 +743,7 @@ func (c *Controller) runLevelsLoop(ctx context.Context, rec *recordingSession, l
 			}
 			now := c.now()
 			maybeAutoStop(now)
+			updateSTTWaiting(now)
 			if dirty || now.Sub(lastPublish) >= 2*levelPublishInterval {
 				publish()
 			}
@@ -662,6 +800,20 @@ func (c *Controller) runDictationPipeline(
 		}
 		c.snapshot.Capsule.Phase = phase
 		c.snapshot.Capsule.Message = domain.Message{Key: msgKey}
+		if phase == domain.CapsuleInjecting {
+			c.setCapsuleStageLocked(domain.StageInjecting, "")
+		}
+		c.publishLocked()
+		return true
+	}
+
+	setStage := func(stage domain.CapsuleStage, detail string) bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if procCtx.Err() != nil || !c.procActive || c.procGen != procGen {
+			return false
+		}
+		c.setCapsuleStageLocked(stage, detail)
 		c.publishLocked()
 		return true
 	}
@@ -672,6 +824,7 @@ func (c *Controller) runDictationPipeline(
 
 	// 1. Speech-to-text transcription.
 	var streamed bool
+	var triedStream bool
 	var err error
 	// Even a quick commit must cover audio recorded after the last partial.
 	if rec.engine == nil {
@@ -681,11 +834,15 @@ func (c *Controller) runDictationPipeline(
 	speechCtx, cancelSpeech := context.WithTimeout(procCtx, stt.TranscriptionTimeout)
 	if engine, ok := rec.engine.(interface{ PreferBatch() bool }); ok && engine.PreferBatch() {
 		rec.stream.cancel()
-	} else {
+	} else if rec.stream != nil {
+		triedStream = true
 		trans, streamed = rec.stream.finish(speechCtx, buf)
 	}
 	cancelSpeech()
 	if !streamed && !isCancelled() {
+		if triedStream {
+			setStage(domain.StageSTTFallback, sttStageDetail(rec.settings.STT, rec.engine))
+		}
 		speechCtx, cancelSpeech = context.WithTimeout(procCtx, stt.TranscriptionTimeout)
 		trans, err = rec.engine.Transcribe(speechCtx, buf, rec.options)
 		cancelSpeech()
@@ -798,6 +955,7 @@ func (c *Controller) runDictationPipeline(
 			if c.llmConfigured(settings.LLM) {
 				c.snapshot.Capsule.AIModel = effectiveLLMModel(settings.LLM)
 			}
+			c.setCapsuleStageLocked(domain.StageCanvasFinalizing, llmStageDetail(settings.LLM, rec.canvas.currentDriver()))
 			c.publishLocked()
 			if c.deps.Hotkeys != nil {
 				c.deps.Hotkeys.SetPolishSkipEnabled(true)
@@ -1026,6 +1184,7 @@ func (c *Controller) runDictationPipeline(
 	c.resetGen++
 	resetGen := c.resetGen
 	c.snapshot.Capsule.Phase = domain.CapsuleSuccess
+	c.setCapsuleStageLocked(domain.StageNone, "")
 	c.lastDictation = recentDictation{}
 	if settings.ContextAdaptation && outputStatus == domain.OutputInserted && mode == domain.HotkeyPTT && utf8.RuneCountInString(processedText) <= 1500 {
 		c.lastDictation = recentDictation{appName: target.AppName, bundleID: target.BundleID, windowTitle: target.WindowTitle, text: processedText, at: c.now()}

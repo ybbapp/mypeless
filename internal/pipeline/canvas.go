@@ -361,6 +361,20 @@ func (cs *canvasSession) interrupt() {
 	}
 }
 
+func (cs *canvasSession) currentDriver() string {
+	if cs == nil {
+		return ""
+	}
+	cs.stateMu.Lock()
+	driver := cs.driver
+	fallback := cs.driverName
+	cs.stateMu.Unlock()
+	if driver != "" {
+		return driver
+	}
+	return fallback
+}
+
 func (cs *canvasSession) isSkipped() bool {
 	if cs == nil {
 		return false

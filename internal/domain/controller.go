@@ -40,6 +40,21 @@ const (
 	CapsuleCancelled    CapsulePhase = "cancelled"
 )
 
+type CapsuleStage string
+
+const (
+	StageNone             CapsuleStage = ""
+	StageStoppingAudio    CapsuleStage = "stopping_audio"
+	StageSTTConnecting    CapsuleStage = "stt_connecting"
+	StageSTTWaiting       CapsuleStage = "stt_waiting"
+	StageSTTFinalizing    CapsuleStage = "stt_finalizing"
+	StageSTTFallback      CapsuleStage = "stt_fallback"
+	StageCanvasFinalizing CapsuleStage = "canvas_finalizing"
+	StageAIWaiting        CapsuleStage = "ai_waiting"
+	StageAIStreaming      CapsuleStage = "ai_streaming"
+	StageInjecting        CapsuleStage = "injecting"
+)
+
 type LiveRevision struct {
 	Revision uint64 `json:"revision,omitempty"`
 	OldText  string `json:"oldText,omitempty"`
@@ -50,6 +65,9 @@ type CapsuleState struct {
 	LiveRevision    *LiveRevision   `json:"liveRevision,omitempty"`
 	Canvas          *SubtitleCanvas `json:"canvas,omitempty"`
 	Phase           CapsulePhase
+	Stage           CapsuleStage `json:"stage,omitempty"`
+	StageStartedAt  time.Time    `json:"stageStartedAt,omitempty"`
+	StageDetail     string       `json:"stageDetail,omitempty"`
 	Mode            HotkeyMode
 	Levels          []float32 // chronological normalized energies, oldest first
 	Message         Message

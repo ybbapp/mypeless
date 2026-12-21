@@ -2,6 +2,8 @@ package overlay
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -10,6 +12,29 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
+)
+
+const (
+	stageTimerTickInterval = 100 * time.Millisecond
+	stageShowElapsedAfter  = 800 * time.Millisecond
+	stageSlowThreshold     = 4 * time.Second
+)
+
+var stageWallClock = time.Now
+
+var (
+	colorStageDetailFg = style.LightDark(style.Hex("#64748B"), style.Hex("#94A3B8"))
+	colorStageSep      = style.LightDark(style.RGBA(15, 23, 42, 0.24), style.RGBA(255, 255, 255, 0.24))
+	colorStageTimerFg  = style.LightDark(style.Hex("#64748B"), style.Hex("#94A3B8"))
+	colorStageAmberBg  = style.LightDark(style.RGBA(245, 158, 11, 0.11), style.RGBA(251, 191, 36, 0.15))
+	colorStageAmberBdr = style.LightDark(style.RGBA(217, 119, 6, 0.26), style.RGBA(251, 191, 36, 0.32))
+	colorStageAmberFg  = style.LightDark(style.Hex("#B45309"), style.Hex("#FCD34D"))
+	colorStageAmberDot = style.LightDark(style.Hex("#D97706"), style.Hex("#FBBF24"))
+	colorStepDoneDot   = style.LightDark(style.Hex("#16A34A"), style.Hex("#4ADE80"))
+	colorStepIdleDot   = style.LightDark(style.RGBA(15, 23, 42, 0.20), style.RGBA(248, 250, 252, 0.22))
+	colorStepIdleFg    = style.LightDark(style.RGBA(15, 23, 42, 0.42), style.RGBA(248, 250, 252, 0.42))
+	colorStepActiveBg  = style.LightDark(style.RGBA(37, 99, 235, 0.10), style.RGBA(96, 165, 250, 0.16))
+	colorStepActiveFg  = style.LightDark(style.Hex("#1D4ED8"), style.Hex("#93C5FD"))
 )
 
 type capsuleRenderKey struct {
@@ -26,6 +51,7 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 		configureOverlayThemes(c)
 
 		snapSig, levels := subscribeSnapshots(c, ctrl)
+		stageElapsed := bindStageElapsed(c, snapSig)
 
 		ui.Watch(func() domain.Theme {
 			return snapSig.Get().Settings.Theme
@@ -163,13 +189,13 @@ func NewCapsuleView(ctrl domain.Controller, tr *i18n.Translator) func() {
 							case domain.CapsuleIdle:
 								renderCapsuleIdle(tr, snapSig, lang, startRecording)
 							case domain.CapsuleListening:
-								renderCapsuleListening(tr, snapSig, levels, lang, cycleLanguage, cancelRecording, resetCanvasSession, pinToBuffer)
+								renderCapsuleListening(tr, snapSig, levels, stageElapsed, lang, cycleLanguage, cancelRecording, resetCanvasSession, pinToBuffer)
 							case domain.CapsuleTranscribing:
-								renderCapsuleTranscribing(tr, snapSig, lang, cancelRecording, resetCanvasSession, pinToBuffer)
+								renderCapsuleTranscribing(tr, snapSig, stageElapsed, lang, cancelRecording, resetCanvasSession, pinToBuffer)
 							case domain.CapsulePolishing:
-								renderCapsulePolishing(tr, snapSig, lang, skipPolish, cancelRecording, resetCanvasSession, pinToBuffer)
+								renderCapsulePolishing(tr, snapSig, stageElapsed, lang, skipPolish, cancelRecording, resetCanvasSession, pinToBuffer)
 							case domain.CapsuleInjecting:
-								renderCapsuleInjecting(tr, lang)
+								renderCapsuleInjecting(tr, snapSig, stageElapsed, lang)
 							case domain.CapsuleSuccess:
 								renderCapsuleSuccess(tr, snapSig, lang)
 							case domain.CapsuleError:
@@ -286,6 +312,7 @@ func renderCapsuleListening(
 	tr *i18n.Translator,
 	snapSig *ui.Signal[domain.AppSnapshot],
 	levels *ui.Signal[[]float32],
+	stageElapsed func() time.Duration,
 	lang func() domain.Language,
 	onCycleLang func(),
 	onCancel func(),
@@ -304,6 +331,9 @@ func renderCapsuleListening(
 	hasPartial := func() bool {
 		cs := snapSig.Get().Capsule
 		return strings.TrimSpace(cs.PartialText) != "" || hasCanvasContent(cs.Canvas)
+	}
+	hasListeningStage := func() bool {
+		return isListeningHintStage(snapSig.Get().Capsule.Stage)
 	}
 
 	// Main control row.
@@ -367,7 +397,7 @@ func renderCapsuleListening(
 			style.NoShrink(true),
 		)
 
-		// Right cluster: quick language chip + enterprise route pill + cancel button.
+		// Right cluster: quick language chip + enterprise route pill (or amber STT hint) + cancel button.
 		ui.Row().Style(
 			style.Direction(style.Horizontal),
 			style.Align(style.Center),
@@ -375,7 +405,12 @@ func renderCapsuleListening(
 			style.NoShrink(true),
 		).Children(func() {
 			capsuleLanguageButton(tr, snapSig, lang, onCycleLang)
-			capsuleRoutePill(tr, snapSig, lang)
+			ui.Show(func() bool { return !hasListeningStage() }, func() {
+				capsuleRoutePill(tr, snapSig, lang)
+			})
+			ui.Show(hasListeningStage, func() {
+				capsuleListeningStagePill(tr, snapSig, stageElapsed, lang)
+			})
 			if onPinToBuffer != nil {
 				capsulePinBufferButton(func() string { return tr.T(lang(), "buffer.pinToBuffer") }, onPinToBuffer)
 			}
@@ -437,6 +472,7 @@ func renderCapsuleListening(
 func renderCapsuleTranscribing(
 	tr *i18n.Translator,
 	snapSig *ui.Signal[domain.AppSnapshot],
+	stageElapsed func() time.Duration,
 	lang func() domain.Language,
 	onCancel func(),
 	onResetCanvas func(),
@@ -446,6 +482,13 @@ func renderCapsuleTranscribing(
 		cs := snapSig.Get().Capsule
 		return strings.TrimSpace(cs.PartialText) != "" || hasCanvasContent(cs.Canvas)
 	}
+	hasStage := func() bool {
+		return snapSig.Get().Capsule.Stage != domain.StageNone
+	}
+	hasDetail := func() bool {
+		cs := snapSig.Get().Capsule
+		return cs.Stage != domain.StageNone && strings.TrimSpace(cs.StageDetail) != ""
+	}
 
 	ui.Row().Style(
 		style.Direction(style.Horizontal),
@@ -453,23 +496,73 @@ func renderCapsuleTranscribing(
 		style.Justify(style.SpaceBetween),
 		style.Height(46),
 		style.Padding(0, 10, 0, 14),
-		style.Gap(10),
+		style.Gap(8),
 	).Children(func() {
 		ui.Row().Style(
 			style.Direction(style.Horizontal),
 			style.Align(style.Center),
-			style.Gap(8),
-			style.NoShrink(true),
+			style.Gap(6),
+			style.Shrink(1),
 		).Children(func() {
-			ActivityDots(style.Palette.Accent)
-			ui.Text(func() string { return tr.T(lang(), "capsule.transcribing") }).
-				Style(
-					style.FontSize(13),
-					style.FontWeight(style.Semibold),
-					style.TextColor(style.Palette.Text),
-					style.NoWrap(true),
-					style.MaxLines(1),
-				)
+			ui.Show(func() bool { return !hasStage() }, func() {
+				ActivityDots(style.Palette.Accent)
+			})
+			ui.Show(hasStage, func() {
+				StageStepBar(func() stageStepState {
+					s := snapSig.Get()
+					d := stageElapsed()
+					return stageStepState{
+						step:   0,
+						total:  stageTotalSteps(s),
+						accent: style.Palette.Accent,
+						warn:   s.Capsule.Stage == domain.StageSTTFallback || isSlowStage(d),
+					}
+				}, func() string { return tr.T(lang(), "capsule.stage.stepSTT") })
+			})
+
+			ui.Row().Style(
+				style.Direction(style.Horizontal),
+				style.Align(style.Center),
+				style.Gap(4),
+				style.Shrink(1),
+			).Children(func() {
+				ui.Text(func() string {
+					return stagePrimaryLabel(tr, lang(), snapSig.Get().Capsule)
+				}).
+					Style(
+						style.FontSize(13),
+						style.FontWeight(style.Semibold),
+						style.TextColor(style.Palette.Text),
+						style.NoWrap(true),
+						style.MaxLines(1),
+						style.NoShrink(true),
+					)
+
+				ui.Show(hasDetail, func() {
+					ui.Text("·").Style(
+						style.FontSize(11.5),
+						style.FontWeight(style.Semibold),
+						style.TextColor(colorStageSep),
+						style.NoWrap(true),
+						style.MaxLines(1),
+						style.NoShrink(true),
+					)
+					ui.Text(func() string {
+						return strings.TrimSpace(snapSig.Get().Capsule.StageDetail)
+					}).Style(
+						style.FontSize(11.5),
+						style.FontWeight(style.Medium),
+						style.TextColor(colorStageDetailFg),
+						style.SingleLine(true),
+						style.MaxLines(1),
+						style.MaxWidth(92),
+						style.Shrink(1),
+						style.Ellipsis("…"),
+					)
+				})
+			})
+
+			capsuleStageElapsedBadge(tr, stageElapsed, lang)
 		})
 
 		ui.Row().Style(
@@ -512,6 +605,7 @@ func renderCapsuleTranscribing(
 func renderCapsulePolishing(
 	tr *i18n.Translator,
 	snapSig *ui.Signal[domain.AppSnapshot],
+	stageElapsed func() time.Duration,
 	lang func() domain.Language,
 	onSkipPolish func(),
 	onCancel func(),
@@ -531,6 +625,23 @@ func renderCapsulePolishing(
 		cs := snapSig.Get().Capsule
 		return strings.TrimSpace(cs.PolishedText) != "" || strings.TrimSpace(cs.PartialText) != "" || hasCanvasContent(cs.Canvas)
 	}
+	hasStage := func() bool {
+		return snapSig.Get().Capsule.Stage != domain.StageNone
+	}
+	showHeaderDetail := func() bool {
+		cs := snapSig.Get().Capsule
+		if cs.Stage == domain.StageNone || strings.TrimSpace(cs.StageDetail) == "" {
+			return false
+		}
+		// Canvas finalizing keeps its crisp engine anchor (e.g. "Codex");
+		// single-shot AI polish/translate already displays the full model badge
+		// in the subtitle pane below, so only show StageDetail in the header
+		// when no subtitle pane is open.
+		return cs.Stage == domain.StageCanvasFinalizing || !hasBody()
+	}
+	showStepBar := func() bool {
+		return hasStage() && formatStageSeconds(stageElapsed()) == ""
+	}
 
 	ui.Row().Style(
 		style.Direction(style.Horizontal),
@@ -538,30 +649,77 @@ func renderCapsulePolishing(
 		style.Justify(style.SpaceBetween),
 		style.Height(46),
 		style.Padding(0, 10, 0, 12),
-		style.Gap(10),
+		style.Gap(8),
 	).Children(func() {
-		// Left: breathing AI sparkle + status label + subtle progress wave.
+		// Left: breathing AI sparkle + precise stage label + detail/timer or micro-stepper.
 		ui.Row().Style(
 			style.Direction(style.Horizontal),
 			style.Align(style.Center),
 			style.Gap(6),
-			style.NoShrink(true),
+			style.Shrink(1),
 		).Children(func() {
 			SparklePulse()
-			ui.Text(func() string {
-				if isTranslate() {
-					return tr.T(lang(), "capsule.translating")
-				}
-				return tr.T(lang(), "capsule.polishing")
-			}).
-				Style(
-					style.FontSize(13),
-					style.FontWeight(style.Semibold),
-					style.TextColor(style.Palette.Text),
-					style.NoWrap(true),
-					style.MaxLines(1),
-				)
-			ActivityDots(colorPolishAccent)
+			ui.Row().Style(
+				style.Direction(style.Horizontal),
+				style.Align(style.Center),
+				style.Gap(4),
+				style.Shrink(1),
+			).Children(func() {
+				ui.Text(func() string {
+					return stagePrimaryLabel(tr, lang(), snapSig.Get().Capsule)
+				}).
+					Style(
+						style.FontSize(13),
+						style.FontWeight(style.Semibold),
+						style.TextColor(style.Palette.Text),
+						style.NoWrap(true),
+						style.MaxLines(1),
+						style.NoShrink(true),
+					)
+				ui.Show(showHeaderDetail, func() {
+					ui.Text("·").Style(
+						style.FontSize(11.5),
+						style.FontWeight(style.Semibold),
+						style.TextColor(colorStageSep),
+						style.NoWrap(true),
+						style.MaxLines(1),
+						style.NoShrink(true),
+					)
+					ui.Text(func() string {
+						return strings.TrimSpace(snapSig.Get().Capsule.StageDetail)
+					}).Style(
+						style.FontSize(11.5),
+						style.FontWeight(style.Medium),
+						style.TextColor(colorStageDetailFg),
+						style.SingleLine(true),
+						style.MaxLines(1),
+						style.MaxWidth(76),
+						style.Shrink(1),
+						style.Ellipsis("…"),
+					)
+				})
+			})
+			ui.Show(func() bool { return !hasStage() }, func() {
+				ActivityDots(colorPolishAccent)
+			})
+			ui.Show(showStepBar, func() {
+				StageStepBar(func() stageStepState {
+					s := snapSig.Get()
+					d := stageElapsed()
+					return stageStepState{
+						step:   1,
+						total:  stageTotalSteps(s),
+						accent: colorPolishAccent,
+						warn:   isSlowStage(d),
+					}
+				}, func() string {
+					if isTranslate() {
+						return tr.T(lang(), "capsule.stage.stepTranslate")
+					}
+					return tr.T(lang(), "capsule.stage.stepPolish")
+				})
+			})
+			capsuleStageElapsedBadge(tr, stageElapsed, lang)
 		})
 
 		// Right: clickable Space skip-polish chip + cancel button.
@@ -992,25 +1150,469 @@ func capsuleModelBadge(modelFn func() (label string, isAI bool)) {
 		})
 }
 
-func renderCapsuleInjecting(tr *i18n.Translator, lang func() domain.Language) {
+func renderCapsuleInjecting(
+	tr *i18n.Translator,
+	snapSig *ui.Signal[domain.AppSnapshot],
+	stageElapsed func() time.Duration,
+	lang func() domain.Language,
+) {
+	hasStage := func() bool {
+		return snapSig.Get().Capsule.Stage != domain.StageNone
+	}
+	hasThreeSteps := func() bool {
+		return stageTotalSteps(snapSig.Get()) == 3
+	}
+
 	ui.Row().Style(
 		style.Direction(style.Horizontal),
 		style.Align(style.Center),
 		style.Justify(style.Center),
 		style.Height(44),
-		style.Padding(0, 16),
+		style.Padding(0, 14),
 		style.Gap(8),
 	).Children(func() {
-		ActivityDots(style.Palette.Accent)
-		ui.Text(func() string { return tr.T(lang(), "capsule.injecting") }).
+		ui.Show(func() bool { return !hasStage() }, func() {
+			ActivityDots(style.Palette.Accent)
+		})
+		ui.Show(hasStage, func() {
+			StageStepBar(func() stageStepState {
+				s := snapSig.Get()
+				d := stageElapsed()
+				total := stageTotalSteps(s)
+				return stageStepState{
+					step:   total - 1,
+					total:  total,
+					accent: style.Palette.Accent,
+					warn:   isSlowStage(d),
+				}
+			}, func() string { return tr.T(lang(), "capsule.stage.stepInject") })
+		})
+
+		ui.Text(func() string {
+			return stagePrimaryLabel(tr, lang(), snapSig.Get().Capsule)
+		}).
 			Style(
 				style.FontSize(13),
-				style.FontWeight(style.Medium),
+				style.FontWeight(style.Semibold),
 				style.TextColor(style.Palette.Text),
 				style.NoWrap(true),
 				style.MaxLines(1),
 			)
+
+		capsuleStageElapsedBadge(tr, stageElapsed, lang)
+
+		ui.Show(hasStage, func() {
+			ui.Box().Style(
+				style.Width(1),
+				style.Height(12),
+				style.Background(colorDivider),
+				style.NoShrink(true),
+			)
+			ui.Row().Style(
+				style.Direction(style.Horizontal),
+				style.Align(style.Center),
+				style.Gap(4),
+				style.NoShrink(true),
+			).Children(func() {
+				ui.Text(func() string { return tr.T(lang(), "capsule.stage.stepSTT") }).Style(
+					style.FontSize(10.5),
+					style.FontWeight(style.Medium),
+					style.TextColor(colorStepIdleFg),
+					style.NoWrap(true),
+					style.MaxLines(1),
+				)
+				ui.Show(hasThreeSteps, func() {
+					ui.Text("›").Style(
+						style.FontSize(10.5),
+						style.TextColor(colorStageSep),
+						style.NoWrap(true),
+						style.MaxLines(1),
+					)
+					ui.Text(func() string {
+						if snapSig.Get().Capsule.Mode == domain.HotkeyTranslate {
+							return tr.T(lang(), "capsule.stage.stepTranslate")
+						}
+						return tr.T(lang(), "capsule.stage.stepPolish")
+					}).Style(
+						style.FontSize(10.5),
+						style.FontWeight(style.Medium),
+						style.TextColor(colorStepIdleFg),
+						style.NoWrap(true),
+						style.MaxLines(1),
+					)
+				})
+				ui.Text("›").Style(
+					style.FontSize(10.5),
+					style.TextColor(colorStageSep),
+					style.NoWrap(true),
+					style.MaxLines(1),
+				)
+				ui.Box().Style(
+					style.Padding(1, 6),
+					style.Radius(999),
+					style.Background(colorStepActiveBg),
+					style.NoShrink(true),
+				).Children(func() {
+					ui.Text(func() string { return tr.T(lang(), "capsule.stage.stepInject") }).Style(
+						style.FontSize(10.5),
+						style.FontWeight(style.Semibold),
+						style.TextColor(colorStepActiveFg),
+						style.NoWrap(true),
+						style.MaxLines(1),
+					)
+				})
+			})
+		})
 	})
+}
+
+func bindStageElapsed(c *ui.Context, snapSig *ui.Signal[domain.AppSnapshot]) func() time.Duration {
+	tick := ui.NewSignal(0)
+	var cancel func()
+	stopTimer := func() {
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+	}
+	scheduleTimer := func() {
+		if cancel != nil {
+			return
+		}
+		cancel = c.After(stageTimerTickInterval, func() {
+			cancel = nil
+			tick.Set(tick.Get() + 1)
+		})
+	}
+	ui.OnCleanup(stopTimer)
+
+	var anchorStarted time.Time
+	var anchorWall time.Time
+	var anchorUI time.Time
+
+	isTimedStage := func(cs domain.CapsuleState) bool {
+		if cs.Stage == domain.StageNone || cs.StageStartedAt.IsZero() {
+			return false
+		}
+		switch cs.Phase {
+		case domain.CapsuleListening, domain.CapsuleTranscribing, domain.CapsulePolishing, domain.CapsuleInjecting:
+			return true
+		default:
+			return false
+		}
+	}
+
+	elapsed := ui.NewMemo(func() time.Duration {
+		cs := snapSig.Get().Capsule
+		if !isTimedStage(cs) {
+			anchorStarted = time.Time{}
+			return 0
+		}
+		_ = tick.Get()
+		if !cs.StageStartedAt.Equal(anchorStarted) {
+			anchorStarted = cs.StageStartedAt
+			anchorWall = stageWallClock()
+			anchorUI = c.Now()
+		}
+		uiDelta := c.Now().Sub(anchorUI)
+		if uiDelta < 0 {
+			uiDelta = 0
+		}
+		d := anchorWall.Add(uiDelta).Sub(cs.StageStartedAt)
+		if d < 0 {
+			return 0
+		}
+		return d.Truncate(100 * time.Millisecond)
+	})
+
+	ui.Effect(func() {
+		cs := snapSig.Get().Capsule
+		_ = tick.Get()
+		if isTimedStage(cs) {
+			scheduleTimer()
+		} else {
+			stopTimer()
+		}
+	})
+
+	return elapsed.Get
+}
+
+func formatStageSeconds(d time.Duration) string {
+	if d < stageShowElapsedAfter {
+		return ""
+	}
+	tenths := int(d / (100 * time.Millisecond))
+	return fmt.Sprintf("%d.%ds", tenths/10, tenths%10)
+}
+
+func isSlowStage(d time.Duration) bool {
+	return d >= stageSlowThreshold
+}
+
+func isListeningHintStage(stage domain.CapsuleStage) bool {
+	switch stage {
+	case domain.StageSTTConnecting, domain.StageSTTWaiting, domain.StageStoppingAudio:
+		return true
+	default:
+		return false
+	}
+}
+
+func stageTotalSteps(snap domain.AppSnapshot) int {
+	cs := snap.Capsule
+	if snap.Settings.AutoPolish || cs.Mode == domain.HotkeyTranslate ||
+		cs.Phase == domain.CapsulePolishing ||
+		cs.Stage == domain.StageCanvasFinalizing ||
+		cs.Stage == domain.StageAIWaiting ||
+		cs.Stage == domain.StageAIStreaming ||
+		cs.PolishedText != "" {
+		return 3
+	}
+	return 2
+}
+
+func stagePrimaryLabel(tr *i18n.Translator, lang domain.Language, cs domain.CapsuleState) string {
+	switch cs.Stage {
+	case domain.StageStoppingAudio:
+		return tr.T(lang, "capsule.stage.stoppingAudio")
+	case domain.StageSTTConnecting:
+		if d := strings.TrimSpace(cs.StageDetail); d != "" {
+			return tr.T(lang, "capsule.stage.sttConnectingDetail", d)
+		}
+		return tr.T(lang, "capsule.stage.sttConnecting")
+	case domain.StageSTTWaiting:
+		return tr.T(lang, "capsule.stage.sttWaiting")
+	case domain.StageSTTFinalizing:
+		return tr.T(lang, "capsule.stage.sttFinalizing")
+	case domain.StageSTTFallback:
+		return tr.T(lang, "capsule.stage.sttFallback")
+	case domain.StageCanvasFinalizing:
+		return tr.T(lang, "capsule.stage.canvasFinalizing")
+	case domain.StageAIWaiting:
+		if cs.Mode == domain.HotkeyTranslate {
+			return tr.T(lang, "capsule.stage.aiWaitingTranslate")
+		}
+		return tr.T(lang, "capsule.stage.aiWaiting")
+	case domain.StageAIStreaming:
+		if cs.Mode == domain.HotkeyTranslate {
+			return tr.T(lang, "capsule.stage.aiStreamingTranslate")
+		}
+		return tr.T(lang, "capsule.stage.aiStreaming")
+	case domain.StageInjecting:
+		return tr.T(lang, "capsule.stage.injecting")
+	}
+
+	switch cs.Phase {
+	case domain.CapsuleTranscribing:
+		return tr.T(lang, "capsule.transcribing")
+	case domain.CapsulePolishing:
+		if cs.Mode == domain.HotkeyTranslate {
+			return tr.T(lang, "capsule.translating")
+		}
+		return tr.T(lang, "capsule.polishing")
+	case domain.CapsuleInjecting:
+		return tr.T(lang, "capsule.injecting")
+	default:
+		return ""
+	}
+}
+
+func capsuleListeningStagePill(
+	tr *i18n.Translator,
+	snapSig *ui.Signal[domain.AppSnapshot],
+	stageElapsed func() time.Duration,
+	lang func() domain.Language,
+) {
+	ui.Row().
+		Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Gap(5),
+			style.Padding(3, 8),
+			style.Radius(999),
+			style.Background(colorStageAmberBg),
+			style.BorderWidth(1),
+			style.BorderColor(colorStageAmberBdr),
+			style.NoShrink(true),
+		).
+		Children(func() {
+			ui.Box().Style(
+				style.Width(5),
+				style.Height(5),
+				style.Radius(2.5),
+				style.Background(colorStageAmberDot),
+				style.NoShrink(true),
+			)
+			ui.Text(func() string {
+				cs := snapSig.Get().Capsule
+				base := stagePrimaryLabel(tr, lang(), cs)
+				if cs.Stage == domain.StageSTTConnecting {
+					return base
+				}
+				if sec := formatStageSeconds(stageElapsed()); sec != "" {
+					return base + " · " + sec
+				}
+				return base
+			}).Style(
+				style.FontSize(10.5),
+				style.FontWeight(style.Semibold),
+				style.FontFeatures("tnum"),
+				style.TextColor(colorStageAmberFg),
+				style.SingleLine(true),
+				style.MaxLines(1),
+				style.MaxWidth(156),
+				style.Ellipsis("…"),
+			)
+		})
+}
+
+func capsuleStageElapsedBadge(
+	tr *i18n.Translator,
+	stageElapsed func() time.Duration,
+	lang func() domain.Language,
+) {
+	hasElapsed := func() bool {
+		return formatStageSeconds(stageElapsed()) != ""
+	}
+	slow := func() bool {
+		return isSlowStage(stageElapsed())
+	}
+
+	ui.Show(hasElapsed, func() {
+		ui.Row().Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.NoShrink(true),
+			style.Dynamic(func() style.Attr {
+				if slow() {
+					return style.Of(
+						style.Padding(2, 7),
+						style.Radius(999),
+						style.Background(colorStageAmberBg),
+						style.BorderWidth(1),
+						style.BorderColor(colorStageAmberBdr),
+					)
+				}
+				return style.Of(
+					style.Padding(1.5, 6),
+					style.Radius(999),
+					style.Background(colorChipBg),
+					style.BorderWidth(1),
+					style.BorderColor(colorChipBorder),
+				)
+			}),
+		).Children(func() {
+			ui.Text(func() string {
+				d := stageElapsed()
+				sec := formatStageSeconds(d)
+				if sec == "" {
+					return ""
+				}
+				if isSlowStage(d) {
+					return sec + " · " + tr.T(lang(), "capsule.stage.slow")
+				}
+				return sec
+			}).Style(
+				style.FontFeatures("tnum"),
+				style.NoWrap(true),
+				style.MaxLines(1),
+				style.NoShrink(true),
+				style.Dynamic(func() style.Attr {
+					if slow() {
+						return style.Of(
+							style.FontSize(10.5),
+							style.FontWeight(style.Semibold),
+							style.TextColor(colorStageAmberFg),
+						)
+					}
+					return style.Of(
+						style.FontSize(10.5),
+						style.FontWeight(style.Medium),
+						style.TextColor(colorStageTimerFg),
+					)
+				}),
+			)
+		})
+	})
+}
+
+type stageStepState struct {
+	step   int
+	total  int
+	accent style.Color
+	warn   bool
+}
+
+// StageStepBar draws a compact 2- or 3-segment micro-progress indicator
+// (STT -> Polish -> Insert) with a softly breathing active pill.
+func StageStepBar(stateFn func() stageStepState, label func() string) ui.Element {
+	el := ui.Box().
+		Label(label).
+		Style(style.Width(28), style.Height(14), style.NoShrink(true))
+
+	st := stageStepState{step: 0, total: 3, accent: style.Palette.Accent}
+
+	el.Draw(func(p *ui.Painter, r ui.Rect) {
+		total := st.total
+		if total < 2 {
+			total = 2
+		}
+		activeIdx := max(0, min(st.step, total-1))
+
+		pulse := float32(0.75)
+		if !p.ReduceMotion() {
+			p.AnimationFrame()
+			phase := float64(p.Now().UnixMilli()%1200) / 1200.0
+			pulse = float32(0.5 - 0.5*math.Cos(phase*2*math.Pi))
+		}
+
+		activeColor := p.Theme().Resolve(st.accent)
+		if st.warn {
+			activeColor = p.Theme().Resolve(colorStageAmberDot)
+		}
+		doneColor := p.Theme().Resolve(colorStepDoneDot)
+		idleColor := p.Theme().Resolve(colorStepIdleDot)
+
+		dotSize := float32(4.0)
+		activeW := float32(10.0)
+		gap := float32(3.5)
+		totalW := activeW + float32(total-1)*dotSize + float32(total-1)*gap
+		x := r.X + (r.W-totalW)/2
+		cy := r.Y + r.H/2
+
+		for i := range total {
+			switch {
+			case i < activeIdx:
+				p.Fill(ui.Rect{X: x, Y: cy - dotSize/2, W: dotSize, H: dotSize}, doneColor.Alpha(0.85), dotSize/2)
+				x += dotSize + gap
+			case i == activeIdx:
+				// Soft glow halo behind the active step capsule.
+				haloPad := float32(1.4)
+				p.Fill(
+					ui.Rect{X: x - haloPad, Y: cy - dotSize/2 - haloPad, W: activeW + haloPad*2, H: dotSize + haloPad*2},
+					activeColor.Alpha(0.14+0.12*pulse),
+					(dotSize+haloPad*2)/2,
+				)
+				p.Fill(
+					ui.Rect{X: x, Y: cy - dotSize/2, W: activeW, H: dotSize},
+					activeColor.Alpha(0.68+0.32*pulse),
+					dotSize/2,
+				)
+				x += activeW + gap
+			default:
+				p.Fill(ui.Rect{X: x, Y: cy - dotSize/2, W: dotSize, H: dotSize}, idleColor, dotSize/2)
+				x += dotSize + gap
+			}
+		}
+	})
+
+	ui.Effect(func() {
+		st = stateFn()
+		el.Repaint()
+	})
+
+	return el
 }
 
 type capsuleSuccessStyle uint8
