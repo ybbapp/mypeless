@@ -459,7 +459,7 @@ func renderCapsuleListening(
 				tagBg:           func() style.Color { return colorLiveTagBg },
 				tagBdr:          func() style.Color { return style.Transparent },
 				tagFg:           func() style.Color { return colorLiveTagText },
-				modelFn:         func() (string, bool) { return resolveCapsuleModelBadge(snapSig.Get()) },
+				modelFitFn:      func(maxW float32) (string, bool) { return resolveCapsuleModelBadgeFit(snapSig.Get(), maxW) },
 				textFn:          func() string { return snapSig.Get().Capsule.PartialText },
 				textCol:         func() style.Color { return style.Palette.Text },
 				oldCol:          func() style.Color { return colorTranscriptOld },
@@ -593,7 +593,7 @@ func renderCapsuleTranscribing(
 				tagBg:   func() style.Color { return colorChipBg },
 				tagBdr:  func() style.Color { return colorChipBorder },
 				tagFg:   func() style.Color { return style.Palette.TextMuted },
-				modelFn: func() (string, bool) { return resolveCapsuleModelBadge(snapSig.Get()) },
+				modelFitFn: func(maxW float32) (string, bool) { return resolveCapsuleModelBadgeFit(snapSig.Get(), maxW) },
 				textFn:  func() string { return snapSig.Get().Capsule.PartialText },
 				textCol: func() style.Color { return colorTextSoft },
 				oldCol:  func() style.Color { return colorTranscriptSoftOld },
@@ -832,7 +832,7 @@ func renderCapsulePolishing(
 					return colorDraftTagText
 				},
 				tagSparkle: isStreaming,
-				modelFn:    func() (string, bool) { return resolveCapsuleModelBadge(snapSig.Get()) },
+				modelFitFn: func(maxW float32) (string, bool) { return resolveCapsuleModelBadgeFit(snapSig.Get(), maxW) },
 				textFn: func() string {
 					cs := snapSig.Get().Capsule
 					if strings.TrimSpace(cs.PolishedText) != "" {
@@ -882,6 +882,7 @@ type transcriptPaneSpec struct {
 	tagFg           func() style.Color
 	tagSparkle      func() bool
 	modelFn         func() (label string, isAI bool)
+	modelFitFn      func(maxWidth float32) (label string, isAI bool)
 	textFn          func() string
 	textCol         func() style.Color
 	oldCol          func() style.Color
@@ -946,7 +947,9 @@ func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
 		style.Gap(6),
 	).Children(func() {
 		// Top metadata row: left phase/stream badge + right compact model info badge.
-		ui.Row().Style(
+		metaRow := ui.Row()
+		metaRowSize := metaRow.Size()
+		metaRow.Style(
 			style.Direction(style.Horizontal),
 			style.Align(style.Center),
 			style.Justify(style.SpaceBetween),
@@ -1006,13 +1009,25 @@ func renderCapsuleTranscriptPane(spec transcriptPaneSpec) {
 					})
 				})
 			}
-			if spec.modelFn != nil {
+			if spec.modelFitFn != nil || spec.modelFn != nil {
+				resolvedModel := func() (string, bool) {
+					if spec.modelFitFn != nil {
+						rowW := float32(metaRowSize.Get().Width)
+						if rowW <= 0 {
+							rowW = 432
+						}
+						tagW := float32(visualTextCols(spec.tagText()))*6.2 + 24
+						budget := min(220, max(64, rowW-tagW-42))
+						return spec.modelFitFn(budget)
+					}
+					return spec.modelFn()
+				}
 				hasModel := func() bool {
-					lbl, _ := spec.modelFn()
+					lbl, _ := resolvedModel()
 					return lbl != "" && !showRevision()
 				}
 				ui.Show(hasModel, func() {
-					capsuleModelBadge(spec.modelFn)
+					capsuleModelBadge(resolvedModel)
 				})
 			}
 		})

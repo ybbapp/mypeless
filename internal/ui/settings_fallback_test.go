@@ -149,22 +149,22 @@ func TestSettingsFallbackCooldownBannerAndRecovery(t *testing.T) {
 	opts.CodexAvailable = func() bool { return true }
 	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 960)
 	waitFor(t, view, "cooldown banner visible", func() bool {
-		return view.HasText("OpenAI · gpt-4o-mini") &&
+		return view.HasText("GPT-4o Mini · OpenAI") &&
 			view.HasText("API 限流") &&
 			view.HasText("默认冷却") &&
 			view.HasText("立即恢复")
 	})
 
 	// Recover openai model immediately.
-	syncClick(t, view, "立即恢复 OpenAI · gpt-4o-mini")
+	syncClick(t, view, "立即恢复 GPT-4o Mini · OpenAI")
 	waitFor(t, view, "openai cooldown cleared", func() bool {
-		return !view.HasText("OpenAI · gpt-4o-mini") && view.HasText("DeepSeek · deepseek-chat")
+		return !view.HasText("GPT-4o Mini · OpenAI") && view.HasText("DeepSeek Chat · DeepSeek")
 	})
 
 	// Recover deepseek model too -> banner disappears completely.
-	syncClick(t, view, "立即恢复 DeepSeek · deepseek-chat")
+	syncClick(t, view, "立即恢复 DeepSeek Chat · DeepSeek")
 	waitFor(t, view, "all cooldowns cleared", func() bool {
-		return !view.HasText("DeepSeek · deepseek-chat") && !view.HasText("立即恢复")
+		return !view.HasText("DeepSeek Chat · DeepSeek") && !view.HasText("立即恢复")
 	})
 
 	assertNoReactiveBugs(t, view)

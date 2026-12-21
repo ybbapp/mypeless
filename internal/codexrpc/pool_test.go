@@ -899,3 +899,24 @@ func TestCancelUnsettledMarksDirtyAndBlocksReuse(t *testing.T) {
 		t.Fatalf("expected ErrCodexThreadDirty on dirty thread, got %v", err)
 	}
 }
+
+func TestFormatModelDisplayNameStripsVendorPrefix(t *testing.T) {
+	cases := []struct {
+		id          string
+		displayName string
+		want        string
+	}{
+		{"happeny/gpt-6-luna", "", "GPT-6 Luna"},
+		{"happeny/gpt-6-luna", "happeny/gpt-6-luna", "GPT-6 Luna"},
+		{"happeny/gpt-6-luna", "gpt-6-luna", "GPT-6 Luna"},
+		{"happeny/gpt-6-luna", "GPT-6 Luna", "GPT-6 Luna"},
+		{"openai/gpt-4o-mini", "", "GPT-4o Mini"},
+		{"anthropic/claude-3.7-sonnet-20250219", "", "Claude 3.7 Sonnet"},
+		{"my-proxy/custom-default", "my-proxy/custom-default", "custom-default"},
+	}
+	for _, tc := range cases {
+		if got := FormatModelDisplayName(tc.id, tc.displayName); got != tc.want {
+			t.Errorf("FormatModelDisplayName(%q, %q) = %q, want %q", tc.id, tc.displayName, got, tc.want)
+		}
+	}
+}

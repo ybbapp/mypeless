@@ -734,41 +734,7 @@ func isTextCapableModel(m codexModelInfo) bool {
 
 // FormatModelDisplayName returns a clean human-readable label for a Codex model ID.
 func FormatModelDisplayName(id, displayName string) string {
-	id = strings.TrimSpace(id)
-	dn := strings.TrimSpace(displayName)
-	if dn != "" && !strings.EqualFold(dn, id) {
-		return dn
-	}
-	if id == "" {
-		return ""
-	}
-	// Prettify well-known OpenAI / GPT slugs gently without mangling custom proxy IDs.
-	low := strings.ToLower(id)
-	if strings.HasPrefix(low, "gpt-") || strings.HasPrefix(low, "o1") || strings.HasPrefix(low, "o3") || strings.HasPrefix(low, "o4") {
-		parts := strings.Split(id, "-")
-		out := make([]string, 0, len(parts))
-		for i, part := range parts {
-			lp := strings.ToLower(part)
-			switch lp {
-			case "gpt":
-				out = append(out, "GPT")
-			case "luna", "mini", "nano", "flash", "astra", "codex", "turbo", "pro", "fast", "spark", "lite", "max", "air":
-				out = append(out, strings.ToUpper(lp[:1])+lp[1:])
-			default:
-				// Join version directly onto GPT prefix: "GPT-6 Luna" instead of "GPT 6 Luna".
-				if i == 1 && len(out) == 1 && out[0] == "GPT" {
-					out[0] = "GPT-" + part
-				} else {
-					out = append(out, part)
-				}
-			}
-		}
-		return strings.Join(out, " ")
-	}
-	if dn != "" {
-		return dn
-	}
-	return id
+	return domain.FormatModelDisplayName(id, displayName)
 }
 
 func scoreModelOption(m ModelOption) int {

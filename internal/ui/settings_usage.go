@@ -126,8 +126,12 @@ func renderUsageBody(state *appState, lang domain.Language, label usageLabel, su
 			mygoui.DynamicOn(summary.Get, func(data *domain.UsageSummary) {
 				for _, event := range data.Recent {
 					price := usagePrice(state, lang, event.CostUSD, event.LocalFree, event.Unpriced())
+					modelLabel := domain.FormatModelWithProvider(event.Provider, event.Model, "", true)
+					if modelLabel == "" {
+						modelLabel = event.Model
+					}
 					mygoui.Column().Style(style.Gap(4), style.Padding(9, 12), style.Radius(8), style.Background(currentTokens().CardSubtleBg)).Children(func() {
-						mygoui.Text(fmt.Sprintf("%s   ·   %s   ·   %s", event.CreatedAt.Format("01/02 15:04"), label(string(event.Feature)), event.Model)).Style(smallLabelStyle)
+						mygoui.Text(fmt.Sprintf("%s   ·   %s   ·   %s", event.CreatedAt.Format("01/02 15:04"), label(string(event.Feature)), modelLabel)).Style(smallLabelStyle)
 						tokens := t(state.tr, lang, "settings.profile.tokens", event.InputTokens, event.CacheReadTokens, event.CacheWriteTokens, event.OutputTokens)
 						mygoui.Text(fmt.Sprintf("%s · %.1f tok/s · %d ms · %s", tokens, event.TokensPerSec, event.DurationMS, price)).Style(mutedTextStyle)
 					})

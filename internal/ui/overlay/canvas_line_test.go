@@ -332,41 +332,72 @@ func TestCodexHUDFormattingResetAndScreenshots(t *testing.T) {
 			},
 		},
 	}
-	if lbl, canReset, active := formatCodexHUDLabel(tr, domain.LanguageChinese, base, 285); !active || canReset || lbl != "Codex · GPT-6 Luna" {
-		t.Fatalf("turn 0 HUD = (%q, %v, %v), want (Codex · GPT-6 Luna, false, true)", lbl, canReset, active)
+	if lbl, canReset, active := formatCodexHUDLabel(tr, domain.LanguageChinese, base, 285); !active || canReset || lbl != "GPT-6 Luna · Codex" {
+		t.Fatalf("turn 0 HUD = (%q, %v, %v), want (GPT-6 Luna · Codex, false, true)", lbl, canReset, active)
+	}
+	// Vendor-prefixed model ID is formatted cleanly without raw prefix.
+	prefixed := base
+	prefixed.Capsule.Canvas = &domain.SubtitleCanvas{
+		AgentStatus: domain.AgentCanvasStatus{
+			Driver:      "codex",
+			Model:       "happeny/gpt-6-luna",
+			CacheHitPct: -1,
+		},
+	}
+	if lbl, _, _ := formatCodexHUDLabel(tr, domain.LanguageChinese, prefixed, 285); lbl != "GPT-6 Luna · Codex" {
+		t.Fatalf("prefixed turn 0 HUD = %q, want GPT-6 Luna · Codex", lbl)
+	}
+	if lbl, _, _ := formatCodexHUDLabel(tr, domain.LanguageChinese, prefixed, 80); lbl != "GPT-6 Luna" {
+		t.Fatalf("narrow turn 0 HUD = %q, want GPT-6 Luna", lbl)
 	}
 
 	base.Capsule.Canvas.AgentStatus.TurnCount = 1
 	base.Capsule.Canvas.AgentStatus.ContextTokens = 920
 	base.Capsule.Canvas.AgentStatus.CacheHitPct = -1
-	if lbl, canReset, active := formatCodexHUDLabel(tr, domain.LanguageChinese, base, 285); !active || !canReset || lbl != "Codex · GPT-6 Luna · 1 轮 · 920" {
+	if lbl, canReset, active := formatCodexHUDLabel(tr, domain.LanguageChinese, base, 285); !active || !canReset || lbl != "GPT-6 Luna · Codex · 1 轮 · 920" {
 		t.Fatalf("turn 1 no-cache zh HUD = (%q, %v, %v)", lbl, canReset, active)
 	}
-	if lbl, canReset, active := formatCodexHUDLabel(tr, domain.LanguageEnglish, base, 285); !active || !canReset || lbl != "Codex · GPT-6 Luna · 1 turn · 920" {
+	if lbl, canReset, active := formatCodexHUDLabel(tr, domain.LanguageEnglish, base, 285); !active || !canReset || lbl != "GPT-6 Luna · Codex · 1 turn · 920" {
 		t.Fatalf("turn 1 no-cache en HUD = (%q, %v, %v)", lbl, canReset, active)
 	}
 
 	base.Capsule.Canvas.AgentStatus.TurnCount = 3
 	base.Capsule.Canvas.AgentStatus.ContextTokens = 1400
 	base.Capsule.Canvas.AgentStatus.CacheHitPct = 96
-	if lbl, canReset, active := formatCodexHUDLabel(tr, domain.LanguageChinese, base, 285); !active || !canReset || lbl != "Codex · GPT-6 Luna · 3 轮 · 1.4k · 96%" {
-		t.Fatalf("turn 3 HUD = (%q, %v, %v)", lbl, canReset, active)
+	// Tier 1 (wide): Model · Codex · turns · tokens · cache%
+	if lbl, canReset, active := formatCodexHUDLabel(tr, domain.LanguageChinese, base, 285); !active || !canReset || lbl != "GPT-6 Luna · Codex · 3 轮 · 1.4k · 96%" {
+		t.Fatalf("turn 3 wide HUD = (%q, %v, %v)", lbl, canReset, active)
+	}
+	// Tier 2 (slightly narrow): hides · Codex first while keeping turns/tokens/cache%
+	if hud := formatCodexHUD(tr, domain.LanguageChinese, base, 190); hud.Provider != "" || hud.Full != "GPT-6 Luna · 3 轮 · 1.4k · 96%" {
+		t.Fatalf("turn 3 medium HUD = %+v, want Provider=\"\" Full=\"GPT-6 Luna · 3 轮 · 1.4k · 96%%\"", hud)
+	}
+	// Tier 4 (very narrow): model name only
+	if lbl, _, _ := formatCodexHUDLabel(tr, domain.LanguageChinese, base, 70); lbl != "GPT-6 Luna" {
+		t.Fatalf("turn 3 ultra-narrow HUD = %q, want GPT-6 Luna", lbl)
 	}
 
+	// Tier 3 (narrow): Model · cache% (without · Codex or turns/tokens)
 	for _, tc := range []struct {
 		pct      int
 		previous bool
 		want     string
 	}{
-		{-1, false, "Codex · GPT-6 Luna"},
-		{0, false, "Codex · GPT-6 Luna · 0%"},
-		{92, true, "Codex · GPT-6 Luna · 上次 92%"},
+		{-1, false, "GPT-6 Luna"},
+		{0, false, "GPT-6 Luna · 0%"},
+		{92, true, "GPT-6 Luna · 上次 92%"},
 	} {
 		base.Capsule.Canvas.AgentStatus.CacheHitPct = tc.pct
 		base.Capsule.Canvas.AgentStatus.PreviousUsage = tc.previous
-		if got, _, _ := formatCodexHUDLabel(tr, domain.LanguageChinese, base, 145); got != tc.want {
+		if got, _, _ := formatCodexHUDLabel(tr, domain.LanguageChinese, base, 120); got != tc.want {
 			t.Fatalf("narrow HUD %q, want %q", got, tc.want)
 		}
+	}
+	// At width 145 with no cache pct, dropping · Codex frees enough room to keep turns & tokens.
+	base.Capsule.Canvas.AgentStatus.CacheHitPct = -1
+	base.Capsule.Canvas.AgentStatus.PreviousUsage = false
+	if got, _, _ := formatCodexHUDLabel(tr, domain.LanguageChinese, base, 145); got != "GPT-6 Luna · 3 轮 · 1.4k" {
+		t.Fatalf("medium-narrow no-cache HUD %q, want %q", got, "GPT-6 Luna · 3 轮 · 1.4k")
 	}
 	if tr.T(domain.LanguageEnglish, "capsule.canvasCalibrating") != "Polishing" || tr.T(domain.LanguageEnglish, "capsule.canvasFinalizing") != "Finalizing" {
 		t.Fatal("English activity labels")
@@ -429,7 +460,7 @@ func TestCodexHUDFormattingResetAndScreenshots(t *testing.T) {
 	darkCtrl := newFakeController(makeSnap(domain.ThemeDark))
 	darkTester := ui.NewTester(NewCapsuleView(darkCtrl, tr), capsuleWindowWidth, capsuleWindowHeight)
 	waitUntil(t, darkTester, time.Second, func() bool {
-		return darkTester.HasText("润色中") && darkTester.HasText("Codex · GPT-6 Luna · 3 轮 · 1.4k · 96%")
+		return darkTester.HasText("润色中") && darkTester.HasText("GPT-6 Luna · Codex · 3 轮 · 1.4k · 96%")
 	})
 	darkTester.Advance(300 * time.Millisecond)
 	saveCodexHUDShot(t, "01-capsule-codex-hud-dark.png", darkTester)
@@ -450,7 +481,7 @@ func TestCodexHUDFormattingResetAndScreenshots(t *testing.T) {
 	lightCtrl := newFakeController(lightSnap)
 	lightTester := ui.NewTester(NewCapsuleView(lightCtrl, tr), capsuleWindowWidth, capsuleWindowHeight)
 	waitUntil(t, lightTester, time.Second, func() bool {
-		return lightTester.HasText("整理中") && lightTester.HasText("Codex · GPT-6 Luna · 3 轮 · 1.4k · 96%")
+		return lightTester.HasText("整理中") && lightTester.HasText("GPT-6 Luna · Codex · 3 轮 · 1.4k · 96%")
 	})
 	lightTester.Advance(300 * time.Millisecond)
 	saveCodexHUDShot(t, "02-capsule-codex-hud-light.png", lightTester)
@@ -480,7 +511,7 @@ func TestCodexHUDFormattingResetAndScreenshots(t *testing.T) {
 	enCtrl := newFakeController(enSnap)
 	enTester := ui.NewTester(NewCapsuleView(enCtrl, tr), capsuleWindowWidth, capsuleWindowHeight)
 	waitUntil(t, enTester, time.Second, func() bool {
-		return enTester.HasText("Polishing") && enTester.HasText("Codex · GPT-6 Luna · 3 turns · 1.4k · Last 92%")
+		return enTester.HasText("Polishing") && enTester.HasText("GPT-6 Luna · Codex · 3 turns · 1.4k · Last 92%")
 	})
 	enTester.Advance(300 * time.Millisecond)
 	saveCodexHUDShot(t, "03-capsule-codex-hud-en-prev-dark.png", enTester)
@@ -512,7 +543,7 @@ func TestCodexHUDFormattingResetAndScreenshots(t *testing.T) {
 	cueCtrl := newFakeController(cueSnap)
 	cueTester := ui.NewTester(NewCapsuleView(cueCtrl, tr), capsuleWindowWidth, capsuleWindowHeight)
 	waitUntil(t, cueTester, time.Second, func() bool {
-		return cueTester.HasText("实时校准") && cueTester.HasText("已校准：绘画 → 会话") && cueTester.HasText("Codex · GPT-6 Luna · 上次 92%")
+		return cueTester.HasText("实时校准") && cueTester.HasText("已校准：绘画 → 会话") && cueTester.HasText("GPT-6 Luna · 上次 92%")
 	})
 	cueTester.Advance(140 * time.Millisecond)
 	saveCodexHUDShot(t, "04-capsule-codex-hud-cue-light.png", cueTester)
@@ -528,7 +559,7 @@ func TestCodexHUDFormattingResetAndScreenshots(t *testing.T) {
 	longCtrl := newFakeController(longSnap)
 	longTester := ui.NewTester(NewCapsuleView(longCtrl, tr), capsuleWindowWidth, capsuleWindowHeight)
 	waitUntil(t, longTester, time.Second, func() bool {
-		return longTester.HasText("整理中") && longTester.HasText("Codex · GPT-5.3 Codex Spark · 12 轮 · 12.8k · 94%")
+		return longTester.HasText("整理中") && longTester.HasText("GPT-5.3 Codex Spark · Codex · 12 轮 · 12.8k · 94%")
 	})
 	longTester.Advance(300 * time.Millisecond)
 	saveCodexHUDShot(t, "05-capsule-codex-hud-longmodel-dark.png", longTester)

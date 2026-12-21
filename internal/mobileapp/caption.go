@@ -3,17 +3,21 @@ package mobileapp
 import (
 	"strings"
 	"time"
+
+	"github.com/ybbapp/mypeless/internal/domain"
 )
 
 const (
-	captionSuccessHold   = 3500 * time.Millisecond
-	captionCancelledHold = 1800 * time.Millisecond
-	captionErrorHold     = 2800 * time.Millisecond
-	captionCursorBlink   = 520 * time.Millisecond
-	captionMaxLines      = 3
-	captionMaxCols       = 42
-	captionLineH         = float32(22)
-	captionLineGap       = float32(3)
+	captionSuccessHold      = 3500 * time.Millisecond
+	captionCancelledHold    = 1800 * time.Millisecond
+	captionErrorHold        = 2800 * time.Millisecond
+	captionCursorBlink      = 520 * time.Millisecond
+	captionMaxLines         = 3
+	captionMaxCols          = 42
+	captionModelMaxCols     = 24
+	captionModelSkipMaxCols = 16
+	captionLineH            = float32(22)
+	captionLineGap          = float32(3)
 )
 
 type captionState struct {
@@ -416,31 +420,60 @@ func (c *captionState) badgeLabel() string {
 	}
 }
 
-func (c *captionState) modelLabel() string {
+func captionVisualCols(s string) int {
+	cols := 0
+	for _, r := range s {
+		cols += visualRuneWidth(r)
+	}
+	return cols
+}
+
+func (c *captionState) formatAIModelLabel(maxCols int) string {
+	full := domain.FormatModelWithProvider(c.aiProvider, c.aiModel, "", true)
+	if full == "" {
+		return ""
+	}
+	compact := domain.FormatModelWithProvider(c.aiProvider, c.aiModel, "", false)
+	showProvider := true
+	if maxCols > 0 && full != compact && captionVisualCols("✦ "+full) > maxCols {
+		showProvider = false
+	}
+	label := domain.FormatModelWithProvider(c.aiProvider, c.aiModel, "", showProvider)
+	if label == "" {
+		return ""
+	}
+	return "✦ " + label
+}
+
+func (c *captionState) modelLabelForBudget(maxCols int) string {
 	switch c.phase {
 	case "listening", "transcribing":
 		if c.sttModel != "" {
 			return c.sttModel
 		}
-		if c.aiModel != "" {
-			return "✦ " + c.aiModel
-		}
-		return ""
+		return c.formatAIModelLabel(maxCols)
 	case "polishing":
-		if c.aiModel != "" {
-			return "✦ " + c.aiModel
+		if lbl := c.formatAIModelLabel(maxCols); lbl != "" {
+			return lbl
 		}
 		return c.sttModel
 	default:
-		if c.hasPolished && c.aiModel != "" {
-			return "✦ " + c.aiModel
+		if c.hasPolished {
+			if lbl := c.formatAIModelLabel(maxCols); lbl != "" {
+				return lbl
+			}
 		}
 		if c.sttModel != "" {
 			return c.sttModel
 		}
-		if c.aiModel != "" {
-			return "✦ " + c.aiModel
-		}
-		return ""
+		return c.formatAIModelLabel(maxCols)
 	}
+}
+
+func (c *captionState) modelLabel() string {
+	budget := captionModelMaxCols
+	if c.canSkipPolish && c.phase == "polishing" {
+		budget = captionModelSkipMaxCols
+	}
+	return c.modelLabelForBudget(budget)
 }

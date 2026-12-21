@@ -210,7 +210,7 @@ func TestOverlayScreenshots(t *testing.T) {
 			AIModel:     "gpt-4o-mini",
 			STTModel:    "Apple Speech",
 		},
-	}, capsuleWindowHeight, "OpenAI · gpt-4o-mini")
+	}, capsuleWindowHeight, "GPT-4o Mini · OpenAI")
 
 	renderShot("capsule-listening-3line-scrolled-light", domain.AppSnapshot{
 		Settings: enLightAI,
@@ -227,7 +227,7 @@ func TestOverlayScreenshots(t *testing.T) {
 			AIModel:     "deepseek-chat",
 			STTModel:    "whisper-1",
 		},
-	}, capsuleWindowHeight, "DeepSeek · deepseek-chat")
+	}, capsuleWindowHeight, "DeepSeek Chat · DeepSeek")
 
 	// 4. Transcribing (retaining PartialText)
 	renderShot("capsule-transcribing-dark", domain.AppSnapshot{

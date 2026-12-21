@@ -18,31 +18,52 @@ export const CAPTION_MAX_TEXT_LEN = 4000;
 export const CAPTION_MAX_MODEL_LEN = 80;
 export const CAPTION_MAX_PROVIDER_LEN = 40;
 export const CAPTION_MAX_STT_MODEL_LEN = 64;
+export const CAPTION_MODEL_BADGE_MAX_CHARS = 28;
 
 const PHASE_SET = new Set(CAPTION_PHASES);
 const CONTROL_AND_BIDI_TEXT_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
 const CONTROL_AND_BIDI_META_RE = /[\u0000-\u001F\u007F\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
 
 const PROVIDER_DISPLAY_NAMES = Object.freeze({
+  custom: '',
+  codex: 'Codex',
   openai: 'OpenAI',
+  'api.openai.com': 'OpenAI',
   anthropic: 'Anthropic',
+  'api.anthropic.com': 'Anthropic',
   claude: 'Anthropic',
-  gemini: 'Gemini',
-  google: 'Gemini',
   deepseek: 'DeepSeek',
+  'api.deepseek.com': 'DeepSeek',
   openrouter: 'OpenRouter',
+  'openrouter.ai': 'OpenRouter',
+  gemini: 'Google',
+  google: 'Google',
+  'generativelanguage.googleapis.com': 'Google',
   groq: 'Groq',
+  'api.groq.com': 'Groq',
   ollama: 'Ollama',
-  mistral: 'Mistral',
-  xai: 'xAI',
+  omlx: 'oMLX',
+  happeny: 'Happeny',
+  '302ai': '302.AI',
+  '302.ai': '302.AI',
+  'api.302.ai': '302.AI',
   moonshot: 'Moonshot',
-  kimi: 'Kimi',
+  kimi: 'Moonshot',
+  'api.moonshot.cn': 'Moonshot',
   siliconflow: 'SiliconFlow',
-  qwen: 'Qwen',
-  dashscope: 'Qwen',
-  zhipu: '智谱',
-  volcengine: '火山引擎',
-  doubao: '豆包',
+  'api.siliconflow.cn': 'SiliconFlow',
+  zhipu: 'Zhipu',
+  'bigmodel.cn': 'Zhipu',
+  'open.bigmodel.cn': 'Zhipu',
+  volcengine: 'Volcengine',
+  ark: 'Volcengine',
+  aliyun: 'Aliyun',
+  dashscope: 'Aliyun',
+  'dashscope.aliyuncs.com': 'Aliyun',
+  mistral: 'Mistral',
+  'api.mistral.ai': 'Mistral',
+  xai: 'xAI',
+  'api.x.ai': 'xAI',
   azure: 'Azure',
 });
 
@@ -133,8 +154,236 @@ export function captionHoldDurationMs(phase) {
 export function formatProviderName(provider) {
   const clean = sanitizeMetaLabel(provider, CAPTION_MAX_PROVIDER_LEN);
   if (!clean) return '';
-  const mapped = PROVIDER_DISPLAY_NAMES[clean.toLowerCase()];
-  return mapped ?? clean;
+  let key = clean.toLowerCase().replace(/^https?:\/\//, '');
+  const slash = key.indexOf('/');
+  if (slash >= 0) key = key.slice(0, slash);
+  const colon = key.indexOf(':');
+  if (colon >= 0) key = key.slice(0, colon);
+
+  if (Object.prototype.hasOwnProperty.call(PROVIDER_DISPLAY_NAMES, key)) {
+    return PROVIDER_DISPLAY_NAMES[key];
+  }
+  if (key.endsWith('.bigmodel.cn')) return 'Zhipu';
+  if (key.endsWith('.volces.com')) return 'Volcengine';
+  if (key.endsWith('.aliyuncs.com')) return 'Aliyun';
+  return clean;
+}
+
+function stripModelVendorPrefix(raw) {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (!s) return '';
+  const idx = s.lastIndexOf('/');
+  if (idx >= 0 && idx + 1 < s.length) {
+    return s.slice(idx + 1).trim();
+  }
+  return s;
+}
+
+function isBareModelSlug(s) {
+  if (!s || /[\s]/.test(s)) return false;
+  if (s.includes('/')) return true;
+  const low = s.toLowerCase();
+  if (low === s) {
+    if (s.includes('-') || s.includes('_')) return true;
+    if (low === 'o1' || low === 'o3' || low === 'o4') return true;
+  }
+  return false;
+}
+
+function isValidMonthDay(mm, dd) {
+  if (!/^\d{2}$/.test(mm) || !/^\d{2}$/.test(dd)) return false;
+  const m = Number(mm);
+  const d = Number(dd);
+  return m >= 1 && m <= 12 && d >= 1 && d <= 31;
+}
+
+function isCompactDateToken(tok) {
+  if (/^20\d{6}$/.test(tok)) {
+    return isValidMonthDay(tok.slice(4, 6), tok.slice(6, 8));
+  }
+  if (/^\d{6}$/.test(tok)) {
+    return isValidMonthDay(tok.slice(2, 4), tok.slice(4, 6));
+  }
+  return false;
+}
+
+function stripTrailingDateTokens(parts) {
+  const out = parts.slice();
+  while (out.length > 1) {
+    const last = out[out.length - 1];
+    if (isCompactDateToken(last)) {
+      out.pop();
+      continue;
+    }
+    if (
+      out.length > 3
+      && /^20\d{2}$/.test(out[out.length - 3])
+      && isValidMonthDay(out[out.length - 2], out[out.length - 1])
+    ) {
+      out.splice(out.length - 3, 3);
+      continue;
+    }
+    break;
+  }
+  return out;
+}
+
+function stripTrailingInstruct(parts) {
+  if (parts.length > 1 && parts[parts.length - 1].toLowerCase() === 'instruct') {
+    return parts.slice(0, -1);
+  }
+  return parts;
+}
+
+function mergeSingleDigitVersionPairs(parts) {
+  const out = [];
+  for (let i = 0; i < parts.length; i += 1) {
+    if (i + 1 < parts.length && /^\d$/.test(parts[i]) && /^\d$/.test(parts[i + 1])) {
+      out.push(`${parts[i]}.${parts[i + 1]}`);
+      i += 1;
+      continue;
+    }
+    out.push(parts[i]);
+  }
+  return out;
+}
+
+function formatModelToken(tok) {
+  if (!tok) return '';
+  const low = tok.toLowerCase();
+  if (/^\d+(?:\.\d+)?[bk]$/.test(low)) {
+    return `${low.slice(0, -1)}${low.slice(-1).toUpperCase()}`;
+  }
+  if (/^[vrk]\d+(?:\.\d+)?$/.test(low)) {
+    return `${low[0].toUpperCase()}${low.slice(1)}`;
+  }
+  if (/^\d+(?:\.\d+)?$/.test(low)) {
+    return low;
+  }
+  if (low === 'ai' || low === 'vl' || low === 'moe' || low === 'oss' || low === 'xl' || low === 'xxl') {
+    return low.toUpperCase();
+  }
+  if (/^[a-z]/.test(low)) {
+    return low[0].toUpperCase() + low.slice(1);
+  }
+  return tok;
+}
+
+function formatKnownModelFamily(base) {
+  const low = base.toLowerCase();
+  const split = () => base.split(/[-_]+/).filter(Boolean);
+
+  if (low.startsWith('gpt-')) {
+    const parts = split();
+    const rest = stripTrailingDateTokens(parts.slice(1));
+    if (rest.length === 0) return 'GPT';
+    const ver = /^\d+o$/i.test(rest[0]) ? rest[0].toLowerCase() : rest[0];
+    return ['GPT-' + ver, ...rest.slice(1).map(formatModelToken)].join(' ');
+  }
+
+  if (/^o[134](?:$|[-_])/.test(low)) {
+    const parts = split();
+    const rest = stripTrailingDateTokens(parts.slice(1));
+    return [parts[0].toLowerCase(), ...rest.map(formatModelToken)].join(' ');
+  }
+
+  if (low.startsWith('claude-')) {
+    const parts = split();
+    const rest = mergeSingleDigitVersionPairs(stripTrailingDateTokens(parts.slice(1)));
+    return ['Claude', ...rest.map(formatModelToken)].join(' ');
+  }
+
+  if (low.startsWith('gemini-')) {
+    const parts = split();
+    const rest = stripTrailingDateTokens(parts.slice(1));
+    return ['Gemini', ...rest.map(formatModelToken)].join(' ');
+  }
+
+  if (low.startsWith('deepseek-')) {
+    const parts = split();
+    const rest = stripTrailingDateTokens(parts.slice(1));
+    return ['DeepSeek', ...rest.map(formatModelToken)].join(' ');
+  }
+
+  if (low.startsWith('qwen-') || /^qwen\d/.test(low)) {
+    const parts = split();
+    let rest = parts.slice(1);
+    if (parts[0].length > 4) rest = [parts[0].slice(4), ...rest];
+    rest = stripTrailingInstruct(stripTrailingDateTokens(rest));
+    return ['Qwen', ...rest.map(formatModelToken)].join(' ');
+  }
+
+  if (low.startsWith('llama-') || /^llama\d/.test(low)) {
+    const parts = split();
+    let rest = parts.slice(1);
+    if (parts[0].length > 5) rest = [parts[0].slice(5), ...rest];
+    rest = stripTrailingInstruct(stripTrailingDateTokens(rest));
+    return ['Llama', ...rest.map(formatModelToken)].join(' ');
+  }
+
+  if (low.startsWith('glm-')) {
+    const parts = split();
+    const rest = stripTrailingDateTokens(parts.slice(1));
+    if (rest.length === 0) return 'GLM';
+    return ['GLM-' + rest[0], ...rest.slice(1).map(formatModelToken)].join(' ');
+  }
+
+  if (low.startsWith('kimi-')) {
+    const parts = split();
+    const rest = stripTrailingDateTokens(parts.slice(1));
+    return ['Kimi', ...rest.map(formatModelToken)].join(' ');
+  }
+
+  if (low.startsWith('doubao-')) {
+    const parts = split();
+    const rest = stripTrailingDateTokens(parts.slice(1));
+    return ['Doubao', ...rest.map(formatModelToken)].join(' ');
+  }
+
+  return '';
+}
+
+export function formatModelDisplayName(id, displayName = '') {
+  const cleanId = sanitizeMetaLabel(id, CAPTION_MAX_MODEL_LEN);
+  const cleanDn = sanitizeMetaLabel(displayName, CAPTION_MAX_MODEL_LEN);
+  const idBase = stripModelVendorPrefix(cleanId);
+  const dnBase = stripModelVendorPrefix(cleanDn);
+
+  if (
+    dnBase
+    && cleanDn.toLowerCase() !== cleanId.toLowerCase()
+    && dnBase.toLowerCase() !== idBase.toLowerCase()
+    && !isBareModelSlug(dnBase)
+  ) {
+    return dnBase;
+  }
+
+  const base = idBase || dnBase;
+  if (!base) return '';
+  if (/\s/.test(base)) return base;
+
+  const formatted = formatKnownModelFamily(base);
+  if (formatted) return formatted;
+  if (dnBase && dnBase.toLowerCase() !== base.toLowerCase()) return dnBase;
+  return base;
+}
+
+export function splitModelAndProvider(provider = '', modelID = '', displayName = '') {
+  const cleanModel = sanitizeMetaLabel(modelID, CAPTION_MAX_MODEL_LEN);
+  const cleanDn = sanitizeMetaLabel(displayName, CAPTION_MAX_MODEL_LEN);
+  let modelName = formatModelDisplayName(cleanModel, cleanDn);
+  let providerName = formatProviderName(provider);
+  if (!providerName) {
+    const slash = cleanModel.indexOf('/');
+    if (slash > 0 && slash + 1 < cleanModel.length) {
+      providerName = formatProviderName(cleanModel.slice(0, slash));
+    }
+  }
+  if (modelName && providerName && modelName.toLowerCase() === providerName.toLowerCase()) {
+    modelName = providerName;
+    providerName = '';
+  }
+  return { modelName, providerName };
 }
 
 export function formatCaptionModelBadge({
@@ -145,23 +394,24 @@ export function formatCaptionModelBadge({
   aiProvider = '',
   sttModel = '',
   polishedText = '',
+  compact = false,
+  maxChars = CAPTION_MODEL_BADGE_MAX_CHARS,
 } = {}) {
   const cleanModel = sanitizeMetaLabel(aiModel, CAPTION_MAX_MODEL_LEN);
   const cleanProviderRaw = sanitizeMetaLabel(aiProvider, CAPTION_MAX_PROVIDER_LEN);
-  const cleanProvider = formatProviderName(cleanProviderRaw);
   const cleanStt = sanitizeMetaLabel(sttModel, CAPTION_MAX_STT_MODEL_LEN);
   const aiRelevant = Boolean(autoPolish)
     || mode === 'translate'
     || phase === 'polishing'
     || Boolean(polishedText);
 
-  if (cleanModel && (aiRelevant || !cleanStt)) {
-    const lowerModel = cleanModel.toLowerCase();
-    const providerRedundant = !cleanProvider
-      || cleanModel.includes('/')
-      || lowerModel.includes(cleanProviderRaw.toLowerCase())
-      || lowerModel.includes(cleanProvider.toLowerCase());
-    const core = providerRedundant ? cleanModel : `${cleanProvider} · ${cleanModel}`;
+  const { modelName, providerName } = splitModelAndProvider(cleanProviderRaw, cleanModel);
+
+  if (modelName && (aiRelevant || !cleanStt)) {
+    const fullCore = providerName ? `${modelName} · ${providerName}` : modelName;
+    const budget = Number.isFinite(maxChars) && maxChars > 0 ? Math.trunc(maxChars) : 0;
+    const hideProvider = Boolean(compact) || (budget > 0 && fullCore.length > budget);
+    const core = providerName && !hideProvider ? fullCore : modelName;
     return {
       kind: 'ai',
       text: `✦ ${core}`,
@@ -169,11 +419,11 @@ export function formatCaptionModelBadge({
     };
   }
 
-  if (cleanProvider && aiRelevant) {
+  if (providerName && aiRelevant) {
     return {
       kind: 'ai',
-      text: `✦ ${cleanProvider}`,
-      ariaLabel: `AI 服务商：${cleanProvider}`,
+      text: `✦ ${providerName}`,
+      ariaLabel: `AI 服务商：${providerName}`,
     };
   }
 

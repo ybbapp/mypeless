@@ -8,6 +8,7 @@ import {
   CAPTION_MAX_PROVIDER_LEN,
   CAPTION_MAX_STT_MODEL_LEN,
   CAPTION_MAX_TEXT_LEN,
+  CAPTION_MODEL_BADGE_MAX_CHARS,
   CAPTION_PHASES,
   CAPTION_SUCCESS_HOLD_MS,
   captionHoldDurationMs,
@@ -18,6 +19,7 @@ import {
   createCaptionPopQueue,
   deriveCaptionOledPolicy,
   formatCaptionModelBadge,
+  formatModelDisplayName,
   formatProviderName,
   isCaptionStreamingPhase,
   isCaptionTerminalPhase,
@@ -114,12 +116,34 @@ test('parseCaptionMessage validates protocol fields and sanitizes untrusted valu
   assert.equal(xss.aiModel, '<script>alert(1)</script>');
 });
 
-test('formatCaptionModelBadge formats AI provider/model cleanly and falls back to STT model', () => {
+test('formatCaptionModelBadge formats AI provider/model formally, hides provider on compact/overflow, and falls back to STT model', () => {
   assert.equal(formatProviderName('openai'), 'OpenAI');
   assert.equal(formatProviderName('deepseek'), 'DeepSeek');
+  assert.equal(formatProviderName('codex'), 'Codex');
+  assert.equal(formatProviderName('gemini'), 'Google');
+  assert.equal(formatProviderName('happeny'), 'Happeny');
+  assert.equal(formatProviderName('302ai'), '302.AI');
+  assert.equal(formatProviderName('omlx'), 'oMLX');
+  assert.equal(formatProviderName('custom'), '');
   assert.equal(formatProviderName('custom-llm'), 'custom-llm');
+  assert.equal(formatProviderName('localhost'), 'localhost');
 
-  // Provider + model without redundancy.
+  assert.equal(formatModelDisplayName('happeny/gpt-6-luna'), 'GPT-6 Luna');
+  assert.equal(formatModelDisplayName('openai/gpt-4o-mini'), 'GPT-4o Mini');
+  assert.equal(formatModelDisplayName('anthropic/claude-3.7-sonnet-20250219'), 'Claude 3.7 Sonnet');
+  assert.equal(formatModelDisplayName('claude-sonnet-4-5'), 'Claude Sonnet 4.5');
+  assert.equal(formatModelDisplayName('claude-opus-4-1'), 'Claude Opus 4.1');
+  assert.equal(formatModelDisplayName('gemini-2.0-flash-lite'), 'Gemini 2.0 Flash Lite');
+  assert.equal(formatModelDisplayName('deepseek-chat'), 'DeepSeek Chat');
+  assert.equal(formatModelDisplayName('deepseek-r1'), 'DeepSeek R1');
+  assert.equal(formatModelDisplayName('qwen2.5-72b-instruct'), 'Qwen 2.5 72B');
+  assert.equal(formatModelDisplayName('llama-3.3-70b-instruct'), 'Llama 3.3 70B');
+  assert.equal(formatModelDisplayName('glm-4-flash'), 'GLM-4 Flash');
+  assert.equal(formatModelDisplayName('kimi-k2'), 'Kimi K2');
+  assert.equal(formatModelDisplayName('doubao-1.5-pro'), 'Doubao 1.5 Pro');
+  assert.equal(formatModelDisplayName('my-proxy/custom-default'), 'custom-default');
+
+  // Formal Model · Provider order (model first, provider second).
   assert.deepEqual(
     formatCaptionModelBadge({
       phase: 'polishing',
@@ -130,12 +154,30 @@ test('formatCaptionModelBadge formats AI provider/model cleanly and falls back t
     }),
     {
       kind: 'ai',
-      text: '✦ OpenAI · gpt-4o-mini',
-      ariaLabel: 'AI 模型：OpenAI · gpt-4o-mini',
+      text: '✦ GPT-4o Mini · OpenAI',
+      ariaLabel: 'AI 模型：GPT-4o Mini · OpenAI',
     },
   );
 
-  // Avoids repeating provider when model already contains provider name or slash.
+  // Vendor-prefixed Codex and gateway models normalize cleanly.
+  assert.equal(
+    formatCaptionModelBadge({
+      phase: 'polishing',
+      autoPolish: true,
+      aiProvider: 'codex',
+      aiModel: 'happeny/gpt-6-luna',
+    }).text,
+    '✦ GPT-6 Luna · Codex',
+  );
+  assert.equal(
+    formatCaptionModelBadge({
+      phase: 'polishing',
+      autoPolish: true,
+      aiProvider: 'custom',
+      aiModel: 'happeny/gpt-6-luna',
+    }).text,
+    '✦ GPT-6 Luna · Happeny',
+  );
   assert.equal(
     formatCaptionModelBadge({
       phase: 'polishing',
@@ -143,7 +185,7 @@ test('formatCaptionModelBadge formats AI provider/model cleanly and falls back t
       aiProvider: 'gemini',
       aiModel: 'gemini-2.5-flash',
     }).text,
-    '✦ gemini-2.5-flash',
+    '✦ Gemini 2.5 Flash · Google',
   );
   assert.equal(
     formatCaptionModelBadge({
@@ -152,7 +194,45 @@ test('formatCaptionModelBadge formats AI provider/model cleanly and falls back t
       aiProvider: 'openai',
       aiModel: 'openai/gpt-4o-mini',
     }).text,
-    '✦ openai/gpt-4o-mini',
+    '✦ GPT-4o Mini · OpenAI',
+  );
+
+  // Explicit compact: true hides "· Provider Name" while preserving formal model name.
+  assert.deepEqual(
+    formatCaptionModelBadge({
+      phase: 'polishing',
+      autoPolish: true,
+      aiProvider: 'openai',
+      aiModel: 'gpt-4o-mini',
+      compact: true,
+    }),
+    {
+      kind: 'ai',
+      text: '✦ GPT-4o Mini',
+      ariaLabel: 'AI 模型：GPT-4o Mini',
+    },
+  );
+
+  // Exceeding compact character budget (default 28 or custom maxChars) auto-hides "· Provider Name".
+  assert.equal(CAPTION_MODEL_BADGE_MAX_CHARS, 28);
+  assert.equal(
+    formatCaptionModelBadge({
+      phase: 'polishing',
+      autoPolish: true,
+      aiProvider: 'openrouter',
+      aiModel: 'anthropic/claude-3.7-sonnet-20250219',
+    }).text,
+    '✦ Claude 3.7 Sonnet',
+  );
+  assert.equal(
+    formatCaptionModelBadge({
+      phase: 'polishing',
+      autoPolish: true,
+      aiProvider: 'openrouter',
+      aiModel: 'anthropic/claude-3.7-sonnet-20250219',
+      maxChars: 40,
+    }).text,
+    '✦ Claude 3.7 Sonnet · OpenRouter',
   );
 
   // Model only.
@@ -162,7 +242,7 @@ test('formatCaptionModelBadge formats AI provider/model cleanly and falls back t
       autoPolish: true,
       aiModel: 'gpt-4o-mini',
     }).text,
-    '✦ gpt-4o-mini',
+    '✦ GPT-4o Mini',
   );
 
   // autoPolish off & no aiModel -> falls back to sttModel.
@@ -203,7 +283,7 @@ test('formatCaptionModelBadge formats AI provider/model cleanly and falls back t
       aiProvider: 'openai',
       sttModel: 'Apple Speech',
     }).text,
-    '✦ OpenAI · gpt-4o-mini',
+    '✦ GPT-4o Mini · OpenAI',
   );
 
   // Empty metadata yields kind: none.
@@ -377,7 +457,7 @@ test('caption controller coordinates streaming, AI thinking/polish transition, s
   assert.equal(vm1.tone, 'listening');
   assert.equal(vm1.textMode, 'placeholder');
   assert.equal(vm1.badgeLabel, '正在聆听');
-  assert.equal(vm1.modelBadge.text, '✦ OpenAI · gpt-4o-mini');
+  assert.equal(vm1.modelBadge.text, '✦ GPT-4o Mini · OpenAI');
   assert.equal(vm1.pauseAutoBlackout, true);
   assert.equal(vm1.shouldWakeOled, false);
 
@@ -518,7 +598,7 @@ test('caption controller coordinates streaming, AI thinking/polish transition, s
     { now: t },
   );
   assert.equal(vmTrans.badgeLabel, 'AI 翻译中');
-  assert.equal(vmTrans.modelBadge.text, '✦ Anthropic · claude-3-5-haiku');
+  assert.equal(vmTrans.modelBadge.text, '✦ Claude 3.5 Haiku · Anthropic');
 
   t += 100;
   const vmCancel = ctrl.applyMessage({ type: 'caption', phase: 'cancelled' }, { now: t });

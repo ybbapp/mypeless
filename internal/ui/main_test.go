@@ -2239,8 +2239,8 @@ func TestHomeStreamingPreviewAndCachedModelFallback(t *testing.T) {
 	// 1. Config summary falls back to LLM.CachedModel when LLM.Model is empty;
 	// live preview shows Draft before PolishedText starts streaming + model badge.
 	waitFor(t, tt, "home cached model and draft preview", func() bool {
-		return tt.HasExactText("deepseek-chat") &&
-			tt.HasText("DeepSeek · deepseek-chat") &&
+		return tt.HasExactText("DeepSeek Chat · DeepSeek") &&
+			tt.HasText("DeepSeek Chat · DeepSeek") &&
 			tt.HasText("原稿") &&
 			tt.HasText("嗯那个明天我们把流式润色合并上线")
 	})
@@ -2264,7 +2264,7 @@ func TestHomeStreamingPreviewAndCachedModelFallback(t *testing.T) {
 	ctrl.mu.Unlock()
 
 	waitFor(t, tt, "home explicit model overrides cached", func() bool {
-		return tt.HasExactText("deepseek-reasoner")
+		return tt.HasExactText("DeepSeek Reasoner · DeepSeek")
 	})
 
 	assertNoReactiveBugs(t, tt)

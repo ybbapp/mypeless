@@ -89,40 +89,12 @@ func effectiveRecognitionLangLabel(s *appState, lang domain.Language) string {
 	return formatSTTLanguageShort(lang, code)
 }
 
-func formatHomeAIProviderName(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	switch strings.ToLower(trimmed) {
-	case "custom":
-		return ""
-	case "openai", "api.openai.com":
-		return "OpenAI"
-	case "deepseek", "api.deepseek.com":
-		return "DeepSeek"
-	case "groq", "api.groq.com":
-		return "Groq"
-	case "openrouter", "openrouter.ai":
-		return "OpenRouter"
-	case "ollama":
-		return "Ollama"
-	case "anthropic", "api.anthropic.com":
-		return "Anthropic"
-	default:
-		return trimmed
-	}
-}
-
 func resolveHomeModelBadge(snap domain.AppSnapshot) (label string, isAI bool) {
 	cs := snap.Capsule
 	aiActive := snap.Settings.AutoPolish || cs.Mode == domain.HotkeyTranslate || cs.Phase == domain.CapsulePolishing
 	if aiActive {
 		if m := strings.TrimSpace(cs.AIModel); m != "" {
-			if p := formatHomeAIProviderName(cs.AIProvider); p != "" && !strings.EqualFold(p, m) {
-				return p + " · " + m, true
-			}
-			return m, true
+			return domain.FormatModelWithProvider(cs.AIProvider, m, "", true), true
 		}
 	}
 	if stt := strings.TrimSpace(cs.STTModel); stt != "" {
@@ -430,13 +402,13 @@ func renderHomeConfigCard(s *appState, lang domain.Language) {
 						return trBi(lang, "Codex (Local)", "Codex（本机）")
 					}
 					if model := strings.TrimSpace(cfg.LLM.Model); model != "" {
-						return model
+						return domain.FormatModelWithProvider(cfg.LLM.Provider, model, "", true)
 					}
 					if cached := strings.TrimSpace(cfg.LLM.CachedModel); cached != "" {
-						return cached
+						return domain.FormatModelWithProvider(cfg.LLM.Provider, cached, "", true)
 					}
-					if cfg.LLM.Provider != "" {
-						return cfg.LLM.Provider
+					if prov := domain.FormatProviderDisplayName(cfg.LLM.Provider); prov != "" {
+						return prov
 					}
 					return t(s.tr, lang, "home.enabled")
 				},

@@ -96,3 +96,59 @@ func TestCaptionLineWrapMatchesMacOS(t *testing.T) {
 		}
 	}
 }
+
+func TestCaptionModelLabelFormalAndNarrowCompact(t *testing.T) {
+	now := time.Unix(4000, 0)
+
+	// 1. Formal "Model · Provider" when space allows (no skip button).
+	var st captionState
+	st.receive(event{
+		Type:          "caption",
+		Phase:         "polishing",
+		AIProvider:    "codex",
+		AIModel:       "happeny/gpt-6-luna",
+		CanSkipPolish: false,
+	}, now)
+	if got := st.modelLabel(); got != "✦ GPT-6 Luna · Codex" {
+		t.Fatalf("wide mobile modelLabel = %q, want %q", got, "✦ GPT-6 Luna · Codex")
+	}
+
+	// 2. When skip-polish button narrows the header row, hide "· Provider" and preserve formal model name.
+	st.receive(event{
+		Type:          "caption",
+		Phase:         "polishing",
+		AIProvider:    "codex",
+		AIModel:       "happeny/gpt-6-luna",
+		CanSkipPolish: true,
+	}, now)
+	if got := st.modelLabel(); got != "✦ GPT-6 Luna" {
+		t.Fatalf("narrow skip-row mobile modelLabel = %q, want %q", got, "✦ GPT-6 Luna")
+	}
+
+	// 3. Long provider+model exceeds default mobile budget -> auto-hides provider.
+	st.receive(event{
+		Type:          "caption",
+		Phase:         "polishing",
+		AIProvider:    "openrouter",
+		AIModel:       "anthropic/claude-3.7-sonnet-20250219",
+		CanSkipPolish: false,
+	}, now)
+	if got := st.modelLabel(); got != "✦ Claude 3.7 Sonnet" {
+		t.Fatalf("long mobile modelLabel = %q, want %q", got, "✦ Claude 3.7 Sonnet")
+	}
+
+	// 4. Custom provider infers gateway prefix ("Happeny") when wide, hides when narrow.
+	st.receive(event{
+		Type:          "caption",
+		Phase:         "polishing",
+		AIProvider:    "custom",
+		AIModel:       "happeny/gpt-6-luna",
+		CanSkipPolish: false,
+	}, now)
+	if got := st.modelLabel(); got != "✦ GPT-6 Luna · Happeny" {
+		t.Fatalf("custom prefixed mobile modelLabel = %q, want %q", got, "✦ GPT-6 Luna · Happeny")
+	}
+	if got := st.modelLabelForBudget(16); got != "✦ GPT-6 Luna" {
+		t.Fatalf("tight budget mobile modelLabel = %q, want %q", got, "✦ GPT-6 Luna")
+	}
+}

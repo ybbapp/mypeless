@@ -718,7 +718,7 @@ func TestCapsulePolishingStreamingTranslateAndSkip(t *testing.T) {
 	waitUntil(t, tester, time.Second, func() bool {
 		return tester.HasText("正在润色…") &&
 			tester.HasText("原稿") &&
-			tester.HasText("DeepSeek · deepseek-chat") &&
+			tester.HasText("DeepSeek Chat · DeepSeek") &&
 			tester.HasText("嗯就是说这个版本") &&
 			!tester.HasText("AI 润色") &&
 			!tester.HasText("Streaming cursor")
@@ -789,7 +789,7 @@ func TestCapsulePolishingStreamingTranslateAndSkip(t *testing.T) {
 }
 
 func TestCapsuleModelBadgesAndLongNameTruncation(t *testing.T) {
-	// 1. Unit checks for resolveCapsuleModelBadge priority & formatting.
+	// 1. Unit checks for resolveCapsuleModelBadge priority, formal formatting & width hiding.
 	if lbl, isAI := resolveCapsuleModelBadge(domain.AppSnapshot{
 		Settings: domain.Settings{AutoPolish: true},
 		Capsule: domain.CapsuleState{
@@ -798,8 +798,27 @@ func TestCapsuleModelBadgesAndLongNameTruncation(t *testing.T) {
 			AIModel:    "gpt-4o-mini",
 			STTModel:   "Apple Speech",
 		},
-	}); lbl != "OpenAI · gpt-4o-mini" || !isAI {
-		t.Fatalf("expected OpenAI · gpt-4o-mini (AI), got %q isAI=%v", lbl, isAI)
+	}); lbl != "GPT-4o Mini · OpenAI" || !isAI {
+		t.Fatalf("expected GPT-4o Mini · OpenAI (AI), got %q isAI=%v", lbl, isAI)
+	}
+
+	if lbl, isAI := resolveCapsuleModelBadge(domain.AppSnapshot{
+		Settings: domain.Settings{AutoPolish: true},
+		Capsule: domain.CapsuleState{
+			Phase:      domain.CapsuleListening,
+			AIProvider: "codex",
+			AIModel:    "happeny/gpt-6-luna",
+		},
+	}); lbl != "GPT-6 Luna · Codex" || !isAI {
+		t.Fatalf("expected GPT-6 Luna · Codex (AI), got %q isAI=%v", lbl, isAI)
+	}
+
+	// Narrow width budget hides "· Provider" first while keeping the formal model name intact.
+	if got := formatAIModelBadgeFit("openai", "gpt-4o-mini", 95); got != "GPT-4o Mini" {
+		t.Fatalf("narrow formatAIModelBadgeFit = %q, want GPT-4o Mini", got)
+	}
+	if got := formatAIModelBadgeFit("openai", "gpt-4o-mini", 160); got != "GPT-4o Mini · OpenAI" {
+		t.Fatalf("wide formatAIModelBadgeFit = %q, want GPT-4o Mini · OpenAI", got)
 	}
 
 	if lbl, isAI := resolveCapsuleModelBadge(domain.AppSnapshot{
@@ -823,8 +842,8 @@ func TestCapsuleModelBadgesAndLongNameTruncation(t *testing.T) {
 			AIModel:    "qwen2.5-72b",
 			STTModel:   "whisper-1",
 		},
-	}); lbl != "qwen2.5-72b" || !isAI {
-		t.Fatalf("expected custom AI model qwen2.5-72b in translate mode, got %q isAI=%v", lbl, isAI)
+	}); lbl != "Qwen 2.5 72B" || !isAI {
+		t.Fatalf("expected custom AI model Qwen 2.5 72B in translate mode, got %q isAI=%v", lbl, isAI)
 	}
 
 	// 2. Render Listening -> Transcribing -> Polishing with model badge transitions and overlong model name.
@@ -857,8 +876,9 @@ func TestCapsuleModelBadgesAndLongNameTruncation(t *testing.T) {
 		return tester.HasText("whisper-1")
 	})
 
-	// Enable AutoPolish with a very long model name in Transcribing -> renders without clipping window perimeter.
+	// Enable AutoPolish with a very long model name in Transcribing -> hides provider suffix and renders without clipping window perimeter.
 	longModel := "anthropic/claude-3.7-sonnet-20250219-extended-thinking-preview-super-long-name"
+	wantLongCompact := domain.FormatModelDisplayName(longModel, "")
 	ctrl.Publish(func(s *domain.AppSnapshot) {
 		s.Settings.AutoPolish = true
 		s.Capsule.Phase = domain.CapsuleTranscribing
@@ -866,7 +886,7 @@ func TestCapsuleModelBadgesAndLongNameTruncation(t *testing.T) {
 		s.Capsule.AIModel = longModel
 	})
 	waitUntil(t, tester, time.Second, func() bool {
-		return tester.HasText("OpenRouter · " + longModel)
+		return tester.HasText(wantLongCompact) && !tester.HasText("OpenRouter")
 	})
 	tester.Advance(100 * time.Millisecond)
 

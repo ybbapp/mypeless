@@ -9,7 +9,6 @@ import (
 
 	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/ybbapp/mypeless/internal/codexrpc"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 )
@@ -571,22 +570,41 @@ func formatCodexHUD(tr *i18n.Translator, lang domain.Language, snap domain.AppSn
 		return codexHUDData{}
 	}
 
+	fitsWidth := func(s string) bool {
+		if width <= 0 {
+			return true
+		}
+		return float32(visualTextCols(s))*5.6 <= width
+	}
+
 	status := cv.AgentStatus
 	out := codexHUDData{
 		Provider: "Codex",
 		Active:   true,
 	}
-	identity := out.Provider
 	for _, candidate := range []string{status.Model, snap.Capsule.AIModel, snap.Settings.LLM.Model, snap.Settings.LLM.CachedModel} {
 		model := strings.TrimSpace(candidate)
 		if model != "" && !strings.EqualFold(model, "codex") {
-			out.Model = codexrpc.FormatModelDisplayName(model, "")
-			identity += " · " + out.Model
+			out.Model = domain.FormatModelDisplayName(model, "")
 			break
 		}
 	}
+	if strings.EqualFold(out.Model, out.Provider) {
+		out.Model = ""
+	}
+
+	identityWithProv := out.Provider
+	if out.Model != "" {
+		identityWithProv = out.Model + " · " + out.Provider
+	}
+
 	if status.TurnCount < 1 {
-		out.Full = identity
+		if out.Model != "" && !fitsWidth(identityWithProv) {
+			out.Provider = ""
+			out.Full = out.Model
+			return out
+		}
+		out.Full = identityWithProv
 		return out
 	}
 
@@ -604,33 +622,58 @@ func formatCodexHUD(tr *i18n.Translator, lang domain.Language, snap domain.AppSn
 		}
 	}
 
-	parts := []string{identity, turns}
-	if tok != "" {
-		parts = append(parts, tok)
-	}
-	compact := identity
-	if pct != "" {
-		parts = append(parts, pct)
-		compact += " · " + pct
-	}
-	full := strings.Join(parts, " · ")
-
-	if width > 0 {
-		cols := 0
-		for _, r := range full {
-			cols += visualRuneWidth(r)
+	joinMetrics := func(head string) string {
+		parts := []string{head, turns}
+		if tok != "" {
+			parts = append(parts, tok)
 		}
-		if float32(cols)*5.6 > width {
+		if pct != "" {
+			parts = append(parts, pct)
+		}
+		return strings.Join(parts, " · ")
+	}
+
+	// Tier 1 (wide): "GPT-6 Luna · Codex · 3 轮 · 1.4k · 96%"
+	full := joinMetrics(identityWithProv)
+	if fitsWidth(full) {
+		out.Turns = turns
+		out.Tokens = tok
+		out.CachePct = pct
+		out.Full = full
+		return out
+	}
+
+	// Tier 2 (medium-narrow): drop "· Codex" first -> "GPT-6 Luna · 3 轮 · 1.4k · 96%"
+	if out.Model != "" {
+		noProv := joinMetrics(out.Model)
+		if fitsWidth(noProv) {
+			out.Provider = ""
+			out.Turns = turns
+			out.Tokens = tok
+			out.CachePct = pct
+			out.Full = noProv
+			return out
+		}
+	}
+
+	// Tier 3 (narrow): keep model (or provider fallback) + cache pct -> "GPT-6 Luna · 96%"
+	base := out.Model
+	if base != "" {
+		out.Provider = ""
+	} else {
+		base = out.Provider
+	}
+	if pct != "" {
+		compact := base + " · " + pct
+		if fitsWidth(compact) {
 			out.CachePct = pct
 			out.Full = compact
 			return out
 		}
 	}
 
-	out.Turns = turns
-	out.Tokens = tok
-	out.CachePct = pct
-	out.Full = full
+	// Tier 4 (very narrow): model name only -> "GPT-6 Luna"
+	out.Full = base
 	return out
 }
 
@@ -965,16 +1008,7 @@ func renderCanvasTranscriptPane(
 								return style.MaxWidth(320)
 							}),
 						).Children(func() {
-						ui.Text(func() string { return codexHUDMemo.Get().Provider }).Style(
-							style.FontSize(10.5),
-							style.FontWeight(style.Medium),
-							style.TextColor(colorCanvasHUDIdentity),
-							style.NoWrap(true),
-							style.MaxLines(1),
-							style.NoShrink(true),
-						)
 						ui.Show(func() bool { return codexHUDMemo.Get().Model != "" }, func() {
-							renderDot()
 							ui.Text(func() string { return codexHUDMemo.Get().Model }).Style(
 								style.FontSize(10.5),
 								style.FontWeight(style.Medium),
@@ -983,6 +1017,17 @@ func renderCanvasTranscriptPane(
 								style.MaxLines(1),
 								style.Shrink(1),
 								style.Ellipsis("…"),
+							)
+						})
+						ui.Show(func() bool { return codexHUDMemo.Get().Provider != "" }, func() {
+							ui.Show(func() bool { return codexHUDMemo.Get().Model != "" }, renderDot)
+							ui.Text(func() string { return codexHUDMemo.Get().Provider }).Style(
+								style.FontSize(10.5),
+								style.FontWeight(style.Medium),
+								style.TextColor(colorCanvasHUDIdentity),
+								style.NoWrap(true),
+								style.MaxLines(1),
+								style.NoShrink(true),
 							)
 						})
 						ui.Show(func() bool { return codexHUDMemo.Get().hasMetrics() }, func() {
@@ -1043,7 +1088,13 @@ func renderCanvasTranscriptPane(
 				})
 			})
 
-			modelFn := func() (string, bool) { return resolveCapsuleModelBadge(snapSig.Get()) }
+			modelFn := func() (string, bool) {
+				width := float32(rowSize.Get().Width)
+				if width <= 0 {
+					width = 452
+				}
+				return resolveCapsuleModelBadgeFit(snapSig.Get(), min(220, max(64, width-140)))
+			}
 			ui.Show(func() bool {
 				lbl, _ := modelFn()
 				return !codexHUDMemo.Get().Active && lbl != "" && !showCue()

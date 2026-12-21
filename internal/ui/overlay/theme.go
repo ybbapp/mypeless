@@ -546,41 +546,35 @@ func wrapTranscriptParagraph(para string, maxCols int) []string {
 	return lines
 }
 
+func visualTextCols(s string) int {
+	cols := 0
+	for _, r := range s {
+		cols += visualRuneWidth(r)
+	}
+	return cols
+}
+
 func formatAIProviderName(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	switch strings.ToLower(trimmed) {
-	case "custom":
-		return ""
-	case "openai", "api.openai.com":
-		return "OpenAI"
-	case "deepseek", "api.deepseek.com":
-		return "DeepSeek"
-	case "groq", "api.groq.com":
-		return "Groq"
-	case "openrouter", "openrouter.ai":
-		return "OpenRouter"
-	case "ollama":
-		return "Ollama"
-	case "anthropic", "api.anthropic.com":
-		return "Anthropic"
-	default:
-		return trimmed
-	}
+	return domain.FormatProviderDisplayName(raw)
 }
 
 func formatAIModelBadge(provider, model string) string {
-	m := strings.TrimSpace(model)
-	if m == "" {
-		return ""
+	return domain.FormatModelWithProvider(provider, model, "", true)
+}
+
+// formatAIModelBadgeFit formats "Model Name · Provider Name" when it fits within
+// maxWidth (in px at 10.5pt medium), automatically hiding "· Provider Name" first
+// when horizontal space is tight so the full formal model name stays readable.
+func formatAIModelBadgeFit(provider, model string, maxWidth float32) string {
+	full := domain.FormatModelWithProvider(provider, model, "", true)
+	compact := domain.FormatModelWithProvider(provider, model, "", false)
+	if maxWidth <= 0 || full == compact {
+		return full
 	}
-	p := formatAIProviderName(provider)
-	if p == "" || strings.EqualFold(p, m) {
-		return m
+	if float32(visualTextCols(full))*6.0 > maxWidth {
+		return compact
 	}
-	return p + " · " + m
+	return full
 }
 
 // resolveCapsuleModelBadge returns the concise model badge label to show in
@@ -588,11 +582,17 @@ func formatAIModelBadge(provider, model string) string {
 // and AIModel is available, the AI model takes priority; otherwise STTModel is
 // shown when present.
 func resolveCapsuleModelBadge(snap domain.AppSnapshot) (label string, isAI bool) {
+	return resolveCapsuleModelBadgeFit(snap, 0)
+}
+
+// resolveCapsuleModelBadgeFit is the width-aware variant of resolveCapsuleModelBadge
+// that hides the trailing provider suffix before truncating the formal model name.
+func resolveCapsuleModelBadgeFit(snap domain.AppSnapshot, maxWidth float32) (label string, isAI bool) {
 	cs := snap.Capsule
 	aiActive := snap.Settings.AutoPolish || cs.Mode == domain.HotkeyTranslate || cs.Phase == domain.CapsulePolishing
 	if aiActive {
 		if m := strings.TrimSpace(cs.AIModel); m != "" {
-			return formatAIModelBadge(cs.AIProvider, m), true
+			return formatAIModelBadgeFit(cs.AIProvider, m, maxWidth), true
 		}
 	}
 	if stt := strings.TrimSpace(cs.STTModel); stt != "" {

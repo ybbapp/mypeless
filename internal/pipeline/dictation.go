@@ -86,41 +86,15 @@ func llmStageDetail(cfg domain.LLMConfig, driver string) string {
 		return "Codex"
 	}
 	if model := strings.TrimSpace(cfg.Model); model != "" {
-		if idx := strings.LastIndex(model, "/"); idx >= 0 && idx+1 < len(model) {
-			model = model[idx+1:]
+		if formatted := domain.FormatModelDisplayName(model, ""); formatted != "" {
+			model = formatted
 		}
-		if len(model) > 22 {
-			model = model[:22]
+		if runes := []rune(model); len(runes) > 22 {
+			model = string(runes[:22])
 		}
 		return model
 	}
-	switch strings.ToLower(strings.TrimSpace(cfg.Provider)) {
-	case "openai":
-		return "OpenAI"
-	case "deepseek":
-		return "DeepSeek"
-	case "groq":
-		return "Groq"
-	case "openrouter":
-		return "OpenRouter"
-	case "ollama":
-		return "Ollama"
-	case "anthropic", "claude":
-		return "Claude"
-	case "gemini":
-		return "Gemini"
-	case "qwen":
-		return "Qwen"
-	case "doubao":
-		return "Doubao"
-	case "zhipu":
-		return "Zhipu"
-	case "moonshot":
-		return "Kimi"
-	case "siliconflow":
-		return "SiliconFlow"
-	}
-	return ""
+	return domain.FormatProviderDisplayName(cfg.Provider)
 }
 
 func (c *Controller) setCapsuleStageLocked(stage domain.CapsuleStage, detail string) {

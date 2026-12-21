@@ -433,23 +433,86 @@ func codexEffortLabel(tr *i18n.Translator, lang domain.Language, effort string) 
 	}
 }
 
+func codexCatalogLabelMap(catalog codexrpc.ModelCatalog, extraModel string) map[string]string {
+	type item struct {
+		key         string
+		id          string
+		displayName string
+		base        string
+	}
+	items := make([]item, 0, len(catalog.Models)+2)
+	seen := make(map[string]bool, len(catalog.Models)+2)
+	add := func(id, displayName string) {
+		id = strings.TrimSpace(id)
+		if id == "" || strings.EqualFold(id, string(domain.LLMCodex)) {
+			return
+		}
+		key := strings.ToLower(id)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		base := domain.FormatModelDisplayName(id, displayName)
+		items = append(items, item{
+			key:         key,
+			id:          id,
+			displayName: displayName,
+			base:        base,
+		})
+	}
+	for _, m := range catalog.Models {
+		add(m.ID, m.DisplayName)
+	}
+	add(extraModel, "")
+	add(catalog.SelectedModel, catalog.SelectedDisplayName)
+
+	baseCounts := make(map[string]int, len(items))
+	for _, it := range items {
+		if it.base != "" {
+			baseCounts[strings.ToLower(it.base)]++
+		}
+	}
+
+	labels := make(map[string]string, len(items))
+	for _, it := range items {
+		lbl := it.base
+		if lbl != "" && baseCounts[strings.ToLower(lbl)] > 1 {
+			if prefix, rest, ok := strings.Cut(it.id, "/"); ok && strings.TrimSpace(prefix) != "" && strings.TrimSpace(rest) != "" {
+				prov := domain.FormatProviderDisplayName(prefix)
+				if prov == "" {
+					prov = strings.TrimSpace(prefix)
+				}
+				if prov != "" && !strings.EqualFold(prov, lbl) {
+					lbl = lbl + " · " + prov
+				}
+			}
+		}
+		labels[it.key] = lbl
+	}
+	return labels
+}
+
 func codexDisplayNameForModel(catalog codexrpc.ModelCatalog, modelID string) string {
 	id := strings.TrimSpace(modelID)
+	labels := codexCatalogLabelMap(catalog, id)
 	if id == "" || strings.EqualFold(id, string(domain.LLMCodex)) {
+		if sm := strings.TrimSpace(catalog.SelectedModel); sm != "" {
+			if lbl := labels[strings.ToLower(sm)]; lbl != "" {
+				return lbl
+			}
+		}
 		if dn := strings.TrimSpace(catalog.SelectedDisplayName); dn != "" {
-			return dn
+			return domain.FormatModelDisplayName(catalog.SelectedModel, dn)
 		}
 		if sm := strings.TrimSpace(catalog.SelectedModel); sm != "" {
-			return codexrpc.FormatModelDisplayName(sm, "")
+			return domain.FormatModelDisplayName(sm, "")
 		}
 		return ""
 	}
-	for _, m := range catalog.Models {
-		if strings.EqualFold(m.ID, id) {
-			return codexrpc.FormatModelDisplayName(m.ID, m.DisplayName)
-		}
+	if lbl := labels[strings.ToLower(id)]; lbl != "" {
+		return lbl
 	}
-	return codexrpc.FormatModelDisplayName(id, "")
+	return domain.FormatModelDisplayName(id, "")
 }
 
 func codexReadySummaryText(tr *i18n.Translator, lang domain.Language, cfg domain.Settings, catalog codexrpc.ModelCatalog) string {
@@ -490,6 +553,11 @@ func codexContextPolicyOptions(tr *i18n.Translator, lang domain.Language) []sele
 }
 
 func codexModelSelectOptions(tr *i18n.Translator, lang domain.Language, catalog codexrpc.ModelCatalog, currentModel string) []selectOption {
+	cur := strings.TrimSpace(currentModel)
+	if strings.EqualFold(cur, string(domain.LLMCodex)) {
+		cur = ""
+	}
+	labels := codexCatalogLabelMap(catalog, cur)
 	autoName := codexDisplayNameForModel(catalog, "")
 	autoLabel := t(tr, lang, "settings.llmCodexAutoPlain")
 	if autoName != "" {
@@ -499,19 +567,27 @@ func codexModelSelectOptions(tr *i18n.Translator, lang domain.Language, catalog 
 	seen := map[string]bool{}
 	for _, m := range catalog.Models {
 		id := strings.TrimSpace(m.ID)
-		if id == "" || seen[strings.ToLower(id)] {
+		key := strings.ToLower(id)
+		if id == "" || seen[key] {
 			continue
 		}
-		seen[strings.ToLower(id)] = true
+		seen[key] = true
+		lbl := labels[key]
+		if lbl == "" {
+			lbl = domain.FormatModelDisplayName(m.ID, m.DisplayName)
+		}
 		opts = append(opts, selectOption{
-			Label: codexrpc.FormatModelDisplayName(m.ID, m.DisplayName),
+			Label: lbl,
 			Value: id,
 		})
 	}
-	cur := strings.TrimSpace(currentModel)
-	if cur != "" && !strings.EqualFold(cur, string(domain.LLMCodex)) && !seen[strings.ToLower(cur)] {
+	if cur != "" && !seen[strings.ToLower(cur)] {
+		lbl := labels[strings.ToLower(cur)]
+		if lbl == "" {
+			lbl = domain.FormatModelDisplayName(cur, "")
+		}
 		opts = append(opts, selectOption{
-			Label: codexrpc.FormatModelDisplayName(cur, ""),
+			Label: lbl,
 			Value: cur,
 		})
 	}
@@ -1414,46 +1490,9 @@ func formatCooldownRemaining(tr *i18n.Translator, lang domain.Language, d time.D
 	return t(tr, lang, "settings.aiFallbackDurationHours", hours, remMins)
 }
 
-func formatCooldownProviderName(prov string) string {
-	switch strings.ToLower(strings.TrimSpace(prov)) {
-	case string(domain.LLMCodex):
-		return "Codex"
-	case "omlx":
-		return "oMLX"
-	case "openai":
-		return "OpenAI"
-	case "deepseek":
-		return "DeepSeek"
-	case "openrouter":
-		return "OpenRouter"
-	case "gemini":
-		return "Gemini"
-	case "groq":
-		return "Groq"
-	case "ollama":
-		return "Ollama"
-	default:
-		return strings.TrimSpace(prov)
-	}
-}
-
 func formatCooldownModelName(cd domain.LLMModelCooldown) string {
-	model := strings.TrimSpace(cd.Model)
-	prov := formatCooldownProviderName(cd.Provider)
-	if strings.EqualFold(prov, "Codex") {
-		if model == "" || strings.EqualFold(model, string(domain.LLMCodex)) {
-			return "Codex"
-		}
-		return "Codex · " + model
-	}
-	if model != "" && prov != "" {
-		return prov + " · " + model
-	}
-	if model != "" {
-		return model
-	}
-	if prov != "" {
-		return prov
+	if label := domain.FormatModelWithProvider(cd.Provider, cd.Model, "", true); label != "" {
+		return label
 	}
 	return cd.Key
 }

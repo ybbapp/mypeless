@@ -215,7 +215,7 @@ func TestDictationStageTransitionsFullLifecycleAndFallback(t *testing.T) {
 	aiWaiting := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
 		return s.Capsule.Phase == domain.CapsulePolishing && s.Capsule.Stage == domain.StageAIWaiting
 	}).Capsule
-	if aiWaiting.StageDetail != "deepseek-chat" || !aiWaiting.CanSkipPolish {
+	if aiWaiting.StageDetail != "DeepSeek Chat" || !aiWaiting.CanSkipPolish {
 		t.Fatalf("unexpected aiWaiting stage: %+v", aiWaiting)
 	}
 
@@ -302,5 +302,26 @@ func TestDictationStageCanvasFinalizing(t *testing.T) {
 	done := awaitPhase(t, sub, domain.CapsuleSuccess)
 	if done.Stage != domain.StageNone {
 		t.Fatalf("expected cleared stage after canvas success, got %+v", done)
+	}
+}
+
+func TestLLMStageDetailFormalNames(t *testing.T) {
+	cases := []struct {
+		cfg    domain.LLMConfig
+		driver string
+		want   string
+	}{
+		{domain.LLMConfig{Provider: string(domain.LLMCodex), Model: "happeny/gpt-6-luna"}, "codex", "Codex"},
+		{domain.LLMConfig{Provider: "openai", Model: "gpt-4o-mini"}, "", "GPT-4o Mini"},
+		{domain.LLMConfig{Provider: "custom", Model: "happeny/gpt-6-luna"}, "", "GPT-6 Luna"},
+		{domain.LLMConfig{Provider: "openrouter", Model: "anthropic/claude-3.7-sonnet-20250219"}, "", "Claude 3.7 Sonnet"},
+		{domain.LLMConfig{Provider: "deepseek", Model: "deepseek-chat"}, "", "DeepSeek Chat"},
+		{domain.LLMConfig{Provider: "deepseek", Model: ""}, "", "DeepSeek"},
+		{domain.LLMConfig{Provider: "custom", Model: "my-proxy/very-long-custom-model-identifier-exceeding-limit"}, "", "very-long-custom-model"},
+	}
+	for _, tc := range cases {
+		if got := llmStageDetail(tc.cfg, tc.driver); got != tc.want {
+			t.Errorf("llmStageDetail(%+v, %q) = %q, want %q", tc.cfg, tc.driver, got, tc.want)
+		}
 	}
 }
