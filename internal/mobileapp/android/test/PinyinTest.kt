@@ -1413,13 +1413,34 @@ fun main(args: Array<String>) {
                 "wommen" to "我们",
                 "zende" to "真的",
                 "zenmeyan" to "怎么样",
-                "jvede" to "觉得"
+                "jvede" to "觉得",
+                // Multi-syllable / sentence-level local typo tolerance
+                "jintaintianqi" to "今天天气",
+                "jintaintianqizhenhao" to "今天天气真好",
+                "jintiantianqizenhao" to "今天天气真好",
+                "womnedouhenxihuan" to "我们都很喜欢",
+                "wommendouhenxihuan" to "我们都很喜欢",
+                "zhegesihou" to "这个时候",
+                "kyeima" to "可以吗",
+                "jintizntianqi" to "今天天气",
+                "womemdouqu" to "我们都去",
+                "niihaoma" to "你好吗",
+                "mingtinwanshang" to "明天晚上"
             )) {
                 val choices = production.decode(query, 1, limit = 16)
                 val hitIdx = choices.indexOfFirst { it.text == expected && it.consumed == query.length }
                 println("decode $query -> top=${choices.take(5).map { "${it.text}(${it.consumed})" }} hit=${if (hitIdx >= 0) "#${hitIdx + 1}" else "MISS"}")
                 check(hitIdx in 0..4) { "decode $query missing $expected in top 5: ${choices.take(10).map { it.text }}" }
             }
+
+            // Verify cursor-context association longest-match (4/3/2/1 chars) on real assoc-zh.pack
+            check(PinyinDecoder.extractHanTail("我觉得今天北京") == "今天北京")
+            check(PinyinDecoder.suffixQueries("我觉得今天北京") == listOf("今天北京", "天北京", "北京", "京"))
+            val ctxToday = production.nextForContext("我觉得今天", 9L, extra = listOf("自定义词"))
+            check(ctxToday.first().text == "自定义词")
+            check(ctxToday.any { it.text == "天气" } && ctxToday.any { it.text == "晚上" })
+            val ctxWechat = production.nextForContext("请发微信", 10L)
+            check(ctxWechat.any { it.text == "群" } && ctxWechat.any { it.text == "支付" })
 
             // Verify polyphone & 2-letter English/Traditional anti-hijack on real v2 packs
             for ((query, first, forbid) in listOf(

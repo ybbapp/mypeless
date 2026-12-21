@@ -31,8 +31,16 @@ internal class PinyinDecoder(
         val score get() = 64 * (31 - Integer.numberOfLeadingZeros(freq)) - 1152 + bonus - if (abbreviated && !completion) 192 else 0
     }
 
-    private data class Path(val previous: Path?, val last: String, val score: Int) {
+    private data class Path(
+        val previous: Path?,
+        val last: String,
+        val score: Int,
+        val keyStart: Int = 0,
+        val keyEnd: Int = 0,
+        val midShort: Boolean = false
+    ) {
         val count: Int = (previous?.count ?: -1) + 1
+        val hasMidShort: Boolean = (previous?.hasMidShort == true) || midShort
         val text: String by lazy { if (previous == null) "" else previous.text + last }
     }
 
@@ -41,20 +49,78 @@ internal class PinyinDecoder(
 
     private val mountedDomains = domains.take(4)
 
-    fun next(last: String, generation: Long, limit: Int = 16): List<Candidate> {
-        if (last.isEmpty() || limit <= 0) return emptyList()
-        val sidecar = assoc?.next(last, limit).orEmpty()
-        val edges = when {
-            sidecar.isNotEmpty() -> sidecar
-            else -> {
-                val baseEdges = base?.next(last, limit).orEmpty()
-                if (baseEdges.isNotEmpty()) baseEdges
-                else mountedDomains.firstNotNullOfOrNull { pack ->
-                    pack.next(last, limit).takeIf { it.isNotEmpty() }
-                }.orEmpty()
+    fun next(last: String, generation: Long, limit: Int = 16): List<Candidate> =
+        nextForContext(last, generation, extra = emptyList(), limit = limit)
+
+    fun nextForContext(
+        context: String,
+        generation: Long,
+        extra: List<String> = emptyList(),
+        limit: Int = 16
+    ): List<Candidate> {
+        if (context.isEmpty() || limit <= 0) return emptyList()
+        val results = ArrayList<Candidate>(limit)
+        val seen = HashSet<String>(limit * 2)
+        fun add(text: String) {
+            if (text.isEmpty() || results.size >= limit) return
+            if (seen.add(text)) {
+                results.add(Candidate(text, 0, text, generation))
             }
         }
-        return edges.map { Candidate(it.first, 0, it.first, generation) }
+        for (item in extra) {
+            add(item)
+            if (results.size >= limit) return results
+        }
+        val queries = buildList {
+            val suffixes = suffixQueries(context, maxChars = 4)
+            if (suffixes.isEmpty()) {
+                add(context)
+            } else {
+                if (context !in suffixes) add(context)
+                addAll(suffixes)
+            }
+        }
+        if (assoc != null) {
+            for (q in queries) {
+                val hits = assoc.next(q, limit)
+                if (hits.isNotEmpty()) {
+                    for ((text, _) in hits) {
+                        add(text)
+                        if (results.size >= limit) return results
+                    }
+                    break
+                }
+            }
+        }
+        if (results.size < limit && base != null) {
+            for (q in queries) {
+                val hits = base.next(q, limit)
+                if (hits.isNotEmpty()) {
+                    for ((text, _) in hits) {
+                        add(text)
+                        if (results.size >= limit) return results
+                    }
+                    break
+                }
+            }
+        }
+        if (results.size < limit && mountedDomains.isNotEmpty()) {
+            for (q in queries) {
+                var matchedDomain = false
+                for (pack in mountedDomains) {
+                    val hits = pack.next(q, limit)
+                    if (hits.isNotEmpty()) {
+                        matchedDomain = true
+                        for ((text, _) in hits) {
+                            add(text)
+                            if (results.size >= limit) return results
+                        }
+                    }
+                }
+                if (matchedDomain) break
+            }
+        }
+        return results
     }
 
     private fun transitionMap(from: String): Map<String, Int> {
@@ -178,6 +244,231 @@ internal class PinyinDecoder(
         ).take(5)
     }
 
+    private data class SentenceVariant(val key: String, val penalty: Int, val syllables: Int, val phonetic: Boolean)
+    private data class RepairedSentence(val candidate: Candidate, val score: Int, val count: Int)
+
+    private fun viterbiChineseOnly(raw: String, previous: String): Path? {
+        val n = raw.length
+        if (n !in 1..40) return null
+        val packs = buildList {
+            if (base != null) add(base to 0)
+            for (domain in mountedDomains) add(domain to 64)
+            if (personal != null) add(personal to 0)
+        }
+        if (packs.isEmpty()) return null
+        val transitions = HashMap<String, Map<String, Int>>()
+        fun weight(from: String, to: String): Int = transitions.getOrPut(from) { transitionMap(from) }[to] ?: 0
+        val paths = Array(n + 1) { HashMap<String, Path>() }
+        paths[0][previous] = Path(null, previous, 0)
+        for (start in 0 until n) {
+            if (paths[start].isEmpty()) continue
+            val beam = paths[start].values.sortedWith(order).take(4)
+            paths[start].clear()
+            for (end in start + 1..n) {
+                if (Thread.currentThread().isInterrupted) throw CancellationException()
+                val seg = raw.substring(start, end)
+                var hasPrefix = false
+                val merged = HashMap<String, Entry>()
+                for ((pack, domainBoost) in packs) {
+                    val m = pack.lookup(seg, abbreviated = false, complete = false, limit = 6)
+                    if (m.exists) hasPrefix = true
+                    for (word in m.exact) {
+                        if (!containsHan(word.text)) continue
+                        val effBonus = word.bonus + domainBoost
+                        val old = merged[word.text]
+                        val bestFreq = maxOf(word.freq, old?.freq ?: 0)
+                        val bestBonus = maxOf(effBonus, old?.bonus ?: 0)
+                        val baseId = if (pack === base) word.id else old?.baseID ?: (base?.wordFor(word.text)?.id ?: -1)
+                        val personalId = if (pack === personal) word.id else old?.personalID ?: (personal?.wordFor(word.text)?.id ?: -1)
+                        merged[word.text] = Entry(word.text, bestFreq, bestBonus, baseId, personalId, abbreviated = false, completion = false)
+                    }
+                }
+                if (!hasPrefix) break
+                val entries = merged.values.sortedWith(
+                    compareByDescending<Entry> { it.bonus }.thenByDescending { it.freq }.thenComparator { a, b -> compareUTF8(a.text, b.text) }
+                ).take(6)
+                for (entry in entries) {
+                    for (path in beam) {
+                        val splitPenalty = if (path.count > 0) 768 else 0
+                        val score = path.score + entry.score + weight(path.last, entry.text) - splitPenalty
+                        val old = paths[end][entry.text]
+                        if (old != null && old.score > score) continue
+                        val cand = Path(path, entry.text, score, start, end, false)
+                        if (old == null || order.compare(cand, old) < 0) paths[end][entry.text] = cand
+                    }
+                }
+            }
+        }
+        return paths[n].values.filter { it.count > 0 }.minWithOrNull(order)
+    }
+
+    private fun repairSentence(
+        raw: String,
+        generation: Long,
+        previous: String,
+        bestPath: Path?,
+        hasPrefixCompletions: Boolean
+    ): List<RepairedSentence> {
+        val n = raw.length
+        if (n !in 4..32 || '\'' in raw) return emptyList()
+        if (hasPrefixCompletions && bestPath != null && !bestPath.hasMidShort) return emptyList()
+        val (syl, fwd, bwd) = pinyinSegmentMetrics(raw)
+        val broken = bestPath == null || bestPath.hasMidShort || syl < 0
+
+        val variants = ArrayList<SentenceVariant>()
+        if (broken) {
+            var lo = maxOf(0, minOf(fwd, bwd) - 3)
+            var hi = minOf(n, maxOf(fwd, bwd) + 3)
+            if (bestPath != null && bestPath.hasMidShort) {
+                var cur: Path? = bestPath
+                while (cur != null && cur.count > 0) {
+                    if (cur.midShort) {
+                        lo = minOf(lo, maxOf(0, cur.keyStart - 3))
+                        hi = maxOf(hi, minOf(n, cur.keyEnd + 3))
+                    }
+                    cur = cur.previous
+                }
+            }
+            variants.addAll(generateSentencePhoneticVariants(raw))
+            variants.addAll(generateWindowTypoVariants(raw, lo, hi, maxSyllables = 0))
+            if (variants.isEmpty() && n >= 8) {
+                var bestSeed = ""
+                var bestSeedReach = fwd
+                var bestSeedPenalty = 0
+                fun trySeed(cand: String, pen: Int) {
+                    val r = pinyinSegmentMetrics(cand).second
+                    if (r > bestSeedReach) {
+                        bestSeedReach = r
+                        bestSeed = cand
+                        bestSeedPenalty = pen
+                    }
+                }
+                for (i in lo until hi) {
+                    if (i + 1 < n) {
+                        if (raw[i] == raw[i + 1]) {
+                            trySeed(raw.removeRange(i, i + 1), 192)
+                        } else {
+                            val arr = raw.toCharArray()
+                            val tmp = arr[i]; arr[i] = arr[i + 1]; arr[i + 1] = tmp
+                            trySeed(String(arr), 224)
+                        }
+                    }
+                }
+                for (i in lo until hi) {
+                    val neighbors = QWERTY_NEIGHBORS[raw[i]] ?: continue
+                    val arr = raw.toCharArray()
+                    val orig = arr[i]
+                    for (nb in neighbors) {
+                        arr[i] = nb
+                        trySeed(String(arr), 300)
+                    }
+                    arr[i] = orig
+                }
+                if (bestSeed.isNotEmpty()) {
+                    val (_, f2, b2) = pinyinSegmentMetrics(bestSeed)
+                    val lo2 = maxOf(0, minOf(f2, b2) - 3)
+                    val hi2 = minOf(bestSeed.length, maxOf(f2, b2) + 3)
+                    for (v in generateSentencePhoneticVariants(bestSeed)) {
+                        variants.add(v.copy(penalty = v.penalty + bestSeedPenalty))
+                    }
+                    for (v in generateWindowTypoVariants(bestSeed, lo2, hi2, maxSyllables = 0)) {
+                        variants.add(v.copy(penalty = v.penalty + bestSeedPenalty))
+                    }
+                }
+            }
+        } else if (bestPath.count >= 2) {
+            variants.addAll(generateSentencePhoneticVariants(raw))
+            var weakLo = n
+            var weakHi = 0
+            var cur: Path? = bestPath
+            while (cur != null && cur.count > 0) {
+                if (cur.last.length == 1) {
+                    weakLo = minOf(weakLo, cur.keyStart)
+                    weakHi = maxOf(weakHi, cur.keyEnd)
+                }
+                cur = cur.previous
+            }
+            if (weakLo < weakHi && (weakHi - weakLo) <= 10) {
+                variants.addAll(generateWindowTypoVariants(raw, maxOf(0, weakLo - 2), minOf(n, weakHi + 2), maxSyllables = syl))
+            }
+        }
+
+        if (variants.isEmpty()) return emptyList()
+        val bestByKey = HashMap<String, SentenceVariant>()
+        for (v in variants) {
+            val old = bestByKey[v.key]
+            if (old == null || v.penalty < old.penalty) bestByKey[v.key] = v
+        }
+        val unique = bestByKey.values.sortedWith(
+            compareBy<SentenceVariant> { it.penalty + it.syllables * 96 }
+                .thenBy { it.penalty }
+                .thenComparator { a, b -> compareUTF8(a.key, b.key) }
+        ).take(8)
+
+        val resultsByText = HashMap<String, RepairedSentence>()
+        var bestBrokenKey = ""
+        var bestBrokenPenalty = 0
+        var bestBrokenPath: Path? = null
+
+        for (v in unique) {
+            val p = viterbiChineseOnly(v.key, previous) ?: continue
+            if (p.count == 0) continue
+            val text = p.text
+            if (!containsHan(text) || text.length < 2) continue
+            val adjScore = p.score - v.penalty
+            if (broken && (bestBrokenPath == null || adjScore > bestBrokenPath.score - bestBrokenPenalty)) {
+                bestBrokenKey = v.key
+                bestBrokenPenalty = v.penalty
+                bestBrokenPath = p
+            }
+            if (bestPath != null && !bestPath.hasMidShort && syl > 0) {
+                if (p.count < bestPath.count) {
+                    if (adjScore <= bestPath.score) continue
+                } else if (v.phonetic) {
+                    if (adjScore <= bestPath.score + 128) continue
+                } else {
+                    continue
+                }
+            }
+            val cand = Candidate(
+                text, n, p.last, generation,
+                base?.wordFor(p.last)?.id ?: -1,
+                personal?.wordFor(p.last)?.id ?: -1
+            )
+            val old = resultsByText[text]
+            if (old == null || adjScore > old.score) {
+                resultsByText[text] = RepairedSentence(cand, adjScore, p.count)
+            }
+        }
+
+        if (broken && bestBrokenPath != null && bestBrokenPath.count >= 3) {
+            val phon = generateSentencePhoneticVariants(bestBrokenKey).take(2)
+            for (pv in phon) {
+                val p = viterbiChineseOnly(pv.key, previous) ?: continue
+                if (p.count == 0 || p.count >= bestBrokenPath.count) continue
+                val text = p.text
+                if (!containsHan(text) || text.length < 2) continue
+                val adjScore = p.score - (bestBrokenPenalty + pv.penalty)
+                if (adjScore <= bestBrokenPath.score - bestBrokenPenalty) continue
+                val cand = Candidate(
+                    text, n, p.last, generation,
+                    base?.wordFor(p.last)?.id ?: -1,
+                    personal?.wordFor(p.last)?.id ?: -1
+                )
+                val old = resultsByText[text]
+                if (old == null || adjScore > old.score) {
+                    resultsByText[text] = RepairedSentence(cand, adjScore, p.count)
+                }
+            }
+        }
+
+        return resultsByText.values.sortedWith(
+            compareByDescending<RepairedSentence> { it.score }
+                .thenBy { it.count }
+                .thenComparator { a, b -> compareUTF8(a.candidate.text, b.candidate.text) }
+        ).take(3)
+    }
+
     fun decode(raw: String, generation: Long, previous: String = "", limit: Int = 32): List<Candidate> {
         require(raw.length <= 64)
         if (raw.isEmpty()) return emptyList()
@@ -243,13 +534,15 @@ internal class PinyinDecoder(
                     }
                     // Keep Viterbi beam search strictly capped at 16 for consistent low latency.
                     for (rank in 0..1) for (entry in groups[rank].orEmpty().take(16)) {
-                        val midShortPenalty = if (rank == 1 && end - start == 1 && end < raw.length) 576 else 0
+                        val isOneLetterMidShort = rank == 1 && end - start == 1 && end < raw.length
+                        val isMidShort = rank == 1 && end < raw.length
+                        val midShortPenalty = if (isOneLetterMidShort) 576 else 0
                         for (path in beam) {
                             val splitPenalty = if (path.count > 0) 768 else 0
                             val score = path.score + entry.score + weight(path.last, entry.text) - splitPenalty - midShortPenalty
                             val old = paths[end][entry.text]
                             if (old != null && old.score > score) continue
-                            val candidate = Path(path, entry.text, score)
+                            val candidate = Path(path, entry.text, score, start, end, isMidShort)
                             if (old == null || order.compare(candidate, old) < 0) paths[end][entry.text] = candidate
                         }
                     }
@@ -307,13 +600,22 @@ internal class PinyinDecoder(
             (best.count == 1 && !containsHan(best.text) && !hasUpperAscii(best.text) && fuzzy[0].score > best.score)
         )
 
+        val sentenceRepairs = if (pinned.isEmpty() && !hasExactZhFull && !hasExactBrandedEn && !promoteFuzzy &&
+            '\'' !in raw && raw.length in 4..32 && (best == null || best.hasMidShort || best.count >= 2)
+        ) {
+            repairSentence(raw, generation, previous, best, hasPrefixCompletions = whole.isNotEmpty())
+        } else emptyList()
+        val promoteSentenceRepair = sentenceRepairs.isNotEmpty() && (
+            best == null || best.hasMidShort || sentenceRepairs[0].score > best.score
+        )
+
         val enTypo = if (!hasExactZhFull && englishExact.isEmpty() && englishPrefix.isEmpty() &&
             english != null && raw.length >= 4 && '\'' !in raw
         ) {
             decodeEnglish(raw, generation, limit = 3).filter { !it.text.equals(raw, ignoreCase = false) }
         } else emptyList()
         val enSuggested = if (englishPrefix.isNotEmpty()) englishPrefix else enTypo
-        val promoteEnSuggested = !hasExactZhFull && !promoteFuzzy && englishExact.isEmpty() &&
+        val promoteEnSuggested = !hasExactZhFull && !promoteFuzzy && !promoteSentenceRepair && englishExact.isEmpty() &&
             enSuggested.isNotEmpty() && hasUpperAscii(enSuggested[0].text) &&
             (best == null || (best.count >= 2 && hasAsciiLetter(best.text)))
 
@@ -323,13 +625,16 @@ internal class PinyinDecoder(
             if (promoteFuzzy) {
                 fuzzy.forEach { add(it.candidate) }
             }
+            if (promoteSentenceRepair) {
+                sentenceRepairs.forEach { add(it.candidate) }
+            }
             if (promoteEnSuggested) {
                 addAll(enSuggested)
             }
-            if (!hasExactZhFull && !promoteFuzzy && englishExact.isNotEmpty() && sentence == null) {
+            if (!hasExactZhFull && !promoteFuzzy && !promoteSentenceRepair && englishExact.isNotEmpty() && sentence == null) {
                 addAll(englishExact)
                 addAll(whole)
-            } else if (!hasExactZhFull && !promoteFuzzy && englishExact.isNotEmpty() &&
+            } else if (!hasExactZhFull && !promoteFuzzy && !promoteSentenceRepair && englishExact.isNotEmpty() &&
                 sentence != null && sentence.text.none { it.code < 128 } && raw.length >= 3 &&
                 englishExact.first().text.equals(raw, ignoreCase = true)
             ) {
@@ -338,6 +643,9 @@ internal class PinyinDecoder(
                 addAll(whole)
             } else {
                 if (sentence != null) add(sentence)
+                if (!promoteSentenceRepair && sentenceRepairs.isNotEmpty()) {
+                    sentenceRepairs.forEach { add(it.candidate) }
+                }
                 if (!promoteFuzzy && !hasExactZhFull) {
                     fuzzy.forEach { add(it.candidate) }
                 }
@@ -602,6 +910,222 @@ internal class PinyinDecoder(
             // 6. Missing trailing letter for multi-syllable phrases (buhaoyis->buhaoyisi)
             if (raw.length >= 5) {
                 for (tail in "ieaougn") add(raw + tail, 256)
+            }
+            return out
+        }
+
+        private val VALID_PINYIN_SYLLABLES = setOf(
+            "a", "ai", "an", "ang", "ao",
+            "ba", "bai", "ban", "bang", "bao", "bei", "ben", "beng", "bi", "bian", "biao", "bie", "bin", "bing", "bo", "bu",
+            "ca", "cai", "can", "cang", "cao", "ce", "cei", "cen", "ceng", "cha", "chai", "chan", "chang", "chao", "che", "chen", "cheng", "chi", "chong", "chou", "chu", "chua", "chuai", "chuan", "chuang", "chui", "chun", "chuo", "ci", "cong", "cou", "cu", "cuan", "cui", "cun", "cuo",
+            "da", "dai", "dan", "dang", "dao", "de", "dei", "den", "deng", "di", "dia", "dian", "diao", "die", "ding", "diu", "dong", "dou", "du", "duan", "dui", "dun", "duo",
+            "e", "ei", "en", "eng", "er",
+            "fa", "fan", "fang", "fei", "fen", "feng", "fiao", "fo", "fou", "fu",
+            "ga", "gai", "gan", "gang", "gao", "ge", "gei", "gen", "geng", "gong", "gou", "gu", "gua", "guai", "guan", "guang", "gui", "gun", "guo",
+            "ha", "hai", "han", "hang", "hao", "he", "hei", "hen", "heng", "hong", "hou", "hu", "hua", "huai", "huan", "huang", "hui", "hun", "huo",
+            "ji", "jia", "jian", "jiang", "jiao", "jie", "jin", "jing", "jiong", "jiu", "ju", "juan", "jue", "jun",
+            "ka", "kai", "kan", "kang", "kao", "ke", "kei", "ken", "keng", "kong", "kou", "ku", "kua", "kuai", "kuan", "kuang", "kui", "kun", "kuo",
+            "la", "lai", "lan", "lang", "lao", "le", "lei", "leng", "li", "lia", "lian", "liang", "liao", "lie", "lin", "ling", "liu", "lo", "long", "lou", "lu", "luan", "lue", "lun", "luo", "lv", "lve",
+            "ma", "mai", "man", "mang", "mao", "me", "mei", "men", "meng", "mi", "mian", "miao", "mie", "min", "ming", "miu", "mo", "mou", "mu",
+            "na", "nai", "nan", "nang", "nao", "ne", "nei", "nen", "neng", "ni", "nian", "niang", "niao", "nie", "nin", "ning", "niu", "nong", "nou", "nu", "nuan", "nue", "nun", "nuo", "nv", "nve",
+            "o", "ou",
+            "pa", "pai", "pan", "pang", "pao", "pei", "pen", "peng", "pi", "pian", "piao", "pie", "pin", "ping", "po", "pou", "pu",
+            "qi", "qia", "qian", "qiang", "qiao", "qie", "qin", "qing", "qiong", "qiu", "qu", "quan", "que", "qun",
+            "ran", "rang", "rao", "re", "ren", "reng", "ri", "rong", "rou", "ru", "rua", "ruan", "rui", "run", "ruo",
+            "sa", "sai", "san", "sang", "sao", "se", "sen", "seng", "sha", "shai", "shan", "shang", "shao", "she", "shei", "shen", "sheng", "shi", "shou", "shu", "shua", "shuai", "shuan", "shuang", "shui", "shun", "shuo", "si", "song", "sou", "su", "suan", "sui", "sun", "suo",
+            "ta", "tai", "tan", "tang", "tao", "te", "tei", "teng", "ti", "tian", "tiao", "tie", "ting", "tong", "tou", "tu", "tuan", "tui", "tun", "tuo",
+            "wa", "wai", "wan", "wang", "wei", "wen", "weng", "wo", "wu",
+            "xi", "xia", "xian", "xiang", "xiao", "xie", "xin", "xing", "xiong", "xiu", "xu", "xuan", "xue", "xun",
+            "ya", "yan", "yang", "yao", "ye", "yi", "yin", "ying", "yo", "yong", "you", "yu", "yuan", "yue", "yun",
+            "za", "zai", "zan", "zang", "zao", "ze", "zei", "zen", "zeng", "zha", "zhai", "zhan", "zhang", "zhao", "zhe", "zhei", "zhen", "zheng", "zhi", "zhong", "zhou", "zhu", "zhua", "zhuai", "zhuan", "zhuang", "zhui", "zhun", "zhuo", "zi", "zong", "zou", "zu", "zuan", "zui", "zun", "zuo"
+        )
+
+        internal fun isHanCodePoint(cp: Int): Boolean =
+            cp in 0x4E00..0x9FFF || cp in 0x3400..0x4DBF || cp in 0xF900..0xFAFF || cp in 0x20000..0x2FA1F
+
+        internal fun extractHanTail(beforeCursor: CharSequence?, maxChars: Int = 4): String {
+            if (beforeCursor.isNullOrEmpty() || maxChars <= 0) return ""
+            val s = beforeCursor.toString()
+            var end = s.length
+            var count = 0
+            while (end > 0 && count < maxChars) {
+                val cp = Character.codePointBefore(s, end)
+                if (!isHanCodePoint(cp)) break
+                end -= Character.charCount(cp)
+                count++
+            }
+            return if (count == 0) "" else s.substring(end)
+        }
+
+        internal fun suffixQueries(beforeCursor: CharSequence?, maxChars: Int = 4): List<String> {
+            val tail = extractHanTail(beforeCursor, maxChars)
+            if (tail.isEmpty()) return emptyList()
+            val out = ArrayList<String>(maxChars)
+            var idx = 0
+            while (idx < tail.length) {
+                out.add(tail.substring(idx))
+                val cp = tail.codePointAt(idx)
+                idx += Character.charCount(cp)
+            }
+            return out
+        }
+
+        private fun pinyinSegmentMetrics(s: String): Triple<Int, Int, Int> {
+            val n = s.length
+            if (n == 0) return Triple(0, 0, 0)
+            val inf = 1 shl 20
+            val dp = IntArray(n + 1) { inf }
+            dp[0] = 0
+            var fwdReach = 0
+            for (i in 0 until n) {
+                if (dp[i] >= inf) continue
+                if (i > fwdReach) fwdReach = i
+                val maxL = minOf(6, n - i)
+                for (l in 1..maxL) {
+                    if (s.substring(i, i + l) in VALID_PINYIN_SYLLABLES && dp[i] + 1 < dp[i + l]) {
+                        dp[i + l] = dp[i] + 1
+                    }
+                }
+            }
+            if (dp[n] < inf) return Triple(dp[n], n, 0)
+            for (i in n downTo 0) {
+                if (dp[i] < inf) {
+                    fwdReach = i
+                    break
+                }
+            }
+            val bdp = BooleanArray(n + 1)
+            bdp[n] = true
+            var bwdReach = n
+            for (i in n - 1 downTo 0) {
+                val maxL = minOf(6, n - i)
+                for (l in 1..maxL) {
+                    if (bdp[i + l] && s.substring(i, i + l) in VALID_PINYIN_SYLLABLES) {
+                        bdp[i] = true
+                        bwdReach = i
+                        break
+                    }
+                }
+            }
+            return Triple(-1, fwdReach, bwdReach)
+        }
+
+        private fun isQWERTYNeighbor(a: Char, b: Char): Boolean =
+            QWERTY_NEIGHBORS[a]?.indexOf(b)?.let { it >= 0 } == true
+
+        private fun generateSentencePhoneticVariants(raw: String): List<SentenceVariant> {
+            val n = raw.length
+            if (n !in 4..32) return emptyList()
+            val out = ArrayList<SentenceVariant>()
+            val seen = HashMap<String, Int>()
+            seen[raw] = 0
+            fun add(s: String, penalty: Int) {
+                if (s.isEmpty() || s.length > 36) return
+                val prev = seen[s]
+                if (prev != null && prev <= penalty) return
+                val syl = pinyinSegmentMetrics(s).first
+                if (syl <= 0) return
+                seen[s] = penalty
+                out.add(SentenceVariant(s, penalty, syl, phonetic = true))
+            }
+            if ('v' in raw) {
+                val arr = raw.toCharArray()
+                var changed = false
+                for (i in 1 until arr.size) {
+                    val p = arr[i - 1]
+                    if (arr[i] == 'v' && (p == 'j' || p == 'q' || p == 'x' || p == 'y')) {
+                        arr[i] = 'u'
+                        changed = true
+                    }
+                }
+                if (changed) add(String(arr), 160)
+            }
+            for (i in 0 until n) {
+                val c = raw[i]
+                if (c != 'z' && c != 'c' && c != 's') continue
+                if (i > 0) {
+                    val p = raw[i - 1]
+                    if (!isPinyinVowel(p) && p != 'n' && p != 'g') continue
+                }
+                if (i + 1 < n && raw[i + 1] == 'h') {
+                    add(raw.substring(0, i + 1) + raw.substring(i + 2), 160)
+                } else if (i + 1 < n && isPinyinVowel(raw[i + 1])) {
+                    add(raw.substring(0, i + 1) + "h" + raw.substring(i + 1), 160)
+                }
+            }
+            for (i in 0 until n - 1) {
+                val v = raw[i]
+                if (raw[i + 1] != 'n' || (v != 'a' && v != 'e' && v != 'i' && v != 'o')) continue
+                if (i + 2 < n && raw[i + 2] == 'g') {
+                    if (i + 3 < n && raw[i + 3] in "aeou") {
+                        add(raw.substring(0, i + 3) + "g" + raw.substring(i + 3), 160)
+                    }
+                    if (v != 'o') add(raw.substring(0, i + 2) + raw.substring(i + 3), 160)
+                } else if (i + 2 == n || !isPinyinVowel(raw[i + 2])) {
+                    if (v != 'o') {
+                        add(raw.substring(0, i + 2) + "g" + raw.substring(i + 2), 160)
+                        if (v == 'i') add(raw.substring(0, i + 1) + "an" + raw.substring(i + 2), 192)
+                    }
+                }
+            }
+            return out
+        }
+
+        private fun generateWindowTypoVariants(raw: String, rawLo: Int, rawHi: Int, maxSyllables: Int): List<SentenceVariant> {
+            val n = raw.length
+            if (n !in 4..32) return emptyList()
+            val lo = maxOf(0, rawLo)
+            val hi = minOf(n, rawHi)
+            if (lo >= hi) return emptyList()
+            val out = ArrayList<SentenceVariant>()
+            val seen = HashMap<String, Int>()
+            seen[raw] = 0
+            fun add(s: String, penalty: Int) {
+                if (s.isEmpty() || s.length > 36) return
+                val prev = seen[s]
+                if (prev != null && prev <= penalty) return
+                val syl = pinyinSegmentMetrics(s).first
+                if (syl <= 0) return
+                if (maxSyllables > 0 && syl > maxSyllables) return
+                seen[s] = penalty
+                out.add(SentenceVariant(s, penalty, syl, phonetic = false))
+            }
+            for (i in lo until hi) {
+                if (i + 1 < n && raw[i] == raw[i + 1]) {
+                    add(raw.removeRange(i, i + 1), 192)
+                }
+            }
+            for (i in lo until hi) {
+                if (i + 1 < n && raw[i] != raw[i + 1]) {
+                    val arr = raw.toCharArray()
+                    val tmp = arr[i]; arr[i] = arr[i + 1]; arr[i + 1] = tmp
+                    add(String(arr), 224)
+                }
+            }
+            for (i in lo until hi) {
+                val dupOrNbr = (i > 0 && (raw[i] == raw[i - 1] || isQWERTYNeighbor(raw[i], raw[i - 1]))) ||
+                    (i + 1 < n && (raw[i] == raw[i + 1] || isQWERTYNeighbor(raw[i], raw[i + 1])))
+                if (dupOrNbr) {
+                    add(raw.removeRange(i, i + 1), 240)
+                }
+            }
+            if (maxSyllables == 0) {
+                val inserts = "aeioungh"
+                for (i in lo..hi) {
+                    for (ch in inserts) {
+                        add(raw.substring(0, i) + ch + raw.substring(i), 256)
+                    }
+                }
+            }
+            val arr = raw.toCharArray()
+            for (i in lo until hi) {
+                val orig = arr[i]
+                val neighbors = QWERTY_NEIGHBORS[orig] ?: continue
+                for (nb in neighbors) {
+                    arr[i] = nb
+                    add(String(arr), 300)
+                }
+                arr[i] = orig
             }
             return out
         }

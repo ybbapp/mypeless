@@ -29,12 +29,19 @@ struct PinyinDecoder {
     private final class Path {
         let previous: Path?
         let last: String, score: Int, count: Int
+        let keyStart: Int, keyEnd: Int
+        let midShort: Bool, hasMidShort: Bool
         var text: String { (previous?.text ?? "") + (count == 0 ? "" : last) }
 
-        init(_ last: String, score: Int = 0, previous: Path? = nil) {
+        init(_ last: String, score: Int = 0, previous: Path? = nil,
+             keyStart: Int = 0, keyEnd: Int = 0, midShort: Bool = false) {
             self.previous = previous
             self.last = last
             self.score = score
+            self.keyStart = keyStart
+            self.keyEnd = keyEnd
+            self.midShort = midShort
+            self.hasMidShort = (previous?.hasMidShort ?? false) || midShort
             count = (previous?.count ?? -1) + 1
         }
 
@@ -78,31 +85,72 @@ struct PinyinDecoder {
     }
 
     func next(_ last: String, generation: Int) throws -> [PinyinCandidate] {
+        try nextForContext(last, generation: generation, extra: [])
+    }
+
+    // Cursor-context association: tries longest-to-shortest trailing Han suffixes (4/3/2/1 chars)
+    // across optional external/local-learning hook, assoc-zh sidecar, base-zh bigrams, and domains.
+    func nextForContext(_ context: String, generation: Int, extra: [String] = [], limit: Int = 16) throws -> [PinyinCandidate] {
+        guard limit > 0, !context.isEmpty else { return [] }
         var results = [PinyinCandidate]()
         var seen = Set<String>()
         func add(_ text: String) {
+            guard !text.isEmpty, results.count < limit else { return }
             if seen.insert(text).inserted {
                 results.append(PinyinCandidate(text: text, consumed: 0, last: text, generation: generation))
             }
         }
+
+        for item in extra {
+            add(item)
+            if results.count >= limit { return results }
+        }
+
+        var queries = ContextAssociationSpec.suffixQueries(from: context, maxChars: 4)
+        if queries.isEmpty {
+            queries = [context]
+        } else if !queries.contains(context) {
+            queries.insert(context, at: 0)
+        }
+
         if let assoc {
-            for (text, _) in try assoc.next(last, limit: 16) {
-                add(text)
-            }
-        }
-        if results.count < 16 {
-            for (word, _) in try base?.next(last, 16) ?? [] {
-                add(word.text)
-                if results.count >= 16 { break }
-            }
-        }
-        if results.count < 16 && !domains.isEmpty {
-            for pack in domains {
-                for (word, _) in try pack.next(last, 16) {
-                    add(word.text)
-                    if results.count >= 16 { break }
+            for query in queries {
+                let hits = try assoc.next(query, limit: limit)
+                if !hits.isEmpty {
+                    for (text, _) in hits {
+                        add(text)
+                        if results.count >= limit { return results }
+                    }
+                    break
                 }
-                if results.count >= 16 { break }
+            }
+        }
+        if results.count < limit, let base {
+            for query in queries {
+                let hits = try base.next(query, limit)
+                if !hits.isEmpty {
+                    for (word, _) in hits {
+                        add(word.text)
+                        if results.count >= limit { return results }
+                    }
+                    break
+                }
+            }
+        }
+        if results.count < limit && !domains.isEmpty {
+            for query in queries {
+                var matchedDomain = false
+                for pack in domains {
+                    let hits = try pack.next(query, limit)
+                    if !hits.isEmpty {
+                        matchedDomain = true
+                        for (word, _) in hits {
+                            add(word.text)
+                            if results.count >= limit { return results }
+                        }
+                    }
+                }
+                if matchedDomain { break }
             }
         }
         return results
@@ -352,6 +400,435 @@ struct PinyinDecoder {
         }
     }
 
+    private static let validPinyinSyllables: Set<String> = [
+        "a", "ai", "an", "ang", "ao",
+        "ba", "bai", "ban", "bang", "bao", "bei", "ben", "beng", "bi", "bian", "biao", "bie", "bin", "bing", "bo", "bu",
+        "ca", "cai", "can", "cang", "cao", "ce", "cei", "cen", "ceng", "cha", "chai", "chan", "chang", "chao", "che", "chen", "cheng", "chi", "chong", "chou", "chu", "chua", "chuai", "chuan", "chuang", "chui", "chun", "chuo", "ci", "cong", "cou", "cu", "cuan", "cui", "cun", "cuo",
+        "da", "dai", "dan", "dang", "dao", "de", "dei", "den", "deng", "di", "dia", "dian", "diao", "die", "ding", "diu", "dong", "dou", "du", "duan", "dui", "dun", "duo",
+        "e", "ei", "en", "eng", "er",
+        "fa", "fan", "fang", "fei", "fen", "feng", "fiao", "fo", "fou", "fu",
+        "ga", "gai", "gan", "gang", "gao", "ge", "gei", "gen", "geng", "gong", "gou", "gu", "gua", "guai", "guan", "guang", "gui", "gun", "guo",
+        "ha", "hai", "han", "hang", "hao", "he", "hei", "hen", "heng", "hong", "hou", "hu", "hua", "huai", "huan", "huang", "hui", "hun", "huo",
+        "ji", "jia", "jian", "jiang", "jiao", "jie", "jin", "jing", "jiong", "jiu", "ju", "juan", "jue", "jun",
+        "ka", "kai", "kan", "kang", "kao", "ke", "kei", "ken", "keng", "kong", "kou", "ku", "kua", "kuai", "kuan", "kuang", "kui", "kun", "kuo",
+        "la", "lai", "lan", "lang", "lao", "le", "lei", "leng", "li", "lia", "lian", "liang", "liao", "lie", "lin", "ling", "liu", "lo", "long", "lou", "lu", "luan", "lue", "lun", "luo", "lv", "lve",
+        "ma", "mai", "man", "mang", "mao", "me", "mei", "men", "meng", "mi", "mian", "miao", "mie", "min", "ming", "miu", "mo", "mou", "mu",
+        "na", "nai", "nan", "nang", "nao", "ne", "nei", "nen", "neng", "ni", "nian", "niang", "niao", "nie", "nin", "ning", "niu", "nong", "nou", "nu", "nuan", "nue", "nun", "nuo", "nv", "nve",
+        "o", "ou",
+        "pa", "pai", "pan", "pang", "pao", "pei", "pen", "peng", "pi", "pian", "piao", "pie", "pin", "ping", "po", "pou", "pu",
+        "qi", "qia", "qian", "qiang", "qiao", "qie", "qin", "qing", "qiong", "qiu", "qu", "quan", "que", "qun",
+        "ran", "rang", "rao", "re", "ren", "reng", "ri", "rong", "rou", "ru", "rua", "ruan", "rui", "run", "ruo",
+        "sa", "sai", "san", "sang", "sao", "se", "sen", "seng", "sha", "shai", "shan", "shang", "shao", "she", "shei", "shen", "sheng", "shi", "shou", "shu", "shua", "shuai", "shuan", "shuang", "shui", "shun", "shuo", "si", "song", "sou", "su", "suan", "sui", "sun", "suo",
+        "ta", "tai", "tan", "tang", "tao", "te", "tei", "teng", "ti", "tian", "tiao", "tie", "ting", "tong", "tou", "tu", "tuan", "tui", "tun", "tuo",
+        "wa", "wai", "wan", "wang", "wei", "wen", "weng", "wo", "wu",
+        "xi", "xia", "xian", "xiang", "xiao", "xie", "xin", "xing", "xiong", "xiu", "xu", "xuan", "xue", "xun",
+        "ya", "yan", "yang", "yao", "ye", "yi", "yin", "ying", "yo", "yong", "you", "yu", "yuan", "yue", "yun",
+        "za", "zai", "zan", "zang", "zao", "ze", "zei", "zen", "zeng", "zha", "zhai", "zhan", "zhang", "zhao", "zhe", "zhei", "zhen", "zheng", "zhi", "zhong", "zhou", "zhu", "zhua", "zhuai", "zhuan", "zhuang", "zhui", "zhun", "zhuo", "zi", "zong", "zou", "zu", "zuan", "zui", "zun", "zuo"
+    ]
+
+    private static func pinyinSegmentMetrics(_ bytes: [UInt8]) -> (syllables: Int, fwdReach: Int, bwdReach: Int) {
+        let n = bytes.count
+        guard n > 0 else { return (0, 0, 0) }
+        let inf = 1 << 20
+        var dp = [Int](repeating: inf, count: n + 1)
+        dp[0] = 0
+        var fwdReach = 0
+        for i in 0..<n {
+            guard dp[i] < inf else { continue }
+            if i > fwdReach { fwdReach = i }
+            let maxL = min(6, n - i)
+            for l in 1...maxL {
+                let syl = String(decoding: bytes[i..<(i + l)], as: UTF8.self)
+                if validPinyinSyllables.contains(syl), dp[i] + 1 < dp[i + l] {
+                    dp[i + l] = dp[i] + 1
+                }
+            }
+        }
+        if dp[n] < inf {
+            return (dp[n], n, 0)
+        }
+        for i in stride(from: n, through: 0, by: -1) where dp[i] < inf {
+            fwdReach = i
+            break
+        }
+        var bdp = [Bool](repeating: false, count: n + 1)
+        bdp[n] = true
+        var bwdReach = n
+        for i in stride(from: n - 1, through: 0, by: -1) {
+            let maxL = min(6, n - i)
+            for l in 1...maxL where bdp[i + l] {
+                let syl = String(decoding: bytes[i..<(i + l)], as: UTF8.self)
+                if validPinyinSyllables.contains(syl) {
+                    bdp[i] = true
+                    bwdReach = i
+                    break
+                }
+            }
+        }
+        return (-1, fwdReach, bwdReach)
+    }
+
+    private static func isQWERTYNeighbor(_ a: UInt8, _ b: UInt8) -> Bool {
+        qwertyNeighbors[a]?.contains(b) == true
+    }
+
+    private struct SentenceVariant {
+        let key: String
+        let penalty: Int
+        let syllables: Int
+        let phonetic: Bool
+    }
+
+    private static func generateSentencePhoneticVariants(_ bytes: [UInt8]) -> [SentenceVariant] {
+        let n = bytes.count
+        guard (4...32).contains(n) else { return [] }
+        let raw = String(decoding: bytes, as: UTF8.self)
+        var out = [SentenceVariant]()
+        var seen: [String: Int] = [raw: 0]
+        func add(_ arr: [UInt8], _ penalty: Int) {
+            guard !arr.isEmpty, arr.count <= 36 else { return }
+            let s = String(decoding: arr, as: UTF8.self)
+            if let prev = seen[s], prev <= penalty { return }
+            let m = pinyinSegmentMetrics(arr)
+            guard m.syllables > 0 else { return }
+            seen[s] = penalty
+            out.append(SentenceVariant(key: s, penalty: penalty, syllables: m.syllables, phonetic: true))
+        }
+
+        if bytes.contains(118) { // 'v'
+            var copy = bytes
+            var changed = false
+            for i in 1..<copy.count {
+                let p = copy[i - 1]
+                if copy[i] == 118 && (p == 106 || p == 113 || p == 120 || p == 121) {
+                    copy[i] = 117
+                    changed = true
+                }
+            }
+            if changed { add(copy, 160) }
+        }
+
+        for i in 0..<n {
+            let c = bytes[i]
+            guard c == 122 || c == 99 || c == 115 else { continue } // z c s
+            if i > 0 {
+                let p = bytes[i - 1]
+                if !isPinyinVowel(p) && p != 110 && p != 103 { continue }
+            }
+            if i + 1 < n && bytes[i + 1] == 104 { // 'h'
+                var copy = bytes
+                copy.remove(at: i + 1)
+                add(copy, 160)
+            } else if i + 1 < n && isPinyinVowel(bytes[i + 1]) {
+                var copy = bytes
+                copy.insert(104, at: i + 1)
+                add(copy, 160)
+            }
+        }
+
+        if n >= 2 {
+            for i in 0..<(n - 1) {
+                let v = bytes[i]
+                guard bytes[i + 1] == 110, v == 97 || v == 101 || v == 105 || v == 111 else { continue }
+                if i + 2 < n && bytes[i + 2] == 103 {
+                    if i + 3 < n {
+                        let nxt = bytes[i + 3]
+                        if nxt == 97 || nxt == 101 || nxt == 111 || nxt == 117 {
+                            var copy = bytes
+                            copy.insert(103, at: i + 3)
+                            add(copy, 160)
+                        }
+                    }
+                    if v != 111 {
+                        var copy = bytes
+                        copy.remove(at: i + 2)
+                        add(copy, 160)
+                    }
+                } else if i + 2 == n || !isPinyinVowel(bytes[i + 2]) {
+                    if v != 111 {
+                        var copy = bytes
+                        copy.insert(103, at: i + 2)
+                        add(copy, 160)
+                        if v == 105 {
+                            var ian = bytes
+                            ian.insert(97, at: i + 1)
+                            add(ian, 192)
+                        }
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private static func generateWindowTypoVariants(_ bytes: [UInt8], lo rawLo: Int, hi rawHi: Int, maxSyllables: Int) -> [SentenceVariant] {
+        let n = bytes.count
+        guard (4...32).contains(n) else { return [] }
+        let lo = max(0, rawLo)
+        let hi = min(n, rawHi)
+        guard lo < hi else { return [] }
+        let raw = String(decoding: bytes, as: UTF8.self)
+        var out = [SentenceVariant]()
+        var seen: [String: Int] = [raw: 0]
+        func add(_ arr: [UInt8], _ penalty: Int) {
+            guard !arr.isEmpty, arr.count <= 36 else { return }
+            let s = String(decoding: arr, as: UTF8.self)
+            if let prev = seen[s], prev <= penalty { return }
+            let m = pinyinSegmentMetrics(arr)
+            guard m.syllables > 0 else { return }
+            if maxSyllables > 0 && m.syllables > maxSyllables { return }
+            seen[s] = penalty
+            out.append(SentenceVariant(key: s, penalty: penalty, syllables: m.syllables, phonetic: false))
+        }
+
+        // 1. Double-tap dedup
+        for i in lo..<hi where i + 1 < n && bytes[i] == bytes[i + 1] {
+            var copy = bytes
+            copy.remove(at: i)
+            add(copy, 192)
+        }
+        // 2. Adjacent transposition
+        for i in lo..<hi where i + 1 < n && bytes[i] != bytes[i + 1] {
+            var copy = bytes
+            copy.swapAt(i, i + 1)
+            add(copy, 224)
+        }
+        // 3. Fat-finger extra neighbor deletion
+        for i in lo..<hi {
+            let dupOrNbr = (i > 0 && (bytes[i] == bytes[i - 1] || isQWERTYNeighbor(bytes[i], bytes[i - 1]))) ||
+                (i + 1 < n && (bytes[i] == bytes[i + 1] || isQWERTYNeighbor(bytes[i], bytes[i + 1])))
+            if dupOrNbr {
+                var copy = bytes
+                copy.remove(at: i)
+                add(copy, 240)
+            }
+        }
+        // 4. Missing vowel/nasal/h insertion (only for unsegmentable input)
+        if maxSyllables == 0 {
+            let inserts: [UInt8] = [97, 101, 105, 111, 117, 110, 103, 104] // a e i o u n g h
+            for i in lo...hi {
+                for ch in inserts {
+                    var copy = bytes
+                    copy.insert(ch, at: i)
+                    add(copy, 256)
+                }
+            }
+        }
+        // 5. QWERTY neighbor substitution
+        for i in lo..<hi {
+            guard let neighbors = qwertyNeighbors[bytes[i]] else { continue }
+            for nb in neighbors {
+                var copy = bytes
+                copy[i] = nb
+                add(copy, 300)
+            }
+        }
+        return out
+    }
+
+    private func viterbiChineseOnly(_ raw: String, previous: String) throws -> Path? {
+        let keys = Array(raw.utf8)
+        let n = keys.count
+        guard (1...40).contains(n) else { return nil }
+        var paths = [[Path]](repeating: [], count: n + 1)
+        paths[0] = [Path(previous)]
+        func retain(_ path: Path, at end: Int) {
+            if let idx = paths[end].firstIndex(where: { $0.last == path.last }) {
+                guard path.better(paths[end][idx]) else { return }
+                paths[end].remove(at: idx)
+            }
+            let idx = paths[end].firstIndex { path.better($0) } ?? paths[end].count
+            if idx < 4 {
+                paths[end].insert(path, at: idx)
+                if paths[end].count > 4 { paths[end].removeLast() }
+            }
+        }
+        for start in 0..<n where !paths[start].isEmpty {
+            try Task.checkCancellation()
+            let transitions = try paths[start].map { path -> [(Int, Int)] in
+                guard !path.last.isEmpty, let base, let word = try base.find(path.last) else { return [] }
+                return try base.successors(word.id)
+            }
+            for end in (start + 1)...n {
+                let key = String(decoding: keys[start..<end], as: UTF8.self)
+                let regular = try base?.lookup(key, short: false, complete: false, limit: 6)
+                let custom = try personal?.lookup(key, short: false, complete: false, limit: 6)
+                var domainExact = [MPYFile.Word]()
+                var domainMatched = false
+                for pack in domains {
+                    let d = try pack.lookup(key, short: false, complete: false, limit: 6)
+                    if d.hasPrefix { domainMatched = true }
+                    if !d.exact.isEmpty { domainExact += d.exact }
+                }
+                let matched = regular?.hasPrefix == true || custom?.hasPrefix == true || domainMatched
+                if !matched { break }
+                let entries = try merge(regular?.exact ?? [], custom?.exact ?? [], domainWords: domainExact, short: false)
+                    .filter { Self.containsHan($0.text) }
+                for entry in entries.prefix(6) {
+                    for (i, path) in paths[start].enumerated() {
+                        let weight = transitions[i].first { $0.0 == entry.baseID }?.1 ?? 0
+                        let splitPenalty = path.count > 0 ? 768 : 0
+                        let score = path.score + entry.score + weight - splitPenalty
+                        retain(Path(entry.text, score: score, previous: path, keyStart: start, keyEnd: end), at: end)
+                    }
+                }
+            }
+        }
+        return paths[n].first.flatMap { $0.count > 0 ? $0 : nil }
+    }
+
+    private func repairSentence(_ raw: String, previous: String, generation: Int,
+                                bestPath: Path?, hasPrefixCompletions: Bool) throws -> [(candidate: PinyinCandidate, score: Int, count: Int)] {
+        let bytes = Array(raw.utf8)
+        let n = bytes.count
+        guard (4...32).contains(n), !bytes.contains(39) else { return [] }
+        if hasPrefixCompletions, let bestPath, !bestPath.hasMidShort {
+            return []
+        }
+        let metrics = Self.pinyinSegmentMetrics(bytes)
+        let broken = bestPath == nil || bestPath?.hasMidShort == true || metrics.syllables < 0
+
+        var variants = [SentenceVariant]()
+        if broken {
+            var lo = max(0, min(metrics.fwdReach, metrics.bwdReach) - 3)
+            var hi = min(n, max(metrics.fwdReach, metrics.bwdReach) + 3)
+            if let bestPath, bestPath.hasMidShort {
+                var cur: Path? = bestPath
+                while let node = cur, node.count > 0 {
+                    if node.midShort {
+                        lo = min(lo, max(0, node.keyStart - 3))
+                        hi = max(hi, min(n, node.keyEnd + 3))
+                    }
+                    cur = node.previous
+                }
+            }
+            variants += Self.generateSentencePhoneticVariants(bytes)
+            variants += Self.generateWindowTypoVariants(bytes, lo: lo, hi: hi, maxSyllables: 0)
+            if variants.isEmpty && n >= 8 {
+                var bestSeed = [UInt8]()
+                var bestSeedReach = metrics.fwdReach
+                var bestSeedPenalty = 0
+                func trySeed(_ arr: [UInt8], _ pen: Int) {
+                    let r = Self.pinyinSegmentMetrics(arr).fwdReach
+                    if r > bestSeedReach {
+                        bestSeedReach = r
+                        bestSeed = arr
+                        bestSeedPenalty = pen
+                    }
+                }
+                for i in lo..<hi where i + 1 < n {
+                    var copy = bytes
+                    if bytes[i] == bytes[i + 1] {
+                        copy.remove(at: i)
+                        trySeed(copy, 192)
+                    } else {
+                        copy.swapAt(i, i + 1)
+                        trySeed(copy, 224)
+                    }
+                }
+                for i in lo..<hi {
+                    if let neighbors = Self.qwertyNeighbors[bytes[i]] {
+                        for nb in neighbors {
+                            var copy = bytes
+                            copy[i] = nb
+                            trySeed(copy, 300)
+                        }
+                    }
+                }
+                if !bestSeed.isEmpty {
+                    let m2 = Self.pinyinSegmentMetrics(bestSeed)
+                    let lo2 = max(0, min(m2.fwdReach, m2.bwdReach) - 3)
+                    let hi2 = min(bestSeed.count, max(m2.fwdReach, m2.bwdReach) + 3)
+                    for v in Self.generateSentencePhoneticVariants(bestSeed) {
+                        variants.append(SentenceVariant(key: v.key, penalty: v.penalty + bestSeedPenalty, syllables: v.syllables, phonetic: true))
+                    }
+                    for v in Self.generateWindowTypoVariants(bestSeed, lo: lo2, hi: hi2, maxSyllables: 0) {
+                        variants.append(SentenceVariant(key: v.key, penalty: v.penalty + bestSeedPenalty, syllables: v.syllables, phonetic: false))
+                    }
+                }
+            }
+        } else if let bestPath, bestPath.count >= 2 {
+            variants += Self.generateSentencePhoneticVariants(bytes)
+            var weakLo = n
+            var weakHi = 0
+            var cur: Path? = bestPath
+            while let node = cur, node.count > 0 {
+                if node.last.count == 1 {
+                    weakLo = min(weakLo, node.keyStart)
+                    weakHi = max(weakHi, node.keyEnd)
+                }
+                cur = node.previous
+            }
+            if weakLo < weakHi && (weakHi - weakLo) <= 10 {
+                variants += Self.generateWindowTypoVariants(bytes, lo: max(0, weakLo - 2), hi: min(n, weakHi + 2), maxSyllables: metrics.syllables)
+            }
+        }
+
+        guard !variants.isEmpty else { return [] }
+        var bestByKey = [String: SentenceVariant]()
+        for v in variants {
+            if let old = bestByKey[v.key], old.penalty <= v.penalty { continue }
+            bestByKey[v.key] = v
+        }
+        let unique = bestByKey.values.sorted { a, b in
+            let ra = a.penalty + a.syllables * 96
+            let rb = b.penalty + b.syllables * 96
+            if ra != rb { return ra < rb }
+            if a.penalty != b.penalty { return a.penalty < b.penalty }
+            return a.key.utf8.lexicographicallyPrecedes(b.key.utf8)
+        }.prefix(8)
+
+        var resultsByText = [String: (candidate: PinyinCandidate, score: Int, count: Int)]()
+        var bestBrokenKey = ""
+        var bestBrokenPenalty = 0
+        var bestBrokenPath: Path?
+
+        for v in unique {
+            guard let p = try viterbiChineseOnly(v.key, previous: previous), p.count > 0 else { continue }
+            let text = p.text
+            guard Self.containsHan(text), text.count >= 2 else { continue }
+            let adjScore = p.score - v.penalty
+            if broken && (bestBrokenPath == nil || adjScore > (bestBrokenPath!.score - bestBrokenPenalty)) {
+                bestBrokenKey = v.key
+                bestBrokenPenalty = v.penalty
+                bestBrokenPath = p
+            }
+            if let bestPath, !bestPath.hasMidShort, metrics.syllables > 0 {
+                if p.count < bestPath.count {
+                    if adjScore <= bestPath.score { continue }
+                } else if v.phonetic {
+                    if adjScore <= bestPath.score + 128 { continue }
+                } else {
+                    continue
+                }
+            }
+            let cand = PinyinCandidate(text: text, consumed: n, last: p.last, generation: generation)
+            if let old = resultsByText[text], old.score >= adjScore { continue }
+            resultsByText[text] = (cand, adjScore, p.count)
+        }
+
+        if broken, let bPath = bestBrokenPath, bPath.count >= 3 {
+            let phon = Self.generateSentencePhoneticVariants(Array(bestBrokenKey.utf8)).prefix(2)
+            for pv in phon {
+                guard let p = try viterbiChineseOnly(pv.key, previous: previous),
+                      p.count > 0, p.count < bPath.count else { continue }
+                let text = p.text
+                guard Self.containsHan(text), text.count >= 2 else { continue }
+                let adjScore = p.score - (bestBrokenPenalty + pv.penalty)
+                if adjScore <= bPath.score - bestBrokenPenalty { continue }
+                let cand = PinyinCandidate(text: text, consumed: n, last: p.last, generation: generation)
+                if let old = resultsByText[text], old.score >= adjScore { continue }
+                resultsByText[text] = (cand, adjScore, p.count)
+            }
+        }
+
+        return resultsByText.values.sorted { a, b in
+            if a.score != b.score { return a.score > b.score }
+            if a.count != b.count { return a.count < b.count }
+            return a.candidate.text.utf8.lexicographicallyPrecedes(b.candidate.text.utf8)
+        }.prefix(3).map { $0 }
+    }
+
     private static func englishScore(_ word: MPYFile.Word) -> Int {
         let baseScore = 64 * (Int.bitWidth - 1 - max(1, word.freq).leadingZeroBitCount) - 1152
         return baseScore + (hasUpperASCII(word.text) ? 64 : -192)
@@ -437,12 +914,15 @@ struct PinyinDecoder {
                             completions += try merge(regular?.completions ?? [], custom?.completions ?? [], domainWords: domainComp, short: false)
                         }
                         for entry in entries.prefix(16) {
-                            let midShortPenalty = (short && end - start == 1 && end < keys.count) ? 576 : 0
+                            let isOneLetterMidShort = short && end - start == 1 && end < keys.count
+                            let isMidShort = short && end < keys.count
+                            let midShortPenalty = isOneLetterMidShort ? 576 : 0
                             for (i, path) in paths[start].enumerated() {
                                 let weight = transitions[i].first { $0.0 == entry.baseID }?.1 ?? 0
                                 let splitPenalty = path.count > 0 ? 768 : 0
                                 let score = path.score + entry.score + weight - splitPenalty - midShortPenalty
-                                retain(Path(entry.text, score: score, previous: path), at: end)
+                                retain(Path(entry.text, score: score, previous: path,
+                                            keyStart: start, keyEnd: end, midShort: isMidShort), at: end)
                             }
                         }
                     }
@@ -524,12 +1004,23 @@ struct PinyinDecoder {
             (bestPath!.count == 1 && !Self.containsHan(bestPath!.text) && !Self.hasUpperASCII(bestPath!.text) && fuzzy[0].score > bestPath!.score)
         )
 
+        var sentenceRepairs = [(candidate: PinyinCandidate, score: Int, count: Int)]()
+        if pinned.isEmpty && !hasExactZhFull && !hasExactBrandedEn && !promoteFuzzy && !keys.contains(39) && (4...32).contains(keys.count) {
+            if bestPath == nil || bestPath!.hasMidShort || bestPath!.count >= 2 {
+                sentenceRepairs = try repairSentence(raw, previous: previous, generation: generation,
+                                                     bestPath: bestPath, hasPrefixCompletions: !whole.isEmpty)
+            }
+        }
+        let promoteSentenceRepair = !sentenceRepairs.isEmpty && (
+            bestPath == nil || bestPath!.hasMidShort || sentenceRepairs[0].score > bestPath!.score
+        )
+
         var enTypo = [PinyinCandidate]()
         if !hasExactZhFull && englishExact.isEmpty && englishCompletions.isEmpty && english != nil && keys.count >= 4 && !keys.contains(39) {
             enTypo = try decodeEnglish(raw, limit: 3).map { candidate($0, keys.count, $0) }
         }
         let enSuggested = !englishCompletions.isEmpty ? englishCompletions : enTypo
-        let promoteEnSuggested = !hasExactZhFull && !promoteFuzzy && englishExact.isEmpty && !enSuggested.isEmpty &&
+        let promoteEnSuggested = !hasExactZhFull && !promoteFuzzy && !promoteSentenceRepair && englishExact.isEmpty && !enSuggested.isEmpty &&
             Self.hasUpperASCII(enSuggested[0].text) &&
             (bestPath == nil || (bestPath!.count >= 2 && Self.hasASCIILetter(bestPath!.text)))
 
@@ -537,11 +1028,17 @@ struct PinyinDecoder {
         if promoteFuzzy {
             result += fuzzy.map { $0.candidate }
         }
+        if promoteSentenceRepair {
+            result += sentenceRepairs.map { $0.candidate }
+        }
         if promoteEnSuggested {
             result += enSuggested
         }
         if let best = bestPath {
             result.append(candidate(best.text, keys.count, best.last))
+        }
+        if !promoteSentenceRepair && !sentenceRepairs.isEmpty {
+            result += sentenceRepairs.map { $0.candidate }
         }
         if !promoteFuzzy && !hasExactZhFull {
             result += fuzzy.map { $0.candidate }

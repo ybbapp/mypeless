@@ -100,11 +100,16 @@ internal class CandidateBar(
         addView(expandBtn, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
     }
 
-    // Recycled cell/divider pool for GC-free candidate refreshes
+    // Recycled in-place cell/divider pool attached permanently to `strip` (zero removeAllViews flicker)
     private val cellPool = ArrayList<TextView>(64)
     private val dividerPool = ArrayList<View>(64)
+    private val boundItems = ArrayList<Candidate>(64)
+    private var boundEnglishMode = false
     private var lastScrollKey: String = ""
-    private var lastRenderedKey: String = ""
+    private var lastRenderedTexts: List<String> = emptyList()
+    private var lastRenderedComposing: Boolean = false
+    private var lastRenderedEnglish: Boolean = false
+    private var lastRenderedPreedit: Boolean = false
 
     init {
         orientation = HORIZONTAL
@@ -127,27 +132,38 @@ internal class CandidateBar(
             addView(scrollHost, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
         }
         addView(centerColumn, LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
-        addView(rightSlot, LayoutParams(keyboard.dp(40), LayoutParams.MATCH_PARENT))
+        addView(rightSlot, LayoutParams(keyboard.dp(44), LayoutParams.MATCH_PARENT))
     }
 
-    private fun obtainCell(index: Int): TextView {
-        if (index < cellPool.size) return cellPool[index]
-        val tv = keyboard.label("").apply {
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            minWidth = keyboard.dp(44)
-            setPadding(keyboard.dp(12), 0, keyboard.dp(12), 0)
-            background = keyboard.flatRipple(radiusDp = 8, hInsetDp = 2f, vInsetDp = 5f)
+    private fun ensurePoolSize(count: Int, divHeight: Int) {
+        while (cellPool.size < count) {
+            val idx = cellPool.size
+            if (idx > 0) {
+                val div = View(ime).apply {
+                    setBackgroundColor(keyboard.hairlineColor)
+                    visibility = GONE
+                }
+                dividerPool.add(div)
+                strip.addView(div, LayoutParams(1, divHeight))
+            }
+            val tv = keyboard.label("").apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                minWidth = keyboard.dp(44)
+                setPadding(keyboard.dp(12), 0, keyboard.dp(12), 0)
+                background = keyboard.flatRipple(radiusDp = 8, hInsetDp = 2f, vInsetDp = 5f)
+                visibility = GONE
+                setOnClickListener {
+                    val item = boundItems.getOrNull(idx) ?: return@setOnClickListener
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                    keyboard.playKeySound(AudioManager.FX_KEYPRESS_STANDARD)
+                    if (boundEnglishMode) ime.input.applyEnglishSuggestion(item)
+                    else ime.onCandidatePicked(item)
+                }
+            }
+            cellPool.add(tv)
+            strip.addView(tv, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
         }
-        cellPool.add(tv)
-        return tv
-    }
-
-    private fun obtainDivider(index: Int): View {
-        if (index < dividerPool.size) return dividerPool[index]
-        val div = View(ime).apply { setBackgroundColor(keyboard.hairlineColor) }
-        dividerPool.add(div)
-        return div
     }
 
     fun render(
@@ -158,44 +174,76 @@ internal class CandidateBar(
         showLeftDrawerBtn: Boolean,
         scrollResetKey: String,
         isEnglishMode: Boolean,
-        allowExpand: Boolean
+        allowExpand: Boolean,
+        isStale: Boolean = false
     ) {
-        drawerBtn.visibility = if (showLeftDrawerBtn) VISIBLE else GONE
-        leftDivider.visibility = if (showLeftDrawerBtn) VISIBLE else GONE
-        val showPreedit = composing && showPreeditRow && previewText.isNotEmpty()
-        preview.text = if (showPreedit) previewText else ""
-        preview.visibility = if (showPreedit) VISIBLE else GONE
+        val leftVis = if (showLeftDrawerBtn) VISIBLE else GONE
+        if (drawerBtn.visibility != leftVis) drawerBtn.visibility = leftVis
+        if (leftDivider.visibility != leftVis) leftDivider.visibility = leftVis
 
-        val renderKey = "$scrollResetKey|${items.size}|${items.firstOrNull()?.text.orEmpty()}|$composing|$isEnglishMode|$showPreedit"
-        if (renderKey != lastRenderedKey) {
-            lastRenderedKey = renderKey
-            strip.removeAllViews()
+        val showPreedit = composing && showPreeditRow && previewText.isNotEmpty()
+        val preeditVis = if (showPreedit) VISIBLE else GONE
+        if (preview.visibility != preeditVis) preview.visibility = preeditVis
+        if (showPreedit && preview.text.toString() != previewText) {
+            preview.text = previewText
+        } else if (!showPreedit && preview.text.isNotEmpty()) {
+            preview.text = ""
+        }
+
+        boundEnglishMode = isEnglishMode
+        boundItems.clear()
+        boundItems.addAll(items)
+
+        val nextTexts = items.map { it.text }
+        val needsCellUpdate = nextTexts != lastRenderedTexts ||
+            composing != lastRenderedComposing ||
+            isEnglishMode != lastRenderedEnglish ||
+            showPreedit != lastRenderedPreedit
+
+        if (needsCellUpdate) {
+            lastRenderedTexts = nextTexts
+            lastRenderedComposing = composing
+            lastRenderedEnglish = isEnglishMode
+            lastRenderedPreedit = showPreedit
+
             val minW = keyboard.dp(if (showPreedit) 44 else 48)
             val hPad = keyboard.dp(if (showPreedit) 12 else 14)
             val vInset = if (showPreedit) 2f else 5f
             val divHeight = keyboard.dp(if (showPreedit) 13 else 16)
 
-            items.forEachIndexed { idx, item ->
+            ensurePoolSize(items.size, divHeight)
+
+            for (idx in items.indices) {
+                val item = items[idx]
                 if (idx > 0) {
-                    val div = obtainDivider(idx - 1)
+                    val div = dividerPool[idx - 1]
                     val hideDivider = composing && idx == 1
-                    div.visibility = if (hideDivider) INVISIBLE else VISIBLE
-                    strip.addView(div, LayoutParams(1, divHeight))
+                    val targetDivVis = if (hideDivider) INVISIBLE else VISIBLE
+                    if (div.visibility != targetDivVis) div.visibility = targetDivVis
+                    val lp = div.layoutParams
+                    if (lp != null && lp.height != divHeight) {
+                        lp.height = divHeight
+                        div.layoutParams = lp
+                    }
                 }
-                val cell = obtainCell(idx)
+                val cell = cellPool[idx]
                 val isPrimary = composing && idx == 0
-                cell.text = item.text
-                cell.minWidth = minW
-                cell.textSize = when {
+                if (cell.visibility != VISIBLE) cell.visibility = VISIBLE
+                if (cell.text.toString() != item.text) cell.text = item.text
+                if (cell.minWidth != minW) cell.minWidth = minW
+                val targetSize = when {
                     showPreedit -> if (item.text.length > 5) 14f else 15.5f
                     item.text.length > 6 -> 15f
                     else -> 17f
                 }
-                cell.typeface = if (isPrimary) keyboard.mediumTypeface else Typeface.DEFAULT
-                cell.setTextColor(if (isPrimary) keyboard.accentText else keyboard.ink)
-                val bgKey = if (isPrimary) "P:$vInset:$hPad" else "N:$vInset:$hPad"
-                if (cell.tag != bgKey) {
-                    cell.tag = bgKey
+                val targetTypeface = if (isPrimary) keyboard.mediumTypeface else Typeface.DEFAULT
+                val targetColor = if (isPrimary) keyboard.accentText else keyboard.ink
+                val styleKey = "${if (isPrimary) "P" else "N"}:$vInset:$hPad:$targetSize"
+                if (cell.tag != styleKey) {
+                    cell.tag = styleKey
+                    cell.textSize = targetSize
+                    cell.typeface = targetTypeface
+                    cell.setTextColor(targetColor)
                     cell.background = if (isPrimary) {
                         keyboard.flatRipple(fill = keyboard.accentSoft, radiusDp = 8, hInsetDp = 2f, vInsetDp = vInset)
                     } else {
@@ -203,23 +251,26 @@ internal class CandidateBar(
                     }
                     cell.setPadding(hPad, 0, hPad, 0)
                 }
-                cell.setOnClickListener {
-                    cell.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                    keyboard.playKeySound(AudioManager.FX_KEYPRESS_STANDARD)
-                    if (isEnglishMode) ime.input.applyEnglishSuggestion(item)
-                    else ime.onCandidatePicked(item)
+            }
+            for (idx in items.size until cellPool.size) {
+                if (cellPool[idx].visibility != GONE) cellPool[idx].visibility = GONE
+                if (idx > 0 && idx - 1 < dividerPool.size && dividerPool[idx - 1].visibility != GONE) {
+                    dividerPool[idx - 1].visibility = GONE
                 }
-                strip.addView(cell, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT))
             }
         }
 
-        if (scrollResetKey != lastScrollKey) {
+        if (!isStale && scrollResetKey != lastScrollKey) {
             lastScrollKey = scrollResetKey
             scrollView.scrollTo(0, 0)
         }
 
-        val showExpand = allowExpand && items.size > 4
-        rightSlot.visibility = if (showExpand) VISIBLE else GONE
-        fadeOverlay.visibility = if (items.size > 3) VISIBLE else GONE
+        val estimatedTotalWidthPx = items.sumOf { (it.text.length * keyboard.dp(17) + keyboard.dp(28)).coerceAtLeast(keyboard.dp(48)) }
+        val overflowLikely = scrollView.width > 0 && estimatedTotalWidthPx + keyboard.dp(12) > scrollView.width
+        val showExpand = allowExpand && (items.size > 4 || overflowLikely)
+        val rightVis = if (showExpand) VISIBLE else GONE
+        if (rightSlot.visibility != rightVis) rightSlot.visibility = rightVis
+        val fadeVis = if (items.size > 3 || overflowLikely) VISIBLE else GONE
+        if (fadeOverlay.visibility != fadeVis) fadeOverlay.visibility = fadeVis
     }
 }

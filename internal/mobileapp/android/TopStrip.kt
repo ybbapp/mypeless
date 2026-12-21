@@ -252,7 +252,7 @@ internal class TopStrip(
         visibility = GONE
         addView(expandedPreedit, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
         addView(View(ime).apply { setBackgroundColor(keyboard.hairlineColor) }, LinearLayout.LayoutParams(1, keyboard.dp(18)))
-        addView(collapseBtn, LinearLayout.LayoutParams(keyboard.dp(40), LayoutParams.MATCH_PARENT))
+        addView(collapseBtn, LinearLayout.LayoutParams(keyboard.dp(44), LayoutParams.MATCH_PARENT))
     }
 
     // Slot 3b / 4: Horizontal scrolling CandidateBar + persistent circular quick-voice button in association & English suggestion modes
@@ -657,10 +657,14 @@ internal class TopStrip(
         }
 
         // Never apply translucent alpha animation to InlineContentView (SurfaceView composition safety)
-        if (next == Slot.INLINE_AUTOFILL) {
-            inlineAutofillBar.animate().cancel()
-            inlineAutofillBar.alpha = 1f
-            inlineScroll.post { inlineScroll.updateInlineClipBounds() }
+        // or to CANDIDATES / EXPANDED_HEADER so continuous typing stays 100% flicker-free.
+        if (next == Slot.INLINE_AUTOFILL || next == Slot.CANDIDATES || next == Slot.EXPANDED_HEADER) {
+            val target = slotView(next)
+            target.animate().cancel()
+            target.alpha = 1f
+            if (next == Slot.INLINE_AUTOFILL) {
+                inlineScroll.post { inlineScroll.updateInlineClipBounds() }
+            }
             return
         }
 
@@ -785,14 +789,16 @@ internal class TopStrip(
         showLeftDrawerBtn: Boolean,
         scrollResetKey: String,
         isEnglishMode: Boolean,
-        allowExpand: Boolean
+        allowExpand: Boolean,
+        isStale: Boolean = false
     ) {
         switchSlot(Slot.CANDIDATES)
         // Pin compact circular voice button on the right in association & English suggestion modes
         // without affecting Pinyin composing's expand/collapse chevron.
         val showQuickVoice = !composing
-        candidateQuickVoiceDivider.visibility = if (showQuickVoice) VISIBLE else GONE
-        candidateQuickVoiceHost.visibility = if (showQuickVoice) VISIBLE else GONE
+        val qvVis = if (showQuickVoice) VISIBLE else GONE
+        if (candidateQuickVoiceDivider.visibility != qvVis) candidateQuickVoiceDivider.visibility = qvVis
+        if (candidateQuickVoiceHost.visibility != qvVis) candidateQuickVoiceHost.visibility = qvVis
         candidateBar.render(
             items = items,
             composing = composing,
@@ -801,7 +807,8 @@ internal class TopStrip(
             showLeftDrawerBtn = showLeftDrawerBtn,
             scrollResetKey = scrollResetKey,
             isEnglishMode = isEnglishMode,
-            allowExpand = if (composing) allowExpand else false
+            allowExpand = if (composing) allowExpand else false,
+            isStale = isStale
         )
     }
 

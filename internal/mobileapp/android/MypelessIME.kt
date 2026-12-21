@@ -44,7 +44,7 @@ class MypelessIME : InputMethodService() {
         private const val CLIP_TTL_MS = 5 * 60 * 1000L
         private const val CLIP_MAX_CHARS = 65536
         private const val EXTRA_IS_SENSITIVE = "android.content.extra.IS_SENSITIVE"
-        private const val SELF_COMPOSING_GUARD_MS = 220L
+        private const val SELF_COMPOSING_GUARD_MS = 350L
     }
 
     internal val input: PinyinInput = PinyinInput(this) {
@@ -55,6 +55,35 @@ class MypelessIME : InputMethodService() {
 
     private val main = Handler(Looper.getMainLooper())
     private val probes = Executors.newFixedThreadPool(8)
+    private val contextAssocWorker = Executors.newSingleThreadExecutor()
+    private val contextAssocDecoder by lazy {
+        val basePack = runCatching {
+            assets.openFd("ime/base-zh.pack").use { fd ->
+                java.io.FileInputStream(fd.fileDescriptor).use {
+                    PinyinPack.map(it.channel, fd.startOffset, fd.length, personal = false, maxBytes = PinyinPack.BASE_LIMIT)
+                }
+            }
+        }.getOrNull()
+        val assocPack = runCatching {
+            assets.openFd("ime/assoc-zh.pack").use { fd ->
+                java.io.FileInputStream(fd.fileDescriptor).use {
+                    AssocPack.map(it.channel, fd.startOffset, fd.length)
+                }
+            }
+        }.getOrNull()
+        PinyinDecoder(base = basePack, personal = null, domains = emptyList(), english = null, assoc = assocPack)
+    }
+
+    // Zero-conflict integration hooks for external personal lexicon / local learning units.
+    internal var candidateBoostHook: ((raw: String, candidates: List<Candidate>, previous: String) -> List<Candidate>)? = null
+    internal var extraAssociationHook: ((contextTail: String, limit: Int) -> List<String>)? = null
+    internal var onWordCommittedHook: ((text: String, previous: String) -> Unit)? = null
+
+    private var contextAssocGen = 0L
+    private var contextAssociations: List<Candidate> = emptyList()
+    private var lastContextAssocTail = ""
+    private var dismissedContextAssocTail = ""
+    private var contextAssocTask: java.util.concurrent.Future<*>? = null
     private val prefs by lazy { getSharedPreferences("mypeless_ime_config", MODE_PRIVATE) }
     private val imePrefs by lazy { getSharedPreferences("mypeless_ime_prefs", MODE_PRIVATE) }
     private val clipboard by lazy { getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager }
@@ -243,6 +272,7 @@ class MypelessIME : InputMethodService() {
         super.onStartInput(info, restarting)
         // Switching to a new input field: reset local composing flags only, never pollute the new editor.
         resetComposingTracking()
+        clearContextAssociations(clearDismissed = true)
         clearSession()
         inlineSessionId++
         clearInlineSuggestions(refresh = false)
@@ -359,6 +389,9 @@ class MypelessIME : InputMethodService() {
                 setCandidateExpanded(false)
             } else if (!voiceVisible && !drawerVisible) {
                 keyboard.syncAutoCapitalizeOnSelectionMove()
+                if (!input.session.composing) {
+                    refreshContextAssociations()
+                }
                 refreshTopStrip()
             }
         }
@@ -397,6 +430,7 @@ class MypelessIME : InputMethodService() {
         }
         discover()
         returnToTyping()
+        refreshContextAssociations()
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
@@ -419,6 +453,8 @@ class MypelessIME : InputMethodService() {
         clearSensitiveClipCache()
         clearSession()
         input.destroy()
+        contextAssocTask?.cancel(true)
+        contextAssocWorker.shutdownNow()
         probes.shutdownNow()
         super.onDestroy()
     }
@@ -696,9 +732,11 @@ class MypelessIME : InputMethodService() {
     internal fun onTrackpadStateChanged(active: Boolean) {
         input.setTrackpadActive(active)
         if (active) {
+            clearContextAssociations(clearDismissed = false)
             dismissQuickClipboard()
             keyboard.topStrip.showTrackpad()
         } else {
+            refreshContextAssociations()
             refreshTopStrip()
         }
     }
@@ -732,6 +770,7 @@ class MypelessIME : InputMethodService() {
     // ---- TopStrip / CandidateGrid / Drawer / Voice coordination ----
 
     internal fun onUserTypingKey() {
+        clearContextAssociations(clearDismissed = true)
         if (clipPromptLabel != null) {
             dismissQuickClipboard()
         }
@@ -739,15 +778,101 @@ class MypelessIME : InputMethodService() {
 
     internal fun onCandidatePicked(item: Candidate) {
         val wasExpanded = candidateExpanded
-        input.choose(item)
+        val prevContext = input.session.previous.ifEmpty { lastContextAssocTail }
+        val inSession = input.session.composing || input.session.allChoices.any { it == item }
+        if (inSession) {
+            clearContextAssociations(clearDismissed = true)
+            input.choose(item)
+            if (!input.session.composing) {
+                onWordCommittedHook?.invoke(item.text, prevContext)
+            }
+        } else if (contextAssociations.any { it == item }) {
+            // Cursor-context association pick: insert directly at cursor and chain next association!
+            val ic = currentInputConnection
+            if (ic != null) {
+                selfComposingUntilMs = SystemClock.uptimeMillis() + SELF_COMPOSING_GUARD_MS
+                ic.commitText(item.text, 1)
+                resetComposingTracking()
+                onWordCommittedHook?.invoke(item.text, prevContext)
+                dismissedContextAssocTail = ""
+                val chainedTail = PinyinDecoder.extractHanTail(lastContextAssocTail + item.text, 4).ifEmpty { item.text }
+                refreshContextAssociations(explicitTail = chainedTail)
+            }
+        }
         if (wasExpanded) {
             setCandidateExpanded(false)
         }
     }
 
     internal fun onDismissSuggestionsOrDrawer() {
+        val currentTail = PinyinDecoder.extractHanTail(currentInputConnection?.getTextBeforeCursor(16, 0), 4)
+        dismissedContextAssocTail = currentTail
+        clearContextAssociations(clearDismissed = false)
         input.dismissSuggestions()
         refreshTopStrip()
+    }
+
+    private fun clearContextAssociations(clearDismissed: Boolean) {
+        contextAssocTask?.cancel(true)
+        contextAssocTask = null
+        contextAssocGen++
+        contextAssociations = emptyList()
+        lastContextAssocTail = ""
+        if (clearDismissed) dismissedContextAssocTail = ""
+    }
+
+    private fun refreshContextAssociations(explicitTail: String? = null) {
+        if (!::keyboard.isInitialized) return
+        val session = input.session
+        if (!session.chinese || session.secure || session.composing || session.voice ||
+            voiceVisible || drawerVisible || keyboard.isTrackpadActive || !keyboard.isLettersPage
+        ) {
+            if (contextAssociations.isNotEmpty() || contextAssocTask != null) {
+                clearContextAssociations(clearDismissed = false)
+            }
+            return
+        }
+        val ic = currentInputConnection ?: return
+        if (explicitTail == null) {
+            val sel = runCatching { ic.getSelectedText(0) }.getOrNull()
+            if (!sel.isNullOrEmpty()) {
+                clearContextAssociations(clearDismissed = true)
+                return
+            }
+        }
+        val tail = explicitTail ?: PinyinDecoder.extractHanTail(
+            runCatching { ic.getTextBeforeCursor(16, 0) }.getOrNull(),
+            maxChars = 4
+        )
+        if (tail.isEmpty()) {
+            if (contextAssociations.isNotEmpty() || lastContextAssocTail.isNotEmpty()) {
+                clearContextAssociations(clearDismissed = true)
+                refreshTopStrip()
+            }
+            return
+        }
+        if (tail == dismissedContextAssocTail) return
+        dismissedContextAssocTail = ""
+        if (tail == lastContextAssocTail && (contextAssociations.isNotEmpty() || contextAssocTask != null)) {
+            return
+        }
+        lastContextAssocTail = tail
+        val ticket = ++contextAssocGen
+        val extra = extraAssociationHook?.invoke(tail, 16).orEmpty()
+        contextAssocTask?.cancel(true)
+        contextAssocTask = contextAssocWorker.submit {
+            val hits = runCatching {
+                contextAssocDecoder.nextForContext(tail, ticket, extra = extra, limit = 16)
+            }.getOrDefault(emptyList())
+            main.post {
+                if (ticket != contextAssocGen || input.session.composing || !input.session.chinese ||
+                    input.session.secure || voiceVisible || drawerVisible
+                ) return@post
+                contextAssocTask = null
+                contextAssociations = hits
+                refreshTopStrip()
+            }
+        }
     }
 
     internal fun setCandidateExpanded(expanded: Boolean) {
@@ -991,15 +1116,22 @@ class MypelessIME : InputMethodService() {
 
         // Priority 3b: Chinese composing candidates
         if (!drawerVisible && keyboard.isLettersPage && session.chinese && session.composing) {
+            val rawChoices = session.allChoices
+            val displayedChoices = if (!session.stale && candidateBoostHook != null) {
+                candidateBoostHook?.invoke(session.raw, rawChoices, session.previous) ?: rawChoices
+            } else {
+                rawChoices
+            }
             keyboard.topStrip.showCandidates(
-                items = session.allChoices,
+                items = displayedChoices,
                 composing = true,
                 previewText = session.preview,
                 barOnly = input.isBarOnly && !composingActive,
                 showLeftDrawerBtn = false,
                 scrollResetKey = "zh:${session.generation}",
                 isEnglishMode = false,
-                allowExpand = true
+                allowExpand = true,
+                isStale = session.stale
             )
             return
         }
@@ -1010,18 +1142,31 @@ class MypelessIME : InputMethodService() {
             return
         }
 
-        // Priority 4: Chinese post-commit associations OR English suggestions
+        // Priority 4: Chinese post-commit OR cursor-context associations, OR English suggestions
         if (!drawerVisible && keyboard.isLettersPage) {
-            if (session.chinese && session.allChoices.isNotEmpty()) {
+            val assocItems = when {
+                session.chinese && session.allChoices.isNotEmpty() -> session.allChoices
+                session.chinese && contextAssociations.isNotEmpty() -> contextAssociations
+                else -> emptyList()
+            }
+            val assocPending = session.chinese && (session.previous.isNotEmpty() || contextAssocTask != null) &&
+                dismissedContextAssocTail.isEmpty()
+            if (assocItems.isNotEmpty() || assocPending) {
+                val resetKey = if (session.allChoices.isNotEmpty()) {
+                    "assoc:${session.generation}"
+                } else {
+                    "ctx:$contextAssocGen:$lastContextAssocTail"
+                }
                 keyboard.topStrip.showCandidates(
-                    items = session.allChoices,
+                    items = assocItems,
                     composing = false,
                     previewText = "",
                     barOnly = false,
                     showLeftDrawerBtn = true,
-                    scrollResetKey = "assoc:${session.generation}",
+                    scrollResetKey = resetKey,
                     isEnglishMode = false,
-                    allowExpand = true
+                    allowExpand = false,
+                    isStale = assocItems.isEmpty()
                 )
                 return
             }

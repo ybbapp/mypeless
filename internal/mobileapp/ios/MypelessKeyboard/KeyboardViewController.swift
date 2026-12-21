@@ -188,11 +188,16 @@ private actor PinyinWorker {
         }
     }
 
-    func query(_ session: PinyinSession, limit: Int) throws -> [PinyinCandidate] {
+    func query(_ session: PinyinSession, limit: Int, extraAssociations: [String] = []) throws -> [PinyinCandidate] {
         try Task.checkCancellation()
         let decoder = PinyinDecoder(base: base, personal: personal, english: english, assoc: assoc, domains: domains)
         if session.raw.isEmpty {
-            return session.previous.isEmpty ? [] : try decoder.next(session.previous, generation: session.generation)
+            return session.previous.isEmpty ? [] : try decoder.nextForContext(
+                session.previous,
+                generation: session.generation,
+                extra: extraAssociations,
+                limit: 16
+            )
         }
         let decoded = try decoder.decode(session.raw, previous: session.previous, generation: session.generation, limit: limit)
         return lexicon.mergeChineseCandidates(
@@ -394,12 +399,18 @@ final class KeyboardViewController: UIInputViewController {
     private var heights: [NSLayoutConstraint] = []
     private var previewWidth: CGFloat = 0
 
+    // Zero-conflict integration hooks for external personal lexicon / local learning units.
+    var onCandidateBoost: ((_ raw: String, _ candidates: [PinyinCandidate], _ previous: String) -> [PinyinCandidate])?
+    var onExtraAssociations: ((_ contextTail: String, _ limit: Int) -> [String])?
+    var onWordCommitted: ((_ text: String, _ keys: String, _ previous: String) -> Void)?
+
     // IME state
     private let worker = PinyinWorker()
     private let packLoader = ExternalPackLoader()
     private let storeQueue = DispatchQueue(label: "mypeless.ime.store", qos: .utility, target: .global(qos: .utility))
     private var lexiconStore = SupplementaryLexicon.empty
     private var session = PinyinSession()
+    private var dismissedAssocTail: String?
     private var decoding: Task<Void, Never>?
     private var expansionTask: Task<Void, Never>?
     private var packRefreshTask: Task<Void, Never>?
@@ -772,7 +783,7 @@ final class KeyboardViewController: UIInputViewController {
         // Shield initial slide-up transition from spurious host selectionDidChange wiping first keystroke.
         selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.12
 
-        if session.enabled && !session.previous.isEmpty { decode() }
+        syncContextAssociation(allowDuringSelfEdit: true)
         choice = nil
         hosts = []
         host = nil
@@ -799,6 +810,7 @@ final class KeyboardViewController: UIInputViewController {
                 grid.show(session)
                 syncTopStripMode()
             }
+            syncContextAssociation(allowDuringSelfEdit: true)
             grid.refresh()
             receive()
         } else {
@@ -1171,7 +1183,7 @@ final class KeyboardViewController: UIInputViewController {
                 return
             }
             if !markedTextActive || lastMarkedText != preedit {
-                selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.22
+                selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.35
                 let cursor = (preedit as NSString).length
                 textDocumentProxy.setMarkedText(preedit, selectedRange: NSRange(location: cursor, length: 0))
                 markedTextActive = true
@@ -1191,7 +1203,7 @@ final class KeyboardViewController: UIInputViewController {
         markedTextActive = false
         lastMarkedText = ""
         guard sameDocument else { return }
-        selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.22
+        selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.35
         textDocumentProxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
         textDocumentProxy.unmarkText()
         if commit && !text.isEmpty {
@@ -1236,6 +1248,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         if candidateExpanded { setCandidateExpanded(false, animated: false) }
         _ = session.send(.reset)
+        dismissedAssocTail = nil
         session.setSecure(secure)
         applyFieldProfile(forceReset: newField)
         rememberDocument()
@@ -1267,9 +1280,10 @@ final class KeyboardViewController: UIInputViewController {
             activeDecodeID += 1
         }
         let current = session, revision = edit, shared = hasFullAccess, decodeID = activeDecodeID
+        let extraAssoc = current.raw.isEmpty ? (onExtraAssociations?(current.previous, 16) ?? []) : []
         let priority: TaskPriority = isExpansion ? .utility : .userInitiated
         let task = Task(priority: priority) { [weak self, worker] in
-            let values = (try? await worker.query(current, limit: limit)) ?? []
+            var values = (try? await worker.query(current, limit: limit, extraAssociations: extraAssoc)) ?? []
             guard let self else { return }
             if !isExpansion && self.activeDecodeID == decodeID {
                 self.decoding = nil
@@ -1282,6 +1296,9 @@ final class KeyboardViewController: UIInputViewController {
                 self.expandedFetched = true
             }
             guard self.sameDocument, self.hasFullAccess == shared else { self.resetTyping(); return }
+            if !current.raw.isEmpty, let boost = self.onCandidateBoost {
+                values = boost(current.raw, values, current.previous)
+            }
             self.session.receive(values, generation: current.generation)
             self.topStrip.candidateBar.show(self.session, limit: self.lastLimitHit, expanded: self.candidateExpanded)
             if self.candidateExpanded {
@@ -1336,6 +1353,10 @@ final class KeyboardViewController: UIInputViewController {
         let token = session.generation
         let wasComposing = session.composing
         let actions = session.send(event)
+        if let committed = session.lastCommit {
+            dismissedAssocTail = nil
+            onWordCommitted?(committed.text, committed.keys, committed.previous)
+        }
         var mutatedProxy = false
         for action in actions {
             switch action {
@@ -1343,13 +1364,14 @@ final class KeyboardViewController: UIInputViewController {
                 if markedTextActive {
                     clearMarkedText(commit: false)
                 }
-                selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.22
+                selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.35
                 textDocumentProxy.insertText(text)
                 mutatedProxy = true
             case .delete:
                 if markedTextActive {
                     clearMarkedText(commit: false)
                 }
+                selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.35
                 textDocumentProxy.deleteBackward()
                 mutatedProxy = true
             case .limit: break
@@ -1357,7 +1379,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         syncMarkedText()
         if mutatedProxy {
-            selfEditUntil = max(selfEditUntil, ProcessInfo.processInfo.systemUptime + 0.22)
+            selfEditUntil = max(selfEditUntil, ProcessInfo.processInfo.systemUptime + 0.35)
         }
         rememberDocument()
         lastLimitHit = actions.contains(.limit)
@@ -1377,9 +1399,15 @@ final class KeyboardViewController: UIInputViewController {
             cancelDecodeWatchdog()
             expansionTask?.cancel(); expansionTask = nil
             expandedFetched = false
-            if !wasComposing && session.composing { edit += 1 }
+            if !wasComposing && session.composing {
+                dismissedAssocTail = nil
+                edit += 1
+            }
             if session.enabled && (session.composing || !session.previous.isEmpty) {
                 decode(limit: candidateExpanded ? 100 : 64, isExpansion: false)
+            } else if session.enabled && !session.composing && event == .delete {
+                // After backspacing idle text, re-evaluate cursor context associations.
+                syncContextAssociation(allowDuringSelfEdit: true)
             }
         }
         grid.show(session)
@@ -1398,6 +1426,52 @@ final class KeyboardViewController: UIInputViewController {
         syncTopStripMode()
     }
 
+    // Reads trailing Han context before cursor (up to 4 chars) to surface contextual associations
+    // when the user repositions the cursor behind an existing Chinese word or finishes editing.
+    private func syncContextAssociation(allowDuringSelfEdit: Bool = false) {
+        guard visible, session.enabled, !session.composing, !secure, !showingVoice, !drawerOpen, !grid.isTrackpadActive else {
+            return
+        }
+        if textDocumentProxy.selectedText?.isEmpty == false {
+            dismissedAssocTail = nil
+            if !session.previous.isEmpty || !session.candidates.isEmpty {
+                if session.setContextPrevious("") {
+                    decoding?.cancel(); decoding = nil
+                    topStrip.candidateBar.show(session, limit: false, expanded: false)
+                }
+            }
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        if !allowDuringSelfEdit && now <= selfEditUntil && !session.previous.isEmpty {
+            // Host documentContextBeforeInput can lag briefly behind our own insertText; keep fresh post-commit seed.
+            return
+        }
+        let tail = ContextAssociationSpec.extractHanTail(from: textDocumentProxy.documentContextBeforeInput, maxChars: 4)
+        if tail.isEmpty {
+            dismissedAssocTail = nil
+            if !session.previous.isEmpty || !session.candidates.isEmpty {
+                if session.setContextPrevious("") {
+                    decoding?.cancel(); decoding = nil
+                    topStrip.candidateBar.show(session, limit: false, expanded: false)
+                    syncTopStripMode()
+                }
+            }
+            return
+        }
+        if tail == dismissedAssocTail {
+            return
+        }
+        dismissedAssocTail = nil
+        if session.previous == tail && (!session.candidates.isEmpty || decoding != nil) {
+            return
+        }
+        if session.setContextPrevious(tail) {
+            decode(limit: 16, isExpansion: false)
+            syncTopStripMode()
+        }
+    }
+
     private func refreshTyping(isSelectionOnly: Bool) {
         guard visible else { return }
         // Ignore selectionDidChange while spacebar trackpad is moving cursor!
@@ -1408,17 +1482,29 @@ final class KeyboardViewController: UIInputViewController {
         if !sameDocument {
             if showingVoice { reject() }
             resetTyping(newField: true, clearProxyMarkedText: false)
+            syncContextAssociation(allowDuringSelfEdit: true)
             scheduleDeferredClipboardProbe(appearGeneration: appearGeneration)
         } else if latestProfile != fieldProfile && !session.composing && queued.isEmpty {
             if showingVoice { reject() }
             resetTyping(newField: true, clearProxyMarkedText: false)
+            syncContextAssociation(allowDuringSelfEdit: true)
             scheduleDeferredClipboardProbe(appearGeneration: appearGeneration)
-        } else if now > selfEditUntil && (session.composing || !session.previous.isEmpty || candidateExpanded || markedTextActive) {
-            // External tap / cursor reposition in the host field.
-            // Host app has usually already unmarked the text; only reset local state without deleting host text.
-            resetTyping(newField: false, clearProxyMarkedText: false)
+        } else if now > selfEditUntil && (session.composing || candidateExpanded || markedTextActive) {
+            // Distinguish genuine external tap/cursor move from delayed host selectionDidChange
+            // callbacks: if the text before cursor still ends with our active marked text and
+            // nothing is selected, preserve composing & partial-pick state!
+            let hasSelection = textDocumentProxy.selectedText?.isEmpty == false
+            let before = textDocumentProxy.documentContextBeforeInput ?? ""
+            let stillOnMarkedText = session.composing && markedTextActive && !lastMarkedText.isEmpty &&
+                !hasSelection && before.hasSuffix(lastMarkedText)
+            if !stillOnMarkedText {
+                resetTyping(newField: false, clearProxyMarkedText: false)
+            }
         }
         guard phase == .idle, !showingVoice else { return }
+        if !session.composing && queued.isEmpty {
+            syncContextAssociation(allowDuringSelfEdit: false)
+        }
         if initialClipboardProbeArmed && now > selfEditUntil && !session.composing && queued.isEmpty && !secure && hasFullAccess {
             let count = UIPasteboard.general.changeCount
             if count != lastProbedClipCount && count != lastDismissedClipCount {
@@ -1550,6 +1636,7 @@ final class KeyboardViewController: UIInputViewController {
             if drawerOpen { setDrawerOpen(false) }
         } else {
             rememberDocument()
+            syncContextAssociation(allowDuringSelfEdit: true)
             updateEnglishSuggestions()
             updatePolish()
         }
@@ -1594,7 +1681,7 @@ final class KeyboardViewController: UIInputViewController {
             topStrip.setMode(.composing)
             return
         }
-        if session.enabled && !session.displayCandidates.isEmpty && !drawerOpen {
+        if session.enabled && (!session.displayCandidates.isEmpty || (decoding != nil && !session.previous.isEmpty)) && !drawerOpen {
             topStrip.setMode(.association)
             return
         }
@@ -1638,6 +1725,9 @@ final class KeyboardViewController: UIInputViewController {
 
     private func returnToIdleToolbar() {
         if session.composing { return }
+        let currentTail = ContextAssociationSpec.extractHanTail(from: textDocumentProxy.documentContextBeforeInput, maxChars: 4)
+        dismissedAssocTail = currentTail.isEmpty ? nil : currentTail
+        decoding?.cancel(); decoding = nil
         _ = session.send(.reset)
         topStrip.candidateBar.show(session, limit: false, expanded: false)
         topStrip.englishSuggestions.cancel()
