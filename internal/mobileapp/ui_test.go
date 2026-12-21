@@ -1046,3 +1046,79 @@ func TestLANDiscoveryUIAndScreenshots(t *testing.T) {
 	saveShot(guideShot, "06-light-390x844-guide.png")
 	guideShot.remote.stopLANDiscovery()
 }
+
+func TestKeyboardSettingsDeepLink(t *testing.T) {
+	for raw, want := range map[string]string{
+		"mypeless-remote://keyboard-settings":            "keyboard-settings",
+		"mypeless-remote-beta://keyboard-settings":       "keyboard-settings",
+		"mypeless-remote://settings":                     "keyboard-settings",
+		"mypeless-remote-beta://settings":                "keyboard-settings",
+		"mypeless-remote://keyboard-settings/":           "keyboard-settings",
+		"mypeless-remote://keyboard-settings?source=ime": "keyboard-settings",
+		"mypeless-remote://dictate":                      "dictate",
+		"mypeless-remote://confirm-dictation":            "confirm-dictation",
+		"mypeless-remote://pair#" + code:                 "",
+	} {
+		if got := parseRemoteActionURL(raw); got != want {
+			t.Fatalf("parseRemoteActionURL(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	// Connected state with overlays active: deep link closes overlays and opens Settings directly.
+	var nativeCalls []string
+	view := render(t, func(remote *app) {
+		remote.hostMenuOpen = true
+		remote.blackout = true
+		remote.lan.open = true
+		remote.lan.guideHost = "Studio Mac"
+		remote.lan.nativeControl = func(string) error { return nil }
+		remote.keyboardOpen.Set(true)
+	})
+	view.remote.handleOpenURL("mypeless-remote://keyboard-settings", func(method string) {
+		nativeCalls = append(nativeCalls, method)
+	})
+	view.Frame()
+	if !view.remote.settings {
+		t.Fatal("expected settings page opened via mypeless-remote://keyboard-settings")
+	}
+	if view.remote.hostMenuOpen || view.remote.blackout || view.remote.lan.open || view.remote.lan.guideHost != "" || view.remote.keyboardOpen.Peek() {
+		t.Fatalf("expected overlays dismissed: hostMenu=%v blackout=%v lanOpen=%v guideHost=%q kbd=%v",
+			view.remote.hostMenuOpen, view.remote.blackout, view.remote.lan.open, view.remote.lan.guideHost, view.remote.keyboardOpen.Peek())
+	}
+	if view.remote.status != "" {
+		t.Fatalf("keyboard-settings must not fall through to openPairing error, got status=%q", view.remote.status)
+	}
+	if len(nativeCalls) != 0 {
+		t.Fatalf("unexpected native calls for keyboard-settings: %v", nativeCalls)
+	}
+	if !view.HasText("设置") {
+		t.Fatalf("expected Settings heading visible, got %v", view.Texts())
+	}
+	view.bounds("返回")
+
+	// Disconnected state with beta settings alias also opens Settings cleanly.
+	disconnected := render(t, func(remote *app) {
+		remote.connected = false
+		remote.recent = nil
+	})
+	disconnected.remote.handleOpenURL("mypeless-remote-beta://settings", func(method string) {
+		nativeCalls = append(nativeCalls, method)
+	})
+	disconnected.Frame()
+	if !disconnected.remote.settings || disconnected.remote.status != "" {
+		t.Fatalf("expected disconnected settings open without error: settings=%v status=%q", disconnected.remote.settings, disconnected.remote.status)
+	}
+	disconnected.bounds("返回")
+
+	// Dictation action URLs still route to native callbacks without opening Settings.
+	disconnected.remote.settings = false
+	disconnected.remote.handleOpenURL("mypeless-remote://dictate", func(method string) {
+		nativeCalls = append(nativeCalls, method)
+	})
+	disconnected.remote.handleOpenURL("mypeless-remote-beta://confirm-dictation", func(method string) {
+		nativeCalls = append(nativeCalls, method)
+	})
+	if disconnected.remote.settings || !slices.Equal(nativeCalls, []string{"observe", "confirmDictation"}) {
+		t.Fatalf("unexpected dictation routing: settings=%v calls=%v", disconnected.remote.settings, nativeCalls)
+	}
+}
