@@ -32,6 +32,69 @@ enum OneHandedMode: Int, Equatable, Sendable {
         case .right: return "单手 · 右"
         }
     }
+
+    var drawerSubtitle: String {
+        switch self {
+        case .off: return "全宽"
+        case .left: return "左手"
+        case .right: return "右手"
+        }
+    }
+}
+
+// Pure metadata for the deduplicated 2x3 Mypeless workbench drawer & top strip.
+enum DrawerCardID: String, CaseIterable, Equatable, Sendable {
+    case clipboard
+    case phrases
+    case polish
+    case oneHanded
+    case numpad
+    case hideKeyboard
+}
+
+enum HostConnectionState: Equatable, Sendable {
+    case ready
+    case discovering
+    case offline
+}
+
+enum DrawerWorkbenchSpec {
+    static let columns = 3
+    static let rows = 2
+    static let cards: [DrawerCardID] = [
+        .clipboard, .phrases, .polish,
+        .oneHanded, .numpad, .hideKeyboard
+    ]
+    static let waveformBarRatios: [CGFloat] = [0.38, 0.72, 1.0, 0.68, 0.42]
+
+    static func clipboardSubtitle(hasFullAccess: Bool, hasLink: Bool) -> String {
+        guard hasFullAccess else { return "需完全访问" }
+        return hasLink ? "含分享链接" : "点击直贴"
+    }
+
+    static func phrasesSubtitle(count: Int) -> String {
+        count > 0 ? "\(count) 条短语" : "系统文本替换"
+    }
+
+    static func numpadSubtitle(active: Bool) -> String {
+        active ? "返回字母" : "3×4 大键"
+    }
+
+    static func hostPillTitle(
+        hasFullAccess: Bool,
+        hasHosts: Bool,
+        hostName: String?,
+        state: HostConnectionState
+    ) -> String {
+        guard hasFullAccess else { return "未开启完全访问" }
+        guard hasHosts else { return "未配对电脑" }
+        let name = (hostName?.isEmpty == false) ? hostName! : "电脑"
+        switch state {
+        case .ready: return "\(name) · 在线"
+        case .discovering: return "\(name) · 连接中"
+        case .offline: return "\(name) · 离线"
+        }
+    }
 }
 
 enum KeyboardLayoutSpec {

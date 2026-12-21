@@ -12,26 +12,51 @@ enum Palette {
         UIColor { trait in rgb(trait.userInterfaceStyle == .dark ? dark : light) }
     }
 
-    static let canvas = adaptive(0xeaedf2, 0x141820)
-    static let surface = adaptive(0xffffff, 0x2a313e)
-    static let pressed = adaptive(0xdce2ec, 0x384152)
-    static let primary = adaptive(0x0f172a, 0xf2f5f9)
-    static let secondary = adaptive(0x5b667a, 0x9aa4b6)
+    // Precision Slate x Mint Wave palette (aligned with main app theme.go)
+    static let canvas = adaptive(0xeceff4, 0x0e1219)
+    static let surface = adaptive(0xffffff, 0x232b38)
+    static let pressed = adaptive(0xdce4ee, 0x313b4d)
+    static let primary = adaptive(0x0f172a, 0xf1f5f9)
+    static let secondary = adaptive(0x64748b, 0x94a3b8)
     static let border = UIColor { trait in
-        trait.userInterfaceStyle == .dark ? rgb(0xffffff).withAlphaComponent(0.09) : rgb(0x0f172a).withAlphaComponent(0.07)
+        trait.userInterfaceStyle == .dark ? rgb(0xf8fafc).withAlphaComponent(0.09) : rgb(0x0f172a).withAlphaComponent(0.08)
     }
     static let divider = UIColor { trait in
-        trait.userInterfaceStyle == .dark ? rgb(0xffffff).withAlphaComponent(0.14) : rgb(0x0f172a).withAlphaComponent(0.12)
+        trait.userInterfaceStyle == .dark ? rgb(0xf8fafc).withAlphaComponent(0.14) : rgb(0x0f172a).withAlphaComponent(0.12)
     }
     static let candidatePressed = UIColor { trait in
-        trait.userInterfaceStyle == .dark ? rgb(0xffffff).withAlphaComponent(0.16) : rgb(0x0f172a).withAlphaComponent(0.09)
+        trait.userInterfaceStyle == .dark ? rgb(0xf8fafc).withAlphaComponent(0.16) : rgb(0x0f172a).withAlphaComponent(0.09)
     }
     static let candidatePrimary = UIColor { trait in
-        trait.userInterfaceStyle == .dark ? rgb(0xffffff).withAlphaComponent(0.09) : rgb(0xffffff).withAlphaComponent(0.76)
+        trait.userInterfaceStyle == .dark ? rgb(0xf8fafc).withAlphaComponent(0.09) : rgb(0xffffff).withAlphaComponent(0.80)
     }
-    static let micFill = adaptive(0xebf9f3, 0x1c2e2b)
-    static let micPressed = adaptive(0xd4f2e5, 0x243d38)
-    static let placeholder = adaptive(0x6e7b91, 0x8e98a8)
+
+    // Mypeless Mint Wave signature tokens (Voice CTA & Teal accents)
+    static let mintSoft = adaptive(0xe4f6f1, 0x112a27)
+    static let mintSoftPressed = adaptive(0xd0efe6, 0x173a35)
+    static let mintSoftBorder = UIColor { trait in
+        trait.userInterfaceStyle == .dark ? rgb(0x2dd4bf).withAlphaComponent(0.30) : rgb(0x0d9488).withAlphaComponent(0.26)
+    }
+    static let mintIcon = adaptive(0x0f766e, 0x2dd4bf)
+    static let mintText = adaptive(0x0f766e, 0xdcfdf7)
+
+    // Mypeless Indigo signature tokens (AI Polish & Active Host switcher)
+    static let indigoSoft = adaptive(0xeaeffe, 0x1b2036)
+    static let indigoSoftPressed = adaptive(0xdce4fc, 0x252c49)
+    static let indigoSoftBorder = UIColor { trait in
+        trait.userInterfaceStyle == .dark ? rgb(0x818cf8).withAlphaComponent(0.30) : rgb(0x4f46e5).withAlphaComponent(0.24)
+    }
+    static let indigoIcon = adaptive(0x4338ca, 0xa5b4fc)
+    static let indigoAccent = adaptive(0x4f46e5, 0x818cf8)
+
+    // Precision Slate & Blue utility badge tokens
+    static let slateBadge = adaptive(0xf1f5f9, 0x181f2b)
+    static let blueSoft = adaptive(0xe8f0fe, 0x172540)
+    static let blueAccent = adaptive(0x2563eb, 0x3b82f6)
+
+    static let micFill = mintSoft
+    static let micPressed = mintSoftPressed
+    static let placeholder = adaptive(0x64748b, 0x94a3b8)
     static let warning = adaptive(0xb45309, 0xfdba74)
     static let mint = rgb(0x34d399), coral = rgb(0xfb7185), indigo = rgb(0x818cf8), amber = rgb(0xfbbf24)
 }
@@ -368,7 +393,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
 
         drawerPanel.isHidden = true
-        drawerPanel.onStartVoice = { [weak self] in self?.startVoiceFromDrawer() }
         drawerPanel.onPolish = { [weak self] in self?.polishFromDrawer() }
         drawerPanel.onPaste = { [weak self] in self?.pasteFromDrawer() }
         drawerPanel.onPickPhrase = { [weak self] text in self?.insertCommonPhrase(text) }
@@ -749,11 +773,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let x = (railFrame.width - btnSize) / 2
 
         oneHandedRestoreButton.frame = CGRect(x: x, y: topY, width: btnSize, height: btnSize)
-        oneHandedRestoreButton.layer.cornerRadius = btnSize / 2
+        oneHandedRestoreButton.layer.cornerRadius = 11
         oneHandedRestoreButton.layer.borderColor = Palette.border.resolvedColor(with: traitCollection).cgColor
 
         oneHandedFlipButton.frame = CGRect(x: x, y: topY + btnSize + gap, width: btnSize, height: btnSize)
-        oneHandedFlipButton.layer.cornerRadius = btnSize / 2
+        oneHandedFlipButton.layer.cornerRadius = 11
         oneHandedFlipButton.layer.borderColor = Palette.border.resolvedColor(with: traitCollection).cgColor
         let flipSymbol = oneHandedMode == .left ? "chevron.right" : "chevron.left"
         let cfg = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
@@ -1034,6 +1058,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                     self.lexiconStore = built
                     if self.drawerOpen {
                         self.drawerPanel.updatePhrases(built.commonPhrases(secure: self.secure))
+                        self.refreshDrawerCardState()
                     }
                     guard self.visible, !self.secure, !self.showingVoice else { return }
                     if self.session.enabled && self.session.composing {
@@ -1355,6 +1380,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                         self.clipState = next
                         self.topStrip.setClipboard(next)
                     }
+                    if self.drawerOpen {
+                        self.refreshDrawerCardState()
+                    }
                 }
             }
         }
@@ -1516,7 +1544,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         return String(text[..<end])
     }
 
-    // MARK: - Quick Utility Drawer (2x4 Grid + Hosts + Common Phrases)
+    // MARK: - Quick Utility Drawer (2x3 Workbench + Hosts + Common Phrases)
 
     private func toggleDrawer() {
         guard phase == .idle, pending == nil else { return }
@@ -1532,11 +1560,6 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         guard drawerOpen else { return }
         drawerPanel.showPage(drawerPanel.page == .hosts ? .grid : .hosts)
         refreshDrawerTopStrip()
-    }
-
-    private func startVoiceFromDrawer() {
-        setDrawerOpen(false)
-        startVoice()
     }
 
     private func toggleNumpadFromDrawer() {
@@ -1580,30 +1603,41 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         return .offline
     }
 
+    private var drawerClipboardHasLink: Bool {
+        guard hasFullAccess else { return false }
+        if cachedExtractedLink != nil { return true }
+        if clipDetectedPatterns?.contains(.webURL) == true { return true }
+        switch clipState {
+        case .linkExtract, .pureLink: return true
+        default: return false
+        }
+    }
+
     private func refreshDrawerCardState() {
         drawerPanel.updateCardState(
             oneHandedMode: oneHandedMode,
             numpadActive: grid.isNumpadPage,
-            hostDotColor: currentDotTone.color,
-            hasFullAccess: hasFullAccess
+            hasFullAccess: hasFullAccess,
+            hasClipboardLink: drawerClipboardHasLink,
+            phraseCount: lexiconStore.commonPhrases(secure: secure).count
         )
     }
 
     private func refreshDrawerTopStrip() {
         let tone = currentDotTone
-        let title: String
-        if !hasFullAccess {
-            title = "未开启完全访问"
-        } else if hosts.isEmpty {
-            title = "未配对电脑"
-        } else {
-            let name = (host ?? choice.map { hosts[$0] } ?? hosts.first)?["hostName"] as? String ?? "电脑"
-            switch tone {
-            case .ready: title = "\(name) · 已连接"
-            case .discovering: title = "\(name) · 连接中"
-            case .offline: title = "\(name) · 离线"
-            }
+        let state: HostConnectionState
+        switch tone {
+        case .ready: state = .ready
+        case .discovering: state = .discovering
+        case .offline: state = .offline
         }
+        let hostName = (host ?? choice.map { hosts[$0] } ?? hosts.first)?["hostName"] as? String
+        let title = DrawerWorkbenchSpec.hostPillTitle(
+            hasFullAccess: hasFullAccess,
+            hasHosts: !hosts.isEmpty,
+            hostName: hostName,
+            state: state
+        )
         topStrip.updateDrawerHost(
             title: title,
             dotTone: tone,

@@ -36,16 +36,22 @@ final class TopStripView: UIView {
         case pureLink(summary: String)
     }
 
-    // Airy elevated capsule/circle button used across idle and drawer top strip.
+    // Precision Squircle elevated button used across idle and drawer top strip.
     private final class ElevatedPillButton: UIButton {
         var normalFill: UIColor = Palette.surface { didSet { updateVisuals() } }
         var pressedFill: UIColor = Palette.pressed { didSet { updateVisuals() } }
+        var defaultBorderColor: UIColor = Palette.border { didSet { updateBorder() } }
         var activeBorderColor: UIColor? { didSet { updateBorder() } }
+        var squircleRadius: CGFloat = 10 {
+            didSet {
+                if oldValue != squircleRadius { setNeedsLayout() }
+            }
+        }
 
         override init(frame: CGRect) {
             super.init(frame: frame)
             layer.cornerCurve = .continuous
-            layer.shadowColor = UIColor.black.cgColor
+            layer.shadowColor = Palette.rgb(0x0f172a).cgColor
             layer.shadowOffset = CGSize(width: 0, height: 1)
             layer.shadowRadius = 2.0
             layer.borderWidth = 0.5
@@ -64,7 +70,7 @@ final class TopStripView: UIView {
 
         override func layoutSubviews() {
             super.layoutSubviews()
-            let r = min(bounds.height / 2, bounds.width / 2)
+            let r = min(squircleRadius, min(bounds.height / 2, bounds.width / 2))
             if layer.cornerRadius != r {
                 layer.cornerRadius = r
             }
@@ -80,12 +86,14 @@ final class TopStripView: UIView {
         }
 
         private func updateVisuals() {
+            let dark = traitCollection.userInterfaceStyle == .dark
             backgroundColor = isHighlighted ? pressedFill : normalFill
-            layer.shadowOpacity = traitCollection.userInterfaceStyle == .dark ? 0.28 : 0.08
+            layer.shadowColor = (dark ? UIColor.black : Palette.rgb(0x0f172a)).cgColor
+            layer.shadowOpacity = dark ? 0.30 : 0.07
         }
 
         private func updateBorder() {
-            let border = activeBorderColor ?? Palette.border
+            let border = activeBorderColor ?? defaultBorderColor
             layer.borderColor = border.resolvedColor(with: traitCollection).cgColor
         }
     }
@@ -299,7 +307,7 @@ final class TopStripView: UIView {
             let capX = leftBound + max(0, (maxW - desiredW) / 2)
 
             frame = CGRect(x: capX, y: capY, width: desiredW, height: capH)
-            layer.cornerRadius = capH / 2
+            layer.cornerRadius = compact ? 9.5 : 11
 
             let mainW = max(0, desiredW - closeW - hairline - secondaryChromeW)
             primaryButton.frame = CGRect(x: 0, y: 0, width: mainW, height: capH)
@@ -367,8 +375,10 @@ final class TopStripView: UIView {
     private let drawerHostIcon = UIImageView()
     private let drawerHostLabel = UILabel()
     private let drawerHostDot = UIView()
+    private let drawerHostChevron = UIImageView()
     private let drawerSettingsButton = ElevatedPillButton(type: .custom)
     private let drawerSettingsIcon = UIImageView()
+    private var drawerHostsActive = false
 
     // Center capsules (sit centered inside idleContainer, mutually exclusive)
     private let clipCapsule = CenterCapsuleView()
@@ -390,7 +400,7 @@ final class TopStripView: UIView {
 
     private let bottomHairline = UIView()
     private var polishVisible = false
-    private var lastStripCompact: Bool?
+    private var lastGlyphKey: String?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -432,7 +442,6 @@ final class TopStripView: UIView {
         idleContainer.addSubview(drawerButton)
 
         drawerIconView.contentMode = .center
-        drawerIconView.tintColor = Palette.adaptive(0x059669, 0x34d399)
         drawerIconView.isUserInteractionEnabled = false
         drawerButton.addSubview(drawerIconView)
 
@@ -444,28 +453,32 @@ final class TopStripView: UIView {
         drawerButton.addSubview(statusDot)
 
         polishButton.accessibilityLabel = "AI 润色"
+        polishButton.normalFill = Palette.indigoSoft
+        polishButton.pressedFill = Palette.indigoSoftPressed
+        polishButton.defaultBorderColor = Palette.indigoSoftBorder
         polishButton.isHidden = true
         polishButton.alpha = 0
         polishButton.addAction(UIAction { [weak self] _ in self?.onPolish?() }, for: .touchUpInside)
         idleContainer.addSubview(polishButton)
 
         polishIconView.contentMode = .center
-        polishIconView.tintColor = Palette.indigo
         polishIconView.isUserInteractionEnabled = false
         polishButton.addSubview(polishIconView)
 
         voiceButton.accessibilityLabel = "开始语音输入"
+        voiceButton.normalFill = Palette.mintSoft
+        voiceButton.pressedFill = Palette.mintSoftPressed
+        voiceButton.defaultBorderColor = Palette.mintSoftBorder
         voiceButton.addAction(UIAction { [weak self] _ in self?.onStartVoice?() }, for: .touchUpInside)
         idleContainer.addSubview(voiceButton)
 
         voiceIconView.contentMode = .center
-        voiceIconView.tintColor = Palette.adaptive(0x059669, 0x34d399)
         voiceIconView.isUserInteractionEnabled = false
         voiceButton.addSubview(voiceIconView)
 
         voiceTitleLabel.text = "语音输入"
         voiceTitleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
-        voiceTitleLabel.textColor = Palette.primary
+        voiceTitleLabel.textColor = Palette.mintText
         voiceTitleLabel.isUserInteractionEnabled = false
         voiceButton.addSubview(voiceTitleLabel)
 
@@ -500,7 +513,6 @@ final class TopStripView: UIView {
         drawerContainer.addSubview(drawerCollapseButton)
 
         drawerCollapseIcon.contentMode = .center
-        drawerCollapseIcon.tintColor = Palette.primary
         drawerCollapseIcon.isUserInteractionEnabled = false
         drawerCollapseButton.addSubview(drawerCollapseIcon)
 
@@ -508,8 +520,7 @@ final class TopStripView: UIView {
         drawerHostPill.addAction(UIAction { [weak self] _ in self?.onToggleDrawerHosts?() }, for: .touchUpInside)
         drawerContainer.addSubview(drawerHostPill)
 
-        drawerHostIcon.contentMode = .scaleAspectFit
-        drawerHostIcon.tintColor = Palette.primary
+        drawerHostIcon.contentMode = .center
         drawerHostIcon.isUserInteractionEnabled = false
         drawerHostPill.addSubview(drawerHostIcon)
 
@@ -525,12 +536,15 @@ final class TopStripView: UIView {
         drawerHostDot.backgroundColor = DotTone.offline.color
         drawerHostPill.addSubview(drawerHostDot)
 
+        drawerHostChevron.contentMode = .center
+        drawerHostChevron.isUserInteractionEnabled = false
+        drawerHostPill.addSubview(drawerHostChevron)
+
         drawerSettingsButton.accessibilityLabel = "打开设置"
         drawerSettingsButton.addAction(UIAction { [weak self] _ in self?.onOpenSettings?() }, for: .touchUpInside)
         drawerContainer.addSubview(drawerSettingsButton)
 
         drawerSettingsIcon.contentMode = .center
-        drawerSettingsIcon.tintColor = Palette.primary
         drawerSettingsIcon.isUserInteractionEnabled = false
         drawerSettingsButton.addSubview(drawerSettingsIcon)
     }
@@ -539,9 +553,6 @@ final class TopStripView: UIView {
         englishContainer.isHidden = true
         addSubview(englishContainer)
 
-        let gridCfg = UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
-        englishBackButton.setImage(UIImage(systemName: "square.grid.2x2", withConfiguration: gridCfg), for: .normal)
-        englishBackButton.tintColor = Palette.secondary
         englishBackButton.accessibilityLabel = "返回工具栏"
         englishBackButton.addAction(UIAction { [weak self] _ in self?.onReturnFromSuggestions?() }, for: .touchUpInside)
         englishContainer.addSubview(englishBackButton)
@@ -595,6 +606,8 @@ final class TopStripView: UIView {
         super.traitCollectionDidChange(previous)
         if traitCollection.hasDifferentColorAppearance(comparedTo: previous) {
             statusDot.layer.borderColor = Palette.canvas.resolvedColor(with: traitCollection).cgColor
+            lastGlyphKey = nil
+            setNeedsLayout()
         }
     }
 
@@ -603,10 +616,25 @@ final class TopStripView: UIView {
     }
 
     func updateDrawerHost(title: String, dotTone: DotTone, hostsActive: Bool) {
+        let activeChanged = drawerHostsActive != hostsActive
+        drawerHostsActive = hostsActive
         drawerHostLabel.text = title
         drawerHostDot.backgroundColor = dotTone.color
-        drawerHostPill.activeBorderColor = hostsActive ? Palette.indigo.withAlphaComponent(0.65) : nil
+        drawerHostPill.activeBorderColor = hostsActive ? Palette.indigoAccent.withAlphaComponent(0.72) : nil
+        drawerHostPill.normalFill = hostsActive ? Palette.indigoSoft : Palette.surface
+        drawerHostPill.pressedFill = hostsActive ? Palette.indigoSoftPressed : Palette.pressed
         drawerHostPill.accessibilityLabel = title + "，轻点切换算力电脑"
+        if activeChanged {
+            lastGlyphKey = nil
+            let rotate = {
+                self.drawerHostChevron.transform = hostsActive ? CGAffineTransform(rotationAngle: .pi) : .identity
+            }
+            if !UIAccessibility.isReduceMotionEnabled {
+                UIView.animate(withDuration: 0.16, delay: 0, options: [.beginFromCurrentState, .curveEaseOut], animations: rotate)
+            } else {
+                rotate()
+            }
+        }
         setNeedsLayout()
     }
 
@@ -775,29 +803,29 @@ final class TopStripView: UIView {
         }
     }
 
-    private func updateSymbolsIfNeeded(compact: Bool) {
-        guard lastStripCompact != compact else { return }
-        lastStripCompact = compact
+    private func updateGlyphsIfNeeded(compact: Bool) {
+        let dark = traitCollection.userInterfaceStyle == .dark
+        let key = "\(compact ? "c" : "r")-\(dark ? "d" : "l")-\(drawerHostsActive ? "1" : "0")"
+        guard lastGlyphKey != key else { return }
+        lastGlyphKey = key
 
-        let gridCfg = UIImage.SymbolConfiguration(pointSize: compact ? 13.5 : 15.5, weight: .semibold)
-        drawerIconView.image = UIImage(systemName: "square.grid.2x2", withConfiguration: gridCfg)
+        let primary = Palette.primary.resolvedColor(with: traitCollection)
+        let secondary = Palette.secondary.resolvedColor(with: traitCollection)
+        let mintIcon = Palette.mintIcon.resolvedColor(with: traitCollection)
+        let indigoIcon = Palette.indigoIcon.resolvedColor(with: traitCollection)
 
-        let sparkleCfg = UIImage.SymbolConfiguration(pointSize: compact ? 13.5 : 15, weight: .medium)
-        polishIconView.image = UIImage(systemName: "sparkles", withConfiguration: sparkleCfg)
-
-        let micCfg = UIImage.SymbolConfiguration(pointSize: compact ? 13.5 : 15, weight: .semibold)
-        voiceIconView.image = UIImage(systemName: "mic.fill", withConfiguration: micCfg)
+        drawerIconView.image = MypelessGlyphs.brandMark(size: compact ? 18 : 21, dark: dark)
+        polishIconView.image = MypelessGlyphs.spark(size: compact ? 15 : 17, color: indigoIcon)
+        voiceIconView.image = MypelessGlyphs.waveform(size: compact ? 15 : 17, color: mintIcon)
         voiceTitleLabel.font = .systemFont(ofSize: compact ? 12 : 13.5, weight: .semibold)
 
-        let chevronCfg = UIImage.SymbolConfiguration(pointSize: compact ? 13 : 14.5, weight: .semibold)
-        drawerCollapseIcon.image = UIImage(systemName: "chevron.up", withConfiguration: chevronCfg)
-
-        let hostCfg = UIImage.SymbolConfiguration(pointSize: compact ? 12 : 13.5, weight: .medium)
-        drawerHostIcon.image = UIImage(systemName: "desktopcomputer", withConfiguration: hostCfg)
+        drawerCollapseIcon.image = MypelessGlyphs.chevronUp(size: compact ? 15 : 17, color: primary)
+        drawerHostIcon.image = MypelessGlyphs.host(size: compact ? 14 : 16, color: drawerHostsActive ? indigoIcon : primary)
         drawerHostLabel.font = .systemFont(ofSize: compact ? 12 : 13, weight: .medium)
+        drawerHostChevron.image = MypelessGlyphs.chevronDownSmall(size: compact ? 10 : 11, color: drawerHostsActive ? indigoIcon : secondary)
+        drawerSettingsIcon.image = MypelessGlyphs.settings(size: compact ? 15.5 : 17.5, color: primary)
 
-        let gearCfg = UIImage.SymbolConfiguration(pointSize: compact ? 13.5 : 15, weight: .medium)
-        drawerSettingsIcon.image = UIImage(systemName: "gearshape", withConfiguration: gearCfg)
+        englishBackButton.setImage(MypelessGlyphs.brandMark(size: compact ? 16 : 18, dark: dark), for: .normal)
     }
 
     override func layoutSubviews() {
@@ -807,7 +835,7 @@ final class TopStripView: UIView {
         guard w > 0, h > 0 else { return }
 
         let compact = h < 40
-        updateSymbolsIfNeeded(compact: compact)
+        updateGlyphsIfNeeded(compact: compact)
 
         let hairline = 1 / max(traitCollection.displayScale, 2)
         bottomHairline.frame = CGRect(x: 6, y: h - hairline, width: max(0, w - 12), height: hairline)
@@ -819,21 +847,25 @@ final class TopStripView: UIView {
         englishContainer.frame = bounds
         voiceContainer.frame = bounds
 
-        // Common floating circle metrics
+        // Common Squircle button metrics (34x34 r=10 portrait; 30x30 r=9 landscape)
         let padX: CGFloat = 10
-        let circleSize: CGFloat = compact ? min(30, h - 4) : min(34, h - 8)
-        let btnY = (h - circleSize) / 2
+        let btnSize: CGFloat = compact ? min(30, h - 4) : min(34, h - 8)
+        let btnY = (h - btnSize) / 2
+        let iconSquircleRadius: CGFloat = compact ? 9 : 10
+        let pillSquircleRadius: CGFloat = compact ? 9.5 : 11
 
         // 1. Idle & Clipboard/Autofill strip
-        drawerButton.frame = CGRect(x: padX, y: btnY, width: circleSize, height: circleSize)
+        drawerButton.squircleRadius = iconSquircleRadius
+        drawerButton.frame = CGRect(x: padX, y: btnY, width: btnSize, height: btnSize)
         drawerIconView.frame = drawerButton.bounds
         let dotSize: CGFloat = 6.5
         statusDot.layer.cornerRadius = dotSize / 2
-        statusDot.frame = CGRect(x: circleSize - dotSize + 0.5, y: -0.5, width: dotSize, height: dotSize)
+        statusDot.frame = CGRect(x: btnSize - dotSize + 1.0, y: -1.0, width: dotSize, height: dotSize)
 
         let hasCenterCapsule = !clipCapsule.isHidden || !autofillCapsule.isHidden
         let rightEdge = w - padX
-        polishButton.frame = CGRect(x: rightEdge - circleSize, y: btnY, width: circleSize, height: circleSize)
+        polishButton.squircleRadius = iconSquircleRadius
+        polishButton.frame = CGRect(x: rightEdge - btnSize, y: btnY, width: btnSize, height: btnSize)
         polishIconView.frame = polishButton.bounds
 
         let voiceRightEdge = polishVisible ? (polishButton.frame.minX - 8) : rightEdge
@@ -841,21 +873,22 @@ final class TopStripView: UIView {
         let titleText = voiceTitleLabel.text ?? "语音输入"
         let titleW = ceil((titleText as NSString).size(withAttributes: [.font: voiceTitleLabel.font as Any]).width)
         let leadPad: CGFloat = compact ? 10 : 12
-        let iconW: CGFloat = compact ? 15 : 16
+        let iconW: CGFloat = compact ? 16 : 18
         let iconGap: CGFloat = 5
         let trailPad: CGFloat = compact ? 11 : 13
         let pillNaturalW = leadPad + iconW + iconGap + titleW + trailPad
 
         let shouldBeCompact = hasCenterCapsule || maxVoiceSpace < pillNaturalW
-        let voiceW = shouldBeCompact ? circleSize : pillNaturalW
-        voiceButton.frame = CGRect(x: voiceRightEdge - voiceW, y: btnY, width: voiceW, height: circleSize)
+        let voiceW = shouldBeCompact ? btnSize : pillNaturalW
+        voiceButton.squircleRadius = shouldBeCompact ? iconSquircleRadius : pillSquircleRadius
+        voiceButton.frame = CGRect(x: voiceRightEdge - voiceW, y: btnY, width: voiceW, height: btnSize)
         if shouldBeCompact {
             voiceTitleLabel.isHidden = true
             voiceIconView.frame = voiceButton.bounds
         } else {
             voiceTitleLabel.isHidden = false
-            voiceIconView.frame = CGRect(x: leadPad, y: 0, width: iconW, height: circleSize)
-            voiceTitleLabel.frame = CGRect(x: leadPad + iconW + iconGap, y: 0, width: titleW + 2, height: circleSize)
+            voiceIconView.frame = CGRect(x: leadPad, y: 0, width: iconW, height: btnSize)
+            voiceTitleLabel.frame = CGRect(x: leadPad + iconW + iconGap, y: 0, width: titleW + 2, height: btnSize)
         }
 
         // Center capsules (clipboard or autofill) between drawerButton and compact voiceButton
@@ -868,11 +901,13 @@ final class TopStripView: UIView {
             autofillCapsule.layout(leftBound: leftBound, rightBound: rightBound, stripHeight: h, hairline: hairline)
         }
 
-        // 2. Drawer header strip: [⌃]  [💻 Host · 已连接 ●]  [⚙]
-        drawerCollapseButton.frame = CGRect(x: padX, y: btnY, width: circleSize, height: circleSize)
+        // 2. Drawer header strip: [⌃]  [💻 Host · 在线 ● ▾]  [⚙]
+        drawerCollapseButton.squircleRadius = iconSquircleRadius
+        drawerCollapseButton.frame = CGRect(x: padX, y: btnY, width: btnSize, height: btnSize)
         drawerCollapseIcon.frame = drawerCollapseButton.bounds
 
-        drawerSettingsButton.frame = CGRect(x: w - padX - circleSize, y: btnY, width: circleSize, height: circleSize)
+        drawerSettingsButton.squircleRadius = iconSquircleRadius
+        drawerSettingsButton.frame = CGRect(x: w - padX - btnSize, y: btnY, width: btnSize, height: btnSize)
         drawerSettingsIcon.frame = drawerSettingsButton.bounds
 
         let hostLeftBound = drawerCollapseButton.frame.maxX + 10
@@ -880,23 +915,30 @@ final class TopStripView: UIView {
         let hostMaxW = max(0, hostRightBound - hostLeftBound)
         if hostMaxW >= 96 {
             let hLead: CGFloat = compact ? 10 : 12
-            let hIcon: CGFloat = compact ? 14 : 15
+            let hIcon: CGFloat = compact ? 14 : 16
             let hGap: CGFloat = 6
-            let hDot: CGFloat = 7
+            let hDot: CGFloat = 6.5
             let hDotGap: CGFloat = 7
-            let hTrail: CGFloat = compact ? 10 : 12
-            let hChrome = hLead + hIcon + hGap + hDotGap + hDot + hTrail
+            let hChevGap: CGFloat = 5
+            let hChev: CGFloat = compact ? 10 : 11
+            let hTrail: CGFloat = compact ? 9 : 11
+            let hChrome = hLead + hIcon + hGap + hDotGap + hDot + hChevGap + hChev + hTrail
             let hostText = drawerHostLabel.text ?? ""
             let hostTextW = ceil((hostText as NSString).size(withAttributes: [.font: drawerHostLabel.font as Any]).width)
-            let pillW = min(hostMaxW, max(min(hostMaxW, 120), hChrome + hostTextW))
+            let pillW = min(hostMaxW, max(min(hostMaxW, 130), hChrome + hostTextW))
             let pillX = hostLeftBound + max(0, (hostMaxW - pillW) / 2)
             drawerHostPill.isHidden = false
-            drawerHostPill.frame = CGRect(x: pillX, y: btnY, width: pillW, height: circleSize)
-            drawerHostIcon.frame = CGRect(x: hLead, y: (circleSize - hIcon) / 2, width: hIcon, height: hIcon)
-            drawerHostDot.frame = CGRect(x: pillW - hTrail - hDot, y: (circleSize - hDot) / 2, width: hDot, height: hDot)
+            drawerHostPill.squircleRadius = pillSquircleRadius
+            drawerHostPill.frame = CGRect(x: pillX, y: btnY, width: pillW, height: btnSize)
+            drawerHostIcon.frame = CGRect(x: hLead, y: (btnSize - hIcon) / 2, width: hIcon, height: hIcon)
+            drawerHostChevron.bounds = CGRect(x: 0, y: 0, width: hChev, height: hChev)
+            drawerHostChevron.center = CGPoint(x: pillW - hTrail - hChev / 2, y: btnSize / 2)
+            let dotX = pillW - hTrail - hChev - hChevGap - hDot
+            drawerHostDot.frame = CGRect(x: dotX, y: (btnSize - hDot) / 2, width: hDot, height: hDot)
+            drawerHostDot.layer.cornerRadius = hDot / 2
             let lblX = hLead + hIcon + hGap
-            let lblW = max(0, drawerHostDot.frame.minX - hDotGap - lblX)
-            drawerHostLabel.frame = CGRect(x: lblX, y: 0, width: lblW, height: circleSize)
+            let lblW = max(0, dotX - hDotGap - lblX)
+            drawerHostLabel.frame = CGRect(x: lblX, y: 0, width: lblW, height: btnSize)
         } else {
             drawerHostPill.isHidden = true
         }

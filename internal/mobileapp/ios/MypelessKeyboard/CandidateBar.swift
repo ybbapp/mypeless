@@ -99,9 +99,6 @@ final class CandidateBar: UIView {
         super.init(frame: frame)
         backgroundColor = .clear
 
-        let gridCfg = UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
-        backButton.setImage(UIImage(systemName: "square.grid.2x2", withConfiguration: gridCfg), for: .normal)
-        backButton.tintColor = Palette.secondary
         backButton.accessibilityLabel = "返回工具栏"
         backButton.isHidden = true
         backButton.addAction(UIAction { [weak self] _ in self?.onBackToToolbar?() }, for: .touchUpInside)
@@ -154,9 +151,15 @@ final class CandidateBar: UIView {
         addSubview(expandButton)
 
         updateFadeColors()
+        updateBackIcon()
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    private func updateBackIcon() {
+        let dark = traitCollection.userInterfaceStyle == .dark
+        backButton.setImage(MypelessGlyphs.brandMark(size: isCompactLayout ? 16 : 18, dark: dark), for: .normal)
+    }
 
     private func updateFadeColors() {
         let bg = Palette.canvas.resolvedColor(with: traitCollection)
@@ -167,6 +170,7 @@ final class CandidateBar: UIView {
         super.didMoveToWindow()
         if window != nil {
             updateFadeColors()
+            updateBackIcon()
         }
     }
 
@@ -174,6 +178,7 @@ final class CandidateBar: UIView {
         super.traitCollectionDidChange(previous)
         if traitCollection.hasDifferentColorAppearance(comparedTo: previous) {
             updateFadeColors()
+            updateBackIcon()
         }
     }
 
@@ -297,6 +302,7 @@ final class CandidateBar: UIView {
         let compact = height < 40
         if compact != isCompactLayout {
             isCompactLayout = compact
+            updateBackIcon()
             refreshPreedit()
             rebuildChips()
         }

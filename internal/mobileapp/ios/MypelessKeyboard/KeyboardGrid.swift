@@ -43,13 +43,18 @@ private enum KeyStroke: Equatable {
 private final class KeyCellView: UIView {
     var stroke: KeyStroke = .space
     let face = UIView()
+    private let topHighlight = CALayer()
     let titleLabel = UILabel()
     let secondaryLabel = UILabel()
     let iconView = UIImageView()
     let spaceIndicator = UIView()
+    private let spaceLeftDot = UIView()
+    private let spaceCenterDash = UIView()
+    private let spaceRightDot = UIView()
 
     var fill: UIColor = .clear { didSet { updateFill() } }
     var pressedFill: UIColor = .clear { didSet { updateFill() } }
+    var isLetterCap = false { didSet { if oldValue != isLetterCap { updateSurfaceDetails() } } }
     var isPressed = false { didSet { if oldValue != isPressed { updateFill() } } }
     var isEnabledCell = true { didSet { updateFill(); alpha = isEnabledCell ? 1 : 0.45 } }
     var normalIcon: UIImage? { didSet { updateIcon() } }
@@ -67,9 +72,10 @@ private final class KeyCellView: UIView {
         face.isUserInteractionEnabled = false
         face.layer.cornerRadius = 8
         face.layer.cornerCurve = .continuous
-        face.layer.shadowColor = UIColor.black.cgColor
+        face.layer.shadowColor = Palette.rgb(0x0f172a).cgColor
         face.layer.shadowOffset = CGSize(width: 0, height: 1)
-        face.layer.shadowRadius = 0.75
+        face.layer.shadowRadius = 0.85
+        face.layer.addSublayer(topHighlight)
         addSubview(face)
 
         secondaryLabel.isUserInteractionEnabled = false
@@ -90,19 +96,25 @@ private final class KeyCellView: UIView {
         iconView.tintColor = Palette.primary
         addSubview(iconView)
 
+        // Restrained 3-segment Mypeless micro-waveform mark ("· — ·") on spacebar
         spaceIndicator.isUserInteractionEnabled = false
-        spaceIndicator.backgroundColor = Palette.secondary.withAlphaComponent(0.28)
-        spaceIndicator.layer.cornerRadius = 1.25
+        spaceIndicator.backgroundColor = .clear
         spaceIndicator.isHidden = true
+        for seg in [spaceLeftDot, spaceCenterDash, spaceRightDot] {
+            seg.isUserInteractionEnabled = false
+            seg.backgroundColor = Palette.secondary.withAlphaComponent(0.32)
+            spaceIndicator.addSubview(seg)
+        }
         addSubview(spaceIndicator)
 
-        updateShadow()
+        updateSurfaceDetails()
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
     func resetContent() {
         isPressed = false
+        isLetterCap = false
         isEnabledCell = true
         isAccessibilityElement = true
         isCompoundKey = false
@@ -139,6 +151,13 @@ private final class KeyCellView: UIView {
         face.layer.cornerRadius = radius
         face.layer.shadowPath = UIBezierPath(roundedRect: face.bounds, cornerRadius: radius).cgPath
 
+        let hairline = 1 / max(traitCollection.displayScale, 2)
+        let hlInset = max(4, radius * 0.6)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        topHighlight.frame = CGRect(x: hlInset, y: 0, width: max(0, face.bounds.width - hlInset * 2), height: hairline)
+        CATransaction.commit()
+
         if isCompoundKey {
             let f = face.frame
             let topH = floor(f.height * 0.44)
@@ -152,22 +171,29 @@ private final class KeyCellView: UIView {
         iconView.frame = face.frame
 
         if showsSpaceIndicator {
-            let barW: CGFloat = min(24, max(16, face.frame.width * 0.16))
-            let barH: CGFloat = 2.5
+            let dotSize: CGFloat = compact ? 2.2 : 2.5
+            let dashW: CGFloat = compact ? 13 : 16
+            let gap: CGFloat = compact ? 3.5 : 4.2
+            let totalW = dotSize * 2 + dashW + gap * 2
             spaceIndicator.frame = CGRect(
-                x: face.frame.midX - barW / 2,
-                y: face.frame.midY - barH / 2,
-                width: barW,
-                height: barH
+                x: face.frame.midX - totalW / 2,
+                y: face.frame.midY - dotSize / 2,
+                width: totalW,
+                height: dotSize
             )
-            spaceIndicator.layer.cornerRadius = barH / 2
+            spaceLeftDot.frame = CGRect(x: 0, y: 0, width: dotSize, height: dotSize)
+            spaceLeftDot.layer.cornerRadius = dotSize / 2
+            spaceCenterDash.frame = CGRect(x: dotSize + gap, y: 0, width: dashW, height: dotSize)
+            spaceCenterDash.layer.cornerRadius = dotSize / 2
+            spaceRightDot.frame = CGRect(x: dotSize + gap + dashW + gap, y: 0, width: dotSize, height: dotSize)
+            spaceRightDot.layer.cornerRadius = dotSize / 2
         }
     }
 
     override func traitCollectionDidChange(_ previous: UITraitCollection?) {
         super.traitCollectionDidChange(previous)
         if traitCollection.hasDifferentColorAppearance(comparedTo: previous) {
-            updateShadow()
+            updateSurfaceDetails()
         }
     }
 
@@ -195,8 +221,15 @@ private final class KeyCellView: UIView {
         }
     }
 
-    private func updateShadow() {
-        face.layer.shadowOpacity = traitCollection.userInterfaceStyle == .dark ? 0.34 : 0.14
+    private func updateSurfaceDetails() {
+        let dark = traitCollection.userInterfaceStyle == .dark
+        face.layer.shadowColor = (dark ? UIColor.black : Palette.rgb(0x0f172a)).cgColor
+        face.layer.shadowOpacity = dark ? 0.36 : 0.12
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        topHighlight.isHidden = !(dark && isLetterCap)
+        topHighlight.backgroundColor = UIColor.white.withAlphaComponent(0.11).cgColor
+        CATransaction.commit()
     }
 }
 
@@ -257,7 +290,9 @@ private final class GlobeKeyButton: UIButton {
     }
 
     private func updateShadow() {
-        face.layer.shadowOpacity = traitCollection.userInterfaceStyle == .dark ? 0.34 : 0.14
+        let dark = traitCollection.userInterfaceStyle == .dark
+        face.layer.shadowColor = (dark ? UIColor.black : Palette.rgb(0x0f172a)).cgColor
+        face.layer.shadowOpacity = dark ? 0.36 : 0.12
     }
 }
 
@@ -337,13 +372,15 @@ final class KeyboardGrid: UIView {
 
     private var proxy: UITextDocumentProxy? { controller?.textDocumentProxy }
 
-    // v3 airy palette: Light #FFFFFF keycaps + #D4D9E2 modifiers; Dark #2A313E keycaps + #1E2430 modifiers
-    private static let modifier = Palette.adaptive(0xd4d9e2, 0x1e2430)
-    private static let modifierPressed = Palette.adaptive(0xffffff, 0x2e3646)
-    private static let normal = Palette.adaptive(0xffffff, 0x2a313e)
-    private static let normalPressed = Palette.adaptive(0xdce2ec, 0x3a4354)
-    private static let action = UIColor.systemBlue
-    private static let actionPressed = Palette.adaptive(0x0060df, 0x0a74e8)
+    // Precision Slate keycap palette (aligned with main app theme.go):
+    // Light: #FFFFFF keycaps + #D8DFE9 modifiers + #2563EB return action
+    // Dark:  #232B38 keycaps (top highlight edge) + #161C27 modifiers + #3B82F6 return action
+    private static let modifier = Palette.adaptive(0xd8dfe9, 0x161c27)
+    private static let modifierPressed = Palette.adaptive(0xffffff, 0x262f3f)
+    private static let normal = Palette.adaptive(0xffffff, 0x232b38)
+    private static let normalPressed = Palette.adaptive(0xdce4ee, 0x313b4d)
+    private static let action = Palette.adaptive(0x2563eb, 0x3b82f6)
+    private static let actionPressed = Palette.adaptive(0x1d4ed8, 0x2563eb)
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -589,6 +626,7 @@ final class KeyboardGrid: UIView {
         case .type(let text):
             cell.fill = Self.normal
             cell.pressedFill = Self.normalPressed
+            cell.isLetterCap = true
             cell.titleLabel.text = text
             if page.isNumpad {
                 cell.titleLabel.font = text == "."
@@ -603,6 +641,7 @@ final class KeyboardGrid: UIView {
         case .compoundPunctuation:
             cell.fill = Self.normal
             cell.pressedFill = Self.normalPressed
+            cell.isLetterCap = true
             cell.isCompoundKey = true
             let primary = KeyboardLayoutSpec.compoundPrimary(chinese: chinese)
             let secondary = KeyboardLayoutSpec.compoundSecondary(chinese: chinese)
@@ -626,12 +665,14 @@ final class KeyboardGrid: UIView {
         case .language:
             cell.fill = Self.normal
             cell.pressedFill = Self.normalPressed
+            cell.isLetterCap = true
             cell.titleLabel.attributedText = Self.languageTitle(chinese: chinese)
             cell.accessibilityLabel = chinese ? "切换英文" : "切换中文"
             cell.isEnabledCell = !secure
         case .space:
             cell.fill = Self.normal
             cell.pressedFill = Self.normalPressed
+            cell.isLetterCap = true
             cell.titleLabel.text = nil
             cell.showsSpaceIndicator = true
             cell.accessibilityLabel = "空格"
@@ -665,6 +706,7 @@ final class KeyboardGrid: UIView {
                     cell.accessibilityLabel = shift == .locked ? "大写锁定" : "切换大小写"
                     cell.fill = shift == .off ? Self.modifier : Self.normal
                     cell.pressedFill = shift == .off ? Self.modifierPressed : Self.normalPressed
+                    cell.isLetterCap = shift != .off
                 default: break
                 }
             }

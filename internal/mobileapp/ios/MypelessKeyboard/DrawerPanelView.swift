@@ -1,6 +1,6 @@
 import UIKit
 
-// 2x4 Card Grid Drawer + inline Compute Host selector + inline UILexicon Common Phrases list.
+// Deduplicated 2x3 Wide Workbench Drawer + inline Compute Host selector + inline UILexicon Common Phrases list.
 // Fits strictly within the fixed keyboard body area (216pt portrait / 160pt landscape, zero height jump).
 final class DrawerPanelView: UIView {
     enum Page: Equatable {
@@ -17,36 +17,72 @@ final class DrawerPanelView: UIView {
         let selected: Bool
     }
 
+    private enum BadgeTone {
+        case slate
+        case teal
+        case indigo
+        case blue
+        case muted
+
+        var badgeFill: UIColor {
+            switch self {
+            case .slate: return Palette.slateBadge
+            case .teal: return Palette.mintSoft
+            case .indigo: return Palette.indigoSoft
+            case .blue: return Palette.blueSoft
+            case .muted: return Palette.slateBadge
+            }
+        }
+
+        var iconColor: UIColor {
+            switch self {
+            case .slate: return Palette.primary
+            case .teal: return Palette.mintIcon
+            case .indigo: return Palette.indigoIcon
+            case .blue: return Palette.blueAccent
+            case .muted: return Palette.secondary
+            }
+        }
+    }
+
     private final class DrawerCardButton: UIButton {
+        let iconBadge = UIView()
         let iconView = UIImageView()
         let titleLbl = UILabel()
-        let badgeDot = UIView()
+        let subtitleLbl = UILabel()
+
+        var badgeTone: BadgeTone = .slate { didSet { updateVisuals() } }
         var isAccentActive = false { didSet { updateVisuals() } }
-        var baseIconTint: UIColor = Palette.primary { didSet { updateVisuals() } }
 
         override init(frame: CGRect) {
             super.init(frame: frame)
             layer.cornerCurve = .continuous
-            layer.shadowColor = UIColor.black.cgColor
+            layer.shadowColor = Palette.rgb(0x0f172a).cgColor
             layer.shadowOffset = CGSize(width: 0, height: 1)
             layer.shadowRadius = 2.5
             layer.borderWidth = 0.5
 
-            iconView.contentMode = .scaleAspectFit
+            iconBadge.isUserInteractionEnabled = false
+            iconBadge.layer.cornerCurve = .continuous
+            addSubview(iconBadge)
+
+            iconView.contentMode = .center
             iconView.isUserInteractionEnabled = false
-            addSubview(iconView)
+            iconBadge.addSubview(iconView)
 
             titleLbl.textAlignment = .center
             titleLbl.lineBreakMode = .byTruncatingTail
             titleLbl.adjustsFontSizeToFitWidth = true
-            titleLbl.minimumScaleFactor = 0.82
+            titleLbl.minimumScaleFactor = 0.85
             titleLbl.isUserInteractionEnabled = false
             addSubview(titleLbl)
 
-            badgeDot.isUserInteractionEnabled = false
-            badgeDot.layer.cornerRadius = 3.5
-            badgeDot.isHidden = true
-            addSubview(badgeDot)
+            subtitleLbl.textAlignment = .center
+            subtitleLbl.lineBreakMode = .byTruncatingTail
+            subtitleLbl.adjustsFontSizeToFitWidth = true
+            subtitleLbl.minimumScaleFactor = 0.85
+            subtitleLbl.isUserInteractionEnabled = false
+            addSubview(subtitleLbl)
 
             updateVisuals()
         }
@@ -58,8 +94,13 @@ final class DrawerPanelView: UIView {
                 guard oldValue != isHighlighted else { return }
                 updateVisuals()
                 guard !UIAccessibility.isReduceMotionEnabled else { transform = .identity; return }
-                UIView.animate(withDuration: isHighlighted ? 0.09 : 0.18, delay: 0,
-                               options: [.beginFromCurrentState, .allowUserInteraction, .curveEaseOut]) {
+                UIView.animate(
+                    withDuration: isHighlighted ? 0.09 : 0.22,
+                    delay: 0,
+                    usingSpringWithDamping: 0.74,
+                    initialSpringVelocity: 0.2,
+                    options: [.beginFromCurrentState, .allowUserInteraction]
+                ) {
                     self.transform = self.isHighlighted ? CGAffineTransform(scaleX: 0.96, y: 0.96) : .identity
                 }
             }
@@ -69,24 +110,33 @@ final class DrawerPanelView: UIView {
             super.layoutSubviews()
             let w = bounds.width
             let h = bounds.height
-            let compact = h < 76
-            let radius: CGFloat = compact ? 11 : 14
+            let compact = h < 78
+            let radius: CGFloat = compact ? 12 : 14
             layer.cornerRadius = radius
             layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: radius).cgPath
 
-            let iconSize: CGFloat = compact ? 20 : 24
-            let gap: CGFloat = compact ? 4 : 7
-            let labelH: CGFloat = compact ? 15 : 17
-            let totalH = iconSize + gap + labelH
+            let badgeSize: CGFloat = compact ? 28 : 34
+            let badgeRadius: CGFloat = compact ? 8.5 : 10
+            iconBadge.layer.cornerRadius = badgeRadius
+
+            let titleH: CGFloat = compact ? 15 : 16
+            let subH: CGFloat = compact ? 0 : 14
+            let badgeToTitleGap: CGFloat = compact ? 5 : 6
+            let titleToSubGap: CGFloat = compact ? 0 : 2
+            let totalH = badgeSize + badgeToTitleGap + titleH + (compact ? 0 : (titleToSubGap + subH))
             let topY = max(4, floor((h - totalH) / 2))
 
-            iconView.frame = CGRect(x: (w - iconSize) / 2, y: topY, width: iconSize, height: iconSize)
-            titleLbl.font = .systemFont(ofSize: compact ? 11 : 12, weight: .medium)
-            titleLbl.frame = CGRect(x: 4, y: topY + iconSize + gap, width: max(0, w - 8), height: labelH)
+            iconBadge.frame = CGRect(x: floor((w - badgeSize) / 2), y: topY, width: badgeSize, height: badgeSize)
+            iconView.frame = iconBadge.bounds
 
-            let dotSize: CGFloat = 7
-            badgeDot.layer.cornerRadius = dotSize / 2
-            badgeDot.frame = CGRect(x: w - dotSize - 8, y: 8, width: dotSize, height: dotSize)
+            titleLbl.font = .systemFont(ofSize: compact ? 11.5 : 12.5, weight: .semibold)
+            titleLbl.frame = CGRect(x: 6, y: iconBadge.frame.maxY + badgeToTitleGap, width: max(0, w - 12), height: titleH)
+
+            subtitleLbl.isHidden = compact
+            if !compact {
+                subtitleLbl.font = .systemFont(ofSize: 10.5, weight: .regular)
+                subtitleLbl.frame = CGRect(x: 6, y: titleLbl.frame.maxY + titleToSubGap, width: max(0, w - 12), height: subH)
+            }
         }
 
         override func traitCollectionDidChange(_ previous: UITraitCollection?) {
@@ -99,15 +149,18 @@ final class DrawerPanelView: UIView {
         private func updateVisuals() {
             let dark = traitCollection.userInterfaceStyle == .dark
             backgroundColor = isHighlighted ? Palette.pressed : Palette.surface
-            layer.shadowOpacity = dark ? 0.24 : 0.06
-            let border = isAccentActive ? Palette.indigo.withAlphaComponent(0.65) : Palette.border
+            layer.shadowColor = (dark ? UIColor.black : Palette.rgb(0x0f172a)).cgColor
+            layer.shadowOpacity = dark ? 0.26 : 0.06
+            let border = isAccentActive ? Palette.blueAccent.withAlphaComponent(0.60) : Palette.border
             layer.borderColor = border.resolvedColor(with: traitCollection).cgColor
-            iconView.tintColor = isAccentActive ? Palette.indigo : baseIconTint
-            titleLbl.textColor = isAccentActive ? Palette.indigo : Palette.primary
+
+            let effectiveTone: BadgeTone = isAccentActive ? .blue : badgeTone
+            iconBadge.backgroundColor = effectiveTone.badgeFill
+            titleLbl.textColor = isAccentActive ? Palette.blueAccent : Palette.primary
+            subtitleLbl.textColor = isAccentActive ? Palette.blueAccent.withAlphaComponent(0.85) : Palette.secondary
         }
     }
 
-    var onStartVoice: (() -> Void)?
     var onPolish: (() -> Void)?
     var onPaste: (() -> Void)?
     var onPickPhrase: ((String) -> Void)?
@@ -120,19 +173,26 @@ final class DrawerPanelView: UIView {
 
     private(set) var page: Page = .grid
 
-    // Page 1: 2x4 Card Grid
+    // Page 1: 2x3 Wide Workbench Cards (zero duplicate voice/host buttons)
     private let gridContainer = UIView()
-    private let voiceCard = DrawerCardButton(type: .custom)
-    private let polishCard = DrawerCardButton(type: .custom)
     private let clipboardCard = DrawerCardButton(type: .custom)
     private let phrasesCard = DrawerCardButton(type: .custom)
-    private let hostsCard = DrawerCardButton(type: .custom)
+    private let polishCard = DrawerCardButton(type: .custom)
     private let oneHandedCard = DrawerCardButton(type: .custom)
     private let numpadCard = DrawerCardButton(type: .custom)
     private let hideCard = DrawerCardButton(type: .custom)
-    private var cards: [DrawerCardButton] {
-        [voiceCard, polishCard, clipboardCard, phrasesCard,
-         hostsCard, oneHandedCard, numpadCard, hideCard]
+
+    private var orderedCards: [DrawerCardButton] {
+        DrawerWorkbenchSpec.cards.map { id in
+            switch id {
+            case .clipboard: return clipboardCard
+            case .phrases: return phrasesCard
+            case .polish: return polishCard
+            case .oneHanded: return oneHandedCard
+            case .numpad: return numpadCard
+            case .hideKeyboard: return hideCard
+            }
+        }
     }
 
     // Sub-page shared header (Hosts & Common Phrases)
@@ -150,10 +210,16 @@ final class DrawerPanelView: UIView {
     private let phrasesEmptyLabel = UILabel()
     private var currentPhrases = [LexiconPhrase]()
 
+    // Card dynamic state
+    private var currentOneHandedMode: OneHandedMode = .off
+    private var currentNumpadActive = false
+    private var currentHasFullAccess = false
+    private var currentHasClipboardLink = false
+
     // Floating feedback toast
     private let bannerLabel = UILabel()
     private var bannerWork: DispatchWorkItem?
-    private var lastCompact: Bool?
+    private var lastIconSignature: String?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -169,36 +235,37 @@ final class DrawerPanelView: UIView {
     private func setupGrid() {
         addSubview(gridContainer)
 
-        configureCard(voiceCard, title: "语音转文字", tint: Palette.adaptive(0x059669, 0x34d399)) { [weak self] in
-            self?.onStartVoice?()
-        }
-        configureCard(polishCard, title: "AI 润色", tint: Palette.indigo) { [weak self] in
-            self?.onPolish?()
-        }
-        configureCard(clipboardCard, title: "剪贴板", tint: Palette.primary) { [weak self] in
+        configureCard(clipboardCard, title: "剪贴板", subtitle: "点击直贴", tone: .slate) { [weak self] in
             self?.onPaste?()
         }
-        configureCard(phrasesCard, title: "常用语", tint: Palette.primary) { [weak self] in
+        configureCard(phrasesCard, title: "常用语", subtitle: "系统文本替换", tone: .teal) { [weak self] in
             self?.showPage(.phrases)
         }
-        configureCard(hostsCard, title: "切换电脑", tint: Palette.primary) { [weak self] in
-            self?.showPage(.hosts)
+        configureCard(polishCard, title: "AI 润色", subtitle: "润色当前句", tone: .indigo) { [weak self] in
+            self?.onPolish?()
         }
-        configureCard(oneHandedCard, title: "单手模式", tint: Palette.primary) { [weak self] in
+        configureCard(oneHandedCard, title: "单手模式", subtitle: "全宽", tone: .slate) { [weak self] in
             self?.onCycleOneHanded?()
         }
-        configureCard(numpadCard, title: "数字键盘", tint: Palette.primary) { [weak self] in
+        configureCard(numpadCard, title: "数字键盘", subtitle: "3×4 大键", tone: .slate) { [weak self] in
             self?.onToggleNumpad?()
         }
-        configureCard(hideCard, title: "收起键盘", tint: Palette.primary) { [weak self] in
+        configureCard(hideCard, title: "收起键盘", subtitle: "隐藏键盘", tone: .slate) { [weak self] in
             self?.onDismissKeyboard?()
         }
     }
 
-    private func configureCard(_ card: DrawerCardButton, title: String, tint: UIColor, action: @escaping () -> Void) {
+    private func configureCard(
+        _ card: DrawerCardButton,
+        title: String,
+        subtitle: String,
+        tone: BadgeTone,
+        action: @escaping () -> Void
+    ) {
         card.titleLbl.text = title
-        card.accessibilityLabel = title
-        card.baseIconTint = tint
+        card.subtitleLbl.text = subtitle
+        card.badgeTone = tone
+        card.accessibilityLabel = "\(title)，\(subtitle)"
         card.addAction(UIAction { _ in action() }, for: .touchUpInside)
         gridContainer.addSubview(card)
     }
@@ -214,7 +281,7 @@ final class DrawerPanelView: UIView {
         subBackButton.tintColor = Palette.primary
         subBackButton.setTitleColor(Palette.primary, for: .normal)
         subBackButton.contentHorizontalAlignment = .leading
-        subBackButton.accessibilityLabel = "返回功能网格"
+        subBackButton.accessibilityLabel = "返回功能台"
         subBackButton.addAction(UIAction { [weak self] _ in self?.showPage(.grid) }, for: .touchUpInside)
         subContainer.addSubview(subBackButton)
 
@@ -265,25 +332,42 @@ final class DrawerPanelView: UIView {
         addSubview(bannerLabel)
     }
 
-    private func updateCardSymbols(compact: Bool, oneHandedMode: OneHandedMode) {
-        let cfg = UIImage.SymbolConfiguration(pointSize: compact ? 18 : 21, weight: .medium)
-        voiceCard.iconView.image = UIImage(systemName: "mic.fill", withConfiguration: cfg)
-        polishCard.iconView.image = UIImage(systemName: "sparkles", withConfiguration: cfg)
-        clipboardCard.iconView.image = UIImage(systemName: "doc.on.clipboard", withConfiguration: cfg)
-        phrasesCard.iconView.image = UIImage(systemName: "text.quote", withConfiguration: cfg)
-        hostsCard.iconView.image = UIImage(systemName: "desktopcomputer", withConfiguration: cfg)
-        let handSymbol: String
-        switch oneHandedMode {
-        case .left: handSymbol = "keyboard.onehanded.left"
-        case .right: handSymbol = "keyboard.onehanded.right"
-        case .off: handSymbol = "keyboard.onehanded.left"
+    override func traitCollectionDidChange(_ previous: UITraitCollection?) {
+        super.traitCollectionDidChange(previous)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previous) {
+            lastIconSignature = nil
+            setNeedsLayout()
         }
-        oneHandedCard.iconView.image = UIImage(systemName: handSymbol, withConfiguration: cfg)
-        numpadCard.iconView.image = UIImage(systemName: "number.square", withConfiguration: cfg)
-        hideCard.iconView.image = UIImage(systemName: "keyboard.chevron.compact.down", withConfiguration: cfg)
     }
 
-    private var currentOneHandedMode: OneHandedMode = .off
+    private func updateCardGlyphsIfNeeded(compact: Bool) {
+        let dark = traitCollection.userInterfaceStyle == .dark
+        let sig = "\(compact ? "c" : "r")-\(dark ? "d" : "l")-\(currentOneHandedMode.rawValue)-\(currentNumpadActive ? 1 : 0)-\(currentHasFullAccess ? 1 : 0)-\(currentHasClipboardLink ? 1 : 0)"
+        guard lastIconSignature != sig else { return }
+        lastIconSignature = sig
+
+        let iconSize: CGFloat = compact ? 16 : 19
+        let clipTone: BadgeTone = !currentHasFullAccess ? .muted : (currentHasClipboardLink ? .indigo : .slate)
+        let clipColor = clipTone.iconColor.resolvedColor(with: traitCollection)
+        let tealColor = BadgeTone.teal.iconColor.resolvedColor(with: traitCollection)
+        let indigoColor = BadgeTone.indigo.iconColor.resolvedColor(with: traitCollection)
+        let slateColor = BadgeTone.slate.iconColor.resolvedColor(with: traitCollection)
+        let blueColor = BadgeTone.blue.iconColor.resolvedColor(with: traitCollection)
+
+        clipboardCard.iconView.image = MypelessGlyphs.clipboard(size: iconSize, color: clipColor, hasLink: currentHasClipboardLink)
+        phrasesCard.iconView.image = MypelessGlyphs.phrases(size: iconSize, color: tealColor)
+        polishCard.iconView.image = MypelessGlyphs.spark(size: iconSize, color: indigoColor)
+        oneHandedCard.iconView.image = MypelessGlyphs.oneHanded(
+            size: iconSize,
+            color: currentOneHandedMode != .off ? blueColor : slateColor,
+            mode: currentOneHandedMode
+        )
+        numpadCard.iconView.image = MypelessGlyphs.numpad(
+            size: iconSize,
+            color: currentNumpadActive ? blueColor : slateColor
+        )
+        hideCard.iconView.image = MypelessGlyphs.hideKeyboard(size: iconSize, color: slateColor)
+    }
 
     func showPage(_ next: Page, notify: Bool = true) {
         let changed = page != next
@@ -309,25 +393,38 @@ final class DrawerPanelView: UIView {
     func updateCardState(
         oneHandedMode: OneHandedMode,
         numpadActive: Bool,
-        hostDotColor: UIColor,
-        hasFullAccess: Bool
+        hasFullAccess: Bool,
+        hasClipboardLink: Bool,
+        phraseCount: Int
     ) {
         currentOneHandedMode = oneHandedMode
-        oneHandedCard.titleLbl.text = oneHandedMode.shortLabel
-        oneHandedCard.accessibilityLabel = oneHandedMode.shortLabel
+        currentNumpadActive = numpadActive
+        currentHasFullAccess = hasFullAccess
+        currentHasClipboardLink = hasClipboardLink
+
+        let clipSub = DrawerWorkbenchSpec.clipboardSubtitle(hasFullAccess: hasFullAccess, hasLink: hasClipboardLink)
+        clipboardCard.subtitleLbl.text = clipSub
+        clipboardCard.badgeTone = !hasFullAccess ? .muted : (hasClipboardLink ? .indigo : .slate)
+        clipboardCard.accessibilityLabel = "剪贴板，\(clipSub)"
+
+        let phraseSub = DrawerWorkbenchSpec.phrasesSubtitle(count: phraseCount)
+        phrasesCard.subtitleLbl.text = phraseSub
+        phrasesCard.accessibilityLabel = "常用语，\(phraseSub)"
+
+        let oneHandSub = oneHandedMode.drawerSubtitle
+        oneHandedCard.titleLbl.text = "单手模式"
+        oneHandedCard.subtitleLbl.text = oneHandSub
         oneHandedCard.isAccentActive = oneHandedMode != .off
+        oneHandedCard.accessibilityLabel = "单手模式，\(oneHandSub)"
 
+        let numpadSub = DrawerWorkbenchSpec.numpadSubtitle(active: numpadActive)
+        numpadCard.titleLbl.text = "数字键盘"
+        numpadCard.subtitleLbl.text = numpadSub
         numpadCard.isAccentActive = numpadActive
-        numpadCard.titleLbl.text = numpadActive ? "字母键盘" : "数字键盘"
-        numpadCard.accessibilityLabel = numpadActive ? "切换字母键盘" : "切换数字键盘"
+        numpadCard.accessibilityLabel = "数字键盘，\(numpadSub)"
 
-        hostsCard.badgeDot.backgroundColor = hostDotColor
-        hostsCard.badgeDot.isHidden = false
-
-        clipboardCard.baseIconTint = hasFullAccess ? Palette.primary : Palette.secondary
-
-        let compact = bounds.height > 0 && bounds.height < 185
-        updateCardSymbols(compact: compact, oneHandedMode: oneHandedMode)
+        lastIconSignature = nil
+        setNeedsLayout()
     }
 
     func showBanner(_ message: String) {
@@ -412,7 +509,7 @@ final class DrawerPanelView: UIView {
             let check = UIImageView(image: UIImage(systemName: "checkmark",
                                                    withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .bold)))
             check.tag = 9005
-            check.tintColor = Palette.rgb(0x059669)
+            check.tintColor = Palette.mintIcon
             check.alpha = row.selected ? 1 : 0
             check.contentMode = .scaleAspectFit
             check.isUserInteractionEnabled = false
@@ -431,6 +528,10 @@ final class DrawerPanelView: UIView {
 
     func updatePhrases(_ phrases: [LexiconPhrase]) {
         currentPhrases = phrases
+        let phraseSub = DrawerWorkbenchSpec.phrasesSubtitle(count: phrases.count)
+        phrasesCard.subtitleLbl.text = phraseSub
+        phrasesCard.accessibilityLabel = "常用语，\(phraseSub)"
+
         phraseRows.forEach { $0.removeFromSuperview() }
         phraseRows.removeAll()
         if page == .phrases {
@@ -494,26 +595,25 @@ final class DrawerPanelView: UIView {
         guard w > 0, h > 0 else { return }
 
         let compact = h < 185
-        if lastCompact != compact {
-            lastCompact = compact
-            updateCardSymbols(compact: compact, oneHandedMode: currentOneHandedMode)
-        }
+        updateCardGlyphsIfNeeded(compact: compact)
 
         gridContainer.frame = bounds
         subContainer.frame = bounds
 
-        // 1. 2x4 Card Grid layout
+        // 1. 2x3 Wide Workbench Card Grid layout
+        let cols = DrawerWorkbenchSpec.columns
+        let rows = DrawerWorkbenchSpec.rows
         let padX: CGFloat = 10
         let padTop: CGFloat = compact ? 4 : 6
         let padBottom: CGFloat = compact ? 6 : 8
-        let gapX: CGFloat = compact ? 7 : 8
+        let gapX: CGFloat = compact ? 8 : 9
         let gapY: CGFloat = compact ? 6 : 8
-        let cardW = max(20, (w - padX * 2 - gapX * 3) / 4)
-        let cardH = max(24, (h - padTop - padBottom - gapY) / 2)
+        let cardW = max(24, (w - padX * 2 - gapX * CGFloat(cols - 1)) / CGFloat(cols))
+        let cardH = max(28, (h - padTop - padBottom - gapY * CGFloat(rows - 1)) / CGFloat(rows))
 
-        for (i, card) in cards.enumerated() {
-            let row = i / 4
-            let col = i % 4
+        for (i, card) in orderedCards.enumerated() {
+            let row = i / cols
+            let col = i % cols
             let x = padX + CGFloat(col) * (cardW + gapX)
             let y = padTop + CGFloat(row) * (cardH + gapY)
             card.frame = CGRect(x: x, y: y, width: cardW, height: cardH)

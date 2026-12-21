@@ -1184,5 +1184,29 @@ do {
 
     let narrowFrames = KeyboardLayoutSpec.oneHandedFrames(containerWidth: 320, containerHeight: 216, mode: .right, isCompactHeight: false)
     check(narrowFrames.grid.width == 320 && narrowFrames.rail == nil)
+
+    // 12.6 Deduplicated 2x3 Mypeless workbench drawer & waveform glyph specs
+    check(DrawerWorkbenchSpec.columns == 3 && DrawerWorkbenchSpec.rows == 2)
+    check(DrawerWorkbenchSpec.cards.count == DrawerWorkbenchSpec.columns * DrawerWorkbenchSpec.rows)
+    check(Set(DrawerWorkbenchSpec.cards).count == 6)
+    check(DrawerWorkbenchSpec.cards == [.clipboard, .phrases, .polish, .oneHanded, .numpad, .hideKeyboard])
+    check(DrawerWorkbenchSpec.waveformBarRatios == [0.38, 0.72, 1.0, 0.68, 0.42])
+
+    check(DrawerWorkbenchSpec.clipboardSubtitle(hasFullAccess: false, hasLink: true) == "需完全访问")
+    check(DrawerWorkbenchSpec.clipboardSubtitle(hasFullAccess: true, hasLink: true) == "含分享链接")
+    check(DrawerWorkbenchSpec.clipboardSubtitle(hasFullAccess: true, hasLink: false) == "点击直贴")
+    check(DrawerWorkbenchSpec.phrasesSubtitle(count: 0) == "系统文本替换")
+    check(DrawerWorkbenchSpec.phrasesSubtitle(count: 12) == "12 条短语")
+    check(OneHandedMode.off.drawerSubtitle == "全宽")
+    check(OneHandedMode.left.drawerSubtitle == "左手")
+    check(OneHandedMode.right.drawerSubtitle == "右手")
+    check(DrawerWorkbenchSpec.numpadSubtitle(active: false) == "3×4 大键")
+    check(DrawerWorkbenchSpec.numpadSubtitle(active: true) == "返回字母")
+
+    check(DrawerWorkbenchSpec.hostPillTitle(hasFullAccess: false, hasHosts: true, hostName: "Mac", state: .ready) == "未开启完全访问")
+    check(DrawerWorkbenchSpec.hostPillTitle(hasFullAccess: true, hasHosts: false, hostName: nil, state: .offline) == "未配对电脑")
+    check(DrawerWorkbenchSpec.hostPillTitle(hasFullAccess: true, hasHosts: true, hostName: "Mac Studio", state: .ready) == "Mac Studio · 在线")
+    check(DrawerWorkbenchSpec.hostPillTitle(hasFullAccess: true, hasHosts: true, hostName: "Mac Studio", state: .discovering) == "Mac Studio · 连接中")
+    check(DrawerWorkbenchSpec.hostPillTitle(hasFullAccess: true, hasHosts: true, hostName: nil, state: .offline) == "电脑 · 离线")
 }
 print("KeyboardLayoutSpec v3 tests passed")
