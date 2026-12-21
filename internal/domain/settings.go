@@ -185,15 +185,18 @@ func (c LLMConfig) Clone() LLMConfig {
 func (c LLMConfig) CanonicalKey() string {
 	provider := strings.ToLower(strings.TrimSpace(c.Provider))
 	baseURL := ""
-	if !c.IsCodex() {
-		baseURL = strings.TrimRight(strings.ToLower(strings.TrimSpace(c.BaseURL)), "/")
-	}
 	model := strings.TrimSpace(c.Model)
-	if model == "" {
-		model = strings.TrimSpace(c.CachedModel)
-	}
-	if c.IsCodex() && strings.EqualFold(model, string(LLMCodex)) {
-		model = ""
+	if c.IsCodex() {
+		// For Codex, an empty Model (or placeholder "codex") always means
+		// smart auto-selection rather than a previously cached model ID.
+		if strings.EqualFold(model, string(LLMCodex)) {
+			model = ""
+		}
+	} else {
+		baseURL = strings.TrimRight(strings.ToLower(strings.TrimSpace(c.BaseURL)), "/")
+		if model == "" {
+			model = strings.TrimSpace(c.CachedModel)
+		}
 	}
 	return provider + "|" + baseURL + "|" + strings.ToLower(model)
 }

@@ -1,11 +1,14 @@
 package ui
 
 import (
+	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	mygoui "github.com/egoist/mygo/ui"
+	"github.com/ybbapp/mypeless/internal/codexrpc"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 )
@@ -42,6 +45,21 @@ func (c *cooldownFakeController) ClearAllModelCooldowns() {
 	c.cooldowns = nil
 }
 
+func sampleFallbackCodexCatalog() codexrpc.ModelCatalog {
+	return codexrpc.ModelCatalog{
+		Models: []codexrpc.ModelOption{
+			{ID: "gpt-6-luna", DisplayName: "GPT-6 Luna", SupportedEfforts: []string{"none", "low", "medium"}, DefaultReasoningEffort: "low"},
+			{ID: "gpt-5.4", DisplayName: "GPT-5.4", SupportedEfforts: []string{"none", "low", "medium", "high"}, DefaultReasoningEffort: "low"},
+			{ID: "gpt-5.4-mini", DisplayName: "GPT-5.4 Mini", SupportedEfforts: []string{"low", "medium", "high"}, DefaultReasoningEffort: "medium"},
+			{ID: "gpt-5.3-codex", DisplayName: "GPT-5.3 Codex", SupportedEfforts: []string{"low", "medium", "high"}, DefaultReasoningEffort: "medium"},
+		},
+		SelectedModel:       "gpt-6-luna",
+		SelectedDisplayName: "GPT-6 Luna",
+		SelectedEffort:      "none",
+		AutoSelected:        true,
+	}
+}
+
 func TestSettingsFallbackAddReorderRemoveAndSave(t *testing.T) {
 	ctrl := newFakeController(true)
 	ctrl.snap.Settings.Language = domain.LanguageChinese
@@ -58,6 +76,7 @@ func TestSettingsFallbackAddReorderRemoveAndSave(t *testing.T) {
 
 	opts := newTestOptions(ctrl, PagePolish, nil)
 	opts.CodexAvailable = func() bool { return true }
+	opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) { return sampleFallbackCodexCatalog(), nil }
 	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 960)
 	waitFor(t, view, "fallback section ready", func() bool {
 		return view.HasText("备选模型与故障切换") && view.HasText("+ 添加备选模型")
@@ -100,6 +119,205 @@ func TestSettingsFallbackAddReorderRemoveAndSave(t *testing.T) {
 	waitFor(t, view, "fallback removed and saved", func() bool {
 		llmCfg := ctrl.Snapshot().Settings.LLM
 		return len(llmCfg.Fallbacks) == 1 && llmCfg.Fallbacks[0].Provider == "deepseek"
+	})
+
+	assertNoReactiveBugs(t, view)
+}
+
+func TestSettingsFallbackCodexIndependentModelAndEffort(t *testing.T) {
+	var catalogProbes atomic.Int32
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	ctrl.snap.Settings.Theme = domain.ThemeLight
+	ctrl.snap.Settings.AutoPolish = true
+	ctrl.snap.Settings.LLM = domain.LLMConfig{
+		Provider:      "openai",
+		BaseURL:       "https://api.openai.com/v1",
+		Model:         "gpt-4.1-mini",
+		CredentialKey: "llm.api_key",
+	}
+	ctrl.secrets["llm.api_key"] = []byte("sk-primary")
+
+	opts := newTestOptions(ctrl, PagePolish, nil)
+	opts.CodexAvailable = func() bool { return true }
+	opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) {
+		catalogProbes.Add(1)
+		return sampleFallbackCodexCatalog(), nil
+	}
+	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 960)
+	waitFor(t, view, "third-party primary ready", func() bool {
+		return view.HasText("备选模型与故障切换") && view.HasText("+ 添加备选模型")
+	})
+
+	// Add fallback #2 and switch its provider to Codex even though primary is OpenAI.
+	syncClick(t, view, "+ 添加备选模型")
+	waitFor(t, view, "fallback #2 added", func() bool { return view.HasText("#2") })
+	syncClick(t, view, "备选 #2 服务商")
+	syncClick(t, view, "Codex")
+
+	// Codex catalog must be probed automatically and model/effort selects shown.
+	waitFor(t, view, "codex fallback model dropdown populated", func() bool {
+		return catalogProbes.Load() >= 1 &&
+			view.HasText("自动推荐（GPT-6 Luna）") &&
+			view.HasText("思考强度") &&
+			!view.HasText("自动选用本机 Codex 模型，无需 API 密钥。")
+	})
+
+	// Pick an explicit Codex model and reasoning effort independently.
+	syncClick(t, view, "备选 #2 模型")
+	syncClick(t, view, "GPT-5.4 Mini")
+	waitFor(t, view, "codex fallback model selected", func() bool {
+		return view.HasText("GPT-5.4 Mini")
+	})
+	syncClick(t, view, "备选 #2 思考强度")
+	syncClick(t, view, "低")
+
+	syncClick(t, view, "保存设置")
+	waitFor(t, view, "codex fallback model and effort saved", func() bool {
+		llmCfg := ctrl.Snapshot().Settings.LLM
+		return len(llmCfg.Fallbacks) == 1 &&
+			llmCfg.Fallbacks[0].Provider == "codex" &&
+			llmCfg.Fallbacks[0].Model == "gpt-5.4-mini" &&
+			llmCfg.Fallbacks[0].ReasoningEffort == "low"
+	})
+
+	assertNoReactiveBugs(t, view)
+}
+
+func TestSettingsFallbackPrimaryCodexDistinctFallbackAndChangeModel(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	ctrl.snap.Settings.Theme = domain.ThemeLight
+	ctrl.snap.Settings.AutoPolish = true
+	ctrl.snap.Settings.LLM = domain.LLMConfig{
+		Provider: string(domain.LLMCodex),
+	}
+
+	opts := newTestOptions(ctrl, PagePolish, nil)
+	opts.CodexAvailable = func() bool { return true }
+	opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) { return sampleFallbackCodexCatalog(), nil }
+	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1020)
+	waitFor(t, view, "primary codex catalog ready", func() bool {
+		return view.HasText("已自动选用 GPT-6 Luna · 同应用持续复用上下文") &&
+			view.HasText("切换模型")
+	})
+
+	// Add fallback #2 and switch to Codex: should auto-preselect a model distinct from primary (GPT-6 Luna -> GPT-5.4).
+	syncClick(t, view, "+ 添加备选模型")
+	waitFor(t, view, "fallback #2 added", func() bool { return view.HasText("#2") })
+	syncClick(t, view, "备选 #2 服务商")
+	syncClick(t, view, "Codex")
+	waitFor(t, view, "distinct codex fallback preselected", func() bool {
+		return view.HasText("GPT-5.4") && view.HasText("思考强度")
+	})
+
+	// User can still switch #2 to any other Codex model and effort (including High).
+	syncClick(t, view, "备选 #2 模型")
+	syncClick(t, view, "GPT-5.3 Codex")
+	syncClick(t, view, "备选 #2 思考强度")
+	syncClick(t, view, "高")
+
+	// Clicking "切换模型" on primary card expands Advanced Settings to switch primary Codex model cleanly.
+	syncClick(t, view, "切换模型")
+	waitFor(t, view, "advanced expanded via change model", func() bool {
+		return view.HasText("高级设置 ▾") && view.HasText("自动推荐（GPT-6 Luna）")
+	})
+
+	syncClick(t, view, "保存设置")
+	waitFor(t, view, "codex primary + codex fallback saved", func() bool {
+		llmCfg := ctrl.Snapshot().Settings.LLM
+		cands := llmCfg.Candidates()
+		return len(llmCfg.Fallbacks) == 1 &&
+			llmCfg.Fallbacks[0].Provider == "codex" &&
+			llmCfg.Fallbacks[0].Model == "gpt-5.3-codex" &&
+			llmCfg.Fallbacks[0].ReasoningEffort == "high" &&
+			len(cands) == 2 &&
+			cands[0].CanonicalKey() != cands[1].CanonicalKey()
+	})
+
+	assertNoReactiveBugs(t, view)
+}
+
+func TestSettingsFallbackSameThirdPartyProviderIndependentKeySlot(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	ctrl.snap.Settings.Theme = domain.ThemeLight
+	ctrl.snap.Settings.AutoPolish = true
+	ctrl.snap.Settings.LLM = domain.LLMConfig{
+		Provider:      "openai",
+		BaseURL:       "https://api.openai.com/v1",
+		Model:         "gpt-4.1",
+		CredentialKey: "llm.api_key",
+		Fallbacks: []domain.LLMConfig{
+			{
+				Provider:      "openai",
+				BaseURL:       "https://api.openai.com/v1",
+				Model:         "gpt-4o-mini",
+				CredentialKey: "llm.api_key",
+			},
+		},
+	}
+	ctrl.secrets["llm.api_key"] = []byte("sk-primary-key")
+
+	opts := newTestOptions(ctrl, PagePolish, nil)
+	opts.CodexAvailable = func() bool { return true }
+	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 960)
+	waitFor(t, view, "shared key status visible", func() bool {
+		return view.HasText("密钥已存入钥匙串") && view.HasText("更换")
+	})
+
+	// Changing #2's key allocates an independent Keychain slot so primary's key is never overwritten.
+	syncClick(t, view, "更换 #2")
+	waitFor(t, view, "key editor visible", func() bool {
+		return view.HasText("存入")
+	})
+	if err := view.Click("备选 #2 API 密钥"); err != nil {
+		t.Fatalf("click fallback key input: %v", err)
+	}
+	view.Type("sk-backup-openai")
+	syncClick(t, view, "存入 #2")
+
+	syncClick(t, view, "保存设置")
+	waitFor(t, view, "independent fallback key slot saved", func() bool {
+		llmCfg := ctrl.Snapshot().Settings.LLM
+		cands := llmCfg.Candidates()
+		return len(llmCfg.Fallbacks) == 1 &&
+			llmCfg.Fallbacks[0].CredentialKey == "llm.fallback.2" &&
+			string(ctrl.secrets["llm.api_key"]) == "sk-primary-key" &&
+			string(ctrl.secrets["llm.fallback.2"]) == "sk-backup-openai" &&
+			len(cands) == 2
+	})
+
+	assertNoReactiveBugs(t, view)
+}
+
+func TestSettingsFallbackCodexMissingShowsWarningAndAllowsSwitch(t *testing.T) {
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	ctrl.snap.Settings.Theme = domain.ThemeDark
+	ctrl.snap.Settings.AutoPolish = true
+	ctrl.snap.Settings.LLM = domain.LLMConfig{
+		Provider: "openai",
+		BaseURL:  "https://api.openai.com/v1",
+		Model:    "gpt-4.1-mini",
+		Fallbacks: []domain.LLMConfig{
+			{Provider: string(domain.LLMCodex), Model: "gpt-5.4-mini"},
+		},
+	}
+
+	opts := newTestOptions(ctrl, PagePolish, nil)
+	opts.CodexAvailable = func() bool { return false }
+	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 920, 880)
+	waitFor(t, view, "codex missing fallback warning", func() bool {
+		return view.HasText("Codex（未安装）") &&
+			view.HasText("未检测到本机 Codex，该备选暂不可用。")
+	})
+
+	// User can still switch #2 away from missing Codex to DeepSeek.
+	syncClick(t, view, "备选 #2 服务商")
+	syncClick(t, view, "DeepSeek")
+	waitFor(t, view, "switched missing codex fallback to deepseek", func() bool {
+		return view.HasText("DeepSeek") && !view.HasText("未检测到本机 Codex，该备选暂不可用。")
 	})
 
 	assertNoReactiveBugs(t, view)
@@ -171,79 +389,39 @@ func TestSettingsFallbackCooldownBannerAndRecovery(t *testing.T) {
 }
 
 func TestSettingsFallbackScreenshots(t *testing.T) {
-	const shotDir = "/tmp/llm-fallback-shots"
+	const shotDir = "/tmp/llm-fallback-v2-shots"
+	catalog := sampleFallbackCodexCatalog()
 
-	// 1. Light · ZH · Empty fallback state (clean & restrained)
+	// 1. Light · ZH · Primary Codex + Codex fallback (distinct model & effort) + DeepSeek fallback (1040px)
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
 		ctrl.snap.Settings.Theme = domain.ThemeLight
 		ctrl.snap.Settings.AutoPolish = true
 		ctrl.snap.Settings.LLM = domain.LLMConfig{
-			Provider:      "openai",
-			BaseURL:       "https://api.openai.com/v1",
-			Model:         "gpt-4o-mini",
-			CredentialKey: "llm.api_key",
+			Provider: string(domain.LLMCodex),
+			Fallbacks: []domain.LLMConfig{
+				{Provider: string(domain.LLMCodex), Model: "gpt-5.4-mini", ReasoningEffort: "low"},
+				{Provider: "deepseek", BaseURL: "https://api.deepseek.com/v1", Model: "deepseek-chat", CredentialKey: "llm.deepseek"},
+			},
 		}
-		ctrl.secrets["llm.api_key"] = []byte("sk-primary")
+		ctrl.secrets["llm.deepseek"] = []byte("sk-deepseek")
 		opts := newTestOptions(ctrl, PagePolish, nil)
 		opts.CodexAvailable = func() bool { return true }
-		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 880)
-		waitFor(t, view, "empty fallback light zh", func() bool {
-			return view.HasText("备选模型与故障切换") && view.HasText("+ 添加备选模型")
+		opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) { return catalog, nil }
+		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 960)
+		waitFor(t, view, "codex primary + codex fallback light zh", func() bool {
+			return view.HasText("已自动选用 GPT-6 Luna · 同应用持续复用上下文") &&
+				view.HasText("GPT-5.4 Mini") &&
+				view.HasText("思考强度") &&
+				view.HasText("DeepSeek")
 		})
 		view.Advance(150 * time.Millisecond)
-		saveUITestPNG(t, view, shotDir, "01-fallback-empty-light-zh.png")
+		saveUITestPNG(t, view, shotDir, "01-codex-primary-with-codex-fallback-light-zh.png")
 		assertNoReactiveBugs(t, view)
 	}
 
-	// 2. Light · ZH · Configured fallbacks + active cooldown banner
-	{
-		base := newFakeController(true)
-		base.snap.Settings.Language = domain.LanguageChinese
-		base.snap.Settings.Theme = domain.ThemeLight
-		base.snap.Settings.AutoPolish = true
-		base.snap.Settings.LLM = domain.LLMConfig{
-			Provider:                "openai",
-			BaseURL:                 "https://api.openai.com/v1",
-			Model:                   "gpt-4.1-mini",
-			CredentialKey:           "llm.api_key",
-			FallbackCooldownSeconds: 300,
-			Fallbacks: []domain.LLMConfig{
-				{Provider: "deepseek", BaseURL: "https://api.deepseek.com/v1", Model: "deepseek-chat", CredentialKey: "llm.deepseek"},
-				{Provider: "gemini", BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", Model: "gemini-2.5-flash", CredentialKey: "llm.gemini"},
-				{Provider: "omlx", Model: "Qwen3.5-4B"},
-			},
-		}
-		base.secrets["llm.api_key"] = []byte("sk-primary")
-		base.secrets["llm.deepseek"] = []byte("sk-deepseek")
-		ctrl := &cooldownFakeController{
-			fakeController: base,
-			cooldowns: []domain.LLMModelCooldown{
-				{
-					Key:       "openai|https://api.openai.com/v1|gpt-4.1-mini",
-					Provider:  "openai",
-					BaseURL:   "https://api.openai.com/v1",
-					Model:     "gpt-4.1-mini",
-					Until:     time.Now().Add(42 * time.Second),
-					Remaining: 42 * time.Second,
-					FromAPI:   true,
-					Reason:    "rate_limited",
-				},
-			},
-		}
-		opts := newTestOptions(base, PagePolish, nil)
-		opts.CodexAvailable = func() bool { return true }
-		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1080)
-		waitFor(t, view, "configured fallback light zh", func() bool {
-			return view.HasText("API 限流") && view.HasText("#4") && view.HasText("密钥已存入钥匙串")
-		})
-		view.Advance(150 * time.Millisecond)
-		saveUITestPNG(t, view, shotDir, "02-fallback-active-light-zh.png")
-		assertNoReactiveBugs(t, view)
-	}
-
-	// 3. Dark · ZH · Configured fallbacks + active cooldown banner
+	// 2. Dark · ZH · Third-party primary + active cooldown + Codex fallback (explicit model & effort) + Custom (1040px)
 	{
 		base := newFakeController(true)
 		base.snap.Settings.Language = domain.LanguageChinese
@@ -256,8 +434,8 @@ func TestSettingsFallbackScreenshots(t *testing.T) {
 			CredentialKey:           "llm.api_key",
 			FallbackCooldownSeconds: 300,
 			Fallbacks: []domain.LLMConfig{
+				{Provider: string(domain.LLMCodex), Model: "gpt-5.4", ReasoningEffort: "medium"},
 				{Provider: "deepseek", BaseURL: "https://api.deepseek.com/v1", Model: "deepseek-chat", CredentialKey: "llm.deepseek"},
-				{Provider: "codex"},
 				{Provider: "custom", BaseURL: "https://llm.example.com/v1", Model: "qwen-plus", CredentialKey: "llm.fallback.4"},
 			},
 		}
@@ -276,71 +454,101 @@ func TestSettingsFallbackScreenshots(t *testing.T) {
 					FromAPI:   true,
 					Reason:    "rate_limited",
 				},
-				{
-					Key:       "deepseek|https://api.deepseek.com/v1|deepseek-chat",
-					Provider:  "deepseek",
-					BaseURL:   "https://api.deepseek.com/v1",
-					Model:     "deepseek-chat",
-					Until:     time.Now().Add(4*time.Minute + 15*time.Second),
-					Remaining: 4*time.Minute + 15*time.Second,
-					FromAPI:   false,
-					Reason:    "server_error",
-				},
 			},
 		}
 		opts := newTestOptions(base, PagePolish, nil)
 		opts.CodexAvailable = func() bool { return true }
-		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1120)
-		waitFor(t, view, "configured fallback dark zh", func() bool {
-			return view.HasText("API 限流") && view.HasText("默认冷却") && view.HasText("#4")
+		opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) { return catalog, nil }
+		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1140)
+		waitFor(t, view, "third-party primary + codex fallback dark zh", func() bool {
+			return view.HasText("API 限流") && view.HasText("GPT-5.4") && view.HasText("#4")
 		})
 		view.Advance(150 * time.Millisecond)
-		saveUITestPNG(t, view, shotDir, "03-fallback-active-dark-zh.png")
+		saveUITestPNG(t, view, shotDir, "02-thirdparty-primary-with-codex-fallback-dark-zh.png")
 		assertNoReactiveBugs(t, view)
 	}
 
-	// 4. Light · EN · Configured fallbacks + cooldown banner (verify English no overflow)
+	// 3. Light · ZH · Narrow 760px window (verify aiFallbackDesc wraps cleanly with zero horizontal clipping)
 	{
-		base := newFakeController(true)
-		base.snap.Settings.Language = domain.LanguageEnglish
-		base.snap.Settings.Theme = domain.ThemeLight
-		base.snap.Settings.AutoPolish = true
-		base.snap.Settings.LLM = domain.LLMConfig{
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.Theme = domain.ThemeLight
+		ctrl.snap.Settings.AutoPolish = true
+		ctrl.snap.Settings.LLM = domain.LLMConfig{
+			Provider: string(domain.LLMCodex),
+			Fallbacks: []domain.LLMConfig{
+				{Provider: string(domain.LLMCodex), Model: "gpt-5.4-mini", ReasoningEffort: "low"},
+				{Provider: "openai", BaseURL: "https://api.openai.com/v1", Model: "gpt-4o-mini", CredentialKey: "llm.openai"},
+			},
+		}
+		ctrl.secrets["llm.openai"] = []byte("sk-openai")
+		opts := newTestOptions(ctrl, PagePolish, nil)
+		opts.CodexAvailable = func() bool { return true }
+		opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) { return catalog, nil }
+		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 760, 1020)
+		waitFor(t, view, "narrow 760 light zh", func() bool {
+			return view.HasText("备选模型与故障切换") && view.HasText("GPT-5.4 Mini") && view.HasText("OpenAI")
+		})
+		view.Advance(150 * time.Millisecond)
+		saveUITestPNG(t, view, shotDir, "03-narrow-760-light-zh.png")
+		assertNoReactiveBugs(t, view)
+	}
+
+	// 4. Dark · EN · Narrow 760px window (verify English description and Codex fallback wrap cleanly)
+	{
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageEnglish
+		ctrl.snap.Settings.Theme = domain.ThemeDark
+		ctrl.snap.Settings.AutoPolish = true
+		ctrl.snap.Settings.LLM = domain.LLMConfig{
 			Provider:                "openai",
 			BaseURL:                 "https://api.openai.com/v1",
 			Model:                   "gpt-4.1-mini",
 			CredentialKey:           "llm.api_key",
 			FallbackCooldownSeconds: 180,
 			Fallbacks: []domain.LLMConfig{
+				{Provider: string(domain.LLMCodex), Model: "gpt-5.4-mini", ReasoningEffort: "low"},
 				{Provider: "deepseek", BaseURL: "https://api.deepseek.com/v1", Model: "deepseek-chat", CredentialKey: "llm.deepseek"},
-				{Provider: "gemini", BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", Model: "gemini-2.5-flash", CredentialKey: "llm.gemini"},
 			},
 		}
-		base.secrets["llm.api_key"] = []byte("sk-primary")
-		base.secrets["llm.deepseek"] = []byte("sk-deepseek")
-		ctrl := &cooldownFakeController{
-			fakeController: base,
-			cooldowns: []domain.LLMModelCooldown{
-				{
-					Key:       "openai|https://api.openai.com/v1|gpt-4.1-mini",
-					Provider:  "openai",
-					BaseURL:   "https://api.openai.com/v1",
-					Model:     "gpt-4.1-mini",
-					Until:     time.Now().Add(45 * time.Second),
-					Remaining: 45 * time.Second,
-					FromAPI:   true,
-					Reason:    "rate_limited",
-				},
-			},
-		}
-		opts := newTestOptions(base, PagePolish, nil)
+		ctrl.secrets["llm.api_key"] = []byte("sk-primary")
+		ctrl.secrets["llm.deepseek"] = []byte("sk-deepseek")
+		opts := newTestOptions(ctrl, PagePolish, nil)
 		opts.CodexAvailable = func() bool { return true }
-		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1020)
-		waitFor(t, view, "configured fallback light en", func() bool {
-			return view.HasText("Fallback Models") && view.HasText("API limit") && view.HasText("Recover now")
+		opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) { return catalog, nil }
+		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 760, 1080)
+		waitFor(t, view, "narrow 760 dark en", func() bool {
+			return view.HasText("Fallback Models") && view.HasText("GPT-5.4 Mini") && view.HasText("Reasoning Effort")
 		})
 		view.Advance(150 * time.Millisecond)
-		saveUITestPNG(t, view, shotDir, "04-fallback-active-light-en.png")
+		saveUITestPNG(t, view, shotDir, "04-narrow-760-dark-en.png")
+		assertNoReactiveBugs(t, view)
+	}
+
+	// 5. Dark · ZH · Codex missing amber warning in fallback slot (900px)
+	{
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.Theme = domain.ThemeDark
+		ctrl.snap.Settings.AutoPolish = true
+		ctrl.snap.Settings.LLM = domain.LLMConfig{
+			Provider:      "openai",
+			BaseURL:       "https://api.openai.com/v1",
+			Model:         "gpt-4.1-mini",
+			CredentialKey: "llm.api_key",
+			Fallbacks: []domain.LLMConfig{
+				{Provider: string(domain.LLMCodex), Model: "gpt-5.4-mini"},
+			},
+		}
+		ctrl.secrets["llm.api_key"] = []byte("sk-primary")
+		opts := newTestOptions(ctrl, PagePolish, nil)
+		opts.CodexAvailable = func() bool { return false }
+		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 900, 880)
+		waitFor(t, view, "codex missing fallback dark zh", func() bool {
+			return view.HasText("Codex（未安装）") && view.HasText("未检测到本机 Codex，该备选暂不可用。")
+		})
+		view.Advance(150 * time.Millisecond)
+		saveUITestPNG(t, view, shotDir, "05-codex-missing-fallback-dark-zh.png")
 		assertNoReactiveBugs(t, view)
 	}
 }
@@ -361,11 +569,13 @@ func TestAIFallbackI18nKeysPresent(t *testing.T) {
 		"settings.aiFallbackRemove",
 		"settings.aiFallbackProviderLabel",
 		"settings.aiFallbackModelLabel",
+		"settings.aiFallbackEffortLabel",
 		"settings.aiFallbackBaseURLLabel",
 		"settings.aiFallbackAPIKeyLabel",
 		"settings.aiFallbackModelPlaceholder",
 		"settings.aiFallbackCodexAuto",
 		"settings.aiFallbackCodexMissing",
+		"settings.aiFallbackCodexNoKey",
 		"settings.aiFallbackOmlxHint",
 		"settings.aiFallbackKeySaved",
 		"settings.aiFallbackKeyChange",
@@ -379,6 +589,7 @@ func TestAIFallbackI18nKeysPresent(t *testing.T) {
 		"settings.aiFallbackDurationMinutes",
 		"settings.aiFallbackDurationMinutesExact",
 		"settings.aiFallbackDurationHours",
+		"settings.llmCodexChangeModel",
 	}
 	for _, lang := range []domain.Language{domain.LanguageChinese, domain.LanguageEnglish} {
 		for _, k := range keys {

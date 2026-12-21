@@ -121,8 +121,12 @@ func (c *Controller) canvasTickInterval() time.Duration {
 }
 
 func (c *Controller) canvasDriverFactoryFor(settings domain.Settings) canvas.DriverFactory {
+	return c.canvasDriverFactoryForLLM(c.activeLLMCandidate(settings.LLM))
+}
+
+func (c *Controller) canvasDriverFactoryForLLM(llmCfg domain.LLMConfig) canvas.DriverFactory {
 	if c.deps.CanvasDriverProvider != nil {
-		return c.deps.CanvasDriverProvider(settings.LLM)
+		return c.deps.CanvasDriverProvider(llmCfg)
 	}
 	return c.deps.CanvasDriverFactory
 }
@@ -152,14 +156,15 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 	if rec.mode != domain.HotkeyPTT || !rec.settings.AutoPolish || !rec.settings.LiveCanvasEnabled() {
 		return false
 	}
-	factory := c.canvasDriverFactoryFor(rec.settings)
+	activeLLM := c.activeLLMCandidate(rec.settings.LLM)
+	factory := c.canvasDriverFactoryForLLM(activeLLM)
 	if factory == nil {
 		return false
 	}
 
 	promptIn, matcher := c.toolPromptInput(rec.target, rec.settings)
-	ep := modelEndpoint(rec.settings.LLM)
-	llmKey := ep[0] + "|" + ep[1] + "|" + effectiveLLMModel(rec.settings.LLM) + "|" + strings.TrimSpace(rec.settings.LLM.ReasoningEffort)
+	ep := modelEndpoint(activeLLM)
+	llmKey := activeLLM.CanonicalKey() + "|" + ep[0] + "|" + ep[1] + "|" + strings.TrimSpace(activeLLM.ReasoningEffort)
 	key := canvasContextKey{
 		bundleID:  strings.TrimSpace(rec.target.BundleID),
 		language:  strings.TrimSpace(rec.settings.STT.Language),
@@ -244,7 +249,7 @@ func (c *Controller) startLiveCanvas(ctx context.Context, rec *recordingSession)
 	}
 
 	driverName := string(domain.CanvasDriverAPI)
-	if rec.settings.LLM.IsCodex() {
+	if activeLLM.IsCodex() {
 		driverName = string(domain.CanvasDriverCodex)
 	}
 	cs := &canvasSession{

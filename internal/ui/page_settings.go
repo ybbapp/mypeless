@@ -40,7 +40,7 @@ func renderSettingsPage(s *appState, lang domain.Language, page Page) {
 				return
 			}
 			mygoui.ScrollView().Style(style.Width(style.Fill), style.Grow(1)).Children(func() {
-				mygoui.Column().Style(style.Padding(20, 24, 84, 24), style.Gap(16)).Children(func() {
+				mygoui.Column().Style(style.Width(style.Fill), style.Padding(20, 24, 84, 24), style.Gap(16)).Children(func() {
 					if page == PageSystem && index == 2 {
 						mygoui.Show(func() bool { return s.snap.Get().Sync.EndpointPending }, func() {
 							mygoui.Text(func() string {
@@ -628,6 +628,7 @@ func codexEffortSelectOptions(tr *i18n.Translator, lang domain.Language, catalog
 		{Label: t(tr, lang, "settings.llmCodexEffortNone"), Value: "none"},
 		{Label: t(tr, lang, "settings.llmCodexEffortLow"), Value: "low"},
 		{Label: t(tr, lang, "settings.llmCodexEffortMedium"), Value: "medium"},
+		{Label: t(tr, lang, "settings.llmCodexEffortHigh"), Value: "high"},
 	}
 }
 
@@ -679,7 +680,15 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 			})
 		})
 	}
-	if initPresetID == string(domain.LLMCodex) {
+	hasCodexFallback := func(list []domain.LLMConfig) bool {
+		for _, fb := range list {
+			if fb.IsCodex() {
+				return true
+			}
+		}
+		return false
+	}
+	if initPresetID == string(domain.LLMCodex) || hasCodexFallback(draft.LLM.Fallbacks) {
 		probeCodex()
 	}
 
@@ -889,7 +898,7 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 	}
 
 	icons := getIcons()
-	mygoui.Column().Style(cardStyle, style.Gap(14)).Children(func() {
+	mygoui.Column().Style(cardStyle, style.Width(style.Fill), style.Gap(14)).Children(func() {
 		// Header row: icon + "AI Polish" + pure switch (no duplicate status badge or label)
 		mygoui.Row().Style(
 			style.Direction(style.Horizontal),
@@ -954,6 +963,11 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 								mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.NoShrink(true)).Children(func() {
 									mygoui.Show(func() bool { return llmTestMsg.Get() != "" && llmTestOk.Get() }, func() {
 										reactiveStatusBadge(llmTestMsg.Get, func() badgeTone { return toneSuccess })
+									})
+									mygoui.Show(func() bool { return !advancedOpen.Get() }, func() {
+										mygoui.Button(t(s.tr, lang, "settings.llmCodexChangeModel")).OnClick(func() {
+											advancedOpen.Set(true)
+										})
 									})
 									mygoui.Button(t(s.tr, lang, "onboarding.llm.testButton")).Label("Test LLM Connection").OnClick(func() {
 										runTestConnection(true)
@@ -1161,7 +1175,7 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 
 			// 2. Fallback models & priority failover
 			mygoui.Divider()
-			renderSettingsAIFallbackSection(s, lang, codexAvailable)
+			renderSettingsAIFallbackSection(s, lang, codexAvailable, codexCatalog, codexCatalogRev, probeCodex)
 
 			// 3. Live caption calibration switch on main card ONLY for third-party providers.
 			// For Codex, live calibration is a built-in default capability (toggle lives in Advanced).
@@ -1426,6 +1440,99 @@ func fallbackCredentialSlot(fb, primary domain.LLMConfig, idx int) string {
 	return "llm." + pid
 }
 
+func fallbackSaveCredentialSlot(fb, primary domain.LLMConfig, existing []domain.LLMConfig, idx int) string {
+	slot := fallbackCredentialSlot(fb, primary, idx)
+	rank := idx + 2
+	shared := slot == ""
+	if !shared {
+		primarySlot := strings.TrimSpace(primary.CredentialKey)
+		if primarySlot == "" && llmPresetNeedsAPIKey(detectFallbackPresetID(primary)) {
+			primarySlot = "llm.api_key"
+		}
+		if primarySlot != "" && strings.EqualFold(primarySlot, slot) {
+			shared = true
+		}
+	}
+	if !shared {
+		for j, other := range existing {
+			if j == idx {
+				continue
+			}
+			otherSlot := fallbackCredentialSlot(other, primary, j)
+			if otherSlot != "" && strings.EqualFold(otherSlot, slot) {
+				shared = true
+				break
+			}
+		}
+	}
+	if !shared {
+		return slot
+	}
+	used := map[string]bool{}
+	if k := strings.TrimSpace(primary.CredentialKey); k != "" {
+		used[strings.ToLower(k)] = true
+	}
+	for j, other := range existing {
+		if j == idx {
+			continue
+		}
+		if k := fallbackCredentialSlot(other, primary, j); k != "" {
+			used[strings.ToLower(k)] = true
+		}
+	}
+	base := fmt.Sprintf("llm.fallback.%d", rank)
+	if !used[strings.ToLower(base)] {
+		return base
+	}
+	for n := 2; n <= 16; n++ {
+		cand := fmt.Sprintf("llm.fallback.%d.%d", rank, n)
+		if !used[strings.ToLower(cand)] {
+			return cand
+		}
+	}
+	return base
+}
+
+func pickDistinctCodexFallbackModel(catalog codexrpc.ModelCatalog, primary domain.LLMConfig, existing []domain.LLMConfig, skipIdx int) string {
+	used := map[string]bool{}
+	mark := func(cfg domain.LLMConfig) {
+		if !cfg.IsCodex() {
+			return
+		}
+		m := strings.TrimSpace(cfg.Model)
+		if strings.EqualFold(m, string(domain.LLMCodex)) {
+			m = ""
+		}
+		if m == "" {
+			used[""] = true
+			if sm := strings.TrimSpace(catalog.SelectedModel); sm != "" {
+				used[strings.ToLower(sm)] = true
+			}
+			return
+		}
+		used[strings.ToLower(m)] = true
+	}
+	mark(primary)
+	for i, fb := range existing {
+		if i == skipIdx {
+			continue
+		}
+		mark(fb)
+	}
+	if primary.IsCodex() || used[""] {
+		for _, m := range catalog.Models {
+			id := strings.TrimSpace(m.ID)
+			if id == "" || strings.EqualFold(id, string(domain.LLMCodex)) {
+				continue
+			}
+			if !used[strings.ToLower(id)] {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
 func nextDefaultFallbackPreset(presets []llmPreset, primary domain.LLMConfig, existing []domain.LLMConfig, codexAvailable bool) llmPreset {
 	used := map[string]bool{
 		strings.ToLower(strings.TrimSpace(detectFallbackPresetID(primary))): true,
@@ -1497,7 +1604,14 @@ func formatCooldownModelName(cd domain.LLMModelCooldown) string {
 	return cd.Key
 }
 
-func renderSettingsAIFallbackSection(s *appState, lang domain.Language, codexAvailable bool) {
+func renderSettingsAIFallbackSection(
+	s *appState,
+	lang domain.Language,
+	codexAvailable bool,
+	codexCatalog *mygoui.Signal[codexrpc.ModelCatalog],
+	codexCatalogRev *mygoui.Signal[int],
+	probeCodex func(),
+) {
 	draft := s.settingsDraft.Peek()
 	cooldownOpts := fallbackCooldownOptions(s.tr, lang)
 	cooldownSel := mygoui.NewSignal(labelForOption(cooldownOpts, fallbackCooldownOptionValue(draft.LLM.FallbackCooldownSeconds)))
@@ -1573,9 +1687,10 @@ func renderSettingsAIFallbackSection(s *appState, lang domain.Language, codexAva
 		presetLabels[i] = p.Label
 	}
 
-	mygoui.Column().Style(style.Gap(10)).Children(func() {
+	mygoui.Column().Style(style.Width(style.Fill), style.Gap(10)).Children(func() {
 		// Section header + default cooldown selector
 		mygoui.Row().Style(
+			style.Width(style.Fill),
 			style.Direction(style.Horizontal),
 			style.Align(style.Center),
 			style.Justify(style.SpaceBetween),
@@ -1589,7 +1704,7 @@ func renderSettingsAIFallbackSection(s *appState, lang domain.Language, codexAva
 			})
 		})
 
-		mygoui.Text(t(s.tr, lang, "settings.aiFallbackDesc")).Style(mutedTextStyle)
+		mygoui.Text(t(s.tr, lang, "settings.aiFallbackDesc")).Style(mutedTextStyle, style.Width(style.Fill))
 
 		// Active cooldown amber status strip (only visible when at least one model is cooling down)
 		mygoui.DynamicOn(cooldownRev.Get, func(int) {
@@ -1598,6 +1713,7 @@ func renderSettingsAIFallbackSection(s *appState, lang domain.Language, codexAva
 				return
 			}
 			mygoui.Column().Style(
+				style.Width(style.Fill),
 				style.Padding(10, 12),
 				style.Radius(8),
 				style.BorderWidth(1),
@@ -1616,6 +1732,7 @@ func renderSettingsAIFallbackSection(s *appState, lang domain.Language, codexAva
 						sourceTone = toneWarning
 					}
 					mygoui.Row().Style(
+						style.Width(style.Fill),
 						style.Direction(style.Horizontal),
 						style.Align(style.Center),
 						style.Justify(style.SpaceBetween),
@@ -1658,7 +1775,15 @@ func renderSettingsAIFallbackSection(s *appState, lang domain.Language, codexAva
 		mygoui.DynamicOn(fallbackRev.Get, func(int) {
 			curLLM := s.settingsDraft.Peek().LLM
 			fallbacks := curLLM.Fallbacks
-			mygoui.Column().Style(style.Gap(8)).Children(func() {
+			if codexAvailable && probeCodex != nil {
+				for _, fb := range fallbacks {
+					if fb.IsCodex() {
+						probeCodex()
+						break
+					}
+				}
+			}
+			mygoui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
 				for i := range fallbacks {
 					idx := i
 					rank := i + 2
@@ -1696,6 +1821,9 @@ func renderSettingsAIFallbackSection(s *appState, lang domain.Language, codexAva
 						if !found {
 							return
 						}
+						if chosen.ID == string(domain.LLMCodex) && codexAvailable && probeCodex != nil {
+							probeCodex()
+						}
 						s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
 							if idx >= len(c.LLM.Fallbacks) {
 								return c
@@ -1704,6 +1832,9 @@ func renderSettingsAIFallbackSection(s *appState, lang domain.Language, codexAva
 								Provider: chosen.ID,
 								BaseURL:  chosen.BaseURL,
 								Model:    chosen.Model,
+							}
+							if chosen.ID == string(domain.LLMCodex) && codexCatalog != nil {
+								next.Model = pickDistinctCodexFallbackModel(codexCatalog.Peek(), c.LLM, c.LLM.Fallbacks, idx)
 							}
 							if llmPresetNeedsAPIKey(chosen.ID) {
 								next.CredentialKey = fallbackCredentialSlot(next, c.LLM, idx)
@@ -1742,86 +1873,246 @@ func renderSettingsAIFallbackSection(s *appState, lang domain.Language, codexAva
 						s.settingsDirty.Set(true)
 					})
 
-					mygoui.Column().Style(subtleCardStyle, style.Padding(10, 12), style.Gap(8)).Children(func() {
-						// Primary row: #rank badge + Provider + Model + Up/Down/Remove
-						mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
+					renderMoveRemoveButtons := func() {
+						mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(4), style.NoShrink(true)).Children(func() {
+							mygoui.Button("↑").
+								Label(t(s.tr, lang, "settings.aiFallbackMoveUp", rank)).
+								Disabled(idx == 0).
+								Style(style.Padding(4, 8)).
+								OnClick(func() {
+									if idx <= 0 {
+										return
+									}
+									s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+										if idx >= len(c.LLM.Fallbacks) {
+											return c
+										}
+										list := append([]domain.LLMConfig(nil), c.LLM.Fallbacks...)
+										list[idx-1], list[idx] = list[idx], list[idx-1]
+										c.LLM.Fallbacks = list
+										return c
+									})
+									s.settingsDirty.Set(true)
+									fallbackRev.Set(fallbackRev.Peek() + 1)
+								})
+							mygoui.Button("↓").
+								Label(t(s.tr, lang, "settings.aiFallbackMoveDown", rank)).
+								Disabled(idx >= len(fallbacks)-1).
+								Style(style.Padding(4, 8)).
+								OnClick(func() {
+									if idx >= len(fallbacks)-1 {
+										return
+									}
+									s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+										if idx+1 >= len(c.LLM.Fallbacks) {
+											return c
+										}
+										list := append([]domain.LLMConfig(nil), c.LLM.Fallbacks...)
+										list[idx], list[idx+1] = list[idx+1], list[idx]
+										c.LLM.Fallbacks = list
+										return c
+									})
+									s.settingsDirty.Set(true)
+									fallbackRev.Set(fallbackRev.Peek() + 1)
+								})
+							mygoui.Button("×").
+								Label(t(s.tr, lang, "settings.aiFallbackRemove", rank)).
+								Style(quietDangerButtonStyle, style.Padding(4, 8)).
+								OnClick(func() {
+									s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+										if idx >= len(c.LLM.Fallbacks) {
+											return c
+										}
+										list := make([]domain.LLMConfig, 0, len(c.LLM.Fallbacks)-1)
+										list = append(list, c.LLM.Fallbacks[:idx]...)
+										list = append(list, c.LLM.Fallbacks[idx+1:]...)
+										c.LLM.Fallbacks = list
+										return c
+									})
+									s.settingsDirty.Set(true)
+									fallbackRev.Set(fallbackRev.Peek() + 1)
+								})
+						})
+					}
+
+					mygoui.Column().Style(subtleCardStyle, style.Width(style.Fill), style.Padding(10, 12), style.Gap(8)).Children(func() {
+						if presetID == string(domain.LLMCodex) {
+							if codexAvailable {
+								slotRev := mygoui.NewSignal(0)
+								mygoui.DynamicOn(func() int {
+									catRev := 0
+									if codexCatalogRev != nil {
+										catRev = codexCatalogRev.Get()
+									}
+									return catRev*1000 + slotRev.Get()
+								}, func(int) {
+									var cat codexrpc.ModelCatalog
+									if codexCatalog != nil {
+										cat = codexCatalog.Peek()
+									}
+									curFB := fb
+									if latest := s.settingsDraft.Peek().LLM.Fallbacks; idx < len(latest) {
+										curFB = latest[idx]
+									}
+									curModelVal := strings.TrimSpace(curFB.Model)
+									if strings.EqualFold(curModelVal, string(domain.LLMCodex)) {
+										curModelVal = ""
+									}
+									modelOpts := codexModelSelectOptions(s.tr, lang, cat, curModelVal)
+									codexModelSel := mygoui.NewSignal(labelForOption(modelOpts, curModelVal))
+									watchChange(codexModelSel.Get, func(lbl string) {
+										val, ok := valueForOption(modelOpts, lbl)
+										if !ok {
+											return
+										}
+										changed := false
+										s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+											if idx >= len(c.LLM.Fallbacks) {
+												return c
+											}
+											cur := strings.TrimSpace(c.LLM.Fallbacks[idx].Model)
+											if strings.EqualFold(cur, string(domain.LLMCodex)) {
+												cur = ""
+											}
+											if cur == val {
+												return c
+											}
+											changed = true
+											c.LLM.Fallbacks = append([]domain.LLMConfig(nil), c.LLM.Fallbacks...)
+											c.LLM.Fallbacks[idx].Model = val
+											return c
+										})
+										if changed {
+											s.settingsDirty.Set(true)
+											slotRev.Set(slotRev.Peek() + 1)
+										}
+									})
+
+									effortOpts := codexEffortSelectOptions(s.tr, lang, cat, curModelVal)
+									curEffortVal := strings.ToLower(strings.TrimSpace(curFB.ReasoningEffort))
+									if curEffortVal == "auto" {
+										curEffortVal = ""
+									}
+									codexEffortSel := mygoui.NewSignal(labelForOption(effortOpts, curEffortVal))
+									watchChange(codexEffortSel.Get, func(lbl string) {
+										val, ok := valueForOption(effortOpts, lbl)
+										if !ok {
+											return
+										}
+										changed := false
+										s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+											if idx >= len(c.LLM.Fallbacks) {
+												return c
+											}
+											cur := strings.ToLower(strings.TrimSpace(c.LLM.Fallbacks[idx].ReasoningEffort))
+											if cur == "auto" {
+												cur = ""
+											}
+											if cur == val {
+												return c
+											}
+											changed = true
+											c.LLM.Fallbacks = append([]domain.LLMConfig(nil), c.LLM.Fallbacks...)
+											c.LLM.Fallbacks[idx].ReasoningEffort = val
+											return c
+										})
+										if changed {
+											s.settingsDirty.Set(true)
+										}
+									})
+
+									mygoui.Column().Style(style.Width(style.Fill), style.Gap(8)).Children(func() {
+										// Row 1: #rank + Provider + Codex model selector + Up/Down/Remove
+										mygoui.Row().Style(
+											style.Width(style.Fill),
+											style.Direction(style.Horizontal),
+											style.Align(style.Center),
+											style.Gap(8),
+										).Children(func() {
+											statusBadge(fmt.Sprintf("#%d", rank), toneAccent)
+											mygoui.Select(provSel, presetLabels).Label(t(s.tr, lang, "settings.aiFallbackProviderLabel", rank))
+											mygoui.Select(codexModelSel, optionLabels(modelOpts)).
+												Label(t(s.tr, lang, "settings.aiFallbackModelLabel", rank)).
+												Style(style.Grow(1), style.MinWidth(0))
+											renderMoveRemoveButtons()
+										})
+										// Row 2: Reasoning effort selector + compact no-API-key note
+										mygoui.Row().Style(
+											style.Width(style.Fill),
+											style.Direction(style.Horizontal),
+											style.Align(style.Center),
+											style.Justify(style.SpaceBetween),
+											style.Gap(8),
+											style.Wrap(true),
+										).Children(func() {
+											mygoui.Row().Style(
+												style.Direction(style.Horizontal),
+												style.Align(style.Center),
+												style.Gap(8),
+												style.Wrap(true),
+											).Children(func() {
+												mygoui.Text(t(s.tr, lang, "settings.llmCodexEffort")).Style(smallLabelStyle)
+												mygoui.Select(codexEffortSel, optionLabels(effortOpts)).
+													Label(t(s.tr, lang, "settings.aiFallbackEffortLabel", rank))
+											})
+											mygoui.Text(t(s.tr, lang, "settings.aiFallbackCodexNoKey")).Style(mutedTextStyle)
+										})
+									})
+								})
+							} else {
+								// Local Codex not installed: keep provider switchable + clear amber warning
+								mygoui.Row().Style(
+									style.Width(style.Fill),
+									style.Direction(style.Horizontal),
+									style.Align(style.Center),
+									style.Justify(style.SpaceBetween),
+									style.Gap(8),
+									style.Wrap(true),
+								).Children(func() {
+									mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
+										statusBadge(fmt.Sprintf("#%d", rank), toneAccent)
+										mygoui.Select(provSel, presetLabels).Label(t(s.tr, lang, "settings.aiFallbackProviderLabel", rank))
+									})
+									renderMoveRemoveButtons()
+								})
+								mygoui.Row().Style(style.Width(style.Fill), style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(6)).Children(func() {
+									mygoui.Box().Style(
+										style.Width(6),
+										style.Height(6),
+										style.Radius(3),
+										style.NoShrink(true),
+										style.Dynamic(func() style.Attr {
+											fg, _ := toneColors(mygoui.Current().Theme().Dark, toneWarning)
+											return style.Background(fg)
+										}),
+									)
+									mygoui.Text(t(s.tr, lang, "settings.aiFallbackCodexMissing")).Style(
+										style.FontSize(12),
+										style.Grow(1),
+										style.Width(0),
+										style.Dynamic(func() style.Attr {
+											fg, _ := toneColors(mygoui.Current().Theme().Dark, toneWarning)
+											return style.TextColor(fg)
+										}),
+									)
+								})
+							}
+							return
+						}
+
+						// Non-Codex primary row: #rank badge + Provider + Model + Up/Down/Remove
+						mygoui.Row().Style(style.Width(style.Fill), style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
 							statusBadge(fmt.Sprintf("#%d", rank), toneAccent)
 							mygoui.Select(provSel, presetLabels).Label(t(s.tr, lang, "settings.aiFallbackProviderLabel", rank))
-							if presetID != string(domain.LLMCodex) {
-								phModel := preset.Model
-								if phModel == "" {
-									phModel = "gpt-4o-mini"
-								}
-								mygoui.TextInput(modelSig).
-									Placeholder(t(s.tr, lang, "settings.aiFallbackModelPlaceholder", phModel)).
-									Label(t(s.tr, lang, "settings.aiFallbackModelLabel", rank)).
-									Style(style.Grow(1))
-							} else {
-								hintKey := "settings.aiFallbackCodexAuto"
-								if !codexAvailable {
-									hintKey = "settings.aiFallbackCodexMissing"
-								}
-								mygoui.Text(t(s.tr, lang, hintKey)).Style(mutedTextStyle, style.Grow(1), style.Width(0))
+							phModel := preset.Model
+							if phModel == "" {
+								phModel = "gpt-4o-mini"
 							}
-							mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(4), style.NoShrink(true)).Children(func() {
-								mygoui.Button("↑").
-									Label(t(s.tr, lang, "settings.aiFallbackMoveUp", rank)).
-									Disabled(idx == 0).
-									Style(style.Padding(4, 8)).
-									OnClick(func() {
-										if idx <= 0 {
-											return
-										}
-										s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
-											if idx >= len(c.LLM.Fallbacks) {
-												return c
-											}
-											list := append([]domain.LLMConfig(nil), c.LLM.Fallbacks...)
-											list[idx-1], list[idx] = list[idx], list[idx-1]
-											c.LLM.Fallbacks = list
-											return c
-										})
-										s.settingsDirty.Set(true)
-										fallbackRev.Set(fallbackRev.Peek() + 1)
-									})
-								mygoui.Button("↓").
-									Label(t(s.tr, lang, "settings.aiFallbackMoveDown", rank)).
-									Disabled(idx >= len(fallbacks)-1).
-									Style(style.Padding(4, 8)).
-									OnClick(func() {
-										if idx >= len(fallbacks)-1 {
-											return
-										}
-										s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
-											if idx+1 >= len(c.LLM.Fallbacks) {
-												return c
-											}
-											list := append([]domain.LLMConfig(nil), c.LLM.Fallbacks...)
-											list[idx], list[idx+1] = list[idx+1], list[idx]
-											c.LLM.Fallbacks = list
-											return c
-										})
-										s.settingsDirty.Set(true)
-										fallbackRev.Set(fallbackRev.Peek() + 1)
-									})
-								mygoui.Button("×").
-									Label(t(s.tr, lang, "settings.aiFallbackRemove", rank)).
-									Style(quietDangerButtonStyle, style.Padding(4, 8)).
-									OnClick(func() {
-										s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
-											if idx >= len(c.LLM.Fallbacks) {
-												return c
-											}
-											list := make([]domain.LLMConfig, 0, len(c.LLM.Fallbacks)-1)
-											list = append(list, c.LLM.Fallbacks[:idx]...)
-											list = append(list, c.LLM.Fallbacks[idx+1:]...)
-											c.LLM.Fallbacks = list
-											return c
-										})
-										s.settingsDirty.Set(true)
-										fallbackRev.Set(fallbackRev.Peek() + 1)
-									})
-							})
+							mygoui.TextInput(modelSig).
+								Placeholder(t(s.tr, lang, "settings.aiFallbackModelPlaceholder", phModel)).
+								Label(t(s.tr, lang, "settings.aiFallbackModelLabel", rank)).
+								Style(style.Grow(1))
+							renderMoveRemoveButtons()
 						})
 
 						// Optional secondary details: BaseURL for Custom, tip for oMLX, compact Keychain slot for remote providers
@@ -1832,18 +2123,19 @@ func renderSettingsAIFallbackSection(s *appState, lang domain.Language, codexAva
 								Style(style.Width(style.Fill))
 						}
 						if presetID == "omlx" {
-							mygoui.Text(t(s.tr, lang, "settings.aiFallbackOmlxHint")).Style(mutedTextStyle)
+							mygoui.Text(t(s.tr, lang, "settings.aiFallbackOmlxHint")).Style(mutedTextStyle, style.Width(style.Fill))
 						}
 						if needsKey {
 							mygoui.Show(func() bool { return hasKey.Get() && !editingKey.Get() }, func() {
-								mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(8)).Children(func() {
+								mygoui.Row().Style(style.Width(style.Fill), style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(8)).Children(func() {
 									statusBadge(t(s.tr, lang, "settings.aiFallbackKeySaved"), toneSuccess)
 									mygoui.Button(t(s.tr, lang, "settings.aiFallbackKeyChange")).
+										Label(t(s.tr, lang, "settings.aiFallbackKeyChange") + fmt.Sprintf(" #%d", rank)).
 										Style(style.Padding(2, 8)).
 										OnClick(func() { editingKey.Set(true) })
 								})
 							}, func() {
-								mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
+								mygoui.Row().Style(style.Width(style.Fill), style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
 									mygoui.TextInput(keyDraft).
 										Password(true).
 										Placeholder(t(s.tr, lang, "settings.aiFallbackKeyPlaceholder")).
@@ -1857,18 +2149,19 @@ func renderSettingsAIFallbackSection(s *appState, lang domain.Language, codexAva
 											if val == "" || s.ctrl == nil {
 												return
 											}
-											slot := credSlot
-											if slot == "" {
-												slot = fmt.Sprintf("llm.fallback.%d", rank)
-											}
+											var slot string
 											s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
 												if idx >= len(c.LLM.Fallbacks) {
 													return c
 												}
+												slot = fallbackSaveCredentialSlot(c.LLM.Fallbacks[idx], c.LLM, c.LLM.Fallbacks, idx)
 												c.LLM.Fallbacks = append([]domain.LLMConfig(nil), c.LLM.Fallbacks...)
 												c.LLM.Fallbacks[idx].CredentialKey = slot
 												return c
 											})
+											if slot == "" {
+												slot = fmt.Sprintf("llm.fallback.%d", rank)
+											}
 											s.settingsDirty.Set(true)
 											s.runAsync(func() {
 												err := s.ctrl.SetCredential(s.ctx, slot, []byte(val))
@@ -1893,6 +2186,7 @@ func renderSettingsAIFallbackSection(s *appState, lang domain.Language, codexAva
 				if len(fallbacks) < maxFallbackModels {
 					mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center)).Children(func() {
 						mygoui.Button(t(s.tr, lang, "settings.aiFallbackAdd")).OnClick(func() {
+							var addedCodex bool
 							s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
 								if len(c.LLM.Fallbacks) >= maxFallbackModels {
 									return c
@@ -1903,18 +2197,27 @@ func renderSettingsAIFallbackSection(s *appState, lang domain.Language, codexAva
 									BaseURL:  chosen.BaseURL,
 									Model:    chosen.Model,
 								}
+								if chosen.ID == string(domain.LLMCodex) {
+									addedCodex = true
+									if codexCatalog != nil {
+										fb.Model = pickDistinctCodexFallbackModel(codexCatalog.Peek(), c.LLM, c.LLM.Fallbacks, -1)
+									}
+								}
 								if llmPresetNeedsAPIKey(chosen.ID) {
 									fb.CredentialKey = fallbackCredentialSlot(fb, c.LLM, len(c.LLM.Fallbacks))
 								}
 								c.LLM.Fallbacks = append(append([]domain.LLMConfig(nil), c.LLM.Fallbacks...), fb)
 								return c
 							})
+							if addedCodex && codexAvailable && probeCodex != nil {
+								probeCodex()
+							}
 							s.settingsDirty.Set(true)
 							fallbackRev.Set(fallbackRev.Peek() + 1)
 						})
 					})
 				} else {
-					mygoui.Text(t(s.tr, lang, "settings.aiFallbackMaxHint")).Style(mutedTextStyle)
+					mygoui.Text(t(s.tr, lang, "settings.aiFallbackMaxHint")).Style(mutedTextStyle, style.Width(style.Fill))
 				}
 			})
 		})
