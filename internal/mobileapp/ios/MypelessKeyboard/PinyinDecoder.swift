@@ -108,8 +108,248 @@ struct PinyinDecoder {
         return results
     }
 
+    private static let chineseModeTwoLetterEnglish: Set<String> = [
+        "AI", "UI", "UX", "OS", "IP", "PR", "CI", "CD", "DB", "QA",
+        "PM", "OK", "VS", "TV", "VR", "AR", "IO", "JS", "TS", "Go",
+        "ID", "HR", "VP", "IT", "PC", "KV"
+    ]
+
     private static func hasUpperASCII(_ text: String) -> Bool {
         text.utf8.contains { (65...90).contains($0) }
+    }
+
+    private static func hasASCIILetter(_ text: String) -> Bool {
+        text.utf8.contains { (65...90).contains($0) || (97...122).contains($0) }
+    }
+
+    private static func containsHan(_ text: String) -> Bool {
+        for s in text.unicodeScalars {
+            let v = s.value
+            if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) ||
+               (0xF900...0xFAFF).contains(v) || (0x20000...0x2FA1F).contains(v) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func allowEnglishInChinese(_ word: String, keyLength: Int, hasChineseExact: Bool) -> Bool {
+        if keyLength < 2 { return false }
+        if keyLength == 2 { return chineseModeTwoLetterEnglish.contains(word) }
+        if keyLength == 3 { return hasUpperASCII(word) || !hasChineseExact }
+        return true
+    }
+
+    private static func isPinyinVowel(_ b: UInt8) -> Bool {
+        b == 97 || b == 101 || b == 105 || b == 111 || b == 117 || b == 118
+    }
+
+    private static func generateChineseFuzzyVariants(_ raw: String, phoneticOnly: Bool) -> [(String, Int)] {
+        let bytes = Array(raw.utf8)
+        guard (2...20).contains(bytes.count), !bytes.contains(39) else { return [] }
+        var out = [(String, Int)]()
+        var seen: [String: Int] = [raw: 0]
+        func add(_ s: String, _ penalty: Int) {
+            guard !s.isEmpty, s.utf8.count <= 24, out.count < 32 else { return }
+            if let prev = seen[s] {
+                if penalty < prev {
+                    seen[s] = penalty
+                    if let idx = out.firstIndex(where: { $0.0 == s }) {
+                        out[idx].1 = penalty
+                    }
+                }
+                return
+            }
+            seen[s] = penalty
+            out.append((s, penalty))
+        }
+
+        // 1. ü spelling compatibility (j/q/x/y + v -> u; l/n + ue/ve/u/v)
+        if bytes.contains(118) { // 'v'
+            var copy = bytes
+            var changed = false
+            for i in 1..<copy.count {
+                let p = copy[i - 1]
+                if copy[i] == 118 && (p == 106 || p == 113 || p == 120 || p == 121) { // j q x y
+                    copy[i] = 117 // 'u'
+                    changed = true
+                }
+            }
+            if changed {
+                add(String(decoding: copy, as: UTF8.self), 160)
+            }
+        }
+        for (from, to) in [("lue", "lve"), ("lve", "lue"), ("nue", "nve"), ("nve", "nue")] {
+            if let r = raw.range(of: from) {
+                var s = raw
+                s.replaceSubrange(r, with: to)
+                add(s, 160)
+            }
+        }
+        if bytes.count <= 4 {
+            for (from, to) in [("lu", "lv"), ("lv", "lu"), ("nu", "nv"), ("nv", "nu")] {
+                if let r = raw.range(of: from) {
+                    var s = raw
+                    s.replaceSubrange(r, with: to)
+                    add(s, 160)
+                }
+            }
+        }
+
+        // 2. Flat / retroflex initials (z<->zh, c<->ch, s<->sh)
+        var sites = [(pos: Int, remove: Bool)]()
+        for i in bytes.indices where sites.count < 2 {
+            let c = bytes[i]
+            guard c == 122 || c == 99 || c == 115 else { continue } // z c s
+            if i > 0 {
+                let p = bytes[i - 1]
+                if !isPinyinVowel(p) && p != 110 && p != 103 { continue } // n g
+            }
+            if i + 1 < bytes.count && bytes[i + 1] == 104 { // 'h'
+                sites.append((i, true))
+            } else if i + 1 < bytes.count && isPinyinVowel(bytes[i + 1]) {
+                sites.append((i, false))
+            }
+        }
+        func applySite(_ arr: [UInt8], _ site: (pos: Int, remove: Bool)) -> [UInt8] {
+            var copy = arr
+            if site.remove {
+                copy.remove(at: site.pos + 1)
+            } else {
+                copy.insert(104, at: site.pos + 1) // 'h'
+            }
+            return copy
+        }
+        for st in sites {
+            add(String(decoding: applySite(bytes, st), as: UTF8.self), 160)
+        }
+        if sites.count == 2 {
+            let both = applySite(applySite(bytes, sites[1]), sites[0])
+            add(String(decoding: both, as: UTF8.self), 192)
+        }
+
+        // 3. Front / back nasals (an<->ang, en<->eng, in<->ing), merged ng+g (yingai->yinggai), in->ian
+        if bytes.count >= 2 {
+            for i in 0..<(bytes.count - 1) {
+                let v = bytes[i]
+                guard bytes[i + 1] == 110, v == 97 || v == 101 || v == 105 || v == 111 else { continue } // a e i o + n
+                if i + 2 < bytes.count && bytes[i + 2] == 103 { // 'g'
+                    if i + 3 < bytes.count {
+                        let nxt = bytes[i + 3]
+                        if nxt == 97 || nxt == 101 || nxt == 111 || nxt == 117 { // a e o u
+                            var copy = bytes
+                            copy.insert(103, at: i + 3)
+                            add(String(decoding: copy, as: UTF8.self), 160)
+                        }
+                    }
+                    if v != 111 { // not 'o'
+                        var copy = bytes
+                        copy.remove(at: i + 2)
+                        add(String(decoding: copy, as: UTF8.self), 160)
+                    }
+                } else if i + 2 == bytes.count || !isPinyinVowel(bytes[i + 2]) {
+                    if v != 111 {
+                        var copy = bytes
+                        copy.insert(103, at: i + 2)
+                        add(String(decoding: copy, as: UTF8.self), 160)
+                        if v == 105 { // in -> ian
+                            var ian = bytes
+                            ian.insert(97, at: i + 1)
+                            add(String(decoding: ian, as: UTF8.self), 200)
+                        }
+                    }
+                }
+            }
+        }
+
+        if phoneticOnly || bytes.count < 4 { return out }
+
+        // 4. Double-tap deduplication (niihao->nihao, wommen->women)
+        for i in 0..<(bytes.count - 1) where bytes[i] == bytes[i + 1] {
+            var copy = bytes
+            copy.remove(at: i)
+            add(String(decoding: copy, as: UTF8.self), 192)
+        }
+
+        // 5. Adjacent transposition (nhiao->nihao, womne->women, shenem->shenme, kyei->keyi)
+        for i in 0..<(bytes.count - 1) where bytes[i] != bytes[i + 1] {
+            var copy = bytes
+            copy.swapAt(i, i + 1)
+            add(String(decoding: copy, as: UTF8.self), 224)
+        }
+
+        // 6. Missing trailing letter for multi-syllable phrases (buhaoyis->buhaoyisi)
+        if bytes.count >= 5 {
+            for tail: UInt8 in [105, 101, 97, 111, 117, 103, 110] { // i e a o u g n
+                var copy = bytes
+                copy.append(tail)
+                add(String(decoding: copy, as: UTF8.self), 256)
+            }
+        }
+        return out
+    }
+
+    private static func generateQWERTYNeighborVariants(_ raw: String) -> [(String, Int)] {
+        let bytes = Array(raw.utf8)
+        guard (4...12).contains(bytes.count), !bytes.contains(39) else { return [] }
+        var out = [(String, Int)]()
+        var seen: Set<String> = [raw]
+        for i in bytes.indices {
+            guard let neighbors = qwertyNeighbors[bytes[i]] else { continue }
+            for n in neighbors {
+                var copy = bytes
+                copy[i] = n
+                let s = String(decoding: copy, as: UTF8.self)
+                if seen.insert(s).inserted {
+                    out.append((s, 320))
+                    if out.count >= 32 { return out }
+                }
+            }
+        }
+        return out
+    }
+
+    private func fuzzyChinese(_ raw: String, previous: String, generation: Int,
+                              phoneticOnly: Bool, minFreq: Int) throws -> [(candidate: PinyinCandidate, score: Int, freq: Int)] {
+        let prevTransitions: [(Int, Int)]
+        if !previous.isEmpty, let base, let word = try base.find(previous) {
+            prevTransitions = try base.successors(word.id)
+        } else {
+            prevTransitions = []
+        }
+        var hits = [String: (entry: Entry, score: Int)]()
+        func probe(_ variants: [(String, Int)]) throws {
+            for (vKey, penalty) in variants {
+                try Task.checkCancellation()
+                let regular = try base?.lookup(vKey, short: false, complete: false, limit: 3)
+                let custom = try personal?.lookup(vKey, short: false, complete: false, limit: 3)
+                var domainExact = [MPYFile.Word]()
+                for pack in domains {
+                    domainExact += try pack.lookup(vKey, short: false, complete: false, limit: 3).exact
+                }
+                let entries = try merge(regular?.exact ?? [], custom?.exact ?? [], domainWords: domainExact, short: false)
+                for entry in entries.prefix(3) {
+                    guard Self.containsHan(entry.text), entry.freq >= minFreq else { continue }
+                    let weight = prevTransitions.first { $0.0 == entry.baseID }?.1 ?? 0
+                    let s = entry.score + weight - penalty
+                    if let old = hits[entry.text], old.score >= s { continue }
+                    hits[entry.text] = (entry, s)
+                }
+            }
+        }
+        try probe(Self.generateChineseFuzzyVariants(raw, phoneticOnly: phoneticOnly))
+        let bestPhaseAFreq = hits.values.map { $0.entry.freq }.max() ?? 0
+        if !phoneticOnly && bestPhaseAFreq < 50_000 {
+            try probe(Self.generateQWERTYNeighborVariants(raw))
+        }
+        guard !hits.isEmpty else { return [] }
+        return hits.values.sorted { a, b in
+            if a.score != b.score { return a.score > b.score }
+            if a.entry.freq != b.entry.freq { return a.entry.freq > b.entry.freq }
+            return a.entry.text.utf8.lexicographicallyPrecedes(b.entry.text.utf8)
+        }.prefix(5).map {
+            (PinyinCandidate(text: $0.entry.text, consumed: raw.utf8.count, last: $0.entry.text, generation: generation), $0.score, $0.entry.freq)
+        }
     }
 
     private static func englishScore(_ word: MPYFile.Word) -> Int {
@@ -124,7 +364,11 @@ struct PinyinDecoder {
         var paths = [[Path]](repeating: [], count: keys.count + 1)
         paths[0] = [Path(previous)]
         var whole = [PinyinCandidate](), prefix = [PinyinCandidate](), pinned = [PinyinCandidate]()
+        var wholeExactCount = 0
+        var hasExactZhFull = false
+        var topExactZhFreq = 0
         var englishExact = [PinyinCandidate](), englishCompletions = [PinyinCandidate]()
+        var hasExactBrandedEn = false
 
         func candidate(_ text: String, _ count: Int, _ last: String) -> PinyinCandidate {
             PinyinCandidate(text: text, consumed: count, last: last, generation: generation)
@@ -160,6 +404,7 @@ struct PinyinDecoder {
                 var exact = [Entry](), completions = [Entry]()
                 var exactWords = Set<String>()
                 var matched = false
+                var segHasZhFullExact = false
 
                 if zhMatchedPrefix {
                     for short in [false, true] {
@@ -176,17 +421,27 @@ struct PinyinDecoder {
                             if complete && !d.completions.isEmpty { domainComp += d.completions }
                         }
                         matched = matched || regular?.hasPrefix == true || custom?.hasPrefix == true || domainMatched
-                        let entries = try merge(regular?.exact ?? [], custom?.exact ?? [], domainWords: domainExact, short: short)
-                            .filter { exactWords.insert($0.text).inserted }
+                        let rawEntries = try merge(regular?.exact ?? [], custom?.exact ?? [], domainWords: domainExact, short: short)
+                        let entries = rawEntries.filter { entry in
+                            if short {
+                                if !Self.containsHan(entry.text) { return false }
+                                if !complete && Self.hasASCIILetter(entry.text) { return false }
+                            }
+                            return exactWords.insert(entry.text).inserted
+                        }
+                        if !short && entries.contains(where: { Self.containsHan($0.text) }) {
+                            segHasZhFullExact = true
+                        }
                         exact += entries.prefix(fetchLimit)
                         if complete {
                             completions += try merge(regular?.completions ?? [], custom?.completions ?? [], domainWords: domainComp, short: false)
                         }
                         for entry in entries.prefix(16) {
+                            let midShortPenalty = (short && end - start == 1 && end < keys.count) ? 576 : 0
                             for (i, path) in paths[start].enumerated() {
                                 let weight = transitions[i].first { $0.0 == entry.baseID }?.1 ?? 0
                                 let splitPenalty = path.count > 0 ? 768 : 0
-                                let score = path.score + entry.score + weight - splitPenalty
+                                let score = path.score + entry.score + weight - splitPenalty - midShortPenalty
                                 retain(Path(entry.text, score: score, previous: path), at: end)
                             }
                         }
@@ -194,15 +449,18 @@ struct PinyinDecoder {
                     if !matched { zhMatchedPrefix = false }
                 }
 
-                // Seamless bilingual mixed input: allow English words (e.g. GitHub, Docker, AI)
-                // inside Chinese typing and mixed segmentation (e.g. aimoxing -> AI模型, yongdocker -> 用Docker).
+                // Seamless bilingual mixed input: allow whitelisted 2-letter tech acronyms (AI/UI/Go/...)
+                // and len>=3 English/brand terms without letting 2-letter/element/lowercase English hijack Chinese.
                 if enMatchedPrefix, let english {
                     let enRes = try english.lookup(key, short: false, complete: complete, limit: complete ? 8 : 4)
                     if !enRes.hasPrefix {
                         enMatchedPrefix = false
                     } else {
+                        let allowedExact = enRes.exact.filter {
+                            Self.allowEnglishInChinese($0.text, keyLength: end - start, hasChineseExact: segHasZhFullExact)
+                        }
                         if end - start >= 2 {
-                            for word in enRes.exact.prefix(4) {
+                            for word in allowedExact.prefix(4) {
                                 let eScore = Self.englishScore(word)
                                 for path in paths[start] {
                                     let splitPenalty = path.count > 0 ? 768 : 0
@@ -212,7 +470,10 @@ struct PinyinDecoder {
                             }
                         }
                         if complete {
-                            englishExact = enRes.exact.map { candidate($0.text, keys.count, $0.text) }
+                            englishExact = allowedExact.map { candidate($0.text, keys.count, $0.text) }
+                            if keys.count >= 3 && enRes.exact.contains(where: { Self.hasUpperASCII($0.text) }) {
+                                hasExactBrandedEn = true
+                            }
                             if keys.count >= 3 {
                                 englishCompletions = enRes.completions.prefix(6).map { candidate($0.text, keys.count, $0.text) }
                             }
@@ -234,6 +495,11 @@ struct PinyinDecoder {
                 let choices = exact.map { candidate($0.text, consumed, $0.text) }
                 if consumed == keys.count {
                     pinned = exact.filter { $0.pinned }.map { candidate($0.text, consumed, $0.text) }
+                    for e in exact where !e.short && Self.containsHan(e.text) {
+                        hasExactZhFull = true
+                        if e.freq > topExactZhFreq { topExactZhFreq = e.freq }
+                    }
+                    wholeExactCount = exact.filter { !$0.short }.count
                     let unique = completions.filter { exactWords.insert($0.text).inserted }
                     let compLimit = topLimit > 32 ? min(topLimit, 48) : 32
                     let top = unique.sorted(by: staticOrder).prefix(compLimit)
@@ -241,33 +507,70 @@ struct PinyinDecoder {
                 } else if !choices.isEmpty { prefix = choices }
             }
         }
+
+        let bestPath = paths[keys.count].first.flatMap { $0.count > 0 ? $0 : nil }
+        var fuzzy = [(candidate: PinyinCandidate, score: Int, freq: Int)]()
+        if pinned.isEmpty && !hasExactBrandedEn && !keys.contains(39) && (2...20).contains(keys.count) {
+            if !hasExactZhFull {
+                fuzzy = try fuzzyChinese(raw, previous: previous, generation: generation, phoneticOnly: false, minFreq: 1)
+            } else if topExactZhFreq < 30_000 {
+                fuzzy = try fuzzyChinese(raw, previous: previous, generation: generation,
+                                         phoneticOnly: true, minFreq: max(2000, topExactZhFreq * 2))
+            }
+        }
+        let promoteFuzzy = !hasExactZhFull && !fuzzy.isEmpty && (
+            bestPath == nil ||
+            (bestPath!.count >= 2 && fuzzy[0].score > bestPath!.score) ||
+            (bestPath!.count == 1 && !Self.containsHan(bestPath!.text) && !Self.hasUpperASCII(bestPath!.text) && fuzzy[0].score > bestPath!.score)
+        )
+
+        var enTypo = [PinyinCandidate]()
+        if !hasExactZhFull && englishExact.isEmpty && englishCompletions.isEmpty && english != nil && keys.count >= 4 && !keys.contains(39) {
+            enTypo = try decodeEnglish(raw, limit: 3).map { candidate($0, keys.count, $0) }
+        }
+        let enSuggested = !englishCompletions.isEmpty ? englishCompletions : enTypo
+        let promoteEnSuggested = !hasExactZhFull && !promoteFuzzy && englishExact.isEmpty && !enSuggested.isEmpty &&
+            Self.hasUpperASCII(enSuggested[0].text) &&
+            (bestPath == nil || (bestPath!.count >= 2 && Self.hasASCIILetter(bestPath!.text)))
+
         var result = pinned
-        if let best = paths[keys.count].first, best.count > 0 {
+        if promoteFuzzy {
+            result += fuzzy.map { $0.candidate }
+        }
+        if promoteEnSuggested {
+            result += enSuggested
+        }
+        if let best = bestPath {
             result.append(candidate(best.text, keys.count, best.last))
+        }
+        if !promoteFuzzy && !hasExactZhFull {
+            result += fuzzy.map { $0.candidate }
         }
         if !englishExact.isEmpty {
             if whole.isEmpty {
                 result += englishExact
+            } else if let firstWhole = whole.first {
+                result.append(firstWhole)
+                result += englishExact.prefix(2)
+                result += whole.dropFirst()
+                result += englishExact.dropFirst(2)
             } else {
-                // Keep top Chinese candidate first, surface exact English/tech term in top slots.
-                if let firstWhole = whole.first {
-                    result.append(firstWhole)
-                    result += englishExact.prefix(2)
-                    result += whole.dropFirst()
-                    result += englishExact.dropFirst(2)
-                } else {
-                    result += englishExact
-                }
+                result += englishExact
             }
+        } else if hasExactZhFull && !fuzzy.isEmpty {
+            let splitAt = min(wholeExactCount, whole.count)
+            result += whole.prefix(splitAt)
+            result += fuzzy.map { $0.candidate }
+            result += whole.dropFirst(splitAt)
         } else {
             result += whole
         }
-        if whole.isEmpty && !englishCompletions.isEmpty {
-            result += englishCompletions
+        if !promoteEnSuggested && whole.isEmpty && !enSuggested.isEmpty {
+            result += enSuggested
         }
         result += prefix
-        if !englishCompletions.isEmpty && !whole.isEmpty {
-            result += englishCompletions.prefix(2)
+        if !promoteEnSuggested && !enSuggested.isEmpty && !whole.isEmpty {
+            result += enSuggested.prefix(2)
         }
         if result.isEmpty { result.append(candidate(raw, keys.count, "")) }
         var seen = [Int: Set<String>]()
@@ -287,10 +590,10 @@ struct PinyinDecoder {
         104: [103, 121, 117, 106, 110, 98], // h
         105: [117, 106, 107, 111],      // i
         106: [104, 117, 105, 107, 109, 110], // j
-        107: [106, 105, 111, 108, 109], // k
+        107: [109, 106, 105, 111, 108], // k: m j i o l
         108: [107, 111, 112],           // l
         109: [110, 106, 107],           // m
-        110: [98, 104, 106, 109],       // n
+        110: [109, 98, 104, 106],       // n: m b h j
         111: [105, 107, 108, 112],      // o
         112: [111, 108],                // p
         113: [119, 97],                 // q

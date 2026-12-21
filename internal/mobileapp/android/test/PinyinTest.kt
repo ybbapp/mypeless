@@ -490,6 +490,87 @@ private fun testV2Engine(base: PinyinPack, personalPack: PinyinPack) {
     check(multi.decodeEnglish("dokcer", 10).first().text == "Docker") // transposition
     check(multi.decodeEnglish("gihub", 10).first().text == "GitHub") // insertion/missing letter
     check(multi.decodeEnglish("foo_bar", 10).isEmpty()) // code identifier protected
+
+    // 6. Anti-hijack (2-letter/element English + English short-key block) & Chinese fuzzy/typo recovery
+    val fuzzyBaseBytes = buildMpy1(
+        personal = false,
+        revision = 1L,
+        inputWords = listOf(
+            BuildWord("地", 360000, listOf("di" to "d")),
+            BuildWord("第", 4000, listOf("di" to "d")),
+            BuildWord("那", 590000, listOf("na" to "n")),
+            BuildWord("和", 6600000, listOf("he" to "h")),
+            BuildWord("给", 590000, listOf("gei" to "g")),
+            BuildWord("你", 1500000, listOf("ni" to "n")),
+            BuildWord("好", 6400000, listOf("hao" to "h")),
+            BuildWord("我", 5000000, listOf("wo" to "w")),
+            BuildWord("应", 50000, listOf("ying" to "y")),
+            BuildWord("字", 50000, listOf("zi" to "z")),
+            BuildWord("到", 200000, listOf("dao" to "d")),
+            BuildWord("不好", 40000, listOf("buhao" to "bh")),
+            BuildWord("以", 300000, listOf("yi" to "y")),
+            BuildWord("上", 500000, listOf("shang" to "s")),
+            BuildWord("你好", 180000, listOf("nihao" to "nh")),
+            BuildWord("我们", 1500000, listOf("women" to "wm")),
+            BuildWord("什么", 400000, listOf("shenme" to "sm")),
+            BuildWord("应该", 300000, listOf("yinggai" to "yg")),
+            BuildWord("知道", 300000, listOf("zhidao" to "zd")),
+            BuildWord("时候", 250000, listOf("shihou" to "sh")),
+            BuildWord("死后", 18000, listOf("sihou" to "sh")),
+            BuildWord("真的", 480000, listOf("zhende" to "zd")),
+            BuildWord("不好意思", 150000, listOf("buhaoyisi" to "bhys")),
+            BuildWord("可以", 1500000, listOf("keyi" to "ky")),
+            BuildWord("喜欢", 260000, listOf("xihuan" to "xh")),
+            BuildWord("觉得", 280000, listOf("juede" to "jd")),
+            BuildWord("略", 8000, listOf("lve" to "l")),
+            BuildWord("女", 50000, listOf("nv" to "n")),
+            BuildWord("所以", 1700000, listOf("suoyi" to "sy")),
+            BuildWord("怎么样", 150000, listOf("zenmeyang" to "zmy")),
+            BuildWord("iPad Air", 1500, listOf("ipadair" to "i"))
+        )
+    )
+    val fuzzyEnBytes = buildMpy1(
+        personal = false,
+        revision = 1L,
+        inputWords = listOf(
+            BuildWord("AI", 500000, listOf("ai" to "ai")),
+            BuildWord("Docker", 500000, listOf("docker" to "docker")),
+            BuildWord("GitHub", 500000, listOf("github" to "github")),
+            BuildWord("di", 2000, listOf("di" to "di")),
+            BuildWord("Na", 12000, listOf("na" to "na")),
+            BuildWord("He", 518000, listOf("he" to "he")),
+            BuildWord("he", 518000, listOf("he" to "he")),
+            BuildWord("woken", 1000, listOf("woken" to "woken"))
+        )
+    )
+    val fuzzyDec = PinyinDecoder(
+        PinyinPack(ByteBuffer.wrap(fuzzyBaseBytes), false),
+        null,
+        english = PinyinPack(ByteBuffer.wrap(fuzzyEnBytes), false, PinyinPack.ENGLISH_LIMIT)
+    )
+    for ((k, first, forbid) in listOf(
+        Triple("di", "地", listOf("di")),
+        Triple("na", "那", listOf("Na")),
+        Triple("he", "和", listOf("He", "he"))
+    )) {
+        val got = fuzzyDec.decode(k, 1, limit = 5).map { it.text }
+        check(got.first() == first) { "Expected $first for $k, got $got" }
+        for (bad in forbid) check(bad !in got) { "$k hijacked by $bad: $got" }
+    }
+    for ((k, want, maxIdx) in listOf(
+        Triple("yingai", "应该", 0), Triple("zidao", "知道", 0), Triple("sihou", "时候", 2),
+        Triple("zende", "真的", 0), Triple("zenmeyan", "怎么样", 0), Triple("shuoyi", "所以", 0),
+        Triple("jvede", "觉得", 0), Triple("lue", "略", 0), Triple("nhiao", "你好", 0),
+        Triple("womne", "我们", 0), Triple("shenem", "什么", 0), Triple("buhaoyis", "不好意思", 0),
+        Triple("niihao", "你好", 0), Triple("kyei", "可以", 0), Triple("woken", "我们", 0),
+        Triple("xihuna", "喜欢", 0), Triple("yingagi", "应该", 0), Triple("nihoa", "你好", 0),
+        Triple("shenne", "什么", 0), Triple("wommen", "我们", 0)
+    )) {
+        val got = fuzzyDec.decode(k, 1, limit = 5)
+        val idx = got.indexOfFirst { it.text == want && it.consumed == k.length }
+        check(idx in 0..maxIdx) { "Fuzzy $k expected $want within #${maxIdx + 1}, got ${got.map { it.text }}" }
+    }
+    check(fuzzyDec.decode("nhiao", 1, limit = 5).none { "iPad" in it.text })
 }
 
 private fun testLayoutSpec() {
@@ -1213,12 +1294,50 @@ fun main(args: Array<String>) {
                 "hbm" to "HBM",
                 "github" to "GitHub",
                 "dizhishipei" to "低秩适配",
-                "quoudianrong" to "去耦电容"
+                "quoudianrong" to "去耦电容",
+                "jintiantianqizhenhao" to "今天天气真好",
+                "womendouhenxihuan" to "我们都很喜欢",
+                "yingai" to "应该",
+                "zidao" to "知道",
+                "sihou" to "时候",
+                "nhiao" to "你好",
+                "womne" to "我们",
+                "shenem" to "什么",
+                "buhaoyis" to "不好意思",
+                "niihao" to "你好",
+                "kyei" to "可以",
+                "woken" to "我们",
+                "xihuna" to "喜欢",
+                "yingagi" to "应该",
+                "nihoa" to "你好",
+                "shenne" to "什么",
+                "wommen" to "我们",
+                "zende" to "真的",
+                "zenmeyan" to "怎么样",
+                "jvede" to "觉得"
             )) {
                 val choices = production.decode(query, 1, limit = 16)
                 val hitIdx = choices.indexOfFirst { it.text == expected && it.consumed == query.length }
-                println("decode $query -> top=${choices.take(3).map { it.text }} hit=${if (hitIdx >= 0) "#${hitIdx + 1}" else "MISS"}")
+                println("decode $query -> top=${choices.take(5).map { "${it.text}(${it.consumed})" }} hit=${if (hitIdx >= 0) "#${hitIdx + 1}" else "MISS"}")
                 check(hitIdx in 0..4) { "decode $query missing $expected in top 5: ${choices.take(10).map { it.text }}" }
+            }
+
+            // Verify polyphone & 2-letter English/Traditional anti-hijack on real v2 packs
+            for ((query, first, forbid) in listOf(
+                Triple("di", "地", listOf("的", "di", "提")),
+                Triple("fou", "否", listOf("不", "妚", "紑")),
+                Triple("liao", "聊", listOf("了")),
+                Triple("hu", "户", listOf("和", "戏", "核")),
+                Triple("na", "那", listOf("Na", "内", "南")),
+                Triple("he", "和", listOf("He", "he")),
+                Triple("gei", "给", listOf("給"))
+            )) {
+                val top5 = production.decode(query, 1, limit = 16).take(5)
+                println("clean $query -> top5=${top5.map { "${it.text}(${it.consumed})" }}")
+                check(top5.first().text == first) { "clean $query expected first $first, got ${top5.map { it.text }}" }
+                for (bad in forbid) {
+                    check(top5.none { it.text == bad }) { "clean $query hijacked by $bad: ${top5.map { it.text }}" }
+                }
             }
 
             // Verify real pack-tech-*.pack install via IMEPackStore whole-file SHA-256 contract

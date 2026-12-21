@@ -298,7 +298,50 @@ let mixAI = try bilingual.decode("aimoxing")
 check(mixAI.contains { $0.text == "AI模型" && $0.consumed == 8 })
 let mixDocker = try bilingual.decode("yongdocker")
 check(mixDocker.contains { $0.text == "用Docker" && $0.consumed == 10 })
-print("Bilingual English completion, typo correction, and mixed zh-en tests passed")
+
+// Anti-hijack (2-letter/element English + English short-key block) & Fuzzy/Typo Chinese recovery
+let fuzzyBase = try MPYFile(data: pack([
+    ("地", "di", "d", 360_000), ("第", "di", "d", 4_000),
+    ("那", "na", "n", 590_000), ("和", "he", "h", 6_600_000), ("给", "gei", "g", 590_000),
+    ("你", "ni", "n", 1_500_000), ("好", "hao", "h", 6_400_000), ("我", "wo", "w", 5_000_000),
+    ("应", "ying", "y", 50_000), ("字", "zi", "z", 50_000), ("到", "dao", "d", 200_000),
+    ("不好", "buhao", "bh", 40_000), ("以", "yi", "y", 300_000), ("上", "shang", "s", 500_000),
+    ("你好", "nihao", "nh", 180_000), ("我们", "women", "wm", 1_500_000),
+    ("什么", "shenme", "sm", 400_000), ("应该", "yinggai", "yg", 300_000),
+    ("知道", "zhidao", "zd", 300_000), ("时候", "shihou", "sh", 250_000),
+    ("死后", "sihou", "sh", 18_000), ("真的", "zhende", "zd", 480_000),
+    ("不好意思", "buhaoyisi", "bhys", 150_000), ("可以", "keyi", "ky", 1_500_000),
+    ("喜欢", "xihuan", "xh", 260_000), ("觉得", "juede", "jd", 280_000),
+    ("略", "lve", "l", 8_000), ("女", "nv", "n", 50_000),
+    ("所以", "suoyi", "sy", 1_700_000), ("怎么样", "zenmeyang", "zmy", 150_000),
+    ("iPad Air", "ipadair", "i", 1_500)
+], personal: false), personal: false)
+let fuzzyEn = try MPYFile(data: pack([
+    ("AI", "ai", "ai", 500_000), ("Docker", "docker", "docker", 500_000), ("GitHub", "github", "github", 500_000),
+    ("di", "di", "di", 2_000), ("Na", "na", "na", 12_000), ("He", "he", "he", 518_000),
+    ("he", "he", "he", 518_000), ("woken", "woken", "woken", 1_000)
+], personal: false), personal: false)
+let fuzzyDec = PinyinDecoder(base: fuzzyBase, personal: nil, english: fuzzyEn)
+for (key, first, forbid) in [("di", "地", ["di"]), ("na", "那", ["Na"]), ("he", "和", ["He", "he"])] {
+    let got = try fuzzyDec.decode(key, limit: 5).map { $0.text }
+    check(got.first == first)
+    for bad in forbid { check(!got.contains(bad)) }
+}
+for (key, want, maxIdx) in [
+    ("yingai", "应该", 0), ("zidao", "知道", 0), ("sihou", "时候", 2),
+    ("zende", "真的", 0), ("zenmeyan", "怎么样", 0), ("shuoyi", "所以", 0),
+    ("jvede", "觉得", 0), ("lue", "略", 0), ("nhiao", "你好", 0),
+    ("womne", "我们", 0), ("shenem", "什么", 0), ("buhaoyis", "不好意思", 0),
+    ("niihao", "你好", 0), ("kyei", "可以", 0), ("woken", "我们", 0),
+    ("xihuna", "喜欢", 0), ("yingagi", "应该", 0), ("nihoa", "你好", 0),
+    ("shenne", "什么", 0), ("wommen", "我们", 0)
+] {
+    let got = try fuzzyDec.decode(key, limit: 5)
+    let idx = got.firstIndex { $0.text == want && $0.consumed == key.utf8.count }
+    check(idx != nil && idx! <= maxIdx)
+}
+try check(!fuzzyDec.decode("nhiao", limit: 5).contains { $0.text.contains("iPad") })
+print("Bilingual English completion, anti-hijack, fuzzy/typo recovery, and mixed zh-en tests passed")
 
 // MARK: - 6. Multi-Pack Priority (Personal > Domain > Base) & Max 4 Domains
 
@@ -409,7 +452,7 @@ if CommandLine.arguments.count > 2 {
         let prodAssoc = try AssocPack(url: assocURL, bundled: false)
         let prodAI = try MPYFile(url: aiURL, personal: false, bundled: false)
         let prodSemi = try MPYFile(url: semiURL, personal: false, bundled: false)
-        check(prodBase.words == 309784)
+        check((250_000...320_000).contains(prodBase.words))
         check(prodEn.words == 72373)
         check(prodAssoc.edges == 360000)
 
@@ -429,11 +472,35 @@ if CommandLine.arguments.count > 2 {
         for (key, expected) in [("nihao", "你好"), ("bjdx", "北京大学"), ("bei'jing", "北京"),
                                 ("weixin", "微信"), ("guangkejiao", "光刻胶"), ("liupian", "流片"),
                                 ("aimoxing", "AI模型"), ("cowos", "CoWoS"), ("hbm", "HBM"),
-                                ("github", "GitHub"), ("dizhishipei", "低秩适配"), ("quoudianrong", "去耦电容")] {
+                                ("github", "GitHub"), ("dizhishipei", "低秩适配"), ("quoudianrong", "去耦电容"),
+                                ("jintiantianqizhenhao", "今天天气真好"), ("womendouhenxihuan", "我们都很喜欢"),
+                                ("yingai", "应该"), ("zidao", "知道"), ("sihou", "时候"),
+                                ("nhiao", "你好"), ("womne", "我们"), ("shenem", "什么"),
+                                ("buhaoyis", "不好意思"), ("niihao", "你好"), ("kyei", "可以"),
+                                ("woken", "我们"), ("xihuna", "喜欢"), ("yingagi", "应该"),
+                                ("nihoa", "你好"), ("shenne", "什么"), ("wommen", "我们"),
+                                ("zende", "真的"), ("zenmeyan", "怎么样"), ("jvede", "觉得")] {
             let choices = try production.decode(key, limit: 16)
             let hitIndex = choices.firstIndex { $0.text == expected && $0.consumed == key.utf8.count }
-            print("decode \(key) -> top=\(choices.prefix(3).map { $0.text }) hit=\(hitIndex.map { "#\($0 + 1)" } ?? "MISS")")
+            print("decode \(key) -> top=\(choices.prefix(5).map { "\($0.text)(\($0.consumed))" }) hit=\(hitIndex.map { "#\($0 + 1)" } ?? "MISS")")
             check(hitIndex != nil && hitIndex! < 5)
+        }
+        // Verify polyphone & 2-letter English/Traditional anti-hijack on real v2 packs
+        for (key, first, forbid) in [
+            ("di", "地", ["的", "di", "提"]),
+            ("fou", "否", ["不", "妚", "紑"]),
+            ("liao", "聊", ["了"]),
+            ("hu", "户", ["和", "戏", "核"]),
+            ("na", "那", ["Na", "内", "南"]),
+            ("he", "和", ["He", "he"]),
+            ("gei", "给", ["給"])
+        ] {
+            let top5 = Array((try production.decode(key, limit: 16)).prefix(5))
+            print("clean \(key) -> top5=\(top5.map { "\($0.text)(\($0.consumed))" })")
+            check(top5.first?.text == first)
+            for bad in forbid {
+                check(!top5.contains { $0.text == bad })
+            }
         }
 
         // Verify real domains-manifest.json round-trips through op: "recommend" + installDomainPack

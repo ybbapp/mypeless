@@ -202,3 +202,142 @@ func TestVectors(t *testing.T) {
 	data, _ = json.MarshalIndent(obj{"format": 1, "baseVersion": 1, "bytes": len(b), "sha256": hex.EncodeToString(sum[:])}, "", "  ")
 	golden(t, "manifest.json", append(data, 10))
 }
+
+func TestFuzzyAndAntiHijack(t *testing.T) {
+	baseWords := []Word{
+		sample("地", "di", 360000),
+		sample("第", "di", 4000),
+		sample("那", "na", 590000),
+		sample("和", "he", 6600000),
+		sample("给", "gei", 590000),
+		sample("你", "ni", 1500000),
+		sample("好", "hao", 6400000),
+		sample("我", "wo", 5000000),
+		sample("应", "ying", 50000),
+		sample("爱", "ai", 80000),
+		sample("字", "zi", 50000),
+		sample("到", "dao", 200000),
+		sample("不好", "bu hao", 40000),
+		sample("以", "yi", 300000),
+		sample("上", "shang", 500000),
+		sample("你好", "ni hao", 180000),
+		sample("我们", "wo men", 1500000),
+		sample("什么", "shen me", 400000),
+		sample("应该", "ying gai", 300000),
+		sample("知道", "zhi dao", 300000),
+		sample("时候", "shi hou", 250000),
+		sample("死后", "si hou", 18000),
+		sample("真的", "zhen de", 480000),
+		sample("不好意思", "bu hao yi si", 150000),
+		sample("可以", "ke yi", 1500000),
+		sample("喜欢", "xi huan", 260000),
+		sample("觉得", "jue de", 280000),
+		sample("略", "lve", 8000),
+		sample("女", "nv", 50000),
+		sample("所以", "suo yi", 1700000),
+		sample("怎么样", "zen me yang", 150000),
+		sample("模型", "mo xing", 200000),
+		sample("用", "yong", 300000),
+		{Text: "iPad Air", Freq: 1500, Readings: []Reading{{Full: "ipadair", Short: "i"}}},
+	}
+	_, base := mustPack(t, false, 1, baseWords)
+	enWords := []Word{
+		{Text: "AI", Freq: 500000, Readings: []Reading{{Full: "ai", Short: "ai"}}},
+		{Text: "Docker", Freq: 500000, Readings: []Reading{{Full: "docker", Short: "docker"}}},
+		{Text: "GitHub", Freq: 500000, Readings: []Reading{{Full: "github", Short: "github"}}},
+		{Text: "di", Freq: 2000, Readings: []Reading{{Full: "di", Short: "di"}}},
+		{Text: "Na", Freq: 12000, Readings: []Reading{{Full: "na", Short: "na"}}},
+		{Text: "He", Freq: 518000, Readings: []Reading{{Full: "he", Short: "he"}}},
+		{Text: "he", Freq: 518000, Readings: []Reading{{Full: "he", Short: "he"}}},
+		{Text: "woken", Freq: 1000, Readings: []Reading{{Full: "woken", Short: "woken"}}},
+	}
+	enBytes, _ := mustPack(t, false, 1, enWords)
+	en, err := ParseEnglish(enBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := Decoder{Base: base, English: en}
+
+	// 1. No 2-letter/chemical-element English hijack in Chinese mode
+	for _, tc := range []struct {
+		key    string
+		first  string
+		forbid []string
+	}{
+		{"di", "地", []string{"di"}},
+		{"na", "那", []string{"Na"}},
+		{"he", "和", []string{"He", "he"}},
+	} {
+		got := d.Decode(tc.key, "", 5)
+		if len(got) == 0 || got[0].Text != tc.first {
+			t.Fatalf("%s: want first %s, got %v", tc.key, tc.first, got)
+		}
+		for _, bad := range tc.forbid {
+			for _, c := range got {
+				if c.Text == bad {
+					t.Fatalf("%s: hijacked by %s in %v", tc.key, bad, got)
+				}
+			}
+		}
+	}
+
+	// 2. Seamless mixed zh-en still works
+	for _, tc := range [][2]string{
+		{"aimoxing", "AI模型"},
+		{"yongdocker", "用Docker"},
+		{"github", "GitHub"},
+		{"gith", "GitHub"},
+		{"githbu", "GitHub"},
+	} {
+		got := d.Decode(tc[0], "", 5)
+		if len(got) == 0 || got[0].Text != tc[1] {
+			t.Fatalf("%s: want %s first, got %v", tc[0], tc[1], got)
+		}
+	}
+
+	// 3. Fuzzy pinyin & typo recovery (including blocking iPad Air via short)
+	for _, tc := range []struct {
+		key      string
+		want     string
+		maxIndex int
+	}{
+		{"yingai", "应该", 0},
+		{"zidao", "知道", 0},
+		{"sihou", "时候", 2},
+		{"zende", "真的", 0},
+		{"zenmeyan", "怎么样", 0},
+		{"shuoyi", "所以", 0},
+		{"jvede", "觉得", 0},
+		{"lue", "略", 0},
+		{"nhiao", "你好", 0},
+		{"womne", "我们", 0},
+		{"shenem", "什么", 0},
+		{"buhaoyis", "不好意思", 0},
+		{"niihao", "你好", 0},
+		{"kyei", "可以", 0},
+		{"woken", "我们", 0},
+		{"xihuna", "喜欢", 0},
+		{"yingagi", "应该", 0},
+		{"nihoa", "你好", 0},
+		{"shenne", "什么", 0},
+		{"wommen", "我们", 0},
+	} {
+		got := d.Decode(tc.key, "", 5)
+		idx := -1
+		for i, c := range got {
+			if c.Text == tc.want && c.Consumed == len(tc.key) {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 || idx > tc.maxIndex {
+			t.Fatalf("%s: want %s in top %d, got %v", tc.key, tc.want, tc.maxIndex+1, got)
+		}
+	}
+	// Verify nhiao never stitches English phrase via short key
+	for _, c := range d.Decode("nhiao", "", 5) {
+		if strings.Contains(c.Text, "iPad") {
+			t.Fatalf("nhiao polluted by English short key: %v", c)
+		}
+	}
+}

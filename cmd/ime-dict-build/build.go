@@ -75,6 +75,10 @@ func parse(data []byte) ([]entry, error) {
 }
 
 func dictionary(entries []entry, limit int) []imepack.Word {
+	return dictionaryWithLM(entries, limit, nil)
+}
+
+func dictionaryWithLM(entries []entry, limit int, lm *languageModel) []imepack.Word {
 	var words []imepack.Word
 	for _, x := range entries {
 		if len(words) == 0 || words[len(words)-1].Text != x.text {
@@ -95,7 +99,7 @@ func dictionary(entries []entry, limit int) []imepack.Word {
 		}
 		return cmp.Or(b.Freq-a.Freq, strings.Compare(a.Text, b.Text))
 	})
-	ids := map[string]int{}
+	ids := make(map[string]int, len(words))
 	remaining := limit - imepack.Header
 	for i, w := range words {
 		remaining -= 24 + len(w.Text)
@@ -126,6 +130,51 @@ func dictionary(entries []entry, limit int) []imepack.Word {
 			}
 		}
 	}
+	weights := make([]map[string]int, len(words))
+	for i, m := range counts {
+		if len(m) == 0 {
+			continue
+		}
+		var peak int64
+		for _, n := range m {
+			peak = max(peak, n)
+		}
+		weights[i] = make(map[string]int, len(m))
+		for target, n := range m {
+			weights[i][target] = 1 + int(1023*n/peak)
+		}
+	}
+	// Fuse libime-lm 2-gram transition probabilities into base-zh.pack Viterbi edges.
+	if lm != nil {
+		lmToWord := make([]int, len(lm.tokens))
+		for i, tok := range lm.tokens {
+			if wid, ok := ids[tok]; ok && han(tok) {
+				lmToWord[i] = wid
+			} else {
+				lmToWord[i] = -1
+			}
+		}
+		for _, b := range lm.bigrams {
+			from := lmToWord[b.from]
+			to := lmToWord[b.to]
+			if from < 0 || to < 0 || from == to {
+				continue
+			}
+			if b.prob < -3.6 {
+				continue
+			}
+			// Keep general LM transition weights in 1..512 (< splitPenalty 768) so they
+			// guide whole-sentence disambiguation without incentivizing spurious splits.
+			w := int(math.Round((float64(b.prob) + 3.8) / 3.4 * 512))
+			w = max(1, min(512, w))
+			target := words[to].Text
+			if weights[from] == nil {
+				weights[from] = map[string]int{target: w}
+			} else if w > weights[from][target] {
+				weights[from][target] = w
+			}
+		}
+	}
 	type link struct {
 		id int
 		imepack.Edge
@@ -134,20 +183,23 @@ func dictionary(entries []entry, limit int) []imepack.Word {
 	compare := func(a, b link) int {
 		return cmp.Or(b.Weight-a.Weight, strings.Compare(words[a.id].Text, words[b.id].Text), strings.Compare(a.Target, b.Target))
 	}
-	for i, m := range counts {
-		var peak int64
-		for _, n := range m {
-			peak = max(peak, n)
+	for i, m := range weights {
+		if len(m) == 0 {
+			continue
 		}
-		var local []link
-		for target, n := range m {
-			local = append(local, link{i, imepack.Edge{Target: target, Weight: 1 + int(1023*n/peak)}})
+		local := make([]link, 0, len(m))
+		for target, w := range m {
+			local = append(local, link{i, imepack.Edge{Target: target, Weight: w}})
 		}
 		slices.SortFunc(local, compare)
 		links = append(links, local[:min(16, len(local))]...)
 	}
 	slices.SortFunc(links, compare)
-	for _, l := range links[:min(len(links), remaining/8)] {
+	maxEdges := remaining / 8
+	if lm != nil {
+		maxEdges = min(maxEdges, 900000)
+	}
+	for _, l := range links[:min(len(links), maxEdges)] {
 		words[l.id].Edges = append(words[l.id].Edges, l.Edge)
 	}
 	return words

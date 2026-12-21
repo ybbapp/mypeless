@@ -72,9 +72,58 @@ func checkModern(files map[string][]byte, d imepack.Decoder) error {
 		{"yongdocker", "用Docker"},
 		{"gith", "GitHub"},
 		{"githbu", "GitHub"},
+		// Everyday & whole-sentence checks
+		{"shurufa", "输入法"},
+		{"buhaoyisi", "不好意思"},
+		{"jintiantianqizhenhao", "今天天气真好"},
+		{"womendouhenxihuan", "我们都很喜欢"},
+		// Fuzzy pinyin & typo recovery checks
+		{"yingai", "应该"},
+		{"zidao", "知道"},
+		{"sihou", "时候"},
+		{"zende", "真的"},
+		{"zenmeyan", "怎么样"},
+		{"shuoyi", "所以"},
+		{"jvede", "觉得"},
+		{"nhiao", "你好"},
+		{"womne", "我们"},
+		{"shenem", "什么"},
+		{"buhaoyis", "不好意思"},
+		{"niihao", "你好"},
+		{"kyei", "可以"},
+		{"woken", "我们"},
+		{"xihuna", "喜欢"},
+		{"yingagi", "应该"},
+		{"nihoa", "你好"},
+		{"shenne", "什么"},
+		{"wommen", "我们"},
 	} {
 		if err = check(item[0], item[1]); err != nil {
 			return err
+		}
+	}
+	// Polyphone & 2-letter English/Traditional anti-hijack regressions
+	for _, item := range []struct {
+		key       string
+		wantFirst string
+		forbidTop []string
+	}{
+		{"di", "地", []string{"的", "di", "提"}},
+		{"fou", "否", []string{"不", "妚", "紑"}},
+		{"liao", "聊", []string{"了", "liam", "liar", "Lao"}},
+		{"hu", "户", []string{"和", "戏", "核"}},
+		{"na", "那", []string{"Na", "内", "南"}},
+		{"he", "和", []string{"He", "he"}},
+		{"gei", "给", []string{"給"}},
+	} {
+		got := d.Decode(item.key, "", 5)
+		if len(got) == 0 || got[0].Text != item.wantFirst {
+			return fmt.Errorf("%s expected first %s, got %v", item.key, item.wantFirst, got)
+		}
+		for _, bad := range item.forbidTop {
+			if slices.ContainsFunc(got, func(c imepack.Candidate) bool { return c.Text == bad }) {
+				return fmt.Errorf("%s top-5 hijacked by %s: %v", item.key, bad, got)
+			}
 		}
 	}
 	for _, id := range []string{"tech-ai-dev", "tech-semi-ee"} {

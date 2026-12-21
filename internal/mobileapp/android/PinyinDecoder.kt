@@ -77,6 +77,10 @@ internal class PinyinDecoder(
                 val match = pack.lookup(key, abbr, complete, limit)
                 exists = exists || match.exists
                 fun add(word: PinyinPack.Word, prefix: Boolean) {
+                    if (abbr && !prefix) {
+                        if (!containsHan(word.text)) return
+                        if (!complete && hasAsciiLetter(word.text)) return
+                    }
                     val effectiveBonus = word.bonus + domainBoost
                     val old = merged[word.text]
                     val other = if (old != null) null else when {
@@ -105,17 +109,73 @@ internal class PinyinDecoder(
         )
     }
 
-    private fun englishSegmentEntry(segment: String): Entry? {
+    private fun englishSegmentEntry(segment: String, hasChineseExact: Boolean): Entry? {
         val en = english ?: return null
         if (segment.length < 2 || segment.any { it !in 'a'..'z' }) return null
-        val exact = en.lookup(segment, abbreviated = false, complete = false, limit = 2).exact
-        val best = exact.firstOrNull() ?: return null
-        val hasUpper = best.text.any { it.isUpperCase() }
-        // Protect short 2-3 letter lowercase Chinese pinyin syllables from being hijacked by English words,
-        // while allowing branded/tech acronyms (AI, Go, UI, LLM, Docker, GitHub, Python).
-        if (segment.length == 2 && !hasUpper) return null
-        if (segment.length == 3 && !hasUpper && base?.lookup(segment, false, false, 1)?.exact?.isNotEmpty() == true) return null
-        return Entry(best.text, best.freq, if (hasUpper) 64 else 0, -1, -1, abbreviated = false, completion = false)
+        val exact = en.lookup(segment, abbreviated = false, complete = false, limit = 4).exact
+        val best = exact.firstOrNull { allowEnglishInChinese(it.text, segment.length, hasChineseExact) } ?: return null
+        val hasUpper = hasUpperAscii(best.text)
+        return Entry(best.text, best.freq, if (hasUpper) 64 else -192, -1, -1, abbreviated = false, completion = false)
+    }
+
+    private data class FuzzyHit(val candidate: Candidate, val score: Int, val freq: Int)
+
+    private fun fuzzyChinese(
+        raw: String,
+        generation: Long,
+        previous: String,
+        phoneticOnly: Boolean,
+        minFreq: Int
+    ): List<FuzzyHit> {
+        val prevWeights = transitionMap(previous)
+        val packs = buildList {
+            if (base != null) add(base to 0)
+            for (domain in mountedDomains) add(domain to 64)
+            if (personal != null) add(personal to 0)
+        }
+        if (packs.isEmpty()) return emptyList()
+        val hits = HashMap<String, FuzzyHit>()
+        fun probe(variants: List<Pair<String, Int>>) {
+            for ((vKey, penalty) in variants) {
+                if (Thread.currentThread().isInterrupted) throw CancellationException()
+                val merged = HashMap<String, Entry>()
+                for ((pack, domainBoost) in packs) {
+                    val match = pack.lookup(vKey, abbreviated = false, complete = false, limit = 3)
+                    for (word in match.exact) {
+                        if (!containsHan(word.text)) continue
+                        val effectiveBonus = word.bonus + domainBoost
+                        val old = merged[word.text]
+                        val bestFreq = maxOf(word.freq, old?.freq ?: 0)
+                        val bestBonus = maxOf(effectiveBonus, old?.bonus ?: 0)
+                        val baseId = if (pack === base) word.id else old?.baseID ?: (base?.wordFor(word.text)?.id ?: -1)
+                        val personalId = if (pack === personal) word.id else old?.personalID ?: (personal?.wordFor(word.text)?.id ?: -1)
+                        merged[word.text] = Entry(word.text, bestFreq, bestBonus, baseId, personalId, abbreviated = false, completion = false)
+                    }
+                }
+                for (entry in merged.values) {
+                    if (entry.freq < minFreq) continue
+                    val score = entry.score + (prevWeights[entry.text] ?: 0) - penalty
+                    val prev = hits[entry.text]
+                    if (prev != null && prev.score >= score) continue
+                    hits[entry.text] = FuzzyHit(
+                        Candidate(entry.text, raw.length, entry.text, generation, entry.baseID, entry.personalID),
+                        score,
+                        entry.freq
+                    )
+                }
+            }
+        }
+        probe(generateChineseFuzzyVariants(raw, phoneticOnly))
+        val bestPhaseAFreq = hits.values.maxOfOrNull { it.freq } ?: 0
+        if (!phoneticOnly && bestPhaseAFreq < 50_000) {
+            probe(generateQWERTYNeighborVariants(raw))
+        }
+        if (hits.isEmpty()) return emptyList()
+        return hits.values.sortedWith(
+            compareByDescending<FuzzyHit> { it.score }
+                .thenByDescending { it.freq }
+                .thenComparator { a, b -> compareUTF8(a.candidate.text, b.candidate.text) }
+        ).take(5)
     }
 
     fun decode(raw: String, generation: Long, previous: String = "", limit: Int = 32): List<Candidate> {
@@ -128,6 +188,9 @@ internal class PinyinDecoder(
         val paths = Array(raw.length + 1) { mutableMapOf<String, Path>() }
         paths[0][previous] = Path(null, previous, 0)
         val whole = mutableListOf<Candidate>()
+        var wholeExactCount = 0
+        var hasExactZhFull = false
+        var topExactZhFreq = 0
         val pinned = mutableListOf<Candidate>()
         var partial = emptyList<Candidate>()
         for (start in raw.indices) {
@@ -144,7 +207,8 @@ internal class PinyinDecoder(
                 val entire = start == 0 && end == raw.length
                 val segment = raw.substring(start, end)
                 val entries = matches(segment, entire, if (start == 0) extractLimit else 16)
-                val enSeg = if (english != null && (entries == null || segment.length >= 2)) englishSegmentEntry(segment) else null
+                val segHasZhExact = entries?.any { !it.abbreviated && !it.completion && containsHan(it.text) } == true
+                val enSeg = if (english != null && (entries == null || segment.length >= 2)) englishSegmentEntry(segment, segHasZhExact) else null
                 if (entries == null && enSeg == null) {
                     if (english == null || !english.lookup(segment, false, false, 1).exists) break
                     continue
@@ -164,15 +228,25 @@ internal class PinyinDecoder(
                         val items = choices.map {
                             val item = Candidate(it.text, consumed, it.text, generation, it.baseID, it.personalID)
                             if (entire && !it.completion && it.bonus >= 512) pinned.add(item)
+                            if (entire && it.rank == 0 && containsHan(it.text)) {
+                                hasExactZhFull = true
+                                if (it.freq > topExactZhFreq) topExactZhFreq = it.freq
+                            }
                             item
                         }
-                        if (entire) whole.addAll(items) else partial = items
+                        if (entire) {
+                            wholeExactCount = choices.count { it.rank == 0 }
+                            whole.addAll(items)
+                        } else {
+                            partial = items
+                        }
                     }
                     // Keep Viterbi beam search strictly capped at 16 for consistent low latency.
                     for (rank in 0..1) for (entry in groups[rank].orEmpty().take(16)) {
+                        val midShortPenalty = if (rank == 1 && end - start == 1 && end < raw.length) 576 else 0
                         for (path in beam) {
                             val splitPenalty = if (path.count > 0) 768 else 0
-                            val score = path.score + entry.score + weight(path.last, entry.text) - splitPenalty
+                            val score = path.score + entry.score + weight(path.last, entry.text) - splitPenalty - midShortPenalty
                             val old = paths[end][entry.text]
                             if (old != null && old.score > score) continue
                             val candidate = Path(path, entry.text, score)
@@ -183,9 +257,7 @@ internal class PinyinDecoder(
                 if (enSeg != null) {
                     for (path in beam) {
                         val splitPenalty = if (path.count > 0) 768 else 0
-                        // Slightly penalize English segments so valid pure-Chinese full sentences win by default,
-                        // while mixed phrases like "aimoxing" (AI模型) and "yongdocker" (用Docker) assemble cleanly.
-                        val score = path.score + enSeg.score - 96 - splitPenalty
+                        val score = path.score + enSeg.score - splitPenalty
                         val old = paths[end][enSeg.text]
                         if (old != null && old.score > score) continue
                         val candidate = Path(path, enSeg.text, score)
@@ -206,10 +278,12 @@ internal class PinyinDecoder(
         // Seamless Chinese-mode English candidates from base-en.pack
         val englishExact = mutableListOf<Candidate>()
         val englishPrefix = mutableListOf<Candidate>()
+        var hasExactBrandedEn = false
         if (english != null && raw.length >= 2 && '\'' !in raw) {
             val enMatch = english.lookup(raw, abbreviated = false, complete = raw.length >= 3, limit = 6)
             for (w in enMatch.exact) {
-                if (raw.length == 2 && w.text.none { it.isUpperCase() }) continue
+                if (raw.length >= 3 && hasUpperAscii(w.text)) hasExactBrandedEn = true
+                if (!allowEnglishInChinese(w.text, raw.length, hasExactZhFull)) continue
                 englishExact.add(Candidate(w.text, raw.length, w.text, generation))
             }
             if (raw.length >= 3) {
@@ -219,33 +293,74 @@ internal class PinyinDecoder(
             }
         }
 
-        val hasExactChineseWhole = whole.any { it.consumed == raw.length && it.baseID >= 0 || it.personalID >= 0 }
+        val fuzzy = if (pinned.isEmpty() && !hasExactBrandedEn && '\'' !in raw && raw.length in 2..20) {
+            if (!hasExactZhFull) {
+                fuzzyChinese(raw, generation, previous, phoneticOnly = false, minFreq = 1)
+            } else if (topExactZhFreq < 30_000) {
+                fuzzyChinese(raw, generation, previous, phoneticOnly = true, minFreq = maxOf(2000, topExactZhFreq * 2))
+            } else emptyList()
+        } else emptyList()
+
+        val promoteFuzzy = !hasExactZhFull && fuzzy.isNotEmpty() && (
+            best == null ||
+            (best.count >= 2 && fuzzy[0].score > best.score) ||
+            (best.count == 1 && !containsHan(best.text) && !hasUpperAscii(best.text) && fuzzy[0].score > best.score)
+        )
+
+        val enTypo = if (!hasExactZhFull && englishExact.isEmpty() && englishPrefix.isEmpty() &&
+            english != null && raw.length >= 4 && '\'' !in raw
+        ) {
+            decodeEnglish(raw, generation, limit = 3).filter { !it.text.equals(raw, ignoreCase = false) }
+        } else emptyList()
+        val enSuggested = if (englishPrefix.isNotEmpty()) englishPrefix else enTypo
+        val promoteEnSuggested = !hasExactZhFull && !promoteFuzzy && englishExact.isEmpty() &&
+            enSuggested.isNotEmpty() && hasUpperAscii(enSuggested[0].text) &&
+            (best == null || (best.count >= 2 && hasAsciiLetter(best.text)))
+
         val fallback = Candidate(raw, raw.length, "", generation)
         val ordered = buildList {
             addAll(pinned)
-            if (!hasExactChineseWhole && englishExact.isNotEmpty() && sentence == null) {
+            if (promoteFuzzy) {
+                fuzzy.forEach { add(it.candidate) }
+            }
+            if (promoteEnSuggested) {
+                addAll(enSuggested)
+            }
+            if (!hasExactZhFull && !promoteFuzzy && englishExact.isNotEmpty() && sentence == null) {
                 addAll(englishExact)
                 addAll(whole)
-            } else if (!hasExactChineseWhole && englishExact.isNotEmpty() &&
+            } else if (!hasExactZhFull && !promoteFuzzy && englishExact.isNotEmpty() &&
                 sentence != null && sentence.text.none { it.code < 128 } && raw.length >= 3 &&
                 englishExact.first().text.equals(raw, ignoreCase = true)
             ) {
-                // No single Chinese word matches raw (e.g. "github", "docker", "chatgpt"),
-                // promote exact English match ahead of broken multi-character pinyin splits.
                 addAll(englishExact)
                 add(sentence)
                 addAll(whole)
             } else {
                 if (sentence != null) add(sentence)
-                if (whole.isNotEmpty()) {
-                    add(whole.first())
-                    addAll(englishExact)
-                    addAll(whole.drop(1))
+                if (!promoteFuzzy && !hasExactZhFull) {
+                    fuzzy.forEach { add(it.candidate) }
+                }
+                if (englishExact.isNotEmpty()) {
+                    if (whole.isNotEmpty()) {
+                        add(whole.first())
+                        addAll(englishExact)
+                        addAll(whole.drop(1))
+                    } else {
+                        addAll(englishExact)
+                    }
+                } else if (hasExactZhFull && fuzzy.isNotEmpty()) {
+                    val splitAt = minOf(wholeExactCount, whole.size)
+                    addAll(whole.take(splitAt))
+                    fuzzy.forEach { add(it.candidate) }
+                    addAll(whole.drop(splitAt))
                 } else {
-                    addAll(englishExact)
+                    addAll(whole)
                 }
             }
-            addAll(englishPrefix)
+            if (!promoteEnSuggested) {
+                addAll(enSuggested)
+            }
             addAll(partial)
         }
         return ordered.distinctBy { it.text to it.consumed }.ifEmpty { listOf(fallback) }
@@ -344,13 +459,173 @@ internal class PinyinDecoder(
     }
 
     companion object {
+        private val CHINESE_MODE_TWO_LETTER_ENGLISH = setOf(
+            "AI", "UI", "UX", "OS", "IP", "PR", "CI", "CD", "DB", "QA",
+            "PM", "OK", "VS", "TV", "VR", "AR", "IO", "JS", "TS", "Go",
+            "ID", "HR", "VP", "IT", "PC", "KV"
+        )
+
         private val QWERTY_NEIGHBORS = mapOf(
             'q' to "wa", 'w' to "qesa", 'e' to "wrds", 'r' to "etfd", 't' to "rygf",
             'y' to "tuhg", 'u' to "yijh", 'i' to "uokj", 'o' to "iplk", 'p' to "ol",
             'a' to "qwsz", 's' to "awedxz", 'd' to "serfcx", 'f' to "drtgvc", 'g' to "ftyhbv",
-            'h' to "gyujnb", 'j' to "huikmn", 'k' to "jiolm", 'l' to "kop",
+            'h' to "gyujnb", 'j' to "huikmn", 'k' to "mjiol", 'l' to "kop",
             'z' to "asx", 'x' to "zsdc", 'c' to "xdfv", 'v' to "cfgb", 'b' to "vghn",
-            'n' to "bhjm", 'm' to "njk"
+            'n' to "mbhj", 'm' to "njk"
         )
+
+        private fun hasUpperAscii(text: String): Boolean = text.any { it in 'A'..'Z' }
+
+        private fun hasAsciiLetter(text: String): Boolean = text.any { it in 'A'..'Z' || it in 'a'..'z' }
+
+        private fun containsHan(text: String): Boolean {
+            var i = 0
+            while (i < text.length) {
+                val cp = text.codePointAt(i)
+                if (cp in 0x4E00..0x9FFF || cp in 0x3400..0x4DBF ||
+                    cp in 0xF900..0xFAFF || cp in 0x20000..0x2FA1F
+                ) return true
+                i += Character.charCount(cp)
+            }
+            return false
+        }
+
+        private fun allowEnglishInChinese(word: String, keyLength: Int, hasChineseExact: Boolean): Boolean = when {
+            keyLength < 2 -> false
+            keyLength == 2 -> word in CHINESE_MODE_TWO_LETTER_ENGLISH
+            keyLength == 3 -> hasUpperAscii(word) || !hasChineseExact
+            else -> true
+        }
+
+        private fun isPinyinVowel(c: Char): Boolean =
+            c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'v'
+
+        private fun generateChineseFuzzyVariants(raw: String, phoneticOnly: Boolean): List<Pair<String, Int>> {
+            if (raw.length !in 2..20 || '\'' in raw) return emptyList()
+            val out = mutableListOf<Pair<String, Int>>()
+            val seen = HashMap<String, Int>()
+            seen[raw] = 0
+            fun add(s: String, penalty: Int) {
+                if (s.isEmpty() || s.length > 24 || out.size >= 32) return
+                val prev = seen[s]
+                if (prev != null) {
+                    if (penalty < prev) {
+                        seen[s] = penalty
+                        val idx = out.indexOfFirst { it.first == s }
+                        if (idx >= 0) out[idx] = s to penalty
+                    }
+                    return
+                }
+                seen[s] = penalty
+                out.add(s to penalty)
+            }
+
+            // 1. ü spelling compatibility (j/q/x/y + v -> u; l/n + ue/ve/u/v)
+            if ('v' in raw) {
+                val arr = raw.toCharArray()
+                var changed = false
+                for (i in 1 until arr.size) {
+                    val p = arr[i - 1]
+                    if (arr[i] == 'v' && (p == 'j' || p == 'q' || p == 'x' || p == 'y')) {
+                        arr[i] = 'u'
+                        changed = true
+                    }
+                }
+                if (changed) add(String(arr), 160)
+            }
+            for ((from, to) in listOf("lue" to "lve", "lve" to "lue", "nue" to "nve", "nve" to "nue")) {
+                val idx = raw.indexOf(from)
+                if (idx >= 0) add(raw.replaceRange(idx, idx + from.length, to), 160)
+            }
+            if (raw.length <= 4) {
+                for ((from, to) in listOf("lu" to "lv", "lv" to "lu", "nu" to "nv", "nv" to "nu")) {
+                    val idx = raw.indexOf(from)
+                    if (idx >= 0) add(raw.replaceRange(idx, idx + from.length, to), 160)
+                }
+            }
+
+            // 2. Flat / retroflex initials (z<->zh, c<->ch, s<->sh)
+            val sites = mutableListOf<Pair<Int, Boolean>>()
+            for (i in raw.indices) {
+                if (sites.size >= 2) break
+                val c = raw[i]
+                if (c != 'z' && c != 'c' && c != 's') continue
+                if (i > 0) {
+                    val p = raw[i - 1]
+                    if (!isPinyinVowel(p) && p != 'n' && p != 'g') continue
+                }
+                if (i + 1 < raw.length && raw[i + 1] == 'h') {
+                    sites.add(i to true)
+                } else if (i + 1 < raw.length && isPinyinVowel(raw[i + 1])) {
+                    sites.add(i to false)
+                }
+            }
+            fun applySite(s: String, site: Pair<Int, Boolean>): String =
+                if (site.second) s.substring(0, site.first + 1) + s.substring(site.first + 2)
+                else s.substring(0, site.first + 1) + "h" + s.substring(site.first + 1)
+            for (st in sites) add(applySite(raw, st), 160)
+            if (sites.size == 2) add(applySite(applySite(raw, sites[1]), sites[0]), 192)
+
+            // 3. Front / back nasals (an<->ang, en<->eng, in<->ing), merged ng+g (yingai->yinggai), in->ian
+            for (i in 0 until raw.length - 1) {
+                val v = raw[i]
+                if (raw[i + 1] != 'n' || (v != 'a' && v != 'e' && v != 'i' && v != 'o')) continue
+                if (i + 2 < raw.length && raw[i + 2] == 'g') {
+                    if (i + 3 < raw.length && raw[i + 3] in "aeou") {
+                        add(raw.substring(0, i + 3) + "g" + raw.substring(i + 3), 160)
+                    }
+                    if (v != 'o') add(raw.substring(0, i + 2) + raw.substring(i + 3), 160)
+                } else if (i + 2 == raw.length || !isPinyinVowel(raw[i + 2])) {
+                    if (v != 'o') {
+                        add(raw.substring(0, i + 2) + "g" + raw.substring(i + 2), 160)
+                        if (v == 'i') add(raw.substring(0, i + 1) + "an" + raw.substring(i + 2), 200)
+                    }
+                }
+            }
+
+            if (phoneticOnly || raw.length < 4) return out
+
+            // 4. Double-tap deduplication (niihao->nihao, wommen->women)
+            for (i in 0 until raw.length - 1) {
+                if (raw[i] == raw[i + 1]) add(raw.removeRange(i, i + 1), 192)
+            }
+
+            // 5. Adjacent transposition (nhiao->nihao, womne->women, shenem->shenme, kyei->keyi)
+            for (i in 0 until raw.length - 1) {
+                if (raw[i] != raw[i + 1]) {
+                    val arr = raw.toCharArray()
+                    val tmp = arr[i]; arr[i] = arr[i + 1]; arr[i + 1] = tmp
+                    add(String(arr), 224)
+                }
+            }
+
+            // 6. Missing trailing letter for multi-syllable phrases (buhaoyis->buhaoyisi)
+            if (raw.length >= 5) {
+                for (tail in "ieaougn") add(raw + tail, 256)
+            }
+            return out
+        }
+
+        private fun generateQWERTYNeighborVariants(raw: String): List<Pair<String, Int>> {
+            if (raw.length !in 4..12 || '\'' in raw) return emptyList()
+            val out = mutableListOf<Pair<String, Int>>()
+            val seen = HashSet<String>()
+            seen.add(raw)
+            val arr = raw.toCharArray()
+            for (i in arr.indices) {
+                val orig = arr[i]
+                val neighbors = QWERTY_NEIGHBORS[orig] ?: continue
+                for (n in neighbors) {
+                    arr[i] = n
+                    val s = String(arr)
+                    if (seen.add(s)) {
+                        out.add(s to 320)
+                        if (out.size >= 32) return out
+                    }
+                }
+                arr[i] = orig
+            }
+            return out
+        }
     }
 }
