@@ -814,7 +814,7 @@ func TestHarnessHistoryNarrowDrilldown(t *testing.T) {
 	})
 
 	// Initially on list screen: back button and timeline must NOT be shown.
-	if tt.HasText("← 返回会话列表") || tt.HasText("多轮上下文时间轴") {
+	if tt.HasText("← 返回列表") || tt.HasText("多轮上下文时间轴") {
 		t.Fatalf("narrow mode should start on list, got %q", tt.Texts())
 	}
 
@@ -823,15 +823,15 @@ func TestHarnessHistoryNarrowDrilldown(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "narrow detail opened", func() bool {
-		return tt.HasText("← 返回会话列表") && tt.HasText("多轮上下文时间轴") && tt.HasText("4.8k tok")
+		return tt.HasText("← 返回列表") && tt.HasText("多轮上下文时间轴") && tt.HasText("4.8k tok")
 	})
 
 	// Click back -> returns to session list.
-	if err := tt.Click("← 返回会话列表"); err != nil {
+	if err := tt.Click("← 返回列表"); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, tt, "returned to narrow list", func() bool {
-		return !tt.HasText("← 返回会话列表") && tt.HasText("GPT-5.4")
+		return !tt.HasText("← 返回列表") && tt.HasText("GPT-5.4")
 	})
 
 	assertNoReactiveBugs(t, tt)
@@ -1023,13 +1023,13 @@ func TestHarnessHistoryScreenshots(t *testing.T) {
 
 		tt := mygoui.NewTester(newHarnessShellView(ctrl, &i18n.Translator{}, opts, 1, nil), 760, 740)
 		waitFor(t, tt, "narrow list ready", func() bool {
-			return tt.HasText("GPT-5.4") && !tt.HasText("← 返回会话列表")
+			return tt.HasText("GPT-5.4") && !tt.HasText("← 返回列表")
 		})
 		if err := tt.Click("会话 sess-active-luna"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "narrow detail ready", func() bool {
-			return tt.HasText("← 返回会话列表") && tt.HasText("多轮上下文时间轴")
+			return tt.HasText("← 返回列表") && tt.HasText("多轮上下文时间轴")
 		})
 		saveShot(t, "03-narrow-light-760-drilldown.png", tt, 760, 740)
 	})
@@ -1060,4 +1060,76 @@ func TestHarnessHistoryScreenshots(t *testing.T) {
 		})
 		saveShot(t, "05-empty-light-980.png", tt, 980, 680)
 	})
+
+	// 6. Real PageHistory 3-tab shell switched to Agent Sessions tab (end-to-end hook check)
+	t.Run("06-real-page-history-3tab-light-1040", func(t *testing.T) {
+		sessions, turns := sampleHarnessFixtures(now)
+		ctrl := newFakeHarnessController(sessions, turns)
+		opts := newTestOptions(ctrl.fakeController, PageHistory, nil)
+		opts.Now = func() time.Time { return now }
+
+		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 760)
+		waitFor(t, tt, "real page history tab 0 ready", func() bool {
+			return tt.HasText("转写记录") && tt.HasText("Agent 会话") && tt.HasText("用量与费用")
+		})
+		syncClick(t, tt, "Agent 会话")
+		waitFor(t, tt, "real page history tab 1 harness ready", func() bool {
+			return tt.HasText("GPT-6 Luna") && tt.HasText("4.8k tok") && tt.HasText("多轮上下文时间轴")
+		})
+		saveShot(t, "06-real-page-history-3tab-light-1040.png", tt, 1040, 760)
+	})
+}
+
+func TestPageHistoryRealThreeTabEndToEnd(t *testing.T) {
+	cst := time.FixedZone("CST", 8*3600)
+	now := time.Date(2026, 12, 21, 14, 30, 0, 0, cst)
+	sessions, turns := sampleHarnessFixtures(now)
+	ctrl := newFakeHarnessController(sessions, turns)
+
+	opts := newTestOptions(ctrl.fakeController, PageHistory, nil)
+	opts.Now = func() time.Time { return now }
+
+	// Mount the real production MainView on PageHistory (using the init()-registered hook).
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 760)
+
+	// Tab 0 (转写记录): dictation history loads cleanly.
+	waitFor(t, tt, "tab 0 dictation history loaded", func() bool {
+		return tt.HasText("转写记录") &&
+			tt.HasText("Agent 会话") &&
+			tt.HasText("用量与费用") &&
+			tt.HasText("Hey team, let's ship the release today.")
+	})
+
+	// Switch to Tab 1 (Agent 会话): real renderHarnessHistoryPage renders sessions and turns.
+	syncClick(t, tt, "Agent 会话")
+	waitFor(t, tt, "tab 1 real harness sessions and details rendered", func() bool {
+		return tt.HasText("GPT-6 Luna") &&
+			tt.HasText("GPT-5.4") &&
+			tt.HasText("4.8k tok") &&
+			tt.HasText("多轮上下文时间轴") &&
+			tt.HasText("SQLite 使用单连接池，确保内存数据库在整个会话与并发测试期间复用同一连接而不丢失表状态。")
+	})
+
+	// Select second session inside the real PageHistory view and confirm detail updates.
+	if err := tt.Click("会话 sess-context-limit"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "second session detail rendered in real PageHistory", func() bool {
+		return tt.HasText("64.8k tok") &&
+			tt.HasText("发版前检查清单：已确认代码签名证书与更新日志全部核对完成。")
+	})
+
+	// Switch to Tab 2 (用量与费用): renders cleanly with zero regression.
+	syncClick(t, tt, "用量与费用")
+	waitFor(t, tt, "tab 2 usage rendered", func() bool {
+		return tt.HasText("还没有用量记录。") && !tt.HasText("多轮上下文时间轴")
+	})
+
+	// Switch back to Tab 0 (转写记录): dictation list still renders cleanly.
+	syncClick(t, tt, "转写记录")
+	waitFor(t, tt, "returned to tab 0 dictation history", func() bool {
+		return tt.HasText("Hey team, let's ship the release today.")
+	})
+
+	assertNoReactiveBugs(t, tt)
 }

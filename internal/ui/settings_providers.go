@@ -327,10 +327,12 @@ func renderProviderItemCard(s *appState, lang domain.Language, prof domain.Provi
 				})
 
 			hRow(func() {
-				mygoui.Button(t(s.tr, lang, "settings.providers.test")).
-					Label(t(s.tr, lang, "settings.providers.test") + " " + prof.Name).
-					Disabled(testingSig.Get).
-					OnClick(runTest)
+				mygoui.Show(func() bool { return !expanded.Get() }, func() {
+					mygoui.Button(t(s.tr, lang, "settings.providers.test")).
+						Label(t(s.tr, lang, "settings.providers.test") + " " + prof.Name).
+						Disabled(testingSig.Get).
+						OnClick(runTest)
+				})
 				mygoui.Button(func() string {
 					if expanded.Get() {
 						return t(s.tr, lang, "common.collapse")

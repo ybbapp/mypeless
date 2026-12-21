@@ -84,7 +84,7 @@ func TestSettingsAIUnifyStatesAndScreenshots(t *testing.T) {
 		waitFor(t, view, "codex ready smart summary", func() bool {
 			return view.HasText("AI 服务") &&
 				view.HasText("Codex（本机 · 免配密钥）") &&
-				view.HasText("已自动选用 GPT-6 Luna · 同应用持续复用上下文") &&
+				view.HasText("已自动选用 GPT-6 Luna · 跨应用持续复用上下文") &&
 				view.HasText("高级设置 ▸")
 		})
 		for _, forbidden := range []string{"校准引擎", "当前润色服务", "Space", "获取可用模型", "保存密钥", "LLM 模型", "LLM API Key", "自动快速通道", "停顿后整理口语，标出专有名词与改对的词。"} {
@@ -118,7 +118,7 @@ func TestSettingsAIUnifyStatesAndScreenshots(t *testing.T) {
 		opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) { return sampleCatalog, nil }
 		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1400)
 		waitFor(t, view, "codex catalog ready", func() bool {
-			return view.HasText("已自动选用 GPT-6 Luna · 同应用持续复用上下文") &&
+			return view.HasText("已自动选用 GPT-6 Luna · 跨应用持续复用上下文") &&
 				view.HasText("高级设置 ▸")
 		})
 		syncClick(t, view, "高级设置")
@@ -129,7 +129,7 @@ func TestSettingsAIUnifyStatesAndScreenshots(t *testing.T) {
 				view.HasText("思考强度") &&
 				view.HasText("自动推荐（不思考）") &&
 				view.HasText("上下文策略") &&
-				view.HasText("持续复用（同应用保留，空闲 10 分钟或快满自动新开）") &&
+				view.HasText("持续复用（跨应用保留，空闲 10 分钟或快满自动新开）") &&
 				view.HasText("实时字幕校准") &&
 				view.HasText("自动快速通道") &&
 				view.HasText("短文本跳过字数") &&
@@ -182,13 +182,13 @@ func TestSettingsAIUnifyStatesAndScreenshots(t *testing.T) {
 		opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) { return sampleCatalog, nil }
 		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1400)
 		waitFor(t, view, "codex light policy ready", func() bool {
-			return view.HasText("已自动选用 GPT-6 Luna · 同应用持续复用上下文") &&
+			return view.HasText("已自动选用 GPT-6 Luna · 跨应用持续复用上下文") &&
 				view.HasText("高级设置 ▸")
 		})
 		syncClick(t, view, "高级设置")
 		waitFor(t, view, "codex light advanced expanded", func() bool {
 			return view.HasText("上下文策略") &&
-				view.HasText("持续复用（同应用保留，空闲 10 分钟或快满自动新开）")
+				view.HasText("持续复用（跨应用保留，空闲 10 分钟或快满自动新开）")
 		})
 		view.Advance(150 * time.Millisecond)
 		saveUITestPNG(t, view, "/tmp/codex-hud-screenshots", "03-settings-context-policy-light.png")
@@ -306,7 +306,7 @@ func TestSettingsCodexSwitchPreservesKeyAndHomeSummary(t *testing.T) {
 	syncClick(t, view, "AI 服务")
 	syncClick(t, view, "Codex（本机 · 免配密钥）")
 	waitFor(t, view, "switched to codex", func() bool {
-		return view.HasText("自动选用本机最佳模型 · 同应用持续复用上下文") && !view.HasText("保存密钥")
+		return view.HasText("自动选用本机最佳模型 · 跨应用持续复用上下文") && !view.HasText("保存密钥")
 	})
 
 	// Keychain key is untouched.

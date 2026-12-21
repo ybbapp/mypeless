@@ -15,11 +15,13 @@ import (
 )
 
 const (
-	capsulePaperLineH          = 20
-	capsulePaperMaxVisibleH    = 141 // exact 7-line viewport (7*19 + 6*1 + 2 = 141) so scrolled bottom never half-clips a top line
-	capsulePaperChromeH        = 50  // header (18) + divider (1) + 2*gap (8) + vpad (11) + border (2) + outer gap (10)
-	capsuleTypewriterMaxHeight = 373 // 182 + 50 + 141, cleanly under 380px with generous shadow room
-	paperEditDebounceDelay     = 400 * time.Millisecond
+	capsulePaperLineH           = 20
+	capsulePaperMaxVisibleLines = 7
+	capsulePaperMaxVisibleH     = 141 // exact 7-line viewport (7*19 + 6*1 + 2 = 141) so scrolled bottom never half-clips a top line
+	capsulePaperEditMaxVisibleH = capsulePaperMaxVisibleLines * capsulePaperLineH
+	capsulePaperChromeH         = 50  // header (18) + divider (1) + 2*gap (8) + vpad (11) + border (2) + outer gap (10)
+	capsuleTypewriterMaxHeight  = 373 // 182 + 50 + 141, cleanly under 380px with generous shadow room
+	paperEditDebounceDelay      = 400 * time.Millisecond
 )
 
 // CapsuleViewHooks allows CapsuleWindow to observe paper edit focus transitions
@@ -47,16 +49,20 @@ func translatePaperText(tr *i18n.Translator, lang domain.Language, key, zhFallba
 }
 
 func paperBodyHeightForLines(paperLines int, editing bool) int {
-	if paperLines <= 0 {
-		if editing {
-			return 42
+	if editing {
+		lines := paperLines
+		if lines < 2 {
+			lines = 2
 		}
+		if lines > capsulePaperMaxVisibleLines {
+			lines = capsulePaperMaxVisibleLines
+		}
+		return lines * capsulePaperLineH
+	}
+	if paperLines <= 0 {
 		return 0
 	}
 	h := paperLines*capsulePaperLineH + 1
-	if editing && h < 42 {
-		h = 42
-	}
 	if h > capsulePaperMaxVisibleH {
 		h = capsulePaperMaxVisibleH
 	}
@@ -595,7 +601,7 @@ func renderTypewriterPaperSheet(spec typewriterPaperSheetSpec) {
 				if ed {
 					var ta *ui.TextAreaElement
 					ta = ui.TextAreaBase(pe.editDraft).
-						Lines(2, 8).
+						Lines(2, capsulePaperMaxVisibleLines).
 						OnChange(func() {
 							pe.onDraftChanged(ta.Composing())
 						}).
@@ -612,15 +618,16 @@ func renderTypewriterPaperSheet(spec typewriterPaperSheetSpec) {
 							style.Width(style.Fill),
 							style.Background(style.Transparent),
 							style.BorderWidth(0),
-							style.Padding(1, 10, 1, 0),
+							style.Padding(0, 10, 0, 0),
 							style.FontSize(13),
-							style.LineHeight(1.48),
+							style.FixedLineHeight(capsulePaperLineH),
 							style.TextColor(style.Palette.Text),
 							style.Dynamic(func() style.Attr {
 								h := float32(paperBodyHeightForLines(spec.lineCount(), true))
 								return style.Of(
+									style.Height(h),
 									style.MinHeight(h),
-									style.MaxHeight(capsulePaperMaxVisibleH),
+									style.MaxHeight(capsulePaperEditMaxVisibleH),
 								)
 							}),
 						).

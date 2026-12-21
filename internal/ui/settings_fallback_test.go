@@ -223,7 +223,7 @@ func TestSettingsFallbackPrimaryCodexDistinctFallbackAndChangeModel(t *testing.T
 	opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) { return sampleFallbackCodexCatalog(), nil }
 	view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1020)
 	waitFor(t, view, "primary codex catalog ready", func() bool {
-		return view.HasText("已自动选用 GPT-6 Luna · 同应用持续复用上下文") &&
+		return view.HasText("已自动选用 GPT-6 Luna · 跨应用持续复用上下文") &&
 			view.HasText("切换模型")
 	})
 
@@ -433,7 +433,7 @@ func TestSettingsFallbackScreenshots(t *testing.T) {
 		opts.CodexCatalog = func(context.Context) (codexrpc.ModelCatalog, error) { return catalog, nil }
 		view := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 1280)
 		waitFor(t, view, "codex primary + codex fallback light zh", func() bool {
-			return view.HasText("已自动选用 GPT-6 Luna · 同应用持续复用上下文") &&
+			return view.HasText("已自动选用 GPT-6 Luna · 跨应用持续复用上下文") &&
 				view.HasText("GPT-5.4 Mini") &&
 				view.HasText("DeepSeek")
 		})

@@ -2123,8 +2123,8 @@ func renderSettingsAIFallbackSection(
 							break
 						}
 					}
-					hRow(func() {
-						if hasUsable {
+					if hasUsable {
+						hRow(func() {
 							mygoui.Button(t(s.tr, lang, "settings.aiFallbackAdd")).OnClick(func() {
 								var addedCodex bool
 								s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
@@ -2149,10 +2149,10 @@ func renderSettingsAIFallbackSection(
 								s.settingsDirty.Set(true)
 								fallbackRev.Set(fallbackRev.Peek() + 1)
 							})
-						}
-						mygoui.Button(t(s.tr, lang, "settings.capabilities.addProviderLink")).
-							OnClick(func() { s.openAddProviderDialog("") })
-					}, style.Gap(8), style.Wrap(true))
+						})
+					} else {
+						mygoui.Text(t(s.tr, lang, "settings.capabilities.noMoreFallbackProviders")).Style(mutedTextStyle, style.Width(style.Fill))
+					}
 				} else {
 					mygoui.Text(t(s.tr, lang, "settings.aiFallbackMaxHint")).Style(mutedTextStyle, style.Width(style.Fill))
 				}

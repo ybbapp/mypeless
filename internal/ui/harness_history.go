@@ -23,6 +23,10 @@ const (
 	harnessListFetchLimit                = 50
 )
 
+func init() {
+	renderHarnessHistoryHook = renderHarnessHistoryPage
+}
+
 // harnessT resolves key from the i18n catalog and falls back to matching
 // Chinese/English copy when the key is not yet registered in locales/*.json.
 func harnessT(tr *i18n.Translator, lang domain.Language, key, zhFallback, enFallback string, args ...any) string {

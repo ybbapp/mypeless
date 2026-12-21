@@ -108,9 +108,14 @@ func TestSettingsProvidersCRUDAndZeroDuplicateInputs(t *testing.T) {
 	syncClick(t, tt, "关闭")
 
 	// Expand DeepSeek card, edit display name, save, and run standalone test.
+	// Collapsed card shows header quick test button; expanded card hides it so only bottom "测试连接" is shown.
+	if _, ok := tt.Find("测试 DeepSeek"); !ok {
+		t.Fatalf("collapsed DeepSeek card should expose header quick test button")
+	}
 	syncClick(t, tt, "编辑 DeepSeek")
 	waitFor(t, tt, "deepseek edit form expanded", func() bool {
-		return tt.HasText("已安全保存在系统钥匙串") && tt.HasText("拉取模型列表")
+		_, hasHeaderTest := tt.Find("测试 DeepSeek")
+		return tt.HasText("已安全保存在系统钥匙串") && tt.HasText("拉取模型列表") && !hasHeaderTest
 	})
 	syncClick(t, tt, "测试连接 deepseek")
 	waitFor(t, tt, "provider test ok", func() bool { return tt.HasText("连接正常") })
@@ -229,6 +234,9 @@ func TestW2ConfigCenterScreenshots(t *testing.T) {
 		waitFor(t, tt, "shot 4 ready", func() bool {
 			return tt.HasText("能力选择") && tt.HasText("备选模型与故障切换") && tt.HasText("API 限流")
 		})
+		if tt.HasText("+ 添加 API 供应商 ›") {
+			t.Fatalf("Tab 0 AI Polish card should not duplicate add-provider button alongside '+ 添加'")
+		}
 		tt.Scroll(mygoui.Point{X: 600, Y: 480}, 0, 260)
 		tt.Advance(150 * time.Millisecond)
 		saveUITestPNG(t, tt, dir, "04-config-tab0-capabilities-light-980.png")
