@@ -7,6 +7,7 @@ final class TopStripView: UIView {
         case hidden
         case trackpad
         case voice
+        case drawer
         case candidateExpanded
         case composing
         case association
@@ -33,6 +34,60 @@ final class TopStripView: UIView {
         case preview(snippet: String)
         case linkExtract(preferredTitles: [String], compactTitles: [String], secondaryTitle: String, accessibilityLabel: String)
         case pureLink(summary: String)
+    }
+
+    // Airy elevated capsule/circle button used across idle and drawer top strip.
+    private final class ElevatedPillButton: UIButton {
+        var normalFill: UIColor = Palette.surface { didSet { updateVisuals() } }
+        var pressedFill: UIColor = Palette.pressed { didSet { updateVisuals() } }
+        var activeBorderColor: UIColor? { didSet { updateBorder() } }
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            layer.cornerCurve = .continuous
+            layer.shadowColor = UIColor.black.cgColor
+            layer.shadowOffset = CGSize(width: 0, height: 1)
+            layer.shadowRadius = 2.0
+            layer.borderWidth = 0.5
+            updateVisuals()
+            updateBorder()
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        override var isHighlighted: Bool {
+            didSet {
+                guard oldValue != isHighlighted else { return }
+                updateVisuals()
+            }
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            let r = min(bounds.height / 2, bounds.width / 2)
+            if layer.cornerRadius != r {
+                layer.cornerRadius = r
+            }
+            layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: r).cgPath
+        }
+
+        override func traitCollectionDidChange(_ previous: UITraitCollection?) {
+            super.traitCollectionDidChange(previous)
+            if traitCollection.hasDifferentColorAppearance(comparedTo: previous) {
+                updateVisuals()
+                updateBorder()
+            }
+        }
+
+        private func updateVisuals() {
+            backgroundColor = isHighlighted ? pressedFill : normalFill
+            layer.shadowOpacity = traitCollection.userInterfaceStyle == .dark ? 0.28 : 0.08
+        }
+
+        private func updateBorder() {
+            let border = activeBorderColor ?? Palette.border
+            layer.borderColor = border.resolvedColor(with: traitCollection).cgColor
+        }
     }
 
     private final class CapsuleSegmentButton: UIButton {
@@ -71,7 +126,7 @@ final class TopStripView: UIView {
             isHidden = true
             clipsToBounds = true
             backgroundColor = Palette.surface
-            layer.cornerRadius = 16
+            layer.cornerRadius = 17
             layer.cornerCurve = .continuous
             layer.borderWidth = 0.5
             layer.borderColor = Palette.border.resolvedColor(with: traitCollection).cgColor
@@ -190,7 +245,7 @@ final class TopStripView: UIView {
             secondaryButton.isHidden = !hasSecondary
             secondaryDivider.isHidden = !hasSecondary
 
-            let capH: CGFloat = min(32, stripHeight - 6)
+            let capH: CGFloat = min(34, stripHeight - 6)
             let capY = (stripHeight - capH) / 2
             let closeW: CGFloat = compact ? 28 : 30
             let leadPad: CGFloat = hasSecondary ? (compact ? 9 : 10) : (compact ? 10 : 11)
@@ -272,6 +327,8 @@ final class TopStripView: UIView {
     }
 
     var onToggleDrawer: (() -> Void)?
+    var onToggleDrawerHosts: (() -> Void)?
+    var onOpenSettings: (() -> Void)?
     var onStartVoice: (() -> Void)?
     var onPolish: (() -> Void)?
     var onExitVoice: (() -> Void)?
@@ -293,10 +350,25 @@ final class TopStripView: UIView {
 
     // Idle & Clipboard container
     private let idleContainer = UIView()
-    private let drawerButton = UIButton(type: .system)
+    private let drawerButton = ElevatedPillButton(type: .custom)
+    private let drawerIconView = UIImageView()
     private let statusDot = UIView()
-    private let polishButton = UIButton(type: .system)
-    private let voiceButton = UIButton(type: .system)
+    private let polishButton = ElevatedPillButton(type: .custom)
+    private let polishIconView = UIImageView()
+    private let voiceButton = ElevatedPillButton(type: .custom)
+    private let voiceIconView = UIImageView()
+    private let voiceTitleLabel = UILabel()
+
+    // Drawer header container (zero height jump, reuses 44pt/36pt strip)
+    private let drawerContainer = UIView()
+    private let drawerCollapseButton = ElevatedPillButton(type: .custom)
+    private let drawerCollapseIcon = UIImageView()
+    private let drawerHostPill = ElevatedPillButton(type: .custom)
+    private let drawerHostIcon = UIImageView()
+    private let drawerHostLabel = UILabel()
+    private let drawerHostDot = UIView()
+    private let drawerSettingsButton = ElevatedPillButton(type: .custom)
+    private let drawerSettingsIcon = UIImageView()
 
     // Center capsules (sit centered inside idleContainer, mutually exclusive)
     private let clipCapsule = CenterCapsuleView()
@@ -317,14 +389,15 @@ final class TopStripView: UIView {
     private let voiceHostButton = UIButton(type: .system)
 
     private let bottomHairline = UIView()
-    private var drawerOpen = false
     private var polishVisible = false
+    private var lastStripCompact: Bool?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
         setupTrackpad()
         setupIdleAndClipboard()
+        setupDrawerBar()
         setupEnglishContainer()
         setupVoiceBar()
 
@@ -334,6 +407,7 @@ final class TopStripView: UIView {
 
         bottomHairline.isUserInteractionEnabled = false
         bottomHairline.backgroundColor = Palette.border
+        bottomHairline.isHidden = true
         addSubview(bottomHairline)
 
         applyMode(.idle, animated: false)
@@ -353,40 +427,47 @@ final class TopStripView: UIView {
     private func setupIdleAndClipboard() {
         addSubview(idleContainer)
 
-        let gridCfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
-        drawerButton.setImage(UIImage(systemName: "square.grid.2x2", withConfiguration: gridCfg), for: .normal)
-        drawerButton.tintColor = Palette.secondary
-        drawerButton.layer.cornerRadius = 10
-        drawerButton.layer.cornerCurve = .continuous
         drawerButton.accessibilityLabel = "快捷功能与主机切换"
         drawerButton.addAction(UIAction { [weak self] _ in self?.onToggleDrawer?() }, for: .touchUpInside)
         idleContainer.addSubview(drawerButton)
 
+        drawerIconView.contentMode = .center
+        drawerIconView.tintColor = Palette.adaptive(0x059669, 0x34d399)
+        drawerIconView.isUserInteractionEnabled = false
+        drawerButton.addSubview(drawerIconView)
+
         statusDot.isUserInteractionEnabled = false
-        statusDot.layer.cornerRadius = 2.5
+        statusDot.layer.cornerRadius = 3
+        statusDot.layer.borderWidth = 1.2
+        statusDot.layer.borderColor = Palette.canvas.resolvedColor(with: traitCollection).cgColor
         statusDot.backgroundColor = DotTone.offline.color
         drawerButton.addSubview(statusDot)
 
-        let sparkleCfg = UIImage.SymbolConfiguration(pointSize: 15.5, weight: .medium)
-        polishButton.setImage(UIImage(systemName: "sparkles", withConfiguration: sparkleCfg), for: .normal)
-        polishButton.tintColor = Palette.indigo
-        polishButton.layer.cornerRadius = 10
-        polishButton.layer.cornerCurve = .continuous
         polishButton.accessibilityLabel = "AI 润色"
         polishButton.isHidden = true
         polishButton.alpha = 0
         polishButton.addAction(UIAction { [weak self] _ in self?.onPolish?() }, for: .touchUpInside)
         idleContainer.addSubview(polishButton)
 
-        let micCfg = UIImage.SymbolConfiguration(pointSize: 15.5, weight: .medium)
-        voiceButton.setImage(UIImage(systemName: "mic.fill", withConfiguration: micCfg), for: .normal)
-        voiceButton.tintColor = Palette.adaptive(0x047857, 0x34d399)
-        voiceButton.backgroundColor = Palette.micFill
-        voiceButton.layer.cornerRadius = 17
-        voiceButton.layer.cornerCurve = .continuous
+        polishIconView.contentMode = .center
+        polishIconView.tintColor = Palette.indigo
+        polishIconView.isUserInteractionEnabled = false
+        polishButton.addSubview(polishIconView)
+
         voiceButton.accessibilityLabel = "开始语音输入"
         voiceButton.addAction(UIAction { [weak self] _ in self?.onStartVoice?() }, for: .touchUpInside)
         idleContainer.addSubview(voiceButton)
+
+        voiceIconView.contentMode = .center
+        voiceIconView.tintColor = Palette.adaptive(0x059669, 0x34d399)
+        voiceIconView.isUserInteractionEnabled = false
+        voiceButton.addSubview(voiceIconView)
+
+        voiceTitleLabel.text = "语音输入"
+        voiceTitleLabel.font = .systemFont(ofSize: 13.5, weight: .semibold)
+        voiceTitleLabel.textColor = Palette.primary
+        voiceTitleLabel.isUserInteractionEnabled = false
+        voiceButton.addSubview(voiceTitleLabel)
 
         // Clipboard capsule (pure native UIButton capsule, never UIPasteControl)
         clipCapsule.onPrimaryTap = { [weak self] in
@@ -404,10 +485,54 @@ final class TopStripView: UIView {
         clipCapsule.onDismissTap = { [weak self] in self?.onDismissClipboard?() }
         idleContainer.addSubview(clipCapsule)
 
-        // Autofill quick-switch capsule (same Slate capsule visual language)
+        // Autofill quick-switch capsule
         autofillCapsule.onPrimaryTap = { [weak self] in self?.onSwitchForAutofill?() }
         autofillCapsule.onDismissTap = { [weak self] in self?.onDismissAutofill?() }
         idleContainer.addSubview(autofillCapsule)
+    }
+
+    private func setupDrawerBar() {
+        drawerContainer.isHidden = true
+        addSubview(drawerContainer)
+
+        drawerCollapseButton.accessibilityLabel = "收起功能面板"
+        drawerCollapseButton.addAction(UIAction { [weak self] _ in self?.onToggleDrawer?() }, for: .touchUpInside)
+        drawerContainer.addSubview(drawerCollapseButton)
+
+        drawerCollapseIcon.contentMode = .center
+        drawerCollapseIcon.tintColor = Palette.primary
+        drawerCollapseIcon.isUserInteractionEnabled = false
+        drawerCollapseButton.addSubview(drawerCollapseIcon)
+
+        drawerHostPill.accessibilityLabel = "切换算力电脑"
+        drawerHostPill.addAction(UIAction { [weak self] _ in self?.onToggleDrawerHosts?() }, for: .touchUpInside)
+        drawerContainer.addSubview(drawerHostPill)
+
+        drawerHostIcon.contentMode = .scaleAspectFit
+        drawerHostIcon.tintColor = Palette.primary
+        drawerHostIcon.isUserInteractionEnabled = false
+        drawerHostPill.addSubview(drawerHostIcon)
+
+        drawerHostLabel.text = "未配对电脑"
+        drawerHostLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        drawerHostLabel.textColor = Palette.primary
+        drawerHostLabel.lineBreakMode = .byTruncatingTail
+        drawerHostLabel.isUserInteractionEnabled = false
+        drawerHostPill.addSubview(drawerHostLabel)
+
+        drawerHostDot.isUserInteractionEnabled = false
+        drawerHostDot.layer.cornerRadius = 3.5
+        drawerHostDot.backgroundColor = DotTone.offline.color
+        drawerHostPill.addSubview(drawerHostDot)
+
+        drawerSettingsButton.accessibilityLabel = "打开设置"
+        drawerSettingsButton.addAction(UIAction { [weak self] _ in self?.onOpenSettings?() }, for: .touchUpInside)
+        drawerContainer.addSubview(drawerSettingsButton)
+
+        drawerSettingsIcon.contentMode = .center
+        drawerSettingsIcon.tintColor = Palette.primary
+        drawerSettingsIcon.isUserInteractionEnabled = false
+        drawerSettingsButton.addSubview(drawerSettingsIcon)
     }
 
     private func setupEnglishContainer() {
@@ -466,19 +591,23 @@ final class TopStripView: UIView {
         voiceContainer.addSubview(voiceHostButton)
     }
 
-    func setDrawerOpen(_ open: Bool) {
-        guard drawerOpen != open else { return }
-        drawerOpen = open
-        let symbol = open ? "keyboard" : "square.grid.2x2"
-        let cfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .medium)
-        drawerButton.setImage(UIImage(systemName: symbol, withConfiguration: cfg), for: .normal)
-        drawerButton.tintColor = open ? Palette.indigo : Palette.secondary
-        drawerButton.backgroundColor = open ? Palette.indigo.withAlphaComponent(0.12) : .clear
-        statusDot.isHidden = open
+    override func traitCollectionDidChange(_ previous: UITraitCollection?) {
+        super.traitCollectionDidChange(previous)
+        if traitCollection.hasDifferentColorAppearance(comparedTo: previous) {
+            statusDot.layer.borderColor = Palette.canvas.resolvedColor(with: traitCollection).cgColor
+        }
     }
 
     func setStatusDot(_ tone: DotTone) {
         statusDot.backgroundColor = tone.color
+    }
+
+    func updateDrawerHost(title: String, dotTone: DotTone, hostsActive: Bool) {
+        drawerHostLabel.text = title
+        drawerHostDot.backgroundColor = dotTone.color
+        drawerHostPill.activeBorderColor = hostsActive ? Palette.indigo.withAlphaComponent(0.65) : nil
+        drawerHostPill.accessibilityLabel = title + "，轻点切换算力电脑"
+        setNeedsLayout()
     }
 
     func setVoiceEnabled(_ enabled: Bool) {
@@ -489,21 +618,21 @@ final class TopStripView: UIView {
     func setPolishVisible(_ visible: Bool, animated: Bool = true) {
         guard polishVisible != visible else { return }
         polishVisible = visible
-        let work = {
-            self.polishButton.alpha = visible ? 1 : 0
-        }
         if visible {
             polishButton.isHidden = false
         }
+        setNeedsLayout()
         if animated && !UIAccessibility.isReduceMotionEnabled {
-            UIView.animate(withDuration: 0.15, delay: 0, options: [.beginFromCurrentState, .curveEaseOut], animations: work) { _ in
+            UIView.animate(withDuration: 0.16, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+                self.polishButton.alpha = visible ? 1 : 0
+                self.layoutIfNeeded()
+            } completion: { _ in
                 if !self.polishVisible { self.polishButton.isHidden = true }
             }
         } else {
-            work()
+            polishButton.alpha = visible ? 1 : 0
             polishButton.isHidden = !visible
         }
-        setNeedsLayout()
     }
 
     func setClipboard(_ display: ClipboardDisplay) {
@@ -597,13 +726,18 @@ final class TopStripView: UIView {
     private func applyMode(_ next: Mode, animated: Bool) {
         let showTrackpad = next == .trackpad
         let showVoice = next == .voice
+        let showDrawer = next == .drawer
         let showCandidate = next == .composing || next == .candidateExpanded || next == .association
         let showEnglish = next == .englishSuggestions
         let showIdle = next == .idle || next == .clipboard || next == .autofill
 
+        // Keep canvas airy & seamless when idle/drawer/capsule; only show subtle hairline for scrolling bars & expanded grid.
+        bottomHairline.isHidden = !(showCandidate || showEnglish)
+
         let targets: [(UIView, Bool)] = [
             (trackpadLabel, showTrackpad),
             (voiceContainer, showVoice),
+            (drawerContainer, showDrawer),
             (candidateBar, showCandidate),
             (englishContainer, showEnglish),
             (idleContainer, showIdle)
@@ -617,15 +751,17 @@ final class TopStripView: UIView {
         clipCapsule.isHidden = next != .clipboard || clipDisplay == .none
         autofillCapsule.isHidden = next != .autofill || autofillPrompt == nil
 
+        setNeedsLayout()
         if animated && !UIAccessibility.isReduceMotionEnabled {
             for (v, visible) in targets where visible && v.isHidden {
                 v.alpha = 0
                 v.isHidden = false
             }
-            UIView.animate(withDuration: 0.12, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+            UIView.animate(withDuration: 0.14, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
                 for (v, visible) in targets {
                     v.alpha = visible ? 1 : 0
                 }
+                self.layoutIfNeeded()
             } completion: { _ in
                 for (v, visible) in targets where !visible {
                     v.isHidden = true
@@ -637,7 +773,31 @@ final class TopStripView: UIView {
                 v.alpha = visible ? 1 : 0
             }
         }
-        setNeedsLayout()
+    }
+
+    private func updateSymbolsIfNeeded(compact: Bool) {
+        guard lastStripCompact != compact else { return }
+        lastStripCompact = compact
+
+        let gridCfg = UIImage.SymbolConfiguration(pointSize: compact ? 13.5 : 15.5, weight: .semibold)
+        drawerIconView.image = UIImage(systemName: "square.grid.2x2", withConfiguration: gridCfg)
+
+        let sparkleCfg = UIImage.SymbolConfiguration(pointSize: compact ? 13.5 : 15, weight: .medium)
+        polishIconView.image = UIImage(systemName: "sparkles", withConfiguration: sparkleCfg)
+
+        let micCfg = UIImage.SymbolConfiguration(pointSize: compact ? 13.5 : 15, weight: .semibold)
+        voiceIconView.image = UIImage(systemName: "mic.fill", withConfiguration: micCfg)
+        voiceTitleLabel.font = .systemFont(ofSize: compact ? 12 : 13.5, weight: .semibold)
+
+        let chevronCfg = UIImage.SymbolConfiguration(pointSize: compact ? 13 : 14.5, weight: .semibold)
+        drawerCollapseIcon.image = UIImage(systemName: "chevron.up", withConfiguration: chevronCfg)
+
+        let hostCfg = UIImage.SymbolConfiguration(pointSize: compact ? 12 : 13.5, weight: .medium)
+        drawerHostIcon.image = UIImage(systemName: "desktopcomputer", withConfiguration: hostCfg)
+        drawerHostLabel.font = .systemFont(ofSize: compact ? 12 : 13, weight: .medium)
+
+        let gearCfg = UIImage.SymbolConfiguration(pointSize: compact ? 13.5 : 15, weight: .medium)
+        drawerSettingsIcon.image = UIImage(systemName: "gearshape", withConfiguration: gearCfg)
     }
 
     override func layoutSubviews() {
@@ -646,32 +806,61 @@ final class TopStripView: UIView {
         let h = bounds.height
         guard w > 0, h > 0 else { return }
 
+        let compact = h < 40
+        updateSymbolsIfNeeded(compact: compact)
+
         let hairline = 1 / max(traitCollection.displayScale, 2)
         bottomHairline.frame = CGRect(x: 6, y: h - hairline, width: max(0, w - 12), height: hairline)
 
         trackpadLabel.frame = bounds
         candidateBar.frame = bounds
         idleContainer.frame = bounds
+        drawerContainer.frame = bounds
         englishContainer.frame = bounds
         voiceContainer.frame = bounds
 
-        // Idle & Clipboard layout
-        let padX: CGFloat = 6
-        let btnH: CGFloat = min(34, h - 4)
-        let btnY = (h - btnH) / 2
-        drawerButton.frame = CGRect(x: padX, y: btnY, width: 36, height: btnH)
-        statusDot.frame = CGRect(x: drawerButton.bounds.width - 9, y: 5, width: 5, height: 5)
+        // Common floating circle metrics
+        let padX: CGFloat = 10
+        let circleSize: CGFloat = compact ? min(30, h - 4) : min(34, h - 8)
+        let btnY = (h - circleSize) / 2
 
-        let voiceW: CGFloat = 38
-        voiceButton.frame = CGRect(x: w - padX - voiceW, y: btnY, width: voiceW, height: btnH)
-        voiceButton.layer.cornerRadius = btnH / 2
+        // 1. Idle & Clipboard/Autofill strip
+        drawerButton.frame = CGRect(x: padX, y: btnY, width: circleSize, height: circleSize)
+        drawerIconView.frame = drawerButton.bounds
+        let dotSize: CGFloat = 6.5
+        statusDot.layer.cornerRadius = dotSize / 2
+        statusDot.frame = CGRect(x: circleSize - dotSize + 0.5, y: -0.5, width: dotSize, height: dotSize)
 
-        let polishW: CGFloat = 34
-        polishButton.frame = CGRect(x: voiceButton.frame.minX - 6 - polishW, y: btnY, width: polishW, height: btnH)
+        let hasCenterCapsule = !clipCapsule.isHidden || !autofillCapsule.isHidden
+        let rightEdge = w - padX
+        polishButton.frame = CGRect(x: rightEdge - circleSize, y: btnY, width: circleSize, height: circleSize)
+        polishIconView.frame = polishButton.bounds
 
-        // Center capsules (clipboard or autofill) between drawerButton and right controls
+        let voiceRightEdge = polishVisible ? (polishButton.frame.minX - 8) : rightEdge
+        let maxVoiceSpace = voiceRightEdge - (drawerButton.frame.maxX + 10)
+        let titleText = voiceTitleLabel.text ?? "语音输入"
+        let titleW = ceil((titleText as NSString).size(withAttributes: [.font: voiceTitleLabel.font as Any]).width)
+        let leadPad: CGFloat = compact ? 10 : 12
+        let iconW: CGFloat = compact ? 15 : 16
+        let iconGap: CGFloat = 5
+        let trailPad: CGFloat = compact ? 11 : 13
+        let pillNaturalW = leadPad + iconW + iconGap + titleW + trailPad
+
+        let shouldBeCompact = hasCenterCapsule || maxVoiceSpace < pillNaturalW
+        let voiceW = shouldBeCompact ? circleSize : pillNaturalW
+        voiceButton.frame = CGRect(x: voiceRightEdge - voiceW, y: btnY, width: voiceW, height: circleSize)
+        if shouldBeCompact {
+            voiceTitleLabel.isHidden = true
+            voiceIconView.frame = voiceButton.bounds
+        } else {
+            voiceTitleLabel.isHidden = false
+            voiceIconView.frame = CGRect(x: leadPad, y: 0, width: iconW, height: circleSize)
+            voiceTitleLabel.frame = CGRect(x: leadPad + iconW + iconGap, y: 0, width: titleW + 2, height: circleSize)
+        }
+
+        // Center capsules (clipboard or autofill) between drawerButton and compact voiceButton
         let leftBound = drawerButton.frame.maxX + 8
-        let rightBound = (polishVisible ? polishButton.frame.minX : voiceButton.frame.minX) - 8
+        let rightBound = voiceButton.frame.minX - 8
         if !clipCapsule.isHidden {
             clipCapsule.layout(leftBound: leftBound, rightBound: rightBound, stripHeight: h, hairline: hairline)
         }
@@ -679,14 +868,47 @@ final class TopStripView: UIView {
             autofillCapsule.layout(leftBound: leftBound, rightBound: rightBound, stripHeight: h, hairline: hairline)
         }
 
-        // English suggestions container layout
+        // 2. Drawer header strip: [⌃]  [💻 Host · 已连接 ●]  [⚙]
+        drawerCollapseButton.frame = CGRect(x: padX, y: btnY, width: circleSize, height: circleSize)
+        drawerCollapseIcon.frame = drawerCollapseButton.bounds
+
+        drawerSettingsButton.frame = CGRect(x: w - padX - circleSize, y: btnY, width: circleSize, height: circleSize)
+        drawerSettingsIcon.frame = drawerSettingsButton.bounds
+
+        let hostLeftBound = drawerCollapseButton.frame.maxX + 10
+        let hostRightBound = drawerSettingsButton.frame.minX - 10
+        let hostMaxW = max(0, hostRightBound - hostLeftBound)
+        if hostMaxW >= 96 {
+            let hLead: CGFloat = compact ? 10 : 12
+            let hIcon: CGFloat = compact ? 14 : 15
+            let hGap: CGFloat = 6
+            let hDot: CGFloat = 7
+            let hDotGap: CGFloat = 7
+            let hTrail: CGFloat = compact ? 10 : 12
+            let hChrome = hLead + hIcon + hGap + hDotGap + hDot + hTrail
+            let hostText = drawerHostLabel.text ?? ""
+            let hostTextW = ceil((hostText as NSString).size(withAttributes: [.font: drawerHostLabel.font as Any]).width)
+            let pillW = min(hostMaxW, max(min(hostMaxW, 120), hChrome + hostTextW))
+            let pillX = hostLeftBound + max(0, (hostMaxW - pillW) / 2)
+            drawerHostPill.isHidden = false
+            drawerHostPill.frame = CGRect(x: pillX, y: btnY, width: pillW, height: circleSize)
+            drawerHostIcon.frame = CGRect(x: hLead, y: (circleSize - hIcon) / 2, width: hIcon, height: hIcon)
+            drawerHostDot.frame = CGRect(x: pillW - hTrail - hDot, y: (circleSize - hDot) / 2, width: hDot, height: hDot)
+            let lblX = hLead + hIcon + hGap
+            let lblW = max(0, drawerHostDot.frame.minX - hDotGap - lblX)
+            drawerHostLabel.frame = CGRect(x: lblX, y: 0, width: lblW, height: circleSize)
+        } else {
+            drawerHostPill.isHidden = true
+        }
+
+        // 3. English suggestions container layout
         let backW: CGFloat = 36
         englishBackButton.frame = CGRect(x: 4, y: 0, width: backW, height: h)
-        let divH: CGFloat = h < 40 ? 15 : 18
+        let divH: CGFloat = compact ? 15 : 18
         englishBackDivider.frame = CGRect(x: backW + 4, y: (h - divH) / 2, width: hairline, height: divH)
         englishSuggestions.frame = CGRect(x: backW + 6, y: 0, width: max(0, w - backW - 6), height: h)
 
-        // Voice bar layout
+        // 4. Voice bar layout
         let vPad: CGFloat = 6
         let vBtnH = min(32, h - 6)
         let vBtnY = (h - vBtnH) / 2

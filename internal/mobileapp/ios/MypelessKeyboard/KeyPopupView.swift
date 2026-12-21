@@ -39,11 +39,11 @@ final class KeyPopupView: UIView {
 
         func updateColors() {
             let dark = traitCollection.userInterfaceStyle == .dark
-            let fill = Palette.adaptive(0xffffff, 0x636873).resolvedColor(with: traitCollection)
+            let fill = Palette.adaptive(0xffffff, 0x353e4e).resolvedColor(with: traitCollection)
             let stroke = (dark ? UIColor.white.withAlphaComponent(0.14) : UIColor.black.withAlphaComponent(0.08))
             shapeLayer.fillColor = fill.cgColor
             shapeLayer.strokeColor = stroke.cgColor
-            shapeLayer.shadowOpacity = dark ? 0.42 : 0.22
+            shapeLayer.shadowOpacity = dark ? 0.38 : 0.18
         }
 
         func configure(text: String, keyFrame: CGRect, containerWidth: CGFloat) {
@@ -88,8 +88,8 @@ final class KeyPopupView: UIView {
         }
 
         private static func makeBubblePath(head: CGRect, base: CGRect) -> UIBezierPath {
-            let hr: CGFloat = min(9, head.height / 2, head.width / 2)
-            let br: CGFloat = min(5.5, base.height / 2, base.width / 2)
+            let hr: CGFloat = min(10, head.height / 2, head.width / 2)
+            let br: CGFloat = min(8.0, base.height / 2, base.width / 2)
             let neckTop = head.maxY
             let neckBottom = min(base.maxY - br, max(neckTop + 4, base.minY + 10))
             let neckMid = (neckTop + neckBottom) / 2

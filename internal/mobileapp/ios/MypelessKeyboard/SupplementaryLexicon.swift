@@ -12,6 +12,11 @@ struct LexiconItem: Equatable, Sendable {
     let documentText: String
 }
 
+struct LexiconPhrase: Equatable, Sendable {
+    let shortcut: String
+    let text: String
+}
+
 struct LexiconMatches: Equatable, Sendable {
     let exactReplacements: [String]
     let prefixReplacements: [String]
@@ -44,6 +49,13 @@ struct SupplementaryLexicon: Sendable {
     let wordCount: Int
     var count: Int { replacementCount + wordCount }
     var isEmpty: Bool { count == 0 }
+
+    func commonPhrases(limit: Int = 60, secure: Bool = false) -> [LexiconPhrase] {
+        guard !secure, limit > 0, !sortedReplacements.isEmpty else { return [] }
+        return sortedReplacements.prefix(limit).map {
+            LexiconPhrase(shortcut: $0.key, text: $0.text)
+        }
+    }
 
     init(items: [LexiconItem]) {
         var exactMap = [String: [String]]()

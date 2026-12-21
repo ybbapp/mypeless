@@ -12,11 +12,11 @@ enum Palette {
         UIColor { trait in rgb(trait.userInterfaceStyle == .dark ? dark : light) }
     }
 
-    static let canvas = adaptive(0xe5e8ee, 0x16191f)
-    static let surface = adaptive(0xffffff, 0x22262e)
-    static let pressed = adaptive(0xdbe1ea, 0x2e333e)
-    static let primary = adaptive(0x0f172a, 0xf2f4f8)
-    static let secondary = adaptive(0x5c677d, 0x9aa3b2)
+    static let canvas = adaptive(0xeaedf2, 0x141820)
+    static let surface = adaptive(0xffffff, 0x2a313e)
+    static let pressed = adaptive(0xdce2ec, 0x384152)
+    static let primary = adaptive(0x0f172a, 0xf2f5f9)
+    static let secondary = adaptive(0x5b667a, 0x9aa4b6)
     static let border = UIColor { trait in
         trait.userInterfaceStyle == .dark ? rgb(0xffffff).withAlphaComponent(0.09) : rgb(0x0f172a).withAlphaComponent(0.07)
     }
@@ -244,10 +244,13 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var previewNeedsBottom = false
     private var attention = false
 
-    // Unified v2 UI structure
+    // Unified v3 UI structure
     private let topStrip = TopStripView()
     private let body = UIView()
     private let grid = KeyboardGrid()
+    private let oneHandedRail = UIView()
+    private let oneHandedRestoreButton = UIButton(type: .system)
+    private let oneHandedFlipButton = UIButton(type: .system)
     private let candidateGrid = CandidateGridPanel()
     private let drawerPanel = DrawerPanelView()
     private let popupOverlay = KeyPopupView()
@@ -295,6 +298,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private var fieldProfile = InputFieldProfile()
     private var autofillDismissedInDocument = false
 
+    // One-handed mode state (portrait only; automatically full-width in landscape)
+    private var oneHandedMode: OneHandedMode = .off
+    private let oneHandedDefaultsKey = "mypeless.ime.oneHandedMode"
+
     // Layout constraints
     private var keyboardHeight: NSLayoutConstraint!
     private var topStripHeight: NSLayoutConstraint!
@@ -315,10 +322,13 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         grid.popupOverlay = popupOverlay
         grid.send = { [weak self] event in self?.handle(event) }
         grid.onCharacterTyped = { [weak self] in self?.dismissClipboardOnTyping() }
+        grid.onDoubleSpacePeriod = { [weak self] in self?.insertDoubleSpacePeriod() }
         grid.onTrackpadChanged = { [weak self] active in self?.handleTrackpadChanged(active) }
         grid.onMoveCursor = { [weak self] dir in self?.moveCursor(by: dir) ?? false }
 
         topStrip.onToggleDrawer = { [weak self] in self?.toggleDrawer() }
+        topStrip.onToggleDrawerHosts = { [weak self] in self?.toggleDrawerHostsPage() }
+        topStrip.onOpenSettings = { [weak self] in self?.openSettingsPage() }
         topStrip.onStartVoice = { [weak self] in self?.startVoice() }
         topStrip.onPolish = { [weak self] in self?.polish() }
         topStrip.onExitVoice = { [weak self] in self?.reject() }
@@ -358,12 +368,18 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
 
         drawerPanel.isHidden = true
-        drawerPanel.onSelectHost = { [weak self] idx in self?.selectHost(idx) }
-        drawerPanel.onPaste = { [weak self] in self?.pasteFromDrawer() }
+        drawerPanel.onStartVoice = { [weak self] in self?.startVoiceFromDrawer() }
         drawerPanel.onPolish = { [weak self] in self?.polishFromDrawer() }
+        drawerPanel.onPaste = { [weak self] in self?.pasteFromDrawer() }
+        drawerPanel.onPickPhrase = { [weak self] text in self?.insertCommonPhrase(text) }
+        drawerPanel.onSelectHost = { [weak self] idx in self?.selectHost(idx) }
+        drawerPanel.onCycleOneHanded = { [weak self] in self?.cycleOneHandedMode() }
+        drawerPanel.onToggleNumpad = { [weak self] in self?.toggleNumpadFromDrawer() }
         drawerPanel.onDismissKeyboard = { [weak self] in self?.hideKeyboard() }
         drawerPanel.onOpenSettings = { [weak self] in self?.openSettingsPage() }
+        drawerPanel.onPageChanged = { [weak self] _ in self?.refreshDrawerTopStrip() }
 
+        setupOneHandedRail()
         setupVoicePanel()
 
         topStrip.translatesAutoresizingMaskIntoConstraints = false
@@ -372,7 +388,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         view.addSubview(topStrip)
         view.addSubview(body)
 
-        for child in [grid, candidateGrid, drawerPanel] {
+        body.addSubview(grid)
+        body.addSubview(oneHandedRail)
+
+        for child in [candidateGrid, drawerPanel] {
             body.addSubview(child)
             child.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
@@ -572,6 +591,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         expandedFetched = false
         feedbackMessage = nil
 
+        oneHandedMode = OneHandedMode(rawValue: sharedDefaults.integer(forKey: oneHandedDefaultsKey)) ?? .off
+
         grid.prepareHaptics()
         resetTyping(newField: true)
         grid.reset(preferredLayout: fieldProfile.preferredLayout)
@@ -659,6 +680,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         updateHeights()
+        layoutOneHanded()
         if visible { grid.syncGlobe() }
         if preview.bounds.width > 0, preview.bounds.width != previewWidth {
             previewWidth = preview.bounds.width
@@ -667,6 +689,97 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         if previewNeedsBottom {
             scrollPreviewToBottom()
         }
+    }
+
+    private func setupOneHandedRail() {
+        oneHandedRail.isHidden = true
+        oneHandedRail.backgroundColor = .clear
+
+        let cfg = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
+        oneHandedRestoreButton.setImage(UIImage(systemName: "arrow.left.and.right", withConfiguration: cfg), for: .normal)
+        oneHandedRestoreButton.tintColor = Palette.primary
+        oneHandedRestoreButton.backgroundColor = Palette.surface
+        oneHandedRestoreButton.layer.cornerRadius = 18
+        oneHandedRestoreButton.layer.cornerCurve = .continuous
+        oneHandedRestoreButton.layer.borderWidth = 0.5
+        oneHandedRestoreButton.layer.borderColor = Palette.border.resolvedColor(with: traitCollection).cgColor
+        oneHandedRestoreButton.accessibilityLabel = "恢复全宽键盘"
+        oneHandedRestoreButton.addAction(UIAction { [weak self] _ in
+            self?.setOneHandedMode(.off)
+        }, for: .touchUpInside)
+        oneHandedRail.addSubview(oneHandedRestoreButton)
+
+        oneHandedFlipButton.tintColor = Palette.secondary
+        oneHandedFlipButton.backgroundColor = Palette.surface
+        oneHandedFlipButton.layer.cornerRadius = 18
+        oneHandedFlipButton.layer.cornerCurve = .continuous
+        oneHandedFlipButton.layer.borderWidth = 0.5
+        oneHandedFlipButton.layer.borderColor = Palette.border.resolvedColor(with: traitCollection).cgColor
+        oneHandedFlipButton.accessibilityLabel = "切换单手方向"
+        oneHandedFlipButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.setOneHandedMode(self.oneHandedMode.flipped)
+        }, for: .touchUpInside)
+        oneHandedRail.addSubview(oneHandedFlipButton)
+    }
+
+    private func layoutOneHanded() {
+        let bw = body.bounds.width
+        let bh = body.bounds.height
+        guard bw > 0, bh > 0 else { return }
+
+        let compact = traitCollection.verticalSizeClass == .compact
+        let frames = KeyboardLayoutSpec.oneHandedFrames(
+            containerWidth: bw,
+            containerHeight: bh,
+            mode: oneHandedMode,
+            isCompactHeight: compact
+        )
+        grid.frame = frames.grid
+
+        let showRail = !grid.isHidden && frames.rail != nil
+        oneHandedRail.isHidden = !showRail
+        guard let railFrame = frames.rail else { return }
+
+        oneHandedRail.frame = railFrame
+        let btnSize: CGFloat = min(38, max(32, railFrame.width - 14))
+        let gap: CGFloat = 14
+        let totalH = btnSize * 2 + gap
+        let topY = (railFrame.height - totalH) / 2
+        let x = (railFrame.width - btnSize) / 2
+
+        oneHandedRestoreButton.frame = CGRect(x: x, y: topY, width: btnSize, height: btnSize)
+        oneHandedRestoreButton.layer.cornerRadius = btnSize / 2
+        oneHandedRestoreButton.layer.borderColor = Palette.border.resolvedColor(with: traitCollection).cgColor
+
+        oneHandedFlipButton.frame = CGRect(x: x, y: topY + btnSize + gap, width: btnSize, height: btnSize)
+        oneHandedFlipButton.layer.cornerRadius = btnSize / 2
+        oneHandedFlipButton.layer.borderColor = Palette.border.resolvedColor(with: traitCollection).cgColor
+        let flipSymbol = oneHandedMode == .left ? "chevron.right" : "chevron.left"
+        let cfg = UIImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+        oneHandedFlipButton.setImage(UIImage(systemName: flipSymbol, withConfiguration: cfg), for: .normal)
+    }
+
+    private func setOneHandedMode(_ next: OneHandedMode) {
+        guard oneHandedMode != next else { return }
+        oneHandedMode = next
+        sharedDefaults.set(next.rawValue, forKey: oneHandedDefaultsKey)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
+        refreshDrawerCardState()
+        if !UIAccessibility.isReduceMotionEnabled {
+            UIView.animate(withDuration: 0.18, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+                self.layoutOneHanded()
+                self.grid.layoutIfNeeded()
+            }
+        } else {
+            layoutOneHanded()
+        }
+    }
+
+    private func cycleOneHandedMode() {
+        let next = oneHandedMode.next
+        setOneHandedMode(next)
+        setDrawerOpen(false)
     }
 
     override func textDidChange(_ textInput: UITextInput?) {
@@ -722,11 +835,13 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
 
         session.setFieldForcesEnglish(next.forcesEnglish, resetManualOverride: forceReset || profileChanged)
+        grid.allowsEnglishAutoText = next.allowsEnglishAutoText
         topStrip.setAutofill(next.autofill)
 
         if forceReset || profileChanged {
             grid.applyPreferredLayout(next.preferredLayout)
         }
+        grid.syncAutoCapitalization()
 
         if let patterns = clipDetectedPatterns, cachedClipPreviewText == nil, clipState != .none {
             let updated = clipboardHintDisplay(for: patterns)
@@ -917,6 +1032,9 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     self.lexiconStore = built
+                    if self.drawerOpen {
+                        self.drawerPanel.updatePhrases(built.commonPhrases(secure: self.secure))
+                    }
                     guard self.visible, !self.secure, !self.showingVoice else { return }
                     if self.session.enabled && self.session.composing {
                         self.decode(limit: self.candidateExpanded ? 100 : 64, isExpansion: false)
@@ -950,6 +1068,18 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let appendSpace = word.allSatisfy(\.isASCII) && !word.contains("@") && !word.contains("://")
         proxy.insertText(appendSpace ? (word + " ") : word)
         topStrip.englishSuggestions.cancel()
+        grid.syncAutoCapitalization()
+        updatePolish()
+        syncTopStripMode()
+    }
+
+    private func insertDoubleSpacePeriod() {
+        guard visible, !secure, !session.enabled, !session.composing else { return }
+        selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.14
+        textDocumentProxy.deleteBackward()
+        textDocumentProxy.insertText(". ")
+        rememberDocument()
+        updateEnglishSuggestions()
         updatePolish()
         syncTopStripMode()
     }
@@ -972,6 +1102,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                                  preserveOffset: false)
             candidateGrid.isHidden = false
             grid.isHidden = true
+            oneHandedRail.isHidden = true
             if animated && !UIAccessibility.isReduceMotionEnabled {
                 candidateGrid.alpha = 0
                 candidateGrid.transform = CGAffineTransform(translationX: 0, y: 6)
@@ -992,6 +1123,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             candidateGrid.isHidden = true
             candidateGrid.transform = .identity
             grid.isHidden = showingVoice || drawerOpen
+            layoutOneHanded()
         }
         topStrip.candidateBar.setExpanded(expanded, animated: animated)
         syncTopStripMode()
@@ -1030,6 +1162,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
         if grid.isTrackpadActive {
             topStrip.setMode(.trackpad)
+            return
+        }
+        if drawerOpen {
+            refreshDrawerTopStrip()
+            topStrip.setMode(.drawer)
             return
         }
         if showingVoice {
@@ -1289,7 +1426,28 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             drawerPanel.showBanner("剪贴板暂无可粘贴文字")
             return
         }
-        insertPastedText(safeText)
+        // Automatically extract clean URL from share snippets (e.g. Xiaohongshu/Douyin/Bilibili),
+        // or paste regular text directly in one tap.
+        if let extracted = ClipboardLinkExtractor.extract(safeText), !extracted.url.isEmpty {
+            insertPastedText(extracted.url)
+        } else {
+            insertPastedText(safeText)
+        }
+    }
+
+    private func insertCommonPhrase(_ text: String) {
+        guard visible, !secure, !text.isEmpty else { return }
+        if drawerOpen { setDrawerOpen(false) }
+        if candidateExpanded { setCandidateExpanded(false) }
+        if session.composing { _ = session.send(.reset) }
+        selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.14
+        textDocumentProxy.insertText(text)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.5)
+        rememberDocument()
+        grid.syncAutoCapitalization()
+        updateEnglishSuggestions()
+        updatePolish()
+        syncTopStripMode()
     }
 
     private func insertPastedText(_ text: String) {
@@ -1358,37 +1516,99 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         return String(text[..<end])
     }
 
-    // MARK: - Quick Utility Drawer & Host Selection
+    // MARK: - Quick Utility Drawer (2x4 Grid + Hosts + Common Phrases)
 
     private func toggleDrawer() {
         guard phase == .idle, pending == nil else { return }
-        setDrawerOpen(!drawerOpen)
+        setDrawerOpen(!drawerOpen, initialPage: .grid)
     }
 
     private func toggleDrawerInVoice() {
         guard phase == .idle, pending == nil, !hosts.isEmpty else { return }
-        setDrawerOpen(!drawerOpen)
+        setDrawerOpen(!drawerOpen, initialPage: .hosts)
     }
 
-    private func setDrawerOpen(_ open: Bool) {
+    private func toggleDrawerHostsPage() {
+        guard drawerOpen else { return }
+        drawerPanel.showPage(drawerPanel.page == .hosts ? .grid : .hosts)
+        refreshDrawerTopStrip()
+    }
+
+    private func startVoiceFromDrawer() {
+        setDrawerOpen(false)
+        startVoice()
+    }
+
+    private func toggleNumpadFromDrawer() {
+        grid.toggleNumpad()
+        setDrawerOpen(false)
+    }
+
+    private func setDrawerOpen(_ open: Bool, initialPage: DrawerPanelView.Page = .grid) {
         guard drawerOpen != open else { return }
         drawerOpen = open
-        topStrip.setDrawerOpen(open)
         if open {
             if candidateExpanded { setCandidateExpanded(false, animated: false) }
             grid.suspend()
             drawerPanel.clearBanner()
-            drawerPanel.setHasFullAccess(hasFullAccess)
+            drawerPanel.showPage(initialPage, notify: false)
+            drawerPanel.updatePhrases(lexiconStore.commonPhrases(secure: secure))
+            refreshDrawerCardState()
             refreshDrawerHosts()
+            refreshDrawerTopStrip()
             drawerPanel.isHidden = false
             grid.isHidden = true
+            oneHandedRail.isHidden = true
             voicePanel.isHidden = true
         } else {
             drawerPanel.isHidden = true
             grid.isHidden = showingVoice || candidateExpanded
             voicePanel.isHidden = !showingVoice
+            layoutOneHanded()
         }
         syncTopStripMode()
+    }
+
+    private var currentDotTone: TopStripView.DotTone {
+        if !hasFullAccess || hosts.isEmpty {
+            return .offline
+        } else if route != nil {
+            return .ready
+        } else if discovery != nil {
+            return .discovering
+        }
+        return .offline
+    }
+
+    private func refreshDrawerCardState() {
+        drawerPanel.updateCardState(
+            oneHandedMode: oneHandedMode,
+            numpadActive: grid.isNumpadPage,
+            hostDotColor: currentDotTone.color,
+            hasFullAccess: hasFullAccess
+        )
+    }
+
+    private func refreshDrawerTopStrip() {
+        let tone = currentDotTone
+        let title: String
+        if !hasFullAccess {
+            title = "未开启完全访问"
+        } else if hosts.isEmpty {
+            title = "未配对电脑"
+        } else {
+            let name = (host ?? choice.map { hosts[$0] } ?? hosts.first)?["hostName"] as? String ?? "电脑"
+            switch tone {
+            case .ready: title = "\(name) · 已连接"
+            case .discovering: title = "\(name) · 连接中"
+            case .offline: title = "\(name) · 离线"
+            }
+        }
+        topStrip.updateDrawerHost(
+            title: title,
+            dotTone: tone,
+            hostsActive: drawerPanel.page == .hosts
+        )
     }
 
     private func refreshDrawerHosts() {
@@ -1505,7 +1725,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 if let hostConfig = self.host {
                     self.triggerDomainSync(hostConfig: hostConfig)
                 }
-                if self.drawerOpen { self.refreshDrawerHosts() }
+                if self.drawerOpen {
+                    self.refreshDrawerHosts()
+                    self.refreshDrawerCardState()
+                    self.refreshDrawerTopStrip()
+                }
                 if self.phase == .opening, self.web == nil {
                     self.beginCapture()
                 } else if self.host != nil, let pcm = self.buffered {
@@ -1531,17 +1755,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     private func updateStatusDot() {
-        let tone: TopStripView.DotTone
-        if !hasFullAccess || hosts.isEmpty {
-            tone = .offline
-        } else if route != nil {
-            tone = .ready
-        } else if discovery != nil {
-            tone = .discovering
-        } else {
-            tone = .offline
-        }
+        let tone = currentDotTone
         topStrip.setStatusDot(tone)
+        if drawerOpen {
+            refreshDrawerCardState()
+            refreshDrawerTopStrip()
+        }
     }
 
     // MARK: - Polish & Voice Input
@@ -1611,6 +1830,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         voicePanel.isHidden = !showingVoice || drawerOpen
         drawerPanel.isHidden = !drawerOpen
         candidateGrid.isHidden = !candidateExpanded || showingVoice || drawerOpen
+        layoutOneHanded()
 
         let message = message ?? feedbackMessage
         let recording = phase == .recording

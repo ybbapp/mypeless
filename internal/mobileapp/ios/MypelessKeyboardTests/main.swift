@@ -1,5 +1,5 @@
 // From internal/mobileapp/ios on macOS:
-// swiftc MPYFile.swift AssocPack.swift IMEPackStore.swift MypelessKeyboard/Pinyin*.swift MypelessKeyboard/InputFieldProfile.swift MypelessKeyboard/ClipboardLinkExtractor.swift MypelessKeyboard/SupplementaryLexicon.swift MypelessKeyboardTests/main.swift -o /tmp/mpy-tests && /tmp/mpy-tests
+// swiftc -O -warnings-as-errors MPYFile.swift AssocPack.swift IMEPackStore.swift MypelessKeyboard/Pinyin*.swift MypelessKeyboard/InputFieldProfile.swift MypelessKeyboard/ClipboardLinkExtractor.swift MypelessKeyboard/SupplementaryLexicon.swift MypelessKeyboard/KeyboardLayoutSpec.swift MypelessKeyboardTests/main.swift -o /tmp/mpy-tests && /tmp/mpy-tests
 import Foundation
 import CryptoKit
 
@@ -1073,5 +1073,116 @@ do {
     check(cappedReps.wordCount == 0)
     check(cappedReps.match("k0").exactReplacements == ["val0"])
     check(cappedReps.match("k2299").isEmpty)
+
+    // 11.8 Common Phrases extraction for drawer UI (Text Replacements only, zero Contacts, secure-safe)
+    let phrases = lex.commonPhrases(limit: 50, secure: false)
+    check(phrases.contains(LexiconPhrase(shortcut: "yx", text: "evlic@example.com")))
+    check(phrases.contains(LexiconPhrase(shortcut: "dz", text: "北京市朝阳区建国路88号")))
+    check(phrases.contains(LexiconPhrase(shortcut: "omw", text: "On my way!")))
+    // Contacts (userInput == documentText) must not pollute common phrases list
+    check(!phrases.contains { $0.text == "Evlic" || $0.text == "TensorRT" || $0.text == "李四" })
+    check(lex.commonPhrases(limit: 2, secure: false).count == 2)
+    check(lex.commonPhrases(limit: 50, secure: true).isEmpty)
 }
 print("SupplementaryLexicon tests passed")
+
+// MARK: - 12. KeyboardLayoutSpec (v3 Language-Aware Punctuation, Swipe-Up, English Typing Feel & One-Handed)
+
+do {
+    // 12.1 Language-aware 123 & #+= rows
+    check(KeyboardLayoutSpec.numberRows(chinese: true).map { $0.joined() } == [
+        "1234567890",
+        "-/：；（）￥@“”",
+        "，。？！、"
+    ])
+    check(KeyboardLayoutSpec.numberRows(chinese: false).map { $0.joined() } == [
+        "1234567890",
+        "-/:;()$&@\"",
+        ".,?!'"
+    ])
+    let zhSym = KeyboardLayoutSpec.symbolRows(chinese: true)
+    check(zhSym.map { $0.joined() } == [
+        "[]{}#%^*+=",
+        "_\\|~<>€£¥•",
+        "《》【】「」……—·"
+    ])
+    check(zhSym[2].contains("……"))
+    check(KeyboardLayoutSpec.symbolRows(chinese: false).map { $0.joined() } == [
+        "[]{}#%^*+=",
+        "_\\|~<>€£¥•",
+        ".,?!'"
+    ])
+
+    // 12.2 Compound punctuation key tap vs swipe-up (dy <= -16pt) + hysteresis
+    check(KeyboardLayoutSpec.resolveCompoundPunctuation(chinese: true, dy: 0) == ("，", false))
+    check(KeyboardLayoutSpec.resolveCompoundPunctuation(chinese: true, dy: -15.9) == ("，", false))
+    check(KeyboardLayoutSpec.resolveCompoundPunctuation(chinese: true, dy: -16.0) == ("。", true))
+    check(KeyboardLayoutSpec.resolveCompoundPunctuation(chinese: true, dy: -28.0) == ("。", true))
+    // Hysteresis keeps secondary active down to -11pt once crossed
+    check(KeyboardLayoutSpec.resolveCompoundPunctuation(chinese: true, dy: -12.0, currentlySwiped: true) == ("。", true))
+    check(KeyboardLayoutSpec.resolveCompoundPunctuation(chinese: true, dy: -10.5, currentlySwiped: true) == ("，", false))
+    check(KeyboardLayoutSpec.resolveCompoundPunctuation(chinese: false, dy: 0) == (",", false))
+    check(KeyboardLayoutSpec.resolveCompoundPunctuation(chinese: false, dy: -16.0) == (".", true))
+
+    // Chinese composing + compound period commits #1 candidate + "。"
+    var compSession = PinyinSession()
+    for c in "nihao" { _ = compSession.send(.type(String(c))) }
+    compSession.receive(try decoder.decode(compSession.raw, generation: compSession.generation), generation: compSession.generation)
+    check(compSession.send(.type("。")) == [.insert("你好。")])
+    // Chinese idle + Shift uppercase letter inserts directly without entering pinyin composing
+    check(compSession.enabled && !compSession.composing)
+    check(compSession.send(.type("A")) == [.insert("A")])
+    check(!compSession.composing)
+
+    // 12.3 English sentence-start auto-capitalization & field exclusions
+    check(KeyboardLayoutSpec.shouldAutoCapitalize(beforeInput: nil))
+    check(KeyboardLayoutSpec.shouldAutoCapitalize(beforeInput: ""))
+    check(KeyboardLayoutSpec.shouldAutoCapitalize(beforeInput: "Hello\n"))
+    check(KeyboardLayoutSpec.shouldAutoCapitalize(beforeInput: "Hello\r"))
+    check(KeyboardLayoutSpec.shouldAutoCapitalize(beforeInput: "Hello. "))
+    check(KeyboardLayoutSpec.shouldAutoCapitalize(beforeInput: "Wow! "))
+    check(KeyboardLayoutSpec.shouldAutoCapitalize(beforeInput: "Really?  "))
+    check(!KeyboardLayoutSpec.shouldAutoCapitalize(beforeInput: "Hello"))
+    check(!KeyboardLayoutSpec.shouldAutoCapitalize(beforeInput: "Hello "))
+    check(!KeyboardLayoutSpec.shouldAutoCapitalize(beforeInput: "Mr."))
+    check(!KeyboardLayoutSpec.shouldAutoCapitalize(beforeInput: "a.b"))
+
+    check(InputFieldProfile().allowsEnglishAutoText)
+    check(!InputFieldProfile(keyboardKind: .emailAddress).allowsEnglishAutoText)
+    check(!InputFieldProfile(keyboardKind: .url).allowsEnglishAutoText)
+    check(!InputFieldProfile(contentKind: .emailAddress).allowsEnglishAutoText)
+    check(!InputFieldProfile(contentKind: .url).allowsEnglishAutoText)
+    check(!InputFieldProfile(contentKind: .password, isSecure: true).allowsEnglishAutoText)
+    check(!InputFieldProfile(contentKind: .username).allowsEnglishAutoText)
+    check(!InputFieldProfile(keyboardKind: .numberPad).allowsEnglishAutoText)
+
+    // 12.4 English double-space period (<= 400ms after word/digit + space)
+    check(KeyboardLayoutSpec.shouldInsertDoubleSpacePeriod(beforeInput: "hello ", elapsed: 0.18))
+    check(KeyboardLayoutSpec.shouldInsertDoubleSpacePeriod(beforeInput: "v3 ", elapsed: 0.40))
+    check(!KeyboardLayoutSpec.shouldInsertDoubleSpacePeriod(beforeInput: "hello ", elapsed: 0.41))
+    check(!KeyboardLayoutSpec.shouldInsertDoubleSpacePeriod(beforeInput: "hello. ", elapsed: 0.15))
+    check(!KeyboardLayoutSpec.shouldInsertDoubleSpacePeriod(beforeInput: "  ", elapsed: 0.15))
+    check(!KeyboardLayoutSpec.shouldInsertDoubleSpacePeriod(beforeInput: " ", elapsed: 0.15))
+    check(!KeyboardLayoutSpec.shouldInsertDoubleSpacePeriod(beforeInput: "hello", elapsed: 0.15))
+    check(!KeyboardLayoutSpec.shouldInsertDoubleSpacePeriod(beforeInput: nil, elapsed: 0.15))
+
+    // 12.5 One-handed mode cycling & geometry (height invariant, landscape auto full-width)
+    check(OneHandedMode.off.next == .left)
+    check(OneHandedMode.left.next == .right)
+    check(OneHandedMode.right.next == .off)
+    check(OneHandedMode.left.flipped == .right && OneHandedMode.right.flipped == .left)
+
+    let leftFrames = KeyboardLayoutSpec.oneHandedFrames(containerWidth: 390, containerHeight: 216, mode: .left, isCompactHeight: false)
+    check(leftFrames.grid.origin.x == 0 && leftFrames.grid.height == 216)
+    check(leftFrames.rail != nil && leftFrames.rail!.minX == leftFrames.grid.maxX && leftFrames.rail!.maxX == 390)
+
+    let rightFrames = KeyboardLayoutSpec.oneHandedFrames(containerWidth: 390, containerHeight: 216, mode: .right, isCompactHeight: false)
+    check(rightFrames.rail != nil && rightFrames.rail!.minX == 0 && rightFrames.grid.minX == rightFrames.rail!.maxX && rightFrames.grid.maxX == 390)
+
+    let landscapeFrames = KeyboardLayoutSpec.oneHandedFrames(containerWidth: 844, containerHeight: 160, mode: .left, isCompactHeight: true)
+    check(landscapeFrames.grid.width == 844 && landscapeFrames.rail == nil)
+
+    let narrowFrames = KeyboardLayoutSpec.oneHandedFrames(containerWidth: 320, containerHeight: 216, mode: .right, isCompactHeight: false)
+    check(narrowFrames.grid.width == 320 && narrowFrames.rail == nil)
+}
+print("KeyboardLayoutSpec v3 tests passed")

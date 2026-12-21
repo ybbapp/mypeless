@@ -6,12 +6,12 @@ private enum KeyPage: Equatable {
     case symbols
     case numpad(InputFieldProfile.NumpadAccessory)
 
-    var rows: [String] {
+    func rows(chinese: Bool) -> [[String]] {
         switch self {
-        case .letters: return ["qwertyuiop", "asdfghjkl", "zxcvbnm"]
-        case .numbers: return ["1234567890", "-/:;()$&@\"", ".,?!'"]
-        case .symbols: return ["[]{}#%^*+=", "_\\|~<>€£¥•", "，。！？、“”：（）"]
-        case .numpad: return ["123", "456", "789"]
+        case .letters: return KeyboardLayoutSpec.letterRows
+        case .numbers: return KeyboardLayoutSpec.numberRows(chinese: chinese)
+        case .symbols: return KeyboardLayoutSpec.symbolRows(chinese: chinese)
+        case .numpad: return KeyboardLayoutSpec.numpadRows
         }
     }
 
@@ -22,16 +22,18 @@ private enum KeyPage: Equatable {
 }
 
 private enum KeyStroke: Equatable {
-    case type(String), shift, page(KeyPage), phoneSymbols, delete, globe, language, space, enter
+    case type(String), compoundPunctuation, shift, page(KeyPage), phoneSymbols, delete, globe, language, space, enter
 
     var showsPopup: Bool {
-        if case .type = self { return true }
-        return false
+        switch self {
+        case .type, .compoundPunctuation: return true
+        default: return false
+        }
     }
 
     var isRolloverEligible: Bool {
         switch self {
-        case .type, .space: return true
+        case .type, .compoundPunctuation, .space: return true
         default: return false
         }
     }
@@ -42,7 +44,9 @@ private final class KeyCellView: UIView {
     var stroke: KeyStroke = .space
     let face = UIView()
     let titleLabel = UILabel()
+    let secondaryLabel = UILabel()
     let iconView = UIImageView()
+    let spaceIndicator = UIView()
 
     var fill: UIColor = .clear { didSet { updateFill() } }
     var pressedFill: UIColor = .clear { didSet { updateFill() } }
@@ -50,6 +54,9 @@ private final class KeyCellView: UIView {
     var isEnabledCell = true { didSet { updateFill(); alpha = isEnabledCell ? 1 : 0.45 } }
     var normalIcon: UIImage? { didSet { updateIcon() } }
     var pressedIcon: UIImage? { didSet { updateIcon() } }
+    var isCompoundKey = false { didSet { updateCompoundStyle(); setNeedsLayout() } }
+    var isCompoundSwipedUp = false { didSet { if oldValue != isCompoundSwipedUp { updateCompoundStyle() } } }
+    var showsSpaceIndicator = false { didSet { spaceIndicator.isHidden = !showsSpaceIndicator; setNeedsLayout() } }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -58,24 +65,36 @@ private final class KeyCellView: UIView {
         accessibilityTraits = .keyboardKey
 
         face.isUserInteractionEnabled = false
-        face.layer.cornerRadius = 5.5
+        face.layer.cornerRadius = 8
         face.layer.cornerCurve = .continuous
         face.layer.shadowColor = UIColor.black.cgColor
         face.layer.shadowOffset = CGSize(width: 0, height: 1)
-        face.layer.shadowRadius = 0
+        face.layer.shadowRadius = 0.75
         addSubview(face)
+
+        secondaryLabel.isUserInteractionEnabled = false
+        secondaryLabel.textAlignment = .center
+        secondaryLabel.textColor = Palette.secondary.withAlphaComponent(0.76)
+        secondaryLabel.isHidden = true
+        addSubview(secondaryLabel)
 
         titleLabel.isUserInteractionEnabled = false
         titleLabel.textAlignment = .center
-        titleLabel.textColor = .label
+        titleLabel.textColor = Palette.primary
         titleLabel.adjustsFontSizeToFitWidth = true
         titleLabel.minimumScaleFactor = 0.65
         addSubview(titleLabel)
 
         iconView.isUserInteractionEnabled = false
         iconView.contentMode = .center
-        iconView.tintColor = .label
+        iconView.tintColor = Palette.primary
         addSubview(iconView)
+
+        spaceIndicator.isUserInteractionEnabled = false
+        spaceIndicator.backgroundColor = Palette.secondary.withAlphaComponent(0.28)
+        spaceIndicator.layer.cornerRadius = 1.25
+        spaceIndicator.isHidden = true
+        addSubview(spaceIndicator)
 
         updateShadow()
     }
@@ -86,33 +105,63 @@ private final class KeyCellView: UIView {
         isPressed = false
         isEnabledCell = true
         isAccessibilityElement = true
+        isCompoundKey = false
+        isCompoundSwipedUp = false
+        showsSpaceIndicator = false
         titleLabel.attributedText = nil
         titleLabel.text = nil
-        titleLabel.textColor = .label
+        titleLabel.textColor = Palette.primary
         titleLabel.isHidden = false
+        secondaryLabel.text = nil
+        secondaryLabel.isHidden = true
         normalIcon = nil
         pressedIcon = nil
         iconView.image = nil
-        iconView.tintColor = .label
+        iconView.tintColor = Palette.primary
         iconView.isHidden = true
     }
 
     func setDimmed(_ dimmed: Bool) {
         face.alpha = dimmed ? 0.25 : 1
         titleLabel.alpha = dimmed ? 0 : 1
+        secondaryLabel.alpha = dimmed ? 0 : 1
         iconView.alpha = dimmed ? 0 : 1
+        spaceIndicator.alpha = dimmed ? 0 : 1
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        let compact = bounds.height < 44
         let dx: CGFloat = bounds.width < 32 ? 1.8 : 2.8
-        let dy: CGFloat = bounds.height < 44 ? 2.5 : 4.0
-        let radius: CGFloat = bounds.height < 44 ? 4.5 : 5.5
+        let dy: CGFloat = compact ? 2.4 : 3.8
+        let radius: CGFloat = compact ? 6.5 : 8.0
         face.frame = bounds.insetBy(dx: dx, dy: dy)
         face.layer.cornerRadius = radius
         face.layer.shadowPath = UIBezierPath(roundedRect: face.bounds, cornerRadius: radius).cgPath
-        titleLabel.frame = face.frame.insetBy(dx: 2, dy: 0)
+
+        if isCompoundKey {
+            let f = face.frame
+            let topH = floor(f.height * 0.44)
+            secondaryLabel.font = .systemFont(ofSize: compact ? 11 : 12.5, weight: .medium)
+            titleLabel.font = .systemFont(ofSize: compact ? 16.5 : 19.5, weight: .medium)
+            secondaryLabel.frame = CGRect(x: f.minX + 1, y: f.minY + (compact ? 1 : 2), width: f.width - 2, height: topH)
+            titleLabel.frame = CGRect(x: f.minX + 1, y: f.minY + topH - (compact ? 4 : 5), width: f.width - 2, height: f.height - topH + (compact ? 2 : 3))
+        } else {
+            titleLabel.frame = face.frame.insetBy(dx: 2, dy: 0)
+        }
         iconView.frame = face.frame
+
+        if showsSpaceIndicator {
+            let barW: CGFloat = min(24, max(16, face.frame.width * 0.16))
+            let barH: CGFloat = 2.5
+            spaceIndicator.frame = CGRect(
+                x: face.frame.midX - barW / 2,
+                y: face.frame.midY - barH / 2,
+                width: barW,
+                height: barH
+            )
+            spaceIndicator.layer.cornerRadius = barH / 2
+        }
     }
 
     override func traitCollectionDidChange(_ previous: UITraitCollection?) {
@@ -131,11 +180,23 @@ private final class KeyCellView: UIView {
         let img = (isPressed && pressedIcon != nil) ? pressedIcon : normalIcon
         iconView.image = img
         iconView.isHidden = img == nil
-        titleLabel.isHidden = img != nil
+        titleLabel.isHidden = img != nil || showsSpaceIndicator
+    }
+
+    private func updateCompoundStyle() {
+        secondaryLabel.isHidden = !isCompoundKey
+        guard isCompoundKey else { return }
+        if isCompoundSwipedUp {
+            secondaryLabel.textColor = Palette.primary
+            titleLabel.textColor = Palette.secondary.withAlphaComponent(0.5)
+        } else {
+            secondaryLabel.textColor = Palette.secondary.withAlphaComponent(0.76)
+            titleLabel.textColor = Palette.primary
+        }
     }
 
     private func updateShadow() {
-        face.layer.shadowOpacity = traitCollection.userInterfaceStyle == .dark ? 0.42 : 0.24
+        face.layer.shadowOpacity = traitCollection.userInterfaceStyle == .dark ? 0.34 : 0.14
     }
 }
 
@@ -148,14 +209,14 @@ private final class GlobeKeyButton: UIButton {
     override init(frame: CGRect) {
         super.init(frame: frame)
         face.isUserInteractionEnabled = false
-        face.layer.cornerRadius = 5.5
+        face.layer.cornerRadius = 8
         face.layer.cornerCurve = .continuous
         face.layer.shadowColor = UIColor.black.cgColor
         face.layer.shadowOffset = CGSize(width: 0, height: 1)
-        face.layer.shadowRadius = 0
+        face.layer.shadowRadius = 0.75
         insertSubview(face, at: 0)
-        tintColor = .label
-        let config = UIImage.SymbolConfiguration(pointSize: 17, weight: .regular)
+        tintColor = Palette.primary
+        let config = UIImage.SymbolConfiguration(pointSize: 16.5, weight: .medium)
         setImage(UIImage(systemName: "globe", withConfiguration: config), for: .normal)
         accessibilityLabel = "切换键盘"
         updateShadow()
@@ -174,9 +235,10 @@ private final class GlobeKeyButton: UIButton {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        let compact = bounds.height < 44
         let dx: CGFloat = bounds.width < 32 ? 1.8 : 2.8
-        let dy: CGFloat = bounds.height < 44 ? 2.5 : 4.0
-        let radius: CGFloat = bounds.height < 44 ? 4.5 : 5.5
+        let dy: CGFloat = compact ? 2.4 : 3.8
+        let radius: CGFloat = compact ? 6.5 : 8.0
         face.frame = bounds.insetBy(dx: dx, dy: dy)
         face.layer.cornerRadius = radius
         face.layer.shadowPath = UIBezierPath(roundedRect: face.bounds, cornerRadius: radius).cgPath
@@ -195,7 +257,7 @@ private final class GlobeKeyButton: UIButton {
     }
 
     private func updateShadow() {
-        face.layer.shadowOpacity = traitCollection.userInterfaceStyle == .dark ? 0.42 : 0.24
+        face.layer.shadowOpacity = traitCollection.userInterfaceStyle == .dark ? 0.34 : 0.14
     }
 }
 
@@ -204,8 +266,11 @@ final class KeyboardGrid: UIView {
     weak var popupOverlay: KeyPopupView?
     var send: ((PinyinSession.Event) -> Void)?
     var onCharacterTyped: (() -> Void)?
+    var onDoubleSpacePeriod: (() -> Void)?
     var onTrackpadChanged: ((Bool) -> Void)?
     var onMoveCursor: ((Int) -> Bool)?
+
+    var allowsEnglishAutoText = true
 
     private var chinese = true
     private var secure = false
@@ -213,7 +278,9 @@ final class KeyboardGrid: UIView {
     private var page = KeyPage.letters
     private enum Shift { case off, once, locked }
     private var shift = Shift.off
+    private var autoShiftActive = false
     private var lastShift: TimeInterval = 0
+    private var lastEnglishSpaceTime: TimeInterval = 0
     private var globe = false
 
     // Pooled views to avoid view tree destruction on page/language changes
@@ -230,6 +297,7 @@ final class KeyboardGrid: UIView {
         let startPoint: CGPoint
         var committed = false
         var isTrackpad = false
+        var compoundSwipedUp = false
         var deleteHoldTimer: Timer?
         var deleteRepeatTimer: Timer?
         var deleteCount = 0
@@ -269,10 +337,11 @@ final class KeyboardGrid: UIView {
 
     private var proxy: UITextDocumentProxy? { controller?.textDocumentProxy }
 
-    private static let modifier = Palette.adaptive(0xc5cbd6, 0x33373f)
-    private static let modifierPressed = Palette.adaptive(0xffffff, 0x4b515c)
-    private static let normal = Palette.adaptive(0xffffff, 0x545861)
-    private static let normalPressed = Palette.adaptive(0xd4dae3, 0x6f7480)
+    // v3 airy palette: Light #FFFFFF keycaps + #D4D9E2 modifiers; Dark #2A313E keycaps + #1E2430 modifiers
+    private static let modifier = Palette.adaptive(0xd4d9e2, 0x1e2430)
+    private static let modifierPressed = Palette.adaptive(0xffffff, 0x2e3646)
+    private static let normal = Palette.adaptive(0xffffff, 0x2a313e)
+    private static let normalPressed = Palette.adaptive(0xdce2ec, 0x3a4354)
     private static let action = UIColor.systemBlue
     private static let actionPressed = Palette.adaptive(0x0060df, 0x0a74e8)
 
@@ -305,10 +374,36 @@ final class KeyboardGrid: UIView {
         composing = session.composing
         if changed {
             shift = .off
+            autoShiftActive = false
+            lastEnglishSpaceTime = 0
             configureLayout()
+            syncAutoCapitalization()
+        } else if composingChanged && page == .letters && chinese {
+            if composing && shift != .off {
+                shift = .off
+                autoShiftActive = false
+            }
+            updateRow2LeftKey()
         }
         if changed || composingChanged {
             updateReturnKey()
+        }
+    }
+
+    func toggleNumpad() {
+        cancelAllTouches()
+        lastShift = 0
+        lastEnglishSpaceTime = 0
+        shift = .off
+        autoShiftActive = false
+        if page.isNumpad {
+            page = .letters
+        } else {
+            page = .numpad(.letters)
+        }
+        configureLayout()
+        if page == .letters {
+            syncAutoCapitalization()
         }
     }
 
@@ -322,9 +417,12 @@ final class KeyboardGrid: UIView {
         guard page != target || rows.isEmpty else { return }
         cancelAllTouches()
         lastShift = 0
+        lastEnglishSpaceTime = 0
         shift = .off
+        autoShiftActive = false
         page = target
         configureLayout()
+        syncAutoCapitalization()
     }
 
     func suspend() {
@@ -352,12 +450,15 @@ final class KeyboardGrid: UIView {
             configureLayout()
         }
         updateReturnKey()
+        syncAutoCapitalization()
     }
 
     func reset(preferredLayout: InputFieldProfile.PreferredLayout = .letters) {
         cancelAllTouches()
         lastShift = 0
+        lastEnglishSpaceTime = 0
         shift = .off
+        autoShiftActive = false
         switch preferredLayout {
         case .letters: page = .letters
         case .numbers: page = .numbers
@@ -365,6 +466,30 @@ final class KeyboardGrid: UIView {
         }
         configureLayout()
         refresh()
+    }
+
+    func syncAutoCapitalization() {
+        guard page == .letters, !chinese, !secure else { return }
+        guard shift != .locked else { return }
+        let allowed = allowsEnglishAutoText && (proxy?.autocapitalizationType != UITextAutocapitalizationType.none)
+        guard allowed else {
+            if shift == .once && autoShiftActive {
+                shift = .off
+                autoShiftActive = false
+                updateCase()
+            }
+            return
+        }
+        let shouldCap = KeyboardLayoutSpec.shouldAutoCapitalize(beforeInput: proxy?.documentContextBeforeInput)
+        if shouldCap && shift == .off {
+            shift = .once
+            autoShiftActive = true
+            updateCase()
+        } else if !shouldCap && shift == .once && autoShiftActive {
+            shift = .off
+            autoShiftActive = false
+            updateCase()
+        }
     }
 
     func stopDeleting() {
@@ -390,7 +515,7 @@ final class KeyboardGrid: UIView {
 
     private func configureLayout() {
         stopDeleting()
-        var layout = page.rows.map { $0.map { KeyStroke.type(String($0)) } }
+        var layout = page.rows(chinese: chinese).map { $0.map { KeyStroke.type($0) } }
         switch page {
         case .numpad(let accessory):
             var bottom = [KeyStroke]()
@@ -404,11 +529,18 @@ final class KeyboardGrid: UIView {
             bottom += [.type("0"), .delete, .enter]
             layout.append(bottom)
         case .letters, .numbers, .symbols:
-            layout[2].insert(page == .letters ? (chinese ? .type("'") : .shift) : .page(page == .numbers ? .symbols : .numbers), at: 0)
+            let row2Left: KeyStroke
+            if page == .letters {
+                // Keep clean Shift key in Chinese idle mode; only switch to "'" separator while composing pinyin.
+                row2Left = (chinese && composing) ? .type("'") : .shift
+            } else {
+                row2Left = .page(page == .numbers ? .symbols : .numbers)
+            }
+            layout[2].insert(row2Left, at: 0)
             layout[2].append(.delete)
             var bottom: [KeyStroke] = [.page(page == .letters ? .numbers : .letters)]
             if globe { bottom.append(.globe) }
-            bottom += [.language, .space, .enter]
+            bottom += [.compoundPunctuation, .space, .language, .enter]
             layout.append(bottom)
         }
 
@@ -431,32 +563,52 @@ final class KeyboardGrid: UIView {
         setNeedsLayout()
     }
 
+    private func updateRow2LeftKey() {
+        guard page == .letters, rows.count >= 3, let cell = rows[2].first else { return }
+        let target: KeyStroke = (chinese && composing) ? .type("'") : .shift
+        guard cell.stroke != target else { return }
+        cell.resetContent()
+        configureCell(cell, stroke: target)
+        updateCase()
+    }
+
     private func configureCell(_ cell: KeyCellView, stroke: KeyStroke) {
         cell.stroke = stroke
         cell.fill = Self.modifier
         cell.pressedFill = Self.modifierPressed
-        cell.titleLabel.font = .systemFont(ofSize: 15.5, weight: .regular)
-        cell.titleLabel.textColor = .label
+        cell.titleLabel.font = .systemFont(ofSize: 15.5, weight: .medium)
+        cell.titleLabel.textColor = Palette.primary
         cell.isHidden = (stroke == .globe) // Globe slot is rendered by real globeButton
 
+        let compact = bounds.height > 0 && bounds.height < 185
         switch stroke {
         case .type("'") where page == .letters:
             cell.titleLabel.text = "'"
-            cell.titleLabel.font = .systemFont(ofSize: 22, weight: .medium)
+            cell.titleLabel.font = .systemFont(ofSize: compact ? 20 : 22, weight: .semibold)
             cell.accessibilityLabel = "分词符"
         case .type(let text):
             cell.fill = Self.normal
             cell.pressedFill = Self.normalPressed
             cell.titleLabel.text = text
             if page.isNumpad {
-                let compact = bounds.height > 0 && bounds.height < 185
                 cell.titleLabel.font = text == "."
-                    ? .systemFont(ofSize: compact ? 22 : 26, weight: .medium)
-                    : .systemFont(ofSize: compact ? 21 : 25, weight: .regular)
+                    ? .systemFont(ofSize: compact ? 22 : 26, weight: .semibold)
+                    : .systemFont(ofSize: compact ? 21 : 25, weight: .medium)
             } else {
-                cell.titleLabel.font = .systemFont(ofSize: page == .letters ? 22.5 : 20.5, weight: .regular)
+                let letterSize: CGFloat = compact ? 19.5 : 22
+                let symSize: CGFloat = compact ? 18 : 20
+                cell.titleLabel.font = .systemFont(ofSize: page == .letters ? letterSize : symSize, weight: .medium)
             }
             cell.accessibilityLabel = text == "." ? "小数点" : text
+        case .compoundPunctuation:
+            cell.fill = Self.normal
+            cell.pressedFill = Self.normalPressed
+            cell.isCompoundKey = true
+            let primary = KeyboardLayoutSpec.compoundPrimary(chinese: chinese)
+            let secondary = KeyboardLayoutSpec.compoundSecondary(chinese: chinese)
+            cell.titleLabel.text = primary
+            cell.secondaryLabel.text = secondary
+            cell.accessibilityLabel = chinese ? "逗号，上滑句号" : "逗号，上滑英文句点"
         case .page(let target):
             let title: String
             switch target {
@@ -465,26 +617,29 @@ final class KeyboardGrid: UIView {
             case .symbols: title = "#+="
             }
             cell.titleLabel.text = title
-            cell.titleLabel.font = .systemFont(ofSize: 15, weight: .medium)
+            cell.titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
             cell.accessibilityLabel = target == .letters ? "切换字母键盘" : title
         case .phoneSymbols:
             cell.titleLabel.text = "+*#"
-            cell.titleLabel.font = .systemFont(ofSize: 15, weight: .medium)
+            cell.titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
             cell.accessibilityLabel = "电话符号"
         case .language:
+            cell.fill = Self.normal
+            cell.pressedFill = Self.normalPressed
             cell.titleLabel.attributedText = Self.languageTitle(chinese: chinese)
             cell.accessibilityLabel = chinese ? "切换英文" : "切换中文"
             cell.isEnabledCell = !secure
         case .space:
             cell.fill = Self.normal
             cell.pressedFill = Self.normalPressed
-            cell.titleLabel.text = chinese ? "空格" : "space"
+            cell.titleLabel.text = nil
+            cell.showsSpaceIndicator = true
             cell.accessibilityLabel = "空格"
         case .globe:
             cell.isAccessibilityElement = false
         case .delete:
             cell.accessibilityLabel = "退格"
-            let cfg = UIImage.SymbolConfiguration(pointSize: 17.5, weight: .regular)
+            let cfg = UIImage.SymbolConfiguration(pointSize: compact ? 16 : 17.5, weight: .medium)
             cell.normalIcon = UIImage(systemName: "delete.left", withConfiguration: cfg)
             cell.pressedIcon = UIImage(systemName: "delete.left.fill", withConfiguration: cfg)
         case .shift, .enter:
@@ -494,7 +649,8 @@ final class KeyboardGrid: UIView {
 
     private func updateCase() {
         guard page == .letters else { return }
-        let shiftConfig = UIImage.SymbolConfiguration(pointSize: 17, weight: .regular)
+        let compact = bounds.height > 0 && bounds.height < 185
+        let shiftConfig = UIImage.SymbolConfiguration(pointSize: compact ? 15.5 : 17, weight: .medium)
         for row in rows {
             for cell in row {
                 switch cell.stroke {
@@ -519,32 +675,38 @@ final class KeyboardGrid: UIView {
         guard let key = rows.last?.last else { return }
         if composing {
             key.titleLabel.text = "确认"
-            key.titleLabel.font = .systemFont(ofSize: 15.5, weight: .medium)
+            key.titleLabel.font = .systemFont(ofSize: 15.5, weight: .semibold)
             key.fill = Self.modifier
             key.pressedFill = Self.modifierPressed
-            key.titleLabel.textColor = .label
+            key.titleLabel.textColor = Palette.primary
             key.accessibilityLabel = "确认"
             return
         }
         let display = InputFieldProfile.returnKeyDisplay(for: proxy?.returnKeyType ?? .default)
         key.titleLabel.text = display.title
-        key.titleLabel.font = .systemFont(ofSize: 15.5, weight: display.isAction ? .medium : .regular)
+        key.titleLabel.font = .systemFont(ofSize: 15.5, weight: display.isAction ? .semibold : .medium)
         key.fill = display.isAction ? Self.action : Self.modifier
         key.pressedFill = display.isAction ? Self.actionPressed : Self.modifierPressed
-        key.titleLabel.textColor = display.isAction ? .white : .label
+        key.titleLabel.textColor = display.isAction ? .white : Palette.primary
         key.accessibilityLabel = display.title
     }
 
     private static func languageTitle(chinese: Bool) -> NSAttributedString {
         let primary = chinese ? "中" : "英"
-        let secondary = chinese ? "/英" : "/中"
+        let secondary = chinese ? "英" : "中"
         let result = NSMutableAttributedString(string: primary, attributes: [
-            .font: UIFont.systemFont(ofSize: 15, weight: .semibold),
-            .foregroundColor: UIColor.label
+            .font: UIFont.systemFont(ofSize: 15.5, weight: .semibold),
+            .foregroundColor: Palette.primary,
+            .baselineOffset: 1.5
         ])
+        result.append(NSAttributedString(string: "/", attributes: [
+            .font: UIFont.systemFont(ofSize: 10.5, weight: .regular),
+            .foregroundColor: Palette.secondary.withAlphaComponent(0.45)
+        ]))
         result.append(NSAttributedString(string: secondary, attributes: [
-            .font: UIFont.systemFont(ofSize: 11.5, weight: .regular),
-            .foregroundColor: Palette.secondary.withAlphaComponent(0.78)
+            .font: UIFont.systemFont(ofSize: 11.5, weight: .medium),
+            .foregroundColor: Palette.secondary.withAlphaComponent(0.75),
+            .baselineOffset: -1.5
         ]))
         return result
     }
@@ -561,30 +723,39 @@ final class KeyboardGrid: UIView {
             return
         }
 
+        let compact = height < 185
+        let letterFont = UIFont.systemFont(ofSize: compact ? 19.5 : 22, weight: .medium)
+        let symFont = UIFont.systemFont(ofSize: compact ? 18 : 20, weight: .medium)
+
         for (index, row) in rows.enumerated() {
             let inset = (index == 1 && page == .letters) ? width * 0.05 : 0
             var x = inset
-            for cell in row {
+            for (col, cell) in row.enumerated() {
                 let w: CGFloat
                 switch cell.stroke {
-                case .enter: w = width * 0.24
-                case .language: w = width * 0.14
-                case .space: w = width * (globe ? 0.36 : 0.44)
+                case .enter: w = width * (globe ? 0.21 : 0.22)
+                case .language: w = width * 0.11
+                case .compoundPunctuation: w = width * (globe ? 0.095 : 0.10)
+                case .space: w = width * (globe ? 0.355 : 0.42)
                 case .type("'") where page == .letters: w = width * 0.15
-                case .globe: w = width * 0.12
-                case .page where index == 3: w = width * (globe ? 0.14 : 0.18)
+                case .globe: w = width * 0.105
+                case .page where index == 3: w = width * (globe ? 0.125 : 0.15)
                 case .shift, .page, .delete, .phoneSymbols: w = width * 0.15
                 default:
                     w = index == 2
                         ? width * 0.7 / CGFloat(max(1, row.count - 2))
                         : (width - 2 * inset) / CGFloat(max(1, row.count))
                 }
-                let frame = CGRect(x: x, y: CGFloat(index) * rowH, width: w, height: rowH)
+                let finalW = (col == row.count - 1 && inset == 0) ? max(0, width - x) : w
+                let frame = CGRect(x: x, y: CGFloat(index) * rowH, width: finalW, height: rowH)
                 cell.frame = frame
+                if case .type(let t) = cell.stroke, !(t == "'" && page == .letters) {
+                    cell.titleLabel.font = page == .letters ? letterFont : symFont
+                }
                 if cell.stroke == .globe {
                     globeButton.frame = frame
                 }
-                x += w
+                x += finalW
             }
         }
     }
@@ -592,8 +763,8 @@ final class KeyboardGrid: UIView {
     private func layoutNumpad(width: CGFloat, height: CGFloat, rowH: CGFloat) {
         let colW = width / 3
         let compact = height < 185
-        let digitFont = UIFont.systemFont(ofSize: compact ? 21 : 25, weight: .regular)
-        let dotFont = UIFont.systemFont(ofSize: compact ? 22 : 26, weight: .medium)
+        let digitFont = UIFont.systemFont(ofSize: compact ? 21 : 25, weight: .medium)
+        let dotFont = UIFont.systemFont(ofSize: compact ? 22 : 26, weight: .semibold)
 
         for index in 0..<min(3, rows.count) {
             let row = rows[index]
@@ -609,14 +780,11 @@ final class KeyboardGrid: UIView {
         guard rows.count >= 4 else { return }
         let bottom = rows[3]
         let y = 3 * rowH
-        // Bottom row aligns "0" directly under columns 2/5/8 (center third: [colW .. 2*colW]).
-        // Left third holds ABC (+ globe / decimal / +*# as needed); right third holds ⌫ + Return.
         guard let zeroIdx = bottom.firstIndex(where: { $0.stroke == .type("0") }) else { return }
         let leftCells = Array(bottom[..<zeroIdx])
         let zeroCell = bottom[zeroIdx]
         let rightCells = Array(bottom[(zeroIdx + 1)...])
 
-        // Left third [0 .. colW]
         var x: CGFloat = 0
         if leftCells.count == 1 {
             leftCells[0].frame = CGRect(x: 0, y: y, width: colW, height: rowH)
@@ -640,11 +808,9 @@ final class KeyboardGrid: UIView {
             }
         }
 
-        // Center third [colW .. 2*colW]
         zeroCell.frame = CGRect(x: colW, y: y, width: colW, height: rowH)
         zeroCell.titleLabel.font = digitFont
 
-        // Right third [2*colW .. width]: ⌫ (46%) + Return (54%)
         let rightStart = colW * 2
         let rightTotal = max(0, width - rightStart)
         if rightCells.count == 2 {
@@ -675,13 +841,11 @@ final class KeyboardGrid: UIView {
         guard !row.isEmpty else { return nil }
 
         let x = min(max(0, point.x), bounds.width)
-        // Row 1 ('a'...'l'): outer 5% margins belong completely to 'a' and 'l' (zero dead zone).
         if rowIndex == 1 && page == .letters {
             if let first = row.first, x < first.frame.minX { return first }
             if let last = row.last, x >= last.frame.maxX { return last }
         }
 
-        // Row 2 letter/modifier boundary tolerance: expand outer letters ('z', 'm') by 3pt into adjacent modifiers.
         if rowIndex == 2 && !page.isNumpad && row.count >= 4 {
             let leftMod = row[0]
             let firstLetter = row[1]
@@ -703,7 +867,6 @@ final class KeyboardGrid: UIView {
                 return cell.isEnabledCell ? cell : nil
             }
         }
-        // Clamp to nearest valid key in the row
         if let nearest = row.filter({ $0.stroke != .globe && $0.isEnabledCell })
             .min(by: { abs($0.frame.midX - x) < abs($1.frame.midX - x) }) {
             return nearest
@@ -711,7 +874,7 @@ final class KeyboardGrid: UIView {
         return nil
     }
 
-    // MARK: - Whole-Surface Multi-Touch Engine (Rollover + 0ms Feedback + Trackpad)
+    // MARK: - Whole-Surface Multi-Touch Engine (Rollover + 0ms Feedback + Swipe-Up Punctuation + Trackpad)
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         guard !isTrackpadActive else { return }
@@ -720,24 +883,28 @@ final class KeyboardGrid: UIView {
             guard let target = cell(at: point) else { continue }
             let id = ObjectIdentifier(touch)
 
-            // Rollover: if another finger is holding a character or space key, commit it immediately!
+            // Rollover: if another finger is holding a character, compound punctuation, or space key, commit it immediately!
             for other in activeTouches.values where !other.committed && !other.isTrackpad {
                 if other.stroke.isRolloverEligible, let otherCell = other.cell {
                     other.cancelTimers()
                     other.committed = true
                     otherCell.isPressed = false
+                    otherCell.isCompoundSwipedUp = false
                     popupOverlay?.dismiss(for: other.id, dwell: false)
-                    commit(other.stroke)
+                    commit(other.stroke, compoundSwipedUp: other.compoundSwipedUp)
                 }
             }
 
             let track = TouchTrack(id: id, cell: target, stroke: target.stroke, startPoint: point)
             activeTouches[id] = track
 
-            // 0ms sound + haptic feedback on touch down
             playKeyFeedback(for: target.stroke)
             target.isPressed = true
-            showPopupIfNeeded(for: id, cell: target)
+            if target.stroke == .compoundPunctuation {
+                showPopupIfNeeded(for: id, cell: target, overrideText: KeyboardLayoutSpec.compoundPrimary(chinese: chinese))
+            } else {
+                showPopupIfNeeded(for: id, cell: target)
+            }
 
             if target.stroke == .delete {
                 armDeleteRepeat(for: track)
@@ -760,7 +927,36 @@ final class KeyboardGrid: UIView {
 
             if track.committed { continue }
 
-            // Cancel spacebar trackpad hold if user slides finger > 12pt before 340ms
+            // Compound punctuation key: upward swipe switches preview & commit from ","/"，" to "."/"。"
+            if track.stroke == .compoundPunctuation, let compCell = track.cell {
+                let dy = point.y - track.startPoint.y
+                let dx = abs(point.x - track.startPoint.x)
+                if point.y < -58 {
+                    compCell.isPressed = false
+                    compCell.isCompoundSwipedUp = false
+                    track.cell = nil
+                    popupOverlay?.dismiss(for: id, dwell: false)
+                    continue
+                }
+                if !track.compoundSwipedUp && dx > max(34, compCell.bounds.width * 0.95) && dy > -10 {
+                    // Clear horizontal drift onto neighbor: fall through to retarget
+                } else {
+                    let resolved = KeyboardLayoutSpec.resolveCompoundPunctuation(
+                        chinese: chinese,
+                        dy: dy,
+                        currentlySwiped: track.compoundSwipedUp
+                    )
+                    if resolved.swipedUp != track.compoundSwipedUp {
+                        track.compoundSwipedUp = resolved.swipedUp
+                        compCell.isCompoundSwipedUp = resolved.swipedUp
+                        selectionFeedback.selectionChanged()
+                        selectionFeedback.prepare()
+                        showPopupIfNeeded(for: id, cell: compCell, overrideText: resolved.text)
+                    }
+                    continue
+                }
+            }
+
             if track.spaceHoldTimer != nil {
                 let dist = hypot(point.x - track.startPoint.x, point.y - track.startPoint.y)
                 if dist > 12 {
@@ -771,7 +967,6 @@ final class KeyboardGrid: UIView {
                 }
             }
 
-            // Backspace stays locked onto delete once pressed
             if track.stroke == .delete {
                 if point.y < -36 {
                     track.cancelTimers()
@@ -781,21 +976,24 @@ final class KeyboardGrid: UIView {
                 continue
             }
 
-            // Dragging far into top strip cancels accidental tap
             if point.y < -36 {
                 track.cell?.isPressed = false
+                track.cell?.isCompoundSwipedUp = false
                 track.cell = nil
                 popupOverlay?.dismiss(for: id, dwell: false)
                 continue
             }
 
-            // Dynamic slide-to-retarget adjacent key (never silently drops slight thumb drift)
             if let nextCell = cell(at: point), nextCell !== track.cell {
                 track.cell?.isPressed = false
+                track.cell?.isCompoundSwipedUp = false
+                track.compoundSwipedUp = false
                 track.cell = nextCell
                 track.stroke = nextCell.stroke
                 nextCell.isPressed = true
-                if nextCell.stroke.showsPopup {
+                if nextCell.stroke == .compoundPunctuation {
+                    showPopupIfNeeded(for: id, cell: nextCell, overrideText: KeyboardLayoutSpec.compoundPrimary(chinese: chinese))
+                } else if nextCell.stroke.showsPopup {
                     showPopupIfNeeded(for: id, cell: nextCell)
                 } else {
                     popupOverlay?.dismiss(for: id, dwell: false)
@@ -817,12 +1015,13 @@ final class KeyboardGrid: UIView {
 
             let finalCell = track.cell
             finalCell?.isPressed = false
+            finalCell?.isCompoundSwipedUp = false
 
             if !track.committed, let stroke = finalCell?.stroke {
                 if stroke == .delete && track.deleteFiredDuringHold {
                     popupOverlay?.dismiss(for: id, dwell: false)
                 } else {
-                    commit(stroke)
+                    commit(stroke, compoundSwipedUp: track.compoundSwipedUp)
                     popupOverlay?.dismiss(for: id, dwell: stroke.showsPopup)
                 }
             } else {
@@ -840,6 +1039,7 @@ final class KeyboardGrid: UIView {
                 endTrackpad()
             }
             track.cell?.isPressed = false
+            track.cell?.isCompoundSwipedUp = false
             popupOverlay?.dismiss(for: id, dwell: false)
         }
     }
@@ -849,6 +1049,7 @@ final class KeyboardGrid: UIView {
         for track in activeTouches.values {
             track.cancelTimers()
             track.cell?.isPressed = false
+            track.cell?.isCompoundSwipedUp = false
         }
         activeTouches.removeAll()
         popupOverlay?.dismissAll()
@@ -861,9 +1062,9 @@ final class KeyboardGrid: UIView {
         lightImpact.prepare()
     }
 
-    private func showPopupIfNeeded(for id: ObjectIdentifier, cell: KeyCellView) {
-        guard !page.isNumpad, cell.stroke.showsPopup, let overlay = popupOverlay,
-              let text = cell.titleLabel.text, !text.isEmpty else { return }
+    private func showPopupIfNeeded(for id: ObjectIdentifier, cell: KeyCellView, overrideText: String? = nil) {
+        guard !page.isNumpad, cell.stroke.showsPopup, let overlay = popupOverlay else { return }
+        guard let text = overrideText ?? cell.titleLabel.text, !text.isEmpty else { return }
         let frameInOverlay = convert(cell.frame, to: overlay)
         overlay.show(for: id, text: text, keyFrame: frameInOverlay)
     }
@@ -909,6 +1110,7 @@ final class KeyboardGrid: UIView {
         track.spaceHoldTimer = nil
         track.isTrackpad = true
         track.cell?.isPressed = false
+        lastEnglishSpaceTime = 0
         isTrackpadActive = true
         trackpadTouchID = track.id
         trackpadLastX = track.startPoint.x
@@ -918,10 +1120,10 @@ final class KeyboardGrid: UIView {
         trackpadEdgeTimer?.invalidate()
         trackpadEdgeTimer = nil
 
-        // Cancel any other lingering touches cleanly
         for (otherID, other) in activeTouches where otherID != track.id {
             other.cancelTimers()
             other.cell?.isPressed = false
+            other.cell?.isCompoundSwipedUp = false
             popupOverlay?.dismiss(for: otherID, dwell: false)
             activeTouches.removeValue(forKey: otherID)
         }
@@ -938,7 +1140,6 @@ final class KeyboardGrid: UIView {
         let dx = point.x - trackpadLastX
         trackpadLastX = point.x
 
-        // Track 50ms velocity window for subtle acceleration on fast swipes
         trackpadVelocitySamples.append((now, point.x))
         trackpadVelocitySamples.removeAll { now - $0.time > 0.05 }
         var vx: CGFloat = 0
@@ -957,7 +1158,6 @@ final class KeyboardGrid: UIView {
             trackpadAccumulator -= CGFloat(dir) * step
         }
 
-        // Edge auto-scroll when resting finger within 20pt of left/right edge
         let edgeMargin: CGFloat = 20
         if point.x <= edgeMargin && (dx <= 0 || trackpadEdgeDir == -1) {
             startEdgeScroll(dir: -1)
@@ -1004,6 +1204,7 @@ final class KeyboardGrid: UIView {
         trackpadVelocitySamples.removeAll()
         setTrackpadDimmed(false)
         onTrackpadChanged?(false)
+        syncAutoCapitalization()
     }
 
     private func setTrackpadDimmed(_ dimmed: Bool) {
@@ -1022,13 +1223,16 @@ final class KeyboardGrid: UIView {
 
     // MARK: - Key Commit
 
-    private func commit(_ stroke: KeyStroke) {
+    private func commit(_ stroke: KeyStroke, compoundSwipedUp: Bool = false) {
         guard proxy != nil else { return }
         if stroke != .shift { lastShift = 0 }
+        if stroke != .space { lastEnglishSpaceTime = 0 }
+
         switch stroke {
         case .shift:
             let now = ProcessInfo.processInfo.systemUptime
-            shift = shift == .once && now - lastShift < 0.35 ? .locked : shift == .off ? .once : .off
+            shift = shift == .once && !autoShiftActive && now - lastShift < 0.35 ? .locked : (shift == .off ? .once : .off)
+            autoShiftActive = false
             lastShift = now
             updateCase()
             return
@@ -1046,20 +1250,46 @@ final class KeyboardGrid: UIView {
             send?(.numbers)
             page = .symbols
             configureLayout()
+        case .compoundPunctuation:
+            onCharacterTyped?()
+            let text = compoundSwipedUp
+                ? KeyboardLayoutSpec.compoundSecondary(chinese: chinese)
+                : KeyboardLayoutSpec.compoundPrimary(chinese: chinese)
+            send?(.type(text))
+            if shift == .once { shift = .off; autoShiftActive = false; updateCase() }
+            syncAutoCapitalization()
         case .type(let text):
             onCharacterTyped?()
-            send?(.type(shift != .off && text.count == 1 ? text.uppercased() : text))
-            if shift == .once { shift = .off; updateCase() }
+            let out = (shift != .off && text.count == 1) ? text.uppercased() : text
+            send?(.type(out))
+            if shift == .once { shift = .off; autoShiftActive = false; updateCase() }
+            syncAutoCapitalization()
         case .space:
             onCharacterTyped?()
+            if !chinese && !composing && !secure && allowsEnglishAutoText {
+                let now = ProcessInfo.processInfo.systemUptime
+                let elapsed = lastEnglishSpaceTime > 0 ? (now - lastEnglishSpaceTime) : .greatestFiniteMagnitude
+                if KeyboardLayoutSpec.shouldInsertDoubleSpacePeriod(beforeInput: proxy?.documentContextBeforeInput, elapsed: elapsed) {
+                    lastEnglishSpaceTime = 0
+                    onDoubleSpacePeriod?()
+                    if page == .numbers || page == .symbols { page = .letters; configureLayout() }
+                    syncAutoCapitalization()
+                    updateReturnKey()
+                    return
+                }
+                lastEnglishSpaceTime = now
+            }
             send?(.space)
             if page == .numbers || page == .symbols { page = .letters; configureLayout() }
+            syncAutoCapitalization()
         case .enter:
             onCharacterTyped?()
             send?(.enter)
             if page == .numbers || page == .symbols { page = .letters; configureLayout() }
+            syncAutoCapitalization()
         case .delete:
             send?(.delete)
+            syncAutoCapitalization()
         case .globe:
             return
         }

@@ -125,7 +125,7 @@ struct PinyinSession {
             let text = composing ? preedit : (event == .space ? " " : "\n")
             clear()
             return [.insert(text)]
-        case .type(let text) where enabled && text.utf8.count == 1 && (text.first?.isLetter == true || (text == "'" && !raw.isEmpty)):
+        case .type(let text) where enabled && text.utf8.count == 1 && (text.first?.isLowercase == true || (composing && text.first?.isLetter == true) || (text == "'" && !raw.isEmpty)):
             guard raw.count + stack.reduce(0, { $0 + $1.keys.count }) < 64 else { return [.limit] }
             raw += text.lowercased()
             undo = false

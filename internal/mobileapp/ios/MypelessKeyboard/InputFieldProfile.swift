@@ -104,6 +104,25 @@ struct InputFieldProfile: Equatable {
 
     var isOneTimeCode: Bool { contentKind == .oneTimeCode }
 
+    var allowsEnglishAutoText: Bool {
+        if isSecure { return false }
+        switch keyboardKind {
+        case .emailAddress, .url, .webSearch, .twitter,
+             .numberPad, .phonePad, .decimalPad, .asciiCapableNumberPad:
+            return false
+        default:
+            break
+        }
+        switch contentKind {
+        case .emailAddress, .url, .username, .password, .newPassword,
+             .oneTimeCode, .telephoneNumber, .creditCardNumber,
+             .creditCardSecurityCode, .creditCardExpiration:
+            return false
+        default:
+            return true
+        }
+    }
+
     init(keyboardKind: KeyboardKind = .default,
          contentKind: ContentKind = .none,
          isSecure: Bool = false) {
