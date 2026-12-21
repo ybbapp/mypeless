@@ -120,3 +120,110 @@ func TestConcurrentManagerLifecycle(t *testing.T) {
 		}
 	}
 }
+
+func TestManagerPreservesRecordingCancelAcrossUpdateEnsureAndReset(t *testing.T) {
+	type tapHook struct {
+		tap   *fakeTap
+		reset func()
+	}
+	var hooks []tapHook
+	m := &manager{open: func(_ context.Context, handle func(keyEvent) bool, reset func()) (eventTap, error) {
+		tap := &fakeTap{handle: handle}
+		hooks = append(hooks, tapHook{tap: tap, reset: reset})
+		return tap, nil
+	}}
+	ctx := t.Context()
+	defer m.Stop(ctx)
+
+	fnDouble := domain.HotkeyBinding{Mode: domain.HotkeyPTT, Modifiers: []domain.HotkeyModifier{domain.ModifierFn}, DoubleTap: true}
+	ctrlDouble := domain.HotkeyBinding{Mode: domain.HotkeyPTT, Modifiers: []domain.HotkeyModifier{domain.ModifierControl}, DoubleTap: true}
+	opts := domain.ListenerOptions{Accessibility: domain.PermissionGranted}
+	if err := m.Ensure(ctx, testConfig(fnDouble), opts); err != nil {
+		t.Fatal(err)
+	}
+
+	ctrlLeft := modifierTapKeys(59, control, leftControl)
+	globe := modifierTapKeys(functionKey, fn, 0)
+	base := time.Unix(4000, 0)
+	at := func(ev keyEvent, ms int) keyEvent {
+		ev.at = base.Add(time.Duration(ms) * time.Millisecond)
+		return ev
+	}
+
+	// 1. Hot-updating config mid-recording (even while holding the old stopTap key)
+	// must keep recordingCancelEnabled intact so the new binding single-taps to stop.
+	m.SetRecordingCancelEnabled(true)
+	hooks[0].tap.handle(at(globe.down, 0))
+	if err := m.UpdateConfig(ctx, testConfig(ctrlDouble)); err != nil {
+		t.Fatal(err)
+	}
+	hooks[0].tap.handle(at(globe.up, 30))
+	select {
+	case ev := <-m.Events():
+		t.Fatalf("removed binding emitted %+v", ev)
+	case <-time.After(20 * time.Millisecond):
+	}
+	hooks[0].tap.handle(at(ctrlLeft.down, 100))
+	hooks[0].tap.handle(at(ctrlLeft.up, 150))
+	select {
+	case ev := <-m.Events():
+		if ev.Type != domain.HotkeyRelease || ev.Mode != domain.HotkeyPTT {
+			t.Fatalf("after UpdateConfig: got %+v, want release/ptt", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing HotkeyRelease after UpdateConfig")
+	}
+
+	// 2. Ensure with Retry=true on a healthy tap preserves recordingCancelEnabled.
+	m.SetRecordingCancelEnabled(true)
+	retryOpts := opts
+	retryOpts.Retry = true
+	if err := m.Ensure(ctx, testConfig(ctrlDouble), retryOpts); err != nil {
+		t.Fatal(err)
+	}
+	hooks[0].tap.handle(at(ctrlLeft.down, 300))
+	hooks[0].tap.handle(at(ctrlLeft.up, 350))
+	select {
+	case ev := <-m.Events():
+		if ev.Type != domain.HotkeyRelease || ev.Mode != domain.HotkeyPTT {
+			t.Fatalf("after Ensure(Retry): got %+v, want release/ptt", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing HotkeyRelease after Ensure(Retry)")
+	}
+
+	// 3. session.reset() (e.g. macOS CGEventTap timeout) preserves recordingCancelEnabled.
+	m.SetRecordingCancelEnabled(true)
+	hooks[0].reset()
+	hooks[0].tap.handle(at(ctrlLeft.down, 500))
+	hooks[0].tap.handle(at(ctrlLeft.up, 550))
+	select {
+	case ev := <-m.Events():
+		if ev.Type != domain.HotkeyRelease || ev.Mode != domain.HotkeyPTT {
+			t.Fatalf("after reset(): got %+v, want release/ptt", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing HotkeyRelease after reset()")
+	}
+
+	// 4. Tap rebuild via Ensure after TapDisabled preserves recordingCancelEnabled.
+	m.SetRecordingCancelEnabled(true)
+	hooks[0].tap.err = domain.TapDisabled
+	if err := m.Ensure(ctx, testConfig(ctrlDouble), opts); err != nil {
+		t.Fatal(err)
+	}
+	if len(hooks) != 2 {
+		t.Fatalf("expected tap rebuild, got %d taps", len(hooks))
+	}
+	events := m.Events()
+	hooks[1].tap.handle(at(ctrlLeft.down, 700))
+	hooks[1].tap.handle(at(ctrlLeft.up, 750))
+	select {
+	case ev := <-events:
+		if ev.Type != domain.HotkeyRelease || ev.Mode != domain.HotkeyPTT {
+			t.Fatalf("after tap rebuild: got %+v, want release/ptt", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing HotkeyRelease after tap rebuild")
+	}
+}

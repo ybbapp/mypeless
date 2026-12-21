@@ -112,7 +112,11 @@ func (m *manager) Ensure(ctx context.Context, config domain.HotkeyConfig, opts d
 			defer s.mu.Unlock()
 			s.updateBindings(bindings)
 			if opts.Retry || opts.Verify {
+				polishSkip := s.state.polishSkipEnabled
+				recordingCancel := s.state.recordingCancelEnabled
 				s.state = newMatcher(bindings)
+				s.state.polishSkipEnabled = polishSkip
+				s.state.recordingCancelEnabled = recordingCancel
 				s.verifying = opts.Verify
 				s.verified = false
 			}
@@ -124,6 +128,10 @@ func (m *manager) Ensure(ctx context.Context, config domain.HotkeyConfig, opts d
 		}
 		s.mu.Unlock()
 		m.stopLocked()
+		s.mu.Lock()
+		m.polishSkipEnabled = s.state.polishSkipEnabled
+		m.recordingCancelEnabled = s.state.recordingCancelEnabled
+		s.mu.Unlock()
 	}
 	if opts.Accessibility != domain.PermissionGranted && opts.InputMonitoring != domain.PermissionGranted {
 		return domain.ErrPermissionRequired
@@ -224,6 +232,10 @@ func (s *session) updateBindings(bindings []binding) {
 	if s.state.tap != nil && !slices.Contains(bindings, s.state.tap.binding) {
 		s.state.tap = nil
 	}
+	if s.state.stopBinding != nil && !slices.Contains(bindings, *s.state.stopBinding) {
+		s.state.stopTap = false
+		s.state.stopBinding = nil
+	}
 	s.state.bindings = bindings
 
 }
@@ -246,7 +258,11 @@ func (s *session) handle(input keyEvent) bool {
 	event, swallow := s.state.match(input)
 	if s.verifying {
 		if event.Type == domain.HotkeyPress {
+			polishSkip := s.state.polishSkipEnabled
+			recordingCancel := s.state.recordingCancelEnabled
 			s.state = newMatcher(s.state.bindings)
+			s.state.polishSkipEnabled = polishSkip
+			s.state.recordingCancelEnabled = recordingCancel
 			s.verifying = false
 			s.verified = true
 			return true
@@ -331,6 +347,13 @@ func (m *manager) SetRecordingCancelEnabled(enabled bool) {
 	if s := m.session; s != nil {
 		s.mu.Lock()
 		s.state.recordingCancelEnabled = enabled
+		if enabled && s.state.active == nil {
+			s.state.tap = nil
+		}
+		if !enabled && s.state.active == nil {
+			s.state.stopTap = false
+			s.state.stopBinding = nil
+		}
 		s.mu.Unlock()
 	} else {
 		m.recordingCancelEnabled = enabled
@@ -348,6 +371,7 @@ func (m *manager) ResetActive() {
 		s.state.active = nil
 		s.state.tap = nil
 		s.state.stopTap = false
+		s.state.stopBinding = nil
 		s.state.doubleTapStarting = false
 		s.state.swallowFn = false
 		s.mu.Unlock()

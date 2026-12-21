@@ -700,3 +700,311 @@ func TestManagerEscapeCancelsPhoneStartedRecordingAndPolish(t *testing.T) {
 		t.Fatal("missing HotkeyCancel event during polish")
 	}
 }
+
+func TestPhoneRecordingSingleTapStopsDoubleTapAndDoubleTapHold(t *testing.T) {
+	ctrlLeft := modifierTapKeys(59, control, leftControl)
+	ctrlRight := modifierTapKeys(62, control, rightControl)
+	optLeft := modifierTapKeys(58, option, leftOption)
+	optRight := modifierTapKeys(61, option, rightOption)
+	cmdLeft := modifierTapKeys(55, command, leftCommand)
+	globe := modifierTapKeys(functionKey, fn, 0)
+
+	tests := []struct {
+		name      string
+		binding   domain.HotkeyBinding
+		stopTap   tapKeys
+		nextTap   tapKeys
+		swallow   bool
+		interrupt func(ms int) []timedKeyStep
+	}{
+		{
+			name:    "control_double",
+			binding: domain.HotkeyBinding{Mode: domain.HotkeyPTT, Modifiers: []domain.HotkeyModifier{domain.ModifierControl}, DoubleTap: true},
+			stopTap: ctrlLeft,
+			nextTap: ctrlRight,
+			interrupt: func(ms int) []timedKeyStep {
+				return []timedKeyStep{
+					{ms, ctrlLeft.down, "", "", false},
+					{ms + 10, keyEvent{action: keyDown, key: keyCodes["KeyC"], mods: control, sides: leftControl}, "", "", false},
+					{ms + 20, keyEvent{action: keyUp, key: keyCodes["KeyC"], mods: control, sides: leftControl}, "", "", false},
+					{ms + 30, ctrlLeft.up, "", "", false},
+				}
+			},
+		},
+		{
+			name:    "fn_double",
+			binding: domain.HotkeyBinding{Mode: domain.HotkeyPTT, Modifiers: []domain.HotkeyModifier{domain.ModifierFn}, DoubleTap: true},
+			stopTap: globe,
+			nextTap: globe,
+			swallow: true,
+			interrupt: func(ms int) []timedKeyStep {
+				return []timedKeyStep{
+					{ms, globe.down, "", "", true},
+					{ms + 10, keyEvent{action: keyDown, key: keyCodes["Delete"], mods: fn}, "", "", false},
+					{ms + 20, keyEvent{action: keyUp, key: keyCodes["Delete"], mods: fn}, "", "", false},
+					{ms + 30, globe.up, "", "", true},
+				}
+			},
+		},
+		{
+			name:    "option_double",
+			binding: domain.HotkeyBinding{Mode: domain.HotkeyPTT, Modifiers: []domain.HotkeyModifier{domain.ModifierOption}, DoubleTap: true},
+			stopTap: optLeft,
+			nextTap: optRight,
+			interrupt: func(ms int) []timedKeyStep {
+				return []timedKeyStep{
+					{ms, optLeft.down, "", "", false},
+					{ms + 10, keyEvent{action: keyDown, key: keyCodes["Tab"], mods: option, sides: leftOption}, "", "", false},
+					{ms + 20, optLeft.up, "", "", false},
+					{ms + 30, keyEvent{action: keyUp, key: keyCodes["Tab"]}, "", "", false},
+				}
+			},
+		},
+		{
+			name:    "command_double",
+			binding: domain.HotkeyBinding{Mode: domain.HotkeyPTT, Modifiers: []domain.HotkeyModifier{domain.ModifierCommand}, DoubleTap: true},
+			stopTap: cmdLeft,
+			nextTap: cmdLeft,
+			interrupt: func(ms int) []timedKeyStep {
+				return []timedKeyStep{
+					{ms, cmdLeft.down, "", "", false},
+					{ms + 10, keyEvent{action: keyDown, key: keyCodes["KeyC"], mods: command, sides: leftCommand}, "", "", false},
+					{ms + 20, keyEvent{action: keyUp, key: keyCodes["KeyC"], mods: command, sides: leftCommand}, "", "", false},
+					{ms + 30, cmdLeft.up, "", "", false},
+				}
+			},
+		},
+		{
+			name:    "fn_double_tap_hold",
+			binding: domain.HotkeyBinding{Mode: domain.HotkeyPTT, Modifiers: []domain.HotkeyModifier{domain.ModifierFn}, DoubleTapHold: true},
+			stopTap: globe,
+			nextTap: globe,
+			swallow: true,
+			interrupt: func(ms int) []timedKeyStep {
+				return []timedKeyStep{
+					{ms, globe.down, "", "", true},
+					{ms + 10, keyEvent{action: keyDown, key: keyCodes["KeyC"], mods: fn}, "", "", false},
+					{ms + 20, keyEvent{action: keyUp, key: keyCodes["KeyC"], mods: fn}, "", "", false},
+					{ms + 30, globe.up, "", "", true},
+				}
+			},
+		},
+		{
+			name:    "alt_right_double_tap_hold",
+			binding: domain.HotkeyBinding{Key: "AltRight", Mode: domain.HotkeyPTT, DoubleTapHold: true},
+			stopTap: optRight,
+			nextTap: optRight,
+			interrupt: func(ms int) []timedKeyStep {
+				return []timedKeyStep{
+					// Wrong side (AltLeft) must not stop recording either.
+					{ms, optLeft.down, "", "", false},
+					{ms + 20, optLeft.up, "", "", false},
+					// Interrupted right option shortcut must not stop recording.
+					{ms + 40, optRight.down, "", "", false},
+					{ms + 50, keyEvent{action: keyDown, key: keyCodes["Tab"], mods: option, sides: rightOption}, "", "", false},
+					{ms + 60, keyEvent{action: keyUp, key: keyCodes["Tab"], mods: option, sides: rightOption}, "", "", false},
+					{ms + 70, optRight.up, "", "", false},
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tap := &fakeTap{}
+			m := &manager{open: func(_ context.Context, handle func(keyEvent) bool, _ func()) (eventTap, error) {
+				tap.handle = handle
+				return tap, nil
+			}}
+			if err := m.Start(t.Context(), testConfig(tt.binding)); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = m.Stop(context.Background()) })
+			events := m.Events()
+			base := time.Unix(3000, 0)
+			send := func(ms int, ev keyEvent, wantSwallow bool) {
+				t.Helper()
+				ev.at = base.Add(time.Duration(ms) * time.Millisecond)
+				if got := tap.handle(ev); got != wantSwallow {
+					t.Fatalf("%dms %+v: swallow = %v, want %v", ms, ev, got, wantSwallow)
+				}
+			}
+			expectNoEvent := func() {
+				t.Helper()
+				select {
+				case ev := <-events:
+					t.Fatalf("unexpected event: %+v", ev)
+				case <-time.After(30 * time.Millisecond):
+				}
+			}
+			expectEvent := func(wantType domain.HotkeyEventType, wantMode domain.HotkeyMode) {
+				t.Helper()
+				select {
+				case ev := <-events:
+					if ev.Type != wantType || ev.Mode != wantMode {
+						t.Fatalf("event = %+v, want %s/%s", ev, wantType, wantMode)
+					}
+				case <-time.After(time.Second):
+					t.Fatalf("missing expected event %s/%s", wantType, wantMode)
+				}
+			}
+
+			// Phone starts recording: recordingCancelEnabled=true, active=nil.
+			m.SetRecordingCancelEnabled(true)
+
+			// Shortcut combo (e.g. Ctrl+C / Option+Tab) must NOT stop recording.
+			for _, step := range tt.interrupt(0) {
+				send(step.ms, step.input, step.swallow)
+			}
+			expectNoEvent()
+
+			// Clean single tap must emit HotkeyRelease immediately on key up.
+			send(200, tt.stopTap.down, tt.swallow)
+			expectNoEvent()
+			send(260, tt.stopTap.up, tt.swallow)
+			expectEvent(domain.HotkeyRelease, domain.HotkeyPTT)
+
+			// A reflexive immediate second tap (user double-tapping out of habit) must NOT start a new recording.
+			send(350, tt.stopTap.down, false)
+			send(400, tt.stopTap.up, false)
+			expectNoEvent()
+
+			// Controller finishes StopRecording and disarms + resets active state.
+			m.SetRecordingCancelEnabled(false)
+			m.ResetActive()
+
+			// Next normal double-tap cleanly starts a brand-new recording.
+			send(1000, tt.nextTap.down, false)
+			send(1060, tt.nextTap.up, false)
+			send(1160, tt.nextTap.down, tt.swallow)
+			expectEvent(domain.HotkeyPress, domain.HotkeyPTT)
+			send(1220, tt.nextTap.up, tt.swallow)
+			if tt.binding.DoubleTapHold {
+				expectEvent(domain.HotkeyRelease, domain.HotkeyPTT)
+			} else {
+				send(1300, tt.nextTap.down, tt.swallow)
+				send(1360, tt.nextTap.up, tt.swallow)
+				expectEvent(domain.HotkeyRelease, domain.HotkeyPTT)
+			}
+		})
+	}
+}
+
+func TestPhoneRecordingNonDoubleTapHotkeysStopWithoutLatching(t *testing.T) {
+	globe := modifierTapKeys(functionKey, fn, 0)
+	optRight := modifierTapKeys(61, option, rightOption)
+	optLeft := modifierTapKeys(58, option, leftOption)
+
+	tests := []struct {
+		name    string
+		binding domain.HotkeyBinding
+		press   func(ms int) []timedKeyStep
+		newRec  func(ms int) []timedKeyStep
+	}{
+		{
+			name:    "Fn hold",
+			binding: fnPTT,
+			press: func(ms int) []timedKeyStep {
+				return []timedKeyStep{
+					{ms, globe.down, domain.HotkeyPress, domain.HotkeyPTT, true},
+					{ms + 40, globe.down, "", "", true},
+					{ms + 80, globe.up, "", "", true},
+				}
+			},
+			newRec: func(ms int) []timedKeyStep {
+				return []timedKeyStep{
+					{ms, globe.down, domain.HotkeyPress, domain.HotkeyPTT, true},
+					{ms + 80, globe.up, domain.HotkeyRelease, domain.HotkeyPTT, true},
+				}
+			},
+		},
+		{
+			name:    "Right Option hold",
+			binding: domain.HotkeyBinding{Key: "AltRight", Mode: domain.HotkeyPTT},
+			press: func(ms int) []timedKeyStep {
+				return []timedKeyStep{
+					// Left Option must not stop a Right Option binding.
+					{ms, optLeft.down, "", "", false},
+					{ms + 20, optLeft.up, "", "", false},
+					{ms + 40, optRight.down, domain.HotkeyPress, domain.HotkeyPTT, false},
+					{ms + 80, optRight.up, "", "", false},
+				}
+			},
+			newRec: func(ms int) []timedKeyStep {
+				return []timedKeyStep{
+					{ms, optRight.down, domain.HotkeyPress, domain.HotkeyPTT, false},
+					{ms + 80, optRight.up, domain.HotkeyRelease, domain.HotkeyPTT, false},
+				}
+			},
+		},
+		{
+			name:    "Option+Space toggle",
+			binding: optionToggle,
+			press: func(ms int) []timedKeyStep {
+				return []timedKeyStep{
+					{ms, optLeft.down, "", "", false},
+					{ms + 20, keyEvent{action: keyDown, key: space, mods: option, sides: leftOption}, domain.HotkeyPress, domain.HotkeyTranslate, true},
+					{ms + 40, keyEvent{action: keyDown, key: space, mods: option, sides: leftOption, repeat: true}, "", "", true},
+					{ms + 60, keyEvent{action: keyUp, key: space, mods: option, sides: leftOption}, "", "", true},
+					{ms + 80, optLeft.up, "", "", false},
+				}
+			},
+			newRec: func(ms int) []timedKeyStep {
+				return []timedKeyStep{
+					{ms, optLeft.down, "", "", false},
+					{ms + 20, keyEvent{action: keyDown, key: space, mods: option, sides: leftOption}, domain.HotkeyPress, domain.HotkeyTranslate, true},
+					{ms + 40, keyEvent{action: keyUp, key: space, mods: option, sides: leftOption}, "", "", true},
+					{ms + 60, keyEvent{action: keyDown, key: space, mods: option, sides: leftOption}, domain.HotkeyRelease, domain.HotkeyTranslate, true},
+					{ms + 80, keyEvent{action: keyUp, key: space, mods: option, sides: leftOption}, "", "", true},
+					{ms + 100, optLeft.up, "", "", false},
+				}
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			bindings, err := compile(testConfig(tt.binding))
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := newMatcher(bindings)
+			m.recordingCancelEnabled = true
+
+			runKeySteps(t, &m, tt.press(0))
+			if m.active != nil || m.recordingCancelEnabled || m.stopTap || m.stopBinding != nil {
+				t.Fatalf("unexpected residual state after stopping phone recording: active=%v cancel=%v stopTap=%v", m.active, m.recordingCancelEnabled, m.stopTap)
+			}
+
+			runKeySteps(t, &m, tt.newRec(500))
+			if m.active != nil {
+				t.Fatalf("active still latched after follow-up recording: %+v", m.active)
+			}
+		})
+	}
+}
+
+func TestPhoneRecordingEscapeWhileHoldingDoubleTapModifierCancels(t *testing.T) {
+	ctrlDouble := domain.HotkeyBinding{
+		Mode:      domain.HotkeyPTT,
+		Modifiers: []domain.HotkeyModifier{domain.ModifierControl},
+		DoubleTap: true,
+	}
+	bindings, err := compile(testConfig(ctrlDouble))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := newMatcher(bindings)
+	m.recordingCancelEnabled = true
+	ctrlLeft := modifierTapKeys(59, control, leftControl)
+
+	runKeySteps(t, &m, []timedKeyStep{
+		{0, ctrlLeft.down, "", "", false},
+		{40, keyEvent{action: keyDown, key: escape, mods: control, sides: leftControl}, domain.HotkeyCancel, "", true},
+		{60, keyEvent{action: keyUp, key: escape, mods: control, sides: leftControl}, "", "", true},
+		{80, ctrlLeft.up, "", "", false},
+	})
+	if m.active != nil || m.stopTap || m.stopBinding != nil || m.recordingCancelEnabled {
+		t.Fatal("Escape did not clear external stopTap state")
+	}
+}
