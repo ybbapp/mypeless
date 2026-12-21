@@ -1,9 +1,12 @@
 package canvas
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -968,4 +971,681 @@ func TestBeginFinalPreemptsLiveTurn(t *testing.T) {
 	if !orch.FinalApplied() || doc.CommitText() != "优化了一下。" {
 		t.Fatal(doc.Snapshot())
 	}
+}
+
+type statefulFakeSession struct {
+	id         int
+	dirty      atomic.Bool
+	closed     atomic.Bool
+	interrupts atomic.Int32
+	run        func(ctx context.Context, turn DeltaTurn, onTool ToolCallHandler) (TurnMeta, error)
+}
+
+func (s *statefulFakeSession) DriverName() string { return "codex" }
+func (s *statefulFakeSession) Dirty() bool        { return s.dirty.Load() }
+func (s *statefulFakeSession) Healthy() bool      { return !s.dirty.Load() && !s.closed.Load() }
+func (s *statefulFakeSession) Interrupt() error {
+	s.interrupts.Add(1)
+	return nil
+}
+func (s *statefulFakeSession) Close() error {
+	s.closed.Store(true)
+	return nil
+}
+func (s *statefulFakeSession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolCallHandler) (TurnMeta, error) {
+	return s.run(ctx, turn, onTool)
+}
+
+func TestOrchestratorFlushTimeoutDropsSessionAndNextRecordingSucceeds(t *testing.T) {
+	doc := NewSubtitleDocument("rec-1", nil)
+	var mu sync.Mutex
+	var sessions []*statefulFakeSession
+	var reasons []string
+	turn1Entered := make(chan struct{})
+
+	factory := func(_ context.Context, init SessionInit) (DriverSession, error) {
+		mu.Lock()
+		id := len(sessions) + 1
+		reasons = append(reasons, init.RotationReason)
+		var sess *statefulFakeSession
+		sess = &statefulFakeSession{
+			id: id,
+			run: func(ctx context.Context, turn DeltaTurn, onTool ToolCallHandler) (TurnMeta, error) {
+				if id == 1 {
+					select {
+					case <-turn1Entered:
+					default:
+						close(turn1Entered)
+					}
+					<-ctx.Done()
+					// Notice: Flush timeout cancels turnCtx -> ctx.Err() is context.Canceled!
+					return TurnMeta{Driver: "codex"}, ctx.Err()
+				}
+				var ops []PatchOp
+				var ids []string
+				for _, seg := range turn.Segments {
+					polished := "CLEAN:" + seg.RawText
+					ops = append(ops, PatchOp{SegID: seg.ID, Op: "replace", DisplayText: &polished, Kind: "polish"})
+					ids = append(ids, seg.ID)
+				}
+				args, _ := json.Marshal(map[string]any{"ops": ops})
+				onTool(ctx, "subtitle_patch", args)
+				return TurnMeta{Driver: "codex", InputTokens: 1200, CachedTokens: 600, PatchedSegIDs: ids}, nil
+			},
+		}
+		sessions = append(sessions, sess)
+		mu.Unlock()
+		return sess, nil
+	}
+
+	orch := NewOrchestrator(doc, factory)
+	defer orch.Close()
+
+	// Recording 1: Flush times out (6000ms in production, 80ms here).
+	s1 := doc.AddDraft("第一条卡住的录音", false)
+	orch.BeginFinal()
+	orch.Enqueue(s1.ID)
+	err := orch.Flush(t.Context(), 80*time.Millisecond)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on recording 1 flush, got %v", err)
+	}
+	if text := doc.CommitText(); text != "第一条卡住的录音" {
+		t.Fatalf("expected raw text preserved on timeout, got %q", text)
+	}
+
+	// Recording 2: must rotate to a brand new clean session and succeed immediately.
+	orch.ResetDocument("rec-2")
+	s2 := doc.AddDraft("第二条录音必须秒过", false)
+	orch.BeginFinal()
+	orch.Enqueue(s2.ID)
+	if err := orch.Flush(t.Context(), time.Second); err != nil {
+		t.Fatalf("recording 2 flush failed (cascaded timeout?): %v", err)
+	}
+	if !orch.FinalApplied() || doc.CommitText() != "CLEAN:第二条录音必须秒过" {
+		t.Fatalf("recording 2 not applied cleanly: finalApplied=%v text=%q", orch.FinalApplied(), doc.CommitText())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sessions) != 2 {
+		t.Fatalf("expected 2 sessions (rotated after Flush timeout), got %d", len(sessions))
+	}
+	if !sessions[0].closed.Load() {
+		t.Fatalf("expected timed-out session 1 to be closed")
+	}
+	if reasons[1] != "timeout" {
+		t.Fatalf("expected rotation reason 'timeout' on session 2, got %q", reasons[1])
+	}
+}
+
+func TestOrchestratorBeginFinalPreemptsSlowLiveTurnRotatesDirtySession(t *testing.T) {
+	doc := NewSubtitleDocument("preempt-dirty", nil)
+	liveEntered := make(chan struct{})
+	var mu sync.Mutex
+	var sessions []*statefulFakeSession
+	var reasons []string
+
+	factory := func(_ context.Context, init SessionInit) (DriverSession, error) {
+		mu.Lock()
+		id := len(sessions) + 1
+		reasons = append(reasons, init.RotationReason)
+		var sess *statefulFakeSession
+		sess = &statefulFakeSession{
+			id: id,
+			run: func(ctx context.Context, turn DeltaTurn, onTool ToolCallHandler) (TurnMeta, error) {
+				if id == 1 {
+					if !turn.Final {
+						close(liveEntered)
+						<-ctx.Done()
+						// Live turn failed to cleanly settle turn/completed -> session becomes dirty!
+						sess.dirty.Store(true)
+						return TurnMeta{Driver: "codex"}, ctx.Err()
+					}
+					// If orchestrator mistakenly reused dirty session 1, stall forever!
+					<-ctx.Done()
+					return TurnMeta{Driver: "codex"}, ctx.Err()
+				}
+				var ops []PatchOp
+				var ids []string
+				for _, seg := range turn.Segments {
+					polished := "FINAL:" + seg.RawText
+					ops = append(ops, PatchOp{SegID: seg.ID, Op: "replace", DisplayText: &polished, Kind: "polish"})
+					ids = append(ids, seg.ID)
+				}
+				args, _ := json.Marshal(map[string]any{"ops": ops})
+				onTool(ctx, "subtitle_patch", args)
+				return TurnMeta{Driver: "codex", InputTokens: 1500, CachedTokens: 750, PatchedSegIDs: ids}, nil
+			},
+		}
+		sessions = append(sessions, sess)
+		mu.Unlock()
+		return sess, nil
+	}
+
+	orch := NewOrchestrator(doc, factory)
+	defer orch.Close()
+
+	s1 := doc.AddDraft("慢速实时轮次", false)
+	orch.Enqueue(s1.ID)
+	select {
+	case <-liveEntered:
+	case <-time.After(time.Second):
+		t.Fatal("live turn did not start")
+	}
+
+	orch.BeginFinal()
+	doc.AddDraft("补充结尾", false)
+
+	start := time.Now()
+	if err := orch.Flush(t.Context(), 500*time.Millisecond); err != nil {
+		t.Fatalf("final flush failed after preempting slow live turn: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("expected final flush to succeed quickly on fresh session, took %v", elapsed)
+	}
+	if !orch.FinalApplied() {
+		t.Fatalf("expected FinalApplied=true")
+	}
+	if got := doc.CommitText(); !strings.Contains(got, "FINAL:慢速实时轮次") || !strings.Contains(got, "FINAL:补充结尾") {
+		t.Fatalf("unexpected final text: %q", got)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(sessions) != 2 {
+		t.Fatalf("expected rotation to fresh session 2 when preempted live turn left session 1 dirty, got %d sessions", len(sessions))
+	}
+	if !sessions[0].closed.Load() {
+		t.Fatalf("expected dirty session 1 closed")
+	}
+	if reasons[1] != "dirty" {
+		t.Fatalf("expected rotation reason 'dirty', got %q", reasons[1])
+	}
+}
+
+func TestOrchestratorWarmReuseAcrossCleanRecordings(t *testing.T) {
+	doc := NewSubtitleDocument("warm-1", nil)
+	var factoryCalls atomic.Int32
+	var turnSeq atomic.Int32
+
+	factory := func(_ context.Context, _ SessionInit) (DriverSession, error) {
+		factoryCalls.Add(1)
+		return &statefulFakeSession{
+			id: 1,
+			run: func(ctx context.Context, turn DeltaTurn, onTool ToolCallHandler) (TurnMeta, error) {
+				n := turnSeq.Add(1)
+				var ops []PatchOp
+				var ids []string
+				for _, seg := range turn.Segments {
+					polished := seg.RawText + "。"
+					ops = append(ops, PatchOp{SegID: seg.ID, Op: "replace", DisplayText: &polished, Kind: "polish"})
+					ids = append(ids, seg.ID)
+				}
+				args, _ := json.Marshal(map[string]any{"ops": ops})
+				onTool(ctx, "subtitle_patch", args)
+				cached := int64(3880) // 97% of 4000
+				if n == 1 {
+					cached = 0
+				}
+				return TurnMeta{
+					Driver:        "codex",
+					Model:         "GPT-6 Luna",
+					InputTokens:   4000,
+					CachedTokens:  cached,
+					PatchedSegIDs: ids,
+				}, nil
+			},
+		}, nil
+	}
+
+	orch := NewOrchestrator(doc, factory)
+	defer orch.Close()
+
+	for i := 1; i <= 4; i++ {
+		if i > 1 {
+			orch.ResetDocument(fmt.Sprintf("warm-%d", i))
+		}
+		seg := doc.AddDraft(fmt.Sprintf("第%d段测试文本", i), false)
+		orch.Enqueue(seg.ID)
+		orch.BeginFinal()
+		if err := orch.Flush(t.Context(), time.Second); err != nil {
+			t.Fatalf("recording %d flush failed: %v", i, err)
+		}
+		if !orch.FinalApplied() {
+			t.Fatalf("recording %d expected FinalApplied=true", i)
+		}
+	}
+
+	if got := factoryCalls.Load(); got != 1 {
+		t.Fatalf("expected 100%% warm session reuse across 4 clean recordings, got %d sessions", got)
+	}
+	st := orch.AgentStatus()
+	if st.TurnCount < 4 || st.CacheHitPct != 97 {
+		t.Fatalf("expected warm HUD metrics preserved (turns>=4, cache=97%%), got %+v", st)
+	}
+}
+
+// TestHelperFakeCodexStallServer mimics strict codex app-server turn semantics:
+// sending a second turn/start on a thread that still has an unsettled active
+// turn stalls that thread indefinitely (reproducing the elm production stall).
+func TestHelperFakeCodexStallServer(t *testing.T) {
+	mode := os.Getenv("MYPELESS_FAKE_CODEX_STALL_MODE")
+	if mode == "" {
+		return
+	}
+
+	var writeMu sync.Mutex
+	write := func(v any) {
+		data, _ := json.Marshal(v)
+		writeMu.Lock()
+		_, _ = fmt.Fprintf(os.Stdout, "%s\n", data)
+		writeMu.Unlock()
+	}
+
+	reader := bufio.NewReader(os.Stdin)
+	reportPath := os.Getenv("MYPELESS_FAKE_CODEX_STALL_REPORT")
+	record := func(msg string) {
+		if reportPath == "" {
+			return
+		}
+		if f, err := os.OpenFile(reportPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+			_, _ = f.WriteString(msg + "\n")
+			_ = f.Close()
+		}
+	}
+	threadSeq := 0
+	turnSeq := 0
+	activeTurn := make(map[string]string) // threadID -> unsettled turnID
+
+	for {
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			return
+		}
+		var req map[string]any
+		if json.Unmarshal(line, &req) != nil {
+			continue
+		}
+		method, _ := req["method"].(string)
+		id := req["id"]
+
+		switch method {
+		case "initialize":
+			write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"userAgent": "fake-codex-stall/0.1"}})
+		case "initialized":
+		case "model/list":
+			write(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      id,
+				"result": map[string]any{
+					"data": []map[string]any{{
+						"id":                        "gpt-6-luna",
+						"defaultReasoningEffort":    "low",
+						"supportedReasoningEfforts": []map[string]any{{"reasoningEffort": "none"}},
+					}},
+				},
+			})
+		case "thread/start":
+			threadSeq++
+			write(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      id,
+				"result": map[string]any{
+					"thread":               map[string]any{"id": fmt.Sprintf("stall-thr-%d", threadSeq)},
+					"model":                "gpt-6-luna",
+					"isolatedDynamicTools": true,
+					"instructionSources":   []string{},
+				},
+			})
+		case "turn/start":
+			params, _ := req["params"].(map[string]any)
+			tid, _ := params["threadId"].(string)
+			turnSeq++
+			turnID := fmt.Sprintf("stall-turn-%d", turnSeq)
+
+			// Strict server invariant: if a prior turn on this thread never completed,
+			// the thread queue is wedged and never responds (reproducing elm stall).
+			if activeTurn[tid] != "" {
+				continue
+			}
+			activeTurn[tid] = turnID
+			write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"turn": map[string]any{"id": turnID}}})
+
+			inputArr, _ := params["input"].([]any)
+			inputText := ""
+			if len(inputArr) > 0 {
+				if m, ok := inputArr[0].(map[string]any); ok {
+					inputText, _ = m["text"].(string)
+				}
+			}
+
+			switch mode {
+			case "flush_timeout_then_recover":
+				if threadSeq == 1 {
+					// Stall forever on thread 1 to trigger Flush timeout.
+					continue
+				}
+			case "preempt_unsettled_live":
+				if threadSeq == 1 && !strings.Contains(inputText, `final="true"`) {
+					record("live_turn_started:" + tid)
+					// Slow live turn on thread 1 that never settles on interrupt.
+					continue
+				}
+			}
+
+			// Extract all segment IDs from <seg id="sN" ...> in the envelope and patch them.
+			var ops []map[string]any
+			rest := inputText
+			for {
+				idx := strings.Index(rest, `<seg id="`)
+				if idx < 0 {
+					break
+				}
+				rest = rest[idx+len(`<seg id="`):]
+				end := strings.IndexByte(rest, '"')
+				if end <= 0 {
+					break
+				}
+				segID := rest[:end]
+				ops = append(ops, map[string]any{
+					"seg_id":       segID,
+					"op":           "replace",
+					"display_text": "OK:" + segID,
+					"kind":         "polish",
+				})
+				rest = rest[end:]
+			}
+
+			write(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      8000 + turnSeq,
+				"method":  "item/tool/call",
+				"params": map[string]any{
+					"threadId": tid,
+					"turnId":   turnID,
+					"tool":     "subtitle_patch",
+					"arguments": map[string]any{
+						"ops": ops,
+					},
+				},
+			})
+			_, _ = reader.ReadBytes('\n') // tool reply
+
+			cached := 3880
+			if turnSeq == 1 {
+				cached = 0
+			}
+			write(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "thread/tokenUsage/updated",
+				"params": map[string]any{
+					"threadId": tid,
+					"turnId":   turnID,
+					"tokenUsage": map[string]any{
+						"total": map[string]any{
+							"inputTokens":       4000 * turnSeq,
+							"cachedInputTokens": cached * turnSeq,
+							"outputTokens":      20 * turnSeq,
+						},
+					},
+				},
+			})
+
+			if mode == "early_exit_unsettled" && threadSeq == 1 {
+				// Leave activeTurn[tid] unsettled and ignore turn/interrupt on thread 1.
+				continue
+			}
+			if mode == "clean_reuse" && strings.Contains(inputText, `final="true"`) {
+				// Let client's turn/interrupt request cleanly settle turn/completed.
+				continue
+			}
+
+			delete(activeTurn, tid)
+			write(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "turn/completed",
+				"params": map[string]any{
+					"threadId": tid,
+					"turn":     map[string]any{"id": turnID, "status": "completed"},
+				},
+			})
+
+		case "turn/interrupt":
+			params, _ := req["params"].(map[string]any)
+			tid, _ := params["threadId"].(string)
+			turnID, _ := params["turnId"].(string)
+			if mode == "clean_reuse" && id != nil && tid != "" && turnID != "" && activeTurn[tid] == turnID {
+				delete(activeTurn, tid)
+				write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "turn/completed",
+					"params": map[string]any{
+						"threadId": tid,
+						"turn":     map[string]any{"id": turnID, "status": "interrupted"},
+					},
+				})
+			}
+		}
+	}
+}
+
+func newFakeCodexStallPool(t *testing.T, mode string) (*CodexPool, string) {
+	t.Helper()
+	reportPath := t.TempDir() + "/stall.log"
+	t.Setenv("MYPELESS_FAKE_CODEX_STALL_MODE", mode)
+	t.Setenv("MYPELESS_FAKE_CODEX_STALL_REPORT", reportPath)
+	return NewCodexPool(CodexConfig{
+		BinaryPath:   os.Args[0],
+		Args:         []string{"-test.run=^TestHelperFakeCodexStallServer$"},
+		StartTimeout: 3 * time.Second,
+		IdleTimeout:  30 * time.Second,
+	}), reportPath
+}
+
+func TestCodexOrchestratorEndToEndStallPrevention(t *testing.T) {
+	t.Run("clean early exit settles via turn/interrupt and reuses warm thread", func(t *testing.T) {
+		pool, _ := newFakeCodexStallPool(t, "clean_reuse")
+		defer pool.Close()
+
+		var mu sync.Mutex
+		var threadIDs []string
+		factory := func(ctx context.Context, init SessionInit) (DriverSession, error) {
+			sess, err := OpenCodexSession(ctx, pool, init)
+			if err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			threadIDs = append(threadIDs, sess.ThreadID())
+			mu.Unlock()
+			return sess, nil
+		}
+
+		doc := NewSubtitleDocument("e2e-clean-1", nil)
+		orch := NewOrchestrator(doc, factory)
+		defer orch.Close()
+
+		for i := 1; i <= 3; i++ {
+			if i > 1 {
+				orch.ResetDocument(fmt.Sprintf("e2e-clean-%d", i))
+			}
+			seg := doc.AddDraft(fmt.Sprintf("干净录音%d", i), false)
+			orch.BeginFinal()
+			orch.Enqueue(seg.ID)
+			if err := orch.Flush(t.Context(), 2*time.Second); err != nil {
+				t.Fatalf("clean recording %d failed: %v", i, err)
+			}
+			if !orch.FinalApplied() {
+				t.Fatalf("clean recording %d expected FinalApplied=true", i)
+			}
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(threadIDs) != 1 {
+			t.Fatalf("expected 1 warm Codex thread reused across 3 clean recordings, got %v", threadIDs)
+		}
+	})
+
+	t.Run("unsettled early exit rotates to clean thread on next recording", func(t *testing.T) {
+		pool, _ := newFakeCodexStallPool(t, "early_exit_unsettled")
+		defer pool.Close()
+
+		var mu sync.Mutex
+		var threadIDs []string
+		var pids []int
+		factory := func(ctx context.Context, init SessionInit) (DriverSession, error) {
+			sess, err := OpenCodexSession(ctx, pool, init)
+			if err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			threadIDs = append(threadIDs, sess.ThreadID())
+			pids = append(pids, sess.ProcessPID())
+			mu.Unlock()
+			return sess, nil
+		}
+
+		doc := NewSubtitleDocument("e2e-ee-1", nil)
+		orch := NewOrchestrator(doc, factory)
+		defer orch.Close()
+
+		// Recording 1: EarlyExit succeeds even though server never sends turn/completed.
+		s1 := doc.AddDraft("第一句话", false)
+		orch.BeginFinal()
+		orch.Enqueue(s1.ID)
+		if err := orch.Flush(t.Context(), 2*time.Second); err != nil {
+			t.Fatalf("recording 1 failed: %v", err)
+		}
+		if !orch.FinalApplied() || doc.CommitText() != "OK:s1" {
+			t.Fatalf("recording 1 not applied: finalApplied=%v text=%q", orch.FinalApplied(), doc.CommitText())
+		}
+
+		// Recording 2: must open a fresh thread instead of stalling on thread 1.
+		orch.ResetDocument("e2e-ee-2")
+		s2 := doc.AddDraft("第二句话", false)
+		orch.BeginFinal()
+		orch.Enqueue(s2.ID)
+		if err := orch.Flush(t.Context(), 2*time.Second); err != nil {
+			t.Fatalf("recording 2 stalled after unsettled early exit: %v", err)
+		}
+		if !orch.FinalApplied() || doc.CommitText() != "OK:s1" {
+			t.Fatalf("recording 2 not applied: finalApplied=%v text=%q", orch.FinalApplied(), doc.CommitText())
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(threadIDs) != 2 || threadIDs[0] == threadIDs[1] {
+			t.Fatalf("expected 2 distinct threads after unsettled early exit, got %v", threadIDs)
+		}
+		if pids[0] != pids[1] {
+			t.Fatalf("expected shared codex subprocess PID reuse, got %v", pids)
+		}
+	})
+
+	t.Run("BeginFinal preempting unsettled live turn rotates immediately for final pass", func(t *testing.T) {
+		pool, reportPath := newFakeCodexStallPool(t, "preempt_unsettled_live")
+		defer pool.Close()
+
+		var mu sync.Mutex
+		var threadIDs []string
+		factory := func(ctx context.Context, init SessionInit) (DriverSession, error) {
+			sess, err := OpenCodexSession(ctx, pool, init)
+			if err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			threadIDs = append(threadIDs, sess.ThreadID())
+			mu.Unlock()
+			return sess, nil
+		}
+
+		doc := NewSubtitleDocument("e2e-preempt", nil)
+		orch := NewOrchestrator(doc, factory)
+		defer orch.Close()
+
+		s1 := doc.AddDraft("实时卡住的片段", false)
+		orch.Enqueue(s1.ID)
+		// Wait until the live turn has actually been dispatched on thread 1.
+		deadline := time.Now().Add(2 * time.Second)
+		started := false
+		for time.Now().Before(deadline) {
+			if raw, err := os.ReadFile(reportPath); err == nil && strings.Contains(string(raw), "live_turn_started:") {
+				started = true
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !started {
+			t.Fatal("live turn did not reach fake codex server")
+		}
+
+		orch.BeginFinal()
+		doc.AddDraft("结尾一句", false)
+		start := time.Now()
+		if err := orch.Flush(t.Context(), 2*time.Second); err != nil {
+			t.Fatalf("final flush failed after preempting unsettled live turn: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+			t.Fatalf("expected quick final pass after rotation, took %v", elapsed)
+		}
+		if !orch.FinalApplied() {
+			t.Fatalf("expected FinalApplied=true")
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(threadIDs) != 2 || threadIDs[0] == threadIDs[1] {
+			t.Fatalf("expected rotation to fresh thread for final pass, got %v", threadIDs)
+		}
+	})
+
+	t.Run("Flush timeout rotates cleanly for next recording with zero cascade", func(t *testing.T) {
+		pool, _ := newFakeCodexStallPool(t, "flush_timeout_then_recover")
+		defer pool.Close()
+
+		var mu sync.Mutex
+		var threadIDs []string
+		factory := func(ctx context.Context, init SessionInit) (DriverSession, error) {
+			sess, err := OpenCodexSession(ctx, pool, init)
+			if err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			threadIDs = append(threadIDs, sess.ThreadID())
+			mu.Unlock()
+			return sess, nil
+		}
+
+		doc := NewSubtitleDocument("e2e-ft-1", nil)
+		orch := NewOrchestrator(doc, factory)
+		defer orch.Close()
+
+		// Recording 1 times out during Flush.
+		s1 := doc.AddDraft("超时句子", false)
+		orch.BeginFinal()
+		orch.Enqueue(s1.ID)
+		err := orch.Flush(t.Context(), 120*time.Millisecond)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded on recording 1, got %v", err)
+		}
+
+		// Recording 2 rotates to a fresh clean thread and completes immediately.
+		orch.ResetDocument("e2e-ft-2")
+		s2 := doc.AddDraft("恢复后的句子", false)
+		orch.BeginFinal()
+		orch.Enqueue(s2.ID)
+		if err := orch.Flush(t.Context(), 2*time.Second); err != nil {
+			t.Fatalf("recording 2 cascaded into timeout: %v", err)
+		}
+		if !orch.FinalApplied() || doc.CommitText() != "OK:s1" {
+			t.Fatalf("recording 2 not applied cleanly: finalApplied=%v text=%q", orch.FinalApplied(), doc.CommitText())
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(threadIDs) != 2 || threadIDs[0] == threadIDs[1] {
+			t.Fatalf("expected rotation to thread 2 after Flush timeout, got %v", threadIDs)
+		}
+	})
 }

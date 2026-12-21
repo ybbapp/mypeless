@@ -105,13 +105,26 @@ func WithOrchClock(now func() time.Time) OrchestratorOption {
 
 const (
 	defaultTurnTimeout      = 12 * time.Second
-	turnCancelGrace         = 250 * time.Millisecond
+	turnCancelGrace         = 300 * time.Millisecond
 	maxSessionTurns         = 16
 	maxSessionInputTokens   = 32000
 	maxSessionIdleTTL       = 10 * time.Minute
 	maxRolloverSeedSegments = 3
 	DefaultFinalFlushBudget = 4500 * time.Millisecond
 )
+
+func sessionDirty(sess DriverSession) bool {
+	if sess == nil {
+		return false
+	}
+	if d, ok := sess.(interface{ Dirty() bool }); ok && d.Dirty() {
+		return true
+	}
+	if h, ok := sess.(interface{ Healthy() bool }); ok && !h.Healthy() {
+		return true
+	}
+	return false
+}
 
 // Orchestrator enforces strict single-flight coalesced dispatch (max_in_flight = 1)
 // from sealed SubtitleDocument segments to the active DriverSession.
@@ -125,6 +138,7 @@ type Orchestrator struct {
 
 	mu                    sync.Mutex
 	session               DriverSession
+	nextRotationReason    string
 	turnParent            context.Context
 	sessionDriver         string
 	sessionModel          string
@@ -259,9 +273,9 @@ func (o *Orchestrator) Flush(ctx context.Context, timeout time.Duration) error {
 	if preempted != nil {
 		select {
 		case <-preempted:
-		case <-time.After(turnCancelGrace):
+		case <-time.After(turnCancelGrace + 50*time.Millisecond):
 		case <-ctx.Done():
-			_ = o.Interrupt()
+			_ = o.interruptAndDrop("interrupt")
 			return ctx.Err()
 		}
 	}
@@ -285,19 +299,23 @@ func (o *Orchestrator) Flush(ctx context.Context, timeout time.Duration) error {
 		o.mu.Unlock()
 		return err
 	case <-waitCtx.Done():
-		_ = o.Interrupt()
-		o.mu.Lock()
-		o.finalMode = false
-		o.mu.Unlock()
+		reason := "timeout"
+		if errors.Is(waitCtx.Err(), context.Canceled) {
+			reason = "interrupt"
+		}
+		_ = o.interruptAndDrop(reason)
 		return waitCtx.Err()
 	}
 }
 
 // Interrupt cancels the in-flight turn (if any) and clears pending segments.
+// If the underlying session is left dirty/unsettled after interrupting, it is
+// dropped and closed so the next turn starts on a fresh clean thread.
 func (o *Orchestrator) Interrupt() error {
 	o.mu.Lock()
 	cancel := o.turnCancel
 	sess := o.session
+	wasInFlight := o.inFlight || cancel != nil
 	o.pending = nil
 	clear(o.pendingSet)
 	o.collectingFinal = false
@@ -312,6 +330,59 @@ func (o *Orchestrator) Interrupt() error {
 	var err error
 	if sess != nil {
 		err = sess.Interrupt()
+	}
+
+	dropDirty := sess != nil && (err != nil || sessionDirty(sess))
+	if dropDirty {
+		reason := "dirty"
+		if wasInFlight {
+			reason = "interrupt"
+		}
+		o.mu.Lock()
+		if o.session == sess {
+			prevDriver := o.sessionDriver
+			o.resetSessionStateLocked()
+			o.sessionDriver = prevDriver
+			o.nextRotationReason = reason
+			status = o.statusSnapshotLocked(false, "", "")
+		}
+		o.mu.Unlock()
+		_ = sess.Close()
+	}
+
+	o.doc.setFinalizing(false)
+	o.doc.SetAgentStatus(status)
+	o.emitStatus(StatusEvent{Busy: false, Driver: status.Driver})
+	return err
+}
+
+// interruptAndDrop cancels any active turn and unconditionally detaches and
+// closes the current session so subsequent turns open a fresh clean thread.
+func (o *Orchestrator) interruptAndDrop(reason string) error {
+	o.mu.Lock()
+	cancel := o.turnCancel
+	sess := o.session
+	prevDriver := o.sessionDriver
+	o.pending = nil
+	clear(o.pendingSet)
+	o.collectingFinal = false
+	o.finalMode = false
+	if sess != nil {
+		o.resetSessionStateLocked()
+		o.sessionDriver = prevDriver
+		o.nextRotationReason = reason
+	}
+	o.idle.Broadcast()
+	status := o.statusSnapshotLocked(false, "", "")
+	o.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	var err error
+	if sess != nil {
+		err = sess.Interrupt()
+		_ = sess.Close()
 	}
 	o.doc.setFinalizing(false)
 	o.doc.SetAgentStatus(status)
@@ -411,6 +482,9 @@ func (o *Orchestrator) SetTurnContext(ctx context.Context) {
 func (o *Orchestrator) rotationReasonLocked(now time.Time) string {
 	if o.session == nil {
 		return ""
+	}
+	if sessionDirty(o.session) {
+		return "dirty"
 	}
 	if o.turnsRun >= maxSessionTurns {
 		return "turn_limit"
@@ -603,6 +677,10 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	if rotate {
 		o.resetSessionStateLocked()
 	}
+	if sess == nil && reason == "" {
+		reason = o.nextRotationReason
+	}
+	o.nextRotationReason = ""
 	o.mu.Unlock()
 
 	if rotate && sess != nil {
@@ -715,17 +793,21 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	}
 
 	isDeadline := errors.Is(err, context.DeadlineExceeded) || (abandoned && errors.Is(turnCtx.Err(), context.DeadlineExceeded))
-	shouldDropSession := isDeadline || abandoned
+	isDirty := sessionDirty(sess) || errors.Is(err, ErrCodexThreadDirty) || errors.Is(err, ErrCodexUnavailable)
+	shouldDropSession := isDeadline || abandoned || isDirty
 
 	o.mu.Lock()
-	if meta.Model != "" {
-		o.sessionModel = meta.Model
-	}
-	if meta.Driver != "" {
-		o.sessionDriver = meta.Driver
+	stillCurrent := o.session == sess
+	if stillCurrent {
+		if meta.Model != "" {
+			o.sessionModel = meta.Model
+		}
+		if meta.Driver != "" {
+			o.sessionDriver = meta.Driver
+		}
 	}
 	lastDriver := o.sessionDriver
-	if !errors.Is(err, context.Canceled) {
+	if stillCurrent && !errors.Is(err, context.Canceled) {
 		if !shouldDropSession {
 			o.turnsRun++
 			o.lastTurnAt = o.now()
@@ -745,9 +827,14 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 			}
 		}
 	}
-	if shouldDropSession && o.session == sess {
+	if shouldDropSession && stillCurrent {
 		o.resetSessionStateLocked()
 		o.sessionDriver = lastDriver
+		if isDeadline {
+			o.nextRotationReason = "timeout"
+		} else {
+			o.nextRotationReason = "dirty"
+		}
 	}
 	if isFinal {
 		applied := make(map[string]bool, len(meta.PatchedSegIDs))
@@ -762,7 +849,7 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	doneStatus := o.statusSnapshotLocked(false, "", "")
 	o.mu.Unlock()
 
-	if isDeadline && !abandoned {
+	if shouldDropSession && !abandoned {
 		_ = sess.Close()
 	}
 

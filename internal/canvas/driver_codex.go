@@ -12,6 +12,8 @@ var (
 	ErrCodexUnavailable = codexrpc.ErrCodexUnavailable
 	// ErrCodexIsolationFailed indicates thread/start did not confirm isolated dynamic tools mode.
 	ErrCodexIsolationFailed = codexrpc.ErrCodexIsolationFailed
+	// ErrCodexThreadDirty indicates the underlying thread has an unsettled turn and must be replaced.
+	ErrCodexThreadDirty = codexrpc.ErrCodexThreadDirty
 )
 
 // CodexConfig aliases the shared codexrpc process pool configuration.
@@ -80,6 +82,23 @@ func (s *CodexSession) Effort() string { return s.thread.Effort() }
 // ProcessPID returns the PID of the shared app-server subprocess.
 func (s *CodexSession) ProcessPID() int { return s.thread.ProcessPID() }
 
+// Dirty reports whether the underlying Codex thread has an unsettled or
+// interrupted turn and must be replaced before starting another turn.
+func (s *CodexSession) Dirty() bool {
+	if s == nil || s.thread == nil {
+		return true
+	}
+	return s.thread.Dirty()
+}
+
+// Healthy reports whether the underlying Codex thread is clean and reusable.
+func (s *CodexSession) Healthy() bool {
+	if s == nil || s.thread == nil {
+		return false
+	}
+	return s.thread.Healthy()
+}
+
 // RunTurn dispatches a DeltaTurn, handles synchronous item/tool/call callbacks,
 // tracks token usage, and exits early on Final turns once all batch segments
 // have been successfully patched (skipping the tail 'ok' overhead).
@@ -91,7 +110,8 @@ func (s *CodexSession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolC
 	appliedSet := make(map[string]bool, len(turn.Segments))
 
 	res, err := s.thread.RunToolTurn(ctx, codexrpc.ToolTurnOptions{
-		Input: FormatDeltaEnvelope(turn),
+		Input:       FormatDeltaEnvelope(turn),
+		RejectDirty: true,
 		EarlyExit: func(tool string, respJSON json.RawMessage) bool {
 			if tool == "subtitle_patch" {
 				recordAppliedSegs(respJSON, appliedSet)
