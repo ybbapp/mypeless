@@ -313,3 +313,236 @@ enum KeyboardLayoutSpec {
         }
     }
 }
+
+// MARK: - Top Strip Animation State Machine (Race-Free & Idempotent Self-Healing)
+
+enum TopStripMode: Equatable, Sendable {
+    case hidden
+    case trackpad
+    case voice
+    case drawer
+    case candidateExpanded
+    case composing
+    case association
+    case englishSuggestions
+    case clipboard
+    case autofill
+    case idle
+
+    var showsQuickVoiceButton: Bool {
+        self == .association || self == .englishSuggestions
+    }
+}
+
+enum TopStripSlot: Hashable, CaseIterable, Sendable {
+    case trackpad
+    case voice
+    case drawer
+    case candidate
+    case english
+    case idle
+    case quickVoice
+}
+
+struct TopStripSlotObservation: Equatable, Sendable {
+    let isHidden: Bool
+    let alpha: CGFloat
+}
+
+struct TopStripModeTransition: Equatable, Sendable {
+    let generation: Int
+    let isStripHidden: Bool
+    let visibleSlots: Set<TopStripSlot>
+    let animated: Bool
+}
+
+struct TopStripStateMachine: Equatable, Sendable {
+    private(set) var mode: TopStripMode = .idle
+    private(set) var modeAnimationGen: Int = 0
+    private(set) var modeAnimationInFlight: Bool = false
+
+    private(set) var polishVisible: Bool = false
+    private(set) var polishAnimationGen: Int = 0
+    private(set) var polishAnimationInFlight: Bool = false
+
+    static func visibleSlots(for mode: TopStripMode) -> Set<TopStripSlot> {
+        switch mode {
+        case .hidden:
+            return []
+        case .trackpad:
+            return [.trackpad]
+        case .voice:
+            return [.voice]
+        case .drawer:
+            return [.drawer]
+        case .composing, .candidateExpanded:
+            return [.candidate]
+        case .association:
+            return [.candidate, .quickVoice]
+        case .englishSuggestions:
+            return [.english, .quickVoice]
+        case .idle, .clipboard, .autofill:
+            return [.idle]
+        }
+    }
+
+    mutating func transition(to next: TopStripMode, animated: Bool) -> TopStripModeTransition {
+        mode = next
+        modeAnimationGen &+= 1
+        let slots = Self.visibleSlots(for: next)
+        let runAnimated = animated && next != .hidden
+        modeAnimationInFlight = runAnimated
+        return TopStripModeTransition(
+            generation: modeAnimationGen,
+            isStripHidden: next == .hidden,
+            visibleSlots: slots,
+            animated: runAnimated
+        )
+    }
+
+    // Returns inactive slots to hide ONLY if generation matches the latest transition.
+    // Returns nil when an older animation was superseded so stale completions never hide active views.
+    mutating func finishModeAnimation(generation: Int) -> Set<TopStripSlot>? {
+        guard modeAnimationGen == generation else { return nil }
+        modeAnimationInFlight = false
+        let active = Self.visibleSlots(for: mode)
+        return Set(TopStripSlot.allCases).subtracting(active)
+    }
+
+    // Idempotent self-healing check used even when setMode is called with mode == next.
+    mutating func reconcileIfNeeded(
+        stripHidden: Bool,
+        observations: [TopStripSlot: TopStripSlotObservation]
+    ) -> TopStripModeTransition? {
+        if mode == .hidden {
+            if !stripHidden {
+                modeAnimationGen &+= 1
+                modeAnimationInFlight = false
+                return TopStripModeTransition(
+                    generation: modeAnimationGen,
+                    isStripHidden: true,
+                    visibleSlots: [],
+                    animated: false
+                )
+            }
+            return nil
+        }
+
+        let active = Self.visibleSlots(for: mode)
+        var anomaly = stripHidden
+        if !anomaly {
+            for slot in TopStripSlot.allCases {
+                guard let obs = observations[slot] else { continue }
+                if active.contains(slot) {
+                    if obs.isHidden || obs.alpha < 0.99 {
+                        anomaly = true
+                        break
+                    }
+                } else if !modeAnimationInFlight && !obs.isHidden {
+                    anomaly = true
+                    break
+                }
+            }
+        }
+        guard anomaly else { return nil }
+        modeAnimationGen &+= 1
+        modeAnimationInFlight = false
+        return TopStripModeTransition(
+            generation: modeAnimationGen,
+            isStripHidden: false,
+            visibleSlots: active,
+            animated: false
+        )
+    }
+
+    mutating func beginPolishTransition(visible: Bool, animated: Bool) -> (generation: Int, animated: Bool) {
+        polishVisible = visible
+        polishAnimationGen &+= 1
+        polishAnimationInFlight = animated
+        return (polishAnimationGen, animated)
+    }
+
+    mutating func finishPolishAnimation(generation: Int) -> Bool {
+        guard polishAnimationGen == generation else { return false }
+        polishAnimationInFlight = false
+        return !polishVisible
+    }
+
+    mutating func needsPolishReconcile(isHidden: Bool, alpha: CGFloat) -> Bool {
+        if polishVisible {
+            if isHidden || alpha < 0.99 {
+                polishAnimationGen &+= 1
+                polishAnimationInFlight = false
+                return true
+            }
+        } else if !polishAnimationInFlight && (!isHidden || alpha > 0.01) {
+            polishAnimationGen &+= 1
+            polishAnimationInFlight = false
+            return true
+        }
+        return false
+    }
+}
+
+// MARK: - Host Background Voice Bridge Protocol Spec (Shared Constants & Validation)
+
+enum HostVoiceBridgeSpec {
+    static let idleArmTimeoutSeconds: TimeInterval = 15 * 60
+    static let heartbeatIntervalSeconds: TimeInterval = 15
+    static let heartbeatMaxAgeSeconds: TimeInterval = 45
+    static let startAckTimeoutSeconds: TimeInterval = 2.8
+
+    static let armedAccount = "voiceArmed"
+    static let commandAccount = "voiceCmd"
+    static let stateAccount = "voiceState"
+    static let armRequestMode = "voice-arm"
+
+    static func notificationName(_ base: String, isBeta: Bool) -> String {
+        base + (isBeta ? ".beta" : "")
+    }
+
+    static func startNotification(isBeta: Bool) -> String {
+        notificationName("mypeless.ime.voice.start", isBeta: isBeta)
+    }
+
+    static func stopNotification(isBeta: Bool) -> String {
+        notificationName("mypeless.ime.voice.stop", isBeta: isBeta)
+    }
+
+    static func cancelNotification(isBeta: Bool) -> String {
+        notificationName("mypeless.ime.voice.cancel", isBeta: isBeta)
+    }
+
+    static func stateNotification(isBeta: Bool) -> String {
+        notificationName("mypeless.ime.voice.state", isBeta: isBeta)
+    }
+
+    static func isArmed(payload: [String: Any]?, now: TimeInterval) -> Bool {
+        guard let payload,
+              payload["armed"] as? Bool == true,
+              let armedUntil = payload["armedUntil"] as? Double,
+              let heartbeat = payload["heartbeat"] as? Double else {
+            return false
+        }
+        guard armedUntil > now else { return false }
+        guard heartbeat <= now + 5.0 else { return false }
+        return (now - heartbeat) <= heartbeatMaxAgeSeconds
+    }
+
+    static func parseArmURL(_ raw: String) -> (matched: Bool, autoStart: Bool) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(),
+              scheme == "mypeless-remote" || scheme == "mypeless-remote-beta" else {
+            return (false, false)
+        }
+        let host = (comps.host ?? "").lowercased()
+        let path = comps.path.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+        let action = host.isEmpty ? path : host
+        guard action == "voice-arm" else { return (false, false) }
+        let autoStart = comps.queryItems?.contains(where: {
+            $0.name == "start" && ($0.value == "1" || $0.value?.lowercased() == "true")
+        }) == true
+        return (true, autoStart)
+    }
+}

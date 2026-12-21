@@ -107,6 +107,7 @@ final class CandidateBar: UIView {
     private var showInlinePreedit = false
     private var showExpandButton = false
     private var isCompactLayout = false
+    private var expandAnimationGen = 0
 
     private var showsPreeditStrip: Bool {
         !isExpanded && isComposing && (showInlinePreedit || lastLimit)
@@ -199,8 +200,18 @@ final class CandidateBar: UIView {
     }
 
     func setExpanded(_ expanded: Bool, animated: Bool = true) {
-        guard isExpanded != expanded else { return }
+        if isExpanded == expanded {
+            let expectedScrollHidden = isExpanded
+            let expectedCompHidden = !showsCompositionLabel
+            if scrollClipView.isHidden != expectedScrollHidden || composition.isHidden != expectedCompHidden {
+                scrollClipView.isHidden = expectedScrollHidden
+                composition.isHidden = expectedCompHidden
+                setNeedsLayout()
+            }
+            return
+        }
         isExpanded = expanded
+        expandAnimationGen &+= 1
         expandButton.accessibilityLabel = expanded ? "收起候选面板" : "展开候选面板"
         scrollClipView.isHidden = expanded
         composition.isHidden = !showsCompositionLabel
@@ -212,6 +223,7 @@ final class CandidateBar: UIView {
         if animated && !UIAccessibility.isReduceMotionEnabled {
             UIView.animate(withDuration: 0.18, delay: 0, options: [.beginFromCurrentState, .curveEaseOut], animations: rotate)
         } else {
+            expandChevron.layer.removeAllAnimations()
             rotate()
         }
         setNeedsLayout()
@@ -349,7 +361,9 @@ final class CandidateBar: UIView {
 
         let contentLeftX: CGFloat = leftBackW > 0 ? (leftBackW + 6) : 0
         let maxAvailWithoutExpand = max(0, width - contentLeftX)
-        showExpandButton = isExpanded || candidates.count > 4 || (totalChipW + 12 > maxAvailWithoutExpand)
+        // Reserve expand/collapse chevron for composing & expanded modes; association mode
+        // pins the persistent quick-voice button on the right without squeezing candidates.
+        showExpandButton = isExpanded || (isComposing && (candidates.count > 4 || (totalChipW + 12 > maxAvailWithoutExpand)))
 
         expandButton.isHidden = !showExpandButton
         expandDivider.isHidden = !showExpandButton
