@@ -92,7 +92,7 @@ func sttProviderName(tr *i18n.Translator, lang domain.Language, p domain.STTProv
 	case domain.STTSGLangOmni:
 		return t(tr, lang, "providers.stt.sglang_omni")
 	case domain.STTOMLX:
-		return t(tr, lang, "providers.stt.omlx")
+		return "oMLX"
 	case domain.STTOpenAI:
 		return t(tr, lang, "providers.stt.openai")
 	case domain.STTDeepgram:
@@ -116,7 +116,7 @@ func sttProviderShortName(tr *i18n.Translator, lang domain.Language, p domain.ST
 	case domain.STTSGLangOmni:
 		return strings.TrimSpace(t(tr, lang, "providers.sttShort.sglang_omni"))
 	case domain.STTOMLX:
-		return strings.TrimSpace(t(tr, lang, "providers.sttShort.omlx"))
+		return "oMLX"
 	case domain.STTAppleSpeech:
 		return strings.TrimSpace(t(tr, lang, "providers.sttShort.apple_speech"))
 	case domain.STTOpenAI:

@@ -30,7 +30,7 @@ func MainWindowOptions(ctrl domain.Controller, tr *i18n.Translator, opts MainVie
 		Title:           t(tr, lang, "app.name"),
 		Width:           980,
 		Height:          680,
-		MinWidth:        820,
+		MinWidth:        760,
 		MinHeight:       560,
 		TitleBarStyle:   mygo.TitleBarHiddenInset,
 		BackgroundColor: "light-dark(#f6f7f9, #121418)",

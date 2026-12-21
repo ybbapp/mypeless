@@ -15,7 +15,6 @@ import (
 
 	mygoui "github.com/egoist/mygo/ui"
 	"github.com/skip2/go-qrcode"
-	"github.com/ybbapp/mypeless/internal/agentcli"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
 	"github.com/ybbapp/mypeless/internal/phonemic"
@@ -117,8 +116,10 @@ func TestOnboardingFlowAndSkip(t *testing.T) {
 		t.Fatal(tt.Texts())
 	}
 	syncClick(t, tt, "Allow Microphone")
-	waitFor(t, tt, "mic ready", func() bool { return tt.HasText("Try Dictation") })
-	syncClick(t, tt, "Try Dictation")
+	waitFor(t, tt, "mic ready", func() bool { return tt.HasText("Next") })
+	syncClick(t, tt, "Next")
+	waitFor(t, tt, "local overview step", func() bool { return tt.HasText("See what runs on this Mac") })
+	syncClick(t, tt, "Next: Try Dictation")
 	syncClick(t, tt, "Click or hold to speak")
 	waitFor(t, tt, "preview", func() bool { return tt.HasExactText("Tomorrow") })
 	syncClick(t, tt, "Stop and Transcribe")
@@ -130,11 +131,9 @@ func TestOnboardingFlowAndSkip(t *testing.T) {
 	if len(clip) != 1 || clip[0] != "Tomorrow at three" {
 		t.Fatal(clip)
 	}
-	syncClick(t, tt, "Next")
-	waitFor(t, tt, "copy fallback", func() bool { return tt.HasText("Copy Setup Instructions") && !tt.HasText("Start Guided Setup") })
-	syncClick(t, tt, "Copy Setup Instructions")
+	syncClick(t, tt, "Start with Defaults")
 	waitFor(t, tt, "home", func() bool {
-		return tt.HasText("Current Configuration") && len(clip) == 2 && strings.Contains(clip[1], "--dry-run")
+		return tt.HasText("Local & Cloud Status")
 	})
 	if tt.HasText("Permission setup") || !ctrl.Snapshot().Settings.OnboardingComplete {
 		t.Fatal(tt.Texts())
@@ -152,7 +151,7 @@ func TestOnboardingLater(t *testing.T) {
 	}
 	syncClick(t, tt, "Set Up Later")
 	waitFor(t, tt, "home with reminder", func() bool {
-		return tt.HasText("Current Configuration") && tt.HasText("Fix permissions") && !tt.HasText("Permission setup")
+		return tt.HasText("Local & Cloud Status") && tt.HasText("Fix permissions") && !tt.HasText("Permission setup")
 	})
 	assertNoReactiveBugs(t, tt)
 }
@@ -165,25 +164,21 @@ func (testSetupPrompt) SetupPrompt(context.Context, domain.Language) (string, er
 func TestOnboardingAgent(t *testing.T) {
 	ctrl := newFakeController(false)
 	opts := newTestOptions(ctrl, PageHome, nil)
-	service := &fakeAgentCLIService{launchRes: agentcli.LaunchResult{Launched: true}, detection: agentcli.Detection{Available: []agentcli.DetectedAgent{{Provider: "pi", Name: "Pi"}, {Provider: "codex", Name: "Codex"}}}}
-	opts.AgentCLI = service
-	opts.Setup = testSetupPrompt{}
+	opts.CodexAvailable = func() bool { return true }
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
 	advanceOnboardingSplash(t, tt)
-	syncClick(t, tt, "Try Dictation")
-	syncClick(t, tt, "Skip Trial")
-	waitFor(t, tt, "assistant", func() bool { return tt.HasText("Codex") })
-	syncClick(t, tt, "Codex")
+	syncClick(t, tt, "Next")
+	waitFor(t, tt, "local overview with codex detected", func() bool {
+		return tt.HasText("See what runs on this Mac") && tt.HasText("Local Codex Agent") && tt.HasText("Detected")
+	})
+	syncClick(t, tt, "Next: Try Dictation")
 	ctrl.mu.Lock()
 	ctrl.updateSettingsErr = context.Canceled
 	ctrl.mu.Unlock()
-	syncClick(t, tt, "Start Guided Setup")
+	syncClick(t, tt, "Skip Trial")
 	waitFor(t, tt, "save failed", func() bool { return tt.HasText("Could not save settings") })
-	service.mu.Lock()
-	calls := len(service.launchCalls)
-	service.mu.Unlock()
-	if calls != 0 || ctrl.Snapshot().Settings.OnboardingComplete {
-		t.Fatal("handoff before save")
+	if ctrl.Snapshot().Settings.OnboardingComplete {
+		t.Fatal("should not finish onboarding on save error")
 	}
 	if r, ok := tt.Find("Notifications"); !ok || r.X != 20 || r.Y+r.H != 608 {
 		t.Fatal(r)
@@ -192,11 +187,9 @@ func TestOnboardingAgent(t *testing.T) {
 	ctrl.updateSettingsErr = nil
 	ctrl.snap.Settings.LLM.Model = "external"
 	ctrl.mu.Unlock()
-	syncClick(t, tt, "Start Guided Setup")
-	waitFor(t, tt, "launch", func() bool {
-		service.mu.Lock()
-		defer service.mu.Unlock()
-		return len(service.launchCalls) == 1 && service.launchCalls[0].req.Source == agentcli.SourceSetup && service.launchCalls[0].req.Prompt == "session-bound prompt" && service.launchCalls[0].cfg.Provider == "codex" && ctrl.Snapshot().Settings.OnboardingComplete && ctrl.Snapshot().Settings.LLM.Model == "external"
+	syncClick(t, tt, "Skip Trial")
+	waitFor(t, tt, "finished onboarding", func() bool {
+		return ctrl.Snapshot().Settings.OnboardingComplete && ctrl.Snapshot().Settings.LLM.Model == "external"
 	})
 	assertNoReactiveBugs(t, tt)
 }
@@ -219,7 +212,8 @@ func TestHoldTrialAndPermissionProbe(t *testing.T) {
 	advanceOnboardingSplash(t, tt)
 
 	waitFor(t, tt, "working shortcut", func() bool { return len(probed) > 0 && tt.HasText("Accessibility") && !tt.HasText("Input Monitoring") })
-	syncClick(t, tt, "Try Dictation")
+	syncClick(t, tt, "Next")
+	syncClick(t, tt, "Next: Try Dictation")
 	tt.Frame()
 	button, ok := tt.Find("Click or hold to speak")
 	if !ok {
@@ -237,7 +231,6 @@ func TestChineseTrialNextAndDefaults(t *testing.T) {
 	ctrl.snap.Settings.Language = domain.LanguageChinese
 	tt := mygoui.NewTester(NewMainView(trialFake{ctrl}, &i18n.Translator{}, newTestOptions(ctrl, PageHome, nil)), 980, 680)
 	advanceOnboardingSplash(t, tt)
-	// Compare the fill with the known primary action using the same theme.
 	buttonFill := func(label string) color.RGBA {
 		tt.MoveTo(mygoui.Point{X: 10, Y: 10})
 		tt.Advance(300 * time.Millisecond)
@@ -247,19 +240,19 @@ func TestChineseTrialNextAndDefaults(t *testing.T) {
 		}
 		return tt.Image().RGBAAt(int(bounds.X)+6, int(bounds.Y+bounds.H/2))
 	}
-	primary := buttonFill("开始试说")
-	syncClick(t, tt, "开始试说")
+	primary := buttonFill("下一步")
+	syncClick(t, tt, "下一步")
+	waitFor(t, tt, "local overview zh", func() bool { return tt.HasText("看看哪些功能跑在这台 Mac 上") })
+	syncClick(t, tt, "下一步：试说一句")
 	syncClick(t, tt, "点击或按住说话")
 	waitFor(t, tt, "preview", func() bool { return tt.HasExactText("Tomorrow") })
 	syncClick(t, tt, "停止并识别")
-	waitFor(t, tt, "next", func() bool { return tt.HasText("下一步") })
-	syncClick(t, tt, "下一步")
-	waitFor(t, tt, "no assistant", func() bool { return tt.HasText("复制配置指令") })
+	waitFor(t, tt, "defaults", func() bool { return tt.HasText("先用默认设置，直接开始") })
 	if got := buttonFill("先用默认设置，直接开始"); got != primary {
-		t.Fatalf("defaults fill %v, want primary %v without a local assistant", got, primary)
+		t.Fatalf("defaults fill %v, want primary %v", got, primary)
 	}
 	syncClick(t, tt, "先用默认设置，直接开始")
-	waitFor(t, tt, "home", func() bool { return tt.HasText("当前配置") })
+	waitFor(t, tt, "home", func() bool { return tt.HasText("本机能力状态") })
 }
 
 func TestTrialNoMicrophoneActions(t *testing.T) {
@@ -267,7 +260,8 @@ func TestTrialNoMicrophoneActions(t *testing.T) {
 	ctrl.devices = nil
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PageHome, nil)), 860, 580)
 	advanceOnboardingSplash(t, tt)
-	syncClick(t, tt, "Try Dictation")
+	syncClick(t, tt, "Next")
+	syncClick(t, tt, "Next: Try Dictation")
 	waitFor(t, tt, "audio devices", func() bool { return tt.HasText("Sound Settings") })
 	sound, ok := tt.Find("Sound Settings")
 	refresh, found := tt.Find("Refresh")
@@ -331,9 +325,10 @@ func TestOnboardingV2Screenshots(t *testing.T) {
 			}
 			tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), float32(w), float32(h))
 			advanceOnboardingSplash(t, tt)
-			waitFor(t, tt, "access", func() bool { return tt.HasText("开始试说") && !tt.HasText("检测中…") })
+			waitFor(t, tt, "access", func() bool { return tt.HasText("下一步") && !tt.HasText("检测中…") })
 			if strings.HasPrefix(tc.file, "step2") {
-				syncClick(t, tt, "开始试说")
+				syncClick(t, tt, "下一步")
+				syncClick(t, tt, "下一步：试说一句")
 				if tc.local {
 					waitFor(t, tt, "promo", func() bool { return tt.HasText("也可以把手机") })
 					if strings.Contains(tc.file, "expanded") {
@@ -399,8 +394,9 @@ func TestPhoneTrialBothPaths(t *testing.T) {
 			}
 			tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
 			advanceOnboardingSplash(t, tt)
-			waitFor(t, tt, "permissions", func() bool { return tt.HasText("Try Dictation") && !tt.HasText("Checking…") })
-			syncClick(t, tt, "Try Dictation")
+			waitFor(t, tt, "permissions", func() bool { return tt.HasText("Next") && !tt.HasText("Checking…") })
+			syncClick(t, tt, "Next")
+			syncClick(t, tt, "Next: Try Dictation")
 			if local {
 				syncClick(t, tt, "Try with QR")
 			}
@@ -432,17 +428,18 @@ func TestPhoneTrialBothPaths(t *testing.T) {
 			waitFor(t, tt, "preview", func() bool { return tt.HasExactText("Tomorrow") })
 			remote(domain.RemoteStart)
 			remote(domain.RemoteQuickCommit)
-			waitFor(t, tt, "success", func() bool { return tt.HasText("Tomorrow at three") && tt.HasText("Next") })
+			waitFor(t, tt, "success", func() bool { return tt.HasText("Tomorrow at three") && tt.HasText("Start with Defaults") })
 			if !slices.Equal(phases, []string{"listening", "transcribing", "idle"}) || len(inputs) != 1 || <-inputs != domain.PhoneMicDeviceID || len(clip) > 0 {
 				t.Fatal(phases, clip)
 			}
 			if !local {
 				phone.setState(func(st *domain.PhoneMicState) { st.Connected = false; st.ControllerDeviceID = "" })
-				waitFor(t, tt, "retained result", func() bool { return tt.HasText("Reconnect") && tt.HasText("Tomorrow at three") && tt.HasText("Next") })
+				waitFor(t, tt, "retained result", func() bool { return tt.HasText("Reconnect") && tt.HasText("Tomorrow at three") && tt.HasText("Start with Defaults") })
 				phone.setState(connectTrialPhone)
 				waitFor(t, tt, "reconnected", func() bool { return tt.HasText("iPhone 16") })
 			}
-			syncClick(t, tt, "Next")
+			syncClick(t, tt, "Start with Defaults")
+			waitFor(t, tt, "trial released", func() bool { return released })
 			remote(domain.RemoteStart)
 			tt.Frame()
 			if !released || !phone.Snapshot().Connected || len(inputs) != 0 || len(ctrl.startedModes) > 0 || len(ctrl.requestedPerms) > 0 || ctrl.Snapshot().Settings.AudioDeviceID == domain.PhoneMicDeviceID {
@@ -488,7 +485,7 @@ func TestOnboardingPermissionStates(t *testing.T) {
 		st.InputMonitoring = domain.PermissionGranted
 		ctrl.setPermissions(st)
 		waitFor(t, tt, "ready", func() bool {
-			return tt.HasText("✓ Connected") && tt.HasText("Try Dictation") && !tt.HasText("Input Monitoring Needed")
+			return tt.HasText("✓ Connected") && tt.HasText("Next") && !tt.HasText("Input Monitoring Needed")
 		})
 		assertNoReactiveBugs(t, tt)
 	}
@@ -503,7 +500,8 @@ func TestTrialPairingRecovery(t *testing.T) {
 	opts.PhoneMic = phone
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
 	advanceOnboardingSplash(t, tt)
-	syncClick(t, tt, "Try Dictation")
+	syncClick(t, tt, "Next")
+	syncClick(t, tt, "Next: Try Dictation")
 	waitFor(t, tt, "no network", func() bool { return tt.HasText("Not connected to Wi-Fi or LAN") && !tt.HasText("Copy Link") })
 	phone.setState(func(st *domain.PhoneMicState) { st.LocalIPs = []string{"192.168.1.10"} })
 	waitFor(t, tt, "opening", func() bool { return tt.HasText("Preparing connection") })
@@ -669,7 +667,8 @@ func TestTrialBusyRecovery(t *testing.T) {
 	}
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
 	advanceOnboardingSplash(t, tt)
-	syncClick(t, tt, "Try Dictation")
+	syncClick(t, tt, "Next")
+	syncClick(t, tt, "Next: Try Dictation")
 	syncClick(t, tt, "Try Again")
 	if attempts != 2 || !reserved {
 		t.Fatal(attempts, reserved)
@@ -692,8 +691,9 @@ func TestTrialHotPlugDeniedMic(t *testing.T) {
 	opts.PhoneMic = newFakePhoneMicService(trialInvite(t))
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 680)
 	advanceOnboardingSplash(t, tt)
-	waitFor(t, tt, "no local mic", func() bool { return tt.HasText("Try Dictation") })
-	syncClick(t, tt, "Try Dictation")
+	waitFor(t, tt, "no local mic", func() bool { return tt.HasText("Next") })
+	syncClick(t, tt, "Next")
+	syncClick(t, tt, "Next: Try Dictation")
 	ctrl.mu.Lock()
 	ctrl.devices = []domain.AudioDevice{{ID: "usb", Default: true}}
 	ctrl.mu.Unlock()
@@ -729,8 +729,9 @@ func TestTrialConnectedPhoneBypassesDeniedMic(t *testing.T) {
 		advanceOnboardingSplash(t, tt)
 		waitFor(t, tt, "local mic denied", func() bool { return tt.HasText("Skip for Now") && tt.HasText("Open System Settings") })
 		phone.setState(connectTrialPhone)
-		waitFor(t, tt, "phone ready", func() bool { return tt.HasText("Try Dictation") })
-		syncClick(t, tt, "Try Dictation")
+		waitFor(t, tt, "phone ready", func() bool { return tt.HasText("Next") })
+		syncClick(t, tt, "Next")
+		syncClick(t, tt, "Next: Try Dictation")
 		syncClick(t, tt, "Click or hold to speak")
 		waitFor(t, tt, tc.text, func() bool { return tt.HasText(tc.text) })
 		assertNoReactiveBugs(t, tt)

@@ -41,6 +41,10 @@ type fakeController struct {
 	sttTestErr  error
 	llmTestErr  error
 
+	providerPlugins []domain.ProviderPluginManifest
+	providerTestErr error
+	testedProviders []string
+
 	// Recorded calls for assertions
 	startedModes       []domain.HotkeyMode
 	stoppedCount       int
@@ -348,6 +352,77 @@ func (f *fakeController) OpenPermissionSettings(_ context.Context, p domain.Perm
 	return nil
 }
 
+func (f *fakeController) ProviderPlugins() ([]domain.ProviderPluginManifest, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ProviderCommands != nil {
+		return f.ProviderCommands.ProviderPlugins()
+	}
+	if len(f.providerPlugins) > 0 {
+		return slices.Clone(f.providerPlugins), nil
+	}
+	return domain.BuiltinProviderPlugins(), nil
+}
+
+func (f *fakeController) ListProviders() []domain.ProviderProfile {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ProviderCommands != nil {
+		return f.ProviderCommands.ListProviders()
+	}
+	return domain.CloneProviders(f.snap.Settings.Providers)
+}
+
+func (f *fakeController) UpsertProvider(ctx context.Context, p domain.ProviderProfile) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ProviderCommands != nil {
+		return f.ProviderCommands.UpsertProvider(ctx, p)
+	}
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	replaced := false
+	for i := range f.snap.Settings.Providers {
+		if f.snap.Settings.Providers[i].ID == p.ID {
+			f.snap.Settings.Providers[i] = p
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		f.snap.Settings.Providers = append(f.snap.Settings.Providers, p)
+	}
+	f.publishLocked(false)
+	return nil
+}
+
+func (f *fakeController) DeleteProvider(ctx context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ProviderCommands != nil {
+		return f.ProviderCommands.DeleteProvider(ctx, id)
+	}
+	for i, p := range f.snap.Settings.Providers {
+		if p.ID == id {
+			f.snap.Settings.Providers = slices.Delete(f.snap.Settings.Providers, i, i+1)
+			f.publishLocked(false)
+			return nil
+		}
+	}
+	return domain.ErrNotFound
+}
+
+func (f *fakeController) TestProvider(ctx context.Context, id, capability string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ProviderCommands != nil {
+		return f.ProviderCommands.TestProvider(ctx, id, capability)
+	}
+	f.testedProviders = append(f.testedProviders, id+":"+capability)
+	return f.providerTestErr
+}
+
 func (f *fakeController) CreateHistory(_ context.Context, entry domain.HistoryEntry) (domain.HistoryEntry, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -591,7 +666,7 @@ func TestSidebarNavigationAndLanguageThemeSwitch(t *testing.T) {
 	tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 980, 680)
 
 	waitFor(t, tt, "home metrics", func() bool {
-		return tt.HasText("Current Configuration") && tt.HasText("Hey team, let's ship the release today.")
+		return tt.HasText("Local & Cloud Status") && tt.HasText("Hey team, let's ship the release today.")
 	})
 
 	for _, group := range []string{"Daily Use", "Personalization", "Settings"} {
@@ -604,12 +679,11 @@ func TestSidebarNavigationAndLanguageThemeSwitch(t *testing.T) {
 		wantText string
 	}{
 		{"History", "Clear All History"},
-		{"Sound & Recognition", "On-device offline only"},
+		{"Setup", "On-device offline only"},
 		{"Vocabulary & Scenes", "Rules & Vocabulary"},
 		{"AI Assistant", "Review vocabulary"},
 		{"Shortcuts & System", "Launch at Startup"},
-		{"AI Polish & Models", "AI Service"},
-		{"Home", "Current Configuration"},
+		{"Home", "Local & Cloud Status"},
 	} {
 		if err := tt.Click(tc.navLabel); err != nil {
 			t.Fatalf("click %s: %v", tc.navLabel, err)
@@ -617,25 +691,18 @@ func TestSidebarNavigationAndLanguageThemeSwitch(t *testing.T) {
 		waitFor(t, tt, tc.wantText, func() bool { return tt.HasText(tc.wantText) })
 	}
 
-	// Clicking Home's Current Configuration summary cells jumps straight to the matching Settings tab.
+	// Clicking Home's AI Polish readiness cell jumps straight to Setup -> Capabilities.
 	if err := tt.Click("AI Polish"); err != nil {
 		t.Fatalf("click Home AI Polish summary cell: %v", err)
 	}
-	waitFor(t, tt, "jumped to AI Polish tab", func() bool {
+	waitFor(t, tt, "jumped to AI Polish card", func() bool {
 		return tt.HasText("Enable AI Polish") && tt.HasText("AI Service") && tt.HasText("Live Caption Calibration")
 	})
 
 	if err := tt.Click("Home"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "back on home", func() bool { return tt.HasText("Current Configuration") })
-
-	if err := tt.Click("Shortcuts"); err != nil {
-		t.Fatalf("click Home Shortcuts summary cell: %v", err)
-	}
-	waitFor(t, tt, "jumped to Basics & Permissions tab", func() bool {
-		return tt.HasText("Start dictation") && tt.HasText("Launch at Startup")
-	})
+	waitFor(t, tt, "back on home", func() bool { return tt.HasText("Local & Cloud Status") })
 
 	// External Navigator switch to Settings keeps Basics & Permissions accessible.
 	nav.Navigate(PageSystem)
@@ -656,8 +723,7 @@ func TestSidebarNavigationAndLanguageThemeSwitch(t *testing.T) {
 	waitFor(t, tt, "chinese UI labels", func() bool {
 		return ctrl.Snapshot().Settings.Language == domain.LanguageChinese &&
 			tt.HasText("历史记录") &&
-			tt.HasText("声音与识别") &&
-			tt.HasText("AI 润色与模型") &&
+			tt.HasText("配置中心") &&
 			tt.HasText("快捷键与系统")
 	})
 
@@ -776,7 +842,7 @@ func TestSettingsUpdateCredentialsAndModels(t *testing.T) {
 	ctrl.snap.Settings.ContextAdaptation = true
 
 	tr := &i18n.Translator{}
-	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 980, 740)
+	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 980, 1280)
 
 	// Settings defaults straight to Speech Recognition tab (Tab 0).
 	waitFor(t, tt, "settings default speech recognition tab", func() bool {
@@ -794,30 +860,17 @@ func TestSettingsUpdateCredentialsAndModels(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Switch to AI Config tab.
-	if err := tt.Click("AI Polish & Models"); err != nil {
+	// Switch back to Setup -> API Providers to save key, then Voice & Polish to select model & test.
+	if err := tt.Click("Setup"); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, tt, "AI Config tab visible", func() bool {
+	waitFor(t, tt, "Setup Capabilities tab visible", func() bool {
 		return tt.HasText("AI Service") && tt.HasText("Fetch available models")
 	})
-	// Mainstream OpenAI preset hides Base URL to reduce visual noise.
-	if tt.HasText("Endpoint URL (Base URL)") {
-		t.Fatalf("expected Base URL input to be hidden for OpenAI preset")
+	// Tab 0 has zero Base URL / API Key inputs.
+	if tt.HasText("Endpoint URL (Base URL)") || tt.HasText("Save LLM Key") {
+		t.Fatalf("expected Base URL and API Key inputs to be absent on Tab 0")
 	}
-
-	// Save LLM API key
-	if err := tt.Click("LLM API Key"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Type("sk-test-123456")
-	if err := tt.Click("Save LLM Key"); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, tt, "LLM key stored in fake keychain", func() bool {
-		ok, _ := ctrl.HasCredential(context.Background(), "llm.api_key")
-		return ok && tt.HasText("API key saved in Keychain")
-	})
 
 	// Fetch models & select gpt-4.1
 	if err := tt.Click("Fetch available models"); err != nil {
@@ -914,7 +967,7 @@ func TestSettingsVocabulary(t *testing.T) {
 func TestSettingsShortcutRecorderAndAppleSpeechLocale(t *testing.T) {
 	ctrl := newFakeController(true)
 	tr := &i18n.Translator{}
-	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 980, 740)
+	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 980, 1280)
 
 	// Default tab is Speech Recognition and shows concrete Apple Speech locale immediately.
 	waitFor(t, tt, "apple speech concrete locale shown on default tab", func() bool {
@@ -1120,8 +1173,8 @@ func TestMainViewsScreenshots(t *testing.T) {
 		dark       bool
 		readyText  string
 	}{
-		{name: "home-light.png", onboarding: true, page: PageHome, dark: false, readyText: "Current Configuration"},
-		{name: "home-dark.png", onboarding: true, page: PageHome, dark: true, readyText: "Current Configuration"},
+		{name: "home-light.png", onboarding: true, page: PageHome, dark: false, readyText: "Local & Cloud Status"},
+		{name: "home-dark.png", onboarding: true, page: PageHome, dark: true, readyText: "Local & Cloud Status"},
 		{name: "history-light.png", onboarding: true, page: PageHistory, dark: false, readyText: "Hey team, let's ship the release today."},
 		{name: "settings-light.png", onboarding: true, page: PageSettings, dark: false, readyText: "On-device offline only"},
 		{name: "onboarding-light.png", onboarding: false, page: PageHome, dark: false, readyText: "Click anywhere to continue"},
@@ -1483,8 +1536,7 @@ func TestSettingsMultilingualCandidatesAndMinimalTabs(t *testing.T) {
 		return slices.Contains(langs, "zh-CN") && slices.Contains(langs, "en-US") && slices.Contains(langs, "ja-JP")
 	})
 
-	syncClick(t, tt, "AI 润色与模型")
-	waitFor(t, tt, "AI polish minimal controls visible on PagePolish", func() bool {
+	waitFor(t, tt, "AI polish minimal controls visible on Tab 0", func() bool {
 		return tt.HasText("AI 服务") && tt.HasText("实时字幕校准") && tt.HasText("高级设置 ▸")
 	})
 
@@ -1536,7 +1588,7 @@ func TestSettingsMultilingualCandidatesAndMinimalTabs(t *testing.T) {
 }
 
 func TestSettingsCloudSTTAndLLMOllamaURLVisibility(t *testing.T) {
-	// Cloud STT (OpenAI) on Tab 0 shows language/model + missing-key jump; Tab 1 Cloud STT Keys shows optional Endpoint URL without extra toggle switch.
+	// Cloud STT (OpenAI) on Tab 0 shows language/model + Edit Provider link with zero duplicate key/URL forms.
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
@@ -1546,34 +1598,33 @@ func TestSettingsCloudSTTAndLLMOllamaURLVisibility(t *testing.T) {
 
 		tr := &i18n.Translator{}
 		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1200)
-		waitFor(t, tt, "openai cloud stt shows language and configure key link on Tab 0", func() bool {
+		waitFor(t, tt, "openai cloud stt shows language and edit provider link on Tab 0", func() bool {
 			return tt.HasText("自动多语言 / 中英混说（推荐）") &&
-				tt.HasText("云端语音识别密钥") && tt.HasText("接口地址（可选）") &&
-				tt.HasText("测试连接")
+				tt.HasText("凭据由「API 供应商」统一管理") &&
+				tt.HasText("编辑该供应商 ›") &&
+				!tt.HasText("云端语音识别密钥")
 		})
-		if tt.HasText("使用自建 / 代理接口地址（高级）") {
-			t.Fatalf("expected redundant custom-endpoint switch to be removed")
-		}
 		assertNoReactiveBugs(t, tt)
 	}
 
-	// LLM Ollama preset on Tab 1 reveals Base URL & local hint.
+	// API Providers tab (Tab 2) manages Base URL and optional local key centrally for Ollama.
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
-		ctrl.snap.Settings.AutoPolish = true
-		ctrl.snap.Settings.LLM = domain.LLMConfig{
-			Provider: "ollama",
-			BaseURL:  "http://127.0.0.1:11434/v1",
-			Model:    "llama3.2",
+		ctrl.snap.Settings.Providers = []domain.ProviderProfile{
+			{
+				ID: "ollama", PluginID: "ollama", Name: "Ollama",
+				Protocol: domain.ProtocolOpenAICompatible, BaseURL: "http://127.0.0.1:11434/v1",
+				CredentialKey: "provider.ollama.api_key", Capabilities: []string{"llm"},
+				Enabled: true, RequiresAPIKey: false, DefaultLLMModel: "llama3.2",
+			},
 		}
 		tr := &i18n.Translator{}
 		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1200)
-		if err := tt.Click("AI 润色与模型"); err != nil {
-			t.Fatal(err)
-		}
-		waitFor(t, tt, "ollama shows base url and local key hint", func() bool {
-			return tt.HasText("接口地址（Base URL）") && tt.HasText("本地 Ollama 通常无需填写 API 密钥")
+		syncClick(t, tt, "API 供应商")
+		syncClick(t, tt, "编辑 Ollama")
+		waitFor(t, tt, "ollama shows base url and optional key in API Providers tab", func() bool {
+			return tt.HasText("接口地址") && tt.HasText("免密钥")
 		})
 		assertNoReactiveBugs(t, tt)
 	}
@@ -1784,7 +1835,7 @@ func TestPhoneMicSmartCollapseRotateAndNoID(t *testing.T) {
 		opts := newTestOptions(ctrl, PageHome, &copied)
 		opts.PhoneMic = phone
 
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 820)
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 1180)
 		// With local mic present and phone Waiting (not yet Connected), card defaults to collapsed single-row.
 		waitFor(t, tt, "collapsed waiting card visible", func() bool {
 			return tt.HasText("局域网手机麦") &&
@@ -1906,7 +1957,7 @@ func TestPhoneMicSmartCollapseRotateAndNoID(t *testing.T) {
 		opts := newTestOptions(ctrl, PageHome, nil)
 		opts.PhoneMic = phone
 
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 820)
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 1180)
 		waitFor(t, tt, "waiting QR auto-expanded without local mic", func() bool {
 			return tt.HasText("复制链接") &&
 				tt.HasText("安全与高级") && !tt.HasText("重置连接 ID") &&
@@ -1947,16 +1998,16 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 860, 580)
 		advanceOnboardingSplash(t, tt)
 		savePNG("intro-access.png", tt)
-		syncClick(t, tt, "开始试说")
+		syncClick(t, tt, "下一步")
+		tt.Frame()
+		savePNG("intro-local.png", tt)
+		syncClick(t, tt, "下一步：试说一句")
 		tt.Frame()
 		savePNG("intro-trial.png", tt)
-		syncClick(t, tt, "跳过试说")
-		waitFor(t, tt, "agent choices", func() bool { return tt.HasText("Codex") })
-		savePNG("intro-agents.png", tt)
 		assertNoReactiveBugs(t, tt)
 	}
 
-	// 1. Minimal Home with 3-item Sidebar & 4-cell Current Configuration Card (Light, Chinese)
+	// 1. Minimal Home with 6-item Sidebar & 2x2 Readiness Card (Light, Chinese)
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
@@ -1986,16 +2037,16 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		})
 		opts := newTestOptions(ctrl, PageHome, nil)
 		opts.PhoneMic = phone
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 820)
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 1180)
 		waitFor(t, tt, "home minimal light", func() bool {
-			return tt.HasText("当前配置") && tt.HasText("局域网直连 · 音频不出内网") && tt.HasText("词库与场景")
+			return tt.HasText("本机能力状态") && tt.HasText("局域网直连 · 音频不出内网") && tt.HasText("词库与场景")
 		})
 		tt.Advance(150 * time.Millisecond)
 		savePNG("main-home-minimal-light.png", tt)
 		assertNoReactiveBugs(t, tt)
 	}
 
-	// 2. Minimal Settings Tab 1: Speech Recognition (Default Tab, Light, Chinese)
+	// 2. Minimal Settings Tab 0: Capabilities (Light, Chinese)
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
@@ -2012,16 +2063,13 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		assertNoReactiveBugs(t, tt)
 	}
 
-	// 3. Minimal Settings Tab 2: AI Config (Light, Chinese)
+	// 3. Minimal Settings Tab 0: AI Polish card via PagePolish alias (Light, Chinese)
 	{
 		ctrl := newFakeController(true)
 		ctrl.snap.Settings.Language = domain.LanguageChinese
 		ctrl.snap.Settings.Theme = domain.ThemeLight
 		ctrl.snap.Settings.AutoPolish = true
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 900)
-		if err := tt.Click("AI 润色与模型"); err != nil {
-			t.Fatal(err)
-		}
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PagePolish, nil)), 1040, 1200)
 		waitFor(t, tt, "settings ai config minimal", func() bool {
 			return tt.HasText("开启 AI 润色") && tt.HasText("AI 服务")
 		})
@@ -2101,7 +2149,7 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		})
 		opts := newTestOptions(ctrl, PageHome, nil)
 		opts.PhoneMic = phone
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 820)
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 1180)
 		waitFor(t, tt, "home phonemic connected light", func() bool {
 			return tt.HasText("本机：elm.local · 192.168.1.10") &&
 				tt.HasText("对端 IP 192.168.1.42") &&
@@ -2193,7 +2241,7 @@ func TestVisualReviewScreenshots(t *testing.T) {
 		ctrl.snap.Settings.STT.Language = ""
 		tt := mygoui.NewTesterWith(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 900, mygoui.TesterOptions{Dark: true})
 		waitFor(t, tt, "settings cloud stt auto multilingual", func() bool {
-			return tt.HasText("自动多语言 / 中英混说（推荐）") && tt.HasText("云端语音识别密钥")
+			return tt.HasText("自动多语言 / 中英混说（推荐）") && tt.HasText("编辑该供应商 ›")
 		})
 		tt.Advance(120 * time.Millisecond)
 		savePNG("main-settings-stt-cloud-dark.png", tt)
@@ -2306,10 +2354,7 @@ func TestSettingsCachedModelPlaceholder(t *testing.T) {
 	ctrl.snap.Settings.AutoPolish = true
 	ctrl.snap.Settings.LLM = cachedCfg
 
-	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PageSettings, nil)), 1040, 1000)
-	if err := tt.Click("AI 润色与模型"); err != nil {
-		t.Fatal(err)
-	}
+	tt := mygoui.NewTester(NewMainView(ctrl, tr, newTestOptions(ctrl, PagePolish, nil)), 1040, 1280)
 	waitFor(t, tt, "settings ai config tab ready", func() bool {
 		return tt.HasText("LLM 模型") && tt.HasText("获取可用模型")
 	})
@@ -2321,10 +2366,7 @@ func TestSettingsCachedModelPlaceholder(t *testing.T) {
 	ctrlEmpty.snap.Settings.AutoPolish = true
 	ctrlEmpty.snap.Settings.LLM = emptyCfg
 
-	ttEmpty := mygoui.NewTester(NewMainView(ctrlEmpty, tr, newTestOptions(ctrlEmpty, PageSettings, nil)), 1040, 1000)
-	if err := ttEmpty.Click("AI 润色与模型"); err != nil {
-		t.Fatal(err)
-	}
+	ttEmpty := mygoui.NewTester(NewMainView(ctrlEmpty, tr, newTestOptions(ctrlEmpty, PagePolish, nil)), 1040, 1280)
 	waitFor(t, ttEmpty, "settings ai config tab empty ready", func() bool {
 		return ttEmpty.HasText("LLM 模型") && ttEmpty.HasText("获取可用模型")
 	})
@@ -2487,7 +2529,7 @@ func TestVersionDisplayInMainSidebarAndSettings(t *testing.T) {
 		t.Fatal(tester.Texts())
 	}
 	syncClick(t, tester, "Shortcuts & System")
-	syncClick(t, tester, "Sync & About")
+	syncClick(t, tester, "Sync & Devices")
 	if strings.Count(strings.Join(tester.Texts(), " "), "v0.2.5") != 1 || !tester.HasText("Check for Updates") {
 		t.Fatal(tester.Texts())
 	}
@@ -2510,7 +2552,7 @@ func TestReadySettingsAfterBannerDismissal(t *testing.T) {
 	if err := tester.Click("Shortcuts & System"); err != nil {
 		t.Fatal(err)
 	}
-	syncClick(t, tester, "Sync & About")
+	syncClick(t, tester, "Sync & Devices")
 	if !tester.HasText("Restart to Update") || !tester.HasText("Update v0.2.6 has been downloaded.") {
 		t.Fatal(tester.Texts())
 	}
@@ -2534,7 +2576,7 @@ func TestSmallUsageTotals(t *testing.T) {
 
 func TestWritingOptionsAndAppScene(t *testing.T) {
 	ctrl := newFakeController(true)
-	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PagePolish, nil)), 1060, 980)
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, newTestOptions(ctrl, PagePolish, nil)), 1060, 1400)
 	syncClick(t, tt, "Advanced Settings")
 	syncClick(t, tt, "Custom polish instructions")
 	tt.Type("Keep acronyms")

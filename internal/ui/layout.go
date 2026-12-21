@@ -131,15 +131,16 @@ func renderWorkspace(s *appState) {
 	titleBar := c.TitleBar()
 
 	mygoui.DynamicOn(s.lang.Get, func(lang domain.Language) {
-		sbSelected := mygoui.NewSignal(string(s.page.Peek()))
+		sbSelected := mygoui.NewSignal(string(canonicalSidebarPage(s.page.Peek())))
 		mygoui.Watch(s.page.Get, func(p, _ Page) {
-			if sbSelected.Peek() != string(p) {
-				sbSelected.Set(string(p))
+			cp := string(canonicalSidebarPage(p))
+			if sbSelected.Peek() != cp {
+				sbSelected.Set(cp)
 			}
 		})
 		mygoui.Watch(sbSelected.Get, func(v, _ string) {
 			p := Page(v)
-			if p != "" && s.page.Peek() != p {
+			if p != "" && canonicalSidebarPage(s.page.Peek()) != p {
 				s.page.Set(p)
 			}
 		})
@@ -182,12 +183,12 @@ func renderWorkspace(s *appState) {
 						item(PageHistory, icons.history)
 					})
 					divider := func() {
-						mygoui.Box().Style(style.Margin(8, 6), style.Height(1), style.Background(currentTokens().TextMuted.Alpha(.21)))
+						mygoui.Box().Style(style.Margin(8, 6), style.Height(1), style.Background(style.LightDark(lightTokens.TextMuted.Alpha(.21), darkTokens.TextMuted.Alpha(.21))))
 					}
 					divider()
 					renderAgentItem(s, item(PageAgent, icons.sparkle))
 					divider()
-					mygoui.SidebarSection(t(s.tr, lang, "nav.personal"), nil, func() { item(PageScenes, icons.scenes); item(PagePolish, icons.sparkle) })
+					mygoui.SidebarSection(t(s.tr, lang, "nav.personal"), nil, func() { item(PageScenes, icons.scenes) })
 					mygoui.SidebarSection(t(s.tr, lang, "nav.config"), nil, func() { item(PageSettings, icons.mic); item(PageSystem, icons.settings) })
 				}).Label(t(s.tr, lang, "nav.mainNavigation")).Style(
 					style.Grow(1),
@@ -279,10 +280,26 @@ func renderWorkspace(s *appState) {
 				renderSavePill(s, lang)
 			})
 		})
+		renderAddProviderDialog(s, lang)
 	})
 }
 
+func canonicalSidebarPage(p Page) Page {
+	if p == PagePolish {
+		return PageSettings
+	}
+	return p
+}
+
 func pageTitleFor(tr *i18n.Translator, lang domain.Language, p Page) string {
-	key := map[Page]string{PageHome: "nav.home", PageHistory: "nav.history", PageScenes: "nav.words", PagePolish: "nav.polish", PageSettings: "nav.sound", PageSystem: "nav.system", PageAgent: "nav.agent"}[p]
+	key := map[Page]string{
+		PageHome:     "nav.home",
+		PageHistory:  "nav.history",
+		PageScenes:   "nav.words",
+		PagePolish:   "nav.configCenter",
+		PageSettings: "nav.configCenter",
+		PageSystem:   "nav.system",
+		PageAgent:    "nav.agent",
+	}[p]
 	return t(tr, lang, key)
 }

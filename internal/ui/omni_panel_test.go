@@ -330,6 +330,9 @@ func TestSettingsOmniCalloutInstallProgressCancelAndSwitch(t *testing.T) {
 	if err := tt.Click("切换"); err != nil {
 		t.Fatal(err)
 	}
+	if err := tt.Click("本地与引擎"); err != nil {
+		t.Fatal(err)
+	}
 
 	// 2. Uninstalled state shows local model callout, "已选" (never "使用中"), explicit "使用" buttons, and all 4 model rows.
 	waitFor(t, tt, "omni uninstalled panel with reused local model", func() bool {
@@ -410,6 +413,7 @@ func TestSettingsOmniCircuitBreakerRecovery(t *testing.T) {
 	opts.Omni = omni
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 960)
 	tt.SetDark(false)
+	syncClick(t, tt, "本地与引擎")
 
 	waitFor(t, tt, "circuit breaker warning shown", func() bool {
 		return tt.HasText("● 已暂停") &&
@@ -477,8 +481,9 @@ func TestOmniUIScreenshots(t *testing.T) {
 		opts.Omni = omni
 		tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 980)
 		tt.SetDark(dark)
-		// Scroll down so the Speech-to-Text + sglang-omni card fills the frame.
-		tt.Scroll(mygoui.Point{X: 600, Y: 480}, 0, 900)
+		syncClick(t, tt, "本地与引擎")
+		// Scroll down so the sglang-omni card fills the frame.
+		tt.Scroll(mygoui.Point{X: 600, Y: 480}, 0, 200)
 		return tt
 	}
 

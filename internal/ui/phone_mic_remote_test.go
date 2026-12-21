@@ -29,7 +29,7 @@ func TestPhoneMicRemoteToggleAndAccessibilityPrompt(t *testing.T) {
 		opts.PhoneMic = phone
 
 		tr := &i18n.Translator{}
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 820)
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 1180)
 		if tt.HasText("Permission setup") {
 			t.Fatal(tt.Texts())
 		}
@@ -95,8 +95,8 @@ func TestPhoneMicRemoteToggleAndAccessibilityPrompt(t *testing.T) {
 				!tt.HasText("打开权限设置")
 		})
 
-		// Navigating to Settings should show clean state (no false unsaved changes badge).
-		if err := tt.Click("声音与识别"); err != nil {
+		// Navigating to Setup should show clean state (no false unsaved changes badge).
+		if err := tt.Click("配置中心"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "settings page is clean after immediate remote toggles", func() bool {
@@ -126,7 +126,7 @@ func TestPhoneMicRemoteToggleAndAccessibilityPrompt(t *testing.T) {
 		opts.PhoneMic = phone
 
 		tr := &i18n.Translator{}
-		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 820)
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 1180)
 		if tt.HasText("Permission setup") {
 			t.Fatal(tt.Texts())
 		}
@@ -207,10 +207,7 @@ func TestPhoneMicRemoteToggleAndAccessibilityPrompt(t *testing.T) {
 		tr := &i18n.Translator{}
 		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 1500)
 
-		// Make an unsaved edit in AI Polish settings.
-		if err := tt.Click("AI 润色与模型"); err != nil {
-			t.Fatal(err)
-		}
+		// Make an unsaved edit in AI Polish settings on Setup Tab 0.
 		waitFor(t, tt, "AI polish switch visible", func() bool {
 			return tt.HasText("开启 AI 润色")
 		})
@@ -242,8 +239,8 @@ func TestPhoneMicRemoteToggleAndAccessibilityPrompt(t *testing.T) {
 			return snap.Settings.DisablePhoneRemote && snap.Settings.AutoPolish
 		})
 
-		// Returning to Settings still preserves dirty state and unsaved AutoPolish draft.
-		if err := tt.Click("AI 润色与模型"); err != nil {
+		// Returning to Setup still preserves dirty state and unsaved AutoPolish draft.
+		if err := tt.Click("配置中心"); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, tt, "unsaved changes preserved in settings", func() bool {

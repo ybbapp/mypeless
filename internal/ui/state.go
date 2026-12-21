@@ -441,6 +441,18 @@ type appState struct {
 	sttKeyDraft      *mygoui.Signal[string]
 	llmKeyDraft      *mygoui.Signal[string]
 
+	configTab                *mygoui.Signal[int]
+	expandProviderID         *mygoui.Signal[string]
+	addProviderOpen          *mygoui.Signal[bool]
+	addProviderPresetID      *mygoui.Signal[string]
+	providersRev             *mygoui.Signal[int]
+	depGaps                  *mygoui.Signal[[]domain.LocalDepGap]
+	depGapsDismissed         *mygoui.Signal[bool]
+	peerConfigs              *mygoui.Signal[[]domain.PeerConfigSummary]
+	peerDiscoveryLoaded      *mygoui.Signal[bool]
+	peerDismissed            *mygoui.Signal[bool]
+	migrationNoticeDismissed *mygoui.Signal[bool]
+
 	updateSnap      *mygoui.Signal[updater.UpdateSnapshot]
 	updateDismissed *mygoui.Signal[string]
 
@@ -461,8 +473,12 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 	}
 
 	startPage := opts.InitialPage
+	startSoundTarget := ""
 	if startPage == "" {
 		startPage = PageHome
+	} else if startPage == PagePolish {
+		startPage = PageSettings
+		startSoundTarget = "polish"
 	}
 
 	if opts.Trial == nil {
@@ -488,6 +504,7 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 		initialUpdate = opts.Updater.Snapshot()
 	}
 
+	_, hasPeerSync := peerSync(ctrl)
 	s := &appState{
 		ctrl:          ctrl,
 		tr:            tr,
@@ -509,10 +526,22 @@ func newAppState(ctrl domain.Controller, tr *i18n.Translator, opts MainViewOptio
 			b.Capsule.Duration = b.Capsule.Duration.Round(time.Second)
 			return reflect.DeepEqual(a, b)
 		}),
-		levels:              mygoui.NewSignalFunc(initial.Capsule.Levels, slices.Equal[[]float32]),
-		page:                mygoui.NewSignal(startPage),
-		settingsTab:         mygoui.NewSignal(0),
-		onboardingStep:      mygoui.NewSignal(0),
+		levels:                   mygoui.NewSignalFunc(initial.Capsule.Levels, slices.Equal[[]float32]),
+		page:                     mygoui.NewSignal(startPage),
+		soundTarget:              startSoundTarget,
+		settingsTab:              mygoui.NewSignal(0),
+		configTab:                mygoui.NewSignal(0),
+		expandProviderID:         mygoui.NewSignal(""),
+		addProviderOpen:          mygoui.NewSignal(false),
+		addProviderPresetID:      mygoui.NewSignal(""),
+		providersRev:             mygoui.NewSignal(0),
+		depGaps:                  mygoui.NewSignalFunc([]domain.LocalDepGap(nil), nil),
+		depGapsDismissed:         mygoui.NewSignal(false),
+		peerConfigs:              mygoui.NewSignalFunc([]domain.PeerConfigSummary(nil), nil),
+		peerDiscoveryLoaded:      mygoui.NewSignal(!hasPeerSync),
+		peerDismissed:            mygoui.NewSignal(false),
+		migrationNoticeDismissed: mygoui.NewSignal(false),
+		onboardingStep:           mygoui.NewSignal(0),
 		shortcutHealthy:     mygoui.NewSignal(false),
 		permStatus:          mygoui.NewSignal(initial.Permissions),
 		permGuideOpen:       mygoui.NewSignal(false),
@@ -594,7 +623,14 @@ func (s *appState) mount() {
 			s.refreshPermissions()
 		}
 	})
-	watchChange(s.page.Get, func(Page) { s.clearSecretDrafts() })
+	watchChange(s.page.Get, func(p Page) {
+		s.clearSecretDrafts()
+		if p == PagePolish {
+			s.configTab.Set(0)
+			s.soundTarget = "polish"
+			s.page.Set(PageSettings)
+		}
+	})
 	watchChange(s.settingsDirty.Get, func(dirty bool) {
 		if dirty {
 			s.dirtyPage = s.page.Peek()
@@ -625,6 +661,10 @@ func (s *appState) mount() {
 					}
 					s.page.Set(PageAgent)
 					s.agentTab.Set(tab)
+					return
+				}
+				if p == PagePolish {
+					s.openConfigCenter(0, "polish")
 					return
 				}
 				s.page.Set(p)
@@ -710,6 +750,10 @@ func (s *appState) mount() {
 	s.refreshPermissions()
 	s.refreshAudioDevices()
 	s.pollPermissions()
+	s.refreshDepGaps()
+	if !s.snap.Peek().Settings.OnboardingComplete {
+		s.refreshPeerConfigs()
+	}
 }
 
 func (s *appState) post(fn func()) {
@@ -1332,12 +1376,113 @@ func (s *appState) openSystem(tab int) {
 	s.page.Set(PageSystem)
 }
 
-func (s *appState) openSound(target string) {
+func (s *appState) openConfigCenter(tab int, target string) {
 	s.soundTarget = target
+	s.configTab.Set(tab)
 	s.page.Set(PageSettings)
 }
 
+func (s *appState) openProviderEdit(providerID string) {
+	s.expandProviderID.Set(providerID)
+	s.configTab.Set(2)
+	s.page.Set(PageSettings)
+}
+
+func (s *appState) openAddProviderDialog(presetID string) {
+	s.addProviderPresetID.Set(presetID)
+	s.addProviderOpen.Set(true)
+}
+
+func (s *appState) openSound(target string) {
+	s.openConfigCenter(0, target)
+}
+
 func (s *appState) openMicSettings() { s.openSound("mic") }
+
+func (s *appState) listProviders() []domain.ProviderProfile {
+	_ = s.providersRev.Get()
+	snap := s.snap.Get()
+	if len(snap.Settings.Providers) > 0 {
+		return domain.CloneProviders(snap.Settings.Providers)
+	}
+	if s.ctrl != nil {
+		if list := s.ctrl.ListProviders(); len(list) > 0 {
+			return domain.CloneProviders(list)
+		}
+	}
+	return nil
+}
+
+func (s *appState) peekProviders() []domain.ProviderProfile {
+	snap := s.snap.Peek()
+	if len(snap.Settings.Providers) > 0 {
+		return domain.CloneProviders(snap.Settings.Providers)
+	}
+	if s.ctrl != nil {
+		if list := s.ctrl.ListProviders(); len(list) > 0 {
+			return domain.CloneProviders(list)
+		}
+	}
+	return nil
+}
+
+func (s *appState) providerPlugins() ([]domain.ProviderPluginManifest, error) {
+	if s.ctrl != nil {
+		list, err := s.ctrl.ProviderPlugins()
+		if len(list) > 0 || err != nil {
+			return list, err
+		}
+	}
+	return domain.BuiltinProviderPlugins(), nil
+}
+
+func (s *appState) refreshDepGaps() {
+	ps, ok := peerSync(s.ctrl)
+	if !ok {
+		return
+	}
+	s.runAsync(func() {
+		gaps := ps.DetectLocalDepGaps(s.ctx)
+		s.post(func() {
+			s.depGaps.Set(gaps)
+			if len(gaps) == 0 {
+				s.depGapsDismissed.Set(false)
+			}
+		})
+	})
+}
+
+func (s *appState) refreshPeerConfigs() {
+	ps, ok := peerSync(s.ctrl)
+	if !ok {
+		return
+	}
+	s.runAsync(func() {
+		ctx, cancel := context.WithTimeout(s.ctx, 8*time.Second)
+		defer cancel()
+		peers, err := ps.DiscoverPeerConfigs(ctx)
+		s.post(func() {
+			if err == nil {
+				s.peerConfigs.Set(peers)
+			}
+			s.peerDiscoveryLoaded.Set(true)
+		})
+	})
+}
+
+func (s *appState) dismissMigrationNotice() {
+	s.migrationNoticeDismissed.Set(true)
+	next := s.snap.Peek().Settings
+	if strings.TrimSpace(next.MigrationNotice) == "" {
+		return
+	}
+	next.MigrationNotice = ""
+	s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+		c.MigrationNotice = ""
+		return c
+	})
+	s.updateSettings(next, nil)
+}
 
 func (s *appState) setLanguage(lang domain.Language) {
 	s.settingsDraft.Update(func(cfg domain.Settings) domain.Settings {
