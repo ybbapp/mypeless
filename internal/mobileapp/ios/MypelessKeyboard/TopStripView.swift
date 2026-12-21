@@ -12,6 +12,7 @@ final class TopStripView: UIView {
         case association
         case englishSuggestions
         case clipboard
+        case autofill
         case idle
     }
 
@@ -41,6 +42,155 @@ final class TopStripView: UIView {
         }
     }
 
+    private final class CenterCapsuleView: UIView {
+        var onPrimaryTap: (() -> Void)?
+        var onDismissTap: (() -> Void)?
+
+        private let primaryButton = CapsuleSegmentButton(type: .custom)
+        private let iconView = UIImageView()
+        private let titleLabel = UILabel()
+        private let divider = UIView()
+        private let closeButton = CapsuleSegmentButton(type: .custom)
+        private let closeIconView = UIImageView()
+
+        private var symbolName = ""
+        private var fullTitle = ""
+        private var compactTitle = ""
+        private var lastCompact: Bool?
+        private var lastSymbolName = ""
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isHidden = true
+            clipsToBounds = true
+            backgroundColor = Palette.surface
+            layer.cornerRadius = 16
+            layer.cornerCurve = .continuous
+            layer.borderWidth = 0.5
+            layer.borderColor = Palette.border.resolvedColor(with: traitCollection).cgColor
+
+            primaryButton.backgroundColor = .clear
+            primaryButton.accessibilityTraits = .button
+            primaryButton.addAction(UIAction { [weak self] _ in self?.onPrimaryTap?() }, for: .touchUpInside)
+            addSubview(primaryButton)
+
+            iconView.contentMode = .scaleAspectFit
+            iconView.isUserInteractionEnabled = false
+            primaryButton.addSubview(iconView)
+
+            titleLabel.font = .systemFont(ofSize: 13, weight: .medium)
+            titleLabel.textColor = Palette.primary
+            titleLabel.lineBreakMode = .byTruncatingTail
+            titleLabel.isUserInteractionEnabled = false
+            primaryButton.addSubview(titleLabel)
+
+            divider.backgroundColor = Palette.divider
+            divider.isUserInteractionEnabled = false
+            addSubview(divider)
+
+            closeButton.backgroundColor = .clear
+            closeButton.accessibilityTraits = .button
+            closeButton.addAction(UIAction { [weak self] _ in self?.onDismissTap?() }, for: .touchUpInside)
+            addSubview(closeButton)
+
+            closeIconView.tintColor = Palette.secondary
+            closeIconView.contentMode = .center
+            closeIconView.isUserInteractionEnabled = false
+            closeButton.addSubview(closeIconView)
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        func configure(symbolName: String,
+                       iconTint: UIColor,
+                       fullTitle: String,
+                       compactTitle: String,
+                       accessibilityLabel: String,
+                       closeAccessibilityLabel: String) {
+            self.symbolName = symbolName
+            self.fullTitle = fullTitle
+            self.compactTitle = compactTitle
+            iconView.tintColor = iconTint
+            primaryButton.accessibilityLabel = accessibilityLabel
+            closeButton.accessibilityLabel = closeAccessibilityLabel
+            lastSymbolName = ""
+            setNeedsLayout()
+        }
+
+        func clear() {
+            symbolName = ""
+            fullTitle = ""
+            compactTitle = ""
+            titleLabel.text = nil
+            primaryButton.accessibilityLabel = nil
+            isHidden = true
+        }
+
+        override func traitCollectionDidChange(_ previous: UITraitCollection?) {
+            super.traitCollectionDidChange(previous)
+            if traitCollection.hasDifferentColorAppearance(comparedTo: previous) {
+                layer.borderColor = Palette.border.resolvedColor(with: traitCollection).cgColor
+            }
+        }
+
+        func layout(leftBound: CGFloat, rightBound: CGFloat, stripHeight: CGFloat, hairline: CGFloat) {
+            let maxW = max(0, rightBound - leftBound)
+            guard maxW >= 84, !fullTitle.isEmpty else {
+                frame = .zero
+                return
+            }
+
+            let compact = stripHeight < 40
+            if lastCompact != compact || lastSymbolName != symbolName {
+                lastCompact = compact
+                lastSymbolName = symbolName
+                titleLabel.font = .systemFont(ofSize: compact ? 12 : 13, weight: .medium)
+                let iconCfg = UIImage.SymbolConfiguration(pointSize: compact ? 11.5 : 12.5, weight: .medium)
+                iconView.image = UIImage(systemName: symbolName, withConfiguration: iconCfg)
+                let closeCfg = UIImage.SymbolConfiguration(pointSize: compact ? 10 : 10.5, weight: .semibold)
+                closeIconView.image = UIImage(systemName: "xmark", withConfiguration: closeCfg)
+            }
+
+            let capH: CGFloat = min(32, stripHeight - 6)
+            let capY = (stripHeight - capH) / 2
+            let closeW: CGFloat = compact ? 28 : 30
+            let leadPad: CGFloat = compact ? 10 : 11
+            let iconSize: CGFloat = compact ? 13 : 14
+            let iconGap: CGFloat = 5
+            let trailPad: CGFloat = compact ? 8 : 9
+            let chromeW = leadPad + iconSize + iconGap + trailPad + hairline + closeW
+
+            let font = titleLabel.font as Any
+            let fullTextW = ceil((fullTitle as NSString).size(withAttributes: [.font: font]).width)
+            let useCompactCopy = compact || (chromeW + fullTextW > maxW)
+            let shownTitle = (useCompactCopy && !compactTitle.isEmpty) ? compactTitle : fullTitle
+            if titleLabel.text != shownTitle {
+                titleLabel.text = shownTitle
+            }
+
+            let shownTextW = shownTitle == fullTitle
+                ? fullTextW
+                : ceil((shownTitle as NSString).size(withAttributes: [.font: font]).width)
+            let naturalW = chromeW + shownTextW
+            let desiredW = min(maxW, max(min(maxW, 100), naturalW))
+            let capX = leftBound + max(0, (maxW - desiredW) / 2)
+
+            frame = CGRect(x: capX, y: capY, width: desiredW, height: capH)
+            layer.cornerRadius = capH / 2
+
+            let mainW = max(0, desiredW - closeW - hairline)
+            primaryButton.frame = CGRect(x: 0, y: 0, width: mainW, height: capH)
+            iconView.frame = CGRect(x: leadPad, y: (capH - iconSize) / 2, width: iconSize, height: iconSize)
+            let labelX = leadPad + iconSize + iconGap
+            titleLabel.frame = CGRect(x: labelX, y: 0, width: max(0, mainW - labelX - trailPad), height: capH)
+
+            let divH = max(8, capH - 14)
+            divider.frame = CGRect(x: mainW, y: (capH - divH) / 2, width: hairline, height: divH)
+            closeButton.frame = CGRect(x: mainW + hairline, y: 0, width: closeW, height: capH)
+            closeIconView.frame = CGRect(x: -1, y: 0, width: closeW, height: capH)
+        }
+    }
+
     var onToggleDrawer: (() -> Void)?
     var onStartVoice: (() -> Void)?
     var onPolish: (() -> Void)?
@@ -48,6 +198,8 @@ final class TopStripView: UIView {
     var onToggleVoiceHosts: (() -> Void)?
     var onPasteClipboard: (() -> Void)?
     var onDismissClipboard: (() -> Void)?
+    var onSwitchForAutofill: (() -> Void)?
+    var onDismissAutofill: (() -> Void)?
     var onReturnFromSuggestions: (() -> Void)?
 
     let candidateBar = CandidateBar()
@@ -65,16 +217,11 @@ final class TopStripView: UIView {
     private let polishButton = UIButton(type: .system)
     private let voiceButton = UIButton(type: .system)
 
-    // Clipboard capsule container (sits centered inside idleContainer)
-    private let clipContainer = UIView()
-    private let clipPasteButton = CapsuleSegmentButton(type: .custom)
-    private let clipIconView = UIImageView()
-    private let clipTitleLabel = UILabel()
-    private let clipDivider = UIView()
-    private let clipCloseButton = CapsuleSegmentButton(type: .custom)
-    private let clipCloseIconView = UIImageView()
+    // Center capsules (sit centered inside idleContainer, mutually exclusive)
+    private let clipCapsule = CenterCapsuleView()
+    private let autofillCapsule = CenterCapsuleView()
     private var clipDisplay: ClipboardDisplay = .none
-    private var clipLastCompact: Bool?
+    private var autofillPrompt: InputFieldProfile.AutofillPrompt?
 
     // English suggestions wrapper (adds left [⊞] button)
     private let englishContainer = UIView()
@@ -160,50 +307,15 @@ final class TopStripView: UIView {
         voiceButton.addAction(UIAction { [weak self] _ in self?.onStartVoice?() }, for: .touchUpInside)
         idleContainer.addSubview(voiceButton)
 
-        // Clipboard capsule area (pure native UIButton capsule, never UIPasteControl)
-        clipContainer.isHidden = true
-        clipContainer.clipsToBounds = true
-        clipContainer.backgroundColor = Palette.surface
-        clipContainer.layer.cornerRadius = 16
-        clipContainer.layer.cornerCurve = .continuous
-        clipContainer.layer.borderWidth = 0.5
-        clipContainer.layer.borderColor = Palette.border.resolvedColor(with: traitCollection).cgColor
-        idleContainer.addSubview(clipContainer)
+        // Clipboard capsule (pure native UIButton capsule, never UIPasteControl)
+        clipCapsule.onPrimaryTap = { [weak self] in self?.onPasteClipboard?() }
+        clipCapsule.onDismissTap = { [weak self] in self?.onDismissClipboard?() }
+        idleContainer.addSubview(clipCapsule)
 
-        clipPasteButton.backgroundColor = .clear
-        clipPasteButton.accessibilityTraits = .button
-        clipPasteButton.addAction(UIAction { [weak self] _ in self?.onPasteClipboard?() }, for: .touchUpInside)
-        clipContainer.addSubview(clipPasteButton)
-
-        let clipIconCfg = UIImage.SymbolConfiguration(pointSize: 12.5, weight: .medium)
-        clipIconView.image = UIImage(systemName: "doc.on.clipboard", withConfiguration: clipIconCfg)
-        clipIconView.tintColor = Palette.secondary
-        clipIconView.contentMode = .scaleAspectFit
-        clipIconView.isUserInteractionEnabled = false
-        clipPasteButton.addSubview(clipIconView)
-
-        clipTitleLabel.font = .systemFont(ofSize: 13, weight: .medium)
-        clipTitleLabel.textColor = Palette.primary
-        clipTitleLabel.lineBreakMode = .byTruncatingTail
-        clipTitleLabel.isUserInteractionEnabled = false
-        clipPasteButton.addSubview(clipTitleLabel)
-
-        clipDivider.backgroundColor = Palette.divider
-        clipDivider.isUserInteractionEnabled = false
-        clipContainer.addSubview(clipDivider)
-
-        clipCloseButton.backgroundColor = .clear
-        clipCloseButton.accessibilityLabel = "忽略剪贴板提示"
-        clipCloseButton.accessibilityTraits = .button
-        clipCloseButton.addAction(UIAction { [weak self] _ in self?.onDismissClipboard?() }, for: .touchUpInside)
-        clipContainer.addSubview(clipCloseButton)
-
-        let closeCfg = UIImage.SymbolConfiguration(pointSize: 10.5, weight: .semibold)
-        clipCloseIconView.image = UIImage(systemName: "xmark", withConfiguration: closeCfg)
-        clipCloseIconView.tintColor = Palette.secondary
-        clipCloseIconView.contentMode = .center
-        clipCloseIconView.isUserInteractionEnabled = false
-        clipCloseButton.addSubview(clipCloseIconView)
+        // Autofill quick-switch capsule (same Slate capsule visual language)
+        autofillCapsule.onPrimaryTap = { [weak self] in self?.onSwitchForAutofill?() }
+        autofillCapsule.onDismissTap = { [weak self] in self?.onDismissAutofill?() }
+        idleContainer.addSubview(autofillCapsule)
     }
 
     private func setupEnglishContainer() {
@@ -307,17 +419,47 @@ final class TopStripView: UIView {
         clipDisplay = display
         switch display {
         case .none:
-            clipTitleLabel.text = nil
-            clipPasteButton.accessibilityLabel = nil
-            clipContainer.isHidden = true
+            clipCapsule.clear()
         case .hint(let label):
-            clipTitleLabel.text = label
-            clipPasteButton.accessibilityLabel = label
-            clipContainer.isHidden = mode != .clipboard
+            clipCapsule.configure(
+                symbolName: "doc.on.clipboard",
+                iconTint: Palette.secondary,
+                fullTitle: label,
+                compactTitle: label,
+                accessibilityLabel: label,
+                closeAccessibilityLabel: "忽略剪贴板提示"
+            )
+            clipCapsule.isHidden = mode != .clipboard
         case .preview(let snippet):
-            clipTitleLabel.text = "粘贴“\(snippet)”"
-            clipPasteButton.accessibilityLabel = "粘贴：" + snippet
-            clipContainer.isHidden = mode != .clipboard
+            let title = "粘贴“\(snippet)”"
+            clipCapsule.configure(
+                symbolName: "doc.on.clipboard",
+                iconTint: Palette.secondary,
+                fullTitle: title,
+                compactTitle: title,
+                accessibilityLabel: "粘贴：" + snippet,
+                closeAccessibilityLabel: "忽略剪贴板提示"
+            )
+            clipCapsule.isHidden = mode != .clipboard
+        }
+        setNeedsLayout()
+    }
+
+    func setAutofill(_ prompt: InputFieldProfile.AutofillPrompt?) {
+        guard autofillPrompt != prompt else { return }
+        autofillPrompt = prompt
+        if let prompt {
+            autofillCapsule.configure(
+                symbolName: prompt.symbolName,
+                iconTint: Palette.adaptive(0x4f46e5, 0x818cf8),
+                fullTitle: prompt.fullTitle,
+                compactTitle: prompt.compactTitle,
+                accessibilityLabel: prompt.accessibilityLabel,
+                closeAccessibilityLabel: "忽略自动填充提示"
+            )
+            autofillCapsule.isHidden = mode != .autofill
+        } else {
+            autofillCapsule.clear()
         }
         setNeedsLayout()
     }
@@ -343,7 +485,7 @@ final class TopStripView: UIView {
         let showVoice = next == .voice
         let showCandidate = next == .composing || next == .candidateExpanded || next == .association
         let showEnglish = next == .englishSuggestions
-        let showIdle = next == .idle || next == .clipboard
+        let showIdle = next == .idle || next == .clipboard || next == .autofill
 
         let targets: [(UIView, Bool)] = [
             (trackpadLabel, showTrackpad),
@@ -358,7 +500,8 @@ final class TopStripView: UIView {
             return
         }
         isHidden = false
-        clipContainer.isHidden = next != .clipboard || clipDisplay == .none
+        clipCapsule.isHidden = next != .clipboard || clipDisplay == .none
+        autofillCapsule.isHidden = next != .autofill || autofillPrompt == nil
 
         if animated && !UIAccessibility.isReduceMotionEnabled {
             for (v, visible) in targets where visible && v.isHidden {
@@ -381,13 +524,6 @@ final class TopStripView: UIView {
             }
         }
         setNeedsLayout()
-    }
-
-    override func traitCollectionDidChange(_ previous: UITraitCollection?) {
-        super.traitCollectionDidChange(previous)
-        if traitCollection.hasDifferentColorAppearance(comparedTo: previous) {
-            clipContainer.layer.borderColor = Palette.border.resolvedColor(with: traitCollection).cgColor
-        }
     }
 
     override func layoutSubviews() {
@@ -419,52 +555,14 @@ final class TopStripView: UIView {
         let polishW: CGFloat = 34
         polishButton.frame = CGRect(x: voiceButton.frame.minX - 6 - polishW, y: btnY, width: polishW, height: btnH)
 
-        // Clipboard capsule centered between drawerButton and right controls
-        if !clipContainer.isHidden {
-            let leftBound = drawerButton.frame.maxX + 8
-            let rightBound = (polishVisible ? polishButton.frame.minX : voiceButton.frame.minX) - 8
-            let maxW = max(0, rightBound - leftBound)
-            if maxW < 84 || clipDisplay == .none {
-                clipContainer.frame = .zero
-            } else {
-                let compact = h < 40
-                if clipLastCompact != compact {
-                    clipLastCompact = compact
-                    clipTitleLabel.font = .systemFont(ofSize: compact ? 12 : 13, weight: .medium)
-                    let iconCfg = UIImage.SymbolConfiguration(pointSize: compact ? 11.5 : 12.5, weight: .medium)
-                    clipIconView.image = UIImage(systemName: "doc.on.clipboard", withConfiguration: iconCfg)
-                    let closeCfg = UIImage.SymbolConfiguration(pointSize: compact ? 10 : 10.5, weight: .semibold)
-                    clipCloseIconView.image = UIImage(systemName: "xmark", withConfiguration: closeCfg)
-                }
-
-                let capH: CGFloat = min(32, h - 6)
-                let capY = (h - capH) / 2
-                let closeW: CGFloat = compact ? 28 : 30
-                let leadPad: CGFloat = compact ? 10 : 11
-                let iconSize: CGFloat = compact ? 13 : 14
-                let iconGap: CGFloat = 5
-                let trailPad: CGFloat = compact ? 8 : 9
-
-                let titleText = clipTitleLabel.text ?? ""
-                let textW = ceil((titleText as NSString).size(withAttributes: [.font: clipTitleLabel.font as Any]).width)
-                let naturalW = leadPad + iconSize + iconGap + textW + trailPad + hairline + closeW
-                let desiredW = min(maxW, max(min(maxW, 104), naturalW))
-                let capX = leftBound + max(0, (maxW - desiredW) / 2)
-
-                clipContainer.frame = CGRect(x: capX, y: capY, width: desiredW, height: capH)
-                clipContainer.layer.cornerRadius = capH / 2
-
-                let pasteW = max(0, desiredW - closeW - hairline)
-                clipPasteButton.frame = CGRect(x: 0, y: 0, width: pasteW, height: capH)
-                clipIconView.frame = CGRect(x: leadPad, y: (capH - iconSize) / 2, width: iconSize, height: iconSize)
-                let labelX = leadPad + iconSize + iconGap
-                clipTitleLabel.frame = CGRect(x: labelX, y: 0, width: max(0, pasteW - labelX - trailPad), height: capH)
-
-                let divH = max(8, capH - 14)
-                clipDivider.frame = CGRect(x: pasteW, y: (capH - divH) / 2, width: hairline, height: divH)
-                clipCloseButton.frame = CGRect(x: pasteW + hairline, y: 0, width: closeW, height: capH)
-                clipCloseIconView.frame = CGRect(x: -1, y: 0, width: closeW, height: capH)
-            }
+        // Center capsules (clipboard or autofill) between drawerButton and right controls
+        let leftBound = drawerButton.frame.maxX + 8
+        let rightBound = (polishVisible ? polishButton.frame.minX : voiceButton.frame.minX) - 8
+        if !clipCapsule.isHidden {
+            clipCapsule.layout(leftBound: leftBound, rightBound: rightBound, stripHeight: h, hairline: hairline)
+        }
+        if !autofillCapsule.isHidden {
+            autofillCapsule.layout(leftBound: leftBound, rightBound: rightBound, stripHeight: h, hairline: hairline)
         }
 
         // English suggestions container layout
