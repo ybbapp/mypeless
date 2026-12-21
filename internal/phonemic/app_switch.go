@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"sync"
 
 	"github.com/pion/webrtc/v4"
@@ -178,6 +179,7 @@ func (c *appSwitchCoordinator) handleBackendAutoCancel(reason string) {
 	if reason == "" {
 		reason = "timeout"
 	}
+	log.Printf("phonemic: app-switch auto-cancel id=%d reason=%s", cur.id, reason)
 	go sendAppSwitchState(cur.dc, cur.id, "ended", reason)
 }
 
@@ -272,7 +274,9 @@ func (c *appSwitchCoordinator) handle(
 				beforeBegin()
 			}
 			if err := sw.AppSwitchBegin(ctx); err != nil {
-				reply = &appSwitchStateMessage{Type: "app-switch-state", ID: msg.SwitchID, State: "error", Reason: appSwitchErrorReason(err)}
+				reason := appSwitchErrorReason(err)
+				log.Printf("phonemic: app-switch begin failed id=%d seq=%d reason=%s err=%v", msg.SwitchID, msg.SwitchSeq, reason, err)
+				reply = &appSwitchStateMessage{Type: "app-switch-state", ID: msg.SwitchID, State: "error", Reason: reason}
 			} else {
 				c.active = &appSwitchSession{
 					peer:    p,
@@ -282,6 +286,7 @@ func (c *appSwitchCoordinator) handle(
 					nextSeq: msg.SwitchSeq + 1,
 				}
 				c.highWater = msg.SwitchID
+				log.Printf("phonemic: app-switch started id=%d seq=%d", msg.SwitchID, msg.SwitchSeq)
 				reply = &appSwitchStateMessage{Type: "app-switch-state", ID: msg.SwitchID, State: "started"}
 			}
 		}
@@ -303,6 +308,7 @@ func (c *appSwitchCoordinator) handle(
 		}
 		if msg.SwitchSeq > cur.nextSeq {
 			// Sequence gap detected: cancel immediately to prevent committing a wrong app.
+			log.Printf("phonemic: app-switch sequence gap id=%d action=%s got=%d want=%d", msg.SwitchID, msg.Action, msg.SwitchSeq, cur.nextSeq)
 			c.active = nil
 			_ = sw.AppSwitchCancel(context.Background())
 			reply = &appSwitchStateMessage{Type: "app-switch-state", ID: msg.SwitchID, State: "ended", Reason: "sequence_gap"}
@@ -313,28 +319,38 @@ func (c *appSwitchCoordinator) handle(
 		switch msg.Action {
 		case "step":
 			if err := sw.AppSwitchStep(ctx, msg.SwitchDelta); err != nil {
+				reason := appSwitchErrorReason(err)
+				log.Printf("phonemic: app-switch step failed id=%d seq=%d delta=%d reason=%s err=%v", msg.SwitchID, msg.SwitchSeq, msg.SwitchDelta, reason, err)
 				c.active = nil
 				_ = sw.AppSwitchCancel(context.Background())
-				reply = &appSwitchStateMessage{Type: "app-switch-state", ID: msg.SwitchID, State: "ended", Reason: appSwitchErrorReason(err)}
+				reply = &appSwitchStateMessage{Type: "app-switch-state", ID: msg.SwitchID, State: "ended", Reason: reason}
+			} else {
+				log.Printf("phonemic: app-switch step id=%d seq=%d delta=%d", msg.SwitchID, msg.SwitchSeq, msg.SwitchDelta)
 			}
 		case "keepalive":
 			if err := sw.AppSwitchKeepalive(ctx); err != nil {
+				reason := appSwitchErrorReason(err)
+				log.Printf("phonemic: app-switch keepalive failed id=%d seq=%d reason=%s err=%v", msg.SwitchID, msg.SwitchSeq, reason, err)
 				c.active = nil
 				_ = sw.AppSwitchCancel(context.Background())
-				reply = &appSwitchStateMessage{Type: "app-switch-state", ID: msg.SwitchID, State: "ended", Reason: appSwitchErrorReason(err)}
+				reply = &appSwitchStateMessage{Type: "app-switch-state", ID: msg.SwitchID, State: "ended", Reason: reason}
 			}
 		case "commit":
 			c.active = nil
 			if err := sw.AppSwitchCommit(ctx); err != nil {
+				reason := appSwitchErrorReason(err)
+				log.Printf("phonemic: app-switch commit failed id=%d seq=%d reason=%s err=%v", msg.SwitchID, msg.SwitchSeq, reason, err)
 				_ = sw.AppSwitchCancel(context.Background())
-				reply = &appSwitchStateMessage{Type: "app-switch-state", ID: msg.SwitchID, State: "ended", Reason: appSwitchErrorReason(err)}
+				reply = &appSwitchStateMessage{Type: "app-switch-state", ID: msg.SwitchID, State: "ended", Reason: reason}
 			} else {
 				committed = true
+				log.Printf("phonemic: app-switch committed id=%d seq=%d", msg.SwitchID, msg.SwitchSeq)
 				reply = &appSwitchStateMessage{Type: "app-switch-state", ID: msg.SwitchID, State: "ended", Reason: "committed"}
 			}
 		case "cancel":
 			c.active = nil
 			_ = sw.AppSwitchCancel(context.Background())
+			log.Printf("phonemic: app-switch cancelled id=%d seq=%d", msg.SwitchID, msg.SwitchSeq)
 			reply = &appSwitchStateMessage{Type: "app-switch-state", ID: msg.SwitchID, State: "ended", Reason: "cancelled"}
 		}
 	}

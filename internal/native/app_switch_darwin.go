@@ -18,27 +18,39 @@ const (
 	cgEventTapSession          uint32 = 1
 	appSwitchDefaultTapLocation       = cgEventTapHID
 
-	cgEventSourceStatePrivate   int32 = -1 // kCGEventSourceStatePrivate
-	cgEventSourceStateHIDSystem int32 = 1  // kCGEventSourceStateHIDSystemState
+	cgEventSourceStatePrivate         int32 = -1 // kCGEventSourceStatePrivate
+	cgEventSourceStateCombinedSession int32 = 0  // kCGEventSourceStateCombinedSessionState
+	cgEventSourceStateHIDSystem       int32 = 1  // kCGEventSourceStateHIDSystemState
 
 	cgEventKeyDown      uint32 = 10 // kCGEventKeyDown
 	cgEventKeyUp        uint32 = 11 // kCGEventKeyUp
 	cgEventFlagsChanged uint32 = 12 // kCGEventFlagsChanged
 
-	cgFlagMaskShift     uint64 = 1 << 17 // kCGEventFlagMaskShift
-	cgFlagMaskControl   uint64 = 1 << 18 // kCGEventFlagMaskControl
-	cgFlagMaskOption    uint64 = 1 << 19 // kCGEventFlagMaskAlternate
-	cgFlagMaskCommand   uint64 = 1 << 20 // kCGEventFlagMaskCommand
-	cgFlagMaskModifiers        = cgFlagMaskShift | cgFlagMaskControl | cgFlagMaskOption | cgFlagMaskCommand
+	cgFlagMaskDeviceLeftCmd uint64 = 1 << 3  // NX_DEVICELCMDKEYMASK (0x00000008)
+	cgFlagMaskShift         uint64 = 1 << 17 // kCGEventFlagMaskShift
+	cgFlagMaskControl       uint64 = 1 << 18 // kCGEventFlagMaskControl
+	cgFlagMaskOption        uint64 = 1 << 19 // kCGEventFlagMaskAlternate
+	cgFlagMaskCommand       uint64 = 1 << 20 // kCGEventFlagMaskCommand
+	cgFlagMaskNumericPad    uint64 = 1 << 21 // kCGEventFlagMaskNumericPad
+	cgFlagMaskSecondaryFn   uint64 = 1 << 23 // kCGEventFlagMaskSecondaryFn
+	cgFlagMaskModifiers            = cgFlagMaskShift | cgFlagMaskControl | cgFlagMaskOption | cgFlagMaskCommand
+	cgFlagMaskLeftCmd              = cgFlagMaskCommand | cgFlagMaskDeviceLeftCmd
+	cgFlagMaskArrowCmd             = cgFlagMaskLeftCmd | cgFlagMaskNumericPad | cgFlagMaskSecondaryFn
 
-	keyCodeTab       uint16 = 48
-	keyCodeEscape    uint16 = 53
-	keyCodeLeftCmd   uint16 = 55
-	keyCodeLeftShift uint16 = 56
+	keyCodeTab        uint16 = 48
+	keyCodeEscape     uint16 = 53
+	keyCodeLeftCmd    uint16 = 55
+	keyCodeLeftArrow  uint16 = 123
+	keyCodeRightArrow uint16 = 124
 
 	appSwitchInactivityTimeout = 1500 * time.Millisecond
 	appSwitchHardLimit         = 30 * time.Second
 	appSwitchMaxStepDelta      = 16
+	appSwitchKeyPressDelay     = 8 * time.Millisecond
+	appSwitchBeginSettleDelay  = 20 * time.Millisecond
+	appSwitchStepHoldDelay     = 10 * time.Millisecond
+	appSwitchStepGapDelay      = 10 * time.Millisecond
+	appSwitchCancelKeyDelay    = 8 * time.Millisecond
 )
 
 var (
@@ -146,6 +158,7 @@ type appSwitchTimer interface {
 type appSwitchClock interface {
 	Now() time.Time
 	AfterFunc(time.Duration, func()) appSwitchTimer
+	Sleep(time.Duration)
 }
 
 type realAppSwitchClock struct{}
@@ -153,6 +166,11 @@ type realAppSwitchClock struct{}
 func (realAppSwitchClock) Now() time.Time { return time.Now() }
 func (realAppSwitchClock) AfterFunc(d time.Duration, fn func()) appSwitchTimer {
 	return time.AfterFunc(d, fn)
+}
+func (realAppSwitchClock) Sleep(d time.Duration) {
+	if d > 0 {
+		time.Sleep(d)
+	}
 }
 
 // appSwitcher serializes macOS Cmd+Tab hold/step/commit/cancel with built-in
@@ -260,7 +278,12 @@ func (s *appSwitcher) Begin() error {
 		return errAppSwitchConflict
 	}
 
-	source := s.api.createSource(cgEventSourceStatePrivate)
+	// Prefer kCGEventSourceStateCombinedSessionState so Dock's modal App Switcher
+	// sees events bound to the active session state (fall back to Private if unavailable).
+	source := s.api.createSource(cgEventSourceStateCombinedSession)
+	if source == 0 {
+		source = s.api.createSource(cgEventSourceStatePrivate)
+	}
 	if source == 0 {
 		return errEvent
 	}
@@ -280,9 +303,9 @@ func (s *appSwitcher) Begin() error {
 	}
 
 	s.prepareEvent(cmdRelease, cgEventFlagsChanged, 0)
-	s.prepareEvent(cmdDown, cgEventFlagsChanged, cgFlagMaskCommand)
-	s.prepareEvent(tabDown, cgEventKeyDown, cgFlagMaskCommand)
-	s.prepareEvent(tabUp, cgEventKeyUp, cgFlagMaskCommand)
+	s.prepareEvent(cmdDown, cgEventFlagsChanged, cgFlagMaskLeftCmd)
+	s.prepareEvent(tabDown, cgEventKeyDown, cgFlagMaskLeftCmd)
+	s.prepareEvent(tabUp, cgEventKeyUp, cgFlagMaskLeftCmd)
 
 	now := s.clock.Now()
 	s.gen++
@@ -306,8 +329,11 @@ func (s *appSwitcher) Begin() error {
 	})
 
 	s.postAndRelease(cmdDown)
+	s.clock.Sleep(appSwitchKeyPressDelay)
 	s.postAndRelease(tabDown)
+	s.clock.Sleep(appSwitchKeyPressDelay)
 	s.postAndRelease(tabUp)
+	s.clock.Sleep(appSwitchBeginSettleDelay)
 	return nil
 }
 
@@ -341,49 +367,33 @@ func (s *appSwitcher) Step(delta int) error {
 		}
 		s.renewLocked(now)
 
-		if delta > 0 {
-			for range delta {
-				tabDown := s.api.createKey(s.source, keyCodeTab, true)
-				tabUp := s.api.createKey(s.source, keyCodeTab, false)
-				if tabDown == 0 || tabUp == 0 {
-					s.api.release(tabUp)
-					s.api.release(tabDown)
-					s.cancelLocked()
-					return errEvent
-				}
-				s.prepareEvent(tabDown, cgEventKeyDown, cgFlagMaskCommand)
-				s.prepareEvent(tabUp, cgEventKeyUp, cgFlagMaskCommand)
-				s.postAndRelease(tabDown)
-				s.postAndRelease(tabUp)
-			}
-			return nil
+		// While macOS Dock's Cmd+Tab panel is open, RightArrow (124) and LeftArrow (123)
+		// with Command held move the selection directly without toggling Shift flagsChanged.
+		keyCode := keyCodeRightArrow
+		count := delta
+		if delta < 0 {
+			keyCode = keyCodeLeftArrow
+			count = -delta
 		}
-
-		// Negative delta: Shift down (Cmd+Shift) -> Tab down/up (Cmd+Shift) -> Shift up (Cmd).
-		// Pre-allocate all 4 events per step so Shift is never left held on error.
-		cmdShift := cgFlagMaskCommand | cgFlagMaskShift
-		for range -delta {
-			shiftDown := s.api.createKey(s.source, keyCodeLeftShift, true)
-			tabDown := s.api.createKey(s.source, keyCodeTab, true)
-			tabUp := s.api.createKey(s.source, keyCodeTab, false)
-			shiftUp := s.api.createKey(s.source, keyCodeLeftShift, false)
-			if shiftDown == 0 || tabDown == 0 || tabUp == 0 || shiftUp == 0 {
-				s.api.release(shiftUp)
-				s.api.release(tabUp)
-				s.api.release(tabDown)
-				s.api.release(shiftDown)
+		for i := range count {
+			keyDown := s.api.createKey(s.source, keyCode, true)
+			keyUp := s.api.createKey(s.source, keyCode, false)
+			if keyDown == 0 || keyUp == 0 {
+				s.api.release(keyUp)
+				s.api.release(keyDown)
 				s.cancelLocked()
 				return errEvent
 			}
-			s.prepareEvent(shiftDown, cgEventFlagsChanged, cmdShift)
-			s.prepareEvent(tabDown, cgEventKeyDown, cmdShift)
-			s.prepareEvent(tabUp, cgEventKeyUp, cmdShift)
-			s.prepareEvent(shiftUp, cgEventFlagsChanged, cgFlagMaskCommand)
-			s.postAndRelease(shiftDown)
-			s.postAndRelease(tabDown)
-			s.postAndRelease(tabUp)
-			s.postAndRelease(shiftUp)
+			s.prepareEvent(keyDown, cgEventKeyDown, cgFlagMaskArrowCmd)
+			s.prepareEvent(keyUp, cgEventKeyUp, cgFlagMaskArrowCmd)
+			s.postAndRelease(keyDown)
+			s.clock.Sleep(appSwitchStepHoldDelay)
+			s.postAndRelease(keyUp)
+			if i+1 < count {
+				s.clock.Sleep(appSwitchStepGapDelay)
+			}
 		}
+		s.renewLocked(s.clock.Now())
 		return nil
 	}()
 	if autoReason != "" && onAuto != nil {
@@ -543,10 +553,12 @@ func (s *appSwitcher) cancelLocked() {
 		escDown := s.api.createKey(s.source, keyCodeEscape, true)
 		escUp := s.api.createKey(s.source, keyCodeEscape, false)
 		if escDown != 0 && escUp != 0 {
-			s.prepareEvent(escDown, cgEventKeyDown, cgFlagMaskCommand)
-			s.prepareEvent(escUp, cgEventKeyUp, cgFlagMaskCommand)
+			s.prepareEvent(escDown, cgEventKeyDown, cgFlagMaskLeftCmd)
+			s.prepareEvent(escUp, cgEventKeyUp, cgFlagMaskLeftCmd)
 			s.postAndRelease(escDown)
+			s.clock.Sleep(appSwitchCancelKeyDelay)
 			s.postAndRelease(escUp)
+			s.clock.Sleep(appSwitchCancelKeyDelay)
 		} else {
 			s.api.release(escUp)
 			s.api.release(escDown)

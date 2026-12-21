@@ -654,7 +654,9 @@ function applyClusterHostScreen(host) {
 }
 
 function syncAppBarSwitchHighlight() {
-  const target = (appSwitchActive && appSwitchMode === 'local') ? appSwitchSnapshot[appSwitchIndex] ?? null : null;
+  const target = (appSwitchActive && (appSwitchMode === 'local' || appSwitchMode === 'system'))
+    ? appSwitchSnapshot[appSwitchIndex] ?? null
+    : null;
   for (const chip of appsListEl.children) {
     const matched = Boolean(target && Number(chip.dataset.pid) === target.pid && chip.dataset.bundleId === target.bundleId);
     chip.dataset.switching = String(matched);
@@ -662,6 +664,13 @@ function syncAppBarSwitchHighlight() {
       chip.scrollIntoView?.({ block: 'nearest', inline: 'center', behavior: 'smooth' });
     }
   }
+}
+
+function systemSwitchInitialIndex(apps) {
+  if (!Array.isArray(apps) || apps.length <= 1) return 0;
+  const activeIdx = apps.findIndex(item => item && item.active);
+  const base = activeIdx >= 0 ? activeIdx : 0;
+  return (base + 1) % apps.length;
 }
 
 function renderAppSwitchOverlay() {
@@ -679,6 +688,23 @@ function renderAppSwitchOverlay() {
     const snap = remoteAppSwitch.getSnapshot();
     trackpadAppSwitcher.dataset.dir = String(snap.lastDir || 0);
     if (appSwitchTitleEl) appSwitchTitleEl.textContent = '⌘ Tab';
+    const total = appSwitchSnapshot.length;
+    if (total > 0) {
+      const idx = ((appSwitchIndex % total) + total) % total;
+      appSwitchIndex = idx;
+      appSwitchCounterEl.textContent = `${idx + 1} / ${total}`;
+      appSwitchPrevEl.textContent = total > 1 ? `‹ ${appSwitchSnapshot[(idx - 1 + total) % total].name}` : '';
+      appSwitchNextEl.textContent = total > 1 ? `${appSwitchSnapshot[(idx + 1) % total].name} ›` : '';
+      if (appSwitchCancelArmed) {
+        appSwitchCurrentEl.textContent = '松手取消';
+        appSwitchHintEl.textContent = '松手取消切换';
+      } else {
+        appSwitchCurrentEl.textContent = appSwitchSnapshot[idx].name;
+        appSwitchHintEl.textContent = '松手切换 · ↑ 上滑取消';
+      }
+      syncAppBarSwitchHighlight();
+      return;
+    }
     if (snap.totalSteps > 0) {
       appSwitchCounterEl.textContent = `+${snap.totalSteps}`;
     } else if (snap.totalSteps < 0) {
@@ -737,6 +763,8 @@ const remoteAppSwitch = createRemoteAppSwitchController({
         appSwitchActive = false;
         appSwitchMode = 'none';
         appSwitchCancelArmed = false;
+        appSwitchSnapshot = [];
+        appSwitchIndex = 0;
       }
       renderAppSwitchOverlay();
     }
@@ -745,6 +773,8 @@ const remoteAppSwitch = createRemoteAppSwitchController({
     appSwitchActive = false;
     appSwitchMode = 'none';
     appSwitchCancelArmed = false;
+    appSwitchSnapshot = [];
+    appSwitchIndex = 0;
     renderAppSwitchOverlay();
     showTrackpadHud(err?.reason === 'permission_required' ? '请在电脑授予辅助功能权限' : '系统切应用暂不可用');
     haptics.edgeBump();
@@ -791,11 +821,15 @@ const trackpad = createTrackpadController({
       if (res.started) {
         appSwitchActive = true;
         appSwitchMode = 'system';
+        appSwitchSnapshot = remoteApps.slice();
+        appSwitchIndex = systemSwitchInitialIndex(appSwitchSnapshot);
         renderAppSwitchOverlay();
         haptics.appSwitchStart();
       } else {
         appSwitchActive = false;
         appSwitchMode = 'none';
+        appSwitchSnapshot = [];
+        appSwitchIndex = 0;
         renderAppSwitchOverlay();
         haptics.edgeBump();
       }
@@ -812,6 +846,11 @@ const trackpad = createTrackpadController({
     if (!appSwitchActive || delta === 0) return;
     if (appSwitchMode === 'system') {
       if (remoteAppSwitch.step(delta)) {
+        if (appSwitchSnapshot.length > 0) {
+          const total = appSwitchSnapshot.length;
+          appSwitchIndex = ((appSwitchIndex + delta) % total + total) % total;
+          renderAppSwitchOverlay();
+        }
         haptics.appSwitchStep();
       }
       return;

@@ -29,6 +29,7 @@ type fakeAppSwitchAPI struct {
 	postAllowed  bool
 	hwFlags      uint64
 	failSource   bool
+	sourceStates []int32
 	failKeyCode  uint16
 	failKeyCalls map[int]bool
 	createCalls  int
@@ -61,9 +62,10 @@ func (f *fakeAppSwitchAPI) preflightPost() bool {
 	return f.postAllowed
 }
 
-func (f *fakeAppSwitchAPI) createSource(_ int32) uintptr {
+func (f *fakeAppSwitchAPI) createSource(stateID int32) uintptr {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.sourceStates = append(f.sourceStates, stateID)
 	if f.failSource {
 		return 0
 	}
@@ -202,6 +204,7 @@ type fakeClock struct {
 	mu     sync.Mutex
 	now    time.Time
 	timers []*fakeTimer
+	sleeps []time.Duration
 }
 
 func newFakeClock() *fakeClock {
@@ -220,6 +223,18 @@ func (c *fakeClock) AfterFunc(d time.Duration, fn func()) appSwitchTimer {
 	t := &fakeTimer{clock: c, deadline: c.now.Add(d), fn: fn, active: true}
 	c.timers = append(c.timers, t)
 	return t
+}
+
+func (c *fakeClock) Sleep(d time.Duration) {
+	c.mu.Lock()
+	c.sleeps = append(c.sleeps, d)
+	c.mu.Unlock()
+}
+
+func (c *fakeClock) snapshotSleeps() []time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.sleeps)
 }
 
 func (c *fakeClock) Advance(d time.Duration) {
@@ -295,33 +310,49 @@ func TestAppSwitchBeginStepCommitSequence(t *testing.T) {
 	}
 
 	got := api.snapshotPosted()
-	cmd := cgFlagMaskCommand
-	cmdShift := cgFlagMaskCommand | cgFlagMaskShift
+	cmd := cgFlagMaskLeftCmd
+	arrowCmd := cgFlagMaskArrowCmd
 	type wantEv struct {
 		key   uint16
 		kind  uint32
 		flags uint64
 	}
 	want := []wantEv{
-		// Begin: Cmd down + Tab down/up
+		// Begin: Cmd down + Tab down/up with LeftCmd device bit
 		{keyCodeLeftCmd, cgEventFlagsChanged, cmd},
 		{keyCodeTab, cgEventKeyDown, cmd},
 		{keyCodeTab, cgEventKeyUp, cmd},
-		// Step(+2): Tab down/up x2
-		{keyCodeTab, cgEventKeyDown, cmd},
-		{keyCodeTab, cgEventKeyUp, cmd},
-		{keyCodeTab, cgEventKeyDown, cmd},
-		{keyCodeTab, cgEventKeyUp, cmd},
-		// Step(-1): Shift down + Tab down/up + Shift up
-		{keyCodeLeftShift, cgEventFlagsChanged, cmdShift},
-		{keyCodeTab, cgEventKeyDown, cmdShift},
-		{keyCodeTab, cgEventKeyUp, cmdShift},
-		{keyCodeLeftShift, cgEventFlagsChanged, cmd},
+		// Step(+2): RightArrow down/up x2 with Command held (no Shift toggling)
+		{keyCodeRightArrow, cgEventKeyDown, arrowCmd},
+		{keyCodeRightArrow, cgEventKeyUp, arrowCmd},
+		{keyCodeRightArrow, cgEventKeyDown, arrowCmd},
+		{keyCodeRightArrow, cgEventKeyUp, arrowCmd},
+		// Step(-1): LeftArrow down/up with Command held (no Shift toggling)
+		{keyCodeLeftArrow, cgEventKeyDown, arrowCmd},
+		{keyCodeLeftArrow, cgEventKeyUp, arrowCmd},
 		// Commit: Cmd release with flags 0
 		{keyCodeLeftCmd, cgEventFlagsChanged, 0},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("posted %d events, want %d: %+v", len(got), len(want), got)
+	}
+	if !slices.Equal(api.sourceStates, []int32{cgEventSourceStateCombinedSession}) {
+		t.Fatalf("sourceStates = %v, want [%d]", api.sourceStates, cgEventSourceStateCombinedSession)
+	}
+	wantSleeps := []time.Duration{
+		// Begin: cmdDown->tabDown, tabDown->tabUp, begin settle
+		appSwitchKeyPressDelay,
+		appSwitchKeyPressDelay,
+		appSwitchBeginSettleDelay,
+		// Step(+2): down->up, gap, down->up
+		appSwitchStepHoldDelay,
+		appSwitchStepGapDelay,
+		appSwitchStepHoldDelay,
+		// Step(-1): down->up
+		appSwitchStepHoldDelay,
+	}
+	if gotSleeps := clock.snapshotSleeps(); !slices.Equal(gotSleeps, wantSleeps) {
+		t.Fatalf("sleeps = %v, want %v", gotSleeps, wantSleeps)
 	}
 	src := got[0].source
 	if src == 0 {
@@ -369,8 +400,8 @@ func TestAppSwitchCancelAndEscapeFailureStillReleasesCmd(t *testing.T) {
 		if len(got) != 6 {
 			t.Fatalf("got %d events, want 6: %+v", len(got), got)
 		}
-		if got[3].keyCode != keyCodeEscape || got[3].eventType != cgEventKeyDown || got[3].flags != cgFlagMaskCommand ||
-			got[4].keyCode != keyCodeEscape || got[4].eventType != cgEventKeyUp || got[4].flags != cgFlagMaskCommand ||
+		if got[3].keyCode != keyCodeEscape || got[3].eventType != cgEventKeyDown || got[3].flags != cgFlagMaskLeftCmd ||
+			got[4].keyCode != keyCodeEscape || got[4].eventType != cgEventKeyUp || got[4].flags != cgFlagMaskLeftCmd ||
 			got[5].keyCode != keyCodeLeftCmd || got[5].eventType != cgEventFlagsChanged || got[5].flags != 0 {
 			t.Fatalf("unexpected cancel tail: %+v", got[3:])
 		}
@@ -518,11 +549,11 @@ func TestAppSwitchPermissionsConflictsAndPostKeyShield(t *testing.T) {
 	}
 	api.hwFlags = 0
 
-	// Mid-step allocation failure in negative step releases Cmd and never leaves Shift stuck.
+	// Mid-step allocation failure in negative step releases Cmd cleanly.
 	if err := sw.Begin(); err != nil {
 		t.Fatal(err)
 	}
-	api.failKeyCalls = map[int]bool{api.createCalls + 3: true} // fail tabUp during Shift+Tab
+	api.failKeyCalls = map[int]bool{api.createCalls + 2: true} // fail LeftArrow keyUp
 	if err := sw.Step(-1); err == nil {
 		t.Fatal("expected Step(-1) to fail on allocation error")
 	}

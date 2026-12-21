@@ -2,6 +2,7 @@ package mobileapp
 
 import (
 	"encoding/json"
+	"fmt"
 	"sync"
 	"time"
 
@@ -290,4 +291,110 @@ func (a *app) voiceGuideOverlay() {
 			})
 		})
 	})
+}
+
+// drawSystemAppSwitcherTitleHUD renders the frosted Cmd+Tab overlay with 3-slot
+// app titles (previous, enlarged active target, next), directional step arrows,
+// and the smooth rose-red upward-cancel gradient so users can switch apps while
+// looking only at the phone screen.
+func drawSystemAppSwitcherTitleHUD(painter *ui.Painter, ctx *ui.Context, rect ui.Rect, th remoteTheme, st appSwitcherHUDState) {
+	cancelP := float32(min(1, max(0, st.cancelProgress)))
+	if st.cancelActive {
+		cancelP = 1
+	}
+	ringColor := th.Accent.MixOklab(th.Danger, cancelP)
+	badgeText := th.AccentText.MixOklab(th.DangerText, cancelP)
+	pillBg := th.AccentSoft.MixOklab(th.DangerSoft, cancelP)
+	cardBg := th.FloatingBg.MixOklab(th.DangerSoft, cancelP*0.28).Alpha(.96)
+
+	// Highlight the trackpad perimeter while switcher mode is active.
+	painter.Border(ui.Rect{X: rect.X + 1, Y: rect.Y + 1, W: rect.W - 2, H: rect.H - 2}, ringColor.Alpha(.72), 1.5, radiusStage-1)
+
+	cardH := float32(98)
+	cardW := max(float32(200), rect.W-28)
+	card := ui.Rect{
+		X: rect.X + (rect.W-cardW)/2,
+		Y: rect.Y + (rect.H-cardH)/2,
+		W: cardW,
+		H: cardH,
+	}
+	painter.Fill(card, cardBg, 18)
+	painter.Border(card, ringColor.Alpha(.52), 1.2, 18)
+
+	// Top row: ⌘ Tab keycap badge (left) + active app index or cancelled label (right).
+	badgeRect := ui.Rect{X: card.X + 12, Y: card.Y + 10, W: 48, H: 19}
+	painter.Fill(badgeRect, th.ControlBg, 6)
+	painter.Border(badgeRect, th.BorderStrong.MixOklab(th.Danger.Alpha(.45), cancelP), 1, 6)
+	badgeLayout := ctx.ShapeText("⌘ Tab", s.Of(s.FontSize(10.5), s.FontWeight(s.Semibold), s.MaxLines(1)), badgeRect.W-6)
+	painter.Text(badgeLayout, badgeRect.X+(badgeRect.W-badgeLayout.Width)/2, badgeRect.Y+(badgeRect.H-badgeLayout.Height)/2, badgeText)
+
+	total := len(st.apps)
+	idx := ((st.index % total) + total) % total
+	counter := fmt.Sprintf("%d / %d", idx+1, total)
+	counterColor := th.TextMuted
+	if st.cancelActive {
+		counter = voiceGuideCopy(ctx, "systemSwitcherCancelled")
+		counterColor = th.DangerText
+	} else if st.steps != 0 {
+		counterColor = ringColor
+	}
+	cntLayout := ctx.ShapeText(counter, s.Of(s.FontSize(11), s.FontWeight(s.Semibold), s.MaxLines(1)), 76)
+	painter.Text(cntLayout, card.X+card.W-12-cntLayout.Width, card.Y+10+(19-cntLayout.Height)/2, counterColor)
+
+	// Middle row: 3-slot app titles (prev | highlighted enlarged current | next).
+	midY := card.Y + 51
+	curName := st.apps[idx].Name
+	curTextColor := th.Text
+	if st.cancelActive {
+		curTextColor = th.DangerText
+	}
+	curLayout := ctx.ShapeText(curName, s.Of(s.FontSize(15.5), s.FontWeight(s.Bold), s.MaxLines(1)), card.W*0.54)
+	pillW := min(card.W-44, max(float32(82), curLayout.Width+24))
+	pillH := float32(28)
+	pillRect := ui.Rect{X: card.X + (card.W-pillW)/2, Y: midY - pillH/2, W: pillW, H: pillH}
+	painter.Fill(pillRect, pillBg, 10)
+	painter.Border(pillRect, ringColor.Alpha(.42), 1.1, 10)
+	painter.Text(curLayout, pillRect.X+(pillRect.W-curLayout.Width)/2, pillRect.Y+(pillRect.H-curLayout.Height)/2, curTextColor)
+
+	if total > 1 {
+		prevName := st.apps[(idx-1+total)%total].Name
+		nextName := st.apps[(idx+1)%total].Name
+		sideMax := max(float32(0), pillRect.X-card.X-16)
+		if sideMax >= 22 {
+			prevColor := th.TextMuted.Alpha(.72)
+			nextColor := th.TextMuted.Alpha(.72)
+			if st.direction < 0 {
+				prevColor = ringColor.Alpha(.9)
+			} else if st.direction > 0 {
+				nextColor = ringColor.Alpha(.9)
+			}
+			prevLayout := ctx.ShapeText(prevName, s.Of(s.FontSize(11.5), s.FontWeight(s.Medium), s.MaxLines(1)), sideMax)
+			painter.Text(prevLayout, pillRect.X-8-prevLayout.Width, midY-prevLayout.Height/2, prevColor)
+			nextLayout := ctx.ShapeText(nextName, s.Of(s.FontSize(11.5), s.FontWeight(s.Medium), s.MaxLines(1)), sideMax)
+			painter.Text(nextLayout, pillRect.X+pillRect.W+8, midY-nextLayout.Height/2, nextColor)
+		}
+	}
+
+	// Bottom row: directional step arrows flanking the spatial gesture hint.
+	hintStr := voiceGuideCopy(ctx, "systemSwitcherHint")
+	if st.cancelActive || cancelP >= 0.85 {
+		hintStr = voiceGuideCopy(ctx, "switcherCancel")
+	}
+	hintCol := th.TextMuted.Alpha(.85).MixOklab(th.DangerText, cancelP)
+	leftCol := th.TextMuted.Alpha(.68)
+	rightCol := th.TextMuted.Alpha(.68)
+	if st.direction < 0 {
+		leftCol = ringColor
+	} else if st.direction > 0 {
+		rightCol = ringColor
+	}
+	bottomY := card.Y + card.H - 15
+	hintLayout := ctx.ShapeText(hintStr, s.Of(s.FontSize(10.5), s.FontWeight(s.Medium), s.TextAlign(s.Center), s.MaxLines(1)), max(float32(60), card.W-48))
+	hintX := card.X + (card.W-hintLayout.Width)/2
+	painter.Text(hintLayout, hintX, bottomY-hintLayout.Height/2, hintCol)
+
+	leftArr := ctx.ShapeText("‹", s.Of(s.FontSize(13), s.FontWeight(s.Bold), s.MaxLines(1)), 14)
+	rightArr := ctx.ShapeText("›", s.Of(s.FontSize(13), s.FontWeight(s.Bold), s.MaxLines(1)), 14)
+	painter.Text(leftArr, max(card.X+12, hintX-14-leftArr.Width), bottomY-leftArr.Height/2, leftCol)
+	painter.Text(rightArr, min(card.X+card.W-12-rightArr.Width, hintX+hintLayout.Width+14), bottomY-rightArr.Height/2, rightCol)
 }

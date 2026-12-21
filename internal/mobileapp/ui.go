@@ -1825,14 +1825,12 @@ func (remote *app) padAppSwitcherHUDState() (appSwitcherHUDState, bool) {
 	}
 	st := appSwitcherHUDState{
 		systemMode:     systemMode,
+		apps:           pad.apps,
+		index:          pad.index,
 		direction:      pad.SwitchDirection,
 		steps:          pad.SwitchSteps,
 		cancelActive:   pad.SwitchCancelActive,
 		cancelProgress: pad.SwitchCancelProgress,
-	}
-	if !systemMode {
-		st.apps = pad.apps
-		st.index = pad.index
 	}
 	return st, true
 }
@@ -1843,6 +1841,10 @@ func (remote *app) drawPadAppSwitcherOverlay(painter *ui.Painter, ctx *ui.Contex
 		return
 	}
 	th := remotePalette(painter.Theme().Dark)
+	if st.systemMode && len(st.apps) > 0 {
+		drawSystemAppSwitcherTitleHUD(painter, ctx, rect, th, st)
+		return
+	}
 	drawAppSwitcherHUD(painter, ctx, rect, th, st)
 }
 

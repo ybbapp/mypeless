@@ -463,6 +463,20 @@ func (pad *pad) startDrag() {
 	pad.haptic.Medium()
 }
 
+func systemSwitchInitialIndex(apps []application) int {
+	if len(apps) <= 1 {
+		return 0
+	}
+	activeIdx := 0
+	for index, app := range apps {
+		if app.Active {
+			activeIdx = index
+			break
+		}
+	}
+	return (activeIdx + 1) % len(apps)
+}
+
 func (pad *pad) hold(now time.Time) {
 	if !pad.down || pad.moved || pad.switching || pad.dragging || pad.edge || pad.switchCanceled {
 		return
@@ -482,12 +496,8 @@ func (pad *pad) hold(now time.Time) {
 			pad.SwitchCancelProgress = 0
 			pad.switchAnchorX = pad.last.x
 			pad.switchStartY = pad.last.y
-			pad.index, pad.notch = 0, 0
-			for index, app := range pad.apps {
-				if app.Active {
-					pad.index = index
-				}
-			}
+			pad.notch = 0
+			pad.index = systemSwitchInitialIndex(pad.apps)
 			pad.haptic.Medium()
 			return
 		}
