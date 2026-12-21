@@ -262,6 +262,7 @@ type matcher struct {
 	doubleTapStarting      bool
 	doubleTapKey           uint16
 	stopTap                bool
+	stopBinding            *binding
 }
 
 type firstTap struct {
@@ -278,6 +279,7 @@ func newMatcher(bindings []binding) matcher {
 func (m *matcher) cancel(at time.Time) domain.HotkeyEvent {
 	m.tap = nil
 	m.stopTap = false
+	m.stopBinding = nil
 	m.doubleTapStarting = false
 	if m.active == nil {
 		return domain.HotkeyEvent{}
@@ -288,6 +290,9 @@ func (m *matcher) cancel(at time.Time) domain.HotkeyEvent {
 func (m *matcher) finish(kind domain.HotkeyEventType, at time.Time) domain.HotkeyEvent {
 	event := domain.HotkeyEvent{Type: kind, Mode: m.active.mode, At: at}
 	m.active = nil
+	m.stopTap = false
+	m.stopBinding = nil
+	m.recordingCancelEnabled = false
 	return event
 }
 
@@ -317,6 +322,7 @@ func (m *matcher) match(input keyEvent) (event domain.HotkeyEvent, swallow bool)
 		if input.key == space && input.mods == 0 && m.polishSkipEnabled {
 			m.polishSkipEnabled = false
 			m.stopTap = false
+			m.stopBinding = nil
 			m.swallowed[space] = true
 			return domain.HotkeyEvent{Type: domain.HotkeySkipPolish, At: input.at}, true
 		}
@@ -336,6 +342,10 @@ func (m *matcher) match(input keyEvent) (event domain.HotkeyEvent, swallow bool)
 			((!m.active.doubleTapHold || m.active.key == modifierOnly) &&
 				(m.mods&m.active.mods != m.active.mods || m.sides&m.active.side != m.active.side))) {
 		return m.finish(domain.HotkeyRelease, input.at), swallow
+	}
+
+	if m.active == nil && m.recordingCancelEnabled {
+		return m.matchExternalRecordingStop(input, previousMods, previousSides, swallow)
 	}
 
 	for _, b := range m.bindings {
@@ -412,6 +422,58 @@ func (m *matcher) matchActiveDoubleTap(input keyEvent, previousMods modifiers, p
 		m.stopTap = true
 		m.doubleTapKey = input.key
 		swallow = m.swallowDown(b, input) || swallow
+	}
+	return domain.HotkeyEvent{}, swallow
+}
+
+func (m *matcher) matchExternalRecordingStop(input keyEvent, previousMods modifiers, previousSides sides, swallow bool) (domain.HotkeyEvent, bool) {
+	if m.stopTap && m.stopBinding != nil {
+		b := *m.stopBinding
+		if input.key == m.doubleTapKey && b.cleanTapUp(input, previousMods, previousSides) {
+			m.tap = nil
+			m.stopTap = false
+			m.stopBinding = nil
+			m.recordingCancelEnabled = false
+			return domain.HotkeyEvent{Type: domain.HotkeyRelease, Mode: b.mode, At: input.at}, swallow
+		}
+		if tapInterrupted(input, m.doubleTapKey, previousMods, previousSides) {
+			m.stopTap = false
+			m.stopBinding = nil
+		}
+		return domain.HotkeyEvent{}, swallow
+	}
+
+	for _, b := range m.bindings {
+		if m.mods != b.mods || m.sides&b.side != b.side {
+			continue
+		}
+		if b.doubleTap || b.doubleTapHold {
+			if !b.doubleTapDown(input, previousMods) {
+				continue
+			}
+			chosen := b
+			m.tap = nil
+			m.stopTap = true
+			m.stopBinding = &chosen
+			m.doubleTapKey = input.key
+			swallow = m.swallowDown(b, input) || swallow
+			return domain.HotkeyEvent{}, swallow
+		}
+		if b.key == modifierOnly {
+			newlyPressed := m.mods&^previousMods != 0 || b.side&^previousSides != 0
+			wasMatched := previousMods == b.mods && previousSides&b.side == b.side
+			if input.action != flagsChanged || !newlyPressed || wasMatched {
+				continue
+			}
+		} else if input.action != keyDown || input.key != b.key {
+			continue
+		}
+		m.tap = nil
+		m.stopTap = false
+		m.stopBinding = nil
+		m.recordingCancelEnabled = false
+		swallow = m.swallowDown(b, input) || swallow
+		return domain.HotkeyEvent{Type: domain.HotkeyPress, Mode: b.mode, At: input.at}, swallow
 	}
 	return domain.HotkeyEvent{}, swallow
 }
