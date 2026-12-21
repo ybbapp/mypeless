@@ -49,15 +49,17 @@ Rules:
 		ID:          string(domain.SceneCodeComment),
 		Kind:        domain.SceneCodeComment,
 		Name:        "Code Comments",
-		Description: "Write concise technical comments from dictation.",
-		Prompt: strings.TrimSpace(`Write direct technical prose, preserving questions, requests and commands as such. No greetings or padding.
-For multiple points, steps, reasons, issues or suggestions, actively split into paragraphs or 2–4 concise bullets (-) or numbered items. Keep a short single thought in one paragraph. Preserve commands, arguments, acronyms and paths exactly.
+		Description: "Write concise technical comments and dev instructions from dictation.",
+		Prompt: strings.TrimSpace(`You are editing spoken dictation inside a terminal, IDE, coding assistant, or code editor—covering task instructions to AI coding agents or engineers, requirements, bug or troubleshooting feedback, technical discussions, and code comments. Write direct technical prose, preserving questions, requests, and commands as such. No greetings or padding.
 
-Rules:
-- Be direct, unambiguous, and concise; focus on intent, invariants, edge cases, and rationale ("why", not obvious "what").
-- Preserve symbol names, file paths, types, flags, and code identifiers verbatim with proper casing and backticks when helpful.
-- Remove conversational filler and hedging.
-- Output ONLY the final comment or technical note without extra framing.`),
+Structure and formatting (REQUIRED):
+- Keep a short single thought in one paragraph.
+- Whenever the dictation contains 2 or more distinct points, questions, requirements, steps, issues, suggestions, or comparisons (especially longer dictation of 50+ chars), you MUST actively split into paragraphs using blank lines (\n\n) or organize them into concise bullets (- ) or numbered items (1. , 2–4 items or as many as dictated). NEVER cram multiple independent requirements or questions into one single wall-of-text paragraph.
+
+Cleanup and technical accuracy rules:
+- Remove spoken fillers, verbal crutches, hedging, self-repetitions, and false starts; fix obvious Chinese/English homophone misrecognitions and technical terms using context.
+- Preserve commands, arguments, flags, acronyms, symbol names, file paths, types, and code identifiers verbatim with proper casing (and backticks when helpful), while keeping the speaker's original question/imperative tone and intent ("why", invariants, edge cases).
+- Output ONLY the final polished technical text without extra framing.`),
 		Builtin: true,
 	},
 	{

@@ -126,6 +126,7 @@ type SubtitleDocument struct {
 	recentDiffs []domain.CanvasDiffEvent
 	agentStatus domain.AgentCanvasStatus
 	finalizing  bool
+	hasSelfEdit bool
 	vocab       *VocabMatcher
 	now         func() time.Time
 	onChange    func(domain.SubtitleCanvas)
@@ -172,6 +173,14 @@ func (d *SubtitleDocument) DocVersion() uint64 {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	return d.docVersion
+}
+
+// HasSelfEdit reports whether any spoken self-edit or explicit delete patch
+// has been applied during the current document epoch.
+func (d *SubtitleDocument) HasSelfEdit() bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.hasSelfEdit
 }
 
 // AppendListening creates a new listening tail segment and returns its copy.
@@ -533,6 +542,9 @@ func (d *SubtitleDocument) ApplyPatch(req PatchRequest) PatchResponse {
 				IsBackEdit:  isBackEdit,
 				TimestampMS: nowMS,
 			})
+			if kind == "self_edit" {
+				d.hasSelfEdit = true
+			}
 			results = append(results, PatchResult{SegID: op.SegID, Applied: true, Rev: entry.seg.Revision})
 			mutated = true
 
@@ -540,6 +552,7 @@ func (d *SubtitleDocument) ApplyPatch(req PatchRequest) PatchResponse {
 			oldText := entry.seg.DisplayText
 			d.opSeq++
 			d.docVersion++
+			d.hasSelfEdit = true
 			entry.seg.State = domain.SegmentDeleted
 			entry.seg.Revision++
 			entry.seg.UpdatedAtMS = nowMS
@@ -614,6 +627,9 @@ func (d *SubtitleDocument) ApplyPatch(req PatchRequest) PatchResponse {
 				IsBackEdit:  true,
 				TimestampMS: nowMS,
 			})
+			if kind == "self_edit" {
+				d.hasSelfEdit = true
+			}
 			results = append(results, PatchResult{
 				SegID:      op.SegID,
 				MergedInto: op.MergeIntoSegID,
@@ -716,12 +732,20 @@ func isTruncatedDraft(prev, next, kind, reason string) bool {
 	}
 	lowerReason := strings.ToLower(reason)
 	for _, marker := range []string{
-		"重说", "改口", "重复", "删除", "删掉", "去掉", "清除", "撤销", "自纠",
+		"重说", "改口", "重复", "去重", "口吃", "冗余", "精简", "合并", "删除", "删掉", "去掉", "清除", "撤销", "自纠",
 		"scratch that", "self-correct", "remove", "delete", "drop", "self_edit", "self-edit", "undo",
+		"dedup", "stutter", "merge", "repeat",
 	} {
 		if strings.Contains(lowerReason, marker) {
 			return false
 		}
+	}
+	// Allow cleaning heavy stutter/duplication when the shortened text still covers
+	// most of the original draft's 2-gram content.
+	prevNorm := normalizeForAnchor([]rune(prev)).norm
+	nextNorm := normalizeForAnchor([]rune(next)).norm
+	if len(prevNorm) >= 12 && len(nextNorm) >= 4 && ngramOverlapRatio(nextNorm, prevNorm, 2) >= 0.60 {
+		return false
 	}
 	return true
 }
@@ -904,6 +928,7 @@ func (d *SubtitleDocument) Reset(sessionID string) uint64 {
 	d.entries = make(map[string]*docEntry)
 	d.recentDiffs = nil
 	d.finalizing = false
+	d.hasSelfEdit = false
 	d.agentStatus = domain.AgentCanvasStatus{CacheHitPct: -1}
 	ep := d.epoch
 	d.mu.Unlock()

@@ -963,12 +963,13 @@ func (c *Controller) runDictationPipeline(
 		}
 		c.mu.Unlock()
 
-		committedText, finalSnap, skipped, _, driver, flushErr := rec.canvas.flushAndCommit(flushCtx, rawText)
+		res := rec.canvas.flushAndCommit(flushCtx, rawText)
 		flushCancel()
-		canvasLearnSnap = finalSnap
-		processedText = strings.TrimSpace(committedText)
+		canvasLearnSnap = res.finalSnap
+		processedText = strings.TrimSpace(res.text)
 
 		c.mu.Lock()
+		skipped := res.skipped
 		if !skipped {
 			skipped = attempt.skipped
 		}
@@ -991,13 +992,94 @@ func (c *Controller) runDictationPipeline(
 		case skipped:
 			polishSuccessKey = "capsule.polishSkipped"
 			polishStatus = domain.PolishSkipped
-		case flushErr != nil:
+		case (res.flushErr != nil || !res.finalApplied) && llmAvailable:
+			fallbackInput := strings.TrimSpace(rawText)
+			if res.hasSelfEdit {
+				fallbackInput = processedText
+			} else if fallbackInput == "" {
+				fallbackInput = processedText
+			}
+			if fallbackInput == "" {
+				if res.flushErr != nil {
+					polishStatus = domain.PolishFailed
+					polishMessage = domain.Message{Key: mapPolishErrorKey(res.flushErr)}
+				} else {
+					polishStatus = domain.PolishDone
+					if res.driver != "" {
+						llmProvider = res.driver
+					} else {
+						llmProvider = settings.LLM.Provider
+					}
+					sceneID = resolvedScene.ID
+					sceneName = resolvedScene.Name
+				}
+				break
+			}
+			c.mu.Lock()
+			if c.procActive && c.procGen == procGen {
+				c.snapshot.Capsule.Canvas = nil
+				c.snapshot.Capsule.PartialText = fallbackInput
+				c.publishLocked()
+			}
+			c.mu.Unlock()
+
+			req := resolved.polishRequest(fallbackInput, trans.Language, target)
+			if settings.ContextAdaptation {
+				if resolvedScene.Kind == domain.SceneSocialReply {
+					req.PersonalStyleExamples = c.styleExamples(procCtx, target)
+				}
+				req.RecentContext = c.recentContext(target, rawText)
+			}
+			usageCtx := c.observeUsage(procCtx, rec, domain.UsageFeaturePolish)
+			polished, fbSkipped, fbErr := c.polishDictation(usageCtx, procGen, settings.LLM, req)
+			if isCancelled() {
+				return
+			}
+			if fbSkipped {
+				if !res.hasSelfEdit && processedText == "" {
+					processedText = fallbackInput
+				}
+				polishSuccessKey = "capsule.polishSkipped"
+				polishStatus = domain.PolishSkipped
+			} else if fbErr != nil || strings.TrimSpace(polished) == "" {
+				log.Printf("live canvas fallback polish failed (baseUrl=%s, model=%s): %v", settings.LLM.BaseURL, settings.LLM.Model, fbErr)
+				if !res.hasSelfEdit && processedText == "" {
+					processedText = fallbackInput
+				}
+				polishStatus = domain.PolishFailed
+				errForKey := fbErr
+				if errForKey == nil {
+					errForKey = res.flushErr
+				}
+				polishMessage = domain.Message{Key: mapPolishErrorKey(errForKey)}
+			} else {
+				cleaned := strings.TrimSpace(domain.StripPolishMarkers(fallbackInput, polished))
+				if cleaned == "" {
+					if !res.hasSelfEdit && processedText == "" {
+						processedText = fallbackInput
+					}
+					polishStatus = domain.PolishFailed
+					polishMessage = domain.Message{Key: "history.polishReason.empty"}
+				} else {
+					processedText = cleaned
+					canvasLearnSnap = domain.SubtitleCanvas{}
+					polishStatus = domain.PolishDone
+					if cand := c.activeLLMCandidate(settings.LLM); strings.TrimSpace(cand.Provider) != "" {
+						llmProvider = cand.Provider
+					} else {
+						llmProvider = settings.LLM.Provider
+					}
+					sceneID = resolvedScene.ID
+					sceneName = resolvedScene.Name
+				}
+			}
+		case res.flushErr != nil:
 			polishStatus = domain.PolishFailed
-			polishMessage = domain.Message{Key: mapPolishErrorKey(flushErr)}
+			polishMessage = domain.Message{Key: mapPolishErrorKey(res.flushErr)}
 		default:
 			polishStatus = domain.PolishDone
-			if driver != "" {
-				llmProvider = driver
+			if res.driver != "" {
+				llmProvider = res.driver
 			} else {
 				llmProvider = settings.LLM.Provider
 			}

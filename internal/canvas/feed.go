@@ -162,6 +162,48 @@ func (f *FeedPolicy) OnPartial(fullText string, now time.Time) []domain.Subtitle
 	return sealed
 }
 
+// OnFinal merges the final STT transcript at the end of dictation without ever
+// re-appending an already frozen utterance when batch/final STT alters
+// punctuation or homophones. Only net-new text aligned after the frozen anchor
+// is appended or used to update the trailing listening segment.
+func (f *FeedPolicy) OnFinal(fullText string, now time.Time) []domain.SubtitleSegment {
+	if strings.TrimSpace(fullText) == "" {
+		return nil
+	}
+	var tail string
+	if len(f.frozenRunes) == 0 {
+		tail = fullText
+	} else {
+		tail = sliceAfterAnchorMode(f.frozenRunes, []rune(fullText), true)
+		if tail != "" && f.lastSealedText != "" && hasHighTailOverlap(f.lastSealedText, tail) {
+			tail = sliceAfterAnchorMode([]rune(f.lastSealedText), []rune(tail), true)
+		}
+	}
+	f.lastPartial = fullText
+	tail = strings.TrimLeftFunc(tail, unicode.IsSpace)
+
+	if tail == "" {
+		return nil
+	}
+
+	if f.liveSegID == "" {
+		seg := f.doc.AppendListening(tail)
+		f.liveSegID = seg.ID
+		f.liveText = tail
+		f.segStartedAt = now
+		f.lastChangeAt = now
+		return nil
+	}
+
+	if tail != f.liveText && !isStrictNormalizedPrefix(tail, f.liveText) {
+		if _, err := f.doc.UpdateListening(f.liveSegID, tail); err == nil {
+			f.liveText = tail
+			f.lastChangeAt = now
+		}
+	}
+	return nil
+}
+
 // Tick evaluates time-based sealing rules (punctuation fast-trigger, natural
 // pause seal, short-fragment guard, and long-clause duration valve).
 // Returns the newly sealed segment, if any.
@@ -379,6 +421,10 @@ func cutAfterNormIdx(fullRunes []rune, tNorm normText, lastIdx int) string {
 }
 
 func sliceAfterAnchor(frozenRunes, fullRunes []rune) string {
+	return sliceAfterAnchorMode(frozenRunes, fullRunes, false)
+}
+
+func sliceAfterAnchorMode(frozenRunes, fullRunes []rune, final bool) string {
 	if len(frozenRunes) == 0 {
 		return string(fullRunes)
 	}
@@ -469,11 +515,20 @@ func sliceAfterAnchor(frozenRunes, fullRunes []rune) string {
 		}
 	}
 	// 6b. Monotonic overlapping n-gram blocks (handles dropped prefix + mid-sentence edits).
-	if ovEnd, matched := findMonotonicOverlapEnd(fRecent, tNorm.norm); matched {
-		return cutAfterNormIdx(fullRunes, tNorm, ovEnd)
+	if ovEnd, remFrozen, matched := findMonotonicOverlapEnd(fRecent, tNorm.norm); matched {
+		if remFrozen == 0 {
+			return cutAfterNormIdx(fullRunes, tNorm, ovEnd)
+		}
+		if tlen-1-ovEnd <= remFrozen {
+			return ""
+		}
+		if !final && remFrozen <= 3 {
+			return cutAfterNormIdx(fullRunes, tNorm, ovEnd+remFrozen)
+		}
 	}
 
-	// 7. Rollback/rewrite safety net: NEVER dump frozen text starting at an arbitrary LCP index.
+	// 7. Rollback/rewrite safety net: NEVER dump frozen text starting at an arbitrary LCP index,
+	// and NEVER re-append a whole transcript that substantially overlaps the frozen prefix.
 	lcp := 0
 	for lcp < flen && lcp < tlen && fNorm.norm[lcp] == tNorm.norm[lcp] {
 		lcp++
@@ -483,6 +538,14 @@ func sliceAfterAnchor(frozenRunes, fullRunes []rune) string {
 	}
 	if ngramOverlapRatio(fNorm.norm, tNorm.norm, 3) >= 0.35 {
 		return ""
+	}
+	if min(flen, tlen) >= 4 {
+		if ngramOverlapRatio(fNorm.norm, tNorm.norm, 2) >= 0.30 || ngramOverlapRatio(tNorm.norm, fNorm.norm, 2) >= 0.30 {
+			return ""
+		}
+		if lcsOverlapRatio(fNorm.norm, tNorm.norm) >= 0.45 {
+			return ""
+		}
 	}
 	// Completely disjoint transcript (likely a fresh STT buffer reset).
 	return string(fullRunes)
@@ -532,12 +595,12 @@ func alignFrozenTail(fTail, tWin []rune) (lastIdx int, bestScore int) {
 	return bestJ - 1, bestScore
 }
 
-func findMonotonicOverlapEnd(fRecent, tNorm []rune) (endIdx int, ok bool) {
+func findMonotonicOverlapEnd(fRecent, tNorm []rune) (endIdx int, remFrozen int, ok bool) {
 	const minBlock = 6
 	fl := len(fRecent)
 	tl := len(tNorm)
 	if fl < minBlock || tl < minBlock {
-		return -1, false
+		return -1, fl, false
 	}
 	searchEnd := min(tl, fl+24)
 	fCursor := 0
@@ -569,9 +632,51 @@ func findMonotonicOverlapEnd(fRecent, tNorm []rune) (endIdx int, ok bool) {
 		j++
 	}
 	if lastEnd >= 0 && matchedRunes >= minBlock {
-		return lastEnd, true
+		return lastEnd, fl - fCursor, true
 	}
-	return -1, false
+	return -1, fl, false
+}
+
+func lcsOverlapRatio(a, b []rune) float64 {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	const maxLen = 256
+	if len(a) > maxLen {
+		a = a[len(a)-maxLen:]
+	}
+	if len(b) > maxLen {
+		b = b[len(b)-maxLen:]
+	}
+	denom := min(len(a), len(b))
+	if denom == 0 {
+		return 0
+	}
+	return float64(lcsLength(a, b)) / float64(denom)
+}
+
+func hasHighTailOverlap(prev, tail string) bool {
+	pNorm := normalizeForAnchor([]rune(prev)).norm
+	tNorm := normalizeForAnchor([]rune(tail)).norm
+	if len(pNorm) == 0 || len(tNorm) == 0 {
+		return false
+	}
+	if slices.Equal(pNorm, tNorm) {
+		return true
+	}
+	if min(len(pNorm), len(tNorm)) < 4 {
+		return false
+	}
+	if ngramOverlapRatio(pNorm, tNorm, 2) >= 0.30 || ngramOverlapRatio(tNorm, pNorm, 2) >= 0.30 {
+		return true
+	}
+	return lcsOverlapRatio(pNorm, tNorm) >= 0.45
+}
+
+func isStrictNormalizedPrefix(candidate, existing string) bool {
+	cNorm := normalizeForAnchor([]rune(candidate)).norm
+	eNorm := normalizeForAnchor([]rune(existing)).norm
+	return len(cNorm) < len(eNorm) && slices.Equal(eNorm[:len(cNorm)], cNorm)
 }
 
 func ngramOverlapRatio(frozen, target []rune, n int) float64 {

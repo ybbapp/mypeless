@@ -426,16 +426,28 @@ func TestCanvasFinalBudget(t *testing.T) {
 	ctrl := &Controller{}
 	snap := domain.SubtitleCanvas{Segments: []domain.SubtitleSegment{{State: domain.SegmentDraft}}}
 	if got := ctrl.canvasFlushBudget(snap); got != 4500*time.Millisecond {
-		t.Fatal(got)
+		t.Fatalf("short budget = %v, want 4.5s", got)
 	}
 	snap.Segments[0].RawText = strings.Repeat("字", 45)
-	if got := ctrl.canvasFlushBudget(snap); got != 6*time.Second {
-		t.Fatal(got)
+	if got := ctrl.canvasFlushBudget(snap); got != 10*time.Second {
+		t.Fatalf("long single segment budget = %v, want 10s", got)
 	}
-	snap.Segments[0].RawText = "短句"
-	snap.Segments = append(snap.Segments, domain.SubtitleSegment{State: domain.SegmentEdited}, domain.SubtitleSegment{State: domain.SegmentDraft})
-	if got := ctrl.canvasFlushBudget(snap); got != 6*time.Second {
-		t.Fatal(got)
+	// Two segments totaling >= 45 runes also get full 10s budget.
+	snap.Segments = []domain.SubtitleSegment{
+		{State: domain.SegmentDraft, RawText: strings.Repeat("字", 23)},
+		{State: domain.SegmentDraft, RawText: strings.Repeat("字", 22)},
+	}
+	if got := ctrl.canvasFlushBudget(snap); got != 10*time.Second {
+		t.Fatalf("long two-segment budget = %v, want 10s", got)
+	}
+	// Three short segments also get 10s budget.
+	snap.Segments = []domain.SubtitleSegment{
+		{State: domain.SegmentDraft, RawText: "短句一"},
+		{State: domain.SegmentEdited, RawText: "短句二"},
+		{State: domain.SegmentDraft, RawText: "短句三"},
+	}
+	if got := ctrl.canvasFlushBudget(snap); got != 10*time.Second {
+		t.Fatalf("three-segment budget = %v, want 10s", got)
 	}
 }
 
@@ -453,9 +465,9 @@ func TestCanvasDeleteOnlyIsEdited(t *testing.T) {
 	})
 	defer orch.Close()
 	cs := canvasSession{ctrl: &Controller{now: time.Now}, doc: doc, orch: orch, feed: canvas.NewFeedPolicy(doc, canvas.FeedConfig{}, nil)}
-	text, _, _, edited, _, err := cs.flushAndCommit(t.Context(), "刚刚识别成功率很低。撤销上一句")
-	if err != nil || !edited || text != "" {
-		t.Fatalf("edited=%t text=%q err=%v", edited, text, err)
+	res := cs.flushAndCommit(t.Context(), "刚刚识别成功率很低。撤销上一句")
+	if res.flushErr != nil || !res.edited || !res.finalApplied || !res.hasSelfEdit || res.text != "" {
+		t.Fatalf("unexpected commit result: %+v", res)
 	}
 }
 
@@ -492,5 +504,268 @@ func TestCanvasFinalTimeoutAfterLiveEdit(t *testing.T) {
 	entry := page.Entries[0]
 	if entry.PolishStatus != domain.PolishFailed || entry.PolishMessage.Key != "history.polishReason.timeout" || entry.ProcessedText != "已经改过的句子。" {
 		t.Fatal(entry)
+	}
+}
+
+func TestLiveCanvasTimeoutFallsBackToStandardPolish(t *testing.T) {
+	var seenReq domain.PolishRequest
+	var polishCalls atomic.Int32
+	formatted := "请帮我完成以下两件事：\n\n1. 修复超时兜底。\n2. 保持多要点分段输出。"
+
+	factory := func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+		return &fakeCanvasDriverSession{
+			name: "codex",
+			runTurn: func(ctx context.Context, turn canvas.DeltaTurn, tool canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+				if turn.Final {
+					<-ctx.Done()
+					return canvas.TurnMeta{Driver: "codex"}, ctx.Err()
+				}
+				// Simulate a partial live edit that is NOT a self_edit; fallback must use clean rawText.
+				partial := "半成品中间稿"
+				args, _ := json.Marshal(map[string]any{"ops": []canvas.PatchOp{{Op: "replace", SegID: turn.Segments[0].ID, DisplayText: &partial, Kind: "polish"}}})
+				tool(ctx, "subtitle_patch", args)
+				return canvas.TurnMeta{Driver: "codex"}, nil
+			},
+		}, nil
+	}
+	client := &fakePolishClient{
+		polish: func(_ context.Context, req domain.PolishRequest) (string, error) {
+			polishCalls.Add(1)
+			seenReq = req
+			return formatted, nil
+		},
+	}
+	native := &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Herdr", BundleID: "dev.herdr.app"}}
+	ctrl, sub, emit := canvasTestFixture(t, factory, nil, native, client, func(s *domain.Settings) {
+		s.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost:1234/v1", Model: "gpt-fallback"}
+	})
+
+	raw := "帮我完成两件事，第一修复超时兜底，第二保持多要点分段输出。"
+	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	emit(raw)
+	time.Sleep(80 * time.Millisecond)
+	if err := ctrl.StopRecording(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	awaitPhase(t, sub, domain.CapsuleSuccess)
+
+	if polishCalls.Load() != 1 {
+		t.Fatalf("expected 1 fallback polishDictation call, got %d", polishCalls.Load())
+	}
+	if seenReq.Text != raw {
+		t.Fatalf("expected fallback input to use clean rawText %q, got %q", raw, seenReq.Text)
+	}
+	if seenReq.Scene.Kind != domain.SceneCodeComment {
+		t.Fatalf("expected SceneCodeComment on Herdr, got %+v", seenReq.Scene)
+	}
+	if len(native.injections) != 1 || native.injections[0].Text != formatted {
+		t.Fatalf("expected formatted multi-paragraph injection %q, got %+v", formatted, native.injections)
+	}
+	page, err := ctrl.SearchHistory(t.Context(), domain.HistoryQuery{})
+	if err != nil || len(page.Entries) != 1 {
+		t.Fatalf("history=%v err=%v", page, err)
+	}
+	entry := page.Entries[0]
+	if entry.PolishStatus != domain.PolishDone || entry.SceneID != string(domain.SceneCodeComment) || entry.LLMProvider != "openai" || entry.ProcessedText != formatted {
+		t.Fatalf("unexpected history entry after fallback: %+v", entry)
+	}
+}
+
+func TestLiveCanvasUnappliedFinalFallsBackToStandardPolish(t *testing.T) {
+	var polishCalls atomic.Int32
+	formatted := "- 第一点\n- 第二点"
+
+	// Final turn succeeds with nil error but applies zero subtitle_patch ops -> finalApplied == false!
+	factory := func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+		return &fakeCanvasDriverSession{
+			name: "codex",
+			runTurn: func(_ context.Context, _ canvas.DeltaTurn, _ canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+				return canvas.TurnMeta{Driver: "codex"}, nil
+			},
+		}, nil
+	}
+	client := &fakePolishClient{
+		polish: func(_ context.Context, req domain.PolishRequest) (string, error) {
+			polishCalls.Add(1)
+			return formatted, nil
+		},
+	}
+	native := &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Herdr"}}
+	ctrl, sub, emit := canvasTestFixture(t, factory, nil, native, client, func(s *domain.Settings) {
+		s.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost:1234/v1", Model: "gpt-fallback"}
+	})
+
+	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	emit("第一点排查缓存第二点排查超时")
+	if err := ctrl.StopRecording(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	awaitPhase(t, sub, domain.CapsuleSuccess)
+
+	if polishCalls.Load() != 1 {
+		t.Fatalf("expected fallback polish when finalApplied=false, got %d calls", polishCalls.Load())
+	}
+	if len(native.injections) != 1 || native.injections[0].Text != formatted {
+		t.Fatalf("expected fallback formatted text %q, got %+v", formatted, native.injections)
+	}
+}
+
+func TestLiveCanvasSkipNeverTriggersFallbackPolish(t *testing.T) {
+	var polishCalls atomic.Int32
+	turnStarted := make(chan struct{}, 2)
+
+	factory := func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+		return &fakeCanvasDriverSession{
+			name: "codex",
+			runTurn: func(ctx context.Context, _ canvas.DeltaTurn, _ canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+				select {
+				case turnStarted <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				return canvas.TurnMeta{Driver: "codex"}, ctx.Err()
+			},
+		}, nil
+	}
+	client := &fakePolishClient{
+		polish: func(_ context.Context, req domain.PolishRequest) (string, error) {
+			polishCalls.Add(1)
+			return "SHOULD_NOT_RUN", nil
+		},
+	}
+	native := &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Herdr"}}
+	ctrl, sub, emit := canvasTestFixture(t, factory, nil, native, client, func(s *domain.Settings) {
+		s.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost:1234/v1", Model: "gpt-fallback"}
+	})
+	ctrl.deps.CanvasFinalFlushTimeout = 2 * time.Second
+
+	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	emit("用户主动按空格跳过不能触发兜底")
+	if err := ctrl.StopRecording(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	awaitValue(t, turnStarted)
+	if err := ctrl.SkipPolish(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	awaitPhase(t, sub, domain.CapsuleSuccess)
+
+	if polishCalls.Load() != 0 {
+		t.Fatalf("expected zero fallback polish calls when skipped, got %d", polishCalls.Load())
+	}
+	if len(native.injections) != 1 || native.injections[0].Text != "用户主动按空格跳过不能触发兜底" {
+		t.Fatalf("unexpected skipped text: %+v", native.injections)
+	}
+	page, err := ctrl.SearchHistory(t.Context(), domain.HistoryQuery{})
+	if err != nil || len(page.Entries) != 1 || page.Entries[0].PolishStatus != domain.PolishSkipped {
+		t.Fatalf("expected PolishSkipped in history, got %+v err=%v", page, err)
+	}
+}
+
+func TestLiveCanvasTimeoutAfterSelfEditPreservesSelfEditInFallback(t *testing.T) {
+	selfEdited := make(chan struct{}, 1)
+	var seenFallbackInput string
+
+	factory := func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+		return &fakeCanvasDriverSession{
+			name: "codex",
+			runTurn: func(ctx context.Context, turn canvas.DeltaTurn, tool canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+				if turn.Final {
+					<-ctx.Done()
+					return canvas.TurnMeta{Driver: "codex"}, ctx.Err()
+				}
+				revised := "保留最终意图的内容。"
+				args, _ := json.Marshal(map[string]any{"ops": []canvas.PatchOp{{
+					Op:          "replace",
+					SegID:       turn.Segments[0].ID,
+					DisplayText: &revised,
+					Kind:        "self_edit",
+					Reason:      "口头自纠",
+				}}})
+				if _, ok := tool(ctx, "subtitle_patch", args); ok {
+					select {
+					case selfEdited <- struct{}{}:
+					default:
+					}
+				}
+				return canvas.TurnMeta{Driver: "codex"}, nil
+			},
+		}, nil
+	}
+	client := &fakePolishClient{
+		polish: func(_ context.Context, req domain.PolishRequest) (string, error) {
+			seenFallbackInput = req.Text
+			return "精排：" + req.Text, nil
+		},
+	}
+	native := &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Herdr"}}
+	ctrl, sub, emit := canvasTestFixture(t, factory, nil, native, client, func(s *domain.Settings) {
+		s.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost:1234/v1", Model: "gpt-fallback"}
+	})
+
+	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	emit("前面这段不要了，删掉，保留最终意图的内容。")
+	awaitValue(t, selfEdited)
+	if err := ctrl.StopRecording(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	awaitPhase(t, sub, domain.CapsuleSuccess)
+
+	if seenFallbackInput != "保留最终意图的内容。" {
+		t.Fatalf("expected fallback input to preserve self_edit committedText, got %q", seenFallbackInput)
+	}
+	if len(native.injections) != 1 || native.injections[0].Text != "精排：保留最终意图的内容。" {
+		t.Fatalf("unexpected injected text: %+v", native.injections)
+	}
+}
+
+func TestLiveCanvasFallbackPolishFailureMarksFailedAndDeliversText(t *testing.T) {
+	factory := func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+		return &fakeCanvasDriverSession{
+			name: "codex",
+			runTurn: func(ctx context.Context, _ canvas.DeltaTurn, _ canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+				<-ctx.Done()
+				return canvas.TurnMeta{Driver: "codex"}, ctx.Err()
+			},
+		}, nil
+	}
+	client := &fakePolishClient{
+		polish: func(_ context.Context, _ domain.PolishRequest) (string, error) {
+			return "", context.DeadlineExceeded
+		},
+	}
+	native := &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Herdr"}}
+	ctrl, sub, emit := canvasTestFixture(t, factory, nil, native, client, func(s *domain.Settings) {
+		s.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost:1234/v1", Model: "gpt-fallback"}
+	})
+
+	raw := "超时后兜底模型也失败时仍然交付原文"
+	if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	emit(raw)
+	if err := ctrl.StopRecording(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	awaitPhase(t, sub, domain.CapsuleSuccess)
+
+	if len(native.injections) != 1 || native.injections[0].Text != raw {
+		t.Fatalf("expected raw fallback text %q, got %+v", raw, native.injections)
+	}
+	page, err := ctrl.SearchHistory(t.Context(), domain.HistoryQuery{})
+	if err != nil || len(page.Entries) != 1 {
+		t.Fatalf("history=%v err=%v", page, err)
+	}
+	entry := page.Entries[0]
+	if entry.PolishStatus != domain.PolishFailed || entry.PolishMessage.Key != "history.polishReason.timeout" {
+		t.Fatalf("expected PolishFailed timeout, got %+v", entry)
 	}
 }

@@ -114,8 +114,7 @@ func (s *CodexSession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolC
 		RejectDirty: true,
 		EarlyExit: func(tool string, respJSON json.RawMessage) bool {
 			if tool == "subtitle_patch" {
-				recordAppliedSegs(respJSON, appliedSet)
-				return turn.Final && allBatchSegsApplied(batchSet, appliedSet)
+				return shouldEarlyExitFinalPatch(turn.Final, respJSON, batchSet, appliedSet)
 			}
 			return false
 		},
@@ -154,16 +153,35 @@ func (s *CodexSession) Close() error {
 	return s.thread.Close()
 }
 
-func recordAppliedSegs(respJSON json.RawMessage, applied map[string]bool) {
+func recordAppliedSegs(respJSON json.RawMessage, applied map[string]bool) (PatchResponse, int, bool) {
 	var parsed PatchResponse
 	if json.Unmarshal(respJSON, &parsed) != nil {
-		return
+		return PatchResponse{}, 0, false
 	}
+	appliedCount := 0
 	for _, r := range parsed.Results {
 		if r.Applied {
-			applied[r.SegID] = true
+			appliedCount++
+			if r.SegID != "" {
+				applied[r.SegID] = true
+			}
+			if r.MergedInto != "" {
+				applied[r.MergedInto] = true
+			}
 		}
 	}
+	return parsed, appliedCount, true
+}
+
+func shouldEarlyExitFinalPatch(turnFinal bool, respJSON json.RawMessage, batchSet, appliedSet map[string]bool) bool {
+	parsed, appliedCount, ok := recordAppliedSegs(respJSON, appliedSet)
+	if !ok || !turnFinal {
+		return false
+	}
+	if !parsed.OK || hasRetryablePatchError(respJSON) {
+		return false
+	}
+	return allBatchSegsApplied(batchSet, appliedSet) || appliedCount > 0
 }
 
 func allBatchSegsApplied(batch, applied map[string]bool) bool {

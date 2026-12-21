@@ -17,7 +17,7 @@ import (
 
 const (
 	defaultCanvasFinalFlushTimeout = canvas.DefaultFinalFlushBudget
-	maxCanvasFinalFlushTimeout     = 6 * time.Second
+	maxCanvasFinalFlushTimeout     = 10 * time.Second
 	defaultCanvasTickInterval      = 100 * time.Millisecond
 )
 
@@ -66,26 +66,30 @@ type canvasSession struct {
 }
 
 func (c *Controller) canvasFlushBudget(snap domain.SubtitleCanvas) time.Duration {
-	base := c.deps.CanvasFinalFlushTimeout
-	if base <= 0 {
-		base = defaultCanvasFinalFlushTimeout
+	if base := c.deps.CanvasFinalFlushTimeout; base > 0 {
+		if base > maxCanvasFinalFlushTimeout {
+			return maxCanvasFinalFlushTimeout
+		}
+		return base
 	}
-	if base > maxCanvasFinalFlushTimeout {
-		return maxCanvasFinalFlushTimeout
-	}
+	base := defaultCanvasFinalFlushTimeout
 	segmentCount := 0
+	totalRunes := 0
 	for _, seg := range snap.Segments {
 		if seg.State == domain.SegmentDeleted || seg.State == domain.SegmentCommitted {
 			continue
 		}
-		if utf8.RuneCountInString(seg.RawText) >= 45 || utf8.RuneCountInString(seg.DisplayText) >= 45 {
+		rawLen := utf8.RuneCountInString(seg.RawText)
+		dispLen := utf8.RuneCountInString(seg.DisplayText)
+		if rawLen >= 45 || dispLen >= 45 {
 			return maxCanvasFinalFlushTimeout
 		}
+		totalRunes += max(rawLen, dispLen)
 		if seg.State == domain.SegmentDraft || seg.State == domain.SegmentEdited {
 			segmentCount++
 		}
 	}
-	if segmentCount >= 3 {
+	if segmentCount >= 3 || totalRunes >= 45 {
 		return maxCanvasFinalFlushTimeout
 	}
 	return base
@@ -424,24 +428,36 @@ func (cs *canvasSession) cancelAndReset() {
 	cs.feedMu.Unlock()
 }
 
-func (cs *canvasSession) flushAndCommit(ctx context.Context, finalRaw string) (text string, finalSnap domain.SubtitleCanvas, skipped bool, edited bool, driver string, flushErr error) {
+type canvasCommitResult struct {
+	text         string
+	finalSnap    domain.SubtitleCanvas
+	skipped      bool
+	edited       bool
+	finalApplied bool
+	hasSelfEdit  bool
+	driver       string
+	flushErr     error
+}
+
+func (cs *canvasSession) flushAndCommit(ctx context.Context, finalRaw string) canvasCommitResult {
 	if cs == nil {
-		return finalRaw, domain.SubtitleCanvas{}, false, false, "", nil
+		return canvasCommitResult{text: finalRaw}
 	}
 	cs.stopTicker()
 
 	started := time.Now()
 	cs.orch.BeginFinal()
-	// Feed final STT transcript so any trailing words spoken right before release are included.
+	// Feed final STT transcript safely so trailing words are included without duplicating frozen text.
 	if strings.TrimSpace(finalRaw) != "" {
 		cs.feedMu.Lock()
-		_ = cs.feed.OnPartial(finalRaw, cs.ctrl.now())
+		_ = cs.feed.OnFinal(finalRaw, cs.ctrl.now())
 		cs.feedMu.Unlock()
 	}
 	cs.feedMu.Lock()
 	_, _ = cs.feed.Flush()
 	cs.feedMu.Unlock()
 
+	var flushErr error
 	if cs.isSkipped() {
 		_ = cs.orch.Interrupt()
 	} else {
@@ -452,9 +468,11 @@ func (cs *canvasSession) flushAndCommit(ctx context.Context, finalRaw string) (t
 		}
 	}
 
-	skipped = cs.isSkipped()
-	text = cs.doc.CommitText()
-	finalSnap = cs.doc.Snapshot()
+	skipped := cs.isSkipped()
+	text := cs.doc.CommitText()
+	finalSnap := cs.doc.Snapshot()
+	hasSelfEdit := cs.doc.HasSelfEdit()
+	edited := false
 	for _, seg := range finalSnap.Segments {
 		if seg.State == domain.SegmentDeleted || seg.State == domain.SegmentEdited || (seg.State == domain.SegmentCommitted && seg.DisplayText != seg.RawText) {
 			edited = true
@@ -464,10 +482,11 @@ func (cs *canvasSession) flushAndCommit(ctx context.Context, finalRaw string) (t
 	if !edited && strings.TrimSpace(text) == "" {
 		text = finalRaw
 	}
-	log.Printf("live canvas final_applied=%t final_timeout=%t elapsed_ms=%d skipped=%t edited=%t",
-		!skipped && flushErr == nil && cs.orch.FinalApplied(), errors.Is(flushErr, context.DeadlineExceeded), time.Since(started).Milliseconds(), skipped, edited)
+	finalApplied := !skipped && flushErr == nil && cs.orch.FinalApplied()
+	log.Printf("live canvas final_applied=%t final_timeout=%t elapsed_ms=%d skipped=%t edited=%t self_edit=%t",
+		finalApplied, errors.Is(flushErr, context.DeadlineExceeded), time.Since(started).Milliseconds(), skipped, edited, hasSelfEdit)
 	cs.stateMu.Lock()
-	driver = cs.driver
+	driver := cs.driver
 	if driver == "" {
 		driver = finalSnap.AgentStatus.Driver
 	}
@@ -485,7 +504,16 @@ func (cs *canvasSession) flushAndCommit(ctx context.Context, finalRaw string) (t
 	cs.feedMu.Lock()
 	cs.feed.Reset()
 	cs.feedMu.Unlock()
-	return text, finalSnap, skipped, edited, driver, flushErr
+	return canvasCommitResult{
+		text:         text,
+		finalSnap:    finalSnap,
+		skipped:      skipped,
+		edited:       edited,
+		finalApplied: finalApplied,
+		hasSelfEdit:  hasSelfEdit,
+		driver:       driver,
+		flushErr:     flushErr,
+	}
 }
 
 // ResetCanvasSession closes the warm live-canvas driver thread and clears its

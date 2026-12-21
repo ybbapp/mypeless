@@ -132,6 +132,7 @@ func (s *APISession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolCal
 		}
 
 		needsRetry := false
+		cleanFinalPatch := false
 		for _, tc := range resp.Message.ToolCalls {
 			rawArgs := json.RawMessage(tc.Function.Arguments)
 			if len(rawArgs) == 0 {
@@ -148,16 +149,19 @@ func (s *APISession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolCal
 				Content:    string(toolResp),
 			})
 			if tc.Function.Name == "subtitle_patch" {
-				recordAppliedSegs(toolResp, appliedSet)
+				parsed, appliedCount, ok := recordAppliedSegs(toolResp, appliedSet)
 				if hasRetryablePatchError(toolResp) {
 					needsRetry = true
+				} else if turn.Final && ok && parsed.OK && appliedCount > 0 {
+					cleanFinalPatch = true
 				}
 			}
 		}
 
-		// Tail 'ok' elimination: once every segment in this batch is updated with
-		// no retryable conflicts, return immediately without another HTTP turn.
-		if allBatchSegsApplied(batchSet, appliedSet) && !needsRetry {
+		// Tail 'ok' elimination: once every segment in this batch is updated (or a
+		// clean whole-draft final patch succeeded) with no retryable conflicts,
+		// return immediately without another HTTP turn.
+		if !needsRetry && (allBatchSegsApplied(batchSet, appliedSet) || cleanFinalPatch) {
 			earlyExit = true
 			break
 		}

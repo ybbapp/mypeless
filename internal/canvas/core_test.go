@@ -1649,3 +1649,74 @@ func TestCodexOrchestratorEndToEndStallPrevention(t *testing.T) {
 		}
 	})
 }
+
+func TestPromptMultiLineFormattingAndCommitPreservesNewlines(t *testing.T) {
+	inst := BaseInstructions()
+	for _, want := range []string{
+		`final="false"`,
+		`final="true"`,
+		`Do NOT reflow structure`,
+		`\n\n`,
+		`bullets (- )`,
+		`numbered lists (1. )`,
+		`op: "merge"`,
+		`op: "delete"`,
+	} {
+		if !strings.Contains(inst, want) {
+			t.Fatalf("BaseInstructions missing %q:\n%s", want, inst)
+		}
+	}
+
+	tools := DefaultTools()
+	if len(tools) == 0 || tools[0].Name != "subtitle_patch" {
+		t.Fatalf("expected subtitle_patch as first tool, got %+v", tools)
+	}
+	if !json.Valid(tools[0].InputSchema) {
+		t.Fatalf("subtitle_patch InputSchema is not valid JSON: %s", tools[0].InputSchema)
+	}
+	schemaStr := string(tools[0].InputSchema)
+	for _, want := range []string{`\\n\\n`, `\\n- `, `\\n1. `} {
+		if !strings.Contains(schemaStr, want) {
+			t.Fatalf("subtitle_patch display_text schema missing %q:\n%s", want, schemaStr)
+		}
+	}
+
+	// CommitText must preserve \n and \n\n verbatim after merge/replace.
+	doc := NewSubtitleDocument("multiline", nil)
+	s1 := doc.AddDraft("第一个问题先排查超时原因", false)
+	s2 := doc.AddDraft("第二个问题需要支持多行分段和列表输出", false)
+	formatted := "请帮我处理以下两件事：\n\n1. 先排查 6 秒超时原因。\n2. 支持多行分段和列表输出。"
+	resp := doc.ApplyPatch(PatchRequest{
+		Epoch: doc.Epoch(),
+		Ops: []PatchOp{
+			{SegID: s2.ID, Op: "merge", MergeIntoSegID: s1.ID, DisplayText: strPtr(formatted), Kind: "polish", Reason: "合并分段整理"},
+		},
+	})
+	if !resp.OK {
+		t.Fatalf("merge with multiline text failed: %+v", resp)
+	}
+	if got := doc.CommitText(); got != formatted {
+		t.Fatalf("CommitText did not preserve newlines:\ngot:  %q\nwant: %q", got, formatted)
+	}
+
+	// Deduplicating heavy repeated stutter must NOT be rejected by isTruncatedDraft.
+	doc2 := NewSubtitleDocument("dedup", nil)
+	repeated := "现在这个版本的现在这个版本的现在这个版本的现在这个版本的话"
+	cleaned := "现在这个版本的话"
+	s3 := doc2.AddDraft(repeated, false)
+	resp = doc2.ApplyPatch(PatchRequest{
+		Epoch: doc2.Epoch(),
+		Ops:   []PatchOp{{SegID: s3.ID, Op: "replace", Kind: "polish", Reason: "去重", DisplayText: strPtr(cleaned)}},
+	})
+	if !resp.OK || doc2.CommitText() != cleaned {
+		t.Fatalf("expected dedup replace allowed, got %+v text=%q", resp, doc2.CommitText())
+	}
+	// Even with empty reason, heavy repeat dedup with high 2-gram preservation is allowed.
+	if isTruncatedDraft(repeated, cleaned, "polish", "") {
+		t.Fatalf("expected heavy repeat dedup not flagged as truncated")
+	}
+	// Genuine truncation remains blocked.
+	if !isTruncatedDraft("今天下午我们要把整个实时字幕画布的内核还有单元测试全部完成", "完成了", "polish", "") {
+		t.Fatalf("expected genuine truncation to remain blocked")
+	}
+}

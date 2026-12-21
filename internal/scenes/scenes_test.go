@@ -386,3 +386,33 @@ func TestDevelopmentAppsAndSceneAliases(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestSceneCodeCommentFormattingAndDevInstructionRules(t *testing.T) {
+	scene, ok := BuiltinByID(string(domain.SceneCodeComment))
+	if !ok {
+		t.Fatal("missing built-in SceneCodeComment")
+	}
+	for _, want := range []string{
+		"AI coding agents",
+		"2 or more distinct points",
+		`\n\n`,
+		"bullets (- )",
+		"numbered items (1. ",
+		"2–4",
+		"Preserve commands",
+		"NEVER cram",
+	} {
+		if !strings.Contains(scene.Prompt, want) {
+			t.Fatalf("SceneCodeComment prompt missing %q:\n%s", want, scene.Prompt)
+		}
+	}
+
+	// Verify ToolGuidance keeps formatting guidance while stripping single-shot "Output ONLY".
+	guidance := ToolGuidance(domain.PolishRequest{Scene: scene})
+	if !strings.Contains(guidance, `\n\n`) || !strings.Contains(guidance, "Preserve commands") {
+		t.Fatalf("ToolGuidance lost formatting guidance:\n%s", guidance)
+	}
+	if strings.Contains(guidance, "Output ONLY") {
+		t.Fatalf("ToolGuidance should strip Output ONLY line:\n%s", guidance)
+	}
+}

@@ -746,11 +746,23 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 
 	exec := NewToolExecutor(o.doc, driver)
 	exec.WithBatch(epoch, activeBatchIDs)
+	var patchMu sync.Mutex
+	execApplied := make(map[string]bool, len(activeBatchIDs))
+	execCleanPatch := false
 	guardedExec := func(c context.Context, tool string, args json.RawMessage) (json.RawMessage, bool) {
 		if turnCtx.Err() != nil || c.Err() != nil {
 			return json.RawMessage(`{"ok":false,"error":"turn_expired"}`), false
 		}
-		return exec.Execute(c, tool, args)
+		resp, ok := exec.Execute(c, tool, args)
+		if tool == "subtitle_patch" {
+			patchMu.Lock()
+			parsed, appliedCount, valid := recordAppliedSegs(resp, execApplied)
+			if valid && parsed.OK && appliedCount > 0 && !hasRetryablePatchError(resp) {
+				execCleanPatch = true
+			}
+			patchMu.Unlock()
+		}
+		return resp, ok
 	}
 
 	turn := DeltaTurn{RecentSegments: seed,
@@ -837,11 +849,17 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 		}
 	}
 	if isFinal {
-		applied := make(map[string]bool, len(meta.PatchedSegIDs))
+		patchMu.Lock()
+		applied := make(map[string]bool, len(meta.PatchedSegIDs)+len(execApplied))
+		for id := range execApplied {
+			applied[id] = true
+		}
+		cleanPatch := execCleanPatch
+		patchMu.Unlock()
 		for _, id := range meta.PatchedSegIDs {
 			applied[id] = true
 		}
-		o.finalApplied = err == nil && allBatchSegsApplied(o.inFlightIDs, applied)
+		o.finalApplied = err == nil && (allBatchSegsApplied(o.inFlightIDs, applied) || (cleanPatch && len(applied) > 0))
 	}
 	if isFinal || !errors.Is(err, context.Canceled) {
 		o.lastErr = err

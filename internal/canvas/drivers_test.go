@@ -117,32 +117,81 @@ func TestHelperFakeCodexServer(t *testing.T) {
 			}
 			write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
 
-			// Emit a dynamic tool call patching s1.
-			write(map[string]any{
-				"jsonrpc": "2.0",
-				"id":      9001,
-				"method":  "item/tool/call",
-				"params": map[string]any{
-					"threadId": tid,
-					"tool":     "subtitle_patch",
-					"arguments": map[string]any{
-						"ops": []map[string]any{
-							{
-								"seg_id":       "s1",
-								"op":           "replace",
-								"display_text": "Codex 校准完成",
-								"kind":         "term_fix",
-								"reason":       "假服务器测试",
-							},
+			// Emit a dynamic tool call according to fake server mode.
+			emitPatch := func(callID int, ops []map[string]any) map[string]any {
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      callID,
+					"method":  "item/tool/call",
+					"params": map[string]any{
+						"threadId": tid,
+						"tool":     "subtitle_patch",
+						"arguments": map[string]any{
+							"ops": ops,
 						},
 					},
-				},
-			})
-
-			// Wait for tool result.
-			if toolRespLine, err := reader.ReadBytes('\n'); err == nil {
+				})
 				var tr map[string]any
-				_ = json.Unmarshal(toolRespLine, &tr)
+				if toolRespLine, err := reader.ReadBytes('\n'); err == nil {
+					_ = json.Unmarshal(toolRespLine, &tr)
+				}
+				return tr
+			}
+
+			switch mode {
+			case "early_exit_merge":
+				emitPatch(9001, []map[string]any{
+					{
+						"seg_id":            "s2",
+						"op":                "merge",
+						"merge_into_seg_id": "s1",
+						"display_text":      "第一点\n\n第二点",
+						"kind":              "polish",
+						"reason":            "合并分段",
+					},
+				})
+			case "early_exit_partial_clean":
+				// s1 is already clean; only s2 is patched.
+				emitPatch(9001, []map[string]any{
+					{
+						"seg_id":       "s2",
+						"op":           "replace",
+						"display_text": "第二段已整理。",
+						"kind":         "polish",
+						"reason":       "整理第二段",
+					},
+				})
+			case "early_exit_conflict_retry":
+				// First call uses stale expected_rev -> revision_conflict; must NOT early-exit!
+				emitPatch(9001, []map[string]any{
+					{
+						"seg_id":       "s1",
+						"op":           "replace",
+						"expected_rev": 99,
+						"display_text": "冲突草稿",
+						"kind":         "polish",
+					},
+				})
+				// Second call retries with current rev=1 and succeeds -> triggers early exit.
+				emitPatch(9002, []map[string]any{
+					{
+						"seg_id":       "s1",
+						"op":           "replace",
+						"expected_rev": 1,
+						"display_text": "冲突重试成功",
+						"kind":         "polish",
+					},
+				})
+			default:
+				tr := emitPatch(9001, []map[string]any{
+					{
+						"seg_id":       "s1",
+						"op":           "replace",
+						"display_text": "Codex 校准完成",
+						"kind":         "term_fix",
+						"reason":       "假服务器测试",
+					},
+				})
 				res, _ := tr["result"].(map[string]any)
 				if res["success"] != true {
 					fmt.Fprintf(os.Stderr, "expected tool success=true, got %v\n", tr)
@@ -165,9 +214,9 @@ func TestHelperFakeCodexServer(t *testing.T) {
 				},
 			})
 
-			// In early_exit mode, intentionally delay turn/completed to prove
+			// In early_exit modes, intentionally delay turn/completed to prove
 			// Final turns return immediately after subtitle_patch succeeds.
-			if mode == "early_exit" {
+			if strings.HasPrefix(mode, "early_exit") {
 				time.Sleep(5 * time.Second)
 			}
 			write(map[string]any{
@@ -292,6 +341,140 @@ func TestCodexDriverFinalEarlyExit(t *testing.T) {
 	if elapsed > 2*time.Second {
 		t.Fatalf("expected early exit before 5s delayed turn/completed, took %v", elapsed)
 	}
+}
+
+func TestCodexDriverFinalEarlyExitMergePartialCleanAndConflictRetry(t *testing.T) {
+	t.Run("merge op records MergedInto and triggers EarlyExit immediately", func(t *testing.T) {
+		pool := newFakeCodexPool(t, "early_exit_merge")
+		defer pool.Close()
+
+		sess, err := OpenCodexSession(t.Context(), pool, SessionInit{
+			SessionID:             "early-merge",
+			BaseInstructions:      BaseInstructions(),
+			DeveloperInstructions: DeveloperInstructions(PromptInput{}),
+			Tools:                 DefaultTools(),
+		})
+		if err != nil {
+			t.Fatalf("OpenSession failed: %v", err)
+		}
+		defer sess.Close()
+
+		doc := NewSubtitleDocument("early-merge", nil)
+		s1 := doc.AddDraft("第一段", false)
+		s2 := doc.AddDraft("第二段", false)
+		exec := NewToolExecutor(doc, "codex")
+		exec.WithBatch(doc.Epoch(), []string{s1.ID, s2.ID})
+
+		start := time.Now()
+		meta, err := sess.RunTurn(t.Context(), DeltaTurn{
+			Epoch:      doc.Epoch(),
+			DocVersion: doc.DocVersion(),
+			Final:      true,
+			Segments:   []domain.SubtitleSegment{s1, s2},
+		}, exec.Execute)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("RunTurn failed: %v", err)
+		}
+		if !meta.EarlyExit {
+			t.Fatalf("expected EarlyExit=true after merge op")
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("expected early exit before 5s delayed turn/completed, took %v", elapsed)
+		}
+		if got := doc.CommitText(); got != "第一点\n\n第二点" {
+			t.Fatalf("unexpected merged text: %q", got)
+		}
+	})
+
+	t.Run("partial-clean final batch triggers EarlyExit immediately", func(t *testing.T) {
+		pool := newFakeCodexPool(t, "early_exit_partial_clean")
+		defer pool.Close()
+
+		sess, err := OpenCodexSession(t.Context(), pool, SessionInit{
+			SessionID:             "early-partial",
+			BaseInstructions:      BaseInstructions(),
+			DeveloperInstructions: DeveloperInstructions(PromptInput{}),
+			Tools:                 DefaultTools(),
+		})
+		if err != nil {
+			t.Fatalf("OpenSession failed: %v", err)
+		}
+		defer sess.Close()
+
+		doc := NewSubtitleDocument("early-partial", nil)
+		s1 := doc.AddDraft("第一段已经干净。", false)
+		s2 := doc.AddDraft("第二段原始", false)
+		exec := NewToolExecutor(doc, "codex")
+		exec.WithBatch(doc.Epoch(), []string{s1.ID, s2.ID})
+
+		start := time.Now()
+		meta, err := sess.RunTurn(t.Context(), DeltaTurn{
+			Epoch:      doc.Epoch(),
+			DocVersion: doc.DocVersion(),
+			Final:      true,
+			Segments:   []domain.SubtitleSegment{s1, s2},
+		}, exec.Execute)
+		elapsed := time.Since(start)
+		if err != nil {
+			t.Fatalf("RunTurn failed: %v", err)
+		}
+		if !meta.EarlyExit {
+			t.Fatalf("expected EarlyExit=true on partial-clean final patch")
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("expected early exit before 5s delayed turn/completed, took %v", elapsed)
+		}
+		if got := doc.CommitText(); got != "第一段已经干净。第二段已整理。" {
+			t.Fatalf("unexpected committed text: %q", got)
+		}
+	})
+
+	t.Run("revision_conflict does NOT early-exit and allows retry to succeed", func(t *testing.T) {
+		pool := newFakeCodexPool(t, "early_exit_conflict_retry")
+		defer pool.Close()
+
+		sess, err := OpenCodexSession(t.Context(), pool, SessionInit{
+			SessionID:             "early-conflict",
+			BaseInstructions:      BaseInstructions(),
+			DeveloperInstructions: DeveloperInstructions(PromptInput{}),
+			Tools:                 DefaultTools(),
+		})
+		if err != nil {
+			t.Fatalf("OpenSession failed: %v", err)
+		}
+		defer sess.Close()
+
+		doc := NewSubtitleDocument("early-conflict", nil)
+		s1 := doc.AddDraft("原始段", false)
+		exec := NewToolExecutor(doc, "codex")
+		exec.WithBatch(doc.Epoch(), []string{s1.ID})
+
+		var patchCalls atomic.Int32
+		meta, err := sess.RunTurn(t.Context(), DeltaTurn{
+			Epoch:      doc.Epoch(),
+			DocVersion: doc.DocVersion(),
+			Final:      true,
+			Segments:   []domain.SubtitleSegment{s1},
+		}, func(ctx context.Context, tool string, args json.RawMessage) (json.RawMessage, bool) {
+			if tool == "subtitle_patch" {
+				patchCalls.Add(1)
+			}
+			return exec.Execute(ctx, tool, args)
+		})
+		if err != nil {
+			t.Fatalf("RunTurn failed: %v", err)
+		}
+		if patchCalls.Load() != 2 {
+			t.Fatalf("expected 2 subtitle_patch calls (conflict + retry), got %d", patchCalls.Load())
+		}
+		if !meta.EarlyExit {
+			t.Fatalf("expected EarlyExit=true after successful retry")
+		}
+		if got := doc.CommitText(); got != "冲突重试成功" {
+			t.Fatalf("expected retried text applied, got %q", got)
+		}
+	})
 }
 
 func TestCodexDriverIsolationFailureKillsProcessAndFallsBack(t *testing.T) {
