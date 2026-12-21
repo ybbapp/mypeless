@@ -1083,7 +1083,11 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 				})
 			})
 
-			// 2. Live caption calibration switch on main card ONLY for third-party providers.
+			// 2. Fallback models & priority failover
+			mygoui.Divider()
+			renderSettingsAIFallbackSection(s, lang, codexAvailable)
+
+			// 3. Live caption calibration switch on main card ONLY for third-party providers.
 			// For Codex, live calibration is a built-in default capability (toggle lives in Advanced).
 			mygoui.Show(func() bool { return selectedPresetID.Get() != string(domain.LLMCodex) }, func() {
 				mygoui.Column().Style(style.Gap(14)).Children(func() {
@@ -1268,6 +1272,612 @@ func renderSettingsAIPolishCard(s *appState, lang domain.Language) {
 			})
 		}, func() {
 			mygoui.Text(t(s.tr, lang, "settings.aiPolishOffHint")).Style(mutedTextStyle)
+		})
+	})
+}
+
+const maxFallbackModels = 4
+
+type llmCooldownController interface {
+	ModelCooldowns() []domain.LLMModelCooldown
+	ClearModelCooldown(key string)
+	ClearAllModelCooldowns()
+}
+
+func fallbackLLMPresets(lang domain.Language, codexAvailable bool) []llmPreset {
+	codexLbl := "Codex"
+	if !codexAvailable {
+		codexLbl = trBi(lang, "Codex (Missing)", "Codex（未安装）")
+	}
+	return []llmPreset{
+		{ID: string(domain.LLMCodex), Label: codexLbl},
+		{ID: "omlx", Label: "oMLX", Model: "Qwen3.5-4B"},
+		{ID: "openai", Label: "OpenAI", BaseURL: "https://api.openai.com/v1", Model: "gpt-4o-mini"},
+		{ID: "deepseek", Label: "DeepSeek", BaseURL: "https://api.deepseek.com/v1", Model: "deepseek-chat"},
+		{ID: "openrouter", Label: "OpenRouter", BaseURL: "https://openrouter.ai/api/v1", Model: "openai/gpt-4o-mini"},
+		{ID: "gemini", Label: "Gemini", BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", Model: "gemini-2.5-flash"},
+		{ID: "custom", Label: trBi(lang, "Custom", "自定义")},
+	}
+}
+
+func detectFallbackPresetID(cfg domain.LLMConfig) string {
+	if cfg.IsCodex() {
+		return string(domain.LLMCodex)
+	}
+	prov := strings.ToLower(strings.TrimSpace(cfg.Provider))
+	switch prov {
+	case "omlx", "openai", "deepseek", "openrouter", "gemini":
+		return prov
+	}
+	normURL := strings.TrimRight(strings.ToLower(strings.TrimSpace(cfg.BaseURL)), "/")
+	switch {
+	case strings.Contains(normURL, "api.openai.com"):
+		return "openai"
+	case strings.Contains(normURL, "api.deepseek.com"):
+		return "deepseek"
+	case strings.Contains(normURL, "openrouter.ai"):
+		return "openrouter"
+	case strings.Contains(normURL, "generativelanguage.googleapis.com"):
+		return "gemini"
+	default:
+		return "custom"
+	}
+}
+
+func fallbackPresetByID(presets []llmPreset, id string) llmPreset {
+	for _, p := range presets {
+		if strings.EqualFold(p.ID, id) {
+			return p
+		}
+	}
+	return presets[len(presets)-1]
+}
+
+func fallbackCredentialSlot(fb, primary domain.LLMConfig, idx int) string {
+	if k := strings.TrimSpace(fb.CredentialKey); k != "" {
+		return k
+	}
+	pid := detectFallbackPresetID(fb)
+	if !llmPresetNeedsAPIKey(pid) {
+		return ""
+	}
+	if strings.EqualFold(strings.TrimSpace(primary.Provider), pid) && strings.TrimSpace(primary.CredentialKey) != "" {
+		return strings.TrimSpace(primary.CredentialKey)
+	}
+	if pid == "custom" {
+		return fmt.Sprintf("llm.fallback.%d", idx+2)
+	}
+	return "llm." + pid
+}
+
+func nextDefaultFallbackPreset(presets []llmPreset, primary domain.LLMConfig, existing []domain.LLMConfig, codexAvailable bool) llmPreset {
+	used := map[string]bool{
+		strings.ToLower(strings.TrimSpace(detectFallbackPresetID(primary))): true,
+	}
+	for _, fb := range existing {
+		used[strings.ToLower(strings.TrimSpace(detectFallbackPresetID(fb)))] = true
+	}
+	order := []string{"deepseek", "openai", "openrouter", "gemini", "omlx", string(domain.LLMCodex), "custom"}
+	for _, id := range order {
+		if id == string(domain.LLMCodex) && !codexAvailable {
+			continue
+		}
+		if !used[id] {
+			return fallbackPresetByID(presets, id)
+		}
+	}
+	return fallbackPresetByID(presets, "custom")
+}
+
+func fallbackCooldownOptions(tr *i18n.Translator, lang domain.Language) []selectOption {
+	return []selectOption{
+		{Label: t(tr, lang, "settings.aiFallbackCooldown1m"), Value: "60"},
+		{Label: t(tr, lang, "settings.aiFallbackCooldown3m"), Value: "180"},
+		{Label: t(tr, lang, "settings.aiFallbackCooldown5m"), Value: "300"},
+		{Label: t(tr, lang, "settings.aiFallbackCooldown15m"), Value: "900"},
+	}
+}
+
+func fallbackCooldownOptionValue(seconds int) string {
+	switch {
+	case seconds <= 0:
+		return "300"
+	case seconds <= 90:
+		return "60"
+	case seconds <= 240:
+		return "180"
+	case seconds <= 600:
+		return "300"
+	default:
+		return "900"
+	}
+}
+
+func formatCooldownRemaining(tr *i18n.Translator, lang domain.Language, d time.Duration) string {
+	secs := int(math.Ceil(d.Seconds()))
+	if secs < 1 {
+		secs = 1
+	}
+	if secs < 60 {
+		return t(tr, lang, "settings.aiFallbackDurationSeconds", secs)
+	}
+	mins := secs / 60
+	remSecs := secs % 60
+	if mins < 60 {
+		if remSecs == 0 {
+			return t(tr, lang, "settings.aiFallbackDurationMinutesExact", mins)
+		}
+		return t(tr, lang, "settings.aiFallbackDurationMinutes", mins, remSecs)
+	}
+	hours := mins / 60
+	remMins := mins % 60
+	return t(tr, lang, "settings.aiFallbackDurationHours", hours, remMins)
+}
+
+func formatCooldownProviderName(prov string) string {
+	switch strings.ToLower(strings.TrimSpace(prov)) {
+	case string(domain.LLMCodex):
+		return "Codex"
+	case "omlx":
+		return "oMLX"
+	case "openai":
+		return "OpenAI"
+	case "deepseek":
+		return "DeepSeek"
+	case "openrouter":
+		return "OpenRouter"
+	case "gemini":
+		return "Gemini"
+	case "groq":
+		return "Groq"
+	case "ollama":
+		return "Ollama"
+	default:
+		return strings.TrimSpace(prov)
+	}
+}
+
+func formatCooldownModelName(cd domain.LLMModelCooldown) string {
+	model := strings.TrimSpace(cd.Model)
+	prov := formatCooldownProviderName(cd.Provider)
+	if strings.EqualFold(prov, "Codex") {
+		if model == "" || strings.EqualFold(model, string(domain.LLMCodex)) {
+			return "Codex"
+		}
+		return "Codex · " + model
+	}
+	if model != "" && prov != "" {
+		return prov + " · " + model
+	}
+	if model != "" {
+		return model
+	}
+	if prov != "" {
+		return prov
+	}
+	return cd.Key
+}
+
+func renderSettingsAIFallbackSection(s *appState, lang domain.Language, codexAvailable bool) {
+	draft := s.settingsDraft.Peek()
+	cooldownOpts := fallbackCooldownOptions(s.tr, lang)
+	cooldownSel := mygoui.NewSignal(labelForOption(cooldownOpts, fallbackCooldownOptionValue(draft.LLM.FallbackCooldownSeconds)))
+	watchChange(cooldownSel.Get, func(lbl string) {
+		val, ok := valueForOption(cooldownOpts, lbl)
+		if !ok {
+			return
+		}
+		var secs int
+		switch val {
+		case "60":
+			secs = 60
+		case "180":
+			secs = 180
+		case "900":
+			secs = 900
+		default:
+			secs = 300
+		}
+		cur := s.settingsDraft.Peek().LLM.FallbackCooldownSeconds
+		if cur <= 0 {
+			cur = domain.DefaultFallbackCooldownSeconds
+		}
+		if cur == secs {
+			return
+		}
+		s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+			c.LLM.FallbackCooldownSeconds = secs
+			return c
+		})
+		s.settingsDirty.Set(true)
+	})
+
+	cdCtrl, hasCDCtrl := s.ctrl.(llmCooldownController)
+	var initialCooldowns []domain.LLMModelCooldown
+	if hasCDCtrl {
+		initialCooldowns = cdCtrl.ModelCooldowns()
+	}
+	cooldownsSig := mygoui.NewSignalFunc(initialCooldowns, nil)
+	cooldownRev := mygoui.NewSignal(0)
+	var stopRefresh func()
+	var scheduleCooldownRefresh func()
+	scheduleCooldownRefresh = func() {
+		if stopRefresh != nil {
+			stopRefresh()
+			stopRefresh = nil
+		}
+		if !hasCDCtrl || s.uiCtx == nil || len(cooldownsSig.Peek()) == 0 {
+			return
+		}
+		stopRefresh = s.uiCtx.After(time.Second, func() {
+			stopRefresh = nil
+			next := cdCtrl.ModelCooldowns()
+			cooldownsSig.Set(next)
+			cooldownRev.Set(cooldownRev.Peek() + 1)
+			if len(next) > 0 {
+				scheduleCooldownRefresh()
+			}
+		})
+	}
+	scheduleCooldownRefresh()
+	mygoui.OnCleanup(func() {
+		if stopRefresh != nil {
+			stopRefresh()
+			stopRefresh = nil
+		}
+	})
+
+	fallbackRev := mygoui.NewSignal(0)
+	presets := fallbackLLMPresets(lang, codexAvailable)
+	presetLabels := make([]string, len(presets))
+	for i, p := range presets {
+		presetLabels[i] = p.Label
+	}
+
+	mygoui.Column().Style(style.Gap(10)).Children(func() {
+		// Section header + default cooldown selector
+		mygoui.Row().Style(
+			style.Direction(style.Horizontal),
+			style.Align(style.Center),
+			style.Justify(style.SpaceBetween),
+			style.Gap(10),
+			style.Wrap(true),
+		).Children(func() {
+			mygoui.Text(t(s.tr, lang, "settings.aiFallbackTitle")).Style(style.FontSize(13.5), style.FontWeight(style.Medium))
+			mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.NoShrink(true)).Children(func() {
+				mygoui.Text(t(s.tr, lang, "settings.aiFallbackCooldownLabel")).Style(smallLabelStyle)
+				mygoui.Select(cooldownSel, optionLabels(cooldownOpts)).Label(t(s.tr, lang, "settings.aiFallbackCooldownLabel"))
+			})
+		})
+
+		mygoui.Text(t(s.tr, lang, "settings.aiFallbackDesc")).Style(mutedTextStyle)
+
+		// Active cooldown amber status strip (only visible when at least one model is cooling down)
+		mygoui.DynamicOn(cooldownRev.Get, func(int) {
+			active := cooldownsSig.Peek()
+			if len(active) == 0 {
+				return
+			}
+			mygoui.Column().Style(
+				style.Padding(10, 12),
+				style.Radius(8),
+				style.BorderWidth(1),
+				style.Gap(8),
+				style.Dynamic(func() style.Attr {
+					tk := TokensFor(mygoui.Current().Theme().Dark)
+					return style.Of(style.Background(tk.WarningSoft), style.BorderColor(tk.WarningBorder))
+				}),
+			).Children(func() {
+				for _, item := range active {
+					cd := item
+					sourceKey := "settings.aiFallbackSourceDefault"
+					sourceTone := toneNeutral
+					if cd.FromAPI {
+						sourceKey = "settings.aiFallbackSourceAPI"
+						sourceTone = toneWarning
+					}
+					mygoui.Row().Style(
+						style.Direction(style.Horizontal),
+						style.Align(style.Center),
+						style.Justify(style.SpaceBetween),
+						style.Gap(10),
+						style.Wrap(true),
+					).Children(func() {
+						mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8), style.Grow(1), style.Wrap(true)).Children(func() {
+							mygoui.Box().Style(
+								style.Width(7),
+								style.Height(7),
+								style.Radius(4),
+								style.NoShrink(true),
+								style.Dynamic(func() style.Attr {
+									tk := TokensFor(mygoui.Current().Theme().Dark)
+									return style.Background(tk.Warning)
+								}),
+							)
+							mygoui.Text(formatCooldownModelName(cd)).Style(style.FontSize(12.5), style.FontWeight(style.Medium))
+							mygoui.Text(t(s.tr, lang, "settings.aiFallbackCooldownActive", formatCooldownRemaining(s.tr, lang, cd.Remaining))).Style(mutedTextStyle)
+							statusBadge(t(s.tr, lang, sourceKey), sourceTone)
+						})
+						if hasCDCtrl {
+							key := cd.Key
+							mygoui.Button(t(s.tr, lang, "settings.aiFallbackRecoverNow")).
+								Label(t(s.tr, lang, "settings.aiFallbackRecoverNow") + " " + formatCooldownModelName(cd)).
+								Style(style.Padding(3, 10), style.NoShrink(true)).
+								OnClick(func() {
+									cdCtrl.ClearModelCooldown(key)
+									cooldownsSig.Set(cdCtrl.ModelCooldowns())
+									cooldownRev.Set(cooldownRev.Peek() + 1)
+									scheduleCooldownRefresh()
+								})
+						}
+					})
+				}
+			})
+		})
+
+		// Ordered fallback list (#2, #3...) + Add button
+		mygoui.DynamicOn(fallbackRev.Get, func(int) {
+			curLLM := s.settingsDraft.Peek().LLM
+			fallbacks := curLLM.Fallbacks
+			mygoui.Column().Style(style.Gap(8)).Children(func() {
+				for i := range fallbacks {
+					idx := i
+					rank := i + 2
+					fb := fallbacks[idx]
+					presetID := detectFallbackPresetID(fb)
+					preset := fallbackPresetByID(presets, presetID)
+
+					provSel := mygoui.NewSignal(preset.Label)
+					modelSig := mygoui.NewSignal(fb.Model)
+					urlSig := mygoui.NewSignal(fb.BaseURL)
+					keyDraft := mygoui.NewSignal("")
+					hasKey := mygoui.NewSignal(false)
+					editingKey := mygoui.NewSignal(false)
+
+					credSlot := fallbackCredentialSlot(fb, curLLM, idx)
+					needsKey := llmPresetNeedsAPIKey(presetID)
+					if needsKey && credSlot != "" && s.ctrl != nil {
+						slot := credSlot
+						s.runAsync(func() {
+							ok, err := s.ctrl.HasCredential(s.ctx, slot)
+							s.post(func() { hasKey.Set(err == nil && ok) })
+						})
+					}
+
+					watchChange(provSel.Get, func(lbl string) {
+						var chosen llmPreset
+						found := false
+						for _, p := range presets {
+							if p.Label == lbl {
+								chosen = p
+								found = true
+								break
+							}
+						}
+						if !found {
+							return
+						}
+						s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+							if idx >= len(c.LLM.Fallbacks) {
+								return c
+							}
+							next := domain.LLMConfig{
+								Provider: chosen.ID,
+								BaseURL:  chosen.BaseURL,
+								Model:    chosen.Model,
+							}
+							if llmPresetNeedsAPIKey(chosen.ID) {
+								next.CredentialKey = fallbackCredentialSlot(next, c.LLM, idx)
+							}
+							c.LLM.Fallbacks = append([]domain.LLMConfig(nil), c.LLM.Fallbacks...)
+							c.LLM.Fallbacks[idx] = next
+							return c
+						})
+						s.settingsDirty.Set(true)
+						fallbackRev.Set(fallbackRev.Peek() + 1)
+					})
+
+					watchChange(modelSig.Get, func(v string) {
+						trimmed := strings.TrimSpace(v)
+						s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+							if idx >= len(c.LLM.Fallbacks) || c.LLM.Fallbacks[idx].Model == trimmed {
+								return c
+							}
+							c.LLM.Fallbacks = append([]domain.LLMConfig(nil), c.LLM.Fallbacks...)
+							c.LLM.Fallbacks[idx].Model = trimmed
+							return c
+						})
+						s.settingsDirty.Set(true)
+					})
+
+					watchChange(urlSig.Get, func(v string) {
+						trimmed := strings.TrimSpace(v)
+						s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+							if idx >= len(c.LLM.Fallbacks) || c.LLM.Fallbacks[idx].BaseURL == trimmed {
+								return c
+							}
+							c.LLM.Fallbacks = append([]domain.LLMConfig(nil), c.LLM.Fallbacks...)
+							c.LLM.Fallbacks[idx].BaseURL = trimmed
+							return c
+						})
+						s.settingsDirty.Set(true)
+					})
+
+					mygoui.Column().Style(subtleCardStyle, style.Padding(10, 12), style.Gap(8)).Children(func() {
+						// Primary row: #rank badge + Provider + Model + Up/Down/Remove
+						mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
+							statusBadge(fmt.Sprintf("#%d", rank), toneAccent)
+							mygoui.Select(provSel, presetLabels).Label(t(s.tr, lang, "settings.aiFallbackProviderLabel", rank))
+							if presetID != string(domain.LLMCodex) {
+								phModel := preset.Model
+								if phModel == "" {
+									phModel = "gpt-4o-mini"
+								}
+								mygoui.TextInput(modelSig).
+									Placeholder(t(s.tr, lang, "settings.aiFallbackModelPlaceholder", phModel)).
+									Label(t(s.tr, lang, "settings.aiFallbackModelLabel", rank)).
+									Style(style.Grow(1))
+							} else {
+								hintKey := "settings.aiFallbackCodexAuto"
+								if !codexAvailable {
+									hintKey = "settings.aiFallbackCodexMissing"
+								}
+								mygoui.Text(t(s.tr, lang, hintKey)).Style(mutedTextStyle, style.Grow(1), style.Width(0))
+							}
+							mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(4), style.NoShrink(true)).Children(func() {
+								mygoui.Button("↑").
+									Label(t(s.tr, lang, "settings.aiFallbackMoveUp", rank)).
+									Disabled(idx == 0).
+									Style(style.Padding(4, 8)).
+									OnClick(func() {
+										if idx <= 0 {
+											return
+										}
+										s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+											if idx >= len(c.LLM.Fallbacks) {
+												return c
+											}
+											list := append([]domain.LLMConfig(nil), c.LLM.Fallbacks...)
+											list[idx-1], list[idx] = list[idx], list[idx-1]
+											c.LLM.Fallbacks = list
+											return c
+										})
+										s.settingsDirty.Set(true)
+										fallbackRev.Set(fallbackRev.Peek() + 1)
+									})
+								mygoui.Button("↓").
+									Label(t(s.tr, lang, "settings.aiFallbackMoveDown", rank)).
+									Disabled(idx >= len(fallbacks)-1).
+									Style(style.Padding(4, 8)).
+									OnClick(func() {
+										if idx >= len(fallbacks)-1 {
+											return
+										}
+										s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+											if idx+1 >= len(c.LLM.Fallbacks) {
+												return c
+											}
+											list := append([]domain.LLMConfig(nil), c.LLM.Fallbacks...)
+											list[idx], list[idx+1] = list[idx+1], list[idx]
+											c.LLM.Fallbacks = list
+											return c
+										})
+										s.settingsDirty.Set(true)
+										fallbackRev.Set(fallbackRev.Peek() + 1)
+									})
+								mygoui.Button("×").
+									Label(t(s.tr, lang, "settings.aiFallbackRemove", rank)).
+									Style(quietDangerButtonStyle, style.Padding(4, 8)).
+									OnClick(func() {
+										s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+											if idx >= len(c.LLM.Fallbacks) {
+												return c
+											}
+											list := make([]domain.LLMConfig, 0, len(c.LLM.Fallbacks)-1)
+											list = append(list, c.LLM.Fallbacks[:idx]...)
+											list = append(list, c.LLM.Fallbacks[idx+1:]...)
+											c.LLM.Fallbacks = list
+											return c
+										})
+										s.settingsDirty.Set(true)
+										fallbackRev.Set(fallbackRev.Peek() + 1)
+									})
+							})
+						})
+
+						// Optional secondary details: BaseURL for Custom, tip for oMLX, compact Keychain slot for remote providers
+						if presetID == "custom" {
+							mygoui.TextInput(urlSig).
+								Placeholder("https://api.example.com/v1").
+								Label(t(s.tr, lang, "settings.aiFallbackBaseURLLabel", rank)).
+								Style(style.Width(style.Fill))
+						}
+						if presetID == "omlx" {
+							mygoui.Text(t(s.tr, lang, "settings.aiFallbackOmlxHint")).Style(mutedTextStyle)
+						}
+						if needsKey {
+							mygoui.Show(func() bool { return hasKey.Get() && !editingKey.Get() }, func() {
+								mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Justify(style.SpaceBetween), style.Gap(8)).Children(func() {
+									statusBadge(t(s.tr, lang, "settings.aiFallbackKeySaved"), toneSuccess)
+									mygoui.Button(t(s.tr, lang, "settings.aiFallbackKeyChange")).
+										Style(style.Padding(2, 8)).
+										OnClick(func() { editingKey.Set(true) })
+								})
+							}, func() {
+								mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center), style.Gap(8)).Children(func() {
+									mygoui.TextInput(keyDraft).
+										Password(true).
+										Placeholder(t(s.tr, lang, "settings.aiFallbackKeyPlaceholder")).
+										Label(t(s.tr, lang, "settings.aiFallbackAPIKeyLabel", rank)).
+										Style(style.Grow(1))
+									mygoui.Button(t(s.tr, lang, "settings.aiFallbackKeySave")).
+										Label(t(s.tr, lang, "settings.aiFallbackKeySave") + fmt.Sprintf(" #%d", rank)).
+										Style(style.Padding(4, 10)).
+										OnClick(func() {
+											val := strings.TrimSpace(keyDraft.Peek())
+											if val == "" || s.ctrl == nil {
+												return
+											}
+											slot := credSlot
+											if slot == "" {
+												slot = fmt.Sprintf("llm.fallback.%d", rank)
+											}
+											s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+												if idx >= len(c.LLM.Fallbacks) {
+													return c
+												}
+												c.LLM.Fallbacks = append([]domain.LLMConfig(nil), c.LLM.Fallbacks...)
+												c.LLM.Fallbacks[idx].CredentialKey = slot
+												return c
+											})
+											s.settingsDirty.Set(true)
+											s.runAsync(func() {
+												err := s.ctrl.SetCredential(s.ctx, slot, []byte(val))
+												s.post(func() {
+													if err != nil {
+														s.toastError(t(s.tr, lang, "settings.credentialSaveFailed", err.Error()))
+														return
+													}
+													keyDraft.Set("")
+													hasKey.Set(true)
+													editingKey.Set(false)
+													s.toast(t(s.tr, lang, "settings.credentialSaved"))
+												})
+											})
+										})
+								})
+							})
+						}
+					})
+				}
+
+				if len(fallbacks) < maxFallbackModels {
+					mygoui.Row().Style(style.Direction(style.Horizontal), style.Align(style.Center)).Children(func() {
+						mygoui.Button(t(s.tr, lang, "settings.aiFallbackAdd")).OnClick(func() {
+							s.settingsDraft.Update(func(c domain.Settings) domain.Settings {
+								if len(c.LLM.Fallbacks) >= maxFallbackModels {
+									return c
+								}
+								chosen := nextDefaultFallbackPreset(presets, c.LLM, c.LLM.Fallbacks, codexAvailable)
+								fb := domain.LLMConfig{
+									Provider: chosen.ID,
+									BaseURL:  chosen.BaseURL,
+									Model:    chosen.Model,
+								}
+								if llmPresetNeedsAPIKey(chosen.ID) {
+									fb.CredentialKey = fallbackCredentialSlot(fb, c.LLM, len(c.LLM.Fallbacks))
+								}
+								c.LLM.Fallbacks = append(append([]domain.LLMConfig(nil), c.LLM.Fallbacks...), fb)
+								return c
+							})
+							s.settingsDirty.Set(true)
+							fallbackRev.Set(fallbackRev.Peek() + 1)
+						})
+					})
+				} else {
+					mygoui.Text(t(s.tr, lang, "settings.aiFallbackMaxHint")).Style(mutedTextStyle)
+				}
+			})
 		})
 	})
 }

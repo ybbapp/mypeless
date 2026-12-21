@@ -886,6 +886,34 @@ func (c *Controller) ListLLMModels(ctx context.Context, config domain.LLMConfig)
 	return models, err
 }
 
+type llmCooldownProvider interface {
+	ModelCooldowns() []domain.LLMModelCooldown
+	ClearModelCooldown(key string)
+	ClearAllModelCooldowns()
+}
+
+// ModelCooldowns returns active temporary cooldowns reported by the LLM router.
+func (c *Controller) ModelCooldowns() []domain.LLMModelCooldown {
+	if p, ok := c.deps.LLM.(llmCooldownProvider); ok {
+		return p.ModelCooldowns()
+	}
+	return nil
+}
+
+// ClearModelCooldown immediately clears an active cooldown for the given model key.
+func (c *Controller) ClearModelCooldown(key string) {
+	if p, ok := c.deps.LLM.(llmCooldownProvider); ok {
+		p.ClearModelCooldown(key)
+	}
+}
+
+// ClearAllModelCooldowns clears all active LLM model cooldowns.
+func (c *Controller) ClearAllModelCooldowns() {
+	if p, ok := c.deps.LLM.(llmCooldownProvider); ok {
+		p.ClearAllModelCooldowns()
+	}
+}
+
 // CheckPermissions queries current OS permissions and publishes updates.
 func (c *Controller) CheckPermissions(ctx context.Context) (domain.PermissionStatus, error) {
 	if c.deps.Native == nil {
@@ -1115,6 +1143,7 @@ func cloneSettings(s domain.Settings) domain.Settings {
 		s.AgentCLI.FallbackEnabled = new(*enabled)
 	}
 	s.STT.Languages = slices.Clone(s.STT.Languages)
+	s.LLM = s.LLM.Clone()
 	if s.Hotkeys.Bindings != nil {
 		bindings := make([]domain.HotkeyBinding, len(s.Hotkeys.Bindings))
 		for i, b := range s.Hotkeys.Bindings {

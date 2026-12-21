@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -64,7 +65,7 @@ func TestFirstJoinAndConcurrentSettings(test *testing.T) {
 	record(test, left, "first")
 	cycle(test, left, right, left)
 	remote := config(test, right)
-	if remote.Theme != settings.Theme || remote.Language != settings.Language || remote.AudioDeviceID != "" || remote.OpenAtLogin || remote.LLM != (domain.LLMConfig{}) {
+	if remote.Theme != settings.Theme || remote.Language != settings.Language || remote.AudioDeviceID != "" || remote.OpenAtLogin || !reflect.DeepEqual(remote.LLM, domain.LLMConfig{}) {
 		test.Fatal(remote)
 	}
 	if entries := history(test, right); len(entries) != 1 || entries[0].AudioPath != "" {
@@ -391,7 +392,7 @@ func TestExplicitWinsBaselineAndLocalProfiles(test *testing.T) {
 	merged.LLM.BaseURL = "http://localhost:11434"
 	must(test, right.store.SaveSettings(ctx, merged))
 	cycle(test, right, left)
-	if config(test, left).LLM != settings.LLM {
+	if !reflect.DeepEqual(config(test, left).LLM, settings.LLM) {
 		test.Fatal("loopback leaked")
 	}
 	original, err := left.store.GetScene(ctx, string(domain.ScenePolish))

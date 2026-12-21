@@ -260,14 +260,98 @@ func (c *Controller) polishDictation(ctx context.Context, procGen uint64, config
 	})
 }
 
+func (c *Controller) hasRunnableLLM(config domain.LLMConfig) bool {
+	if strings.TrimSpace(config.Model) != "" {
+		return true
+	}
+	for _, cand := range config.Candidates() {
+		if cand.IsCodex() {
+			if c.deps.CodexAvailable == nil || c.deps.CodexAvailable() {
+				return true
+			}
+			continue
+		}
+		if strings.TrimSpace(cand.Model) != "" || strings.TrimSpace(cand.CachedModel) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Controller) activeLLMCandidate(config domain.LLMConfig) domain.LLMConfig {
+	candidates := config.Candidates()
+	if len(candidates) == 0 {
+		return config
+	}
+	cooldowns := c.ModelCooldowns()
+	if len(cooldowns) > 0 {
+		cooling := make(map[string]time.Time, len(cooldowns))
+		for _, cd := range cooldowns {
+			cooling[cd.Key] = cd.Until
+		}
+		for _, cand := range candidates {
+			if _, busy := cooling[cand.CanonicalKey()]; !busy {
+				if effectiveLLMModel(cand) != "" || cand.IsCodex() {
+					return cand
+				}
+			}
+		}
+		// All candidates are cooling down; mirror RouterClient by picking the
+		// soonest-expiring runnable candidate.
+		var best domain.LLMConfig
+		var bestUntil time.Time
+		found := false
+		for _, cand := range candidates {
+			if effectiveLLMModel(cand) == "" && !cand.IsCodex() {
+				continue
+			}
+			until := cooling[cand.CanonicalKey()]
+			if !found || until.Before(bestUntil) {
+				best = cand
+				bestUntil = until
+				found = true
+			}
+		}
+		if found {
+			return best
+		}
+	}
+	if effectiveLLMModel(config) != "" || config.IsCodex() {
+		return config
+	}
+	for _, cand := range candidates {
+		if effectiveLLMModel(cand) != "" || cand.IsCodex() {
+			return cand
+		}
+	}
+	return candidates[0]
+}
+
+func (c *Controller) activeDisplayModel(config domain.LLMConfig) string {
+	cand := c.activeLLMCandidate(config)
+	if m := effectiveLLMModel(cand); m != "" {
+		return m
+	}
+	if cand.IsCodex() {
+		return string(domain.LLMCodex)
+	}
+	return ""
+}
+
 func (c *Controller) runDictationAI(ctx context.Context, procGen uint64, config domain.LLMConfig, skippable bool, request func(context.Context, domain.LLMConfig, func(string)) (string, error)) (text string, skipped bool, err error) {
 	if err = c.checkEndpoints(ctx, domain.Settings{LLM: config}); err != nil {
 		return "", false, err
 	}
 	config = c.resolveLLM(ctx, config)
-	if config.Model == "" {
+	if !c.hasRunnableLLM(config) {
 		return "", false, errNoDictationModel
 	}
+	activeCand := c.activeLLMCandidate(config)
+	displayModel := c.activeDisplayModel(config)
+	if !activeCand.IsCodex() && strings.TrimSpace(activeCand.Model) == "" {
+		activeCand.Model = effectiveLLMModel(activeCand)
+	}
+	stageDetail := llmStageDetail(activeCand, "")
 	polishCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	attempt := &polishAttempt{cancel: cancel}
@@ -305,8 +389,8 @@ func (c *Controller) runDictationAI(ctx context.Context, procGen uint64, config 
 	c.snapshot.Capsule.Phase = domain.CapsulePolishing
 	c.snapshot.Capsule.Message = domain.Message{Key: "capsule.polishing"}
 	c.snapshot.Capsule.CanSkipPolish = skippable
-	c.snapshot.Capsule.AIModel = config.Model
-	c.setCapsuleStageLocked(domain.StageAIWaiting, llmStageDetail(config, ""))
+	c.snapshot.Capsule.AIModel = displayModel
+	c.setCapsuleStageLocked(domain.StageAIWaiting, stageDetail)
 	c.publishLocked()
 	c.mu.Unlock()
 

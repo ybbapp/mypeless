@@ -20,11 +20,24 @@ type modelCache struct {
 	pending    chan struct{}
 }
 
-func (c *Controller) llmConfigured(config domain.LLMConfig) bool {
+func (c *Controller) llmCandidateConfigured(config domain.LLMConfig) bool {
 	if config.IsCodex() {
 		return c.deps.CodexAvailable == nil || c.deps.CodexAvailable()
 	}
 	return strings.TrimSpace(config.BaseURL) != "" || strings.EqualFold(strings.TrimSpace(config.Provider), "omlx")
+}
+
+func (c *Controller) llmConfigured(config domain.LLMConfig) bool {
+	if c.llmCandidateConfigured(config) {
+		return true
+	}
+	for _, fb := range config.Fallbacks {
+		fb.Fallbacks = nil
+		if c.llmCandidateConfigured(fb) {
+			return true
+		}
+	}
+	return false
 }
 
 func modelEndpoint(config domain.LLMConfig) [2]string {
@@ -124,6 +137,13 @@ func (c *Controller) cacheFirstModel(ctx context.Context, config domain.LLMConfi
 }
 
 func (c *Controller) resolveLLM(ctx context.Context, config domain.LLMConfig) domain.LLMConfig {
+	config = config.Clone()
+	for i := range config.Fallbacks {
+		fb := &config.Fallbacks[i]
+		if !fb.IsCodex() && strings.TrimSpace(fb.Model) == "" && strings.TrimSpace(fb.CachedModel) != "" {
+			fb.Model = strings.TrimSpace(fb.CachedModel)
+		}
+	}
 	// For Codex, an empty Model means smart auto-selection; never pin it to a
 	// cached model ID from an earlier probe.
 	if config.IsCodex() {

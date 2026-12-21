@@ -762,7 +762,7 @@ func (s *appState) applySnapshot(snap domain.AppSnapshot) {
 			merged.STT = draft.STT
 			s.settingsDirty.Set(true)
 		}
-		if s.llmKeyDraft.Peek() != "" && merged.LLM != draft.LLM {
+		if s.llmKeyDraft.Peek() != "" && !reflect.DeepEqual(merged.LLM, draft.LLM) {
 			merged.LLM = draft.LLM
 			s.settingsDirty.Set(true)
 		}
