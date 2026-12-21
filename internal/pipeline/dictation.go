@@ -210,6 +210,7 @@ func (c *Controller) startRecording(ctx context.Context, mode domain.HotkeyMode,
 	}()
 	settings := cloneSettings(c.snapshot.Settings)
 	c.resetGen++
+	c.clearRemoteCapsuleLocked()
 	if c.snapshot.Capsule.NeedsManualCopy {
 		c.setCapsuleIdleLocked()
 	}
@@ -489,7 +490,8 @@ func (c *Controller) cancelRecordingLocked() error {
 			c.publishBuffer()
 			return nil
 		}
-		if c.snapshot.Capsule.NeedsManualCopy {
+		if c.snapshot.Capsule.NeedsManualCopy || c.remoteCapsuleActive {
+			c.clearRemoteCapsuleLocked()
 			c.resetGen++
 			c.setCapsuleIdleLocked()
 		}
@@ -1495,7 +1497,7 @@ func (c *Controller) scheduleIdleReset(resetGen uint64, phase domain.CapsulePhas
 		}
 
 		c.mu.Lock()
-		if c.resetGen == resetGen && c.rec == nil && !c.procActive && c.snapshot.Capsule.Phase == phase {
+		if c.resetGen == resetGen && c.rec == nil && !c.procActive && !c.remoteCapsuleActive && c.snapshot.Capsule.Phase == phase {
 			c.setCapsuleIdleLocked()
 		}
 		c.mu.Unlock()

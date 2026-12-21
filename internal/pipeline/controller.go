@@ -24,6 +24,7 @@ const (
 	defaultSilenceAutoStopDelay   = 1600 * time.Millisecond
 	defaultSilenceKeyGuardDelay   = 350 * time.Millisecond
 	defaultFocusDriftPollInterval = 400 * time.Millisecond
+	defaultRemoteCapsuleTTL       = 65 * time.Second
 	maxWaveformLevels             = 40
 	levelPublishInterval          = 50 * time.Millisecond
 )
@@ -70,6 +71,7 @@ type Deps struct {
 	SilenceAutoStopDelay   time.Duration
 	SilenceKeyGuardDelay   time.Duration
 	FocusDriftPollInterval time.Duration
+	RemoteCapsuleTTL       time.Duration
 }
 
 type subscriber struct {
@@ -92,6 +94,7 @@ type Controller struct {
 	silenceAutoStopDelay   time.Duration
 	silenceKeyGuardDelay   time.Duration
 	focusDriftPollInterval time.Duration
+	remoteCapsuleTTL       time.Duration
 	livePolishMinRecording time.Duration
 	livePolishMinRunes     int
 	livePolishMinInterval  time.Duration
@@ -119,9 +122,15 @@ type Controller struct {
 	procTarget         domain.ActiveAppContext
 	capsuleTarget      domain.ActiveAppContext
 	polish             *polishAttempt
-	lastDictation      recentDictation
-	resultActionActive bool
-	canvasMu           sync.Mutex
+	lastDictation        recentDictation
+	resultActionActive   bool
+	remoteCapsuleActive  bool
+	remoteCapsuleProc    bool
+	remoteCapsuleSession string
+	remoteCapsuleDevice  string
+	remoteCapsuleGen     uint64
+	remoteCapsuleTimer   *time.Timer
+	canvasMu             sync.Mutex
 	canvasRT           *canvasRuntime
 	activeCanvas       *canvasSession
 	canvasProcRec      *recordingSession
@@ -184,6 +193,10 @@ func NewController(deps Deps, options ...Option) *Controller {
 	if focusDriftInterval <= 0 {
 		focusDriftInterval = defaultFocusDriftPollInterval
 	}
+	remoteCapsuleTTL := deps.RemoteCapsuleTTL
+	if remoteCapsuleTTL <= 0 {
+		remoteCapsuleTTL = defaultRemoteCapsuleTTL
+	}
 
 	settings := domain.DefaultSettings()
 	if deps.Store != nil {
@@ -213,6 +226,7 @@ func NewController(deps Deps, options ...Option) *Controller {
 		silenceAutoStopDelay:   silenceDelay,
 		silenceKeyGuardDelay:   keyGuardDelay,
 		focusDriftPollInterval: focusDriftInterval,
+		remoteCapsuleTTL:       remoteCapsuleTTL,
 		livePolishMinRecording: defaultLivePolishMinRecording,
 		livePolishMinRunes:     defaultLivePolishMinRunes,
 		livePolishMinInterval:  defaultLivePolishMinInterval,
@@ -410,6 +424,7 @@ func (c *Controller) Stop(ctx context.Context) error {
 	c.mu.Lock()
 	c.stopped = true
 	c.cancelTrialLocked()
+	c.clearRemoteCapsuleLocked()
 	c.mu.Unlock()
 	c.lifeMu.Unlock()
 

@@ -33,6 +33,33 @@ type ComputeBackend interface {
 	RemoteCompute(context.Context, domain.ComputeRequest) (domain.ComputeResult, error)
 }
 
+// RemoteCapsuleNotifier is an optional ComputeBackend extension that synchronizes
+// companion listening state (e.g. Apple Watch wrist-raise) with the desktop capsule.
+type RemoteCapsuleNotifier interface {
+	BeginRemoteDictationCapsule(deviceName, sessionID string)
+	CancelRemoteDictationCapsule(sessionID string)
+}
+
+// RemoteInjectBackend is an optional ComputeBackend extension that handles the
+// full desktop capsule lifecycle, injection + recovery fallback, and accurate
+// single-write history recording for dictate?inject=1 requests.
+type RemoteInjectBackend interface {
+	RemoteComputeWithInject(
+		ctx context.Context,
+		req domain.ComputeRequest,
+		inject func(context.Context, string) (domain.InjectionResult, error),
+	) (domain.ComputeResult, domain.RemoteInjectOutcome, error)
+}
+
+type computeInjectResponse struct {
+	domain.ComputeResult
+	OK        bool   `json:"ok"`
+	Injected  bool   `json:"injected"`
+	Copied    bool   `json:"copied"`
+	Error     string `json:"error,omitempty"`
+	ElapsedMS int64  `json:"elapsedMs"`
+}
+
 func (s *Service) SetCompute(backend ComputeBackend) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -169,6 +196,52 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			})
 			return
 		}
+		if r.URL.Path == "/api/compute/watch-state" {
+			if r.Method != http.MethodPost {
+				fail(http.StatusMethodNotAllowed)
+				return
+			}
+			data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, computeLimit))
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				fail(http.StatusRequestEntityTooLarge)
+				return
+			}
+			if err != nil {
+				fail(http.StatusBadRequest)
+				return
+			}
+			var body struct {
+				State      string `json:"state"`
+				DeviceName string `json:"deviceName"`
+				SessionID  string `json:"sessionId"`
+			}
+			if json.Unmarshal(data, &body) != nil {
+				fail(http.StatusBadRequest)
+				return
+			}
+			switch body.State {
+			case "listening", "cancelled":
+			default:
+				fail(http.StatusBadRequest)
+				return
+			}
+			if _, err := s.checkRemoteInject(); err != nil {
+				status, code := injectErrorResponse(err)
+				failCode(status, code)
+				return
+			}
+			if notifier, ok := backend.(RemoteCapsuleNotifier); ok {
+				switch body.State {
+				case "listening":
+					notifier.BeginRemoteDictationCapsule(strings.TrimSpace(body.DeviceName), strings.TrimSpace(body.SessionID))
+				case "cancelled":
+					notifier.CancelRemoteDictationCapsule(strings.TrimSpace(body.SessionID))
+				}
+			}
+			_ = out.Encode(map[string]any{"ok": true})
+			return
+		}
 		shared := r.URL.Path == "/api/compute/shared-dictate"
 		if !shared && r.URL.Path != "/api/compute/dictate" && r.URL.Path != "/api/compute/polish" {
 			fail(http.StatusNotFound)
@@ -257,6 +330,7 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			}
 			req.Audio = computeAudio(data, format)
 			req.AppName, req.DeviceName, req.Scene = query.Get("appName"), query.Get("deviceName"), query.Get("scene")
+			req.SessionID = strings.TrimSpace(query.Get("sessionId"))
 			skip := query.Get("skipPolish")
 			if req.Audio == nil || (skip != "" && skip != "true" && skip != "false") {
 				fail(http.StatusBadRequest)
@@ -272,6 +346,9 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 		}
 		if inject {
 			if _, err := s.checkRemoteInject(); err != nil {
+				if notifier, ok := backend.(RemoteCapsuleNotifier); ok && req.SessionID != "" {
+					notifier.CancelRemoteDictationCapsule(req.SessionID)
+				}
 				status, code := injectErrorResponse(err)
 				failCode(status, code)
 				return
@@ -291,6 +368,79 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 		ctx, cancel := context.WithTimeout(r.Context(), 85*time.Second)
 		defer cancel()
 		req.OnDelta = delta
+		if inject {
+			var result domain.ComputeResult
+			var outcome domain.RemoteInjectOutcome
+			var err error
+			if injectBackend, ok := backend.(RemoteInjectBackend); ok {
+				result, outcome, err = injectBackend.RemoteComputeWithInject(ctx, req, s.injectRemoteTextResult)
+			} else {
+				result, err = backend.RemoteCompute(ctx, req)
+				if err == nil && strings.TrimSpace(result.FinalText) == "" {
+					err = domain.ErrNoSpeech
+				}
+				if err == nil {
+					injectRes, injectErr := s.injectRemoteTextResult(ctx, result.FinalText)
+					if injectErr == nil && (injectRes.Status == domain.OutputFailed || injectRes.Status == domain.OutputPartial) {
+						injectErr = errors.New("text output failed")
+					}
+					switch {
+					case injectErr == nil:
+						outcome.Injected = true
+					case errors.Is(injectErr, errRemoteDisabled) || errors.Is(injectErr, domain.ErrPermissionRequired) || errors.Is(injectErr, domain.ErrInvalidConfig):
+						outcome.Err = injectErr
+					default:
+						outcome.Err = injectErr
+						if injectRes.Status == domain.OutputCopied {
+							outcome.Copied = true
+						} else if !errors.Is(injectErr, domain.ErrSecureField) {
+							outcome.Copied = s.copyRemoteFallback(ctx, result.FinalText)
+						}
+					}
+				}
+			}
+			if err != nil {
+				if errors.Is(err, domain.ErrNoSpeech) {
+					failCode(http.StatusUnprocessableEntity, "no_speech")
+					return
+				}
+				fail(http.StatusBadGateway)
+				return
+			}
+			if outcome.Injected {
+				_ = out.Encode(computeInjectResponse{
+					ComputeResult: result,
+					OK:            true,
+					Injected:      true,
+					Copied:        false,
+					ElapsedMS:     time.Since(started).Milliseconds(),
+				})
+				return
+			}
+			if outcome.Copied {
+				_ = out.Encode(computeInjectResponse{
+					ComputeResult: result,
+					OK:            true,
+					Injected:      false,
+					Copied:        true,
+					ElapsedMS:     time.Since(started).Milliseconds(),
+				})
+				return
+			}
+			status, code := injectErrorResponse(outcome.Err)
+			if !startedStream {
+				w.WriteHeader(status)
+			}
+			_ = out.Encode(computeInjectResponse{
+				ComputeResult: result,
+				OK:            false,
+				Injected:      false,
+				Copied:        false,
+				Error:         code,
+				ElapsedMS:     time.Since(started).Milliseconds(),
+			})
+			return
+		}
 		result, err := backend.RemoteCompute(ctx, req)
 		if err != nil {
 			if errors.Is(err, domain.ErrNoSpeech) {
@@ -298,33 +448,6 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 				return
 			}
 			fail(http.StatusBadGateway)
-			return
-		}
-		if inject {
-			if strings.TrimSpace(result.FinalText) == "" {
-				failCode(http.StatusUnprocessableEntity, "no_speech")
-				return
-			}
-			if err := s.injectRemoteText(ctx, result.FinalText); err != nil {
-				status, code := injectErrorResponse(err)
-				if !startedStream {
-					w.WriteHeader(status)
-				}
-				_ = out.Encode(struct {
-					domain.ComputeResult
-					OK        bool   `json:"ok"`
-					Injected  bool   `json:"injected"`
-					Error     string `json:"error"`
-					ElapsedMS int64  `json:"elapsedMs"`
-				}{result, false, false, code, time.Since(started).Milliseconds()})
-				return
-			}
-			_ = out.Encode(struct {
-				domain.ComputeResult
-				OK        bool  `json:"ok"`
-				Injected  bool  `json:"injected"`
-				ElapsedMS int64 `json:"elapsedMs"`
-			}{result, true, true, time.Since(started).Milliseconds()})
 			return
 		}
 		_ = out.Encode(struct {

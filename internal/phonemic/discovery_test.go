@@ -249,12 +249,12 @@ func TestDiscoveryAnnounceCapacityAndRateLimit(t *testing.T) {
 }
 
 func TestNearbyDevicesBonjourMergeSelfExcludeAndSort(t *testing.T) {
-	var emit func(bonjourBrowseEvent)
+	emitCh := make(chan func(bonjourBrowseEvent), 1)
 	browsingStopped := make(chan struct{})
 	svc := NewService(func(s *Service) {
 		s.hostInfo = func() (string, []string) { return "My-Mac.local", []string{"192.168.1.10"} }
 		s.browseBonjour = func(ctx context.Context, onEvent func(bonjourBrowseEvent)) {
-			emit = onEvent
+			emitCh <- onEvent
 			<-ctx.Done()
 			close(browsingStopped)
 		}
@@ -272,11 +272,10 @@ func TestNearbyDevicesBonjourMergeSelfExcludeAndSort(t *testing.T) {
 	svc.SetDiscoveryActive(true)
 
 	// Wait briefly for browse goroutine to register emit.
-	deadline := time.Now().Add(time.Second)
-	for emit == nil && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if emit == nil {
+	var emit func(bonjourBrowseEvent)
+	select {
+	case emit = <-emitCh:
+	case <-time.After(time.Second):
 		t.Fatal("browseBonjour did not start")
 	}
 

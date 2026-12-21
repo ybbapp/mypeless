@@ -10,10 +10,31 @@ import (
 )
 
 func (c *Controller) dictationMetadata(ctx context.Context, settings domain.Settings) domain.CapsuleState {
+	audioSource := "local"
+	if c.deps.Audio != nil {
+		if devices, err := c.deps.Audio.ListDevices(ctx); err == nil {
+			for _, device := range devices {
+				selected := settings.AudioDeviceID != "" && settings.AudioDeviceID == device.ID
+				if selected || (settings.AudioDeviceID == "" && device.Default) {
+					if device.Remote {
+						audioSource = "lan"
+					}
+					break
+				}
+			}
+		}
+	}
+	return c.remoteCapsuleMetadata(settings, audioSource)
+}
+
+func (c *Controller) remoteCapsuleMetadata(settings domain.Settings, audioSource string) domain.CapsuleState {
+	if strings.TrimSpace(audioSource) == "" {
+		audioSource = "local"
+	}
 	state := domain.CapsuleState{
 		Language:    effectiveSTTLanguage(settings.STT),
-		AudioSource: "local",
-		STTRoute:    "cloud",
+		AudioSource: audioSource,
+		STTRoute:    sttRouteForConfig(settings.STT),
 		STTModel:    sttModelName(settings.STT),
 		AIModel:     effectiveLLMModel(settings.LLM),
 		AIProvider:  strings.TrimSpace(settings.LLM.Provider),
@@ -25,37 +46,30 @@ func (c *Controller) dictationMetadata(ctx context.Context, settings domain.Sett
 			state.AIProvider = endpoint.Hostname()
 		}
 	}
-	if devices, err := c.deps.Audio.ListDevices(ctx); err == nil {
-		for _, device := range devices {
-			selected := settings.AudioDeviceID != "" && settings.AudioDeviceID == device.ID
-			if selected || (settings.AudioDeviceID == "" && device.Default) {
-				if device.Remote {
-					state.AudioSource = "lan"
-				}
-				break
-			}
-		}
-	}
-	switch settings.STT.Provider {
+	return state
+}
+
+func sttRouteForConfig(cfg domain.STTConfig) string {
+	switch cfg.Provider {
 	case domain.STTAppleSpeech, domain.STTSGLangOmni:
-		state.STTRoute = "local"
+		return "local"
 	case domain.STTOMLX:
-		state.STTRoute = "local"
-		if endpoint, err := url.Parse(strings.TrimSpace(settings.STT.BaseURL)); err == nil && endpoint.Hostname() != "" {
+		if endpoint, err := url.Parse(strings.TrimSpace(cfg.BaseURL)); err == nil && endpoint.Hostname() != "" {
 			host := endpoint.Hostname()
 			if !strings.EqualFold(host, "localhost") && !net.ParseIP(host).IsLoopback() {
-				state.STTRoute = "cloud"
+				return "cloud"
 			}
 		}
+		return "local"
 	case domain.STTOpenAI:
-		if endpoint, err := url.Parse(strings.TrimSpace(settings.STT.BaseURL)); err == nil {
+		if endpoint, err := url.Parse(strings.TrimSpace(cfg.BaseURL)); err == nil {
 			host := endpoint.Hostname()
 			if strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback() {
-				state.STTRoute = "local"
+				return "local"
 			}
 		}
 	}
-	return state
+	return "cloud"
 }
 
 func sttModelName(config domain.STTConfig) string {
