@@ -404,6 +404,11 @@ func TestBufferViewConflictTargetSwitchErrorAndIMEGuard(t *testing.T) {
 	if err := tester.Click("应用 AI 版本"); err != nil {
 		t.Fatalf("click 应用 AI 版本: %v", err)
 	}
+	waitCond(t, time.Second, func() bool {
+		ctrl.mu.Lock()
+		defer ctrl.mu.Unlock()
+		return len(ctrl.conflictRes) == 1 && ctrl.conflictRes[0]
+	})
 	if err := tester.Click("保留我的"); err != nil {
 		t.Fatalf("click 保留我的: %v", err)
 	}

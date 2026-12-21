@@ -1,9 +1,13 @@
 package overlay
 
 import (
+	"context"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/i18n"
@@ -90,8 +94,8 @@ func TestCapsuleWindowOptions(t *testing.T) {
 	ctrl := newFakeController(domain.AppSnapshot{})
 	opts := CapsuleWindowOptions(ctrl, &i18n.Translator{})
 
-	if !opts.Frameless || !opts.Transparent || !opts.AlwaysOnTop || !opts.DisableFocus {
-		t.Fatalf("unexpected window flags: %+v", opts)
+	if !opts.Frameless || !opts.Transparent || !opts.AlwaysOnTop || !opts.Panel || opts.DisableFocus {
+		t.Fatalf("unexpected window flags (want non-activating focusable Panel): %+v", opts)
 	}
 	if opts.Content == nil {
 		t.Fatal("expected Content to be configured")
@@ -696,9 +700,19 @@ func TestCapsuleDesiredSizeDynamicFit(t *testing.T) {
 			want: capsuleSubtitle3LineHeight,
 		},
 		{
-			name: "4-line subtitle caps at 3-line height",
+			name: "4-line subtitle enters typewriter paper mode",
 			cs:   domain.CapsuleState{Phase: domain.CapsulePolishing, PolishedText: "第一行\n第二行\n第三行\n第四行"},
-			want: capsuleSubtitle3LineHeight,
+			want: desiredTypewriterCapsuleHeight(4),
+		},
+		{
+			name: "7-line subtitle grows typewriter paper upward",
+			cs:   domain.CapsuleState{Phase: domain.CapsuleListening, PartialText: "第一行\n第二行\n第三行\n第四行\n第五行\n第六行\n第七行"},
+			want: desiredTypewriterCapsuleHeight(7),
+		},
+		{
+			name: "14-line subtitle caps at max typewriter height",
+			cs:   domain.CapsuleState{Phase: domain.CapsuleListening, PartialText: "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n13\n14"},
+			want: capsuleTypewriterMaxHeight,
 		},
 		{
 			name: "1-line recovery bar",
@@ -891,7 +905,7 @@ func TestCapsulePolishingStreamingTranslateAndSkip(t *testing.T) {
 	tester := ui.NewTesterWith(
 		NewCapsuleView(ctrl, &i18n.Translator{}),
 		capsuleWindowWidth,
-		capsuleWindowHeight,
+		capsuleTypewriterMaxHeight,
 		ui.TesterOptions{Dark: true},
 	)
 
@@ -912,14 +926,21 @@ func TestCapsulePolishingStreamingTranslateAndSkip(t *testing.T) {
 	waitUntil(t, tester, time.Second, func() bool {
 		return tester.HasText("AI 润色") &&
 			!tester.HasText("原稿") &&
-			tester.HasText("Streaming cursor") &&
+			tester.HasText("Streaming cursor")
+	})
+	// Advance virtual animation time so Revealer finishes draining all 4 lines deterministically.
+	for range 40 {
+		tester.Advance(40 * time.Millisecond)
+	}
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("这个版本可以先进行灰度发布，") &&
 			tester.HasText("随后重点观察首字延迟和整体耗时，") &&
 			tester.HasText("确认稳定后再推进全量上线，") &&
 			tester.HasText("并同步更新发布记录。")
 	})
-	tester.Advance(500 * time.Millisecond)
 
-	// Verify true monotonic scrolling: line 1 scrolls above the viewport while lines 2, 3, 4 occupy rows 1..3.
+	// Verify typewriter split order: line 1 feeds upward into Paper Sheet while
+	// lines 2, 3, 4 occupy the bottom 3-line Live Carriage in monotonic order.
 	r1, ok1 := tester.Find("这个版本可以先进行灰度发布，")
 	r2, ok2 := tester.Find("随后重点观察首字延迟和整体耗时，")
 	r3, ok3 := tester.Find("确认稳定后再推进全量上线，")
@@ -928,11 +949,13 @@ func TestCapsulePolishingStreamingTranslateAndSkip(t *testing.T) {
 		t.Fatalf("expected all 4 transcript line rects, got ok=(%v,%v,%v,%v)", ok1, ok2, ok3, ok4)
 	}
 	if !(r1.Y < r2.Y && r2.Y < r3.Y && r3.Y < r4.Y) {
-		t.Fatalf("expected monotonic top-to-bottom scroll order, got y=(%.1f, %.1f, %.1f, %.1f)", r1.Y, r2.Y, r3.Y, r4.Y)
+		t.Fatalf("expected monotonic top-to-bottom typewriter order, got y=(%.1f, %.1f, %.1f, %.1f)", r1.Y, r2.Y, r3.Y, r4.Y)
 	}
-	// Check line 2 moved up to the viewport's top visible slot (line 1 scrolled out by ~22px).
-	if dy := r2.Y - r1.Y; dy < 18 || dy > 26 {
-		t.Fatalf("expected single-line scroll pitch ~22px, got %.1f", dy)
+	if dy := r3.Y - r2.Y; dy < 18 || dy > 26 {
+		t.Fatalf("expected carriage single-line pitch ~22px, got %.1f", dy)
+	}
+	if dy := r4.Y - r3.Y; dy < 18 || dy > 26 {
+		t.Fatalf("expected carriage single-line pitch ~22px, got %.1f", dy)
 	}
 
 	// Space skip button remains interactive during streaming.
@@ -1110,6 +1133,430 @@ func TestCapsuleWatchListeningDisplay(t *testing.T) {
 	})
 	waitUntil(t, tester, time.Second, func() bool {
 		return tester.HasText("Apple Watch listening…") && tester.HasText("Watch · On-device")
+	})
+
+	assertCleanReactivity(t, tester)
+}
+
+type fakePaperController struct {
+	*fakeController
+
+	paperMu    sync.Mutex
+	paperEdits []string
+}
+
+func newFakePaperController(initial domain.AppSnapshot) *fakePaperController {
+	return &fakePaperController{
+		fakeController: newFakeController(initial),
+	}
+}
+
+func (f *fakePaperController) ApplyLivePaperEdit(_ context.Context, editedFullText string) error {
+	f.paperMu.Lock()
+	f.paperEdits = append(f.paperEdits, editedFullText)
+	f.paperMu.Unlock()
+	return nil
+}
+
+func (f *fakePaperController) PaperEdits() []string {
+	f.paperMu.Lock()
+	defer f.paperMu.Unlock()
+	out := make([]string, len(f.paperEdits))
+	copy(out, f.paperEdits)
+	return out
+}
+
+type atomicBoundsWindow struct {
+	bounds []mygo.Rectangle
+	shows  int
+	hides  int
+}
+
+func (w *atomicBoundsWindow) SetSize(int, int)             {}
+func (w *atomicBoundsWindow) SetPosition(int, int)         {}
+func (w *atomicBoundsWindow) SetBounds(r mygo.Rectangle)   { w.bounds = append(w.bounds, r) }
+func (w *atomicBoundsWindow) ShowInactive()                { w.shows++ }
+func (w *atomicBoundsWindow) Hide()                        { w.hides++ }
+
+func TestCapsuleBottomAnchoredUpwardGrowth(t *testing.T) {
+	// Standard macOS display with 25px menu bar and 875px usable height -> bottom = 900.
+	area := mygo.Rectangle{X: 0, Y: 25, Width: 1440, Height: 875}
+	screen := func() (mygo.Rectangle, bool) { return area, true }
+
+	var win atomicBoundsWindow
+	p := capsulePlacement{width: capsuleWindowWidth, height: capsuleCompactHeight}
+
+	heights := []int{
+		capsuleCompactHeight,       // 78
+		capsuleSubtitle1LineHeight, // 138
+		capsuleSubtitle2LineHeight, // 160
+		capsuleSubtitle3LineHeight, // 182
+		248,                        // 4 lines
+		288,                        // 6 lines
+		348,                        // 9 lines
+		capsuleTypewriterMaxHeight, // 380
+	}
+
+	wantBottomY := area.Y + area.Height - capsuleScreenBottomMargin // 890
+	prevY := 1 << 30
+	for _, h := range heights {
+		p.apply(&win, true, capsuleWindowWidth, h, screen)
+		got := win.bounds[len(win.bounds)-1]
+		if got.Height != h {
+			t.Fatalf("height=%d: got bounds height %d", h, got.Height)
+		}
+		if gotBottom := got.Y + got.Height; gotBottom != wantBottomY {
+			t.Fatalf("height=%d: bottomY=%d, want constant %d (bounds=%+v)", h, gotBottom, wantBottomY, got)
+		}
+		if got.Y >= prevY {
+			t.Fatalf("height=%d: expected upward growth (Y=%d < prevY=%d)", h, got.Y, prevY)
+		}
+		if got.Y < area.Y {
+			t.Fatalf("height=%d: top edge Y=%d intruded above menu bar area.Y=%d", h, got.Y, area.Y)
+		}
+		prevY = got.Y
+	}
+	if win.shows != 1 {
+		t.Fatalf("shows=%d, want 1", win.shows)
+	}
+
+	// Short display safe-area clamp: window must never intrude above menu bar
+	// area.Y or overflow below area.Y + area.Height.
+	shortArea := mygo.Rectangle{X: 0, Y: 38, Width: 1280, Height: 320}
+	clamped := computeBottomAnchoredBounds(capsuleWindowWidth, capsuleTypewriterMaxHeight, shortArea)
+	if clamped.Y < shortArea.Y {
+		t.Fatalf("short display Y=%d < area.Y=%d", clamped.Y, shortArea.Y)
+	}
+	if clamped.Y+clamped.Height > shortArea.Y+shortArea.Height {
+		t.Fatalf("short display bottom %d > work area bottom %d", clamped.Y+clamped.Height, shortArea.Y+shortArea.Height)
+	}
+}
+
+func TestTypewriterPaperScrollFollowAndManualPause(t *testing.T) {
+	settings := domain.DefaultSettings()
+	settings.Language = domain.LanguageChinese
+	settings.Theme = domain.ThemeDark
+
+	lines := []string{
+		"第01行：今天下午我们一起回顾一下长段语音输入悬浮窗的打字机纸页设计。",
+		"第02行：用户连续口述两三分钟时，只看三行会忘记前面说过什么。",
+		"第03行：现在超过三行之后，旧内容会从滚筒平滑送入上方纸页区。",
+		"第04行：上方纸页区采用更柔和的纸张层级和舒适的阅读行高。",
+		"第05行：窗口底部锚点保持不动，纸页从下往上自然生长。",
+		"第06行：达到优雅的最大高度上限后，纸页区自动贴底滚动。",
+		"第07行：用户随时可以用滚轮向上翻阅前面已经产出的文字。",
+		"第08行：手动上翻时会自动暂停贴底，绝不会强行拉回底部。",
+		"第09行：右上角会出现轻量跳转按钮，一键恢复底部跟随。",
+		"第10行：点击纸页区还可以直接编辑上文而不打断录音。",
+		"第11行：底部三行继续实时产出新说出来的内容。",
+		"第12行：最终传给 Agent 的依然是同一份连续统一的完整文稿。",
+		"第13行：正在产出的倒数第三行实时字幕内容。",
+		"第14行：正在产出的倒数第二行实时字幕内容。",
+		"第15行：正在产出的最新一行实时字幕内容。",
+	}
+
+	ctrl := newFakePaperController(domain.AppSnapshot{
+		Settings: settings,
+		Capsule: domain.CapsuleState{
+			Phase:       domain.CapsuleListening,
+			Mode:        domain.HotkeyPTT,
+			Levels:      []float32{0.3, 0.7, 0.5},
+			Duration:    45 * time.Second,
+			Language:    "zh-CN",
+			AudioSource: "local",
+			STTRoute:    "local",
+			STTModel:    "Apple Speech",
+			PartialText: strings.Join(lines, "\n"),
+		},
+	})
+
+	tester := ui.NewTesterWith(
+		NewCapsuleView(ctrl, &i18n.Translator{}),
+		capsuleWindowWidth,
+		capsuleTypewriterMaxHeight,
+		ui.TesterOptions{Dark: true},
+	)
+
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("纸页 · 点击可编辑") &&
+			tester.HasText("第15行：正在产出的最新一行实时字幕内容。")
+	})
+	tester.Advance(100 * time.Millisecond)
+
+	// Initially auto-pinned to bottom -> "回到底部" button is hidden.
+	if tester.HasExactText("回到底部") {
+		t.Fatalf("expected scroll-to-bottom pill hidden while auto-pinned, texts=%q", tester.Texts())
+	}
+
+	// Scroll UP inside the paper ScrollView -> pauses auto-follow and shows "回到底部".
+	paperRect, ok := tester.Find("编辑上文")
+	if !ok {
+		t.Fatalf("missing paper scroll view (texts=%q)", tester.Texts())
+	}
+	center := ui.Point{X: paperRect.X + paperRect.W/2, Y: paperRect.Y + paperRect.H/2}
+	tester.Scroll(center, 0, -140)
+	tester.Frame()
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("回到底部")
+	})
+
+	// New spoken line arrives while scrolled up -> remains paused (does not yank back).
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Capsule.PartialText = strings.Join(append(lines, "第16行：继续说话产生的新的一行。"), "\n")
+	})
+	tester.Advance(400 * time.Millisecond)
+	if !tester.HasText("回到底部") {
+		t.Fatalf("expected auto-follow to remain paused after new line arrived while user scrolled up")
+	}
+
+	// Click "回到底部" -> resumes auto-follow and hides the pill.
+	if err := tester.Click("回到底部"); err != nil {
+		t.Fatalf("click 回到底部: %v", err)
+	}
+	tester.Advance(400 * time.Millisecond)
+	waitUntil(t, tester, time.Second, func() bool {
+		return !tester.HasText("回到底部")
+	})
+
+	assertCleanReactivity(t, tester)
+}
+
+func TestTypewriterPaperEditProtectionMergeAndFocusReturn(t *testing.T) {
+	settings := domain.DefaultSettings()
+	settings.Language = domain.LanguageChinese
+	settings.Theme = domain.ThemeDark
+
+	initialDoc := strings.Join([]string{
+		"第一行：今天下午三点开评审会。",
+		"第二行：同步实时字幕和纸页进展。",
+		"第三行：底部保持三行活跃滚筒区。",
+		"第四行：正在说出来的第一句尾声。",
+		"第五行：正在说出来的第二句尾声。",
+		"第六行：正在说出来的第三句尾声。",
+	}, "\n")
+
+	var editHookEvents []bool
+	ctrl := newFakePaperController(domain.AppSnapshot{
+		Settings: settings,
+		Capsule: domain.CapsuleState{
+			Phase:       domain.CapsuleListening,
+			Mode:        domain.HotkeyPTT,
+			Levels:      []float32{0.3, 0.8, 0.5},
+			Duration:    32 * time.Second,
+			Language:    "zh-CN",
+			AudioSource: "local",
+			STTRoute:    "local",
+			STTModel:    "Apple Speech",
+			PartialText: initialDoc,
+		},
+	})
+
+	tester := ui.NewTesterWith(
+		NewCapsuleView(ctrl, &i18n.Translator{}, CapsuleViewHooks{
+			OnPaperEditChanged: func(editing bool) {
+				editHookEvents = append(editHookEvents, editing)
+			},
+		}),
+		capsuleWindowWidth,
+		capsuleTypewriterMaxHeight,
+		ui.TesterOptions{Dark: true},
+	)
+
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("纸页 · 点击可编辑") &&
+			tester.HasText("第六行：正在说出来的第三句尾声。")
+	})
+
+	// 1. Click paper area to enter direct edit mode without interrupting recording.
+	if err := tester.Click("编辑上文"); err != nil {
+		t.Fatalf("click paper area to edit: %v", err)
+	}
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("编辑中 · 录音继续") && tester.HasText("完成")
+	})
+	if len(editHookEvents) != 1 || !editHookEvents[0] {
+		t.Fatalf("expected OnPaperEditChanged(true), got %v", editHookEvents)
+	}
+
+	// 2. User types an amendment into the paper editor.
+	if err := tester.Focus("纸页编辑区"); err != nil {
+		t.Fatalf("focus paper editor: %v", err)
+	}
+	tester.Type("【已修正】")
+	tester.Frame()
+
+	infoBefore, ok := tester.AccessNamed("纸页编辑区")
+	if !ok || !strings.Contains(infoBefore.Value, "【已修正】") {
+		t.Fatalf("expected user edit in paper editor, got ok=%v value=%q", ok, infoBefore.Value)
+	}
+
+	// 3. Background STT streams two new spoken lines while the user is STILL editing!
+	// User's TextArea buffer MUST NOT be overwritten, AND live carriage MUST update!
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Capsule.PartialText = initialDoc + "\n第七行：编辑期间继续说出来的新内容。\n第八行：最新实时产出不会冲掉上文编辑。"
+	})
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("第八行：最新实时产出不会冲掉上文编辑。")
+	})
+
+	infoAfter, ok := tester.AccessNamed("纸页编辑区")
+	if !ok || infoAfter.Value != infoBefore.Value {
+		t.Fatalf("background STT overwrote active paper edit! got %q, want %q", infoAfter.Value, infoBefore.Value)
+	}
+
+	// 4. Advance past 400ms debounce -> ApplyLivePaperEdit receives unified editedPaper + liveTail.
+	tester.Advance(450 * time.Millisecond)
+	waitCond(t, time.Second, func() bool {
+		return len(ctrl.PaperEdits()) >= 1
+	})
+	edits := ctrl.PaperEdits()
+	merged := edits[len(edits)-1]
+	if !strings.Contains(merged, "【已修正】") {
+		t.Fatalf("debounced ApplyLivePaperEdit missing user edit: %q", merged)
+	}
+	if !strings.Contains(merged, "第八行：最新实时产出不会冲掉上文编辑。") {
+		t.Fatalf("debounced ApplyLivePaperEdit dropped live speech tail: %q", merged)
+	}
+
+	// 5. Click "完成" -> exits edit mode, fires OnPaperEditChanged(false), returns focus to target app,
+	// and preserves edited text without flicker even before backend publishes the updated snapshot.
+	if err := tester.Click("完成"); err != nil {
+		t.Fatalf("click 完成: %v", err)
+	}
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("纸页 · 点击可编辑") && !tester.HasText("编辑中 · 录音继续")
+	})
+	if len(editHookEvents) != 2 || editHookEvents[1] {
+		t.Fatalf("expected OnPaperEditChanged(false) on finish, got %v", editHookEvents)
+	}
+	waitCond(t, time.Second, func() bool {
+		return ctrl.ReturnTargetCalls() == 1
+	})
+	if !tester.HasText("【已修正】") {
+		t.Fatalf("edited paper flickered back before backend acknowledgement, texts=%q", tester.Texts())
+	}
+
+	// 6. Re-enter edit mode, type another edit, then phase leaves Listening -> flushes & exits cleanly.
+	if err := tester.Click("编辑上文"); err != nil {
+		t.Fatalf("re-enter paper edit: %v", err)
+	}
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("编辑中 · 录音继续")
+	})
+	if err := tester.Focus("纸页编辑区"); err != nil {
+		t.Fatalf("focus paper editor second time: %v", err)
+	}
+	tester.Type("追加修订")
+	tester.Frame()
+
+	ctrl.Publish(func(s *domain.AppSnapshot) {
+		s.Capsule.Phase = domain.CapsuleTranscribing
+	})
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("正在转写…") && !tester.HasText("编辑中 · 录音继续")
+	})
+	waitCond(t, time.Second, func() bool {
+		ed := ctrl.PaperEdits()
+		return len(ed) >= 2 && strings.Contains(ed[len(ed)-1], "追加修订")
+	})
+
+	assertCleanReactivity(t, tester)
+}
+
+func TestTypewriterPaperCanvasUnifiedMode(t *testing.T) {
+	settings := domain.DefaultSettings()
+	settings.Language = domain.LanguageChinese
+	settings.Theme = domain.ThemeDark
+	settings.AutoPolish = true
+	settings.LiveCanvas = true
+
+	ctrl := newFakePaperController(domain.AppSnapshot{
+		Settings: settings,
+		Capsule: domain.CapsuleState{
+			Phase:       domain.CapsuleListening,
+			Mode:        domain.HotkeyPTT,
+			Levels:      []float32{0.4, 0.8, 0.6},
+			Duration:    52 * time.Second,
+			Language:    "zh-CN",
+			AudioSource: "local",
+			STTRoute:    "local",
+			AIProvider:  "codex",
+			AIModel:     "gpt-6-luna",
+			Canvas: &domain.SubtitleCanvas{
+				SessionID:  "canvas-paper-1",
+				Epoch:      1,
+				DocVersion: 4,
+				Segments: []domain.SubtitleSegment{
+					{
+						ID:          "s1",
+						DisplayText: "第一段：我们在 Mypeless 里实现了打字机纸页悬浮窗，\n第二段：上文像纸张一样从下方滚筒平滑向上吐出，\n第三段：点击上方纸页就可以随时修订专有名词。",
+						State:       domain.SegmentEdited,
+						Spans: []domain.CanvasSpan{
+							{Text: "第一段：我们在 ", Kind: "text"},
+							{Text: "Mypeless", Kind: "term", Source: domain.TermSourceVocab},
+							{Text: " 里实现了打字机纸页悬浮窗，\n第二段：上文像纸张一样从下方滚筒平滑向上吐出，\n第三段：点击上方纸页就可以随时修订专有名词。", Kind: "text"},
+						},
+					},
+					{
+						ID:          "s2",
+						DisplayText: "\n第四段：底部三行继续显示 Codex 实时校准，\n第五段：确保长段口述时前文清晰可见，\n第六段：结束时把统一全文原封不动传给目标应用。",
+						State:       domain.SegmentListening,
+						Spans: []domain.CanvasSpan{
+							{Text: "\n第四段：底部三行继续显示 ", Kind: "text"},
+							{Text: "Codex", Kind: "term", Source: domain.TermSourceVocab},
+							{Text: " 实时校准，\n第五段：确保长段口述时前文清晰可见，\n第六段：结束时把统一全文原封不动传给目标应用。", Kind: "raw"},
+						},
+					},
+				},
+				AgentStatus: domain.AgentCanvasStatus{
+					Driver:        "codex",
+					Model:         "gpt-6-luna",
+					TurnCount:     2,
+					ContextTokens: 1200,
+					CacheHitPct:   94,
+				},
+			},
+		},
+	})
+
+	_, h := desiredCapsuleSize(ctrl.Snapshot().Capsule)
+	if h <= capsuleSubtitle3LineHeight || h > capsuleTypewriterMaxHeight {
+		t.Fatalf("expected canvas 6-line height in (%d, %d], got %d", capsuleSubtitle3LineHeight, capsuleTypewriterMaxHeight, h)
+	}
+
+	tester := ui.NewTesterWith(
+		NewCapsuleView(ctrl, &i18n.Translator{}),
+		capsuleWindowWidth,
+		float32(h),
+		ui.TesterOptions{Dark: true},
+	)
+
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("纸页 · 点击可编辑") &&
+			tester.HasText("Mypeless") &&
+			tester.HasText("Codex") &&
+			tester.HasText("第六段：结束时把统一全文原封不动传给目标应用。")
+	})
+
+	// Enter edit mode on Live Canvas paper sheet and press Escape to commit & exit.
+	if err := tester.Click("编辑上文"); err != nil {
+		t.Fatalf("click canvas paper to edit: %v", err)
+	}
+	waitUntil(t, tester, time.Second, func() bool {
+		return tester.HasText("编辑中 · 录音继续")
+	})
+	if err := tester.Focus("纸页编辑区"); err != nil {
+		t.Fatalf("focus canvas paper editor: %v", err)
+	}
+	tester.Type("【已核对】")
+	tester.Frame()
+	tester.Key(0, ui.KeyEscape)
+	waitUntil(t, tester, time.Second, func() bool {
+		return !tester.HasText("编辑中 · 录音继续")
+	})
+	waitCond(t, time.Second, func() bool {
+		ed := ctrl.PaperEdits()
+		return len(ed) == 1 && strings.Contains(ed[0], "【已核对】") && strings.Contains(ed[0], "第六段：结束时把统一全文原封不动传给目标应用。")
 	})
 
 	assertCleanReactivity(t, tester)

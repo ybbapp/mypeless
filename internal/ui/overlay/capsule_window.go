@@ -61,12 +61,12 @@ func capsuleSubtitleLineCount(cs domain.CapsuleState) int {
 		if cs.Phase == domain.CapsulePolishing && strings.TrimSpace(cs.PolishedText) != "" {
 			text = cs.PolishedText
 		}
-		count = len(wrapTranscriptLines(text, capsuleTranscriptMaxCols))
+		count = domain.SplitTypewriterDocument(text, capsuleTranscriptMaxCols, capsuleTranscriptMaxLines).TotalLines
 	}
 	if count <= 1 {
 		return 1
 	}
-	return min(count, capsuleTranscriptMaxLines)
+	return count
 }
 
 func capsuleRecoveryLineCount(cs domain.CapsuleState) int {
@@ -88,20 +88,20 @@ func desiredCapsuleSize(cs domain.CapsuleState) (width, height int) {
 		}
 		return capsuleWindowWidth, capsuleManualCopyHeight
 	}
-	switch capsuleSubtitleLineCount(cs) {
-	case 1:
-		return capsuleWindowWidth, capsuleSubtitle1LineHeight
-	case 2:
-		return capsuleWindowWidth, capsuleSubtitle2LineHeight
-	case 3:
-		return capsuleWindowWidth, capsuleSubtitle3LineHeight
-	default:
-		return capsuleWindowWidth, capsuleCompactHeight
-	}
+	return capsuleWindowWidth, desiredTypewriterCapsuleHeight(capsuleSubtitleLineCount(cs))
 }
 
-// CapsuleWindowOptions returns the MyGo window configuration for the floating Capsule.
-func CapsuleWindowOptions(ctrl domain.Controller, tr *i18n.Translator) mygo.WindowOptions {
+// CapsuleWindowOptions returns the MyGo window configuration for the floating
+// Capsule. Panel:true with DisableFocus:false creates a non-activating NSPanel
+// on macOS (and topmost non-taskbar tool window on Windows): showing it via
+// ShowInactive never steals focus from the user's active app, while clicking
+// the upper typewriter paper sheet allows direct keyboard & CJK IME editing
+// without activating Mypeless.
+func CapsuleWindowOptions(ctrl domain.Controller, tr *i18n.Translator, hooks ...CapsuleViewHooks) mygo.WindowOptions {
+	var h CapsuleViewHooks
+	if len(hooks) > 0 {
+		h = hooks[0]
+	}
 	return mygo.WindowOptions{
 		Title:             "Mypeless Capsule",
 		Width:             capsuleWindowWidth,
@@ -110,14 +110,15 @@ func CapsuleWindowOptions(ctrl domain.Controller, tr *i18n.Translator) mygo.Wind
 		Transparent:       true,
 		DisableShadow:     true,
 		AlwaysOnTop:       true,
-		DisableFocus:      true,
+		Panel:             true,
+		DisableFocus:      false,
 		DisableResize:     true,
 		DisableMinimize:   true,
 		DisableMaximize:   true,
 		DisableFullScreen: true,
 		SkipTaskbar:       true,
 		Hidden:            true,
-		Content:           ui.View(NewCapsuleView(ctrl, tr)),
+		Content:           ui.View(NewCapsuleView(ctrl, tr, h)),
 	}
 }
 
@@ -127,13 +128,14 @@ type CapsuleWindow struct {
 	ctrl domain.Controller
 	tr   *i18n.Translator
 
-	mu          sync.Mutex
-	win         *mygo.Window
-	placement   capsulePlacement // accessed on the MyGo main thread
-	cancel      context.CancelFunc
-	offDisplays func()
-	started     bool
-	closed      bool
+	mu           sync.Mutex
+	win          *mygo.Window
+	placement    capsulePlacement // accessed on the MyGo main thread
+	paperEditing bool
+	cancel       context.CancelFunc
+	offDisplays  func()
+	started      bool
+	closed       bool
 }
 
 // NewCapsuleController creates a CapsuleWindow wired to app, ctrl, and tr.
@@ -176,7 +178,9 @@ func (cw *CapsuleWindow) ensureWindow() *mygo.Window {
 	}
 	cw.mu.Unlock()
 
-	opts := CapsuleWindowOptions(cw.ctrl, cw.tr)
+	opts := CapsuleWindowOptions(cw.ctrl, cw.tr, CapsuleViewHooks{
+		OnPaperEditChanged: cw.setPaperEditing,
+	})
 	w := mygo.NewWindow(opts)
 	w.SetVisibleOnAllWorkspaces(true)
 	offDisplays := mygo.Screen.OnDisplaysChanged(func() {
@@ -210,9 +214,28 @@ type capsuleNative interface {
 	Hide()
 }
 
+type capsuleBoundsNative interface {
+	SetBounds(mygo.Rectangle)
+}
+
 type capsulePlacement struct {
 	width, height, x, y int
 	positioned, visible bool
+}
+
+// computeBottomAnchoredBounds returns the centered X, bottom-anchored Y, and
+// safe-area-clamped height for a capsule inside work area. As height grows,
+// the bottom edge (y + height) stays anchored at area.Y + area.Height -
+// capsuleScreenBottomMargin while clamping the top edge to area.Y so the
+// capsule never intrudes into the menu bar.
+func computeBottomAnchoredBounds(width, height int, area mygo.Rectangle) mygo.Rectangle {
+	effH := height
+	if area.Height > 0 && effH > area.Height {
+		effH = area.Height
+	}
+	x := area.X + (area.Width-width)/2
+	y := max(area.Y, area.Y+area.Height-effH-capsuleScreenBottomMargin)
+	return mygo.Rectangle{X: x, Y: y, Width: width, Height: effH}
 }
 
 // Zero dimensions preserve the last size for explicit Show and display changes.
@@ -224,18 +247,38 @@ func (p *capsulePlacement) apply(w capsuleNative, show bool, width, height int, 
 		}
 		return
 	}
-	if width > 0 && (width != p.width || height != p.height) {
+
+	targetW, targetH := p.width, p.height
+	if width > 0 {
+		targetW, targetH = width, height
+	}
+
+	if area, ok := workArea(); ok {
+		bounds := computeBottomAnchoredBounds(targetW, targetH, area)
+		sizeChanged := bounds.Width != p.width || bounds.Height != p.height
+		posChanged := !p.positioned || bounds.X != p.x || bounds.Y != p.y
+		p.width, p.height = bounds.Width, bounds.Height
+		p.x, p.y, p.positioned = bounds.X, bounds.Y, true
+
+		if sizeChanged || posChanged {
+			if bw, hasAtomic := w.(capsuleBoundsNative); hasAtomic {
+				// Atomic frame update guarantees the bottom anchor never twitches
+				// downward for a frame as the typewriter paper sheet grows upward.
+				bw.SetBounds(bounds)
+			} else {
+				if sizeChanged {
+					w.SetSize(bounds.Width, bounds.Height)
+				}
+				if posChanged {
+					w.SetPosition(bounds.X, bounds.Y)
+				}
+			}
+		}
+	} else if width > 0 && (width != p.width || height != p.height) {
 		p.width, p.height = width, height
 		w.SetSize(width, height)
 	}
-	if area, ok := workArea(); ok {
-		x := area.X + (area.Width-p.width)/2
-		y := max(area.Y, area.Y+area.Height-p.height-capsuleScreenBottomMargin)
-		if !p.positioned || x != p.x || y != p.y {
-			p.x, p.y, p.positioned = x, y, true
-			w.SetPosition(x, y)
-		}
-	}
+
 	if !p.visible {
 		p.visible = true
 		w.ShowInactive()
@@ -280,7 +323,24 @@ func shouldShowCapsuleWindow(snap domain.AppSnapshot) bool {
 	return (snap.Capsule.Phase != domain.CapsuleIdle || !snap.Settings.HideCapsuleWhenIdle || capsuleNeedsManualCopy(snap.Capsule)) && !snap.Buffer.Visible
 }
 
+func (cw *CapsuleWindow) setPaperEditing(editing bool) {
+	cw.mu.Lock()
+	cw.paperEditing = editing
+	cw.mu.Unlock()
+}
+
+// IsPaperEditing reports whether the user is currently editing the upper
+// typewriter paper sheet inside the floating capsule.
+func (cw *CapsuleWindow) IsPaperEditing() bool {
+	cw.mu.Lock()
+	defer cw.mu.Unlock()
+	return cw.paperEditing
+}
+
 func (cw *CapsuleWindow) syncVisibility(snap domain.AppSnapshot) {
+	if snap.Capsule.Phase != domain.CapsuleListening {
+		cw.setPaperEditing(false)
+	}
 	shouldShow := shouldShowCapsuleWindow(snap)
 	width, height := desiredCapsuleSize(snap.Capsule)
 	cw.present(shouldShow, width, height)
