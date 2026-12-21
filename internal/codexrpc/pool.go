@@ -36,8 +36,20 @@ var (
 )
 
 const (
+	// elo, happeny/gpt-6-luna none, same thread, cached follow-up after each growth.
+	// Input / cached / output / TTFT ms / total ms:
+	//   4033   4006 5 1816 2019
+	//  16018  15991 5 1400 1804
+	//  32018  31991 5 2381 2460
+	//  64018  63991 5 2163 2190
+	//  96018  95991 5 3436 3741
+	// 128018 127991 5 3992 4211
+	// Both growth and cached calls slowed above 64k.
+	MaxSessionTurns          = 128
+	MaxSessionInputTokens    = 64000
+	MaxSessionIdleTTL        = 60 * time.Minute
 	defaultCodexStartTimeout = 3 * time.Second
-	defaultCodexIdleClose    = 20 * time.Minute
+	defaultCodexIdleClose    = MaxSessionIdleTTL + 5*time.Minute
 	maxCodexStderrBytes      = 8 * 1024
 	turnEventBufferSize      = 256
 	turnInterruptCallTimeout = 200 * time.Millisecond
@@ -145,7 +157,13 @@ type TextTurnResult struct {
 
 // ToolTurnOptions configures a tool-calling turn (e.g. live subtitle canvas).
 type ToolTurnOptions struct {
-	Input string
+	Kind           string
+	RawInput       string
+	ContextSummary string
+	SceneID        string
+	AppName        string
+	OutputText     func() string
+	Input          string
 	// RejectDirty refuses to dispatch turn/start if the thread was left dirty
 	// by an earlier unsettled interrupt or early exit, returning ErrCodexThreadDirty.
 	RejectDirty bool
@@ -945,11 +963,12 @@ func wrapCodexErr(err error, stderr string) error {
 type CodexPool struct {
 	cfg CodexConfig
 
-	mu        sync.Mutex
-	proc      *codexProcess
-	lastUsed  time.Time
-	idleTimer *time.Timer
-	closed    bool
+	mu          sync.Mutex
+	proc        *codexProcess
+	lastUsed    time.Time
+	idleTimer   *time.Timer
+	activeCalls int
+	closed      bool
 }
 
 // NewCodexPool creates a reusable pool for codex app-server --stdio.
@@ -995,11 +1014,11 @@ func (pool *CodexPool) ProbeCatalog(ctx context.Context) (ModelCatalog, error) {
 // ProbeCatalogWith evaluates model and effort selection against optional explicit
 // overrides using the probed text-capable model catalog.
 func (pool *CodexPool) ProbeCatalogWith(ctx context.Context, preferredModel, preferredEffort string) (ModelCatalog, error) {
+	defer pool.beginCall()()
 	proc, err := pool.ensureProcess(ctx)
 	if err != nil {
 		return ModelCatalog{}, err
 	}
-	pool.touchIdle()
 	prefModel := strings.TrimSpace(preferredModel)
 	if prefModel == "" {
 		prefModel = strings.TrimSpace(pool.cfg.PreferredModel)
@@ -1011,6 +1030,7 @@ func (pool *CodexPool) ProbeCatalogWith(ctx context.Context, preferredModel, pre
 // isolated ephemeral thread for init. If isolation verification fails, the
 // subprocess is immediately terminated and ErrCodexIsolationFailed is returned.
 func (pool *CodexPool) OpenThread(ctx context.Context, init ThreadInit) (*Thread, error) {
+	defer pool.beginCall()()
 	proc, err := pool.ensureProcess(ctx)
 	if err != nil {
 		return nil, err
@@ -1053,11 +1073,9 @@ func (pool *CodexPool) OpenThread(ctx context.Context, init ThreadInit) (*Thread
 
 	resp, err := proc.call(startCtx, "thread/start", params)
 	if err != nil {
-		pool.killProcess(proc)
 		return nil, wrapCodexErr(err, proc.stderr.String())
 	}
 	if resp.Error != nil {
-		pool.killProcess(proc)
 		return nil, wrapCodexErr(resp.Error, proc.stderr.String())
 	}
 
@@ -1085,7 +1103,6 @@ func (pool *CodexPool) OpenThread(ctx context.Context, init ThreadInit) (*Thread
 	if model == "" {
 		model = selectedModel
 	}
-	pool.touchIdle()
 
 	return &Thread{
 		sequence: threadSequence.Add(1), rotationReason: init.RotationReason,
@@ -1162,11 +1179,20 @@ func (pool *CodexPool) killProcess(target *codexProcess) {
 	}
 }
 
-func (pool *CodexPool) touchIdle() {
+func (pool *CodexPool) beginCall() func() {
 	pool.mu.Lock()
+	pool.activeCalls++
 	pool.lastUsed = time.Now()
-	pool.resetIdleTimerLocked()
 	pool.mu.Unlock()
+	return func() {
+		pool.mu.Lock()
+		defer pool.mu.Unlock()
+		pool.activeCalls--
+		pool.lastUsed = time.Now()
+		if !pool.closed && pool.activeCalls == 0 {
+			pool.resetIdleTimerLocked()
+		}
+	}
 }
 
 func (pool *CodexPool) resetIdleTimerLocked() {
@@ -1177,7 +1203,7 @@ func (pool *CodexPool) resetIdleTimerLocked() {
 	pool.idleTimer = time.AfterFunc(idle, func() {
 		pool.mu.Lock()
 		proc := pool.proc
-		if proc != nil && time.Since(pool.lastUsed) >= idle {
+		if pool.activeCalls == 0 && proc != nil && time.Since(pool.lastUsed) >= idle {
 			pool.proc = nil
 			pool.mu.Unlock()
 			_ = proc.close()
@@ -1208,6 +1234,8 @@ func (pool *CodexPool) Close() error {
 type Thread struct {
 	sequence       uint64
 	turnNumber     int
+	historyStore   domain.HarnessHistoryStore
+	historyWrites  sync.WaitGroup
 	rotationReason string
 	pool           *CodexPool
 	proc           *codexProcess
@@ -1281,7 +1309,7 @@ func (t *Thread) ProcessPID() int {
 // onDelta, tracks incremental token usage, and enforces the no-tools contract:
 // if the server unexpectedly emits item/tool/call, the call is immediately
 // rejected with tools_disabled and ErrCodexIsolationFailed is returned.
-func (t *Thread) RunTextTurn(ctx context.Context, prompt string, onDelta func(string)) (TextTurnResult, error) {
+func (t *Thread) RunTextTurn(ctx context.Context, prompt string, onDelta func(string)) (result TextTurnResult, runErr error) {
 	t.mu.Lock()
 	if t.closed || t.proc == nil || !t.proc.alive() {
 		t.mu.Unlock()
@@ -1291,6 +1319,8 @@ func (t *Thread) RunTextTurn(ctx context.Context, prompt string, onDelta func(st
 		t.mu.Unlock()
 		return TextTurnResult{}, ErrCodexThreadDirty
 	}
+	defer t.pool.beginCall()()
+	history := t.beginHistoryLocked(ctx)
 	usage := turnUsage{baseline: t.prevTotal, gap: t.usageGap}
 	turnSettled := make(chan struct{})
 	turnExited := make(chan struct{})
@@ -1301,6 +1331,7 @@ func (t *Thread) RunTextTurn(ctx context.Context, prompt string, onDelta func(st
 	t.turnExited = turnExited
 	t.mu.Unlock()
 
+	defer func() { history.finish(usage, prompt, result.Text, false, runErr) }()
 	var finishOnce sync.Once
 	finishTurn := func(settled, markDirty bool) {
 		finishOnce.Do(func() {
@@ -1475,7 +1506,6 @@ loop:
 	t.mu.Lock()
 	t.prevTotal, t.usageGap = usage.baseline, !usage.seen || usage.gap
 	t.mu.Unlock()
-	t.pool.touchIdle()
 
 	if turnIn > 0 || turnOut > 0 {
 		domain.EmitLLMUsage(ctx, domain.LLMCallUsage{
@@ -1507,7 +1537,7 @@ loop:
 // RunToolTurn dispatches a prompt turn, handles synchronous item/tool/call
 // callbacks, tracks incremental token usage, and exits early whenever
 // opts.EarlyExit returns true after replying to a tool call.
-func (t *Thread) RunToolTurn(ctx context.Context, opts ToolTurnOptions, onTool ToolCallHandler) (ToolTurnResult, error) {
+func (t *Thread) RunToolTurn(ctx context.Context, opts ToolTurnOptions, onTool ToolCallHandler) (result ToolTurnResult, runErr error) {
 	t.mu.Lock()
 	if t.closed || t.proc == nil || !t.proc.alive() {
 		t.mu.Unlock()
@@ -1522,6 +1552,8 @@ func (t *Thread) RunToolTurn(ctx context.Context, opts ToolTurnOptions, onTool T
 		t.mu.Unlock()
 		return ToolTurnResult{}, ErrCodexThreadDirty
 	}
+	defer t.pool.beginCall()()
+	history := t.beginHistoryLocked(ctx)
 	usage := turnUsage{baseline: t.prevTotal, gap: t.usageGap}
 	turnSettled := make(chan struct{})
 	turnExited := make(chan struct{})
@@ -1532,6 +1564,20 @@ func (t *Thread) RunToolTurn(ctx context.Context, opts ToolTurnOptions, onTool T
 	t.turnExited = turnExited
 	t.mu.Unlock()
 
+	defer func() {
+		if opts.AppName != "" {
+			history.turn.AppName = opts.AppName
+		}
+		history.turn.Kind = opts.Kind
+		history.turn.RawInput = opts.RawInput
+		history.turn.ContextSummary = opts.ContextSummary
+		history.turn.SceneID = opts.SceneID
+		var output string
+		if history.observer.store != nil && opts.OutputText != nil {
+			output = opts.OutputText()
+		}
+		history.finish(usage, opts.Input, output, result.EarlyExit, runErr)
+	}()
 	var finishOnce sync.Once
 	finishTurn := func(settled, markDirty bool) {
 		finishOnce.Do(func() {
@@ -1669,6 +1715,7 @@ loop:
 				if len(respJSON) == 0 {
 					respJSON = json.RawMessage(`{"ok":false}`)
 				}
+				history.tool(callParams.Tool, callParams.Arguments, respJSON, ok)
 				_ = t.replyToolCall(env.ID, ok, string(respJSON))
 
 				if opts.EarlyExit != nil && opts.EarlyExit(callParams.Tool, respJSON) {
@@ -1696,7 +1743,6 @@ loop:
 	t.mu.Lock()
 	t.prevTotal, t.usageGap = usage.baseline, !usage.seen || usage.gap
 	t.mu.Unlock()
-	t.pool.touchIdle()
 
 	if turnIn > 0 || turnOut > 0 {
 		domain.EmitLLMUsage(ctx, domain.LLMCallUsage{
@@ -1712,7 +1758,6 @@ loop:
 		})
 	}
 
-	t.logToolUsage(usage, earlyExit)
 	return ToolTurnResult{
 		CacheUnknown:     usage.cacheUnknown,
 		EarlyExit:        earlyExit,
@@ -1961,6 +2006,9 @@ func (t *Thread) Interrupt() error {
 // Close ends this thread reference (leaving the pooled app-server process alive for reuse).
 func (t *Thread) Close() error {
 	t.mu.Lock()
+	if !t.closed && t.historyStore != nil {
+		go t.endHistory(t.historyStore, time.Now())
+	}
 	t.closed = true
 	t.mu.Unlock()
 	t.proc.unregisterTurnSink(t.threadID)

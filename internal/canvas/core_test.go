@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ybbapp/mypeless/internal/codexrpc"
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
@@ -712,6 +713,9 @@ func TestOrchestratorRolloverSeedsLastThreeEdited(t *testing.T) {
 				}
 				args, _ := json.Marshal(map[string]any{"ops": ops})
 				onTool(ctx, "subtitle_patch", args)
+				if len(seenBatches) == 16 {
+					return TurnMeta{Driver: "fake", InputTokens: codexrpc.MaxSessionInputTokens}, nil
+				}
 				return TurnMeta{Driver: "fake", InputTokens: 200}, nil
 			},
 		}, nil
@@ -720,7 +724,7 @@ func TestOrchestratorRolloverSeedsLastThreeEdited(t *testing.T) {
 	orch := NewOrchestrator(doc, factory)
 	defer orch.Close()
 
-	// Run 20 sequential turns within one dictation (> maxSessionTurns = 16).
+	// Run 20 sequential turns within one dictation (hit token limit at 16).
 	for i := 1; i <= 20; i++ {
 		seg := doc.AddDraft("第"+string(rune('A'+i-1))+"句内容", false)
 		orch.Enqueue(seg.ID)
@@ -1073,8 +1077,8 @@ func TestOrchestratorFlushTimeoutDropsSessionAndNextRecordingSucceeds(t *testing
 	if !sessions[0].closed.Load() {
 		t.Fatalf("expected timed-out session 1 to be closed")
 	}
-	if reasons[1] != "timeout" {
-		t.Fatalf("expected rotation reason 'timeout' on session 2, got %q", reasons[1])
+	if reasons[1] != "error_recovery" {
+		t.Fatalf("expected rotation reason 'error_recovery' on session 2, got %q", reasons[1])
 	}
 }
 
@@ -1158,8 +1162,8 @@ func TestOrchestratorBeginFinalPreemptsSlowLiveTurnRotatesDirtySession(t *testin
 	if !sessions[0].closed.Load() {
 		t.Fatalf("expected dirty session 1 closed")
 	}
-	if reasons[1] != "dirty" {
-		t.Fatalf("expected rotation reason 'dirty', got %q", reasons[1])
+	if reasons[1] != "error_recovery" {
+		t.Fatalf("expected rotation reason 'error_recovery', got %q", reasons[1])
 	}
 }
 
@@ -1603,6 +1607,10 @@ func TestCodexOrchestratorEndToEndStallPrevention(t *testing.T) {
 	t.Run("Flush timeout rotates cleanly for next recording with zero cascade", func(t *testing.T) {
 		pool, _ := newFakeCodexStallPool(t, "flush_timeout_then_recover")
 		defer pool.Close()
+		// Keep subprocess startup outside the 120 ms turn timeout under load.
+		if _, err := pool.ProbeCatalog(t.Context()); err != nil {
+			t.Fatal(err)
+		}
 
 		var mu sync.Mutex
 		var threadIDs []string

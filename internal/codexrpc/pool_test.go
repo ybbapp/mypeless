@@ -954,3 +954,33 @@ func TestEarlyExitSettlesWithinExtendedGrace(t *testing.T) {
 		t.Fatalf("expected warm thread reuse on turn 2, got %v", err)
 	}
 }
+
+func TestIdleTimerProtectsActiveTurn(t *testing.T) {
+	pool, _ := newFakePool(t, "stream_text")
+	defer pool.Close()
+	pool.cfg.IdleTimeout = 100 * time.Millisecond
+	thread, err := pool.OpenThread(t.Context(), ThreadInit{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer thread.Close()
+	var once sync.Once
+	_, err = thread.RunTextTurn(t.Context(), "hello", func(string) {
+		once.Do(func() {
+			time.Sleep(200 * time.Millisecond)
+			if !pool.HasProcess() {
+				t.Error("pool closed during turn")
+			}
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for pool.HasProcess() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if pool.HasProcess() {
+		t.Fatal("idle timer did not rearm")
+	}
+}

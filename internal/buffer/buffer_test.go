@@ -471,6 +471,9 @@ func TestHelperFakeCodexBufferServer(t *testing.T) {
 				},
 			})
 		case "turn/interrupt":
+			params := req["params"].(map[string]any)
+			write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
+			write(map[string]any{"jsonrpc": "2.0", "method": "turn/completed", "params": map[string]any{"threadId": params["threadId"], "turn": map[string]any{"id": "t1", "status": "interrupted"}}})
 			interruptMu.Lock()
 			if activeCancel != nil {
 				activeCancel()
@@ -519,8 +522,9 @@ func TestCodexMergerReuseEarlyExitAndRotation(t *testing.T) {
 	}
 	tid1 := merger.ThreadID()
 
-	// Turn 2: same thread reused -> SameDraft omits <current_draft>.
+	// Turn 2: app and scene changes reuse the draft.
 	res2, err := merger.Merge(context.Background(), MergeRequest{
+		AppName: "Editor", BundleID: "com.test.editor", ScenePrompt: "Plain text",
 		SessionID:    "buf-1",
 		BaseRev:      2,
 		CurrentDraft: "方案 B 定稿",

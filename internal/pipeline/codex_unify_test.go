@@ -228,6 +228,12 @@ func TestCodexContextReuseAndResetPolicies(t *testing.T) {
 				name: "codex",
 				runTurn: func(ctx context.Context, turn canvas.DeltaTurn, onTool canvas.ToolCallHandler) (canvas.TurnMeta, error) {
 					n := turnSeq.Add(1)
+					if n == 4 {
+						envelope := canvas.FormatDeltaEnvelope(turn)
+						if !strings.Contains(envelope, "<context>") || !strings.Contains(envelope, "com.example.browser") || strings.Contains(envelope, "com.example.editor") {
+							t.Errorf("stale app context: %s", envelope)
+						}
+					}
 					cached := int64(0)
 					if n >= 2 {
 						cached = 1344
@@ -275,8 +281,8 @@ func TestCodexContextReuseAndResetPolicies(t *testing.T) {
 			t.Fatalf("unexpected status after dictation 1: %+v", st1)
 		}
 
-		// Dictation 2 in SAME app within 10 minutes -> reuses exact same DriverSession!
-		advanceNow(2 * time.Minute)
+		// Dictation 2 in SAME app after 30 minutes -> reuses exact same DriverSession!
+		advanceNow(30 * time.Minute)
 		if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
 			t.Fatal(err)
 		}
@@ -322,7 +328,7 @@ func TestCodexContextReuseAndResetPolicies(t *testing.T) {
 			t.Fatalf("expected fresh session after manual reset, factoryCalls=%d", got)
 		}
 
-		// Dictation 4 in DIFFERENT app rotates to a fresh session.
+		// Dictation 4 in DIFFERENT app reuses the thread.
 		native.activeApp = domain.ActiveAppContext{BundleID: "com.example.browser"}
 		if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
 			t.Fatal(err)
@@ -332,8 +338,8 @@ func TestCodexContextReuseAndResetPolicies(t *testing.T) {
 			t.Fatal(err)
 		}
 		awaitPhase(t, sub, domain.CapsuleSuccess)
-		if got := factoryCalls.Load(); got != 3 {
-			t.Fatalf("expected fresh session on app switch, factoryCalls=%d", got)
+		if got := factoryCalls.Load(); got != 2 {
+			t.Fatalf("expected reused session on app switch, factoryCalls=%d", got)
 		}
 	})
 
@@ -374,7 +380,7 @@ func TestCodexContextReuseAndResetPolicies(t *testing.T) {
 			}
 		}
 
-		// Token limit (>32000) and turn limit (>=16) and idle TTL (10m) in Orchestrator.
+		// Token limit (>=64000) and turn limit (>=128) and idle TTL (60m) in Orchestrator.
 		var rotCalls atomic.Int32
 		var nextInput atomic.Int64
 		nextInput.Store(3800)
@@ -398,20 +404,20 @@ func TestCodexContextReuseAndResetPolicies(t *testing.T) {
 			}
 		}
 
-		// 16 turns fit in session 1; turn 17 rotates to session 2.
-		for range 16 {
+		// 128 turns fit in session 1; turn 129 rotates to session 2.
+		for range 128 {
 			runOne("测试轮次")
 		}
 		if got := rotCalls.Load(); got != 1 {
-			t.Fatalf("expected 1 session for 16 turns, got %d", got)
+			t.Fatalf("expected 1 session for 128 turns, got %d", got)
 		}
-		runOne("第十七轮触发轮换")
+		runOne("第一百二十九轮触发轮换")
 		if got := rotCalls.Load(); got != 2 {
-			t.Fatalf("expected rotation on 17th turn, got %d", got)
+			t.Fatalf("expected rotation on 129th turn, got %d", got)
 		}
 
-		// Token limit >= 32000 rotates on next turn.
-		nextInput.Store(32200)
+		// Token limit >= 64000 rotates on next turn.
+		nextInput.Store(64000)
 		runOne("大上下文轮次")
 		if got := rotCalls.Load(); got != 2 {
 			t.Fatalf("expected same session for triggering turn, got %d", got)
@@ -419,13 +425,13 @@ func TestCodexContextReuseAndResetPolicies(t *testing.T) {
 		nextInput.Store(3800)
 		runOne("超限后下一轮")
 		if got := rotCalls.Load(); got != 3 {
-			t.Fatalf("expected rotation after 32k tokens, got %d", got)
+			t.Fatalf("expected rotation after 64k tokens, got %d", got)
 		}
 
-		// Idle >= 10 minutes rotates on next turn.
-		now = now.Add(11 * time.Minute)
+		// Idle >= 60 minutes rotates on next turn.
+		now = now.Add(60 * time.Minute)
 		if !orch.ShouldRotate(now) {
-			t.Fatal("expected ShouldRotate true after 11m idle")
+			t.Fatal("expected ShouldRotate true after 60m idle")
 		}
 		runOne("超时后下一轮")
 		if got := rotCalls.Load(); got != 4 {
