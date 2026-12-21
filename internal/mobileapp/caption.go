@@ -12,12 +12,15 @@ const (
 	captionCancelledHold    = 1800 * time.Millisecond
 	captionErrorHold        = 2800 * time.Millisecond
 	captionCursorBlink      = 520 * time.Millisecond
-	captionMaxLines         = 3
-	captionMaxCols          = 42
-	captionModelMaxCols     = 24
-	captionModelSkipMaxCols = 16
-	captionLineH            = float32(22)
-	captionLineGap          = float32(3)
+	captionMaxLines          = 3
+	captionMaxCols           = 42
+	captionDefaultMobileCols = 36
+	captionMinCols           = 18
+	captionModelMaxCols      = 24
+	captionModelSkipMaxCols  = 16
+	captionLineH             = float32(22)
+	captionLineGap           = float32(3)
+	captionViewportH         = float32(captionMaxLines)*captionLineH + float32(captionMaxLines-1)*captionLineGap
 )
 
 type captionState struct {
@@ -175,7 +178,11 @@ func (c *captionState) receive(msg event, now time.Time) {
 	nextTarget := []rune(rawText)
 	prefix := commonRunePrefix(c.displayed, nextTarget)
 	if prefix < len(c.displayed) {
-		c.displayed = c.displayed[:prefix]
+		// In-place ASR revision (e.g. punctuation inserted or homophone corrected):
+		// preserve displayed length instead of rewinding to `prefix`, which would
+		// collapse scrolled multi-line subtitles back to line 1 and re-type them.
+		keep := min(len(c.displayed), len(nextTarget))
+		c.displayed = append(c.displayed[:0], nextTarget[:keep]...)
 	}
 	c.target = nextTarget
 	if len(c.displayed) < len(c.target) && c.nextStepAt.IsZero() {
@@ -244,20 +251,52 @@ func (c *captionState) baseText() string {
 	return text
 }
 
+func (c *captionState) isCursorVisible() bool {
+	return (c.phase == "listening" || c.phase == "transcribing" || c.phase == "polishing") && c.cursorOn
+}
+
 func (c *captionState) displayText() string {
 	text := c.baseText()
-	if (c.phase == "listening" || c.phase == "transcribing" || c.phase == "polishing") && c.cursorOn {
+	if c.isCursorVisible() {
 		text += " ▍"
 	}
 	return text
 }
 
+func captionColsForWidth(widthPt float32) int {
+	if widthPt <= 0 {
+		return captionDefaultMobileCols
+	}
+	// Reserve 16pt for the inline cursor bar + right breathing margin, and budget
+	// a conservative 8.5pt per visual column (17pt per CJK char at 15pt font) so
+	// wrapped lines never trigger secondary soft-wrapping or ellipsis clipping.
+	cols := int((widthPt - 16) / 8.5)
+	if cols < captionMinCols {
+		return captionMinCols
+	}
+	if cols > captionMaxCols {
+		return captionMaxCols
+	}
+	return cols
+}
+
+func (c *captionState) baseLinesForCols(maxCols int) []string {
+	if maxCols <= 0 {
+		maxCols = captionMaxCols
+	}
+	base := c.baseText()
+	if len(c.displayed) > 0 && len(c.displayed) < len(c.target) && commonRunePrefix(c.displayed, c.target) == len(c.displayed) {
+		return wrapCaptionLinesWithLookahead(base, string(c.target), maxCols)
+	}
+	return wrapCaptionLines(base, maxCols)
+}
+
 func (c *captionState) displayLines() []string {
-	lines := wrapCaptionLines(c.baseText(), captionMaxCols)
+	lines := c.baseLinesForCols(captionMaxCols)
 	if len(lines) == 0 {
 		return nil
 	}
-	if (c.phase == "listening" || c.phase == "transcribing" || c.phase == "polishing") && c.cursorOn {
+	if c.isCursorVisible() {
 		lines[len(lines)-1] += " ▍"
 	}
 	return lines
@@ -281,21 +320,37 @@ func visualRuneWidth(r rune) int {
 }
 
 func wrapCaptionLines(raw string, maxCols int) []string {
+	return wrapCaptionLinesWithLookahead(raw, raw, maxCols)
+}
+
+func wrapCaptionLinesWithLookahead(raw, target string, maxCols int) []string {
 	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
 	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	normTarget := strings.ReplaceAll(target, "\r\n", "\n")
+	normTarget = strings.ReplaceAll(normTarget, "\r", "\n")
+	paras := strings.Split(normalized, "\n")
+	targetParas := strings.Split(normTarget, "\n")
 	var allLines []string
-	for _, para := range strings.Split(normalized, "\n") {
+	for idx, para := range paras {
 		trimmed := strings.Trim(para, " \t")
 		if trimmed == "" {
 			continue
 		}
-		allLines = append(allLines, wrapCaptionParagraph(trimmed, maxCols)...)
+		targetPara := trimmed
+		if idx == len(paras)-1 && idx < len(targetParas) {
+			tp := strings.TrimLeft(targetParas[idx], " \t")
+			if strings.HasPrefix(tp, trimmed) {
+				targetPara = tp
+			}
+		}
+		allLines = append(allLines, wrapCaptionParagraphWithLookahead(trimmed, targetPara, maxCols)...)
 	}
 	return allLines
 }
 
-func wrapCaptionParagraph(para string, maxCols int) []string {
+func wrapCaptionParagraphWithLookahead(para, targetPara string, maxCols int) []string {
 	runes := []rune(para)
+	targetRunes := []rune(targetPara)
 	var lines []string
 	var cur []rune
 	curCols := 0
@@ -346,7 +401,37 @@ func wrapCaptionParagraph(para string, maxCols int) []string {
 		}
 		token := runes[start:i]
 		tokenW := len(token)
+		// When streaming a partial ASCII word whose full spelling is already known
+		// in targetRunes, budget the full word width up front so the first letters
+		// start directly on the next line instead of teleporting mid-word.
+		lookaheadW := tokenW
+		if i == len(runes) && len(targetRunes) > len(runes) {
+			j := i
+			for j < len(targetRunes) && targetRunes[j] != ' ' && targetRunes[j] != '\t' && visualRuneWidth(targetRunes[j]) == 1 {
+				j++
+			}
+			if j > i {
+				lookaheadW = j - start
+			}
+		}
 		if maxCols <= 0 {
+			if pendingSpace {
+				cur = append(cur, ' ')
+				curCols++
+				pendingSpace = false
+			}
+			cur = append(cur, token...)
+			curCols += tokenW
+			continue
+		}
+		if lookaheadW <= maxCols {
+			spaceW := 0
+			if pendingSpace {
+				spaceW = 1
+			}
+			if curCols > 0 && curCols+spaceW+lookaheadW > maxCols {
+				flush()
+			}
 			if pendingSpace {
 				cur = append(cur, ' ')
 				curCols++

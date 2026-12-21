@@ -16,6 +16,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private var practice = false
     private var backgrounded = false
     private var posture = ""
+    private var accelGravity = (x: 0.0, y: 0.0, z: 0.0)
+    private var accelGravityInit = false
     private var lastCallReady: Bool?
     private var isNear = false
     private var callHostName = ""
@@ -145,25 +147,34 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         motion.stopDeviceMotionUpdates()
         motion.stopAccelerometerUpdates()
         posture = ""
+        accelGravityInit = false
     }
 
     // CoreMotion gravity points downward toward Earth (in units of g):
-    //   faceDown   : screen faces ground       -> g.z >  0.82
-    //   upsideDown : top edge faces ground     -> g.y >  0.70
-    //   flat       : screen up / low tilt      -> abs(g.z) > 0.82 && g.y > -0.48
-    //   raised     : ~38°-85° upright to mouth -> g.y <= -0.62, g.z in [-0.80, 0.20], |g.x| <= 0.45
-    //   upright    : other upright angles
+    //   faceDown   : screen faces ground / desk        -> g.z >  0.80
+    //   upsideDown : top edge faces ground / pocket    -> g.y >  0.68
+    //   flat       : desk or resting in hand (0°–44°)  -> g.z < -0.70 && g.y > -0.70
+    //   raised     : held up to mouth/chin (48°–118°)  -> g.y <= -0.74, g.z in [-0.70, 0.48], |g.x| <= 0.62
+    //                with hysteresis (down to ~38°) while already raised so natural hand jitter never cuts off speech
+    //   upright    : other upright angles (e.g. steep landscape)
     private func classifyGravity(x: Double, y: Double, z: Double) -> String {
-        if z > 0.82 { return "faceDown" }
-        if y > 0.70 { return "upsideDown" }
-        if abs(z) > 0.82 && y > -0.48 { return "flat" }
-        if y <= -0.62 && z >= -0.80 && z <= 0.20 && abs(x) <= 0.45 { return "raised" }
+        if z > 0.80 { return "faceDown" }
+        if y > 0.68 { return "upsideDown" }
+        if posture == "raised" {
+            if y <= -0.61 && z >= -0.80 && z <= 0.56 && abs(x) <= 0.70 { return "raised" }
+            if z < -0.75 && y > -0.62 { return "flat" }
+            return "upright"
+        }
+        if z < -0.70 && y > -0.70 { return "flat" }
+        if y <= -0.74 && z >= -0.70 && z <= 0.48 && abs(x) <= 0.62 { return "raised" }
         return "upright"
     }
 
     private func syncProximityMonitoring() {
         let device = UIDevice.current
-        let wanted = proximityWanted || monitoringHandset
+        // Only enable iOS proximity screen-off when the user allows proximity audio;
+        // Raise-to-Speak works independently via CoreMotion without blacking out the screen near chin/mouth.
+        let wanted = proximityWanted && (monitoringHandset || recording || activeCallUUID != nil)
         if device.isProximityMonitoringEnabled != wanted {
             device.isProximityMonitoringEnabled = wanted
         }
@@ -198,7 +209,23 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                 motion.startAccelerometerUpdates(to: .main) { [weak self] sample, _ in
                     guard let self, self.monitoringHandset, self.handsetEpoch == epoch,
                           let a = sample?.acceleration else { return }
-                    self.sendPosture(self.classifyGravity(x: a.x, y: a.y, z: a.z))
+                    if !self.accelGravityInit {
+                        self.accelGravity = (a.x, a.y, a.z)
+                        self.accelGravityInit = true
+                    } else {
+                        let alpha = 0.65
+                        self.accelGravity = (
+                            alpha * self.accelGravity.x + (1 - alpha) * a.x,
+                            alpha * self.accelGravity.y + (1 - alpha) * a.y,
+                            alpha * self.accelGravity.z + (1 - alpha) * a.z
+                        )
+                    }
+                    let gx = self.accelGravity.x
+                    let gy = self.accelGravity.y
+                    let gz = self.accelGravity.z
+                    let norm = (gx * gx + gy * gy + gz * gz).squareRoot()
+                    guard norm > 0.2 else { return }
+                    self.sendPosture(self.classifyGravity(x: gx / norm, y: gy / norm, z: gz / norm))
                 }
             }
         } else {
@@ -792,6 +819,9 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                 stopHandsetMotion()
                 handsetEpoch = args["epoch"] as? Int ?? 0
                 practice = args["practice"] as? Bool == true
+                if let prox = args["proximity"] as? Bool {
+                    proximityWanted = prox
+                }
                 syncProximityMonitoring()
             case "handsetHaptic":
                 switch args["action"] as? String {

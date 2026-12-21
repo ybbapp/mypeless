@@ -641,6 +641,56 @@ func TestCaptionBlinkKeepsSkipPolishPressed(t *testing.T) {
 	}
 }
 
+func TestCaptionBarZeroHeightJitterDuringStreamScrollAndBlink(t *testing.T) {
+	for _, vp := range []struct {
+		name string
+		w, h float32
+	}{
+		{"iphone-standard", 390, 844},
+		{"iphone-narrow", 320, 568},
+	} {
+		t.Run(vp.name, func(t *testing.T) {
+			view := render(t, nil)
+			view.Resize(vp.w, vp.h)
+			view.SetInsets(48, 0, 32, 0)
+			view.Advance(voiceGuideFirstDuration + 50*time.Millisecond)
+
+			view.message(`{"type":"caption","phase":"listening","partialText":"你好","sttModel":"Apple Speech"}`)
+			view.Frame()
+			bar0 := view.bounds("实时字幕栏")
+			viewport0 := view.bounds("实时字幕区域")
+			pad0 := view.bounds("触控板")
+			if viewport0.H != captionViewportH {
+				t.Fatalf("expected locked 3-line viewport height %.1f, got %.1f", captionViewportH, viewport0.H)
+			}
+
+			// Stream progressively across 1 -> 2 -> 3 -> 4 -> 5 lines, mid-stream revision,
+			// cursor blinks, and polishing phase with 跳过润色 button appearing/disappearing.
+			updates := []string{
+				`{"type":"caption","phase":"listening","partialText":"第一句测试实时字幕换行效果"}`,
+				`{"type":"caption","phase":"listening","partialText":"第一句测试实时字幕换行效果，确保在 iPhone 屏幕上连续出字不会触发重排"}`,
+				`{"type":"caption","phase":"listening","partialText":"第一句测试实时字幕换行效果，确保在 iPhone 屏幕上连续出字不会触发重排，并且超过三行之后平滑向上滚动展示第四行和第五行内容 MypelessKeyboard 保持稳定"}`,
+				`{"type":"caption","phase":"listening","partialText":"第一句，测试实时字幕换行效果，确保在 iPhone 屏幕上连续出字不会触发重排，并且超过三行之后平滑向上滚动展示第四行和第五行内容 MypelessKeyboard 保持稳定继续说话"}`,
+				`{"type":"caption","phase":"polishing","partialText":"第一句，测试实时字幕换行效果","canSkipPolish":true,"aiProvider":"codex","aiModel":"gpt-6"}`,
+				`{"type":"caption","phase":"success","polishedText":"第一句，测试实时字幕换行效果，最终完成上屏。"}`,
+			}
+			for stepIdx, raw := range updates {
+				view.message(raw)
+				for frame := range 12 {
+					view.Advance(80 * time.Millisecond)
+					bar := view.bounds("实时字幕栏")
+					viewport := view.bounds("实时字幕区域")
+					pad := view.bounds("触控板")
+					if bar.H != bar0.H || viewport.H != viewport0.H || pad.Y != pad0.Y || pad.H != pad0.H {
+						t.Fatalf("step %d frame %d jittered layout: bar=%.1f->%.1f viewport=%.1f->%.1f pad=(y=%.1f h=%.1f)->(y=%.1f h=%.1f)",
+							stepIdx, frame, bar0.H, bar.H, viewport0.H, viewport.H, pad0.Y, pad0.H, pad.Y, pad.H)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestVoiceGuideLifecycle(t *testing.T) {
 	// 1. Auto-dismiss after 3.5s on first entry without blocking interaction.
 	v := render(t, nil)
