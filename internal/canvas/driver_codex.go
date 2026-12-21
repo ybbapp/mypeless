@@ -100,8 +100,8 @@ func (s *CodexSession) Healthy() bool {
 }
 
 // RunTurn dispatches a DeltaTurn, handles synchronous item/tool/call callbacks,
-// tracks token usage, and exits early on Final turns once all batch segments
-// have been successfully patched (skipping the tail 'ok' overhead).
+// tracks token usage, and exits early on both live and final turns once
+// subtitle_patch cleanly applies changes (skipping the tail 'ok' round-trip).
 func (s *CodexSession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolCallHandler) (TurnMeta, error) {
 	batchSet := make(map[string]bool, len(turn.Segments))
 	for _, seg := range turn.Segments {
@@ -114,7 +114,7 @@ func (s *CodexSession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolC
 		RejectDirty: true,
 		EarlyExit: func(tool string, respJSON json.RawMessage) bool {
 			if tool == "subtitle_patch" {
-				return shouldEarlyExitFinalPatch(turn.Final, respJSON, batchSet, appliedSet)
+				return shouldEarlyExitPatch(respJSON, batchSet, appliedSet)
 			}
 			return false
 		},
@@ -173,9 +173,9 @@ func recordAppliedSegs(respJSON json.RawMessage, applied map[string]bool) (Patch
 	return parsed, appliedCount, true
 }
 
-func shouldEarlyExitFinalPatch(turnFinal bool, respJSON json.RawMessage, batchSet, appliedSet map[string]bool) bool {
+func shouldEarlyExitPatch(respJSON json.RawMessage, batchSet, appliedSet map[string]bool) bool {
 	parsed, appliedCount, ok := recordAppliedSegs(respJSON, appliedSet)
-	if !ok || !turnFinal {
+	if !ok {
 		return false
 	}
 	if !parsed.OK || hasRetryablePatchError(respJSON) {
