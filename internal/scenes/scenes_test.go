@@ -454,3 +454,50 @@ func TestSceneCodeCommentFormattingAndDevInstructionRules(t *testing.T) {
 		t.Fatalf("ToolGuidance should strip Output ONLY line:\n%s", guidance)
 	}
 }
+
+func TestBuildPolishPromptCanRequestFullASRPreservesSystemPromptAndCacheKey(t *testing.T) {
+	scene, _ := BuiltinByID(string(domain.SceneCodeComment))
+	baseReq := domain.PolishRequest{
+		StructuredPrompt:   true,
+		GlobalInstructions: "保留原意和语气，修正口误与标点。",
+		Glossary:           "Mypeless；oMLX",
+		Scene:              scene,
+		Language:           "zh",
+		App:                domain.ActiveAppContext{AppName: "Cursor", BundleID: "com.todesktop.230313mzl4w4u92"},
+		Text:               "测试增量流式转写结果",
+	}
+
+	withoutReq := baseReq
+	withoutReq.CanRequestFullASR = false
+	sysWithout, usrWithout := BuildPolishPrompt(withoutReq)
+
+	withReq := baseReq
+	withReq.CanRequestFullASR = true
+	sysWith, usrWith := BuildPolishPrompt(withReq)
+
+	if sysWith != sysWithout {
+		t.Fatalf("CanRequestFullASR mutated systemPrompt")
+	}
+	if PromptCacheKey(sysWith) != PromptCacheKey(sysWithout) {
+		t.Fatalf("CanRequestFullASR mutated PromptCacheKey: %s vs %s", PromptCacheKey(sysWith), PromptCacheKey(sysWithout))
+	}
+	if strings.Contains(sysWith, domain.FullASRReplayToken) || strings.Contains(sysWith, "ASR replay option:") {
+		t.Fatalf("ASR replay instruction leaked into systemPrompt:\n%s", sysWith)
+	}
+	if strings.Contains(usrWithout, domain.FullASRReplayToken) || strings.Contains(usrWithout, "ASR replay option:") {
+		t.Fatalf("ASR replay instruction must not appear when CanRequestFullASR=false:\n%s", usrWithout)
+	}
+
+	ctxStart := strings.Index(usrWith, "<context>")
+	ctxEnd := strings.Index(usrWith, "</context>")
+	if ctxStart < 0 || ctxEnd <= ctxStart {
+		t.Fatalf("missing <context> block in userPrompt:\n%s", usrWith)
+	}
+	ctxBlock := usrWith[ctxStart:ctxEnd]
+	if !strings.Contains(ctxBlock, "ASR replay option:") || !strings.Contains(ctxBlock, domain.FullASRReplayToken) {
+		t.Fatalf("expected ASR replay instruction with %s inside <context>, got:\n%s", domain.FullASRReplayToken, ctxBlock)
+	}
+	if strings.Contains(usrWith[ctxEnd:], domain.FullASRReplayToken) {
+		t.Fatalf("ASR replay token should only appear inside <context>:\n%s", usrWith)
+	}
+}

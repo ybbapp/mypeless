@@ -109,6 +109,13 @@ type StreamingSTTSession interface {
 	Cancel() error
 }
 
+// IncrementalStreamingSTTSession is an optional extension for streaming sessions
+// that can finalize incrementally without forcing a full trailing replay window.
+type IncrementalStreamingSTTSession interface {
+	StreamingSTTSession
+	FinishIncremental(ctx context.Context) (Transcription, bool, error)
+}
+
 // StreamingSTTEngine is an optional extension for engines with live transcription.
 type StreamingSTTEngine interface {
 	STTEngine
@@ -126,6 +133,8 @@ type PolishSceneRule struct {
 	Body          string
 	InheritGlobal bool
 }
+
+const FullASRReplayToken = "[[RETRANSCRIBE_FULL_AUDIO]]"
 
 type PolishRequest struct {
 	PersonalStyleExamples []string
@@ -145,6 +154,7 @@ type PolishRequest struct {
 	IgnoreGlobal       bool
 	StructuredPrompt   bool
 	PromptCacheKey     string
+	CanRequestFullASR  bool
 }
 
 type TranslateRequest struct {

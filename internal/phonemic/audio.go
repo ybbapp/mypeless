@@ -118,7 +118,7 @@ func (s *Service) Start(ctx context.Context, opts domain.RecordingOptions) error
 	}
 	r := &recording{
 		trial:   opts.Trial,
-		samples: make(chan domain.AudioChunk, 8),
+		samples: make(chan domain.AudioChunk, 128),
 		levels:  make(chan float32, 8),
 		limit:   -1,
 	}

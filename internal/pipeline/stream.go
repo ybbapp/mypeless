@@ -205,17 +205,22 @@ func (s *dictationStream) cancel() {
 }
 
 func (s *dictationStream) finish(ctx context.Context, buf domain.AudioBuffer) (domain.Transcription, bool) {
+	trans, streamed, _ := s.finishWithMode(ctx, buf, false)
+	return trans, streamed
+}
+
+func (s *dictationStream) finishWithMode(ctx context.Context, buf domain.AudioBuffer, allowIncremental bool) (domain.Transcription, bool, bool) {
 	if s == nil {
-		return domain.Transcription{}, false
+		return domain.Transcription{}, false, false
 	}
 	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return domain.Transcription{}, false
+		return domain.Transcription{}, false, false
 	case <-timer.C:
 		s.cancel()
-		return domain.Transcription{}, false
+		return domain.Transcription{}, false, false
 	case <-s.done:
 	}
 
@@ -224,21 +229,34 @@ func (s *dictationStream) finish(ctx context.Context, buf domain.AudioBuffer) (d
 	s.mu.Unlock()
 	if session == nil || ctx.Err() != nil || !s.matches(buf) {
 		s.cancel()
-		return domain.Transcription{}, false
+		return domain.Transcription{}, false, false
 	}
-	trans, err := session.Finish(ctx)
+	var (
+		trans           domain.Transcription
+		usedIncremental bool
+		err             error
+	)
+	if allowIncremental {
+		if inc, ok := session.(domain.IncrementalStreamingSTTSession); ok {
+			trans, usedIncremental, err = inc.FinishIncremental(ctx)
+		} else {
+			trans, err = session.Finish(ctx)
+		}
+	} else {
+		trans, err = session.Finish(ctx)
+	}
 	s.mu.Lock()
 	shrank := stt.TranscriptShrank(s.longest, trans.Text)
 	s.mu.Unlock()
 	if err != nil || shrank || strings.TrimSpace(trans.Text) == "" {
 		s.cancel()
-		return domain.Transcription{}, false
+		return domain.Transcription{}, false, false
 	}
 	s.mu.Lock()
 	s.session = nil
 	s.mu.Unlock()
 	s.stop()
-	return trans, true
+	return trans, true, usedIncremental
 }
 
 func (c *Controller) applyPartialLocked(rec *recordingSession) {

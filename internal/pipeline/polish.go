@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/ybbapp/mypeless/internal/domain"
@@ -256,12 +257,88 @@ func (r resolvedPolish) livePolishRequest(prevDraft, delta, replace, language st
 	return req
 }
 
+func isFullASRReplayToken(text string) bool {
+	return strings.TrimSpace(text) == domain.FullASRReplayToken
+}
+
+type replayTokenFilter struct {
+	forward func(string)
+	decided bool
+	buf     strings.Builder
+}
+
+func (f *replayTokenFilter) Push(delta string) {
+	if delta == "" {
+		return
+	}
+	if f.decided {
+		f.forward(delta)
+		return
+	}
+	f.buf.WriteString(delta)
+	cur := f.buf.String()
+	trimmedLeft := strings.TrimLeftFunc(cur, unicode.IsSpace)
+	if trimmedLeft == "" {
+		if len(cur) > 8 {
+			f.flush()
+		}
+		return
+	}
+	if trimmedLeft[0] != '[' {
+		f.flush()
+		return
+	}
+	if strings.HasPrefix(domain.FullASRReplayToken, trimmedLeft) {
+		return
+	}
+	if strings.HasPrefix(trimmedLeft, domain.FullASRReplayToken) {
+		rest := trimmedLeft[len(domain.FullASRReplayToken):]
+		if strings.TrimSpace(rest) == "" && len(cur) <= len(domain.FullASRReplayToken)+16 {
+			return
+		}
+	}
+	f.flush()
+}
+
+func (f *replayTokenFilter) flush() {
+	f.decided = true
+	if f.buf.Len() > 0 {
+		out := f.buf.String()
+		f.buf.Reset()
+		f.forward(out)
+	}
+}
+
+func (f *replayTokenFilter) Finish(finalText string) {
+	if f.decided || f.buf.Len() == 0 {
+		return
+	}
+	if isFullASRReplayToken(finalText) {
+		f.buf.Reset()
+		f.decided = true
+		return
+	}
+	f.flush()
+}
+
 func (c *Controller) polishDictation(ctx context.Context, procGen uint64, config domain.LLMConfig, req domain.PolishRequest) (string, bool, error) {
+	return c.polishDictationWithSuppress(ctx, procGen, config, req, req.CanRequestFullASR)
+}
+
+func (c *Controller) polishDictationWithSuppress(ctx context.Context, procGen uint64, config domain.LLMConfig, req domain.PolishRequest, suppressReplayToken bool) (string, bool, error) {
 	if !req.StructuredPrompt {
 		req.Instructions = c.withGlossary(req.Instructions)
 	}
-	return c.runDictationAI(ctx, procGen, config, true, func(ctx context.Context, config domain.LLMConfig, onDelta func(string)) (string, error) {
+	return c.runDictationAI(ctx, procGen, config, true, suppressReplayToken, func(ctx context.Context, config domain.LLMConfig, onDelta func(string)) (string, error) {
 		if streaming, ok := c.deps.LLM.(domain.StreamingLLMClient); ok {
+			if suppressReplayToken {
+				filter := &replayTokenFilter{forward: onDelta}
+				out, err := streaming.PolishStream(ctx, config, req, filter.Push)
+				if err == nil {
+					filter.Finish(out)
+				}
+				return out, err
+			}
 			return streaming.PolishStream(ctx, config, req, onDelta)
 		}
 		return c.deps.LLM.Polish(ctx, config, req)
@@ -355,7 +432,7 @@ func (c *Controller) activeDisplayModel(config domain.LLMConfig) string {
 	return ""
 }
 
-func (c *Controller) runDictationAI(ctx context.Context, procGen uint64, config domain.LLMConfig, skippable bool, request func(context.Context, domain.LLMConfig, func(string)) (string, error)) (text string, skipped bool, err error) {
+func (c *Controller) runDictationAI(ctx context.Context, procGen uint64, config domain.LLMConfig, skippable bool, suppressReplayToken bool, request func(context.Context, domain.LLMConfig, func(string)) (string, error)) (text string, skipped bool, err error) {
 	if err = c.checkEndpoints(ctx, domain.Settings{LLM: config}); err != nil {
 		return "", false, err
 	}
@@ -394,7 +471,7 @@ func (c *Controller) runDictationAI(ctx context.Context, procGen uint64, config 
 		}
 		if c.procActive && c.procGen == procGen {
 			c.snapshot.Capsule.CanSkipPolish = false
-			if skipped || err != nil {
+			if skipped || err != nil || (suppressReplayToken && isFullASRReplayToken(text)) {
 				c.snapshot.Capsule.PolishedText = ""
 			} else {
 				c.snapshot.Capsule.PolishedText = text

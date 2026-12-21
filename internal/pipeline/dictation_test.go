@@ -13,10 +13,13 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ybbapp/mypeless/internal/audio"
+	"github.com/ybbapp/mypeless/internal/canvas"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/pricing"
 	"github.com/ybbapp/mypeless/internal/profile"
@@ -1433,4 +1436,553 @@ func TestTenMinuteHistoryRetranscription(t *testing.T) {
 		t.Fatal(result, err, calls)
 	}
 	assertDictationHistory(t, ctrl, "original", "original", "")
+}
+
+type fakeIncrementalStreamSession struct {
+	fakeStreamSession
+	finishInc func(context.Context) (domain.Transcription, bool, error)
+}
+
+func (f *fakeIncrementalStreamSession) FinishIncremental(ctx context.Context) (domain.Transcription, bool, error) {
+	return f.finishInc(ctx)
+}
+
+type capturingStreamingLLM struct {
+	domain.LLMClient
+	polishStream func(context.Context, domain.LLMConfig, domain.PolishRequest, func(string)) (string, error)
+}
+
+func (*capturingStreamingLLM) ListModels(context.Context, domain.LLMConfig) ([]string, error) {
+	return nil, nil
+}
+
+func (c *capturingStreamingLLM) Polish(ctx context.Context, cfg domain.LLMConfig, req domain.PolishRequest) (string, error) {
+	return c.polishStream(ctx, cfg, req, func(string) {})
+}
+
+func (c *capturingStreamingLLM) PolishStream(ctx context.Context, cfg domain.LLMConfig, req domain.PolishRequest, onDelta func(string)) (string, error) {
+	return c.polishStream(ctx, cfg, req, onDelta)
+}
+
+func (c *capturingStreamingLLM) TranslateStream(context.Context, domain.LLMConfig, domain.TranslateRequest, func(string)) (string, error) {
+	return "", nil
+}
+
+func TestReplayTokenFilter(t *testing.T) {
+	t.Run("normal_text_zero_delay_passthrough", func(t *testing.T) {
+		var chunks []string
+		f := &replayTokenFilter{forward: func(d string) { chunks = append(chunks, d) }}
+		f.Push("今天")
+		if len(chunks) != 1 || chunks[0] != "今天" {
+			t.Fatalf("expected immediate passthrough for non-[ first chunk, got %v", chunks)
+		}
+		f.Push("天气不错。")
+		f.Finish("今天天气不错。")
+		if strings.Join(chunks, "") != "今天天气不错。" {
+			t.Fatalf("unexpected output: %v", chunks)
+		}
+	})
+
+	t.Run("bracket_normal_text_flushes_when_diverged", func(t *testing.T) {
+		var chunks []string
+		f := &replayTokenFilter{forward: func(d string) { chunks = append(chunks, d) }}
+		f.Push("[")
+		if len(chunks) != 0 {
+			t.Fatalf("expected '[' to buffer briefly while probing, got %v", chunks)
+		}
+		f.Push("1] 第一点")
+		if strings.Join(chunks, "") != "[1] 第一点" {
+			t.Fatalf("expected immediate flush once diverged, got %v", chunks)
+		}
+		f.Push("，第二点")
+		f.Finish("[1] 第一点，第二点")
+		if strings.Join(chunks, "") != "[1] 第一点，第二点" {
+			t.Fatalf("unexpected output: %v", chunks)
+		}
+	})
+
+	t.Run("replay_token_suppressed_across_chunks", func(t *testing.T) {
+		var chunks []string
+		f := &replayTokenFilter{forward: func(d string) { chunks = append(chunks, d) }}
+		f.Push("\n")
+		f.Push("[[")
+		f.Push("RETRANSCRIBE_")
+		f.Push("FULL_AUDIO]]")
+		f.Push("\n")
+		f.Finish("\n" + domain.FullASRReplayToken + "\n")
+		if len(chunks) != 0 {
+			t.Fatalf("replay token leaked to onDelta: %v", chunks)
+		}
+	})
+
+	t.Run("partial_brackets_flush_on_finish", func(t *testing.T) {
+		var chunks []string
+		f := &replayTokenFilter{forward: func(d string) { chunks = append(chunks, d) }}
+		f.Push("[[")
+		f.Finish("[[")
+		if strings.Join(chunks, "") != "[[" {
+			t.Fatalf("expected partial non-token to flush on finish, got %v", chunks)
+		}
+	})
+}
+
+func TestIncrementalFinishHighQualityStreamZeroReplay(t *testing.T) {
+	format := domain.AudioFormat{SampleRate: 16000, Channels: 1}
+	samples := make([]float32, 1600)
+	for i := range samples {
+		samples[i] = 0.05
+	}
+	stopBuf := domain.AudioBuffer{Format: format, Samples: samples, Duration: 100 * time.Millisecond}
+	audioRec := &fakeAudio{stopBuf: stopBuf}
+
+	var batchCalls, finishCalls, finishIncCalls atomic.Int32
+	engine := &fakeStreamEngine{
+		fakeSTTEngine: &fakeSTTEngine{
+			id: domain.STTOMLX,
+			fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+				batchCalls.Add(1)
+				return domain.Transcription{Text: "unexpected batch"}, nil
+			},
+		},
+		start: func(context.Context, domain.TranscribeOptions, func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+			return &fakeIncrementalStreamSession{
+				fakeStreamSession: fakeStreamSession{
+					push:   func(domain.AudioChunk) error { return nil },
+					cancel: func() {},
+					finish: func(context.Context) (domain.Transcription, error) {
+						finishCalls.Add(1)
+						return domain.Transcription{Text: "conservative finish"}, nil
+					},
+				},
+				finishInc: func(context.Context) (domain.Transcription, bool, error) {
+					finishIncCalls.Add(1)
+					return domain.Transcription{Text: "今天下午三点我们一起讨论一下新架构方案", Language: "zh"}, true, nil
+				},
+			}, nil
+		},
+	}
+
+	releaseSecond := make(chan struct{})
+	var reqMu sync.Mutex
+	var gotReqs []domain.PolishRequest
+	llmStub := &capturingStreamingLLM{
+		polishStream: func(_ context.Context, _ domain.LLMConfig, req domain.PolishRequest, onDelta func(string)) (string, error) {
+			reqMu.Lock()
+			gotReqs = append(gotReqs, req)
+			reqMu.Unlock()
+			onDelta("今天下午三点，")
+			<-releaseSecond
+			onDelta("我们一起讨论新架构方案。")
+			return "今天下午三点，我们一起讨论新架构方案。", nil
+		},
+	}
+
+	native := &fakeNative{}
+	ctrl, sub := dictationFixture(t, Deps{Audio: audioRec, Native: native, LLM: llmStub}, engine, func(s *domain.Settings) {
+		s.STT = domain.STTConfig{Provider: domain.STTOMLX, Model: "Qwen3-ASR"}
+		s.AutoPolish = true
+		s.DisablePolishFastPath = true
+		s.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost/v1", Model: "gpt-4o-mini"}
+	})
+
+	ctx := t.Context()
+	if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+		return s.Capsule.Phase == domain.CapsuleListening && s.Capsule.Stage == domain.StageNone
+	})
+	audioRec.samplesCh <- domain.AudioChunk{Format: format, Samples: samples}
+	if err := ctrl.StopRecording(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify first delta streams into capsule with ZERO blocking while second delta is still gated.
+	firstDelta := waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+		return s.Capsule.Phase == domain.CapsulePolishing && s.Capsule.PolishedText == "今天下午三点，"
+	}).Capsule
+	if firstDelta.Stage != domain.StageAIStreaming {
+		t.Fatalf("expected StageAIStreaming on first delta, got %+v", firstDelta)
+	}
+
+	close(releaseSecond)
+	awaitPhase(t, sub, domain.CapsuleSuccess)
+
+	if batchCalls.Load() != 0 || finishCalls.Load() != 0 || finishIncCalls.Load() != 1 {
+		t.Fatalf("unexpected STT calls: batch=%d finish=%d finishInc=%d", batchCalls.Load(), finishCalls.Load(), finishIncCalls.Load())
+	}
+	reqMu.Lock()
+	defer reqMu.Unlock()
+	if len(gotReqs) != 1 || !gotReqs[0].CanRequestFullASR {
+		t.Fatalf("expected 1 polish request with CanRequestFullASR=true, got %+v", gotReqs)
+	}
+	native.mu.Lock()
+	defer native.mu.Unlock()
+	if len(native.injections) != 1 || native.injections[0].Text != "今天下午三点，我们一起讨论新架构方案。" {
+		t.Fatalf("unexpected injection: %+v", native.injections)
+	}
+}
+
+func TestPolishModelRequestsFullAudioReplay(t *testing.T) {
+	runCase := func(t *testing.T, name string, pass2ReturnsToken bool, replayErr error) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			format := domain.AudioFormat{SampleRate: 16000, Channels: 1}
+			samples := make([]float32, 3200)
+			for i := range samples {
+				samples[i] = 0.08
+			}
+			stopBuf := domain.AudioBuffer{Format: format, Samples: samples, Duration: 200 * time.Millisecond}
+			audioRec := &fakeAudio{stopBuf: stopBuf}
+
+			var batchCalls atomic.Int32
+			batchStarted := make(chan struct{}, 2)
+			batchRelease := make(chan struct{})
+			engine := &fakeStreamEngine{
+				fakeSTTEngine: &fakeSTTEngine{
+					id: domain.STTOMLX,
+					fn: func(_ context.Context, gotBuf domain.AudioBuffer, _ domain.TranscribeOptions) (domain.Transcription, error) {
+						batchCalls.Add(1)
+						if len(gotBuf.Samples) != len(stopBuf.Samples) {
+							t.Errorf("replay received %d samples, want %d", len(gotBuf.Samples), len(stopBuf.Samples))
+						}
+						batchStarted <- struct{}{}
+						<-batchRelease
+						if replayErr != nil {
+							return domain.Transcription{}, replayErr
+						}
+						return domain.Transcription{Text: "帮我检查一下 WebRTC 的增量流式重放机制", Language: "zh"}, nil
+					},
+				},
+				start: func(context.Context, domain.TranscribeOptions, func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+					return &fakeIncrementalStreamSession{
+						fakeStreamSession: fakeStreamSession{
+							push:   func(domain.AudioChunk) error { return nil },
+							cancel: func() {},
+							finish: func(context.Context) (domain.Transcription, error) {
+								t.Error("unexpected conservative Finish call")
+								return domain.Transcription{}, nil
+							},
+						},
+						finishInc: func(context.Context) (domain.Transcription, bool, error) {
+							return domain.Transcription{Text: "帮我建查以夏喂伯阿踢西的增两流式", Language: "zh"}, true, nil
+						},
+					}, nil
+				},
+			}
+
+			var reqMu sync.Mutex
+			var gotReqs []domain.PolishRequest
+			llmStub := &capturingStreamingLLM{
+				polishStream: func(_ context.Context, _ domain.LLMConfig, req domain.PolishRequest, onDelta func(string)) (string, error) {
+					reqMu.Lock()
+					pass := len(gotReqs) + 1
+					gotReqs = append(gotReqs, req)
+					reqMu.Unlock()
+					if pass == 1 {
+						// Stream replay token in chunks to test prefix probe suppression.
+						onDelta("[[")
+						onDelta("RETRANSCRIBE_")
+						onDelta("FULL_AUDIO]]")
+						return domain.FullASRReplayToken, nil
+					}
+					if pass2ReturnsToken {
+						onDelta(domain.FullASRReplayToken)
+						return domain.FullASRReplayToken, nil
+					}
+					if replayErr != nil {
+						onDelta("帮我检查一下增量流式方案。")
+						return "帮我检查一下增量流式方案。", nil
+					}
+					onDelta("帮我检查一下 WebRTC 的增量流式重放机制。")
+					return "帮我检查一下 WebRTC 的增量流式重放机制。", nil
+				},
+			}
+
+			native := &fakeNative{}
+			ctrl, sub := dictationFixture(t, Deps{Audio: audioRec, Native: native, LLM: llmStub}, engine, func(s *domain.Settings) {
+				s.STT = domain.STTConfig{Provider: domain.STTOMLX, Model: "Qwen3-ASR"}
+				s.AutoPolish = true
+				s.DisablePolishFastPath = true
+				s.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost/v1", Model: "gpt-4o-mini"}
+			})
+
+			// Watch every snapshot to guarantee FullASRReplayToken never leaks to UI.
+			var leakMu sync.Mutex
+			var leaked string
+			watchDone := make(chan struct{})
+			filteredSub := make(chan domain.AppSnapshot, 128)
+			go func() {
+				defer close(watchDone)
+				for snap := range sub {
+					for _, field := range []string{snap.Capsule.PartialText, snap.Capsule.PolishedText, snap.Capsule.ResultText} {
+						if strings.Contains(field, domain.FullASRReplayToken) {
+							leakMu.Lock()
+							leaked = field
+							leakMu.Unlock()
+						}
+					}
+					select {
+					case filteredSub <- snap:
+					default:
+					}
+				}
+			}()
+
+			ctx := t.Context()
+			if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+				t.Fatal(err)
+			}
+			waitForSnapshot(t, filteredSub, func(s domain.AppSnapshot) bool {
+				return s.Capsule.Phase == domain.CapsuleListening && s.Capsule.Stage == domain.StageNone
+			})
+			audioRec.samplesCh <- domain.AudioChunk{Format: format, Samples: samples}
+			if err := ctrl.StopRecording(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			// Wait for full-audio replay Transcribe(buf) and verify StageSTTFallback + cleared PartialText.
+			awaitValue(t, batchStarted)
+			fb := waitForSnapshot(t, filteredSub, func(s domain.AppSnapshot) bool {
+				return s.Capsule.Phase == domain.CapsuleTranscribing && s.Capsule.Stage == domain.StageSTTFallback
+			}).Capsule
+			if fb.StageDetail != "oMLX" || fb.PartialText != "" || fb.PolishedText != "" {
+				t.Fatalf("unexpected StageSTTFallback capsule state: %+v", fb)
+			}
+			close(batchRelease)
+
+			awaitPhase(t, filteredSub, domain.CapsuleSuccess)
+
+			if batchCalls.Load() != 1 {
+				t.Fatalf("expected exactly 1 full-audio Transcribe call, got %d", batchCalls.Load())
+			}
+
+			reqMu.Lock()
+			reqs := append([]domain.PolishRequest(nil), gotReqs...)
+			reqMu.Unlock()
+			if len(reqs) != 2 {
+				t.Fatalf("expected 2 polish passes, got %d", len(reqs))
+			}
+			if !reqs[0].CanRequestFullASR || reqs[1].CanRequestFullASR {
+				t.Fatalf("expected pass1 CanRequestFullASR=true, pass2=false; got %v, %v", reqs[0].CanRequestFullASR, reqs[1].CanRequestFullASR)
+			}
+			if reqs[0].PromptCacheKey != reqs[1].PromptCacheKey {
+				t.Fatalf("PromptCacheKey rotated between pass1 and pass2: %s vs %s", reqs[0].PromptCacheKey, reqs[1].PromptCacheKey)
+			}
+
+			native.mu.Lock()
+			injs := append([]domain.InjectionRequest(nil), native.injections...)
+			native.mu.Unlock()
+			if len(injs) != 1 {
+				t.Fatalf("expected 1 injection, got %+v", injs)
+			}
+			if strings.Contains(injs[0].Text, domain.FullASRReplayToken) {
+				t.Fatalf("replay token leaked to injected text: %q", injs[0].Text)
+			}
+
+			switch {
+			case pass2ReturnsToken:
+				if injs[0].Text != "帮我检查一下 WebRTC 的增量流式重放机制" {
+					t.Fatalf("double-token retry should safely fall back to re-transcribed rawText, got %q", injs[0].Text)
+				}
+				assertDictationHistory(t, ctrl, "帮我检查一下 WebRTC 的增量流式重放机制", "帮我检查一下 WebRTC 的增量流式重放机制", "")
+			case replayErr != nil:
+				if injs[0].Text != "帮我检查一下增量流式方案。" {
+					t.Fatalf("failed replay should degrade to original rawText polish, got %q", injs[0].Text)
+				}
+				assertDictationHistory(t, ctrl, "帮我建查以夏喂伯阿踢西的增两流式", "帮我检查一下增量流式方案。", "openai")
+			default:
+				if injs[0].Text != "帮我检查一下 WebRTC 的增量流式重放机制。" {
+					t.Fatalf("unexpected final polished text: %q", injs[0].Text)
+				}
+				assertDictationHistory(t, ctrl, "帮我检查一下 WebRTC 的增量流式重放机制", "帮我检查一下 WebRTC 的增量流式重放机制。", "openai")
+			}
+
+			leakMu.Lock()
+			gotLeak := leaked
+			leakMu.Unlock()
+			if gotLeak != "" {
+				t.Fatalf("replay token leaked to capsule snapshot: %q", gotLeak)
+			}
+		})
+	}
+
+	runCase(t, "happy_path_replay_and_repolish", false, nil)
+	runCase(t, "double_token_hard_cap", true, nil)
+	runCase(t, "replay_transcribe_failure_degrades_safely", false, errors.New("omlx busy"))
+}
+
+func TestAutoPolishDisabledUsesConservativeFinish(t *testing.T) {
+	format := domain.AudioFormat{SampleRate: 16000, Channels: 1}
+	samples := make([]float32, 1600)
+	stopBuf := domain.AudioBuffer{Format: format, Samples: samples, Duration: 100 * time.Millisecond}
+	audioRec := &fakeAudio{stopBuf: stopBuf}
+
+	var finishCalls, finishIncCalls atomic.Int32
+	engine := &fakeStreamEngine{
+		fakeSTTEngine: &fakeSTTEngine{
+			id: domain.STTOMLX,
+			fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+				t.Error("unexpected batch Transcribe")
+				return domain.Transcription{}, nil
+			},
+		},
+		start: func(context.Context, domain.TranscribeOptions, func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+			return &fakeIncrementalStreamSession{
+				fakeStreamSession: fakeStreamSession{
+					push:   func(domain.AudioChunk) error { return nil },
+					cancel: func() {},
+					finish: func(context.Context) (domain.Transcription, error) {
+						finishCalls.Add(1)
+						return domain.Transcription{Text: "关闭自动润色时的保守完整结果", Language: "zh"}, nil
+					},
+				},
+				finishInc: func(context.Context) (domain.Transcription, bool, error) {
+					finishIncCalls.Add(1)
+					return domain.Transcription{Text: "should not call incremental"}, true, nil
+				},
+			}, nil
+		},
+	}
+
+	native := &fakeNative{}
+	ctrl, sub := dictationFixture(t, Deps{Audio: audioRec, Native: native}, engine, func(s *domain.Settings) {
+		s.STT = domain.STTConfig{Provider: domain.STTOMLX, Model: "Qwen3-ASR"}
+		s.AutoPolish = false
+	})
+
+	ctx := t.Context()
+	if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+		return s.Capsule.Phase == domain.CapsuleListening && s.Capsule.Stage == domain.StageNone
+	})
+	audioRec.samplesCh <- domain.AudioChunk{Format: format, Samples: samples}
+	if err := ctrl.StopRecording(ctx); err != nil {
+		t.Fatal(err)
+	}
+	awaitPhase(t, sub, domain.CapsuleSuccess)
+
+	if finishCalls.Load() != 1 || finishIncCalls.Load() != 0 {
+		t.Fatalf("AutoPolish=false must use Finish(replay=true): finish=%d finishInc=%d", finishCalls.Load(), finishIncCalls.Load())
+	}
+	native.mu.Lock()
+	defer native.mu.Unlock()
+	if len(native.injections) != 1 || native.injections[0].Text != "关闭自动润色时的保守完整结果" {
+		t.Fatalf("unexpected injection: %+v", native.injections)
+	}
+}
+
+func TestLiveCanvasDirectPolishSupportsFullASRReplay(t *testing.T) {
+	format := domain.AudioFormat{SampleRate: 16000, Channels: 1}
+	samples := make([]float32, 1600)
+	stopBuf := domain.AudioBuffer{Format: format, Samples: samples, Duration: 100 * time.Millisecond}
+	audioRec := &fakeAudio{stopBuf: stopBuf}
+
+	var batchCalls atomic.Int32
+	var emitPartialMu sync.Mutex
+	var emitPartial func(domain.PartialTranscript)
+	engine := &fakeStreamEngine{
+		fakeSTTEngine: &fakeSTTEngine{
+			id: domain.STTOMLX,
+			fn: func(context.Context, domain.AudioBuffer, domain.TranscribeOptions) (domain.Transcription, error) {
+				batchCalls.Add(1)
+				return domain.Transcription{Text: "请把画布直接润色路径也接入整段重识别机制", Language: "zh"}, nil
+			},
+		},
+		start: func(_ context.Context, _ domain.TranscribeOptions, cb func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
+			emitPartialMu.Lock()
+			emitPartial = cb
+			emitPartialMu.Unlock()
+			return &fakeIncrementalStreamSession{
+				fakeStreamSession: fakeStreamSession{
+					push:   func(domain.AudioChunk) error { return nil },
+					cancel: func() {},
+					finish: func(context.Context) (domain.Transcription, error) {
+						t.Error("unexpected conservative Finish")
+						return domain.Transcription{}, nil
+					},
+				},
+				finishInc: func(context.Context) (domain.Transcription, bool, error) {
+					return domain.Transcription{Text: "请把化布直节润色路经也接入", Language: "zh"}, true, nil
+				},
+			}, nil
+		},
+	}
+
+	var reqMu sync.Mutex
+	var gotReqs []domain.PolishRequest
+	llmStub := &capturingStreamingLLM{
+		polishStream: func(_ context.Context, _ domain.LLMConfig, req domain.PolishRequest, onDelta func(string)) (string, error) {
+			reqMu.Lock()
+			pass := len(gotReqs) + 1
+			gotReqs = append(gotReqs, req)
+			reqMu.Unlock()
+			if pass == 1 {
+				onDelta(domain.FullASRReplayToken)
+				return domain.FullASRReplayToken, nil
+			}
+			out := "请把画布直接润色路径也接入整段重识别机制。"
+			onDelta(out)
+			return out, nil
+		},
+	}
+
+	canvasSession := &fakeCanvasDriverSession{
+		name: "openai",
+		runTurn: func(ctx context.Context, _ canvas.DeltaTurn, _ canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+			return canvas.TurnMeta{Driver: "openai"}, nil
+		},
+	}
+	factory := func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+		return canvasSession, nil
+	}
+
+	native := &fakeNative{}
+	ctrl, sub := dictationFixture(t, Deps{
+		Audio:               audioRec,
+		Native:              native,
+		LLM:                 llmStub,
+		CanvasDriverFactory: factory,
+	}, engine, func(s *domain.Settings) {
+		s.STT = domain.STTConfig{Provider: domain.STTOMLX, Model: "Qwen3-ASR"}
+		s.AutoPolish = true
+		s.LiveCanvas = true
+		s.DisablePolishFastPath = true
+		s.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost/v1", Model: "gpt-4o-mini"}
+	})
+
+	ctx := t.Context()
+	if err := ctrl.StartRecording(ctx, domain.HotkeyPTT); err != nil {
+		t.Fatal(err)
+	}
+	waitForSnapshot(t, sub, func(s domain.AppSnapshot) bool {
+		return s.Capsule.Phase == domain.CapsuleListening && s.Capsule.Stage == domain.StageNone
+	})
+	emitPartialMu.Lock()
+	cb := emitPartial
+	emitPartialMu.Unlock()
+	if cb != nil {
+		cb(domain.PartialTranscript{Text: "请把化布直节润色"})
+	}
+	audioRec.samplesCh <- domain.AudioChunk{Format: format, Samples: samples}
+	if err := ctrl.StopRecording(ctx); err != nil {
+		t.Fatal(err)
+	}
+	awaitPhase(t, sub, domain.CapsuleSuccess)
+
+	if batchCalls.Load() != 1 {
+		t.Fatalf("expected 1 replay Transcribe call on direct_polish path, got %d", batchCalls.Load())
+	}
+	reqMu.Lock()
+	defer reqMu.Unlock()
+	if len(gotReqs) != 2 || !gotReqs[0].CanRequestFullASR || gotReqs[1].CanRequestFullASR {
+		t.Fatalf("unexpected direct_polish requests: %+v", gotReqs)
+	}
+	native.mu.Lock()
+	defer native.mu.Unlock()
+	if len(native.injections) != 1 || native.injections[0].Text != "请把画布直接润色路径也接入整段重识别机制。" {
+		t.Fatalf("unexpected injection: %+v", native.injections)
+	}
 }

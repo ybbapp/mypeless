@@ -600,3 +600,227 @@ func TestOMLXFinishRejectsIncompleteReplay(t *testing.T) {
 		}
 	}
 }
+
+func TestOMLXFinishIncrementalTrailingSilenceReusesPreviewZeroCalls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		var calls int
+		var finals []domain.PartialTranscript
+		s := &omlxStreamSession{
+			ctx:  ctx,
+			stop: stop,
+			done: make(chan struct{}),
+			onPartial: func(p domain.PartialTranscript) {
+				if p.Final {
+					finals = append(finals, p)
+				}
+			},
+			transcribe: func(_ context.Context, _ domain.AudioBuffer) (domain.Transcription, error) {
+				calls++
+				return domain.Transcription{Text: "今天开会讨论发布计划", Language: "zh"}, nil
+			},
+		}
+		go s.preview(100 * time.Millisecond)
+
+		pushOMLXAudio(t, s, 2000, 0.05)
+		time.Sleep(120 * time.Millisecond)
+		synctest.Wait()
+		// Trailing silence (400ms to cover 350ms activeAudioEnd pad, plus 2000ms extra silence).
+		pushOMLXAudio(t, s, 500, 0)
+		time.Sleep(120 * time.Millisecond)
+		synctest.Wait()
+		pushOMLXAudio(t, s, 2000, 0)
+		callsBeforeFinish := calls
+		if callsBeforeFinish == 0 {
+			t.Fatal("expected at least one preview call")
+		}
+
+		got, usedInc, err := s.FinishIncremental(t.Context())
+		if err != nil {
+			t.Fatalf("FinishIncremental failed: %v", err)
+		}
+		if !usedInc {
+			t.Fatal("expected usedIncremental=true for trailing silence")
+		}
+		if calls != callsBeforeFinish {
+			t.Fatalf("expected 0 extra transcribe calls on trailing silence, got %d extra", calls-callsBeforeFinish)
+		}
+		if got.Text != "今天开会讨论发布计划" || got.Language != "zh" {
+			t.Fatalf("unexpected result: %+v", got)
+		}
+		if len(finals) != 1 || finals[0].Text != got.Text || !finals[0].Final {
+			t.Fatalf("expected final partial emitted, got %+v", finals)
+		}
+	})
+}
+
+func TestOMLXFinishIncrementalShortTailOnlySendsTailPlusOverlap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		var lengthsMs []int
+		s := &omlxStreamSession{
+			ctx:  ctx,
+			stop: stop,
+			done: make(chan struct{}),
+			transcribe: func(_ context.Context, audio domain.AudioBuffer) (domain.Transcription, error) {
+				lengthsMs = append(lengthsMs, len(audio.Samples)*1000/wavRate)
+				if len(lengthsMs) == 1 {
+					return domain.Transcription{Text: "今天下午三点开会", Language: "zh"}, nil
+				}
+				return domain.Transcription{Text: "三点开会讨论一下细节", Language: "zh"}, nil
+			},
+		}
+		go s.preview(100 * time.Millisecond)
+
+		pushOMLXAudio(t, s, 10000, 0.05)
+		time.Sleep(120 * time.Millisecond)
+		synctest.Wait()
+		if len(lengthsMs) != 1 {
+			t.Fatalf("expected 1 preview call, got %v", lengthsMs)
+		}
+
+		// Push 1s of new tail speech right before FinishIncremental (without waiting for another preview tick).
+		pushOMLXAudio(t, s, 1000, 0.05)
+		got, usedInc, err := s.FinishIncremental(t.Context())
+		if err != nil {
+			t.Fatalf("FinishIncremental failed: %v", err)
+		}
+		if !usedInc {
+			t.Fatal("expected usedIncremental=true for short tail")
+		}
+		if got.Text != "今天下午三点开会讨论一下细节" {
+			t.Fatalf("unexpected merged transcript: %q", got.Text)
+		}
+		if len(lengthsMs) != 2 {
+			t.Fatalf("expected exactly 1 incremental tail call, got %v", lengthsMs)
+		}
+		// Tail (1000ms) + overlap (450ms) = 1450ms, far smaller than full 11000ms buffer.
+		if lengthsMs[1] != 1450 {
+			t.Fatalf("expected tail+overlap window of 1450ms, got %dms (all=%v)", lengthsMs[1], lengthsMs)
+		}
+	})
+}
+
+func TestOMLXFinishIncrementalFallsBackToReplayOnSeamFailureAndForceFromStart(t *testing.T) {
+	t.Run("seam_mismatch_fallback", func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		var lengthsMs []int
+		s := &omlxStreamSession{
+			ctx:  ctx,
+			stop: stop,
+			done: make(chan struct{}),
+			transcribe: func(_ context.Context, audio domain.AudioBuffer) (domain.Transcription, error) {
+				lengthsMs = append(lengthsMs, len(audio.Samples)*1000/wavRate)
+				if len(lengthsMs) == 1 {
+					// Unaligned seam: cannot merge incrementally.
+					return domain.Transcription{Text: "完全不匹配的尾段"}, nil
+				}
+				return domain.Transcription{Text: "完整重放后的准确文本", Language: "zh"}, nil
+			},
+		}
+		pushOMLXAudio(t, s, 5000, 0.05)
+		s.recordLocked(4000*wavRate/1000, domain.Transcription{Text: "之前的前半句", Language: "zh"})
+		close(s.done)
+
+		got, usedInc, err := s.FinishIncremental(t.Context())
+		if err != nil {
+			t.Fatalf("FinishIncremental fallback failed: %v", err)
+		}
+		if usedInc {
+			t.Fatal("expected usedIncremental=false after seam mismatch fallback")
+		}
+		if got.Text != "完整重放后的准确文本" {
+			t.Fatalf("unexpected replay text: %q", got.Text)
+		}
+		if len(lengthsMs) != 2 || lengthsMs[0] != 1450 || lengthsMs[1] != 5000 {
+			t.Fatalf("expected incremental attempt (1450ms) then full replay (5000ms), got %v", lengthsMs)
+		}
+	})
+
+	t.Run("force_from_start_fallback", func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		var lengthsMs []int
+		s := &omlxStreamSession{
+			ctx:            ctx,
+			stop:           stop,
+			done:           make(chan struct{}),
+			forceFromStart: true,
+			transcribe: func(_ context.Context, audio domain.AudioBuffer) (domain.Transcription, error) {
+				lengthsMs = append(lengthsMs, len(audio.Samples)*1000/wavRate)
+				return domain.Transcription{Text: "修正后的完整重放", Language: "zh"}, nil
+			},
+		}
+		pushOMLXAudio(t, s, 5000, 0.05)
+		s.recordLocked(4000*wavRate/1000, domain.Transcription{Text: "旧文本", Language: "zh"})
+		close(s.done)
+
+		got, usedInc, err := s.FinishIncremental(t.Context())
+		if err != nil {
+			t.Fatalf("FinishIncremental forceFromStart failed: %v", err)
+		}
+		if usedInc {
+			t.Fatal("expected usedIncremental=false when forceFromStart=true")
+		}
+		if got.Text != "修正后的完整重放" || len(lengthsMs) != 1 || lengthsMs[0] != 5000 {
+			t.Fatalf("expected direct full replay (5000ms), got text=%q lengths=%v", got.Text, lengthsMs)
+		}
+	})
+
+	t.Run("no_prior_preview_fallback", func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		var lengthsMs []int
+		s := &omlxStreamSession{
+			ctx:  ctx,
+			stop: stop,
+			done: make(chan struct{}),
+			transcribe: func(_ context.Context, audio domain.AudioBuffer) (domain.Transcription, error) {
+				lengthsMs = append(lengthsMs, len(audio.Samples)*1000/wavRate)
+				return domain.Transcription{Text: "首次整段识别", Language: "zh"}, nil
+			},
+		}
+		pushOMLXAudio(t, s, 3000, 0.05)
+		close(s.done)
+
+		got, usedInc, err := s.FinishIncremental(t.Context())
+		if err != nil {
+			t.Fatalf("FinishIncremental without prior preview failed: %v", err)
+		}
+		if usedInc {
+			t.Fatal("expected usedIncremental=false when no prior preview exists")
+		}
+		if got.Text != "首次整段识别" || len(lengthsMs) != 1 || lengthsMs[0] != 3000 {
+			t.Fatalf("expected direct full replay (3000ms), got text=%q lengths=%v", got.Text, lengthsMs)
+		}
+	})
+
+	t.Run("conservative_finish_still_replays", func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		var lengthsMs []int
+		s := &omlxStreamSession{
+			ctx:  ctx,
+			stop: stop,
+			done: make(chan struct{}),
+			transcribe: func(_ context.Context, audio domain.AudioBuffer) (domain.Transcription, error) {
+				lengthsMs = append(lengthsMs, len(audio.Samples)*1000/wavRate)
+				return domain.Transcription{Text: "保守整段重放文本", Language: "zh"}, nil
+			},
+		}
+		pushOMLXAudio(t, s, 5000, 0.05)
+		s.recordLocked(4000*wavRate/1000, domain.Transcription{Text: "之前的前半句", Language: "zh"})
+		close(s.done)
+
+		got, err := s.Finish(t.Context())
+		if err != nil {
+			t.Fatalf("Finish failed: %v", err)
+		}
+		if got.Text != "保守整段重放文本" || len(lengthsMs) != 1 || lengthsMs[0] != 5000 {
+			t.Fatalf("Finish must preserve full replay behavior, got text=%q lengths=%v", got.Text, lengthsMs)
+		}
+	})
+}

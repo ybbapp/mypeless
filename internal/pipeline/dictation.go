@@ -850,8 +850,11 @@ func (c *Controller) runDictationPipeline(
 
 	// 1. Speech-to-text transcription.
 	var streamed bool
+	var usedIncremental bool
 	var triedStream bool
 	var err error
+	llmAvailable := c.deps.LLM != nil && c.llmConfigured(settings.LLM)
+	canLLMJudge := mode == domain.HotkeyPTT && settings.AutoPolish && llmAvailable && !(settings.UseSelectedText && strings.TrimSpace(target.SelectedText) != "")
 	// Even a quick commit must cover audio recorded after the last partial.
 	if rec.engine == nil {
 		fail("capsule.errors.stt_not_configured")
@@ -862,7 +865,7 @@ func (c *Controller) runDictationPipeline(
 		rec.stream.cancel()
 	} else if rec.stream != nil {
 		triedStream = true
-		trans, streamed = rec.stream.finish(speechCtx, buf)
+		trans, streamed, usedIncremental = rec.stream.finishWithMode(speechCtx, buf, canLLMJudge)
 	}
 	cancelSpeech()
 	if !streamed && !isCancelled() {
@@ -921,8 +924,78 @@ func (c *Controller) runDictationPipeline(
 	var canvasLearnSnap domain.SubtitleCanvas
 	polishStatus := domain.PolishNone
 	var polishMessage domain.Message
-	llmAvailable := c.deps.LLM != nil && c.llmConfigured(settings.LLM)
 	direct := false
+
+	polishWithReplay := func(resolved resolvedPolish, inputText string, allowReplay bool) (finalRaw, polished string, skipped bool, err error) {
+		finalRaw = inputText
+		buildReq := func(text string, canReplay bool) domain.PolishRequest {
+			req := resolved.polishRequest(text, trans.Language, target)
+			req.CanRequestFullASR = canReplay
+			if settings.ContextAdaptation {
+				if resolved.scene.Kind == domain.SceneSocialReply {
+					req.PersonalStyleExamples = c.styleExamples(procCtx, target)
+				}
+				req.RecentContext = c.recentContext(target, text)
+			}
+			return req
+		}
+
+		req := buildReq(finalRaw, allowReplay)
+		usageCtx := c.observeUsage(procCtx, rec, domain.UsageFeaturePolish)
+		polished, skipped, err = c.polishDictation(usageCtx, procGen, settings.LLM, req)
+		if isCancelled() || skipped || err != nil || !allowReplay || !isFullASRReplayToken(polished) {
+			return finalRaw, polished, skipped, err
+		}
+
+		log.Printf("stt: polish model requested full-audio replay (prev_runes=%d)", utf8.RuneCountInString(finalRaw))
+		c.mu.Lock()
+		if c.procActive && c.procGen == procGen && procCtx.Err() == nil {
+			c.snapshot.Capsule.Phase = domain.CapsuleTranscribing
+			c.snapshot.Capsule.Message = domain.Message{Key: "capsule.transcribing"}
+			c.snapshot.Capsule.PartialText = ""
+			c.snapshot.Capsule.PolishedText = ""
+			c.setCapsuleStageLocked(domain.StageSTTFallback, sttStageDetail(rec.settings.STT, rec.engine))
+			c.publishLocked()
+		}
+		c.mu.Unlock()
+
+		reSpeechCtx, cancelReSpeech := context.WithTimeout(procCtx, stt.TranscriptionTimeout)
+		reTrans, reErr := rec.engine.Transcribe(reSpeechCtx, buf, rec.options)
+		cancelReSpeech()
+		if isCancelled() {
+			return finalRaw, "", false, context.Canceled
+		}
+		if reErr == nil && strings.TrimSpace(reTrans.Text) != "" {
+			finalRaw = reTrans.Text
+			if lang := strings.TrimSpace(reTrans.Language); lang != "" {
+				trans.Language = lang
+			}
+		} else {
+			log.Printf("stt: full-audio replay failed or returned empty (err=%v), falling back to incremental transcript", reErr)
+		}
+
+		c.mu.Lock()
+		if c.procActive && c.procGen == procGen && procCtx.Err() == nil {
+			if lang := strings.TrimSpace(trans.Language); lang != "" {
+				c.snapshot.Capsule.Language = lang
+			}
+			c.snapshot.Capsule.PartialText = finalRaw
+			c.publishLocked()
+		}
+		c.mu.Unlock()
+
+		retryReq := buildReq(finalRaw, false)
+		retryUsageCtx := c.observeUsage(procCtx, rec, domain.UsageFeaturePolish)
+		polished, skipped, err = c.polishDictationWithSuppress(retryUsageCtx, procGen, settings.LLM, retryReq, true)
+		if isCancelled() {
+			return finalRaw, "", false, context.Canceled
+		}
+		if !skipped && err == nil && isFullASRReplayToken(polished) {
+			log.Printf("stt: polish model repeated replay token on retry; falling back to transcript")
+			return finalRaw, "", false, nil
+		}
+		return finalRaw, polished, skipped, err
+	}
 
 	if mode == domain.HotkeyTranslate {
 		if !llmAvailable {
@@ -942,7 +1015,7 @@ func (c *Controller) runDictationPipeline(
 			TargetLanguage: targetLang,
 		}
 		usageCtx := c.observeUsage(procCtx, rec, domain.UsageFeatureTranslate)
-		translated, _, err := c.runDictationAI(usageCtx, procGen, settings.LLM, false, func(ctx context.Context, config domain.LLMConfig, onDelta func(string)) (string, error) {
+		translated, _, err := c.runDictationAI(usageCtx, procGen, settings.LLM, false, false, func(ctx context.Context, config domain.LLMConfig, onDelta func(string)) (string, error) {
 			if streaming, ok := c.deps.LLM.(domain.StreamingLLMClient); ok {
 				return streaming.TranslateStream(ctx, config, req, onDelta)
 			}
@@ -1026,15 +1099,10 @@ func (c *Controller) runDictationPipeline(
 				}
 				c.mu.Unlock()
 
-				req := resolved.polishRequest(rawText, trans.Language, target)
-				if settings.ContextAdaptation {
-					if resolvedScene.Kind == domain.SceneSocialReply {
-						req.PersonalStyleExamples = c.styleExamples(procCtx, target)
-					}
-					req.RecentContext = c.recentContext(target, rawText)
-				}
-				usageCtx := c.observeUsage(procCtx, rec, domain.UsageFeaturePolish)
-				polished, directSkipped, directErr := c.polishDictation(usageCtx, procGen, settings.LLM, req)
+				var polished string
+				var directSkipped bool
+				var directErr error
+				rawText, polished, directSkipped, directErr = polishWithReplay(resolved, rawText, canLLMJudge && usedIncremental)
 				if isCancelled() {
 					return
 				}
@@ -1147,15 +1215,13 @@ func (c *Controller) runDictationPipeline(
 				}
 				c.mu.Unlock()
 
-				req := resolved.polishRequest(fallbackInput, trans.Language, target)
-				if settings.ContextAdaptation {
-					if resolvedScene.Kind == domain.SceneSocialReply {
-						req.PersonalStyleExamples = c.styleExamples(procCtx, target)
-					}
-					req.RecentContext = c.recentContext(target, rawText)
+				var polished string
+				var fbSkipped bool
+				var fbErr error
+				fallbackInput, polished, fbSkipped, fbErr = polishWithReplay(resolved, fallbackInput, canLLMJudge && usedIncremental && !res.hasSelfEdit)
+				if !res.hasSelfEdit {
+					rawText = fallbackInput
 				}
-				usageCtx := c.observeUsage(procCtx, rec, domain.UsageFeaturePolish)
-				polished, fbSkipped, fbErr := c.polishDictation(usageCtx, procGen, settings.LLM, req)
 				if isCancelled() {
 					return
 				}
@@ -1220,19 +1286,14 @@ func (c *Controller) runDictationPipeline(
 			polishSuccessKey = "capsule.fastPathSuccess"
 			polishStatus = domain.PolishFastPath
 		} else {
-			req := resolved.polishRequest(processedText, trans.Language, target)
-			if settings.ContextAdaptation {
-				if resolvedScene.Kind == domain.SceneSocialReply {
-					req.PersonalStyleExamples = c.styleExamples(procCtx, target)
-				}
-				req.RecentContext = c.recentContext(target, rawText)
-			}
-			usageCtx := c.observeUsage(procCtx, rec, domain.UsageFeaturePolish)
-			polished, skipped, err := c.polishDictation(usageCtx, procGen, settings.LLM, req)
+			var polished string
+			var skipped bool
+			rawText, polished, skipped, err = polishWithReplay(resolved, rawText, canLLMJudge && usedIncremental)
 			if isCancelled() {
 				return
 			}
 			if skipped {
+				processedText = rawText
 				polishSuccessKey = "capsule.polishSkipped"
 				polishStatus = domain.PolishSkipped
 			} else if err != nil || strings.TrimSpace(polished) == "" {

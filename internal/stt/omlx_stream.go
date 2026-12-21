@@ -12,7 +12,10 @@ import (
 	"github.com/ybbapp/mypeless/internal/domain"
 )
 
-var _ domain.StreamingSTTEngine = (*OMLX)(nil)
+var (
+	_ domain.StreamingSTTEngine             = (*OMLX)(nil)
+	_ domain.IncrementalStreamingSTTSession = (*omlxStreamSession)(nil)
+)
 
 type omlxStreamSession struct {
 	ctx        context.Context
@@ -41,10 +44,11 @@ type streamCheckpoint struct {
 }
 
 const (
-	omlxOverlapMs        = 450
-	omlxMaxReplaySeconds = 25
-	omlxMaxBufferSeconds = 90
-	omlxTrimKeepSeconds  = 45
+	omlxOverlapMs                 = 450
+	omlxMaxReplaySeconds          = 25
+	omlxMaxIncrementalTailSeconds = 8
+	omlxMaxBufferSeconds          = 90
+	omlxTrimKeepSeconds           = 45
 )
 
 func (e *OMLX) StartStream(ctx context.Context, opts domain.TranscribeOptions, onPartial func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
@@ -253,8 +257,11 @@ func (w omlxWindow) merge(current, next domain.Transcription) (domain.Transcript
 	if !w.replay {
 		var ok bool
 		addition, ok = takeNewText(w.prefix, addition)
-		if !ok || addition == "" {
+		if !ok {
 			return domain.Transcription{}, "", false
+		}
+		if addition == "" {
+			return domain.Transcription{Text: w.prefix, Language: firstNonEmpty(next.Language, current.Language)}, "", true
 		}
 	}
 	return domain.Transcription{Text: appendTranscript(w.prefix, addition), Language: firstNonEmpty(next.Language, current.Language)}, addition, true
@@ -445,6 +452,15 @@ func (s *omlxStreamSession) Cancel() error {
 }
 
 func (s *omlxStreamSession) Finish(ctx context.Context) (domain.Transcription, error) {
+	trans, _, err := s.finish(ctx, true)
+	return trans, err
+}
+
+func (s *omlxStreamSession) FinishIncremental(ctx context.Context) (domain.Transcription, bool, error) {
+	return s.finish(ctx, false)
+}
+
+func (s *omlxStreamSession) finish(ctx context.Context, forceReplay bool) (domain.Transcription, bool, error) {
 	s.stop()
 	<-s.done
 	// PushAudio rejects new input after stop. Wait for any in-flight push.
@@ -453,10 +469,40 @@ func (s *omlxStreamSession) Finish(ctx context.Context) (domain.Transcription, e
 	end := s.baseSample + len(s.audio.Samples)
 	s.mu.Unlock()
 	if rate <= 0 || s.lastSpeechSample == 0 || s.previewed < s.baseSample || s.previewed > end {
-		return domain.Transcription{}, domain.ErrNoSpeech
+		return domain.Transcription{}, false, domain.ErrNoSpeech
 	}
 	if err := ctx.Err(); err != nil {
-		return domain.Transcription{}, err
+		return domain.Transcription{}, false, err
+	}
+	if !forceReplay && !s.forceFromStart && s.previewed > s.baseSample {
+		activeEnd := activeAudioEnd(s.audio, s.baseSample, s.lastSpeechSample)
+		if activeEnd <= s.previewed {
+			if strings.TrimSpace(s.last.Text) != "" && !TranscriptShrank(s.longest, s.last.Text) && strings.HasPrefix(s.last.Text, s.committedPrefix) {
+				s.previewed = end
+				if s.onPartial != nil {
+					s.onPartial(domain.PartialTranscript{Text: s.last.Text, Language: s.last.Language, Final: true})
+				}
+				return s.last, true, nil
+			}
+		} else if activeEnd-s.previewed <= omlxMaxIncrementalTailSeconds*rate {
+			s.mu.Lock()
+			w := s.windowLocked(activeEnd, rate, false)
+			s.mu.Unlock()
+			if w.end > w.start {
+				next, err := s.transcribe(ctx, w.clip)
+				if err != nil {
+					if ctx.Err() != nil {
+						return domain.Transcription{}, false, err
+					}
+				} else if merged, _, ok := w.merge(s.last, next); ok && !TranscriptShrank(s.longest, merged.Text) && strings.HasPrefix(merged.Text, s.committedPrefix) {
+					s.recordLocked(end, merged)
+					if s.onPartial != nil {
+						s.onPartial(domain.PartialTranscript{Text: merged.Text, Language: merged.Language, Final: true})
+					}
+					return merged, true, nil
+				}
+			}
+		}
 	}
 	for s.previewed < end || s.forceFromStart {
 		s.mu.Lock()
@@ -464,24 +510,24 @@ func (s *omlxStreamSession) Finish(ctx context.Context) (domain.Transcription, e
 		w := s.windowLocked(end, rate, true)
 		s.mu.Unlock()
 		if w.start > s.previewed || w.end <= w.start {
-			return domain.Transcription{}, domain.ErrNoSpeech
+			return domain.Transcription{}, false, domain.ErrNoSpeech
 		}
 		next, err := s.transcribe(ctx, w.clip)
 		if err != nil {
-			return domain.Transcription{}, err
+			return domain.Transcription{}, false, err
 		}
 		merged, _, ok := w.merge(s.last, next)
 		if !ok || TranscriptShrank(s.longest, merged.Text) || !strings.HasPrefix(merged.Text, s.committedPrefix) {
-			return domain.Transcription{}, domain.ErrNoSpeech
+			return domain.Transcription{}, false, domain.ErrNoSpeech
 		}
 		s.recordLocked(w.end, merged)
 		s.forceFromStart = false
 	}
 	if s.previewed != end || s.last.Text == "" || TranscriptShrank(s.longest, s.last.Text) || !strings.HasPrefix(s.last.Text, s.committedPrefix) {
-		return domain.Transcription{}, domain.ErrNoSpeech
+		return domain.Transcription{}, false, domain.ErrNoSpeech
 	}
 	if s.onPartial != nil {
 		s.onPartial(domain.PartialTranscript{Text: s.last.Text, Language: s.last.Language, Final: true})
 	}
-	return s.last, nil
+	return s.last, false, nil
 }

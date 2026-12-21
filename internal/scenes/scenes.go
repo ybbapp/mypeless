@@ -328,6 +328,9 @@ func appendContextBlock(usr *strings.Builder, mode string, req domain.PolishRequ
 	if lang := sanitizeInline(req.Language); lang != "" {
 		fmt.Fprintf(usr, "Language hint: Keep or output the text in %s unless the dictation clearly switches languages.\n", escapeTagData(lang))
 	}
+	if req.CanRequestFullASR {
+		fmt.Fprintf(usr, "ASR replay option: This transcript came from fast incremental streaming ASR. Only if the transcript has severe recognition garbling, broken word seams, missing clauses, or unintelligible homophones that prevent faithful editing, output ONLY the exact token %s (and nothing else) to trigger a clean full-audio re-transcription. Otherwise, edit and output the polished text normally.\n", domain.FullASRReplayToken)
+	}
 	usr.WriteString("</context>\n\n")
 }
 
