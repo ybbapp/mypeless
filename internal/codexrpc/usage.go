@@ -2,11 +2,9 @@ package codexrpc
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"log"
 	"sync/atomic"
-	"time"
 )
 
 func eventTurnID(raw json.RawMessage) string {
@@ -106,30 +104,6 @@ func (u *turnUsage) contextTokens() int64 {
 	return u.delta.InputTokens
 }
 
-func (u *turnUsage) drain(ctx context.Context, events <-chan rpcEnvelope, id string) {
-	timer := time.NewTimer(60 * time.Millisecond)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-timer.C:
-			return
-		case env := <-events:
-			if env.Method != "thread/tokenUsage/updated" {
-				continue
-			}
-			if got := eventTurnID(env.Params); got != "" && id != "" && got != id {
-				continue
-			}
-			u.update(env.Params)
-			if u.seen {
-				return
-			}
-		}
-	}
-}
-
 var threadSequence atomic.Uint64
 
 func (t *Thread) logToolUsage(u turnUsage, early bool) {
@@ -137,7 +111,7 @@ func (t *Thread) logToolUsage(u turnUsage, early bool) {
 	reason := "reuse"
 	if t.turnNumber == 1 {
 		switch t.rotationReason {
-		case "idle", "turn_limit", "context_limit", "rules", "session", "reset":
+		case "idle", "turn_limit", "context_limit", "rules", "session", "reset", "dirty", "timeout", "interrupt":
 			reason = t.rotationReason
 		default:
 			reason = "start"

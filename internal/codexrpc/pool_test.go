@@ -267,10 +267,136 @@ func TestHelperFakeCodexRPC(t *testing.T) {
 						},
 					},
 				})
+
+			case "early_exit_settles":
+				turnID := fmt.Sprintf("turn-%d", turnSeq)
+				if turnSeq == 1 {
+					write(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      7101,
+						"method":  "item/tool/call",
+						"params": map[string]any{
+							"threadId": tid,
+							"turnId":   turnID,
+							"tool":     "subtitle_patch",
+						},
+					})
+					_, _ = reader.ReadBytes('\n') // tool reply
+					write(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "thread/tokenUsage/updated",
+						"params": map[string]any{
+							"threadId": tid,
+							"turnId":   turnID,
+							"tokenUsage": map[string]any{
+								"total": map[string]any{
+									"inputTokens":       2000,
+									"cachedInputTokens": 1900,
+									"outputTokens":      25,
+								},
+							},
+						},
+					})
+					// Wait for client's turn/interrupt request to emit turn/completed.
+				} else {
+					write(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "turn/completed",
+						"params": map[string]any{
+							"threadId": tid,
+							"turn":     map[string]any{"id": turnID, "status": "completed"},
+						},
+					})
+				}
+
+			case "early_exit_unsettled":
+				turnID := fmt.Sprintf("turn-%d", turnSeq)
+				if threadSeq == 1 {
+					write(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      7102,
+						"method":  "item/tool/call",
+						"params": map[string]any{
+							"threadId": tid,
+							"turnId":   turnID,
+							"tool":     "subtitle_patch",
+						},
+					})
+					_, _ = reader.ReadBytes('\n') // tool reply
+					write(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "thread/tokenUsage/updated",
+						"params": map[string]any{
+							"threadId": tid,
+							"turnId":   turnID,
+							"tokenUsage": map[string]any{
+								"total": map[string]any{
+									"inputTokens":       2000,
+									"cachedInputTokens": 1800,
+									"outputTokens":      20,
+								},
+							},
+						},
+					})
+					// Intentionally do NOT send turn/completed even on turn/interrupt.
+				} else {
+					write(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "turn/completed",
+						"params": map[string]any{
+							"threadId": tid,
+							"turn":     map[string]any{"id": turnID, "status": "completed"},
+						},
+					})
+				}
+
+			case "interrupt_settles":
+				turnID := fmt.Sprintf("turn-%d", turnSeq)
+				if turnSeq == 1 {
+					write(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "item/agentMessage/delta",
+						"params": map[string]any{
+							"threadId": tid,
+							"turnId":   turnID,
+							"delta":    "partial",
+						},
+					})
+					// Wait for turn/interrupt to complete this turn cleanly.
+				} else {
+					write(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "turn/completed",
+						"params": map[string]any{
+							"threadId": tid,
+							"turn":     map[string]any{"id": turnID, "status": "completed"},
+						},
+					})
+				}
+
+			case "cancel_unsettled":
+				// Never sends turn/completed, even after turn/interrupt.
 			}
 
 		case "turn/interrupt":
-			recordEvent("turn_interrupt")
+			params, _ := req["params"].(map[string]any)
+			tid, _ := params["threadId"].(string)
+			turnID, _ := params["turnId"].(string)
+			hasID := id != nil
+			recordEvent(fmt.Sprintf("turn_interrupt id=%t threadId=%s turnId=%s", hasID, tid, turnID))
+			if mode == "early_exit_settles" || mode == "interrupt_settles" {
+				if hasID && tid != "" && turnID != "" {
+					write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
+					write(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "turn/completed",
+						"params": map[string]any{
+							"threadId": tid,
+							"turn":     map[string]any{"id": turnID, "status": "interrupted"},
+						},
+					})
+				}
+			}
 		}
 	}
 }
@@ -600,5 +726,176 @@ func TestUsageFallbackAfterGap(t *testing.T) {
 	u.update([]byte(`{"token_usage":{"last":{"input_tokens":42,"output_tokens":5}}}`))
 	if u.delta.InputTokens != 42 || u.delta.OutputTokens != 5 {
 		t.Fatal(u)
+	}
+}
+
+func TestTurnInterruptRequestIncludesThreadAndTurnID(t *testing.T) {
+	t.Run("early exit settles cleanly and keeps thread reusable", func(t *testing.T) {
+		pool, report := newFakePool(t, "early_exit_settles")
+		defer pool.Close()
+
+		th, err := pool.OpenThread(t.Context(), ThreadInit{Tools: []ToolSpec{}})
+		if err != nil {
+			t.Fatalf("OpenThread failed: %v", err)
+		}
+		defer th.Close()
+
+		start := time.Now()
+		res, err := th.RunToolTurn(t.Context(), ToolTurnOptions{
+			Input:       "final",
+			RejectDirty: true,
+			EarlyExit:   func(string, json.RawMessage) bool { return true },
+		}, func(context.Context, string, json.RawMessage) (json.RawMessage, bool) {
+			return json.RawMessage(`{"ok":true}`), true
+		})
+		if err != nil {
+			t.Fatalf("turn 1 failed: %v", err)
+		}
+		if !res.EarlyExit || res.InputTokens != 2000 || res.CachedTokens != 1900 {
+			t.Fatalf("unexpected turn 1 result: %+v", res)
+		}
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("expected fast clean settle, took %v", elapsed)
+		}
+		if th.Dirty() || !th.Healthy() {
+			t.Fatalf("expected clean healthy thread after settled early exit, dirty=%v healthy=%v", th.Dirty(), th.Healthy())
+		}
+
+		wantInterrupt := fmt.Sprintf("turn_interrupt id=true threadId=%s turnId=turn-1", th.ID())
+		if got := readReport(t, report); !containsAll(got, wantInterrupt) {
+			t.Fatalf("expected %q in report, got:\n%s", wantInterrupt, got)
+		}
+
+		// Subsequent turn on the SAME thread succeeds with RejectDirty=true.
+		if _, err := th.RunToolTurn(t.Context(), ToolTurnOptions{Input: "next", RejectDirty: true}, nil); err != nil {
+			t.Fatalf("turn 2 on cleanly settled thread failed: %v", err)
+		}
+	})
+
+	t.Run("cancel sends request with threadId and turnId and settles cleanly", func(t *testing.T) {
+		pool, report := newFakePool(t, "interrupt_settles")
+		defer pool.Close()
+
+		th, err := pool.OpenThread(t.Context(), ThreadInit{Tools: []ToolSpec{}})
+		if err != nil {
+			t.Fatalf("OpenThread failed: %v", err)
+		}
+		defer th.Close()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		var sawDelta atomic.Bool
+		go func() {
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				if sawDelta.Load() {
+					cancel()
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			cancel()
+		}()
+
+		_, err = th.RunTextTurn(ctx, "wait", func(string) { sawDelta.Store(true) })
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if th.Dirty() || !th.Healthy() {
+			t.Fatalf("expected clean thread after settled cancel, dirty=%v healthy=%v", th.Dirty(), th.Healthy())
+		}
+		wantInterrupt := fmt.Sprintf("turn_interrupt id=true threadId=%s turnId=turn-1", th.ID())
+		if got := readReport(t, report); !containsAll(got, wantInterrupt) {
+			t.Fatalf("expected %q in report, got:\n%s", wantInterrupt, got)
+		}
+		if _, err := th.RunToolTurn(t.Context(), ToolTurnOptions{Input: "after_cancel", RejectDirty: true}, nil); err != nil {
+			t.Fatalf("subsequent turn on cleanly settled thread failed: %v", err)
+		}
+	})
+}
+
+func TestEarlyExitUnsettledMarksDirtyAndBlocksReuse(t *testing.T) {
+	pool, report := newFakePool(t, "early_exit_unsettled")
+	defer pool.Close()
+
+	th1, err := pool.OpenThread(t.Context(), ThreadInit{Tools: []ToolSpec{}})
+	if err != nil {
+		t.Fatalf("OpenThread 1 failed: %v", err)
+	}
+	defer th1.Close()
+
+	start := time.Now()
+	res, err := th1.RunToolTurn(t.Context(), ToolTurnOptions{
+		Input:       "final",
+		RejectDirty: true,
+		EarlyExit:   func(string, json.RawMessage) bool { return true },
+	}, func(context.Context, string, json.RawMessage) (json.RawMessage, bool) {
+		return json.RawMessage(`{"ok":true}`), true
+	})
+	if err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+	if !res.EarlyExit {
+		t.Fatalf("expected EarlyExit=true, got %+v", res)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("expected bounded settle grace, took %v", elapsed)
+	}
+	if !th1.Dirty() || th1.Healthy() {
+		t.Fatalf("expected dirty thread when turn/completed not received, dirty=%v healthy=%v", th1.Dirty(), th1.Healthy())
+	}
+
+	wantInterrupt := fmt.Sprintf("turn_interrupt id=true threadId=%s turnId=turn-1", th1.ID())
+	if got := readReport(t, report); !containsAll(got, wantInterrupt) {
+		t.Fatalf("expected %q in report, got:\n%s", wantInterrupt, got)
+	}
+
+	// Reusing dirty thread with RejectDirty=true must fail immediately without sending turn/start.
+	if _, err := th1.RunToolTurn(t.Context(), ToolTurnOptions{Input: "must_reject", RejectDirty: true}, nil); !errors.Is(err, ErrCodexThreadDirty) {
+		t.Fatalf("expected ErrCodexThreadDirty, got %v", err)
+	}
+	if got := readReport(t, report); containsAll(got, "turn_start:2") {
+		t.Fatalf("dirty thread must not dispatch a second turn/start, report:\n%s", got)
+	}
+
+	// Opening a fresh thread on the same pooled subprocess succeeds immediately.
+	th2, err := pool.OpenThread(t.Context(), ThreadInit{Tools: []ToolSpec{}, RotationReason: "dirty"})
+	if err != nil {
+		t.Fatalf("OpenThread 2 failed: %v", err)
+	}
+	defer th2.Close()
+	if th2.ProcessPID() != th1.ProcessPID() {
+		t.Fatalf("expected shared subprocess reuse, got pid %d vs %d", th2.ProcessPID(), th1.ProcessPID())
+	}
+	if _, err := th2.RunToolTurn(t.Context(), ToolTurnOptions{Input: "fresh", RejectDirty: true}, nil); err != nil {
+		t.Fatalf("fresh thread turn failed: %v", err)
+	}
+}
+
+func TestCancelUnsettledMarksDirtyAndBlocksReuse(t *testing.T) {
+	pool, report := newFakePool(t, "cancel_unsettled")
+	defer pool.Close()
+
+	th, err := pool.OpenThread(t.Context(), ThreadInit{Tools: []ToolSpec{}})
+	if err != nil {
+		t.Fatalf("OpenThread failed: %v", err)
+	}
+	defer th.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Millisecond)
+	defer cancel()
+
+	_, err = th.RunToolTurn(ctx, ToolTurnOptions{Input: "hang", RejectDirty: true}, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+	if !th.Dirty() || th.Healthy() {
+		t.Fatalf("expected dirty thread after unsettled cancel, dirty=%v healthy=%v", th.Dirty(), th.Healthy())
+	}
+	wantInterrupt := fmt.Sprintf("turn_interrupt id=true threadId=%s turnId=turn-1", th.ID())
+	if got := readReport(t, report); !containsAll(got, wantInterrupt) {
+		t.Fatalf("expected %q in report, got:\n%s", wantInterrupt, got)
+	}
+	if _, err := th.RunToolTurn(t.Context(), ToolTurnOptions{Input: "must_reject", RejectDirty: true}, nil); !errors.Is(err, ErrCodexThreadDirty) {
+		t.Fatalf("expected ErrCodexThreadDirty on dirty thread, got %v", err)
 	}
 }

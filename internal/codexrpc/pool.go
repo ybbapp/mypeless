@@ -30,6 +30,9 @@ var (
 	// ErrCodexIsolationFailed indicates thread/start did not confirm isolated dynamic tools mode,
 	// or a text-only turn unexpectedly received a tool call.
 	ErrCodexIsolationFailed = errors.New("codex isolation verification failed")
+	// ErrCodexThreadDirty indicates the thread has an unsettled or interrupted turn
+	// and must not be reused for subsequent turn/start calls.
+	ErrCodexThreadDirty = errors.New("codex thread dirty")
 )
 
 const (
@@ -37,6 +40,8 @@ const (
 	defaultCodexIdleClose    = 20 * time.Minute
 	maxCodexStderrBytes      = 8 * 1024
 	turnEventBufferSize      = 256
+	turnInterruptCallTimeout = 200 * time.Millisecond
+	turnSettleGrace          = 200 * time.Millisecond
 )
 
 // ToolSpec defines a dynamic tool schema sent in thread/start dynamicTools.
@@ -140,9 +145,12 @@ type TextTurnResult struct {
 // ToolTurnOptions configures a tool-calling turn (e.g. live subtitle canvas).
 type ToolTurnOptions struct {
 	Input string
+	// RejectDirty refuses to dispatch turn/start if the thread was left dirty
+	// by an earlier unsettled interrupt or early exit, returning ErrCodexThreadDirty.
+	RejectDirty bool
 	// EarlyExit, when returning true after a tool call response has been written,
-	// triggers turn/interrupt and a bounded usage drain without waiting
-	// for the trailing assistant confirmation token.
+	// triggers turn/interrupt and waits briefly for turn/completed and usage
+	// without waiting for the trailing assistant confirmation token.
 	EarlyExit func(tool string, respJSON json.RawMessage) bool
 }
 
@@ -407,6 +415,25 @@ func (p *codexProcess) dispatch(env rpcEnvelope) {
 		p.turnsMu.RUnlock()
 		if target != nil && target.onEvent != nil {
 			target.onEvent(env)
+		} else if env.Method == "item/tool/call" {
+			// Unblock orphaned tool calls from previously abandoned/closed threads
+			// without blocking the readLoop.
+			reqID := append(json.RawMessage(nil), env.ID...)
+			go func() {
+				_ = p.writeJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      reqID,
+					"result": map[string]any{
+						"success": false,
+						"contentItems": []map[string]any{
+							{
+								"type": "inputText",
+								"text": `{"ok":false,"error":"thread_closed"}`,
+							},
+						},
+					},
+				})
+			}()
 		}
 		return
 	}
@@ -485,7 +512,7 @@ func (p *codexProcess) notify(method string, params any) error {
 	})
 }
 
-func (p *codexProcess) call(ctx context.Context, method string, params any) (rpcEnvelope, error) {
+func (p *codexProcess) startCall(method string, params any) (string, <-chan rpcEnvelope, error) {
 	id := p.nextID.Add(1)
 	key := fmt.Sprintf("%d", id)
 	ch := make(chan rpcEnvelope, 1)
@@ -493,7 +520,7 @@ func (p *codexProcess) call(ctx context.Context, method string, params any) (rpc
 	p.pendingMu.Lock()
 	if p.closed.Load() {
 		p.pendingMu.Unlock()
-		return rpcEnvelope{}, ErrCodexUnavailable
+		return "", nil, ErrCodexUnavailable
 	}
 	p.pending[key] = ch
 	p.pendingMu.Unlock()
@@ -505,9 +532,24 @@ func (p *codexProcess) call(ctx context.Context, method string, params any) (rpc
 		"params":  params,
 	})
 	if err != nil {
-		p.pendingMu.Lock()
-		delete(p.pending, key)
-		p.pendingMu.Unlock()
+		p.cancelCall(key)
+		return "", nil, err
+	}
+	return key, ch, nil
+}
+
+func (p *codexProcess) cancelCall(key string) {
+	if key == "" {
+		return
+	}
+	p.pendingMu.Lock()
+	delete(p.pending, key)
+	p.pendingMu.Unlock()
+}
+
+func (p *codexProcess) call(ctx context.Context, method string, params any) (rpcEnvelope, error) {
+	key, ch, err := p.startCall(method, params)
+	if err != nil {
 		return rpcEnvelope{}, err
 	}
 
@@ -518,9 +560,7 @@ func (p *codexProcess) call(ctx context.Context, method string, params any) (rpc
 		}
 		return resp, nil
 	case <-ctx.Done():
-		p.pendingMu.Lock()
-		delete(p.pending, key)
-		p.pendingMu.Unlock()
+		p.cancelCall(key)
 		return rpcEnvelope{}, ctx.Err()
 	case <-p.done:
 		return rpcEnvelope{}, ErrCodexUnavailable
@@ -1209,8 +1249,17 @@ type Thread struct {
 	effort         string
 	prevTotal      codexTokenCounts
 	usageGap       bool
-	mu             sync.Mutex
-	closed         bool
+
+	mu                 sync.Mutex
+	closed             bool
+	startingTurn       bool
+	turnActive         bool
+	activeTurnID       string
+	interruptSentFor   string
+	interruptRequested bool
+	turnSettled        chan struct{}
+	turnExited         chan struct{}
+	dirty              bool
 }
 
 // ID returns the thread identifier assigned by thread/start.
@@ -1221,6 +1270,37 @@ func (t *Thread) Model() string { return t.model }
 
 // Effort returns the automatically selected lowest reasoning effort.
 func (t *Thread) Effort() string { return t.effort }
+
+// Dirty reports whether the thread has an unsettled, interrupted, or currently
+// active turn and should not be reused for another turn/start.
+func (t *Thread) Dirty() bool {
+	if t == nil {
+		return true
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.dirty || t.turnActive || t.startingTurn
+}
+
+// Healthy reports whether the thread is open, backed by a live subprocess,
+// and free of any unsettled or dirty turn state.
+func (t *Thread) Healthy() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return !t.closed && !t.dirty && !t.turnActive && !t.startingTurn && t.proc != nil && t.proc.alive()
+}
+
+func (t *Thread) markDirty() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.dirty = true
+	t.mu.Unlock()
+}
 
 // ProcessPID returns the PID of the backing app-server subprocess, or 0 if unavailable.
 func (t *Thread) ProcessPID() int {
@@ -1236,12 +1316,50 @@ func (t *Thread) ProcessPID() int {
 // rejected with tools_disabled and ErrCodexIsolationFailed is returned.
 func (t *Thread) RunTextTurn(ctx context.Context, prompt string, onDelta func(string)) (TextTurnResult, error) {
 	t.mu.Lock()
-	if t.closed || !t.proc.alive() {
+	if t.closed || t.proc == nil || !t.proc.alive() {
 		t.mu.Unlock()
 		return TextTurnResult{}, ErrCodexUnavailable
 	}
+	if t.dirty || t.turnActive || t.startingTurn {
+		t.mu.Unlock()
+		return TextTurnResult{}, ErrCodexThreadDirty
+	}
 	usage := turnUsage{baseline: t.prevTotal, gap: t.usageGap}
+	turnSettled := make(chan struct{})
+	turnExited := make(chan struct{})
+	t.startingTurn = true
+	t.interruptRequested = false
+	t.interruptSentFor = ""
+	t.turnSettled = turnSettled
+	t.turnExited = turnExited
 	t.mu.Unlock()
+
+	var finishOnce sync.Once
+	finishTurn := func(settled, markDirty bool) {
+		finishOnce.Do(func() {
+			t.mu.Lock()
+			t.startingTurn = false
+			t.turnActive = false
+			t.activeTurnID = ""
+			t.interruptRequested = false
+			t.interruptSentFor = ""
+			if markDirty {
+				t.dirty = true
+			}
+			if t.turnSettled == turnSettled {
+				t.turnSettled = nil
+			}
+			if t.turnExited == turnExited {
+				t.turnExited = nil
+			}
+			t.mu.Unlock()
+			if settled {
+				close(turnSettled)
+			}
+			close(turnExited)
+		})
+	}
+	defer finishTurn(false, true)
 
 	startedAt := time.Now()
 	events := make(chan rpcEnvelope, turnEventBufferSize)
@@ -1254,7 +1372,6 @@ func (t *Thread) RunTextTurn(ctx context.Context, prompt string, onDelta func(st
 			select {
 			case events <- env:
 			case <-turnDone:
-			case <-ctx.Done():
 			}
 		},
 	})
@@ -1277,42 +1394,77 @@ func (t *Thread) RunTextTurn(ctx context.Context, prompt string, onDelta func(st
 	turnResp, err := t.proc.call(ctx, "turn/start", params)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			_ = t.Interrupt()
+			finishTurn(false, true)
 			return TextTurnResult{DurationMS: time.Since(startedAt).Milliseconds()}, err
 		}
+		finishTurn(false, true)
 		return TextTurnResult{DurationMS: time.Since(startedAt).Milliseconds()}, wrapCodexErr(err, t.proc.stderr.String())
 	}
 	if turnResp.Error != nil {
+		finishTurn(false, false)
 		return TextTurnResult{DurationMS: time.Since(startedAt).Milliseconds()}, wrapCodexErr(turnResp.Error, t.proc.stderr.String())
 	}
 
 	var text strings.Builder
 	var ttftMS int64
 	turnID := eventTurnID(turnResp.Result)
+	t.mu.Lock()
+	t.startingTurn = false
+	t.turnActive = true
+	t.activeTurnID = turnID
+	preInterrupted := t.interruptRequested
+	t.mu.Unlock()
+
+	if preInterrupted {
+		settled := t.interruptAndDrain(events, turnID, &usage, false)
+		finishTurn(settled, !settled)
+		retErr := ctx.Err()
+		if retErr == nil {
+			retErr = context.Canceled
+		}
+		return TextTurnResult{
+			Text:       text.String(),
+			DurationMS: time.Since(startedAt).Milliseconds(),
+			TTFTMS:     ttftMS,
+		}, retErr
+	}
+
 	var turnErr error
+	turnCompleted := false
 
 loop:
 	for {
 		select {
 		case <-ctx.Done():
-			_ = t.Interrupt()
+			settled := t.interruptAndDrain(events, turnID, &usage, false)
+			finishTurn(settled, !settled)
 			return TextTurnResult{
 				Text:       text.String(),
 				DurationMS: time.Since(startedAt).Milliseconds(),
 				TTFTMS:     ttftMS,
 			}, ctx.Err()
 		case <-t.proc.done:
+			finishTurn(false, true)
 			return TextTurnResult{
 				Text:       text.String(),
 				DurationMS: time.Since(startedAt).Milliseconds(),
 				TTFTMS:     ttftMS,
 			}, ErrCodexUnavailable
 		case env := <-events:
-			if id := eventTurnID(env.Params); id != "" && turnID != "" && id != turnID {
-				if env.Method == "thread/tokenUsage/updated" && usage.gap {
-					usage.reconcile(env.Params)
+			if id := eventTurnID(env.Params); id != "" {
+				if turnID == "" {
+					turnID = id
+					t.mu.Lock()
+					if t.turnActive && t.activeTurnID == "" {
+						t.activeTurnID = turnID
+					}
+					t.mu.Unlock()
+				} else if id != turnID {
+					if env.Method == "thread/tokenUsage/updated" && usage.gap {
+						usage.reconcile(env.Params)
+					}
+					continue
 				}
-				continue
 			}
 			switch env.Method {
 			case "item/agentMessage/delta":
@@ -1332,9 +1484,8 @@ loop:
 			case "item/tool/call":
 				// Defensive rejection: text-only turns must never execute tools.
 				_ = t.replyToolCall(env.ID, false, "tools_disabled")
-				go func() {
-					_ = t.proc.notify("turn/interrupt", map[string]any{"threadId": t.threadID})
-				}()
+				_ = t.interruptAndDrain(events, turnID, &usage, false)
+				finishTurn(false, true)
 				turnErr = fmt.Errorf("%w: unexpected item/tool/call in text-only turn", ErrCodexIsolationFailed)
 				break loop
 
@@ -1342,10 +1493,13 @@ loop:
 				usage.update(env.Params)
 			case "turn/completed":
 				turnErr = parseTurnCompletedError(env.Params)
+				turnCompleted = true
 				break loop
 			}
 		}
 	}
+
+	finishTurn(turnCompleted, !turnCompleted)
 
 	durationMS := time.Since(startedAt).Milliseconds()
 	counts := usage.delta
@@ -1388,12 +1542,55 @@ loop:
 // opts.EarlyExit returns true after replying to a tool call.
 func (t *Thread) RunToolTurn(ctx context.Context, opts ToolTurnOptions, onTool ToolCallHandler) (ToolTurnResult, error) {
 	t.mu.Lock()
-	if t.closed || !t.proc.alive() {
+	if t.closed || t.proc == nil || !t.proc.alive() {
 		t.mu.Unlock()
 		return ToolTurnResult{}, ErrCodexUnavailable
 	}
+	if opts.RejectDirty && (t.dirty || t.turnActive || t.startingTurn) {
+		t.mu.Unlock()
+		return ToolTurnResult{}, ErrCodexThreadDirty
+	}
+	if t.turnActive || t.startingTurn {
+		t.dirty = true
+		t.mu.Unlock()
+		return ToolTurnResult{}, ErrCodexThreadDirty
+	}
 	usage := turnUsage{baseline: t.prevTotal, gap: t.usageGap}
+	turnSettled := make(chan struct{})
+	turnExited := make(chan struct{})
+	t.startingTurn = true
+	t.interruptRequested = false
+	t.interruptSentFor = ""
+	t.turnSettled = turnSettled
+	t.turnExited = turnExited
 	t.mu.Unlock()
+
+	var finishOnce sync.Once
+	finishTurn := func(settled, markDirty bool) {
+		finishOnce.Do(func() {
+			t.mu.Lock()
+			t.startingTurn = false
+			t.turnActive = false
+			t.activeTurnID = ""
+			t.interruptRequested = false
+			t.interruptSentFor = ""
+			if markDirty {
+				t.dirty = true
+			}
+			if t.turnSettled == turnSettled {
+				t.turnSettled = nil
+			}
+			if t.turnExited == turnExited {
+				t.turnExited = nil
+			}
+			t.mu.Unlock()
+			if settled {
+				close(turnSettled)
+			}
+			close(turnExited)
+		})
+	}
+	defer finishTurn(false, true)
 
 	startedAt := time.Now()
 	events := make(chan rpcEnvelope, turnEventBufferSize)
@@ -1406,7 +1603,6 @@ func (t *Thread) RunToolTurn(ctx context.Context, opts ToolTurnOptions, onTool T
 			select {
 			case events <- env:
 			case <-turnDone:
-			case <-ctx.Done():
 			}
 		},
 	})
@@ -1429,33 +1625,64 @@ func (t *Thread) RunToolTurn(ctx context.Context, opts ToolTurnOptions, onTool T
 	turnResp, err := t.proc.call(ctx, "turn/start", params)
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			_ = t.Interrupt()
+			finishTurn(false, true)
 			return ToolTurnResult{DurationMS: time.Since(startedAt).Milliseconds()}, err
 		}
+		finishTurn(false, true)
 		return ToolTurnResult{DurationMS: time.Since(startedAt).Milliseconds()}, wrapCodexErr(err, t.proc.stderr.String())
 	}
 	if turnResp.Error != nil {
+		finishTurn(false, false)
 		return ToolTurnResult{DurationMS: time.Since(startedAt).Milliseconds()}, wrapCodexErr(turnResp.Error, t.proc.stderr.String())
 	}
 
 	turnID := eventTurnID(turnResp.Result)
+	t.mu.Lock()
+	t.startingTurn = false
+	t.turnActive = true
+	t.activeTurnID = turnID
+	preInterrupted := t.interruptRequested
+	t.mu.Unlock()
+
+	if preInterrupted {
+		settled := t.interruptAndDrain(events, turnID, &usage, false)
+		finishTurn(settled, !settled)
+		retErr := ctx.Err()
+		if retErr == nil {
+			retErr = context.Canceled
+		}
+		return ToolTurnResult{DurationMS: time.Since(startedAt).Milliseconds()}, retErr
+	}
+
 	earlyExit := false
+	turnCompleted := false
 	var turnErr error
 
 loop:
 	for {
 		select {
 		case <-ctx.Done():
-			_ = t.Interrupt()
+			settled := t.interruptAndDrain(events, turnID, &usage, false)
+			finishTurn(settled, !settled)
 			return ToolTurnResult{DurationMS: time.Since(startedAt).Milliseconds()}, ctx.Err()
 		case <-t.proc.done:
+			finishTurn(false, true)
 			return ToolTurnResult{DurationMS: time.Since(startedAt).Milliseconds()}, ErrCodexUnavailable
 		case env := <-events:
-			if id := eventTurnID(env.Params); id != "" && turnID != "" && id != turnID {
-				if env.Method == "thread/tokenUsage/updated" && usage.gap {
-					usage.reconcile(env.Params)
+			if id := eventTurnID(env.Params); id != "" {
+				if turnID == "" {
+					turnID = id
+					t.mu.Lock()
+					if t.turnActive && t.activeTurnID == "" {
+						t.activeTurnID = turnID
+					}
+					t.mu.Unlock()
+				} else if id != turnID {
+					if env.Method == "thread/tokenUsage/updated" && usage.gap {
+						usage.reconcile(env.Params)
+					}
+					continue
 				}
-				continue
 			}
 			switch env.Method {
 			case "item/tool/call":
@@ -1479,14 +1706,7 @@ loop:
 
 				if opts.EarlyExit != nil && opts.EarlyExit(callParams.Tool, respJSON) {
 					earlyExit = true
-					params := map[string]any{"threadId": t.threadID}
-					if turnID != "" {
-						params["turnId"] = turnID
-					}
-					_ = t.proc.notify("turn/interrupt", params)
-					if !usage.seen {
-						usage.drain(ctx, events, turnID)
-					}
+					turnCompleted = t.interruptAndDrain(events, turnID, &usage, true)
 					break loop
 				}
 
@@ -1494,10 +1714,13 @@ loop:
 				usage.update(env.Params)
 			case "turn/completed":
 				turnErr = parseTurnCompletedError(env.Params)
+				turnCompleted = true
 				break loop
 			}
 		}
 	}
+
+	finishTurn(turnCompleted, !turnCompleted)
 
 	durationMS := time.Since(startedAt).Milliseconds()
 	counts := usage.delta
@@ -1534,6 +1757,110 @@ loop:
 		ReasoningTokens:  turnReasoning,
 		DurationMS:       durationMS,
 	}, turnErr
+}
+
+// sendInterruptRequest issues at most one JSON-RPC turn/interrupt request
+// carrying both threadId and turnId (required by codex app-server TurnInterruptParams).
+func (t *Thread) sendInterruptRequest(turnID string) (string, <-chan rpcEnvelope, bool, error) {
+	t.mu.Lock()
+	if t.closed || t.proc == nil || !t.proc.alive() {
+		t.mu.Unlock()
+		return "", nil, false, nil
+	}
+	if turnID == "" {
+		turnID = t.activeTurnID
+	}
+	if turnID == "" {
+		if t.startingTurn {
+			t.interruptRequested = true
+			t.dirty = true
+		}
+		t.mu.Unlock()
+		return "", nil, false, nil
+	}
+	if t.interruptSentFor == turnID {
+		t.mu.Unlock()
+		return "", nil, false, nil
+	}
+	t.interruptSentFor = turnID
+	t.mu.Unlock()
+
+	key, respCh, err := t.proc.startCall("turn/interrupt", map[string]any{
+		"threadId": t.threadID,
+		"turnId":   turnID,
+	})
+	if err != nil {
+		return "", nil, true, err
+	}
+	return key, respCh, true, nil
+}
+
+// interruptAndDrain sends turn/interrupt (if not already sent for turnID) and
+// drains events up to turnSettleGrace waiting for turn/completed. It returns
+// true only when turn/completed for this turn is explicitly observed.
+func (t *Thread) interruptAndDrain(events <-chan rpcEnvelope, turnID string, usage *turnUsage, collectUsage bool) bool {
+	key, respCh, _, sendErr := t.sendInterruptRequest(turnID)
+	if key != "" {
+		defer t.proc.cancelCall(key)
+	}
+	if sendErr != nil {
+		return false
+	}
+
+	timer := time.NewTimer(turnSettleGrace)
+	defer timer.Stop()
+
+	for {
+		select {
+		case <-t.proc.done:
+			return false
+		case <-timer.C:
+			return false
+		case _, ok := <-respCh:
+			respCh = nil
+			if !ok {
+				return false
+			}
+		case env := <-events:
+			if id := eventTurnID(env.Params); id != "" && turnID != "" && id != turnID {
+				if collectUsage && usage != nil && env.Method == "thread/tokenUsage/updated" && usage.gap {
+					usage.reconcile(env.Params)
+				}
+				continue
+			}
+			switch env.Method {
+			case "item/tool/call":
+				_ = t.replyToolCall(env.ID, false, `{"ok":false,"error":"turn_interrupted"}`)
+			case "thread/tokenUsage/updated":
+				if collectUsage && usage != nil {
+					usage.update(env.Params)
+				}
+			case "turn/completed":
+				// Drain any already-buffered usage event for this turn without blocking.
+				if collectUsage && usage != nil && !usage.seen {
+				drainBuffered:
+					for {
+						select {
+						case extra := <-events:
+							if extra.Method != "thread/tokenUsage/updated" {
+								continue
+							}
+							if id := eventTurnID(extra.Params); id != "" && turnID != "" && id != turnID {
+								continue
+							}
+							usage.update(extra.Params)
+							if usage.seen {
+								break drainBuffered
+							}
+						default:
+							break drainBuffered
+						}
+					}
+				}
+				return true
+			}
+		}
+	}
 }
 
 func parseTurnCompletedError(params json.RawMessage) error {
@@ -1579,15 +1906,85 @@ func (t *Thread) replyToolCall(id json.RawMessage, success bool, text string) er
 	})
 }
 
-// Interrupt sends turn/interrupt to the active thread without killing the process.
+// Interrupt sends a turn/interrupt JSON-RPC request carrying threadId and the
+// active turnId, then waits up to turnSettleGrace for the turn to settle.
+// If no turn is active, Interrupt is a no-op. If the turn fails to settle
+// within the grace window, the thread is marked dirty.
 func (t *Thread) Interrupt() error {
-	t.mu.Lock()
-	closed := t.closed
-	t.mu.Unlock()
-	if closed || !t.proc.alive() {
+	if t == nil {
 		return nil
 	}
-	return t.proc.notify("turn/interrupt", map[string]any{"threadId": t.threadID})
+	t.mu.Lock()
+	if t.closed || t.proc == nil || !t.proc.alive() {
+		t.mu.Unlock()
+		return nil
+	}
+	if !t.turnActive && !t.startingTurn {
+		t.mu.Unlock()
+		return nil
+	}
+	turnID := t.activeTurnID
+	settled := t.turnSettled
+	exited := t.turnExited
+	if turnID == "" {
+		t.interruptRequested = true
+		t.dirty = true
+		t.mu.Unlock()
+		return nil
+	}
+	t.mu.Unlock()
+
+	key, respCh, _, sendErr := t.sendInterruptRequest(turnID)
+	if key != "" {
+		defer t.proc.cancelCall(key)
+	}
+	if sendErr != nil {
+		t.markDirty()
+		return sendErr
+	}
+
+	callTimer := time.NewTimer(turnInterruptCallTimeout)
+	defer callTimer.Stop()
+	settleTimer := time.NewTimer(turnSettleGrace)
+	defer settleTimer.Stop()
+
+	var callErr error
+	for {
+		select {
+		case <-settled:
+			return callErr
+		case <-exited:
+			return callErr
+		case <-t.proc.done:
+			t.markDirty()
+			return ErrCodexUnavailable
+		case resp, ok := <-respCh:
+			respCh = nil
+			if !ok {
+				t.markDirty()
+				return ErrCodexUnavailable
+			}
+			if resp.Error != nil {
+				callErr = resp.Error
+			}
+			if settled == nil && exited == nil {
+				return callErr
+			}
+		case <-callTimer.C:
+			if respCh != nil {
+				t.proc.cancelCall(key)
+				key = ""
+				respCh = nil
+			}
+			if settled == nil && exited == nil {
+				t.markDirty()
+				return callErr
+			}
+		case <-settleTimer.C:
+			t.markDirty()
+			return callErr
+		}
+	}
 }
 
 // Close ends this thread reference (leaving the pooled app-server process alive for reuse).
