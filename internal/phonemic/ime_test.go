@@ -3,36 +3,21 @@ package phonemic
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/pion/webrtc/v4"
 	"github.com/ybbapp/mypeless/internal/imepack"
 	"github.com/ybbapp/mypeless/internal/imepack/personal"
+	"github.com/ybbapp/mypeless/internal/stt"
 )
 
-func TestIMEChannel(t *testing.T) {
-	loop := newLoopbackWithKeepalive(t, 25*time.Second)
-	data, err := os.ReadFile("../../testdata/ime/personal-sample.pack")
-	if err != nil {
-		t.Fatal(err)
-	}
-	source := strings.Repeat("ab", 16)
-	revokes := make(chan func(), 1)
-	codes := make(chan string, 1)
-	loop.svc.mu.Lock()
-	loop.svc.ime = &imeProvider{snapshot: func() (string, []byte, personal.Report, error) {
-		return source, data, personal.Report{RecommendedPacks: []imepack.Recommendation{{ID: "tech-ai-dev", Rev: "1", SHA: strings.Repeat("a", 64), Bytes: 500, URL: "https://example.org/dev.pack"}}}, nil
-	}, confirm: func(ctx context.Context, code string, _ personal.Report, revoke func()) bool {
-		codes <- code
-		revokes <- revoke
-		return true
-	}}
-	loop.svc.mu.Unlock()
-	phone := loop.joinPhone(t, "one", "a")
-	phone.wait(t, 1, "a", "")
+func attachIMEClient(phone *controlPhone) (chan imepack.Message, chan []byte) {
 	messages := make(chan imepack.Message, 16)
 	frames := make(chan []byte, 16)
 	phone.control.OnMessage(func(m webrtc.DataChannelMessage) {
@@ -40,31 +25,202 @@ func TestIMEChannel(t *testing.T) {
 			frames <- m.Data
 		} else if msg, ok := imepack.Text(m.Data); ok {
 			messages <- msg
+		} else {
+			var state controlState
+			if json.Unmarshal(m.Data, &state) == nil && state.Type == "control-state" {
+				phone.states <- state
+			}
 		}
 	})
-	request := func(m imepack.Message) imepack.Message {
-		phone.send(t, m.JSON())
-		got := receive(t, loop.ctx, messages)
-		if got.ID != m.ID {
-			t.Fatal(got)
-		}
-		return got
+	return messages, frames
+}
+
+func requestIME(t *testing.T, ctx context.Context, phone *controlPhone, messages <-chan imepack.Message, m imepack.Message) imepack.Message {
+	t.Helper()
+	phone.send(t, m.JSON())
+	got := receive(t, ctx, messages)
+	if got.ID != m.ID {
+		t.Fatalf("unexpected IME reply %+v for request %+v", got, m)
 	}
+	return got
+}
+
+func TestIMEAutoAuthorizeDefault(t *testing.T) {
+	svc := NewService()
+	defer svc.Close()
+	svc.EnableIME(t.TempDir(), func() stt.VocabularySnapshot { return stt.VocabularySnapshot{} })
+	svc.mu.Lock()
+	if svc.ime == nil || svc.ime.confirm != nil {
+		svc.mu.Unlock()
+		t.Fatalf("EnableIME should install silent auto-authorization provider, got %+v", svc.ime)
+	}
+	svc.mu.Unlock()
+
+	loop := newLoopbackWithKeepalive(t, 25*time.Second)
+	data, err := os.ReadFile("../../testdata/ime/personal-sample.pack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := strings.Repeat("ab", 16)
+	loop.svc.mu.Lock()
+	loop.svc.ime = &imeProvider{snapshot: func() (string, []byte, personal.Report, error) {
+		return source, data, personal.Report{RecommendedPacks: []imepack.Recommendation{{ID: "tech-ai-dev", Rev: "1", SHA: strings.Repeat("a", 64), Bytes: 500, URL: "https://example.org/dev.pack"}}}, nil
+	}}
+	loop.svc.mu.Unlock()
+
+	phone := loop.joinPhone(t, "one", "a")
+	phone.wait(t, 1, "a", "")
+	messages, frames := attachIMEClient(phone)
+
 	get := imepack.Message{Type: "ime-get", ID: 1, Source: source, Base: 1, Rev: "1"}
-	if request(get).Code != "denied" {
-		t.Fatal("unapproved")
+	if got := requestIME(t, loop.ctx, phone, messages, get); got.Code != "denied" {
+		t.Fatalf("expected ime-get before ime-meta to be denied, got %+v", got)
 	}
-	info := request(imepack.Message{Type: "ime-meta", ID: 2, Format: 1, Base: 1})
-	if len(info.RecommendedPacks) != 1 || info.RecommendedPacks[0].ID != "tech-ai-dev" || info.Type != "ime-info" || info.Bytes != len(data) || receive(t, loop.ctx, codes) != imepack.Code(phone.pc.RemoteDescription().SDP, phone.pc.LocalDescription().SDP) {
-		t.Fatal(info)
+	info := requestIME(t, loop.ctx, phone, messages, imepack.Message{Type: "ime-meta", ID: 2, Format: 1, Base: 1})
+	if len(info.RecommendedPacks) != 1 || info.RecommendedPacks[0].ID != "tech-ai-dev" || info.Type != "ime-info" || info.Source != source || info.Bytes != len(data) {
+		t.Fatalf("unexpected ime-info: %+v", info)
 	}
 	get.ID = 3
-	if request(get).Code != "stale" {
-		t.Fatal("stale")
+	if got := requestIME(t, loop.ctx, phone, messages, get); got.Code != "stale" {
+		t.Fatalf("expected stale on mismatched SHA, got %+v", got)
 	}
 	get.ID = 4
 	get.SHA = info.SHA
-	if request(get).Type != "ime-end" {
+	if got := requestIME(t, loop.ctx, phone, messages, get); got.Type != "ime-end" {
+		t.Fatalf("expected ime-end, got %+v", got)
+	}
+	b, ok := imepack.AppendFrame(nil, receive(t, loop.ctx, frames), 4, len(data))
+	if !ok || !bytes.Equal(b, data) {
+		t.Fatal("downloaded pack bytes mismatch")
+	}
+	if got := requestIME(t, loop.ctx, phone, messages, imepack.Message{Type: "ime-counts", ID: 5}); got.Code != "unsupported" {
+		t.Fatalf("expected unsupported, got %+v", got)
+	}
+}
+
+func TestIMEUnauthorizedAndBlockedDenied(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "devices.json")
+	loop := newLoopbackWithKeepalive(t, 25*time.Second, WithDeviceStore(storePath))
+	data, err := os.ReadFile("../../testdata/ime/personal-sample.pack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := strings.Repeat("ab", 16)
+	loop.svc.mu.Lock()
+	loop.svc.ime = &imeProvider{snapshot: func() (string, []byte, personal.Report, error) {
+		return source, data, personal.Report{}, nil
+	}}
+	loop.svc.mu.Unlock()
+
+	controller := loop.joinPhone(t, "one", "phone-a")
+	controller.wait(t, 1, "phone-a", "")
+	observer := loop.joinPhone(t, "two", "phone-b")
+	observer.wait(t, 2, "phone-a", "")
+
+	ctrlMsgs, _ := attachIMEClient(controller)
+	obsMsgs, _ := attachIMEClient(observer)
+
+	// Non-controller device must be denied even with confirm == nil.
+	if got := requestIME(t, loop.ctx, observer, obsMsgs, imepack.Message{Type: "ime-meta", ID: 1, Format: 1, Base: 1}); got.Code != "denied" {
+		t.Fatalf("non-controller should be denied, got %+v", got)
+	}
+
+	// Authorized controller succeeds silently.
+	info := requestIME(t, loop.ctx, controller, ctrlMsgs, imepack.Message{Type: "ime-meta", ID: 1, Format: 1, Base: 1})
+	if info.Type != "ime-info" || info.Source != source {
+		t.Fatalf("expected controller ime-info, got %+v", info)
+	}
+
+	// A blocked device must be denied on both ime-meta and ime-get.
+	loop.svc.mu.Lock()
+	dev := loop.svc.access.find("phone-a")
+	if dev == nil {
+		loop.svc.mu.Unlock()
+		t.Fatal("missing controller device record")
+	}
+	blocked := *dev
+	blocked.Status = Blocked
+	if err := loop.svc.access.save(blocked); err != nil {
+		loop.svc.mu.Unlock()
+		t.Fatal(err)
+	}
+	loop.svc.mu.Unlock()
+
+	if got := requestIME(t, loop.ctx, controller, ctrlMsgs, imepack.Message{Type: "ime-meta", ID: 2, Format: 1, Base: 1}); got.Code != "denied" {
+		t.Fatalf("blocked device ime-meta should be denied, got %+v", got)
+	}
+	if got := requestIME(t, loop.ctx, controller, ctrlMsgs, imepack.Message{Type: "ime-get", ID: 3, Source: source, Base: 1, Rev: info.Rev, SHA: info.SHA}); got.Code != "denied" {
+		t.Fatalf("blocked device ime-get should be denied, got %+v", got)
+	}
+
+	// Removing an approved active controller kicks and detaches it while handing control to the remaining peer.
+	loop.svc.mu.Lock()
+	approved := blocked
+	approved.Status = Approved
+	if err := loop.svc.access.save(approved); err != nil {
+		loop.svc.mu.Unlock()
+		t.Fatal(err)
+	}
+	loop.svc.mu.Unlock()
+
+	if err := loop.svc.RemoveDevice("phone-a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := loop.readSignalType(t, "access"); got.Action != "kicked" {
+		t.Fatalf("expected kicked access signal on RemoveDevice, got %+v", got)
+	}
+	observer.wait(t, 1, "phone-b", "")
+	// Now that phone-b is the active paired controller, it auto-authorizes silently.
+	if infoB := requestIME(t, loop.ctx, observer, obsMsgs, imepack.Message{Type: "ime-meta", ID: 2, Format: 1, Base: 1}); infoB.Type != "ime-info" || infoB.Source != source {
+		t.Fatalf("expected promoted controller to auto-authorize, got %+v", infoB)
+	}
+}
+
+func TestIMEChannelConfirmHook(t *testing.T) {
+	loop := newLoopbackWithKeepalive(t, 25*time.Second)
+	data, err := os.ReadFile("../../testdata/ime/personal-sample.pack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := strings.Repeat("ab", 16)
+	revokes := make(chan func(), 1)
+	codes := make(chan string, 2)
+	var allow atomic.Bool
+	loop.svc.mu.Lock()
+	loop.svc.ime = &imeProvider{snapshot: func() (string, []byte, personal.Report, error) {
+		return source, data, personal.Report{RecommendedPacks: []imepack.Recommendation{{ID: "tech-ai-dev", Rev: "1", SHA: strings.Repeat("a", 64), Bytes: 500, URL: "https://example.org/dev.pack"}}}, nil
+	}, confirm: func(ctx context.Context, code string, _ personal.Report, revoke func()) bool {
+		codes <- code
+		if !allow.Load() {
+			return false
+		}
+		revokes <- revoke
+		return true
+	}}
+	loop.svc.mu.Unlock()
+	phone := loop.joinPhone(t, "one", "a")
+	phone.wait(t, 1, "a", "")
+	messages, frames := attachIMEClient(phone)
+
+	if got := requestIME(t, loop.ctx, phone, messages, imepack.Message{Type: "ime-meta", ID: 1, Format: 1, Base: 1}); got.Code != "denied" {
+		t.Fatalf("expected denied when confirm hook rejects, got %+v", got)
+	}
+	if receive(t, loop.ctx, codes) != imepack.Code(phone.pc.RemoteDescription().SDP, phone.pc.LocalDescription().SDP) {
+		t.Fatal("verification code mismatch on reject")
+	}
+	get := imepack.Message{Type: "ime-get", ID: 2, Source: source, Base: 1, Rev: "1"}
+	if got := requestIME(t, loop.ctx, phone, messages, get); got.Code != "denied" {
+		t.Fatalf("expected denied after rejected confirm, got %+v", got)
+	}
+
+	allow.Store(true)
+	info := requestIME(t, loop.ctx, phone, messages, imepack.Message{Type: "ime-meta", ID: 3, Format: 1, Base: 1})
+	if len(info.RecommendedPacks) != 1 || info.RecommendedPacks[0].ID != "tech-ai-dev" || info.Type != "ime-info" || info.Bytes != len(data) || receive(t, loop.ctx, codes) != imepack.Code(phone.pc.RemoteDescription().SDP, phone.pc.LocalDescription().SDP) {
+		t.Fatal(info)
+	}
+	get.ID = 4
+	get.SHA = info.SHA
+	if requestIME(t, loop.ctx, phone, messages, get).Type != "ime-end" {
 		t.Fatal("end")
 	}
 	b, ok := imepack.AppendFrame(nil, receive(t, loop.ctx, frames), 4, len(data))
@@ -76,11 +232,8 @@ func TestIMEChannel(t *testing.T) {
 		t.Fatal(msg)
 	}
 	get.ID = 5
-	if request(get).Code != "denied" {
+	if requestIME(t, loop.ctx, phone, messages, get).Code != "denied" {
 		t.Fatal("revoked")
-	}
-	if request(imepack.Message{Type: "ime-counts", ID: 6}).Code != "unsupported" {
-		t.Fatal("feedback")
 	}
 }
 

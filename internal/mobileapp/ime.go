@@ -345,17 +345,17 @@ func settingsCard(th remoteTheme, content func()) {
 func imePackStatusMessage(status string) (text, tone string) {
 	switch status {
 	case "synced":
-		return "个人词库已同步", "success"
-	case "waiting":
-		return "请在电脑上核对校验码并授权", "pending"
+		return "已同步电脑个人词库", "success"
+	case "syncing", "waiting":
+		return "正在同步个人词库…", "pending"
 	case "denied":
-		return "电脑未授权本次词库共享", "warning"
+		return "请升级电脑端后重试", "warning"
 	case "update":
 		return "请更新应用以匹配词库版本", "warning"
 	case "unavailable":
 		return "电脑端词库暂不可用，请检查注音表", "danger"
 	case "failed":
-		return "个人词库同步失败，请重试", "danger"
+		return "同步失败，请稍后重试", "danger"
 	default:
 		return status, "muted"
 	}
@@ -470,26 +470,16 @@ func (remote *app) imeSettings() {
 	// Card 2: 个人拼音词库
 	settingsCard(th, func() {
 		ui.Text("个人拼音词库").Style(s.FontSize(16), s.FontWeight(s.Bold), s.TextColor(th.Text))
-		ui.Text("从已连接的电脑同步常用词到系统键盘，仅保存在本机。").Style(s.FontSize(13), s.TextColor(th.TextMuted), s.LineHeight(1.4))
-		if remote.peer != nil && remote.peer.pack != nil && remote.peer.pack.code != "" && remote.hasControl() {
-			ui.Row().Style(
-				s.Width(s.Fill), s.Padding(10, 12), s.Gap(8),
-				s.Background(ctrlBg), s.BorderWidth(1), s.BorderColor(th.BorderSubtle),
-				s.Radius(radiusControl), s.Align(s.Center), s.Justify(s.SpaceBetween), s.NoShrink(true),
-			).Children(func() {
-				ui.Text("词库校验码").Style(s.FontSize(13), s.TextColor(th.TextMuted))
-				ui.Text(remote.peer.pack.code).Style(s.FontSize(14), s.FontWeight(s.Bold), s.TextColor(th.Text))
-			})
-			ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center), s.NoShrink(true)).Children(func() {
-				button("核对并同步电脑词库", func() { remote.packRefresh(true) }).Style(
+		ui.Text("连接电脑后自动同步个人常用词到系统键盘，仅保存在本机。").Style(s.FontSize(13), s.TextColor(th.TextMuted), s.LineHeight(1.4))
+		ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+			if remote.peer != nil && remote.peer.pack != nil && remote.hasControl() {
+				button("立即同步", func() { remote.packRefresh(true) }).Style(
 					s.Height(40), s.NoShrink(true), s.Radius(radiusControl), s.FontSize(13.5),
 					s.Background(th.AccentSoft), s.BorderColor(th.Accent.Alpha(0.32)), s.TextColor(th.AccentText),
 				)
-			})
-		}
-		ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+			}
 			button("清除个人词库", func() { remote.packJob(packJob{op: "remove"}) }).Style(
-				s.Height(38), s.NoShrink(true), s.Radius(radiusControl), s.FontSize(13.5),
+				s.Height(40), s.NoShrink(true), s.Radius(radiusControl), s.FontSize(13.5),
 				s.Background(ctrlBg), s.BorderColor(th.BorderSubtle), s.TextColor(th.DangerText),
 			)
 		})

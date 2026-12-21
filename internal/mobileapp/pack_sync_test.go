@@ -15,6 +15,127 @@ import (
 	"github.com/ybbapp/mypeless/internal/imepack"
 )
 
+func TestAutoSyncOnConnectAndIncrementalUpdate(t *testing.T) {
+	data1, err := os.ReadFile("../../testdata/ime/personal-sample.pack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pack1, err := imepack.Parse(data1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data2, err := imepack.Encode(true, 2, pack1.Words)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := strings.Repeat("ab", 16)
+	sha1 := hex.EncodeToString(data1[64:96])
+	sha2 := hex.EncodeToString(data2[64:96])
+
+	state := packState{Epoch: "0", Rev: "0"}
+	var stored packBinding
+	var status string
+	var writes []map[string]any
+	h := packSync{
+		save:   func(b packBinding) error { stored = b; return nil },
+		status: func(s string) { status = s },
+		call: func(_ context.Context, method string, in, out any) error {
+			args := in.(map[string]any)
+			switch method {
+			case "imePackState":
+				*out.(*packState) = state
+			case "applyIMEPack":
+				writes = append(writes, args)
+				switch args["op"] {
+				case "select":
+					state = packState{Source: args["source"].(string), Epoch: args["epoch"].(string), Rev: "0"}
+				case "install":
+					state.Base = 1
+					state.Rev = args["rev"].(string)
+					state.SHA = args["sha"].(string)
+				case "remove":
+					state = packState{Epoch: args["epoch"].(string), Rev: "0"}
+				default:
+					t.Fatal(args)
+				}
+			default:
+				t.Fatal(method)
+			}
+			return nil
+		},
+	}
+
+	var sent imepack.Message
+	send := func(s string) error { return json.Unmarshal([]byte(s), &sent) }
+	deliver := func(p *packLink, m imepack.Message) { m.ID = h.id; h.handle(packJob{peer: p, msg: m}) }
+	frame := func(p *packLink, id uint32, data []byte) {
+		j, ok := packMessage(imepack.Frame(id, 0, data), false)
+		if !ok {
+			t.Fatal("frame")
+		}
+		j.peer = p
+		h.handle(j)
+	}
+
+	// First connection with no prior binding and no verification code auto-syncs silently.
+	firstPeer := &packLink{link: "A", send: send}
+	h.handle(packJob{op: "refresh", peer: firstPeer})
+	if sent.Type != "ime-meta" || sent.ID != 1 || status != "syncing" {
+		t.Fatalf("expected auto ime-meta on first connect: sent=%+v status=%q", sent, status)
+	}
+	info1 := imepack.Message{Type: "ime-info", Source: source, Rev: "1", Base: 1, Format: 1, SHA: sha1, Bytes: len(data1)}
+	deliver(firstPeer, info1)
+	if sent.Type != "ime-get" || sent.ID != 2 || stored.Link != "A" || stored.Source != source || stored.Epoch != 1 {
+		t.Fatalf("expected auto select + ime-get: sent=%+v stored=%+v", sent, stored)
+	}
+	frame(firstPeer, h.id, data1)
+	deliver(firstPeer, imepack.Message{Type: "ime-end", Bytes: len(data1), SHA: sha1})
+	if status != "synced" || state.Rev != "1" || len(writes) != 2 {
+		t.Fatalf("expected installed rev 1: status=%q state=%+v writes=%d", status, state, len(writes))
+	}
+
+	// Reconnect with same revision skips download.
+	reconnected := &packLink{link: "A", send: send}
+	h.handle(packJob{op: "disconnect", peer: firstPeer})
+	h.handle(packJob{op: "refresh", peer: reconnected})
+	deliver(reconnected, info1)
+	if status != "synced" || len(writes) != 2 {
+		t.Fatalf("same revision should not rewrite pack: status=%q writes=%d", status, len(writes))
+	}
+
+	// Desktop revision bump pulls only the new pack without re-selecting.
+	h.handle(packJob{op: "refresh", peer: reconnected})
+	info2 := imepack.Message{Type: "ime-info", Source: source, Rev: "2", Base: 1, Format: 1, SHA: sha2, Bytes: len(data2)}
+	deliver(reconnected, info2)
+	if sent.Type != "ime-get" || sent.Rev != "2" || len(writes) != 2 {
+		t.Fatalf("expected direct ime-get for rev 2: sent=%+v writes=%d", sent, len(writes))
+	}
+	frame(reconnected, h.id, data2)
+	deliver(reconnected, imepack.Message{Type: "ime-end", Bytes: len(data2), SHA: sha2})
+	if status != "synced" || state.Rev != "2" || len(writes) != 3 {
+		t.Fatalf("expected rev 2 installed: status=%q state=%+v writes=%d", status, state, len(writes))
+	}
+
+	// Manual clear removes local pack and suppresses auto-refresh for the current peer
+	// until manual Sync Now or a fresh reconnection.
+	h.handle(packJob{op: "remove"})
+	if stored.Link != "" || state.Source != "" || status != "" {
+		t.Fatalf("expected cleared binding: stored=%+v state=%+v status=%q", stored, state, status)
+	}
+	h.handle(packJob{op: "refresh", peer: reconnected})
+	if h.id != 0 {
+		t.Fatal("auto-refresh should not immediately undo manual clear on the same peer")
+	}
+	h.handle(packJob{op: "select", peer: reconnected})
+	if h.id == 0 || status != "syncing" {
+		t.Fatalf("manual Sync Now should re-sync after clear: id=%d status=%q", h.id, status)
+	}
+	deliver(reconnected, imepack.Message{Type: "ime-error", Code: "denied"})
+	if status != "denied" || h.id != 0 {
+		t.Fatalf("legacy desktop denied should surface denied status: status=%q id=%d", status, h.id)
+	}
+}
+
 func TestNativePackContract(t *testing.T) {
 	data, e := os.ReadFile("../../testdata/ime/personal-sample.pack")
 	if e != nil {

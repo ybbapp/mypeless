@@ -45,6 +45,7 @@ type packSync struct {
 	binding           packBinding
 	installed         packState
 	peer              *packLink
+	suppressed        *packLink
 	id                uint32
 	info              imepack.Message
 	data              []byte
@@ -130,6 +131,7 @@ func (h *packSync) stop(status string) {
 }
 
 func (h *packSync) remove() {
+	h.suppressed = h.peer
 	h.stop("")
 	source := h.binding.Source
 	if h.installed.Source != "" {
@@ -155,15 +157,20 @@ func (h *packSync) request(msg imepack.Message) {
 }
 
 func (h *packSync) meta() {
-	h.stop("waiting")
+	h.stop("syncing")
 	h.request(imepack.Message{Type: "ime-meta", Base: 1, Format: 1})
 }
 
 func (h *packSync) start(peer *packLink, explicit bool) {
-	if peer == nil || peer.code == "" || peer.link == "" {
+	if peer == nil || peer.link == "" {
 		return
 	}
-	if (h.id != 0 && h.peer == peer) || (!explicit && (h.binding.Link != peer.link || h.id != 0)) {
+	if explicit {
+		h.suppressed = nil
+	} else if h.suppressed == peer {
+		return
+	}
+	if (h.id != 0 && h.peer == peer) || (!explicit && ((h.binding.Link != "" && h.binding.Link != peer.link) || h.id != 0)) {
 		return
 	}
 	h.peer = peer
@@ -191,7 +198,8 @@ func (h *packSync) accept(m imepack.Message) {
 	}
 	bound := h.binding.Link == h.peer.link && h.binding.Source == m.Source && h.installed.Source == m.Source && h.installed.Epoch == decimal(h.binding.Epoch)
 	if !bound {
-		if !h.explicit || !h.change("select", h.peer.link, m.Source) {
+		autoBind := h.binding.Link == "" || h.binding.Link == h.peer.link
+		if (!h.explicit && !autoBind) || !h.change("select", h.peer.link, m.Source) {
 			h.stop("failed")
 			return
 		}
@@ -254,6 +262,9 @@ func (h *packSync) handle(j packJob) {
 		if j.peer == h.peer {
 			h.peer = nil
 			h.stop("")
+		}
+		if j.peer == h.suppressed {
+			h.suppressed = nil
 		}
 		return
 	}

@@ -114,6 +114,15 @@ func (r *imeRequest) authorize(source string, report personal.Report) bool {
 	if r.allowed(source) {
 		return true
 	}
+	if r.provider.confirm == nil {
+		r.s.mu.Lock()
+		defer r.s.mu.Unlock()
+		if !r.activeLocked() {
+			return false
+		}
+		r.p.ime.source = source
+		return true
+	}
 	local, remote := r.p.pc.LocalDescription(), r.p.pc.RemoteDescription()
 	if local == nil || remote == nil {
 		return false
