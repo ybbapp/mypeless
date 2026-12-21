@@ -16,6 +16,9 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private var practice = false
     private var backgrounded = false
     private var posture = ""
+    private var lastPitchDeg: Double?
+    private var lastFaceDown = false
+    private var lastSideways = false
     private var accelGravity = (x: 0.0, y: 0.0, z: 0.0)
     private var accelGravityInit = false
     private var lastCallReady: Bool?
@@ -147,27 +150,46 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         motion.stopDeviceMotionUpdates()
         motion.stopAccelerometerUpdates()
         posture = ""
+        lastPitchDeg = nil
+        lastFaceDown = false
+        lastSideways = false
         accelGravityInit = false
     }
 
     // CoreMotion gravity points downward toward Earth (in units of g):
+    //   pitchDeg   : top-edge elevation angle above horizon (-90..+90)
+    //                0° = flat on desk, +90° = vertical portrait, -90° = upside down
     //   faceDown   : screen faces ground / desk        -> g.z >  0.80
     //   upsideDown : top edge faces ground / pocket    -> g.y >  0.68
-    //   flat       : desk or resting in hand (0°–44°)  -> g.z < -0.70 && g.y > -0.70
-    //   raised     : held up to mouth/chin (48°–118°)  -> g.y <= -0.74, g.z in [-0.70, 0.48], |g.x| <= 0.62
-    //                with hysteresis (down to ~38°) while already raised so natural hand jitter never cuts off speech
-    //   upright    : other upright angles (e.g. steep landscape)
-    private func classifyGravity(x: Double, y: Double, z: Double) -> String {
-        if z > 0.80 { return "faceDown" }
-        if y > 0.68 { return "upsideDown" }
-        if posture == "raised" {
-            if y <= -0.61 && z >= -0.80 && z <= 0.56 && abs(x) <= 0.70 { return "raised" }
-            if z < -0.75 && y > -0.62 { return "flat" }
-            return "upright"
+    //   flat       : desk or low resting hold (<= 38°) -> pitchDeg <= 38 && g.z < -0.65
+    //   raised     : held up to mouth/chin (>= 48°)    -> pitchDeg >= 48, g.z <= 0.50, |g.x| <= 0.65
+    //                with tight hysteresis (>= 42°) so natural lowering exits raised promptly
+    //   upright    : intermediate viewing/oblique angles or sideways landscape
+    private func classifyGravity(x: Double, y: Double, z: Double) -> (posture: String, pitchDeg: Double, faceDown: Bool, sideways: Bool) {
+        let pitchDeg = atan2(-y, hypot(x, z)) * 180.0 / .pi
+        let faceDown = z > 0.80
+        let sideways = abs(x) > (posture == "raised" ? 0.68 : 0.65)
+        let nextPosture: String
+        if faceDown {
+            nextPosture = "faceDown"
+        } else if y > 0.68 {
+            nextPosture = "upsideDown"
+        } else if posture == "raised" {
+            if pitchDeg >= 42.0 && z <= 0.56 && !sideways {
+                nextPosture = "raised"
+            } else if pitchDeg <= 38.0 && z < -0.65 {
+                nextPosture = "flat"
+            } else {
+                nextPosture = "upright"
+            }
+        } else if pitchDeg <= 38.0 && z < -0.65 {
+            nextPosture = "flat"
+        } else if pitchDeg >= 48.0 && z <= 0.50 && !sideways {
+            nextPosture = "raised"
+        } else {
+            nextPosture = "upright"
         }
-        if z < -0.70 && y > -0.70 { return "flat" }
-        if y <= -0.74 && z >= -0.70 && z <= 0.48 && abs(x) <= 0.62 { return "raised" }
-        return "upright"
+        return (nextPosture, pitchDeg, faceDown, sideways)
     }
 
     private func syncProximityMonitoring() {
@@ -200,7 +222,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                     motion.startDeviceMotionUpdates(to: .main) { [weak self] sample, _ in
                         guard let self, self.monitoringHandset, self.handsetEpoch == epoch,
                               let g = sample?.gravity else { return }
-                        self.sendPosture(self.classifyGravity(x: g.x, y: g.y, z: g.z))
+                        let classified = self.classifyGravity(x: g.x, y: g.y, z: g.z)
+                        self.sendPosture(classified.posture, pitchDeg: classified.pitchDeg, faceDown: classified.faceDown, sideways: classified.sideways)
                     }
                 }
             } else if !motion.isAccelerometerActive {
@@ -225,7 +248,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                     let gz = self.accelGravity.z
                     let norm = (gx * gx + gy * gy + gz * gz).squareRoot()
                     guard norm > 0.2 else { return }
-                    self.sendPosture(self.classifyGravity(x: gx / norm, y: gy / norm, z: gz / norm))
+                    let classified = self.classifyGravity(x: gx / norm, y: gy / norm, z: gz / norm)
+                    self.sendPosture(classified.posture, pitchDeg: classified.pitchDeg, faceDown: classified.faceDown, sideways: classified.sideways)
                 }
             }
         } else {
@@ -239,10 +263,34 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         }
     }
 
-    private func sendPosture(_ value: String) {
-        guard value != posture else { return }
+    private func sendPosture(_ value: String, pitchDeg: Double? = nil, faceDown: Bool = false, sideways: Bool = false) {
+        let roundedPitch = pitchDeg.map { ($0 * 10.0).rounded() / 10.0 }
+        let postureChanged = value != posture || faceDown != lastFaceDown || sideways != lastSideways
+        let pitchChanged: Bool
+        if let roundedPitch {
+            if let lastPitchDeg {
+                pitchChanged = abs(roundedPitch - lastPitchDeg) >= 2.0
+            } else {
+                pitchChanged = true
+            }
+        } else {
+            pitchChanged = lastPitchDeg != nil
+        }
+        guard postureChanged || pitchChanged else { return }
         posture = value
-        PluginHost.emit("remoteinput", "posture", ["epoch": handsetEpoch, "posture": value])
+        lastFaceDown = faceDown
+        lastSideways = sideways
+        lastPitchDeg = roundedPitch
+        var payload: [String: Any] = [
+            "epoch": handsetEpoch,
+            "posture": value,
+            "faceDown": faceDown,
+            "sideways": sideways,
+        ]
+        if let roundedPitch {
+            payload["pitchDeg"] = roundedPitch
+        }
+        PluginHost.emit("remoteinput", "posture", payload)
     }
 
     @objc private func proximityChanged() {

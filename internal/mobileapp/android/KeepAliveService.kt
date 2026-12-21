@@ -16,7 +16,11 @@ import android.hardware.SensorManager
 import android.os.Build
 import android.os.PowerManager
 import org.json.JSONObject
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 class KeepAliveService : Service() {
@@ -136,6 +140,9 @@ internal class HandsetSensors private constructor(
     private var proximityAvailable = false
     private var raiseAvailable = false
     private var posture = ""
+    private var lastPitchDeg: Double? = null
+    private var lastFaceDown = false
+    private var lastSideways = false
     private val gravity = FloatArray(3)
     private var gravityInit = false
 
@@ -175,10 +182,33 @@ internal class HandsetSensors private constructor(
         screenLock = null
     }
 
-    private fun reportPosture(value: String) {
-        if (posture == value) return
+    private fun reportPosture(
+        value: String,
+        pitchDeg: Double? = null,
+        faceDown: Boolean = false,
+        sideways: Boolean = false,
+    ) {
+        val roundedPitch = pitchDeg?.let { (it * 10.0).roundToInt() / 10.0 }
+        val postureChanged = value != posture || faceDown != lastFaceDown || sideways != lastSideways
+        val pitchChanged = if (roundedPitch != null) {
+            val prev = lastPitchDeg
+            prev == null || abs(roundedPitch - prev) >= 2.0
+        } else {
+            lastPitchDeg != null
+        }
+        if (!postureChanged && !pitchChanged) return
         posture = value
-        emit("posture", JSONObject().put("posture", value))
+        lastFaceDown = faceDown
+        lastSideways = sideways
+        lastPitchDeg = roundedPitch
+        val data = JSONObject()
+            .put("posture", value)
+            .put("faceDown", faceDown)
+            .put("sideways", sideways)
+        if (roundedPitch != null) {
+            data.put("pitchDeg", roundedPitch)
+        }
+        emit("posture", data)
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
@@ -207,27 +237,30 @@ internal class HandsetSensors private constructor(
                 val gx = gravity[0] / norm
                 val gy = gravity[1] / norm
                 val gz = gravity[2] / norm
+                val pitchDeg = atan2(gy.toDouble(), hypot(gx.toDouble(), gz.toDouble())) * 180.0 / PI
+                val faceDown = gz < -0.80f
+                val sideways = abs(gx) > if (posture == "raised") 0.68f else 0.65f
                 // Android accelerometer measures upward reaction force:
+                //   pitchDeg   : top-edge elevation angle above horizon (-90..+90)
                 //   faceDown   : screen faces ground / desk        -> gz < -0.80
                 //   upsideDown : top edge faces ground / pocket    -> gy < -0.68
-                //   flat       : desk or resting in hand (0°–44°)  -> gz > 0.70 && gy < 0.70
-                //   raised     : held up to mouth/chin (48°–118°)  -> gy >= 0.74, gz in [-0.48, 0.70], |gx| <= 0.62
-                //                with hysteresis (down to ~38°) while already raised
-                //   upright    : other upright angles
-                reportPosture(
-                    when {
-                        gz < -0.80f -> "faceDown"
-                        gy < -0.68f -> "upsideDown"
-                        posture == "raised" -> when {
-                            gy >= 0.61f && gz in -0.56f..0.80f && abs(gx) <= 0.70f -> "raised"
-                            gz > 0.75f && gy < 0.62f -> "flat"
-                            else -> "upright"
-                        }
-                        gz > 0.70f && gy < 0.70f -> "flat"
-                        gy >= 0.74f && gz in -0.48f..0.70f && abs(gx) <= 0.62f -> "raised"
+                //   flat       : desk or low resting hold (<= 38°) -> pitchDeg <= 38 && gz > 0.65
+                //   raised     : held up to mouth/chin (>= 48°)    -> pitchDeg >= 48, gz >= -0.50, |gx| <= 0.65
+                //                with tight hysteresis (>= 42°) so natural lowering exits raised promptly
+                //   upright    : intermediate viewing/oblique angles or sideways landscape
+                val nextPosture = when {
+                    faceDown -> "faceDown"
+                    gy < -0.68f -> "upsideDown"
+                    posture == "raised" -> when {
+                        pitchDeg >= 42.0 && gz >= -0.56f && !sideways -> "raised"
+                        pitchDeg <= 38.0 && gz > 0.65f -> "flat"
                         else -> "upright"
                     }
-                )
+                    pitchDeg <= 38.0 && gz > 0.65f -> "flat"
+                    pitchDeg >= 48.0 && gz >= -0.50f && !sideways -> "raised"
+                    else -> "upright"
+                }
+                reportPosture(nextPosture, pitchDeg, faceDown, sideways)
             }
         }
     }
