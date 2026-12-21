@@ -50,7 +50,9 @@ class RemoteInput : MyGoPlugin {
 
     private val packQueue = Executors.newSingleThreadExecutor()
     private val domainSyncQueue = Executors.newSingleThreadExecutor()
+    private val lexiconQueue = Executors.newSingleThreadExecutor()
     private val packs by lazy { IMEPackStore(File(PluginHost.context.noBackupFilesDir, "ime"), Os::rename) }
+    private val userLexicon by lazy { UserLexiconStore(PluginHost.context.noBackupFilesDir) }
     private val lanBrowser by lazy { LANBrowser(PluginHost.context) }
 
     private fun applyIMEPack(args: JSONObject) {
@@ -263,6 +265,44 @@ class RemoteInput : MyGoPlugin {
                     try {
                         if (method == "applyIMEPack") applyIMEPack(args)
                         reply.success(imePackState())
+                    } catch (_: Exception) {
+                        reply.failure(PluginFailure(method))
+                    }
+                }
+                "imeLearnPending" -> return lexiconQueue.execute {
+                    try {
+                        val limit = args.optInt("limit", 16).coerceIn(0, 16)
+                        val entries = userLexicon.pendingSyncEntries(limit)
+                        val arr = JSONArray()
+                        for (entry in entries) {
+                            val obj = JSONObject()
+                                .put("text", entry.text)
+                                .put("count", entry.count)
+                                .put("lastUsedAt", entry.lastUsedAt)
+                            if (!entry.pinyin.isNullOrEmpty()) {
+                                obj.put("pinyin", entry.pinyin)
+                            }
+                            arr.put(obj)
+                        }
+                        reply.success(JSONObject().put("entries", arr))
+                    } catch (_: Exception) {
+                        reply.failure(PluginFailure(method))
+                    }
+                }
+                "imeLearnMark" -> return lexiconQueue.execute {
+                    try {
+                        val arr = args.getJSONArray("entries")
+                        val entries = ArrayList<UserLexiconStore.SyncEntry>(arr.length())
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.getJSONObject(i)
+                            val text = obj.getString("text")
+                            val pinyin = obj.optString("pinyin", "").ifEmpty { null }
+                            val count = obj.getInt("count")
+                            val lastUsedAt = obj.getLong("lastUsedAt")
+                            entries.add(UserLexiconStore.SyncEntry(text, pinyin, count, lastUsedAt))
+                        }
+                        userLexicon.markSynced(entries)
+                        reply.success(null)
                     } catch (_: Exception) {
                         reply.failure(PluginFailure(method))
                     }

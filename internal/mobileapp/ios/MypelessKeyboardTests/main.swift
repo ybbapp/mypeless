@@ -1,5 +1,5 @@
 // From internal/mobileapp/ios on macOS:
-// swiftc -O -warnings-as-errors MPYFile.swift AssocPack.swift IMEPackStore.swift MypelessKeyboard/Pinyin*.swift MypelessKeyboard/InputFieldProfile.swift MypelessKeyboard/ClipboardLinkExtractor.swift MypelessKeyboard/SupplementaryLexicon.swift MypelessKeyboard/KeyboardLayoutSpec.swift MypelessKeyboardTests/main.swift -o /tmp/mpy-tests && /tmp/mpy-tests
+// swiftc -O -warnings-as-errors MPYFile.swift AssocPack.swift IMEPackStore.swift UserLexiconStore.swift MypelessKeyboard/Pinyin*.swift MypelessKeyboard/InputFieldProfile.swift MypelessKeyboard/ClipboardLinkExtractor.swift MypelessKeyboard/SupplementaryLexicon.swift MypelessKeyboard/KeyboardLayoutSpec.swift MypelessKeyboardTests/main.swift -o /tmp/mpy-tests && /tmp/mpy-tests
 import Foundation
 import CryptoKit
 
@@ -1913,3 +1913,130 @@ do {
     }
 }
 print("Multi-syllable sentence typo tolerance tests passed")
+
+// MARK: - 20. UserLexiconStore End-to-End Learning, Boost, Context Assoc & Sync Tests
+
+do {
+    let lexDir = FileManager.default.temporaryDirectory.appendingPathComponent("mypeless-userlex-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: lexDir) }
+
+    let lexRows: [Row] = [
+        ("周末", "zhoumo", "zm", 80000),
+        ("录影", "luying", "ly", 85000),
+        ("露营", "luying", "ly", 30000),
+        ("行陈", "xingchen", "xc", 90000),
+        ("星辰", "xingchen", "xc", 10000),
+        ("格", "ge", "g", 90000),
+        ("阁", "ge", "g", 10000),
+        ("愉快", "yukuai", "yk", 50000)
+    ]
+    let lexBase = try MPYFile(data: pack(lexRows), personal: false)
+    let lexAssocData = try AssocPack.encode(entries: [
+        (source: "周末", targets: [("愉快", 5000), ("露营", 1000), ("加班", 3000)])
+    ])
+    let lexAssoc = try AssocPack(data: lexAssocData)
+    let lexDecoder = PinyinDecoder(base: lexBase, personal: nil, assoc: lexAssoc)
+
+    // Phase 1: Simulate user composing existing pair ("周末" -> "露营"), multi-segment ("星辰阁"),
+    // and an OOV self-coined word ("星野营")
+    do {
+        let store = UserLexiconStore(root: lexDir)
+        var s = PinyinSession()
+
+        func commitWithLearning(_ event: PinyinSession.Event) {
+            _ = s.send(event)
+            if let committed = s.lastCommit {
+                store.recordCommit(
+                    text: committed.text,
+                    pinyin: committed.keys.isEmpty ? nil : committed.keys,
+                    prevContext: committed.previous.isEmpty ? nil : committed.previous,
+                    secure: s.secure
+                )
+            }
+        }
+
+        // Repeat "周末" -> "露营" twice so count >= 2 becomes eligible for controller sync
+        for _ in 0..<2 {
+            for ch in "zhoumo" { _ = s.send(.type(String(ch))) }
+            s.receive(try lexDecoder.decode(s.raw, previous: s.previous, generation: s.generation), generation: s.generation)
+            commitWithLearning(.pickCandidate(0)) // commits "周末"
+
+            for ch in "luying" { _ = s.send(.type(String(ch))) }
+            let rawCands = try lexDecoder.decode(s.raw, previous: s.previous, generation: s.generation)
+            let boosted = UserLexiconBridge.apply(store: store, raw: s.raw, candidates: rawCands, generation: s.generation)
+            s.receive(boosted, generation: s.generation)
+            let campIdx = s.candidates.firstIndex { $0.text == "露营" && $0.consumed == 6 }!
+            commitWithLearning(.pickCandidate(campIdx))
+            check(s.lastCommit?.text == "露营" && s.lastCommit?.keys == "luying" && s.lastCommit?.previous == "周末")
+        }
+
+        // Compose multi-segment word "星辰阁" via partial pick ("星辰" + "阁") twice
+        for _ in 0..<2 {
+            _ = s.send(.reset)
+            for ch in "xingchenge" { _ = s.send(.type(String(ch))) }
+            let c1 = try lexDecoder.decode(s.raw, previous: s.previous, generation: s.generation)
+            s.receive(c1, generation: s.generation)
+            let xcIdx = s.candidates.firstIndex { $0.text == "星辰" && $0.consumed == 8 }!
+            commitWithLearning(.pickCandidate(xcIdx))
+            check(s.composing && s.selected == "星辰" && s.raw == "ge")
+            let c2 = try lexDecoder.decode(s.raw, previous: s.previous, generation: s.generation)
+            s.receive(c2, generation: s.generation)
+            let geIdx = s.candidates.firstIndex { $0.text == "阁" && $0.consumed == 2 }!
+            commitWithLearning(.pickCandidate(geIdx))
+            check(s.lastCommit?.text == "星辰阁" && s.lastCommit?.keys == "xingchenge")
+        }
+
+        // Record a brand-new OOV self-coined word not constructible from lexBase
+        store.recordCommit(text: "星野营", pinyin: "xingyeying", prevContext: nil, secure: false)
+        store.recordCommit(text: "星野营", pinyin: "xingyeying", prevContext: nil, secure: false)
+
+        // Secure mode must NEVER persist commits
+        store.recordCommit(text: "绝密词", pinyin: "juemici", prevContext: "周末", secure: true)
+    }
+
+    // Phase 2: Recreate UserLexiconStore from the same directory to simulate app/extension restart
+    let restarted = UserLexiconStore(root: lexDir)
+
+    // 20.1 OOV self-coined word "星野营" is injected from scratch at #1
+    let oovRaw = try lexDecoder.decode("xingyeying", previous: "", generation: 10)
+    check(!oovRaw.contains { $0.text == "星野营" })
+    let oovBoosted = UserLexiconBridge.apply(store: restarted, raw: "xingyeying", candidates: oovRaw, generation: 10)
+    check(oovBoosted.first?.text == "星野营" && oovBoosted.first?.consumed == 10)
+
+    // 20.2 Multi-segment composed word "星辰阁" rises above higher-freq "行陈格" at #1 while keeping partial candidates
+    let coinedRaw = try lexDecoder.decode("xingchenge", previous: "", generation: 11)
+    check(coinedRaw.first?.text == "行陈格")
+    let coinedBoosted = UserLexiconBridge.apply(store: restarted, raw: "xingchenge", candidates: coinedRaw, generation: 11)
+    check(coinedBoosted.first?.text == "星辰阁" && coinedBoosted.first?.consumed == 10)
+    check(coinedBoosted.contains { $0.text == "星辰" && $0.consumed == 8 }) // partial candidates preserved
+
+    // 20.3 Existing word "露营" (lower base freq than "录影") is smoothly boosted to #1
+    let campRaw = try lexDecoder.decode("luying", previous: "", generation: 12)
+    check(campRaw.first?.text == "录影")
+    let campBoosted = UserLexiconBridge.apply(store: restarted, raw: "luying", candidates: campRaw, generation: 12)
+    check(campBoosted.first?.text == "露营")
+    // Secure fields must never receive learned boosts
+    let secureBoosted = UserLexiconBridge.apply(store: restarted, raw: "luying", candidates: campRaw, generation: 12, secure: true)
+    check(secureBoosted.first?.text == "录影")
+    check(restarted.learnedWords(forPinyin: "juemici", limit: 6).isEmpty)
+
+    // 20.4 Cursor positioned after "明天周末" surfaces learned "露营" at #1 ahead of assoc-zh ("愉快", "加班"), deduplicated
+    let tail = ContextAssociationSpec.extractHanTail(from: "明天周末")
+    check(tail == "明天周末")
+    let learnedAssoc = restarted.associations(after: tail, limit: 16)
+    check(learnedAssoc.first == "露营")
+    check(!learnedAssoc.contains("绝密词"))
+    let mergedAssoc = try lexDecoder.nextForContext(tail, generation: 13, extra: learnedAssoc, limit: 16)
+    check(mergedAssoc.map(\.text) == ["露营", "愉快", "加班"])
+
+    // 20.5 Pending sync flow: pendingSyncEntries -> markSynced -> cleared across reload
+    let pending = restarted.pendingSyncEntries(limit: 16)
+    let pendingTexts = Set(pending.map(\.text))
+    check(pendingTexts.contains("露营") && pendingTexts.contains("星辰阁") && pendingTexts.contains("星野营") && !pendingTexts.contains("绝密词"))
+    check(pending.first { $0.text == "星辰阁" }?.pinyin == "xingchenge")
+    restarted.markSynced(pending)
+    check(restarted.pendingSyncEntries(limit: 16).isEmpty)
+    let afterSyncRestart = UserLexiconStore(root: lexDir)
+    check(afterSyncRestart.pendingSyncEntries(limit: 16).isEmpty)
+}
+print("UserLexiconStore end-to-end learning, boost, association & sync tests passed")

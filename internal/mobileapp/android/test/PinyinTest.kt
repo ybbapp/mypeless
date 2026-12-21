@@ -8,7 +8,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 
-// Compile with Pinyin{Pack,Decoder,Session}.kt, AssocPack.kt, IMEPackStore.kt, IMELayoutSpec.kt, InputFieldProfile.kt, and ClipboardLinkExtractor.kt, then pass the testdata/ime directory.
+// Compile with Pinyin{Pack,Decoder,Session}.kt, AssocPack.kt, IMEPackStore.kt, UserLexiconStore.kt, IMELayoutSpec.kt, InputFieldProfile.kt, and ClipboardLinkExtractor.kt, then pass the testdata/ime directory.
 private fun ByteArray.rehash(): ByteArray {
     fill(0, 64, 96)
     MessageDigest.getInstance("SHA-256").digest(this).copyInto(this, 64)
@@ -1494,6 +1494,171 @@ fun main(args: Array<String>) {
                 check(first.text == value && first.consumed == key.length) { "$key $first" }
             }
             println("Full dictionary checks passed")
+        }
+    }
+
+    // End-to-end UserLexiconStore learning, boost, cursor/post-commit association, and sync round-trip
+    run {
+        val lexDir = Files.createTempDirectory("mypeless-userlex-kt").toFile()
+        try {
+            val baseFile = File(lexDir, "base.pack").apply {
+                writeBytes(
+                    buildMpy1(
+                        personal = false,
+                        revision = 1,
+                        inputWords = listOf(
+                            BuildWord("周末", 80000, listOf("zhoumo" to "zm")),
+                            BuildWord("录影", 85000, listOf("luying" to "ly")),
+                            BuildWord("露营", 30000, listOf("luying" to "ly")),
+                            BuildWord("行陈", 90000, listOf("xingchen" to "xc")),
+                            BuildWord("星辰", 10000, listOf("xingchen" to "xc")),
+                            BuildWord("格", 90000, listOf("ge" to "g")),
+                            BuildWord("阁", 10000, listOf("ge" to "g")),
+                            BuildWord("愉快", 50000, listOf("yukuai" to "yk"))
+                        )
+                    )
+                )
+            }
+            val assocFile = File(lexDir, "assoc.pack").apply {
+                writeBytes(
+                    buildMpa1(
+                        mapOf(
+                            "周末" to listOf("愉快" to 5000, "露营" to 1000, "加班" to 3000)
+                        )
+                    )
+                )
+            }
+            val lexBase = PinyinPack.open(baseFile, personal = false)
+            val lexAssoc = AssocPack.open(assocFile)
+            val lexDecoder = PinyinDecoder(base = lexBase, personal = null, assoc = lexAssoc)
+
+            // Phase 1: Simulate committing ("周末" -> "露营"), multi-segment ("星辰阁"), and OOV ("星野营")
+            run {
+                val store = UserLexiconStore(lexDir)
+                val committedOut = mutableListOf<String>()
+                val session = PinyinSession(
+                    commit = { committedOut.add(it); true },
+                    delete = {},
+                    enter = {},
+                    overflow = {}
+                )
+                session.onTransformCandidates = { raw, candidates, _, gen, secure ->
+                    UserLexiconBridge.apply(store, raw, candidates, gen, secure)
+                }
+                session.onExtraAssociations = { prev, limit, secure ->
+                    if (secure) emptyList() else store.associations(prev, limit)
+                }
+                session.onCommit = { committed ->
+                    store.recordCommit(
+                        text = committed.text,
+                        pinyin = committed.keys.ifEmpty { null },
+                        prevContext = committed.previous.ifEmpty { null },
+                        secure = session.secure
+                    )
+                }
+
+                repeat(2) {
+                    for (ch in "zhoumo") session.type(ch.toString())
+                    session.accept(session.generation, lexDecoder.decode(session.raw, session.generation, session.previous))
+                    check(session.chooseAt(0)) // commits "周末"
+
+                    for (ch in "luying") session.type(ch.toString())
+                    session.accept(session.generation, lexDecoder.decode(session.raw, session.generation, session.previous))
+                    val campIdx = session.allChoices.indexOfFirst { it.text == "露营" && it.consumed == 6 }
+                    check(campIdx >= 0)
+                    check(session.chooseAt(campIdx))
+                    check(session.lastCommit?.text == "露营" && session.lastCommit?.keys == "luying" && session.lastCommit?.previous == "周末")
+                }
+
+                // Compose multi-segment word "星辰阁" via partial pick ("星辰" + "阁") twice
+                repeat(2) {
+                    session.reset()
+                    for (ch in "xingchenge") session.type(ch.toString())
+                    session.accept(session.generation, lexDecoder.decode(session.raw, session.generation, session.previous))
+                    val xcIdx = session.allChoices.indexOfFirst { it.text == "星辰" && it.consumed == 8 }
+                    check(xcIdx >= 0 && session.chooseAt(xcIdx))
+                    session.accept(session.generation, lexDecoder.decode(session.raw, session.generation, session.previous))
+                    val geIdx = session.allChoices.indexOfFirst { it.text == "阁" && it.consumed == 2 }
+                    check(geIdx >= 0 && session.chooseAt(geIdx))
+                    check(session.lastCommit?.text == "星辰阁" && session.lastCommit?.keys == "xingchenge")
+                }
+
+                // Brand-new OOV self-coined word not constructible from lexBase
+                store.recordCommit(text = "星野营", pinyin = "xingyeying", prevContext = null, secure = false)
+                store.recordCommit(text = "星野营", pinyin = "xingyeying", prevContext = null, secure = false)
+
+                // Secure mode must never persist learned words or bigrams
+                store.recordCommit(text = "绝密词", pinyin = "juemici", prevContext = "周末", secure = true)
+            }
+
+            // Phase 2: Reconstruct UserLexiconStore from disk (simulating process restart)
+            val restarted = UserLexiconStore(lexDir)
+            val restartSession = PinyinSession(commit = { true }, delete = {}, enter = {}, overflow = {})
+            restartSession.onTransformCandidates = { raw, candidates, _, gen, secure ->
+                UserLexiconBridge.apply(restarted, raw, candidates, gen, secure)
+            }
+            restartSession.onExtraAssociations = { prev, limit, secure ->
+                if (secure) emptyList() else restarted.associations(prev, limit)
+            }
+
+            // OOV self-coined word "星野营" is injected from scratch at #1 and selectable via PinyinSession.chooseAt
+            for (ch in "xingyeying") restartSession.type(ch.toString())
+            val rawOov = lexDecoder.decode(restartSession.raw, restartSession.generation)
+            check(rawOov.none { it.text == "星野营" })
+            restartSession.accept(restartSession.generation, rawOov)
+            check(restartSession.allChoices.first().text == "星野营" && restartSession.allChoices.first().consumed == 10)
+            check(restartSession.chooseAt(0))
+
+            // Multi-segment composed word "星辰阁" rises above higher-freq "行陈格" at #1 while keeping partial candidates
+            restartSession.reset()
+            for (ch in "xingchenge") restartSession.type(ch.toString())
+            val rawCoined = lexDecoder.decode(restartSession.raw, restartSession.generation)
+            check(rawCoined.first().text == "行陈格")
+            restartSession.accept(restartSession.generation, rawCoined)
+            check(restartSession.allChoices.first().text == "星辰阁" && restartSession.allChoices.first().consumed == 10)
+            check(restartSession.allChoices.any { it.text == "星辰" && it.consumed == 8 })
+            check(restartSession.chooseAt(0))
+
+            // Existing lower-freq word "露营" is smoothly boosted above "录影"
+            restartSession.reset()
+            for (ch in "luying") restartSession.type(ch.toString())
+            val rawCamp = lexDecoder.decode(restartSession.raw, restartSession.generation)
+            check(rawCamp.first().text == "录影")
+            restartSession.accept(restartSession.generation, rawCamp)
+            check(restartSession.allChoices.first().text == "露营")
+            // Secure mode suppresses boost
+            val secureBoosted = UserLexiconBridge.apply(restarted, "luying", rawCamp, restartSession.generation, secure = true)
+            check(secureBoosted.first().text == "录影")
+            check(restarted.learnedWords("juemici", 6).isEmpty())
+
+            // Post-commit association after committing "周末" merges learned "露营" at #1 ahead of assoc-zh
+            restartSession.reset()
+            for (ch in "zhoumo") restartSession.type(ch.toString())
+            restartSession.accept(restartSession.generation, lexDecoder.decode(restartSession.raw, restartSession.generation))
+            check(restartSession.chooseAt(0)) // commits "周末", sets previous = "周末"
+            restartSession.accept(restartSession.generation, lexDecoder.next(restartSession.previous, restartSession.generation))
+            check(restartSession.allChoices.map { it.text } == listOf("露营", "愉快", "加班"))
+
+            // Cursor-context association after "明天周末" surfaces learned "露营" ahead of assoc-zh, deduplicated
+            val tail = PinyinDecoder.extractHanTail("明天周末")
+            check(tail == "明天周末")
+            val learnedAssoc = restarted.associations(tail, 16)
+            check(learnedAssoc.first() == "露营" && "绝密词" !in learnedAssoc)
+            val ctxHits = lexDecoder.nextForContext(tail, 77L, extra = learnedAssoc, limit = 16)
+            check(ctxHits.map { it.text } == listOf("露营", "愉快", "加班"))
+
+            // Pending sync round-trip: pendingSyncEntries -> markSynced -> empty across restart
+            val pending = restarted.pendingSyncEntries(16)
+            val pendingTexts = pending.map { it.text }.toSet()
+            check("露营" in pendingTexts && "星辰阁" in pendingTexts && "星野营" in pendingTexts && "绝密词" !in pendingTexts)
+            check(pending.first { it.text == "星辰阁" }.pinyin == "xingchenge")
+            restarted.markSynced(pending)
+            check(restarted.pendingSyncEntries(16).isEmpty())
+            val afterSync = UserLexiconStore(lexDir)
+            check(afterSync.pendingSyncEntries(16).isEmpty())
+            println("UserLexiconStore end-to-end learning, boost, association & sync tests passed")
+        } finally {
+            lexDir.deleteRecursively()
         }
     }
     println("MPY1, MPA1, bilingual multi-pack decoder, session and storage checks passed")

@@ -59,7 +59,16 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private var captureTimer: Timer?
     private var keyboardCapturing = false // protected by routeLock on the audio thread
     private let lanBrowser = LANBrowser()
+    private let lexiconQueue = DispatchQueue(label: "mypeless.remote.lexicon", qos: .utility)
+    private var userLexicon: UserLexiconStore?
     private lazy var hostVoiceBridge = HostVoiceBridge(owner: self)
+
+    private func lexiconStore() -> UserLexiconStore {
+        if let existing = userLexicon { return existing }
+        let created = UserLexiconStore()
+        userLexicon = created
+        return created
+    }
 
     deinit {
         hostVoiceBridge.shutdown()
@@ -835,6 +844,55 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                     } catch {
                         reply(.failure(PluginFailure("unavailable", "个人词库未同步")))
                     }
+                }
+                return
+            case "imeLearnPending":
+                let rawLimit = (args["limit"] as? Int) ?? (args["limit"] as? NSNumber)?.intValue ?? 16
+                let limit = min(max(rawLimit, 0), 16)
+                lexiconQueue.async { [weak self] in
+                    guard let self else {
+                        reply(.success(["entries": [[String: Any]]()]))
+                        return
+                    }
+                    let entries = self.lexiconStore().pendingSyncEntries(limit: limit)
+                    let payload: [[String: Any]] = entries.map { entry in
+                        var item: [String: Any] = [
+                            "text": entry.text,
+                            "count": entry.count,
+                            "lastUsedAt": entry.lastUsedAt
+                        ]
+                        if let pinyin = entry.pinyin, !pinyin.isEmpty {
+                            item["pinyin"] = pinyin
+                        }
+                        return item
+                    }
+                    reply(.success(["entries": payload]))
+                }
+                return
+            case "imeLearnMark":
+                guard let rawEntries = args["entries"] as? [[String: Any]] else {
+                    reply(.failure(PluginFailure("invalid")))
+                    return
+                }
+                var entries = [UserLexiconStore.SyncEntry]()
+                entries.reserveCapacity(rawEntries.count)
+                for item in rawEntries {
+                    guard let text = item["text"] as? String,
+                          let count = (item["count"] as? Int) ?? (item["count"] as? NSNumber)?.intValue,
+                          let lastUsedAt = (item["lastUsedAt"] as? Int64) ?? (item["lastUsedAt"] as? NSNumber)?.int64Value else {
+                        continue
+                    }
+                    let pinyin = (item["pinyin"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                    entries.append(UserLexiconStore.SyncEntry(
+                        text: text,
+                        pinyin: pinyin,
+                        count: count,
+                        lastUsedAt: lastUsedAt
+                    ))
+                }
+                lexiconQueue.async { [weak self] in
+                    self?.lexiconStore().markSynced(entries)
+                    reply(.success(nil))
                 }
                 return
             case "deviceName": reply(.success(["name": mypelessDeviceName()]))

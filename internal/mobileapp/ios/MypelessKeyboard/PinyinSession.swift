@@ -112,7 +112,7 @@ struct PinyinSession {
 
     private mutating func choose(_ value: PinyinCandidate) -> [Action] {
         let wasComposing = composing
-        let prevContext = previous
+        let prevContext = recent
         let consumed = min(value.consumed, raw.count)
         let keys = String(raw.prefix(consumed))
         raw.removeFirst(consumed)
@@ -174,7 +174,7 @@ struct PinyinSession {
                 output = selected + resolved
                 if let best {
                     let fullKeys = stack.map(\.keys).joined() + raw
-                    lastCommit = CommittedWord(text: output, keys: fullKeys, previous: previous, isAssociation: false)
+                    lastCommit = CommittedWord(text: output, keys: fullKeys, previous: recent, isAssociation: false)
                     commitLast = best.last
                 }
             }
@@ -194,5 +194,66 @@ struct PinyinSession {
         case .reset: break
         }
         return []
+    }
+}
+
+enum UserLexiconBridge {
+    // Merges locally learned words for `raw` into full-consumption candidates and smoothly
+    // boosts user-preferred words via UserLexiconStore.boostCandidates without disturbing
+    // partial-consumption prefix candidates or leaking into secure fields.
+    static func apply(
+        store: UserLexiconStore,
+        raw: String,
+        candidates: [PinyinCandidate],
+        generation: Int,
+        secure: Bool = false
+    ) -> [PinyinCandidate] {
+        guard !secure, !raw.isEmpty else { return candidates }
+        let learned = store.learnedWords(forPinyin: raw, limit: 6)
+        guard !learned.isEmpty else { return candidates }
+
+        let rawLen = raw.count
+        var full = [PinyinCandidate]()
+        var partial = [PinyinCandidate]()
+        full.reserveCapacity(candidates.count + learned.count)
+        for item in candidates {
+            if item.consumed == rawLen {
+                full.append(item)
+            } else {
+                partial.append(item)
+            }
+        }
+
+        let isRawFallbackOnly = full.count == 1 && full[0].text == raw
+        var existingTexts = Set<String>(minimumCapacity: full.count)
+        var scored = [(candidate: PinyinCandidate, baseScore: Int, order: Int)]()
+        scored.reserveCapacity(full.count + learned.count)
+
+        for (index, item) in full.enumerated() {
+            guard existingTexts.insert(item.text).inserted else { continue }
+            let baseScore = isRawFallbackOnly ? 0 : (1000 - index * 12)
+            scored.append((item, baseScore, scored.count))
+        }
+
+        var injectedIndex = 0
+        for word in learned where existingTexts.insert(word).inserted {
+            let item = PinyinCandidate(text: word, consumed: rawLen, last: word, generation: generation)
+            let baseScore = 1000 - 16 - injectedIndex * 8
+            scored.append((item, baseScore, scored.count))
+            injectedIndex += 1
+        }
+
+        let boosted = store.boostCandidates(
+            pinyin: raw,
+            base: scored.map { (text: $0.candidate.text, score: $0.baseScore) }
+        )
+        let ranked = zip(scored, boosted)
+            .sorted { lhs, rhs in
+                if lhs.1.score != rhs.1.score { return lhs.1.score > rhs.1.score }
+                return lhs.0.order < rhs.0.order
+            }
+            .map { $0.0.candidate }
+
+        return ranked + partial
     }
 }

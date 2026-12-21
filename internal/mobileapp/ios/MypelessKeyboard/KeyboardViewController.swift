@@ -150,6 +150,32 @@ private final class TranscriptView: UITextView {
     @discardableResult override func becomeFirstResponder() -> Bool { false }
 }
 
+// Thread-safe holder so UserLexiconStore is initialized off the main thread
+// without blocking first-frame keyboard startup, while reads stay non-blocking.
+private final class UserLexiconBox {
+    private let lock = NSLock()
+    private var store: UserLexiconStore?
+
+    func current() -> UserLexiconStore? {
+        lock.lock()
+        defer { lock.unlock() }
+        return store
+    }
+
+    func getOrCreate() -> UserLexiconStore {
+        if let existing = current() { return existing }
+        let created = UserLexiconStore()
+        lock.lock()
+        if let existing = store {
+            lock.unlock()
+            return existing
+        }
+        store = created
+        lock.unlock()
+        return created
+    }
+}
+
 // Actor isolation serializes page-cache access and keeps bundled/external pack
 // handles cached across words. Only pure local decode/prewarm and O(1) pointer
 // swaps run on this actor — never Keychain IPC, SHA-256 verification, or network I/O.
@@ -408,6 +434,8 @@ final class KeyboardViewController: UIInputViewController {
     private let worker = PinyinWorker()
     private let packLoader = ExternalPackLoader()
     private let storeQueue = DispatchQueue(label: "mypeless.ime.store", qos: .utility, target: .global(qos: .utility))
+    private let lexiconQueue = DispatchQueue(label: "mypeless.ime.lexicon", qos: .utility, target: .global(qos: .utility))
+    private let userLexicon = UserLexiconBox()
     private var lexiconStore = SupplementaryLexicon.empty
     private var session = PinyinSession()
     private var dismissedAssocTail: String?
@@ -483,6 +511,12 @@ final class KeyboardViewController: UIInputViewController {
         Task(priority: .userInitiated) { [worker] in
             await worker.prewarmBundledPacks()
         }
+        // Initialize local self-learning lexicon strictly off the main thread so first-frame
+        // keyboard startup is never blocked by App Group container / JSON I/O.
+        lexiconQueue.async { [userLexicon] in
+            _ = userLexicon.getOrCreate()
+        }
+        wireUserLexiconHooks()
         let initialMetrics = heightPreset.metrics(
             isCompactHeight: traitCollection.verticalSizeClass == .compact,
             isSecure: secure
@@ -1266,6 +1300,54 @@ final class KeyboardViewController: UIInputViewController {
         if isViewLoaded { refreshLayers() }
     }
 
+    // MARK: - Local Self-Learning User Lexicon Wiring
+
+    private func wireUserLexiconHooks() {
+        if onCandidateBoost == nil {
+            onCandidateBoost = { [weak self, userLexicon] raw, candidates, _ in
+                guard let self else { return candidates }
+                let isSecure = self.secure || self.session.secure
+                guard !isSecure, let store = userLexicon.current() else {
+                    return candidates
+                }
+                let generation = candidates.first?.generation ?? self.session.generation
+                return UserLexiconBridge.apply(
+                    store: store,
+                    raw: raw,
+                    candidates: candidates,
+                    generation: generation,
+                    secure: isSecure
+                )
+            }
+        }
+        if onExtraAssociations == nil {
+            onExtraAssociations = { [weak self, userLexicon] contextTail, limit in
+                guard let self, !self.secure, !self.session.secure, !contextTail.isEmpty,
+                      let store = userLexicon.current() else {
+                    return []
+                }
+                return store.associations(after: contextTail, limit: limit)
+            }
+        }
+        if onWordCommitted == nil {
+            onWordCommitted = { [weak self, userLexicon, lexiconQueue] text, keys, previous in
+                guard let self else { return }
+                let isSecure = self.secure || self.session.secure
+                guard !isSecure else { return }
+                let pinyin: String? = keys.isEmpty ? nil : keys
+                let prevContext: String? = previous.isEmpty ? nil : previous
+                lexiconQueue.async {
+                    userLexicon.getOrCreate().recordCommit(
+                        text: text,
+                        pinyin: pinyin,
+                        prevContext: prevContext,
+                        secure: isSecure
+                    )
+                }
+            }
+        }
+    }
+
     // MARK: - Two-Stage Decode (limit: 64 normal, limit: 100 on expand)
 
     private func decode(limit: Int = 64, isExpansion: Bool = false) {
@@ -1355,7 +1437,15 @@ final class KeyboardViewController: UIInputViewController {
         let actions = session.send(event)
         if let committed = session.lastCommit {
             dismissedAssocTail = nil
-            onWordCommitted?(committed.text, committed.keys, committed.previous)
+            var prevContext = committed.previous
+            if prevContext.isEmpty && !secure && !session.secure {
+                var before = textDocumentProxy.documentContextBeforeInput ?? ""
+                if markedTextActive && !lastMarkedText.isEmpty && before.hasSuffix(lastMarkedText) {
+                    before.removeLast(lastMarkedText.count)
+                }
+                prevContext = ContextAssociationSpec.extractHanTail(from: before, maxChars: 4)
+            }
+            onWordCommitted?(committed.text, committed.keys, prevContext)
         }
         var mutatedProxy = false
         for action in actions {

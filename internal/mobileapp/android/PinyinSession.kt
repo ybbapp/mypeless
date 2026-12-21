@@ -6,11 +6,23 @@ internal class PinyinSession(
     private val enter: () -> Unit,
     private val overflow: () -> Unit
 ) {
+    data class CommittedWord(
+        val text: String,
+        val keys: String,
+        val previous: String,
+        val isAssociation: Boolean
+    )
+
     private data class Segment(val text: String, val keys: String, val last: String)
     private val selected = mutableListOf<Segment>()
     private var undo = false
     private var recent = ""
     private var choices = emptyList<Candidate>()
+    var lastCommit: CommittedWord? = null
+        private set
+    var onCommit: ((CommittedWord) -> Unit)? = null
+    var onTransformCandidates: ((raw: String, candidates: List<Candidate>, previous: String, generation: Long, secure: Boolean) -> List<Candidate>)? = null
+    var onExtraAssociations: ((previous: String, limit: Int, secure: Boolean) -> List<String>)? = null
     var stale = false
         private set
     var raw = ""
@@ -50,6 +62,7 @@ internal class PinyinSession(
         raw = ""
         selected.clear()
         recent = ""
+        lastCommit = null
         secure = password
         chinese = zh && !password
         voice = false
@@ -57,7 +70,17 @@ internal class PinyinSession(
 
     fun accept(ticket: Long, values: List<Candidate>) {
         if (ticket == generation && chinese && !voice && values.all { it.generation == ticket }) {
-            choices = values
+            val transformed = when {
+                composing && raw.isNotEmpty() -> {
+                    onTransformCandidates?.invoke(raw, values, previous, ticket, secure) ?: values
+                }
+                !composing && previous.isNotEmpty() -> {
+                    val extra = onExtraAssociations?.invoke(previous, 16, secure).orEmpty()
+                    UserLexiconBridge.mergeAssociations(extra, values, ticket, limit = 16)
+                }
+                else -> values
+            }
+            choices = transformed
             stale = false
             turn(0)
         }
@@ -75,10 +98,27 @@ internal class PinyinSession(
     }
 
     fun choose(item: Candidate): Boolean {
+        lastCommit = null
         if (item.generation != generation || item !in choices) return false
-        if (!composing) return finish(item.text, item.last)
+        if (!composing) {
+            val prev = recent
+            if (!finish(item.text, item.last)) return false
+            val committed = CommittedWord(item.text, "", prev, isAssociation = true)
+            lastCommit = committed
+            onCommit?.invoke(committed)
+            return true
+        }
         if (item.consumed !in 1..raw.length) return false
-        if (item.consumed == raw.length) return finish(selected.joinToString("") { it.text } + item.text, item.last)
+        if (item.consumed == raw.length) {
+            val prev = recent
+            val fullKeys = selected.joinToString("") { it.keys } + raw
+            val text = selected.joinToString("") { it.text } + item.text
+            if (!finish(text, item.last)) return false
+            val committed = CommittedWord(text, fullKeys, prev, isAssociation = false)
+            lastCommit = committed
+            onCommit?.invoke(committed)
+            return true
+        }
         selected.add(Segment(item.text, raw.take(item.consumed), item.last))
         raw = raw.drop(item.consumed)
         edited(clearImmediately = false)
@@ -92,9 +132,19 @@ internal class PinyinSession(
     }
 
     fun settle(): Boolean {
+        lastCommit = null
         if (voice) return false
         val best = choices.firstOrNull { !stale && it.generation == generation && it.consumed == raw.length && composing }
-        return finish(selected.joinToString("") { it.text } + (best?.text ?: raw))
+        val prev = recent
+        val fullKeys = if (best != null) selected.joinToString("") { it.keys } + raw else ""
+        val text = selected.joinToString("") { it.text } + (best?.text ?: raw)
+        if (!finish(text)) return false
+        if (best != null) {
+            val committed = CommittedWord(text, fullKeys, prev, isAssociation = false)
+            lastCommit = committed
+            onCommit?.invoke(committed)
+        }
+        return true
     }
 
     fun toggle(): Boolean {
@@ -150,5 +200,83 @@ internal class PinyinSession(
             reset()
             enter()
         }
+    }
+}
+
+internal object UserLexiconBridge {
+    private data class ScoredCandidate(val candidate: Candidate, val baseScore: Int, val order: Int)
+
+    fun apply(
+        store: UserLexiconStore,
+        raw: String,
+        candidates: List<Candidate>,
+        generation: Long,
+        secure: Boolean = false
+    ): List<Candidate> {
+        if (secure || raw.isEmpty()) return candidates
+        val learned = store.learnedWords(forPinyin = raw, limit = 6)
+        if (learned.isEmpty()) return candidates
+
+        val rawLen = raw.length
+        val full = ArrayList<Candidate>(candidates.size + learned.size)
+        val partial = ArrayList<Candidate>()
+        for (item in candidates) {
+            if (item.consumed == rawLen) full.add(item) else partial.add(item)
+        }
+
+        val isRawFallbackOnly = full.size == 1 && full[0].text == raw
+        val existingTexts = HashSet<String>(full.size * 2 + learned.size)
+        val scored = ArrayList<ScoredCandidate>(full.size + learned.size)
+
+        full.forEachIndexed { index, item ->
+            if (existingTexts.add(item.text)) {
+                val baseScore = if (isRawFallbackOnly) 0 else (1000 - index * 12)
+                scored.add(ScoredCandidate(item, baseScore, scored.size))
+            }
+        }
+
+        var injectedIndex = 0
+        for (word in learned) {
+            if (existingTexts.add(word)) {
+                val item = Candidate(word, rawLen, word, generation)
+                val baseScore = 1000 - 16 - injectedIndex * 8
+                scored.add(ScoredCandidate(item, baseScore, scored.size))
+                injectedIndex++
+            }
+        }
+
+        val boosted = store.boostCandidates(
+            pinyin = raw,
+            base = scored.map { it.candidate.text to it.baseScore }
+        )
+        val ranked = scored.indices
+            .sortedWith(compareByDescending<Int> { boosted[it].second }.thenBy { scored[it].order })
+            .map { scored[it].candidate }
+
+        return if (partial.isEmpty()) ranked else ranked + partial
+    }
+
+    fun mergeAssociations(
+        extra: List<String>,
+        base: List<Candidate>,
+        generation: Long,
+        limit: Int = 16
+    ): List<Candidate> {
+        if (extra.isEmpty() || limit <= 0) return base
+        val merged = ArrayList<Candidate>(limit)
+        val seen = HashSet<String>(limit * 2)
+        for (text in extra) {
+            if (text.isNotEmpty() && seen.add(text)) {
+                merged.add(Candidate(text, 0, text, generation))
+                if (merged.size >= limit) return merged
+            }
+        }
+        for (item in base) {
+            if (item.text.isNotEmpty() && seen.add(item.text)) {
+                merged.add(item)
+                if (merged.size >= limit) return merged
+            }
+        }
+        return merged
     }
 }
