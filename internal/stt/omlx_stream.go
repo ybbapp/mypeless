@@ -49,6 +49,7 @@ const (
 	omlxMaxIncrementalTailSeconds = 8
 	omlxMaxBufferSeconds          = 90
 	omlxTrimKeepSeconds           = 45
+	omlxTailSilencePeak           = 0.003
 )
 
 func (e *OMLX) StartStream(ctx context.Context, opts domain.TranscribeOptions, onPartial func(domain.PartialTranscript)) (domain.StreamingSTTSession, error) {
@@ -146,6 +147,18 @@ func activeAudioEnd(audio domain.AudioBuffer, baseSample, lastSpeechSample int) 
 	}
 	tailPad := audio.Format.SampleRate * audio.Format.Channels * 35 / 100
 	return min(baseSample+len(audio.Samples), lastSpeechSample+tailPad)
+}
+
+func isPureSilence(samples []float32) bool {
+	for _, sample := range samples {
+		if sample < 0 {
+			sample = -sample
+		}
+		if sample >= omlxTailSilencePeak {
+			return false
+		}
+	}
+	return true
 }
 
 func overlapSamples(rate int) int {
@@ -476,7 +489,8 @@ func (s *omlxStreamSession) finish(ctx context.Context, forceReplay bool) (domai
 	}
 	if !forceReplay && !s.forceFromStart && s.previewed > s.baseSample {
 		activeEnd := activeAudioEnd(s.audio, s.baseSample, s.lastSpeechSample)
-		if activeEnd <= s.previewed {
+		tail := s.audio.Samples[s.previewed-s.baseSample : end-s.baseSample]
+		if len(tail) == 0 || (activeEnd <= s.previewed && isPureSilence(tail)) {
 			if strings.TrimSpace(s.last.Text) != "" && !TranscriptShrank(s.longest, s.last.Text) && strings.HasPrefix(s.last.Text, s.committedPrefix) {
 				s.previewed = end
 				if s.onPartial != nil {
@@ -484,9 +498,9 @@ func (s *omlxStreamSession) finish(ctx context.Context, forceReplay bool) (domai
 				}
 				return s.last, true, nil
 			}
-		} else if activeEnd-s.previewed <= omlxMaxIncrementalTailSeconds*rate {
+		} else if targetEnd := end; targetEnd-s.previewed <= omlxMaxIncrementalTailSeconds*rate {
 			s.mu.Lock()
-			w := s.windowLocked(activeEnd, rate, false)
+			w := s.windowLocked(targetEnd, rate, false)
 			s.mu.Unlock()
 			if w.end > w.start {
 				next, err := s.transcribe(ctx, w.clip)

@@ -824,3 +824,175 @@ func TestOMLXFinishIncrementalFallsBackToReplayOnSeamFailureAndForceFromStart(t 
 		}
 	})
 }
+
+func TestOMLXFinishIncrementalQuietTrailingSpeechNotSkipped(t *testing.T) {
+	t.Run("quiet_tail_incremental_window", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			var lengthsMs []int
+			var finals []domain.PartialTranscript
+			s := &omlxStreamSession{
+				ctx:  ctx,
+				stop: stop,
+				done: make(chan struct{}),
+				onPartial: func(p domain.PartialTranscript) {
+					if p.Final {
+						finals = append(finals, p)
+					}
+				},
+				transcribe: func(_ context.Context, audio domain.AudioBuffer) (domain.Transcription, error) {
+					lengthsMs = append(lengthsMs, len(audio.Samples)*1000/wavRate)
+					switch len(lengthsMs) {
+					case 1:
+						return domain.Transcription{Text: "今天开会讨论发布计划", Language: "zh"}, nil
+					case 2:
+						return domain.Transcription{Text: "发布计划", Language: "zh"}, nil
+					default:
+						return domain.Transcription{Text: "发布计划，最后补充轻声结尾十四个字", Language: "zh"}, nil
+					}
+				},
+			}
+			go s.preview(100 * time.Millisecond)
+
+			pushOMLXAudio(t, s, 10000, 0.05)
+			time.Sleep(120 * time.Millisecond)
+			synctest.Wait()
+			// Soft tail (peak 0.005 < PushAudio VAD threshold 0.018):
+			// first 500ms lets preview advance to activeAudioEnd (10350ms),
+			// then 4000ms remains unpreviewed with activeEnd <= previewed.
+			pushOMLXAudio(t, s, 500, 0.005)
+			time.Sleep(120 * time.Millisecond)
+			synctest.Wait()
+			pushOMLXAudio(t, s, 4000, 0.005)
+			time.Sleep(120 * time.Millisecond)
+			synctest.Wait()
+
+			s.mu.Lock()
+			activeEnd := activeAudioEnd(s.audio, s.baseSample, s.lastSpeechSample)
+			previewed := s.previewed
+			s.mu.Unlock()
+			if activeEnd > previewed {
+				t.Fatalf("expected VAD activeEnd (%d) <= previewed (%d) for quiet tail", activeEnd, previewed)
+			}
+			callsBeforeFinish := len(lengthsMs)
+
+			got, usedInc, err := s.FinishIncremental(t.Context())
+			if err != nil {
+				t.Fatalf("FinishIncremental failed: %v", err)
+			}
+			if !usedInc {
+				t.Fatal("expected usedIncremental=true for quiet trailing speech within incremental window")
+			}
+			if len(lengthsMs) != callsBeforeFinish+1 {
+				t.Fatalf("expected 1 incremental tail call on quiet tail, got lengths=%v", lengthsMs)
+			}
+			// Unpreviewed tail (14500 - 10350 = 4150ms) + overlap (450ms) = 4600ms, far smaller than 14500ms.
+			if gotMs := lengthsMs[len(lengthsMs)-1]; gotMs != 4600 {
+				t.Fatalf("expected incremental quiet-tail window 4600ms, got %dms (all=%v)", gotMs, lengthsMs)
+			}
+			if got.Text != "今天开会讨论发布计划，最后补充轻声结尾十四个字" {
+				t.Fatalf("quiet trailing speech was skipped or mismerged: %q", got.Text)
+			}
+			if len(finals) != 1 || finals[0].Text != got.Text || !finals[0].Final {
+				t.Fatalf("expected final partial emitted, got %+v", finals)
+			}
+		})
+	})
+
+	t.Run("quiet_tail_exceeds_incremental_limit_falls_back_to_replay", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			var lengthsMs []int
+			s := &omlxStreamSession{
+				ctx:  ctx,
+				stop: stop,
+				done: make(chan struct{}),
+				transcribe: func(_ context.Context, audio domain.AudioBuffer) (domain.Transcription, error) {
+					lengthsMs = append(lengthsMs, len(audio.Samples)*1000/wavRate)
+					if len(lengthsMs) <= 2 {
+						return domain.Transcription{Text: "前半段文本", Language: "zh"}, nil
+					}
+					return domain.Transcription{Text: "前半段文本加上很长的轻声结尾", Language: "zh"}, nil
+				},
+			}
+			go s.preview(100 * time.Millisecond)
+
+			pushOMLXAudio(t, s, 5000, 0.05)
+			time.Sleep(120 * time.Millisecond)
+			synctest.Wait()
+			pushOMLXAudio(t, s, 500, 0.005)
+			time.Sleep(120 * time.Millisecond)
+			synctest.Wait()
+			// 9000ms unpreviewed quiet tail exceeds omlxMaxIncrementalTailSeconds (8s).
+			pushOMLXAudio(t, s, 9000, 0.005)
+			time.Sleep(120 * time.Millisecond)
+			synctest.Wait()
+
+			s.mu.Lock()
+			activeEnd := activeAudioEnd(s.audio, s.baseSample, s.lastSpeechSample)
+			previewed := s.previewed
+			s.mu.Unlock()
+			if activeEnd > previewed {
+				t.Fatalf("expected VAD activeEnd (%d) <= previewed (%d)", activeEnd, previewed)
+			}
+
+			got, usedInc, err := s.FinishIncremental(t.Context())
+			if err != nil {
+				t.Fatalf("FinishIncremental replay fallback failed: %v", err)
+			}
+			if usedInc {
+				t.Fatal("expected usedIncremental=false when quiet tail exceeds max incremental tail")
+			}
+			if got.Text != "前半段文本加上很长的轻声结尾" {
+				t.Fatalf("unexpected replay text: %q", got.Text)
+			}
+			if gotMs := lengthsMs[len(lengthsMs)-1]; gotMs != 14500 {
+				t.Fatalf("expected full replay window 14500ms, got %dms (all=%v)", gotMs, lengthsMs)
+			}
+		})
+	})
+
+	t.Run("sub_threshold_ambient_noise_reuses_zero_calls", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			var calls int
+			s := &omlxStreamSession{
+				ctx:  ctx,
+				stop: stop,
+				done: make(chan struct{}),
+				transcribe: func(_ context.Context, _ domain.AudioBuffer) (domain.Transcription, error) {
+					calls++
+					return domain.Transcription{Text: "只有极低底噪的尾音", Language: "zh"}, nil
+				},
+			}
+			go s.preview(100 * time.Millisecond)
+
+			pushOMLXAudio(t, s, 2000, 0.05)
+			time.Sleep(120 * time.Millisecond)
+			synctest.Wait()
+			// Peak 0.002 < 0.003 silence guard threshold.
+			pushOMLXAudio(t, s, 500, 0.002)
+			time.Sleep(120 * time.Millisecond)
+			synctest.Wait()
+			pushOMLXAudio(t, s, 2000, 0.002)
+			callsBeforeFinish := calls
+
+			got, usedInc, err := s.FinishIncremental(t.Context())
+			if err != nil {
+				t.Fatalf("FinishIncremental failed: %v", err)
+			}
+			if !usedInc {
+				t.Fatal("expected usedIncremental=true for sub-threshold ambient noise")
+			}
+			if calls != callsBeforeFinish {
+				t.Fatalf("expected 0 extra transcribe calls for peak < 0.003, got %d extra", calls-callsBeforeFinish)
+			}
+			if got.Text != "只有极低底噪的尾音" {
+				t.Fatalf("unexpected text: %q", got.Text)
+			}
+		})
+	})
+}
