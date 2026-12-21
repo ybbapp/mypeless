@@ -53,6 +53,16 @@ func (f *handsetFixture) pose(value string) {
 	f.sample("posture", handsetEvent{Epoch: f.monitored, Posture: value})
 }
 
+func (f *handsetFixture) posePitch(value string, pitchDeg float64, faceDown, sideways bool) {
+	f.sample("posture", handsetEvent{
+		Epoch:    f.monitored,
+		Posture:  value,
+		PitchDeg: &pitchDeg,
+		FaceDown: &faceDown,
+		Sideways: sideways,
+	})
+}
+
 func (f *handsetFixture) level(v float32) {
 	f.audioLevel(v, f.clock)
 }
@@ -447,10 +457,14 @@ func TestRaiseToSpeakSilentTimeout(t *testing.T) {
 		t.Fatal("short noise spike should not trigger start")
 	}
 
-	// Remain silent until 1.8s arming window expires: silent exit, zero vibration.
-	f.advance(1680)
+	// Remain silent until 2.2s arming window expires: silent exit, zero vibration.
+	f.advance(2079)
+	if !f.arming || f.automatic {
+		t.Fatal("arming window should remain active before 2.2s")
+	}
+	f.advance(1)
 	if f.arming || f.automatic {
-		t.Fatal("arming window should expire silently after 1.8s")
+		t.Fatal("arming window should expire silently after 2.2s")
 	}
 	f.check(t)
 
@@ -546,6 +560,197 @@ func TestRaiseToSpeakSilenceAutoStop(t *testing.T) {
 	if f.automatic || f.arming {
 		t.Fatal("should exit cleanly after silence stop")
 	}
+}
+
+func TestRaiseToSpeakNaturalLowerWithoutFlat(t *testing.T) {
+	f := newHandsetFixture()
+	f.armRaiseOnly()
+
+	// Resting low at 20° primes loweredSeen, then raising to 70° arms & starts on speech.
+	f.posePitch("flat", 20, false, false)
+	f.posePitch("raised", 70, false, false)
+	f.advance(220)
+	if !f.arming {
+		t.Fatal("expected arming at 70°")
+	}
+	f.level(0.15)
+	f.advance(160)
+	f.level(0.15)
+	f.check(t, "start")
+
+	// Speak for 500ms, then gently lower to 48° (natural viewing angle, still "raised", NOT flat!).
+	f.advance(500)
+	f.level(0.14)
+	f.posePitch("raised", 48, false, false)
+	f.advance(299)
+	f.check(t, "start")
+	f.advance(1)
+	f.check(t, "start", "stop")
+	if f.automatic || f.raiseTriggered {
+		t.Fatal("natural lowering from 70° to 48° should stop within 300ms")
+	}
+
+	// Anti-retrigger: continuing to hold at 48° must NOT immediately re-arm in a loop.
+	f.advance(600)
+	f.level(0.20)
+	f.advance(300)
+	f.level(0.20)
+	if f.arming || f.automatic {
+		t.Fatal("must not re-trigger while still holding at 48° after stop")
+	}
+	f.check(t, "start", "stop")
+
+	// Lowering further to 35° (<= 42°) re-primes for the next intentional raise.
+	f.posePitch("flat", 35, false, false)
+	f.posePitch("raised", 68, false, false)
+	f.advance(220)
+	if !f.arming {
+		t.Fatal("expected clean re-arm after lowering to 35° and raising again")
+	}
+}
+
+func TestRaiseToSpeakJitterWithinEightDegreesDoesNotCutoff(t *testing.T) {
+	f := newHandsetFixture()
+	f.armRaiseOnly()
+
+	f.posePitch("flat", 18, false, false)
+	f.posePitch("raised", 70, false, false)
+	f.advance(220)
+	f.level(0.16)
+	f.advance(160)
+	f.level(0.16)
+	f.check(t, "start")
+
+	// Natural ±8° hand movement (up to 78°, down to 62°) while speaking must never cut off.
+	for _, pitch := range []float64{74, 78, 72, 65, 62, 68, 75, 63, 70} {
+		f.posePitch("raised", pitch, false, false)
+		f.level(0.12)
+		f.advance(200)
+	}
+	if !f.automatic || !f.raiseTriggered {
+		t.Fatal("±8° speaking jitter must not cut off recording")
+	}
+	f.check(t, "start")
+}
+
+func TestRaiseToSpeakObliqueLiftAndLowerStop(t *testing.T) {
+	f := newHandsetFixture()
+	f.armRaiseOnly()
+
+	// Phone rests on desk at 15°, then user lifts obliquely to 42° (+27° >= 16°, >= 36°) like WeChat voice.
+	f.posePitch("flat", 15, false, false)
+	f.advance(100)
+	f.posePitch("flat", 26, false, false)
+	f.advance(80)
+	f.posePitch("flat", 35, false, false)
+	f.advance(80)
+	f.posePitch("upright", 42, false, false)
+	f.advance(219)
+	if f.arming {
+		t.Fatal("armed before 220ms hold")
+	}
+	f.advance(1)
+	if !f.arming {
+		t.Fatal("oblique 15° -> 42° lift should arm")
+	}
+
+	// Speaking starts recording; small jitter around 42° keeps recording alive.
+	f.level(0.15)
+	f.advance(160)
+	f.level(0.15)
+	f.check(t, "start")
+	f.advance(300)
+	f.posePitch("upright", 38, false, false)
+	f.level(0.12)
+	f.advance(300)
+	if !f.automatic {
+		t.Fatal("slight jitter during oblique 42° hold should not cut off")
+	}
+
+	// Lowering back to 22° (42 - 22 = 20° >= 18°) stops cleanly in 300ms.
+	f.posePitch("flat", 22, false, false)
+	f.advance(299)
+	f.check(t, "start")
+	f.advance(1)
+	f.check(t, "start", "stop")
+
+	// Staying at 22° must not re-trigger; lifting again to 42° starts a fresh round.
+	f.advance(500)
+	if f.arming || f.automatic {
+		t.Fatal("must not re-trigger at 22°")
+	}
+	f.posePitch("upright", 42, false, false)
+	f.advance(220)
+	if !f.arming {
+		t.Fatal("second oblique lift 22° -> 42° should arm")
+	}
+}
+
+func TestRaiseToSpeakLowerStopNotInterruptedByFrictionNoise(t *testing.T) {
+	f := newHandsetFixture()
+	f.armRaiseOnly()
+
+	f.posePitch("flat", 15, false, false)
+	f.posePitch("raised", 68, false, false)
+	f.advance(220)
+	f.level(0.16)
+	f.advance(160)
+	f.level(0.16)
+	f.check(t, "start")
+	f.advance(500)
+
+	// Begin natural lowering (68° -> 46°) accompanied by loud sleeve/hand rustle.
+	f.posePitch("raised", 46, false, false)
+	for range 5 {
+		f.advance(50)
+		f.level(0.28) // loud rustling noise while lowering
+	}
+	f.check(t, "start")
+	f.advance(49)
+	f.level(0.25)
+	f.check(t, "start")
+	f.advance(1)
+	f.check(t, "start", "stop")
+}
+
+func TestRaiseToSpeakSidewaysAndUprightExitStop(t *testing.T) {
+	f := newHandsetFixture()
+	f.armRaiseOnly()
+
+	// Sideways rotation exits recording cleanly within 450ms even with noise.
+	f.posePitch("flat", 20, false, false)
+	f.posePitch("raised", 52, false, false)
+	f.advance(220)
+	f.level(0.15)
+	f.advance(160)
+	f.level(0.15)
+	f.check(t, "start")
+	f.advance(500)
+
+	f.posePitch("upright", 41, false, true)
+	f.advance(200)
+	f.level(0.12)
+	f.advance(249)
+	f.check(t, "start")
+	f.advance(1)
+	f.check(t, "start", "stop")
+
+	// Legacy posture-only exit from "raised" to "upright" also finishes in 450ms instead of hanging.
+	f2 := newHandsetFixture()
+	f2.armRaiseOnly()
+	f2.pose("flat")
+	f2.pose("raised")
+	f2.advance(220)
+	f2.level(0.15)
+	f2.advance(160)
+	f2.level(0.15)
+	f2.check(t, "start")
+	f2.advance(500)
+	f2.pose("upright")
+	f2.advance(449)
+	f2.check(t, "start")
+	f2.advance(1)
+	f2.check(t, "start", "stop")
 }
 
 func TestRaiseToSpeakBlockedPostures(t *testing.T) {

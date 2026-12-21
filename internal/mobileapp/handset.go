@@ -3,6 +3,7 @@ package mobileapp
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -15,13 +16,23 @@ const (
 	proximityStartDelay   = 250 * time.Millisecond
 	proximityStopDelay    = 300 * time.Millisecond
 	raiseHoldDelay        = 220 * time.Millisecond
-	raiseArmWindow        = 1800 * time.Millisecond
+	raiseArmWindow        = 2200 * time.Millisecond
 	raiseVoiceHold        = 160 * time.Millisecond
 	raiseLowerDelay       = 300 * time.Millisecond
+	raiseUprightExitDelay = 450 * time.Millisecond
 	raiseSilenceDelay     = 1400 * time.Millisecond
 	minHandsetDuration    = 450 * time.Millisecond
 	raiseVoiceThreshold   = float32(0.07)
 	raiseSilenceThreshold = float32(0.045)
+
+	raiseLowPostureMaxDeg = 42.0 // resting/low hold angle that primes loweredSeen
+	raiseEnterPitchDeg    = 48.0 // absolute pitch angle for raised-to-mouth
+	raiseRelativeMinPitch = 36.0 // minimum pitch for oblique relative lift
+	raiseRelativeLiftDeg  = 16.0 // required upward delta from low baseline
+	raiseDropStopDeltaDeg = 18.0 // relative drop from peak pitch to end recording
+	raiseLowStopPitchDeg  = 38.0 // low-pitch stop floor for standard (>=48°) raises
+	raiseObliqueStopDeg   = 28.0 // low-pitch stop floor for oblique (<48°) raises
+	raiseBaselineSettle   = 1500 * time.Millisecond
 )
 
 type handsetPreferences struct {
@@ -41,10 +52,17 @@ type handsetEvent struct {
 	ProximityAvailable, RaiseAvailable *bool
 	Near                               *bool
 	Posture                            string
+	PitchDeg                           *float64
+	FaceDown                           *bool
+	Sideways                           bool
+}
+
+func isBlockedPosture(posture string) bool {
+	return posture == "faceDown" || posture == "upsideDown"
 }
 
 func isLoweredPosture(posture string) bool {
-	return posture == "flat" || posture == "faceDown" || posture == "upsideDown"
+	return posture == "flat" || isBlockedPosture(posture)
 }
 
 func isUprightPosture(posture string) bool {
@@ -62,8 +80,19 @@ type handsetController struct {
 	farSeen, near, loweredSeen                 bool
 	arming, automatic, raiseTriggered          bool
 	posture                                    string
+	hasPitch                                   bool
+	pitchDeg                                   float64
+	faceDown, sideways                         bool
+	hasLowBaseline                             bool
+	lowBaselineDeg                             float64
+	lowCandidateDeg                            float64
+	lowCandidateSince                          time.Time
+	hasPeakPitch                               bool
+	peakPitchDeg                               float64
+	sawRaised                                  bool
 	started                                    time.Time
 	voiceAboveSince, silenceSince, lowerSince  time.Time
+	uprightExitSince                           time.Time
 	pending                                    func()
 	timerID                                    int
 	timerDeadline                              time.Time
@@ -75,6 +104,108 @@ type handsetController struct {
 	send                                       func(string) bool
 	vibrate                                    func(string)
 	refresh                                    func()
+}
+
+func (h *handsetController) isLoweredForRearm() bool {
+	if h.faceDown || isBlockedPosture(h.posture) {
+		return true
+	}
+	if h.hasPitch {
+		return h.pitchDeg <= raiseLowPostureMaxDeg
+	}
+	return isLoweredPosture(h.posture)
+}
+
+func (h *handsetController) isRaisedForStart() bool {
+	if h.faceDown || h.sideways || isBlockedPosture(h.posture) {
+		return false
+	}
+	if !h.hasPitch {
+		return h.posture == "raised"
+	}
+	if h.posture == "raised" || h.pitchDeg >= raiseEnterPitchDeg {
+		return true
+	}
+	return h.hasLowBaseline && h.pitchDeg >= raiseRelativeMinPitch && h.pitchDeg-h.lowBaselineDeg >= raiseRelativeLiftDeg
+}
+
+func (h *handsetController) shouldLowerStop() bool {
+	if h.faceDown || isBlockedPosture(h.posture) {
+		return true
+	}
+	if !h.hasPitch {
+		return isLoweredPosture(h.posture)
+	}
+	if h.hasPeakPitch && h.pitchDeg <= h.peakPitchDeg-raiseDropStopDeltaDeg {
+		return true
+	}
+	if h.hasPeakPitch && h.peakPitchDeg < raiseEnterPitchDeg {
+		return h.pitchDeg <= raiseObliqueStopDeg
+	}
+	return h.pitchDeg <= raiseLowStopPitchDeg || h.posture == "flat"
+}
+
+func (h *handsetController) shouldUprightExitStop() bool {
+	return h.sideways || (h.sawRaised && h.posture == "upright")
+}
+
+func (h *handsetController) resetRearmBaseline() {
+	h.lowCandidateSince = time.Time{}
+	if h.isLoweredForRearm() {
+		h.loweredSeen = true
+		if h.hasPitch {
+			h.hasLowBaseline = true
+			h.lowBaselineDeg = h.pitchDeg
+		} else {
+			h.hasLowBaseline = false
+			h.lowBaselineDeg = 0
+		}
+	} else {
+		h.loweredSeen = false
+		h.hasLowBaseline = false
+		h.lowBaselineDeg = 0
+	}
+}
+
+func (h *handsetController) updateLowBaseline(now time.Time) {
+	if !h.hasPitch {
+		if isLoweredPosture(h.posture) {
+			h.loweredSeen = true
+		}
+		return
+	}
+	if h.faceDown || isBlockedPosture(h.posture) {
+		h.loweredSeen = true
+		if !h.hasLowBaseline || h.pitchDeg < h.lowBaselineDeg {
+			h.lowBaselineDeg = h.pitchDeg
+			h.hasLowBaseline = true
+		}
+		h.lowCandidateSince = time.Time{}
+		return
+	}
+	// Preserve the low baseline while actively lifting into raise or holding in arming.
+	if (h.arming || h.loweredSeen) && h.isRaisedForStart() {
+		h.lowCandidateSince = time.Time{}
+		return
+	}
+	if h.pitchDeg <= raiseLowPostureMaxDeg || isLoweredPosture(h.posture) {
+		h.loweredSeen = true
+		if !h.hasLowBaseline || h.pitchDeg < h.lowBaselineDeg {
+			h.lowBaselineDeg = h.pitchDeg
+			h.hasLowBaseline = true
+			h.lowCandidateSince = time.Time{}
+		} else if h.pitchDeg > h.lowBaselineDeg {
+			if h.lowCandidateSince.IsZero() || math.Abs(h.pitchDeg-h.lowCandidateDeg) > 4.0 {
+				h.lowCandidateDeg = h.pitchDeg
+				h.lowCandidateSince = now
+			} else if now.Sub(h.lowCandidateSince) >= raiseBaselineSettle {
+				h.lowBaselineDeg = h.lowCandidateDeg
+				h.lowCandidateSince = time.Time{}
+			}
+		}
+		return
+	}
+	h.lowCandidateSince = time.Time{}
 }
 
 func (h *handsetController) update(g handsetGate) {
@@ -94,7 +225,12 @@ func (h *handsetController) update(g handsetGate) {
 		h.known, h.available, h.screenOff = false, false, false
 		h.proximityAvailable, h.raiseAvailable = false, false
 		h.arming, h.posture = false, ""
-		h.voiceAboveSince, h.silenceSince, h.lowerSince = time.Time{}, time.Time{}, time.Time{}
+		h.hasPitch, h.pitchDeg = false, 0
+		h.faceDown, h.sideways = false, false
+		h.hasLowBaseline, h.lowBaselineDeg = false, 0
+		h.lowCandidateDeg, h.lowCandidateSince = 0, time.Time{}
+		h.hasPeakPitch, h.peakPitchDeg, h.sawRaised = false, 0, false
+		h.voiceAboveSince, h.silenceSince, h.lowerSince, h.uprightExitSince = time.Time{}, time.Time{}, time.Time{}, time.Time{}
 		if h.automatic {
 			h.automatic = false
 			h.raiseTriggered = false
@@ -118,9 +254,10 @@ func (h *handsetController) ended() {
 	h.automatic = false
 	h.raiseTriggered = false
 	h.arming = false
-	h.voiceAboveSince, h.silenceSince, h.lowerSince = time.Time{}, time.Time{}, time.Time{}
+	h.hasPeakPitch, h.peakPitchDeg, h.sawRaised = false, 0, false
+	h.voiceAboveSince, h.silenceSince, h.lowerSince, h.uprightExitSince = time.Time{}, time.Time{}, time.Time{}, time.Time{}
 	h.farSeen = !h.near
-	h.loweredSeen = isLoweredPosture(h.posture)
+	h.resetRearmBaseline()
 }
 
 func (h *handsetController) sample(name string, e handsetEvent) {
@@ -149,12 +286,40 @@ func (h *handsetController) sample(name string, e handsetEvent) {
 			h.arming = false
 			h.farSeen = false
 			h.loweredSeen = false
-			h.voiceAboveSince = time.Time{}
+			h.hasLowBaseline, h.lowBaselineDeg = false, 0
+			h.lowCandidateSince = time.Time{}
+			h.hasPeakPitch, h.peakPitchDeg, h.sawRaised = false, 0, false
+			h.voiceAboveSince, h.uprightExitSince = time.Time{}, time.Time{}
 		}
 	case "posture":
+		now := h.currentTime()
 		h.posture = e.Posture
-		if isLoweredPosture(e.Posture) && !h.automatic {
-			h.loweredSeen = true
+		if e.FaceDown != nil {
+			h.faceDown = *e.FaceDown
+		} else {
+			h.faceDown = e.Posture == "faceDown"
+		}
+		h.sideways = e.Sideways
+		if e.PitchDeg != nil {
+			h.hasPitch = true
+			h.pitchDeg = *e.PitchDeg
+		} else {
+			h.hasPitch = false
+			h.pitchDeg = 0
+		}
+		if (h.automatic && h.raiseTriggered) || h.arming {
+			if h.automatic && h.raiseTriggered && h.posture == "raised" {
+				h.sawRaised = true
+			}
+			if h.hasPitch && !h.faceDown && !isBlockedPosture(h.posture) {
+				if !h.hasPeakPitch || h.pitchDeg > h.peakPitchDeg {
+					h.peakPitchDeg = h.pitchDeg
+					h.hasPeakPitch = true
+				}
+			}
+		}
+		if !h.automatic {
+			h.updateLowBaseline(now)
 		}
 	case "proximity":
 		if e.Near == nil || !h.proximityAvailable {
@@ -189,17 +354,26 @@ func (h *handsetController) audioLevel(level float32, now time.Time) {
 				h.arming = false
 				h.voiceAboveSince = time.Time{}
 				h.loweredSeen = false
+				h.hasLowBaseline = false
+				h.lowCandidateSince = time.Time{}
 				h.awaitingResult = false
 				h.started = now
 				h.automatic = true
 				h.raiseTriggered = true
+				h.hasPeakPitch = h.hasPitch
+				h.peakPitchDeg = h.pitchDeg
+				h.sawRaised = h.posture == "raised"
 				h.silenceSince = time.Time{}
 				h.lowerSince = time.Time{}
+				h.uprightExitSince = time.Time{}
 				if h.gate.practice || h.send("start") {
 					h.vibrate("start")
 				} else {
 					h.automatic = false
 					h.raiseTriggered = false
+					h.hasPeakPitch = false
+					h.peakPitchDeg = 0
+					h.sawRaised = false
 					h.vibrate("cancel")
 				}
 				h.refresh()
@@ -211,8 +385,18 @@ func (h *handsetController) audioLevel(level float32, now time.Time) {
 	}
 	if h.automatic && h.raiseTriggered {
 		if level >= raiseSilenceThreshold {
+			changed := false
 			if !h.silenceSince.IsZero() {
 				h.silenceSince = time.Time{}
+				changed = true
+			}
+			// Speech energy only defers non-sideways upright exit above the low floor;
+			// lowering gestures (lowerSince) are never reset by hand or sleeve noise.
+			if !h.uprightExitSince.IsZero() && !h.sideways && h.hasPitch && h.pitchDeg > raiseLowStopPitchDeg {
+				h.uprightExitSince = now
+				changed = true
+			}
+			if changed {
 				h.reschedule()
 			}
 		} else {
@@ -305,10 +489,10 @@ func (h *handsetController) reschedule() {
 			return
 		}
 
-		// Raise-triggered recording: end on 300ms lowered OR 1.4s silence pause.
+		// Raise-triggered recording: end on 300ms relative/low drop, 450ms upright exit, OR 1.4s silence.
 		now := h.currentTime()
 		var deadline time.Time
-		if isLoweredPosture(h.posture) {
+		if h.shouldLowerStop() {
 			if h.lowerSince.IsZero() {
 				h.lowerSince = now
 			}
@@ -325,6 +509,26 @@ func (h *handsetController) reschedule() {
 			deadline = d
 		} else {
 			h.lowerSince = time.Time{}
+		}
+		if h.shouldUprightExitStop() {
+			if h.uprightExitSince.IsZero() {
+				h.uprightExitSince = now
+			}
+			d := h.uprightExitSince.Add(raiseUprightExitDelay)
+			if !d.After(now) {
+				h.clearTimer()
+				action := "stop"
+				if now.Sub(h.started) < minHandsetDuration {
+					action = "cancel"
+				}
+				h.finish(action)
+				return
+			}
+			if deadline.IsZero() || d.Before(deadline) {
+				deadline = d
+			}
+		} else {
+			h.uprightExitSince = time.Time{}
 		}
 		if !h.silenceSince.IsZero() {
 			d := h.silenceSince.Add(raiseSilenceDelay)
@@ -348,8 +552,9 @@ func (h *handsetController) reschedule() {
 		h.scheduleAt(deadline, func() {
 			now := h.currentTime()
 			lowerDone := !h.lowerSince.IsZero() && now.Sub(h.lowerSince) >= raiseLowerDelay
+			uprightDone := !h.uprightExitSince.IsZero() && now.Sub(h.uprightExitSince) >= raiseUprightExitDelay
 			silenceDone := !h.silenceSince.IsZero() && now.Sub(h.silenceSince) >= raiseSilenceDelay
-			if lowerDone || silenceDone {
+			if lowerDone || uprightDone || silenceDone {
 				action := "stop"
 				if now.Sub(h.started) < minHandsetDuration {
 					action = "cancel"
@@ -398,35 +603,45 @@ func (h *handsetController) reschedule() {
 		return
 	}
 
-	// Raise-to-Speak silent arming window (1.8s waiting for speech onset).
+	// Raise-to-Speak silent arming window (2.2s waiting for speech onset).
 	if h.arming {
-		if !h.raiseAvailable || isLoweredPosture(h.posture) || (!h.gate.practice && !h.gate.micLive) {
+		droppedFromPeak := h.hasPitch && h.hasPeakPitch && h.pitchDeg <= h.peakPitchDeg-raiseDropStopDeltaDeg
+		if !h.raiseAvailable || !h.isRaisedForStart() || droppedFromPeak || (!h.gate.practice && !h.gate.micLive) {
 			h.arming = false
 			h.voiceAboveSince = time.Time{}
+			h.hasPeakPitch = false
+			h.peakPitchDeg = 0
 			h.clearTimer()
+			h.resetRearmBaseline()
 		}
 		return
 	}
 
-	// Idle: require prior lowered posture, then 220ms stable "raised" before arming.
-	raiseReady := h.raiseAvailable && h.loweredSeen && h.posture == "raised" && (h.gate.practice || h.gate.micLive)
+	// Idle: require prior lowered posture, then 220ms stable raised posture before arming.
+	raiseReady := h.raiseAvailable && h.loweredSeen && h.isRaisedForStart() && (h.gate.practice || h.gate.micLive)
 	if !raiseReady {
 		h.clearTimer()
 		return
 	}
 	h.scheduleOnce(raiseHoldDelay, func() {
-		if !h.watching || h.automatic || h.near || h.posture != "raised" || (!h.gate.practice && !h.gate.micLive) {
+		if !h.watching || h.automatic || h.near || !h.isRaisedForStart() || (!h.gate.practice && !h.gate.micLive) {
 			return
 		}
 		h.arming = true
 		h.loweredSeen = false
 		h.voiceAboveSince = time.Time{}
+		h.hasPeakPitch = h.hasPitch
+		h.peakPitchDeg = h.pitchDeg
 		h.scheduleExact(raiseArmWindow, func() {
 			if !h.arming || h.automatic {
 				return
 			}
 			h.arming = false
 			h.voiceAboveSince = time.Time{}
+			h.hasPeakPitch = false
+			h.peakPitchDeg = 0
+			h.hasLowBaseline = false
+			h.lowCandidateSince = time.Time{}
 		})
 	})
 }
@@ -435,8 +650,9 @@ func (h *handsetController) finish(action string) {
 	h.automatic = false
 	h.raiseTriggered = false
 	h.arming = false
-	h.voiceAboveSince, h.silenceSince, h.lowerSince = time.Time{}, time.Time{}, time.Time{}
-	h.loweredSeen = isLoweredPosture(h.posture)
+	h.hasPeakPitch, h.peakPitchDeg, h.sawRaised = false, 0, false
+	h.voiceAboveSince, h.silenceSince, h.lowerSince, h.uprightExitSince = time.Time{}, time.Time{}, time.Time{}, time.Time{}
+	h.resetRearmBaseline()
 	if h.gate.practice {
 		h.practiced = action == "stop"
 	} else {
