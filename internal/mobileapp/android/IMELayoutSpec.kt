@@ -30,6 +30,19 @@ internal object IMELayoutSpec {
     const val INLINE_NORMAL_RESERVED_CHROME_DP = 90 // [drawer 36dp] + [mic 38dp] + [horizontal paddings 16dp]
     const val INLINE_SECURE_RESERVED_CHROME_DP = 16 // horizontal paddings only
 
+    // Precision Squircle chrome geometry inside TopStrip
+    const val PORTRAIT_SQUIRCLE_SIZE_DP = 34
+    const val PORTRAIT_SQUIRCLE_RADIUS_DP = 10
+    const val LANDSCAPE_SQUIRCLE_SIZE_DP = 30
+    const val LANDSCAPE_SQUIRCLE_RADIUS_DP = 9
+    const val TOP_STRIP_CAPSULE_RADIUS_DP = 11
+
+    fun squircleSizeDp(landscape: Boolean): Int =
+        if (landscape) LANDSCAPE_SQUIRCLE_SIZE_DP else PORTRAIT_SQUIRCLE_SIZE_DP
+
+    fun squircleRadiusDp(landscape: Boolean): Int =
+        if (landscape) LANDSCAPE_SQUIRCLE_RADIUS_DP else PORTRAIT_SQUIRCLE_RADIUS_DP
+
     fun topStripDp(landscape: Boolean): Int =
         if (landscape) LANDSCAPE_TOP_STRIP_DP else PORTRAIT_TOP_STRIP_DP
 
@@ -321,4 +334,55 @@ internal object IMEKeyboardLayoutSpec {
         val beforeSpace = textBeforeCursor[len - 2]
         return beforeSpace.isLetterOrDigit()
     }
+}
+
+internal enum class DrawerToolId {
+    CLIPBOARD,
+    AI_POLISH,
+    SWITCH_IME,
+    ONE_HANDED,
+    NUMPAD,
+    HIDE_KEYBOARD
+}
+
+/**
+ * Pure Kotlin specification for the deduplicated 2x3 drawer tool deck:
+ * - Host switching lives exclusively in the drawer top bar center pill.
+ * - Voice dictation lives exclusively in the main keyboard top bar Mint wave pill.
+ * - Settings lives exclusively in the drawer top bar right Squircle button.
+ * - The 2x3 grid owns exactly 6 non-overlapping utility cards with dynamic subtitles.
+ */
+internal object IMEDrawerSpec {
+    const val ROWS = 2
+    const val COLS = 3
+    const val TOTAL_CARDS = ROWS * COLS // 6
+
+    val ROW_1 = listOf(
+        DrawerToolId.CLIPBOARD,
+        DrawerToolId.AI_POLISH,
+        DrawerToolId.SWITCH_IME
+    )
+
+    val ROW_2 = listOf(
+        DrawerToolId.ONE_HANDED,
+        DrawerToolId.NUMPAD,
+        DrawerToolId.HIDE_KEYBOARD
+    )
+
+    val ALL_CARDS = ROW_1 + ROW_2
+
+    fun clipboardSubtitle(hasShareLink: Boolean, hasContent: Boolean): String = when {
+        hasShareLink -> "含分享链接"
+        hasContent -> "点击查看"
+        else -> "剪贴板为空"
+    }
+
+    fun oneHandedSubtitle(mode: OneHandedMode): String = when (mode) {
+        OneHandedMode.NORMAL -> "全宽"
+        OneHandedMode.LEFT -> "左手"
+        OneHandedMode.RIGHT -> "右手"
+    }
+
+    fun numpadSubtitle(isNumpadActive: Boolean): String =
+        if (isNumpadActive) "返回字母" else "3×4 大键"
 }

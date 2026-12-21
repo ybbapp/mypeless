@@ -113,6 +113,9 @@ class MypelessIME : InputMethodService() {
         syntheticClipSeq++
         if (::keyboard.isInitialized && !input.session.secure) {
             inspectClipboardForPrompt()
+            if (drawerVisible && drawerSubPage == DrawerSubPage.GRID) {
+                renderDrawer()
+            }
             refreshTopStrip()
         }
     }
@@ -873,7 +876,7 @@ class MypelessIME : InputMethodService() {
         )
     }
 
-    // ---- Quick Drawer Panel (2×4 large card grid + host picker + clipboard sheet) ----
+    // ---- Quick Drawer Panel (deduplicated 2×3 wide tool deck + host picker + clipboard sheet) ----
 
     private fun chooseHost(id: String) {
         choice = id
@@ -901,16 +904,42 @@ class MypelessIME : InputMethodService() {
         }
     }
 
+    /**
+     * Toast-free clipboard availability check for the 2x3 drawer card subtitle.
+     * Reuses the already-cached clip state or checks primaryClipDescription MIME types
+     * without reading primaryClip (preserving zero Android 12+ repeated clipboard Toasts).
+     */
+    private fun inspectDrawerClipboardBadge(): Pair<Boolean, Boolean> {
+        if (input.session.secure) return false to false
+        val hasLink = !cachedClipExtractedUrl.isNullOrEmpty()
+        if (hasLink) return true to true
+        if (!cachedClipText.isNullOrBlank() || cachedClipSensitive) return false to true
+        val desc = runCatching { clipboard?.primaryClipDescription }.getOrNull() ?: return false to false
+        val hasTextMime = (0 until desc.mimeTypeCount).any { idx ->
+            val mime = desc.getMimeType(idx)
+            mime.startsWith("text/") ||
+                mime == ClipDescription.MIMETYPE_TEXT_PLAIN ||
+                mime == ClipDescription.MIMETYPE_TEXT_HTML
+        }
+        return false to hasTextMime
+    }
+
     private fun renderDrawerGrid() {
         with(keyboard) {
             drawerPanel.removeAllViews()
             val gap = dp(if (landscape) 6 else 8)
-            val iconSizeDp = if (landscape) 20 else 23
+            val badgeSizePx = dp(if (landscape) 28 else 34)
+            val badgeRadiusDp = if (landscape) 8 else 10
+            val iconSizeDp = if (landscape) 18 else 20
 
-            fun addCard(
+            fun addToolCard(
                 row: LinearLayout,
                 title: String,
+                subtitle: String,
                 icon: android.graphics.drawable.Drawable,
+                badgeFill: Int,
+                badgeBorder: Int = android.graphics.Color.TRANSPARENT,
+                subtitleColor: Int = secondaryInk,
                 active: Boolean = false,
                 addStartMargin: Boolean = false,
                 onClick: () -> Unit
@@ -923,88 +952,187 @@ class MypelessIME : InputMethodService() {
                         radiusDp = 14,
                         hInsetDp = 0f,
                         vInsetDp = 0f,
-                        border = if (active) accent else cardBorder
+                        border = if (active) accent else cardBorder,
+                        borderWidthDp = if (active) 0.75f else 0.5f
                     )
-                    setPadding(dp(4), dp(6), dp(4), dp(6))
+                    setPadding(dp(6), dp(if (landscape) 5 else 8), dp(6), dp(if (landscape) 5 else 8))
                     setOnClickListener {
                         performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                         playKeySound()
                         onClick()
                     }
                 }
-                val iconView = ImageView(context).apply {
-                    scaleType = ImageView.ScaleType.CENTER
-                    setImageDrawable(icon)
+                val iconBadge = android.widget.FrameLayout(context).apply {
+                    background = cardDrawable(
+                        fill = badgeFill,
+                        border = badgeBorder,
+                        radiusDp = badgeRadiusDp,
+                        borderWidthDp = 0.5f
+                    )
+                    val iv = ImageView(context).apply {
+                        scaleType = ImageView.ScaleType.CENTER
+                        setImageDrawable(icon)
+                    }
+                    addView(
+                        iv,
+                        android.widget.FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            Gravity.CENTER
+                        )
+                    )
                 }
-                val textView = label(title).apply {
-                    textSize = if (landscape) 11f else 12f
+                val titleView = label(title).apply {
+                    textSize = if (landscape) 12f else 12.5f
                     typeface = mediumTypeface
-                    setTextColor(if (active) accentText else secondaryInk)
+                    setTextColor(if (active) accentText else ink)
                     setSingleLine()
                     ellipsize = TextUtils.TruncateAt.END
                 }
-                card.addView(iconView, LinearLayout.LayoutParams(dp(iconSizeDp + 4), dp(iconSizeDp + 4)))
-                card.addView(textView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = dp(if (landscape) 3 else 6)
-                })
+                card.addView(iconBadge, LinearLayout.LayoutParams(badgeSizePx, badgeSizePx))
+                card.addView(
+                    titleView,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        topMargin = dp(if (landscape) 4 else 6)
+                    }
+                )
+                if (!landscape) {
+                    val subtitleView = label(subtitle).apply {
+                        textSize = 10.5f
+                        typeface = android.graphics.Typeface.DEFAULT
+                        setTextColor(if (active) accentText else subtitleColor)
+                        setSingleLine()
+                        ellipsize = TextUtils.TruncateAt.END
+                    }
+                    card.addView(
+                        subtitleView,
+                        LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply {
+                            topMargin = dp(2)
+                        }
+                    )
+                }
                 row.addView(card, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
                     if (addStartMargin) marginStart = gap
                 })
             }
 
-            // Row 1: 语音转文字, AI 润色, 剪贴板, 切换电脑
+            val (clipHasLink, clipHasContent) = inspectDrawerClipboardBadge()
+            val oneHandActive = oneHandedMode != OneHandedMode.NORMAL
+            val numpadActive = isNumpadPage
+
+            fun bindCard(row: LinearLayout, id: DrawerToolId, addStartMargin: Boolean) {
+                when (id) {
+                    DrawerToolId.CLIPBOARD -> addToolCard(
+                        row = row,
+                        title = "剪贴板",
+                        subtitle = IMEDrawerSpec.clipboardSubtitle(clipHasLink, clipHasContent),
+                        icon = MypelessClipboardDrawable(
+                            baseColor = if (clipHasLink) indigoInk else ink,
+                            density = dpf(1f),
+                            sizeDp = iconSizeDp,
+                            hasLink = clipHasLink,
+                            linkAccentColor = indigoInk
+                        ),
+                        badgeFill = if (clipHasLink) indigoBg else tileSlateBg,
+                        badgeBorder = if (clipHasLink) indigoBorder else android.graphics.Color.TRANSPARENT,
+                        subtitleColor = if (clipHasLink) indigoInk else secondaryInk,
+                        addStartMargin = addStartMargin
+                    ) {
+                        drawerSubPage = DrawerSubPage.CLIPBOARD
+                        renderDrawer()
+                        refreshTopStrip()
+                    }
+                    DrawerToolId.AI_POLISH -> addToolCard(
+                        row = row,
+                        title = "AI 润色",
+                        subtitle = "润色当前句",
+                        icon = MypelessSparkDrawable(indigoInk, dpf(1f), iconSizeDp),
+                        badgeFill = indigoBg,
+                        badgeBorder = indigoBorder,
+                        addStartMargin = addStartMargin
+                    ) {
+                        submit(polish = true)
+                    }
+                    DrawerToolId.SWITCH_IME -> addToolCard(
+                        row = row,
+                        title = "切换输入法",
+                        subtitle = "系统选择器",
+                        icon = MypelessSwitchIMEDrawable(voiceMintIcon, dpf(1f), iconSizeDp),
+                        badgeFill = voiceMintBg,
+                        badgeBorder = voiceMintBorder,
+                        addStartMargin = addStartMargin
+                    ) {
+                        showSystemImePicker()
+                    }
+                    DrawerToolId.ONE_HANDED -> addToolCard(
+                        row = row,
+                        title = "单手模式",
+                        subtitle = IMEDrawerSpec.oneHandedSubtitle(oneHandedMode),
+                        icon = MypelessOneHandedDrawable(
+                            baseColor = if (oneHandActive) accentText else ink,
+                            mode = oneHandedMode,
+                            density = dpf(1f),
+                            sizeDp = iconSizeDp
+                        ),
+                        badgeFill = if (oneHandActive) tileBlueBg else tileSlateBg,
+                        active = oneHandActive,
+                        addStartMargin = addStartMargin
+                    ) {
+                        setOneHandedMode(oneHandedMode.next())
+                    }
+                    DrawerToolId.NUMPAD -> addToolCard(
+                        row = row,
+                        title = "数字键盘",
+                        subtitle = IMEDrawerSpec.numpadSubtitle(numpadActive),
+                        icon = MypelessNumpadDrawable(
+                            baseColor = if (numpadActive) accentText else ink,
+                            density = dpf(1f),
+                            sizeDp = iconSizeDp
+                        ),
+                        badgeFill = if (numpadActive) tileBlueBg else tileSlateBg,
+                        active = numpadActive,
+                        addStartMargin = addStartMargin
+                    ) {
+                        val wasNumpad = isNumpadPage
+                        returnToTyping()
+                        if (wasNumpad) openLetters() else openNumpad()
+                    }
+                    DrawerToolId.HIDE_KEYBOARD -> addToolCard(
+                        row = row,
+                        title = "收起键盘",
+                        subtitle = "隐藏键盘",
+                        icon = MypelessHideKeyboardDrawable(ink, dpf(1f), iconSizeDp),
+                        badgeFill = tileSlateBg,
+                        addStartMargin = addStartMargin
+                    ) {
+                        requestHideSelf(0)
+                    }
+                }
+            }
+
+            // Row 1: 剪贴板, AI 润色, 切换输入法
             val row1 = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            addCard(row1, "语音转文字", MicDrawable(ink, dpf(1f), iconSizeDp)) {
-                submit(polish = false)
-            }
-            addCard(row1, "AI 润色", SparklesDrawable(indigo, dpf(1f), iconSizeDp), addStartMargin = true) {
-                submit(polish = true)
-            }
-            addCard(row1, "剪贴板", ClipboardCardDrawable(ink, dpf(1f), iconSizeDp), addStartMargin = true) {
-                drawerSubPage = DrawerSubPage.CLIPBOARD
-                renderDrawer()
-                refreshTopStrip()
-            }
-            addCard(row1, "切换电脑", LaptopGlyphDrawable(ink, dpf(1f), iconSizeDp), addStartMargin = true) {
-                drawerSubPage = DrawerSubPage.HOSTS
-                renderDrawer()
-                refreshTopStrip()
+            IMEDrawerSpec.ROW_1.forEachIndexed { idx, toolId ->
+                bindCard(row1, toolId, addStartMargin = idx > 0)
             }
             drawerPanel.addView(row1, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-            // Row 2: 单手模式, 数字键盘, 切换输入法, 收起键盘
+            // Row 2: 单手模式, 数字键盘, 收起键盘
             val row2 = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            val oneHandActive = oneHandedMode != OneHandedMode.NORMAL
-            addCard(
-                row2,
-                oneHandedMode.label,
-                OneHandedCardDrawable(if (oneHandActive) accentText else ink, dpf(1f), iconSizeDp),
-                active = oneHandActive
-            ) {
-                setOneHandedMode(oneHandedMode.next())
-            }
-            val numpadActive = isNumpadPage
-            addCard(
-                row2,
-                "数字键盘",
-                NumpadCardDrawable(if (numpadActive) accentText else ink, dpf(1f), iconSizeDp),
-                active = numpadActive,
-                addStartMargin = true
-            ) {
-                returnToTyping()
-                openNumpad()
-            }
-            addCard(row2, "切换输入法", GlobeDrawable(ink, dpf(1f), iconSizeDp), addStartMargin = true) {
-                showSystemImePicker()
-            }
-            addCard(row2, "收起键盘", KeyboardHideCardDrawable(ink, dpf(1f), iconSizeDp), addStartMargin = true) {
-                requestHideSelf(0)
+            IMEDrawerSpec.ROW_2.forEachIndexed { idx, toolId ->
+                bindCard(row2, toolId, addStartMargin = idx > 0)
             }
             drawerPanel.addView(row2, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
                 topMargin = gap

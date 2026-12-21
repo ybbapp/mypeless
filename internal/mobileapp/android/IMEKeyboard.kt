@@ -6,10 +6,8 @@ import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.ColorFilter
 import android.graphics.Paint
 import android.graphics.Path
-import android.graphics.PixelFormat
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
@@ -33,7 +31,6 @@ import android.widget.TextView
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
-import kotlin.math.sqrt
 
 internal enum class KeyboardPage {
     LETTERS,
@@ -53,39 +50,58 @@ internal class IMEKeyboard(private val ime: MypelessIME) : FrameLayout(ime) {
     val dark = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
     val landscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
-    // Unified v3 airy light / Slate dark color palette (aligned 1:1 with iOS v3 family)
-    val canvasBg = Color.parseColor(if (dark) "#141820" else "#EAEDF2")
-    val deckBg = Color.parseColor(if (dark) "#141820" else "#EAEDF2")
-    val cardBg = Color.parseColor(if (dark) "#242B37" else "#FFFFFF")
-    val cardBorder = Color.parseColor(if (dark) "#1EFFFFFF" else "#12101828")
-    val hairlineColor = Color.parseColor(if (dark) "#1AFFFFFF" else "#16101828")
-    val ink = Color.parseColor(if (dark) "#F2F4F8" else "#141820")
-    val secondaryInk = Color.parseColor(if (dark) "#96A0B2" else "#5E6778")
-    val normalFace = Color.parseColor(if (dark) "#2A313E" else "#FFFFFF")
-    val normalPressed = Color.parseColor(if (dark) "#394252" else "#E2E7F0")
-    val normalLip = Color.parseColor(if (dark) "#0B0E14" else "#C5CCD8")
-    val popupFace = Color.parseColor(if (dark) "#363F4F" else "#FFFFFF")
-    val popupBorder = Color.parseColor(if (dark) "#2EFFFFFF" else "#1E101828")
-    val specialFace = Color.parseColor(if (dark) "#1E2430" else "#D4D9E2")
-    val specialPressed = Color.parseColor(if (dark) "#2B3344" else "#C3CAD6")
-    val specialLip = Color.parseColor(if (dark) "#0B0E14" else "#B6BECC")
-    val accent = Color.parseColor(if (dark) "#6E9EFF" else "#3163E0")
-    val accentPressed = Color.parseColor(if (dark) "#88B0FF" else "#2553C7")
-    val accentLip = Color.parseColor(if (dark) "#4A79D8" else "#1E46AD")
-    val accentOn = Color.parseColor(if (dark) "#0D1629" else "#FFFFFF")
-    val accentText = Color.parseColor(if (dark) "#8AB4FF" else "#2455D1")
-    val accentSoft = Color.parseColor(if (dark) "#266E9EFF" else "#183163E0")
+    // Mypeless Precision Slate × Mint Wave color palette (aligned 1:1 with theme.go & iOS)
+    val canvasBg = Color.parseColor(if (dark) "#0E1219" else "#ECEFF4")
+    val deckBg = Color.parseColor(if (dark) "#0E1219" else "#ECEFF4")
+    val cardBg = Color.parseColor(if (dark) "#1B2230" else "#FFFFFF")
+    val cardBorder = Color.parseColor(if (dark) "#1EF8FAFC" else "#140F172A")
+    val hairlineColor = Color.parseColor(if (dark) "#1AF8FAFC" else "#160F172A")
+    val ink = Color.parseColor(if (dark) "#F1F5F9" else "#0F172A")
+    val secondaryInk = Color.parseColor(if (dark) "#94A3B8" else "#5B677A")
+    val normalFace = Color.parseColor(if (dark) "#232B38" else "#FFFFFF")
+    val normalPressed = Color.parseColor(if (dark) "#313B4D" else "#E1E7F0")
+    val normalLip = Color.parseColor(if (dark) "#090C11" else "#C4CDD9")
+    val popupFace = Color.parseColor(if (dark) "#2D3748" else "#FFFFFF")
+    val popupBorder = Color.parseColor(if (dark) "#2EF8FAFC" else "#1F0F172A")
+    val specialFace = Color.parseColor(if (dark) "#161C27" else "#D8DFE9")
+    val specialPressed = Color.parseColor(if (dark) "#232C3D" else "#C6D0DE")
+    val specialLip = Color.parseColor(if (dark) "#090C11" else "#B6C1D1")
+    val accent = Color.parseColor(if (dark) "#3B82F6" else "#2563EB")
+    val accentPressed = Color.parseColor(if (dark) "#2563EB" else "#1D4ED8")
+    val accentLip = Color.parseColor(if (dark) "#1D4ED8" else "#1E40AF")
+    val accentOn = Color.parseColor("#FFFFFF")
+    val accentText = Color.parseColor(if (dark) "#7DAEFF" else "#2563EB")
+    val accentSoft = Color.parseColor(if (dark) "#263B82F6" else "#1A2563EB")
+
+    // Mypeless BrandMark dual-tone + Mint Wave tokens
+    val brandPrimary = Color.parseColor(if (dark) "#F1F5F9" else "#1E293B")
+    val brandSecondary = Color.parseColor(if (dark) "#94A3B8" else "#64748B")
+    val brandWave = Color.parseColor(if (dark) "#2DD4BF" else "#0D9488")
+
+    // Mint Voice capsule & squircle signature tokens
+    val voiceMintBg = Color.parseColor(if (dark) "#112A27" else "#E4F6F1")
+    val voiceMintBorder = Color.parseColor(if (dark) "#4D2DD4BF" else "#420D9488")
+    val voiceMintIcon = Color.parseColor(if (dark) "#2DD4BF" else "#0F766E")
+    val voiceMintText = Color.parseColor(if (dark) "#DCFDF7" else "#0F766E")
+
+    // Indigo AI Polish & active host-picker tokens
     val indigo = Color.parseColor(if (dark) "#818CF8" else "#4F46E5")
-    val micFill = Color.parseColor(if (dark) "#2634D399" else "#1E059669")
-    val micInk = Color.parseColor(if (dark) "#34D399" else "#059669")
+    val indigoBg = Color.parseColor(if (dark) "#1B2036" else "#EAEFFE")
+    val indigoBorder = Color.parseColor(if (dark) "#4D818CF8" else "#3D4F46E5")
+    val indigoInk = Color.parseColor(if (dark) "#A5B4FC" else "#4338CA")
+
+    // Soft Squircle icon tile fills for 2x3 drawer cards
+    val tileSlateBg = Color.parseColor(if (dark) "#222B3B" else "#EEF2F7")
+    val tileBlueBg = Color.parseColor(if (dark) "#182945" else "#E6EFFD")
+
     val danger = Color.parseColor(if (dark) "#F87171" else "#DC2626")
     val dangerPressed = Color.parseColor(if (dark) "#FCA5A5" else "#B91C1C")
     val dangerLip = Color.parseColor(if (dark) "#C54848" else "#991B1B")
     val dangerOn = Color.parseColor(if (dark) "#220909" else "#FFFFFF")
-    val statusOnline = Color.parseColor(if (dark) "#34D399" else "#059669")
+    val statusOnline = Color.parseColor(if (dark) "#2DD4BF" else "#0D9488")
     val statusScanning = Color.parseColor(if (dark) "#FBBF24" else "#D97706")
     val statusOffline = Color.parseColor(if (dark) "#64748B" else "#94A3B8")
-    val rippleNeutral = Color.parseColor(if (dark) "#26FFFFFF" else "#1C101828")
+    val rippleNeutral = Color.parseColor(if (dark) "#26F8FAFC" else "#1C0F172A")
     val rippleOnAccent = Color.parseColor(if (dark) "#22000000" else "#2EFFFFFF")
     val mediumTypeface: Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
 
@@ -173,10 +189,15 @@ internal class IMEKeyboard(private val ime: MypelessIME) : FrameLayout(ime) {
         setBounds(0, 0, px, px)
     }
 
-    fun cardDrawable(fill: Int = cardBg, border: Int = cardBorder, radiusDp: Int = 14) = GradientDrawable().apply {
+    fun cardDrawable(
+        fill: Int = cardBg,
+        border: Int = cardBorder,
+        radiusDp: Int = 14,
+        borderWidthDp: Float = 0.75f
+    ) = GradientDrawable().apply {
         cornerRadius = dpf(radiusDp.toFloat())
         setColor(fill)
-        if (border != Color.TRANSPARENT) setStroke(dp(1).coerceAtLeast(1), border)
+        if (border != Color.TRANSPARENT) setStroke(dpf(borderWidthDp).toInt().coerceAtLeast(1), border)
     }
 
     fun flatRipple(
@@ -185,13 +206,14 @@ internal class IMEKeyboard(private val ime: MypelessIME) : FrameLayout(ime) {
         hInsetDp: Float = 2f,
         vInsetDp: Float = 4f,
         border: Int = Color.TRANSPARENT,
-        ripple: Int = rippleNeutral
+        ripple: Int = rippleNeutral,
+        borderWidthDp: Float = 0.75f
     ): Drawable {
         val r = dpf(radiusDp.toFloat())
         val content = GradientDrawable().apply {
             cornerRadius = r
             setColor(fill)
-            if (border != Color.TRANSPARENT) setStroke(dp(1).coerceAtLeast(1), border)
+            if (border != Color.TRANSPARENT) setStroke(dpf(borderWidthDp).toInt().coerceAtLeast(1), border)
         }
         val mask = GradientDrawable().apply {
             cornerRadius = r
@@ -259,6 +281,10 @@ internal class IMEKeyboard(private val ime: MypelessIME) : FrameLayout(ime) {
 
     fun openNumpad() {
         surface.openNumpad()
+    }
+
+    fun openLetters() {
+        surface.openLetters()
     }
 
     fun setSecureCollapsed(secure: Boolean) {
@@ -530,6 +556,10 @@ internal class KeyboardSurface(
 
     fun openNumpad() {
         changePage(KeyboardPage.NUMPAD)
+    }
+
+    fun openLetters() {
+        changePage(KeyboardPage.LETTERS)
     }
 
     fun syncLanguageAndAction() {
@@ -1420,11 +1450,11 @@ internal class KeyboardSurface(
             val pressed = isKeyPressed(key)
             val r = key.visualRect
 
-            // One-handed rail buttons draw as soft floating circles
+            // One-handed rail buttons draw as soft floating Squircle badges
             if (key.kind == KeyKind.ONE_HAND_EXPAND || key.kind == KeyKind.ONE_HAND_FLIP) {
-                val circleR = minOf(r.width(), r.height()) * 0.5f
+                val squircleR = keyboard.dpf(10f)
                 facePaint.color = withAlpha(if (pressed) keyboard.normalPressed else keyboard.cardBg, fAlpha)
-                canvas.drawRoundRect(r, circleR, circleR, facePaint)
+                canvas.drawRoundRect(r, squircleR, squircleR, facePaint)
                 if (gAlpha > 0) {
                     val icon = when (key.kind) {
                         KeyKind.ONE_HAND_EXPAND -> expandOneHandDrawable
@@ -1524,13 +1554,22 @@ internal class KeyboardSurface(
     }
 
     private fun drawSpaceIndicator(canvas: Canvas, cx: Float, cy: Float, alpha: Int) {
-        // Clean, whisper-light horizontal cursor/space bar indicator (zero hardcoded "空格" text)
-        val barW = keyboard.dpf(26f)
-        val barH = keyboard.dpf(2.4f)
+        // Restrained Mypeless 3-segment micro-soundwave tick (`· — ·`) in low contrast
+        val d = keyboard.dpf(1f)
+        val barHalfW = 7.5f * d
+        val barHalfH = 1.1f * d
+        val dotOffset = barHalfW + 4.4f * d
+        val dotRadius = 1.25f * d
+
         val barAlpha = (alpha * 0.30f).roundToInt().coerceIn(0, 255)
         spaceBarPaint.color = withAlpha(keyboard.secondaryInk, barAlpha)
-        tmpRect.set(cx - barW * 0.5f, cy - barH * 0.5f, cx + barW * 0.5f, cy + barH * 0.5f)
-        canvas.drawRoundRect(tmpRect, barH * 0.5f, barH * 0.5f, spaceBarPaint)
+        tmpRect.set(cx - barHalfW, cy - barHalfH, cx + barHalfW, cy + barHalfH)
+        canvas.drawRoundRect(tmpRect, barHalfH, barHalfH, spaceBarPaint)
+
+        val dotAlpha = (alpha * 0.36f).roundToInt().coerceIn(0, 255)
+        spaceBarPaint.color = withAlpha(keyboard.secondaryInk, dotAlpha)
+        canvas.drawCircle(cx - dotOffset, cy, dotRadius, spaceBarPaint)
+        canvas.drawCircle(cx + dotOffset, cy, dotRadius, spaceBarPaint)
     }
 
     private fun drawLanguageToggleKey(canvas: Canvas, key: KeySpec, cx: Float, cy: Float, alpha: Int) {
@@ -1579,16 +1618,6 @@ internal class KeyboardSurface(
         val combined = (baseAlpha * alpha) / 255
         return (color and 0x00FFFFFF) or (combined shl 24)
     }
-}
-
-internal abstract class VectorGlyphDrawable(private val sizePx: Int) : Drawable() {
-    protected var currentAlpha: Int = 255
-    override fun getIntrinsicWidth() = sizePx
-    override fun getIntrinsicHeight() = sizePx
-    override fun setAlpha(alpha: Int) { currentAlpha = alpha }
-    override fun setColorFilter(colorFilter: ColorFilter?) {}
-    @Suppress("OVERRIDE_DEPRECATION")
-    override fun getOpacity() = PixelFormat.TRANSLUCENT
 }
 
 internal class ChevronVerticalDrawable(
@@ -1698,74 +1727,6 @@ internal class ShiftDrawable(
     }
 }
 
-internal class GlobeDrawable(private val baseColor: Int, private val density: Float, sizeDp: Int = 20) :
-    VectorGlyphDrawable((sizeDp * density).roundToInt()) {
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = baseColor
-        style = Paint.Style.STROKE
-        strokeWidth = 1.5f * density
-    }
-    private val oval = RectF()
-
-    override fun draw(canvas: Canvas) {
-        paint.color = baseColor
-        paint.alpha = currentAlpha
-        val cx = bounds.exactCenterX()
-        val cy = bounds.exactCenterY()
-        val r = minOf(bounds.width(), bounds.height()) * 0.39f
-        canvas.drawCircle(cx, cy, r, paint)
-        oval.set(cx - r * 0.46f, cy - r, cx + r * 0.46f, cy + r)
-        canvas.drawOval(oval, paint)
-        canvas.drawLine(cx - r, cy, cx + r, cy, paint)
-        val latY = r * 0.48f
-        val latX = sqrt((r * r - latY * latY).toDouble()).toFloat()
-        canvas.drawLine(cx - latX, cy - latY, cx + latX, cy - latY, paint)
-        canvas.drawLine(cx - latX, cy + latY, cx + latX, cy + latY, paint)
-    }
-}
-
-internal class GridDrawerDrawable(
-    private val iconColor: Int,
-    private val dotColor: Int?,
-    private val density: Float
-) : VectorGlyphDrawable((22 * density).roundToInt()) {
-    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = iconColor
-        style = Paint.Style.STROKE
-        strokeWidth = 1.65f * density
-    }
-    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-    }
-    private val rect = RectF()
-
-    override fun draw(canvas: Canvas) {
-        val cx = bounds.exactCenterX()
-        val cy = bounds.exactCenterY()
-        val d = density
-        val box = 4.9f * d
-        val gap = 2.2f * d
-        val r = 1.4f * d
-        stroke.color = iconColor
-        stroke.alpha = currentAlpha
-        val coords = arrayOf(
-            -box - gap * 0.5f to -box - gap * 0.5f,
-            gap * 0.5f to -box - gap * 0.5f,
-            -box - gap * 0.5f to gap * 0.5f,
-            gap * 0.5f to gap * 0.5f
-        )
-        for ((dx, dy) in coords) {
-            rect.set(cx + dx, cy + dy, cx + dx + box, cy + dy + box)
-            canvas.drawRoundRect(rect, r, r, stroke)
-        }
-        if (dotColor != null) {
-            dotPaint.color = dotColor
-            dotPaint.alpha = currentAlpha
-            canvas.drawCircle(cx + box + gap * 0.5f + 1.8f * d, cy - box - gap * 0.5f - 1.2f * d, 2.3f * d, dotPaint)
-        }
-    }
-}
-
 internal class KeyboardReturnDrawable(private val baseColor: Int, private val density: Float) :
     VectorGlyphDrawable((20 * density).roundToInt()) {
     private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1802,69 +1763,6 @@ internal class KeyboardReturnDrawable(private val baseColor: Int, private val de
     }
 }
 
-internal class SparklesDrawable(private val baseColor: Int, private val density: Float, sizeDp: Int = 18) :
-    VectorGlyphDrawable((sizeDp * density).roundToInt()) {
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = baseColor
-        style = Paint.Style.FILL
-    }
-    private val path = Path()
-
-    private fun star(cx: Float, cy: Float, outer: Float, inner: Float) {
-        path.reset()
-        path.moveTo(cx, cy - outer)
-        path.quadTo(cx + inner, cy - inner, cx + outer, cy)
-        path.quadTo(cx + inner, cy + inner, cx, cy + outer)
-        path.quadTo(cx - inner, cy + inner, cx - outer, cy)
-        path.quadTo(cx - inner, cy - inner, cx, cy - outer)
-        path.close()
-    }
-
-    override fun draw(canvas: Canvas) {
-        paint.color = baseColor
-        paint.alpha = currentAlpha
-        val cx = bounds.exactCenterX()
-        val cy = bounds.exactCenterY()
-        val s = minOf(bounds.width(), bounds.height()) / 18f
-        star(cx - 1.2f * s, cy + 0.8f * s, 6.2f * s, 1.3f * s)
-        canvas.drawPath(path, paint)
-        star(cx + 5.2f * s, cy - 4.6f * s, 3.0f * s, 0.7f * s)
-        canvas.drawPath(path, paint)
-    }
-}
-
-internal class MicDrawable(private val baseColor: Int, private val density: Float, sizeDp: Int = 18) :
-    VectorGlyphDrawable((sizeDp * density).roundToInt()) {
-    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = baseColor
-        style = Paint.Style.FILL
-    }
-    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = baseColor
-        style = Paint.Style.STROKE
-        strokeWidth = 1.6f * density
-        strokeCap = Paint.Cap.ROUND
-    }
-    private val rect = RectF()
-    private val arc = RectF()
-
-    override fun draw(canvas: Canvas) {
-        fill.color = baseColor
-        fill.alpha = currentAlpha
-        stroke.color = baseColor
-        stroke.alpha = currentAlpha
-        val cx = bounds.exactCenterX()
-        val cy = bounds.exactCenterY()
-        val s = minOf(bounds.width(), bounds.height()) / 18f
-        rect.set(cx - 2.6f * s, cy - 7.2f * s, cx + 2.6f * s, cy + 1.2f * s)
-        canvas.drawRoundRect(rect, 2.6f * s, 2.6f * s, fill)
-        arc.set(cx - 5.2f * s, cy - 4.4f * s, cx + 5.2f * s, cy + 4.0f * s)
-        canvas.drawArc(arc, 0f, 180f, false, stroke)
-        canvas.drawLine(cx, cy + 4.0f * s, cx, cy + 7.2f * s, stroke)
-        canvas.drawLine(cx - 2.8f * s, cy + 7.2f * s, cx + 2.8f * s, cy + 7.2f * s, stroke)
-    }
-}
-
 internal class CloseXDrawable(private val baseColor: Int, private val density: Float) :
     VectorGlyphDrawable((14 * density).roundToInt()) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1882,117 +1780,6 @@ internal class CloseXDrawable(private val baseColor: Int, private val density: F
         val r = 3.6f * density
         canvas.drawLine(cx - r, cy - r, cx + r, cy + r, paint)
         canvas.drawLine(cx + r, cy - r, cx - r, cy + r, paint)
-    }
-}
-
-internal class ClipboardCardDrawable(private val baseColor: Int, private val density: Float, sizeDp: Int = 22) :
-    VectorGlyphDrawable((sizeDp * density).roundToInt()) {
-    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = baseColor
-        style = Paint.Style.STROKE
-        strokeWidth = 1.55f * density
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
-    }
-    private val rect = RectF()
-
-    override fun draw(canvas: Canvas) {
-        stroke.color = baseColor
-        stroke.alpha = currentAlpha
-        val cx = bounds.exactCenterX()
-        val cy = bounds.exactCenterY()
-        val s = minOf(bounds.width(), bounds.height()) / 22f
-        rect.set(cx - 6.2f * s, cy - 6.6f * s, cx + 6.2f * s, cy + 8.0f * s)
-        canvas.drawRoundRect(rect, 2.0f * s, 2.0f * s, stroke)
-        rect.set(cx - 3.0f * s, cy - 8.4f * s, cx + 3.0f * s, cy - 5.2f * s)
-        canvas.drawRoundRect(rect, 1.2f * s, 1.2f * s, stroke)
-        canvas.drawLine(cx - 3.2f * s, cy - 1.2f * s, cx + 3.2f * s, cy - 1.2f * s, stroke)
-        canvas.drawLine(cx - 3.2f * s, cy + 2.4f * s, cx + 2.2f * s, cy + 2.4f * s, stroke)
-    }
-}
-
-internal class OneHandedCardDrawable(private val baseColor: Int, private val density: Float, sizeDp: Int = 22) :
-    VectorGlyphDrawable((sizeDp * density).roundToInt()) {
-    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = baseColor
-        style = Paint.Style.STROKE
-        strokeWidth = 1.55f * density
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
-    }
-    private val rect = RectF()
-
-    override fun draw(canvas: Canvas) {
-        stroke.color = baseColor
-        stroke.alpha = currentAlpha
-        val cx = bounds.exactCenterX()
-        val cy = bounds.exactCenterY()
-        val s = minOf(bounds.width(), bounds.height()) / 22f
-        // Compact phone frame + inner keyboard block shifted to one side
-        rect.set(cx - 6.2f * s, cy - 8.2f * s, cx + 6.2f * s, cy + 8.2f * s)
-        canvas.drawRoundRect(rect, 2.2f * s, 2.2f * s, stroke)
-        rect.set(cx - 1.2f * s, cy + 0.4f * s, cx + 4.4f * s, cy + 5.8f * s)
-        canvas.drawRoundRect(rect, 1.0f * s, 1.0f * s, stroke)
-        canvas.drawLine(cx - 2.0f * s, cy - 5.4f * s, cx + 2.0f * s, cy - 5.4f * s, stroke)
-    }
-}
-
-internal class NumpadCardDrawable(private val baseColor: Int, private val density: Float, sizeDp: Int = 22) :
-    VectorGlyphDrawable((sizeDp * density).roundToInt()) {
-    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = baseColor
-        style = Paint.Style.FILL
-    }
-    private val rect = RectF()
-
-    override fun draw(canvas: Canvas) {
-        fill.color = baseColor
-        fill.alpha = currentAlpha
-        val cx = bounds.exactCenterX()
-        val cy = bounds.exactCenterY()
-        val s = minOf(bounds.width(), bounds.height()) / 22f
-        val dot = 2.6f * s
-        val step = 5.0f * s
-        for (r in -1..1) {
-            for (c in -1..1) {
-                val x = cx + c * step
-                val y = cy + r * step - 1.0f * s
-                rect.set(x - dot * 0.5f, y - dot * 0.5f, x + dot * 0.5f, y + dot * 0.5f)
-                canvas.drawRoundRect(rect, 0.7f * s, 0.7f * s, fill)
-            }
-        }
-        rect.set(cx - dot * 0.5f, cy + 1.8f * step - dot * 0.5f, cx + dot * 0.5f, cy + 1.8f * step + dot * 0.5f)
-        canvas.drawRoundRect(rect, 0.7f * s, 0.7f * s, fill)
-    }
-}
-
-internal class KeyboardHideCardDrawable(private val baseColor: Int, private val density: Float, sizeDp: Int = 22) :
-    VectorGlyphDrawable((sizeDp * density).roundToInt()) {
-    private val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = baseColor
-        style = Paint.Style.STROKE
-        strokeWidth = 1.55f * density
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
-    }
-    private val rect = RectF()
-    private val path = Path()
-
-    override fun draw(canvas: Canvas) {
-        stroke.color = baseColor
-        stroke.alpha = currentAlpha
-        val cx = bounds.exactCenterX()
-        val cy = bounds.exactCenterY()
-        val s = minOf(bounds.width(), bounds.height()) / 22f
-        rect.set(cx - 8.2f * s, cy - 7.4f * s, cx + 8.2f * s, cy + 1.6f * s)
-        canvas.drawRoundRect(rect, 2.0f * s, 2.0f * s, stroke)
-        canvas.drawLine(cx - 3.6f * s, cy - 1.0f * s, cx + 3.6f * s, cy - 1.0f * s, stroke)
-        // Downward chevron below keyboard
-        path.reset()
-        path.moveTo(cx - 3.6f * s, cy + 4.8f * s)
-        path.lineTo(cx, cy + 8.0f * s)
-        path.lineTo(cx + 3.6f * s, cy + 4.8f * s)
-        canvas.drawPath(path, stroke)
     }
 }
 

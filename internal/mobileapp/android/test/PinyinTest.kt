@@ -984,6 +984,30 @@ private fun testKeyboardV3Spec(decoder: PinyinDecoder) {
         check(IMELayoutSpec.totalDp(landscape = false, secure = true, hasInlineAutofill = false) == 222)
         check(IMELayoutSpec.totalDp(landscape = false, secure = true, hasInlineAutofill = true) == 266)
     }
+
+    // 6. TopStrip Squircle geometry & deduplicated 2x3 drawer tool deck invariants
+    check(IMELayoutSpec.squircleSizeDp(landscape = false) == 34)
+    check(IMELayoutSpec.squircleRadiusDp(landscape = false) == 10)
+    check(IMELayoutSpec.squircleSizeDp(landscape = true) == 30)
+    check(IMELayoutSpec.squircleRadiusDp(landscape = true) == 9)
+    check(IMELayoutSpec.TOP_STRIP_CAPSULE_RADIUS_DP == 11)
+
+    check(IMEDrawerSpec.ROWS == 2 && IMEDrawerSpec.COLS == 3 && IMEDrawerSpec.TOTAL_CARDS == 6)
+    check(IMEDrawerSpec.ROW_1 == listOf(DrawerToolId.CLIPBOARD, DrawerToolId.AI_POLISH, DrawerToolId.SWITCH_IME))
+    check(IMEDrawerSpec.ROW_2 == listOf(DrawerToolId.ONE_HANDED, DrawerToolId.NUMPAD, DrawerToolId.HIDE_KEYBOARD))
+    check(IMEDrawerSpec.ALL_CARDS.size == 6 && IMEDrawerSpec.ALL_CARDS.toSet().size == 6)
+    check(DrawerToolId.values().toList() == IMEDrawerSpec.ALL_CARDS)
+
+    // Dynamic drawer card subtitles
+    check(IMEDrawerSpec.clipboardSubtitle(hasShareLink = true, hasContent = true) == "含分享链接")
+    check(IMEDrawerSpec.clipboardSubtitle(hasShareLink = true, hasContent = false) == "含分享链接")
+    check(IMEDrawerSpec.clipboardSubtitle(hasShareLink = false, hasContent = true) == "点击查看")
+    check(IMEDrawerSpec.clipboardSubtitle(hasShareLink = false, hasContent = false) == "剪贴板为空")
+    check(IMEDrawerSpec.oneHandedSubtitle(OneHandedMode.NORMAL) == "全宽")
+    check(IMEDrawerSpec.oneHandedSubtitle(OneHandedMode.LEFT) == "左手")
+    check(IMEDrawerSpec.oneHandedSubtitle(OneHandedMode.RIGHT) == "右手")
+    check(IMEDrawerSpec.numpadSubtitle(isNumpadActive = false) == "3×4 大键")
+    check(IMEDrawerSpec.numpadSubtitle(isNumpadActive = true) == "返回字母")
 }
 
 fun main(args: Array<String>) {
