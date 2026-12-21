@@ -57,6 +57,9 @@ final class DrawerPanelView: UIView {
         bannerLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
         bannerLabel.textColor = Palette.warning
         bannerLabel.textAlignment = .center
+        bannerLabel.numberOfLines = 2
+        bannerLabel.adjustsFontSizeToFitWidth = true
+        bannerLabel.minimumScaleFactor = 0.85
         bannerLabel.backgroundColor = Palette.amber.withAlphaComponent(0.14)
         bannerLabel.layer.cornerRadius = 8
         bannerLabel.layer.cornerCurve = .continuous
@@ -105,7 +108,8 @@ final class DrawerPanelView: UIView {
             self?.setNeedsLayout()
         }
         bannerWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+        let duration: TimeInterval = message.count > 18 ? 3.5 : 2.5
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
     }
 
     func clearBanner() {
@@ -208,7 +212,10 @@ final class DrawerPanelView: UIView {
 
         var scrollTop = actionsRow.frame.maxY + 8
         if !bannerLabel.isHidden {
-            bannerLabel.frame = CGRect(x: pad, y: scrollTop, width: w - pad * 2, height: 26)
+            let bannerW = w - pad * 2
+            let fit = bannerLabel.sizeThatFits(CGSize(width: max(0, bannerW - 12), height: 48))
+            let bannerH = max(26, min(42, ceil(fit.height) + 8))
+            bannerLabel.frame = CGRect(x: pad, y: scrollTop, width: bannerW, height: bannerH)
             scrollTop = bannerLabel.frame.maxY + 6
         }
 

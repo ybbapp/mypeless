@@ -184,14 +184,9 @@ func Open() {
 	plugin := mygo.Native("remoteinput")
 	go remote.managePower(remote.power)
 	offURL := mygo.App.OnOpenURL(func(url string) {
-		switch parseRemoteActionURL(url) {
-		case "dictate":
-			go plugin.Call(context.Background(), "observe", nil, nil)
-		case "confirm-dictation":
-			go plugin.Call(context.Background(), "confirmDictation", nil, nil)
-		default:
-			remote.openPairing(url)
-		}
+		remote.handleOpenURL(url, func(method string) {
+			go plugin.Call(context.Background(), method, nil, nil)
+		})
 	})
 	offPower := plugin.On("powerError", func([]byte) { remote.powerFailed = true; remote.refresh() })
 	offCallEnded := plugin.On("callEnded", func([]byte) {
@@ -333,13 +328,50 @@ func parseRemoteActionURL(raw string) string {
 	for _, scheme := range []string{"mypeless-remote://", "mypeless-remote-beta://"} {
 		if strings.HasPrefix(trimmed, scheme) {
 			action := strings.TrimPrefix(trimmed, scheme)
-			if action == "dictate" || action == "confirm-dictation" {
+			if i := strings.IndexAny(action, "?#"); i >= 0 {
+				action = action[:i]
+			}
+			action = strings.Trim(action, "/")
+			switch action {
+			case "dictate", "confirm-dictation":
 				return action
+			case "keyboard-settings", "settings":
+				return "keyboard-settings"
 			}
 			return ""
 		}
 	}
 	return ""
+}
+
+func (remote *app) openSettingsPage() {
+	remote.closeCamera()
+	remote.closeHostMenu()
+	remote.stopLANDiscovery()
+	remote.closeScreen()
+	remote.dismissKeyboard()
+	remote.blackout = false
+	remote.lan.guideHost = ""
+	remote.settings = true
+	remote.refreshNativeStatus()
+	remote.refresh()
+}
+
+func (remote *app) handleOpenURL(raw string, callNative func(method string)) {
+	switch parseRemoteActionURL(raw) {
+	case "dictate":
+		if callNative != nil {
+			callNative("observe")
+		}
+	case "confirm-dictation":
+		if callNative != nil {
+			callNative("confirmDictation")
+		}
+	case "keyboard-settings":
+		remote.openSettingsPage()
+	default:
+		remote.openPairing(raw)
+	}
 }
 
 func (remote *app) refresh() {

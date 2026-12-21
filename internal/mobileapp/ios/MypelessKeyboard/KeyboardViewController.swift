@@ -1430,9 +1430,25 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         polish()
     }
 
+    private static let hostAppScheme: String = {
+        let isBeta = (Bundle.main.bundleIdentifier ?? "").split(separator: ".").contains("beta")
+        return isBeta ? "mypeless-remote-beta" : "mypeless-remote"
+    }()
+
     private func openSettingsPage() {
-        guard let url = URL(string: "mypeless-remote://keyboard-settings") else { return }
-        openExternalURL(url)
+        guard hasFullAccess else {
+            drawerPanel.showBanner("请先打开「Mypeless Remote」App 并在系统设置中开启完全访问")
+            return
+        }
+        guard let url = URL(string: "\(Self.hostAppScheme)://keyboard-settings") else { return }
+        openExternalURL(url) { [weak self] opened in
+            guard let self, self.visible else { return }
+            if opened {
+                self.setDrawerOpen(false)
+            } else {
+                self.drawerPanel.showBanner("请切换到「Mypeless Remote」App 查看设置")
+            }
+        }
     }
 
     // MARK: - Routes & Dynamic Domain Sync
@@ -1909,6 +1925,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     @objc private func openApp() {
+        guard hasFullAccess else {
+            feedbackMessage = "请先打开「Mypeless Remote」App 并在系统设置中开启完全访问"
+            render()
+            return
+        }
         var route = "confirm-dictation"
         if let device = host?["deviceID"] as? String, let token = host?["computeToken"] as? String {
             do {
@@ -1916,28 +1937,71 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 route = "dictate"
             } catch { route = "confirm-dictation" }
         }
-        guard let url = URL(string: "mypeless-remote://" + route) else { return }
-        openExternalURL(url)
-    }
-
-    private func openExternalURL(_ url: URL) {
-        guard let extensionContext else { openViaResponder(url); return }
-        extensionContext.open(url) { [weak self] opened in
-            if !opened { DispatchQueue.main.async { self?.openViaResponder(url) } }
+        guard let url = URL(string: "\(Self.hostAppScheme)://" + route) else { return }
+        openExternalURL(url) { [weak self] opened in
+            guard let self, !opened, self.visible else { return }
+            self.feedbackMessage = "请切换到「Mypeless Remote」App 继续操作"
+            self.render()
         }
     }
 
-    private func openViaResponder(_ url: URL) {
+    private func openExternalURL(_ url: URL, completion: ((Bool) -> Void)? = nil) {
+        let finish: (Bool) -> Void = { opened in
+            if Thread.isMainThread {
+                completion?(opened)
+            } else {
+                DispatchQueue.main.async { completion?(opened) }
+            }
+        }
+        guard hasFullAccess else {
+            finish(false)
+            return
+        }
+        openViaResponder(url, completion: finish)
+    }
+
+    private func openViaResponder(_ url: URL, completion: @escaping (Bool) -> Void) {
+        // Walk the responder chain with strict type checks instead of responds(to:):
+        // UIWindowScene (UIScene) sits before UIApplication and implements the same
+        // selector openURL:options:completionHandler:, but expects UISceneOpenExternalURLOptions
+        // rather than NSDictionary. Passing [:] via unsafeBitCast crashes the keyboard
+        // extension with NSInvalidArgumentException and causes iOS to fall back to the
+        // system keyboard.
         var responder: UIResponder? = self
-        let selector = NSSelectorFromString("openURL:options:completionHandler:")
-        typealias Open = @convention(c) (AnyObject, Selector, NSURL, NSDictionary, AnyObject?) -> Void
+        var foundApp: UIApplication?
+        var fallbackScene: UIScene?
         while let current = responder {
-            if current.responds(to: selector), let method = current.method(for: selector) {
-                unsafeBitCast(method, to: Open.self)(current, selector, url as NSURL, [:], nil)
-                return
+            if let app = current as? UIApplication {
+                foundApp = app
+                break
+            }
+            if fallbackScene == nil, let scene = current as? UIScene {
+                fallbackScene = scene
             }
             responder = current.next
         }
+        let scene = fallbackScene ?? view.window?.windowScene
+        if let app = foundApp {
+            app.open(url, options: [:]) { opened in
+                if opened {
+                    completion(true)
+                } else if let scene {
+                    scene.open(url, options: nil, completionHandler: completion)
+                } else {
+                    completion(false)
+                }
+            }
+            return
+        }
+        if let scene {
+            scene.open(url, options: nil, completionHandler: completion)
+            return
+        }
+        if let extensionContext {
+            extensionContext.open(url, completionHandler: completion)
+            return
+        }
+        completion(false)
     }
 
     @objc private func dictate() {
