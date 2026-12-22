@@ -42,7 +42,7 @@ func DefaultTools() []ToolSpec {
 			Type:        "function",
 			Name:        "subtitle_patch",
 			Description: "Batch-edit sealed subtitle segments on the live Mypeless canvas.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"ops":{"type":"array","items":{"type":"object","properties":{"seg_id":{"type":"string"},"op":{"type":"string","enum":["replace","delete","merge","translate","annotate"]},"display_text":{"type":"string","description":"Polished text (supports \\n\\n, \\n- , \\n1. )."},"translation_text":{"type":"string"},"merge_into_seg_id":{"type":"string"},"kind":{"type":"string","enum":["correction","term_fix","polish","delete","self_edit"]},"expected_rev":{"type":"integer"}},"required":["seg_id","op"]}}},"required":["ops"]}`),
+			InputSchema: json.RawMessage(`{"type":"object","properties":{"ops":{"type":"array","items":{"type":"object","properties":{"seg_id":{"type":"string"},"op":{"type":"string","enum":["replace","delete","merge","translate","annotate"]},"display_text":{"type":"string","description":"Polished text (supports \\n\\n, \\n- , \\n1. )."},"translation_text":{"type":"string"},"merge_into_seg_id":{"type":"string"},"kind":{"type":"string","enum":["correction","term_fix","polish","delete","self_edit"]},"expected_rev":{"type":"integer"}},"required":["seg_id","op"]}},"request_full_asr":{"type":"boolean","description":"Only on final=true when ASR replay is allowed: set true if severe streaming recognition garbling or missing clauses require one full-audio re-transcription."}},"required":["ops"]}`),
 		},
 	}
 }
@@ -166,12 +166,26 @@ func FormatDeltaEnvelope(turn DeltaTurn) string {
 		finalStr = "true"
 	}
 	var b strings.Builder
-	if turn.Context != "" {
-		fmt.Fprintf(&b, "<context>\n%s\n</context>\n", html.EscapeString(turn.Context))
+	ctxText := turn.Context
+	if turn.Final && turn.AllowFullASRReplay {
+		const replayHint = "ASR replay option: This final draft came from fast incremental streaming ASR. Only if there is severe recognition garbling, broken word seams, missing clauses, or unintelligible homophones that prevent faithful editing, call subtitle_patch with ops: [] and request_full_asr: true to trigger one full-audio re-transcription. Otherwise, edit normally without setting request_full_asr."
+		if ctxText != "" {
+			ctxText += "\n" + replayHint
+		} else {
+			ctxText = replayHint
+		}
+	}
+	if ctxText != "" {
+		fmt.Fprintf(&b, "<context>\n%s\n</context>\n", html.EscapeString(ctxText))
 	}
 	appendRecentContext(&b, turn.RecentSegments)
-	fmt.Fprintf(&b, "<canvas_delta doc_rev=\"%d\" mode=\"draft_edit\" batch_size=\"%d\" final=\"%s\">\n",
-		turn.DocVersion, len(turn.Segments), finalStr)
+	if turn.Final && turn.AllowFullASRReplay {
+		fmt.Fprintf(&b, "<canvas_delta doc_rev=\"%d\" mode=\"draft_edit\" batch_size=\"%d\" final=\"%s\" allow_full_asr_replay=\"true\">\n",
+			turn.DocVersion, len(turn.Segments), finalStr)
+	} else {
+		fmt.Fprintf(&b, "<canvas_delta doc_rev=\"%d\" mode=\"draft_edit\" batch_size=\"%d\" final=\"%s\">\n",
+			turn.DocVersion, len(turn.Segments), finalStr)
+	}
 	for _, seg := range turn.Segments {
 		raw := seg.RawText
 		if turn.Final && seg.DisplayText != "" {

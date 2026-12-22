@@ -44,7 +44,7 @@ func (t *Thread) beginHistoryLocked(ctx context.Context) *turnHistory {
 	reason := "reuse"
 	if t.turnNumber == 1 {
 		switch t.rotationReason {
-		case "token_limit", "turn_limit", "idle_expired", "config_changed", "error_recovery", "manual_reset":
+		case "token_limit", "turn_limit", "idle_expired", "config_changed", "error_recovery", "manual_reset", "slow_latency":
 			reason = t.rotationReason
 		default:
 			reason = "cold_start"

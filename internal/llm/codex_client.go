@@ -16,11 +16,6 @@ import (
 
 var _ domain.StreamingLLMClient = (*CodexClient)(nil)
 
-const (
-	defaultCodexWarmTTL         = 5 * time.Minute
-	defaultCodexWarmOpenTimeout = 5 * time.Second
-)
-
 type codexWarmKey struct {
 	instructionsHash [32]byte
 	model            string
@@ -36,31 +31,37 @@ func makeCodexWarmKey(baseInstructions, model, effort string) codexWarmKey {
 }
 
 type codexWarmEntry struct {
-	key       codexWarmKey
-	thread    *codexrpc.Thread
-	createdAt time.Time
+	key                  codexWarmKey
+	thread               *codexrpc.Thread
+	turns                int
+	lastInputTokens      int64
+	lastUsedAt           time.Time
+	consecutiveSlowTurns int
 }
 
 // CodexClient implements domain.StreamingLLMClient over a shared codexrpc.CodexPool.
-// Every turn runs on a fresh 0-turn isolated thread with dynamicTools=[] and
-// strict isolation verification before sending user text, closing the thread
-// immediately after the turn so conversation state never leaks across utterances.
-// A single-slot pre-warmed unused 0-turn thread is cached per
-// (sha256(baseInstructions), model, effort) to eliminate thread/start RPC latency.
+// Polish turns reuse a single persistent warm thread keyed by
+// (sha256(baseInstructions), model, effort) with dynamicTools=[] and strict
+// isolation verification, rotating only on config/key change, error/dirty
+// thread, manual reset, 160k token / 512 turn / 4h idle limits, or consecutive
+// slow large-context turns (slow_latency). Translate, Complete, and
+// TestConnection always run on isolated one-shot threads so they never pollute
+// or evict the active Polish thread.
 type CodexClient struct {
-	pool    *codexrpc.CodexPool
-	now     func() time.Time
-	warmTTL time.Duration
+	pool            *codexrpc.CodexPool
+	now             func() time.Time
+	warmTTL         time.Duration
+	maxTurns        int
+	maxInputTokens  int64
+	slowMinTokens   int64
+	slowThreshold   time.Duration
+	slowConsecutive int
 
-	warmMu       sync.Mutex
-	warm         *codexWarmEntry
-	warmInFlight bool
-	warmKey      codexWarmKey
-	warmGen      uint64
-	closeCtx     context.Context
-	closeCancel  context.CancelFunc
-	closed       bool
-	warmWg       sync.WaitGroup
+	warmMu             sync.Mutex
+	warm               *codexWarmEntry
+	warmGen            uint64
+	nextRotationReason string
+	closed             bool
 }
 
 // NewCodexClient constructs a CodexClient backed by the shared CodexPool.
@@ -79,11 +80,80 @@ func (c *CodexClient) ttl() time.Duration {
 	if c != nil && c.warmTTL > 0 {
 		return c.warmTTL
 	}
-	return defaultCodexWarmTTL
+	return codexrpc.MaxSessionIdleTTL
 }
 
-// Close cancels any in-flight pre-warm, closes any cached unused 0-turn thread,
-// and waits for background pre-warm goroutines to exit cleanly.
+func (c *CodexClient) maxTurnsLimit() int {
+	if c != nil && c.maxTurns > 0 {
+		return c.maxTurns
+	}
+	return codexrpc.MaxSessionTurns
+}
+
+func (c *CodexClient) maxInputTokensLimit() int64 {
+	if c != nil && c.maxInputTokens > 0 {
+		return c.maxInputTokens
+	}
+	return codexrpc.MaxSessionInputTokens
+}
+
+func (c *CodexClient) slowMinTokensLimit() int64 {
+	if c != nil && c.slowMinTokens > 0 {
+		return c.slowMinTokens
+	}
+	return codexrpc.SlowLatencyInputTokens
+}
+
+func (c *CodexClient) slowThresholdLimit() time.Duration {
+	if c != nil && c.slowThreshold > 0 {
+		return c.slowThreshold
+	}
+	return codexrpc.SlowLatencyTurnThreshold
+}
+
+func (c *CodexClient) slowConsecutiveLimit() int {
+	if c != nil && c.slowConsecutive > 0 {
+		return c.slowConsecutive
+	}
+	return codexrpc.SlowLatencyConsecutiveTurns
+}
+
+// ThreadID returns the active reusable Polish thread ID, or "" if none is cached.
+func (c *CodexClient) ThreadID() string {
+	if c == nil {
+		return ""
+	}
+	c.warmMu.Lock()
+	defer c.warmMu.Unlock()
+	if c.warm == nil || c.warm.thread == nil {
+		return ""
+	}
+	return c.warm.thread.ID()
+}
+
+// ResetSession closes any cached reusable Polish thread so the next Polish
+// turn opens a fresh thread recorded with manual_reset.
+func (c *CodexClient) ResetSession() {
+	if c == nil {
+		return
+	}
+	c.warmMu.Lock()
+	c.warmGen++
+	var thread *codexrpc.Thread
+	if c.warm != nil {
+		thread = c.warm.thread
+		c.warm = nil
+	}
+	if !c.closed {
+		c.nextRotationReason = "manual_reset"
+	}
+	c.warmMu.Unlock()
+	if thread != nil {
+		_ = thread.Close()
+	}
+}
+
+// Close closes any cached persistent Polish thread and marks the client closed.
 func (c *CodexClient) Close() error {
 	if c == nil {
 		return nil
@@ -91,9 +161,6 @@ func (c *CodexClient) Close() error {
 	c.warmMu.Lock()
 	c.closed = true
 	c.warmGen++
-	c.warmInFlight = false
-	cancel := c.closeCancel
-	c.closeCancel = nil
 	var thread *codexrpc.Thread
 	if c.warm != nil {
 		thread = c.warm.thread
@@ -101,127 +168,88 @@ func (c *CodexClient) Close() error {
 	}
 	c.warmMu.Unlock()
 
-	if cancel != nil {
-		cancel()
-	}
 	if thread != nil {
 		_ = thread.Close()
 	}
-	c.warmWg.Wait()
 	return nil
 }
 
-func (c *CodexClient) popWarmThread(key codexWarmKey) *codexrpc.Thread {
+func (c *CodexClient) checkoutWarmThread(key codexWarmKey) (*codexWarmEntry, uint64, string) {
 	c.warmMu.Lock()
-	if c.warmInFlight && c.warmKey != key {
-		c.warmGen++
-		c.warmInFlight = false
-	}
+	gen := c.warmGen
 	entry := c.warm
-	if entry == nil {
+	if c.closed || entry == nil {
+		reason := c.nextRotationReason
+		c.nextRotationReason = ""
+		if reason == "" {
+			reason = "cold_start"
+		}
 		c.warmMu.Unlock()
-		return nil
+		return nil, gen, reason
 	}
 	c.warm = nil
-	expired := c.clock().Sub(entry.createdAt) >= c.ttl()
-	matched := entry.key == key
+	now := c.clock()
+	reason := ""
+	switch {
+	case entry.thread == nil || !entry.thread.Healthy():
+		reason = "error_recovery"
+	case entry.key != key:
+		reason = "config_changed"
+	case !entry.lastUsedAt.IsZero() && now.Sub(entry.lastUsedAt) >= c.ttl():
+		reason = "idle_expired"
+	case entry.turns >= c.maxTurnsLimit():
+		reason = "turn_limit"
+	case entry.lastInputTokens >= c.maxInputTokensLimit():
+		reason = "token_limit"
+	case entry.consecutiveSlowTurns >= c.slowConsecutiveLimit() && entry.lastInputTokens >= c.slowMinTokensLimit():
+		reason = "slow_latency"
+	}
+	c.nextRotationReason = ""
 	c.warmMu.Unlock()
 
-	if !matched || expired || entry.thread == nil || !entry.thread.Healthy() {
+	if reason != "" {
 		if entry.thread != nil {
 			_ = entry.thread.Close()
 		}
-		return nil
+		return nil, gen, reason
 	}
-	return entry.thread
+	return entry, gen, ""
 }
 
-func (c *CodexClient) scheduleWarmThread(key codexWarmKey, baseInstructions, model, effort string) {
-	if c == nil || c.pool == nil {
+func (c *CodexClient) checkinWarmThread(entry *codexWarmEntry, gen uint64) {
+	if c == nil || entry == nil || entry.thread == nil {
 		return
 	}
-	var staleThread *codexrpc.Thread
+	if !entry.thread.Healthy() {
+		_ = entry.thread.Close()
+		c.warmMu.Lock()
+		if !c.closed && c.warmGen == gen && c.warm == nil {
+			c.nextRotationReason = "error_recovery"
+		}
+		c.warmMu.Unlock()
+		return
+	}
+
+	var toClose *codexrpc.Thread
 	c.warmMu.Lock()
-	if c.closed {
-		c.warmMu.Unlock()
-		return
-	}
-	if c.warm != nil {
-		if c.warm.key == key && c.clock().Sub(c.warm.createdAt) < c.ttl() && c.warm.thread != nil && c.warm.thread.Healthy() {
-			c.warmMu.Unlock()
-			return
+	switch {
+	case c.closed || c.warmGen != gen:
+		toClose = entry.thread
+	case c.warm != nil:
+		if c.warm.key == entry.key && c.warm.turns >= entry.turns && c.warm.thread != nil && c.warm.thread.Healthy() {
+			toClose = entry.thread
+		} else {
+			toClose = c.warm.thread
+			c.warm = entry
 		}
-		staleThread = c.warm.thread
-		c.warm = nil
+	default:
+		c.warm = entry
 	}
-	if c.warmInFlight && c.warmKey == key {
-		c.warmMu.Unlock()
-		if staleThread != nil {
-			_ = staleThread.Close()
-		}
-		return
-	}
-	if c.closeCtx == nil {
-		c.closeCtx, c.closeCancel = context.WithCancel(context.Background())
-	}
-	parentCtx := c.closeCtx
-	c.warmGen++
-	gen := c.warmGen
-	c.warmInFlight = true
-	c.warmKey = key
-	c.warmWg.Add(1)
 	c.warmMu.Unlock()
 
-	if staleThread != nil {
-		_ = staleThread.Close()
+	if toClose != nil {
+		_ = toClose.Close()
 	}
-
-	go func() {
-		defer c.warmWg.Done()
-		warmCtx, cancel := context.WithTimeout(parentCtx, defaultCodexWarmOpenTimeout)
-		defer cancel()
-
-		if !c.pool.HasProcess() {
-			c.warmMu.Lock()
-			if c.warmGen == gen {
-				c.warmInFlight = false
-			}
-			c.warmMu.Unlock()
-			return
-		}
-
-		thread, err := c.pool.OpenThread(warmCtx, codexrpc.ThreadInit{
-			BaseInstructions: baseInstructions,
-			Tools:            []codexrpc.ToolSpec{}, // hard no-tools guarantee
-			Model:            model,
-			ReasoningEffort:  effort,
-		})
-
-		var toClose *codexrpc.Thread
-		c.warmMu.Lock()
-		if c.warmGen == gen {
-			c.warmInFlight = false
-		}
-		if err == nil && thread != nil {
-			if c.closed || c.warmGen != gen || !thread.Healthy() {
-				toClose = thread
-			} else {
-				if c.warm != nil {
-					toClose = c.warm.thread
-				}
-				c.warm = &codexWarmEntry{
-					key:       key,
-					thread:    thread,
-					createdAt: c.clock(),
-				}
-			}
-		}
-		c.warmMu.Unlock()
-
-		if toClose != nil {
-			_ = toClose.Close()
-		}
-	}()
 }
 
 // Polish cleans up transcribed text using the resolved scene and context.
@@ -341,31 +369,8 @@ func (c *CodexClient) runText(ctx context.Context, cfg domain.LLMConfig, baseIns
 	defer cancel()
 
 	model, effort := codexOverrides(cfg)
-	var key codexWarmKey
-	var thread *codexrpc.Thread
-	fromWarm := false
-	if allowWarm {
-		key = makeCodexWarmKey(baseInstructions, model, effort)
-		if warm := c.popWarmThread(key); warm != nil {
-			thread = warm
-			fromWarm = true
-		}
-	}
-	if thread == nil {
-		var err error
-		thread, err = c.pool.OpenThread(callCtx, codexrpc.ThreadInit{
-			BaseInstructions: baseInstructions,
-			Tools:            []codexrpc.ToolSpec{}, // hard no-tools guarantee
-			Model:            model,
-			ReasoningEffort:  effort,
-		})
-		if err != nil {
-			return "", err
-		}
-	}
 
-	runOnThread := func(t *codexrpc.Thread) (codexrpc.TextTurnResult, bool, error) {
-		defer func() { _ = t.Close() }()
+	runTurn := func(t *codexrpc.Thread) (codexrpc.TextTurnResult, bool, error) {
 		var text strings.Builder
 		pending := 0
 		var streamDelta func(string)
@@ -385,22 +390,103 @@ func (c *CodexClient) runText(ctx context.Context, cfg domain.LLMConfig, baseIns
 		return res, text.Len() > 0, err
 	}
 
-	res, emitted, err := runOnThread(thread)
-	if fromWarm && !emitted && errors.Is(err, codexrpc.ErrCodexUnavailable) && callCtx.Err() == nil {
+	if !allowWarm {
+		thread, err := c.pool.OpenThread(callCtx, codexrpc.ThreadInit{
+			RotationReason:   "cold_start",
+			BaseInstructions: baseInstructions,
+			Tools:            []codexrpc.ToolSpec{}, // hard no-tools guarantee
+			Model:            model,
+			ReasoningEffort:  effort,
+		})
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = thread.Close() }()
+		res, _, err := runTurn(thread)
+		return cleanThinking(res.Text), err
+	}
+
+	key := makeCodexWarmKey(baseInstructions, model, effort)
+	entry, gen, rotReason := c.checkoutWarmThread(key)
+	reused := entry != nil
+	if entry == nil {
+		thread, err := c.pool.OpenThread(callCtx, codexrpc.ThreadInit{
+			RotationReason:   rotReason,
+			BaseInstructions: baseInstructions,
+			Tools:            []codexrpc.ToolSpec{}, // hard no-tools guarantee
+			Model:            model,
+			ReasoningEffort:  effort,
+		})
+		if err != nil {
+			c.warmMu.Lock()
+			if !c.closed && c.warmGen == gen && c.warm == nil {
+				c.nextRotationReason = "error_recovery"
+			}
+			c.warmMu.Unlock()
+			return "", err
+		}
+		entry = &codexWarmEntry{
+			key:        key,
+			thread:     thread,
+			lastUsedAt: c.clock(),
+		}
+	}
+
+	turnStarted := c.clock()
+	res, emitted, err := runTurn(entry.thread)
+	if reused && !emitted && (errors.Is(err, codexrpc.ErrCodexUnavailable) || errors.Is(err, codexrpc.ErrCodexThreadDirty)) && callCtx.Err() == nil {
+		_ = entry.thread.Close()
 		fresh, openErr := c.pool.OpenThread(callCtx, codexrpc.ThreadInit{
+			RotationReason:   "error_recovery",
 			BaseInstructions: baseInstructions,
 			Tools:            []codexrpc.ToolSpec{}, // hard no-tools guarantee
 			Model:            model,
 			ReasoningEffort:  effort,
 		})
 		if openErr == nil {
-			res, _, err = runOnThread(fresh)
+			entry = &codexWarmEntry{
+				key:        key,
+				thread:     fresh,
+				lastUsedAt: c.clock(),
+			}
+			turnStarted = c.clock()
+			res, _, err = runTurn(entry.thread)
 		}
 	}
-	if err == nil && allowWarm && ctx.Err() == nil {
-		c.scheduleWarmThread(key, baseInstructions, model, effort)
+
+	if err != nil || ctx.Err() != nil || !entry.thread.Healthy() {
+		_ = entry.thread.Close()
+		c.warmMu.Lock()
+		if !c.closed && c.warmGen == gen && c.warm == nil {
+			c.nextRotationReason = "error_recovery"
+		}
+		c.warmMu.Unlock()
+		return cleanThinking(res.Text), err
 	}
-	return cleanThinking(res.Text), err
+
+	now := c.clock()
+	entry.turns++
+	entry.lastUsedAt = now
+	ctxTokens := res.ContextTokens
+	if ctxTokens <= 0 {
+		ctxTokens = res.InputTokens
+	}
+	if ctxTokens > 0 {
+		entry.lastInputTokens = ctxTokens
+	}
+	dur := time.Duration(res.DurationMS) * time.Millisecond
+	if clockDur := now.Sub(turnStarted); clockDur > dur {
+		dur = clockDur
+	}
+	entry.consecutiveSlowTurns = codexrpc.TrackSlowTurn(
+		entry.consecutiveSlowTurns,
+		entry.lastInputTokens,
+		dur,
+		c.slowMinTokensLimit(),
+		c.slowThresholdLimit(),
+	)
+	c.checkinWarmThread(entry, gen)
+	return cleanThinking(res.Text), nil
 }
 
 func buildCompletionPrompt(request domain.CompletionRequest) (sysPrompt, userPrompt string, err error) {

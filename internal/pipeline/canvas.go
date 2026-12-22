@@ -580,7 +580,7 @@ func zeroLatencySegmentsReady(snap domain.SubtitleCanvas, rawNorm string) bool {
 		if seg.State == domain.SegmentDeleted {
 			continue
 		}
-		if seg.State != domain.SegmentEdited || strings.TrimSpace(seg.DisplayText) == "" {
+		if seg.State != domain.SegmentEdited || strings.TrimSpace(seg.DisplayText) == "" || strings.ContainsRune(seg.DisplayText, '\uFFFD') {
 			return false
 		}
 		activeCount++
@@ -615,7 +615,7 @@ func (cs *canvasSession) tryZeroLatencyCommit(finalRaw string, settings domain.S
 	}
 	trimmed := strings.TrimSpace(finalRaw)
 	runes := utf8.RuneCountInString(trimmed)
-	if trimmed == "" || runes > zeroLatencyCommitMaxRunes {
+	if trimmed == "" || runes > zeroLatencyCommitMaxRunes || strings.ContainsRune(trimmed, '\uFFFD') {
 		return canvasCommitResult{}, false
 	}
 	if cs.doc.HasSelfEdit() || hasSpokenSelfEditIntent(trimmed) || revision.MatchString(trimmed) || multiPointCueRe.MatchString(trimmed) {
@@ -693,24 +693,55 @@ func (cs *canvasSession) abortForDirectPolish(finalRaw string) (skipped bool, fa
 }
 
 type canvasCommitResult struct {
-	text         string
-	finalSnap    domain.SubtitleCanvas
-	skipped      bool
-	edited       bool
-	finalApplied bool
-	hasSelfEdit  bool
-	driver       string
-	flushErr     error
+	text           string
+	finalSnap      domain.SubtitleCanvas
+	skipped        bool
+	edited         bool
+	finalApplied   bool
+	requestFullASR bool
+	hasSelfEdit    bool
+	driver         string
+	flushErr       error
 }
 
 func (cs *canvasSession) flushAndCommit(ctx context.Context, finalRaw string) canvasCommitResult {
+	return cs.flushFinal(ctx, finalRaw, false)
+}
+
+func (cs *canvasSession) flushAndCommitWithReplay(ctx context.Context, finalRaw string, allowFullASRReplay bool) canvasCommitResult {
+	return cs.flushFinal(ctx, finalRaw, allowFullASRReplay)
+}
+
+func (cs *canvasSession) replaceDraftForReplay(fullText string) {
+	if cs == nil || cs.doc == nil {
+		return
+	}
+	cs.feedMu.Lock()
+	if cs.feed != nil {
+		cs.feed.Reset()
+	}
+	cs.feedMu.Unlock()
+	cs.doc.ReplaceWithDraft(fullText)
+}
+
+func (cs *canvasSession) flushAfterReplay(ctx context.Context, reTransText string) canvasCommitResult {
+	if cs == nil {
+		return canvasCommitResult{text: reTransText}
+	}
+	if strings.TrimSpace(reTransText) != "" {
+		cs.replaceDraftForReplay(reTransText)
+	}
+	return cs.flushFinal(ctx, "", false)
+}
+
+func (cs *canvasSession) flushFinal(ctx context.Context, finalRaw string, allowFullASRReplay bool) canvasCommitResult {
 	if cs == nil {
 		return canvasCommitResult{text: finalRaw}
 	}
 	cs.stopTicker()
 
 	started := time.Now()
-	cs.orch.BeginFinal()
+	cs.orch.BeginFinalWithOptions(allowFullASRReplay)
 	// Feed final STT transcript safely so trailing words are included without duplicating frozen text.
 	if strings.TrimSpace(finalRaw) != "" {
 		cs.feedMu.Lock()
@@ -734,6 +765,20 @@ func (cs *canvasSession) flushAndCommit(ctx context.Context, finalRaw string) ca
 	}
 
 	skipped := cs.isSkipped()
+	if !skipped && flushErr == nil && allowFullASRReplay && cs.orch.RequestFullASR() {
+		cs.stateMu.Lock()
+		driver := cs.driver
+		if driver == "" {
+			driver = cs.doc.Snapshot().AgentStatus.Driver
+		}
+		cs.stateMu.Unlock()
+		log.Printf("live canvas final_route=request_full_asr elapsed_ms=%d", time.Since(started).Milliseconds())
+		return canvasCommitResult{
+			requestFullASR: true,
+			driver:         driver,
+		}
+	}
+
 	text := cs.doc.CommitText()
 	finalSnap := cs.doc.Snapshot()
 	hasSelfEdit := cs.doc.HasSelfEdit()

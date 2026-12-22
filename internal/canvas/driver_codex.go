@@ -111,6 +111,7 @@ func (s *CodexSession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolC
 		raw.WriteString(seg.RawText)
 	}
 	appliedSet := make(map[string]bool, len(turn.Segments))
+	requestFullASR := false
 
 	kind := "live_canvas"
 	if turn.Final {
@@ -126,6 +127,10 @@ func (s *CodexSession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolC
 		RejectDirty:    true,
 		EarlyExit: func(tool string, respJSON json.RawMessage) bool {
 			if tool == "subtitle_patch" {
+				if parsed, _, ok := recordAppliedSegs(respJSON, appliedSet); ok && parsed.OK && parsed.RequestFullASR {
+					requestFullASR = true
+					return true
+				}
 				return shouldEarlyExitPatch(respJSON, batchSet, appliedSet)
 			}
 			return false
@@ -152,6 +157,7 @@ func (s *CodexSession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolC
 		ReasoningTokens:  res.ReasoningTokens,
 		DurationMS:       res.DurationMS,
 		PatchedSegIDs:    patched,
+		RequestFullASR:   requestFullASR,
 	}, err
 }
 
@@ -192,6 +198,9 @@ func shouldEarlyExitPatch(respJSON json.RawMessage, batchSet, appliedSet map[str
 	}
 	if !parsed.OK || hasRetryablePatchError(respJSON) {
 		return false
+	}
+	if parsed.RequestFullASR {
+		return true
 	}
 	return allBatchSegsApplied(batchSet, appliedSet) || appliedCount > 0
 }

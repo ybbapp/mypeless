@@ -1759,3 +1759,224 @@ func TestPaperEditLocksUnifiedDocument(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestOrchestratorStickyLimitsAndSlowLatencyRotation(t *testing.T) {
+	nowMu := sync.Mutex{}
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	getNow := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+
+	var mu sync.Mutex
+	var reasons []string
+	var nextTokens atomic.Int64
+	var nextDurMS atomic.Int64
+	nextTokens.Store(40000)
+	nextDurMS.Store(1000)
+
+	doc := NewSubtitleDocument("slow-rot", nil)
+	orch := NewOrchestrator(doc, func(_ context.Context, init SessionInit) (DriverSession, error) {
+		mu.Lock()
+		reasons = append(reasons, init.RotationReason)
+		mu.Unlock()
+		return &scriptedFakeSession{
+			run: func(ctx context.Context, turn DeltaTurn, onTool ToolCallHandler) (TurnMeta, error) {
+				var ops []PatchOp
+				for _, seg := range turn.Segments {
+					edited := seg.RawText
+					ops = append(ops, PatchOp{SegID: seg.ID, Op: "replace", DisplayText: &edited, Kind: "polish"})
+				}
+				args, _ := json.Marshal(map[string]any{"ops": ops})
+				onTool(ctx, "subtitle_patch", args)
+				return TurnMeta{
+					Driver:      "codex",
+					InputTokens: nextTokens.Load(),
+					DurationMS:  nextDurMS.Load(),
+				}, nil
+			},
+		}, nil
+	}, WithOrchClock(getNow))
+	defer orch.Close()
+
+	runOne := func(text string) {
+		seg := doc.AddDraft(text, false)
+		orch.Enqueue(seg.ID)
+		if err := orch.Flush(t.Context(), time.Second); err != nil {
+			t.Fatalf("flush failed: %v", err)
+		}
+	}
+
+	// 1. Slow turns while context < 64k must NOT rotate.
+	nextTokens.Store(50000)
+	nextDurMS.Store(9500)
+	runOne("小上下文慢轮一")
+	runOne("小上下文慢轮二")
+	runOne("小上下文慢轮三")
+	mu.Lock()
+	if len(reasons) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 session when context < 64k, got %d (%v)", len(reasons), reasons)
+	}
+	mu.Unlock()
+
+	// 2. Single slow turn at >= 64k followed by normal turn (< 8s) resets streak and must NOT rotate.
+	nextTokens.Store(70000)
+	nextDurMS.Store(8500)
+	runOne("大上下文慢轮一")
+	if orch.ShouldRotate(getNow()) {
+		t.Fatal("single slow turn must not trigger rotation")
+	}
+	nextDurMS.Store(2000)
+	runOne("恢复正常耗时")
+	nextDurMS.Store(9000)
+	runOne("再次偶发慢轮一")
+	if orch.ShouldRotate(getNow()) {
+		t.Fatal("slow streak must have been reset by fast turn")
+	}
+
+	// 3. Second consecutive slow turn >= 8s at >= 64k triggers slow_latency rotation on next turn.
+	nextDurMS.Store(8000)
+	runOne("连续慢轮二")
+	if !orch.ShouldRotate(getNow()) {
+		t.Fatal("expected ShouldRotate=true after 2 consecutive slow turns at >=64k")
+	}
+	nextTokens.Store(4000)
+	nextDurMS.Store(500)
+	runOne("轮换后新会话")
+	mu.Lock()
+	if len(reasons) != 2 || reasons[1] != "slow_latency" {
+		mu.Unlock()
+		t.Fatalf("expected slow_latency rotation, got reasons=%v", reasons)
+	}
+	mu.Unlock()
+
+	// 4. Context between 64k and 160k stays sticky when fast; >=160k rotates with token_limit.
+	nextTokens.Store(159999)
+	nextDurMS.Store(1500)
+	runOne("接近上限但很快")
+	if orch.ShouldRotate(getNow()) {
+		t.Fatal("159999 tokens should not trigger token_limit")
+	}
+	nextTokens.Store(160000)
+	runOne("达到160k上限")
+	if !orch.ShouldRotate(getNow()) {
+		t.Fatal("160000 tokens must trigger token_limit")
+	}
+	nextTokens.Store(4000)
+	runOne("token轮换后")
+	mu.Lock()
+	if len(reasons) != 3 || reasons[2] != "token_limit" {
+		mu.Unlock()
+		t.Fatalf("expected token_limit rotation, got reasons=%v", reasons)
+	}
+	mu.Unlock()
+
+	// 5. Idle TTL: 3h59m stays sticky; 4h rotates with idle_expired.
+	nowMu.Lock()
+	now = now.Add(3*time.Hour + 59*time.Minute)
+	nowMu.Unlock()
+	if orch.ShouldRotate(getNow()) {
+		t.Fatal("3h59m idle should not expire 4h TTL")
+	}
+	nowMu.Lock()
+	now = now.Add(2 * time.Minute)
+	nowMu.Unlock()
+	if !orch.ShouldRotate(getNow()) {
+		t.Fatal("4h01m idle must expire 4h TTL")
+	}
+	runOne("空闲过期轮换后")
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reasons) != 4 || reasons[3] != "idle_expired" {
+		t.Fatalf("expected idle_expired rotation, got reasons=%v", reasons)
+	}
+}
+
+func TestOrchestratorFinalRequestFullASRReplayAndEnvelope(t *testing.T) {
+	// FormatDeltaEnvelope omits replay hints unless Final && AllowFullASRReplay.
+	baseTurn := DeltaTurn{
+		Context:  "Active scene: plain",
+		Final:    true,
+		Segments: []domain.SubtitleSegment{{ID: "s1", RawText: "测试", Revision: 1, State: domain.SegmentDraft}},
+	}
+	envNoReplay := FormatDeltaEnvelope(baseTurn)
+	if strings.Contains(envNoReplay, "allow_full_asr_replay") || strings.Contains(envNoReplay, "request_full_asr") {
+		t.Fatalf("envelope without AllowFullASRReplay should omit replay hints:\n%s", envNoReplay)
+	}
+	replayTurn := baseTurn
+	replayTurn.AllowFullASRReplay = true
+	envWithReplay := FormatDeltaEnvelope(replayTurn)
+	if !strings.Contains(envWithReplay, `allow_full_asr_replay="true"`) || !strings.Contains(envWithReplay, "request_full_asr") {
+		t.Fatalf("envelope with Final+AllowFullASRReplay missing replay hints:\n%s", envWithReplay)
+	}
+
+	doc := NewSubtitleDocument("replay-orch", nil)
+	s1 := doc.AddDraft("流式错乱文本", false)
+	initialEpoch := doc.Epoch()
+
+	var factoryCalls atomic.Int32
+	var seenAllow []bool
+	orch := NewOrchestrator(doc, func(_ context.Context, _ SessionInit) (DriverSession, error) {
+		factoryCalls.Add(1)
+		return &scriptedFakeSession{
+			run: func(ctx context.Context, turn DeltaTurn, onTool ToolCallHandler) (TurnMeta, error) {
+				seenAllow = append(seenAllow, turn.AllowFullASRReplay)
+				if turn.AllowFullASRReplay {
+					resp, ok := onTool(ctx, "subtitle_patch", json.RawMessage(`{"ops":[],"request_full_asr":true}`))
+					if !ok {
+						t.Errorf("expected request_full_asr tool call ok, got %s", string(resp))
+					}
+					return TurnMeta{Driver: "codex", InputTokens: 500, RequestFullASR: true}, nil
+				}
+				// Pass 2: replay disabled; if model tries request_full_asr with empty ops it is rejected.
+				rejectResp, rejectOK := onTool(ctx, "subtitle_patch", json.RawMessage(`{"ops":[],"request_full_asr":true}`))
+				if rejectOK || !strings.Contains(string(rejectResp), "full_asr_replay_not_allowed") {
+					t.Errorf("expected replay rejection when disabled, got ok=%v resp=%s", rejectOK, string(rejectResp))
+				}
+				clean := "完整重识别后的精准文本。"
+				args, _ := json.Marshal(map[string]any{"ops": []PatchOp{{
+					SegID:       turn.Segments[0].ID,
+					Op:          "replace",
+					DisplayText: &clean,
+					Kind:        "polish",
+				}}})
+				onTool(ctx, "subtitle_patch", args)
+				return TurnMeta{Driver: "codex", InputTokens: 600}, nil
+			},
+		}, nil
+	})
+	defer orch.Close()
+
+	// Pass 1: final with replay allowed -> agent requests full ASR replay.
+	orch.BeginFinalWithOptions(true)
+	if err := orch.Flush(t.Context(), time.Second); err != nil {
+		t.Fatalf("pass 1 flush failed: %v", err)
+	}
+	if !orch.RequestFullASR() || orch.FinalApplied() {
+		t.Fatalf("expected RequestFullASR=true and FinalApplied=false, got req=%v final=%v", orch.RequestFullASR(), orch.FinalApplied())
+	}
+
+	// Replace document draft in-place (preserving epoch) and finish pass 2 on SAME session.
+	s2 := doc.ReplaceWithDraft("完整重识别后的精准文本")
+	if doc.Epoch() != initialEpoch || s2.ID == s1.ID {
+		t.Fatalf("ReplaceWithDraft epoch=%d (want %d) s2.ID=%s s1.ID=%s", doc.Epoch(), initialEpoch, s2.ID, s1.ID)
+	}
+	orch.BeginFinalWithOptions(false)
+	if err := orch.Flush(t.Context(), time.Second); err != nil {
+		t.Fatalf("pass 2 flush failed: %v", err)
+	}
+	if orch.RequestFullASR() || !orch.FinalApplied() {
+		t.Fatalf("expected RequestFullASR=false and FinalApplied=true, got req=%v final=%v", orch.RequestFullASR(), orch.FinalApplied())
+	}
+	if factoryCalls.Load() != 1 {
+		t.Fatalf("expected SAME hot DriverSession reused across replay, got %d sessions", factoryCalls.Load())
+	}
+	if len(seenAllow) != 2 || !seenAllow[0] || seenAllow[1] {
+		t.Fatalf("unexpected AllowFullASRReplay sequence: %v", seenAllow)
+	}
+	if got := doc.CommitText(); got != "完整重识别后的精准文本。" {
+		t.Fatalf("unexpected committed text: %q", got)
+	}
+}

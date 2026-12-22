@@ -36,26 +36,42 @@ var (
 )
 
 const (
-	// elo, happeny/gpt-6-luna none, same thread, cached follow-up after each growth.
-	// Input / cached / output / TTFT ms / total ms:
-	//   4033   4006 5 1816 2019
-	//  16018  15991 5 1400 1804
-	//  32018  31991 5 2381 2460
-	//  64018  63991 5 2163 2190
-	//  96018  95991 5 3436 3741
-	// 128018 127991 5 3992 4211
-	// Both growth and cached calls slowed above 64k.
-	MaxSessionTurns          = 128
-	MaxSessionInputTokens    = 64000
-	MaxSessionIdleTTL        = 60 * time.Minute
-	defaultCodexStartTimeout = 3 * time.Second
-	defaultCodexIdleClose    = MaxSessionIdleTTL + 5*time.Minute
-	maxCodexStderrBytes      = 8 * 1024
-	turnEventBufferSize      = 256
-	turnInterruptCallTimeout = 200 * time.Millisecond
-	turnSettleGrace          = 200 * time.Millisecond
-	earlyExitSettleGrace     = 500 * time.Millisecond
+	// Keep warm sessions sticky across continuous dictation: only rotate when
+	// context grows very large (160k), turns hit a safety cap (512), the
+	// session stays idle for 4 hours, or consecutive turns become persistently
+	// slow once context is large (>= 64k tokens and >= 8s for 2 turns in a row).
+	MaxSessionTurns             = 512
+	MaxSessionInputTokens       = 160000
+	MaxSessionIdleTTL           = 4 * time.Hour
+	SlowLatencyInputTokens      = 64000
+	SlowLatencyTurnThreshold    = 8 * time.Second
+	SlowLatencyConsecutiveTurns = 2
+	defaultCodexStartTimeout    = 3 * time.Second
+	defaultCodexIdleClose       = MaxSessionIdleTTL + 15*time.Minute
+	maxCodexStderrBytes         = 8 * 1024
+	turnEventBufferSize         = 256
+	turnInterruptCallTimeout    = 200 * time.Millisecond
+	turnSettleGrace             = 200 * time.Millisecond
+	earlyExitSettleGrace        = 500 * time.Millisecond
 )
+
+// TrackSlowTurn updates consecutiveSlowTurns for adaptive slow-latency rotation.
+// Only turns whose context occupancy is at least minTokens and whose duration is
+// at least threshold increment the streak. Any fast turn (< threshold) or
+// small-context turn (< minTokens) immediately resets the streak to 0 so a
+// single network hiccup never rotates the active agent session.
+func TrackSlowTurn(consecutive int, contextTokens int64, duration time.Duration, minTokens int64, threshold time.Duration) int {
+	if minTokens <= 0 {
+		minTokens = SlowLatencyInputTokens
+	}
+	if threshold <= 0 {
+		threshold = SlowLatencyTurnThreshold
+	}
+	if duration >= threshold && contextTokens >= minTokens {
+		return consecutive + 1
+	}
+	return 0
+}
 
 // ToolSpec defines a dynamic tool schema sent in thread/start dynamicTools.
 type ToolSpec struct {
@@ -146,6 +162,7 @@ type ModelCatalog struct {
 // TextTurnResult summarizes one streaming or non-streaming text-only turn.
 type TextTurnResult struct {
 	Text             string
+	ContextTokens    int64
 	InputTokens      int64
 	CachedTokens     int64
 	CacheWriteTokens int64
@@ -1524,6 +1541,7 @@ loop:
 
 	return TextTurnResult{
 		Text:             text.String(),
+		ContextTokens:    usage.contextTokens(),
 		InputTokens:      turnIn,
 		CachedTokens:     turnCached,
 		CacheWriteTokens: turnCacheWrite,

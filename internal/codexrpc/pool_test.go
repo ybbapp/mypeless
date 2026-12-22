@@ -984,3 +984,50 @@ func TestIdleTimerProtectsActiveTurn(t *testing.T) {
 		t.Fatal("idle timer did not rearm")
 	}
 }
+
+func TestStickySessionLimitsAndTrackSlowTurn(t *testing.T) {
+	if MaxSessionInputTokens != 160000 {
+		t.Fatalf("MaxSessionInputTokens = %d, want 160000", MaxSessionInputTokens)
+	}
+	if MaxSessionTurns != 512 {
+		t.Fatalf("MaxSessionTurns = %d, want 512", MaxSessionTurns)
+	}
+	if MaxSessionIdleTTL != 4*time.Hour {
+		t.Fatalf("MaxSessionIdleTTL = %v, want 4h", MaxSessionIdleTTL)
+	}
+	if defaultCodexIdleClose != MaxSessionIdleTTL+15*time.Minute {
+		t.Fatalf("defaultCodexIdleClose = %v, want %v", defaultCodexIdleClose, MaxSessionIdleTTL+15*time.Minute)
+	}
+	if SlowLatencyInputTokens != 64000 || SlowLatencyTurnThreshold != 8*time.Second || SlowLatencyConsecutiveTurns != 2 {
+		t.Fatalf("unexpected slow latency thresholds: tokens=%d dur=%v turns=%d",
+			SlowLatencyInputTokens, SlowLatencyTurnThreshold, SlowLatencyConsecutiveTurns)
+	}
+
+	// Below 64k tokens: even slow turns never increment streak.
+	if got := TrackSlowTurn(0, 63999, 12*time.Second, 0, 0); got != 0 {
+		t.Fatalf("expected streak 0 below 64k tokens, got %d", got)
+	}
+	// First slow turn at >=64k increments to 1 (does not rotate yet).
+	streak := TrackSlowTurn(0, 64000, 8*time.Second, 0, 0)
+	if streak != 1 {
+		t.Fatalf("expected streak 1 on first slow turn, got %d", streak)
+	}
+	// Normal turn (<8s) immediately resets streak to 0.
+	streak = TrackSlowTurn(streak, 80000, 7999*time.Millisecond, 0, 0)
+	if streak != 0 {
+		t.Fatalf("expected streak reset to 0 after fast turn, got %d", streak)
+	}
+	// Two consecutive slow turns >=8s at >=64k reach SlowLatencyConsecutiveTurns (2).
+	streak = TrackSlowTurn(0, 64000, 8*time.Second, 0, 0)
+	streak = TrackSlowTurn(streak, 70000, 9*time.Second, 0, 0)
+	if streak != SlowLatencyConsecutiveTurns {
+		t.Fatalf("expected streak %d after 2 consecutive slow turns, got %d", SlowLatencyConsecutiveTurns, streak)
+	}
+
+	// History preserves slow_latency as an explicit rotation reason.
+	th := &Thread{threadID: "thr-slow", rotationReason: "slow_latency"}
+	h := th.beginHistoryLocked(t.Context())
+	if h.turn.RotationReason != "slow_latency" {
+		t.Fatalf("history RotationReason = %q, want slow_latency", h.turn.RotationReason)
+	}
+}
