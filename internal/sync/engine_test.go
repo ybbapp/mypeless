@@ -415,3 +415,53 @@ func TestExplicitWinsBaselineAndLocalProfiles(test *testing.T) {
 		test.Fatal(got)
 	}
 }
+
+func TestPhoneTrackpadSyncBetweenDevices(test *testing.T) {
+	ctx := test.Context()
+	root := test.TempDir()
+	elo, elm := mac(test, root), mac(test, root)
+
+	// Default on both Macs is TrackpadDragBoth.
+	if got := config(test, elo).PhoneTrackpad; got.DragMode != domain.TrackpadDragBoth {
+		test.Fatalf("elo default PhoneTrackpad = %+v, want both", got)
+	}
+	if got := config(test, elm).PhoneTrackpad; got.DragMode != domain.TrackpadDragBoth {
+		test.Fatalf("elm default PhoneTrackpad = %+v, want both", got)
+	}
+
+	// Configure distinct local-only field on elm to ensure it is not clobbered.
+	elmSettings := config(test, elm)
+	elmSettings.AudioDeviceID = "elm-local-mic"
+	must(test, elm.store.SaveSettings(ctx, elmSettings))
+	cycle(test, elo, elm)
+
+	// elo switches to three_finger -> syncs to elm via iCloud.
+	eloSettings := config(test, elo)
+	eloSettings.PhoneTrackpad = domain.RemoteTrackpadSettings{DragMode: domain.TrackpadDragThreeFinger}
+	must(test, elo.store.SaveSettings(ctx, eloSettings))
+	cycle(test, elo, elm)
+
+	gotElm := config(test, elm)
+	if gotElm.PhoneTrackpad.DragMode != domain.TrackpadDragThreeFinger || gotElm.AudioDeviceID != "elm-local-mic" {
+		test.Fatalf("elm after elo update: PhoneTrackpad=%+v AudioDeviceID=%q", gotElm.PhoneTrackpad, gotElm.AudioDeviceID)
+	}
+
+	// elm switches to off -> syncs back to elo.
+	gotElm.PhoneTrackpad = domain.RemoteTrackpadSettings{DragMode: domain.TrackpadDragOff}
+	must(test, elm.store.SaveSettings(ctx, gotElm))
+	cycle(test, elm, elo)
+
+	if gotElo := config(test, elo).PhoneTrackpad; gotElo.DragMode != domain.TrackpadDragOff {
+		test.Fatalf("elo after elm update: PhoneTrackpad=%+v, want off", gotElo)
+	}
+
+	// elo switches to double_tap -> syncs to elm.
+	eloSettings = config(test, elo)
+	eloSettings.PhoneTrackpad = domain.RemoteTrackpadSettings{DragMode: domain.TrackpadDragDoubleTap}
+	must(test, elo.store.SaveSettings(ctx, eloSettings))
+	cycle(test, elo, elm)
+
+	if gotElm = config(test, elm); gotElm.PhoneTrackpad.DragMode != domain.TrackpadDragDoubleTap {
+		test.Fatalf("elm after double_tap update: PhoneTrackpad=%+v, want double_tap", gotElm.PhoneTrackpad)
+	}
+}

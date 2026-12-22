@@ -359,6 +359,19 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool,
 			remoteAllowed.Set(enabled)
 		}
 	})
+	initialTrackpad := s.snap.Peek().Settings.PhoneTrackpad.Normalized()
+	threeFingerDrag := mygoui.NewSignal(initialTrackpad.ThreeFingerDragEnabled())
+	doubleTapDrag := mygoui.NewSignal(initialTrackpad.DoubleTapDragEnabled())
+	mygoui.Watch(func() domain.RemoteTrackpadSettings {
+		return s.snap.Get().Settings.PhoneTrackpad.Normalized()
+	}, func(cfg, _ domain.RemoteTrackpadSettings) {
+		if want := cfg.ThreeFingerDragEnabled(); threeFingerDrag.Peek() != want {
+			threeFingerDrag.Set(want)
+		}
+		if want := cfg.DoubleTapDragEnabled(); doubleTapDrag.Peek() != want {
+			doubleTapDrag.Set(want)
+		}
+	})
 	mygoui.Watch(func() bool {
 		st := s.phoneState.Get()
 		return st.Invite == ""
@@ -568,7 +581,7 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool,
 					})
 				})
 			}
-			renderPhoneMicRemoteSection(s, msg, remoteAllowed)
+			renderPhoneMicRemoteSection(s, msg, remoteAllowed, threeFingerDrag, doubleTapDrag)
 
 			mygoui.Show(func() bool { return s.phoneState.Get().ErrorKey != "" }, func() {
 				mygoui.Row().Style(
@@ -799,7 +812,15 @@ func renderPhoneMicRemoteSection(
 	s *appState,
 	msg func(string, ...any) string,
 	remoteAllowed *mygoui.Signal[bool],
+	threeFingerDrag *mygoui.Signal[bool],
+	doubleTapDrag *mygoui.Signal[bool],
 ) {
+	revertTrackpad := func() {
+		cfg := s.snap.Peek().Settings.PhoneTrackpad.Normalized()
+		threeFingerDrag.Set(cfg.ThreeFingerDragEnabled())
+		doubleTapDrag.Set(cfg.DoubleTapDragEnabled())
+	}
+
 	mygoui.Column().Style(style.Gap(8)).Children(func() {
 		mygoui.Row().Style(
 			subtleCardStyle,
@@ -819,6 +840,63 @@ func renderPhoneMicRemoteSection(
 						remoteAllowed.Set(!s.snap.Peek().Settings.DisablePhoneRemote)
 					})
 				})
+		})
+
+		mygoui.Show(func() bool {
+			return !s.snap.Get().Settings.DisablePhoneRemote
+		}, func() {
+			mygoui.Column().Style(subtleCardStyle, style.Gap(10)).Children(func() {
+				mygoui.Column().Style(style.Gap(2)).Children(func() {
+					mygoui.Text(msg("trackpadDragTitle")).Style(style.FontSize(13), style.FontWeight(style.Medium))
+					mygoui.Text(msg("trackpadDragSyncHint")).Style(mutedTextStyle)
+				})
+
+				mygoui.Box().Style(
+					style.Width(style.Fill),
+					style.Height(1),
+					style.Background(style.LightDark(lightTokens.BorderSubtle, darkTokens.BorderSubtle)),
+				)
+
+				mygoui.Row().Style(
+					style.Direction(style.Horizontal),
+					style.Align(style.Center),
+					style.Justify(style.SpaceBetween),
+					style.Gap(12),
+				).Children(func() {
+					mygoui.Column().Style(style.Gap(2), style.Grow(1), style.Width(0)).Children(func() {
+						mygoui.Text(msg("trackpadThreeFingerTitle")).Style(style.FontSize(13), style.FontWeight(style.Medium))
+						mygoui.Text(msg("trackpadThreeFingerDesc")).Style(mutedTextStyle)
+					})
+					mygoui.Switch(threeFingerDrag, "").
+						Label(msg("trackpadThreeFingerTitle")).
+						OnChange(func() {
+							s.setPhoneTrackpadDrag(threeFingerDrag.Peek(), doubleTapDrag.Peek(), revertTrackpad)
+						})
+				})
+
+				mygoui.Box().Style(
+					style.Width(style.Fill),
+					style.Height(1),
+					style.Background(style.LightDark(lightTokens.BorderSubtle, darkTokens.BorderSubtle)),
+				)
+
+				mygoui.Row().Style(
+					style.Direction(style.Horizontal),
+					style.Align(style.Center),
+					style.Justify(style.SpaceBetween),
+					style.Gap(12),
+				).Children(func() {
+					mygoui.Column().Style(style.Gap(2), style.Grow(1), style.Width(0)).Children(func() {
+						mygoui.Text(msg("trackpadDoubleTapTitle")).Style(style.FontSize(13), style.FontWeight(style.Medium))
+						mygoui.Text(msg("trackpadDoubleTapDesc")).Style(mutedTextStyle)
+					})
+					mygoui.Switch(doubleTapDrag, "").
+						Label(msg("trackpadDoubleTapTitle")).
+						OnChange(func() {
+							s.setPhoneTrackpadDrag(threeFingerDrag.Peek(), doubleTapDrag.Peek(), revertTrackpad)
+						})
+				})
+			})
 		})
 
 		mygoui.Show(func() bool {

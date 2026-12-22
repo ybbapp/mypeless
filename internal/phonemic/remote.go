@@ -127,6 +127,7 @@ type remoteSession struct {
 	control                *webrtc.DataChannel
 	input                  bool
 	enabled, accessibility bool
+	trackpad               domain.RemoteTrackpadSettings
 	apps                   []domain.RemoteAppInfo
 	appRevision            uint64
 	heldMods               []domain.RemoteModifier
@@ -171,6 +172,18 @@ func (s *Service) SetRemoteState(enabled, accessibility bool) {
 	s.state.RemoteEnabled = enabled
 	s.notifyLocked()
 	s.mu.Unlock()
+	s.syncRemoteLocked(true)
+}
+
+func (s *Service) SetRemoteTrackpad(cfg domain.RemoteTrackpadSettings) {
+	cfg = cfg.Normalized()
+	remote := &s.remote
+	remote.mu.Lock()
+	defer remote.mu.Unlock()
+	if remote.trackpad.Normalized() == cfg {
+		return
+	}
+	remote.trackpad = cfg
 	s.syncRemoteLocked(true)
 }
 
@@ -424,12 +437,7 @@ func (s *Service) syncRemoteLocked(changed bool) {
 	}
 	remote.input = input
 	if changed {
-		remote.send(map[string]any{
-			"type":          "remote-state",
-			"enabled":       remote.enabled,
-			"accessibility": remote.accessibility,
-			"appSwitcher":   remote.appSwitch.available(remote.enabled, remote.accessibility),
-		})
+		s.broadcastRemoteStateLocked(remote)
 		if takeover {
 			sendModifiersState(remote.control, nil)
 		}
@@ -442,6 +450,36 @@ func (s *Service) syncRemoteLocked(changed bool) {
 				_ = s.broadcast(snap)
 			}
 		}
+	}
+}
+
+func (remote *remoteSession) stateMessage() map[string]any {
+	trackpad := remote.trackpad.Normalized()
+	return map[string]any{
+		"type":            "remote-state",
+		"enabled":         remote.enabled,
+		"accessibility":   remote.accessibility,
+		"appSwitcher":     remote.appSwitch.available(remote.enabled, remote.accessibility),
+		"threeFingerDrag": trackpad.ThreeFingerDragEnabled(),
+		"doubleTapDrag":   trackpad.DoubleTapDragEnabled(),
+	}
+}
+
+func (s *Service) broadcastRemoteStateLocked(remote *remoteSession) {
+	data, err := json.Marshal(remote.stateMessage())
+	if err != nil {
+		return
+	}
+	payload := string(data)
+	sentControl := false
+	for _, channel := range s.openChannels() {
+		if channel == remote.control {
+			sentControl = true
+		}
+		_ = channel.SendText(payload)
+	}
+	if !sentControl && remote.control != nil && remote.control.ReadyState() == webrtc.DataChannelStateOpen {
+		_ = remote.control.SendText(payload)
 	}
 }
 
@@ -472,6 +510,11 @@ func (s *Service) replayObserver(channel *webrtc.DataChannel) {
 	defer s.remote.mu.Unlock()
 	if channel == s.remote.control {
 		return
+	}
+	if s.remote.desktop != nil {
+		if data, err := json.Marshal(s.remote.stateMessage()); err == nil {
+			_ = channel.SendText(string(data))
+		}
 	}
 	if s.remote.apps != nil {
 		data, _ := json.Marshal(map[string]any{"type": "apps", "items": s.remote.apps})

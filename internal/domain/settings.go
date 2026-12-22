@@ -273,6 +273,61 @@ const (
 	CodexContextPerDictation CodexContextPolicy = "per_dictation"
 )
 
+type RemoteTrackpadDragMode string
+
+const (
+	TrackpadDragBoth        RemoteTrackpadDragMode = "both"         // 默认：同时开启三指拖拽与双击按住拖拽
+	TrackpadDragThreeFinger RemoteTrackpadDragMode = "three_finger" // 仅三指拖拽
+	TrackpadDragDoubleTap   RemoteTrackpadDragMode = "double_tap"   // 仅双击按住拖拽
+	TrackpadDragOff         RemoteTrackpadDragMode = "off"          // 关闭拖拽
+)
+
+type RemoteTrackpadSettings struct {
+	DragMode RemoteTrackpadDragMode `json:"dragMode,omitempty"`
+}
+
+// Normalized returns a copy with empty or unrecognized DragMode defaulted to TrackpadDragBoth.
+func (s RemoteTrackpadSettings) Normalized() RemoteTrackpadSettings {
+	switch RemoteTrackpadDragMode(strings.ToLower(strings.TrimSpace(string(s.DragMode)))) {
+	case TrackpadDragBoth:
+		return RemoteTrackpadSettings{DragMode: TrackpadDragBoth}
+	case TrackpadDragThreeFinger:
+		return RemoteTrackpadSettings{DragMode: TrackpadDragThreeFinger}
+	case TrackpadDragDoubleTap:
+		return RemoteTrackpadSettings{DragMode: TrackpadDragDoubleTap}
+	case TrackpadDragOff:
+		return RemoteTrackpadSettings{DragMode: TrackpadDragOff}
+	default:
+		return RemoteTrackpadSettings{DragMode: TrackpadDragBoth}
+	}
+}
+
+// ThreeFingerDragEnabled reports whether three-finger drag is enabled.
+func (s RemoteTrackpadSettings) ThreeFingerDragEnabled() bool {
+	mode := s.Normalized().DragMode
+	return mode == TrackpadDragBoth || mode == TrackpadDragThreeFinger
+}
+
+// DoubleTapDragEnabled reports whether double-tap-and-hold drag is enabled.
+func (s RemoteTrackpadSettings) DoubleTapDragEnabled() bool {
+	mode := s.Normalized().DragMode
+	return mode == TrackpadDragBoth || mode == TrackpadDragDoubleTap
+}
+
+// TrackpadDragModeFor combines the two trackpad drag toggles into a RemoteTrackpadDragMode.
+func TrackpadDragModeFor(threeFinger, doubleTap bool) RemoteTrackpadDragMode {
+	switch {
+	case threeFinger && doubleTap:
+		return TrackpadDragBoth
+	case threeFinger:
+		return TrackpadDragThreeFinger
+	case doubleTap:
+		return TrackpadDragDoubleTap
+	default:
+		return TrackpadDragOff
+	}
+}
+
 type Settings struct {
 	Providers       []ProviderProfile `json:"providers,omitempty"`
 	MigrationNotice string            `json:"migrationNotice,omitempty"`
@@ -283,6 +338,7 @@ type Settings struct {
 	ProfileMaintenance     ProfileMaintenanceConfig `json:"profileMaintenance,omitempty"`
 	Sync                   SyncSettings             `json:"sync"`
 	DisablePhoneRemote     bool                     `json:"disablePhoneRemote,omitempty"`
+	PhoneTrackpad          RemoteTrackpadSettings   `json:"phoneTrackpad,omitempty"`
 	Language               Language                 `json:"language"`
 	Theme                  Theme                    `json:"theme"`
 	Hotkeys                HotkeyConfig             `json:"hotkeys"`
@@ -353,6 +409,14 @@ func (s Settings) EffectivePolishMinChars() int {
 	return min(s.PolishMinChars, 200)
 }
 
+// Normalize normalizes settings fields that have canonical default values.
+func (s *Settings) Normalize() {
+	if s == nil {
+		return
+	}
+	s.PhoneTrackpad = s.PhoneTrackpad.Normalized()
+}
+
 func (settings *Settings) UnmarshalJSON(data []byte) error {
 	type stored Settings
 	next := stored(*settings)
@@ -368,7 +432,9 @@ func (settings *Settings) UnmarshalJSON(data []byte) error {
 			next.GlobalDictation = IntentEnabled
 		}
 	}
-	*settings = Settings(next)
+	out := Settings(next)
+	out.Normalize()
+	*settings = out
 	return nil
 }
 
@@ -391,6 +457,7 @@ func DefaultSettings() Settings {
 		GlobalDictation: IntentUnselected,
 		CostSafety:      CostSafetyConfig{DailyBudgetUSD: 1},
 		Sync:            SyncSettings{Enabled: true},
+		PhoneTrackpad:   RemoteTrackpadSettings{DragMode: TrackpadDragBoth},
 		Language:        LanguageEnglish,
 		Theme:           ThemeSystem,
 		Hotkeys: HotkeyConfig{Bindings: []HotkeyBinding{

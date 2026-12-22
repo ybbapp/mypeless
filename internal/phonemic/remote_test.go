@@ -890,3 +890,85 @@ func TestRemoteModifiersLeaseAndIdleTimeouts(t *testing.T) {
 	time.Sleep(leaseDur + 40*time.Millisecond)
 	assertNoRelease("no delayed timer fire after switch-host")
 }
+
+func TestRemoteTrackpadStateDefaultAndBroadcast(t *testing.T) {
+	loop := newLoopback(t)
+	service := loop.svc
+	desk := &fakeRemote{calls: make(chan string, 32), resume: make(chan struct{})}
+	defer close(desk.resume)
+	service.SetRemote(desk, nil)
+	service.SetRemoteState(true, true)
+
+	type remoteStatePacket struct {
+		Type            string `json:"type"`
+		Enabled         bool   `json:"enabled"`
+		Accessibility   bool   `json:"accessibility"`
+		ThreeFingerDrag bool   `json:"threeFingerDrag"`
+		DoubleTapDrag   bool   `json:"doubleTapDrag"`
+	}
+
+	connectClient := func(clientID, deviceID string) (*sender, chan remoteStatePacket) {
+		t.Helper()
+		ch := make(chan remoteStatePacket, 32)
+		client := newSender(t)
+		client.control.OnMessage(func(data webrtc.DataChannelMessage) {
+			var pkt remoteStatePacket
+			if json.Unmarshal(data.Data, &pkt) == nil && pkt.Type == "remote-state" {
+				ch <- pkt
+			}
+		})
+		loop.send(t, signalMessage{Type: "ready", ClientID: clientID})
+		loop.negotiateAs(t, client, signalMessage{ClientID: clientID, DeviceID: deviceID, DeviceName: "Phone " + deviceID})
+		return client, ch
+	}
+
+	_, ctrlStates := connectClient("one", "a")
+	waitState(t, loop.ctx, service, func(state domain.PhoneMicState) bool {
+		return state.Control && state.RemoteEnabled
+	})
+
+	// Default remote-state has both threeFingerDrag and doubleTapDrag enabled.
+	initCtrl := receive(t, loop.ctx, ctrlStates)
+	if !initCtrl.Enabled || !initCtrl.Accessibility || !initCtrl.ThreeFingerDrag || !initCtrl.DoubleTapDrag {
+		t.Fatalf("controller initial remote-state = %+v, want both drag modes true", initCtrl)
+	}
+
+	// Second connected client (observer) also receives initial remote-state with defaults.
+	_, obsStates := connectClient("two", "b")
+	waitState(t, loop.ctx, service, func(state domain.PhoneMicState) bool {
+		return state.ConnectedCount == 2
+	})
+	initObs := receive(t, loop.ctx, obsStates)
+	if !initObs.ThreeFingerDrag || !initObs.DoubleTapDrag {
+		t.Fatalf("observer initial remote-state = %+v, want both drag modes true", initObs)
+	}
+
+	// Setting identical default mode is a no-op (no spurious push).
+	service.SetRemoteTrackpad(domain.RemoteTrackpadSettings{DragMode: domain.TrackpadDragBoth})
+	select {
+	case pkt := <-ctrlStates:
+		t.Fatalf("unexpected remote-state push for unchanged trackpad setting: %+v", pkt)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// Updating trackpad drag mode immediately broadcasts remote-state to all connected clients.
+	for _, step := range []struct {
+		cfg                 domain.RemoteTrackpadSettings
+		wantThree, wantDbl  bool
+	}{
+		{domain.RemoteTrackpadSettings{DragMode: domain.TrackpadDragThreeFinger}, true, false},
+		{domain.RemoteTrackpadSettings{DragMode: domain.TrackpadDragDoubleTap}, false, true},
+		{domain.RemoteTrackpadSettings{DragMode: domain.TrackpadDragOff}, false, false},
+		{domain.RemoteTrackpadSettings{DragMode: "invalid-fallback"}, true, true},
+	} {
+		service.SetRemoteTrackpad(step.cfg)
+		gotCtrl := receive(t, loop.ctx, ctrlStates)
+		if gotCtrl.ThreeFingerDrag != step.wantThree || gotCtrl.DoubleTapDrag != step.wantDbl {
+			t.Fatalf("controller after %+v = %+v, want three=%v double=%v", step.cfg, gotCtrl, step.wantThree, step.wantDbl)
+		}
+		gotObs := receive(t, loop.ctx, obsStates)
+		if gotObs.ThreeFingerDrag != step.wantThree || gotObs.DoubleTapDrag != step.wantDbl {
+			t.Fatalf("observer after %+v = %+v, want three=%v double=%v", step.cfg, gotObs, step.wantThree, step.wantDbl)
+		}
+	}
+}

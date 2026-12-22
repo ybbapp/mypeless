@@ -259,3 +259,170 @@ func TestPhoneMicRemoteToggleAndAccessibilityPrompt(t *testing.T) {
 		assertNoReactiveBugs(t, tt)
 	})
 }
+
+func TestPhoneMicTrackpadDragToggles(t *testing.T) {
+	t.Run("defaults both enabled, toggles persist immediately, and syncs external snapshots cleanly", func(t *testing.T) {
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Permissions.Accessibility = domain.PermissionGranted
+		ctrl.devices = nil
+
+		phone := newFakePhoneMicService(domain.PhoneMicState{
+			HostName:  "elm.local",
+			LocalIPs:  []string{"192.168.1.10"},
+			Connected: true,
+			Route:     "lan",
+			PeerIP:    "192.168.1.88",
+			Control:   true,
+		})
+		opts := newTestOptions(ctrl, PageHome, nil)
+		opts.PhoneMic = phone
+
+		tr := &i18n.Translator{}
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 1280)
+
+		waitFor(t, tt, "trackpad drag section and switches visible", func() bool {
+			return tt.HasText("触控板拖拽") &&
+				tt.HasText("三指拖拽") &&
+				tt.HasText("双击按住拖拽")
+		})
+		if got := ctrl.Snapshot().Settings.PhoneTrackpad.Normalized().DragMode; got != domain.TrackpadDragBoth {
+			t.Fatalf("expected default DragMode=both, got %q", got)
+		}
+
+		// Turn OFF Three-finger drag -> saves double_tap.
+		if err := tt.Click("三指拖拽"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "DragMode saved as double_tap", func() bool {
+			return ctrl.Snapshot().Settings.PhoneTrackpad.DragMode == domain.TrackpadDragDoubleTap
+		})
+
+		// Turn OFF Double-tap drag -> saves off.
+		if err := tt.Click("双击按住拖拽"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "DragMode saved as off", func() bool {
+			return ctrl.Snapshot().Settings.PhoneTrackpad.DragMode == domain.TrackpadDragOff
+		})
+
+		// Turn ON Three-finger drag -> saves three_finger.
+		if err := tt.Click("三指拖拽"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "DragMode saved as three_finger", func() bool {
+			return ctrl.Snapshot().Settings.PhoneTrackpad.DragMode == domain.TrackpadDragThreeFinger
+		})
+
+		// Turn ON Double-tap drag -> saves both.
+		if err := tt.Click("双击按住拖拽"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "DragMode saved as both", func() bool {
+			return ctrl.Snapshot().Settings.PhoneTrackpad.DragMode == domain.TrackpadDragBoth
+		})
+
+		// External snapshot update (e.g. from iCloud sync) updates without triggering reactive UpdateSettings loops.
+		ctrl.mu.Lock()
+		beforeCalls := len(ctrl.updateSettingsCall)
+		ctrl.mu.Unlock()
+		ext := ctrl.Snapshot().Settings
+		ext.PhoneTrackpad = domain.RemoteTrackpadSettings{DragMode: domain.TrackpadDragThreeFinger}
+		if err := ctrl.UpdateSettings(context.Background(), ext); err != nil {
+			t.Fatal(err)
+		}
+		for range 5 {
+			tt.Frame()
+		}
+		ctrl.mu.Lock()
+		afterCalls := len(ctrl.updateSettingsCall)
+		ctrl.mu.Unlock()
+		if afterCalls != beforeCalls+1 {
+			t.Fatalf("expected %d UpdateSettings calls after external snapshot, got %d", beforeCalls+1, afterCalls)
+		}
+
+		// Disabling remote control hides the trackpad drag section; re-enabling shows it again.
+		if err := tt.Click("允许局域网手机遥控"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "trackpad drag section hidden when remote disabled", func() bool {
+			return ctrl.Snapshot().Settings.DisablePhoneRemote && !tt.HasText("触控板拖拽")
+		})
+		if err := tt.Click("允许局域网手机遥控"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "trackpad drag section visible again when remote re-enabled", func() bool {
+			return !ctrl.Snapshot().Settings.DisablePhoneRemote && tt.HasText("触控板拖拽")
+		})
+
+		assertNoReactiveBugs(t, tt)
+	})
+
+	t.Run("preserves unsaved settings draft when toggling trackpad drag options", func(t *testing.T) {
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.AutoPolish = true
+		ctrl.snap.Permissions.Accessibility = domain.PermissionGranted
+		ctrl.devices = nil
+
+		phone := newFakePhoneMicService(domain.PhoneMicState{
+			HostName:  "elm.local",
+			LocalIPs:  []string{"192.168.1.10"},
+			Connected: true,
+			Route:     "lan",
+			PeerIP:    "192.168.1.88",
+			Control:   true,
+		})
+		opts := newTestOptions(ctrl, PageSettings, nil)
+		opts.PhoneMic = phone
+
+		tr := &i18n.Translator{}
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 1500)
+
+		waitFor(t, tt, "AI polish switch visible", func() bool {
+			return tt.HasText("开启 AI 润色")
+		})
+		if err := tt.Click("开启 AI 润色"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "settings marked dirty", func() bool {
+			return tt.HasText("你有未保存的更改")
+		})
+
+		// Switch to Home and turn OFF Three-finger drag.
+		if err := tt.Click("首页"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "three-finger drag switch visible on home", func() bool {
+			return tt.HasText("三指拖拽")
+		})
+		if err := tt.Click("三指拖拽"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "trackpad drag saved immediately without overwriting unsaved AutoPolish draft", func() bool {
+			snap := ctrl.Snapshot()
+			return snap.Settings.PhoneTrackpad.DragMode == domain.TrackpadDragDoubleTap && snap.Settings.AutoPolish
+		})
+
+		// Returning to Setup still preserves unsaved changes banner.
+		if err := tt.Click("配置中心"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "unsaved changes preserved in settings", func() bool {
+			return tt.HasText("你有未保存的更改")
+		})
+
+		// Saving Setup persists AutoPolish=false while preserving PhoneTrackpad=double_tap.
+		if err := tt.Click("保存设置"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "saving settings preserves PhoneTrackpad=double_tap and saves AutoPolish=false", func() bool {
+			snap := ctrl.Snapshot()
+			return snap.Settings.PhoneTrackpad.DragMode == domain.TrackpadDragDoubleTap &&
+				!snap.Settings.AutoPolish &&
+				!tt.HasText("你有未保存的更改")
+		})
+
+		assertNoReactiveBugs(t, tt)
+	})
+}
