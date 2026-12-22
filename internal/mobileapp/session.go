@@ -136,6 +136,7 @@ func (remote *app) managePower(states <-chan powerState) {
 func (remote *app) hide() {
 	remote.hostMenuOpen = false
 	remote.dismissKeyboard()
+	remote.releaseModifiers()
 	remote.backgrounded = true
 	remote.releaseBackspace()
 	if !remote.prefs.KeepAlive {
@@ -164,6 +165,7 @@ func (remote *app) failed(err error) {
 	}
 	remote.generation++
 	remote.resetPeer()
+	remote.clearModifiers()
 	remote.reconnecting = true
 	remote.status = ""
 	remote.backoff = min(15*time.Second, max(time.Second, remote.backoff*2))
@@ -196,6 +198,7 @@ func (remote *app) updateControl(message event, now time.Time) {
 			remote.packJob(packJob{op: "disconnect", peer: remote.peer.pack})
 		}
 		remote.dismissKeyboard()
+		remote.clearModifiers()
 		remote.releaseBackspace()
 		remote.pendingStop = false
 		remote.caption = event{}
@@ -357,7 +360,48 @@ var modifierOrder = []string{"cmd", "opt", "ctrl", "shift"}
 
 const modifierDoubleTapWindow = 400 * time.Millisecond
 
+func isValidModifier(mod string) bool {
+	for _, allowed := range modifierOrder {
+		if mod == allowed {
+			return true
+		}
+	}
+	return false
+}
+
+func (remote *app) canControl() bool {
+	return remote.connected && !remote.reconnecting && remote.hasControl() && remote.pad.send != nil
+}
+
+func (remote *app) syncModifiers() bool {
+	if !remote.canControl() {
+		return false
+	}
+	mods := remote.activeModifiers()
+	if mods == nil {
+		mods = []string{}
+	}
+	return remote.pad.send(command{Type: "modifiers", Modifiers: mods})
+}
+
 func (remote *app) tapModifier(mod string) {
+	if !isValidModifier(mod) {
+		return
+	}
+	if !remote.hasControl() {
+		remote.status = "当前未持有控制权，请先点击请求控制"
+		if remote.pad.haptic != nil {
+			remote.pad.haptic.Selection()
+		}
+		remote.refresh()
+		return
+	}
+	if !remote.connected || remote.reconnecting || remote.pad.send == nil {
+		if remote.pad.haptic != nil {
+			remote.pad.haptic.Selection()
+		}
+		return
+	}
 	if remote.modStates == nil {
 		remote.modStates = make(map[string]string)
 	}
@@ -365,12 +409,12 @@ func (remote *app) tapModifier(mod string) {
 		remote.modLastTap = make(map[string]time.Time)
 	}
 	now := remote.now()
-	cur := remote.modStates[mod]
-	last := remote.modLastTap[mod]
+	prevState, hadPrev := remote.modStates[mod]
+	prevTap, hadTap := remote.modLastTap[mod]
 	remote.modLastTap[mod] = now
-	switch cur {
+	switch prevState {
 	case "once":
-		if !last.IsZero() && now.Sub(last) <= modifierDoubleTapWindow {
+		if !prevTap.IsZero() && now.Sub(prevTap) <= modifierDoubleTapWindow {
 			remote.modStates[mod] = "locked"
 		} else {
 			delete(remote.modStates, mod)
@@ -380,7 +424,27 @@ func (remote *app) tapModifier(mod string) {
 	default:
 		remote.modStates[mod] = "once"
 	}
-	remote.pad.haptic.Selection()
+	if !remote.syncModifiers() {
+		if hadPrev {
+			remote.modStates[mod] = prevState
+		} else {
+			delete(remote.modStates, mod)
+		}
+		if hadTap {
+			remote.modLastTap[mod] = prevTap
+		} else {
+			delete(remote.modLastTap, mod)
+		}
+		if len(remote.modStates) == 0 {
+			remote.modStates = nil
+		}
+		remote.refresh()
+		return
+	}
+	remote.lastActivity = now
+	if remote.pad.haptic != nil {
+		remote.pad.haptic.Selection()
+	}
 	remote.refresh()
 }
 
@@ -404,22 +468,96 @@ func (remote *app) activeModifiers() []string {
 	return out
 }
 
+func (remote *app) activeModifierGlyphs() string {
+	if len(remote.modStates) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, mod := range modifierOrder {
+		if remote.modStates[mod] != "" {
+			b.WriteString(modifierGlyphs[i])
+		}
+	}
+	return b.String()
+}
+
 func (remote *app) consumeOnceModifiers() {
 	changed := false
 	for mod, st := range remote.modStates {
 		if st == "once" {
 			delete(remote.modStates, mod)
+			if remote.modLastTap != nil {
+				delete(remote.modLastTap, mod)
+			}
 			changed = true
 		}
 	}
+	if len(remote.modStates) == 0 {
+		remote.modStates = nil
+		remote.modLastTap = nil
+	}
 	if changed {
+		remote.syncModifiers()
 		remote.refresh()
 	}
 }
 
 func (remote *app) clearModifiers() {
+	had := len(remote.modStates) > 0
 	remote.modStates = nil
 	remote.modLastTap = nil
+	if had {
+		remote.refresh()
+	}
+}
+
+func (remote *app) releaseModifiers() {
+	had := len(remote.modStates) > 0
+	remote.modStates = nil
+	remote.modLastTap = nil
+	if had {
+		remote.syncModifiers()
+		remote.refresh()
+	}
+}
+
+func (remote *app) applyRemoteModifiersState(mods []string) bool {
+	remoteSet := make(map[string]struct{}, len(mods))
+	for _, mod := range mods {
+		if isValidModifier(mod) {
+			remoteSet[mod] = struct{}{}
+		}
+	}
+	changed := false
+	for mod := range remote.modStates {
+		if _, ok := remoteSet[mod]; !ok {
+			delete(remote.modStates, mod)
+			if remote.modLastTap != nil {
+				delete(remote.modLastTap, mod)
+			}
+			changed = true
+		}
+	}
+	for _, mod := range modifierOrder {
+		if _, ok := remoteSet[mod]; !ok {
+			continue
+		}
+		if remote.modStates == nil {
+			remote.modStates = make(map[string]string)
+		}
+		if remote.modStates[mod] == "" {
+			remote.modStates[mod] = "locked"
+			changed = true
+		}
+	}
+	if len(remote.modStates) == 0 {
+		remote.modStates = nil
+		remote.modLastTap = nil
+	}
+	if changed {
+		remote.refresh()
+	}
+	return changed
 }
 
 func (remote *app) releaseBackspace() {

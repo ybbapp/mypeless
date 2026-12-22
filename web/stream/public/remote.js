@@ -189,6 +189,22 @@ export function buildKeyMessage(rawKey, modifiers = []) {
   };
 }
 
+export function buildModifiersMessage(modifiers = []) {
+  return {
+    type: 'modifiers',
+    modifiers: normalizeModifiers(modifiers),
+  };
+}
+
+export function parseModifiersStateMessage(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (raw.type !== 'modifiers-state') return null;
+  return {
+    type: 'modifiers-state',
+    modifiers: normalizeModifiers(raw.modifiers),
+  };
+}
+
 export function buildTextMessages(text) {
   return splitTextIntoRuneChunks(text, REMOTE_TEXT_MAX_RUNES).map(chunk => ({
     type: 'text',
@@ -611,6 +627,35 @@ export function createModifierController({ doubleTapMs = MODIFIER_DOUBLE_TAP_MS 
       for (const mod of REMOTE_MODIFIERS) {
         states[mod] = 'off';
         lastTapAt[mod] = -Infinity;
+      }
+    },
+
+    reconcile(remoteModifiers) {
+      const remoteSet = new Set(normalizeModifiers(remoteModifiers));
+      let changed = false;
+      for (const mod of REMOTE_MODIFIERS) {
+        if (!remoteSet.has(mod)) {
+          if (states[mod] !== 'off') {
+            states[mod] = 'off';
+            lastTapAt[mod] = -Infinity;
+            changed = true;
+          }
+        } else if (states[mod] === 'off') {
+          states[mod] = 'locked';
+          changed = true;
+        }
+      }
+      return changed;
+    },
+
+    restore(savedStates) {
+      if (!savedStates || typeof savedStates !== 'object') return;
+      for (const mod of REMOTE_MODIFIERS) {
+        const next = savedStates[mod];
+        states[mod] = next === 'once' || next === 'locked' ? next : 'off';
+        if (states[mod] === 'off') {
+          lastTapAt[mod] = -Infinity;
+        }
       }
     },
 

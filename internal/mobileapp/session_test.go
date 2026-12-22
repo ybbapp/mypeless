@@ -435,11 +435,16 @@ func TestMobileWebParityAppsModifiersAndAutoCollapse(t *testing.T) {
 	if view.remote.modifierState("cmd") != "once" {
 		t.Fatalf("expected cmd=once after single tap, got %q", view.remote.modifierState("cmd"))
 	}
+	if last := view.last(); last.Type != "modifiers" || !slices.Equal(last.Modifiers, []string{"cmd"}) {
+		t.Fatalf("expected immediate modifiers sync [cmd], got %+v", last)
+	}
 	view.click("文字")
 	view.Type("K")
 	view.Frame()
-	if last := view.last(); last.Type != "key" || last.Key != "k" || !slices.Equal(last.Modifiers, []string{"cmd"}) {
-		t.Fatalf("expected cmd+k combo, got %+v", last)
+	if n := len(view.messages); n < 2 ||
+		view.messages[n-2].Type != "key" || view.messages[n-2].Key != "k" || !slices.Equal(view.messages[n-2].Modifiers, []string{"cmd"}) ||
+		view.messages[n-1].Type != "modifiers" || len(view.messages[n-1].Modifiers) != 0 {
+		t.Fatalf("expected cmd+k followed by modifiers release [], got %+v", view.messages)
 	}
 	if len(view.remote.activeModifiers()) != 0 {
 		t.Fatalf("expected once modifier auto-consumed after combo, got %v", view.remote.activeModifiers())
@@ -452,9 +457,12 @@ func TestMobileWebParityAppsModifiersAndAutoCollapse(t *testing.T) {
 	if view.remote.modifierState("shift") != "locked" {
 		t.Fatalf("expected shift=locked after double tap, got %q", view.remote.modifierState("shift"))
 	}
+	if last := view.last(); last.Type != "modifiers" || !slices.Equal(last.Modifiers, []string{"shift"}) {
+		t.Fatalf("expected modifiers sync [shift], got %+v", last)
+	}
 	view.click("←")
 	if last := view.last(); last.Type != "key" || last.Key != "left" || !slices.Equal(last.Modifiers, []string{"shift"}) {
-		t.Fatalf("expected shift+left, got %+v", last)
+		t.Fatalf("expected shift+left without releasing locked shift, got %+v", last)
 	}
 	if view.remote.modifierState("shift") != "locked" {
 		t.Fatalf("locked modifier must persist after sending key")
@@ -462,6 +470,9 @@ func TestMobileWebParityAppsModifiersAndAutoCollapse(t *testing.T) {
 	view.click("⇧")
 	if view.remote.modifierState("shift") != "" {
 		t.Fatalf("expected shift unlocked on next tap, got %q", view.remote.modifierState("shift"))
+	}
+	if last := view.last(); last.Type != "modifiers" || len(last.Modifiers) != 0 {
+		t.Fatalf("expected modifiers release [] on unlock, got %+v", last)
 	}
 
 	// Caption listening phase offers stop, not quick-commit. Idle still clears recording.
@@ -746,5 +757,138 @@ func TestAppSwitchSessionLifecycleAndReset(t *testing.T) {
 	}
 	if record.last().Type != "app-switch" || record.last().Action != "cancel" {
 		t.Fatalf("expected cancel sent during resetPeer, got %+v", record.last())
+	}
+}
+
+func TestModifierSyncGuardReconcileAndTrackpadLinkage(t *testing.T) {
+	// 1. Disconnected / standby / transport send failure must NEVER fake-highlight.
+	view := render(t, nil)
+	remote := view.remote
+
+	remote.connected = false
+	remote.tapModifier("cmd")
+	if remote.modifierState("cmd") != "" || len(view.messages) != 0 {
+		t.Fatalf("disconnected tap must not highlight or send: state=%q msgs=%+v", remote.modifierState("cmd"), view.messages)
+	}
+
+	remote.connected = true
+	remote.control = event{Type: "control-state", IsController: false}
+	remote.tapModifier("cmd")
+	if remote.modifierState("cmd") != "" || len(view.messages) != 0 || remote.status == "" {
+		t.Fatalf("standby tap must not highlight and should show control hint: state=%q status=%q msgs=%+v", remote.modifierState("cmd"), remote.status, view.messages)
+	}
+
+	remote.control = event{Type: "control-state", IsController: true}
+	remote.status = ""
+	remote.pad.send = func(command) bool { return false }
+	remote.tapModifier("cmd")
+	if remote.modifierState("cmd") != "" {
+		t.Fatalf("send failure must roll back modifier highlight, got %q", remote.modifierState("cmd"))
+	}
+	remote.pad.send = view.recorder.send
+
+	// 2. Authoritative reconciliation via modifiers-state event: preserve once, fill missing as locked, clear on [].
+	remote.tapModifier("cmd")
+	if last := view.last(); last.Type != "modifiers" || !slices.Equal(last.Modifiers, []string{"cmd"}) {
+		t.Fatalf("expected immediate modifiers [cmd], got %+v", last)
+	}
+	view.message(`{"type":"modifiers-state","modifiers":["cmd","opt"]}`)
+	if remote.modifierState("cmd") != "once" || remote.modifierState("opt") != "locked" {
+		t.Fatalf("expected cmd=once opt=locked, got cmd=%q opt=%q", remote.modifierState("cmd"), remote.modifierState("opt"))
+	}
+	view.message(`{"type":"modifiers-state","modifiers":[]}`)
+	if len(remote.activeModifiers()) != 0 {
+		t.Fatalf("expected all modifiers cleared after modifiers-state [], got %v", remote.activeModifiers())
+	}
+
+	// 3. Trackpad click (left/right) and drag mouse-up consume once modifier & sync release [].
+	view.messages = nil
+	remote.tapModifier("cmd")
+	center := view.bounds("触控板").Center()
+	view.tap(center)
+	view.Advance(320 * time.Millisecond)
+	if n := len(view.messages); n < 3 ||
+		view.messages[0].Type != "modifiers" || !slices.Equal(view.messages[0].Modifiers, []string{"cmd"}) ||
+		view.messages[1].Type != "mouse-click" || view.messages[1].Button != "left" ||
+		view.messages[2].Type != "modifiers" || len(view.messages[2].Modifiers) != 0 {
+		t.Fatalf("expected modifiers[cmd] -> mouse-click -> modifiers[], got %+v", view.messages)
+	}
+	if remote.modifierState("cmd") != "" {
+		t.Fatalf("expected once modifier consumed after left click, got %q", remote.modifierState("cmd"))
+	}
+
+	// Right click consumes once modifier.
+	view.messages = nil
+	remote.tapModifier("cmd")
+	remote.twoFingers(remote.now(), point{}, true)
+	if n := len(view.messages); n < 3 ||
+		view.messages[1].Type != "mouse-click" || view.messages[1].Button != "right" ||
+		view.messages[2].Type != "modifiers" || len(view.messages[2].Modifiers) != 0 {
+		t.Fatalf("expected right click to consume once modifier, got %+v", view.messages)
+	}
+
+	// Drag keeps once modifier held through mouse-down & move, then releases on mouse-up.
+	view.Advance(220 * time.Millisecond)
+	view.messages = nil
+	remote.tapModifier("opt")
+	pos := view.bounds("触控板").Center()
+	view.tap(pos)
+	view.FingerDown(pos)
+	view.Advance(190 * time.Millisecond)
+	if !remote.pad.dragging {
+		t.Fatal("expected drag to be active")
+	}
+	if remote.modifierState("opt") != "once" {
+		t.Fatalf("opt must stay held while dragging, got %q", remote.modifierState("opt"))
+	}
+	pos.Y += 40
+	view.FingerMove(pos)
+	view.FingerUp(pos)
+	if remote.modifierState("opt") != "" {
+		t.Fatalf("expected opt consumed after mouse-up, got %q", remote.modifierState("opt"))
+	}
+	if last := view.last(); last.Type != "modifiers" || len(last.Modifiers) != 0 {
+		t.Fatalf("expected modifiers release [] after mouse-up, got %+v", view.messages)
+	}
+
+	// 4. Locked modifier persists across multiple clicks until unlocked.
+	view.messages = nil
+	remote.tapModifier("cmd")
+	view.Advance(100 * time.Millisecond)
+	remote.tapModifier("cmd")
+	if remote.modifierState("cmd") != "locked" {
+		t.Fatalf("expected cmd locked, got %q", remote.modifierState("cmd"))
+	}
+	view.messages = nil
+	view.tap(center)
+	view.Advance(320 * time.Millisecond)
+	view.tap(center)
+	view.Advance(320 * time.Millisecond)
+	if remote.modifierState("cmd") != "locked" {
+		t.Fatalf("locked cmd must survive multiple clicks, got %q", remote.modifierState("cmd"))
+	}
+	for _, m := range view.messages {
+		if m.Type == "modifiers" {
+			t.Fatalf("locked cmd must not release during clicks, got %+v", view.messages)
+		}
+	}
+	remote.tapModifier("cmd")
+	if remote.modifierState("cmd") != "" || view.last().Type != "modifiers" || len(view.last().Modifiers) != 0 {
+		t.Fatalf("expected unlock to clear and send [], state=%q last=%+v", remote.modifierState("cmd"), view.last())
+	}
+
+	// 5. Background hide releases held modifiers; control loss clears locally without sending.
+	view.messages = nil
+	remote.tapModifier("cmd")
+	remote.hide()
+	if len(remote.activeModifiers()) != 0 || view.last().Type != "modifiers" || len(view.last().Modifiers) != 0 {
+		t.Fatalf("hide must release modifiers on host, active=%v msgs=%+v", remote.activeModifiers(), view.messages)
+	}
+	remote.backgrounded = false
+	remote.tapModifier("shift")
+	view.messages = nil
+	remote.updateControl(event{Type: "control-state", IsController: false}, remote.now())
+	if len(remote.activeModifiers()) != 0 || len(view.messages) != 0 {
+		t.Fatalf("control loss must clear local modifiers without sending, active=%v msgs=%+v", remote.activeModifiers(), view.messages)
 	}
 }

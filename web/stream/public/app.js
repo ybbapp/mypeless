@@ -99,6 +99,7 @@ import {
   buildActivateAppMessage,
   buildDictationMessage,
   buildKeyMessage,
+  buildModifiersMessage,
   buildTextMessages,
   buildMediaMessage,
   buildMouseButtonMessage,
@@ -111,6 +112,7 @@ import {
   isPeerHealthy,
   parseAppSwitchStateMessage,
   parseAppsMessage,
+  parseModifiersStateMessage,
   parseRemoteErrorMessage,
   parseRemoteStateMessage,
   readCardinalDpadPref,
@@ -543,6 +545,8 @@ function applyControlState(current, { state, notice }) {
       inputCoalescer.clear();
       remoteAppSwitch.cancel({ send: false });
       trackpad.forceReleaseDrag();
+      modifierController.clearAll();
+      renderModifiers();
       setKeyboardOpen(false);
       resetCaptionState();
       haptics.tapLight();
@@ -799,6 +803,7 @@ const trackpad = createTrackpadController({
   onClick: (button, count) => {
     if (!remoteState.enabled) return;
     if (!sendControl(buildMouseClickMessage(button, count))) return;
+    if (typeof consumeOnceModifiersAndSync === 'function') consumeOnceModifiersAndSync();
     if (button === 'left' && count === 1) {
       haptics.tapLight();
     } else {
@@ -914,6 +919,7 @@ const trackpad = createTrackpadController({
   },
   onMouseUp: button => {
     if (controlState.isController && sendControl(buildMouseButtonMessage('mouse-up', button))) {
+      if (typeof consumeOnceModifiersAndSync === 'function') consumeOnceModifiersAndSync();
       haptics.tapLight();
     }
   },
@@ -938,6 +944,17 @@ const trackpad = createTrackpadController({
 
 const modifierController = createModifierController();
 const MOD_SYMBOLS = { cmd: '⌘', opt: '⌥', ctrl: '⌃', shift: '⇧' };
+
+function syncModifiersToHost() {
+  return sendControl(buildModifiersMessage(modifierController.getActiveModifiers()));
+}
+
+function consumeOnceModifiersAndSync() {
+  if (!modifierController.consumeOnce()) return false;
+  renderModifiers();
+  syncModifiersToHost();
+  return true;
+}
 let composerMode = 'voice';
 let composing = false;
 let keyboardOpen = false;
@@ -988,8 +1005,7 @@ function sendDraft({ withEnter = false } = {}) {
   if (!kbdInput.value) {
     const enterMsg = buildKeyMessage('enter', modifierController.getActiveModifiers());
     if (!enterMsg || !sendControl(enterMsg)) return;
-    modifierController.consumeOnce();
-    renderModifiers();
+    consumeOnceModifiersAndSync();
     haptics.impactMedium?.();
     if (isKeyboardOpen()) {
       kbdInput.focus?.({ preventScroll: true });
@@ -1004,8 +1020,9 @@ function sendDraft({ withEnter = false } = {}) {
     return;
   }
   kbdInput.value = '';
-  modifierController.consumeOnce();
-  renderModifiers();
+  if (!consumeOnceModifiersAndSync()) {
+    syncComposer();
+  }
   if (withEnter) {
     sendControl(buildKeyMessage('enter', []));
     haptics.impactMedium?.();
@@ -1096,8 +1113,12 @@ function setKeyboardOpen(open) {
       kbdInput.blur?.();
     }
     composing = false;
+    const hadMods = modifierController.hasAnyModifier();
     modifierController.clearAll();
     renderModifiers();
+    if (hadMods && phase === 'connected' && controlState.isController) {
+      sendControl(buildModifiersMessage([]));
+    }
   }
   if (typeof syncDictationAndCaptionSkip === 'function') {
     syncDictationAndCaptionSkip();
@@ -1511,6 +1532,8 @@ function syncDictationAndCaptionSkip(vm = lastCaptionVm) {
 function resetRemoteUiState() {
   controlState = initialControlState();
   renderControlState();
+  modifierController.clearAll();
+  renderModifiers();
   inputCoalescer.clear();
   remoteAppSwitch?.cancel?.({ send: false });
   remoteAppSwitch?.resetChannel?.();
@@ -2967,6 +2990,8 @@ function preparePeer(current, includeVideo = true) {
   control.onclose = () => {
     if (current.peer !== peer) return;
     peer.inputBroken = true;
+    modifierController.clearAll();
+    renderModifiers();
     if (typeof remoteAppSwitch !== 'undefined' && remoteAppSwitch) remoteAppSwitch.cancel({ send: false });
     retryPeer(current, peer, 1000);
   };
@@ -3025,6 +3050,12 @@ function preparePeer(current, includeVideo = true) {
       }
       if (message.type === 'app-switch-state' && typeof remoteAppSwitch !== 'undefined' && remoteAppSwitch) {
         remoteAppSwitch.handleStateMessage(message);
+      }
+      const nextModifiersState = parseModifiersStateMessage(message);
+      if (nextModifiersState) {
+        if (modifierController.reconcile(nextModifiersState.modifiers)) {
+          renderModifiers();
+        }
       }
       const nextRemoteState = parseRemoteStateMessage(message);
       if (nextRemoteState) {
@@ -4087,8 +4118,10 @@ remoteWorkspaceEl.addEventListener('pointerdown', event => {
     return;
   }
   if (payload.applyModifiers) {
-    modifierController.consumeOnce();
-    renderModifiers();
+    if (modifierController.consumeOnce()) {
+      renderModifiers();
+      sendControl(buildModifiersMessage(modifierController.getActiveModifiers()));
+    }
   }
 });
 
@@ -4188,10 +4221,10 @@ remoteWorkspaceEl.addEventListener('click', event => {
       } else {
         haptics.selectionTick();
       }
-    }
-    if (applyModifiers) {
-      modifierController.consumeOnce();
-      renderModifiers();
+      if (applyModifiers && modifierController.consumeOnce()) {
+        renderModifiers();
+        sendControl(buildModifiersMessage(modifierController.getActiveModifiers()));
+      }
     }
     return;
   }
@@ -4484,8 +4517,19 @@ kbdSendBtn.addEventListener('click', () => {
 
 for (const modBtn of kbdModButtons) {
   modBtn.addEventListener('click', () => {
+    if (!controlState.isController) {
+      requireControl();
+      return;
+    }
+    if (phase !== 'connected') return;
     const mod = modBtn.dataset.mod;
+    const prevStates = modifierController.getStates();
     modifierController.tap(mod, Date.now());
+    if (!syncModifiersToHost()) {
+      modifierController.restore(prevStates);
+      renderModifiers();
+      return;
+    }
     haptics.selectionTick();
     renderModifiers();
     noteRemoteActivity();
@@ -4532,8 +4576,7 @@ function sendShortcut(event) {
   if (event.inputType !== 'insertText' || event.data?.length !== 1) return false;
   const message = buildKeyMessage(event.data, modifierController.getActiveModifiers());
   if (!message || !sendControl(message)) return false;
-  modifierController.consumeOnce();
-  renderModifiers();
+  consumeOnceModifiersAndSync();
   return true;
 }
 
