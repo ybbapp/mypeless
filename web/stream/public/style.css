@@ -1668,6 +1668,7 @@ html.remote-active .page-header {
 }
 
 .remote-workspace {
+  position: relative;
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
@@ -1680,11 +1681,13 @@ html.remote-active .page-header {
 }
 
 .remote-workspace[data-ime-open="true"] .apps-bar,
+.remote-workspace[data-ime-open="true"] .touchbar-dock,
 .remote-workspace[data-ime-open="true"] .version-footer {
   display: none;
 }
 
-.remote-workspace[data-compact-stage="true"] .trackpad-section {
+.remote-workspace[data-compact-stage="true"] .trackpad-section,
+.remote-workspace[data-compact-stage="true"] .touchbar-dock {
   display: none;
 }
 
@@ -5170,4 +5173,691 @@ html[data-theme="light"] .device-switcher {
 .trackpad[data-dpad-enabled="true"][data-dpad-cooldown="true"] .trackpad-dpad-dot {
   opacity: 0.05;
   transition: opacity 100ms ease-out, color 110ms ease-out, background-color 110ms ease-out, transform 110ms ease-out, box-shadow 110ms ease-out;
+}
+
+/* ==========================================================================
+   Dynamic Touch Bar, Apple TV Input Mirror & Cross-Device Clipboard Sync
+   ========================================================================== */
+
+/* Topbar Clipboard Entry & Offer Indicator */
+.topbar-clipboard {
+  position: relative;
+}
+
+.topbar-clipboard .clipboard-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--surface);
+  opacity: 0;
+  transform: scale(0.5);
+  pointer-events: none;
+  transition: opacity 140ms ease-out, transform 140ms ease-out;
+}
+
+.topbar-clipboard[data-has-offer="true"] .clipboard-dot {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.topbar-clipboard[aria-expanded="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-soft-fg);
+}
+
+/* Floating Clipboard Sync Offer Banner (Top / Trackpad Edge, Zero Layout Shift) */
+.clipboard-banner {
+  position: absolute;
+  top: 3.3rem;
+  left: 0;
+  right: 0;
+  z-index: 24;
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.45rem 0.55rem 0.45rem 0.72rem;
+  border-radius: 14px;
+  background: rgba(21, 27, 38, 0.94);
+  backdrop-filter: blur(14px) saturate(150%);
+  -webkit-backdrop-filter: blur(14px) saturate(150%);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.34);
+  color: var(--text);
+  font-size: 0.78rem;
+  opacity: 0;
+  transform: translateY(-6px);
+  pointer-events: none;
+  transition: opacity 160ms ease-out, transform 160ms ease-out;
+}
+
+html[data-theme="light"] .clipboard-banner {
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.14);
+}
+
+.clipboard-banner[data-visible="true"] {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+
+.clipboard-banner-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  line-height: 1.3;
+}
+
+.clipboard-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+  flex-shrink: 0;
+}
+
+.clipboard-banner-btn,
+.clipboard-banner-close {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--text);
+  border-radius: 9px;
+  min-height: 1.75rem;
+  padding: 0 0.56rem;
+  font: inherit;
+  font-size: 0.73rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 110ms ease-out, transform 90ms ease-out;
+}
+
+.clipboard-banner-copy {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}
+
+.clipboard-banner-close {
+  min-width: 1.75rem;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 1rem;
+  line-height: 1;
+}
+
+.clipboard-banner-btn:active,
+.clipboard-banner-close:active {
+  transform: scale(0.94);
+}
+
+/* Clipboard Sync History & Push Popover Panel */
+.clipboard-panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 42;
+  width: min(21rem, calc(100vw - 24px));
+  max-height: min(64dvh, 25rem);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.65rem;
+  border-radius: 16px;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.38), 0 2px 8px rgba(0, 0, 0, 0.2);
+  overflow: hidden;
+  transform-origin: top right;
+  animation: dropdown-in 150ms cubic-bezier(0.2, 0.9, 0.3, 1) both;
+}
+
+html[data-theme="light"] .clipboard-panel {
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.16), 0 2px 8px rgba(15, 23, 42, 0.08);
+}
+
+.clipboard-panel-head {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.clipboard-panel-title {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.clipboard-mode-group {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  gap: 2px;
+}
+
+.clipboard-mode-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: 7px;
+  padding: 0.16rem 0.4rem;
+  font: inherit;
+  font-size: 0.68rem;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 110ms ease-out, color 110ms ease-out;
+}
+
+.clipboard-mode-btn[aria-checked="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-soft-fg);
+}
+
+.clipboard-panel-close {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  width: 1.65rem;
+  height: 1.65rem;
+  border-radius: 8px;
+  font-size: 1.05rem;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.clipboard-panel-close:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.clipboard-panel-actions {
+  display: flex;
+}
+
+.clipboard-push-btn {
+  appearance: none;
+  width: 100%;
+  min-height: 2.15rem;
+  padding: 0.35rem 0.75rem;
+  border-radius: 11px;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-soft-fg);
+  font: inherit;
+  font-size: 0.78rem;
+  font-weight: 650;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 110ms ease-out, transform 90ms ease-out;
+}
+
+.clipboard-push-btn:active {
+  transform: scale(0.97);
+}
+
+.clipboard-manual-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.clipboard-manual-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 2.05rem;
+  padding: 0 0.6rem;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.78rem;
+  outline: none;
+}
+
+.clipboard-manual-input:focus {
+  border-color: var(--accent);
+}
+
+.clipboard-manual-send {
+  appearance: none;
+  height: 2.05rem;
+  padding: 0 0.7rem;
+  border-radius: 10px;
+  border: 0;
+  background: var(--accent);
+  color: var(--accent-text);
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.clipboard-handoff-hint {
+  margin: 0;
+  padding: 0.34rem 0.55rem;
+  border-radius: 9px;
+  background: var(--waiting-soft);
+  border: 1px solid var(--waiting-border);
+  color: var(--waiting-text);
+  font-size: 0.7rem;
+  line-height: 1.35;
+}
+
+.clipboard-history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  min-height: 0;
+}
+
+.clipboard-history-item {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.4rem 0.5rem;
+  border-radius: 11px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.clipboard-history-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+}
+
+.clipboard-history-preview {
+  font-size: 0.76rem;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.clipboard-history-meta {
+  font-size: 0.66rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.clipboard-history-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  flex-shrink: 0;
+}
+
+.clipboard-item-btn {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-secondary);
+  border-radius: 8px;
+  min-height: 1.68rem;
+  padding: 0 0.46rem;
+  font: inherit;
+  font-size: 0.69rem;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.clipboard-item-btn-accent {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--accent-soft-fg);
+}
+
+.clipboard-item-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.clipboard-history-empty {
+  margin: 0.55rem 0;
+  text-align: center;
+  font-size: 0.76rem;
+  color: var(--text-muted);
+}
+
+/* Dynamic Touch Bar Dock (Compact & Collapsible above 5-key micro-strip) */
+.touchbar-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 0.26rem;
+  flex-shrink: 0;
+}
+
+.touchbar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  min-height: 22px;
+  padding-inline: 2px;
+}
+
+.touchbar-app-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 46%;
+  padding: 0.1rem 0.5rem;
+  border-radius: var(--radius-pill);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: 0.68rem;
+  font-weight: 650;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.touchbar-dock[data-fallback="false"] .touchbar-app-pill {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--accent-soft-fg);
+}
+
+.touchbar-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.24rem;
+  flex-shrink: 0;
+}
+
+.touchbar-tabs {
+  display: inline-flex;
+  align-items: center;
+  padding: 1.5px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  gap: 1px;
+}
+
+.touchbar-tab {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: var(--radius-pill);
+  padding: 0.1rem 0.48rem;
+  font: inherit;
+  font-size: 0.66rem;
+  font-weight: 650;
+  line-height: 1.3;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 110ms ease-out, color 110ms ease-out;
+}
+
+.touchbar-tab[aria-selected="true"] {
+  background: var(--accent-soft);
+  color: var(--accent-soft-fg);
+}
+
+.touchbar-tab[data-touchbar-tab="mypeless"][aria-selected="true"] {
+  background: var(--ai-soft);
+  color: var(--ai);
+}
+
+.touchbar-ctrl-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  border-radius: var(--radius-pill);
+  min-height: 20px;
+  padding: 0.08rem 0.44rem;
+  font: inherit;
+  font-size: 0.65rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 110ms ease-out, color 110ms ease-out, border-color 110ms ease-out;
+}
+
+.touchbar-ctrl-btn[aria-pressed="true"] {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--accent-soft-fg);
+}
+
+.touchbar-collapse-btn {
+  padding: 0.08rem 0.28rem;
+}
+
+.touchbar-collapse-chevron {
+  transition: transform 140ms ease-out;
+}
+
+.touchbar-dock[data-collapsed="true"] .touchbar-collapse-chevron {
+  transform: rotate(180deg);
+}
+
+.touchbar-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 0.28rem;
+}
+
+.touchbar-dock[data-collapsed="true"] .touchbar-strip {
+  display: none;
+}
+
+.touchbar-row {
+  display: flex;
+  align-items: center;
+  gap: 0.34rem;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  padding-bottom: 1px;
+}
+
+.touchbar-row::-webkit-scrollbar {
+  display: none;
+}
+
+.touchbar-btn {
+  appearance: none;
+  border: 1px solid var(--key-border);
+  background: var(--key-bg);
+  color: var(--text);
+  border-radius: 10px;
+  min-height: 34px;
+  height: 34px;
+  padding: 0 0.64rem;
+  font: inherit;
+  font-size: 0.74rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.3rem;
+  flex-shrink: 0;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 110ms ease-out, border-color 110ms ease-out, color 110ms ease-out, transform 90ms ease-out;
+}
+
+.touchbar-btn:active:not(:disabled) {
+  background: var(--key-bg-active);
+  transform: scale(0.95);
+}
+
+.touchbar-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.touchbar-btn--ai {
+  background: var(--ai-soft);
+  border-color: var(--ai-border);
+  color: var(--ai);
+}
+
+.touchbar-btn--accent,
+.touchbar-btn[data-active="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-soft-fg);
+}
+
+.touchbar-btn--danger {
+  background: var(--danger-soft);
+  border-color: var(--danger-border);
+  color: var(--danger);
+}
+
+.touchbar-btn--muted {
+  color: var(--text-muted);
+}
+
+.touchbar-icon {
+  font-size: 0.72rem;
+  opacity: 0.85;
+  display: none;
+}
+
+.touchbar-label {
+  line-height: 1.2;
+}
+
+.touchbar-hint {
+  font-size: 0.64rem;
+  font-weight: 550;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Apple TV-Style Bidirectional Input Mirror Badge in Keyboard Deck */
+.input-mirror-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+  margin-bottom: 0.32rem;
+  padding: 0.22rem 0.55rem;
+  border-radius: 9px;
+  background: var(--accent-soft);
+  border: 1px solid transparent;
+  color: var(--accent-soft-fg);
+  font-size: 0.71rem;
+  line-height: 1.25;
+}
+
+.input-mirror-bar[data-mode="secure"] {
+  background: var(--waiting-soft);
+  border-color: var(--waiting-border);
+  color: var(--waiting-text);
+}
+
+.input-mirror-badge {
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.input-mirror-hint {
+  font-size: 0.66rem;
+  opacity: 0.84;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.composer-card[data-mode="keyboard"][data-mirror-mode="mirror"] {
+  border-color: var(--accent);
+}
+
+.composer-card[data-mode="keyboard"][data-mirror-mode="secure"] {
+  border-color: var(--waiting-border);
+}
+
+.voice-kbd-btn[data-mirror-mode="mirror"] {
+  border-color: var(--accent);
+  color: var(--accent-soft-fg);
+}
+
+.voice-kbd-btn[data-mirror-mode="secure"] {
+  border-color: var(--waiting-border);
+  color: var(--waiting-text);
+}
+
+html.oled-blackout .clipboard-banner,
+html.oled-blackout .clipboard-panel {
+  display: none !important;
+}
+
+@media (max-height: 480px) {
+  .touchbar-btn {
+    min-height: 30px;
+    height: 30px;
+    padding: 0 0.54rem;
+    font-size: 0.7rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .clipboard-banner,
+  .clipboard-panel,
+  .topbar-clipboard .clipboard-dot,
+  .touchbar-tab,
+  .touchbar-ctrl-btn,
+  .touchbar-collapse-chevron,
+  .touchbar-btn {
+    transition: none !important;
+    animation: none !important;
+  }
 }
