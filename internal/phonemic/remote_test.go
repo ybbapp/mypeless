@@ -290,6 +290,12 @@ func TestRemoteValidation(t *testing.T) {
 		`{"type":"key","key":"F1"}`, `{"type":"key","key":"a","modifiers":["cmd","cmd"]}`, `{"type":"key","key":"a","modifiers":["option"]}`,
 		`{"type":"modifiers","modifiers":null}`, `{"type":"modifiers","modifiers":["cmd","cmd"]}`, `{"type":"modifiers","modifiers":["option"]}`,
 		`{"type":"modifiers","modifiers":"cmd"}`, `{"type":"modifiers","modifiers":["cmd"],"extra":1}`,
+		`{"type":"modifiers","modifiers":["cmd"],"mode":"sticky"}`, `{"type":"modifiers","modifiers":["cmd"],"mode":"ONCE"}`,
+		`{"type":"modifiers","modifiers":["cmd"],"mode":null}`, `{"type":"modifiers","modifiers":["cmd"],"mode":1}`,
+		`{"type":"modifiers","modifiers":["cmd"],"lease":null}`, `{"type":"modifiers","modifiers":["cmd"],"lease":"true"}`,
+		`{"type":"modifiers","modifiers":["cmd"],"lease":1}`,
+		`{"type":"modifiers-keepalive","extra":1}`, `{"type":"modifiers-keepalive","lease":true}`,
+		`{"type":"modifiers-keepalive","modifiers":["cmd"]}`,
 		`{"type":"text","text":"\u0000"}`, `{"type":"text","text":"\ud800"}`, `{"type":"text","text":"` + strings.Repeat("字", 513) + `"}`,
 		`{"type":"activate-app","pid":-1}`, `{"type":"media","action":"power"}`, `{"type":"dictation","action":"bad"}`,
 		`{"type":"mute-state","muted":null}`, `{"type":"text","text":"a","pid":1}`, `{"type":"text","text":"a","text":"b"}`, `{"type":"text","text":"a"} {}`,
@@ -299,18 +305,28 @@ func TestRemoteValidation(t *testing.T) {
 		}
 	}
 	for _, valid := range []struct {
-		raw  string
-		want []domain.RemoteModifier
+		raw   string
+		want  []domain.RemoteModifier
+		mode  string
+		lease bool
 	}{
-		{`{"type":"modifiers"}`, nil},
-		{`{"type":"modifiers","modifiers":[]}`, []domain.RemoteModifier{}},
-		{`{"type":"modifiers","modifiers":["cmd"]}`, []domain.RemoteModifier{domain.RemoteCmd}},
-		{`{"type":"modifiers","modifiers":["cmd","opt","ctrl","shift"]}`, []domain.RemoteModifier{domain.RemoteCmd, domain.RemoteOpt, domain.RemoteCtrl, domain.RemoteShift}},
+		{`{"type":"modifiers"}`, nil, modifierModeLocked, false},
+		{`{"type":"modifiers","modifiers":[]}`, []domain.RemoteModifier{}, modifierModeLocked, false},
+		{`{"type":"modifiers","modifiers":["cmd"]}`, []domain.RemoteModifier{domain.RemoteCmd}, modifierModeLocked, false},
+		{`{"type":"modifiers","modifiers":["cmd","opt","ctrl","shift"]}`, []domain.RemoteModifier{domain.RemoteCmd, domain.RemoteOpt, domain.RemoteCtrl, domain.RemoteShift}, modifierModeLocked, false},
+		{`{"type":"modifiers","modifiers":["cmd"],"mode":""}`, []domain.RemoteModifier{domain.RemoteCmd}, modifierModeLocked, false},
+		{`{"type":"modifiers","modifiers":["cmd"],"mode":"once"}`, []domain.RemoteModifier{domain.RemoteCmd}, modifierModeOnce, false},
+		{`{"type":"modifiers","modifiers":["cmd"],"mode":"once","lease":true}`, []domain.RemoteModifier{domain.RemoteCmd}, modifierModeOnce, true},
+		{`{"type":"modifiers","modifiers":["cmd"],"mode":"locked","lease":true}`, []domain.RemoteModifier{domain.RemoteCmd}, modifierModeLocked, true},
+		{`{"type":"modifiers","modifiers":["cmd"],"lease":false}`, []domain.RemoteModifier{domain.RemoteCmd}, modifierModeLocked, false},
 	} {
 		msg, ok := parseControl([]byte(valid.raw))
-		if !ok || msg.Type != "modifiers" || !slices.Equal(msg.Modifiers, valid.want) {
-			t.Errorf("parseControl(%s) = %+v, ok=%v; want %v", valid.raw, msg, ok, valid.want)
+		if !ok || msg.Type != "modifiers" || !slices.Equal(msg.Modifiers, valid.want) || msg.ModifierMode != valid.mode || msg.ModifierLease != valid.lease {
+			t.Errorf("parseControl(%s) = %+v, ok=%v; want mods=%v mode=%q lease=%v", valid.raw, msg, ok, valid.want, valid.mode, valid.lease)
 		}
+	}
+	if msg, ok := parseControl([]byte(`{"type":"modifiers-keepalive"}`)); !ok || msg.Type != "modifiers-keepalive" {
+		t.Errorf("parseControl(modifiers-keepalive) = %+v, ok=%v", msg, ok)
 	}
 	var limit inputLimit
 	now := time.Now()
@@ -411,7 +427,7 @@ func TestRemoteModifiersSyncAndSafety(t *testing.T) {
 	loop := newLoopback(t)
 	service := loop.svc
 	service.remote.mu.Lock()
-	service.remote.modWatchdogDur = 120 * time.Millisecond
+	service.remote.modLockedIdleDur = 120 * time.Millisecond
 	service.remote.mu.Unlock()
 
 	desk := newFakeModifierRemote()
@@ -627,4 +643,250 @@ func TestRemoteModifiersHandoverAndDisconnect(t *testing.T) {
 	if got := receive(t, loop.ctx, desk.modEvents); got != "release-mods" {
 		t.Fatalf("disconnect did not release held modifiers: got %q", got)
 	}
+}
+
+func TestRemoteModifiersLeaseAndIdleTimeouts(t *testing.T) {
+	if defaultModifierLeaseTimeout != 4*time.Second ||
+		defaultModifierOnceIdleTimeout != 8*time.Second ||
+		defaultModifierLockedIdleTimeout != 25*time.Second {
+		t.Fatalf("unexpected defaults: lease=%v once=%v locked=%v",
+			defaultModifierLeaseTimeout, defaultModifierOnceIdleTimeout, defaultModifierLockedIdleTimeout)
+	}
+
+	const (
+		leaseDur      = 90 * time.Millisecond
+		onceIdleDur   = 230 * time.Millisecond
+		lockedIdleDur = 400 * time.Millisecond
+	)
+
+	loop := newLoopback(t)
+	service := loop.svc
+	service.remote.mu.Lock()
+	service.remote.modLeaseDur = leaseDur
+	service.remote.modOnceIdleDur = onceIdleDur
+	service.remote.modLockedIdleDur = lockedIdleDur
+	service.remote.mu.Unlock()
+
+	desk := newFakeModifierRemote()
+	defer close(desk.resume)
+	service.SetRemote(desk, nil)
+	service.SetRemoteState(true, true)
+
+	type modStatePacket struct {
+		Raw       string
+		Type      string                  `json:"type"`
+		Code      string                  `json:"code"`
+		Modifiers []domain.RemoteModifier `json:"modifiers"`
+	}
+	modStates := make(chan modStatePacket, 32)
+	remoteErrs := make(chan string, 16)
+
+	phone := newSender(t)
+	input, err := phone.pc.CreateDataChannel("input", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	phone.control.OnMessage(func(data webrtc.DataChannelMessage) {
+		var p modStatePacket
+		if json.Unmarshal(data.Data, &p) != nil {
+			return
+		}
+		p.Raw = string(data.Data)
+		switch p.Type {
+		case "modifiers-state":
+			modStates <- p
+		case "remote-error":
+			remoteErrs <- p.Code
+		}
+	})
+	loop.send(t, signalMessage{Type: "ready"})
+	loop.negotiate(t, phone)
+	waitState(t, loop.ctx, service, func(state domain.PhoneMicState) bool {
+		return state.Control && state.InputChannel && state.RemoteEnabled
+	})
+	if got := receive(t, loop.ctx, desk.modEvents); got != "release-mods" {
+		t.Fatalf("expected initial release-mods, got %q", got)
+	}
+	receive(t, loop.ctx, modStates)
+
+	sendCtrl := func(raw string) {
+		t.Helper()
+		if err := phone.control.SendText(raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sendInput := func(raw string) {
+		t.Helper()
+		if err := input.SendText(raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	expectEmptyRelease := func(label string, maxWait time.Duration) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(loop.ctx, maxWait)
+		defer cancel()
+		if got := receive(t, ctx, desk.modEvents); got != "release-mods" {
+			t.Fatalf("%s: expected release-mods, got %q", label, got)
+		}
+		st := receive(t, ctx, modStates)
+		if st.Modifiers == nil || len(st.Modifiers) != 0 || !strings.Contains(st.Raw, `"modifiers":[]`) {
+			t.Fatalf("%s: expected empty modifiers-state, got %+v", label, st)
+		}
+	}
+	assertNoRelease := func(label string) {
+		t.Helper()
+		select {
+		case ev := <-desk.modEvents:
+			t.Fatalf("%s: unexpected modifier desktop event: %q", label, ev)
+		case st := <-modStates:
+			t.Fatalf("%s: unexpected modifiers-state: %+v", label, st)
+		case code := <-remoteErrs:
+			t.Fatalf("%s: unexpected remote-error: %q", label, code)
+		default:
+		}
+	}
+
+	// 1. lease: true silent disconnect -> expires at lease timeout (before onceIdleDur).
+	start := time.Now()
+	sendCtrl(`{"type":"modifiers","modifiers":["cmd"],"mode":"once","lease":true}`)
+	if got := receive(t, loop.ctx, desk.modEvents); got != "set:[cmd]" {
+		t.Fatalf("got %q, want set:[cmd]", got)
+	}
+	receive(t, loop.ctx, modStates)
+	expectEmptyRelease("lease timeout", onceIdleDur-20*time.Millisecond)
+	if elapsed := time.Since(start); elapsed >= onceIdleDur {
+		t.Fatalf("lease timeout took %v, expected < onceIdleDur (%v)", elapsed, onceIdleDur)
+	}
+
+	// 2. modifiers-keepalive when no modifiers are held is gracefully ignored without error.
+	sendCtrl(`{"type":"modifiers-keepalive"}`)
+	time.Sleep(40 * time.Millisecond)
+	assertNoRelease("keepalive while idle")
+
+	// 3. modifiers-keepalive renews lease past leaseDur, but does NOT stop once idle hard timeout.
+	start = time.Now()
+	sendCtrl(`{"type":"modifiers","modifiers":["cmd"],"mode":"once","lease":true}`)
+	receive(t, loop.ctx, desk.modEvents)
+	receive(t, loop.ctx, modStates)
+	// Keepalive every 40ms across 130ms (> leaseDur 90ms, < onceIdleDur 230ms).
+	for range 3 {
+		time.Sleep(40 * time.Millisecond)
+		sendCtrl(`{"type":"modifiers-keepalive"}`)
+	}
+	assertNoRelease("once keepalive within idle window")
+	// Continue sending keepalive past onceIdleDur -> once idle MUST still expire and release!
+	stopKA := make(chan struct{})
+	kaDone := make(chan struct{})
+	go func() {
+		defer close(kaDone)
+		ticker := time.NewTicker(35 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopKA:
+				return
+			case <-ticker.C:
+				_ = phone.control.SendText(`{"type":"modifiers-keepalive"}`)
+			}
+		}
+	}()
+	expectEmptyRelease("once idle despite keepalive", lockedIdleDur)
+	close(stopKA)
+	<-kaDone
+	if elapsed := time.Since(start); elapsed < onceIdleDur-20*time.Millisecond || elapsed >= lockedIdleDur {
+		t.Fatalf("once idle fired at %v; want in [%v, %v)", elapsed, onceIdleDur-20*time.Millisecond, lockedIdleDur)
+	}
+	time.Sleep(30 * time.Millisecond)
+	assertNoRelease("post-once-idle quiet")
+
+	// 4. mode: "locked" with lease: true + keepalive survives past onceIdleDur, then expires at lockedIdleDur.
+	start = time.Now()
+	sendCtrl(`{"type":"modifiers","modifiers":["shift"],"mode":"locked","lease":true}`)
+	receive(t, loop.ctx, desk.modEvents)
+	receive(t, loop.ctx, modStates)
+	stopKA = make(chan struct{})
+	kaDone = make(chan struct{})
+	go func() {
+		defer close(kaDone)
+		ticker := time.NewTicker(40 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopKA:
+				return
+			case <-ticker.C:
+				_ = phone.control.SendText(`{"type":"modifiers-keepalive"}`)
+			}
+		}
+	}()
+	time.Sleep(onceIdleDur + 50*time.Millisecond)
+	assertNoRelease("locked survives past onceIdleDur with keepalive")
+	expectEmptyRelease("locked idle despite keepalive", 400*time.Millisecond)
+	close(stopKA)
+	<-kaDone
+	if elapsed := time.Since(start); elapsed < lockedIdleDur-20*time.Millisecond {
+		t.Fatalf("locked idle fired too early at %v; want >= %v", elapsed, lockedIdleDur-20*time.Millisecond)
+	}
+	time.Sleep(30 * time.Millisecond)
+	assertNoRelease("post-locked-idle quiet")
+
+	// 5. Real operations (m, s, mouse-click, mouse-down/up, key, text) renew BOTH lease AND idle timeouts.
+	sendCtrl(`{"type":"modifiers","modifiers":["opt"],"mode":"once","lease":true}`)
+	receive(t, loop.ctx, desk.modEvents)
+	receive(t, loop.ctx, modStates)
+	activities := []func(){
+		func() { sendInput(`{"t":"m","dx":1,"dy":0}`) },
+		func() { sendInput(`{"t":"s","dx":0,"dy":2}`) },
+		func() { sendCtrl(`{"type":"mouse-click","button":"left","count":1}`) },
+		func() { sendCtrl(`{"type":"mouse-down","button":"left"}`) },
+		func() { sendCtrl(`{"type":"mouse-up","button":"left"}`) },
+		func() { sendCtrl(`{"type":"key","key":"a"}`) },
+		func() { sendCtrl(`{"type":"text","text":"x"}`) },
+	}
+	// Total elapsed ~7 * 45ms = 315ms (> leaseDur 90ms AND > onceIdleDur 230ms).
+	for _, act := range activities {
+		time.Sleep(45 * time.Millisecond)
+		act()
+		_ = receive(t, loop.ctx, desk.calls)
+	}
+	assertNoRelease("real activities renew both lease and idle")
+	// Once activity stops, lease expires and releases modifiers.
+	expectEmptyRelease("lease expires after activity stops", onceIdleDur)
+
+	// 6. Legacy client omitting lease & mode uses locked idle timeout (does NOT expire at leaseDur or onceIdleDur).
+	start = time.Now()
+	sendCtrl(`{"type":"modifiers","modifiers":["ctrl"]}`)
+	receive(t, loop.ctx, desk.modEvents)
+	receive(t, loop.ctx, modStates)
+	time.Sleep(onceIdleDur + 40*time.Millisecond)
+	assertNoRelease("legacy client ignores lease and once thresholds")
+	expectEmptyRelease("legacy client locked idle expiry", 350*time.Millisecond)
+	if elapsed := time.Since(start); elapsed < lockedIdleDur-20*time.Millisecond {
+		t.Fatalf("legacy client fired too early at %v; want >= %v", elapsed, lockedIdleDur-20*time.Millisecond)
+	}
+
+	// 7. Generation guard prevents stale lease/idle callbacks from releasing newly held modifiers.
+	sendCtrl(`{"type":"modifiers","modifiers":["cmd"],"mode":"once","lease":true}`)
+	receive(t, loop.ctx, desk.modEvents)
+	receive(t, loop.ctx, modStates)
+	service.remote.mu.Lock()
+	staleLeaseGen := service.remote.modLeaseGen
+	staleIdleGen := service.remote.modIdleGen
+	service.remote.mu.Unlock()
+
+	sendCtrl(`{"type":"modifiers","modifiers":["shift"],"mode":"locked","lease":true}`)
+	if got := receive(t, loop.ctx, desk.modEvents); got != "set:[shift]" {
+		t.Fatalf("got %q, want set:[shift]", got)
+	}
+	receive(t, loop.ctx, modStates)
+	service.remote.onModifierLeaseTimeout(staleLeaseGen)
+	service.remote.onModifierIdleTimeout(staleIdleGen)
+	assertNoRelease("stale timer callbacks must not release newly pressed modifiers")
+
+	// 8. switch-host releases held modifiers and stops both timers cleanly.
+	sendCtrl(`{"type":"switch-host","hostId":"peer-2","reason":"manual"}`)
+	expectEmptyRelease("switch-host immediate release", time.Second)
+	// Ensure stopped timers do not fire later.
+	time.Sleep(leaseDur + 40*time.Millisecond)
+	assertNoRelease("no delayed timer fire after switch-host")
 }
