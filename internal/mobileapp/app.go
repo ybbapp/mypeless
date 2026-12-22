@@ -77,6 +77,7 @@ type app struct {
 	captionLoop                           *ui.FrameLoop
 	prefs                                 preferences
 	room                                  pairing
+	directHint, discoveredHint, lastDirect directTarget
 	retry                                 *time.Timer
 	backoff                               time.Duration
 	reconnecting, muted, blackout         bool
@@ -535,12 +536,15 @@ func (remote *app) rememberHostMeta(hostName, rawOS, ip string, localIPs []strin
 }
 
 func (remote *app) disconnect() {
+	remote.cancelLANPairRequest()
 	remote.generation++
 	if remote.retry != nil {
 		remote.retry.Stop()
 		remote.retry = nil
 	}
 	remote.backoff = 0
+	remote.directHint = directTarget{}
+	remote.discoveredHint = directTarget{}
 	remote.reconnecting, remote.blackout, remote.muted = false, false, false
 	remote.resetPeer()
 	remote.hostMenuOpen = false
@@ -628,38 +632,141 @@ func (remote *app) loadStoredHosts(get func(string) ([]byte, error)) bool {
 	return recentOK && metaOK
 }
 
+func (remote *app) discoveredDirectForCode(code string) directTarget {
+	if code == "" || len(remote.lan.devices) == 0 {
+		return directTarget{}
+	}
+	rid := watchRouteID(computeToken(code))
+	if rid == "" {
+		return directTarget{}
+	}
+	var ips []string
+	port := 0
+	for _, dev := range remote.lan.devices {
+		if !strings.EqualFold(strings.TrimSpace(dev.RID), rid) {
+			continue
+		}
+		ips = append(ips, dev.IPs...)
+		if port == 0 && dev.Port >= 1 && dev.Port <= 65535 {
+			port = dev.Port
+		}
+	}
+	if len(ips) == 0 {
+		return directTarget{}
+	}
+	return directTarget{
+		IPs:  mergeLocalIPs("", ips, nil),
+		Port: port,
+	}
+}
+
+func buildDirectTarget(room pairing, extra directTarget, meta recentHost, hasMeta bool, discovered directTarget) directTarget {
+	var merged []string
+	seen := make(map[string]struct{}, 8)
+	addIP := func(raw string) {
+		ip := net.ParseIP(strings.TrimSpace(raw))
+		if ip == nil || !localIP(ip) {
+			return
+		}
+		canon := ip.String()
+		if _, dup := seen[canon]; dup {
+			return
+		}
+		seen[canon] = struct{}{}
+		merged = append(merged, canon)
+	}
+	for _, ip := range room.lanIPs {
+		addIP(ip)
+	}
+	for _, ip := range extra.IPs {
+		addIP(ip)
+	}
+	if hasMeta {
+		addIP(meta.ConnectedIP)
+		for _, ip := range meta.LocalIPs {
+			addIP(ip)
+		}
+	}
+	for _, ip := range discovered.IPs {
+		addIP(ip)
+	}
+	if len(merged) > 6 {
+		merged = merged[:6]
+	}
+	if len(merged) == 0 {
+		return directTarget{}
+	}
+	port := 0
+	switch {
+	case room.lanPort >= 1 && room.lanPort <= 65535:
+		port = room.lanPort
+	case extra.Port >= 1 && extra.Port <= 65535:
+		port = extra.Port
+	case hasMeta && meta.ComputePort >= 1 && meta.ComputePort <= 65535:
+		port = meta.ComputePort
+	case discovered.Port >= 1 && discovered.Port <= 65535:
+		port = discovered.Port
+	}
+	return directTarget{IPs: merged, Port: computePort(port)}
+}
+
+func (remote *app) resolveDirectTarget(room pairing) directTarget {
+	var meta recentHost
+	var hasMeta bool
+	if remote.hostsMeta != nil {
+		meta, hasMeta = remote.hostsMeta[room.canonicalLink()]
+	}
+	return buildDirectTarget(room, remote.directHint, meta, hasMeta, remote.discoveredHint)
+}
+
 func (remote *app) openPairing(raw string) {
+	remote.openPairingWithDirect(raw, directTarget{})
+}
+
+func (remote *app) openPairingWithDirect(raw string, hint directTarget) {
 	remote.closeCamera()
-	remote.stopLANDiscovery()
-	remote.lan.guideHost = ""
 	room, err := parsePairing(raw)
 	if err != nil {
+		remote.stopLANDiscovery()
+		remote.lan.guideHost = ""
 		remote.status = err.Error()
 		remote.refresh()
 		return
 	}
-	remote.link.Set(room.origin + "/m#" + room.code)
-	if room == remote.room && (remote.connected || remote.connecting) && !remote.reconnecting {
+	discovered := remote.discoveredDirectForCode(room.code)
+	remote.stopLANDiscovery()
+	remote.lan.guideHost = ""
+	remote.link.Set(room.canonicalLink())
+	if room.sameRoom(remote.room) && (remote.connected || remote.connecting) && !remote.reconnecting {
 		remote.hostMenuOpen = false
 		remote.refresh()
 		return
 	}
-	remote.pair()
+	remote.startPairing(room, hint, discovered)
 }
 
 func (remote *app) pair() {
-	remote.stopLANDiscovery()
 	room, err := parsePairing(remote.link.Peek())
 	if err != nil {
+		remote.stopLANDiscovery()
 		remote.status = err.Error()
 		remote.refresh()
 		return
 	}
+	discovered := remote.discoveredDirectForCode(room.code)
+	remote.stopLANDiscovery()
+	remote.link.Set(room.canonicalLink())
+	remote.startPairing(room, directTarget{}, discovered)
+}
+
+func (remote *app) startPairing(room pairing, hint, discovered directTarget) {
 	remote.lan.guideHost = ""
 	remote.disconnect()
 	remote.manualPair = false
 	remote.versions = requirements{}
 	remote.room = room
+	remote.directHint = hint
+	remote.discoveredHint = discovered
 	remote.connecting = true
 	remote.syncPower()
 	remote.dial()
@@ -672,6 +779,8 @@ func (remote *app) dial() {
 	}
 	remote.generation++
 	room := remote.room
+	direct := remote.resolveDirectTarget(room)
+	remote.lastDirect = direct
 	remote.refresh()
 	if remote.window == nil {
 		return
@@ -691,15 +800,6 @@ func (remote *app) dial() {
 			versions := checkVersions(ctx, http.DefaultClient, room.origin)
 			post(func() { remote.versions = versions; remote.refresh() })
 		}()
-	}
-	var direct directTarget
-	if remote.hostsMeta != nil {
-		if meta, ok := remote.hostsMeta[room.origin+"/m#"+room.code]; ok {
-			direct = directTarget{
-				IPs:  mergeLocalIPs(meta.ConnectedIP, meta.LocalIPs, nil),
-				Port: computePort(meta.ComputePort),
-			}
-		}
 	}
 	go func() {
 		err := connect(ctx, room, direct, func(message event) {

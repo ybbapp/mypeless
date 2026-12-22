@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -232,14 +233,170 @@ func TestRememberHostMetaStoresIPList(t *testing.T) {
 		HostName:    "elo.local",
 		HostOS:      "darwin",
 		ConnectedIP: "192.168.50.10",
-		LocalIPs:    []string{"10.0.0.5", "8.8.8.8", "192.168.50.10", "fe80::1"},
+		LocalIPs:    []string{"10.0.0.5", "8.8.8.8", "198.18.0.1", "169.254.60.8", "192.168.50.10", "fe80::1", "fd00::1"},
 		ComputePort: 19421,
 	})
 	meta := remote.hostsMeta[remote.currentRoomLink()]
-	want := []string{"192.168.50.10", "10.0.0.5", "fe80::1"}
+	want := []string{"192.168.50.10", "10.0.0.5", "fd00::1"}
 	if !slices.Equal(meta.LocalIPs, want) || meta.ComputePort != 19421 {
 		t.Fatalf("unexpected cached LAN IP list: %+v", meta)
 	}
+}
+
+func TestParsePairingLANHintsAndVirtualIPFiltering(t *testing.T) {
+	cases := []struct {
+		name     string
+		raw      string
+		origin   string
+		wantIPs  []string
+		wantPort int
+	}{
+		{
+			name:     "id with lan list and port",
+			raw:      "https://mypeless.ybbapp.com/m#id=" + code + "&lan=192.168.50.50,192.168.50.81&p=19421",
+			origin:   "https://mypeless.ybbapp.com",
+			wantIPs:  []string{"192.168.50.50", "192.168.50.81"},
+			wantPort: 19421,
+		},
+		{
+			name:     "bare code with lan and port",
+			raw:      "https://mypeless.ybbapp.com/m#" + code + "&lan=192.168.50.50&p=20421",
+			origin:   "https://mypeless.ybbapp.com",
+			wantIPs:  []string{"192.168.50.50"},
+			wantPort: 20421,
+		},
+		{
+			name:     "custom scheme with id lan and port",
+			raw:      "mypeless-remote://pair#id=" + strings.ToUpper(code) + "&lan=10.0.0.8&p=19421",
+			origin:   "https://mypeless.ybbapp.com",
+			wantIPs:  []string{"10.0.0.8"},
+			wantPort: 19421,
+		},
+		{
+			name:     "legacy id only",
+			raw:      "https://mypeless.ybbapp.com/m#id=" + code,
+			origin:   "https://mypeless.ybbapp.com",
+			wantIPs:  nil,
+			wantPort: 0,
+		},
+		{
+			name:     "filters virtual/public/APIPA/loopback/CGNAT and caps at 4 deduped IPs, ignores invalid port",
+			raw:      "https://mypeless.ybbapp.com/m#id=" + code + "&lan=198.18.0.1,198.19.255.1,169.254.1.2,8.8.8.8,127.0.0.1,100.64.0.1,fe80::1,192.168.50.50,10.0.0.1,192.168.50.50,172.16.0.2,192.168.1.3,10.0.0.9&p=99999",
+			origin:   "https://mypeless.ybbapp.com",
+			wantIPs:  []string{"192.168.50.50", "10.0.0.1", "172.16.0.2", "192.168.1.3"},
+			wantPort: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			room, err := parsePairing(tc.raw)
+			if err != nil {
+				t.Fatalf("parsePairing(%q) failed: %v", tc.raw, err)
+			}
+			if room.origin != tc.origin || room.code != code {
+				t.Fatalf("got origin=%q code=%q, want origin=%q code=%q", room.origin, room.code, tc.origin, code)
+			}
+			if !slices.Equal(room.lanIPs, tc.wantIPs) || room.lanPort != tc.wantPort {
+				t.Fatalf("got lanIPs=%v lanPort=%d, want lanIPs=%v lanPort=%d", room.lanIPs, room.lanPort, tc.wantIPs, tc.wantPort)
+			}
+			if wantLink := tc.origin + "/m#" + code; room.canonicalLink() != wantLink {
+				t.Fatalf("canonicalLink() = %q, want %q", room.canonicalLink(), wantLink)
+			}
+		})
+	}
+	for _, bad := range []string{
+		"https://mypeless.ybbapp.com/m#" + code + "extra",
+		"https://mypeless.ybbapp.com/m#" + code + "extra&lan=192.168.50.50&p=19421",
+		"https://mypeless.ybbapp.com/m#id=" + code + "extra&lan=192.168.50.50&p=19421",
+		"https://mypeless.ybbapp.com/m#lan=192.168.50.50&p=19421",
+	} {
+		if _, err := parsePairing(bad); err == nil {
+			t.Fatalf("expected parsePairing(%q) to fail", bad)
+		}
+	}
+}
+
+func TestLocalIPVirtualSubnetFilter(t *testing.T) {
+	for ipStr, wantLocal := range map[string]bool{
+		"192.168.50.50": true,
+		"10.0.0.1":      true,
+		"172.16.0.1":    true,
+		"127.0.0.1":     true,
+		"::1":           true,
+		"fd00::1":       true,
+		"198.18.0.1":    false,
+		"198.19.12.34":  false,
+		"169.254.60.8":  false,
+		"fe80::1":       false,
+		"100.64.0.251":  false,
+		"8.8.8.8":       false,
+	} {
+		ip := net.ParseIP(ipStr)
+		if got := localIP(ip); got != wantLocal {
+			t.Fatalf("localIP(%s) = %v, want %v", ipStr, got, wantLocal)
+		}
+	}
+	for ipStr, wantLAN := range map[string]bool{
+		"192.168.50.50": true,
+		"10.0.0.1":      true,
+		"172.31.255.1":  true,
+		"127.0.0.1":     false,
+		"fd00::1":       false,
+		"198.18.0.1":    false,
+		"198.19.0.1":    false,
+		"169.254.60.8":  false,
+		"fe80::1":       false,
+		"100.64.0.251":  false,
+		"8.8.8.8":       false,
+	} {
+		ip := net.ParseIP(ipStr)
+		if got := isUsableLANIP(ip); got != wantLAN {
+			t.Fatalf("isUsableLANIP(%s) = %v, want %v", ipStr, got, wantLAN)
+		}
+	}
+}
+
+func TestDirectLANPriorityOrderInOpenPairingAndPair(t *testing.T) {
+	canonical := "https://example.org/m#" + code
+	rid := watchRouteID(computeToken(code))
+
+	t.Run("QR LAN IPs take precedence over cached hostsMeta and mDNS", func(t *testing.T) {
+		remote := newApp(nil, nil)
+		remote.hostsMeta = map[string]recentHost{
+			canonical: {ConnectedIP: "10.0.0.99", LocalIPs: []string{"10.0.0.99"}, ComputePort: 19421},
+		}
+		remote.lan.devices = []lanDevice{{
+			ID: "d1", Host: "Mac", IP: "10.0.0.55", IPs: []string{"10.0.0.55"}, Port: 19422, RID: rid,
+		}}
+		remote.openPairing("https://example.org/m#id=" + code + "&lan=192.168.50.50,192.168.50.81&p=20421")
+		if remote.link.Peek() != canonical {
+			t.Fatalf("canonical link polluted: got %q want %q", remote.link.Peek(), canonical)
+		}
+		wantIPs := []string{"192.168.50.50", "192.168.50.81", "10.0.0.99", "10.0.0.55"}
+		if !slices.Equal(remote.lastDirect.IPs, wantIPs) || remote.lastDirect.Port != 20421 {
+			t.Fatalf("unexpected direct target: %+v, want ips=%v port=20421", remote.lastDirect, wantIPs)
+		}
+	})
+
+	t.Run("legacy QR without LAN params uses matching mDNS device recorded before stopLANDiscovery", func(t *testing.T) {
+		remote := newApp(nil, nil)
+		remote.lan.nativeControl = func(string) error { return nil }
+		remote.lan.resolveName = func() string { return "iPhone" }
+		remote.startLANDiscovery()
+		payload, _ := json.Marshal([]lanDevice{{
+			ID: "d1", Host: "Mac", IP: "192.168.50.77", IPs: []string{"192.168.50.77"}, Port: 21500, RID: rid,
+		}})
+		remote.handleLANDevices(payload)
+
+		remote.link.Set(canonical)
+		remote.pair()
+		if remote.lan.open {
+			t.Fatal("expected LAN discovery closed on pair()")
+		}
+		if !slices.Equal(remote.lastDirect.IPs, []string{"192.168.50.77"}) || remote.lastDirect.Port != 21500 {
+			t.Fatalf("expected mDNS LAN IP/port carried into dial: got %+v", remote.lastDirect)
+		}
+	})
 }
 
 func TestDialDirectLANFirstAndFallbackToCloud(t *testing.T) {

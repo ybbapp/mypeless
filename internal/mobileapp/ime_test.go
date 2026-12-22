@@ -21,7 +21,7 @@ func TestComputeHostInfo(t *testing.T) {
 		t.Fatal("token differs from compute v1")
 	}
 	remote := newApp(nil, nil)
-	remote.room = pairing{"https://example.org", code}
+	remote.room = pairing{origin: "https://example.org", code: code}
 	remote.remember(remote.currentRoomLink())
 	for _, test := range []struct {
 		field string

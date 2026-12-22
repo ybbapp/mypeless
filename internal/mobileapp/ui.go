@@ -632,8 +632,10 @@ func (remote *app) lanDiscoveryPanel() {
 					ui.Text("附近设备").Style(s.FontSize(15.5), s.FontWeight(s.Semibold), s.TextColor(th.Text), s.MaxLines(1))
 				})
 				sub := "正在扫描局域网 · 电脑端也可看见此手机"
-				if len(devices) > 0 {
-					sub = fmt.Sprintf("已发现 %d 台电脑 · 电脑端也可看见此手机", len(devices))
+				if remote.lan.pendingHost != "" {
+					sub = "等待电脑端确认连接请求"
+				} else if len(devices) > 0 {
+					sub = fmt.Sprintf("已发现 %d 台电脑 · 点击即可发起连接", len(devices))
 				}
 				ui.Text(sub).Style(s.FontSize(12), s.TextColor(th.TextMuted), s.LineHeight(1.3), s.MaxLines(2))
 			})
@@ -665,6 +667,50 @@ func (remote *app) lanDiscoveryPanel() {
 
 		ui.Box().Style(s.Width(s.Fill), s.Height(1), s.Background(th.BorderSubtle))
 
+		if remote.lan.pendingHost != "" {
+			ui.Column().Style(
+				s.Width(s.Fill), s.Padding(14, 12), s.Gap(10),
+				s.Background(th.AccentSoft), s.BorderWidth(1), s.BorderColor(th.Accent.Alpha(0.28)),
+				s.Radius(radiusSubrow), s.Align(s.Center), s.NoShrink(true),
+			).Children(func() {
+				ui.Box().Style(s.Width(24), s.Height(24), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+					drawIcon(p, r, "loading", th.Accent)
+				})
+				ui.Text("等待「"+remote.lan.pendingHost+"」允许连接…").Style(
+					s.FontSize(15), s.FontWeight(s.Semibold), s.TextColor(th.Text), s.TextAlign(s.Center),
+				)
+				ui.Text("请在电脑端 Mypeless 点击「允许连接」（60 秒内有效）").Style(
+					s.FontSize(12.5), s.TextColor(th.TextMuted), s.TextAlign(s.Center), s.LineHeight(1.4),
+				)
+				ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+					ui.Box().Role(ui.RoleButton).Label("取消").OnClick(func() {
+						remote.pad.haptic.Selection()
+						remote.cancelLANPairRequest()
+						remote.refresh()
+					}).Style(
+						s.Grow(1), s.Basis(0), s.Height(38), s.Radius(radiusControl),
+						s.Background(th.ControlActive), s.Align(s.Center), s.Justify(s.Center),
+						s.Pressed(s.Scale(.96)),
+						ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+					).Children(func() {
+						ui.Text("取消").Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(th.Text), s.MaxLines(1))
+					})
+					ui.Box().Role(ui.RoleButton).Label("改用扫码").OnClick(func() {
+						remote.pad.haptic.Selection()
+						remote.scan()
+					}).Style(
+						s.Grow(1), s.Basis(0), s.Height(38), s.Radius(radiusControl),
+						s.Background(th.Accent), s.Align(s.Center), s.Justify(s.Center),
+						s.Pressed(s.Scale(.96)),
+						ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+					).Children(func() {
+						ui.Text("改用扫码").Style(s.FontSize(13.5), s.FontWeight(s.Semibold), s.TextColor(th.White), s.MaxLines(1))
+					})
+				})
+			})
+			return
+		}
+
 		if len(devices) == 0 {
 			ui.Column().Style(s.Width(s.Fill), s.Padding(14, 8, 10, 8), s.Align(s.Center), s.Gap(8)).Children(func() {
 				ui.Box().Style(s.Width(24), s.Height(24), s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
@@ -688,7 +734,7 @@ func (remote *app) lanDiscoveryPanel() {
 			refreshed := isPaired && remote.lan.refreshedLinks[pairedLink]
 			osKind := normalizeHostOS(dev.OS, dev.Host)
 			displayName := lanDisplayName(dev)
-			rowLabel := "配对 " + displayName
+			rowLabel := "请求连接 " + displayName
 			if isPaired {
 				rowLabel = "连接 " + displayName
 			}
@@ -698,13 +744,13 @@ func (remote *app) lanDiscoveryPanel() {
 				endpoint += " · 地址已刷新"
 			}
 
-			pillLabel := "附近电脑"
+			pillLabel := "请求连接"
 			pillBg := th.AccentSoft
 			pillFg := th.AccentText
 			if isPaired {
-				pillLabel = "已配对"
-				pillBg = th.LiveHold.Alpha(0.14)
-				pillFg = th.LiveHold
+				pillLabel = "连接"
+				pillBg = th.Accent
+				pillFg = th.White
 			}
 
 			osPillBg := th.ControlActive

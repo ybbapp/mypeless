@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -22,8 +25,11 @@ import (
 )
 
 const (
-	lanAnnounceInterval = 2500 * time.Millisecond
-	lanAnnounceTimeout  = 1500 * time.Millisecond
+	lanAnnounceInterval   = 2500 * time.Millisecond
+	lanAnnounceTimeout    = 1500 * time.Millisecond
+	lanPairRequestTimeout = 2500 * time.Millisecond
+	lanPairPollInterval   = 600 * time.Millisecond
+	lanPairPollTimeout    = 65 * time.Second
 )
 
 // lanDevice matches the cross-platform DNS-SD event contract emitted by
@@ -48,6 +54,38 @@ type lanAnnouncePayload struct {
 	Action   string `json:"action"`
 }
 
+type lanPairRequestPayload struct {
+	DeviceID   string `json:"deviceId"`
+	DeviceName string `json:"deviceName"`
+	PublicKey  string `json:"publicKey"`
+	Platform   string `json:"platform"`
+	Timestamp  int64  `json:"timestamp"`
+	Signature  string `json:"signature"`
+}
+
+type lanPairRequestResponse struct {
+	OK            bool   `json:"ok"`
+	Status        string `json:"status"`
+	RequestID     string `json:"requestId"`
+	RequestSecret string `json:"requestSecret"`
+	ExpiresInSec  int    `json:"expiresInSec"`
+}
+
+type lanPairStatusPayload struct {
+	RequestID     string `json:"requestId"`
+	RequestSecret string `json:"requestSecret"`
+}
+
+type lanPairStatusResponse struct {
+	OK       bool     `json:"ok"`
+	Status   string   `json:"status"`
+	Invite   string   `json:"invite"`
+	LANIPs   []string `json:"lanIPs"`
+	Port     int      `json:"port"`
+	HostName string   `json:"hostName"`
+	OS       string   `json:"os"`
+}
+
 type lanTarget struct {
 	ip   string
 	port int
@@ -60,27 +98,35 @@ type lanRuntime struct {
 	cancel         context.CancelFunc
 	triggerCh      chan struct{}
 	sessionCounter int
+	pairCancel     context.CancelFunc
+	pairCounter    int
 }
 
 type lanDiscoveryState struct {
-	open           bool
-	scanning       bool
-	sessionID      string
-	deviceName     string
-	platform       string
-	guideHost      string
-	devices        []lanDevice
-	pairedLinks    map[string]string
-	refreshedLinks map[string]bool
-	verifying      map[string]bool
+	open             bool
+	scanning         bool
+	sessionID        string
+	deviceName       string
+	platform         string
+	guideHost        string
+	pendingHost      string
+	pendingDeviceID  string
+	pendingRequestID string
+	devices          []lanDevice
+	pairedLinks      map[string]string
+	refreshedLinks   map[string]bool
+	verifying        map[string]bool
 
 	rt *lanRuntime
 
 	// Optional hooks for deterministic unit tests (nil in production).
 	transport        http.RoundTripper
 	announceInterval time.Duration
+	pairPollInterval time.Duration
+	pairTimeout      time.Duration
 	nativeControl    func(method string) error
 	resolveName      func() string
+	resolveIdentity  func() (ed25519.PrivateKey, error)
 	onIMESync        func()
 	onWatchSync      func()
 	persistMeta      func(map[string]recentHost)
@@ -250,6 +296,84 @@ func sendLANAnnounce(ctx context.Context, ip string, port int, payload lanAnnoun
 	return nil
 }
 
+func sendLANPairRequest(ctx context.Context, ip string, port int, payload lanPairRequestPayload, transport http.RoundTripper) (int, lanPairRequestResponse, error) {
+	parsed := net.ParseIP(strings.TrimSpace(ip))
+	if parsed == nil || !localIP(parsed) {
+		return 0, lanPairRequestResponse{}, errors.New("lan pair-request rejected non-local ip")
+	}
+	if port < 1 || port > 65535 {
+		return 0, lanPairRequestResponse{}, errors.New("lan pair-request rejected invalid port")
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return 0, lanPairRequestResponse{}, err
+	}
+	endpoint := "http://" + net.JoinHostPort(parsed.String(), strconv.Itoa(port)) + "/api/discovery/pair-request"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return 0, lanPairRequestResponse{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := http.Client{
+		Timeout:   lanPairRequestTimeout,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, lanPairRequestResponse{}, err
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return resp.StatusCode, lanPairRequestResponse{}, errors.New("lan pair-request redirect blocked")
+	}
+	var out lanPairRequestResponse
+	_ = json.Unmarshal(raw, &out)
+	return resp.StatusCode, out, nil
+}
+
+func sendLANPairStatus(ctx context.Context, ip string, port int, payload lanPairStatusPayload, transport http.RoundTripper) (int, lanPairStatusResponse, error) {
+	parsed := net.ParseIP(strings.TrimSpace(ip))
+	if parsed == nil || !localIP(parsed) {
+		return 0, lanPairStatusResponse{}, errors.New("lan pair-status rejected non-local ip")
+	}
+	if port < 1 || port > 65535 {
+		return 0, lanPairStatusResponse{}, errors.New("lan pair-status rejected invalid port")
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return 0, lanPairStatusResponse{}, err
+	}
+	endpoint := "http://" + net.JoinHostPort(parsed.String(), strconv.Itoa(port)) + "/api/discovery/pair-status"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return 0, lanPairStatusResponse{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := http.Client{
+		Timeout:   lanPairRequestTimeout,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, lanPairStatusResponse{}, err
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16384))
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return resp.StatusCode, lanPairStatusResponse{}, errors.New("lan pair-status redirect blocked")
+	}
+	var out lanPairStatusResponse
+	_ = json.Unmarshal(raw, &out)
+	return resp.StatusCode, out, nil
+}
+
 func (remote *app) runLANUI(fn func()) {
 	if remote.lan.runOnUI != nil {
 		remote.lan.runOnUI(fn)
@@ -293,6 +417,7 @@ func (remote *app) startLANDiscovery() {
 		return
 	}
 	remote.closeCamera()
+	remote.cancelLANPairRequest()
 	remote.lan.guideHost = ""
 	remote.lan.open = true
 	remote.lan.scanning = true
@@ -353,6 +478,7 @@ func (remote *app) refreshLANDiscovery() {
 }
 
 func (remote *app) stopLANDiscovery() {
+	remote.cancelLANPairRequest()
 	rt := remote.lan.rt
 	if rt == nil && !remote.lan.open {
 		return
@@ -677,19 +803,347 @@ func (remote *app) applyVerifiedLANRoute(link string, dev lanDevice, verifiedIP 
 	remote.refresh()
 }
 
+func (remote *app) clearLANPairState() {
+	if rt := remote.lan.rt; rt != nil {
+		rt.mu.Lock()
+		if rt.pairCancel != nil {
+			rt.pairCancel()
+			rt.pairCancel = nil
+		}
+		rt.mu.Unlock()
+	}
+	remote.lan.pendingHost = ""
+	remote.lan.pendingDeviceID = ""
+	remote.lan.pendingRequestID = ""
+}
+
+func (remote *app) cancelLANPairRequest() {
+	if rt := remote.lan.rt; rt != nil {
+		rt.mu.Lock()
+		rt.pairCounter++
+		if rt.pairCancel != nil {
+			rt.pairCancel()
+			rt.pairCancel = nil
+		}
+		rt.mu.Unlock()
+	}
+	remote.lan.pendingHost = ""
+	remote.lan.pendingDeviceID = ""
+	remote.lan.pendingRequestID = ""
+}
+
+func (remote *app) finishLANPairUI(rt *lanRuntime, pairSeq int, fn func()) {
+	remote.runLANUI(func() {
+		rt.mu.Lock()
+		active := rt.pairCounter == pairSeq
+		rt.mu.Unlock()
+		if !active {
+			return
+		}
+		fn()
+	})
+}
+
+func (remote *app) requestLANPairing(dev lanDevice) {
+	remote.cancelLANPairRequest()
+	hostName := lanDisplayName(dev)
+	ips := mergeLocalIPs(dev.IP, dev.IPs, nil)
+	port := dev.Port
+	if len(ips) == 0 || port < 1 || port > 65535 {
+		remote.stopLANDiscovery()
+		remote.lan.guideHost = hostName
+		remote.status = ""
+		remote.refresh()
+		return
+	}
+
+	remote.lan.guideHost = ""
+	remote.lan.pendingHost = hostName
+	remote.lan.pendingDeviceID = dev.ID
+	remote.lan.pendingRequestID = ""
+	remote.status = ""
+
+	rt := remote.lan.runtime()
+	ctx, cancel := context.WithCancel(context.Background())
+	rt.mu.Lock()
+	rt.pairCounter++
+	pairSeq := rt.pairCounter
+	rt.pairCancel = cancel
+	rt.mu.Unlock()
+
+	platform := defaultDiscoveryPlatform(remote.lan.platform, remote.keyboardPlatform)
+	deviceName := remote.resolveLANDeviceName(platform)
+	transport := remote.lan.transport
+	resolveKey := remote.lan.resolveIdentity
+	pollInterval := remote.lan.pairPollInterval
+	if pollInterval <= 0 {
+		pollInterval = lanPairPollInterval
+	}
+	maxWait := remote.lan.pairTimeout
+	if maxWait <= 0 {
+		maxWait = lanPairPollTimeout
+	}
+	nowFn := remote.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	ts := nowFn().Unix()
+
+	remote.refresh()
+	go remote.runLANPairFlow(ctx, rt, pairSeq, dev, hostName, ips, port, platform, deviceName, ts, transport, resolveKey, pollInterval, maxWait)
+}
+
+func (remote *app) runLANPairFlow(
+	ctx context.Context,
+	rt *lanRuntime,
+	pairSeq int,
+	dev lanDevice,
+	hostName string,
+	ips []string,
+	port int,
+	platform, deviceName string,
+	timestamp int64,
+	transport http.RoundTripper,
+	resolveKey func() (ed25519.PrivateKey, error),
+	pollInterval, maxWait time.Duration,
+) {
+	var (
+		key ed25519.PrivateKey
+		err error
+	)
+	if resolveKey != nil {
+		key, err = resolveKey()
+	} else {
+		key, err = identity()
+	}
+	if err != nil {
+		remote.finishLANPairUI(rt, pairSeq, func() {
+			remote.clearLANPairState()
+			remote.status = err.Error()
+			remote.refresh()
+		})
+		return
+	}
+
+	pub := key.Public().(ed25519.PublicKey)
+	deviceID := hex.EncodeToString(pub[:16])
+	msg := fmt.Sprintf("mypeless-pair-req\n%s\n%d", deviceID, timestamp)
+	payload := lanPairRequestPayload{
+		DeviceID:   deviceID,
+		DeviceName: deviceName,
+		PublicKey:  base64.StdEncoding.EncodeToString(pub),
+		Platform:   platform,
+		Timestamp:  timestamp,
+		Signature:  base64.StdEncoding.EncodeToString(ed25519.Sign(key, []byte(msg))),
+	}
+
+	var (
+		activeIP   string
+		statusCode int
+		pairResp   lanPairRequestResponse
+		gotHTTP    bool
+	)
+	for _, ip := range ips {
+		if ctx.Err() != nil {
+			return
+		}
+		reqCtx, reqCancel := context.WithTimeout(ctx, lanPairRequestTimeout)
+		code, resp, reqErr := sendLANPairRequest(reqCtx, ip, port, payload, transport)
+		reqCancel()
+		if reqErr != nil {
+			continue
+		}
+		activeIP = ip
+		statusCode = code
+		pairResp = resp
+		gotHTTP = true
+		break
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if !gotHTTP {
+		remote.finishLANPairUI(rt, pairSeq, func() {
+			remote.clearLANPairState()
+			remote.status = "无法连接到「" + hostName + "」，请确认在同一局域网或改用扫码"
+			remote.refresh()
+		})
+		return
+	}
+
+	switch {
+	case statusCode == http.StatusNotFound:
+		remote.finishLANPairUI(rt, pairSeq, func() {
+			remote.stopLANDiscovery()
+			remote.lan.guideHost = hostName
+			remote.status = ""
+			remote.refresh()
+		})
+		return
+	case statusCode == http.StatusForbidden || pairResp.Status == "blocked":
+		remote.finishLANPairUI(rt, pairSeq, func() {
+			remote.clearLANPairState()
+			remote.status = "该电脑已阻止此设备，请在电脑端设备管理中解除"
+			remote.refresh()
+		})
+		return
+	case statusCode == http.StatusServiceUnavailable || pairResp.Status == "unavailable":
+		remote.finishLANPairUI(rt, pairSeq, func() {
+			remote.clearLANPairState()
+			remote.status = "电脑端暂未就绪，请打开电脑端 Mypeless 后重试"
+			remote.refresh()
+		})
+		return
+	case statusCode != http.StatusOK || pairResp.Status != "pending" || pairResp.RequestID == "" || pairResp.RequestSecret == "":
+		remote.finishLANPairUI(rt, pairSeq, func() {
+			remote.clearLANPairState()
+			remote.status = "发起连接请求失败，请重试或改用扫码"
+			remote.refresh()
+		})
+		return
+	}
+
+	remote.finishLANPairUI(rt, pairSeq, func() {
+		remote.lan.pendingRequestID = pairResp.RequestID
+		remote.refresh()
+	})
+
+	deadline := time.NewTimer(maxWait)
+	defer deadline.Stop()
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+
+	statusPayload := lanPairStatusPayload{
+		RequestID:     pairResp.RequestID,
+		RequestSecret: pairResp.RequestSecret,
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-deadline.C:
+			remote.finishLANPairUI(rt, pairSeq, func() {
+				remote.clearLANPairState()
+				remote.status = "连接请求已超时，请重试或改用扫码"
+				remote.refresh()
+			})
+			return
+		case <-ticker.C:
+			pollCtx, pollCancel := context.WithTimeout(ctx, lanPairRequestTimeout)
+			code, st, pollErr := sendLANPairStatus(pollCtx, activeIP, port, statusPayload, transport)
+			pollCancel()
+			if ctx.Err() != nil {
+				return
+			}
+			if pollErr != nil {
+				continue
+			}
+			switch {
+			case code == http.StatusNotFound || st.Status == "expired":
+				remote.finishLANPairUI(rt, pairSeq, func() {
+					remote.clearLANPairState()
+					remote.status = "连接请求已超时，请重试或改用扫码"
+					remote.refresh()
+				})
+				return
+			case code == http.StatusForbidden || st.Status == "denied":
+				remote.finishLANPairUI(rt, pairSeq, func() {
+					remote.clearLANPairState()
+					remote.status = "连接请求验证失败，请重试或改用扫码"
+					remote.refresh()
+				})
+				return
+			case code == http.StatusOK && st.Status == "rejected":
+				remote.finishLANPairUI(rt, pairSeq, func() {
+					remote.clearLANPairState()
+					remote.status = "电脑端已拒绝连接请求"
+					remote.refresh()
+				})
+				return
+			case code == http.StatusOK && st.Status == "approved":
+				remote.finishLANPairUI(rt, pairSeq, func() {
+					remote.applyApprovedLANPairing(dev, activeIP, port, st)
+				})
+				return
+			case code == http.StatusOK && st.Status == "pending":
+				continue
+			}
+		}
+	}
+}
+
+func (remote *app) applyApprovedLANPairing(dev lanDevice, activeIP string, fallbackPort int, st lanPairStatusResponse) {
+	room, err := parsePairing(st.Invite)
+	if err != nil {
+		remote.clearLANPairState()
+		remote.status = "配对信息无效，请重试或改用扫码"
+		remote.refresh()
+		return
+	}
+	lanIPs := mergeLocalIPs("", st.LANIPs, nil)
+	if len(lanIPs) == 0 {
+		lanIPs = mergeLocalIPs("", room.lanIPs, nil)
+	}
+	if len(lanIPs) == 0 {
+		lanIPs = mergeLocalIPs(activeIP, dev.IPs, nil)
+	}
+	port := st.Port
+	if port < 1 || port > 65535 {
+		if room.lanPort >= 1 && room.lanPort <= 65535 {
+			port = room.lanPort
+		} else {
+			port = computePort(fallbackPort)
+		}
+	}
+	hostName := strings.TrimSpace(st.HostName)
+	if hostName == "" {
+		hostName = lanDisplayName(dev)
+	}
+	hostOS := normalizeHostOS(st.OS, hostName)
+	if hostOS == "" {
+		hostOS = normalizeHostOS(dev.OS, hostName)
+	}
+	canonical := room.canonicalLink()
+	if remote.hostsMeta == nil {
+		remote.hostsMeta = make(map[string]recentHost)
+	}
+	meta := remote.hostsMeta[canonical]
+	meta.HostName = hostName
+	if hostOS != "" {
+		meta.OS = hostOS
+	}
+	if len(lanIPs) > 0 {
+		meta.ConnectedIP = lanIPs[0]
+		meta.LocalIPs = mergeLocalIPs(lanIPs[0], lanIPs, meta.LocalIPs)
+	}
+	meta.ComputePort = computePort(port)
+	remote.hostsMeta[canonical] = meta
+
+	if remote.lan.persistMeta != nil {
+		remote.lan.persistMeta(remote.hostsMeta)
+	} else if remote.window != nil {
+		data, _ := json.Marshal(remote.hostsMeta)
+		go mygo.Secrets.Set("mobile-recent-meta", data)
+	}
+
+	remote.stopLANDiscovery()
+	remote.openPairingWithDirect(canonical, directTarget{
+		IPs:  lanIPs,
+		Port: computePort(port),
+	})
+}
+
 func (remote *app) selectLANDevice(dev lanDevice) {
 	link := remote.lan.pairedLinks[dev.ID]
 	if link != "" {
-		remote.stopLANDiscovery()
-		remote.openPairing(link)
+		hint := directTarget{
+			IPs:  mergeLocalIPs(dev.IP, dev.IPs, nil),
+			Port: computePort(dev.Port),
+		}
+		remote.openPairingWithDirect(link, hint)
 		return
 	}
-	// Never bypass authentication or auto-connect to an unpaired desktop.
-	targetName := lanDisplayName(dev)
-	remote.stopLANDiscovery()
-	remote.lan.guideHost = targetName
-	remote.status = ""
-	remote.refresh()
+	remote.requestLANPairing(dev)
 }
 
 func (remote *app) openLANDiscoveryFromMenu() {

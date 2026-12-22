@@ -271,11 +271,18 @@ test('parsePairingInput accepts clean #<hex> fragments, full /m#<hex> URLs, and 
   assert.equal(parsePairingInput(`/m#${code}`), code);
   assert.equal(parsePairingInput(`#id=${code}`), code);
   assert.equal(parsePairingInput(`https://mypeless.ybbapp.com/m#id=${code.toUpperCase()}`), code);
+  assert.equal(parsePairingInput(`https://mypeless.ybbapp.com/m#id=${code}&lan=192.168.50.50,192.168.50.81&p=19421`), code);
+  assert.equal(parsePairingInput(`https://mypeless.ybbapp.com/m#${code}&lan=192.168.50.50&p=19421`), code);
+  assert.equal(parsePairingInput(`#${code.toUpperCase()}&lan=10.0.0.2&p=19421`), code);
+  assert.equal(parsePairingInput(`mypeless-remote://pair#id=${code}&lan=192.168.50.50&p=19421`), code);
+  assert.equal(parsePairingInput(`mypeless-remote://pair#${code}&lan=192.168.50.50&p=19421`), code);
   assert.equal(parsePairingInput(code), code);
   assert.equal(parsePairingInput(`  ${code.toUpperCase()}  `), code);
   assert.equal(parsePairingInput('not-a-code'), null);
   assert.equal(parsePairingInput('#not-a-code'), null);
   assert.equal(parsePairingInput(`https://mypeless.ybbapp.com/m#${code}extra`), null);
+  assert.equal(parsePairingInput(`https://mypeless.ybbapp.com/m#${code}extra&lan=192.168.50.50&p=19421`), null);
+  assert.equal(parsePairingInput(`https://mypeless.ybbapp.com/m#id=${code}extra&lan=192.168.50.50&p=19421`), null);
   assert.equal(parsePairingInput(`https://mypeless.ybbapp.com/m#${code.slice(0, 31)}`), null);
   assert.equal(parsePairingInput('#id=invalid'), null);
   assert.equal(parsePairingInput(code.slice(0, 31)), null);
