@@ -42,6 +42,7 @@ type ToolCallHandler func(ctx context.Context, tool string, args json.RawMessage
 type TurnMeta struct {
 	ContextTokens    int64
 	CacheUnknown     bool
+	EstimatedTokens  bool
 	Driver           string
 	Model            string
 	EarlyExit        bool
@@ -158,6 +159,7 @@ type Orchestrator struct {
 	collectingFinal       bool
 	turnsRun              int
 	cumulativeInputTokens int64
+	sessionInitTokens     int64
 	lastInputTokens       int
 	consecutiveSlowTurns  int
 	lastCacheHitPct       int
@@ -489,6 +491,7 @@ func (o *Orchestrator) resetSessionStateLocked() {
 	o.sessionModel = ""
 	o.turnsRun = 0
 	o.cumulativeInputTokens = 0
+	o.sessionInitTokens = 0
 	o.lastInputTokens = 0
 	o.consecutiveSlowTurns = 0
 	o.previousUsage = false
@@ -762,6 +765,7 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 		}
 		o.session = created
 		o.sessionDriver = created.DriverName()
+		o.sessionInitTokens = codexrpc.EstimateInitTokens(init.BaseInstructions, init.DeveloperInstructions, init.Tools)
 		if initModel != "" {
 			o.sessionModel = initModel
 		}
@@ -787,28 +791,39 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 		BatchSize: len(segs),
 	})
 
+	allBatchAlreadyEdited := len(segs) > 0
+	for _, seg := range segs {
+		if seg.State != domain.SegmentEdited {
+			allBatchAlreadyEdited = false
+			break
+		}
+	}
+
 	exec := NewToolExecutor(o.doc, driver)
 	exec.WithBatch(epoch, activeBatchIDs)
 	exec.WithReplayAllowed(allowReplay)
+	exec.WithFinal(isFinal)
 	var patchMu sync.Mutex
 	execApplied := make(map[string]bool, len(activeBatchIDs))
 	execCleanPatch := false
 	execRequestFullASR := false
+	var execToolEstTokens int64
 	guardedExec := func(c context.Context, tool string, args json.RawMessage) (json.RawMessage, bool) {
 		if turnCtx.Err() != nil || c.Err() != nil {
 			return json.RawMessage(`{"ok":false,"error":"turn_expired"}`), false
 		}
 		resp, ok := exec.Execute(c, tool, args)
+		patchMu.Lock()
+		execToolEstTokens += codexrpc.EstimateToolCallTokens(tool, args, resp)
 		if tool == "subtitle_patch" {
-			patchMu.Lock()
 			parsed, appliedCount, valid := recordAppliedSegs(resp, execApplied)
 			if valid && parsed.OK && parsed.RequestFullASR {
 				execRequestFullASR = true
-			} else if valid && parsed.OK && appliedCount > 0 && !hasRetryablePatchError(resp) {
+			} else if valid && parsed.OK && !hasRetryablePatchError(resp) && (appliedCount > 0 || (isFinal && allBatchAlreadyEdited && len(parsed.Results) == 0)) {
 				execCleanPatch = true
 			}
-			patchMu.Unlock()
 		}
+		patchMu.Unlock()
 		return resp, ok
 	}
 
@@ -894,14 +909,29 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	if stillCurrent && !errors.Is(err, context.Canceled) {
 		if !shouldDropSession {
 			o.turnsRun++
-			o.previousUsage = meta.InputTokens <= 0 && o.lastInputTokens > 0
-			if meta.InputTokens > 0 {
-				o.cumulativeInputTokens += meta.InputTokens
-				o.lastInputTokens = int(meta.InputTokens)
-				if meta.ContextTokens > 0 {
-					o.lastInputTokens = int(meta.ContextTokens)
+			ctxTokens := meta.ContextTokens
+			if ctxTokens <= 0 {
+				ctxTokens = meta.InputTokens
+			}
+			estimated := meta.EstimatedTokens
+			if ctxTokens <= 0 && meta.EarlyExit {
+				patchMu.Lock()
+				toolTok := execToolEstTokens
+				patchMu.Unlock()
+				base := int64(o.lastInputTokens)
+				if base <= 0 {
+					base = o.sessionInitTokens
 				}
-				if !meta.CacheUnknown {
+				ctxTokens = base + codexrpc.EstimateTurnTokens(FormatDeltaEnvelope(turn), toolTok)
+				estimated = true
+			}
+			o.previousUsage = ctxTokens <= 0 && o.lastInputTokens > 0
+			if ctxTokens > 0 {
+				if meta.InputTokens > 0 && !estimated {
+					o.cumulativeInputTokens += meta.InputTokens
+				}
+				o.lastInputTokens = int(ctxTokens)
+				if !estimated && !meta.CacheUnknown && meta.InputTokens > 0 {
 					pct := int((meta.CachedTokens*100 + meta.InputTokens/2) / meta.InputTokens)
 					o.lastCacheHitPct = min(100, max(0, pct))
 				} else {
@@ -941,7 +971,7 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 		}
 		wantReplay := err == nil && allowReplay && (reqReplay || meta.RequestFullASR)
 		o.requestFullASR = wantReplay
-		o.finalApplied = !wantReplay && err == nil && (allBatchSegsApplied(o.inFlightIDs, applied) || (cleanPatch && len(applied) > 0))
+		o.finalApplied = !wantReplay && err == nil && (allBatchSegsApplied(o.inFlightIDs, applied) || (cleanPatch && (len(applied) > 0 || allBatchAlreadyEdited)))
 	}
 	if isFinal || !errors.Is(err, context.Canceled) {
 		o.lastErr = err

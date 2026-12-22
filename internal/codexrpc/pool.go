@@ -193,6 +193,7 @@ type ToolTurnOptions struct {
 // ToolTurnResult summarizes one tool-calling turn.
 type ToolTurnResult struct {
 	CacheUnknown     bool
+	EstimatedTokens  bool
 	ContextTokens    int64
 	EarlyExit        bool
 	InputTokens      int64
@@ -1122,12 +1123,14 @@ func (pool *CodexPool) OpenThread(ctx context.Context, init ThreadInit) (*Thread
 	}
 
 	return &Thread{
-		sequence: threadSequence.Add(1), rotationReason: init.RotationReason,
-		pool:     pool,
-		proc:     proc,
-		threadID: result.Thread.ID,
-		model:    model,
-		effort:   selectedEffort,
+		sequence:         threadSequence.Add(1),
+		rotationReason:   init.RotationReason,
+		pool:             pool,
+		proc:             proc,
+		threadID:         result.Thread.ID,
+		model:            model,
+		effort:           selectedEffort,
+		initPromptTokens: EstimateInitTokens(init.BaseInstructions, init.DeveloperInstructions, tools),
 	}, nil
 }
 
@@ -1259,8 +1262,10 @@ type Thread struct {
 	threadID       string
 	model          string
 	effort         string
-	prevTotal      codexTokenCounts
-	usageGap       bool
+	prevTotal         codexTokenCounts
+	usageGap          bool
+	initPromptTokens  int64
+	lastContextTokens int64
 
 	mu                 sync.Mutex
 	closed             bool
@@ -1522,6 +1527,9 @@ loop:
 	turnOut, turnReasoning := counts.OutputTokens, counts.ReasoningOutputTokens
 	t.mu.Lock()
 	t.prevTotal, t.usageGap = usage.baseline, !usage.seen || usage.gap
+	if ctxTok := usage.contextTokens(); usage.seen && ctxTok > 0 {
+		t.lastContextTokens = ctxTok
+	}
 	t.mu.Unlock()
 
 	if turnIn > 0 || turnOut > 0 {
@@ -1688,6 +1696,7 @@ func (t *Thread) RunToolTurn(ctx context.Context, opts ToolTurnOptions, onTool T
 	earlyExit := false
 	turnCompleted := false
 	var turnErr error
+	var toolEstTokens int64
 
 loop:
 	for {
@@ -1734,6 +1743,7 @@ loop:
 					respJSON = json.RawMessage(`{"ok":false}`)
 				}
 				history.tool(callParams.Tool, callParams.Arguments, respJSON, ok)
+				toolEstTokens += EstimateToolCallTokens(callParams.Tool, callParams.Arguments, respJSON)
 				_ = t.replyToolCall(env.ID, ok, string(respJSON))
 
 				if opts.EarlyExit != nil && opts.EarlyExit(callParams.Tool, respJSON) {
@@ -1758,15 +1768,37 @@ loop:
 	counts := usage.delta
 	turnIn, turnCached, turnCacheWrite := counts.InputTokens, counts.CachedInputTokens, counts.CacheWriteInputTokens
 	turnOut, turnReasoning := counts.OutputTokens, counts.ReasoningOutputTokens
+	ctxTokens := usage.contextTokens()
+	realUsage := usage.seen && (turnIn > 0 || ctxTokens > 0)
+	estimatedTokens := false
 	t.mu.Lock()
 	t.prevTotal, t.usageGap = usage.baseline, !usage.seen || usage.gap
+	if realUsage {
+		if ctxTokens > 0 {
+			t.lastContextTokens = ctxTokens
+		} else {
+			t.lastContextTokens = turnIn
+		}
+	} else if earlyExit && turnIn == 0 && ctxTokens == 0 {
+		base := t.lastContextTokens
+		if base <= 0 {
+			base = t.initPromptTokens
+		}
+		est := base + EstimateTurnTokens(opts.Input, toolEstTokens)
+		t.lastContextTokens = est
+		ctxTokens = est
+		turnIn = est
+		usage.estimatedInput = est
+		usage.cacheUnknown = true
+		estimatedTokens = true
+	}
 	t.mu.Unlock()
 
-	if turnIn > 0 || turnOut > 0 {
+	if realUsage && (counts.InputTokens > 0 || counts.OutputTokens > 0) {
 		domain.EmitLLMUsage(ctx, domain.LLMCallUsage{
 			Provider:           string(domain.LLMCodex),
 			Model:              t.model,
-			InputTokens:        turnIn,
+			InputTokens:        counts.InputTokens,
 			CacheReadTokens:    turnCached,
 			CacheWriteTokens:   turnCacheWrite,
 			OutputTokens:       turnOut,
@@ -1778,8 +1810,9 @@ loop:
 
 	return ToolTurnResult{
 		CacheUnknown:     usage.cacheUnknown,
+		EstimatedTokens:  estimatedTokens,
 		EarlyExit:        earlyExit,
-		ContextTokens:    usage.contextTokens(),
+		ContextTokens:    ctxTokens,
 		InputTokens:      turnIn,
 		CachedTokens:     turnCached,
 		CacheWriteTokens: turnCacheWrite,

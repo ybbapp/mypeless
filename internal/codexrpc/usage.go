@@ -5,7 +5,70 @@ import (
 	"encoding/json"
 	"log"
 	"sync/atomic"
+	"unicode/utf8"
 )
+
+const (
+	initPromptOverheadTokens  int64 = 200
+	turnFramingOverheadTokens int64 = 64
+	toolCallOverheadTokens    int64 = 32
+)
+
+// EstimateTextTokens returns a conservative token estimate for mixed CJK/ASCII/JSON text.
+func EstimateTextTokens(text string) int64 {
+	if text == "" {
+		return 0
+	}
+	var cjkRunes int64
+	var otherBytes int64
+	for _, r := range text {
+		switch {
+		case r < 0x80:
+			otherBytes++
+		case (r >= 0x4E00 && r <= 0x9FFF) ||
+			(r >= 0x3400 && r <= 0x4DBF) ||
+			(r >= 0x3000 && r <= 0x30FF) ||
+			(r >= 0xAC00 && r <= 0xD7AF) ||
+			(r >= 0xFF00 && r <= 0xFFEF):
+			cjkRunes++
+		default:
+			otherBytes += int64(utf8.RuneLen(r))
+		}
+	}
+	cjkTokens := (cjkRunes*5 + 3) / 4
+	otherTokens := (otherBytes*2 + 6) / 7
+	total := cjkTokens + otherTokens
+	if total == 0 {
+		return 1
+	}
+	return total
+}
+
+// EstimateInitTokens estimates initial static prompt + tool schema tokens for a fresh thread.
+func EstimateInitTokens(baseInstructions, developerInstructions string, tools []ToolSpec) int64 {
+	total := initPromptOverheadTokens
+	total += EstimateTextTokens(baseInstructions)
+	total += EstimateTextTokens(developerInstructions)
+	if len(tools) > 0 {
+		if raw, err := json.Marshal(tools); err == nil {
+			total += EstimateTextTokens(string(raw))
+		}
+	}
+	return total
+}
+
+// EstimateToolCallTokens estimates the token contribution of one tool call + response.
+func EstimateToolCallTokens(tool string, args, resp json.RawMessage) int64 {
+	return toolCallOverheadTokens +
+		EstimateTextTokens(tool) +
+		EstimateTextTokens(string(args)) +
+		EstimateTextTokens(string(resp))
+}
+
+// EstimateTurnTokens estimates the incremental context token growth of one turn.
+func EstimateTurnTokens(promptDelta string, toolCallTokens int64) int64 {
+	return turnFramingOverheadTokens + EstimateTextTokens(promptDelta) + toolCallTokens
+}
 
 func eventTurnID(raw json.RawMessage) string {
 	var e struct {
@@ -50,6 +113,7 @@ func parseUsage(raw json.RawMessage) (total, last *codexTokenCounts) {
 type turnUsage struct {
 	baseline, delta         codexTokenCounts
 	lastInput               int64
+	estimatedInput          int64
 	gap, seen, cacheUnknown bool
 }
 
@@ -107,9 +171,15 @@ func (u *turnUsage) contextTokens() int64 {
 var threadSequence atomic.Uint64
 
 func (h *turnHistory) logUsage(u turnUsage, early bool) {
+	inputTokens := u.delta.InputTokens
+	estimated := false
+	if inputTokens == 0 && u.estimatedInput > 0 {
+		inputTokens = u.estimatedInput
+		estimated = true
+	}
 	pct := int64(-1)
 	if u.delta.InputTokens > 0 && !u.cacheUnknown {
 		pct = min(100, (100*u.delta.CachedInputTokens+u.delta.InputTokens/2)/u.delta.InputTokens)
 	}
-	log.Printf("codex thread=%d turn=%d rotation_reason=%s input_tokens=%d cached_input_tokens=%d cache_hit_pct=%d early_exit=%t", h.thread.sequence, h.turn.TurnIndex, h.turn.RotationReason, u.delta.InputTokens, u.delta.CachedInputTokens, pct, early)
+	log.Printf("codex thread=%d turn=%d rotation_reason=%s input_tokens=%d cached_input_tokens=%d cache_hit_pct=%d early_exit=%t estimated=%t", h.thread.sequence, h.turn.TurnIndex, h.turn.RotationReason, inputTokens, u.delta.CachedInputTokens, pct, early, estimated)
 }

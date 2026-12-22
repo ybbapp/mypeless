@@ -2316,3 +2316,82 @@ func TestRemoteStreamLiveCanvasNoSpeechSecondRoundDoesNotDeadlock(t *testing.T) 
 		t.Fatal("expected round 2 RunRemoteStream to reuse warm Orchestrator")
 	}
 }
+
+func TestLiveCanvasFinalSubsumedDedupAndReplaceAllPipeline(t *testing.T) {
+	const fullPolished = "还有补充的需求点：交给他在这个 PR 里实现，把之前的预估公式统一更新到最新版本"
+
+	for _, tc := range []struct {
+		name string
+		op   func(turn canvas.DeltaTurn) []byte
+	}{
+		{
+			name: "issue_817_replace_s1_forgets_s2_to_s4",
+			op: func(turn canvas.DeltaTurn) []byte {
+				return []byte(fmt.Sprintf(`{"ops":[{"seg_id":%q,"op":"replace","display_text":%q,"kind":"polish"}]}`, turn.Segments[0].ID, fullPolished))
+			},
+		},
+		{
+			name: "atomic_replace_all",
+			op: func(canvas.DeltaTurn) []byte {
+				return []byte(fmt.Sprintf(`{"ops":[{"op":"replace_all","display_text":%q,"kind":"polish"}]}`, fullPolished))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			factory := func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+				return &fakeCanvasDriverSession{
+					name: "codex",
+					runTurn: func(ctx context.Context, turn canvas.DeltaTurn, onTool canvas.ToolCallHandler) (canvas.TurnMeta, error) {
+						if !turn.Final {
+							// Live pass: light polish each incoming segment.
+							var ops []canvas.PatchOp
+							for _, seg := range turn.Segments {
+								txt := seg.RawText
+								ops = append(ops, canvas.PatchOp{SegID: seg.ID, Op: "replace", DisplayText: &txt, Kind: "polish"})
+							}
+							args, _ := json.Marshal(map[string]any{"ops": ops})
+							onTool(ctx, "subtitle_patch", args)
+							return canvas.TurnMeta{Driver: "codex", EarlyExit: true}, nil
+						}
+						resp, ok := onTool(ctx, "subtitle_patch", tc.op(turn))
+						if !ok {
+							t.Errorf("final subtitle_patch failed: %s", string(resp))
+						}
+						return canvas.TurnMeta{Driver: "codex", EarlyExit: true}, nil
+					},
+				}, nil
+			}
+			native := &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Herdr"}}
+			ctrl, sub, _ := canvasTestFixture(t, factory, nil, native, &fakePolishClient{}, func(s *domain.Settings) {
+				s.LiveCanvas = true
+				s.DisablePolishFastPath = true
+			})
+
+			if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
+				t.Fatal(err)
+			}
+			// Build 4 distinct segments s1..s4 as captured during a live canvas session.
+			ctrl.canvasMu.Lock()
+			cs := ctrl.activeCanvas
+			ctrl.canvasMu.Unlock()
+			if cs == nil {
+				t.Fatal("expected active canvas session")
+			}
+			cs.doc.AddDraft("还有补充的需求点", false)
+			cs.doc.AddDraft("交给他在这个 PR 里实现", false)
+			cs.doc.AddDraft("把之前的预估公式", false)
+			cs.doc.AddDraft("统一更新到最新版本", false)
+			// Exercise flushAndCommit directly to verify the exact final_canvas pipeline path.
+			res := cs.flushAndCommit(t.Context(), "")
+			if res.flushErr != nil || !res.finalApplied {
+				t.Fatalf("flushAndCommit failed: err=%v finalApplied=%v", res.flushErr, res.finalApplied)
+			}
+			if res.text != fullPolished {
+				t.Fatalf("expected clean deduplicated final text:\ngot:  %q\nwant: %q", res.text, fullPolished)
+			}
+			// Clean up recording cleanly.
+			_ = ctrl.CancelRecording(t.Context())
+			awaitPhase(t, sub, domain.CapsuleIdle)
+		})
+	}
+}
