@@ -8,8 +8,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"time"
 
+	"github.com/ybbapp/mypeless/internal/agentcli"
 	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/stt"
 )
@@ -104,9 +104,7 @@ func (p hostProbe) HasOmniModel(model string) bool {
 	return ok
 }
 func (p hostProbe) CodexReady() bool {
-	ctx, cancel := context.WithTimeout(p.ctx, 3*time.Second)
-	defer cancel()
-	return exec.CommandContext(ctx, "codex", "login", "status").Run() == nil
+	return agentcli.FindBinary("codex") != ""
 }
 func (p hostProbe) HasAPIKey(slot string) bool {
 	if p.secrets == nil {

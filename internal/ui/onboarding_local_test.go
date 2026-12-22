@@ -196,7 +196,7 @@ func TestHomeMissingDepsBannerAndLowMemoryDowngrade(t *testing.T) {
 	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 960)
 
 	waitFor(t, tt, "missing deps banner with 0.6B low-mem hint", func() bool {
-		return tt.HasText("配置已同步过来，本机还缺 2 项本地组件") &&
+		return tt.HasText("本机还缺 2 项本地组件") &&
 			tt.HasText("Qwen3-ASR 0.6B · 4-bit") &&
 			tt.HasText("内存较小") &&
 			tt.HasText("一键补齐本机组件") &&
@@ -213,6 +213,74 @@ func TestHomeMissingDepsBannerAndLowMemoryDowngrade(t *testing.T) {
 	syncClick(t, tt, "先用系统自带语音")
 	waitFor(t, tt, "switched to apple speech", func() bool {
 		return ctrl.Snapshot().Settings.STT.Provider == domain.STTAppleSpeech
+	})
+
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestHomeMissingDepsBannerOmniRuntimeOnlyPreservesModel(t *testing.T) {
+	base := newFakeController(true)
+	base.snap.Settings.Language = domain.LanguageChinese
+	base.snap.Settings.Theme = domain.ThemeLight
+	base.snap.Settings.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Model: "Qwen3-ASR-0.6B-8bit"}
+
+	ctrl := &fakePeerSyncController{
+		fakeController: base,
+		gaps: []domain.LocalDepGap{
+			{Kind: domain.GapOmniRuntime, Provider: string(domain.STTSGLangOmni), Action: "install_omni"},
+		},
+	}
+
+	omni := newFakeOmniService(false, true)
+	opts := newTestOptions(base, PageHome, nil)
+	opts.Omni = omni
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 960)
+
+	waitFor(t, tt, "runtime-only banner shows current model and reuse hint", func() bool {
+		return tt.HasText("本机还缺 1 项本地组件") &&
+			tt.HasText("本地语音：sglang-omni 推理运行时（将复用本机 Qwen3-ASR 0.6B · 8-bit 模型，无需重下）") &&
+			!tt.HasText("Qwen3-ASR 1.7B · 4-bit") &&
+			!tt.HasText("内存较小")
+	})
+
+	// One-click install keeps the user's configured 0.6B-8bit model.
+	syncClick(t, tt, "一键补齐本机组件")
+	waitFor(t, tt, "omni installed with preserved configured model", func() bool {
+		omni.mu.Lock()
+		calls := append([]string(nil), omni.ensureCalls...)
+		omni.mu.Unlock()
+		return len(calls) == 1 && calls[0] == "Qwen3-ASR-0.6B-8bit" &&
+			ctrl.Snapshot().Settings.STT.Model == "Qwen3-ASR-0.6B-8bit"
+	})
+
+	assertNoReactiveBugs(t, tt)
+}
+
+func TestHomeMissingDepsBannerMergesOmniRuntimeAndModelCount(t *testing.T) {
+	base := newFakeController(true)
+	base.snap.Settings.Language = domain.LanguageChinese
+	base.snap.Settings.Theme = domain.ThemeLight
+	base.snap.Settings.STT = domain.STTConfig{Provider: domain.STTSGLangOmni, Model: "Qwen3-ASR-0.6B-8bit"}
+
+	ctrl := &fakePeerSyncController{
+		fakeController: base,
+		gaps: []domain.LocalDepGap{
+			{Kind: domain.GapOmniRuntime, Provider: string(domain.STTSGLangOmni), Action: "install_omni"},
+			{Kind: domain.GapOmniModel, Provider: string(domain.STTSGLangOmni), Action: "download_model"},
+		},
+	}
+
+	omni := newFakeOmniService(false, false)
+	opts := newTestOptions(base, PageHome, nil)
+	opts.Omni = omni
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 980, 960)
+
+	waitFor(t, tt, "runtime+model merged into 1 missing item", func() bool {
+		return tt.HasText("本机还缺 1 项本地组件") &&
+			!tt.HasText("本机还缺 2 项本地组件") &&
+			tt.HasText("本地语音：sglang-omni · Qwen3-ASR 0.6B · 8-bit") &&
+			!tt.HasText("无需重下") &&
+			!tt.HasText("内存较小")
 	})
 
 	assertNoReactiveBugs(t, tt)
@@ -380,7 +448,7 @@ func TestW2OnboardingHomeAndSyncScreenshots(t *testing.T) {
 		opts.CodexAvailable = func() bool { return false }
 		tt := mygoui.NewTesterWith(NewMainView(ctrl, &i18n.Translator{}, opts), tc.w, tc.h, mygoui.TesterOptions{Dark: tc.dark})
 		waitFor(t, tt, tc.name, func() bool {
-			return tt.HasText("本机能力状态") && tt.HasText("配置已同步过来，本机还缺 2 项本地组件")
+			return tt.HasText("本机能力状态") && tt.HasText("本机还缺 2 项本地组件")
 		})
 		tt.Advance(150 * time.Millisecond)
 		saveUITestPNG(t, tt, dir, tc.name)
