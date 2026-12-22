@@ -17,6 +17,10 @@ public enum SendOutcome: Equatable, Sendable {
 public enum DictationEvent: Equatable, Sendable {
     case wristRaised(at: Date, autoRecordEnabled: Bool)
     case wristLowered(at: Date)
+    case screenDimmed(at: Date)
+    case screenBrightened(at: Date)
+    case captureStarted(at: Date)
+    case partialTranscriptReceived(at: Date)
     case manualToggle(at: Date)
     case manualCancel(at: Date)
     case audioLevel(rms: Float, at: Date)
@@ -37,8 +41,8 @@ public enum DictationEffect: Equatable, Sendable {
     case returnedToIdle
 }
 
-/// Pure state machine driving wrist-raise auto dictation, 1.5s silent-raise
-/// cancellation, cooldown debouncing, and manual/Double-Tap overrides.
+/// Pure state machine driving wrist-raise auto dictation, 4.0s silent-raise
+/// cancellation, AOD-dim protection, cooldown debouncing, and manual/Double-Tap overrides.
 public struct WristDictationStateMachine: Sendable {
     public struct Config: Equatable, Sendable {
         public var noSpeechTimeout: TimeInterval
@@ -47,14 +51,16 @@ public struct WristDictationStateMachine: Sendable {
         public var cooldownAfterFinish: TimeInterval
         public var successDisplayDuration: TimeInterval
         public var failureDisplayDuration: TimeInterval
+        public var dimmedSilenceTimeout: TimeInterval
 
         public init(
-            noSpeechTimeout: TimeInterval = 1.5,
-            speechThreshold: Float = 0.03,
-            maxDuration: TimeInterval = 60,
+            noSpeechTimeout: TimeInterval = 4.0,
+            speechThreshold: Float = 0.012,
+            maxDuration: TimeInterval = 300,
             cooldownAfterFinish: TimeInterval = 2.0,
             successDisplayDuration: TimeInterval = 1.2,
-            failureDisplayDuration: TimeInterval = 1.8
+            failureDisplayDuration: TimeInterval = 1.8,
+            dimmedSilenceTimeout: TimeInterval = 1.8
         ) {
             self.noSpeechTimeout = noSpeechTimeout
             self.speechThreshold = speechThreshold
@@ -62,6 +68,7 @@ public struct WristDictationStateMachine: Sendable {
             self.cooldownAfterFinish = cooldownAfterFinish
             self.successDisplayDuration = successDisplayDuration
             self.failureDisplayDuration = failureDisplayDuration
+            self.dimmedSilenceTimeout = dimmedSilenceTimeout
         }
     }
 
@@ -69,6 +76,8 @@ public struct WristDictationStateMachine: Sendable {
     public private(set) var phase: DictationPhase = .idle
     public private(set) var cooldownUntil: Date = .distantPast
     private var speechDetectedDuringProbe = false
+    private var dimmedAt: Date?
+    private var lastSpeechAt: Date?
 
     public init(config: Config = Config()) {
         self.config = config
@@ -101,6 +110,8 @@ public struct WristDictationStateMachine: Sendable {
             }
             phase = .probing(startedAt: at)
             speechDetectedDuringProbe = false
+            dimmedAt = nil
+            lastSpeechAt = nil
             return [.startRecording, .hapticStart]
 
         case .wristLowered:
@@ -108,11 +119,47 @@ public struct WristDictationStateMachine: Sendable {
             case .probing:
                 phase = .idle
                 speechDetectedDuringProbe = false
+                dimmedAt = nil
+                lastSpeechAt = nil
                 return [.cancelRecordingSilent, .returnedToIdle]
             case .recording:
                 phase = .sending
                 speechDetectedDuringProbe = false
+                dimmedAt = nil
+                lastSpeechAt = nil
                 return [.finishAndSend, .hapticStop]
+            default:
+                dimmedAt = nil
+                lastSpeechAt = nil
+                return []
+            }
+
+        case .screenDimmed(let at):
+            if isListening && dimmedAt == nil {
+                dimmedAt = at
+            }
+            return []
+
+        case .screenBrightened:
+            dimmedAt = nil
+            return []
+
+        case .captureStarted(let at):
+            if case .probing = phase {
+                phase = .probing(startedAt: at)
+            }
+            return []
+
+        case .partialTranscriptReceived(let at):
+            switch phase {
+            case .probing(let startedAt):
+                speechDetectedDuringProbe = true
+                lastSpeechAt = at
+                phase = .recording(startedAt: startedAt)
+                return [.speechLocked]
+            case .recording:
+                lastSpeechAt = at
+                return []
             default:
                 return []
             }
@@ -122,10 +169,14 @@ public struct WristDictationStateMachine: Sendable {
             case .idle:
                 phase = .recording(startedAt: at)
                 speechDetectedDuringProbe = true
+                dimmedAt = nil
+                lastSpeechAt = at
                 return [.startRecording, .hapticStart]
             case .probing, .recording:
                 phase = .sending
                 speechDetectedDuringProbe = false
+                dimmedAt = nil
+                lastSpeechAt = nil
                 return [.finishAndSend, .hapticStop]
             case .succeeded, .failed:
                 phase = .idle
@@ -139,6 +190,8 @@ public struct WristDictationStateMachine: Sendable {
             case .probing, .recording:
                 phase = .idle
                 speechDetectedDuringProbe = false
+                dimmedAt = nil
+                lastSpeechAt = nil
                 cooldownUntil = at.addingTimeInterval(config.cooldownAfterFinish)
                 return [.cancelRecording, .returnedToIdle]
             default:
@@ -150,19 +203,43 @@ public struct WristDictationStateMachine: Sendable {
             case .probing(let startedAt):
                 if rms >= config.speechThreshold {
                     speechDetectedDuringProbe = true
+                    lastSpeechAt = at
                     phase = .recording(startedAt: startedAt)
                     return [.speechLocked]
                 }
-                if at.timeIntervalSince(startedAt) >= config.noSpeechTimeout {
+                if at >= startedAt.addingTimeInterval(config.noSpeechTimeout) {
                     phase = .idle
+                    dimmedAt = nil
+                    lastSpeechAt = nil
+                    cooldownUntil = at.addingTimeInterval(config.cooldownAfterFinish)
+                    return [.cancelRecordingSilent, .returnedToIdle]
+                }
+                if let dimmedAt, at >= dimmedAt.addingTimeInterval(config.dimmedSilenceTimeout) {
+                    phase = .idle
+                    self.dimmedAt = nil
+                    lastSpeechAt = nil
                     cooldownUntil = at.addingTimeInterval(config.cooldownAfterFinish)
                     return [.cancelRecordingSilent, .returnedToIdle]
                 }
                 return []
             case .recording(let startedAt):
-                if at.timeIntervalSince(startedAt) >= config.maxDuration {
+                if rms >= config.speechThreshold {
+                    lastSpeechAt = at
+                }
+                if at >= startedAt.addingTimeInterval(config.maxDuration) {
                     phase = .sending
+                    dimmedAt = nil
+                    lastSpeechAt = nil
                     return [.finishAndSend, .hapticStop]
+                }
+                if let dimmedAt {
+                    let silenceAnchor = max(dimmedAt, lastSpeechAt ?? dimmedAt)
+                    if at >= silenceAnchor.addingTimeInterval(config.dimmedSilenceTimeout) {
+                        phase = .sending
+                        self.dimmedAt = nil
+                        lastSpeechAt = nil
+                        return [.finishAndSend, .hapticStop]
+                    }
                 }
                 return []
             default:
@@ -170,6 +247,8 @@ public struct WristDictationStateMachine: Sendable {
             }
 
         case .sendCompleted(let outcome, let at):
+            dimmedAt = nil
+            lastSpeechAt = nil
             cooldownUntil = at.addingTimeInterval(config.cooldownAfterFinish)
             switch outcome {
             case .success:
@@ -183,16 +262,37 @@ public struct WristDictationStateMachine: Sendable {
         case .tick(let at):
             switch phase {
             case .probing(let startedAt):
-                if !speechDetectedDuringProbe && at.timeIntervalSince(startedAt) >= config.noSpeechTimeout {
+                if !speechDetectedDuringProbe && at >= startedAt.addingTimeInterval(config.noSpeechTimeout) {
                     phase = .idle
+                    dimmedAt = nil
+                    lastSpeechAt = nil
+                    cooldownUntil = at.addingTimeInterval(config.cooldownAfterFinish)
+                    return [.cancelRecordingSilent, .returnedToIdle]
+                }
+                if let dimmedAt, !speechDetectedDuringProbe,
+                   at >= dimmedAt.addingTimeInterval(config.dimmedSilenceTimeout) {
+                    phase = .idle
+                    self.dimmedAt = nil
+                    lastSpeechAt = nil
                     cooldownUntil = at.addingTimeInterval(config.cooldownAfterFinish)
                     return [.cancelRecordingSilent, .returnedToIdle]
                 }
                 return []
             case .recording(let startedAt):
-                if at.timeIntervalSince(startedAt) >= config.maxDuration {
+                if at >= startedAt.addingTimeInterval(config.maxDuration) {
                     phase = .sending
+                    dimmedAt = nil
+                    lastSpeechAt = nil
                     return [.finishAndSend, .hapticStop]
+                }
+                if let dimmedAt {
+                    let silenceAnchor = max(dimmedAt, lastSpeechAt ?? dimmedAt)
+                    if at >= silenceAnchor.addingTimeInterval(config.dimmedSilenceTimeout) {
+                        phase = .sending
+                        self.dimmedAt = nil
+                        lastSpeechAt = nil
+                        return [.finishAndSend, .hapticStop]
+                    }
                 }
                 return []
             case .succeeded(let until), .failed(_, let until):

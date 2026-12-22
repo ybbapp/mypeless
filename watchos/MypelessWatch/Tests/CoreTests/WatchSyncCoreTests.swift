@@ -324,6 +324,152 @@ struct DeviceMergerTests {
         #expect(!skipped.didMigrate)
         #expect(skipped.devices.count == 1)
     }
+
+    @Test("isLocalLANHost 准确区分局域网地址与 Tailscale/公网地址")
+    func localLANHostClassification() {
+        #expect(DeviceMerger.isLocalLANHost("192.168.1.20"))
+        #expect(DeviceMerger.isLocalLANHost("10.0.0.5"))
+        #expect(DeviceMerger.isLocalLANHost("172.16.0.1"))
+        #expect(DeviceMerger.isLocalLANHost("172.31.255.254"))
+        #expect(DeviceMerger.isLocalLANHost("elo.local"))
+        #expect(DeviceMerger.isLocalLANHost("fe80::1"))
+        #expect(DeviceMerger.isLocalLANHost("fd12:3456::1"))
+
+        #expect(!DeviceMerger.isLocalLANHost("100.64.0.10"))
+        #expect(!DeviceMerger.isLocalLANHost("100.101.2.3"))
+        #expect(!DeviceMerger.isLocalLANHost("198.18.0.1"))
+        #expect(!DeviceMerger.isLocalLANHost("172.15.0.1"))
+        #expect(!DeviceMerger.isLocalLANHost("172.32.0.1"))
+        #expect(!DeviceMerger.isLocalLANHost("8.8.8.8"))
+        #expect(!DeviceMerger.isLocalLANHost("mac.example.com"))
+        #expect(!DeviceMerger.isLocalLANHost("fd7a:115c:a1e0::1"))
+    }
+
+    @Test("autoSelectDeviceID：当前离线时自动切到在线局域网 Mac；当前在线就绪时尊重手动选择不乱切")
+    func autoSelectSwitchesWhenOfflineAndRespectsOnlineSelection() {
+        let epHome = MacEndpoint(host: "192.168.1.10", port: 19421, isBonjour: false)
+        let epEloBonjour = MacEndpoint(host: "192.168.50.8", port: 19421, isBonjour: true)
+        let homeMac = SyncedMacDevice(id: "home", name: "HomeMac", endpoints: [epHome], computeToken: token(seed: seedA), lastUsedAt: Date(timeIntervalSince1970: 500))
+        let eloMac = SyncedMacDevice(id: "elo", name: "elo", endpoints: [epEloBonjour], computeToken: token(seed: seedB), lastUsedAt: Date(timeIntervalSince1970: 100))
+
+        // Current is offline, another paired LAN Mac is online & ready -> switch to elo.
+        let offlineCurrentStates: [String: DeviceProbeState] = [
+            "home": DeviceProbeState(status: .offline(reason: "离线")),
+            "elo": DeviceProbeState(status: .online(latencyMs: 12, hostName: "elo", remoteEnabled: true, injectEnabled: true, matchedEndpoint: epEloBonjour)),
+        ]
+        #expect(DeviceMerger.autoSelectDeviceID(
+            currentSelectedID: "home",
+            devices: [homeMac, eloMac],
+            probeStates: offlineCurrentStates
+        ) == "elo")
+
+        // Current is online & ready -> keep current even if another Mac has Bonjour & lower latency.
+        let bothOnlineStates: [String: DeviceProbeState] = [
+            "home": DeviceProbeState(status: .online(latencyMs: 45, hostName: "HomeMac", remoteEnabled: true, injectEnabled: true, matchedEndpoint: MacEndpoint(host: "100.64.0.9", port: 19421, isBonjour: false))),
+            "elo": DeviceProbeState(status: .online(latencyMs: 5, hostName: "elo", remoteEnabled: true, injectEnabled: true, matchedEndpoint: epEloBonjour)),
+        ]
+        #expect(DeviceMerger.autoSelectDeviceID(
+            currentSelectedID: "home",
+            devices: [homeMac, eloMac],
+            probeStates: bothOnlineStates
+        ) == "home")
+
+        // Current is still probing -> do not hijack before probe finishes.
+        let probingCurrentStates: [String: DeviceProbeState] = [
+            "home": DeviceProbeState(status: .probing),
+            "elo": DeviceProbeState(status: .online(latencyMs: 5, hostName: "elo", remoteEnabled: true, injectEnabled: true, matchedEndpoint: epEloBonjour)),
+        ]
+        #expect(DeviceMerger.autoSelectDeviceID(
+            currentSelectedID: "home",
+            devices: [homeMac, eloMac],
+            probeStates: probingCurrentStates
+        ) == "home")
+
+        // All offline -> keep currentSelectedID.
+        let allOfflineStates: [String: DeviceProbeState] = [
+            "home": DeviceProbeState(status: .offline(reason: "离线")),
+            "elo": DeviceProbeState(status: .offline(reason: "离线")),
+        ]
+        #expect(DeviceMerger.autoSelectDeviceID(
+            currentSelectedID: "home",
+            devices: [homeMac, eloMac],
+            probeStates: allOfflineStates
+        ) == "home")
+    }
+
+    @Test("autoSelectDeviceID：多台在线时优先 Bonjour/LAN 且低延迟，并支持权限降级与第 2 档兜底")
+    func autoSelectPrefersBonjourLANAndLatencyAndTiers() {
+        let epTailscale = MacEndpoint(host: "100.64.0.5", port: 19421, isBonjour: false)
+        let epLAN = MacEndpoint(host: "192.168.1.30", port: 19421, isBonjour: false)
+        let epBonjourSlow = MacEndpoint(host: "192.168.1.40", port: 19421, isBonjour: true)
+        let epBonjourFast = MacEndpoint(host: "192.168.1.41", port: 19421, isBonjour: true)
+
+        let devOff = SyncedMacDevice(id: "off", name: "Off", endpoints: [epLAN], computeToken: token(seed: seedA))
+        let devTS = SyncedMacDevice(id: "ts", name: "Tailscale", endpoints: [epTailscale], computeToken: token(seed: seedA))
+        let devLAN = SyncedMacDevice(id: "lan", name: "LAN", endpoints: [epLAN], computeToken: token(seed: seedB))
+        let devBSlow = SyncedMacDevice(id: "bslow", name: "BSlow", endpoints: [epBonjourSlow], computeToken: token(seed: seedC))
+        let devBFast = SyncedMacDevice(id: "bfast", name: "BFast", endpoints: [epBonjourFast], computeToken: token(seed: seedC))
+
+        // Bonjour fast beats Bonjour slow, private LAN, and lower-latency Tailscale.
+        let tier1States: [String: DeviceProbeState] = [
+            "off": DeviceProbeState(status: .offline(reason: "离线")),
+            "ts": DeviceProbeState(status: .online(latencyMs: 3, hostName: "Tailscale", remoteEnabled: true, injectEnabled: true, matchedEndpoint: epTailscale)),
+            "lan": DeviceProbeState(status: .online(latencyMs: 6, hostName: "LAN", remoteEnabled: true, injectEnabled: true, matchedEndpoint: epLAN)),
+            "bslow": DeviceProbeState(status: .online(latencyMs: 18, hostName: "BSlow", remoteEnabled: true, injectEnabled: true, matchedEndpoint: epBonjourSlow)),
+            "bfast": DeviceProbeState(status: .online(latencyMs: 9, hostName: "BFast", remoteEnabled: true, injectEnabled: true, matchedEndpoint: epBonjourFast)),
+        ]
+        #expect(DeviceMerger.autoSelectDeviceID(
+            currentSelectedID: "off",
+            devices: [devOff, devTS, devLAN, devBSlow, devBFast],
+            probeStates: tier1States
+        ) == "bfast")
+
+        // Without Bonjour, private LAN (20ms) beats Tailscale (3ms).
+        let lanVsTSStates: [String: DeviceProbeState] = [
+            "off": DeviceProbeState(status: .offline(reason: "离线")),
+            "ts": DeviceProbeState(status: .online(latencyMs: 3, hostName: "Tailscale", remoteEnabled: true, injectEnabled: true, matchedEndpoint: epTailscale)),
+            "lan": DeviceProbeState(status: .online(latencyMs: 20, hostName: "LAN", remoteEnabled: true, injectEnabled: true, matchedEndpoint: epLAN)),
+        ]
+        #expect(DeviceMerger.autoSelectDeviceID(
+            currentSelectedID: "off",
+            devices: [devOff, devTS, devLAN],
+            probeStates: lanVsTSStates
+        ) == "lan")
+
+        // Current online but missing inject permission -> switches to Tier 1 ready Mac.
+        let permStatesWithReady: [String: DeviceProbeState] = [
+            "lan": DeviceProbeState(status: .online(latencyMs: 5, hostName: "LAN", remoteEnabled: true, injectEnabled: false, matchedEndpoint: epLAN)),
+            "bslow": DeviceProbeState(status: .online(latencyMs: 18, hostName: "BSlow", remoteEnabled: true, injectEnabled: true, matchedEndpoint: epBonjourSlow)),
+        ]
+        #expect(DeviceMerger.autoSelectDeviceID(
+            currentSelectedID: "lan",
+            devices: [devLAN, devBSlow],
+            probeStates: permStatesWithReady
+        ) == "bslow")
+
+        // Current online (missing permission) and no Tier 1 available -> keep current (do not jump to another Tier 2).
+        let permStatesNoTier1: [String: DeviceProbeState] = [
+            "lan": DeviceProbeState(status: .online(latencyMs: 25, hostName: "LAN", remoteEnabled: true, injectEnabled: false, matchedEndpoint: epLAN)),
+            "bfast": DeviceProbeState(status: .online(latencyMs: 5, hostName: "BFast", remoteEnabled: false, injectEnabled: true, matchedEndpoint: epBonjourFast)),
+        ]
+        #expect(DeviceMerger.autoSelectDeviceID(
+            currentSelectedID: "lan",
+            devices: [devLAN, devBFast],
+            probeStates: permStatesNoTier1
+        ) == "lan")
+
+        // Current completely offline and no Tier 1 -> fall back to Tier 2 (LAN/Bonjour preferred).
+        let tier2FallbackStates: [String: DeviceProbeState] = [
+            "off": DeviceProbeState(status: .offline(reason: "离线")),
+            "ts": DeviceProbeState(status: .online(latencyMs: 4, hostName: "Tailscale", remoteEnabled: true, injectEnabled: false, matchedEndpoint: epTailscale)),
+            "bslow": DeviceProbeState(status: .online(latencyMs: 22, hostName: "BSlow", remoteEnabled: true, injectEnabled: false, matchedEndpoint: epBonjourSlow)),
+        ]
+        #expect(DeviceMerger.autoSelectDeviceID(
+            currentSelectedID: "off",
+            devices: [devOff, devTS, devBSlow],
+            probeStates: tier2FallbackStates
+        ) == "bslow")
+    }
 }
 
 private final class MockProbeState: @unchecked Sendable {
