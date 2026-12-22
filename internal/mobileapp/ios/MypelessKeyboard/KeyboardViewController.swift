@@ -384,6 +384,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     // Scheme B inline voice caption state (markedText + pop queue + post-polish revert)
     private var voicePopQueue = VoicePopQueue()
     private var voicePopTimer: Timer?
+    private var voiceInlineTailTimer: Timer?
     private var inlineTracker = InlineVoiceEditTracker()
     private var voiceMarkedActive: Bool { inlineTracker.markedActive }
     private var lastVoiceMarkedText: String { inlineTracker.lastMarkedText }
@@ -739,7 +740,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         fetchingHostVoiceState = false
         hostVoiceStateQueued = false
         submission?.cancel(); submission = nil
-        voicePopTimer?.invalidate(); voicePopTimer = nil
+        invalidateVoiceTimers()
         voicePopQueue.reset()
         inlineTracker.reset()
         dismissRevertToRaw(syncStrip: false)
@@ -1508,6 +1509,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         if phase != .idle || voiceMarkedActive {
             if !sameDocument {
                 dismissRevertToRaw(syncStrip: false)
+                voiceInlineTailTimer?.invalidate(); voiceInlineTailTimer = nil
                 inlineTracker.handleExternalChange(
                     sameDocument: false,
                     matchesOrigin: false,
@@ -1530,6 +1532,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 withinSelfEditWindow: false
             )
             if wasEligible && !inlineTracker.inlineEligible {
+                voiceInlineTailTimer?.invalidate(); voiceInlineTailTimer = nil
                 render()
             }
             return
@@ -2537,15 +2540,15 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         hasSeenBgMicGuide = true
         let sharedOnline = sharedID != nil || route?.sharedMicActive == true
         if hostVoiceArmed || sharedOnline {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            triggerSoftVoiceHaptic()
             render()
             return
         }
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        triggerSoftVoiceHaptic()
         if phase == .recording || phase == .opening {
             generation += 1
             expiry?.invalidate()
-            voicePopTimer?.invalidate(); voicePopTimer = nil
+            invalidateVoiceTimers()
             let clearActions = inlineTracker.cancel(
                 currentDocumentID: textDocumentProxy.documentIdentifier,
                 matchesOrigin: matchesVoiceOrigin(),
@@ -2569,10 +2572,10 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     private func redoVoice() {
         guard phase == .recording, !secure, hasFullAccess, !hosts.isEmpty else { return }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        triggerSoftVoiceHaptic()
         generation += 1
         expiry?.invalidate()
-        voicePopTimer?.invalidate(); voicePopTimer = nil
+        invalidateVoiceTimers()
         submission?.cancel(); submission = nil
         buffered = nil
         let clearActions = inlineTracker.cancel(
@@ -2971,8 +2974,25 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     // MARK: - Scheme B Inline Voice Pop Queue, Atomic Delivery, Skip Polish & Revert-to-Raw
 
-    private func beginInlineVoiceSession() {
+    private func invalidateVoiceTimers() {
         voicePopTimer?.invalidate(); voicePopTimer = nil
+        voiceInlineTailTimer?.invalidate(); voiceInlineTailTimer = nil
+    }
+
+    private func triggerSoftVoiceHaptic() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.35)
+    }
+
+    private func currentInlineSyncText() -> String {
+        if (voicePopQueue.stage == .transcribing || voicePopQueue.stage == .polishing),
+           !voicePopQueue.rawText.isEmpty {
+            return voicePopQueue.rawText
+        }
+        return voicePopQueue.displayedText
+    }
+
+    private func beginInlineVoiceSession() {
+        invalidateVoiceTimers()
         let now = ProcessInfo.processInfo.systemUptime
         voicePopQueue.beginListening(now: now)
         inlineTracker.beginSession(
@@ -3000,10 +3020,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
     }
 
-    private func applyInlineMarkedTextIfEligible(_ displayed: String) {
+    private func applyInlineMarkedTextIfEligible(_ displayed: String, now: TimeInterval, force: Bool = false) {
         guard !textPolishActive else { return }
         let action = inlineTracker.updateInlinePreview(
             displayed,
+            now: now,
+            force: force,
             isSecure: secure,
             currentDocumentID: textDocumentProxy.documentIdentifier,
             matchesOrigin: matchesVoiceOrigin(),
@@ -3014,14 +3036,31 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         }
     }
 
-    private func driveVoicePopStep() {
-        voicePopTimer?.invalidate(); voicePopTimer = nil
+    private func flushDeferredInlinePreview(expectedGeneration: Int) {
+        voiceInlineTailTimer?.invalidate(); voiceInlineTailTimer = nil
+        guard visible, generation == expectedGeneration, !textPolishActive,
+              phase == .recording || phase == .processing else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let inlineTarget = currentInlineSyncText()
+        guard !inlineTarget.isEmpty else { return }
+        if let remaining = inlineTracker.remainingInlineSyncDelay(for: inlineTarget, now: now), remaining > 0.02 {
+            voiceInlineTailTimer = Timer.scheduledTimer(withTimeInterval: remaining, repeats: false) { [weak self] _ in
+                self?.flushDeferredInlinePreview(expectedGeneration: expectedGeneration)
+            }
+            return
+        }
+        applyInlineMarkedTextIfEligible(inlineTarget, now: now, force: true)
+    }
+
+    private func driveVoicePopStep(forceInlineSync: Bool = false) {
+        invalidateVoiceTimers()
         let now = ProcessInfo.processInfo.systemUptime
         let step = voicePopQueue.step(now: now)
         let displayed = voicePopQueue.displayedText
         liveText = displayed
+        let inlineTarget = currentInlineSyncText()
         if !textPolishActive {
-            applyInlineMarkedTextIfEligible(displayed)
+            applyInlineMarkedTextIfEligible(inlineTarget, now: now, force: forceInlineSync)
         }
         if step.changed || !displayed.isEmpty {
             render()
@@ -3029,6 +3068,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         if let delay = step.nextDelay {
             voicePopTimer = Timer.scheduledTimer(withTimeInterval: max(0.016, delay), repeats: false) { [weak self] _ in
                 self?.driveVoicePopStep()
+            }
+        } else if !textPolishActive,
+                  let tailDelay = inlineTracker.remainingInlineSyncDelay(for: inlineTarget, now: now) {
+            let expectedGen = generation
+            voiceInlineTailTimer = Timer.scheduledTimer(withTimeInterval: max(0.016, tailDelay), repeats: false) { [weak self] _ in
+                self?.flushDeferredInlinePreview(expectedGeneration: expectedGen)
             }
         }
     }
@@ -3079,7 +3124,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 textDocumentProxy.deleteBackward()
             }
             textDocumentProxy.insertText(resolved.replacement)
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            triggerSoftVoiceHaptic()
             rememberDocument()
         }
         updatePolish()
@@ -3091,7 +3136,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
               let raw = voicePopQueue.skipPolish(), !raw.isEmpty else { return }
         let model = voicePopQueue.aiModel
         generation += 1
-        voicePopTimer?.invalidate(); voicePopTimer = nil
+        invalidateVoiceTimers()
         submission?.cancel(); submission = nil
         hostProcessingTimeout?.invalidate(); hostProcessingTimeout = nil
         if let sid = hostBridgeSessionID {
@@ -3119,7 +3164,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private func closeVoicePanelAfterCommit(keepRevertState: Bool) {
         generation += 1
         expiry?.invalidate()
-        voicePopTimer?.invalidate(); voicePopTimer = nil
+        invalidateVoiceTimers()
         submission?.cancel(); submission = nil
         buffered = nil
         if phase != .idle { closeCapture() }
@@ -3145,7 +3190,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     }
 
     private func finishVoiceDelivery(finalText: String, rawText: String?, aiModel: String?, polished: Bool) {
-        voicePopTimer?.invalidate(); voicePopTimer = nil
+        invalidateVoiceTimers()
         guard !secure, !session.composing else { return }
         cancelTyping()
         grid.suspend()
@@ -3161,7 +3206,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         switch outcome {
         case .committedInline(let actions):
             executeProxyActions(actions)
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            triggerSoftVoiceHaptic()
             armRevertToRaw(finalText: finalText, rawText: rawText, aiModel: aiModel, polished: polished)
             closeVoicePanelAfterCommit(keepRevertState: revertToRawState != nil)
         case .fallbackRecoveryBar(let text):
@@ -3183,7 +3228,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         if sameContext, textDocumentProxy.selectedText?.isEmpty != false {
             selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.35
             textDocumentProxy.insertText(text)
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            triggerSoftVoiceHaptic()
             armRevertToRaw(finalText: text, rawText: rawText, aiModel: aiModel, polished: polished)
             closeVoicePanelAfterCommit(keepRevertState: revertToRawState != nil)
         } else {
@@ -3198,7 +3243,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let meta = pendingMeta
         selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.35
         textDocumentProxy.insertText(pending)
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        triggerSoftVoiceHaptic()
         armRevertToRaw(finalText: pending, rawText: meta?.rawText, aiModel: meta?.aiModel, polished: meta?.polished ?? false)
         closeVoicePanelAfterCommit(keepRevertState: revertToRawState != nil)
     }
@@ -3216,7 +3261,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     @objc private func reject() {
         generation += 1
         expiry?.invalidate()
-        voicePopTimer?.invalidate(); voicePopTimer = nil
+        invalidateVoiceTimers()
         submission?.cancel(); submission = nil
         buffered = nil
         let clearActions = inlineTracker.cancel(
@@ -3319,6 +3364,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             render("AI 润色中…")
         } else {
             voicePopQueue.enterTranscribing(rawText: nil, now: ProcessInfo.processInfo.systemUptime)
+            driveVoicePopStep(forceInlineSync: true)
             render()
         }
         var polishDraft = ""
@@ -3341,11 +3387,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 }
                 if name == "transcribing" {
                     self.voicePopQueue.enterTranscribing(rawText: rawText, now: now)
-                    self.driveVoicePopStep()
+                    self.driveVoicePopStep(forceInlineSync: true)
                     self.render()
                 } else if name == "polishing" {
                     self.voicePopQueue.enterPolishing(aiModel: aiModel, now: now)
-                    self.driveVoicePopStep()
+                    self.driveVoicePopStep(forceInlineSync: true)
                     self.render()
                 }
             case .delta(let chunk):
@@ -3363,7 +3409,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         let complete: (IMEStreamResult?) -> Void = { [weak self] result in
             guard let self, self.generation == current else { return }
             self.submission = nil
-            self.voicePopTimer?.invalidate(); self.voicePopTimer = nil
+            self.invalidateVoiceTimers()
             self.phase = .idle
             self.retry?.invalidate()
             if let result, !result.telemetry.isEmpty {
@@ -3400,7 +3446,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     private func fail(_ reason: String) {
         UINotificationFeedbackGenerator().notificationOccurred(.error)
-        voicePopTimer?.invalidate(); voicePopTimer = nil
+        invalidateVoiceTimers()
         let clearActions = inlineTracker.cancel(
             currentDocumentID: textDocumentProxy.documentIdentifier,
             matchesOrigin: matchesVoiceOrigin(),
@@ -3611,7 +3657,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             self.lastChunk = self.started
             self.phase = .recording
             self.clock = Timer.scheduledTimer(withTimeInterval: VoiceDeckStreamingSpec.recordingTickInterval, repeats: true) { [weak self] _ in self?.tick() }
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            self.triggerSoftVoiceHaptic()
             self.render("共享 · 00:00")
         })
     }
@@ -3790,7 +3836,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             started = lastChunk
             lastPreview = lastChunk
             IMEStore.notifyCapture(true)
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            triggerSoftVoiceHaptic()
             render(host == nil ? "缓存中 · 00:00" : "录音中 · 00:00")
         }
         audio.append(bytes.prefix(60 * 32000 - audio.count))
@@ -3803,6 +3849,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         hostStartAckTimer?.invalidate(); hostStartAckTimer = nil
         phase = .processing
         voicePopQueue.enterTranscribing(rawText: nil, now: ProcessInfo.processInfo.systemUptime)
+        driveVoicePopStep(forceInlineSync: true)
         render()
 
         let cmd: [String: Any] = [
@@ -3937,7 +3984,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                 started = lastChunk
                 clock?.invalidate()
                 clock = Timer.scheduledTimer(withTimeInterval: VoiceDeckStreamingSpec.recordingTickInterval, repeats: true) { [weak self] _ in self?.tick() }
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                triggerSoftVoiceHaptic()
                 render("后台麦 · 00:00")
             }
             if phase == .recording {
@@ -3951,7 +3998,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             clock?.invalidate(); clock = nil
             phase = .processing
             voicePopQueue.enterTranscribing(rawText: rawText ?? (text.isEmpty ? nil : text), now: now)
-            driveVoicePopStep()
+            driveVoicePopStep(forceInlineSync: true)
             render()
         case "polishing":
             hostStartAckTimer?.invalidate(); hostStartAckTimer = nil
@@ -3964,7 +4011,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             if !text.isEmpty, text != rawText {
                 voicePopQueue.updatePolishedDraft(text, now: now)
             }
-            driveVoicePopStep()
+            driveVoicePopStep(forceInlineSync: true)
             render()
         case "done":
             hostStartAckTimer?.invalidate(); hostStartAckTimer = nil

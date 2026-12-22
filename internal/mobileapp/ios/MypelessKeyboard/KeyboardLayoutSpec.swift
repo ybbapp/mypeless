@@ -1065,12 +1065,26 @@ enum InlineVoiceCommitOutcome: Equatable, Sendable {
 }
 
 struct InlineVoiceEditTracker: Equatable, Sendable {
+    // Low-frequency host setMarkedText sync cadence while speaking/previewing:
+    // decouples 35-50ms VoiceDeckView caption animation from host XPC markedText writes
+    // (~25 writes/sec -> ~1.4 writes/sec) to avoid triggering iOS Shake-to-Undo in iMessage.
+    static let inlinePreviewSyncInterval: TimeInterval = 0.70
+    static let inlinePreviewPunctuationMinInterval: TimeInterval = 0.25
+
     private(set) var originFingerprint: String?
     private(set) var originDocumentID: UUID?
     private(set) var inlineEligible: Bool = false
     private(set) var markedActive: Bool = false
     private(set) var lastMarkedText: String = ""
     private(set) var previousMarkedText: String = ""
+    private(set) var lastMarkedSyncAt: TimeInterval = 0
+
+    static func endsWithSentencePunctuation(_ text: String) -> Bool {
+        guard let last = text.last else { return false }
+        return last == "。" || last == "！" || last == "？" ||
+            last == "." || last == "!" || last == "?" ||
+            last == "\n" || last == "\r\n"
+    }
 
     mutating func reset() {
         originFingerprint = nil
@@ -1079,6 +1093,7 @@ struct InlineVoiceEditTracker: Equatable, Sendable {
         markedActive = false
         lastMarkedText = ""
         previousMarkedText = ""
+        lastMarkedSyncAt = 0
     }
 
     mutating func beginSession(
@@ -1092,11 +1107,32 @@ struct InlineVoiceEditTracker: Equatable, Sendable {
         self.markedActive = false
         self.lastMarkedText = ""
         self.previousMarkedText = ""
+        self.lastMarkedSyncAt = 0
         self.inlineEligible = !isSecure && originFingerprint != nil && !hasSelection
+    }
+
+    func remainingInlineSyncDelay(for displayed: String, now: TimeInterval) -> TimeInterval? {
+        guard inlineEligible, !displayed.isEmpty else { return nil }
+        if !markedActive {
+            return 0
+        }
+        if lastMarkedText == displayed {
+            return nil
+        }
+        let targetInterval = Self.endsWithSentencePunctuation(displayed)
+            ? Self.inlinePreviewPunctuationMinInterval
+            : Self.inlinePreviewSyncInterval
+        let elapsed = now - lastMarkedSyncAt
+        if elapsed >= targetInterval {
+            return 0
+        }
+        return max(0, targetInterval - elapsed)
     }
 
     mutating func updateInlinePreview(
         _ displayed: String,
+        now: TimeInterval,
+        force: Bool = false,
         isSecure: Bool,
         currentDocumentID: UUID?,
         matchesOrigin: Bool,
@@ -1109,6 +1145,7 @@ struct InlineVoiceEditTracker: Equatable, Sendable {
             markedActive = false
             lastMarkedText = ""
             previousMarkedText = ""
+            lastMarkedSyncAt = 0
             return nil
         }
         if hasSelection || !matchesOrigin {
@@ -1116,6 +1153,7 @@ struct InlineVoiceEditTracker: Equatable, Sendable {
             markedActive = false
             lastMarkedText = ""
             previousMarkedText = ""
+            lastMarkedSyncAt = 0
             return nil
         }
         guard !displayed.isEmpty else {
@@ -1123,6 +1161,7 @@ struct InlineVoiceEditTracker: Equatable, Sendable {
                 previousMarkedText = lastMarkedText
                 markedActive = false
                 lastMarkedText = ""
+                lastMarkedSyncAt = 0
                 return .clearMarkedText
             }
             return nil
@@ -1130,10 +1169,38 @@ struct InlineVoiceEditTracker: Equatable, Sendable {
         if markedActive && lastMarkedText == displayed {
             return nil
         }
+        if markedActive && !force {
+            let elapsed = now - lastMarkedSyncAt
+            let reachedRegularCadence = elapsed >= Self.inlinePreviewSyncInterval
+            let reachedPunctuationCadence = Self.endsWithSentencePunctuation(displayed) &&
+                elapsed >= Self.inlinePreviewPunctuationMinInterval
+            if !reachedRegularCadence && !reachedPunctuationCadence {
+                return nil
+            }
+        }
         previousMarkedText = lastMarkedText
         markedActive = true
         lastMarkedText = displayed
+        lastMarkedSyncAt = now
         return .setMarkedText(displayed)
+    }
+
+    mutating func updateInlinePreview(
+        _ displayed: String,
+        isSecure: Bool,
+        currentDocumentID: UUID?,
+        matchesOrigin: Bool,
+        hasSelection: Bool
+    ) -> InlineVoiceProxyAction? {
+        updateInlinePreview(
+            displayed,
+            now: lastMarkedSyncAt + Self.inlinePreviewSyncInterval,
+            force: true,
+            isSecure: isSecure,
+            currentDocumentID: currentDocumentID,
+            matchesOrigin: matchesOrigin,
+            hasSelection: hasSelection
+        )
     }
 
     // Atomic final delivery: always clears markedText before insertText (zero double-write),
@@ -1151,6 +1218,7 @@ struct InlineVoiceEditTracker: Equatable, Sendable {
         markedActive = false
         lastMarkedText = ""
         previousMarkedText = ""
+        lastMarkedSyncAt = 0
         guard !isSecure, sameDoc, matchesOrigin, !hasSelection else {
             return .fallbackRecoveryBar(text: finalText)
         }
@@ -1187,6 +1255,7 @@ struct InlineVoiceEditTracker: Equatable, Sendable {
             inlineEligible = false
             markedActive = false
             lastMarkedText = ""
+            lastMarkedSyncAt = 0
             return
         }
         if withinSelfEditWindow {
@@ -1196,6 +1265,7 @@ struct InlineVoiceEditTracker: Equatable, Sendable {
             inlineEligible = false
             markedActive = false
             lastMarkedText = ""
+            lastMarkedSyncAt = 0
         }
     }
 }
