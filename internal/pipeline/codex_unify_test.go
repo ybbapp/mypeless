@@ -380,17 +380,30 @@ func TestCodexContextReuseAndResetPolicies(t *testing.T) {
 			}
 		}
 
-		// Token limit (>=64000) and turn limit (>=128) and idle TTL (60m) in Orchestrator.
+		// Token limit (>=160000), turn limit (>=512), idle TTL (4h), and slow_latency in Orchestrator.
 		var rotCalls atomic.Int32
+		var rotMu sync.Mutex
+		var rotReasons []string
 		var nextInput atomic.Int64
+		var nextDurMS atomic.Int64
 		nextInput.Store(3800)
+		nextDurMS.Store(500)
 		doc := canvas.NewSubtitleDocument("rot", nil)
-		orch := canvas.NewOrchestrator(doc, func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+		orch := canvas.NewOrchestrator(doc, func(_ context.Context, init canvas.SessionInit) (canvas.DriverSession, error) {
 			rotCalls.Add(1)
+			rotMu.Lock()
+			rotReasons = append(rotReasons, init.RotationReason)
+			rotMu.Unlock()
 			return &fakeCanvasDriverSession{
 				name: "codex",
 				runTurn: func(context.Context, canvas.DeltaTurn, canvas.ToolCallHandler) (canvas.TurnMeta, error) {
-					return canvas.TurnMeta{Driver: "codex", Model: "GPT-6 Luna", InputTokens: nextInput.Load(), CachedTokens: 100}, nil
+					return canvas.TurnMeta{
+						Driver:       "codex",
+						Model:        "GPT-6 Luna",
+						InputTokens:  nextInput.Load(),
+						CachedTokens: 100,
+						DurationMS:   nextDurMS.Load(),
+					}, nil
 				},
 			}, nil
 		}, canvas.WithOrchClock(getNow))
@@ -404,38 +417,82 @@ func TestCodexContextReuseAndResetPolicies(t *testing.T) {
 			}
 		}
 
-		// 128 turns fit in session 1; turn 129 rotates to session 2.
-		for range 128 {
+		// 512 turns fit in session 1; turn 513 rotates to session 2.
+		for range 512 {
 			runOne("测试轮次")
 		}
 		if got := rotCalls.Load(); got != 1 {
-			t.Fatalf("expected 1 session for 128 turns, got %d", got)
+			t.Fatalf("expected 1 session for 512 turns, got %d", got)
 		}
-		runOne("第一百二十九轮触发轮换")
+		runOne("第五百一十三轮触发轮换")
 		if got := rotCalls.Load(); got != 2 {
-			t.Fatalf("expected rotation on 129th turn, got %d", got)
+			t.Fatalf("expected rotation on 513th turn, got %d", got)
 		}
 
-		// Token limit >= 64000 rotates on next turn.
-		nextInput.Store(64000)
-		runOne("大上下文轮次")
+		// Token limit >= 160000 rotates on next turn (64k-159k stays sticky when fast).
+		nextInput.Store(100000)
+		runOne("十万上下文但响应快不轮换")
+		if got := rotCalls.Load(); got != 2 {
+			t.Fatalf("100k fast turn should stay on session 2, got %d", got)
+		}
+		nextInput.Store(160000)
+		runOne("超大上下文轮次")
 		if got := rotCalls.Load(); got != 2 {
 			t.Fatalf("expected same session for triggering turn, got %d", got)
 		}
 		nextInput.Store(3800)
 		runOne("超限后下一轮")
 		if got := rotCalls.Load(); got != 3 {
-			t.Fatalf("expected rotation after 64k tokens, got %d", got)
+			t.Fatalf("expected rotation after 160k tokens, got %d", got)
 		}
 
-		// Idle >= 60 minutes rotates on next turn.
-		now = now.Add(60 * time.Minute)
+		// Adaptive slow_latency: single slow turn >=8s at >=64k does NOT rotate;
+		// 2 consecutive slow turns >=8s at >=64k DO rotate with slow_latency.
+		nextInput.Store(70000)
+		nextDurMS.Store(8500)
+		runOne("大上下文偶发慢轮")
+		if orch.ShouldRotate(now) {
+			t.Fatal("single slow turn must not rotate")
+		}
+		nextDurMS.Store(1200)
+		runOne("恢复快速")
+		nextDurMS.Store(8200)
+		runOne("连续慢轮1")
+		nextDurMS.Store(8100)
+		runOne("连续慢轮2")
 		if !orch.ShouldRotate(now) {
-			t.Fatal("expected ShouldRotate true after 60m idle")
+			t.Fatal("expected ShouldRotate true after 2 consecutive slow turns at >=64k")
+		}
+		nextInput.Store(3800)
+		nextDurMS.Store(500)
+		runOne("慢速轮换后")
+		if got := rotCalls.Load(); got != 4 {
+			t.Fatalf("expected rotation after slow_latency, got %d", got)
+		}
+
+		// Idle >= 4 hours rotates on next turn (3h59m stays sticky).
+		now = now.Add(3*time.Hour + 59*time.Minute)
+		if orch.ShouldRotate(now) {
+			t.Fatal("3h59m idle should not trigger 4h TTL")
+		}
+		now = now.Add(2 * time.Minute)
+		if !orch.ShouldRotate(now) {
+			t.Fatal("expected ShouldRotate true after 4h idle")
 		}
 		runOne("超时后下一轮")
-		if got := rotCalls.Load(); got != 4 {
-			t.Fatalf("expected rotation after idle TTL, got %d", got)
+		if got := rotCalls.Load(); got != 5 {
+			t.Fatalf("expected rotation after 4h idle TTL, got %d", got)
+		}
+		rotMu.Lock()
+		defer rotMu.Unlock()
+		wantReasons := []string{"cold_start", "turn_limit", "token_limit", "slow_latency", "idle_expired"}
+		if len(rotReasons) != len(wantReasons) {
+			t.Fatalf("rotation reasons = %v, want %v", rotReasons, wantReasons)
+		}
+		for i, want := range wantReasons {
+			if rotReasons[i] != want {
+				t.Fatalf("rotation[%d] = %q, want %q (all=%v)", i, rotReasons[i], want, rotReasons)
+			}
 		}
 	})
 }

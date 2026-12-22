@@ -38,7 +38,7 @@ func WithCodexClock(now func() time.Time) CodexOption {
 	}
 }
 
-// WithCodexMaxTurns overrides the per-thread rotation limit (default 128).
+// WithCodexMaxTurns overrides the per-thread rotation limit (default 512).
 func WithCodexMaxTurns(n int) CodexOption {
 	return func(m *CodexMerger) {
 		if n > 0 {
@@ -47,7 +47,7 @@ func WithCodexMaxTurns(n int) CodexOption {
 	}
 }
 
-// WithCodexIdleTTL overrides the per-thread idle rotation TTL (default 60m).
+// WithCodexIdleTTL overrides the per-thread idle rotation TTL (default 4h).
 func WithCodexIdleTTL(d time.Duration) CodexOption {
 	return func(m *CodexMerger) {
 		if d > 0 {
@@ -68,14 +68,15 @@ type CodexMerger struct {
 
 	runMu sync.Mutex // serializes turns against the reusable thread
 
-	mu        sync.Mutex
-	sessionID string
-	devKey    string
-	thread    *codexrpc.Thread
-	turnCount int
-	lastInput int64
-	lastUsed  time.Time
-	closed    bool
+	mu                   sync.Mutex
+	sessionID            string
+	devKey               string
+	thread               *codexrpc.Thread
+	turnCount            int
+	lastInput            int64
+	consecutiveSlowTurns int
+	lastUsed             time.Time
+	closed               bool
 }
 
 // NewCodexMerger creates a Codex-backed buffer merger over the shared pool.
@@ -146,6 +147,7 @@ func (m *CodexMerger) Merge(ctx context.Context, req MergeRequest) (MergeResult,
 		captured  BufferUpdateArgs
 		gotUpdate bool
 	)
+	turnStarted := m.now()
 	res, err := thread.RunToolTurn(ctx, codexrpc.ToolTurnOptions{
 		Input: input, RejectDirty: true,
 		Kind: "buffer_merge", RawInput: req.NewSpeech, ContextSummary: guidance, AppName: req.AppName,
@@ -172,13 +174,25 @@ func (m *CodexMerger) Merge(ctx context.Context, req MergeRequest) (MergeResult,
 
 	m.mu.Lock()
 	if m.thread == thread {
+		now := m.now()
 		m.turnCount++
-		m.lastUsed = m.now()
+		m.lastUsed = now
 		if res.ContextTokens > 0 {
 			m.lastInput = res.ContextTokens
 		} else if res.InputTokens > 0 {
 			m.lastInput = res.InputTokens
 		}
+		dur := time.Duration(res.DurationMS) * time.Millisecond
+		if clockDur := now.Sub(turnStarted); clockDur > dur {
+			dur = clockDur
+		}
+		m.consecutiveSlowTurns = codexrpc.TrackSlowTurn(
+			m.consecutiveSlowTurns,
+			m.lastInput,
+			dur,
+			codexrpc.SlowLatencyInputTokens,
+			codexrpc.SlowLatencyTurnThreshold,
+		)
 	}
 	m.mu.Unlock()
 
@@ -248,6 +262,8 @@ func (m *CodexMerger) ensureThread(ctx context.Context, sessionID, dev string) (
 		reason = "error_recovery"
 	case m.lastInput >= codexrpc.MaxSessionInputTokens:
 		reason = "token_limit"
+	case m.consecutiveSlowTurns >= codexrpc.SlowLatencyConsecutiveTurns && m.lastInput >= codexrpc.SlowLatencyInputTokens:
+		reason = "slow_latency"
 	default:
 		m.lastUsed = now
 		th := m.thread
@@ -257,6 +273,7 @@ func (m *CodexMerger) ensureThread(ctx context.Context, sessionID, dev string) (
 	old := m.thread
 	m.thread = nil
 	m.turnCount = 0
+	m.consecutiveSlowTurns = 0
 	m.mu.Unlock()
 
 	if old != nil {
@@ -285,6 +302,7 @@ func (m *CodexMerger) ensureThread(ctx context.Context, sessionID, dev string) (
 	m.devKey = dev
 	m.turnCount = 0
 	m.lastInput = 0
+	m.consecutiveSlowTurns = 0
 	m.lastUsed = now
 	m.mu.Unlock()
 	return th, true, nil
@@ -298,6 +316,7 @@ func (m *CodexMerger) Close() error {
 	th := m.thread
 	m.thread = nil
 	m.turnCount = 0
+	m.consecutiveSlowTurns = 0
 	m.mu.Unlock()
 	if th != nil {
 		_ = th.Interrupt()

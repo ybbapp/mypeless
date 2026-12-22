@@ -1154,80 +1154,6 @@ func (c *Controller) runDictationPipeline(
 			}
 			sceneID = resolvedScene.ID
 			sceneName = resolvedScene.Name
-		} else if llmAvailable && !rec.canvas.needsCanvasFinal(rawText) {
-			skipped, fallbackText := rec.canvas.abortForDirectPolish(rawText)
-			if isCancelled() {
-				return
-			}
-			if skipped {
-				processedText = strings.TrimSpace(fallbackText)
-				if processedText == "" {
-					processedText = rawText
-				}
-				c.mu.Lock()
-				if c.procActive && c.procGen == procGen {
-					c.snapshot.Capsule.CanSkipPolish = false
-					c.snapshot.Capsule.PartialText = processedText
-					c.publishLocked()
-				}
-				c.mu.Unlock()
-				polishSuccessKey = "capsule.polishSkipped"
-				polishStatus = domain.PolishSkipped
-			} else if shouldFastPathPolish(rawText, mode, resolvedScene, resolved.instructions, settings, target) {
-				c.mu.Lock()
-				if c.procActive && c.procGen == procGen {
-					c.snapshot.Capsule.Canvas = nil
-					c.snapshot.Capsule.PartialText = rawText
-					c.publishLocked()
-				}
-				c.mu.Unlock()
-				direct = true
-				polishSuccessKey = "capsule.fastPathSuccess"
-				polishStatus = domain.PolishFastPath
-			} else {
-				c.mu.Lock()
-				if c.procActive && c.procGen == procGen {
-					c.snapshot.Capsule.Canvas = nil
-					c.snapshot.Capsule.PartialText = rawText
-					c.publishLocked()
-				}
-				c.mu.Unlock()
-
-				var polished string
-				var directSkipped bool
-				var directErr error
-				rawText, polished, directSkipped, directErr = polishWithReplay(resolved, rawText, canLLMJudge && usedIncremental)
-				if isCancelled() {
-					return
-				}
-				if directSkipped {
-					processedText = rawText
-					polishSuccessKey = "capsule.polishSkipped"
-					polishStatus = domain.PolishSkipped
-				} else if directErr != nil || strings.TrimSpace(polished) == "" {
-					log.Printf("live canvas direct polish failed (baseUrl=%s, model=%s): %v", settings.LLM.BaseURL, settings.LLM.Model, directErr)
-					processedText = rawText
-					polishStatus = domain.PolishFailed
-					polishMessage = domain.Message{Key: mapPolishErrorKey(directErr)}
-				} else {
-					cleaned := strings.TrimSpace(domain.StripPolishMarkers(rawText, polished))
-					if cleaned == "" {
-						processedText = rawText
-						polishStatus = domain.PolishFailed
-						polishMessage = domain.Message{Key: "history.polishReason.empty"}
-					} else {
-						processedText = cleaned
-						polishStatus = domain.PolishDone
-						if cand := c.activeLLMCandidate(settings.LLM); strings.TrimSpace(cand.Provider) != "" {
-							llmProvider = cand.Provider
-						} else {
-							llmProvider = settings.LLM.Provider
-						}
-						sceneID = resolvedScene.ID
-						sceneName = resolvedScene.Name
-					}
-				}
-			}
 		} else {
 			flushCtx, flushCancel := context.WithCancel(procCtx)
 			attempt := &polishAttempt{cancel: flushCancel}
@@ -1249,7 +1175,68 @@ func (c *Controller) runDictationPipeline(
 			}
 			c.mu.Unlock()
 
-			res := rec.canvas.flushAndCommit(flushCtx, rawText)
+			allowCanvasReplay := canLLMJudge && usedIncremental && !rec.canvas.doc.HasSelfEdit()
+			res := rec.canvas.flushAndCommitWithReplay(flushCtx, rawText, allowCanvasReplay)
+			didCanvasReplay := false
+			if res.requestFullASR {
+				c.mu.Lock()
+				attemptSkipped := attempt.skipped
+				c.mu.Unlock()
+				if allowCanvasReplay && !res.skipped && !attemptSkipped && !isCancelled() {
+					didCanvasReplay = true
+					log.Printf("stt: live canvas agent requested full-audio replay (prev_runes=%d)", utf8.RuneCountInString(rawText))
+					c.mu.Lock()
+					if c.procActive && c.procGen == procGen && procCtx.Err() == nil {
+						c.snapshot.Capsule.Phase = domain.CapsuleTranscribing
+						c.snapshot.Capsule.Message = domain.Message{Key: "capsule.transcribing"}
+						c.setCapsuleStageLocked(domain.StageSTTFallback, sttStageDetail(rec.settings.STT, rec.engine))
+						c.publishLocked()
+					}
+					c.mu.Unlock()
+
+					reSpeechCtx, cancelReSpeech := context.WithTimeout(procCtx, stt.TranscriptionTimeout)
+					reTrans, reErr := rec.engine.Transcribe(reSpeechCtx, buf, rec.options)
+					cancelReSpeech()
+					if isCancelled() {
+						flushCancel()
+						rec.canvas.cancelAndReset()
+						return
+					}
+					reText := ""
+					if reErr == nil && strings.TrimSpace(reTrans.Text) != "" {
+						reText = reTrans.Text
+						rawText = reText
+						if lang := strings.TrimSpace(reTrans.Language); lang != "" {
+							trans.Language = lang
+						}
+					} else {
+						log.Printf("stt: live canvas full-audio replay failed or returned empty (err=%v), continuing with incremental transcript", reErr)
+					}
+
+					c.mu.Lock()
+					attemptSkipped = attempt.skipped
+					if c.procActive && c.procGen == procGen && procCtx.Err() == nil {
+						if lang := strings.TrimSpace(trans.Language); lang != "" {
+							c.snapshot.Capsule.Language = lang
+						}
+						c.snapshot.Capsule.Phase = domain.CapsulePolishing
+						c.snapshot.Capsule.Message = domain.Message{Key: "capsule.polishing"}
+						c.setCapsuleStageLocked(domain.StageCanvasFinalizing, llmStageDetail(settings.LLM, rec.canvas.currentDriver()))
+						c.publishLocked()
+					}
+					c.mu.Unlock()
+
+					if attemptSkipped || rec.canvas.isSkipped() {
+						rec.canvas.cancelAndReset()
+						res = canvasCommitResult{text: rawText, skipped: true, driver: res.driver}
+					} else {
+						res = rec.canvas.flushAfterReplay(flushCtx, reText)
+					}
+				} else {
+					rec.canvas.cancelAndReset()
+					res = canvasCommitResult{text: rawText, skipped: res.skipped || attemptSkipped, driver: res.driver}
+				}
+			}
 			flushCancel()
 			canvasLearnSnap = res.finalSnap
 			processedText = res.text
@@ -1315,7 +1302,7 @@ func (c *Controller) runDictationPipeline(
 				var polished string
 				var fbSkipped bool
 				var fbErr error
-				fallbackInput, polished, fbSkipped, fbErr = polishWithReplay(resolved, fallbackInput, canLLMJudge && usedIncremental && !res.hasSelfEdit)
+				fallbackInput, polished, fbSkipped, fbErr = polishWithReplay(resolved, fallbackInput, canLLMJudge && usedIncremental && !res.hasSelfEdit && !didCanvasReplay)
 				if !res.hasSelfEdit {
 					rawText = fallbackInput
 				}

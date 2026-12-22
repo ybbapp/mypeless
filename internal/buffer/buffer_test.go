@@ -342,6 +342,7 @@ func TestHelperFakeCodexBufferServer(t *testing.T) {
 
 	reader := bufio.NewReader(os.Stdin)
 	threadSeq := 0
+	turnSeq := 0
 	for {
 		line, err := reader.ReadBytes('\n')
 		if err != nil {
@@ -398,7 +399,9 @@ func TestHelperFakeCodexBufferServer(t *testing.T) {
 					inputText, _ = m["text"].(string)
 				}
 			}
-			write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"turn": map[string]any{"id": "t1"}}})
+			turnSeq++
+			turnID := fmt.Sprintf("t-%d", turnSeq)
+			write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"turn": map[string]any{"id": turnID}}})
 
 			summary := "已更新"
 			if strings.Contains(inputText, `same_draft="true"`) {
@@ -409,10 +412,11 @@ func TestHelperFakeCodexBufferServer(t *testing.T) {
 
 			write(map[string]any{
 				"jsonrpc": "2.0",
-				"id":      9100 + threadSeq,
+				"id":      9100 + turnSeq,
 				"method":  "item/tool/call",
 				"params": map[string]any{
 					"threadId": tid,
+					"turnId":   turnID,
 					"tool":     ToolBufferUpdate,
 					"arguments": map[string]any{
 						"merged_text": "方案 B 定稿",
@@ -422,21 +426,29 @@ func TestHelperFakeCodexBufferServer(t *testing.T) {
 				},
 			})
 			_, _ = reader.ReadBytes('\n') // tool response
+			perTurnIn := 100
+			if mode == "slow_large" {
+				perTurnIn = 70000
+			}
 			write(map[string]any{
 				"jsonrpc": "2.0",
 				"method":  "thread/tokenUsage/updated",
 				"params": map[string]any{
 					"threadId": tid,
+					"turnId":   turnID,
 					"tokenUsage": map[string]any{
 						"total": map[string]any{
-							"inputTokens":       100,
-							"cachedInputTokens": 80,
-							"outputTokens":      15,
+							"inputTokens":       perTurnIn * turnSeq,
+							"cachedInputTokens": 80 * turnSeq,
+							"outputTokens":      15 * turnSeq,
+						},
+						"last": map[string]any{
+							"inputTokens": perTurnIn,
 						},
 					},
 				},
 			})
-			if mode == "early_exit" {
+			if mode == "early_exit" || mode == "slow_large" {
 				tctx, tcancel := context.WithCancel(context.Background())
 				interruptMu.Lock()
 				if activeCancel != nil {
@@ -444,7 +456,7 @@ func TestHelperFakeCodexBufferServer(t *testing.T) {
 				}
 				activeCancel = tcancel
 				interruptMu.Unlock()
-				go func(tid string, ctx context.Context) {
+				go func(tid, turnID string, ctx context.Context) {
 					timer := time.NewTimer(5 * time.Second)
 					defer timer.Stop()
 					select {
@@ -454,12 +466,12 @@ func TestHelperFakeCodexBufferServer(t *testing.T) {
 							"method":  "turn/completed",
 							"params": map[string]any{
 								"threadId": tid,
-								"turn":     map[string]any{"status": "completed"},
+								"turn":     map[string]any{"id": turnID, "status": "completed"},
 							},
 						})
 					case <-ctx.Done():
 					}
-				}(tid, tctx)
+				}(tid, turnID, tctx)
 				continue
 			}
 			write(map[string]any{
@@ -467,13 +479,13 @@ func TestHelperFakeCodexBufferServer(t *testing.T) {
 				"method":  "turn/completed",
 				"params": map[string]any{
 					"threadId": tid,
-					"turn":     map[string]any{"status": "completed"},
+					"turn":     map[string]any{"id": turnID, "status": "completed"},
 				},
 			})
 		case "turn/interrupt":
 			params := req["params"].(map[string]any)
 			write(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{}})
-			write(map[string]any{"jsonrpc": "2.0", "method": "turn/completed", "params": map[string]any{"threadId": params["threadId"], "turn": map[string]any{"id": "t1", "status": "interrupted"}}})
+			write(map[string]any{"jsonrpc": "2.0", "method": "turn/completed", "params": map[string]any{"threadId": params["threadId"], "turn": map[string]any{"id": params["turnId"], "status": "interrupted"}}})
 			interruptMu.Lock()
 			if activeCancel != nil {
 				activeCancel()
@@ -666,5 +678,86 @@ func TestAPIMergerToolCallAndJSONFallback(t *testing.T) {
 	m4 := NewAPIMerger(tc4, jc, cfg)
 	if _, err := m4.Merge(context.Background(), MergeRequest{SessionID: "buf-4", CurrentDraft: "A", NewSpeech: "B"}); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected deadline exceeded, got %v", err)
+	}
+}
+
+func TestCodexMergerAdaptiveSlowLatencyRotation(t *testing.T) {
+	t.Setenv("MYPELESS_FAKE_CODEX_BUFFER_MODE", "slow_large")
+	pool := codexrpc.NewCodexPool(codexrpc.CodexConfig{
+		BinaryPath:   os.Args[0],
+		Args:         []string{"-test.run=^TestHelperFakeCodexBufferServer$"},
+		StartTimeout: 3 * time.Second,
+		IdleTimeout:  30 * time.Second,
+	})
+	defer pool.Close()
+
+	var clockMu sync.Mutex
+	now := time.Unix(1700000000, 0)
+	var stepDuration time.Duration
+	clockCalls := 0
+	// CodexMerger calls now() in ensureThread, turnStarted, and post-turn.
+	// Advance clock by stepDuration right after turnStarted so turn duration == stepDuration.
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		clockCalls++
+		if stepDuration > 0 && clockCalls%3 == 0 {
+			now = now.Add(stepDuration)
+		}
+		return now
+	}
+
+	merger := NewCodexMerger(pool, WithCodexClock(clock))
+	defer merger.Close()
+
+	setStep := func(d time.Duration) {
+		clockMu.Lock()
+		clockCalls = 0
+		stepDuration = d
+		clockMu.Unlock()
+	}
+
+	// Turn 1: slow (9s) at 70k tokens -> streak=1, must NOT rotate yet.
+	setStep(9 * time.Second)
+	if _, err := merger.Merge(context.Background(), MergeRequest{SessionID: "buf-slow", BaseRev: 1, CurrentDraft: "A", SameDraft: true, NewSpeech: "1"}); err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+	tid1 := merger.ThreadID()
+
+	// Turn 2: fast (1s) -> reuses tid1 and resets streak to 0.
+	setStep(1 * time.Second)
+	if _, err := merger.Merge(context.Background(), MergeRequest{SessionID: "buf-slow", BaseRev: 2, CurrentDraft: "A", SameDraft: true, NewSpeech: "2"}); err != nil {
+		t.Fatalf("turn 2 failed: %v", err)
+	}
+	if merger.ThreadID() != tid1 {
+		t.Fatalf("single slow turn unexpectedly rotated thread: %q -> %q", tid1, merger.ThreadID())
+	}
+
+	// Turn 3: slow (9s) -> streak=1, still reuses tid1.
+	setStep(9 * time.Second)
+	if _, err := merger.Merge(context.Background(), MergeRequest{SessionID: "buf-slow", BaseRev: 3, CurrentDraft: "A", SameDraft: true, NewSpeech: "3"}); err != nil {
+		t.Fatalf("turn 3 failed: %v", err)
+	}
+	if merger.ThreadID() != tid1 {
+		t.Fatalf("expected tid1 reused after fast recovery, got %q", merger.ThreadID())
+	}
+
+	// Turn 4: second consecutive slow turn (8s) -> completes on tid1, streak=2.
+	setStep(8 * time.Second)
+	if _, err := merger.Merge(context.Background(), MergeRequest{SessionID: "buf-slow", BaseRev: 4, CurrentDraft: "A", SameDraft: true, NewSpeech: "4"}); err != nil {
+		t.Fatalf("turn 4 failed: %v", err)
+	}
+	if merger.ThreadID() != tid1 {
+		t.Fatalf("turn 4 should still run on tid1 before next-turn rotation, got %q", merger.ThreadID())
+	}
+
+	// Turn 5: rotates to a new thread due to slow_latency!
+	setStep(1 * time.Second)
+	res5, err := merger.Merge(context.Background(), MergeRequest{SessionID: "buf-slow", BaseRev: 5, CurrentDraft: "A", SameDraft: true, NewSpeech: "5"})
+	if err != nil {
+		t.Fatalf("turn 5 failed: %v", err)
+	}
+	if merger.ThreadID() == tid1 || res5.Summary != "含草稿合并" {
+		t.Fatalf("expected slow_latency rotation on turn 5 with seed envelope, tid1=%q tid5=%q summary=%q", tid1, merger.ThreadID(), res5.Summary)
 	}
 }

@@ -9,9 +9,10 @@ import (
 // ToolExecutor dispatches dynamic tool calls (subtitle_patch, subtitle_status,
 // subtitle_read) directly against a SubtitleDocument.
 type ToolExecutor struct {
-	doc         *SubtitleDocument
-	epoch       uint64
-	batchSegIDs []string
+	doc                *SubtitleDocument
+	epoch              uint64
+	batchSegIDs        []string
+	allowFullASRReplay bool
 }
 
 // NewToolExecutor creates a ToolExecutor scoped to doc.
@@ -27,6 +28,11 @@ func (e *ToolExecutor) WithBatch(epoch uint64, segIDs []string) {
 	e.batchSegIDs = segIDs
 }
 
+// WithReplayAllowed controls whether subtitle_patch may honor request_full_asr=true.
+func (e *ToolExecutor) WithReplayAllowed(allow bool) {
+	e.allowFullASRReplay = allow
+}
+
 type statusArgs struct {
 	Phase       string `json:"phase"`
 	TargetSegID string `json:"target_seg_id"`
@@ -38,13 +44,39 @@ func (e *ToolExecutor) Execute(_ context.Context, tool string, rawArgs json.RawM
 	switch tool {
 	case "subtitle_patch":
 		var args struct {
-			Ops []PatchOp `json:"ops"`
+			Ops            []PatchOp `json:"ops"`
+			RequestFullASR bool      `json:"request_full_asr,omitempty"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return marshalToolJSON(map[string]any{
 				"ok":    false,
 				"error": "invalid_arguments: " + err.Error(),
 			}), false
+		}
+		if args.RequestFullASR {
+			if e.allowFullASRReplay {
+				if e.epoch != 0 && e.epoch != e.doc.Epoch() {
+					return marshalToolJSON(PatchResponse{
+						OK:         false,
+						Error:      ErrCodeEpochMismatch,
+						Epoch:      e.doc.Epoch(),
+						DocVersion: e.doc.DocVersion(),
+					}), false
+				}
+				return marshalToolJSON(PatchResponse{
+					OK:             true,
+					RequestFullASR: true,
+					Epoch:          e.doc.Epoch(),
+					DocVersion:     e.doc.DocVersion(),
+					Results:        []PatchResult{},
+				}), true
+			}
+			if len(args.Ops) == 0 {
+				return marshalToolJSON(map[string]any{
+					"ok":    false,
+					"error": "full_asr_replay_not_allowed",
+				}), false
+			}
 		}
 		resp := e.doc.ApplyPatch(PatchRequest{
 			Epoch:       e.epoch,

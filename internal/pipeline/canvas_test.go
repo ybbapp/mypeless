@@ -781,17 +781,31 @@ func TestLiveCanvasFallbackPolishFailureMarksFailedAndDeliversText(t *testing.T)
 }
 
 func TestLiveCanvasReleaseRouting_NonSelfEditDirectPolishVsSelfEditCanvas(t *testing.T) {
-	t.Run("non-self-edit long utterance skips Canvas final and routes straight to pure-text polish", func(t *testing.T) {
+	t.Run("non-self-edit long utterance stays on same active Live Canvas session instead of aborting to direct polish", func(t *testing.T) {
+		var factoryCalls atomic.Int32
 		var finalCanvasTurns atomic.Int32
 		var polishCalls atomic.Int32
-		var seenPolishText string
 
+		formatted := "把现在这个自建逻辑改成备选方案。\n\n恢复之前直接使用官方 SDK 的版本。"
 		factory := func(context.Context, canvas.SessionInit) (canvas.DriverSession, error) {
+			factoryCalls.Add(1)
 			return &fakeCanvasDriverSession{
 				name: "codex",
 				runTurn: func(ctx context.Context, turn canvas.DeltaTurn, tool canvas.ToolCallHandler) (canvas.TurnMeta, error) {
 					if turn.Final {
 						finalCanvasTurns.Add(1)
+						ops := []canvas.PatchOp{{
+							Op:          "replace",
+							SegID:       turn.Segments[0].ID,
+							DisplayText: &formatted,
+							Kind:        "polish",
+						}}
+						for _, seg := range turn.Segments[1:] {
+							ops = append(ops, canvas.PatchOp{Op: "delete", SegID: seg.ID})
+						}
+						args, _ := json.Marshal(map[string]any{"ops": ops})
+						tool(ctx, "subtitle_patch", args)
+						return canvas.TurnMeta{Driver: "codex"}, nil
 					}
 					revised := "实时字幕：" + turn.Segments[0].RawText
 					args, _ := json.Marshal(map[string]any{"ops": []canvas.PatchOp{{
@@ -805,12 +819,10 @@ func TestLiveCanvasReleaseRouting_NonSelfEditDirectPolishVsSelfEditCanvas(t *tes
 				},
 			}, nil
 		}
-		formatted := "把现在这个自建逻辑改成备选方案。\n\n恢复之前直接使用官方 SDK 的版本。"
 		client := &fakePolishClient{
 			polish: func(_ context.Context, req domain.PolishRequest) (string, error) {
 				polishCalls.Add(1)
-				seenPolishText = req.Text
-				return formatted, nil
+				return "SHOULD_NOT_BYPASS_ACTIVE_CANVAS:" + req.Text, nil
 			},
 		}
 		native := &fakeNative{activeApp: domain.ActiveAppContext{AppName: "Herdr", BundleID: "dev.herdr.app"}}
@@ -818,7 +830,7 @@ func TestLiveCanvasReleaseRouting_NonSelfEditDirectPolishVsSelfEditCanvas(t *tes
 			s.LLM = domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost:1234/v1", Model: "gpt-fast"}
 		})
 
-		// Real-world engineering dictation containing "改成" in normal requirement context (NOT a spoken self-edit!).
+		// Real-world engineering dictation (>65 runes) must finalize inside the SAME active Live Canvas agent.
 		raw := "把现在这个自建逻辑改成备选方案，可能不会上线，但可以保留用于简单对比。现在需要找回之前那一版，直接使用官方 SDK。"
 		if err := ctrl.StartRecording(t.Context(), domain.HotkeyPTT); err != nil {
 			t.Fatal(err)
@@ -830,11 +842,14 @@ func TestLiveCanvasReleaseRouting_NonSelfEditDirectPolishVsSelfEditCanvas(t *tes
 		}
 		awaitPhase(t, sub, domain.CapsuleSuccess)
 
-		if finalCanvasTurns.Load() != 0 {
-			t.Fatalf("expected Canvas final turn skipped for non-self-edit, got %d", finalCanvasTurns.Load())
+		if factoryCalls.Load() != 1 {
+			t.Fatalf("expected 1 active Canvas session reused across live and final turns, got %d", factoryCalls.Load())
 		}
-		if polishCalls.Load() != 1 || seenPolishText != raw {
-			t.Fatalf("expected direct pure-text polish with raw text, calls=%d text=%q", polishCalls.Load(), seenPolishText)
+		if finalCanvasTurns.Load() != 1 {
+			t.Fatalf("expected Canvas final turn to run on active session, got %d", finalCanvasTurns.Load())
+		}
+		if polishCalls.Load() != 0 {
+			t.Fatalf("expected 0 standalone direct polish calls when active Canvas succeeds, got %d", polishCalls.Load())
 		}
 		if len(native.injections) != 1 || native.injections[0].Text != formatted {
 			t.Fatalf("unexpected injected text: %+v", native.injections)

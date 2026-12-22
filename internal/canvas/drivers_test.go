@@ -139,6 +139,21 @@ func TestHelperFakeCodexServer(t *testing.T) {
 			}
 
 			switch mode {
+			case "request_full_asr":
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      9001,
+					"method":  "item/tool/call",
+					"params": map[string]any{
+						"threadId": tid,
+						"tool":     "subtitle_patch",
+						"arguments": map[string]any{
+							"ops":              []any{},
+							"request_full_asr": true,
+						},
+					},
+				})
+				_, _ = reader.ReadBytes('\n')
 			case "early_exit_merge":
 				emitPatch(9001, []map[string]any{
 					{
@@ -791,4 +806,96 @@ func TestAPIDriverRevisionConflictRetryAndUnsupported(t *testing.T) {
 	if !sess2.ToolsUnsupported() {
 		t.Fatalf("expected ToolsUnsupported() == true")
 	}
+}
+
+func TestDriversSubtitlePatchRequestFullASR(t *testing.T) {
+	// Schema exposes optional request_full_asr boolean without breaking existing ops-only contract.
+	tools := DefaultTools()
+	if !strings.Contains(string(tools[0].InputSchema), `"request_full_asr"`) {
+		t.Fatalf("expected request_full_asr in subtitle_patch schema: %s", string(tools[0].InputSchema))
+	}
+
+	t.Run("codex_driver_propagates_request_full_asr_and_early_exits", func(t *testing.T) {
+		pool := newFakeCodexPool(t, "request_full_asr")
+		defer pool.Close()
+
+		sess, err := OpenCodexSession(t.Context(), pool, SessionInit{
+			SessionID:             "codex-replay",
+			BaseInstructions:      BaseInstructions(),
+			DeveloperInstructions: DeveloperInstructions(PromptInput{}),
+			Tools:                 DefaultTools(),
+		})
+		if err != nil {
+			t.Fatalf("OpenCodexSession failed: %v", err)
+		}
+		defer sess.Close()
+
+		doc := NewSubtitleDocument("codex-replay", nil)
+		s1 := doc.AddDraft("流式错乱内容", false)
+		exec := NewToolExecutor(doc, "codex")
+		exec.WithBatch(doc.Epoch(), []string{s1.ID})
+		exec.WithReplayAllowed(true)
+
+		meta, err := sess.RunTurn(t.Context(), DeltaTurn{
+			Epoch:              doc.Epoch(),
+			DocVersion:         doc.DocVersion(),
+			Final:              true,
+			AllowFullASRReplay: true,
+			Segments:           []domain.SubtitleSegment{s1},
+		}, exec.Execute)
+		if err != nil {
+			t.Fatalf("RunTurn failed: %v", err)
+		}
+		if !meta.RequestFullASR || !meta.EarlyExit {
+			t.Fatalf("expected RequestFullASR=true and EarlyExit=true, got %+v", meta)
+		}
+	})
+
+	t.Run("api_driver_propagates_request_full_asr_and_early_exits", func(t *testing.T) {
+		doc := NewSubtitleDocument("api-replay", nil)
+		s1 := doc.AddDraft("流式错乱内容", false)
+		exec := NewToolExecutor(doc, "api")
+		exec.WithBatch(doc.Epoch(), []string{s1.ID})
+		exec.WithReplayAllowed(true)
+
+		caller := &fakeToolCaller{
+			fn: func(_ context.Context, _ domain.LLMConfig, req llm.ToolChatRequest) (llm.ToolChatResponse, error) {
+				last := req.Messages[len(req.Messages)-1]
+				if !strings.Contains(last.Content, `allow_full_asr_replay="true"`) {
+					t.Errorf("expected allow_full_asr_replay in API turn prompt: %s", last.Content)
+				}
+				return llm.ToolChatResponse{
+					Message: llm.ToolMessage{
+						Role: "assistant",
+						ToolCalls: []llm.ToolCall{{
+							ID:   "call-replay",
+							Type: "function",
+							Function: llm.ToolFunctionCall{
+								Name:      "subtitle_patch",
+								Arguments: `{"ops":[],"request_full_asr":true}`,
+							},
+						}},
+					},
+				}, nil
+			},
+		}
+
+		sess := NewAPISession(caller, domain.LLMConfig{Provider: "openai", BaseURL: "http://localhost:1234/v1", Model: "m"}, SessionInit{
+			BaseInstructions: BaseInstructions(),
+			Tools:            DefaultTools(),
+		})
+		meta, err := sess.RunTurn(t.Context(), DeltaTurn{
+			Epoch:              doc.Epoch(),
+			DocVersion:         doc.DocVersion(),
+			Final:              true,
+			AllowFullASRReplay: true,
+			Segments:           []domain.SubtitleSegment{s1},
+		}, exec.Execute)
+		if err != nil {
+			t.Fatalf("API RunTurn failed: %v", err)
+		}
+		if !meta.RequestFullASR || !meta.EarlyExit || caller.calls.Load() != 1 {
+			t.Fatalf("expected RequestFullASR=true, EarlyExit=true, 1 call; got meta=%+v calls=%d", meta, caller.calls.Load())
+		}
+	})
 }

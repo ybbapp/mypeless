@@ -90,6 +90,7 @@ func (s *APISession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolCal
 
 	var totalIn, totalCached, totalCacheWrite, totalOut int64
 	earlyExit := false
+	requestFullASR := false
 	temp := 0.0
 
 	for step := 0; step < s.maxSteps; step++ {
@@ -152,6 +153,9 @@ func (s *APISession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolCal
 				parsed, appliedCount, ok := recordAppliedSegs(toolResp, appliedSet)
 				if hasRetryablePatchError(toolResp) {
 					needsRetry = true
+				} else if ok && parsed.OK && parsed.RequestFullASR {
+					requestFullASR = true
+					cleanPatch = true
 				} else if ok && parsed.OK && appliedCount > 0 {
 					cleanPatch = true
 				}
@@ -188,6 +192,7 @@ func (s *APISession) RunTurn(ctx context.Context, turn DeltaTurn, onTool ToolCal
 		OutputTokens:     totalOut,
 		DurationMS:       time.Since(startedAt).Milliseconds(),
 		PatchedSegIDs:    patched,
+		RequestFullASR:   requestFullASR,
 	}, nil
 }
 

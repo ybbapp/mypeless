@@ -67,11 +67,12 @@ type PatchResult struct {
 
 // PatchResponse is returned by SubtitleDocument.ApplyPatch and subtitle_patch.
 type PatchResponse struct {
-	OK         bool          `json:"ok"`
-	Error      string        `json:"error,omitempty"`
-	Epoch      uint64        `json:"epoch"`
-	DocVersion uint64        `json:"doc_version"`
-	Results    []PatchResult `json:"results"`
+	OK             bool          `json:"ok"`
+	Error          string        `json:"error,omitempty"`
+	RequestFullASR bool          `json:"request_full_asr,omitempty"`
+	Epoch          uint64        `json:"epoch"`
+	DocVersion     uint64        `json:"doc_version"`
+	Results        []PatchResult `json:"results"`
 }
 
 // ReadRequest configures subtitle_read.
@@ -385,6 +386,45 @@ func (d *SubtitleDocument) SealDraft(segID string, provisional bool) (domain.Sub
 
 	d.emitSnapshot()
 	return out, nil
+}
+
+// ReplaceWithDraft replaces the current epoch's segments with a single sealed
+// draft (used after a full-audio ASR replay so the active warm session edits
+// the clean transcript without invalidating the current document epoch).
+func (d *SubtitleDocument) ReplaceWithDraft(text string) domain.SubtitleSegment {
+	d.mu.Lock()
+	d.nextID++
+	id := fmt.Sprintf("s%d", d.nextID)
+	nowMS := d.nowMS()
+	d.docVersion++
+	d.opSeq++
+	d.hasSelfEdit = false
+	d.recentDiffs = nil
+	seg := domain.SubtitleSegment{
+		ID:          id,
+		RawText:     text,
+		DisplayText: text,
+		State:       domain.SegmentDraft,
+		Revision:    1,
+		UpdatedAtMS: nowMS,
+	}
+	seg.Terms = d.mergeTerms(nil, text, d.vocab.Match(text))
+	seg.Spans = BuildSpans(seg, d.vocab, nil)
+	d.entries = map[string]*docEntry{id: {seg: seg}}
+	d.order = []string{id}
+	d.appendDiffLocked(domain.CanvasDiffEvent{
+		OpSeq:       d.opSeq,
+		Epoch:       d.epoch,
+		SegID:       id,
+		Op:          "seal",
+		NewText:     text,
+		TimestampMS: nowMS,
+	})
+	out := cloneSegment(seg)
+	d.mu.Unlock()
+
+	d.emitSnapshot()
+	return out
 }
 
 // AddDraft appends a new segment already sealed in SegmentDraft state.

@@ -24,14 +24,15 @@ type SessionInit struct {
 
 // DeltaTurn represents one coalesced batch of sealed segments dispatched to a driver.
 type DeltaTurn struct {
-	SceneID        string
-	outputText     func() string
-	Context        string
-	RecentSegments []domain.SubtitleSegment
-	Epoch          uint64
-	DocVersion     uint64
-	Final          bool
-	Segments       []domain.SubtitleSegment
+	SceneID            string
+	outputText         func() string
+	Context            string
+	RecentSegments     []domain.SubtitleSegment
+	Epoch              uint64
+	DocVersion         uint64
+	Final              bool
+	AllowFullASRReplay bool
+	Segments           []domain.SubtitleSegment
 }
 
 // ToolCallHandler executes a tool callback from a driver against the local document.
@@ -51,6 +52,7 @@ type TurnMeta struct {
 	ReasoningTokens  int64
 	DurationMS       int64
 	PatchedSegIDs    []string
+	RequestFullASR   bool
 }
 
 // DriverSession represents a single stateful session with either Codex or API.
@@ -150,11 +152,14 @@ type Orchestrator struct {
 	inFlight              bool
 	liveDone              chan struct{}
 	finalApplied          bool
+	allowFullASRReplay    bool
+	requestFullASR        bool
 	finalMode             bool
 	collectingFinal       bool
 	turnsRun              int
 	cumulativeInputTokens int64
 	lastInputTokens       int
+	consecutiveSlowTurns  int
 	lastCacheHitPct       int
 	previousUsage         bool
 	lastTurnAt            time.Time
@@ -223,9 +228,18 @@ func (o *Orchestrator) Enqueue(segID string) {
 // BeginFinal holds dispatch while the feed seals the last words. Flush then
 // schedules the complete draft, even if all live batches have already drained.
 func (o *Orchestrator) BeginFinal() {
+	o.BeginFinalWithOptions(false)
+}
+
+// BeginFinalWithOptions behaves like BeginFinal and additionally controls
+// whether the active session agent may request one full-audio ASR replay on
+// the upcoming final turn.
+func (o *Orchestrator) BeginFinalWithOptions(allowFullASRReplay bool) {
 	o.mu.Lock()
 	o.collectingFinal = true
 	o.finalApplied = false
+	o.requestFullASR = false
+	o.allowFullASRReplay = allowFullASRReplay
 	if o.liveDone != nil && o.turnCancel != nil {
 		o.turnCancel()
 	}
@@ -238,6 +252,14 @@ func (o *Orchestrator) FinalApplied() bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return o.finalApplied
+}
+
+// RequestFullASR reports whether the active session agent requested a full-audio
+// ASR replay during the most recent final turn.
+func (o *Orchestrator) RequestFullASR() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.requestFullASR
 }
 
 // Flush marks the current queued batch as final and waits up to timeout for
@@ -316,6 +338,8 @@ func (o *Orchestrator) Interrupt() error {
 	o.pending = nil
 	clear(o.pendingSet)
 	o.collectingFinal = false
+	o.allowFullASRReplay = false
+	o.requestFullASR = false
 	o.idle.Broadcast()
 	o.finalMode = false
 	status := o.statusSnapshotLocked(false, "", "")
@@ -360,6 +384,8 @@ func (o *Orchestrator) interruptAndDrop(reason string) error {
 	o.pending = nil
 	clear(o.pendingSet)
 	o.collectingFinal = false
+	o.allowFullASRReplay = false
+	o.requestFullASR = false
 	o.finalMode = false
 	if sess != nil {
 		o.resetSessionStateLocked()
@@ -427,6 +453,8 @@ func (o *Orchestrator) ResetSession() {
 	o.pending = nil
 	clear(o.pendingSet)
 	o.collectingFinal = false
+	o.allowFullASRReplay = false
+	o.requestFullASR = false
 	o.idle.Broadcast()
 	o.finalMode = false
 	prevDriver := o.sessionDriver
@@ -462,6 +490,7 @@ func (o *Orchestrator) resetSessionStateLocked() {
 	o.turnsRun = 0
 	o.cumulativeInputTokens = 0
 	o.lastInputTokens = 0
+	o.consecutiveSlowTurns = 0
 	o.previousUsage = false
 	o.lastCacheHitPct = -1
 	o.lastTurnAt = time.Time{}
@@ -498,6 +527,9 @@ func (o *Orchestrator) rotationReasonLocked(now time.Time) string {
 	}
 	if o.lastInputTokens >= codexrpc.MaxSessionInputTokens {
 		return "token_limit"
+	}
+	if o.consecutiveSlowTurns >= codexrpc.SlowLatencyConsecutiveTurns && int64(o.lastInputTokens) >= codexrpc.SlowLatencyInputTokens {
+		return "slow_latency"
 	}
 	return ""
 }
@@ -690,6 +722,7 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 	o.nextRotationReason = ""
 	o.lastTurnAt = o.now()
 	prompt := o.promptInput
+	allowReplay := isFinal && o.allowFullASRReplay
 	o.mu.Unlock()
 
 	if rotate && sess != nil {
@@ -756,9 +789,11 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 
 	exec := NewToolExecutor(o.doc, driver)
 	exec.WithBatch(epoch, activeBatchIDs)
+	exec.WithReplayAllowed(allowReplay)
 	var patchMu sync.Mutex
 	execApplied := make(map[string]bool, len(activeBatchIDs))
 	execCleanPatch := false
+	execRequestFullASR := false
 	guardedExec := func(c context.Context, tool string, args json.RawMessage) (json.RawMessage, bool) {
 		if turnCtx.Err() != nil || c.Err() != nil {
 			return json.RawMessage(`{"ok":false,"error":"turn_expired"}`), false
@@ -767,7 +802,9 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 		if tool == "subtitle_patch" {
 			patchMu.Lock()
 			parsed, appliedCount, valid := recordAppliedSegs(resp, execApplied)
-			if valid && parsed.OK && appliedCount > 0 && !hasRetryablePatchError(resp) {
+			if valid && parsed.OK && parsed.RequestFullASR {
+				execRequestFullASR = true
+			} else if valid && parsed.OK && appliedCount > 0 && !hasRetryablePatchError(resp) {
 				execCleanPatch = true
 			}
 			patchMu.Unlock()
@@ -798,12 +835,14 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 		SceneID:        prompt.SceneID,
 		outputText:     outputText,
 		RecentSegments: seed,
-		Epoch:          epoch,
-		DocVersion:     docVer,
-		Final:          isFinal,
-		Segments:       segs,
+		Epoch:              epoch,
+		DocVersion:         docVer,
+		Final:              isFinal,
+		AllowFullASRReplay: allowReplay,
+		Segments:           segs,
 	}
 
+	turnStarted := o.now()
 	type turnOutcome struct {
 		meta TurnMeta
 		err  error
@@ -869,6 +908,17 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 					o.lastCacheHitPct = -1
 				}
 			}
+			turnDur := time.Duration(meta.DurationMS) * time.Millisecond
+			if turnDur <= 0 {
+				turnDur = o.now().Sub(turnStarted)
+			}
+			o.consecutiveSlowTurns = codexrpc.TrackSlowTurn(
+				o.consecutiveSlowTurns,
+				int64(o.lastInputTokens),
+				turnDur,
+				codexrpc.SlowLatencyInputTokens,
+				codexrpc.SlowLatencyTurnThreshold,
+			)
 		}
 	}
 	if shouldDropSession && stillCurrent {
@@ -877,17 +927,21 @@ func (o *Orchestrator) executeTurn(batchIDs []string, isFinal bool) {
 		o.nextRotationReason = "error_recovery"
 	}
 	if isFinal {
+		o.allowFullASRReplay = false
 		patchMu.Lock()
 		applied := make(map[string]bool, len(meta.PatchedSegIDs)+len(execApplied))
 		for id := range execApplied {
 			applied[id] = true
 		}
 		cleanPatch := execCleanPatch
+		reqReplay := execRequestFullASR
 		patchMu.Unlock()
 		for _, id := range meta.PatchedSegIDs {
 			applied[id] = true
 		}
-		o.finalApplied = err == nil && (allBatchSegsApplied(o.inFlightIDs, applied) || (cleanPatch && len(applied) > 0))
+		wantReplay := err == nil && allowReplay && (reqReplay || meta.RequestFullASR)
+		o.requestFullASR = wantReplay
+		o.finalApplied = !wantReplay && err == nil && (allBatchSegsApplied(o.inFlightIDs, applied) || (cleanPatch && len(applied) > 0))
 	}
 	if isFinal || !errors.Is(err, context.Canceled) {
 		o.lastErr = err
