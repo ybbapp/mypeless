@@ -208,6 +208,8 @@ var fields = []field{
 	readOnly("onboardingComplete", "boolean", func(s *settings) any { return s.OnboardingComplete }),
 	readOnly("disablePhoneRemote", "boolean", func(s *settings) any { return s.DisablePhoneRemote }),
 	readOnly("phoneTrackpad.dragMode", "string", func(s *settings) any { return string(s.PhoneTrackpad.Normalized().DragMode) }),
+	readOnly("touchBar.disabled", "boolean", func(s *settings) any { return s.TouchBar.Disabled }),
+	readOnly("clipboardSync.mode", "string", func(s *settings) any { return string(s.ClipboardSync.Normalized().Mode) }),
 	readOnly("profileMaintenance.enabled", "boolean", func(s *settings) any { return s.ProfileMaintenance.Enabled }),
 	readOnly("agentCli.provider", "string", func(s *settings) any {
 		switch s.AgentCLI.Provider {

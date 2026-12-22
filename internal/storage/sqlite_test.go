@@ -572,3 +572,131 @@ func TestPhoneTrackpadSettingsNormalizationAndPersistence(t *testing.T) {
 		}
 	}
 }
+
+func TestTouchBarAndClipboardSyncSettingsPersistenceAndSync(t *testing.T) {
+	ctx := context.Background()
+	store, err := NewSQLiteStore(":memory:")
+	if err != nil {
+		t.Fatalf("NewSQLiteStore: %v", err)
+	}
+	defer store.Close()
+
+	// Defaults: Touch Bar enabled (Disabled=false), ClipboardSync mode=smart.
+	got, err := store.LoadSettings(ctx)
+	if err != nil {
+		t.Fatalf("LoadSettings: %v", err)
+	}
+	if got.TouchBar.Disabled {
+		t.Fatalf("default TouchBar.Disabled = true, want false")
+	}
+	if got.ClipboardSync.Mode != domain.ClipboardSyncSmart {
+		t.Fatalf("default ClipboardSync.Mode = %q, want %q", got.ClipboardSync.Mode, domain.ClipboardSyncSmart)
+	}
+
+	// Round-trip all ClipboardSync modes and TouchBar settings.
+	for _, mode := range []domain.ClipboardSyncMode{
+		domain.ClipboardSyncAuto,
+		domain.ClipboardSyncManual,
+		domain.ClipboardSyncOff,
+		domain.ClipboardSyncSmart,
+	} {
+		got.TouchBar = domain.TouchBarSettings{
+			Disabled: mode == domain.ClipboardSyncOff,
+			CustomProfiles: []domain.TouchBarProfile{{
+				ID:        "custom-notes",
+				Name:      "Notes",
+				MatchApps: []string{"com.apple.notes"},
+				Items: []domain.TouchBarItem{{
+					ID:        "notes.new",
+					Label:     "New Note",
+					Kind:      domain.TouchBarKindKey,
+					Key:       "n",
+					Modifiers: []domain.RemoteModifier{domain.RemoteCmd},
+				}},
+			}},
+		}
+		got.ClipboardSync = domain.ClipboardSyncSettings{Mode: mode}
+		if err := store.SaveSettings(ctx, got); err != nil {
+			t.Fatalf("SaveSettings(%s): %v", mode, err)
+		}
+		loaded, err := store.LoadSettings(ctx)
+		if err != nil {
+			t.Fatalf("LoadSettings(%s): %v", mode, err)
+		}
+		if loaded.ClipboardSync.Mode != mode {
+			t.Fatalf("LoadSettings(%s) ClipboardSync.Mode = %q, want %q", mode, loaded.ClipboardSync.Mode, mode)
+		}
+		if loaded.TouchBar.Disabled != (mode == domain.ClipboardSyncOff) || len(loaded.TouchBar.CustomProfiles) != 1 {
+			t.Fatalf("LoadSettings(%s) TouchBar = %+v", mode, loaded.TouchBar)
+		}
+	}
+
+	// Legacy or invalid stored JSON normalizes ClipboardSync to smart and TouchBar to enabled.
+	for _, rawJSON := range []string{
+		`{"language":"zh"}`,
+		`{"language":"zh","clipboardSync":{"mode":"bogus"}}`,
+	} {
+		if _, err := store.db.ExecContext(ctx, `UPDATE settings SET data = ? WHERE id = 1`, rawJSON); err != nil {
+			t.Fatalf("update raw settings: %v", err)
+		}
+		loaded, err := store.LoadSettings(ctx)
+		if err != nil {
+			t.Fatalf("LoadSettings(%s): %v", rawJSON, err)
+		}
+		if loaded.TouchBar.Disabled {
+			t.Fatalf("LoadSettings(%s) TouchBar.Disabled = true, want false", rawJSON)
+		}
+		if loaded.ClipboardSync.Mode != domain.ClipboardSyncSmart {
+			t.Fatalf("LoadSettings(%s) ClipboardSync.Mode = %q, want smart", rawJSON, loaded.ClipboardSync.Mode)
+		}
+	}
+
+	// iCloud sync Receive applies touchBar and clipboardSync events with normalization.
+	if err := store.Join(ctx, newID()); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	peer := newID()
+	if applied, err := store.Receive(ctx, peer, 1, "MacBook", Event{
+		Kind:    "setting",
+		Key:     "touchBar",
+		Counter: 1,
+		Device:  peer,
+		Data:    []byte(`{"disabled":true}`),
+	}, false); err != nil || !applied {
+		t.Fatalf("Receive touchBar: applied=%v err=%v", applied, err)
+	}
+	if applied, err := store.Receive(ctx, peer, 2, "MacBook", Event{
+		Kind:    "setting",
+		Key:     "clipboardSync",
+		Counter: 2,
+		Device:  peer,
+		Data:    []byte(`{"mode":"manual"}`),
+	}, false); err != nil || !applied {
+		t.Fatalf("Receive clipboardSync: applied=%v err=%v", applied, err)
+	}
+	synced, err := store.LoadSettings(ctx)
+	if err != nil {
+		t.Fatalf("LoadSettings after Receive: %v", err)
+	}
+	if !synced.TouchBar.Disabled || synced.ClipboardSync.Mode != domain.ClipboardSyncManual {
+		t.Fatalf("after Receive: touchBar=%+v clipboardSync=%+v", synced.TouchBar, synced.ClipboardSync)
+	}
+
+	// Invalid clipboardSync mode received via sync normalizes to smart.
+	if applied, err := store.Receive(ctx, peer, 3, "MacBook", Event{
+		Kind:    "setting",
+		Key:     "clipboardSync",
+		Counter: 3,
+		Device:  peer,
+		Data:    []byte(`{"mode":"unknown"}`),
+	}, false); err != nil || !applied {
+		t.Fatalf("Receive invalid clipboardSync: applied=%v err=%v", applied, err)
+	}
+	synced, err = store.LoadSettings(ctx)
+	if err != nil {
+		t.Fatalf("LoadSettings after invalid Receive: %v", err)
+	}
+	if synced.ClipboardSync.Mode != domain.ClipboardSyncSmart {
+		t.Fatalf("after invalid Receive: clipboardSync=%+v, want smart", synced.ClipboardSync)
+	}
+}

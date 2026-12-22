@@ -1690,6 +1690,93 @@ func (s *appState) setPhoneTrackpadDrag(threeFinger, doubleTap bool, revert func
 	})
 }
 
+func (s *appState) setTouchBarEnabled(enabled bool, revert func()) {
+	next := s.snap.Peek().Settings
+	if next.TouchBar.Disabled == !enabled {
+		return
+	}
+	next.TouchBar.Disabled = !enabled
+	if !s.settingsDirty.Peek() {
+		s.updateSettingsWithError(next, nil, revert)
+		return
+	}
+	// Preserve any unsaved settingsDraft edits and dirty flag while persisting TouchBar immediately.
+	if s.ctrl == nil {
+		s.snap.Update(func(sn domain.AppSnapshot) domain.AppSnapshot {
+			sn.Settings.TouchBar.Disabled = !enabled
+			return sn
+		})
+		s.settingsDraft.Update(func(draft domain.Settings) domain.Settings {
+			draft.TouchBar.Disabled = !enabled
+			return draft
+		})
+		return
+	}
+	s.runAsync(func() {
+		err := s.ctrl.UpdateSettings(s.ctx, next)
+		if err != nil {
+			log.Printf("update touch bar setting: %v", err)
+		}
+		s.post(func() {
+			if err != nil {
+				s.toastError(s.saveFailedMessage(err))
+				if revert != nil {
+					revert()
+				}
+				return
+			}
+			s.settingsDraft.Update(func(draft domain.Settings) domain.Settings {
+				draft.TouchBar.Disabled = !enabled
+				return draft
+			})
+		})
+	})
+}
+
+func (s *appState) setClipboardSyncMode(mode domain.ClipboardSyncMode, revert func()) {
+	cfg := domain.ClipboardSyncSettings{Mode: mode}.Normalized()
+	next := s.snap.Peek().Settings
+	if next.ClipboardSync.Normalized() == cfg {
+		return
+	}
+	next.ClipboardSync = cfg
+	if !s.settingsDirty.Peek() {
+		s.updateSettingsWithError(next, nil, revert)
+		return
+	}
+	// Preserve any unsaved settingsDraft edits and dirty flag while persisting ClipboardSync immediately.
+	if s.ctrl == nil {
+		s.snap.Update(func(sn domain.AppSnapshot) domain.AppSnapshot {
+			sn.Settings.ClipboardSync = cfg
+			return sn
+		})
+		s.settingsDraft.Update(func(draft domain.Settings) domain.Settings {
+			draft.ClipboardSync = cfg
+			return draft
+		})
+		return
+	}
+	s.runAsync(func() {
+		err := s.ctrl.UpdateSettings(s.ctx, next)
+		if err != nil {
+			log.Printf("update clipboard sync setting: %v", err)
+		}
+		s.post(func() {
+			if err != nil {
+				s.toastError(s.saveFailedMessage(err))
+				if revert != nil {
+					revert()
+				}
+				return
+			}
+			s.settingsDraft.Update(func(draft domain.Settings) domain.Settings {
+				draft.ClipboardSync = cfg
+				return draft
+			})
+		})
+	})
+}
+
 func (s *appState) toggleRecording() {
 	if s.ctrl == nil {
 		return

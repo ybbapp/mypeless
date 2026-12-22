@@ -372,6 +372,31 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool,
 			doubleTapDrag.Set(want)
 		}
 	})
+	touchBarEnabled := mygoui.NewSignal(!s.snap.Peek().Settings.TouchBar.Disabled)
+	mygoui.Watch(func() bool {
+		return !s.snap.Get().Settings.TouchBar.Disabled
+	}, func(enabled, _ bool) {
+		if touchBarEnabled.Peek() != enabled {
+			touchBarEnabled.Set(enabled)
+		}
+	})
+	clipboardSyncIdx := mygoui.NewSignal(clipboardSyncModeIndex(s.snap.Peek().Settings.ClipboardSync.Normalized().Mode))
+	mygoui.Watch(func() domain.ClipboardSyncMode {
+		return s.snap.Get().Settings.ClipboardSync.Normalized().Mode
+	}, func(mode, _ domain.ClipboardSyncMode) {
+		if want := clipboardSyncModeIndex(mode); clipboardSyncIdx.Peek() != want {
+			clipboardSyncIdx.Set(want)
+		}
+	})
+	watchChange(clipboardSyncIdx.Get, func(idx int) {
+		mode := clipboardSyncModeAt(idx)
+		if s.snap.Peek().Settings.ClipboardSync.Normalized().Mode == mode {
+			return
+		}
+		s.setClipboardSyncMode(mode, func() {
+			clipboardSyncIdx.Set(clipboardSyncModeIndex(s.snap.Peek().Settings.ClipboardSync.Normalized().Mode))
+		})
+	})
 	mygoui.Watch(func() bool {
 		st := s.phoneState.Get()
 		return st.Invite == ""
@@ -581,7 +606,7 @@ func renderPhoneMicPanel(s *appState, lang domain.Language, alwaysExpanded bool,
 					})
 				})
 			}
-			renderPhoneMicRemoteSection(s, msg, remoteAllowed, threeFingerDrag, doubleTapDrag)
+			renderPhoneMicRemoteSection(s, msg, remoteAllowed, threeFingerDrag, doubleTapDrag, touchBarEnabled, clipboardSyncIdx)
 
 			mygoui.Show(func() bool { return s.phoneState.Get().ErrorKey != "" }, func() {
 				mygoui.Row().Style(
@@ -808,17 +833,48 @@ func renderPhoneScreenSharingBanner(s *appState, msg func(string, ...any) string
 	})
 }
 
+func clipboardSyncModeIndex(mode domain.ClipboardSyncMode) int {
+	switch mode.Normalized() {
+	case domain.ClipboardSyncAuto:
+		return 1
+	case domain.ClipboardSyncManual:
+		return 2
+	case domain.ClipboardSyncOff:
+		return 3
+	default:
+		return 0
+	}
+}
+
+func clipboardSyncModeAt(idx int) domain.ClipboardSyncMode {
+	switch idx {
+	case 1:
+		return domain.ClipboardSyncAuto
+	case 2:
+		return domain.ClipboardSyncManual
+	case 3:
+		return domain.ClipboardSyncOff
+	default:
+		return domain.ClipboardSyncSmart
+	}
+}
+
 func renderPhoneMicRemoteSection(
 	s *appState,
 	msg func(string, ...any) string,
 	remoteAllowed *mygoui.Signal[bool],
 	threeFingerDrag *mygoui.Signal[bool],
 	doubleTapDrag *mygoui.Signal[bool],
+	touchBarEnabled *mygoui.Signal[bool],
+	clipboardSyncIdx *mygoui.Signal[int],
 ) {
 	revertTrackpad := func() {
 		cfg := s.snap.Peek().Settings.PhoneTrackpad.Normalized()
 		threeFingerDrag.Set(cfg.ThreeFingerDragEnabled())
 		doubleTapDrag.Set(cfg.DoubleTapDragEnabled())
+	}
+	revertTouchBar := func() {
+		touchBarEnabled.Set(!s.snap.Peek().Settings.TouchBar.Disabled)
 	}
 
 	mygoui.Column().Style(style.Gap(8)).Children(func() {
@@ -840,6 +896,39 @@ func renderPhoneMicRemoteSection(
 						remoteAllowed.Set(!s.snap.Peek().Settings.DisablePhoneRemote)
 					})
 				})
+		})
+
+		mygoui.Show(func() bool {
+			return !s.snap.Get().Settings.DisablePhoneRemote &&
+				s.permStatus.Get().Accessibility != domain.PermissionGranted
+		}, func() {
+			mygoui.Row().Style(
+				style.Direction(style.Horizontal),
+				style.Align(style.Center),
+				style.Justify(style.SpaceBetween),
+				style.Padding(10, 12),
+				style.Radius(9),
+				style.BorderWidth(1),
+				style.Gap(10),
+				style.Wrap(true),
+				style.Dynamic(func() style.Attr {
+					fg, bg := toneColors(mygoui.Current().Theme().Dark, toneWarning)
+					return style.Of(style.Background(bg), style.BorderColor(fg.Alpha(0.35)))
+				}),
+			).Children(func() {
+				mygoui.Column().Style(style.Gap(2), style.Grow(1), style.Width(0)).Children(func() {
+					mygoui.Text(msg("remoteAccessibilityTitle")).Style(
+						style.FontSize(12.5),
+						style.FontWeight(style.Semibold),
+						style.TextColor(style.LightDark(lightTokens.Warning, darkTokens.Warning)),
+					)
+					mygoui.Text(msg("remoteAccessibilityHint")).Style(mutedTextStyle)
+				})
+				mygoui.Button(msg("remoteOpenSettings")).
+					Label(msg("remoteOpenSettings")).
+					Style(style.Padding(5, 10), style.NoShrink(true)).
+					OnClick(func() { s.openPermissionSettings(domain.PermissionAccessibility) })
+			})
 		})
 
 		mygoui.Show(func() bool {
@@ -897,38 +986,37 @@ func renderPhoneMicRemoteSection(
 						})
 				})
 			})
-		})
 
-		mygoui.Show(func() bool {
-			return !s.snap.Get().Settings.DisablePhoneRemote &&
-				s.permStatus.Get().Accessibility != domain.PermissionGranted
-		}, func() {
 			mygoui.Row().Style(
+				subtleCardStyle,
 				style.Direction(style.Horizontal),
 				style.Align(style.Center),
 				style.Justify(style.SpaceBetween),
-				style.Padding(10, 12),
-				style.Radius(9),
-				style.BorderWidth(1),
-				style.Gap(10),
-				style.Wrap(true),
-				style.Dynamic(func() style.Attr {
-					fg, bg := toneColors(mygoui.Current().Theme().Dark, toneWarning)
-					return style.Of(style.Background(bg), style.BorderColor(fg.Alpha(0.35)))
-				}),
+				style.Gap(12),
 			).Children(func() {
 				mygoui.Column().Style(style.Gap(2), style.Grow(1), style.Width(0)).Children(func() {
-					mygoui.Text(msg("remoteAccessibilityTitle")).Style(
-						style.FontSize(12.5),
-						style.FontWeight(style.Semibold),
-						style.TextColor(style.LightDark(lightTokens.Warning, darkTokens.Warning)),
-					)
-					mygoui.Text(msg("remoteAccessibilityHint")).Style(mutedTextStyle)
+					mygoui.Text(msg("touchBarTitle")).Style(style.FontSize(13), style.FontWeight(style.Medium))
+					mygoui.Text(msg("touchBarDesc")).Style(mutedTextStyle)
 				})
-				mygoui.Button(msg("remoteOpenSettings")).
-					Label(msg("remoteOpenSettings")).
-					Style(style.Padding(5, 10), style.NoShrink(true)).
-					OnClick(func() { s.openPermissionSettings(domain.PermissionAccessibility) })
+				mygoui.Switch(touchBarEnabled, "").
+					Label(msg("touchBarTitle")).
+					OnChange(func() {
+						s.setTouchBarEnabled(touchBarEnabled.Peek(), revertTouchBar)
+					})
+			})
+
+			mygoui.Column().Style(subtleCardStyle, style.Gap(8)).Children(func() {
+				mygoui.Column().Style(style.Gap(2)).Children(func() {
+					mygoui.Text(msg("clipboardSyncTitle")).Style(style.FontSize(13), style.FontWeight(style.Medium))
+					mygoui.Text(msg("clipboardSyncDesc")).Style(mutedTextStyle)
+				})
+				mygoui.Segmented(
+					clipboardSyncIdx,
+					msg("clipboardSyncSmart"),
+					msg("clipboardSyncAuto"),
+					msg("clipboardSyncManual"),
+					msg("clipboardSyncOff"),
+				).FillEqually().Label(msg("clipboardSyncTitle"))
 			})
 		})
 	})

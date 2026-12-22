@@ -426,3 +426,191 @@ func TestPhoneMicTrackpadDragToggles(t *testing.T) {
 		assertNoReactiveBugs(t, tt)
 	})
 }
+
+func TestPhoneMicTouchBarAndClipboardSyncControls(t *testing.T) {
+	t.Run("defaults enabled/smart, persists immediately, and syncs external snapshots without loops", func(t *testing.T) {
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Permissions.Accessibility = domain.PermissionGranted
+		ctrl.devices = nil
+
+		phone := newFakePhoneMicService(domain.PhoneMicState{
+			HostName:  "elm.local",
+			LocalIPs:  []string{"192.168.1.10"},
+			Connected: true,
+			Route:     "lan",
+			PeerIP:    "192.168.1.88",
+			Control:   true,
+		})
+		opts := newTestOptions(ctrl, PageHome, nil)
+		opts.PhoneMic = phone
+
+		tr := &i18n.Translator{}
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 1600)
+
+		waitFor(t, tt, "Touch Bar and Clipboard Sync controls visible", func() bool {
+			return tt.HasText("动态 Touch Bar") &&
+				tt.HasText("跨端剪贴板同步") &&
+				tt.HasText("智能防冲突") &&
+				tt.HasText("全自动") &&
+				tt.HasText("仅手动") &&
+				tt.HasText("关闭")
+		})
+		if ctrl.Snapshot().Settings.TouchBar.Disabled {
+			t.Fatalf("expected TouchBar to default to enabled")
+		}
+		if got := ctrl.Snapshot().Settings.ClipboardSync.Normalized().Mode; got != domain.ClipboardSyncSmart {
+			t.Fatalf("expected default ClipboardSync mode=smart, got %q", got)
+		}
+
+		// Toggle Touch Bar OFF and back ON.
+		if err := tt.Click("动态 Touch Bar"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "TouchBar disabled immediately", func() bool {
+			return ctrl.Snapshot().Settings.TouchBar.Disabled
+		})
+		if err := tt.Click("动态 Touch Bar"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "TouchBar re-enabled immediately", func() bool {
+			return !ctrl.Snapshot().Settings.TouchBar.Disabled
+		})
+
+		// Switch Clipboard Sync modes through segmented control.
+		for _, step := range []struct {
+			label string
+			want  domain.ClipboardSyncMode
+		}{
+			{"全自动", domain.ClipboardSyncAuto},
+			{"仅手动", domain.ClipboardSyncManual},
+			{"关闭", domain.ClipboardSyncOff},
+			{"智能防冲突", domain.ClipboardSyncSmart},
+		} {
+			if err := tt.Click(step.label); err != nil {
+				t.Fatalf("click %q: %v", step.label, err)
+			}
+			waitFor(t, tt, "clipboard mode persisted as "+string(step.want), func() bool {
+				return ctrl.Snapshot().Settings.ClipboardSync.Mode == step.want
+			})
+		}
+
+		// External snapshot update (e.g. from iCloud sync) must NOT trigger reactive UpdateSettings loops.
+		ctrl.mu.Lock()
+		beforeCalls := len(ctrl.updateSettingsCall)
+		ctrl.mu.Unlock()
+		ext := ctrl.Snapshot().Settings
+		ext.TouchBar.Disabled = true
+		ext.ClipboardSync = domain.ClipboardSyncSettings{Mode: domain.ClipboardSyncManual}
+		if err := ctrl.UpdateSettings(context.Background(), ext); err != nil {
+			t.Fatal(err)
+		}
+		for range 5 {
+			tt.Frame()
+		}
+		ctrl.mu.Lock()
+		afterCalls := len(ctrl.updateSettingsCall)
+		ctrl.mu.Unlock()
+		if afterCalls != beforeCalls+1 {
+			t.Fatalf("expected %d UpdateSettings calls after external snapshot, got %d", beforeCalls+1, afterCalls)
+		}
+
+		// Disabling remote hides both controls; re-enabling shows them again.
+		if err := tt.Click("允许局域网手机遥控"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "Touch Bar and Clipboard Sync hidden when remote disabled", func() bool {
+			return ctrl.Snapshot().Settings.DisablePhoneRemote &&
+				!tt.HasText("动态 Touch Bar") &&
+				!tt.HasText("跨端剪贴板同步")
+		})
+		if err := tt.Click("允许局域网手机遥控"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "Touch Bar and Clipboard Sync restored when remote re-enabled", func() bool {
+			return !ctrl.Snapshot().Settings.DisablePhoneRemote &&
+				tt.HasText("动态 Touch Bar") &&
+				tt.HasText("跨端剪贴板同步")
+		})
+
+		assertNoReactiveBugs(t, tt)
+	})
+
+	t.Run("preserves unsaved settings draft when toggling Touch Bar and Clipboard Sync mode", func(t *testing.T) {
+		ctrl := newFakeController(true)
+		ctrl.snap.Settings.Language = domain.LanguageChinese
+		ctrl.snap.Settings.AutoPolish = true
+		ctrl.snap.Permissions.Accessibility = domain.PermissionGranted
+		ctrl.devices = nil
+
+		phone := newFakePhoneMicService(domain.PhoneMicState{
+			HostName:  "elm.local",
+			LocalIPs:  []string{"192.168.1.10"},
+			Connected: true,
+			Route:     "lan",
+			PeerIP:    "192.168.1.88",
+			Control:   true,
+		})
+		opts := newTestOptions(ctrl, PageSettings, nil)
+		opts.PhoneMic = phone
+
+		tr := &i18n.Translator{}
+		tt := mygoui.NewTester(NewMainView(ctrl, tr, opts), 1040, 1600)
+
+		waitFor(t, tt, "AI polish switch visible", func() bool {
+			return tt.HasText("开启 AI 润色")
+		})
+		if err := tt.Click("开启 AI 润色"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "settings marked dirty", func() bool {
+			return tt.HasText("你有未保存的更改")
+		})
+
+		// Switch to Home and toggle Touch Bar OFF + Clipboard Sync to Auto.
+		if err := tt.Click("首页"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "Touch Bar and Clipboard Sync visible on home", func() bool {
+			return tt.HasText("动态 Touch Bar") && tt.HasText("全自动")
+		})
+		if err := tt.Click("动态 Touch Bar"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "TouchBar disabled immediately without saving AutoPolish draft", func() bool {
+			snap := ctrl.Snapshot()
+			return snap.Settings.TouchBar.Disabled && snap.Settings.AutoPolish
+		})
+		if err := tt.Click("全自动"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "ClipboardSync saved as auto without saving AutoPolish draft", func() bool {
+			snap := ctrl.Snapshot()
+			return snap.Settings.ClipboardSync.Mode == domain.ClipboardSyncAuto &&
+				snap.Settings.TouchBar.Disabled &&
+				snap.Settings.AutoPolish
+		})
+
+		// Returning to Setup still preserves unsaved changes banner.
+		if err := tt.Click("配置中心"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "unsaved changes preserved in settings", func() bool {
+			return tt.HasText("你有未保存的更改")
+		})
+
+		// Saving Setup persists AutoPolish=false while preserving TouchBar=disabled and ClipboardSync=auto.
+		if err := tt.Click("保存设置"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, tt, "saving settings preserves TouchBar and ClipboardSync and saves AutoPolish=false", func() bool {
+			snap := ctrl.Snapshot()
+			return snap.Settings.TouchBar.Disabled &&
+				snap.Settings.ClipboardSync.Mode == domain.ClipboardSyncAuto &&
+				!snap.Settings.AutoPolish &&
+				!tt.HasText("你有未保存的更改")
+		})
+
+		assertNoReactiveBugs(t, tt)
+	})
+}
