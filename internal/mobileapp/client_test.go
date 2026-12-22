@@ -137,6 +137,9 @@ func TestWireCommands(t *testing.T) {
 		{command{Type: "mouse-down", Button: "left"}, `{"type":"mouse-down","button":"left"}`},
 		{command{Type: "mouse-up", Button: "left"}, `{"type":"mouse-up","button":"left"}`},
 		{command{Type: "key", Key: "z", Modifiers: []string{"cmd"}}, `{"type":"key","key":"z","modifiers":["cmd"]}`},
+		{command{Type: "modifiers"}, `{"type":"modifiers","modifiers":[]}`},
+		{command{Type: "modifiers", Modifiers: []string{}}, `{"type":"modifiers","modifiers":[]}`},
+		{command{Type: "modifiers", Modifiers: []string{"cmd", "shift"}}, `{"type":"modifiers","modifiers":["cmd","shift"]}`},
 		{command{Type: "text", Text: "你好"}, `{"type":"text","text":"你好"}`},
 		{command{Type: "media", Action: "mute"}, `{"type":"media","action":"mute"}`},
 		{command{Type: "dictation", Action: "quick-commit"}, `{"type":"dictation","action":"quick-commit"}`},
@@ -194,6 +197,22 @@ func TestAppSwitchAndFileResultEventDecoding(t *testing.T) {
 	}
 	if fr.Type != "file-result" || fr.ID != "transfer-abc" || !fr.OK {
 		t.Fatalf("unexpected file-result: %+v", fr)
+	}
+
+	var ms event
+	if err := json.Unmarshal([]byte(`{"type":"modifiers-state","modifiers":["cmd","opt"]}`), &ms); err != nil {
+		t.Fatal(err)
+	}
+	if ms.Type != "modifiers-state" || !slices.Equal(ms.Modifiers, []string{"cmd", "opt"}) {
+		t.Fatalf("unexpected modifiers-state: %+v", ms)
+	}
+
+	var msEmpty event
+	if err := json.Unmarshal([]byte(`{"type":"modifiers-state","modifiers":[]}`), &msEmpty); err != nil {
+		t.Fatal(err)
+	}
+	if msEmpty.Type != "modifiers-state" || len(msEmpty.Modifiers) != 0 {
+		t.Fatalf("unexpected empty modifiers-state: %+v", msEmpty)
 	}
 }
 

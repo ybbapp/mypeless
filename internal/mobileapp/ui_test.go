@@ -1190,3 +1190,68 @@ func TestKeyboardSettingsDeepLink(t *testing.T) {
 		t.Fatalf("unexpected dictation routing: settings=%v calls=%v", disconnected.remote.settings, nativeCalls)
 	}
 }
+
+func TestTrackpadModifierCapsuleVisibilityAndRelease(t *testing.T) {
+	v := render(t, nil)
+	padBefore := v.bounds("触控板")
+
+	// Arm Command in keyboard mode, then collapse keyboard back to voice/trackpad view.
+	v.click("展开键盘")
+	v.click("⌘")
+	if v.remote.modifierState("cmd") != "once" {
+		t.Fatalf("expected cmd=once, got %q", v.remote.modifierState("cmd"))
+	}
+	v.click("收起键盘")
+	if v.remote.composerModeValue() != "voice" {
+		t.Fatalf("expected voice/trackpad mode after collapsing keyboard, got %q", v.remote.composerModeValue())
+	}
+
+	// Trackpad must display clickable modifier status capsule without shifting pad layout.
+	capsule := v.bounds("⌘ 已按下 · 点此松开")
+	padAfter := v.bounds("触控板")
+	if padAfter.H != padBefore.H || padAfter.Y != padBefore.Y {
+		t.Fatalf("modifier capsule must not shift trackpad geometry: before=%+v after=%+v", padBefore, padAfter)
+	}
+	if capsule.Y < padAfter.Y || capsule.Y+capsule.H > padAfter.Y+padAfter.H {
+		t.Fatalf("modifier capsule must sit cleanly inside trackpad bounds: capsule=%+v pad=%+v", capsule, padAfter)
+	}
+
+	// Clicking the capsule immediately releases all modifiers and syncs [] to desktop.
+	v.messages = nil
+	v.click("⌘ 已按下 · 点此松开")
+	if len(v.remote.activeModifiers()) != 0 {
+		t.Fatalf("expected modifiers cleared after tapping capsule, got %v", v.remote.activeModifiers())
+	}
+	if last := v.last(); last.Type != "modifiers" || len(last.Modifiers) != 0 {
+		t.Fatalf("expected modifiers release [] after tapping capsule, got %+v", v.messages)
+	}
+	if _, found := v.Find("⌘ 已按下 · 点此松开"); found {
+		t.Fatal("modifier capsule must disappear once modifiers are released")
+	}
+
+	// Multi-modifier combo: cmd=once + shift=locked -> trackpad tap consumes cmd, keeps shift capsule visible.
+	v.click("展开键盘")
+	v.click("⌘")
+	v.click("⇧")
+	v.Advance(100 * time.Millisecond)
+	v.click("⇧")
+	v.click("收起键盘")
+	v.bounds("⌘⇧ 已按下 · 点此松开")
+
+	v.messages = nil
+	v.tap(v.bounds("触控板").Center())
+	v.Advance(320 * time.Millisecond)
+	if !slices.Equal(v.remote.activeModifiers(), []string{"shift"}) {
+		t.Fatalf("expected cmd consumed and shift still locked, got %v", v.remote.activeModifiers())
+	}
+	if last := v.last(); last.Type != "modifiers" || !slices.Equal(last.Modifiers, []string{"shift"}) {
+		t.Fatalf("expected modifiers sync [shift] after consuming once cmd, got %+v", v.messages)
+	}
+	v.bounds("⇧ 已按下 · 点此松开")
+
+	// Authoritative desktop modifiers-state [] immediately hides the trackpad capsule.
+	v.message(`{"type":"modifiers-state","modifiers":[]}`)
+	if _, found := v.Find("⇧ 已按下 · 点此松开"); found {
+		t.Fatal("modifier capsule must disappear immediately when desktop reports modifiers-state []")
+	}
+}

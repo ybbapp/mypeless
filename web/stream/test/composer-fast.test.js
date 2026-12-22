@@ -2,7 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
-import { buildKeyMessage, buildTextMessages, createModifierController } from '../public/remote.js';
+import {
+  buildKeyMessage,
+  buildModifiersMessage,
+  buildMouseButtonMessage,
+  buildMouseClickMessage,
+  buildTextMessages,
+  createModifierController,
+  parseModifiersStateMessage,
+} from '../public/remote.js';
 import { createCaptionInbox } from '../public/caption.js';
 import { createKeyRepeater, handleControlMessage, initialControlState } from '../public/ui-state.js';
 import { allowCandidate, lanSDP } from '../public/lan.js';
@@ -133,7 +141,11 @@ function composer(canSend = true, { clipboardText = '', clipboardReject = false 
     createModifierController: () => modifiers,
     createKeyRepeater,
     buildKeyMessage,
+    buildModifiersMessage,
+    buildMouseButtonMessage,
+    buildMouseClickMessage,
     buildTextMessages,
+    parseModifiersStateMessage,
     sendControl: message => canSend && messages.push(message),
     haptics: { selectionTick() {}, impactMedium() {} },
     noteRemoteActivity() {},
@@ -203,11 +215,14 @@ test('armed shortcuts preserve the draft and ignore composition and paste', () =
   assert.ok(emit('beforeinput', { ...insert, isComposing: true }));
   assert.ok(emit('beforeinput', { ...insert, inputType: 'insertFromPaste' }));
   assert.equal(emit('beforeinput', insert), false);
-  assert.deepEqual(messages, [{ type: 'key', key: 'k', modifiers: keys }]);
+  assert.deepEqual(messages, [
+    { type: 'key', key: 'k', modifiers: keys },
+    { type: 'modifiers', modifiers: [] },
+  ]);
   assert.equal(input.placeholder, '输入文字或指令');
   assert.ok(emit('beforeinput', insert));
   assert.equal(emit('keydown', { key: 'Enter', metaKey: true }), false);
-  assert.deepEqual(messages[1], { type: 'text', text: '草稿' });
+  assert.deepEqual(messages[2], { type: 'text', text: '草稿' });
 });
 
 test('input-only keyboard removes just the shortcut; rejected send keeps the draft', () => {
@@ -220,7 +235,10 @@ test('input-only keyboard removes just the shortcut; rejected send keeps the dra
   modifiers.tap('cmd');
   emit('input', { inputType: 'insertText', data: 'x' });
   assert.equal(input.value, '前后');
-  assert.deepEqual(messages, [{ type: 'key', key: 'x', modifiers: ['cmd'] }]);
+  assert.deepEqual(messages, [
+    { type: 'key', key: 'x', modifiers: ['cmd'] },
+    { type: 'modifiers', modifiers: [] },
+  ]);
   const offline = composer(false);
   offline.input.value = '未发送';
   offline.emit('input');
@@ -321,7 +339,10 @@ test('toolbar repeat sends the armed modifier and consumes it once', () => {
     Object.defineProperty(down, 'target', { value: backspace });
     workspace.dispatchEvent(down);
     workspace.dispatchEvent(new Event('pointerup'));
-    assert.deepEqual(messages.pop(), { type: 'key', key: 'backspace', modifiers: [mod] });
+    assert.deepEqual(messages.slice(-2), [
+      { type: 'key', key: 'backspace', modifiers: [mod] },
+      { type: 'modifiers', modifiers: [] },
+    ]);
     assert.deepEqual(modifiers.getActiveModifiers(), []);
   }
 });
@@ -530,6 +551,7 @@ test('control channel replays silent dictation on takeover and applies idle on r
     handleCaptionMessage(message) { phases.push(message.phase); },
     screenController: { handleScreenState() {}, handleRemoteError() {} },
     parseRemoteStateMessage: () => null, parseRemoteErrorMessage: () => null, parseAppsMessage: () => null,
+    parseModifiersStateMessage, modifierController: createModifierController(), renderModifiers() {},
   });
   const { control, pcm } = env.session.peer;
   pcm.readyState = 'open';
@@ -541,5 +563,160 @@ test('control channel replays silent dictation on takeover and applies idle on r
   assert.deepEqual(phases, ['listening']);
   deliver({ type: 'caption', phase: 'idle' });
   assert.deepEqual(phases, ['listening', 'idle']);
+
+  // Desktop modifiers-state reconciles local modifier controller and triggers UI re-render.
+  let renderCount = 0;
+  env.renderModifiers = () => { renderCount += 1; };
+  env.modifierController.tap('cmd', 1000);
+  deliver({ type: 'modifiers-state', modifiers: [] });
+  assert.deepEqual(env.modifierController.getActiveModifiers(), []);
+  assert.equal(renderCount, 1);
+
+  deliver({ type: 'modifiers-state', modifiers: ['opt'] });
+  assert.deepEqual(env.modifierController.getStates().opt, 'locked');
+  assert.equal(renderCount, 2);
+
+  // Control channel close clears local modifier highlights immediately.
+  control.onclose();
+  assert.deepEqual(env.modifierController.getActiveModifiers(), []);
+  assert.equal(renderCount, 3);
   close();
+});
+
+test('web modifier buttons sync immediately, block fake highlights, link trackpad click/mouseup, and reconcile', () => {
+  const sent = [];
+  let canSend = true;
+  let requireCalls = 0;
+  const makeBtn = (dataset = {}) => Object.assign(new EventTarget(), {
+    dataset: { ...dataset },
+    attributes: new Map(),
+    setAttribute(k, v) { this.attributes.set(k, v); },
+    getAttribute(k) { return this.attributes.get(k) ?? null; },
+  });
+  const cmdBtn = makeBtn({ mod: 'cmd', state: 'off' });
+  const shiftBtn = makeBtn({ mod: 'shift', state: 'off' });
+  const modifiers = createModifierController();
+  const input = Object.assign(new EventTarget(), {
+    value: '', selectionStart: 0, selectionEnd: 0, placeholder: '', focus() {}, blur() {},
+  });
+  const trackpadEl = { dataset: {}, getBoundingClientRect: () => ({ width: 360, height: 220 }) };
+  let capturedTrackpadOpts = null;
+  const env = {
+    kbdModButtons: [cmdBtn, shiftBtn],
+    kbdInput: input,
+    kbdSendBtn: makeBtn(),
+    kbdToggleBtn: makeBtn(),
+    kbdPasteBtn: makeBtn(),
+    kbdInputWrap: { dataset: {} },
+    remoteWorkspaceEl: Object.assign(new EventTarget(), { dataset: {} }),
+    composerCard: { dataset: {} },
+    voiceKbdBtn: makeBtn(),
+    trackpadEl,
+    trackpadDragBadge: { hidden: true },
+    trackpadScrollBadge: { hidden: true, textContent: '' },
+    remoteState: { enabled: true, accessibility: true, appSwitcher: false },
+    controlState: { isController: true },
+    phase: 'connected',
+    oledActive: false,
+    settingsDrawer: { hidden: true },
+    naturalScrollEnabled: true,
+    cardinalDpadEnabled: false,
+    requireControl() {
+      requireCalls += 1;
+      return env.controlState.isController;
+    },
+    sendControl: msg => {
+      if (!canSend || !env.controlState.isController) return false;
+      sent.push(msg);
+      return true;
+    },
+    buildModifiersMessage,
+    buildMouseClickMessage,
+    buildMouseButtonMessage,
+    buildKeyMessage,
+    buildTextMessages,
+    createModifierController: () => modifiers,
+    createRemoteAppSwitchController: () => ({ isActive: () => false, cancel() {} }),
+    createInputFrameCoalescer: () => ({ queueMove() {}, queueScroll() {}, clear() {} }),
+    createTrackpadController: opts => {
+      capturedTrackpadOpts = opts;
+      return { setPadSize() {}, setCardinalDpadEnabled() {}, forceReleaseDrag() {} };
+    },
+    syncViewportMetrics() {},
+    syncPadSize() {},
+    noteRemoteActivity() {},
+    haptics: { tapLight() {}, impactMedium() {}, selectionTick() {}, dragStart() {}, edgeBump() {} },
+    document: { activeElement: null },
+  };
+
+  runInNewContext(
+    section('const remoteAppSwitch =', 'function renderRemoteBanner') +
+    section('for (const modBtn of kbdModButtons)', 'kbdInput.addEventListener(\'focus\''),
+    env,
+  );
+
+  // 1) Without control or while disconnected -> no fake highlight and no send.
+  env.controlState.isController = false;
+  cmdBtn.dispatchEvent(new Event('click'));
+  assert.equal(requireCalls, 1);
+  assert.equal(cmdBtn.dataset.state, 'off');
+  assert.deepEqual(sent, []);
+
+  env.controlState.isController = true;
+  env.phase = 'waiting';
+  cmdBtn.dispatchEvent(new Event('click'));
+  assert.equal(cmdBtn.dataset.state, 'off');
+  assert.deepEqual(sent, []);
+
+  // 2) Send failure rolls back modifier state so UI never shows fake highlight.
+  env.phase = 'connected';
+  canSend = false;
+  cmdBtn.dispatchEvent(new Event('click'));
+  assert.equal(cmdBtn.dataset.state, 'off');
+  assert.deepEqual(modifiers.getActiveModifiers(), []);
+
+  // 3) Connected & controller -> tap cmd immediately sends modifiers: ['cmd'], trackpad click consumes once & releases.
+  canSend = true;
+  cmdBtn.dispatchEvent(new Event('click'));
+  assert.equal(cmdBtn.dataset.state, 'once');
+  assert.deepEqual(sent, [{ type: 'modifiers', modifiers: ['cmd'] }]);
+
+  sent.length = 0;
+  capturedTrackpadOpts.onClick('left', 1);
+  assert.deepEqual(sent, [
+    { type: 'mouse-click', button: 'left', count: 1 },
+    { type: 'modifiers', modifiers: [] },
+  ]);
+  assert.equal(cmdBtn.dataset.state, 'off');
+
+  // 4) Once modifier also consumes on trackpad mouse-up (drag end).
+  sent.length = 0;
+  cmdBtn.dispatchEvent(new Event('click'));
+  assert.deepEqual(sent, [{ type: 'modifiers', modifiers: ['cmd'] }]);
+  capturedTrackpadOpts.onMouseUp('left');
+  assert.deepEqual(sent, [
+    { type: 'modifiers', modifiers: ['cmd'] },
+    { type: 'mouse-up', button: 'left' },
+    { type: 'modifiers', modifiers: [] },
+  ]);
+  assert.equal(cmdBtn.dataset.state, 'off');
+
+  // 5) Locked modifier stays held across multiple clicks, then releases on third tap.
+  sent.length = 0;
+  shiftBtn.dispatchEvent(new Event('click'));
+  shiftBtn.dispatchEvent(new Event('click'));
+  assert.equal(shiftBtn.dataset.state, 'locked');
+  sent.length = 0;
+  capturedTrackpadOpts.onClick('left', 1);
+  capturedTrackpadOpts.onClick('left', 1);
+  assert.deepEqual(sent, [
+    { type: 'mouse-click', button: 'left', count: 1 },
+    { type: 'mouse-click', button: 'left', count: 1 },
+  ]);
+  assert.equal(shiftBtn.dataset.state, 'locked');
+
+  sent.length = 0;
+  shiftBtn.dispatchEvent(new Event('click'));
+  assert.equal(shiftBtn.dataset.state, 'off');
+  assert.deepEqual(sent, [{ type: 'modifiers', modifiers: [] }]);
 });

@@ -22,6 +22,7 @@ import {
   buildDictationMessage,
   buildKeyMessage,
   buildMediaMessage,
+  buildModifiersMessage,
   buildMouseButtonMessage,
   buildMouseClickMessage,
   buildTextMessages,
@@ -36,6 +37,7 @@ import {
   normalizeKeyName,
   parseAppSwitchStateMessage,
   parseAppsMessage,
+  parseModifiersStateMessage,
   parseRemoteErrorMessage,
   parseRemoteStateMessage,
   readCardinalDpadPref,
@@ -104,6 +106,26 @@ test('remote protocol builders enforce key whitelist, modifiers order, and 512-r
     modifiers: ['cmd', 'shift'],
   });
   assert.equal(buildKeyMessage('F12', ['cmd']), null);
+
+  assert.deepEqual(buildModifiersMessage([]), { type: 'modifiers', modifiers: [] });
+  assert.deepEqual(buildModifiersMessage(null), { type: 'modifiers', modifiers: [] });
+  assert.deepEqual(buildModifiersMessage(['shift', 'cmd', 'invalid', 'cmd']), {
+    type: 'modifiers',
+    modifiers: ['cmd', 'shift'],
+  });
+  assert.deepEqual(parseModifiersStateMessage({ type: 'modifiers-state', modifiers: [] }), {
+    type: 'modifiers-state',
+    modifiers: [],
+  });
+  assert.deepEqual(parseModifiersStateMessage({ type: 'modifiers-state', modifiers: ['shift', 'cmd', 'bogus'] }), {
+    type: 'modifiers-state',
+    modifiers: ['cmd', 'shift'],
+  });
+  assert.deepEqual(parseModifiersStateMessage({ type: 'modifiers-state' }), {
+    type: 'modifiers-state',
+    modifiers: [],
+  });
+  assert.equal(parseModifiersStateMessage({ type: 'other', modifiers: ['cmd'] }), null);
 
   assert.deepEqual(buildMouseClickMessage('left', 1), { type: 'mouse-click', button: 'left', count: 1 });
   assert.deepEqual(buildMouseClickMessage('right', 1), { type: 'mouse-click', button: 'right', count: 1 });
@@ -241,6 +263,29 @@ test('modifier controller supports single-tap once, double-tap lock, and auto-co
   assert.deepEqual(mods.getActiveModifiers(), ['shift']);
   assert.equal(mods.tap('shift', 4000), 'off');
   assert.deepEqual(mods.getActiveModifiers(), []);
+
+  // Authoritative reconciliation against desktop modifiers-state.
+  mods.tap('cmd', 5000);
+  assert.equal(mods.reconcile(['cmd']), false);
+  assert.deepEqual(mods.getStates(), { cmd: 'once', opt: 'off', ctrl: 'off', shift: 'off' });
+
+  // Desktop holds extra modifier -> added as locked while preserving local once.
+  assert.equal(mods.reconcile(['cmd', 'opt', 'invalid']), true);
+  assert.deepEqual(mods.getStates(), { cmd: 'once', opt: 'locked', ctrl: 'off', shift: 'off' });
+
+  // Desktop releases all (permission denied / watchdog / app-switch) -> clears UI immediately.
+  assert.equal(mods.reconcile([]), true);
+  assert.deepEqual(mods.getActiveModifiers(), []);
+  assert.equal(mods.reconcile([]), false);
+
+  // Restore preserves exact once/locked snapshot on send-failure rollback.
+  mods.tap('cmd', 6000);
+  mods.tap('shift', 6100);
+  mods.tap('shift', 6200);
+  const snap = mods.getStates();
+  mods.clearAll();
+  mods.restore(snap);
+  assert.deepEqual(mods.getStates(), { cmd: 'once', opt: 'off', ctrl: 'off', shift: 'locked' });
 });
 
 test('virtual keyboard handles IME composition, modifier+ANSI combos, and keydown navigation', () => {

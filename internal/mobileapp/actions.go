@@ -104,9 +104,10 @@ func (remote *app) actions() {
 	kbdKey := func(title, name string) ui.Element {
 		return button(title, func() {
 			mods := remote.activeModifiers()
-			remote.pad.send(command{Type: "key", Key: name, Modifiers: mods})
-			remote.pad.haptic.Selection()
-			remote.consumeOnceModifiers()
+			if remote.pad.send(command{Type: "key", Key: name, Modifiers: mods}) {
+				remote.pad.haptic.Selection()
+				remote.consumeOnceModifiers()
+			}
 		}).Style(s.Height(34), s.Padding(0), s.MinWidth(34), s.Radius(10))
 	}
 	toggleNav := func() ui.Element {

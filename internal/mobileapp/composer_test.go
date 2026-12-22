@@ -31,66 +31,72 @@ func TestComposerContinuousInput(t *testing.T) {
 	check("你好", 0)
 	v.click("⌘")
 	v.Type("K")
-	check("你好", 1)
-	if v.last().Key != "k" || !slices.Equal(v.last().Modifiers, []string{"cmd"}) {
-		t.Fatal(v.last())
+	check("你好", 3)
+	if v.messages[0].Type != "modifiers" || !slices.Equal(v.messages[0].Modifiers, []string{"cmd"}) ||
+		v.messages[1].Key != "k" || !slices.Equal(v.messages[1].Modifiers, []string{"cmd"}) ||
+		v.messages[2].Type != "modifiers" || len(v.messages[2].Modifiers) != 0 {
+		t.Fatal(v.messages)
 	}
 	v.click("⇧")
 	v.click("←")
-	check("你好", 2)
-	if v.last().Key != "left" || !slices.Equal(v.last().Modifiers, []string{"shift"}) {
-		t.Fatal(v.last())
+	check("你好", 6)
+	if v.messages[3].Type != "modifiers" || !slices.Equal(v.messages[3].Modifiers, []string{"shift"}) ||
+		v.messages[4].Key != "left" || !slices.Equal(v.messages[4].Modifiers, []string{"shift"}) ||
+		v.messages[5].Type != "modifiers" || len(v.messages[5].Modifiers) != 0 {
+		t.Fatal(v.messages)
 	}
 	editor.SetTextSelection(1, 1)
 	v.SetClipboard("们")
 	v.click("粘贴")
 	v.Type("都")
-	check("你们都好", 2)
+	check("你们都好", 6)
 	v.click("传图或文件")
-	check("你们都好", 2)
+	check("你们都好", 6)
 	v.click("关闭")
 	v.click("发送")
-	check("", 3)
+	check("", 7)
 	if v.last().Text != "你们都好" {
 		t.Fatal(v.last())
 	}
 	v.click("⌥")
 	v.click("回车")
-	check("", 4)
-	if v.last().Key != "enter" || !slices.Equal(v.last().Modifiers, []string{"opt"}) {
-		t.Fatal(v.last())
+	check("", 10)
+	if v.messages[7].Type != "modifiers" || !slices.Equal(v.messages[7].Modifiers, []string{"opt"}) ||
+		v.messages[8].Key != "enter" || !slices.Equal(v.messages[8].Modifiers, []string{"opt"}) ||
+		v.messages[9].Type != "modifiers" || len(v.messages[9].Modifiers) != 0 {
+		t.Fatal(v.messages)
 	}
 	pos := v.bounds("⌫").Center()
 	v.FingerDown(pos)
 	v.Advance(keyRepeatDelay + time.Millisecond)
 	v.FingerUp(pos)
-	check("", 6)
-	for _, msg := range v.messages[4:] {
+	check("", 12)
+	for _, msg := range v.messages[10:] {
 		if msg.Key != "backspace" {
 			t.Fatal(msg)
 		}
 	}
 	v.Type("草稿")
 	v.click("切换语音")
-	if active, _ := v.TextInputActive(); active || v.Focused("文字") || a.keyboardOpen.Peek() || a.composerModeValue() != "voice" || a.text.Peek() != "草稿" || len(v.messages) != 6 {
+	if active, _ := v.TextInputActive(); active || v.Focused("文字") || a.keyboardOpen.Peek() || a.composerModeValue() != "voice" || a.text.Peek() != "草稿" || len(v.messages) != 12 {
 		t.Fatalf("switching to voice should blur, retain draft, and not start dictation: mode=%s text=%q msgs=%+v", a.composerModeValue(), a.text.Peek(), v.messages)
 	}
 	v.click("轻点说话")
-	if v.last().Action != "start" || len(v.messages) != 7 {
+	if v.last().Action != "start" || len(v.messages) != 13 {
 		t.Fatal(v.last())
 	}
 	v.Advance(200 * time.Millisecond)
 	v.click("取消听写")
-	if v.last().Action != "cancel" || len(v.messages) != 8 {
+	if v.last().Action != "cancel" || len(v.messages) != 14 {
 		t.Fatal(v.last())
 	}
 	v.click("展开键盘")
 	editor = a.editor
-	check("草稿", 8)
+	check("草稿", 14)
 	v.tap(v.bounds("触控板").Center())
 	v.Advance(350 * time.Millisecond)
 	v.Type("！")
-	check("草稿！", 9)
+	check("草稿！", 15)
 	if v.last().Type != "mouse-click" || a.tools != "" {
 		t.Fatal(v.last(), a.tools)
 	}
@@ -100,7 +106,7 @@ func TestComposerContinuousInput(t *testing.T) {
 	}
 	v.click("展开键盘")
 	editor = a.editor
-	check("草稿！", 9)
+	check("草稿！", 15)
 	v.SetInsets(48, 0, 310, 0)
 	v.Frame()
 	v.SetInsets(48, 0, 32, 0)
@@ -110,7 +116,7 @@ func TestComposerContinuousInput(t *testing.T) {
 	}
 	v.click("展开键盘")
 	editor = a.editor
-	check("草稿！", 9)
+	check("草稿！", 15)
 }
 
 func TestComposerKeyboardPressAcrossFrames(t *testing.T) {
@@ -136,11 +142,15 @@ func TestComposerModifiedBackspace(t *testing.T) {
 	v.click("展开键盘")
 	v.click("⌥")
 	v.click("⌫")
-	if v.last().Key != "backspace" || !slices.Equal(v.last().Modifiers, []string{"opt"}) || v.remote.tools != "" || !v.Focused("文字") {
-		t.Fatal(v.last(), v.remote.tools)
+	if len(v.messages) != 3 ||
+		v.messages[0].Type != "modifiers" || !slices.Equal(v.messages[0].Modifiers, []string{"opt"}) ||
+		v.messages[1].Key != "backspace" || !slices.Equal(v.messages[1].Modifiers, []string{"opt"}) ||
+		v.messages[2].Type != "modifiers" || len(v.messages[2].Modifiers) != 0 ||
+		v.remote.tools != "" || !v.Focused("文字") {
+		t.Fatal(v.messages, v.remote.tools)
 	}
 	v.click("⌫")
-	if len(v.last().Modifiers) != 0 || v.remote.tools != "" {
+	if v.last().Key != "backspace" || len(v.last().Modifiers) != 0 || v.remote.tools != "" {
 		t.Fatal(v.last(), v.remote.tools)
 	}
 }

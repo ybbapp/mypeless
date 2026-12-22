@@ -145,7 +145,6 @@ func (a *app) dismissKeyboard() {
 	a.keyboardOpen.Set(false)
 	a.closeHostMenu()
 	a.setTools("")
-	a.clearModifiers()
 	if a.composerMode != nil && a.composerMode.Peek() != "voice" {
 		a.composerMode.Set("voice")
 	}
@@ -277,9 +276,6 @@ func (a *app) composer() {
 	ui.Watch(a.keyboardOpen.Get, func(open, _ bool) {
 		a.closeHostMenu()
 		a.setTools("")
-		if !open {
-			a.clearModifiers()
-		}
 	})
 	ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Dynamic(func() s.Attr {
 		m := composerMetrics(size.Get())
@@ -700,7 +696,9 @@ func (a *app) voiceDeck(size ui.Reader[ui.Size]) {
 			ui.OnCleanup(stopEnterHold)
 			sendEnter := func() {
 				a.closeHostMenu()
-				a.pad.send(command{Type: "key", Key: "enter"})
+				if a.pad.send(command{Type: "key", Key: "enter", Modifiers: a.activeModifiers()}) {
+					a.consumeOnceModifiers()
+				}
 				a.pad.haptic.Light()
 			}
 			enterBtn := ui.Box().KeepFocus().Role(ui.RoleButton).Label(t("return")).OnPointer(func(e ui.PointerEvent) {

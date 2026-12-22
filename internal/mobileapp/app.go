@@ -137,7 +137,7 @@ func (remote *app) syncSystemBars(dark bool) {
 
 func newApp(haptic HapticDriver, send func(command) bool) *app {
 	prefs := decodePreferences(nil)
-	return &app{
+	a := &app{
 		now: time.Now, prefs: prefs, driver: haptic,
 		link: ui.NewSignal(""), text: ui.NewSignal(""), revision: ui.NewSignal(0),
 		routes:       ui.NewSignal(0),
@@ -148,6 +148,8 @@ func newApp(haptic HapticDriver, send func(command) bool) *app {
 		captionTick:  ui.NewSignal(0),
 		pad:          pad{haptic: haptic, send: send, screen: point{1920, 1080}, invertScroll: !prefs.NaturalScroll, edgeWidth: padEdgeWidth},
 	}
+	a.pad.onMouseAction = a.consumeOnceModifiers
+	return a
 }
 
 func Open() {
@@ -559,6 +561,7 @@ func (remote *app) resetPeer() {
 		remote.packJob(packJob{op: "disconnect", peer: remote.peer.pack})
 	}
 	remote.dismissKeyboard()
+	remote.clearModifiers()
 	remote.closeScreen()
 	remote.desktop = desktopView{}
 	remote.releaseBackspace()
@@ -812,7 +815,7 @@ func (remote *app) dial() {
 						remote.packJob(job)
 					}
 				})
-			case "screen-state", "host-info", "cluster-state", "cluster-switch", "apps", "remote-state", "app-switch-state", "remote-error", "control-state", "caption", "mute", "file-result":
+			case "screen-state", "host-info", "cluster-state", "cluster-switch", "apps", "remote-state", "app-switch-state", "modifiers-state", "remote-error", "control-state", "caption", "mute", "file-result":
 				post(func() {
 					remote.receive(message)
 					if message.Type != "caption" {
@@ -911,6 +914,7 @@ func (remote *app) receive(message event) {
 	case "cluster-state":
 		if remote.cluster.ActiveHostID != "" && remote.cluster.ActiveHostID != message.ActiveHostID {
 			remote.dismissKeyboard()
+			remote.clearModifiers()
 			remote.closeScreen()
 		}
 		arrange(message.Hosts)
@@ -927,6 +931,7 @@ func (remote *app) receive(message event) {
 		}
 	case "cluster-switch":
 		remote.dismissKeyboard()
+		remote.clearModifiers()
 		remote.closeScreen()
 		if remote.pad.SystemSwitcherActive || remote.pad.switching || remote.pad.SwitchCancelActive {
 			remote.pad.cancelSystemSwitch(false)
@@ -976,6 +981,8 @@ func (remote *app) receive(message event) {
 		if wasActive && !remote.pad.SystemSwitcherActive && remote.padLoop != nil {
 			remote.padLoop.Start()
 		}
+	case "modifiers-state":
+		remote.applyRemoteModifiersState(message.Modifiers)
 	case "remote-error":
 		if message.Code == "screen_permission_required" || message.Code == "screen_unavailable" {
 			if remote.desktop.open {
@@ -1067,6 +1074,7 @@ func (remote *app) toggleMotion() {
 func (remote *app) switchHost(id, reason string) {
 	if id != "" && id != remote.cluster.ActiveHostID {
 		remote.dismissKeyboard()
+		remote.releaseModifiers()
 		if remote.pad.SystemSwitcherActive || remote.pad.switching || remote.pad.SwitchCancelActive {
 			remote.pad.cancelSystemSwitch(true)
 		}

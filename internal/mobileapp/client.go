@@ -170,6 +170,17 @@ func (msg command) encode() (string, []byte) {
 		}{msg.Type, msg.DX, msg.DY})
 		return "input", data
 	}
+	if msg.Type == "modifiers" {
+		mods := msg.Modifiers
+		if mods == nil {
+			mods = []string{}
+		}
+		data, _ := json.Marshal(struct {
+			Type      string   `json:"type"`
+			Modifiers []string `json:"modifiers"`
+		}{msg.Type, mods})
+		return "control", data
+	}
 	data, _ := json.Marshal(msg)
 	return "control", data
 }
@@ -212,6 +223,7 @@ type event struct {
 	ActiveHostID, FromHostID, ToHostID, Edge, Reason                string
 	Hosts                                                           []host
 	Items                                                           []application
+	Modifiers                                                       []string `json:"modifiers,omitempty"`
 }
 
 func (e *event) UnmarshalJSON(data []byte) error {

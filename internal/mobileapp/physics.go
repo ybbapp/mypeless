@@ -374,6 +374,7 @@ type pad struct {
 	apps                                                    []application
 	index, notch                                            int
 	send                                                    func(command) bool
+	onMouseAction                                           func()
 	haptic                                                  HapticDriver
 
 	SystemSwitcherSupported bool
@@ -394,6 +395,12 @@ func (pad *pad) ensureSwitcher() *appSwitchClient {
 		pad.switcher = new(appSwitchClient)
 	}
 	return pad.switcher
+}
+
+func (pad *pad) notifyMouseAction() {
+	if pad.onMouseAction != nil {
+		pad.onMouseAction()
+	}
 }
 
 func (pad *pad) edgeScrolling() bool { return pad.down && pad.edge && pad.moved }
@@ -723,7 +730,9 @@ func (pad *pad) release(now time.Time, cancel bool) {
 	pad.SwitchSteps = 0
 	switch {
 	case pad.dragging:
-		pad.send(command{Type: "mouse-up", Button: "left"})
+		if pad.send(command{Type: "mouse-up", Button: "left"}) {
+			pad.notifyMouseAction()
+		}
 	case wasCanceled:
 	case wasSystem:
 		if pad.switcher != nil {
@@ -758,10 +767,14 @@ func (pad *pad) release(now time.Time, cancel bool) {
 			pad.flashDir = key
 			pad.flashUntil = now.Add(160 * time.Millisecond)
 		} else if pad.second {
-			pad.send(command{Type: "mouse-click", Button: "left", Count: 2})
+			if pad.send(command{Type: "mouse-click", Button: "left", Count: 2}) {
+				pad.notifyMouseAction()
+			}
 			pad.haptic.Medium()
 		} else if pad.directions && pad.pressed.Before(pad.coolUntil) && pad.direction(pad.start) != "" {
-			pad.send(command{Type: "mouse-click", Button: "left", Count: 1})
+			if pad.send(command{Type: "mouse-click", Button: "left", Count: 1}) {
+				pad.notifyMouseAction()
+			}
 			pad.haptic.Light()
 		} else {
 			pad.tap, pad.released = pad.start, now
@@ -778,7 +791,9 @@ func (pad *pad) twoFingers(delta point, tap bool) {
 	pad.scrollVelocity = point{}
 	pad.released = time.Time{}
 	if tap {
-		pad.send(command{Type: "mouse-click", Button: "right", Count: 1})
+		if pad.send(command{Type: "mouse-click", Button: "right", Count: 1}) {
+			pad.notifyMouseAction()
+		}
 		pad.haptic.Medium()
 	} else {
 		sign := pad.scrollSign()
@@ -788,7 +803,9 @@ func (pad *pad) twoFingers(delta point, tap bool) {
 
 func (pad *pad) flushTap() {
 	if !pad.released.IsZero() {
-		pad.send(command{Type: "mouse-click", Button: "left", Count: 1})
+		if pad.send(command{Type: "mouse-click", Button: "left", Count: 1}) {
+			pad.notifyMouseAction()
+		}
 		pad.released = time.Time{}
 	}
 }

@@ -6,6 +6,7 @@ import {
   buildActivateAppMessage,
   buildDictationMessage,
   buildKeyMessage,
+  buildModifiersMessage,
   buildMouseButtonMessage,
   buildMouseClickMessage,
   createModifierController,
@@ -190,6 +191,7 @@ function harness({ muted = false, remoteEnabled = true, isController = true, sto
     sendControl(msg) { sent.push(msg); return true; },
     buildDictationMessage,
     buildKeyMessage,
+    buildModifiersMessage,
     deriveDictationControls,
     evaluateDictationClick,
     createModifierController: () => modifiers,
@@ -534,6 +536,7 @@ test('W14-v5 micro-strip 5-key main row, bottom-deck large Enter, long-press wit
     modifierController: modifiers,
     renderModifiers() {},
     buildKeyMessage,
+    buildModifiersMessage,
     buildMediaMessage: action => ({ type: 'media', action }),
     createKeyRepeater: () => ({ start: () => false, stop() {} }),
     sendControl: msg => { sent.push(msg); return true; },
@@ -609,7 +612,10 @@ test('W14-v5 micro-strip 5-key main row, bottom-deck large Enter, long-press wit
   context.mock.timers.tick(120);
   dispatchOn('pointerup', enterTarget);
   dispatchOn('click', enterTarget);
-  assert.deepEqual(sent, [{ type: 'key', key: 'enter', modifiers: ['shift'] }]);
+  assert.deepEqual(sent, [
+    { type: 'key', key: 'enter', modifiers: ['shift'] },
+    { type: 'modifiers', modifiers: [] },
+  ]);
   assert.deepEqual(modifiers.getActiveModifiers(), []);
 
   // 4) Short tap on Backspace / Esc / Undo

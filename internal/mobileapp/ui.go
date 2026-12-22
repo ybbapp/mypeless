@@ -1124,6 +1124,7 @@ func (remote *app) black() {
 	remote.hostMenuOpen = false
 	remote.closeScreen()
 	remote.dismissKeyboard()
+	remote.releaseModifiers()
 	now := time.Now()
 	if remote.now != nil {
 		now = remote.now()
@@ -1235,6 +1236,7 @@ func (a *app) remoteStage() {
 			ui.Show(func() bool { return !a.desktop.open || !a.keyboardOpen.Get() || size.Get().Height >= 220 }, func() {
 				ui.Column().KeepFocus().Style(s.Width(s.Fill), s.Grow(1), s.Basis(0)).Children(func() {
 					a.trackpad()
+					a.trackpadModifierCapsule()
 					a.voiceGuideOverlay()
 				})
 			})
@@ -1767,9 +1769,62 @@ func (remote *app) repeatKeyButton(id, title, key string, openDeleteTools bool, 
 	return btn
 }
 
+func (remote *app) trackpadModifierCapsule() {
+	ctx := ui.Current()
+	ui.DynamicOn(func() string {
+		remote.revision.Get()
+		if remote.composerModeValue() == "keyboard" || remote.reconnecting || !remote.hasControl() {
+			return ""
+		}
+		return remote.activeModifierGlyphs()
+	}, func(glyphs string) {
+		if glyphs == "" {
+			return
+		}
+		label := glyphs + " 已按下 · 点此松开"
+		ui.Box().PassThrough(true).Style(
+			s.Position(s.Absolute), s.Top(10), s.Left(12), s.Right(12),
+			s.Align(s.Center), s.Justify(s.Center), s.ZIndex(7),
+		).Children(func() {
+			ui.Row().KeepFocus().Role(ui.RoleButton).Label(label).OnClick(func() {
+				remote.lastActivity = ctx.Now()
+				remote.releaseModifiers()
+				if remote.pad.haptic != nil {
+					remote.pad.haptic.Selection()
+				}
+			}).Style(
+				s.Height(28), s.Padding(0, 12), s.Gap(6),
+				s.Radius(radiusPill), s.BorderWidth(1),
+				s.Align(s.Center), s.Justify(s.Center), s.MaxWidth(s.Fill),
+				s.Pressed(s.Scale(.95)),
+				ui.Animate(&ui.Transition{Pose: true, Animation: ui.Animation{Duration: 90 * time.Millisecond}}),
+				s.Dynamic(func() s.Attr {
+					th := remotePalette(ctx.Theme().Dark)
+					return s.Of(
+						s.Background(th.AccentSoft),
+						s.BorderColor(th.Accent.Alpha(0.45)),
+						s.Shadow(th.ShadowSoft),
+					)
+				}),
+			).Children(func() {
+				ui.Box().PassThrough(true).Style(s.Width(6), s.Height(6), s.Radius(3), s.NoShrink(true), s.Dynamic(func() s.Attr {
+					return s.Background(remotePalette(ctx.Theme().Dark).Accent)
+				}))
+				ui.Text(label).PassThrough(true).Style(
+					s.FontSize(12), s.FontWeight(s.Semibold), s.MaxLines(1), s.SingleLine(true), s.Ellipsis("…"), s.Shrink(1),
+					s.Dynamic(func() s.Attr {
+						return s.TextColor(remotePalette(ctx.Theme().Dark).AccentText)
+					}),
+				)
+			})
+		})
+	})
+}
+
 func (remote *app) trackpad() {
 	context := ui.Current()
 	pad := &remote.pad
+	pad.onMouseAction = remote.consumeOnceModifiers
 	if remote.prefs.EdgeArrowsEnabled {
 		ui.Show(func() bool { return !remote.keyboardOpen.Get() }, func() {
 			watch(remote, func() bool { return pad.directions }, func() {
@@ -2525,9 +2580,10 @@ func (remote *app) remoteActions() {
 	kbdKey := func(title, name string) ui.Element {
 		return button(title, func() {
 			mods := remote.activeModifiers()
-			remote.pad.send(command{Type: "key", Key: name, Modifiers: mods})
-			remote.pad.haptic.Selection()
-			remote.consumeOnceModifiers()
+			if remote.pad.send(command{Type: "key", Key: name, Modifiers: mods}) {
+				remote.pad.haptic.Selection()
+				remote.consumeOnceModifiers()
+			}
 		}).Style(s.Height(34), s.Padding(0), s.MinWidth(34), s.Radius(radiusControl))
 	}
 	toggleNav := func() ui.Element {
@@ -2831,9 +2887,6 @@ func (a *app) remoteComposer() {
 	ui.Watch(a.keyboardOpen.Get, func(open, _ bool) {
 		a.closeHostMenu()
 		a.setTools("")
-		if !open {
-			a.clearModifiers()
-		}
 	})
 	ui.Column().Style(s.Width(s.Fill), s.NoShrink(true), s.Dynamic(func() s.Attr {
 		m := composerMetrics(size.Get())
@@ -3375,7 +3428,9 @@ func (a *app) remoteVoiceDeck(size ui.Reader[ui.Size]) {
 			ui.OnCleanup(stopEnterHold)
 			sendEnter := func() {
 				a.closeHostMenu()
-				a.pad.send(command{Type: "key", Key: "enter"})
+				if a.pad.send(command{Type: "key", Key: "enter", Modifiers: a.activeModifiers()}) {
+					a.consumeOnceModifiers()
+				}
 				a.pad.haptic.Light()
 			}
 			enterBtn := ui.Box().KeepFocus().Role(ui.RoleButton).Label(t("return")).OnPointer(func(e ui.PointerEvent) {
