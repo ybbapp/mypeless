@@ -42,7 +42,7 @@ final class AudioCaptureService: @unchecked Sendable {
             stopLocked()
             do {
                 let session = AVAudioSession.sharedInstance()
-                try session.setCategory(.record, mode: .measurement)
+                try session.setCategory(.record, mode: .default)
                 try session.setActive(true)
 
                 let engine = AVAudioEngine()
@@ -146,7 +146,7 @@ final class AudioCaptureService: @unchecked Sendable {
         let pcmHandler = self.pcmChunkHandler
         queue.async { [weak self] in
             guard let self, self.isCapturing else { return }
-            let remaining = Int(AudioPCM.sampleRate * 60) - self.samples.count
+            let remaining = Int(AudioPCM.sampleRate * 300) - self.samples.count
             if remaining > 0 {
                 let accepted = Array(chunk.prefix(remaining))
                 self.samples.append(contentsOf: accepted)

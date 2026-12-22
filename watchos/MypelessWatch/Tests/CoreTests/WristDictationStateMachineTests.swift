@@ -6,22 +6,137 @@ import Testing
 struct WristDictationStateMachineTests {
     let base = Date(timeIntervalSince1970: 1_700_000_000)
 
-    @Test("抬腕自动开麦并在 1.5 秒无声后静默取消且不震动")
+    @Test("抬腕自动开麦并在 4.0 秒无声后静默取消且不震动")
     func silentRaiseCancelsQuietly() {
         var machine = WristDictationStateMachine()
+        #expect(machine.config.noSpeechTimeout == 4.0)
+        #expect(machine.config.speechThreshold == 0.012)
+        #expect(machine.config.maxDuration == 300)
+
         let startEffects = machine.handle(.wristRaised(at: base, autoRecordEnabled: true))
         #expect(startEffects == [.startRecording, .hapticStart])
         #expect(machine.phase == .probing(startedAt: base))
 
-        let midEffects = machine.handle(.audioLevel(rms: 0.01, at: base.addingTimeInterval(1.0)))
+        let midEffects = machine.handle(.audioLevel(rms: 0.005, at: base.addingTimeInterval(3.9)))
         #expect(midEffects.isEmpty)
         #expect(machine.phase == .probing(startedAt: base))
 
-        let timeoutEffects = machine.handle(.audioLevel(rms: 0.01, at: base.addingTimeInterval(1.5)))
+        let timeoutEffects = machine.handle(.audioLevel(rms: 0.005, at: base.addingTimeInterval(4.0)))
         #expect(timeoutEffects == [.cancelRecordingSilent, .returnedToIdle])
         #expect(!timeoutEffects.contains(.hapticFailure))
         #expect(!timeoutEffects.contains(.hapticStop))
         #expect(machine.phase == .idle)
+    }
+
+    @Test("captureStarted 重置 probing 起点，麦克风冷启 1.2 秒不吃掉 4.0 秒开口窗口")
+    func captureStartedResetsProbingWindow() {
+        var machine = WristDictationStateMachine()
+        _ = machine.handle(.wristRaised(at: base, autoRecordEnabled: true))
+        #expect(machine.phase == .probing(startedAt: base))
+
+        // AVAudioEngine finishes cold start 1.2s later.
+        let captureAt = base.addingTimeInterval(1.2)
+        let captureEffects = machine.handle(.captureStarted(at: captureAt))
+        #expect(captureEffects.isEmpty)
+        #expect(machine.phase == .probing(startedAt: captureAt))
+
+        // 4.0s after wrist raise (only 2.8s after captureStarted) must NOT cancel yet.
+        #expect(machine.handle(.tick(at: base.addingTimeInterval(4.0))).isEmpty)
+        #expect(machine.handle(.audioLevel(rms: 0.004, at: captureAt.addingTimeInterval(3.9))).isEmpty)
+        #expect(machine.phase == .probing(startedAt: captureAt))
+
+        // 4.0s after captureStarted (base + 5.2s) cancels silently.
+        let timeoutEffects = machine.handle(.tick(at: captureAt.addingTimeInterval(4.0)))
+        #expect(timeoutEffects == [.cancelRecordingSilent, .returnedToIdle])
+        #expect(machine.phase == .idle)
+    }
+
+    @Test("正常腕部说话音量 rms = 0.015 成功锁定语音")
+    func normalWristSpeechVolumeLocksSpeech() {
+        var machine = WristDictationStateMachine()
+        _ = machine.handle(.wristRaised(at: base, autoRecordEnabled: true))
+
+        let lockEffects = machine.handle(.audioLevel(rms: 0.015, at: base.addingTimeInterval(0.6)))
+        #expect(lockEffects == [.speechLocked])
+        #expect(machine.phase == .recording(startedAt: base))
+    }
+
+    @Test("收到流式 partial 文本时即使本地音量极低也立即锁定语音")
+    func partialTranscriptLocksSpeechEvenAtLowVolume() {
+        var machine = WristDictationStateMachine()
+        _ = machine.handle(.wristRaised(at: base, autoRecordEnabled: true))
+
+        #expect(machine.handle(.audioLevel(rms: 0.002, at: base.addingTimeInterval(0.8))).isEmpty)
+        #expect(machine.phase == .probing(startedAt: base))
+
+        let partialEffects = machine.handle(.partialTranscriptReceived(at: base.addingTimeInterval(1.0)))
+        #expect(partialEffects == [.speechLocked])
+        #expect(machine.phase == .recording(startedAt: base))
+
+        // Subsequent silence does NOT cancel recording once locked by partial transcript.
+        #expect(machine.handle(.tick(at: base.addingTimeInterval(6.0))).isEmpty)
+        #expect(machine.phase == .recording(startedAt: base))
+    }
+
+    @Test("AOD 屏幕变暗时正在说话不被误杀，变暗后持续静音 1.8 秒才收尾发送")
+    func aodDimProtectsActiveSpeechAndFinishesAfterDimmedSilence() {
+        var machine = WristDictationStateMachine()
+        _ = machine.handle(.wristRaised(at: base, autoRecordEnabled: true))
+        _ = machine.handle(.audioLevel(rms: 0.02, at: base.addingTimeInterval(0.5)))
+        #expect(machine.phase == .recording(startedAt: base))
+
+        // Screen dims at t=2.5s while user is still speaking.
+        let dimAt = base.addingTimeInterval(2.5)
+        #expect(machine.handle(.screenDimmed(at: dimAt)).isEmpty)
+        #expect(machine.phase == .recording(startedAt: base))
+
+        // User continues speaking at t=3.5s, 4.5s, 5.5s (past 2~3s AOD window).
+        let lastSpeechAt = base.addingTimeInterval(5.5)
+        #expect(machine.handle(.audioLevel(rms: 0.018, at: base.addingTimeInterval(3.5))).isEmpty)
+        #expect(machine.handle(.partialTranscriptReceived(at: base.addingTimeInterval(4.5))).isEmpty)
+        #expect(machine.handle(.audioLevel(rms: 0.015, at: lastSpeechAt)).isEmpty)
+        #expect(machine.phase == .recording(startedAt: base))
+
+        // User stops speaking after t=5.5s while screen remains dimmed.
+        #expect(machine.handle(.tick(at: lastSpeechAt.addingTimeInterval(1.7))).isEmpty)
+        #expect(machine.phase == .recording(startedAt: base))
+
+        // At 1.8s continuous silence after last speech, finish and send.
+        let finishEffects = machine.handle(.tick(at: lastSpeechAt.addingTimeInterval(1.8)))
+        #expect(finishEffects == [.finishAndSend, .hapticStop])
+        #expect(machine.phase == .sending)
+    }
+
+    @Test("AOD 变暗后若屏幕重新点亮则取消静音收尾；未说话阶段变暗持续静音静默取消")
+    func aodDimBrightenCancelsTimeoutAndProbingDimCancelsSilently() {
+        // Case 1: Brighten clears dimmed timer during recording.
+        var recMachine = WristDictationStateMachine()
+        _ = recMachine.handle(.manualToggle(at: base))
+        _ = recMachine.handle(.screenDimmed(at: base.addingTimeInterval(2.0)))
+        _ = recMachine.handle(.tick(at: base.addingTimeInterval(3.5)))
+        #expect(recMachine.phase == .recording(startedAt: base))
+        _ = recMachine.handle(.screenBrightened(at: base.addingTimeInterval(3.6)))
+        #expect(recMachine.handle(.tick(at: base.addingTimeInterval(10.0))).isEmpty)
+        #expect(recMachine.phase == .recording(startedAt: base))
+
+        // Case 2: Screen dims while still probing (never spoke) -> silent cancel after 1.8s dimmed silence.
+        var probeMachine = WristDictationStateMachine()
+        _ = probeMachine.handle(.wristRaised(at: base, autoRecordEnabled: true))
+        let probeDimAt = base.addingTimeInterval(1.0)
+        _ = probeMachine.handle(.screenDimmed(at: probeDimAt))
+        #expect(probeMachine.handle(.tick(at: probeDimAt.addingTimeInterval(1.7))).isEmpty)
+        let cancelEffects = probeMachine.handle(.tick(at: probeDimAt.addingTimeInterval(1.8)))
+        #expect(cancelEffects == [.cancelRecordingSilent, .returnedToIdle])
+        #expect(probeMachine.phase == .idle)
+
+        // Case 3: True wristLowered while dimmed still finishes immediately.
+        var lowerMachine = WristDictationStateMachine()
+        _ = lowerMachine.handle(.wristRaised(at: base, autoRecordEnabled: true))
+        _ = lowerMachine.handle(.audioLevel(rms: 0.02, at: base.addingTimeInterval(0.4)))
+        _ = lowerMachine.handle(.screenDimmed(at: base.addingTimeInterval(2.0)))
+        let lowerEffects = lowerMachine.handle(.wristLowered(at: base.addingTimeInterval(2.3)))
+        #expect(lowerEffects == [.finishAndSend, .hapticStop])
+        #expect(lowerMachine.phase == .sending)
     }
 
     @Test("检测到人声后锁定录音，垂腕自动结束并发送")
@@ -120,12 +235,12 @@ struct WristDictationStateMachineTests {
         #expect(machine.handle(.tick(at: failedAt.addingTimeInterval(1.8))) == [.returnedToIdle])
     }
 
-    @Test("录音达到上限 60 秒自动结束发送")
+    @Test("录音达到上限 300 秒（5 分钟）自动结束发送")
     func maxDurationFinishesRecording() {
         var machine = WristDictationStateMachine()
         _ = machine.handle(.manualToggle(at: base))
-        #expect(machine.handle(.tick(at: base.addingTimeInterval(59.9))).isEmpty)
-        #expect(machine.handle(.tick(at: base.addingTimeInterval(60.0))) == [.finishAndSend, .hapticStop])
+        #expect(machine.handle(.tick(at: base.addingTimeInterval(299.9))).isEmpty)
+        #expect(machine.handle(.tick(at: base.addingTimeInterval(300.0))) == [.finishAndSend, .hapticStop])
         #expect(machine.phase == .sending)
     }
 

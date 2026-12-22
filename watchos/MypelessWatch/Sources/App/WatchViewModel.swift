@@ -161,24 +161,47 @@ final class WatchViewModel: ObservableObject {
     }
 
     func handleWristStateChanged(scenePhase: ScenePhase, isLuminanceReduced: Bool) {
-        let isWristUp = (scenePhase == .active && !isLuminanceReduced)
-        defer { wasWristActive = isWristUp }
-
-        if isWristUp && !wasWristActive {
-            refreshBatteryState()
-            rollOverDailyStatsIfNeeded(at: Date())
-            // Wake straight into the last selected device; refresh silently in background.
-            probeAll(force: false)
-            if !store.hasDevices {
-                connectivity.requestSync()
+        let now = Date()
+        if scenePhase != .active {
+            wasWristActive = false
+            if machine.isListening {
+                let effects = machine.handle(.wristLowered(at: now))
+                apply(effects)
             }
-            guard !isSwitcherPresented && !isSettingsPresented && !isFaceCustomizerPresented else { return }
-            let effects = machine.handle(.wristRaised(at: Date(), autoRecordEnabled: store.autoRecordOnRaise))
-            apply(effects)
-        } else if !isWristUp && wasWristActive {
-            let effects = machine.handle(.wristLowered(at: Date()))
-            apply(effects)
+            return
         }
+
+        if isLuminanceReduced {
+            wasWristActive = false
+            if machine.isListening {
+                let effects = machine.handle(.screenDimmed(at: now))
+                if !effects.isEmpty {
+                    apply(effects)
+                }
+            }
+            return
+        }
+
+        let wasActive = wasWristActive
+        wasWristActive = true
+        if machine.isListening {
+            let brightenEffects = machine.handle(.screenBrightened(at: now))
+            if !brightenEffects.isEmpty {
+                apply(brightenEffects)
+            }
+        }
+
+        guard !wasActive else { return }
+        refreshBatteryState()
+        rollOverDailyStatsIfNeeded(at: now)
+        // Wake straight into the last selected device; refresh silently in background.
+        probeAll(force: false)
+        if !store.hasDevices {
+            connectivity.requestSync()
+        }
+        guard !isSwitcherPresented && !isSettingsPresented && !isFaceCustomizerPresented else { return }
+        let effects = machine.handle(.wristRaised(at: now, autoRecordEnabled: store.autoRecordOnRaise))
+        apply(effects)
     }
 
     func primaryActionTapped() {
@@ -373,6 +396,7 @@ final class WatchViewModel: ObservableObject {
     func removeManualDevice(id: String) {
         store.removeDevice(id: id)
         probeEngine.removeStates(for: [id])
+        autoSelectBestDeviceIfNeeded()
     }
 
     private func setupCallbacksIfNeeded() {
@@ -392,6 +416,7 @@ final class WatchViewModel: ObservableObject {
         if !result.removedDeviceIDs.isEmpty {
             probeEngine.removeStates(for: result.removedDeviceIDs)
         }
+        autoSelectBestDeviceIfNeeded()
         if result.changed || !store.devices.isEmpty {
             probeAll(force: true)
         }
@@ -442,6 +467,21 @@ final class WatchViewModel: ObservableObject {
         if case .online(_, let hostName, _, _, let endpoint) = state.status {
             store.recordMatchedEndpoint(endpoint, forDeviceID: deviceID, hostName: hostName)
         }
+        autoSelectBestDeviceIfNeeded()
+    }
+
+    private func autoSelectBestDeviceIfNeeded(forceBeforeRecording: Bool = false) {
+        if !forceBeforeRecording {
+            guard !machine.isListening && phase != .sending else { return }
+        }
+        guard let bestID = DeviceMerger.autoSelectDeviceID(
+            currentSelectedID: store.lastSelectedDeviceID,
+            devices: store.devices,
+            probeStates: probeEngine.probeStates
+        ), bestID != store.lastSelectedDeviceID else {
+            return
+        }
+        store.selectDevice(id: bestID)
     }
 
     private func prepareManualFormFromSelected() {
@@ -497,6 +537,7 @@ final class WatchViewModel: ObservableObject {
         for effect in effects {
             switch effect {
             case .startRecording:
+                autoSelectBestDeviceIfNeeded(forceBeforeRecording: true)
                 waveform.reset()
                 elapsedSeconds = 0
                 livePartialText = ""
@@ -564,7 +605,21 @@ final class WatchViewModel: ObservableObject {
             onPartial: { [weak self] text in
                 Task { @MainActor [weak self] in
                     guard let self, self.activeSessionID == sessionID, self.machine.isListening else { return }
-                    self.livePartialText = text
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let changed = trimmed != self.livePartialText
+                    self.livePartialText = trimmed
+                    let isProbing: Bool
+                    if case .probing = self.machine.phase {
+                        isProbing = true
+                    } else {
+                        isProbing = false
+                    }
+                    if !trimmed.isEmpty && (changed || isProbing) {
+                        let effects = self.machine.handle(.partialTranscriptReceived(at: Date()))
+                        if !effects.isEmpty {
+                            self.apply(effects)
+                        }
+                    }
                 }
             },
             onFallbackActivated: { [weak self] in
@@ -624,6 +679,8 @@ final class WatchViewModel: ObservableObject {
                         }
                     }
                 )
+                let captureEffects = self.machine.handle(.captureStarted(at: Date()))
+                self.apply(captureEffects)
             } catch {
                 let cancelledStream = self.activeStream
                 let usedLegacy = self.activeStreamUsedLegacyState
@@ -746,6 +803,7 @@ final class WatchViewModel: ObservableObject {
                 probeEngine.markOffline(deviceID: deviceID, reason: "离线")
                 let effects = machine.handle(.sendCompleted(.failure(message: "\(shortName) 不在线 · 点此切换"), at: Date()))
                 apply(effects)
+                autoSelectBestDeviceIfNeeded()
             }
         }
     }
@@ -775,21 +833,28 @@ final class WatchViewModel: ObservableObject {
 
     private func completeDictationError(_ error: MacClientError, deviceID: String, shortName: String) {
         let message: String
+        var shouldAutoSwitch = false
         switch error {
         case .unreachable, .routeVerificationFailed:
             probeEngine.markOffline(deviceID: deviceID, reason: "离线")
             message = "\(shortName) 不在线 · 点此切换"
+            shouldAutoSwitch = true
         case .unauthorized, .invalidToken:
             probeEngine.markOffline(deviceID: deviceID, reason: "配对已失效")
             message = error.userMessage
+            shouldAutoSwitch = true
         case .forbidden:
             probeEngine.markOffline(deviceID: deviceID, reason: "已被阻止")
             message = error.userMessage
+            shouldAutoSwitch = true
         default:
             message = error.userMessage
         }
         let effects = machine.handle(.sendCompleted(.failure(message: message), at: Date()))
         apply(effects)
+        if shouldAutoSwitch {
+            autoSelectBestDeviceIfNeeded()
+        }
     }
 
     private func startTickLoop() {

@@ -222,6 +222,149 @@ public enum DeviceMerger {
         return devices.max(by: { $0.lastUsedAt < $1.lastUsedAt })?.id
     }
 
+    /// Returns true when the host refers to a local LAN address (RFC1918 IPv4, `.local` mDNS,
+    /// or local IPv6 excluding Tailscale CGNAT/overlay prefixes).
+    public static func isLocalLANHost(_ rawHost: String) -> Bool {
+        let host = PairingAuth.cleanHost(rawHost).lowercased()
+        guard !host.isEmpty else { return false }
+        if host.hasSuffix(".local") {
+            return true
+        }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        if parts.count == 4 {
+            let octets = parts.compactMap { UInt8($0) }
+            if octets.count == 4 {
+                let a = octets[0]
+                let b = octets[1]
+                if a == 10 { return true }
+                if a == 172 && (16...31).contains(b) { return true }
+                if a == 192 && b == 168 { return true }
+                return false
+            }
+        }
+        if host.contains(":") {
+            if host.hasPrefix("fe80:") {
+                return true
+            }
+            if (host.hasPrefix("fc") || host.hasPrefix("fd")) && !host.hasPrefix("fd7a:115c:a1e0:") {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Automatically selects the best available paired Mac when the current selection is
+    /// empty, missing, offline, or not permission-ready.
+    ///
+    /// Rules:
+    /// 1. If `currentSelectedID` exists in `devices` and is `.online` with
+    ///    `remoteEnabled && injectEnabled`, keep it unchanged (respect manual choice).
+    /// 2. If `currentSelectedID` is empty, missing, `.offline`, or online with missing
+    ///    permissions (`!remoteEnabled || !injectEnabled`), pick the best candidate:
+    ///    - Tier 1: `online && remoteEnabled && injectEnabled` (Bonjour > private LAN > other,
+    ///      then lower `latencyMs`).
+    ///    - Tier 2 (only when current is absent/nil/offline and no Tier 1 exists): other `online`
+    ///      devices (same LAN priority and latency tie-breaking).
+    ///    - Otherwise keep `currentSelectedID`.
+    public static func autoSelectDeviceID(
+        currentSelectedID: String?,
+        devices: [SyncedMacDevice],
+        probeStates: [String: DeviceProbeState]
+    ) -> String? {
+        guard !devices.isEmpty else {
+            return nil
+        }
+
+        let currentDevice = currentSelectedID.flatMap { id in
+            devices.first(where: { $0.id == id })
+        }
+        let currentState = currentDevice.flatMap { probeStates[$0.id] }
+
+        // Rule 1: Never jump away from an online & ready selected device.
+        if let currentDevice, currentState?.isOnlineAndReady == true {
+            return currentDevice.id
+        }
+
+        let isCurrentAbsentOrOffline: Bool
+        let shouldAutoSwitch: Bool
+        if currentDevice == nil {
+            isCurrentAbsentOrOffline = true
+            shouldAutoSwitch = true
+        } else if let currentState {
+            switch currentState.status {
+            case .offline:
+                isCurrentAbsentOrOffline = true
+                shouldAutoSwitch = true
+            case .online(_, _, let remoteEnabled, let injectEnabled, _):
+                isCurrentAbsentOrOffline = false
+                shouldAutoSwitch = !(remoteEnabled && injectEnabled)
+            case .unknown, .probing:
+                isCurrentAbsentOrOffline = false
+                shouldAutoSwitch = false
+            }
+        } else {
+            isCurrentAbsentOrOffline = false
+            shouldAutoSwitch = false
+        }
+
+        guard shouldAutoSwitch else {
+            return currentSelectedID
+        }
+
+        struct Candidate {
+            let device: SyncedMacDevice
+            let latencyMs: Int
+            let localityRank: Int
+            let originalIndex: Int
+        }
+
+        func localityRank(for device: SyncedMacDevice, endpoint: MacEndpoint) -> Int {
+            let isBonjour = endpoint.isBonjour || device.endpoints.contains {
+                $0.isBonjour && $0.normalizedKey == endpoint.normalizedKey
+            }
+            if isBonjour { return 0 }
+            if isLocalLANHost(endpoint.host) { return 1 }
+            return 2
+        }
+
+        func isBetter(_ lhs: Candidate, _ rhs: Candidate) -> Bool {
+            if lhs.localityRank != rhs.localityRank { return lhs.localityRank < rhs.localityRank }
+            if lhs.latencyMs != rhs.latencyMs { return lhs.latencyMs < rhs.latencyMs }
+            if lhs.device.lastUsedAt != rhs.device.lastUsedAt {
+                return lhs.device.lastUsedAt > rhs.device.lastUsedAt
+            }
+            return lhs.originalIndex < rhs.originalIndex
+        }
+
+        var tier1: [Candidate] = []
+        var tier2: [Candidate] = []
+        for (index, device) in devices.enumerated() {
+            guard let state = probeStates[device.id],
+                  case .online(let latencyMs, _, let remoteEnabled, let injectEnabled, let matchedEndpoint) = state.status else {
+                continue
+            }
+            let candidate = Candidate(
+                device: device,
+                latencyMs: latencyMs,
+                localityRank: localityRank(for: device, endpoint: matchedEndpoint),
+                originalIndex: index
+            )
+            if remoteEnabled && injectEnabled {
+                tier1.append(candidate)
+            } else {
+                tier2.append(candidate)
+            }
+        }
+
+        if let bestTier1 = tier1.min(by: isBetter) {
+            return bestTier1.device.id
+        }
+        if isCurrentAbsentOrOffline, let bestTier2 = tier2.min(by: isBetter) {
+            return bestTier2.device.id
+        }
+        return currentSelectedID
+    }
+
     /// IME-style ordering:
     /// 1. Online & injectable (`remoteEnabled && injectEnabled`) by latency ascending
     /// 2. Online but permission/remote check needed by latency ascending
