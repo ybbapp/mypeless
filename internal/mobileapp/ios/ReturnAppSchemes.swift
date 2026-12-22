@@ -956,26 +956,29 @@ enum ReturnAppSourceCapture {
     // MARK: - SceneDelegate Discovery & Public-API Wrapping
 
     private static func findMainBundleSceneDelegateClasses() -> [AnyClass] {
+        guard let executablePath = Bundle.main.executablePath, !executablePath.isEmpty else {
+            return []
+        }
         var count: UInt32 = 0
-        guard let list = objc_copyClassList(&count) else { return [] }
-        defer { free(UnsafeMutableRawPointer(mutating: UnsafeRawPointer(list))) }
+        guard let classNames = objc_copyClassNamesForImage(executablePath, &count) else {
+            return []
+        }
+        defer { free(classNames) }
 
-        let mainExecutable = Bundle.main.executablePath
         var matches: [AnyClass] = []
         for index in 0..<Int(count) {
-            let cls: AnyClass = list[index]
-            // Pure C runtime conformance check first so +initialize is never triggered on unrelated classes.
-            guard class_conformsToProtocol(cls, UIWindowSceneDelegate.self)
-                || class_conformsToProtocol(cls, UISceneDelegate.self) else {
+            let nameCStr = classNames[index]
+            let name = String(cString: nameCStr)
+            guard name == "SceneDelegate" || name.hasSuffix(".SceneDelegate") else {
                 continue
             }
-            if let mainExecutable, let imageCStr = class_getImageName(cls) {
-                if String(cString: imageCStr) == mainExecutable {
-                    matches.append(cls)
-                    continue
-                }
+            // Pure C lookup and protocol check on main-image SceneDelegate only;
+            // never enumerate or message unrelated system runtime classes.
+            guard let cls: AnyClass = objc_lookUpClass(nameCStr) else {
+                continue
             }
-            if Bundle(for: cls) == Bundle.main {
+            if class_conformsToProtocol(cls, UIWindowSceneDelegate.self)
+                || class_conformsToProtocol(cls, UISceneDelegate.self) {
                 matches.append(cls)
             }
         }
