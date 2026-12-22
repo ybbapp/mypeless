@@ -82,7 +82,7 @@ watch_bundle_id="${host_bundle_id}.watchkitapp"
 xcrun --sdk iphoneos swiftc -sdk "$sdk" -target arm64-apple-ios16.0 -O -swift-version 5 \
     -application-extension -parse-as-library -module-name MypelessKeyboard \
     -Xlinker -e -Xlinker _NSExtensionMain -Xlinker -rpath -Xlinker @executable_path/../../Frameworks \
-    "$src/IMECompute.swift" "$src/MPYFile.swift" "$src/AssocPack.swift" "$src/IMEPackStore.swift" "$src/UserLexiconStore.swift" \
+    "$src/IMECompute.swift" "$src/MPYFile.swift" "$src/AssocPack.swift" "$src/IMEPackStore.swift" "$src/UserLexiconStore.swift" "$src/SyncedClipboardStore.swift" \
     "$src/MypelessKeyboard/"*.swift -o "$appex/MypelessKeyboard"
 
 dist="${IME_DIST:-$HOME/Library/Caches/mypeless/ime/v2}"

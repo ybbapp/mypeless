@@ -146,6 +146,32 @@ private final class UserLexiconBox {
     }
 }
 
+// Thread-safe holder so SyncedClipboardStore is initialized off the main thread
+// without blocking first-frame keyboard startup.
+private final class SyncedClipboardBox {
+    private let lock = NSLock()
+    private var store: SyncedClipboardStore?
+
+    func current() -> SyncedClipboardStore? {
+        lock.lock()
+        defer { lock.unlock() }
+        return store
+    }
+
+    func getOrCreate() -> SyncedClipboardStore {
+        if let existing = current() { return existing }
+        let created = SyncedClipboardStore()
+        lock.lock()
+        if let existing = store {
+            lock.unlock()
+            return existing
+        }
+        store = created
+        lock.unlock()
+        return created
+    }
+}
+
 // Actor isolation serializes page-cache access and keeps bundled/external pack
 // handles cached across words. Only pure local decode/prewarm and O(1) pointer
 // swaps run on this actor — never Keychain IPC, SHA-256 verification, or network I/O.
@@ -417,6 +443,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
     private let storeQueue = DispatchQueue(label: "mypeless.ime.store", qos: .utility, target: .global(qos: .utility))
     private let lexiconQueue = DispatchQueue(label: "mypeless.ime.lexicon", qos: .utility, target: .global(qos: .utility))
     private let userLexicon = UserLexiconBox()
+    private let syncedClipboard = SyncedClipboardBox()
     private var lexiconStore = SupplementaryLexicon.empty
     private var session = PinyinSession()
     private var dismissedAssocTail: String?
@@ -446,6 +473,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 
     // Clipboard quick-paste state
     private var clipState: TopStripView.ClipboardDisplay = .none
+    private var syncedClipOffer: SyncedClipboardStore.Item?
+    private var syncedClipExpiryTimer: Timer?
     private var clipChangeCount: Int?
     private var lastProbedClipCount: Int?
     private var initialClipboardProbeArmed = false
@@ -530,6 +559,8 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         topStrip.onPasteClipboard = { [weak self] in self?.pasteFromTopStrip() }
         topStrip.onPasteClipboardLink = { [weak self] in self?.pasteLinkFromTopStrip() }
         topStrip.onDismissClipboard = { [weak self] in self?.dismissClipboard() }
+        topStrip.onPasteSyncedClipboard = { [weak self] in self?.pasteSyncedClipboardFromTopStrip() }
+        topStrip.onDismissSyncedClipboard = { [weak self] in self?.dismissSyncedClipboard() }
         topStrip.onSwitchForAutofill = { [weak self] in self?.switchToSystemKeyboardForAutofill() }
         topStrip.onDismissAutofill = { [weak self] in self?.dismissAutofillPrompt() }
         topStrip.onReturnFromSuggestions = { [weak self] in self?.returnToIdleToolbar() }
@@ -625,8 +656,12 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(), { _, _, _, _, _ in
             DispatchQueue.main.async { NotificationCenter.default.post(name: .imeHostVoiceState, object: nil) }
         }, HostVoiceBridgeSpec.stateNotification(isBeta: Self.isBetaChannel) as CFString, nil, .deliverImmediately)
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque(), { _, _, _, _, _ in
+            DispatchQueue.main.async { NotificationCenter.default.post(name: .imeSyncedClipboardUpdated, object: nil) }
+        }, SyncedClipboardStore.updatedNotification, nil, .deliverImmediately)
         NotificationCenter.default.addObserver(self, selector: #selector(receive), name: .imeReady, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(handleHostVoiceStateNotification), name: .imeHostVoiceState, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(handleSyncedClipboardUpdated), name: .imeSyncedClipboardUpdated, object: nil)
         loadSupplementaryLexicon()
     }
 
@@ -693,6 +728,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             await packLoader.refreshPacks(shared: shared, into: worker)
         }
         loadAsyncStoreState(appearGeneration: currentAppear, fullAccess: shared)
+        refreshSyncedClipboardOffer(appearGeneration: currentAppear)
         scheduleDeferredClipboardProbe(appearGeneration: currentAppear)
     }
 
@@ -762,6 +798,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         hosts = []
         lastProbedClipCount = nil
         autofillDismissedInDocument = false
+        clearSyncedClipboardDisplay()
         clearClipboardDisplay()
         super.viewWillDisappear(animated)
     }
@@ -1201,7 +1238,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             let updated = clipboardHintDisplay(for: patterns)
             if clipState != updated {
                 clipState = updated
-                topStrip.setClipboard(updated)
+                syncClipboardTopStripDisplay()
             }
         }
     }
@@ -1225,6 +1262,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         topStrip.englishSuggestions.cancel()
         topStrip.setVoiceEnabled(!secure)
         if secure {
+            clearSyncedClipboardDisplay()
             clearClipboardDisplay()
         }
         pendingHeightSync = false
@@ -1553,12 +1591,14 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             if showingVoice { reject() }
             resetTyping(newField: true, clearProxyMarkedText: false)
             syncContextAssociation(allowDuringSelfEdit: true)
+            refreshSyncedClipboardOffer(appearGeneration: appearGeneration)
             scheduleDeferredClipboardProbe(appearGeneration: appearGeneration)
         } else if latestProfile != fieldProfile && !session.composing && queued.isEmpty {
             dismissRevertToRaw(syncStrip: false)
             if showingVoice { reject() }
             resetTyping(newField: true, clearProxyMarkedText: false)
             syncContextAssociation(allowDuringSelfEdit: true)
+            refreshSyncedClipboardOffer(appearGeneration: appearGeneration)
             scheduleDeferredClipboardProbe(appearGeneration: appearGeneration)
         } else if now > selfEditUntil && (session.composing || candidateExpanded || markedTextActive) {
             // Distinguish genuine external tap/cursor move from delayed host selectionDidChange
@@ -1778,6 +1818,11 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             topStrip.setMode(.idle)
             return
         }
+        if let offer = activeSyncedClipOffer(), !drawerOpen {
+            topStrip.setClipboard(.synced(originName: offer.originName, preview: offer.preview))
+            topStrip.setMode(.clipboard)
+            return
+        }
         if clipState != .none && !drawerOpen {
             topStrip.setClipboard(clipState)
             topStrip.setMode(.clipboard)
@@ -1853,7 +1898,112 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         cachedClipPreviewText = nil
         cachedExtractedLink = nil
         clipDetectedPatterns = nil
-        topStrip.setClipboard(.none)
+        syncClipboardTopStripDisplay()
+    }
+
+    // MARK: - Cross-Device Synced Clipboard Top-Strip Capsule (Shared AppGroup Store, Zero UIPasteboard Read)
+
+    private func activeSyncedClipOffer(nowMs: Int64 = SyncedClipboardStore.currentTimeMs()) -> SyncedClipboardStore.Item? {
+        guard !secure, let offer = syncedClipOffer else { return nil }
+        if offer.isExpired(nowMs: nowMs) {
+            clearSyncedClipboardDisplay()
+            return nil
+        }
+        return offer
+    }
+
+    private func syncClipboardTopStripDisplay() {
+        if let offer = activeSyncedClipOffer() {
+            topStrip.setClipboard(.synced(originName: offer.originName, preview: offer.preview))
+        } else {
+            topStrip.setClipboard(clipState)
+        }
+    }
+
+    private func clearSyncedClipboardDisplay() {
+        syncedClipExpiryTimer?.invalidate()
+        syncedClipExpiryTimer = nil
+        syncedClipOffer = nil
+        topStrip.setClipboard(clipState)
+    }
+
+    @objc private func handleSyncedClipboardUpdated() {
+        guard visible, !secure else { return }
+        refreshSyncedClipboardOffer(appearGeneration: appearGeneration)
+    }
+
+    private func refreshSyncedClipboardOffer(appearGeneration expectedGen: Int) {
+        guard !secure, hasFullAccess else {
+            clearSyncedClipboardDisplay()
+            syncTopStripMode()
+            return
+        }
+        let box = syncedClipboard
+        storeQueue.async { [weak self] in
+            let nowMs = SyncedClipboardStore.currentTimeMs()
+            let offer = box.getOrCreate().activeOffer(nowMs: nowMs)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.visible, self.appearGeneration == expectedGen else { return }
+                guard !self.secure, self.hasFullAccess else {
+                    self.clearSyncedClipboardDisplay()
+                    self.syncTopStripMode()
+                    return
+                }
+                self.syncedClipExpiryTimer?.invalidate()
+                self.syncedClipExpiryTimer = nil
+                self.syncedClipOffer = offer
+                if let offer {
+                    let delaySec = max(0.05, Double(offer.remainingMs(nowMs: nowMs)) / 1000.0)
+                    let targetSha = offer.sha256
+                    self.syncedClipExpiryTimer = Timer.scheduledTimer(withTimeInterval: delaySec, repeats: false) { [weak self] _ in
+                        guard let self, self.syncedClipOffer?.sha256 == targetSha else { return }
+                        self.clearSyncedClipboardDisplay()
+                        self.syncTopStripMode()
+                    }
+                }
+                self.syncClipboardTopStripDisplay()
+                self.syncTopStripMode()
+            }
+        }
+    }
+
+    private func pasteSyncedClipboardFromTopStrip() {
+        guard visible, !secure, let offer = activeSyncedClipOffer() else {
+            clearSyncedClipboardDisplay()
+            syncTopStripMode()
+            return
+        }
+        clearSyncedClipboardDisplay()
+        let box = syncedClipboard
+        let sha = offer.sha256
+        storeQueue.async {
+            box.getOrCreate().markConsumed(sha)
+        }
+        dismissRevertToRaw(syncStrip: false)
+        if drawerOpen { setDrawerOpen(false) }
+        if candidateExpanded { setCandidateExpanded(false) }
+        if markedTextActive { clearMarkedText(commit: false) }
+        if session.composing { _ = session.send(.reset) }
+        selfEditUntil = ProcessInfo.processInfo.systemUptime + 0.22
+        textDocumentProxy.insertText(offer.text)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.35)
+        rememberDocument()
+        grid.syncAutoCapitalization()
+        updateEnglishSuggestions()
+        updatePolish()
+        syncTopStripMode()
+    }
+
+    private func dismissSyncedClipboard() {
+        let sha = syncedClipOffer?.sha256
+        clearSyncedClipboardDisplay()
+        if let sha, !sha.isEmpty {
+            let box = syncedClipboard
+            storeQueue.async {
+                box.getOrCreate().markConsumed(sha)
+            }
+        }
+        syncTopStripMode()
     }
 
     private func clipboardHintDisplay(for patterns: InputFieldProfile.ClipboardPatterns) -> TopStripView.ClipboardDisplay {
@@ -1910,7 +2060,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                         accessibilityLabel: host.isEmpty ? "仅粘贴链接" : "仅粘贴链接：\(host)"
                     )
                 }
-                topStrip.setClipboard(clipState)
+                syncClipboardTopStripDisplay()
                 syncTopStripMode()
                 return
             }
@@ -1924,7 +2074,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
             cachedExtractedLink = nil
             clipDetectedPatterns = nil
             clipState = .preview(snippet: snippet)
-            topStrip.setClipboard(clipState)
+            syncClipboardTopStripDisplay()
             syncTopStripMode()
             return
         }
@@ -1934,7 +2084,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
         cachedExtractedLink = nil
         clipDetectedPatterns = nil
         clipState = .hint(label: "粘贴剪贴板")
-        topStrip.setClipboard(clipState)
+        syncClipboardTopStripDisplay()
         syncTopStripMode()
 
         let expectedCount = count
@@ -1953,7 +2103,7 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
                     let next = self.clipboardHintDisplay(for: patterns)
                     if self.clipState != next {
                         self.clipState = next
-                        self.topStrip.setClipboard(next)
+                        self.syncClipboardTopStripDisplay()
                     }
                     if self.drawerOpen {
                         self.refreshDrawerCardState()
@@ -4222,4 +4372,5 @@ final class KeyboardViewController: UIInputViewController, WKScriptMessageHandle
 private extension Notification.Name {
     static let imeReady = Notification.Name("mypeless.ime.result")
     static let imeHostVoiceState = Notification.Name("mypeless.ime.voice.state")
+    static let imeSyncedClipboardUpdated = Notification.Name("mypeless.ime.clipboard.updated")
 }

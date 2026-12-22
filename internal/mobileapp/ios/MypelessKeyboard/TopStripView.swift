@@ -22,6 +22,7 @@ final class TopStripView: UIView {
         case preview(snippet: String)
         case linkExtract(preferredTitles: [String], compactTitles: [String], secondaryTitle: String, accessibilityLabel: String)
         case pureLink(summary: String)
+        case synced(originName: String, preview: String)
     }
 
     // Precision Squircle elevated button used across idle and drawer top strip.
@@ -122,7 +123,7 @@ final class TopStripView: UIView {
         private var compactTitles: [String] = []
         private var secondaryTitle: String?
         private var lastCompact: Bool?
-        private var lastSymbolName = ""
+        private var lastSymbolName: String?
 
         override init(frame: CGRect) {
             super.init(frame: frame)
@@ -200,7 +201,7 @@ final class TopStripView: UIView {
             primaryButton.accessibilityLabel = accessibilityLabel
             secondaryButton.accessibilityLabel = secondaryAccessibilityLabel
             closeButton.accessibilityLabel = closeAccessibilityLabel
-            lastSymbolName = ""
+            lastSymbolName = nil
             setNeedsLayout()
         }
 
@@ -233,13 +234,19 @@ final class TopStripView: UIView {
             }
 
             let compact = stripHeight < 40
+            let hasIcon = !symbolName.isEmpty
+            iconView.isHidden = !hasIcon
             if lastCompact != compact || lastSymbolName != symbolName {
                 lastCompact = compact
                 lastSymbolName = symbolName
                 titleLabel.font = .systemFont(ofSize: compact ? 12 : 13, weight: .medium)
                 secondaryLabel.font = .systemFont(ofSize: compact ? 11.5 : 12.5, weight: .medium)
-                let iconCfg = UIImage.SymbolConfiguration(pointSize: compact ? 11.5 : 12.5, weight: .medium)
-                iconView.image = UIImage(systemName: symbolName, withConfiguration: iconCfg)
+                if hasIcon {
+                    let iconCfg = UIImage.SymbolConfiguration(pointSize: compact ? 11.5 : 12.5, weight: .medium)
+                    iconView.image = UIImage(systemName: symbolName, withConfiguration: iconCfg)
+                } else {
+                    iconView.image = nil
+                }
                 let closeCfg = UIImage.SymbolConfiguration(pointSize: compact ? 10 : 10.5, weight: .semibold)
                 closeIconView.image = UIImage(systemName: "xmark", withConfiguration: closeCfg)
             }
@@ -254,6 +261,7 @@ final class TopStripView: UIView {
             let leadPad: CGFloat = hasSecondary ? (compact ? 9 : 10) : (compact ? 10 : 11)
             let iconSize: CGFloat = compact ? 13 : 14
             let iconGap: CGFloat = hasSecondary ? 4.5 : 5
+            let iconAreaW: CGFloat = hasIcon ? (iconSize + iconGap) : 0
             let trailPad: CGFloat = hasSecondary ? (compact ? 7 : 8) : (compact ? 8 : 9)
 
             var secW: CGFloat = 0
@@ -268,7 +276,7 @@ final class TopStripView: UIView {
             }
 
             let secondaryChromeW: CGFloat = hasSecondary ? (hairline + secW) : 0
-            let chromeW = leadPad + iconSize + iconGap + trailPad + secondaryChromeW + hairline + closeW
+            let chromeW = leadPad + iconAreaW + trailPad + secondaryChromeW + hairline + closeW
 
             let font = titleLabel.font as Any
             func measure(_ text: String) -> CGFloat {
@@ -306,8 +314,12 @@ final class TopStripView: UIView {
 
             let mainW = max(0, desiredW - closeW - hairline - secondaryChromeW)
             primaryButton.frame = CGRect(x: 0, y: 0, width: mainW, height: capH)
-            iconView.frame = CGRect(x: leadPad, y: (capH - iconSize) / 2, width: iconSize, height: iconSize)
-            let labelX = leadPad + iconSize + iconGap
+            if hasIcon {
+                iconView.frame = CGRect(x: leadPad, y: (capH - iconSize) / 2, width: iconSize, height: iconSize)
+            } else {
+                iconView.frame = .zero
+            }
+            let labelX = leadPad + iconAreaW
             titleLabel.frame = CGRect(x: labelX, y: 0, width: max(0, mainW - labelX - trailPad), height: capH)
 
             let divH = max(8, capH - 14)
@@ -342,6 +354,8 @@ final class TopStripView: UIView {
     var onPasteClipboard: (() -> Void)?
     var onPasteClipboardLink: (() -> Void)?
     var onDismissClipboard: (() -> Void)?
+    var onPasteSyncedClipboard: (() -> Void)?
+    var onDismissSyncedClipboard: (() -> Void)?
     var onSwitchForAutofill: (() -> Void)?
     var onDismissAutofill: (() -> Void)?
     var onReturnFromSuggestions: (() -> Void)?
@@ -515,10 +529,12 @@ final class TopStripView: UIView {
         voiceArmedDot.isHidden = true
         voiceButton.addSubview(voiceArmedDot)
 
-        // Clipboard capsule (pure native UIButton capsule, never UIPasteControl)
+        // Clipboard capsule (pure native UIButton capsule, zero system paste control)
         clipCapsule.onPrimaryTap = { [weak self] in
             guard let self else { return }
             switch self.clipDisplay {
+            case .synced:
+                self.onPasteSyncedClipboard?()
             case .linkExtract, .pureLink:
                 self.onPasteClipboardLink?()
             case .hint, .preview:
@@ -528,7 +544,14 @@ final class TopStripView: UIView {
             }
         }
         clipCapsule.onSecondaryTap = { [weak self] in self?.onPasteClipboard?() }
-        clipCapsule.onDismissTap = { [weak self] in self?.onDismissClipboard?() }
+        clipCapsule.onDismissTap = { [weak self] in
+            guard let self else { return }
+            if case .synced = self.clipDisplay {
+                self.onDismissSyncedClipboard?()
+            } else {
+                self.onDismissClipboard?()
+            }
+        }
         idleContainer.addSubview(clipCapsule)
 
         // Autofill quick-switch capsule
@@ -883,6 +906,18 @@ final class TopStripView: UIView {
                 compactTitles: [summary],
                 accessibilityLabel: "粘贴链接：" + summary,
                 closeAccessibilityLabel: "忽略剪贴板提示"
+            )
+            clipCapsule.alpha = 1
+            clipCapsule.isHidden = mode != .clipboard
+        case .synced(let originName, let preview):
+            let formatted = SyncedClipboardCapsuleSpec.format(originName: originName, preview: preview)
+            clipCapsule.configure(
+                symbolName: "",
+                iconTint: Palette.mintIcon,
+                preferredTitles: formatted.preferredTitles,
+                compactTitles: formatted.compactTitles,
+                accessibilityLabel: formatted.accessibilityLabel,
+                closeAccessibilityLabel: "关闭同步剪贴板提示"
             )
             clipCapsule.alpha = 1
             clipCapsule.isHidden = mode != .clipboard

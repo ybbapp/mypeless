@@ -196,12 +196,21 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private let lanBrowser = LANBrowser()
     private let lexiconQueue = DispatchQueue(label: "mypeless.remote.lexicon", qos: .utility)
     private var userLexicon: UserLexiconStore?
+    private let clipboardQueue = DispatchQueue(label: "mypeless.remote.clipboard", qos: .utility)
+    private var syncedClipboard: SyncedClipboardStore?
     private lazy var hostVoiceBridge = HostVoiceBridge(owner: self)
 
     private func lexiconStore() -> UserLexiconStore {
         if let existing = userLexicon { return existing }
         let created = UserLexiconStore()
         userLexicon = created
+        return created
+    }
+
+    private func syncedClipboardStore() -> SyncedClipboardStore {
+        if let existing = syncedClipboard { return existing }
+        let created = SyncedClipboardStore()
+        syncedClipboard = created
         return created
     }
 
@@ -1055,6 +1064,82 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                 }
                 return
             case "deviceName": reply(.success(["name": mypelessDeviceName()]))
+            case "setSyncedClipboard":
+                let text = args["text"] as? String ?? ""
+                if !text.isEmpty && text.utf8.count > SyncedClipboardStore.maxTextBytes {
+                    reply(.failure(PluginFailure("too_large")))
+                    return
+                }
+                guard SyncedClipboardStore.isValidText(text) else {
+                    reply(.failure(PluginFailure("invalid")))
+                    return
+                }
+                let id = args["id"] as? String ?? ""
+                let sha256 = args["sha256"] as? String ?? ""
+                let preview = args["preview"] as? String ?? ""
+                let originName = args["originName"] as? String ?? ""
+                let rawCreated: Int64
+                if let v = args["createdAtMs"] as? Int64 {
+                    rawCreated = v
+                } else if let v = args["createdAtMs"] as? Int {
+                    rawCreated = Int64(v)
+                } else if let n = args["createdAtMs"] as? NSNumber, !(args["createdAtMs"] is Bool) {
+                    rawCreated = n.int64Value
+                } else {
+                    rawCreated = SyncedClipboardStore.currentTimeMs()
+                }
+                let createdAtMs = rawCreated > 0 ? rawCreated : SyncedClipboardStore.currentTimeMs()
+                let autoWrite = (args["autoWrite"] as? Bool) == true
+                let item = SyncedClipboardStore.Item(
+                    id: id,
+                    sha256: sha256,
+                    text: text,
+                    preview: preview,
+                    originName: originName,
+                    createdAtMs: createdAtMs
+                )
+                clipboardQueue.async { [weak self] in
+                    guard let self else {
+                        reply(.failure(PluginFailure("unavailable")))
+                        return
+                    }
+                    guard self.syncedClipboardStore().save(item, notify: true) else {
+                        reply(.failure(PluginFailure("unavailable")))
+                        return
+                    }
+                    if autoWrite {
+                        DispatchQueue.main.async {
+                            UIPasteboard.general.string = text
+                            reply(.success(nil))
+                        }
+                    } else {
+                        reply(.success(nil))
+                    }
+                }
+                return
+            case "readClipboard":
+                // Invoked strictly on explicit user tap ("发送手机剪贴板到电脑"), never polled silently.
+                DispatchQueue.main.async {
+                    let raw = UIPasteboard.general.string ?? ""
+                    let text = SyncedClipboardStore.capUTF8(raw, maxBytes: SyncedClipboardStore.maxTextBytes)
+                    reply(.success(["text": text]))
+                }
+                return
+            case "writeClipboard":
+                let text = args["text"] as? String ?? ""
+                if !text.isEmpty && text.utf8.count > SyncedClipboardStore.maxTextBytes {
+                    reply(.failure(PluginFailure("too_large")))
+                    return
+                }
+                guard SyncedClipboardStore.isValidText(text) else {
+                    reply(.failure(PluginFailure("invalid")))
+                    return
+                }
+                DispatchQueue.main.async {
+                    UIPasteboard.general.string = text
+                    reply(.success(nil))
+                }
+                return
             case "saveIMEConfig": try saveIMEConfig(args)
             case "loadIMEConfig": return reply(.success(loadIMEConfig()))
             case "saveIMEPrefs": try saveIMEPrefs(args)

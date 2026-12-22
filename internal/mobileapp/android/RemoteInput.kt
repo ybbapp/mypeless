@@ -1,6 +1,8 @@
 package dev.mygo
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -53,9 +55,24 @@ class RemoteInput : MyGoPlugin {
     private val packQueue = Executors.newSingleThreadExecutor()
     private val domainSyncQueue = Executors.newSingleThreadExecutor()
     private val lexiconQueue = Executors.newSingleThreadExecutor()
+    private val clipboardQueue = Executors.newSingleThreadExecutor()
     private val packs by lazy { IMEPackStore(File(PluginHost.context.noBackupFilesDir, "ime"), Os::rename) }
     private val userLexicon by lazy { UserLexiconStore(PluginHost.context.noBackupFilesDir) }
+    private val syncedClipboard by lazy { SyncedClipboardStore(PluginHost.context.noBackupFilesDir) }
     private val lanBrowser by lazy { LANBrowser(PluginHost.context) }
+
+    private fun readSystemClipboardText(): String = runCatching {
+        val cm = PluginHost.context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return@runCatching ""
+        val clip = cm.primaryClip ?: return@runCatching ""
+        if (clip.itemCount <= 0) return@runCatching ""
+        val raw = clip.getItemAt(0)?.coerceToText(PluginHost.context)?.toString().orEmpty()
+        SyncedClipboardStore.capUtf8(raw, SyncedClipboardStore.MAX_TEXT_BYTES)
+    }.getOrDefault("")
+
+    private fun writeSystemClipboardText(text: String) {
+        val cm = PluginHost.context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cm.setPrimaryClip(ClipData.newPlainText("Mypeless", text))
+    }
 
     private fun applyIMEPack(args: JSONObject) {
         val op = args.getString("op")
@@ -310,6 +327,75 @@ class RemoteInput : MyGoPlugin {
                     }
                 }
                 "deviceName" -> return reply.success(JSONObject().put("name", mypelessDeviceName(PluginHost.context)))
+                "setSyncedClipboard" -> {
+                    val text = args.optString("text", "")
+                    if (!SyncedClipboardStore.isValidText(text)) {
+                        return reply.failure(PluginFailure(method))
+                    }
+                    val id = args.optString("id", "")
+                    val sha256 = args.optString("sha256", "")
+                    val preview = args.optString("preview", "")
+                    val originName = args.optString("originName", "")
+                    val rawCreated = args.optLong("createdAtMs", 0L)
+                    val createdAtMs = if (rawCreated > 0L) rawCreated else System.currentTimeMillis()
+                    val autoWrite = args.optBoolean("autoWrite", false)
+                    val item = SyncedClipboardStore.Item(
+                        id = id,
+                        sha256 = sha256,
+                        text = text,
+                        preview = preview,
+                        originName = originName,
+                        createdAtMs = createdAtMs
+                    )
+                    return clipboardQueue.execute {
+                        try {
+                            if (!syncedClipboard.save(item, notify = true)) {
+                                reply.failure(PluginFailure(method))
+                                return@execute
+                            }
+                            if (autoWrite) {
+                                Handler(Looper.getMainLooper()).post {
+                                    try {
+                                        writeSystemClipboardText(text)
+                                        reply.success(null)
+                                    } catch (_: Exception) {
+                                        reply.failure(PluginFailure(method))
+                                    }
+                                }
+                            } else {
+                                reply.success(null)
+                            }
+                        } catch (_: Exception) {
+                            reply.failure(PluginFailure(method))
+                        }
+                    }
+                }
+                "readClipboard" -> {
+                    Handler(Looper.getMainLooper()).post {
+                        try {
+                            val text = readSystemClipboardText()
+                            reply.success(JSONObject().put("text", text))
+                        } catch (_: Exception) {
+                            reply.failure(PluginFailure(method))
+                        }
+                    }
+                    return
+                }
+                "writeClipboard" -> {
+                    val text = args.optString("text", "")
+                    if (!SyncedClipboardStore.isValidText(text)) {
+                        return reply.failure(PluginFailure(method))
+                    }
+                    Handler(Looper.getMainLooper()).post {
+                        try {
+                            writeSystemClipboardText(text)
+                            reply.success(null)
+                        } catch (_: Exception) {
+                            reply.failure(PluginFailure(method))
+                        }
+                    }
+                    return
+                }
                 "saveIMEConfig" -> saveIMEConfig(args)
                 "loadIMEConfig" -> return reply.success(loadIMEConfig())
                 "saveIMEPrefs" -> saveIMEPrefs(args)

@@ -1697,3 +1697,80 @@ enum VoiceDeckStageSpec {
         return .spectrum
     }
 }
+
+// MARK: - Synced Clipboard Top-Strip Capsule Spec
+
+enum SyncedClipboardCapsuleSpec {
+    static let defaultOriginName = "Mac"
+
+    struct Formatted: Equatable, Sendable {
+        let preferredTitles: [String]
+        let compactTitles: [String]
+        let accessibilityLabel: String
+    }
+
+    static func sanitizeSingleLine(_ text: String, maxChars: Int) -> String {
+        let limit = maxChars > 0 ? maxChars : 24
+        var out = ""
+        out.reserveCapacity(min(text.count, limit + 1))
+        var pendingSpace = false
+        var count = 0
+        for ch in text {
+            if ch.isWhitespace || ch.isNewline {
+                if count > 0 { pendingSpace = true }
+                continue
+            }
+            if pendingSpace {
+                if count + 1 >= limit {
+                    out.append("…")
+                    return out
+                }
+                out.append(" ")
+                count += 1
+                pendingSpace = false
+            }
+            if count >= limit {
+                out.append("…")
+                return out
+            }
+            out.append(ch)
+            count += 1
+        }
+        return out
+    }
+
+    static func normalizedOrigin(_ originName: String) -> String {
+        let trimmed = originName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return defaultOriginName }
+        return sanitizeSingleLine(trimmed, maxChars: 12)
+    }
+
+    static func format(originName: String, preview: String, text: String = "") -> Formatted {
+        let origin = normalizedOrigin(originName)
+        let source = preview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? text : preview
+        let fullSnippet = sanitizeSingleLine(source, maxChars: 24)
+        let medSnippet = sanitizeSingleLine(source, maxChars: 16)
+        let shortSnippet = sanitizeSingleLine(source, maxChars: 10)
+
+        var preferred = [String]()
+        var compact = [String]()
+        if !fullSnippet.isEmpty {
+            preferred.append("📋 \(origin): \(fullSnippet)")
+            if medSnippet != fullSnippet {
+                preferred.append("📋 \(origin): \(medSnippet)")
+            }
+            compact.append("📋 \(origin): \(shortSnippet)")
+        }
+        preferred.append("📋 \(origin)")
+        compact.append("📋 \(origin)")
+
+        let a11y = fullSnippet.isEmpty
+            ? "粘贴来自\(origin)的剪贴板"
+            : "粘贴来自\(origin)的剪贴板：\(fullSnippet)"
+        return Formatted(
+            preferredTitles: preferred,
+            compactTitles: compact,
+            accessibilityLabel: a11y
+        )
+    }
+}

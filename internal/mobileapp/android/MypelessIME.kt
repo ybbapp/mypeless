@@ -110,6 +110,7 @@ class MypelessIME : InputMethodService() {
     private val prefs by lazy { getSharedPreferences("mypeless_ime_config", MODE_PRIVATE) }
     private val imePrefs by lazy { getSharedPreferences("mypeless_ime_prefs", MODE_PRIVATE) }
     private val clipboard by lazy { getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager }
+    private val syncedClipboardStore by lazy { SyncedClipboardStore(noBackupFilesDir) }
 
     private lateinit var keyboard: IMEKeyboard
     private lateinit var preview: TextView
@@ -224,6 +225,23 @@ class MypelessIME : InputMethodService() {
     private var clipPromptExtractedUrl: String? = null
     private var clipPromptKey = 0L
 
+    // Cross-device synced clipboard offer state (shared noBackupFilesDir/synced_clipboard.json)
+    private var syncedClipOffer: SyncedClipboardStore.Item? = null
+    private val syncedClipExpiryRunnable = Runnable {
+        if (syncedClipOffer != null) {
+            syncedClipOffer = null
+            if (::keyboard.isInitialized) refreshTopStrip()
+        }
+    }
+    private val syncedClipListener: () -> Unit = {
+        main.post {
+            if (::keyboard.isInitialized) {
+                refreshSyncedClipboardOffer()
+                refreshTopStrip()
+            }
+        }
+    }
+
     private val clipListener = ClipboardManager.OnPrimaryClipChangedListener {
         syntheticClipSeq++
         if (::keyboard.isInitialized && !input.session.secure) {
@@ -238,6 +256,7 @@ class MypelessIME : InputMethodService() {
     override fun onCreate() {
         super.onCreate()
         runCatching { clipboard?.addPrimaryClipChangedListener(clipListener) }
+        SyncedClipboardStore.addListener(syncedClipListener)
         lexiconWorker.execute { ensureUserLexiconOnBackground() }
         input.session.onTransformCandidates = { raw, candidates, previous, gen, secure ->
             if (secure) {
@@ -547,6 +566,7 @@ class MypelessIME : InputMethodService() {
         clearInlineSuggestions(refresh = false)
         clearComposingText(erase = true)
         dismissVoiceRevertOffer(refresh = false)
+        main.removeCallbacks(syncedClipExpiryRunnable)
         if (hasActiveVoiceFlow) {
             // Erase unfinished inline draft on the leaving editor before detaching.
             clearVoiceComposingSpan(erase = true)
@@ -580,8 +600,10 @@ class MypelessIME : InputMethodService() {
         choice = prefs.getString("keyboardChoice", "").orEmpty()
         if (input.session.secure) {
             clearSensitiveClipCache()
+            clearSyncedClipboardState()
         } else {
             inspectClipboardForPrompt()
+            refreshSyncedClipboardOffer()
         }
         discover()
         if (hasActiveVoiceFlow && !currentProfile.secure) {
@@ -602,6 +624,7 @@ class MypelessIME : InputMethodService() {
         clearInlineSuggestions(refresh = false)
         clearComposingText(erase = true)
         dismissVoiceRevertOffer(refresh = false)
+        main.removeCallbacks(syncedClipExpiryRunnable)
         if (finishingInput) {
             clearVoiceComposingSpan(erase = true)
             if (listening) {
@@ -634,6 +657,8 @@ class MypelessIME : InputMethodService() {
         voiceRevertOffer = null
         clearInlineSuggestions(refresh = false)
         runCatching { clipboard?.removePrimaryClipChangedListener(clipListener) }
+        SyncedClipboardStore.removeListener(syncedClipListener)
+        clearSyncedClipboardState()
         clearSensitiveClipCache()
         clearSession()
         input.destroy()
@@ -924,6 +949,72 @@ class MypelessIME : InputMethodService() {
     internal fun dismissQuickClipboard() {
         if (clipPromptKey != 0L) lastHandledClipKey = clipPromptKey
         clearSensitiveClipCache()
+        refreshTopStrip()
+    }
+
+    // ---- Cross-device synced clipboard offer (noBackupFilesDir/synced_clipboard.json) ----
+
+    private fun clearSyncedClipboardState() {
+        main.removeCallbacks(syncedClipExpiryRunnable)
+        syncedClipOffer = null
+    }
+
+    private fun refreshSyncedClipboardOffer() {
+        main.removeCallbacks(syncedClipExpiryRunnable)
+        if (input.session.secure) {
+            syncedClipOffer = null
+            return
+        }
+        val now = System.currentTimeMillis()
+        val offer = runCatching { syncedClipboardStore.activeOffer(now) }.getOrNull()
+        syncedClipOffer = offer
+        if (offer != null) {
+            val delayMs = offer.remainingMs(now).coerceAtLeast(50L)
+            main.postDelayed(syncedClipExpiryRunnable, delayMs)
+        }
+    }
+
+    private fun activeSyncedClipOffer(): SyncedClipboardStore.Item? {
+        if (input.session.secure) {
+            clearSyncedClipboardState()
+            return null
+        }
+        val offer = syncedClipOffer ?: return null
+        if (offer.isExpired()) {
+            clearSyncedClipboardState()
+            return null
+        }
+        return offer
+    }
+
+    internal fun pasteSyncedClipboard() {
+        val offer = activeSyncedClipOffer() ?: run {
+            refreshTopStrip()
+            return
+        }
+        clearSyncedClipboardState()
+        syncedClipboardStore.markConsumed(offer.sha256)
+        if (cachedClipText == offer.text) {
+            if (clipPromptKey != 0L) lastHandledClipKey = clipPromptKey
+            clearSensitiveClipCache()
+        }
+        input.settle {
+            currentInputConnection?.commitText(offer.text, 1)
+            resetComposingTracking()
+            refreshTopStrip()
+        }
+    }
+
+    internal fun dismissSyncedClipboard() {
+        val offer = syncedClipOffer
+        clearSyncedClipboardState()
+        if (offer != null) {
+            syncedClipboardStore.markConsumed(offer.sha256)
+            if (cachedClipText == offer.text) {
+                if (clipPromptKey != 0L) lastHandledClipKey = clipPromptKey
+                clearSensitiveClipCache()
+            }
+        }
         refreshTopStrip()
     }
 
@@ -1523,11 +1614,21 @@ class MypelessIME : InputMethodService() {
             }
         }
 
-        // Priority 5 & 6: Clipboard quick-paste capsule OR minimal idle toolbar
+        // Priority 5 & 6: Synced clipboard offer / local clipboard quick-paste capsule OR minimal idle toolbar
+        val syncedOffer = activeSyncedClipOffer()
+        val syncedLabel = syncedOffer?.let {
+            SyncedClipboardStore.formatCapsuleLabel(
+                originName = it.originName,
+                preview = it.preview,
+                text = it.text,
+                maxPreviewChars = if (keyboard.landscape) 16 else 22
+            )
+        }
         keyboard.topStrip.showIdle(
             statusDotColor = hostStatusColor(),
             clipLabel = clipPromptLabel,
             clipExtractedUrl = clipPromptExtractedUrl,
+            syncedClipLabel = syncedLabel,
             canPolish = canShowInlinePolish()
         )
     }
