@@ -878,11 +878,19 @@ func (s *omniStreamSession) previewForFinish(ctx context.Context) (string, int) 
 }
 
 func omniSilentTail(pcm []byte) bool {
-	for len(pcm) >= 2 {
-		if math.Abs(float64(int16(binary.LittleEndian.Uint16(pcm)))) >= 0.003*32768 {
+	total := len(pcm) / 2
+	if total == 0 {
+		return true
+	}
+	step := omniSampleRate * omniPauseWindowMS / 1000
+	if step <= 0 {
+		step = 800
+	}
+	for pos := 0; pos < total; pos += step {
+		count := min(step, total-pos)
+		if omniWindowRMS(pcm, pos, count) >= omniPauseThreshold {
 			return false
 		}
-		pcm = pcm[2:]
 	}
 	return true
 }
@@ -919,9 +927,9 @@ func (s *omniStreamSession) finish(ctx context.Context, incremental bool) (domai
 	done := s.pieceCommitted
 	texts := slices.Clone(s.pieceTexts)
 	lang := s.pieceLanguage
-	if covered > 0 && done == 0 {
+	usedPreview := covered > 0 && done == 0
+	if usedPreview {
 		done = covered
-		texts = []string{prefix}
 	}
 	tail := s.audio[done-s.audioStart:]
 	previewText := s.asm.text()
@@ -930,11 +938,18 @@ func (s *omniStreamSession) finish(ctx context.Context, incremental bool) (domai
 	leasePtr := &s.lease
 	s.mu.Unlock()
 
+	if usedPreview {
+		texts = []string{trimOmniEcho(ctx, prefix, false, s.bias.terms, nil)}
+	}
+
 	tailText := ""
 	tailLang := ""
 	sessionReused := false
+	tailSkippedSilent := false
 	var err error
-	if len(tail) > 0 {
+	if len(tail) > 0 && done > 0 && omniSilentTail(tail) {
+		tailSkippedSilent = true
+	} else if len(tail) > 0 {
 		var known omniPrior
 		if covered == 0 && sessionID != "" && wsBaseByte <= done {
 			known.session = sessionID
@@ -953,8 +968,12 @@ func (s *omniStreamSession) finish(ctx context.Context, incremental bool) (domai
 	if lang == "" {
 		lang = configValue(s.langHint, tailLang)
 	}
-	log.Printf("sglang-omni stream finished: model=%s pieces=%d committed_sec=%.2f tail_sec=%.2f lang=%q detected=%q session_reuse=%v guess_auto_lang=false",
-		s.spec.ID, len(texts), float64(done)/float64(omniSampleRate*2), float64(len(tail))/float64(omniSampleRate*2), s.langHint, lang, sessionReused)
+	tailSec := float64(len(tail)) / float64(omniSampleRate*2)
+	if tailSkippedSilent {
+		tailSec = 0
+	}
+	log.Printf("sglang-omni stream finished: model=%s pieces=%d committed_sec=%.2f tail_sec=%.2f skipped_silent_tail=%v lang=%q detected=%q session_reuse=%v guess_auto_lang=false",
+		s.spec.ID, len(texts), float64(done)/float64(omniSampleRate*2), tailSec, tailSkippedSilent, s.langHint, lang, sessionReused)
 	fullText := joinOmniParts(append(texts, tailText))
 	result, err := transcription(fullText, lang)
 	return result, done > 0 && err == nil, err

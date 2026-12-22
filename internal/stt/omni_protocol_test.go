@@ -299,6 +299,405 @@ func TestOmniEchoTrimming(t *testing.T) {
 	}
 }
 
+func TestOmniEchoTrimmingRegression891AndHardening(t *testing.T) {
+	// Exact #891 prompt suffix: term #39 ("蒋老师") followed by 60 terms in exact prompt order.
+	prompt891 := []string{
+		"占位词", "蒋老师", "CEC", "HDMI", "DB", "PR", "SQL", "TZ", "CA", "Decision",
+		"Prompt", "Vegetable", "CO", "HomeKit", "iCloud", "叶哥", "ELI5", "JS", "Command", "WebSocket",
+		"Gemini", "ID", "Tab", "Agent", "RTK", "QA", "V2EX", "Android", "Windows", "iOS",
+		"macOS", "Apple", "JSON", "微信", "Plus", "API", "Agent Loop", "Antigravity", "Apple TV", "BlackHole",
+		"CID", "CLI", "DDL", "DeepSeek", "Git", "Git Flow", "Herdr", "JSBridge", "MAC 地址", "Mac mini",
+		"Mypeless", "OTel", "OpenAI", "Potato Mode", "Profile", "Sense Local", "Skill", "Spotify", "Surge", "Team Leader",
+		"Typeless", "Vibe Coding",
+	}
+	echo891 := "Ning老师， CEC， HDMI， DB， PR， SQL， TZ， CA， Decision， Prompt， Vegetable， CO， HomeKit， iCloud，叶哥，ELI5，JS， Command， WebSocket，Gemini，ID，Tab，Agent，RTK，QA，V2EX，Android，Windows，iOS，macOS，Apple，JSON，微信，Plus，API，Agent Loop，Antigravity，Apple TV，BlackHole，CID，CLI，DDL，DeepSeek，Git，Git Flow，Herdr，JSBridge，MAC 地址，Mac mini，Mypeless，OTel，OpenAI，Potato Mode，Profile，Sense Local，Skill，Spotify，Surge，Team Leader，Typeless，Vibe Coding。"
+
+	t.Run("exact 891 after spoken sentence", func(t *testing.T) {
+		spoken := "把这个安装位置变成薄片。"
+		full := spoken + echo891
+		recheckCalls := 0
+		got := trimOmniEcho(context.Background(), full, false, prompt891, func(context.Context) (string, error) {
+			recheckCalls++
+			return spoken, nil
+		})
+		if got != spoken || recheckCalls != 1 {
+			t.Fatalf("got=%q calls=%d, want %q (1 call)", got, recheckCalls, spoken)
+		}
+		// Must also trim cleanly with nil recheck (WS preview guard).
+		if gotNil := trimOmniEcho(context.Background(), full, false, prompt891, nil); gotNil != spoken {
+			t.Fatalf("nil recheck got=%q, want %q", gotNil, spoken)
+		}
+	})
+
+	t.Run("exact 891 standalone tail", func(t *testing.T) {
+		got := trimOmniEcho(context.Background(), echo891, false, prompt891, func(context.Context) (string, error) {
+			return "", nil
+		})
+		if got != "" {
+			t.Fatalf("standalone 891 got=%q, want empty", got)
+		}
+		if gotNil := trimOmniEcho(context.Background(), echo891, false, prompt891, nil); gotNil != "" {
+			t.Fatalf("standalone 891 nil recheck got=%q, want empty", gotNil)
+		}
+	})
+
+	t.Run("mid-list garbled item in 5-term prompt-order echo", func(t *testing.T) {
+		terms := []string{"Alpha", "Beta", "Gamma", "Delta", "Epsilon"}
+		input := "今天先这样。Alpha, Beta, Gammma, Delta, Epsilon。"
+		got := trimOmniEcho(context.Background(), input, false, terms, func(context.Context) (string, error) {
+			return "今天先这样。", nil
+		})
+		if got != "今天先这样。" {
+			t.Fatalf("mid-list garbled got=%q, want %q", got, "今天先这样。")
+		}
+		if gotNil := trimOmniEcho(context.Background(), input, false, terms, nil); gotNil != "今天先这样。" {
+			t.Fatalf("mid-list garbled nil recheck got=%q, want %q", gotNil, "今天先这样。")
+		}
+	})
+
+	t.Run("normal prose followed by terms not falsely eaten", func(t *testing.T) {
+		terms := []string{"Mypeless", "Qwen3-ASR", "PureGo"}
+
+		// Normal speech without list comma before first term: zero recheck, kept intact.
+		for _, text := range []string{
+			"我们用 Mypeless。",
+			"我们用 Mypeless 和 Qwen3-ASR 做测试。",
+			"我们用 Mypeless, Qwen3-ASR, PureGo。",
+		} {
+			calls := 0
+			got := trimOmniEcho(context.Background(), text, false, terms, func(context.Context) (string, error) {
+				calls++
+				return "", nil
+			})
+			if got != text || calls != 0 {
+				t.Fatalf("normal prose %q: got=%q calls=%d", text, got, calls)
+			}
+		}
+
+		// Prose clause + comma + 3 terms when plain transcript actually heard them: kept intact.
+		spokenWithList := "今天我们要测试，Mypeless, Qwen3-ASR, PureGo。"
+		got := trimOmniEcho(context.Background(), spokenWithList, false, terms, func(context.Context) (string, error) {
+			return spokenWithList, nil
+		})
+		if got != spokenWithList {
+			t.Fatalf("heard prose+list mutated: got=%q, want %q", got, spokenWithList)
+		}
+
+		// Prose clause + comma + 3 echoed terms when plain only heard the prose clause:
+		// trims only the echoed list and preserves the spoken prose prefix.
+		gotTrimmed := trimOmniEcho(context.Background(), spokenWithList, false, terms, func(context.Context) (string, error) {
+			return "今天我们要测试。", nil
+		})
+		if gotTrimmed != "今天我们要测试" {
+			t.Fatalf("prose prefix eaten: got=%q, want %q", gotTrimmed, "今天我们要测试")
+		}
+
+		// With nil recheck (WS preview), 3-term comma list after prose clause is not dropped.
+		proseClause := "今天我们要测试的是，Mypeless, Qwen3-ASR, PureGo。"
+		if gotNil := trimOmniEcho(context.Background(), proseClause, false, terms, nil); gotNil != proseClause {
+			t.Fatalf("nil recheck mutated prose+3-term list: got=%q, want %q", gotNil, proseClause)
+		}
+	})
+}
+
+func makeAmbientNoiseChunk(seconds float64) domain.AudioChunk {
+	// Deterministic ambient noise matching real Mac mic noise floor:
+	// RMS ~0.0071 (< 0.012 omniPauseThreshold) with peaks of 0.025.
+	n := int(seconds * omniSampleRate)
+	samples := make([]float32, n)
+	for i := range samples {
+		v := float32(0.006)
+		if i%40 == 0 {
+			v = 0.025
+		}
+		if i%2 == 1 {
+			v = -v
+		}
+		samples[i] = v
+	}
+	return domain.AudioChunk{
+		Format:  domain.AudioFormat{SampleRate: omniSampleRate, Channels: 1},
+		Samples: samples,
+	}
+}
+
+func TestOmniSilentTailWindowRMS(t *testing.T) {
+	if !omniSilentTail(nil) || !omniSilentTail([]byte{}) {
+		t.Fatal("empty buffer must be silent")
+	}
+
+	// Real-world ambient noise floor (RMS ~0.0071, peak 0.025) must be treated as silent.
+	ambientPCM := convertChunkToPCM16(makeAmbientNoiseChunk(1.4))
+	if !omniSilentTail(ambientPCM) {
+		t.Fatal("ambient noise tail (RMS ~0.007, peak 0.025) should be silent")
+	}
+
+	// Speech window (RMS 0.03) must be treated as voiced.
+	speechPCM := convertChunkToPCM16(makeLoudChunk(0.2, 0.03))
+	if omniSilentTail(speechPCM) {
+		t.Fatal("speech window (RMS 0.03) should not be silent")
+	}
+
+	// Ambient noise followed by a short trailing partial window of speech (20ms at RMS 0.03) must be voiced.
+	mixed := append(convertChunkToPCM16(makeAmbientNoiseChunk(0.5)), convertChunkToPCM16(makeLoudChunk(0.02, 0.03))...)
+	if omniSilentTail(mixed) {
+		t.Fatal("ambient noise with voiced trailing partial window should not be silent")
+	}
+
+	// Single loud spike producing window RMS >= 0.012 (0.5 / sqrt(800) ≈ 0.0177) must be non-silent.
+	spikeChunk := makeSilentChunk(0.05)
+	spikeChunk.Samples[10] = 0.5
+	if omniSilentTail(convertChunkToPCM16(spikeChunk)) {
+		t.Fatal("loud spike with window RMS >= 0.012 should not be silent")
+	}
+}
+
+func TestOmniFinishIncrementalSkipsAmbientNoiseTailAndTrimsPreviewEcho(t *testing.T) {
+	t.Run("skips transcribeFinal on ambient noise tail after preview", func(t *testing.T) {
+		var finalCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/audio/transcriptions" {
+				finalCalls.Add(1)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, "data: {\"type\":\"transcript.text.done\",\"text\":\"N.\",\"generation_metadata\":{\"generated_token_count\":2,\"language\":\"zh\",\"finish_reason\":\"stop\"}}\n\ndata: [DONE]\n\n")
+				return
+			}
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			if _, _, err := conn.Read(r.Context()); err != nil {
+				return
+			}
+			_ = writeOmniWSJSON(r.Context(), conn, map[string]string{"type": "transcription_session.updated", "session_id": "ambient-tail"})
+			for i := 1; ; i++ {
+				if _, _, err := conn.Read(r.Context()); err != nil {
+					return
+				}
+				if i == 30 {
+					_ = writeOmniWSJSON(r.Context(), conn, omniRealtimeEvent{
+						Type:  "transcription.segment",
+						Index: 1,
+						Text:  "实时预览已经完整。",
+					})
+				}
+			}
+		}))
+		defer srv.Close()
+
+		var port int
+		_, _ = fmt.Sscanf(strings.TrimPrefix(srv.URL, "http://127.0.0.1:"), "%d", &port)
+		engine := NewOmni(nil)
+		engine.endpointFn = func(context.Context, string) (*omniLease, error) {
+			return &omniLease{
+				mgr: NewOmniManager(WithOmniManagerHome(func() (string, error) { return t.TempDir(), nil })),
+				ep:  OmniEndpoint{Host: "127.0.0.1", Port: port, ModelID: "Qwen3-ASR-1.7B-4bit", Model: "Qwen3-ASR-1.7B-4bit"},
+			}, nil
+		}
+
+		partial := make(chan struct{}, 2)
+		session, err := engine.StartStream(t.Context(), defaultOmniOpts(), func(domain.PartialTranscript) {
+			select {
+			case partial <- struct{}{}:
+			default:
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer session.Cancel()
+
+		_ = session.PushAudio(makeLoudChunk(3.0, 0.3))
+		select {
+		case <-partial:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for realtime preview")
+		}
+		// Push 1.4s of ambient-noise PTT release tail (RMS ~0.007, peak 0.025).
+		_ = session.PushAudio(makeAmbientNoiseChunk(1.4))
+
+		tr, incremental, err := session.(domain.IncrementalStreamingSTTSession).FinishIncremental(t.Context())
+		if err != nil || !incremental {
+			t.Fatalf("FinishIncremental: incremental=%v err=%v", incremental, err)
+		}
+		if tr.Text != "实时预览已经完整。" {
+			t.Fatalf("text = %q, want %q", tr.Text, "实时预览已经完整。")
+		}
+		if got := finalCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 final HTTP calls for ambient-noise tail, got %d", got)
+		}
+	})
+
+	t.Run("trims certain prompt echo from WS preview with zero final calls", func(t *testing.T) {
+		var finalCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/audio/transcriptions" {
+				finalCalls.Add(1)
+				http.Error(w, "unexpected final call", http.StatusInternalServerError)
+				return
+			}
+			conn, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.CloseNow()
+			if _, _, err := conn.Read(r.Context()); err != nil {
+				return
+			}
+			_ = writeOmniWSJSON(r.Context(), conn, map[string]string{"type": "transcription_session.updated", "session_id": "preview-echo"})
+			for i := 1; ; i++ {
+				if _, _, err := conn.Read(r.Context()); err != nil {
+					return
+				}
+				if i == 10 {
+					_ = writeOmniWSJSON(r.Context(), conn, omniRealtimeEvent{
+						Type:  "transcription.segment",
+						Index: 1,
+						Text:  "正常内容。Ning老师， CEC， HDMI， DB， PR。",
+					})
+				}
+			}
+		}))
+		defer srv.Close()
+
+		var port int
+		_, _ = fmt.Sscanf(strings.TrimPrefix(srv.URL, "http://127.0.0.1:"), "%d", &port)
+		engine := NewOmni(nil)
+		engine.endpointFn = func(context.Context, string) (*omniLease, error) {
+			return &omniLease{
+				mgr: NewOmniManager(WithOmniManagerHome(func() (string, error) { return t.TempDir(), nil })),
+				ep:  OmniEndpoint{Host: "127.0.0.1", Port: port, ModelID: "Qwen3-ASR-1.7B-4bit", Model: "Qwen3-ASR-1.7B-4bit"},
+			}, nil
+		}
+
+		opts := defaultOmniOpts()
+		opts.ContextualStrings = []string{"蒋老师", "CEC", "HDMI", "DB", "PR"}
+		partial := make(chan struct{}, 2)
+		session, err := engine.StartStream(t.Context(), opts, func(domain.PartialTranscript) {
+			select {
+			case partial <- struct{}{}:
+			default:
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer session.Cancel()
+
+		_ = session.PushAudio(makeLoudChunk(1.0, 0.3))
+		select {
+		case <-partial:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for realtime preview")
+		}
+		_ = session.PushAudio(makeAmbientNoiseChunk(0.5))
+
+		tr, incremental, err := session.(domain.IncrementalStreamingSTTSession).FinishIncremental(t.Context())
+		if err != nil || !incremental {
+			t.Fatalf("FinishIncremental: incremental=%v err=%v", incremental, err)
+		}
+		if tr.Text != "正常内容。" {
+			t.Fatalf("text = %q, want %q", tr.Text, "正常内容。")
+		}
+		if got := finalCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 final HTTP calls, got %d", got)
+		}
+	})
+
+	t.Run("skips transcribeFinal on ambient noise tail after early piece", func(t *testing.T) {
+		var finalCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/realtime":
+				conn, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer conn.CloseNow()
+				for {
+					_, data, err := conn.Read(r.Context())
+					if err != nil {
+						return
+					}
+					var msg map[string]any
+					if json.Unmarshal(data, &msg) == nil && msg["type"] == "session.update" {
+						_ = writeOmniWSJSON(r.Context(), conn, map[string]string{"type": "transcription_session.updated", "session_id": "ep-silent-tail"})
+					}
+				}
+			case "/v1/audio/transcriptions":
+				n := finalCalls.Add(1)
+				text := "第一段内容。"
+				if n > 1 {
+					text = "N."
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprintf(w, "data: {\"type\":\"transcript.text.done\",\"text\":%q,\"generation_metadata\":{\"generated_token_count\":6,\"language\":\"zh\",\"finish_reason\":\"stop\"}}\n\ndata: [DONE]\n\n", text)
+			}
+		}))
+		defer srv.Close()
+
+		var port int
+		_, _ = fmt.Sscanf(strings.TrimPrefix(srv.URL, "http://127.0.0.1:"), "%d", &port)
+		engine := NewOmni(nil)
+		engine.earlyAfter = 1000 * time.Millisecond
+		engine.pieceMin = 400 * time.Millisecond
+		engine.pieceTarget = 600 * time.Millisecond
+		engine.pieceMax = 1200 * time.Millisecond
+		engine.pauseMin = 200 * time.Millisecond
+		engine.endpointFn = func(context.Context, string) (*omniLease, error) {
+			return &omniLease{
+				mgr: NewOmniManager(WithOmniManagerHome(func() (string, error) { return t.TempDir(), nil })),
+				ep:  OmniEndpoint{Host: "127.0.0.1", Port: port, ModelID: "Qwen3-ASR-1.7B-4bit", Model: "Qwen3-ASR-1.7B-4bit"},
+			}, nil
+		}
+
+		session, err := engine.StartStream(t.Context(), defaultOmniOpts(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer session.Cancel()
+
+		// Loud speech + 0.7s ambient noise tail (1.2s total); EarlyPieces cuts once at the pause,
+		// leaving ~0.35s (< pieceTarget) of ambient noise tail for finish() to skip.
+		_ = session.PushAudio(makeLoudChunk(0.5, 0.3))
+		_ = session.PushAudio(makeAmbientNoiseChunk(0.7))
+
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if finalCalls.Load() >= 1 {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if finalCalls.Load() < 1 {
+			t.Fatal("timed out waiting for early piece")
+		}
+		// Give earlyPiecesLoop a moment to record pieceCommitted before FinishIncremental.
+		s := session.(*omniStreamSession)
+		for time.Now().Before(deadline) {
+			s.mu.Lock()
+			committed := s.pieceCommitted
+			s.mu.Unlock()
+			if committed > 0 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		tr, incremental, err := session.(domain.IncrementalStreamingSTTSession).FinishIncremental(t.Context())
+		if err != nil || !incremental {
+			t.Fatalf("FinishIncremental: incremental=%v err=%v", incremental, err)
+		}
+		if tr.Text != "第一段内容。" {
+			t.Fatalf("text = %q, want %q", tr.Text, "第一段内容。")
+		}
+		if got := finalCalls.Load(); got != 1 {
+			t.Fatalf("expected only 1 final HTTP call (early piece only, silent tail skipped), got %d", got)
+		}
+	})
+}
+
 func TestOmniStreamLong90sPlusWithEarlyPiecesAndRollover(t *testing.T) {
 	var (
 		mu             sync.Mutex
