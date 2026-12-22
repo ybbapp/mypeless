@@ -466,13 +466,39 @@ class RemoteInput : MyGoPlugin {
         private var lastY = 0.0
         private var scrolling = false
         private var tracking = false
+        private var twoCooldown = false
         private var threeTracking = false
         private var threeDragging = false
         private var threeCooldown = false
-        private var threeStartX = 0.0
-        private var threeStartY = 0.0
         private var threeLastX = 0.0
         private var threeLastY = 0.0
+        private var underlyingCanceled = false
+
+        private fun cancelUnderlying(event: MotionEvent) {
+            if (underlyingCanceled) return
+            underlyingCanceled = true
+            val cancelEvent = MotionEvent.obtain(event)
+            cancelEvent.action = MotionEvent.ACTION_CANCEL
+            callback.dispatchTouchEvent(cancelEvent)
+            cancelEvent.recycle()
+        }
+
+        private fun centroid3(event: MotionEvent, action: Int): Pair<Double, Double> {
+            val skip = if (action == MotionEvent.ACTION_POINTER_UP) event.actionIndex else -1
+            var sumX = 0.0
+            var sumY = 0.0
+            var count = 0
+            for (i in 0 until event.pointerCount) {
+                if (i == skip) continue
+                sumX += event.getX(i)
+                sumY += event.getY(i)
+                count++
+                if (count == 3) break
+            }
+            if (count == 0) return Pair(0.0, 0.0)
+            val denom = count.toDouble() * density
+            return Pair(sumX / denom, sumY / denom)
+        }
 
         override fun dispatchKeyEvent(event: KeyEvent): Boolean {
             if (volumeControlEnabled) {
@@ -499,47 +525,42 @@ class RemoteInput : MyGoPlugin {
                 else -> event.pointerCount
             }
 
-            if (activeCount == 3 && event.pointerCount >= 3) {
+            if (action == MotionEvent.ACTION_DOWN) {
+                underlyingCanceled = false
+                threeCooldown = false
+                twoCooldown = false
                 tracking = false
                 scrolling = false
+                threeTracking = false
+                threeDragging = false
+            }
+
+            if (activeCount >= 3 && event.pointerCount >= 3) {
+                tracking = false
+                scrolling = false
+                twoCooldown = false
                 threeCooldown = false
-                val cx = (event.getX(0) + event.getX(1) + event.getX(2)) / (3.0 * density)
-                val cy = (event.getY(0) + event.getY(1) + event.getY(2)) / (3.0 * density)
-                if (!threeTracking || action == MotionEvent.ACTION_POINTER_DOWN) {
+                val (cx, cy) = centroid3(event, action)
+                if (!threeTracking) {
+                    cancelUnderlying(event)
                     threeTracking = true
-                    threeStartX = cx
-                    threeStartY = cy
+                    threeDragging = true
+                    threeLastX = cx
+                    threeLastY = cy
+                    PluginHost.emit("remoteinput", "three", JSONObject().put("phase", "begin"))
+                } else if (action == MotionEvent.ACTION_POINTER_DOWN || action == MotionEvent.ACTION_POINTER_UP) {
                     threeLastX = cx
                     threeLastY = cy
                 } else if (action == MotionEvent.ACTION_MOVE) {
-                    if (!threeDragging) {
-                        if (hypot(cx - threeStartX, cy - threeStartY) > 3.0) {
-                            threeDragging = true
-                            val cancelEvent = MotionEvent.obtain(event)
-                            cancelEvent.action = MotionEvent.ACTION_CANCEL
-                            callback.dispatchTouchEvent(cancelEvent)
-                            cancelEvent.recycle()
-                            PluginHost.emit("remoteinput", "three", JSONObject().put("phase", "begin"))
-                            val dx = cx - threeStartX
-                            val dy = cy - threeStartY
-                            threeLastX = cx
-                            threeLastY = cy
-                            if (dx != 0.0 || dy != 0.0) {
-                                PluginHost.emit("remoteinput", "three", JSONObject().put("phase", "move").put("dx", dx).put("dy", dy))
-                            }
-                        }
-                    } else {
-                        val dx = cx - threeLastX
-                        val dy = cy - threeLastY
-                        threeLastX = cx
-                        threeLastY = cy
-                        if (dx != 0.0 || dy != 0.0) {
-                            PluginHost.emit("remoteinput", "three", JSONObject().put("phase", "move").put("dx", dx).put("dy", dy))
-                        }
+                    val dx = cx - threeLastX
+                    val dy = cy - threeLastY
+                    threeLastX = cx
+                    threeLastY = cy
+                    if (hypot(dx, dy) <= 80.0 && (dx != 0.0 || dy != 0.0)) {
+                        PluginHost.emit("remoteinput", "three", JSONObject().put("phase", "move").put("dx", dx).put("dy", dy))
                     }
                 }
-                if (threeDragging) return true
-                return callback.dispatchTouchEvent(event)
+                return true
             }
 
             if (threeTracking || threeDragging) {
@@ -551,40 +572,71 @@ class RemoteInput : MyGoPlugin {
                 threeDragging = false
                 tracking = false
                 scrolling = false
-                if (wasDragging) {
-                    threeCooldown = activeCount > 0
-                    return true
-                }
-            }
-
-            if (threeCooldown) {
-                if (activeCount == 0) threeCooldown = false
+                twoCooldown = false
+                threeCooldown = activeCount > 0
+                if (activeCount == 0) underlyingCanceled = false
                 return true
             }
 
-            if (event.pointerCount != 2) tracking = false
-            else {
+            if (threeCooldown) {
+                if (activeCount == 0) {
+                    threeCooldown = false
+                    underlyingCanceled = false
+                }
+                return true
+            }
+
+            if (twoCooldown) {
+                if (activeCount == 0) {
+                    twoCooldown = false
+                    underlyingCanceled = false
+                }
+                return true
+            }
+
+            if (event.pointerCount == 2) {
                 val centerX = (event.getX(0) + event.getX(1)) / (2.0 * density)
                 val centerY = (event.getY(0) + event.getY(1)) / (2.0 * density)
                 val dx = centerX - lastX
                 val dy = centerY - lastY
                 when (action) {
                     MotionEvent.ACTION_POINTER_DOWN -> {
+                        cancelUnderlying(event)
                         tracking = true
                         scrolling = false
                         lastX = centerX
                         lastY = centerY
+                        return true
                     }
-                    MotionEvent.ACTION_MOVE -> if (tracking && (scrolling || hypot(dx, dy) > 4)) {
-                        scrolling = true
-                        lastX = centerX
-                        lastY = centerY
-                        PluginHost.emit("remoteinput", "two", JSONObject().put("dx", dx).put("dy", dy))
+                    MotionEvent.ACTION_MOVE -> {
+                        if (tracking && (scrolling || hypot(dx, dy) > 4.0)) {
+                            scrolling = true
+                            lastX = centerX
+                            lastY = centerY
+                            PluginHost.emit("remoteinput", "two", JSONObject().put("dx", dx).put("dy", dy))
+                        }
+                        return true
                     }
-                    MotionEvent.ACTION_POINTER_UP -> if (tracking && !scrolling && event.eventTime - event.downTime < 320) {
-                        PluginHost.emit("remoteinput", "two", JSONObject().put("tap", true))
+                    MotionEvent.ACTION_POINTER_UP -> {
+                        if (tracking && !scrolling && event.eventTime - event.downTime < 320) {
+                            PluginHost.emit("remoteinput", "two", JSONObject().put("tap", true))
+                        }
+                        tracking = false
+                        scrolling = false
+                        twoCooldown = activeCount > 0
+                        if (activeCount == 0) underlyingCanceled = false
+                        return true
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        tracking = false
+                        scrolling = false
+                        underlyingCanceled = false
+                        return true
                     }
                 }
+            } else {
+                tracking = false
+                scrolling = false
             }
             return callback.dispatchTouchEvent(event)
         }

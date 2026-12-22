@@ -3,9 +3,131 @@ import CallKit
 import CoreMotion
 import MediaPlayer
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 import UniformTypeIdentifiers
 
-final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInteractionDelegate {
+private final class ThreeFingerDragGestureRecognizer: UIGestureRecognizer {
+    private var trackedTouches = Set<UITouch>()
+    private var lastCentroid: CGPoint = .zero
+    private var active = false
+
+    var onPreemptTwoFinger: (() -> Void)?
+    var onEvent: ((_ phase: String, _ dx: Double, _ dy: Double) -> Void)?
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        cancelsTouchesInView = true
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+    }
+
+    private func pruneInactiveTouches() {
+        trackedTouches = trackedTouches.filter { $0.phase != .ended && $0.phase != .cancelled }
+    }
+
+    private func centroid(of touches: Set<UITouch>, in targetView: UIView?) -> CGPoint {
+        guard !touches.isEmpty else { return .zero }
+        var sumX: CGFloat = 0
+        var sumY: CGFloat = 0
+        for touch in touches {
+            let p = touch.location(in: targetView)
+            sumX += p.x
+            sumY += p.y
+        }
+        let count = CGFloat(touches.count)
+        return CGPoint(x: sumX / count, y: sumY / count)
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        trackedTouches.formUnion(touches)
+        pruneInactiveTouches()
+        if !active {
+            if trackedTouches.count >= 3 {
+                active = true
+                lastCentroid = centroid(of: trackedTouches, in: view)
+                onPreemptTwoFinger?()
+                state = .began
+                onEvent?("begin", 0, 0)
+            }
+        } else {
+            lastCentroid = centroid(of: trackedTouches, in: view)
+        }
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesMoved(touches, with: event)
+        guard active, state == .began || state == .changed else { return }
+        pruneInactiveTouches()
+        guard trackedTouches.count >= 3 else {
+            active = false
+            state = .ended
+            onEvent?("end", 0, 0)
+            return
+        }
+        let c = centroid(of: trackedTouches, in: view)
+        let dx = c.x - lastCentroid.x
+        let dy = c.y - lastCentroid.y
+        lastCentroid = c
+        if hypot(dx, dy) > 80 {
+            return
+        }
+        if dx != 0 || dy != 0 {
+            state = .changed
+            onEvent?("move", Double(dx), Double(dy))
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesEnded(touches, with: event)
+        trackedTouches.subtract(touches)
+        pruneInactiveTouches()
+        if active {
+            if trackedTouches.count < 3 {
+                active = false
+                state = .ended
+                onEvent?("end", 0, 0)
+            } else {
+                lastCentroid = centroid(of: trackedTouches, in: view)
+            }
+        } else if trackedTouches.isEmpty {
+            if state == .possible {
+                state = .failed
+            }
+        }
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesCancelled(touches, with: event)
+        trackedTouches.subtract(touches)
+        pruneInactiveTouches()
+        if active {
+            if trackedTouches.count < 3 {
+                active = false
+                state = .ended
+                onEvent?("end", 0, 0)
+            } else {
+                lastCentroid = centroid(of: trackedTouches, in: view)
+            }
+        } else if trackedTouches.isEmpty {
+            if state == .possible {
+                state = .failed
+            }
+        }
+    }
+
+    override func reset() {
+        super.reset()
+        if active {
+            active = false
+            onEvent?("end", 0, 0)
+        }
+        trackedTouches.removeAll()
+        lastCentroid = .zero
+    }
+}
+
+final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInteractionDelegate, UIGestureRecognizerDelegate {
     private var engine: AVAudioEngine?
     private var sessionCategory: AVAudioSession.Category?
     private var sessionMode: AVAudioSession.Mode?
@@ -29,6 +151,10 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private var tapped = false
     private var interrupted = false
     private weak var observed: UIView?
+    private weak var twoFingerTapRecognizer: UITapGestureRecognizer?
+    private weak var twoFingerPanRecognizer: UIPanGestureRecognizer?
+    private weak var threeFingerRecognizer: ThreeFingerDragGestureRecognizer?
+    private var twoFingerPanBeganAt: TimeInterval = 0
 
     private var callProvider: CXProvider?
     private let callController = CXCallController()
@@ -1063,17 +1189,37 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         let tap = UITapGestureRecognizer(target: self, action: #selector(rightClick))
         tap.numberOfTouchesRequired = 2
         tap.cancelsTouchesInView = true
+        tap.delegate = self
         view.addGestureRecognizer(tap)
+        twoFingerTapRecognizer = tap
+
         let pan = UIPanGestureRecognizer(target: self, action: #selector(scroll(_:)))
         pan.minimumNumberOfTouches = 2
         pan.maximumNumberOfTouches = 2
         pan.cancelsTouchesInView = true
+        pan.delegate = self
         view.addGestureRecognizer(pan)
-        let threePan = UIPanGestureRecognizer(target: self, action: #selector(threeFingerDrag(_:)))
-        threePan.minimumNumberOfTouches = 3
-        threePan.maximumNumberOfTouches = 3
-        threePan.cancelsTouchesInView = true
-        view.addGestureRecognizer(threePan)
+        twoFingerPanRecognizer = pan
+
+        let three = ThreeFingerDragGestureRecognizer(target: nil, action: nil)
+        three.delegate = self
+        three.onPreemptTwoFinger = { [weak self] in
+            guard let self, let pan = self.twoFingerPanRecognizer else { return }
+            if (pan.state == .began || pan.state == .changed) &&
+                (ProcessInfo.processInfo.systemUptime - self.twoFingerPanBeganAt) < 0.12 {
+                pan.isEnabled = false
+                pan.isEnabled = true
+            }
+        }
+        three.onEvent = { phase, dx, dy in
+            if phase == "move" {
+                PluginHost.emit("remoteinput", "three", ["phase": phase, "dx": dx, "dy": dy])
+            } else {
+                PluginHost.emit("remoteinput", "three", ["phase": phase])
+            }
+        }
+        view.addGestureRecognizer(three)
+        threeFingerRecognizer = three
         let drop = UIDropInteraction(delegate: self)
         view.addInteraction(drop)
     }
@@ -1296,31 +1442,31 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         }
     }
 
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard let three = threeFingerRecognizer, let pan = twoFingerPanRecognizer else { return false }
+        return (gestureRecognizer === three && otherGestureRecognizer === pan) ||
+               (gestureRecognizer === pan && otherGestureRecognizer === three)
+    }
+
     @objc private func rightClick() {
+        if let three = threeFingerRecognizer, three.state == .began || three.state == .changed {
+            return
+        }
         PluginHost.emit("remoteinput", "two", ["tap": true])
     }
 
     @objc private func scroll(_ pan: UIPanGestureRecognizer) {
+        if let three = threeFingerRecognizer, three.state == .began || three.state == .changed {
+            pan.setTranslation(.zero, in: pan.view)
+            return
+        }
+        if pan.state == .began {
+            twoFingerPanBeganAt = ProcessInfo.processInfo.systemUptime
+        }
         guard pan.state == .began || pan.state == .changed else { return }
         let delta = pan.translation(in: pan.view)
         pan.setTranslation(.zero, in: pan.view)
         PluginHost.emit("remoteinput", "two", ["dx": delta.x, "dy": delta.y])
-    }
-
-    @objc private func threeFingerDrag(_ pan: UIPanGestureRecognizer) {
-        switch pan.state {
-        case .began:
-            pan.setTranslation(.zero, in: pan.view)
-            PluginHost.emit("remoteinput", "three", ["phase": "begin"])
-        case .changed:
-            let delta = pan.translation(in: pan.view)
-            pan.setTranslation(.zero, in: pan.view)
-            PluginHost.emit("remoteinput", "three", ["phase": "move", "dx": Double(delta.x), "dy": Double(delta.y)])
-        case .ended, .cancelled, .failed:
-            PluginHost.emit("remoteinput", "three", ["phase": "end"])
-        default:
-            break
-        }
     }
 
     private func removeTap() {
