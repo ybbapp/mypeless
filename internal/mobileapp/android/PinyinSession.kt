@@ -38,7 +38,14 @@ internal class PinyinSession(
     var voice = false
         private set
     val composing get() = raw.isNotEmpty() || selected.isNotEmpty()
-    val preview get() = selected.joinToString("") { it.text } + raw
+    val selectedText get() = selected.joinToString("") { it.text }
+    val rawPreview get() = selectedText + raw
+    val preview: String get() {
+        val sel = selectedText
+        if (raw.isEmpty()) return sel
+        val formatted = PinyinDecoder.formatPreedit(raw)
+        return if (sel.isEmpty()) formatted else "$sel $formatted"
+    }
     val previous get() = selected.lastOrNull()?.last ?: recent
     val allChoices: List<Candidate> get() = choices
     val visible get() = choices.drop(page * 5).take(5)
@@ -156,7 +163,7 @@ internal class PinyinSession(
     fun beginVoice(): Boolean {
         if (secure) return false
         if (voice) return true
-        if (!finish(preview)) return false
+        if (!finish(rawPreview)) return false
         voice = true
         return true
     }
@@ -168,7 +175,7 @@ internal class PinyinSession(
             !chinese -> commit(value)
             value == " " && composing -> {
                 val first = if (stale) null else visible.firstOrNull()?.takeIf { it.generation == generation }
-                if (first == null) finish(preview) else choose(first)
+                if (first == null) finish(rawPreview) else choose(first)
             }
             letter != null && (letter in 'a'..'z' || letter == '\'' && raw.isNotEmpty() && !raw.endsWith("'")) -> {
                 if (raw.length + selected.sumOf { it.keys.length } >= 64) return overflow()
@@ -196,7 +203,7 @@ internal class PinyinSession(
 
     fun returnKey() {
         if (voice) return
-        if (composing) finish(preview) else {
+        if (composing) finish(rawPreview) else {
             reset()
             enter()
         }

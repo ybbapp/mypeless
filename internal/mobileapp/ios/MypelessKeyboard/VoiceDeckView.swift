@@ -609,7 +609,7 @@ final class VoiceDeckView: UIView {
         coachmarkView.isHidden = true
         dashboardCard.addSubview(coachmarkView)
 
-        coachmarkLabel.text = "⚡ 点右上「后台麦」会短暂拉起主 App 并自动返回，之后秒开语音免等待"
+        coachmarkLabel.text = "点右上「后台麦」会拉起主 App 激活后台麦，再点左上角返回即可秒开语音"
         coachmarkLabel.font = .systemFont(ofSize: 11.5, weight: .medium)
         coachmarkLabel.textColor = Palette.primary
         coachmarkLabel.numberOfLines = 2

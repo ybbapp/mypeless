@@ -644,7 +644,9 @@ final class CandidateBar: UIView {
             ]))
         }
         if !raw.isEmpty {
-            result.append(NSAttributedString(string: raw, attributes: [
+            let formatted = PinyinDecoder.formatPreedit(raw)
+            let displayRaw = selected.isEmpty ? formatted : " " + formatted
+            result.append(NSAttributedString(string: displayRaw, attributes: [
                 .font: UIFont.systemFont(ofSize: fontSize, weight: expanded ? .medium : .regular),
                 .foregroundColor: expanded ? Palette.primary : Palette.secondary,
                 .kern: 0.25,

@@ -1457,17 +1457,17 @@ do {
 
     let h = InlineHarness(decoder: decoder)
 
-    // 1) Progressive composing + partial pick ("你hao") + UTF-16 cursor + undo + backspace to empty
+    // 1) Progressive composing + partial pick ("你 hao") + UTF-16 cursor + undo + backspace to empty
     for ch in "nihao" { try h.send(.type(String(ch))) }
-    check(h.markedTextActive && h.lastMarkedText == "nihao" && h.proxy.marked == "nihao" && h.proxy.markedCursorUTF16 == 5)
+    check(h.markedTextActive && h.lastMarkedText == "ni hao" && h.proxy.marked == "ni hao" && h.proxy.markedCursorUTF16 == 6)
     check(h.proxy.committed.isEmpty)
 
     let niIdx = h.session.candidates.firstIndex { $0.text == "你" && $0.consumed == 2 }!
     try h.send(.pickCandidate(niIdx))
-    check(h.markedTextActive && h.lastMarkedText == "你hao" && h.proxy.marked == "你hao" && h.proxy.markedCursorUTF16 == 4)
+    check(h.markedTextActive && h.lastMarkedText == "你 hao" && h.proxy.marked == "你 hao" && h.proxy.markedCursorUTF16 == 5)
 
-    try h.send(.delete) // undo "你" -> "nihao"
-    check(h.markedTextActive && h.lastMarkedText == "nihao" && h.proxy.marked == "nihao")
+    try h.send(.delete) // undo "你" -> "ni hao"
+    check(h.markedTextActive && h.lastMarkedText == "ni hao" && h.proxy.marked == "ni hao")
     for _ in 0..<5 { try h.send(.delete) } // backspace to empty
     check(!h.markedTextActive && h.lastMarkedText.isEmpty && h.proxy.marked == nil && h.proxy.committed.isEmpty)
 
@@ -1493,10 +1493,28 @@ do {
 
     // 4) Switching to a new field never writes clear/unmark into the new document
     for ch in "beij" { try h.send(.type(String(ch))) }
-    check(h.markedTextActive && h.proxy.marked == "beij")
+    check(h.markedTextActive && h.proxy.marked == "bei j")
     h.switchToNewField()
     check(!h.markedTextActive && h.lastMarkedText.isEmpty && h.proxy.crossDocWrites == 0)
     check(h.proxy.clearBeforeInsertViolations == 0)
+
+    // 5) Syllable-spaced markedText commit & raw Enter commit (zero double-write, zero leftover)
+    let h2 = InlineHarness(decoder: decoder)
+    for ch in "fansile" { try h2.send(.type(String(ch)), decodeNow: false) }
+    check(h2.markedTextActive && h2.lastMarkedText == "fan si le" && h2.proxy.marked == "fan si le")
+    try h2.send(.enter, decodeNow: false)
+    check(!h2.markedTextActive && h2.proxy.marked == nil && h2.proxy.committed == "fansile")
+
+    for ch in "iphone" { try h2.send(.type(String(ch)), decodeNow: false) }
+    check(h2.markedTextActive && h2.lastMarkedText == "iphone" && h2.proxy.marked == "iphone")
+    try h2.send(.enter, decodeNow: false)
+    check(!h2.markedTextActive && h2.proxy.marked == nil && h2.proxy.committed == "fansileiphone")
+
+    for ch in "beijingdaxue" { try h2.send(.type(String(ch))) }
+    check(h2.markedTextActive && h2.proxy.marked == "bei jing da xue")
+    try h2.send(.space)
+    check(!h2.markedTextActive && h2.proxy.marked == nil && h2.proxy.committed == "fansileiphone北京大学")
+    check(h2.proxy.clearBeforeInsertViolations == 0)
 }
 print("Inline marked text state machine tests passed")
 
@@ -1878,15 +1896,16 @@ do {
     check(s.candidates.first?.text == "你好")
     check(s.send(.pickCandidate(0)) == [.insert("你好")])
 
-    // 17.3 Multi-syllable partial pick ("jintianwanshang" -> pick "今天" -> "今天wanshang" -> pick "晚上" -> "今天晚上")
+    // 17.3 Multi-syllable partial pick ("jintianwanshang" -> pick "今天" -> "今天 wan shang" -> pick "晚上" -> "今天晚上")
     for ch in "jintianwanshang" {
         check(s.send(.type(String(ch))).isEmpty)
     }
+    check(s.preedit == "jin tian wan shang")
     let longCands = try ctxDecoder.decode(s.raw, previous: s.previous, generation: s.generation)
     s.receive(longCands, generation: s.generation)
     let jtIdx = s.candidates.firstIndex { $0.text == "今天" && $0.consumed == 7 }!
     check(s.send(.pickCandidate(jtIdx)).isEmpty)
-    check(s.composing && s.selected == "今天" && s.raw == "wanshang" && s.preedit == "今天wanshang")
+    check(s.composing && s.selected == "今天" && s.raw == "wanshang" && s.preedit == "今天 wan shang")
     let remCands = try ctxDecoder.decode(s.raw, previous: s.previous, generation: s.generation)
     s.receive(remCands, generation: s.generation)
     check(s.candidates.first?.text == "晚上")
@@ -2586,13 +2605,65 @@ do {
     check(deckSrc.contains("layoutLiveCaptionStage"))
     check(deckSrc.contains("⚡ 后台麦"))
     check(deckSrc.contains("后台麦就绪"))
+    check(deckSrc.contains("点右上「后台麦」会拉起主 App 激活后台麦，再点左上角返回即可秒开语音"))
     check(deckSrc.contains("跳过润色"))
     check(deckSrc.contains("重说"))
     check(deckSrc.contains(".disableKeyboardScrollEdgeEffects()"))
     check(!deckSrc.contains("UIPasteControl"))
+    let remoteSrc = try String(contentsOf: iosRootDir.appendingPathComponent("RemoteInput.swift"), encoding: .utf8)
+    check(remoteSrc.contains("UINotificationFeedbackGenerator()"))
+    check(remoteSrc.contains(".notificationOccurred(.success)"))
+    check(remoteSrc.contains("↖"))
+    check(remoteSrc.contains("后台麦已激活 · 轻点左上角返回原应用，之后 15 分钟内免跳转秒开语音"))
     check(computeSrc.contains("typealias Route = IMEEndpoint"))
     check(computeSrc.contains("aiSessionCachePct"))
     check(computeSrc.contains("sttLabel"))
     check(computeSrc.contains("sharedMicActive"))
 }
 print("Voice Deck telemetry, 4-tier AI HUD formatting, cachePct -1 vs 0%, PC-synced live caption, and BackgroundMicGuideSpec tests passed")
+
+// MARK: - 23. Pinyin Preedit Syllable Spacing Formatter Tests
+
+do {
+    // Full multi-syllable pinyin segmentation
+    check(PinyinDecoder.formatPreedit("fansile") == "fan si le")
+    check(PinyinDecoder.formatPreedit("jintiantianqizhenhao") == "jin tian tian qi zhen hao")
+    check(PinyinDecoder.formatPreedit("nihao") == "ni hao")
+    check(PinyinDecoder.formatPreedit("zhongguo") == "zhong guo")
+    check(PinyinDecoder.formatPreedit("fansi") == "fan si")
+    check(PinyinDecoder.formatPreedit("wanshang") == "wan shang")
+    check(PinyinDecoder.formatPreedit("tiananmen") == "tian an men")
+    check(PinyinDecoder.formatPreedit("lvyou") == "lv you")
+
+    // Incomplete trailing syllables & zero-flicker mid-typing prefixes
+    check(PinyinDecoder.formatPreedit("jint") == "jin t")
+    check(PinyinDecoder.formatPreedit("zh") == "zh")
+    check(PinyinDecoder.formatPreedit("zhon") == "zhon")
+    check(PinyinDecoder.formatPreedit("jintia") == "jin tia")
+    check(PinyinDecoder.formatPreedit("beij") == "bei j")
+    check(PinyinDecoder.formatPreedit("a") == "a")
+    check(PinyinDecoder.formatPreedit("") == "")
+
+    // Explicit apostrophe preservation
+    check(PinyinDecoder.formatPreedit("xi'an") == "xi'an")
+    check(PinyinDecoder.formatPreedit("xian") == "xian")
+    check(PinyinDecoder.formatPreedit("bei'jing") == "bei'jing")
+    check(PinyinDecoder.formatPreedit("woquxi'an") == "wo qu xi'an")
+    check(PinyinDecoder.formatPreedit("xi'") == "xi'")
+
+    // English words & non-pinyin sequences stay intact
+    for word in ["iphone", "github", "gpt", "hello", "android", "chatgpt", "swift", "xcode", "ok", "at", "os", "nh", "bjdx"] {
+        check(PinyinDecoder.formatPreedit(word) == word)
+    }
+
+    // Session preedit vs rawPreedit (Enter commits raw without inserted spaces)
+    var sp = PinyinSession()
+    for ch in "fansile" { _ = sp.send(.type(String(ch))) }
+    check(sp.raw == "fansile" && sp.preedit == "fan si le" && sp.rawPreedit == "fansile")
+    check(sp.send(.enter) == [.insert("fansile")])
+
+    for ch in "github" { _ = sp.send(.type(String(ch))) }
+    check(sp.raw == "github" && sp.preedit == "github")
+    check(sp.send(.enter) == [.insert("github")])
+}
+print("Pinyin preedit syllable spacing tests passed")

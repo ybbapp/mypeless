@@ -426,6 +426,87 @@ struct PinyinDecoder {
         "za", "zai", "zan", "zang", "zao", "ze", "zei", "zen", "zeng", "zha", "zhai", "zhan", "zhang", "zhao", "zhe", "zhei", "zhen", "zheng", "zhi", "zhong", "zhou", "zhu", "zhua", "zhuai", "zhuan", "zhuang", "zhui", "zhun", "zhuo", "zi", "zong", "zou", "zu", "zuan", "zui", "zun", "zuo"
     ]
 
+    private static let validPinyinPrefixes: Set<String> = {
+        var out = Set<String>()
+        out.reserveCapacity(256)
+        for syl in validPinyinSyllables where syl.count > 1 {
+            var end = syl.startIndex
+            for _ in 1..<syl.count {
+                end = syl.index(after: end)
+                out.insert(String(syl[..<end]))
+            }
+        }
+        return out
+    }()
+
+    static func formatPreedit(_ raw: String) -> String {
+        guard raw.utf8.count > 1 else { return raw }
+        let bytes = Array(raw.utf8)
+        guard bytes.allSatisfy({ $0 == 39 || (97...122).contains($0) }) else { return raw }
+        if !bytes.contains(39) {
+            return formatPreeditChunk(raw)
+        }
+        return raw.split(separator: "'", omittingEmptySubsequences: false)
+            .map { $0.isEmpty ? "" : formatPreeditChunk(String($0)) }
+            .joined(separator: "'")
+    }
+
+    private static func formatPreeditChunk(_ chunk: String) -> String {
+        let bytes = Array(chunk.utf8)
+        let n = bytes.count
+        guard n > 1 else { return chunk }
+        let inf = 1 << 20
+        var dpCost = [Int](repeating: inf, count: n + 1)
+        var dpPrev = [Int](repeating: -1, count: n + 1)
+        dpCost[0] = 0
+        for i in 0..<n where dpCost[i] < inf {
+            let maxL = min(6, n - i)
+            let startsVowel = bytes[i] == 97 || bytes[i] == 101 || bytes[i] == 111 // a, e, o
+            let onsetPenalty = (i > 0 && startsVowel) ? 5 : 0
+            for l in 1...maxL {
+                let seg = String(decoding: bytes[i..<(i + l)], as: UTF8.self)
+                if validPinyinSyllables.contains(seg) {
+                    let cost = dpCost[i] + 100 + onsetPenalty
+                    if cost < dpCost[i + l] {
+                        dpCost[i + l] = cost
+                        dpPrev[i + l] = i
+                    }
+                }
+            }
+        }
+        var bestCost = dpCost[n]
+        var bestSplit = -1
+        let minK = max(0, n - 5)
+        for k in minK..<n where dpCost[k] < inf {
+            let tailLen = n - k
+            // Keep 1-letter vowel + 1..2 letter incomplete prefix unsplit (e.g. "ok", "at", "os", "ash").
+            if k == 1 && tailLen <= 2 { continue }
+            let tail = String(decoding: bytes[k..<n], as: UTF8.self)
+            if validPinyinPrefixes.contains(tail) && !validPinyinSyllables.contains(tail) {
+                let cost = dpCost[k] + 120
+                if cost < bestCost {
+                    bestCost = cost
+                    bestSplit = k
+                }
+            }
+        }
+        guard bestCost < inf else { return chunk }
+        var parts = [String]()
+        var cur = bestSplit >= 0 ? bestSplit : n
+        if bestSplit >= 0 {
+            parts.append(String(decoding: bytes[bestSplit..<n], as: UTF8.self))
+        }
+        while cur > 0 {
+            let prev = dpPrev[cur]
+            guard prev >= 0 else { return chunk }
+            parts.append(String(decoding: bytes[prev..<cur], as: UTF8.self))
+            cur = prev
+        }
+        guard parts.count > 1 else { return chunk }
+        parts.reverse()
+        return parts.joined(separator: " ")
+    }
+
     private static func pinyinSegmentMetrics(_ bytes: [UInt8]) -> (syllables: Int, fwdReach: Int, bwdReach: Int) {
         let n = bytes.count
         guard n > 0 else { return (0, 0, 0) }

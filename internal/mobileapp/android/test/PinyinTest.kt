@@ -289,7 +289,7 @@ private fun events(decoder: PinyinDecoder) {
     }
     type("BEI'jing")
     val old = s.visible.last()
-    check(s.choose(old) && s.preview == "北jing")
+    check(s.choose(old) && s.preview == "北 jing")
     s.backspace()
     check(s.preview == "bei'jing" && !s.choose(old))
     query()
@@ -298,7 +298,7 @@ private fun events(decoder: PinyinDecoder) {
     // Verify anti-flash stale preservation while async decode is in flight
     check(s.stale && s.allChoices.isNotEmpty())
     s.backspace()
-    check(s.preview == "北jing")
+    check(s.preview == "北 jing")
     s.returnKey()
     check(writes.single() == "北jing")
     type("bei'jing")
@@ -1587,17 +1587,17 @@ fun main(args: Array<String>) {
             syncComposing()
         }
         s.accept(s.generation, plain.decode(s.raw, s.generation, s.previous))
-        check(composingActive && composingSpan == "nihao" && committed.isEmpty())
+        check(composingActive && composingSpan == "ni hao" && committed.isEmpty())
 
-        // Partial candidate pick updates inline composing span to "你hao"
+        // Partial candidate pick updates inline composing span to "你 hao"
         val partial = s.allChoices.first { it.text == "你" && it.consumed == 2 }
         check(s.choose(partial))
         syncComposing()
-        check(composingActive && composingSpan == "你hao" && committed.isEmpty())
+        check(composingActive && composingSpan == "你 hao" && committed.isEmpty())
 
         // Backspace undoes partial pick and then empties composing span cleanly
         s.backspace(); syncComposing()
-        check(composingActive && composingSpan == "nihao")
+        check(composingActive && composingSpan == "ni hao")
         repeat(5) { s.backspace(); syncComposing() }
         check(!composingActive && composingSpan.isEmpty() && finishCalls == 1 && committed.isEmpty())
 
@@ -1608,13 +1608,75 @@ fun main(args: Array<String>) {
         syncComposing()
         check(!composingActive && composingSpan.isEmpty() && committed.toString() == "你好")
 
+        // Syllable-spaced composing + Enter raw commit (zero double-write, zero leftover spaces)
+        for (c in "fansile") { s.type(c.toString()); syncComposing() }
+        check(composingActive && composingSpan == "fan si le")
+        s.returnKey()
+        syncComposing()
+        check(!composingActive && composingSpan.isEmpty() && committed.toString() == "你好fansile")
+
+        for (c in "iphone") { s.type(c.toString()); syncComposing() }
+        check(composingActive && composingSpan == "iphone")
+        s.returnKey()
+        syncComposing()
+        check(!composingActive && composingSpan.isEmpty() && committed.toString() == "你好fansileiphone")
+
         // Switching input field resets local tracking without polluting the new field
         for (c in "beij") { s.type(c.toString()); syncComposing() }
-        check(composingActive && composingSpan == "beij")
+        check(composingActive && composingSpan == "bei j")
         activeDocId = 2
         clearComposing(erase = false)
         s.reset()
         check(!composingActive && lastComposingText.isEmpty() && crossDocWrites == 0)
+    }
+
+    // Syllable spacing formatter & partial-pick preedit tests
+    run {
+        check(PinyinDecoder.formatPreedit("fansile") == "fan si le")
+        check(PinyinDecoder.formatPreedit("jintiantianqizhenhao") == "jin tian tian qi zhen hao")
+        check(PinyinDecoder.formatPreedit("nihao") == "ni hao")
+        check(PinyinDecoder.formatPreedit("zhongguo") == "zhong guo")
+        check(PinyinDecoder.formatPreedit("jint") == "jin t")
+        check(PinyinDecoder.formatPreedit("zh") == "zh")
+        check(PinyinDecoder.formatPreedit("zhon") == "zhon")
+        check(PinyinDecoder.formatPreedit("jintia") == "jin tia")
+        check(PinyinDecoder.formatPreedit("fansi") == "fan si")
+        check(PinyinDecoder.formatPreedit("wanshang") == "wan shang")
+        check(PinyinDecoder.formatPreedit("xi'an") == "xi'an")
+        check(PinyinDecoder.formatPreedit("xian") == "xian")
+        check(PinyinDecoder.formatPreedit("woquxi'an") == "wo qu xi'an")
+        check(PinyinDecoder.formatPreedit("") == "")
+        check(PinyinDecoder.formatPreedit("a") == "a")
+        for (en in listOf("iphone", "github", "gpt", "hello", "android", "chatgpt", "kotlin", "ok", "at", "os", "nh", "bjdx")) {
+            check(PinyinDecoder.formatPreedit(en) == en)
+        }
+
+        // Partial pick: selected="今天" + raw="wanshang" -> preview == "今天 wan shang"
+        val partialPack = PinyinPack(
+            ByteBuffer.wrap(
+                buildMpy1(
+                    personal = false,
+                    revision = 1L,
+                    inputWords = listOf(
+                        BuildWord("今天", 90000, listOf("jintian" to "jt")),
+                        BuildWord("晚上", 85000, listOf("wanshang" to "ws"))
+                    )
+                )
+            ),
+            false
+        )
+        val partialDec = PinyinDecoder(partialPack, null)
+        val out = mutableListOf<String>()
+        val ps = PinyinSession({ out.add(it); true }, {}, {}, {})
+        for (c in "jintianwanshang") ps.type(c.toString())
+        check(ps.preview == "jin tian wan shang")
+        ps.accept(ps.generation, partialDec.decode(ps.raw, ps.generation, ps.previous))
+        val jt = ps.allChoices.first { it.text == "今天" && it.consumed == 7 }
+        check(ps.choose(jt))
+        check(ps.composing && ps.selectedText == "今天" && ps.raw == "wanshang" && ps.preview == "今天 wan shang")
+        ps.accept(ps.generation, partialDec.decode(ps.raw, ps.generation, ps.previous))
+        check(ps.chooseAt(0) && out.single() == "今天晚上" && !ps.composing)
+        println("Pinyin preedit syllable spacing tests passed")
     }
 
     if (args.size > 1) {
