@@ -228,6 +228,9 @@ func (s *Service) startCompute(room *pairing, backend ComputeBackend) func() {
 	port := listener.Addr().(*net.TCPAddr).Port
 	s.mu.Lock()
 	room.computePort = port
+	if s.room == room && s.refreshQRLocked() {
+		s.notifyLocked()
+	}
 	host := s.state.HostName
 	deviceID := s.state.DeviceID
 	advertise := s.advertiseBonjour
@@ -294,10 +297,18 @@ func (s *Service) computeHandler(room *pairing, backend ComputeBackend) http.Han
 			write(status, map[string]any{"ok": false, "error": code})
 		}
 		fail := func(status int) { failCode(status, http.StatusText(status)) }
-		// Foreground mobile discovery announcement runs before Bearer auth
-		// and is strictly restricted to LAN peers while discovery is active.
-		if r.URL.Path == "/api/discovery/announce" {
+		// Foreground mobile discovery announcement & one-tap LAN pair request
+		// endpoints run before Bearer auth and strictly enforce LAN-only source
+		// IPs, Ed25519 signatures (for pair requests), and rate limits.
+		switch r.URL.Path {
+		case "/api/discovery/announce":
 			s.handleDiscoveryAnnounce(w, r)
+			return
+		case "/api/discovery/pair-request":
+			s.handleDiscoveryPairRequest(w, r)
+			return
+		case "/api/discovery/pair-status":
+			s.handleDiscoveryPairStatus(w, r)
 			return
 		}
 		s.mu.Lock()

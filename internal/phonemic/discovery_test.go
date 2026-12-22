@@ -3,12 +3,17 @@ package phonemic
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -346,7 +351,8 @@ func TestNearbyDevicesBonjourMergeSelfExcludeAndSort(t *testing.T) {
 	if got[1].Name != "Workstation-Win" || got[1].Platform != "windows" || got[1].RID != "aaaa1111bbbb2222" {
 		t.Fatalf("unexpected second peer: %+v", got[1])
 	}
-	wantAddrs := []string{"10.0.0.30", "192.168.1.30", "fd00::30", "fe80::20"}
+	// IPv6 link-local (fe80::/10) is excluded by lanIP to avoid unusable scoped candidates.
+	wantAddrs := []string{"10.0.0.30", "192.168.1.30", "fd00::30"}
 	if !slices.Equal(got[1].Addresses, wantAddrs) {
 		t.Fatalf("merged addresses = %v, want %v", got[1].Addresses, wantAddrs)
 	}
@@ -359,7 +365,7 @@ func TestNearbyDevicesBonjourMergeSelfExcludeAndSort(t *testing.T) {
 		IfaceIndex:   6,
 	})
 	got = svc.NearbyDevices()
-	if len(got) != 2 || !slices.Equal(got[1].Addresses, []string{"192.168.1.30", "fe80::20"}) {
+	if len(got) != 2 || !slices.Equal(got[1].Addresses, []string{"192.168.1.30"}) {
 		t.Fatalf("after single-interface remove: %+v", got)
 	}
 
@@ -384,5 +390,273 @@ func TestNearbyDevicesBonjourMergeSelfExcludeAndSort(t *testing.T) {
 	}
 	if len(svc.NearbyDevices()) != 0 {
 		t.Fatalf("expected empty nearby list after stop, got %+v", svc.NearbyDevices())
+	}
+}
+
+func makeSignedPairRequestBody(t *testing.T, deviceID, deviceName, platform string, pub ed25519.PublicKey, priv ed25519.PrivateKey, ts int64) string {
+	t.Helper()
+	payload := "mypeless-pair-req\n" + deviceID + "\n" + strconv.FormatInt(ts, 10)
+	sig := ed25519.Sign(priv, []byte(payload))
+	raw, err := json.Marshal(discoveryPairRequestBody{
+		DeviceID:   deviceID,
+		DeviceName: deviceName,
+		PublicKey:  base64.StdEncoding.EncodeToString(pub),
+		Platform:   platform,
+		Timestamp:  ts,
+		Signature:  base64.StdEncoding.EncodeToString(sig),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func TestDiscoveryPairRequestApprovalOneTimePickupAndSecurity(t *testing.T) {
+	now := time.Date(2026, 12, 22, 18, 0, 0, 0, time.UTC)
+	svc := NewService(func(s *Service) {
+		s.now = func() time.Time { return now }
+		s.hostInfo = func() (string, []string) { return "elo", []string{"192.168.50.50", "192.168.50.81"} }
+	})
+	defer svc.Close()
+
+	// Even when DiscoveryActive() == false, pair-request must work when room is active!
+	if svc.DiscoveryActive() {
+		t.Fatal("expected discovery inactive by default")
+	}
+
+	handler := svc.DiscoveryHTTPHandler()
+	post := func(path, remoteAddr, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.RemoteAddr = remoteAddr
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deviceID := hex.EncodeToString(pub[:16])
+	validBody := makeSignedPairRequestBody(t, deviceID, "MEIZU 21 Pro", "android", pub, priv, now.Unix())
+
+	// 1. Unavailable when pairing room is not open -> 503.
+	unavail := post("/api/discovery/pair-request", "192.168.50.99:50000", validBody)
+	if unavail.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unavailable status = %d body=%s, want 503", unavail.Code, unavail.Body.String())
+	}
+
+	// Open pairing room.
+	done := make(chan struct{})
+	close(done)
+	room := &pairing{ctx: t.Context(), cancel: func() {}, done: done, computePort: 19421}
+	svc.mu.Lock()
+	svc.room = room
+	svc.state.DeviceID = testCode
+	svc.state.HostName = "elo"
+	svc.state.LocalIPs = []string{"192.168.50.50", "192.168.50.81"}
+	svc.state.Invite = "https://mypeless.ybbapp.com/m#" + testCode
+	svc.mu.Unlock()
+
+	// 2. Non-LAN IP rejected with 403; Clash Fake-IP 198.18.0.1 rejected with 403.
+	for _, badRemote := range []string{"8.8.8.8:443", "198.18.0.1:443", "bad-addr"} {
+		rec := post("/api/discovery/pair-request", badRemote, validBody)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("non-LAN %s status = %d, want 403", badRemote, rec.Code)
+		}
+	}
+
+	// 3. Invalid signature / tampered payload / expired timestamp rejected.
+	_, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
+	badSigBody := makeSignedPairRequestBody(t, deviceID, "MEIZU 21 Pro", "android", pub, otherPriv, now.Unix())
+	if rec := post("/api/discovery/pair-request", "192.168.50.99:50000", badSigBody); rec.Code != http.StatusForbidden {
+		t.Fatalf("bad signature status = %d, want 403", rec.Code)
+	}
+	staleBody := makeSignedPairRequestBody(t, deviceID, "MEIZU 21 Pro", "android", pub, priv, now.Add(-121*time.Second).Unix())
+	if rec := post("/api/discovery/pair-request", "192.168.50.99:50000", staleBody); rec.Code != http.StatusBadRequest {
+		t.Fatalf("stale timestamp status = %d, want 400", rec.Code)
+	}
+	if rec := post("/api/discovery/pair-request", "192.168.50.99:50000", strings.Repeat("x", pairRequestMaxBytes+1)); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body status = %d, want 413", rec.Code)
+	}
+
+	// 4. Valid pair-request creates pending request and notifies Watch.
+	watch := svc.Watch(t.Context())
+	reqRec := post("/api/discovery/pair-request", "192.168.50.99:50000", validBody)
+	if reqRec.Code != http.StatusOK {
+		t.Fatalf("valid pair-request status = %d body=%s", reqRec.Code, reqRec.Body.String())
+	}
+	var reqResp struct {
+		OK            bool   `json:"ok"`
+		Status        string `json:"status"`
+		RequestID     string `json:"requestId"`
+		RequestSecret string `json:"requestSecret"`
+		ExpiresInSec  int    `json:"expiresInSec"`
+	}
+	if err := json.Unmarshal(reqRec.Body.Bytes(), &reqResp); err != nil {
+		t.Fatal(err)
+	}
+	if !reqResp.OK || reqResp.Status != "pending" || len(reqResp.RequestID) != 32 || len(reqResp.RequestSecret) != 32 || reqResp.ExpiresInSec != 60 {
+		t.Fatalf("unexpected pair-request resp: %+v", reqResp)
+	}
+	select {
+	case <-watch:
+	case <-time.After(time.Second):
+		t.Fatal("expected Watch notification for inbound pair-request")
+	}
+
+	pending := svc.PendingPairRequests()
+	if len(pending) != 1 || pending[0].RequestID != reqResp.RequestID || pending[0].DeviceID != deviceID ||
+		pending[0].DeviceName != "MEIZU 21 Pro" || pending[0].Platform != "android" || pending[0].IP != "192.168.50.99" {
+		t.Fatalf("unexpected PendingPairRequests: %+v", pending)
+	}
+
+	// 5. Polling with wrong secret -> 403 denied; polling with right secret -> 200 pending.
+	wrongSecret := post("/api/discovery/pair-status", "192.168.50.99:50000",
+		fmt.Sprintf(`{"requestId":%q,"requestSecret":"00000000000000000000000000000000"}`, reqResp.RequestID))
+	if wrongSecret.Code != http.StatusForbidden {
+		t.Fatalf("wrong secret status = %d, want 403", wrongSecret.Code)
+	}
+	statusBody := fmt.Sprintf(`{"requestId":%q,"requestSecret":%q}`, reqResp.RequestID, reqResp.RequestSecret)
+	pendingPoll := post("/api/discovery/pair-status", "192.168.50.99:50000", statusBody)
+	if pendingPoll.Code != http.StatusOK || !strings.Contains(pendingPoll.Body.String(), `"pending"`) {
+		t.Fatalf("pending poll = %d %s", pendingPoll.Code, pendingPoll.Body.String())
+	}
+
+	// 6. Approve on desktop -> device atomically saved as Approved in s.access + one-time pickup returns invite.
+	if err := svc.ApprovePairRequest(reqResp.RequestID); err != nil {
+		t.Fatalf("ApprovePairRequest failed: %v", err)
+	}
+	if len(svc.PendingPairRequests()) != 0 {
+		t.Fatalf("expected no pending requests after approve, got %+v", svc.PendingPairRequests())
+	}
+	devs := svc.PhoneDevices()
+	if len(devs) != 1 || devs[0].DeviceID != deviceID || devs[0].Status != Approved || devs[0].PublicKey != base64.StdEncoding.EncodeToString(pub) {
+		t.Fatalf("device was not atomically approved in access store: %+v", devs)
+	}
+
+	pickup := post("/api/discovery/pair-status", "192.168.50.99:50000", statusBody)
+	if pickup.Code != http.StatusOK {
+		t.Fatalf("approved pickup status = %d body=%s", pickup.Code, pickup.Body.String())
+	}
+	var pickupResp struct {
+		OK       bool     `json:"ok"`
+		Status   string   `json:"status"`
+		Invite   string   `json:"invite"`
+		LANIPs   []string `json:"lanIPs"`
+		Port     int      `json:"port"`
+		HostName string   `json:"hostName"`
+		OS       string   `json:"os"`
+	}
+	if err := json.Unmarshal(pickup.Body.Bytes(), &pickupResp); err != nil {
+		t.Fatal(err)
+	}
+	if !pickupResp.OK || pickupResp.Status != "approved" ||
+		pickupResp.Invite != "https://mypeless.ybbapp.com/m#"+testCode ||
+		!slices.Equal(pickupResp.LANIPs, []string{"192.168.50.50", "192.168.50.81"}) ||
+		pickupResp.Port != 19421 || pickupResp.HostName != "elo" || pickupResp.OS != runtime.GOOS {
+		t.Fatalf("unexpected approved pickup response: %+v", pickupResp)
+	}
+
+	// Second pickup must fail with 404 expired (one-time claim!).
+	replay := post("/api/discovery/pair-status", "192.168.50.99:50000", statusBody)
+	if replay.Code != http.StatusNotFound || !strings.Contains(replay.Body.String(), `"expired"`) {
+		t.Fatalf("replay status = %d %s, want 404 expired", replay.Code, replay.Body.String())
+	}
+
+	// 7. Blocked device gets 403 {"ok":false,"status":"blocked"}.
+	if err := svc.RemoveDevice(deviceID); err != nil {
+		t.Fatal(err)
+	}
+	blockedRec := post("/api/discovery/pair-request", "192.168.50.99:50000", validBody)
+	if blockedRec.Code != http.StatusForbidden || !strings.Contains(blockedRec.Body.String(), `"blocked"`) {
+		t.Fatalf("blocked device status = %d %s, want 403 blocked", blockedRec.Code, blockedRec.Body.String())
+	}
+}
+
+func TestDiscoveryPairRequestRejectExpiryAndQueueLimit(t *testing.T) {
+	now := time.Date(2026, 12, 22, 18, 10, 0, 0, time.UTC)
+	svc := NewService(func(s *Service) {
+		s.now = func() time.Time { return now }
+	})
+	defer svc.Close()
+
+	done := make(chan struct{})
+	close(done)
+	room := &pairing{ctx: t.Context(), cancel: func() {}, done: done, computePort: 19421}
+	svc.mu.Lock()
+	svc.room = room
+	svc.state.DeviceID = testCode
+	svc.state.Invite = "https://mypeless.ybbapp.com/m#" + testCode
+	svc.mu.Unlock()
+
+	handler := svc.DiscoveryHTTPHandler()
+	post := func(path, remoteAddr, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.RemoteAddr = remoteAddr
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Reject flow.
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	devID := hex.EncodeToString(pub[:16])
+	rec := post("/api/discovery/pair-request", "192.168.50.70:40000",
+		makeSignedPairRequestBody(t, devID, "iPhone 16", "ios", pub, priv, now.Unix()))
+	var resp struct {
+		RequestID     string `json:"requestId"`
+		RequestSecret string `json:"requestSecret"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.RejectPairRequest(resp.RequestID); err != nil {
+		t.Fatalf("RejectPairRequest failed: %v", err)
+	}
+	statusBody := fmt.Sprintf(`{"requestId":%q,"requestSecret":%q}`, resp.RequestID, resp.RequestSecret)
+	poll := post("/api/discovery/pair-status", "192.168.50.70:40000", statusBody)
+	if poll.Code != http.StatusOK || !strings.Contains(poll.Body.String(), `"rejected"`) {
+		t.Fatalf("rejected poll = %d %s", poll.Code, poll.Body.String())
+	}
+	// After observing rejected, record is deleted.
+	if poll2 := post("/api/discovery/pair-status", "192.168.50.70:40000", statusBody); poll2.Code != http.StatusNotFound {
+		t.Fatalf("second poll after rejected = %d, want 404", poll2.Code)
+	}
+
+	// Expiry flow (60s TTL).
+	recExp := post("/api/discovery/pair-request", "192.168.50.71:40000",
+		makeSignedPairRequestBody(t, devID, "iPhone 16", "ios", pub, priv, now.Unix()))
+	if err := json.Unmarshal(recExp.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(61 * time.Second)
+	if len(svc.PendingPairRequests()) != 0 {
+		t.Fatal("expected pair request to expire after 60s")
+	}
+	if err := svc.ApprovePairRequest(resp.RequestID); err == nil {
+		t.Fatal("expected approving expired request to fail")
+	}
+	expPoll := post("/api/discovery/pair-status", "192.168.50.71:40000",
+		fmt.Sprintf(`{"requestId":%q,"requestSecret":%q}`, resp.RequestID, resp.RequestSecret))
+	if expPoll.Code != http.StatusNotFound {
+		t.Fatalf("expired poll = %d, want 404", expPoll.Code)
+	}
+
+	// Queue limit: max 16 pending entries; 17th returns 429.
+	for i := range pairRequestMaxEntries {
+		p, k, _ := ed25519.GenerateKey(rand.Reader)
+		id := hex.EncodeToString(p[:16])
+		r := post("/api/discovery/pair-request", fmt.Sprintf("10.0.1.%d:50000", i+1),
+			makeSignedPairRequestBody(t, id, fmt.Sprintf("Phone %d", i+1), "android", p, k, now.Unix()))
+		if r.Code != http.StatusOK {
+			t.Fatalf("queue item %d status = %d", i+1, r.Code)
+		}
+	}
+	pExtra, kExtra, _ := ed25519.GenerateKey(rand.Reader)
+	extra := post("/api/discovery/pair-request", "10.0.1.99:50000",
+		makeSignedPairRequestBody(t, hex.EncodeToString(pExtra[:16]), "Extra", "android", pExtra, kExtra, now.Unix()))
+	if extra.Code != http.StatusTooManyRequests {
+		t.Fatalf("17th pending request status = %d, want 429", extra.Code)
 	}
 }

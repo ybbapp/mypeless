@@ -6,8 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"net/netip"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -62,6 +64,7 @@ type Service struct {
 	mu                 sync.Mutex // protects the room, snapshot, subscribers and audio
 	room               *pairing
 	discovery          discoveryState
+	pair               pairRequestState
 	state              domain.PhoneMicState
 	changes            map[chan struct{}]struct{}
 	devices            map[chan struct{}]struct{}
@@ -83,6 +86,7 @@ type Service struct {
 
 type pairing struct {
 	computePort    int
+	qrPayload      string
 	ctx            context.Context
 	cancel         context.CancelFunc
 	done           chan struct{}
@@ -141,6 +145,65 @@ func pairingURLs(base, token string) (invite, signal string, err error) {
 	}
 	ws.RawQuery = "role=receiver"
 	return invite, ws.String(), nil
+}
+
+// qrInviteURL embeds up to two primary physical LAN IPv4 addresses and the
+// local compute port into the URL fragment (#id=<code>&lan=<ip1>[,<ip2>]&p=<port>)
+// so mobile clients can dial LAN direct immediately without leaking LAN topology
+// to any remote server. The canonical s.state.Invite remains unchanged.
+func qrInviteURL(invite string, localIPs []string, computePort int) string {
+	if invite == "" || computePort <= 0 || computePort > 65535 {
+		return invite
+	}
+	base, fragment, ok := strings.Cut(invite, "#")
+	if !ok {
+		return invite
+	}
+	code := strings.TrimPrefix(strings.TrimSpace(fragment), "id=")
+	if code == "" || strings.ContainsAny(code, "&=# \t\r\n") {
+		return invite
+	}
+	selected := make([]string, 0, 2)
+	seen := make(map[netip.Addr]struct{}, 2)
+	for _, raw := range localIPs {
+		ip, err := netip.ParseAddr(strings.TrimSpace(raw))
+		if err != nil {
+			continue
+		}
+		ip = ip.Unmap()
+		if !ip.Is4() || ip.IsLoopback() || isFakeOrBenchmarkIP(ip) || isCGNATIP(ip) || !(ip.IsPrivate() || ip.IsLinkLocalUnicast()) {
+			continue
+		}
+		if _, dup := seen[ip]; dup {
+			continue
+		}
+		seen[ip] = struct{}{}
+		selected = append(selected, ip.String())
+		if len(selected) == 2 {
+			break
+		}
+	}
+	if len(selected) == 0 {
+		return invite
+	}
+	return base + "#id=" + code + "&lan=" + strings.Join(selected, ",") + "&p=" + strconv.Itoa(computePort)
+}
+
+func (s *Service) refreshQRLocked() bool {
+	if s.room == nil || s.state.Invite == "" {
+		return false
+	}
+	payload := qrInviteURL(s.state.Invite, s.state.LocalIPs, s.room.computePort)
+	if payload == s.room.qrPayload && len(s.state.QR) > 0 {
+		return false
+	}
+	qr, err := qrcode.New(payload, qrcode.Medium)
+	if err != nil {
+		return false
+	}
+	s.room.qrPayload = payload
+	s.state.QR = qr.Bitmap()
+	return true
 }
 
 // Connect starts signaling using a machine-derived or explicitly supplied code.
@@ -208,7 +271,7 @@ func (s *Service) connect(deviceID string) error {
 	}
 	s.disconnect()
 	ctx, cancel := context.WithCancel(context.Background())
-	room := &pairing{retry: make(chan struct{}, 1), ctx: ctx, cancel: cancel, done: make(chan struct{}), peers: make(map[string]*peer), kicks: make(chan *peer, 256)}
+	room := &pairing{qrPayload: invite, retry: make(chan struct{}, 1), ctx: ctx, cancel: cancel, done: make(chan struct{}), peers: make(map[string]*peer), kicks: make(chan *peer, 256)}
 	s.mu.Lock()
 	s.room = room
 	s.state.Opening = true
@@ -252,6 +315,7 @@ func (s *Service) disconnect() {
 	s.mu.Lock()
 	room := s.room
 	s.room = nil
+	s.pair.requests = nil
 	s.setConnectedLocked(false)
 	s.state = domain.PhoneMicState{HostName: hostName, LocalIPs: localIPs, RemoteEnabled: s.state.RemoteEnabled}
 	s.notifyLocked()

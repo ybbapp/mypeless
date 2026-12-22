@@ -281,3 +281,131 @@ func TestPhoneMicDiscoveryEnglishAndScreenshots(t *testing.T) {
 		})
 	}
 }
+
+type pairApprovalPhoneService struct {
+	*discoveryPhoneService
+	pending  []phonemic.PendingPairRequest
+	approved []string
+	rejected []string
+}
+
+func newPairApprovalPhoneService(st domain.PhoneMicState) *pairApprovalPhoneService {
+	return &pairApprovalPhoneService{
+		discoveryPhoneService: newDiscoveryPhoneService(st),
+	}
+}
+
+func (p *pairApprovalPhoneService) PendingPairRequests() []phonemic.PendingPairRequest {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.pending)
+}
+
+func (p *pairApprovalPhoneService) ApprovePairRequest(id string) error {
+	p.mu.Lock()
+	p.approved = append(p.approved, id)
+	p.pending = slices.DeleteFunc(p.pending, func(r phonemic.PendingPairRequest) bool { return r.RequestID == id })
+	p.mu.Unlock()
+	p.notify()
+	return nil
+}
+
+func (p *pairApprovalPhoneService) RejectPairRequest(id string) error {
+	p.mu.Lock()
+	p.rejected = append(p.rejected, id)
+	p.pending = slices.DeleteFunc(p.pending, func(r phonemic.PendingPairRequest) bool { return r.RequestID == id })
+	p.mu.Unlock()
+	p.notify()
+	return nil
+}
+
+func (p *pairApprovalPhoneService) setPending(reqs []phonemic.PendingPairRequest) {
+	p.mu.Lock()
+	p.pending = slices.Clone(reqs)
+	p.mu.Unlock()
+	p.notify()
+}
+
+func TestPhoneMicPairRequestAutoExpandAndApproval(t *testing.T) {
+	// Home page with a local mic starts collapsed, then auto-expands when a LAN pair request arrives.
+	ctrl := newFakeController(true)
+	ctrl.snap.Settings.Language = domain.LanguageChinese
+	ctrl.devices = []domain.AudioDevice{{ID: "built-in", Name: "MacBook Pro Mic", Default: true}}
+
+	phone := newPairApprovalPhoneService(domain.PhoneMicState{
+		HostName: "elo",
+		LocalIPs: []string{"192.168.50.50"},
+		Waiting:  true,
+		Invite:   "https://mypeless.ybbapp.com/m#0123456789abcdef0123456789abcdef",
+		QR:       sampleTestQRMatrix(),
+	})
+	opts := newTestOptions(ctrl, PageHome, nil)
+	opts.PhoneMic = phone
+	tt := mygoui.NewTester(NewMainView(ctrl, &i18n.Translator{}, opts), 1040, 960)
+
+	// Initially collapsed because a local mic exists and no phone is connected.
+	waitFor(t, tt, "phone card collapsed initially", func() bool {
+		return tt.HasText("局域网手机麦") && tt.HasText("展开二维码") && !tt.HasText("允许连接")
+	})
+
+	// Inbound LAN pair request arrives -> card auto-expands and shows approval banner.
+	now := time.Date(2026, 12, 22, 18, 30, 0, 0, time.UTC)
+	phone.setPending([]phonemic.PendingPairRequest{
+		{
+			RequestID:  "req-allow-1",
+			DeviceID:   "dev-meizu",
+			DeviceName: "MEIZU 21 Pro",
+			Platform:   "android",
+			IP:         "192.168.50.88",
+			CreatedAt:  now,
+			ExpiresAt:  now.Add(60 * time.Second),
+		},
+	})
+	waitFor(t, tt, "pair request card auto-expanded", func() bool {
+		return tt.HasText("「MEIZU 21 Pro」（192.168.50.88）请求通过局域网连接") &&
+			tt.HasText("允许连接") && tt.HasText("拒绝")
+	})
+
+	// Click "允许连接" -> approves request and removes banner.
+	if err := tt.Click("允许连接"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "pair request approved", func() bool {
+		phone.mu.Lock()
+		ok := slices.Equal(phone.approved, []string{"req-allow-1"})
+		phone.mu.Unlock()
+		return ok && !tt.HasText("「MEIZU 21 Pro」（192.168.50.88）请求通过局域网连接")
+	})
+
+	// Second request in English -> click "Decline".
+	settings := ctrl.Snapshot().Settings
+	settings.Language = domain.LanguageEnglish
+	if err := ctrl.UpdateSettings(t.Context(), settings); err != nil {
+		t.Fatal(err)
+	}
+	phone.setPending([]phonemic.PendingPairRequest{
+		{
+			RequestID:  "req-decline-2",
+			DeviceID:   "dev-iphone",
+			DeviceName: "iPhone 16 Pro",
+			Platform:   "ios",
+			IP:         "192.168.50.91",
+			CreatedAt:  now.Add(5 * time.Second),
+			ExpiresAt:  now.Add(65 * time.Second),
+		},
+	})
+	waitFor(t, tt, "english pair request rendered", func() bool {
+		return tt.HasText(`"iPhone 16 Pro" (192.168.50.91) wants to connect over LAN`) &&
+			tt.HasText("Allow") && tt.HasText("Decline")
+	})
+	if err := tt.Click("Decline"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, tt, "pair request declined", func() bool {
+		phone.mu.Lock()
+		ok := slices.Equal(phone.rejected, []string{"req-decline-2"})
+		phone.mu.Unlock()
+		return ok && !tt.HasText(`"iPhone 16 Pro" (192.168.50.91) wants to connect over LAN`)
+	})
+	assertNoReactiveBugs(t, tt)
+}

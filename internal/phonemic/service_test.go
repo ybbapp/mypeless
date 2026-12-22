@@ -20,6 +20,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/pion/webrtc/v4"
+	qrcode "github.com/skip2/go-qrcode"
 
 	"github.com/ybbapp/mypeless/internal/buildinfo"
 	"github.com/ybbapp/mypeless/internal/domain"
@@ -933,4 +934,112 @@ func TestPhoneTrialDropsPartialTrackOnControllerChange(t *testing.T) {
 	if got, err := svc.Stop(t.Context()); err != domain.ErrNotFound || len(got.Samples) != 0 {
 		t.Fatal(got, err)
 	}
+}
+
+func TestQRInviteURLAndAutoRefresh(t *testing.T) {
+	baseInvite := "https://mypeless.ybbapp.com/m#" + testCode
+
+	// No port or no usable LAN IPs -> returns original invite unchanged.
+	if got := qrInviteURL(baseInvite, []string{"192.168.50.50"}, 0); got != baseInvite {
+		t.Fatalf("port 0 = %q, want %q", got, baseInvite)
+	}
+	if got := qrInviteURL(baseInvite, nil, 19421); got != baseInvite {
+		t.Fatalf("empty IPs = %q, want %q", got, baseInvite)
+	}
+	if got := qrInviteURL(baseInvite, []string{"198.18.0.1", "100.64.0.251", "127.0.0.1", "fd00::1"}, 19421); got != baseInvite {
+		t.Fatalf("filtered-out IPs = %q, want %q", got, baseInvite)
+	}
+
+	// Single LAN IPv4 -> embeds #id=...&lan=<ip>&p=<port>.
+	wantOne := "https://mypeless.ybbapp.com/m#id=" + testCode + "&lan=192.168.50.50&p=19421"
+	if got := qrInviteURL(baseInvite, []string{"192.168.50.50"}, 19421); got != wantOne {
+		t.Fatalf("one IP = %q, want %q", got, wantOne)
+	}
+
+	// Multiple LAN IPv4s -> caps at 2 and deduplicates, skipping fake/CGNAT.
+	wantTwo := "https://mypeless.ybbapp.com/m#id=" + testCode + "&lan=192.168.50.50,192.168.50.81&p=19421"
+	if got := qrInviteURL(baseInvite, []string{"198.18.0.1", "192.168.50.50", "192.168.50.50", "192.168.50.81", "10.0.0.9"}, 19421); got != wantTwo {
+		t.Fatalf("multi IP = %q, want %q", got, wantTwo)
+	}
+
+	// Verify startCompute + refreshInterfaces automatically refresh QR while preserving canonical Invite.
+	svc := NewService(func(s *Service) {
+		s.hostInfo = func() (string, []string) { return "elo", []string{"192.168.50.50", "192.168.50.81", "10.0.0.5"} }
+		s.advertiseBonjour = nil
+	})
+	defer svc.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	close(done)
+	room := &pairing{ctx: ctx, cancel: cancel, done: done, qrPayload: baseInvite}
+	initialQR, err := qrcode.New(baseInvite, qrcode.Medium)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.mu.Lock()
+	svc.room = room
+	svc.state.DeviceID = testCode
+	svc.state.Invite = baseInvite
+	svc.state.QR = initialQR.Bitmap()
+	svc.mu.Unlock()
+
+	watch := svc.Watch(t.Context())
+	stopCompute := svc.startCompute(room, nil)
+	defer stopCompute()
+
+	// Wait for Watch notification from startCompute updating QR with bound port.
+	select {
+	case <-watch:
+	case <-time.After(time.Second):
+		t.Fatal("expected Watch notification after startCompute refreshed QR")
+	}
+
+	snap := svc.Snapshot()
+	if snap.Invite != baseInvite {
+		t.Fatalf("canonical Invite mutated: got %q, want %q", snap.Invite, baseInvite)
+	}
+	svc.mu.Lock()
+	boundPort := room.computePort
+	gotPayload := room.qrPayload
+	svc.mu.Unlock()
+	if boundPort <= 0 {
+		t.Fatalf("expected bound computePort > 0, got %d", boundPort)
+	}
+	wantPayload := qrInviteURL(baseInvite, []string{"192.168.50.50", "192.168.50.81"}, boundPort)
+	if gotPayload != wantPayload {
+		t.Fatalf("qrPayload after startCompute = %q, want %q", gotPayload, wantPayload)
+	}
+	wantQR, err := qrcode.New(wantPayload, qrcode.Medium)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.EqualFunc(snap.QR, wantQR.Bitmap(), slices.Equal[[]bool]) {
+		t.Fatal("QR bitmap did not match updated LAN-embedded payload")
+	}
+
+	// Changing host LAN IPs refreshes QR automatically and notifies Watch.
+	svc.hostInfo = func() (string, []string) { return "elo", []string{"10.20.30.40"} }
+	svc.refreshInterfaces(room)
+	select {
+	case <-watch:
+	case <-time.After(time.Second):
+		t.Fatal("expected Watch notification after refreshInterfaces changed QR")
+	}
+	snap2 := svc.Snapshot()
+	if snap2.Invite != baseInvite {
+		t.Fatalf("canonical Invite mutated on IP change: %q", snap2.Invite)
+	}
+	wantPayload2 := qrInviteURL(baseInvite, []string{"10.20.30.40"}, boundPort)
+	wantQR2, err := qrcode.New(wantPayload2, qrcode.Medium)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.EqualFunc(snap2.QR, wantQR2.Bitmap(), slices.Equal[[]bool]) {
+		t.Fatal("QR bitmap did not update after LocalIPs changed")
+	}
+	svc.mu.Lock()
+	svc.room = nil
+	svc.mu.Unlock()
 }
