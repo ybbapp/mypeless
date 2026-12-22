@@ -1,5 +1,5 @@
 // From internal/mobileapp/ios on macOS:
-// swiftc -O -warnings-as-errors MPYFile.swift AssocPack.swift IMEPackStore.swift UserLexiconStore.swift MypelessKeyboard/Pinyin*.swift MypelessKeyboard/InputFieldProfile.swift MypelessKeyboard/ClipboardLinkExtractor.swift MypelessKeyboard/SupplementaryLexicon.swift MypelessKeyboard/KeyboardLayoutSpec.swift MypelessKeyboardTests/main.swift -o /tmp/mpy-tests && /tmp/mpy-tests
+// swiftc -O -swift-version 5 -warnings-as-errors MPYFile.swift AssocPack.swift IMEPackStore.swift UserLexiconStore.swift ReturnAppSchemes.swift MypelessKeyboard/Pinyin*.swift MypelessKeyboard/InputFieldProfile.swift MypelessKeyboard/ClipboardLinkExtractor.swift MypelessKeyboard/SupplementaryLexicon.swift MypelessKeyboard/KeyboardLayoutSpec.swift MypelessKeyboardTests/main.swift -o /tmp/mpy-tests && /tmp/mpy-tests
 import Foundation
 import CryptoKit
 
@@ -1737,12 +1737,13 @@ do {
     check(HostVoiceBridgeSpec.localCaptureWatchdogSeconds == 3.5)
     check(HostVoiceBridgeSpec.autoReturnDelaySeconds == 0.18)
 
-    // Verify 4-tier voice routing + safe ObjC runtime auto-return wiring in KeyboardViewController & RemoteInput
+    // Verify 4-tier voice routing + 100% public-API SceneDelegate source capture & URL scheme auto-return wiring
     let iosRoot = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
     let kvcSource = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/KeyboardViewController.swift"), encoding: .utf8)
     let remoteSource = try String(contentsOf: iosRoot.appendingPathComponent("RemoteInput.swift"), encoding: .utf8)
+    let returnSchemesSource = try String(contentsOf: iosRoot.appendingPathComponent("ReturnAppSchemes.swift"), encoding: .utf8)
     check(kvcSource.contains("import WebKit"))
     check(kvcSource.contains("private func beginLocalCapture()"))
     check(kvcSource.contains("private func probeBackgroundHostApp("))
@@ -1750,8 +1751,52 @@ do {
     check(kvcSource.contains("capturePage"))
     check(remoteSource.contains("mypeless.ime.voice.ping"))
     check(remoteSource.contains("attemptReturnToPreviousApp"))
-    check(remoteSource.contains("NSClassFromString(\"UISystemNavigationAction\")"))
-    check(remoteSource.contains("sendResponseForDestination:"))
+    check(remoteSource.contains("ReturnAppSourceCapture.installIfNeeded()"))
+    check(remoteSource.contains("ReturnAppSourceCapture.recentSourceBundleID("))
+    check(remoteSource.contains("ReturnAppRegistry.resolve("))
+    check(remoteSource.contains("ReturnAppSourceCapture.openResolvedApp("))
+    check(!remoteSource.contains("UISystemNavigationAction"))
+    check(!remoteSource.contains("sendResponseForDestination:"))
+    check(returnSchemesSource.contains("enum ReturnAppSourceCapture"))
+    check(returnSchemesSource.contains("static func installIfNeeded()"))
+    check(returnSchemesSource.contains("static func recentResolvedApp("))
+    check(returnSchemesSource.contains("context.options.sourceApplication"))
+    check(returnSchemesSource.contains("UIApplication.shared.open("))
+    check(!returnSchemesSource.contains("UISystemNavigationAction"))
+    check(!returnSchemesSource.contains("sendResponseForDestination:"))
+
+    // Verify ReturnAppSchemes.swift registry integrity, public-URL safety guardrails, and bundle lookup
+    check(ReturnAppRegistry.allCount == KnownReturnApp.allCases.count && ReturnAppRegistry.allCount >= 200)
+    check(ReturnAppRegistry.bundleIDCount >= ReturnAppRegistry.allCount)
+    var seenBundleIDs = Set<String>()
+    for app in KnownReturnApp.allCases {
+        check(!app.bundleIDs.isEmpty)
+        check(!app.urlSchemes.isEmpty)
+        check(!app.displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        let urls = ReturnAppRegistry.urls(for: app)
+        check(!urls.isEmpty)
+        for url in urls {
+            let scheme = url.scheme?.lowercased() ?? ""
+            check(!scheme.isEmpty && !ReturnAppRegistry.forbiddenSchemes.contains(scheme))
+        }
+        for rawID in app.bundleIDs {
+            let normalized = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            check(!normalized.isEmpty)
+            check(seenBundleIDs.insert(normalized).inserted)
+            check(ReturnAppRegistry.resolve(bundleID: rawID) == app)
+        }
+    }
+    check(ReturnAppRegistry.resolve(bundleID: "com.tencent.xin") == .wechat)
+    check(ReturnAppRegistry.resolve(bundleID: "  COM.TENCENT.XIN \n") == .wechat)
+    check(ReturnAppRegistry.resolve(bundleID: "com.apple.mobilenotes") == .appleNotes)
+    check(ReturnAppRegistry.resolve(bundleID: "com.bytedance.ee.lark") == .feishu)
+    check(ReturnAppRegistry.resolve(bundleID: "com.tinyspeck.chatlyio") == .slack)
+    check(ReturnAppRegistry.resolve(bundleID: "com.apple.mobilesafari") == nil)
+    check(ReturnAppRegistry.resolve(bundleID: "com.ybbapp.mypeless.remote") == nil)
+    check(ReturnAppRegistry.resolve(bundleID: "com.ybbapp.mypeless.remote.beta") == nil)
+    check(ReturnAppRegistry.isExcludedSelfBundleID("com.ybbapp.mypeless.remote"))
+    check(ReturnAppRegistry.resolve(bundleID: nil) == nil)
+    check(ReturnAppRegistry.resolve(bundleID: "   ") == nil)
 }
 print("HostVoiceBridgeSpec armed heartbeat & URL routing tests passed")
 
