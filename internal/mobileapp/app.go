@@ -115,6 +115,15 @@ type app struct {
 	volumeHUD                              volumeHUDState
 	volumeHUDTick                          *ui.Signal[int]
 	volumeHUDLoop                          *ui.FrameLoop
+	touchBar                               touchBarState
+	touchBarTick                           *ui.Signal[int]
+	mirror                                 inputMirrorState
+	mirrorTick                             *ui.Signal[int]
+	clip                                   clipboardSyncState
+	clipTick                               *ui.Signal[int]
+	setSyncedClipboardFn                   func(map[string]any)
+	readClipboardFn                        func() (string, error)
+	writeClipboardFn                       func(string) error
 }
 
 func (remote *app) AppSwitcherSupported() bool    { return remote.appSwitcher }
@@ -159,6 +168,9 @@ func newApp(haptic HapticDriver, send func(command) bool) *app {
 		keyboardBlurDebounce: defaultKeyboardBlurDebounce,
 		captionTick:          ui.NewSignal(0),
 		volumeHUDTick:        ui.NewSignal(0),
+		touchBarTick:         ui.NewSignal(0),
+		mirrorTick:           ui.NewSignal(0),
+		clipTick:             ui.NewSignal(0),
 		modLease:             new(modifierLease),
 		pad:                  pad{haptic: haptic, screen: point{1920, 1080}, invertScroll: !prefs.NaturalScroll, edgeWidth: padEdgeWidth},
 	}
@@ -407,6 +419,7 @@ func (remote *app) openSettingsPage() {
 	remote.closeScreen()
 	remote.dismissKeyboard()
 	remote.blackout = false
+	remote.closeClipboardSheet()
 	remote.lan.guideHost = ""
 	remote.settings = true
 	remote.refreshNativeStatus()
@@ -642,6 +655,7 @@ func (remote *app) resetPeer() {
 	remote.pad.SystemSwitcherSupported = false
 	remote.syncVolumeControl()
 	remote.resetVolumeHUD()
+	remote.resetTouchBarAndMirror()
 	remote.control = event{}
 	remote.caption = event{}
 	remote.captionAnim.reset()
@@ -877,10 +891,10 @@ func (remote *app) dial() {
 						remote.packJob(job)
 					}
 				})
-			case "screen-state", "host-info", "cluster-state", "cluster-switch", "apps", "remote-state", "app-switch-state", "modifiers-state", "volume-state", "remote-error", "control-state", "caption", "mute", "file-result":
+			case "screen-state", "host-info", "cluster-state", "cluster-switch", "apps", "remote-state", "app-switch-state", "modifiers-state", "volume-state", "remote-error", "control-state", "caption", "mute", "file-result", "touchbar-state", "input-mirror-state", "clipboard-sync", "clipboard-history":
 				post(func() {
 					remote.receive(message)
-					if message.Type != "caption" && message.Type != "volume-state" {
+					if message.Type != "caption" && message.Type != "volume-state" && message.Type != "touchbar-state" && message.Type != "input-mirror-state" && message.Type != "clipboard-sync" && message.Type != "clipboard-history" {
 						remote.refresh()
 					}
 				})
@@ -981,6 +995,7 @@ func (remote *app) receive(message event) {
 			remote.clearModifiers()
 			remote.closeScreen()
 			remote.resetVolumeHUD()
+			remote.resetTouchBarAndMirror()
 		}
 		arrange(message.Hosts)
 		remote.cluster = message
@@ -999,6 +1014,7 @@ func (remote *app) receive(message event) {
 		remote.clearModifiers()
 		remote.closeScreen()
 		remote.resetVolumeHUD()
+		remote.resetTouchBarAndMirror()
 		remote.pad.cancelThreeFingerDrag(remote.now())
 		if remote.pad.SystemSwitcherActive || remote.pad.switching || remote.pad.SwitchCancelActive {
 			remote.pad.cancelSystemSwitch(false)
@@ -1084,6 +1100,14 @@ func (remote *app) receive(message event) {
 		}
 	case "modifiers-state":
 		remote.applyRemoteModifiersState(message.Modifiers)
+	case "touchbar-state":
+		remote.receiveTouchBarState(message.TouchBar)
+	case "input-mirror-state":
+		remote.receiveInputMirrorState(message.InputMirror)
+	case "clipboard-sync":
+		remote.receiveClipboardSync(message.ClipboardSync)
+	case "clipboard-history":
+		remote.receiveClipboardHistory(message.ClipboardHistory)
 	case "remote-error":
 		if message.Code == "screen_permission_required" || message.Code == "screen_unavailable" {
 			if remote.desktop.open {

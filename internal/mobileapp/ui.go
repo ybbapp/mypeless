@@ -90,6 +90,8 @@ func (remote *app) view() {
 				}
 			})
 			remote.volumeHUDOverlay()
+			remote.clipboardBannerOverlay()
+			remote.clipboardSheetOverlay()
 			return
 		}
 		safe := context.SafeArea()
@@ -448,6 +450,8 @@ func (remote *app) content() {
 				ui.Show(func() bool { remote.revision.Get(); return !remote.reconnecting && remote.hasControl() }, func() {
 					ui.Show(func() bool { return !remote.keyboardOpen.Get() }, func() {
 						watch(remote, func() [8]application { var apps [8]application; copy(apps[:], remote.pad.apps); return apps }, remote.appsBar)
+						remote.touchBarStrip()
+						remote.inputMirrorVoiceCapsule()
 					})
 					remote.remoteActions()
 				})
@@ -1067,6 +1071,14 @@ func (remote *app) preferences() {
 			button("省电黑屏", remote.black).Style(
 				s.Height(35), s.Basis(88), s.Grow(0), s.NoShrink(true),
 				s.FontSize(13), s.Radius(radiusControl),
+				s.Background(cardControlBg(th)), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
+			)
+		})
+		row(func() {
+			button("跨端剪贴板同步 · "+clipboardSyncModeLabel(remote.clip.mode), func() {
+				remote.toggleClipboardSheet()
+			}).Style(
+				s.Height(35), s.FontSize(13), s.Radius(radiusControl), s.NoShrink(true),
 				s.Background(cardControlBg(th)), s.BorderColor(th.BorderSubtle), s.TextColor(th.Text),
 			)
 		})
@@ -3906,6 +3918,7 @@ func (a *app) remoteVoiceDeck(size ui.Reader[ui.Size]) {
 func (a *app) remoteKeyboardDeck(send func(), size ui.Reader[ui.Size], insets ui.Reader[ui.Insets]) {
 	ctx := ui.Current()
 	t := composerStrings(ctx)
+	a.inputMirrorKeyboardBar()
 	editor := ui.TextAreaBase(a.text).Lines(1, 4).Placeholder(func() string {
 		if mods := a.modifierHint(); mods != "" {
 			return t("armed", mods)
@@ -3916,7 +3929,10 @@ func (a *app) remoteKeyboardDeck(send func(), size ui.Reader[ui.Size], insets ui
 	wantFocus := a.pendingKeyboardFocus
 	a.pendingKeyboardFocus = false
 	focus := ui.NewSignal(wantFocus)
-	if wantFocus {
+	if a.isMirrorEditing() && a.mirror.hasSelection {
+		start, end := clampRuneSelection(a.text.Peek(), a.mirror.state.SelStart, a.mirror.state.SelEnd)
+		editor.SetTextSelection(start, end)
+	} else if wantFocus {
 		end := utf8.RuneCountInString(a.text.Peek())
 		editor.SetTextSelection(end, end)
 	}
@@ -3932,6 +3948,7 @@ func (a *app) remoteKeyboardDeck(send func(), size ui.Reader[ui.Size], insets ui
 		if !pasting {
 			a.shortcut(previous)
 		}
+		a.onMirrorEditorChange(editor)
 	}).OnPaste(func(string) bool {
 		a.lastActivity = ctx.Now()
 		return false

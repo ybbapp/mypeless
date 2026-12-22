@@ -270,6 +270,9 @@ func (a *app) setComposerMode(mode string, focusInput bool) {
 	if a.composerMode != nil {
 		a.composerMode.Set("keyboard")
 	}
+	if focusInput {
+		a.requestInputMirrorIfSupported()
+	}
 }
 
 func (a *app) dismissKeyboard() {
@@ -381,6 +384,16 @@ func (a *app) shortcut(previous string) {
 func (a *app) sendKeyboard(lost string) {
 	a.touchActivity()
 	if a.editor != nil && a.editor.Composing() {
+		return
+	}
+	if a.isMirrorEditing() {
+		if a.mirror.dirty || a.mirror.debounceCancel != nil {
+			a.flushInputMirrorEdit()
+		}
+		if a.pad.send(command{Type: "key", Key: "enter", Modifiers: a.activeModifiers()}) {
+			a.consumeOnceModifiers()
+			a.pad.haptic.Success()
+		}
 		return
 	}
 	raw := a.text.Peek()
@@ -922,6 +935,7 @@ func (a *app) voiceDeck(size ui.Reader[ui.Size]) {
 func (a *app) keyboardDeck(send func(), size ui.Reader[ui.Size], insets ui.Reader[ui.Insets]) {
 	ctx := ui.Current()
 	t := composerStrings(ctx)
+	a.inputMirrorKeyboardBar()
 	editor := ui.TextAreaBase(a.text).Lines(1, 4).Placeholder(func() string {
 		if mods := a.modifierHint(); mods != "" {
 			return t("armed", mods)
@@ -934,7 +948,10 @@ func (a *app) keyboardDeck(send func(), size ui.Reader[ui.Size], insets ui.Reade
 	wantFocus := a.pendingKeyboardFocus
 	a.pendingKeyboardFocus = false
 	focus := ui.NewSignal(wantFocus)
-	if wantFocus {
+	if a.isMirrorEditing() && a.mirror.hasSelection {
+		start, end := clampRuneSelection(a.text.Peek(), a.mirror.state.SelStart, a.mirror.state.SelEnd)
+		editor.SetTextSelection(start, end)
+	} else if wantFocus {
 		end := utf8.RuneCountInString(a.text.Peek())
 		editor.SetTextSelection(end, end)
 	}
@@ -950,6 +967,7 @@ func (a *app) keyboardDeck(send func(), size ui.Reader[ui.Size], insets ui.Reade
 		if !pasting {
 			a.shortcut(previous)
 		}
+		a.onMirrorEditorChange(editor)
 	}).OnPaste(func(string) bool {
 		a.lastActivity = ctx.Now()
 		return false

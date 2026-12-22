@@ -23,6 +23,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 	"github.com/egoist/mygo"
 	"github.com/pion/webrtc/v4"
+	"github.com/ybbapp/mypeless/internal/domain"
 	"github.com/ybbapp/mypeless/internal/imepack"
 )
 
@@ -152,8 +153,15 @@ type command struct {
 	Mode      string   `json:"mode,omitempty"`
 	Lease     bool     `json:"lease,omitempty"`
 	Text      string   `json:"text,omitempty"`
-	Action    string   `json:"action,omitempty"`
-	PID       int      `json:"pid,omitempty"`
+	Action         string   `json:"action,omitempty"`
+	Kind           string   `json:"kind,omitempty"`
+	SelStart       int      `json:"selStart,omitempty"`
+	SelEnd         int      `json:"selEnd,omitempty"`
+	BaseRev        uint64   `json:"baseRev,omitempty"`
+	OriginName     string   `json:"originName,omitempty"`
+	OriginPlatform string   `json:"originPlatform,omitempty"`
+	Manual         bool     `json:"manual,omitempty"`
+	PID            int      `json:"pid,omitempty"`
 	BundleID  string   `json:"bundleId,omitempty"`
 	HostID    string   `json:"hostId,omitempty"`
 	Reason    string   `json:"reason,omitempty"`
@@ -189,6 +197,16 @@ func (msg command) encode() (string, []byte) {
 			Mode      string   `json:"mode,omitempty"`
 			Lease     bool     `json:"lease,omitempty"`
 		}{msg.Type, mods, mode, lease})
+		return "control", data
+	}
+	if msg.Type == "input-mirror-edit" {
+		data, _ := json.Marshal(struct {
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			SelStart int    `json:"selStart"`
+			SelEnd   int    `json:"selEnd"`
+			BaseRev  uint64 `json:"baseRev,omitempty"`
+		}{msg.Type, msg.Text, msg.SelStart, msg.SelEnd, msg.BaseRev})
 		return "control", data
 	}
 	data, _ := json.Marshal(msg)
@@ -235,8 +253,23 @@ type event struct {
 	ActiveHostID, FromHostID, ToHostID, Edge, Reason                string
 	Hosts                                                           []host
 	Items                                                           []application
-	Modifiers                                                       []string `json:"modifiers,omitempty"`
-	VolumeLevel                                                     *float64 `json:"level,omitempty"`
+	Modifiers        []string               `json:"modifiers,omitempty"`
+	VolumeLevel      *float64               `json:"level,omitempty"`
+	TouchBar         *domain.TouchBarState  `json:"-"`
+	InputMirror      *domain.InputMirrorSnapshot `json:"-"`
+	ClipboardSync    *clipboardSyncEvent    `json:"-"`
+	ClipboardHistory *clipboardHistoryEvent `json:"-"`
+}
+
+type clipboardSyncEvent struct {
+	Mode      domain.ClipboardSyncMode `json:"mode,omitempty"`
+	AutoWrite bool                     `json:"autoWrite,omitempty"`
+	domain.ClipboardSyncItem
+}
+
+type clipboardHistoryEvent struct {
+	Mode  domain.ClipboardSyncMode   `json:"mode,omitempty"`
+	Items []domain.ClipboardSyncItem `json:"items"`
 }
 
 func (e *event) UnmarshalJSON(data []byte) error {
@@ -246,7 +279,8 @@ func (e *event) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &peek); err != nil {
 		return err
 	}
-	if peek.Type == "app-switch-state" {
+	switch peek.Type {
+	case "app-switch-state":
 		var msg struct {
 			Type   string `json:"type"`
 			ID     uint32 `json:"id"`
@@ -261,6 +295,46 @@ func (e *event) UnmarshalJSON(data []byte) error {
 			SwitchID:    msg.ID,
 			SwitchState: msg.State,
 			Reason:      msg.Reason,
+		}
+		return nil
+	case "touchbar-state":
+		var state domain.TouchBarState
+		if err := json.Unmarshal(data, &state); err != nil {
+			return err
+		}
+		*e = event{
+			Type:     peek.Type,
+			TouchBar: &state,
+		}
+		return nil
+	case "input-mirror-state":
+		var snap domain.InputMirrorSnapshot
+		if err := json.Unmarshal(data, &snap); err != nil {
+			return err
+		}
+		*e = event{
+			Type:        peek.Type,
+			InputMirror: &snap,
+		}
+		return nil
+	case "clipboard-sync":
+		var msg clipboardSyncEvent
+		if err := json.Unmarshal(data, &msg); err != nil {
+			return err
+		}
+		*e = event{
+			Type:          peek.Type,
+			ClipboardSync: &msg,
+		}
+		return nil
+	case "clipboard-history":
+		var msg clipboardHistoryEvent
+		if err := json.Unmarshal(data, &msg); err != nil {
+			return err
+		}
+		*e = event{
+			Type:             peek.Type,
+			ClipboardHistory: &msg,
 		}
 		return nil
 	}
