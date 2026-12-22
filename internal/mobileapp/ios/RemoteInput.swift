@@ -191,6 +191,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
     private var hiddenVolumeView: MPVolumeView?
     private var savedSystemVolume: Float = 0.5
     private var volumeBaseline: Float = 0.5
+    private var volumeTouchedByUser = false
     private var volumeIgnoreUntil: TimeInterval = 0
     private var volumeSessionActivatedByUs = false
     private let lanBrowser = LANBrowser()
@@ -1351,26 +1352,20 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             volumeSessionActivatedByUs = false
         }
 
-        let volumeView = MPVolumeView(frame: CGRect(x: -2000, y: -2000, width: 1, height: 1))
+        let volumeView = MPVolumeView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
         volumeView.alpha = 0.01
+        volumeView.clipsToBounds = true
         volumeView.isUserInteractionEnabled = false
+        volumeView.isAccessibilityElement = false
+        volumeView.accessibilityElementsHidden = true
         window.addSubview(volumeView)
         hiddenVolumeView = volumeView
 
         savedSystemVolume = session.outputVolume
-        volumeBaseline = min(max(savedSystemVolume, 0.2), 0.8)
+        volumeBaseline = savedSystemVolume
+        volumeTouchedByUser = false
         volumeControlActive = true
-
-        if abs(savedSystemVolume - volumeBaseline) > 0.005 {
-            volumeIgnoreUntil = ProcessInfo.processInfo.systemUptime + 0.35
-            let target = volumeBaseline
-            DispatchQueue.main.async { [weak self, weak volumeView] in
-                guard let self, self.volumeControlActive, self.hiddenVolumeView === volumeView else { return }
-                self.setSystemVolume(target, in: volumeView)
-            }
-        } else {
-            volumeIgnoreUntil = ProcessInfo.processInfo.systemUptime + 0.12
-        }
+        volumeIgnoreUntil = ProcessInfo.processInfo.systemUptime + 0.15
 
         volumeObservation = session.observe(\.outputVolume, options: [.new]) { [weak self] _, change in
             guard let newValue = change.newValue else { return }
@@ -1388,6 +1383,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         }
         let delta = newValue - volumeBaseline
         guard abs(delta) > 0.001 else { return }
+        volumeTouchedByUser = true
         let action = delta > 0 ? "volume-up" : "volume-down"
         PluginHost.emit("remoteinput", "volumeKey", ["action": action])
         volumeIgnoreUntil = now + 0.22
@@ -1398,16 +1394,19 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         volumeObservation?.invalidate()
         volumeObservation = nil
         guard volumeControlActive else {
+            volumeTouchedByUser = false
             hiddenVolumeView?.removeFromSuperview()
             hiddenVolumeView = nil
             return
         }
         volumeControlActive = false
+        let touched = volumeTouchedByUser
+        volumeTouchedByUser = false
         let viewToRemove = hiddenVolumeView
         hiddenVolumeView = nil
         let current = AVAudioSession.sharedInstance().outputVolume
         let restore = savedSystemVolume
-        if abs(current - restore) > 0.005, let viewToRemove {
+        if touched && abs(current - restore) > 0.005, let viewToRemove {
             setSystemVolume(restore, in: viewToRemove)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
                 viewToRemove.removeFromSuperview()

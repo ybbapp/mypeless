@@ -2993,3 +2993,18 @@ do {
     check(kvcSrc.contains("markConsumed"))
 }
 print("SyncedClipboardStore, capsule formatting, and red-line tests passed")
+
+// MARK: - 25. RemoteInput Silent Volume Control Regression Checks
+
+do {
+    let iosRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    let remoteSrc = try String(contentsOf: iosRoot.appendingPathComponent("RemoteInput.swift"), encoding: .utf8)
+    check(!remoteSrc.contains("min(max(savedSystemVolume"))
+    check(!remoteSrc.contains("x: -2000"))
+    check(remoteSrc.contains("volumeBaseline = savedSystemVolume"))
+    check(remoteSrc.contains("volumeTouchedByUser"))
+    check(remoteSrc.contains("CGRect(x: 0, y: 0, width: 1, height: 1)"))
+}
+print("RemoteInput silent volume control regression checks passed")
