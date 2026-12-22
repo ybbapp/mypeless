@@ -154,6 +154,12 @@ func TestWireCommands(t *testing.T) {
 		{command{Type: "app-switch", ID: 1, Seq: 3, Action: "keepalive"}, `{"type":"app-switch","action":"keepalive","id":1,"seq":3}`},
 		{command{Type: "app-switch", ID: 1, Seq: 4, Action: "commit"}, `{"type":"app-switch","action":"commit","id":1,"seq":4}`},
 		{command{Type: "app-switch", ID: 1, Seq: 4, Action: "cancel"}, `{"type":"app-switch","action":"cancel","id":1,"seq":4}`},
+		{command{Type: "touchbar-action", Kind: "ai", Action: "polish_selection"}, `{"type":"touchbar-action","action":"polish_selection","kind":"ai"}`},
+		{command{Type: "input-mirror-request"}, `{"type":"input-mirror-request"}`},
+		{command{Type: "input-mirror-edit", Text: "", SelStart: 0, SelEnd: 0, BaseRev: 3}, `{"type":"input-mirror-edit","text":"","selStart":0,"selEnd":0,"baseRev":3}`},
+		{command{Type: "input-mirror-edit", Text: "hello", SelStart: 1, SelEnd: 4, BaseRev: 5}, `{"type":"input-mirror-edit","text":"hello","selStart":1,"selEnd":4,"baseRev":5}`},
+		{command{Type: "clipboard-push", Text: "abc", OriginName: "iPhone", OriginPlatform: "ios", Manual: true}, `{"type":"clipboard-push","text":"abc","originName":"iPhone","originPlatform":"ios","manual":true}`},
+		{command{Type: "clipboard-pull"}, `{"type":"clipboard-pull"}`},
 	} {
 		channel, data := sample.msg.encode()
 		if string(data) != sample.want || (channel == "input") != (len(sample.msg.Type) == 1) {
@@ -249,6 +255,38 @@ func TestAppSwitchAndFileResultEventDecoding(t *testing.T) {
 	}
 	if vsNoLevel.Type != "volume-state" || vsNoLevel.VolumeLevel != nil || !vsNoLevel.Muted {
 		t.Fatalf("unexpected volume-state without level: %+v", vsNoLevel)
+	}
+
+	var tb event
+	if err := json.Unmarshal([]byte(`{"type":"touchbar-state","enabled":true,"appName":"Safari","bundleId":"com.apple.Safari","profileId":"browser","profileName":"浏览器","appItems":[{"id":"new-tab","label":"新标签","kind":"key","key":"t","modifiers":["cmd"]}],"mypelessItems":[{"id":"polish","label":"AI 润色","kind":"ai","action":"polish_selection"}]}`), &tb); err != nil {
+		t.Fatal(err)
+	}
+	if tb.Type != "touchbar-state" || tb.TouchBar == nil || !tb.TouchBar.Enabled || tb.TouchBar.AppName != "Safari" || len(tb.TouchBar.AppItems) != 1 || len(tb.TouchBar.MypelessItems) != 1 {
+		t.Fatalf("unexpected touchbar-state: %+v", tb)
+	}
+
+	var mir event
+	if err := json.Unmarshal([]byte(`{"type":"input-mirror-state","active":true,"editable":true,"secure":false,"text":"hello","selStart":1,"selEnd":4,"appName":"Notes","bundleId":"com.apple.Notes","truncated":false,"revision":9}`), &mir); err != nil {
+		t.Fatal(err)
+	}
+	if mir.Type != "input-mirror-state" || mir.InputMirror == nil || !mir.InputMirror.Active || mir.InputMirror.Text != "hello" || mir.InputMirror.SelStart != 1 || mir.InputMirror.SelEnd != 4 || mir.InputMirror.Revision != 9 {
+		t.Fatalf("unexpected input-mirror-state: %+v", mir)
+	}
+
+	var cs event
+	if err := json.Unmarshal([]byte(`{"type":"clipboard-sync","mode":"smart","autoWrite":false,"id":"c1","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","text":"hello clip","preview":"hello clip","originDeviceId":"mac1","originName":"MacBook","originPlatform":"macos","createdAtMs":1700000000,"byteLen":10}`), &cs); err != nil {
+		t.Fatal(err)
+	}
+	if cs.Type != "clipboard-sync" || cs.ClipboardSync == nil || cs.ClipboardSync.Mode != "smart" || cs.ClipboardSync.AutoWrite || cs.ClipboardSync.Text != "hello clip" || cs.ClipboardSync.OriginName != "MacBook" {
+		t.Fatalf("unexpected clipboard-sync: %+v", cs)
+	}
+
+	var ch event
+	if err := json.Unmarshal([]byte(`{"type":"clipboard-history","mode":"auto","items":[{"id":"c1","sha256":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","text":"item1","preview":"item1","originName":"Mac","byteLen":5}]}`), &ch); err != nil {
+		t.Fatal(err)
+	}
+	if ch.Type != "clipboard-history" || ch.ClipboardHistory == nil || ch.ClipboardHistory.Mode != "auto" || len(ch.ClipboardHistory.Items) != 1 || ch.ClipboardHistory.Items[0].Text != "item1" || len(ch.Items) != 0 {
+		t.Fatalf("unexpected clipboard-history: %+v", ch)
 	}
 }
 

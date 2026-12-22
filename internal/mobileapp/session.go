@@ -137,6 +137,7 @@ func (remote *app) managePower(states <-chan powerState) {
 
 func (remote *app) hide() {
 	remote.hostMenuOpen = false
+	remote.closeClipboardSheet()
 	remote.dismissKeyboard()
 	remote.releaseModifiersOnBackground()
 	remote.releaseBackspace()
@@ -210,6 +211,7 @@ func (remote *app) updateControl(message event, now time.Time) {
 		remote.captionAnim.reset()
 		remote.bumpCaption()
 		remote.resetVolumeHUD()
+		remote.resetTouchBarAndMirror()
 		remote.pad.release(now, true)
 		remote.pad.released = time.Time{}
 		remote.pad.velocity = point{}
