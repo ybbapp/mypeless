@@ -351,6 +351,11 @@ final class TopStripView: UIView {
 
     private var stateMachine = TopStripStateMachine()
     var mode: Mode { stateMachine.mode }
+    var contentTopInset: CGFloat = 0 {
+        didSet {
+            if oldValue != contentTopInset { setNeedsLayout() }
+        }
+    }
 
     // Trackpad hint container
     private let trackpadLabel = UILabel()
@@ -1120,17 +1125,46 @@ final class TopStripView: UIView {
         englishBackButton.setImage(MypelessGlyphs.brandMark(size: compact ? 16 : 18, dark: dark), for: .normal)
     }
 
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        if super.point(inside: point, with: event) { return true }
+        guard !isHidden, isUserInteractionEnabled, alpha > 0.01 else { return false }
+        if mode == .composing || mode == .candidateExpanded {
+            let ptInBar = convert(point, to: candidateBar)
+            if candidateBar.hitTestExpandButton(at: ptInBar, with: event) != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isHidden, isUserInteractionEnabled, alpha > 0.01 else { return nil }
+        // Zero-dead-zone routing: in composing & expanded modes, any touch landing in the
+        // top-right expand/collapse zone (including the top inset band above the bar and
+        // screen-edge tolerance) routes straight to candidateBar's expand button before
+        // scrollClipView, quickVoiceContainer, or any sibling can intercept it.
+        if mode == .composing || mode == .candidateExpanded {
+            let ptInBar = convert(point, to: candidateBar)
+            if let hit = candidateBar.hitTestExpandButton(at: ptInBar, with: event) {
+                return hit
+            }
+        }
+        return super.hitTest(point, with: event)
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         let w = bounds.width
-        let h = bounds.height
+        let totalH = bounds.height
+        let topY = min(contentTopInset, max(0, totalH - 1))
+        let h = max(0, totalH - topY)
         guard w > 0, h > 0 else { return }
 
         let compact = h < 40
         updateGlyphsIfNeeded(compact: compact)
 
         let hairline = 1 / max(traitCollection.displayScale, 2)
-        bottomHairline.frame = CGRect(x: 6, y: h - hairline, width: max(0, w - 12), height: hairline)
+        bottomHairline.frame = CGRect(x: 6, y: totalH - hairline, width: max(0, w - 12), height: hairline)
 
         // Compact circular quick-voice slot (32~34pt circle + right pad + divider) in .association & .englishSuggestions
         let quickCircleSize: CGFloat = compact ? min(32, h - 4) : min(34, h - 10)
@@ -1140,14 +1174,15 @@ final class TopStripView: UIView {
         let reserveQuickVoice = mode.showsQuickVoiceButton
         let contentRightW = reserveQuickVoice ? max(0, w - quickSlotW) : w
 
-        trackpadLabel.frame = bounds
-        candidateBar.frame = CGRect(x: 0, y: 0, width: mode == .association ? contentRightW : w, height: h)
-        idleContainer.frame = bounds
-        drawerContainer.frame = bounds
-        englishContainer.frame = CGRect(x: 0, y: 0, width: contentRightW, height: h)
-        voiceContainer.frame = bounds
+        let contentRect = CGRect(x: 0, y: topY, width: w, height: h)
+        trackpadLabel.frame = contentRect
+        candidateBar.frame = CGRect(x: 0, y: topY, width: mode == .association ? contentRightW : w, height: h)
+        idleContainer.frame = contentRect
+        drawerContainer.frame = contentRect
+        englishContainer.frame = CGRect(x: 0, y: topY, width: contentRightW, height: h)
+        voiceContainer.frame = contentRect
 
-        quickVoiceContainer.frame = CGRect(x: max(0, w - quickSlotW), y: 0, width: quickSlotW, height: h)
+        quickVoiceContainer.frame = CGRect(x: max(0, w - quickSlotW), y: topY, width: quickSlotW, height: h)
         let quickDivH: CGFloat = compact ? 15 : 18
         quickVoiceDivider.frame = CGRect(x: 0, y: (h - quickDivH) / 2, width: hairline, height: quickDivH)
         let quickBtnX = hairline + quickLeftGap

@@ -116,6 +116,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                 }, event, nil, .deliverImmediately)
         }
         NotificationCenter.default.addObserver(self, selector: #selector(becameActive), name: UIApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(sceneDidActivate(_:)), name: UIScene.didActivateNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(enteredBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(interruption(_:)),
             name: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance())
@@ -127,8 +128,13 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         WatchSync.shared.activate()
     }
 
+    @objc private func sceneDidActivate(_ note: Notification) {
+        hostVoiceBridge.captureSystemNavigationAction(from: note.object as? UIWindowScene)
+    }
+
     @objc private func becameActive() {
         backgrounded = false
+        hostVoiceBridge.captureSystemNavigationAction(from: nil)
         syncProximityMonitoring()
         checkBridge()
         hostVoiceBridge.handleDidBecomeActive()
@@ -139,6 +145,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         lanBrowser.stop()
         cancelBridge()
         syncProximityMonitoring()
+        hostVoiceBridge.handleDidEnterBackground()
         PluginHost.emit("remoteinput", "background")
     }
 
@@ -573,6 +580,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         interrupted = false
         callAudioActive = true
         recoverAudio()
+        hostVoiceBridge.armSilentlyIfBackgroundReady()
     }
 
     func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
@@ -684,6 +692,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
                 return
             }
             guard let request = IMEStore.take("request", within: 90) else { return }
+            clearKeyboardCaptureForVoiceArm()
+            hostVoiceBridge.captureSystemNavigationAction(from: nil)
             let selected = resolveHostConfig(preferredToken: request["target"] as? String,
                                              expectedDeviceID: request["value"] as? String)
             let autoStart = request["autoStart"] as? Bool == true
@@ -737,6 +747,20 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
 
     fileprivate var hasLiveRemoteInputTap: Bool {
         tapped && engine?.isRunning == true && !interrupted
+    }
+
+    fileprivate var hasActiveCallKitAudio: Bool {
+        activeCallUUID != nil && callAudioActive && !interrupted
+    }
+
+    fileprivate var hasBackgroundKeepAlive: Bool {
+        keepAlive || activeCallUUID != nil || callAudioActive || hasLiveRemoteInputTap
+    }
+
+    fileprivate func clearKeyboardCaptureForVoiceArm() {
+        if keyboardCapturing {
+            keyboardCapture(false)
+        }
     }
 
     // A URL alone cannot authorize recording. If the keyboard could not write
@@ -943,6 +967,8 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
             case "setSystemBarTheme": break
             case "confirmDictation": confirmDictation()
             case "voiceArm":
+                clearKeyboardCaptureForVoiceArm()
+                hostVoiceBridge.captureSystemNavigationAction(from: nil)
                 let urlArg = args["url"] as? String ?? ""
                 let parsed = HostVoiceBridge.parseArmURL(urlArg)
                 let autoStart = (args["start"] as? Bool == true) || parsed.autoStart
@@ -1246,6 +1272,9 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
         if recording && !tapped { try installTap(audio) }
         if !audio.isRunning { try audio.start() }
         emitMic(reason: recording ? "opening" : "closed")
+        if hasLiveRemoteInputTap {
+            hostVoiceBridge.armSilentlyIfBackgroundReady()
+        }
     }
 
     private func emitMic(reason: String) {
@@ -1277,6 +1306,7 @@ final class RemoteInput: NSObject, MyGoPlugin, CXProviderDelegate, UIDropInterac
 private final class HostVoiceBridge {
     private static let isBeta = (Bundle.main.bundleIdentifier ?? "").split(separator: ".").contains("beta")
     private static let channelSuffix = isBeta ? ".beta" : ""
+    private static let pingNotification = ("mypeless.ime.voice.ping" + channelSuffix) as CFString
     private static let startNotification = ("mypeless.ime.voice.start" + channelSuffix) as CFString
     private static let stopNotification = ("mypeless.ime.voice.stop" + channelSuffix) as CFString
     private static let cancelNotification = ("mypeless.ime.voice.cancel" + channelSuffix) as CFString
@@ -1289,6 +1319,7 @@ private final class HostVoiceBridge {
 
     private static let idleTimeoutSeconds: TimeInterval = 15 * 60
     private static let heartbeatIntervalSeconds: TimeInterval = 15
+    private static let autoReturnDelaySeconds: TimeInterval = 0.18
     private static let maxRecordBytes = 60 * 32000
 
     private weak var owner: RemoteInput?
@@ -1296,8 +1327,10 @@ private final class HostVoiceBridge {
     private let audioLock = NSLock()
 
     private(set) var isArmed = false
+    private var everArmed = false
     private(set) var armedUntil: TimeInterval = 0
     private var armedAt: TimeInterval = 0
+    private weak var cachedSystemNavAction: NSObject?
 
     private var recordingFlag = false
     private var pcmBuffer = Data()
@@ -1371,7 +1404,7 @@ private final class HostVoiceBridge {
         observing = true
         let center = CFNotificationCenterGetDarwinNotifyCenter()
         let observer = Unmanaged.passUnretained(self).toOpaque()
-        for event in [Self.startNotification, Self.stopNotification, Self.cancelNotification, Self.skipPolishNotification] {
+        for event in [Self.pingNotification, Self.startNotification, Self.stopNotification, Self.cancelNotification, Self.skipPolishNotification] {
             CFNotificationCenterAddObserver(center, observer, { _, obs, name, _, _ in
                 guard let obs, let name else { return }
                 let bridge = Unmanaged<HostVoiceBridge>.fromOpaque(obs).takeUnretainedValue()
@@ -1397,15 +1430,177 @@ private final class HostVoiceBridge {
     }
 
     func handleDidBecomeActive() {
+        captureSystemNavigationAction(from: nil)
         if isArmed {
             refreshCardUI()
         }
+    }
+
+    func handleDidEnterBackground() {
+        cachedSystemNavAction = nil
+        if isArmed {
+            let now = Date().timeIntervalSince1970
+            armedUntil = max(armedUntil, now + Self.idleTimeoutSeconds)
+            persistArmedState(armed: true, armedAt: armedAt, armedUntil: armedUntil, notify: false)
+        } else {
+            armSilentlyIfBackgroundReady()
+        }
+    }
+
+    func armSilentlyIfBackgroundReady() {
+        guard !isArmed else { return }
+        guard AVAudioSession.sharedInstance().recordPermission == .granted else { return }
+        guard owner?.hasLiveRemoteInputTap == true || owner?.hasActiveCallKitAudio == true else { return }
+        do {
+            try startArmedEngineIfNeeded()
+        } catch {
+            return
+        }
+        let now = Date().timeIntervalSince1970
+        isArmed = true
+        everArmed = true
+        armedAt = now
+        armedUntil = now + Self.idleTimeoutSeconds
+        startHeartbeatTimer()
+        persistArmedState(armed: true, armedAt: now, armedUntil: armedUntil, notify: true)
+    }
+
+    private func handleVoicePing() {
+        guard AVAudioSession.sharedInstance().recordPermission == .granted else { return }
+        let now = Date().timeIntervalSince1970
+        if isArmed {
+            do {
+                try startArmedEngineIfNeeded()
+            } catch {
+                disarm(reason: "audio_error")
+                return
+            }
+            armedUntil = max(armedUntil, now + Self.idleTimeoutSeconds)
+            persistArmedState(armed: true, armedAt: armedAt, armedUntil: armedUntil, notify: true)
+            return
+        }
+        // Host app is alive (foreground or kept alive in background): try arming silently on demand
+        // so the keyboard's 300ms ping immediately gets a ready pong with zero app switching.
+        guard UIApplication.shared.applicationState == .active ||
+              owner?.hasBackgroundKeepAlive == true || everArmed else { return }
+        do {
+            try startArmedEngineIfNeeded()
+        } catch {
+            return
+        }
+        isArmed = true
+        everArmed = true
+        armedAt = now
+        armedUntil = now + Self.idleTimeoutSeconds
+        startHeartbeatTimer()
+        persistArmedState(armed: true, armedAt: now, armedUntil: armedUntil, notify: true)
+    }
+
+    func captureSystemNavigationAction(from scene: UIWindowScene?) {
+        if let found = findSystemNavigationAction(preferredScene: scene) {
+            cachedSystemNavAction = found
+        }
+    }
+
+    private func extractSystemNavigationAction(from target: AnyObject, navClass: AnyClass) -> NSObject? {
+        if let nsObj = target as? NSObject, nsObj.isKind(of: navClass) {
+            return nsObj
+        }
+        guard let obj = target as? NSObject else { return nil }
+        for selName in ["_systemNavigationAction", "systemNavigationAction"] {
+            let sel = NSSelectorFromString(selName)
+            if obj.responds(to: sel),
+               let value = obj.perform(sel)?.takeUnretainedValue() as? NSObject,
+               value.isKind(of: navClass) {
+                return value
+            }
+        }
+        for setSelName in ["_actions", "actions"] {
+            let sel = NSSelectorFromString(setSelName)
+            guard obj.responds(to: sel),
+                  let raw = obj.perform(sel)?.takeUnretainedValue() else { continue }
+            if let set = raw as? NSSet {
+                for item in set {
+                    if let candidate = item as? NSObject, candidate.isKind(of: navClass) {
+                        return candidate
+                    }
+                }
+            } else if let array = raw as? NSArray {
+                for item in array {
+                    if let candidate = item as? NSObject, candidate.isKind(of: navClass) {
+                        return candidate
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private func findSystemNavigationAction(preferredScene: UIWindowScene? = nil) -> NSObject? {
+        guard let navClass: AnyClass = NSClassFromString("UISystemNavigationAction") else { return nil }
+        var scenes = [UIWindowScene]()
+        if let preferredScene { scenes.append(preferredScene) }
+        if let hostScene = PluginHost.window?.windowScene, !scenes.contains(where: { $0 === hostScene }) {
+            scenes.append(hostScene)
+        }
+        for connected in UIApplication.shared.connectedScenes {
+            if let ws = connected as? UIWindowScene, !scenes.contains(where: { $0 === ws }) {
+                scenes.append(ws)
+            }
+        }
+        for scene in scenes {
+            if let found = extractSystemNavigationAction(from: scene, navClass: navClass) {
+                return found
+            }
+        }
+        if let found = extractSystemNavigationAction(from: UIApplication.shared, navClass: navClass) {
+            return found
+        }
+        var responder: UIResponder? = PluginHost.window?.rootViewController ?? PluginHost.window
+        var depth = 0
+        while let current = responder, depth < 16 {
+            depth += 1
+            if let found = extractSystemNavigationAction(from: current, navClass: navClass) {
+                return found
+            }
+            responder = current.next
+        }
+        if let cached = cachedSystemNavAction, cached.isKind(of: navClass) {
+            return cached
+        }
+        return nil
+    }
+
+    @discardableResult
+    private func attemptReturnToPreviousApp() -> Bool {
+        guard let action = findSystemNavigationAction() else { return false }
+        let canSendSel = NSSelectorFromString("canSendResponse")
+        if action.responds(to: canSendSel), let canSendIMP = action.method(for: canSendSel) {
+            typealias CanSendFn = @convention(c) (AnyObject, Selector) -> ObjCBool
+            let canSend = unsafeBitCast(canSendIMP, to: CanSendFn.self)
+            guard canSend(action, canSendSel).boolValue else { return false }
+        }
+        let destSel = NSSelectorFromString("destinations")
+        guard action.responds(to: destSel),
+              let destinations = action.perform(destSel)?.takeUnretainedValue() as? [NSNumber],
+              !destinations.isEmpty else { return false }
+        let targetDest: UInt = destinations.contains(where: { $0.uintValue == 0 }) ? 0 : destinations[0].uintValue
+        let sendSel = NSSelectorFromString("sendResponseForDestination:")
+        guard action.responds(to: sendSel), let sendIMP = action.method(for: sendSel) else { return false }
+        typealias SendResponseFn = @convention(c) (AnyObject, Selector, UInt) -> ObjCBool
+        let sendResponse = unsafeBitCast(sendIMP, to: SendResponseFn.self)
+        let ok = sendResponse(action, sendSel, targetDest).boolValue
+        if ok {
+            cachedSystemNavAction = nil
+        }
+        return ok
     }
 
     func arm(config: [String: Any]?, autoStart: Bool, context: String) {
         if let config {
             defaultConfig = config
         }
+        captureSystemNavigationAction(from: nil)
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] allowed in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -1424,19 +1619,31 @@ private final class HostVoiceBridge {
                 }
                 let now = Date().timeIntervalSince1970
                 self.isArmed = true
+                self.everArmed = true
                 self.armedAt = now
                 self.armedUntil = now + Self.idleTimeoutSeconds
                 self.persistArmedState(armed: true, armedAt: now, armedUntil: self.armedUntil, notify: true)
                 self.startHeartbeatTimer()
-                self.showStatusCard()
                 if autoStart {
+                    self.showStatusCard()
                     let sid = "fg-\(UUID().uuidString)"
                     self.beginSession(sessionID: sid,
                                       config: config ?? self.defaultConfig ?? self.owner?.resolveHostConfig(preferredToken: nil),
                                       context: context,
                                       foregroundAutoStart: true)
                 } else {
-                    self.refreshCardUI()
+                    // Wait ~180ms for AVAudioSession stabilization and Keychain armed state persistence,
+                    // then automatically bounce back to the previous app/keyboard if iOS provided a return action.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + Self.autoReturnDelaySeconds) { [weak self] in
+                        guard let self, self.isArmed else { return }
+                        guard UIApplication.shared.applicationState == .active else { return }
+                        if self.attemptReturnToPreviousApp() {
+                            self.dismissStatusCard()
+                        } else {
+                            self.showStatusCard()
+                            self.refreshCardUI()
+                        }
+                    }
                 }
             }
         }
@@ -1537,13 +1744,15 @@ private final class HostVoiceBridge {
         }
         stopArmedEngine(deactivateSession: false)
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(
-            .playAndRecord,
-            mode: .default,
-            options: [.allowBluetoothHFP, .mixWithOthers, .defaultToSpeaker]
-        )
-        try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
-        try session.setActive(true)
+        if owner?.hasActiveCallKitAudio != true {
+            try session.setCategory(
+                .playAndRecord,
+                mode: .default,
+                options: [.allowBluetoothHFP, .mixWithOthers, .defaultToSpeaker]
+            )
+            try? session.setAllowHapticsAndSystemSoundsDuringRecording(true)
+            try session.setActive(true)
+        }
         guard session.isInputAvailable else { throw CocoaError(.featureUnsupported) }
 
         let audio = AVAudioEngine()
@@ -1645,6 +1854,10 @@ private final class HostVoiceBridge {
     }
 
     private func handleDarwinCommand(_ rawName: String) {
+        if rawName == (Self.pingNotification as String) {
+            handleVoicePing()
+            return
+        }
         storeQueue.async { [weak self] in
             let cmd = IMEStore.load(Self.commandAccount)
             DispatchQueue.main.async { [weak self] in

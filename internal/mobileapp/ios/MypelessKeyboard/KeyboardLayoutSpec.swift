@@ -491,6 +491,10 @@ enum HostVoiceBridgeSpec {
     static let heartbeatIntervalSeconds: TimeInterval = 15
     static let heartbeatMaxAgeSeconds: TimeInterval = 45
     static let startAckTimeoutSeconds: TimeInterval = 2.8
+    static let pingTimeoutSeconds: TimeInterval = 0.30
+    static let localCaptureWatchdogSeconds: TimeInterval = 3.5
+    static let autoReturnDelaySeconds: TimeInterval = 0.18
+    static let autoResumeWindowSeconds: TimeInterval = 12.0
 
     static let armedAccount = "voiceArmed"
     static let commandAccount = "voiceCmd"
@@ -499,6 +503,10 @@ enum HostVoiceBridgeSpec {
 
     static func notificationName(_ base: String, isBeta: Bool) -> String {
         base + (isBeta ? ".beta" : "")
+    }
+
+    static func pingNotification(isBeta: Bool) -> String {
+        notificationName("mypeless.ime.voice.ping", isBeta: isBeta)
     }
 
     static func startNotification(isBeta: Bool) -> String {
@@ -558,13 +566,20 @@ struct CandidateBarLayoutGeometry: Equatable, Sendable {
     let scrollClipFrame: CGRect
     let expandButtonFrame: CGRect
     let expandHitRect: CGRect
+
+    func expandHitRectInTopStrip(topInset: CGFloat) -> CGRect {
+        guard showExpandButton else { return .zero }
+        return expandHitRect.offsetBy(dx: 0, dy: topInset)
+    }
 }
 
 enum CandidateBarLayoutSpec {
-    static let expandButtonWidth: CGFloat = 44
-    static let expandHitOutsetLeft: CGFloat = 8
-    static let expandHitOutsetRight: CGFloat = 4
-    static let expandHitOutsetVertical: CGFloat = 6
+    static let expandButtonWidth: CGFloat = 54
+    static let expandTrailingSafeInset: CGFloat = 4
+    static let expandHitOutsetTop: CGFloat = 12
+    static let expandHitOutsetLeft: CGFloat = 12
+    static let expandHitOutsetBottom: CGFloat = 10
+    static let expandHitOutsetRight: CGFloat = 8
 
     static func compute(
         barWidth: CGFloat,
@@ -587,9 +602,9 @@ enum CandidateBarLayoutSpec {
         let expandHit = showExpand
             ? CGRect(
                 x: expandFrame.minX - expandHitOutsetLeft,
-                y: expandFrame.minY - expandHitOutsetVertical,
+                y: expandFrame.minY - expandHitOutsetTop,
                 width: expandFrame.width + expandHitOutsetLeft + expandHitOutsetRight,
-                height: expandFrame.height + expandHitOutsetVertical * 2
+                height: expandFrame.height + expandHitOutsetTop + expandHitOutsetBottom
             )
             : .zero
         return CandidateBarLayoutGeometry(
@@ -792,6 +807,11 @@ struct VoicePopQueue: Equatable, Sendable {
         return full
     }
 
+    static func formatPolishingStatus(_ rawModel: String, maxCols: Int = 16) -> String {
+        let badge = formatModelBadge(rawModel, maxCols: maxCols)
+        return badge.isEmpty ? "✦ AI 润色中" : "\(badge) · 润色中"
+    }
+
     mutating func reset() {
         stage = .idle
         rawText = ""
@@ -837,18 +857,26 @@ struct VoicePopQueue: Equatable, Sendable {
         guard !chunk.isEmpty else { return }
         if stage != .polishing { stage = .polishing }
         polishedDraft += chunk
-        let trimmed = polishedDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            setTarget(trimmed, now: now)
+        // Never shrink or reset an already-displayed raw transcript back to 1 character when
+        // streaming polish deltas begin; keep rawText steady in the input box and swap atomically on finish().
+        let hasStableSource = !rawText.isEmpty || !displayedChars.isEmpty || !targetChars.isEmpty
+        if !hasStableSource {
+            let trimmed = polishedDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                setTarget(trimmed, now: now)
+            }
         }
     }
 
     mutating func updatePolishedDraft(_ fullDraft: String, now: TimeInterval) {
         if stage != .polishing { stage = .polishing }
         polishedDraft = fullDraft
-        let trimmed = fullDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmed.isEmpty {
-            setTarget(trimmed, now: now)
+        let hasStableSource = !rawText.isEmpty || !displayedChars.isEmpty || !targetChars.isEmpty
+        if !hasStableSource {
+            let trimmed = fullDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                setTarget(trimmed, now: now)
+            }
         }
     }
 

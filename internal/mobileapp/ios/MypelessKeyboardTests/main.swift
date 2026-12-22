@@ -1706,46 +1706,93 @@ do {
     check(HostVoiceBridgeSpec.parseArmURL("mypeless-remote://dictate") == (false, false))
     check(HostVoiceBridgeSpec.parseArmURL("https://example.com/voice-arm") == (false, false))
 
-    // Channel-isolated Darwin notification names
+    // Channel-isolated Darwin notification names & 4-tier routing timing specs
+    check(HostVoiceBridgeSpec.pingNotification(isBeta: false) == "mypeless.ime.voice.ping")
+    check(HostVoiceBridgeSpec.pingNotification(isBeta: true) == "mypeless.ime.voice.ping.beta")
     check(HostVoiceBridgeSpec.startNotification(isBeta: false) == "mypeless.ime.voice.start")
     check(HostVoiceBridgeSpec.stopNotification(isBeta: false) == "mypeless.ime.voice.stop")
     check(HostVoiceBridgeSpec.cancelNotification(isBeta: false) == "mypeless.ime.voice.cancel")
     check(HostVoiceBridgeSpec.stateNotification(isBeta: false) == "mypeless.ime.voice.state")
     check(HostVoiceBridgeSpec.startNotification(isBeta: true) == "mypeless.ime.voice.start.beta")
     check(HostVoiceBridgeSpec.stateNotification(isBeta: true) == "mypeless.ime.voice.state.beta")
+    check(HostVoiceBridgeSpec.pingTimeoutSeconds == 0.30)
+    check(HostVoiceBridgeSpec.localCaptureWatchdogSeconds == 3.5)
+    check(HostVoiceBridgeSpec.autoReturnDelaySeconds == 0.18)
+
+    // Verify 4-tier voice routing + safe ObjC runtime auto-return wiring in KeyboardViewController & RemoteInput
+    let iosRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+    let kvcSource = try String(contentsOf: iosRoot.appendingPathComponent("MypelessKeyboard/KeyboardViewController.swift"), encoding: .utf8)
+    let remoteSource = try String(contentsOf: iosRoot.appendingPathComponent("RemoteInput.swift"), encoding: .utf8)
+    check(kvcSource.contains("import WebKit"))
+    check(kvcSource.contains("private func beginLocalCapture()"))
+    check(kvcSource.contains("private func probeBackgroundHostApp("))
+    check(kvcSource.contains("localCaptureWatchdog"))
+    check(kvcSource.contains("capturePage"))
+    check(remoteSource.contains("mypeless.ime.voice.ping"))
+    check(remoteSource.contains("attemptReturnToPreviousApp"))
+    check(remoteSource.contains("NSClassFromString(\"UISystemNavigationAction\")"))
+    check(remoteSource.contains("sendResponseForDestination:"))
 }
 print("HostVoiceBridgeSpec armed heartbeat & URL routing tests passed")
 
 // MARK: - 16. CandidateBar Expand Button Hit-Zone, Zero Overlap & CandidateScrollView Verification
 
 do {
-    // Portrait 390x46 composing with >4 candidates: expand button must be >=44x44pt with zero overlap against scrollClipView
+    // Portrait 390x46 composing with >4 candidates: expand button must be 54pt wide with >=74x66pt hit target
+    // and zero overlap against scrollClipView
+    check(CandidateBarLayoutSpec.expandButtonWidth == 54)
+    check(CandidateBarLayoutSpec.expandTrailingSafeInset == 4)
     let gPortrait = CandidateBarLayoutSpec.compute(
         barWidth: 390, barHeight: 46, leftBackWidth: 0,
         isComposing: true, isExpanded: false, candidateCount: 12, totalChipWidth: 680
     )
     check(gPortrait.showExpandButton)
-    check(gPortrait.expandButtonFrame.width >= 44 && gPortrait.expandButtonFrame.height >= 44)
-    check(gPortrait.expandHitRect.width >= 52 && gPortrait.expandHitRect.height >= 54)
+    check(gPortrait.expandButtonFrame.width == 54 && gPortrait.expandButtonFrame.height == 46)
+    check(gPortrait.expandHitRect.width >= 74 && gPortrait.expandHitRect.height >= 66)
     check(gPortrait.scrollClipFrame.maxX <= gPortrait.expandButtonFrame.minX)
     check(!gPortrait.scrollClipFrame.intersects(gPortrait.expandButtonFrame))
 
-    // Compact landscape 667x36: hitOutset extends vertical target to >=48pt (>=44pt HIG)
+    // Zero top dead-zone regression (standard+ height topInset = 6pt):
+    // taps at top edge (y=0, y=2, y=5), left of button (x=326..335), and right screen edge (x=389..395)
+    // MUST 100% hit expandButton!
+    let hitInTopStrip = gPortrait.expandHitRectInTopStrip(topInset: 6)
+    check(hitInTopStrip.contains(CGPoint(x: 382, y: 0)))   // very top edge (old 6pt dead zone)
+    check(hitInTopStrip.contains(CGPoint(x: 389, y: 2)))   // top-right corner inside old 6pt dead zone
+    check(hitInTopStrip.contains(CGPoint(x: 356, y: 5)))   // upper-left above expand arrow
+    check(hitInTopStrip.contains(CGPoint(x: 326, y: 28)))  // 10pt left of button frame (minX=336)
+    check(hitInTopStrip.contains(CGPoint(x: 389.5, y: 28))) // right screen edge
+    check(hitInTopStrip.contains(CGPoint(x: 395, y: 28)))  // right-edge outset tolerance
+    check(hitInTopStrip.contains(CGPoint(x: 365, y: 60)))  // lower outset tolerance
+
+    // Compact portrait 390x44 (topInset = 2pt): >=74x66pt hit target
+    let gCompactPortrait = CandidateBarLayoutSpec.compute(
+        barWidth: 390, barHeight: 44, leftBackWidth: 0,
+        isComposing: true, isExpanded: false, candidateCount: 8, totalChipWidth: 420
+    )
+    check(gCompactPortrait.showExpandButton)
+    check(gCompactPortrait.expandHitRect.width >= 74 && gCompactPortrait.expandHitRect.height >= 66)
+    check(gCompactPortrait.expandHitRectInTopStrip(topInset: 2).contains(CGPoint(x: 388, y: 0)))
+
+    // Compact landscape 667x36: hitOutset extends vertical target to >=58pt (>=44pt HIG)
     let gLandscape = CandidateBarLayoutSpec.compute(
         barWidth: 667, barHeight: 36, leftBackWidth: 0,
         isComposing: true, isExpanded: false, candidateCount: 8, totalChipWidth: 420
     )
     check(gLandscape.showExpandButton)
-    check(gLandscape.expandHitRect.width >= 52 && gLandscape.expandHitRect.height >= 48)
+    check(gLandscape.expandHitRect.width >= 74 && gLandscape.expandHitRect.height >= 58)
     check(gLandscape.scrollClipFrame.maxX <= gLandscape.expandButtonFrame.minX)
 
-    // Expanded mode keeps collapse button visible & unobstructed
+    // Expanded mode keeps collapse button visible & large even with very few candidates
     let gExpanded = CandidateBarLayoutSpec.compute(
         barWidth: 390, barHeight: 46, leftBackWidth: 0,
         isComposing: true, isExpanded: true, candidateCount: 2, totalChipWidth: 100
     )
     check(gExpanded.showExpandButton)
-    check(gExpanded.expandButtonFrame.width >= 44)
+    check(gExpanded.expandButtonFrame.width == 54)
+    check(gExpanded.expandHitRect.width >= 74 && gExpanded.expandHitRect.height >= 66)
+    check(gExpanded.expandHitRectInTopStrip(topInset: 6).contains(CGPoint(x: 385, y: 1)))
 
     // Association mode hides expand button so persistent quick-voice button is never crowded
     let gAssoc = CandidateBarLayoutSpec.compute(
@@ -1755,16 +1802,20 @@ do {
     check(!gAssoc.showExpandButton)
     check(gAssoc.expandButtonFrame == .zero)
 
-    // Verify CandidateBar.swift implements CandidateScrollView touchesShouldCancel(in:) == true and zero stale alpha dim
-    let cbPath = URL(fileURLWithPath: #filePath)
+    // Verify CandidateBar.swift & TopStripView.swift implement zero-dead-zone expand routing
+    let iosRootDir = URL(fileURLWithPath: #filePath)
         .deletingLastPathComponent()
         .deletingLastPathComponent()
-        .appendingPathComponent("MypelessKeyboard/CandidateBar.swift")
-    let cbSource = try String(contentsOf: cbPath, encoding: .utf8)
+    let cbSource = try String(contentsOf: iosRootDir.appendingPathComponent("MypelessKeyboard/CandidateBar.swift"), encoding: .utf8)
+    let tsSource = try String(contentsOf: iosRootDir.appendingPathComponent("MypelessKeyboard/TopStripView.swift"), encoding: .utf8)
     check(cbSource.contains("final class CandidateScrollView: UIScrollView"))
     check(cbSource.contains("override func touchesShouldCancel(in view: UIView) -> Bool"))
     check(cbSource.contains("canCancelContentTouches = true"))
     check(cbSource.contains("delaysContentTouches = false"))
+    check(cbSource.contains("func hitTestExpandButton("))
+    check(tsSource.contains("override func point(inside point: CGPoint, with event: UIEvent?) -> Bool"))
+    check(tsSource.contains("override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView?"))
+    check(tsSource.contains("candidateBar.hitTestExpandButton("))
     check(!cbSource.contains("0.72"))
     check(!cbSource.contains("UIPasteControl"))
 }
@@ -2090,18 +2141,67 @@ do {
     check(VoicePopQueue.formatModelBadge("openai/gpt-5-mini", maxCols: 14) == "✦ gpt-5-mini")
     check(VoicePopQueue.formatModelBadge("   ", maxCols: 16) == "")
 
-    // 21.2 Polishing phase + skipPolish falls back immediately to rawText
+    // 21.2 Polishing phase + skipPolish falls back immediately to rawText, AND NEVER resets 30-char displayed text back to 1 char!
     var skipQ = VoicePopQueue()
     skipQ.beginListening(now: 10.0)
     skipQ.enterTranscribing(rawText: "帮我订明天下午三点的会议室", now: 11.0)
     check(!skipQ.canSkipPolish)
     skipQ.enterPolishing(aiModel: "GPT-6 Luna · Codex", now: 11.5)
     check(skipQ.stage == .polishing && skipQ.canSkipPolish && skipQ.aiModel == "GPT-6 Luna · Codex")
+    check(VoicePopQueue.formatPolishingStatus(skipQ.aiModel, maxCols: 16) == "✦ GPT-6 Luna · 润色中")
+    check(VoicePopQueue.formatPolishingStatus("", maxCols: 16) == "✦ AI 润色中")
     skipQ.appendPolishDelta("请帮我预订", now: 11.7)
     check(skipQ.canSkipPolish && skipQ.hasPolishedDraft)
     let skipped = skipQ.skipPolish()
     check(skipped == "帮我订明天下午三点的会议室")
     check(skipQ.stage == .done && skipQ.displayedText == "帮我订明天下午三点的会议室" && !skipQ.canSkipPolish)
+
+    // 21.2b Regression: 30-char full recording -> transcribing -> polishing delta("今"), delta("天") -> done
+    // displayedText length MUST NEVER collapse from 30 chars down to 1 char and replay from scratch!
+    var noResetQ = VoicePopQueue()
+    var t: TimeInterval = 200.0
+    noResetQ.beginListening(now: t)
+    let raw30 = "今天天气很好我想出去走走顺便买杯热咖啡然后回家把代码都写完啦"
+    check(raw30.count == 30)
+    noResetQ.updateLiveTranscript(raw30, now: t)
+    while noResetQ.hasPendingChars {
+        let step = noResetQ.step(now: t)
+        if let d = step.nextDelay { t += d } else { break }
+    }
+    check(noResetQ.displayedText == raw30 && noResetQ.displayedText.count == 30)
+
+    // Enter transcribing (nil then revised full raw): zero collapse
+    noResetQ.enterTranscribing(rawText: nil, now: t)
+    check(noResetQ.displayedText.count == 30)
+    noResetQ.enterTranscribing(rawText: raw30, now: t)
+    check(noResetQ.displayedText == raw30 && noResetQ.displayedText.count == 30)
+
+    // Enter polishing and receive char-by-char deltas (and HostVoiceBridge full-draft snapshots)
+    noResetQ.enterPolishing(aiModel: "GPT-6 Luna · Codex", now: t)
+    check(noResetQ.displayedText == raw30 && noResetQ.displayedText.count == 30)
+    for chunk in ["今", "天", "天", "气", "很", "好", "，", "我", "想"] {
+        t += 0.05
+        noResetQ.appendPolishDelta(chunk, now: t)
+        _ = noResetQ.step(now: t)
+        check(noResetQ.displayedText == raw30 && noResetQ.displayedText.count == 30)
+    }
+    check(noResetQ.polishedDraft == "今天天气很好，我想")
+    noResetQ.updatePolishedDraft("今", now: t + 0.05)
+    _ = noResetQ.step(now: t + 0.05)
+    check(noResetQ.displayedText == raw30 && noResetQ.displayedText.count == 30)
+
+    // Atomic replacement on done
+    let finalPolished = "今天天气很好，我想出去走走，顺便买杯热咖啡，然后回家把代码写完。"
+    noResetQ.finish(finalText: finalPolished, rawText: raw30, aiModel: "GPT-6 Luna · Codex")
+    check(noResetQ.stage == .done && noResetQ.displayedText == finalPolished)
+
+    // Legacy Mac compatibility: when no live preview / rawText existed, polish deltas still stream into empty field
+    var legacyPolishQ = VoicePopQueue()
+    legacyPolishQ.beginListening(now: 300.0)
+    legacyPolishQ.enterPolishing(aiModel: nil, now: 300.5)
+    legacyPolishQ.appendPolishDelta("你好", now: 300.6)
+    _ = legacyPolishQ.step(now: 300.6)
+    check(!legacyPolishQ.displayedText.isEmpty)
 
     // HostVoiceBridgeSpec skipPolish Darwin notification channel isolation
     check(HostVoiceBridgeSpec.skipPolishNotification(isBeta: false) == "mypeless.ime.voice.skipPolish")
