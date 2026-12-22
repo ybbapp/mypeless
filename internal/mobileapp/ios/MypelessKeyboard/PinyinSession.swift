@@ -35,7 +35,13 @@ struct PinyinSession {
     var previous: String { stack.last?.last ?? recent }
     var composing: Bool { !raw.isEmpty || !stack.isEmpty }
     var selected: String { stack.map { $0.text }.joined() }
-    var preedit: String { selected + raw }
+    var rawPreedit: String { selected + raw }
+    var preedit: String {
+        let sel = selected
+        guard !raw.isEmpty else { return sel }
+        let formatted = PinyinDecoder.formatPreedit(raw)
+        return sel.isEmpty ? formatted : "\(sel) \(formatted)"
+    }
     var visible: [PinyinCandidate] { Array(candidates.dropFirst(page * 5).prefix(5)) }
     var more: Bool { (page + 1) * 5 < candidates.count }
     var displayCandidates: [PinyinCandidate] { candidates.isEmpty && composing ? staleCandidates : candidates }
@@ -103,7 +109,7 @@ struct PinyinSession {
     }
 
     mutating func beginVoice(commit: (String) -> Bool) -> Bool {
-        guard !secure, !composing || commit(preedit) else { return false }
+        guard !secure, !composing || commit(rawPreedit) else { return false }
         lastCommit = nil
         clear()
         voice = true
@@ -157,7 +163,7 @@ struct PinyinSession {
             if !composing { clear() } else { invalidate(preserveStale: true) }
         case .space, .enter:
             if event == .space && composing, let first = visible.first ?? candidates.first { return choose(first) }
-            let text = composing ? preedit : (event == .space ? " " : "\n")
+            let text = composing ? rawPreedit : (event == .space ? " " : "\n")
             clear()
             return [.insert(text)]
         case .type(let text) where enabled && text.utf8.count == 1 && (text.first?.isLowercase == true || (composing && text.first?.isLetter == true) || (text == "'" && !raw.isEmpty)):

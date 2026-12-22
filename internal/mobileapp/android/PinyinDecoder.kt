@@ -940,6 +940,87 @@ internal class PinyinDecoder(
             "za", "zai", "zan", "zang", "zao", "ze", "zei", "zen", "zeng", "zha", "zhai", "zhan", "zhang", "zhao", "zhe", "zhei", "zhen", "zheng", "zhi", "zhong", "zhou", "zhu", "zhua", "zhuai", "zhuan", "zhuang", "zhui", "zhun", "zhuo", "zi", "zong", "zou", "zu", "zuan", "zui", "zun", "zuo"
         )
 
+        private val VALID_PINYIN_PREFIXES: Set<String> = HashSet<String>(256).apply {
+            for (syl in VALID_PINYIN_SYLLABLES) {
+                for (len in 1 until syl.length) {
+                    add(syl.substring(0, len))
+                }
+            }
+        }
+
+        internal fun formatPreedit(raw: String): String {
+            if (raw.length <= 1) return raw
+            var hasApostrophe = false
+            for (c in raw) {
+                if (c == '\'') {
+                    hasApostrophe = true
+                } else if (c !in 'a'..'z') {
+                    return raw
+                }
+            }
+            if (!hasApostrophe) return formatPreeditChunk(raw)
+            return raw.split('\'').joinToString("'") { part ->
+                if (part.isEmpty()) "" else formatPreeditChunk(part)
+            }
+        }
+
+        private fun formatPreeditChunk(chunk: String): String {
+            val n = chunk.length
+            if (n <= 1) return chunk
+            val inf = 1 shl 20
+            val dpCost = IntArray(n + 1) { inf }
+            val dpPrev = IntArray(n + 1) { -1 }
+            dpCost[0] = 0
+            for (i in 0 until n) {
+                if (dpCost[i] >= inf) continue
+                val maxL = minOf(6, n - i)
+                val c0 = chunk[i]
+                val onsetPenalty = if (i > 0 && (c0 == 'a' || c0 == 'e' || c0 == 'o')) 5 else 0
+                for (l in 1..maxL) {
+                    val seg = chunk.substring(i, i + l)
+                    if (seg in VALID_PINYIN_SYLLABLES) {
+                        val cost = dpCost[i] + 100 + onsetPenalty
+                        if (cost < dpCost[i + l]) {
+                            dpCost[i + l] = cost
+                            dpPrev[i + l] = i
+                        }
+                    }
+                }
+            }
+            var bestCost = dpCost[n]
+            var bestSplit = -1
+            val minK = maxOf(0, n - 5)
+            for (k in minK until n) {
+                if (dpCost[k] >= inf) continue
+                val tailLen = n - k
+                // Keep 1-letter vowel + 1..2 letter incomplete prefix unsplit (e.g. "ok", "at", "os", "ash").
+                if (k == 1 && tailLen <= 2) continue
+                val tail = chunk.substring(k, n)
+                if (tail in VALID_PINYIN_PREFIXES && tail !in VALID_PINYIN_SYLLABLES) {
+                    val cost = dpCost[k] + 120
+                    if (cost < bestCost) {
+                        bestCost = cost
+                        bestSplit = k
+                    }
+                }
+            }
+            if (bestCost >= inf) return chunk
+            val parts = ArrayList<String>(n / 2 + 1)
+            var cur = if (bestSplit >= 0) bestSplit else n
+            if (bestSplit >= 0) {
+                parts.add(chunk.substring(bestSplit, n))
+            }
+            while (cur > 0) {
+                val prev = dpPrev[cur]
+                if (prev < 0) return chunk
+                parts.add(chunk.substring(prev, cur))
+                cur = prev
+            }
+            if (parts.size <= 1) return chunk
+            parts.reverse()
+            return parts.joinToString(" ")
+        }
+
         internal fun isHanCodePoint(cp: Int): Boolean =
             cp in 0x4E00..0x9FFF || cp in 0x3400..0x4DBF || cp in 0xF900..0xFAFF || cp in 0x20000..0x2FA1F
 

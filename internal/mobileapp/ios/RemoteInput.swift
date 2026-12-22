@@ -1618,6 +1618,9 @@ private final class HostVoiceBridge {
                     self.presentFailureAlert("无法激活后台麦克风通道，请关闭其他占用录音的应用后重试。")
                     return
                 }
+                let feedback = UINotificationFeedbackGenerator()
+                feedback.prepare()
+                feedback.notificationOccurred(.success)
                 let now = Date().timeIntervalSince1970
                 self.isArmed = true
                 self.everArmed = true
@@ -1633,6 +1636,8 @@ private final class HostVoiceBridge {
                                       context: context,
                                       foregroundAutoStart: true)
                 } else {
+                    self.showStatusCard()
+                    self.refreshCardUI()
                     // Wait ~180ms for AVAudioSession stabilization and Keychain armed state persistence,
                     // then automatically bounce back to the previous app/keyboard if iOS provided a return action.
                     DispatchQueue.main.asyncAfter(deadline: .now() + Self.autoReturnDelaySeconds) { [weak self] in
@@ -2141,7 +2146,7 @@ private final class HostVoiceBridge {
                         nil, nil, true
                     )
                 }
-                self.refreshCardUI(overrideSubtitle: "已写回 · 点击左上角返回原应用，后续可免跳转说话")
+                self.refreshCardUI(overrideSubtitle: "已写回 · 轻点左上角返回原应用，之后 15 分钟内免跳转秒开语音")
             } else {
                 self.currentTelemetry = finalTelemetry
                 self.publishVoiceState(sessionID: sid, phase: "done", rms: 0, text: result.text, final: true,
@@ -2281,9 +2286,9 @@ private final class HostVoiceBridge {
         window.addSubview(card)
         let safe = window.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
-            card.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 16),
+            card.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 10),
             card.trailingAnchor.constraint(equalTo: safe.trailingAnchor, constant: -16),
-            card.topAnchor.constraint(equalTo: safe.topAnchor, constant: 14)
+            card.topAnchor.constraint(equalTo: safe.topAnchor, constant: 4)
         ])
         card.alpha = 0
         card.transform = CGAffineTransform(translationX: 0, y: -12)
@@ -2304,7 +2309,8 @@ private final class HostVoiceBridge {
                 subtitle: overrideSubtitle ?? "说完轻点「停止并写回」，之后切回原应用可免跳转说话",
                 badge: "录音中",
                 recording: true,
-                showFinishButton: true
+                showFinishButton: true,
+                showReturnPointer: false
             )
         } else if isRecording {
             card.update(
@@ -2312,7 +2318,8 @@ private final class HostVoiceBridge {
                 subtitle: overrideSubtitle ?? "正在为键盘实时采集声音并转写",
                 badge: "录音中",
                 recording: true,
-                showFinishButton: false
+                showFinishButton: false,
+                showReturnPointer: false
             )
         } else if submitTask != nil {
             card.update(
@@ -2320,15 +2327,17 @@ private final class HostVoiceBridge {
                 subtitle: overrideSubtitle ?? "转写完成后将自动传回键盘",
                 badge: "处理中",
                 recording: false,
-                showFinishButton: false
+                showFinishButton: false,
+                showReturnPointer: false
             )
         } else {
             card.update(
-                title: "后台语音通道已就绪",
-                subtitle: overrideSubtitle ?? "语音通道已就绪 · 点击左上角返回原应用，或直接切回继续说话",
-                badge: "剩余 \(remainMin) 分钟自动休眠",
+                title: "后台麦已激活",
+                subtitle: overrideSubtitle ?? "后台麦已激活 · 轻点左上角返回原应用，之后 15 分钟内免跳转秒开语音",
+                badge: "剩余 \(remainMin) 分钟",
                 recording: false,
-                showFinishButton: false
+                showFinishButton: false,
+                showReturnPointer: true
             )
         }
     }
@@ -2358,6 +2367,7 @@ private final class HostVoiceStatusCard: UIView {
     var onDismissCard: (() -> Void)?
 
     private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+    private let returnPointerBadge = UILabel()
     private let dot = UIView()
     private let titleLabel = UILabel()
     private let badgeLabel = UILabel()
@@ -2366,6 +2376,8 @@ private final class HostVoiceStatusCard: UIView {
     private let finishButton = UIButton(type: .system)
     private let stopButton = UIButton(type: .system)
     private let actionStack = UIStackView()
+    private var titleLeadingToPointer: NSLayoutConstraint!
+    private var titleLeadingToDot: NSLayoutConstraint!
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -2383,6 +2395,16 @@ private final class HostVoiceStatusCard: UIView {
         blurView.layer.borderColor = UIColor.separator.cgColor
         blurView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(blurView)
+
+        returnPointerBadge.text = "↖"
+        returnPointerBadge.font = .systemFont(ofSize: 14, weight: .bold)
+        returnPointerBadge.textColor = UIColor(red: 0.04, green: 0.42, blue: 0.38, alpha: 1)
+        returnPointerBadge.backgroundColor = UIColor(red: 0.20, green: 0.83, blue: 0.60, alpha: 0.22)
+        returnPointerBadge.layer.cornerRadius = 11
+        returnPointerBadge.layer.masksToBounds = true
+        returnPointerBadge.textAlignment = .center
+        returnPointerBadge.accessibilityLabel = "轻点左上角返回原应用"
+        returnPointerBadge.translatesAutoresizingMaskIntoConstraints = false
 
         dot.backgroundColor = UIColor(red: 0.20, green: 0.83, blue: 0.60, alpha: 1)
         dot.layer.cornerRadius = 4.5
@@ -2437,9 +2459,12 @@ private final class HostVoiceStatusCard: UIView {
         actionStack.addArrangedSubview(stopButton)
 
         let content = blurView.contentView
-        for sub in [dot, titleLabel, badgeLabel, closeButton, subtitleLabel, actionStack] {
+        for sub in [returnPointerBadge, dot, titleLabel, badgeLabel, closeButton, subtitleLabel, actionStack] {
             content.addSubview(sub)
         }
+
+        titleLeadingToPointer = titleLabel.leadingAnchor.constraint(equalTo: returnPointerBadge.trailingAnchor, constant: 8)
+        titleLeadingToDot = titleLabel.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 8)
 
         NSLayoutConstraint.activate([
             blurView.topAnchor.constraint(equalTo: topAnchor),
@@ -2447,13 +2472,18 @@ private final class HostVoiceStatusCard: UIView {
             blurView.leadingAnchor.constraint(equalTo: leadingAnchor),
             blurView.trailingAnchor.constraint(equalTo: trailingAnchor),
 
+            returnPointerBadge.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            returnPointerBadge.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+            returnPointerBadge.widthAnchor.constraint(equalToConstant: 22),
+            returnPointerBadge.heightAnchor.constraint(equalToConstant: 22),
+
             dot.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
             dot.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
             dot.widthAnchor.constraint(equalToConstant: 9),
             dot.heightAnchor.constraint(equalToConstant: 9),
 
-            titleLabel.topAnchor.constraint(equalTo: content.topAnchor, constant: 14),
-            titleLabel.leadingAnchor.constraint(equalTo: dot.trailingAnchor, constant: 8),
+            titleLabel.topAnchor.constraint(equalTo: content.topAnchor, constant: 12),
+            titleLeadingToPointer,
 
             badgeLabel.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
             badgeLabel.leadingAnchor.constraint(equalTo: titleLabel.trailingAnchor, constant: 8),
@@ -2466,23 +2496,28 @@ private final class HostVoiceStatusCard: UIView {
             badgeLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -6),
 
             subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 8),
-            subtitleLabel.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
-            subtitleLabel.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+            subtitleLabel.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
+            subtitleLabel.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
 
             actionStack.topAnchor.constraint(equalTo: subtitleLabel.bottomAnchor, constant: 12),
-            actionStack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
-            actionStack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
-            actionStack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -14),
-            actionStack.heightAnchor.constraint(equalToConstant: 38)
+            actionStack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
+            actionStack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
+            actionStack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -12),
+            actionStack.heightAnchor.constraint(equalToConstant: 36)
         ])
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
-    func update(title: String, subtitle: String, badge: String, recording: Bool, showFinishButton: Bool) {
+    func update(title: String, subtitle: String, badge: String, recording: Bool,
+                showFinishButton: Bool, showReturnPointer: Bool = false) {
         titleLabel.text = title
         subtitleLabel.text = subtitle
         badgeLabel.text = "  \(badge)  "
+        returnPointerBadge.isHidden = !showReturnPointer
+        dot.isHidden = showReturnPointer
+        titleLeadingToPointer.isActive = showReturnPointer
+        titleLeadingToDot.isActive = !showReturnPointer
         dot.backgroundColor = recording
             ? UIColor(red: 0.98, green: 0.44, blue: 0.52, alpha: 1)
             : UIColor(red: 0.20, green: 0.83, blue: 0.60, alpha: 1)
