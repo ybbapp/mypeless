@@ -922,13 +922,7 @@ func (p localEnvProbe) HasOmniModel(model string) bool {
 	return ok
 }
 func (p localEnvProbe) CodexReady() bool {
-	path := agentcli.FindBinary("codex")
-	if path == "" {
-		return false
-	}
-	ctx, cancel := context.WithTimeout(p.ctx, 3*time.Second)
-	defer cancel()
-	return exec.CommandContext(ctx, path, "login", "status").Run() == nil
+	return agentcli.FindBinary("codex") != ""
 }
 func (p localEnvProbe) HasAPIKey(slot string) bool {
 	key, err := p.secrets.Get(p.ctx, slot)

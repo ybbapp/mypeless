@@ -54,6 +54,8 @@ func renderSyncMissingBanner(s *appState, lang domain.Language) {
 			}
 
 			var omniGap *domain.LocalDepGap
+			var hasOmniRuntimeGap bool
+			var hasOmniModelGap bool
 			var codexGap *domain.LocalDepGap
 			var platformGap *domain.LocalDepGap
 			var keyGaps []domain.LocalDepGap
@@ -61,6 +63,11 @@ func renderSyncMissingBanner(s *appState, lang domain.Language) {
 				g := gaps[i]
 				switch g.Kind {
 				case domain.GapOmniRuntime, domain.GapOmniModel:
+					if g.Kind == domain.GapOmniRuntime {
+						hasOmniRuntimeGap = true
+					} else {
+						hasOmniModelGap = true
+					}
 					if omniGap == nil {
 						cp := g
 						omniGap = &cp
@@ -78,11 +85,25 @@ func renderSyncMissingBanner(s *appState, lang domain.Language) {
 				}
 			}
 
-			targetOmniModel := "Qwen3-ASR-1.7B-4bit"
+			displayCount := len(keyGaps)
+			if omniGap != nil {
+				displayCount++
+			}
+			if platformGap != nil {
+				displayCount++
+			}
+			if codexGap != nil {
+				displayCount++
+			}
+
+			targetOmniModel := strings.TrimSpace(s.snap.Peek().Settings.STT.Model)
 			if omniGap != nil && strings.TrimSpace(omniGap.SuggestedModel) != "" {
 				targetOmniModel = strings.TrimSpace(omniGap.SuggestedModel)
 			}
-			isLowMemDowngrade := strings.Contains(strings.ToLower(targetOmniModel), "0.6b")
+			if targetOmniModel == "" {
+				targetOmniModel = "Qwen3-ASR-1.7B-4bit"
+			}
+			isLowMemDowngrade := omniGap != nil && strings.Contains(strings.ToLower(strings.TrimSpace(omniGap.SuggestedModel)), "0.6b")
 
 			startOmniInstall := func() {
 				if s.opts.Omni == nil || installing.Peek() {
@@ -138,7 +159,7 @@ func renderSyncMissingBanner(s *appState, lang domain.Language) {
 								return style.Background(TokensFor(mygoui.Current().Theme().Dark).Warning)
 							}),
 						)
-						mygoui.Text(t(s.tr, lang, "sync.missing.title", len(gaps))).Style(
+						mygoui.Text(t(s.tr, lang, "sync.missing.title", displayCount)).Style(
 							style.FontSize(13.5),
 							style.FontWeight(style.Semibold),
 							style.Grow(1),
@@ -202,9 +223,14 @@ func renderSyncMissingBanner(s *appState, lang domain.Language) {
 								}).Style(mutedTextStyle, style.FontFeatures("tnum"), style.Width(style.Fill))
 							})
 						}, func() {
-							line := t(s.tr, lang, "sync.missing.omniItem", omniFriendlyModelName(targetOmniModel))
-							if isLowMemDowngrade {
-								line += t(s.tr, lang, "sync.missing.omniLowMemHint")
+							var line string
+							if hasOmniRuntimeGap && !hasOmniModelGap {
+								line = t(s.tr, lang, "sync.missing.omniRuntimeOnly", omniFriendlyModelName(targetOmniModel))
+							} else {
+								line = t(s.tr, lang, "sync.missing.omniItem", omniFriendlyModelName(targetOmniModel))
+								if isLowMemDowngrade {
+									line += t(s.tr, lang, "sync.missing.omniLowMemHint")
+								}
 							}
 							mygoui.Text(line).Style(style.FontSize(12.5), style.Width(style.Fill))
 						})

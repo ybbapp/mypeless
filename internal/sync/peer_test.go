@@ -218,6 +218,34 @@ func TestPeerGaps(t *testing.T) {
 	}
 }
 
+func TestHostProbeCodexReadyCustomProvider(t *testing.T) {
+	home := t.TempDir()
+	binDir := filepath.Join(home, ".local", "bin")
+	must(t, os.MkdirAll(binDir, 0755))
+	invokedMarker := filepath.Join(home, "codex-invoked")
+	// Simulate a custom-provider Codex CLI binary whose `login status` would fail (exit 1).
+	script := "#!/bin/sh\ntouch " + invokedMarker + "\nexit 1\n"
+	must(t, os.WriteFile(filepath.Join(binDir, "codex"), []byte(script), 0755))
+
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", binDir)
+
+	probe := hostProbe{ctx: t.Context()}
+	if !probe.CodexReady() {
+		t.Fatal("hostProbe.CodexReady() = false, want true when codex binary is installed without OAuth login")
+	}
+	if _, err := os.Stat(invokedMarker); !os.IsNotExist(err) {
+		t.Fatal("hostProbe.CodexReady() unexpectedly executed codex subprocess")
+	}
+
+	cfg := domain.DefaultSettings()
+	cfg.STT = domain.STTConfig{Provider: domain.STTAppleSpeech}
+	cfg.LLM = domain.LLMConfig{Provider: string(domain.LLMCodex)}
+	if gaps := DetectLocalDepGaps(cfg, probe); len(gaps) != 0 {
+		t.Fatalf("DetectLocalDepGaps reported unexpected gaps for installed codex: %+v", gaps)
+	}
+}
+
 func TestPeerLANWithoutCloud(t *testing.T) {
 	ctx := t.Context()
 	a, b := mac(t, t.TempDir()), mac(t, t.TempDir())
