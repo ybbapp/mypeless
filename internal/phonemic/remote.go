@@ -19,7 +19,14 @@ import (
 
 var errRemoteDisabled = domain.ErrRemoteDisabled
 
-const defaultModifierWatchdogTimeout = 60 * time.Second
+const (
+	defaultModifierLeaseTimeout      = 4 * time.Second
+	defaultModifierOnceIdleTimeout   = 8 * time.Second
+	defaultModifierLockedIdleTimeout = 25 * time.Second
+
+	modifierModeOnce   = "once"
+	modifierModeLocked = "locked"
+)
 
 type modifiersStateMessage struct {
 	Type      string                  `json:"type"`
@@ -123,9 +130,15 @@ type remoteSession struct {
 	apps                   []domain.RemoteAppInfo
 	appRevision            uint64
 	heldMods               []domain.RemoteModifier
-	modWatchdog            *time.Timer
-	modWatchdogGen         uint64
-	modWatchdogDur         time.Duration
+	modMode                string
+	modLeaseEnabled        bool
+	modLeaseTimer          *time.Timer
+	modLeaseGen            uint64
+	modLeaseDur            time.Duration
+	modIdleTimer           *time.Timer
+	modIdleGen             uint64
+	modOnceIdleDur         time.Duration
+	modLockedIdleDur       time.Duration
 }
 
 func (s *Service) SetRemote(desktop domain.RemoteDesktop, dictate func(context.Context, domain.RemoteDictationAction) error) {
@@ -161,51 +174,103 @@ func (s *Service) SetRemoteState(enabled, accessibility bool) {
 	s.syncRemoteLocked(true)
 }
 
-func (remote *remoteSession) modifierWatchdogTimeout() time.Duration {
-	if remote.modWatchdogDur > 0 {
-		return remote.modWatchdogDur
+func (remote *remoteSession) modifierLeaseTimeout() time.Duration {
+	if remote.modLeaseDur > 0 {
+		return remote.modLeaseDur
 	}
-	return defaultModifierWatchdogTimeout
+	return defaultModifierLeaseTimeout
 }
 
-func (remote *remoteSession) stopModifierWatchdogLocked() {
-	remote.modWatchdogGen++
-	if remote.modWatchdog != nil {
-		remote.modWatchdog.Stop()
-		remote.modWatchdog = nil
+func (remote *remoteSession) modifierIdleTimeout(mode string) time.Duration {
+	if mode == modifierModeOnce {
+		if remote.modOnceIdleDur > 0 {
+			return remote.modOnceIdleDur
+		}
+		return defaultModifierOnceIdleTimeout
+	}
+	if remote.modLockedIdleDur > 0 {
+		return remote.modLockedIdleDur
+	}
+	return defaultModifierLockedIdleTimeout
+}
+
+func (remote *remoteSession) stopModifierLeaseLocked() {
+	remote.modLeaseGen++
+	if remote.modLeaseTimer != nil {
+		remote.modLeaseTimer.Stop()
+		remote.modLeaseTimer = nil
 	}
 }
 
-func (remote *remoteSession) armModifierWatchdogLocked() {
-	if len(remote.heldMods) == 0 {
-		remote.stopModifierWatchdogLocked()
+func (remote *remoteSession) stopModifierIdleLocked() {
+	remote.modIdleGen++
+	if remote.modIdleTimer != nil {
+		remote.modIdleTimer.Stop()
+		remote.modIdleTimer = nil
+	}
+}
+
+func (remote *remoteSession) stopModifierTimersLocked() {
+	remote.stopModifierLeaseLocked()
+	remote.stopModifierIdleLocked()
+}
+
+func (remote *remoteSession) clearModifierStateLocked() {
+	remote.stopModifierTimersLocked()
+	remote.heldMods = nil
+	remote.modMode = ""
+	remote.modLeaseEnabled = false
+}
+
+func (remote *remoteSession) armModifierLeaseLocked() {
+	if len(remote.heldMods) == 0 || !remote.modLeaseEnabled {
+		remote.stopModifierLeaseLocked()
 		return
 	}
-	remote.modWatchdogGen++
-	gen := remote.modWatchdogGen
-	if remote.modWatchdog != nil {
-		remote.modWatchdog.Stop()
+	remote.modLeaseGen++
+	gen := remote.modLeaseGen
+	if remote.modLeaseTimer != nil {
+		remote.modLeaseTimer.Stop()
 	}
-	remote.modWatchdog = time.AfterFunc(remote.modifierWatchdogTimeout(), func() {
-		remote.onModifierWatchdog(gen)
+	remote.modLeaseTimer = time.AfterFunc(remote.modifierLeaseTimeout(), func() {
+		remote.onModifierLeaseTimeout(gen)
 	})
 }
 
-func (remote *remoteSession) renewModifierWatchdogLocked() {
-	if len(remote.heldMods) > 0 {
-		remote.armModifierWatchdogLocked()
+func (remote *remoteSession) armModifierIdleLocked() {
+	if len(remote.heldMods) == 0 {
+		remote.stopModifierIdleLocked()
+		return
+	}
+	remote.modIdleGen++
+	gen := remote.modIdleGen
+	if remote.modIdleTimer != nil {
+		remote.modIdleTimer.Stop()
+	}
+	remote.modIdleTimer = time.AfterFunc(remote.modifierIdleTimeout(remote.modMode), func() {
+		remote.onModifierIdleTimeout(gen)
+	})
+}
+
+func (remote *remoteSession) armModifierTimersLocked() {
+	remote.armModifierLeaseLocked()
+	remote.armModifierIdleLocked()
+}
+
+func (remote *remoteSession) renewModifierLeaseLocked() {
+	if len(remote.heldMods) > 0 && remote.modLeaseEnabled {
+		remote.armModifierLeaseLocked()
 	}
 }
 
-func (remote *remoteSession) onModifierWatchdog(gen uint64) {
-	remote.mu.Lock()
-	defer remote.mu.Unlock()
-	if remote.modWatchdogGen != gen || len(remote.heldMods) == 0 {
-		return
+func (remote *remoteSession) renewModifierActivityLocked() {
+	if len(remote.heldMods) > 0 {
+		remote.armModifierTimersLocked()
 	}
-	remote.modWatchdog = nil
-	remote.modWatchdogGen++
-	remote.heldMods = nil
+}
+
+func (remote *remoteSession) expireModifiersLocked() {
+	remote.clearModifierStateLocked()
 	if remote.desktop != nil {
 		if mc, ok := remote.desktop.(domain.RemoteModifierController); ok {
 			_ = mc.ReleaseRemoteModifiers(context.Background())
@@ -214,10 +279,27 @@ func (remote *remoteSession) onModifierWatchdog(gen uint64) {
 	sendModifiersState(remote.control, nil)
 }
 
+func (remote *remoteSession) onModifierLeaseTimeout(gen uint64) {
+	remote.mu.Lock()
+	defer remote.mu.Unlock()
+	if remote.modLeaseGen != gen || len(remote.heldMods) == 0 {
+		return
+	}
+	remote.expireModifiersLocked()
+}
+
+func (remote *remoteSession) onModifierIdleTimeout(gen uint64) {
+	remote.mu.Lock()
+	defer remote.mu.Unlock()
+	if remote.modIdleGen != gen || len(remote.heldMods) == 0 {
+		return
+	}
+	remote.expireModifiersLocked()
+}
+
 func (remote *remoteSession) releaseModifiersLocked(forceDesktop, notify bool) {
 	hadMods := len(remote.heldMods) > 0
-	remote.stopModifierWatchdogLocked()
-	remote.heldMods = nil
+	remote.clearModifierStateLocked()
 	if (hadMods || forceDesktop) && remote.desktop != nil {
 		if mc, ok := remote.desktop.(domain.RemoteModifierController); ok {
 			_ = mc.ReleaseRemoteModifiers(context.Background())
@@ -228,7 +310,7 @@ func (remote *remoteSession) releaseModifiersLocked(forceDesktop, notify bool) {
 	}
 }
 
-func (remote *remoteSession) handleModifiersLocked(ctx context.Context, dc *webrtc.DataChannel, mods []domain.RemoteModifier) {
+func (remote *remoteSession) handleModifiersLocked(ctx context.Context, dc *webrtc.DataChannel, mods []domain.RemoteModifier, mode string, lease bool) {
 	if !remote.accessibility {
 		remote.releaseModifiersLocked(false, false)
 		remote.send(map[string]string{"type": "remote-error", "code": "permission_required"})
@@ -237,38 +319,49 @@ func (remote *remoteSession) handleModifiersLocked(ctx context.Context, dc *webr
 	}
 	mc, ok := remote.desktop.(domain.RemoteModifierController)
 	if !ok {
-		remote.stopModifierWatchdogLocked()
-		remote.heldMods = nil
+		remote.clearModifierStateLocked()
 		sendModifiersState(dc, nil)
 		return
+	}
+	if mode != modifierModeOnce {
+		mode = modifierModeLocked
 	}
 	active, err := mc.SetRemoteModifiers(ctx, mods)
 	if err != nil {
 		if errors.Is(err, domain.ErrPermissionRequired) {
-			remote.stopModifierWatchdogLocked()
-			remote.heldMods = nil
+			remote.clearModifierStateLocked()
 			remote.send(map[string]string{"type": "remote-error", "code": "permission_required"})
 			sendModifiersState(dc, nil)
 			return
 		}
 		if len(active) > 0 {
 			remote.heldMods = slices.Clone(active)
-			remote.armModifierWatchdogLocked()
+			remote.modMode = mode
+			remote.modLeaseEnabled = lease
+			remote.armModifierTimersLocked()
 		} else {
-			remote.stopModifierWatchdogLocked()
-			remote.heldMods = nil
+			remote.clearModifierStateLocked()
 		}
 		sendModifiersState(dc, remote.heldMods)
 		return
 	}
 	if len(active) > 0 {
 		remote.heldMods = slices.Clone(active)
-		remote.armModifierWatchdogLocked()
+		remote.modMode = mode
+		remote.modLeaseEnabled = lease
+		remote.armModifierTimersLocked()
 	} else {
-		remote.stopModifierWatchdogLocked()
-		remote.heldMods = nil
+		remote.clearModifierStateLocked()
 	}
 	sendModifiersState(dc, remote.heldMods)
+}
+
+func (remote *remoteSession) handleModifiersKeepaliveLocked() {
+	if !remote.accessibility {
+		remote.releaseModifiersLocked(false, true)
+		return
+	}
+	remote.renewModifierLeaseLocked()
 }
 
 func (remote *remoteSession) release() {
@@ -453,6 +546,8 @@ type remoteCommand struct {
 	Key, Text, Action, BundleID string
 	HostID, Reason              string
 	Modifiers                   []domain.RemoteModifier
+	ModifierMode                string
+	ModifierLease               bool
 	PID                         int
 	DX, DY                      float64
 	Zoom                        float64
@@ -519,10 +614,35 @@ func parseControl(data []byte) (remoteCommand, bool) {
 			valid = valid && values.take("modifiers", &msg.Modifiers) && validModifiers(msg.Modifiers)
 		}
 	case "modifiers":
+		msg.ModifierMode = modifierModeLocked
 		valid = true
 		if _, exists := values["modifiers"]; exists {
 			valid = values.take("modifiers", &msg.Modifiers) && validModifiers(msg.Modifiers)
 		}
+		if valid {
+			if _, exists := values["mode"]; exists {
+				var mode string
+				if !values.take("mode", &mode) {
+					valid = false
+				} else {
+					switch mode {
+					case "", modifierModeLocked:
+						msg.ModifierMode = modifierModeLocked
+					case modifierModeOnce:
+						msg.ModifierMode = modifierModeOnce
+					default:
+						valid = false
+					}
+				}
+			}
+		}
+		if valid {
+			if _, exists := values["lease"]; exists {
+				valid = values.take("lease", &msg.ModifierLease)
+			}
+		}
+	case "modifiers-keepalive":
+		valid = true
 	case "text":
 		valid = values.take("text", &msg.Text) && domain.ValidRemoteText(msg.Text)
 	case "dictation":
@@ -658,6 +778,9 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 		return
 	}
 	if !remote.enabled {
+		if msg.Type == "modifiers-keepalive" {
+			return
+		}
 		remote.send(map[string]string{"type": "remote-error", "code": "disabled"})
 		if msg.Type == "modifiers" {
 			sendModifiersState(control, nil)
@@ -690,13 +813,17 @@ func (s *Service) dispatchRemote(room *pairing, sender *peer, dc *webrtc.DataCha
 		return
 	}
 	if msg.Type == "modifiers" {
-		remote.handleModifiersLocked(sender.ctx, control, msg.Modifiers)
+		remote.handleModifiersLocked(sender.ctx, control, msg.Modifiers, msg.ModifierMode, msg.ModifierLease)
+		return
+	}
+	if msg.Type == "modifiers-keepalive" {
+		remote.handleModifiersKeepaliveLocked()
 		return
 	}
 	switch msg.Type {
-	case "m", "s", "mouse-down", "mouse-up", "mouse-click", "key", "text", "media":
+	case "m", "s", "mouse-down", "mouse-up", "mouse-click", "key", "text":
 		if remote.accessibility {
-			remote.renewModifierWatchdogLocked()
+			remote.renewModifierActivityLocked()
 		}
 	}
 	err := remote.execute(sender.ctx, msg)
